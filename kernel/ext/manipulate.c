@@ -12,7 +12,7 @@
 #include <stdatomic.h>
 #include <private/kstats.h>
 #include <load-stats.h>
-#include <sv39-lookup.h> /* SV39_CHANGED_* */
+#include <pte-walk.h> /* PTE_CHANGED_* */
 #include <private/priv-args.h>
 
 unsigned cpu_tlb_flush_as(const process_t *prp);
@@ -274,7 +274,7 @@ static bool load_flush_deferrable(unsigned op, unsigned changed, int r)
     if (r != EOK || (op & (PTE_OP_UNMAP | PTE_OP_BAD)))
         return false;
     if (op & PTE_OP_MAP)
-        return !(changed & SV39_CHANGED_VALID);
+        return !(changed & PTE_CHANGED_VALID);
     return (op & PTE_OP_PROT) != 0;
 }
 
@@ -291,7 +291,7 @@ void ksys_manipulate(void *data)
     address_t *adp = manip->data.adp;
     const process_t *loading = NULL;
     struct pte_reserve rs = {.n = 0};
-    const uintptr_t mib2 = (uintptr_t) sv39_leaf_size(1);
+    const uintptr_t mib2 = (uintptr_t) pte_walk_leaf_size(1);
     unsigned flush_pending, need;
     unsigned sent = 0;
     const uintptr_t start = manip->data.start;
@@ -376,8 +376,8 @@ void ksys_manipulate(void *data)
     } else if (flush_pending) {
         if (!adp || loading)
             sent = cpu_tlb_flush_complete();
-        else if (!(flush_pending & SV39_CHANGED_VALID) && r == EOK)
-            sfence_vma();
+        else if (!(flush_pending & PTE_CHANGED_VALID) && r == EOK)
+            cpu_tlb_flush();
         else
             sent = cpu_tlb_flush_adp(adp);
     }
