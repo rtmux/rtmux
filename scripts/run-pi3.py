@@ -33,7 +33,7 @@ def command(out, qemu, icount=None):
 
 
 def validate_output(name, output, actual, expected=(), status=0, forbidden=(),
-                    require_summary=False, result=None, required_trace_classes=()):
+                    require_summary=False, result=None, required_trace_classes=(), allowed_skips=()):
     """Validate a completed command; never treat a banner/skip as a test pass."""
     if result is None:
         result = {}
@@ -43,7 +43,7 @@ def validate_output(name, output, actual, expected=(), status=0, forbidden=(),
     result['skips'] = [s.decode(errors='replace') for s in
         re.findall(rb'(?m)^.*\bSKIP\b(.*?)\r?$', output)]
     result['summaries'] = [list(map(int, values)) for values in re.findall(
-        rb'=== Results: (\d+) tests, (\d+) passed, (\d+) failed ===', output)]
+        rb'=== Results: (\d+) tests, (\d+) passed, (\d+) failed, (\d+) gap, (\d+) skipped ===', output)]
     if required_trace_classes:
         headers = [int(h, 0) for h in re.findall(rb'tracelogger: buf \d+ ev \d+ header=(0x[0-9a-fA-F]+|\d+)', output)]
         result['trace_class_counts'] = {str(c): sum((h >> 10) & 31 == c for h in headers)
@@ -52,8 +52,12 @@ def validate_output(name, output, actual, expected=(), status=0, forbidden=(),
             raise RuntimeError(f'{name}: missing requested trace class')
     if actual != status:
         raise RuntimeError(f'{name}: exit {actual}, expected {status}')
-    if any(s[2] or s[0] != s[1] or not s[0] for s in result['summaries']):
+    if any(s[2] or s[3] or s[0] != s[1] or not s[1] for s in result['summaries']):
         raise RuntimeError(f'{name}: failing or empty test summary')
+    if any(skip.strip() not in allowed_skips for skip in result['skips']):
+        raise RuntimeError(f'{name}: unexpected skipped test')
+    if sum(s[4] for s in result['summaries']) != len(result['skips']):
+        raise RuntimeError(f'{name}: skipped assertion count disagrees with summary')
     for pattern in forbidden:
         if re.search(pattern.encode(), output):
             raise RuntimeError(f'{name}: forbidden output {pattern!r}')
@@ -65,6 +69,20 @@ def validate_output(name, output, actual, expected=(), status=0, forbidden=(),
     if result['summaries'] and sum(s[1] for s in result['summaries']) != len(result['passed_assertions']):
         raise RuntimeError(f'{name}: assertion count disagrees with summary')
     return result
+
+
+def serial_bytes(output, sent):
+    """Consume the shared serial-unblock test's numbered input requests once."""
+    data = bytearray()
+    for seq, value in re.findall(rb'serial-inject: (\d+) ([0-9a-f]{2})\r?\n', output):
+        seq = int(seq)
+        if seq < sent:
+            continue
+        if seq != sent:
+            raise RuntimeError('Missing serial input sequence number')
+        data.append(int(value, 16))
+        sent += 1
+    return bytes(data)
 
 
 def check(cmd, out, timeout, commands=None, failure_hook=None):
@@ -87,14 +105,15 @@ def check(cmd, out, timeout, commands=None, failure_hook=None):
     sel = selectors.DefaultSelector()
     sel.register(proc.stdout, selectors.EVENT_READ)
 
-    def receive(pattern, start=0, limit=timeout, input_after=()):
+    def receive(pattern, start=0, limit=timeout, injection=None):
         deadline = time.monotonic() + limit
         while time.monotonic() < deadline:
-            for trigger in input_after:
-                if not trigger.get('sent') and re.search(trigger['pattern'].encode(), log[start:]):
-                    proc.stdin.write(trigger['data'].encode())
+            if injection is not None:
+                data = serial_bytes(log[start:], injection['sent'])
+                if data:
+                    proc.stdin.write(data)
                     proc.stdin.flush()
-                    trigger['sent'] = True
+                    injection['sent'] += len(data)
             match = re.search(pattern, log[start:])
             if match:
                 return match
@@ -124,24 +143,24 @@ def check(cmd, out, timeout, commands=None, failure_hook=None):
         raise RuntimeError(f'Timeout waiting for {pattern!r}; see {out / "serial.log"}')
 
     def step(name, line, expected=(), status=0, limit=timeout, forbidden=(),
-             require_summary=False, input_after=(), required_trace_classes=()):
+             require_summary=False, serial_input=False, required_trace_classes=(), allowed_skips=()):
         start = len(log)
         token = f'__PI3_STEP_{len(results)}__'
         entry = {'name': name, 'command': line, 'status': 'FAIL'}
         results.append(entry)
         proc.stdin.write(f'{line}; echo {token}:$?\n'.encode())
         proc.stdin.flush()
-        triggers = [dict(t) for t in input_after]
-        match = receive(rb'\n' + token.encode() + rb':(\d+)\r?\n', start, limit, triggers)
+        injection = {'sent': 0} if serial_input else None
+        match = receive(rb'\n' + token.encode() + rb':(\d+)\r?\n', start, limit, injection)
         actual = int(match.group(1))
         output = bytes(log[start:])
-        if triggers:
-            entry['input_after'] = triggers
-            if not all(t.get('sent') for t in triggers):
+        if injection is not None:
+            entry['injected_bytes'] = injection['sent']
+            if not injection['sent']:
                 raise RuntimeError(f'{name}: missing serial input handshake')
         validate_output(name, output, actual, expected, status,
                         forbidden, require_summary, result=entry,
-                        required_trace_classes=required_trace_classes)
+                        required_trace_classes=required_trace_classes, allowed_skips=allowed_skips)
         entry['status'] = 'PASS'
         print(f'PASS {name}', flush=True)
 
