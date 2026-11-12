@@ -23,7 +23,7 @@
 
 #include <core/globals.h>
 #include <cpu-paging.h>
-#include <sv39-lookup.h>
+#include <pte-walk.h>
 #include <cpu-pgtable.h>
 #include "as.h"
 
@@ -188,7 +188,8 @@ static void selftest_fail(const char *what, const void *p)
 /* The table that entry links to, or NULL. */
 static pagetable_t table_of(pte_t e)
 {
-    return (e & PTE_V) && !sv39_is_leaf(e) ? PHYS_TO_PTR(PTE2PA(e)) : NULL;
+    return (e & PTE_V) && !pte_walk_is_leaf(e, 1) ? PHYS_TO_PTR(PTE2PA(e))
+                                                  : NULL;
 }
 
 /* Self-test on the real paths, once, at the first address space: free a page

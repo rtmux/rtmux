@@ -50,6 +50,7 @@
  * an entry changed meanwhile loses it, which the refresh sees.
  */
 #define PTE_SW_WP (1UL << 9)
+#define PTE_TRACK_WRITE PTE_W
 
 /* PPN is bits 10..53; 54..63 are attributes (Svpbmt, Svnapot). */
 #define PTE_PPN_MASK ((1UL << 44) - 1)
@@ -141,6 +142,23 @@ static inline int pte_pa_range_ok(uint64_t pa, uint64_t len)
 {
     return len != 0 && len <= PTE_PA_LIMIT && pa <= PTE_PA_LIMIT - len;
 }
-#endif
+
+static inline int cpu_pte_leaf(pte_t p, int level)
+{
+    (void) level;
+    return (p & (PTE_R | PTE_W | PTE_X)) != 0;
+}
+
+static inline unsigned cpu_pte_prot(pte_t p)
+{
+    return (unsigned) (p & (PTE_R | PTE_W | PTE_X | PTE_U));
+}
+
+static inline pte_t cpu_pte_test_block(void)
+{
+    return PA2PTE(0) | PTE_V | PTE_R | PTE_U | PTE_A;
+}
+
+#endif /* !__ASSEMBLY__ */
 
 #endif
