@@ -823,16 +823,6 @@ bool inject_note_rcu_wait(unsigned cpu)
     return true;
 }
 
-/* The time, read after every memory read before it. The time CSR counts as
- * device input, which an acquire load does not order, so a time read could
- * otherwise come from before a load that precedes it in program order.
- */
-static inline uint64_t inject_time_after_reads(void)
-{
-    __asm__ volatile("fence r, i" ::: "memory");
-    return r_time();
-}
-
 /* Hold as inject_stall_until does, and also end the hold once done(arg). */
 static bool inject_stall_pred(enum inject_site site,
                               int prp_pid,
@@ -877,7 +867,7 @@ static bool inject_stall_pred(enum inject_site site,
          */
         release_seen = atomic_load_explicit(&stall_site[site].release,
                                             memory_order_acquire);
-        expired = inject_time_after_reads() >= end;
+        expired = cpu_time_after_reads() >= end;
 
         /* After the release is read: done() may have come true just before a
          * release this hart was late to see.

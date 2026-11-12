@@ -144,6 +144,16 @@ static inline uint64_t r_time()
     return x;
 }
 
+/* The time, read after every memory read before it. The time CSR counts as
+ * device input, which an acquire load does not order, so a time read could
+ * otherwise come from before a load that precedes it in program order.
+ */
+static inline uint64_t cpu_time_after_reads(void)
+{
+    __asm__ volatile("fence r, i" ::: "memory");
+    return r_time();
+}
+
 /* Counters U-mode may read: bit 0 CY, 1 TM, 2 IR. */
 static inline void w_scounteren(uint64_t x)
 {
@@ -238,5 +248,7 @@ static inline void cpu_tlb_flush(void)
 {
     __asm__ volatile("sfence.vma" ::: "memory");
 }
+
+#define __cpu_store_barrier() __asm__ volatile("fence rw, w" ::: "memory")
 
 #endif
