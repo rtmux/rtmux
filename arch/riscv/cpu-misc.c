@@ -937,3 +937,8 @@ unsigned cpu_perfreg_id(void)
 {
     return 0;
 }
+
+void cpu_console_write(const char *s, unsigned long n)
+{
+    sbi_dbcn_write(s, n);
+}

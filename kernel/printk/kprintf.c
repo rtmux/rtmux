@@ -12,7 +12,7 @@
 #include <bitops.h>
 #include <core/globals.h>
 #include <cpu-inline.h>
-#include <sbi.h>
+extern void cpu_console_write(const char *, unsigned long);
 
 atomic_uint kprintf_slock;
 static int at_bol = 1; /* at beginning of line: print [cpu] prefix */
@@ -63,8 +63,7 @@ static atomic_uint crash_printer_picked;
 
 static inline void kprintf_lock(void)
 {
-    unsigned long s = r_sstatus();
-    w_sstatus(s & ~SSTATUS_SIE);
+    unsigned long s = cpu_irq_save();
 
     unsigned cpu = get_cpunum();
     if (in_kprintf[cpu]++ == 0) {
@@ -84,8 +83,7 @@ static inline void kprintf_unlock(void)
     if (--in_kprintf[cpu] == 0) {
         unsigned long s = kprintf_saved_sstatus[cpu];
         atomic_store_explicit(&kprintf_slock, 0, memory_order_release);
-        if (s & SSTATUS_SIE)
-            w_sstatus(r_sstatus() | SSTATUS_SIE);
+        cpu_irq_restore(s);
     }
 }
 
@@ -131,7 +129,7 @@ static void update_bol(const char *buf, size_t len)
 void con_write(const char *text, size_t len)
 {
     if (len != 0)
-        sbi_dbcn_write(text, (unsigned long) len);
+        cpu_console_write(text, (unsigned long) len);
 }
 
 int con_getchar(void)
@@ -483,10 +481,9 @@ void kprintf_rl_print(unsigned long seen,
  */
 static bool kprintf_trylock_bounded(unsigned spins)
 {
-    unsigned long s = r_sstatus();
+    unsigned long s = cpu_irq_save();
     unsigned cpu;
 
-    w_sstatus(s & ~SSTATUS_SIE);
     cpu = get_cpunum();
     if (in_kprintf[cpu]++ == 0) {
         while (
@@ -494,8 +491,7 @@ static bool kprintf_trylock_bounded(unsigned spins)
             atomic_exchange_explicit(&kprintf_slock, 1, memory_order_acquire)) {
             if (spins-- == 0) {
                 in_kprintf[cpu]--;
-                if (s & SSTATUS_SIE)
-                    w_sstatus(r_sstatus() | SSTATUS_SIE);
+                cpu_irq_restore(s);
                 return false;
             }
             __asm__ volatile("" ::: "memory");
@@ -724,7 +720,7 @@ void crash_quiesce_self(void)
     crash_mark_entered(cpu);
 
     /* sepc still holds the PC at IPI entry. */
-    unsigned long pc = (unsigned long) r_sepc();
+    unsigned long pc = (unsigned long) cpu_exception_pc();
     kprintf("\n*** cpu %u quiesced by sibling crash IPI ***\n", cpu);
     kprintf("  sepc at IPI = 0x%lx\n", pc);
 

@@ -251,12 +251,25 @@ static inline void interrupt_unlock_restore(struct intrspin *__spin,
     interrupt_restore(sie);
 }
 
+static inline unsigned long cpu_irq_save(void)
+{
+    return interrupt_save();
+}
+
+static inline void cpu_irq_restore(unsigned long flags)
+{
+    interrupt_restore(flags);
+}
+
 static inline uintptr_t cpu_page_table_root(void) { return r_satp(); }
+
+static inline uintptr_t cpu_exception_pc(void) { return r_sepc(); }
+
+/* Architecture-neutral hooks used by common kernel code. */
+#define __cpu_store_barrier() __asm__ volatile("fence rw, w" ::: "memory")
 static inline void cpu_tlb_flush(void)
 {
     __asm__ volatile("sfence.vma" ::: "memory");
 }
-
-#define __cpu_store_barrier() __asm__ volatile("fence rw, w" ::: "memory")
 
 #endif
