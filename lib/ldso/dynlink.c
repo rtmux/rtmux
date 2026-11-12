@@ -1199,9 +1199,11 @@ static void digest_dynamic1(Obj_Entry *obj,
     *dyn_runpath = NULL;
 
     obj->bind_now = false;
-    /* ET_EXEC has a zero relocation bias. Use integer address arithmetic
-     * below: adding an offset to a NULL C pointer lets Clang fold later
-     * pointer range checks to false, even for a valid mapped ELF table. */
+
+    /* ET_EXEC has a zero relocation bias. Use integer address arithmetic below:
+     * adding an offset to a NULL C pointer lets Clang fold later pointer range
+     * checks to false, even for a valid mapped ELF table.
+     */
     dynp = obj->dynamic;
     if (!dynp)
         return;
