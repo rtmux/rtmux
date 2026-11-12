@@ -277,3 +277,5 @@ clean:
 .PHONY: all clean
 
 $(eval $(call dep-include,$(ALL_OBJS) $(CRT0_O)))
+# The system-channel implementation is shared by the arch startup wrappers.
+$(OBJDIR)/syschan-init.o: rtmux/syschan-init.c
