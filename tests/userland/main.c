@@ -2427,6 +2427,10 @@ int main(int argc, char *argv[])
     }
     if (argc == 2 && !strcmp(argv[1], "--serial-priority-spinner"))
         return serial_priority_spinner();
+    if (argc == 3 && !strcmp(argv[1], "--serial-unblock-driver")) {
+        test_serial_unblock_driver(argv[2]);
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--serial-unblock")) {
         printf("=== RTMux Serial Unblock Test ===\n\n");
         test_serial_unblock();

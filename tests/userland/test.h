@@ -93,6 +93,7 @@ void test_posix_cap_boundary(void);
 int posix_cap_boundary_child(void);
 void test_notifications(void);
 void test_serial_unblock(void);
+void test_serial_unblock_driver(const char *driver);
 int tty_reader_parked(pid_t pid, int tty, int coid, long ms);
 void test_tty_owner(void);
 void test_tty_session(const char *dev, void (*inject_byte)(int));
