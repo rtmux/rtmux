@@ -124,10 +124,10 @@ static inline void rcu_read_unlock(rcu_t *rcu)
         _rcu_ptr;                          \
     })
 
-#define rcu_assign_pointer(ptr, val)                  \
-    do {                                              \
-        __asm__ volatile("fence rw, w" ::: "memory"); \
-        (ptr) = (val);                                \
+#define rcu_assign_pointer(ptr, val) \
+    do {                             \
+        __cpu_store_barrier();       \
+        (ptr) = (val);               \
     } while (0)
 
 #endif /* !__ASSEMBLY__ */

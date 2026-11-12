@@ -233,11 +233,13 @@ if ! awk '
     exit 1
 fi
 
-if grep -Eq 'kernel/(sync/)?smr\.c|Use SMR|SMR \(RCU-equivalent\)' \
-    README.md AGENTS.md; then
-    echo "RCU-sched: current-facing docs must not point to retired SMR" >&2
-    exit 1
-fi
+for doc in README.md AGENTS.md; do
+    test -f "$doc" || continue
+    if grep -Eq 'kernel/(sync/)?smr\.c|Use SMR|SMR \(RCU-equivalent\)' "$doc"; then
+        echo "RCU-sched: current-facing docs must not point to retired SMR" >&2
+        exit 1
+    fi
+done
 
 if grep -q 'endpoint_cap_to_context' kernel/ipc/connect.c; then
     echo "RCU-sched: endpoint cap users must keep generated caps pinned through validation" >&2
@@ -2459,10 +2461,15 @@ if ! grep -q '^#define cpu_relax() .*\.word 0x0100000f' arch/riscv/include/cpu-i
     exit 1
 fi
 
+if ! grep -Fq '#define __cpu_store_barrier() __asm__ volatile("fence rw, w" ::: "memory")' arch/riscv/include/cpu-inline.h; then
+    echo "RCU-sched: architecture publication barriers must order prior loads/stores before publication" >&2
+    exit 1
+fi
+
 if ! awk '
     /#define rcu_assign_pointer\(ptr, val\)/ { in_assign = 1 }
-    in_assign && /fence rw, w/ { saw_release = NR }
-    in_assign && /(cpu_smp_mb\(\)|__cpu_membarrier|fence rw, rw)/ { saw_full = 1 }
+    in_assign && /__cpu_store_barrier\(\);/ { saw_release = NR }
+    in_assign && /(cpu_smp_mb\(\)|__cpu_membarrier)/ { saw_full = 1 }
     in_assign && /\(ptr\) = \(val\);/ { saw_store = NR }
     in_assign && /} while \(0\)/ { in_assign = 0 }
     END { exit !(saw_release && saw_store && saw_release < saw_store && !saw_full) }
