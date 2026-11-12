@@ -66,6 +66,28 @@ static void change(pagetable_t root, enum pte_op op, uintptr_t va, pte_t bits)
     CHECK(map(root, op, &va, va + PGSIZE, &pa, bits, &changed) == 0);
 }
 
+static void resident_none(void)
+{
+    pagetable_t root = new_table();
+    uintptr_t va = 0x10000000, at = va;
+    uint64_t pa = 0x20000000;
+    pte_t rw = aarch64_page_attrs(PTE_R | PTE_W | PTE_U);
+    pte_t none = (rw & ~PTE_V) | PTE_SW_NONE;
+    int changed = 0;
+
+    budget = 2;
+    CHECK(map(root, PTE_OP_MAP, &at, va + PGSIZE, &pa, rw, &changed) == 0);
+    change(root, PTE_OP_PROT, va, none);
+    CHECK(!(*slot(root, va) & PTE_V));
+    CHECK(!pte_walk_past_end(root, va));
+    CHECK(PTE2PA(*slot(root, va)) == 0x20000000);
+    change(root, PTE_OP_PROT, va, rw);
+    CHECK(*slot(root, va) == (PA2PTE(0x20000000) | rw));
+    change(root, PTE_OP_PROT, va, none);
+    change(root, PTE_OP_UNMAP, va, 0);
+    CHECK(*slot(root, va) == 0);
+}
+
 static void permissions(void)
 {
     pagetable_t root = new_table();
@@ -142,6 +164,7 @@ static void partial_map(void)
 
 int main(void)
 {
+    resident_none();
     permissions();
     partial_map();
     puts("aarch64-pte: PASS");
