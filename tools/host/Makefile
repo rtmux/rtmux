@@ -24,7 +24,7 @@ HOST_CC      ?= cc
 PYTHON       ?= python3
 ROMFS_DIR     = ../../userland/romfs
 TEST_DIR      = ../../tests/host
-HOST_CFLAGS   = -Wall -Wextra -O2
+HOST_CFLAGS   = -Wall -Wextra -O2 -DRTMUX_HOST_TEST
 HOST_CPPFLAGS = -I$(ROMFS_DIR) -I../../servers/roottask/include -I../../kernel/include
 LDSO_CPPFLAGS = -I../../lib/common -I../../lib/ldso -I../../lib/ldso/riscv \
                 -I../../lib/ldso/machine

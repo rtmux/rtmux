@@ -5691,6 +5691,10 @@ is stale and must be updated in the same change. The block's `config-hash`
 or the baseline is refused rather than compared. A row the guest prints that
 has no block, or a block whose row is missing, fails.
 
+The AArch64 architecture choice adds only `# CONFIG_ARCH_AARCH64 is not set`
+to the RV64 default configuration. The hashes below include that line.
+The instruction counts are unchanged.
+
 Every row of the table at the top carries a gate label, either `gated: <class
 of an rt-budget block>` or `observation-only: <why>`;
 `scripts/rt-budgets-check.py` fails a row with neither, and fails a `gated`
@@ -5701,7 +5705,7 @@ class: Null kernel call instruction count
 unit: count
 gate-row: null-kcall
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:86a42b3269976f48cc984b8cf9d504bee7b6fb9a3128ebccdd3e9e1b323e5940
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5720,7 +5724,7 @@ class: Yield round trip instruction count
 unit: count
 gate-row: yield-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:86a42b3269976f48cc984b8cf9d504bee7b6fb9a3128ebccdd3e9e1b323e5940
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5739,7 +5743,7 @@ class: Direct message round trip instruction count
 unit: count
 gate-row: ipc-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:86a42b3269976f48cc984b8cf9d504bee7b6fb9a3128ebccdd3e9e1b323e5940
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5758,7 +5762,7 @@ class: Direct message round trip, server below the client, instruction count
 unit: count
 gate-row: ipc-donate-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:86a42b3269976f48cc984b8cf9d504bee7b6fb9a3128ebccdd3e9e1b323e5940
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5777,7 +5781,7 @@ class: Notification send and receive instruction count
 unit: count
 gate-row: notification-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:86a42b3269976f48cc984b8cf9d504bee7b6fb9a3128ebccdd3e9e1b323e5940
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5796,7 +5800,7 @@ class: Semaphore wait and post between two threads instruction count
 unit: count
 gate-row: sync-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:86a42b3269976f48cc984b8cf9d504bee7b6fb9a3128ebccdd3e9e1b323e5940
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5815,7 +5819,7 @@ class: Channel create and destroy instruction count
 unit: count
 gate-row: channel-create-destroy
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:86a42b3269976f48cc984b8cf9d504bee7b6fb9a3128ebccdd3e9e1b323e5940
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5834,7 +5838,7 @@ class: Connection attach, detach and reap instruction count
 unit: count
 gate-row: connection-lifecycle
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:86a42b3269976f48cc984b8cf9d504bee7b6fb9a3128ebccdd3e9e1b323e5940
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5853,7 +5857,7 @@ class: Connection attach and detach on one channel instruction count
 unit: count
 gate-row: connection-reuse
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
+config-hash: sha256:86a42b3269976f48cc984b8cf9d504bee7b6fb9a3128ebccdd3e9e1b323e5940
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
