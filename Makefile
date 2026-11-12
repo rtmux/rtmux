@@ -174,7 +174,22 @@ endif
 # roottask embeds the bootstrap capability manifest for boot-image payloads.
 # Build those payloads first so the linked manifest matches the archive created
 # by the same `make initramfs` run.
-servers/roottask: userland userland-tests servers/logger servers/pci servers/virtio-mmio $(INITRAMFS_LKL_DEP)
+ifeq ($(ARCH),aarch64)
+$(call RTMUX_RECURSE_ALIAS,pi3-runtime-tests,tests/arch/aarch64/runtime,libc)
+BOOT_TESTS = userland-tests pi3-runtime-tests
+startup: initramfs
+PI3_ROMFS = $(OUT)/pi3-root.romfs
+$(PI3_ROMFS): $(OUT)/tools/host/mkromfs userland-tests scripts/mkusr.sh scripts/gen-perm-fixtures.sh scripts/gen-zoneinfo.sh scripts/zoneinfo-2025b.zi
+	$(msg) ROMFS $@
+	$(Q)cp $(OUT)/tests/userland/syscall_testing $(OUT)/pi3-syscall-testing
+	$(Q)$(STRIP) --strip-unneeded $(OUT)/pi3-syscall-testing
+	$(Q)scripts/mkusr.sh -s 2 -a $(OUT)/pi3-syscall-testing:bin/syscall_testing $(MKROMFS) $@
+$(INITRAMFS_CPIO): $(PI3_ROMFS)
+else
+BOOT_TESTS = userland-tests
+endif
+
+servers/roottask: userland $(BOOT_TESTS) servers/logger servers/pci servers/virtio-mmio $(INITRAMFS_LKL_DEP)
 
 servers: $(SERVER_DIRS)
 lkl-servers: $(LKL_SERVER_DIRS)
@@ -217,7 +232,7 @@ initramfs: $(INITRAMFS_CPIO)
 # binaries don't haunt the next archive, and writes the CPIO via a
 # tempfile so an interrupted run never leaves a half-written archive
 # at the canonical path.
-$(INITRAMFS_CPIO): servers/roottask libc ldso userland userland-tests servers $(INITRAMFS_LKL_DEP) scripts/validate-plt-relocs.py scripts/cpio-set-owner.py scripts/gen-perm-fixtures.sh
+$(INITRAMFS_CPIO): servers/roottask libc ldso userland $(BOOT_TESTS) servers $(INITRAMFS_LKL_DEP) scripts/validate-plt-relocs.py scripts/cpio-set-owner.py scripts/gen-perm-fixtures.sh
 	$(msg) MKDIR $(INITRAMFS_DIR)/
 	$(Q)rm -rf $(INITRAMFS_DIR)
 	$(Q)mkdir -p $(INITRAMFS_DIR)/boot $(INITRAMFS_DIR)/lib $(INITRAMFS_DIR)/sbin
@@ -240,12 +255,19 @@ ifeq ($(CONFIG_LKL_SERVERS),y)
 endif
 	$(Q)$(MAKE) -C userland install
 	$(Q)$(MAKE) -C tests/userland install
+ifeq ($(ARCH),aarch64)
+	$(Q)$(MAKE) -C tests/arch/aarch64/runtime install
+	$(Q)cp $(PI3_ROMFS) $(INITRAMFS_DIR)/usr.romfs
+	$(Q)chmod 600 $(INITRAMFS_DIR)/usr.romfs
+endif
 	$(msg) BINLIST $(INITRAMFS_DIR)/bin.list
 	$(Q)LC_ALL=C ls -A $(INITRAMFS_DIR)/bin > $(INITRAMFS_DIR)/bin.list
+ifneq ($(ARCH),aarch64)
 ifeq ($(CONFIG_USR_IN_INITRAMFS),y)
 	$(msg) MKUSR $(INITRAMFS_DIR)/usr.romfs
 	$(Q)scripts/mkusr.sh -s $(or $(CONFIG_USR_ROMFS_SIZE),1) $(MKROMFS) \
 	    $(INITRAMFS_DIR)/usr.romfs
+endif
 endif
 	$(msg) PLTREL $(INITRAMFS_DIR)
 	$(Q)$(PYTHON) scripts/validate-plt-relocs.py --readelf "$(READELF)" \
@@ -256,7 +278,7 @@ endif
 	    --root $(INITRAMFS_DIR) --out $(INITRAMFS_DIR)/boot-manifest.hashes
 	$(msg) CPIO $@
 	$(Q)chmod -R a+rX,go-w $(INITRAMFS_DIR)
-ifeq ($(CONFIG_USR_IN_INITRAMFS),y)
+ifneq ($(filter y,$(CONFIG_USR_IN_INITRAMFS) $(CONFIG_ARCH_AARCH64)),)
 	$(Q)chmod 600 $(INITRAMFS_DIR)/usr.romfs
 endif
 	$(Q)tmp=$(abspath $@).tmp; trap 'rm -f "$$tmp"' EXIT; \
@@ -1308,3 +1330,17 @@ check-quick: check-memory-safety-inventory check-map-phys-inventory check-crash-
 check-quick: check-lock-rank check-driver-priorities check-prio-writes check-proc-flags
 check-quick: check-irq-contract check-rt-budgets check-syscall-abi check-pse51
 check-quick: check-soak-checker check-sh-test-ops check-client-info
+
+# Native RTMux kernel + roottask + dynamically linked userland on QEMU Pi 3B.
+.PHONY: pi3 qemu-pi3 check-pi3
+pi3:
+ifeq ($(ARCH),aarch64)
+	$(Q)$(MAKE) all
+	$(Q)cp .config $(OUT)/build.config
+else
+	$(error Run make defconfig DEFCONFIG=configs/pi3_defconfig first)
+endif
+qemu-pi3: pi3
+	$(Q)python3 scripts/run-pi3.py --out "$(OUT)"
+check-pi3: pi3
+	$(Q)python3 scripts/run-pi3.py --check --out "$(OUT)"
