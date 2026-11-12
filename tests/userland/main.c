@@ -1963,6 +1963,13 @@ static int pgrp_tty_race(void)
     return pgrp_tty_child(1);
 }
 
+static int mode_serial_unblock_driver(int argc, char *argv[])
+{
+    (void) argc;
+    test_serial_unblock_driver(argv[2]);
+    return finish(1);
+}
+
 static int mode_serial_unblock_child(int argc, char *argv[])
 {
     (void) argc;
@@ -2913,6 +2920,7 @@ static const struct mode modes[] = {
     CHILD0("--pgrp-exec-hold", pgrp_exec_hold),
     CHILD0("--pgrp-tty-bind", pgrp_tty_bind),
     CHILD0("--pgrp-tty-race", pgrp_tty_race),
+    CHILDV("--serial-unblock-driver", 3, 3, mode_serial_unblock_driver),
     CHILDV("--serial-unblock-child", 3, 3, mode_serial_unblock_child),
     CHILDV("--ttyname", 2, 2, mode_ttyname),
     CHILDV("--device-identity", 2, 3, mode_device_identity),
