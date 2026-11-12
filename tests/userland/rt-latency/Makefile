@@ -164,7 +164,7 @@ $(BUILD_BASE)/mem-pressure: $(OBJDIR)/mem-pressure.o $(CRT0_O) $(LIBC_SO)
 	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $< $(LIBC_SO)
 
 $(OBJDIR)/irq-notify.o $(OBJDIR)/irq-latency.o $(OBJDIR)/preempt-latency.o: \
-    rtc-probe.h
+    rtc-probe.h alarm-device.h
 
 $(BUILD_BASE)/irq-notify: $(OBJDIR)/irq-notify.o $(CRT0_O) $(LIBC_SO)
 	@mkdir -p $(@D)
