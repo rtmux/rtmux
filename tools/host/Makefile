@@ -39,6 +39,7 @@ PROGS = $(BUILD_BASE)/mkasmoff $(BUILD_BASE)/mkromfs $(BUILD_BASE)/treeromfs \
         $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
         $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
         $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test $(BUILD_BASE)/page-merge-test \
+        $(BUILD_BASE)/aarch64-pte-test \
         $(BUILD_BASE)/strftime-test $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/tz-test \
         $(BUILD_BASE)/malloc-stats-test $(BUILD_BASE)/pci-args-test \
         $(BUILD_BASE)/libc-algorithms-test $(BUILD_BASE)/pgrp-table-test $(BUILD_BASE)/process-slot-test \
@@ -497,6 +498,14 @@ $(BUILD_BASE)/elf-range-test: $(TEST_DIR)/test-elf-range.c ../../kernel/include/
 	$(Q)$(HOST_CC) $(HOST_CPPFLAGS) $(HOST_CFLAGS) -o $@ \
 	    $(TEST_DIR)/test-elf-range.c
 
+$(BUILD_BASE)/aarch64-pte-test: $(TEST_DIR)/test-aarch64-pte.c \
+                               ../../internal/include/pte-op.h \
+                               ../../arch/aarch64/include/pte-walk.h \
+                               ../../arch/aarch64/include/cpu-paging.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) -I../../arch/aarch64/include -iquote ../../internal/include $(HOST_CFLAGS) -o $@ $<
+
 # Sv39 leaf walk and superpage address arithmetic, from the kernel's header.
 $(BUILD_BASE)/sv39-lookup-test: $(TEST_DIR)/test-sv39-lookup.c \
                               ../../internal/include/pte-op.h \
@@ -586,6 +595,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
             $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
             $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
             $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test $(BUILD_BASE)/page-merge-test \
+            $(BUILD_BASE)/aarch64-pte-test \
             $(BUILD_BASE)/nvme-flush-test $(BUILD_BASE)/lkl-blk-flush-test \
             $(BUILD_BASE)/strftime-test $(BUILD_BASE)/strftime-asan-test \
             $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/libc-algorithms-test \
@@ -633,6 +643,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/sv39-manip-test
 	$(Q)$(BUILD_BASE)/sv39-poison-test
 	$(Q)$(BUILD_BASE)/page-merge-test
+	$(Q)$(BUILD_BASE)/aarch64-pte-test
 	$(Q)$(BUILD_BASE)/strftime-test
 	$(Q)$(BUILD_BASE)/strftime-asan-test
 	$(Q)$(BUILD_BASE)/sh-scan-test
