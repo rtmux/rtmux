@@ -393,7 +393,11 @@ static int pthread_cancel_child(const char *name)
 }
 
 #define LOADER_PT_GNU_STACK 0x6474e551
-#define LOADER_PT_RISCV_ATTRIBUTES 0x70000003
+#if defined(__aarch64__)
+#define LOADER_PT_NOTE_SPARE 0x6474e552 /* PT_GNU_RELRO */
+#else
+#define LOADER_PT_NOTE_SPARE 0x70000003 /* PT_RISCV_ATTRIBUTES */
+#endif
 
 enum loader_mutation {
     LOADER_MUTATE_PHENTSIZE,
@@ -618,8 +622,8 @@ static void check_loader_rejects(const char *name,
     (void) unlink(path);
 }
 
-/* Turn two program headers the loader ignores (PT_GNU_STACK and the RISC-V
- * attributes) into PT_NOTEs over the file's unloaded tail: the first holds
+/* Turn two program headers roottask ignores (PT_GNU_STACK and the RISC-V
+ * attributes, or GNU_RELRO on AArch64) into PT_NOTEs over the unloaded tail: the first holds
  * LOADER_NOTES valid foreign notes (960 bytes), so its walk advances past them,
  * and the second spans 1 KiB from the same offset. The loader must walk each
  * PT_NOTE from its own start: carrying the first walk's position into the
@@ -665,7 +669,7 @@ static int mutate_loader_notes(const char *path)
         if (ph.p_type == PT_LOAD && ph.p_offset + ph.p_filesz > tail)
             tail = ph.p_offset + ph.p_filesz;
         else if ((ph.p_type == LOADER_PT_GNU_STACK ||
-                  ph.p_type == LOADER_PT_RISCV_ATTRIBUTES) &&
+                  ph.p_type == LOADER_PT_NOTE_SPARE) &&
                  nslot < 2)
             slot[nslot++] = off;
     }
@@ -1348,7 +1352,7 @@ static void test_loader_negative_subset(void)
      * position local to its own PT_NOTE, so no position can carry over from the
      * first; this run only shows the image still loads.
      */
-    check_loader_runs("loader-negative two-notes", 0, mutate_loader_notes,
+    check_loader_runs("loader-negative two-notes", 1024, mutate_loader_notes,
                       "an image with two PT_NOTEs must load and run");
     /* The most program headers the loader takes and a PT_INTERP
      * (mutate_loader_phnum_max).
@@ -1377,10 +1381,17 @@ static void test_loader_negative_subset(void)
  */
 static long raw_kcall0_err(long n)
 {
+#ifdef __aarch64__
+    register long x8 __asm__("x8") = n;
+    register long a0 __asm__("x0");
+
+    __asm__ volatile("svc #0" : "=r"(a0) : "r"(x8) : "memory");
+#else
     register long a7 __asm__("a7") = n;
     register long a0 __asm__("a0");
 
     __asm__ volatile("ecall" : "=r"(a0) : "r"(a7) : "memory");
+#endif
     if (a0 < 0) {
         errno = (int) -a0;
         return -1;

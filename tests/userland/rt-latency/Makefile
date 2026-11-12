@@ -18,6 +18,10 @@ PROBES = timer-jitter pi-inversion-xfail lkl-gate lkl-measure lkl-native-test \
          sporadic-budget logger-restart preempt-latency mutex-wake \
          mutex-uncontended icount-gate ipc-contention ist-drain-load \
          teardown-span pte-span irq-latency gpio-latency timer-coupling
+# The instruction-count gate measures RISC-V instret.
+ifeq ($(ARCH),aarch64)
+PROBES := $(filter-out icount-gate,$(PROBES))
+endif
 PROGS = $(BUILD_BASE)/rt-latency $(PROBES:%=$(BUILD_BASE)/%)
 SRCS = latency.c $(PROBES:%=%.c)
 OBJS = $(SRCS:%.c=$(OBJDIR)/%.o)

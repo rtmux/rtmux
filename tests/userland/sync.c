@@ -4045,6 +4045,7 @@ _Static_assert(__KSYS_SCHED_YIELD == 90,
 uint64_t fp_loop(uint64_t pattern, uint64_t iters);
 uint64_t fp_read_all(void);
 
+#if defined(__riscv)
 __asm__(
     ".option push\n"
     ".option arch, +d\n"
@@ -4097,6 +4098,7 @@ __asm__(
     "    mv a0, t0\n"
     "    ret\n"
     ".option pop\n");
+#endif
 
 #define FP_ITERS 20000
 
@@ -4290,7 +4292,10 @@ static void *fp_zero_reader(void *arg)
 {
     uint64_t *out = arg;
 
+#if defined(__riscv)
     (void) fp_pin(0);
+#endif
+    /* Read before libc calls: AArch64 libc may legitimately use SIMD. */
     *out = fp_read_all();
     return NULL;
 }
@@ -5819,6 +5824,7 @@ void sync_path_cost(void)
  * takes. The stack's unmap shows in join, where the dying thread's stack is
  * handed back to roottask.
  */
+#if defined(__riscv)
 static int phase_have_instret(void)
 {
     static int have = -1;
@@ -5845,6 +5851,12 @@ static inline uint64_t phase_instret(void)
         __asm__ volatile("rdinstret %0" : "=r"(t)::"memory");
     return t;
 }
+#else
+static inline uint64_t phase_instret(void)
+{
+    return 0; /* Only the nanosecond measurements are available. */
+}
+#endif
 
 struct phase_sum {
     uint64_t ci, cn, ji, jn; /* create and join: instructions, ns */

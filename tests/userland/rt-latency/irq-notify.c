@@ -339,7 +339,7 @@ static int test_channel_priority(int vector, struct path_result *res)
     }
 
     recv_ns = rtc_now(&probe);
-    armed = rtc_rd(&probe, RTC_ALARM_STATUS);
+    armed = alarm_pending(probe.base);
     memset(&n, 0, sizeof n);
     if (rtc_probe_deadline(RTMUX_TIMEOUT_RECEIVE) == -1 ||
         msg_receive_notification(chid, &n, sizeof n, NULL) != 0) {

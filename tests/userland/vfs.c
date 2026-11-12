@@ -1446,7 +1446,7 @@ static void test_fdmem_private_map_msgs(void)
 /* The scan observations are enabled only in instrumented roottask builds.
  * Their maxima are independent boot-lifetime values, not one coherent sample.
  */
-#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#if defined(CONFIG_INSTRUMENTATION) && (defined(__riscv) || defined(__aarch64__))
 enum {
     PC_SAMPLES, PC_STEPS, PC_MAX_STEPS, PC_MAX_VECTOR, PC_MAX_TICKS,
     PC_FREQUENCY, PC_TICKS, PC_MAX_NODES, PC_VALID, PC_HOLD_SEGMENTS,
@@ -1463,7 +1463,7 @@ static int precheck_stats_sample(int fd, const char *const *keys, long *out)
 
 static void test_fdmem_precheck_stats(void)
 {
-#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#if defined(CONFIG_INSTRUMENTATION) && (defined(__riscv) || defined(__aarch64__))
     static const char *const keys[] = {"mmapfd.precheck_samples",
         "mmapfd.precheck_steps", "mmapfd.precheck_max_steps",
         "mmapfd.precheck_max_vector", "mmapfd.precheck_max_ticks",
@@ -1646,7 +1646,7 @@ static void test_sys_kstats(void)
      * profile; the boot itself allocates, so kheap.allocs is never 0.
      */
     rt_heap = kstats_get(snap, "kheap.rt_allocs") >= 0;
-#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#if defined(CONFIG_INSTRUMENTATION) && (defined(__riscv) || defined(__aarch64__))
     precheck_fields = 16;
     if (kstats_get(snap, "mmapfd.object_peak") < 0 ||
         kstats_get(snap, "mmapfd.zombie_peak") < 0 ||
@@ -6874,8 +6874,13 @@ static void test_uname_matches_syspage(void)
           "every utsname field must be a terminated string");
     check(strcmp(u.sysname, "RTMux") == 0, "uname sysname",
           "sysname must be RTMux");
+#if defined(__aarch64__)
+    check(strcmp(u.machine, "aarch64") == 0, "uname machine",
+          "machine must be aarch64");
+#else
     check(strcmp(u.machine, "riscv64") == 0, "uname machine",
           "machine must be riscv64");
+#endif
     check(u.nodename[0] != '\0', "uname nodename",
           "nodename must be non-empty (/etc/hostname or rtmux)");
     check(strncmp(u.release, bi->release, sizeof bi->release) == 0,
