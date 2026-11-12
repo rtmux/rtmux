@@ -44,7 +44,7 @@ static inline struct pcpu *get_pcpu(void)
 }
 static inline unsigned get_cpunum(void)
 {
-    return get_pcpu()->pc_hart;
+    return get_pcpu()->pc_cpu;
 }
 static inline struct thread_entry *get_curthread(void)
 {

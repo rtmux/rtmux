@@ -1,0 +1,447 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <core/globals.h>
+#include <stdatomic.h>
+#include <options.h>
+#include <pte-walk.h>
+#include <page-refresh.h>
+#include <rt-heap.h>
+#include <sys/fault.h>
+#ifdef CONFIG_DEBUG_INJECT
+#include <private/inject.h>
+#endif
+_Static_assert(sizeof(CPU_REGISTERS) == 816, "AArch64 assembly frame size");
+
+/* The in-kernel-call phase of private call id: the PHASE column of
+ * RTMUX_PRIV_CALL_LIST.
+ */
+int priv_call_phase(unsigned id)
+{
+#define PRIV_PHASE_SYSTEM IN_KCALL_PHASE_PRIV_SYSTEM
+#define PRIV_PHASE_VM IN_KCALL_PHASE_PRIV_VM
+#define PRIV_PHASE_PTE IN_KCALL_PHASE_PRIV
+#define PRIV_PHASE_IPC IN_KCALL_PHASE_PRIV_IPC
+#define PRIV_PHASE_CRED IN_KCALL_PHASE_PRIV
+#define PRIV_PHASE_DEBUG IN_KCALL_PHASE_PRIV
+#define PRIV_PHASE_PROCESS IN_KCALL_PHASE_PRIV_PROCESS
+#define PRIV_PHASE_PA IN_KCALL_PHASE_PRIV_PA
+#define PRIV_PHASE_NOTIFICATION IN_KCALL_PHASE_PRIV
+#define PRIV_PHASE_THREAD IN_KCALL_PHASE_PRIV_THREAD
+#define PRIV_PHASE_TIME IN_KCALL_PHASE_PRIV
+#define PRIV_PHASE_TRACE IN_KCALL_PHASE_PRIV
+#define PRIV_PHASE_INJECT IN_KCALL_PHASE_PRIV
+#define PRIV_PHASE_HEARTBEAT IN_KCALL_PHASE_HEARTBEAT
+#define PRIV_PHASE_PA_ALLOC IN_KCALL_PHASE_PRIV_PA_ALLOC
+#define PRIV_PHASE_PA_FREE IN_KCALL_PHASE_PRIV_PA_FREE
+#define PRIV_PHASE_PA_ZERO IN_KCALL_PHASE_PRIV_PA_ZERO
+#define PRIV_PHASE_PA_INFO IN_KCALL_PHASE_PRIV_PA_INFO
+#define PRIV_PHASE_PA_XLAT IN_KCALL_PHASE_PRIV_PA_XLAT
+#define PRIV_PHASE_PA_PQ IN_KCALL_PHASE_PRIV_PA_PQ
+#define PRIV_PHASE_ROW(name, cap, phase, handler, gate) \
+    if (id == __KSYS_PRIV_##name)                       \
+        return PRIV_PHASE_##phase;
+    RTMUX_PRIV_CALL_LIST(PRIV_PHASE_ROW)
+#undef PRIV_PHASE_ROW
+    return IN_KCALL_PHASE_PRIV;
+}
+
+#ifdef INTR_CONTEXT_DIAGNOSTICS
+/* One writer per slot. Publish only with IRQs off, keeping the sequence even
+ * throughout dispatch itself so a stopped handler still has a readable row.
+ */
+static struct {
+    _Alignas(64) atomic_uint seq;
+    struct intr_context ctx;
+} intr_slots[CONFIG_PROCESSORS_MAX];
+
+static struct intr_context intr_context_load(unsigned cpu)
+{
+    const struct intr_context *ctx = &intr_slots[cpu].ctx;
+
+    return (struct intr_context) {
+        .depth = __atomic_load_n(&ctx->depth, __ATOMIC_RELAXED),
+        .level_plus_one =
+            __atomic_load_n(&ctx->level_plus_one, __ATOMIC_RELAXED),
+        .ist_pid = __atomic_load_n(&ctx->ist_pid, __ATOMIC_RELAXED),
+        .ist_tid = __atomic_load_n(&ctx->ist_tid, __ATOMIC_RELAXED),
+    };
+}
+
+static void intr_context_publish(unsigned cpu, struct intr_context next)
+{
+    struct intr_context *ctx = &intr_slots[cpu].ctx;
+    atomic_uint *seq = &intr_slots[cpu].seq;
+    /* IPI_TLB_SAFE can return from as_switch with IRQs set. */
+    unsigned long flags = interrupt_save();
+    unsigned s = atomic_load_explicit(seq, memory_order_relaxed);
+
+    atomic_store_explicit(seq, s + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    __atomic_store_n(&ctx->depth, next.depth, __ATOMIC_RELAXED);
+    __atomic_store_n(&ctx->level_plus_one, next.level_plus_one,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&ctx->ist_pid, next.ist_pid, __ATOMIC_RELAXED);
+    __atomic_store_n(&ctx->ist_tid, next.ist_tid, __ATOMIC_RELAXED);
+    atomic_store_explicit(seq, s + 2, memory_order_release);
+    interrupt_restore(flags);
+}
+
+bool intr_context_sample(unsigned cpu, struct intr_context *sample)
+{
+    atomic_uint *seq = &intr_slots[cpu].seq;
+    unsigned s = atomic_load_explicit(seq, memory_order_acquire);
+
+    if (s & 1)
+        return false;
+    *sample = intr_context_load(cpu);
+    atomic_thread_fence(memory_order_acquire);
+    return s == atomic_load_explicit(seq, memory_order_relaxed);
+}
+
+static void intr_context_mark(unsigned cpu,
+                              unsigned depth,
+                              int level,
+                              const thread_t *ist)
+{
+    intr_context_publish(
+        cpu, (struct intr_context) {
+                 .depth = depth,
+                 .level_plus_one = (unsigned) (level + 1),
+                 .ist_pid = ist && ist->process ? ist->process->pid : 0,
+                 .ist_tid = ist ? ist->tid + 1 : 0,
+             });
+}
+#else
+#define intr_context_mark(cpu, depth, level, ist) ((void) 0)
+#endif
+
+/* Enter and leave interrupt context on inkernel, the count intrevent_flush
+ * waits on before an attachment or thread the handlers use is freed. The flush
+ * unlinks, then fences and reads the count; for that to prove no handler still
+ * holds the entry, a handler's reads of the level queue must not be performed
+ * before its increment, nor after its decrement. Acquire on the increment and
+ * release on the decrement order those accesses.
+ */
+static inline void inkernel_intr_enter(unsigned cpu, struct intr_context *outer)
+{
+    (void) __atomic_fetch_add(&inkernel, 1, __ATOMIC_ACQUIRE);
+    get_pcpu()->pc_intr_depth++;
+#ifdef INTR_CONTEXT_DIAGNOSTICS
+    *outer = intr_context_load(cpu);
+    intr_context_mark(cpu, outer->depth + 1, -1, NULL);
+#endif
+}
+
+static inline void inkernel_intr_leave(unsigned cpu,
+                                       const struct intr_context *outer)
+{
+#ifdef INTR_CONTEXT_DIAGNOSTICS
+    intr_context_publish(cpu, *outer);
+#endif
+    get_pcpu()->pc_intr_depth--;
+    (void) __atomic_fetch_sub(&inkernel, 1, __ATOMIC_RELEASE);
+}
+
+/* Retry stale translations, and record the first store to a tracked page. A
+ * valid AP read-only mapping without PTE_SW_WRITE remains a real fault.
+ */
+static bool user_fault_stale(uintptr_t va, unsigned ec, uint64_t esr)
+{
+    pagetable_t pgdir = PA_TO_VA(cpu_page_table_root());
+    int level;
+    pte_t e, *pte;
+    unsigned need = PTE_U | PTE_R;
+    bool store = (ec == 0x24 || ec == 0x25) && (esr & (1UL << 6));
+
+    if (va >= MAXVA || (esr & 63) < 4 || (esr & 63) > 15 || ec == 0x21)
+        return false;
+    pte = pte_walk_lookup_leaf(pgdir, va, &level, &e);
+    if (!pte || !(e & (1UL << 10)))
+        return false;
+    if (ec == 0x20)
+        need = PTE_U | PTE_X;
+    else if (store)
+        need |= PTE_W;
+    if (store && level == 0 && pte_refresh_marked(e)) {
+        /* EL0 faults already hold as_slock. An EL1 store through a user address
+         * may also have taken it before the fault.
+         */
+        if (as_slock.owner_hart == get_cpunum()) {
+            e = page_refresh_break(pte, PTE_W | PTE_D);
+        } else {
+            unsigned long flags = kspinlock_lock_irqsave(&as_slock);
+
+            e = page_refresh_break(pte, PTE_W | PTE_D);
+            kspinlock_unlock_irqrestore(&as_slock, flags);
+        }
+    }
+    if ((cpu_pte_prot(e) & need) != need)
+        return false;
+    if (store && level == 0 && (e & PTE_SW_TRK)) {
+        const pte_t want = PTE_V | PTE_SW_TRK | PTE_SW_WRITE | (1UL << 6);
+        while ((e & want) == want &&
+               !__atomic_compare_exchange_n(pte, &e, (e | PTE_D) & ~(1UL << 7),
+                                            false, __ATOMIC_ACQ_REL,
+                                            __ATOMIC_RELAXED))
+            ;
+    }
+    cpu_tlb_flush();
+    return true;
+}
+
+static void peripheral_interrupts(void)
+{
+    volatile uint32_t *ic = (void *) (KERNEL_VIRT_BASE + 0x3f00b200);
+    uint32_t pending[] = {ic[1], ic[2], ic[0] & 0xff};
+    for (unsigned bank = 0; bank < 3; bank++) {
+        while (pending[bank]) {
+            unsigned bit = (unsigned) __builtin_ctz(pending[bank]);
+            pending[bank] &= pending[bank] - 1;
+            unsigned vector = 32 + bank * 32 + bit;
+            int level = get_interrupt_level(NULL, vector);
+            if (level < 0)
+                continue;
+            intr_level_t *ilp = &interrupt_level[level];
+
+            /* A level remains masked until its owner clears the device and
+             * explicitly unmasks it; BCM2835 has no PLIC claim/complete.
+             */
+            intr_context_mark(get_cpunum(), get_pcpu()->pc_intr_depth, level,
+                              NULL);
+            interrupt_t *head =
+                interrupt_mask_claim((unsigned) level, (int) (bank * 32 + bit));
+            CRASHCHECK(intr_get());
+            for (interrupt_t *itp = head; itp; itp = itp->next) {
+                itp->fire_count++;
+                _TRACE_IRQ_CLAIM(ilp, itp);
+                CRASHCHECK(intr_get());
+                if (itp->kind == INTR_KIND_THREAD && itp->thread) {
+                    thread_t *target = itp->thread;
+                    intr_context_mark(get_cpunum(), get_pcpu()->pc_intr_depth,
+                                      level, target);
+                    inject_irq_target_stall(itp, target);
+                    interrupt_ist_wake(target, get_active_thread(get_cpunum()),
+                                       itp->flags & RTMUX_INTR_FLAGS_PROCESS);
+                    intr_context_mark(get_cpunum(), get_pcpu()->pc_intr_depth,
+                                      level, NULL);
+                } else if (itp->kind == INTR_KIND_EVENT) {
+                    sigevent_deliver_inline(&itp->event, itp->thread,
+                                            itp->nresv);
+                }
+                if (itp->thread)
+                    inject_irq_dispatch_stall(itp->thread->process);
+            }
+        }
+    }
+}
+
+void aarch64_exception(CPU_REGISTERS *r, unsigned irq)
+{
+    unsigned cpu = get_cpunum();
+    thread_t *act = get_active_thread(cpu);
+    bool user = (r->pstate & 15) == 0;
+    uint64_t esr, far;
+    __asm__ volatile("mrs %0,esr_el1; mrs %1,far_el1" : "=r"(esr), "=r"(far));
+    unsigned ec = (unsigned) (esr >> 26);
+    if (user && act)
+        act->reg = *r;
+    if (irq) {
+        struct intr_context outer = {0};
+        uint8_t heap_ctx = rt_heap_ctx_enter(cpu, RT_HEAP_CTX_TIMER);
+        bool rcu_reader = in_kcall_get_self() == 0;
+        inkernel_intr_enter(cpu, &outer);
+        if (rcu_reader)
+            rcu_sched_reader_enter();
+
+        /* Match the RISC-V IRQ dispatch: nested scheduler unlocks must not
+         * enable interrupts before all deferred timer events are delivered.
+         */
+        pcpu_array[cpu].pc_kspin_depth++;
+#if defined(CONFIG_INSTRUMENTATION)
+        irqoff_open(LOCK_CLASS_INTREVENT);
+#endif
+        uint32_t source =
+            *(volatile uint32_t *) (KERNEL_VIRT_BASE + 0x40000060 + cpu * 4);
+        if (source & 16) {
+            *(volatile uint32_t *) (KERNEL_VIRT_BASE + 0x400000c0 + cpu * 16) =
+                ~0U;
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+        unsigned cmds = atomic_exchange_explicit(&pcpu_array[cpu].pc_ipicmds, 0,
+                                                 memory_order_acquire);
+        if (cmds)
+            pcpu_array[cpu].pc_ipi_handler_count++;
+        if (cmds & IPI_TLB_FLUSH) {
+            unsigned req = atomic_load_explicit(
+                &pcpu_array[cpu].pc_tlb_flush_req, memory_order_acquire);
+            cpu_tlb_flush();
+            atomic_store_explicit(&pcpu_array[cpu].pc_tlb_flush_done, req,
+                                  memory_order_release);
+        }
+        if (cmds & IPI_TLB_SAFE) {
+            extern void set_safe_as(unsigned);
+            set_safe_as(cpu);
+        }
+        if (cmds & IPI_CLOCK_LOAD)
+            arch_timer_reload(qtimeptr);
+        if (cmds & IPI_CRASH)
+            crash_quiesce_self();
+        if (cmds & IPI_PARKIT) {
+            uint64_t bit = 1ULL << cpu;
+            __atomic_store_n(&pcpu_array[cpu].pc_alive, false,
+                             __ATOMIC_RELEASE);
+            __atomic_and_fetch(&online_cpu_mask, ~bit, __ATOMIC_RELEASE);
+            __atomic_and_fetch(&legal_cpu_bitmask, ~bit, __ATOMIC_RELEASE);
+            halt();
+        }
+#ifdef CONFIG_DEBUG_INJECT
+        if (cmds & IPI_DEBUG_SPIN) {
+            uint32_t ms = pcpu_array[cpu].pc_inject_spin_ms;
+            uint64_t end =
+                r_time() + (uint64_t) ms * (qtimeptr->cycles_per_sec / 1000);
+
+            inject_spin_begin();
+            if (pcpu_array[cpu].pc_inject_hold_console) {
+                kprintf_inject_hold(ms);
+            } else {
+                while (ms == UINT32_MAX || r_time() < end)
+                    ;
+            }
+            inject_spin_end();
+        }
+#endif
+        if (cmds & IPI_RESCHED) {
+            thread_t *cur = get_active_thread(cpu);
+            if (cur)
+                atomic_fetch_or_explicit(&cur->async_flags,
+                                         RTMUX_ATF_SMP_RESCHED,
+                                         memory_order_release);
+        }
+        if (source & 8) {
+            extern _Atomic uint64_t stimer_intr_count[];
+            atomic_fetch_add_explicit(&stimer_intr_count[cpu], 1,
+                                      memory_order_relaxed);
+#ifdef CONFIG_STALL_DETECTOR
+            atomic_fetch_add_explicit(&pcpu_array[cpu].pc_timer_progress, 1,
+                                      memory_order_relaxed);
+            hartwatch_tick();
+#endif
+            if (in_kernel_context() || !pcpu_array[cpu].pc_alive)
+                arch_timer_reload(qtimeptr);
+            else {
+                for (interrupt_t *itp = interrupt_level[0].queue; itp;
+                     itp = itp->next) {
+                    itp->fire_count++;
+                    if (itp->handler)
+                        (void) itp->handler(itp->area, itp->id);
+                }
+            }
+        }
+        if (source & (1U << 8)) {
+            interrupt_disable();
+            peripheral_interrupts();
+        }
+        CRASHCHECK(intr_get());
+#if defined(CONFIG_INSTRUMENTATION)
+        irqoff_close();
+#endif
+        pcpu_array[cpu].pc_kspin_depth--;
+        if (rcu_reader)
+            rcu_sched_reader_exit();
+        inkernel_intr_leave(cpu, &outer);
+        rt_heap_ctx_leave(cpu, heap_ctx);
+        if (user) {
+            thread_t *cur = get_active_thread(cpu);
+            bool same = cur && cur == act;
+            bool pending = atomic_load_explicit(&prio_defer_pending[cpu],
+                                                memory_order_relaxed);
+            unsigned resched =
+                same ? atomic_load_explicit(&cur->async_flags,
+                                            memory_order_acquire) &
+                           (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)
+                     : 0;
+
+            /* Every EL0 interrupt return settles through kernel_exit. */
+            if (same && pending && !resched && inject_busy_gate(cur))
+                inject_busy_return(true);
+            in_kcall_inc();
+            in_kcall_phase(IN_KCALL_PHASE_DISPATCH);
+            kernel_exit();
+        }
+        return;
+    }
+    if (ec == 0x15 && user && act) {
+        uint64_t number = r->gpr[8];
+        unsigned num = number < __KSYS_BAD ? (unsigned) number : __KSYS_BAD;
+        union kcall_args kargs;
+        memset(&kargs, 0, sizeof(kargs));
+        uintptr_t *kap = (uintptr_t *) &kargs;
+        for (unsigned i = 0; i < 6; i++)
+            kap[i] = act->kcall_c_args[i] = r->gpr[i];
+        in_kcall_inc();
+        xfer_begin_call(act, num);
+        if (num >= __KSYS_BAD) {
+            SETREGSTATUS(&act->reg, -ENOSYS);
+            kernel_exit();
+        }
+        if (act->internal_flags & RTMUX_ITF_CANCEL_POSTED)
+            thread_cancel_posted_refresh(act);
+        act->syscall = (int) num;
+        in_kcall_phase(num == __KSYS_PRIV ? priv_call_phase((unsigned) kap[0])
+                                          : (int) num);
+        __atomic_store_n(&pcpu_array[cpu].pc_syscall, (int) num,
+                         __ATOMIC_RELEASE);
+        SETREGSTATUS(&act->reg, 0);
+        REGTYPE(&act->reg) = num;
+        atomic_clr(&act->flags,
+                   RTMUX_FLG_THR_KCALL_ERR_SET | RTMUX_FLG_THR_BUFF_MSG);
+        interrupt_enable();
+
+        /* Match the shared RISC-V kcall trace contract: snapshot identity
+         * before a handler may reap its caller, and exclude peer wait time.
+         */
+        unsigned kcall_tr = _TRACE_KCALL_ARMED(num);
+        uint32_t kcall_pid = kcall_tr ? _TRACE_KCALL_PID(act) : 0U;
+        uint32_t kcall_tid = kcall_tr ? _TRACE_KCALL_TID(act) : 0U;
+        uint64_t kcall_t0 = _TRACE_KCALL_TICKS(kcall_tr);
+        int ret = ksys_call_table[num](act, &kargs);
+        _TRACE_KCALL_EMIT(kcall_pid, kcall_tid, num, kcall_t0);
+        lookup_rcvid_release();
+        if (ret != ENOERROR) {
+            bool displaced =
+                get_active_thread(cpu) != act || act->state != STATE_RUNNING;
+            if (!displaced)
+                SETREGSTATUS(&act->reg, -(long) ret);
+            inject_note_sched_return(
+                act,
+                displaced || (act->internal_flags & RTMUX_ITF_YIELD_TAIL) != 0);
+        }
+        kernel_exit();
+    }
+    if ((ec == 0x20 || ec == 0x21 || ec == 0x24 || ec == 0x25) &&
+        user_fault_stale(far, ec, esr))
+        return;
+    if (!user && (ec == 0x25 || ec == 0x21) && far < KERNEL_VIRT_BASE) {
+        const struct fault_handlers *fh = pcpu_array[cpu].pc_xfer_handlers;
+        if (fh && fh->fault)
+            fh->fault(act, r, (esr & (1UL << 6)) ? SIGCODE_STORE : 0);
+    }
+    if (user && act) {
+        KPRINTF_RATELIMITED(
+            "AArch64 user fault pid=%d tid=%u pc=%lx far=%lx esr=%lx\n",
+            act->process->pid, act->tid, r->pc, far, esr);
+        int sig = (ec == 0x20 || ec == 0x24) ? SIGSEGV : SIGILL;
+        if (sig == SIGSEGV && far < MAXVA &&
+            pte_walk_past_end(PA_TO_VA(cpu_page_table_root()), far))
+            sig = SIGBUS;
+        in_kcall_inc();
+        in_kcall_phase(IN_KCALL_PHASE_FAULT);
+        usr_fault(sig | ((sig == SIGBUS ? BUS_ADRERR : SEGV_MAPERR) << 8) |
+                      (FLTPAGE << 16),
+                  act, far);
+        kernel_exit();
+    }
+    kprintf(
+        "AArch64 KERNEL FAULT cpu=%u pc=%lx lr=%lx sp=%lx far=%lx esr=%lx\n",
+        cpu, r->pc, r->gpr[30], r->gpr[31], far, esr);
+    halt();
+}

@@ -2,6 +2,10 @@
 #ifndef RTMUX_AARCH64_PAGING_H
 #define RTMUX_AARCH64_PAGING_H
 #define KERNEL_VIRT_BASE 0xffffffc000000000UL
+#ifndef PA_TO_VA
+#define PA_TO_VA(pa) ((void *) ((uintptr_t) (pa) + KERNEL_VIRT_BASE))
+#define VA_TO_PA(va) ((uint64_t) ((uintptr_t) (va) - KERNEL_VIRT_BASE))
+#endif
 #define PGSIZE 4096UL
 #define PGSHIFT 12
 #define PGROUNDUP(x) (((x) + PGSIZE - 1) & ~(PGSIZE - 1))
@@ -20,9 +24,18 @@
 #define PTE_U 16UL
 #define PTE_G 32UL
 #define PTE_A 64UL
-#define PTE_D 128UL
+#define PTE_D (1UL << 56)
 /* Software bit on table descriptors: page allocated by pa_alloc. */
 #define PTE_SW_PA (1UL << 55)
+#define PTE_SW_TRK (1UL << 57)
+#define PTE_SW_BUS (1UL << 58)
+/* Bit 58 marks a refresh on a valid leaf and SIGBUS on an invalid one. */
+#define PTE_SW_WP (1UL << 58)
+#define PTE_SW_WRITE (1UL << 55) /* leaf; SW_PA uses this bit in tables */
+#define PTE_TRACK_WRITE PTE_SW_WRITE
+#define PTE_PADDR_BITS 0x0000fffffffff000UL
+#define PTE_FLAG_BITS \
+    (0xfe3UL | (3UL << 53) | PTE_D | PTE_SW_TRK | PTE_SW_WRITE | PTE_SW_WP)
 /* Native descriptor access. */
 #define PTE2PA(p) ((p) & 0x0000fffffffff000UL)
 #define PA2PTE(p) ((uint64_t) (p) & 0x0000fffffffff000UL)
@@ -34,6 +47,12 @@
 typedef uint64_t pde_t;
 typedef uint64_t pte_t;
 typedef uint64_t *pagetable_t;
+static inline int pte_refresh_marked(pte_t e)
+{
+    const pte_t want = PTE_V | (1UL << 6) | PTE_SW_TRK | PTE_SW_WP;
+
+    return (e & want) == want;
+}
 static inline int cpu_pte_leaf(pte_t p, int level)
 {
     return (p & 1) && (level == 0 || !(p & 2));
@@ -43,10 +62,12 @@ static inline unsigned cpu_pte_prot(pte_t p)
     if (!(p & 1))
         return 0;
     unsigned f = PTE_R;
-    if (!(p & 128))
+    if (!(p & 128) || (p & PTE_SW_WRITE))
         f |= PTE_W;
     if (!(p & (1UL << 54)))
         f |= PTE_X;
+    if (p & (1UL << 6))
+        f |= PTE_U;
     return f;
 }
 /* AF, inner-shareable normal memory; AP/UXN/PXN enforce EL0 permissions. */
@@ -62,5 +83,9 @@ static inline pte_t aarch64_page_attrs(unsigned f)
     if (!(f & PTE_X))
         p |= (3UL << 53);
     return p;
+}
+static inline pte_t cpu_pte_test_block(void)
+{
+    return aarch64_page_attrs(PTE_R | PTE_U) & ~2UL;
 }
 #endif

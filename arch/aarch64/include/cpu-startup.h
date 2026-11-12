@@ -15,7 +15,8 @@
 #define _AARCH64_CPU_STARTUP_H
 
 /* Startup retains an identity alias for physical allocations. Linked symbols
- * live in the high kernel mapping and require STARTUP_V2P. */
+ * live in the high kernel mapping and require STARTUP_V2P.
+ */
 #define STARTUP_PADDR_BIAS 0
 #define STARTUP_V2P(v) ((paddr_t) (v) - 0xffffffc000000000UL)
 

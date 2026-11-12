@@ -272,6 +272,12 @@ HOST_TESTS += page-zero-test
 page-zero-test_DEPS = ../../kernel/include/page-zero.h
 page-zero-test_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS)
 
+HOST_TESTS += aarch64-pte-test
+aarch64-pte-test_DEPS = ../../internal/include/pte-op.h \
+                        ../../arch/aarch64/include/pte-walk.h \
+                        ../../arch/aarch64/include/cpu-paging.h
+aarch64-pte-test_FLAGS = -I../../arch/aarch64/include -iquote ../../internal/include $(HOST_CFLAGS)
+
 # libc strftime against the host headers, renamed so the host copy is never
 # called. When the host compiler supports AddressSanitizer a second build runs
 # with it, so a byte touched outside the arguments fails host-tests.

@@ -5,7 +5,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/* cpu-pgtable.h — Sv39 page table management interface
+/*
+ * cpu-pgtable.h — AArch64 page table management interface
  *
  * License: Apache 2.0
  */
@@ -24,6 +25,23 @@ int cpu_map_pages(pagetable_t pgdir,
                   paddr_t pa,
                   size_t size,
                   uint64_t pte_flags);
+
+void cpu_pgtable_page_release(void *va, unsigned kind);
+
+/* RAM is normal memory; peripheral mappings use the Device attribute. */
+static inline int cpu_pte_attr(paddr_t pa, paddr_t len, uint64_t *attr)
+{
+    if (len && pa < 0x3f000000UL && len <= 0x3f000000UL - pa) {
+        *attr = 1UL << 2;
+        return 0;
+    }
+    if (len && pa >= 0x3f000000UL && pa < 0x40100000UL &&
+        len <= 0x40100000UL - pa) {
+        *attr = 0;
+        return 0;
+    }
+    return -1;
+}
 
 /* Free a page table tree (walk and free all levels) */
 void cpu_pgdir_free(pagetable_t pgdir);
