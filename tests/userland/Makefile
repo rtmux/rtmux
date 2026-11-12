@@ -19,6 +19,9 @@ OBJS = $(SRCS:%.c=$(OBJDIR)/%.o)
 PROBE_OBJS = $(addprefix $(OBJDIR)/, crypttest.o setuid-probe.o preload-probe.o \
                                      sync-ignore.o slow-server.o no-syschan.o \
                                      auxv-probe.o vi-save-reset.o)
+ifeq ($(ARCH),aarch64)
+OBJS += $(OBJDIR)/fp-aarch64.o
+endif
 PROG = $(BUILD_BASE)/syscall_testing
 CRYPTTEST = $(BUILD_BASE)/crypttest
 
@@ -62,6 +65,11 @@ $(OBJDIR)/%.o: %.c test.h
 	@mkdir -p $(@D)
 	$(msg) CC $@
 	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
+
+$(OBJDIR)/%.o: %.S
+	@mkdir -p $(@D)
+	$(msg) AS $@
+	$(Q)$(CC) $(ASFLAGS) $(DEPFLAGS) -c -o $@ $<
 
 $(PROG): $(OBJS) $(CRT0_O) $(LIBC_SO)
 	@mkdir -p $(@D)
@@ -177,6 +185,10 @@ INSTALL_BIN = syscall_testing \
               rt-latency/pte-span \
               lock-rank-stress/lock-rank-stress \
               namespace-roundtrip/namespace-roundtrip
+
+ifeq ($(ARCH),aarch64)
+INSTALL_BIN := $(filter-out rt-latency/icount-gate,$(INSTALL_BIN))
+endif
 
 install: all
 	$(Q)mkdir -p $(INITRAMFS_DIR)/bin
