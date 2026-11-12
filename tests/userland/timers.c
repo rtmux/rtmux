@@ -1163,7 +1163,8 @@ static bool cputime_clock_resolves_bursts(void)
     if (cmdline_has_icount())
         return true;
     return sys_file_line("/sys/board", board, sizeof board) &&
-           strcmp(board, "unknown\n") != 0 && !strstr(board, "riscv-virtio");
+           strcmp(board, "unknown\n") != 0 && !strstr(board, "riscv-virtio") &&
+           !strstr(board, "qemu,raspi3b");
 }
 
 static void test_cputime_short_bursts(void)
@@ -3026,7 +3027,11 @@ static uint64_t free_held_ticks(void)
 {
     uint64_t t;
 
+#ifdef __aarch64__
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
+#else
     __asm__ volatile("rdtime %0" : "=r"(t));
+#endif
     return t;
 }
 
