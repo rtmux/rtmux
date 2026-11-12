@@ -40,7 +40,7 @@ bad=$(
     grep -Ev '^tests/userland/rt-abuse\.c:' |
     grep -Ev '^tests/userland/rt-latency/(irq-latency|irq-notify|lkl-contain-test|lkl-iommu-probe|preempt-latency|tracelogger)\.c:' |
     grep -Ev '^userland/dev-nvme/main\.c:' |
-    grep -Ev '^userland/dev-serial-(8250|sifive)/main\.c:' || true
+    grep -Ev '^userland/dev-serial-(8250|sifive|pl011)/main\.c:' || true
 )
 
 if test -n "$bad"; then
@@ -540,7 +540,7 @@ END { exit !(call && flags && call < flags) }
     exit 1
 fi
 
-for driver in userland/dev-serial-8250/main.c userland/dev-serial-sifive/main.c; do
+for driver in userland/dev-serial-8250/main.c userland/dev-serial-sifive/main.c userland/dev-serial-pl011/main.c; do
     if grep -q 'hwinfo_find_device\|rtmux_hwres_claim_range(' "$driver"; then
         echo "MAP_PHYS inventory: $driver must not self-discover or self-claim MMIO" >&2
         exit 1
