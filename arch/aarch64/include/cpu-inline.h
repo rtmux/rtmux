@@ -38,6 +38,14 @@ static inline uint64_t r_time(void)
     __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
     return v;
 }
+
+/* Complete prior loads before the ISB and counter read in r_time. */
+static inline uint64_t cpu_time_after_reads(void)
+{
+    __asm__ volatile("dsb ishld" ::: "memory");
+    return r_time();
+}
+
 static inline void interrupt_enable(void)
 {
     __asm__ volatile("msr daifclr, #2" ::: "memory");
@@ -72,7 +80,7 @@ static inline uintptr_t cpu_page_table_root(void)
 }
 static inline void cpu_tlb_flush(void)
 {
-    __asm__ volatile("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::: "memory");
+    __asm__ volatile("dsb ishst; tlbi vmalle1; dsb ish; isb" ::: "memory");
 }
 static inline void cpu_icache_sync(void)
 {
@@ -114,7 +122,7 @@ static inline void interrupt_restore(unsigned long enabled)
         interrupt_enable();
 }
 static inline void interrupt_unlock_restore(struct intrspin *s,
-                                           unsigned long enabled)
+                                            unsigned long enabled)
 {
     intrspin_release(s);
     interrupt_restore(enabled);
