@@ -29,7 +29,7 @@ static uint64_t prot_to_pte_bits(unsigned prot, bool track)
         flags |= PTE_X;
     bits = aarch64_page_attrs(flags) & ~(7UL << 2);
     if (!(prot & (PROT_READ | PROT_WRITE | PROT_EXEC)))
-        bits &= ~PTE_V;
+        bits = (bits & ~PTE_V) | PTE_SW_NONE;
     if (track) {
         bits |= PTE_SW_TRK;
         if (prot & PROT_WRITE)

@@ -31,11 +31,14 @@
 #define PTE_SW_BUS (1UL << 58)
 /* Bit 58 marks a refresh on a valid leaf and SIGBUS on an invalid one. */
 #define PTE_SW_WP (1UL << 58)
+/* Resident PROT_NONE page: used only while the descriptor is invalid. */
+#define PTE_SW_NONE (1UL << 59)
 #define PTE_SW_WRITE (1UL << 55) /* leaf; SW_PA uses this bit in tables */
 #define PTE_TRACK_WRITE PTE_SW_WRITE
 #define PTE_PADDR_BITS 0x0000fffffffff000UL
-#define PTE_FLAG_BITS \
-    (0xfe3UL | (3UL << 53) | PTE_D | PTE_SW_TRK | PTE_SW_WRITE | PTE_SW_WP)
+#define PTE_FLAG_BITS                                                          \
+    (0xfe3UL | (3UL << 53) | PTE_D | PTE_SW_TRK | PTE_SW_WRITE | PTE_SW_NONE | \
+     PTE_SW_WP)
 /* Native descriptor access. */
 #define PTE2PA(p) ((p) & 0x0000fffffffff000UL)
 #define PA2PTE(p) ((uint64_t) (p) & 0x0000fffffffff000UL)
