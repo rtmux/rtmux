@@ -30,6 +30,20 @@
             wfi(); \
     } while (0)
 
+static inline void *cpu_get_tls(void)
+{
+    void *tls;
+    __asm__("mv %0, tp" : "=r"(tls));
+    return tls;
+}
+
+static inline uint64_t r_sp(void)
+{
+    uint64_t sp;
+    __asm__ volatile("mv %0, sp" : "=r"(sp));
+    return sp;
+}
+
 #define SSTATUS_SUM (1UL << 18)
 #define SSTATUS_FS (3UL << 13)
 #define SSTATUS_FS_OFF (0UL << 13) /* FP instructions trap */
