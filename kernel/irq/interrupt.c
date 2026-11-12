@@ -78,8 +78,10 @@ static int interrupt_attach_kcall(thread_t *act,
         return -1;
     }
 
-    /* Claim this hart as owner before unmasking, so SENABLE routes here. */
-    cpu = get_cpunum();
+    /* Keep a fixed delivery CPU supplied by the controller; otherwise claim the
+     * attaching CPU. Publish the owner before unmasking the source.
+     */
+    cpu = itp->owner_hart != 0xff ? itp->owner_hart : get_cpunum();
     itp->owner_hart = (uint8_t) cpu;
     {
         extern __attribute__((weak)) void plic_set_owner_hart(int irq,
