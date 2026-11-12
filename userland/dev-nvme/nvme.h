@@ -289,6 +289,8 @@ static inline void nvme_doorbell_fence(void)
 {
 #ifdef __riscv
     __asm__ __volatile__("fence w,o" ::: "memory");
+#elif defined(__aarch64__)
+    __asm__ __volatile__("dmb osh" ::: "memory");
 #else
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
@@ -301,6 +303,8 @@ static inline void nvme_completion_fence(void)
 {
 #ifdef __riscv
     __asm__ __volatile__("fence rw,rw" ::: "memory");
+#elif defined(__aarch64__)
+    __asm__ __volatile__("dmb osh" ::: "memory");
 #else
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
