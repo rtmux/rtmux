@@ -2683,6 +2683,18 @@ int main(int argc, char *argv[])
         return soak_census_fixture(1) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     if (argc == 5 && !strcmp(argv[1], "--rt-abuse-server"))
         return rt_abuse_server(argv[2], argv[3], argv[4]);
+    if (argc == 2 && !strcmp(argv[1], "--mprotect-none-restore")) {
+        volatile uint32_t *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                                    MAP_ANON | MAP_SHARED, NOFD, 0);
+
+        if (p == MAP_FAILED)
+            _exit(41);
+        p[0] = 0x9e3779b9U;
+        if (mprotect((void *) p, 4096, PROT_NONE) == -1 ||
+            mprotect((void *) p, 4096, PROT_READ | PROT_WRITE) == -1)
+            _exit(40);
+        _exit(p[0] == 0x9e3779b9U ? 0 : 42);
+    }
     if (argc == 2 && (!strcmp(argv[1], "--fault-mprotect-ro") ||
                       !strcmp(argv[1], "--mprotect-ro-readable"))) {
         /* Two halves of the page-isolation proof dev-nvme relies on to make its

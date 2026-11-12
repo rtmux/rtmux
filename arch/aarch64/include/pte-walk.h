@@ -400,7 +400,7 @@ static inline int pte_walk_manip_pages(pagetable_t pgdir,
                     pte[i] = op == PTE_OP_BAD ? PTE_SW_BUS : 0;
                     if (!(old & PTE_V))
                         continue;
-                } else if (pte[i] & (PTE_V | PTE_SW_TRK)) {
+                } else if (pte[i] & (PTE_V | PTE_SW_TRK | PTE_SW_NONE)) {
                     /* A tracked entry keeps the dirty bit it has when the new
                      * value goes in: the fault handler may set it meanwhile.
                      */

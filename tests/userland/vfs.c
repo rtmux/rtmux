@@ -9021,6 +9021,24 @@ static void test_spawn_fault_reports_sigsegv(void)
           "faulting child must report WIFSIGNALED/SIGSEGV to waitpid");
 }
 
+static void test_mprotect_none_restore(void)
+{
+    char *argv[] = {"syscall_testing", "--mprotect-none-restore", NULL};
+    pid_t pid;
+    int status = 0;
+    int rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+
+    if (rc != EOK) {
+        test_fail("mprotect PROT_NONE restore fixture", strerror(rc));
+        return;
+    }
+    bool exited = wait_child_exit(pid, &status, 500);
+
+    check(exited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "mprotect PROT_NONE restores access and contents",
+          "anonymous RW page must retain its value after NONE and back to RW");
+}
+
 static void test_mprotect_readonly_rejects_write(void)
 {
     char *pos_argv[] = {"syscall_testing", "--mprotect-ro-readable", NULL};
@@ -15554,6 +15572,7 @@ void test_vfs(void)
     test_spawn_returns_wait_handle();
     test_spawn_missing_binary_is_unobservable();
     test_spawn_fault_reports_sigsegv();
+    test_mprotect_none_restore();
     test_mprotect_readonly_rejects_write();
     test_mmap_rejects_nocache_in_flags();
     test_spawn_file_actions_addopen();
