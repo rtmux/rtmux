@@ -37,38 +37,14 @@
 #include <devctl/tty.h>
 #include <sys/ioserv-devctl.h>
 #include "serial.h"
+#include "serial-rxbuf.h"
 
 /* Notification code used by the IST to notify the dispatch thread. */
 #define NOTIFICATION_CODE_RX (_NOTIFICATION_CODE_MINAVAIL + 1)
 
-#define RTMUX_SERIAL_RXBUF_SIZE 256
-
-/* The raw RX ring: the IST writes bytes with rxbuf_put(); the dispatch thread
- * consumes them through rxbuf_get() before the line discipline cooks them.
- */
-static uint8_t rxbuf[RTMUX_SERIAL_RXBUF_SIZE];
-static volatile unsigned rx_head;
-static volatile unsigned rx_tail;
-
-static int rxbuf_get(void)
-{
-    uint8_t c;
-
-    if (rx_head == rx_tail)
-        return -1;
-    c = rxbuf[rx_tail % RTMUX_SERIAL_RXBUF_SIZE];
-    rx_tail++;
-    return c;
-}
-
 void rxbuf_put(uint8_t c)
 {
-    unsigned next = rx_head + 1;
-
-    if ((next - rx_tail) <= RTMUX_SERIAL_RXBUF_SIZE) {
-        rxbuf[rx_head % RTMUX_SERIAL_RXBUF_SIZE] = c;
-        rx_head = next;
-    }
+    rxbuf_push(c);
 }
 
 static const char *serial_name; /* the driver's, for its messages */

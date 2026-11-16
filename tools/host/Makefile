@@ -204,10 +204,15 @@ fdmem-index-test_FLAGS = -I../../servers/roottask/include $(HOST_CFLAGS)
 SERIAL_DIR = ../../userland/dev-serial-common
 HOST_TESTS += serial-reply-test
 serial-reply-test_SRCS = ../../lib/libc/ioserv/notify-list.c ../../lib/libc/ioserv/tty-ldisc.c
-serial-reply-test_DEPS = $(SERIAL_DIR)/serial.c ../../internal/include/sys/ioserv-tty.h \
+serial-reply-test_DEPS = $(SERIAL_DIR)/serial.c $(SERIAL_DIR)/serial-rxbuf.h \
+                         ../../internal/include/sys/ioserv-tty.h \
                          ../../internal/include/sys/ioserv-ldisc.h ../../include/termios.h
 serial-reply-test_FLAGS = -I$(SERIAL_DIR) -I../../include -I../../internal/include \
                           $(HOST_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+
+HOST_TESTS += serial-rxbuf-test
+serial-rxbuf-test_DEPS = $(SERIAL_DIR)/serial-rxbuf.h
+serial-rxbuf-test_FLAGS = -I$(SERIAL_DIR) $(HOST_CFLAGS) -pthread
 
 # libc confstr() against a stubbed roottask whose reply holds a few bytes, so a
 # value needs many continuation requests.
