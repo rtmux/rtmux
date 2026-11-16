@@ -11,36 +11,41 @@
 #define RTMUX_DEVC_COMMON_SERIAL_RXBUF_H
 
 #include <stdint.h>
+#include <stdatomic.h>
 
 #define RTMUX_SERIAL_RXBUF_SIZE 256
 
 static uint8_t rxbuf[RTMUX_SERIAL_RXBUF_SIZE];
-static volatile unsigned rx_head;
-static volatile unsigned rx_tail;
+static _Atomic unsigned rx_head;
+static _Atomic unsigned rx_tail;
 
 static inline int rxbuf_empty(void)
 {
-    return rx_head == rx_tail;
+    return atomic_load_explicit(&rx_head, memory_order_acquire) ==
+           atomic_load_explicit(&rx_tail, memory_order_relaxed);
 }
 
 static int rxbuf_get(void)
 {
+    unsigned tail = atomic_load_explicit(&rx_tail, memory_order_relaxed);
     uint8_t c;
 
-    if (rxbuf_empty())
+    if (tail == atomic_load_explicit(&rx_head, memory_order_acquire))
         return -1;
-    c = rxbuf[rx_tail % RTMUX_SERIAL_RXBUF_SIZE];
-    rx_tail++;
+    c = rxbuf[tail % RTMUX_SERIAL_RXBUF_SIZE];
+    atomic_store_explicit(&rx_tail, tail + 1, memory_order_release);
     return c;
 }
 
 static void rxbuf_put(uint8_t c)
 {
-    unsigned next = rx_head + 1;
+    unsigned head = atomic_load_explicit(&rx_head, memory_order_relaxed);
+    unsigned next = head + 1;
+    unsigned tail = atomic_load_explicit(&rx_tail, memory_order_acquire);
 
-    if ((next - rx_tail) <= RTMUX_SERIAL_RXBUF_SIZE) {
-        rxbuf[rx_head % RTMUX_SERIAL_RXBUF_SIZE] = c;
-        rx_head = next;
+    if ((next - tail) <= RTMUX_SERIAL_RXBUF_SIZE) {
+        rxbuf[head % RTMUX_SERIAL_RXBUF_SIZE] = c;
+        atomic_store_explicit(&rx_head, next, memory_order_release);
     }
 }
 

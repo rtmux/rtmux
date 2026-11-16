@@ -36,7 +36,7 @@ PROGS = $(BUILD_BASE)/mkasmoff $(BUILD_BASE)/mkromfs $(BUILD_BASE)/treeromfs \
         $(BUILD_BASE)/ldso-hash-test $(BUILD_BASE)/ldso-page-test \
         $(BUILD_BASE)/ldso-parse-test $(BUILD_BASE)/ldso-path-test \
         $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
-        $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
+        $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test $(BUILD_BASE)/serial-rxbuf-test \
         $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
         $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test $(BUILD_BASE)/page-merge-test \
         $(BUILD_BASE)/aarch64-pte-test \
@@ -201,6 +201,11 @@ $(BUILD_BASE)/pci-args-test: $(TEST_DIR)/test-pci-args.c ../../servers/pci/args.
 	    -idirafter ../../lib/libc/internal -D_GNU_SOURCE -DLIBC_HOST_TEST \
 	    -pthread $(HOST_CFLAGS) -o $@ $(TEST_DIR)/test-pci-args.c \
 	    ../../servers/pci/args.c ../../lib/libc/stdlib/getopt.c
+
+$(BUILD_BASE)/serial-rxbuf-test: $(TEST_DIR)/test-serial-rxbuf.c ../../userland/dev-serial-common/serial-rxbuf.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -pthread -I../../userland/dev-serial-common -o $@ $<
 
 # The shared serial service is compiled against the tree's own headers with the
 # IPC calls stubbed (the host libc has no ssp/string.h, so fortify is off).
@@ -592,7 +597,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
             $(BUILD_BASE)/ldso-hash-test $(BUILD_BASE)/ldso-page-test \
             $(BUILD_BASE)/ldso-parse-test $(BUILD_BASE)/ldso-path-test \
             $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
-            $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
+            $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test $(BUILD_BASE)/serial-rxbuf-test \
             $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
             $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test $(BUILD_BASE)/page-merge-test \
             $(BUILD_BASE)/aarch64-pte-test \
@@ -633,6 +638,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/fdmem-index-test
 	$(Q)PYTHON="$(PYTHON)" sh $(TEST_DIR)/check-fdmem-index-mutation.sh $(HOST_CC)
 	$(Q)$(BUILD_BASE)/serial-reply-test
+	$(Q)$(BUILD_BASE)/serial-rxbuf-test
 	$(Q)$(BUILD_BASE)/confstr-test
 	$(Q)$(BUILD_BASE)/rtc-boot-time-test
 	$(Q)$(BUILD_BASE)/open-bind-test
