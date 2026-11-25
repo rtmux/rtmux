@@ -232,18 +232,33 @@ process_t *root_proc_lock(pid_t pid)
     return prp;
 }
 
-/* Make mutex priority-inheriting, for the locks a real-time client can wait on.
- * Boot, before the mutex is first used.
+/* Initialize mutex as priority-inheriting, for the locks a real-time client can
+ * wait on.
+ *
+ * Returns EOK or the error.
+ */
+int root_mutex_init_pi_r(pthread_mutex_t *mutex)
+{
+    pthread_mutexattr_t attr;
+    int status;
+
+    status = pthread_mutexattr_init(&attr);
+    if (status != EOK)
+        return status;
+    status = pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+    if (status == EOK)
+        status = pthread_mutex_init(mutex, &attr);
+    pthread_mutexattr_destroy(&attr);
+    return status;
+}
+
+/* As root_mutex_init_pi_r, at boot, before the mutex is first used, where a
+ * failure is fatal.
  */
 void root_mutex_init_pi(pthread_mutex_t *mutex)
 {
-    pthread_mutexattr_t attr;
-
-    if (pthread_mutexattr_init(&attr) != EOK ||
-        pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT) != EOK ||
-        pthread_mutex_init(mutex, &attr) != EOK)
+    if (root_mutex_init_pi_r(mutex) != EOK)
         crash();
-    pthread_mutexattr_destroy(&attr);
 }
 
 /* Release the lock taken by root_proc_lock for the given pid. Parameters:

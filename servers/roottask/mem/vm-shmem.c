@@ -82,10 +82,7 @@ int shmem_devctl(ioserv_context_t *ctp, io_devctl_t *msg, path_object_t *obp)
     switch ((unsigned) msg->i.devctl_cmd) {
     case DEVCTL_MEM_OBJECT_SET:
         r = 0;
-        if ((obp->mem.mm.flags & MM_SHMEM_SPECIAL) || obp->mem.mm.pmem) {
-            /* The object is already "special" */
-            r = -1;
-        } else if (connect_client_info(ctp->info.scoid, &info, 0) == -1) {
+        if (connect_client_info(ctp->info.scoid, &info, 0) == -1) {
             r = -1;
         } else if (!proc_isaccess(0, &ctp->info) &&
                    ((data->memobj.flags & (SHMCTL_ANON | SHMCTL_PHYS)) ==
@@ -96,9 +93,11 @@ int shmem_devctl(ioserv_context_t *ctp, io_devctl_t *msg, path_object_t *obp)
             r = -1;
         } else {
             memobj_lock(obp);
-            if ((obp->mem.mm.flags &
-                 (SHMCTL_PHYS | SHMCTL_GLOBAL | SHMCTL_HAS_SPECIAL)) &&
-                (info.cred.euid != 0)) {
+            if ((obp->mem.mm.flags & MM_SHMEM_SPECIAL) || obp->mem.mm.pmem) {
+                r = -1;
+            } else if ((obp->mem.mm.flags &
+                        (SHMCTL_PHYS | SHMCTL_GLOBAL | SHMCTL_HAS_SPECIAL)) &&
+                       (info.cred.euid != 0)) {
                 r = -1;
             } else {
                 obp->mem.mm.flags |=

@@ -332,8 +332,14 @@ int munmap_split_marks(address_t *adp, struct map_set *ms)
     int r;
 
     for (mm = ms->first; mm != ms->last->next; mm = mm->next) {
-        if (!mm->obj_ref ||
-            !(mm->obj_ref->obp->mem.mm.flags & MM_MEM_HAS_BAD_PAGE))
+        if (!mm->obj_ref)
+            continue;
+        path_object_t *obp = mm->obj_ref->obp;
+        int held = memobj_cond_lock(obp);
+        bool marked = (obp->mem.mm.flags & MM_MEM_HAS_BAD_PAGE) != 0;
+        if (!held)
+            memobj_unlock(obp);
+        if (!marked)
             continue;
         r = pte_split_marks(adp, mm->start, mm->end);
         if (r != EOK)

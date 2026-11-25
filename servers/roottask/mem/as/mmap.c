@@ -1073,6 +1073,16 @@ int as_mmap(pid_t pid,
 
     /* No demand paging: all pages are allocated upfront. */
     preload = size;
+#ifdef CONFIG_DEBUG_INJECT
+    if (pid == ROOTTASK_PID && obp->hdr.type == OBJECT_MEM_SHARED &&
+        obp->shmem.write_end) {
+        proc_pgrp_window(PGRP_WINDOW_WRITE_DEST);
+        if (mem_write_fails(PGRP_WRITE_FAIL_DEST)) {
+            r = ENOMEM;
+            goto fail7;
+        }
+    }
+#endif
     r = setup_mappings(pid, prp, prp_info_valid ? &prp_info : NULL, &ms,
                        (unsigned) flags, preload);
 

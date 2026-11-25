@@ -8,6 +8,7 @@
 #ifndef _ROOTTASK_ROOT_PROCESS_H
 #define _ROOTTASK_ROOT_PROCESS_H
 
+#include <pthread.h>
 #include <sys/types.h>
 #include <sys/siginfo.h>
 #include <private/root-proc-info.h>
@@ -130,6 +131,10 @@ typedef struct root_process_entry {
         uintptr_t rss;
     } rlimit;
     path_object_t *anon;
+
+    /* The memory-handle table: both reached only under memcap.c's mutex,
+     * through a slot tagged with the owner. See servers/roottask/mem/memcap.c.
+     */
     rtmux_cap_table_t mem_caps;
     rtmux_cap_slot_t *mem_cap_slots;
     uintptr_t tmap_base;

@@ -2091,6 +2091,8 @@ int main(int argc, char *argv[])
     }
     if (argc == 3 && !strcmp(argv[1], "--shm-past-end-child"))
         return shm_past_end_child(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--write-undo-touch"))
+        return test_write_undo_touch();
     if (argc == 2 && !strcmp(argv[1], "--write-undo")) {
         printf("[write_undo]\n");
         if (test_write_undo() == TC_EXIT_SKIP)
@@ -2101,6 +2103,11 @@ int main(int argc, char *argv[])
         printf("[sticky_cleaner_window]\n");
         if (test_sticky_cleaner_window() == TC_EXIT_SKIP)
             test_skip("sticky_cleaner_window", "no cleaner window in this roottask");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--memcap-contend")) {
+        printf("[memcap_contend]\n");
+        test_memcap_contend();
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--sticky-reload")) {

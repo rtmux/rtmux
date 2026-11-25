@@ -610,20 +610,29 @@ enum {
 #define PGRP_WINDOW_NONE 0
 #define PGRP_WINDOW_SETPGID 1 /* setpgid, checked and not yet changed */
 #define PGRP_WINDOW_DETACH 2  /* tcsetsid(-1), terminal let go, server not told */
-#define PGRP_WINDOW_WRITE_GROWN 4 /* a write grew its memory object, not copied */
+#define PGRP_WINDOW_WRITE_RESERVED 4 /* a growing write reserved, not copied */
 #define PGRP_WINDOW_FDMEM_RELEASE 5 /* mapped-file cleaner: walked, not released */
 #define PGRP_WINDOW_PRIVATIZE 7 /* private copy: map switched, pages not mapped */
 #define PGRP_WINDOW_LOADER_KEY 8 /* loader_fd: fd looked up, dup key not asked */
 #define PGRP_WINDOW_LOADER_DUP 9 /* loader_fd: dup key checked, _IO_DUP not sent */
 #define PGRP_WINDOW_LOADER_EXIT 10 /* loader_exit: spawner answered, context held */
-/* proc_pgrp_window_arm accepts the windows up to the highest, LOADER_EXIT, but
- * not PGRP_DEBUG_EXIT_UNMAP, which is handled before it.
- */
+#define PGRP_WINDOW_MEMCAP 11 /* a memory-handle table op, its mutex held */
+#define PGRP_WINDOW_IO_SIZED 14   /* file I/O sampled EOF, before locking */
+#define PGRP_WINDOW_WRITE_DEST 13 /* destination reserved, before PTE setup */
 /* Not a window: arg2 names a pid whose exit skips its whole-range unmap, once,
  * as an unmap that failed would; 0 disarms, and -pid succeeds only if the exit
  * of pid took the arm (EBUSY otherwise).
  */
 #define PGRP_DEBUG_EXIT_UNMAP 6
+/* Not a window: arg2 names the stage (PGRP_WRITE_FAIL_*) at which the next
+ * write that grows a memory object fails, once; 0 disarms, and -stage succeeds
+ * only if a write took the arm at that stage (EBUSY otherwise). Window and
+ * failure selectors share a namespace. Keep each selector unique.
+ */
+#define PGRP_DEBUG_WRITE_FAIL 12
+#define PGRP_WRITE_FAIL_RESERVE 1 /* its buffer, ENOMEM */
+#define PGRP_WRITE_FAIL_COPY 2    /* its copy from the client, EFAULT */
+#define PGRP_WRITE_FAIL_DEST 3    /* its destination mapping, ENOMEM */
 
 /* _PROC_JOBCTL_STATE events (arg) */
 enum { _JOBCTL_STOPPED, _JOBCTL_CONTINUED, _JOBCTL_TTYMASK };

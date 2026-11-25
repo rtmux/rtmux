@@ -226,8 +226,10 @@ void test_shm_past_end(void);
 int shm_past_end_child(const char *what);
 void test_sticky_reload(void);
 void test_sticky_open_errors(void);
+int test_write_undo_touch(void);
 int test_write_undo(void);
 int test_sticky_cleaner_window(void);
+void test_memcap_contend(void);
 int sticky_reload_child(const char *what);
 int anon_map_failure(void);
 int cow_privatize_failure(void);
@@ -264,6 +266,11 @@ int kstats_wait(int fd, const char *key, long want, int at_least, long *v);
  */
 const _Atomic uint64_t *soak_census_seq(void);
 int pgrp_races(void);
+/* A syscall_testing child in mode that says it is running, then stays until
+ * *hold is closed (pid, or -1); test_hold_release lets it exit and reaps it.
+ */
+pid_t test_hold_spawn(const char *mode, int *hold);
+void test_hold_release(pid_t pid, int hold);
 int pgrp_debug_access(void);
 int pgrp_tty_other(void);
 int pgrp_exec_hold(void);

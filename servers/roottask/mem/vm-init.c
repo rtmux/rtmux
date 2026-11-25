@@ -337,6 +337,7 @@ void vm_init(void)
         }
     }
 
+    memcap_init();
     devzero_init();
     devmem_init();
     vm_fd_init();

@@ -919,12 +919,16 @@ int memory_reference(struct mm_map **mmp,
          * are marked so that touching one is SIGBUS; vm_grow_drain maps them if
          * the object grows to cover them.
          */
-        if (data.off_end >= obp->mem.mm.size) {
+        off64_t limit = obp->mem.mm.size;
+        /* The growing writer holds both locks during destination setup. */
+        if (or->pid == ROOTTASK_PID && obp->hdr.type == OBJECT_MEM_SHARED &&
+                  obp->shmem.write_end)
+            limit = obp->shmem.write_end;
+        if (data.off_end >= limit) {
             uintptr_t past = start;
 
-            if (data.off_start < obp->mem.mm.size) {
-                data.off_end =
-                    (obp->mem.mm.size - 1) | (off64_t) (__PAGESIZE - 1);
+            if (data.off_start < limit) {
+                data.off_end = (limit - 1) | (off64_t) (__PAGESIZE - 1);
                 past += (uintptr_t) (data.off_end + 1 - data.off_start);
             }
             if (past <= end) {
@@ -1031,17 +1035,7 @@ int memory_reference(struct mm_map **mmp,
                          start + (uintptr_t) (data.off_end - data.off_start),
                          obp);
     }
-    if (r != EOK)
-        goto fail1;
 
-    /* A process that can now reach these pages (and store into them, now or
-     * after an mprotect) voids a failed write's undo of a growth
-     * (vm_undo_grow); roottask's own copy mapping does not.
-     */
-    if (or->pid != ROOTTASK_PID)
-        obp->mem.mm.wgen++;
-
-fail1:
     if (data.unlock_obp)
         memobj_unlock(obp);
     return r;

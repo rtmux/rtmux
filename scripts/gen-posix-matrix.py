@@ -710,6 +710,9 @@ STUB_OVERRIDES = {
 }
 
 DESIGN_NOTES = {
+    "pwrite": "a growing shared-memory write publishes EOF after its destination "
+    "is mapped and the client bytes have been copied. Failed destination setup "
+    "preserves EOF and the past-end marks in existing mappings",
     "mprotect": "making a private mapping of a shared object writable copies "
     "its pages first; no memory for the copy is EAGAIN, and if the undo then "
     "cannot split the range out again the new protection stays in place and "

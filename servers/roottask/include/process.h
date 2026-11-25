@@ -144,7 +144,10 @@ void proc_pgrp_reap(pid_t pid);
 void proc_pgrp_window(unsigned where);
 int proc_pgrp_window_arm(unsigned where, unsigned ms);
 int proc_exit_unmap_fail_arm(pid_t pid);
+int mem_write_fail_arm(int stage);
+bool mem_write_fails(int stage);
 #else
+#define mem_write_fails(stage) false
 #define proc_pgrp_window(where) ((void) 0)
 #endif
 

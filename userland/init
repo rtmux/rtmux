@@ -293,12 +293,15 @@ if test "$rtmux_run" = "debug-inject"; then
     # A MAP that meets a superpage half way must report its progress, so the
     # pages it already mapped are unmapped, and must leave no page behind.
     stage suite --pte-partial-map
-    # A write that fails after growing its object must not give back a growth
-    # another write has used meanwhile.
+    # A write that would grow its object and fails must leave the published
+    # size alone, held before its copy or failed at its reserve or its copy.
     stage suite --write-undo
     # A request that reaches the mapped-file cleaner after its pass walked
     # the list must get a pass of its own, not wait for the stale timer.
     stage suite --sticky-cleaner-window
+    # Two requests at different priorities on one process's memory-handle
+    # table, one of them held inside it: the other waits and both finish.
+    stage suite --memcap-contend
     # A loader context whose mapping fails part of the way must give its
     # physical memory back, every time.
     stage suite --anon-map-failure

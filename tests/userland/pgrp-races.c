@@ -124,7 +124,7 @@ static pid_t pipe_spawn(const char *mode, int *hold, int *rfd)
 /* Spawn a child that says it is running, then stays until *hold is closed.
  * Returns its pid, or -1.
  */
-static pid_t hold_spawn(const char *mode, int *hold)
+pid_t test_hold_spawn(const char *mode, int *hold)
 {
     int rfd;
     char c;
@@ -142,8 +142,8 @@ static pid_t hold_spawn(const char *mode, int *hold)
     return pid;
 }
 
-/* Let a hold_spawn() child exit and reap it. */
-static void hold_release(pid_t pid, int hold)
+/* Let a test_hold_spawn() child exit and reap it. */
+void test_hold_release(pid_t pid, int hold)
 {
     int st;
 
@@ -171,7 +171,7 @@ void pgrp_exec_eacces(void)
 {
     int h_exec, h_plain, rfd;
     pid_t c = pipe_spawn("--pgrp-exec-hold", &h_exec, &rfd);
-    pid_t p = hold_spawn("--getsid-hold", &h_plain);
+    pid_t p = test_hold_spawn("--getsid-hold", &h_plain);
     bool execd = false;
     char b;
     int rc, err;
@@ -194,8 +194,8 @@ void pgrp_exec_eacces(void)
               "setpgid of a spawned child that has not exec'd",
               "a child that has only been spawned stays movable");
     }
-    hold_release(c, h_exec);
-    hold_release(p, h_plain);
+    test_hold_release(c, h_exec);
+    test_hold_release(p, h_plain);
 }
 
 /* A group is its members until the last is reaped, a zombie included: the
@@ -204,8 +204,8 @@ void pgrp_exec_eacces(void)
 static void pgrp_zombie_member(void)
 {
     int hx, hy;
-    pid_t x = hold_spawn("--getsid-hold", &hx);
-    pid_t y = hold_spawn("--getsid-hold", &hy);
+    pid_t x = test_hold_spawn("--getsid-hold", &hx);
+    pid_t y = test_hold_spawn("--getsid-hold", &hy);
     siginfo_t si;
     int rc;
 
@@ -237,10 +237,10 @@ static void pgrp_zombie_member(void)
     x = (pid_t) -1;
 out:
     if (hx >= 0)
-        hold_release(x, hx);
+        test_hold_release(x, hx);
     else if (x != (pid_t) -1)
         (void) waitpid(x, &(int) {0}, 0);
-    hold_release(y, hy);
+    test_hold_release(y, hy);
 }
 
 struct join_arg {
@@ -266,9 +266,9 @@ static void *join_thread(void *p)
 static void pgrp_join_vs_reap(void)
 {
     int hx, hm, hy;
-    pid_t x = hold_spawn("--getsid-hold", &hx);
-    pid_t m = hold_spawn("--getsid-hold", &hm);
-    pid_t y = hold_spawn("--getsid-hold", &hy);
+    pid_t x = test_hold_spawn("--getsid-hold", &hx);
+    pid_t m = test_hold_spawn("--getsid-hold", &hm);
+    pid_t y = test_hold_spawn("--getsid-hold", &hy);
     struct join_arg a = {0};
     pthread_t th;
     char detail[96];
@@ -280,7 +280,7 @@ static void pgrp_join_vs_reap(void)
     /* Group x: the child it is named for, then m alone once x is gone. */
     check(setpgid(x, x) == 0 && setpgid(m, x) == 0 && getpgid(m) == x,
           "pgrp join race: group of two", "m must join x's group");
-    hold_release(x, hx);
+    test_hold_release(x, hx);
     x = (pid_t) -1;
     a.who = y;
     a.group = getpgid(m);
@@ -293,7 +293,7 @@ static void pgrp_join_vs_reap(void)
         goto out;
     }
     sleep_ms(PGW_MS / 3); /* the join is held in its window by now */
-    hold_release(m, hm);
+    test_hold_release(m, hm);
     m = (pid_t) -1;
     (void) pthread_join(th, NULL);
     snprintf(detail, sizeof detail,
@@ -303,9 +303,9 @@ static void pgrp_join_vs_reap(void)
     check(a.rc == -1 && a.err == EPERM, "setpgid vs the last member's reap",
           detail);
 out:
-    hold_release(x, hx);
-    hold_release(m, hm);
-    hold_release(y, hy);
+    test_hold_release(x, hx);
+    test_hold_release(m, hm);
+    test_hold_release(y, hy);
 }
 
 /* The session leader child of the terminal cases. It binds its session to the
@@ -389,17 +389,17 @@ int pgrp_tty_child(int race)
     if (!race)
         return TTY_OK; /* leave it bound: the last member's reap unbinds it */
     int hold;
-    pid_t probe = hold_spawn("--pgrp-tty-other", &hold);
+    pid_t probe = test_hold_spawn("--pgrp-tty-other", &hold);
     if (probe < 0)
         return TTY_OTHER;
     if (!pgw_arm(PGRP_WINDOW_DETACH, PGW_MS)) {
-        hold_release(probe, hold);
+        test_hold_release(probe, hold);
         return TTY_NOWINDOW;
     }
     a.fd = fd1;
     a.rc = -2;
     if (pthread_create(&th, NULL, detach_thread, &a) != 0) {
-        hold_release(probe, hold);
+        test_hold_release(probe, hold);
         return TTY_DETACH;
     }
     for (int i = 0; i < 100 && !pgw_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_DETACH);
