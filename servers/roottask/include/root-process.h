@@ -8,6 +8,7 @@
 #ifndef _ROOTTASK_ROOT_PROCESS_H
 #define _ROOTTASK_ROOT_PROCESS_H
 
+#include <pthread.h>
 #include <sys/types.h>
 #include <sys/siginfo.h>
 #include <private/root-proc-info.h>
@@ -132,6 +133,12 @@ typedef struct root_process_entry {
     path_object_t *anon;
     rtmux_cap_table_t mem_caps;
     rtmux_cap_slot_t *mem_cap_slots;
+
+    /* Priority-inheriting mutex held around every rtmux_cap_* call on mem_caps,
+     * after the address-space lock; set up with mem_cap_slots. See
+     * servers/roottask/mem/memcap.c.
+     */
+    pthread_mutex_t mem_caps_mux;
     uintptr_t tmap_base;
     size_t tmap_size;
 

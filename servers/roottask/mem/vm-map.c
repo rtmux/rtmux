@@ -304,6 +304,8 @@ int vm_map(ioserv_context_t *ctp,
     if (status != EOK) {
         if (object)
             memobj_unlock(object);
+        if (handle_backed)
+            path_object_done(object);
         return status;
     }
 
@@ -324,6 +326,8 @@ int vm_map(ioserv_context_t *ctp,
             memobj_unlock(object);
             if (created_anon_shared)
                 (void) object_done(object);
+            if (handle_backed)
+                path_object_done(object);
         }
         return EAGAIN;
     }
@@ -377,6 +381,9 @@ int vm_map(ioserv_context_t *ctp,
     if (object) {
         memobj_unlock(object);
     }
+    /* The mapping, if made, holds the object now. */
+    if (handle_backed)
+        path_object_done(object);
 
     if (status) {
         if (created_anon_shared)

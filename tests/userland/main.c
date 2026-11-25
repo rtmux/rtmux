@@ -2022,6 +2022,11 @@ int main(int argc, char *argv[])
             test_skip("sticky_cleaner_window", "no cleaner window in this roottask");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--memcap-contend")) {
+        printf("[memcap_contend]\n");
+        test_memcap_contend();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--sticky-reload")) {
         printf("[sticky_reload]\n");
         test_sticky_reload();

@@ -46,6 +46,10 @@ int vm_handle(ioserv_context_t *ctp,
               pid_t prp_pid,
               process_t *prp,
               mem_handle_t *msg);
+
+/* The object behind a memory handle of the caller, locked and with a reference
+ * that the caller drops (path_object_done) after unlocking it.
+ */
 int memcap_lookup_map(ioserv_context_t *ctp,
                       uint64_t handle,
                       unsigned prot,
