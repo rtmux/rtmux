@@ -8,8 +8,12 @@
 #ifndef _RISCV_PAGING_H
 #define _RISCV_PAGING_H
 
-/* Start of Sv39 upper canonical half — kernel direct-map base */
-#define KERNEL_VIRT_BASE 0xFFFFFFC000000000UL
+/* Start of Sv39 upper canonical half — kernel direct-map base. The _RAW form has
+ * no integer suffix so kern-va-range.h can use it from assembly too; C code
+ * uses KERNEL_VIRT_BASE.
+ */
+#define KERNEL_VIRT_BASE_RAW 0xFFFFFFC000000000
+#define KERNEL_VIRT_BASE ((unsigned long) KERNEL_VIRT_BASE_RAW)
 
 #define PGSIZE 4096UL /* bytes per page */
 #define PGSHIFT 12    /* bits of offset within a page */
@@ -117,8 +121,10 @@
 #define RTMUX_ROOTTASK_UADDR_BASE 0xC0000000UL
 #define RTMUX_ROOTTASK_UADDR_END 0x100000000UL /* exclusive */
 
+#ifndef __ASSEMBLY__
 typedef uint64_t pde_t;
 typedef uint64_t pte_t;
 typedef uint64_t *pagetable_t; /* 512 PTEs */
+#endif
 
 #endif

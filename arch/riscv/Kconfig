@@ -12,4 +12,43 @@ config VA_BITS
     int "Virtual address bits"
     default 39
 
+config KERNEL_LOAD_PA
+    hex "Physical address the kernel is linked to run at"
+    default 0x80200000
+    range 0x1000 0x3fffffffff
+    help
+      Physical address of _start. The kernel is linked at
+      KERNEL_VIRT_BASE + this value, so it must equal the address the
+      boot loader finally runs the image at.
+
+      U-Boot booti copies the Image to its RAM base plus the text_offset
+      in the image header (0x200000, startup/head.S), whatever this value
+      is, so on the booti path it must be exactly that address. Other
+      values only work with a loader that follows the ELF entry point,
+      such as QEMU -kernel with OpenSBI. QEMU virt and HiFive Unmatched:
+      0x80200000. SpacemiT K3: 0x102200000 (U-Boot's RAM base there is
+      0x102000000).
+
+config RAM_PA_START
+    hex "Lower bound of RAM (physical address)"
+    default 0x80000000
+    range 0x1000 0x3fffffffff
+    help
+      Lower bound of the direct-mapped RAM range used by the kernel-stack
+      sanity checks (chk_kernel_sp, the S-mode return path in entry.S and
+      the trap-handler stack dump). It must be at or below the start of
+      every RAM bank in the device tree. QEMU virt and HiFive Unmatched:
+      0x80000000. SpacemiT K3: 0x100000000.
+
+config RAM_PA_END
+    hex "Upper bound of RAM (exclusive physical address)"
+    default 0x100000000
+    range 0x1000 0x3fffffffff
+    help
+      Upper bound of the direct-mapped RAM range used by the kernel-stack
+      sanity checks, the counterpart of RAM_PA_START. It must be at or
+      above the real end of RAM. The default, the bound these checks
+      always used, covers QEMU virt with up to 2 GiB. SpacemiT K3 (16 GiB
+      at 0x100000000): 0x500000000.
+
 endif

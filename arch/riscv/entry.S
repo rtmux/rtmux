@@ -9,6 +9,7 @@
  */
 
 #include <trap-asm.h>
+#include <kern-va-range.h>
 #include <arch/pcpu.h>          /* PC_CPU, PC_CURTHREAD — asm-visible */
 
     .text
@@ -132,14 +133,14 @@ __kernel_restore:
      *   reg.sp must lie in [KERN_SP_LO .. KERN_SP_HI)
      *   reg.tp must be non-zero
      *
-     * KERN_SP_LO/HI are 0xffffffc080000000 / 0xffffffc100000000
-     * (the direct-map RAM VA range) — same constants chk_kernel_sp
-     * uses in cpu-inline.h.
+     * KERN_SP_LO/HI come from kern-va-range.h (the direct-map RAM VA
+     * range, CONFIG_RAM_PA_START .. CONFIG_RAM_PA_END) —
+     * same bounds chk_kernel_sp uses in cpu-inline.h.
      */
     ld   t1, REG_SP(a0)
-    li   t2, 0xffffffc080000000UL       /* KERN_SP_LO */
+    li   t2, KERN_SP_LO_RAW             /* KERN_SP_LO */
     bltu t1, t2, .Lker_restore_bad_s_ctx
-    li   t2, 0xffffffc100000000UL       /* KERN_SP_HI */
+    li   t2, KERN_SP_HI_RAW             /* KERN_SP_HI */
     bgeu t1, t2, .Lker_restore_bad_s_ctx
     ld   t1, REG_TP(a0)
     beqz t1, .Lker_restore_bad_s_ctx

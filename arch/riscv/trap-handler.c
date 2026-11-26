@@ -1492,8 +1492,8 @@ void strap_handler_c(CPU_REGISTERS *regs)
         uint64_t sp_v = regs->gpr[RISCV_REG_SP];
         uint64_t tp_v = regs->gpr[RISCV_REG_TP];
         uint64_t bad_ra = regs->gpr[RISCV_REG_RA];
-        uint64_t klo = 0xffffffc080000000UL;
-        uint64_t khi = 0xffffffc100000000UL;
+        uint64_t klo = KERN_SP_LO;
+        uint64_t khi = KERN_SP_HI;
 
         /* Per-CPU stack top: ksys_stack[cpu] is the SP value loaded at trap
          * entry (top of stack, grows down). Walk from sp up to
@@ -1561,13 +1561,9 @@ void strap_handler_c(CPU_REGISTERS *regs)
              */
             kprintf("--- saved-RA candidates in window ---\n");
 
-            /* .text on riscv-virtio RTMux starts at 0xffffffc080200000; upper
-             * bound covered with a generous 256 KiB cap so any commit that
-             * grows the kernel still gets all RAs. If the upper bound is too
-             * tight, bump it; spurious matches are cheap.
-             */
-            uint64_t txt_lo = 0xffffffc080200000UL;
-            uint64_t txt_hi = 0xffffffc080240000UL;
+            extern char _text_start[], _text_end[];
+            uint64_t txt_lo = (uint64_t) _text_start;
+            uint64_t txt_hi = (uint64_t) _text_end;
             p = (uint64_t *) sp_v;
             off = 0;
             while (p < (uint64_t *) end_v) {
