@@ -313,6 +313,8 @@ int capgate_child_record(const char *pid_arg,
                          const char *mode);
 int capgate_child_dup_attack(int argc, char **argv);
 int capgate_child_dup_replay(const char *hex);
+int capgate_child_keydata(void);
+int capgate_child_pa_sizes(void);
 int nvme_raw_child(void);
 int sys_log_child(void);
 void test_sys_log_wrap(void);

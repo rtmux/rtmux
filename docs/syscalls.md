@@ -42,5 +42,57 @@ form, is unaffected. The call updates the cursor, so a continuation does not
 rescan the iov entries before its offset. Results: the part count; 0 when no
 bytes remain; `EINTR` when the call spent its skip budget before reaching a
 part (call again, same arguments); `E2BIG` for the same without a cursor;
-`EINVAL` for a cursor that does not fit the iov and offset. See `msg_readiov`
+`EINVAL` for undefined flag bits or a cursor that does not fit the iov and offset. See `msg_readiov`
 in `sys/rtmux-core.h`.
+
+## sync_type_create condition attributes
+
+The first three integers of a sync attribute are the base form. A condition
+attribute without `RTMUX_ATTR_EXTRA_FLAG` uses `CLOCK_REALTIME` and does not
+read a clock field. Set the flag when supplying `clockid`; an unreadable clock
+field fails with `EFAULT`, and an unsupported clock fails with `EINVAL`.
+`pthread_condattr_init` initializes the full attribute and marks the extension;
+direct `sync_type_create` callers must set the flag when providing a clock.
+`pthread_condattr_init` and `pthread_condattr_setclock` require storage for a
+complete `pthread_condattr_t`; initialize it before calling the setter. The
+three-integer form can be passed to `sync_type_create`; `pthread_condattr_getclock`
+also returns the realtime default for an unmarked base form.
+For mutex and condition attributes, `RTMUX_SYNC_ATTR_FLAGS_ALL` identifies the
+defined flag and type-field bits; undefined bits and undefined attribute type
+encodings fail with `EINVAL` before the synchronization word is initialized.
+
+`__clock_period` requires its reserved argument to be zero. A nonzero value
+returns `EINVAL` before copying out the current period or changing it.
+
+`__timer_create` rejects undefined event notify bits and unsupported event types
+before allocating a timer. `SIGEV_FLAG_CRITICAL` remains supported.
+
+Thread creation rejects attribute flag bits outside `PTHREAD_ATTR_FLAGS_ALL`
+before allocating a thread.
+
+`channel_create` rejects undefined channel flag bits before allocating a channel.
+
+`interrupt_wait` rejects flag bits outside `RTMUX_INTR_WAIT_FLAGS_ALL`.
+
+`__timer_timeout` rejects undefined event notify bits before changing the
+current thread timeout.
+
+`connect_flags` rejects undefined bits in its mask and value before modifying
+the connection. Its defined bits are CLOEXEC and REVOKE_SEND.
+
+Interrupt attachment rejects undefined flag bits before creating an attachment.
+The defined EXCLUSIVE flag is accepted; its enforcement remains under development.
+
+Timer settime accepts only `TIMER_ABSTIME`; timer info accepts SEARCH and
+RESET_OVERRUNS. Timer timeout accepts the defined wait-state bits and
+`TIMER_ABSTIME`; undefined bits are rejected.
+
+`msg_key_data` accepts only `RTMUX_KEYDATA_VERIFY` (0) and
+`RTMUX_KEYDATA_CALCULATE` (1). Any other operation value fails with `EINVAL`
+before the capability check, key stirring, user-memory access, or any change to
+the thread's key or failure count.
+
+Behavior change: previously every nonzero operation value was treated as
+CALCULATE. A caller holding `RTMUX_PRIV_CAP_IPC` that passed such a value got a
+newly minted key (and the thread's old key was replaced); a caller without the
+capability got `EPERM`. Both now get `EINVAL`.

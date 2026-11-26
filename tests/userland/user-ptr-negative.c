@@ -381,6 +381,28 @@ static void user_slice_cases(void *gone)
         test_ok("clock_period valid old-value copied out");
     else
         test_fail("clock_period valid old-value copied out", strerror(errno));
+
+    {
+        int bad = 0;
+
+        for (unsigned bit = 0; bit < 32; bit++) {
+            struct _clockperiod before;
+            int rc;
+
+            memset(&cp, 0xa5, sizeof cp);
+            before = cp;
+            errno = 0;
+            rc = __clock_period(CLOCK_REALTIME, NULL, &cp,
+                                (int) (1u << bit));
+            if (rc != -1 || errno != EINVAL || memcmp(&cp, &before, sizeof cp))
+                bad++;
+        }
+        if (!bad)
+            test_ok("clock_period rejects reserved bits without copyout");
+        else
+            test_fail("clock_period rejects reserved bits without copyout",
+                      "expected EINVAL and unchanged output");
+    }
 }
 
 /* The thread calls converted to user_slice (thread_create attr, thread_join

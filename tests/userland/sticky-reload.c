@@ -86,7 +86,8 @@ static struct sr_ctl *sr_map_ctl(int create)
 
 static struct sr_ctl *sr_server_ctl;
 static int sr_mapping_coid = -1;
-static unsigned char sr_buf[SR_PAGE];
+static unsigned char sr_buf[4 * SR_PAGE];
+static int sr_range_mode;
 
 static int sr_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
 {
@@ -122,7 +123,7 @@ static int sr_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
     msg->o.st_dev = 0x4b86;
     msg->o.st_mode = S_IFREG | (atomic_load(&sr_server_ctl->plain) ? 0 : S_ISVTX) | 0644;
     msg->o.st_nlink = 1;
-    msg->o.st_size = SR_PAGE;
+    msg->o.st_size = sr_range_mode ? 4 * SR_PAGE : SR_PAGE;
     msg->o.st_mtime = atomic_load(&sr_server_ctl->mtime);
     return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
 }
@@ -131,16 +132,19 @@ static int sr_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
 {
     uint64_t pos = 0;
     size_t n = msg->i.nbytes;
+    size_t size = sr_range_mode ? 4 * SR_PAGE : SR_PAGE;
 
     (void) ocb;
     if ((msg->i.xtype & _IO_XTYPE_MASK) == _IO_XTYPE_OFFSET)
         pos = (uint64_t) ((struct _xtype_offset *) (&msg->i + 1))->offset;
     else if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE)
         return ENOSYS;
-    if (pos >= SR_PAGE)
+    if (pos >= size)
         n = 0;
-    else if (n > SR_PAGE - pos)
-        n = (size_t) (SR_PAGE - pos);
+    else if (n > size - pos)
+        n = (size_t) (size - pos);
+    if (n > sizeof sr_buf)
+        n = sizeof sr_buf;
     memset(sr_buf, atomic_load(&sr_server_ctl->version), n);
     SETIOV(ctp->iov, sr_buf, n);
     _IO_SET_READ_NBYTES(ctp, n);
@@ -233,6 +237,10 @@ int sticky_reload_child(const char *what)
 {
     if (!strcmp(what, "server"))
         return sr_server();
+    if (!strcmp(what, "range-server")) {
+        sr_range_mode = 1;
+        return sr_server();
+    }
     if (!strcmp(what, "hold"))
         return sr_hold();
     return 40;
@@ -244,6 +252,41 @@ static pid_t sr_spawn(const char *what)
     pid_t pid;
 
     return posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) == 0 ? pid : -1;
+}
+
+/* The range test keeps at least one map alive until stop, so the server's
+ * cached mapping connection remains valid for every _IO_MMAP in that test. */
+static struct sr_ctl *sr_range_ctl;
+static pid_t sr_range_pid = -1;
+
+int sticky_range_start(void)
+{
+    (void) shm_unlink(SR_CTL);
+    sr_range_ctl = sr_map_ctl(1);
+    if (!sr_range_ctl)
+        return -1;
+    atomic_store(&sr_range_ctl->plain, 1);
+    atomic_store(&sr_range_ctl->mtime, 1000);
+    atomic_store(&sr_range_ctl->version, 'A');
+    sr_range_pid = sr_spawn("range-server");
+    if (sr_range_pid == -1 ||
+        !test_wait_flag(&sr_range_ctl->ready, 1, SR_WAIT_MS))
+        return -1;
+    return open(SR_FILE, O_RDONLY);
+}
+
+void sticky_range_stop(void)
+{
+    if (sr_range_pid != -1) {
+        (void) kill(sr_range_pid, SIGKILL);
+        (void) waitpid(sr_range_pid, NULL, 0);
+        sr_range_pid = -1;
+    }
+    if (sr_range_ctl) {
+        (void) munmap(sr_range_ctl, SR_PAGE);
+        sr_range_ctl = NULL;
+    }
+    (void) shm_unlink(SR_CTL);
 }
 
 void test_sticky_reload(void)

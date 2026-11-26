@@ -22,10 +22,10 @@ static int pte_off(struct mm_object_ref * or, struct mm_map *mm, void *d)
     address_t *adp;
     unsigned flags;
     struct mm_map *sync_mm;
-    off64_t sync_start;
-    off64_t sync_end;
-    off64_t start;
-    off64_t end;
+    uint64_t sync_start;
+    uint64_t sync_end;
+    uint64_t start;
+    uint64_t end;
     uintptr_t start_vaddr;
     uintptr_t end_vaddr;
 
@@ -33,20 +33,25 @@ static int pte_off(struct mm_object_ref * or, struct mm_map *mm, void *d)
     flags = mm->mmap_flags;
     if (flags & data->bits) {
         sync_mm = data->mm;
-        sync_start = sync_mm->offset;
-        sync_end = sync_start + (off64_t) (sync_mm->end - sync_mm->start);
-        start = mm->offset;
-        end = start + (off64_t) (sync_mm->end - sync_mm->start);
-        if (((start >= sync_start) && (start <= sync_end)) ||
-            ((end >= sync_start) && (end <= sync_end))) {
+        /* Ends are inclusive, as are the PTE helpers' end addresses.
+         * mm_sync validated the sync range. Saturation lets an unrelated
+         * oversized alias be intersected without stopping the entire walk. */
+        sync_start = (uint64_t) sync_mm->offset;
+        sync_end = sync_start + (uint64_t) (sync_mm->end - sync_mm->start);
+        start = (uint64_t) mm->offset;
+        if (__builtin_add_overflow(start, (uint64_t) (mm->end - mm->start),
+                                   &end))
+            end = UINT64_MAX;
+        if (start <= sync_end && sync_start <= end) {
             if (start < sync_start)
                 start = sync_start;
             if (end > sync_end)
                 end = sync_end;
-            start_vaddr = mm->start + (uintptr_t) (start - mm->offset);
-            end_vaddr = mm->start + (uintptr_t) (end - mm->offset);
+            start_vaddr =
+                mm->start + (uintptr_t) (start - (uint64_t) mm->offset);
+            end_vaddr = mm->start + (uintptr_t) (end - (uint64_t) mm->offset);
             if (data->bits & PROT_READ) {
-                pte_unmap(adp, start_vaddr, end_vaddr, or->obp);
+                (void) pte_unmap(adp, start_vaddr, end_vaddr, or->obp);
             } else {
                 (void) pte_prot(NULL, adp, start_vaddr, end_vaddr,
                                 flags & ~data->bits, or->obp);
@@ -145,10 +150,13 @@ int mm_sync(path_object_t *obp, struct mm_map *mm, int flags)
     int r;
 
     data.mm = mm;
-    end = mm->offset + (off64_t) (mm->end - mm->start);
+    if (mm->offset < 0 || mm->end - mm->start > INT64_MAX ||
+        __builtin_add_overflow(mm->offset, (off64_t) (mm->end - mm->start),
+                               &end))
+        return EOVERFLOW;
     if (flags & (MS_SYNC | MS_ASYNC)) {
         data.bits = PROT_WRITE;
-        memref_walk(obp, pte_off, &data);
+        (void) memref_walk(obp, pte_off, &data);
         data.bits = PAQ_FLAG_MODIFIED;
         r = memobj_pmem_walk(MPW_SYSRAM, obp, mm->offset, end, pmem_off, &data);
         if (r != EOK)
@@ -162,7 +170,7 @@ int mm_sync(path_object_t *obp, struct mm_map *mm, int flags)
     r = EOK;
     if (flags & MS_INVALIDATE) {
         data.bits = PROT_READ | PROT_WRITE | PROT_EXEC;
-        memref_walk(obp, pte_off, &data);
+        (void) memref_walk(obp, pte_off, &data);
         data.bits = PAQ_FLAG_INITIALIZED;
         r = memobj_pmem_walk(MPW_SYSRAM, obp, mm->offset, end, pmem_off, &data);
     }

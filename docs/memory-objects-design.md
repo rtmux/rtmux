@@ -20,6 +20,12 @@ The file-backed mapping path also preserves descriptor authority after the
 mapping is established: a read-only shared mapping is tagged read-only, and
 `mprotect()` cannot later add `PROT_WRITE`.
 
+For FD-backed objects, `msync()` applies PTE invalidation or protection changes
+to the intersection of the requested object-offset range and each mapping of
+that object. A shorter alias must not affect the neighboring virtual mapping, and
+a longer alias that contains the requested range must still update that range. The
+`pte-partial` guest mode exercises these cases with a shared-object test server.
+
 Current revocation coverage also checks stale user mappings after unmap.  The
 VFS suite spawns a helper that maps `/dev/zero`, unmaps it, and then reads the
 old address; the parent must observe `WIFSIGNALED`/`SIGSEGV`.  This is coverage

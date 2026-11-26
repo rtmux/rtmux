@@ -81,6 +81,8 @@ void kext_debug_process(void *args)
     dep = prp->debugger;
 
     if (kap->request == RTMUX_DEBUG_PROCESS_INFO ||
+        kap->request == RTMUX_DEBUG_SET_FLAG ||
+        kap->request == RTMUX_DEBUG_CLEAR_FLAG ||
         (prp->flags & RTMUX_FLG_PROC_TERMING)) {
         tid = 0;
     } else if (dep && kap->tid == 0) {
@@ -259,6 +261,7 @@ void kext_debug_process(void *args)
              * FROZEN bit is read by the dispatcher.
              */
             atomic_or(&thp->flags, RTMUX_FLG_THR_FROZEN);
+            status = EOK;
         }
         break;
 
@@ -271,6 +274,7 @@ void kext_debug_process(void *args)
             /* Preempt-disable marker — needs thp->lock for the thp->flags RMW.
              */
             atomic_clr(&thp->flags, RTMUX_FLG_THR_FROZEN);
+            status = EOK;
         }
         break;
 
@@ -285,18 +289,22 @@ void kext_debug_process(void *args)
         break;
 
     case RTMUX_DEBUG_SET_FLAG: /* pid:na:uint32_t */
-        if (dep && !(kap->data->flags & ~(uint32_t) _DEBUG_FLAG_MASK)) {
+        if (dep && kap->data &&
+            !(kap->data->flags & ~(uint32_t) _DEBUG_FLAG_MASK)) {
             /* Preempt-disable marker — needs dep->lock for the dep->flags RMW.
              */
             dep->flags |= kap->data->flags;
+            status = EOK;
         }
         break;
 
     case RTMUX_DEBUG_CLEAR_FLAG: /* pid:na:uint32_t */
-        if (dep && !(kap->data->flags & ~(uint32_t) _DEBUG_FLAG_MASK)) {
+        if (dep && kap->data &&
+            !(kap->data->flags & ~(uint32_t) _DEBUG_FLAG_MASK)) {
             /* Preempt-disable marker — needs dep->lock for the dep->flags RMW.
              */
             dep->flags &= ~kap->data->flags;
+            status = EOK;
         }
         break;
 

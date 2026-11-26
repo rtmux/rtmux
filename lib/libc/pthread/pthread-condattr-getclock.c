@@ -14,6 +14,7 @@ int pthread_condattr_getclock(const pthread_condattr_t *attr, clockid_t *id)
     if (!attr || !id)
         return EINVAL;
 
-    *id = (clockid_t) attr->clockid;
+    *id = (attr->flags & RTMUX_ATTR_EXTRA_FLAG) ? (clockid_t) attr->clockid
+                                                : CLOCK_REALTIME;
     return EOK;
 }

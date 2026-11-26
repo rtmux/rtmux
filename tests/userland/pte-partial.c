@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/rtmux-core.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -44,6 +45,9 @@
 #define PTP_BELOW 8UL /* pages of the mapping below the superpage */
 #define PTP_ABOVE 2UL /* pages of it inside the superpage */
 #define PTP_TRIES 12
+
+extern int sticky_range_start(void);
+extern void sticky_range_stop(void);
 
 static char ptp_pid[24];
 
@@ -139,6 +143,87 @@ static void ptp_enomem_midway(void)
     }
 }
 
+/* Each alias has a different object range. Invalidating one must only touch
+ * the intersection in the other alias, never its neighboring mapping. */
+static void ptp_msync_alias_ranges(void)
+{
+    const size_t page = PTP_PAGE;
+    int fd = sticky_range_start();
+    void *long_map = MAP_FAILED, *slot = MAP_FAILED, *short_map = MAP_FAILED;
+    void *disjoint = MAP_FAILED;
+    struct stat st;
+    off_t pa;
+    size_t run;
+
+    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < (off_t) (4 * page))
+        goto fail;
+    long_map = mmap(NULL, 3 * page, PROT_READ, MAP_SHARED, fd, 0);
+    disjoint = mmap(NULL, page, PROT_READ, MAP_SHARED, fd, (off_t) (3 * page));
+    slot = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (long_map == MAP_FAILED || disjoint == MAP_FAILED || slot == MAP_FAILED)
+        goto fail;
+    short_map = mmap(slot, page, PROT_READ, MAP_SHARED | MAP_FIXED, fd,
+                     (off_t) page);
+    if (short_map != slot)
+        goto fail;
+    ((volatile unsigned char *) slot)[page] = 0x5a;
+    if (ptp_mapped((uintptr_t) long_map) != 1 ||
+        ptp_mapped((uintptr_t) long_map + page) != 1 ||
+        ptp_mapped((uintptr_t) long_map + 2 * page) != 1 ||
+        ptp_mapped((uintptr_t) short_map) != 1 ||
+        ptp_mapped((uintptr_t) disjoint) != 1)
+        goto fail;
+    if (msync(short_map, page, MS_INVALIDATE) != 0)
+        goto fail;
+    check(ptp_mapped((uintptr_t) long_map + page) == 0,
+          "msync invalidates contained alias range",
+          "the overlapping page in the longer alias remains mapped");
+    check(ptp_mapped((uintptr_t) short_map) == 0 &&
+              ptp_mapped((uintptr_t) long_map) == 1 &&
+              ptp_mapped((uintptr_t) long_map + 2 * page) == 1,
+          "msync leaves nonoverlapping alias pages intact",
+          "an overlapping page remained mapped or an unrelated page was removed");
+    check(ptp_mapped((uintptr_t) disjoint) == 1,
+          "msync leaves disjoint alias intact",
+          "invalidation crossed the object-range boundary");
+    /* Reinitialize the short alias and remap the long alias before testing
+     * the opposite intersection. A lookup alone need not restore every PTE. */
+    if (mem_offset(short_map, NOFD, page, &pa, &run) != 0 ||
+        mmap(long_map, 3 * page, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) !=
+            long_map)
+        goto fail;
+    if (ptp_mapped((uintptr_t) short_map) != 1 ||
+        ptp_mapped((uintptr_t) long_map + page) != 1)
+        goto fail;
+    if (msync(long_map, 3 * page, MS_INVALIDATE) != 0)
+        goto fail;
+    check(ptp_mapped((uintptr_t) slot + page) == 1,
+          "msync leaves adjacent mapping intact",
+          "invalidation extended beyond the shorter alias");
+    check(ptp_mapped((uintptr_t) short_map) == 0 &&
+              ptp_mapped((uintptr_t) disjoint) == 1,
+          "msync invalidates only overlapping aliases",
+          "short alias stayed mapped or disjoint alias was invalidated");
+    check(ptp_mapped((uintptr_t) long_map) == 0 &&
+              ptp_mapped((uintptr_t) long_map + page) == 0 &&
+              ptp_mapped((uintptr_t) long_map + 2 * page) == 0,
+          "msync invalidates its full range", "a sync page remained mapped");
+    goto out;
+fail:
+    test_fail("msync alias range fixture", "file, mapping or PTE setup failed");
+out:
+    if (slot != MAP_FAILED)
+        (void) munmap(slot, 2 * page);
+    if (long_map != MAP_FAILED)
+        (void) munmap(long_map, 3 * page);
+    if (disjoint != MAP_FAILED)
+        (void) munmap(disjoint, page);
+    if (fd >= 0)
+        (void) close(fd);
+    sticky_range_stop();
+}
+
 int pte_partial_map(void)
 {
     const size_t len = (PTP_BELOW + PTP_ABOVE) * PTP_PAGE;
@@ -152,6 +237,7 @@ int pte_partial_map(void)
     if (inject_run("alloc-status", NULL, NULL) != 0)
         return TC_EXIT_SKIP;
     snprintf(ptp_pid, sizeof ptp_pid, "%d", (int) getpid());
+    ptp_msync_alias_ranges();
 
     /* A free address to build around, then the nearest empty slot around it. */
     p0 = mmap(NULL, PTP_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,

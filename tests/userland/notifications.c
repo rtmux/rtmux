@@ -681,11 +681,14 @@ void test_notifications(void)
     int restore_sched = 0;
     int check_boost = 0;
     int boosted = 0;
+    int before_policy;
+    int receive_ok;
     int chid;
     int coid;
 
     memset(&before, 0, sizeof before);
-    if (__sched_get(0, 0, &before) == EOK) {
+    before_policy = __sched_get(0, 0, &before);
+    if (before_policy != -1) {
         sp = before;
         sp.sched_priority = 4;
         if (__sched_set(0, 0, SCHED_FIFO, &sp) == EOK) {
@@ -693,16 +696,24 @@ void test_notifications(void)
             check_boost = 1;
         }
     }
+    if (!check_boost)
+        test_fail("notification receiver priority boost setup", strerror(errno));
 
     chid = channel_create(0);
     if (chid == -1) {
         test_fail("notification channel_create", strerror(errno));
+        if (restore_sched)
+            check(__sched_set(0, 0, before_policy, &before) == EOK,
+                  "notification scheduling restore", "could not restore policy");
         return;
     }
     coid = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0);
     if (coid == -1) {
         test_fail("notification connect_attach", strerror(errno));
         (void) channel_destroy(chid);
+        if (restore_sched)
+            check(__sched_set(0, 0, before_policy, &before) == EOK,
+                  "notification scheduling restore", "could not restore policy");
         return;
     }
 
@@ -716,12 +727,12 @@ void test_notifications(void)
           "notification send queue setup",
           "expected all queued notification sends to succeed");
 
-    if (recv_notification(chid, 20, 200,
-                          "notification priority delivery order") == 0 &&
-        check_boost && __sched_get(0, 0, &sp) == EOK) {
+    receive_ok = recv_notification(chid, 20, 200,
+                                   "notification priority delivery order") == 0;
+    if (receive_ok && check_boost && __sched_get(0, 0, &sp) != -1) {
         boosted = sp.sched_curpriority >= 12;
     }
-    if (check_boost)
+    if (check_boost && receive_ok)
         check(boosted, "notification receiver priority boost",
               "expected receive to boost current priority to notification");
 
@@ -730,7 +741,8 @@ void test_notifications(void)
     (void) recv_notification(chid, 10, 100, "notification coalesced second");
 
     if (restore_sched)
-        (void) __sched_set(0, 0, SCHED_FIFO, &before);
+        check(__sched_set(0, 0, before_policy, &before) == EOK,
+              "notification scheduling restore", "could not restore policy");
     (void) __connect_detach((uint64_t) coid);
     (void) channel_destroy(chid);
 

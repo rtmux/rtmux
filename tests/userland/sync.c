@@ -481,11 +481,122 @@ static void test_create_cond_monotonic(void)
     sync_attr_t attr;
     memset(&s, 0, sizeof(s));
     memset(&attr, 0, sizeof(attr));
+    attr.flags = RTMUX_ATTR_COND | RTMUX_ATTR_EXTRA_FLAG;
     attr.clockid = CLOCK_MONOTONIC;
     int rc = sync_type_create(RTMUX_SYNC_COND, &s, &attr);
-    check(rc == EOK, "sync_type_create(COND, MONOTONIC)", "expected EOK");
+    check(rc == EOK && s.count == CLOCK_MONOTONIC,
+          "sync_type_create(COND, MONOTONIC)", "expected monotonic clock");
     if (rc == EOK)
         (void) __sync_destroy(&s);
+}
+
+static void test_cond_short_attributes(void)
+{
+    struct short_attr {
+        int protocol;
+        unsigned int flags;
+        int prioceiling;
+    };
+    long page = sysconf(_SC_PAGESIZE);
+    sync_t s = {0};
+    sync_attr_t full = {0};
+    clockid_t clock = (clockid_t) -1;
+    int rc;
+
+    full.flags = RTMUX_ATTR_COND;
+    full.clockid = -999;
+    rc = sync_type_create(RTMUX_SYNC_COND, &s, &full);
+    check(rc == EOK && s.count == CLOCK_REALTIME,
+          "condition ignores absent clock extension", "expected realtime default");
+    if (rc == EOK)
+        (void) __sync_destroy(&s);
+    rc = pthread_condattr_getclock((const pthread_condattr_t *) &full, &clock);
+    check(rc == EOK && clock == CLOCK_REALTIME,
+          "condition attribute absent clock defaults to realtime",
+          "expected realtime default");
+
+    if (page <= 0 || (size_t) page < sizeof(struct short_attr)) {
+        test_fail("short condition attribute fixture", "invalid page size");
+        return;
+    }
+    char *mapping = mmap(NULL, (size_t) page * 2, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mapping == MAP_FAILED) {
+        test_fail("short condition attribute fixture", "mmap failed");
+        return;
+    }
+    if (mprotect(mapping + page, (size_t) page, PROT_NONE) != 0) {
+        test_fail("short condition attribute fixture", "mprotect failed");
+        (void) munmap(mapping, (size_t) page * 2);
+        return;
+    }
+    struct short_attr *short_attr =
+        (struct short_attr *) (mapping + page - sizeof *short_attr);
+    short_attr->protocol = PTHREAD_PRIO_NONE;
+    short_attr->flags = RTMUX_ATTR_COND;
+    short_attr->prioceiling = 0;
+    memset(&s, 0, sizeof s);
+    rc = sync_type_create(RTMUX_SYNC_COND, &s, (sync_attr_t *) short_attr);
+    check(rc == EOK && s.count == CLOCK_REALTIME,
+          "short condition attribute at page boundary", "expected realtime default");
+    if (rc == EOK)
+        (void) __sync_destroy(&s);
+    clock = (clockid_t) -1;
+    rc = pthread_condattr_getclock((const pthread_condattr_t *) short_attr,
+                                  &clock);
+    check(rc == EOK && clock == CLOCK_REALTIME,
+          "short condition getclock at page boundary", "expected realtime default");
+    short_attr->flags |= RTMUX_ATTR_EXTRA_FLAG;
+    memset(&s, 0, sizeof s);
+    errno = 0;
+    rc = sync_type_create(RTMUX_SYNC_COND, &s, (sync_attr_t *) short_attr);
+    check(rc == -1 && errno == EFAULT,
+          "condition rejects unreadable clock extension", "expected EFAULT");
+    if (rc == EOK)
+        (void) __sync_destroy(&s);
+    (void) munmap(mapping, (size_t) page * 2);
+}
+
+static void test_condattr_full_object_boundary(void)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    char *mapping;
+    pthread_condattr_t *attr;
+    clockid_t clock = (clockid_t) -1;
+    pthread_cond_t cond;
+    int init_rc, set_rc, get_rc, cond_rc;
+
+    if (page <= 0 || (size_t) page < sizeof *attr + 1) {
+        test_fail("full condition attribute boundary", "invalid page size");
+        return;
+    }
+    mapping = mmap(NULL, (size_t) page * 2, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mapping == MAP_FAILED) {
+        test_fail("full condition attribute boundary", "mmap failed");
+        return;
+    }
+    if (mprotect(mapping + page, (size_t) page, PROT_NONE) != 0) {
+        test_fail("full condition attribute boundary", "mprotect failed");
+        (void) munmap(mapping, (size_t) page * 2);
+        return;
+    }
+    attr = (pthread_condattr_t *) (mapping + page - sizeof *attr);
+    ((unsigned char *) attr)[-1] = 0xa5;
+    init_rc = pthread_condattr_init(attr);
+    set_rc = init_rc == EOK ? pthread_condattr_setclock(attr, CLOCK_MONOTONIC) : -1;
+    get_rc = set_rc == EOK ? pthread_condattr_getclock(attr, &clock) : -1;
+    cond_rc = get_rc == EOK ? pthread_cond_init(&cond, attr) : -1;
+    check(init_rc == EOK && set_rc == EOK && get_rc == EOK &&
+              clock == CLOCK_MONOTONIC && cond_rc == EOK &&
+              cond.count == CLOCK_MONOTONIC,
+          "full condition attribute boundary",
+          "init, selected clock, and condition creation must succeed");
+    check(((unsigned char *) attr)[-1] == 0xa5,
+          "condition attribute preserves preceding byte", "canary changed");
+    if (cond_rc == EOK)
+        (void) pthread_cond_destroy(&cond);
+    (void) munmap(mapping, (size_t) page * 2);
 }
 
 static void test_pthread_condattr_clock(void)
@@ -506,6 +617,12 @@ static void test_pthread_condattr_clock(void)
               pthread_condattr_getclock(&attr, &clockid) == EOK &&
               clockid == CLOCK_MONOTONIC,
           "pthread_condattr monotonic clock", "expected CLOCK_MONOTONIC");
+    pthread_cond_t cond;
+    int init_rc = pthread_cond_init(&cond, &attr);
+    check(init_rc == EOK && cond.count == CLOCK_MONOTONIC,
+          "pthread condition uses selected clock", "expected CLOCK_MONOTONIC");
+    if (init_rc == EOK)
+        (void) pthread_cond_destroy(&cond);
     check(pthread_condattr_setclock(&attr, -1) == EINVAL,
           "pthread_condattr bad clock", "expected EINVAL");
     check(pthread_condattr_getpshared(&attr, &pshared) == EOK &&
@@ -542,6 +659,55 @@ static void test_pthread_condattr_clock(void)
 
 /* sync_type_create — error paths */
 
+static void test_create_unknown_attribute_bits(void)
+{
+    _Static_assert(RTMUX_SYNC_ATTR_FLAGS_ALL == 0xc007000fU,
+                   "update the sync attribute flag test");
+    const unsigned types[] = {RTMUX_SYNC_MUTEX_FREE, RTMUX_SYNC_COND};
+    char detail[96] = "";
+    int bad = 0;
+
+    for (unsigned t = 0; t < sizeof types / sizeof types[0]; t++) {
+        for (unsigned bit = 0; bit < 32; bit++) {
+            unsigned flag = 1u << bit;
+            sync_attr_t attr = {0};
+            sync_t s = {.count = 123, .owner = 456};
+            int rc;
+
+            if (flag & (unsigned) RTMUX_SYNC_ATTR_FLAGS_ALL)
+                continue;
+            attr.flags = flag | (t == 0 ? RTMUX_ATTR_MUTEX : RTMUX_ATTR_COND);
+            attr.protocol = PTHREAD_PRIO_NONE;
+            errno = 0;
+            rc = sync_type_create(types[t], &s, &attr);
+            if (rc != -1 || errno != EINVAL || s.count != 123 || s.owner != 456) {
+                bad++;
+                snprintf(detail, sizeof detail, "type %u bit %u: rc=%d errno=%d",
+                         types[t], bit, rc, errno);
+            }
+            if (rc == EOK)
+                (void) __sync_destroy(&s);
+        }
+        for (unsigned kind = 5; kind < 16; kind++) {
+            sync_attr_t attr = {.protocol = PTHREAD_PRIO_NONE,
+                                .flags = kind << 16};
+            sync_t s = {.count = 123, .owner = 456};
+            int rc;
+
+            errno = 0;
+            rc = sync_type_create(types[t], &s, &attr);
+            if (rc != -1 || errno != EINVAL || s.count != 123 || s.owner != 456) {
+                bad++;
+                snprintf(detail, sizeof detail, "type %u kind %u: rc=%d errno=%d",
+                         types[t], kind, rc, errno);
+            }
+            if (rc == EOK)
+                (void) __sync_destroy(&s);
+        }
+    }
+    check(bad == 0, "sync create rejects undefined attribute bits", detail);
+}
+
 static void test_create_bad_type(void)
 {
     sync_t s;
@@ -558,6 +724,7 @@ static void test_create_cond_bad_clock(void)
     sync_attr_t attr;
     memset(&s, 0, sizeof(s));
     memset(&attr, 0, sizeof(attr));
+    attr.flags = RTMUX_ATTR_COND | RTMUX_ATTR_EXTRA_FLAG;
     attr.clockid = -999; /* not a valid clockid */
     errno = 0;
     int rc = sync_type_create(RTMUX_SYNC_COND, &s, &attr);
@@ -1000,12 +1167,14 @@ static void *pi_reuse_candidate(void *raw)
     while (!atomic_load_explicit(arg->check, memory_order_acquire) &&
            !atomic_load_explicit(arg->stop, memory_order_acquire))
         (void) __sched_yield();
-    if (__sched_get(0, 0, &sp) == EOK) {
-        atomic_store_explicit(arg->observed_prio, sp.sched_priority,
-                              memory_order_release);
-    }
-    while (!atomic_load_explicit(arg->stop, memory_order_acquire))
+    do {
+        if (__sched_get(0, 0, &sp) != -1 &&
+            sp.sched_curpriority > atomic_load_explicit(arg->observed_prio,
+                                                         memory_order_relaxed))
+            atomic_store_explicit(arg->observed_prio, sp.sched_curpriority,
+                                  memory_order_release);
         (void) __sched_yield();
+    } while (!atomic_load_explicit(arg->stop, memory_order_acquire));
     return NULL;
 }
 
@@ -1226,10 +1395,11 @@ static void test_pi_contender_timeout_does_not_match_reused_tid(void)
                  "mutex_owner=%#lx current=%#lx timed_out=%#lx "
                  "candidate_prio=%d",
                  mutex_owner, cur_owner, timed_out_owner, prio);
-        check(cur_owner == mutex_owner && prio < 30,
+        check(cur_owner == mutex_owner && prio >= 0 && prio < 30,
               "PI timed-out contender does not own recycled TID", detail);
     } else {
-        test_ok("PI timed-out contender TID was not recycled");
+        test_skip("PI timed-out contender TID reuse",
+                  "no candidate reused the timed-out TID");
     }
     (void) pthread_mutex_unlock(&mutex);
     (void) pthread_mutex_destroy(&mutex);
@@ -4327,9 +4497,12 @@ void test_sync(void)
     test_pthread_mutex_types();
     test_pthread_mutex_prio_protect_required_pass();
     test_create_cond_monotonic();
+    test_cond_short_attributes();
+    test_condattr_full_object_boundary();
     test_pthread_condattr_clock();
 
     test_create_bad_type();
+    test_create_unknown_attribute_bits();
     test_create_cond_bad_clock();
     test_create_mutex_bad_protocol();
     test_create_mutex_prio_protect_required_pass();

@@ -302,6 +302,56 @@ static long kstat_get(const char *key)
     return -1;
 }
 
+static int test_attach_unknown_flags(int vector)
+{
+    struct sigevent ev = {0};
+    int id;
+
+    _Static_assert(RTMUX_INTR_FLAGS_ALL == 0x1f,
+                   "update the interrupt attach flag test when adding flags");
+    SIGEV_NONE_INIT(&ev);
+    id = interrupt_attach_thread(vector, RTMUX_INTR_FLAGS_NO_UNMASK);
+    if (id == -1 || interrupt_detach(id) == -1) {
+        fprintf(stderr, "irq-notify: attach flags setup: %s\n", strerror(errno));
+        return -1;
+    }
+    id = __interrupt_attach_event(vector, &ev, RTMUX_INTR_FLAGS_NO_UNMASK);
+    if (id == -1 || interrupt_detach(id) == -1) {
+        fprintf(stderr, "irq-notify: event flags setup: %s\n", strerror(errno));
+        return -1;
+    }
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        uint32_t flag = 1U << bit;
+        if (flag & RTMUX_INTR_FLAGS_ALL)
+            continue;
+        for (unsigned event = 0; event < 2; ++event) {
+            long before, after;
+            int err;
+
+            before = kstat_get("soul.interrupt.used");
+            errno = 0;
+            id = event ? __interrupt_attach_event(
+                             vector, &ev, RTMUX_INTR_FLAGS_NO_UNMASK | flag)
+                       : interrupt_attach_thread(
+                             vector, RTMUX_INTR_FLAGS_NO_UNMASK | flag);
+            err = errno;
+            if (id != -1 && interrupt_detach(id) == -1) {
+                fprintf(stderr, "irq-notify: unexpected attach detach failed\n");
+                return -1;
+            }
+            after = kstat_get("soul.interrupt.used");
+            if (id != -1 || err != EINVAL || before < 0 || before != after) {
+                fprintf(stderr, "irq-notify: attach flags bit=%u event=%u "
+                                "id=%d errno=%d used=%ld/%ld\n",
+                        bit, event, id, err, before, after);
+                return -1;
+            }
+        }
+    }
+    printf("irq-notify: PASS attach-flags undefined bits rejected\n");
+    return 0;
+}
+
 struct ist_exit_ctx {
     int vector;
     volatile int id;   /* attach result + 1; 0 until the worker has attached */
@@ -534,6 +584,9 @@ int main(int argc, char **argv)
      * run to the one deadline it exists to prove.
      */
     if (!suppress_one && test_ist_exit(vector) != 0)
+        return 1;
+    /* Thread attachment pins this thread, so run this after the latency tests. */
+    if (!suppress_one && test_attach_unknown_flags(vector) != 0)
         return 1;
 
     rtc_probe_stats(chan.lat, chan.nok, &chan_p50, &chan_max);

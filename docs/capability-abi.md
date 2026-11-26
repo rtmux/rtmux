@@ -10,6 +10,32 @@ Append-only rule: keep existing kernel-call numbers, object tags, rights bits,
 and errno meanings stable. New authority-bearing calls must add a row to the
 kernel-call authority ledger before they land.
 
+New kernel calls that accept flags, options, or rights must define the accepted
+bits and reject any other bit with `EINVAL` before allocating or publishing an
+object. This keeps a future bit assignment from changing the meaning of a call
+made by an older binary.
+`channel_create` rejects undefined flag bits with `EINVAL`; callers that passed
+such bits previously may have seen them stored or silently discarded.
+`interrupt_wait` likewise rejects undefined flag bits instead of ignoring them.
+Interrupt attachment calls reject flag bits outside `RTMUX_INTR_FLAGS_ALL`;
+the currently defined `EXCLUSIVE` bit is accepted but not yet enforced.
+Timer settime accepts `TIMER_ABSTIME`, timer info accepts SEARCH and
+RESET_OVERRUNS, and timeout input accepts `TIMER_ABSTIME` and the eleven
+`RTMUX_TIMEOUT_*` state bits. Other bits, including internal timer state, are
+rejected.
+Timer creation also rejects undefined `sigev_notify` bits and unsupported
+event types before allocating a timer; `SIGEV_FLAG_CRITICAL` remains accepted.
+`msg_readiov` accepts only its REPLY and CURSOR option bits and rejects all
+others before claiming a message.
+`connect_flags` accepts only CLOEXEC and REVOKE_SEND in its mask and value;
+REVOKE_SEND still uses the mask as the one-way operation selector.
+Notification sends accept an 8-bit priority, the REPLACE and IF_UNIQUE bits,
+or the `-1` priority sentinel; other bits are rejected. IF_UNIQUE is currently
+accepted without an effect and is tracked for implementation.
+Thread creation accepts the defined detach, scheduling, scope and initial
+cancellation attribute bits, and rejects other attribute flag bits before
+creating a thread. Process contention scope remains unsupported.
+
 Capability is authority; namespace is presentation. A path, pid, uid, gid,
 global chid, or guessed integer can select a presentation object, but it cannot
 grant authority by itself. No kernel syscall grants authority through a name,
@@ -98,7 +124,7 @@ or cross-object variants must use a held capability or fail closed.
 | `__KSYS_MSG_INFO` | live transaction | Reports only live transaction metadata. |
 | `__KSYS_MSG_SEND_NOTIFICATION` | endpoint capability | Requires endpoint send authority. |
 | `__KSYS_MSG_DELIVER_EVENT` | live event target | Delivers only through validated event/notification state. |
-| `__KSYS_MSG_KEYDATA` | live transaction | Operates only on live message key data. CALCULATE needs `RTMUX_PRIV_CAP_IPC` (`EPERM` otherwise); VERIFY needs no cap, since it only checks a key against a client thread on one of the caller's own connections. |
+| `__KSYS_MSG_KEYDATA` | live transaction | Operates only on live message key data. An operation other than VERIFY or CALCULATE is `EINVAL`, ahead of the cap check. CALCULATE needs `RTMUX_PRIV_CAP_IPC` (`EPERM` otherwise); VERIFY needs no cap, since it only checks a key against a client thread on one of the caller's own connections. |
 | `__KSYS_MSG_READIOV` | live transaction | Reads iov metadata only for a live transaction. |
 | `__KSYS_MSG_RECEIVENOTIFICATIONV` | held channel | Receives notifications only on a caller-held channel. |
 | `__KSYS_MSG_VERIFY_EVENT` | live event target | Verifies caller-supplied event metadata; grants no new authority. |

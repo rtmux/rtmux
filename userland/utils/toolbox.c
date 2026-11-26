@@ -167,6 +167,7 @@ static const struct toolbox_applet applets[] = {
      "xfer-trace PID | xfer-stats N | "
      "stall-claim-held PID MS | stall-force-claimed PID MS | "
      "stall-cap-peek PID TID | stall-send-pick PID TID | grant-ipc-cap PID | "
+     "grant-pa-cap PID | "
      "pte-superpage PID VA | "
      "pte-clear-superpage PID VA | pte-probe PID VA | "
      "fail-pte-map PID PAGES | manip-partial MIN | "
@@ -3431,6 +3432,8 @@ static int applet_inject(int argc, char **argv)
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
     } else if (argc == 3 && !strcmp(argv[1], "grant-ipc-cap")) {
         rc = inject_call(INJECT_OP_GRANT_IPC_CAP, strtoul(argv[2], NULL, 0), 0);
+    } else if (argc == 3 && !strcmp(argv[1], "grant-pa-cap")) {
+        rc = inject_call(INJECT_OP_GRANT_PA_CAP, strtoul(argv[2], NULL, 0), 0);
     } else if (argc == 4 && !strcmp(argv[1], "pte-probe")) {
         /* Exit 0 when PID's page table has no leaf at VA, 3 when it has one. */
         rc = inject_call(INJECT_OP_PTE_PROBE, strtoul(argv[2], NULL, 0),
@@ -3480,7 +3483,7 @@ static int applet_inject(int argc, char **argv)
             "stall-lock-early PID MS | stall-lock-propagated PID MS | "
             "prio-settle-thread MIN | prio-settle-idle MIN | "
             "prio-settle-departure MAX | "
-            "prio-settle-reset | grant-ipc-cap PID\n");
+            "prio-settle-reset | grant-ipc-cap PID | grant-pa-cap PID\n");
         return 2;
     }
     return rc == 0 ? 0 : 1;

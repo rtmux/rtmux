@@ -109,6 +109,7 @@
  */
 
 #include <core/globals.h>
+#include <user-slice.h>
 
 /* Chain hash table. */
 
@@ -3039,6 +3040,7 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
 {
     sync_t *sync = kap->sync;
     sync_attr_t *attr = kap->attr;
+    sync_attr_t attr_copy = {0};
     unsigned type = kap->type;
     int rc;
 
@@ -3048,13 +3050,44 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
         return ENOERROR;
     }
 
-    /* If attr was supplied, fault it in for read. */
-    if (attr) {
-        if (!WITHIN_BOUNDARY((uintptr_t) attr, (uintptr_t) (attr + 1),
-                             act->process->boundary_addr)) {
+    /* Only the first three fields exist unless the extension bit is set. */
+    if (attr && (type == RTMUX_SYNC_COND || type == RTMUX_SYNC_MUTEX_FREE)) {
+        if (user_slice_get(act, &attr_copy, attr,
+                           offsetof(sync_attr_t, clockid))) {
             kcall_err(act, EFAULT);
             return ENOERROR;
         }
+        if (attr_copy.flags & ~(unsigned) RTMUX_SYNC_ATTR_FLAGS_ALL) {
+            kcall_err(act, EINVAL);
+            return ENOERROR;
+        }
+        switch (attr_copy.flags & RTMUX_ATTR_MASK) {
+        case RTMUX_ATTR_UNKNOWN:
+        case RTMUX_ATTR_MUTEX:
+        case RTMUX_ATTR_COND:
+        case RTMUX_ATTR_RWLOCK:
+        case RTMUX_ATTR_BARRIER:
+            break;
+        default:
+            kcall_err(act, EINVAL);
+            return ENOERROR;
+        }
+        attr_copy.clockid = CLOCK_REALTIME;
+        if (type == RTMUX_SYNC_COND &&
+            (attr_copy.flags & RTMUX_ATTR_EXTRA_FLAG) &&
+            user_slice_get(act, &attr_copy.clockid,
+                           (const void *) ((uintptr_t) attr +
+                                           offsetof(sync_attr_t, clockid)),
+                           sizeof attr_copy.clockid)) {
+            kcall_err(act, EFAULT);
+            return ENOERROR;
+        }
+        attr = &attr_copy;
+    } else if (attr &&
+               !WITHIN_BOUNDARY((uintptr_t) attr, (uintptr_t) (attr + 1),
+                                act->process->boundary_addr)) {
+        kcall_err(act, EFAULT);
+        return ENOERROR;
     }
 
     /* Initialize the user lock word. The hash-chain design has no per-sync

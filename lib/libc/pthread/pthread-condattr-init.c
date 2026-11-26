@@ -17,7 +17,7 @@ int pthread_condattr_init(pthread_condattr_t *attr)
         return EINVAL;
 
     memset(attr, 0, sizeof *attr);
-    attr->flags = RTMUX_ATTR_COND;
+    attr->flags = RTMUX_ATTR_COND | RTMUX_ATTR_EXTRA_FLAG;
     attr->protocol = PTHREAD_PRIO_NONE;
     attr->clockid = CLOCK_REALTIME;
     return EOK;

@@ -1324,8 +1324,37 @@ int run_laps(int laps, long seconds)
 
 char **test_initial_envp;
 
+static void *debug_stale_worker(void *unused)
+{
+    char byte;
+    (void) unused;
+    (void) read(STDIN_FILENO, &byte, 1);
+    return NULL;
+}
+
+static int debug_stale_child(void)
+{
+    pthread_t tid;
+    char done = 'D';
+
+    if (pthread_create(&tid, NULL, debug_stale_worker, NULL) != 0)
+        return 1;
+    if (write(STDOUT_FILENO, &tid, sizeof tid) != sizeof tid ||
+        pthread_join(tid, NULL) != 0 ||
+        write(STDOUT_FILENO, &done, 1) != 1)
+        return 1;
+    (void) read(STDIN_FILENO, &done, 1);
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
+    if (argc == 2 && !strcmp(argv[1], "--debug-stale-child"))
+        return debug_stale_child();
+    if (argc == 2 && !strcmp(argv[1], "--debug-flags-child")) {
+        sleep(120);
+        return 0;
+    }
     size_t i;
 
     test_initial_envp = argv + argc + 1; /* argv is NULL-terminated, envp follows */
@@ -1873,6 +1902,10 @@ int main(int argc, char *argv[])
         return capgate_child_dup_attack(argc, argv);
     if (argc == 3 && !strcmp(argv[1], "--dup-replay-child"))
         return capgate_child_dup_replay(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--keydata-cap-child"))
+        return capgate_child_keydata();
+    if (argc == 2 && !strcmp(argv[1], "--pa-sizes-cap-child"))
+        return capgate_child_pa_sizes();
     if (argc == 2 && !strcmp(argv[1], "--cond-pi-cycle")) {
         test_cond_reacquire_cycle();
         return finish(0);

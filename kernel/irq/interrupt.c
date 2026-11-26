@@ -55,6 +55,9 @@ ksys_interrupt_attach_thread(thread_t *act,
     int level;
     int id;
 
+    if (kap->flags & ~(uint32_t) RTMUX_INTR_FLAGS_ALL)
+        return EINVAL;
+
     if (interrupt_attach_authorized(act, kap->intr) != EOK)
         return EPERM;
 
@@ -128,6 +131,9 @@ ksys_interrupt_attach_event(thread_t *act,
     unsigned intr;
     int level;
     int id;
+
+    if (kap->flags & ~(uint32_t) RTMUX_INTR_FLAGS_ALL)
+        return EINVAL;
 
     if (interrupt_attach_authorized(act, kap->intr) != EOK)
         return EPERM;
@@ -280,7 +286,8 @@ static void interrupt_unmask_for_thread(thread_t *act)
  * Parameters:
  *   act : the calling (active) thread (the IST)
  *   kap : kcall args (flags: UNMASK / FAST, optional timeout)
- * Return value: EOK on wake; ETIMEDOUT / ENOTSUP / ENOERROR per flags.
+ * Return value: EOK on wake; EINVAL for undefined flags; ETIMEDOUT / ENOTSUP /
+ * ENOERROR per flags.
  */
 int kdecl ksys_interrupt_wait(thread_t *act,
                               struct kcall_args_interrupt_wait *kap)
@@ -288,6 +295,9 @@ int kdecl ksys_interrupt_wait(thread_t *act,
     unsigned wflags = kap->flags;
     int unmask_requested = (wflags & RTMUX_INTR_WAIT_FLAGS_UNMASK) ? 1 : 0;
     int fast = (wflags & RTMUX_INTR_WAIT_FLAGS_FAST) ? 1 : 0;
+
+    if (wflags & ~(unsigned) RTMUX_INTR_WAIT_FLAGS_ALL)
+        return EINVAL;
 
     if (PENDCAN(tls_flags_load(act))) {
         SETKIP_FUNC(act, act->process->canstub);

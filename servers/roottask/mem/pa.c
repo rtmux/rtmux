@@ -331,6 +331,11 @@ struct kcall_args_pa_sizes {
     memsize_t largest_free_run;
     unsigned flags; /* in: PA_SIZES_LARGEST_RUN to have largest_free_run */
 };
+_Static_assert(sizeof(memsize_t) == sizeof(uint64_t),
+               "physical-size query ABI requires 64-bit sizes");
+_Static_assert(offsetof(struct kcall_args_pa_sizes, largest_free_run) == 32 &&
+                   offsetof(struct kcall_args_pa_sizes, flags) == 40,
+               "physical-size query ABI layout changed");
 #define PA_SIZES_LARGEST_RUN 1U
 
 memsize_t pa_free_size(void)

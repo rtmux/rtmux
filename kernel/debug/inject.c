@@ -1293,7 +1293,8 @@ void kext_debug_inject(void *data)
         rcu_sched_read_unlock();
         break;
     }
-    case INJECT_OP_GRANT_IPC_CAP: {
+    case INJECT_OP_GRANT_IPC_CAP:
+    case INJECT_OP_GRANT_PA_CAP: {
         process_t *prp;
 
         if (kap->arg0 > INT32_MAX) {
@@ -1306,7 +1307,8 @@ void kext_debug_inject(void *data)
         else if (prp->flags & RTMUX_FLG_PROC_LOADING)
             ret = EBUSY; /* its start sets the capabilities, over this one */
         else
-            prp->priv_caps |= RTMUX_PRIV_CAP_IPC;
+            prp->priv_caps |= kap->op == INJECT_OP_GRANT_IPC_CAP
+                                  ? RTMUX_PRIV_CAP_IPC : RTMUX_PRIV_CAP_PA;
         rcu_sched_read_unlock();
         break;
     }

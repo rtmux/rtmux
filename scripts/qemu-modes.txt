@@ -68,6 +68,7 @@ pci-nvme-smoke
 pi-inversion-xfail
 posix-cap-boundary
 preempt-latency
+pte-partial
 rcu-lookup-measure
 revoke-stress
 roottask-wait-watch

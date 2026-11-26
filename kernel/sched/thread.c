@@ -71,6 +71,8 @@ int kdecl ksys_thread_create(thread_t *act,
          */
         if (user_slice_get(act, &attr_copy, kap->attr, sizeof attr_copy))
             return EFAULT;
+        if ((uint32_t) attr_copy.flags & ~(uint32_t) PTHREAD_ATTR_FLAGS_ALL)
+            return EINVAL;
     }
 
     /* Verify the process to create the thread in exists. */

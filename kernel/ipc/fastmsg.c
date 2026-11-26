@@ -1695,6 +1695,10 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
     int status;
     thread_t *thp;
 
+    if (kap->priority != -1 &&
+        ((uint32_t) kap->priority & ~RTMUX_NOTIFICATION_PRIORITY_ALL))
+        return EINVAL;
+
     /* Channel-queue exclusion stays under chp->lock; the MSG_DELIVERY claim
      * used by sendv is not needed here because notification delivery doesn't
      * reuse the receiver's reply path.
@@ -1716,7 +1720,8 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
         return EBADF;
 
     prio = (kap->priority == -1) ? act->priority
-                                 : ((unsigned) kap->priority & 0xffU);
+                                 : ((unsigned) kap->priority &
+                                    RTMUX_NOTIFICATION_PRIORITY_MASK);
     deliver_prio = prio;
     if (kap->priority != -1 &&
         ((unsigned) kap->priority & RTMUX_NOTIFICATION_REPLACE) != 0)

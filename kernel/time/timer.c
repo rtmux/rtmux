@@ -42,8 +42,24 @@ int kdecl ksys_timer_create(thread_t *act, struct kcall_args_timer_create *kap)
 
     VALID_CLOCKID(kap);
 
-    if (kap->event && user_slice_get(act, &ev, kap->event, sizeof(ev)))
+    if (!kap->event)
+        return EINVAL;
+    if (user_slice_get(act, &ev, kap->event, sizeof(ev)))
         return EFAULT;
+    if ((unsigned) ev.sigev_notify &
+        ~(unsigned) (SIGEV_TYPE_MASK | SIGEV_FLAG_CRITICAL))
+        return EINVAL;
+    /* Timer delivery supports these event kinds; in particular it cannot
+     * create a SIGEV_THREAD from interrupt context. Check before allocation.
+     */
+    switch (SIGEV_GET_TYPE(&ev)) {
+    case SIGEV_NONE:
+    case SIGEV_NOTIFICATION:
+    case SIGEV_UNBLOCK:
+        break;
+    default:
+        return EINVAL;
+    }
 
     prp = act->process;
 
@@ -53,7 +69,7 @@ int kdecl ksys_timer_create(thread_t *act, struct kcall_args_timer_create *kap)
     }
 
     tip->clockid = (uint8_t) kap->id;
-    if (kap->event) {
+    {
         tip->event = ev;
 
         if (SIGEV_GET_TYPE(&tip->event) == SIGEV_NOTIFICATION) {
@@ -89,32 +105,6 @@ int kdecl ksys_timer_create(thread_t *act, struct kcall_args_timer_create *kap)
             }
             tip->nresv = 1;
         }
-    } else {
-        /* No event specified — reject (signals removed, must use
-         * SIGEV_NOTIFICATION)
-         */
-        timer_free(prp, tip);
-        return EINVAL;
-    }
-
-    /* Reject signal-based timer events — use SIGEV_NOTIFICATION. SIGEV_INTR is
-     * not an event kind sigevent_exe delivers.
-     *
-     * SIGEV_THREAD is also rejected: the fire path runs from trap context
-     * (STIMER) via sigevent_deliver_inline, which cannot safely call
-     * thread_create. Callers wanting per-fire thread spawn must use
-     * SIGEV_NOTIFICATION to a channel and have a user-mode thread msg_receive
-     * on it.
-     */
-    switch (SIGEV_GET_TYPE(&tip->event)) {
-    case SIGEV_SIGNAL:
-    case SIGEV_SIGNAL_THREAD:
-    case SIGEV_THREAD:
-    case SIGEV_INTR:
-        timer_free(prp, tip);
-        return EINVAL;
-    default:
-        break;
     }
 
     tip->flags &= (uint8_t) ~RTMUX_TI_ACTIVE;
@@ -126,13 +116,6 @@ int kdecl ksys_timer_create(thread_t *act, struct kcall_args_timer_create *kap)
     if (id == -1) {
         timer_free(prp, tip);
         return EAGAIN;
-    }
-
-    if (!kap->event) {
-        /* POSIX says that with a NULL sigevent, the value field of the signal
-         * should be the timer id.
-         */
-        tip->event.sigev_value.sival_int = id;
     }
 
     /* Put the timer id in the top 16 bits of the notify type It will be used in
@@ -205,6 +188,9 @@ int kdecl ksys_timer_settime(thread_t *act,
     ktimer_t *tip;
     struct _itimer left, in;
     struct user_slice old_slice;
+
+    if ((uint32_t) kap->flags & ~(uint32_t) TIMER_ABSTIME)
+        return EINVAL;
 
     left.nsec = 0;
     left.interval_nsec = 0;
@@ -284,6 +270,9 @@ int kdecl ksys_timer_info(thread_t *act, struct kcall_args_timer_info *kap)
     uint64_t overruns;
     int reset = (kap->flags & RTMUX_TIMER_RESET_OVERRUNS) != 0;
     int status = EOK;
+
+    if ((uint32_t) kap->flags & ~(uint32_t) RTMUX_TIMER_INFO_FLAGS_ALL)
+        return EINVAL;
 
     if (kap->pid == 0 || kap->pid == act->process->pid) {
         rcu_read_lock(&process_rcu);
@@ -402,10 +391,18 @@ int kdecl ksys_timer_timeout(thread_t *act,
 
     VALID_CLOCKID(kap);
 
+    if (kap->timeout_flags &
+        ~((uint32_t) RTMUX_TIMEOUT_USER_STATES | (uint32_t) TIMER_ABSTIME))
+        return EINVAL;
+
     if (kap->ntime && user_slice_get(act, &ntime, kap->ntime, sizeof(ntime)))
         return EFAULT;
     if (kap->event && user_slice_get(act, &ev, kap->event, sizeof(ev)))
         return EFAULT;
+    if (kap->event &&
+        ((unsigned) ev.sigev_notify &
+         ~(unsigned) (SIGEV_TYPE_MASK | SIGEV_FLAG_CRITICAL)))
+        return EINVAL;
 
     /* Validate only: the pointer is kept in act->args.to.timeptr and written
      * back at special-return through xfer_memcpy

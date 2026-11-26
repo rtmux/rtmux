@@ -15,10 +15,13 @@
  */
 
 #include <errno.h>
+#include <devctl.h>
 #include <stddef.h>
 #include <pthread.h>
+#include <sys/poll.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <semaphore.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -29,7 +32,10 @@
 #include <sys/iomsg.h>
 #include <sys/mman.h>
 #include <sys/procmsg.h>
+#include <sys/procfs.h>
+#include <sys/debug.h>
 #include <sys/rtmux-core.h>
+#include <sys/states.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -55,6 +61,510 @@ int capgate_child_connect(const char *chid_arg)
     return EXIT_FAILURE;
 }
 
+static void test_debug_flag_status(void)
+{
+    char *argv[] = {"syscall_testing", "--debug-flags-child", NULL};
+    char path[48];
+    pid_t pid;
+    int fd = -1, status;
+    uint32_t flags;
+    procfs_status info = {0};
+    bool ok = true;
+
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL)) {
+        test_fail("debug flag fixture", "cannot spawn child");
+        return;
+    }
+    snprintf(path, sizeof path, "/proc/%d/as", (int) pid);
+    fd = open(path, O_RDWR);
+    if (fd < 0) {
+        test_fail("debug flag fixture", "cannot attach to child");
+        goto out;
+    }
+    info.tid = 1;
+    ok &= devctl(fd, DEVCTL_PROC_TIDSTATUS, &info, sizeof info, NULL) == EOK;
+    ok &= (info.flags & _DEBUG_FLAG_RLC) != 0;
+    flags = _DEBUG_FLAG_KLC;
+    ok &= devctl(fd, DEVCTL_PROC_SET_FLAG, &flags, sizeof flags, NULL) == EOK;
+    flags = _DEBUG_FLAG_RLC;
+    ok &= devctl(fd, DEVCTL_PROC_CLEAR_FLAG, &flags, sizeof flags, NULL) == EOK;
+    info.tid = 1;
+    ok &= devctl(fd, DEVCTL_PROC_TIDSTATUS, &info, sizeof info, NULL) == EOK;
+    ok &= (info.flags & _DEBUG_FLAG_MASK) == _DEBUG_FLAG_KLC;
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        uint32_t flag = 1U << bit;
+        if (flag & _DEBUG_FLAG_MASK)
+            continue;
+        flags = _DEBUG_FLAG_RLC | flag;
+        ok &= devctl(fd, DEVCTL_PROC_SET_FLAG, &flags, sizeof flags, NULL) == EINVAL;
+        flags = _DEBUG_FLAG_KLC | flag;
+        ok &= devctl(fd, DEVCTL_PROC_CLEAR_FLAG, &flags, sizeof flags, NULL) == EINVAL;
+    }
+    info.tid = 1;
+    ok &= devctl(fd, DEVCTL_PROC_TIDSTATUS, &info, sizeof info, NULL) == EOK;
+    ok &= (info.flags & _DEBUG_FLAG_MASK) == _DEBUG_FLAG_KLC;
+    flags = 0;
+    ok &= devctl(fd, DEVCTL_PROC_SET_FLAG, &flags, sizeof flags, NULL) == EOK;
+    ok &= devctl(fd, DEVCTL_PROC_CLEAR_FLAG, &flags, sizeof flags, NULL) == EOK;
+    check(ok, "debug flags update and reject invalid bits without partial changes",
+          "procfs flag return or status mismatch");
+    {
+        pthread_t tid = 1;
+        bool blocked = false;
+        bool frozen_ok = true;
+        int freeze_rc = -1, thaw_rc = -1, status_rc = -1;
+        int frozen_status_rc = -1, thawed_status_rc = -1;
+        int frozen_state = -1;
+        uint32_t frozen_flags = 0;
+        char detail[160];
+
+        for (unsigned i = 0; i < 500; ++i) {
+            info.tid = tid;
+            status_rc = devctl(fd, DEVCTL_PROC_TIDSTATUS, &info, sizeof info,
+                               NULL);
+            if (status_rc != EOK || info.tid != tid)
+                break;
+            if (info.state == STATE_NANOSLEEP) {
+                blocked = true;
+                break;
+            }
+            sleep_ms(10);
+        }
+        frozen_ok &= blocked;
+        if (blocked) {
+            freeze_rc = devctl(fd, DEVCTL_PROC_FREEZETHREAD, &tid, sizeof tid,
+                               NULL);
+            frozen_ok &= freeze_rc == EOK;
+            info.tid = tid;
+            frozen_status_rc = devctl(fd, DEVCTL_PROC_TIDSTATUS, &info,
+                                      sizeof info, NULL);
+            frozen_ok &= frozen_status_rc == EOK;
+            frozen_state = info.state;
+            frozen_flags = info.tid_flags;
+            frozen_ok &= info.tid == tid && info.state == STATE_NANOSLEEP;
+            frozen_ok &= (info.tid_flags & RTMUX_FLG_THR_FROZEN) != 0;
+            thaw_rc = devctl(fd, DEVCTL_PROC_THAWTHREAD, &tid, sizeof tid,
+                             NULL);
+            frozen_ok &= thaw_rc == EOK;
+            info.tid = tid;
+            thawed_status_rc = devctl(fd, DEVCTL_PROC_TIDSTATUS, &info,
+                                      sizeof info, NULL);
+            frozen_ok &= thawed_status_rc == EOK;
+            frozen_ok &= info.tid == tid && info.state == STATE_NANOSLEEP;
+            frozen_ok &= (info.tid_flags & RTMUX_FLG_THR_FROZEN) == 0;
+        }
+        snprintf(detail, sizeof detail,
+                 "status=%d freeze=%d/%d thaw=%d/%d state=%d/%d flags=%#x/%#x",
+                 status_rc, freeze_rc, frozen_status_rc, thaw_rc,
+                 thawed_status_rc, frozen_state, info.state, frozen_flags,
+                 info.tid_flags);
+        check(frozen_ok, "debug freeze and thaw update thread flags", detail);
+    }
+    flags = _DEBUG_FLAG_KLC;
+    (void) devctl(fd, DEVCTL_PROC_CLEAR_FLAG, &flags, sizeof flags, NULL);
+    flags = _DEBUG_FLAG_RLC;
+    (void) devctl(fd, DEVCTL_PROC_SET_FLAG, &flags, sizeof flags, NULL);
+out:
+    if (fd >= 0)
+        (void) close(fd);
+    (void) kill(pid, SIGKILL);
+    (void) waitpid(pid, &status, 0);
+}
+
+static int debug_read_ready(int fd, void *buf, size_t len)
+{
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    size_t done = 0;
+
+    while (done < len) {
+        ssize_t n;
+        int rc = poll(&pfd, 1, 5000);
+        if (rc != 1 || !(pfd.revents & POLLIN))
+            return 0;
+        n = read(fd, (char *) buf + done, len - done);
+        if (n <= 0)
+            return 0;
+        done += (size_t) n;
+    }
+    return 1;
+}
+
+static void test_debug_flag_stale_thread(void)
+{
+    char *argv[] = {"syscall_testing", "--debug-stale-child", NULL};
+    int input[2] = {-1, -1}, output[2] = {-1, -1};
+    posix_spawn_file_actions_t actions;
+    pid_t pid = -1;
+    int fd = -1, status;
+    pthread_t tid;
+    uint32_t flags;
+    procfs_status info = {0};
+    char path[48], byte = 'X';
+    bool ok = false;
+    void (*old_sigpipe)(int) = signal(SIGPIPE, SIG_IGN);
+
+    if (old_sigpipe == SIG_ERR)
+        goto out;
+
+    if (pipe(input) != 0 || pipe(output) != 0)
+        goto out;
+    if (posix_spawn_file_actions_init(&actions) != 0)
+        goto out;
+    if (posix_spawn_file_actions_adddup2(&actions, input[0], STDIN_FILENO) ||
+        posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO) ||
+        posix_spawn_file_actions_addclose(&actions, input[1]) ||
+        posix_spawn_file_actions_addclose(&actions, output[0]) ||
+        (input[0] > STDERR_FILENO &&
+         posix_spawn_file_actions_addclose(&actions, input[0])) ||
+        (output[1] > STDERR_FILENO &&
+         posix_spawn_file_actions_addclose(&actions, output[1])) ||
+        posix_spawn(&pid, "/bin/syscall_testing", &actions, NULL, argv, NULL)) {
+        posix_spawn_file_actions_destroy(&actions);
+        goto out;
+    }
+    posix_spawn_file_actions_destroy(&actions);
+    (void) close(input[0]); input[0] = -1;
+    (void) close(output[1]); output[1] = -1;
+    if (!debug_read_ready(output[0], &tid, sizeof tid))
+        goto out;
+    snprintf(path, sizeof path, "/proc/%d/as", (int) pid);
+    fd = open(path, O_RDWR);
+    if (fd < 0 || devctl(fd, DEVCTL_PROC_CURTHREAD, &tid, sizeof tid, NULL) != EOK)
+        goto out;
+    if (write(input[1], &byte, 1) != 1 ||
+        !debug_read_ready(output[0], &byte, 1) || byte != 'D')
+        goto out;
+    info.tid = tid;
+    status = devctl(fd, DEVCTL_PROC_TIDSTATUS, &info, sizeof info, NULL);
+    if (status != ESRCH && !(status == EOK && info.tid != tid))
+        goto out;
+    flags = _DEBUG_FLAG_KLC;
+    ok = devctl(fd, DEVCTL_PROC_SET_FLAG, &flags, sizeof flags, NULL) == EOK;
+    info.tid = 1;
+    ok &= devctl(fd, DEVCTL_PROC_TIDSTATUS, &info, sizeof info, NULL) == EOK;
+    ok &= (info.flags & _DEBUG_FLAG_KLC) != 0;
+    ok &= devctl(fd, DEVCTL_PROC_CLEAR_FLAG, &flags, sizeof flags, NULL) == EOK;
+    info.tid = 1;
+    ok &= devctl(fd, DEVCTL_PROC_TIDSTATUS, &info, sizeof info, NULL) == EOK;
+    ok &= (info.flags & _DEBUG_FLAG_KLC) == 0;
+out:
+    if (old_sigpipe != SIG_ERR)
+        (void) signal(SIGPIPE, old_sigpipe);
+    check(ok, "debug flag updates survive selected thread exit",
+          "fixture or process-level flag update failed");
+    if (fd >= 0) (void) close(fd);
+    if (input[0] >= 0) (void) close(input[0]);
+    if (input[1] >= 0) (void) close(input[1]);
+    if (output[0] >= 0) (void) close(output[0]);
+    if (output[1] >= 0) (void) close(output[1]);
+    if (pid > 0) {
+        (void) kill(pid, SIGKILL);
+        (void) waitpid(pid, &status, 0);
+    }
+}
+
+static long pool_count_stable(const char *key)
+{
+    long previous = -1;
+
+    for (unsigned i = 0; i < 20; ++i) {
+        long current = kstats_value(key);
+
+        if (current >= 0 && current == previous)
+            return current;
+        previous = current;
+        sleep_ms(5);
+    }
+    return -1;
+}
+
+static long notification_used_count(void)
+{
+    static char buf[32768];
+    size_t total = 0;
+    ssize_t n = 0;
+    unsigned interruptions = 0;
+    char *line;
+    int fd = open("/sys/kstats", O_RDONLY);
+
+    if (fd < 0)
+        return -1;
+    while (total < sizeof buf - 1) {
+        n = read(fd, buf + total, sizeof buf - 1 - total);
+        if (n < 0 && errno == EINTR && interruptions++ < 3)
+            continue;
+        if (n <= 0)
+            break;
+        total += (size_t) n;
+    }
+    (void) close(fd);
+    if (n < 0 || total == sizeof buf - 1)
+        return -1;
+    buf[total] = '\0';
+    line = buf;
+    do {
+        static const char key[] = "soul.notification.used=";
+        if (!strncmp(line, key, sizeof key - 1))
+            return strtol(line + sizeof key - 1, NULL, 10);
+        line = strchr(line, '\n');
+        if (line)
+            ++line;
+    } while (line && *line);
+    return -1;
+}
+
+static void test_notification_unknown_priority_bits(void)
+{
+    _Static_assert(RTMUX_NOTIFICATION_PRIORITY_ALL == 0x30ffU,
+                   "update the notification priority flag test");
+    int chid = channel_create(0), coid = -1;
+    bool ok;
+
+    if (chid != -1)
+        coid = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0);
+    if (coid == -1) {
+        test_fail("notification priority fixture", "cannot create channel and connection");
+        if (chid != -1)
+            (void) channel_destroy(chid);
+        return;
+    }
+    long before = notification_used_count();
+    errno = 0;
+    int rc = msg_send_notification(coid, 5 | RTMUX_NOTIFICATION_REPLACE | 0x100,
+                                   42, 1);
+    int err = errno;
+    long after = notification_used_count();
+    check(rc == -1 && err == EINVAL && before >= 0 && before == after,
+          "notification send rejects mixed valid and undefined bits",
+          "REPLACE with an undefined bit changed the result or object count");
+    ok = msg_send_notification(coid, -1, 42, 2) == EOK;
+    ok &= msg_send_notification(coid, 5 | RTMUX_NOTIFICATION_IF_UNIQUE,
+                                42, 3) == EOK;
+    ok &= msg_send_notification(coid, 5 | RTMUX_NOTIFICATION_REPLACE,
+                                42, 4) == EOK;
+    check(ok, "notification send accepts defined priority bits and sentinel",
+          "a defined priority or sentinel was rejected");
+    (void) __connect_detach((uint64_t) coid);
+    (void) channel_destroy(chid);
+}
+
+static void *thread_attr_flag_worker(void *arg)
+{
+    (void) arg;
+    return NULL;
+}
+
+static void test_thread_unknown_attr_flags(void)
+{
+    _Static_assert(PTHREAD_ATTR_FLAGS_ALL == 0x37,
+                   "update the thread attribute flag test");
+    pthread_attr_t attr;
+
+    if (pthread_attr_init(&attr) != EOK) {
+        test_fail("thread attribute flag fixture", "attribute initialization failed");
+        return;
+    }
+    attr.flags = PTHREAD_CANCEL_DISABLE | 0x08;
+    pthread_t tid;
+    long before = pool_count_stable("soul.thread.used");
+    int rc = pthread_create(&tid, &attr, thread_attr_flag_worker, NULL);
+    if (rc == EOK)
+        (void) pthread_join(tid, NULL);
+    long after = pool_count_stable("soul.thread.used");
+    check(rc == EINVAL && before >= 0 && before == after,
+          "thread create rejects mixed attribute flags",
+          "mixed flags changed the result or thread count");
+    attr.flags = PTHREAD_CANCEL_DISABLE;
+    rc = pthread_create(&tid, &attr, thread_attr_flag_worker, NULL);
+    if (rc == EOK)
+        (void) pthread_join(tid, NULL);
+    check(rc == EOK, "thread create accepts defined attribute flags",
+          "defined cancellation state was rejected");
+    (void) pthread_attr_destroy(&attr);
+}
+
+static void test_channel_unknown_flags(void)
+{
+    _Static_assert(RTMUX_FLG_CHF_ALL == 0x0fffU,
+                   "update the channel flag test when adding flags");
+    errno = 0;
+    int global = channel_create(RTMUX_FLG_CHF_GLOBAL | 0x1000U);
+    int global_errno = errno;
+    if (global != -1)
+        (void) channel_destroy(global);
+    check(global == -1 && global_errno == EINVAL,
+          "channel_create rejects mixed valid and undefined flags",
+          "global channel was accepted with an undefined bit");
+}
+
+static void test_interrupt_wait_unknown_flags(void)
+{
+    _Static_assert(RTMUX_INTR_WAIT_FLAGS_ALL == 3,
+                   "update the interrupt wait flag test when adding flags");
+    /* Past the flags the non-NULL timeout returns ENOTSUP, not a block. */
+    uint64_t timeout = 1;
+
+    errno = 0;
+    int rc = interrupt_wait(RTMUX_INTR_WAIT_FLAGS_UNMASK | 0x04, &timeout);
+    check(rc == -1 && errno == EINVAL,
+          "interrupt_wait rejects mixed valid and undefined flags",
+          "unmask request with an undefined bit was accepted");
+}
+
+/* Avoid sleeping while sampling timers: sleep would create a timeout timer
+ * for this thread and disturb the count being measured. */
+static long timer_count_stable(void)
+{
+    long previous = -1;
+
+    for (unsigned i = 0; i < 20; ++i) {
+        long current = kstats_value("soul.timer.used");
+
+        if (current >= 0 && current == previous)
+            return current;
+        previous = current;
+    }
+    return -1;
+}
+
+static void test_timer_unknown_flags(void)
+{
+    _Static_assert(RTMUX_TIMER_INFO_FLAGS_ALL == 3,
+                   "update the timer info flag test when adding flags");
+    _Static_assert(RTMUX_TIMEOUT_USER_STATES == 0x3fc70U,
+                   "update the timeout flag test when adding states");
+    struct sigevent ev = {0};
+    struct _itimer value = {0};
+    uint64_t ns = 1;
+    int tid;
+
+    SIGEV_NONE_INIT(&ev);
+    tid = __timer_create(CLOCK_MONOTONIC, &ev);
+    if (tid < 0) {
+        test_fail("timer flag fixture", strerror(errno));
+        return;
+    }
+    errno = 0;
+    int rc = __timer_settime((timer_t) tid, TIMER_ABSTIME | 1, &value, NULL);
+    check(rc == -1 && errno == EINVAL, "timer_settime rejects mixed flags",
+          "undefined bit was accepted with TIMER_ABSTIME");
+    errno = 0;
+    rc = __timer_info(0, (timer_t) tid, RTMUX_TIMER_SEARCH | 4, NULL);
+    check(rc == -1 && errno == EINVAL, "timer_info rejects mixed flags",
+          "undefined bit was accepted with SEARCH");
+    errno = 0;
+    rc = __timer_timeout(CLOCK_MONOTONIC,
+                         TIMER_ABSTIME | RTMUX_TIMEOUT_RECEIVE | 1,
+                         NULL, &ns, NULL);
+    int timeout_errno = errno;
+    (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    check(rc == -1 && timeout_errno == EINVAL, "timer_timeout rejects mixed flags",
+          "undefined bit was accepted with a timeout state");
+    check(__timer_settime((timer_t) tid, TIMER_ABSTIME, &value, NULL) == 0,
+          "timer_settime accepts defined flags", "TIMER_ABSTIME was rejected");
+    check(__timer_info(0, (timer_t) tid, RTMUX_TIMER_RESET_OVERRUNS, NULL) >= 0,
+          "timer_info accepts defined flags", "RESET_OVERRUNS was rejected");
+    rc = __timer_timeout(CLOCK_MONOTONIC, TIMER_ABSTIME | RTMUX_TIMEOUT_RECEIVE,
+                         NULL, &ns, NULL);
+    (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    check(rc >= 0, "timer_timeout accepts defined flags",
+          "TIMER_ABSTIME with RECEIVE was rejected");
+    /* NANOSLEEP blocks in __timer_timeout itself; the nanosleep suite covers
+     * that defined state separately. */
+    static const unsigned states[] = {
+        RTMUX_TIMEOUT_SEND, RTMUX_TIMEOUT_RECEIVE, RTMUX_TIMEOUT_REPLY,
+        RTMUX_TIMEOUT_SIGSUSPEND, RTMUX_TIMEOUT_SIGWAITINFO,
+        RTMUX_TIMEOUT_MUTEX, RTMUX_TIMEOUT_CONDVAR, RTMUX_TIMEOUT_JOIN,
+        RTMUX_TIMEOUT_INTR, RTMUX_TIMEOUT_SEM,
+    };
+    bool states_ok = true;
+    uint64_t future_ns = 10000000000ULL;
+    for (unsigned i = 0; i < sizeof states / sizeof states[0]; ++i) {
+        int previous;
+
+        rc = __timer_timeout(CLOCK_MONOTONIC, (int) states[i], NULL,
+                             &future_ns, NULL);
+        previous = __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+        if (rc < 0 || previous < 0 ||
+            ((unsigned) previous & RTMUX_FLG_TIMEOUT_MASK) != states[i]) {
+            states_ok = false;
+            break;
+        }
+    }
+    check(states_ok, "timer_timeout preserves defined wait states",
+          "a defined state was rejected or not installed");
+    rc = __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL,
+                         &future_ns, NULL);
+    errno = 0;
+    int rejected = __timer_timeout(CLOCK_MONOTONIC, 1, NULL, &future_ns, NULL);
+    int rejected_errno = errno;
+    int previous = __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    check(rc >= 0 && rejected == -1 && rejected_errno == EINVAL &&
+              previous >= 0 &&
+              ((unsigned) previous & RTMUX_FLG_TIMEOUT_MASK) == RTMUX_TIMEOUT_REPLY,
+          "timer_timeout rejects without changing prior state",
+          "invalid flags replaced the existing timeout state");
+    check(__timer_destroy((timer_t) tid) == 0, "timer flag fixture cleanup",
+          "could not destroy timer");
+}
+
+static void test_timeout_unknown_notify_bits(void)
+{
+    _Static_assert((SIGEV_TYPE_MASK | SIGEV_FLAG_CRITICAL) == 0x1ff,
+                   "update the timeout notify-bit test");
+    uint64_t ns = 10000000000ULL;
+    struct sigevent ev = {0};
+    long before, after;
+    char detail[96] = "";
+    bool ok = true;
+    int rc, previous;
+
+    ev.sigev_notify = SIGEV_UNBLOCK;
+    (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    before = timer_count_stable();
+    rc = __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL, &ns, NULL);
+    for (unsigned bit = 0; bit < 32; bit++) {
+        unsigned flag = 1u << bit;
+        int err;
+
+        if (flag & (SIGEV_TYPE_MASK | SIGEV_FLAG_CRITICAL))
+            continue;
+        ev.sigev_notify = (int) (SIGEV_UNBLOCK | flag);
+        errno = 0;
+        int rejected = __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE,
+                                       &ev, &ns, NULL);
+        err = errno;
+        if (rejected != -1 || err != EINVAL) {
+            if (ok)
+                snprintf(detail, sizeof detail, "bit %u rc=%d errno=%d", bit,
+                         rejected, err);
+            ok = false;
+        }
+    }
+    previous = __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    after = timer_count_stable();
+    check(rc >= 0 && ok && before >= 0 && before == after && previous >= 0 &&
+              ((unsigned) previous & RTMUX_FLG_TIMEOUT_MASK) == RTMUX_TIMEOUT_REPLY,
+          "timer timeout rejects undefined event notify bits", detail);
+    ev.sigev_notify = SIGEV_UNBLOCK | 0x200;
+    before = timer_count_stable();
+    errno = 0;
+    rc = __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_INTR, &ev, &ns, NULL);
+    int err = errno;
+    after = timer_count_stable();
+    (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    snprintf(detail, sizeof detail, "rc=%d errno=%d timers=%ld/%ld", rc, err,
+             before, after);
+    check(rc == -1 && err == EINVAL && before >= 0 && before == after,
+          "invalid timeout event does not allocate a timer", detail);
+    ev.sigev_notify = SIGEV_UNBLOCK | SIGEV_FLAG_CRITICAL;
+    rc = __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, &ev, &ns, NULL);
+    previous = __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    check(rc >= 0 && previous >= 0 &&
+              ((unsigned) previous & RTMUX_FLG_TIMEOUT_MASK) == RTMUX_TIMEOUT_RECEIVE,
+          "timer timeout accepts defined event notify bits", "expected success");
+}
+
 static void test_capgate_flag_requires_global(void)
 {
     int rc;
@@ -64,6 +574,474 @@ static void test_capgate_flag_requires_global(void)
     check(rc == -1 && errno == EINVAL,
           "cap-gate flag without global is rejected",
           "RTMUX_FLG_CHF_CAP_GATED only applies to a global channel");
+}
+
+static void test_readiov_unknown_flags(void)
+{
+    _Static_assert(RTMUX_READIOV_FLAGS_ALL == 3,
+                   "update the readiov flag test when adding flags");
+    /* The invalid receive ID makes a call past the flags fail ESRCH. */
+    struct iovec part = {0};
+
+    errno = 0;
+    int rc = msg_readiov(-1, &part, 1, 0, RTMUX_READIOV_REPLY | 4, NULL);
+    check(rc == -1 && errno == EINVAL,
+          "msg_readiov rejects mixed valid and undefined flags",
+          "undefined bit was accepted with REPLY");
+    struct _iov_cursor cursor = {0};
+    errno = 0;
+    rc = msg_readiov(-1, &part, 1, 0, RTMUX_READIOV_REPLY, &cursor);
+    check(rc == -1 && errno == ESRCH, "msg_readiov accepts defined flags",
+          "REPLY and CURSOR did not reach the receive-ID lookup");
+}
+
+static void test_keydata_unknown_op(void)
+{
+    _Static_assert(RTMUX_KEYDATA_VERIFY == 0 && RTMUX_KEYDATA_CALCULATE == 1,
+                   "update the keydata op test when adding operations");
+    static const int invalid_ops[] = {
+        -1, -2, -100, 2, 3, 4, 100, 0x7fffffff, (int) 0x80000000,
+    };
+    uint32_t out = 0xdeadbeef;
+    char detail[80] = "";
+    bool ok = true;
+
+    for (size_t i = 0; i < sizeof(invalid_ops) / sizeof(invalid_ops[0]); ++i) {
+        int op = invalid_ops[i];
+        out = 0xdeadbeef;
+        errno = 0;
+        int rc = msg_key_data(-1, op, 0, &out, NULL, 0);
+        int err = errno;
+
+        if (rc != -1 || err != EINVAL || out != 0xdeadbeef) {
+            snprintf(detail, sizeof detail, "op %d: rc=%d errno=%d out=0x%x",
+                     op, rc, err, (unsigned) out);
+            ok = false;
+            break;
+        }
+
+        /* Early EINVAL must occur before probe/slice init on output pointer. */
+        int raw_rc = msg_key_data_r(-1, op, 0, NULL, NULL, 0);
+        if (raw_rc != -EINVAL) {
+            snprintf(detail, sizeof detail, "op %d with NULL out: raw_rc=%d",
+                     op, raw_rc);
+            ok = false;
+            break;
+        }
+    }
+    check(ok, "msg_key_data rejects each invalid operation selector", detail);
+
+    /* Positive controls */
+    out = 0xdeadbeef;
+    errno = 0;
+    int rc = msg_key_data(-1, RTMUX_KEYDATA_VERIFY, 0, &out, NULL, 0);
+    check(rc == -1 && errno == ESRCH,
+          "msg_key_data VERIFY reaches connection lookup",
+          "VERIFY did not reach receive-ID lookup");
+
+    /* CALCULATE without IPC cap returns EPERM, not EINVAL */
+    out = 0xdeadbeef;
+    errno = 0;
+    rc = msg_key_data(-1, RTMUX_KEYDATA_CALCULATE, 0, &out, NULL, 0);
+    check(rc == -1 && errno == EPERM,
+          "msg_key_data CALCULATE without cap returns EPERM",
+          "CALCULATE did not reach cap gate");
+
+    /* Confirm NULL output with valid VERIFY fails with EFAULT, unlike invalid
+     * op */
+    int fault_rc = msg_key_data_r(-1, RTMUX_KEYDATA_VERIFY, 0, NULL, NULL, 0);
+    check(fault_rc == -EFAULT,
+          "msg_key_data VERIFY with NULL output returns EFAULT",
+          "slice init failure was not reported");
+}
+
+/* The only way a process in the guest comes to hold RTMUX_PRIV_CAP_IPC is the
+ * debug fault-injection grant (/bin/inject grant-ipc-cap, as remote-ipc does):
+ * a started process has priv_caps 0 and the manifest hands this cap to no
+ * test fixture. The grant is process-wide and permanent, so the cap holder
+ * runs in a child of its own and the rest of this suite stays cap-less.
+ */
+#define KEYDATA_WAIT_NS 5000000000ULL
+#define CAP_CHILD_REAP_MS 30000
+#define CAP_CHILD_KILL_REAP_MS 5000
+
+struct keydata_fx {
+    int coid;
+    int send_rc;
+    int send_errno;
+    char req[24];
+};
+
+/* The send is bounded so a child that never replies cannot leave pthread_join
+ * hanging.
+ */
+static void *keydata_client(void *arg)
+{
+    struct keydata_fx *fx = arg;
+    uint64_t ns = KEYDATA_WAIT_NS;
+
+    (void) __timer_timeout(CLOCK_MONOTONIC,
+                           RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY, NULL, &ns,
+                           NULL);
+    fx->send_rc = msg_send(fx->coid, fx->req, sizeof fx->req, 0, 0);
+    fx->send_errno = fx->send_rc == -1 ? errno : 0;
+    return NULL;
+}
+
+/* msg_key_data over the original message every time: a key only verifies
+ * against the bytes it was minted over, so one stray iov would turn each
+ * "preserved" probe below into a trivial mismatch.
+ */
+static int keydata_call(int rcvid,
+                        int op,
+                        uint32_t key,
+                        uint32_t *out,
+                        const void *msg,
+                        size_t len)
+{
+    iov_t iov;
+
+    SETIOV(&iov, (void *) msg, len);
+    return msg_key_data_r(rcvid, op, key, out, &iov, 1);
+}
+
+static int keydata_child_fail(const char *what, int a, unsigned b)
+{
+    printf("keydata cap child: %s (%d/%#x)\n", what, a, b);
+    return EXIT_FAILURE;
+}
+
+/* Child fixture for test_keydata_cap_holder. Returns EXIT_SUCCESS, TC_EXIT_SKIP
+ * when fault injection is unavailable, or EXIT_FAILURE after printing the first
+ * failing step. The first failure ends the run: later checks depend on the key
+ * and the connection set up before them.
+ */
+int capgate_child_keydata(void)
+{
+    static const int invalid_ops[] = {
+        -1, 2, 3, 100, 0x7fffffff, (int) 0x80000000,
+    };
+    struct keydata_fx fx;
+    char rx[sizeof fx.req], pidarg[16];
+    uint32_t k1 = 0, out = 0;
+    pthread_t th;
+    bool started = false;
+    int chid = -1, rcvid = -1, rc, ret = EXIT_FAILURE;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    rc = inject_run("grant-ipc-cap", pidarg, NULL);
+    if (rc != 0)
+        return keydata_child_fail("cap grant refused", rc, 0);
+
+    memset(&fx, 0, sizeof fx);
+    fx.coid = -1;
+    fx.send_rc = -1;
+    memcpy(fx.req, "keydata-original-message", sizeof fx.req);
+    if ((chid = channel_create(0)) == -1 ||
+        (fx.coid = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0)) ==
+            -1) {
+        ret = keydata_child_fail("channel setup", errno, 0);
+        goto out;
+    }
+    rc = pthread_create(&th, NULL, keydata_client, &fx);
+    if (rc != 0) {
+        ret = keydata_child_fail("client thread", rc, 0);
+        goto out;
+    }
+    started = true;
+    test_receive_within(KEYDATA_WAIT_NS);
+    if ((rcvid = msg_receive(chid, rx, sizeof rx, NULL)) <= 0) {
+        ret = keydata_child_fail("receive", errno, 0);
+        rcvid = -1;
+        goto out;
+    }
+
+    /* Mint a key over the message: the cap holder reaches CALCULATE. */
+    rc = keydata_call(rcvid, RTMUX_KEYDATA_CALCULATE, 0, &k1, rx, sizeof rx);
+    if (rc != EOK) {
+        ret = keydata_child_fail("CALCULATE with the cap", rc, 0);
+        goto out;
+    }
+    out = ~0u;
+    rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY, k1, &out, rx, sizeof rx);
+    if (rc != EOK || out != 0) {
+        ret = keydata_child_fail("VERIFY of the minted key", rc, out);
+        goto out;
+    }
+
+    /* Spend all but one of the wrong-key budget. */
+    for (int i = 0; i < KEYDATA_MAX_FAILS - 1; i++) {
+        out = 0;
+        rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY, k1 ^ 0x5a5a5a5au, &out,
+                          rx, sizeof rx);
+        if (rc != EOK || out == 0) {
+            ret = keydata_child_fail("wrong key accepted", rc, out);
+            goto out;
+        }
+    }
+
+    /* Undefined operations must be refused before anything is touched. If one
+     * were treated as CALCULATE, this caller would get EOK with a fresh key
+     * written to out, the secret replaced (so k1 stops verifying) and the
+     * failure count zeroed.
+     */
+    for (size_t i = 0; i < sizeof invalid_ops / sizeof invalid_ops[0]; i++) {
+        out = 0xbeefcafe;
+        rc = keydata_call(rcvid, invalid_ops[i], k1, &out, rx, sizeof rx);
+        if (rc != -EINVAL || out != 0xbeefcafe) {
+            ret = keydata_child_fail("invalid op accepted or output written",
+                                     invalid_ops[i], out);
+            goto out;
+        }
+    }
+    out = ~0u;
+    rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY, k1, &out, rx, sizeof rx);
+    if (rc != EOK || out != 0) {
+        ret = keydata_child_fail("minted key lost after invalid ops", rc, out);
+        goto out;
+    }
+
+    /* The budget is still one short of retiring the secret: one more wrong key
+     * retires it, so k1 stops verifying.
+     */
+    out = 0;
+    rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY, k1 ^ 0x5a5a5a5au, &out, rx,
+                      sizeof rx);
+    if (rc != EOK || out == 0) {
+        ret = keydata_child_fail("last wrong key accepted", rc, out);
+        goto out;
+    }
+    out = 0;
+    rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY, k1, &out, rx, sizeof rx);
+    if (rc != EOK || out == 0) {
+        ret = keydata_child_fail("failure budget was reset by invalid ops", rc,
+                                 out);
+        goto out;
+    }
+    ret = EXIT_SUCCESS;
+
+out:
+    /* Release the client on every path; its bounded send covers the case
+     * where no message was ever received.
+     */
+    if (rcvid != -1 && msg_error(rcvid, EOK) != EOK && ret == EXIT_SUCCESS)
+        ret = keydata_child_fail("msg_error", errno, 0);
+    if (started) {
+        (void) pthread_join(th, NULL);
+        if (ret == EXIT_SUCCESS && fx.send_rc != EOK)
+            ret = keydata_child_fail("client send", fx.send_rc,
+                                     (unsigned) fx.send_errno);
+    }
+    if (fx.coid != -1)
+        (void) __connect_detach((uint64_t) fx.coid);
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    return ret;
+}
+
+/* Wait for pid for at most CAP_CHILD_REAP_MS, then kill it and make a bounded
+ * attempt to reap it. Return 1 on normal reap, 0 on reap after timeout, -1 on
+ * wait error, and -2 if the killed child could not be reaped within the bound.
+ */
+static int cap_child_reap(pid_t pid, int *status)
+{
+    for (int ms = 0; ms < CAP_CHILD_REAP_MS; ms += 10) {
+        pid_t r = waitpid(pid, status, WNOHANG);
+        if (r == pid)
+            return 1;
+        if (r == -1 && errno != EINTR)
+            return -1;
+        sleep_ms(10);
+    }
+    (void) kill(pid, SIGKILL);
+    for (int ms = 0; ms < CAP_CHILD_KILL_REAP_MS; ms += 10) {
+        pid_t r = waitpid(pid, status, WNOHANG);
+        if (r == pid)
+            return 0;
+        if (r == -1 && errno != EINTR)
+            return -1;
+        sleep_ms(10);
+    }
+    return -2;
+}
+
+/* This private ABI mirrors the kernel's physical-memory size query. */
+struct pa_sizes_test_args {
+    uint64_t used, free_unreserved, reserved, total, largest_free_run;
+    unsigned flags;
+};
+_Static_assert(offsetof(struct pa_sizes_test_args, largest_free_run) == 32 &&
+               offsetof(struct pa_sizes_test_args, flags) == 40,
+               "physical-size query ABI layout changed");
+
+int capgate_child_pa_sizes(void)
+{
+    struct pa_sizes_test_args a, before;
+    char pidarg[16];
+    long rc;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    if (inject_run("grant-pa-cap", pidarg, NULL) != 0)
+        return 2;
+    for (unsigned bit = 1; bit < sizeof(unsigned) * 8; ++bit) {
+        for (unsigned mixed = 0; mixed < 2; ++mixed) {
+            memset(&a, 0x5a, sizeof a);
+            a.flags = (1u << bit) | mixed;
+            before = a;
+            rc = syscall_priv(__KSYS_PRIV_PA_GET_SIZES, &a);
+            if (rc != -EINVAL || memcmp(&a, &before, sizeof a) != 0) {
+                printf("pa sizes: bit %u mixed %u returned %ld or changed "
+                       "output\n", bit, mixed, rc);
+                return 3;
+            }
+        }
+    }
+    memset(&a, 0x5a, sizeof a);
+    a.flags = 0;
+    if (syscall_priv(__KSYS_PRIV_PA_GET_SIZES, &a) != 0 ||
+        a.total == 0 || a.used > a.total || a.free_unreserved > a.total ||
+        a.reserved > a.total || a.largest_free_run != 0)
+        return 4;
+    a.flags = 1;
+    if (syscall_priv(__KSYS_PRIV_PA_GET_SIZES, &a) != 0 ||
+        a.largest_free_run == 0 || a.largest_free_run > a.total ||
+        a.largest_free_run % (uint64_t) getpagesize() != 0)
+        return 5;
+    return EXIT_SUCCESS;
+}
+
+static void test_pa_sizes_flags(void)
+{
+    char *argv[] = {"syscall_testing", "--pa-sizes-cap-child", NULL};
+    pid_t pid;
+    int status, result;
+
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL)) {
+        test_fail("pa sizes flags fixture", "child did not start");
+        return;
+    }
+    result = cap_child_reap(pid, &status);
+    if (result != 1) {
+        test_fail("pa sizes flags fixture",
+                  result == 0 ? "child timed out" :
+                  result == -1 ? "waitpid failed" : "killed child not reaped");
+        return;
+    }
+    if (!WIFEXITED(status)) {
+        test_fail("pa sizes flags fixture", "child did not exit normally");
+        return;
+    }
+    if (WEXITSTATUS(status) == TC_EXIT_SKIP) {
+        test_skip("pa sizes flags", "fault injection unavailable");
+        return;
+    }
+    switch (WEXITSTATUS(status)) {
+    case EXIT_SUCCESS:
+        check(true, "pa sizes flags", "");
+        break;
+    case 2:
+        test_fail("pa sizes flags", "PA capability grant failed");
+        break;
+    case 3:
+        test_fail("pa sizes flags", "invalid flags or unchanged output check");
+        break;
+    case 4:
+        test_fail("pa sizes flags", "zero-option query failed");
+        break;
+    case 5:
+        test_fail("pa sizes flags", "largest-run query failed");
+        break;
+    default:
+        test_fail("pa sizes flags", "child returned unexpected status");
+    }
+}
+
+static void test_keydata_cap_holder(void)
+{
+    char *argv[] = {"syscall_testing", "--keydata-cap-child", NULL};
+    pid_t pid;
+    int status, reap_rc;
+
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) !=
+        0) {
+        test_fail("msg_key_data cap holder fixture", "child did not start");
+        return;
+    }
+    reap_rc = cap_child_reap(pid, &status);
+    if (reap_rc != 1) {
+        test_fail("msg_key_data cap holder fixture",
+                  reap_rc == 0 ? "child timed out" :
+                  reap_rc == -1 ? "waitpid failed" : "killed child not reaped");
+        return;
+    }
+    if (!WIFEXITED(status)) {
+        test_fail("msg_key_data cap holder fixture", "child did not exit");
+        return;
+    }
+    if (WEXITSTATUS(status) == TC_EXIT_SKIP) {
+        test_skip("msg_key_data invalid op as an IPC cap holder",
+                  "fault injection unavailable");
+        return;
+    }
+    check(WEXITSTATUS(status) == EXIT_SUCCESS,
+          "msg_key_data invalid op as an IPC cap holder is refused and "
+          "preserves the key, output and failure budget",
+          "child reported a failed step above");
+}
+
+static void test_connect_flags_unknown_bits(void)
+{
+    _Static_assert(RTMUX_CONNECT_FLAGS_ALL == 0x0801U,
+                   "update the connect flag test when adding flags");
+    int chid = channel_create(0), coid = -1, original;
+    char detail[96] = "";
+    bool ok = true;
+
+    if (chid == -1 ||
+        (coid = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0)) == -1 ||
+        (original = connect_flags(0, (uint64_t) coid, 0, 0)) == -1) {
+        test_fail("connect_flags fixture", "channel or connection setup failed");
+        goto out;
+    }
+    for (unsigned bit = 0; bit < 32 && ok; ++bit) {
+        uint32_t flag = 1U << bit;
+
+        if (flag & RTMUX_CONNECT_FLAGS_ALL)
+            continue;
+        for (unsigned field = 0; field < 2; ++field) {
+            int rc, err;
+
+            errno = 0;
+            rc = connect_flags(0, (uint64_t) coid, field ? 0 : flag,
+                               field ? flag : 0);
+            err = errno;
+            if (rc != -1 || err != EINVAL ||
+                connect_flags(0, (uint64_t) coid, 0, 0) != original) {
+                snprintf(detail, sizeof detail, "bit %u field %u rc=%d errno=%d",
+                         bit, field, rc, err);
+                ok = false;
+                break;
+            }
+        }
+    }
+    check(ok, "connect_flags rejects undefined mask and value bits", detail);
+    errno = 0;
+    int rc = connect_flags(0, (uint64_t) coid,
+                           RTMUX_FLG_COF_REVOKE_SEND | 0x02U, 0);
+    int err = errno;
+    check(rc == -1 && err == EINVAL &&
+              msg_send_notification(coid, 5, 42, 1) == 0,
+          "connect_flags rejects mixed bits before revocation",
+          "bad mask was accepted or the send right was changed");
+out:
+    if (coid != -1)
+        (void) __connect_detach((uint64_t) coid);
+    if (chid != -1)
+        (void) channel_destroy(chid);
 }
 
 static void test_capgate_public_still_open(void)
@@ -165,6 +1143,7 @@ static void test_manifest_priv_caps_denied(void)
         PRIV_DENY_CASE(THREAD_CTL),
         PRIV_DENY_CASE(PROC_REGISTER_SYSCHAN),
         PRIV_DENY_CASE(CHANNEL_HAS_RECEIVERS),
+        PRIV_DENY_CASE(PA_GET_SIZES),
         PRIV_DENY_CASE(DEBUG_INJECT),
         PRIV_DENY_CASE(SOUL_STATS),
 #undef PRIV_DENY_CASE
@@ -1527,6 +2506,19 @@ static void test_capgate_holder_record(void)
 
 void test_capgate(void)
 {
+    test_notification_unknown_priority_bits();
+    test_thread_unknown_attr_flags();
+    test_channel_unknown_flags();
+    test_interrupt_wait_unknown_flags();
+    test_timer_unknown_flags();
+    test_timeout_unknown_notify_bits();
+    test_connect_flags_unknown_bits();
+    test_readiov_unknown_flags();
+    test_keydata_unknown_op();
+    test_keydata_cap_holder();
+    test_pa_sizes_flags();
+    test_debug_flag_status();
+    test_debug_flag_stale_thread();
     test_capgate_flag_requires_global();
     test_capgate_public_still_open();
     test_capgate_holder_and_stranger();

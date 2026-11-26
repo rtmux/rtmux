@@ -32,6 +32,10 @@ int kdecl ksys_channel_create(thread_t *act,
     struct _cred_info cred;
     struct user_slice cap_slice;
 
+    /* Reject unknown bits before allocation and the later uint16_t cast. */
+    if (kap->flags & ~RTMUX_FLG_CHF_ALL)
+        return EINVAL;
+
     /* Per-process vec_slock guards the chvec publication and the death_chp
      * write; per-channel chp->lock initialized before publish, then held for
      * the post-publish field writes that other CPUs can see via vector_lookup.

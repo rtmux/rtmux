@@ -350,6 +350,9 @@ enum {
  */
 #define INJECT_OP_ABANDON_EXEC 51
 
+/* Give a started test process the PA capability for privileged-call tests. */
+#define INJECT_OP_GRANT_PA_CAP 56
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,

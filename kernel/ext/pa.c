@@ -1958,6 +1958,11 @@ struct kcall_args_pa_sizes {
     memsize_t largest_free_run;
     unsigned flags; /* in: PA_SIZES_LARGEST_RUN to have largest_free_run */
 };
+_Static_assert(sizeof(memsize_t) == sizeof(uint64_t),
+               "physical-size query ABI requires 64-bit sizes");
+_Static_assert(offsetof(struct kcall_args_pa_sizes, largest_free_run) == 32 &&
+                   offsetof(struct kcall_args_pa_sizes, flags) == 40,
+               "physical-size query ABI layout changed");
 #define PA_SIZES_LARGEST_RUN 1U
 
 /* pa_largest_free_run — bytes of the longest run of free quanta, which is the
@@ -2013,10 +2018,16 @@ static memsize_t pa_largest_free_run(void)
 void kext_pa_get_sizes(void *data)
 {
     struct kcall_args_pa_sizes *kap = data;
+    unsigned flags = kap->flags;
+
+    if (flags & ~PA_SIZES_LARGEST_RUN) {
+        kcall_err(get_active_thread(get_cpunum()), EINVAL);
+        return;
+    }
     pa_get_sizes(&kap->used, &kap->free_unreserved);
     kap->reserved = mem_reserved_size;
     kap->total = sysram_attr.size;
     kap->largest_free_run =
-        (kap->flags & PA_SIZES_LARGEST_RUN) ? pa_largest_free_run() : 0;
+        (flags & PA_SIZES_LARGEST_RUN) ? pa_largest_free_run() : 0;
     kext_status(NULL, 0);
 }

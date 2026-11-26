@@ -1170,8 +1170,9 @@ int kdecl ksys_connect_client_info(thread_t *act,
 
 /* Get and optionally modify a connection's flags (connect_flags kcall).
  *
- * Returns the connection's previous RTMUX_FLG_COF_CLOEXEC state and, if
- * kap->mask selects it, updates the CLOEXEC flag on the slot. Parameters:
+ * Returns the previous CLOEXEC state, updates it when selected and revokes
+ * the send right when REVOKE_SEND is selected. Unknown flag bits give EINVAL.
+ * Parameters:
  *   act : the calling (active) thread
  *   kap : kcall args (target pid, coid, mask, bits)
  * Return value: ENOERROR on success (old flags in KSTATUS); an errno on
@@ -1190,6 +1191,10 @@ int kdecl ksys_connect_flags(thread_t *act,
     uint64_t coid_context;
     int cap_pinned = 0;
     bool prp_rcu;
+
+    if (((uint32_t) kap->mask | (uint32_t) kap->bits) &
+        ~RTMUX_CONNECT_FLAGS_ALL)
+        return EINVAL;
 
     if (kap->pid == act->process->pid) {
         prp = act->process;

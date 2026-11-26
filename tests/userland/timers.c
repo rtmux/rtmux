@@ -431,6 +431,88 @@ static void test_timer_create_null_event(void)
           detail);
 }
 
+static void test_timer_create_unknown_notify_bits(void)
+{
+    _Static_assert((SIGEV_TYPE_MASK | SIGEV_FLAG_CRITICAL) == 0x1ff,
+                   "update the timer notify-bit test");
+    char detail[96] = "";
+    long timer_before = kstats_value("soul.timer.used");
+    int bad = 0;
+
+    for (unsigned bit = 0; bit < 32; bit++) {
+        unsigned flag = 1u << bit;
+        struct sigevent ev = {0};
+        int tid;
+
+        if (flag & (SIGEV_TYPE_MASK | SIGEV_FLAG_CRITICAL))
+            continue;
+        make_notification_event(&ev, 51, 0);
+        ev.sigev_notify = (int) ((unsigned) ev.sigev_notify | flag);
+        errno = 0;
+        tid = __timer_create(CLOCK_REALTIME, &ev);
+        if (tid != -1 || errno != EINVAL) {
+            if (bad++ == 0)
+                snprintf(detail, sizeof detail, "bit %u: tid=%d errno=%d", bit,
+                         tid, errno);
+        }
+        if (tid != -1)
+            (void) destroy_timer(tid);
+    }
+    for (unsigned kind = 0; kind <= SIGEV_TYPE_MASK; kind++) {
+        struct sigevent ev = {0};
+        int tid;
+
+        if (kind == SIGEV_NONE || kind == SIGEV_SIGNAL ||
+            kind == SIGEV_SIGNAL_THREAD || kind == SIGEV_NOTIFICATION ||
+            kind == SIGEV_UNBLOCK || kind == SIGEV_INTR || kind == SIGEV_THREAD)
+            continue;
+        ev.sigev_notify = (int) kind;
+        errno = 0;
+        tid = __timer_create(CLOCK_REALTIME, &ev);
+        if (tid != -1 || errno != EINVAL) {
+            if (bad++ == 0)
+                snprintf(detail, sizeof detail, "type %u: tid=%d errno=%d", kind,
+                         tid, errno);
+        }
+        if (tid != -1)
+            (void) destroy_timer(tid);
+    }
+    check(bad == 0, "timer create rejects undefined event notify bits", detail);
+    long timer_after = kstats_value("soul.timer.used");
+    snprintf(detail, sizeof detail, "timer pool %ld -> %ld", timer_before,
+             timer_after);
+    check(timer_before >= 0 && timer_after == timer_before,
+          "invalid timer events leave timer count unchanged", detail);
+
+    struct sigevent ev = {0};
+    make_notification_event(&ev, 51, 0);
+    SIGEV_MAKE_CRITICAL(&ev);
+    int tid = __timer_create(CLOCK_REALTIME, &ev);
+    check(tid != -1, "timer create accepts critical event", strerror(errno));
+    if (tid != -1)
+        (void) destroy_timer(tid);
+    ev.sigev_notify |= 0x200;
+    errno = 0;
+    tid = __timer_create(CLOCK_REALTIME, &ev);
+    check(tid == -1 && errno == EINVAL,
+          "timer create rejects undefined bit with critical flag",
+          "expected EINVAL");
+    if (tid != -1)
+        (void) destroy_timer(tid);
+    const int supported[] = {SIGEV_NONE, SIGEV_UNBLOCK};
+    for (unsigned i = 0; i < sizeof supported / sizeof supported[0]; i++) {
+        memset(&ev, 0, sizeof ev);
+        ev.sigev_notify = supported[i];
+        errno = 0;
+        tid = __timer_create(CLOCK_REALTIME, &ev);
+        snprintf(detail, sizeof detail, "type %d: tid=%d errno=%d",
+                 supported[i], tid, errno);
+        check(tid != -1, "timer create accepts supported event type", detail);
+        if (tid != -1)
+            (void) destroy_timer(tid);
+    }
+}
+
 static void test_timer_create_signal_event_rejected(void)
 {
     struct sigevent ev;
@@ -468,6 +550,15 @@ static void test_timer_create_signal_event_rejected(void)
              strerror(errno));
     check(tid == -1 && errno == EINVAL, "__timer_create(SIGEV_INTR) -> EINVAL",
           detail);
+    if (tid != -1)
+        (void) destroy_timer(tid);
+
+    memset(&ev, 0, sizeof ev);
+    ev.sigev_notify = SIGEV_THREAD;
+    errno = 0;
+    tid = __timer_create(CLOCK_REALTIME, &ev);
+    check(tid == -1 && errno == EINVAL, "__timer_create(SIGEV_THREAD) -> EINVAL",
+          "expected EINVAL");
     if (tid != -1)
         (void) destroy_timer(tid);
 }
@@ -2087,6 +2178,7 @@ void test_timers(void)
     test_timer_create_invalid_clock();
     test_timer_create_negative_clock();
     test_timer_create_null_event();
+    test_timer_create_unknown_notify_bits();
     test_timer_create_signal_event_rejected();
     test_timer_create_notification_bad_coid();
 

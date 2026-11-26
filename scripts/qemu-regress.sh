@@ -610,6 +610,7 @@ Options:
                     "version skew:" line),
                     rt-check-instr (rt-check with CONFIG_INSTRUMENTATION=y),
                     debug-inject (CONFIG_DEBUG_INJECT=y; stall hart 1 for 3 s),
+                    pte-partial (focused page-table and alias tests),
                     hart-watchdog (CONFIG_STALL_DETECTOR=y + CONFIG_DEBUG_INJECT=y;
                     stall hart 2 for 3 s, expect one neighbour-watchdog report),
                     hart-watchdog-console (as hart-watchdog, with the stalled hart
@@ -1865,6 +1866,15 @@ case "$MODE" in
         MODE_ARG="rtmux.run=lock-debug"
         NEEDS_DEBUG_INJECT=1
         CPUS=8
+        export CPUS
+        ;;
+    pte-partial)
+        BEGIN_MARKER="RTMux pte-partial: BEGIN"
+        PASS_MARKER="RTMux pte-partial: PASS"
+        FAIL_MARKER="RTMux pte-partial: FAIL"
+        MODE_ARG="rtmux.run=pte-partial"
+        NEEDS_DEBUG_INJECT=1
+        [ -n "${CPUS:-}" ] || CPUS=4
         export CPUS
         ;;
     debug-inject)
@@ -3554,6 +3564,16 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         }
     fi
 
+    if [ "$MODE" = "pte-partial" ]; then
+        require_log_patterns "$log" "page-table and alias tests" \
+            '^  PASS  msync invalidates contained alias range' \
+            '^  PASS  msync leaves nonoverlapping alias pages intact' \
+            '^  PASS  msync leaves disjoint alias intact[[:space:]]*$' \
+            '^  PASS  msync leaves adjacent mapping intact' \
+            '^  PASS  msync invalidates only overlapping aliases' \
+            '^  PASS  msync invalidates its full range[[:space:]]*$' || return 1
+    fi
+
     if [ "$MODE" = "spawn-storm" ]; then
         check_spawn_storm_loader "$log" || return 1
         if [ -n "$PROCS" ]; then
@@ -3772,7 +3792,8 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     if [ "$MODE" = "irq-notify" ]; then
         require_log_patterns "$log" "IRQ attempt outcomes" \
             '^irq-notify: seed=[0-9]+ ' \
-            '^irq-notify: outcomes ok=100 early=0 timeout=0 attempts=100 suppress_one=0[[:space:]]*$' || return 1
+            '^irq-notify: outcomes ok=100 early=0 timeout=0 attempts=100 suppress_one=0[[:space:]]*$' \
+            '^irq-notify: PASS attach-flags undefined bits rejected[[:space:]]*$' || return 1
     fi
 
     if [ "$MODE" = "tracelogger-irq" ]; then

@@ -188,6 +188,9 @@ int kdecl ksys_clock_period(thread_t *act, struct kcall_args_clock_period *kap)
     if (kap->id != CLOCK_REALTIME) {
         return EINVAL;
     }
+    if (kap->external != 0) {
+        return EINVAL;
+    }
     /* Make local copy incase kap->new==kap->old since we change old. */
     if (kap->new) {
         if (user_slice_get(act, &new, kap->new, sizeof(new)))
