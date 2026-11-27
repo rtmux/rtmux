@@ -49,8 +49,9 @@ int kdecl ksys_timer_create(thread_t *act, struct kcall_args_timer_create *kap)
     if ((unsigned) ev.sigev_notify &
         ~(unsigned) (SIGEV_TYPE_MASK | SIGEV_FLAG_CRITICAL))
         return EINVAL;
-    /* Timer delivery supports these event kinds; in particular it cannot
-     * create a SIGEV_THREAD from interrupt context. Check before allocation.
+
+    /* Timer delivery supports these event kinds; in particular it cannot create
+     * a SIGEV_THREAD from interrupt context. Check before allocation.
      */
     switch (SIGEV_GET_TYPE(&ev)) {
     case SIGEV_NONE:
@@ -399,9 +400,8 @@ int kdecl ksys_timer_timeout(thread_t *act,
         return EFAULT;
     if (kap->event && user_slice_get(act, &ev, kap->event, sizeof(ev)))
         return EFAULT;
-    if (kap->event &&
-        ((unsigned) ev.sigev_notify &
-         ~(unsigned) (SIGEV_TYPE_MASK | SIGEV_FLAG_CRITICAL)))
+    if (kap->event && ((unsigned) ev.sigev_notify &
+                       ~(unsigned) (SIGEV_TYPE_MASK | SIGEV_FLAG_CRITICAL)))
         return EINVAL;
 
     /* Validate only: the pointer is kept in act->args.to.timeptr and written

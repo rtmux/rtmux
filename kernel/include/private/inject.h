@@ -350,8 +350,51 @@ enum {
  */
 #define INJECT_OP_ABANDON_EXEC 51
 
+/* Fail a page-zero kcall for this client PID after arg1 kcalls; PID 0 disarms.
+ * Like SLOW_KPAGE_ZERO, it assumes one armer: re-arm only after every page-zero
+ * call that could see the previous arm has returned, or an old call can consume
+ * or corrupt the new arm.
+ */
+#define INJECT_OP_FAIL_KPAGE_ZERO 52
+/* Return whether the most recent page-zero failure was consumed. */
+#define INJECT_OP_KPAGE_ZERO_STATUS 53
+
+/* Stall a named process/thread at the IMTO-bounce or block-recheck window: arg1
+ * is tid<<32 | ms.
+ */
+#define INJECT_OP_STALL_IMTO_BOUNCE 54
+#define INJECT_OP_STALL_BLOCK_RECHECK 55
+
 /* Give a started test process the PA capability for privileged-call tests. */
 #define INJECT_OP_GRANT_PA_CAP 56
+
+/* ARM_QUERY(site, 0): for a tid-keyed site, returns pid in arg0 (UINT64_MAX
+ * before the first arm, after it is claimed, or after it is disarmed),
+ * tid << 32 | ms in arg1, and taken | release << 1 in ret. A negative ret
+ * is an error. This diagnostic snapshot is not atomic across fields; use it
+ * only while no other caller arms, claims or releases that site.
+ */
+#define INJECT_OP_ARM_QUERY 57
+
+/* STALL_SNAPSHOT(pid, tid << 32 | ms): hold that caller after it snapshots an
+ * inject request, until SITE_RELEASE or the bounded stall expires.
+ * SITE_STATUS(INJECT_SITE_SNAPSHOT_RELEASED) reports whether it was released.
+ * Use one controller on another hart. Wait for the site to be taken before
+ * changing the request; keep the request mapped and writable. Release before a
+ * claim is latched and ends the later hold immediately, so it proves no hold.
+ * Do not re-arm until the held call returns, then read the released status.
+ * SITE_STATUS, SITE_RELEASE and STALL_SNAPSHOT do not consume the arm.
+ */
+#define INJECT_OP_STALL_SNAPSHOT 58
+
+/* Disarm the pending IMTO-bounce arm and release any claimed hold. No
+ * concurrent armer is allowed; wait for all possible receiver calls that could
+ * claim the arm to return before rearming. ARM_QUERY does not report whether a
+ * claimed hold has finished. SITE_STATUS(INJECT_SITE_IMTO_RELEASED) reports
+ * whether a hold claimed since the latest arm ended after observing release.
+ * Both arguments must be zero.
+ */
+#define INJECT_OP_DISARM_IMTO 59
 
 enum inject_site {
     STALL_LOCK,
@@ -376,9 +419,14 @@ enum inject_site {
     STALL_KPAGE_ZERO,
     STALL_THREAD_CREATE,
     STALL_TIMER_FIRE,
+    STALL_IMTO_BOUNCE,
+    STALL_BLOCK_RECHECK,
+    STALL_INJECT_SNAPSHOT,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
-    INJECT_SITE_REPLY_DETACHED
+    INJECT_SITE_REPLY_DETACHED,
+    INJECT_SITE_SNAPSHOT_RELEASED,
+    INJECT_SITE_IMTO_RELEASED
 };
 
 #define INJECT_SPIN_MAX_MS 10000

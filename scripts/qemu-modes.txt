@@ -70,6 +70,7 @@ posix-cap-boundary
 preempt-latency
 pte-partial
 rcu-lookup-measure
+reply-claim
 revoke-stress
 roottask-wait-watch
 rr-fairness

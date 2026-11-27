@@ -101,7 +101,7 @@ static inline unsigned long rtmux_sync_depth_mask(long count)
 #define PTHREAD_CANCEL_DEFERRED 0x00
 #define PTHREAD_CANCEL_ASYNCHRONOUS 0x20
 /* Update when a thread-creation attribute flag is added. */
-#define PTHREAD_ATTR_FLAGS_ALL \
+#define PTHREAD_ATTR_FLAGS_ALL                              \
     (PTHREAD_DETACHSTATE_MASK | PTHREAD_INHERITSCHED_MASK | \
      PTHREAD_CONTENTIONSCOPE_MASK | PTHREAD_CSTATE_MASK | PTHREAD_CTYPE_MASK)
 #define PTHREAD_CANCEL_PENDING 0x40
@@ -266,10 +266,10 @@ extern int pthread_setspecific(pthread_key_t __key, const void *__value);
 #define RTMUX_ATTR_EXTRA_FLAG 0x80000000
 
 /* Bits defined in the common synchronization attribute header. */
-#define RTMUX_SYNC_ATTR_FLAGS_ALL                                           \
-    (PTHREAD_PROCESSSHARED_MASK | PTHREAD_RECURSIVE_MASK |                  \
-     PTHREAD_ERRORCHECK_MASK | PTHREAD_ROBUST_MASK | RTMUX_ATTR_MUTEX |      \
-     RTMUX_ATTR_COND | RTMUX_ATTR_RWLOCK | RTMUX_ATTR_BARRIER |             \
+#define RTMUX_SYNC_ATTR_FLAGS_ALL                                       \
+    (PTHREAD_PROCESSSHARED_MASK | PTHREAD_RECURSIVE_MASK |              \
+     PTHREAD_ERRORCHECK_MASK | PTHREAD_ROBUST_MASK | RTMUX_ATTR_MUTEX | \
+     RTMUX_ATTR_COND | RTMUX_ATTR_RWLOCK | RTMUX_ATTR_BARRIER |         \
      PTHREAD_MUTEX_TYPE | RTMUX_ATTR_EXTRA_FLAG)
 
 /* synchronization stuff */

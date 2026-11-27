@@ -28,13 +28,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <spawn.h>
+#include <stdbool.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
+#include <sys/select.h>
 #include <sys/rtmux-core.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -50,6 +53,119 @@ extern int sticky_range_start(void);
 extern void sticky_range_stop(void);
 
 static char ptp_pid[24];
+static pid_t zero_helper_pid;
+static int zero_to = -1, zero_from = -1;
+static void (*zero_old_sigpipe)(int);
+
+/* Start before arming so the status query cannot itself spawn a process. */
+static int zero_helper_start(void)
+{
+    int in[2], out[2], rc;
+    posix_spawn_file_actions_t fa;
+    char *argv[] = {"inject", "serve", NULL};
+
+    if (pipe(in) != 0)
+        return -1;
+    if (pipe(out) != 0) {
+        close(in[0]);
+        close(in[1]);
+        return -1;
+    }
+    if (in[0] <= 2 || in[1] <= 2 || out[0] <= 2 || out[1] <= 2) {
+        close(in[0]);
+        close(in[1]);
+        close(out[0]);
+        close(out[1]);
+        return -1;
+    }
+    (void) fcntl(in[1], F_SETFD, FD_CLOEXEC);
+    (void) fcntl(out[0], F_SETFD, FD_CLOEXEC);
+    rc = posix_spawn_file_actions_init(&fa);
+    if (!rc) {
+        rc = posix_spawn_file_actions_adddup2(&fa, in[0], 0);
+        if (!rc)
+            rc = posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+        if (!rc)
+            rc = posix_spawn_file_actions_addclose(&fa, in[0]);
+        if (!rc)
+            rc = posix_spawn_file_actions_addclose(&fa, in[1]);
+        if (!rc)
+            rc = posix_spawn_file_actions_addclose(&fa, out[0]);
+        if (!rc)
+            rc = posix_spawn_file_actions_addclose(&fa, out[1]);
+        if (!rc)
+            rc = posix_spawn(&zero_helper_pid, "/bin/inject", &fa, NULL, argv,
+                             NULL);
+        posix_spawn_file_actions_destroy(&fa);
+    }
+    close(in[0]);
+    close(out[1]);
+    if (rc) {
+        close(in[1]);
+        close(out[0]);
+        return -1;
+    }
+    zero_to = in[1];
+    zero_from = out[0];
+    zero_old_sigpipe = signal(SIGPIPE, SIG_IGN);
+    if (zero_old_sigpipe == SIG_ERR || zero_from >= FD_SETSIZE) {
+        close(zero_to);
+        close(zero_from);
+        (void) kill(zero_helper_pid, SIGKILL);
+        (void) waitpid(zero_helper_pid, NULL, 0);
+        if (zero_old_sigpipe != SIG_ERR)
+            (void) signal(SIGPIPE, zero_old_sigpipe);
+        return -1;
+    }
+    return 0;
+}
+
+static int zero_helper_cmd(const char *command)
+{
+    char line[64], c, *end;
+    long status;
+    size_t n = 0, len = strlen(command);
+
+    if (write(zero_to, command, len) != (ssize_t) len ||
+        write(zero_to, "\n", 1) != 1) {
+        (void) kill(zero_helper_pid, SIGKILL);
+        return -1;
+    }
+    while (n + 1 < sizeof line) {
+        fd_set fds;
+        struct timeval timeout = {.tv_sec = 10, .tv_usec = 0};
+
+        FD_ZERO(&fds);
+        FD_SET(zero_from, &fds);
+        if (select(zero_from + 1, &fds, NULL, NULL, &timeout) != 1 ||
+            read(zero_from, &c, 1) != 1)
+            break;
+        if (c == '\n') {
+            line[n] = '\0';
+            errno = 0;
+            status = strtol(line, &end, 10);
+            if (errno || end == line || *end || status < 0 || status > 255)
+                return -1;
+            return (int) status;
+        }
+        line[n++] = c;
+    }
+    (void) kill(zero_helper_pid, SIGKILL);
+    return -1;
+}
+
+static void zero_helper_stop(void)
+{
+    if (zero_helper_cmd("fail-kpage-zero 0") != 0)
+        check(inject_run("fail-kpage-zero", "0", NULL) == 0,
+              "page zero injection cleanup", "cannot disarm injection");
+    close(zero_to);
+    close(zero_from);
+    (void) waitpid(zero_helper_pid, NULL, 0);
+    zero_to = zero_from = -1;
+    if (zero_old_sigpipe != SIG_ERR)
+        (void) signal(SIGPIPE, zero_old_sigpipe);
+}
 
 static int ptp_inject(const char *op, uintptr_t va)
 {
@@ -141,6 +257,194 @@ static void ptp_enomem_midway(void)
         ((volatile unsigned char *) m)[len - 1] = 7;
         (void) munmap(m, len);
     }
+}
+
+
+/* Whether bytes [from, to) of p read as zero, through volatile loads. */
+static bool range_is_zero(const void *p, size_t from, size_t to)
+{
+    for (size_t i = from; i < to; i++)
+        if (((const volatile unsigned char *) p)[i] != 0)
+            return false;
+    return true;
+}
+/* An uncached RAM mapping must not expose a page whose zero failed. */
+static void ptp_zero_failure(void)
+{
+    const size_t len = 128 * 1024;
+    void *at, *m;
+    int err;
+    char arm[64];
+
+    at = mmap(NULL, len, PROT_READ | PROT_WRITE | PROT_NOCACHE,
+              MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (at == MAP_FAILED) {
+        test_fail("page zero failure fixture", strerror(errno));
+        return;
+    }
+    memset(at, 0xa5, len);
+    (void) munmap(at, len);
+    snprintf(arm, sizeof arm, "fail-kpage-zero %s 1", ptp_pid);
+    if (zero_helper_cmd(arm) != 0) {
+        test_fail("page zero failure fixture", "injection refused");
+        return;
+    }
+    errno = 0;
+    m = mmap(at, len, PROT_READ | PROT_WRITE | PROT_NOCACHE,
+             MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    err = errno;
+    check(m == MAP_FAILED && err == EIO, "uncached page zero failure",
+          "mapping must fail with EIO");
+    check(zero_helper_cmd("kpage-zero-failed") == 0,
+          "uncached zero failure was injected", "failure was not consumed");
+    check(zero_helper_cmd("fail-kpage-zero 0") == 0,
+          "uncached zero injection disarmed", "disarm failed");
+    if (m != MAP_FAILED)
+        (void) munmap(m, len);
+    bool unmapped = true;
+    for (size_t off = 0; off < len; off += PTP_PAGE)
+        if (ptp_mapped((uintptr_t) at + off) != 0)
+            unmapped = false;
+    check(unmapped, "failed zero leaves no mapping",
+          "a page remains mapped or the probe failed");
+    m = mmap(at, len, PROT_READ | PROT_WRITE | PROT_NOCACHE,
+             MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    check(m == at, "uncached mapping retries after zero failure",
+          "same range must map after the failure");
+    if (m != MAP_FAILED) {
+        bool zero = range_is_zero(m, 0, len);
+        check(zero, "uncached retry is zeroed", "retry exposed nonzero data");
+        (void) munmap(m, len);
+    }
+}
+
+/* A partial file-backed MAP_ELF page must not be mapped if zeroing fails. */
+static void ptp_file_zero_failure(void)
+{
+    enum { FILE_BYTES = 31 };
+    unsigned char expected[FILE_BYTES];
+    void *at, *m;
+    int fd, err;
+    char arm[64];
+
+    fd = open("/sbin/init", O_RDONLY);
+    if (fd < 0 || read(fd, expected, sizeof expected) != sizeof expected) {
+        test_fail("file page zero failure fixture", "cannot read fixture");
+        if (fd >= 0)
+            (void) close(fd);
+        return;
+    }
+    at = mmap(NULL, PTP_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+              -1, 0);
+    if (at == MAP_FAILED) {
+        test_fail("file page zero failure fixture", strerror(errno));
+        (void) close(fd);
+        return;
+    }
+    memset(at, 0xa5, PTP_PAGE);
+    (void) munmap(at, PTP_PAGE);
+    snprintf(arm, sizeof arm, "fail-kpage-zero %s", ptp_pid);
+    if (zero_helper_cmd(arm) != 0) {
+        test_fail("file page zero failure fixture", "injection refused");
+        (void) close(fd);
+        return;
+    }
+    errno = 0;
+    m = mmap(at, FILE_BYTES, PROT_READ, MAP_PRIVATE | MAP_FIXED | MAP_ELF, fd,
+             0);
+    err = errno;
+    check(m == MAP_FAILED && err == EIO, "file page zero failure",
+          "mapping must fail with EIO");
+    check(zero_helper_cmd("kpage-zero-failed") == 0,
+          "file zero failure was injected", "failure was not consumed");
+    check(zero_helper_cmd("fail-kpage-zero 0") == 0,
+          "file zero injection disarmed", "disarm failed");
+    if (m != MAP_FAILED)
+        (void) munmap(m, PTP_PAGE);
+    ptp_check_unmapped((uintptr_t) at, 1, "failed file zero leaves no mapping");
+    m = mmap(at, FILE_BYTES, PROT_READ, MAP_PRIVATE | MAP_FIXED | MAP_ELF, fd,
+             0);
+    check(m == at, "file mapping retries after zero failure", "retry must map");
+    if (m != MAP_FAILED) {
+        bool zero = range_is_zero(m, FILE_BYTES, PTP_PAGE);
+        check(memcmp(m, expected, FILE_BYTES) == 0 && zero,
+              "file retry preserves data and zeroes BSS", "wrong bytes or BSS");
+        (void) munmap(m, PTP_PAGE);
+    }
+    (void) close(fd);
+}
+
+/* Invalidate an existing short file page, then query it twice. This tests the
+ * VI_INIT failure path without replacing the mapping between attempts. */
+static void ptp_offset_zero_failure(void)
+{
+    /* These test executables are not running in pte-partial mode: invalidate
+     * must not discard pages from init or another live service. */
+    static const char *const files[] = {
+        "/bin/setuid-probe-plain", "/bin/setuid-probe", "/bin/setgid-probe"};
+    struct stat st;
+    off_t file_off, pa;
+    size_t tail, contig;
+    unsigned char expected[PTP_PAGE];
+    char arm[64];
+    void *m;
+    int fd = -1, rc, err;
+
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; ++i) {
+        fd = open(files[i], O_RDONLY);
+        if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size > 0 &&
+            (st.st_size % (off_t) PTP_PAGE) != 0)
+            break;
+        if (fd >= 0)
+            (void) close(fd);
+        fd = -1;
+    }
+    if (fd < 0) {
+        test_fail("mem_offset zero failure fixture", "no short file page");
+        return;
+    }
+    tail = (size_t) (st.st_size % (off_t) PTP_PAGE);
+    file_off = st.st_size - (off_t) tail;
+    if (pread(fd, expected, tail, file_off) != (ssize_t) tail) {
+        test_fail("mem_offset zero failure fixture", "cannot read file tail");
+        (void) close(fd);
+        return;
+    }
+    m = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, fd, file_off);
+    if (m == MAP_FAILED || msync(m, PTP_PAGE, MS_INVALIDATE) != 0) {
+        test_fail("mem_offset zero failure fixture",
+                  "map or invalidate failed");
+        if (m != MAP_FAILED)
+            (void) munmap(m, PTP_PAGE);
+        (void) close(fd);
+        return;
+    }
+    snprintf(arm, sizeof arm, "fail-kpage-zero %s", ptp_pid);
+    if (zero_helper_cmd(arm) != 0) {
+        test_fail("mem_offset zero failure fixture", "injection refused");
+        goto out;
+    }
+    errno = 0;
+    rc = mem_offset(m, NOFD, PTP_PAGE, &pa, &contig);
+    err = errno;
+    check(rc == -1 && err == EACCES, "mem_offset fails closed on zero error",
+          "query returned a physical address or the wrong error");
+    check(zero_helper_cmd("kpage-zero-failed") == 0,
+          "mem_offset zero failure was injected", "failure was not consumed");
+    check(zero_helper_cmd("fail-kpage-zero 0") == 0,
+          "mem_offset zero injection disarmed", "disarm failed");
+    rc = mem_offset(m, NOFD, PTP_PAGE, &pa, &contig);
+    check(rc == 0 && contig >= PTP_PAGE, "mem_offset retries same mapping",
+          "retry failed or returned a short physical run");
+    if (rc == 0) {
+        bool zero = range_is_zero(m, tail, PTP_PAGE);
+        check(memcmp(m, expected, tail) == 0 && zero,
+              "mem_offset retry initializes file tail",
+              "wrong file bytes or tail");
+    }
+out:
+    (void) munmap(m, PTP_PAGE);
+    (void) close(fd);
 }
 
 /* Each alias has a different object range. Invalidating one must only touch
@@ -237,7 +541,87 @@ int pte_partial_map(void)
     if (inject_run("alloc-status", NULL, NULL) != 0)
         return TC_EXIT_SKIP;
     snprintf(ptp_pid, sizeof ptp_pid, "%d", (int) getpid());
+    if (zero_helper_start() != 0) {
+        test_fail("page zero failure fixture", "cannot start inject helper");
+        return 0;
+    }
+    static const char *const malformed_zero_commands[] = {
+        "slow-kpage-zero -18446744071562067969 1/1",
+        "slow-kpage-zero 2147483647 -18446744073709551615/1",
+        "slow-kpage-zero 2147483647 1/-18446744073709551615",
+        "slow-kpage-zero 1 1/",
+        "slow-kpage-zero 1 1/1x",
+        "slow-kpage-zero 1 1",
+        "slow-kpage-zero 1 1x1",
+        "slow-kpage-zero 1 4294967296/1",
+        "slow-kpage-zero 1 1/4294967296",
+        "fail-kpage-zero -18446744071562067969",
+        "fail-kpage-zero 2147483647 -18446744073709551615",
+        "fail-kpage-zero 1 -1",
+        "fail-kpage-zero 1 18446744073709551616",
+    };
+    int bad_zero_args = 0;
+    for (size_t i = 0;
+         i < sizeof malformed_zero_commands / sizeof malformed_zero_commands[0];
+         ++i)
+        if (zero_helper_cmd(malformed_zero_commands[i]) != 2)
+            bad_zero_args++;
+    check(!bad_zero_args, "page zero rejects malformed numeric arguments",
+          "a malformed argument did not return usage status 2");
+    int slow_limits =
+        zero_helper_cmd("slow-kpage-zero 2147483647 100000/100") == 0;
+    slow_limits &= zero_helper_cmd("slow-kpage-zero 2147483647 100001/1") == 1;
+    slow_limits &= zero_helper_cmd("slow-kpage-zero 2147483647 1/0") == 1;
+    slow_limits &= zero_helper_cmd("slow-kpage-zero 2147483647 0/1") == 1;
+    slow_limits &= zero_helper_cmd("site-release kpage-zero") == 0;
+    check(slow_limits, "slow zero numeric limits",
+          "delay boundary was misclassified");
+    int fail_limits =
+        zero_helper_cmd("fail-kpage-zero 2147483647 4294967295") == 0;
+    fail_limits &=
+        zero_helper_cmd("fail-kpage-zero 2147483647 4294967296") == 1;
+    fail_limits &= zero_helper_cmd("fail-kpage-zero 2147483648") == 1;
+    fail_limits &= zero_helper_cmd("fail-kpage-zero 0") == 0;
+    check(fail_limits, "fail zero numeric limits",
+          "failure boundary was misclassified");
+    char disarm_arm[64];
+    snprintf(disarm_arm, sizeof disarm_arm, "fail-kpage-zero %s", ptp_pid);
+    int arm_ok = zero_helper_cmd(disarm_arm) == 0;
+    int reject_ok =
+        zero_helper_cmd("fail-kpage-zero 2147483647 4294967296") == 1;
+    void *reject_map =
+        mmap(NULL, PTP_PAGE, PROT_READ | PROT_WRITE | PROT_NOCACHE,
+             MAP_PRIVATE | MAP_ANON, -1, 0);
+    int still_armed = zero_helper_cmd("kpage-zero-failed") == 0;
+    check(arm_ok && reject_ok && reject_map == MAP_FAILED && still_armed,
+          "fail zero rejection preserves arm",
+          "rejected request replaced the live arm");
+    if (reject_map != MAP_FAILED)
+        (void) munmap(reject_map, PTP_PAGE);
+    arm_ok = zero_helper_cmd(disarm_arm) == 0;
+    int disarm_ok = zero_helper_cmd("fail-kpage-zero 0") == 0;
+    void *disarm_map =
+        mmap(NULL, PTP_PAGE, PROT_READ | PROT_WRITE | PROT_NOCACHE,
+             MAP_PRIVATE | MAP_ANON, -1, 0);
+    int not_consumed = zero_helper_cmd("kpage-zero-failed") == 1;
+    check(arm_ok && disarm_ok && disarm_map != MAP_FAILED && not_consumed,
+          "page zero disarm remains valid", "live failure arm was not cleared");
+    if (disarm_map != MAP_FAILED)
+        (void) munmap(disarm_map, PTP_PAGE);
+    check(zero_helper_cmd("slow-kpage-zero 0 1/1") == 1,
+          "slow zero rejects PID zero", "invalid PID was accepted");
+    char slow_arm[80];
+    snprintf(slow_arm, sizeof slow_arm, "slow-kpage-zero %s 100000/101",
+             ptp_pid);
+    check(zero_helper_cmd(slow_arm) == 1, "slow zero bounds total delay",
+          "delay over the cap was accepted");
+    check(zero_helper_cmd("site-release kpage-zero") == 0,
+          "slow zero rejection cleanup", "could not release the stall site");
+    ptp_zero_failure();
+    ptp_file_zero_failure();
+    ptp_offset_zero_failure();
     ptp_msync_alias_ranges();
+    zero_helper_stop();
 
     /* A free address to build around, then the nearest empty slot around it. */
     p0 = mmap(NULL, PTP_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,

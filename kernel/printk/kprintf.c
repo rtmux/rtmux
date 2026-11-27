@@ -1150,6 +1150,7 @@ void crash_rendezvous(void)
          * emits a short fixed string atomically from this CPU's perspective.
          */
         CON_PUTS("\r\n=== CRASH DUMP ===\r\n");
+
         /* Walk every row, not num_processors: that is still 0 while startup
          * runs, so a startup crash() would print an empty dump. Rows nobody
          * wrote are skipped below.

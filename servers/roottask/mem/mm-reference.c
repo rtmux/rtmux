@@ -16,6 +16,8 @@ struct data {
     struct mm_map *mm;
     struct pa_quantum *pq;
     uintptr_t va;
+    uintptr_t init_run_start;
+    unsigned init_bss_consumed;
     int unlock_obp;
     int icache_check;
     int fresh; /* pq_init wrote pages in this reference */
@@ -28,11 +30,11 @@ struct data {
 
 /* Initialize the contents of a temporarily-mapped run of pages.
  *
- * Called from pte_temp_map with a kernel-direct-map VA covering one run of
- * physical quanta. Zeroes the pages for anonymous/shared/typed objects, or
- * reads file contents (zero-filling any trailing bss) for fd-backed objects.
+ * Called from pte_temp_map with a direct or temporary VA covering part of a
+ * physically contiguous run. Zeroes pages for anonymous/shared/typed objects,
+ * or reads file contents (zero-filling any trailing bss) for fd-backed objects.
  * Parameters:
- *   dst : kernel-direct-map VA of the run to initialize
+ *   dst : mapped VA of the piece to initialize
  *   len : length of the run in bytes
  *   d   : pointer to the struct data describing the mapping
  * Return value: EOK on success, or an errno on failure.
@@ -47,8 +49,14 @@ static int pq_init_run(void *dst, size_t len, void *d)
     unsigned last_page_bss; /* bounded by page size */
     uintptr_t end;
     uintptr_t real_end;
+    void *piece_start = dst;
+    size_t piece_offset = (size_t) (data->va - data->init_run_start);
+    paddr_t piece_paddr = pa_quantum_to_paddr(data->pq) + piece_offset;
+/* The physical address of va inside this mapped piece. */
+#define PIECE_PA(va) \
+    (piece_paddr + (size_t) ((uint8_t *) (va) - (uint8_t *) piece_start))
 
-    pq = data->pq;
+    pq = data->pq + (piece_offset >> QUANTUM_BITS);
     mm = data->mm;
     obp = mm->obj_ref->obp;
     /* RUSH3: Make more object oriented... */
@@ -63,11 +71,8 @@ static int pq_init_run(void *dst, size_t len, void *d)
             return EINVAL;
         }
 
-        /* dst is a kernel-direct-map VA returned by pte_temp_map (paddr +
-         * KERNEL_VIRT_BASE). Roottask runs in U-mode with the heap mapped
-         * PTE_U=0, so it cannot memset the kernel-direct-map directly; the
-         * zeroing is routed through the kernel_page_zero kernel extension,
-         * which runs in S-mode where the direct map is writable.
+        /* The callback can receive a temporary VA; use the quantum run to
+         * locate the physical pages passed to the kernel zeroing extension.
          */
         if (mm->mmap_flags & PROT_NOCACHE) {
             /* Chunk the zeroing: one kernel_page_zero kernel extension over the
@@ -75,12 +80,14 @@ static int pq_init_run(void *dst, size_t len, void *d)
              * preemption disabled for milliseconds, blowing the RT budget. 64
              * KiB chunks bound each non-preemptible burst.
              */
-            paddr_t p = (paddr_t) VA_TO_PA(dst);
+            paddr_t p = piece_paddr;
             size_t left = len;
 
             while (left) {
                 size_t chunk = left < (64 * 1024) ? left : (64 * 1024);
-                (void) kernel_page_zero(p, chunk);
+                int rc = kernel_page_zero(p, chunk);
+                if (rc)
+                    return rc;
                 p += chunk;
                 left -= chunk;
             }
@@ -95,10 +102,9 @@ static int pq_init_run(void *dst, size_t len, void *d)
             endp = (uint8_t *) dst + len;
             do {
                 if (pa_pq_flags(pq) & PAQ_FLAG_ZEROED) {
-                    if (run &&
-                        (rc = kernel_page_zero(
-                             (paddr_t) VA_TO_PA(run),
-                             (size_t) ((uint8_t *) dst - (uint8_t *) run))))
+                    if (run && (rc = kernel_page_zero(
+                                    PIECE_PA(run), (size_t) ((uint8_t *) dst -
+                                                             (uint8_t *) run))))
                         return rc; /* the run is not zero: do not expose it */
                     run = NULL;
                 } else {
@@ -118,7 +124,7 @@ static int pq_init_run(void *dst, size_t len, void *d)
                 dst = (uint8_t *) dst + QUANTUM_SIZE;
             } while (dst < endp);
             if (run && (rc = kernel_page_zero(
-                            (paddr_t) VA_TO_PA(run),
+                            PIECE_PA(run),
                             (size_t) ((uint8_t *) endp - (uint8_t *) run))))
                 return rc;
         }
@@ -131,9 +137,12 @@ static int pq_init_run(void *dst, size_t len, void *d)
         real_end = mm->end - mm->last_page_bss;
         if (end > real_end) {
             last_page_bss = (unsigned) (end - real_end);
-            mm->last_page_bss -= (unsigned short) last_page_bss;
         } else {
             last_page_bss = 0;
+        }
+        if (last_page_bss > len) {
+            proc_thread_pool_reserve_done();
+            return EINVAL;
         }
         size_t read_len = len - last_page_bss;
         got = (size_t) proc_read(obp->fdmem.fd, dst, (ssize_t) read_len,
@@ -155,13 +164,16 @@ static int pq_init_run(void *dst, size_t len, void *d)
                      obp->fdmem.fd);
             return EIO;
         }
-        if ((len != got) && !(pa_pq_flags(pq) & PAQ_FLAG_ZEROED)) {
+        if (len != got) {
             /* Partial last page — same kernel-direct-map issue as the ANON path
              * above; route through kernel_page_zero.
              */
-            uintptr_t pad = (uintptr_t) dst + got;
-            (void) kernel_page_zero((paddr_t) VA_TO_PA(pad), len - got);
+            int rc = kernel_page_zero(piece_paddr + got, len - got);
+            if (rc)
+                return rc;
         }
+        /* Commit only after every piece of this run has initialized. */
+        data->init_bss_consumed += last_page_bss;
         data->icache_check = 1;
         break;
     default:
@@ -171,6 +183,7 @@ static int pq_init_run(void *dst, size_t len, void *d)
     data->va += len;
     return EOK;
 }
+#undef PIECE_PA
 
 
 /* RUSH1: Have to be more careful here. If one guy has the page RUSH1: mapped
@@ -233,6 +246,8 @@ static int pq_init(path_object_t *obp,
         }
         /* find the run of pages that need initialization; */
         data->pq = pq;
+        data->init_run_start = data->va;
+        data->init_bss_consumed = 0;
         i = 0;
         for (;;) {
             ++pq;
@@ -248,6 +263,7 @@ static int pq_init(path_object_t *obp,
         if (r != EOK)
             return r;
         data->fresh = 1;
+        mm->last_page_bss -= (unsigned short) data->init_bss_consumed;
         pq = data->pq;
         for (j = 0; j < i; ++j, ++pq) {
             (void) pa_pq_modify_flags(pq, PAQ_FLAG_INITIALIZED,

@@ -96,6 +96,7 @@ int serial_unblock_child(int announce);
 int disconnect_under_alloc_failure(void);
 struct stall_watch {
     pid_t pid;
+    pid_t last_pid; /* child spawned by the last start, even after reaping */
     int events, release;
 };
 int stall_watch_start(struct stall_watch *, const char *site);
@@ -103,6 +104,7 @@ void stall_watch_release(struct stall_watch *);
 void stall_watch_finish(struct stall_watch *);
 int stall_watch_entered(struct stall_watch *);
 int inject_run(const char *a1, const char *a2, const char *a3);
+int inject_run4(const char *a1, const char *a2, const char *a3, const char *a4);
 int test_thread_blocked(pthread_t tid, int state);
 int test_chan_open(unsigned flags, int *chid, int *coid);
 int test_wait_flag(atomic_int *flag, int want, int ms);

@@ -234,6 +234,7 @@ void __attribute__((noreturn)) kernel_exit(void)
     for (;;) {
         unsigned cpu = get_cpunum();
         thread_t *blocked = pcpu_array[cpu].pc_block_recheck;
+        uint32_t blocked_seq = pcpu_array[cpu].pc_block_recheck_seq;
 
         /* A kill or a cancel was pending on the thread this hart just blocked.
          * Deliver it before anything is dispatched. On a hart with no active
@@ -252,7 +253,7 @@ void __attribute__((noreturn)) kernel_exit(void)
                 irqoff_open(LOCK_CLASS_SCHED);
 #endif
             }
-            thread_block_recheck(blocked);
+            thread_block_recheck(blocked, blocked_seq);
             if (idle) {
 #if defined(CONFIG_INSTRUMENTATION)
                 irqoff_close();

@@ -222,17 +222,29 @@ static const char *const disc_keys[] = {
 };
 #define DISC_KEYS (sizeof disc_keys / sizeof disc_keys[0])
 
-/* Run /bin/inject to completion: its exit status, or -1 if it did not run. */
-int inject_run(const char *a1, const char *a2, const char *a3)
+/* Run /bin/inject to completion with up to four arguments (NULL ends the
+ * list): its exit status, or -1 if it did not run.
+ */
+int inject_run4(const char *a1, const char *a2, const char *a3, const char *a4)
 {
-    char *argv[] = {"inject", (char *) a1, (char *) a2, (char *) a3, NULL};
-    pid_t pid;
+    char *argv[] = {"inject",     (char *) a1, (char *) a2,
+                    (char *) a3, (char *) a4, NULL};
+    pid_t pid, waited;
     int st;
 
-    if (posix_spawn(&pid, "/bin/inject", NULL, NULL, argv, NULL) != 0 ||
-        waitpid(pid, &st, 0) != pid || !WIFEXITED(st))
+    if (posix_spawn(&pid, "/bin/inject", NULL, NULL, argv, NULL) != 0)
+        return -1;
+    do {
+        waited = waitpid(pid, &st, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != pid || !WIFEXITED(st))
         return -1;
     return WEXITSTATUS(st);
+}
+
+int inject_run(const char *a1, const char *a2, const char *a3)
+{
+    return inject_run4(a1, a2, a3, NULL);
 }
 
 /* Wait, for three seconds at most, until thread tid of this process is blocked
@@ -461,13 +473,13 @@ int kstats_wait(int fd, const char *key, long want, int at_least, long *v)
     }
 }
 
-/* Keep the observer process alive through the injected window. Reaping an
- * inject helper here can wait for an RCU grace period on the stalled hart. */
-
-
+/* Keep the observer alive through the injected window: reaping it can wait
+ * for an RCU grace period on the stalled hart. */
 int stall_watch_start(struct stall_watch *watch, const char *site)
 {
     int events[2], commands[2];
+    watch->pid = watch->last_pid = -1;
+    watch->events = watch->release = -1;
     if (pipe(events) < 0)
         return -1;
     if (pipe(commands) < 0) {
@@ -502,14 +514,24 @@ int stall_watch_start(struct stall_watch *watch, const char *site)
     close(commands[0]);
     close(events[1]);
     if (rc) {
+        watch->pid = -1;
         close(events[0]);
         close(commands[1]);
         return -1;
     }
+    watch->last_pid = watch->pid;
     watch->events = events[0];
     watch->release = commands[1];
     char ready;
-    return read(watch->events, &ready, 1) == 1 && ready == 'R' ? 0 : -1;
+    ssize_t n;
+    do {
+        n = read(watch->events, &ready, 1);
+    } while (n < 0 && errno == EINTR);
+    if (n != 1 || ready != 'R') {
+        stall_watch_finish(watch);
+        return -1;
+    }
+    return 0;
 }
 
 void stall_watch_release(struct stall_watch *w)
@@ -524,15 +546,22 @@ void stall_watch_finish(struct stall_watch *w)
 {
     if (w->pid > 0) {
         stall_watch_release(w);
+        while (waitpid(w->pid, NULL, 0) < 0 && errno == EINTR)
+            ;
         close(w->events);
-        (void) waitpid(w->pid, NULL, 0);
+        w->events = -1;
+        w->pid = -1;
     }
 }
 
 int stall_watch_entered(struct stall_watch *w)
 {
     char event;
-    return read(w->events, &event, 1) == 1 && event == 'Y';
+    ssize_t n;
+    do {
+        n = read(w->events, &event, 1);
+    } while (n < 0 && errno == EINTR);
+    return n == 1 && event == 'Y';
 }
 
 /* Child: connect to the parent's channel DISC_CONNS times, then park. */

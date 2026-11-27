@@ -5846,7 +5846,8 @@ static void dw_notify_timeout(void)
     const char *what = "notification claimed as the receive timeout fires";
     pthread_t th;
     int coid = -1;
-    bool armed = false, held = false, taken = false, made = false;
+    bool armed = false, rejected = false, held = false, taken = false;
+    bool made = false;
 
     r = (struct dw_recv) {.chid = channel_create(0)};
     if (r.chid != -1)
@@ -5857,6 +5858,8 @@ static void dw_notify_timeout(void)
         (void) test_pin_mask(1U << DW_SEND_HART);
         sleep_ms(10); /* the receiver has pinned itself and spins on go */
         armed = dw_inject("stall-ready", th, DW_STALL_MS) == 0;
+        /* A rejected re-arm must leave the original target in place. */
+        rejected = armed && dw_inject("stall-ready", (pthread_t) 0, 0) == 1;
         atomic_store(&r.go, 1);
         held = armed && wait_thread_state(th, STATE_RECEIVE);
         if (held)
@@ -5865,7 +5868,8 @@ static void dw_notify_timeout(void)
         (void) test_pin_mask(~0U);
         (void) pthread_join(th, NULL);
     }
-    check(armed && held && taken, what, "fixture: receiver not held at the wakeup");
+    check(rejected && held && taken, what,
+          "fixture: rejected arm changed the target or receiver was not held");
     if (taken)
         check(r.rc == 0 && r.n.code == DW_CODE, what,
               r.rc == 0 ? "wrong notification" : "the notification was lost to the timeout");

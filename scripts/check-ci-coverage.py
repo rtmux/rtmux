@@ -66,6 +66,7 @@ EXPERIMENTAL = {
     "check-guest-misc": "promote once the serial-unblock handshake has held on runners",
     "check-hart-watchdog": "stalls harts on purpose; debug-inject's wait_rewait case still fails at times",
     "check-leak-gate": "runs the suite three times; the timer storm has a wall-clock deadline",
+    "check-reply-claim": "the IMTO sender exit fixture still misses its window at times under load",
     "check-lkl-trace": "the traced LKL guests hit their timeout on a 4 vCPU runner while still progressing",
     "check-rt-abuse": "the lateness behind the ordered events is timing on a shared runner",
     "check-rt-extra": "realtime modes with sub-second windows",

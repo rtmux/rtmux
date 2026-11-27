@@ -298,6 +298,7 @@ void test_sticky_reload(void)
     long conn0, conn1 = -1;
     int status = 0;
     int fd, back;
+    int clear_complete = 0;
 
     (void) shm_unlink(SR_CTL);
     if (!(ctl = sr_map_ctl(1))) {
@@ -337,10 +338,11 @@ void test_sticky_reload(void)
     }
     {
         void *p = mmap(NULL, SR_PAGE, PROT_READ, MAP_SHARED, fd, 0);
+        int map_errno = errno;
 
         (void) close(fd);
         if (p == MAP_FAILED) {
-            snprintf(detail, sizeof detail, "mmap errno %d", errno);
+            snprintf(detail, sizeof detail, "mmap errno %d", map_errno);
             test_fail("sticky reload remap", detail);
             goto out;
         }
@@ -360,12 +362,23 @@ void test_sticky_reload(void)
     /* No longer sticky: the last unmap lets the object go at once. */
     atomic_store(&ctl->plain, 1);
     fd = open(SR_FILE, O_RDONLY);
-    if (fd != -1) {
+    if (fd == -1) {
+        snprintf(detail, sizeof detail, "open errno %d", errno);
+        test_fail("sticky reload clear sticky fixture", detail);
+    } else {
         void *p = mmap(NULL, SR_PAGE, PROT_READ, MAP_SHARED, fd, 0);
+        int map_errno = errno;
 
         (void) close(fd);
-        if (p != MAP_FAILED)
-            (void) munmap(p, SR_PAGE);
+        if (p == MAP_FAILED) {
+            snprintf(detail, sizeof detail, "mmap errno %d", map_errno);
+            test_fail("sticky reload clear sticky fixture", detail);
+        } else if (munmap(p, SR_PAGE) == -1) {
+            snprintf(detail, sizeof detail, "munmap errno %d", errno);
+            test_fail("sticky reload clear sticky fixture", detail);
+        } else {
+            clear_complete = 1;
+        }
     }
 
 out:
@@ -379,6 +392,9 @@ out:
     }
     (void) munmap(ctl, SR_PAGE);
     (void) shm_unlink(SR_CTL);
+
+    if (!clear_complete)
+        return;
 
     /* Nothing of the test outlives it: roottask's object, and its connection
      * to the server, go with the last mapping once the file is not sticky.

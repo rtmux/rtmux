@@ -201,6 +201,11 @@ void kext_kpage_zero(void *data)
         return;
     }
 
+    if (inject_kpage_zero_fail(act)) {
+        SETKSTATUS(act, EIO);
+        return;
+    }
+
     uint64_t deadline = r_time() + (uint64_t) XFER_BUDGET_US *
                                        (qtimeptr->cycles_per_sec / 1000000U);
     for (;;) {

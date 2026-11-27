@@ -735,8 +735,8 @@ int kdecl ksys_msg_verify_event(thread_t *act,
 
 /* Generate or verify a message data key (msg_key_data kcall).
  *
- * The operation is RTMUX_KEYDATA_VERIFY (0) or RTMUX_KEYDATA_CALCULATE (1);
- * any other value fails with EINVAL first, before the capability test, the
+ * The operation is RTMUX_KEYDATA_VERIFY (0) or RTMUX_KEYDATA_CALCULATE (1); any
+ * other value fails with EINVAL first, before the capability test, the
  * user-memory accesses and any change to the thread's secret or failure count.
  *
  * CALCULATE requires RTMUX_PRIV_CAP_IPC. It draws a fresh random 64-bit secret

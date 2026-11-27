@@ -75,6 +75,19 @@ if test "$rtmux_run" = "pte-partial"; then
     exec /bin/sh -i
 fi
 
+if test "$rtmux_run" = "reply-claim"; then
+    echo "RTMux reply-claim: BEGIN"
+    /bin/pipe &
+    if waitfor /dev/pipe 10 && /bin/syscall_testing --reply-claim; then
+        echo "RTMux reply-claim: PASS"
+    else
+        echo "RTMux reply-claim: FAIL"
+    fi
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
 # Userspace lock-rank checker demonstration. Under CONFIG_ULOCK_DEBUG the libc
 # runs the lockdep-style checker, so the AB/BA mutex stress records an A,B and a
 # B,A edge across its workers and the checker reports the cycle and aborts. With

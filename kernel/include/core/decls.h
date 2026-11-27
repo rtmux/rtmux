@@ -444,6 +444,8 @@ void inject_mutex_lock_stall(process_t *prp);
 void inject_mutex_lock_early(process_t *prp);
 void inject_mutex_lock_propagated(process_t *prp);
 void inject_force_ready_stall(thread_t *thp);
+void inject_imto_bounce_stall(thread_t *thp);
+void inject_block_recheck_stall(thread_t *thp);
 void inject_cancel_stall(thread_t *thp);
 void inject_sync_waker_stall(thread_t *thp);
 void inject_reply_claim_stall(const connect_t *received);
@@ -456,6 +458,7 @@ void inject_send_pick_window(const thread_t *act);
 void inject_force_ready_claimed(thread_t *thp);
 void inject_unblock_force_window(thread_t *thp);
 void inject_kpage_zero_slow(const thread_t *act);
+bool inject_kpage_zero_fail(const thread_t *act);
 void inject_thread_create_published(const process_t *prp);
 void inject_unblock_reply_window(const thread_t *client);
 bool inject_reply_unblock_preempt(void);
@@ -557,6 +560,14 @@ static inline void inject_force_ready_stall(thread_t *thp)
 {
     (void) thp;
 }
+static inline void inject_imto_bounce_stall(thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_block_recheck_stall(thread_t *thp)
+{
+    (void) thp;
+}
 static inline void inject_cancel_stall(thread_t *thp)
 {
     (void) thp;
@@ -602,6 +613,11 @@ static inline void inject_unblock_force_window(thread_t *thp)
 static inline void inject_kpage_zero_slow(const thread_t *act)
 {
     (void) act;
+}
+static inline bool inject_kpage_zero_fail(const thread_t *act)
+{
+    (void) act;
+    return false;
 }
 static inline void inject_thread_create_published(const process_t *prp)
 {

@@ -1719,9 +1719,9 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
          RTMUX_CAP_ENDPOINT_SEND) == 0)
         return EBADF;
 
-    prio = (kap->priority == -1) ? act->priority
-                                 : ((unsigned) kap->priority &
-                                    RTMUX_NOTIFICATION_PRIORITY_MASK);
+    prio = (kap->priority == -1)
+               ? act->priority
+               : ((unsigned) kap->priority & RTMUX_NOTIFICATION_PRIORITY_MASK);
     deliver_prio = prio;
     if (kap->priority != -1 &&
         ((unsigned) kap->priority & RTMUX_NOTIFICATION_REPLACE) != 0)
@@ -1990,7 +1990,7 @@ restart:
      *   - if a thread sender matches and is NOT marked IMTO: claim it
      *     via START_SMP_XFER (sets MSG_DELIVERY).  IMTO senders are
      *     left in queue unclaimed; the IMTO branch outside the slock
-     *     calls force_ready on them.
+     *     pins the sender and calls force_ready_wait on the captured wait.
      *
      * After the drop, no other receiver will pick up our notification (it's
      * removed) or our claimed sender (MSG_DELIVERY blocks them at the skip-loop
@@ -1999,8 +1999,8 @@ restart:
      *
      * force_ready is NOT callable under chp->lock: force_ready takes chp->lock
      * itself for STATE_RECEIVE / REPLY / SEND. Hence the IMTO bounce is done
-     * outside the window, with thp left visible (unclaimed) so force_ready's
-     * queue walk finds it.
+     * outside the window, with thp pinned and the captured wait sequence passed
+     * to force_ready_wait.
      */
     int notification_chosen = 0;
     int notification_code = 0;
@@ -2010,6 +2010,7 @@ restart:
     unsigned notification_priority = 0;
     thread_t *vnotification_origin = NULL;
     int imto_bounce = 0;
+    uint32_t imto_seq = 0;
 
 restart_recv:
     notification_chosen = 0;
@@ -2038,9 +2039,19 @@ restart_recv:
             notification_remove(chp->process, &chp->send_queue, pup);
             /* Under chp->lock, so a send queued meanwhile raises after it. */
             thread_set_pend_loan(act, channel_pending_loan_locked(chp));
-        } else if (IMTO(thp, STATE_REPLY)) {
-            /* Don't claim — leave for force_ready outside the lock. */
-            imto_bounce = 1;
+        } else if (type == TYPE_THREAD && IMTO(thp, STATE_REPLY)) {
+            /* Only real threads arm a local timeout; vthread souls have no wake
+             * sequence or lifetime pin and must not be read as threads. Don't
+             * claim — leave for force_ready outside the lock.
+             */
+            if (tthread_pin(thp) == EOK) {
+                imto_seq = thread_wake_seq(thp);
+                imto_bounce = 1;
+            } else {
+                /* The pin count is saturated; nothing has been claimed. */
+                kspinlock_unlock(&chp->lock);
+                return EAGAIN;
+            }
         } else {
             /* Thread sender — atomic claim via MSG_DELIVERY. */
             START_SMP_XFER(act, thp);
@@ -2053,9 +2064,8 @@ restart_recv:
      * xfer fields. The sender's path (ksys_msg_sendv no-receiver branch)
      * pril_adds BEFORE unreadying, so there is a brief window where thp is on
      * send_queue with state still RUNNING — we must wait it out or the
-     * post-xfer state transition (REPLY vs NET_REPLY) routes wrong.
-     * Notification and IMTO entries don't carry a transitioning sender, so the
-     * spin only applies to the thread-sender claim case.
+     * post-xfer state transition (REPLY vs NET_REPLY) routes wrong. The IMTO
+     * case waits separately below while holding a lifetime pin.
      */
     if (thp && !notification_chosen && !imto_bounce) {
         while (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
@@ -2116,7 +2126,14 @@ restart_recv:
     }
 
     if (imto_bounce) {
-        force_ready(thp, ETIMEDOUT);
+        while ((thp->internal_flags & RTMUX_ITF_WAIT_PENDING) &&
+               thread_wake_seq(thp) == imto_seq)
+            __asm__ volatile("" ::: "memory");
+        cpu_smp_mb();
+        inject_imto_bounce_stall(thp);
+        (void) force_ready_wait(thp, ETIMEDOUT,
+                                imto_seq); /* re-probe either way */
+        tthread_unpin(thp);
         KSYS_PREEMPT(act, ENOERROR); /* if needed, returns ENOERROR */
         goto restart;
     }

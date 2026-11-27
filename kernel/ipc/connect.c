@@ -1170,8 +1170,8 @@ int kdecl ksys_connect_client_info(thread_t *act,
 
 /* Get and optionally modify a connection's flags (connect_flags kcall).
  *
- * Returns the previous CLOEXEC state, updates it when selected and revokes
- * the send right when REVOKE_SEND is selected. Unknown flag bits give EINVAL.
+ * Returns the previous CLOEXEC state, updates it when selected and revokes the
+ * send right when REVOKE_SEND is selected. Unknown flag bits give EINVAL.
  * Parameters:
  *   act : the calling (active) thread
  *   kap : kcall args (target pid, coid, mask, bits)

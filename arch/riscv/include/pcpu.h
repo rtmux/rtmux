@@ -165,6 +165,7 @@ struct pcpu {
      */
     atomic_ulong pc_timer_progress;
     atomic_uint pc_ipi_refused; /* IPIs sent to this CPU after it was dropped */
+    uint32_t pc_block_recheck_seq; /* wait recorded below; owner hart only */
 
     /* A thread this hart just blocked while a kill or a cancel was pending on
      * it, pinned; kernel_exit delivers the request before it dispatches

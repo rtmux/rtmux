@@ -859,6 +859,11 @@ check-irq-modes: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	$(msg) CHECK "interrupt notification modes"
 	$(call run-qemu-modes,$(IRQ_MODES),$(QEMU_BOOT_TIMEOUT))
 
+# Debug-inject claim and wake regressions, including the rejected-arm fixture.
+.PHONY: check-reply-claim
+check-reply-claim: check-qemu-deps
+	$(Q)./scripts/qemu-regress.sh --mode reply-claim --timeout $(QEMU_SYSCALL_TIMEOUT)
+
 check-hart-watchdog: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	$(msg) CHECK "stall detector and hart watchdog modes"
 	$(call run-qemu-modes,$(HART_WATCHDOG_MODES),$(QEMU_BOOT_TIMEOUT))

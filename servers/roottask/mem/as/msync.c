@@ -33,9 +33,11 @@ static int pte_off(struct mm_object_ref * or, struct mm_map *mm, void *d)
     flags = mm->mmap_flags;
     if (flags & data->bits) {
         sync_mm = data->mm;
-        /* Ends are inclusive, as are the PTE helpers' end addresses.
-         * mm_sync validated the sync range. Saturation lets an unrelated
-         * oversized alias be intersected without stopping the entire walk. */
+
+        /* Ends are inclusive, as are the PTE helpers' end addresses. mm_sync
+         * validated the sync range. Saturation lets an unrelated oversized
+         * alias be intersected without stopping the entire walk.
+         */
         sync_start = (uint64_t) sync_mm->offset;
         sync_end = sync_start + (uint64_t) (sync_mm->end - sync_mm->start);
         start = (uint64_t) mm->offset;

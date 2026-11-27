@@ -1479,8 +1479,12 @@ static int force_ready_body(thread_t *thp, unsigned err, const uint32_t *seq)
      */
     bool from_reply = false;
 
-    /* Make sure short message flag is cleared */
-    if (thp->state != STATE_READY && thp->state != STATE_RUNNING &&
+    /* Make sure short message flag is cleared. A caller naming one wait skips
+     * this unlocked clear: that wait may have ended since its check, and the
+     * flag would belong to a later buffered send. The next kcall entry clears
+     * the flag anyway.
+     */
+    if (!seq && thp->state != STATE_READY && thp->state != STATE_RUNNING &&
         thp->state != STATE_REPLY) {
         atomic_clr(&thp->flags, RTMUX_FLG_THR_BUFF_MSG);
     }
@@ -2152,11 +2156,13 @@ reread_state:
 static inline void block_recheck_arm(thread_t *thp)
 {
     struct pcpu *pc = &pcpu_array[get_cpunum()];
+    uint32_t wake_seq;
 
     cpu_smp_mb();
     if (!(thp->flags & RTMUX_FLG_THR_KILLSELF) &&
         !(thp->internal_flags & RTMUX_ITF_CANCEL_POSTED))
         return;
+    wake_seq = thread_wake_seq(thp);
     switch (thp->state) {
     case STATE_RUNNING:
     case STATE_READY:
@@ -2172,8 +2178,10 @@ static inline void block_recheck_arm(thread_t *thp)
     default:
         break;
     }
-    if (!pc->pc_block_recheck && tthread_pin(thp) == EOK)
+    if (!pc->pc_block_recheck && tthread_pin(thp) == EOK) {
+        pc->pc_block_recheck_seq = wake_seq;
         pc->pc_block_recheck = thp;
+    }
 }
 
 /* Deliver the past-deadline timeout block_current or block_and_ready captured

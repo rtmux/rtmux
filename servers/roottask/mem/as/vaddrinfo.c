@@ -59,9 +59,12 @@ static int get_paddr(path_object_t *obp,
             for (;;) {
                 int run;
                 if (!(pa_pq_flags(pq) & PAQ_FLAG_INITIALIZED)) {
-                    (void) memory_reference(&data->mm, vaddr,
-                                            vaddr | (QUANTUM_SIZE - 1), MR_NONE,
-                                            NULL);
+                    if (memory_reference(&data->mm, vaddr,
+                                         vaddr | (QUANTUM_SIZE - 1), MR_NONE,
+                                         NULL) != EOK) {
+                        data->init = -1; /* initialization failed */
+                        return -1;
+                    }
                 }
                 run = pa_pq_run(pq);
                 if (run < 0)
@@ -96,7 +99,7 @@ unsigned as_vaddrinfo(pid_t pid,
     struct map_set ms;
     struct mm_map *mm;
     path_object_t *obp;
-    struct args_vaddrinfo data;
+    struct args_vaddrinfo data = {0};
     int r;
     unsigned prot;
     int status;
@@ -150,6 +153,12 @@ unsigned as_vaddrinfo(pid_t pid,
         proc_unlock_adp(pid);
     }
 
+    if (data.init < 0) {
+        /* A page-table lookup must not turn a failed initialization into a
+         * successful physical-address query of an uninitialized frame.
+         */
+        return PROT_NONE;
+    }
     if (prot == PROT_NONE) {
         /* If we didn't find anything in the upper level data structures, check
          * with the CPU specific code.

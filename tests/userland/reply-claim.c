@@ -29,7 +29,9 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <spawn.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -38,6 +40,7 @@
 #include <unistd.h>
 #include <sys/rtmux-core.h>
 #include <sys/states.h>
+#include <sys/wait.h>
 
 #include "test.h"
 
@@ -46,7 +49,8 @@
 #define UNBLOCK_MS 20
 #define REPLY_STATUS 77
 #define HOLD_MS "3000" /* reply_unblock_race's hold on each side */
-#define SPIN_MS 500    /* and when its reply goes out */
+#define IMTO_HOLD_MS "10000"
+#define SPIN_MS 500 /* and when its reply goes out */
 
 struct call {
     int id;              /* the coid to send on, or the rcvid to reply to */
@@ -96,12 +100,16 @@ static void reply_detached_connection(const char *pid)
 {
     static const char name[] = "reply_detached_connection";
     /* The replier runs off the destroyer's hart: the stall keeps its own. */
-    struct call client = {0}, replier = {.pin_mask = 2};
+    static struct call client,
+        replier; /* a timed-out peer may still use them */
     struct stall_watch watch = {.pid = -1};
     pthread_t tc, tr;
-    int chid, coid;
+    int chid = -1, coid = -1;
     char buf[1], detail[96];
-    bool entered;
+    bool entered, have_tc = false, have_tr = false, armed = false;
+
+    client = (struct call) {0};
+    replier = (struct call) {.pin_mask = 2};
 
     if (sysconf(_SC_NPROCESSORS_ONLN) < 2) {
         test_skip(name, "needs two harts");
@@ -109,21 +117,32 @@ static void reply_detached_connection(const char *pid)
     }
     if (test_pin_mask(1) != 0 || !test_chan_open(0, &chid, &coid)) {
         test_fail(name, "pin or channel setup failed");
-        return;
+        goto out;
     }
     client.id = coid;
     if (pthread_create(&tc, NULL, client_main, &client) != 0) {
         test_fail(name, "client thread");
-        return;
+        goto out;
     }
+    have_tc = true;
+    test_receive_within((uint64_t) WAIT_MS * 1000000ULL);
     replier.id = msg_receive(chid, buf, sizeof buf, NULL);
-    if (replier.id == -1 ||
-        inject_run("stall-reply-claim", pid, STALL_MS) != 0 ||
-        stall_watch_start(&watch, "reply-claim") != 0 ||
-        pthread_create(&tr, NULL, replier_main, &replier) != 0) {
-        test_fail(name, "receive, arm or replier thread failed");
-        return;
+    if (replier.id == -1) {
+        test_fail(name, "receive failed");
+        goto out;
     }
+    /* A failed helper wait can follow a successful arm. */
+    armed = true;
+    if (inject_run("stall-reply-claim", pid, STALL_MS) != 0) {
+        test_fail(name, "arm failed");
+        goto out;
+    }
+    if (stall_watch_start(&watch, "reply-claim") != 0 ||
+        pthread_create(&tr, NULL, replier_main, &replier) != 0) {
+        test_fail(name, "watch or replier thread failed");
+        goto out;
+    }
+    have_tr = true;
 
     /* The replier is now inside its kcall, past the lookup. The destroy
      * drains the client, unpublishes the connection and clears its channel,
@@ -131,23 +150,80 @@ static void reply_detached_connection(const char *pid)
      */
     entered = stall_watch_entered(&watch);
     (void) channel_destroy(chid);
+    chid = -1;
     stall_watch_finish(&watch);
     check(entered, "reply_detached_connection stall taken",
           "the reply never reached the injected window");
     if (!wait_done(&replier) || !wait_done(&client)) {
         test_fail(name, "reply or send did not return");
-        return;
+        goto out;
     }
     (void) pthread_join(tr, NULL);
+    have_tr = false;
     (void) pthread_join(tc, NULL);
+    have_tc = false;
     check(inject_run("site-wait", "reply-detached", NULL) == 0,
           "reply_detached_connection detach seen in the window",
           "the stall timed out before the destroy cleared the channel");
+    /* Neither invalid duration nor a PID that cannot fit in the kernel's
+     * stored PID may clear the result of the preceding stall. */
+    check(inject_run("expect-invalid-reply-claim", pid, "0") == 0,
+          "reply_detached_connection invalid duration", "expected EINVAL");
+    check(inject_run("site-status", "reply-claim", NULL) == 0 &&
+              inject_run("site-status", "reply-detached", NULL) == 0,
+          "reply_detached_connection invalid duration preserves status",
+          "taken or detached status was cleared");
+    check(inject_run("expect-invalid-reply-claim", "2147483648", STALL_MS) == 0,
+          "reply_detached_connection invalid pid", "expected EINVAL");
+    check(inject_run("site-status", "reply-claim", NULL) == 0 &&
+              inject_run("site-status", "reply-detached", NULL) == 0,
+          "reply_detached_connection invalid pid preserves status",
+          "taken or detached status was cleared");
+    check(inject_run("expect-invalid-reply-claim", pid, "10001") == 0,
+          "reply_detached_connection excessive duration", "expected EINVAL");
+    check(inject_run("site-status", "reply-claim", NULL) == 0 &&
+              inject_run("site-status", "reply-detached", NULL) == 0,
+          "reply_detached_connection excessive duration preserves status",
+          "taken or detached status was cleared");
+    check(
+        inject_run("stall-reply-claim", "-18446744073709551615", "1") == 2 &&
+            inject_run("stall-reply-claim", pid, "-18446744073709551615") ==
+                2 &&
+            inject_run("stall-reply-claim", "1junk", "1") == 2 &&
+            inject_run("stall-reply-claim", pid, "1junk") == 2 &&
+            inject_run("stall-reply-claim", "18446744073709551616", "1") == 2 &&
+            inject_run("stall-reply-claim", pid, "18446744073709551616") == 2 &&
+            inject_run("site-status", "reply-claim", NULL) == 0 &&
+            inject_run("site-status", "reply-detached", NULL) == 0,
+        "reply_detached_connection malformed arms preserve status",
+        "malformed argument accepted or status cleared");
+    check(inject_run("stall-reply-claim", "2147483647", "1") == 0 &&
+              inject_run("site-status", "reply-claim", NULL) == 3 &&
+              inject_run("site-status", "reply-detached", NULL) == 3,
+          "reply_detached_connection valid rearm resets status",
+          "valid arm failed or did not reset both statuses");
     snprintf(detail, sizeof detail, "reply rc=%d errno=%d, send rc=%d errno=%d",
              replier.rc, replier.err, client.rc, client.err);
     check(replier.rc == -1 && replier.err == ESRCH && client.rc == -1, name,
           detail);
-    (void) __connect_detach((uint64_t) coid);
+out:
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    stall_watch_finish(&watch);
+    if (have_tc && wait_done(&client)) {
+        (void) pthread_join(tc, NULL);
+        have_tc = false;
+    }
+    if (have_tr && wait_done(&replier)) {
+        (void) pthread_join(tr, NULL);
+        have_tr = false;
+    }
+    if (have_tc || have_tr)
+        test_fail(name, "cleanup left a thread running");
+    else if (armed)
+        (void) inject_run("stall-reply-claim", "2147483647", "1");
+    if (coid != -1)
+        (void) __connect_detach((uint64_t) coid);
     (void) test_pin_mask(~0U);
 }
 
@@ -537,17 +613,221 @@ out:
     (void) test_pin_mask(~0U);
 }
 
+struct imto_case {
+    int chid, coid;
+    atomic_int stage, go;
+    int first_rc, first_errno, second_rc, second_errno;
+    int receive_rc;
+};
+
+static void *imto_client(void *raw)
+{
+    struct imto_case *c = raw;
+    uint64_t immediate = 0;
+    char req = 'x', reply;
+
+    (void) test_pin_mask(4);
+    (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL,
+                           &immediate, NULL);
+    c->first_rc = msg_send(c->coid, &req, 1, &reply, 1);
+    c->first_errno = errno;
+    atomic_store(&c->stage, 1);
+    while (!atomic_load(&c->go))
+        sleep_ms(1);
+    c->second_rc = msg_send(c->coid, &req, 1, &reply, 1);
+    c->second_errno = errno;
+    atomic_store(&c->stage, 2);
+    return NULL;
+}
+
+static void *imto_held_receiver(void *raw)
+{
+    struct imto_case *c = raw;
+    char req;
+
+    (void) test_pin_mask(2);
+    c->receive_rc = msg_receive(c->chid, &req, 1, NULL);
+    if (c->receive_rc > 0)
+        (void) msg_reply(c->receive_rc, 0, NULL, 0);
+    return NULL;
+}
+
+static void *imto_other_receiver(void *raw)
+{
+    struct imto_case *c = raw;
+    char req;
+
+    (void) test_pin_mask(8);
+    test_receive_within(100000000ULL);
+    (void) msg_receive(c->chid, &req, 1, NULL);
+    return NULL;
+}
+
+/* Hold a bounce after it selects an immediate-timeout sender. Another
+ * receiver ends that wait; the sender then enters a fresh send on the same
+ * channel before the held bounce resumes.
+ */
+static void imto_bounce_rewait(const char *pid, bool fail_watch)
+{
+    static struct imto_case c;
+    struct stall_watch watch = {.pid = -1};
+    pthread_t client, held, other;
+    bool client_started = false, held_started = false, other_started = false;
+    bool armed = false, attempted = false, entered = false, ready = false;
+    bool watch_failed = false, pending = false, disarmed = false;
+    char tid[24];
+    struct timespec start, now;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+        test_skip("IMTO bounce leaves later send alone", "needs four harts");
+        return;
+    }
+    c = (struct imto_case) {.chid = -1, .coid = -1};
+    if (test_pin_mask(1) != 0 || !test_chan_open(0, &c.chid, &c.coid)) {
+        test_fail("IMTO bounce fixture", "channel or pin failed");
+        if (c.coid != -1)
+            (void) __connect_detach((uint64_t) c.coid);
+        if (c.chid != -1)
+            (void) channel_destroy(c.chid);
+        (void) test_pin_mask(~0U);
+        return;
+    }
+    client_started = pthread_create(&client, NULL, imto_client, &c) == 0;
+    if (!client_started || !test_thread_blocked(client, STATE_SEND))
+        goto out;
+    snprintf(tid, sizeof tid, "%u", (unsigned) client);
+    attempted = true; /* a failed wait may still leave the arm set */
+    armed = inject_run4("stall-imto-bounce", pid, tid, IMTO_HOLD_MS) == 0;
+    if (!armed)
+        goto out;
+    if (fail_watch)
+        pending = inject_run("imto-arm-is", pid, NULL) == 0;
+    watch_failed = stall_watch_start(&watch, fail_watch ? "no-such-site"
+                                                        : "imto-disarm") != 0;
+    if (watch_failed || fail_watch)
+        goto out;
+    (void) clock_gettime(CLOCK_MONOTONIC, &start);
+    held_started = pthread_create(&held, NULL, imto_held_receiver, &c) == 0;
+    entered = held_started && stall_watch_entered(&watch);
+    if (!entered)
+        goto out;
+    other_started = pthread_create(&other, NULL, imto_other_receiver, &c) == 0;
+    if (!other_started || !test_wait_flag(&c.stage, 1, WAIT_MS))
+        goto out;
+    (void) pthread_join(other, NULL);
+    other_started = false;
+    atomic_store(&c.go, 1);
+    ready = test_thread_blocked(client, STATE_SEND);
+    (void) clock_gettime(CLOCK_MONOTONIC, &now);
+    if ((now.tv_sec - start.tv_sec) * 1000L +
+            (now.tv_nsec - start.tv_nsec) / 1000000L >=
+        9000)
+        ready = false; /* the bounded stall may have expired */
+    stall_watch_release(&watch);
+    if (ready)
+        (void) test_wait_flag(&c.stage, 2, WAIT_MS);
+out:
+    if (!fail_watch)
+        check(armed && entered && ready, "IMTO bounce race fixture",
+              "could not hold bounce across two sends");
+    if (ready)
+        check(c.first_rc == -1 && c.first_errno == ETIMEDOUT &&
+                  atomic_load(&c.stage) == 2 && c.second_rc == 0,
+              "IMTO bounce leaves later send alone",
+              "stale bounce interrupted the second send");
+    stall_watch_release(&watch);
+    if (attempted) {
+        disarmed = inject_run("disarm-imto", NULL, NULL) == 0;
+        if (fail_watch)
+            disarmed = disarmed && inject_run("imto-disarmed", NULL, NULL) == 0;
+    }
+    if (fail_watch)
+        check(armed && pending && watch_failed && disarmed,
+              "IMTO failed watch disarms pending hold",
+              "arm, watch failure, or disarm state was incorrect");
+    else if (attempted && !disarmed)
+        test_fail("IMTO bounce cleanup", "disarm failed");
+    atomic_store(&c.go, 1);
+    (void) __connect_detach((uint64_t) c.coid);
+    (void) channel_destroy(c.chid);
+    if (other_started)
+        (void) pthread_join(other, NULL);
+    if (held_started)
+        (void) pthread_join(held, NULL);
+    if (!fail_watch && entered)
+        check(inject_run("site-status", "imto-released", NULL) == 0,
+              "IMTO disarm releases claimed hold",
+              "hold ended without observing disarm release");
+    if (client_started)
+        (void) pthread_join(client, NULL);
+    stall_watch_finish(&watch);
+    (void) test_pin_mask(~0U);
+}
+
+static void rejected_stall_arms(void)
+{
+    static const char *const sites[] = {
+        "ready", "switch",   "timer-fire", "steal",       "reprio",
+        "block", "cap-peek", "send-pick",  "imto-bounce", "block-recheck",
+    };
+    char name[80];
+
+    for (size_t i = 0; i < sizeof sites / sizeof sites[0]; i++) {
+        snprintf(name, sizeof name, "rejected stall arm %s", sites[i]);
+        check(inject_run("check-stall-arm", sites[i], NULL) == 0, name,
+              "invalid arm changed state or valid rearm failed");
+    }
+}
+
 int test_reply_claim(void)
 {
     char pid[16];
+    struct stall_watch bad = {.pid = -1};
 
     if (inject_run("alloc-status", NULL, NULL) != 0)
         return TC_EXIT_SKIP;
+    int unknown = inject_run("site-watch", "no-such-site", NULL);
+    int holes[4];
+    bool fd_ok = true;
+    for (int fd = 0; fd < 3; fd++)
+        if (fcntl(fd, F_GETFD) == -1)
+            fd_ok = false;
+    /* Reserve the four slots that the two pipes will take, then verify every
+     * one of them was closed. A lowest-free-fd probe misses higher leaks. */
+    for (unsigned i = 0; i < 4; i++) {
+        holes[i] = fcntl(STDIN_FILENO, F_DUPFD, 3);
+        if (holes[i] < 0)
+            fd_ok = false;
+    }
+    for (unsigned i = 0; i < 4; i++)
+        if (holes[i] >= 0)
+            (void) close(holes[i]);
+    int rc = stall_watch_start(&bad, "no-such-site");
+    for (unsigned i = 0; i < 4; i++)
+        if (holes[i] < 0 || fcntl(holes[i], F_GETFD) != -1 || errno != EBADF)
+            fd_ok = false;
+    int status;
+    int no_children = bad.last_pid > 0 &&
+                      waitpid(bad.last_pid, &status, WNOHANG) == -1 &&
+                      errno == ECHILD;
+    check(unknown == 2 && fd_ok && rc == -1 && bad.pid == -1 &&
+              bad.events == -1 && bad.release == -1 && no_children,
+          "stall watch failed start cleans up", "watcher or pipes leaked");
+    stall_watch_finish(&bad); /* a failed start is safe to finish again */
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2)
+        test_skip("inject input snapshot", "needs two harts");
+    else
+        check(inject_run("check-snapshot", NULL, NULL) == 0,
+              "inject input snapshot",
+              "snapshot was changed or hold was not released");
+    rejected_stall_arms();
     snprintf(pid, sizeof pid, "%d", (int) getpid());
     reply_unblock_restart(pid);
     reply_detached_connection(pid);
     claim_release_keeps_wake(pid);
     send_skips_woken_notification_receiver(pid);
     reply_unblock_race(pid);
+    imto_bounce_rewait(pid, true);
+    imto_bounce_rewait(pid, false);
     return 0;
 }

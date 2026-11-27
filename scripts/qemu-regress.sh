@@ -610,7 +610,8 @@ Options:
                     "version skew:" line),
                     rt-check-instr (rt-check with CONFIG_INSTRUMENTATION=y),
                     debug-inject (CONFIG_DEBUG_INJECT=y; stall hart 1 for 3 s),
-                    pte-partial (focused page-table and alias tests),
+                    pte-partial (focused page-table, alias and zero-failure tests),
+                    reply-claim (focused message claim and wake tests; CPUS>=4),
                     hart-watchdog (CONFIG_STALL_DETECTOR=y + CONFIG_DEBUG_INJECT=y;
                     stall hart 2 for 3 s, expect one neighbour-watchdog report),
                     hart-watchdog-console (as hart-watchdog, with the stalled hart
@@ -1875,6 +1876,28 @@ case "$MODE" in
         MODE_ARG="rtmux.run=pte-partial"
         NEEDS_DEBUG_INJECT=1
         [ -n "${CPUS:-}" ] || CPUS=4
+        export CPUS
+        ;;
+    reply-claim)
+        BEGIN_MARKER="RTMux reply-claim: BEGIN"
+        PASS_MARKER="RTMux reply-claim: PASS"
+        FAIL_MARKER="RTMux reply-claim: FAIL"
+        MODE_ARG="rtmux.run=reply-claim"
+        NEEDS_DEBUG_INJECT=1
+        [ -n "${CPUS:-}" ] || CPUS=4
+        case "$CPUS" in
+            *[!0-9]*|'') echo "qemu-regress: reply-claim requires CPUS>=4" >&2; exit 2 ;;
+        esac
+        while [ "${CPUS#0}" != "$CPUS" ]; do CPUS=${CPUS#0}; done
+        [ -n "$CPUS" ] || CPUS=0
+        if [ "${#CPUS}" -gt 3 ]; then
+            echo "qemu-regress: reply-claim CPUS value is too large" >&2
+            exit 2
+        fi
+        if [ "$CPUS" -lt 4 ]; then
+            echo "qemu-regress: reply-claim requires CPUS>=4" >&2
+            exit 2
+        fi
         export CPUS
         ;;
     debug-inject)
@@ -3566,12 +3589,71 @@ print(s.getsockname()[1])' 2>/dev/null) ||
 
     if [ "$MODE" = "pte-partial" ]; then
         require_log_patterns "$log" "page-table and alias tests" \
+            '^  PASS  page zero rejects malformed numeric arguments[[:space:]]*$' \
+            '^  PASS  page zero disarm remains valid[[:space:]]*$' \
+            '^  PASS  slow zero numeric limits[[:space:]]*$' \
+            '^  PASS  fail zero numeric limits[[:space:]]*$' \
+            '^  PASS  fail zero rejection preserves arm[[:space:]]*$' \
+            '^  PASS  uncached page zero failure[[:space:]]*$' \
+            '^  PASS  file page zero failure[[:space:]]*$' \
+            '^  PASS  mem_offset fails closed on zero error[[:space:]]*$' \
+            '^  PASS  mem_offset zero failure was injected[[:space:]]*$' \
+            '^  PASS  mem_offset retries same mapping[[:space:]]*$' \
             '^  PASS  msync invalidates contained alias range' \
             '^  PASS  msync leaves nonoverlapping alias pages intact' \
             '^  PASS  msync leaves disjoint alias intact[[:space:]]*$' \
             '^  PASS  msync leaves adjacent mapping intact' \
             '^  PASS  msync invalidates only overlapping aliases' \
             '^  PASS  msync invalidates its full range[[:space:]]*$' || return 1
+    fi
+
+    if [ "$MODE" = "reply-claim" ]; then
+        if grep -aEq '^  SKIP  ' "$log"; then
+            echo "  FAIL     reply-claim requires every race case to run"
+            grep -aE '^  SKIP  ' "$log"
+            return 1
+        fi
+        require_log_patterns "$log" "reply-claim race tests" \
+            '^  PASS  stall watch failed start cleans up[[:space:]]*$' \
+            '^  PASS  IMTO failed watch disarms pending hold[[:space:]]*$' \
+            '^  PASS  IMTO disarm releases claimed hold[[:space:]]*$' \
+            '^  PASS  inject input snapshot[[:space:]]*$' \
+            '^  PASS  rejected stall arm ready[[:space:]]*$' \
+            '^  PASS  rejected stall arm switch[[:space:]]*$' \
+            '^  PASS  rejected stall arm timer-fire[[:space:]]*$' \
+            '^  PASS  rejected stall arm steal[[:space:]]*$' \
+            '^  PASS  rejected stall arm reprio[[:space:]]*$' \
+            '^  PASS  rejected stall arm block[[:space:]]*$' \
+            '^  PASS  rejected stall arm cap-peek[[:space:]]*$' \
+            '^  PASS  rejected stall arm send-pick[[:space:]]*$' \
+            '^  PASS  rejected stall arm imto-bounce[[:space:]]*$' \
+            '^  PASS  rejected stall arm block-recheck[[:space:]]*$' \
+            '^  PASS  reply_unblock_restart reply completes[[:space:]]*$' \
+            '^  PASS  reply_unblock_restart restart taken[[:space:]]*$' \
+            '^  PASS  reply_unblock_restart[[:space:]]*$' \
+            '^  PASS  reply_detached_connection stall taken[[:space:]]*$' \
+            '^  PASS  reply_detached_connection detach seen in the window[[:space:]]*$' \
+            '^  PASS  reply_detached_connection invalid duration[[:space:]]*$' \
+            '^  PASS  reply_detached_connection invalid duration preserves status[[:space:]]*$' \
+            '^  PASS  reply_detached_connection invalid pid[[:space:]]*$' \
+            '^  PASS  reply_detached_connection invalid pid preserves status[[:space:]]*$' \
+            '^  PASS  reply_detached_connection excessive duration[[:space:]]*$' \
+            '^  PASS  reply_detached_connection excessive duration preserves status[[:space:]]*$' \
+            '^  PASS  reply_detached_connection malformed arms preserve status[[:space:]]*$' \
+            '^  PASS  reply_detached_connection valid rearm resets status[[:space:]]*$' \
+            '^  PASS  reply_detached_connection[[:space:]]*$' \
+            '^  PASS  claim_release_keeps_wake timeout met the claim[[:space:]]*$' \
+            '^  PASS  claim_release_keeps_wake[[:space:]]*$' \
+            '^  PASS  send_skips_woken_notification_receiver window taken[[:space:]]*$' \
+            '^  PASS  send_skips_woken_notification_receiver drain woken[[:space:]]*$' \
+            '^  PASS  send_skips_woken_notification_receiver[[:space:]]*$' \
+            '^  PASS  send_skips_woken_notification_receiver replied[[:space:]]*$' \
+            '^  PASS  reply_unblock_race timeout held in the window[[:space:]]*$' \
+            '^  PASS  reply_unblock_race reply delivered[[:space:]]*$' \
+            '^  PASS  reply_unblock_race reply held in the window[[:space:]]*$' \
+            '^  PASS  reply_unblock_race[[:space:]]*$' \
+            '^  PASS  IMTO bounce race fixture[[:space:]]*$' \
+            '^  PASS  IMTO bounce leaves later send alone[[:space:]]*$' || return 1
     fi
 
     if [ "$MODE" = "spawn-storm" ]; then

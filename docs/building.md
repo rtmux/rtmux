@@ -130,7 +130,9 @@ Per-component Makefiles, every output under `$(OUT)`:
 `make check` runs the static gates, boots RTMux, and runs the conformance
 suites. Narrower entry points: `make check-rt`, `make check-formal`,
 `make check-lkl`, `make check-lkl-qemu`, `make check-lkl-differential`,
-`make posix-profile-boot-probe`, `make lkl-profile-smoke`. The testing entry
+`make posix-profile-boot-probe`, `make lkl-profile-smoke`. `make check-reply-claim`
+runs the focused debug-inject claim and rejected-arm cases on four harts by default;
+it requires every case to pass and fails on a skip. The testing entry
 points are `tests/userland/syscall_testing` (boot and exec it) and
 `scripts/qemu-regress.sh --mode <mode>`.
 
