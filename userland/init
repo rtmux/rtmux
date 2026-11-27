@@ -18,6 +18,8 @@ export PATH
 # Parse the kernel cmdline early so rtmux.run modes can dispatch before the I/O
 # services come up. mainfs= is consumed later by the mount stage.
 mainfs=/dev/nvme0n1p8
+# Only CONFIG_USR_IN_INITRAMFS ships it. Not -f: sh's test lacks it.
+test -e /usr.romfs && mainfs=/usr.romfs
 rtmux_run=
 rtmux_laps=
 rtmux_spawn_procs=0

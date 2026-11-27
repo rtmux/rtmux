@@ -83,6 +83,21 @@ romfs). On a normal boot init mounts /usr, starts the pipe service, then runs
 inherited /dev/text console. The accounts are `root`/`RTMux` and
 `rtmuxuser`/`rtmux`.
 
+## /usr without NVMe
+
+A board with no NVMe can carry `/usr` in the initramfs instead.
+`CONFIG_USR_IN_INITRAMFS=y` builds the same tree with `scripts/mkusr.sh` into a
+`CONFIG_USR_ROMFS_SIZE` MiB image and adds it to the archive as `/usr.romfs`,
+which init then mounts unless the kernel command line carries `mainfs=`. The
+build then needs `zic` too. Set the option with `make menuconfig`, or from a
+script; `emu.sh` always passes `mainfs=`, so name the image there:
+
+```bash
+python3 tools/kconfig/setconfig.py --kconfig Kconfig USR_IN_INITRAMFS=y
+make -j
+./scripts/emu.sh -mainfs=/usr.romfs
+```
+
 ## Build output
 
 ```
