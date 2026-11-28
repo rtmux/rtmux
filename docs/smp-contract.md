@@ -57,7 +57,7 @@ silently.
 | `kernel/sync/wait.c` | sync-chain `LOCK_CLASS_TURNSTILE`; PI owner list `LOCK_CLASS_TURNSTILE_OWNER`; scheduler handoff through block/ready paths | `TURNSTILE -> TURNSTILE_OWNER`; priority recompute drops PI state before taking `SCHED`.  No allocation while the chain lock is held.  Two sync keys must use `sync_lock_two()` for address-ordered chain locking; `CONFIG_LOCK_DEBUG` rejects ad hoc turnstile pairs. |
 | `kernel/sched/dispatch.c` | dispatch `LOCK_CLASS_SCHED` | Local runqueue lock only for same-CPU operations; multiple dispatch locks by ascending hart id / stable address. |
 | `kernel/time/timer-core.c` | timer object `LOCK_CLASS_TIMER`; scheduler locks for wakeup | `TIMER -> SCHED` only through documented wake paths; do not hold timer locks across unbounded callback work. |
-| `kernel/irq/interrupt.c` and `arch/riscv/trap-handler.c` | interrupt metadata `LOCK_CLASS_INTREVENT`; scheduler wake path | `INTREVENT -> SCHED` for readying attached ISTs; hard-IRQ code does not allocate or block. |
+| `kernel/irq/interrupt.c`, `kernel/irq/core.c` and `arch/riscv/trap-handler.c` | `intr_attach_slock` (`LOCK_CLASS_INTREVENT`) for attachment state; scheduler wake path | Every non-interrupt reader and writer of `interrupt_vector` and the level queues (attach, detach, the mask/unmask kcalls, the `interrupt_wait` unmask walk, the thread-exit walk, `_QUERY_INTERRUPT`) holds `intr_attach_slock` from lookup through its last use of the entry.  An attach allocates its entry and any notification reserve before taking the lock (`interrupt_attach_prepare`), admits and publishes under it (`interrupt_attach_commit`, whose only allocation is an `interrupt_vector` growth, `INTREVENT -> MEMPART`), and frees a refused entry after dropping it; mask/unmask nest the raw `intr_slock`. Nothing under it loops on a caller-raised mask count: attach unmasks the level and a TRK_MSK detach drops its masks each in one `interrupt_unmask_count` step, and the `interrupt_wait` walk retakes it per slot. It is dropped before `set_runmask` and before `intrevent_flush`, which frees an entry already unlinked. The trap handler never takes it: it walks the queue through release-published links. Hard-IRQ code does not allocate or block. |
 | `kernel/irq/owner.c` | owner `process_t.vec_slock` (`LOCK_CLASS_PROCVEC`) for the per-process interrupt list | Taken alone, around a link, an unlink or one pass of `interrupt_detach_owned`; the release (mask, queue flush, soul free) runs with it dropped. Thread teardown walks the process's own list, not `interrupt_vector`. |
 | `kernel/ipc/channel.c`, `channel-gate.c` | process vector `LOCK_CLASS_PROCVEC`; channel `LOCK_CLASS_CHANNEL`; connect `LOCK_CLASS_CONNECT`; gate record `LOCK_CLASS_CHAN_GATE` | `PROCVEC -> CHANNEL -> CONNECT`; drop object locks before scheduler block/ready. `PROCVEC -> CHANNEL -> CHAN_GATE` only at gated create. A gated channel's destroy revokes its cap in the processes its holder record names, never by walking `process_vector` unless the record overflowed. |
 | `kernel/ipc/message.c` | channel/connect locks plus scheduler locks | Queue mutation under `CHANNEL`/`CONNECT`; state transition through scheduler helpers after queue membership is published. |
@@ -346,6 +346,23 @@ server's receive and its queueing of the client).  Two rules close it:
   second and sees the flag.  `servers/roottask/path/namedsem.c`
   (`sem_service_read`) follows this; other servers that park clients (those with
   an `unblock` handler) need the same check.
+
+### Reply timeout of a queued sender
+
+A sender that blocked in `STATE_SEND` before any receiver waited has its REPLY
+timeout armed by the receive that takes it (`ksys_msg_receivev`), on the
+receiver's hart. The receive arms it after the sender is on the reply queue in
+`STATE_REPLY` and before it drops its `ITF_MSG_DELIVERY` claim, with the channel
+lock released around the arm because `LOCK_CLASS_CHANNEL` ranks above
+`LOCK_CLASS_TIMER`. While the claim is held a reply on another hart restarts
+and any other wake, the timer's own included, is deferred to the claim, so no
+wake can end the wait between the arm's look at it and the timer's activation;
+the receive then takes a deferred wake over, which stops the timer. Armed after
+the claim was dropped, a reply could end the wait first and leave an active
+timer on a thread that had moved on, which its next `__timer_timeout()` met as
+an active timer and crashed on. The reply-claim regression
+`timeout_start_wake_race` holds the arm open with a debug-inject stall and
+replies meanwhile.
 
 ## Message Bridge Bits
 

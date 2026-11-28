@@ -12430,6 +12430,97 @@ static void test_fcntl_dupfd_cloexec(void)
     (void) close(fd);
 }
 
+/* A close the service answers EINTR still releases the descriptor and fails
+ * EINPROGRESS, never EINTR: POSIX_CLOSE_RESTART is 0. The descriptor is a
+ * connection to a channel this test serves; its server thread receives the
+ * close and answers EINTR.
+ */
+#define CLOSE_EINTR_WAIT_NS 5000000000ULL
+
+struct close_eintr_fx {
+    int chid, rcvid, type;
+};
+
+static void *close_eintr_server(void *arg)
+{
+    struct close_eintr_fx *fx = arg;
+    union {
+        struct _io_close close;
+        char bytes[64];
+    } msg = {0};
+
+    /* Bounded, so a close that never sends fails the check, not the suite. */
+    test_receive_within(CLOSE_EINTR_WAIT_NS);
+    fx->rcvid = msg_receive(fx->chid, &msg, sizeof msg, NULL);
+    if (fx->rcvid > 0) {
+        fx->type = msg.close.type;
+        (void) msg_error(fx->rcvid, EINTR);
+    }
+    return NULL;
+}
+
+static int close_eintr_posix_close(int fd)
+{
+    return posix_close(fd, POSIX_CLOSE_RESTART);
+}
+
+static void close_eintr_case(const char *name, int (*closer)(int))
+{
+    struct close_eintr_fx fx = {.chid = -1, .rcvid = -1, .type = -1};
+    uint64_t ns = CLOSE_EINTR_WAIT_NS;
+    pthread_t server;
+    char what[80], detail[96];
+    int fd = -1, rc, err = 0;
+    bool attached;
+
+    if ((fx.chid = channel_create(0)) == -1 ||
+        (fd = connect_attach(0, getpid(), fx.chid, 0, 0)) == -1 ||
+        (err = pthread_create(&server, NULL, close_eintr_server, &fx)) !=
+            EOK) {
+        test_fail("close answered EINTR fixture",
+                  strerror(err ? err : errno));
+        if (fd != -1)
+            (void) __connect_detach((uint64_t) fd);
+        if (fx.chid != -1)
+            (void) channel_destroy(fx.chid);
+        return;
+    }
+    /* Bound the close's send too, so a server that never answers fails the
+     * check instead of hanging the suite.
+     */
+    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY,
+                        NULL, &ns, NULL) < 0) {
+        test_fail("close answered EINTR fixture", strerror(errno));
+        (void) __connect_detach((uint64_t) fd);
+        (void) channel_destroy(fx.chid); /* ends the server's receive */
+        (void) pthread_join(server, NULL);
+        return;
+    }
+    errno = 0;
+    rc = closer(fd);
+    err = errno;
+    (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    (void) pthread_join(server, NULL);
+    /* A kernel call, not a message: the server no longer answers. */
+    attached = connect_flags(0, (uint64_t) fd, 0, 0) != -1;
+    snprintf(what, sizeof what, "%s answered EINTR releases the descriptor",
+             name);
+    snprintf(detail, sizeof detail, "rc=%d errno=%d rcvid=%d type=%d %s", rc,
+             err, fx.rcvid, fx.type, attached ? "attached" : "released");
+    check(fx.rcvid > 0 && fx.type == _IO_CLOSE && rc == -1 &&
+              err == EINPROGRESS && !attached,
+          what, detail);
+    if (attached)
+        (void) __connect_detach((uint64_t) fd);
+    (void) channel_destroy(fx.chid);
+}
+
+static void test_close_eintr(void)
+{
+    close_eintr_case("close", close);
+    close_eintr_case("posix_close", close_eintr_posix_close);
+}
+
 /* dup / dup2 duplication semantics, including the POSIX edge cases: dup2 forces
  * its target descriptor, dup2(fd, fd) returns fd for a valid fd, and a bad
  * oldfd fails without disturbing newfd.
@@ -12475,6 +12566,168 @@ static void test_dup_dup2(void)
     if (a >= 0)
         (void) close(a);
     (void) close(fd);
+}
+
+/* dup2 onto a number that cannot be a descriptor fails EBADF and touches
+ * nothing. The side-channel number is the process's own roottask channel: had
+ * dup2 closed it first, the getrlimit below (a roottask message) would fail.
+ */
+static void test_dup2_invalid_target(void)
+{
+    struct rlimit rl;
+    int fd = open("/dev/zero", O_RDONLY);
+    int r;
+    char c;
+
+    if (fd == -1) {
+        test_fail("dup2 invalid target fixture", strerror(errno));
+        return;
+    }
+    r = dup2(fd, -1);
+    check(r == -1 && errno == EBADF, "dup2 onto -1", "expected EBADF");
+    r = dup2(fd, (int) ROOTTASK_COID);
+    check(r == -1 && errno == EBADF, "dup2 onto a side channel",
+          "expected EBADF");
+    r = getrlimit(RLIMIT_NOFILE, &rl);
+    check(r == 0, "dup2 onto a side channel leaves it open",
+          "the roottask channel must survive a rejected dup2");
+    if (r == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur <= INT_MAX) {
+        r = dup2(fd, (int) rl.rlim_cur);
+        check(r == -1 && errno == EBADF, "dup2 onto the descriptor limit",
+              "expected EBADF");
+    }
+    r = dup2(fd, INT_MAX);
+    check(r == -1 && errno == EBADF, "dup2 onto INT_MAX", "expected EBADF");
+    check(read(fd, &c, 1) == 1, "rejected dup2 targets leave oldfd open",
+          "a failed dup2 must not close oldfd");
+    (void) close(fd);
+}
+
+/* A racing open must never make dup2 return another descriptor. newfd is the
+ * lowest free number, so an open that runs while dup2 has it free lands on it.
+ * Each dup2 must return exactly newfd holding the source (/dev/zero reads a
+ * byte, the racer's /dev/null reads none) or fail EBUSY because the racer won
+ * the slot; it must never hand back a different number.
+ */
+#define DUP2_RACE_ROUNDS 400
+
+static atomic_int dup2_race_stop;
+static atomic_int dup2_race_took;    /* times the opener got newfd */
+static atomic_int dup2_race_ack;     /* times dup2 saw it and let it go */
+static atomic_int dup2_race_release; /* times the opener closed it again */
+static atomic_int dup2_race_resume;  /* times dup2 took newfd back */
+static int dup2_race_target;
+
+static void *dup2_race_opener(void *arg)
+{
+    int fd;
+
+    (void) arg;
+    while (!atomic_load(&dup2_race_stop)) {
+        if ((fd = open("/dev/null", O_RDONLY)) == -1)
+            continue;
+        if (fd == dup2_race_target) {
+            /* Keep it until the dup2 side has seen its EBUSY, so dup2 never
+             * replaces the number this thread is about to close.
+             */
+            int round = atomic_fetch_add(&dup2_race_took, 1) + 1;
+
+            while (atomic_load(&dup2_race_ack) < round &&
+                   !atomic_load(&dup2_race_stop))
+                sched_yield();
+            (void) close(fd);
+            atomic_store(&dup2_race_release, round);
+            /* newfd is now the lowest free number again: reopening at once
+             * would take it back before dup2's next round and leave this
+             * thread holding it with no EBUSY to wait for.
+             */
+            while (atomic_load(&dup2_race_resume) < round &&
+                   !atomic_load(&dup2_race_stop))
+                sched_yield();
+            continue;
+        }
+        (void) close(fd);
+    }
+    return NULL;
+}
+
+static void test_dup2_open_race(void)
+{
+    char name[96], c;
+    pthread_t tid;
+    int src, i, r, wrong = 0, busy = 0, endpoint = 0, hung = 0;
+
+    src = open("/dev/zero", O_RDONLY);
+    dup2_race_target = open("/dev/null", O_RDONLY);
+    if (src == -1 || dup2_race_target == -1) {
+        test_fail("dup2 race fixture", strerror(errno));
+        goto out;
+    }
+    atomic_store(&dup2_race_stop, 0);
+    atomic_store(&dup2_race_took, 0);
+    atomic_store(&dup2_race_ack, 0);
+    atomic_store(&dup2_race_release, 0);
+    atomic_store(&dup2_race_resume, 0);
+    if (pthread_create(&tid, NULL, dup2_race_opener, NULL) != 0) {
+        test_fail("dup2 race opener", "pthread_create failed");
+        goto out;
+    }
+    for (i = 0; i < DUP2_RACE_ROUNDS; i++) {
+        r = dup2(src, dup2_race_target);
+        if (r == dup2_race_target) {
+            if (read(r, &c, 1) != 1)
+                endpoint++;
+        } else if (r == -1 && errno == EBUSY) {
+            busy++;
+            if (!test_wait_flag(&dup2_race_took, busy, 5000)) {
+                hung = 1;
+                break;
+            }
+            atomic_store(&dup2_race_ack, busy);
+            if (!test_wait_flag(&dup2_race_release, busy, 5000)) {
+                hung = 1;
+                break;
+            }
+            /* Refill newfd while the opener waits, so every round starts
+             * with it open and the opener's next take is a fresh race.
+             */
+            if (dup2(src, dup2_race_target) != dup2_race_target) {
+                wrong++;
+                break;
+            }
+            atomic_store(&dup2_race_resume, busy);
+        } else {
+            wrong++;
+            if (r >= 0 && r != src)
+                (void) close(r);
+        }
+    }
+    atomic_store(&dup2_race_stop, 1);
+    (void) pthread_join(tid, NULL);
+
+    check(!hung, "dup2 race handshake completes",
+          "the opener must hand back newfd after dup2 fails EBUSY");
+    check(wrong == 0, "dup2 racing open never returns another descriptor",
+          "dup2 must return newfd or fail");
+    check(endpoint == 0, "dup2 racing open installs the source endpoint",
+          "newfd must read as oldfd's file after dup2 returns it");
+    /* Without one round the opener won, nothing above met the race. On one
+     * hart the opener seldom runs inside dup2's window, so only say so there.
+     */
+    if (sysconf(_SC_NPROCESSORS_ONLN) >= 2)
+        check(busy > 0, "dup2 race met a racing open",
+              "the opener never took newfd while dup2 had it free");
+    else if (!busy)
+        printf("  INFO  dup2 race: one hart, the opener never took newfd\n");
+    (void) snprintf(name, sizeof name,
+                    "dup2 open race: %d busy, opener took newfd %d times", busy,
+                    atomic_load(&dup2_race_took));
+    test_ok(name);
+out:
+    if (dup2_race_target >= 0)
+        (void) close(dup2_race_target);
+    if (src >= 0)
+        (void) close(src);
 }
 
 /* _IO_DUP fd lifetime across service types.
@@ -13917,6 +14170,9 @@ void test_vfs(void)
     test_system_db_r();
     test_fcntl_dupfd_cloexec();
     test_dup_dup2();
+    test_close_eintr();
+    test_dup2_invalid_target();
+    test_dup2_open_race();
     test_iodup_fd_lifetime();
     test_strerror_r();
     test_asctime_ctime_r();

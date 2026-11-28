@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -352,6 +353,213 @@ static int test_attach_unknown_flags(int vector)
     return 0;
 }
 
+/* Attach one thread (event=0) or SIGEV_NONE event (event=1) attachment with
+ * extra flags on top of NO_UNMASK, which keeps the source quiet. Returns the id
+ * or -1 with errno set.
+ */
+static int excl_attach(int vector, int event, unsigned flags)
+{
+    struct sigevent ev;
+
+    SIGEV_NONE_INIT(&ev);
+    flags |= RTMUX_INTR_FLAGS_NO_UNMASK;
+    return event ? __interrupt_attach_event(vector, &ev, flags)
+                 : interrupt_attach_thread(vector, flags);
+}
+
+/* Expect an attach to fail with EBUSY and leave no interrupt object behind. */
+static int excl_expect_busy(int vector, int event, unsigned flags,
+                            const char *what)
+{
+    long before = kstat_get("soul.interrupt.used"), after;
+    int id, err;
+
+    errno = 0;
+    id = excl_attach(vector, event, flags);
+    err = errno;
+    if (id != -1)
+        (void) interrupt_detach(id);
+    after = kstat_get("soul.interrupt.used");
+    if (id != -1 || err != EBUSY || before < 0 || before != after) {
+        fprintf(stderr,
+                "irq-notify: FAIL exclusive %s: id=%d errno=%d used=%ld/%ld "
+                "(expected -1/EBUSY, no leak)\n",
+                what, id, err, before, after);
+        return -1;
+    }
+    return 0;
+}
+
+/* Attach that must succeed; returns the id or -1 after reporting. */
+static int excl_expect_ok(int vector, int event, unsigned flags,
+                          const char *what)
+{
+    int id = excl_attach(vector, event, flags);
+
+    if (id == -1)
+        fprintf(stderr, "irq-notify: FAIL exclusive %s: %s\n", what,
+                strerror(errno));
+    return id;
+}
+
+#define EXCL_WORKERS 4
+#define EXCL_ITERS 400
+
+struct excl_shared {
+    int vector;
+    atomic_uint holders;      /* attachments a worker holds right now */
+    atomic_uint excl_holders; /* of which exclusive */
+    atomic_uint violations;
+    atomic_uint ok_excl, ok_shared, busy, other_err;
+};
+
+struct excl_worker {
+    struct excl_shared *sh;
+    unsigned seed;
+};
+
+/* A worker attaches and detaches in a loop, mixing thread and event, exclusive
+ * and shared attachments. Every counted holder really is attached (counted
+ * after attach succeeds, uncounted before detach), so an exclusive holder that
+ * sees any other holder, or a shared holder that sees an exclusive one, means
+ * the kernel let two conflicting attachments coexist. It samples: an overlap
+ * that falls only in the short uncounted gaps after attach and before detach
+ * goes unseen, but nothing the kernel does right can raise a violation.
+ */
+static void *excl_worker_main(void *arg)
+{
+    struct excl_worker *w = arg;
+    struct excl_shared *sh = w->sh;
+
+    if (thread_ctl(RTMUX_TCTL_IO, 0) == -1) {
+        atomic_fetch_add(&sh->other_err, 1);
+        return NULL;
+    }
+    for (int i = 0; i < EXCL_ITERS; i++) {
+        unsigned r = (w->seed = w->seed * 1103515245u + 12345u) >> 16;
+        int event = r & 1, excl = (r >> 1) % 3 == 0;
+        int id = excl_attach(sh->vector, event,
+                             excl ? RTMUX_INTR_FLAGS_EXCLUSIVE : 0);
+
+        if (id == -1) {
+            atomic_fetch_add(errno == EBUSY ? &sh->busy : &sh->other_err, 1);
+            continue;
+        }
+        if (excl) {
+            atomic_fetch_add(&sh->excl_holders, 1);
+            if (atomic_fetch_add(&sh->holders, 1) != 0)
+                atomic_fetch_add(&sh->violations, 1);
+            atomic_fetch_add(&sh->ok_excl, 1);
+        } else {
+            atomic_fetch_add(&sh->holders, 1);
+            if (atomic_load(&sh->excl_holders) != 0)
+                atomic_fetch_add(&sh->violations, 1);
+            atomic_fetch_add(&sh->ok_shared, 1);
+        }
+        sched_yield(); /* widen the observed window */
+        atomic_fetch_sub(&sh->holders, 1);
+        if (excl)
+            atomic_fetch_sub(&sh->excl_holders, 1);
+        if (interrupt_detach(id) == -1)
+            atomic_fetch_add(&sh->other_err, 1);
+    }
+    return NULL;
+}
+
+/* RTMUX_INTR_FLAGS_EXCLUSIVE: an exclusive attachment needs an empty level,
+ * and nothing joins a level holding one. Both orders, thread and event kinds,
+ * reattachment after detach, and racing attach/detach on one vector.
+ */
+static int test_attach_exclusive(int vector)
+{
+    static const char *const kind[2] = {"thread", "event"};
+    const unsigned X = RTMUX_INTR_FLAGS_EXCLUSIVE;
+    long used_base = kstat_get("soul.interrupt.used"), used_end;
+    struct excl_shared sh = {.vector = vector};
+    struct excl_worker w[EXCL_WORKERS];
+    pthread_t th[EXCL_WORKERS];
+    int a, b;
+
+    /* Sharing stays permitted: a thread and an event share the level. */
+    if ((a = excl_expect_ok(vector, 0, 0, "shared thread")) == -1 ||
+        (b = excl_expect_ok(vector, 1, 0, "shared event")) == -1)
+        return -1;
+    (void) interrupt_detach(b);
+    (void) interrupt_detach(a);
+
+    for (int first = 0; first < 2; first++) {
+        for (int second = 0; second < 2; second++) {
+            char what[64];
+
+            /* Shared first: a later exclusive attach is refused. */
+            if ((a = excl_expect_ok(vector, first, 0, "shared first")) == -1)
+                return -1;
+            snprintf(what, sizeof what, "%s after shared %s", kind[second],
+                     kind[first]);
+            if (excl_expect_busy(vector, second, X, what) != 0)
+                return -1;
+            (void) interrupt_detach(a);
+
+            /* Exclusive first: any later attach is refused. */
+            if ((a = excl_expect_ok(vector, first, X, "exclusive first")) == -1)
+                return -1;
+            snprintf(what, sizeof what, "shared %s after exclusive %s",
+                     kind[second], kind[first]);
+            if (excl_expect_busy(vector, second, 0, what) != 0)
+                return -1;
+            snprintf(what, sizeof what, "exclusive %s after exclusive %s",
+                     kind[second], kind[first]);
+            if (excl_expect_busy(vector, second, X, what) != 0)
+                return -1;
+            (void) interrupt_detach(a);
+
+            /* Detach frees the level for either kind of reattachment. */
+            if ((a = excl_expect_ok(vector, second, X, "reattach")) == -1)
+                return -1;
+            (void) interrupt_detach(a);
+            if ((a = excl_expect_ok(vector, second, 0, "reattach shared")) ==
+                    -1 ||
+                (b = excl_expect_ok(vector, first, 0, "reattach shared")) == -1)
+                return -1;
+            (void) interrupt_detach(b);
+            (void) interrupt_detach(a);
+        }
+    }
+
+    for (int i = 0; i < EXCL_WORKERS; i++) {
+        w[i].sh = &sh;
+        w[i].seed = 0x9e3779b9u * (unsigned) (i + 1);
+        if (pthread_create(&th[i], NULL, excl_worker_main, &w[i]) != 0) {
+            fprintf(stderr, "irq-notify: FAIL exclusive race: create\n");
+            return -1;
+        }
+    }
+    for (int i = 0; i < EXCL_WORKERS; i++)
+        (void) pthread_join(th[i], NULL);
+    used_end = kstat_get("soul.interrupt.used");
+    printf("irq-notify: exclusive race ok_excl=%u ok_shared=%u busy=%u "
+           "other=%u violations=%u\n",
+           atomic_load(&sh.ok_excl), atomic_load(&sh.ok_shared),
+           atomic_load(&sh.busy), atomic_load(&sh.other_err),
+           atomic_load(&sh.violations));
+    if (atomic_load(&sh.violations) || atomic_load(&sh.other_err) ||
+        !atomic_load(&sh.ok_excl) || !atomic_load(&sh.ok_shared) ||
+        used_base < 0 || used_base != used_end) {
+        fprintf(stderr,
+                "irq-notify: FAIL exclusive race: soul.interrupt.used "
+                "%ld -> %ld\n",
+                used_base, used_end);
+        return -1;
+    }
+
+    /* The level is empty again: an exclusive attach succeeds. */
+    if ((a = excl_expect_ok(vector, 0, X, "after race")) == -1)
+        return -1;
+    (void) interrupt_detach(a);
+    printf("irq-notify: PASS exclusive attach enforced, sharing kept\n");
+    return 0;
+}
+
 struct ist_exit_ctx {
     int vector;
     volatile int id;   /* attach result + 1; 0 until the worker has attached */
@@ -587,6 +795,8 @@ int main(int argc, char **argv)
         return 1;
     /* Thread attachment pins this thread, so run this after the latency tests. */
     if (!suppress_one && test_attach_unknown_flags(vector) != 0)
+        return 1;
+    if (!suppress_one && test_attach_exclusive(vector) != 0)
         return 1;
 
     rtc_probe_stats(chan.lat, chan.nok, &chan_p50, &chan_max);

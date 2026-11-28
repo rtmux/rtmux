@@ -1327,6 +1327,7 @@ static void timeout_start_impl(thread_t *thp, int defer)
              * function will both call it). So we have to be careful not to try
              * to call timer_activate() multiple times.
              */
+            inject_timeout_start_stall(thp);
             if (!(thp->timeout_flags & RTMUX_FLG_TIMEOUT_ACTIVE)) {
                 thp->timeout_flags |= RTMUX_FLG_TIMEOUT_ACTIVE;
 

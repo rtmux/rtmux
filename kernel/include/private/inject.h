@@ -396,6 +396,14 @@ enum {
  */
 #define INJECT_OP_DISARM_IMTO 59
 
+/* STALL_TIMEOUT_START(pid, tid << 32 | ms): the next arm of the timeout timer
+ * of thread tid (as pthread_t) of pid, by any hart, holds that hart in
+ * timeout_start after it has seen the thread waiting in a state its timeout
+ * flags name and before it marks the timer active, until SITE_RELEASE or ms
+ * milliseconds: the window in which a wake on another hart can end that wait.
+ */
+#define INJECT_OP_STALL_TIMEOUT_START 60
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -422,6 +430,7 @@ enum inject_site {
     STALL_IMTO_BOUNCE,
     STALL_BLOCK_RECHECK,
     STALL_INJECT_SNAPSHOT,
+    STALL_TIMEOUT_START,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

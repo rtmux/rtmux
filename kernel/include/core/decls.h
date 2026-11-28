@@ -203,15 +203,27 @@ int rdecl interrupt_attach(unsigned level,
                                                              int id),
                            void *area,
                            unsigned flags);
-int rdecl interrupt_attach_event(unsigned level,
-                                 const struct sigevent *event,
-                                 unsigned flags);
+interrupt_t *rdecl
+interrupt_attach_prepare(unsigned level,
+                         const struct sigevent *(*handler)(void *area, int id),
+                         void *area,
+                         const struct sigevent *event,
+                         unsigned flags);
+int rdecl interrupt_attach_check(unsigned level, unsigned flags);
+int rdecl interrupt_attach_commit(interrupt_t *itp);
+void rdecl interrupt_attach_discard(interrupt_t *itp);
 int rdecl interrupt_detach_entry(process_t *prp, unsigned index);
 void rdecl interrupt_detach_owned(process_t *prp, thread_t *thp);
 void rdecl interrupt_proc_link(process_t *prp, interrupt_t *itp);
 void rdecl interrupt_release(process_t *prp, interrupt_t *itp);
+struct interrupt_query_entry;
+void *rdecl interrupt_query_snapshot(unsigned index,
+                                     unsigned *found,
+                                     struct interrupt_query_entry *snap,
+                                     int *has_event);
 int rdecl interrupt_mask(unsigned level, interrupt_t *itp);
 int rdecl interrupt_unmask(unsigned level, interrupt_t *itp);
+int rdecl interrupt_unmask_count(unsigned level, interrupt_t *itp, unsigned n);
 int rdecl get_interrupt_level(thread_t *act, unsigned vector);
 
 unsigned(xferiov_pos)(CPU_REGISTERS *regs);
@@ -446,6 +458,7 @@ void inject_mutex_lock_propagated(process_t *prp);
 void inject_force_ready_stall(thread_t *thp);
 void inject_imto_bounce_stall(thread_t *thp);
 void inject_block_recheck_stall(thread_t *thp);
+void inject_timeout_start_stall(const thread_t *thp);
 void inject_cancel_stall(thread_t *thp);
 void inject_sync_waker_stall(thread_t *thp);
 void inject_reply_claim_stall(const connect_t *received);
@@ -565,6 +578,10 @@ static inline void inject_imto_bounce_stall(thread_t *thp)
     (void) thp;
 }
 static inline void inject_block_recheck_stall(thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_timeout_start_stall(const thread_t *thp)
 {
     (void) thp;
 }

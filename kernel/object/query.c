@@ -62,30 +62,29 @@ void *nano_query(unsigned type,
                 obj = NULL;
             }
             break;
-        case _QUERY_INTERRUPT:
-            obj = vector_search(vecp, index1, next);
+        case _QUERY_INTERRUPT: {
+            struct interrupt_query_entry snap;
+            unsigned found = 0;
+            int has_event = 0;
+
+            obj = interrupt_query_snapshot(index1, next ? &found : NULL,
+                                           objbuf ? &snap : NULL, &has_event);
+            if (obj && next)
+                *next = found;
             if (obj && objbuf) {
-                struct interrupt_entry *iep = obj;
                 struct interrupt_query_entry *iqep = objbuf;
-                struct interrupt_level *ilp;
 
-                /* Fill the query entry. The generic memcpy below copies
-                 * sizeof(interrupt_entry) bytes from the kernel object into
-                 * iqep->info. We then fill the extra user-visible fields (pid,
-                 * tid, vector, event) that procfs reads from the query entry.
+                /* The kernel object fills iqep->info; procfs reads the extra
+                 * user-visible fields (pid, tid, vector, event).
                  */
-                if (!iep->handler && iep->area) {
-                    iqep->event = *(struct sigevent *) iep->area;
-                }
-                iqep->pid = iep->thread->process->pid;
-                iqep->tid = (int) (iep->thread->tid + 1);
-                ilp = &interrupt_level[iep->level];
-                iqep->vector =
-                    ilp->info->vector_base + iep->level - ilp->level_base;
-
-                objsize = sizeof(*iep);
+                memcpy(&iqep->info, &snap.info, sizeof(snap.info));
+                iqep->event = snap.event; /* zeroed when it has none */
+                iqep->pid = snap.pid;
+                iqep->tid = snap.tid;
+                iqep->vector = snap.vector;
             }
-            break;
+            return obj;
+        }
         default:
             obj = vector_search(vecp, index1, next);
             break;

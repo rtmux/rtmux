@@ -17,9 +17,12 @@ made by an older binary.
 `channel_create` rejects undefined flag bits with `EINVAL`; callers that passed
 such bits previously may have seen them stored or silently discarded.
 `interrupt_wait` likewise rejects undefined flag bits instead of ignoring them.
-Interrupt attachment calls reject flag bits outside `RTMUX_INTR_FLAGS_ALL`;
-the currently defined `EXCLUSIVE` bit is accepted but not yet enforced.
-Timer settime accepts `TIMER_ABSTIME`, timer info accepts SEARCH and
+Interrupt attachment calls reject flag bits outside `RTMUX_INTR_FLAGS_ALL`.
+An attachment with `EXCLUSIVE` fails with `EBUSY` when its level already has
+an attachment, and any attachment to a level holding an exclusive one fails
+with `EBUSY`; both checks and the insertion happen under one lock, and a failed
+attach leaves no interrupt object behind.
+Timer settime accepts zero (relative) or `TIMER_ABSTIME`, timer info accepts SEARCH and
 RESET_OVERRUNS, and timeout input accepts `TIMER_ABSTIME` and the eleven
 `RTMUX_TIMEOUT_*` state bits. Other bits, including internal timer state, are
 rejected.

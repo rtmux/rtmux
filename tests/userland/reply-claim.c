@@ -57,6 +57,7 @@ struct call {
     int status;          /* the reply's status */
     unsigned pin_mask;   /* the replier's harts; 0 for wherever it is */
     unsigned timeout_ms; /* the send's REPLY timeout; 0 for none */
+    atomic_int *go;      /* if set, the replier spins until it is nonzero */
     atomic_int done;
     int rc, err;
 };
@@ -85,6 +86,8 @@ static void *replier_main(void *raw)
 
     if (c->pin_mask)
         (void) test_pin_mask(c->pin_mask);
+    while (c->go && !atomic_load(c->go))
+        ; /* no kernel call of its own before the reply */
     c->rc = msg_reply(c->id, c->status, &rep, 1);
     c->err = errno;
     atomic_store(&c->done, 1);
@@ -764,11 +767,210 @@ out:
     (void) test_pin_mask(~0U);
 }
 
+/* Receive one message on hart 1 into c->rc; c->id is the channel. */
+static void *arm_receiver(void *raw)
+{
+    struct call *c = raw;
+    char req;
+
+    (void) test_pin_mask(2);
+    c->rc = msg_receive(c->id, &req, 1, NULL);
+    c->err = errno;
+    atomic_store(&c->done, 1);
+    return NULL;
+}
+
+static atomic_int reply_go; /* releases timeout_start_wake_race's reply */
+
+/* The sender of timeout_start_wake_race: one untimed send whose rcvid the
+ * replier reuses, then a send with a long REPLY timeout that blocks before any
+ * receiver waits, then, once the held arm is over, a new timeout. It runs
+ * alone on hart 2.
+ */
+struct arm_case {
+    int coid;
+    atomic_int stage, go;
+    int send_rc, send_err, timeout_rc, timeout_err;
+};
+
+#define ARM_REPLY_TIMEOUT_NS 20000000000ULL /* never meant to fire */
+#define ARM_REPLY_WINDOW_MS 2000 /* how long the held arm waits for the reply */
+
+static void *arm_sender(void *raw)
+{
+    struct arm_case *c = raw;
+    uint64_t ns = ARM_REPLY_TIMEOUT_NS;
+    char req = 0, rep;
+
+    (void) test_pin_mask(4);
+    (void) msg_send(c->coid, &req, 1, &rep, 1);
+    atomic_store(&c->stage, 1);
+    (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL, &ns,
+                           NULL);
+    c->send_rc = msg_send(c->coid, &req, 1, &rep, 1);
+    c->send_err = c->send_rc == -1 ? errno : 0;
+    atomic_store(&c->stage, 2);
+    /* Spin, not sleep: a nanosleep would arm this thread's own timeout and so
+     * hide one the held arm leaves active.
+     */
+    while (!atomic_load(&c->go))
+        ;
+    /* A timeout timer left active by the ended wait stops the kernel here. */
+    c->timeout_rc = __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL,
+                                    &ns, NULL);
+    c->timeout_err = errno;
+    (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    atomic_store(&c->stage, 3);
+    return NULL;
+}
+
+/* A receive that takes a sender queued before it arms the sender's REPLY
+ * timeout. Hold that arm after it has seen the sender reply-blocked, and reply
+ * to the sender from another hart meanwhile. The reply ends the wait the arm
+ * was for: once both are done no timer of the sender may be left running, so
+ * its next __timer_timeout() must find the old timer stopped.
+ */
+static void timeout_start_wake_race(const char *pid)
+{
+    static const char name[] = "timeout_start_wake_race";
+    static struct arm_case c;
+    static struct call receiver, replier;
+    struct stall_watch watch = {.pid = -1}, mark = {.pid = -1};
+    pthread_t ts, tr, tp;
+    bool have_ts = false, have_tr = false, have_tp = false, armed = false;
+    bool early = false;
+    int chid = -1, rcvid;
+    char buf[1], tid[24], detail[128];
+    struct timespec start, now;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+        test_skip(name, "needs four harts");
+        return;
+    }
+    c = (struct arm_case) {.coid = -1};
+    receiver = (struct call) {0};
+    replier = (struct call) {.pin_mask = 8, .go = &reply_go};
+    atomic_store(&reply_go, 0);
+    if (test_pin_mask(1) != 0 || !test_chan_open(0, &chid, &c.coid)) {
+        test_fail(name, "pin or channel setup failed");
+        goto out;
+    }
+    if (pthread_create(&ts, NULL, arm_sender, &c) != 0) {
+        test_fail(name, "sender thread");
+        goto out;
+    }
+    have_ts = true;
+    test_receive_within((uint64_t) WAIT_MS * 1000000ULL);
+    rcvid = msg_receive(chid, buf, sizeof buf, NULL);
+    if (rcvid <= 0 || msg_reply(rcvid, 0, buf, 1) == -1 ||
+        !test_wait_flag(&c.stage, 1, WAIT_MS) ||
+        !test_thread_blocked(ts, STATE_SEND)) {
+        test_fail(name, "first exchange or second send failed");
+        goto out;
+    }
+    snprintf(tid, sizeof tid, "%u", (unsigned) ts);
+    /* A spawn while the arm is held can wait for the held hart: start every
+     * helper process and thread first. A 1 ms hold at the reply's client
+     * lookup marks the reply as reached, just before it takes the channel
+     * lock.
+     */
+    replier.id = rcvid; /* the same sender on the same connection */
+    if (pthread_create(&tp, NULL, replier_main, &replier) != 0) {
+        test_fail(name, "replier thread");
+        goto out;
+    }
+    have_tp = true;
+    armed = true; /* a failed watch can follow a successful arm */
+    if (inject_run4("stall-timeout-start", pid, tid, IMTO_HOLD_MS) != 0 ||
+        inject_run("stall-reply-claim", pid, "1") != 0 ||
+        stall_watch_start(&watch, "timeout-start") != 0 ||
+        stall_watch_start(&mark, "reply-claim") != 0) {
+        test_fail(name, "arm or watch failed");
+        goto out;
+    }
+    receiver.id = chid;
+    (void) clock_gettime(CLOCK_MONOTONIC, &start); /* no later than the hold */
+    if (pthread_create(&tr, NULL, arm_receiver, &receiver) != 0) {
+        test_fail(name, "receiver thread");
+        goto out;
+    }
+    have_tr = true;
+    if (!stall_watch_entered(&watch)) {
+        test_fail(name, "the receive never armed the sender's timeout");
+        goto out;
+    }
+    atomic_store(&reply_go, 1);
+    if (!stall_watch_entered(&mark)) {
+        test_fail(name, "the reply never reached its client lookup");
+        goto out;
+    }
+    /* Give the reply time to end the wait while the arm is held. */
+    early = test_wait_flag(&replier.done, 1, ARM_REPLY_WINDOW_MS);
+    (void) clock_gettime(CLOCK_MONOTONIC, &now);
+    stall_watch_release(&watch);
+    if ((now.tv_sec - start.tv_sec) * 1000L +
+            (now.tv_nsec - start.tv_nsec) / 1000000L >=
+        9000) {
+        test_fail(name, "the held arm may have ended before the reply");
+        goto out;
+    }
+    if (!wait_done(&receiver) || !wait_done(&replier) ||
+        !test_wait_flag(&c.stage, 2, WAIT_MS)) {
+        test_fail(name, "receive, reply or send did not return");
+        goto out;
+    }
+    atomic_store(&c.go, 1);
+    if (!test_wait_flag(&c.stage, 3, WAIT_MS)) {
+        test_fail(name, "the sender's next timeout did not return");
+        goto out;
+    }
+    printf("  INFO  %s reply %s the held arm\n", name,
+           early ? "returned during" : "waited for");
+    snprintf(detail, sizeof detail,
+             "receive %d/%d reply %d/%d send %d/%d timeout %d/%d",
+             receiver.rc, receiver.err, replier.rc, replier.err, c.send_rc,
+             c.send_err, c.timeout_rc, c.timeout_err);
+    check(receiver.rc == rcvid && replier.rc == 0 && c.send_rc == 0 &&
+              c.timeout_rc != -1,
+          name, detail);
+out:
+    atomic_store(&c.go, 1);
+    atomic_store(&reply_go, 1);
+    stall_watch_finish(&watch);
+    stall_watch_finish(&mark);
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    if (have_tp && wait_done(&replier)) {
+        (void) pthread_join(tp, NULL);
+        have_tp = false;
+    }
+    if (have_tr && wait_done(&receiver)) {
+        (void) pthread_join(tr, NULL);
+        have_tr = false;
+    }
+    if (have_ts && test_wait_flag(&c.stage, 3, WAIT_MS)) {
+        (void) pthread_join(ts, NULL);
+        have_ts = false;
+    }
+    if (have_ts || have_tr || have_tp)
+        test_fail(name, "cleanup left a thread running");
+    else {
+        if (armed) {
+            (void) inject_run4("stall-timeout-start", "2147483647", "0", "1");
+            (void) inject_run("stall-reply-claim", "2147483647", "1");
+        }
+    }
+    if (c.coid != -1)
+        (void) __connect_detach((uint64_t) c.coid);
+    (void) test_pin_mask(~0U);
+}
+
 static void rejected_stall_arms(void)
 {
     static const char *const sites[] = {
-        "ready", "switch",   "timer-fire", "steal",       "reprio",
-        "block", "cap-peek", "send-pick",  "imto-bounce", "block-recheck",
+        "ready",       "switch",        "timer-fire",    "steal",
+        "reprio",      "block",         "cap-peek",      "send-pick",
+        "imto-bounce", "block-recheck", "timeout-start",
     };
     char name[80];
 
@@ -829,5 +1031,6 @@ int test_reply_claim(void)
     reply_unblock_race(pid);
     imto_bounce_rewait(pid, true);
     imto_bounce_rewait(pid, false);
+    timeout_start_wake_race(pid);
     return 0;
 }

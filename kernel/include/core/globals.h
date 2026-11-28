@@ -379,6 +379,12 @@ EXT kspinlock_t limits_slock; /* protects limits_t chain */
                               /* mutations + limits_list (rank PROCESS). */
 EXT kspinlock_t trace_slock;  /* protects trace ring buffer */
                               /* write index (rank INTREVENT). */
+/* Serializes interrupt attachment (rank INTREVENT): interrupt_vector, every
+ * interrupt_level[].queue link and each attachment's lifetime outside the trap
+ * path. Never taken in interrupt context. See kernel/irq/core.c.
+ */
+EXT kspinlock_t intr_attach_slock;
+
 /* Protects the roottask_stack_cache free list (push/pop race between
  * kext_register_pool_stack, roottask_stack_alloc, roottask_stack_free,
  * roottask_stack_purge). Rank MEMPART.

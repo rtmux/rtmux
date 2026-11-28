@@ -124,6 +124,7 @@ POSIX_NAMES = {
     "openat",
     "creat",
     "close",
+    "posix_close",
     "read",
     "write",
     "pread",
@@ -381,6 +382,32 @@ POSIX_NAMES |= PSE51_REQUIRED_SYMBOLS
 # implemented because the contract they require is incomplete elsewhere
 # in the system.  Each entry forces a status and adds a notes blurb.
 STUB_OVERRIDES = {
+    "close": (
+        "implemented",
+        "POSIX_CLOSE_RESTART is 0: the descriptor is released even when the "
+        "close reports an error, and a close the service answers EINTR fails "
+        "EINPROGRESS, never EINTR (regression-tested), and one it answers "
+        "EAGAIN fails EIO; close registers no wait, so a caught signal does "
+        "not interrupt it",
+    ),
+    "posix_close": (
+        "implemented",
+        "POSIX.1-2024; POSIX_CLOSE_RESTART is 0, so every flag behaves as 0: "
+        "the descriptor is always released, a close the service answers "
+        "EINTR fails EINPROGRESS (regression-tested) and one it answers "
+        "EAGAIN fails EIO",
+    ),
+    "dup2": (
+        "partial",
+        "newfd is checked before it is closed: a negative or side-channel "
+        "number fails EBADF, as does a past-limit one other than oldfd "
+        "(dup2(fd, fd) of an open fd returns fd; an open newfd whose limit "
+        "lookup fails gets that lookup's error), and newfd is left "
+        "untouched.  dup2 closes newfd and then duplicates onto it, so an "
+        "open in another thread that takes newfd in between makes dup2 fail "
+        "EBUSY (as Linux does, though POSIX lists no EBUSY) instead of "
+        "returning another descriptor; the replacement is not yet atomic",
+    ),
     "setsid": (
         "implemented",
         "marshals _PROC_SESSION_SETSID to roottask and returns the caller's pid "

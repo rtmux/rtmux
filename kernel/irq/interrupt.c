@@ -6,6 +6,7 @@
  */
 
 #include <core/globals.h>
+#include <user-slice.h>
 
 /* Interrupt territory. Live kcalls: 55, 57, 58, 59, 60.
  *
@@ -16,12 +17,12 @@
  *   - Per-thread flags / state for the IST wait path
  *   - PLIC mask/unmask via cpu_intr_{mask,unmask} (HW MMIO)
  *
- * Cross-CPU residual: interrupt_vector and interrupt_level chains are mutated
- * by attach/detach without a global slock, so concurrent
- * interrupt_attach_thread / interrupt_detach on different CPUs is a race
- * surface. Practical risk is low (root/IOPRIV-only callers, driver-init-time
- * mostly, infrequent post-boot). The in-kernel-call preemption fence is in
- * place on every kcall body.
+ * intr_attach_slock serializes every non-interrupt access: each kcall here
+ * takes it before it looks up or links an entry and keeps it until it has
+ * finished with that entry, so the exclusive-attachment check, the queue
+ * insertion, the vector growth, detach and the mask/unmask lookups see one
+ * order. The trap handler walks the level queues without it (release-published
+ * links, intrevent_flush before free; see kernel/irq/core.c).
  */
 
 static int interrupt_attach_authorized(thread_t *act, uint32_t intr)
@@ -38,6 +39,68 @@ static int interrupt_attach_authorized(thread_t *act, uint32_t intr)
     return (act->process->priv_caps & RTMUX_PRIV_CAP_IRQ) ? EOK : EPERM;
 }
 
+/* Attach the caller to an interrupt level: the body both attach kcalls share.
+ *
+ * Checks the level, builds the entry without intr_attach_slock, then under the
+ * lock admits and publishes it, pins the PLIC source to this hart and, unless
+ * RTMUX_INTR_FLAGS_NO_UNMASK is set, unmasks the level. The unmask drops every
+ * mask in one step, still under the lock, so a sibling cannot detach this entry
+ * and reattach or mask the level in between, and the interrupts-off window does
+ * not grow with the mask count. Parameters:
+ *   act   : calling thread
+ *   level : internal interrupt level
+ *   event : sigevent for an event attachment (kernel copy), or NULL for an IST
+ *   flags : RTMUX_INTR_FLAGS_*
+ *   cpup  : receives the owner hart
+ * Return value: the attachment id, or -1 with the errno set on the caller.
+ */
+static int interrupt_attach_kcall(thread_t *act,
+                                  unsigned level,
+                                  const struct sigevent *event,
+                                  unsigned flags,
+                                  unsigned *cpup)
+{
+    interrupt_t *itp;
+    unsigned cpu;
+    int err;
+    int id;
+
+    /* A conflict reports EBUSY even when the allocation would fail; the commit
+     * checks again under the lock.
+     */
+    if ((err = interrupt_attach_check(level, flags)) != EOK) {
+        kcall_err(act, err);
+        return -1;
+    }
+    if (!(itp = interrupt_attach_prepare(level, NULL, NULL, event, flags)))
+        return -1;
+    kspinlock_lock(&intr_attach_slock);
+    if ((id = interrupt_attach_commit(itp)) < 0) {
+        kspinlock_unlock(&intr_attach_slock);
+        interrupt_attach_discard(itp);
+        return -1;
+    }
+
+    /* Per-hart IRQ pinning: claim this hart as the source's owner, then unmask,
+     * so SENABLE is routed to the owner hart only.
+     */
+    cpu = get_cpunum();
+    itp->owner_hart = (uint8_t) cpu;
+    {
+        extern __attribute__((weak)) void plic_set_owner_hart(int irq,
+                                                              unsigned hart);
+        if (plic_set_owner_hart) {
+            int irq = (int) level - (int) interrupt_level[level].level_base;
+            plic_set_owner_hart(irq, cpu);
+        }
+    }
+    if (!(flags & RTMUX_INTR_FLAGS_NO_UNMASK))
+        (void) interrupt_unmask_count(level, NULL, UINT_MAX);
+    kspinlock_unlock(&intr_attach_slock);
+    *cpup = cpu;
+    return id;
+}
+
 /* #55 interrupt_attach_thread — attach the calling thread as an IST.
  *
  * The calling thread becomes the Interrupt Service Thread for the given
@@ -51,7 +114,7 @@ int kdecl
 ksys_interrupt_attach_thread(thread_t *act,
                              struct kcall_args_interrupt_attach_thread *kap)
 {
-    unsigned intr;
+    unsigned cpu;
     int level;
     int id;
 
@@ -63,45 +126,15 @@ ksys_interrupt_attach_thread(thread_t *act,
 
     if ((level = get_interrupt_level(act, kap->intr)) == -1)
         return ENOERROR;
-    intr = (unsigned) level;
 
-    id = interrupt_attach(intr, NULL, NULL, kap->flags);
+    id = interrupt_attach_kcall(act, (unsigned) level, NULL, kap->flags, &cpu);
     if (id >= 0) {
-        /* Per-hart IRQ pinning. After interrupt_attach has allocated the
-         * interrupt_t with owner_hart=0xFF, claim the current hart as the
-         * owning hart for this source. Order matters: record owner_hart and
-         * unmask the PLIC source FIRST (while we still have the CPU), THEN call
-         * set_runmask(). set_runmask() may reschedule act off-CPU if
-         * act->runcpu is stale w.r.t. get_cpunum(); the IRQ delivery must
-         * already be live by that point or the IST never sees its first IRQ.
-         */
-        interrupt_t *itp = vector_lookup(&interrupt_vector, (unsigned) id);
-        unsigned cpu = get_cpunum();
-        if (itp) {
-            itp->owner_hart = (uint8_t) cpu;
-        }
-        {
-            extern __attribute__((weak)) void plic_set_owner_hart(
-                int irq, unsigned hart);
-            if (plic_set_owner_hart) {
-                int irq = (int) intr - (int) interrupt_level[intr].level_base;
-                plic_set_owner_hart(irq, cpu);
-            }
-        }
-
-        /* Unmask: PLIC source priority goes from 0 to 1, SENABLE is routed to
-         * the owner hart only. Auto-unmask is deferred from interrupt_attach
-         * for the IST path without a kernel callback.
-         */
-        if (!(kap->flags & RTMUX_INTR_FLAGS_NO_UNMASK)) {
-            do {
-            } while (interrupt_unmask(intr, NULL) != 0);
-        }
-
-        /* Pin the IST thread's runmask to the owner hart. This relies on
-         * ready_default's cross-CPU re-target fix (dispatch.c) so ready(IST)
-         * from any hart correctly routes the IST onto the owner hart's dispatch
-         * queue. set_runmask() takes the "can-run-on" mask (not inverted).
+        /* Pin the IST thread's runmask to the owner hart, after the source is
+         * live: set_runmask() may reschedule act off this CPU, and the IST must
+         * not miss its first IRQ. This relies on ready_default's cross-CPU
+         * re-target fix (dispatch.c) so ready(IST) from any hart routes the IST
+         * onto the owner hart's dispatch queue. set_runmask() takes the
+         * "can-run-on" mask (not inverted).
          */
         (void) set_runmask(act, 1U << cpu);
 
@@ -122,13 +155,16 @@ ksys_interrupt_attach_thread(thread_t *act,
  * attaches with interrupt_attach_thread.
  *
  * The calling thread's process is recorded as the owner so per-process cleanup
- * on exit works identically to interrupt_attach_thread.
+ * on exit works identically to interrupt_attach_thread. Unlike the thread path
+ * it leaves the caller's runmask alone: the event's receiver is an independent
+ * thread whose affinity is managed separately.
  */
 int kdecl
 ksys_interrupt_attach_event(thread_t *act,
                             struct kcall_args_interrupt_attach_event *kap)
 {
-    unsigned intr;
+    struct sigevent event;
+    unsigned cpu;
     int level;
     int id;
 
@@ -140,42 +176,19 @@ ksys_interrupt_attach_event(thread_t *act,
 
     if (!kap->event)
         return EINVAL;
+    if (user_slice_get(act, &event, kap->event, sizeof(event)))
+        return EFAULT;
+    if (SIGEV_GET_TYPE(&event) == SIGEV_THREAD ||
+        SIGEV_GET_TYPE(&event) == SIGEV_INTR)
+        return EINVAL;
 
     if ((level = get_interrupt_level(act, kap->intr)) == -1)
         return ENOERROR;
-    intr = (unsigned) level;
 
-    id = interrupt_attach_event(intr, kap->event, kap->flags);
-    if (id >= 0) {
-        /* Per-hart IRQ pinning. Mirror of the THREAD path above EXCEPT we do
-         * not touch the caller's runmask: the event-delivery target (sigevent's
-         * receiver) is an independent thread whose affinity is managed
-         * separately.
-         */
-        interrupt_t *itp = vector_lookup(&interrupt_vector, (unsigned) id);
-        unsigned cpu = get_cpunum();
-        if (itp) {
-            itp->owner_hart = (uint8_t) cpu;
-        }
-        {
-            extern __attribute__((weak)) void plic_set_owner_hart(
-                int irq, unsigned hart);
-            if (plic_set_owner_hart) {
-                int irq = (int) intr - (int) interrupt_level[intr].level_base;
-                plic_set_owner_hart(irq, cpu);
-            }
-        }
-
-        /* Auto-unmask was removed from interrupt_attach_event; do it here, now
-         * that owner_hart is recorded.
-         */
-        if (!(kap->flags & RTMUX_INTR_FLAGS_NO_UNMASK)) {
-            do {
-            } while (interrupt_unmask(intr, NULL) != 0);
-        }
-
+    id =
+        interrupt_attach_kcall(act, (unsigned) level, &event, kap->flags, &cpu);
+    if (id >= 0)
         SETKSTATUS(act, id);
-    }
     return ENOERROR;
 }
 
@@ -215,8 +228,10 @@ int kdecl ksys_interrupt_mask(thread_t *act,
     if ((level = get_interrupt_level(act, kap->intr)) == -1)
         return ENOERROR;
 
+    kspinlock_lock(&intr_attach_slock);
     status = interrupt_mask((unsigned) level,
                             vector_lookup(&interrupt_vector, kap->id));
+    kspinlock_unlock(&intr_attach_slock);
     if (status == -1)
         kcall_err(act, EINVAL);
     SETKSTATUS(act, status);
@@ -237,8 +252,10 @@ int kdecl ksys_interrupt_unmask(thread_t *act,
     if ((level = get_interrupt_level(act, kap->intr)) == -1)
         return ENOERROR;
 
+    kspinlock_lock(&intr_attach_slock);
     status = interrupt_unmask((unsigned) level,
                               vector_lookup(&interrupt_vector, kap->id));
+    kspinlock_unlock(&intr_attach_slock);
     if (status == -1)
         kcall_err(act, EINVAL);
     SETKSTATUS(act, status);
@@ -268,13 +285,25 @@ int kdecl ksys_interrupt_unmask(thread_t *act,
  */
 static void interrupt_unmask_for_thread(thread_t *act)
 {
-    unsigned n = interrupt_vector.nentries;
     unsigned i;
-    for (i = 0; i < n; i++) {
-        interrupt_t *itp = vector_lookup(&interrupt_vector, i);
+
+    /* Each slot is read under intr_attach_slock, which keeps the vector array
+     * (an attach elsewhere may reallocate it) and the entry alive; it is
+     * retaken per slot so each interrupts-off window stays one slot long.
+     */
+    for (i = 0;; i++) {
+        interrupt_t *itp;
+
+        kspinlock_lock(&intr_attach_slock);
+        if (i >= interrupt_vector.nentries) {
+            kspinlock_unlock(&intr_attach_slock);
+            break;
+        }
+        itp = vector_lookup(&interrupt_vector, i);
         if (itp && itp->thread == act && itp->kind == INTR_KIND_THREAD) {
             (void) interrupt_unmask(itp->level, itp);
         }
+        kspinlock_unlock(&intr_attach_slock);
     }
 }
 

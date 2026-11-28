@@ -171,6 +171,7 @@ static const struct toolbox_applet applets[] = {
      "slow-kpage-zero PID US/COUNT | fail-kpage-zero PID [SKIP] | "
      "kpage-zero-failed | "
      "stall-imto-bounce PID TID MS | stall-block-recheck PID TID MS | "
+     "stall-timeout-start PID TID MS | "
      "stall-thread-create PID MS | "
      "xfer-trace PID | xfer-stats N | "
      "stall-claim-held PID MS | stall-force-claimed PID MS | "
@@ -3198,6 +3199,7 @@ static int inject_check_stall_arm(const char *name)
         {"send-pick", INJECT_OP_STALL_SEND_PICK, STALL_SEND_PICK},
         {"imto-bounce", INJECT_OP_STALL_IMTO_BOUNCE, STALL_IMTO_BOUNCE},
         {"block-recheck", INJECT_OP_STALL_BLOCK_RECHECK, STALL_BLOCK_RECHECK},
+        {"timeout-start", INJECT_OP_STALL_TIMEOUT_START, STALL_TIMEOUT_START},
     };
     const struct inject_arm_case *c = NULL;
     const uint64_t pid = INT32_MAX, first_tid = 1234, second_tid = 5678;
@@ -3839,6 +3841,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_IMTO_BOUNCE] = "imto-bounce",
             [STALL_BLOCK_RECHECK] = "block-recheck",
             [STALL_INJECT_SNAPSHOT] = "inject-snapshot",
+            [STALL_TIMEOUT_START] = "timeout-start",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
@@ -4085,10 +4088,13 @@ static int applet_inject(int argc, char **argv)
         rc = inject_call(INJECT_OP_STALL_THREAD_CREATE,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
     } else if (argc == 5 && (!strcmp(argv[1], "stall-imto-bounce") ||
-                             !strcmp(argv[1], "stall-block-recheck"))) {
+                             !strcmp(argv[1], "stall-block-recheck") ||
+                             !strcmp(argv[1], "stall-timeout-start"))) {
         return inject_tid_arm(!strcmp(argv[1], "stall-imto-bounce")
                                   ? INJECT_OP_STALL_IMTO_BOUNCE
-                                  : INJECT_OP_STALL_BLOCK_RECHECK,
+                              : !strcmp(argv[1], "stall-block-recheck")
+                                  ? INJECT_OP_STALL_BLOCK_RECHECK
+                                  : INJECT_OP_STALL_TIMEOUT_START,
                               argv[2], argv[3], argv[4]);
     } else if (argc == 4 && !strcmp(argv[1], "stall-unblock-race")) {
         rc = inject_call(INJECT_OP_STALL_UNBLOCK_RACE,
@@ -4187,6 +4193,7 @@ static int applet_inject(int argc, char **argv)
             "expect-invalid-reply-claim PID MS | "
             "fail-kpage-zero PID [SKIP] | kpage-zero-failed | "
             "stall-imto-bounce PID TID MS | stall-block-recheck PID TID MS | "
+            "stall-timeout-start PID TID MS | "
             "prio-settle-thread MIN | prio-settle-idle MIN | "
             "prio-settle-departure MAX | "
             "prio-settle-reset | grant-ipc-cap PID | grant-pa-cap PID\n");

@@ -2146,6 +2146,7 @@ restart_recv:
         int xferstat;
         bool deferred;
         unsigned deferred_status = 0;
+        uint32_t deferred_seq = 0;
 
         captx.hdr = NULL;
         captx.nxfers = 0;
@@ -2333,31 +2334,51 @@ restart_recv:
         }
         LINKPRIL_BEG(chp->reply_queue, thp, thread_t);
 
-        /* A wake that was deferred to this claim (a timeout, a signal, a
-         * teardown) still stands for the sender, which waits for a reply now:
-         * take it over here, in the window that drops the claim, and deliver it
-         * below.
-         */
-        deferred = (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) != 0;
-        if (deferred) {
-            ITF_CLR(thp, RTMUX_ITF_MSG_FORCE_RDY);
-            deferred_status = (unsigned) KSTATUS(thp);
-        }
-        END_SMP_XFER(act, thp);
-        kspinlock_unlock(&chp->lock);
-        if (deferred)
-            (void) force_ready(thp, deferred_status);
-
         /* The sender blocked in SEND before any receiver was waiting, so its
          * reply timeout was not armed (timeout_start only arms for the state
          * the thread blocks in). It is reply-blocked now: arm it, or a timed
          * wait whose server was busy at send time waits for the reply forever.
          * A sender that already armed a SEND|REPLY timeout keeps its timer
-         * (TIMEOUT_ACTIVE guard). thp is on reply_queue with WAIT_PENDING clear
-         * and no lock is held, so an expired deadline may fire inline.
+         * (TIMEOUT_ACTIVE guard).
+         *
+         * Arm it while the claim is still held. A reply then finds the sender
+         * claimed and restarts, and any other wake (a signal, a teardown, the
+         * timer itself) is deferred to the claim and taken over below, so no
+         * wake can end the wait between the arm's look at it and the timer's
+         * activation; armed after the claim is dropped, a wake on another hart
+         * could, and the arm left an active timer on a thread that had moved
+         * on, which its next __timer_timeout() trips over. The channel lock is
+         * dropped around the arm, as it ranks above the timer wheel lock, and
+         * an expired deadline fires inline: its wake is deferred to the claim
+         * like any other.
          */
-        if (!deferred && (thp->timeout_flags & RTMUX_TIMEOUT_REPLY))
+        if (!(thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) &&
+            (thp->timeout_flags & RTMUX_TIMEOUT_REPLY)) {
+            kspinlock_unlock(&chp->lock);
             timeout_start(thp);
+            kspinlock_lock(&chp->lock);
+        }
+
+        /* A wake that was deferred to this claim (a timeout, a signal, a
+         * teardown) still stands for the sender, which waits for a reply now:
+         * take it over here, in the window that drops the claim, and deliver it
+         * below. Its wake stops a timeout armed above. Once the claim is
+         * dropped a reply can end this wait and the sender start another before
+         * the delivery, so the delivery to a thread names the wait seen here.
+         */
+        deferred = (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) != 0;
+        if (deferred) {
+            ITF_CLR(thp, RTMUX_ITF_MSG_FORCE_RDY);
+            deferred_status = (unsigned) KSTATUS(thp);
+            if (TYPE_MASK(thp->type) != TYPE_VTHREAD) /* a soul has no count */
+                deferred_seq = thread_wake_seq(thp);
+        }
+        END_SMP_XFER(act, thp);
+        kspinlock_unlock(&chp->lock);
+        if (deferred && TYPE_MASK(thp->type) != TYPE_VTHREAD)
+            (void) force_ready_wait(thp, deferred_status, deferred_seq);
+        else if (deferred)
+            (void) force_ready(thp, deferred_status);
 
         /* By default the receiver runs with message driven priority. RUSH: Fix
          * for partition inheritance

@@ -81,9 +81,13 @@ current thread timeout.
 the connection. Its defined bits are CLOEXEC and REVOKE_SEND.
 
 Interrupt attachment rejects undefined flag bits before creating an attachment.
-The defined EXCLUSIVE flag is accepted; its enforcement remains under development.
+An EXCLUSIVE attachment needs an empty level, and no attachment joins a level
+that holds an exclusive one; either conflict fails with `EBUSY`. Thread and
+event attachments share a level freely otherwise, up to the attach limit
+(`EAGAIN`).
 
-Timer settime accepts only `TIMER_ABSTIME`; timer info accepts SEARCH and
+Timer settime flags are zero, for a relative time, or `TIMER_ABSTIME`, the only
+defined bit; any other bit is rejected. Timer info accepts SEARCH and
 RESET_OVERRUNS. Timer timeout accepts the defined wait-state bits and
 `TIMER_ABSTIME`; undefined bits are rejected.
 

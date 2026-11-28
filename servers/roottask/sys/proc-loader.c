@@ -406,20 +406,17 @@ static int action_chdir(int fd, const char *path)
     return EOK;
 }
 
-/* Only this loader thread owns the child's fd table. close() can report the
- * service's error after detaching, but EINTR can leave it attached.
+/* Only this loader thread owns the child's fd table. close() detaches the
+ * descriptor even when it reports the service's error.
  */
 static int action_close(int fd)
 {
-    for (;;) {
-        if (__close_fd(fd, 0) >= 0)
-            return EOK;
-        int err = errno;
-        if (fcntl(fd, F_GETFD) < 0 && errno == EBADF)
-            return EOK;
-        if (err != EINTR)
-            return err;
-    }
+    if (__close_fd(fd, 0) >= 0)
+        return EOK;
+    int err = errno;
+    if (fcntl(fd, F_GETFD) < 0 && errno == EBADF)
+        return EOK;
+    return err;
 }
 
 static int action_dup(int source, int target, unsigned flags)
@@ -431,7 +428,7 @@ static int action_dup(int source, int target, unsigned flags)
     int err = action_close(target);
     if (err)
         return err;
-    int fd = __dup_fd(source, target, flags, 0);
+    int fd = __dup_fd(source, target, flags, 0, 0);
     if (fd < 0)
         return errno;
     if (fd == target)

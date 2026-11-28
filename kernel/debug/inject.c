@@ -205,6 +205,7 @@ static struct {
     [STALL_IMTO_BOUNCE] = {.pid = -1},
     [STALL_BLOCK_RECHECK] = {.pid = -1},
     [STALL_INJECT_SNAPSHOT] = {.pid = -1},
+    [STALL_TIMEOUT_START] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -440,6 +441,20 @@ void inject_block_recheck_stall(thread_t *thp)
     if (thp->tid + 1 ==
         atomic_load_explicit(&stall_recheck_tid, memory_order_acquire))
         inject_stall_once(STALL_BLOCK_RECHECK, thp->process, NULL);
+}
+
+static atomic_uint
+    stall_timeout_start_tid; /* thread STALL_TIMEOUT_START arms */
+
+/* Called by timeout_start for a thread it found waiting in a state its timeout
+ * flags name, before it marks the timer active. Callers may hold a channel,
+ * dispatch or sync chain lock.
+ */
+void inject_timeout_start_stall(const thread_t *thp)
+{
+    if (thp->tid + 1 ==
+        atomic_load_explicit(&stall_timeout_start_tid, memory_order_acquire))
+        inject_stall_once(STALL_TIMEOUT_START, thp->process, NULL);
 }
 
 /* Called from ksys_thread_cancel between its read of a foreign target's wait
@@ -1018,6 +1033,8 @@ static atomic_uint *inject_arm_tid(unsigned site)
         return &stall_recheck_tid;
     case STALL_INJECT_SNAPSHOT:
         return &stall_snapshot_tid;
+    case STALL_TIMEOUT_START:
+        return &stall_timeout_start_tid;
     default:
         return NULL;
     }
@@ -1193,10 +1210,12 @@ void kext_debug_inject(void *data)
         ret = atomic_load_explicit(&kpage_zero_fail, memory_order_acquire) == 1;
         break;
     case INJECT_OP_STALL_IMTO_BOUNCE:
-    case INJECT_OP_STALL_BLOCK_RECHECK: {
-        enum inject_site site = op == INJECT_OP_STALL_IMTO_BOUNCE
-                                    ? STALL_IMTO_BOUNCE
-                                    : STALL_BLOCK_RECHECK;
+    case INJECT_OP_STALL_BLOCK_RECHECK:
+    case INJECT_OP_STALL_TIMEOUT_START: {
+        enum inject_site site =
+            op == INJECT_OP_STALL_IMTO_BOUNCE     ? STALL_IMTO_BOUNCE
+            : op == INJECT_OP_STALL_BLOCK_RECHECK ? STALL_BLOCK_RECHECK
+                                                  : STALL_TIMEOUT_START;
 
         if (!inject_stall_args_valid(arg0, (uint32_t) arg1)) {
             ret = EINVAL;

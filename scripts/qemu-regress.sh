@@ -3628,6 +3628,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  rejected stall arm send-pick[[:space:]]*$' \
             '^  PASS  rejected stall arm imto-bounce[[:space:]]*$' \
             '^  PASS  rejected stall arm block-recheck[[:space:]]*$' \
+            '^  PASS  rejected stall arm timeout-start[[:space:]]*$' \
             '^  PASS  reply_unblock_restart reply completes[[:space:]]*$' \
             '^  PASS  reply_unblock_restart restart taken[[:space:]]*$' \
             '^  PASS  reply_unblock_restart[[:space:]]*$' \
@@ -3653,7 +3654,8 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  reply_unblock_race reply held in the window[[:space:]]*$' \
             '^  PASS  reply_unblock_race[[:space:]]*$' \
             '^  PASS  IMTO bounce race fixture[[:space:]]*$' \
-            '^  PASS  IMTO bounce leaves later send alone[[:space:]]*$' || return 1
+            '^  PASS  IMTO bounce leaves later send alone[[:space:]]*$' \
+            '^  PASS  timeout_start_wake_race[[:space:]]*$' || return 1
     fi
 
     if [ "$MODE" = "spawn-storm" ]; then
@@ -3875,7 +3877,9 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         require_log_patterns "$log" "IRQ attempt outcomes" \
             '^irq-notify: seed=[0-9]+ ' \
             '^irq-notify: outcomes ok=100 early=0 timeout=0 attempts=100 suppress_one=0[[:space:]]*$' \
-            '^irq-notify: PASS attach-flags undefined bits rejected[[:space:]]*$' || return 1
+            '^irq-notify: PASS attach-flags undefined bits rejected[[:space:]]*$' \
+            '^irq-notify: exclusive race ok_excl=[1-9][0-9]* ok_shared=[1-9][0-9]* busy=[0-9]+ other=0 violations=0[[:space:]]*$' \
+            '^irq-notify: PASS exclusive attach enforced, sharing kept[[:space:]]*$' || return 1
     fi
 
     if [ "$MODE" = "tracelogger-irq" ]; then
