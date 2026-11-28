@@ -191,6 +191,7 @@ void ksys_start_roottask(void);
 
 void _smpstart(void);
 void cpu_idle(unsigned cpu);
+bool rdecl idle_settle_deferred(unsigned cpu);
 void __attribute__((noreturn)) idle_run_thread(thread_t *thp);
 thread_t *idle_pick_thread(unsigned cpu);
 #if CONFIG_PROCESSORS_MAX > 1
@@ -507,6 +508,7 @@ void inject_thread_create_published(const process_t *prp);
 void inject_timer_settime_window(const process_t *prp);
 void inject_notification_lend_window(void);
 void inject_stop_window(const thread_t *thp);
+void inject_send_handoff_window(const process_t *prp);
 void inject_unblock_reply_window(const thread_t *client);
 bool inject_reply_unblock_preempt(void);
 void inject_xfer_start(const thread_t *act);
@@ -555,6 +557,7 @@ void inject_note_sched_return(thread_t *act, bool switched);
 void inject_in_departure(int on);
 void inject_note_prio_work(void);
 void inject_note_prio_deferred_run(void);
+bool inject_idle_hold(unsigned cpu);
 int inject_should_fail_turnstile(process_t *prp); /* debug/inject.c */
 void inject_note_manip_failure(unsigned pages);
 bool inject_pte_map_stop(const void *adp, uintptr_t start, uintptr_t *endp);
@@ -704,6 +707,10 @@ static inline void inject_stop_window(const thread_t *thp)
 {
     (void) thp;
 }
+static inline void inject_send_handoff_window(const process_t *prp)
+{
+    (void) prp;
+}
 static inline void inject_unblock_reply_window(const thread_t *client)
 {
     (void) client;
@@ -755,6 +762,11 @@ static inline void inject_in_departure(int on)
 }
 static inline void inject_note_prio_work(void) {}
 static inline void inject_note_prio_deferred_run(void) {}
+static inline bool inject_idle_hold(unsigned cpu)
+{
+    (void) cpu;
+    return false;
+}
 static inline void inject_note_manip_failure(unsigned pages)
 {
     (void) pages;

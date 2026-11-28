@@ -534,9 +534,13 @@ static int sr_map_unmap(void)
     if (fd == -1)
         return -1;
     p = mmap(NULL, SR_PAGE, PROT_READ, MAP_SHARED, fd, 0);
+    int map_errno = errno;
+
     (void) close(fd);
-    if (p == MAP_FAILED)
+    if (p == MAP_FAILED) {
+        errno = map_errno;
         return -1;
+    }
     return munmap(p, SR_PAGE);
 }
 
@@ -588,13 +592,50 @@ int test_sticky_cleaner_window(void)
         test_fail("sticky cleaner window fixture", "the file server did not start");
         goto out;
     }
+    /* Zombies earlier tests left would be freed under the counts below, and
+     * the sticky zombie's would then read as missing.
+     */
+    if (!sr_wait_kstat("mmapfd.zombies", 0, 5000)) {
+        snprintf(detail, sizeof detail, "mmapfd.zombies %ld left by earlier tests",
+                 kstats_value("mmapfd.zombies"));
+        test_fail("sticky cleaner window fixture", detail);
+        goto out;
+    }
+    /* The cleaner counts a zombie off before it frees the object: wait until
+     * the object count has held still for a while, so the baseline does not
+     * still include one being freed.
+     */
+    int same = 0;
+
     objects0 = kstats_value("mmapfd.objects");
+    for (int i = 0; i < 250 && same < 5; i++) {
+        long now;
+
+        sleep_ms(20);
+        now = kstats_value("mmapfd.objects");
+        same = now >= 0 && now == objects0 ? same + 1 : 0;
+        objects0 = now;
+    }
+    if (same < 5) {
+        snprintf(detail, sizeof detail, "mmapfd.objects never held still (last %ld)",
+                 objects0);
+        objects0 = -1; /* no baseline: the cleanup below leaves it */
+        test_fail("sticky cleaner window fixture", detail);
+        goto out;
+    }
     handoffs0 = kstats_value("mmapfd.handoffs");
     stranded0 = kstats_value("mmapfd.stranded");
 
     /* A sticky zombie: the deadline every later pass arms the timer for. */
-    if (sr_map_unmap() != 0 || !sr_wait_objects(objects0 + 1, 2000)) {
-        test_fail("sticky cleaner window fixture", "the sticky mapping failed");
+    int map_rc = sr_map_unmap(), map_errno = map_rc ? errno : 0;
+
+    if (map_rc != 0 || !sr_wait_objects(objects0 + 1, 2000)) {
+        snprintf(detail, sizeof detail,
+                 "the sticky mapping failed: map rc %d errno %d, mmapfd.objects %ld "
+                 "(want %ld), zombies %ld",
+                 map_rc, map_errno, kstats_value("mmapfd.objects"),
+                 objects0 + 1, kstats_value("mmapfd.zombies"));
+        test_fail("sticky cleaner window fixture", detail);
         goto out;
     }
     atomic_store(&ctl->plain, 1);

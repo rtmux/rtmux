@@ -8,12 +8,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdatomic.h>
 #include "externs.h"
 #include <sys/procmsg.h>
 #include <private/root-proc-info.h>
 #include "private.h"
 #include "root-process.h"
 #include "as.h"
+#include "root-mutex.h"
 
 /* proc_exit_begin_locked — start the exit of process pid, once.
  *
@@ -46,13 +48,40 @@ int proc_exit_begin_locked(pid_t pid, int status, int by_signal)
 
     if (tmp->exit_begun)
         return 0;
-    tmp->exit_begun = 1;
+    /* Also read without the lock, as a hint (pq_zero). */
+    __atomic_store_n(&tmp->exit_begun, 1, __ATOMIC_RELAXED);
     tmp->siginfo.si_signo = SIGCHLD;
     tmp->siginfo.si_code = by_signal ? CLD_KILLED : CLD_EXITED;
     tmp->siginfo.si_status = status;
     tmp->siginfo.si_pid = pid;
     (void) ProcessExitMark(pid, status);
     return 1;
+}
+
+/* The slowest proc_exit_finish so far, and how many took over 100 ms, for
+ * /sys/kstats (exit.reap_max_ns, exit.reap_over_100ms).
+ */
+static _Atomic uint64_t exit_reap_max_ns;
+static _Atomic uint64_t exit_reap_over_100ms;
+
+/* A pass count at which a slow exit is first reported. */
+#define EXIT_PASSES_REPORTED 100
+
+void proc_exit_reap_stats(uint64_t *max_ns, uint64_t *over_100ms)
+{
+    *max_ns = atomic_load(&exit_reap_max_ns);
+    *over_100ms = atomic_load(&exit_reap_over_100ms);
+}
+
+static void exit_reap_account(uint64_t ns)
+{
+    uint64_t max = atomic_load(&exit_reap_max_ns);
+
+    while (ns > max &&
+           !atomic_compare_exchange_weak(&exit_reap_max_ns, &max, ns))
+        ;
+    if (ns > 100000000u)
+        atomic_fetch_add(&exit_reap_over_100ms, 1);
 }
 
 /* proc_exit_finish — destroy the threads of a process whose exit
@@ -62,30 +91,34 @@ int proc_exit_begin_locked(pid_t pid, int status, int by_signal)
  * the call, and drops it before the 1 ms pause that a pass asking to be made
  * again is followed by. The passes end when every thread is gone or the process
  * is: nothing outside the process holds a thread up for longer than one message
- * transfer. Parameters:
+ * transfer. An exit still at it after EXIT_PASSES_REPORTED passes is reported,
+ * and again every 1000; the time each call takes goes to /sys/kstats.
+ * Parameters:
  *   pid : the process
  */
 void proc_exit_finish(pid_t pid)
 {
     static const struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
+    uint64_t t0 = root_now_ns();
 
     for (unsigned tries = 1;; tries++) {
         process_t *prp = root_proc_lock(pid);
         int rc;
 
         if (!prp)
-            return;
+            break;
         rc = process_threads_destroy(prp);
         root_proc_unlock(pid);
         if (rc != EAGAIN)
-            return;
-        if (tries % 1000 == 0)
+            break;
+        if (tries == EXIT_PASSES_REPORTED || tries % 1000 == 0)
             root_warn(
                 "exit: pid %d: threads still being destroyed after %u "
                 "passes\n",
                 (int) pid, tries);
         (void) nanosleep(&ts, NULL);
     }
+    exit_reap_account(root_now_ns() - t0);
 }
 
 /* proc_exit — handle a _PROC_EXIT message from a dying process.
@@ -228,6 +261,12 @@ int proc_terminate(message_context_t *ctp,
     }
 
     root_trace("proc_terminate: pid=%d abnormal cleanup\n", pid);
+
+    /* An exit the kernel began (a fault, DESTROYALL) is marked here too, before
+     * the unmap below waits for the address-space lock: a MAP still zeroing
+     * pages for the process then stops (pq_zero) instead of holding it.
+     */
+    __atomic_store_n(&root_proc(pid)->exit_begun, 1, __ATOMIC_RELAXED);
 
     /* Stamp prp's kernel-side flags + siginfo (which now lives in
      * root_process_t). Use ProcessExitMark for the kernel half and write

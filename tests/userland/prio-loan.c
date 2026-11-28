@@ -795,38 +795,62 @@ static void *c8_server_a(void *raw)
     return NULL;
 }
 
-static void run_loan_ends_for_blocked_server(bool need_inject)
+/* With hold_boot, the case's threads keep off the boot hart, where every timer
+ * expires, and an idle hold keeps that hart in its idle loop, dispatching
+ * nothing, once the timeout has queued the settle there: only the idle loop's
+ * own settle can then end the loan in time. Returns false when such a round
+ * proved nothing (the timeout came while the boot hart ran a thread, so no
+ * hold began) and checked nothing.
+ */
+static bool run_loan_ends_for_blocked_server(bool need_inject, bool hold_boot)
 {
     static struct c8 k;
     struct client c = {.prio = 40, .reply_timeout_ms = 300};
     pthread_t ta, tb, tc;
     int coid_a = -1, coid_b = -1, during = -1, during_b = -1;
     bool inject = inject_run("prio-settle-reset", NULL, NULL) == 0;
+    bool proved = !hold_boot, in_hold = true;
+    const char *name =
+        hold_boot ? "prio loan: a timed-out client's loan ends while the "
+                    "timer's hart stays idle"
+                  : "prio loan: a timed-out client's loan ends along a "
+                    "blocked chain";
     char detail[256];
 
     if (need_inject && !inject) {
         test_skip("prio loan: settle context", "fault injection unavailable");
-        return;
+        return proved;
     }
     memset(&k, 0, sizeof k);
     if (chan_open(&k.a.chid, &coid_a) != 0 ||
         chan_open(&k.b.chid, &coid_b) != 0) {
         test_fail("prio loan: chained timeout setup", strerror(errno));
-        return;
+        return proved;
+    }
+    if (hold_boot)
+        c.reply_timeout_ms = 1000; /* room for the arm below */
+    if (hold_boot && test_pin_mask(~1U) != 0) {
+        test_fail(name, "cannot keep off the boot hart");
+        goto out;
     }
     k.a.base = C8_BASE_A;
     k.b.base = C8_BASE_B;
     k.coid_b = coid_b;
     c.coid = coid_a;
     if (!spawn(&tb, server_main, &k.b, "prio loan: chained timeout server B"))
-        return;
+        goto out;
     (void) wait_flag(&k.b.ready);
     if (!spawn(&ta, c8_server_a, &k, "prio loan: chained timeout server A"))
-        return;
+        goto out;
     (void) wait_flag(&k.a.ready);
     if (!spawn(&tc, client_main, &c, "prio loan: chained timeout client"))
-        return;
+        goto out;
     (void) wait_flag(&k.b.received);
+    /* Armed once the chain has formed, so that only the client's timeout, not
+     * a departure during the setup, can begin the hold.
+     */
+    if (hold_boot && inject_run("prio-settle-hold", "300", NULL) != 0)
+        test_fail(name, "the idle hold did not arm");
     (void) wait_flag(&c.done);
     during = wait_prio_n(ta, C8_BASE_A, 5);
     during_b = wait_prio_n(tb, C8_BASE_A, 5);
@@ -834,17 +858,24 @@ static void run_loan_ends_for_blocked_server(bool need_inject)
     (void) pthread_join(tb, NULL);
     (void) pthread_join(ta, NULL);
     (void) pthread_join(tc, NULL);
+    /* In a hold the settle must have run there, in the idle loop, before the
+     * hold ended: once the hold is over a later dispatch would settle it anyway.
+     */
+    if (hold_boot) {
+        proved = inject_run("prio-settle-held", "1", NULL) == 0;
+        in_hold = inject_run("prio-settle-hold-settles", "1", NULL) == 0;
+    }
     snprintf(detail, sizeof detail,
              "server B at %d while the client waited (want 40); server A %d "
              "within 5 ms of the timeout (want %d); server B then %d (want %d); "
-             "client rc %d errno %d",
+             "client rc %d errno %d%s",
              k.b.prio_recv, during, C8_BASE_A, during_b, C8_BASE_A, c.rc,
-             c.err);
-    check(k.b.prio_recv == 40 && c.rc == -1 && c.err == ETIMEDOUT &&
-              during == C8_BASE_A && during_b == C8_BASE_A,
-          "prio loan: a timed-out client's loan ends along a blocked chain",
-          detail);
-    if (inject) {
+             c.err, in_hold ? "" : "; no settle ran during the idle hold");
+    if (proved)
+        check(k.b.prio_recv == 40 && c.rc == -1 && c.err == ETIMEDOUT &&
+                  during == C8_BASE_A && during_b == C8_BASE_A && in_hold,
+              name, detail);
+    if (inject && !hold_boot) {
         check(inject_run("prio-settle-thread", "1", NULL) == 0,
               "prio loan: the settle after a timeout ran in thread context",
               "no deferred settle ran");
@@ -852,13 +883,19 @@ static void run_loan_ends_for_blocked_server(bool need_inject)
               "prio loan: no priority work ran in the departure itself",
               "a priority recomputation ran inside force_ready");
     }
+out:
+    if (hold_boot) {
+        (void) test_pin_mask(~0U);
+        (void) inject_run("prio-settle-reset", NULL, NULL); /* disarms it */
+    }
     chan_close(k.a.chid, coid_a);
     chan_close(k.b.chid, coid_b);
+    return proved;
 }
 
 static void test_loan_ends_for_blocked_server(void)
 {
-    run_loan_ends_for_blocked_server(false);
+    (void) run_loan_ends_for_blocked_server(false, false);
 }
 
 /* Case 10: a send queued behind the request a server is serving lends its
@@ -955,12 +992,23 @@ int loan_settle_context(void)
         return 0;
     }
     for (int i = 0; i < 8; i++) {
-        run_loan_ends_for_blocked_server(true);
+        (void) run_loan_ends_for_blocked_server(true, false);
         idle_rounds += inject_run("prio-settle-idle", "1", NULL) == 0;
     }
     check(idle_rounds != 0,
           "prio loan: idle hart drained a deferred settle with interrupts off",
           "no timeout exercised the idle-hart drain");
+    /* The boot hart kept idle after the timeout queued the settle there: a
+     * timeout taken while it ran some other thread starts no hold; try again.
+     */
+    if (sysconf(_SC_NPROCESSORS_ONLN) >= 2) {
+        int held = 0;
+
+        for (int i = 0; i < 10 && held < 3; i++)
+            held += run_loan_ends_for_blocked_server(true, true);
+        check(held > 0, "prio loan: an idle hold of the boot hart began",
+              "every timeout found the boot hart running a thread");
+    }
     for (int i = 0; i < 5; i++) {
         uint64_t first = loan_fence_batch(i & 1);
         uint64_t second = loan_fence_batch(!(i & 1));

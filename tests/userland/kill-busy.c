@@ -32,6 +32,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <devctl.h>
+#include <devctl/proc.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -48,6 +50,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/memmsg.h>
+#include <sys/procfs.h>
 #include <sys/rtmux-core.h>
 
 #include "test.h"
@@ -560,21 +563,57 @@ int kill_map_child(void)
         (void) sleep(1000);
 }
 
+/* The state of pid's first thread (STATE_*), -1 once it is gone, or -1 minus
+ * the errno of a lookup that could not tell: tells a victim whose thread is
+ * still blocked from one only waiting to be reaped.
+ */
+static int kb_first_thread_state(pid_t pid)
+{
+    char path[32];
+    procfs_status st = {.tid = 1};
+    int fd, rc, state;
+
+    snprintf(path, sizeof path, "/proc/%d", (int) pid);
+    if ((fd = open(path, O_RDONLY)) < 0)
+        return errno == ENOENT || errno == ESRCH ? -1 : -1 - errno;
+    rc = devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL);
+    state = rc == ESRCH ? -1 : rc != EOK ? -1 - rc : st.tid == 1 ? st.state : -1;
+    (void) close(fd);
+    return state;
+}
+
+/* Whether /proc/<pid> is gone: its lookup fails with ENOENT or ESRCH. */
+static bool kb_process_gone(pid_t pid)
+{
+    char path[32];
+    int fd;
+
+    snprintf(path, sizeof path, "/proc/%d", (int) pid);
+    if ((fd = open(path, O_RDONLY)) >= 0) {
+        (void) close(fd);
+        return false;
+    }
+    return errno == ENOENT || errno == ESRCH;
+}
+
 /* A SIGKILL that lands while roottask zeroes the pages of a large MAP for the
- * victim must still reap the victim within the usual limit. The MAP holds the
- * victim's address space lock, which the exit's unmap needs; zeroing on to
- * the end of the run kept the exit waiting for as long as the MAP took.
- * The debug fault-injection call makes each page of that MAP take 2 ms longer,
- * so the MAP lasts about 4 s and the kill lands in the middle of it.
+ * victim must still reap the victim, and see it gone, within the usual limit.
+ * The MAP holds the victim's address space lock, which the exit's unmap needs;
+ * zeroing on to the end of the run kept the exit waiting for as long as the
+ * MAP took, holding the victim's process lock meanwhile. The debug
+ * fault-injection call makes each page of that MAP take 2 ms longer, so the
+ * MAP lasts about 4 s and the kill lands in the middle of it.
  */
 static void test_kill_during_map(void)
 {
     const char *name = "kill_during_map";
     char *argv[] = {"syscall_testing", "--big-map-child", NULL};
     posix_spawn_file_actions_t fa;
-    int to_child[2], from_child[2], status = 0, reaped;
-    char pidarg[16], ready = 0, detail[128];
-    uint64_t t0, waited;
+    int to_child[2], from_child[2], status = 0, reaped, late_state = 0;
+    bool late = false;
+    char pidarg[16], ready = 0, detail[160];
+    uint64_t t0, waited, gone_ns = 0;
+    bool gone = false;
     pid_t pid;
 
     if (inject_run("alloc-status", NULL, NULL) != 0) {
@@ -608,18 +647,56 @@ static void test_kill_during_map(void)
     reaped = kb_reap(pid, &status, KILL_BUSY_LIMIT_NS);
     waited = test_mono_ns() - t0;
     if (!reaped) {
+        late_state = kb_first_thread_state(pid);
+        late = true;
         (void) inject_run("site-release", "kpage-zero", NULL);
         reaped = kb_reap(pid, &status, KILL_BUSY_OUTLIVE_NS);
         waited = test_mono_ns() - t0;
+    } else {
+        /* The reap comes before the exit has freed the address space; the
+         * victim is gone, and a request about it answered, only once that is
+         * done, which must not wait for the MAP to zero the rest of its pages.
+         * Looked at before anything is printed, within the same limit.
+         */
+        while (!(gone = kb_process_gone(pid)) &&
+               test_mono_ns() - t0 <= KILL_BUSY_LIMIT_NS)
+            sleep_ms(2);
+        gone_ns = test_mono_ns() - t0;
     }
     (void) snprintf(detail, sizeof detail,
                     "reaped=%d after %llu ms (limit %llu), status 0x%x", reaped,
                     (unsigned long long) (waited / 1000000),
                     (unsigned long long) (KILL_BUSY_LIMIT_NS / 1000000), status);
+    if (late) {
+        size_t len = strlen(detail);
+
+        if (late_state >= 0)
+            (void) snprintf(detail + len, sizeof detail - len,
+                            "; at the limit its first thread was in state %d",
+                            late_state);
+        else if (late_state == -1)
+            (void) snprintf(detail + len, sizeof detail - len,
+                            "; at the limit its first thread was gone");
+        else
+            (void) snprintf(detail + len, sizeof detail - len,
+                            "; its thread state was unavailable (errno %d)",
+                            -1 - late_state);
+    }
     printf("  INFO  %s: %s\n", name, detail);
     check(reaped && waited <= KILL_BUSY_LIMIT_NS && WIFSIGNALED(status) &&
               WTERMSIG(status) == SIGKILL,
           name, detail);
+    if (reaped && !late) {
+        char gone_detail[96];
+
+        (void) snprintf(gone_detail, sizeof gone_detail,
+                        "gone=%d after %llu ms (limit %llu)", gone,
+                        (unsigned long long) (gone_ns / 1000000),
+                        (unsigned long long) (KILL_BUSY_LIMIT_NS / 1000000));
+        printf("  INFO  %s cleanup: %s\n", name, gone_detail);
+        check(gone && gone_ns <= KILL_BUSY_LIMIT_NS, "kill_during_map_cleanup",
+              gone_detail);
+    }
 out:
     (void) inject_run("site-release", "kpage-zero", NULL);
     (void) close(to_child[1]);

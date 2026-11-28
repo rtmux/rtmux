@@ -302,24 +302,32 @@ departing client cannot replace the fence: a notification lend or a REPLY
 propagation bumps the generation too, so a loan install failing on it could not
 tell a departed client from a busy server.
 
-The debug-inject loan-context test times out clients on a two-server reply
-chain eight times. It counts settles on idle harts and checks that interrupts
-are disabled there. Both four-hart parallel TCG and instruction-clock TCG
-passed with lock debugging enabled. Across five alternating paired loops of
-one million iterations, the full RISC-V departure fence added 1.93 to
-2.07 ns per iteration in the instruction-clock model (shift 1). This measures
-the additional instruction in that model. Parallel TCG showed host scheduling
-noise, including a negative paired delta. Hardware latency requires a board
-measurement.
+The debug-inject loan-context test times out clients on a two-server reply chain
+eight times. It counts settles on idle harts and checks that interrupts are
+disabled there. With two or more harts it then repeats the timeout with the
+case's threads kept off the boot hart and an idle hold (`prio-settle-hold`) that
+keeps the boot hart dispatching nothing once the timeout queues the settle
+there, so only the idle loop's own settle can end the loan; it checks that at
+least one hold began and that the settle ran during it. Both four-hart parallel
+TCG and instruction-clock TCG passed with lock debugging enabled. Across five
+alternating paired loops of one million iterations, the full RISC-V departure
+fence added 1.93 to 2.07 ns per iteration in the instruction-clock model (shift
+1). This measures the additional instruction in that model. Parallel TCG showed
+host scheduling noise, including a negative paired delta. Hardware latency
+requires a board measurement.
 
-The priority settle and the chain walk do not run here.  `force_ready` only
-queues the server on its hart's list (`thread_prio_defer_settle`, under the leaf
-lock `LOCK_CLASS_PRIO_DEFER`); `kernel_exit` settles that list before the hart
-resumes or idles, in thread context, and follows the chain a blocked server waits
-in.  The loan-end store precedes the list lock's release and the settle pops
-under the same lock, so it reads the store; a departure that finds the server
-already queued adds nothing because the settle has not popped it.
-`thread_destroy` takes a queued server off the list after the RCU drain and
+The priority settle and the chain walk do not run here. When the departure
+ended a loan, `force_ready` only queues the server on its hart's list, unless a
+hart's list already holds it (`thread_prio_defer_settle`, under the leaf lock
+`LOCK_CLASS_PRIO_DEFER`); `kernel_exit` on the hart holding it settles that
+list before the hart resumes or idles, in thread context, and follows the chain a blocked server
+waits in. An interrupt taken in the idle loop's wake window returns to the idle
+loop without passing `kernel_exit`, so on SMP the idle loop settles the list
+too, with interrupts off, before its final re-pick and `wfi`
+(`idle_settle_deferred`). The loan-end store precedes the list lock's release
+and the settle pops under the same lock, so it reads the store; a departure that
+finds the server already queued adds nothing because the settle has not popped
+it. `thread_destroy` takes a queued server off the list after the RCU drain and
 before the pin wait, so no entry outlives its thread and a settle in progress
 holds a pin the destroy waits out.
 

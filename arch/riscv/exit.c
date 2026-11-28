@@ -224,6 +224,30 @@ static inline bool kexit_settle_deferred(unsigned cpu)
     return true;
 }
 
+/* The same settle on a hart with no thread to run: kernel_exit about to idle,
+ * or cpu_idle about to sleep after an interrupt taken in its wake window queued
+ * a departure. Interrupts stay off, and the caller holds in_kcall. The settle
+ * wakes and requeues through plain kspinlock pairs, whose outermost unlock
+ * would turn SIE back on; hold the nesting depth across it, as the trap
+ * dispatch does, so those unlocks are inner ones and SIE is still off after.
+ * Returns whether it ran.
+ */
+bool rdecl idle_settle_deferred(unsigned cpu)
+{
+    if (!__atomic_load_n(&prio_defer_pending[cpu], __ATOMIC_RELAXED))
+        return false;
+    pcpu_array[cpu].pc_kspin_depth++;
+#if defined(CONFIG_INSTRUMENTATION)
+    irqoff_open(LOCK_CLASS_PRIO_DEFER);
+#endif
+    thread_prio_run_deferred();
+#if defined(CONFIG_INSTRUMENTATION)
+    irqoff_close();
+#endif
+    pcpu_array[cpu].pc_kspin_depth--;
+    return true;
+}
+
 void __attribute__((noreturn)) kernel_exit(void)
 {
     thread_t *thp;
@@ -274,24 +298,10 @@ void __attribute__((noreturn)) kernel_exit(void)
         if (!thp) {
             /* A hart about to idle settles its stale servers first. Interrupts
              * stay off: with no active thread a nested trap has no thread to
-             * run on, and an idle hart has no thread to delay. The settle wakes
-             * and requeues through plain kspinlock pairs, whose outermost
-             * unlock would turn SIE back on; hold the nesting depth across it,
-             * as the trap dispatch does, so those unlocks are inner ones and
-             * cpu_idle is entered with SIE still off.
+             * run on, and an idle hart has no thread to delay.
              */
-            if (__atomic_load_n(&prio_defer_pending[cpu], __ATOMIC_RELAXED)) {
-                pcpu_array[cpu].pc_kspin_depth++;
-#if defined(CONFIG_INSTRUMENTATION)
-                irqoff_open(LOCK_CLASS_PRIO_DEFER);
-#endif
-                thread_prio_run_deferred();
-#if defined(CONFIG_INSTRUMENTATION)
-                irqoff_close();
-#endif
-                pcpu_array[cpu].pc_kspin_depth--;
+            if (idle_settle_deferred(cpu))
                 continue;
-            }
 
             /* No runnable thread (block() cleared actives[cpu]). Re-enter
              * cpu_idle, which will pick a thread from the dispatch queue. Reset

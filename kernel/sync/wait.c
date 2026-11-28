@@ -519,14 +519,44 @@ void rdecl channel_lend_pending(channel_t *chp, unsigned pending, bool walk)
     if (!prp)
         return;
     for (unsigned i = 0; i < prp->threads.nentries; ++i) {
-        if (VECP(thp, &prp->threads, i) && thp->last_chid == chp->chid &&
-            __atomic_load_n(&thp->pend_loan, __ATOMIC_RELAXED) < pending) {
-            thread_raise_pend_loan(thp, pending);
-            if (walk)
-                thread_prio_update(thp);
-            else
-                (void) prio_apply(thp, thp->dpp, 1, NULL);
+        unsigned queued;
+        bool raised = false;
+
+        if (!VECP(thp, &prp->threads, i) || thp->last_chid != chp->chid ||
+            __atomic_load_n(&thp->pend_loan, __ATOMIC_RELAXED) >= pending)
+            continue;
+
+        /* The send may have been received since it was queued, and the receive
+         * reset the loan under chp->lock. Raise under that lock too, and only
+         * as far as the queue still asks, so a loan for what is gone is never
+         * lent. One thread at a time keeps the interrupts-off span short.
+         */
+        kspinlock_lock(&chp->lock);
+        queued = channel_pending_loan_locked(chp);
+        if (queued > pending)
+            queued = pending;
+        if (thp->last_chid == chp->chid &&
+            __atomic_load_n(&thp->pend_loan, __ATOMIC_RELAXED) < queued) {
+            thread_raise_pend_loan(thp, queued);
+            raised = true;
         }
+        kspinlock_unlock(&chp->lock);
+        if (!raised)
+            continue;
+
+        /* A receive on another channel can have begun after the check above and
+         * reset the loan under that channel's lock before the raise: read the
+         * loan again from the channel the thread now serves. The fence orders
+         * the raise before the read, as the receive stores last_chid before it
+         * takes its channel's lock.
+         */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&thp->last_chid, __ATOMIC_RELAXED) != chp->chid)
+            thread_pend_loan_resettle(thp);
+        if (walk)
+            thread_prio_update(thp);
+        else
+            (void) prio_apply(thp, thp->dpp, 1, NULL);
     }
 }
 

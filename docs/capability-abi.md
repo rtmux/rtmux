@@ -58,9 +58,23 @@ process's connection may keep at most 256 entries queued on one channel at a
 time; a send that would queue another fails with `EAGAIN`, while one that is
 dropped by IF_UNIQUE, replaces a queued value, or folds into the identical
 notification at the tail of its priority still succeeds. A place comes back
-when a receive takes the last count of a queued notification. The owner's own
-sends, sigevent notifications and kernel notifications are not counted (see
-`docs/rt-budgets.md`, "Notification REPLACE and IF_UNIQUE walk").
+when a receive takes the last count of a queued notification. The cap is one
+per channel, shared by every other process: a client that fills it makes the
+sends of all other clients on that channel fail with `EAGAIN` until the owner
+receives. A per-sender cap would not bound the walk, which is what the cap is
+for. The owner's own sends, sigevent notifications (`msg_deliver_event`
+included) and kernel notifications are not counted: refusing a sigevent would
+drop an event the server or a timer owes its client (see `docs/rt-budgets.md`,
+"Notification REPLACE and IF_UNIQUE walk").
+A send over another process's connection must carry a code from
+`_NOTIFICATION_CODE_MINAVAIL` (0) to `_NOTIFICATION_CODE_MAXAVAIL` (127) and
+fails with `EINVAL` otherwise, whether it would be queued, handed to a waiting
+receiver or forwarded over remote IPC. A notification keeps its code in 8
+signed bits, and the negative codes are the kernel's (unblock, disconnect,
+death and signal notices) or the receiving process's own (roottask's process
+events), so a larger code would wrap into them. A process may still send a
+negative code to its own channel, as libc's dispatch unblock does. Sigevent
+codes are not checked this way.
 Thread creation accepts the defined detach, scheduling, scope and initial
 cancellation attribute bits, and rejects other attribute flag bits before
 creating a thread. Process contention scope remains unsupported.

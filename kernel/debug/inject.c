@@ -140,9 +140,58 @@ void inject_note_prio_work(void)
                                   memory_order_relaxed);
 }
 
+/* The idle hold (PRIO_SETTLE_STATS 4), one word so that a reset and the boot
+ * hart's start of a hold cannot interleave: 0 none; IDLE_HOLD_ARMED plus its
+ * length in ms while armed; its end in timer cycles once the boot hart began
+ * it. Only the boot hart begins and ends one, each by a compare-exchange, and a
+ * reset stores 0. idle_hold_settles counts the deferred settles the boot hart
+ * ran while a hold was in progress: it dispatches no thread then, so only its
+ * idle loop can have run them. No tighter window: a loaded host can delay the
+ * idle pass without the settle being late.
+ */
+#define IDLE_HOLD_ARMED (1ULL << 63)
+static _Atomic uint64_t idle_hold;
+static atomic_int idle_holds, idle_hold_settles;
+
+/* Whether the idle loop on cpu dispatches nothing this pass. */
+bool inject_idle_hold(unsigned cpu)
+{
+    uint64_t v, now, end;
+
+    if (cpu != boot_cpunum)
+        return false;
+    v = atomic_load_explicit(&idle_hold, memory_order_relaxed);
+    if (!v)
+        return false;
+    if (!(v & IDLE_HOLD_ARMED)) {
+        if (r_time() < v)
+            return true;
+        (void) atomic_compare_exchange_strong_explicit(
+            &idle_hold, &v, 0, memory_order_relaxed, memory_order_relaxed);
+        return false;
+    }
+    if (!__atomic_load_n(&prio_defer_pending[cpu], __ATOMIC_RELAXED))
+        return false;
+    now = r_time();
+    end = now + (v & ~IDLE_HOLD_ARMED) * (qtimeptr->cycles_per_sec / 1000);
+    if (!atomic_compare_exchange_strong_explicit(
+            &idle_hold, &v, end, memory_order_relaxed, memory_order_relaxed))
+        return false;
+    atomic_fetch_add_explicit(&idle_holds, 1, memory_order_relaxed);
+    return true;
+}
+
 void inject_note_prio_deferred_run(void)
 {
-    if (!get_active_thread(get_cpunum())) {
+    unsigned cpu = get_cpunum();
+    thread_t *act = get_active_thread(cpu);
+    uint64_t hold = atomic_load_explicit(&idle_hold, memory_order_relaxed);
+
+    if (cpu == boot_cpunum && hold && !(hold & IDLE_HOLD_ARMED) &&
+        r_time() < hold)
+        atomic_fetch_add_explicit(&idle_hold_settles, 1, memory_order_relaxed);
+
+    if (!act || act == pcpu_array[cpu].pc_idle_thp) {
         if (intr_get())
             crash("idle priority settle with interrupts enabled");
         atomic_fetch_add_explicit(&prio_idle_runs, 1, memory_order_relaxed);
@@ -212,6 +261,7 @@ static struct {
     [STALL_TIMER_SETTIME] = {.pid = -1},
     [STALL_NOTIFICATION_LEND] = {.pid = -1},
     [STALL_STOP] = {.pid = -1},
+    [STALL_SEND_HANDOFF] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -876,6 +926,14 @@ void inject_notification_lend_window(void)
         inject_stall_once(STALL_NOTIFICATION_LEND, act->process, NULL);
 }
 
+/* Called by a message send that has handed its message to a waiting receiver of
+ * prp and dropped the channel lock, before the receiver runs.
+ */
+void inject_send_handoff_window(const process_t *prp)
+{
+    inject_stall_once(STALL_SEND_HANDOFF, prp, NULL);
+}
+
 /* Called by a thread taking a pending stop, before it publishes the stop. */
 void inject_stop_window(const thread_t *thp)
 {
@@ -1366,6 +1424,9 @@ void kext_debug_inject(void *data)
     case INJECT_OP_STALL_STOP:
         ret = inject_stall_arm(STALL_STOP, arg0, arg1);
         break;
+    case INJECT_OP_STALL_SEND_HANDOFF:
+        ret = inject_stall_arm(STALL_SEND_HANDOFF, arg0, arg1);
+        break;
     case INJECT_OP_STALL_IRQ_DISPATCH:
         /* The release target first, so a dispatch the arm lets hold already has
          * it.
@@ -1645,6 +1706,19 @@ void kext_debug_inject(void *data)
             atomic_store_explicit(&prio_thread_runs, 0, memory_order_relaxed);
             atomic_store_explicit(&prio_departure_work, 0,
                                   memory_order_relaxed);
+            atomic_store_explicit(&idle_hold, 0, memory_order_relaxed);
+            atomic_store_explicit(&idle_holds, 0, memory_order_relaxed);
+            atomic_store_explicit(&idle_hold_settles, 0, memory_order_relaxed);
+        } else if (arg0 == 4) {
+            if (arg1 == 0 || arg1 > INJECT_SPIN_MAX_MS)
+                ret = EINVAL;
+            else
+                atomic_store_explicit(&idle_hold, IDLE_HOLD_ARMED | arg1,
+                                      memory_order_relaxed);
+        } else if (arg0 == 5 || arg0 == 6) {
+            ret = atomic_load_explicit(
+                arg0 == 5 ? &idle_holds : &idle_hold_settles,
+                memory_order_relaxed);
         } else if (arg0 == 3) {
             ret = (int) atomic_load_explicit(&prio_idle_runs,
                                              memory_order_relaxed);

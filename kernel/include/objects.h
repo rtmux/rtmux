@@ -409,8 +409,10 @@ typedef struct channel_entry {
 
     /* Notifications queued on send_queue by other processes' sends, under lock.
      * A send that would queue a new one past CHANNEL_FOREIGN_NOTIFICATIONS_MAX
-     * fails with EAGAIN, which bounds the same-priority walk a REPLACE or
-     * IF_UNIQUE send makes under lock.
+     * fails with EAGAIN. That bounds only the foreign entries in the
+     * same-priority walk a REPLACE or IF_UNIQUE send makes under lock; sends by
+     * the channel's own process, sigevent notifications, kernel notifications
+     * and send-blocked threads are not counted here (docs/rt-budgets.md).
      */
     uint16_t foreign_notifications;
 } channel_t;

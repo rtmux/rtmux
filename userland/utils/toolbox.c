@@ -177,7 +177,7 @@ static const struct toolbox_applet applets[] = {
      "pin PID TID saturate|restore|idle | "
      "stall-thread-create PID MS | stall-irq-dispatch PID MS | "
      "stall-timer-settime PID MS | stall-notification-lend PID MS | "
-     "stall-stop PID MS | "
+     "stall-stop PID MS | stall-send-handoff PID MS | "
      "xfer-trace PID | xfer-stats N | "
      "stall-claim-held PID MS | stall-force-claimed PID MS | "
      "stall-cap-peek PID TID | stall-send-pick PID TID | grant-ipc-cap PID | "
@@ -187,7 +187,8 @@ static const struct toolbox_applet applets[] = {
      "fail-pte-map PID PAGES | manip-partial MIN | "
      "prio-settle-thread MIN | prio-settle-idle MIN | prio-settle-departure "
      "MAX | "
-     "prio-settle-reset"},
+     "prio-settle-reset | prio-settle-hold MS | prio-settle-held MIN | "
+     "prio-settle-hold-settles MIN"},
     {"kill", applet_kill, "kill [-SIG] PID ..."},
     {"login", applet_login, "login [USER]"},
     {"less", applet_less, "less [FILE ...]"},
@@ -3137,6 +3138,23 @@ static int applet_crash(int argc, char **argv)
 #include "../../kernel/include/private/inject.h"
 #include "../../kernel/include/private/kstats.h"
 
+/* The PRIO_SETTLE_STATS counter a "NAME MIN" command reads, or -1: deferred
+ * settles in thread context, those on idle harts, idle holds begun, and settles
+ * run while a hold was in progress.
+ */
+static int prio_settle_min_what(const char *name)
+{
+    static const char *const names[] = {[0] = "prio-settle-thread",
+                                        [3] = "prio-settle-idle",
+                                        [5] = "prio-settle-held",
+                                        [6] = "prio-settle-hold-settles"};
+
+    for (int i = 0; i < (int) (sizeof names / sizeof names[0]); i++)
+        if (names[i] && !strcmp(name, names[i]))
+            return i;
+    return -1;
+}
+
 static int inject_call(unsigned op, uint64_t a0, uint64_t a1)
 {
     struct kcall_args_debug_inject args = {.op = op, .arg0 = a0, .arg1 = a1};
@@ -3851,6 +3869,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_TIMER_SETTIME] = "timer-settime",
             [STALL_NOTIFICATION_LEND] = "notification-lend",
             [STALL_STOP] = "stop",
+            [STALL_SEND_HANDOFF] = "send-handoff",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
@@ -4140,6 +4159,9 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "stall-notification-lend")) {
         rc = inject_call(INJECT_OP_STALL_NOTIFICATION_LEND,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-send-handoff")) {
+        rc = inject_call(INJECT_OP_STALL_SEND_HANDOFF,
+                         strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "stall-stop")) {
         rc = inject_call(INJECT_OP_STALL_STOP, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));
@@ -4164,13 +4186,12 @@ static int applet_inject(int argc, char **argv)
                              ? INJECT_OP_STALL_CANCEL
                              : INJECT_OP_STALL_FORCE_READY,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
-    } else if (argc == 3 && (!strcmp(argv[1], "prio-settle-thread") ||
-                             !strcmp(argv[1], "prio-settle-idle"))) {
-        /* Exit 0 when at least MIN deferred priority settles ran in thread
-         * context since the last reset.
+    } else if (argc == 3 && prio_settle_min_what(argv[1]) >= 0) {
+        /* Exit 0 when at least MIN of the counted events happened since the
+         * last reset (prio_settle_min_what).
          */
         rc = inject_call(INJECT_OP_PRIO_SETTLE_STATS,
-                         !strcmp(argv[1], "prio-settle-idle") ? 3 : 0, 0);
+                         (uint64_t) prio_settle_min_what(argv[1]), 0);
         if (rc >= 0)
             printf("%s=%d\n", argv[1], rc);
         return rc >= 0 && (unsigned long) rc >= strtoul(argv[2], NULL, 0) ? 0
@@ -4186,6 +4207,12 @@ static int applet_inject(int argc, char **argv)
                                                                           : 3;
     } else if (argc == 2 && !strcmp(argv[1], "prio-settle-reset")) {
         rc = inject_call(INJECT_OP_PRIO_SETTLE_STATS, 2, 0);
+    } else if (argc == 3 && !strcmp(argv[1], "prio-settle-hold")) {
+        /* The boot hart's idle loop, finding a deferred settle queued, next
+         * dispatches nothing for MS.
+         */
+        rc = inject_call(INJECT_OP_PRIO_SETTLE_STATS, 4,
+                         strtoul(argv[2], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "pte-superpage")) {
         rc = inject_call(INJECT_OP_PTE_SUPERPAGE, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));
@@ -4260,11 +4287,12 @@ static int applet_inject(int argc, char **argv)
             "block-release-sender PID TID [repair] | "
             "pin PID TID saturate|restore|idle | "
             "stall-timer-settime PID MS | stall-notification-lend PID MS | "
-            "stall-stop PID MS | "
+            "stall-stop PID MS | stall-send-handoff PID MS | "
             "prio-settle-thread MIN | prio-settle-idle MIN | "
             "prio-settle-departure MAX | "
-            "prio-settle-reset | grant-ipc-cap PID | grant-pa-cap PID | "
-            "grant-debug-cap PID | grant-process-cap PID\n");
+            "prio-settle-reset | prio-settle-hold MS | prio-settle-held MIN | "
+            "prio-settle-hold-settles MIN | grant-ipc-cap PID | "
+            "grant-pa-cap PID | grant-debug-cap PID | grant-process-cap PID\n");
         return 2;
     }
     return rc == 0 ? 0 : 1;

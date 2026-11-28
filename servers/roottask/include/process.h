@@ -156,6 +156,7 @@ session_t *root_session_link_of(pid_t pid, pid_t *sid, pid_t *pgid);
 
 /* exit.c */
 int proc_exit(ioserv_context_t *ctp, union proc_msg_union *msg);
+void proc_exit_reap_stats(uint64_t *max_ns, uint64_t *over_100ms);
 int proc_terminate(message_context_t *ctp,
                    int code,
                    unsigned flags,

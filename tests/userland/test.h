@@ -226,6 +226,7 @@ int disconnect_child(const char *pid_arg, const char *chid_arg);
 int notification_flood_child(const char *mode, const char *pid_arg,
                               const char *chid_arg);
 int notification_lend_window(void);
+int send_handoff_window(void);
 void test_posix_options(void);
 void test_sysconf(void);
 

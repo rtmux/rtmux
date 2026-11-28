@@ -35,6 +35,43 @@ static inline paddr_t run_paddr(const struct data *data, uintptr_t va)
 
 
 
+/* The most a mapping zeroes between looks at whether its process is ending. */
+#define PQ_ZERO_PIECE (256 * 1024)
+
+/* Zero len bytes of physical memory at paddr for a mapping of process pid, a
+ * piece at a time. A process whose exit has begun (exit_begun, set when
+ * roottask starts an exit and by the exit's cleanup before its unmap) gets no
+ * more zeroing: its address space goes with the exit, whose unmap waits for
+ * this request's address-space lock, so zeroing on to the end of a large run
+ * would hold the end of a killed process for as long as the run takes.
+ * Parameters:
+ *   pid   : process whose mapping the pages are for
+ *   paddr : physical base of the range
+ *   len   : bytes to zero
+ *   piece : the most to zero between the looks
+ * Return value: EOK, ESRCH when pid's exit has begun, or an errno from the
+ *               zeroing.
+ */
+static int pq_zero(pid_t pid, paddr_t paddr, size_t len, size_t piece)
+{
+    while (len) {
+        size_t n = len < piece ? len : piece;
+        int rc;
+
+        /* The caller holds pid's address-space lock, not its process lock, so
+         * read the flag as the hint it is.
+         */
+        if (pid > 0 &&
+            __atomic_load_n(&root_proc(pid)->exit_begun, __ATOMIC_RELAXED))
+            return ESRCH;
+        if ((rc = kernel_page_zero(paddr, n)) != EOK)
+            return rc;
+        paddr += n;
+        len -= n;
+    }
+    return EOK;
+}
+
 /* Initialize the contents of a temporarily-mapped run of pages.
  *
  * Called from pte_temp_map with a direct or temporary VA covering part of a
@@ -84,19 +121,12 @@ static int pq_init_run(void *dst, size_t len, void *d)
             /* Chunk the zeroing: one kernel_page_zero kernel extension over the
              * full run (up to 16 MiB) would memset uncached RAM in S-mode with
              * preemption disabled for milliseconds, blowing the RT budget. 64
-             * KiB chunks bound each non-preemptible burst.
+             * KiB chunks bound each non-preemptible burst (pq_zero).
              */
-            paddr_t p = piece_paddr;
-            size_t left = len;
+            int rc = pq_zero(mm->obj_ref->pid, piece_paddr, len, 64 * 1024);
 
-            while (left) {
-                size_t chunk = left < (64 * 1024) ? left : (64 * 1024);
-                int rc = kernel_page_zero(p, chunk);
-                if (rc)
-                    return rc;
-                p += chunk;
-                left -= chunk;
-            }
+            if (rc)
+                return rc;
         } else {
             void *endp;
             void *run = NULL; /* the first page of a run still to zero */
@@ -108,9 +138,10 @@ static int pq_init_run(void *dst, size_t len, void *d)
             endp = (uint8_t *) dst + len;
             do {
                 if (pa_pq_flags(pq) & PAQ_FLAG_ZEROED) {
-                    if (run && (rc = kernel_page_zero(
-                                    PIECE_PA(run), (size_t) ((uint8_t *) dst -
-                                                             (uint8_t *) run))))
+                    if (run && (rc = pq_zero(mm->obj_ref->pid, PIECE_PA(run),
+                                             (size_t) ((uint8_t *) dst -
+                                                       (uint8_t *) run),
+                                             PQ_ZERO_PIECE)))
                         return rc; /* the run is not zero: do not expose it */
                     run = NULL;
                 } else {
@@ -129,9 +160,10 @@ static int pq_init_run(void *dst, size_t len, void *d)
                 ++pq;
                 dst = (uint8_t *) dst + QUANTUM_SIZE;
             } while (dst < endp);
-            if (run && (rc = kernel_page_zero(
-                            PIECE_PA(run),
-                            (size_t) ((uint8_t *) endp - (uint8_t *) run))))
+            if (run &&
+                (rc = pq_zero(mm->obj_ref->pid, PIECE_PA(run),
+                              (size_t) ((uint8_t *) endp - (uint8_t *) run),
+                              PQ_ZERO_PIECE)))
                 return rc;
         }
         break;
@@ -158,7 +190,8 @@ static int pq_init_run(void *dst, size_t len, void *d)
             /* Past the end of the file. U-mode roottask cannot write the kernel
              * direct map: route through kernel_page_zero.
              */
-            int rc = kernel_page_zero(piece_paddr + got, len - got);
+            int rc = pq_zero(mm->obj_ref->pid, piece_paddr + got, len - got,
+                             PQ_ZERO_PIECE);
             if (rc)
                 return rc;
         }

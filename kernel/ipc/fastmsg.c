@@ -1243,7 +1243,14 @@ static int sendv_body(thread_t *act,
         if (sender == act)
             msg_request_received(thp, sender, cop);
         ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_MSG_FORCE_RDY);
+
+        /* The receiver's pending loan starts again from the queue, here under
+         * the lock, so a send or notification queued once it is dropped raises
+         * it afterwards rather than being overwritten.
+         */
+        thread_set_pend_loan(thp, channel_pending_loan_locked(chp));
         kspinlock_unlock(&chp->lock);
+        inject_send_handoff_window(thp->process);
 
         sender->args.ms.server = thp;
         thp->client = sender;
@@ -1257,13 +1264,12 @@ static int sendv_body(thread_t *act,
             !IS_SCHED_SS(sender)) {
             /* By default the receiver runs with message driven priority: the
              * sender lends its priority for the request (thp->client was set
-             * above), and nothing is queued behind it, or thp would not have
-             * been waiting. thp is on no queue, so store the effective priority
-             * directly; settle below reconciles a loan change that raced the
-             * store.
+             * above), and the pending loan set under the lock covers what is
+             * queued behind it. thp is on no queue, so store the effective
+             * priority directly; settle below reconciles a loan change that
+             * raced the store.
              */
             thread_lend_msg(thp, sender->priority, true);
-            thread_set_pend_loan(thp, 0);
             thp->priority = (uint8_t) thread_effective_prio(thp);
             thp->dpp = sender->dpp;
             CRITICAL_INHERIT(thp, sender);
@@ -1321,7 +1327,6 @@ static int sendv_body(thread_t *act,
             } else {
                 thread_lend_msg(thp, 0, false);
             }
-            thread_set_pend_loan(thp, 0);
             thread_prio_settle(thp); /* thp is on no queue yet */
             _TRACE_TH_EMIT_STATE(sender, REPLY);
 
@@ -1722,6 +1727,16 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
     /* No notification reaches a global channel, as no message does. */
     if (chp->flags & RTMUX_FLG_CHF_GLOBAL)
         return ENOSYS;
+
+    /* The code is kept as 8 signed bits, and the negative ones belong to the
+     * kernel (unblock, disconnect, signal) and to the channel's own process
+     * (roottask's process events), so another process may send only codes that
+     * stay in the user range, or it could forge them.
+     */
+    if (chp->process != act->process &&
+        (kap->code < _NOTIFICATION_CODE_MINAVAIL ||
+         kap->code > _NOTIFICATION_CODE_MAXAVAIL))
+        return EINVAL;
 
     prio = (kap->priority == -1)
                ? act->priority

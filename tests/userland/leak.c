@@ -235,6 +235,7 @@ static void test_killspawn(void)
     pthread_t drain_th;
     int draining = 0;
     int fd, round, bad = -1, stable = 0;
+    long slow0 = -1, slow1 = -1;
 
     fd = open("/sys/kstats", O_RDONLY);
     attach = name_attach(NULL, "killspawn", 0);
@@ -270,6 +271,8 @@ static void test_killspawn(void)
         goto out;
     }
 
+    /* No kill of the rounds may take roottask over 100 ms to reap. */
+    slow0 = kstats_value("exit.reap_over_100ms");
     for (round = 0; round < KILLSPAWN_ROUNDS; round++) {
         if ((why = killspawn_round(pfd)))
             break;
@@ -296,6 +299,10 @@ static void test_killspawn(void)
         test_fail("killspawn", msg);
     } else if (bad >= 0) {
         test_fail("killspawn", "gauge did not return to baseline");
+    } else if ((slow1 = kstats_value("exit.reap_over_100ms")) != slow0 || slow0 < 0) {
+        snprintf(msg, sizeof msg, "exit.reap_over_100ms %ld -> %ld, exit.reap_max_ns %ld",
+                 slow0, slow1, kstats_value("exit.reap_max_ns"));
+        test_fail("killspawn reap time", msg);
     } else {
         test_ok("killspawn 1000 rounds return thread/connect/channel/process to baseline");
     }

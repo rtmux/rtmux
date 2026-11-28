@@ -1943,9 +1943,11 @@ struct dupsrv {
     /* Abandoned-load watch: after replying to the loader's dup, keep verifying
      * the same key against the same rcvid. OK (key accepted) turning into a
      * mismatch proves the loader's revoke scrambled its thread secret; the
-     * thread vanishing first (ESRCH) proves nothing.
+     * thread vanishing first (ESRCH) proves nothing. watch arms one watch;
+     * watch_done is set when it ends either way.
      */
-    volatile int watch, watch_ok, watch_revoked, watch_gone;
+    atomic_int watch, watch_done;
+    volatile int watch_revoked, watch_gone;
 };
 
 /* Stand-in server for a parent fd: verifies each dup's key with msg_key_data
@@ -1959,7 +1961,7 @@ static void *dupsrv_thread(void *arg)
         io_dup_t m, alt;
         iov_t iov;
         unsigned k2 = ~0u, nk;
-        int rcvid, rc, ok, watching;
+        int rcvid, rc, ok, watching, had;
 
         memset(&m, 0, sizeof m);
         if ((rcvid = msg_receive(s->chid, &m, sizeof m, NULL)) <= 0)
@@ -1971,6 +1973,7 @@ static void *dupsrv_thread(void *arg)
         SETIOV(&iov, &m, offsetof(struct _io_dup, key));
         rc = msg_key_data_r(rcvid, RTMUX_KEYDATA_VERIFY, m.i.key, &k2, &iov, 1);
         ok = rc == EOK && k2 == 0;
+        had = s->have;
         if (!s->have && ok) {
             s->verify_rc = rc;
             s->cap = m;
@@ -2041,12 +2044,11 @@ static void *dupsrv_thread(void *arg)
             }
             s->have = 1;
         }
-        /* The key just verified, so any later mismatch is the revoke. */
-        watching = ok && s->watch;
-        if (watching) {
-            s->watch = 0;
-            s->watch_ok = 1;
-        }
+        /* The key just verified, so any later mismatch is the revoke. The
+         * first verified dup's probes above retire its secret, which a watch
+         * would mistake for the revoke, so only a later dup is watched.
+         */
+        watching = ok && had && atomic_exchange(&s->watch, 0);
         (void) msg_error(rcvid, ok ? EOK : EACCES);
         if (watching) {
             SETIOV(&iov, &m, offsetof(struct _io_dup, key));
@@ -2062,6 +2064,7 @@ static void *dupsrv_thread(void *arg)
                     s->watch_revoked = 1;
                 sched_yield();
             }
+            atomic_store(&s->watch_done, 1);
         }
     }
 }
@@ -2143,26 +2146,52 @@ static void test_dup_key_flow(void)
      * dup), then the next listed fd is dead, so loader_fd fails and the loader
      * revokes its key (_PROC_SPAWN_FD_REVOKE) before exiting. The spawn must
      * fail with EBADF, and the proc service must stay usable afterwards.
+     *
+     * The revoke is a synchronous call the loader makes before it exits, but
+     * the watcher polls, and the loader can revoke and exit between two of its
+     * probes; it then sees only the exit, which is no evidence either way.
+     * Retry the abandoned spawn until one watch sees the revoke: without the
+     * revoke every attempt sees only the exit and the check still fails.
      */
     {
         int bad_map[5] = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO, coid,
                           0x7fff};
+        int tries = 0, ebadf = 1, revoked = 0, gone = 0, timedout = 0;
+        int bad_pid = 0, bad_errno = 0;
 
-        errno = 0;
-        s.watch = 1;
-        pid = rtmux_spawn("/bin/syscall_testing", 5, bad_map, &inherit, argv_a,
-                          NULL);
-        check(pid == -1 && errno == EBADF,
-              "spawn_fd_abandon: a dead listed fd fails the spawn with EBADF",
-              "the loader must abandon loading and revoke its key");
-        for (int n = 0; n < 200 && !s.watch_revoked && !s.watch_gone; n++) {
-            struct timespec ts = {0, 1000000};
-
-            nanosleep(&ts, NULL);
+        while (tries < 8 && !revoked) {
+            tries++;
+            s.watch_revoked = s.watch_gone = 0;
+            atomic_store(&s.watch_done, 0);
+            errno = 0;
+            atomic_store(&s.watch, 1);
+            pid = rtmux_spawn("/bin/syscall_testing", 5, bad_map, &inherit,
+                              argv_a, NULL);
+            if (pid != -1 || errno != EBADF) {
+                if (ebadf) {
+                    bad_pid = pid;
+                    bad_errno = errno;
+                }
+                ebadf = 0;
+                if (pid > 0)
+                    while (waitpid(pid, &status, 0) == -1 && errno == EINTR)
+                        ;
+            }
+            if (!test_wait_flag(&s.watch_done, 1, 2000)) {
+                atomic_store(&s.watch, 0);
+                timedout = 1;
+                break;
+            }
+            revoked = s.watch_revoked;
+            gone += s.watch_gone;
         }
-        snprintf(hex, sizeof hex, "ok=%d revoked=%d gone=%d", s.watch_ok,
-                 s.watch_revoked, s.watch_gone);
-        check(s.watch_ok && s.watch_revoked,
+        snprintf(hex, sizeof hex, "pid=%d errno=%d", bad_pid, bad_errno);
+        check(ebadf,
+              "spawn_fd_abandon: a dead listed fd fails the spawn with EBADF",
+              hex);
+        snprintf(hex, sizeof hex, "tries=%d revoked=%d gone=%d timedout=%d",
+                 tries, revoked, gone, timedout);
+        check(revoked,
               "spawn_fd_abandon: the loader's revoke scrambles its minted key",
               hex);
         pid = rtmux_spawn_cap("/bin/syscall_testing", 4, fd_map, &inherit,

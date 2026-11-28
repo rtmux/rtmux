@@ -126,7 +126,12 @@
  * recomputations ran inside force_ready's client departure, which must be none:
  * force_ready runs in timer and event context under caller locks; 2 resets the
  * counters and 3 reads the subset of deferred settles run on idle harts with
- * interrupts off.
+ * interrupts off. 4 arms an idle hold of ms (the second argument): the next
+ * time the boot hart's idle loop finds a deferred settle queued on it, it
+ * dispatches no thread for that long, as a hart with nothing to run would, so
+ * only the idle loop's own settle can end the loan; 5 reads how many holds
+ * began, and 6 how many deferred settles the boot hart ran while one was in
+ * progress. A reset disarms the hold and ends one in progress.
  */
 #define INJECT_OP_PRIO_SETTLE_STATS 19
 
@@ -468,6 +473,16 @@ enum {
  */
 #define INJECT_OP_GRANT_PROCESS_CAP 67
 
+/* STALL_SEND_HANDOFF(pid, ms): the next message send handed to a waiting
+ * receiver of process pid spins for ms milliseconds once it has taken the
+ * receiver off the channel's receive queue and dropped the channel lock, and
+ * before the receiver runs, so a notification can be queued on the channel in
+ * between. The receiver's process is matched, not the sender's, so the sends a
+ * test makes to servers while armed do not take it. SITE_STATUS reports whether
+ * it was taken; SITE_RELEASE ends it.
+ */
+#define INJECT_OP_STALL_SEND_HANDOFF 74
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -499,6 +514,7 @@ enum inject_site {
     STALL_TIMER_SETTIME,
     STALL_NOTIFICATION_LEND,
     STALL_STOP,
+    STALL_SEND_HANDOFF,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
