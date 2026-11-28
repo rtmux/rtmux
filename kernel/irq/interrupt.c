@@ -39,6 +39,28 @@ static int interrupt_attach_authorized(thread_t *act, uint32_t intr)
     return (act->process->priv_caps & RTMUX_PRIV_CAP_IRQ) ? EOK : EPERM;
 }
 
+/* Map a kcall's public vector to the level it may attach to or mask.
+ *
+ * A synthetic hook vector maps to a negative level below the -1 error slot.
+ * Such a level takes only a kernel callback (trace_event calls its handler),
+ * which no kcall attachment has, and the attach and mask paths index
+ * interrupt_level[] with an unsigned level, so a hook level is EINVAL here.
+ * Parameters:
+ *   act  : calling thread (receives the errno)
+ *   intr : public interrupt vector
+ * Return value: the level, or -1 with the errno set on the caller.
+ */
+static int interrupt_kcall_level(thread_t *act, uint32_t intr)
+{
+    int level = get_interrupt_level(act, intr);
+
+    if (level < -1) {
+        kcall_err(act, EINVAL);
+        return -1;
+    }
+    return level;
+}
+
 /* Attach the caller to an interrupt level: the body both attach kcalls share.
  *
  * Checks the level, builds the entry without intr_attach_slock, then under the
@@ -124,7 +146,7 @@ ksys_interrupt_attach_thread(thread_t *act,
     if (interrupt_attach_authorized(act, kap->intr) != EOK)
         return EPERM;
 
-    if ((level = get_interrupt_level(act, kap->intr)) == -1)
+    if ((level = interrupt_kcall_level(act, kap->intr)) == -1)
         return ENOERROR;
 
     id = interrupt_attach_kcall(act, (unsigned) level, NULL, kap->flags, &cpu);
@@ -149,10 +171,11 @@ ksys_interrupt_attach_thread(thread_t *act,
  * Companion to interrupt_attach_thread (#55): instead of waking the calling
  * thread on each IRQ via interrupt_wait, the kernel delivers a COPY of "*event"
  * inline from trap context via sigevent_deliver_inline() — no intrevent_add /
- * drain round-trip. Suitable sigev_notify values: SIGEV_NOTIFICATION,
- * SIGEV_UNBLOCK, SIGEV_NONE. SIGEV_THREAD is rejected at registration
- * (thread_create is unsafe in trap context), and so is SIGEV_INTR: an IST
- * attaches with interrupt_attach_thread.
+ * drain round-trip. Accepted sigev_notify kinds: SIGEV_NOTIFICATION,
+ * SIGEV_UNBLOCK, SIGEV_NONE. Every other kind is rejected at registration, as
+ * the trap-side delivery would drop it: SIGEV_THREAD (thread_create is unsafe
+ * in trap context), SIGEV_INTR (an IST attaches with interrupt_attach_thread),
+ * the signal kinds and unknown kinds (sigevent_exe refuses them).
  *
  * The calling thread's process is recorded as the owner so per-process cleanup
  * on exit works identically to interrupt_attach_thread. Unlike the thread path
@@ -178,11 +201,16 @@ ksys_interrupt_attach_event(thread_t *act,
         return EINVAL;
     if (user_slice_get(act, &event, kap->event, sizeof(event)))
         return EFAULT;
-    if (SIGEV_GET_TYPE(&event) == SIGEV_THREAD ||
-        SIGEV_GET_TYPE(&event) == SIGEV_INTR)
+    switch (SIGEV_GET_TYPE(&event)) {
+    case SIGEV_NONE:
+    case SIGEV_NOTIFICATION:
+    case SIGEV_UNBLOCK:
+        break;
+    default:
         return EINVAL;
+    }
 
-    if ((level = get_interrupt_level(act, kap->intr)) == -1)
+    if ((level = interrupt_kcall_level(act, kap->intr)) == -1)
         return ENOERROR;
 
     id =
@@ -215,22 +243,58 @@ int kdecl ksys_interrupt_detach(thread_t *act,
 }
 
 
+/* Find the attachment a mask or unmask kcall names.
+ *
+ * An id that names no attachment (-1, or an empty slot) leaves only the level
+ * count to change. A named attachment must be the caller's process's and on the
+ * level given: its per-attachment mask count is what a TRK_MSK detach later
+ * undoes on its own level. The caller holds intr_attach_slock. Parameters:
+ *   act   : calling thread
+ *   id    : attachment id from the kcall
+ *   level : internal level the kcall names
+ *   itpp  : receives the attachment, or NULL
+ * Return value: EOK, EPERM for another process's attachment, or EINVAL for one
+ * on another level.
+ */
+static int interrupt_mask_target(thread_t *act,
+                                 uint32_t id,
+                                 unsigned level,
+                                 interrupt_t **itpp)
+{
+    interrupt_t *itp = vector_lookup(&interrupt_vector, id);
+
+    if (itp) {
+        if (itp->thread->process != act->process)
+            return EPERM;
+        if (itp->level != level)
+            return EINVAL;
+    }
+    *itpp = itp;
+    return EOK;
+}
+
+
 /* #59 __interrupt_mask — mask an interrupt level via PLIC. */
 int kdecl ksys_interrupt_mask(thread_t *act,
                               struct kcall_args_interrupt_mask *kap)
 {
     int status;
+    interrupt_t *itp;
+    int err;
     int level;
 
     if (!(act->flags & RTMUX_FLG_THR_IOPRIV))
         return EPERM;
 
-    if ((level = get_interrupt_level(act, kap->intr)) == -1)
+    if ((level = interrupt_kcall_level(act, kap->intr)) == -1)
         return ENOERROR;
 
     kspinlock_lock(&intr_attach_slock);
-    status = interrupt_mask((unsigned) level,
-                            vector_lookup(&interrupt_vector, kap->id));
+    if ((err = interrupt_mask_target(act, kap->id, (unsigned) level, &itp))) {
+        kspinlock_unlock(&intr_attach_slock);
+        return err;
+    }
+    status = interrupt_mask((unsigned) level, itp);
     kspinlock_unlock(&intr_attach_slock);
     /* Only now release a held dispatch: the count above was read inside it. */
     inject_irq_mask_seen(act->process);
@@ -246,17 +310,22 @@ int kdecl ksys_interrupt_unmask(thread_t *act,
                                 struct kcall_args_interrupt_unmask *kap)
 {
     int status;
+    interrupt_t *itp;
+    int err;
     int level;
 
     if (!(act->flags & RTMUX_FLG_THR_IOPRIV))
         return EPERM;
 
-    if ((level = get_interrupt_level(act, kap->intr)) == -1)
+    if ((level = interrupt_kcall_level(act, kap->intr)) == -1)
         return ENOERROR;
 
     kspinlock_lock(&intr_attach_slock);
-    status = interrupt_unmask((unsigned) level,
-                              vector_lookup(&interrupt_vector, kap->id));
+    if ((err = interrupt_mask_target(act, kap->id, (unsigned) level, &itp))) {
+        kspinlock_unlock(&intr_attach_slock);
+        return err;
+    }
+    status = interrupt_unmask((unsigned) level, itp);
     kspinlock_unlock(&intr_attach_slock);
     if (status == -1)
         kcall_err(act, EINVAL);

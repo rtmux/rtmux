@@ -276,12 +276,14 @@ int kdecl ksys_connect_attach(thread_t *act,
     }
 
     /* Don't let them pick an index for side channels. They always get first
-     * avail.
+     * avail, so a side-channel index carries no other bit: one would have been
+     * dropped without effect (a flag passed in the wrong argument).
      */
     if (kap->index & RTMUX_SIDE_CHANNEL) {
-        kap->index = RTMUX_SIDE_CHANNEL;
-        /* Make sure they don't pick one beyond their limits. */
+        if (kap->index != RTMUX_SIDE_CHANNEL)
+            CONNECT_ATTACH_RETURN(EINVAL);
     } else if (kap->index >= prpc->rlimit_vals_soft[RLIMIT_NOFILE]) {
+        /* Make sure they don't pick one beyond their limits. */
         CONNECT_ATTACH_RETURN(EINVAL);
     }
 

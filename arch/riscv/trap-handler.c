@@ -519,6 +519,24 @@ static int fpu_first_use(thread_t *thp, CPU_REGISTERS *regs)
     return 1;
 }
 
+/* Enter and leave interrupt context on inkernel, the count intrevent_flush
+ * waits on before an attachment or thread the handlers use is freed. The flush
+ * unlinks, then fences and reads the count; for that to prove no handler still
+ * holds the entry, a handler's reads of the level queue must not be performed
+ * before its increment, nor after its decrement. Acquire on the increment and
+ * release on the decrement give that; each is still one amoadd.w (the .aq and
+ * .rl bits), as the plain atomic_add and atomic_sub were.
+ */
+static inline void inkernel_intr_enter(void)
+{
+    (void) __atomic_fetch_add(&inkernel, 1, __ATOMIC_ACQUIRE);
+}
+
+static inline void inkernel_intr_leave(void)
+{
+    (void) __atomic_fetch_sub(&inkernel, 1, __ATOMIC_RELEASE);
+}
+
 void strap_handler_c(CPU_REGISTERS *regs)
 {
     uint64_t scause = r_scause();
@@ -546,9 +564,9 @@ void strap_handler_c(CPU_REGISTERS *regs)
         if (_cause_early == RISCV_INT_SSW) {
             uint8_t heap_ctx = rt_heap_ctx_enter(_mon_cpu, RT_HEAP_CTX_TRAP);
 
-            atomic_add(&inkernel, 1);
+            inkernel_intr_enter();
             ipi_handler();
-            atomic_sub(&inkernel, 1);
+            inkernel_intr_leave();
             rt_heap_ctx_leave(_mon_cpu, heap_ctx);
 
             /* On a U-mode return, honor a reschedule that ipi_handler flagged
@@ -581,9 +599,9 @@ void strap_handler_c(CPU_REGISTERS *regs)
          */
         if (atomic_load_explicit(&pcpu_array[_mon_cpu].pc_ipicmds,
                                  memory_order_acquire) != 0) {
-            atomic_add(&inkernel, 1);
+            inkernel_intr_enter();
             ipi_handler();
-            atomic_sub(&inkernel, 1);
+            inkernel_intr_leave();
         }
 
         /* Interrupt — increment nesting depth (byte 0 of inkernel). Matches
@@ -591,7 +609,7 @@ void strap_handler_c(CPU_REGISTERS *regs)
          * INKERNEL_INTRMASK consumers in ipc/event.c, trace/core.c and
          * ext/page.c to detect interrupt context.
          */
-        atomic_add(&inkernel, 1);
+        inkernel_intr_enter();
 
         /* The dispatch reads RCU-sched data (the process and thread vectors,
          * threads), and it can run with in_kcall at 0 (an interrupt taken in
@@ -707,7 +725,7 @@ void strap_handler_c(CPU_REGISTERS *regs)
                     plic_complete(irq);
                 } else {
                     intr_level_t *ilp = &interrupt_level[level];
-                    interrupt_t *itp = ilp->queue;
+                    interrupt_t *itp;
 
                     /* Record the claim and mask the level (priority=0), in one
                      * intr_slock section, before anything is woken or
@@ -721,9 +739,11 @@ void strap_handler_c(CPU_REGISTERS *regs)
                      * The complete is deferred to the __interrupt_unmask path
                      * so the PLIC gateway transitions InService->Idle (not
                      * Pending), which would otherwise produce one spurious IRQ
-                     * per real one.
+                     * per real one. The queue is read in the same section, so
+                     * an attach racing this claim either is in it or completes
+                     * this claim with its unmask (interrupt_mask_claim).
                      */
-                    interrupt_mask_claim((unsigned) level, NULL, irq);
+                    itp = interrupt_mask_claim((unsigned) level, irq);
 
                     while (itp) {
                         itp->fire_count++;
@@ -856,7 +876,7 @@ void strap_handler_c(CPU_REGISTERS *regs)
         pcpu_array[_mon_cpu].pc_kspin_depth--;
         if (rcu_reader)
             rcu_sched_reader_exit();
-        atomic_sub(&inkernel, 1);
+        inkernel_intr_leave();
         rt_heap_ctx_leave(_mon_cpu, heap_ctx);
 
         /* On return to U-mode (SPP=0), route through kernel_exit when dispatch

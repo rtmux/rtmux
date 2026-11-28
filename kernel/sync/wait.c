@@ -3120,9 +3120,23 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
         if (attr) {
             int protocol = attr->protocol;
 
+            /* The attribute kind is a 4-bit value, not a set of bits: an RWLOCK
+             * kind shares the MUTEX bit and must not read as a mutex.
+             */
             if (protocol == PTHREAD_PRIO_INHERIT &&
-                (attr->flags & RTMUX_ATTR_MUTEX) == 0) {
+                (attr->flags & RTMUX_ATTR_MASK) != RTMUX_ATTR_MUTEX) {
                 protocol = PTHREAD_PRIO_NONE;
+            }
+
+            /* A process-shared mutex takes only PRIO_NONE: inheritance and
+             * protection would boost owners across processes, which is not
+             * supported. libc refuses it in pthread_mutex_init too; this covers
+             * a direct sync_type_create.
+             */
+            if ((attr->flags & PTHREAD_PROCESSSHARED_MASK) &&
+                protocol != PTHREAD_PRIO_NONE) {
+                kcall_err(act, ENOTSUP);
+                return ENOERROR;
             }
             switch (protocol) {
             case PTHREAD_PRIO_INHERIT:

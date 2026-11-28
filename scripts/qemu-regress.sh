@@ -3913,7 +3913,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^irq-notify: PASS attach-flags undefined bits rejected[[:space:]]*$' \
             '^irq-notify: exclusive race ok_excl=[1-9][0-9]* ok_shared=[1-9][0-9]* busy=[0-9]+ other=0 violations=0[[:space:]]*$' \
             '^irq-notify: PASS exclusive attach enforced, sharing kept[[:space:]]*$' \
-            '^irq-notify: PASS proc irqs list the event attachment[[:space:]]*$' || return 1
+            '^irq-notify: PASS proc irqs list the event attachment[[:space:]]*$' \
+            '^irq-notify: PASS attach limit 32 per level[[:space:]]*$' \
+            '^irq-notify: PASS mask takes only the caller.s attachment[[:space:]]*$' \
+            '^irq-notify: PASS hook vectors refused[[:space:]]*$' || return 1
     fi
 
     if [ "$MODE" = "tracelogger-irq" ]; then

@@ -372,19 +372,29 @@ struct kcall_args_debug_attach {
 
 /* Attach a debugger to a process (kernel extension body).
  *
- * Looks up the target process, rejects ROOTTASK_PID and already-debugged
- * processes, then allocates a debug_t and installs it on prp->debugger with the
- * requested flags. Fails with ESRCH / EINVAL / EBUSY / ENOMEM as appropriate.
- * Parameters:
+ * Rejects flags outside _DEBUG_FLAG_MASK (run-on-last-close,
+ * kill-on-last-close) with EINVAL before looking at the target, so a bad flag
+ * reports EINVAL whatever the pid names. Then looks up the target process,
+ * rejects ROOTTASK_PID and already-debugged processes, allocates a debug_t and
+ * installs it on prp->debugger with the requested flags. Fails with ESRCH /
+ * EINVAL / EBUSY / ENOMEM as appropriate. Parameters:
  *   args : pointer to a struct kcall_args_debug_attach (pid + flags)
  */
 void kext_debug_attach(void *args)
 {
     struct kcall_args_debug_attach *kap = args;
+    unsigned flags = kap->flags; /* read once: kap is the caller's memory */
     process_t *prp;
     thread_t *act = get_active_thread(get_cpunum());
     debug_t *dep;
 
+    /* The other debug flags are status the kernel sets; an attach that stored
+     * one would report a stop or a trace that never happened.
+     */
+    if (flags & ~(unsigned) _DEBUG_FLAG_MASK) {
+        kcall_err(act, EINVAL);
+        return;
+    }
     if (!(prp = lookup_pid_rcu(kap->pid))) {
         rcu_read_unlock(&process_rcu);
         kcall_err(act, ESRCH);
@@ -415,7 +425,7 @@ void kext_debug_attach(void *args)
         return;
     }
     dep->process = prp;
-    dep->flags = kap->flags;
+    dep->flags = flags;
     {
         debug_t *none = NULL;
 

@@ -171,6 +171,13 @@ static void test_pthread_mutexattr_protocol(void)
         check(pthread_mutex_init(&shared_pp, &attr) == ENOTSUP,
               "pshared + PRIO_PROTECT mutex rejected",
               "cross-process priority protection is unsupported");
+        /* The kernel refuses it as well when libc is bypassed. */
+        errno = 0;
+        check(sync_type_create(RTMUX_SYNC_MUTEX_FREE, (sync_t *) &shared_pp,
+                               &attr) == -1 &&
+                  errno == ENOTSUP,
+              "pshared + PRIO_PROTECT sync_type_create rejected",
+              "the kernel must refuse it without libc's check");
     }
     check(pthread_mutexattr_setpshared(&attr, -1) == EINVAL,
           "pthread_mutexattr bad pshared", "expected EINVAL");
@@ -705,6 +712,45 @@ static void test_create_unknown_attribute_bits(void)
         }
     }
     check(bad == 0, "sync create rejects undefined attribute bits", detail);
+}
+
+/* Only a MUTEX-kind attribute opts a mutex into priority inheritance, which is
+ * encoded as protocol zero; every other kind, RWLOCK included although its
+ * kind value shares the MUTEX bit, reads as a zero-filled attribute.
+ */
+static void test_create_mutex_inherit_needs_mutex_kind(void)
+{
+    static const struct {
+        unsigned kind;
+        unsigned expect;
+    } cases[] = {
+        {RTMUX_ATTR_MUTEX, RTMUX_SYNC_PRIOINHERIT},
+        {RTMUX_ATTR_UNKNOWN, RTMUX_SYNC_PRIONONE},
+        {RTMUX_ATTR_COND, RTMUX_SYNC_PRIONONE},
+        {RTMUX_ATTR_RWLOCK, RTMUX_SYNC_PRIONONE},
+        {RTMUX_ATTR_BARRIER, RTMUX_SYNC_PRIONONE},
+    };
+    char detail[96] = "";
+    int bad = 0;
+
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        sync_attr_t attr = {.protocol = PTHREAD_PRIO_INHERIT,
+                            .flags = cases[i].kind};
+        sync_t s = {0};
+        int rc = sync_type_create(RTMUX_SYNC_MUTEX_FREE, &s, &attr);
+        unsigned proto = (unsigned) s.count &
+                         (RTMUX_SYNC_PRIOINHERIT | RTMUX_SYNC_PRIONONE);
+
+        if (rc != EOK || proto != cases[i].expect) {
+            bad++;
+            snprintf(detail, sizeof detail, "kind %#x: rc=%d count=%#x",
+                     cases[i].kind, rc, (unsigned) s.count);
+        }
+        if (rc == EOK)
+            (void) __sync_destroy(&s);
+    }
+    check(bad == 0, "mutex create inherits priority only for a mutex attribute",
+          detail);
 }
 
 static void test_create_bad_type(void)
@@ -4502,6 +4548,7 @@ void test_sync(void)
 
     test_create_bad_type();
     test_create_unknown_attribute_bits();
+    test_create_mutex_inherit_needs_mutex_kind();
     test_create_cond_bad_clock();
     test_create_mutex_bad_protocol();
     test_create_mutex_prio_protect_required_pass();

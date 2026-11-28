@@ -741,6 +741,86 @@ static uint64_t clock_ns(clockid_t id)
     return ts_ns(&ts);
 }
 
+/* Threads that rearm one timer at once: the settime calls contend for the
+ * timer's own lock and must all succeed and leave the timer usable. The window
+ * the lock closes is a few instructions wide, so this rarely meets it; the
+ * debug-inject stage --timer-settime-window holds a call inside it.
+ */
+#define SETTIME_RACE_THREADS 8
+#define SETTIME_RACE_NS 500000000ULL
+
+struct settime_race {
+    timer_t tid;
+    _Atomic uint64_t *end; /* 0 until every worker exists */
+    unsigned calls;
+    int failed_errno; /* first failure, 0 if none */
+};
+
+static void *settime_race_worker(void *arg)
+{
+    struct settime_race *r = arg;
+    struct itimerspec set = {.it_value = {.tv_sec = 5}}, old, off = {{0}};
+
+    while (!atomic_load(r->end))
+        sched_yield();
+    for (uint64_t now; (now = clock_ns(CLOCK_MONOTONIC)) != 0 && now < atomic_load(r->end);) {
+        for (int i = 0; i < 64; i++) {
+            const struct itimerspec *v = (i & 7) == 7 ? &off : &set;
+
+            if (timer_settime(r->tid, 0, v, (i & 1) ? &old : NULL) != 0) {
+                if (!r->failed_errno)
+                    r->failed_errno = errno;
+            }
+            r->calls++;
+        }
+    }
+    return NULL;
+}
+
+static void test_posix_timer_settime_concurrent(void)
+{
+    struct settime_race r[SETTIME_RACE_THREADS];
+    pthread_t t[SETTIME_RACE_THREADS];
+    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+    struct itimerspec set = {.it_value = {.tv_sec = 5}}, got;
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int n, made = 0, bad = 0, busy = 0;
+    unsigned calls = 0;
+    timer_t tid;
+    _Atomic uint64_t end = 0;
+    char detail[160];
+
+    n = ncpu < 2 ? 2 : ncpu > SETTIME_RACE_THREADS ? SETTIME_RACE_THREADS : (int) ncpu;
+    if (timer_create(CLOCK_MONOTONIC, &ev, &tid) != 0) {
+        test_fail("timer_settime concurrent setup", strerror(errno));
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        r[i] = (struct settime_race) {.tid = tid, .end = &end};
+        if (pthread_create(&t[i], NULL, settime_race_worker, &r[i]) != 0)
+            break;
+        made++;
+    }
+    atomic_store(&end, clock_ns(CLOCK_MONOTONIC) + SETTIME_RACE_NS);
+    for (int i = 0; i < made; i++) {
+        pthread_join(t[i], NULL);
+        calls += r[i].calls;
+        busy += r[i].calls > 0;
+        if (r[i].failed_errno && !bad)
+            bad = r[i].failed_errno;
+    }
+    /* The wheel must still take the timer: arm it once more and read it back. */
+    got.it_value.tv_sec = got.it_value.tv_nsec = 0;
+    if (timer_settime(tid, 0, &set, NULL) != 0 || timer_gettime(tid, &got) != 0)
+        bad = bad ? bad : errno;
+    snprintf(detail, sizeof detail, "%d threads (%d calling), %u calls, errno %d, left %lld.%09lld",
+             made, busy, calls, bad, (long long) got.it_value.tv_sec,
+             (long long) got.it_value.tv_nsec);
+    check(busy >= 2 && !bad && got.it_value.tv_sec >= 4 && got.it_value.tv_sec <= 5,
+          "timer_settime from many threads on one timer", detail);
+    delete_timer(tid);
+}
+
 /* Run n bursts of spin_ns busy time, each followed by a 100 us sleep.
  *
  * Returns the CPU-clock delta and adds the bracketing intervals to *busy.
@@ -2267,6 +2347,7 @@ void test_timers(void)
     test_posix_timer_create_invalid_args();
     test_posix_timer_settime_gettime();
     test_posix_timer_settime_invalid();
+    test_posix_timer_settime_concurrent();
     test_posix_timer_getoverrun();
     test_posix_clock_edges();
 
@@ -2451,5 +2532,164 @@ int timer_fire_stale(void)
         test_fail("timer fire stale fixture",
                   "no attempt held the first sleep's fire past its "
                   "interrupt");
+    return 0;
+}
+
+/* --timer-settime-window: a settime of a timer that another thread's settime
+ * has taken off the wheel, and not yet put back, waits for it.
+ *
+ * A CONFIG_DEBUG_INJECT kernel holds the first settime in that window
+ * (STALL_TIMER_SETTIME) while this thread sets the same timer. Without the
+ * timer's own lock the second call put the timer on the wheel, and the first
+ * then put it on again: the kernel halted ("already queued").
+ *
+ * The hold spins with interrupts off, so a watch process may not run until it
+ * ends; instead the first thread times its own call, which shows it was held,
+ * and this thread makes its call well inside the hold.
+ * Return value: TC_EXIT_SKIP without three harts and fault injection, else 0.
+ */
+#define SETTIME_WINDOW_MS 1500
+#define SETTIME_WINDOW_INTO_MS 300
+#define SETTIME_WINDOW_MARGIN_MS 200 /* the second call starts this far inside */
+#define SETTIME_WINDOW_TRIES 3
+/* The held call spins on its hart with interrupts off: keep the second caller
+ * on another, or it cannot make its call until the hold is over.
+ */
+#define SETTIME_WINDOW_SECOND_MASK 1U
+#define SETTIME_WINDOW_FIRST_MASK 4U
+
+struct settime_window {
+    timer_t tid;
+    int rc, err;
+    uint64_t start_ns, end_ns; /* the first settime's call */
+    atomic_int started;        /* the first settime is about to be made */
+    atomic_int unpinned;       /* the first thread could not take its hart */
+};
+
+static void *settime_window_first(void *arg)
+{
+    struct settime_window *w = arg;
+    struct itimerspec set = {.it_value = {.tv_sec = 5}, .it_interval = {.tv_sec = 1}};
+
+    if (test_pin_mask(SETTIME_WINDOW_FIRST_MASK) != 0) {
+        atomic_store(&w->unpinned, 1);
+        atomic_store(&w->started, 1);
+        return NULL;
+    }
+    w->start_ns = clock_ns(CLOCK_MONOTONIC);
+    atomic_store(&w->started, 1);
+    w->rc = timer_settime(w->tid, 0, &set, NULL);
+    w->err = errno;
+    w->end_ns = clock_ns(CLOCK_MONOTONIC);
+    return NULL;
+}
+
+/* One try: 1 when the second call came inside the hold (and was checked), 0
+ * when it missed it, -1 on a fixture failure.
+ */
+static int settime_window_try(const char *pidarg)
+{
+    struct settime_window w = {.rc = -1};
+    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+    struct itimerspec set = {.it_value = {.tv_sec = 4}, .it_interval = {.tv_sec = 2}};
+    struct itimerspec got = {{0}};
+    char msarg[16], detail[192];
+    pthread_t first;
+    int have_first = 0, rc = -1, err = 0, ret = -1;
+    uint64_t t0 = 0, t1;
+
+    if (timer_create(CLOCK_MONOTONIC, &ev, &w.tid) != 0) {
+        test_fail("timer settime window fixture", strerror(errno));
+        return -1;
+    }
+    snprintf(msarg, sizeof msarg, "%d", SETTIME_WINDOW_MS);
+    if (inject_run("stall-timer-settime", pidarg, msarg) != 0) {
+        test_fail("timer settime window fixture", "arm failed");
+        goto out;
+    }
+    if (pthread_create(&first, NULL, settime_window_first, &w) != 0) {
+        test_fail("timer settime window fixture", "pthread_create failed");
+        goto out;
+    }
+    have_first = 1;
+    if (!test_wait_flag(&w.started, 1, 5000)) {
+        test_fail("timer settime window fixture", "the first settime did not start");
+        goto out;
+    }
+    if (atomic_load(&w.unpinned)) {
+        test_fail("timer settime window fixture", "the first thread could not be pinned");
+        goto out;
+    }
+    /* Into the hold, then set the same timer. */
+    sleep_ms(SETTIME_WINDOW_INTO_MS);
+    t0 = clock_ns(CLOCK_MONOTONIC);
+    rc = timer_settime(w.tid, 0, &set, NULL);
+    err = errno;
+    t1 = clock_ns(CLOCK_MONOTONIC);
+    /* Read at once: with the lock the first call's rearm is done by now. */
+    if (timer_gettime(w.tid, &got) != 0)
+        got.it_value.tv_sec = -1;
+    (void) pthread_join(first, NULL);
+    have_first = 0;
+    snprintf(detail, sizeof detail,
+             "first rc %d errno %d after %llu ms, second rc %d errno %d after %llu ms "
+             "(began %lld ms before the first returned), left %lld s",
+             w.rc, w.err, (unsigned long long) ((w.end_ns - w.start_ns) / 1000000ULL), rc, err,
+             (unsigned long long) ((t1 - t0) / 1000000ULL),
+             ((long long) w.end_ns - (long long) t0) / 1000000LL,
+             (long long) got.it_value.tv_sec);
+    printf("  INFO  timer settime window: %s\n", detail);
+    /* The first call was held, and the second began well before it ended
+     * (clock_ns gives 0 when it cannot read the clock). A second call that is
+     * preempted for the rest of the hold between its timestamp and its kernel
+     * entry would still count; that is left as a residual.
+     */
+    if (!w.start_ns || !t0 || !w.end_ns ||
+        w.end_ns - w.start_ns < SETTIME_WINDOW_MS * 1000000ULL / 2 ||
+        t0 + SETTIME_WINDOW_MARGIN_MS * 1000000ULL > w.end_ns) {
+        ret = 0;
+        goto out;
+    }
+    /* The second call waited for the first: it returned about when the first
+     * did, not at once, and its setting (interval 2 s) is the one left. A
+     * kernel without the lock and without the halt on a double queueing gets
+     * here with neither, so every try misses and the fixture fails. A first
+     * thread descheduled after its call, or a second call that took the hold
+     * itself, also misses; the next try repeats.
+     */
+    if (!t1 || t1 + SETTIME_WINDOW_MARGIN_MS * 1000000ULL / 2 < w.end_ns ||
+        got.it_interval.tv_sec != 2 || got.it_interval.tv_nsec != 0) {
+        ret = 0;
+        goto out;
+    }
+    check(w.rc == 0 && rc == 0 && got.it_value.tv_sec >= 3 && got.it_value.tv_sec < 4,
+          "a settime of a timer another settime holds off the wheel waits for it", detail);
+    ret = 1;
+out:
+    if (have_first)
+        (void) pthread_join(first, NULL);
+    (void) inject_run("site-release", "timer-settime", NULL);
+    (void) inject_run("stall-timer-settime", "2147483647", "1"); /* disarm */
+    delete_timer(w.tid);
+    return ret;
+}
+
+int timer_settime_window(void)
+{
+    char pidarg[16];
+    int r = 0;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3 || inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    if (test_pin_mask(SETTIME_WINDOW_SECOND_MASK) != 0) {
+        test_fail("timer settime window fixture", "this thread could not be pinned");
+        return 0;
+    }
+    for (int i = 0; i < SETTIME_WINDOW_TRIES && r == 0; i++)
+        r = settime_window_try(pidarg);
+    if (r == 0)
+        test_fail("timer settime window fixture", "no try had the second settime inside the hold");
+    (void) test_pin_mask(~0U);
     return 0;
 }

@@ -17,7 +17,7 @@ instance-ordering rule.
 | 1 | `LOCK_CLASS_TURNSTILE` | sync-chain wait queues | Per-key chains in `kernel/sync/wait.c`; may hand off to scheduler blocking paths. |
 | 2 | `LOCK_CLASS_TURNSTILE_OWNER` | owner-held PI turnstile lists | Acquired after a sync-chain lock; dropped before scheduler priority adjustments. |
 | 3 | `LOCK_CLASS_SCHED` | per-CPU dispatch | `kdispatch_t` is the per-CPU runqueue state.  Multiple scheduler locks are ordered by stable dispatch address / hart id. |
-| 4 | `LOCK_CLASS_TIMER` | timer queues | Timer queue mutation only. |
+| 4 | `LOCK_CLASS_TIMER` | timer queues, per-timer `ktimer_t.lock` | Timer queue mutation; `ksys_timer_settime` holds a timer's own lock across its read, deactivation and rearm, taken before `timer_wheel_slock`. |
 | 5 | `LOCK_CLASS_INTREVENT` | interrupt event queues | IRQ attach/detach and event delivery metadata. |
 | 6 | `LOCK_CLASS_PROCVEC` | process vectors | Lookup namespace before channel/connect object locks. |
 | 7 | `LOCK_CLASS_CHANNEL` | channel object | Message receive queues and channel scalar state. |

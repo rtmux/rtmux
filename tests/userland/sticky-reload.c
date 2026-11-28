@@ -64,6 +64,10 @@ struct sr_ctl {
     atomic_int plain;  /* stat reports the file without S_ISVTX */
     atomic_int size;   /* range server: the file size, when not 0 */
     atomic_int fresh;  /* each roottask mmap gets a mapping (an object) of its own */
+    atomic_int statfail; /* stat fails with EIO */
+    atomic_int dir;    /* stat reports a directory */
+    atomic_int ino;    /* stat reports this inode, when not 0 */
+    atomic_int mapocbs; /* bindings roottask's mmaps made, not yet closed */
 };
 
 static struct sr_ctl *sr_map_ctl(int create)
@@ -126,17 +130,24 @@ static int sr_close_ocb(ioserv_context_t *ctp, void *reserved, void *ocb)
 {
     (void) ctp;
     (void) reserved;
+    if (*(int *) ocb)
+        atomic_fetch_sub(&sr_server_ctl->mapocbs, 1);
     free(ocb);
     return EOK;
 }
 
 static int sr_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
 {
+    int ino = atomic_load(&sr_server_ctl->ino);
+
     (void) ocb;
+    if (atomic_load(&sr_server_ctl->statfail))
+        return EIO;
     memset(&msg->o, 0, sizeof msg->o);
-    msg->o.st_ino = 7;
+    msg->o.st_ino = ino ? (ino_t) ino : 7;
     msg->o.st_dev = 0x4b86;
-    msg->o.st_mode = S_IFREG | (atomic_load(&sr_server_ctl->plain) ? 0 : S_ISVTX) | 0644;
+    msg->o.st_mode = (atomic_load(&sr_server_ctl->dir) ? S_IFDIR : S_IFREG) |
+                     (atomic_load(&sr_server_ctl->plain) ? 0 : S_ISVTX) | 0644;
     msg->o.st_nlink = 1;
     msg->o.st_size = (off_t) sr_size();
     msg->o.st_mtime = atomic_load(&sr_server_ctl->mtime);
@@ -186,6 +197,8 @@ static int sr_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *ocb)
             free(map_ocb);
             return err;
         }
+        *(int *) map_ocb = 1;
+        atomic_fetch_add(&sr_server_ctl->mapocbs, 1);
         if (!fresh)
             sr_mapping_coid = ctp->info.coid;
     }
@@ -527,16 +540,18 @@ static int sr_map_unmap(void)
     return munmap(p, SR_PAGE);
 }
 
-/* Wait, for ms milliseconds at most, until mmapfd.objects is want. */
-static int sr_wait_objects(long want, int ms)
+/* Wait, for ms milliseconds at most, until the kstats gauge key is want. */
+static int sr_wait_kstat(const char *key, long want, int ms)
 {
     for (int i = 0; i < ms / 10; i++) {
-        if (kstats_value("mmapfd.objects") == want)
+        if (kstats_value(key) == want)
             return 1;
         sleep_ms(10);
     }
-    return kstats_value("mmapfd.objects") == want;
+    return kstats_value(key) == want;
 }
+
+#define sr_wait_objects(want, ms) sr_wait_kstat("mmapfd.objects", (want), (ms))
 
 #define SR_WINDOW_MS 1500
 
@@ -634,4 +649,146 @@ out:
     (void) munmap(ctl, SR_PAGE);
     (void) shm_unlink(SR_CTL);
     return ret;
+}
+
+/* Map one page of the file and unmap it at once. Returns the errno of a failed
+ * open or mmap, or 0 when the mapping was made.
+ */
+static int sr_map_errno(void)
+{
+    int fd = open(SR_FILE, O_RDONLY), err;
+    void *p;
+
+    if (fd == -1)
+        return errno;
+    p = mmap(NULL, SR_PAGE, PROT_READ, MAP_SHARED, fd, 0);
+    err = p == MAP_FAILED ? errno : 0;
+    (void) close(fd);
+    if (p != MAP_FAILED)
+        (void) munmap(p, SR_PAGE);
+    return err;
+}
+
+/* Check that roottask refuses an mmap of the file with ENOTSUP. */
+static void sr_check_refused(const char *what)
+{
+    int err = sr_map_errno();
+    char detail[32];
+
+    snprintf(detail, sizeof detail, "mmap errno %d", err);
+    check(err == ENOTSUP, what, detail);
+}
+
+/* sticky_open_errors: an mmap that roottask refuses after it found or made the
+ * file's object (the file's stat fails, the file is a directory, or its inode
+ * changed) leaves the object to the cleaner: vm_open_fd's unlock drops the last
+ * reference, which puts the object on the zombie list.
+ *
+ * The object holds roottask's connection to the file server. A stat failure or
+ * a directory refuses a new object, which must be freed with its connection; an
+ * inode change refuses a sticky zombie the mmap took off the zombie list, which
+ * must go back there.
+ */
+void test_sticky_open_errors(void)
+{
+    struct sr_ctl *ctl;
+    pid_t server = -1;
+    char detail[192];
+    long objects0 = -1, root0 = -1, zombies1 = -1, zombies, objects = -1, root = -1;
+    int sticky = 0;
+
+    (void) shm_unlink(SR_CTL);
+    if (!(ctl = sr_map_ctl(1))) {
+        test_fail("sticky open errors fixture", "no control page");
+        return;
+    }
+    atomic_store(&ctl->mtime, 1000);
+    atomic_store(&ctl->version, 'A');
+    atomic_store(&ctl->plain, 1);
+    atomic_store(&ctl->fresh, 1);
+    /* Zombies earlier tests left would be freed under the exact counts below. */
+    if (!sr_wait_kstat("mmapfd.zombies", 0, 5000)) {
+        test_fail("sticky open errors fixture", "earlier zombies were not freed");
+        goto out;
+    }
+    server = sr_spawn("server");
+    if (server == -1 || !test_wait_flag(&ctl->ready, 1, SR_WAIT_MS)) {
+        test_fail("sticky open errors fixture", "the file server did not start");
+        goto out;
+    }
+    objects0 = kstats_value("mmapfd.objects");
+    root0 = kstats_value("roottask.connections");
+
+    /* A new object for each mmap, refused before anything maps it. */
+    atomic_store(&ctl->statfail, 1);
+    sr_check_refused("sticky open errors refuses a file whose stat fails");
+    atomic_store(&ctl->statfail, 0);
+    atomic_store(&ctl->dir, 1);
+    sr_check_refused("sticky open errors refuses a directory");
+    atomic_store(&ctl->dir, 0);
+
+    for (int i = 0; i < 250; i++) {
+        objects = kstats_value("mmapfd.objects");
+        root = kstats_value("roottask.connections");
+        if (objects >= 0 && objects <= objects0 && root >= 0 && root <= root0)
+            break;
+        sleep_ms(20);
+    }
+    /* At or below the baseline: an unrelated object freed meanwhile lowers it. */
+    snprintf(detail, sizeof detail, "mmapfd.objects %ld -> %ld, roottask.connections %ld -> %ld",
+             objects0, objects, root0, root);
+    check(objects0 >= 0 && root0 >= 0 && objects >= 0 && objects <= objects0 && root >= 0 &&
+              root <= root0,
+          "sticky open errors frees the refused objects and their connections", detail);
+
+    /* A sticky zombie, found again by an mmap that sees another inode. */
+    atomic_store(&ctl->fresh, 0);
+    atomic_store(&ctl->plain, 0);
+    if (sr_map_unmap() != 0) {
+        test_fail("sticky open errors fixture", "the sticky mapping failed");
+        goto out;
+    }
+    sticky = 1;
+    zombies1 = kstats_value("mmapfd.zombies");
+    atomic_store(&ctl->ino, 8);
+    sr_check_refused("sticky open errors refuses a changed inode");
+    zombies = kstats_value("mmapfd.zombies");
+    snprintf(detail, sizeof detail, "mmapfd.zombies %ld -> %ld", zombies1, zombies);
+    check(zombies1 > 0 && zombies == zombies1,
+          "sticky open errors puts the refused zombie back on the list", detail);
+
+out:
+    /* Not sticky now: one more mapping of the object lets it go. */
+    atomic_store(&ctl->statfail, 0);
+    atomic_store(&ctl->dir, 0);
+    atomic_store(&ctl->ino, 0);
+    atomic_store(&ctl->plain, 1);
+    atomic_store(&ctl->fresh, 0);
+    if (sticky) {
+        if (sr_map_unmap() != 0 || !sr_wait_kstat("mmapfd.zombies", 0, 5000))
+            test_fail("sticky open errors cleanup", "the sticky object stayed");
+    }
+    /* The cleaner closes an object's connection after it counts the object
+     * freed: wait for both while the server, and so the channel, is alive.
+     */
+    for (int i = 0; objects0 >= 0 && i < 250; i++) {
+        root = kstats_value("roottask.connections");
+        if (atomic_load(&ctl->mapocbs) == 0 && root >= 0 && root <= root0)
+            break;
+        sleep_ms(20);
+    }
+    if (objects0 >= 0) {
+        /* The server's own count is exact; the gauge can drop for others. */
+        snprintf(detail, sizeof detail,
+                 "server mapping bindings %d, roottask.connections %ld -> %ld",
+                 atomic_load(&ctl->mapocbs), root0, root);
+        check(atomic_load(&ctl->mapocbs) == 0 && root0 >= 0 && root >= 0 && root <= root0,
+              "sticky open errors leaves no roottask connection behind", detail);
+    }
+    if (server != -1) {
+        (void) kill(server, SIGKILL);
+        (void) waitpid(server, NULL, 0);
+    }
+    (void) munmap(ctl, SR_PAGE);
+    (void) shm_unlink(SR_CTL);
 }

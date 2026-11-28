@@ -163,8 +163,8 @@ void __rtmux_syschan_init(void)
     __rtmux_syschan_chid = chid;
 
     /* Connect to roottask to register the system channel */
-    coid = connect_attach(0, ROOTTASK_PID, ROOTTASK_CHID,
-                          RTMUX_SIDE_CHANNEL | RTMUX_FLG_COF_CLOEXEC, 0);
+    coid =
+        connect_attach(0, ROOTTASK_PID, ROOTTASK_CHID, RTMUX_SIDE_CHANNEL, 0);
     if (coid == -1)
         return;
 

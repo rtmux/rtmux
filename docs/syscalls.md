@@ -60,6 +60,16 @@ also returns the realtime default for an unmarked base form.
 For mutex and condition attributes, `RTMUX_SYNC_ATTR_FLAGS_ALL` identifies the
 defined flag and type-field bits; undefined bits and undefined attribute type
 encodings fail with `EINVAL` before the synchronization word is initialized.
+The type field is a value, not a set of bits. A mutex gets priority
+inheritance (protocol 0) only from an attribute of type `RTMUX_ATTR_MUTEX`;
+with any other type, `RTMUX_ATTR_RWLOCK` included, a protocol of
+`PTHREAD_PRIO_INHERIT` reads like a zero-filled attribute and creates a
+`PTHREAD_PRIO_NONE` mutex. Other protocols are not affected by the type.
+A process-shared mutex must use `PTHREAD_PRIO_NONE`: `pthread_mutex_init`
+returns `ENOTSUP` for a process-shared attribute with `PTHREAD_PRIO_INHERIT` or
+`PTHREAD_PRIO_PROTECT`. That check is in libc: `sync_type_create` does not
+refuse the combination, so a direct caller gets a cross-process PI or PP mutex,
+which is unsupported.
 
 `__clock_period` requires its reserved argument to be zero. A nonzero value
 returns `EINVAL` before copying out the current period or changing it.
@@ -81,10 +91,26 @@ current thread timeout.
 the connection. Its defined bits are CLOEXEC and REVOKE_SEND.
 
 Interrupt attachment rejects undefined flag bits before creating an attachment.
-An EXCLUSIVE attachment needs an empty level, and no attachment joins a level
-that holds an exclusive one; either conflict fails with `EBUSY`. Thread and
-event attachments share a level freely otherwise, up to the attach limit
-(`EAGAIN`).
+An event attachment takes only the event types the interrupt path delivers,
+`SIGEV_NONE`, `SIGEV_NOTIFICATION` and `SIGEV_UNBLOCK`; any other fails with
+`EINVAL`.
+An EXCLUSIVE attachment needs a level with no other occupant, and no attachment
+joins a level that holds an exclusive one; either conflict fails with `EBUSY`.
+The kernel placeholder on a PREATTACH level is no occupant. Thread and event
+attachments share a level freely otherwise, up to 32 entries per level, the
+placeholder included (`EAGAIN`). A synthetic hook vector takes only a kernel
+callback, so attaching to one, masking or unmasking it fails with `EINVAL`
+(after the privilege and argument checks, which fail first as for any vector).
+
+`__interrupt_mask` and `__interrupt_unmask` change the level's mask count and,
+when the id names an attachment, that attachment's own count. A named
+attachment must belong to the caller's process (`EPERM`) and be on the level
+the vector names (`EINVAL`); an id that names no attachment, such as -1,
+changes the level count alone.
+
+A `RTMUX_INTR_FLAGS_PROCESS` attachment outlives the thread that made it: when
+that thread exits it passes to another live thread of the process, and is
+detached when none is left to take it.
 
 Timer settime flags are zero, for a relative time, or `TIMER_ABSTIME`, the only
 defined bit; any other bit is rejected. Timer info accepts SEARCH and

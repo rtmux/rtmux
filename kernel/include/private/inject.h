@@ -420,6 +420,33 @@ enum {
  */
 #define INJECT_OP_STALL_IRQ_DISPATCH 61
 
+/* Give a started test process the DEBUG capability for privileged-call tests.
+ */
+#define INJECT_OP_GRANT_DEBUG_CAP 62
+
+/* PIN_COUNT(pid, tid << 32 | mode): mode 1 raises the lifetime pin count of
+ * thread tid (as pthread_t) of pid from 0 to its ceiling, so every later
+ * tthread_pin of it fails with EAGAIN; mode 0 lowers it from the ceiling back
+ * to 0; mode 2 only checks that it is 0. EBUSY if the count is not the one the
+ * mode expects, ESRCH once the thread has left its process's thread vector, as
+ * the call's status in ret. Restore before the thread exits: its reap waits for
+ * the count to reach 0, and once it has left the vector no mode finds it, so a
+ * saturated thread that exits or is killed spins its reap for good. Saturate
+ * only a thread that joins no thread meanwhile: thread_destroy and
+ * ksys_thread_detach crash() when they cannot pin the joiner.
+ */
+#define INJECT_OP_PIN_COUNT 63
+#define INJECT_PIN_RESTORE 0
+#define INJECT_PIN_SATURATE 1
+#define INJECT_PIN_IDLE 2
+
+/* STALL_TIMER_SETTIME(pid, ms): the next timer_settime in process pid spins for
+ * ms milliseconds once it has taken the timer off the wheel and before it puts
+ * it back, so another settime of the same timer lands in between. SITE_STATUS
+ * reports whether it was taken; SITE_RELEASE ends it.
+ */
+#define INJECT_OP_STALL_TIMER_SETTIME 64
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -448,6 +475,7 @@ enum inject_site {
     STALL_INJECT_SNAPSHOT,
     STALL_TIMEOUT_START,
     STALL_IRQ_DISPATCH,
+    STALL_TIMER_SETTIME,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

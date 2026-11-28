@@ -102,7 +102,7 @@ void rdecl timer_free(process_t *, ktimer_t *);
 void rdecl timer_period(void);
 void rdecl timer_remaining(ktimer_t *tip, struct _itimer *left);
 int rdecl timer_past(int clockid, int flags, uint64_t *firetime);
-void rdecl timer_activate(ktimer_t *tip);
+void rdecl timer_activate_unlock(ktimer_t *tip);
 int rdecl timer_deactivate(ktimer_t *tip);
 void rdecl timer_next(uint64_t *nexttime);
 void rdecl timer_next_deadline(uint64_t *nexttime);

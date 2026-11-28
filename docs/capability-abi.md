@@ -52,6 +52,17 @@ takes only the low 8 bits of an explicit `sigev_priority` and ignores the rest;
 Thread creation accepts the defined detach, scheduling, scope and initial
 cancellation attribute bits, and rejects other attribute flag bits before
 creating a thread. Process contention scope remains unsupported.
+The private debug-attach call accepts 0, `_DEBUG_FLAG_RLC`, `_DEBUG_FLAG_KLC`
+or both. Its errors come in this order: `EPERM` without `RTMUX_PRIV_CAP_DEBUG`
+(from the private-call dispatch), `EINVAL` for any other flag bit, then
+`ESRCH` for a missing pid, `EINVAL` for roottask's pid, `ENOMEM` when no
+debugger object is left, and `EBUSY` for a process that already has a
+debugger. Callers that passed an undefined bit previously had it stored, or
+saw `ESRCH` or `EBUSY` for it.
+`connect_attach` with `RTMUX_SIDE_CHANNEL` in its index takes the first free
+side-channel id, so the index must be exactly `RTMUX_SIDE_CHANNEL`; any other
+bit beside it fails with `EINVAL` before a connection is made, where it used
+to be dropped. Connection flags go in the flags argument.
 
 Capability is authority; namespace is presentation. A path, pid, uid, gid,
 global chid, or guessed integer can select a presentation object, but it cannot

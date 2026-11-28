@@ -88,29 +88,39 @@ int rdecl interrupt_detach_entry(process_t *prp, unsigned index)
 /* Release the interrupt entries of prp that the teardown of thread thp ends.
  * With no active thread left that is every entry; otherwise the entries bound
  * to thp, except a process-wide (RTMUX_INTR_FLAGS_PROCESS) one, which moves to
- * prp->valid_thp. One pass over prp's own list under its vec_slock claims the
- * entries to release onto a private list (reusing proc_next), and they are
- * released with the lock dropped: release masks the level, flushes the
- * interrupt queues and frees the soul, none of which may run under a PROCVEC
- * lock. The cost follows the process's own attach count, not the system's.
+ * a live thread of prp (interrupt_heir_locked), or is released when none can
+ * take it. The pass holds intr_attach_slock as well, so a query or a mask that
+ * reads an entry's thread under that lock never sees one being retargeted. One
+ * pass over prp's own list under its vec_slock claims the entries to release
+ * onto a private list (reusing proc_next), and they are released with the lock
+ * dropped: release masks the level, flushes the interrupt queues and frees the
+ * soul, none of which may run under a PROCVEC lock. The cost follows the
+ * process's own attach count, not the system's.
  */
 void rdecl interrupt_detach_owned(process_t *prp, thread_t *thp)
 {
     interrupt_t *itp, *next, *dead = NULL;
 
+    kspinlock_lock(&intr_attach_slock);
     kspinlock_lock(&prp->vec_slock);
     for (itp = prp->interrupts; itp; itp = next) {
+        thread_t *heir = NULL;
+
         next = INTR_SOUL(itp)->proc_next;
-        if (prp->num_active_threads == 0 ||
-            (itp->thread == thp && !(itp->flags & RTMUX_INTR_FLAGS_PROCESS))) {
-            interrupt_proc_unlink_locked(itp);
-            INTR_SOUL(itp)->proc_next = dead;
-            dead = itp;
-        } else if (itp->thread == thp) {
-            itp->thread = prp->valid_thp;
+        if (prp->num_active_threads != 0 && itp->thread != thp)
+            continue;
+        if (prp->num_active_threads != 0 &&
+            (itp->flags & RTMUX_INTR_FLAGS_PROCESS) &&
+            (heir = interrupt_heir_locked(prp, thp))) {
+            itp->thread = heir;
+            continue;
         }
+        interrupt_proc_unlink_locked(itp);
+        INTR_SOUL(itp)->proc_next = dead;
+        dead = itp;
     }
     kspinlock_unlock(&prp->vec_slock);
+    kspinlock_unlock(&intr_attach_slock);
 
     for (itp = dead; itp; itp = next) {
         next = INTR_SOUL(itp)->proc_next;

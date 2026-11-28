@@ -65,6 +65,16 @@ static atomic_int released[NENT];
 static process_t *release_prp;
 
 /* Released with the owner's list lock dropped, once per entry. */
+/* Stand-ins for the kernel's attachment lock and heir pick: the heir here is
+ * prp->valid_thp, which is what these tests set up.
+ */
+static kspinlock_t intr_attach_slock = {.m = PTHREAD_MUTEX_INITIALIZER};
+static thread_t *interrupt_heir_locked(process_t *prp, thread_t *dying)
+{
+    (void) dying;
+    return prp->valid_thp;
+}
+
 static void interrupt_release(process_t *prp, interrupt_t *itp)
 {
     interrupt_soul_t *isp = INTR_SOUL(itp);

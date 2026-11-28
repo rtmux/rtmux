@@ -160,10 +160,12 @@ void rdecl interrupt_init()
 /* Admit a new attachment to a level and find where it links in.
  *
  * Walks the level queue once, counting the attachments and noting an exclusive
- * one. An attachment that asks for RTMUX_INTR_FLAGS_EXCLUSIVE needs an empty
- * level, and no attachment joins a level that already holds an exclusive one;
- * either conflict is EBUSY. Otherwise the existing attach limit applies.
- * Callers hold intr_attach_slock, or run single-hart at boot. Parameters:
+ * one. An attachment that asks for RTMUX_INTR_FLAGS_EXCLUSIVE needs a level
+ * with no other occupant, and no attachment joins a level that already holds an
+ * exclusive one; either conflict is EBUSY. The placeholder a PREATTACH level
+ * carries from boot is no occupant, though it counts toward the limit of
+ * INTR_LEVEL_ATTACH_MAX entries per level (EAGAIN). Callers hold
+ * intr_attach_slock, or run single-hart at boot. Parameters:
  *   ilp    : level being attached to
  *   flags  : RTMUX_INTR_FLAGS_* of the new attachment
  *   ownerp : receives the link to publish at (head, or tail with FLAGS_END)
@@ -176,16 +178,19 @@ static int interrupt_level_admit(intr_level_t *ilp,
     interrupt_t **owner = &ilp->queue;
     interrupt_t *itp;
     unsigned count = 0;
+    unsigned occupants = 0;
 
     while ((itp = *owner)) {
         if (itp->flags & RTMUX_INTR_FLAGS_EXCLUSIVE)
             return EBUSY;
+        if (itp->handler != dummy_handler)
+            ++occupants;
         ++count;
         owner = &itp->next;
     }
-    if (count && (flags & RTMUX_INTR_FLAGS_EXCLUSIVE))
+    if (occupants && (flags & RTMUX_INTR_FLAGS_EXCLUSIVE))
         return EBUSY;
-    if (count > INTR_LEVEL_ATTACH_MAX)
+    if (count >= INTR_LEVEL_ATTACH_MAX)
         return EAGAIN;
     *ownerp = (flags & RTMUX_INTR_FLAGS_END) ? owner : &ilp->queue;
     return EOK;
@@ -215,8 +220,8 @@ static void interrupt_level_publish(interrupt_t **owner, interrupt_t *itp)
  *                          interrupt_wait() when the interrupt fires;
  *   event: the trap handler delivers a copy of "*event" inline through
  *          sigevent_deliver_inline(), with no softirq or workqueue handoff.
- *          The caller has rejected SIGEV_THREAD (thread_create is unsafe from
- *          trap context) and SIGEV_INTR (sigevent_exe does not deliver it).
+ *          The caller has rejected every kind but SIGEV_NONE,
+ *          SIGEV_NOTIFICATION and SIGEV_UNBLOCK, which the trap path delivers.
  * The calling thread's process owns the attachment (cleanup on exit). Takes no
  * lock. Parameters:
  *   level   : internal interrupt level
@@ -394,6 +399,8 @@ int rdecl interrupt_attach(unsigned level,
     return id;
 }
 
+static inline int interrupt_mask_locked(unsigned level, interrupt_t *itp);
+
 /* Unlink an attachment from interrupt_vector and its level queue.
  *
  * Masks the level (and clears any per-hart PLIC owner) if it was the last
@@ -405,6 +412,8 @@ int rdecl interrupt_attach(unsigned level,
  */
 static void interrupt_detach_unlink(interrupt_t *itp)
 {
+    bool last = false;
+
     /* Remove the entry from the interrupt vector. */
     if (vector_rem(&interrupt_vector, (unsigned) itp->id) != itp)
         crash();
@@ -424,9 +433,20 @@ static void interrupt_detach_unlink(interrupt_t *itp)
             }
         }
 #endif
-        (void) interrupt_mask(itp->level, NULL);
+
+        /* Mask, reset the count and unlink in one intr_slock section, the one
+         * interrupt_mask_claim reads the queue and counts its mask in: a claim
+         * then sees either the entry and the count it masks, or the empty queue
+         * with the level masked once, and holds its mask back.
+         */
+        interrupt_lock(&intr_slock);
+        (void) interrupt_mask_locked(itp->level, NULL);
         interrupt_level[itp->level].mask_count = 1;
         itp->mask_count = 0;
+        LINK1_REM(interrupt_level[itp->level].queue, itp, interrupt_t);
+        intrspin_release(&intr_slock);
+        interrupt_enable_unnested();
+        last = true;
         /* Per-hart pinning: drop the recorded owner so a subsequent re-attach
          * of this PLIC source starts from a clean slate. Weak-linked: on
          * non-PLIC arches the symbol is absent and the call is skipped.
@@ -450,7 +470,8 @@ static void interrupt_detach_unlink(interrupt_t *itp)
     /* Remove interrupt handler from the interrupt table. NOTE: We're assuming
      * that LINK1_REM is unlinking atomicly
      */
-    LINK1_REM(interrupt_level[itp->level].queue, itp, interrupt_t);
+    if (!last)
+        LINK1_REM(interrupt_level[itp->level].queue, itp, interrupt_t);
 }
 
 /* Free an attachment that interrupt_detach_unlink() took out.
@@ -479,6 +500,55 @@ static void interrupt_reap(process_t *prp, interrupt_t *itp)
         _sfree(itp->area, sizeof(struct sigevent));
     }
     object_free(prp, &interrupt_souls, itp);
+}
+
+/* Report whether a thread of prp can take over a dying thread's attachment.
+ *
+ * It must be a published entry of prp->threads that is not STATE_DEAD. A dying
+ * thread is STATE_DEAD (unready) and flags its slot before its own exit walk
+ * takes intr_attach_slock, so a thread seen live here, under that lock, walks
+ * every slot after this retarget and releases or passes the attachment in turn.
+ * A flagged slot that is not STATE_DEAD is a thread counted active that has not
+ * yet run its birth (thread_create flags it after counting it, and the thread
+ * clears the flag when it first runs): it can no longer fail to be made, so it
+ * takes the attachment, or a process left with only such threads would lose it.
+ * An unflagged CREATING thread is refused: it is not counted yet, and a create
+ * that fails at that point frees it with no exit walk. The caller holds
+ * intr_attach_slock and prp->vec_slock. Parameters:
+ *   thp     : a published entry of prp->threads
+ *   flagged : non-zero when its slot is flagged
+ *   dying   : the thread giving the attachment up
+ * Return value: non-zero when thp may take it.
+ */
+static int interrupt_heir_ok(thread_t *thp, int flagged, thread_t *dying)
+{
+    return thp != dying &&
+           __atomic_load_n(&thp->state, __ATOMIC_ACQUIRE) != STATE_DEAD &&
+           (flagged ||
+            !(__atomic_load_n(&thp->internal_flags, __ATOMIC_ACQUIRE) &
+              RTMUX_ITF_CREATING));
+}
+
+/* Pick the thread a dying thread's RTMUX_INTR_FLAGS_PROCESS attachment passes
+ * to: the first thread of prp that interrupt_heir_ok() takes. prp->valid_thp is
+ * not used: it can be NULL while threads are starting, or a thread exiting at
+ * the same time that has already walked past the slot. The caller holds
+ * intr_attach_slock and prp->vec_slock (interrupt_detach_owned). Parameters:
+ *   prp   : the process
+ *   dying : the thread giving the attachment up
+ * Return value: the heir, or NULL when no thread can take it.
+ */
+thread_t *rdecl interrupt_heir_locked(process_t *prp, thread_t *dying)
+{
+    for (unsigned i = 0; i < prp->threads.nentries; ++i) {
+        uintptr_t slot = (uintptr_t) VEC(&prp->threads, i);
+        thread_t *thp = VECAND(slot, ~(uintptr_t) 3);
+
+        if (thp && !(slot & 1) &&
+            interrupt_heir_ok(thp, (slot & 2) != 0, dying))
+            return thp;
+    }
+    return NULL;
 }
 
 /* Release an interrupt entry already claimed off its owner's list
@@ -544,29 +614,19 @@ void *rdecl interrupt_query_snapshot(unsigned index,
     return iep;
 }
 
-/* Mask an interrupt level, first recording a controller claim to complete.
+/* Take one mask on a level inside an intr_slock section.
  *
  * Increments the level's (and optionally the entry's) mask count, masks the
  * hardware on the 0->1 transition, and broadcasts the mask to other harts when
- * the controller requires it. A claim irq > 0 is recorded (plic_record_claim)
- * under the same intr_slock section as the mask, so no unmask can fall between
- * the two: the unmask that drops this mask is the one that completes this
- * claim. Parameters:
+ * the controller requires it. The caller holds intr_slock. Parameters:
  *   level : internal interrupt level
  *   itp   : entry whose per-attach mask count to bump (may be NULL)
- *   irq   : controller claim to record, or 0 for none
  * Return value: the level's new mask count.
  */
-int rdecl interrupt_mask_claim(unsigned level, interrupt_t *itp, int irq)
+static inline int interrupt_mask_locked(unsigned level, interrupt_t *itp)
 {
-    extern __attribute__((weak)) void plic_record_claim(int irq);
-    intr_level_t *ilp;
-    int new;
+    intr_level_t *ilp = &interrupt_level[level];
 
-    ilp = &interrupt_level[level];
-    interrupt_lock(&intr_slock);
-    if (irq > 0 && plic_record_claim)
-        plic_record_claim(irq);
     if (itp) {
         ++itp->mask_count;
     }
@@ -585,19 +645,66 @@ int rdecl interrupt_mask_claim(unsigned level, interrupt_t *itp, int irq)
         }
 #endif
     }
-    new = ilp->mask_count; /* snarf before intrs enabled, avoid races */
+    return ilp->mask_count;
+}
+
+/* Record a controller claim, mask its level and read the level queue, all in
+ * one intr_slock section: the PLIC dispatch's entry to the level.
+ *
+ * With the claim recorded (plic_record_claim) under the same section as the
+ * mask, no unmask can fall between the two: the unmask that drops this mask is
+ * the one that completes this claim. An attachment is published before the
+ * intr_slock section that unmasks its level, so the queue read here holds every
+ * attachment whose unmask came first, and one whose unmask comes later finds
+ * this claim recorded and completes it. Read outside the section, the queue
+ * could be the empty one a concurrent attach was about to fill, or an entry a
+ * detach and reattach then replaced, and the new attachment would wait on a
+ * level this dispatch masked. Parameters:
+ *   level : internal interrupt level
+ *   irq   : controller claim to record
+ * Return value: the level queue head, for the dispatch to walk.
+ */
+interrupt_t *rdecl interrupt_mask_claim(unsigned level, int irq)
+{
+    extern __attribute__((weak)) void plic_record_claim(int irq);
+    intr_level_t *ilp = &interrupt_level[level];
+    interrupt_t *queue;
+
+    interrupt_lock(&intr_slock);
+    if (plic_record_claim)
+        plic_record_claim(irq);
+    queue = ilp->queue;
+
+    /* No attachment: the last one was detached after the claim was taken, and
+     * the detach left the level masked once. Counting this mask too would leave
+     * a NO_UNMASK attachment's first unmask short of the hardware, with the
+     * claim still outstanding. The level stays masked, and the unmask that next
+     * drops its count to zero completes the claim recorded above.
+     */
+    if (queue || ilp->mask_count == 0)
+        (void) interrupt_mask_locked(level, NULL);
 
     /* Unnested: the PLIC dispatch masks the level from inside the trap handler.
      */
     intrspin_release(&intr_slock);
     interrupt_enable_unnested();
-    return new;
+    return queue;
 }
 
-/* Mask an interrupt level; interrupt_mask_claim() with no claim. */
+/* Mask an interrupt level; see interrupt_mask_locked(). Parameters:
+ *   level : internal interrupt level
+ *   itp   : entry whose per-attach mask count to bump (may be NULL)
+ * Return value: the level's new mask count.
+ */
 int rdecl interrupt_mask(unsigned level, interrupt_t *itp)
 {
-    return interrupt_mask_claim(level, itp, 0);
+    int new;
+
+    interrupt_lock(&intr_slock);
+    new = interrupt_mask_locked(level, itp);
+    intrspin_release(&intr_slock);
+    interrupt_enable_unnested();
+    return new;
 }
 
 /* Drop n masks from an interrupt level.

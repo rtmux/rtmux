@@ -41,7 +41,8 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_SCHED_SET_DISPLACED || op == INJECT_OP_PTE_PROBE ||
            op == INJECT_OP_MANIP_PARTIAL || op == INJECT_OP_PRIO_SETTLE_STATS ||
            op == INJECT_OP_XFER_STATS || op == INJECT_OP_RCU_STALL_WAITS ||
-           op == INJECT_OP_KPAGE_ZERO_STATUS || op == INJECT_OP_ARM_QUERY;
+           op == INJECT_OP_KPAGE_ZERO_STATUS || op == INJECT_OP_ARM_QUERY ||
+           op == INJECT_OP_PIN_COUNT;
 }
 
 atomic_ullong inject_spin_state;
@@ -208,6 +209,7 @@ static struct {
     [STALL_INJECT_SNAPSHOT] = {.pid = -1},
     [STALL_TIMEOUT_START] = {.pid = -1},
     [STALL_IRQ_DISPATCH] = {.pid = -1},
+    [STALL_TIMER_SETTIME] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -250,6 +252,45 @@ static int inject_poke(uint64_t pid, uint64_t arg)
     tthread_unpin(thp);
     return EOK;
 }
+
+/* PIN_COUNT: move or check the pin count of thread tid (pthread_t) of pid. The
+ * thread is not pinned for this, as that would change the count; vec_slock
+ * keeps the thread vector from being regrown under the lookup, and the RCU read
+ * section keeps the thread from being freed. A thread its reap has only marked
+ * invalid is still found: ESRCH means it has left the vector.
+ */
+static int inject_pin_count(uint64_t pid, uint64_t arg)
+{
+    unsigned tid = (unsigned) (arg >> 32), mode = (unsigned) arg;
+    unsigned from = mode == INJECT_PIN_RESTORE ? UINT_MAX : 0;
+    unsigned to = mode == INJECT_PIN_SATURATE ? UINT_MAX : 0;
+    process_t *prp;
+    thread_t *thp;
+    int ret = ESRCH;
+
+    if (pid > INT32_MAX || tid == 0 || mode > INJECT_PIN_IDLE)
+        return EINVAL;
+    prp = lookup_pid_rcu((pid_t) pid);
+    if (prp) {
+        kspinlock_lock(&prp->vec_slock);
+        thp = vector_lookup2(&prp->threads, tid - 1);
+        if (thp && TYPE_MASK(thp->type) == TYPE_THREAD && thp->tid == tid - 1) {
+            if (mode == INJECT_PIN_IDLE)
+                ret = __atomic_load_n(&thp->pin_count, __ATOMIC_ACQUIRE) ? EBUSY
+                                                                         : EOK;
+            else if (__atomic_compare_exchange_n(&thp->pin_count, &from, to, 0,
+                                                 __ATOMIC_ACQ_REL,
+                                                 __ATOMIC_RELAXED))
+                ret = EOK;
+            else
+                ret = EBUSY;
+        }
+        kspinlock_unlock(&prp->vec_slock);
+    }
+    rcu_sched_read_unlock();
+    return ret;
+}
+
 static atomic_uint stall_ready_tid;  /* and the STALL_READY site */
 static atomic_uint stall_switch_tid; /* and the STALL_SWITCH site */
 static atomic_uint stall_timer_tid;  /* and the STALL_TIMER_FIRE site */
@@ -812,6 +853,12 @@ void inject_thread_create_published(const process_t *prp)
     inject_stall_once(STALL_THREAD_CREATE, prp, NULL);
 }
 
+/* Called by timer_settime with the timer off the wheel and its lock held. */
+void inject_timer_settime_window(const process_t *prp)
+{
+    inject_stall_once(STALL_TIMER_SETTIME, prp, NULL);
+}
+
 /* Whether the reply that just removed an unblock notification restarts as if a
  * preemption were pending: once, for the armed pid, after the 1 ms stall that
  * arming a stall site costs.
@@ -1224,6 +1271,9 @@ void kext_debug_inject(void *data)
     case INJECT_OP_POKE:
         ret = inject_poke(arg0, arg1);
         break;
+    case INJECT_OP_PIN_COUNT:
+        ret = inject_pin_count(arg0, arg1);
+        break;
     case INJECT_OP_SLOW_KPAGE_ZERO: {
         unsigned us = (unsigned) (arg1 >> 32);
         unsigned count = (unsigned) (arg1 & 0xffffffffU);
@@ -1282,6 +1332,9 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_STALL_THREAD_CREATE:
         ret = inject_stall_arm(STALL_THREAD_CREATE, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_TIMER_SETTIME:
+        ret = inject_stall_arm(STALL_TIMER_SETTIME, arg0, arg1);
         break;
     case INJECT_OP_STALL_IRQ_DISPATCH:
         /* The release target first, so a dispatch the arm lets hold already has
@@ -1610,7 +1663,8 @@ void kext_debug_inject(void *data)
         break;
     }
     case INJECT_OP_GRANT_IPC_CAP:
-    case INJECT_OP_GRANT_PA_CAP: {
+    case INJECT_OP_GRANT_PA_CAP:
+    case INJECT_OP_GRANT_DEBUG_CAP: {
         process_t *prp;
 
         if (arg0 > INT32_MAX) {
@@ -1622,9 +1676,12 @@ void kext_debug_inject(void *data)
             ret = ESRCH;
         else if (prp->flags & RTMUX_FLG_PROC_LOADING)
             ret = EBUSY; /* its start sets the capabilities, over this one */
+        else if (op == INJECT_OP_GRANT_IPC_CAP)
+            prp->priv_caps |= RTMUX_PRIV_CAP_IPC;
+        else if (op == INJECT_OP_GRANT_PA_CAP)
+            prp->priv_caps |= RTMUX_PRIV_CAP_PA;
         else
-            prp->priv_caps |= op == INJECT_OP_GRANT_IPC_CAP ? RTMUX_PRIV_CAP_IPC
-                                                            : RTMUX_PRIV_CAP_PA;
+            prp->priv_caps |= RTMUX_PRIV_CAP_DEBUG;
         rcu_sched_read_unlock();
         break;
     }

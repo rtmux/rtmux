@@ -1429,6 +1429,11 @@ int main(int argc, char *argv[])
         (void) test_rcvid_reuse();
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--debug-attach-flags")) {
+        printf("[debug_attach_flags]\n");
+        test_debug_attach_flags();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--cap-step")) {
         printf("[cap_step]\n");
         (void) test_cap_step();
@@ -1687,6 +1692,12 @@ int main(int argc, char *argv[])
                       "three harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--timer-settime-window")) {
+        printf("[timer_settime_window]\n");
+        if (timer_settime_window() == TC_EXIT_SKIP)
+            test_skip("timer_settime_window", "three harts and fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--condvar-interrupt-stale")) {
         printf("[condvar_interrupt_stale]\n");
         if (condvar_interrupt_stale() == TC_EXIT_SKIP)
@@ -1922,6 +1933,8 @@ int main(int argc, char *argv[])
         return capgate_child_keydata();
     if (argc == 2 && !strcmp(argv[1], "--pa-sizes-cap-child"))
         return capgate_child_pa_sizes();
+    if (argc == 3 && !strcmp(argv[1], "--debug-attach-cap-child"))
+        return capgate_child_debug_attach(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--cond-pi-cycle")) {
         test_cond_reacquire_cycle();
         return finish(0);

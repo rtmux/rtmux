@@ -227,6 +227,7 @@ int rdecl interrupt_attach_commit(interrupt_t *itp);
 void rdecl interrupt_attach_discard(interrupt_t *itp);
 int rdecl interrupt_detach_entry(process_t *prp, unsigned index);
 void rdecl interrupt_detach_owned(process_t *prp, thread_t *thp);
+thread_t *rdecl interrupt_heir_locked(process_t *prp, thread_t *dying);
 void rdecl interrupt_proc_link(process_t *prp, interrupt_t *itp);
 void rdecl interrupt_release(process_t *prp, interrupt_t *itp);
 struct interrupt_query_entry;
@@ -234,7 +235,7 @@ void *rdecl interrupt_query_snapshot(unsigned index,
                                      unsigned *found,
                                      struct interrupt_query_entry *snap);
 int rdecl interrupt_mask(unsigned level, interrupt_t *itp);
-int rdecl interrupt_mask_claim(unsigned level, interrupt_t *itp, int irq);
+interrupt_t *rdecl interrupt_mask_claim(unsigned level, int irq);
 int rdecl interrupt_unmask(unsigned level, interrupt_t *itp);
 int rdecl interrupt_unmask_count(unsigned level, interrupt_t *itp, unsigned n);
 int rdecl get_interrupt_level(thread_t *act, unsigned vector);
@@ -489,6 +490,7 @@ void inject_unblock_force_window(thread_t *thp);
 void inject_kpage_zero_slow(const thread_t *act);
 bool inject_kpage_zero_fail(const thread_t *act);
 void inject_thread_create_published(const process_t *prp);
+void inject_timer_settime_window(const process_t *prp);
 void inject_unblock_reply_window(const thread_t *client);
 bool inject_reply_unblock_preempt(void);
 void inject_xfer_start(const thread_t *act);
@@ -674,6 +676,10 @@ static inline bool inject_kpage_zero_fail(const thread_t *act)
     return false;
 }
 static inline void inject_thread_create_published(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_timer_settime_window(const process_t *prp)
 {
     (void) prp;
 }

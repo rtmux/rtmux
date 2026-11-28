@@ -841,6 +841,23 @@ out:
     return ret;
 }
 
+/* Kill pid and reap it within CAP_CHILD_KILL_REAP_MS: 0 once reaped, -1 on
+ * wait error, -2 if it was not reaped in time.
+ */
+static int cap_child_kill_reap(pid_t pid, int *status)
+{
+    (void) kill(pid, SIGKILL);
+    for (int ms = 0; ms < CAP_CHILD_KILL_REAP_MS; ms += 10) {
+        pid_t r = waitpid(pid, status, WNOHANG);
+        if (r == pid)
+            return 0;
+        if (r == -1 && errno != EINTR)
+            return -1;
+        sleep_ms(10);
+    }
+    return -2;
+}
+
 /* Wait for pid for at most CAP_CHILD_REAP_MS, then kill it and make a bounded
  * attempt to reap it. Return 1 on normal reap, 0 on reap after timeout, -1 on
  * wait error, and -2 if the killed child could not be reaped within the bound.
@@ -855,16 +872,7 @@ static int cap_child_reap(pid_t pid, int *status)
             return -1;
         sleep_ms(10);
     }
-    (void) kill(pid, SIGKILL);
-    for (int ms = 0; ms < CAP_CHILD_KILL_REAP_MS; ms += 10) {
-        pid_t r = waitpid(pid, status, WNOHANG);
-        if (r == pid)
-            return 0;
-        if (r == -1 && errno != EINTR)
-            return -1;
-        sleep_ms(10);
-    }
-    return -2;
+    return cap_child_kill_reap(pid, status);
 }
 
 /* This private ABI mirrors the kernel's physical-memory size query. */
@@ -960,6 +968,225 @@ static void test_pa_sizes_flags(void)
     }
 }
 
+/* This private ABI mirrors the kernel's debug-attach call. */
+struct debug_attach_test_args {
+    pid_t pid;
+    unsigned flags;
+};
+
+/* No process has this pid: lookup compares the whole pid, and the pid space
+ * stays far below it in a test boot.
+ */
+#define DEBUG_ATTACH_NO_PID ((pid_t) INT32_MAX)
+
+static long debug_attach_call(pid_t pid, unsigned flags)
+{
+    struct debug_attach_test_args a = {.pid = pid, .flags = flags};
+
+    return syscall_priv(__KSYS_PRIV_DEBUG_ATTACH, &a);
+}
+
+static long debug_detach_call(pid_t pid)
+{
+    return syscall_priv(__KSYS_PRIV_DEBUG_DETACH, &pid);
+}
+
+/* The first undefined flag bit that, ORed into base, does not make an attach
+ * to pid fail with EINVAL, or -1 if there is none. *rc gets its result.
+ */
+static int debug_attach_bad_bit(pid_t pid, unsigned base, long *rc)
+{
+    for (unsigned bit = 0; bit < sizeof(unsigned) * 8; ++bit) {
+        unsigned flag = 1u << bit;
+
+        if (!(flag & _DEBUG_FLAG_MASK) &&
+            (*rc = debug_attach_call(pid, base | flag)) != -EINVAL)
+            return (int) bit;
+    }
+    return -1;
+}
+
+/* Without the DEBUG capability every attach is EPERM, whatever its flags and
+ * pid: the capability check comes before the flag check.
+ */
+static bool debug_attach_all_eperm(pid_t target)
+{
+    static const unsigned flags[] = {0, _DEBUG_FLAG_RLC, 1u,
+                                     _DEBUG_FLAG_RLC | 1u << 31};
+    bool ok = true;
+
+    for (size_t i = 0; i < sizeof flags / sizeof flags[0]; ++i) {
+        ok &= debug_attach_call(target, flags[i]) == -EPERM;
+        ok &= debug_attach_call(DEBUG_ATTACH_NO_PID, flags[i]) == -EPERM;
+    }
+    return ok;
+}
+
+/* The debugger flags the TIDSTATUS of target reports, read through a
+ * descriptor that does not attach.
+ */
+static long debug_status_flags(pid_t target)
+{
+    procfs_status info = {.tid = 1};
+    char path[48];
+    int fd, rc;
+
+    snprintf(path, sizeof path, "/proc/%d/as", (int) target);
+    if ((fd = open(path, O_RDONLY)) < 0)
+        return -1;
+    rc = devctl(fd, DEVCTL_PROC_TIDSTATUS, &info, sizeof info, NULL);
+    (void) close(fd);
+    return rc == EOK ? (long) (info.flags & _DEBUG_FLAG_MASK) : -1;
+}
+
+/* Child fixture for test_debug_attach_flags, run against the target pid that
+ * the parent spawned (the parent kills the target, so a child that hangs while
+ * attached leaves nothing behind). Returns EXIT_SUCCESS, TC_EXIT_SKIP without
+ * fault injection, or the number of the step that failed.
+ */
+int capgate_child_debug_attach(const char *target_arg)
+{
+    static const unsigned valid[] = {0, _DEBUG_FLAG_RLC, _DEBUG_FLAG_KLC,
+                                     _DEBUG_FLAG_RLC | _DEBUG_FLAG_KLC};
+    pid_t target = (pid_t) strtol(target_arg, NULL, 0);
+    char pidarg[16];
+    long base, rc;
+    int bit;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    if (target <= 0)
+        return 2;
+    if ((base = pool_count_stable("soul.debug.used")) < 0)
+        return 3;
+
+    /* No capability at all, then only an unrelated one. */
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    if (!debug_attach_all_eperm(target))
+        return 4;
+    if (inject_run("grant-pa-cap", pidarg, NULL) != 0)
+        return 5;
+    if (!debug_attach_all_eperm(target))
+        return 6;
+    if (inject_run("grant-debug-cap", pidarg, NULL) != 0)
+        return 7;
+
+    /* A valid attach to a missing pid is ESRCH; with an undefined bit it is
+     * EINVAL, since the flags are checked before the pid.
+     */
+    if (debug_attach_call(DEBUG_ATTACH_NO_PID, _DEBUG_FLAG_RLC) != -ESRCH)
+        return 8;
+    if ((bit = debug_attach_bad_bit(DEBUG_ATTACH_NO_PID, _DEBUG_FLAG_RLC,
+                                    &rc)) >= 0) {
+        printf("debug attach: missing pid bit %d returned %ld\n", bit, rc);
+        return 9;
+    }
+    for (size_t v = 0; v < sizeof valid / sizeof valid[0]; ++v) {
+        if ((bit = debug_attach_bad_bit(target, valid[v], &rc)) >= 0) {
+            printf("debug attach: bit %d with %#x returned %ld\n", bit,
+                   valid[v], rc);
+            if (rc == 0)
+                (void) debug_detach_call(target);
+            return 10;
+        }
+    }
+    if (pool_count_stable("soul.debug.used") != base)
+        return 11;
+
+    /* Each valid value attaches and is reported as given. While attached, an
+     * undefined bit is still EINVAL rather than EBUSY, and leaves the
+     * attachment as it was.
+     */
+    for (size_t v = 0; v < sizeof valid / sizeof valid[0]; ++v) {
+        bool ok;
+
+        if ((rc = debug_attach_call(target, valid[v])) != 0) {
+            printf("debug attach: valid %#x returned %ld\n", valid[v], rc);
+            return 12;
+        }
+        ok = pool_count_stable("soul.debug.used") == base + 1 &&
+             debug_status_flags(target) == (long) valid[v] &&
+             debug_attach_call(target, _DEBUG_FLAG_RLC) == -EBUSY &&
+             debug_attach_bad_bit(target, valid[v], &rc) < 0 &&
+             debug_status_flags(target) == (long) valid[v];
+        if (debug_detach_call(target) != 0 || !ok) {
+            printf("debug attach: attached state with %#x wrong\n", valid[v]);
+            return 13;
+        }
+        if (pool_count_stable("soul.debug.used") != base)
+            return 14;
+    }
+    return EXIT_SUCCESS;
+}
+
+void test_debug_attach_flags(void)
+{
+    static const char *const steps[] = {
+        [2] = "target pid argument invalid",
+        [3] = "debug soul count unreadable",
+        [4] = "attach without capabilities was not EPERM",
+        [5] = "PA capability grant failed",
+        [6] = "attach with an unrelated capability was not EPERM",
+        [7] = "DEBUG capability grant failed",
+        [8] = "valid attach to a missing pid was not ESRCH",
+        [9] = "undefined bit with a missing pid was not EINVAL",
+        [10] = "undefined bit on a live target was not EINVAL",
+        [11] = "refused attach left a debugger object",
+        [12] = "valid flags were refused",
+        [13] = "attached flags, EBUSY or EINVAL precedence wrong",
+        [14] = "detach left a debugger object",
+    };
+    char *target_argv[] = {"syscall_testing", "--debug-flags-child", NULL};
+    char target_arg[16];
+    char *argv[] = {"syscall_testing", "--debug-attach-cap-child", target_arg,
+                    NULL};
+    pid_t pid, target;
+    int status, result, code;
+
+    if (posix_spawn(&target, "/bin/syscall_testing", NULL, NULL, target_argv,
+                    NULL)) {
+        test_fail("debug attach flags fixture", "target did not start");
+        return;
+    }
+    snprintf(target_arg, sizeof target_arg, "%d", (int) target);
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL))
+        pid = -1;
+    result = pid > 0 ? cap_child_reap(pid, &status) : -3;
+    /* Kill the target whatever the child did: a child killed while attached
+     * leaves the debugger on it, which the target's teardown frees.
+     */
+    if (cap_child_kill_reap(target, NULL) != 0) {
+        test_fail("debug attach flags fixture", "killed target not reaped");
+        return;
+    }
+    if (result == -3) {
+        test_fail("debug attach flags fixture", "child did not start");
+        return;
+    }
+    if (result != 1) {
+        test_fail("debug attach flags fixture",
+                  result == 0 ? "child timed out" :
+                  result == -1 ? "waitpid failed" : "killed child not reaped");
+        return;
+    }
+    if (!WIFEXITED(status)) {
+        test_fail("debug attach flags fixture", "child did not exit normally");
+        return;
+    }
+    code = WEXITSTATUS(status);
+    if (code == TC_EXIT_SKIP) {
+        test_skip("debug attach flags", "fault injection unavailable");
+        return;
+    }
+    check(code == EXIT_SUCCESS,
+          "debug attach rejects undefined flags after the capability check "
+          "and before the pid, without leaving a debugger",
+          code > 0 && (size_t) code < sizeof steps / sizeof steps[0] &&
+                  steps[code]
+              ? steps[code]
+              : "child returned unexpected status");
+}
+
 static void test_keydata_cap_holder(void)
 {
     char *argv[] = {"syscall_testing", "--keydata-cap-child", NULL};
@@ -991,6 +1218,64 @@ static void test_keydata_cap_holder(void)
           "msg_key_data invalid op as an IPC cap holder is refused and "
           "preserves the key, output and failure budget",
           "child reported a failed step above");
+}
+
+/* A side-channel connect takes the first free side-channel id, so its index
+ * holds no bit but RTMUX_SIDE_CHANNEL; another one, such as a flag passed in
+ * the wrong argument, is refused before a connection is made.
+ */
+static void test_connect_side_index_bits(void)
+{
+    int chid = channel_create(0), coid;
+    long before = pool_count_stable("soul.connect.used");
+    char detail[96] = "";
+    bool ok = chid != -1 && before >= 0;
+
+    for (unsigned bit = 0; ok && bit < 32; ++bit) {
+        uint32_t extra = 1U << bit;
+        int err;
+
+        if (extra == RTMUX_SIDE_CHANNEL)
+            continue;
+        errno = 0;
+        coid = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL | extra, 0);
+        err = errno;
+        if (coid != -1 || err != EINVAL) {
+            snprintf(detail, sizeof detail, "bit %u: coid=%d errno=%d", bit,
+                     coid, err);
+            if (coid != -1)
+                (void) __connect_detach((uint64_t) coid);
+            ok = false;
+        }
+    }
+    if (ok) {
+        /* System-wide count: let another process's brief connection go. A
+         * refused attach can only leak, so only a rise counts.
+         */
+        long now = kstats_value("soul.connect.used");
+
+        for (int i = 0; i < 100 && now > before; ++i) {
+            sleep_ms(10);
+            now = kstats_value("soul.connect.used");
+        }
+        if (now > before) {
+            snprintf(detail, sizeof detail, "connections %ld -> %ld", before,
+                     now);
+            ok = false;
+        }
+    }
+    check(ok, "connect_attach rejects other index bits beside a side channel",
+          chid == -1 || before < 0 ? "fixture setup failed" : detail);
+    coid = chid == -1 ? -1
+                      : connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL,
+                                       RTMUX_FLG_COF_CLOEXEC);
+    check(coid != -1 && (coid & RTMUX_SIDE_CHANNEL),
+          "connect_attach takes a plain side-channel index",
+          coid == -1 ? strerror(errno) : "coid lacks the side-channel bit");
+    if (coid != -1)
+        (void) __connect_detach((uint64_t) coid);
+    if (chid != -1)
+        (void) channel_destroy(chid);
 }
 
 static void test_connect_flags_unknown_bits(void)
@@ -2513,10 +2798,12 @@ void test_capgate(void)
     test_timer_unknown_flags();
     test_timeout_unknown_notify_bits();
     test_connect_flags_unknown_bits();
+    test_connect_side_index_bits();
     test_readiov_unknown_flags();
     test_keydata_unknown_op();
     test_keydata_cap_holder();
     test_pa_sizes_flags();
+    test_debug_attach_flags();
     test_debug_flag_status();
     test_debug_flag_stale_thread();
     test_capgate_flag_requires_global();

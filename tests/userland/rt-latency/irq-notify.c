@@ -48,6 +48,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -489,6 +490,36 @@ static int test_attach_unknown_flags(int vector)
     return 0;
 }
 
+/* An event attachment takes only the kinds the trap path delivers; any other
+ * would be given a live id for an event that never fires.
+ */
+static int test_attach_event_kinds(int vector)
+{
+    static const int kinds[] = {SIGEV_SIGNAL, 2,  SIGEV_SIGNAL_THREAD,
+                                SIGEV_INTR,   SIGEV_THREAD,
+                                8,            SIGEV_TYPE_MASK};
+
+    for (unsigned i = 0; i < sizeof kinds / sizeof kinds[0]; ++i) {
+        struct sigevent ev = {.sigev_notify = kinds[i]};
+        int id, err;
+
+        errno = 0;
+        id = __interrupt_attach_event(vector, &ev, RTMUX_INTR_FLAGS_NO_UNMASK);
+        err = errno;
+        if (id != -1)
+            (void) interrupt_detach(id);
+        if (id != -1 || err != EINVAL) {
+            fprintf(stderr,
+                    "irq-notify: FAIL attach event kind %d: id=%d errno=%d "
+                    "(expected -1/EINVAL)\n",
+                    kinds[i], id, err);
+            return -1;
+        }
+    }
+    printf("irq-notify: PASS attach-event undeliverable kinds rejected\n");
+    return 0;
+}
+
 /* Attach one thread (event=0) or SIGEV_NONE event (event=1) attachment with
  * extra flags on top of NO_UNMASK, which keeps the source quiet. Returns the id
  * or -1 with errno set.
@@ -503,9 +534,9 @@ static int excl_attach(int vector, int event, unsigned flags)
                  : interrupt_attach_thread(vector, flags);
 }
 
-/* Expect an attach to fail with EBUSY and leave no interrupt object behind. */
-static int excl_expect_busy(int vector, int event, unsigned flags,
-                            const char *what)
+/* Expect an attach to fail with want and leave no interrupt object behind. */
+static int attach_expect_err(int vector, int event, unsigned flags, int want,
+                             const char *what)
 {
     long before = kstat_get("soul.interrupt.used"), after;
     int id, err;
@@ -516,14 +547,24 @@ static int excl_expect_busy(int vector, int event, unsigned flags,
     if (id != -1)
         (void) interrupt_detach(id);
     after = kstat_get("soul.interrupt.used");
-    if (id != -1 || err != EBUSY || before < 0 || before != after) {
+    if (id != -1 || err != want || before < 0 || before != after) {
         fprintf(stderr,
-                "irq-notify: FAIL exclusive %s: id=%d errno=%d used=%ld/%ld "
-                "(expected -1/EBUSY, no leak)\n",
-                what, id, err, before, after);
+                "irq-notify: FAIL %s: id=%d errno=%d used=%ld/%ld "
+                "(expected -1/%d, no leak)\n",
+                what, id, err, before, after, want);
         return -1;
     }
     return 0;
+}
+
+/* Expect an exclusive conflict: EBUSY and no leak. */
+static int excl_expect_busy(int vector, int event, unsigned flags,
+                            const char *what)
+{
+    char label[96];
+
+    snprintf(label, sizeof label, "exclusive %s", what);
+    return attach_expect_err(vector, event, flags, EBUSY, label);
 }
 
 /* Attach that must succeed; returns the id or -1 after reporting. */
@@ -693,6 +734,205 @@ static int test_attach_exclusive(int vector)
         return -1;
     (void) interrupt_detach(a);
     printf("irq-notify: PASS exclusive attach enforced, sharing kept\n");
+    return 0;
+}
+
+/* Report a kernel call that had to fail with "want" and did not. */
+static int expect_errno(const char *what, int rc, int err, int want)
+{
+    if (rc == -1 && err == want)
+        return 0;
+    fprintf(stderr, "irq-notify: FAIL %s: rc=%d errno=%d (expected -1/%d)\n",
+            what, rc, err, want);
+    return -1;
+}
+
+#define ATTACH_MAX 32 /* INTR_LEVEL_ATTACH_MAX in kernel/include/core/macros.h */
+
+/* A level takes ATTACH_MAX attachments; the next one is EAGAIN and leaves no
+ * interrupt object behind.
+ */
+static int test_attach_limit(int vector)
+{
+    long before = kstat_get("soul.interrupt.used"), after;
+    int ids[ATTACH_MAX];
+    int n, bad = 0;
+
+    for (n = 0; n < ATTACH_MAX; n++) {
+        if ((ids[n] = excl_attach(vector, 1, 0)) == -1) {
+            fprintf(stderr, "irq-notify: FAIL attach limit: attachment %d: %s\n",
+                    n + 1, strerror(errno));
+            bad = -1;
+            break;
+        }
+    }
+    if (!bad)
+        bad = attach_expect_err(vector, 1, 0, EAGAIN,
+                                "attachment past the limit");
+    while (n-- > 0)
+        (void) interrupt_detach(ids[n]);
+    after = kstat_get("soul.interrupt.used");
+    if (before < 0 || before != after) {
+        fprintf(stderr, "irq-notify: FAIL attach limit: soul.interrupt.used "
+                        "%ld -> %ld\n",
+                before, after);
+        bad = -1;
+    }
+    if (bad)
+        return -1;
+    printf("irq-notify: PASS attach limit %d per level\n", ATTACH_MAX);
+    return 0;
+}
+
+#define SPARE_IRQ 20 /* a PLIC source no QEMU virt device drives */
+
+/* --hold-attach=VECTOR: the child side of foreign_attach(). Attach a quiet
+ * event to vector and hold it until killed.
+ */
+static int hold_attach(int vector)
+{
+    struct sigevent ev;
+
+    SIGEV_NONE_INIT(&ev);
+    if (thread_ctl(RTMUX_TCTL_IO, 0) == -1 ||
+        __interrupt_attach_event(vector, &ev, RTMUX_INTR_FLAGS_NO_UNMASK) == -1)
+        return 1;
+    for (;;)
+        (void) pause();
+}
+
+#define FOREIGN_POLLS 500 /* 10 ms apart: the child's attach, in 5 s */
+
+/* Spawn a second irq-notify that holds an attachment on vector and read its id
+ * from the child's procfs IRQ listing; the id, or -1 after reporting.
+ */
+static int foreign_attach(int vector, pid_t *pid)
+{
+    struct timespec ts = {0, 10000000};
+    char arg[32], path[32];
+    char *argv[] = {"irq-notify", arg, NULL};
+    int rc;
+
+    snprintf(arg, sizeof arg, "--hold-attach=%d", vector);
+    if ((rc = posix_spawn(pid, "/bin/irq-notify", NULL, NULL, argv, NULL))) {
+        fprintf(stderr, "irq-notify: FAIL foreign attach: spawn: %s\n",
+                strerror(rc));
+        *pid = 0;
+        return -1;
+    }
+    snprintf(path, sizeof path, "/proc/%d/as", (int) *pid);
+    for (int i = 0; i < FOREIGN_POLLS; i++, (void) nanosleep(&ts, NULL)) {
+        procfs_irq irq;
+        int fd, n = 0;
+
+        if (waitpid(*pid, &rc, WNOHANG) == *pid) {
+            fprintf(stderr, "irq-notify: FAIL foreign attach: child exited "
+                            "with status %#x\n",
+                    rc);
+            *pid = 0;
+            return -1;
+        }
+        if ((fd = open(path, O_RDONLY)) == -1)
+            continue;
+        memset(&irq, 0, sizeof irq);
+        rc = devctl(fd, DEVCTL_PROC_IRQS, &irq, sizeof irq, &n);
+        (void) close(fd);
+        if (rc == EOK && n > 0 && irq.vector == (unsigned) vector)
+            return irq.id;
+    }
+    fprintf(stderr, "irq-notify: FAIL foreign attach: no attachment listed\n");
+    return -1;
+}
+
+/* Kill and reap the foreign_attach() child; its exit detaches it. */
+static void foreign_release(pid_t pid)
+{
+    int st;
+
+    (void) kill(pid, SIGKILL);
+    while (waitpid(pid, &st, 0) == -1 && errno == EINTR) {
+    }
+}
+
+/* Mask then unmask on one vector and id must both fail with want. Run in that
+ * order, a kernel without the check is left with the mask it took dropped.
+ */
+static int expect_mask_refused(const char *what, int vector, int id, int want)
+{
+    char label[64];
+    int mrc, merr, urc, uerr, bad = 0;
+
+    errno = 0;
+    mrc = __interrupt_mask(vector, id);
+    merr = errno;
+    errno = 0;
+    urc = __interrupt_unmask(vector, id);
+    uerr = errno;
+    snprintf(label, sizeof label, "mask %s", what);
+    bad |= expect_errno(label, mrc, merr, want);
+    snprintf(label, sizeof label, "unmask %s", what);
+    bad |= expect_errno(label, urc, uerr, want);
+    return bad;
+}
+
+/* A synthetic hook vector takes only a kernel callback: attaching to one or
+ * masking it is EINVAL, never an access past the interrupt level table.
+ */
+static int test_hook_vector(void)
+{
+    struct sigevent ev;
+    int bad = 0, rc;
+
+    SIGEV_NONE_INIT(&ev);
+    errno = 0;
+    rc = interrupt_attach_thread(RTMUX_HOOK_TRACE, RTMUX_INTR_FLAGS_NO_UNMASK);
+    if (rc != -1)
+        (void) interrupt_detach(rc);
+    bad |= expect_errno("hook thread attach", rc, errno, EINVAL);
+    errno = 0;
+    rc = __interrupt_attach_event(RTMUX_HOOK_TRACE, &ev,
+                                  RTMUX_INTR_FLAGS_NO_UNMASK);
+    if (rc != -1)
+        (void) interrupt_detach(rc);
+    bad |= expect_errno("hook event attach", rc, errno, EINVAL);
+    bad |= expect_mask_refused("hook", RTMUX_HOOK_TRACE, -1, EINVAL);
+    if (bad)
+        return -1;
+    printf("irq-notify: PASS hook vectors refused\n");
+    return 0;
+}
+
+/* Mask and unmask take an attachment id only of the caller's own process, and
+ * only on the level it is attached to.
+ */
+static int test_mask_ownership(int vector)
+{
+    pid_t child = 0;
+    int own, fid, bad = 0;
+
+    if ((own = excl_attach(vector, 1, 0)) == -1) {
+        fprintf(stderr, "irq-notify: FAIL mask ownership: attach: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    bad |= expect_mask_refused("own id on another level",
+                               PLIC_VECTOR_BASE + SPARE_IRQ, own, EINVAL);
+    if (__interrupt_mask(vector, own) == -1 ||
+        __interrupt_unmask(vector, own) == -1) {
+        fprintf(stderr, "irq-notify: FAIL mask ownership: own id: %s\n",
+                strerror(errno));
+        bad = -1;
+    }
+    (void) interrupt_detach(own);
+    if ((fid = foreign_attach(vector, &child)) < 0)
+        bad = -1;
+    else
+        bad |= expect_mask_refused("another process's id", vector, fid, EPERM);
+    if (child > 0)
+        foreign_release(child);
+    if (bad)
+        return -1;
+    printf("irq-notify: PASS mask takes only the caller's attachment\n");
     return 0;
 }
 
@@ -895,6 +1135,8 @@ int main(int argc, char **argv)
             suppress_one = 1;
         } else if (!strcmp(argv[i], "--hold-dispatch")) {
             hold_dispatch = 1;
+        } else if (!strncmp(argv[i], "--hold-attach=", 14)) {
+            return hold_attach(atoi(argv[i] + 14));
         } else if (!strncmp(argv[i], "--seed=", 7)) {
             seed = strtoull(argv[i] + 7, NULL, 0);
         } else {
@@ -963,7 +1205,16 @@ int main(int argc, char **argv)
          * tests.
          */
         if (test_attach_unknown_flags(vector) != 0 ||
+            test_attach_event_kinds(vector) != 0 ||
             test_attach_exclusive(vector) != 0)
+            return 1;
+        /* Each runs even after another failed, so one run shows them all. */
+        int gaps = 0;
+
+        gaps |= test_attach_limit(vector);
+        gaps |= test_mask_ownership(vector);
+        gaps |= test_hook_vector();
+        if (gaps)
             return 1;
     }
 

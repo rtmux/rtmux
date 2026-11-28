@@ -24,7 +24,8 @@
  *   - prp->timers (per-process vector_t) — create and destroy mutate it
  *     under prp->vec_slock; settime/info look a timer up without it.
  *   - tip->{flags, itime, thread, event} — per-ktimer_t; tip->lock
- *     (LOCK_CLASS_TIMER) initialized in timer_alloc.
+ *     (LOCK_CLASS_TIMER) initialized in timer_alloc. Only settime takes it
+ *     so far; destroy and info do not.
  *   - Active-timer wheel — managed by timer_activate/deactivate
  *     internals; self-locking via the timer subsystem.
  *
@@ -180,8 +181,7 @@ int kdecl ksys_timer_destroy(thread_t *act,
 
 
 /* #72 __timer_settime. tip lookup via prp->timers without a reference (see the
- * territory banner). tip->lock would protect the field mutations on tip; not
- * yet wired through the timer subsystem helpers.
+ * territory banner). tip->lock serializes settime calls on tip.
  */
 int kdecl ksys_timer_settime(thread_t *act,
                              struct kcall_args_timer_settime *kap)
@@ -205,13 +205,20 @@ int kdecl ksys_timer_settime(thread_t *act,
     if (user_slice_get(act, &in, kap->itime, sizeof(in)))
         return EFAULT;
 
-    if (kap->oitime) {
-        if (user_slice_init(act, kap->oitime, sizeof(left), sizeof(left),
-                            USER_SLICE_WR, &old_slice))
-            return EFAULT;
-        timer_remaining(tip, &left);
-    }
+    if (kap->oitime && user_slice_init(act, kap->oitime, sizeof(left),
+                                       sizeof(left), USER_SLICE_WR, &old_slice))
+        return EFAULT;
 
+    /* The timer's own lock makes the read of the time left, the deactivation
+     * and the rearm one step against another settime of the same timer from
+     * another thread, which would otherwise activate it while it is queued.
+     * Taken before timer_wheel_slock, which timer_deactivate and the activation
+     * take inside it (the order ktimer_t.lock documents); user memory is read
+     * before it and written after it, as the lock disables interrupts.
+     */
+    kspinlock_lock(&tip->lock);
+    if (kap->oitime)
+        timer_remaining(tip, &left);
 
     /* If the timer is active we must unlink it from the list of active timers.
      * To let the user know if a real event was queued, we adjust the time left.
@@ -222,6 +229,7 @@ int kdecl ksys_timer_settime(thread_t *act,
     } else if (!left.nsec) {
         left.nsec = 1;
     }
+    inject_timer_settime_window(act->process);
 
     /* Check for timer disable (nsec == 0). */
     if (in.nsec != 0) {
@@ -250,7 +258,10 @@ int kdecl ksys_timer_settime(thread_t *act,
         /* Set the thread to use for delivery */
         tip->thread = act;
 
-        timer_activate(tip);
+        /* Releases tip->lock before a past-deadline fire is delivered. */
+        timer_activate_unlock(tip);
+    } else {
+        kspinlock_unlock(&tip->lock);
     }
 
     if (kap->oitime && user_slice_copyout(&old_slice, &left))

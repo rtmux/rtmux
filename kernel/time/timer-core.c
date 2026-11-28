@@ -1014,9 +1014,12 @@ int rdecl timer_past(int clockid, int flags, uint64_t *firetime)
  * A past-deadline absolute timer fires immediately (inline sigevent delivery in
  * kernel extension context) and is re-armed; otherwise the timer is inserted at
  * its fire time. Parameters:
- *   tip : timer to activate
+ *   tip   : timer to activate
+ *   defer : capture a past-deadline fire on this CPU instead of delivering it
+ *   held  : a lock of the caller's to release once the wheel lock is, before
+ *           the fire is delivered, or NULL
  */
-static void timer_activate_impl(ktimer_t *tip, int defer)
+static void timer_activate_impl(ktimer_t *tip, int defer, kspinlock_t *held)
 {
     uint64_t tod;
     struct timer_fire_defer fire;
@@ -1058,6 +1061,8 @@ static void timer_activate_impl(ktimer_t *tip, int defer)
     }
 
     WHEEL_UNLOCK();
+    if (held)
+        kspinlock_unlock(held);
 
     if (fired) {
         if (defer) {
@@ -1080,9 +1085,14 @@ static void timer_activate_impl(ktimer_t *tip, int defer)
     }
 }
 
-void rdecl timer_activate(ktimer_t *tip)
+/* Activate a timer whose own lock (tip->lock) the caller holds, and release
+ * that lock. A past-deadline fire is delivered only after the release: the
+ * delivery readies a thread under scheduler locks, which rank below
+ * LOCK_CLASS_TIMER, so it must not run with a timer lock held.
+ */
+void rdecl timer_activate_unlock(ktimer_t *tip)
 {
-    timer_activate_impl(tip, 0);
+    timer_activate_impl(tip, 0, &tip->lock);
 }
 
 /* Deliver this CPU's deferred timeout fire, if any. Called by block_release()
@@ -1348,7 +1358,7 @@ static void timeout_start_impl(thread_t *thp, int defer)
                  */
                 if (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
                     defer = 1;
-                timer_activate_impl(thp->timeout, defer);
+                timer_activate_impl(thp->timeout, defer, NULL);
             }
             break;
         }
