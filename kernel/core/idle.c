@@ -208,17 +208,28 @@ thread_t *idle_pick_thread(unsigned cpu)
         dpp = pcpu_array[src_cpu].pc_dispatch;
         if (!dpp || !DISPATCH_ANY(dpp))
             continue; /* empty: not worth its lock (DISPATCH_ANY) */
+        if (!DISPATCH_HINT_MAY_STEAL(dpp, src_cpu, cpu, -1))
+            continue; /* no queued thread may run here (steal hints) */
         sie = kspinlock_lock_irqsave(&dpp->lock);
         inject_note_empty_steal_lock(dpp);
+
+        /* Recheck under the lock; a walk that takes nothing has seen every
+         * queued thread, so it leaves exact hints behind.
+         */
+        uint32_t harts = 0;
+        bool settled = true;
         for (int pri = NUM_PRI - 1; pri >= 0; pri--) {
             if (!DISPATCH_ISSET(dpp, pri))
                 continue;
             for (thp = DISPATCH_THP(dpp, pri); thp;
                  thp = link3_to_thread(thp->link3_link.next)) {
-                if (thp->state == STATE_READY &&
-                    (thp->runmask & (1u << cpu)) == 0) {
-                    if (!idle_unlink_ready(dpp, thp, cpu))
+                harts |= ~thp->runmask;
+                if ((thp->runmask & (1u << cpu)) == 0) {
+                    if (thp->state != STATE_READY ||
+                        !idle_unlink_ready(dpp, thp, cpu)) {
+                        settled = false;
                         continue;
+                    }
                     /* Migrate ownership to this CPU's instance. */
                     thp->dpp = pcpu_array[cpu].pc_dispatch;
                     thp->state = STATE_RUNNING;
@@ -228,7 +239,9 @@ thread_t *idle_pick_thread(unsigned cpu)
                 }
             }
         }
+        DISPATCH_HINT_FUTILE(dpp, src_cpu, cpu, -1, true, harts, settled);
         kspinlock_unlock_irqrestore(&dpp->lock, sie);
+        inject_note_futile_steal_lock(INJECT_STEAL_IDLE, src_cpu);
     }
 
     /* Phase 3: orphan-scan fallback. The scan reads the thread vector without

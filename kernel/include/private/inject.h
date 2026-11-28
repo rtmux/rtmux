@@ -266,7 +266,10 @@ enum {
 
 /* SCHED_STATS(what): what 0, ret is how many remote dispatch locks a steal scan
  * took on a queue it then found empty, since boot; what 1, how many times
- * thread_set_as_prp took thread_as_slock (mod 2^31).
+ * thread_set_as_prp took thread_as_slock (mod 2^31); what 2 and 3, how many
+ * remote dispatch locks the steal scan of select_thread (2) and of the idle
+ * loop (3) took and released without taking a thread, on the queues of the CPUs
+ * in the mask arg1 (0: every CPU), mod 2^31.
  */
 #define INJECT_OP_SCHED_STATS 42
 
@@ -360,7 +363,9 @@ enum {
 #define INJECT_OP_KPAGE_ZERO_STATUS 53
 
 /* Stall a named process/thread at the IMTO-bounce or block-recheck window: arg1
- * is tid<<32 | ms.
+ * is tid<<32 | ms. SITE_STATUS(INJECT_SITE_RECHECK_RELEASED) reports whether a
+ * block-recheck hold claimed since the latest arm ended after observing release
+ * and the held recheck has finished acting on its thread.
  */
 #define INJECT_OP_STALL_IMTO_BOUNCE 54
 #define INJECT_OP_STALL_BLOCK_RECHECK 55
@@ -435,7 +440,8 @@ enum inject_site {
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
     INJECT_SITE_SNAPSHOT_RELEASED,
-    INJECT_SITE_IMTO_RELEASED
+    INJECT_SITE_IMTO_RELEASED,
+    INJECT_SITE_RECHECK_RELEASED
 };
 
 #define INJECT_SPIN_MAX_MS 10000

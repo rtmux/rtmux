@@ -26,13 +26,46 @@ struct args_vaddrinfo {
     size_t len;
 };
 
+/* Roottask-only walk state around the kernel-call arguments, which must keep
+ * the layout kernel/ext/vaddrinfo.c reads.
+ */
+struct vaddrinfo_walk {
+    struct args_vaddrinfo args;
+    int need_init;     /* out: init_va must be initialized first */
+    uintptr_t init_va; /* the page to initialize */
+};
+
+/* Whether a query must initialize the page at vaddr of mm (quantum pq) before
+ * it can report the page's physical address. Besides a quantum that is not
+ * initialized, the partial last page of a private file mapping (MAP_ELF BSS)
+ * never shows the object's quantum: memory_reference privatizes it (its
+ * valid_end test), so the frame the mapping uses is the private copy. as_mmap
+ * privatizes that page when it maps it, so this is a guard rather than a path a
+ * process is known to reach.
+ */
+static int vi_needs_init(const struct mm_map *mm,
+                         uintptr_t vaddr,
+                         struct pa_quantum *pq)
+{
+    /* pq_init marks every quantum it is given initialized, even one it leaves
+     * unfilled for a MAP_NOINIT mapping, so each request progresses.
+     */
+    if (!(pa_pq_flags(pq) & PAQ_FLAG_INITIALIZED))
+        return 1;
+    return mm->last_page_bss != 0 &&
+           (mm->mmap_flags & MAP_TYPE) == MAP_PRIVATE &&
+           mm->obj_ref->obp->hdr.type != OBJECT_MEM_ANON &&
+           (vaddr | (QUANTUM_SIZE - 1)) > mm->end - mm->last_page_bss;
+}
+
 static int get_paddr(path_object_t *obp,
                      off64_t off,
                      struct pa_quantum *pq,
                      size_t num,
                      void *d)
 {
-    struct args_vaddrinfo *data = d;
+    struct vaddrinfo_walk *walk = d;
+    struct args_vaddrinfo *data = &walk->args;
     uintptr_t vaddr;
     struct mm_map *mm;
     size_t skip;
@@ -51,20 +84,20 @@ static int get_paddr(path_object_t *obp,
         vaddr = mm->start + (size_t) (off - mm->offset);
         data->paddr += ADDR_OFFSET(vaddr);
         if (data->init) {
-            /* Scan through the physically contiguous run of memory. If the page
-             * hasn't been initialized yet, do it now. A driver might be
-             * programing some hardware to DMA into the memory and we don't want
-             * to overwrite that data later...
+            /* Scan through the physically contiguous run of memory. A page that
+             * is not initialized yet must be before its address is given out: a
+             * driver might be programing some hardware to DMA into the memory
+             * and we don't want to overwrite that data later. The walk only
+             * reports the page; as_vaddrinfo initializes it with the address
+             * space write locked and walks again, since the initialization can
+             * replace the mapping and its frames.
              */
             for (;;) {
                 int run;
-                if (!(pa_pq_flags(pq) & PAQ_FLAG_INITIALIZED)) {
-                    if (memory_reference(&data->mm, vaddr,
-                                         vaddr | (QUANTUM_SIZE - 1), MR_NONE,
-                                         NULL) != EOK) {
-                        data->init = -1; /* initialization failed */
-                        return -1;
-                    }
+                if (vi_needs_init(mm, vaddr, pq)) {
+                    walk->need_init = 1;
+                    walk->init_va = vaddr;
+                    return -1;
                 }
                 run = pa_pq_run(pq);
                 if (run < 0)
@@ -87,6 +120,18 @@ static int get_paddr(path_object_t *obp,
  * page table destruction if not.
  */
 
+/* The physical address and protection of vaddr in process pid.
+ *
+ * For a process address the caller holds pid's address-space lock for reading,
+ * once (a write-locked caller would corrupt the reader count when the query
+ * trades the lock). With VI_INIT, a page the query covers that still has to be
+ * initialized (vi_needs_init) is initialized first, which may read it from its
+ * file and may replace the mapping with a private copy; that needs the write
+ * lock. A read-locked call that finds such a page trades its lock for the write
+ * lock and returns holding that instead, which the caller's unlock releases.
+ * Every initialization is followed by a new lookup of the mapping and a new
+ * walk, so the address reported is the frame of the mapping as it is then.
+ */
 unsigned as_vaddrinfo(pid_t pid,
                       process_t *prp,
                       uintptr_t vaddr,
@@ -94,15 +139,16 @@ unsigned as_vaddrinfo(pid_t pid,
                       size_t *lenp,
                       unsigned flags)
 {
-    address_t *adp;
     root_process_t *tmp = (pid != 0) ? root_proc(pid) : NULL;
     struct map_set ms;
     struct mm_map *mm;
     path_object_t *obp;
-    struct args_vaddrinfo data = {0};
+    struct vaddrinfo_walk walk = {0};
     int r;
     unsigned prot;
-    int status;
+    int wlocked = 0;
+    uintptr_t last_init_va = 0;
+    unsigned backwards = 0;
 
     if (CPU_1TO1_IS_VADDR(vaddr)) {
         *paddrp = VA_TO_PA(vaddr);
@@ -119,43 +165,76 @@ unsigned as_vaddrinfo(pid_t pid,
 
     if ((tmp) && !(flags & VI_PGTBL) &&
         WITHIN_BOUNDARY(vaddr, vaddr, user_boundary_addr)) {
-        data.init = flags & VI_INIT;
-        data.found = 0;
-        adp = tmp->adp;
-        (void) adp;
-        status = proc_rlock_adp(pid);
-        CRASHCHECK(status == -1);
-        r = map_isolate(&ms, &tmp->map, (uintptr_t) vaddr, 0, MI_NONE);
-        if (r == EOK) {
-            mm = ms.first;
-            if (mm) {
-                if (mm->obj_ref) {
-                    data.mm = mm;
-                    data.pg_offset = ADDR_OFFSET((uintptr_t) vaddr);
-                    data.off =
-                        (off64_t) ((uint64_t) mm->offset +
-                                   (ADDR_PAGE((uintptr_t) vaddr) - mm->start));
-                    obp = mm->obj_ref->obp;
-                    memobj_lock(obp);
-                    memobj_pmem_walk(MPW_PHYS | MPW_SYSRAM, obp, data.off,
-                                     data.off, get_paddr, &data);
-                    memobj_unlock(obp);
-
-                    /* Turn on MAP_PHYS to make sure PROT_NONE isn't returned;
-                     */
-                    if (data.found) {
-                        prot = mm->mmap_flags | MAP_PHYS;
-                    }
-                }
+        walk.args.init = flags & VI_INIT;
+        for (;;) {
+            walk.args.found = 0;
+            walk.need_init = 0;
+            r = map_isolate(&ms, &tmp->map, (uintptr_t) vaddr, 0, MI_NONE);
+            mm = (r == EOK) ? ms.first : NULL;
+            if (!mm)
+                break;
+            if (!mm->obj_ref) {
                 map_coalese(&ms);
+                break;
+            }
+            walk.args.mm = mm;
+            walk.args.pg_offset = ADDR_OFFSET((uintptr_t) vaddr);
+            walk.args.off =
+                (off64_t) ((uint64_t) mm->offset +
+                           (ADDR_PAGE((uintptr_t) vaddr) - mm->start));
+            obp = mm->obj_ref->obp;
+            memobj_lock(obp);
+            memobj_pmem_walk(MPW_PHYS | MPW_SYSRAM, obp, walk.args.off,
+                             walk.args.off, get_paddr, &walk);
+            if (walk.need_init && wlocked) {
+                /* Object lock under the address-space lock, as mmap takes them;
+                 * the read of a file page is made holding both, as a mapping's
+                 * first reference is.
+                 */
+                r = memory_reference(&mm, walk.init_va,
+                                     walk.init_va | (QUANTUM_SIZE - 1), MR_NONE,
+                                     &ms);
+            }
+            memobj_unlock(obp);
+            if (!walk.need_init) {
+                /* Turn on MAP_PHYS to make sure PROT_NONE isn't returned. */
+                if (walk.args.found)
+                    prot = mm->mmap_flags | MAP_PHYS;
+                map_coalese(&ms);
+                break;
+            }
+            map_coalese(&ms);
+            if (!wlocked) {
+                /* The mapping and its frames may change unless the promotion
+                 * keeps other writers out, hence the walk again from the
+                 * lookup.
+                 */
+                proc_rlock_upgrade_adp(pid);
+                wlocked = 1;
+            } else if (r != EOK) {
+                walk.args.init = -1; /* initialization failed */
+                break;
+            } else if (walk.init_va <= last_init_va && ++backwards > 8) {
+                /* Pages initialized here are made uninitialized again under the
+                 * object lock this loop drops between walks (an MS_INVALIDATE
+                 * of another mapping): fail rather than chase.
+                 */
+                walk.args.init = -1;
+                break;
+            } else {
+                last_init_va = walk.init_va;
             }
         }
-        proc_unlock_adp(pid);
+        if (wlocked && !walk.args.found) {
+            /* The mapping the query started from has gone meanwhile. */
+            walk.args.init = -1;
+        }
     }
 
-    if (data.init < 0) {
+    if (walk.args.init < 0) {
         /* A page-table lookup must not turn a failed initialization into a
-         * successful physical-address query of an uninitialized frame.
+         * successful physical-address query of an uninitialized frame, or
+         * report a frame for a mapping that is gone.
          */
         return PROT_NONE;
     }
@@ -163,13 +242,13 @@ unsigned as_vaddrinfo(pid_t pid,
         /* If we didn't find anything in the upper level data structures, check
          * with the CPU specific code.
          */
-        data.prp = prp;
-        data.vaddr = vaddr;
-        prot = (unsigned) syscall_priv(__KSYS_PRIV_VADDRINFO, &data);
+        walk.args.prp = prp;
+        walk.args.vaddr = vaddr;
+        prot = (unsigned) syscall_priv(__KSYS_PRIV_VADDRINFO, &walk.args);
     }
 
-    *paddrp = data.paddr;
+    *paddrp = walk.args.paddr;
     if (lenp)
-        *lenp = data.len;
+        *lenp = walk.args.len;
     return prot;
 }

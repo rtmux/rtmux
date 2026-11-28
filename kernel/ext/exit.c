@@ -532,25 +532,3 @@ void notification_notify_proc_terminated(process_t *parent, process_t *prp)
         _NOTIFICATION_CODE_PROC_TERMINATED, (uintptr_t) prp->pid, -1, 0);
     rcu_read_unlock(&connobj_rcu);
 }
-
-/* process_destroy — replaces signal_kill_process(SIGKILL). Called from the
- * debugger's KLC detach path; flags the process for forced destruction and lets
- * the standard kext_exit path do the work.
- */
-void process_destroy(process_t *prp, pid_t killer_pid)
-{
-    thread_t *thp;
-
-    if (!prp)
-        return;
-
-    (void) killer_pid;
-
-    /* Find any active thread in the process */
-    thp = prp->valid_thp;
-    if (!thp)
-        return;
-
-    PROC_FLG_SET(prp, RTMUX_FLG_PROC_DESTROYALL);
-    atomic_or(&thp->flags, RTMUX_FLG_THR_DETACHED | RTMUX_FLG_THR_KILLSELF);
-}

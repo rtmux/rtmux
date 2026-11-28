@@ -48,6 +48,7 @@ int rdecl stop_one_thread(process_t *prp,
                           unsigned iflags);
 int rdecl cont_one_thread(process_t *prp, int tid, unsigned flags);
 int rdecl set_runmask(thread_t *thp, unsigned runmask);
+void rdecl dispatch_hint_runmask(thread_t *thp, bool kick);
 void *rdecl object_alloc(process_t *prp, soul_t *soulp);
 void *rdecl object_alloc_reserved(process_t *prp, soul_t *soulp);
 bool rdecl object_reserve(soul_t *soulp);
@@ -367,6 +368,7 @@ int rdecl debug_stop(process_t *prp);
 int rdecl debug_run(process_t *prp, debug_run_t *drp);
 int rdecl debug_break(process_t *pid, debug_break_t *dbp);
 int rdecl debug_break_list(process_t *pid, debug_breaklist_t *dbp);
+void rdecl debug_free(debug_t *dep);
 
 void rdecl send_ipi(unsigned cpu, int cmd);
 void rdecl smp_flush_tlb(void);

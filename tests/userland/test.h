@@ -105,6 +105,15 @@ void stall_watch_finish(struct stall_watch *);
 int stall_watch_entered(struct stall_watch *);
 int inject_run(const char *a1, const char *a2, const char *a3);
 int inject_run4(const char *a1, const char *a2, const char *a3, const char *a4);
+struct inject_serve {
+    pid_t pid;
+    int to, from;
+};
+int inject_serve_start(struct inject_serve *);
+void inject_serve_send(struct inject_serve *, const char *line);
+bool inject_serve_line(struct inject_serve *, char *buf, size_t n);
+int inject_serve_cmd(struct inject_serve *, const char *fmt, ...);
+void inject_serve_stop(struct inject_serve *);
 int test_thread_blocked(pthread_t tid, int state);
 int test_chan_open(unsigned flags, int *chid, int *coid);
 int test_wait_flag(atomic_int *flag, int want, int ms);
@@ -217,6 +226,9 @@ void test_sysconf(void);
  */
 extern char **test_initial_envp;
 void test_capgate(void);
+void test_debug_lifetime(void);
+int debug_lifetime_target_child(void);
+int debug_lifetime_owner_child(int argc, char *argv[]);
 void test_leak(void);
 void test_gauges(void);
 void test_detach_race_laps(int laps);

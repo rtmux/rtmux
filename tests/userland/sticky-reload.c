@@ -60,6 +60,7 @@ struct sr_ctl {
     atomic_int version; /* the byte every read returns */
     atomic_int seen;   /* what the holder read the second time */
     atomic_int plain;  /* stat reports the file without S_ISVTX */
+    atomic_int size;   /* range server: the file size, when not 0 */
 };
 
 static struct sr_ctl *sr_map_ctl(int create)
@@ -88,6 +89,17 @@ static struct sr_ctl *sr_server_ctl;
 static int sr_mapping_coid = -1;
 static unsigned char sr_buf[4 * SR_PAGE];
 static int sr_range_mode;
+
+/* The size the server gives the file. */
+static size_t sr_size(void)
+{
+    int size = atomic_load(&sr_server_ctl->size);
+
+    if (!sr_range_mode)
+        return SR_PAGE;
+    return size > 0 && (size_t) size <= sizeof sr_buf ? (size_t) size
+                                                      : 4 * SR_PAGE;
+}
 
 static int sr_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
 {
@@ -123,7 +135,7 @@ static int sr_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
     msg->o.st_dev = 0x4b86;
     msg->o.st_mode = S_IFREG | (atomic_load(&sr_server_ctl->plain) ? 0 : S_ISVTX) | 0644;
     msg->o.st_nlink = 1;
-    msg->o.st_size = sr_range_mode ? 4 * SR_PAGE : SR_PAGE;
+    msg->o.st_size = (off_t) sr_size();
     msg->o.st_mtime = atomic_load(&sr_server_ctl->mtime);
     return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
 }
@@ -132,7 +144,7 @@ static int sr_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
 {
     uint64_t pos = 0;
     size_t n = msg->i.nbytes;
-    size_t size = sr_range_mode ? 4 * SR_PAGE : SR_PAGE;
+    size_t size = sr_size();
 
     (void) ocb;
     if ((msg->i.xtype & _IO_XTYPE_MASK) == _IO_XTYPE_OFFSET)
@@ -273,6 +285,20 @@ int sticky_range_start(void)
         !test_wait_flag(&sr_range_ctl->ready, 1, SR_WAIT_MS))
         return -1;
     return open(SR_FILE, O_RDONLY);
+}
+
+/* Change the size the range server reports and reads to, from 4 pages. */
+void sticky_range_size(size_t bytes)
+{
+    if (sr_range_ctl)
+        atomic_store(&sr_range_ctl->size, (int) bytes);
+}
+
+/* Change the byte the range server's reads return. */
+void sticky_range_version(int version)
+{
+    if (sr_range_ctl)
+        atomic_store(&sr_range_ctl->version, version);
 }
 
 void sticky_range_stop(void)

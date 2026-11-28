@@ -344,19 +344,33 @@ static thread_t *rdecl select_thread_default(int cpu, int prio)
             kdispatch_t *odpp = pcpu_array[other].pc_dispatch;
             if (!odpp || !DISPATCH_ANY(odpp))
                 continue; /* empty: not worth its lock (DISPATCH_ANY) */
+            if (!DISPATCH_HINT_MAY_STEAL(odpp, other, cpu, prio))
+                continue; /* nothing for us: not worth it either */
             SCHED_LOCK(odpp);
             inject_note_empty_steal_lock(odpp);
-            int ohi = DISPATCH_HIGHEST_PRI(odpp);
-            if (ohi < prio || ohi < 0) {
-                SCHED_UNLOCK(odpp);
-                continue;
-            }
-            for (thp = DISPATCH_THP(odpp, ohi); thp;
-                 thp = link3_to_thread(thp->link3_link.next)) {
-                if ((thp->runmask & runmask) == 0 &&
-                    (int) (unsigned) thp->priority >= prio) {
-                    if (!dispatch_unlink_ready(odpp, thp))
+
+            /* The hints were a peek: recheck under the lock. Every queued
+             * thread at or above prio may be taken, highest first; a walk that
+             * takes nothing leaves this hart's record (and, having seen every
+             * thread, the exact harts hint), so that the lock is not taken
+             * again for this queue until its next enqueue.
+             */
+            uint32_t harts = 0;
+            bool settled = true;
+            int lowest = prio > 0 ? prio : 0;
+            for (int pri = DISPATCH_HIGHEST_PRI(odpp); pri >= lowest; pri--) {
+                if (!DISPATCH_ISSET(odpp, pri))
+                    continue;
+                for (thp = DISPATCH_THP(odpp, pri); thp;
+                     thp = link3_to_thread(thp->link3_link.next)) {
+                    harts |= ~thp->runmask;
+                    if ((thp->runmask & runmask) != 0)
                         continue;
+                    if ((int) (unsigned) thp->priority < prio ||
+                        !dispatch_unlink_ready(odpp, thp)) {
+                        settled = false;
+                        continue;
+                    }
                     thp->dpp = pcpu_array[cpu].pc_dispatch;
 
                     /* Off the queue, so no longer READY, before the lock drops:
@@ -381,7 +395,10 @@ static thread_t *rdecl select_thread_default(int cpu, int prio)
                     goto next_hart;
                 }
             }
+            DISPATCH_HINT_FUTILE(odpp, other, cpu, prio, lowest == 0, harts,
+                                 settled);
             SCHED_UNLOCK(odpp);
+            inject_note_futile_steal_lock(INJECT_STEAL_DISPATCH, other);
         next_hart:;
         }
 
@@ -2942,6 +2959,9 @@ static void rdecl block_and_ready_switch(thread_t *thp)
     thread_t *old = act; /* a sender leaves in STATE_REPLY through here */
     kdispatch_t *dpp;
     uint8_t prio;
+#if CONFIG_PROCESSORS_MAX > 1
+    int ipi_cpu = -1;
+#endif
 
     chk_dispatch(0);
     chk_thread(thp);
@@ -3007,14 +3027,12 @@ static void rdecl block_and_ready_switch(thread_t *thp)
             return;
         }
     } else {
-        int cpu;
-
-        if ((cpu = select_cpu(thp)) >= 0) {
-            /* The thread should run on another processor. */
-            if (cpu == get_cpunum())
-                crash();
-            SENDIPI((unsigned) cpu, IPI_RESCHED);
-        }
+        /* The thread should run on another processor: tell it once thp is
+         * queued, so that the IPI is posted after the steal hints it reads.
+         */
+        if ((ipi_cpu = select_cpu(thp)) >= 0 &&
+            (unsigned) ipi_cpu == get_cpunum())
+            crash();
     }
 #else
     /* Will thp be the highest priority thread ready to run? */
@@ -3038,6 +3056,10 @@ static void rdecl block_and_ready_switch(thread_t *thp)
         DISPATCH_LINK_BEG(dpp, prio, thp);
     }
     DISPATCH_SET(dpp, thp);
+#if CONFIG_PROCESSORS_MAX > 1
+    if (ipi_cpu >= 0)
+        SENDIPI((unsigned) ipi_cpu, IPI_RESCHED);
+#endif
     thp->state = STATE_READY;
     _TRACE_TH_EMIT_STATE(thp, READY);
     FIND_HIGHEST(act);
@@ -3808,6 +3830,46 @@ void rdecl cont_threads(process_t *prp, unsigned flags)
     }
 }
 
+#if CONFIG_PROCESSORS_MAX > 1
+struct steal_futile_row steal_futile[CONFIG_PROCESSORS_MAX];
+#endif
+
+/* thp's runmask was widened, possibly while it is queued: add its harts to the
+ * steal hint of the queue it is on, as its enqueue would have, or the steal
+ * scans would pass over it there until that queue empties, and with kick, wake
+ * an idle hart it may now run on, as the enqueue did for the harts of the old
+ * mask: the kick posts its command after the hint stores (the ordering argument
+ * at DISPATCH_HINT_HARTS). sync_wakeup passes no kick: it narrowed the waiter
+ * to this hart so that it runs here first, and an idle hart told to steal it
+ * would undo that. Adding harts is always safe, so it is enough that a queue
+ * thp is on when the lock is held gets them; a thread that moved meanwhile is
+ * followed to its new queue, whose enqueue may have read the old mask. Each
+ * retry follows a migration that completed under the lock of the queue it left.
+ */
+void rdecl dispatch_hint_runmask(thread_t *thp, bool kick)
+{
+#if CONFIG_PROCESSORS_MAX > 1
+    kdispatch_t *dpp;
+
+    while ((dpp = thp->dpp)) {
+        SCHED_LOCK(dpp);
+        if (thp->dpp == dpp) {
+            if (thp->state == STATE_READY) {
+                DISPATCH_HINT_LINK(dpp, thp);
+                if (kick)
+                    kick_idle_hart(thp);
+            }
+            SCHED_UNLOCK(dpp);
+            return;
+        }
+        SCHED_UNLOCK(dpp);
+    }
+#else
+    (void) thp;
+    (void) kick;
+#endif
+}
+
 /* Set the runmask for the calling thread. */
 int rdecl set_runmask(thread_t *thp, unsigned runmask)
 {
@@ -3821,6 +3883,8 @@ int rdecl set_runmask(thread_t *thp, unsigned runmask)
 
     /* We keep an inverted copy of the mask internally. */
     thp->runmask = ~runmask;
+    if (thp != act)
+        dispatch_hint_runmask(thp, true); /* act runs: on no queue */
 
 #if CONFIG_PROCESSORS_MAX > 1
     /* If we are on a CPU which we have masked then force us off! */

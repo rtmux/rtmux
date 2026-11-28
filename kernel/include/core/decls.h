@@ -168,9 +168,6 @@ void rdecl thread_specret(thread_t *thp);
 /* Notification-based replacement for SIGCHLD — implemented in roottask */
 void notification_notify_proc_terminated(process_t *parent, process_t *prp);
 
-/* Unconditional process kill (replaces SIGKILL) — implemented in roottask */
-void process_destroy(process_t *prp, pid_t killer_pid);
-
 void heap_init(size_t);
 int crit_sfree(void *p, size_t size);
 
@@ -196,6 +193,22 @@ void _smpstart(void);
 void cpu_idle(unsigned cpu);
 void __attribute__((noreturn)) idle_run_thread(thread_t *thp);
 thread_t *idle_pick_thread(unsigned cpu);
+#if CONFIG_PROCESSORS_MAX > 1
+/* What a steal scan by one hart last found on each remote queue: the queue's
+ * steal_seq when a walk under its lock found nothing at or above prio
+ * (DISPATCH_HINT_FUTILE). Only the scanning hart reads or writes its row, kept
+ * on cache lines of its own; seq 0 is no record (a non-empty queue has had an
+ * enqueue).
+ */
+struct steal_futile {
+    uint64_t seq;
+    int32_t at; /* nothing at or above this priority */
+};
+struct steal_futile_row {
+    struct steal_futile q[CONFIG_PROCESSORS_MAX];
+} __attribute__((aligned(64)));
+extern struct steal_futile_row steal_futile[CONFIG_PROCESSORS_MAX];
+#endif
 
 void rdecl interrupt_init(void);
 int rdecl interrupt_attach(unsigned level,
@@ -457,7 +470,8 @@ void inject_mutex_lock_early(process_t *prp);
 void inject_mutex_lock_propagated(process_t *prp);
 void inject_force_ready_stall(thread_t *thp);
 void inject_imto_bounce_stall(thread_t *thp);
-void inject_block_recheck_stall(thread_t *thp);
+bool inject_block_recheck_stall(thread_t *thp);
+void inject_block_recheck_done(void);
 void inject_timeout_start_stall(const thread_t *thp);
 void inject_cancel_stall(thread_t *thp);
 void inject_sync_waker_stall(thread_t *thp);
@@ -495,6 +509,16 @@ extern atomic_uint inject_as_slock_takes;
             atomic_fetch_add_explicit(&inject_empty_steal_locks, 1, \
                                       memory_order_relaxed);        \
     } while (0)
+
+/* Remote dispatch locks a steal scan took and let go of with nothing taken, by
+ * scan and by the CPU whose queue it was (SCHED_STATS 2 and 3).
+ */
+enum { INJECT_STEAL_DISPATCH, INJECT_STEAL_IDLE, INJECT_STEAL_SCANS };
+extern atomic_uint inject_futile_steal_locks[INJECT_STEAL_SCANS]
+                                            [CONFIG_PROCESSORS_MAX];
+#define inject_note_futile_steal_lock(scan, src)                        \
+    atomic_fetch_add_explicit(&inject_futile_steal_locks[scan][src], 1, \
+                              memory_order_relaxed)
 void inject_ready_stall(thread_t *thp);
 void inject_switch_stall(thread_t *thp);
 void inject_timer_fire_stall(thread_t *thp, const uint32_t *wait_seq);
@@ -550,6 +574,7 @@ static inline void inject_reprio_stall(thread_t *thp)
     (void) thp;
 }
 #define inject_note_empty_steal_lock(dpp) ((void) 0)
+#define inject_note_futile_steal_lock(scan, src) ((void) 0)
 #define inject_note_as_slock() ((void) 0)
 static inline void inject_ready_stall(thread_t *thp)
 {
@@ -577,10 +602,12 @@ static inline void inject_imto_bounce_stall(thread_t *thp)
 {
     (void) thp;
 }
-static inline void inject_block_recheck_stall(thread_t *thp)
+static inline bool inject_block_recheck_stall(thread_t *thp)
 {
     (void) thp;
+    return false;
 }
+static inline void inject_block_recheck_done(void) {}
 static inline void inject_timeout_start_stall(const thread_t *thp)
 {
     (void) thp;

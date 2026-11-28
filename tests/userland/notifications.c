@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <time.h>
@@ -779,4 +780,93 @@ void test_notifications(void)
     test_notification_with_queued_sender();
     if (disconnect_under_alloc_failure() == TC_EXIT_SKIP)
         test_skip("disconnect_under_alloc_failure", "fault injection unavailable");
+}
+
+/* A persistent "inject serve" helper: inject commands for a test that holds a
+ * hart, while no process may be spawned or reaped. On failure k holds no pipe
+ * and no helper.
+ */
+int inject_serve_start(struct inject_serve *k)
+{
+    int in[2], out[2];
+    posix_spawn_file_actions_t fa;
+    char *argv[] = {"inject", "serve", NULL};
+    int rc;
+
+    k->pid = -1;
+    k->to = k->from = -1;
+    if (pipe(in))
+        return -2;
+    if (pipe(out)) {
+        close(in[0]);
+        close(in[1]);
+        return -2;
+    }
+    (void) fcntl(in[1], F_SETFD, FD_CLOEXEC);
+    (void) fcntl(out[0], F_SETFD, FD_CLOEXEC);
+    rc = posix_spawn_file_actions_init(&fa);
+    if (!rc) {
+        rc = posix_spawn_file_actions_adddup2(&fa, in[0], 0);
+        if (!rc)
+            rc = posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+        if (!rc)
+            rc = posix_spawn(&k->pid, "/bin/inject", &fa, NULL, argv, NULL);
+        posix_spawn_file_actions_destroy(&fa);
+    }
+    close(in[0]);
+    close(out[1]);
+    if (rc) {
+        close(in[1]);
+        close(out[0]);
+        k->pid = -1;
+        return rc;
+    }
+    k->to = in[1];
+    k->from = out[0];
+    return 0;
+}
+
+/* Send one line to the helper. */
+void inject_serve_send(struct inject_serve *k, const char *line)
+{
+    (void) write(k->to, line, strlen(line));
+}
+
+/* Read one reply line from the helper into buf. */
+bool inject_serve_line(struct inject_serve *k, char *buf, size_t n)
+{
+    size_t i = 0;
+    char c;
+
+    while (i + 1 < n && read(k->from, &c, 1) == 1) {
+        if (c == '\n') {
+            buf[i] = '\0';
+            return true;
+        }
+        buf[i++] = c;
+    }
+    buf[i] = '\0';
+    return false;
+}
+
+/* Run one inject command line in the helper; its exit status. */
+int inject_serve_cmd(struct inject_serve *k, const char *fmt, ...)
+{
+    char line[160];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line - 1, fmt, ap);
+    va_end(ap);
+    strcat(line, "\n");
+    inject_serve_send(k, line);
+    return inject_serve_line(k, line, sizeof line) ? atoi(line) : -1;
+}
+
+void inject_serve_stop(struct inject_serve *k)
+{
+    close(k->to);
+    close(k->from);
+    if (k->pid > 0)
+        (void) waitpid(k->pid, NULL, 0);
 }

@@ -179,6 +179,7 @@ static struct {
     atomic_uint ms;
     atomic_bool taken, release;
     atomic_bool released_seen; /* the last hold ended on release */
+    atomic_bool finished;      /* the held caller has acted since the arm */
 } stall_site[STALL_SITES] = {
     [STALL_LOCK] = {.pid = -1},
     [STALL_LOCK_EARLY] = {.pid = -1},
@@ -219,6 +220,9 @@ static atomic_uint stall_steal_tid;   /* and the STALL_STEAL site */
 static atomic_uint stall_reprio_tid;  /* and the STALL_REPRIO site */
 atomic_uint inject_empty_steal_locks; /* SCHED_STATS 0 */
 atomic_uint inject_as_slock_takes;    /* SCHED_STATS 1 */
+/* SCHED_STATS 2, 3 */
+atomic_uint inject_futile_steal_locks[INJECT_STEAL_SCANS]
+                                     [CONFIG_PROCESSORS_MAX];
 
 /* POKE: find thread tid (pthread_t) of pid, pinned, and wake or stop it. */
 static int inject_poke(uint64_t pid, uint64_t arg)
@@ -391,6 +395,8 @@ static int inject_stall_arm(enum inject_site site, uint64_t pid, uint64_t ms)
                           memory_order_relaxed);
     atomic_store_explicit(&stall_site[site].released_seen, false,
                           memory_order_relaxed);
+    atomic_store_explicit(&stall_site[site].finished, false,
+                          memory_order_relaxed);
     atomic_store_explicit(&stall_site[site].ms, (unsigned) ms,
                           memory_order_relaxed);
     atomic_store_explicit(&stall_site[site].pid, (int) pid,
@@ -435,12 +441,19 @@ void inject_imto_bounce_stall(thread_t *thp)
         inject_stall_once(STALL_IMTO_BOUNCE, thp->process, NULL);
 }
 
-void inject_block_recheck_stall(thread_t *thp)
+bool inject_block_recheck_stall(thread_t *thp)
 {
     /* The blocking hart may be idle and enter here with interrupts disabled. */
-    if (thp->tid + 1 ==
-        atomic_load_explicit(&stall_recheck_tid, memory_order_acquire))
-        inject_stall_once(STALL_BLOCK_RECHECK, thp->process, NULL);
+    return thp->tid + 1 ==
+               atomic_load_explicit(&stall_recheck_tid, memory_order_acquire) &&
+           inject_stall_until(STALL_BLOCK_RECHECK, thp->process, NULL, NULL);
+}
+
+/* Called once the held recheck has acted on its thread. */
+void inject_block_recheck_done(void)
+{
+    atomic_store_explicit(&stall_site[STALL_BLOCK_RECHECK].finished, true,
+                          memory_order_release);
 }
 
 static atomic_uint
@@ -1269,7 +1282,17 @@ void kext_debug_inject(void *data)
             ret = (int) (atomic_load_explicit(&inject_as_slock_takes,
                                               memory_order_relaxed) &
                          INT32_MAX);
-        else
+        else if (arg0 == 2 || arg0 == 3) {
+            unsigned sum = 0;
+
+            /* arg1: the CPUs whose queues to count, 0 for all. */
+            for (unsigned c = 0; c < CONFIG_PROCESSORS_MAX; c++)
+                if (!arg1 || (arg1 & (1ULL << c)))
+                    sum += atomic_load_explicit(
+                        &inject_futile_steal_locks[arg0 - 2][c],
+                        memory_order_relaxed);
+            ret = (int) (sum & INT32_MAX);
+        } else
             ret = -EINVAL;
         break;
     case INJECT_OP_STALL_STEAL:
@@ -1402,6 +1425,13 @@ void kext_debug_inject(void *data)
             ret = atomic_load_explicit(
                 &stall_site[STALL_IMTO_BOUNCE].released_seen,
                 memory_order_acquire);
+        else if (arg0 == INJECT_SITE_RECHECK_RELEASED)
+            ret =
+                atomic_load_explicit(&stall_site[STALL_BLOCK_RECHECK].finished,
+                                     memory_order_acquire) &&
+                atomic_load_explicit(
+                    &stall_site[STALL_BLOCK_RECHECK].released_seen,
+                    memory_order_acquire);
         else if (arg0 < STALL_SITES)
             ret = atomic_load_explicit(&stall_site[arg0].taken,
                                        memory_order_acquire);

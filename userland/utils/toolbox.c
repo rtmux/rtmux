@@ -163,7 +163,9 @@ static const struct toolbox_applet applets[] = {
      "stall-block PID TID [MS] | stall-ready PID TID MS | stall-steal PID TID "
      "MS | "
      "stall-reprio PID TID MS | stall-timer-fire PID TID MS | "
-     "poke PID TID ready|stop | sched-stats | as-lock-stats | serve | "
+     "poke PID TID ready|stop | sched-stats | steal-stats [CPUS] | "
+     "as-lock-stats | "
+     "serve | "
      "hold-exit-destroy PID MS | abandon-exec PID | "
      "stall-switch PID TID MS | crash [shutdown] | stall-reply-claim PID MS | "
      "expect-invalid-reply-claim PID MS | "
@@ -3846,6 +3848,7 @@ static int applet_inject(int argc, char **argv)
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
             [INJECT_SITE_IMTO_RELEASED] = "imto-released",
+            [INJECT_SITE_RECHECK_RELEASED] = "recheck-released",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -3965,6 +3968,26 @@ static int applet_inject(int argc, char **argv)
         if (rc >= 0)
             printf("empty-steal-locks=%d\n", rc);
         return rc >= 0 ? 0 : 1;
+    } else if ((argc == 2 || argc == 3) && !strcmp(argv[1], "steal-stats")) {
+        unsigned long cpus = 0;
+        int idle;
+
+        if (argc == 3) {
+            char *end;
+
+            errno = 0;
+            cpus = strtoul(argv[2], &end, 0);
+            if (end == argv[2] || *end || errno) {
+                fprintf(stderr, "inject: steal-stats: bad CPU mask %s\n",
+                        argv[2]);
+                return 1;
+            }
+        }
+        rc = inject_call(INJECT_OP_SCHED_STATS, 2, cpus);
+        idle = rc >= 0 ? inject_call(INJECT_OP_SCHED_STATS, 3, cpus) : rc;
+        if (idle >= 0)
+            printf("futile-steal-locks=%d %d\n", rc, idle);
+        return idle >= 0 ? 0 : 1;
     } else if (argc == 2 && !strcmp(argv[1], "as-lock-stats")) {
         rc = inject_call(INJECT_OP_SCHED_STATS, 1, 0);
         if (rc >= 0)
@@ -4181,7 +4204,7 @@ static int applet_inject(int argc, char **argv)
             "stall-timer-fire PID TID MS | "
             "poke PID TID ready|stop | "
             "hold-exit-destroy PID MS | abandon-exec PID | "
-            "sched-stats | serve | "
+            "sched-stats | steal-stats [CPUS] | serve | "
             "stall-switch PID TID MS | crash [shutdown] | pte-superpage PID VA "
             "| "
             "pte-clear-superpage PID VA | pte-probe PID VA | "

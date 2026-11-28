@@ -12,9 +12,6 @@
  *   without the coarse lock.
  *
  *   Slocks needed (none of these exist yet):
- *     debug_slock          — covers prp->debugger pointer install/clear
- *                            (kext_debug_attach / kext_debug_detach).
- *                            Class candidate near LOCK_CLASS_PROCESS.
  *     dep->lock            — per-debug_t lock for dep->flags / dep->tid
  *                            (the RTMUX_DEBUG_* flag/tid mutations).
  *     thp->lock            — per-thread lock for thp->flags / thp->reg /
@@ -28,9 +25,16 @@
  *                            (via lookup_pid_rcu) for prp lifetime.
  *
  *   Lock order (when the slocks land):
- *     process_rcu  →  prp->vec_slock  →  debug_slock  →  dep->lock
- *                                                     →  thp->lock
- *                                                     →  chp->lock
+ *     process_rcu  →  prp->vec_slock  →  dep->lock
+ *                                     →  thp->lock
+ *                                     →  chp->lock
+ *
+ *   Debugger object lifetime (prp->debugger) takes no lock. Attach publishes
+ *   the object with a compare-and-swap; detach takes it with an exchange and
+ *   frees it after an RCU-sched grace period, so a reader inside the kernel
+ *   (a debug call, a target thread's fault) never sees it freed; process
+ *   destroy frees one still attached once the process has no threads and no
+ *   pins. A debugger therefore never outlives its target.
  */
 
 #include <core/globals.h>
@@ -78,7 +82,10 @@ void kext_debug_process(void *args)
     }
     prp_pinned = 1;
 
-    dep = prp->debugger;
+    /* Valid until this call leaves the kernel: a detach frees it only after an
+     * RCU-sched grace period, and process destroy only once the pin is gone.
+     */
+    dep = __atomic_load_n(&prp->debugger, __ATOMIC_ACQUIRE);
 
     if (kap->request == RTMUX_DEBUG_PROCESS_INFO ||
         kap->request == RTMUX_DEBUG_SET_FLAG ||
@@ -396,27 +403,30 @@ void kext_debug_attach(void *args)
         return;
     }
 
-    if (prp->debugger) {
-        process_unpin(prp);
-        kcall_err(act, EBUSY);
-        return;
-    }
-
-    /* Preempt-disable marker — installs prp->debugger atomically w.r.t. the
-     * EBUSY check above. In a BKL-less world this needs debug_slock (or
-     * equivalently a per-prp ->dbg_lock) held across the existence-check +
-     * object_alloc + pointer install, otherwise two concurrent attach calls
-     * race and either both succeed (leak) or one EBUSYs spuriously. dep->flags
-     * / dep->process are written before the pointer is observable, so dep->lock
-     * isn't yet needed here.
+    /* Fill the object in before it is published, and publish it with one
+     * compare-and-swap: two attaches racing on the same target cannot both
+     * install one, and a reader that sees the pointer sees it filled in.
+     * kext_process_destroy frees whatever is still attached once the process is
+     * gone, so a debugger installed here never outlives its target.
      */
-    if (!(dep = prp->debugger = object_alloc(prp, &debug_souls))) {
+    if (!(dep = object_alloc(NULL, &debug_souls))) {
         process_unpin(prp);
         kcall_err(act, ENOMEM);
         return;
     }
     dep->process = prp;
     dep->flags = kap->flags;
+    {
+        debug_t *none = NULL;
+
+        if (!__atomic_compare_exchange_n(&prp->debugger, &none, dep, 0,
+                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            object_free(NULL, &debug_souls, dep);
+            process_unpin(prp);
+            kcall_err(act, EBUSY);
+            return;
+        }
+    }
     process_unpin(prp);
     SETKSTATUS(act, 0);
 }
@@ -429,76 +439,86 @@ struct kcall_args_debug_detach {
 
 /* Detach a debugger from a process (kernel extension body).
  *
- * Clears prp->debugger and, if the process was debug-stopped, resolves the
- * stop: pulsing termination if the process is terminating, continuing its
- * threads under run-lock-on-close, or destroying it under kill-lock-on-close.
- * Frees the debug_t last. Parameters:
+ * Clears prp->debugger and, if the process was debug-stopped and is not
+ * terminating, resolves the stop: its threads continue under run-on-last-close,
+ * and under kill-on-last-close the call reports 1 so the caller kills it. Frees
+ * the debug_t last. Parameters:
  *   args : pointer to a struct kcall_args_debug_detach (pid)
  */
+/* Look up and pin the process pid names, or NULL. */
+static process_t *debug_pin_pid(pid_t pid)
+{
+    process_t *prp = lookup_pid_rcu(pid);
+
+    if (prp && process_pin(prp) != EOK)
+        prp = NULL;
+    rcu_read_unlock(&process_rcu);
+    return prp;
+}
+
 void kext_debug_detach(void *args)
 {
     struct kcall_args_debug_detach *kap = args;
     process_t *prp;
     debug_t *dep;
     thread_t *act = get_active_thread(get_cpunum());
+    unsigned flags = _DEBUG_FLAG_RLC;
+    int kill = 0;
 
-    if (!(prp = lookup_pid_rcu(kap->pid))) {
-        rcu_read_unlock(&process_rcu);
+    if (!(prp = debug_pin_pid(kap->pid))) {
         kcall_err(act, ESRCH);
         return;
     }
-    if (process_pin(prp) != EOK) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
-        return;
-    }
-    rcu_read_unlock(&process_rcu);
 
-    dep = prp->debugger;
-
-    /* Preempt-disable marker — symmetric with debug_attach. In a BKL-less
-     * world:
-     *   - debug_slock around prp->debugger snapshot + clear, so
-     *     a concurrent attach can't observe ->!debugger and
-     *     race in a new dep before we're done tearing down.
-     *   - cont_threads(prp, 0) walks prp->threads (needs
-     *     prp->vec_slock) and ready()s each (sched_slock).
-     *   - process_destroy is heavyweight and currently assumes
-     *     full BKL; out of scope for this marker pass.
-     *   - object_free of dep is safe once ->debugger is cleared,
-     *     but a reader holding a stale dep pointer needs RCU or
-     *     a refcount; today the BKL is the de-facto reader lock.
+    /* Take the object off the process first, so no new reader finds it, and
+     * wait out the readers that loaded it before: a debug call, or a fault of a
+     * target thread on another hart, still in the kernel. One of those can
+     * still stop the process through the old object, so the stop is resolved
+     * only after the grace period, when no stop can follow it.
+     *
+     * The wait runs unpinned. A hart that waits for this process's pins to
+     * drain (process destroy or shutdown) spins inside a kernel call, so a
+     * grace period waited for under a pin would wait on that hart, and that
+     * hart on the pin. Debugger objects are charged to no process, so the
+     * object can be freed whether or not the target is still there; the target
+     * is looked up again, by its full pid, to resolve the stop.
      */
-    prp->debugger = 0;
-    if (prp->flags & RTMUX_FLG_PROC_DEBUG_STOPPED) {
-        PROC_FLG_CLR(prp, RTMUX_FLG_PROC_DEBUG_STOPPED);
-        if (prp->flags & RTMUX_FLG_PROC_TERMING) {
-            if (proc_hooks->proc_threads_destroyed) {
-                struct sigevent ev;
-
-                (*proc_hooks->proc_threads_destroyed)(prp, &ev);
-
-                /* Not sigevent_proc: it cannot reach ROOTTASK_COID. The notice
-                 * draws on the soul the process has held since it was created
-                 * (kext_process_create), so it cannot fail for want of one.
-                 */
-                if (sigevent_notification_roottask_reserved(
-                        ev.sigev_code, (unsigned) ev.sigev_priority,
-                        (uintptr_t) ev.sigev_value.sival_int) != EOK)
-                    kprintf("debug: pid %d: termination notification failed\n",
-                            (int) prp->pid);
-            }
-        } else if (!dep || (dep->flags & _DEBUG_FLAG_RLC)) {
-            cont_threads(prp, 0);
-        } else if (dep->flags & _DEBUG_FLAG_KLC) {
-            process_destroy(prp, ROOTTASK_PID);
+    dep = __atomic_exchange_n(&prp->debugger, NULL, __ATOMIC_ACQ_REL);
+    if (dep) {
+        flags = dep->flags;
+        process_unpin(prp);
+        (void) rcu_sched_synchronize();
+        debug_free(dep);
+        if (!(prp = debug_pin_pid(kap->pid))) {
+            SETKSTATUS(act, 0);
+            return;
         }
     }
-    if (dep) {
-        object_free(prp, &debug_souls, dep);
+    if (prp->flags & RTMUX_FLG_PROC_DEBUG_STOPPED) {
+        PROC_FLG_CLR(prp, RTMUX_FLG_PROC_DEBUG_STOPPED);
+
+        /* A terminating process is left alone: its exit readies every stopped
+         * thread to reap itself (exit_ready_stopped), and the last one out
+         * sends the one teardown notification (thread_destroy). The extra
+         * notification once sent from here dates from when exit held that one
+         * back; it went through sigevent_proc, which cannot reach roottask (see
+         * sigevent_notification_roottask), so it never arrived.
+         */
+        if (!(prp->flags & RTMUX_FLG_PROC_TERMING)) {
+            if (flags & _DEBUG_FLAG_RLC)
+                cont_threads(prp, 0);
+            else if (flags & _DEBUG_FLAG_KLC)
+                kill = 1;
+        }
     }
     process_unpin(prp);
-    SETKSTATUS(act, 0);
+
+    /* Kill-on-last-close is roottask's to carry out, as for any SIGKILL: its
+     * exit passes ready the stopped threads, retry the ones still on their way
+     * into a stop, and record the wait status. The threads stay stopped until
+     * then.
+     */
+    SETKSTATUS(act, kill);
 }
 
 /* debug_detach wrapper: servers/roottask/proc/kext-wrappers.c */

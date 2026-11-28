@@ -43,12 +43,14 @@
         LINK3_HDR *_dlq = &DISPATCH_LST(dpp, pri);      \
         (thp)->qprio = (uint8_t) (pri);                 \
         LINK3_END(*_dlq, &(thp)->link3_link, thread_t); \
+        DISPATCH_HINT_LINK(dpp, thp);                   \
     }
 #define DISPATCH_LINK_BEG(dpp, pri, thp)                \
     {                                                   \
         LINK3_HDR *_dlq = &DISPATCH_LST(dpp, pri);      \
         (thp)->qprio = (uint8_t) (pri);                 \
         LINK3_BEG(*_dlq, &(thp)->link3_link, thread_t); \
+        DISPATCH_HINT_LINK(dpp, thp);                   \
     }
 
 /* Take thp off the list it is queued on, clearing that list's ready bit when it
@@ -58,8 +60,10 @@
     {                                                                  \
         LINK3_REM(DISPATCH_LST(dpp, (thp)->qprio), &(thp)->link3_link, \
                   thread_t);                                           \
-        if (!DISPATCH_THP(dpp, (thp)->qprio))                          \
+        if (!DISPATCH_THP(dpp, (thp)->qprio)) {                        \
             DISPATCH_CLR(dpp, thp);                                    \
+            DISPATCH_HINT_CLR(dpp, thp);                               \
+        }                                                              \
     }
 
 /* Per-CPU sched-lock helpers. Each per-CPU dispatch instance carries its own
@@ -84,7 +88,7 @@
 #define DISPATCH_HIGHEST_PRI(dpp) (byte_log2[(dpp)->lo])
 #define DISPATCH_ANY(dpp) __atomic_load_n(&(dpp)->lo, __ATOMIC_RELAXED)
 #define DISPATCH_ISSET(dpp, pri) ((dpp)->lo & (1 << pri))
-#define DISPATCH_SET(dpp, thp)          \
+#define DISPATCH_SET_BITS(dpp, thp)     \
     {                                   \
         (dpp)->lo |= 1 << (thp)->qprio; \
     }
@@ -101,7 +105,7 @@
 #define DISPATCH_ANY(dpp) __atomic_load_n(&(dpp)->hi, __ATOMIC_RELAXED)
 #define DISPATCH_ISSET(dpp, pri) ((dpp)->lo[pri >> 3] & (1 << (pri & 7)))
 
-#define DISPATCH_SET(dpp, thp)                    \
+#define DISPATCH_SET_BITS(dpp, thp)               \
     {                                             \
         register unsigned hi = (thp)->qprio >> 3; \
         (dpp)->hi |= 1 << hi;                     \
@@ -132,7 +136,7 @@
 #define DISPATCH_ISSET(dpp, pri) \
     ((dpp)->lo[pri >> 6][(pri >> 3) & 7] & (1 << (pri & 7)))
 
-#define DISPATCH_SET(dpp, thp)                           \
+#define DISPATCH_SET_BITS(dpp, thp)                      \
     {                                                    \
         register unsigned hi = (thp)->qprio >> 6;        \
         register unsigned mid = ((thp)->qprio >> 3) & 7; \
@@ -153,6 +157,124 @@
 
 #else
 #error NUM_PRI too high
+#endif
+
+/* Mark thp's list non-empty; its queue priority may raise the steal hint. */
+#define DISPATCH_SET(dpp, thp)       \
+    {                                \
+        DISPATCH_SET_BITS(dpp, thp); \
+        DISPATCH_HINT_SET(dpp, thp); \
+    }
+
+#if CONFIG_PROCESSORS_MAX > 1
+/* Steal hints: let a steal scan pass over a remote queue it cannot take a
+ * thread from without locking it, as DISPATCH_ANY does for an empty one.
+ *
+ * steal_harts is a superset of the harts some queued thread may run on (the
+ * union of ~runmask). An enqueue adds its thread's harts; a dequeue leaves
+ * them, since another queued thread may share them, until the queue empties
+ * (zero) or a steal scan that took nothing has walked every queued thread under
+ * the lock and stores the exact union. steal_hipri is the highest queue
+ * priority (qprio), kept exact on each enqueue and on each priority list that
+ * empties. steal_seq counts the enqueues, and steal_futile[cpu].q[src] records
+ * the steal_seq at which a scan by cpu walked the queue of src and found
+ * nothing at or above a priority, so that a mix the other two do not filter (a
+ * high thread pinned elsewhere above a low one cpu may run) is not locked again
+ * by cpu until the next enqueue. A scan that passed over a thread for a reason
+ * that can lapse without an enqueue (still current on its old hart, not yet
+ * READY, a priority above its list) records nothing. dispatch_hint_runmask()
+ * adds the harts of a runmask widened while its thread is queued, and counts as
+ * an enqueue (set_runmask's call kicks as one too).
+ *
+ * Only the holder of the queue's lock writes them (steal_futile[cpu] is cpu's
+ * own), so it reads them plainly. The scans read them relaxed and racily, then
+ * recheck under the lock what they find. Each enqueue stores them before it
+ * posts the reschedule or kick IPI (a release RMW of the target's pc_ipicmds,
+ * send_ipi), and ipi_handler takes the commands with an acquire exchange before
+ * that hart's next scan: the hart an enqueue wakes sees its hints. Another hart
+ * may read older ones and pass over the thread; that is the race the empty peek
+ * already accepts, closed by the woken hart or the next scan. An enqueue that
+ * wakes nobody (a hart queueing the thread it displaces on its own queue, which
+ * switched_away does not kick) leaves the thread to an idle hart's next wakeup,
+ * as it did before the hints.
+ */
+#define DISPATCH_HINT_HARTS(dpp) \
+    __atomic_load_n(&(dpp)->steal_harts, __ATOMIC_RELAXED)
+#define DISPATCH_HINT_HIPRI(dpp) \
+    ((int) __atomic_load_n(&(dpp)->steal_hipri, __ATOMIC_RELAXED))
+#define DISPATCH_HINT_SEQ(dpp) \
+    __atomic_load_n(&(dpp)->steal_seq, __ATOMIC_RELAXED)
+
+/* Whether a scan for cpu at priority prio or above (-1: any) may find a thread
+ * on dpp, the queue of src.
+ */
+#define DISPATCH_HINT_MAY_STEAL(dpp, src, cpu, prio)    \
+    ((DISPATCH_HINT_HARTS(dpp) & (1u << (cpu))) != 0 && \
+     DISPATCH_HINT_HIPRI(dpp) >= (prio) &&              \
+     ((prio) < steal_futile[cpu].q[src].at ||           \
+      steal_futile[cpu].q[src].seq != DISPATCH_HINT_SEQ(dpp)))
+
+/* Store a new harts hint, skipping the store (and the cache line's invalidation
+ * in the readers) when it is unchanged, as it is for every enqueue of a thread
+ * whose harts the hint already holds.
+ */
+#define DISPATCH_HINT_STORE_HARTS(dpp, harts)                             \
+    do {                                                                  \
+        uint32_t _hh = (harts);                                           \
+        if ((dpp)->steal_harts != _hh)                                    \
+            __atomic_store_n(&(dpp)->steal_harts, _hh, __ATOMIC_RELAXED); \
+    } while (0)
+
+/* A scan by cpu for prio or above took the lock of src's queue and nothing
+ * else: when it walked every queued thread (full), leave the exact harts union
+ * behind, and when nothing it passed over can change without an enqueue
+ * (settled), its own record.
+ */
+#define DISPATCH_HINT_FUTILE(dpp, src, cpu, prio, full, harts, settled) \
+    do {                                                                \
+        if (full)                                                       \
+            DISPATCH_HINT_STORE_HARTS(dpp, harts);                      \
+        if (settled) {                                                  \
+            steal_futile[cpu].q[src].seq = (dpp)->steal_seq;            \
+            steal_futile[cpu].q[src].at = (prio);                       \
+        }                                                               \
+    } while (0)
+#define DISPATCH_HINT_LINK(dpp, thp)                                          \
+    do {                                                                      \
+        __atomic_store_n(&(dpp)->steal_seq, (dpp)->steal_seq + 1,             \
+                         __ATOMIC_RELAXED);                                   \
+        DISPATCH_HINT_STORE_HARTS(dpp, (dpp)->steal_harts | ~(thp)->runmask); \
+    } while (0)
+#define DISPATCH_HINT_SET(dpp, thp)                             \
+    do {                                                        \
+        if ((thp)->qprio > (dpp)->steal_hipri)                  \
+            __atomic_store_n(&(dpp)->steal_hipri, (thp)->qprio, \
+                             __ATOMIC_RELAXED);                 \
+    } while (0)
+
+/* After thp's priority list emptied: an empty queue drops the harts and
+ * priority hints, and the top list emptying lowers the priority hint to the
+ * next non-empty list.
+ */
+#define DISPATCH_HINT_CLR(dpp, thp)                                      \
+    do {                                                                 \
+        if (!DISPATCH_ANY(dpp)) {                                        \
+            __atomic_store_n(&(dpp)->steal_harts, 0u, __ATOMIC_RELAXED); \
+            __atomic_store_n(&(dpp)->steal_hipri, (uint8_t) 0,           \
+                             __ATOMIC_RELAXED);                          \
+        } else if ((thp)->qprio == (dpp)->steal_hipri) {                 \
+            __atomic_store_n(&(dpp)->steal_hipri,                        \
+                             (uint8_t) DISPATCH_HIGHEST_PRI(dpp),        \
+                             __ATOMIC_RELAXED);                          \
+        }                                                                \
+    } while (0)
+#else
+#define DISPATCH_HINT_MAY_STEAL(dpp, src, cpu, prio) 1
+#define DISPATCH_HINT_FUTILE(dpp, src, cpu, prio, full, harts, settled) \
+    ((void) (harts), (void) (settled))
+#define DISPATCH_HINT_LINK(dpp, thp) ((void) 0)
+#define DISPATCH_HINT_SET(dpp, thp) ((void) 0)
+#define DISPATCH_HINT_CLR(dpp, thp) ((void) 0)
 #endif
 
 /* Bit sets

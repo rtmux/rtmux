@@ -3604,7 +3604,11 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  msync leaves disjoint alias intact[[:space:]]*$' \
             '^  PASS  msync leaves adjacent mapping intact' \
             '^  PASS  msync invalidates only overlapping aliases' \
-            '^  PASS  msync invalidates its full range[[:space:]]*$' || return 1
+            '^  PASS  msync invalidates its full range[[:space:]]*$' \
+            '^  PASS  mem_offset reports the reinitialized frame[[:space:]]*$' \
+            '^  PASS  mem_offset races mappings without deadlock[[:space:]]*$' \
+            '^  PASS  mem_offset race reports the mapping.s frames[[:space:]]*$' \
+            '^  PASS  mem_offset race mapper[[:space:]]*$' || return 1
     fi
 
     if [ "$MODE" = "reply-claim" ]; then
@@ -3655,7 +3659,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  reply_unblock_race[[:space:]]*$' \
             '^  PASS  IMTO bounce race fixture[[:space:]]*$' \
             '^  PASS  IMTO bounce leaves later send alone[[:space:]]*$' \
-            '^  PASS  timeout_start_wake_race[[:space:]]*$' || return 1
+            '^  PASS  timeout_start_wake_race[[:space:]]*$' \
+            '^  PASS  block recheck race fixture[[:space:]]*$' \
+            '^  PASS  stale block recheck leaves the new wait intact[[:space:]]*$' \
+            '^  PASS  later cancel ends the new wait[[:space:]]*$' || return 1
     fi
 
     if [ "$MODE" = "spawn-storm" ]; then

@@ -111,7 +111,8 @@ int debug_attach(pid_t pid, unsigned flags)
 
 /* debug_detach — detach the debugger from a process. Parameters:
  *   pid : target process pid
- * Return value: EOK on success, errno on failure.
+ * Return value: EOK on success, 1 if the debugger asked for the stopped target
+ * to be killed on last close (the caller kills it), errno on failure.
  */
 int debug_detach(pid_t pid)
 {

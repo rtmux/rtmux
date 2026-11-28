@@ -578,6 +578,21 @@ void kext_process_destroy(void *data)
     if (prp->chancons.nentries && prp->chancons.nentries == prp->chancons.nfree)
         vector_free(&prp->chancons);
 
+    /* A debugger still attached goes with its target. Its owner (roottask's
+     * /proc writer) can outlive the target, and the close that would detach it
+     * comes later or never, so the process frees it here as its last holder: no
+     * thread is left (checked below) to fault into it, and the pins drained
+     * above were the only way a debug call could still hold it. The owner's
+     * later detach finds no process.
+     */
+    {
+        debug_t *dep =
+            __atomic_exchange_n(&prp->debugger, NULL, __ATOMIC_ACQ_REL);
+
+        if (dep)
+            debug_free(dep);
+    }
+
     /* Unlink the credential. cred_set mutates the shared per-euid refcount
      * (credential_t.links) and, on the last drop, unlinks and frees the entry
      * from credential_list. That shared state is serialized by cred_slock at
@@ -659,8 +674,6 @@ void kext_process_destroy(void *data)
     if (prp->join_queue)
         crash();
     /*  if(prp->session)            crash(); */
-    if (prp->debugger)
-        crash();
 
     /* prp->lock was a roottask-owned mux pointer; moved to root_process_t.
      * Roottask now asserts the slot is clean at root_process_fini time.

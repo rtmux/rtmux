@@ -92,6 +92,7 @@ int rdecl proc_rlock_adp(pid_t pid);
 int rdecl proc_wlock_adp(pid_t pid);
 int rdecl proc_unlock_adp(pid_t pid);
 int rdecl proc_rlock_promote_adp(pid_t pid);
+void rdecl proc_rlock_upgrade_adp(pid_t pid);
 void rdecl proc_lock_owner_mark(pid_t pid);
 
 int vm_tymem_open(const char *path,

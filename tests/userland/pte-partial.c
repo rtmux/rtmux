@@ -27,9 +27,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <stdbool.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +53,8 @@
 
 extern int sticky_range_start(void);
 extern void sticky_range_stop(void);
+extern void sticky_range_size(size_t bytes);
+extern void sticky_range_version(int version);
 
 static char ptp_pid[24];
 static pid_t zero_helper_pid;
@@ -528,6 +532,228 @@ out:
     sticky_range_stop();
 }
 
+/* A physical-address query of a page that must be initialized first (here a
+ * short file page whose object page msync(MS_INVALIDATE) discarded) reads the
+ * page while the address space is write locked, and must then report the frame
+ * the mapping shows: the query looks the mapping up and walks it again after
+ * the read. A frame is checked by its bytes through a MAP_PHYS mapping of the
+ * reported address, against a version byte the file server changes between
+ * reads, and against a second mapping of the same page.
+ */
+#define VI_FILE_BYTES (PTP_PAGE + 100) /* the second page is short */
+
+/* Map the file (VI_FILE_BYTES long) twice, discard its second object page,
+ * have the server answer the next read with version, and query that page.
+ * Returns NULL when every check passes, else what failed.
+ */
+static const char *vi_invalidated_query(int fd, int version)
+{
+    volatile unsigned char *a = MAP_FAILED, *b = MAP_FAILED,
+                           *phys = MAP_FAILED;
+    const unsigned char *p;
+    const char *why = NULL;
+    off_t pa, pb;
+    size_t contig;
+
+    a = mmap(NULL, 2 * PTP_PAGE, PROT_READ, MAP_SHARED, fd, 0);
+    b = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, fd, PTP_PAGE);
+    if (a == MAP_FAILED || b == MAP_FAILED) {
+        why = "file mapping failed";
+        goto out;
+    }
+    sticky_range_version(version);
+    if (msync((void *) b, PTP_PAGE, MS_INVALIDATE) != 0) {
+        why = "invalidate failed";
+        goto out;
+    }
+    if (mem_offset((const void *) (a + PTP_PAGE), NOFD, PTP_PAGE, &pa,
+                   &contig) != 0 ||
+        contig < PTP_PAGE) {
+        why = "query of the invalidated page failed";
+        goto out;
+    }
+    if (pa & (off_t) (PTP_PAGE - 1)) {
+        why = "query reported an unaligned frame";
+        goto out;
+    }
+    p = (const unsigned char *) (a + PTP_PAGE);
+    if (p[0] != version || p[VI_FILE_BYTES - PTP_PAGE - 1] != version ||
+        !range_is_zero(p, VI_FILE_BYTES - PTP_PAGE, PTP_PAGE)) {
+        why = "page does not hold the version read last";
+        goto out;
+    }
+    if (mem_offset((const void *) b, NOFD, PTP_PAGE, &pb, &contig) != 0 ||
+        pb != pa) {
+        why = "the second mapping reports another frame";
+        goto out;
+    }
+    phys = mmap(NULL, PTP_PAGE, PROT_READ, MAP_PHYS | MAP_SHARED, NOFD, pa);
+    if (phys == MAP_FAILED)
+        why = "cannot map the reported frame";
+    else if (phys[0] != version ||
+             phys[VI_FILE_BYTES - PTP_PAGE - 1] != version ||
+             phys[VI_FILE_BYTES - PTP_PAGE] != 0)
+        why = "reported frame does not hold the page";
+out:
+    if (phys != MAP_FAILED)
+        (void) munmap((void *) phys, PTP_PAGE);
+    if (b != MAP_FAILED)
+        (void) munmap((void *) b, PTP_PAGE);
+    if (a != MAP_FAILED)
+        (void) munmap((void *) a, 2 * PTP_PAGE);
+    return why;
+}
+
+/* The concurrent case: one thread makes and queries invalidated pages while
+ * another maps, protects, queries and unmaps anonymous memory and invalidates
+ * and queries the first page of the same file, so the queries that trade their
+ * read lock for the write lock meet writers and readers of the same address
+ * space and object. A stop that does not come in time is taken as a deadlock.
+ */
+#define VI_ROUNDS 8
+#define VI_WAIT_MS 90000
+
+struct vi_race {
+    int fd;
+    atomic_int done;  /* the querier finished */
+    atomic_int mdone; /* the mapper finished */
+    atomic_int rounds; /* querier rounds made */
+    atomic_int ops;   /* mapper rounds made */
+    const char *why;  /* querier's first failure */
+    const char *mwhy; /* mapper's first failure */
+};
+
+static void *vi_querier(void *arg)
+{
+    struct vi_race *r = arg;
+
+    /* Start once the mapper is running, so the rounds overlap it. */
+    for (int i = 0; i < VI_WAIT_MS / 100 && !atomic_load(&r->ops) &&
+                    !atomic_load(&r->mdone);
+         i++)
+        sleep_ms(50);
+    for (int i = 0; i < VI_ROUNDS && !r->why; i++) {
+        r->why = vi_invalidated_query(r->fd, 'C' + i);
+        atomic_fetch_add(&r->rounds, 1);
+    }
+    atomic_store(&r->done, 1);
+    return NULL;
+}
+
+static void *vi_mapper(void *arg)
+{
+    struct vi_race *r = arg;
+    off_t pa;
+    size_t contig;
+
+    while (!atomic_load(&r->done) && !r->mwhy) {
+        volatile unsigned char *p =
+            mmap(NULL, 4 * PTP_PAGE, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANON, -1, 0);
+        void *f;
+
+        if (p == MAP_FAILED) {
+            r->mwhy = "anonymous mapping failed";
+            break;
+        }
+        p[0] = 1;
+        if (mprotect((void *) p, PTP_PAGE, PROT_READ) != 0 ||
+            mem_offset((const void *) (p + PTP_PAGE), NOFD, PTP_PAGE, &pa,
+                       &contig) != 0)
+            r->mwhy = "anonymous protect or query failed";
+        (void) munmap((void *) p, 4 * PTP_PAGE);
+        f = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, r->fd, 0);
+        if (f == MAP_FAILED) {
+            r->mwhy = "shared file mapping failed";
+            break;
+        }
+        if (!r->mwhy && (msync(f, PTP_PAGE, MS_INVALIDATE) != 0 ||
+                         mem_offset(f, NOFD, PTP_PAGE, &pa, &contig) != 0))
+            r->mwhy = "shared file page query failed";
+        (void) munmap(f, PTP_PAGE);
+        atomic_fetch_add(&r->ops, 1);
+    }
+    atomic_store(&r->mdone, 1);
+    return NULL;
+}
+
+/* Returns 0 when the threads may still be running (a deadlock): the caller
+ * must then leave the file and its server alone. The state is static for the
+ * same reason. */
+static int ptp_offset_race(int fd)
+{
+    static struct vi_race r;
+    pthread_t q, m;
+    char why[160];
+    int waited = 0, q_started = 1;
+
+    r = (struct vi_race){.fd = fd};
+
+    if (pthread_create(&m, NULL, vi_mapper, &r) != 0) {
+        test_fail("mem_offset race fixture", "pthread_create");
+        return 1;
+    }
+    if (pthread_create(&q, NULL, vi_querier, &r) != 0) {
+        /* The mapper stops at its next round: wait for it as below. */
+        r.why = "querier pthread_create failed";
+        atomic_store(&r.done, 1);
+        q_started = 0;
+    }
+    while (!(atomic_load(&r.done) && atomic_load(&r.mdone)) &&
+           waited < VI_WAIT_MS) {
+        sleep_ms(50);
+        waited += 50;
+    }
+    if (!(atomic_load(&r.done) && atomic_load(&r.mdone))) {
+        /* The threads are stuck in roottask: they cannot be joined, and the
+         * process may not get much further. */
+        snprintf(why, sizeof why,
+                 "no progress in %d ms: %d query rounds, %d mapper rounds",
+                 VI_WAIT_MS, atomic_load(&r.rounds), atomic_load(&r.ops));
+        test_fail("mem_offset races mappings without deadlock", why);
+        return 0;
+    }
+    if (q_started)
+        (void) pthread_join(q, NULL);
+    (void) pthread_join(m, NULL);
+    printf("  note  %d query rounds, %d mapper rounds\n",
+           atomic_load(&r.rounds), atomic_load(&r.ops));
+    check(1, "mem_offset races mappings without deadlock", "");
+    check(!r.why && atomic_load(&r.rounds) == VI_ROUNDS,
+          "mem_offset race reports the mapping's frames",
+          r.why ? r.why : "rounds missing");
+    check(!r.mwhy && atomic_load(&r.ops) > 0, "mem_offset race mapper",
+          r.mwhy ? r.mwhy : "the mapper made no round");
+    return 1;
+}
+
+static void ptp_offset_reinit(void)
+{
+    int fd = sticky_range_start();
+    void *keep = MAP_FAILED;
+    const char *why;
+
+    /* The server hands every _IO_MMAP the connection of its first one, which
+     * roottask closes once the file has no mapping: one stays to the end. */
+    sticky_range_size(VI_FILE_BYTES);
+    if (fd >= 0)
+        keep = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, fd, 0);
+    if (keep == MAP_FAILED) {
+        test_fail("mem_offset reinitialized frame fixture", "no file server");
+        if (fd >= 0)
+            (void) close(fd);
+        sticky_range_stop();
+        return;
+    }
+    why = vi_invalidated_query(fd, 'B');
+    check(!why, "mem_offset reports the reinitialized frame", why ? why : "");
+    if (!ptp_offset_race(fd))
+        return;
+    (void) munmap(keep, PTP_PAGE);
+    (void) close(fd);
+    sticky_range_stop();
+}
+
 int pte_partial_map(void)
 {
     const size_t len = (PTP_BELOW + PTP_ABOVE) * PTP_PAGE;
@@ -621,6 +847,7 @@ int pte_partial_map(void)
     ptp_file_zero_failure();
     ptp_offset_zero_failure();
     ptp_msync_alias_ranges();
+    ptp_offset_reinit();
     zero_helper_stop();
 
     /* A free address to build around, then the nearest empty slot around it. */

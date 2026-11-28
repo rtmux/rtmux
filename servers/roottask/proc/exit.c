@@ -263,6 +263,9 @@ int proc_terminate(message_context_t *ctp,
         (void) ProcessExitMark(pid, tmp->siginfo.si_status);
     }
 
+    /* No debugger will see this process stop again. */
+    procfs_target_gone(pid);
+
     /* Cleanup: channels, timers, FDs, connections */
     proc_event_destroy(pid);
 

@@ -64,6 +64,7 @@ static const struct test_suite test_suites[] = {
     TEST_SUITE(signals),
     TEST_SUITE(notifications),
     TEST_SUITE(capgate),
+    TEST_SUITE_NAMED("debug-lifetime", debug_lifetime),
     TEST_SUITE_NAMED("trace-negative", trace_negative),
     TEST_SUITE_NAMED("user-ptr-negative", user_ptr_negative),
     TEST_SUITE(vfs),
@@ -1351,6 +1352,10 @@ int main(int argc, char *argv[])
 {
     if (argc == 2 && !strcmp(argv[1], "--debug-stale-child"))
         return debug_stale_child();
+    if (argc == 2 && !strcmp(argv[1], "--debug-lifetime-target"))
+        return debug_lifetime_target_child();
+    if (argc == 4 && !strcmp(argv[1], "--debug-lifetime-owner"))
+        return debug_lifetime_owner_child(argc, argv);
     if (argc == 2 && !strcmp(argv[1], "--debug-flags-child")) {
         sleep(120);
         return 0;

@@ -1273,8 +1273,16 @@ typedef struct dispatch_entry {
 #else
 #error NUM_PRI too high
 #endif
-} kdispatch_t; /* per-CPU runqueue */
-#endif         /* KERNEL_INTERNAL — kdispatch_t body */
+
+    /* Steal hints, written under lock and read lock-free by the steal scans
+     * (DISPATCH_HINT_* in core/macros.h): a superset of the harts some queued
+     * thread may run on, the highest queue priority, and an enqueue count.
+     */
+    uint8_t steal_hipri;
+    uint32_t steal_harts;
+    uint64_t steal_seq; /* 64 bits: never wraps back onto a record */
+} kdispatch_t;          /* per-CPU runqueue */
+#endif                  /* KERNEL_INTERNAL — kdispatch_t body */
 
 
 typedef struct session_entry {

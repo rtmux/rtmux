@@ -248,9 +248,14 @@ head). Two paths add a hart-count term. select_cpu, which the wakeup runs before
 enqueueing a readied thread, sweeps num_processors to choose the lowest-priority
 hart to preempt (O(num_processors), plus a short walk of same-priority alternates
 for run-CPU affinity). The steal phase, taken only when the local dispatch is
-empty, sweeps num_processors remote dispatches and walks each remote top-priority
-queue past affinity-excluded entries, so its bound is O(num_processors plus
-affinity-excluded top-priority entries on the scanned queues). The measurement is
+empty, sweeps num_processors remote dispatches. It reads each remote queue's
+steal hints without its lock (whether anything is queued, a superset of the
+harts a queued thread may run on, the highest queued priority, and whether this
+hart's last scan there found nothing and no thread was queued since) and locks
+only a queue the hints do not rule out; a locked queue is walked from its
+highest priority down, so its bound is O(num_processors plus the entries on the
+queues the hints let through). A walk that takes nothing rebuilds the hints, so
+the next scan passes over that queue. The measurement is
 the wake-to-dispatch probe (tests/userland/rt-latency/preempt-latency.c). The
 syscall-context ipc reply-to-dispatch sample below is a local-pick dispatch
 preceded by the select_cpu sweep: the reply keeps the client on its pinned hart,
@@ -1122,8 +1127,9 @@ taken), the delays inside the late windows are spinlock waits: 152 waits of
 spinning hart or of the lock's owner off the CPU for much of the wait (of the
 36 waits whose owner was known, the owner's thread was waiting for a host CPU
 for at least half of 18). That is lock-holder preemption. It reaches the wake path from
-any hart because an idle hart's steal scan (`select_thread_default`) takes
-every other hart's dispatch lock, and because `ready_on_hart` sends the
+any hart because an idle hart's steal scan (`select_thread_default`) took
+every other non-empty hart's dispatch lock (it now skips a queue whose steal
+hints show nothing it could take), and because `ready_on_hart` sends the
 reschedule IPI under the target's dispatch lock, which in QEMU is an MMIO
 write that waits for QEMU's own big lock. No stage showed a wake that was due,
 with the harts running, and not delivered.

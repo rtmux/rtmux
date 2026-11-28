@@ -890,6 +890,7 @@ static int procfs_close_ocb(ioserv_context_t *ctp, void *reserved, void *vocb)
     struct procfs_ocb *p, **pp;
     process_t *prp;
     root_proc_info_t qinfo;
+    int killed = 0;
 
     if (ocb->pid > 0 && procfs_track_pid_ocb(ocb->flags)) {
         if ((prp = root_proc_lock(ocb->pid))) {
@@ -916,10 +917,11 @@ static int procfs_close_ocb(ioserv_context_t *ctp, void *reserved, void *vocb)
                 (void) pp;
             }
 
-            if (ocb->ioflag & _IO_FLAG_WR) {
-                (void) debug_detach(ocb->pid);
-            }
+            if ((ocb->ioflag & _IO_FLAG_WR) && debug_detach(ocb->pid) == 1)
+                killed = proc_exit_begin_locked(ocb->pid, SIGKILL, 1);
             root_proc_unlock(ocb->pid);
+            if (killed)
+                proc_exit_finish(ocb->pid);
         }
     }
     _sfree(ocb, sizeof *ocb + ((*ocb->tail) ? strlen(ocb->tail) : 0));
@@ -2459,6 +2461,24 @@ static int notification(message_context_t *ctp,
         root_proc_unlock(value.sival_int);
     }
     return 0;
+}
+
+/* Answer every debugger waiting for pid to stop: its threads are gone, so it
+ * never will, and the waiter would otherwise stay blocked until the slot is
+ * cleared under it. A waitstop that comes later finds no thread and is answered
+ * at once (procfs_waitstop). The caller holds root_proc_lock(pid). Parameters:
+ *   pid : a process whose last thread has exited
+ */
+void procfs_target_gone(pid_t pid)
+{
+    root_process_t *tmp = root_proc(pid);
+    struct procfs_waiting *wap;
+
+    while ((wap = tmp->debug_waiting)) {
+        tmp->debug_waiting = wap->next;
+        (void) msg_error_r(wap->rcvid, ESRCH);
+        _sfree(wap, sizeof *wap);
+    }
 }
 
 void procfs_init(void)

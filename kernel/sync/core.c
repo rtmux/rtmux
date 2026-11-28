@@ -358,7 +358,13 @@ void rdecl sync_wakeup(ksync_t *syp, int all)
         }
         kspinlock_unlock(&sync_slock);
         ready(thp);
+
+        /* Queued with the one hart it was narrowed to, it may now be stolen. */
+        bool narrowed = thp->runmask != orig_runmask;
+
         thp->runmask = orig_runmask;
+        if (narrowed)
+            dispatch_hint_runmask(thp, false);
         if (!all) {
             rcu_read_unlock(&tthread_rcu);
             return;

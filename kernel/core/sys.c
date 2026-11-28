@@ -81,8 +81,14 @@ int kdecl ksys_sys_cpupage_set(thread_t *act,
 
     /* Force a reload of PLS */
     prp = pcpu_array[get_cpunum()].pc_active_prp;
-    if (prp->debugger && debug_detach_brkpts) {
-        debug_detach_brkpts(prp->debugger);
+    if (prp && debug_detach_brkpts) {
+        /* One load: a detach on another hart can clear the pointer between two,
+         * and frees the object only after this call leaves the kernel.
+         */
+        debug_t *dep = __atomic_load_n(&prp->debugger, __ATOMIC_ACQUIRE);
+
+        if (dep)
+            debug_detach_brkpts(dep);
     }
 
     /* RUSH3: If we instead assign "kernel_threads_prp", we can probably remove

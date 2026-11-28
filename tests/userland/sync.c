@@ -16,7 +16,6 @@
  */
 
 #include <errno.h>
-#include <stdarg.h>
 #include <devctl.h>
 #include <devctl/proc.h>
 #include <sys/procfs.h>
@@ -4699,7 +4698,7 @@ static void *cbb_thread(void *raw)
     pthread_cleanup_push(cbb_finish, c);
     atomic_store(&c->ready, 1);
     while (!atomic_load(&c->go))
-        (void) sched_yield();
+        (void) __sched_yield();
     if (c->kind == CBB_RECEIVE)
         (void) msg_receive(c->chid, buf, sizeof buf, NULL);
     else if (c->kind == CBB_NANOSLEEP)
@@ -5586,7 +5585,7 @@ static void *blk_thread(void *raw)
      * thread's next block.
      */
     while (!atomic_load(&c->go))
-        (void) sched_yield();
+        (void) __sched_yield();
     switch (c->kind) {
     case BLK_RECEIVE:
         (void) msg_receive(c->chid, buf, sizeof buf, NULL);
@@ -5823,7 +5822,7 @@ static void *dw_receiver(void *raw)
 
     (void) test_pin_mask(1U << DW_RECV_HART);
     while (!atomic_load(&r->go))
-        (void) sched_yield();
+        (void) __sched_yield();
     (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL, &ns, NULL);
     r->rc = msg_receive_notification(r->chid, &r->n, sizeof r->n, NULL);
     r->err = errno;
@@ -5939,7 +5938,7 @@ static void *dw_past_sleeper(void *raw)
 
     (void) test_pin_mask(DW_AWAY_FROM_BOOT);
     while (!atomic_load(&z->go))
-        (void) sched_yield();
+        (void) __sched_yield();
     z->rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &z->until, NULL);
     return NULL;
 }
@@ -6384,82 +6383,6 @@ int dispatch_window(void)
  * teardown makes it). A persistent "inject serve" helper takes the commands:
  * no process can be spawned while a hart is held in the kernel.
  */
-struct kw_serve {
-    pid_t pid;
-    int to, from;
-};
-
-static int kw_serve_start(struct kw_serve *k)
-{
-    int in[2], out[2];
-    posix_spawn_file_actions_t fa;
-    char *argv[] = {"inject", "serve", NULL};
-    int rc;
-
-    if (pipe(in) || pipe(out))
-        return -2;
-    (void) fcntl(in[1], F_SETFD, FD_CLOEXEC);
-    (void) fcntl(out[0], F_SETFD, FD_CLOEXEC);
-    rc = posix_spawn_file_actions_init(&fa);
-    if (!rc)
-        rc = posix_spawn_file_actions_adddup2(&fa, in[0], 0);
-    if (!rc)
-        rc = posix_spawn_file_actions_adddup2(&fa, out[1], 1);
-    if (!rc)
-        rc = posix_spawn(&k->pid, "/bin/inject", &fa, NULL, argv, NULL);
-    posix_spawn_file_actions_destroy(&fa);
-    close(in[0]);
-    close(out[1]);
-    k->to = in[1];
-    k->from = out[0];
-    return rc ? rc : 0;
-}
-
-/* Send one line to the helper. */
-static void kw_send(struct kw_serve *k, const char *line)
-{
-    (void) write(k->to, line, strlen(line));
-}
-
-/* Read one reply line from the helper into buf. */
-static bool kw_line(struct kw_serve *k, char *buf, size_t n)
-{
-    size_t i = 0;
-    char c;
-
-    while (i + 1 < n && read(k->from, &c, 1) == 1) {
-        if (c == '\n') {
-            buf[i] = '\0';
-            return true;
-        }
-        buf[i++] = c;
-    }
-    buf[i] = '\0';
-    return false;
-}
-
-/* Run one inject command line in the helper; its exit status. */
-static int kw_cmd(struct kw_serve *k, const char *fmt, ...)
-{
-    char line[160];
-    va_list ap;
-
-    va_start(ap, fmt);
-    vsnprintf(line, sizeof line - 1, fmt, ap);
-    va_end(ap);
-    strcat(line, "\n");
-    kw_send(k, line);
-    return kw_line(k, line, sizeof line) ? atoi(line) : -1;
-}
-
-static void kw_serve_stop(struct kw_serve *k)
-{
-    close(k->to);
-    close(k->from);
-    if (k->pid > 0)
-        (void) waitpid(k->pid, NULL, 0);
-}
-
 /* Run on exactly the harts in run; threads created from here may run anywhere
  * in inherit.
  */
@@ -6505,8 +6428,11 @@ static void *kw_s1(void *raw)
 {
     struct kw *w = raw;
 
-    (void) kw_pin(1U << 1, w->t_mask);
-    w->t_made = test_start_thread(&w->t, SCHED_FIFO, KW_LOW, kw_target, w) == EOK ? 1 : -1;
+    w->t_made = kw_pin(1U << 1, w->t_mask) == 0 &&
+                        test_start_thread(&w->t, SCHED_FIFO, KW_LOW, kw_target,
+                                          w) == EOK
+                    ? 1
+                    : -1;
     while (!atomic_load(&w->stop_s1))
         ;
     return NULL;
@@ -6560,7 +6486,7 @@ static void *kw_reprio_call(void *raw)
     return NULL;
 }
 
-static void kw_reprio_stop(struct kw_serve *k)
+static void kw_reprio_stop(struct inject_serve *k)
 {
     static struct kw w;
     const char *what = "stop during a priority change of a READY thread";
@@ -6575,19 +6501,20 @@ static void kw_reprio_stop(struct kw_serve *k)
     for (int i = 0; i < 300 && !w.t_made; i++)
         sleep_ms(10);
     ready = w.t_made == 1 && wait_thread_state(w.t, STATE_READY);
-    armed = ready && kw_cmd(k, "stall-reprio %d %d %d", (int) getpid(),
-                            (int) w.t, KW_HOLD_MS) == 0;
+    armed =
+        ready && inject_serve_cmd(k, "stall-reprio %d %d %d", (int) getpid(),
+                                  (int) w.t, KW_HOLD_MS) == 0;
     if (armed) {
         /* The helper stops the thread while this call is held in the window. */
         char line[64];
 
         snprintf(line, sizeof line, "site-wait reprio\npoke %d %d stop\n",
                  (int) getpid(), (int) w.t);
-        kw_send(k, line);
+        inject_serve_send(k, line);
         if (pthread_create(&call, NULL, kw_reprio_call, &w) == EOK)
             (void) pthread_join(call, NULL);
-        stopped = kw_line(k, line, sizeof line) &&
-                  kw_line(k, line, sizeof line) && atoi(line) == 0;
+        stopped = inject_serve_line(k, line, sizeof line) &&
+                  inject_serve_line(k, line, sizeof line) && atoi(line) == 0;
         atomic_store(&w.stop_s1,
                      1); /* hart 1 is free: the thread runs unless stopped */
         frozen = kw_frozen(&w, 300);
@@ -6599,7 +6526,8 @@ static void kw_reprio_stop(struct kw_serve *k)
     atomic_store(&w.stop_s1, 1);
     atomic_store(&w.stop_t, 1);
     if (w.t_made == 1) {
-        (void) kw_cmd(k, "poke %d %d ready", (int) getpid(), (int) w.t);
+        (void) inject_serve_cmd(k, "poke %d %d ready", (int) getpid(),
+                                (int) w.t);
         (void) pthread_join(w.t, NULL);
     }
     (void) pthread_join(s1, NULL);
@@ -6656,7 +6584,7 @@ static void kw_rr_free(struct kw *w, pthread_t s1)
     (void) pthread_join(s1, NULL);
 }
 
-static void kw_ready_reprio(struct kw_serve *k)
+static void kw_ready_reprio(struct inject_serve *k)
 {
     static struct kw w;
     static struct kw_rr t, u;
@@ -6686,13 +6614,13 @@ static void kw_ready_reprio(struct kw_serve *k)
         goto out;
     }
     /* Hart 1 is busy above T and U: each is queued, not run, when readied. */
-    waked = kw_cmd(k, "stall-ready %d %d %d", (int) getpid(), (int) t.tid,
-                   KW_HOLD_MS) == 0 &&
+    waked = inject_serve_cmd(k, "stall-ready %d %d %d", (int) getpid(),
+                             (int) t.tid, KW_HOLD_MS) == 0 &&
             pthread_create(&waker, NULL, kw_rr_waker, &t) == 0;
-    held = waked && kw_cmd(k, "site-wait ready") == 0;
+    held = waked && inject_serve_cmd(k, "site-wait ready") == 0;
     if (held) {
         changed = pthread_setschedparam(t.tid, SCHED_FIFO, &sp) == 0;
-        (void) kw_cmd(k, "site-release ready");
+        (void) inject_serve_cmd(k, "site-release ready");
     }
     if (waked)
         (void) pthread_join(waker, NULL);
@@ -6733,7 +6661,7 @@ out:
 /* A steal held between its two dispatch locks (STALL_STEAL), and a stop in
  * that window: the stealer must not run a thread stopped in transit.
  */
-static void kw_steal(struct kw_serve *k, bool stop)
+static void kw_steal(struct inject_serve *k, bool stop)
 {
     static struct kw w;
     const char *what = stop ? "stop of a thread a steal holds in transit"
@@ -6750,13 +6678,14 @@ static void kw_steal(struct kw_serve *k, bool stop)
     for (int i = 0; i < 300 && !w.t_made; i++)
         sleep_ms(10);
     ready = w.t_made == 1 && wait_thread_state(w.t, STATE_READY);
-    armed = ready && kw_cmd(k, "stall-steal %d %d %d", (int) getpid(), (int) w.t,
-                            KW_HOLD_MS) == 0;
+    armed = ready && inject_serve_cmd(k, "stall-steal %d %d %d", (int) getpid(),
+                                      (int) w.t, KW_HOLD_MS) == 0;
     if (armed) {
         atomic_store(&w.s2_sleep, 1); /* hart 2 blocks and steals the thread */
-        taken = kw_cmd(k, "site-wait steal") == 0;
-        poked = taken && kw_cmd(k, "poke %d %d %s", (int) getpid(), (int) w.t,
-                                stop ? "stop" : "ready") == 0;
+        taken = inject_serve_cmd(k, "site-wait steal") == 0;
+        poked =
+            taken && inject_serve_cmd(k, "poke %d %d %s", (int) getpid(),
+                                      (int) w.t, stop ? "stop" : "ready") == 0;
         if (stop && poked) {
             sleep_ms(KW_HOLD_MS); /* past the hold */
             ok = kw_frozen(&w, 300);
@@ -6771,7 +6700,8 @@ static void kw_steal(struct kw_serve *k, bool stop)
     atomic_store(&w.stop_s1, 1);
     atomic_store(&w.stop_s2, 1);
     if (w.t_made == 1) {
-        (void) kw_cmd(k, "poke %d %d ready", (int) getpid(), (int) w.t);
+        (void) inject_serve_cmd(k, "poke %d %d ready", (int) getpid(),
+                                (int) w.t);
         (void) pthread_join(w.t, NULL);
     }
     (void) pthread_join(s1, NULL);
@@ -6779,33 +6709,35 @@ static void kw_steal(struct kw_serve *k, bool stop)
 }
 
 /* SCHED_STATS 0 through the helper, or -1. */
-static int kw_steal_locks(struct kw_serve *k)
+static int kw_steal_locks(struct inject_serve *k)
 {
     static const char key[] = "empty-steal-locks=";
     char line[64];
     int n = -1;
 
-    kw_send(k, "sched-stats\n");
+    inject_serve_send(k, "sched-stats\n");
     /* A failed read prints only the status line: do not wait for another. */
-    if (kw_line(k, line, sizeof line) && !strncmp(line, key, sizeof key - 1)) {
+    if (inject_serve_line(k, line, sizeof line) &&
+        !strncmp(line, key, sizeof key - 1)) {
         n = atoi(line + sizeof key - 1);
-        (void) kw_line(k, line, sizeof line); /* the status line */
+        (void) inject_serve_line(k, line, sizeof line); /* the status line */
     }
     return n;
 }
 
 /* SCHED_STATS 1 through the helper, or -1. */
-static int kw_as_locks(struct kw_serve *k)
+static int kw_as_locks(struct inject_serve *k)
 {
     static const char key[] = "as-slock-takes=";
     char line[64];
     int n = -1;
 
-    kw_send(k, "as-lock-stats\n");
+    inject_serve_send(k, "as-lock-stats\n");
     /* A failed read prints only the status line: do not wait for another. */
-    if (kw_line(k, line, sizeof line) && !strncmp(line, key, sizeof key - 1)) {
+    if (inject_serve_line(k, line, sizeof line) &&
+        !strncmp(line, key, sizeof key - 1)) {
         n = atoi(line + sizeof key - 1);
-        (void) kw_line(k, line, sizeof line); /* the status line */
+        (void) inject_serve_line(k, line, sizeof line); /* the status line */
     }
     return n;
 }
@@ -6817,7 +6749,7 @@ static int kw_as_locks(struct kw_serve *k)
  */
 #define KW_AS_CALLS 1000
 
-static void kw_as_lock_free(struct kw_serve *k)
+static void kw_as_lock_free(struct inject_serve *k)
 {
     int c0 = kw_as_locks(k), c1, taken;
 
@@ -6837,7 +6769,7 @@ static void kw_as_lock_free(struct kw_serve *k)
 }
 
 /* An idle system: the harts' steal scans take no lock of an empty queue. */
-static void kw_empty_peek(struct kw_serve *k)
+static void kw_empty_peek(struct inject_serve *k)
 {
     int c0 = kw_steal_locks(k), c1;
 
@@ -6849,13 +6781,153 @@ static void kw_empty_peek(struct kw_serve *k)
           "remote dispatch locks taken on empty queues");
 }
 
+/* SCHED_STATS 2 and 3 through the helper: the locks of the dispatch queues of
+ * harts 1 and 2, where the fixture's thread can be queued, that the
+ * select_thread steal scan (n[0]) and the idle one (n[1]) took and let go of
+ * with nothing taken.
+ */
+static bool kw_futile_locks(struct inject_serve *k, int n[2])
+{
+    static const char key[] = "futile-steal-locks=";
+    char line[64];
+    bool ok;
+
+    inject_serve_send(k, "steal-stats 6\n");
+    /* A failed read prints only the status line: do not wait for another. */
+    if (!inject_serve_line(k, line, sizeof line) || strncmp(line, key, sizeof key - 1))
+        return false;
+    char *p = line + sizeof key - 1, *end;
+
+    n[0] = (int) strtol(p, &end, 10);
+    ok = end != p && *end == ' ';
+    p = end;
+    n[1] = (int) strtol(p, &end, 10);
+    ok = ok && end != p && *end == '\0';
+    (void) inject_serve_line(k, line, sizeof line); /* the status line */
+    return ok;
+}
+
+/* The drivers of the steal scans: a thread on one hart that sleeps in a loop
+ * (each sleep runs select_thread, then the idle loop, there), and a round-robin
+ * thread above the queued one that yields in a loop (each yield runs
+ * select_thread at its own priority).
+ */
+struct kw_drive {
+    unsigned hart;
+    atomic_int stop;
+    atomic_long rounds;
+};
+
+static void *kw_napper(void *raw)
+{
+    struct kw_drive *d = raw;
+
+    if (kw_pin(1U << d->hart, 1U << d->hart) != 0)
+        return NULL; /* no rounds: the fixture check fails */
+    while (!atomic_load(&d->stop)) {
+        sleep_ms(1);
+        atomic_fetch_add(&d->rounds, 1);
+    }
+    return NULL;
+}
+
+static void *kw_yielder(void *raw)
+{
+    struct kw_drive *d = raw;
+    struct sched_param sp = {.sched_priority = KW_HIGH};
+
+    if (kw_pin(1U << d->hart, 1U << d->hart) != 0 ||
+        pthread_setschedparam(pthread_self(), SCHED_RR, &sp) != EOK)
+        return NULL; /* no rounds: the fixture check fails */
+    while (!atomic_load(&d->stop)) {
+        (void) __sched_yield();
+        atomic_fetch_add(&d->rounds, 1);
+    }
+    return NULL;
+}
+
+/* A queue holding only a thread no scanning hart may take, either pinned to
+ * the busy hart it is queued on or below the priority the scan looks for: the
+ * steal scans pass over it without its lock (the steal hints), but for a few
+ * locks taken while the hints catch up. Pinned, the napper on hart 2 runs
+ * both scans there against hart 1's queue; lower, the yielder on hart 2 runs
+ * select_thread above the thread's priority (the priority hint), and the napper
+ * on hart 3 runs both scans against a thread pinned off that hart. Without the
+ * hints each nap and each yield takes such a lock.
+ */
+static void kw_futile_steal(struct inject_serve *k, bool low)
+{
+    static struct kw w;
+    static struct kw_drive nap, yield;
+    const char *what = low ? "steal scans pass over a lower-priority queue"
+                           : "steal scans pass over a queue pinned elsewhere";
+    pthread_t s1, napper, yielder;
+    bool fixture = false, yielding = false, ok = false;
+    int c0[2] = {-1, -1}, c1[2] = {-1, -1};
+    long naps = 0, yields = 0;
+
+    /* Pinned: T may run on hart 1 only; hart 2 sleeps in a loop. Lower: T may
+     * also run on hart 2, where a thread above it yields in a loop; hart 3
+     * sleeps in a loop.
+     */
+    w = (struct kw) {.t_mask = low ? (1U << 1) | (1U << 2) : 1U << 1};
+    nap = (struct kw_drive) {.hart = low ? 3U : 2U};
+    yield = (struct kw_drive) {.hart = 2U};
+    if (low) {
+        if (test_start_thread(&yielder, SCHED_FIFO, KW_HIGH, kw_yielder, &yield) != EOK) {
+            test_fail(what, "fixture: yielder");
+            return;
+        }
+        yielding = true;
+        sleep_ms(50); /* on hart 2 before T is queued */
+    }
+    if (test_start_thread(&s1, SCHED_FIFO, KW_HIGH, kw_s1, &w) != EOK) {
+        test_fail(what, "fixture: spinner");
+        goto out_yield;
+    }
+    for (int i = 0; i < 300 && !w.t_made; i++)
+        sleep_ms(10);
+    if (w.t_made == 1 && wait_thread_state(w.t, STATE_READY) &&
+        test_start_thread(&napper, SCHED_FIFO, KW_HIGH, kw_napper, &nap) == EOK) {
+        sleep_ms(50); /* the hints settle: a few locks */
+        fixture = kw_futile_locks(k, c0);
+        sleep_ms(500);
+        fixture = fixture && kw_futile_locks(k, c1);
+        naps = atomic_load(&nap.rounds);
+        yields = atomic_load(&yield.rounds);
+        ok = wait_thread_state(w.t, STATE_READY); /* still queued, not run */
+        atomic_store(&nap.stop, 1);
+        (void) pthread_join(napper, NULL);
+    }
+    printf("k65-windows: %s queue: futile steal locks over 500 ms: "
+           "select %d idle %d (%ld naps, %ld yields)\n",
+           low ? "lower-priority" : "pinned", c1[0] - c0[0], c1[1] - c0[1],
+           naps, yields);
+    check(fixture && ok && naps >= 50 && (!low || yields >= 100), what,
+          "fixture: no counters, T ran, or the drivers did not run");
+    check(fixture && c1[0] - c0[0] <= 4, what,
+          "select_thread locked queues it could take nothing from");
+    check(fixture && c1[1] - c0[1] <= 4, what,
+          "the idle loop locked queues it could take nothing from");
+    atomic_store(&w.stop_t, 1);
+    atomic_store(&w.stop_s1, 1);
+    if (w.t_made == 1)
+        (void) pthread_join(w.t, NULL); /* runs on hart 1 once s1 ends */
+    (void) pthread_join(s1, NULL);
+out_yield:
+    if (yielding) {
+        atomic_store(&yield.stop, 1);
+        (void) pthread_join(yielder, NULL);
+    }
+}
+
 int k65_windows(void)
 {
-    struct kw_serve k = {.to = -1, .from = -1};
+    struct inject_serve k = {.to = -1, .from = -1};
 
     if (sysconf(_SC_NPROCESSORS_ONLN) < 4 || inject_run("alloc-status", NULL, NULL))
         return TC_EXIT_SKIP;
-    int src = kw_serve_start(&k);
+    int src = inject_serve_start(&k);
 
     if (src) {
         char d[48];
@@ -6866,12 +6938,14 @@ int k65_windows(void)
     }
     (void) kw_pin(1U, ~0U); /* stay off harts 1 and 2 */
     kw_empty_peek(&k);
+    kw_futile_steal(&k, false);
+    kw_futile_steal(&k, true);
     kw_ready_reprio(&k);
     kw_as_lock_free(&k);
     kw_reprio_stop(&k);
     kw_steal(&k, true);
     (void) kw_pin(~0U, ~0U);
-    kw_serve_stop(&k);
+    inject_serve_stop(&k);
     return 0;
 }
 

@@ -689,7 +689,8 @@ void rdecl thread_cancel_posted_refresh(thread_t *act)
  */
 void rdecl thread_block_recheck(thread_t *thp, uint32_t wake_seq)
 {
-    inject_block_recheck_stall(thp);
+    bool held = inject_block_recheck_stall(thp);
+
     if (__atomic_load_n(&thp->flags, __ATOMIC_ACQUIRE) &
         RTMUX_FLG_THR_KILLSELF) {
         /* A thread that is no longer waiting is left alone by force_ready. */
@@ -700,6 +701,8 @@ void rdecl thread_block_recheck(thread_t *thp, uint32_t wake_seq)
                                  memory_order_release);
         force_ready_wait(thp, EINTR, wake_seq);
     }
+    if (held)
+        inject_block_recheck_done();
     tthread_unpin(thp);
 }
 

@@ -20,6 +20,10 @@
  *   client must leave with no notification marked queued: a stale mark kept
  *   the kernel from asking for the unblock of the client's next request, which
  *   a server that parks requests then held for good.
+ * - The hart that blocks a thread with a cancel posted looks at it once more
+ *   on its way out of the kernel. If that look is delayed until the thread has
+ *   been woken and waits again, it must leave the new wait alone even when a
+ *   later cancel has been posted for it: that cancel ends the wait itself.
  *
  * These windows are a few instructions wide, so the cases hold them open with
  * the debug fault-injection call (/bin/inject, CONFIG_DEBUG_INJECT kernels
@@ -31,6 +35,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <spawn.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -40,6 +45,7 @@
 #include <unistd.h>
 #include <sys/rtmux-core.h>
 #include <sys/states.h>
+#include <sys/storage.h>
 #include <sys/wait.h>
 
 #include "test.h"
@@ -965,6 +971,263 @@ out:
     (void) test_pin_mask(~0U);
 }
 
+struct recheck_case {
+    pthread_mutex_t first; /* the first wait, held by the waker */
+    sem_t second;          /* the second wait */
+    pthread_t target;
+    atomic_int locked, unlock, spinning, ready, go, woken, fire, ended;
+    int second_rc;
+};
+
+/* The second wait is over, by its return or by a cancel. */
+static void recheck_ended(void *raw)
+{
+    atomic_store(&((struct recheck_case *) raw)->ended, 1);
+}
+
+/* The target, on hart 1 until it blocks. It takes the first cancel while
+ * it runs, so only the hart that blocks it on the mutex can see that cancel.
+ * It may then also run on hart 0, where the waker readies it: the held hart
+ * cannot run it. Once woken it forgets the first cancel, whose word its next
+ * kernel call clears, and waits on the semaphore with cancellation enabled.
+ */
+static void *recheck_target(void *raw)
+{
+    struct recheck_case *c = raw;
+
+    (void) test_pin_mask(2);
+    atomic_store(&c->ready, 1);
+    while (!atomic_load(&c->go))
+        ; /* no kernel call, so no cancellation point */
+    (void) test_pin_mask(3);
+    (void) pthread_mutex_lock(&c->first);
+    __atomic_fetch_and(&__tls()->__flags, ~(unsigned) PTHREAD_CANCEL_PENDING,
+                       __ATOMIC_ACQ_REL);
+    (void) pthread_mutex_unlock(&c->first);
+    atomic_store(&c->woken, 1);
+    pthread_cleanup_push(recheck_ended, c);
+    c->second_rc = sem_wait(&c->second);
+    pthread_cleanup_pop(1);
+    return NULL;
+}
+
+/* Holds the mutex on hart 0 until told to end the first wait, then stays
+ * until the holds are over. It spins meanwhile: an idle hart 0 could take the
+ * target from hart 1 before it blocks, and the hold would then stall the
+ * waker's only hart.
+ */
+static void *recheck_waker(void *raw)
+{
+    struct recheck_case *c = raw;
+    bool locked;
+
+    (void) test_pin_mask(1);
+    locked = pthread_mutex_lock(&c->first) == 0;
+    atomic_store(&c->locked, locked ? 1 : -1);
+    while (!atomic_load(&c->unlock))
+        ;
+    if (locked)
+        (void) pthread_mutex_unlock(&c->first);
+    while (atomic_load(&c->unlock) < 2)
+        sleep_ms(1); /* exit only after the holds */
+    return NULL;
+}
+
+/* Keeps hart 1 busy, so the hart that blocks the target goes on to run this
+ * thread and holds the recheck with interrupts enabled. An idle hart holds it
+ * with interrupts disabled, and the clock stops meanwhile.
+ */
+static void *recheck_spinner(void *raw)
+{
+    struct recheck_case *c = raw;
+
+    (void) test_pin_mask(2);
+    atomic_store(&c->spinning, 1);
+    while (atomic_load(&c->unlock) < 2)
+        ;
+    return NULL;
+}
+
+/* The second canceller, on hart 3. */
+static void *recheck_canceller(void *raw)
+{
+    struct recheck_case *c = raw;
+
+    (void) test_pin_mask(8);
+    while (!atomic_load(&c->fire))
+        sleep_ms(1);
+    if (atomic_load(&c->fire) > 0)
+        (void) pthread_cancel(c->target);
+    return NULL;
+}
+
+static long ms_since(const struct timespec *start)
+{
+    struct timespec now;
+
+    (void) clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - start->tv_sec) * 1000L +
+           (now.tv_nsec - start->tv_nsec) / 1000000L;
+}
+
+/* Hold the block recheck of a thread that blocked on a mutex with a cancel
+ * posted. Meanwhile the mutex is released, the thread waits on a semaphore,
+ * and a second cancel is held after it has posted its word and read that
+ * wait. The released recheck then finds a cancel posted and a cancellable
+ * wait, but not the wait it saw: the thread must stay in it until the held
+ * cancel ends it. Every thread and the inject helper start before the first
+ * hold, and the helper takes all arms, queries and releases: a thread or
+ * process created or reaped while a hart is held waits for it.
+ */
+static void block_recheck_rewait(const char *pid)
+{
+    static struct recheck_case c;
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    pthread_t waker, spinner, canceller;
+    bool target_started = false, waker_started = false, spinner_started = false;
+    bool canceller_started = false, serving = false;
+    bool recheck_armed = false, cancel_armed = false;
+    bool entered = false, rewaited = false, cancel_entered = false;
+    bool released = false, ready = false, timely = false, blocked = false;
+    long go_ms = -1, fire_ms = -1, end_ms = -1;
+    void *target_rc = NULL;
+    char detail[128];
+    struct timespec go_at, fire_at, release_at;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+        test_skip("stale block recheck leaves the new wait intact",
+                  "needs four harts");
+        return;
+    }
+    c = (struct recheck_case) {.second_rc = -2};
+    if (test_pin_mask(4) != 0 || pthread_mutex_init(&c.first, NULL) != 0) {
+        test_fail("block recheck race fixture", "pin or mutex failed");
+        (void) test_pin_mask(~0U);
+        return;
+    }
+    if (sem_init(&c.second, 0, 0) != 0) {
+        test_fail("block recheck race fixture", "sem_init failed");
+        (void) pthread_mutex_destroy(&c.first);
+        (void) test_pin_mask(~0U);
+        return;
+    }
+    serving = inject_serve_start(&srv) == 0;
+    if (!serving)
+        goto out;
+    waker_started = pthread_create(&waker, NULL, recheck_waker, &c) == 0;
+    if (!waker_started || !test_wait_flag(&c.locked, 1, WAIT_MS))
+        goto out;
+    spinner_started = pthread_create(&spinner, NULL, recheck_spinner, &c) == 0;
+    if (!spinner_started || !test_wait_flag(&c.spinning, 1, WAIT_MS))
+        goto out;
+    target_started = pthread_create(&c.target, NULL, recheck_target, &c) == 0;
+    canceller_started =
+        target_started &&
+        pthread_create(&canceller, NULL, recheck_canceller, &c) == 0;
+    if (!canceller_started || !test_wait_flag(&c.ready, 1, WAIT_MS))
+        goto out;
+    /* The target runs, so this cancel only posts its word for the hart that
+     * blocks the target.
+     */
+    if (pthread_cancel(c.target) != 0)
+        goto out;
+    cancel_armed = true; /* a failed arm may still leave it set */
+    if (inject_serve_cmd(&srv, "stall-cancel %s 10000", pid) != 0)
+        goto out;
+    recheck_armed = true;
+    if (inject_serve_cmd(&srv, "stall-block-recheck %s %u 10000", pid,
+                         (unsigned) c.target) != 0)
+        goto out;
+    (void) clock_gettime(CLOCK_MONOTONIC, &go_at);
+    atomic_store(&c.go, 1);
+    entered = inject_serve_cmd(&srv, "site-wait block-recheck") == 0;
+    if (!entered)
+        goto out;
+    atomic_store(&c.unlock, 1);
+    rewaited = test_wait_flag(&c.woken, 1, WAIT_MS) &&
+               test_thread_blocked(c.target, STATE_SEM);
+    if (!rewaited)
+        goto out;
+    (void) clock_gettime(CLOCK_MONOTONIC, &fire_at);
+    atomic_store(&c.fire, 1);
+    cancel_entered = inject_serve_cmd(&srv, "site-wait cancel") == 0;
+    /* Each hold ends on its own 10 s after it is taken, which is after go and
+     * fire respectively.
+     */
+    go_ms = ms_since(&go_at);
+    ready = cancel_entered && go_ms < 8000;
+    if (ready && inject_serve_cmd(&srv, "site-release block-recheck") == 0) {
+        /* Watch the wait first, in memory: the helper's replies can stall
+         * behind the reap of a target that a stale recheck canceled.
+         */
+        (void) clock_gettime(CLOCK_MONOTONIC, &release_at);
+        if (test_wait_flag(&c.ended, 1, 500))
+            end_ms = ms_since(&release_at);
+        released = inject_serve_cmd(&srv, "site-wait recheck-released") == 0;
+    }
+    if (released) {
+        blocked = !atomic_load(&c.ended);
+        fire_ms = ms_since(&fire_at);
+        timely = fire_ms < 9000; /* the cancel hold has not ended on its own */
+    }
+out:
+    if (serving) {
+        /* A hold that was never taken keeps its arm: point it elsewhere before
+         * the releases, as an arm clears the release of a hold claimed
+         * meanwhile.
+         */
+        if (recheck_armed && !entered)
+            (void) inject_serve_cmd(&srv, "stall-block-recheck 2147483647 1 1");
+        if (cancel_armed && !cancel_entered)
+            (void) inject_serve_cmd(&srv, "stall-cancel 2147483647 1");
+        (void) inject_serve_cmd(&srv, "site-release block-recheck");
+        (void) inject_serve_cmd(&srv, "site-release cancel");
+    }
+    snprintf(detail, sizeof detail,
+             "held %d, rewaited %d, cancel held %d after %ld ms, released %d, "
+             "%ld ms after fire",
+             entered, rewaited, cancel_entered, go_ms, released, fire_ms);
+    check(entered && rewaited && released && timely,
+          "block recheck race fixture", detail);
+    if (released && timely) {
+        snprintf(detail, sizeof detail,
+                 "second wait %s (%ld ms after release), %ld ms after go, "
+                 "%ld ms after fire",
+                 blocked ? "held" : "ended before the later cancel", end_ms,
+                 go_ms, fire_ms);
+        printf("block_recheck_rewait: %s\n", detail);
+        check(blocked, "stale block recheck leaves the new wait intact",
+              detail);
+    }
+    atomic_store(&c.go, 1);
+    atomic_store(&c.unlock, 2);
+    if (canceller_started) {
+        if (!atomic_load(&c.fire))
+            atomic_store(&c.fire, -1);
+        (void) pthread_join(canceller, NULL);
+    }
+    if (target_started) {
+        if (!cancel_entered) {
+            (void) test_wait_flag(&c.woken, 1, WAIT_MS);
+            (void) sem_post(&c.second);
+        }
+        (void) pthread_join(c.target, &target_rc);
+    }
+    if (spinner_started)
+        (void) pthread_join(spinner, NULL);
+    if (waker_started)
+        (void) pthread_join(waker, NULL);
+    if (released)
+        check(target_rc == PTHREAD_CANCELED && c.second_rc == -2,
+              "later cancel ends the new wait",
+              "the target did not exit canceled from its second wait");
+    if (srv.to >= 0)
+        inject_serve_stop(&srv);
+    (void) sem_destroy(&c.second);
+    (void) pthread_mutex_destroy(&c.first);
+    (void) test_pin_mask(~0U);
+}
+
 static void rejected_stall_arms(void)
 {
     static const char *const sites[] = {
@@ -1032,5 +1295,6 @@ int test_reply_claim(void)
     imto_bounce_rewait(pid, true);
     imto_bounce_rewait(pid, false);
     timeout_start_wake_race(pid);
+    block_recheck_rewait(pid);
     return 0;
 }

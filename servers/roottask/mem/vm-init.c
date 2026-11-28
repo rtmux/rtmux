@@ -188,6 +188,10 @@ peer_restart:
         return proc_status(ctp, status);
 
     case _MEM_OFFSET:
+        /* A physical-address query that has to initialize a page comes back
+         * holding the write lock instead (as_vaddrinfo); the unlock below
+         * releases either.
+         */
         status = proc_rlock_adp(prp_pid);
         CRASHCHECK(status == -1);
         status = vm_offset(ctp, prp_pid, prp, &msg->offset);
