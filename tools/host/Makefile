@@ -37,7 +37,7 @@ PROGS = $(BUILD_BASE)/mkasmoff $(BUILD_BASE)/mkromfs $(BUILD_BASE)/treeromfs \
         $(BUILD_BASE)/ldso-parse-test $(BUILD_BASE)/ldso-path-test \
         $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
         $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
-        $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test \
+        $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test \
         $(BUILD_BASE)/strftime-test $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/tz-test \
         $(BUILD_BASE)/malloc-stats-test $(BUILD_BASE)/pci-args-test \
         $(BUILD_BASE)/libc-algorithms-test $(BUILD_BASE)/pgrp-table-test $(BUILD_BASE)/process-slot-test \
@@ -438,6 +438,16 @@ $(BUILD_BASE)/sv39-manip-test: $(TEST_DIR)/test-sv39-manip.c \
 	$(Q)$(HOST_CC) -I../../arch/riscv/include -iquote ../../internal/include $(HOST_CFLAGS) -o $@ \
 	    $(TEST_DIR)/test-sv39-manip.c
 
+# The freed-table check every walker makes under CONFIG_DEBUG_POISON_FREE.
+$(BUILD_BASE)/sv39-poison-test: $(TEST_DIR)/test-sv39-poison.c \
+                              ../../internal/include/pte-op.h \
+                              ../../arch/riscv/include/sv39-lookup.h \
+                              ../../arch/riscv/include/cpu-paging.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) -I../../arch/riscv/include -iquote ../../internal/include $(HOST_CFLAGS) -o $@ \
+	    $(TEST_DIR)/test-sv39-poison.c
+
 $(BUILD_BASE)/ldso-hash-test: $(TEST_DIR)/test-ldso-hash.c ../../lib/ldso/hash.c \
                               ../../lib/ldso/hash.h
 	@mkdir -p $(@D)
@@ -487,7 +497,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
             $(BUILD_BASE)/ldso-parse-test $(BUILD_BASE)/ldso-path-test \
             $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
             $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
-            $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test \
+            $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test \
             $(BUILD_BASE)/strftime-test $(BUILD_BASE)/strftime-asan-test \
             $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/libc-algorithms-test \
             $(BUILD_BASE)/tz-test $(BUILD_BASE)/tz-asan-test $(TZ_ZONES)/.stamp \
@@ -522,6 +532,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/outcomes-test >/dev/null
 	$(Q)$(BUILD_BASE)/sv39-lookup-test
 	$(Q)$(BUILD_BASE)/sv39-manip-test
+	$(Q)$(BUILD_BASE)/sv39-poison-test
 	$(Q)$(BUILD_BASE)/strftime-test
 	$(Q)$(BUILD_BASE)/strftime-asan-test
 	$(Q)$(BUILD_BASE)/sh-scan-test

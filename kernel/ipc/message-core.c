@@ -730,8 +730,7 @@ void rdecl remove_unblock(thread_t *thp, connect_t *cop, int rcvid)
             (pup->code == _NOTIFICATION_CODE_UNBLOCK) &&
             (pup->value == rcvid)) {
             /* channel_slock above serializes the queue walk + pril_rem. */
-            pril_rem(&chp->send_queue, pup);
-            object_free(chp->process, &notification_souls, pup);
+            notification_free(chp, pup);
         }
     }
     kspinlock_unlock(&chp->lock);

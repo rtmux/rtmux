@@ -37,6 +37,18 @@
 #define RTMUX_PRIV_CAP_INJECT (1ULL << 14)
 #define RTMUX_PRIV_CAP_ALL ((1ULL << 15) - 1)
 
+/* Process flags the PROC_FLAGS_OP call may set and clear: the bits roottask
+ * owns (session leadership, zombie marking, job-control stop and continue, and
+ * dropping the coredump mark). The rest, such as LOADING, TERMING and
+ * DESTROYALL, belong to kernel paths with their own locking.
+ */
+#define RTMUX_PRIV_PROC_FLAGS_SET                                              \
+    (RTMUX_FLG_PROC_SLEADER | RTMUX_FLG_PROC_ZOMBIE | RTMUX_FLG_PROC_STOPPED | \
+     RTMUX_FLG_PROC_CONTINUED)
+#define RTMUX_PRIV_PROC_FLAGS_CLEAR                     \
+    (RTMUX_FLG_PROC_COREDUMP | RTMUX_FLG_PROC_STOPPED | \
+     RTMUX_FLG_PROC_CONTINUED)
+
 #ifdef CONFIG_INSTRUMENTATION
 #define RTMUX_PRIV_TRACE_HANDLER kext_trace
 #else
@@ -84,7 +96,6 @@
     X(REGISTER_MM_HELPERS, VM, kext_register_mm_helpers_kex)      \
     X(LEGAL_CPU_MASK, SYSTEM, kext_legal_cpu_mask)                \
     X(HEARTBEAT, SYSTEM, kext_heartbeat)                          \
-    X(STOP_THREADS, THREAD, kext_stop_threads)                    \
     X(GET_KERN_PGDIR, PTE, kext_get_kern_pgdir)                   \
     X(PROCESS_BIND, PROCESS, kext_process_bind)                   \
     X(PROCESS_CREATE, PROCESS, kext_process_create)               \

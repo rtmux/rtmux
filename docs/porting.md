@@ -91,6 +91,19 @@ by mapping 256 KiB chunks and maps directly any request that, with its 8-byte
 header, does not fit a 128 KiB block (131,065 bytes or more).
 malloc is not async-signal-safe.
 
+A private `MAP_ELF | MAP_FIXED` mapping whose file-backed part ends inside a
+page is copied, every page of it, when it is mapped, so that the bytes past
+that end can be zeroed (a part past the end of the object is anonymous memory).
+Physical memory mapped directly (a `SHMCTL_PHYS` shared memory object,
+`MAP_PHYS`, or typed memory not taken from system RAM) is never copied that
+way, so such a mapping fails with `ENOTSUP`; one ending on a page boundary
+maps the memory itself. A private `MAP_ELF | MAP_FIXED` mapping of a file or
+shared memory object at an offset at or past the object's end holds none of it
+and fails with `ENXIO`, leaving the address range as it was. `mem_offset` of
+an address with no mapped page behind it, or outside the user address range,
+fails with `EACCES`; the contiguous length it reports ends at the end of the
+mapping, even for physical memory mapped directly.
+
 ## Omitted interfaces
 
 These interfaces are absent from libc by design. The gate

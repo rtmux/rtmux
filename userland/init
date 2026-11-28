@@ -229,6 +229,11 @@ if test "$rtmux_run" = "debug-inject"; then
     stage suite --timer-fire-stale
     # A settime of a timer another settime holds off the wheel must wait.
     stage suite --timer-settime-window
+    # A notification send held between its unlock and its lend must not lend
+    # once the notification it replaced has been received.
+    stage suite --notification-lend-window
+    # A continue that lands while a thread is taking its stop must not be lost.
+    stage suite --stop-continue-window
     stage suite --sync-kill-handoff
     stage suite --block-request-race
     stage suite --dispatch-window
@@ -293,6 +298,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A debug attach with an undefined flag bit is refused after the capability
     # check and before the pid lookup, and leaves no debugger behind.
     stage suite --debug-attach-flags
+    # The private flag-bearing kcalls refuse each undefined bit alone with
+    # EINVAL and leave the kernel object counts as they were.
+    stage suite --kcall-flag-table
     # A server thread that acts late on a receive id must not reach the
     # request that is blocked under the same id by then.
     stage suite --rcvid-reuse

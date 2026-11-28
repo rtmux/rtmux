@@ -122,6 +122,8 @@ int test_wait_flag(atomic_int *flag, int want, int ms);
  * interrupts the wait.
  */
 pid_t test_waitpid(pid_t pid, int *status);
+/* Milliseconds since start (CLOCK_MONOTONIC). */
+long ms_since(const struct timespec *start);
 /* Arm a roottask debug window (_PROC_JOBCTL_DEBUG, CONFIG_DEBUG_INJECT): where
  * is a PGRP_WINDOW_* site, ms how long the next operation there is held; with
  * PGRP_WINDOW_ACTIVE, whether window ms is open now. 1 on success.
@@ -221,6 +223,9 @@ int exec_swap_report(const char *arg);
 int exec_swap_chain(const char *count);
 int pgrp_tty_child(int race);
 int disconnect_child(const char *pid_arg, const char *chid_arg);
+int notification_flood_child(const char *mode, const char *pid_arg,
+                              const char *chid_arg);
+int notification_lend_window(void);
 void test_posix_options(void);
 void test_sysconf(void);
 
@@ -233,6 +238,8 @@ void test_capgate(void);
 void test_debug_lifetime(void);
 int debug_lifetime_target_child(void);
 int debug_lifetime_owner_child(int argc, char *argv[]);
+int debug_stop_spin_child(void);
+int stop_continue_window(void);
 void test_leak(void);
 void test_gauges(void);
 void test_detach_race_laps(int laps);
@@ -335,6 +342,9 @@ int capgate_child_keydata(void);
 int capgate_child_pa_sizes(void);
 int capgate_child_debug_attach(const char *target_arg);
 void test_debug_attach_flags(void);
+int capgate_child_flag_table(void);
+void test_kcall_flag_table(void);
+void test_kcall_flag_table_private(bool require_private);
 int nvme_raw_child(void);
 int sys_log_child(void);
 void test_sys_log_wrap(void);

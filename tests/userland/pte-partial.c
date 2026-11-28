@@ -25,6 +25,8 @@
  * call the case is skipped.
  */
 
+#include <devctl.h>
+#include <devctl/proc.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -41,6 +43,7 @@
 #include <sys/rtmux-core.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "test.h"
@@ -864,7 +867,278 @@ out:
     elf_file_stop(fd, keep);
 }
 
-static void ptp_offset_reinit(void)
+/* A private MAP_ELF mapping that ends inside a page needs a private copy of
+ * that page to zero its BSS in. Physical memory mapped directly (a shm_ctl
+ * SHMCTL_PHYS object, or MAP_PHYS) is never copied that way, so such a mapping
+ * is refused with ENOTSUP; one of whole pages maps the memory itself.
+ */
+#define PTP_PHYS_NAME "/rtmux-pte-partial-phys"
+#define PTP_SHMCTL_PHYS 0x2 /* SHMCTL_PHYS: give the object physical memory */
+
+static void ptp_phys_elf(void)
+{
+    devctl_mem_object obj = {.size = PTP_PAGE, .flags = PTP_SHMCTL_PHYS};
+    volatile unsigned char *page = MAP_FAILED;
+    void *at = MAP_FAILED, *m;
+    off_t pa = 0, got = 0;
+    size_t contig = 0;
+    int fd = -1, info = 0, err;
+
+    page = mmap(NULL, PTP_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+                -1, 0);
+    if (page == MAP_FAILED ||
+        mem_offset((void *) page, NOFD, PTP_PAGE, &pa, &contig) != 0) {
+        test_fail("physical ELF fixture", "no page or physical address");
+        goto out;
+    }
+    page[0] = 0x5a;
+    (void) shm_unlink(PTP_PHYS_NAME);
+    fd = shm_open(PTP_PHYS_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
+    obj.offset = pa;
+    if (fd == -1 ||
+        devctl(fd, DEVCTL_MEM_OBJECT_SET, &obj, sizeof obj, &info) != EOK ||
+        info != 0) {
+        test_fail("physical ELF fixture", "no physical shared memory object");
+        goto out;
+    }
+    at = mmap(NULL, PTP_PAGE, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (at == MAP_FAILED) {
+        test_fail("physical ELF fixture", "no address");
+        goto out;
+    }
+    (void) munmap(at, PTP_PAGE);
+
+    errno = 0;
+    m = mmap(at, 31, PROT_READ, MAP_PRIVATE | MAP_FIXED | MAP_ELF, fd, 0);
+    err = errno;
+    check(m == MAP_FAILED && err == ENOTSUP,
+          "private ELF of a physical object ending mid-page is refused",
+          "mapping must fail with ENOTSUP");
+    if (m != MAP_FAILED)
+        (void) munmap(m, PTP_PAGE);
+    errno = 0;
+    m = mmap(at, 31, PROT_READ, MAP_PRIVATE | MAP_FIXED | MAP_ELF | MAP_PHYS,
+             NOFD, pa);
+    err = errno;
+    check(m == MAP_FAILED && err == ENOTSUP,
+          "private ELF of MAP_PHYS memory ending mid-page is refused",
+          "mapping must fail with ENOTSUP");
+    if (m != MAP_FAILED)
+        (void) munmap(m, PTP_PAGE);
+    errno = 0;
+    check(mem_offset(at, NOFD, 1, &got, &contig) == -1 && errno == EACCES &&
+              ptp_mapped((uintptr_t) at) == 0,
+          "refused physical ELF mapping leaves nothing",
+          "a mapping or page of the refused request remains");
+
+    m = mmap(at, PTP_PAGE, PROT_READ, MAP_PRIVATE | MAP_FIXED | MAP_ELF, fd, 0);
+    check(m == at && mem_offset(m, NOFD, 1, &got, &contig) == 0 && got == pa &&
+              *(volatile unsigned char *) m == 0x5a,
+          "private ELF of whole physical pages maps the memory",
+          "mapping failed or shows another frame");
+    if (m != MAP_FAILED)
+        (void) munmap(m, PTP_PAGE);
+out:
+    if (fd != -1) {
+        (void) close(fd);
+        (void) shm_unlink(PTP_PHYS_NAME);
+    }
+    if (page != MAP_FAILED)
+        (void) munmap((void *) page, PTP_PAGE);
+}
+
+/* A private MAP_ELF mapping at an offset at or past the end of its file holds
+ * no byte of it. Its anonymous tail must not start below the request: the
+ * request is refused, and its page and the pages below and above it keep their
+ * contents.
+ */
+static void ptp_elf_past_eof(void)
+{
+    void *keep;
+    int fd = elf_file_start(100, &keep);
+    unsigned char *at = MAP_FAILED;
+    void *m;
+    int err, below, inside, above;
+
+    if (fd >= 0)
+        at = mmap(NULL, 3 * PTP_PAGE, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (at == MAP_FAILED) {
+        test_fail("ELF past EOF fixture", "no file server or address");
+        goto out;
+    }
+    memset(at, 'Z', PTP_PAGE);
+    memset(at + PTP_PAGE, 'M', PTP_PAGE);
+    memset(at + 2 * PTP_PAGE, 'Y', PTP_PAGE);
+    errno = 0;
+    m = mmap(at + PTP_PAGE, PTP_PAGE, PROT_READ,
+             MAP_PRIVATE | MAP_FIXED | MAP_ELF, fd, 2 * PTP_PAGE);
+    err = errno;
+    check(m == MAP_FAILED && err == ENXIO,
+          "ELF mapping wholly past EOF is refused",
+          "mapping must fail with ENXIO");
+    below = ptp_mapped((uintptr_t) at);
+    inside = ptp_mapped((uintptr_t) at + PTP_PAGE);
+    above = ptp_mapped((uintptr_t) at + 2 * PTP_PAGE);
+    char why[96];
+    snprintf(why, sizeof why, "mapped below %d, inside %d, above %d", below,
+             inside, above);
+    check(below == 1 && inside == 1 && above == 1 &&
+              range_not_byte(at, 0, PTP_PAGE, 'Z') == PTP_PAGE &&
+              range_not_byte(at, PTP_PAGE, 2 * PTP_PAGE, 'M') ==
+                  2 * PTP_PAGE &&
+              range_not_byte(at, 2 * PTP_PAGE, 3 * PTP_PAGE, 'Y') ==
+                  3 * PTP_PAGE,
+          "ELF mapping past EOF leaves its range and neighbours intact", why);
+out:
+    if (at != MAP_FAILED)
+        (void) munmap(at, 3 * PTP_PAGE);
+    elf_file_stop(fd, keep);
+}
+
+/* mem_offset of directly mapped physical memory reports a contiguous length
+ * that ends with the mapping: a one-page window of a two-page physical object
+ * is one page long, though the object runs on.
+ */
+#define PTP_WINDOW_NAME "/rtmux-pte-partial-window"
+
+static void ptp_phys_window_len(void)
+{
+    devctl_mem_object obj = {.size = 2 * PTP_PAGE, .flags = PTP_SHMCTL_PHYS};
+    void *pages, *m = MAP_FAILED;
+    off_t pa = 0, got = 0;
+    size_t contig = 0;
+    int fd = -1, info = 0;
+    char why[96];
+
+    pages = mmap(NULL, 2 * PTP_PAGE, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANON | MAP_PHYS, NOFD, 0);
+    if (pages == MAP_FAILED ||
+        mem_offset(pages, NOFD, 2 * PTP_PAGE, &pa, &contig) != 0 ||
+        contig != 2 * PTP_PAGE) {
+        test_fail("physical window fixture", "no two contiguous pages");
+        goto out;
+    }
+    (void) shm_unlink(PTP_WINDOW_NAME);
+    fd = shm_open(PTP_WINDOW_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
+    obj.offset = pa;
+    if (fd == -1 ||
+        devctl(fd, DEVCTL_MEM_OBJECT_SET, &obj, sizeof obj, &info) != EOK ||
+        info != 0) {
+        test_fail("physical window fixture", "no physical shared memory object");
+        goto out;
+    }
+    m = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, fd, 0);
+    contig = 0;
+    if (m == MAP_FAILED ||
+        mem_offset(m, NOFD, 2 * PTP_PAGE, &got, &contig) != 0 || got != pa) {
+        test_fail("physical window fixture", "window not mapped at the object");
+        goto out;
+    }
+    snprintf(why, sizeof why, "contiguous length %zu", contig);
+    check(contig == PTP_PAGE,
+          "mem_offset length of a physical window ends with it", why);
+out:
+    if (m != MAP_FAILED)
+        (void) munmap(m, PTP_PAGE);
+    if (fd != -1) {
+        (void) close(fd);
+        (void) shm_unlink(PTP_WINDOW_NAME);
+    }
+    if (pages != MAP_FAILED)
+        (void) munmap(pages, 2 * PTP_PAGE);
+}
+
+/* mem_offset of a process address with no mapping fails instead of reporting
+ * an address computed from the virtual one.
+ */
+static void ptp_offset_unmapped(void)
+{
+    void *p = mmap(NULL, PTP_PAGE, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON, -1, 0);
+    off_t pa = 0;
+    size_t contig = 0;
+    int rc, err;
+
+    if (p == MAP_FAILED) {
+        test_fail("mem_offset unmapped fixture", strerror(errno));
+        return;
+    }
+    (void) munmap(p, PTP_PAGE);
+    errno = 0;
+    rc = mem_offset(p, NOFD, 1, &pa, &contig);
+    err = errno;
+    check(rc == -1 && err == EACCES, "mem_offset fails on an unmapped address",
+          "an unmapped address must fail with EACCES");
+    static const uintptr_t outside[] = {0x40000000UL, 0xffffffc000001000UL};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof outside / sizeof outside[0]; ++i) {
+        errno = 0;
+        rc = mem_offset((const void *) outside[i], NOFD, 1, &pa, &contig);
+        if (rc != -1 || errno != EACCES)
+            bad++;
+    }
+    check(!bad, "mem_offset fails outside the user address range",
+          "an address above user space must fail with EACCES");
+}
+
+/* What privatize copies under the address-space write lock: a private MAP_ELF
+ * mapping that ends inside a page is copied whole, not just its BSS page. The
+ * timing of one that ends on a page boundary (no copy) and one 100 bytes short
+ * of it (every page copied) gives the cost of that copy. The range server
+ * behind elf_file_start serves at most four pages, so a boot file is used.
+ */
+static void ptp_elf_copy_cost(void)
+{
+    enum { PAGES = 64 };
+    const size_t bytes[2] = {PAGES * PTP_PAGE, PAGES * PTP_PAGE - 100};
+    long best[2] = {-1, -1};
+    struct stat st;
+    void *at = MAP_FAILED;
+    int fd = open("/bin/syscall_testing", O_RDONLY);
+
+    if (fd >= 0 && fstat(fd, &st) == 0 &&
+        st.st_size >= (off_t) (PAGES * PTP_PAGE))
+        at = mmap(NULL, PAGES * PTP_PAGE, PROT_READ, MAP_PRIVATE | MAP_ANON, -1,
+                  0);
+    if (at == MAP_FAILED) {
+        test_fail("ELF copy cost fixture", "no file or address");
+        goto out;
+    }
+    (void) munmap(at, PAGES * PTP_PAGE);
+    for (int i = 0; i < 4; ++i) {
+        for (int k = 0; k < 2; ++k) {
+            struct timespec t0, t1;
+            void *m;
+            long us;
+
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            m = mmap(at, bytes[k], PROT_READ, MAP_PRIVATE | MAP_FIXED | MAP_ELF,
+                     fd, 0);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            if (m == MAP_FAILED) {
+                test_fail("ELF copy cost fixture", strerror(errno));
+                goto out;
+            }
+            (void) munmap(m, PAGES * PTP_PAGE);
+            us = (t1.tv_sec - t0.tv_sec) * 1000000L +
+                 (t1.tv_nsec - t0.tv_nsec) / 1000L;
+            if (best[k] < 0 || us < best[k])
+                best[k] = us;
+        }
+    }
+    printf("  INFO  private ELF map of %d pages, best of 4: page-aligned end "
+           "%ld us, partial last page (all pages copied) %ld us\n",
+           PAGES, best[0], best[1]);
+out:
+    if (fd >= 0)
+        (void) close(fd);
+}
+
+/* Returns 0 when the race threads may still be running (see ptp_offset_race):
+ * the later fixtures share this address space, so the caller stops there.
+ */
+static int ptp_offset_reinit(void)
 {
     int fd = sticky_range_start();
     void *keep = MAP_FAILED;
@@ -880,15 +1154,16 @@ static void ptp_offset_reinit(void)
         if (fd >= 0)
             (void) close(fd);
         sticky_range_stop();
-        return;
+        return 1;
     }
     why = vi_invalidated_query(fd, 'B');
     check(!why, "mem_offset reports the reinitialized frame", why ? why : "");
     if (!ptp_offset_race(fd))
-        return;
+        return 0;
     (void) munmap(keep, PTP_PAGE);
     (void) close(fd);
     sticky_range_stop();
+    return 1;
 }
 
 int pte_partial_map(void)
@@ -986,7 +1261,15 @@ int pte_partial_map(void)
     ptp_msync_alias_ranges();
     ptp_elf_shared_tail();
     ptp_elf_tail_failure();
-    ptp_offset_reinit();
+    ptp_elf_copy_cost();
+    ptp_phys_elf();
+    ptp_elf_past_eof();
+    ptp_phys_window_len();
+    ptp_offset_unmapped();
+    if (!ptp_offset_reinit()) {
+        zero_helper_stop();
+        return 0;
+    }
     zero_helper_stop();
 
     /* A free address to build around, then the nearest empty slot around it. */

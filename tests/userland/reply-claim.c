@@ -782,7 +782,7 @@ out:
     (void) test_pin_mask(~0U);
 }
 
-static long ms_since(const struct timespec *start)
+long ms_since(const struct timespec *start)
 {
     struct timespec now;
 

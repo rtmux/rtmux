@@ -49,6 +49,18 @@ direct sends on a local channel only; a send over the remote IPC service
 forwards the priority alone. Timer and other sigevent notification delivery
 takes only the low 8 bits of an explicit `sigev_priority` and ignores the rest;
 `-1` still selects the receiving process's priority.
+A notification send at priority 0 fails with `EINVAL` whether it would be
+queued or handed to a waiting receiver. A send over a connection to a global
+channel fails with `ENOSYS`, as a message send there does: a global channel has
+no owning process and takes no receive, and a sigevent aimed at one is not
+delivered. Notifications that `msg_send_notification` sends over another
+process's connection may keep at most 256 entries queued on one channel at a
+time; a send that would queue another fails with `EAGAIN`, while one that is
+dropped by IF_UNIQUE, replaces a queued value, or folds into the identical
+notification at the tail of its priority still succeeds. A place comes back
+when a receive takes the last count of a queued notification. The owner's own
+sends, sigevent notifications and kernel notifications are not counted (see
+`docs/rt-budgets.md`, "Notification REPLACE and IF_UNIQUE walk").
 Thread creation accepts the defined detach, scheduling, scope and initial
 cancellation attribute bits, and rejects other attribute flag bits before
 creating a thread. Process contention scope remains unsupported.
@@ -57,12 +69,19 @@ or both. Its errors come in this order: `EPERM` without `RTMUX_PRIV_CAP_DEBUG`
 (from the private-call dispatch), `EINVAL` for any other flag bit, then
 `ESRCH` for a missing pid, `EINVAL` for roottask's pid, `ENOMEM` when no
 debugger object is left, and `EBUSY` for a process that already has a
-debugger. Callers that passed an undefined bit previously had it stored, or
-saw `ESRCH` or `EBUSY` for it.
+debugger or whose debugger is still being detached. Callers that passed an
+undefined bit previously had it stored, or saw `ESRCH` or `EBUSY` for it.
 `connect_attach` with `RTMUX_SIDE_CHANNEL` in its index takes the first free
 side-channel id, so the index must be exactly `RTMUX_SIDE_CHANNEL`; any other
 bit beside it fails with `EINVAL` before a connection is made, where it used
 to be dropped. Connection flags go in the flags argument.
+`connect_attach` accepts only CLOEXEC, NOSHARE and NETCON in its flags
+(`RTMUX_CONNECT_ATTACH_FLAGS_ALL`). DEAD, NONBLOCK, ASYNC and GLOBAL used to be
+accepted with no effect of their own (like any nonzero flags, they only cost a
+SYSTEM-capable caller its exemption from `RLIMIT_NOFILE`); they now fail with
+`EINVAL` before a connection is made, like any other bit. DEAD remains a flag
+the connection-info query reports, and GLOBAL one the kernel keeps on a
+global-channel connection.
 
 Capability is authority; namespace is presentation. A path, pid, uid, gid,
 global chid, or guessed integer can select a presentation object, but it cannot

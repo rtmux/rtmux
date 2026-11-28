@@ -1719,9 +1719,19 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
          RTMUX_CAP_ENDPOINT_SEND) == 0)
         return EBADF;
 
+    /* No notification reaches a global channel, as no message does. */
+    if (chp->flags & RTMUX_FLG_CHF_GLOBAL)
+        return ENOSYS;
+
     prio = (kap->priority == -1)
                ? act->priority
                : ((unsigned) kap->priority & RTMUX_NOTIFICATION_PRIORITY_MASK);
+
+    /* Priority 0 is refused whichever way the notification goes, the direct
+     * hand-off to a waiting receiver below as well as the queue.
+     */
+    if (prio == 0)
+        return EINVAL;
 
     /* Translate the public options to internal bits; REPLACE wins over
      * IF_UNIQUE, since overwriting an equal value already leaves one entry.
@@ -1865,7 +1875,10 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
                     SOUL_OVERRIDE_NONCRITICAL;
                 status = notification_deliver(
                     chp, deliver_prio, kap->code, (uintptr_t) kap->value,
-                    (intptr_t) (cop->scoid | RTMUX_SIDE_CHANNEL), 0);
+                    (intptr_t) (cop->scoid | RTMUX_SIDE_CHANNEL),
+                    chp->process != act->process
+                        ? NOTIFICATION_DELIVER_FOREIGN_FLAG
+                        : 0);
                 pcpu_array[cpu].pc_soul_alloc_override = SOUL_OVERRIDE_NONE;
             }
 
@@ -2048,7 +2061,7 @@ restart_recv:
             /* notification_remove may free pup; locals above are the survivors
              * of the slock drop.
              */
-            notification_remove(chp->process, &chp->send_queue, pup);
+            notification_remove(chp, pup);
             /* Under chp->lock, so a send queued meanwhile raises after it. */
             thread_set_pend_loan(act, channel_pending_loan_locked(chp));
         } else if (type == TYPE_THREAD && IMTO(thp, STATE_REPLY)) {

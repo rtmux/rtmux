@@ -9,6 +9,7 @@
 #include <private/root-proc-info.h>
 #include <private/kstats.h>
 #include <rt-heap.h>
+#include <private/priv-calls.h>
 #include <sys/mman.h>
 #include <sys/wait.h> /* WEXITED / WUNTRACED / WCONTINUED ... */
 #include "mm-xboundary.h"
@@ -581,8 +582,7 @@ void kext_proc_syschan_detach(void *data)
                 kap->sigs |= 1ULL << signo;
                 kap->sender = (pid_t) ((uint64_t) pup->value >> 32);
             }
-            pril_rem(&chp->send_queue, pup);
-            object_free(chp->process, &notification_souls, pup);
+            notification_free(chp, pup);
         }
         kspinlock_unlock(&chp->lock);
     }
@@ -909,8 +909,10 @@ void kext_proc_exit_finalize(void *data)
 /* kext_proc_flags_op — generic prp->flags update (clear-mask first, then
  * set-mask). Lifts inline "prp->flags |= X" / "prp->flags &= ~Y" out of
  * roottask; heap is PTE_U=0. Callers don't need a separate kernel extension per
- * flag-pattern.
+ * flag-pattern. Any bit outside RTMUX_PRIV_PROC_FLAGS_SET or
+ * RTMUX_PRIV_PROC_FLAGS_CLEAR fails with EINVAL before the pid is looked up.
  */
+
 struct kcall_args_proc_flags_op {
     pid_t pid;
     uint32_t flags_set;
@@ -922,16 +924,28 @@ void kext_proc_flags_op(void *data)
 {
     struct kcall_args_proc_flags_op *kap = data;
     thread_t *act = get_active_thread(get_cpunum());
-    process_t *prp = lookup_pid_rcu(kap->pid);
 
+    /* Read once: kap is the caller's memory, so the masks applied must be the
+     * ones checked.
+     */
+    uint32_t set = __atomic_load_n(&kap->flags_set, __ATOMIC_RELAXED);
+    uint32_t clear = __atomic_load_n(&kap->flags_clear, __ATOMIC_RELAXED);
+    process_t *prp;
+
+    if ((set & ~RTMUX_PRIV_PROC_FLAGS_SET) ||
+        (clear & ~RTMUX_PRIV_PROC_FLAGS_CLEAR)) {
+        kcall_err(act, EINVAL);
+        return;
+    }
+    prp = lookup_pid_rcu(kap->pid);
     if (!prp) {
         rcu_read_unlock(&process_rcu);
         kcall_err(act, ESRCH);
         return;
     }
     kspinlock_lock(&prp->vec_slock);
-    PROC_FLG_CLR(prp, kap->flags_clear);
-    PROC_FLG_SET(prp, kap->flags_set);
+    PROC_FLG_CLR(prp, clear);
+    PROC_FLG_SET(prp, set);
     kap->flags_after = __atomic_load_n(&prp->flags, __ATOMIC_RELAXED);
     kspinlock_unlock(&prp->vec_slock);
     rcu_read_unlock(&process_rcu);

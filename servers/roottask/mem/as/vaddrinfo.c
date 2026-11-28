@@ -71,6 +71,7 @@ static int get_paddr(path_object_t *obp,
     size_t skip;
 
     data->paddr = pa_quantum_to_paddr(pq) + data->pg_offset;
+    mm = data->mm;
     if (pa_pq_blk(pq) == PAQ_BLK_FAKE) {
         /* We only have a single pa_quantum_fake to cover the whole of the run,
          * so we need to adjust the paddr with the offset from the start.
@@ -78,9 +79,14 @@ static int get_paddr(path_object_t *obp,
         skip = (size_t) (data->off - off);
         data->paddr += skip;
         data->len = NQUANTUM_TO_LEN(pa_pq_run(pq)) - skip - data->pg_offset;
+
+        /* The run is the object's, which can go on past the mapping; the
+         * virtual range is contiguous only to the mapping's end.
+         */
+        vaddr = mm->start + (size_t) (data->off - mm->offset) + data->pg_offset;
+        data->len = min(data->len, mm->end - vaddr + 1);
     } else {
         data->len = QUANTUM_SIZE - data->pg_offset;
-        mm = data->mm;
         vaddr = mm->start + (size_t) (off - mm->offset);
         data->paddr += ADDR_OFFSET(vaddr);
         if (data->init) {
@@ -130,7 +136,8 @@ static int get_paddr(path_object_t *obp,
  * lock. A read-locked call that finds such a page trades its lock for the write
  * lock and returns holding that instead, which the caller's unlock releases.
  * Every initialization is followed by a new lookup of the mapping and a new
- * walk, so the address reported is the frame of the mapping as it is then.
+ * walk, so the address reported is the frame of the mapping as it is then. A
+ * process address with no page of a mapping behind it fails (PROT_NONE).
  */
 unsigned as_vaddrinfo(pid_t pid,
                       process_t *prp,
@@ -150,6 +157,11 @@ unsigned as_vaddrinfo(pid_t pid,
     uintptr_t last_init_va = 0;
     unsigned backwards = 0;
 
+    if (tmp && !(flags & (VI_PGTBL | VI_KDEBUG)) &&
+        !WITHIN_BOUNDARY(vaddr, vaddr, user_boundary_addr)) {
+        /* Not a process address: nothing the process maps is there. */
+        return PROT_NONE;
+    }
     if (CPU_1TO1_IS_VADDR(vaddr)) {
         *paddrp = VA_TO_PA(vaddr);
         if (lenp)
@@ -163,8 +175,7 @@ unsigned as_vaddrinfo(pid_t pid,
 
     prot = PROT_NONE;
 
-    if ((tmp) && !(flags & VI_PGTBL) &&
-        WITHIN_BOUNDARY(vaddr, vaddr, user_boundary_addr)) {
+    if (tmp && !(flags & VI_PGTBL)) {
         walk.args.init = flags & VI_INIT;
         for (;;) {
             walk.args.found = 0;
@@ -225,19 +236,18 @@ unsigned as_vaddrinfo(pid_t pid,
                 last_init_va = walk.init_va;
             }
         }
-        if (wlocked && !walk.args.found) {
-            /* The mapping the query started from has gone meanwhile. */
-            walk.args.init = -1;
+        if (!walk.args.found) {
+            /* No mapping, a mapping with no object (a stack guard), no page of
+             * its object there, or a page whose initialization failed; with the
+             * write lock taken, the mapping the query started from may have
+             * gone meanwhile. A process address has no identity translation to
+             * fall back on, and a failed initialization must not become a
+             * successful query of an uninitialized frame.
+             */
+            return PROT_NONE;
         }
     }
 
-    if (walk.args.init < 0) {
-        /* A page-table lookup must not turn a failed initialization into a
-         * successful physical-address query of an uninitialized frame, or
-         * report a frame for a mapping that is gone.
-         */
-        return PROT_NONE;
-    }
     if (prot == PROT_NONE) {
         /* If we didn't find anything in the upper level data structures, check
          * with the CPU specific code.

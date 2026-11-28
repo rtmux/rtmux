@@ -109,35 +109,6 @@ void kext_get_kern_pgdir(void *unused)
  * dispatch slot has since been reused by __KSYS_PRIV_HEARTBEAT.
  */
 
-struct kcall_args_stop_threads {
-    process_t *prp;
-    unsigned flags;
-    unsigned iflags;
-};
-
-/* Stop all threads of a process (PRIV kernel extension body).
- *
- * Runs stop_threads over kap->prp->threads, stamping
- * RTMUX_FLG_THR_TO_BE_STOPPED plus the caller's flags onto each thread.
- * prp->vec_slock (PROCVEC) makes the iteration atomic against concurrent
- * thread_create / thread_destroy on the same prp. Parameters:
- *   data : pointer to a struct kcall_args_stop_threads (prp + flags + iflags)
- */
-void kext_stop_threads(void *data)
-{
-    struct kcall_args_stop_threads *kap = data;
-
-    /* The per-thread flag stamp ideally belongs under a per-thread thp->lock
-     * (no such field on thread_t today); until that exists the stamp itself
-     * relies on the dispatcher's non-preemption, and vec_slock only makes the
-     * iteration atomic.
-     */
-    kspinlock_lock(&kap->prp->vec_slock);
-    stop_threads(kap->prp, kap->flags, kap->iflags);
-    kspinlock_unlock(&kap->prp->vec_slock);
-    SETKSTATUS(get_active_thread(get_cpunum()), 0);
-}
-
 
 /* reboot — reboot or shut down the system.
  *

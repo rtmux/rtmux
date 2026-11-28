@@ -1356,6 +1356,8 @@ int main(int argc, char *argv[])
         return debug_lifetime_target_child();
     if (argc == 4 && !strcmp(argv[1], "--debug-lifetime-owner"))
         return debug_lifetime_owner_child(argc, argv);
+    if (argc == 2 && !strcmp(argv[1], "--debug-stop-spin"))
+        return debug_stop_spin_child();
     if (argc == 2 && !strcmp(argv[1], "--debug-flags-child")) {
         sleep(120);
         return 0;
@@ -1407,6 +1409,15 @@ int main(int argc, char *argv[])
     }
     if (argc == 4 && !strcmp(argv[1], "--disconnect-child"))
         return disconnect_child(argv[2], argv[3]);
+    if (argc == 5 && !strcmp(argv[1], "--notification-flood"))
+        return notification_flood_child(argv[2], argv[3], argv[4]);
+    if (argc == 2 && !strcmp(argv[1], "--notification-lend-window")) {
+        printf("[notification_lend_window]\n");
+        if (notification_lend_window() == TC_EXIT_SKIP)
+            test_skip("notification_lend_window",
+                      "three harts and fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--disconnect-alloc-failure")) {
         printf("[disconnect_under_alloc_failure]\n");
         if (disconnect_under_alloc_failure() == TC_EXIT_SKIP)
@@ -1432,6 +1443,14 @@ int main(int argc, char *argv[])
     if (argc == 2 && !strcmp(argv[1], "--debug-attach-flags")) {
         printf("[debug_attach_flags]\n");
         test_debug_attach_flags();
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--kcall-flag-table")) {
+        printf("[kcall_flag_table]\n");
+        /* The debug-inject stage: the private rows must run; the public
+         * ones run in the capgate suite.
+         */
+        test_kcall_flag_table_private(true);
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--cap-step")) {
@@ -1692,6 +1711,12 @@ int main(int argc, char *argv[])
                       "three harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--stop-continue-window")) {
+        printf("[stop_continue_window]\n");
+        if (stop_continue_window() == TC_EXIT_SKIP)
+            test_skip("stop_continue_window", "fault injection unavailable");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--timer-settime-window")) {
         printf("[timer_settime_window]\n");
         if (timer_settime_window() == TC_EXIT_SKIP)
@@ -1935,6 +1960,8 @@ int main(int argc, char *argv[])
         return capgate_child_pa_sizes();
     if (argc == 3 && !strcmp(argv[1], "--debug-attach-cap-child"))
         return capgate_child_debug_attach(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--flag-table-cap-child"))
+        return capgate_child_flag_table();
     if (argc == 2 && !strcmp(argv[1], "--cond-pi-cycle")) {
         test_cond_reacquire_cycle();
         return finish(0);

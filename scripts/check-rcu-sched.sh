@@ -2892,13 +2892,13 @@ if ! awk '
 fi
 
 if ! awk '
-    /static process_t \*debug_pin_pid\(pid_t pid\)/ { in_pin = 1 }
+    /static process_t \*debug_pin_pid\(pid_t pid, bool detaching\)/ { in_pin = 1 }
     in_pin && /lookup_pid_rcu\(pid\)/ { saw_lookup = NR }
     in_pin && /process_pin\(prp\)/ { saw_pin = NR }
     in_pin && /rcu_read_unlock\(&process_rcu\);/ { saw_unlock = NR }
     in_pin && /^}/ { in_pin = 0 }
     /void kext_debug_detach\(void \*args\)/ { in_detach = 1 }
-    in_detach && /debug_pin_pid\(kap->pid\)/ {
+    in_detach && /debug_pin_pid\(pid, (false|true)\)/ {
         if (!saw_pin1) saw_pin1 = NR; else saw_pin2 = NR
     }
     in_detach && /__atomic_exchange_n\(&prp->debugger, NULL,/ { saw_clear = NR }

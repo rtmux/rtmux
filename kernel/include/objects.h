@@ -217,6 +217,11 @@ typedef struct process_entry {
     vector_t chancons; /* Channels and non-fd connect vector. */
     vector_t fdcons;   /* Fd connection vector. */
     debug_t *debugger;
+
+    /* Debug detaches under way (kext_debug_detach); an attach is refused with
+     * EBUSY while one is. Owner lock: vec_slock.
+     */
+    unsigned debug_detaching;
     struct _process_local_storage *pls;
     volatile uint64_t running_time;
     volatile uint64_t system_time;
@@ -401,6 +406,13 @@ typedef struct channel_entry {
      * chp->lock before force_ready / ready / block (SCHED ranks below CHANNEL).
      */
     kspinlock_t lock;
+
+    /* Notifications queued on send_queue by other processes' sends, under lock.
+     * A send that would queue a new one past CHANNEL_FOREIGN_NOTIFICATIONS_MAX
+     * fails with EAGAIN, which bounds the same-priority walk a REPLACE or
+     * IF_UNIQUE send makes under lock.
+     */
+    uint16_t foreign_notifications;
 } channel_t;
 
 struct channel_async_entry {
@@ -520,6 +532,7 @@ typedef struct remote_ipc_state {
 typedef struct notification_entry {
     PRIL_ENTRY_FIELDS
     bool terminal_signal;
+    bool foreign; /* counted in its channel's foreign_notifications */
     int8_t code;
     uintptr_t value;
     intptr_t id; /* scoid if TYPE_NOTIFICATION */

@@ -40,6 +40,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/rtmux-core.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -61,6 +62,22 @@
 static void exec_usr2_handler(int signo)
 {
     (void) signo;
+}
+
+/* The side-channel connections this process holds, or -1 if the walk fails
+ * before its end (EINVAL past the last one).
+ */
+static int exec_side_channels(void)
+{
+    struct _server_info info;
+    uint64_t base = RTMUX_SIDE_CHANNEL;
+    int n = 0, coid;
+
+    while ((coid = connect_server_info(0, base, &info)) != -1) {
+        ++n;
+        base = (uint64_t) (unsigned) coid + 1;
+    }
+    return errno == EINVAL ? n : -1;
 }
 
 /* The state the child leaves behind for the new image to find. */
@@ -245,6 +262,8 @@ int exec_swap_child(const char *what)
         return 97;
     }
     if (!strcmp(what, "chain")) {
+        printf("sidefirst=%d\n", exec_side_channels());
+        fflush(stdout);
         (void) exec_swap_chain(EXEC_CHAIN_LEN);
         return 97;
     }
@@ -271,7 +290,8 @@ int exec_swap_chain(const char *count)
         (void) execv("/bin/syscall_testing", argv);
         return 97;
     }
-    printf("pid=%d chain=done\n", (int) getpid());
+    printf("pid=%d sidelast=%d chain=done\n", (int) getpid(),
+           exec_side_channels());
     fflush(stdout);
     return 0;
 }
@@ -543,6 +563,10 @@ static void exec_chain_case(void)
               exec_field(r.out, "pid") == (long) r.pid,
           "a chain of execs ends in the same process",
           "every exec keeps the pid, and the last image runs");
+    check(exec_field(r.out, "sidefirst") >= 0 &&
+              exec_field(r.out, "sidelast") == exec_field(r.out, "sidefirst"),
+          "a chain of execs keeps no old side-channel connection",
+          "the last image holds as many side channels as the first");
     check(WIFEXITED(r.status) && WEXITSTATUS(r.status) == 0,
           "a chain of execs exits 0", "the last image's status is collected");
 }

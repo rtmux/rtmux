@@ -781,6 +781,37 @@ p99-ns: 2200
 histogram-artifact: build/lkl-logs/rt-check-instr-1.log.rt-budget.md
 ```
 
+### Notification REPLACE and IF_UNIQUE walk
+
+A notification send with REPLACE or IF_UNIQUE (`notification_add`,
+kernel/ipc/notification.c) scans every send-queue entry at its priority for one
+of the same code and source, with the channel lock held and so with interrupts
+off. The walk has no checkpoint; its length is the entry count at that
+priority. Bound: at most 256 (`CHANNEL_FOREIGN_NOTIFICATIONS_MAX`)
+notifications that `msg_send_notification` queued over other processes'
+connections, plus what the channel's own process sent itself, sigevent
+notifications (timer and interrupt events hold one reserved entry each; a
+`msg_deliver_event` notification is not counted), kernel notifications
+(disconnect, unblock, signal, death notices, each bounded by its source) and
+send-blocked threads at that priority. A send past the cap fails with `EAGAIN`
+(see `docs/capability-abi.md`), so a client can no longer lengthen another
+process's walk without limit by sending distinct values; a notification that
+folds, is replaced or is dropped by IF_UNIQUE allocates nothing and is not
+refused. What the cap does not cover: a process sending to its own channel,
+and a server delivering distinct `SIGEV_NOTIFICATION` events with
+`msg_deliver_event` over a client's connection, can each still add entries
+without a per-channel limit, bounded only by notification memory and any
+process limit; the bound above is not a constant for those.
+
+Measured (QEMU virt TCG, `CPUS=4`, syscall-testing notifications suite, mean of
+200 sends each, two runs): an IF_UNIQUE send of a fresh value refused at the
+cap took 19271 and 23001 ns with 256 entries at its priority, against 4685 and
+10600 ns with none: the full 256-entry walk adds 12.4 to 14.6 us, 48 to 57 ns
+per entry, to the send. The two sends differ only in the walk, which runs
+under the lock, so this is an estimate of its interrupts-off span taken from
+user-side timing, not a timing of the locked section itself. The figure is an emulation timing, not a hardware
+budget; it shares the real-hardware gate of the non-preemptible windows above.
+
 ### msg_readiov walk over a large message
 
 `viov_to_piov` (kernel/ipc/message-core.c), the walk behind `msg_readiov`, used

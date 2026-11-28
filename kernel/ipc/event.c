@@ -332,6 +332,12 @@ int rdecl sigevent_exe(const struct sigevent *evp,
             return EBADF;
         }
 
+        /* A global channel has no process (whose priority a -1 below would
+         * read) and takes no notification; notification_deliver refuses it too.
+         */
+        if (chp->flags & RTMUX_FLG_CHF_GLOBAL)
+            return ENOSYS;
+
         if (deliver) {
             /* A -1 notification priority means use the priority of the
              * *process* of the receiver. Only the 8-bit priority is taken: the

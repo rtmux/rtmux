@@ -405,12 +405,8 @@ int rdecl debug_run(process_t *prp, debug_run_t *drp)
         if (thp->flags & RTMUX_FLG_THR_THREADS_HOLD) {
             return EBUSY;
         }
-        if (!(prp->flags & RTMUX_FLG_PROC_STOPPED)) {
-            atomic_clr(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED);
-            if (thp->state == STATE_STOPPED) {
-                ready(thp);
-            }
-        }
+        if (!(prp->flags & RTMUX_FLG_PROC_STOPPED))
+            thread_stop_clear(thp);
     } else {
         PROC_FLG_CLR(prp, RTMUX_FLG_PROC_DEBUG_STOPPED);
         cont_threads(prp, 0);

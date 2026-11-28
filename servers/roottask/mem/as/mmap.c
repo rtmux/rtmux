@@ -457,6 +457,28 @@ static void rlimit_repl_size(const struct map_set *repl,
     }
 }
 
+/* Whether a user mapping of obp (NULL for anonymous or MAP_PHYS memory) maps
+ * physical memory directly: its pages are not system RAM that roottask
+ * allocates and initializes (MAP_SYSRAM), so setup_mappings maps them without
+ * initializing them (MR_NOINIT).
+ */
+static int maps_phys_direct(const path_object_t *obp, unsigned flags)
+{
+    if (!obp)
+        return (flags & (MAP_PHYS | MAP_ANON)) == MAP_PHYS;
+    switch (obp->hdr.type) {
+    case OBJECT_MEM_TYPED:
+        return !(flags & (IMAP_TYMEM_ALLOCATE | IMAP_TYMEM_ALLOCATE_CONTIG)) ||
+               (obp->mem.mm.flags & MM_MEM_RDB);
+    case OBJECT_MEM_SHARED:
+        return (obp->mem.mm.flags &
+                (MM_SHMEM_SPECIAL | SHMCTL_ANON | SHMCTL_PHYS)) ==
+               (MM_SHMEM_SPECIAL | SHMCTL_PHYS);
+    default:
+        return 0;
+    }
+}
+
 /* Create a memory mapping in a process (or the system) address space.
  *
  * The as implementation of mmap. Handles system-memory mappings (!prp:
@@ -699,14 +721,23 @@ int as_mmap(pid_t pid,
          (MAP_PRIVATE | MAP_ELF | MAP_FIXED)) &&
         !(prp_info_valid && (prp_info.flags & RTMUX_FLG_PROC_LOADING))) {
         uintptr_t end_vaddr;
+        uint64_t file_bytes;
 
         switch (obp->hdr.type) {
         case OBJECT_MEM_FD:
         case OBJECT_MEM_SHARED:
+            /* The pages past the file's end become anonymous memory. A request
+             * that holds no byte of the file is refused before the tail would
+             * replace anything: the tail would cover all of it, and the
+             * difference below would wrap and start it under the request.
+             */
+            if (boff >= (uint64_t) obp->mem.mm.size)
+                return ENXIO;
+            file_bytes = (uint64_t) obp->mem.mm.size - boff;
+            if (file_bytes >= size_requested)
+                break;
             end_vaddr = ROUNDUP(vaddr_requested + size_requested, __PAGESIZE);
-            vaddr = ROUNDUP(
-                vaddr_requested + (size_t) (obp->mem.mm.size - (off64_t) boff),
-                __PAGESIZE);
+            vaddr = ROUNDUP(vaddr_requested + (size_t) file_bytes, __PAGESIZE);
             if (vaddr < end_vaddr) {
                 r = as_mmap(pid, prp, vaddr, end_vaddr - vaddr,
                             prot & PROT_MASK,
@@ -784,6 +815,20 @@ int as_mmap(pid_t pid,
     size = ROUNDUP(size_requested + pg_offset, __PAGESIZE);
     if (size < size_requested) {
         r = ENOMEM;
+        goto fail1;
+    }
+
+    if (((flags & (MAP_TYPE | MAP_ANON | MAP_ELF | MAP_FIXED)) ==
+         (MAP_PRIVATE | MAP_ELF | MAP_FIXED)) &&
+        ADDR_OFFSET(vaddr_requested + size_requested) != 0 &&
+        maps_phys_direct(obp, (unsigned) flags)) {
+        /* A private MAP_ELF mapping that ends inside a page has its BSS zeroed
+         * in a private copy of that page, made when the page is first
+         * referenced. Memory mapped directly is never referenced that way
+         * (setup_mappings maps it MR_NOINIT, and there is no demand paging), so
+         * the page would stay unmapped. No loader maps a segment this way.
+         */
+        r = ENOTSUP;
         goto fail1;
     }
 
@@ -944,11 +989,8 @@ int as_mmap(pid_t pid,
         memobj_unlock(obp);
         if (r != EOK)
             goto fail3;
-        if (flags & (IMAP_TYMEM_ALLOCATE | IMAP_TYMEM_ALLOCATE_CONTIG)) {
-            if (!(obp->mem.mm.flags & MM_MEM_RDB)) {
-                flags |= MAP_SYSRAM;
-            }
-        }
+        if (!maps_phys_direct(obp, (unsigned) flags))
+            flags |= MAP_SYSRAM;
     } else if (obp->hdr.type == OBJECT_MEM_FD) {
         r = memobj_pmem_add(obp, (off64_t) boff, size, flags);
         if (r != EOK)
@@ -973,11 +1015,8 @@ int as_mmap(pid_t pid,
         pq_linked = 1;
         boff = (uint64_t) noff;
     } else if (obp->hdr.type == OBJECT_MEM_SHARED) {
-        if ((obp->mem.mm.flags &
-             (MM_SHMEM_SPECIAL | SHMCTL_ANON | SHMCTL_PHYS)) !=
-            (MM_SHMEM_SPECIAL | SHMCTL_PHYS)) {
+        if (!maps_phys_direct(obp, (unsigned) flags))
             flags |= MAP_SYSRAM;
-        }
     }
     if (((flags & MAP_TYPE) == MAP_PRIVATE) &&
         (obp->hdr.type != OBJECT_MEM_ANON) && !(flags & PROT_WRITE)) {
@@ -1113,6 +1152,12 @@ fail2:
 fail1:
 fail0:
     if (tail_vaddr) {
+        /* The tail may have merged with an anonymous neighbour, so taking it
+         * out can split that entry at each end: at most two map entries, each
+         * from roottask's free list or a fresh block of them. If an allocation
+         * fails (ENOMEM) the tail stays as zero-filled private memory in the
+         * range MAP_FIXED had already replaced; it holds no file data.
+         */
         (void) as_munmap(pid, prp, (uintptr_t) tail_vaddr, tail_size, 0);
     }
     return r;

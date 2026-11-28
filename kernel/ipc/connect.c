@@ -267,10 +267,7 @@ int kdecl ksys_connect_attach(thread_t *act,
     special = (prpc->priv_caps & RTMUX_PRIV_CAP_SYSTEM) != 0 &&
               !(prpc->flags & RTMUX_FLG_PROC_LOADING) && !kap->flags;
 
-    if ((uint32_t) kap->flags &
-        ~(RTMUX_FLG_COF_CLOEXEC | RTMUX_FLG_COF_DEAD | RTMUX_FLG_COF_NOSHARE |
-          RTMUX_FLG_COF_NETCON | RTMUX_FLG_COF_NONBLOCK | RTMUX_FLG_COF_ASYNC |
-          RTMUX_FLG_COF_GLOBAL)) {
+    if ((uint32_t) kap->flags & ~RTMUX_CONNECT_ATTACH_FLAGS_ALL) {
         /* invalid flags specified */
         CONNECT_ATTACH_RETURN(EINVAL);
     }

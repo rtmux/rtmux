@@ -3630,6 +3630,15 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  ELF past EOF zero failure was injected[[:space:]]*$' \
             '^  PASS  failed ELF mapping leaves no anonymous tail[[:space:]]*$' \
             '^  PASS  ELF mapping past EOF retries[[:space:]]*$' \
+            '^  PASS  private ELF of a physical object ending mid-page is refused[[:space:]]*$' \
+            '^  PASS  private ELF of MAP_PHYS memory ending mid-page is refused[[:space:]]*$' \
+            '^  PASS  refused physical ELF mapping leaves nothing[[:space:]]*$' \
+            '^  PASS  private ELF of whole physical pages maps the memory[[:space:]]*$' \
+            '^  PASS  ELF mapping wholly past EOF is refused[[:space:]]*$' \
+            '^  PASS  ELF mapping past EOF leaves its range and neighbours intact[[:space:]]*$' \
+            '^  PASS  mem_offset length of a physical window ends with it[[:space:]]*$' \
+            '^  PASS  mem_offset fails on an unmapped address[[:space:]]*$' \
+            '^  PASS  mem_offset fails outside the user address range[[:space:]]*$' \
             '^  PASS  mem_offset reports the reinitialized frame[[:space:]]*$' \
             '^  PASS  mem_offset races mappings without deadlock[[:space:]]*$' \
             '^  PASS  mem_offset race reports the mapping.s frames[[:space:]]*$' \

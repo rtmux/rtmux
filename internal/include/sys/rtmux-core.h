@@ -449,6 +449,12 @@ struct _thread_runmask {
  * connection itself stays live for its other operations.
  */
 #define RTMUX_FLG_COF_REVOKE_SEND 0x0800U
+/* connect_attach accepts these bits. DEAD and GLOBAL are reported or kept by
+ * the kernel and NONBLOCK and ASYNC have no attach meaning, so all four fail
+ * with EINVAL there.
+ */
+#define RTMUX_CONNECT_ATTACH_FLAGS_ALL \
+    (RTMUX_FLG_COF_CLOEXEC | RTMUX_FLG_COF_NOSHARE | RTMUX_FLG_COF_NETCON)
 /* connect_flags operates on these bits, not every stored COF flag. */
 #define RTMUX_CONNECT_FLAGS_ALL \
     (RTMUX_FLG_COF_CLOEXEC | RTMUX_FLG_COF_REVOKE_SEND)

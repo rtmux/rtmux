@@ -1047,6 +1047,18 @@ void xfer_handler_check_exit(void);
  */
 #define NOTIFICATION_DELIVER_RESERVED_FLAG 0x00000002
 
+/* The send comes from a process other than the channel's owner: a new entry
+ * counts against CHANNEL_FOREIGN_NOTIFICATIONS_MAX.
+ */
+#define NOTIFICATION_DELIVER_FOREIGN_FLAG 0x00000004
+
+/* How many notifications other processes' sends may have queued on one channel
+ * at a time (see docs/rt-budgets.md, "Notification REPLACE and IF_UNIQUE
+ * walk"). A send that would queue one more fails with EAGAIN; one that folds
+ * into, replaces or matches a queued entry still succeeds.
+ */
+#define CHANNEL_FOREIGN_NOTIFICATIONS_MAX 256
+
 /* Flag options for lifecycle.c::thread_create() */
 #define THREAD_CREATE_BLOCK_FLAG 0x00000001
 #define THREAD_CREATE_CRITICAL_FLAG 0x00000002

@@ -45,6 +45,10 @@ ifdef CONFIG_RT_HEAP_PROFILE
 KER_SRC += object/rt-heap
 endif
 
+ifdef CONFIG_DEBUG_POISON_FREE
+KER_SRC += debug/poison-free
+endif
+
 # RCU lookup lifetime support lives in sync/rcu.
 # Note: calls is arch-specific (RISC-V __kcall_dispatch).
 # It's built as part of ARCH_SRC in arch/riscv/Makefile.

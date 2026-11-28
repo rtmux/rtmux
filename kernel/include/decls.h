@@ -47,6 +47,9 @@ int rdecl stop_one_thread(process_t *prp,
                           unsigned flags,
                           unsigned iflags);
 int rdecl cont_one_thread(process_t *prp, int tid, unsigned flags);
+void rdecl thread_stop_self(thread_t *thp);
+void rdecl thread_stop_clear(thread_t *thp);
+void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags);
 int rdecl set_runmask(thread_t *thp, unsigned runmask);
 void rdecl dispatch_hint_runmask(thread_t *thp, bool kick);
 void *rdecl object_alloc(process_t *prp, soul_t *soulp);
@@ -257,19 +260,19 @@ ksync_t *rdecl sync_lookup(sync_t *sync, unsigned create);
 void rdecl sync_wakeup(ksync_t *syp, int all);
 bool rdecl sync_chain_force_ready(thread_t *thp, const uint32_t *wake_seq);
 
-notification_t *rdecl notification_add(process_t *prp,
-                                       pril_head_t *queue,
+notification_t *rdecl notification_add(channel_t *chp,
                                        unsigned priority,
                                        int code,
                                        uintptr_t value,
                                        intptr_t id,
-                                       bool *dropped);
-notification_t *rdecl notification_add_reserved(process_t *prp,
-                                                pril_head_t *queue,
+                                       bool foreign,
+                                       bool *fresh);
+notification_t *rdecl notification_add_reserved(channel_t *chp,
                                                 unsigned priority,
                                                 int code,
                                                 uintptr_t value,
-                                                intptr_t id);
+                                                intptr_t id,
+                                                bool *fresh);
 notification_t *rdecl notification_replace(process_t *prp,
                                            pril_head_t *queue,
                                            int priority,
@@ -282,9 +285,8 @@ int rdecl notification_deliver(channel_t *chp,
                                uintptr_t value,
                                intptr_t id,
                                unsigned notification_flags);
-void rdecl notification_remove(process_t *prp,
-                               pril_head_t *queue,
-                               notification_t *pup);
+void rdecl notification_remove(channel_t *chp, notification_t *pup);
+void rdecl notification_free(channel_t *chp, notification_t *pup);
 
 void rdecl remove_unblock(thread_t *thp, connect_t *cop, int rcvid);
 

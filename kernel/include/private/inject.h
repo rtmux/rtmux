@@ -447,6 +447,27 @@ enum {
  */
 #define INJECT_OP_STALL_TIMER_SETTIME 64
 
+/* STALL_NOTIFICATION_LEND(pid, ms): the next notification send by process pid
+ * that queues spins for ms milliseconds once it has dropped the channel lock
+ * and before it lends the notification's priority to the channel's threads, so
+ * a receive can take the notification in between. SITE_STATUS reports whether
+ * it was taken; SITE_RELEASE ends it.
+ */
+#define INJECT_OP_STALL_NOTIFICATION_LEND 65
+
+/* STALL_STOP(pid, ms): the next thread of process pid that takes a pending stop
+ * on its way back to user mode spins for ms milliseconds once it has decided to
+ * stop and before it publishes STATE_STOPPED, so a continue (SIGCONT, a
+ * debugger run or detach) lands in between. SITE_STATUS reports whether it was
+ * taken; SITE_RELEASE ends it.
+ */
+#define INJECT_OP_STALL_STOP 66
+
+/* Give a started test process the PROCESS capability, for the process-flags
+ * call's flag tests.
+ */
+#define INJECT_OP_GRANT_PROCESS_CAP 67
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -476,6 +497,8 @@ enum inject_site {
     STALL_TIMEOUT_START,
     STALL_IRQ_DISPATCH,
     STALL_TIMER_SETTIME,
+    STALL_NOTIFICATION_LEND,
+    STALL_STOP,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

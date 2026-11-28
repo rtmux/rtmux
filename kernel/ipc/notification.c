@@ -39,36 +39,42 @@ static bool notification_matches(const notification_t *pup,
            pup->code == (int8_t) code && pup->id == id;
 }
 
-/* Add (or compress/replace) a notification on a priority-ordered queue.
+/* Add (or compress/replace) a notification on chp's send queue. The caller
+ * holds chp->lock.
  *
  * For _NOTIFICATION_PRIO_REPLACE, overwrites a matching notification's value;
  * for _NOTIFICATION_PRIO_UNIQUE, leaves the queue as it is when the priority
  * already holds an identical notification; otherwise coalesces into an
  * identical adjacent notification by bumping its count, or allocates and
- * enqueues a new notification. Parameters:
- *   prp      : process billed for a newly allocated notification soul
- *   queue    : the priority-ordered notification queue
+ * enqueues a new notification. The REPLACE and UNIQUE scan visits every entry
+ * of the send's priority; CHANNEL_FOREIGN_NOTIFICATIONS_MAX bounds how many of
+ * them other processes can have queued. Parameters:
+ *   chp      : destination channel; its process is billed for a new soul
  *   priority : notification priority, OR'd with _NOTIFICATION_PRIO_* control
  *              bits
  *   code     : notification code
  *   value    : notification value
  *   id       : notification id (the source scoid)
- *   dropped  : set to whether a UNIQUE send was dropped
+ *   foreign  : the send is another process's: a new entry is counted, and
+ *              refused at the cap
+ *   fresh    : set to whether a new entry was queued (false when the send
+ *              folded into, replaced or matched a queued one)
  * Return value: the added/updated notification (the queued duplicate for a
- * dropped send), or NULL on allocation failure.
+ * dropped send), or NULL on allocation failure or at the cap.
  */
-notification_t *rdecl notification_add(process_t *prp,
-                                       pril_head_t *queue,
+notification_t *rdecl notification_add(channel_t *chp,
                                        unsigned priority,
                                        int code,
                                        uintptr_t value,
                                        intptr_t id,
-                                       bool *dropped)
+                                       bool foreign,
+                                       bool *fresh)
 {
+    pril_head_t *queue = &chp->send_queue;
     notification_t *pup;
     bool terminal_signal = (priority & _NOTIFICATION_PRIO_SIGNAL) != 0;
 
-    *dropped = false;
+    *fresh = false;
 
     if (priority & (_NOTIFICATION_PRIO_REPLACE | _NOTIFICATION_PRIO_UNIQUE)) {
         pup = pril_find_insertion(queue, priority | _NOTIFICATION_PRIO_HEAD);
@@ -86,10 +92,8 @@ notification_t *rdecl notification_add(process_t *prp,
                     overrun = 1;
                     return pup;
                 }
-                if (pup->value == value) {
-                    *dropped = true;
+                if (pup->value == value)
                     return pup;
-                }
             }
             pup = pril_next(pup);
         }
@@ -105,10 +109,16 @@ notification_t *rdecl notification_add(process_t *prp,
     }
 
     /* Allocate a notification entry. */
-    pup = object_alloc(prp, &notification_souls);
+    if (foreign &&
+        chp->foreign_notifications >= CHANNEL_FOREIGN_NOTIFICATIONS_MAX)
+        return NULL;
+    pup = object_alloc(chp->process, &notification_souls);
     if (!pup) {
         return NULL;
     }
+    pup->foreign = foreign;
+    if (foreign)
+        ++chp->foreign_notifications;
     /* Initialize it. */
     if ((unsigned) priority & _NOTIFICATION_PRIO_VTID) {
         pup->type = TYPE_VNOTIFICATION;
@@ -134,6 +144,7 @@ notification_t *rdecl notification_add(process_t *prp,
      * faster. Something for another day....
      */
     pril_add(queue, pup);
+    *fresh = true;
 
     return pup;
 }
@@ -157,6 +168,9 @@ notification_t *rdecl notification_add(process_t *prp,
  * queue-full), never dropped and never a second allocation. Parameters mirror
  * notification_add.
  *
+ * *fresh is set to whether the entry is new or moved to another priority, the
+ * cases whose priority is not lent yet.
+ *
  * Return value: the added/updated notification, or NULL only if the reserve is
  * unexpectedly exhausted.
  *
@@ -165,16 +179,18 @@ notification_t *rdecl notification_add(process_t *prp,
  * notification depth. If a future hard-RT bound needs O(1), give each source a
  * back-pointer to its queued notification instead of scanning.
  */
-notification_t *rdecl notification_add_reserved(process_t *prp,
-                                                pril_head_t *queue,
+notification_t *rdecl notification_add_reserved(channel_t *chp,
                                                 unsigned priority,
                                                 int code,
                                                 uintptr_t value,
-                                                intptr_t id)
+                                                intptr_t id,
+                                                bool *fresh)
 {
+    pril_head_t *queue = &chp->send_queue;
     notification_t *pup;
     bool terminal_signal = (priority & _NOTIFICATION_PRIO_SIGNAL) != 0;
 
+    *fresh = false;
     for (pup = pril_first(queue); pup; pup = pril_next(pup)) {
         if (notification_matches(pup, terminal_signal, code, id) &&
             pup->value == value && pup->gen == notification_request(code)) {
@@ -182,6 +198,7 @@ notification_t *rdecl notification_add_reserved(process_t *prp,
                 pril_rem(queue, pup);
                 pup->priority = (uint8_t) priority;
                 pril_add(queue, pup);
+                *fresh = true;
             }
             if (pup->count < _NOTIFICATION_COUNT_MAX)
                 ++pup->count;
@@ -189,7 +206,7 @@ notification_t *rdecl notification_add_reserved(process_t *prp,
         }
     }
 
-    pup = object_alloc_reserved(prp, &notification_souls);
+    pup = object_alloc_reserved(chp->process, &notification_souls);
     if (!pup)
         return NULL;
     if ((unsigned) priority & _NOTIFICATION_PRIO_VTID)
@@ -199,6 +216,7 @@ notification_t *rdecl notification_add_reserved(process_t *prp,
     if ((unsigned) priority & _NOTIFICATION_PRIO_BOOST)
         pup->type |= TYPE_FLAG_FIRST;
     pup->terminal_signal = terminal_signal;
+    pup->foreign = false;
     pup->count = 1;
     pup->priority = (uint8_t) priority;
     pup->code = (int8_t) code;
@@ -206,6 +224,7 @@ notification_t *rdecl notification_add_reserved(process_t *prp,
     pup->id = id;
     pup->gen = notification_request(code);
     pril_add(queue, pup);
+    *fresh = true;
     return pup;
 }
 
@@ -236,8 +255,9 @@ notification_t *rdecl notification_add_reserved(process_t *prp,
  * id : notification id (source side-channel scoid)
  *   notification_flags : NOTIFICATION_DELIVER_*_FLAG bits
  * Return value: EOK/EFAULT on delivery to a waiter, EOK when queued, or an
- *               errno: EINVAL (bad priority), ESRCH (channel being destroyed),
- *               ENXIO (process dying), EAGAIN (no notification soul).
+ *               errno: EINVAL (bad priority), ENOSYS (global channel), ESRCH
+ *               (channel being destroyed), ENXIO (process dying), EAGAIN (no
+ *               notification soul, or a foreign send at the channel's cap).
  */
 int rdecl notification_deliver(channel_t *chp,
                                unsigned priority,
@@ -251,6 +271,11 @@ int rdecl notification_deliver(channel_t *chp,
     thread_t *thp;
     unsigned prio = priority & 0xff;
 
+    /* A global channel has no owning process to queue for and no receiver (a
+     * receive on one is refused), as the send paths report it.
+     */
+    if (chp->flags & RTMUX_FLG_CHF_GLOBAL)
+        return ENOSYS;
     if ((prio == 0) || (prio > NUM_PRI - 1)) {
         return EINVAL;
     }
@@ -398,23 +423,25 @@ int rdecl notification_deliver(channel_t *chp,
     /* The critical-delivery state is lost here. notification_add does not take
      * the lock itself (parallel to pril_add).
      */
-    bool dropped = false;
+    bool fresh;
     notification_t *added =
         (notification_flags & NOTIFICATION_DELIVER_RESERVED_FLAG)
-            ? notification_add_reserved(chp->process, &chp->send_queue,
-                                        priority, code, value, id)
-            : notification_add(chp->process, &chp->send_queue, priority, code,
-                               value, id, &dropped);
+            ? notification_add_reserved(chp, priority, code, value, id, &fresh)
+            : notification_add(
+                  chp, priority, code, value, id,
+                  (notification_flags & NOTIFICATION_DELIVER_FOREIGN_FLAG) != 0,
+                  &fresh);
     if (added) {
         kspinlock_unlock(&chp->lock);
 
         /* To prevent priority inversion, lend the pending notification to the
          * threads serving the channel until they next receive or reply;
-         * critical-event state is not inherited. A dropped send lends nothing:
-         * its duplicate lent when it was queued, and may have been received
-         * since the unlock.
+         * critical-event state is not inherited. A send that folded into,
+         * replaced or matched a queued entry at its priority lends nothing:
+         * that entry lent the same priority when it was queued.
          */
-        if (!dropped && (chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
+        inject_notification_lend_window();
+        if (fresh && (chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
             channel_lend_pending(chp, prio, true);
 
         rcu_read_unlock(&tthread_rcu);
@@ -427,18 +454,22 @@ int rdecl notification_deliver(channel_t *chp,
 }
 
 
-/* Consume one count of a queued notification, freeing it when exhausted.
- * Parameters:
- *   prp   : process billed for the notification soul
- *   queue : queue the notification is on
- *   pup   : notification to decrement
+/* Unlink a queued notification from chp's send queue and free it, giving back
+ * its place under the foreign-send cap. The caller holds chp->lock.
  */
-void rdecl notification_remove(process_t *prp,
-                               pril_head_t *queue,
-                               notification_t *pup)
+void rdecl notification_free(channel_t *chp, notification_t *pup)
 {
-    if (--pup->count == 0) {
-        pril_rem(queue, pup);
-        object_free(prp, &notification_souls, pup);
-    }
+    if (pup->foreign)
+        --chp->foreign_notifications;
+    pril_rem(&chp->send_queue, pup);
+    object_free(chp->process, &notification_souls, pup);
+}
+
+/* Consume one count of a notification queued on chp, freeing it when exhausted.
+ * The caller holds chp->lock.
+ */
+void rdecl notification_remove(channel_t *chp, notification_t *pup)
+{
+    if (--pup->count == 0)
+        notification_free(chp, pup);
 }

@@ -12660,6 +12660,7 @@ static void test_dup2_open_race(void)
     char name[96], c;
     pthread_t tid;
     int src, i, r, wrong = 0, busy = 0, endpoint = 0, hung = 0;
+    bool multi;
 
     src = open("/dev/zero", O_RDONLY);
     dup2_race_target = open("/dev/null", O_RDONLY);
@@ -12676,7 +12677,13 @@ static void test_dup2_open_race(void)
         test_fail("dup2 race opener", "pthread_create failed");
         goto out;
     }
-    for (i = 0; i < DUP2_RACE_ROUNDS; i++) {
+    /* With two or more harts, keep going (up to four times the rounds) until
+     * the opener has won once, so an unlucky batch is not reported as a miss.
+     */
+    multi = sysconf(_SC_NPROCESSORS_ONLN) >= 2;
+    for (i = 0; i < DUP2_RACE_ROUNDS ||
+                (multi && !busy && i < 4 * DUP2_RACE_ROUNDS);
+         i++) {
         r = dup2(src, dup2_race_target);
         if (r == dup2_race_target) {
             if (read(r, &c, 1) != 1)
@@ -12718,7 +12725,7 @@ static void test_dup2_open_race(void)
     /* Without one round the opener won, nothing above met the race. On one
      * hart the opener seldom runs inside dup2's window, so only say so there.
      */
-    if (sysconf(_SC_NPROCESSORS_ONLN) >= 2)
+    if (multi)
         check(busy > 0, "dup2 race met a racing open",
               "the opener never took newfd while dup2 had it free");
     else if (!busy)

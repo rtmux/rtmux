@@ -449,6 +449,20 @@ void smp_inject_ap_crash(unsigned cpu);
 void plic_init(void);
 void plic_inithart(void);
 void cpu_force_fpu_save(thread_t *thp);
+
+/* debug/poison-free.c: freed page tables and thread souls are filled with
+ * POISON_FREE_BYTE and held back from reuse (CONFIG_DEBUG_POISON_FREE).
+ */
+#define POISON_FREE_BYTE 0x6b
+enum { POISON_PGTABLE_ROOT, POISON_PGTABLE_HEAP, POISON_PGTABLE_PA };
+#ifdef CONFIG_DEBUG_POISON_FREE
+size_t poison_free_find(const void *p, size_t len);
+void poison_free_pgtable(void *va, unsigned kind);
+bool poison_free_soul(void *ptr, size_t size);
+void poison_free_selftest(void);
+#else
+#define poison_free_selftest() ((void) 0)
+#endif
 #ifdef CONFIG_DEBUG_DISPATCH_OWNER
 /* debug/dispatch-owner.c */
 void dispatch_owner_run_site(void *ra);
@@ -491,6 +505,8 @@ void inject_kpage_zero_slow(const thread_t *act);
 bool inject_kpage_zero_fail(const thread_t *act);
 void inject_thread_create_published(const process_t *prp);
 void inject_timer_settime_window(const process_t *prp);
+void inject_notification_lend_window(void);
+void inject_stop_window(const thread_t *thp);
 void inject_unblock_reply_window(const thread_t *client);
 bool inject_reply_unblock_preempt(void);
 void inject_xfer_start(const thread_t *act);
@@ -682,6 +698,11 @@ static inline void inject_thread_create_published(const process_t *prp)
 static inline void inject_timer_settime_window(const process_t *prp)
 {
     (void) prp;
+}
+static inline void inject_notification_lend_window(void) {}
+static inline void inject_stop_window(const thread_t *thp)
+{
+    (void) thp;
 }
 static inline void inject_unblock_reply_window(const thread_t *client)
 {

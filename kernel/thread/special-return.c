@@ -43,14 +43,10 @@ void specialret_attr specialret(thread_t *thp)
     while ((flags = (thp->flags & RTMUX_FLG_THR_SPECRET_MASK))) {
         SPECRET_PREEMPT(thp);
         switch ((inspecret = GET_BOTTOM_BIT(flags))) {
-        case RTMUX_FLG_THR_TO_BE_STOPPED: {
-            atomic_clr((volatile unsigned *) &thp->flags,
-                       RTMUX_FLG_THR_TO_BE_STOPPED);
-            thp->state = STATE_STOPPED;
-            _TRACE_TH_EMIT_STATE(thp, STOPPED);
-            block();
+        case RTMUX_FLG_THR_TO_BE_STOPPED:
+            inject_stop_window(thp);
+            thread_stop_self(thp);
             break;
-        }
 
         case RTMUX_FLG_THR_RCVINFO: {
             struct _msg_info *mep = thp->args.ri.info;

@@ -382,8 +382,7 @@ int _channel_destroy(process_t *prp, int chid_arg)
         switch (TYPE_MASK(thp->type)) {
         case TYPE_NOTIFICATION:
         case TYPE_VNOTIFICATION:
-            pril_rem(&chp->send_queue, thp);
-            object_free(chp->process, &notification_souls, thp);
+            notification_free(chp, (notification_t *) thp);
             kspinlock_unlock(&chp->lock);
             break;
         case TYPE_THREAD:
@@ -638,8 +637,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
         switch (TYPE_MASK(thp->type)) {
         case TYPE_NOTIFICATION:
         case TYPE_VNOTIFICATION:
-            pril_rem(&chp->send_queue, thp);
-            object_free(chp->process, &notification_souls, thp);
+            notification_free(chp, (notification_t *) thp);
             break;
         case TYPE_VTHREAD:
             kspinlock_unlock(&chp->lock);

@@ -157,19 +157,42 @@ int cpu_map_pages(pagetable_t pgdir,
 extern void pa_free_paddr(paddr_t p, paddr_t s, paddr_t resv_size);
 extern unsigned cpu_tlb_flush_complete(void);
 
-/* Free the table a non-leaf PTE points to, with the allocator that made it:
- * sv39_new_table (cpu-pte.c) takes intermediate tables from pa_alloc and
- * marks the PTE with PTE_SW_PA; walk() above takes them from _scalloc_page.
+/* Give a page-table page back to the allocator that made it: sv39_new_table
+ * (cpu-pte.c) takes intermediate tables from pa_alloc and marks the PTE with
+ * PTE_SW_PA; walk() above and cpu_pgdir_create take them from _scalloc_page.
  * Freeing a pa page into the kernel heap kept it from pa for good, a few pages
  * per exited process (and quietly refilled the heap that the pgdir's alignment
- * slack drained).
+ * slack drained). Also called by debug/poison-free.c when a held page leaves
+ * its quarantine. Parameters:
+ *   va   : the page, through the direct map
+ *   kind : POISON_PGTABLE_PA for a pa page, else a heap page
  */
+void cpu_pgtable_page_release(void *va, unsigned kind)
+{
+    if (kind == POISON_PGTABLE_PA)
+        pa_free_paddr((paddr_t) PTR_TO_PHYS(va), PGSIZE, 0);
+    else
+        _sfree_page(va);
+}
+
+/* Retire a page-table page: held back poisoned under CONFIG_DEBUG_POISON_FREE,
+ * otherwise released at once.
+ */
+static void pgtable_retire(void *va, unsigned kind)
+{
+#ifdef CONFIG_DEBUG_POISON_FREE
+    poison_free_pgtable(va, kind);
+#else
+    cpu_pgtable_page_release(va, kind);
+#endif
+}
+
+/* Retire the table a non-leaf PTE points to. */
 static void pgtable_page_free(pte_t entry)
 {
-    if (entry & PTE_SW_PA)
-        pa_free_paddr((paddr_t) PTE2PA(entry), PGSIZE, 0);
-    else
-        _sfree_page(PHYS_TO_PTR(PTE2PA(entry)));
+    pgtable_retire(PHYS_TO_PTR(PTE2PA(entry)), (entry & PTE_SW_PA)
+                                                   ? POISON_PGTABLE_PA
+                                                   : POISON_PGTABLE_HEAP);
 }
 
 /* cpu_pgdir_free — free a page table tree (walk and free all levels).
@@ -189,6 +212,8 @@ void cpu_pgdir_free(pagetable_t pgdir)
      * latter case, then the L1, then the pgdir itself.
      */
     pte_t l2_entry = pgdir[0];
+
+    SV39_POISON_CHECK(&pgdir[0], l2_entry); /* freed twice */
     if ((l2_entry & PTE_V) && !sv39_is_leaf(l2_entry)) {
         pagetable_t l1 = (pagetable_t) PHYS_TO_PTR(PTE2PA(l2_entry));
 
@@ -200,13 +225,15 @@ void cpu_pgdir_free(pagetable_t pgdir)
         cpu_tlb_flush_complete();
         for (int j = 0; j < 512; j++) {
             pte_t l1_entry = l1[j];
+
+            SV39_POISON_CHECK(&l1[j], l1_entry);
             if ((l1_entry & PTE_V) && !sv39_is_leaf(l1_entry)) {
                 pgtable_page_free(l1_entry);
             }
         }
         pgtable_page_free(l2_entry);
     }
-    _sfree_page(pgdir);
+    pgtable_retire(pgdir, POISON_PGTABLE_ROOT);
 }
 
 /* cpu_va2pa — look up a VA in a page table, return PA (or 0 if unmapped). */

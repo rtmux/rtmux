@@ -210,6 +210,8 @@ static struct {
     [STALL_TIMEOUT_START] = {.pid = -1},
     [STALL_IRQ_DISPATCH] = {.pid = -1},
     [STALL_TIMER_SETTIME] = {.pid = -1},
+    [STALL_NOTIFICATION_LEND] = {.pid = -1},
+    [STALL_STOP] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -859,6 +861,27 @@ void inject_timer_settime_window(const process_t *prp)
     inject_stall_once(STALL_TIMER_SETTIME, prp, NULL);
 }
 
+/* Called by a notification send that has queued and dropped the channel lock,
+ * before it lends the notification's priority. Only a kernel call holds: in an
+ * interrupt the active thread is whichever one the interrupt found.
+ */
+void inject_notification_lend_window(void)
+{
+    thread_t *act;
+
+    if (get_inkernel() & INKERNEL_INTRMASK)
+        return;
+    act = get_active_thread(get_cpunum());
+    if (act)
+        inject_stall_once(STALL_NOTIFICATION_LEND, act->process, NULL);
+}
+
+/* Called by a thread taking a pending stop, before it publishes the stop. */
+void inject_stop_window(const thread_t *thp)
+{
+    inject_stall_once(STALL_STOP, thp->process, NULL);
+}
+
 /* Whether the reply that just removed an unblock notification restarts as if a
  * preemption were pending: once, for the armed pid, after the 1 ms stall that
  * arming a stall site costs.
@@ -1061,23 +1084,24 @@ static int inject_pte(unsigned op, uint64_t pid, uint64_t va, int *probedp)
     if (pid > INT32_MAX || va >= MAXVA ||
         (op != INJECT_OP_PTE_PROBE && (va & (sv39_leaf_size(1) - 1))))
         return EINVAL;
-    adp = inject_pid_memory(pid);
-    if (!adp) {
-        rcu_sched_read_unlock();
-        return ESRCH;
-    }
-    pgdir = adp->cpu.pgdir;
+    /* mm_mdestroy takes prp->memory and its tables away under as_slock. */
     kspinlock_lock(&as_slock);
-    if (op == INJECT_OP_PTE_PROBE) {
+    adp = inject_pid_memory(pid);
+    pgdir = adp ? adp->cpu.pgdir : NULL;
+    if (!pgdir) {
+        ret = ESRCH;
+    } else if (op == INJECT_OP_PTE_PROBE) {
         *probedp = sv39_lookup_leaf(pgdir, (uintptr_t) va, NULL, NULL) != NULL;
     } else {
         pte_t top = pgdir[PX(2, va)];
 
+        SV39_POISON_CHECK(&pgdir[PX(2, va)], top);
         if (!(top & PTE_V) || sv39_is_leaf(top)) {
             ret = EINVAL;
         } else {
             pte_t *slot = &((pagetable_t) PA_TO_VA(PTE2PA(top)))[PX(1, va)];
 
+            SV39_POISON_CHECK(slot, *slot);
             if (op == INJECT_OP_PTE_SUPERPAGE && !(*slot & PTE_V)) {
                 *slot = PA2PTE(0) | PTE_V | PTE_R | PTE_U | PTE_A;
                 atomic_store_explicit(&manip_partial, 0, memory_order_relaxed);
@@ -1335,6 +1359,12 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_STALL_TIMER_SETTIME:
         ret = inject_stall_arm(STALL_TIMER_SETTIME, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_NOTIFICATION_LEND:
+        ret = inject_stall_arm(STALL_NOTIFICATION_LEND, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_STOP:
+        ret = inject_stall_arm(STALL_STOP, arg0, arg1);
         break;
     case INJECT_OP_STALL_IRQ_DISPATCH:
         /* The release target first, so a dispatch the arm lets hold already has
@@ -1664,7 +1694,8 @@ void kext_debug_inject(void *data)
     }
     case INJECT_OP_GRANT_IPC_CAP:
     case INJECT_OP_GRANT_PA_CAP:
-    case INJECT_OP_GRANT_DEBUG_CAP: {
+    case INJECT_OP_GRANT_DEBUG_CAP:
+    case INJECT_OP_GRANT_PROCESS_CAP: {
         process_t *prp;
 
         if (arg0 > INT32_MAX) {
@@ -1680,8 +1711,10 @@ void kext_debug_inject(void *data)
             prp->priv_caps |= RTMUX_PRIV_CAP_IPC;
         else if (op == INJECT_OP_GRANT_PA_CAP)
             prp->priv_caps |= RTMUX_PRIV_CAP_PA;
-        else
+        else if (op == INJECT_OP_GRANT_DEBUG_CAP)
             prp->priv_caps |= RTMUX_PRIV_CAP_DEBUG;
+        else
+            prp->priv_caps |= RTMUX_PRIV_CAP_PROCESS;
         rcu_sched_read_unlock();
         break;
     }

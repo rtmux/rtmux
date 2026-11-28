@@ -14,23 +14,24 @@ instance-ordering rule.
 
 | Rank | Class | Scope | Notes |
 | --- | --- | --- | --- |
-| 1 | `LOCK_CLASS_TURNSTILE` | sync-chain wait queues | Per-key chains in `kernel/sync/wait.c`; may hand off to scheduler blocking paths. |
-| 2 | `LOCK_CLASS_TURNSTILE_OWNER` | owner-held PI turnstile lists | Acquired after a sync-chain lock; dropped before scheduler priority adjustments. |
-| 3 | `LOCK_CLASS_SCHED` | per-CPU dispatch | `kdispatch_t` is the per-CPU runqueue state.  Multiple scheduler locks are ordered by stable dispatch address / hart id. |
-| 4 | `LOCK_CLASS_TIMER` | timer queues, per-timer `ktimer_t.lock` | Timer queue mutation; `ksys_timer_settime` holds a timer's own lock across its read, deactivation and rearm, taken before `timer_wheel_slock`. |
-| 5 | `LOCK_CLASS_INTREVENT` | interrupt event queues | IRQ attach/detach and event delivery metadata. |
-| 6 | `LOCK_CLASS_PROCVEC` | process vectors | Lookup namespace before channel/connect object locks. |
-| 7 | `LOCK_CLASS_CHANNEL` | channel object | Message receive queues and channel scalar state. |
-| 8 | `LOCK_CLASS_CONNECT` | connection object | Send-side connection state. |
-| 9 | `LOCK_CLASS_SYNC` | `ksync_t` paths | Do not use for new sync-chain code. |
-| 10 | `LOCK_CLASS_PROCESS` | process scalar state | Not for vector mutation. |
-| 11 | `LOCK_CLASS_THREAD` | thread scalar state | Per-thread fields outside queue ownership. |
-| 12 | `LOCK_CLASS_SOUL` | object soul freelists and accounting (`soul_slock`) | Ranked after the object locks held on an `object_alloc`/`object_free` path and before `MEMPART`. Only a free that returns a block to the heap nests `SOUL -> MEMPART`; a grow allocates with `soul_slock` released. |
-| 13 | `LOCK_CLASS_MEMPART` | kernel heap | May call into physical allocator. |
-| 14 | `LOCK_CLASS_PA` | physical allocator | Leaf after memory partition. |
-| 15 | `LOCK_CLASS_CHAN_GATE` | gated global channels' holder records (`channel_gate_slock`) | Leaf: taken at gated create under the channel directory and channel locks, and with no lock held at destroy and on a cap transfer; nothing is acquired while it is held (the pid lookups under it are RCU reads). |
-| 16 | `LOCK_CLASS_PRIO_DEFER` | per-hart deferred priority settle list | Leaf: `force_ready` takes it under any caller lock; nothing is acquired while it is held. |
-| 17 | `LOCK_CLASS_DEBUG` | debugger/crash interlocks | Avoid acquiring normal subsystem locks while held. |
+| 1 | `LOCK_CLASS_STOP` | `thread_stop_slock` | Orders a thread taking its own pending stop against a continue (`thread_stop_self`, `thread_stop_clear` in `kernel/sched/dispatch.c`).  The stopping thread holds it from its last look at `TO_BE_STOPPED` until it is off its hart (`unready_release`); a continue holds it around its `ready()`.  Lowest rank, so both may take any other lock while holding it. |
+| 2 | `LOCK_CLASS_TURNSTILE` | sync-chain wait queues | Per-key chains in `kernel/sync/wait.c`; may hand off to scheduler blocking paths. |
+| 3 | `LOCK_CLASS_TURNSTILE_OWNER` | owner-held PI turnstile lists | Acquired after a sync-chain lock; dropped before scheduler priority adjustments. |
+| 4 | `LOCK_CLASS_SCHED` | per-CPU dispatch | `kdispatch_t` is the per-CPU runqueue state.  Multiple scheduler locks are ordered by stable dispatch address / hart id. |
+| 5 | `LOCK_CLASS_TIMER` | timer queues, per-timer `ktimer_t.lock` | Timer queue mutation; `ksys_timer_settime` holds a timer's own lock across its read, deactivation and rearm, taken before `timer_wheel_slock`. |
+| 6 | `LOCK_CLASS_INTREVENT` | interrupt event queues | IRQ attach/detach and event delivery metadata. |
+| 7 | `LOCK_CLASS_PROCVEC` | process vectors | Lookup namespace before channel/connect object locks. |
+| 8 | `LOCK_CLASS_CHANNEL` | channel object | Message receive queues and channel scalar state. |
+| 9 | `LOCK_CLASS_CONNECT` | connection object | Send-side connection state. |
+| 10 | `LOCK_CLASS_SYNC` | `ksync_t` paths | Do not use for new sync-chain code. |
+| 11 | `LOCK_CLASS_PROCESS` | process scalar state | Not for vector mutation. |
+| 12 | `LOCK_CLASS_THREAD` | thread scalar state | Per-thread fields outside queue ownership. |
+| 13 | `LOCK_CLASS_SOUL` | object soul freelists and accounting (`soul_slock`) | Ranked after the object locks held on an `object_alloc`/`object_free` path and before `MEMPART`. Only a free that returns a block to the heap nests `SOUL -> MEMPART`; a grow allocates with `soul_slock` released. |
+| 14 | `LOCK_CLASS_MEMPART` | kernel heap | May call into physical allocator. |
+| 15 | `LOCK_CLASS_PA` | physical allocator | Leaf after memory partition. |
+| 16 | `LOCK_CLASS_CHAN_GATE` | gated global channels' holder records (`channel_gate_slock`) | Leaf: taken at gated create under the channel directory and channel locks, and with no lock held at destroy and on a cap transfer; nothing is acquired while it is held (the pid lookups under it are RCU reads). |
+| 17 | `LOCK_CLASS_PRIO_DEFER` | per-hart deferred priority settle list | Leaf: `force_ready` takes it under any caller lock; nothing is acquired while it is held. |
+| 18 | `LOCK_CLASS_DEBUG` | debugger/crash interlocks | Avoid acquiring normal subsystem locks while held. |
 
 `CONFIG_LOCK_DEBUG` records nested acquisitions and rejects rank cycles.  It is
 part of the realtime test surface, not optional documentation.  It only catches
@@ -55,7 +56,7 @@ silently.
 | `kernel/debug/lock-debug.c` | per-CPU held-lock stack; may use crash/debug paths | Debug state is per-CPU while recording normal locks.  On violation it enters crash/debug handling and must not acquire ordinary subsystem locks after that point. |
 | `kernel/include/rcu.h` / `kernel/sync/rcu.c` | RCU-sched epoch plus per-CPU quiescent-state slots; no spinlock in readers | RCU read sections are outside the spinlock rank graph, but they must not block or call scheduler paths.  Writers may wait for readers only after unpublishing pointers. |
 | `kernel/sync/wait.c` | sync-chain `LOCK_CLASS_TURNSTILE`; PI owner list `LOCK_CLASS_TURNSTILE_OWNER`; scheduler handoff through block/ready paths | `TURNSTILE -> TURNSTILE_OWNER`; priority recompute drops PI state before taking `SCHED`.  No allocation while the chain lock is held.  Two sync keys must use `sync_lock_two()` for address-ordered chain locking; `CONFIG_LOCK_DEBUG` rejects ad hoc turnstile pairs. |
-| `kernel/sched/dispatch.c` | dispatch `LOCK_CLASS_SCHED` | Local runqueue lock only for same-CPU operations; multiple dispatch locks by ascending hart id / stable address. |
+| `kernel/sched/dispatch.c` | dispatch `LOCK_CLASS_SCHED`; `thread_stop_slock` (`LOCK_CLASS_STOP`) | Local runqueue lock only for same-CPU operations; multiple dispatch locks by ascending hart id / stable address.  `STOP -> SCHED` (and whatever `ready()` takes) on the stop and continue paths. |
 | `kernel/time/timer-core.c` | timer object `LOCK_CLASS_TIMER`; scheduler locks for wakeup | `TIMER -> SCHED` only through documented wake paths; do not hold timer locks across unbounded callback work. |
 | `kernel/irq/interrupt.c`, `kernel/irq/core.c` and `arch/riscv/trap-handler.c` | `intr_attach_slock` (`LOCK_CLASS_INTREVENT`) for attachment state; scheduler wake path | Every non-interrupt reader and writer of `interrupt_vector` and the level queues (attach, detach, the mask/unmask kcalls, the `interrupt_wait` unmask walk, the thread-exit walk, `_QUERY_INTERRUPT`) holds `intr_attach_slock` from lookup through its last use of the entry.  An attach allocates its entry and any notification reserve before taking the lock (`interrupt_attach_prepare`), admits and publishes under it (`interrupt_attach_commit`, whose only allocation is an `interrupt_vector` growth, `INTREVENT -> MEMPART`), and frees a refused entry after dropping it; mask/unmask nest the raw `intr_slock`. Nothing under it loops on a caller-raised mask count: attach unmasks the level and a TRK_MSK detach drops its masks each in one `interrupt_unmask_count` step, and the `interrupt_wait` walk retakes it per slot. It is dropped before `set_runmask` and before `intrevent_flush`, which frees an entry already unlinked. The trap handler never takes it: it walks the queue through release-published links. Hard-IRQ code does not allocate or block. |
 | `kernel/irq/owner.c` | owner `process_t.vec_slock` (`LOCK_CLASS_PROCVEC`) for the per-process interrupt list | Taken alone, around a link, an unlink or one pass of `interrupt_detach_owned`; the release (mask, queue flush, soul free) runs with it dropped. Thread teardown walks the process's own list, not `interrupt_vector`. |
@@ -520,6 +521,24 @@ sends `IPI_TLB_FLUSH` to every other hart, and waits until each target's
 `pc_tlb_flush_done` counter advances.  The receiver increments that counter
 only after its own `sfence.vma`, so callers may free or recycle page-table
 storage only after the helper returns.
+
+`mm_mdestroy` takes a process's page directory out of its `address_t` under
+`as_slock` before `cpu_pgdir_free` frees it: a manipulation of that address
+space already in `cpu_pte_manipulate` holds `as_slock` across its walk and
+finishes first, and one that starts later finds no directory and fails with
+`ESRCH` (the debug-inject PTE probe reads the directory under the same
+lock). That covers only the window before `mm_mdestroy` frees the
+`address_t` itself: roottask must not pass an `adp` to the kernel once
+`process_shutdown` has returned. Process exit keeps to that by unmapping the
+whole range and finalizing the map (`as_mdestroy_pid`) under the process's
+address-space write lock before `process_shutdown`, so a later fault or map
+request finds no entry to map, while mappings reached through a shared object
+(`or->adp`) are taken off the object's reference list by that unmap
+(`memref_del`) under the object lock that those walks hold. One gap remains:
+exit does not check the unmap's result, and when a reference survives it
+(`as_mdestroy_pid` warns "still maps an object after exit unmap" and keeps the
+map) the address space is still shut down, leaving that reference's `adp`
+dangling for the next walk of the object.
 
 The current regression suite includes a stale-map check: after `munmap()`, a
 spawned helper touches the old address and must die with `SIGSEGV`.  QEMU CI is

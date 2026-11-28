@@ -913,6 +913,605 @@ int disconnect_under_alloc_failure(void)
     return 0;
 }
 
+/* A global channel has no owning process and takes no receive, so a
+ * notification sent over a connection to one has nowhere to go: it is refused
+ * as the message send is, instead of being queued for a process that is not
+ * there.
+ */
+static void test_notification_global_channel(void)
+{
+    char detail[64];
+    int chid, coid, rc, err;
+
+    chid = channel_create(RTMUX_FLG_CHF_GLOBAL);
+    if (chid == -1) {
+        test_fail("global notification channel_create", strerror(errno));
+        return;
+    }
+    coid = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0);
+    if (coid == -1) {
+        test_fail("global notification connect_attach", strerror(errno));
+        (void) channel_destroy(chid);
+        return;
+    }
+    errno = 0;
+    rc = msg_send_notification(coid, 10, 1, 1);
+    err = errno;
+    snprintf(detail, sizeof detail, "rc=%d errno=%d", rc, err);
+    check(rc == -1 && err == ENOSYS,
+          "notification to a global channel is refused with ENOSYS", detail);
+
+    /* A timer event to it at the receiving process's priority (-1), which a
+     * global channel has no process for, fires into the same refusal.
+     */
+    {
+        struct sigevent ev;
+        struct itimerspec it = {.it_value = {.tv_nsec = 1000000}};
+        timer_t tid;
+
+        SIGEV_NOTIFICATION_INIT(&ev, coid, -1, 2, 2);
+        if (timer_create(CLOCK_MONOTONIC, &ev, &tid) == 0) {
+            struct itimerspec left;
+
+            rc = timer_settime(tid, 0, &it, NULL);
+            /* Until it has fired. */
+            for (int i = 0; rc == 0 && i < 500; i++) {
+                if (timer_gettime(tid, &left) != 0 ||
+                    (left.it_value.tv_sec == 0 && left.it_value.tv_nsec == 0))
+                    break;
+                sleep_ms(1);
+            }
+            sleep_ms(10);
+            (void) timer_delete(tid);
+            check(rc == 0, "timer event to a global channel fires harmlessly",
+                  strerror(errno));
+        } else {
+            test_fail("timer event to a global channel timer_create",
+                      strerror(errno));
+        }
+    }
+    (void) __connect_detach((uint64_t) coid);
+    (void) channel_destroy(chid);
+}
+
+struct zero_receiver {
+    int chid;
+    int rc, code;
+};
+
+static void *zero_receiver_main(void *arg)
+{
+    struct zero_receiver *r = arg;
+    struct _notification notification;
+
+    memset(&notification, 0, sizeof notification);
+    test_receive_within(3000000000ULL);
+    r->rc = msg_receive_notification(r->chid, &notification,
+                                     sizeof notification, NULL);
+    r->code = notification.code;
+    return NULL;
+}
+
+/* Priority 0 is refused for a notification whether it would be queued or
+ * handed straight to a receiver that is waiting.
+ */
+static void test_notification_priority_zero(void)
+{
+    struct zero_receiver rcv = {.rc = -1, .code = -1};
+    pthread_t thread;
+    char detail[128];
+    int chid, coid, rc, err, queued_rc, queued_err;
+    bool waited;
+
+    if (!test_chan_open(0, &chid, &coid)) {
+        test_fail("priority 0 notification setup", strerror(errno));
+        if (chid != -1)
+            (void) channel_destroy(chid);
+        return;
+    }
+    errno = 0;
+    queued_rc = msg_send_notification(coid, 0, 40, 400);
+    queued_err = errno;
+    rcv.chid = chid;
+    if (pthread_create(&thread, NULL, zero_receiver_main, &rcv) != 0) {
+        test_fail("priority 0 notification receiver", "pthread_create failed");
+    } else {
+        waited = wait_thread_state(thread, STATE_RECEIVE);
+        errno = 0;
+        rc = msg_send_notification(coid, 0, 41, 410);
+        err = errno;
+        /* The receiver still waits, and takes the next send. */
+        (void) msg_send_notification(coid, 5, 42, 420);
+        (void) pthread_join(thread, NULL);
+        snprintf(detail, sizeof detail,
+                 "queued rc=%d errno=%d; waited=%d direct rc=%d errno=%d; "
+                 "receiver rc=%d code=%d (want 42)",
+                 queued_rc, queued_err, waited, rc, err, rcv.rc, rcv.code);
+        check(queued_rc == -1 && queued_err == EINVAL && waited && rc == -1 &&
+                  err == EINVAL && rcv.rc == 0 && rcv.code == 42,
+              "priority 0 notification is refused, queued or direct", detail);
+    }
+    (void) __connect_detach((uint64_t) coid);
+    (void) channel_destroy(chid);
+}
+
+static uint64_t mono_ns(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+/* How many notifications another process's sends may keep queued on one
+ * channel (CHANNEL_FOREIGN_NOTIFICATIONS_MAX in the kernel).
+ */
+#define FLOOD_CAP 256
+#define FLOOD_PRIO 10
+#define FLOOD_CODE 60
+#define FLOOD_TIMED 200 /* sends timed for each row of the walk measurement */
+
+/* Whether a send of value at prio is refused with EAGAIN. */
+static bool flood_refused(int coid, int prio, int value)
+{
+    errno = 0;
+    return msg_send_notification(coid, prio, FLOOD_CODE, value) == -1 &&
+           errno == EAGAIN;
+}
+
+/* Mean ns of FLOOD_TIMED IF_UNIQUE sends of fresh values at prio, each of
+ * which the cap refuses with EAGAIN after the walk; 0 if one did otherwise.
+ */
+static uint64_t flood_time_refused(int coid, int prio)
+{
+    uint64_t t0 = mono_ns(), t1;
+
+    for (int i = 0; i < FLOOD_TIMED; i++)
+        if (!flood_refused(coid, prio | RTMUX_NOTIFICATION_IF_UNIQUE,
+                           100000 + i))
+            return 0;
+    t1 = mono_ns();
+    return t0 && t1 > t0 ? (t1 - t0) / FLOOD_TIMED : 0;
+}
+
+/* Child: connect to the parent's channel and send. "fill" queues FLOOD_CAP
+ * distinct IF_UNIQUE notifications, checks the cap refuses one more and lets
+ * the sends that queue nothing new through, and times the refused walk; "one"
+ * expects room for exactly one more. The exit status names the first step
+ * that failed.
+ */
+int notification_flood_child(const char *mode, const char *pid_arg,
+                              const char *chid_arg)
+{
+    const int u = RTMUX_NOTIFICATION_IF_UNIQUE;
+    int coid = connect_attach(0, atoi(pid_arg), atoi(chid_arg),
+                              RTMUX_SIDE_CHANNEL, 0);
+    uint64_t full, empty;
+
+    if (coid == -1)
+        return 2;
+    if (!strcmp(mode, "one")) {
+        if (msg_send_notification(coid, FLOOD_PRIO | u, FLOOD_CODE, 50000) != EOK)
+            return 3;
+        if (!flood_refused(coid, FLOOD_PRIO | u, 50001))
+            return 4;
+        return 0;
+    }
+    for (int i = 0; i < FLOOD_CAP; i++)
+        if (msg_send_notification(coid, FLOOD_PRIO | u, FLOOD_CODE, i) != EOK)
+            return 5;
+    if (!flood_refused(coid, FLOOD_PRIO | u, FLOOD_CAP))
+        return 6;
+    if (!flood_refused(coid, FLOOD_PRIO + 1, 0))
+        return 7;
+    /* At the cap: a duplicate is dropped, a REPLACE overwrites the first
+     * entry, and a plain send equal to the last entry folds into it.
+     */
+    if (msg_send_notification(coid, FLOOD_PRIO | u, FLOOD_CODE, 7) != EOK)
+        return 8;
+    if (msg_send_notification(coid, FLOOD_PRIO | RTMUX_NOTIFICATION_REPLACE,
+                              FLOOD_CODE, -1) != EOK)
+        return 9;
+    if (msg_send_notification(coid, FLOOD_PRIO, FLOOD_CODE, FLOOD_CAP - 1) != EOK)
+        return 10;
+    full = flood_time_refused(coid, FLOOD_PRIO);
+    empty = flood_time_refused(coid, FLOOD_PRIO + 1);
+    if (!full || !empty)
+        return 11;
+    printf("  INFO  notification walk: refused IF_UNIQUE send %llu ns with %d "
+           "entries at its priority, %llu ns with none (%d sends each)\n",
+           (unsigned long long) full, FLOOD_CAP, (unsigned long long) empty,
+           FLOOD_TIMED);
+    return 0;
+}
+
+static int flood_run(const char *mode, int chid)
+{
+    char pidarg[16], chidarg[16];
+    char *argv[] = {"syscall_testing", "--notification-flood", (char *) mode,
+                    pidarg, chidarg, NULL};
+    pid_t pid;
+    int st;
+
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    snprintf(chidarg, sizeof chidarg, "%d", chid);
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) != 0)
+        return 1;
+    while (waitpid(pid, &st, 0) == -1)
+        if (errno != EINTR)
+            return 1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+
+/* Receive every queued notification; returns how many, and the first value. */
+static int flood_drain(int chid, int *first)
+{
+    struct _notification n;
+    int got = 0;
+
+    for (;;) {
+        test_receive_within(500000000ULL);
+        if (msg_receive_notification(chid, &n, sizeof n, NULL) != 0)
+            break;
+        if (got++ == 0)
+            *first = n.value.sival_int;
+    }
+    return got;
+}
+
+/* Another process's sends may keep at most FLOOD_CAP notifications queued on a
+ * channel: a send that would queue one more fails with EAGAIN, a receive gives
+ * the place back, and the channel's own process is not held to it. The cap is
+ * what bounds the walk a REPLACE or IF_UNIQUE send makes over its priority
+ * with the channel lock held.
+ */
+static void test_notification_foreign_cap(void)
+{
+    struct _notification n;
+    char detail[160];
+    int chid, coid, fill, one, own, got, first = 0, rc;
+
+    if (!test_chan_open(0, &chid, &coid)) {
+        test_fail("notification cap setup", strerror(errno));
+        if (chid != -1)
+            (void) channel_destroy(chid);
+        return;
+    }
+    fill = flood_run("fill", chid);
+    /* The owner's own sends are not counted. */
+    own = msg_send_notification(coid, FLOOD_PRIO, FLOOD_CODE + 1, 1) == EOK;
+    test_receive_within(500000000ULL);
+    rc = msg_receive_notification(chid, &n, sizeof n, NULL);
+    one = flood_run("one", chid);
+    got = flood_drain(chid, &first);
+    snprintf(detail, sizeof detail,
+             "fill exit %d, owner send %d, receive rc %d value %d, one exit %d, "
+             "then %d queued (want %d) first %d",
+             fill, own, rc, rc == 0 ? n.value.sival_int : 0, one, got,
+             FLOOD_CAP + 2, first);
+    /* Left: FLOOD_CAP - 1 entries of the fill, the last of them folded twice,
+     * the owner's and the second child's.
+     */
+    check(fill == 0 && own && rc == 0 && n.value.sival_int == -1 && one == 0 &&
+              got == FLOOD_CAP + 2,
+          "another process's queued notifications stop at the channel's cap",
+          detail);
+    (void) __connect_detach((uint64_t) coid);
+    (void) channel_destroy(chid);
+}
+
+/* --notification-lend-window: a REPLACE send that only overwrote a queued
+ * notification must not lend its priority after the lock is dropped.
+ *
+ * A CONFIG_DEBUG_INJECT kernel holds the send between its unlock and its lend
+ * (STALL_NOTIFICATION_LEND). Inside the hold the server thread takes the
+ * notification and waits again, and a SchedSet on a second thread that
+ * received on the channel before (the bystander) reads its pending loan from
+ * the now empty queue again. A lend made after that raises the bystander to
+ * the notification's priority with nothing queued, and nothing but its own
+ * next receive or SchedSet ends it. (The server itself keeps the
+ * notification's loan until its next receive either way, so it shows
+ * nothing.) The hold spins in the kernel, so the test does not spawn while it
+ * lasts: the sender times its own call, which shows it was held, and the
+ * server is seen waiting again well before the hold can end.
+ * Return value: TC_EXIT_SKIP without three harts and fault injection, else 0.
+ */
+#define LEND_WINDOW_MS 1500
+#define LEND_WINDOW_INTO_MS 300
+#define LEND_WINDOW_MARGIN_MS 200
+#define LEND_WINDOW_TRIES 3
+#define LEND_BASE 10
+#define LEND_PRIO 20
+#define LEND_CODE 91
+#define LEND_OBSERVER_PRIO 40
+#define LEND_SENDER_PRIO 45
+
+/* Harts for the case: the held send spins on its own, so that the server it
+ * must not lend to, and the observer, can still run during the hold.
+ */
+#define LEND_OBSERVER_MASK 1U
+#define LEND_SERVER_MASK 2U
+#define LEND_SENDER_MASK 4U
+
+struct lend_window {
+    int chid, coid;
+    pthread_t server, bystander;
+    atomic_int primed, go, took, done;
+    atomic_int unpinned; /* a thread of the case could not take its hart */
+    int take_rc, take_value;
+    int send_rc, send_err;
+    uint64_t send_start_ns, send_end_ns;
+};
+
+static int lend_set_fifo(int prio)
+{
+    struct sched_param sp = {.sched_priority = prio};
+
+    return __sched_set(0, 0, SCHED_FIFO, &sp);
+}
+
+static int lend_prio_of(pthread_t t)
+{
+    struct sched_param sp;
+
+    if (__sched_get(0, (int) t, &sp) == -1)
+        return -1;
+    return sp.sched_curpriority;
+}
+
+static void *lend_server(void *arg)
+{
+    struct lend_window *w = arg;
+    struct _notification n;
+
+    if (test_pin_mask(LEND_SERVER_MASK) != 0)
+        atomic_store(&w->unpinned, 1);
+    (void) lend_set_fifo(LEND_BASE);
+    /* A receive that times out makes this the channel's server thread. */
+    test_receive_within(1000000ULL);
+    (void) msg_receive_notification(w->chid, &n, sizeof n, NULL);
+    atomic_fetch_add(&w->primed, 1);
+    (void) test_wait_flag(&w->go, 1, 10000);
+    test_receive_within(2000000000ULL);
+    w->take_rc = msg_receive_notification(w->chid, &n, sizeof n, NULL);
+    w->take_value = w->take_rc == 0 ? n.value.sival_int : -1;
+    atomic_store(&w->took, 1);
+    memset(&n, 0, sizeof n);
+    test_receive_within(5000000000ULL);
+    (void) msg_receive_notification(w->chid, &n, sizeof n, NULL);
+    return NULL;
+}
+
+/* Receives on the channel once, then sleeps until the try is done. */
+static void *lend_bystander(void *arg)
+{
+    struct lend_window *w = arg;
+    struct _notification n;
+
+    if (test_pin_mask(LEND_SERVER_MASK) != 0)
+        atomic_store(&w->unpinned, 1);
+    (void) lend_set_fifo(LEND_BASE);
+    test_receive_within(1000000ULL);
+    (void) msg_receive_notification(w->chid, &n, sizeof n, NULL);
+    atomic_fetch_add(&w->primed, 1);
+    (void) test_wait_flag(&w->done, 1, 20000);
+    return NULL;
+}
+
+static void *lend_sender(void *arg)
+{
+    struct lend_window *w = arg;
+
+    if (test_pin_mask(LEND_SENDER_MASK) != 0) {
+        atomic_store(&w->unpinned, 1);
+        return NULL; /* send_rc stays -1 and no hold is taken */
+    }
+    (void) lend_set_fifo(LEND_SENDER_PRIO);
+    w->send_start_ns = mono_ns();
+    errno = 0;
+    w->send_rc = msg_send_notification(
+        w->coid, LEND_PRIO | RTMUX_NOTIFICATION_REPLACE, LEND_CODE, 2);
+    w->send_err = errno;
+    w->send_end_ns = mono_ns();
+    return NULL;
+}
+
+/* When, polling the /proc descriptor fd for up to three seconds, thread t is
+ * first seen in STATE_RECEIVE, or 0 if it is not. The descriptor is opened and
+ * closed outside the hold, so no grace period it might wait for is held up.
+ */
+static uint64_t lend_seen_receiving(int fd, pthread_t t)
+{
+    for (int i = 0; i < 300; i++) {
+        procfs_status st = {.tid = t};
+
+        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK ||
+            st.tid != t)
+            return 0;
+        if (st.state == STATE_RECEIVE)
+            return mono_ns();
+        sleep_ms(10);
+    }
+    return 0;
+}
+
+/* One try: 1 when the take came inside the hold (and was checked), 0 when it
+ * missed it, -1 on a fixture failure.
+ */
+static int lend_window_try(const char *pidarg)
+{
+    struct lend_window w;
+    char msarg[16], detail[320], path[32];
+    pthread_t sender;
+    int fd;
+    struct sched_param base = {.sched_priority = LEND_BASE};
+    bool have_server = false, have_sender = false, took = false;
+    bool have_bystander = false;
+    int reset = -1, lent = -1;
+    bool held = false;
+    uint64_t waiting_ns = 0, reset_ns = 0;
+    int stale = -1, ret = -1;
+
+    memset(&w, 0, sizeof w);
+    w.take_rc = w.send_rc = -1;
+    w.chid = w.coid = -1;
+    snprintf(path, sizeof path, "/proc/%d", (int) getpid());
+    fd = open(path, O_RDONLY);
+    if (fd < 0 || !test_chan_open(0, &w.chid, &w.coid)) {
+        test_fail("notification lend window fixture", strerror(errno));
+        goto out;
+    }
+    if (pthread_create(&w.server, NULL, lend_server, &w) != 0) {
+        test_fail("notification lend window fixture", "pthread_create failed");
+        goto out;
+    }
+    have_server = true;
+    if (pthread_create(&w.bystander, NULL, lend_bystander, &w) != 0) {
+        test_fail("notification lend window fixture", "pthread_create failed");
+        goto out;
+    }
+    have_bystander = true;
+    if (!test_wait_flag(&w.primed, 2, 5000)) {
+        test_fail("notification lend window fixture", "the server did not start");
+        goto out;
+    }
+    if (atomic_load(&w.unpinned)) {
+        test_fail("notification lend window fixture", "a thread could not be pinned");
+        goto out;
+    }
+    /* Queued with nobody receiving: it lends LEND_PRIO to both threads. */
+    if (msg_send_notification(w.coid, LEND_PRIO, LEND_CODE, 1) != EOK) {
+        test_fail("notification lend window fixture", "the first send failed");
+        goto out;
+    }
+    for (int i = 0; i < 200 && lent != LEND_PRIO; i++) {
+        lent = lend_prio_of(w.bystander);
+        if (lent != LEND_PRIO)
+            sleep_ms(1);
+    }
+    snprintf(msarg, sizeof msarg, "%d", LEND_WINDOW_MS);
+    if (inject_run("stall-notification-lend", pidarg, msarg) != 0) {
+        test_fail("notification lend window fixture", "arm failed");
+        goto out;
+    }
+    if (pthread_create(&sender, NULL, lend_sender, &w) != 0) {
+        test_fail("notification lend window fixture", "pthread_create failed");
+        goto out;
+    }
+    have_sender = true;
+    sleep_ms(LEND_WINDOW_INTO_MS);
+    atomic_store(&w.go, 1);
+    /* The server has taken the notification and waits again, both while the
+     * send is still held: only a lend made after that can raise it.
+     */
+    took = test_wait_flag(&w.took, 1, 3000);
+    waiting_ns = took ? lend_seen_receiving(fd, w.server) : 0;
+    if (__sched_set(0, (int) w.bystander, SCHED_FIFO, &base) == EOK) {
+        reset = lend_prio_of(w.bystander);
+        reset_ns = mono_ns();
+    }
+    (void) pthread_join(sender, NULL);
+    have_sender = false;
+    held = inject_run("site-status", "notification-lend", NULL) == 0;
+    if (atomic_load(&w.unpinned)) {
+        test_fail("notification lend window fixture", "the sender could not be pinned");
+        goto out;
+    }
+    if (!took) {
+        test_fail("notification lend window fixture",
+                  "the server did not take the notification");
+        goto out;
+    }
+    /* Nothing is queued: the bystander stays at its base. */
+    for (int i = 0; i < 200; i++) {
+        stale = lend_prio_of(w.bystander);
+        if (stale == LEND_BASE)
+            break;
+        sleep_ms(1);
+    }
+    snprintf(detail, sizeof detail,
+             "send rc %d errno %d held %d, %llu ms; take rc %d value %d (want 2); "
+             "server waiting again %d, %lld ms before the send returned; "
+             "bystander lent %d (want %d), reset to %d, then at %d (want %d)",
+             w.send_rc, w.send_err, held,
+             (unsigned long long) ((w.send_end_ns - w.send_start_ns) / 1000000ULL),
+             w.take_rc, w.take_value, waiting_ns != 0,
+             ((long long) w.send_end_ns - (long long) waiting_ns) / 1000000LL,
+             lent, LEND_PRIO, reset, stale, LEND_BASE);
+    printf("  INFO  notification lend window: %s\n", detail);
+    /* The hold was taken, and the server was seen waiting again and the
+     * bystander reset before it could end: nothing releases it early, and it
+     * ends LEND_WINDOW_MS after the call entered the kernel, which is after
+     * send_start_ns. A reset after the hold reads the queue past any late lend
+     * and would pass whatever the lend did. A take of the first value means
+     * the REPLACE came after it, as a new entry: that try missed too.
+     */
+    if (!held || (w.take_rc == 0 && w.take_value == 1) || !waiting_ns || !reset_ns || !w.send_start_ns ||
+        !w.send_end_ns ||
+        w.send_end_ns - w.send_start_ns < LEND_WINDOW_MS * 1000000ULL / 2 ||
+        waiting_ns + LEND_WINDOW_MARGIN_MS * 1000000ULL >
+            w.send_start_ns + LEND_WINDOW_MS * 1000000ULL ||
+        reset_ns + LEND_WINDOW_MARGIN_MS * 1000000ULL >
+            w.send_start_ns + LEND_WINDOW_MS * 1000000ULL) {
+        ret = 0;
+        goto out;
+    }
+    check(w.send_rc == EOK && w.take_rc == 0 && w.take_value == 2 &&
+              lent == LEND_PRIO && reset == LEND_BASE && stale == LEND_BASE,
+          "a REPLACE send lends nothing after its notification is taken",
+          detail);
+    ret = 1;
+out:
+    if (have_sender)
+        (void) pthread_join(sender, NULL);
+    (void) inject_run("site-release", "notification-lend", NULL);
+    (void) inject_run("stall-notification-lend", "2147483647", "1"); /* disarm */
+    if (have_server) {
+        atomic_store(&w.go, 1);
+        (void) msg_send_notification(w.coid, 5, LEND_CODE + 1, 0);
+        (void) pthread_join(w.server, NULL);
+    }
+    if (have_bystander) {
+        atomic_store(&w.done, 1);
+        (void) pthread_join(w.bystander, NULL);
+    }
+    if (w.coid != -1)
+        (void) __connect_detach((uint64_t) w.coid);
+    if (w.chid != -1)
+        (void) channel_destroy(w.chid);
+    if (fd >= 0)
+        (void) close(fd);
+    return ret;
+}
+
+int notification_lend_window(void)
+{
+    struct sched_param before;
+    char pidarg[16];
+    int policy, r = 0;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3 ||
+        inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    policy = __sched_get(0, 0, &before);
+    (void) lend_set_fifo(LEND_OBSERVER_PRIO);
+    if (test_pin_mask(LEND_OBSERVER_MASK) != 0) {
+        test_fail("notification lend window fixture", "the observer could not be pinned");
+        r = -1;
+    }
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    for (int i = 0; i < LEND_WINDOW_TRIES && r == 0; i++)
+        r = lend_window_try(pidarg);
+    if (r == 0)
+        test_fail("notification lend window fixture",
+                  "no try took the notification inside the hold");
+    (void) test_pin_mask(~0U);
+    if (policy != -1)
+        (void) __sched_set(0, 0, policy, &before);
+    return 0;
+}
+
 void test_notifications(void)
 {
     struct sched_param before;
@@ -988,6 +1587,9 @@ void test_notifications(void)
     test_notification_if_unique();
     test_connection_send_revoke();
     test_notification_with_queued_sender();
+    test_notification_priority_zero();
+    test_notification_foreign_cap();
+    test_notification_global_channel();
     if (disconnect_under_alloc_failure() == TC_EXIT_SKIP)
         test_skip("disconnect_under_alloc_failure", "fault injection unavailable");
 }

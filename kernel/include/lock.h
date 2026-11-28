@@ -90,6 +90,13 @@ enum lock_class {
     /* Numerically lower = acquired first in any nesting; declarations here
      * freeze the rank order so new locks can't silently invert it.
      */
+    LOCK_CLASS_STOP,            /* thread_stop_slock: orders a thread's own
+                                 * stop against a continue. Held across the
+                                 * stopping thread's switch away
+                                 * (unready_release) and around the
+                                 * continue's ready(), so it sits below
+                                 * every lock ready() can take.
+                                 */
     LOCK_CLASS_TURNSTILE,       /* sync_t chain locks (turnstile-style;
                                  * held across the dispatcher swap by
                                  * unready_release/block_release, so it

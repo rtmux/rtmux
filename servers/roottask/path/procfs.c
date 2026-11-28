@@ -38,6 +38,15 @@ static bool procfs_track_pid_ocb(unsigned flags)
     return !(flags & PROCFS_FLAG_MASK) || (flags & PROCFS_FLAG_WAIT);
 }
 
+/* Whether opening this descriptor attached the kernel debugger: a write open of
+ * another process. Only such a descriptor may detach it.
+ */
+static bool procfs_ocb_attaches(const struct procfs_ocb *ocb)
+{
+    return (ocb->ioflag & _IO_FLAG_WR) && !(ocb->flags & PROCFS_FLAG_SELF) &&
+           ocb->pid != ROOTTASK_PID;
+}
+
 static int procfs_check_access(mode_t mode,
                                uid_t uid,
                                gid_t gid,
@@ -917,7 +926,7 @@ static int procfs_close_ocb(ioserv_context_t *ctp, void *reserved, void *vocb)
                 (void) pp;
             }
 
-            if ((ocb->ioflag & _IO_FLAG_WR) && debug_detach(ocb->pid) == 1)
+            if (procfs_ocb_attaches(ocb) && debug_detach(ocb->pid) == 1)
                 killed = proc_exit_begin_locked(ocb->pid, SIGKILL, 1);
             root_proc_unlock(ocb->pid);
             if (killed)
@@ -2394,15 +2403,21 @@ static int procfs_open(ioserv_context_t *ctp,
             }
         }
 
-        if (!(flags & PROCFS_FLAG_SELF) && pid != ROOTTASK_PID &&
-            debug_attach(pid, _DEBUG_FLAG_RLC) == -1) {
-            _sfree(ocb, sizeof *ocb);
-            return proc_error(errno, lock_pid);
+        /* The walk above refuses a second procfs debugger. debug_attach returns
+         * -errno: EBUSY if a debugger got attached another way.
+         */
+        if (procfs_ocb_attaches(ocb)) {
+            int rc = debug_attach(pid, _DEBUG_FLAG_RLC);
+
+            if (rc < 0) {
+                _sfree(ocb, sizeof *ocb);
+                return proc_error(-rc, lock_pid);
+            }
         }
     }
 
     if (ioserv_open_bind(ctp, ocb, 0) == -1) {
-        if (ocb->ioflag & _IO_FLAG_WR) {
+        if (procfs_ocb_attaches(ocb)) {
             CRASHCHECK(!prp);
             (void) debug_detach(pid);
         }

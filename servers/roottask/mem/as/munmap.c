@@ -262,22 +262,21 @@ int ms_unmap(pid_t pid,
             memref_del(mm);
 
             if (obp->hdr.type != OBJECT_MEM_ANON) {
-                if (((mm->mmap_flags & MAP_TYPE) == MAP_PRIVATE) &&
+                /* For MAP_PRIVATE, non-anonymous objects, we pre-allocated all
+                 * potential anon memory for copy-on-write in as_mmap(), unless
+                 * the mapping was read-only (EXTRA_FLAG_COW_LAZY). Free that
+                 * now. Without an anonymous object there is none, and the
+                 * object's own pages and lock are still dealt with below.
+                 */
+                path_object_t *anmem_obp = tmp ? tmp->anon : NULL;
+
+                if (anmem_obp && ((mm->mmap_flags & MAP_TYPE) == MAP_PRIVATE) &&
                     !(mm->extra_flags & EXTRA_FLAG_COW_LAZY) &&
                     !(data.unmap_flags & UNMAP_PRIVATIZE)) {
-                    path_object_t *anmem_obp;
                     off64_t anmem_off;
                     size_t anmem_size;
                     int anmem_lock;
 
-                    /* For MAP_PRIVATE, non-anonymous objects, we pre-allocated
-                     * all potential anon memory for copy-on-write in as_mmap(),
-                     * unless the mapping was read-only (EXTRA_FLAG_COW_LAZY).
-                     * Free that now.
-                     */
-                    anmem_obp = tmp ? tmp->anon : NULL;
-                    if (!anmem_obp)
-                        continue;
                     anmem_size = (mm->end - mm->start) + 1;
                     anmem_lock = memobj_cond_lock(anmem_obp);
                     anmem_off = anmem_offset(anmem_obp, mm->start, anmem_size);

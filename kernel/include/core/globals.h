@@ -391,6 +391,11 @@ EXT kspinlock_t intr_attach_slock;
  */
 EXT kspinlock_t roottask_stack_slock;
 
+/* Orders a thread taking its own pending stop against a continue of it
+ * (thread_stop_self, thread_stop_clear). Rank STOP.
+ */
+EXT kspinlock_t thread_stop_slock;
+
 /* Interrupt path globals pending_preempt_prio[] now lives at
  * pcpu_array[hart].pc_pending_preempt_prio — the per-CPU preemption-priority
  * sentinel.

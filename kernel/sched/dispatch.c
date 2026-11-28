@@ -2454,7 +2454,11 @@ static void rdecl block_release(int newstate, kspinlock_t *to_release)
      */
     kspinlock_unlock(to_release);
 
-    switch (thp->state) {
+    /* The state this call set, not thp->state: with to_release dropped a peer
+     * may already have readied thp, and it may be in a new wait on another hart
+     * whose blocked_on is not ours to clear.
+     */
+    switch (newstate) {
     case STATE_STOPPED:
     case STATE_WAITPAGE:
     case STATE_STACK:
@@ -3809,24 +3813,75 @@ int rdecl cont_one_thread(process_t *prp, int tid, unsigned flags)
     if ((tid < prp->threads.nentries) &&
         (thp = VECP2(thp2, &prp->threads, tid))) {
         if ((thp == thp2) || (thp->flags & RTMUX_FLG_THR_WAAA)) {
-            if ((prp->flags &
-                 (RTMUX_FLG_PROC_STOPPED | RTMUX_FLG_PROC_DEBUG_STOPPED |
-                  RTMUX_FLG_PROC_COREDUMP)) == 0) {
-                atomic_clr(&thp->flags, flags);
-                if ((thp->flags & (RTMUX_FLG_THR_FROZEN |
-                                   RTMUX_FLG_THR_THREADS_HOLD)) == 0) {
-                    atomic_clr(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED);
-                    if (thp->state == STATE_STOPPED) {
-                        ready(thp);
-                    }
-                }
-            }
+            thread_cont(prp, thp, flags);
             return 1;
         }
     }
     return 0;
 }
 
+/* A running thread takes its own pending stop (specialret).
+ *
+ * A thread with a pending stop stops itself on its way back to user mode, and a
+ * continue (SIGCONT, a debugger run or detach) takes the pending stop off and
+ * readies the thread if it reads as stopped. Both look at the other's store, so
+ * without an order a continue that came after the stopping thread read the stop
+ * and before it published STATE_STOPPED found neither the bit nor the state,
+ * and the thread stopped for good. thread_stop_slock orders them: the stopping
+ * thread looks at the bit again under it, publishes the state and keeps the
+ * lock until it is off this hart (unready_release), so a continue either takes
+ * the bit off first and the thread carries on, or finds it stopped and
+ * displaced, safe to ready.
+ *
+ * The bit stays set while the thread is stopped: the continue takes it off. So
+ * a thread reads as stopped (the bit or the state) from the stop request on,
+ * and a debugger run checked against that never finds it in between. A wakeup
+ * by any other path finds the bit and parks the thread again (ready_default). A
+ * thread a kill reached since specialret picked the stop does not stop, as
+ * ready_default does not park one: the loop takes its KILLSELF next, where a
+ * stop would hold the kill until a continue. Parameters:
+ *   thp : the calling (active) thread
+ */
+void rdecl thread_stop_self(thread_t *thp)
+{
+    kspinlock_lock(&thread_stop_slock);
+    if ((thp->flags & (RTMUX_FLG_THR_TO_BE_STOPPED | RTMUX_FLG_THR_KILLSELF)) !=
+        RTMUX_FLG_THR_TO_BE_STOPPED) {
+        kspinlock_unlock(&thread_stop_slock);
+        return;
+    }
+    unready_release(thp, STATE_STOPPED, &thread_stop_slock);
+}
+
+/* Continue thp of prp, unless prp is stopped: clear flags (the hold or freeze
+ * being released) and, if no freeze or hold is left, take its pending stop off
+ * (thread_stop_clear). Parameters:
+ *   prp   : thp's process
+ *   thp   : the thread to continue
+ *   flags : thread flags the continue releases
+ */
+void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags)
+{
+    if (prp->flags & (RTMUX_FLG_PROC_STOPPED | RTMUX_FLG_PROC_DEBUG_STOPPED |
+                      RTMUX_FLG_PROC_COREDUMP))
+        return;
+    atomic_clr(&thp->flags, flags);
+    if (!(thp->flags & (RTMUX_FLG_THR_FROZEN | RTMUX_FLG_THR_THREADS_HOLD)))
+        thread_stop_clear(thp);
+}
+
+/* Take thp's pending stop off and ready it if it is stopped: the continue side
+ * of thread_stop_self. Parameters:
+ *   thp : a thread of a process the caller continues
+ */
+void rdecl thread_stop_clear(thread_t *thp)
+{
+    kspinlock_lock(&thread_stop_slock);
+    atomic_clr(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED);
+    if (thp->state == STATE_STOPPED)
+        ready(thp);
+    kspinlock_unlock(&thread_stop_slock);
+}
 
 void rdecl cont_threads(process_t *prp, unsigned flags)
 {

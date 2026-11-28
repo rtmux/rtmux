@@ -137,6 +137,24 @@ config DEBUG_DISPATCH_OWNER
       Adds two atomic operations to every thread switch. Development
       builds only.
 
+config DEBUG_POISON_FREE
+    bool "Poison freed page tables and thread objects"
+    default n
+    help
+      Fill each page-table page that cpu_pgdir_free releases, and each
+      thread object the thread reap frees, with the byte 0x6b, and hold
+      the last 256 pages and 128 threads freed back from reuse, still
+      mapped, so a late use of one is reported instead of reaching its
+      next owner. The hold counts objects, not time: each one freed past
+      that releases the oldest held. docs/building.md ("Freed-memory
+      poisoning") gives what it catches and its limits: an object
+      released from the hold is reused as usual and not checked.
+
+      Holds up to 2 MiB of the fixed kernel heap in page tables (a page
+      table from the heap costs two 4 KiB heap pages with its alignment
+      slack; one from the physical allocator holds one 4 KiB frame and
+      no heap) and 128 threads. Development builds only.
+
 config LOCK_DEBUG
     bool "Kernel lock debug (lock-rank checker)"
     default n

@@ -29,12 +29,14 @@
  *                                     →  thp->lock
  *                                     →  chp->lock
  *
- *   Debugger object lifetime (prp->debugger) takes no lock. Attach publishes
- *   the object with a compare-and-swap; detach takes it with an exchange and
- *   frees it after an RCU-sched grace period, so a reader inside the kernel
- *   (a debug call, a target thread's fault) never sees it freed; process
- *   destroy frees one still attached once the process has no threads and no
- *   pins. A debugger therefore never outlives its target.
+ *   Debugger object lifetime (prp->debugger): readers take no lock. Attach
+ *   publishes the object with a compare-and-swap and detach takes it with an
+ *   exchange, both under prp->vec_slock with the debug_detaching count, so no
+ *   attach lands while a detach call runs. Detach
+ *   frees the object after an RCU-sched grace period, so a reader inside the
+ *   kernel (a debug call, a target thread's fault) never sees it freed;
+ *   process destroy frees one still attached once the process has no threads
+ *   and no pins. A debugger therefore never outlives its target.
  */
 
 #include <core/globals.h>
@@ -263,7 +265,11 @@ void kext_debug_process(void *args)
             status = EINVAL;
             break;
         }
-        if (stopped) {
+
+        /* Only for an attached debugger, so no freeze lands after a detach's
+         * thaw walk (see kext_debug_detach).
+         */
+        if (dep && stopped) {
             /* Preempt-disable marker — needs thp->lock for the thp->flags RMW;
              * FROZEN bit is read by the dispatcher.
              */
@@ -428,9 +434,18 @@ void kext_debug_attach(void *args)
     dep->flags = flags;
     {
         debug_t *none = NULL;
+        bool installed = false;
 
-        if (!__atomic_compare_exchange_n(&prp->debugger, &none, dep, 0,
-                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        /* Not while a detach is resolving the last debugger's stop: it would
+         * clear this one's stop or thaw what it froze.
+         */
+        kspinlock_lock(&prp->vec_slock);
+        if (!prp->debug_detaching)
+            installed =
+                __atomic_compare_exchange_n(&prp->debugger, &none, dep, 0,
+                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        kspinlock_unlock(&prp->vec_slock);
+        if (!installed) {
             object_free(NULL, &debug_souls, dep);
             process_unpin(prp);
             kcall_err(act, EBUSY);
@@ -450,32 +465,83 @@ struct kcall_args_debug_detach {
 /* Detach a debugger from a process (kernel extension body).
  *
  * Clears prp->debugger and, if the process was debug-stopped and is not
- * terminating, resolves the stop: its threads continue under run-on-last-close,
- * and under kill-on-last-close the call reports 1 so the caller kills it. Frees
- * the debug_t last. Parameters:
+ * terminating, resolves the stop: under kill-on-last-close without
+ * run-on-last-close the call reports 1 so the caller kills it, and otherwise
+ * its threads continue. Threads the debugger froze are thawed unless the
+ * process is killed or terminating, stopped or not. Frees the debug_t last.
+ * Parameters:
  *   args : pointer to a struct kcall_args_debug_detach (pid)
  */
-/* Look up and pin the process pid names, or NULL. */
-static process_t *debug_pin_pid(pid_t pid)
+/* Look up and pin the process pid names, or NULL. A detach that raised
+ * debug_detaching and fails to pin again (a live target with a saturated pin
+ * count) drops that count here, while process_rcu still keeps prp valid, so the
+ * target does not refuse attaches for ever.
+ */
+static process_t *debug_pin_pid(pid_t pid, bool detaching)
 {
     process_t *prp = lookup_pid_rcu(pid);
 
-    if (prp && process_pin(prp) != EOK)
+    if (prp && process_pin(prp) != EOK) {
+        if (detaching) {
+            kspinlock_lock(&prp->vec_slock);
+            prp->debug_detaching--;
+            kspinlock_unlock(&prp->vec_slock);
+        }
         prp = NULL;
+    }
     rcu_read_unlock(&process_rcu);
     return prp;
+}
+
+/* Thaw every thread of prp that a debugger froze, and continue each one the
+ * process lets run (thread_cont): a debugger run leaves a frozen thread
+ * stopped, and the continue that ends a job-control stop releases only threads
+ * that are not frozen. The process may be running, so each thread is looked up
+ * under vec_slock and pinned, and continued after the lock is dropped
+ * (thread_stop_slock ranks below it). Parameters:
+ *   prp : the process being detached, pinned by the caller
+ */
+static void debug_detach_thaw(process_t *prp)
+{
+    for (unsigned tid = 0;; ++tid) {
+        thread_t *thp;
+        bool pinned = false;
+
+        kspinlock_lock(&prp->vec_slock);
+        if (tid >= (unsigned) prp->threads.nentries) {
+            kspinlock_unlock(&prp->vec_slock);
+            return;
+        }
+        thp = vector_lookup2(&prp->threads, tid);
+
+        /* Thaw only a thread this can continue: one left frozen would stay
+         * stopped for the next debugger to find, not stranded unmarked.
+         */
+        if (thp && (thp->flags & RTMUX_FLG_THR_FROZEN) &&
+            tthread_pin(thp) == EOK) {
+            atomic_clr(&thp->flags, RTMUX_FLG_THR_FROZEN);
+            pinned = true;
+        }
+        kspinlock_unlock(&prp->vec_slock);
+        if (!pinned)
+            continue;
+        thread_cont(prp, thp, 0);
+        tthread_unpin(thp);
+    }
 }
 
 void kext_debug_detach(void *args)
 {
     struct kcall_args_debug_detach *kap = args;
+    pid_t pid = kap->pid; /* read once: both lookups must name one process */
     process_t *prp;
     debug_t *dep;
     thread_t *act = get_active_thread(get_cpunum());
     unsigned flags = _DEBUG_FLAG_RLC;
     int kill = 0;
+    bool stopped;
 
-    if (!(prp = debug_pin_pid(kap->pid))) {
+    if (!(prp = debug_pin_pid(pid, false))) {
         kcall_err(act, ESRCH);
         return;
     }
@@ -491,36 +557,73 @@ void kext_debug_detach(void *args)
      * grace period waited for under a pin would wait on that hart, and that
      * hart on the pin. Debugger objects are charged to no process, so the
      * object can be freed whether or not the target is still there; the target
-     * is looked up again, by its full pid, to resolve the stop.
+     * is looked up again, by its full pid, to resolve the stop. A freeze needs
+     * dep, so one that loaded it ends within the grace period and none lands
+     * after the thaw walk below.
+     *
+     * No attach installs a new debugger before this call returns: procfs opens
+     * and closes a pid's debugger under its root_proc_lock, but a holder of the
+     * debug capability attaches directly, so debug_detaching refuses an attach
+     * from the exchange to the end. A detach whose target is gone by the time
+     * it looks again leaves the count raised on a process that is being
+     * destroyed. A detach that finds no debugger while another is under way
+     * leaves the stop to that one, which knows the close flags it was taken
+     * with: resolved here with the defaults, a kill-on-last-close stop would
+     * resume and the other detach would see no stop to kill.
      */
+    kspinlock_lock(&prp->vec_slock);
     dep = __atomic_exchange_n(&prp->debugger, NULL, __ATOMIC_ACQ_REL);
+    if (!dep && prp->debug_detaching) {
+        kspinlock_unlock(&prp->vec_slock);
+        goto out;
+    }
+    prp->debug_detaching++;
+    kspinlock_unlock(&prp->vec_slock);
     if (dep) {
         flags = dep->flags;
         process_unpin(prp);
         (void) rcu_sched_synchronize();
         debug_free(dep);
-        if (!(prp = debug_pin_pid(kap->pid))) {
+        if (!(prp = debug_pin_pid(pid, true))) {
             SETKSTATUS(act, 0);
             return;
         }
     }
-    if (prp->flags & RTMUX_FLG_PROC_DEBUG_STOPPED) {
+    stopped = (prp->flags & RTMUX_FLG_PROC_DEBUG_STOPPED) != 0;
+    if (stopped)
         PROC_FLG_CLR(prp, RTMUX_FLG_PROC_DEBUG_STOPPED);
 
-        /* A terminating process is left alone: its exit readies every stopped
-         * thread to reap itself (exit_ready_stopped), and the last one out
-         * sends the one teardown notification (thread_destroy). The extra
-         * notification once sent from here dates from when exit held that one
-         * back; it went through sigevent_proc, which cannot reach roottask (see
-         * sigevent_notification_roottask), so it never arrived.
-         */
-        if (!(prp->flags & RTMUX_FLG_PROC_TERMING)) {
-            if (flags & _DEBUG_FLAG_RLC)
+    /* A terminating process is left alone: its exit readies every stopped
+     * thread to reap itself (exit_ready_stopped), and the last one out sends
+     * the one teardown notification (thread_destroy). The extra notification
+     * once sent from here dates from when exit held that one back; it went
+     * through sigevent_proc, which cannot reach roottask (see
+     * sigevent_notification_roottask), so it never arrived.
+     *
+     * Otherwise a stopped target runs again unless the debugger asked for
+     * kill-on-last-close alone. One that asked for neither flag also leaves it
+     * running: no debugger owns the stop once this one is gone, and a later one
+     * could not resume it, as the debug-stopped flag that a debugger run needs
+     * is cleared above. A thread the debugger froze is thawed for the same
+     * reason, also when the process is no longer debug-stopped (a debugger run
+     * leaves a frozen thread stopped) or is job-control stopped (cont_threads
+     * then leaves every flag alone, and the SIGCONT that ends the job-control
+     * stop releases only threads that are not frozen).
+     */
+    if (!(prp->flags & RTMUX_FLG_PROC_TERMING)) {
+        if (stopped &&
+            (flags & (_DEBUG_FLAG_RLC | _DEBUG_FLAG_KLC)) == _DEBUG_FLAG_KLC)
+            kill = 1;
+        else {
+            if (stopped)
                 cont_threads(prp, 0);
-            else if (flags & _DEBUG_FLAG_KLC)
-                kill = 1;
+            debug_detach_thaw(prp);
         }
     }
+    kspinlock_lock(&prp->vec_slock);
+    prp->debug_detaching--;
+    kspinlock_unlock(&prp->vec_slock);
+out:
     process_unpin(prp);
 
     /* Kill-on-last-close is roottask's to carry out, as for any SIGKILL: its
