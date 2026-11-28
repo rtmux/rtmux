@@ -696,7 +696,6 @@ void strap_handler_c(CPU_REGISTERS *regs)
             /* Supervisor external interrupt (PLIC) */
             extern int plic_claim(void);
             extern void plic_complete(int irq);
-            extern void plic_record_claim(int irq);
             int irq = plic_claim();
             if (irq > 0) {
                 /* Convert PLIC IRQ to internal interrupt level using the same
@@ -709,6 +708,23 @@ void strap_handler_c(CPU_REGISTERS *regs)
                 } else {
                     intr_level_t *ilp = &interrupt_level[level];
                     interrupt_t *itp = ilp->queue;
+
+                    /* Record the claim and mask the level (priority=0), in one
+                     * intr_slock section, before anything is woken or
+                     * delivered: a receiver woken below can run on another hart
+                     * at once and unmask, and that unmask must find the mask to
+                     * drop and the claim to complete. Masked after the
+                     * delivery, an unmask that won the race was a no-op and the
+                     * late mask then held the level, and the source's next
+                     * fire, until the unmask after it.
+                     *
+                     * The complete is deferred to the __interrupt_unmask path
+                     * so the PLIC gateway transitions InService->Idle (not
+                     * Pending), which would otherwise produce one spurious IRQ
+                     * per real one.
+                     */
+                    interrupt_mask_claim((unsigned) level, NULL, irq);
+
                     while (itp) {
                         itp->fire_count++;
                         _TRACE_IRQ_CLAIM(ilp, itp);
@@ -781,6 +797,8 @@ void strap_handler_c(CPU_REGISTERS *regs)
                             sigevent_deliver_inline(&itp->event, itp->thread,
                                                     itp->nresv);
                         }
+                        if (itp->thread)
+                            inject_irq_dispatch_stall(itp->thread->process);
 
                         /* INTR_KIND_HANDLER is an in-kernel callout, not
                          * reachable from a PLIC IRQ in RTMux. Only
@@ -794,19 +812,6 @@ void strap_handler_c(CPU_REGISTERS *regs)
                          */
                         itp = itp->next;
                     }
-
-                    /* Auto-mask at PLIC level (priority=0) until the owner
-                     * raises the level back via __interrupt_unmask.
-                     */
-                    interrupt_mask((unsigned) level, NULL);
-
-                    /* Defer plic_complete to the __interrupt_unmask path so the
-                     * PLIC gateway transitions InService→Idle (not Pending),
-                     * which would otherwise produce one spurious IRQ per real
-                     * one. Always-deferred now that the kernel-handler
-                     * short-circuit is gone.
-                     */
-                    plic_record_claim(irq);
                 } /* else (level >= 0) */
             }
         }

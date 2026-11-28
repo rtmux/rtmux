@@ -830,7 +830,8 @@ check-rt-instr: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 RT_EXTRA_MODES = ipc-priority-donation ipc-roundtrip logger-restart monotonic-time \
                  mutex-uncontended mutex-wake rr-fairness sporadic-budget tickless-idle \
                  preempt-latency ipc-contention rcu-lookup-measure revoke-stress
-IRQ_MODES = irq-notify irq-notify-suppress fdt-cpu-status fdt-reserved-memory
+IRQ_MODES = irq-notify irq-notify-suppress irq-notify-hold fdt-cpu-status \
+            fdt-reserved-memory
 HART_WATCHDOG_MODES = debug-inject hart-watchdog hart-watchdog-console \
                       hart-watchdog-idle roottask-wait-watch
 # Bring-up: a crash during startup, and for secondary harts a failed or late

@@ -334,12 +334,15 @@ int rdecl sigevent_exe(const struct sigevent *evp,
 
         if (deliver) {
             /* A -1 notification priority means use the priority of the
-             * *process* of the receiver
+             * *process* of the receiver. Only the 8-bit priority is taken: the
+             * send options (IF_UNIQUE, REPLACE) apply to direct sends only, and
+             * no other bit of sigev_priority may reach notification_deliver as
+             * an internal control bit.
              */
             prio = (evp->sigev_priority == -1)
                        ? chp->process->process_priority
                        : (unsigned) evp->sigev_priority &
-                             _NOTIFICATION_PRIO_PUBLIC_MASK;
+                             RTMUX_NOTIFICATION_PRIORITY_MASK;
             _TRACE_COMM_EMIT_SNOTIFICATION_EXE(
                 cop, cop->scoid | RTMUX_SIDE_CHANNEL, prio);
             if ((status = notification_deliver(

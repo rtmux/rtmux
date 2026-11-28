@@ -42,35 +42,54 @@ static bool notification_matches(const notification_t *pup,
 /* Add (or compress/replace) a notification on a priority-ordered queue.
  *
  * For _NOTIFICATION_PRIO_REPLACE, overwrites a matching notification's value;
- * otherwise coalesces into an identical adjacent notification by bumping its
- * count, or allocates and enqueues a new notification. Parameters:
+ * for _NOTIFICATION_PRIO_UNIQUE, leaves the queue as it is when the priority
+ * already holds an identical notification; otherwise coalesces into an
+ * identical adjacent notification by bumping its count, or allocates and
+ * enqueues a new notification. Parameters:
  *   prp      : process billed for a newly allocated notification soul
  *   queue    : the priority-ordered notification queue
  *   priority : notification priority, OR'd with _NOTIFICATION_PRIO_* control
- * bits code : notification code value : notification value id : notification id
- * (source connection) Return value: the added/updated notification, or NULL on
- * allocation failure.
+ *              bits
+ *   code     : notification code
+ *   value    : notification value
+ *   id       : notification id (the source scoid)
+ *   dropped  : set to whether a UNIQUE send was dropped
+ * Return value: the added/updated notification (the queued duplicate for a
+ * dropped send), or NULL on allocation failure.
  */
 notification_t *rdecl notification_add(process_t *prp,
                                        pril_head_t *queue,
                                        unsigned priority,
                                        int code,
                                        uintptr_t value,
-                                       intptr_t id)
+                                       intptr_t id,
+                                       bool *dropped)
 {
     notification_t *pup;
     bool terminal_signal = (priority & _NOTIFICATION_PRIO_SIGNAL) != 0;
 
-    if ((unsigned) priority & _NOTIFICATION_PRIO_REPLACE) {
-        pup = pril_find_insertion(
-            queue, (unsigned) priority | _NOTIFICATION_PRIO_HEAD);
-        /* Scan the queue and replace if priority and code match. */
+    *dropped = false;
+
+    if (priority & (_NOTIFICATION_PRIO_REPLACE | _NOTIFICATION_PRIO_UNIQUE)) {
+        pup = pril_find_insertion(queue, priority | _NOTIFICATION_PRIO_HEAD);
+
+        /* Scan this priority's notifications: REPLACE overwrites the first with
+         * the same code and source; UNIQUE drops the send if one also has the
+         * same value. UNIQUE comes from user sends only, so it ignores the
+         * request generation a kernel unblock notification carries.
+         */
         while ((pup) && (pup->priority == (uint8_t) priority)) {
             if (notification_matches(pup, terminal_signal, code, id)) {
-                pup->value = value;
-                pup->gen = notification_request(code);
-                overrun = 1;
-                return pup;
+                if (priority & _NOTIFICATION_PRIO_REPLACE) {
+                    pup->value = value;
+                    pup->gen = notification_request(code);
+                    overrun = 1;
+                    return pup;
+                }
+                if (pup->value == value) {
+                    *dropped = true;
+                    return pup;
+                }
             }
             pup = pril_next(pup);
         }
@@ -379,20 +398,23 @@ int rdecl notification_deliver(channel_t *chp,
     /* The critical-delivery state is lost here. notification_add does not take
      * the lock itself (parallel to pril_add).
      */
+    bool dropped = false;
     notification_t *added =
         (notification_flags & NOTIFICATION_DELIVER_RESERVED_FLAG)
             ? notification_add_reserved(chp->process, &chp->send_queue,
                                         priority, code, value, id)
             : notification_add(chp->process, &chp->send_queue, priority, code,
-                               value, id);
+                               value, id, &dropped);
     if (added) {
         kspinlock_unlock(&chp->lock);
 
         /* To prevent priority inversion, lend the pending notification to the
          * threads serving the channel until they next receive or reply;
-         * critical-event state is not inherited.
+         * critical-event state is not inherited. A dropped send lends nothing:
+         * its duplicate lent when it was queued, and may have been received
+         * since the unlock.
          */
-        if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
+        if (!dropped && (chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
             channel_lend_pending(chp, prio, true);
 
         rcu_read_unlock(&tthread_rcu);

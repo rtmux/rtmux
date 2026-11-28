@@ -264,13 +264,21 @@ static void ptp_enomem_midway(void)
 }
 
 
+/* The first of bytes [from, to) of p that does not read as c, through
+ * volatile loads, or to if they all do.
+ */
+static size_t range_not_byte(const void *p, size_t from, size_t to, int c)
+{
+    for (size_t i = from; i < to; i++)
+        if (((const volatile unsigned char *) p)[i] != (unsigned char) c)
+            return i;
+    return to;
+}
+
 /* Whether bytes [from, to) of p read as zero, through volatile loads. */
 static bool range_is_zero(const void *p, size_t from, size_t to)
 {
-    for (size_t i = from; i < to; i++)
-        if (((const volatile unsigned char *) p)[i] != 0)
-            return false;
-    return true;
+    return range_not_byte(p, from, to, 0) == to;
 }
 /* An uncached RAM mapping must not expose a page whose zero failed. */
 static void ptp_zero_failure(void)
@@ -727,6 +735,135 @@ static int ptp_offset_race(int fd)
     return 1;
 }
 
+/* Start the range server with a file of size bytes (0: its default), and map
+ * its first page into *keep, which holds the server's connection to the end
+ * (as in ptp_offset_reinit), with the object page discarded so that the next
+ * mapping initializes it. Returns the file, or -1 with nothing left to undo
+ * but sticky_range_stop.
+ */
+static int elf_file_start(size_t size, void **keep)
+{
+    int fd = sticky_range_start();
+
+    *keep = MAP_FAILED;
+    if (size)
+        sticky_range_size(size);
+    if (fd >= 0)
+        *keep = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, fd, 0);
+    if (*keep != MAP_FAILED && msync(*keep, PTP_PAGE, MS_INVALIDATE) == 0)
+        return fd;
+    if (*keep != MAP_FAILED)
+        (void) munmap(*keep, PTP_PAGE);
+    *keep = MAP_FAILED;
+    if (fd >= 0)
+        (void) close(fd);
+    return -1;
+}
+
+static void elf_file_stop(int fd, void *keep)
+{
+    if (keep != MAP_FAILED)
+        (void) munmap(keep, PTP_PAGE);
+    if (fd >= 0)
+        (void) close(fd);
+    sticky_range_stop();
+}
+
+/* A private MAP_ELF mapping whose file size ends inside a page zeroes that
+ * page's tail in its own copy only. When it is the mapping that initializes the
+ * file's object page, that page is shared with every other mapping of the file,
+ * which must still read the file's bytes there.
+ */
+static void ptp_elf_shared_tail(void)
+{
+    enum { FILE_BYTES = 31 };
+    void *keep, *at = MAP_FAILED;
+    int fd = elf_file_start(0, &keep);
+    unsigned char *priv = MAP_FAILED, *shared = MAP_FAILED;
+
+    if (fd >= 0)
+        at = mmap(NULL, PTP_PAGE, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (at == MAP_FAILED) {
+        test_fail("ELF tail fixture", "no file server, map or invalidate");
+        goto out;
+    }
+    /* keep's page is discarded, and keep is not read again: the private
+     * mapping initializes the object page. */
+    priv = mmap(at, FILE_BYTES, PROT_READ, MAP_PRIVATE | MAP_FIXED | MAP_ELF,
+                fd, 0);
+    if (priv == MAP_FAILED) {
+        test_fail("ELF tail fixture", strerror(errno));
+        goto out;
+    }
+    check(range_not_byte(priv, 0, FILE_BYTES, 'A') == FILE_BYTES &&
+              range_is_zero(priv, FILE_BYTES, PTP_PAGE),
+          "private ELF page holds file bytes then BSS", "wrong bytes or BSS");
+    shared = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, fd, 0);
+    if (shared == MAP_FAILED) {
+        test_fail("ELF tail fixture", "second shared mapping failed");
+        goto out;
+    }
+    size_t bad = range_not_byte(shared, 0, PTP_PAGE, 'A');
+    char why[96];
+    snprintf(why, sizeof why, "shared page byte %zu lost the file data", bad);
+    check(bad == PTP_PAGE, "private ELF BSS leaves the shared page intact",
+          why);
+out:
+    if (shared != MAP_FAILED)
+        (void) munmap(shared, PTP_PAGE);
+    if (at != MAP_FAILED)
+        (void) munmap(at, PTP_PAGE);
+    elf_file_stop(fd, keep);
+}
+
+/* A private MAP_ELF mapping that runs past the end of its file maps the pages
+ * past it as anonymous memory first. Failing the file page's zeroing after
+ * that must take the anonymous tail away too. Here the file is 100 bytes and
+ * the mapping covers two pages: the tail's page is zeroed first, then the file
+ * page past its 100 bytes, which fails.
+ */
+static void ptp_elf_tail_failure(void)
+{
+    void *keep, *at = MAP_FAILED, *m;
+    int fd = elf_file_start(100, &keep);
+    char arm[64];
+    int err;
+
+    if (fd >= 0)
+        at = mmap(NULL, 2 * PTP_PAGE, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (at == MAP_FAILED) {
+        test_fail("ELF tail failure fixture", "no file server or address");
+        goto out;
+    }
+    (void) munmap(at, 2 * PTP_PAGE);
+    snprintf(arm, sizeof arm, "fail-kpage-zero %s 1", ptp_pid);
+    if (zero_helper_cmd(arm) != 0) {
+        test_fail("ELF tail failure fixture", "injection refused");
+        goto out;
+    }
+    errno = 0;
+    m = mmap(at, PTP_PAGE + 31, PROT_READ, MAP_PRIVATE | MAP_FIXED | MAP_ELF,
+             fd, 0);
+    err = errno;
+    check(m == MAP_FAILED && err == EIO, "ELF mapping past EOF zero failure",
+          "mapping must fail with EIO");
+    check(zero_helper_cmd("kpage-zero-failed") == 0,
+          "ELF past EOF zero failure was injected", "failure was not consumed");
+    (void) zero_helper_cmd("fail-kpage-zero 0");
+    if (m != MAP_FAILED)
+        (void) munmap(m, 2 * PTP_PAGE);
+    ptp_check_unmapped((uintptr_t) at, 2,
+                       "failed ELF mapping leaves no anonymous tail");
+    m = mmap(at, PTP_PAGE + 31, PROT_READ, MAP_PRIVATE | MAP_FIXED | MAP_ELF,
+             fd, 0);
+    check(m == at, "ELF mapping past EOF retries", "retry must map");
+    if (m != MAP_FAILED)
+        (void) munmap(m, 2 * PTP_PAGE);
+out:
+    elf_file_stop(fd, keep);
+}
+
 static void ptp_offset_reinit(void)
 {
     int fd = sticky_range_start();
@@ -847,6 +984,8 @@ int pte_partial_map(void)
     ptp_file_zero_failure();
     ptp_offset_zero_failure();
     ptp_msync_alias_ranges();
+    ptp_elf_shared_tail();
+    ptp_elf_tail_failure();
     ptp_offset_reinit();
     zero_helper_stop();
 

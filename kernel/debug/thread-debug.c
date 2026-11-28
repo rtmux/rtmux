@@ -27,9 +27,7 @@ int rdecl debug_process(process_t *prp, debug_process_t *dpp)
     do {
         runtime = prp->running_time;
     } while (runtime != prp->running_time);
-    do {
-        systime = prp->system_time;
-    } while (systime != prp->system_time);
+    systime = process_system_time(prp, runtime);
     dpp->utime = runtime - systime;
     dpp->stime = systime;
     dpp->cutime = prp->kids_running_time - prp->kids_system_time;

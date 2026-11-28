@@ -513,10 +513,14 @@ void __attribute__((noreturn)) kernel_exit(void)
 
                 resched();
                 rt_heap_ctx_leave(cpu, heap_ctx);
-                /* Only loop if actives[] actually changed — otherwise the timer
-                 * tick just re-arms the same flag endlessly
+                /* Only loop if actives[] actually changed (otherwise the timer
+                 * tick just re-arms the same flag endlessly), or if resched
+                 * left this thread special-return work: an RLIMIT_CPU stop
+                 * marks it KILLSELF, and the kill is taken now, not after the
+                 * thread has run on in user mode to its next interrupt.
                  */
-                if (get_active_thread(cpu) != old_act)
+                if (get_active_thread(cpu) != old_act ||
+                    (thp->flags & RTMUX_FLG_THR_SPECRET_MASK))
                     continue;
             }
             /* Other async flags (not timeslice): always recheck */

@@ -232,6 +232,8 @@ int kdecl ksys_interrupt_mask(thread_t *act,
     status = interrupt_mask((unsigned) level,
                             vector_lookup(&interrupt_vector, kap->id));
     kspinlock_unlock(&intr_attach_slock);
+    /* Only now release a held dispatch: the count above was read inside it. */
+    inject_irq_mask_seen(act->process);
     if (status == -1)
         kcall_err(act, EINVAL);
     SETKSTATUS(act, status);

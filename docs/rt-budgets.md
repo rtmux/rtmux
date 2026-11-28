@@ -174,7 +174,17 @@ is wake latency, the RTC at wake minus the programmed alarm, over the `ok` attem
 only; a normal run must report zero `early` and zero `timeout`. `irq-notify
 --suppress-one` (`--mode irq-notify-suppress`) gates the IRQ of one attempt, chosen by
 the seed, and must report exactly one `timeout` 1.0-1.1 s after arm, which proves a
-lost IRQ is counted rather than hung on.
+lost IRQ is counted rather than hung on. Each attempt line also carries `armed`, the
+RTC alarm status read at wake (0 once the alarm has fired), and `mask`, the level's
+mask count once the attempt's alarm is cleared again (`irq-notify`; read by masking
+once more and unmasking). A wake that reads `mask=0` ran before the dispatch masked
+the level; the run fails on any such wake, since that interleaving left the next
+attempt's IRQ masked (a `timeout` with `armed=0 mask=1`) and its fire latched until
+the attempt after (an `early`). `--mode irq-notify-hold` (debug-inject kernel, four
+harts) forces it: the channel receiver runs off the hart that takes the IRQ, and every
+tenth channel attempt holds that hart in the dispatch after delivery until the
+receiver's mask kcall, having read the count, releases the hold; the run also
+requires that every hold ended on that release.
 
 Measured under QEMU 8.2.2 virt TCG on a shared host (load average 20-27 on 64 cores),
 seeds below, 50 `ok` samples per path and no `early` or `timeout`. Wake latency
@@ -1398,6 +1408,60 @@ max-ns: 12907800
 p99-ns: 320000
 budget-ns: 115000000
 ```
+
+### RLIMIT_CPU stop
+
+RLIMIT_CPU is checked by the tick (`clock_handler`): it bills the running
+thread and flags it when its process's charge is past `max_cpu_time`. The
+flagged thread enters `resched_default` on its way out of the interrupt, which
+disarms the limit, records the process's user time, and kills the process the
+way an unhandled fault does (`deliver_fault`). `kernel_exit` then takes the
+KILLSELF special return before the thread resumes, so the thread that saw the
+limit never runs in user mode again. A busy hart ticks every resolution, so a
+process's user time stops at most one tick past its limit, plus whatever the
+hart did not run of that last tick (below).
+
+What the kill costs after the decision is kernel work, and it is read as
+system time (`process_system_time`, which the reap folds into the parent):
+the fault report on the console, waking the process's blocked threads on
+other harts, the teardown. It is not small. At 4 harts under QEMU with the
+host loaded (CPU pressure about 50%), a spinner's stop was measured at each
+stage with timebase stamps: the tick saw the charge a median 1.4 ms past a 1 s
+limit, then `deliver_fault` took 0.2 to 29 ms, nearly all of it in the
+`ready()` of the child's libc thread blocked in a receive, which crosses to
+another hart (a reschedule IPI is an MMIO write that waits for QEMU's big lock,
+see "Late wakes under TCG" above); the report itself took 0.8 to 1.6 ms (on
+hardware, 95 bytes at 115200 baud take 8 ms). The thread then ran on in user
+mode to its next interrupt, one more tick. Billed as user time, that made 33 of
+40 stops land 12 to 50 ms past the limit against a 10 ms tolerance. Taking the
+kill at once and billing it as system time, 40 of 40 stops on the same host,
+less loaded (CPU pressure 3 to 13%), landed 0.02 to 1.4 ms past the limit in
+user time, with 0.2 to 35 ms of system time.
+
+What this does not bound. The charge is timer time while the thread is
+current, so a stretch in which the hart did not run at all is charged too:
+under TCG on the host's wall clock that is the vCPU's host thread descheduled,
+and a tick taken that late bills the gap. A gap that covers the crossing moves
+the stop out by its length; the guest cannot see it before it ends, and a
+CPU-time deadline armed at the limit would fire late by the same gap. In the
+40 stops measured at CPU pressure about 50%, the tick that saw the crossing
+came up to 22 ms after the previous one, and 4 of the 40 crossings were seen
+more than 10 ms past the limit, so on a host that loaded the case can still
+fail, and its report then shows user time past the bound with the kill's cost
+in system time. A tick that finds the hart inside a kernel call returns before
+the check, so time in kernel calls can delay the decision as well, and in a
+multi-threaded process the other threads' user time until they take the kill
+is billed as system time.
+
+`syscall-testing` checks the bound unconditionally (`rlimit_cpu: user time
+stops within max(1%, 2 x resolution) past the limit`), that the stop is not
+early (user plus system time, which the limit is compared with), that the
+child ends by SIGXCPU, and that the kill is billed as system time.
+`--mode debug-inject` holds the kill's `force_ready` of the blocked thread for
+50 ms (`--rlimit-kill-stall`) and requires the user time to stay in the bound
+and the hold to show up as system time. Five runs of that case passed with the
+change and failed without it, the user time then landing 52 to 55 ms past the
+limit with no system time.
 
 ### Contended PRIO_INHERIT mutex wake
 

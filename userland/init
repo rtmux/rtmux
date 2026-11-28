@@ -244,6 +244,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A write that fails after growing its object must not give back a growth
     # another write has used meanwhile.
     stage suite --write-undo
+    # A request that reaches the mapped-file cleaner after its pass walked
+    # the list must get a pass of its own, not wait for the stale timer.
+    stage suite --sticky-cleaner-window
     # A loader context whose mapping fails part of the way must give its
     # physical memory back, every time.
     stage suite --anon-map-failure
@@ -298,6 +301,10 @@ if test "$rtmux_run" = "debug-inject"; then
     # A forced exit whose threads take a while to destroy must not keep other
     # requests about the process waiting.
     stage suite --slow-reap-kill
+    # An RLIMIT_CPU kill whose wake of the victim's blocked thread is held
+    # must bill the hold as system time, not push the user time past the
+    # limit.
+    stage suite --rlimit-kill-stall
     # A spawn whose loader faults must fail with EFAULT, not ENOMEM.
     stage suite --loader-fault
     # Sixteen large posix_spawn requests held inside roottask's handler at
@@ -612,6 +619,23 @@ if test "$rtmux_run" = "irq-notify-suppress"; then
         echo "RTMux irq-notify-suppress: PASS"
     else
         echo "RTMux irq-notify-suppress: FAIL"
+    fi
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
+# Same fixture with the dispatch of some channel IRQs held open after delivery
+# (debug-inject kernel): the woken receiver must still find the level masked.
+if test "$rtmux_run" = "irq-notify-hold"; then
+    /sbin/logger
+    /sbin/virtio-mmio
+    /sbin/virtio-mmio --register-boot
+    echo "RTMux irq-notify-hold: BEGIN"
+    if /bin/irq-notify --hold-dispatch; then
+        echo "RTMux irq-notify-hold: PASS"
+    else
+        echo "RTMux irq-notify-hold: FAIL"
     fi
     shutdown -h
     sleep 1

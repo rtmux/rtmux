@@ -174,7 +174,7 @@ static const struct toolbox_applet applets[] = {
      "kpage-zero-failed | "
      "stall-imto-bounce PID TID MS | stall-block-recheck PID TID MS | "
      "stall-timeout-start PID TID MS | "
-     "stall-thread-create PID MS | "
+     "stall-thread-create PID MS | stall-irq-dispatch PID MS | "
      "xfer-trace PID | xfer-stats N | "
      "stall-claim-held PID MS | stall-force-claimed PID MS | "
      "stall-cap-peek PID TID | stall-send-pick PID TID | grant-ipc-cap PID | "
@@ -3844,11 +3844,13 @@ static int applet_inject(int argc, char **argv)
             [STALL_BLOCK_RECHECK] = "block-recheck",
             [STALL_INJECT_SNAPSHOT] = "inject-snapshot",
             [STALL_TIMEOUT_START] = "timeout-start",
+            [STALL_IRQ_DISPATCH] = "irq-dispatch",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
             [INJECT_SITE_IMTO_RELEASED] = "imto-released",
             [INJECT_SITE_RECHECK_RELEASED] = "recheck-released",
+            [INJECT_SITE_IRQ_DISPATCH_RELEASED] = "irq-dispatch-released",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -4110,6 +4112,9 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "stall-thread-create")) {
         rc = inject_call(INJECT_OP_STALL_THREAD_CREATE,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-irq-dispatch")) {
+        rc = inject_call(INJECT_OP_STALL_IRQ_DISPATCH,
+                         strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
     } else if (argc == 5 && (!strcmp(argv[1], "stall-imto-bounce") ||
                              !strcmp(argv[1], "stall-block-recheck") ||
                              !strcmp(argv[1], "stall-timeout-start"))) {
@@ -4216,7 +4221,7 @@ static int applet_inject(int argc, char **argv)
             "expect-invalid-reply-claim PID MS | "
             "fail-kpage-zero PID [SKIP] | kpage-zero-failed | "
             "stall-imto-bounce PID TID MS | stall-block-recheck PID TID MS | "
-            "stall-timeout-start PID TID MS | "
+            "stall-timeout-start PID TID MS | stall-irq-dispatch PID MS | "
             "prio-settle-thread MIN | prio-settle-idle MIN | "
             "prio-settle-departure MAX | "
             "prio-settle-reset | grant-ipc-cap PID | grant-pa-cap PID\n");

@@ -1419,7 +1419,7 @@ static void test_cputime_yield_steal_stress(void)
 /* Q63(b): RLIMIT_CPU must stop a process with nothing else to reschedule. The
  * child lowers its soft and hard limit to 1 s of CPU and spins; the parent is
  * asleep, so no other thread is ready on the child's hart and the tick's
- * reschedule branch never fires for it. The child's billed CPU
+ * reschedule branch never fires for it. The child's user time
  * (RUSAGE_CHILDREN, which includes its startup) must land within max(1%, 2 x
  * resolution) of the limit, and the parent kills the child at a deadline if the
  * limit is not enforced.
@@ -1519,62 +1519,164 @@ int rlimit_inherit_child(void)
     return WIFEXITED(status) ? 8 : 0;
 }
 
-/* CPU time of every child this process has reaped, user plus system. */
-static uint64_t children_cpu_ns(void)
+/* User and system CPU time of every child this process has reaped; false when
+ * it cannot be read.
+ */
+static bool children_cpu_ns(uint64_t *user, uint64_t *sys)
 {
     struct rusage ru;
 
     if (getrusage(RUSAGE_CHILDREN, &ru) != 0)
-        return 0;
-    return ((uint64_t) ru.ru_utime.tv_sec + (uint64_t) ru.ru_stime.tv_sec) *
-               1000000000ULL +
-           ((uint64_t) ru.ru_utime.tv_usec + (uint64_t) ru.ru_stime.tv_usec) * 1000ULL;
+        return false;
+    *user = (uint64_t) ru.ru_utime.tv_sec * 1000000000ULL +
+            (uint64_t) ru.ru_utime.tv_usec * 1000ULL;
+    *sys = (uint64_t) ru.ru_stime.tv_sec * 1000000000ULL +
+           (uint64_t) ru.ru_stime.tv_usec * 1000ULL;
+    return true;
+}
+
+/* How one spinning child ended: whether it was reaped, its status, and the
+ * user and system time it was billed (RUSAGE_CHILDREN deltas).
+ */
+struct rlimit_stop {
+    pid_t pid;
+    bool reaped, measured;
+    int status;
+    uint64_t user, sys, wall;
+};
+
+/* Spawn the spinning child, wait for its limit to stop it (killing it at a
+ * deadline otherwise) and fill *st; false if it could not be spawned. When
+ * stall_ms is set, first arm the force_ready stall for the child once it is
+ * spinning, so that waking its blocked thread in the kill takes that long.
+ */
+static bool rlimit_cpu_run(const char *stall_ms, struct rlimit_stop *st)
+{
+    char *argv[] = {"syscall_testing", "--rlimit-cpu-child", NULL};
+    struct timespec nap = {.tv_sec = 0, .tv_nsec = 10000000};
+    uint64_t limit = RLIMIT_TEST_SECS * 1000000000ULL;
+    uint64_t user0 = 0, sys0 = 0, user1 = 0, sys1 = 0, w0, deadline;
+    bool armed = stall_ms == NULL;
+    pid_t r = 0;
+    int rc;
+
+    memset(st, 0, sizeof *st);
+    /* RUSAGE_CHILDREN accumulates every child this process ever reaped (an
+     * earlier lap's spinner included), so measure this child as a delta.
+     */
+    st->measured = children_cpu_ns(&user0, &sys0);
+    rc = posix_spawn(&st->pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+    if (rc != EOK) {
+        test_fail("rlimit_cpu spawn", strerror(rc));
+        return false;
+    }
+    w0 = clock_ns(CLOCK_MONOTONIC);
+    deadline = w0 + 20 * limit;
+    while ((r = waitpid(st->pid, &st->status, WNOHANG)) == 0 &&
+           clock_ns(CLOCK_MONOTONIC) < deadline) {
+        /* The stall is meant for the kill, not for a force_ready in the
+         * child's startup, so arm it once the child has had time to start
+         * spinning, well before its limit (another process's CPU clock cannot
+         * be read here).
+         */
+        if (!armed && clock_ns(CLOCK_MONOTONIC) - w0 >= limit / 4) {
+            char pid[16];
+
+            snprintf(pid, sizeof pid, "%d", (int) st->pid);
+            armed = true;
+            if (inject_run("stall-force-ready", pid, stall_ms) != 0)
+                test_fail("rlimit_cpu kill stall", "cannot arm force-ready");
+            /* inject is a child too: take the baseline after its reap. */
+            st->measured = children_cpu_ns(&user0, &sys0);
+            continue;
+        }
+        (void) nanosleep(&nap, NULL);
+    }
+    if (r == 0) {
+        kill(st->pid, SIGKILL);
+        (void) waitpid(st->pid, &st->status, 0);
+    }
+    if (!armed)
+        test_fail("rlimit_cpu kill stall", "child stopped before the arm");
+    st->wall = clock_ns(CLOCK_MONOTONIC) - w0;
+    st->reaped = r == st->pid;
+    st->measured = st->measured && children_cpu_ns(&user1, &sys1) &&
+                   user1 >= user0 && sys1 >= sys0;
+    if (st->measured) {
+        st->user = user1 - user0;
+        st->sys = sys1 - sys0;
+    }
+    return true;
+}
+
+/* The limit is checked by the tick against the whole charge, so the stop is
+ * never early, and the thread that sees it past the limit takes the kill
+ * without returning to user mode: its user time lands within max(1%, 2 x
+ * resolution) past the limit. The kill's own cost is system time
+ * (docs/rt-budgets.md, "RLIMIT_CPU stop").
+ */
+static void rlimit_cpu_check(const struct rlimit_stop *st,
+                             uint64_t min_sys,
+                             const char *what)
+{
+    struct timespec res;
+    uint64_t res_ns = 0, tol, limit = RLIMIT_TEST_SECS * 1000000000ULL;
+    bool stopped;
+    char detail[240], name[120];
+
+    if (clock_getres(CLOCK_MONOTONIC, &res) == 0)
+        res_ns = ts_ns(&res);
+    tol = limit / 100 > 2 * res_ns ? limit / 100 : 2 * res_ns;
+    snprintf(detail, sizeof detail,
+             "reaped=%d status=0x%x measured=%d user=%llu sys=%llu limit=%llu "
+             "tol=%llu wall=%llu res=%llu",
+             st->reaped, st->status, st->measured,
+             (unsigned long long) st->user, (unsigned long long) st->sys,
+             (unsigned long long) limit, (unsigned long long) tol,
+             (unsigned long long) st->wall, (unsigned long long) res_ns);
+    stopped = st->reaped && WIFSIGNALED(st->status) &&
+              WTERMSIG(st->status) == SIGXCPU;
+    snprintf(name, sizeof name, "rlimit_cpu%s: spinning child is stopped by "
+             "SIGXCPU", what);
+    check(stopped, name, detail);
+    snprintf(name, sizeof name, "rlimit_cpu%s: the stop is not early by more "
+             "than max(1%%, 2 x resolution)", what);
+    check(stopped && st->measured && st->user + st->sys + tol >= limit, name,
+          detail);
+    snprintf(name, sizeof name, "rlimit_cpu%s: user time stops within max(1%%, "
+             "2 x resolution) past the limit", what);
+    check(stopped && st->measured && st->user <= limit + tol, name, detail);
+    snprintf(name, sizeof name, "rlimit_cpu%s: the kill is billed as system "
+             "time", what);
+    check(stopped && st->measured && st->sys >= min_sys, name, detail);
 }
 
 static void test_rlimit_cpu_kill(void)
 {
-    char *argv[] = {"syscall_testing", "--rlimit-cpu-child", NULL};
-    struct timespec res, nap = {.tv_sec = 0, .tv_nsec = 10000000};
-    pid_t pid, r = 0;
-    int status = 0, rc;
-    uint64_t res_ns = 0, tol, limit = RLIMIT_TEST_SECS * 1000000000ULL;
-    uint64_t cpu = 0, cpu0 = 0, w0, deadline;
-    char detail[200];
+    struct rlimit_stop st;
 
-    /* RUSAGE_CHILDREN accumulates every child this process ever reaped (an
-     * earlier lap's spinner included), so measure this child as a delta.
-     */
-    cpu0 = children_cpu_ns();
-    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
-    if (rc != EOK) {
-        test_fail("rlimit_cpu spawn", strerror(rc));
+    if (rlimit_cpu_run(NULL, &st))
+        rlimit_cpu_check(&st, 1, "");
+}
+
+/* The kill's cost must not count against the limit however long it takes:
+ * hold the force_ready that wakes the child's blocked thread in the kill for
+ * 50 ms, and the child's user time must still land in the bound, with the
+ * stall in its system time. Needs a debug-inject kernel.
+ */
+void test_rlimit_cpu_kill_stall(void)
+{
+    struct rlimit_stop st;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0) {
+        test_skip("rlimit_cpu kill stall", "needs a debug-inject kernel");
         return;
     }
-    w0 = clock_ns(CLOCK_MONOTONIC);
-    deadline = w0 + 20 * limit;
-    while ((r = waitpid(pid, &status, WNOHANG)) == 0 &&
-           clock_ns(CLOCK_MONOTONIC) < deadline)
-        (void) nanosleep(&nap, NULL);
-    if (r == 0) {
-        kill(pid, SIGKILL);
-        (void) waitpid(pid, &status, 0);
-    }
-    if (clock_getres(CLOCK_MONOTONIC, &res) == 0)
-        res_ns = ts_ns(&res);
-    tol = limit / 100 > 2 * res_ns ? limit / 100 : 2 * res_ns;
-    cpu = children_cpu_ns() - cpu0;
-    snprintf(detail, sizeof detail,
-             "reaped=%d status=0x%x child cpu=%llu limit=%llu tol=%llu "
-             "wall=%llu res=%llu",
-             r == pid, status, (unsigned long long) cpu,
-             (unsigned long long) limit, (unsigned long long) tol,
-             (unsigned long long) (clock_ns(CLOCK_MONOTONIC) - w0),
-             (unsigned long long) res_ns);
-    check(r == pid && !(WIFEXITED(status) && WEXITSTATUS(status) != 0),
-          "rlimit_cpu: spinning child is stopped by its limit", detail);
-    check(r == pid && cpu + tol >= limit && cpu <= limit + tol,
-          "rlimit_cpu: stop lands within max(1%, 2 x resolution) of the limit",
-          detail);
+    if (!rlimit_cpu_run("50", &st))
+        return;
+    check(inject_run("site-status", "force-ready", NULL) == 0,
+          "rlimit_cpu kill stall: the kill took the force_ready stall", "");
+    rlimit_cpu_check(&st, 50000000ULL, " kill stall");
 }
 
 static void test_rlimit_inherit(void)

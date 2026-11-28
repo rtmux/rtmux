@@ -1549,6 +1549,11 @@ int main(int argc, char *argv[])
             test_skip("condvar_reacquire_alloc_failure", "fault injection unavailable");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--rlimit-kill-stall")) {
+        printf("[rlimit_kill_stall]\n");
+        test_rlimit_cpu_kill_stall();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--cputime")) {
         printf("[cputime]\n");
         test_cputime();
@@ -1750,6 +1755,12 @@ int main(int argc, char *argv[])
         printf("[write_undo]\n");
         if (test_write_undo() == TC_EXIT_SKIP)
             test_skip("write_undo", "no write window in this roottask");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--sticky-cleaner-window")) {
+        printf("[sticky_cleaner_window]\n");
+        if (test_sticky_cleaner_window() == TC_EXIT_SKIP)
+            test_skip("sticky_cleaner_window", "no cleaner window in this roottask");
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--sticky-reload")) {

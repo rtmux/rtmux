@@ -879,8 +879,9 @@ int as_mmap(pid_t pid,
         /* For MAP_ELF, the size_requested is the phdr->p_filesz field, so we
          * really can't read beyond that point even if the file object allows it
          * - the data may not be all zeros. Instead we remember how much of the
-         * last page is 'missing' and code in mm-reference.c will zero it when
-         * the page gets initialized.
+         * last page is 'missing': memory_reference privatizes that page, and
+         * the private copy (pq_copy_run in mm-reference.c) zeroes it. The
+         * object's page keeps the file's bytes for its other mappings.
          */
 
         /* RUSH3: This is assuming that only the MAP_PRIVATE mapping RUSH3: has
@@ -1057,7 +1058,7 @@ int as_mmap(pid_t pid,
 
 fail7:
     (void) ms_unmap(pid, adp, &ms, UNMAP_NORLIMIT);
-    return r;
+    goto fail0; /* and the anonymous tail made above */
 
 fail6: {
     struct mm_map *del;

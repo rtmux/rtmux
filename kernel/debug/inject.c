@@ -207,6 +207,7 @@ static struct {
     [STALL_BLOCK_RECHECK] = {.pid = -1},
     [STALL_INJECT_SNAPSHOT] = {.pid = -1},
     [STALL_TIMEOUT_START] = {.pid = -1},
+    [STALL_IRQ_DISPATCH] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -468,6 +469,36 @@ void inject_timeout_start_stall(const thread_t *thp)
     if (thp->tid + 1 ==
         atomic_load_explicit(&stall_timeout_start_tid, memory_order_acquire))
         inject_stall_once(STALL_TIMEOUT_START, thp->process, NULL);
+}
+
+/* Called from the PLIC dispatch in trap context after it delivered to an
+ * attachment of prp, before the dispatch is done.
+ */
+static atomic_int irq_dispatch_pid =
+    -1; /* the process STALL_IRQ_DISPATCH holds for */
+
+void inject_irq_dispatch_stall(const process_t *prp)
+{
+    inject_stall_once(STALL_IRQ_DISPATCH, prp, NULL);
+}
+
+/* Called by the __interrupt_mask kcall: the first mask by the armed process
+ * after the arm releases the hold, so a hold that ends on the release shows the
+ * mask ran before the dispatch was done. The release is latched whatever state
+ * the hold is in, including before the held hart has entered it (the delivery
+ * precedes it): the hold then ends at once, still on the release. A mask issued
+ * while the arm kcall itself runs is out of contract (the arm resets the
+ * release); the caller arms before it lets the IRQ fire.
+ */
+void inject_irq_mask_seen(const process_t *prp)
+{
+    int pid = prp ? prp->pid : -1;
+
+    if (pid >= 0 && atomic_compare_exchange_strong_explicit(
+                        &irq_dispatch_pid, &pid, -1, memory_order_acq_rel,
+                        memory_order_relaxed))
+        atomic_store_explicit(&stall_site[STALL_IRQ_DISPATCH].release, true,
+                              memory_order_release);
 }
 
 /* Called from ksys_thread_cancel between its read of a foreign target's wait
@@ -1252,6 +1283,18 @@ void kext_debug_inject(void *data)
     case INJECT_OP_STALL_THREAD_CREATE:
         ret = inject_stall_arm(STALL_THREAD_CREATE, arg0, arg1);
         break;
+    case INJECT_OP_STALL_IRQ_DISPATCH:
+        /* The release target first, so a dispatch the arm lets hold already has
+         * it.
+         */
+        if (!inject_stall_args_valid(arg0, arg1)) {
+            ret = EINVAL;
+            break;
+        }
+        atomic_store_explicit(&irq_dispatch_pid, (int) arg0,
+                              memory_order_release);
+        ret = inject_stall_arm(STALL_IRQ_DISPATCH, arg0, arg1);
+        break;
     case INJECT_OP_HOLD_EXIT_DESTROY:
         if (arg0 > INT32_MAX || arg1 == 0 || arg1 > INJECT_SPIN_MAX_MS) {
             ret = EINVAL;
@@ -1420,6 +1463,10 @@ void kext_debug_inject(void *data)
         else if (arg0 == INJECT_SITE_SNAPSHOT_RELEASED)
             ret = atomic_load_explicit(
                 &stall_site[STALL_INJECT_SNAPSHOT].released_seen,
+                memory_order_acquire);
+        else if (arg0 == INJECT_SITE_IRQ_DISPATCH_RELEASED)
+            ret = atomic_load_explicit(
+                &stall_site[STALL_IRQ_DISPATCH].released_seen,
                 memory_order_acquire);
         else if (arg0 == INJECT_SITE_IMTO_RELEASED)
             ret = atomic_load_explicit(

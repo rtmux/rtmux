@@ -893,17 +893,21 @@ void xfer_handler_check_exit(void);
 
 /* Notification / signal priority flags */
 
-#define _NOTIFICATION_PRIO_DPP_SHIFT 8
-#define _NOTIFICATION_PRIO_DPP_MASK 0x00000f00U
-#define _NOTIFICATION_PRIO_DPP_VALID 0x00001000U
-#define _NOTIFICATION_PRIO_CRITICAL 0x00002000U
+/* Internal control bits OR'd onto the 8-bit priority on its way to
+ * notification_deliver. None may share a bit with the public send options
+ * (RTMUX_NOTIFICATION_PRIORITY_ALL): every path builds these from a masked
+ * priority and never passes a caller's word through.
+ */
 #define _NOTIFICATION_PRIO_BOOST 0x00004000U
+#define _NOTIFICATION_PRIO_UNIQUE 0x08000000U
 #define _NOTIFICATION_PRIO_REPLACE 0x10000000U
 #define _NOTIFICATION_PRIO_SIGNAL 0x20000000U
 #define _NOTIFICATION_PRIO_VTID 0x40000000U
 #define _NOTIFICATION_PRIO_HEAD 0x80000000U
-
-#define _NOTIFICATION_PRIO_PUBLIC_MASK 0xffffU
+#define _NOTIFICATION_PRIO_CONTROL_ALL                        \
+    (_NOTIFICATION_PRIO_BOOST | _NOTIFICATION_PRIO_UNIQUE |   \
+     _NOTIFICATION_PRIO_REPLACE | _NOTIFICATION_PRIO_SIGNAL | \
+     _NOTIFICATION_PRIO_VTID | _NOTIFICATION_PRIO_HEAD)
 
 /* Round-robin scheduling */
 

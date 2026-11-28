@@ -45,6 +45,7 @@ void test_timers(void);
 void test_stdio_exit(void);
 int stdio_exit_child(const char *what);
 void test_cputime(void);
+void test_rlimit_cpu_kill_stall(void);
 /* Wait (up to 3 s) until thread tid is in state (a STATE_* of sys/states.h). */
 bool wait_thread_state(pthread_t tid, int state);
 void test_nanosleep_1ns_storm(void);
@@ -172,6 +173,7 @@ void test_shm_past_end(void);
 int shm_past_end_child(const char *what);
 void test_sticky_reload(void);
 int test_write_undo(void);
+int test_sticky_cleaner_window(void);
 int sticky_reload_child(const char *what);
 int anon_map_failure(void);
 int cow_privatize_failure(void);

@@ -141,7 +141,7 @@ void kext_proc_query(void *data)
     out->boundary_addr = prp->boundary_addr;
     out->max_cpu_time = prp->max_cpu_time;
     out->running_time = prp->running_time;
-    out->system_time = prp->system_time;
+    out->system_time = process_system_time(prp, out->running_time);
     out->kids_running_time = prp->kids_running_time;
     out->kids_system_time = prp->kids_system_time;
     out->has_memory = !!prp->memory;
@@ -679,10 +679,11 @@ void kext_proc_wait_finalize(void *data)
     switch (match) {
     case WEXITED:
         if (prp->flags & RTMUX_FLG_PROC_WAITINFO) {
-            parent->kids_running_time +=
-                prp->running_time + prp->kids_running_time;
+            uint64_t run = prp->running_time;
+
+            parent->kids_running_time += run + prp->kids_running_time;
             parent->kids_system_time +=
-                prp->system_time + prp->kids_system_time;
+                process_system_time(prp, run) + prp->kids_system_time;
             PROC_FLG_CLR(prp, RTMUX_FLG_PROC_WAITINFO);
             PROC_FLG_SET(prp, RTMUX_FLG_PROC_WAITDONE);
         }
@@ -935,6 +936,27 @@ void kext_proc_flags_op(void *data)
     kspinlock_unlock(&prp->vec_slock);
     rcu_read_unlock(&process_rcu);
     SETKSTATUS(act, EOK);
+}
+
+/* process_system_time — prp's system time, given its running_time as run.
+ *
+ * Once RLIMIT_CPU has fired, the user time resched_default recorded then is
+ * final: whatever the process is billed after it is the kernel's work for the
+ * kill, read as system time (docs/rt-budgets.md, "RLIMIT_CPU stop").
+ */
+uint64_t process_system_time(const process_t *prp, uint64_t run)
+{
+    uint64_t sys = prp->system_time;
+    uint64_t utime = __atomic_load_n(&prp->cpu_limit_utime, __ATOMIC_RELAXED);
+
+    /* system_time is read after run, so a bill landing in between could put it
+     * past run; user time (run less this) must not wrap.
+     */
+    if (sys > run)
+        sys = run;
+    if (utime-- != 0 && run > utime && run - utime > sys)
+        sys = run - utime;
+    return sys;
 }
 
 /* kext_proc_set_rlimit — record a settable rlimit (RLIMIT_CPU, RLIMIT_DATA or

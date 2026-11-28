@@ -85,6 +85,215 @@ static void *notification_wait_sender(void *arg)
     return NULL;
 }
 
+/* A receive that must find the channel empty of notifications. */
+static void expect_no_notification(int chid, const char *name)
+{
+    struct _notification notification;
+    char detail[96];
+    int rc, err;
+
+    /* Every send before this has queued or been received: nothing is still
+     * on its way, so the receive need not wait.
+     */
+    test_receive_within(1);
+    errno = 0;
+    rc = msg_receive_notification(chid, &notification, sizeof notification,
+                                  NULL);
+    err = errno;
+    snprintf(detail, sizeof detail, "rc=%d errno=%d code=%d value=%d", rc,
+             err, rc == 0 ? notification.code : 0,
+             rc == 0 ? notification.value.sival_int : 0);
+    check(rc == -1 && err == ETIMEDOUT, name, detail);
+}
+
+/* recv_notification with a receive timeout, so a lost notification fails the
+ * check instead of hanging the suite.
+ */
+static int recv_notification_within(int chid, int code, int value,
+                                    const char *name)
+{
+    test_receive_within(2000000000ULL);
+    return recv_notification(chid, code, value, name);
+}
+
+struct unique_receiver {
+    int chid;
+    atomic_int received;
+    int rc[2];
+    int value[2];
+};
+
+static void *unique_receiver_main(void *arg)
+{
+    struct unique_receiver *r = arg;
+
+    for (int i = 0; i < 2; ++i) {
+        struct _notification notification;
+
+        memset(&notification, 0, sizeof notification);
+        test_receive_within(2000000000ULL);
+        r->rc[i] = msg_receive_notification(r->chid, &notification,
+                                            sizeof notification, NULL);
+        r->value[i] = notification.code == 61 ? notification.value.sival_int
+                                              : -1;
+        atomic_store(&r->received, i + 1);
+    }
+    return NULL;
+}
+
+/* IF_UNIQUE drops a direct send only while an identical notification (same
+ * priority, code, value and connection) waits unreceived on the channel.
+ */
+static void test_notification_if_unique(void)
+{
+    const int u = RTMUX_NOTIFICATION_IF_UNIQUE;
+    const int r = RTMUX_NOTIFICATION_REPLACE;
+    int chid, coid, create_error;
+    bool ok;
+
+    chid = channel_create(0);
+    if (chid == -1) {
+        test_fail("if_unique channel_create", strerror(errno));
+        return;
+    }
+    coid = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0);
+    if (coid == -1) {
+        test_fail("if_unique connect_attach", strerror(errno));
+        (void) channel_destroy(chid);
+        return;
+    }
+
+    /* Queued receiver: a duplicate is dropped, distinct values, codes and
+     * priorities are not, and a plain send still coalesces as before.
+     */
+    ok = msg_send_notification(coid, 5 | u, 50, 500) == EOK;
+    ok &= msg_send_notification(coid, 5 | u, 50, 500) == EOK;
+    ok &= msg_send_notification(coid, 5 | u, 50, 501) == EOK;
+    ok &= msg_send_notification(coid, 5 | u, 50, 500) == EOK;
+    ok &= msg_send_notification(coid, 5 | u, 51, 500) == EOK;
+    ok &= msg_send_notification(coid, 4 | u, 50, 500) == EOK;
+    check(ok, "if_unique queued sends succeed",
+          "a dropped or queued IF_UNIQUE send failed");
+    (void) recv_notification_within(chid, 50, 500, "if_unique keeps the first");
+    (void) recv_notification_within(chid, 50, 501,
+                                    "if_unique queues a distinct value");
+    (void) recv_notification_within(chid, 51, 500,
+                                    "if_unique queues a distinct code");
+    (void) recv_notification_within(chid, 50, 500,
+                                    "if_unique queues a distinct priority");
+    expect_no_notification(chid, "if_unique dropped the queued duplicates");
+
+    /* Repeated sends: once the first is received, the same send queues again,
+     * and a burst still leaves one.
+     */
+    ok = true;
+    for (int i = 0; i < 8; ++i)
+        ok &= msg_send_notification(coid, 5 | u, 52, 520) == EOK;
+    check(ok, "if_unique repeated sends succeed", "a repeated send failed");
+    (void) recv_notification_within(chid, 52, 520, "if_unique burst leaves one");
+    expect_no_notification(chid, "if_unique burst queued only one");
+    check(msg_send_notification(coid, 5 | u, 52, 520) == EOK,
+          "if_unique send after receive succeeds", "send failed");
+    (void) recv_notification_within(chid, 52, 520,
+                                    "if_unique queues again after receive");
+    expect_no_notification(chid, "if_unique second round queued only one");
+
+    /* Waiting receiver: each send reaches it; nothing is held unreceived, so
+     * neither send is dropped.
+     */
+    {
+        struct unique_receiver rcv = {.chid = chid, .rc = {-1, -1},
+                                      .value = {-1, -1}};
+        pthread_t thread;
+        char detail[96];
+
+        create_error = pthread_create(&thread, NULL, unique_receiver_main, &rcv);
+        if (create_error != 0) {
+            test_fail("if_unique receiver thread", strerror(create_error));
+        } else {
+            bool waited = wait_thread_state(thread, STATE_RECEIVE);
+
+            ok = msg_send_notification(coid, 5 | u, 61, 610) == EOK;
+            waited &= test_wait_flag(&rcv.received, 1, 2000) &&
+                      wait_thread_state(thread, STATE_RECEIVE);
+            ok &= msg_send_notification(coid, 5 | u, 61, 610) == EOK;
+            (void) pthread_join(thread, NULL);
+            snprintf(detail, sizeof detail,
+                     "waited=%d send=%d rc=%d/%d value=%d/%d", waited, ok,
+                     rcv.rc[0], rcv.rc[1], rcv.value[0], rcv.value[1]);
+            check(waited && ok && rcv.rc[0] == 0 && rcv.rc[1] == 0 &&
+                      rcv.value[0] == 610 && rcv.value[1] == 610,
+                  "if_unique waiting receiver gets each send", detail);
+            expect_no_notification(chid, "if_unique waiting receiver left none");
+        }
+    }
+
+    /* REPLACE wins: a different value overwrites the queued one instead of
+     * queuing beside it, and an equal value leaves the one entry.
+     */
+    ok = msg_send_notification(coid, 7 | r | u, 70, 700) == EOK;
+    ok &= msg_send_notification(coid, 7 | r | u, 70, 701) == EOK;
+    ok &= msg_send_notification(coid, 7 | r | u, 70, 701) == EOK;
+    check(ok, "if_unique with replace sends succeed", "a send failed");
+    (void) recv_notification_within(chid, 70, 701,
+                                    "if_unique with replace takes the new value");
+    expect_no_notification(chid, "if_unique with replace leaves one entry");
+
+    /* Sigevent delivery ignores the options: two identical events with
+     * IF_UNIQUE both arrive, and a high priority bit (an internal boost on the
+     * kernel side) does not put a priority 5 event ahead of a priority 12 send.
+     */
+    {
+        struct notification_wait_sender sender = {.coid = coid, .result = -1};
+        struct sigevent ev;
+        pthread_t thread;
+        int message = 0, rcvid;
+
+        create_error =
+            pthread_create(&thread, NULL, notification_wait_sender, &sender);
+        if (create_error != 0) {
+            test_fail("if_unique event sender thread", strerror(create_error));
+        } else {
+            while (!atomic_load(&sender.started))
+                sched_yield();
+            test_receive_within(2000000000ULL);
+            rcvid = msg_receive(chid, &message, sizeof message, NULL);
+            check(rcvid > 0 && message == 42, "if_unique event request",
+                  "expected the sender's message");
+            if (rcvid > 0) {
+                SIGEV_NOTIFICATION_INIT(&ev, coid, 5 | u, 80, 800);
+                ok = msg_deliver_event(rcvid, &ev) == EOK;
+                ok &= msg_deliver_event(rcvid, &ev) == EOK;
+                SIGEV_NOTIFICATION_INIT(&ev, coid, 5 | 0x4000, 81, 810);
+                ok &= msg_deliver_event(rcvid, &ev) == EOK;
+                ok &= msg_send_notification(coid, 12, 82, 820) == EOK;
+                check(ok, "if_unique event deliveries succeed",
+                      "msg_deliver_event or send failed");
+                (void) msg_reply(rcvid, EOK, NULL, 0);
+            } else {
+                (void) channel_destroy(chid);
+                chid = -1;
+            }
+            (void) pthread_join(thread, NULL);
+            if (chid != -1) {
+                (void) recv_notification_within(
+                    chid, 82, 820, "sigevent high bits do not boost an event");
+                (void) recv_notification_within(chid, 80, 800,
+                                                "sigevent if_unique first");
+                (void) recv_notification_within(
+                    chid, 80, 800, "sigevent ignores if_unique");
+                (void) recv_notification_within(chid, 81, 810,
+                                                "sigevent high-bit event arrives");
+                expect_no_notification(chid, "sigevent path left no extra");
+            }
+        }
+    }
+
+    (void) __connect_detach((uint64_t) coid);
+    if (chid != -1)
+        (void) channel_destroy(chid);
+}
+
 /* An ordinary queued sender must not make a notification-only receive spin; the
  * receive must time out and leave that sender for a normal receive.
  */
@@ -776,6 +985,7 @@ void test_notifications(void)
     (void) __connect_detach((uint64_t) coid);
     (void) channel_destroy(chid);
 
+    test_notification_if_unique();
     test_connection_send_revoke();
     test_notification_with_queued_sender();
     if (disconnect_under_alloc_failure() == TC_EXIT_SKIP)

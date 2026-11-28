@@ -232,9 +232,9 @@ void rdecl interrupt_release(process_t *prp, interrupt_t *itp);
 struct interrupt_query_entry;
 void *rdecl interrupt_query_snapshot(unsigned index,
                                      unsigned *found,
-                                     struct interrupt_query_entry *snap,
-                                     int *has_event);
+                                     struct interrupt_query_entry *snap);
 int rdecl interrupt_mask(unsigned level, interrupt_t *itp);
+int rdecl interrupt_mask_claim(unsigned level, interrupt_t *itp, int irq);
 int rdecl interrupt_unmask(unsigned level, interrupt_t *itp);
 int rdecl interrupt_unmask_count(unsigned level, interrupt_t *itp, unsigned n);
 int rdecl get_interrupt_level(thread_t *act, unsigned vector);
@@ -473,6 +473,8 @@ void inject_imto_bounce_stall(thread_t *thp);
 bool inject_block_recheck_stall(thread_t *thp);
 void inject_block_recheck_done(void);
 void inject_timeout_start_stall(const thread_t *thp);
+void inject_irq_dispatch_stall(const process_t *prp);
+void inject_irq_mask_seen(const process_t *prp);
 void inject_cancel_stall(thread_t *thp);
 void inject_sync_waker_stall(thread_t *thp);
 void inject_reply_claim_stall(const connect_t *received);
@@ -611,6 +613,14 @@ static inline void inject_block_recheck_done(void) {}
 static inline void inject_timeout_start_stall(const thread_t *thp)
 {
     (void) thp;
+}
+static inline void inject_irq_dispatch_stall(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_irq_mask_seen(const process_t *prp)
+{
+    (void) prp;
 }
 static inline void inject_cancel_stall(thread_t *thp)
 {

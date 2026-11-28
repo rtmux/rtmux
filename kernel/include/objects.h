@@ -305,6 +305,10 @@ typedef struct process_entry {
     uint64_t kids_running_time;
     uint64_t kids_system_time;
     uint64_t max_cpu_time; /* in nano-seconds */
+    /* User time (running_time less system_time) when RLIMIT_CPU fired, plus one
+     * so that 0 means it has not; what is billed after is the kill.
+     */
+    uint64_t cpu_limit_utime;
     uint32_t seq;
 
     /* Lifetime pins for process_t pointers promoted from process_rcu lookups.
@@ -1209,14 +1213,16 @@ typedef struct interrupt_soul {
 
 /* struct interrupt_query_entry — copy-out target for query_object
  * (_QUERY_INTERRUPT). Public so roottask /proc readers can inspect fields. The
- * embedded "struct interrupt_entry info" carries the kernel-private body;
- * roottask accesses its scalar fields freely (handler is a function pointer
- * that's only useful on the kernel side, but roottask shovels it through to
- * userspace /proc readers).
+ * kernel and roottask share this one layout: "info" holds the scalar fields of
+ * the attachment, copied one by one (handler is a function pointer that's only
+ * useful on the kernel side, but roottask shovels it through to userspace /proc
+ * readers). The kernel-private struct interrupt_entry is larger, so embedding
+ * it on the kernel side would put pid, tid, vector and event past where
+ * roottask reads them.
  */
 struct interrupt_entry_pub {
-    void *next;   /* interrupt_t * — opaque */
-    void *thread; /* thread_t *    — opaque */
+    void *next;   /* not filled in; reads as NULL */
+    void *thread; /* not filled in; reads as NULL */
     const struct sigevent *(*handler)(void *area, int id);
     void *area;
     unsigned flags;
@@ -1228,11 +1234,7 @@ struct interrupt_entry_pub {
 };
 
 struct interrupt_query_entry {
-#ifdef KERNEL_INTERNAL
-    struct interrupt_entry info;
-#else
     struct interrupt_entry_pub info;
-#endif
     pid_t pid;
     int tid;
     unsigned vector;

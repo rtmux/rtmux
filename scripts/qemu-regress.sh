@@ -653,6 +653,12 @@ Options:
                     irq-notify-suppress (irq-notify --suppress-one: one seeded
                     attempt has its IRQ gated off and must time out 1.0-1.1 s
                     after arm),
+                    irq-notify-hold (CONFIG_DEBUG_INJECT=y, 4 harts;
+                    irq-notify --hold-dispatch: some channel IRQ dispatches
+                    are held open after delivery until the receiver, on
+                    another hart, has read the level, which releases them;
+                    every wake must find the level masked and every
+                    attempt end ok),
                     fdt-cpu-status (disables cpu@1 in the QEMU DTB, once with
                     status before mmu-type and once after, and requires the
                     kernel to withhold that hart yet pass irq-notify),
@@ -1868,6 +1874,19 @@ case "$MODE" in
         NEEDS_DEBUG_INJECT=1
         CPUS=8
         export CPUS
+        ;;
+    irq-notify-hold)
+        BEGIN_MARKER="RTMux irq-notify-hold: BEGIN"
+        PASS_MARKER="RTMux irq-notify-hold: PASS"
+        FAIL_MARKER="RTMux irq-notify-hold: FAIL"
+        MODE_ARG="rtmux.run=irq-notify-hold"
+        NEEDS_DEBUG_INJECT=1
+        [ -n "${CPUS:-}" ] || CPUS=4
+        export CPUS
+        if [ "$CPUS" -lt 2 ]; then
+            echo "qemu-regress: irq-notify-hold needs CPUS >= 2" >&2
+            exit 2
+        fi
         ;;
     pte-partial)
         BEGIN_MARKER="RTMux pte-partial: BEGIN"
@@ -3605,6 +3624,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  msync leaves adjacent mapping intact' \
             '^  PASS  msync invalidates only overlapping aliases' \
             '^  PASS  msync invalidates its full range[[:space:]]*$' \
+            '^  PASS  private ELF page holds file bytes then BSS[[:space:]]*$' \
+            '^  PASS  private ELF BSS leaves the shared page intact[[:space:]]*$' \
+            '^  PASS  ELF mapping past EOF zero failure[[:space:]]*$' \
+            '^  PASS  ELF past EOF zero failure was injected[[:space:]]*$' \
+            '^  PASS  failed ELF mapping leaves no anonymous tail[[:space:]]*$' \
+            '^  PASS  ELF mapping past EOF retries[[:space:]]*$' \
             '^  PASS  mem_offset reports the reinitialized frame[[:space:]]*$' \
             '^  PASS  mem_offset races mappings without deadlock[[:space:]]*$' \
             '^  PASS  mem_offset race reports the mapping.s frames[[:space:]]*$' \
@@ -3884,15 +3909,25 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         require_log_patterns "$log" "IRQ attempt outcomes" \
             '^irq-notify: seed=[0-9]+ ' \
             '^irq-notify: outcomes ok=100 early=0 timeout=0 attempts=100 suppress_one=0[[:space:]]*$' \
+            '^irq-notify: unmasked wakes chan=0/[0-9]+ ist=0/[0-9]+[[:space:]]*$' \
             '^irq-notify: PASS attach-flags undefined bits rejected[[:space:]]*$' \
             '^irq-notify: exclusive race ok_excl=[1-9][0-9]* ok_shared=[1-9][0-9]* busy=[0-9]+ other=0 violations=0[[:space:]]*$' \
-            '^irq-notify: PASS exclusive attach enforced, sharing kept[[:space:]]*$' || return 1
+            '^irq-notify: PASS exclusive attach enforced, sharing kept[[:space:]]*$' \
+            '^irq-notify: PASS proc irqs list the event attachment[[:space:]]*$' || return 1
     fi
 
     if [ "$MODE" = "tracelogger-irq" ]; then
         require_log_patterns "$log" "IRQ attempt outcomes" \
             '^irq-latency: seed=[0-9]+ ' \
             '^irq-latency: outcomes ok=50 early=0 timeout=0 attempts=50[[:space:]]*$' || return 1
+    fi
+
+    if [ "$MODE" = "irq-notify-hold" ]; then
+        require_log_patterns "$log" "held IRQ dispatches" \
+            '^irq-notify: seed=[0-9]+ ' \
+            '^irq-notify: outcomes ok=100 early=0 timeout=0 attempts=100 suppress_one=0[[:space:]]*$' \
+            '^irq-notify: unmasked wakes chan=0/50 ist=0/50[[:space:]]*$' \
+            '^irq-notify: hold-dispatch holds=5 released=5[[:space:]]*$' || return 1
     fi
 
     if [ "$MODE" = "irq-notify-suppress" ]; then

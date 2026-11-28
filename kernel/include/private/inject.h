@@ -409,6 +409,17 @@ enum {
  */
 #define INJECT_OP_STALL_TIMEOUT_START 60
 
+/* STALL_IRQ_DISPATCH(pid, ms): the next PLIC dispatch that delivers to an
+ * attachment of pid holds the claiming hart in the trap, once it has delivered
+ * and before it leaves the dispatch, until pid issues __interrupt_mask (or
+ * SITE_RELEASE), or ms milliseconds: a receiver the delivery woke can run on
+ * another hart, and mask or unmask, in that window.
+ * SITE_STATUS(INJECT_SITE_IRQ_DISPATCH_RELEASED) reports whether the hold ended
+ * on a release, which shows the receiver's mask ran before the dispatch was
+ * done.
+ */
+#define INJECT_OP_STALL_IRQ_DISPATCH 61
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -436,12 +447,14 @@ enum inject_site {
     STALL_BLOCK_RECHECK,
     STALL_INJECT_SNAPSHOT,
     STALL_TIMEOUT_START,
+    STALL_IRQ_DISPATCH,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
     INJECT_SITE_SNAPSHOT_RELEASED,
     INJECT_SITE_IMTO_RELEASED,
-    INJECT_SITE_RECHECK_RELEASED
+    INJECT_SITE_RECHECK_RELEASED,
+    INJECT_SITE_IRQ_DISPATCH_RELEASED
 };
 
 #define INJECT_SPIN_MAX_MS 10000

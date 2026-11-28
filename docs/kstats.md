@@ -69,10 +69,14 @@ Each kernel object pool `<name>` produces three live-count gauges.
 | `cpiofs.ocb_mappings` | OCBs | live count: the part of `cpiofs.ocbs` held for mappings rather than client opens |
 | `cpiofs.ocb_peak` | OCBs | monotonic: the most OCBs that have been allocated at once since boot |
 | `mmapfd.zombies` | objects | live count: mapped-file objects whose last mapping is gone and which wait for the mapped-file cleaner (`servers/roottask/mem/vm-fd.c`) to close their file; each holds an open handle of the server behind the file, a cpiofs OCB for a boot file. Past 50 the cleaner's next pass is forced, so while the cleaner keeps up this stays near 50 under a spawn storm and falls to 0 within a second or two after it; a value far above that means the cleaner is not getting to run |
+| `mmapfd.objects` | objects | live count: mapped-file objects, `mmapfd.zombies` included; each holds one connection to the server behind its file, so a test that finds `soul.connect.used` above its baseline can tell a connection roottask keeps for a mapping from one held elsewhere |
+| `mmapfd.handoffs` | passes | monotonic: cleaner passes that sent a call on to a pass of their own as they let the cleaner go, instead of leaving the work to the stale timer: they found a request made while they ran (a zombie added after their walk, or a timer or notification call that met the running pass), or their walk stopped early after the list kept changing under it |
+| `mmapfd.stranded` | requests | monotonic: times the cleaner was left with work and no call owed, because a notification could not be sent and the stale timer could not be armed, a pass could not reserve a pool thread and the timer could not be armed for its retry, or the timer could not be armed for the zombies a pass left. The zombies then wait for the next request, which sends; a value above 0 says why zombies outlived their time |
+| `roottask.connections` | connections | live count: roottask's own connections, fd and side channel, `mmapfd.objects` among them, counted by a walk of its connection vectors for each read. A connection whose channel is gone (its server died) is left out, so this tells a connection roottask keeps to a live server from one another process keeps, not one to a dead server |
 | `ioserv.disconnects` | notices | monotonic: client-disconnect notifications roottask's own I/O service has handled (`_ioserv_disconnect_handler`). Not a system counter: it is roottask's process-local libc counter, so other servers' disconnects are not included |
 | `kstats.truncated` | flag | present, as `1`, only in a snapshot that did not fit its buffer (`synth_kstats` in `servers/roottask/path/sysfs.c`): a block of lines was left out whole, and this is the last line. A complete snapshot has no such key, so a reader that counts keys sees none extra |
 
-The `cpiofs.*` and `mmapfd.zombies` values are read one at a time without a
+The `cpiofs.*` and `mmapfd.*` values are read one at a time without a
 lock, so one read is not a consistent snapshot of them: a count may be a moment
 older than the one next to it.
 

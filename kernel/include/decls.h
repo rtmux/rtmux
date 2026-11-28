@@ -93,6 +93,7 @@ void prio_defer_init(void);
 void specialret_attr specialret(thread_t *thp);
 void rdecl deliver_fault(thread_t *thp, siginfo_t *info);
 uint64_t rlimit_cpu_to_ns(uint64_t secs);
+uint64_t process_system_time(const process_t *prp, uint64_t run);
 void rdecl usr_fault(int code_signo, thread_t *act, uintptr_t addr);
 void rdecl timer_init(void);
 void rdecl timer_add_overruns(ktimer_t *tip, uint64_t n);
@@ -261,7 +262,8 @@ notification_t *rdecl notification_add(process_t *prp,
                                        unsigned priority,
                                        int code,
                                        uintptr_t value,
-                                       intptr_t id);
+                                       intptr_t id,
+                                       bool *dropped);
 notification_t *rdecl notification_add_reserved(process_t *prp,
                                                 pril_head_t *queue,
                                                 unsigned priority,

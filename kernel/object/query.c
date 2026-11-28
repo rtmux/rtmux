@@ -65,23 +65,20 @@ void *nano_query(unsigned type,
         case _QUERY_INTERRUPT: {
             struct interrupt_query_entry snap;
             unsigned found = 0;
-            int has_event = 0;
 
             obj = interrupt_query_snapshot(index1, next ? &found : NULL,
-                                           objbuf ? &snap : NULL, &has_event);
+                                           objbuf ? &snap : NULL);
             if (obj && next)
                 *next = found;
-            if (obj && objbuf) {
-                struct interrupt_query_entry *iqep = objbuf;
 
-                /* The kernel object fills iqep->info; procfs reads the extra
-                 * user-visible fields (pid, tid, vector, event).
-                 */
-                memcpy(&iqep->info, &snap.info, sizeof(snap.info));
-                iqep->event = snap.event; /* zeroed when it has none */
-                iqep->pid = snap.pid;
-                iqep->tid = snap.tid;
-                iqep->vector = snap.vector;
+            /* The snapshot is in the layout procfs reads; its event is zeroed
+             * when the attachment has none. A buffer too small for it gets
+             * nothing, rather than a write past its end.
+             */
+            if (obj && objbuf) {
+                if (objsize < sizeof(snap))
+                    return NULL;
+                memcpy(objbuf, &snap, sizeof(snap));
             }
             return obj;
         }

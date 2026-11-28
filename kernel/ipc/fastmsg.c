@@ -1722,10 +1722,22 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
     prio = (kap->priority == -1)
                ? act->priority
                : ((unsigned) kap->priority & RTMUX_NOTIFICATION_PRIORITY_MASK);
+
+    /* Translate the public options to internal bits; REPLACE wins over
+     * IF_UNIQUE, since overwriting an equal value already leaves one entry.
+     */
+    _Static_assert(
+        (_NOTIFICATION_PRIO_CONTROL_ALL & RTMUX_NOTIFICATION_PRIORITY_ALL) == 0,
+        "internal notification bits overlap the public options");
     deliver_prio = prio;
-    if (kap->priority != -1 &&
-        ((unsigned) kap->priority & RTMUX_NOTIFICATION_REPLACE) != 0)
-        deliver_prio |= _NOTIFICATION_PRIO_REPLACE;
+    if (kap->priority != -1) {
+        unsigned opts = (unsigned) kap->priority;
+
+        if (opts & RTMUX_NOTIFICATION_REPLACE)
+            deliver_prio |= _NOTIFICATION_PRIO_REPLACE;
+        else if (opts & RTMUX_NOTIFICATION_IF_UNIQUE)
+            deliver_prio |= _NOTIFICATION_PRIO_UNIQUE;
+    }
 
     /* Notification over the remote IPC service. */
     if (chp == remote_ipc.chp) {

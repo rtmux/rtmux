@@ -611,7 +611,8 @@ enum {
 #define PGRP_WINDOW_SETPGID 1 /* setpgid, checked and not yet changed */
 #define PGRP_WINDOW_DETACH 2  /* tcsetsid(-1), terminal let go, server not told */
 #define PGRP_WINDOW_WRITE_GROWN 4 /* a write grew its memory object, not copied */
-/* proc_pgrp_window_arm accepts the windows up to the highest, WRITE_GROWN. */
+#define PGRP_WINDOW_FDMEM_RELEASE 5 /* mapped-file cleaner: walked, not released */
+/* proc_pgrp_window_arm accepts the windows up to the highest, FDMEM_RELEASE. */
 
 /* _PROC_JOBCTL_STATE events (arg) */
 enum { _JOBCTL_STOPPED, _JOBCTL_CONTINUED, _JOBCTL_TTYMASK };

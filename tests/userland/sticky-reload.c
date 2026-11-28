@@ -39,6 +39,8 @@
 #include <sys/iomsg.h>
 #include <sys/ioserv.h>
 #include <sys/mman.h>
+#include <sys/procmsg.h>
+#include <sys/rtmux-core.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -61,6 +63,7 @@ struct sr_ctl {
     atomic_int seen;   /* what the holder read the second time */
     atomic_int plain;  /* stat reports the file without S_ISVTX */
     atomic_int size;   /* range server: the file size, when not 0 */
+    atomic_int fresh;  /* each roottask mmap gets a mapping (an object) of its own */
 };
 
 static struct sr_ctl *sr_map_ctl(int create)
@@ -169,8 +172,10 @@ static int sr_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
  */
 static int sr_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *ocb)
 {
+    int fresh = atomic_load(&sr_server_ctl->fresh);
+
     (void) ocb;
-    if (sr_mapping_coid == -1) {
+    if (fresh || sr_mapping_coid == -1) {
         void *map_ocb = calloc(1, sizeof(int));
 
         if (!map_ocb)
@@ -181,10 +186,11 @@ static int sr_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *ocb)
             free(map_ocb);
             return err;
         }
-        sr_mapping_coid = ctp->info.coid;
+        if (!fresh)
+            sr_mapping_coid = ctp->info.coid;
     }
     memset(&msg->o, 0, sizeof msg->o);
-    msg->o.coid = sr_mapping_coid;
+    msg->o.coid = fresh ? ctp->info.coid : sr_mapping_coid;
     return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
 }
 
@@ -315,15 +321,78 @@ void sticky_range_stop(void)
     (void) shm_unlink(SR_CTL);
 }
 
+/* Where the connections that soul.connect.used counts are, as far as this
+ * process can tell: its own, roottask's (one per mapped-file object among
+ * them), and those of every other process.
+ */
+struct sr_conns {
+    long used;     /* soul.connect.used */
+    long own;      /* connections of this process */
+    long root;     /* roottask.connections */
+    long objects;  /* mmapfd.objects */
+    long zombies;  /* mmapfd.zombies */
+};
+
+static long sr_own_connections(void)
+{
+    long n = 0;
+    int coid = 0;
+
+    /* connect_server_info finds the next connection at or after coid, the fd
+     * ones first and then the side channels; without an info buffer it skips
+     * a connection whose channel is gone.
+     */
+    for (int r; (r = connect_server_info(0, (uint64_t) coid, NULL)) != -1; coid = r + 1)
+        n++;
+    return n;
+}
+
+static void sr_sample(struct sr_conns *c)
+{
+    static const char *const keys[] = {"soul.connect.used",
+                                       "roottask.connections", "mmapfd.objects",
+                                       "mmapfd.zombies"};
+    long v[4] = {-1, -1, -1, -1};
+
+    c->own = sr_own_connections();
+    /* One snapshot outside a soak census, which holds connections while it
+     * runs; -1 throughout when it cannot be taken.
+     */
+    if (kstats_quiet(-1, keys, v, 4) != 0)
+        v[0] = v[1] = v[2] = v[3] = -1;
+    c->used = v[0];
+    c->root = v[1];
+    c->objects = v[2];
+    c->zombies = v[3];
+}
+
+/* Whether b holds more than a anywhere, or a gauge could not be read. */
+static int sr_kept(const struct sr_conns *a, const struct sr_conns *b)
+{
+    return b->used < 0 || b->root < 0 || b->objects < 0 || b->used > a->used ||
+           b->own > a->own || b->root > a->root || b->objects > a->objects;
+}
+
+/* Name the owners of a difference in soul.connect.used between two samples. */
+static void sr_attribute(char *buf, size_t len, const struct sr_conns *a, const struct sr_conns *b)
+{
+    long used = b->used - a->used, own = b->own - a->own, root = b->root - a->root;
+
+    snprintf(buf, len,
+             "soul.connect.used %ld -> %ld; own %+ld, roottask %+ld (mmapfd.objects %+ld, "
+             "zombies %ld -> %ld), other processes %+ld",
+             a->used, b->used, own, root, b->objects - a->objects, a->zombies, b->zombies,
+             used - own - root);
+}
+
 void test_sticky_reload(void)
 {
-    static const char *const conn_key[] = {"soul.connect.used"};
     struct sr_ctl *ctl;
     pid_t server = -1, holder = -1;
-    char detail[96];
-    long conn0, conn1 = -1;
+    char detail[224];
+    struct sr_conns conn0, conn1;
     int status = 0;
-    int fd, back;
+    int fd;
     int clear_complete = 0;
 
     (void) shm_unlink(SR_CTL);
@@ -334,13 +403,12 @@ void test_sticky_reload(void)
     }
     atomic_store(&ctl->mtime, 1000);
     atomic_store(&ctl->version, 'A');
-    /* Read outside a soak census, which holds connections while it runs. */
-    if (kstats_quiet(-1, conn_key, &conn0, 1) != 0) {
-        test_fail("sticky reload fixture", "soul.connect.used unreadable");
-        (void) munmap(ctl, SR_PAGE);
-        (void) shm_unlink(SR_CTL);
-        return;
-    }
+    /* Zombies earlier tests left are freed within a few seconds; let them
+     * go first, so the baseline does not fall under the test.
+     */
+    for (int i = 0; i < 250 && kstats_value("mmapfd.zombies") > 0; i++)
+        sleep_ms(20);
+    sr_sample(&conn0);
 
     server = sr_spawn("server");
     if (server == -1 || !test_wait_flag(&ctl->ready, 1, SR_WAIT_MS)) {
@@ -425,7 +493,145 @@ out:
     /* Nothing of the test outlives it: roottask's object, and its connection
      * to the server, go with the last mapping once the file is not sticky.
      */
-    back = kstats_wait(-1, conn_key[0], conn0, 0, &conn1) == 0;
-    snprintf(detail, sizeof detail, "soul.connect.used %ld before, %ld after", conn0, conn1);
-    check(back, "sticky reload leaves no connection behind", detail);
+    /* Every count back at its baseline or below: a zombie left before the
+     * baseline that the cleaner frees meanwhile lowers them. A difference is
+     * named by owner; roottask.connections leaves out connections whose
+     * channel is gone, so a roottask connection to the dead server shows
+     * only in soul.connect.used and under other processes.
+     */
+    for (int i = 0; i < 250; i++) {
+        sr_sample(&conn1);
+        if (!sr_kept(&conn0, &conn1))
+            break;
+        sleep_ms(20);
+    }
+    sr_attribute(detail, sizeof detail, &conn0, &conn1);
+    check(conn0.used >= 0 && conn0.root >= 0 && conn0.objects >= 0 && !sr_kept(&conn0, &conn1),
+          "sticky reload leaves no connection behind", detail);
+}
+
+/* Map one page of the file and unmap it again: the last unmap makes roottask's
+ * object a zombie and requests a cleaner pass. 0 on success.
+ */
+static int sr_map_unmap(void)
+{
+    int fd = open(SR_FILE, O_RDONLY);
+    void *p;
+
+    if (fd == -1)
+        return -1;
+    p = mmap(NULL, SR_PAGE, PROT_READ, MAP_SHARED, fd, 0);
+    (void) close(fd);
+    if (p == MAP_FAILED)
+        return -1;
+    return munmap(p, SR_PAGE);
+}
+
+/* Wait, for ms milliseconds at most, until mmapfd.objects is want. */
+static int sr_wait_objects(long want, int ms)
+{
+    for (int i = 0; i < ms / 10; i++) {
+        if (kstats_value("mmapfd.objects") == want)
+            return 1;
+        sleep_ms(10);
+    }
+    return kstats_value("mmapfd.objects") == want;
+}
+
+#define SR_WINDOW_MS 1500
+
+/* sticky_cleaner_window: a request that reaches the mapped-file cleaner after
+ * its pass has walked the list, and before the pass lets the cleaner go, is
+ * sent on to a pass of its own.
+ *
+ * The pass then running takes no second call, so the request is that pass's
+ * to serve. Leaving it to the stale timer is not enough: the timer is armed
+ * for the earliest zombie the walk left, here a sticky one minutes away. A
+ * CONFIG_DEBUG_INJECT roottask holds a pass in that window
+ * (PGRP_WINDOW_FDMEM_RELEASE); the test makes a zombie inside it and needs it
+ * gone within a few seconds, with the cleaner counting one handoff and no
+ * request left without a call.
+ * Return value: TC_EXIT_SKIP when roottask has no such window, else 0.
+ */
+int test_sticky_cleaner_window(void)
+{
+    struct sr_ctl *ctl;
+    pid_t server = -1;
+    char detail[160];
+    long objects0 = -1, handoffs0, stranded0, handoffs, stranded;
+    int held = 0, inside = 0, freed = 0, ret = 0;
+
+    (void) shm_unlink(SR_CTL);
+    if (!(ctl = sr_map_ctl(1))) {
+        test_fail("sticky cleaner window fixture", "no control page");
+        return 0;
+    }
+    atomic_store(&ctl->mtime, 1000);
+    atomic_store(&ctl->version, 'A');
+    server = sr_spawn("server");
+    if (server == -1 || !test_wait_flag(&ctl->ready, 1, SR_WAIT_MS)) {
+        test_fail("sticky cleaner window fixture", "the file server did not start");
+        goto out;
+    }
+    objects0 = kstats_value("mmapfd.objects");
+    handoffs0 = kstats_value("mmapfd.handoffs");
+    stranded0 = kstats_value("mmapfd.stranded");
+
+    /* A sticky zombie: the deadline every later pass arms the timer for. */
+    if (sr_map_unmap() != 0 || !sr_wait_objects(objects0 + 1, 2000)) {
+        test_fail("sticky cleaner window fixture", "the sticky mapping failed");
+        goto out;
+    }
+    atomic_store(&ctl->plain, 1);
+    atomic_store(&ctl->fresh, 1);
+
+    if (!test_window_arm(PGRP_WINDOW_FDMEM_RELEASE, SR_WINDOW_MS)) {
+        ret = TC_EXIT_SKIP;
+        goto out;
+    }
+    /* A plain zombie, so that a pass runs and stops in the window. */
+    if (sr_map_unmap() != 0) {
+        test_fail("sticky cleaner window fixture", "the first plain mapping failed");
+        goto out;
+    }
+    for (int i = 0; i < 300 && !held; i++) {
+        held = test_window_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_FDMEM_RELEASE);
+        if (!held)
+            sleep_ms(10);
+    }
+    check(held, "sticky cleaner window a pass was held", "the window never opened");
+    if (!held)
+        goto out;
+
+    /* Inside the window: this zombie's request meets the held pass. */
+    if (sr_map_unmap() != 0) {
+        test_fail("sticky cleaner window fixture", "the second plain mapping failed");
+        goto out;
+    }
+    inside = test_window_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_FDMEM_RELEASE);
+    check(inside, "sticky cleaner window the request came inside the window",
+          "the window closed before the second unmap was done");
+
+    freed = sr_wait_objects(objects0 + 1, SR_WINDOW_MS + 5000);
+    handoffs = kstats_value("mmapfd.handoffs") - handoffs0;
+    stranded = kstats_value("mmapfd.stranded") - stranded0;
+    snprintf(detail, sizeof detail, "mmapfd.objects %ld (want %ld), handoffs %+ld, stranded %+ld",
+             kstats_value("mmapfd.objects"), objects0 + 1, handoffs, stranded);
+    check(freed, "sticky cleaner window frees a zombie made inside the window", detail);
+    check(handoffs > 0, "sticky cleaner window sends the request on", detail);
+    check(stranded == 0, "sticky cleaner window leaves no request without a call", detail);
+
+out:
+    /* Not sticky now: one more mapping of the first object lets it go. */
+    atomic_store(&ctl->fresh, 0);
+    atomic_store(&ctl->plain, 1);
+    if (objects0 >= 0 && (sr_map_unmap() != 0 || !sr_wait_objects(objects0, 5000)))
+        test_fail("sticky cleaner window cleanup", "the sticky object stayed");
+    if (server != -1) {
+        (void) kill(server, SIGKILL);
+        (void) waitpid(server, NULL, 0);
+    }
+    (void) munmap(ctl, SR_PAGE);
+    (void) shm_unlink(SR_CTL);
+    return ret;
 }

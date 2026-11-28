@@ -505,32 +505,36 @@ void rdecl interrupt_release(process_t *prp, interrupt_t *itp)
  * Parameters:
  *   index     : first interrupt_vector slot to look at
  *   found     : receives the slot found, or NULL to look at index only
- *   snap      : receives the snapshot, or NULL for a presence check
- *   has_event : set when snap->event holds the attachment's sigevent (the
- *               registered event of an event attachment, or a
- *               kernel-allocated one in "area")
+ *   snap      : receives the snapshot, or NULL for a presence check; its
+ *               event is the registered one of an event attachment, the
+ *               kernel-allocated one in "area", or zeroed
  * Return value: the attachment (as a presence token only), or NULL.
  */
 void *rdecl interrupt_query_snapshot(unsigned index,
                                      unsigned *found,
-                                     struct interrupt_query_entry *snap,
-                                     int *has_event)
+                                     struct interrupt_query_entry *snap)
 {
     interrupt_t *iep;
 
+    if (snap)
+        memset(snap, 0, sizeof(*snap)); /* padding too: it is copied out */
     kspinlock_lock(&intr_attach_slock);
     iep = vector_search(&interrupt_vector, index, found);
     if (iep && snap) {
         intr_level_t *ilp = &interrupt_level[iep->level];
 
-        snap->info = *iep;
-        memset(&snap->event, 0, sizeof(snap->event));
+        snap->info.handler = iep->handler;
+        snap->info.area = iep->area;
+        snap->info.flags = iep->flags;
+        snap->info.level = iep->level;
+        snap->info.mask_count = iep->mask_count;
+        snap->info.id = iep->id;
+        snap->info.fire_count = iep->fire_count;
+        snap->info.cpu = iep->cpu;
         if (iep->kind == INTR_KIND_EVENT) {
             snap->event = iep->event;
-            *has_event = 1;
         } else if (!iep->handler && iep->area) {
             snap->event = *(struct sigevent *) iep->area;
-            *has_event = 1;
         }
         snap->pid = iep->thread->process->pid;
         snap->tid = (int) (iep->thread->tid + 1);
@@ -540,22 +544,29 @@ void *rdecl interrupt_query_snapshot(unsigned index,
     return iep;
 }
 
-/* Mask an interrupt level.
+/* Mask an interrupt level, first recording a controller claim to complete.
  *
  * Increments the level's (and optionally the entry's) mask count, masks the
  * hardware on the 0->1 transition, and broadcasts the mask to other harts when
- * the controller requires it. Parameters:
+ * the controller requires it. A claim irq > 0 is recorded (plic_record_claim)
+ * under the same intr_slock section as the mask, so no unmask can fall between
+ * the two: the unmask that drops this mask is the one that completes this
+ * claim. Parameters:
  *   level : internal interrupt level
  *   itp   : entry whose per-attach mask count to bump (may be NULL)
+ *   irq   : controller claim to record, or 0 for none
  * Return value: the level's new mask count.
  */
-int rdecl interrupt_mask(unsigned level, interrupt_t *itp)
+int rdecl interrupt_mask_claim(unsigned level, interrupt_t *itp, int irq)
 {
+    extern __attribute__((weak)) void plic_record_claim(int irq);
     intr_level_t *ilp;
     int new;
 
     ilp = &interrupt_level[level];
     interrupt_lock(&intr_slock);
+    if (irq > 0 && plic_record_claim)
+        plic_record_claim(irq);
     if (itp) {
         ++itp->mask_count;
     }
@@ -581,6 +592,12 @@ int rdecl interrupt_mask(unsigned level, interrupt_t *itp)
     intrspin_release(&intr_slock);
     interrupt_enable_unnested();
     return new;
+}
+
+/* Mask an interrupt level; interrupt_mask_claim() with no claim. */
+int rdecl interrupt_mask(unsigned level, interrupt_t *itp)
+{
+    return interrupt_mask_claim(level, itp, 0);
 }
 
 /* Drop n masks from an interrupt level.

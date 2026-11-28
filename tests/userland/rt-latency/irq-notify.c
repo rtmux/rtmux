@@ -23,6 +23,10 @@
  *     ahead of a lower-priority pulse already queued on the same channel
  *     (priority order honored);
  *   - dedicated path: interrupt_wait wakes on the same IRQ;
+ *   - every wake finds the level masked: the dispatch masks it before it
+ *     delivers, so a receiver woken on another hart cannot unmask ahead of
+ *     that mask and leave the next attempt's IRQ masked (--hold-dispatch holds
+ *     the dispatch open after delivery to force that interleaving);
  *   - both wake latencies are reported. Absolute latency under QEMU/TCG is
  *     inflated by host descheduling, so it is reported, not gated; the durable
  *     signal is that the channel path carries an extra receive-loop hop over the
@@ -31,6 +35,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <devctl.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -43,10 +48,13 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <spawn.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <sys/rtmux-core.h>
 #include <sys/siginfo.h>
 #include <sys/iomsg.h>
+#include <sys/procfs.h>
 #include <sys/virtio-mmio-msg.h>
 
 #include <arch/plic-vector.h>
@@ -90,7 +98,47 @@ struct path_result {
     uint64_t lat[LAT_ITERS]; /* wake - alarm of every `ok` attempt */
     unsigned nok;
     unsigned counts[3];       /* ok / early / timeout, this path only */
+    unsigned unmasked_wakes;  /* wakes that did not find the level masked */
 };
+
+/* --hold-dispatch: every HOLD_EVERY-th channel attempt has the dispatch of its
+ * IRQ held on the hart that took it, after the delivery, while the woken
+ * receiver runs on another hart. The receiver's settle probe masks the level,
+ * and that mask kcall releases the hold once it has read the count (HOLD_MS
+ * bounds the hold), so a hold that ended on the release proves the read ran
+ * before the dispatch was done. The receiver must find the level masked and
+ * the next attempt must get its own IRQ.
+ */
+#define HOLD_EVERY 10
+#define HOLD_MS "5000"
+static int hold_dispatch;
+static unsigned holds, holds_released;
+
+/* Run /bin/inject with up to three arguments; its exit status, or -1. */
+static int inject_run(char *a1, char *a2, char *a3)
+{
+    char *argv[] = {"inject", a1, a2, a3, NULL};
+    pid_t pid;
+    int st;
+
+    if (posix_spawn(&pid, "/bin/inject", NULL, NULL, argv, NULL) != 0)
+        return -1;
+    while (waitpid(pid, &st, 0) == -1)
+        if (errno != EINTR)
+            return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+/* Pin the calling thread to the harts in mask; 0, or -1 after reporting. */
+static int pin(unsigned mask)
+{
+    if (thread_ctl(RTMUX_TCTL_RUNMASK_GET_AND_SET, &mask) == -1) {
+        fprintf(stderr, "irq-notify: FAIL hold-dispatch: pin: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    return 0;
+}
 
 static int suppress_one;           /* --suppress-one */
 static int suppress_at = -1;       /* global attempt index to suppress */
@@ -121,8 +169,10 @@ static int chan_wait(void *ctx)
     return 0;
 }
 
-static const struct rtc_probe_ops chan_ops = {rtc_irq_prepare, chan_wait};
-static const struct rtc_probe_ops ist_ops = {rtc_irq_prepare, rtc_ist_wait};
+static const struct rtc_probe_ops chan_ops = {rtc_irq_prepare, chan_wait,
+                                             rtc_irq_settle};
+static const struct rtc_probe_ops ist_ops = {rtc_irq_prepare, rtc_ist_wait,
+                                            rtc_irq_settle};
 
 /* LAT_ITERS attempts on one wait path.  None is retaken; a bad one is counted
  * and the run is judged on the totals in main().  suppress_at names the one
@@ -131,18 +181,36 @@ static const struct rtc_probe_ops ist_ops = {rtc_irq_prepare, rtc_ist_wait};
 static int run_attempts(const struct rtc_probe_ops *ops,
                         void *ctx,
                         const char *path,
+                        int hold,
                         struct path_result *res)
 {
+    char pid[16];
+
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
     for (int i = 0; i < LAT_ITERS; i++) {
         struct rtc_attempt a;
         int sup = suppress_one && (int) probe.attempts == suppress_at;
+        int held = hold && i % HOLD_EVERY == HOLD_EVERY / 2;
 
+        if (held && inject_run("stall-irq-dispatch", pid, HOLD_MS) != 0) {
+            fprintf(stderr, "irq-notify: FAIL hold-dispatch: arm refused\n");
+            return -1;
+        }
         if (rtc_probe_attempt(&probe, ops, ctx, sup, "irq-notify", path, &a) !=
             0)
             return -1;
+        /* The hold is over by now; site-wait outlasts HOLD_MS. */
+        if (held) {
+            holds++;
+            if (inject_run("site-wait", "irq-dispatch-released", NULL) == 0)
+                holds_released++;
+        }
         res->counts[a.outcome]++;
         if (a.outcome == RTC_OUTCOME_OK)
             res->lat[res->nok++] = a.wake_ns - a.alarm_ns;
+        /* -1: the probe failed, which is not a pass either. */
+        if (a.outcome != RTC_OUTCOME_TIMEOUT && a.level_mask <= 0)
+            res->unmasked_wakes++;
         if (sup && a.outcome == RTC_OUTCOME_TIMEOUT) {
             uint64_t el = a.wake_ns - a.post_arm_ns;
 
@@ -156,6 +224,50 @@ static int run_attempts(const struct rtc_probe_ops *ops,
     return 0;
 }
 
+/* The procfs IRQ listing of this process must show the live event attachment
+ * on vector with the sigevent it registered.
+ */
+static int check_proc_irqs(int vector, const struct sigevent *ev)
+{
+    procfs_irq irqs[8];
+    char path[32];
+    int fd, n = 0, rc;
+
+    snprintf(path, sizeof path, "/proc/%d/as", (int) getpid());
+    fd = open(path, O_RDONLY);
+    if (fd == -1) {
+        fprintf(stderr, "irq-notify: FAIL proc irqs: open %s: %s\n", path,
+                strerror(errno));
+        return -1;
+    }
+    memset(irqs, 0, sizeof irqs);
+    rc = devctl(fd, DEVCTL_PROC_IRQS, irqs, sizeof irqs, &n);
+    (void) close(fd);
+    if (rc != EOK) {
+        fprintf(stderr, "irq-notify: FAIL proc irqs: devctl: %s\n",
+                strerror(rc));
+        return -1;
+    }
+    for (int i = 0; i < n && i < (int) (sizeof irqs / sizeof irqs[0]); i++) {
+        const procfs_irq *p = &irqs[i];
+
+        if (p->pid == getpid() && p->vector == (unsigned) vector &&
+            p->event.sigev_notify == ev->sigev_notify &&
+            p->event.sigev_coid == ev->sigev_coid &&
+            p->event.sigev_priority == ev->sigev_priority &&
+            p->event.sigev_code == ev->sigev_code &&
+            p->event.sigev_value.sival_ptr == ev->sigev_value.sival_ptr) {
+            printf("irq-notify: PASS proc irqs list the event attachment\n");
+            return 0;
+        }
+    }
+    fprintf(stderr,
+            "irq-notify: FAIL proc irqs: %d entries, none for vector %d with "
+            "its event\n",
+            n, vector);
+    return -1;
+}
+
 /* Channel path: attach the IRQ as a SIGEV_NOTIFICATION on a channel, prove the
  * unified receive works and that a higher-priority IRQ notification is dequeued
  * ahead of a lower-priority pulse already sitting on the same channel.
@@ -165,6 +277,8 @@ static int test_channel_priority(int vector, struct path_result *res)
     struct sigevent ev;
     struct _notification n;
     struct chan_ctx cc;
+    uint64_t when, recv_ns;
+    uint32_t armed;
     int chid, coid, id;
 
     chid = channel_create(0);
@@ -178,12 +292,17 @@ static int test_channel_priority(int vector, struct path_result *res)
         return -1;
     }
 
+    /* The attach makes the calling hart the one that takes the IRQ. */
+    if (hold_dispatch && pin(1U << 0) != 0)
+        return -1;
     SIGEV_NOTIFICATION_INIT(&ev, coid, IRQ_PRIORITY, IRQ_CODE, IRQ_VALUE);
     id = __interrupt_attach_event(vector, &ev, 0);
     if (id == -1) {
         fprintf(stderr, "irq-notify: attach_event: %s\n", strerror(errno));
         return -1;
     }
+    if (check_proc_irqs(vector, &ev) != 0)
+        return -1;
 
     /* Priority order: queue a low-priority pulse, then let the higher-priority
      * IRQ fire while nothing is receiving, so both sit on send_queue. The IRQ
@@ -202,7 +321,7 @@ static int test_channel_priority(int vector, struct path_result *res)
          * starved. Anchoring on the RTC advancing makes ordering deterministic;
          * the bound stops a misbehaving RTC from hanging the probe.
          */
-        uint64_t when = rtc_now(&probe) + ALARM_DELTA_NS;
+        when = rtc_now(&probe) + ALARM_DELTA_NS;
         struct timespec nap = {.tv_sec = 0, .tv_nsec = ALARM_DELTA_NS};
         int spins = 0;
 
@@ -215,6 +334,8 @@ static int test_channel_priority(int vector, struct path_result *res)
         (void) nanosleep(&nap, NULL);
     }
 
+    recv_ns = rtc_now(&probe);
+    armed = rtc_rd(&probe, RTC_ALARM_STATUS);
     memset(&n, 0, sizeof n);
     if (rtc_probe_deadline(RTMUX_TIMEOUT_RECEIVE) == -1 ||
         msg_receive_notification(chid, &n, sizeof n, NULL) != 0) {
@@ -228,6 +349,18 @@ static int test_channel_priority(int vector, struct path_result *res)
                 "val=%d scoid=%d (expected well-formed IRQ code=%d val=%d ahead "
                 "of the low pulse)\n",
                 n.type, n.code, n.value.sival_int, n.scoid, IRQ_CODE, IRQ_VALUE);
+        /* Say whether the IRQ was late or lost: when it fired at the RTC, and
+         * when, if ever, its notification arrived.
+         */
+        memset(&n, 0, sizeof n);
+        if (rtc_probe_deadline(RTMUX_TIMEOUT_RECEIVE) == -1 ||
+            msg_receive_notification(chid, &n, sizeof n, NULL) != 0)
+            n.code = -1;
+        fprintf(stderr,
+                "irq-notify: priority order: receive %lld ns after the alarm "
+                "(armed=%u); next out code=%d %lld ns after the alarm\n",
+                (long long) (recv_ns - when), armed, n.code,
+                (long long) (rtc_now(&probe) - when));
         return -1;
     }
     rtc_clear(&probe);
@@ -248,7 +381,10 @@ static int test_channel_priority(int vector, struct path_result *res)
     cc.chid = chid;
     cc.irq.vector = vector;
     cc.irq.id = id;
-    if (run_attempts(&chan_ops, &cc, "chan", res) != 0)
+    /* Receive away from the hart that takes the IRQ. */
+    if (hold_dispatch && pin(1U << 1) != 0)
+        return -1;
+    if (run_attempts(&chan_ops, &cc, "chan", hold_dispatch, res) != 0)
         return -1;
 
     (void) interrupt_detach(id);
@@ -272,7 +408,7 @@ static int test_dedicated(int vector, struct path_result *res)
     }
     ic.vector = vector;
     ic.id = iid;
-    if (run_attempts(&ist_ops, &ic, "ist", res) != 0) {
+    if (run_attempts(&ist_ops, &ic, "ist", 0, res) != 0) {
         (void) interrupt_detach(iid);
         return -1;
     }
@@ -693,6 +829,25 @@ static int judge(const struct path_result *chan,
     printf("irq-notify: outcomes ok=%u early=%u timeout=%u attempts=%u "
            "suppress_one=%d\n",
            ok, early, tmo, probe.attempts, suppress_one);
+    printf("irq-notify: unmasked wakes chan=%u/%u ist=%u/%u\n",
+           chan->unmasked_wakes, LAT_ITERS - chan->counts[RTC_OUTCOME_TIMEOUT],
+           ist->unmasked_wakes, LAT_ITERS - ist->counts[RTC_OUTCOME_TIMEOUT]);
+    if (hold_dispatch) {
+        printf("irq-notify: hold-dispatch holds=%u released=%u\n", holds,
+               holds_released);
+        if (!holds || holds_released != holds) {
+            printf("irq-notify: FAIL hold-dispatch: %u of %u holds not ended "
+                   "on the receiver's release\n",
+                   holds - holds_released, holds);
+            return -1;
+        }
+    }
+    if (chan->unmasked_wakes || ist->unmasked_wakes) {
+        printf("irq-notify: FAIL %u wakes ran before the dispatch masked the "
+               "level (expected 0)\n",
+               chan->unmasked_wakes + ist->unmasked_wakes);
+        return -1;
+    }
     if (ok + early + tmo != probe.attempts ||
         probe.attempts != 2 * LAT_ITERS) {
         printf("irq-notify: FAIL outcome accounting: %u+%u+%u != %u attempts\n",
@@ -738,13 +893,23 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--suppress-one")) {
             suppress_one = 1;
+        } else if (!strcmp(argv[i], "--hold-dispatch")) {
+            hold_dispatch = 1;
         } else if (!strncmp(argv[i], "--seed=", 7)) {
             seed = strtoull(argv[i] + 7, NULL, 0);
         } else {
             fprintf(stderr, "irq-notify: usage: irq-notify [--suppress-one] "
-                            "[--seed=N]\n");
+                            "[--hold-dispatch] [--seed=N]\n");
             return 1;
         }
+    }
+    /* A suppressed attempt takes no dispatch, so a hold armed for it would be
+     * left for a later one.
+     */
+    if (suppress_one && hold_dispatch) {
+        fprintf(stderr, "irq-notify: --suppress-one and --hold-dispatch "
+                        "cannot be combined\n");
+        return 1;
     }
 
     /* Run at a realtime priority so the wake-latency measurement is not
@@ -789,15 +954,18 @@ int main(int argc, char **argv)
     if (judge(&chan, &ist) != 0)
         return 1;
     /* The ist-exit rounds are an unrelated lifecycle check; keep the suppress
-     * run to the one deadline it exists to prove.
+     * and hold runs to what they exist to prove.
      */
-    if (!suppress_one && test_ist_exit(vector) != 0)
-        return 1;
-    /* Thread attachment pins this thread, so run this after the latency tests. */
-    if (!suppress_one && test_attach_unknown_flags(vector) != 0)
-        return 1;
-    if (!suppress_one && test_attach_exclusive(vector) != 0)
-        return 1;
+    if (!suppress_one && !hold_dispatch) {
+        if (test_ist_exit(vector) != 0)
+            return 1;
+        /* Thread attachment pins this thread, so run these after the latency
+         * tests.
+         */
+        if (test_attach_unknown_flags(vector) != 0 ||
+            test_attach_exclusive(vector) != 0)
+            return 1;
+    }
 
     rtc_probe_stats(chan.lat, chan.nok, &chan_p50, &chan_max);
     rtc_probe_stats(ist.lat, ist.nok, &ist_p50, &ist_max);

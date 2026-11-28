@@ -137,6 +137,20 @@ kstats_put(struct kstats_out *o, const char *fmt, ...)
         o->len += (size_t) n;
 }
 
+/* Roottask's own connections, fd and side channel, those with a live channel; a
+ * walk of its connection vectors, made only for a /sys/kstats read.
+ */
+static unsigned roottask_connections(void)
+{
+    unsigned n = 0;
+    int coid = 0;
+
+    for (int r; (r = connect_server_info(0, (uint64_t) coid, NULL)) != -1;
+         coid = r + 1)
+        n++;
+    return n;
+}
+
 /* /sys/kstats: "key=value" lines, one per gauge. Keys are documented in
  * docs/kstats.md. Only aggregate counts; no object ids or pointers.
  */
@@ -231,8 +245,12 @@ static size_t synth_kstats(char *buf, size_t cap)
         cpiofs_ocb_stats(&live, &mappings, &peak);
         kstats_put(&o,
                    "cpiofs.ocbs=%u\ncpiofs.ocb_mappings=%u\n"
-                   "cpiofs.ocb_peak=%u\nmmapfd.zombies=%u\n",
-                   live, mappings, peak, vm_fd_zombie_count());
+                   "cpiofs.ocb_peak=%u\nmmapfd.zombies=%u\n"
+                   "mmapfd.objects=%u\nmmapfd.handoffs=%u\n"
+                   "mmapfd.stranded=%u\nroottask.connections=%u\n",
+                   live, mappings, peak, vm_fd_zombie_count(),
+                   vm_fd_object_count(), vm_fd_handoff_count(),
+                   vm_fd_stranded_count(), roottask_connections());
     }
 
     /* The TLB and I-cache counters come from the same kernel call as the pools:

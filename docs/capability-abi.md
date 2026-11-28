@@ -32,9 +32,23 @@ event types before allocating a timer; `SIGEV_FLAG_CRITICAL` remains accepted.
 others before claiming a message.
 `connect_flags` accepts only CLOEXEC and REVOKE_SEND in its mask and value;
 REVOKE_SEND still uses the mask as the one-way operation selector.
-Notification sends accept an 8-bit priority, the REPLACE and IF_UNIQUE bits,
-or the `-1` priority sentinel; other bits are rejected. IF_UNIQUE is currently
-accepted without an effect and is tracked for implementation.
+Notification sends accept an 8-bit priority, the REPLACE and IF_UNIQUE bits, or
+the `-1` priority sentinel; other bits are rejected. A send with IF_UNIQUE is
+dropped, and still returns success, when no receiver is waiting and the channel
+holds an unreceived notification of the same priority, code and value with the
+same source scoid, the connection identity a receiver sees in the notification;
+connections that share one scoid share one identity. Otherwise the send
+proceeds as usual: a waiting receiver gets it, since a notification it has
+received no longer counts. The queued notification may come from any source
+with that scoid, a sigevent included. Notifications at different priorities are
+distinct, and so are a disconnect notice queued ahead of its priority and a
+terminal-signal notification. With REPLACE set as well, REPLACE wins: if a
+notification of that priority and code with the same scoid is queued, the first
+such takes the new value and the send adds no entry. The options apply to
+direct sends on a local channel only; a send over the remote IPC service
+forwards the priority alone. Timer and other sigevent notification delivery
+takes only the low 8 bits of an explicit `sigev_priority` and ignores the rest;
+`-1` still selects the receiving process's priority.
 Thread creation accepts the defined detach, scheduling, scope and initial
 cancellation attribute bits, and rejects other attribute flag bits before
 creating a thread. Process contention scope remains unsupported.

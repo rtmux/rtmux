@@ -41,7 +41,7 @@ PROGS = $(BUILD_BASE)/mkasmoff $(BUILD_BASE)/mkromfs $(BUILD_BASE)/treeromfs \
         $(BUILD_BASE)/strftime-test $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/tz-test \
         $(BUILD_BASE)/malloc-stats-test $(BUILD_BASE)/pci-args-test \
         $(BUILD_BASE)/libc-algorithms-test $(BUILD_BASE)/pgrp-table-test $(BUILD_BASE)/process-slot-test \
-        $(BUILD_BASE)/sysfs-ocb-test \
+        $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test \
         $(BUILD_BASE)/heap-arena-test $(BUILD_BASE)/kernel-alloc-test $(BUILD_BASE)/iodir-test \
         $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
         $(BUILD_BASE)/kernel-vector-test
@@ -118,6 +118,15 @@ $(BUILD_BASE)/sysfs-ocb-test: $(TEST_DIR)/test-sysfs-ocb.c ../../servers/roottas
 	    -idirafter ../../internal/include \
 	    -DCONFIG_SERVER_POOL_CANARY $(HOST_CFLAGS) -pthread -o $@ \
 	    $(TEST_DIR)/test-sysfs-ocb.c ../../servers/roottask/path/sysfs-ocb.c
+
+# roottask's mapped-file cleaner protocol, through every failure of its calls.
+$(BUILD_BASE)/vm-fd-cleaner-test: $(TEST_DIR)/test-vm-fd-cleaner.c \
+                                  ../../servers/roottask/mem/vm-fd-cleaner.c \
+                                  ../../servers/roottask/mem/vm-fd-cleaner.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) -I../../servers/roottask/mem $(HOST_CFLAGS) -o $@ \
+	    $(TEST_DIR)/test-vm-fd-cleaner.c ../../servers/roottask/mem/vm-fd-cleaner.c
 
 # Outcome accounting (pass/fail/gap/skip) shared with the guest suite.
 $(BUILD_BASE)/outcomes-test: $(TEST_DIR)/test-outcomes.c
@@ -484,7 +493,8 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
             $(BUILD_BASE)/tz-test $(BUILD_BASE)/tz-asan-test $(TZ_ZONES)/.stamp \
             $(BUILD_BASE)/malloc-stats-test $(BUILD_BASE)/pci-args-test \
             $(BUILD_BASE)/pgrp-table-test $(BUILD_BASE)/process-slot-test $(BUILD_BASE)/heap-arena-test $(BUILD_BASE)/kernel-alloc-test \
-            $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/sh-host $(BUILD_BASE)/iodir-test \
+            $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test \
+            $(BUILD_BASE)/sh-host $(BUILD_BASE)/iodir-test \
             $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
             $(BUILD_BASE)/kernel-vector-test
 	$(Q)$<
@@ -506,6 +516,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/pgrp-table-test
 	$(Q)$(BUILD_BASE)/process-slot-test
 	$(Q)$(BUILD_BASE)/sysfs-ocb-test
+	$(Q)$(BUILD_BASE)/vm-fd-cleaner-test
 	$(Q)$(BUILD_BASE)/serial-reply-test
 	$(Q)$(BUILD_BASE)/open-bind-test
 	$(Q)$(BUILD_BASE)/outcomes-test >/dev/null

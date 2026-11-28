@@ -3355,37 +3355,44 @@ static void rdecl resched_default(void)
      * TIMESLICE for every over-limit thread, so sibling threads on several
      * harts can arrive here together; the compare-exchange that disarms the
      * limit (max_cpu_time = 0, "none") lets exactly one of them deliver.
+     *
+     * The process's user time ends here: kernel_exit takes the KILLSELF special
+     * return before this thread resumes, so what the kill costs from here on
+     * reads as system time (process_system_time; docs/rt-budgets.md,
+     * "RLIMIT_CPU stop").
      */
     {
+        process_t *prp = act->process;
         uint64_t cpu_max =
-            __atomic_load_n(&act->process->max_cpu_time, __ATOMIC_RELAXED);
+            __atomic_load_n(&prp->max_cpu_time, __ATOMIC_RELAXED);
 
-        if (cpu_max != 0 &&
-            __atomic_load_n(&act->process->running_time, __ATOMIC_RELAXED) >
-                cpu_max &&
-            __atomic_compare_exchange_n(&act->process->max_cpu_time, &cpu_max,
-                                        0, 0, __ATOMIC_RELAXED,
-                                        __ATOMIC_RELAXED)) {
-            siginfo_t info;
-
-            memset(&info, 0, sizeof info);
-            info.si_signo = SIGXCPU;
-            info.si_code = CLD_KILLED;
-
-            /* No si_status: it shares storage with si_addr, which the fault
-             * report prints. The exit status is taken from si_signo.
+        if (cpu_max != 0) {
+            /* System time first, with acquire against the tick's release
+             * (clock_handler): a bill landing between the two reads then counts
+             * as user time, never the other way round.
              */
-            deliver_fault(act, &info);
+            uint64_t sys = __atomic_load_n(&prp->system_time, __ATOMIC_ACQUIRE);
+            uint64_t run =
+                __atomic_load_n(&prp->running_time, __ATOMIC_RELAXED);
 
-            /* The kernel-exit loop only re-reads the thread's flags when the
-             * active thread changed, and the limit is now disarmed, so no later
-             * tick would flag a lone spinner. Re-post the flag so the next
-             * interrupt re-enters the kernel and takes the KILLSELF special
-             * return.
-             */
-            atomic_fetch_or_explicit(&act->async_flags, RTMUX_ATF_TIMESLICE,
-                                     memory_order_release);
-            return;
+            if (run > cpu_max && __atomic_compare_exchange_n(
+                                     &prp->max_cpu_time, &cpu_max, 0, 0,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                siginfo_t info;
+
+                __atomic_store_n(&prp->cpu_limit_utime,
+                                 (run > sys ? run - sys : 0) + 1,
+                                 __ATOMIC_RELAXED);
+                memset(&info, 0, sizeof info);
+                info.si_signo = SIGXCPU;
+                info.si_code = CLD_KILLED;
+
+                /* No si_status: it shares storage with si_addr, which the fault
+                 * report prints. The exit status is taken from si_signo.
+                 */
+                deliver_fault(act, &info);
+                return;
+            }
         }
     }
 
