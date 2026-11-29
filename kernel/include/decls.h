@@ -334,6 +334,9 @@ int rdecl sigevent_proc(const struct sigevent *evp);
 int rdecl sigevent_notification_roottask(int code,
                                          unsigned priority,
                                          uintptr_t value);
+int rdecl sigevent_notification_roottask_reserved(int code,
+                                                  unsigned priority,
+                                                  uintptr_t value);
 
 /* There is no intrevent_pending queue. The two surviving entry points:
  *   - intrevent_preemption: writes per-CPU pending_preempt_prio.

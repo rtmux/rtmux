@@ -389,9 +389,10 @@ int rdecl sigevent_proc(const struct sigevent *evp)
     return -1;
 }
 
-/* sigevent_notification_roottask — kernel-side direct notification to
- * roottask's process channel. Bypasses sigevent_exe()'s SIGEV_NOTIFICATION
- * connection lookup, which resolves ROOTTASK_COID through
+/* notification_roottask — kernel-side direct notification to roottask's process
+ * channel, the body of sigevent_notification_roottask and
+ * sigevent_notification_roottask_reserved. Bypasses sigevent_exe()'s
+ * SIGEV_NOTIFICATION connection lookup, which resolves ROOTTASK_COID through
  * "kernel_threads_prp->chancons[0]".
  *
  * "kernel_threads_prp" is a dangling pseudo-process: roottask.c installs the
@@ -403,12 +404,14 @@ int rdecl sigevent_proc(const struct sigevent *evp)
  *   code     : notification code
  *   priority : notification priority
  *   value    : notification value
+ *   flags    : NOTIFICATION_DELIVER_*_FLAG bits
  * Return value: result of notification_deliver, or ESRCH/EBADF if roottask's
  *               channel can't be located.
  */
-int rdecl sigevent_notification_roottask(int code,
-                                         unsigned priority,
-                                         uintptr_t value)
+static int notification_roottask(int code,
+                                 unsigned priority,
+                                 uintptr_t value,
+                                 unsigned flags)
 {
     process_t *prp;
     void *obj;
@@ -435,5 +438,29 @@ int rdecl sigevent_notification_roottask(int code,
     }
 
     return notification_deliver(chp, priority, code, value,
-                                (intptr_t) RTMUX_SIDE_CHANNEL, 0);
+                                (intptr_t) RTMUX_SIDE_CHANNEL, flags);
+}
+
+int rdecl sigevent_notification_roottask(int code,
+                                         unsigned priority,
+                                         uintptr_t value)
+{
+    return notification_roottask(code, priority, value, 0);
+}
+
+/* sigevent_notification_roottask for a notice backed by a notification_souls
+ * reservation (object_reserve) its source holds: a queued notice draws on the
+ * reserve and never grows the pool, so it cannot fail for want of a soul. A
+ * notice that matches one already queued (same code, value and id) is folded
+ * into it wherever it sits, so a source queues at most one soul at a time and
+ * one reservation covers all its notices; the source keeps the reservation for
+ * as long as it may send. The termination notice of a process uses it, against
+ * the reservation kext_process_create takes.
+ */
+int rdecl sigevent_notification_roottask_reserved(int code,
+                                                  unsigned priority,
+                                                  uintptr_t value)
+{
+    return notification_roottask(code, priority, value,
+                                 NOTIFICATION_DELIVER_RESERVED_FLAG);
 }

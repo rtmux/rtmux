@@ -2194,8 +2194,11 @@ void rdecl thread_destroy(thread_t *thp)
         pid_t pid = prp->pid; /* prp may be freed once roottask is readied */
         int nrc;
 
+        /* The notice draws on the soul the process has held since it was
+         * created (kext_process_create), so it cannot fail for want of one.
+         */
         proc_threads_destroyed(prp, &ev);
-        nrc = sigevent_notification_roottask(
+        nrc = sigevent_notification_roottask_reserved(
             ev.sigev_code, (unsigned) ev.sigev_priority,
             (uintptr_t) ev.sigev_value.sival_int);
 

@@ -13597,13 +13597,96 @@ static bool proc_listed(pid_t pid)
     return true;
 }
 
-/* A child that outlives its parent must still finish exiting. Roottask kept
- * the parent pid recorded at spawn, so once that parent was gone the orphan's
- * exit retried for ever to lock it, holding a pool thread and never leaving the
- * process table.
+/* Print every thread of pid that is not running or ready: state, priority,
+ * syscall, how long blocked and on what. Diagnostic for test_orphan_exit.
  */
-void test_orphan_exit(void)
+static void orphan_dump_threads(pid_t pid, const char *who)
 {
+    char path[32];
+    pthread_t tid = 1;
+    int fd;
+
+    snprintf(path, sizeof path, "/proc/%d", (int) pid);
+    if ((fd = open(path, O_RDONLY)) < 0) {
+        printf("  note  orphan_exit: %s %d: %s\n", who, (int) pid, strerror(errno));
+        return;
+    }
+    {
+        procfs_info pi;
+
+        memset(&pi, 0, sizeof pi);
+        if (devctl(fd, DEVCTL_PROC_INFO, &pi, sizeof pi, NULL) == EOK)
+            printf("  note  orphan_exit: %s %d parent %d flags %#x threads %u chancons %u"
+                   " fdcons %u\n",
+                   who, (int) pid, (int) pi.parent, pi.flags, pi.num_threads,
+                   pi.num_chancons, pi.num_fdcons);
+    }
+    for (int n = 0; n < 128; n++) {
+        procfs_status st = {.tid = tid};
+
+        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK || st.tid < tid)
+            break;
+        printf("  note  orphan_exit: %s %d tid %d state %u prio %u syscall %d blocked %llu ms"
+               " on pid %d chid %d sync %#llx flags %#x\n",
+               who, (int) pid, (int) st.tid, st.state, st.priority, st.syscall,
+               (unsigned long long) (st.nsec_since_block / 1000000ULL),
+               (int) st.blocked.connect.pid, (int) st.blocked.connect.chid,
+               (unsigned long long) st.blocked.sync.sync, st.flags);
+        tid = st.tid + 1;
+    }
+    (void) close(fd);
+}
+
+/* The kernel's flags of pid (RTMUX_FLG_PROC_*), or -1 if procfs cannot say. */
+static long proc_flags(pid_t pid)
+{
+    char path[32];
+    procfs_info pi;
+    int fd;
+    long flags = -1;
+
+    snprintf(path, sizeof path, "/proc/%d", (int) pid);
+    if ((fd = open(path, O_RDONLY)) < 0)
+        return -1;
+    memset(&pi, 0, sizeof pi);
+    if (devctl(fd, DEVCTL_PROC_INFO, &pi, sizeof pi, NULL) == EOK)
+        flags = (long) pi.flags;
+    (void) close(fd);
+    return flags;
+}
+
+/* Wait up to ms for pid to be a zombie; true if it is. */
+static bool proc_zombie_within(pid_t pid, int ms)
+{
+    for (int i = 0; i < ms / 10; i++) {
+        long f = proc_flags(pid);
+
+        if (f >= 0 && (f & RTMUX_FLG_PROC_ZOMBIE))
+            return true;
+        sleep_ms(10);
+    }
+    return false;
+}
+
+/* A child that outlives its parent must still finish exiting.
+ *
+ * zombie_first 0: the parent is reaped first and the orphan then exits.
+ * Roottask kept the parent pid recorded at spawn, so once that parent was gone
+ * the orphan's exit retried for ever to lock it, holding a pool thread and
+ * never leaving the process table.
+ *
+ * zombie_first 1: the orphan exits and is a zombie while its parent, exited
+ * too, is not reaped yet; reaping the parent then hands the zombie to roottask,
+ * and the kernel takes its reap on itself. It cleared the zombie's ZOMBIE flag
+ * and sent roottask the notification through sigevent_proc, which cannot reach
+ * roottask's channel (ESRCH), so the reap was lost and the zombie stayed for
+ * good. A loaded soak turned the first case into this order now and then.
+ */
+static void orphan_exit_case(int zombie_first)
+{
+    const char *name = zombie_first
+                           ? "orphan_exit a zombie handed to roottask is reaped"
+                           : "orphan_exit a child whose parent is gone finishes exiting";
     char *argv[] = {"syscall_testing", "--orphan-exit-mid", NULL};
     posix_spawn_file_actions_t fa;
     int gate[2] = {-1, -1}, rep[2] = {-1, -1}, status = 0, rc, gone = 0;
@@ -13644,17 +13727,34 @@ void test_orphan_exit(void)
         test_fail("orphan_exit fixture", "middle process did not report");
         goto out;
     }
+    if (zombie_first) {
+        /* The middle process exits but is not reaped; the orphan then exits
+         * while its parent is still there, and only then is the parent reaped.
+         */
+        if (!proc_zombie_within(mid, 5000) || !proc_listed(g)) {
+            test_fail("orphan_exit fixture", "middle process did not become a zombie");
+            goto out;
+        }
+        (void) close(gate[1]);
+        gate[1] = -1;
+        if (!proc_zombie_within(g, 5000)) {
+            test_fail("orphan_exit fixture", "the orphan did not become a zombie");
+            goto out;
+        }
+    }
     reaped = waitpid(mid, &status, 0) == mid;
     if (!reaped || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         test_fail("orphan_exit fixture", "middle process did not exit cleanly");
         goto out;
     }
-    if (!proc_listed(g)) {
-        test_fail("orphan_exit fixture", "the orphan is not in /proc");
-        goto out;
+    if (!zombie_first) {
+        if (!proc_listed(g)) {
+            test_fail("orphan_exit fixture", "the orphan is not in /proc");
+            goto out;
+        }
+        (void) close(gate[1]); /* EOF: the orphan reads it and exits */
+        gate[1] = -1;
     }
-    (void) close(gate[1]); /* EOF: the orphan reads it and exits */
-    gate[1] = -1;
     /* kill() already says ESRCH once a process is exiting: ask procfs, which
      * lists the orphan until roottask has destroyed it.
      */
@@ -13663,8 +13763,24 @@ void test_orphan_exit(void)
         if (!gone)
             sleep_ms(50);
     }
-    check(gone, "orphan_exit a child whose parent is gone finishes exiting",
-          "the orphan stayed in the process table");
+    if (!gone) {
+        long ms = 5000;
+
+        /* Tell a slow exit from a stuck one: who is blocked where, and when,
+         * if ever, the orphan leaves.
+         */
+        orphan_dump_threads(g, "orphan");
+        orphan_dump_threads(1, "roottask");
+        for (; ms < 60000 && proc_listed(g); ms += 50)
+            sleep_ms(50);
+        printf("  note  orphan_exit: orphan %d %s after %ld ms\n", (int) g,
+               proc_listed(g) ? "still listed" : "left", ms);
+        if (proc_listed(g)) {
+            orphan_dump_threads(g, "orphan");
+            orphan_dump_threads(1, "roottask");
+        }
+    }
+    check(gone, name, "the orphan stayed in the process table");
     if (!gone)
         (void) kill(g, SIGKILL);
 out:
@@ -13678,6 +13794,12 @@ out:
         if (rep[i] >= 0)
             (void) close(rep[i]);
     }
+}
+
+void test_orphan_exit(void)
+{
+    orphan_exit_case(0);
+    orphan_exit_case(1);
 }
 
 #define SPAWN_HEAP_ROUNDS 2
