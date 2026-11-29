@@ -49,6 +49,7 @@ void test_cputime(void);
 bool wait_thread_state(pthread_t tid, int state);
 void test_nanosleep_1ns_storm(void);
 int rlimit_cpu_child(void);
+int stack_guard_child(int worker);
 int rlimit_inherit_child(void);
 int rlimit_inherit_grandchild(void);
 void test_mutex_owner_death(void);

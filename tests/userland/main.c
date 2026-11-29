@@ -154,16 +154,22 @@ static void *intr_spinner(void *arg)
             test_fail("fault-recovery " #name " spawn",                   \
                       strerror(name##_rc));                                \
         } else {                                                           \
-            int name##_ok =                                               \
-                waitpid(name##_pid, &name##_status, 0) == name##_pid &&    \
-                WIFSIGNALED(name##_status) &&                              \
-                WTERMSIG(name##_status) == (signo);                        \
+            pid_t name##_got = waitpid(name##_pid, &name##_status, 0);    \
+            int name##_ok = name##_got == name##_pid &&                    \
+                            WIFSIGNALED(name##_status) &&                  \
+                            WTERMSIG(name##_status) == (signo);            \
             FAULT_RECOVERY_CHECK(                                          \
                 name, name##_ok,                                           \
                 "faulting child must be reaped with the documented signal"); \
             if (name##_ok)                                                 \
                 FAULT_RECOVERY_EVENT((event), "thread-fatal", arg,         \
                                      "reported-signal");                   \
+            else if (name##_got == name##_pid)                             \
+                printf("fault-recovery " #name ": wait status %#x\n",      \
+                       (unsigned) name##_status);                          \
+            else                                                           \
+                printf("fault-recovery " #name ": waitpid: %s\n",          \
+                       strerror(errno));                                   \
         }                                                                  \
     } while (0)
 
@@ -894,6 +900,11 @@ static void test_fault_recovery_subset(void)
                              "--fault-sigsegv", SIGSEGV);
     FAULT_RECOVERY_SPAWN_SIG(readonly_write_fault, "user-page-fault",
                              "--fault-mprotect-ro", SIGSEGV);
+    /* Stack overflow onto the guard page, main thread then worker. */
+    FAULT_RECOVERY_SPAWN_SIG(main_stack_overflow, "user-page-fault",
+                             "--fault-main-stack-overflow", SIGSEGV);
+    FAULT_RECOVERY_SPAWN_SIG(worker_stack_overflow, "user-page-fault",
+                             "--fault-worker-stack-overflow", SIGSEGV);
     /* RLIMIT_CPU: the kernel ends the spinning child with SIGXCPU. Its report
      * names no address (the harness checks addr=0).
      */
@@ -1744,6 +1755,10 @@ int main(int argc, char *argv[])
         *bad = 0x51525354U;
         return EXIT_FAILURE;
     }
+    if (argc == 2 && !strcmp(argv[1], "--fault-main-stack-overflow"))
+        return stack_guard_child(0);
+    if (argc == 2 && !strcmp(argv[1], "--fault-worker-stack-overflow"))
+        return stack_guard_child(1);
     if (argc == 2 && (!strcmp(argv[1], "--fault-mprotect-ro") ||
                       !strcmp(argv[1], "--mprotect-ro-readable"))) {
         /* Two halves of the page-isolation proof dev-nvme relies on to make its

@@ -2600,6 +2600,51 @@ check_fault_report_bound()
     echo "  OK       ${MODE}: ${lines} '${pattern}' lines for ${events} events (limit ${limit})"
 }
 
+# check_stack_guard_fault LOG KIND: the stack-overflow child of KIND (main or
+# worker) printed the guard below its stack; the kernel's fault report for that
+# pid must name an address inside it, so the overflow faulted on the guard and
+# did not write into the mapping below. The report is rate-limited per call
+# site; the two overflows are the third and fourth user faults of the
+# fault-recovery boot, well inside KPRINTF_RL_BURST, so their lines print.
+check_stack_guard_fault()
+{
+    local log="$1" kind="$2" line pid lo hi addr
+
+    # The first child's: under --laps a later lap's report can be past the
+    # rate limiter's burst and suppressed.
+    line=$(grep -aE "^stack-guard kind=${kind} pid=[0-9]+ lo=[0-9a-f]{16} hi=[0-9a-f]{16}" "$log" |
+           head -n 1)
+    if [ -z "$line" ]; then
+        echo "  FAIL     ${MODE}: no stack-guard line for the ${kind} stack"
+        return 1
+    fi
+    [[ $line =~ pid=([0-9]+)\ lo=([0-9a-f]{16})\ hi=([0-9a-f]{16}) ]]
+    pid=${BASH_REMATCH[1]} lo=${BASH_REMATCH[2]} hi=${BASH_REMATCH[3]}
+    # The first report for that pid within a few lines of its stack-guard
+    # line: the kernel writes to the UART directly and the child through the
+    # console server, so the report can come a little early or late, while a
+    # later child that reuses the pid must not stand in for it.
+    addr=$(awk -v want="$line" -v pid="$pid" '
+        NR == FNR { if (!w && $0 == want) w = FNR; next }
+        FNR > w + 20 { exit }
+        FNR >= w - 20 && match($0, "user fault: pid=" pid " tid=[0-9]+ signo=11 .* addr=[0-9a-f]+ ") {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/.* addr=/, "", s)
+            sub(/ $/, "", s)
+            print s
+            exit
+        }' "$log" "$log")
+    if [ -z "$addr" ]; then
+        echo "  FAIL     ${MODE}: no SIGSEGV report for the ${kind} overflow (pid ${pid})"
+        return 1
+    fi
+    if (( 16#$addr < 16#$lo || 16#$addr >= 16#$hi )); then
+        echo "  FAIL     ${MODE}: ${kind} overflow faulted at ${addr}, outside the guard [${lo}, ${hi})"
+        return 1
+    fi
+    echo "  OK       ${MODE}: ${kind} overflow faulted at ${addr} in the guard [${lo}, ${hi})"
+}
+
 # check_roottask_wait_reports LOG: roottask wait-scan verdict. Each held sync
 # (the fixture prints "slow-server: WITHHOLD n" as it starts one) must produce
 # exactly one "liveness: pid 1 tid <n> REPLY <ms>ms chid=<c>" line with the wait
@@ -3210,6 +3255,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  fault-recovery readonly_write_fault[[:space:]]*$' || return 1
         require_log_patterns "$log" "fault recovery readonly event" \
             '^fault-event event_id=user-page-fault severity=thread-fatal subject=self cause=--fault-mprotect-ro action=reported-signal authority_delta=none[[:space:]]*$' || return 1
+        require_log_patterns_in_order "$log" "stack guard overflow" \
+            '^  PASS  fault-recovery main_stack_overflow[[:space:]]*$' \
+            '^fault-event event_id=user-page-fault severity=thread-fatal subject=self cause=--fault-main-stack-overflow action=reported-signal authority_delta=none[[:space:]]*$' \
+            '^  PASS  fault-recovery worker_stack_overflow[[:space:]]*$' \
+            '^fault-event event_id=user-page-fault severity=thread-fatal subject=self cause=--fault-worker-stack-overflow action=reported-signal authority_delta=none[[:space:]]*$' || return 1
+        check_stack_guard_fault "$log" main || return 1
+        check_stack_guard_fault "$log" worker || return 1
         # --fault-sigsegv stores to address 1: the report names that address,
         # not the signal number.
         require_log_patterns "$log" "fault address" \
@@ -3224,8 +3276,8 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^fault-event event_id=illegal-syscall severity=deny subject=self cause=out-of-range-call action=return-ENOSYS authority_delta=none[[:space:]]*$' \
             '^  PASS  fault-recovery crash_loop[[:space:]]*$' || return 1
         check_fault_report_bound "$log" 'ecall: invalid syscall' 100000 || return 1
-        # Three single faults above, then the crash loop's forty children.
-        check_fault_report_bound "$log" 'user fault: ' 43 || return 1
+        # Five single faults above, then the crash loop's forty children.
+        check_fault_report_bound "$log" 'user fault: ' 45 || return 1
     fi
 
     if [ "$MODE" = "rcu-lookup-measure" ]; then
