@@ -256,4 +256,60 @@ must_fail "netd missing provider metadata" scripts/fu740-netd-smoke.sh \
     --skip-preflight --log "$tmp/netd-no-provider.out" \
     --runner "cat '$tmp/netd-no-provider.log'"
 
+# crash-storm: the board script and the verdict it shares with the QEMU mode.
+# A 6000-child storm has 4800 faults: past the burst, so a report must carry the
+# suppressed count.
+{
+    echo 'crash-storm-board: HiFive Unmatched FU740'
+    echo 'RTMux crash-storm: BEGIN'
+    # The burst of 16 reports (the last says the rest are rate-limited), then
+    # one carrying the suppressed count.
+    i=1
+    while [ "$i" -le 16 ]; do
+        note=
+        [ "$i" -lt 16 ] || note=' (further reports rate-limited)'
+        echo "user fault: pid=$i tid=0 signo=11 code=1 fltno=11 addr=0000000037f7ef50 ip=000000000001a590$note"
+        i=$((i + 1))
+    done
+    echo 'user fault: pid=99 tid=0 signo=4 code=1 fltno=1 addr=0000000000000000 ip=000000000001a594 (999 suppressed, 1016 total)'
+} >"$tmp/crash.log"
+cat >>"$tmp/crash.log" <<'EOF'
+crash-storm: iterations=6000 kinds=5 reaped=6000 heartbeat_policy=fifo heartbeat_priority=50 beats=9000 max_gap_us=21000 gap_bound_us=100000 over_bound=0 max_gap_at=12 max_gap_kind=--fault-sigsegv gauges=settled
+RTMux crash-storm verdict: PASS
+RTMux crash-storm: PASS
+EOF
+
+scripts/fu740-crash-storm.sh --skip-preflight --iterations 6000 \
+    --log "$tmp/crash.out" --runner "cat '$tmp/crash.log'" >/dev/null
+must_fail "crash missing iterations arg" scripts/fu740-crash-storm.sh --iterations
+must_fail "crash bad iterations" scripts/fu740-crash-storm.sh --iterations 0
+must_fail "crash other iteration count" scripts/fu740-crash-storm.sh --skip-preflight \
+    --iterations 5000 --log "$tmp/crash-n.out" --runner "cat '$tmp/crash.log'"
+for bad in 's/max_gap_us=21000/max_gap_us=140000/' 's/gauges=settled/gauges=off/' \
+           's/reaped=6000/reaped=5999/' 's/ (999 suppressed, 1016 total)//' \
+           's/verdict: PASS/verdict: FAIL/' '/crash-storm-board:/d' \
+           's/^RTMux crash-storm: BEGIN/FATAL: thread exited/' \
+           's/gap_bound_us=100000/gap_bound_us=1000000/; s/max_gap_us=21000/max_gap_us=140000/' \
+           's/beats=9000/beats=0/' 's/heartbeat_policy=fifo/heartbeat_policy=other/' \
+           's/heartbeat_priority=50/heartbeat_priority=10/' \
+           's/^RTMux crash-storm: PASS/RTMux crash-storm: FAIL\nRTMux crash-storm: PASS/' \
+           '/^user fault:/d' 's/^RTMux crash-storm: BEGIN/&\n=== CRASH DUMP ===/' \
+           's/^RTMux crash-storm: BEGIN/&\nRT:CRASH pid=1/'; do
+    sed "$bad" "$tmp/crash.log" >"$tmp/crash-bad.log"
+    must_fail "crash log: $bad" scripts/fu740-crash-storm.sh --skip-preflight \
+        --iterations 6000 --log "$tmp/crash-bad.out" --runner "cat '$tmp/crash-bad.log'"
+done
+# More 'user fault:' lines than the rate limit lets through.
+{
+    sed '/^crash-storm: iterations/,$d' "$tmp/crash.log"
+    i=0
+    while [ "$i" -lt 30 ]; do
+        echo "user fault: pid=$i tid=0 signo=11"
+        i=$((i + 1))
+    done
+    sed -n '/^crash-storm: iterations/,$p' "$tmp/crash.log"
+} >"$tmp/crash-flood.log"
+must_fail "crash report flood" scripts/fu740-crash-storm.sh --skip-preflight \
+    --iterations 6000 --log "$tmp/crash-flood.out" --runner "cat '$tmp/crash-flood.log'"
+
 echo "fu740-smoke-test: PASS"

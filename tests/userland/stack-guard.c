@@ -131,7 +131,7 @@ static int refused(uintptr_t va, const char *kind, const char *what)
 }
 
 /* Find, check and print the guard, then overflow. Returns only on failure. */
-static int stack_guard_overflow(const char *kind)
+static int stack_guard_overflow(const char *kind, int quiet)
 {
     uintptr_t lo = 0, hi = 0;
     uintptr_t sp = (uintptr_t) __builtin_frame_address(0);
@@ -148,28 +148,30 @@ static int stack_guard_overflow(const char *kind)
      */
     if (!refused((sp & ~(uintptr_t) (__PAGESIZE - 1)) | (uintptr_t) 1 << 39, kind, "alias"))
         return GUARD_ALIAS;
-    printf("stack-guard kind=%s pid=%d lo=%016lx hi=%016lx\n", kind, (int) getpid(),
-           (unsigned long) lo, (unsigned long) hi);
-    (void) fflush(stdout);
+    if (!quiet) {
+        printf("stack-guard kind=%s pid=%d lo=%016lx hi=%016lx\n", kind, (int) getpid(),
+               (unsigned long) lo, (unsigned long) hi);
+        (void) fflush(stdout);
+    }
     (void) overflow_recurse(0);
     return GUARD_RETURNED;
 }
 
 static void *worker_overflow(void *arg)
 {
-    (void) arg;
-    return (void *) (intptr_t) stack_guard_overflow("worker");
+    return (void *) (intptr_t) stack_guard_overflow("worker", arg != NULL);
 }
 
-int stack_guard_child(int worker)
+/* quiet: leave out the guard line, for a storm that runs the child many times. */
+int stack_guard_child(int worker, int quiet)
 {
     pthread_t tid;
     void *ret = NULL;
 
     if (!worker)
-        return stack_guard_overflow("main");
+        return stack_guard_overflow("main", quiet);
     /* Default attributes: the guard is the one pthread_attr_init sets. */
-    if (pthread_create(&tid, NULL, worker_overflow, NULL) != EOK)
+    if (pthread_create(&tid, NULL, worker_overflow, quiet ? &tid : NULL) != EOK)
         return GUARD_THREAD;
     (void) pthread_join(tid, &ret);
     return (int) (intptr_t) ret;

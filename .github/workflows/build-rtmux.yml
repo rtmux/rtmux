@@ -207,6 +207,10 @@ jobs:
           - name: spawn-storm
             run: make check-spawn-storm
             experimental: true
+          # The heartbeat-gap bound is a timing figure on a shared runner.
+          - name: crash-storm
+            run: make check-crash-storm
+            experimental: true
           - name: spawn-storm-200
             run: CPUS=4 ./scripts/qemu-regress.sh --mode spawn-storm --procs 200 --timeout 900
             experimental: true

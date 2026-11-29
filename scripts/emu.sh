@@ -285,12 +285,27 @@ CMDLINE="-Dsbi $EXTRA_CMDLINE mainfs=$MAINFS_DEV"
 # so guest-visible timing does not depend on how the host schedules QEMU. The
 # RTC follows the same clock. Harts then interleave at translation-block
 # boundaries only, so this mode is for timing checks, not for finding races.
+#
+# EMU_TCG_TB_SIZE=<MiB> sets the size of TCG's translation cache. When the cache
+# fills, QEMU flushes it whole and every hart stops while it re-translates: a
+# guest-invisible stall that grows with the cache (about 150 ms at the default,
+# 270 ms at 2048 MiB, under 41 ms at 256 MiB, measured under crash-storm, which
+# keeps translating new process images). A timing check that spawns that much
+# code sets a smaller cache.
+tcg_opts=
+if [[ -n "${EMU_TCG_TB_SIZE:-}" ]]; then
+    if [[ ! "$EMU_TCG_TB_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+        echo "EMU_TCG_TB_SIZE must be a size in MiB" >&2
+        exit 1
+    fi
+    tcg_opts=",tb-size=${EMU_TCG_TB_SIZE}"
+fi
 if [[ -n "${EMU_ICOUNT:-}" ]]; then
-    add_qemu_opts -accel tcg,thread=single \
+    add_qemu_opts -accel "tcg,thread=single${tcg_opts}" \
         -icount "shift=${EMU_ICOUNT},sleep=off" -rtc clock=vm
 else
     # One host thread per hart, for SMP debugging.
-    add_qemu_opts -accel tcg,thread=multi
+    add_qemu_opts -accel "tcg,thread=multi${tcg_opts}"
 fi
 
 enforce_headless_qemu_opts

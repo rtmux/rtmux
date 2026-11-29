@@ -333,11 +333,59 @@ int test_wait_flag(atomic_int *flag, int want, int ms)
     return atomic_load(flag) >= want;
 }
 
+/* A caught signal interrupts a blocking reap without consuming the child, so
+ * the wait is retried until it returns pid or another error.
+ */
+pid_t test_waitpid(pid_t pid, int *status)
+{
+    pid_t got;
+
+    do
+        got = waitpid(pid, status, 0);
+    while (got == -1 && errno == EINTR);
+    return got;
+}
+
 /* Arm a timeout for the calling thread's next receive. */
 void test_receive_within(uint64_t ns)
 {
     (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL, &ns,
                            NULL);
+}
+
+uint64_t test_mono_ns(void)
+{
+    struct timespec ts;
+
+    (void) clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+void test_nap_ns(uint64_t ns)
+{
+    struct timespec ts = {.tv_sec = (time_t) (ns / 1000000000ULL),
+                          .tv_nsec = (long) (ns % 1000000000ULL)};
+
+    (void) nanosleep(&ts, NULL);
+}
+
+int test_start_thread(pthread_t *tid, int policy, int prio, void *(*fn)(void *), void *arg)
+{
+    pthread_attr_t attr;
+    struct sched_param sp = {.sched_priority = prio};
+    int rc;
+
+    rc = pthread_attr_init(&attr);
+    if (rc == EOK)
+        rc = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    if (rc == EOK)
+        rc = pthread_attr_setschedpolicy(&attr, policy);
+    if (rc == EOK)
+        rc = pthread_attr_setschedparam(&attr, &sp);
+    if (rc == EOK)
+        rc = pthread_create(tid, &attr, fn, arg);
+    (void) pthread_attr_destroy(&attr);
+    return rc;
 }
 
 /* Keep the observer process alive through the injected window. Reaping an

@@ -15,6 +15,8 @@ TIMEOUT_SET=0
 REPEAT=1
 LAPS=
 PROCS=
+CRASH_ITERATIONS=5000
+CRASH_ITERATIONS_SET=0
 # QEMU_REGRESS_GDB_ON_TIMEOUT=1 is --gdb-on-timeout for a caller (CI) that
 # cannot pass the flag through its make targets.
 GDB_ON_TIMEOUT=${QEMU_REGRESS_GDB_ON_TIMEOUT:-0}
@@ -583,6 +585,8 @@ Options:
   --mode NAME       Guest rtmux.run mode: syscall-testing,
                     posix-cap-boundary, loader-negative, syscall-testing-disk,
                     spawn-storm (8x100 concurrent posix_spawn),
+                    crash-storm (5000 crashing children of five kinds under a
+                    10 ms heartbeat; scripts/crash-storm-check.sh),
                     pci-nvme-smoke, rt-check, leak-gate (opt-in killspawn + laps),
                     version-skew (kernel and initramfs from two trees; expects one
                     "version skew:" line),
@@ -687,6 +691,8 @@ Options:
                     'lap=<n> PASS' lines; a mode that never runs the suite
                     prints none and fails. Not serial-unblock, whose input the
                     host sends once per boot
+  --crash-iterations N
+                    crash-storm: crashing children per storm (default 5000)
   --procs N         spawn-storm: keep N idle processes alive across the storm
                     (guest rtmux.spawn_procs=N) and print the kernel's teardown
                     cost (pshut) and longest interrupts-off window (irqoff)
@@ -1529,6 +1535,11 @@ while [ $# -gt 0 ]; do
             PROCS="$2"
             shift 2
             ;;
+        --crash-iterations)
+            CRASH_ITERATIONS="$2"
+            CRASH_ITERATIONS_SET=1
+            shift 2
+            ;;
         --keep-logs)
             KEEP_LOGS=1
             shift
@@ -1585,6 +1596,25 @@ case "$LAPS" in
         ;;
 esac
 
+case "$CRASH_ITERATIONS" in
+    *[!0-9]* | "")
+        echo "qemu-regress: --crash-iterations needs a positive integer" >&2
+        exit 2
+        ;;
+esac
+if [ "$CRASH_ITERATIONS_SET" -eq 1 ] && [ "$MODE" != "crash-storm" ]; then
+    echo "qemu-regress: --crash-iterations is only valid with --mode crash-storm" >&2
+    exit 2
+fi
+# Normalize (the guest echoes the parsed count, which the verdict compares) and
+# bound it by the guest's atoi() into an int.
+CRASH_ITERATIONS=$(printf '%s' "$CRASH_ITERATIONS" | sed 's/^0*//')
+if [ -z "$CRASH_ITERATIONS" ] || [ "${#CRASH_ITERATIONS}" -gt 10 ] ||
+   [ "$CRASH_ITERATIONS" -gt 2147483647 ]; then
+    echo "qemu-regress: --crash-iterations is 1 to 2147483647" >&2
+    exit 2
+fi
+
 case "$PROCS" in
     "") ;;
     *[!0-9]*)
@@ -1605,6 +1635,14 @@ case "$PROCS" in
         fi
         ;;
 esac
+
+# crash-storm spawns thousands of fresh images, so TCG's translation cache keeps
+# filling; each whole-cache flush stops every hart for a time that grows with the
+# cache, and at QEMU's default it outlasts the heartbeat bound (see EMU_TCG_TB_SIZE
+# in scripts/emu.sh). A smaller cache flushes more often, each time briefly.
+if [ "$MODE" = "crash-storm" ]; then
+    export EMU_TCG_TB_SIZE="${EMU_TCG_TB_SIZE:-256}"
+fi
 
 # leak-gate (opt-in) runs killspawn and then LAPS suite laps; default 3 laps.
 if [ "$MODE" = "leak-gate" ]; then
@@ -1627,7 +1665,7 @@ fi
 # regex (boot/pci-nvme-smoke's '^login:', sh-posix's anchored suite marker).
 PASS_GREP=-F
 case "$MODE" in
-    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm)
+    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm|crash-storm)
         BEGIN_MARKER="RTMux ${MODE}: BEGIN"
         PASS_MARKER="RTMux ${MODE}: PASS"
         FAIL_MARKER="RTMux ${MODE}: FAIL"
@@ -2805,6 +2843,9 @@ run_one()
     if [ -n "$LAPS" ]; then
         cmd+=("rtmux.laps=${LAPS}")
     fi
+    if [ "$MODE" = "crash-storm" ]; then
+        cmd+=("rtmux.crash_iterations=${CRASH_ITERATIONS}")
+    fi
     if [ -n "$PROCS" ]; then
         cmd+=("rtmux.spawn_procs=${PROCS}")
         # Each resident /bin/cat takes about 1.6 MiB of physical memory, so the
@@ -3218,6 +3259,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
 
     if [ "$MODE" = "roottask-wait-watch" ]; then
         check_roottask_wait_reports "$log" || return 1
+    fi
+
+    if [ "$MODE" = "crash-storm" ]; then
+        scripts/crash-storm-check.sh "$log" "$CRASH_ITERATIONS" || {
+            echo "  FAIL     crash-storm verdict"
+            return 1
+        }
     fi
 
     if [ "$MODE" = "spawn-storm" ]; then

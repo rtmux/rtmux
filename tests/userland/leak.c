@@ -75,6 +75,7 @@ static long kstats_get(const char *snap, const char *key)
 
 static const char *const gauges[] = {"thread", "connect", "channel", "process"};
 #define NGAUGE (sizeof gauges / sizeof gauges[0])
+_Static_assert(NGAUGE == LEAK_GAUGES, "test.h LEAK_GAUGES names these gauges");
 
 static void *killspawn_idle(void *arg)
 {
@@ -178,8 +179,11 @@ static const char *killspawn_round(const int *pfd)
     return why;
 }
 
+enum { GAUGES_UNREADABLE = -2 };
+
 /* Poll until every gauge equals base; on timeout report the first that differs
- * and return its index, else -1.
+ * and return its index, else -1. A failed sample is GAUGES_UNREADABLE, not a
+ * gauge.
  */
 static int gauges_settle(int fd, const long *base, long *now)
 {
@@ -187,7 +191,7 @@ static int gauges_settle(int fd, const long *base, long *now)
         int bad = -1;
 
         if (gauge_sample(fd, now) != 0)
-            return 0;
+            return GAUGES_UNREADABLE;
         for (size_t i = 0; i < NGAUGE && bad < 0; i++)
             if (now[i] != base[i])
                 bad = (int) i;
@@ -195,6 +199,32 @@ static int gauges_settle(int fd, const long *base, long *now)
             return bad;
         ms_sleep(KS_POLL_MS);
     }
+}
+
+/* The killspawn gauges for another storm (crash-storm): sample them into base
+ * (at least LEAK_GAUGES longs), then wait for them to return to it. The settle
+ * returns NULL, or the name of the first gauge still off with its values in
+ * *was and *now.
+ */
+int leak_gauges_sample(int fd, long *base)
+{
+    return gauge_sample(fd, base);
+}
+
+const char *leak_gauges_settle(int fd, const long *base, long *was, long *now)
+{
+    long cur[NGAUGE];
+    int bad = gauges_settle(fd, base, cur);
+
+    if (bad == GAUGES_UNREADABLE) {
+        *was = *now = -1;
+        return "unreadable";
+    }
+    if (bad < 0)
+        return NULL;
+    *was = base[bad];
+    *now = cur[bad];
+    return gauges[bad];
 }
 
 /* name_attach() makes a CHF_DISCONNECT channel: the server side of each client
@@ -274,6 +304,10 @@ static void test_killspawn(void)
         if ((why = killspawn_round(pfd)))
             break;
         bad = gauges_settle(fd, base, now);
+        if (bad == GAUGES_UNREADABLE) {
+            why = "kstats unreadable";
+            break;
+        }
         if (bad >= 0) {
             printf("killspawn: gauge %s base=%ld now=%ld round=%d\n", gauges[bad],
                    base[bad], now[bad], round);

@@ -49,7 +49,7 @@ void test_cputime(void);
 bool wait_thread_state(pthread_t tid, int state);
 void test_nanosleep_1ns_storm(void);
 int rlimit_cpu_child(void);
-int stack_guard_child(int worker);
+int stack_guard_child(int worker, int quiet);
 int rlimit_inherit_child(void);
 int rlimit_inherit_grandchild(void);
 void test_mutex_owner_death(void);
@@ -106,12 +106,23 @@ int inject_run(const char *a1, const char *a2, const char *a3);
 int test_thread_blocked(pthread_t tid, int state);
 int test_chan_open(unsigned flags, int *chid, int *coid);
 int test_wait_flag(atomic_int *flag, int want, int ms);
+/* Reap pid as waitpid with no options does, retrying when a caught signal
+ * interrupts the wait.
+ */
+pid_t test_waitpid(pid_t pid, int *status);
 /* Arm a roottask debug window (_PROC_JOBCTL_DEBUG, CONFIG_DEBUG_INJECT): where
  * is a PGRP_WINDOW_* site, ms how long the next operation there is held; with
  * PGRP_WINDOW_ACTIVE, whether window ms is open now. 1 on success.
  */
 int test_window_arm(unsigned where, unsigned ms);
 void test_receive_within(uint64_t ns);
+/* CLOCK_MONOTONIC in ns, and a nanosleep of ns. */
+uint64_t test_mono_ns(void);
+void test_nap_ns(uint64_t ns);
+/* Start fn(arg) on a thread with its own policy and priority, not inherited.
+ * Returns the pthread error.
+ */
+int test_start_thread(pthread_t *tid, int policy, int prio, void *(*fn)(void *), void *arg);
 int test_reply_claim(void);
 int test_kill_slow_reap(void);
 int slow_reap_child(void);
@@ -182,6 +193,13 @@ int killspawn_child(const char *fd_arg);
 void test_orphan_send_kill(void);
 int gauge_child(int argc, char **argv);
 int leak_lap_check(int lap);
+/* The kernel object gauges killspawn tracks (thread, connect, channel,
+ * process), for another storm to compare before and after.
+ */
+#define LEAK_GAUGES 4
+int leak_gauges_sample(int fd, long *base);
+const char *leak_gauges_settle(int fd, const long *base, long *was, long *now);
+int crash_storm(int iterations);
 void leak_suite_delta(int lap, const char *suite);
 
 /* Malformed-user-pointer test helpers, shared by the negative suites.

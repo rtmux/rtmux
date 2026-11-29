@@ -6321,21 +6321,6 @@ static void *kw_target(void *raw)
     return NULL;
 }
 
-static int kw_make(pthread_t *th, int prio, void *(*fn)(void *), void *arg)
-{
-    pthread_attr_t attr;
-    struct sched_param sp = {.sched_priority = prio};
-    int rc;
-
-    pthread_attr_init(&attr);
-    pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
-    pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
-    pthread_attr_setschedparam(&attr, &sp);
-    rc = pthread_create(th, &attr, fn, arg);
-    pthread_attr_destroy(&attr);
-    return rc;
-}
-
 /* Hart 1's high spinner: creates the target there (so it waits READY on hart
  * 1's queue), then spins until told to stop.
  */
@@ -6344,7 +6329,7 @@ static void *kw_s1(void *raw)
     struct kw *w = raw;
 
     (void) kw_pin(1U << 1, w->t_mask);
-    w->t_made = kw_make(&w->t, KW_LOW, kw_target, w) == EOK ? 1 : -1;
+    w->t_made = test_start_thread(&w->t, SCHED_FIFO, KW_LOW, kw_target, w) == EOK ? 1 : -1;
     while (!atomic_load(&w->stop_s1))
         ;
     return NULL;
@@ -6406,7 +6391,7 @@ static void kw_reprio_stop(struct kw_serve *k)
     bool ready = false, armed = false, stopped = false, frozen = false;
 
     w = (struct kw) {.t_mask = 1U << 1};
-    if (kw_make(&s1, KW_HIGH, kw_s1, &w) != EOK) {
+    if (test_start_thread(&s1, SCHED_FIFO, KW_HIGH, kw_s1, &w) != EOK) {
         test_fail(what, "spinner");
         return;
     }
@@ -6482,7 +6467,7 @@ static void *kw_rr_waker(void *raw)
 static bool kw_rr_spin(struct kw *w, pthread_t *s1)
 {
     atomic_store(&w->stop_s1, 0);
-    if (kw_make(s1, KW_HIGH, kw_s1_spin, w) != EOK)
+    if (test_start_thread(s1, SCHED_FIFO, KW_HIGH, kw_s1_spin, w) != EOK)
         return false;
     sleep_ms(50);
     return true;
@@ -6511,8 +6496,8 @@ static void kw_ready_reprio(struct kw_serve *k)
         return;
     }
     (void) kw_pin(1U, 1U << 1); /* both live on hart 1 */
-    if (kw_make(&t.tid, KW_LOW, kw_rr_target, &t) != EOK ||
-        kw_make(&u.tid, KW_LOW, kw_rr_target, &u) != EOK) {
+    if (test_start_thread(&t.tid, SCHED_FIFO, KW_LOW, kw_rr_target, &t) != EOK ||
+        test_start_thread(&u.tid, SCHED_FIFO, KW_LOW, kw_rr_target, &u) != EOK) {
         (void) kw_pin(1U, ~0U);
         test_fail(what, "fixture: threads");
         return;
@@ -6580,7 +6565,8 @@ static void kw_steal(struct kw_serve *k, bool stop)
     bool ready = false, armed = false, taken = false, poked = false, ok = true;
 
     w = (struct kw) {.t_mask = (1U << 1) | (1U << 2)};
-    if (kw_make(&s2, KW_HIGH, kw_s2, &w) != EOK || kw_make(&s1, KW_HIGH, kw_s1, &w) != EOK) {
+    if (test_start_thread(&s2, SCHED_FIFO, KW_HIGH, kw_s2, &w) != EOK ||
+        test_start_thread(&s1, SCHED_FIFO, KW_HIGH, kw_s1, &w) != EOK) {
         test_fail(what, "spinners");
         return;
     }

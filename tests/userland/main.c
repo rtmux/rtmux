@@ -1793,10 +1793,18 @@ int main(int argc, char *argv[])
         *bad = 0x51525354U;
         return EXIT_FAILURE;
     }
-    if (argc == 2 && !strcmp(argv[1], "--fault-main-stack-overflow"))
-        return stack_guard_child(0);
-    if (argc == 2 && !strcmp(argv[1], "--fault-worker-stack-overflow"))
-        return stack_guard_child(1);
+    if ((argc == 2 || (argc == 3 && !strcmp(argv[2], "--quiet"))) &&
+        (!strcmp(argv[1], "--fault-main-stack-overflow") ||
+         !strcmp(argv[1], "--fault-worker-stack-overflow")))
+        return stack_guard_child(!strcmp(argv[1], "--fault-worker-stack-overflow"), argc == 3);
+    if (argc == 2 && !strcmp(argv[1], "--fault-abort"))
+        abort(); /* the default disposition: the parent must see SIGABRT */
+    if (argc == 2 && !strcmp(argv[1], "--fault-illegal")) {
+        __asm__ volatile(".4byte 0"); /* all-zero is a reserved, illegal encoding */
+        return EXIT_FAILURE;
+    }
+    if (argc == 3 && !strcmp(argv[1], "--crash-storm") && atoi(argv[2]) > 0)
+        return crash_storm(atoi(argv[2]));
     if (argc == 2 && (!strcmp(argv[1], "--fault-mprotect-ro") ||
                       !strcmp(argv[1], "--mprotect-ro-readable"))) {
         /* Two halves of the page-isolation proof dev-nvme relies on to make its
