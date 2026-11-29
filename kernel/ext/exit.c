@@ -67,8 +67,8 @@ int exit_ready_stopped(thread_t *thp)
 /* exit_pass_thread — the thread in slot tid of prp that a destroy pass may act
  * on, or NULL.
  *
- * The slot is read under vec_slock: a vector_add that grows the vector frees
- * the old slot array under that lock. A thread that thread_create is still
+ * The slot is read under vec_slock, which a vector_add that grows the vector
+ * holds while it replaces the slot array. A thread that thread_create is still
  * setting up (CREATING, see thread_destroy) is left to its creator and may not
  * yet be counted active: *creating is set for it, so the pass asks to be made
  * again rather than report the threads gone. The creator holds nothing a pass

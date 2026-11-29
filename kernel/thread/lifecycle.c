@@ -1173,6 +1173,20 @@ int rdecl kernel_thread_create(void (*entry)(void *),
     return EOK;
 }
 
+/* Mark thp's slot in its process's thread vector invalid (flag 1) or valid (0)
+ * for lookups. Under vec_slock, the lock of vector_add: a grow copies the slot
+ * array and then publishes the copy, so a flag stored into the old array
+ * between the two was lost. A thread whose birth lost the clear stayed invalid
+ * for good, and every reply to it failed (lookup_rcvid found no thread), so its
+ * first blocking send never returned.
+ */
+static void thread_slot_flag(process_t *prp, thread_t *thp, int flag)
+{
+    kspinlock_lock(&prp->vec_slock);
+    (void) vector_flag(&prp->threads, thp->tid, flag);
+    kspinlock_unlock(&prp->vec_slock);
+}
+
 /* Create a new thread.
  *
  * Allocates and initializes a thread_t (address space, priority, scheduler
@@ -1514,7 +1528,7 @@ int rdecl thread_create(thread_t *act,
     __atomic_add_fetch(&prp->num_active_threads, 1, __ATOMIC_ACQ_REL);
 
     /* Make thread lookups invalid */
-    vector_flag(&prp->threads, thp->tid, 1);
+    thread_slot_flag(prp, thp, 1);
     _TRACE_TH_EMIT_CREATE(thp);
 
     /* Pinned until the CREATING mark is off. Once readied the thread may run,
@@ -1869,7 +1883,7 @@ void rdecl thread_destroy(thread_t *thp)
         }
 
         /* Make thread lookups invalid */
-        vector_flag(&prp->threads, thp->tid, 1);
+        thread_slot_flag(prp, thp, 1);
 
         /* If there is still active threads retarget valid_thp.
          *
@@ -2428,7 +2442,7 @@ void rdecl thread_specret(thread_t *thp)
     }
 
     /* Make thread lookups valid */
-    vector_flag(&thp->process->threads, thp->tid, 0);
+    thread_slot_flag(thp->process, thp, 0);
     thp->args.wa.attr = 0;
 
     if (get_active_thread(get_cpunum()) != thp) {

@@ -335,8 +335,7 @@ static thread_t *sync_lookup_owner_pin(unsigned long owner_word)
 
     rcu_read_lock(&process_rcu);
     rcu_read_lock(&tthread_rcu);
-    if (id && id < process_vector.nentries &&
-        (prp = VECP(prp, &process_vector, id)) &&
+    if (id && (prp = vector_lookup(&process_vector, (unsigned) id)) &&
         (prp->pid & RTMUX_SYNC_OWNER_PID_MASK) == pid) {
         thp = vector_lookup(&prp->threads, (unsigned) tid);
         if (thp && (thp->tid != (uint32_t) tid || tthread_pin(thp) != EOK))

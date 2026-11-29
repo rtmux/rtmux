@@ -49,11 +49,10 @@ process_t *rdecl lookup_pid(pid_t pid)
 process_t *rdecl lookup_pid_rcu(pid_t pid)
 {
     process_t *prp;
-    unsigned id;
 
     rcu_sched_read_lock();
-    if ((id = PINDEX(pid)) < process_vector.nentries &&
-        VECP(prp, &process_vector, id) && prp->pid == pid) {
+    if ((prp = vector_lookup(&process_vector, (unsigned) PINDEX(pid))) &&
+        prp->pid == pid) {
         return prp; /* caller closes the RCU read section */
     }
     return NULL; /* caller still closes the RCU read section */

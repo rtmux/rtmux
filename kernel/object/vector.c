@@ -5,7 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#ifndef KERNEL_VECTOR_HOST_TEST
 #include <core/globals.h>
+#endif
 
 #if defined(CONFIG_DEBUG_VECTOR) && !defined(NDEBUG)
 static void check_vec(vector_t *vec)
@@ -66,15 +68,23 @@ static void check_vec(vector_t *vec)
 #define CHECK_VEC(v)
 #endif
 
+/* A grow replaces the slot array (vector_add) while lookups that take no lock
+ * run on other harts: lookup_rcvid, lookup_pid_rcu, the owner lookup of a
+ * contended mutex. Such a lookup reads the size before the array, each acquire,
+ * so a size that includes the new slots comes with the array that has them; an
+ * older size with either array names only slots both hold. The array it read
+ * stays allocated for the rest of its kernel call (vector_retire).
+ */
 void *rdecl vector_lookup(vector_t *vec, unsigned id)
 {
+    void **slots;
     void *ptr;
 
-    if (vec && id < vec->nentries) {
-        return VECP(ptr, vec, id);
-    }
-
-    return NULL;
+    if (!vec || id >= __atomic_load_n(&vec->nentries, __ATOMIC_ACQUIRE))
+        return NULL;
+    slots = __atomic_load_n(&vec->vector, __ATOMIC_ACQUIRE);
+    ptr = __atomic_load_n(&slots[id], __ATOMIC_RELAXED);
+    return ((uintptr_t) ptr & 3) ? NULL : ptr;
 }
 
 
@@ -112,6 +122,57 @@ void *rdecl vector_search(vector_t *vec, unsigned id, unsigned *found)
 }
 
 
+/* A slot array a grow replaced, waiting out an RCU-sched grace period before it
+ * is freed: a lookup that takes no lock may still be reading it. Freed at once,
+ * the array went back to the heap under such a lookup, which then found a live
+ * thread or connection missing. A reply whose rcvid lookup missed so was lost
+ * (ESRCH to the server, its client left reply-blocked for good), and a
+ * contended mutex whose owner lookup missed was failed as having a dead owner.
+ */
+struct vector_retired {
+    struct vector_retired *next;
+    void *array;
+    size_t size;
+};
+
+/* Retired arrays, pushed by vector_add and taken whole by
+ * rcu_sched_synchronize, so no lock is needed: a push races only the take.
+ */
+static struct vector_retired *vector_retired_list;
+
+static void vector_retire(struct vector_retired *rec, void *array, size_t size)
+{
+    struct vector_retired *head =
+        __atomic_load_n(&vector_retired_list, __ATOMIC_RELAXED);
+
+    rec->array = array;
+    rec->size = size;
+    do {
+        rec->next = head;
+    } while (!__atomic_compare_exchange_n(&vector_retired_list, &head, rec, 1,
+                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
+/* Take every array retired so far. rcu_sched_synchronize takes them before it
+ * waits and frees them after (vector_retired_free): a lookup that could still
+ * read one began before the array was replaced, so the wait covers it.
+ */
+struct vector_retired *rdecl vector_retired_take(void)
+{
+    return __atomic_exchange_n(&vector_retired_list, NULL, __ATOMIC_ACQ_REL);
+}
+
+void rdecl vector_retired_free(struct vector_retired *rec)
+{
+    while (rec) {
+        struct vector_retired *next = rec->next;
+
+        _sfree(rec->array, rec->size);
+        _sfree(rec, sizeof *rec);
+        rec = next;
+    }
+}
+
 /* The bottom bit of a pointer in the vector table vec->vector[n] is used as
  * follows:
  *
@@ -126,6 +187,7 @@ int rdecl vector_add(vector_t *vec, void *object, unsigned index)
 {
     unsigned nentries, inc;
     void *ptr, *optr, **prev, **cur;
+    struct vector_retired *rec;
     ptrdiff_t adjust;
 
     /* all objects must be 32-bit aligned */
@@ -170,15 +232,23 @@ int rdecl vector_add(vector_t *vec, void *object, unsigned index)
 
     /* Note: since we need to fix up the entries, we cannot simply realloc a
      * bigger vector as this leave the vectors inconsistent (think timers firing
-     * from the clock handler) See PR 24407.
+     * from the clock handler) See PR 24407. The old array, if any, outlives
+     * this call (vector_retire): take its record first, so that nothing can
+     * fail once the new array is in place.
      */
+    optr = vec->vector;
+    rec = optr ? _smalloc(sizeof *rec) : NULL;
+    if (optr && !rec)
+        return -1;
     ptr = _scalloc(nentries * sizeof(void *));
 
     if (!ptr) {
+        if (rec)
+            _sfree(rec, sizeof *rec);
         return -1;
     }
-    optr = vec->vector;
-    memcpy(ptr, optr, vec->nentries * sizeof(void *));
+    if (optr)
+        memcpy(ptr, optr, vec->nentries * sizeof(void *));
 
     /* Since we always allocate a new vector, we must fixup the freelist since
      * it runs through it.
@@ -193,10 +263,13 @@ int rdecl vector_add(vector_t *vec, void *object, unsigned index)
     for (prev = &vec->free; VECAND(*prev, ~3); prev = VECAND(*prev, ~3)) {
         *(intptr_t *) prev += adjust;
     }
-    /* This is safe since any IRQ code will only reference valid entries */
-    vec->vector = ptr;
-    /* We can now free the old vector */
-    _sfree(optr, vec->nentries * sizeof(void *));
+
+    /* Publish the filled array; a lookup that took the old one keeps reading it
+     * until the grace period frees it, and finds every slot it had.
+     */
+    __atomic_store_n(&vec->vector, ptr, __ATOMIC_RELEASE);
+    if (optr)
+        vector_retire(rec, optr, vec->nentries * sizeof(void *));
 
     /* Link all the new slots in the extended vector. Bottom bit indicates it is
      * on the free list.
@@ -209,7 +282,7 @@ int rdecl vector_add(vector_t *vec, void *object, unsigned index)
 
     /* Update the vector info for the new size and possible location. */
     vec->nfree += (uint16_t) (nentries - vec->nentries);
-    vec->nentries = (uint16_t) nentries;
+    __atomic_store_n(&vec->nentries, (uint16_t) nentries, __ATOMIC_RELEASE);
 
     /* Now that we have grown the vector the add can't fail! */
     return object ? vector_add(vec, object, index) : (int) index;
