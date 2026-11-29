@@ -15,6 +15,10 @@ TIMEOUT_SET=0
 REPEAT=1
 LAPS=
 PROCS=
+SOAK_HOURS=
+SOAK_MINUTES=
+SOAK_INTERVAL=60
+SOAK_INTERVAL_SET=0
 CRASH_ITERATIONS=5000
 CRASH_ITERATIONS_SET=0
 # QEMU_REGRESS_GDB_ON_TIMEOUT=1 is --gdb-on-timeout for a caller (CI) that
@@ -592,6 +596,9 @@ Options:
                     server-fault containment scenario; CPUS=4 by default;
                     scripts/rt-abuse-check.py), rt-abuse-instr (the same with
                     CONFIG_INSTRUMENTATION=y),
+                    soak (the full suite in laps under rt-abuse's periodic task,
+                    with a resource census every minute, for --hours or
+                    --minutes, or for --laps laps; scripts/soak-check.py),
                     pci-nvme-smoke, rt-check, leak-gate (opt-in killspawn + laps),
                     version-skew (kernel and initramfs from two trees; expects one
                     "version skew:" line),
@@ -699,6 +706,12 @@ Options:
                     whose checker judges one run
   --crash-iterations N
                     crash-storm: crashing children per storm (default 5000)
+  --hours N, --minutes N
+                    soak: start no lap after N hours (or minutes); the lap in
+                    progress then finishes. Without either, soak needs --laps
+  --soak-interval S soak: seconds between census samples (default 60; at most
+                    what soak-check.py --max-interval prints, 66 s for its
+                    10-minute rolling windows)
   --procs N         spawn-storm: keep N idle processes alive across the storm
                     (guest rtmux.spawn_procs=N) and print the kernel's teardown
                     cost (pshut) and longest interrupts-off window (irqoff)
@@ -1581,6 +1594,19 @@ while [ $# -gt 0 ]; do
             CRASH_ITERATIONS_SET=1
             shift 2
             ;;
+        --hours)
+            SOAK_HOURS="$2"
+            shift 2
+            ;;
+        --minutes)
+            SOAK_MINUTES="$2"
+            shift 2
+            ;;
+        --soak-interval)
+            SOAK_INTERVAL="$2"
+            SOAK_INTERVAL_SET=1
+            shift 2
+            ;;
         --keep-logs)
             KEEP_LOGS=1
             shift
@@ -1683,6 +1709,57 @@ case "$PROCS" in
         ;;
 esac
 
+# soak: one bound, hours or minutes (rtmux.soak_seconds) or laps (rtmux.laps).
+SOAK_SECONDS=0
+for v in "$SOAK_HOURS" "$SOAK_MINUTES" "$SOAK_INTERVAL"; do
+    case "$v" in
+        *[!0-9]*)
+            echo "qemu-regress: --hours, --minutes and --soak-interval take a whole number" >&2
+            exit 2
+            ;;
+    esac
+done
+if [ "$MODE" = "soak" ]; then
+    if [ -n "$SOAK_HOURS" ] && [ -n "$SOAK_MINUTES" ]; then
+        echo "qemu-regress: soak takes --hours or --minutes, not both" >&2
+        exit 2
+    fi
+    [ -n "$SOAK_HOURS" ] && SOAK_SECONDS=$((10#$SOAK_HOURS * 3600))
+    [ -n "$SOAK_MINUTES" ] && SOAK_SECONDS=$((10#$SOAK_MINUTES * 60))
+    if [ "$SOAK_SECONDS" -eq 0 ] && [ -z "$LAPS" ]; then
+        echo "qemu-regress: soak needs a positive --hours, --minutes or --laps" >&2
+        exit 2
+    fi
+    if [ "$SOAK_SECONDS" -gt 0 ] && [ -n "$LAPS" ]; then
+        echo "qemu-regress: soak takes a time or --laps, not both" >&2
+        exit 2
+    fi
+    if [ -z "$SOAK_INTERVAL" ] || [ "$((10#$SOAK_INTERVAL))" -eq 0 ]; then
+        echo "qemu-regress: --soak-interval needs a positive number of seconds" >&2
+        exit 2
+    fi
+    SOAK_INTERVAL=$((10#$SOAK_INTERVAL))
+    # A longer interval leaves soak-check.py's rolling windows (docs/kstats.md)
+    # too few samples to fit, which it would only say at the end of the run.
+    max_interval=$(python3 scripts/soak-check.py --max-interval) || exit 2
+    if [ "$SOAK_INTERVAL" -gt "$max_interval" ]; then
+        echo "qemu-regress: --soak-interval is at most $max_interval s (soak-check.py's rolling windows)" >&2
+        exit 2
+    fi
+    # The lap in progress at the deadline still runs (about 230 s on one
+    # hart), and a lap bound runs that long a lap; 300 s a lap leaves a margin.
+    if [ "$TIMEOUT_SET" -eq 0 ]; then
+        if [ -n "$LAPS" ]; then
+            TIMEOUT=$((10#$LAPS * 300 + 300))
+        else
+            TIMEOUT=$((SOAK_SECONDS + 900))
+        fi
+    fi
+elif [ -n "$SOAK_HOURS$SOAK_MINUTES" ] || [ "$SOAK_INTERVAL_SET" -eq 1 ]; then
+    echo "qemu-regress: --hours, --minutes and --soak-interval are only valid with --mode soak" >&2
+    exit 2
+fi
+
 # crash-storm spawns thousands of fresh images, so TCG's translation cache keeps
 # filling; each whole-cache flush stops every hart for a time that grows with the
 # cache, and at QEMU's default it outlasts the heartbeat bound (see EMU_TCG_TB_SIZE
@@ -1697,6 +1774,13 @@ rt-abuse|rt-abuse-instr)
     export EMU_TCG_TB_SIZE="${EMU_TCG_TB_SIZE:-256}"
     export CPUS="${CPUS:-4}"
     echo "  NOTE     ${MODE}: spawn-heavy timing mode, CPUS=${CPUS}," \
+        "TCG translation cache ${EMU_TCG_TB_SIZE} MiB (EMU_TCG_TB_SIZE)"
+    ;;
+soak)
+    # The suite's laps on the harts the nightly laps use (emu.sh's default),
+    # under rt-abuse's critical task: a timing mode, as rt-abuse is.
+    export EMU_TCG_TB_SIZE="${EMU_TCG_TB_SIZE:-256}"
+    echo "  NOTE     soak: timing mode, CPUS=${CPUS:-1}," \
         "TCG translation cache ${EMU_TCG_TB_SIZE} MiB (EMU_TCG_TB_SIZE)"
     ;;
 esac
@@ -1722,7 +1806,7 @@ fi
 # regex (boot/pci-nvme-smoke's '^login:', sh-posix's anchored suite marker).
 PASS_GREP=-F
 case "$MODE" in
-    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm|crash-storm|rt-abuse)
+    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm|crash-storm|rt-abuse|soak)
         BEGIN_MARKER="RTMux ${MODE}: BEGIN"
         PASS_MARKER="RTMux ${MODE}: PASS"
         FAIL_MARKER="RTMux ${MODE}: FAIL"
@@ -2949,6 +3033,9 @@ run_one()
     if [ "$MODE" = "crash-storm" ]; then
         cmd+=("rtmux.crash_iterations=${CRASH_ITERATIONS}")
     fi
+    if [ "$MODE" = "soak" ]; then
+        cmd+=("rtmux.soak_seconds=${SOAK_SECONDS}" "rtmux.soak_interval=${SOAK_INTERVAL}")
+    fi
     if [ -n "$PROCS" ]; then
         cmd+=("rtmux.spawn_procs=${PROCS}")
         # Each resident /bin/cat takes about 1.6 MiB of physical memory, so the
@@ -3373,6 +3460,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
 
     if [ "$MODE" = "rt-check-instr" ]; then
         report_teardown_span "$log" || return 1
+    fi
+
+    if [ "$MODE" = "soak" ]; then
+        python3 scripts/soak-check.py "$log" || {
+            echo "  FAIL     soak verdict"
+            return 1
+        }
     fi
 
     if [ "$MODE" = "rt-abuse" ] || [ "$MODE" = "rt-abuse-instr" ]; then

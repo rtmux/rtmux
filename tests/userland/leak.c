@@ -22,7 +22,9 @@
 #include <string.h>
 #include <time.h>
 #include <sys/dispatch.h>
+#include <sys/mallocstats.h>
 #include <sys/rtmux-core.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -39,13 +41,6 @@ enum {
     KILLSPAWN_ROUNDS = 1000,
 };
 
-static void ms_sleep(int ms)
-{
-    struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L};
-
-    (void) nanosleep(&ts, NULL);
-}
-
 /* killspawn */
 
 static const char *const gauges[] = {"thread", "connect", "channel", "process"};
@@ -56,7 +51,7 @@ static void *killspawn_idle(void *arg)
 {
     atomic_store((atomic_int *) arg, 1);
     for (;;)
-        ms_sleep(1000);
+        sleep_ms(1000);
     return NULL;
 }
 
@@ -77,11 +72,11 @@ int killspawn_child(const char *fd_arg)
     if (file == -1 || conn == -1 || pthread_create(&th, NULL, killspawn_idle, &started) != 0)
         return EXIT_FAILURE;
     while (!atomic_load(&started))
-        ms_sleep(1);
+        sleep_ms(1);
     if (write(pfd, "x", 1) != 1)
         return EXIT_FAILURE;
     for (;;)
-        ms_sleep(1000);
+        sleep_ms(1000);
 }
 
 /* Server dispatch pools (roottask, the pipe server) add a thread when requests
@@ -144,7 +139,7 @@ static const char *killspawn_round(const int *pfd)
             why = "child did not acknowledge";
             break;
         }
-        ms_sleep(KS_POLL_MS);
+        sleep_ms(KS_POLL_MS);
     }
     if (kill(pid, SIGKILL) != 0)
         why = why ? why : "kill";
@@ -172,7 +167,7 @@ static int gauges_settle(int fd, const long *base, long *now)
                 bad = (int) i;
         if (bad < 0 || waited >= KS_SETTLE_MS)
             return bad;
-        ms_sleep(KS_POLL_MS);
+        sleep_ms(KS_POLL_MS);
     }
 }
 
@@ -266,7 +261,7 @@ static void test_killspawn(void)
         }
         stable = memcmp(base, prev, sizeof base) ? 0 : stable + 1;
         memcpy(prev, base, sizeof prev);
-        ms_sleep(KS_POLL_MS);
+        sleep_ms(KS_POLL_MS);
     }
     if (!why && stable < 3)
         why = "gauges did not settle after warm-up";
@@ -289,7 +284,7 @@ static void test_killspawn(void)
             /* Tell a slow teardown from a leak: wait longer, report both. */
             for (int w = 0; w < KS_LATE_MS && gauge_sample(fd, now) == 0 && now[bad] != base[bad];
                  w += KS_POLL_MS)
-                ms_sleep(KS_POLL_MS);
+                sleep_ms(KS_POLL_MS);
             printf("killspawn: gauge %s %s after a further %d ms (now=%ld)\n", gauges[bad],
                    now[bad] == base[bad] ? "recovered" : "still diverged", KS_LATE_MS,
                    now[bad]);
@@ -319,10 +314,13 @@ out:
         (void) close(fd);
 }
 
+static void test_census_reports_unreadable_proc(void);
+
 void test_leak(void)
 {
     test_killspawn();
     test_shared_text();
+    test_census_reports_unreadable_proc();
 }
 
 /* per-operation gauge regressions */
@@ -358,7 +356,7 @@ static long gauge_settle(int fd, const char *key, long base)
             return -1;
         if ((v = gauge_value(snap, key)) == base)
             break;
-        ms_sleep(KS_POLL_MS);
+        sleep_ms(KS_POLL_MS);
     }
     return v;
 }
@@ -376,7 +374,7 @@ static long gauge_stable(int fd, const char *key)
         if (v == prev)
             break;
         prev = v;
-        ms_sleep(KS_POLL_MS);
+        sleep_ms(KS_POLL_MS);
     }
     return v;
 }
@@ -582,16 +580,16 @@ static int orphan_send_child(pid_t server, int chid)
     o.coid = connect_attach(0, server, chid, 0, 0);
     if (o.coid < 0 || pthread_create(&th, NULL, orphan_sender, &o) != 0)
         return EXIT_FAILURE;
-    ms_sleep(100); /* the parent sees the message arrive; this only orders the close after it */
+    sleep_ms(100); /* the parent sees the message arrive; this only orders the close after it */
     (void) __connect_detach((uint64_t) o.coid);
     for (;;)
-        ms_sleep(1000);
+        sleep_ms(1000);
 }
 
 static void *linger_thread(void *arg)
 {
     (void) arg;
-    ms_sleep(1000);
+    sleep_ms(1000);
     return NULL;
 }
 
@@ -613,7 +611,7 @@ static int detach_exit_child(void)
 {
     if (rtmux_detach(EXIT_SUCCESS) == -1)
         return EXIT_FAILURE;
-    ms_sleep(20);
+    sleep_ms(20);
     return EXIT_SUCCESS;
 }
 
@@ -623,7 +621,7 @@ int gauge_child(int argc, char **argv)
     int chid = argc > 3 ? atoi(argv[3]) : -1;
 
     if (!strcmp(argv[1], "--gauge-nap")) { /* sleep once: arms this thread's timeout timer */
-        ms_sleep(5);
+        sleep_ms(5);
         return EXIT_SUCCESS;
     }
     if (!strcmp(argv[1], "--gauge-detach-race"))
@@ -670,7 +668,7 @@ static void *srv_thread(void *arg)
         if (sv->held) {
             atomic_store(sv->held, rcvid);
             while (!atomic_load(&sv->stop))
-                ms_sleep(1);
+                sleep_ms(1);
             (void) msg_error(rcvid, EINTR);
             return NULL;
         }
@@ -784,7 +782,7 @@ static void test_timed_send_kill(int fd)
     }
     pid = gauge_spawn("--gauge-timed-send", sv.chid);
     while (pid > 0 && !atomic_load(&held) && waited < ACK_TIMEOUT_MS) {
-        ms_sleep(KS_POLL_MS);
+        sleep_ms(KS_POLL_MS);
         waited += KS_POLL_MS;
     }
     check(atomic_load(&held) != 0, "timed-send child reached the server", "no message arrived");
@@ -835,11 +833,11 @@ void test_orphan_send_kill(void)
     nth += (pthread_create(&dth, NULL, srv_drain, &drain) == 0) << 1;
     pid = gauge_spawn("--gauge-orphan-send", sv.chid);
     while (pid > 0 && !atomic_load(&held) && waited < ACK_TIMEOUT_MS) {
-        ms_sleep(KS_POLL_MS);
+        sleep_ms(KS_POLL_MS);
         waited += KS_POLL_MS;
     }
     check(atomic_load(&held) != 0, "orphan-send child reached the server", "no message arrived");
-    ms_sleep(300); /* the child closes its descriptor 100 ms after sending */
+    sleep_ms(300); /* the child closes its descriptor 100 ms after sending */
     if (pid > 0)
         (void) kill(pid, SIGKILL);
     check(pid > 0 && waitpid(pid, &status, 0) == pid, "orphan-send child reaped",
@@ -990,7 +988,7 @@ static int lap_check_fd(int lap, int fd)
             }
             memcpy(prev, cur, sizeof cur);
             prev_n = n;
-            ms_sleep(KS_POLL_MS);
+            sleep_ms(KS_POLL_MS);
             continue;
         }
         grown = 0;
@@ -998,7 +996,7 @@ static int lap_check_fd(int lap, int fd)
             grown += cur[i].base > lap_base[i].base;
         if (!grown || n != lap_npools)
             break;
-        ms_sleep(KS_POLL_MS);
+        sleep_ms(KS_POLL_MS);
     }
     if (n != lap_npools) {
         printf("lap=%d kstats: pool set changed (%d -> %d)\n", lap, lap_npools, n);
@@ -1071,6 +1069,7 @@ void leak_suite_delta(int lap, const char *suite)
     static int before_n;
     static long live_before;
     long live;
+    struct __rtmux_mallocstats ms;
     struct pool_gauge cur[KS_POOLS], again[KS_POOLS];
     char snap[KS_BUF];
     int fd = open("/sys/kstats", O_RDONLY), n = 0;
@@ -1081,7 +1080,7 @@ void leak_suite_delta(int lap, const char *suite)
         if (kstats_read(fd, snap, sizeof snap) <= 0)
             break;
         n = pools_parse(snap, cur);
-        ms_sleep(50);
+        sleep_ms(50);
         if (kstats_read(fd, snap, sizeof snap) <= 0)
             break;
         if (pools_parse(snap, again) == n && !memcmp(cur, again, sizeof cur[0] * (size_t) n))
@@ -1090,10 +1089,14 @@ void leak_suite_delta(int lap, const char *suite)
     (void) close(fd);
 
     /* Physical memory is not a soul pool; report it so a lap that runs the
-     * allocator dry shows which suite took the memory.
+     * allocator dry shows which suite took the memory, and this process's own
+     * heap (libc's counters), so a suite that keeps its allocations shows too.
      */
-    printf("lap=%d suite=%s pa.free_bytes=%ld roottask.heap_used=%ld\n", lap, suite,
-           kstats_get(snap, "pa.free_bytes"), kstats_get(snap, "roottask.heap_used"));
+    if (__rtmux_mallocstats(&ms) != 0)
+        ms.bytes_in_use = 0;
+    printf("lap=%d suite=%s pa.free_bytes=%ld roottask.heap_used=%ld heap.bytes_in_use=%llu\n",
+           lap, suite, kstats_get(snap, "pa.free_bytes"), kstats_get(snap, "roottask.heap_used"),
+           ms.bytes_in_use);
     live = kstats_get(snap, "thread.live");
     if (lap > 1 && live != live_before)
         printf("lap=%d suite=%s gauge thread.live %ld -> %ld\n", lap, suite, live_before, live);
@@ -1107,4 +1110,170 @@ void leak_suite_delta(int lap, const char *suite)
         }
     memcpy(before, cur, sizeof cur);
     before_n = n;
+}
+
+/* soak census */
+
+/* The /sys/kstats keys a census sample carries, in this order; docs/kstats.md
+ * "Soak census" gives each series its tolerance.
+ */
+static const char *const census_keys[] = {
+    "soul.thread.used",   "thread.live",       "soul.timer.used",
+    "timeout.live",       "soul.sync.used",    "soul.notification.used",
+    "soul.connect.used",  "soul.channel.used", "soul.process.used",
+    "pa.free_bytes",      "pa.largest_free_run", "kheap.used_bytes",
+    "kheap.allocs",       "kheap.rt_allocs",   "roottask.heap_used",
+    "roottask.loader_context_bytes", "roottask.loader_context_failures",
+    "cpiofs.ocbs",        "mmapfd.zombies",
+};
+
+/* What a walk of /proc found. */
+struct census_walk {
+    long procs;  /* processes listed whose fd directory was read */
+    long fds;    /* the entries of those directories */
+    long gone;   /* processes that exited during the walk */
+    long errors; /* directories that could not be read, /proc included */
+};
+
+/* Entries of a directory that do not start with '.', or -1 with errno set if
+ * it cannot be opened or read.
+ */
+static long census_dir_count(const char *dir)
+{
+    DIR *d = opendir(dir);
+    struct dirent *de;
+    long n = 0;
+    int e;
+
+    if (!d)
+        return -1;
+    for (errno = 0; (de = readdir(d)); errno = 0)
+        n += de->d_name[0] != '.';
+    e = errno;
+    (void) closedir(d);
+    errno = e;
+    return e ? -1 : n;
+}
+
+/* Walk root (/proc): the processes it lists and the descriptors they hold
+ * (root/<pid>/fd), the sampler's own included. A process whose fd directory
+ * cannot be read exited during the walk if root/<pid> is gone too; otherwise
+ * that is a read failure. root itself unreadable is a failure, and procs and
+ * fds are then -1.
+ */
+static void census_procs(const char *root, struct census_walk *cw)
+{
+    DIR *d = opendir(root);
+    struct dirent *de;
+
+    *cw = (struct census_walk) {0};
+    if (!d) {
+        cw->procs = cw->fds = -1;
+        cw->errors = 1;
+        return;
+    }
+    for (errno = 0; (de = readdir(d)); errno = 0) {
+        char path[96];
+        struct stat st;
+        long n;
+
+        if (de->d_name[0] < '0' || de->d_name[0] > '9')
+            continue;
+        snprintf(path, sizeof path, "%s/%s/fd", root, de->d_name);
+        if ((n = census_dir_count(path)) >= 0) {
+            ++cw->procs;
+            cw->fds += n;
+            continue;
+        }
+        snprintf(path, sizeof path, "%s/%s", root, de->d_name);
+        if (stat(path, &st) != 0 && (errno == ENOENT || errno == ESRCH))
+            cw->gone++;
+        else
+            cw->errors++;
+    }
+    if (errno)
+        cw->errors++;
+    (void) closedir(d);
+}
+
+/* One census sample from the /sys/kstats snapshot on fd and a walk of
+ * proc_root, appended to out as " key=value" pairs: every census key the
+ * snapshot holds (one it lacks is left out, and the host checker reports it),
+ * the counts leak tests gate on (thread.unowned is soul.thread.used -
+ * thread.live, timer.unowned soul.timer.used - timeout.live), from the walk
+ * proc.count, fd.total and proc.gone (processes that exited during it), and
+ * last census.errors, the reads that failed: the snapshot (unreadable, or as
+ * long as its buffer, so maybe cut short), the walk's directories, or a line
+ * too long for out. Returns 0, or -1 if one failed.
+ */
+static int leak_census_at(int fd, const char *proc_root, char *out, size_t cap)
+{
+    enum { TAIL = 32 }; /* kept for census.errors */
+    char snap[KS_BUF];
+    size_t len = strlen(out), room = cap > TAIL ? cap - TAIL : 0;
+    struct census_walk cw;
+    long errors = 0;
+    int n = kstats_read(fd, snap, sizeof snap), have = n > 0 && n < (int) sizeof snap - 1;
+
+    if (!have) {
+        snap[0] = '\0';
+        errors++;
+    }
+    for (size_t i = 0; i < sizeof census_keys / sizeof census_keys[0] && len < room; i++) {
+        long v = kstats_get(snap, census_keys[i]);
+
+        if (v < 0)
+            continue;
+        n = snprintf(out + len, room - len, " %s=%ld", census_keys[i], v);
+        len += n > 0 ? (size_t) n : 0;
+    }
+    census_procs(proc_root, &cw);
+    errors += cw.errors;
+    if (have && len < room) {
+        n = snprintf(out + len, room - len, " thread.unowned=%ld timer.unowned=%ld",
+                     pool_adjust(snap, "soul.thread.used", kstats_get(snap, "soul.thread.used")),
+                     pool_adjust(snap, "soul.timer.used", kstats_get(snap, "soul.timer.used")));
+        len += n > 0 ? (size_t) n : 0;
+    }
+    if (len < room) {
+        n = snprintf(out + len, room - len, " proc.count=%ld fd.total=%ld proc.gone=%ld",
+                     cw.procs, cw.fds, cw.gone);
+        len += n > 0 ? (size_t) n : 0;
+    }
+    if (len >= room) { /* cut short */
+        errors++;
+        len = room ? room - 1 : 0;
+    }
+    if (len < cap)
+        (void) snprintf(out + len, cap - len, " census.errors=%ld", errors);
+    return errors ? -1 : 0;
+}
+
+int leak_census(int fd, char *out, size_t cap)
+{
+    return leak_census_at(fd, "/proc", out, cap);
+}
+
+/* A census that cannot read /proc says so: census.errors counts the failure,
+ * proc.count and fd.total are -1, and the census fails, where one that skipped
+ * the walk reported success.
+ */
+static void test_census_reports_unreadable_proc(void)
+{
+    char line[1536] = "census";
+    const char *errs;
+    char detail[96];
+    int fd = open("/sys/kstats", O_RDONLY), rc;
+
+    if (fd < 0) {
+        test_fail("census unreadable /proc prerequisite", strerror(errno));
+        return;
+    }
+    rc = leak_census_at(fd, "/proc/no-such-dir", line, sizeof line);
+    (void) close(fd);
+    errs = strstr(line, " census.errors=");
+    snprintf(detail, sizeof detail, "rc=%d, %s", rc, errs ? errs + 1 : "no error count");
+    check(rc == -1 && strstr(line, " proc.count=-1 fd.total=-1 ") && errs &&
+              !strcmp(errs, " census.errors=1"),
+          "census reports an unreadable /proc", detail);
 }

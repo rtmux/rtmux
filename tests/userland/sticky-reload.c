@@ -248,12 +248,13 @@ static pid_t sr_spawn(const char *what)
 
 void test_sticky_reload(void)
 {
+    static const char *const conn_key[] = {"soul.connect.used"};
     struct sr_ctl *ctl;
     pid_t server = -1, holder = -1;
     char detail[96];
     long conn0, conn1 = -1;
     int status = 0;
-    int fd;
+    int fd, back;
 
     (void) shm_unlink(SR_CTL);
     if (!(ctl = sr_map_ctl(1))) {
@@ -263,7 +264,13 @@ void test_sticky_reload(void)
     }
     atomic_store(&ctl->mtime, 1000);
     atomic_store(&ctl->version, 'A');
-    conn0 = kstats_value("soul.connect.used");
+    /* Read outside a soak census, which holds connections while it runs. */
+    if (kstats_quiet(-1, conn_key, &conn0, 1) != 0) {
+        test_fail("sticky reload fixture", "soul.connect.used unreadable");
+        (void) munmap(ctl, SR_PAGE);
+        (void) shm_unlink(SR_CTL);
+        return;
+    }
 
     server = sr_spawn("server");
     if (server == -1 || !test_wait_flag(&ctl->ready, 1, SR_WAIT_MS)) {
@@ -333,8 +340,7 @@ out:
     /* Nothing of the test outlives it: roottask's object, and its connection
      * to the server, go with the last mapping once the file is not sticky.
      */
-    for (int i = 0; i < 250 && (conn1 = kstats_value("soul.connect.used")) != conn0; i++)
-        sleep_ms(20);
+    back = kstats_wait(-1, conn_key[0], conn0, 0, &conn1) == 0;
     snprintf(detail, sizeof detail, "soul.connect.used %ld before, %ld after", conn0, conn1);
-    check(conn0 >= 0 && conn1 == conn0, "sticky reload leaves no connection behind", detail);
+    check(back, "sticky reload leaves no connection behind", detail);
 }

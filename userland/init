@@ -24,6 +24,8 @@ rtmux_run=
 rtmux_laps=
 rtmux_spawn_procs=0
 rtmux_crash_iterations=5000
+rtmux_soak_seconds=0
+rtmux_soak_interval=60
 preempt_latency_args=
 if read cmdline < /sys/cmdline; then
     for arg in $cmdline; do
@@ -33,6 +35,8 @@ if read cmdline < /sys/cmdline; then
             rtmux.laps=*) rtmux_laps=${arg#rtmux.laps=} ;;
             rtmux.spawn_procs=*) rtmux_spawn_procs=${arg#rtmux.spawn_procs=} ;;
             rtmux.crash_iterations=*) rtmux_crash_iterations=${arg#rtmux.crash_iterations=} ;;
+            rtmux.soak_seconds=*) rtmux_soak_seconds=${arg#rtmux.soak_seconds=} ;;
+            rtmux.soak_interval=*) rtmux_soak_interval=${arg#rtmux.soak_interval=} ;;
             # The host audits late wakes against its own scheduling
             # (scripts/vcpu-steal.py).
             rtmux.host_audit=1) preempt_latency_args=--host-audit ;;
@@ -1171,6 +1175,30 @@ if test "$mount_ok" = "1"; then
             echo "RTMux crash-storm: PASS"
         else
             echo "RTMux crash-storm: FAIL"
+        fi
+        shutdown -h
+        sleep 1
+        exec /bin/sh -i
+    fi
+    if test "$rtmux_run" = "soak"; then
+
+        # The full suite in laps for rtmux.soak_seconds, or for rtmux.laps laps
+        # (the --laps proxy), under the critical task, with a census every
+        # rtmux.soak_interval seconds (tests/userland/soak.c). Not through
+        # suite(): the laps belong to the soak's own workload process.
+        echo
+        echo "RTMux soak: BEGIN"
+        /bin/pipe &
+        if test -n "$rtmux_laps"; then
+            soak_laps=$rtmux_laps
+        else
+            soak_laps=0
+        fi
+        soak_args="$rtmux_soak_seconds $soak_laps $rtmux_soak_interval"
+        if /bin/syscall_testing --soak $soak_args; then
+            echo "RTMux soak: PASS"
+        else
+            echo "RTMux soak: FAIL"
         fi
         shutdown -h
         sleep 1

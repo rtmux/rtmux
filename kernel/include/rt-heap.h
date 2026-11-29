@@ -34,6 +34,7 @@ enum rt_heap_ctx {
 };
 
 extern _Atomic uint64_t kheap_postboot_allocs;
+extern _Atomic uint64_t kheap_used_bytes; /* /sys/kstats kheap.used_bytes */
 
 #ifdef CONFIG_RT_HEAP_PROFILE
 extern _Atomic uint64_t kheap_rt_allocs;

@@ -872,58 +872,20 @@ int ProcessSetRlimit(pid_t pid, int resource, uint64_t cur, uint64_t max)
     return r < 0 ? (int) -r : (int) r;
 }
 
-/* soul_stats — fetch one record per kernel object pool (see kstats.h), plus the
- * per-hart STIMER interrupt counts into timer_intr (clipped to timer_n entries;
- * *timer_count is the number of online harts), the count of priority walks
- * stopped at the REPLY depth bound (*prio_reply_overflow), that bound
- * (*prio_reply_depth), the kernel heap allocation counts (*heap) and the TLB
- * shootdown counters (*tlb).
- * Returns EOK, ERANGE if n is too small (*count_out is still set), or EFAULT.
+/* soul_stats — fetch one record per kernel object pool (see kstats.h) into
+ * args->out (args->n records; *args->count_out is the number that exist), the
+ * per-hart STIMER interrupt counts into args->timer_intr (clipped to
+ * args->timer_n entries), and the other counters into the out fields of *args,
+ * which the kernel fills.
+ *
+ * Returns EOK, ERANGE if args->n is too small (*args->count_out is still set),
+ * or EFAULT.
  */
-int soul_stats(struct kstat_soul_rec *out,
-               unsigned n,
-               unsigned *count_out,
-               unsigned *live_threads,
-               unsigned *live_timeouts,
-               uint64_t *timer_intr,
-               unsigned timer_n,
-               unsigned *timer_count,
-               uint64_t *prio_reply_overflow,
-               unsigned *prio_reply_depth,
-               struct kstat_heap *heap,
-               struct kstat_tlb *tlb)
+int soul_stats(struct kcall_args_soul_stats *args)
 {
-    struct kcall_args_soul_stats data;
-
-    data.out = out;
-    data.n = n;
-    data.count_out = count_out;
-    data.live_threads = 0;
-    data.live_timeouts = 0;
-    data.timer_intr = timer_intr;
-    data.timer_n = timer_n;
-    data.timer_count = 0;
-    data.prio_reply_overflow = 0;
-    data.prio_reply_depth = 0;
-    memset(&data.heap, 0, sizeof data.heap);
-    memset(&data.tlb, 0, sizeof data.tlb);
-    data.ret = -1;
-    (void) syscall_priv(__KSYS_PRIV_SOUL_STATS, &data);
-    if (live_threads)
-        *live_threads = data.live_threads;
-    if (live_timeouts)
-        *live_timeouts = data.live_timeouts;
-    if (timer_count)
-        *timer_count = data.timer_count;
-    if (prio_reply_overflow)
-        *prio_reply_overflow = data.prio_reply_overflow;
-    if (prio_reply_depth)
-        *prio_reply_depth = data.prio_reply_depth;
-    if (heap)
-        *heap = data.heap;
-    if (tlb)
-        *tlb = data.tlb;
-    return data.ret;
+    args->ret = -1;
+    (void) syscall_priv(__KSYS_PRIV_SOUL_STATS, args);
+    return args->ret;
 }
 
 int ProcessCapStats(pid_t pid, rtmux_cap_stats_t *stats)

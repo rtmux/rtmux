@@ -59,7 +59,14 @@ release criterion.
   check-rt-abuse` (10 000 periods against a 20 ms QEMU functional budget).
 - Spawn TLB and I-cache broadcasts on the HiFive Unmatched: before and after
   counts and spawn time (QEMU: 20 to 1 remote shootdowns and 9 to 4 fence.i
-  broadcasts per spawn, asserted in `make check-spawn-storm`).
+  broadcasts per spawn, the 4 being 1 the load owes its start and 3 the child's
+  own dynamic linker sends after it; `make check-spawn-storm` requires at most 1
+  shootdown per load and exactly the 1 owed fence.i per storm load).
+- Day-long soak: `.github/workflows/soak.yml` with `hours: 24` on the runner
+  named by the `SOAK_RUNNER` variable (a hosted runner stops at 6 hours), a
+  census every minute judged by `scripts/soak-check.py`; on the HiFive Unmatched,
+  the soak's periodic-task lateness. Proxy: `make check-laps LAPS_MODE=soak
+  LAPS=8` (about 31 minutes, 115 ms QEMU functional threshold, 0 misses).
 
 ## Roadmap
 

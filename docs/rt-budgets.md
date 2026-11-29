@@ -24,6 +24,7 @@ the exact configuration of that run.
 | LKL host-op wait | measured, TCG-dependent | LKL host-op wait-span block below (tracelogger-lkl-fsd/netd) | qemu-only PB-TIMER-RDTIME |
 | Message round trip | under 100 us same CPU, under 250 us cross CPU | send/receive/reply benchmark | qemu-only PB-TIMER-RDTIME |
 | Periodic task lateness under abuse | 20 ms QEMU functional budget, no miss in 10 000 periods; hardware budget open (1 000 000 periods on a named board) | periodic task lateness under abuse blocks below (`make check-rt-abuse`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET |
+| Periodic task lateness over a soak | 115 ms QEMU functional threshold on one hart, no miss over the soak (not a 1 ms real-time claim: the period is 1 ms, the threshold bounds the emulator; the soak reports p50/p99/max and the longest late run) | periodic task lateness over a soak block below (`make check-soak`, `make check-laps LAPS_MODE=soak LAPS=8`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET |
 | LKL request round trip | under 2 ms on QEMU baseline | `lkl-measure` and traced `lkl-fsd`/`lkl-netd` QEMU rows; FU740 rows required before hardware claims | qemu-only PB-TIMER-RDTIME, PB-DMA-COHERENT |
 
 ## Measurement Block Format
@@ -1274,6 +1275,123 @@ tighter than the budget needs the board figures.
 The authoritative budget for this class is a board figure: the same guest on a
 named FU740 (or other [hw] board) for at least 1 000 000 periods, with its
 conditions block. That run has not been made; it is open.
+
+### Periodic task lateness over a soak
+
+A soak (`tests/userland/soak.c`; docs/kstats.md "Soak census") runs rt-abuse's
+critical task, SCHED_FIFO 60 with a 1 ms period on an absolute deadline
+(`rta_next_period`), for as long as the full suite runs in laps beside it, on
+one hart. A wake later than `SOAK_BUDGET_NS` is a miss; the census reports the
+misses and the latest wake of each interval, and `scripts/soak-check.py` holds
+both.
+
+rt-abuse's 20 ms budget does not hold here, and not because of the kernel. On
+one hart under the suite the latest wakes come in a few runs a lap of 20 to
+40 ms, which QEMU's whole translation-cache flushes explain (the suite keeps
+spawning fresh images; the stall grows with the cache, scripts/emu.sh): one lap
+measured 31.7 ms worst with a 256 MiB cache and 56.2 ms with 64 MiB (many more,
+shorter flushes), and on four harts 40.6 ms. On QEMU's instruction-count clock,
+which a flush cannot delay, the worst was 26.7 ms, a dense run of 17 ms wakes in
+the vfs suite: kernel work on one hart that no flush explains, open below.
+
+Measured on the reference host, 1 vCPU, 256 MiB translation cache: two soaks of
+8 laps (34 minutes each), the census every second. The first, on a suite that
+left four threads unjoined each lap, had a worst wake of 42.07 ms, and from its
+third lap on thousands of wakes over 10 ms in the vfs suite. The second, with
+those threads joined, 2 082 491 periods: worst 56.87 ms, nine wakes over 42.5 ms,
+all in one 12-second burst of lap 5; 1.6 % of periods over 10 ms, each stall
+leaving a run of late periods behind it while the task catches up. The p99 lies
+in the histogram's last bucket (over 10 ms), so the block gives the worst case
+as its bound.
+
+```rt-budget
+class: periodic task lateness over a soak
+command: scripts/qemu-regress.sh --mode soak --laps 8 --soak-interval 1 (guest: syscall_testing --soak 0 8 1; periods of 1000000 ns, SCHED_FIFO 60)
+config-hash: sha256:3c489b754680525b714b09d2bd77cd40314abc36dbd2879972a5f7e0845def3f
+target: qemu-system-riscv64 8.2.2 virt, 1 vCPU, 256M, TCG, tb-size 256 MiB
+platform: qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: b165399 plus the soak harness of this change
+samples: 2082491
+max-ns: 56870700
+p99-ns: 56870700
+budget-ns: 115000000
+histogram-artifact: artifacts/rt/qemu-virt-soak.txt
+```
+
+```rt-conditions
+class: periodic task lateness over a soak
+board: qemu-system-riscv64 8.2.2 virt, TCG, 256 MiB translation cache, 256M guest
+harts: 1
+load: the full syscall_testing suite in 8 laps beside it, a census every second at SCHED_FIFO 40; host load average under 3 on 64 cores
+duration: 2082491 periods of 1000000 ns (one boot, 8 laps)
+method: wake minus absolute deadline on CLOCK_MONOTONIC, deadline advanced one period per wake (tests/userland/rt-abuse.c rta_next_period); max over all periods
+instrumentation: none
+max-ns: 56870700
+p99-ns: 56870700
+budget-ns: 115000000
+```
+
+The soak's threshold is 115 ms (`SOAK_BUDGET_NS`, also the `crit.window_ns`
+ceiling `scripts/soak-check.py` reads): twice that worst case, as rt-abuse's is
+twice its own. It is a QEMU functional threshold: a bound on the emulator under
+this load, not a 1 ms real-time claim. The task's period is 1 ms, and nothing
+here says a wake comes within it. What the task does see is in its lateness
+line (`soak critical: lateness`): p50, p99 and p99.9 as the upper edge of a
+12.5 %-wide bucket, the exact worst wake, and the longest run of consecutive
+wakes each more than a period late, which is how many periods the worst stall
+cost. The checker prints them. The open items are the instruction-count run's
+17 ms spans and a board run.
+
+The census's own perturbation, measured once: three soaks of 8 laps on one
+hart, the same build and the same 256 MiB translation cache (qemu-system-riscv64
+11.0.2), differing only in the census interval.
+
+| Census interval | Samples | Periods | p50 | p99 | p99.9 | Worst wake | Longest late run | Episodes over 57.5 ms | Laps |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 s | 1798 | 1890805 | <= 128 us | <= 11.26 ms | <= 18.43 ms | 26.69 ms | 26 periods | 0 | 5 passed, then 3 failed on a connection leaked in lap 6 (docs/kstats.md) |
+| 60 s (the soak's) | 33 | 1868837 | <= 112 us | <= 320 us | <= 1.54 ms | 12.91 ms | 13 periods | 0 | 8 passed |
+| 600 s | 5 | 1870231 | <= 112 us | <= 7.17 ms | <= 14.34 ms | 68.44 ms | 68 periods | 1 (12 periods) | 8 passed |
+
+A census every second costs the hart a sample of 37 ms median, up to 423 ms,
+every second. It moved the lateness tail (p99 from 0.3 ms to 11 ms against the
+60 s run) and left no miss. A census every minute and one every ten minutes do
+not order the way perturbation would: the ten-minute run had the worse tail and
+the worst wake of all three, 68.4 ms, in lap 5, with 68 late periods behind it
+(12 of them over half the threshold). So at the soak's cadence the census is
+lost in the run-to-run spread of QEMU's stalls, and the worst wake is that
+spread's, not the census's. The 68.4 ms wake is over the 56.9 ms the threshold
+was set from, and under the threshold, as the factor of two is meant to allow.
+The 1 s run's lap 6 leak appeared during the vfs suite's own cases, and its
+cause is open (docs/kstats.md "Soak census tolerances").
+
+```rt-budget
+class: periodic task lateness over a soak, a census every minute
+command: scripts/qemu-regress.sh --mode soak --laps 8 (guest: syscall_testing --soak 0 8 60; periods of 1000000 ns, SCHED_FIFO 60)
+config-hash: sha256:3c489b754680525b714b09d2bd77cd40314abc36dbd2879972a5f7e0845def3f
+target: qemu-system-riscv64 11.0.2 virt, 1 vCPU, 256M, TCG, tb-size 256 MiB
+platform: qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: a4d35b0 plus the soak fixes of this change
+samples: 1868837
+max-ns: 12907800
+p99-ns: 320000
+budget-ns: 115000000
+histogram-artifact: artifacts/rt/qemu-virt-soak-60s.txt
+```
+
+```rt-conditions
+class: periodic task lateness over a soak, a census every minute
+board: qemu-system-riscv64 11.0.2 virt, TCG, 256 MiB translation cache, 256M guest
+harts: 1
+load: the full syscall_testing suite in 8 laps beside it, a census every minute at SCHED_FIFO 40
+duration: 1868837 periods of 1000000 ns (one boot, 8 laps)
+method: wake minus absolute deadline on CLOCK_MONOTONIC, deadline advanced one period per wake (tests/userland/rt-abuse.c rta_next_period); p99 the upper edge of its 12.5 % bucket (tests/userland/soak.c lat_bucket), max exact
+instrumentation: none
+max-ns: 12907800
+p99-ns: 320000
+budget-ns: 115000000
+```
 
 ### Contended PRIO_INHERIT mutex wake
 

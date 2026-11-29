@@ -1,0 +1,300 @@
+census begin seconds=0 laps=8 interval_s=60 period_ns=1000000 budget_ns=115000000 stop_timeout_s=10
+critical-task phase=start pid=4106 priority=60 period_ns=1000000 budget_ns=115000000
+census sample=0 t_ms=0 soul.thread.used=34 thread.live=34 soul.timer.used=8 timeout.live=7 soul.sync.used=0 soul.notification.used=0 soul.connect.used=12 soul.channel.used=16 soul.process.used=11 pa.free_bytes=219619328 pa.largest_free_run=122646528 kheap.used_bytes=6156888 kheap.allocs=93 kheap.rt_allocs=0 roottask.heap_used=262144 roottask.loader_context_bytes=20480 roottask.loader_context_failures=0 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=10 fd.total=43 proc.gone=0 census.errors=0 crit.periods=123 crit.misses=0 crit.episodes=0 crit.window_ns=405900 census.ns=43211000
+lap=1 BEGIN
+lap=1 suite=timers pa.free_bytes=215728128 roottask.heap_used=262144 heap.bytes_in_use=2336
+lap=1 suite=sync pa.free_bytes=215724032 roottask.heap_used=262144 heap.bytes_in_use=2336
+lap=1 suite=prio-loan pa.free_bytes=215715840 roottask.heap_used=262144 heap.bytes_in_use=2336
+lap=1 suite=printf pa.free_bytes=215691264 roottask.heap_used=262144 heap.bytes_in_use=12312
+lap=1 suite=setjmp pa.free_bytes=215691264 roottask.heap_used=262144 heap.bytes_in_use=12312
+census sample=1 t_ms=60114 soul.thread.used=39 thread.live=39 soul.timer.used=11 timeout.live=10 soul.sync.used=0 soul.notification.used=0 soul.connect.used=13 soul.channel.used=17 soul.process.used=12 pa.free_bytes=215691264 pa.largest_free_run=122646528 kheap.used_bytes=6232408 kheap.allocs=1224 kheap.rt_allocs=4 roottask.heap_used=262144 roottask.loader_context_bytes=20480 roottask.loader_context_failures=0 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=11 fd.total=47 proc.gone=0 census.errors=0 crit.periods=60235 crit.misses=0 crit.episodes=0 crit.window_ns=11219900 census.ns=41420300
+lap=1 suite=time pa.free_bytes=215691264 roottask.heap_used=262144 heap.bytes_in_use=17648
+lap=1 suite=strftime pa.free_bytes=215691264 roottask.heap_used=262144 heap.bytes_in_use=17760
+lap=1 suite=qsort pa.free_bytes=215420928 roottask.heap_used=262144 heap.bytes_in_use=17760
+lap=1 suite=getopt pa.free_bytes=215420928 roottask.heap_used=262144 heap.bytes_in_use=17784
+lap=1 suite=env pa.free_bytes=215158784 roottask.heap_used=262144 heap.bytes_in_use=99208
+lap=1 suite=malloc-stats pa.free_bytes=215158784 roottask.heap_used=262144 heap.bytes_in_use=99208
+lap=1 suite=signals pa.free_bytes=215158784 roottask.heap_used=262144 heap.bytes_in_use=99208
+lap=1 suite=notifications pa.free_bytes=215158784 roottask.heap_used=262144 heap.bytes_in_use=99208
+lap=1 suite=capgate pa.free_bytes=215158784 roottask.heap_used=262144 heap.bytes_in_use=99208
+lap=1 suite=trace-negative pa.free_bytes=215142400 roottask.heap_used=262144 heap.bytes_in_use=99208
+lap=1 suite=user-ptr-negative pa.free_bytes=215117824 roottask.heap_used=262144 heap.bytes_in_use=99208
+census sample=2 t_ms=120261 soul.thread.used=55 thread.live=55 soul.timer.used=14 timeout.live=13 soul.sync.used=0 soul.notification.used=0 soul.connect.used=24 soul.channel.used=17 soul.process.used=20 pa.free_bytes=204800000 pa.largest_free_run=122646528 kheap.used_bytes=6331472 kheap.allocs=3336 kheap.rt_allocs=4 roottask.heap_used=262144 roottask.loader_context_bytes=163840 roottask.loader_context_failures=0 cpiofs.ocbs=14 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=19 fd.total=86 proc.gone=0 census.errors=0 crit.periods=120399 crit.misses=0 crit.episodes=0 crit.window_ns=3097600 census.ns=58892800
+RT:W spawn: loader of pid 4395020 (parent 4107) gave up at proc-loader.c:671 (failure 1): Invalid argument
+RT:W spawn: loader of pid 4399116 (parent 4107) gave up at proc-loader.c:671 (failure 2): Invalid argument
+RT:W spawn: loader of pid 4403212 (parent 4107) gave up at proc-loader.c:695 (failure 3): Invalid argument
+RT:W spawn: loader of pid 4407308 (parent 4107) gave up at proc-loader.c:695 (failure 4): Invalid argument
+RT:W spawn: loader of pid 4411404 (parent 4107) gave up at proc-loader.c:695 (failure 5): Invalid argument
+RT:W spawn: loader of pid 4415500 (parent 4107) gave up at proc-loader.c:695 (failure 6): Invalid argument
+RT:W spawn: loader of pid 4419596 (parent 4107) gave up at proc-loader.c:695 (failure 7): Invalid argument
+RT:W spawn: loader of pid 4423692 (parent 4107) gave up at proc-loader.c:695 (failure 8): Invalid argument
+RT:W spawn: loader of pid 4657164 (parent 4107) gave up at proc-loader.c:695 (failure 65): Invalid argument
+census sample=3 t_ms=180532 soul.thread.used=58 thread.live=58 soul.timer.used=18 timeout.live=17 soul.sync.used=0 soul.notification.used=0 soul.connect.used=15 soul.channel.used=17 soul.process.used=14 pa.free_bytes=190738432 pa.largest_free_run=122646528 kheap.used_bytes=6293992 kheap.allocs=6741 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=778240 roottask.loader_context_failures=0 cpiofs.ocbs=11 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=13 fd.total=52 proc.gone=0 census.errors=0 crit.periods=180640 crit.misses=0 crit.episodes=0 crit.window_ns=1800400 census.ns=27975800
+loader-share window begin failures=0
+RT:W spawn: no loader context of 20480 bytes (failure 1): its class, or the spawner's share of it, stayed used up, or too many spawns waited already
+RT:W spawn: no loader context of 20480 bytes (failure 2): its class, or the spawner's share of it, stayed used up, or too many spawns waited already
+RT:W spawn: no loader context of 20480 bytes (failure 3): its class, or the spawner's share of it, stayed used up, or too many spawns waited already
+RT:W spawn: no loader context of 20480 bytes (failure 4): its class, or the spawner's share of it, stayed used up, or too many spawns waited already
+RT:W spawn: no loader context of 20480 bytes (failure 5): its class, or the spawner's share of it, stayed used up, or too many spawns waited already
+RT:W spawn: no loader context of 20480 bytes (failure 6): its class, or the spawner's share of it, stayed used up, or too many spawns waited already
+RT:W spawn: no loader context of 20480 bytes (failure 7): its class, or the spawner's share of it, stayed used up, or too many spawns waited already
+RT:W spawn: no loader context of 20480 bytes (failure 8): its class, or the spawner's share of it, stayed used up, or too many spawns waited already
+RT:W spawn: loader of pid 4993038 held its context over 10 s; interrupted (1, status 0)
+loader-share window end failures=26
+lap=1 suite=vfs pa.free_bytes=192065536 roottask.heap_used=524288 heap.bytes_in_use=108256
+lap=1 suite=exec pa.free_bytes=192065536 roottask.heap_used=524288 heap.bytes_in_use=108256
+lap=1 suite=exec-signal pa.free_bytes=192065536 roottask.heap_used=524288 heap.bytes_in_use=108256
+lap=1 suite=posix-options pa.free_bytes=192065536 roottask.heap_used=524288 heap.bytes_in_use=108256
+lap=1 suite=sysconf pa.free_bytes=192065536 roottask.heap_used=524288 heap.bytes_in_use=108256
+lap=1 suite=gauges pa.free_bytes=192065536 roottask.heap_used=524288 heap.bytes_in_use=108256
+lap=1 suite=kill-busy pa.free_bytes=192065536 roottask.heap_used=524288 heap.bytes_in_use=108256
+lap=1 heap bytes_in_use=108256 bytes_peak=16941952 morecore=183
+lap=1 PASS
+lap=2 BEGIN
+census sample=4 t_ms=240590 soul.thread.used=40 thread.live=40 soul.timer.used=18 timeout.live=17 soul.sync.used=0 soul.notification.used=0 soul.connect.used=13 soul.channel.used=17 soul.process.used=12 pa.free_bytes=191541248 pa.largest_free_run=122646528 kheap.used_bytes=6774712 kheap.allocs=9731 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=26 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=11 fd.total=46 proc.gone=0 census.errors=0 crit.periods=240695 crit.misses=0 crit.episodes=0 crit.window_ns=2427300 census.ns=25209300
+lap=2 suite=timers pa.free_bytes=192065536 roottask.heap_used=524288 heap.bytes_in_use=108256
+lap=2 suite=sync pa.free_bytes=192065536 roottask.heap_used=524288 heap.bytes_in_use=108256
+lap=2 suite=prio-loan pa.free_bytes=192065536 roottask.heap_used=524288 heap.bytes_in_use=108256
+lap=2 suite=printf pa.free_bytes=192065536 roottask.heap_used=524288 heap.bytes_in_use=108472
+lap=2 suite=setjmp pa.free_bytes=192065536 roottask.heap_used=524288 heap.bytes_in_use=108472
+lap=2 suite=time pa.free_bytes=192065536 roottask.heap_used=524288 heap.bytes_in_use=108720
+lap=2 suite=strftime pa.free_bytes=192065536 roottask.heap_used=524288 heap.bytes_in_use=108832
+census sample=5 t_ms=300646 soul.thread.used=39 thread.live=39 soul.timer.used=11 timeout.live=10 soul.sync.used=0 soul.notification.used=0 soul.connect.used=13 soul.channel.used=17 soul.process.used=12 pa.free_bytes=190857216 pa.largest_free_run=122646528 kheap.used_bytes=6774200 kheap.allocs=10206 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=26 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=11 fd.total=46 proc.gone=0 census.errors=0 crit.periods=300751 crit.misses=0 crit.episodes=0 crit.window_ns=11219100 census.ns=24710700
+lap=2 suite=qsort pa.free_bytes=192061440 roottask.heap_used=524288 heap.bytes_in_use=108832
+lap=2 suite=getopt pa.free_bytes=192061440 roottask.heap_used=524288 heap.bytes_in_use=108856
+lap=2 suite=env pa.free_bytes=192061440 roottask.heap_used=524288 heap.bytes_in_use=190256
+lap=2 suite=malloc-stats pa.free_bytes=192061440 roottask.heap_used=524288 heap.bytes_in_use=190256
+lap=2 suite=signals pa.free_bytes=192061440 roottask.heap_used=524288 heap.bytes_in_use=190256
+lap=2 suite=notifications pa.free_bytes=192061440 roottask.heap_used=524288 heap.bytes_in_use=190256
+lap=2 suite=capgate pa.free_bytes=192061440 roottask.heap_used=524288 heap.bytes_in_use=190256
+lap=2 suite=trace-negative pa.free_bytes=192045056 roottask.heap_used=524288 heap.bytes_in_use=190256
+lap=2 suite=user-ptr-negative pa.free_bytes=192020480 roottask.heap_used=524288 heap.bytes_in_use=190256
+census sample=6 t_ms=360859 soul.thread.used=54 thread.live=54 soul.timer.used=12 timeout.live=11 soul.sync.used=0 soul.notification.used=0 soul.connect.used=24 soul.channel.used=17 soul.process.used=19 pa.free_bytes=184922112 pa.largest_free_run=122646528 kheap.used_bytes=6809616 kheap.allocs=12729 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=26 cpiofs.ocbs=12 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=18 fd.total=84 proc.gone=0 census.errors=0 crit.periods=361000 crit.misses=0 crit.episodes=0 crit.window_ns=2272200 census.ns=60675000
+RT:W spawn: loader of pid 11104268 (parent 4107) gave up at proc-loader.c:695 (failure 129): Invalid argument
+loader-share window begin failures=26
+census sample=7 t_ms=420076 soul.thread.used=144 thread.live=144 soul.timer.used=16 timeout.live=15 soul.sync.used=0 soul.notification.used=0 soul.connect.used=80 soul.channel.used=19 soul.process.used=45 pa.free_bytes=167411712 pa.largest_free_run=122646528 kheap.used_bytes=7096760 kheap.allocs=16005 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=52 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=44 fd.total=178 proc.gone=0 census.errors=0 crit.periods=420262 crit.misses=0 crit.episodes=0 crit.window_ns=3653700 census.ns=105703300
+RT:W spawn: loader of pid 11448334 held its context over 10 s; interrupted (2, status 0)
+loader-share window end failures=52
+lap=2 suite=vfs pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196512
+lap=2 suite=exec pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196512
+lap=2 suite=exec-signal pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196512
+lap=2 suite=posix-options pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196512
+lap=2 suite=sysconf pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196512
+lap=2 suite=gauges pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196512
+lap=2 suite=kill-busy pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196512
+lap=2 heap bytes_in_use=196512 bytes_peak=17033000 morecore=284
+lap=2 PASS
+lap=3 BEGIN
+census sample=8 t_ms=480220 soul.thread.used=40 thread.live=40 soul.timer.used=13 timeout.live=12 soul.sync.used=0 soul.notification.used=0 soul.connect.used=13 soul.channel.used=17 soul.process.used=12 pa.free_bytes=191479808 pa.largest_free_run=122646528 kheap.used_bytes=6779704 kheap.allocs=18485 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=52 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=11 fd.total=46 proc.gone=0 census.errors=0 crit.periods=480326 crit.misses=0 crit.episodes=0 crit.window_ns=2312800 census.ns=25632600
+lap=3 suite=timers pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196512
+lap=3 suite=sync pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196512
+lap=3 suite=prio-loan pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196512
+lap=3 suite=printf pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196512
+lap=3 suite=setjmp pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196512
+lap=3 suite=time pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196760
+lap=3 suite=strftime pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196872
+lap=3 suite=qsort pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196872
+census sample=9 t_ms=540278 soul.thread.used=39 thread.live=39 soul.timer.used=10 timeout.live=9 soul.sync.used=0 soul.notification.used=0 soul.connect.used=13 soul.channel.used=17 soul.process.used=12 pa.free_bytes=192004096 pa.largest_free_run=122646528 kheap.used_bytes=6770360 kheap.allocs=18953 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=52 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=11 fd.total=47 proc.gone=0 census.errors=0 crit.periods=540393 crit.misses=0 crit.episodes=0 crit.window_ns=11668600 census.ns=35350900
+lap=3 suite=getopt pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=196896
+lap=3 suite=env pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=278296
+lap=3 suite=malloc-stats pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=278296
+lap=3 suite=signals pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=278296
+lap=3 suite=notifications pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=278296
+lap=3 suite=capgate pa.free_bytes=192004096 roottask.heap_used=524288 heap.bytes_in_use=278296
+lap=3 suite=trace-negative pa.free_bytes=191987712 roottask.heap_used=524288 heap.bytes_in_use=278296
+lap=3 suite=user-ptr-negative pa.free_bytes=191963136 roottask.heap_used=524288 heap.bytes_in_use=278296
+census sample=10 t_ms=600357 soul.thread.used=64 thread.live=64 soul.timer.used=16 timeout.live=15 soul.sync.used=0 soul.notification.used=0 soul.connect.used=30 soul.channel.used=17 soul.process.used=20 pa.free_bytes=174968832 pa.largest_free_run=122646528 kheap.used_bytes=6839976 kheap.allocs=21803 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=52 cpiofs.ocbs=16 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=17 fd.total=97 proc.gone=2 census.errors=0 crit.periods=600703 crit.misses=0 crit.episodes=0 crit.window_ns=2281900 census.ns=266295800
+RT:W spawn: loader of pid 17563660 (parent 4107) gave up at proc-loader.c:695 (failure 193): Invalid argument
+loader-share window begin failures=52
+RT:W spawn: no loader context of 20480 bytes (failure 65): its class, or the spawner's share of it, stayed used up, or too many spawns waited already
+census sample=11 t_ms=660730 soul.thread.used=107 thread.live=107 soul.timer.used=15 timeout.live=14 soul.sync.used=0 soul.notification.used=0 soul.connect.used=114 soul.channel.used=20 soul.process.used=46 pa.free_bytes=167628800 pa.largest_free_run=122646528 kheap.used_bytes=7120720 kheap.allocs=25179 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=78 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=45 fd.total=183 proc.gone=0 census.errors=0 crit.periods=660952 crit.misses=0 crit.episodes=0 crit.window_ns=1528500 census.ns=142037100
+RT:W spawn: loader of pid 17915918 held its context over 10 s; interrupted (3, status 0)
+loader-share window end failures=78
+lap=3 suite=vfs pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284552
+lap=3 suite=exec pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284552
+lap=3 suite=exec-signal pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284552
+lap=3 suite=posix-options pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284552
+lap=3 suite=sysconf pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284552
+lap=3 suite=gauges pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284552
+lap=3 suite=kill-busy pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284552
+lap=3 heap bytes_in_use=284552 bytes_peak=17121040 morecore=385
+lap=3 PASS
+lap=4 BEGIN
+census sample=12 t_ms=720902 soul.thread.used=39 thread.live=39 soul.timer.used=15 timeout.live=14 soul.sync.used=0 soul.notification.used=0 soul.connect.used=13 soul.channel.used=17 soul.process.used=12 pa.free_bytes=191942656 pa.largest_free_run=122646528 kheap.used_bytes=6782872 kheap.allocs=27253 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=78 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=11 fd.total=47 proc.gone=0 census.errors=0 crit.periods=721022 crit.misses=0 crit.episodes=0 crit.window_ns=2888800 census.ns=40215900
+lap=4 suite=timers pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284552
+lap=4 suite=sync pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284552
+lap=4 suite=prio-loan pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284552
+lap=4 suite=printf pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284552
+lap=4 suite=setjmp pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284552
+lap=4 suite=time pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284800
+lap=4 suite=strftime pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284912
+lap=4 suite=qsort pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284912
+lap=4 suite=getopt pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=284936
+lap=4 suite=env pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=366336
+census sample=13 t_ms=780978 soul.thread.used=39 thread.live=39 soul.timer.used=11 timeout.live=10 soul.sync.used=0 soul.notification.used=0 soul.connect.used=13 soul.channel.used=17 soul.process.used=12 pa.free_bytes=191942656 pa.largest_free_run=122646528 kheap.used_bytes=6776328 kheap.allocs=27728 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=78 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=11 fd.total=47 proc.gone=0 census.errors=0 crit.periods=781098 crit.misses=0 crit.episodes=0 crit.window_ns=12132400 census.ns=39886100
+lap=4 suite=malloc-stats pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=366336
+lap=4 suite=signals pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=366336
+lap=4 suite=notifications pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=366336
+lap=4 suite=capgate pa.free_bytes=191942656 roottask.heap_used=524288 heap.bytes_in_use=366336
+lap=4 suite=trace-negative pa.free_bytes=191926272 roottask.heap_used=524288 heap.bytes_in_use=366336
+lap=4 suite=user-ptr-negative pa.free_bytes=191901696 roottask.heap_used=524288 heap.bytes_in_use=366336
+census sample=14 t_ms=840196 soul.thread.used=54 thread.live=54 soul.timer.used=13 timeout.live=12 soul.sync.used=0 soul.notification.used=0 soul.connect.used=25 soul.channel.used=17 soul.process.used=19 pa.free_bytes=184803328 pa.largest_free_run=122646528 kheap.used_bytes=6811248 kheap.allocs=30781 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=78 cpiofs.ocbs=11 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=18 fd.total=87 proc.gone=0 census.errors=0 crit.periods=840326 crit.misses=0 crit.episodes=0 crit.window_ns=2119400 census.ns=49981300
+RT:W spawn: loader of pid 24018956 (parent 4107) gave up at proc-loader.c:695 (failure 257): Invalid argument
+loader-share window begin failures=78
+census sample=15 t_ms=900386 soul.thread.used=171 thread.live=171 soul.timer.used=16 timeout.live=15 soul.sync.used=0 soul.notification.used=0 soul.connect.used=178 soul.channel.used=21 soul.process.used=78 pa.free_bytes=150540288 pa.largest_free_run=122646528 kheap.used_bytes=7361960 kheap.allocs=34294 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=104 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=77 fd.total=311 proc.gone=0 census.errors=0 crit.periods=900639 crit.misses=0 crit.episodes=0 crit.window_ns=2891400 census.ns=173637000
+RT:W spawn: loader of pid 24379406 held its context over 10 s; interrupted (4, status 0)
+loader-share window end failures=104
+lap=4 suite=vfs pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372560
+lap=4 suite=exec pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372560
+lap=4 suite=exec-signal pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372560
+lap=4 suite=posix-options pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372560
+lap=4 suite=sysconf pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372560
+lap=4 suite=gauges pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372560
+lap=4 suite=kill-busy pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372560
+lap=4 heap bytes_in_use=372560 bytes_peak=17209080 morecore=486
+lap=4 PASS
+lap=5 BEGIN
+lap=5 suite=timers pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372560
+census sample=16 t_ms=960586 soul.thread.used=40 thread.live=40 soul.timer.used=14 timeout.live=13 soul.sync.used=0 soul.notification.used=0 soul.connect.used=14 soul.channel.used=17 soul.process.used=13 pa.free_bytes=191877120 pa.largest_free_run=122646528 kheap.used_bytes=6784816 kheap.allocs=36404 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=104 cpiofs.ocbs=11 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=12 fd.total=47 proc.gone=0 census.errors=0 crit.periods=960693 crit.misses=0 crit.episodes=0 crit.window_ns=2734000 census.ns=26691400
+lap=5 suite=sync pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372560
+lap=5 suite=prio-loan pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372560
+lap=5 suite=printf pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372560
+lap=5 suite=setjmp pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372560
+lap=5 suite=time pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372808
+lap=5 suite=strftime pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372920
+lap=5 suite=qsort pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372920
+lap=5 suite=getopt pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=372944
+lap=5 suite=env pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=454344
+lap=5 suite=malloc-stats pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=454344
+lap=5 suite=signals pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=454344
+census sample=17 t_ms=1020650 soul.thread.used=40 thread.live=40 soul.timer.used=13 timeout.live=12 soul.sync.used=0 soul.notification.used=0 soul.connect.used=14 soul.channel.used=18 soul.process.used=12 pa.free_bytes=191365120 pa.largest_free_run=122646528 kheap.used_bytes=6766392 kheap.allocs=36659 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=104 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=11 fd.total=46 proc.gone=0 census.errors=0 crit.periods=1020773 crit.misses=0 crit.episodes=0 crit.window_ns=11543700 census.ns=43487200
+lap=5 suite=notifications pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=454344
+lap=5 suite=capgate pa.free_bytes=191889408 roottask.heap_used=524288 heap.bytes_in_use=454344
+lap=5 suite=trace-negative pa.free_bytes=191873024 roottask.heap_used=524288 heap.bytes_in_use=454344
+lap=5 suite=user-ptr-negative pa.free_bytes=191848448 roottask.heap_used=524288 heap.bytes_in_use=454344
+census sample=18 t_ms=1080860 soul.thread.used=57 thread.live=57 soul.timer.used=10 timeout.live=9 soul.sync.used=0 soul.notification.used=0 soul.connect.used=28 soul.channel.used=18 soul.process.used=20 pa.free_bytes=177094656 pa.largest_free_run=122646528 kheap.used_bytes=6809992 kheap.allocs=40028 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=104 cpiofs.ocbs=11 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=18 fd.total=86 proc.gone=1 census.errors=0 crit.periods=1081023 crit.misses=0 crit.episodes=0 crit.window_ns=3841100 census.ns=82861700
+RT:W spawn: loader of pid 30474252 (parent 4107) gave up at proc-loader.c:695 (failure 321): Invalid argument
+loader-share window begin failures=104
+RT:W spawn: no loader context of 20480 bytes (failure 129): its class, or the spawner's share of it, stayed used up, or too many spawns waited already
+RT:W spawn: loader of pid 30842894 held its context over 10 s; interrupted (5, status 0)
+loader-share window end failures=130
+census sample=19 t_ms=1140056 soul.thread.used=42 thread.live=42 soul.timer.used=17 timeout.live=16 soul.sync.used=0 soul.notification.used=0 soul.connect.used=14 soul.channel.used=18 soul.process.used=13 pa.free_bytes=187695104 pa.largest_free_run=122646528 kheap.used_bytes=7277048 kheap.allocs=43118 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=130 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=12 fd.total=49 proc.gone=0 census.errors=0 crit.periods=1140172 crit.misses=0 crit.episodes=0 crit.window_ns=2106700 census.ns=36647600
+lap=5 suite=vfs pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460568
+lap=5 suite=exec pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460568
+lap=5 suite=exec-signal pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460568
+lap=5 suite=posix-options pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460568
+lap=5 suite=sysconf pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460568
+lap=5 suite=gauges pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460568
+lap=5 suite=kill-busy pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460568
+lap=5 heap bytes_in_use=460568 bytes_peak=17297088 morecore=587
+lap=5 PASS
+lap=6 BEGIN
+lap=6 suite=timers pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460568
+census sample=20 t_ms=1200119 soul.thread.used=39 thread.live=39 soul.timer.used=15 timeout.live=14 soul.sync.used=0 soul.notification.used=0 soul.connect.used=13 soul.channel.used=17 soul.process.used=12 pa.free_bytes=191840256 pa.largest_free_run=122646528 kheap.used_bytes=6751648 kheap.allocs=45054 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=130 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=11 fd.total=47 proc.gone=0 census.errors=0 crit.periods=1200226 crit.misses=0 crit.episodes=0 crit.window_ns=2485500 census.ns=26981400
+lap=6 suite=sync pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460568
+lap=6 suite=prio-loan pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460568
+lap=6 suite=printf pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460568
+lap=6 suite=setjmp pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460568
+lap=6 suite=time pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460816
+lap=6 suite=strftime pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460928
+lap=6 suite=qsort pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460928
+lap=6 suite=getopt pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=460952
+lap=6 suite=env pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=542352
+lap=6 suite=malloc-stats pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=542352
+lap=6 suite=signals pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=542352
+lap=6 suite=notifications pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=542352
+lap=6 suite=capgate pa.free_bytes=191840256 roottask.heap_used=524288 heap.bytes_in_use=542352
+lap=6 suite=trace-negative pa.free_bytes=191823872 roottask.heap_used=524288 heap.bytes_in_use=542352
+lap=6 suite=user-ptr-negative pa.free_bytes=191799296 roottask.heap_used=524288 heap.bytes_in_use=542352
+census sample=21 t_ms=1260178 soul.thread.used=41 thread.live=41 soul.timer.used=13 timeout.live=12 soul.sync.used=0 soul.notification.used=0 soul.connect.used=17 soul.channel.used=17 soul.process.used=14 pa.free_bytes=184479744 pa.largest_free_run=122646528 kheap.used_bytes=6757336 kheap.allocs=45484 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=130 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=13 fd.total=50 proc.gone=0 census.errors=0 crit.periods=1260298 crit.misses=0 crit.episodes=0 crit.window_ns=12391900 census.ns=40918900
+census sample=22 t_ms=1320352 soul.thread.used=57 thread.live=57 soul.timer.used=13 timeout.live=12 soul.sync.used=0 soul.notification.used=0 soul.connect.used=27 soul.channel.used=18 soul.process.used=20 pa.free_bytes=178225152 pa.largest_free_run=122646528 kheap.used_bytes=6811576 kheap.allocs=49334 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=130 cpiofs.ocbs=15 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=18 fd.total=91 proc.gone=1 census.errors=0 crit.periods=1320513 crit.misses=0 crit.episodes=0 crit.window_ns=1146000 census.ns=80980900
+RT:W spawn: loader of pid 36929548 (parent 4107) gave up at proc-loader.c:695 (failure 385): Invalid argument
+loader-share window begin failures=130
+RT:W spawn: loader of pid 37306382 held its context over 10 s; interrupted (6, status 0)
+loader-share window end failures=156
+lap=6 suite=vfs pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=548640
+lap=6 suite=exec pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=548640
+census sample=23 t_ms=1380503 soul.thread.used=40 thread.live=40 soul.timer.used=14 timeout.live=13 soul.sync.used=0 soul.notification.used=0 soul.connect.used=14 soul.channel.used=17 soul.process.used=13 pa.free_bytes=188321792 pa.largest_free_run=122646528 kheap.used_bytes=6780760 kheap.allocs=52305 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=156 cpiofs.ocbs=11 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=12 fd.total=50 proc.gone=0 census.errors=0 crit.periods=1380611 crit.misses=0 crit.episodes=0 crit.window_ns=2089200 census.ns=28262800
+lap=6 suite=exec-signal pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=548640
+lap=6 suite=posix-options pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=548640
+lap=6 suite=sysconf pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=548640
+lap=6 suite=gauges pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=548640
+lap=6 suite=kill-busy pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=548640
+lap=6 heap bytes_in_use=548640 bytes_peak=17385096 morecore=688
+lap=6 PASS
+lap=7 BEGIN
+lap=7 suite=timers pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=548640
+lap=7 suite=sync pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=548640
+census sample=24 t_ms=1440568 soul.thread.used=41 thread.live=41 soul.timer.used=15 timeout.live=14 soul.sync.used=0 soul.notification.used=0 soul.connect.used=14 soul.channel.used=18 soul.process.used=12 pa.free_bytes=190742528 pa.largest_free_run=122646528 kheap.used_bytes=6761272 kheap.allocs=53824 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=156 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=11 fd.total=46 proc.gone=0 census.errors=0 crit.periods=1440675 crit.misses=0 crit.episodes=0 crit.window_ns=12521300 census.ns=27415100
+lap=7 suite=prio-loan pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=548640
+lap=7 suite=printf pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=548640
+lap=7 suite=setjmp pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=548640
+lap=7 suite=time pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=548888
+lap=7 suite=strftime pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=549000
+lap=7 suite=qsort pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=549000
+lap=7 suite=getopt pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=549024
+lap=7 suite=env pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=630424
+lap=7 suite=malloc-stats pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=630424
+lap=7 suite=signals pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=630424
+lap=7 suite=notifications pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=630424
+lap=7 suite=capgate pa.free_bytes=191791104 roottask.heap_used=524288 heap.bytes_in_use=630424
+lap=7 suite=trace-negative pa.free_bytes=191774720 roottask.heap_used=524288 heap.bytes_in_use=630424
+lap=7 suite=user-ptr-negative pa.free_bytes=191750144 roottask.heap_used=524288 heap.bytes_in_use=630424
+census sample=25 t_ms=1500635 soul.thread.used=55 thread.live=55 soul.timer.used=15 timeout.live=14 soul.sync.used=0 soul.notification.used=0 soul.connect.used=25 soul.channel.used=17 soul.process.used=20 pa.free_bytes=184123392 pa.largest_free_run=122646528 kheap.used_bytes=6811528 kheap.allocs=54633 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=156 cpiofs.ocbs=11 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=19 fd.total=89 proc.gone=0 census.errors=0 crit.periods=1500791 crit.misses=0 crit.episodes=0 crit.window_ns=8984400 census.ns=76700400
+census sample=26 t_ms=1560045 soul.thread.used=39 thread.live=39 soul.timer.used=14 timeout.live=13 soul.sync.used=0 soul.notification.used=0 soul.connect.used=13 soul.channel.used=17 soul.process.used=12 pa.free_bytes=187551744 pa.largest_free_run=122646528 kheap.used_bytes=6812568 kheap.allocs=58363 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=156 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=11 fd.total=46 proc.gone=0 census.errors=0 crit.periods=1560153 crit.misses=0 crit.episodes=0 crit.window_ns=2580800 census.ns=28204700
+RT:W spawn: loader of pid 43376652 (parent 4107) gave up at proc-loader.c:695 (failure 449): Invalid argument
+loader-share window begin failures=156
+RT:W spawn: loader of pid 43761678 held its context over 10 s; interrupted (7, status 0)
+loader-share window end failures=182
+lap=7 suite=vfs pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=636712
+lap=7 suite=exec pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=636712
+lap=7 suite=exec-signal pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=636712
+lap=7 suite=posix-options pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=636712
+lap=7 suite=sysconf pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=636712
+census sample=27 t_ms=1620115 soul.thread.used=40 thread.live=40 soul.timer.used=13 timeout.live=12 soul.sync.used=0 soul.notification.used=0 soul.connect.used=14 soul.channel.used=17 soul.process.used=13 pa.free_bytes=188891136 pa.largest_free_run=122646528 kheap.used_bytes=6769944 kheap.allocs=61060 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=182 cpiofs.ocbs=11 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=12 fd.total=48 proc.gone=0 census.errors=0 crit.periods=1620222 crit.misses=0 crit.episodes=0 crit.window_ns=2276500 census.ns=27397600
+lap=7 suite=gauges pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=636712
+lap=7 suite=kill-busy pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=636712
+lap=7 heap bytes_in_use=636712 bytes_peak=17473168 morecore=789
+lap=7 PASS
+lap=8 BEGIN
+lap=8 suite=timers pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=636712
+lap=8 suite=sync pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=636712
+lap=8 suite=prio-loan pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=636712
+census sample=28 t_ms=1680173 soul.thread.used=47 thread.live=47 soul.timer.used=12 timeout.live=11 soul.sync.used=0 soul.notification.used=0 soul.connect.used=13 soul.channel.used=17 soul.process.used=12 pa.free_bytes=187547648 pa.largest_free_run=122646528 kheap.used_bytes=6764352 kheap.allocs=62495 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=182 cpiofs.ocbs=14 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=11 fd.total=54 proc.gone=0 census.errors=0 crit.periods=1680279 crit.misses=0 crit.episodes=0 crit.window_ns=12907800 census.ns=25945300
+lap=8 suite=printf pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=636712
+lap=8 suite=setjmp pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=636712
+lap=8 suite=time pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=636960
+lap=8 suite=strftime pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=637072
+lap=8 suite=qsort pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=637072
+lap=8 suite=getopt pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=637096
+lap=8 suite=env pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=718496
+lap=8 suite=malloc-stats pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=718496
+lap=8 suite=signals pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=718496
+lap=8 suite=notifications pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=718496
+lap=8 suite=capgate pa.free_bytes=191741952 roottask.heap_used=524288 heap.bytes_in_use=718496
+lap=8 suite=trace-negative pa.free_bytes=191725568 roottask.heap_used=524288 heap.bytes_in_use=718496
+lap=8 suite=user-ptr-negative pa.free_bytes=191700992 roottask.heap_used=524288 heap.bytes_in_use=718496
+census sample=29 t_ms=1740264 soul.thread.used=54 thread.live=54 soul.timer.used=12 timeout.live=11 soul.sync.used=0 soul.notification.used=0 soul.connect.used=24 soul.channel.used=17 soul.process.used=19 pa.free_bytes=181792768 pa.largest_free_run=122646528 kheap.used_bytes=6817640 kheap.allocs=63547 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=182 cpiofs.ocbs=13 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=18 fd.total=89 proc.gone=0 census.errors=0 crit.periods=1740401 crit.misses=0 crit.episodes=0 crit.window_ns=2431700 census.ns=57338800
+census sample=30 t_ms=1800599 soul.thread.used=41 thread.live=41 soul.timer.used=15 timeout.live=14 soul.sync.used=0 soul.notification.used=0 soul.connect.used=14 soul.channel.used=19 soul.process.used=12 pa.free_bytes=190644224 pa.largest_free_run=122646528 kheap.used_bytes=6807088 kheap.allocs=66970 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=182 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=11 fd.total=48 proc.gone=0 census.errors=0 crit.periods=1800723 crit.misses=0 crit.episodes=0 crit.window_ns=2609900 census.ns=44256900
+RT:W spawn: loader of pid 49823756 (parent 4107) gave up at proc-loader.c:695 (failure 513): Invalid argument
+loader-share window begin failures=182
+RT:W spawn: no loader context of 20480 bytes (failure 193): its class, or the spawner's share of it, stayed used up, or too many spawns waited already
+RT:W spawn: loader of pid 50216974 held its context over 10 s; interrupted (8, status 0)
+loader-share window end failures=208
+lap=8 suite=vfs pa.free_bytes=191688704 roottask.heap_used=524288 heap.bytes_in_use=724720
+lap=8 suite=exec pa.free_bytes=191688704 roottask.heap_used=524288 heap.bytes_in_use=724720
+lap=8 suite=exec-signal pa.free_bytes=191688704 roottask.heap_used=524288 heap.bytes_in_use=724720
+lap=8 suite=posix-options pa.free_bytes=191688704 roottask.heap_used=524288 heap.bytes_in_use=724720
+lap=8 suite=sysconf pa.free_bytes=191688704 roottask.heap_used=524288 heap.bytes_in_use=724720
+lap=8 suite=gauges pa.free_bytes=191688704 roottask.heap_used=524288 heap.bytes_in_use=724720
+census sample=31 t_ms=1860678 soul.thread.used=40 thread.live=40 soul.timer.used=14 timeout.live=13 soul.sync.used=0 soul.notification.used=0 soul.connect.used=14 soul.channel.used=17 soul.process.used=13 pa.free_bytes=188252160 pa.largest_free_run=122646528 kheap.used_bytes=6776456 kheap.allocs=70024 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=208 cpiofs.ocbs=12 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=12 fd.total=51 proc.gone=0 census.errors=0 crit.periods=1860785 crit.misses=0 crit.episodes=0 crit.window_ns=2450200 census.ns=27109700
+lap=8 suite=kill-busy pa.free_bytes=191688704 roottask.heap_used=524288 heap.bytes_in_use=724720
+lap=8 heap bytes_in_use=724720 bytes_peak=17561240 morecore=890
+lap=8 PASS
+laps=8 cumulative_failures=0
+census sample=32 t_ms=1868712 soul.thread.used=37 thread.live=37 soul.timer.used=10 timeout.live=9 soul.sync.used=0 soul.notification.used=0 soul.connect.used=12 soul.channel.used=16 soul.process.used=11 pa.free_bytes=217333760 pa.largest_free_run=122646528 kheap.used_bytes=6746504 kheap.allocs=70333 kheap.rt_allocs=4 roottask.heap_used=524288 roottask.loader_context_bytes=2252800 roottask.loader_context_failures=208 cpiofs.ocbs=10 mmapfd.zombies=0 thread.unowned=0 timer.unowned=1 proc.count=10 fd.total=43 proc.gone=0 census.errors=0 crit.periods=1868833 crit.misses=0 crit.episodes=0 crit.window_ns=1410000 census.ns=40764300
+soak critical: episodes=0
+soak critical histogram: <=10000ns:14 <=50000ns:76 <=100000ns:739071 <=250000ns:1087379 <=500000ns:36570 <=1000000ns:1963 <=2500000ns:2331 <=5000000ns:754 <=10000000ns:642 >10000000ns:37
+soak critical: lateness p50_ns=112000 p99_ns=320000 p999_ns=1536000 max_ns=12907800 late_run_periods=13 late_run_t_ms=1673943
+critical-task phase=continuing pid=4106 periods=1868837 misses=0 max_ns=12907800
+census end samples=33 t_ms=1869758 work_t_ms=1868712 unreadable=0 workload_status=0 critical_status=0 prio_failed=0 periods=1868837 misses=0 max_ns=12907800

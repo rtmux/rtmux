@@ -116,9 +116,12 @@ pid_t test_waitpid(pid_t pid, int *status);
  */
 int test_window_arm(unsigned where, unsigned ms);
 void test_receive_within(uint64_t ns);
-/* CLOCK_MONOTONIC in ns, and a nanosleep of ns. */
+/* CLOCK_MONOTONIC in ns. */
 uint64_t test_mono_ns(void);
-void test_nap_ns(uint64_t ns);
+/* One zeroed page of shared memory by name, mapped read-write: created afresh
+ * (a stale one removed first) when create, else opened. NULL on failure.
+ */
+void *test_shm_page(const char *name, int create);
 /* Start fn(arg) on a thread with its own policy and priority, not inherited.
  * Returns the pthread error.
  */
@@ -177,6 +180,21 @@ int kstats_read(int fd, char *buf, size_t cap);
 long kstats_get(const char *snap, const char *key);
 long kstats_lookup(const char *key, char *buf, size_t cap);
 long kstats_value(const char *key);
+/* A gauge read outside a soak census (docs/kstats.md, "Soak census"), whose
+ * descriptors and connections would otherwise land in it: kstats_quiet reads
+ * the n keys into out from one snapshot, on fd or a fresh open when fd < 0,
+ * taken while no census sample is held and accepted only if none began during
+ * it. With no soak running it is one plain read. 0, or -1 when /sys/kstats
+ * could not be read, a key is missing, or no census-free read came in 10 s.
+ * kstats_wait polls key with kstats_quiet until it is want (at_least: want or
+ * more): 0, or -1 if it was not within 5 s; *v is the last value read.
+ */
+int kstats_quiet(int fd, const char *const *keys, long *out, int n);
+int kstats_wait(int fd, const char *key, long want, int at_least, long *v);
+/* The soak's census sequence (soak.c): odd while a census sample is held,
+ * advanced by two each sample. NULL when no soak runs beside this process.
+ */
+const _Atomic uint64_t *soak_census_seq(void);
 int pgrp_races(void);
 int pgrp_debug_access(void);
 int pgrp_tty_other(void);
@@ -221,6 +239,24 @@ int rt_abuse(void);
 int rt_abuse_critical(void);
 int rt_abuse_server(const char *pid_arg, const char *chid_arg, const char *gen_arg);
 void leak_suite_delta(int lap, const char *suite);
+int leak_census(int fd, char *out, size_t cap);
+int soak(long seconds, int laps, int interval_s);
+int soak_critical(void);
+int run_laps(int laps, long seconds);
+/* rt-abuse.c's critical task, which the soak reuses: its priority and period,
+ * and one period (sleep until *deadline advanced by a period; returns how late
+ * the wake was, in ns).
+ */
+extern const int rta_crit_prio;
+extern const long rta_period_ns;
+long rta_next_period(uint64_t *deadline);
+/* Their coarse lateness histogram: RTA_HIST_SLOTS counts, by the fixed edges
+ * rt-abuse.c lists and one for anything later, and its line, "label: <=Nns:C
+ * ... >Nns:C".
+ */
+#define RTA_HIST_SLOTS 10
+void rta_histogram_add(unsigned long *hist, long late_ns);
+void rta_histogram_print(const char *label, const unsigned long *hist);
 
 /* Malformed-user-pointer test helpers, shared by the negative suites.
  *

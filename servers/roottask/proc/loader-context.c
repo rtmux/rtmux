@@ -332,6 +332,31 @@ static unsigned loader_class_of(size_t size)
 }
 
 
+static atomic_uint loader_context_nfail;
+
+/* Spawns failed for want of a loader context since boot, every one counted (the
+ * warning is rate limited; kstat roottask.loader_context_failures).
+ */
+unsigned loader_context_failures(void)
+{
+    return atomic_load_explicit(&loader_context_nfail, memory_order_relaxed);
+}
+
+/* Warn, rate limited by count, that a spawn gets no loader context of `size`
+ * bytes; `label` names what count is: "failure %u" or "oversized %u".
+ */
+static void loader_context_warn(atomic_uint *count,
+                                const char *label,
+                                size_t size,
+                                const char *why)
+{
+    unsigned n = root_warn_due(count);
+
+    if (n)
+        root_warn("spawn: no loader context of %zu bytes (%s %u): %s\n", size,
+                  label, n, why);
+}
+
 /* A spawn is about to fail with EAGAIN for want of a loader context, which is
  * not roottask's heap: the context is contiguous physical memory mapped by the
  * kernel (kext_root_mmap_anon_user). `why` names the cause: the error of that
@@ -340,12 +365,7 @@ static unsigned loader_class_of(size_t size)
  */
 static void loader_context_note(size_t size, const char *why)
 {
-    static atomic_uint nfail;
-    unsigned n = root_warn_due(&nfail);
-
-    if (n)
-        root_warn("spawn: no loader context of %zu bytes (failure %u): %s\n",
-                  size, n, why);
+    loader_context_warn(&loader_context_nfail, "failure", size, why);
 }
 
 /* loader_context_alloc — obtain a loader context for a spawn.
@@ -385,7 +405,10 @@ int loader_context_alloc(pid_t owner,
     }
     size = offsetof(struct loader_context, msg) + msgsize;
     if (size > LOADER_CLASS_MAX) {
-        loader_context_note(size, "over the largest class");
+        /* E2BIG, not a want of contexts: warned, not counted as a failure. */
+        static atomic_uint nbig;
+
+        loader_context_warn(&nbig, "oversized", size, "over the largest class");
         return E2BIG;
     }
     k = loader_class_of(size);
@@ -530,8 +553,11 @@ int loader_share_await(pid_t owner, int k, uint64_t *until)
     /* The deadline is the whole spawn's: a share won back only to be lost again
      * cannot keep it trying for longer.
      */
-    if (root_deadline_ns(until, LOADER_CONTEXT_WAIT_S))
+    if (root_deadline_ns(until, LOADER_CONTEXT_WAIT_S)) {
+        loader_context_note(loader_class_size((unsigned) k),
+                            "the spawner's share of its class stayed used up");
         return EAGAIN;
+    }
     root_mutex_lock(&loader_context_mutex);
     while (r == EOK && (o = loader_owner_of(owner, false)) &&
            o->held[k] >= loader_class_share((unsigned) k))

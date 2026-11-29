@@ -27,6 +27,7 @@
 #include <time.h>
 #include <sys/dispatch.h>
 #include <sys/elf.h>
+#include <sys/mallocstats.h>
 #include <sys/mman.h>
 #include <sys/rtmux-core.h>
 #include <sys/stat.h>
@@ -1241,14 +1242,19 @@ static int run_mode_laps(const char *prog, int laps, int argc, char *argv[])
 
 /* --laps N: rerun every suite N times in one boot. Each lap resets the per-lap
  * counters, and leak_lap_check() compares the live kernel gauges with their
- * lap-1 values; the cumulative failure count decides the exit status.
+ * lap-1 values; the cumulative failure count decides the exit status. With
+ * seconds above 0 (the soak, soak.c) no lap starts once that many seconds have
+ * passed, and laps may then be INT_MAX.
  */
-static int run_laps(int laps)
+int run_laps(int laps, long seconds)
 {
     struct sched_param start;
+    struct timespec t0, now_ts;
     int start_policy;
     int have_start;
     int total_failed = 0;
+    int lap;
+    struct __rtmux_mallocstats ms;
 
     /* Suites change this thread's scheduling and some leave it changed for the
      * cases after them in the same lap (sync leaves it at FIFO 20). Each lap
@@ -1262,10 +1268,20 @@ static int run_laps(int laps)
     if (!have_start)
         printf("laps: could not read the starting scheduling: %s\n",
                strerror(errno));
-    for (int lap = 1; lap <= laps; lap++) {
+    (void) clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (lap = 1; lap <= laps; lap++) {
         struct sched_param now;
         int policy;
         int lap_failed;
+
+        /* The whole timestamp: the seconds alone can stop a lap short by up
+         * to a second.
+         */
+        (void) clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        if (seconds > 0 &&
+            (now_ts.tv_sec - t0.tv_sec) * 1000000000L + (now_ts.tv_nsec - t0.tv_nsec) >=
+                seconds * 1000000000L)
+            break;
 
         /* A lap that cannot start from that state is not run: it would not
          * repeat the first, and could hang on the inherited priority.
@@ -1293,9 +1309,16 @@ static int run_laps(int laps)
         if (!lap_failed && tc_status(&suite_counts, 1))
             lap_failed = 1;
         total_failed += lap_failed;
+        /* This process's own heap at the lap's end (libc's counters): with a
+         * soak's census of physical memory it tells memory the suite's process
+         * keeps across laps from memory the system keeps (docs/kstats.md).
+         */
+        if (__rtmux_mallocstats(&ms) == 0)
+            printf("lap=%d heap bytes_in_use=%llu bytes_peak=%llu morecore=%llu\n", lap,
+                   ms.bytes_in_use, ms.bytes_peak, __rtmux_mallocstats_morecore());
         printf("lap=%d %s\n", lap, lap_failed ? "FAIL" : "PASS");
     }
-    printf("laps=%d cumulative_failures=%d\n", laps, total_failed);
+    printf("laps=%d cumulative_failures=%d\n", lap - 1, total_failed);
     return total_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
@@ -1997,6 +2020,8 @@ int main(int argc, char *argv[])
         return rt_abuse();
     if (argc == 2 && !strcmp(argv[1], "--rt-abuse-critical"))
         return rt_abuse_critical();
+    if (argc == 2 && !strcmp(argv[1], "--soak-critical"))
+        return soak_critical();
     if (argc == 5 && !strcmp(argv[1], "--rt-abuse-server"))
         return rt_abuse_server(argv[2], argv[3], argv[4]);
     if (argc == 2 && (!strcmp(argv[1], "--fault-mprotect-ro") ||
@@ -2335,7 +2360,24 @@ int main(int argc, char *argv[])
                              atoi(argv[2]), argc - 3, argv + 3);
     if (argc == 3 && !strcmp(argv[1], "--laps") && atoi(argv[2]) > 0) {
         printf("=== RTMux Syscall Conformance Test Suite ===\n\n");
-        return run_laps(atoi(argv[2]));
+        return run_laps(atoi(argv[2]), 0);
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--soak")) {
+        long seconds = argc == 5 ? atol(argv[2]) : -1;
+        int laps = argc == 5 ? atoi(argv[3]) : -1, interval = argc == 5 ? atoi(argv[4]) : 0;
+
+        if (seconds >= 0 && laps >= 0 && interval > 0 && (seconds > 0 || laps > 0))
+            return soak(seconds, laps, interval);
+        /* Not the plain suite below: a soak with no bound would pass without
+         * running (init's rtmux.run=soak with neither bound set).
+         */
+        printf("soak: usage: --soak SECONDS LAPS INTERVAL, SECONDS or LAPS above 0, "
+               "INTERVAL above 0\n");
+        return EXIT_FAILURE;
+    }
+    if (argc == 4 && !strcmp(argv[1], "--soak-laps")) { /* the soak's workload (soak.c) */
+        printf("=== RTMux Syscall Conformance Test Suite ===\n\n");
+        return run_laps(atoi(argv[2]) > 0 ? atoi(argv[2]) : INT_MAX, atol(argv[3]));
     }
     if (argc == 2 && !strcmp(argv[1], "--native-file-io")) {
         printf("=== RTMux Native File I/O Regression ===\n\n");

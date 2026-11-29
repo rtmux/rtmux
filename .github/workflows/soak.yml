@@ -1,0 +1,155 @@
+# Soak: the full suite in laps for a day in one boot, under rt-abuse's periodic
+# critical task, with a census of kernel and roottask resources every minute.
+#
+# Not a pull-request gate. scripts/soak-check.py judges the census against the
+# tolerances in docs/kstats.md "Soak census": after its warm-up no sample of a
+# series leaves its band, and the Theil-Sen trend of the run, of every rolling
+# window and of the per-lap baselines stays within tolerance; no allocation
+# fails beyond the loader-context cases' exact count; no deadline is missed;
+# every lap passes.
+#
+# Three jobs:
+# - proxy, nightly on a hosted runner: the soak bounded by laps instead of
+#   time, 8 laps (about 31 minutes), through make check-laps;
+# - soak, weekly or on demand: make check-soak HOURS=24. A GitHub-hosted job
+#   stops at 6 hours, so the day-long run needs a self-hosted runner: the
+#   repository variable SOAK_RUNNER names its label, and a manual run can name
+#   another. GitHub queues a job whose label no online runner carries until it
+#   gives up on it, so a label must name a runner that is there;
+# - soak-skipped, when no runner is named (SOAK_RUNNER unset and, on a manual
+#   run, no runner given): says so in the run's summary, so a week without a
+#   day-long soak does not pass for a clean one, and fails a manual run that
+#   asked for a soak.
+# Each run keeps its console log and the checker's report, pass or fail.
+name: Soak
+
+on:
+  schedule:
+    - cron: '30 3 * * *'
+    - cron: '0 6 * * 6'
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: 'Hours to soak; 0 runs the 8-lap proxy instead'
+        default: '24'
+      runner:
+        description: 'Runner label for the soak; empty uses the SOAK_RUNNER variable (over 5 hours needs a self-hosted runner, and a label no online runner has queues)'
+        default: ''
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  proxy:
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '30 3 * * *') ||
+      (github.event_name == 'workflow_dispatch' && inputs.hours == '0')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rtmux
+      - run: make defconfig
+      - name: Build
+        run: make -j"$(nproc)"
+      # The guest's 3600 s and the build leave the upload steps below their
+      # time inside the job's 90 minutes; the step's own bound keeps them there.
+      - name: Soak proxy (8 laps)
+        timeout-minutes: 70
+        run: |
+          make check-soak-checker
+          make check-laps LAPS_MODE=soak LAPS=8 LAPS_TIMEOUT=3600 LAPS_FLAGS=--keep-logs
+      - name: Checker report
+        if: always()
+        run: |
+          mkdir -p build/lkl-logs
+          for log in build/lkl-logs/soak-*.log; do
+              [ -f "$log" ] || continue
+              python3 scripts/soak-check.py "$log" >"${log%.log}.check.txt" 2>&1 || true
+          done
+      - name: Keep the console log and the report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: soak-proxy-log
+          path: build/lkl-logs/soak-*
+          if-no-files-found: warn
+          retention-days: 14
+
+  # On a schedule inputs.runner is empty, so this job and soak-skipped fall back
+  # to SOAK_RUNNER; with neither set runs-on would be empty, and soak-skipped
+  # runs instead.
+  soak:
+    if: >-
+      ((github.event_name == 'schedule' && github.event.schedule == '0 6 * * 6') ||
+       (github.event_name == 'workflow_dispatch' && inputs.hours != '0')) &&
+      (inputs.runner || vars.SOAK_RUNNER) != ''
+    runs-on: ${{ inputs.runner || vars.SOAK_RUNNER }}
+    timeout-minutes: 1800
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rtmux
+      - run: make defconfig
+      - name: Build
+        run: make -j"$(nproc)"
+      # The guest runs HOURS plus 15 minutes at most (qemu-regress.sh's soak
+      # timeout); 26 hours of that and the build stay under the step's 1740
+      # minutes, which leaves the job's last hour to the report and the upload.
+      - name: Soak
+        timeout-minutes: 1740
+        env:
+          HOURS: ${{ github.event_name == 'workflow_dispatch' && inputs.hours || '24' }}
+        run: |
+          case "$HOURS" in ''|*[!0-9]*|???*) echo "hours must be 1 to 26" >&2; exit 2 ;; esac
+          HOURS=$((10#$HOURS))
+          if [ "$HOURS" -lt 1 ] || [ "$HOURS" -gt 26 ]; then
+              echo "hours must be 1 to 26: the soak step stops at 29 hours" >&2
+              exit 2
+          fi
+          make check-soak HOURS="$HOURS"
+      - name: Checker report
+        if: always()
+        run: |
+          mkdir -p build/lkl-logs
+          for log in build/lkl-logs/soak-*.log; do
+              [ -f "$log" ] || continue
+              python3 scripts/soak-check.py "$log" >"${log%.log}.check.txt" 2>&1 || true
+          done
+      - name: Keep the console log and the report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: soak-log
+          path: build/lkl-logs/soak-*
+          if-no-files-found: warn
+          retention-days: 14
+
+  soak-skipped:
+    if: >-
+      ((github.event_name == 'schedule' && github.event.schedule == '0 6 * * 6') ||
+       (github.event_name == 'workflow_dispatch' && inputs.hours != '0')) &&
+      (inputs.runner || vars.SOAK_RUNNER) == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Say the day-long soak did not run
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          msg="The day-long soak did not run: no runner was named and the repository variable SOAK_RUNNER, the label of a self-hosted runner for it, is unset (a hosted job stops at 6 hours)."
+          echo "### Soak skipped" >>"$GITHUB_STEP_SUMMARY"
+          echo "$msg" >>"$GITHUB_STEP_SUMMARY"
+          # A manual run asked for the soak: not running it fails the run.
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+              echo "::error title=Soak skipped::$msg"
+              exit 1
+          fi
+          echo "::notice title=Soak skipped::$msg"

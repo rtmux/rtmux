@@ -73,8 +73,8 @@ jobs:
                check-preempt-inventory check-assumptions \
                check-evidence-claims check-memory-safety-inventory \
                check-map-phys-inventory check-rcu-sched check-cap-v1 \
-               check-trace-export check-event-contract check-fu740-smoke-scripts \
-               check-mkusr driver-gate
+               check-trace-export check-event-contract check-soak-checker \
+               check-fu740-smoke-scripts check-mkusr driver-gate
 
       # Alone, not in the parallel list above: it touches shared headers, and a
       # target compiling at the same moment would see them rebuild.

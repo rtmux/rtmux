@@ -127,7 +127,7 @@ the sources against it, since the table alone cannot show what it used to hold.
 | `proc_terminate` | task | roottask | pid | `servers/roottask/proc/exit.c`, trace level |
 | `SPAWN_EXEC` | task | roottask | pid, nd | `servers/roottask/proc/spawn.c`, trace level |
 | `fault-event` | recovery | userland | event_id, severity, subject, cause, action, authority_delta | the fault fixtures of `tests/userland/main.c`; vocabulary in `docs/fault-recovery.md` |
-| `critical-task` | scheduler | userland | phase, pid, priority, period_ns, periods, budget_ns, after_recovery, misses, max_ns, window_max_ns | `tests/userland/rt-abuse.c`, the periodic task of `rt-abuse`: `phase=start` before its first period, `phase=continuing` after its last |
+| `critical-task` | scheduler | userland | phase, pid, priority, period_ns, periods, budget_ns, after_recovery, misses, max_ns, window_max_ns | `tests/userland/rt-abuse.c`, the periodic task of `rt-abuse`: `phase=start` before its first period, `phase=continuing` after its last; the same task in `tests/userland/soak.c` for a soak, which runs until told to stop and so prints no `periods` at its start and no `after_recovery` or `window_max_ns` at its end |
 | `kernel-alive` | watchdog | userland | harts, answered, gauges | `tests/userland/rt-abuse.c`, after the abuse: every online hart ran a thread pinned to it, and the kernel object gauges settled |
 
 ## Diagnostics

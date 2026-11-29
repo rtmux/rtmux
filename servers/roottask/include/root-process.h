@@ -262,20 +262,7 @@ int process_query_info(pid_t pid, root_proc_info_t *info);
 /* Kernel object-pool gauges for /sys/kstats; see
  * kernel/include/private/kstats.h.
  */
-struct kstat_soul_rec;
-struct kstat_heap;
-struct kstat_tlb;
-int soul_stats(struct kstat_soul_rec *out,
-               unsigned n,
-               unsigned *count_out,
-               unsigned *live_threads,
-               unsigned *live_timeouts,
-               uint64_t *timer_intr,
-               unsigned timer_n,
-               unsigned *timer_count,
-               uint64_t *prio_reply_overflow,
-               unsigned *prio_reply_depth,
-               struct kstat_heap *heap,
-               struct kstat_tlb *tlb);
+struct kcall_args_soul_stats;
+int soul_stats(struct kcall_args_soul_stats *args);
 
 #endif /* _ROOTTASK_ROOT_PROCESS_H */

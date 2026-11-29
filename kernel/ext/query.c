@@ -293,6 +293,8 @@ void kext_soul_stats(void *data)
     kap->prio_reply_overflow =
         atomic_load_explicit(&prio_reply_depth_overflow, memory_order_relaxed);
     kap->prio_reply_depth = CONFIG_PRIO_REPLY_DEPTH;
+    kap->chan_gate_overflows =
+        __atomic_load_n(&channel_gate_overflows, __ATOMIC_RELAXED);
 
     /* The realtime subset before the total it is part of, with acquire against
      * rt_heap_note's release: every request counted in the subset read here is
@@ -304,6 +306,8 @@ void kext_soul_stats(void *data)
 #endif
     kap->heap.allocs =
         atomic_load_explicit(&kheap_postboot_allocs, memory_order_relaxed);
+    kap->heap.used_bytes =
+        atomic_load_explicit(&kheap_used_bytes, memory_order_relaxed);
 #ifdef CONFIG_RT_HEAP_PROFILE
     kap->heap.rt_profile = 1;
     rt_heap_report();

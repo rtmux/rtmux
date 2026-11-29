@@ -72,7 +72,7 @@ enum {
     RTA_FILL_PRIO = 30, /* a writer that takes the filesystem server from the rest */
     RTA_HOGS = RTMUX_PRIO_SERVER - 1, /* one at each of priorities 1..9 */
     RTA_HOG_BURST_NS = 4 * 1000 * 1000, /* half the time: nine hogs keep 4.5 harts busy */
-    RTA_HOG_REST_NS = 4 * 1000 * 1000,
+    RTA_HOG_REST_MS = 4,
     RTA_CONTAIN_AT = RTA_PERIODS / 4, /* period the scenario starts at */
     RTA_SNAP_MARGIN = 50,             /* periods before the end the load is read */
     RTA_FILL_CHUNK = 1024 * 1024,
@@ -91,7 +91,8 @@ enum {
     RTA_REPLY_TIMEOUT_MS = 5000, /* a scenario request, answered or failed */
 };
 
-static const long rta_period_ns = 1000000L;
+const long rta_period_ns = 1000000L;
+const int rta_crit_prio = RTA_CRIT_PRIO;
 /* The fill stops here if /dev/shmem never refuses: well past guest RAM. */
 static const off_t rta_fill_cap = (off_t) 4 << 30;
 
@@ -110,47 +111,20 @@ struct rta_ctl {
     _Atomic uint64_t win_start_ns, win_end_ns; /* the fault and the restart */
 };
 
+/* The upper edges of the lateness histogram (rta_histogram_add); the last slot
+ * holds anything later.
+ */
 static const long buckets_ns[] = {
     10000L, 50000L, 100000L, 250000L, 500000L, 1000000L, 2500000L, 5000000L, 10000000L,
 };
 #define NUM_BUCKETS (sizeof buckets_ns / sizeof buckets_ns[0])
-
-static uint64_t mono_ns(void)
-{
-    struct timespec ts;
-
-    (void) clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
-}
-
-static void nap_ns(uint64_t ns)
-{
-    struct timespec ts = {.tv_sec = (time_t) (ns / 1000000000ULL),
-                          .tv_nsec = (long) (ns % 1000000000ULL)};
-
-    (void) nanosleep(&ts, NULL);
-}
+_Static_assert(NUM_BUCKETS + 1 == RTA_HIST_SLOTS, "test.h RTA_HIST_SLOTS counts the slots");
 
 /* One zeroed page, shared by name with the critical task. */
 static struct rta_ctl *rta_ctl_map(int create)
 {
-    static const char zero[__PAGESIZE];
-    int fd;
-    void *p;
-
     _Static_assert(sizeof(struct rta_ctl) <= __PAGESIZE, "the control block is one page");
-    if (create)
-        (void) shm_unlink(RTA_CTL);
-    fd = shm_open(RTA_CTL, O_RDWR | (create ? O_CREAT | O_EXCL : 0), 0600);
-    if (fd < 0)
-        return NULL;
-    if (create && pwrite(fd, zero, sizeof zero, 0) != (ssize_t) sizeof zero) {
-        (void) close(fd);
-        return NULL;
-    }
-    p = mmap(NULL, __PAGESIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    (void) close(fd);
-    return p == MAP_FAILED ? NULL : p;
+    return test_shm_page(RTA_CTL, create);
 }
 
 static int set_self(int policy, int prio)
@@ -205,13 +179,51 @@ static const char *errno_name(int e)
 
 /* --- the critical task ---------------------------------------------------- */
 
+void rta_histogram_add(unsigned long *hist, long late_ns)
+{
+    unsigned b;
+
+    for (b = 0; b < NUM_BUCKETS && late_ns > buckets_ns[b]; b++)
+        ;
+    hist[b]++;
+}
+
+void rta_histogram_print(const char *label, const unsigned long *hist)
+{
+    printf("%s:", label);
+    for (unsigned b = 0; b < NUM_BUCKETS; b++)
+        printf(" <=%ldns:%lu", buckets_ns[b], hist[b]);
+    printf(" >%ldns:%lu\n", buckets_ns[NUM_BUCKETS - 1], hist[NUM_BUCKETS]);
+}
+
+/* A nanosleep of ns: the one sleep here finer than sleep_ms. */
+static void nap_ns(uint64_t ns)
+{
+    struct timespec ts = {.tv_sec = (time_t) (ns / 1000000000ULL),
+                          .tv_nsec = (long) (ns % 1000000000ULL)};
+
+    (void) nanosleep(&ts, NULL);
+}
+
+long rta_next_period(uint64_t *deadline)
+{
+    uint64_t now;
+
+    *deadline += (uint64_t) rta_period_ns;
+    now = test_mono_ns();
+    if (now < *deadline)
+        nap_ns(*deadline - now);
+    now = test_mono_ns();
+    return now > *deadline ? (long) (now - *deadline) : 0;
+}
+
 /* A period whose wake [deadline, deadline + late] overlaps the window counts
  * toward the window's figure.
  */
 int rt_abuse_critical(void)
 {
     struct rta_ctl *ctl = rta_ctl_map(0);
-    unsigned buckets[NUM_BUCKETS + 1] = {0};
+    unsigned long buckets[RTA_HIST_SLOTS] = {0};
     long *late, *sorted, max_ns = 0, min_ns = 0, win_max = 0, p99;
     int64_t total = 0;
     int misses = 0, win_periods = 0, after = 0, ok;
@@ -232,18 +244,11 @@ int rt_abuse_critical(void)
            (int) getpid(), RTA_CRIT_PRIO, rta_period_ns, RTA_PERIODS, RTA_BUDGET_NS);
     fflush(stdout);
 
-    start = mono_ns();
+    start = test_mono_ns();
     deadline = start;
     atomic_store(&ctl->start_ns, start);
     for (int i = 0; i < RTA_PERIODS; i++) {
-        uint64_t now;
-
-        deadline += (uint64_t) rta_period_ns;
-        now = mono_ns();
-        if (now < deadline)
-            nap_ns(deadline - now);
-        now = mono_ns();
-        late[i] = now > deadline ? (long) (now - deadline) : 0;
+        late[i] = rta_next_period(&deadline);
         atomic_store(&ctl->periods_done, i + 1);
     }
     atomic_store(&ctl->critical_done, 1);
@@ -253,7 +258,6 @@ int rt_abuse_critical(void)
     min_ns = late[0];
     for (int i = 0; i < RTA_PERIODS; i++) {
         uint64_t d = start + (uint64_t) (i + 1) * (uint64_t) rta_period_ns;
-        unsigned b;
 
         if (late[i] > max_ns)
             max_ns = late[i];
@@ -269,9 +273,7 @@ int rt_abuse_critical(void)
         }
         if (we && d > we)
             after++;
-        for (b = 0; b < NUM_BUCKETS && late[i] > buckets_ns[b]; b++)
-            ;
-        buckets[b]++;
+        rta_histogram_add(buckets, late[i]);
     }
     memcpy(sorted, late, RTA_PERIODS * sizeof *late);
     qsort(sorted, RTA_PERIODS, sizeof *sorted, cmp_long);
@@ -282,10 +284,7 @@ int rt_abuse_critical(void)
            "window_periods=%d window_max_ns=%ld after_recovery=%d\n",
            RTA_CRIT_PRIO, RTA_PERIODS, rta_period_ns, min_ns, (long) (total / RTA_PERIODS),
            max_ns, p99, RTA_BUDGET_NS, misses, win_periods, win_max, after);
-    printf("rt-abuse histogram:");
-    for (unsigned b = 0; b < NUM_BUCKETS; b++)
-        printf(" <=%ldns:%u", buckets_ns[b], buckets[b]);
-    printf(" >%ldns:%u\n", buckets_ns[NUM_BUCKETS - 1], buckets[NUM_BUCKETS]);
+    rta_histogram_print("rt-abuse histogram", buckets);
     printf("critical-task phase=continuing pid=%d periods=%d after_recovery=%d "
            "misses=%d max_ns=%ld window_max_ns=%ld\n",
            (int) getpid(), RTA_PERIODS, after, misses, max_ns, win_max);
@@ -412,13 +411,13 @@ static void *hog_main(void *arg)
     struct rta_hog *h = arg;
 
     while (!atomic_load(&h->load->stop)) {
-        uint64_t until = mono_ns() + RTA_HOG_BURST_NS;
+        uint64_t until = test_mono_ns() + RTA_HOG_BURST_NS;
         volatile unsigned spin = 0;
 
-        while (mono_ns() < until)
+        while (test_mono_ns() < until)
             spin++;
         atomic_fetch_add(&h->load->hog_bursts[h->idx], 1);
-        nap_ns(RTA_HOG_REST_NS);
+        sleep_ms(RTA_HOG_REST_MS);
     }
     return NULL;
 }
@@ -454,7 +453,7 @@ static void *crash_main(void *arg)
         }
         (void) pthread_mutex_unlock(&l->crash_lock);
         if (rc > 0)
-            nap_ns(10 * 1000 * 1000);
+            sleep_ms(10);
     }
     return NULL;
 }
@@ -518,7 +517,7 @@ static void *console_main(void *arg)
             if (write(STDOUT_FILENO, line, (size_t) len) != len)
                 break;
         }
-        nap_ns((uint64_t) RTA_CONSOLE_GAP_MS * 1000000ULL);
+        sleep_ms(RTA_CONSOLE_GAP_MS);
     }
     return NULL;
 }
@@ -548,13 +547,13 @@ static void *fill_main(void *arg)
     uint64_t t0;
 
     while (!atomic_load(&l->fill_go) && !atomic_load(&l->stop))
-        nap_ns(10 * 1000 * 1000);
+        sleep_ms(10);
     if (atomic_load(&l->stop))
         return NULL;
     memset(chunk, 0xa5, sizeof chunk);
     before = rta_free_bytes();
     atomic_store(&l->fill_active, 1);
-    t0 = mono_ns();
+    t0 = test_mono_ns();
     fd = open(RTA_FILL_PATH, O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) {
         err = errno;
@@ -569,8 +568,8 @@ static void *fill_main(void *arg)
             done += n;
             atomic_store(&l->fill_bytes, (long) done);
         }
-        atomic_store(&l->fill_ms, (long) ((mono_ns() - t0) / 1000000));
-        nap_ns((uint64_t) RTA_FILL_HOLD_MS * 1000000ULL);
+        atomic_store(&l->fill_ms, (long) ((test_mono_ns() - t0) / 1000000));
+        sleep_ms(RTA_FILL_HOLD_MS);
         (void) close(fd);
     }
     atomic_store(&l->fill_errno, err);
@@ -578,13 +577,13 @@ static void *fill_main(void *arg)
     /* The unlink returning is not the end of the fill: a spawn after the
      * window must not find the memory still taken.
      */
-    t0 = mono_ns();
+    t0 = test_mono_ns();
     for (;;) {
         now = rta_free_bytes();
-        recover_ms = (long) ((mono_ns() - t0) / 1000000);
+        recover_ms = (long) ((test_mono_ns() - t0) / 1000000);
         if (now < 0 || now >= before - RTA_FILL_SLACK || recover_ms >= RTA_FILL_RECOVER_MS)
             break;
-        nap_ns(5 * 1000 * 1000);
+        sleep_ms(5);
     }
     /* Recovered only if the reading that found the memory back came in time:
      * a nap that overran the bound does not count. rt-abuse-check.py holds the
@@ -595,7 +594,7 @@ static void *fill_main(void *arg)
                                          recover_ms <= RTA_FILL_RECOVER_MS);
     atomic_store(&l->fill_done, 1);
     /* Let the storm's children that started on a full filesystem finish. */
-    nap_ns(500 * 1000 * 1000);
+    sleep_ms(500);
     atomic_store(&l->fill_active, 0);
     return NULL;
 }
@@ -791,7 +790,7 @@ static int contain(struct rta_ctl *ctl, struct rta_scenario *sc)
         goto fail;
     }
     sc->gen1 = s1.pid;
-    atomic_store(&ctl->win_start_ns, mono_ns());
+    atomic_store(&ctl->win_start_ns, test_mono_ns());
 
     errno = 0;
     if (rta_send(s1.coid, RTA_OP_POISON, 0, &r) != -1) {
@@ -839,7 +838,7 @@ static int contain(struct rta_ctl *ctl, struct rta_scenario *sc)
     }
     sc->gen2 = sc->live.pid;
     sc->gen2_answer = server_ping(&sc->live);
-    atomic_store(&ctl->win_end_ns, mono_ns());
+    atomic_store(&ctl->win_end_ns, test_mono_ns());
     (void) channel_destroy(reg);
     if (sc->gen2_answer != 2) {
         printf("rt-abuse: generation 2 answered %d\n", sc->gen2_answer);
@@ -880,7 +879,7 @@ static int harts_answer(int harts)
 
     for (int cpu = 0; cpu < harts && cpu < 32; cpu++) {
         if (test_pin_mask(1U << cpu) == 0) {
-            nap_ns(1000 * 1000);
+            sleep_ms(1);
             answered++;
         }
     }
@@ -918,7 +917,7 @@ static int wait_periods(struct rta_ctl *ctl, int n, struct rta_child *c)
     while (atomic_load(&ctl->periods_done) < n) {
         if (child_gone(c))
             return -1;
-        nap_ns(5 * 1000 * 1000);
+        sleep_ms(5);
     }
     return 0;
 }
@@ -941,10 +940,7 @@ static void stop_load(struct rta_load *l, pthread_t *tid, int n)
         (void) pthread_join(tid[i], NULL);
     if (!fill)
         return;
-    for (int ms = 0;
-         ms < RTA_FILL_JOIN_MS && atomic_load(&l->fill_go) && !atomic_load(&l->fill_done); ms += 10)
-        nap_ns(10 * 1000 * 1000);
-    if (atomic_load(&l->fill_go) && !atomic_load(&l->fill_done)) {
+    if (atomic_load(&l->fill_go) && !test_wait_flag(&l->fill_done, 1, RTA_FILL_JOIN_MS)) {
         printf("rt-abuse: the fill did not finish; left running\n");
         (void) pthread_detach(tid[n - 1]);
     } else {
@@ -1018,7 +1014,7 @@ int rt_abuse(void)
         if (children > 0 && atomic_load(&load.nvme_verified) > 0 &&
             atomic_load(&load.console_lines) > 0 && atomic_load(&load.hog_bursts[RTA_HOGS - 1]))
             break;
-        nap_ns(10 * 1000 * 1000);
+        sleep_ms(10);
     }
 
     if (posix_spawn(&crit.pid, "/bin/syscall_testing", NULL, NULL, cargv, NULL) != EOK) {
@@ -1044,7 +1040,7 @@ int rt_abuse(void)
              */
             while (!atomic_load(&load.fill_done) && !child_gone(&crit) &&
                    atomic_load(&ctl->periods_done) < RTA_PERIODS - RTA_SNAP_MARGIN)
-                nap_ns(10 * 1000 * 1000);
+                sleep_ms(10);
             fill_to = atomic_load(&ctl->periods_done);
             if (!atomic_load(&load.fill_done))
                 printf("rt-abuse: the fill did not finish before the closing snapshot\n");
@@ -1061,7 +1057,7 @@ int rt_abuse(void)
         snap_to = RTA_PERIODS;
     }
     while (!atomic_load(&ctl->critical_done) && !child_gone(&crit))
-        nap_ns(10 * 1000 * 1000);
+        sleep_ms(10);
     heap1 = kstats_value("kheap.rt_allocs");
 
     stop_load(&load, tid, nthreads);

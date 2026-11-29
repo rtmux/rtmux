@@ -226,6 +226,7 @@ void *_sreallocfunc(void *data,
                     size_t (*alloc)(size_t size, void **addr),
                     enum heap_choice heap);
 void _sfree(void *data, size_t size);
+void kheap_held_adjust(size_t size, int sign);
 int purger_register(int (*purge)(size_t), unsigned prio);
 int purger_invoke(size_t amount);
 

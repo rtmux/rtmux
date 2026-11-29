@@ -69,6 +69,7 @@ struct kstat_heap {
     uint64_t rt_allocs; /* those made on a realtime path */
     unsigned
         rt_profile; /* 1 if rt_allocs is counted (CONFIG_RT_HEAP_PROFILE) */
+    uint64_t used_bytes; /* bytes held in heap blocks now */
 };
 
 /* TLB shootdown counters, all monotonic since boot (kernel/ext/manipulate.c).
@@ -102,6 +103,9 @@ struct kcall_args_soul_stats {
     unsigned prio_reply_depth;    /* out: CONFIG_PRIO_REPLY_DEPTH */
     struct kstat_heap heap;       /* out: kernel heap allocation counts */
     struct kstat_tlb tlb;         /* out: TLB shootdown counters */
+    uint64_t chan_gate_overflows; /* out: gated-channel holder records that
+                                   * overflowed (channel_gate_overflows)
+                                   */
     int ret;
 };
 

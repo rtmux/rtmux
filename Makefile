@@ -48,7 +48,7 @@ LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 .PHONY: check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
 .PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-gap-anchors check-rt-extra check-irq-modes check-hart-watchdog check-smp-bringup
 .PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm
-.PHONY: check-rt-abuse
+.PHONY: check-rt-abuse check-soak check-soak-checker
 .PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead check-event-contract check-laps
 .PHONY: check-qemu-deps check-lkl-differential-deps check-map-phys-inventory check-rcu-sched driver-gate indent check-indent check-style-deps
 .PHONY: posix-matrix check-posix-matrix check-posix-matrix-strict-ignore check-posix-matrix-options check-pse51 check-opts-pse51 check-posix-profile-header check-posix-profile-config check-posix-profile-surface posix-profile-boot-probe check-lkl-floor check-lkl-profile lkl-profile-smoke check-syscall-abi check-libc-abi
@@ -686,9 +686,31 @@ check-lkl-containment: check-lkl check-lkl-profile check-map-phys-inventory chec
 LAPS ?= 20
 LAPS_MODE ?= syscall-testing
 LAPS_TIMEOUT ?= 6000
+LAPS_FLAGS ?=
 check-laps: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	$(msg) CHECK "$(LAPS) laps of $(LAPS_MODE) in one boot"
-	$(Q)scripts/qemu-regress.sh --mode $(LAPS_MODE) --laps $(LAPS) --timeout $(LAPS_TIMEOUT)
+	$(Q)scripts/qemu-regress.sh --mode $(LAPS_MODE) --laps $(LAPS) --timeout $(LAPS_TIMEOUT) \
+	    $(LAPS_FLAGS)
+
+# The full suite in laps for HOURS (or MINUTES) under rt-abuse's periodic task,
+# with a census of kernel and roottask resources every minute that
+# scripts/soak-check.py judges against docs/kstats.md "Soak census" (scheduled:
+# .github/workflows/soak.yml, 24 hours). The proxy, about 31 minutes, is the
+# same mode bounded by laps: make check-laps LAPS_MODE=soak LAPS=8.
+HOURS ?=
+MINUTES ?= 30
+SOAK_BOUND = $(if $(HOURS),--hours $(HOURS),--minutes $(MINUTES))
+check-soak: check-soak-checker check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+	$(msg) CHECK "soak ($(if $(HOURS),$(HOURS) h,$(MINUTES) min) of suite laps, census each minute)"
+	$(Q)scripts/qemu-regress.sh --mode soak $(SOAK_BOUND) --keep-logs
+
+# The soak verdict's self-test: the captured census passes, and each mutation
+# of it fails with its own reason (a growing series, a plateau leak, per-lap
+# growth, a reset, a /proc failure, a missing sample, a loader-context failure
+# outside its window, ...; scripts/soak-check-test.sh lists them).
+check-soak-checker:
+	$(msg) CHECK "soak census checker"
+	$(Q)scripts/soak-check-test.sh
 
 check-event-contract:
 	$(msg) CHECK "console event-line contract"

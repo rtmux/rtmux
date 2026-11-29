@@ -1170,12 +1170,14 @@ static void test_sys_kstats(void)
     rt_heap = kstats_get(snap, "kheap.rt_allocs") >= 0;
     check(bad == 0 && kstats_get(snap, "pa.free_bytes") > 0 &&
               kstats_get(snap, "kheap.allocs") > 0 &&
+              kstats_get(snap, "kheap.used_bytes") > 0 &&
               kstats_get(snap, "roottask.heap_used") > 0 &&
               kstats_get(snap, "roottask.heap_size") > 0 &&
               kstats_get(snap, "roottask.heap_largest") >= 0 &&
               kstats_get(snap, "pa.largest_free_run") >= 4096 &&
               kstats_get(snap, "pa.largest_free_run") % 4096 == 0 &&
               kstats_get(snap, "roottask.loader_context_bytes") >= 20480 &&
+              kstats_get(snap, "roottask.loader_context_failures") >= 0 &&
               kstats_get(snap, "vm.rollback_pages") >= 0 &&
               kstats_get(snap, "ioserv.disconnects") >= 0 &&
               kstats_get(snap, "thread.live") > 0 &&
@@ -1184,6 +1186,7 @@ static void test_sys_kstats(void)
               kstats_get(snap, "timeout.live") <= kstats_get(snap, "thread.live") &&
               kstats_get(snap, "prio.reply_depth") > 0 &&
               kstats_get(snap, "prio.reply_depth_overflow") >= 0 &&
+              kstats_get(snap, "channel.gate_overflows") >= 0 &&
               kstats_get(snap, "cpiofs.ocbs") > 0 &&
               kstats_get(snap, "cpiofs.ocb_mappings") >= 0 &&
               kstats_get(snap, "cpiofs.ocb_peak") > 0 &&
@@ -1196,9 +1199,11 @@ static void test_sys_kstats(void)
               kstats_get(snap, "tlb.load_windows") >= 0 &&
               kstats_get(snap, "tlb.load_shootdowns") >= 0 &&
               kstats_get(snap, "tlb.load_shootdowns_max") >= 0 &&
+              kstats_get(snap, "tlb.load_icache") >= 0 &&
+              kstats_get(snap, "tlb.load_icache_max") >= 0 &&
               kstats_get(snap, "tlb.load_over_half") >= 0 &&
               kstats_get(snap, "icache.remote_syncs") >= 0 &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 27 +
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 32 +
                               (size_t) rt_heap + (size_t) harts),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");
@@ -10359,6 +10364,20 @@ void test_loader_share_gate(void)
         (void) waitpid(probe, NULL, 0);
 }
 
+/* Mark the cases above that make spawns fail for want of a loader context on
+ * purpose (the stuck spawns of test_loader_context_share, test_loader_share_gate
+ * and test_loader_context_hold): one line at each edge with roottask's exact
+ * count of such failures, so a soak (scripts/soak-check.py) can tell those from
+ * any other. Every spawn of the cases has ended at "end": their stuck spawns
+ * are joined, their helpers reaped.
+ */
+static void loader_share_window(const char *edge)
+{
+    printf("loader-share window %s failures=%ld\n", edge,
+           kstats_value("roottask.loader_context_failures"));
+    (void) fflush(stdout);
+}
+
 void test_spawn_concurrent_arg_max(void)
 {
     spawn_concurrent_arg_max(false);
@@ -13439,12 +13458,12 @@ static bool spawn_storm_loader_stats(long *images, long *msgs, long *msgs_max)
 
 /* The tlb.load_* counters of /sys/kstats: loaded processes started, the PTE
  * changes of their loads that needed a TLB flush (windows), their remote
- * shootdowns, the most shootdowns one load took and the loads that took more
- * than half their windows; and the fence.i broadcasts of the whole system.
- * False if /sys/kstats has no such keys.
+ * shootdowns and fence.i broadcasts, the most shootdowns one load took and the
+ * loads that took more than half their windows; and the fence.i broadcasts of
+ * the whole system. False if /sys/kstats has no such keys.
  */
 struct spawn_tlb {
-    long starts, windows, shootdowns, max, over_half, icache;
+    long starts, windows, shootdowns, max, load_icache, over_half, icache;
 };
 
 static bool spawn_storm_tlb_stats(struct spawn_tlb *t)
@@ -13460,62 +13479,59 @@ static bool spawn_storm_tlb_stats(struct spawn_tlb *t)
         t->windows = kstats_get(snap, "tlb.load_windows");
         t->shootdowns = kstats_get(snap, "tlb.load_shootdowns");
         t->max = kstats_get(snap, "tlb.load_shootdowns_max");
+        t->load_icache = kstats_get(snap, "tlb.load_icache");
         t->over_half = kstats_get(snap, "tlb.load_over_half");
         t->icache = kstats_get(snap, "icache.remote_syncs");
         ok = t->starts >= 0 && t->windows >= 0 && t->shootdowns >= 0 && t->max >= 0 &&
-             t->over_half >= 0 && t->icache >= 0;
+             t->load_icache >= 0 && t->over_half >= 0 && t->icache >= 0;
     }
     (void) close(fd);
     return ok;
 }
 
-/* The most remote TLB shootdowns and fence.i broadcasts a spawn may cost, in
- * hundredths per load (docs/rt-budgets.md, "Spawn TLB shootdowns"). Measured on
- * the storm's 1620 loads: 1620 shootdowns and 6480 fence.i broadcasts in each
- * of 5 boots at 4 harts, and 1.00 and 4.00 per load in 9 more at 4 and 2 harts,
- * with no spread. The margin, a quarter per load (405 a storm), leaves room for
- * fence.i the rest of the system sends during the storm, which the count
- * includes, and still fails a spawn that pays one more of either (2.00
- * shootdowns, or 5.00 fence.i with the loader's msync back).
+/* The most remote TLB shootdowns one load may cost (docs/rt-budgets.md,
+ * "Spawn TLB shootdowns"): the one flush of every hart its start pays.
  */
-#define SPAWN_SHOOTDOWNS_X100_MAX 125
-#define SPAWN_ICACHE_X100_MAX 425
+#define SPAWN_SHOOTDOWNS_MAX 1
 
-/* Print the TLB windows and remote shootdowns of the loads since the t0 sample
- * (taken when base_ok), and the fence.i broadcasts per load over the same span
- * (the whole system's, so an upper bound on the loads' own), and bound both
- * per load.
+/* Print the TLB windows, remote shootdowns and fence.i broadcasts of the loads
+ * since the t0 sample, and the fence.i broadcasts of the whole system per load
+ * over the same span (the loads' own and those of the children's own runs,
+ * unbounded). Bound the shootdowns of every load since boot at
+ * SPAWN_SHOOTDOWNS_MAX, and require each storm load to have paid exactly the
+ * fence.i broadcast its start owes: one per load with other harts online, none
+ * on one hart, where the start fences only its own. The storm's images are in
+ * memory before it, so none of its loads writes text pages that would need a
+ * broadcast of their own; every load maps text, so it owes the one at its start
+ * and the total equals the loads only if each paid exactly one.
  */
-static void spawn_storm_check_tlb(bool base_ok, const struct spawn_tlb *t0)
+static void spawn_storm_check_tlb(const struct spawn_tlb *t0)
 {
     struct spawn_tlb t;
     char detail[96];
-    long n, shootdowns, icache;
+    long n, shootdowns, icache, load_icache, owed;
 
-    if (!base_ok) {
-        test_fail("spawn_storm tlb shootdowns", "the baseline tlb.load_* sample failed");
-        return;
-    }
     if (!spawn_storm_tlb_stats(&t) || (n = t.starts - t0->starts) <= 0) {
         test_fail("spawn_storm tlb shootdowns", "no tlb.load_* counts in /sys/kstats");
         return;
     }
     shootdowns = t.shootdowns - t0->shootdowns;
     icache = t.icache - t0->icache;
-    printf("spawn_storm: tlb loads=%ld windows=%ld shootdowns=%ld icache=%ld "
+    load_icache = t.load_icache - t0->load_icache;
+    printf("spawn_storm: tlb loads=%ld windows=%ld shootdowns=%ld load_icache=%ld icache=%ld "
            "windows_per_load=%ld.%02ld shootdowns_per_load=%ld.%02ld "
            "shootdowns_max=%ld over_half=%ld icache_per_load=%ld.%02ld\n",
-           n, t.windows - t0->windows, shootdowns, icache, (t.windows - t0->windows) / n,
-           (t.windows - t0->windows) * 100 / n % 100, shootdowns / n, shootdowns * 100 / n % 100,
-           t.max, t.over_half - t0->over_half, icache / n, icache * 100 / n % 100);
-    snprintf(detail, sizeof detail, "%ld shootdowns for %ld loads, over %d.%02d per load",
-             shootdowns, n, SPAWN_SHOOTDOWNS_X100_MAX / 100, SPAWN_SHOOTDOWNS_X100_MAX % 100);
-    check(shootdowns * 100 <= n * SPAWN_SHOOTDOWNS_X100_MAX,
-          "spawn_storm tlb shootdowns per load", detail);
-    snprintf(detail, sizeof detail, "%ld fence.i broadcasts for %ld loads, over %d.%02d per load",
-             icache, n, SPAWN_ICACHE_X100_MAX / 100, SPAWN_ICACHE_X100_MAX % 100);
-    check(icache * 100 <= n * SPAWN_ICACHE_X100_MAX, "spawn_storm fence.i broadcasts per load",
-          detail);
+           n, t.windows - t0->windows, shootdowns, load_icache, icache,
+           (t.windows - t0->windows) / n, (t.windows - t0->windows) * 100 / n % 100,
+           shootdowns / n, shootdowns * 100 / n % 100, t.max, t.over_half - t0->over_half,
+           icache / n, icache * 100 / n % 100);
+    snprintf(detail, sizeof detail, "a load took %ld shootdowns, more than %d", t.max,
+             SPAWN_SHOOTDOWNS_MAX);
+    check(t.max <= SPAWN_SHOOTDOWNS_MAX, "spawn_storm tlb shootdowns per load", detail);
+    owed = sysconf(_SC_NPROCESSORS_ONLN) > 1 ? n : 0;
+    snprintf(detail, sizeof detail, "%ld loads paid %ld fence.i broadcasts, not %ld", n,
+             load_icache, owed);
+    check(load_icache == owed, "spawn_storm fence.i broadcasts per load", detail);
 
     /* A load's PTE changes shoot down only the harts running in its address
      * space and leave the rest to one flush at its start (docs/rt-budgets.md,
@@ -13527,18 +13543,13 @@ static void spawn_storm_check_tlb(bool base_ok, const struct spawn_tlb *t0)
 }
 
 /* Print the image-read messages of the spawns since the images0/msgs0 sample
- * (taken when base_ok) and require that no spawn since boot took more than
- * SPAWN_IMAGE_MSGS_MAX.
+ * and require that no spawn since boot took more than SPAWN_IMAGE_MSGS_MAX.
  */
-static void spawn_storm_check_loader(bool base_ok, long images0, long msgs0)
+static void spawn_storm_check_loader(long images0, long msgs0)
 {
     long images, msgs, msgs_max, n;
     char detail[96];
 
-    if (!base_ok) {
-        test_fail("spawn_storm image read", "the baseline loader.* sample failed");
-        return;
-    }
     if (!spawn_storm_loader_stats(&images, &msgs, &msgs_max) ||
         (n = images - images0) <= 0) {
         test_fail("spawn_storm image read", "no loader.* counts in /sys/kstats");
@@ -13816,8 +13827,8 @@ void test_spawn_storm(unsigned residents)
     char *envp[] = {NULL};
     unsigned spawned = 0, bad_exit = 0;
     long images0 = -1, msgs0 = -1, msgs_max;
-    bool loader0, tlb0_ok;
-    struct spawn_tlb tlb0 = {-1, -1, -1, -1, -1, -1};
+    bool loader_base_ok, tlb_base_ok;
+    struct spawn_tlb tlb0 = {-1, -1, -1, -1, -1, -1, -1};
     char detail[96];
     int p[2];
 
@@ -13833,8 +13844,8 @@ void test_spawn_storm(unsigned residents)
         (void) close(p[1]);
         return;
     }
-    loader0 = spawn_storm_loader_stats(&images0, &msgs0, &msgs_max);
-    tlb0_ok = spawn_storm_tlb_stats(&tlb0);
+    loader_base_ok = spawn_storm_loader_stats(&images0, &msgs0, &msgs_max);
+    tlb_base_ok = spawn_storm_tlb_stats(&tlb0);
     spawn_storm_report_memory(0);
     for (; spawned < residents; spawned++) {
         posix_spawn_file_actions_t fa;
@@ -13872,8 +13883,14 @@ void test_spawn_storm(unsigned residents)
             test_spawn_large_arguments();
             spawn_storm_report_memory(spawned);
         }
-        spawn_storm_check_loader(loader0, images0, msgs0);
-        spawn_storm_check_tlb(tlb0_ok, &tlb0);
+        if (loader_base_ok)
+            spawn_storm_check_loader(images0, msgs0);
+        else
+            test_fail("spawn_storm image read", "the baseline loader.* sample failed");
+        if (tlb_base_ok)
+            spawn_storm_check_tlb(&tlb0);
+        else
+            test_fail("spawn_storm tlb shootdowns", "the baseline tlb.load_* sample failed");
         sleep(2); /* let one more pshut/irqoff report land before the marker */
         printf("spawn_storm: storm done residents=%u\n", spawned);
     }
@@ -14030,9 +14047,11 @@ void test_vfs(void)
     test_spawn_arg_max();
     test_spawn_loader_einval_log();
     test_spawn_concurrent_arg_max();
+    loader_share_window("begin");
     test_loader_context_share();
     test_loader_share_gate();
     test_loader_context_hold();
+    loader_share_window("end");
     test_getsid_cases();
     test_pgrp_model();
     test_proc_lifecycle_burst_wait();
