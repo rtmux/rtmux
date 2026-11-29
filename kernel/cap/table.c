@@ -722,6 +722,18 @@ int rtmux_cap_transfer_to(rtmux_cap_table_t *src_table,
                           rtmux_cap_t *out,
                           size_t nxfers)
 {
+    return rtmux_cap_transfer_to_ctx(src_table, dst_table, xfers, out, nxfers,
+                                     NULL, NULL);
+}
+
+int rtmux_cap_transfer_to_ctx(rtmux_cap_table_t *src_table,
+                              rtmux_cap_table_t *dst_table,
+                              const rtmux_cap_transfer_t *xfers,
+                              rtmux_cap_t *out,
+                              size_t nxfers,
+                              const void **objects,
+                              uint64_t *contexts)
+{
     uint64_t groups[RTMUX_CAP_TRANSFER_MAX];
     uint32_t dst_index[RTMUX_CAP_TRANSFER_MAX];
     size_t i;
@@ -819,6 +831,10 @@ int rtmux_cap_transfer_to(rtmux_cap_table_t *src_table,
         out[i] = cap_slot_fill(&dst_table->slots[dst_index[i]], dst_index[i],
                                groups[i], src->object, src->context,
                                xfers[i].rights, src->obj_type);
+        if (objects)
+            objects[i] = src->object;
+        if (contexts)
+            contexts[i] = src->context;
     }
     src_table->transfer_count += nxfers;
     if (dst_table != src_table)

@@ -1150,21 +1150,27 @@ setup_fdt_sparse_harts_or_skip()
 # same delta around its abuse load; it has no assertion here yet.
 check_rt_heap()
 {
-    local log="$1" line before after
+    local log="$1" line before after t0 t1 excluded
 
     line="$(grep -a 'RTMux rt-check: kheap.rt_allocs before=' "$log" | tail -n 1)"
     before="$(printf '%s\n' "$line" | sed -n 's/.*before=\([0-9][0-9]*\) after=.*/\1/p')"
     after="$(printf '%s\n' "$line" | sed -n 's/.*after=\([0-9][0-9]*\).*/\1/p')"
-    if [ -z "$before" ] || [ -z "$after" ]; then
-        echo "  FAIL     ${MODE}: no kheap.rt_allocs sample (CONFIG_RT_HEAP_PROFILE off?)"
+    # teardown-span is left out of the window (userland/init says why): the
+    # counter must not move up to it nor after it.
+    line="$(grep -a 'RTMux rt-check: kheap.rt_allocs teardown-span before=' "$log" | tail -n 1)"
+    t0="$(printf '%s\n' "$line" | sed -n 's/.*span before=\([0-9][0-9]*\) after=.*/\1/p')"
+    t1="$(printf '%s\n' "$line" | sed -n 's/.*span before=[0-9]* after=\([0-9][0-9]*\).*/\1/p')"
+    if [ -z "$before" ] || [ -z "$after" ] || [ -z "$t0" ] || [ -z "$t1" ]; then
+        echo "  FAIL     ${MODE}: no kheap.rt_allocs samples (CONFIG_RT_HEAP_PROFILE off?)"
         return 1
     fi
-    if [ "$before" != "$after" ]; then
-        echo "  FAIL     ${MODE}: $((after - before)) kernel heap allocation(s) on a realtime path"
+    if [ "$before" != "$t0" ] || [ "$t1" != "$after" ]; then
+        echo "  FAIL     ${MODE}: $((t0 - before + after - t1)) kernel heap allocation(s) on a realtime path"
         grep -a 'rt-heap: realtime-path allocation' "$log"
         return 1
     fi
-    echo "  PASS     ${MODE}: kheap.rt_allocs delta 0 (at ${after})"
+    excluded=$((t1 - t0))
+    echo "  PASS     ${MODE}: kheap.rt_allocs delta 0 (at ${after}; ${excluded} during teardown-span, not asserted)"
 }
 
 # check_smp_bringup LOG: the bring-up verdicts for the smp-* modes. OpenSBI
@@ -1800,6 +1806,12 @@ case "$MODE" in
         FAIL_MARKER="RTMux rt-check: FAIL"
         MODE_ARG="rtmux.run=rt-check"
         NEEDS_INSTRUMENTATION=1
+
+        # teardown-span fills the process table to 512 with idle residents of
+        # about 2 MiB each, which the default 256 MiB guest cannot hold.
+        if [ "${EMU_MEM_MB:-0}" -lt 1280 ]; then
+            export EMU_MEM_MB=1280
+        fi
         ;;
     trace-negative)
 
@@ -2591,6 +2603,39 @@ report_spawn_storm_cost()
     return $rc
 }
 
+# report_teardown_span LOG: rt-check-instr's teardown-span verdict line must be
+# there (on an instrumented kernel the probe may not SKIP), and its rounds become
+# rt-budget blocks in LOG.rt-budget.md through scripts/rt-trace-budget.py.
+report_teardown_span()
+{
+    local log="$1" summary git_sha qemu_version cfg_hash="unknown"
+
+    summary=$(tr -d '\r' <"$log" | grep -a '^teardown-span: base_procs=' | tail -n 1)
+    if [ -z "$summary" ]; then
+        echo "  FAIL     ${MODE}: teardown-span printed no verdict (skipped or died)"
+        tr -d '\r' <"$log" | grep -a '^teardown-span' | tail -n 5
+        return 1
+    fi
+    echo "  $summary"
+    if [ -f .config ]; then
+        if command -v sha256sum >/dev/null 2>&1; then
+            cfg_hash="sha256:$(sha256sum .config | cut -d' ' -f1)"
+        else
+            cfg_hash="sha256:$(shasum -a 256 .config | cut -d' ' -f1)"
+        fi
+    fi
+    qemu_version=$("${QEMU:-qemu-system-riscv64}" --version 2>/dev/null |
+        sed -n '1s/^QEMU emulator version //p')
+    git_sha=${RTMUX_GIT_SHA:-$(git rev-parse --short HEAD 2>/dev/null || printf unknown)}
+    echo "  TRACE    ${log}.rt-budget.md"
+    python3 scripts/rt-trace-budget.py --teardown-log "$log" \
+        --command "scripts/qemu-regress.sh --mode $MODE --timeout $TIMEOUT --keep-logs" \
+        --config-hash "$cfg_hash" \
+        --target "qemu-system-riscv64 ${qemu_version:-unknown} virt, ${CPUS:-1} vCPU, ${EMU_MEM_MB}M, TCG multi-thread" \
+        --opensbi "QEMU bundled default (-bios ${BIOS:-default})" \
+        --kernel-git-sha "$git_sha" >"${log}.rt-budget.md"
+}
+
 # check_hartwatch_reports LOG: neighbour-watchdog verdict. hart-watchdog needs
 # exactly one report, naming the injected hart, at 2000..2500 ms of silence (the
 # stall lasts 3 s, and the report must land within 2.5 s of the last progress);
@@ -3290,6 +3335,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             echo "  FAIL     crash-storm verdict"
             return 1
         }
+    fi
+
+    if [ "$MODE" = "rt-check-instr" ]; then
+        report_teardown_span "$log" || return 1
     fi
 
     if [ "$MODE" = "spawn-storm" ]; then

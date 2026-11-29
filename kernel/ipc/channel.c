@@ -220,9 +220,11 @@ int kdecl ksys_channel_create(thread_t *act,
              * client only if it holds a live cap over the channel object. Mint
              * while chid is still the raw vector index so unwind is clean.
              */
-            if (rtmux_cap_alloc(&act->process->endpoint_caps, chp,
-                                RTMUX_CAP_ENDPOINT_SEND,
-                                &global_channel->required_cap) != EOK) {
+            if (rtmux_cap_alloc_context(
+                    &act->process->endpoint_caps, chp,
+                    RTMUX_CAP_CONTEXT_CHANNEL_GATE | (unsigned) chid,
+                    RTMUX_CAP_ENDPOINT_SEND,
+                    &global_channel->required_cap) != EOK) {
                 kspinlock_unlock(&chp->lock);
                 vector_rem(chvec, (unsigned) chid);
                 object_free(prp, souls, chp);
@@ -230,6 +232,7 @@ int kdecl ksys_channel_create(thread_t *act,
                 return EAGAIN;
             }
             gate_cap = global_channel->required_cap;
+            global_channel_gate_open(global_channel, act->process);
         }
 
         SET_GLOBAL_CHAN(chid);
@@ -274,34 +277,6 @@ int kdecl ksys_channel_create(thread_t *act,
     SETKSTATUS(act, chid);
     return ENOERROR;
 }
-
-/* Revoke the gating caps of a global channel about to be freed.
- *
- * A gated channel's caps live in the endpoint tables of every process granted
- * connect authority (the creator plus every delegated client). Caps match on
- * the object pointer, so a stale cap over the freed channel could authorize a
- * connect to whatever object later reuses the soul. Revoke them everywhere
- * before the soul is recycled. Traversal: process_rcu read side, cap_lock is a
- * leaf taken per process, so no lock-rank concern with a held chvec lock. No-op
- * for public or non-global channels.
- */
-static void global_channel_revoke_gates(channel_t *chp)
-{
-    int pidx;
-
-    if (!(chp->flags & RTMUX_FLG_CHF_GLOBAL) ||
-        ((global_channel_t *) chp)->required_cap == 0)
-        return;
-
-    rcu_read_lock(&process_rcu);
-    for (pidx = 1; pidx < process_vector.nentries; ++pidx) {
-        process_t *prp = vector_lookup(&process_vector, (unsigned) pidx);
-        if (prp)
-            (void) rtmux_cap_revoke_object(&prp->endpoint_caps, chp);
-    }
-    rcu_read_unlock(&process_rcu);
-}
-
 
 /* The destroy drains below must NOT abort a transfer that another hart has
  * claimed with RTMUX_ITF_MSG_DELIVERY. force_ready() returns 0 for such a

@@ -643,7 +643,7 @@ static uint64_t thread_destroy_cycles_to_ns(uint64_t cycles_delta)
 
     if (!freq)
         return 0;
-    return (cycles_delta * 1000000000ULL) / freq;
+    return cycles_to_ns(cycles_delta, freq);
 }
 
 static void thread_destroy_wait_inactive(thread_t *thp, process_t *prp)
@@ -1936,27 +1936,14 @@ void rdecl thread_destroy(thread_t *thp)
             sched_ss_cleanup(thp);
         }
 
-        /* Release any attached interrupts */
+        /* Release any attached interrupts: the process's own list, not the
+         * global interrupt_vector.
+         */
         if (prp->flags & RTMUX_FLG_PROC_CHECK_INTR) {
-            interrupt_t *itp;
+            uint64_t t0 = teardown_span_begin();
 
-            for (i = 0; i < interrupt_vector.nentries; ++i) {
-                if (VECP(itp, &interrupt_vector, i) &&
-                    itp->thread->process == prp) {
-                    /* Only detach interrupt if bound to thread, or all threads
-                     * are inactive
-                     */
-                    if (prp->num_active_threads == 0) {
-                        interrupt_detach_entry(prp, i);
-                    } else if (itp->thread != thp) {
-                        /* nothing to do */
-                    } else if (itp->flags & RTMUX_INTR_FLAGS_PROCESS) {
-                        itp->thread = prp->valid_thp;
-                    } else {
-                        interrupt_detach_entry(prp, i);
-                    }
-                }
-            }
+            interrupt_detach_owned(prp, thp);
+            teardown_span_end(t0);
         }
 
         /* timers/interrupts have been detached, so flush the interrupt queues

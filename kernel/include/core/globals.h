@@ -362,6 +362,10 @@ EXT kspinlock_t pa_slock;    /* serializes the physical quantum */
 EXT kspinlock_t global_channel_slock; /* protects global_channel_vector
                                          (global-channel directory)
                                          */
+EXT kspinlock_t channel_gate_slock;   /* gated global channels' holder */
+                                      /* records (global_channel_t.gate_*).
+                                       * Leaf, rank CHAN_GATE.
+                                       */
 EXT kspinlock_t as_slock;             /* serializes ksys_manipulate's */
 /* do_manipulation state machine on adp. Rank MEMPART. */
 EXT kspinlock_t process_vector_slock; /* protects process_vector */
@@ -431,7 +435,7 @@ EXT soul_t process_souls INITSOUL(LIMITS_PROCESS, sizeof(process_t), 12, 0, 0);
 EXT soul_t global_channel_souls
     INITSOUL(LIMITS_CHANNEL, sizeof(global_channel_t), 8, 0, 0);
 EXT soul_t interrupt_souls
-    INITSOUL(LIMITS_INTERRUPT, sizeof(interrupt_t), 8, 0, 0);
+    INITSOUL(LIMITS_INTERRUPT, sizeof(interrupt_soul_t), 8, 0, 0);
 EXT soul_t syncevent_souls
     INITSOUL(LIMITS_SYNCEVENT, sizeof(sync_event_t), 4, 0, 0);
 EXT soul_t fpu_souls INITSOUL(0, sizeof(FPU_REGISTERS), 4, 0, FPUDATA_ALIGN);

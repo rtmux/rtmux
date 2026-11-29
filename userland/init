@@ -1008,6 +1008,31 @@ if test "$mount_ok" = "1"; then
             rt_fail=1
         fi
 
+        # Skips on a kernel without CONFIG_INSTRUMENTATION; rt-check-instr runs it.
+        # It is a teardown-cost probe, not a realtime path: its 512 fresh
+        # processes each allocate a timeout timer on their first timed wait,
+        # which grows the timer pool on the timer path. The heap window below
+        # leaves it out and reports its count apart.
+        rt_heap_t0=
+        while read rt_line; do
+            case "$rt_line" in
+                kheap.rt_allocs=*) rt_heap_t0=${rt_line#kheap.rt_allocs=} ;;
+            esac
+        done < /sys/kstats
+        echo "RTMux rt-check: teardown-span"
+        if /bin/teardown-span; then
+            true
+        else
+            rt_fail=1
+        fi
+        rt_heap_t1=
+        while read rt_line; do
+            case "$rt_line" in
+                kheap.rt_allocs=*) rt_heap_t1=${rt_line#kheap.rt_allocs=} ;;
+            esac
+        done < /sys/kstats
+        echo "RTMux rt-check: kheap.rt_allocs teardown-span before=$rt_heap_t0 after=$rt_heap_t1 (not asserted)"
+
         # Runs last: it drives the system into memory-pressure OOM to prove
         # admission control is bounded and protected memory is never reclaimed,
         # then frees its hog so it does not starve any later stage.
@@ -1027,7 +1052,9 @@ if test "$mount_ok" = "1"; then
         done < /sys/kstats
         echo "RTMux rt-check: kheap.allocs before=$rt_allocs0 after=$rt_allocs1"
         echo "RTMux rt-check: kheap.rt_allocs before=$rt_heap0 after=$rt_heap1"
-        if test -z "$rt_heap0" || test "$rt_heap0" != "$rt_heap1"; then
+        # Every probe but teardown-span: unchanged up to it and after it.
+        if test -z "$rt_heap0" || test -z "$rt_heap_t0" || test -z "$rt_heap_t1" ||
+           test "$rt_heap0" != "$rt_heap_t0" || test "$rt_heap_t1" != "$rt_heap1"; then
             echo "RTMux rt-check: realtime-path kernel heap allocation"
             rt_fail=1
         fi

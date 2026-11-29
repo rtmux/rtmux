@@ -149,8 +149,8 @@ void plic_complete_deferred(int irq)
 
 /* plic_set_owner_hart / plic_clear_owner_hart — pin/unpin which hart handles a
  * given PLIC source. Called by ksys_interrupt_attach_{thread, event} (set) and
- * interrupt_detach_entry (clear, via the weak hook below for
- * arch-independence). Read by riscv_plic_unmask.
+ * interrupt_release (clear, via the weak hook below for arch-independence),
+ * which both a detach and a thread teardown reach. Read by riscv_plic_unmask.
  *
  * Out-of-range irq values are silently ignored — callers may compute irq from
  * arbitrary kernel vector numbers.

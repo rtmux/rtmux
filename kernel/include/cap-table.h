@@ -220,6 +220,19 @@ int rtmux_cap_transfer_to(rtmux_cap_table_t *src_table,
                           rtmux_cap_t *out,
                           size_t nxfers);
 
+/* rtmux_cap_transfer_to that also reports, on success, each transferred cap's
+ * object pointer and context in objects[i] and contexts[i] (either may be
+ * NULL), read under the table locks the transfer already holds: a caller that
+ * acts on the kind of cap it moved needs no second lookup of it.
+ */
+int rtmux_cap_transfer_to_ctx(rtmux_cap_table_t *src_table,
+                              rtmux_cap_table_t *dst_table,
+                              const rtmux_cap_transfer_t *xfers,
+                              rtmux_cap_t *out,
+                              size_t nxfers,
+                              const void **objects,
+                              uint64_t *contexts);
+
 /* Bounded scan for a live capability naming "object" that carries at least the
  * requested rights. Unlike rtmux_cap_lookup_pin this matches on the object
  * pointer, not the (table-local) cap id, so it works across process tables: an
@@ -243,6 +256,7 @@ int rtmux_cap_revoke_object(rtmux_cap_table_t *table, const void *object);
 int rtmux_cap_revoke_object_context(rtmux_cap_table_t *table,
                                     const void *object,
                                     uint64_t context);
+
 int rtmux_cap_stats(rtmux_cap_table_t *table, rtmux_cap_stats_t *out);
 
 #endif

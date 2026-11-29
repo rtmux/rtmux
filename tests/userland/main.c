@@ -1658,6 +1658,18 @@ int main(int argc, char *argv[])
          */
         return capgate_child_connect(argv[2]);
     }
+    if (argc == 5 && !strcmp(argv[1], "--capgate-holder")) {
+        /* Child fixture for test_capgate: holds a delegated gating cap and
+         * checks it is revoked when the parent destroys the channel.
+         */
+        return capgate_child_holder(argv[2], argv[3], argv[4]);
+    }
+    if (argc == 6 && !strcmp(argv[1], "--capgate-record")) {
+        /* Child fixture for test_capgate: one holder of a gating cap handed to
+         * many processes; see test_capgate_holder_record.
+         */
+        return capgate_child_record(argv[2], argv[3], argv[4], argv[5]);
+    }
     if (argc >= 2 && !strcmp(argv[1], "--dup-attack"))
         return capgate_child_dup_attack(argc, argv);
     if (argc == 3 && !strcmp(argv[1], "--dup-replay-child"))

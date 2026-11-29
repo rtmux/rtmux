@@ -641,6 +641,105 @@ reviewed and recorded. The gate is pure static text analysis, so it runs in the
 default make check next to check-lock-rank. Check: make check-preempt-inventory.
 The current tree classifies 141 loops (73 bounded, 9 checkpointed, 59 irqoff).
 
+### Teardown span against the process table
+
+Two teardown phases used to walk a global table. Destroying a capability-gated
+global channel revoked its gating cap by scanning the endpoint cap table of every
+process in `process_vector`, and a thread exit in a process that had attached an
+interrupt scanned all of `interrupt_vector` for that process's entries. Both run
+in a kernel-call body, which nothing preempts, so their length was a
+non-preemptible span that grew with every process (or interrupt) in the system.
+
+Now a gated channel keeps a holder record (`global_channel_t.gate_holders`,
+under the leaf `channel_gate_slock`): the creator's pid, then the pid of every
+process a native cap transfer installs the gating cap in. The gating cap carries
+its channel's directory index in its context, so the transfer finds the channel
+in O(1) and checks the directory still holds it before touching it. Destroy
+closes the record and revokes in the recorded tables only; a transfer that lands
+after the close revokes its own copy. More than eight distinct live holders set an
+overflow bit, and only then does destroy fall back to the full walk; each record
+that overflows is counted in `/sys/kstats` `channel.gate_overflows`. Interrupt
+entries sit on their owner's `process_t.interrupts` list (under its `vec_slock`),
+and thread teardown releases from that list (`interrupt_detach_owned`).
+
+The span is measured by the kernel itself under `CONFIG_INSTRUMENTATION`
+(`teardown_span_begin`/`_end` around both phases, read through
+`RTMUX_TCTL_TEARDOWN_SPAN`) and gated by `/bin/teardown-span` in the rt-check
+sequence: it times one gated-channel destroy per sample with the boot process set
+alive, fills the process table to 512 with idle residents, and times it again. Each
+fill runs a 200 ms warm-up and then five rounds of 31 samples; the gate compares
+the lowest round median at each fill and fails above 1.2. The warm-up and the
+rounds are there because under QEMU a vCPU that has just idled runs this
+microsecond-scale path about twice as slow, and a whole round can land on such a
+stretch: one boot read 2.3 us for every round at 10 processes and 2.3, 4.1, 4.0,
+2.4 and 2.3 us at 512. On a kernel without the counters the probe prints SKIP, so
+`make check-rt` carries it at no cost; `make check-rt-instr` runs it (the
+mode raises the guest to 1280 MiB, since a resident takes about 2 MiB) and writes
+the blocks below next to its log through `scripts/rt-trace-budget.py
+--teardown-log`, which judges the probe's verdict line again: it refuses a limit
+other than 1.2, a ratio the two medians do not give, or one over 1.2, so a
+probe that loosened its own limit yields no blocks. The CI leg is experimental:
+it is a timing ratio on a shared runner.
+
+Measured (local host shared with other guests, rt-check-instr, CPUS=8 unless
+noted):
+
+- Before, the walk forced on (the same code path as the old revoke): 7.3 us at 8
+  processes, 624.5 us at 512, ratio 85.5. On the unmodified tree, with single-round
+  sampling, 9.1 us against 977.5 us (ratio 107).
+- After: 2.3 us at 8 processes against 2.5 us at 512 (ratio 1.086) on a probe-only
+  boot; in the full rt-check-instr sequence, which then passes, 2.3 us against
+  2.3 us (ratio 1.000) at 10 against 512, and 2.0 us against 2.1 us (ratio 1.050)
+  at 11 against 512 on the final tree with `make check-rt-instr` at its default
+  single hart (the blocks below).
+
+```perf-evidence
+claim: destroying a gated global channel no longer costs a revoke scan per process in the system
+metric: lowest round median of the kernel-timed gated-channel revoke span (teardown_span), boot set against 512 processes
+command: CPUS=8 scripts/qemu-regress.sh --mode rt-check-instr --timeout 900 --keep-logs (teardown-span lines)
+config: local host shared with other guests, CPUS=8, QEMU 8.2.2 TCG virt 1280 MiB, bundled OpenSBI, CONFIG_INSTRUMENTATION=y
+baseline: 7300 ns at 8 processes, 624500 ns at 512 (ratio 85.5) with the every-process walk
+result: 2300 ns at 8 processes, 2500 ns at 512 (ratio 1.086); in the full sequence 2300 ns at 10 against 2300 ns (ratio 1.000), and 2000 ns at 11 against 2100 ns (ratio 1.050) at CPUS=1
+rollback-threshold: a ratio above 1.2 between the boot set and 512 processes on a warmed, quiet round withdraws the claim
+```
+
+These are QEMU figures and the platform field says so. The interrupt-off budget
+on hardware for this phase is the Unmatched run through
+`scripts/fu740-irqoff-budget.sh`, which boots the same rt-check-instr sequence; it
+has not been run, so no hardware figure or `budget-ns` is asserted here. The
+interrupt-release phase is timed into the same counters but this probe does not
+attach interrupts, so its scaling rests on the list construction, not on a
+measured row. A gated channel handed to more than eight live processes still pays
+the full walk at destroy.
+
+```rt-budget
+class: teardown span, gated-channel revoke, 11 processes
+command: make check-rt-instr (scripts/qemu-regress.sh --mode rt-check-instr --timeout 900 --keep-logs)
+config-hash: sha256:5a2ad9f08659cd0521ce73b58695bc6e8e6eef019130f08c6b532c8c994466c8
+target: qemu-system-riscv64 8.2.2 virt, 1 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 4fa3f1b plus this change
+samples: 31
+max-ns: 2400
+p99-ns: 2300
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.rt-budget.md
+```
+
+```rt-budget
+class: teardown span, gated-channel revoke, 512 processes
+command: make check-rt-instr (scripts/qemu-regress.sh --mode rt-check-instr --timeout 900 --keep-logs)
+config-hash: sha256:5a2ad9f08659cd0521ce73b58695bc6e8e6eef019130f08c6b532c8c994466c8
+target: qemu-system-riscv64 8.2.2 virt, 1 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 4fa3f1b plus this change
+samples: 31
+max-ns: 2200
+p99-ns: 2200
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.rt-budget.md
+```
+
 ### msg_readiov walk over a large message
 
 `viov_to_piov` (kernel/ipc/message-core.c), the walk behind `msg_readiov`, used

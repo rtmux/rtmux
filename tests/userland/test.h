@@ -248,6 +248,13 @@ int kill_create_once_child(void);
 int kill_stuck_handler_child(void);
 void test_user_ptr_negative(void);
 int capgate_child_connect(const char *chid_arg);
+int capgate_child_holder(const char *pid_arg,
+                         const char *chid_arg,
+                         const char *gchid_arg);
+int capgate_child_record(const char *pid_arg,
+                         const char *chid_arg,
+                         const char *gchid_arg,
+                         const char *mode);
 int capgate_child_dup_attack(int argc, char **argv);
 int capgate_child_dup_replay(const char *hex);
 int nvme_raw_child(void);

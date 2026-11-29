@@ -40,11 +40,11 @@ cat >"$tmp/guest.log" <<'LOG'
 lkl-measure: mode=net samples=2 max_ns=500 p99_ns=450 p50_ns=200 min_ns=100
 LOG
 # shellcheck disable=SC2086
-python3 "$root/scripts/rt-trace-budget.py" "$tmp/mixed.csv" $COMMON \
+"${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" "$tmp/mixed.csv" $COMMON \
     --platform-fs "$FS" --platform-net "$NET" \
     --platform-host "qemu-only PB-TIMER-RDTIME" \
     --guest-log "$tmp/guest.log" >"$tmp/budget.md"
-python3 "$root/scripts/rt-budgets-check.py" "$tmp/budget.md"
+"${PYTHON:-python3}" "$root/scripts/rt-budgets-check.py" "$tmp/budget.md"
 # block_platform CLASS: the platform line of the block whose class is CLASS
 block_platform()
 {
@@ -70,15 +70,123 @@ grep -Fq "histogram-artifact: $(cd "$tmp" && pwd)/mixed.csv" "$tmp/budget.md"
 printf 'measure_summary,mode,count,min_ns,p50_ns,p99_ns,max_ns\nmeasure_summary,kcall_x,1,1,1,1,1\n' \
     >"$tmp/kcall.csv"
 # shellcheck disable=SC2086
-python3 "$root/scripts/rt-trace-budget.py" "$tmp/kcall.csv" $COMMON >"$tmp/kcall.md"
+"${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" "$tmp/kcall.csv" $COMMON >"$tmp/kcall.md"
 grep -q '^platform: qemu-only PB-TIMER-RDTIME$' "$tmp/kcall.md"
+
+# teardown-span rounds: one block per process count, from the round with the
+# lowest median (the one the probe gates on), timer-only like the kcall rows.
+cat >"$tmp/teardown.log" <<'LOG'
+teardown-span: procs=8 round=0 samples=31 min_ns=2200 p50_ns=2400 p99_ns=2600 max_ns=4100
+teardown-span: procs=8 round=1 samples=31 min_ns=2200 p50_ns=2300 p99_ns=2500 max_ns=3900
+teardown-span: procs=512 round=0 samples=31 min_ns=2500 p50_ns=2500 p99_ns=2900 max_ns=4700
+teardown-span: procs=512 round=1 samples=31 min_ns=2500 p50_ns=2600 p99_ns=2700 max_ns=5700
+teardown-span: base_procs=8 base_p50_ns=2300 full_procs=512 full_p50_ns=2500 ratio_x1000=1086 limit_x1000=1200
+LOG
+# shellcheck disable=SC2086
+"${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" --teardown-log "$tmp/teardown.log" $COMMON \
+    >"$tmp/teardown.md"
+"${PYTHON:-python3}" "$root/scripts/rt-budgets-check.py" "$tmp/teardown.md"
+test "$(grep -c '^```rt-budget$' "$tmp/teardown.md")" = 2
+test "$(grep -A11 'class: teardown span, gated-channel revoke, 8 processes' "$tmp/teardown.md" |
+        grep -E '^(platform|p99-ns|max-ns): ' | tr '\n' ' ')" = \
+    "platform: qemu-only PB-TIMER-RDTIME max-ns: 3900 p99-ns: 2500 "
+grep -q '^class: teardown span, gated-channel revoke, 512 processes$' "$tmp/teardown.md"
+grep -q '^max-ns: 4700$' "$tmp/teardown.md"
+# A log holding an earlier run before the last one: only the last run's rows
+# back its verdict and become blocks, so the earlier run's lower median at 8
+# processes must not leak into them.
+{
+    printf '%s\n' \
+        "teardown-span: procs=8 round=0 samples=31 min_ns=1000 p50_ns=1100 p99_ns=1200 max_ns=1300" \
+        "teardown-span: procs=512 round=0 samples=31 min_ns=1100 p50_ns=1200 p99_ns=1300 max_ns=1400" \
+        "teardown-span: base_procs=8 base_p50_ns=1100 full_procs=512 full_p50_ns=1200 ratio_x1000=1090 limit_x1000=1200"
+    cat "$tmp/teardown.log"
+} >"$tmp/teardown-two.log"
+# shellcheck disable=SC2086
+"${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" --teardown-log "$tmp/teardown-two.log" \
+    $COMMON >"$tmp/teardown-two.md"
+# the blocks differ only in the log they cite
+grep -v '^histogram-artifact: ' "$tmp/teardown.md" >"$tmp/teardown-one.cmp"
+grep -v '^histogram-artifact: ' "$tmp/teardown-two.md" >"$tmp/teardown-two.cmp"
+cmp -s "$tmp/teardown-one.cmp" "$tmp/teardown-two.cmp" || {
+    echo "rt-trace-budget-test: teardown blocks drew on an earlier run's rows" >&2
+    exit 1
+}
+
+# The verdict line is the host's to judge too, against the rows it rests on: a
+# missing verdict, a limit the probe loosened, a ratio the medians do not give,
+# one over the limit, a verdict whose counts or medians the rows of its run do
+# not back, rows it does not account for, and a malformed or inconsistent row
+# all yield no blocks.
+#
+# expect_teardown_refused WHY MSG FULL_ROWS VERDICT [EXTRA_ROW]: the fixture is
+# the two 8-process rounds above, FULL_ROWS (512-process round lines,
+# '|'-separated), an optional EXTRA_ROW, then VERDICT.
+B8="teardown-span: procs=8 round=0 samples=31 min_ns=2200 p50_ns=2400 p99_ns=2600 max_ns=4100|teardown-span: procs=8 round=1 samples=31 min_ns=2200 p50_ns=2300 p99_ns=2500 max_ns=3900"
+F512="teardown-span: procs=512 round=0 samples=31 min_ns=2500 p50_ns=2500 p99_ns=2900 max_ns=4700|teardown-span: procs=512 round=1 samples=31 min_ns=2500 p50_ns=2600 p99_ns=2700 max_ns=5700"
+F4000="teardown-span: procs=512 round=0 samples=31 min_ns=3900 p50_ns=4000 p99_ns=4400 max_ns=4700"
+expect_teardown_refused()
+{
+    why=$1 msg=$2 full=$3 line=$4 extra=${5:-}
+    printf '%s|%s|%s|%s' "$B8" "$full" "$extra" "$line" | tr '|' '\n' | grep -v '^$' \
+        >"$tmp/teardown-bad.log" || :
+    # shellcheck disable=SC2086
+    if "${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" --teardown-log \
+        "$tmp/teardown-bad.log" $COMMON >"$tmp/out" 2>"$tmp/err"; then
+        echo "rt-trace-budget-test: teardown $why was accepted" >&2
+        exit 1
+    fi
+    if [ -s "$tmp/out" ] || ! grep -qF -- "$msg" "$tmp/err"; then
+        cat "$tmp/err" >&2
+        echo "rt-trace-budget-test: teardown $why: partial output or no '$msg'" >&2
+        exit 1
+    fi
+}
+GOOD="teardown-span: base_procs=8 base_p50_ns=2300 full_procs=512 full_p50_ns=2500 ratio_x1000=1086 limit_x1000=1200"
+expect_teardown_refused "without a verdict" "no teardown-span verdict line" "$F512" ""
+expect_teardown_refused "with a loosened limit" "applied limit_x1000=2000, not 1200" "$F4000" \
+    "teardown-span: base_procs=8 base_p50_ns=2300 full_procs=512 full_p50_ns=4000 ratio_x1000=1739 limit_x1000=2000"
+expect_teardown_refused "with a misreported ratio" "ratio_x1000=1086 does not follow" "$F4000" \
+    "teardown-span: base_procs=8 base_p50_ns=2300 full_procs=512 full_p50_ns=4000 ratio_x1000=1086 limit_x1000=1200"
+expect_teardown_refused "over the limit" "ratio_x1000=1739 over the limit 1200" "$F4000" \
+    "teardown-span: base_procs=8 base_p50_ns=2300 full_procs=512 full_p50_ns=4000 ratio_x1000=1739 limit_x1000=1200"
+expect_teardown_refused "with a base median the rows do not give" \
+    "base_p50_ns=2200 is not the lowest round median 2300 at procs=8" "$F512" \
+    "teardown-span: base_procs=8 base_p50_ns=2200 full_procs=512 full_p50_ns=2500 ratio_x1000=1136 limit_x1000=1200"
+expect_teardown_refused "with a full median the rows do not give" \
+    "full_p50_ns=2400 is not the lowest round median 2500 at procs=512" "$F512" \
+    "teardown-span: base_procs=8 base_p50_ns=2300 full_procs=512 full_p50_ns=2400 ratio_x1000=1043 limit_x1000=1200"
+expect_teardown_refused "with a full count that has no rows" \
+    "full_procs=600 has no round rows" "$F512" \
+    "teardown-span: base_procs=8 base_p50_ns=2300 full_procs=600 full_p50_ns=2500 ratio_x1000=1086 limit_x1000=1200"
+expect_teardown_refused "with no rows for its run" "base_procs=8 has no round rows" "" \
+    "$GOOD" "$GOOD"
+expect_teardown_refused "with rows the verdict does not name" \
+    "round rows at procs=64 are not in the verdict" "$F512" "$GOOD" \
+    "teardown-span: procs=64 round=0 samples=31 min_ns=2200 p50_ns=2300 p99_ns=2400 max_ns=2500"
+expect_teardown_refused "with an inconsistent row" \
+    "inconsistent teardown-span round at procs=512" "$F512" "$GOOD" \
+    "teardown-span: procs=512 round=2 samples=31 min_ns=2500 p50_ns=2900 p99_ns=2600 max_ns=5700"
+expect_teardown_refused "with a malformed row" "malformed teardown-span round line" "$F512" \
+    "$GOOD" "teardown-span: procs=512 round=2 samples=31 p50_ns=2500"
+# neither a sched CSV nor a teardown log is a usage error
+# shellcheck disable=SC2086
+expect_refused_early()
+{
+    if "${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" $COMMON >/dev/null 2>"$tmp/err"; then
+        echo "rt-trace-budget-test: no input was accepted" >&2
+        exit 1
+    fi
+    grep -q 'give a sched CSV or --teardown-log' "$tmp/err"
+}
+expect_refused_early
 
 # fail closed: an fs/net/host row without its own option is refused, and
 # another class's option is never borrowed.
 expect_refused()
 {
     why=$1; shift
-    if python3 "$root/scripts/rt-trace-budget.py" "$@" >"$tmp/out" 2>"$tmp/err"; then
+    if "${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" "$@" >"$tmp/out" 2>"$tmp/err"; then
         echo "rt-trace-budget-test: $why was accepted" >&2
         exit 1
     fi
@@ -153,7 +261,7 @@ printf 'event,count\nstate_running,1\n' >"$tmp/empty.csv"
 expect_refused "empty input without --allow-empty" "$tmp/empty.csv" $COMMON
 grep -q 'no measure_summary rows found' "$tmp/err"
 # shellcheck disable=SC2086
-python3 "$root/scripts/rt-trace-budget.py" "$tmp/empty.csv" --allow-empty $COMMON \
+"${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" "$tmp/empty.csv" --allow-empty $COMMON \
     >/dev/null 2>&1
 
 cat >"$tmp/over.md" <<'MD'
@@ -173,10 +281,10 @@ budget-ns: 400
 histogram-artifact: fixture.csv
 ```
 MD
-if python3 "$root/scripts/rt-budgets-check.py" "$tmp/over.md" >/dev/null 2>&1; then
+if "${PYTHON:-python3}" "$root/scripts/rt-budgets-check.py" "$tmp/over.md" >/dev/null 2>&1; then
     echo "rt-trace-budget-test: over-budget block passed" >&2
     exit 1
 fi
-python3 "$root/scripts/rt-budgets-check.py" --schema-only "$tmp/over.md"
+"${PYTHON:-python3}" "$root/scripts/rt-budgets-check.py" --schema-only "$tmp/over.md"
 
 echo "rt-trace-budget-test: PASS"

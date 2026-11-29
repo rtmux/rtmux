@@ -73,7 +73,7 @@ revoke-stress
 roottask-wait-watch
 rr-fairness
 rt-check
-rt-check-instr    # waived: run only by check-trace-overhead (waived: needs a quiet host) and by scripts/fu740-irqoff-budget.sh on the board
+rt-check-instr
 serial-unblock
 sh-posix
 shutdown-sync

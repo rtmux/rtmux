@@ -175,8 +175,8 @@ void sigevent_deliver_wait(const struct sigevent *evp,
 
 /* intrevent_flush — wait for in-flight IRQ handlers on remote CPUs to exit so
  * the caller can safely destroy state the IRQ path touches (thread_t,
- * interrupt_t). Called from thread_destroy (lifecycle.c) and
- * interrupt_detach_entry (core.c).
+ * interrupt_t). Called from thread_destroy (lifecycle.c) and interrupt_release
+ * (core.c).
  *
  * Spins on the cross-CPU INKERNEL_INTRMASK bit.
  */

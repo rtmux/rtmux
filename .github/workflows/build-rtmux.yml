@@ -189,6 +189,10 @@ jobs:
           - name: rt-extra
             run: make check-rt-extra
             experimental: true
+          # The teardown-span ratio is a timing comparison inside one boot.
+          - name: rt-instr
+            run: make check-rt-instr QEMU_RT_INSTR_TIMEOUT=1500
+            experimental: true
           - name: irq-modes
             run: make check-irq-modes
             experimental: true

@@ -268,6 +268,13 @@ struct _notification {
  * tid. Same-process only.
  */
 #define RTMUX_TCTL_INTERRUPT 14
+
+/* data = struct _teardown_span_stats *. Root only. Snapshot the kernel's timed
+ * teardown phases (the gated-channel cap revoke and the per-process interrupt
+ * release), zeroing them when reset is nonzero. ENOTSUP on a kernel built
+ * without CONFIG_INSTRUMENTATION, which keeps no such counters.
+ */
+#define RTMUX_TCTL_TEARDOWN_SPAN 15
 #define RTMUX_TCTL_RESERVED 0x80000000
 
 struct _thread_destroy_stats {
@@ -342,6 +349,19 @@ struct _thread_destroy_stats {
     uint64_t join_pin_wait_ns;
     uint64_t join_active_scan_ns;
     uint64_t join_object_free_ns;
+};
+
+/* The timed teardown phases, one total over both: each run of either phase adds
+ * one sample (count) to the same sum, max and last. Times are in ns of the time
+ * CSR.
+ */
+struct _teardown_span_stats {
+    uint32_t reset;
+    uint32_t reserved;
+    uint64_t count;
+    uint64_t sum_ns;
+    uint64_t max_ns;
+    uint64_t last_ns;
 };
 
 /* Limit on the maximum number of characters for a thread name */

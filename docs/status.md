@@ -42,6 +42,19 @@ backed by generated evidence rather than this page:
 - HiFive Unmatched: bare-metal shell on the native UART, NVMe + `romfs`, SMP
   spawn/exit loops.
 
+## Open 1.0 criteria on hardware
+
+These run on a board and have a QEMU proxy that CI runs; the board figure is the
+release criterion.
+
+- Crash storm on the HiFive Unmatched: `scripts/fu740-crash-storm.sh` (5000
+  crashing children of five kinds; a 10 ms SCHED_FIFO 50 heartbeat never off the
+  CPU for more than 100 ms). Proxy: `make check-crash-storm`, whose gap is not
+  authoritative under TCG.
+- Teardown interrupt-off span on the HiFive Unmatched:
+  `scripts/fu740-irqoff-budget.sh`. Proxy: the teardown rows of `make
+  check-rt-instr` (8 vs 512 processes within 1.2x).
+
 ## Roadmap
 
 - Root-cause the kernel-to-kernel `MsgRead` `EFAULT` on slab-allocated kernel

@@ -8,7 +8,7 @@ KER_SRC = init/objects init/entry init/setup init/roottask \
           core/priv core/globals core/idle \
           core/sys \
           cap/table \
-          ipc/channel ipc/connect ipc/message ipc/fastmsg \
+          ipc/channel ipc/channel-gate ipc/connect ipc/message ipc/fastmsg \
           sched/thread sched/policy \
           sync/wait sync/rcu \
           time/timer time/clock \
@@ -64,7 +64,7 @@ KER_SUBSYS_SRC = $(KER_OBJECT_SRC) $(KER_THREAD_SRC) \
                  sched/dispatch \
                  sync/core \
                  time/timer-core time/clock-core \
-                 irq/core \
+                 irq/core irq/owner \
                  fault/core \
                  debug/thread-debug \
                  security/cred \

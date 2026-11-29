@@ -36,7 +36,7 @@ NVME_P8_IMG = $(IMAGE_DIR)/nvme-p8.dat
 LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 
 .PHONY: all servers lkl-servers initramfs clean distclean qemu host-tests
-.PHONY: check-rt qemu-regress check-rt-budgets check-cap-namespace
+.PHONY: check-rt check-rt-instr qemu-regress check-rt-budgets check-cap-namespace
 .PHONY: check-emu-headless check-formal check-formal-claims check-gate-cert check-porting-contract check-kernel-nofp check-rcu-litmus check-ipc-litmus
 .PHONY: check-ipc-cbmc check-user-slice check-cap-smt check-srr-pi-smt check-temporal
 .PHONY: check-lifecycle-smt
@@ -784,6 +784,17 @@ check-rt: check-rcu-sched check-rt-budgets check-qemu-deps $(AUTOCONF_H) $(VER_F
 	@echo "  CHECK    boot RTMux + realtime probes"
 	$(Q)scripts/qemu-regress.sh --mode rt-check --timeout $(QEMU_BOOT_TIMEOUT)
 	$(Q)scripts/qemu-regress.sh --mode pi-inversion-xfail --timeout 140
+
+# rt-check on a CONFIG_INSTRUMENTATION kernel: the same probes, plus the kernel's
+# interrupt-off and teardown-span counters. teardown-span fails when the timed
+# teardown phase grows with the process table (512 against the boot set), and the
+# run leaves the teardown rt-budget blocks next to its log. The sequence runs
+# minutes of timing windows, so a slower host raises the timeout.
+QEMU_RT_INSTR_TIMEOUT ?= 900
+check-rt-instr: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+	$(msg) CHECK "instrumented realtime probes"
+	$(Q)scripts/qemu-regress.sh --mode rt-check-instr --timeout $(QEMU_RT_INSTR_TIMEOUT) \
+	    --keep-logs
 
 # QEMU modes with no gate of their own, grouped by what they exercise. Each mode
 # boots the guest once. scripts/check-ci-coverage.py requires every mode listed in

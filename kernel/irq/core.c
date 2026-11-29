@@ -234,6 +234,11 @@ int rdecl interrupt_attach(unsigned level,
     itp->next = *owner;
     *owner = itp;
 
+    /* Last, once the entry is on its level queue: teardown may claim it as soon
+     * as it is on the owner's list.
+     */
+    interrupt_proc_link(act->process, itp);
+
     /* Auto-unmask retained only for the kernel-handler path (clock_handler /
      * trace). IST attach without a callback must defer the unmask to its
      * kcall_exit caller so it lands AFTER the caller has recorded the
@@ -351,13 +356,18 @@ int rdecl interrupt_attach_event(unsigned level,
     itp->next = *owner;
     *owner = itp;
 
+    /* Last, once the entry is on its level queue: teardown may claim it as soon
+     * as it is on the owner's list.
+     */
+    interrupt_proc_link(act->process, itp);
+
     /* Auto-unmask removed: caller does it explicitly after recording the
      * source-pinning owner hart. See ksys_interrupt_attach_event.
      */
     return id;
 }
 
-/* Detach an interrupt entry and release it.
+/* Release an interrupt entry already claimed off its owner's list.
  *
  * Removes the interrupt_t from interrupt_vector, masks the level (and clears
  * any per-hart PLIC owner) if it was the last handler, unlinks it from the
@@ -365,20 +375,20 @@ int rdecl interrupt_attach_event(unsigned level,
  * kernel-allocated sigevent for the event path).
  *
  * Mutates global interrupt state (interrupt_vector, the level queue and mask
- * counts, the PLIC mask) without a dedicated slock; attach/detach is
- * root/IOPRIV-only and driver-init-time, and the in-kernel-call preemption
- * fence bridges the multi-step mutation. The fence lives here rather than at
- * the call site because kext_exit's process-teardown path also reaches this
- * function. Parameters:
- *   prp   : owning process (used to bill the freed object)
- *   index : interrupt_vector slot to detach
+ * counts, the PLIC mask) without a dedicated slock. It runs in a kernel-call
+ * body (interrupt_detach_entry from interrupt_detach, interrupt_detach_owned
+ * from thread teardown), which nothing preempts on its hart; no lock serializes
+ * it against an attach or a release on another hart, which is tolerated because
+ * attach/detach is IOPRIV-only and driver-init-time. Called with no lock held:
+ * the entry was claimed off its owner's list first (kernel/irq/owner.c), so it
+ * is released once. Parameters:
+ *   prp : owning process (used to bill the freed object)
+ *   itp : the claimed entry
  */
-void rdecl interrupt_detach_entry(process_t *prp, unsigned index)
+void rdecl interrupt_release(process_t *prp, interrupt_t *itp)
 {
-    interrupt_t *itp;
-
     /* Remove the entry from the interrupt vector. */
-    if (!(itp = vector_rem(&interrupt_vector, index)))
+    if (vector_rem(&interrupt_vector, (unsigned) itp->id) != itp)
         crash();
 
     /* If no more handlers, disable the interrupt. It should be done before

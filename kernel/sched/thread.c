@@ -1168,6 +1168,23 @@ int kcall_op_thread_ctl(thread_t *act,
             return EFAULT;
         break;
 
+    case RTMUX_TCTL_TEARDOWN_SPAN: {
+        struct _teardown_span_stats tss;
+
+        if (act->process->cred->info.euid != 0)
+            return EPERM;
+        if (user_slice_init(act, kap->data, sizeof tss, sizeof tss,
+                            USER_SLICE_WR, &in_slice) ||
+            user_slice_copyin(&tss, &in_slice))
+            return EFAULT;
+        r = teardown_span_snapshot(&tss, tss.reset != 0);
+        if (r != EOK)
+            return r;
+        if (user_slice_copyout(&in_slice, &tss))
+            return EFAULT;
+        break;
+    }
+
     case RTMUX_TCTL_PERFCOUNT:
     default:
         return EINVAL;

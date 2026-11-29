@@ -178,23 +178,21 @@ ksys_interrupt_attach_event(thread_t *act,
 int kdecl ksys_interrupt_detach(thread_t *act,
                                 struct kcall_args_interrupt_detach *kap)
 {
-    interrupt_t *itp;
-
     if (!(act->flags & RTMUX_FLG_THR_IOPRIV))
         return EPERM;
 
-    itp = vector_lookup(&interrupt_vector, kap->id);
-    if (!itp) {
-        return ESRCH;
-    }
-
-    if (itp->thread->process != act->process) {
-        return EPERM;
-    }
-
-    interrupt_detach_entry(act->process, kap->id);
-
-    return EOK;
+    /* Only an entry on the caller's own list is detached, and the lookup and
+     * the claim are one step under its vec_slock: an id another process holds
+     * is not on it, and one this process's teardown or another detach claimed
+     * meanwhile is gone from it. An occupied slot that is not on the list is
+     * EPERM; its entry is not read, since it may be mid-release. That includes
+     * an id of the caller's own whose attach has not linked it yet: the attach
+     * links last (interrupt_proc_link), so the id is not detachable before the
+     * attach call that returns it has finished.
+     */
+    if (interrupt_detach_entry(act->process, (unsigned) kap->id) == EOK)
+        return EOK;
+    return vector_lookup(&interrupt_vector, (unsigned) kap->id) ? EPERM : ESRCH;
 }
 
 
