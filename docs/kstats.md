@@ -13,6 +13,11 @@ Every key appears exactly once. If the kernel call fails the file holds a single
 test can resample without opening another connection (which would itself
 change connection counts).
 
+The snapshot buffer is sized for every key at its widest value. Should a block
+of lines still not fit, that block is left out whole and the file ends with
+`kstats.truncated=1`; the key is absent from a snapshot that is complete, so a
+reader that finds it knows some gauges are missing rather than zero.
+
 ## Source and authority
 
 The kernel exports the pool counters through the `SOUL_STATS` private call
@@ -48,11 +53,19 @@ Each kernel object pool `<name>` produces three live-count gauges.
 | `loader.images` | loads | monotonic: ELF images roottask's loader has finished loading for a spawn since boot (`elf_load` in `servers/roottask/sys/loader-elf.c`, the executable together with its interpreter); a load that fails, and the probe of an image that is not ELF, are not counted |
 | `loader.image_msgs` | messages | monotonic: the `_IO_READ` messages those loads sent to read their images in (`proc_readv`), headers, notes and segments of the executable and its interpreter. Divide its delta by the delta of `loader.images` for the messages per spawn |
 | `loader.image_msgs_max` | messages | the most messages one of those loads sent. From the boot cpio, which replies with a whole read at once, a spawn of a dynamically linked executable sends 4 (headers, then all PT_LOADs, of each of the two images) whatever its size; a server that replies in smaller pieces (romfs caps a reply at its receive buffer) costs one more per piece. `spawn-storm` requires at most 4 |
+| `tlb.remote_shootdowns` | shootdowns | monotonic: TLB flushes the kernel sent to at least one other hart since boot (`tlb_flush_harts` in `arch/riscv/cpu-pte.c`), for any reason: a PTE change, a page-table free, a load's start |
+| `tlb.load_starts` | loads | monotonic: processes created to be loaded (`kext_process_create`) whose first thread started (`mm_load_settle` in `kernel/ext/manipulate.c`, from `kext_process_startup` and the exec image swap) |
+| `tlb.load_windows` | changes | monotonic: the PTE changes of those loads that needed a TLB flush, one per `__KSYS_PRIV_MANIPULATE` call that wrote a PTE (the segment and stack mappings, the `mprotect` of the text). Divide its delta by the delta of `tlb.load_starts` for the windows per spawn |
+| `tlb.load_shootdowns` | shootdowns | monotonic: the remote shootdowns those loads cost: one per window that flushed other harts, and the one flush of every hart a load owes its start. While a process is being loaded, a change that frees no page flushes only the harts running in its address space, and none usually are |
+| `tlb.load_shootdowns_max` | shootdowns | the most remote shootdowns one load took |
+| `tlb.load_over_half` | loads | monotonic: loads whose remote shootdowns were more than half their windows. `spawn-storm` requires it not to rise over the storm |
+| `icache.remote_syncs` | broadcasts | monotonic: `fence.i` broadcasts to other harts (`cpu_icache_sync_all` in `arch/riscv/cpu-misc.c`), from `mprotect` making written pages executable, `msync(MS_INVALIDATE_ICACHE)` and a load's start, which pays the one a load owes instead of one per text segment |
 | `cpiofs.ocbs` | OCBs | live count: open control blocks of the boot cpio service (`servers/roottask/path/cpiofs.c`), one per open file and one per mapping of a file; returns to baseline once the processes that opened or mapped files are gone and the mapped-file cleaner has retired their mappings. At `CPIOFS_MAX_OCBS` (2048) opens and mappings of boot files fail with `ENOMEM` and roottask logs an `OCB limit reached` line |
 | `cpiofs.ocb_mappings` | OCBs | live count: the part of `cpiofs.ocbs` held for mappings rather than client opens |
 | `cpiofs.ocb_peak` | OCBs | monotonic: the most OCBs that have been allocated at once since boot |
 | `mmapfd.zombies` | objects | live count: mapped-file objects whose last mapping is gone and which wait for the mapped-file cleaner (`servers/roottask/mem/vm-fd.c`) to close their file; each holds an open handle of the server behind the file, a cpiofs OCB for a boot file. Past 50 the cleaner's next pass is forced, so while the cleaner keeps up this stays near 50 under a spawn storm and falls to 0 within a second or two after it; a value far above that means the cleaner is not getting to run |
 | `ioserv.disconnects` | notices | monotonic: client-disconnect notifications roottask's own I/O service has handled (`_ioserv_disconnect_handler`). Not a system counter: it is roottask's process-local libc counter, so other servers' disconnects are not included |
+| `kstats.truncated` | flag | present, as `1`, only in a snapshot that did not fit its buffer (`synth_kstats` in `servers/roottask/path/sysfs.c`): a block of lines was left out whole, and this is the last line. A complete snapshot has no such key, so a reader that counts keys sees none extra |
 
 The `cpiofs.*` and `mmapfd.zombies` values are read one at a time without a
 lock, so one read is not a consistent snapshot of them: a count may be a moment

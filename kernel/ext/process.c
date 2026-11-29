@@ -8,6 +8,10 @@
 #include <core/globals.h>
 #include <sys/procmsg.h>
 
+/* Load accounting of a process's address space (kernel/ext/manipulate.c). */
+void mm_load_begin(process_t *prp);
+void mm_load_settle(process_t *prp);
+
 
 struct kcall_args_process_create {
     pid_t parent_pid;
@@ -233,6 +237,7 @@ void kext_process_create(void *data)
         kcall_err(act, status);
         return;
     }
+    mm_load_begin(prp);
 
     /* Inherit parents information */
     kspinlock_lock(&cred_slock);
@@ -804,6 +809,7 @@ void kext_process_startup(void *data)
             extern void mm_roottask_view_remove(process_t *);
             mm_roottask_view_remove(prp);
         }
+        mm_load_settle(prp);
         if (thread_set_as_prp(thp, prp) != EOK)
             crash();
         cpu_thread_enter_umode(thp);
@@ -1251,6 +1257,7 @@ static void exec_commit(thread_t *act,
          */
         mm_roottask_view_remove(prp);
     }
+    mm_load_settle(prp);
     cpu_thread_enter_umode(cthp);
     SETKSTATUS(act, EOK);
 }

@@ -64,10 +64,16 @@
 #define SYSFS_IOSERV_ACCOUNTING_BUFSZ 2048
 #define SYSFS_NAMESPACE_STATS_BUFSZ 512
 
-/* 3 lines per pool (~40 B each) + pa.free_bytes + a line per hart, with
- * headroom.
+/* /sys/kstats at every field's widest (20 digits for a 64-bit value, 10 for a
+ * 32-bit one): the pool lines (about 1.7 KiB for the 18 pools) and the other
+ * gauges (about 1.1 KiB) fit SYSFS_KSTATS_FIXED with room to spare, and each
+ * hart adds a timer.N.intr line of at most 40 bytes. Sized so, no gauge is left
+ * out of a snapshot whatever the hart count.
  */
-#define SYSFS_KSTATS_BUFSZ 4096
+#define SYSFS_KSTATS_FIXED 4096
+#define SYSFS_KSTATS_HART 40
+#define SYSFS_KSTATS_BUFSZ \
+    (SYSFS_KSTATS_FIXED + SYSFS_KSTATS_HART * CONFIG_PROCESSORS_MAX)
 
 static dev_t sysfs_devno;
 
@@ -110,6 +116,7 @@ static size_t synth_kstats(char *buf, size_t cap)
     uint64_t timer_intr[CONFIG_PROCESSORS_MAX];
     unsigned timer_count = 0;
     uint64_t prio_reply_overflow = 0;
+    struct kstat_tlb tlb = {0};
     unsigned prio_reply_depth = 0;
     struct kstat_heap heap = {0};
     size_t len = 0;
@@ -118,7 +125,7 @@ static size_t synth_kstats(char *buf, size_t cap)
     rc = soul_stats(recs, KSTAT_SOUL_COUNT, &count, &live_threads,
                     &live_timeouts, timer_intr, CONFIG_PROCESSORS_MAX,
                     &timer_count, &prio_reply_overflow, &prio_reply_depth,
-                    &heap);
+                    &heap, &tlb);
     if (rc != EOK) {
         /* Say so rather than return a file that looks healthy but has no pool
          * gauges.
@@ -145,8 +152,8 @@ static size_t synth_kstats(char *buf, size_t cap)
             len += (size_t) n;
     }
     if (rc == EOK && len < cap) {
-        /* kheap.rt_allocs only from a kernel that counts it, so a reader
-         * cannot take a missing profile for a clean run.
+        /* kheap.rt_allocs only from a kernel that counts it, so a reader cannot
+         * take a missing profile for a clean run.
          */
         if (heap.rt_profile)
             n = snprintf(buf + len, cap - len,
@@ -193,6 +200,22 @@ static size_t synth_kstats(char *buf, size_t cap)
                      "cpiofs.ocbs=%u\ncpiofs.ocb_mappings=%u\n"
                      "cpiofs.ocb_peak=%u\nmmapfd.zombies=%u\n",
                      live, mappings, peak, vm_fd_zombie_count());
+        if (n > 0 && (size_t) n < cap - len)
+            len += (size_t) n;
+    }
+    if (len < cap) {
+        n = snprintf(buf + len, cap - len,
+                     "tlb.remote_shootdowns=%llu\ntlb.load_starts=%llu\n"
+                     "tlb.load_windows=%llu\ntlb.load_shootdowns=%llu\n"
+                     "tlb.load_shootdowns_max=%u\ntlb.load_over_half=%llu\n"
+                     "icache.remote_syncs=%llu\n",
+                     (unsigned long long) tlb.remote_shootdowns,
+                     (unsigned long long) tlb.load_starts,
+                     (unsigned long long) tlb.load_windows,
+                     (unsigned long long) tlb.load_shootdowns,
+                     (unsigned) tlb.load_shootdowns_max,
+                     (unsigned long long) tlb.load_over_half,
+                     (unsigned long long) tlb.icache_remote_syncs);
         if (n > 0 && (size_t) n < cap - len)
             len += (size_t) n;
     }

@@ -127,20 +127,26 @@ int pte_map(address_t *adp,
 /* Change the protection of a virtual address range.
  *
  * Parameters:
- *   adp   : address space
- *   start : range start VA
- *   end   : range end VA (inclusive)
- *   flags : new protection flags
- *   obp   : backing object
+ *   deferred : if not NULL, set to TLB_FLUSH_LOAD_DEFERRED when the address
+ *              space is being loaded and the kernel left the change's other
+ *              harts' TLB flush, and for an executable range its fence.i
+ *              broadcast, to the process start; else to 0
+ *   adp      : address space
+ *   start    : range start VA
+ *   end      : range end VA (inclusive)
+ *   flags    : new protection flags
+ *   obp      : backing object
  * Return value: EOK on success, else an error code
  */
-int pte_prot(address_t *adp,
+int pte_prot(unsigned *deferred,
+             address_t *adp,
              uintptr_t start,
              uintptr_t end,
              unsigned flags,
              path_object_t *obp)
 {
     struct pte_manip manip;
+    int r;
 
     manip.data.adp = adp;
     manip.data.start = start;
@@ -157,7 +163,12 @@ int pte_prot(address_t *adp,
         manip.data.shmem_flags = 0;
         break;
     }
-    return pte_manipulate(&manip);
+    r = pte_manipulate(&manip);
+    if (deferred)
+        *deferred = r == EOK
+                        ? manip.data.tlb_flush_pending & TLB_FLUSH_LOAD_DEFERRED
+                        : 0;
+    return r;
 }
 
 

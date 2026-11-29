@@ -4061,6 +4061,59 @@ result: 6480 messages for 1620 loads, 4.00 per spawn, loader.image_msgs_max 4
 rollback-threshold: any spawn from the boot cpio taking more than 4 messages (spawn-storm fails)
 ```
 
+### Spawn TLB shootdowns
+
+Every PTE change roottask makes to a spawn's address space while loading it
+(the PT_LOAD and stack mappings, the `mprotect` that takes the text from
+writable to executable) is a window that needs a TLB flush, and each used to
+send the flush to every other online hart and wait for them
+(`cpu_tlb_flush_complete`). The text `mprotect` also broadcast a `fence.i`,
+and the loader's `msync(MS_INVALIDATE_ICACHE)` after it a second one. The
+`tlb.load_*` and `icache.remote_syncs` keys of `/sys/kstats`
+(docs/kstats.md) count them, and `spawn-storm` prints them after its storm.
+
+While a process is being loaded the loader is its only thread, and a hart
+that is not running in its address space holds no translation of it, since
+`as_switch` flushes the whole TLB. So a change that frees no page (a MAP into
+empty slots, a PROT) now flushes only the harts running in that address space,
+usually none (a hart switching to it announces that in `pc_as_next`, fenced,
+before it writes satp, so it cannot slip past), and the flush of every hart is
+owed to the start
+(`mm_load_settle`, from `kext_process_startup` and the exec image swap), which
+pays it once together with the `fence.i` the text `mprotect`s owe. An UNMAP, a
+MAP over a mapped page and a refused call still flush every hart at once. The
+loader no longer sends the `msync`, and refuses the spawn when an `mprotect`
+fails rather than starting it with writable text.
+
+`spawn-storm` requires `tlb.load_over_half` not to rise over the storm: no
+load may take more remote shootdowns than half its windows. It also requires
+`tlb.load_shootdowns_max` to be at most 1, so no load since boot took more than
+the one flush of every hart at its start, and the storm's `tlb.load_icache` to
+rise by exactly its loads (none on one hart): each storm load writes no text,
+since its images are in memory before the storm, and maps text, so it owes the
+one `fence.i` broadcast at its start, and the total matches only if every load
+paid exactly that one. The kernel counts both per load (`mm_load_settle` in
+`kernel/ext/manipulate.c`), so neither bound needs a margin for the rest of the
+system. Of the 4.00 `icache.remote_syncs` per load the storm measures, that one
+is the load's; the other 3 come from the child's own run after its start, its
+dynamic linker's `mprotect`s, and are printed but not bounded. A cold load,
+which writes an image's text for the first time, fences once per run of text
+pages it writes and is not bounded: `tlb.load_icache_max` reached 9 for the
+first process of the boot and 5 for two later first loads of an image.
+
+```perf-evidence
+claim: a spawn sends one remote TLB shootdown instead of one per page-table window, and its fence.i broadcasts drop from one per text segment and msync to one per load
+metric: operation count: tlb.load_shootdowns and tlb.load_windows deltas per tlb.load_starts delta, tlb.load_shootdowns_max, tlb.load_over_half; icache.remote_syncs delta per load (the whole system's, so it includes the child's own run, its dynamic linker's mprotect of libc.so among it)
+command: CPUS=4 scripts/qemu-regress.sh --mode spawn-storm --keep-logs --timeout 600 (spawn_storm: tlb line)
+config: qemu-system-riscv64 8.2.2 virt, 4 vCPU, 256 MB, TCG, bundled OpenSBI, configs/defconfig; 1620 loads in the storm
+baseline: 32414 windows and 32414 remote shootdowns for 1620 loads, 20.00 of each per load, tlb.load_shootdowns_max 21; icache.remote_syncs 9.00 per load
+result: 32414 windows and 1620 remote shootdowns, 20.00 windows and 1.00 shootdown per load, tlb.load_shootdowns_max 1, tlb.load_over_half 0; icache.remote_syncs 4.00 per load, of which tlb.load_icache 1.00 (1620 for the 1620 loads; the other 3 are the children's own dynamic linkers after their start)
+rollback-threshold: any load with more remote shootdowns than half its windows, tlb.load_shootdowns_max above 1, or a storm whose tlb.load_icache delta differs from its tlb.load_starts delta (spawn-storm fails)
+```
+
+The same counts on hardware (FU740) are not measured yet, nor the time a
+spawn saves there; both are open.
+
 ## Required Tests
 
 Add these under `tests/userland/`:

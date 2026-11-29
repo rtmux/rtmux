@@ -456,7 +456,7 @@ static int pq_map(path_object_t *obp,
                      * here covers the spawn case (the program is not yet
                      * dispatched) which is what bites.
                      */
-                    (void) kernel_icache_sync_all();
+                    (void) kernel_icache_sync_all(or->adp);
                 }
             }
         }

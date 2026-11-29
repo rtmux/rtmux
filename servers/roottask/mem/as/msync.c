@@ -48,7 +48,7 @@ static int pte_off(struct mm_object_ref * or, struct mm_map *mm, void *d)
             if (data->bits & PROT_READ) {
                 pte_unmap(adp, start_vaddr, end_vaddr, or->obp);
             } else {
-                (void) pte_prot(adp, start_vaddr, end_vaddr,
+                (void) pte_prot(NULL, adp, start_vaddr, end_vaddr,
                                 flags & ~data->bits, or->obp);
             }
         }
@@ -209,7 +209,7 @@ int as_msync(pid_t pid, process_t *prp, uintptr_t vaddr, size_t len, int flags)
                 break;
         }
         if (mm != ms.last->next) {
-            r = kernel_icache_sync_all();
+            r = kernel_icache_sync_all(tmp->adp);
             if (r != EOK)
                 goto fail3;
         }

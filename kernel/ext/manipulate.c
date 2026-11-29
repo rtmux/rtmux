@@ -14,6 +14,11 @@
 
 #include <core/globals.h>
 #include "as.h"
+#include <stdatomic.h>
+#include <private/kstats.h>
+#include <sv39-lookup.h> /* SV39_CHANGED_* */
+
+unsigned cpu_tlb_flush_as(const process_t *prp); /* arch/riscv/cpu-pte.c */
 
 #define MSTATE_SPLIT_START 0
 #define MSTATE_SPLIT_END 1
@@ -96,6 +101,29 @@ static int do_manipulation(struct pte_manip *manip)
 }
 
 
+/* Whether a PTE change to an address space being loaded may leave the other
+ * harts' flush to the start (mm_load_settle). The loader is the only thread
+ * there, and a hart that is not running in the address space has no translation
+ * of it (as_switch flushes the whole TLB), so flushing the harts that are
+ * (cpu_tlb_flush_as) covers every translation a thread could use until the
+ * start. That is not enough where a page is freed after the call: an UNMAP,
+ * BAD, or a MAP over a valid entry flushes every hart now, and so does a
+ * refused call, whatever it left behind. A hart switching into the address
+ * space meanwhile, the loader's or a kernel copy's, is covered too (pc_as_next
+ * in as_switch). Parameters:
+ *   op      : the manipulation's PTE_OP_* bits
+ *   changed : the SV39_CHANGED_* bits of the PTEs it wrote
+ *   r       : its status
+ */
+static bool load_flush_deferrable(unsigned op, unsigned changed, int r)
+{
+    if (r != EOK || (op & (PTE_OP_UNMAP | PTE_OP_BAD)))
+        return false;
+    if (op & PTE_OP_MAP)
+        return !(changed & SV39_CHANGED_VALID);
+    return (op & PTE_OP_PROT) != 0;
+}
+
 /* Run the PTE-manipulation state machine for a PRIV call (kernel extension
  * body).
  *
@@ -113,7 +141,11 @@ static int do_manipulation(struct pte_manip *manip)
 void ksys_manipulate(void *data)
 {
     struct pte_manip *manip = data;
+    address_t *adp = manip->data.adp;
+    const process_t *loading = NULL;
     unsigned flush_pending;
+    unsigned sent;
+    bool defer = false;
 
     manip->data.tlb_flush_pending = 0;
     kspinlock_lock(&as_slock);
@@ -122,8 +154,148 @@ void ksys_manipulate(void *data)
         inject_note_manip_failure(
             (unsigned) ((manip->mapped - manip->data.first) >> PGSHIFT));
     flush_pending = manip->data.tlb_flush_pending;
+    if (adp && adp->load_prp && flush_pending) {
+        loading = adp->load_prp;
+        adp->load_windows++;
+        defer = load_flush_deferrable(manip->data.op, flush_pending, r);
+        if (defer) {
+            adp->load_owed = 1;
+            if (!(manip->data.op & PTE_OP_MAP) &&
+                (manip->data.prot & PROT_EXEC))
+                adp->load_icache_owed = 1;
+        }
+    }
     kspinlock_unlock(&as_slock);
-    if (flush_pending)
-        cpu_tlb_flush_complete();
+    if (flush_pending) {
+        sent = defer ? cpu_tlb_flush_as(loading) : cpu_tlb_flush_complete();
+        if (sent && loading)
+            __atomic_fetch_add(&adp->load_shootdowns, 1, __ATOMIC_RELAXED);
+    }
+    manip->data.tlb_flush_pending = defer ? TLB_FLUSH_LOAD_DEFERRED : 0;
     SETKSTATUS(get_active_thread(get_cpunum()), r);
+}
+
+/* Loads finished (a loaded process started), the TLB windows, remote shootdowns
+ * and fence.i broadcasts of their address spaces while loading, and the most
+ * shootdowns and fence.i broadcasts one load took: the tlb.load_* keys of
+ * /sys/kstats.
+ */
+static _Atomic uint64_t load_starts;
+static _Atomic uint64_t load_windows;
+static _Atomic uint64_t load_shootdowns;
+static _Atomic uint64_t load_icache;
+static _Atomic unsigned load_shootdowns_max;
+static _Atomic unsigned load_icache_max;
+static _Atomic uint64_t load_over_half;
+
+/* Raise *maxp to v if v is larger. */
+static void load_max_raise(_Atomic unsigned *maxp, unsigned v)
+{
+    unsigned max = atomic_load_explicit(maxp, memory_order_relaxed);
+
+    while (v > max &&
+           !atomic_compare_exchange_weak_explicit(
+               maxp, &max, v, memory_order_relaxed, memory_order_relaxed)) {
+    }
+}
+
+/* kext_icache_sync_all — broadcast an I-cache fence (fence.i) to every hart on
+ * roottask's behalf. Slot __KSYS_PRIV_ICACHE_SYNC.
+ *
+ * RISC-V does not keep the I-cache coherent with data stores, and it has no
+ * user-mode fence.i for cross-hart scope. After roottask's loader writes a
+ * program's text into freshly-allocated (recycled) pages, the hart that ends up
+ * executing it must have fence.i'd those physical pages — otherwise it fetches
+ * the previous tenant's stale instructions. Roottask runs U-mode and cannot
+ * issue fence.i / SBI itself, so it routes the sync through this kernel
+ * extension. Parameters:
+ *   data : points to the address space whose pages were written, or to NULL;
+ *          a broadcast for one still being loaded counts toward that load
+ *          (tlb.load_icache)
+ */
+void kext_icache_sync_all(void *data)
+{
+    address_t *adp = *(address_t **) data;
+    bool loading;
+
+    kspinlock_lock(&as_slock);
+    loading = adp && adp->load_prp;
+    kspinlock_unlock(&as_slock);
+    if (cpu_icache_sync_all() && loading)
+        __atomic_fetch_add(&adp->load_icache_syncs, 1, __ATOMIC_RELAXED);
+    SETKSTATUS(get_active_thread(get_cpunum()), EOK);
+}
+
+/* Mark a new process's address space as being loaded (kext_process_create). */
+void mm_load_begin(process_t *prp)
+{
+    if (prp && prp->memory)
+        prp->memory->load_prp = prp;
+}
+
+/* End the load of a process about to start its first thread
+ * (kext_process_startup, and the exec image swap): pay the TLB flush and the
+ * fence.i the load's PTE changes left owed, on every hart, and fold its window,
+ * shootdown and fence.i counts into the load totals. Parameters:
+ *   prp : the process; its address space is the one the loader filled
+ */
+void mm_load_settle(process_t *prp)
+{
+    address_t *adp = prp ? prp->memory : NULL;
+    unsigned windows, shootdowns, icache, owed, icache_owed;
+
+    if (!adp)
+        return;
+    kspinlock_lock(&as_slock);
+    if (!adp->load_prp) {
+        kspinlock_unlock(&as_slock);
+        return;
+    }
+    adp->load_prp = NULL;
+    owed = adp->load_owed;
+    adp->load_owed = 0;
+    icache_owed = adp->load_icache_owed;
+    adp->load_icache_owed = 0;
+    windows = adp->load_windows;
+    kspinlock_unlock(&as_slock);
+    shootdowns = __atomic_load_n(&adp->load_shootdowns, __ATOMIC_RELAXED);
+    icache = __atomic_load_n(&adp->load_icache_syncs, __ATOMIC_RELAXED);
+    if (owed && cpu_tlb_flush_complete())
+        shootdowns++;
+    if (icache_owed && cpu_icache_sync_all())
+        icache++;
+
+    atomic_fetch_add_explicit(&load_starts, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&load_windows, windows, memory_order_relaxed);
+    atomic_fetch_add_explicit(&load_shootdowns, shootdowns,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&load_icache, icache, memory_order_relaxed);
+    if (2 * (uint64_t) shootdowns > windows)
+        atomic_fetch_add_explicit(&load_over_half, 1, memory_order_relaxed);
+    load_max_raise(&load_shootdowns_max, shootdowns);
+    load_max_raise(&load_icache_max, icache);
+}
+
+/* Fill the TLB counters of /sys/kstats (kext_soul_stats). */
+void mm_load_stats(struct kstat_tlb *out)
+{
+    extern _Atomic uint64_t tlb_remote_shootdowns; /* arch/riscv/cpu-pte.c */
+    extern _Atomic uint64_t icache_remote_syncs;   /* arch/riscv/cpu-misc.c */
+
+    out->remote_shootdowns =
+        atomic_load_explicit(&tlb_remote_shootdowns, memory_order_relaxed);
+    out->load_starts = atomic_load_explicit(&load_starts, memory_order_relaxed);
+    out->load_windows =
+        atomic_load_explicit(&load_windows, memory_order_relaxed);
+    out->load_shootdowns =
+        atomic_load_explicit(&load_shootdowns, memory_order_relaxed);
+    out->load_over_half =
+        atomic_load_explicit(&load_over_half, memory_order_relaxed);
+    out->icache_remote_syncs =
+        atomic_load_explicit(&icache_remote_syncs, memory_order_relaxed);
+    out->load_shootdowns_max =
+        atomic_load_explicit(&load_shootdowns_max, memory_order_relaxed);
+    out->load_icache = atomic_load_explicit(&load_icache, memory_order_relaxed);
+    out->load_icache_max =
+        atomic_load_explicit(&load_icache_max, memory_order_relaxed);
 }

@@ -21,6 +21,7 @@ int as_mprotect(pid_t pid,
     struct mm_map *mm;
     unsigned old;
     unsigned cache_flags;
+    unsigned deferred;
     struct mm_object_ref * or ;
     path_object_t *obp;
     uintptr_t end_vaddr;
@@ -72,7 +73,8 @@ int as_mprotect(pid_t pid,
                  * to be in the walk data (stale/wrong), corrupting user page
                  * mappings.
                  */
-                r = pte_prot(as, mm->start, mm->end, mm->mmap_flags, obp);
+                r = pte_prot(&deferred, as, mm->start, mm->end, mm->mmap_flags,
+                             obp);
                 if (r != EOK)
                     goto fail2;
                 /* RUSH3: Can these be moved into memory_reference()? */
@@ -97,10 +99,13 @@ int as_mprotect(pid_t pid,
                  * stale instructions (the residual FU740 fault: sepc lands on a
                  * non-store instruction yet takes a store page-fault).
                  * Broadcast fence.i to every hart now. See
-                 * kernel_icache_sync_all / cpu_icache_sync_all.
+                 * kernel_icache_sync_all / cpu_icache_sync_all. Unless the
+                 * process is still being loaded: then the kernel owes the
+                 * broadcast to its start, once for the whole load.
                  */
-                if (cache_flags & MS_INVALIDATE_ICACHE) {
-                    (void) kernel_icache_sync_all();
+                if ((cache_flags & MS_INVALIDATE_ICACHE) &&
+                    !(deferred && (prot & PROT_EXEC))) {
+                    (void) kernel_icache_sync_all(as);
                 }
             }
         }

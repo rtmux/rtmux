@@ -124,7 +124,7 @@ static int data_dup(path_object_t *obp,
                          data_dup_run, data);
         or = mm->obj_ref;
         if (!(orig_flags & PROT_WRITE)) {
-            (void) pte_prot(or->adp, start, end, orig_flags, or->obp);
+            (void) pte_prot(NULL, or->adp, start, end, orig_flags, or->obp);
         }
         (void) orig_flags;
         mm->mmap_flags = orig_flags;

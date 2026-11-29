@@ -84,6 +84,19 @@ struct mm_map {
  */
 struct mm_as {
     struct cpu_mm_as cpu;
+
+    /* Load state (kernel/ext/manipulate.c), kernel-only like cpu. load_prp is
+     * the process being loaded into this address space, set at its creation and
+     * cleared by mm_load_settle before its first thread runs; while it is set,
+     * a PTE change that frees no page flushes only the harts running in the
+     * address space and leaves the rest owed (load_owed) to the start.
+     */
+    void *load_prp;
+    unsigned load_owed;         /* a TLB flush of the other harts */
+    unsigned load_icache_owed;  /* a fence.i broadcast */
+    unsigned load_windows;      /* PTE changes that needed a TLB flush */
+    unsigned load_shootdowns;   /* remote shootdowns sent for them */
+    unsigned load_icache_syncs; /* fence.i broadcasts sent for it */
 };
 
 
@@ -124,6 +137,12 @@ struct mm_pte_manipulate {
     unsigned tlb_flush_pending;
 };
 
+/* Set in tlb_flush_pending on return from __KSYS_PRIV_MANIPULATE when the
+ * change was to an address space being loaded and its flush, and for a PROT
+ * that left the range executable its fence.i broadcast, are owed to the start.
+ */
+#define TLB_FLUSH_LOAD_DEFERRED 0x80000000u
+
 /* Kernel-side PTE ops. Live in arch/riscv/cpu-pte.c; called from
  * kernel/ext/manipulate.c. Declared here because the shared as.h is included by
  * both roottask and the kernel manipulate code.
@@ -131,7 +150,7 @@ struct mm_pte_manipulate {
 extern int cpu_pte_split(uintptr_t split, struct mm_pte_manipulate *);
 extern int cpu_pte_manipulate(struct mm_pte_manipulate *);
 extern int cpu_pte_merge(struct mm_pte_manipulate *);
-extern void cpu_tlb_flush_complete(void);
+extern unsigned cpu_tlb_flush_complete(void);
 
 int map_init(struct mm_map_head *, uintptr_t start, uintptr_t end);
 int map_fini(struct mm_map_head *);
@@ -197,7 +216,8 @@ extern int pte_map(address_t *,
                    path_object_t *,
                    paddr_t,
                    unsigned);
-extern int pte_prot(address_t *,
+extern int pte_prot(unsigned *deferred,
+                    address_t *,
                     uintptr_t,
                     uintptr_t,
                     unsigned,

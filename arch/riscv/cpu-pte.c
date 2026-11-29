@@ -43,13 +43,27 @@ static uint64_t prot_to_pte_bits(unsigned prot)
     return bits;
 }
 
-void cpu_tlb_flush_complete(void)
+/* Remote shootdowns since boot: tlb_flush_harts calls (cpu_tlb_flush_complete
+ * and cpu_tlb_flush_as) that sent the flush to at least one other hart (kstat
+ * tlb.remote_shootdowns).
+ */
+_Atomic uint64_t tlb_remote_shootdowns;
+
+/* Flush this hart's TLB and those of the other online harts, all of them when
+ * only is NULL, else those whose current address space is the process only, and
+ * wait for them.
+ *
+ * Return value: the number of other harts sent the flush.
+ */
+static unsigned tlb_flush_harts(const process_t *only)
 {
+    unsigned sent = 0;
+
     sfence_vma();
 
 #if CONFIG_PROCESSORS_MAX > 1
     if (num_processors <= 1)
-        return;
+        return 0;
 
     unsigned self = get_cpunum();
     uint64_t online = cpu_online_snapshot();
@@ -79,6 +93,22 @@ void cpu_tlb_flush_complete(void)
             continue;
         }
 
+        /* A hart on another address space holds no translation of only's: it
+         * flushed its whole TLB when it last switched (as_switch), and flushes
+         * it again before it runs there. One switching to it now has stored
+         * pc_as_next before its fence and satp write, and the fence above
+         * orders this hart's PTE stores before the load: either the hart is
+         * seen here, or its walks after the switch see the new PTEs.
+         */
+        if (only &&
+            __atomic_load_n(&pcpu_array[cpu].pc_as_prp, __ATOMIC_RELAXED) !=
+                only &&
+            __atomic_load_n(&pcpu_array[cpu].pc_as_next, __ATOMIC_RELAXED) !=
+                only) {
+            wait[hi] = false;
+            continue;
+        }
+
         /* Claim a ticket the target must reach with an sfence that causally
          * follows this hart's page-table store. A bare completion counter is
          * not enough: an unrelated flusher's sfence could bump it without
@@ -94,7 +124,11 @@ void cpu_tlb_flush_complete(void)
                                       memory_order_release) +
             1;
         SENDIPI(cpu, IPI_TLB_FLUSH);
+        sent++;
     }
+    if (sent)
+        atomic_fetch_add_explicit(&tlb_remote_shootdowns, 1,
+                                  memory_order_relaxed);
 
     for (int hi = 0; hi < num_processors; hi++) {
         unsigned cpu = (unsigned) hi;
@@ -115,6 +149,27 @@ void cpu_tlb_flush_complete(void)
         }
     }
 #endif
+    (void) only;
+    return sent;
+}
+
+/* Flush this hart's TLB and every other online hart's, and wait for them.
+ * Return value: the number of other harts sent the flush (0 when this hart is
+ * the only one online).
+ */
+unsigned cpu_tlb_flush_complete(void)
+{
+    return tlb_flush_harts(NULL);
+}
+
+/* Flush this hart's TLB and those of the harts now running in prp's address
+ * space, and wait for them.
+ *
+ * Return value: the number of other harts sent the flush.
+ */
+unsigned cpu_tlb_flush_as(const process_t *prp)
+{
+    return tlb_flush_harts(prp);
 }
 
 /* sv39_new_table — zeroed intermediate table for sv39_walk_slot.
@@ -221,8 +276,7 @@ int cpu_pte_manipulate(struct mm_pte_manipulate *data)
     data->start = start;
     if (mop == PTE_OP_MAP)
         data->paddr = paddr;
-    if (changed)
-        data->tlb_flush_pending = 1;
+    data->tlb_flush_pending |= (unsigned) changed;
     return r;
 }
 

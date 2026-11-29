@@ -175,6 +175,14 @@ struct pcpu {
      */
     uint64_t pc_unblock_gen;
 
+    /* The process whose address space as_switch is loading or last loaded,
+     * stored, and fenced, before satp is written: a hart that is about to use a
+     * translation of it shows here before it can, so a flush aimed at that
+     * address space (cpu_tlb_flush_as) does not miss it. pc_as_prp is only
+     * updated after the switch. Owner hart writes, any hart reads.
+     */
+    struct process_entry *pc_as_next;
+
     /* Dispatch locks this hart holds (SCHED_LOCK nesting), and the CPUs whose
      * reschedule IPIs it queued meanwhile: send_ipi posts the command bits at
      * once but leaves the SBI call to the outermost SCHED_UNLOCK, so no SBI
@@ -189,7 +197,7 @@ struct pcpu {
      * Owner hart only; unused without CONFIG_RT_HEAP_PROFILE.
      */
     uint8_t pc_heap_ctx;
-    uint8_t pc_pad[30]; /* keep sizeof(struct pcpu) power-of-two */
+    uint8_t pc_pad[22]; /* keep sizeof(struct pcpu) power-of-two */
 };
 
 #ifndef __cplusplus

@@ -198,9 +198,13 @@ static inline pte_t *sv39_walk_slot(pagetable_t pgdir,
  * Progress is kept in the caller's variables after each level-zero table run or
  * level-one mark: *startp is the first page not done and, for MAP, *paddrp the
  * frame it gets, so on an error they name what was done and a caller can undo
- * [first, *startp) or resume.
- * *changedp is set to 1 once a PTE has been written.
+ * [first, *startp) or resume. Once a PTE has been written, *changedp has
+ * SV39_CHANGED_VALID or'ed in if it held a valid translation (a hart may cache
+ * the old one), or SV39_CHANGED_FILLED if a MAP made an invalid one valid; the
+ * caller starts it at 0.
  */
+#define SV39_CHANGED_VALID 1
+#define SV39_CHANGED_FILLED 2
 static inline int sv39_manip_pages(pagetable_t pgdir,
                                    enum pte_op op,
                                    uintptr_t *startp,
@@ -279,8 +283,13 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
         if (pte && op != PTE_OP_PREALLOC) {
             for (size_t i = 0; i < pages; i++) {
                 if (op == PTE_OP_MAP) {
+                    pte_t old = pte[i];
+
                     pte[i] = PA2PTE(*paddrp) | bits;
                     *paddrp += PGSIZE;
+                    *changedp |= (old & PTE_V) ? SV39_CHANGED_VALID
+                                               : SV39_CHANGED_FILLED;
+                    continue;
                 } else if (op == PTE_OP_BAD || op == PTE_OP_UNMAP) {
                     /* Rewriting an invalid entry needs no TLB flush: no
                      * hart can hold a translation for it.
@@ -295,7 +304,7 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
                 } else {
                     continue;
                 }
-                *changedp = 1;
+                *changedp |= SV39_CHANGED_VALID;
             }
         }
         va += pages * PGSIZE;

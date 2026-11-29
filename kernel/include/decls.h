@@ -361,7 +361,7 @@ int rdecl debug_break_list(process_t *pid, debug_breaklist_t *dbp);
 
 void rdecl send_ipi(unsigned cpu, int cmd);
 void rdecl smp_flush_tlb(void);
-void cpu_icache_sync_all(void);
+bool cpu_icache_sync_all(void);
 
 struct asinfo_entry;
 int walk_asinfo(const char *name,

@@ -658,15 +658,20 @@ int elf_load(int fd,
     if (lsp) {
         if (image_read_pieces(lsp, fd, piece, npiece))
             return ENOEXEC;
+
+        /* Drop PROT_WRITE from the segments that do not keep it. Taking a
+         * written segment to PROT_EXEC is what makes its code visible to
+         * instruction fetch (as_mprotect): while the process is being loaded
+         * the kernel owes that fence.i, and the other harts' TLB flush, to its
+         * start, once for the whole load, so no msync follows. A refused call
+         * would leave the text writable: refuse the spawn.
+         */
         for (i = 0; i < ehdr.e_phnum; i++) {
-            if ((seg[i].size != 0) && seg[i].read_in) {
-                if ((seg[i].prot & PROT_WRITE) == 0) {
-                    mprotect((void *) seg[i].addr, seg[i].size, seg[i].prot);
-                }
-                if (seg[i].prot & PROT_EXEC) {
-                    (void) msync((void *) seg[i].addr, seg[i].filesz,
-                                 MS_INVALIDATE_ICACHE);
-                }
+            if (seg[i].size != 0 && seg[i].read_in &&
+                (seg[i].prot & PROT_WRITE) == 0 &&
+                mprotect((void *) seg[i].addr, seg[i].size, seg[i].prot) ==
+                    -1) {
+                return errno;
             }
         }
 
@@ -895,11 +900,12 @@ int elf_load(int fd,
             /* basename(3) may mutate its argument; give it a scratch copy. */
             char interp_copy[PATH_MAX];
 
-            if ((imap[i].prot & PROT_WRITE) == 0) {
-                mprotect(imap[i].vaddr, imap[i].map_size, imap[i].prot);
-                if (imap[i].prot & PROT_EXEC)
-                    msync(imap[i].vaddr, imap[i].map_size,
-                          MS_INVALIDATE_ICACHE);
+            if ((imap[i].prot & PROT_WRITE) == 0 &&
+                mprotect(imap[i].vaddr, imap[i].map_size, imap[i].prot) == -1) {
+                int err = errno;
+
+                close(fd2);
+                return err;
             }
             snprintf(interp_copy, sizeof interp_copy, "%s", interp);
             debug_info((void *) imap[i].seg_start, phdrs + imap[i].phdr, fd2,

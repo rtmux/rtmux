@@ -1216,7 +1216,14 @@ static void test_sys_kstats(void)
               kstats_get(snap, "loader.images") > 0 &&
               kstats_get(snap, "loader.image_msgs") >= kstats_get(snap, "loader.images") &&
               kstats_get(snap, "loader.image_msgs_max") > 0 &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 20 +
+              kstats_get(snap, "tlb.remote_shootdowns") >= 0 &&
+              kstats_get(snap, "tlb.load_starts") > 0 &&
+              kstats_get(snap, "tlb.load_windows") >= 0 &&
+              kstats_get(snap, "tlb.load_shootdowns") >= 0 &&
+              kstats_get(snap, "tlb.load_shootdowns_max") >= 0 &&
+              kstats_get(snap, "tlb.load_over_half") >= 0 &&
+              kstats_get(snap, "icache.remote_syncs") >= 0 &&
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 27 +
                               (size_t) rt_heap + (size_t) harts),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");
@@ -13455,14 +13462,108 @@ static bool spawn_storm_loader_stats(long *images, long *msgs, long *msgs_max)
     return ok;
 }
 
-/* Print the image-read messages of the spawns since the images0/msgs0 sample
- * and require that no spawn since boot took more than SPAWN_IMAGE_MSGS_MAX.
+/* The tlb.load_* counters of /sys/kstats: loaded processes started, the PTE
+ * changes of their loads that needed a TLB flush (windows), their remote
+ * shootdowns, the most shootdowns one load took and the loads that took more
+ * than half their windows; and the fence.i broadcasts of the whole system.
+ * False if /sys/kstats has no such keys.
  */
-static void spawn_storm_check_loader(long images0, long msgs0)
+struct spawn_tlb {
+    long starts, windows, shootdowns, max, over_half, icache;
+};
+
+static bool spawn_storm_tlb_stats(struct spawn_tlb *t)
+{
+    char snap[4096];
+    int fd = open("/sys/kstats", O_RDONLY);
+    bool ok = false;
+
+    if (fd < 0)
+        return false;
+    if (kstats_read(fd, snap, sizeof snap) > 0) {
+        t->starts = kstats_get(snap, "tlb.load_starts");
+        t->windows = kstats_get(snap, "tlb.load_windows");
+        t->shootdowns = kstats_get(snap, "tlb.load_shootdowns");
+        t->max = kstats_get(snap, "tlb.load_shootdowns_max");
+        t->over_half = kstats_get(snap, "tlb.load_over_half");
+        t->icache = kstats_get(snap, "icache.remote_syncs");
+        ok = t->starts >= 0 && t->windows >= 0 && t->shootdowns >= 0 && t->max >= 0 &&
+             t->over_half >= 0 && t->icache >= 0;
+    }
+    (void) close(fd);
+    return ok;
+}
+
+/* The most remote TLB shootdowns and fence.i broadcasts a spawn may cost, in
+ * hundredths per load (docs/rt-budgets.md, "Spawn TLB shootdowns"). Measured on
+ * the storm's 1620 loads: 1620 shootdowns and 6480 fence.i broadcasts in each
+ * of 5 boots at 4 harts, and 1.00 and 4.00 per load in 9 more at 4 and 2 harts,
+ * with no spread. The margin, a quarter per load (405 a storm), leaves room for
+ * fence.i the rest of the system sends during the storm, which the count
+ * includes, and still fails a spawn that pays one more of either (2.00
+ * shootdowns, or 5.00 fence.i with the loader's msync back).
+ */
+#define SPAWN_SHOOTDOWNS_X100_MAX 125
+#define SPAWN_ICACHE_X100_MAX 425
+
+/* Print the TLB windows and remote shootdowns of the loads since the t0 sample
+ * (taken when base_ok), and the fence.i broadcasts per load over the same span
+ * (the whole system's, so an upper bound on the loads' own), and bound both
+ * per load.
+ */
+static void spawn_storm_check_tlb(bool base_ok, const struct spawn_tlb *t0)
+{
+    struct spawn_tlb t;
+    char detail[96];
+    long n, shootdowns, icache;
+
+    if (!base_ok) {
+        test_fail("spawn_storm tlb shootdowns", "the baseline tlb.load_* sample failed");
+        return;
+    }
+    if (!spawn_storm_tlb_stats(&t) || (n = t.starts - t0->starts) <= 0) {
+        test_fail("spawn_storm tlb shootdowns", "no tlb.load_* counts in /sys/kstats");
+        return;
+    }
+    shootdowns = t.shootdowns - t0->shootdowns;
+    icache = t.icache - t0->icache;
+    printf("spawn_storm: tlb loads=%ld windows=%ld shootdowns=%ld icache=%ld "
+           "windows_per_load=%ld.%02ld shootdowns_per_load=%ld.%02ld "
+           "shootdowns_max=%ld over_half=%ld icache_per_load=%ld.%02ld\n",
+           n, t.windows - t0->windows, shootdowns, icache, (t.windows - t0->windows) / n,
+           (t.windows - t0->windows) * 100 / n % 100, shootdowns / n, shootdowns * 100 / n % 100,
+           t.max, t.over_half - t0->over_half, icache / n, icache * 100 / n % 100);
+    snprintf(detail, sizeof detail, "%ld shootdowns for %ld loads, over %d.%02d per load",
+             shootdowns, n, SPAWN_SHOOTDOWNS_X100_MAX / 100, SPAWN_SHOOTDOWNS_X100_MAX % 100);
+    check(shootdowns * 100 <= n * SPAWN_SHOOTDOWNS_X100_MAX,
+          "spawn_storm tlb shootdowns per load", detail);
+    snprintf(detail, sizeof detail, "%ld fence.i broadcasts for %ld loads, over %d.%02d per load",
+             icache, n, SPAWN_ICACHE_X100_MAX / 100, SPAWN_ICACHE_X100_MAX % 100);
+    check(icache * 100 <= n * SPAWN_ICACHE_X100_MAX, "spawn_storm fence.i broadcasts per load",
+          detail);
+
+    /* A load's PTE changes shoot down only the harts running in its address
+     * space and leave the rest to one flush at its start (docs/rt-budgets.md,
+     * "Spawn TLB shootdowns"): no load may take more than half its windows.
+     */
+    snprintf(detail, sizeof detail, "%ld loads took more shootdowns than half their windows",
+             t.over_half - t0->over_half);
+    check(t.over_half == t0->over_half, "spawn_storm tlb shootdowns batched per load", detail);
+}
+
+/* Print the image-read messages of the spawns since the images0/msgs0 sample
+ * (taken when base_ok) and require that no spawn since boot took more than
+ * SPAWN_IMAGE_MSGS_MAX.
+ */
+static void spawn_storm_check_loader(bool base_ok, long images0, long msgs0)
 {
     long images, msgs, msgs_max, n;
     char detail[96];
 
+    if (!base_ok) {
+        test_fail("spawn_storm image read", "the baseline loader.* sample failed");
+        return;
+    }
     if (!spawn_storm_loader_stats(&images, &msgs, &msgs_max) ||
         (n = images - images0) <= 0) {
         test_fail("spawn_storm image read", "no loader.* counts in /sys/kstats");
@@ -13618,6 +13719,8 @@ void test_spawn_storm(unsigned residents)
     char *envp[] = {NULL};
     unsigned spawned = 0, bad_exit = 0;
     long images0 = -1, msgs0 = -1, msgs_max;
+    bool loader0, tlb0_ok;
+    struct spawn_tlb tlb0 = {-1, -1, -1, -1, -1, -1};
     char detail[96];
     int p[2];
 
@@ -13633,7 +13736,8 @@ void test_spawn_storm(unsigned residents)
         (void) close(p[1]);
         return;
     }
-    (void) spawn_storm_loader_stats(&images0, &msgs0, &msgs_max);
+    loader0 = spawn_storm_loader_stats(&images0, &msgs0, &msgs_max);
+    tlb0_ok = spawn_storm_tlb_stats(&tlb0);
     spawn_storm_report_memory(0);
     for (; spawned < residents; spawned++) {
         posix_spawn_file_actions_t fa;
@@ -13671,7 +13775,8 @@ void test_spawn_storm(unsigned residents)
             test_spawn_large_arguments();
             spawn_storm_report_memory(spawned);
         }
-        spawn_storm_check_loader(images0, msgs0);
+        spawn_storm_check_loader(loader0, images0, msgs0);
+        spawn_storm_check_tlb(tlb0_ok, &tlb0);
         sleep(2); /* let one more pshut/irqoff report land before the marker */
         printf("spawn_storm: storm done residents=%u\n", spawned);
     }
