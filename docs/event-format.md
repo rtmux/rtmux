@@ -116,6 +116,7 @@ the sources against it, since the table alone cannot show what it used to hold.
 | `ecall` | fault | kernel | sepc, tid, a0, a1, a2 | `arch/riscv/trap-handler.c`: an out-of-range system call (rate-limited), and the system-call trace |
 | `XFER fault` | fault | kernel | cpu, sepc, stval, scause, flags, pid, tid | `arch/riscv/trap-handler.c`, a fault inside a message copy, rate-limited |
 | `FATAL` | fault | kernel | a0, active, cpu, flags, new, pid, runcpu, sp, state, thp, tid, tp, type | kernel states that halt the system |
+| `rt-heap` | fault | kernel | ctx, call, cpu, size, site | `kernel/object/rt-heap.c`, a kernel heap allocation on a trap, IPC, scheduler or timer path under `CONFIG_RT_HEAP_PROFILE` (printed on the next `/sys/kstats` read; the allocation number is a word) |
 | `irqoff` | scheduler | kernel | cpu, count, max_ns, max_class, p99_ns | `kernel/core/globals.c`, the interrupt-off span report |
 | `hartwatch` | watchdog | kernel | t, pid, tid | `kernel/debug/hartwatch.c`, a hart that stopped taking timer interrupts; hart and silence are words |
 | `liveness` | watchdog | kernel | chid, obj | `kernel/debug/stall-detector.c`; pid, tid, state and duration are words |

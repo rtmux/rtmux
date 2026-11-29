@@ -25,6 +25,7 @@
  */
 
 #include <core/globals.h>
+#include <rt-heap.h>
 #include <stdatomic.h>
 #include "sbi.h" /* sbi_ecall_console_putc — kprintf-bypass diagnostic */
 #include <cpu-inline.h>
@@ -262,8 +263,12 @@ void __attribute__((noreturn)) kernel_exit(void)
         /* A timer that fell due while the boot hart was in a kernel call is
          * expired here (clock_catch_up), not a tick later.
          */
-        if (clock_catch_up_due(cpu))
+        if (clock_catch_up_due(cpu)) {
+            uint8_t heap_ctx = rt_heap_ctx_enter(cpu, RT_HEAP_CTX_TIMER);
+
             clock_catch_up();
+            rt_heap_ctx_leave(cpu, heap_ctx);
+        }
         thp = get_active_thread(cpu);
         if (!thp) {
             /* A hart about to idle settles its stale servers first. Interrupts
@@ -364,7 +369,11 @@ void __attribute__((noreturn)) kernel_exit(void)
             atomic_compare_exchange_strong_explicit(
                 &timer_drain_busy, &expected, 1, memory_order_acq_rel,
                 memory_order_acquire)) {
+            uint8_t heap_ctx =
+                rt_heap_ctx_enter(get_cpunum(), RT_HEAP_CTX_TIMER);
+
             timer_pending();
+            rt_heap_ctx_leave(get_cpunum(), heap_ctx);
             atomic_store_explicit(&timer_drain_busy, 0, memory_order_release);
             if (get_active_thread(get_cpunum()) != thp)
                 continue;
@@ -388,7 +397,11 @@ void __attribute__((noreturn)) kernel_exit(void)
         interrupt_enable();
         if (pend > thp->priority) {
             thread_t *old_act = thp;
+            uint8_t heap_ctx =
+                rt_heap_ctx_enter(get_cpunum(), RT_HEAP_CTX_SCHED);
+
             resched();
+            rt_heap_ctx_leave(get_cpunum(), heap_ctx);
             if (get_active_thread(get_cpunum()) != old_act)
                 continue;
         }
@@ -495,7 +508,10 @@ void __attribute__((noreturn)) kernel_exit(void)
             }
             if (aflags & (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)) {
                 thread_t *old_act = thp;
+                uint8_t heap_ctx = rt_heap_ctx_enter(cpu, RT_HEAP_CTX_SCHED);
+
                 resched();
+                rt_heap_ctx_leave(cpu, heap_ctx);
                 /* Only loop if actives[] actually changed — otherwise the timer
                  * tick just re-arms the same flag endlessly
                  */

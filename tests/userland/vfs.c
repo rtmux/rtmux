@@ -1133,7 +1133,7 @@ static void test_sys_kstats(void)
     long base, during = -1, after = -1, live_base, live_during = -1;
     long tmo_base, tmo_during = -1, timer_base, timer_during = -1;
     long harts = sysconf(_SC_NPROCESSORS_ONLN);
-    int fd, bad = 0, lines = 0;
+    int fd, bad = 0, lines = 0, rt_heap;
 
     fd = open("/sys/kstats", O_RDONLY);
     if (fd < 0) {
@@ -1189,7 +1189,12 @@ static void test_sys_kstats(void)
     snprintf(key, sizeof key, "timer.%ld.intr", harts);
     if (harts < 1 || kstats_get(snap, key) != -1)
         bad++;
+    /* kheap.rt_allocs exists only in a kernel built with the realtime heap
+     * profile; the boot itself allocates, so kheap.allocs is never 0.
+     */
+    rt_heap = kstats_get(snap, "kheap.rt_allocs") >= 0;
     check(bad == 0 && kstats_get(snap, "pa.free_bytes") > 0 &&
+              kstats_get(snap, "kheap.allocs") > 0 &&
               kstats_get(snap, "roottask.heap_used") > 0 &&
               kstats_get(snap, "roottask.heap_size") > 0 &&
               kstats_get(snap, "roottask.heap_largest") >= 0 &&
@@ -1208,7 +1213,8 @@ static void test_sys_kstats(void)
               kstats_get(snap, "cpiofs.ocb_mappings") >= 0 &&
               kstats_get(snap, "cpiofs.ocb_peak") > 0 &&
               kstats_get(snap, "mmapfd.zombies") >= 0 &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 16 + (size_t) harts),
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 17 +
+                              (size_t) rt_heap + (size_t) harts),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");
 

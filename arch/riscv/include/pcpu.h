@@ -182,7 +182,14 @@ struct pcpu {
      */
     uint64_t pc_ipi_defer;
     uint8_t pc_sched_depth;
-    uint8_t pc_pad[31]; /* keep sizeof(struct pcpu) power-of-two */
+
+    /* The realtime path class (enum rt_heap_ctx, kernel/include/rt-heap.h) of
+     * the trap handler this hart is running, or 0 when no trap handler has
+     * marked one: the kernel heap profile charges an allocation to it.
+     * Owner hart only; unused without CONFIG_RT_HEAP_PROFILE.
+     */
+    uint8_t pc_heap_ctx;
+    uint8_t pc_pad[30]; /* keep sizeof(struct pcpu) power-of-two */
 };
 
 #ifndef __cplusplus

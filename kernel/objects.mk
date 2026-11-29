@@ -41,6 +41,10 @@ ifdef CONFIG_DEBUG_DISPATCH_OWNER
 KER_SRC += debug/dispatch-owner
 endif
 
+ifdef CONFIG_RT_HEAP_PROFILE
+KER_SRC += object/rt-heap
+endif
+
 # RCU lookup lifetime support lives in sync/rcu.
 # Note: calls is arch-specific (RISC-V __kcall_dispatch).
 # It's built as part of ARCH_SRC in arch/riscv/Makefile.

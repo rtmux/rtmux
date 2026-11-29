@@ -20,6 +20,7 @@
  */
 
 #include <core/globals.h>
+#include <rt-heap.h>
 #include <cpu-inline.h>
 #include <sbi.h>
 #include <arch/fault.h>
@@ -543,9 +544,12 @@ void strap_handler_c(CPU_REGISTERS *regs)
          * kernel lock held.
          */
         if (_cause_early == RISCV_INT_SSW) {
+            uint8_t heap_ctx = rt_heap_ctx_enter(_mon_cpu, RT_HEAP_CTX_TRAP);
+
             atomic_add(&inkernel, 1);
             ipi_handler();
             atomic_sub(&inkernel, 1);
+            rt_heap_ctx_leave(_mon_cpu, heap_ctx);
 
             /* On a U-mode return, honor a reschedule that ipi_handler flagged
              * (an IPI_RESCHED that readied a higher-priority thread onto this
@@ -557,6 +561,14 @@ void strap_handler_c(CPU_REGISTERS *regs)
             interrupt_return(regs, from_user);
             return;
         }
+
+        /* Charge kernel heap use until the dispatch below is done to the
+         * interrupt (rt-heap.h); restored before interrupt_return.
+         */
+        unsigned long cause = scause & ~(1UL << 63);
+        uint8_t heap_ctx = rt_heap_ctx_enter(
+            _mon_cpu,
+            cause == RISCV_INT_STIMER ? RT_HEAP_CTX_TIMER : RT_HEAP_CTX_TRAP);
 
         /* Pre-drain pending IPIs before processing an STIMER/SEXT trap. We
          * arrive with SIE off (RISC-V trap entry clears it), so no SSW
@@ -601,8 +613,6 @@ void strap_handler_c(CPU_REGISTERS *regs)
 
         register unsigned long sp_at_entry __asm__("sp");
         unsigned long saved_sp = sp_at_entry;
-
-        unsigned long cause = scause & ~(1UL << 63);
 
         if (cause == RISCV_INT_STIMER) {
             /* Count every supervisor timer interrupt this hart takes, on both
@@ -829,6 +839,7 @@ void strap_handler_c(CPU_REGISTERS *regs)
 #endif
         pcpu_array[_mon_cpu].pc_kspin_depth--;
         atomic_sub(&inkernel, 1);
+        rt_heap_ctx_leave(_mon_cpu, heap_ctx);
 
         /* On return to U-mode (SPP=0), route through kernel_exit when dispatch
          * needs to run, so sret does not return straight to the interrupted
@@ -1230,12 +1241,18 @@ void strap_handler_c(CPU_REGISTERS *regs)
                 signo = SIGSEGV;
                 code = SEGV_ACCERR;
                 break;
-            case RISCV_EXC_ILLEGAL_INSN:
-                if (fpu_first_use(act, regs))
+            case RISCV_EXC_ILLEGAL_INSN: {
+                uint8_t heap_ctx =
+                    rt_heap_ctx_enter(_mon_cpu, RT_HEAP_CTX_TRAP);
+                int fp = fpu_first_use(act, regs);
+
+                rt_heap_ctx_leave(_mon_cpu, heap_ctx);
+                if (fp)
                     return;
                 signo = SIGILL;
                 code = ILL_ILLOPC;
                 break;
+            }
             case RISCV_EXC_LOAD_MISALIGNED:
             case RISCV_EXC_STORE_MISALIGNED:
                 signo = SIGBUS;

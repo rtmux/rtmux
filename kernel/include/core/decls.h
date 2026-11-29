@@ -684,6 +684,12 @@ void rdecl pril_rem(pril_head_t *, void *);
 void rdecl pril_update_register(pril_head_t *, struct pril_update *);
 void rdecl pril_update_unregister(pril_head_t *, struct pril_update *);
 
+/* Whether kernel call number call is one of the message-passing calls. */
+static inline bool ksys_call_is_msg(int call)
+{
+    return call >= __KSYS_MSG_CURRENT && call <= __KSYS_MSG_VERIFY_EVENT;
+}
+
 /* arch-provided */
 uint64_t clock_cycles(void);
 uint64_t cpu_clock_ticks(void);

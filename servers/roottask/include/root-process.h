@@ -263,6 +263,7 @@ int process_query_info(pid_t pid, root_proc_info_t *info);
  * kernel/include/private/kstats.h.
  */
 struct kstat_soul_rec;
+struct kstat_heap;
 int soul_stats(struct kstat_soul_rec *out,
                unsigned n,
                unsigned *count_out,
@@ -272,6 +273,7 @@ int soul_stats(struct kstat_soul_rec *out,
                unsigned timer_n,
                unsigned *timer_count,
                uint64_t *prio_reply_overflow,
-               unsigned *prio_reply_depth);
+               unsigned *prio_reply_depth,
+               struct kstat_heap *heap);
 
 #endif /* _ROOTTASK_ROOT_PROCESS_H */

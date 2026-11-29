@@ -8,6 +8,7 @@
 #include <core/globals.h>
 #include <private/root-proc-info.h>
 #include <private/kstats.h>
+#include <rt-heap.h>
 #include <sys/mman.h>
 #include <sys/wait.h> /* WEXITED / WUNTRACED / WCONTINUED ... */
 #include "mm-xboundary.h"
@@ -292,6 +293,24 @@ void kext_soul_stats(void *data)
     kap->prio_reply_overflow =
         atomic_load_explicit(&prio_reply_depth_overflow, memory_order_relaxed);
     kap->prio_reply_depth = CONFIG_PRIO_REPLY_DEPTH;
+
+    /* The realtime subset before the total it is part of, with acquire against
+     * rt_heap_note's release: every request counted in the subset read here is
+     * then in the total too, so rt_allocs never exceeds allocs.
+     */
+#ifdef CONFIG_RT_HEAP_PROFILE
+    kap->heap.rt_allocs =
+        atomic_load_explicit(&kheap_rt_allocs, memory_order_acquire);
+#endif
+    kap->heap.allocs =
+        atomic_load_explicit(&kheap_postboot_allocs, memory_order_relaxed);
+#ifdef CONFIG_RT_HEAP_PROFILE
+    kap->heap.rt_profile = 1;
+    rt_heap_report();
+#else
+    kap->heap.rt_allocs = 0;
+    kap->heap.rt_profile = 0;
+#endif
     if (ret == EOK && kap->timer_intr && kap->timer_n) {
         uint64_t intr[CONFIG_PROCESSORS_MAX];
         unsigned n =

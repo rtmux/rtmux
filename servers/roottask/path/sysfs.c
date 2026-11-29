@@ -111,12 +111,14 @@ static size_t synth_kstats(char *buf, size_t cap)
     unsigned timer_count = 0;
     uint64_t prio_reply_overflow = 0;
     unsigned prio_reply_depth = 0;
+    struct kstat_heap heap = {0};
     size_t len = 0;
     int n, rc; /* n: snprintf result; rc: soul_stats status */
 
     rc = soul_stats(recs, KSTAT_SOUL_COUNT, &count, &live_threads,
                     &live_timeouts, timer_intr, CONFIG_PROCESSORS_MAX,
-                    &timer_count, &prio_reply_overflow, &prio_reply_depth);
+                    &timer_count, &prio_reply_overflow, &prio_reply_depth,
+                    &heap);
     if (rc != EOK) {
         /* Say so rather than return a file that looks healthy but has no pool
          * gauges.
@@ -139,6 +141,21 @@ static size_t synth_kstats(char *buf, size_t cap)
                      "prio.reply_depth=%u\nprio.reply_depth_overflow=%llu\n",
                      live_threads, live_timeouts, prio_reply_depth,
                      (unsigned long long) prio_reply_overflow);
+        if (n > 0 && (size_t) n < cap - len)
+            len += (size_t) n;
+    }
+    if (rc == EOK && len < cap) {
+        /* kheap.rt_allocs only from a kernel that counts it, so a reader
+         * cannot take a missing profile for a clean run.
+         */
+        if (heap.rt_profile)
+            n = snprintf(buf + len, cap - len,
+                         "kheap.allocs=%llu\nkheap.rt_allocs=%llu\n",
+                         (unsigned long long) heap.allocs,
+                         (unsigned long long) heap.rt_allocs);
+        else
+            n = snprintf(buf + len, cap - len, "kheap.allocs=%llu\n",
+                         (unsigned long long) heap.allocs);
         if (n > 0 && (size_t) n < cap - len)
             len += (size_t) n;
     }

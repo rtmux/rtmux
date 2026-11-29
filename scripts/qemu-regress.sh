@@ -1143,6 +1143,30 @@ setup_fdt_sparse_harts_or_skip()
     export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-dtb $FDT_CPU_DTB"
 }
 
+# check_rt_heap LOG: rt-check samples kheap.rt_allocs (docs/kstats.md) before
+# and after its probes; a kernel heap allocation from a trap, IPC, scheduler or
+# timer path while they ran moves it. A missing or empty sample (a kernel built
+# without CONFIG_RT_HEAP_PROFILE) fails too. The rt-abuse mode is to assert the
+# same delta around its abuse load; it has no assertion here yet.
+check_rt_heap()
+{
+    local log="$1" line before after
+
+    line="$(grep -a 'RTMux rt-check: kheap.rt_allocs before=' "$log" | tail -n 1)"
+    before="$(printf '%s\n' "$line" | sed -n 's/.*before=\([0-9][0-9]*\) after=.*/\1/p')"
+    after="$(printf '%s\n' "$line" | sed -n 's/.*after=\([0-9][0-9]*\).*/\1/p')"
+    if [ -z "$before" ] || [ -z "$after" ]; then
+        echo "  FAIL     ${MODE}: no kheap.rt_allocs sample (CONFIG_RT_HEAP_PROFILE off?)"
+        return 1
+    fi
+    if [ "$before" != "$after" ]; then
+        echo "  FAIL     ${MODE}: $((after - before)) kernel heap allocation(s) on a realtime path"
+        grep -a 'rt-heap: realtime-path allocation' "$log"
+        return 1
+    fi
+    echo "  PASS     ${MODE}: kheap.rt_allocs delta 0 (at ${after})"
+}
+
 # check_smp_bringup LOG: the bring-up verdicts for the smp-* modes. OpenSBI
 # picks the boot hart by lottery, so the checks name logical CPUs (the boot hart
 # is always CPU 0; the injected fault hits the last, CPU 3 of 4) rather than
@@ -3303,6 +3327,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             return 1
         fi
     fi
+
+    case "$MODE" in
+    rt-check|rt-check-instr)
+        check_rt_heap "$log" || return 1
+        ;;
+    esac
 
     if [ "$MODE" = "fault-recovery" ]; then
         require_log_patterns_in_order "$log" "fault recovery probes" \

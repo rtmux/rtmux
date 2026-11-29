@@ -946,6 +946,19 @@ if test "$mount_ok" = "1"; then
         echo "RTMux rt-check: BEGIN"
         rt_fail=0
 
+        # The kernel heap profile counts kernel heap allocations made from
+        # trap, IPC, scheduler and timer paths (kheap.rt_allocs, see
+        # docs/kstats.md); none may happen while the probes run. The key is
+        # absent from a kernel built without CONFIG_RT_HEAP_PROFILE, which
+        # fails the check rather than passing it unmeasured.
+        rt_heap0=
+        while read rt_line; do
+            case "$rt_line" in
+                kheap.allocs=*) rt_allocs0=${rt_line#kheap.allocs=} ;;
+                kheap.rt_allocs=*) rt_heap0=${rt_line#kheap.rt_allocs=} ;;
+            esac
+        done < /sys/kstats
+
         echo "RTMux rt-check: rt-latency"
         if /bin/rt-latency 100 1000000 60; then
             true
@@ -1002,6 +1015,20 @@ if test "$mount_ok" = "1"; then
         if /bin/mem-pressure; then
             true
         else
+            rt_fail=1
+        fi
+
+        rt_heap1=
+        while read rt_line; do
+            case "$rt_line" in
+                kheap.allocs=*) rt_allocs1=${rt_line#kheap.allocs=} ;;
+                kheap.rt_allocs=*) rt_heap1=${rt_line#kheap.rt_allocs=} ;;
+            esac
+        done < /sys/kstats
+        echo "RTMux rt-check: kheap.allocs before=$rt_allocs0 after=$rt_allocs1"
+        echo "RTMux rt-check: kheap.rt_allocs before=$rt_heap0 after=$rt_heap1"
+        if test -z "$rt_heap0" || test "$rt_heap0" != "$rt_heap1"; then
+            echo "RTMux rt-check: realtime-path kernel heap allocation"
             rt_fail=1
         fi
 

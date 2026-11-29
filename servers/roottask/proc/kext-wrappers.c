@@ -876,8 +876,8 @@ int ProcessSetRlimit(pid_t pid, int resource, uint64_t cur, uint64_t max)
 /* soul_stats — fetch one record per kernel object pool (see kstats.h), plus the
  * per-hart STIMER interrupt counts into timer_intr (clipped to timer_n entries;
  * *timer_count is the number of online harts), the count of priority walks
- * stopped at the REPLY depth bound (*prio_reply_overflow), and that bound
- * (*prio_reply_depth).
+ * stopped at the REPLY depth bound (*prio_reply_overflow), that bound
+ * (*prio_reply_depth), and the kernel heap allocation counts (*heap).
  * Returns EOK, ERANGE if n is too small (*count_out is still set), or EFAULT.
  */
 int soul_stats(struct kstat_soul_rec *out,
@@ -889,7 +889,8 @@ int soul_stats(struct kstat_soul_rec *out,
                unsigned timer_n,
                unsigned *timer_count,
                uint64_t *prio_reply_overflow,
-               unsigned *prio_reply_depth)
+               unsigned *prio_reply_depth,
+               struct kstat_heap *heap)
 {
     struct kcall_args_soul_stats data;
 
@@ -903,6 +904,7 @@ int soul_stats(struct kstat_soul_rec *out,
     data.timer_count = 0;
     data.prio_reply_overflow = 0;
     data.prio_reply_depth = 0;
+    memset(&data.heap, 0, sizeof data.heap);
     data.ret = -1;
     (void) syscall_priv(__KSYS_PRIV_SOUL_STATS, &data);
     if (live_threads)
@@ -915,6 +917,8 @@ int soul_stats(struct kstat_soul_rec *out,
         *prio_reply_overflow = data.prio_reply_overflow;
     if (prio_reply_depth)
         *prio_reply_depth = data.prio_reply_depth;
+    if (heap)
+        *heap = data.heap;
     return data.ret;
 }
 

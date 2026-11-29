@@ -8,6 +8,7 @@
 #include <limits.h>
 #ifndef KERNEL_ALLOC_HOST_TEST
 #include <core/globals.h>
+#include <rt-heap.h>
 #endif
 
 #define ALIGN(x) \
@@ -320,6 +321,30 @@ addmem:
 static void *pregrow_start;
 static size_t pregrow_size;
 
+/* Kernel heap allocation requests since the boot hart entered its idle loop;
+ * /sys/kstats kheap.allocs. See kernel/include/rt-heap.h.
+ */
+_Atomic uint64_t kheap_postboot_allocs;
+
+/* Count one allocation request of size bytes made at site (the caller of the
+ * public entry point) once boot is over: the bytes the caller asked for, before
+ * malloc, calloc or realloc add their size header, and with
+ * CONFIG_RT_HEAP_PROFILE charge it to the path that made it. Called before the
+ * allocator takes alloc_slock; neither step takes a lock or allocates.
+ */
+static inline void heap_note(size_t size, const void *site)
+{
+    if (!__atomic_load_n(&pcpu_array[boot_cpunum].pc_alive, __ATOMIC_RELAXED))
+        return;
+    atomic_fetch_add_explicit(&kheap_postboot_allocs, 1, memory_order_relaxed);
+#ifdef CONFIG_RT_HEAP_PROFILE
+    rt_heap_note(size, site);
+#else
+    (void) size;
+    (void) site;
+#endif
+}
+
 /* Obtain more memory from VM for the kernel heap.
  *
  * Rounds the request up to a page, satisfying it from the pre-grown reserve set
@@ -364,6 +389,8 @@ static size_t _heap_alloc(size_t size, void **addr)
  */
 void *_srealloc(void *data, size_t old_size, size_t new_size)
 {
+    if (new_size > old_size)
+        heap_note(new_size, __builtin_return_address(0));
     return _sreallocfunc(data, old_size, new_size, _heap_alloc, HEAP_KER);
 }
 
@@ -391,7 +418,20 @@ void _sfree(void *data, size_t size)
  */
 void *_smalloc(size_t size)
 {
+    heap_note(size, __builtin_return_address(0));
     return _sreallocfunc(0, 0, size, _heap_alloc, HEAP_KER);
+}
+
+/* _scalloc for the caller at site (counted by heap_note). */
+static void *scalloc_at(size_t size, const void *site)
+{
+    void *p;
+
+    heap_note(size, site);
+    if ((p = _sreallocfunc(0, 0, size, _heap_alloc, HEAP_KER))) {
+        memset(p, 0, size);
+    }
+    return p;
 }
 
 /* Allocate zeroed memory from the kernel heap. Parameters:
@@ -400,12 +440,16 @@ void *_smalloc(size_t size)
  */
 void *_scalloc(size_t size)
 {
-    void *p;
+    return scalloc_at(size, __builtin_return_address(0));
+}
 
-    if ((p = _sreallocfunc(0, 0, size, _heap_alloc, HEAP_KER))) {
-        memset(p, 0, size);
-    }
-    return p;
+/* _scalloc_pgalign for the caller at site. */
+static void *scalloc_pgalign_at(size_t size, const void *site)
+{
+    void *raw = scalloc_at(size + __PAGESIZE, site);
+    if (!raw)
+        return NULL;
+    return (void *) (((uintptr_t) raw + __PAGESIZE - 1) & ~(__PAGESIZE - 1));
 }
 
 /* Allocate zeroed memory aligned to a page boundary. Over-allocates by one page
@@ -413,10 +457,7 @@ void *_scalloc(size_t size)
  */
 void *_scalloc_pgalign(size_t size)
 {
-    void *raw = _scalloc(size + __PAGESIZE);
-    if (!raw)
-        return NULL;
-    return (void *) (((uintptr_t) raw + __PAGESIZE - 1) & ~(__PAGESIZE - 1));
+    return scalloc_pgalign_at(size, __builtin_return_address(0));
 }
 
 /* Free pages handed back by _sfree_page, linked through their first word and
@@ -439,7 +480,7 @@ void *_scalloc_page(void)
         page_free_list = *(void **) p;
     kspinlock_unlock(&alloc_slock);
     if (!p)
-        return _scalloc_pgalign(__PAGESIZE);
+        return scalloc_pgalign_at(__PAGESIZE, __builtin_return_address(0));
     memset(p, 0, __PAGESIZE);
     return p;
 }
@@ -483,6 +524,8 @@ void free(void *data)
 void *malloc(size_t size)
 {
     size_t *p;
+
+    heap_note(size, __builtin_return_address(0));
     size += _MALLOC_ALIGN;
     if ((p = _sreallocfunc(0, 0, size, _heap_alloc, HEAP_KER))) {
         *p = size;
@@ -501,7 +544,9 @@ void *calloc(size_t size, size_t num)
 {
     size_t *p;
 
-    size = size * num + _MALLOC_ALIGN;
+    size = size * num;
+    heap_note(size, __builtin_return_address(0));
+    size += _MALLOC_ALIGN;
     if ((p = _sreallocfunc(0, 0, size, _heap_alloc, HEAP_KER))) {
         memset(p, 0x00, size);
         *p = size;
@@ -528,6 +573,8 @@ void *realloc(void *data, size_t size)
         old_size = *p;
     }
     if (size) {
+        if (size + _MALLOC_ALIGN > old_size)
+            heap_note(size, __builtin_return_address(0));
         size += _MALLOC_ALIGN;
     }
     if ((p = _sreallocfunc(p, old_size, size, _heap_alloc, HEAP_KER))) {

@@ -36,6 +36,8 @@ Each kernel object pool `<name>` produces three live-count gauges.
 | `prio.reply_depth` | hops | constant: `CONFIG_PRIO_REPLY_DEPTH`, the most REPLY or SEND hops one priority-propagation walk takes |
 | `prio.reply_depth_overflow` | walks | monotonic: priority-propagation walks that reached an IPC hop (REPLY or SEND) past `CONFIG_PRIO_REPLY_DEPTH` and stopped before applying it (`prio_reply_depth_overflow`, `prio_chain_walk` in `kernel/sync/wait.c`), leaving the rest of the chain unboosted at the priority it had; see docs/pi-pc-design.md "REPLY propagation". A rising value means server chains deeper than the bound are being cut off there |
 | `timer.<hart>.intr` | interrupts | monotonic: supervisor timer interrupts (`RISCV_INT_STIMER`) hart `<hart>` has taken since boot (`stimer_intr_count`, one relaxed counter per hart, bumped in `arch/riscv/trap-handler.c`). One key per online hart, `<hart>` = 0 .. harts-1. Read per hart without a cross-hart snapshot, so compare deltas on one key, not keys against each other. `nanosleep_1ns_storm` bounds the sleeper hart's delta with it |
+| `kheap.allocs` | requests | monotonic: kernel heap allocation requests (`_smalloc`, `_scalloc`, `_scalloc_pgalign`, a `_scalloc_page` the page cache cannot serve, `malloc`, `calloc`, and a growing `_srealloc` or `realloc`; `kernel/object/alloc.c`) made since the boot hart entered its idle loop. Boot-time allocations are not counted. Soul pools grow through `_scalloc`, so a pool growth counts once; an allocation served from a pool's free list does not touch the heap and is not counted |
+| `kheap.rt_allocs` | requests | monotonic: the part of `kheap.allocs` made on a realtime path (see "Realtime heap profile" below). Present only in a kernel built with `CONFIG_RT_HEAP_PROFILE` (on by default), so a reader can tell an unmeasured kernel from a clean one. `rt-check` requires it not to move while its probes run |
 | `pa.free_bytes` | bytes | live count: free physical memory from `pa_free_size()` |
 | `pa.largest_free_run` | bytes | the longest run of contiguous free physical memory, reserved or not, a multiple of the page size: the largest contiguous allocation that can succeed. It is read apart from `pa.free_bytes` (which leaves reserved memory out), so the two are not one snapshot; a value far below `pa.free_bytes` means physical memory is fragmented. Roottask's loader contexts are contiguous (20 KiB for an ordinary spawn, up to 512 KiB for one with large arguments or a long descriptor map), so a spawn that needs a new one larger than this fails with `EAGAIN` and a `spawn: no loader context` line in the log. Computed only for a `/sys/kstats` read, under the physical allocator's lock (interrupts off), by a walk of its free runs of eight pages or more that visits at most 256 of them: exact unless free memory is split into more such runs than that, and then a lower bound |
 | `vm.rollback_pages` | pages | Number of pages roottask successfully unmapped while rolling back a partially completed map. |
@@ -59,6 +61,68 @@ Pools: `notification`, `sync`, `timer`, `thread`, `connect`, `channel`,
 
 A leak test samples `used` after two warm-up reads (so lazily grown pools have
 settled) and requires it to return to its baseline.
+
+## Realtime heap profile
+
+With `CONFIG_RT_HEAP_PROFILE` every counted allocation is charged to the path
+that asked for it (`kernel/object/rt-heap.c`, `kernel/include/rt-heap.h`). A
+trap handler marks its hart (`pcpu.pc_heap_ctx`) for as long as it runs;
+otherwise the kernel call or in-kernel phase in progress (`pcpu.pc_syscall`)
+names the path. `kernel_exit` marks its timer drain and reschedules itself, so
+they are charged as realtime work whichever call is returning, and a nested
+in-kernel `syscall_priv` gives the outer call its phase back on return. These are realtime paths:
+
+| Class | Paths |
+| --- | --- |
+| `trap` | the external (PLIC) interrupt dispatch, IPIs (taken alone or drained ahead of another interrupt), the FP first-use trap, a user fault (`IN_KCALL_PHASE_FAULT`), and `InterruptWait`, `InterruptMask` and `InterruptUnmask` |
+| `ipc` | every message-passing call, `__KSYS_MSG_CURRENT` through `__KSYS_MSG_VERIFY_EVENT` (send, receive, reply, error, read, write, notifications, event delivery) |
+| `sched` | `SchedGet`, `SchedSet`, `SchedYield`, `SchedInfo`, the dispatch on the way out of the kernel (`IN_KCALL_PHASE_DISPATCH`), and the `resched` calls in `kernel_exit` |
+| `timer` | the supervisor timer interrupt, the deferred timer drain (`timer_pending`, from the idle loop or `kernel_exit`), `clock_catch_up` in `kernel_exit`, and `ClockTime`, `ClockPeriod`, `ClockId`, `TimerSettime`, `TimerInfo` and `TimerTimeout` |
+
+Each such allocation adds one to `kheap.rt_allocs`. The first eight are kept
+with their class, kernel call number (or negative in-kernel phase), hart, size
+and call site (the caller of the allocator entry point, for `addr2line -e
+build/arch/riscv/rtmux-kernel`; `object_grow` for a soul pool growth, where
+the call number names the path), and the next `/sys/kstats` read logs each
+once:
+
+    rt-heap: realtime-path allocation 1: ctx=ipc call=11 cpu=0 size=32 site=ffffffc08021bf40
+
+The hook runs before the allocator takes `alloc_slock`, takes no lock and does
+not allocate. With the option off the trap marks compile to nothing,
+`kheap.rt_allocs` is absent and only the `kheap.allocs` add remains.
+
+### Allowed exceptions
+
+These paths may allocate from the kernel heap and are deliberately not
+realtime paths in this profile:
+
+| Path | Why it is allowed |
+| --- | --- |
+| object creation and teardown calls: `ChannelCreate`/`Destroy`, `ConnectAttach`/`Detach` and the connection queries, `ThreadCreate` and the other thread calls, `InterruptAttach*`/`Detach`, `TimerCreate`/`Destroy`, `SyncCreate`/`Destroy` | setup and teardown, done before a realtime loop starts or after it ends; their soul and vector growth is what `soul.*.total` reports |
+| the sync calls (`SyncMutexLock`, `SyncCondvarWait`, ...) | outside the trap/IPC/scheduler/timer scope of this profile. A contended PI mutex or a condvar wait with no spare turnstile allocates one (`sync_ts_alloc`, `kernel/sync/wait.c`), as does a robust lock's first holder record; measured with the sync calls classified too, one such allocation (a `SyncCondvarWait` turnstile) happened during boot and none while `rt-check` ran |
+| the privileged roottask calls (`__KSYS_PRIV`) | the memory, process and loader manager's own work (address spaces, page tables, loader contexts); none of it is a realtime client path |
+| kernel threads and the idle loop outside a kernel call | not on a client's path |
+
+These sites on realtime paths allocate only when a soul pool's free list is
+empty, and are counted when they do. The pools never shrink, so after boot
+they have grown past steady-state demand; the `object_alloc_common` and
+`object_reserve` retry loops in `scripts/preempt-inventory.txt` are the same
+growth, classified there as `peer_dependent` with heap exhaustion as their exit:
+
+| Site | Class | Fires when |
+| --- | --- | --- |
+| `fpu_first_use` (`arch/riscv/trap-handler.c`), `fpu_souls` | trap | a thread's first FP instruction with no free FP save area |
+| `ksys_timer_timeout` (`kernel/time/timer.c`), `timer_alloc` | timer | a thread's first timed wait with no free timer soul |
+| `notification_add` (`kernel/ipc/notification.c`), `notification_souls` | ipc | a notification that cannot be merged, with no free or reserved soul |
+| `sched_thread` policy change to `SCHED_SPORADIC` (`kernel/sched/dispatch.c`), `ssinfo_souls` | sched | the first switch of a thread to sporadic scheduling with no free soul |
+| `new_period` (`kernel/time/timer-core.c`) | timer | `ClockPeriod` changes the resolution while timers are queued (a new wheel) |
+
+Baseline, measured before the gate was added (`make check-rt`, 4 harts):
+`kheap.rt_allocs` was 0 at the start of `rt-check` and 0 at its end, so no
+site above fired during boot or the probes, in each of three runs. Over the
+same window `kheap.allocs` went from 67 to 182: the probes' 115 allocations
+were all on the allowed paths.
 
 ## `/sys/log` — roottask log ring
 

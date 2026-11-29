@@ -219,6 +219,25 @@
         ]
       }
     },
+    "kernel/rt-heap": {
+      "category": "fault",
+      "fields": [
+        "ctx",
+        "call",
+        "cpu",
+        "size",
+        "site"
+      ],
+      "variants": {
+        "rt-heap: realtime-path allocation :": [
+          "call",
+          "cpu",
+          "ctx",
+          "site",
+          "size"
+        ]
+      }
+    },
     "kernel/user fault": {
       "category": "fault",
       "fields": [

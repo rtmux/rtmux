@@ -63,6 +63,13 @@ struct kstat_soul_rec {
     uint32_t highwater; /* peak in use */
 };
 
+/* Kernel heap allocation counts (kernel/include/rt-heap.h). */
+struct kstat_heap {
+    uint64_t allocs;     /* allocation requests since boot */
+    uint64_t rt_allocs;  /* those made on a realtime path */
+    unsigned rt_profile; /* 1 if rt_allocs is counted (CONFIG_RT_HEAP_PROFILE) */
+};
+
 struct kcall_args_soul_stats {
     struct kstat_soul_rec *out; /* caller buffer */
     unsigned n;                 /* capacity in records */
@@ -76,6 +83,7 @@ struct kcall_args_soul_stats {
                                    * CONFIG_PRIO_REPLY_DEPTH
                                    */
     unsigned prio_reply_depth;    /* out: CONFIG_PRIO_REPLY_DEPTH */
+    struct kstat_heap heap;       /* out: kernel heap allocation counts */
     int ret;
 };
 
