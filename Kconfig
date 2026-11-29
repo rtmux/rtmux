@@ -54,6 +54,24 @@ config LKL_SERVERS
       advertise.  scripts/check-lkl-profile.py additionally rejects a stale
       hand-edited pairing that bypasses this dependency.
 
+config USR_IN_INITRAMFS
+    bool "Ship the /usr romfs image in initramfs"
+    default n
+    help
+      Build the /usr tree with scripts/mkusr.sh and add it to initramfs as
+      /usr.romfs, for boards with no NVMe to hold it.  init then mounts
+      /usr from it instead of the NVMe partition, unless the kernel
+      command line carries mainfs=.
+
+config USR_ROMFS_SIZE
+    int "Size of the /usr romfs image (MiB)"
+    default 1
+    range 1 16
+    depends on USR_IN_INITRAMFS
+    help
+      The image always takes this much, however small the /usr tree is,
+      and the initramfs loaded into RAM grows by all of it.
+
 config ULOCK_DEBUG
     bool "Userspace lock-rank checker for threaded servers"
     default n
