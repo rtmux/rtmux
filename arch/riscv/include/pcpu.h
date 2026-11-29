@@ -197,7 +197,14 @@ struct pcpu {
      * Owner hart only; unused without CONFIG_RT_HEAP_PROFILE.
      */
     uint8_t pc_heap_ctx;
-    uint8_t pc_pad[22]; /* keep sizeof(struct pcpu) power-of-two */
+
+    /* Nonzero while this hart dispatches an interrupt (strap_handler_c). The
+     * handlers read RCU-sched data (the process and thread vectors, threads)
+     * with in_kcall possibly 0, so rcu_sched_synchronize waits for this too.
+     * Owner hart writes, any hart reads.
+     */
+    uint8_t pc_rcu_irq;
+    uint8_t pc_pad[21]; /* keep sizeof(struct pcpu) power-of-two */
 };
 
 #ifndef __cplusplus

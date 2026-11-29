@@ -179,7 +179,12 @@ static unsigned rcu_sched_busy_peers(struct rcu_sched_busy *detail)
 
         if (cpu == self)
             continue;
+
+        /* A hart in an interrupt dispatch reads like a kernel call does, also
+         * with in_kcall at 0 (pc_rcu_irq).
+         */
         depth = __atomic_load_n(&in_kcall[cpu], __ATOMIC_ACQUIRE);
+        depth += __atomic_load_n(&pcpu_array[cpu].pc_rcu_irq, __ATOMIC_ACQUIRE);
         if (depth == 0)
             continue;
         if (__atomic_load_n(&pcpu_array[cpu].pc_rcu_waiting,
@@ -216,9 +221,12 @@ void rcu_sched_wait(rcu_epoch_t goal)
                 break;
             if (!cpu_online(cpu))
                 break;
+            /* Out of the kernel, and not dispatching an interrupt either. */
             depth = __atomic_load_n(&in_kcall[cpu], __ATOMIC_RELAXED);
             if (depth == 0 &&
-                __atomic_load_n(&in_kcall[cpu], __ATOMIC_ACQUIRE) == 0)
+                __atomic_load_n(&in_kcall[cpu], __ATOMIC_ACQUIRE) == 0 &&
+                __atomic_load_n(&pcpu_array[cpu].pc_rcu_irq,
+                                __ATOMIC_ACQUIRE) == 0)
                 break;
             if (RCU_EPOCH_GEQ(__atomic_load_n(&pcpu_array[cpu].pc_rcu_qs,
                                               __ATOMIC_RELAXED),

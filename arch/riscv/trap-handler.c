@@ -593,6 +593,13 @@ void strap_handler_c(CPU_REGISTERS *regs)
          */
         atomic_add(&inkernel, 1);
 
+        /* The dispatch reads RCU-sched data, and it can run with in_kcall at
+         * 0 (an interrupt taken in user mode or in the idle loop): mark it a
+         * reader for rcu_sched_synchronize before the first read.
+         */
+        __atomic_store_n(&pcpu_array[_mon_cpu].pc_rcu_irq, 1, __ATOMIC_RELAXED);
+        cpu_smp_mb();
+
         /* Hold the kspinlock nesting depth for the whole dispatch. The trap
          * arrived with SIE off, but handlers wake threads through ready(),
          * whose plain kspinlock pair re-enables SIE on its outermost unlock. A
@@ -838,6 +845,7 @@ void strap_handler_c(CPU_REGISTERS *regs)
         irqoff_close();
 #endif
         pcpu_array[_mon_cpu].pc_kspin_depth--;
+        __atomic_store_n(&pcpu_array[_mon_cpu].pc_rcu_irq, 0, __ATOMIC_RELEASE);
         atomic_sub(&inkernel, 1);
         rt_heap_ctx_leave(_mon_cpu, heap_ctx);
 
