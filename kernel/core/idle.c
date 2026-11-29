@@ -231,22 +231,34 @@ thread_t *idle_pick_thread(unsigned cpu)
         kspinlock_unlock_irqrestore(&dpp->lock, sie);
     }
 
-    /* Phase 3: orphan-scan fallback. */
+    /* Phase 3: orphan-scan fallback. The scan reads the thread vector without
+     * its lock, as an RCU-sched reader: a grow replaces the slot array and
+     * frees the old one after a grace period (vector_retire). The idle loop
+     * runs with in_kcall at 0, which rcu_sched_synchronize takes for a
+     * quiescent hart, so raise it for the scan; the dispatch lock held here
+     * does not hold the array.
+     */
     sie = kspinlock_lock_irqsave(&LOCAL_DPP->lock);
+    in_kcall_inc();
+    in_kcall_phase(IN_KCALL_PHASE_DISPATCH);
+    thp = NULL;
     for (int t = 0; t < kernel_threads_prp->threads.nentries; t++) {
-        thp = vector_lookup(&kernel_threads_prp->threads, (unsigned) t);
-        if (thp && thp->state == STATE_READY &&
-            (thp->runmask & (1u << cpu)) == 0 &&
-            !thread_current_elsewhere(thp, cpu)) {
-            thp->dpp = pcpu_array[cpu].pc_dispatch;
-            thp->state = STATE_RUNNING;
-            thp->runcpu = cpu;
-            kspinlock_unlock_irqrestore(&LOCAL_DPP->lock, sie);
-            return thp;
+        thread_t *cand =
+            vector_lookup(&kernel_threads_prp->threads, (unsigned) t);
+
+        if (cand && cand->state == STATE_READY &&
+            (cand->runmask & (1u << cpu)) == 0 &&
+            !thread_current_elsewhere(cand, cpu)) {
+            cand->dpp = pcpu_array[cpu].pc_dispatch;
+            cand->state = STATE_RUNNING;
+            cand->runcpu = cpu;
+            thp = cand;
+            break;
         }
     }
+    in_kcall_dec();
     kspinlock_unlock_irqrestore(&LOCAL_DPP->lock, sie);
-    return NULL;
+    return thp;
 }
 
 /* Boot CPU idle-thread entry point.
