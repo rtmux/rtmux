@@ -1311,6 +1311,8 @@ int main(int argc, char *argv[])
         return pthread_cancel_child(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--killspawn-child"))
         return killspawn_child(argv[2]);
+    if (argc == 4 && !strcmp(argv[1], "--shared-text-child"))
+        return shared_text_child(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "--stdio-exit-child"))
         return stdio_exit_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--rlimit-cpu-child"))
@@ -1666,6 +1668,12 @@ int main(int argc, char *argv[])
         printf("[anon_map_failure]\n");
         if (anon_map_failure() == TC_EXIT_SKIP)
             test_skip("anon_map_failure", "fault injection unavailable");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--cow-privatize-failure")) {
+        printf("[cow_privatize_failure]\n");
+        if (cow_privatize_failure() == TC_EXIT_SKIP)
+            test_skip("cow_privatize_failure", "fault injection unavailable");
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--pte-partial-map")) {

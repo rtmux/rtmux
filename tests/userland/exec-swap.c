@@ -686,6 +686,7 @@ void test_exec(void)
     exec_chain_case();
     exec_concurrent_case();
     exec_setpgid_case();
+    test_shared_text_disk();
 }
 
 #define SPAWN_TIME_RUNS 20

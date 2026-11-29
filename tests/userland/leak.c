@@ -322,6 +322,7 @@ out:
 void test_leak(void)
 {
     test_killspawn();
+    test_shared_text();
 }
 
 /* per-operation gauge regressions */

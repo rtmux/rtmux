@@ -19,7 +19,6 @@
 #include <elf/notes.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
-#include <libgen.h>
 #include <stdatomic.h>
 #include <cpu-paging.h> /* RTMUX_ROOTTASK_UADDR_BASE / _END */
 #include <elf-range.h>
@@ -88,11 +87,63 @@ static ssize_t image_read(struct loader_startup *lsp,
     return proc_readv(fd, &iov, 1, off, lsp ? &lsp->read_msgs : NULL);
 }
 
+/* Map a read-only PT_LOAD from the image file instead of copying it in.
+ *
+ * The mapping is private and shares the file's pages, through the mapped-file
+ * object that holds them (vm-fd.c), with every process running the image; an
+ * mprotect that makes it writable gives the process a copy of its own. Only a
+ * segment that the file covers whole (no bss to clear) at a file offset
+ * congruent with its address, and lying inside the file, qualifies; the copy
+ * would fail a segment the file is too short for. The last page shows the bytes
+ * that follow the segment, as the dynamic linker's mappings of libc.so do.
+ * Parameters:
+ *   fd    : the image file
+ *   size  : its size
+ *   phdr  : the PT_LOAD
+ *   vaddr : where the segment goes (p_vaddr, relocated)
+ *   prot  : its final protection
+ *   flags : MAP_FIXED, or 0 to let vaddr's page be a hint
+ * Return value: the address the segment's first page was mapped at, or
+ *               MAP_FAILED if it does not qualify or the file cannot be
+ *               mapped (the caller then copies it).
+ */
+static void *image_map_text(int fd,
+                            off_t size,
+                            const Elf64_Phdr *phdr,
+                            uintptr_t vaddr,
+                            int prot,
+                            int flags)
+{
+    uintptr_t page = ROUNDDOWN(vaddr, __PAGESIZE);
+    uintptr_t end;
+
+    if ((phdr->p_flags & PF_W) || phdr->p_filesz == 0 ||
+        phdr->p_filesz != phdr->p_memsz ||
+        ((vaddr ^ phdr->p_offset) & (__PAGESIZE - 1)) || size <= 0 ||
+        elf_file_range_overflows(phdr->p_offset, phdr->p_filesz,
+                                 (size_t) size) ||
+        elf_addr_range_overflows(vaddr, phdr->p_memsz, &end) ||
+        elf_roundup_overflows(end, __PAGESIZE, &end))
+        return MAP_FAILED;
+    return mmap((void *) page, end - page, prot, MAP_PRIVATE | MAP_ELF | flags,
+                fd, (off_t) ROUNDDOWN(phdr->p_offset, __PAGESIZE));
+}
+
 /* The file bytes [off, off + len) of one PT_LOAD and where they go. */
 struct image_piece {
     void *dst;
     size_t len;
     off64_t off;
+};
+
+/* A mapped PT_LOAD of the interpreter, for the pass after its data is read. */
+struct interp_seg {
+    void *vaddr;
+    size_t map_size;
+    uintptr_t seg_start;
+    int prot;
+    int copied; /* anonymous, read in: mprotect it to prot */
+    int phdr;
 };
 
 /* The most file bytes between two PT_LOADs that one read still spans: they go
@@ -270,7 +321,7 @@ static void debug_info(const void *vaddr,
  *   path      : pathname of the executable
  *   lsp       : loader-startup state (aux vector, stack, entry point);
  *               NULL for a probe-only load
- *   statlocal : stat of the executable (unused here)
+ *   statlocal : stat of the executable (its size bounds the text mapped)
  *   parms     : spawn inheritance parameters (unused here)
  * Return value: EOK on success; a positive errno on failure; -1 if the
  *               file is not a recognizable ELF so the caller can try a
@@ -296,15 +347,13 @@ int elf_load(int fd,
     char *interp;
     struct seg *seg;
     struct image_piece *piece;
+    void *work;
+    size_t work_size;
     int npiece;
     int text_seg, data_seg;
     ssize_t nhead;
     uintptr_t load_end;
     char buffer[1024] __attribute__((aligned(8)));
-    struct {
-        Elf32_Nhdr nhdr;
-        char strings[1];
-    } *note = (void *) buffer;
     struct {
         struct _proc_spawn_debug i;
         char filler[_POSIX_PATH_MAX];
@@ -341,23 +390,30 @@ int elf_load(int fd,
     }
 
     /* e_phnum is a 16-bit field, so "> SIZE_MAX / sizeof" can never fire and
-     * the three alloca()s below would put up to ~65535 * (sizeof phdr + sizeof
-     * seg + sizeof piece) — several MiB — on the loader thread's tiny (~18 KiB)
-     * stack, a stack overflow driven by a crafted exec image. Cap to a generous
-     * bound (real binaries have <= 7 program headers; matches lib/ldso
-     * map_object()); the alloca is ~64 * (56 + 40 + 24) bytes at the cap,
-     * within the stack.
+     * the two alloca()s below would put up to ~65535 * (sizeof phdr + sizeof
+     * seg + sizeof piece) — several MiB — on the loader thread's small stack
+     * (LOADER_STACK_SIZE, under 20 KiB), a stack overflow driven by a crafted
+     * exec image. Cap to a generous bound (real binaries have <= 7 program
+     * headers; matches lib/ldso map_object()); the alloca is 64 * (56 + 40 +
+     * 24) bytes at the cap. The interpreter's segment records reuse the space
+     * of the program headers and pieces (work), dead by then: work is sized for
+     * whichever is larger, so the worst image (64 headers and a PT_INTERP) adds
+     * nothing to it.
      */
     if (ehdr.e_phnum == 0 || ehdr.e_phnum > 64 ||
         ehdr.e_phoff > (uint64_t) INT64_MAX) {
         return ENOEXEC;
     }
 
-    if (!(phdrs = alloca(sizeof *phdrs * ehdr.e_phnum)) ||
-        !(seg = alloca(sizeof *seg * ehdr.e_phnum)) ||
-        !(piece = alloca(sizeof *piece * ehdr.e_phnum))) {
+    work_size = max((sizeof *phdrs + sizeof *piece) * ehdr.e_phnum,
+                    (sizeof(struct interp_seg) + sizeof *piece) *
+                        (sizeof buffer / sizeof *phdrs));
+    if (!(work = alloca(work_size)) ||
+        !(seg = alloca(sizeof *seg * ehdr.e_phnum))) {
         return ENOEXEC;
     }
+    phdrs = work;
+    piece = (struct image_piece *) (void *) (phdrs + ehdr.e_phnum);
     npiece = 0;
     memset(seg, 0x00, sizeof *seg * ehdr.e_phnum);
     memset(&debug_msg, 0x00, sizeof debug_msg);
@@ -462,10 +518,21 @@ int elf_load(int fd,
             seg[i].filesz = phdr->p_filesz;
             seg[i].prot = prot;
 
-            if (lsp) {
-                /* RTMux has no demand paging, so we can't use file-backed mmap
-                 * (which creates lazy PTEs). Instead, allocate anonymous pages
-                 * and read the file data into them directly.
+            if (lsp && statlocal &&
+                (addr = image_map_text(fd, statlocal->st_size, phdr,
+                                       phdr->p_vaddr, prot, MAP_FIXED)) !=
+                    MAP_FAILED) {
+                /* Text shared from the file: nothing to read in. */
+                addr += phdr->p_vaddr & (__PAGESIZE - 1);
+                seg[i].reloc = (intptr_t) ((uintptr_t) addr - phdr->p_vaddr);
+                if (base_addr == ~(uintptr_t) 0) {
+                    base_addr = seg[i].addr;
+                    base_reloc = seg[i].reloc;
+                }
+            } else if (lsp) {
+                /* A writable segment, or text the file cannot be mapped for,
+                 * gets anonymous pages of its own, and the file data is read
+                 * into them after the loop.
                  */
                 addr =
                     mmap((void *) (uintptr_t) phdr->p_vaddr, phdr->p_memsz,
@@ -508,7 +575,13 @@ int elf_load(int fd,
             }
             break;
 
-        case PT_NOTE:
+        case PT_NOTE: {
+            struct {
+                Elf32_Nhdr nhdr;
+                char strings[1];
+            } *note;
+            size_t size;
+
             if (0 == phdr->p_filesz)
                 break;
             if (phdr->p_filesz >= sizeof *note) {
@@ -525,17 +598,6 @@ int elf_load(int fd,
                     note = (void *) buffer;
                     size = min(phdr->p_filesz, sizeof buffer);
                     nhead = 0;
-
-                    /* The read must land inside buffer: a note position carried
-                     * over from an earlier PT_NOTE's walk would put it past the
-                     * end. Refusing the image makes such a regression a failed
-                     * spawn (the two-PT_NOTE loader case of
-                     * tests/userland/main.c), not a silent overrun.
-                     */
-                    if ((char *) note < buffer ||
-                        size >
-                            (size_t) (buffer + sizeof buffer - (char *) note))
-                        return ENOEXEC;
                     if ((size_t) image_read(lsp, fd, note, (ssize_t) size,
                                             (off64_t) phdr->p_offset) != size)
                         return ENOEXEC;
@@ -545,19 +607,17 @@ int elf_load(int fd,
                     Elf32_Word *p;
 
                     /* Validate the note fits in the remaining buffer before
-                     * touching its name/descriptor. A malformed note (from
-                     * a crafted exec image) could otherwise drive the
-                     * n_namesz/n_descsz-based offsets below past the
-                     * buffer.
+                     * touching its name/descriptor. A malformed note (from a
+                     * crafted exec image) could otherwise drive the
+                     * n_namesz/n_descsz-based offsets below past the buffer.
                      */
                     if (size < sizeof note->nhdr)
                         break;
 
-                    /* Round up in size_t: n_namesz/n_descsz are 32-bit, so
-                     * "(x + 3) & ~3" would wrap a near-UINT32_MAX field to
-                     * a tiny value and make a huge note pass the len <=
-                     * size check below. size_t (LP64) can't wrap for a
-                     * 32-bit input.
+                    /* Round up in size_t: n_namesz/n_descsz are 32-bit, so "(x
+                     * + 3) & ~3" would wrap a near-UINT32_MAX field to a tiny
+                     * value and make a huge note pass the len <= size check
+                     * below. size_t (LP64) can't wrap for a 32-bit input.
                      */
                     len = sizeof note->nhdr +
                           (((size_t) note->nhdr.n_namesz + 3) & ~(size_t) 3) +
@@ -565,10 +625,9 @@ int elf_load(int fd,
                     if (len > size)
                         break;
 
-                    /* memcmp, not strcmp: n_namesz == sizeof
-                     * RTMUX_NOTE_NAME bounds the length but does not prove
-                     * a NUL terminator in the file data, so strcmp could
-                     * read past the name.
+                    /* memcmp, not strcmp: n_namesz == sizeof RTMUX_NOTE_NAME
+                     * bounds the length but does not prove a NUL terminator in
+                     * the file data, so strcmp could read past the name.
                      */
                     if (note->nhdr.n_namesz == sizeof RTMUX_NOTE_NAME &&
                         !memcmp(note->strings, RTMUX_NOTE_NAME,
@@ -622,6 +681,7 @@ int elf_load(int fd,
                 return ENOEXEC;
             }
             break;
+        }
 
         case PT_PHDR:
             if (auxv) {
@@ -683,15 +743,12 @@ int elf_load(int fd,
     }
 
     if (lsp && interp) {
-        /* The interpreter's mapped PT_LOADs; its program headers fit buffer. */
-        struct {
-            void *vaddr;
-            size_t map_size;
-            uintptr_t seg_start;
-            int prot;
-            int phdr;
-        } imap[sizeof buffer / sizeof(Elf64_Phdr)];
-        struct image_piece ipiece[sizeof buffer / sizeof(Elf64_Phdr)];
+        /* The interpreter's mapped PT_LOADs and their file data; its program
+         * headers fit buffer.
+         */
+        struct interp_seg *imap;
+        struct image_piece *ipiece;
+        const char *iname;
         int nimap;
         struct stat interpstat;
         int fd2;
@@ -730,6 +787,10 @@ int elf_load(int fd,
             root_trace("elf_load: cannot open interpreter: %d\n", errno);
             return errno == EBUSY ? ETXTBSY : ELIBACC;
         }
+        interpstat.st_dev = 0;
+        interpstat.st_ino = 0;
+        interpstat.st_size = 0;
+        (void) fstat(fd2, &interpstat);
 
         nhead = image_read_head(lsp, fd2, buffer, sizeof buffer, &ehdr);
         if (nhead < 0 || memcmp(ehdr.e_ident, ELFMAG, SELFMAG) ||
@@ -757,6 +818,12 @@ int elf_load(int fd,
             close(fd2);
             return ELIBBAD;
         }
+
+        /* The executable's program headers and pieces are dead: work holds the
+         * interpreter's records (sized for the most headers buffer holds).
+         */
+        imap = work;
+        ipiece = (struct image_piece *) (void *) (imap + ehdr.e_phnum);
         nimap = 0;
         npiece = 0;
 
@@ -776,6 +843,7 @@ int elf_load(int fd,
             uintptr_t page_delta;
             uintptr_t map_size_u;
             size_t map_size;
+            int copied;
 
             if (phdr->p_type != PT_LOAD)
                 continue;
@@ -843,14 +911,19 @@ int elf_load(int fd,
                 return ELIBBAD;
             }
 
-            /* No demand paging: allocate anonymous pages and read the
-             * interpreter data in directly, same as the main exe.
+            /* Text is shared from the file; a writable segment, or text the
+             * file cannot be mapped for, gets anonymous pages with the data
+             * read in, as for the main exe.
              */
-            flags = MAP_ANON | MAP_PRIVATE | MAP_ELF;
-            if (base_addr != ~(uintptr_t) 0)
-                flags |= MAP_FIXED;
-            vaddr = mmap((void *) map_start, map_size, prot | PROT_WRITE, flags,
-                         NOFD, 0);
+            flags = base_addr != ~(uintptr_t) 0 ? MAP_FIXED : 0;
+            copied = 0;
+            vaddr = image_map_text(fd2, interpstat.st_size, phdr, seg_start,
+                                   prot, flags);
+            if (vaddr == MAP_FAILED) {
+                copied = 1;
+                vaddr = mmap((void *) map_start, map_size, prot | PROT_WRITE,
+                             flags | MAP_ANON | MAP_PRIVATE | MAP_ELF, NOFD, 0);
+            }
             if (vaddr == MAP_FAILED) {
                 int orig_errno = errno;
                 close(fd2);
@@ -870,7 +943,7 @@ int elf_load(int fd,
                 close(fd2);
                 return ELIBBAD;
             }
-            if (phdr->p_filesz > 0) {
+            if (copied && phdr->p_filesz > 0) {
                 if (phdr->p_filesz > (uint64_t) SSIZE_MAX ||
                     phdr->p_offset > (uint64_t) INT64_MAX) {
                     close(fd2);
@@ -885,6 +958,7 @@ int elf_load(int fd,
             imap[nimap].map_size = map_size;
             imap[nimap].seg_start = seg_start;
             imap[nimap].prot = prot;
+            imap[nimap].copied = copied;
             imap[nimap].phdr = i;
             nimap++;
         }
@@ -896,20 +970,18 @@ int elf_load(int fd,
             close(fd2);
             return ENOEXEC;
         }
+        iname = strrchr(interp, '/');
+        iname = iname ? iname + 1 : interp;
         for (i = 0; i < nimap; i++) {
-            /* basename(3) may mutate its argument; give it a scratch copy. */
-            char interp_copy[PATH_MAX];
-
-            if ((imap[i].prot & PROT_WRITE) == 0 &&
+            if (imap[i].copied && (imap[i].prot & PROT_WRITE) == 0 &&
                 mprotect(imap[i].vaddr, imap[i].map_size, imap[i].prot) == -1) {
                 int err = errno;
 
                 close(fd2);
                 return err;
             }
-            snprintf(interp_copy, sizeof interp_copy, "%s", interp);
             debug_info((void *) imap[i].seg_start, phdrs + imap[i].phdr, fd2,
-                       basename(interp_copy));
+                       iname);
         }
 
         /* Sanity check: the interpreter must be self-contained (no PLT
@@ -940,9 +1012,6 @@ int elf_load(int fd,
         auxv++;
 
         /* Stuff the aux vector with the DEVICE/INODE of the interpreter */
-        interpstat.st_dev = 0;
-        interpstat.st_ino = 0;
-        (void) fstat(fd2, &interpstat);
         auxv->a_type = AT_INTP_DEVICE;
         auxv->a_un.a_val = interpstat.st_dev;
         auxv++;

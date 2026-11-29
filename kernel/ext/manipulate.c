@@ -160,8 +160,7 @@ void ksys_manipulate(void *data)
         defer = load_flush_deferrable(manip->data.op, flush_pending, r);
         if (defer) {
             adp->load_owed = 1;
-            if (!(manip->data.op & PTE_OP_MAP) &&
-                (manip->data.prot & PROT_EXEC))
+            if (manip->data.prot & PROT_EXEC)
                 adp->load_icache_owed = 1;
         }
     }

@@ -5,9 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <devctl/common.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/elf.h>
+#include <sys/mount.h>
 #include "externs.h"
 #include <sys/ioserv.h>
 #include <time.h>
@@ -243,6 +245,35 @@ static int io_mmap(struct _msg_info *info,
 }
 
 
+/* Find the object that holds a file already, for a private mapping of it.
+ *
+ * Matches an object made for a private mapping of the same file on a read-only
+ * file system: the same server channel, device and inode, and, should the file
+ * have changed after all, the same size and modification time. Called with
+ * fdmem_mutex held. Parameters:
+ *   info : the server behind the new mapping's connection
+ *   sbuf : the file's status, from that connection
+ * Return value: the object, or NULL if none holds the file.
+ */
+static path_object_t *vm_fd_find(const struct _msg_info *info,
+                                 const struct stat *sbuf)
+{
+    for (unsigned i = 0; i < vm_fd_vector.nentries; i++) {
+        path_object_t *obp = vector_lookup(&vm_fd_vector, i);
+
+        if (obp && obp->fdmem.share.ino == sbuf->st_ino &&
+            obp->fdmem.share.dev == sbuf->st_dev &&
+            obp->fdmem.share.chid == info->chid &&
+            obp->fdmem.share.pid == info->pid &&
+            obp->fdmem.share.nd == info->nd &&
+            obp->fdmem.share.mtime == sbuf->st_mtime &&
+            obp->fdmem.share.size == sbuf->st_size)
+            return obp;
+    }
+    return NULL;
+}
+
+
 /* Resolve (or create) the fd-backed memory object for an mmap request.
  *
  * Looks up the backing I/O service via connect_server_info, opens a connection,
@@ -256,13 +287,17 @@ static int io_mmap(struct _msg_info *info,
  *   prp     : requesting process (kernel-side handle)
  *   mmapp   : the client's mmap request
  *   object  : OUT — receives the locked memory object on success
+ *   sbuf    : OUT — the file's stat, when *statted says it was taken
+ *   statted : OUT — 1 if sbuf holds the stat of the object's file, else 0
  * Return value: 0 on success, or an errno on failure.
  */
 static int mem_map_fd(ioserv_context_t *ctp,
                       pid_t prp_pid,
                       process_t *prp,
                       mem_map_t *mmapp,
-                      path_object_t **object)
+                      path_object_t **object,
+                      struct stat *sbuf,
+                      int *statted)
 {
     int fd, error;
     int mmap_fd;
@@ -270,6 +305,9 @@ static int mem_map_fd(ioserv_context_t *ctp,
     unsigned prot;
     unsigned orig_prot;
     struct _msg_info info;
+    int mount_flags = 0;
+    int identified;
+    int duplicate = 0;
     int status;
 
     /* Get information on passed fd */
@@ -347,12 +385,39 @@ static int mem_map_fd(ioserv_context_t *ctp,
         __connect_detach((uint64_t) fd);
     }
 
+    /* A server that gave this mapping a connection of its own (the boot cpio
+     * and romfs do, for every mapping) leaves it to us to tell that the file is
+     * one an object already holds. Identify the file for a private mapping,
+     * which never writes back through the connection, of a file on a read-only
+     * file system, whose content cannot change under the object, so that every
+     * process mapping an image shares the object's pages (vm_fd_find). The stat
+     * taken here is the object's file either way (mmap_fd's, or the same file's
+     * for a duplicate): vm_open_fd uses it rather than ask again.
+     */
+    *statted = fd == mmap_fd && (mmapp->i.flags & MAP_TYPE) == MAP_PRIVATE &&
+               fstat(mmap_fd, sbuf) == 0;
+    identified = *statted && S_ISREG(sbuf->st_mode) && sbuf->st_ino != 0 &&
+                 _devctl(mmap_fd, DEVCTL_GET_MOUNT_FLAGS, &mount_flags,
+                         sizeof mount_flags, 0) == EOK &&
+                 ((unsigned) mount_flags & _MOUNT_READONLY);
+
     pthread_mutex_lock(&fdmem_mutex);
     obp = vector_lookup(&vm_fd_vector, (unsigned) mmap_fd);
-    if (!obp) {
+    if (!obp && identified && (obp = vm_fd_find(&info, sbuf)) != NULL) {
+        duplicate = 1;
+    } else if (!obp) {
         /* first time accessing this file. Creator pays cost of creation */
         obp = object_create(OBJECT_MEM_FD, (void *) (uintptr_t) mmap_fd,
                             ctp->info.pid);
+        if (obp && identified) {
+            obp->fdmem.share.nd = info.nd;
+            obp->fdmem.share.pid = info.pid;
+            obp->fdmem.share.chid = info.chid;
+            obp->fdmem.share.dev = sbuf->st_dev;
+            obp->fdmem.share.ino = sbuf->st_ino;
+            obp->fdmem.share.mtime = sbuf->st_mtime;
+            obp->fdmem.share.size = sbuf->st_size;
+        }
         if (!obp) {
             /* not enough memory */
             if (fd != mmap_fd) {
@@ -409,6 +474,12 @@ static int mem_map_fd(ioserv_context_t *ctp,
     path_object_clone(obp);
     pthread_mutex_unlock(&fdmem_mutex);
 
+    /* The connection the server bound for this mapping is not needed: close it
+     * (the open lock we hold keeps the cleaner off the object meanwhile).
+     */
+    if (duplicate)
+        (void) close(mmap_fd);
+
     /* Have to re-obtain as write lock before locking the object to avoid
      * deadlocks
      */
@@ -448,6 +519,7 @@ int vm_open_fd(ioserv_context_t *ctp,
 {
     int fd;
     struct stat sbuf;
+    int statted = 0;
     int again = 1;
     int ret;
     path_object_t *obp;
@@ -459,7 +531,7 @@ int vm_open_fd(ioserv_context_t *ctp,
 
 again:
     proc_unlock_adp(prp_pid);
-    ret = mem_map_fd(ctp, prp_pid, prp, mmapp, obpp);
+    ret = mem_map_fd(ctp, prp_pid, prp, mmapp, obpp, &sbuf, &statted);
     if (ret != EOK) {
         /* If mem_map_fd failed, we still haven't re-locked the as, so do it
          * now.
@@ -474,7 +546,7 @@ again:
 
     fd = obp->fdmem.fd;
 
-    if (fstat(fd, &sbuf) || S_ISDIR(sbuf.st_mode)) {
+    if ((!statted && fstat(fd, &sbuf)) || S_ISDIR(sbuf.st_mode)) {
         memobj_unlock(obp);
         return ENOTSUP;
     }

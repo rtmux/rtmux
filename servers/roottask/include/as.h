@@ -50,6 +50,7 @@ struct mm_object_ref {
             */
 #define EXTRA_FLAG_CACHE_CLEANED 0x0400 /* Only used with direct mappings */
 #define EXTRA_FLAG_RLIMIT_DATA 0x1000   /* include in rlimit accounting */
+#define EXTRA_FLAG_COW_LAZY 0x2000      /* read-only private file: lazy copy */
 
 struct mm_map {
     struct mm_map *next;
@@ -138,8 +139,9 @@ struct mm_pte_manipulate {
 };
 
 /* Set in tlb_flush_pending on return from __KSYS_PRIV_MANIPULATE when the
- * change was to an address space being loaded and its flush, and for a PROT
- * that left the range executable its fence.i broadcast, are owed to the start.
+ * change was to an address space being loaded and its flush, and for a MAP or
+ * PROT that left the range executable its fence.i broadcast, are owed to the
+ * start.
  */
 #define TLB_FLUSH_LOAD_DEFERRED 0x80000000u
 
@@ -216,6 +218,14 @@ extern int pte_map(address_t *,
                    path_object_t *,
                    paddr_t,
                    unsigned);
+extern int pte_map_deferred(unsigned *deferred,
+                            address_t *,
+                            uintptr_t,
+                            uintptr_t,
+                            int,
+                            path_object_t *,
+                            paddr_t,
+                            unsigned);
 extern int pte_prot(unsigned *deferred,
                     address_t *,
                     uintptr_t,

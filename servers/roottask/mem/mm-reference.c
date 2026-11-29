@@ -18,6 +18,7 @@ struct data {
     uintptr_t va;
     int unlock_obp;
     int icache_check;
+    int fresh; /* pq_init wrote pages in this reference */
     unsigned flags;
 };
 
@@ -246,6 +247,7 @@ static int pq_init(path_object_t *obp,
                          i << QUANTUM_BITS, pq_init_run, d);
         if (r != EOK)
             return r;
+        data->fresh = 1;
         pq = data->pq;
         for (j = 0; j < i; ++j, ++pq) {
             (void) pa_pq_modify_flags(pq, PAQ_FLAG_INITIALIZED,
@@ -289,6 +291,7 @@ static int pq_map(path_object_t *obp,
     unsigned mask;
     unsigned map_type;
     int need_dcache_flush_for_icache;
+    unsigned deferred;
 
     mm = data->mm;
     or = mm->obj_ref;
@@ -411,8 +414,8 @@ static int pq_map(path_object_t *obp,
                 mask = ~(unsigned) PROT_WRITE;
             }
             /* Map the initialized region */
-            r = pte_map(or->adp, start, curr - 1, (int) (mmap_flags & mask),
-                        or->obp, paddr, 0);
+            r = pte_map_deferred(&deferred, or->adp, start, curr - 1,
+                                 (int) (mmap_flags & mask), or->obp, paddr, 0);
             if (r != EOK)
                 break;
             paddr += i << QUANTUM_BITS;
@@ -455,8 +458,17 @@ static int pq_map(path_object_t *obp,
                      * mapped kernel-only until after the sync. Broadcasting
                      * here covers the spawn case (the program is not yet
                      * dispatched) which is what bites.
+                     *
+                     * While the process is being loaded the kernel owes that
+                     * broadcast for an executable map to its start instead
+                     * (mm_load_settle): nothing runs in it before then. Not for
+                     * pages this reference wrote, though: a shared object's
+                     * pages are another process's to map before that start, and
+                     * must not be left for it to run unsynced.
                      */
-                    (void) kernel_icache_sync_all(or->adp);
+                    if (!(deferred && !data->fresh &&
+                          cache_flags == MS_INVALIDATE_ICACHE))
+                        (void) kernel_icache_sync_all(or->adp);
                 }
             }
         }
@@ -566,6 +578,8 @@ static int privatize(struct data *data)
     size_t len;
     address_t *adp;
     unsigned orig_mmap_flags;
+    pid_t pid;
+    int lazy = 0;
 
     start = data->va;
     mm = data->mm;
@@ -606,11 +620,23 @@ static int privatize(struct data *data)
     /* RUSH2: Assuming that we always get the same offset for the same 'start'
      */
     off = anmem_offset(anon, start, len);
+    if (mm->extra_flags & EXTRA_FLAG_COW_LAZY) {
+        /* as_mmap reserved no copy for a read-only mapping: allocate it now.
+         * The range is this mapping's, so the anonymous object holds nothing
+         * there, and on failure all of it is freed again.
+         */
+        lazy = 1;
+        r = memobj_pmem_add(anon, off, len, (int) mm->mmap_flags);
+        if (r != EOK)
+            goto fail3;
+    }
     /* Copy from the shared to private storage */
     data->va = start;
     data->off_start = off;
     data->off_end = off + (off64_t) len - 1;
-    memobj_pmem_walk(MPW_SYSRAM, anon, off, data->off_end, pq_copy, data);
+    r = memobj_pmem_walk(MPW_SYSRAM, anon, off, data->off_end, pq_copy, data);
+    if (r != EOK)
+        goto fail3;
     /* Switch the map structures to the anonymous memory */
     r = map_create(&ms, &repl_ms,
                    (or->pid != 0) ? &(root_proc(or->pid))->map : NULL, start,
@@ -626,7 +652,7 @@ static int privatize(struct data *data)
     new->mmap_flags =
         (mm->mmap_flags & ~(unsigned) (MAP_PHYS | MAP_NOSYNCFILE)) |
         MAP_SYSRAM | MAP_ANON;
-    new->extra_flags = mm->extra_flags;
+    new->extra_flags = mm->extra_flags & ~(unsigned) EXTRA_FLAG_COW_LAZY;
     new->reloc = mm->reloc;
 
     /* MAPFIELDS: copy field data from 'mm' to 'new' The as owner's pid lives on
@@ -635,15 +661,25 @@ static int privatize(struct data *data)
      * per-root_process_t, so a pid=0 fallback would trip the !WLOCK CRASHCHECK
      * in proc_lock_owner_mark.
      */
-    r = ms_unmap(or->pid, adp, &repl_ms, UNMAP_PRIVATIZE | UNMAP_NORLIMIT);
+    pid = or->pid;
+
+    /* The reference to the anonymous object is the step that can fail (it may
+     * allocate): take it while the file mapping is still in place, so that a
+     * failed privatize leaves the process as it found it.
+     */
+    r = memref_add(new, anon, pid, adp, NOFD);
     if (r != EOK)
         goto fail4;
-    r = map_add(&ms);
-    if (r != EOK)
+    r = ms_unmap(pid, adp, &repl_ms, UNMAP_PRIVATIZE | UNMAP_NORLIMIT);
+    if (r != EOK) {
+        memref_del(new);
         goto fail4;
-    r = memref_add(new, anon, mm->obj_ref ? mm->obj_ref->pid : 0, adp, NOFD);
-    if (r != EOK)
-        goto fail5;
+    }
+
+    /* ms_unmap freed mm and its object reference, and nothing from here on can
+     * fail.
+     */
+    (void) map_add(&ms);
     map_coalese(&ms);
 
     data->mm = ms.first;
@@ -651,14 +687,13 @@ static int privatize(struct data *data)
     data->icache_check = 1;
     return EOK;
 
-fail5:
-    map_remove(&ms);
-
 fail4:
     map_destroy(&ms);
     map_coalese(&repl_ms);
 
 fail3:
+    if (lazy)
+        memobj_pmem_del_len(anon, off, len);
     if (ANMEM_MULTI_REFS(anon)) {
         memobj_unlock(anon);
     }
@@ -675,7 +710,7 @@ fail1:
  * mapping, then installs the page-table entries. Operates on one mm_map entry
  * at a time. Parameters:
  *   mmp   : in/out — the mapping to reference; updated if privatize()
- *           replaces it
+ *           replaces it (a failed privatize() leaves it in place)
  *   start : start virtual address of the range
  *   end   : end virtual address of the range
  *   flags : MR_* reference flags (MR_WRITE, MR_NOINIT, MR_TRUNC, …)
@@ -767,6 +802,7 @@ int memory_reference(struct mm_map **mmp,
     data.mm = mm;
     data.unlock_obp = 0;
     data.icache_check = 0;
+    data.fresh = 0;
     data.flags = flags;
 
     valid_end = mm->end - mm->last_page_bss;

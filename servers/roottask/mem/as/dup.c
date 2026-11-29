@@ -271,7 +271,8 @@ int as_dup(pid_t pprp_pid, process_t *pprp, pid_t prp_pid, process_t *prp)
                     /* For MAP_PRIVATE, non anonymous memory, pre-allocate all
                      * anonymous memory we might need for copy-on-write.
                      */
-                    if ((pmm->mmap_flags & MAP_TYPE) == MAP_PRIVATE) {
+                    if ((pmm->mmap_flags & MAP_TYPE) == MAP_PRIVATE &&
+                        !(pmm->extra_flags & EXTRA_FLAG_COW_LAZY)) {
                         off64_t anmem_off;
 
                         memobj_lock(child_tmp->anon);

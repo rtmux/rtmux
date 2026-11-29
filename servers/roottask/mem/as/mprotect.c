@@ -64,6 +64,45 @@ int as_mprotect(pid_t pid,
                 mm->mmap_flags =
                     (mm->mmap_flags & ~(unsigned) PROT_MASK) | (unsigned) prot;
 
+                /* A private mapping of a file shares the file's pages with
+                 * every other process mapping it: before one may store into
+                 * them, give it a copy of its own (privatize(), through a write
+                 * reference). Only setting the write bit would let this process
+                 * change the text every other one runs.
+                 */
+                if ((prot & PROT_WRITE) && !(old & PROT_WRITE) &&
+                    (mm->mmap_flags & MAP_TYPE) == MAP_PRIVATE &&
+                    obp->hdr.type != OBJECT_MEM_ANON) {
+                    memobj_lock(obp);
+                    r = memory_reference(&mm, mm->start, mm->end,
+                                         MR_WRITE | MR_TRUNC, &ms);
+                    memobj_unlock(obp);
+                    if (r != EOK) {
+                        /* privatize() maps the pages readable to copy them: put
+                         * the old protection back on the PTEs too. mm is the
+                         * file mapping (a failed privatize() leaves it in
+                         * place), or the anonymous copy privatize() put in its
+                         * place before a later step of memory_reference()
+                         * failed: either way it keeps the old protection, set
+                         * through its own object. Out of memory for the copy is
+                         * EAGAIN for mprotect (ENOMEM would say the range is
+                         * not mapped).
+                         */
+                        mm->mmap_flags =
+                            (mm->mmap_flags & ~(unsigned) PROT_MASK) | old;
+                        (void) pte_prot(NULL, as, mm->start, mm->end,
+                                        mm->mmap_flags,
+                                        mm->obj_ref ? mm->obj_ref->obp : obp);
+                        if (r == ENOMEM)
+                            r = EAGAIN;
+                        goto fail2;
+                    }
+                    if (mm->end >= end_vaddr)
+                        break;
+                    mm = mm->next;
+                    continue;
+                }
+
                 /* Permission-only change: use pte_prot() which issues
                  * PTE_OP_PROT — preserves the existing physical address in each
                  * PTE and only updates permission bits.

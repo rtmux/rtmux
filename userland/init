@@ -216,6 +216,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A loader context whose mapping fails part of the way must give its
     # physical memory back, every time.
     stage suite --anon-map-failure
+    # An mprotect whose copy of a shared file page fails must fail and leave
+    # the file mapping in place.
+    stage suite --cow-privatize-failure
     # A waiter that must lend its priority but is not yet queued still counts
     # when the owner hands the mutex on, and a contended lock that cannot get a
     # turnstile takes back the WAITING bit it published.

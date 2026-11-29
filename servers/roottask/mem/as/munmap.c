@@ -263,6 +263,7 @@ int ms_unmap(pid_t pid,
 
             if (obp->hdr.type != OBJECT_MEM_ANON) {
                 if (((mm->mmap_flags & MAP_TYPE) == MAP_PRIVATE) &&
+                    !(mm->extra_flags & EXTRA_FLAG_COW_LAZY) &&
                     !(data.unmap_flags & UNMAP_PRIVATIZE)) {
                     path_object_t *anmem_obp;
                     off64_t anmem_off;
@@ -270,7 +271,8 @@ int ms_unmap(pid_t pid,
                     int anmem_lock;
 
                     /* For MAP_PRIVATE, non-anonymous objects, we pre-allocated
-                     * all potential anon memory for copy-on-write in as_mmap().
+                     * all potential anon memory for copy-on-write in as_mmap(),
+                     * unless the mapping was read-only (EXTRA_FLAG_COW_LAZY).
                      * Free that now.
                      */
                     anmem_obp = tmp ? tmp->anon : NULL;

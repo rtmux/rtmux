@@ -4245,6 +4245,78 @@ rollback-threshold: any load with more remote shootdowns than half its windows, 
 The same counts on hardware (FU740) are not measured yet, nor the time a
 spawn saves there; both are open.
 
+### Image text per process
+
+Every process running `/bin/syscall_testing` runs three images: the
+executable (198 pages of text and read-only data), the dynamic linker
+`/lib/ld.so.1` (29) and `libc.so` (62), 292 read-only PT_LOAD pages listed
+counting the pages two segments share once per segment. `test_shared_text`
+(`tests/userland/shared-text.c`, run by the leak gate after killspawn) keeps
+8 children of the same binary alive together, has each report the physical
+page behind every one of its read-only PT_LOAD pages (`mem_offset`), and counts
+the pages the parent, running the same images, does not have: the text each
+child adds. It also reads one child's resident pages from `/proc/<pid>`
+(`DEVCTL_PROC_PAGEDATA`): all of them, and the private ones (anonymous
+mappings, which no other process maps), and the drop in `pa.free_bytes` per
+child.
+
+The loader used to copy the executable's and the dynamic linker's text into
+anonymous pages of each process. The dynamic linker mapped `libc.so` from the
+file, but every mapping of a boot cpio file got a cpio connection of its own,
+and with it a mapped-file object of its own (`servers/roottask/mem/vm-fd.c`),
+so no page of it was shared either; on top of that, `as_mmap` reserved an
+anonymous copy of every private file mapping for copy-on-write, a second 62
+pages per process for `libc.so`.
+
+Now the loader maps every read-only PT_LOAD the file covers whole from the
+file, privately (`image_map_text` in `servers/roottask/sys/loader-elf.c`). A
+private mapping of a file on a read-only file system finds the object that
+already holds the file, by server channel, device, inode, size and
+modification time, and closes the connection the server made for it
+(`vm_fd_find`); a read-only private mapping reserves no copy, which
+`privatize()` allocates if an `mprotect` makes the mapping writable. That
+`mprotect` used to set the write bit on the shared pages; it now gives the
+process its own copy first (`as_mprotect`), which the gate checks for the
+executable's text and for `libc.so`'s. While the process is loading, the
+kernel owes the fence.i of an executable map to the start (`mm_load_settle`),
+as it does for the text `mprotect` the copied segments needed, so a spawn
+still broadcasts 4 fence.i on average (`spawn-storm`, 4 vCPU). Mapping the
+text from the file leaves a spawn's TLB windows where they were: the storm
+still counts 32414 windows and 1620 remote shootdowns for 1620 loads, 20.00
+windows and one shootdown per load, as in the block above.
+
+A program run from the `/usr` romfs (the NVMe disk image) shares its text the
+same way: romfs answers roottask's `_IO_MMAP` by binding an OCB for the file to
+roottask's mapping connection (`fs_mmap` in `userland/romfs/main.c`, as
+`cpiofs_mmap` does), at most half of its 64 OCBs, so mappings never take the
+ones opens need. Without it every read-only segment of a romfs image paid a
+connect, an `_IO_MMAP` that failed ENOSYS and a disconnect, and was then copied.
+`test_shared_text_disk` (`tests/userland/shared-text.c`, in the exec suite)
+spawns two children of `/usr/bin/syscall_testing` in `syscall-testing-disk`
+and requires the second to add fewer than 10% of its text pages over the first:
+it measured 0 of 304, against 213 without `fs_mmap` (the executable's text; the
+dynamic linker and `libc.so` come from the boot cpio). Other modes have no copy on
+`/usr` and skip it.
+
+The leak gate requires that the 8 children add fewer than 10% of their
+8 x their text pages, and that one child hold at most 247 private pages beyond
+its executable's writable segments (`ST_PRIVATE_OVER_IMAGE_MAX`). A bound on
+the child's whole private count (668 when first measured, 898 with the text
+copied) moved with the test binary's own data and bss: adding the rt-abuse
+sources grew its bss by 275 pages and its private count to 943, while the
+count beyond the writable segments stayed at 247 on both builds (668 - 421 and
+943 - 696 pages).
+
+```perf-evidence
+claim: the read-only pages of a process's images are shared with every other process running them instead of copied into each
+metric: memory: text pages a child adds (its read-only PT_LOAD pages whose physical page the parent running the same images lacks, of 8 children x 292), private resident pages of one child (DEVCTL_PROC_PAGEDATA, anonymous mappings), pa.free_bytes drop per child
+command: scripts/qemu-regress.sh --mode leak-gate --laps 1 --keep-logs (shared_text: line)
+config: qemu-system-riscv64 8.2.2 virt, 1 vCPU, 256 MB, TCG, bundled OpenSBI, configs/defconfig; 8 children of /bin/syscall_testing --shared-text-child alive together
+baseline: 2336 of 2336 text pages added (100.0%), 292 per child; one child 960 resident pages, 898 private; pa.free_bytes 4211712 bytes (1028 pages) per child (two runs: 4213248 and 4211712)
+result: 0 of 2336 text pages added (0.0%); one child 960 resident pages, 668 private; pa.free_bytes 2762752 bytes (674 pages) per child (two runs, both the same)
+rollback-threshold: 10% of 8 x the text pages added, or more than 247 private pages in one child beyond its executable's writable PT_LOAD pages (leak-gate fails); measured 247 with 421 writable pages (668 private) and with 696 (943 private, text_pages=297, 0 of 2376 added)
+```
+
 ## Required Tests
 
 Add these under `tests/userland/`:

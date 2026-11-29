@@ -64,25 +64,30 @@ unsigned long pte_rollback_pages(void)
     return __atomic_load_n(&rolled_back_pages, __ATOMIC_RELAXED);
 }
 
-/* Map a virtual address range to physical memory.
+/* Map a virtual address range to physical memory, reporting a load's deferral.
  *
  * On failure, unmaps whatever portion was already mapped. Parameters:
- *   adp   : address space
- *   start : range start VA
- *   end   : range end VA (inclusive)
- *   flags : protection flags
- *   obp   : backing object (may be NULL)
- *   paddr : physical address to map
- *   extra : extra PTE-op bits
+ *   deferred : if not NULL, set to TLB_FLUSH_LOAD_DEFERRED when the address
+ *              space is being loaded and the kernel left the map's other
+ *              harts' TLB flush, and for an executable range its fence.i
+ *              broadcast, to the process start; else to 0
+ *   adp      : address space
+ *   start    : range start VA
+ *   end      : range end VA (inclusive)
+ *   flags    : protection flags
+ *   obp      : backing object (may be NULL)
+ *   paddr    : physical address to map
+ *   extra    : extra PTE-op bits
  * Return value: EOK on success, else an error code
  */
-int pte_map(address_t *adp,
-            uintptr_t start,
-            uintptr_t end,
-            int flags,
-            path_object_t *obp,
-            paddr_t paddr,
-            unsigned extra)
+int pte_map_deferred(unsigned *deferred,
+                     address_t *adp,
+                     uintptr_t start,
+                     uintptr_t end,
+                     int flags,
+                     path_object_t *obp,
+                     paddr_t paddr,
+                     unsigned extra)
 {
     struct pte_manip manip;
     int r;
@@ -106,6 +111,10 @@ int pte_map(address_t *adp,
         manip.data.shmem_flags = 0;
     }
     r = pte_manipulate(&manip);
+    if (deferred)
+        *deferred = r == EOK
+                        ? manip.data.tlb_flush_pending & TLB_FLUSH_LOAD_DEFERRED
+                        : 0;
     if ((r != EOK) && (manip.mapped > start)) {
         /* pte_manipulate failed => need to unmap whatever's been mapped so far.
          */
@@ -118,6 +127,21 @@ int pte_map(address_t *adp,
                                (mapped - start) / __PAGESIZE, __ATOMIC_RELAXED);
     }
     return r;
+}
+
+
+/* Map a virtual address range to physical memory: pte_map_deferred without the
+ * report. The kernel calls back into this one (kext_register_mm_helpers).
+ */
+int pte_map(address_t *adp,
+            uintptr_t start,
+            uintptr_t end,
+            int flags,
+            path_object_t *obp,
+            paddr_t paddr,
+            unsigned extra)
+{
+    return pte_map_deferred(NULL, adp, start, end, flags, obp, paddr, extra);
 }
 
 
