@@ -4021,6 +4021,46 @@ p99-ns: 8939300
 histogram-artifact: /tmp/rtmux-rcu-measure-fix/build/lkl-logs/rcu-lookup-measure-{1,2,3}.log
 ```
 
+### Spawn image read
+
+A spawn's image is read by roottask's loader (`elf_load`,
+`servers/roottask/sys/loader-elf.c`) with `_IO_READ` messages to the server
+behind the file: the executable, then its interpreter (`/lib/ld.so.1`). The
+`loader.images`, `loader.image_msgs` and `loader.image_msgs_max` keys of
+`/sys/kstats` (docs/kstats.md) count the loads and their messages, and
+`spawn-storm` prints them after its storm. Every executable in the boot cpio
+has two PT_LOADs and no PT_NOTE, and the interpreter four PT_LOADs. A PT_NOTE
+that lies within the first 1 KiB of the image (where a linker puts the notes,
+right after the program headers) is taken from the header read; one further
+out costs one more message.
+
+The boot cpio (`cpiofs`, in roottask) replies to a read with the whole range
+asked for, so the count does not depend on the image's size: the 210 KiB
+toolbox (`/bin/cat`, 202 KiB of text) and the 790 KiB `syscall_testing` cost
+the same. The baseline read the ELF header, the program headers and each
+PT_LOAD with one message apiece: 1 + 1 + 2 for the executable and 1 + 1 + 4
+for the interpreter, 10 per spawn. The loader now reads the first 1 KiB of
+each image, which holds the ELF header and the program headers, with one
+message, and all PT_LOADs whose file ranges follow one another (at most a page
+apart) with one more, a buffer list scattering them to their segments:
+2 + 2 = 4 per spawn. A server that caps its replies (romfs replies with at most
+its receive buffer) still takes one message per piece, now for the whole
+image rather than per segment.
+
+`spawn-storm` requires `loader.image_msgs_max` <= 4 (`SPAWN_IMAGE_MSGS_MAX`
+in `tests/userland/vfs.c`): no spawn since boot, the boot servers included,
+may take more.
+
+```perf-evidence
+claim: a spawn reads its executable and interpreter from the boot cpio with 4 messages instead of 10
+metric: operation count: _IO_READ messages per spawned image (loader.image_msgs delta / loader.images delta, and loader.image_msgs_max)
+command: CPUS=4 scripts/qemu-regress.sh --mode spawn-storm --keep-logs --timeout 600 (spawn_storm: loader line)
+config: qemu-system-riscv64 8.2.2 virt, 4 vCPU, 256 MB, TCG, bundled OpenSBI, configs/defconfig; 1620 image loads in the storm, /bin/syscall_testing (790 KiB, 781 KiB of text) by default and the /bin/cat residents under --procs
+baseline: 16200 messages for 1620 loads, 10.00 per spawn, loader.image_msgs_max 10 (one message per header and per PT_LOAD)
+result: 6480 messages for 1620 loads, 4.00 per spawn, loader.image_msgs_max 4
+rollback-threshold: any spawn from the boot cpio taking more than 4 messages (spawn-storm fails)
+```
+
 ## Required Tests
 
 Add these under `tests/userland/`:

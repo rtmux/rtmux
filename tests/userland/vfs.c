@@ -1213,7 +1213,10 @@ static void test_sys_kstats(void)
               kstats_get(snap, "cpiofs.ocb_mappings") >= 0 &&
               kstats_get(snap, "cpiofs.ocb_peak") > 0 &&
               kstats_get(snap, "mmapfd.zombies") >= 0 &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 17 +
+              kstats_get(snap, "loader.images") > 0 &&
+              kstats_get(snap, "loader.image_msgs") >= kstats_get(snap, "loader.images") &&
+              kstats_get(snap, "loader.image_msgs_max") > 0 &&
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 20 +
                               (size_t) rt_heap + (size_t) harts),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");
@@ -13423,6 +13426,57 @@ static void spawn_storm_report_memory(unsigned residents)
     (void) close(fd);
 }
 
+/* The most messages roottask's loader may send to read in one spawn's image,
+ * the executable and its interpreter from the boot cpio: one for the headers
+ * and one for all the PT_LOADs, of each (docs/rt-budgets.md, "Spawn image
+ * read").
+ */
+#define SPAWN_IMAGE_MSGS_MAX 4
+
+/* Roottask's image-read counters (loader.* in /sys/kstats): ELF loads, the
+ * messages they sent to read the image in, and the most one load sent. False
+ * if /sys/kstats has no such keys.
+ */
+static bool spawn_storm_loader_stats(long *images, long *msgs, long *msgs_max)
+{
+    char snap[4096];
+    int fd = open("/sys/kstats", O_RDONLY);
+    bool ok = false;
+
+    if (fd < 0)
+        return false;
+    if (kstats_read(fd, snap, sizeof snap) > 0) {
+        *images = kstats_get(snap, "loader.images");
+        *msgs = kstats_get(snap, "loader.image_msgs");
+        *msgs_max = kstats_get(snap, "loader.image_msgs_max");
+        ok = *images >= 0 && *msgs >= 0 && *msgs_max >= 0;
+    }
+    (void) close(fd);
+    return ok;
+}
+
+/* Print the image-read messages of the spawns since the images0/msgs0 sample
+ * and require that no spawn since boot took more than SPAWN_IMAGE_MSGS_MAX.
+ */
+static void spawn_storm_check_loader(long images0, long msgs0)
+{
+    long images, msgs, msgs_max, n;
+    char detail[96];
+
+    if (!spawn_storm_loader_stats(&images, &msgs, &msgs_max) ||
+        (n = images - images0) <= 0) {
+        test_fail("spawn_storm image read", "no loader.* counts in /sys/kstats");
+        return;
+    }
+    printf("spawn_storm: loader images=%ld image_msgs=%ld msgs_per_image=%ld.%02ld "
+           "image_msgs_max=%ld\n",
+           n, msgs - msgs0, (msgs - msgs0) / n, (msgs - msgs0) * 100 / n % 100,
+           msgs_max);
+    snprintf(detail, sizeof detail, "a spawn sent %ld messages, more than %d", msgs_max,
+             SPAWN_IMAGE_MSGS_MAX);
+    check(msgs_max <= SPAWN_IMAGE_MSGS_MAX, "spawn_storm image read in bulk", detail);
+}
+
 /* The middle process of the orphan test: leave a grandchild blocked on stdin,
  * report its pid on stdout, and exit before it. Stdin is the gate the test
  * closes, stdout the report pipe.
@@ -13563,6 +13617,7 @@ void test_spawn_storm(unsigned residents)
     char *argv[] = {"cat", NULL};
     char *envp[] = {NULL};
     unsigned spawned = 0, bad_exit = 0;
+    long images0 = -1, msgs0 = -1, msgs_max;
     char detail[96];
     int p[2];
 
@@ -13578,6 +13633,7 @@ void test_spawn_storm(unsigned residents)
         (void) close(p[1]);
         return;
     }
+    (void) spawn_storm_loader_stats(&images0, &msgs0, &msgs_max);
     spawn_storm_report_memory(0);
     for (; spawned < residents; spawned++) {
         posix_spawn_file_actions_t fa;
@@ -13615,6 +13671,7 @@ void test_spawn_storm(unsigned residents)
             test_spawn_large_arguments();
             spawn_storm_report_memory(spawned);
         }
+        spawn_storm_check_loader(images0, msgs0);
         sleep(2); /* let one more pshut/irqoff report land before the marker */
         printf("spawn_storm: storm done residents=%u\n", spawned);
     }

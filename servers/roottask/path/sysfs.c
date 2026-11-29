@@ -196,6 +196,18 @@ static size_t synth_kstats(char *buf, size_t cap)
         if (n > 0 && (size_t) n < cap - len)
             len += (size_t) n;
     }
+    if (len < cap) {
+        unsigned long loads, msgs;
+        unsigned msgs_max;
+
+        loader_image_stats(&loads, &msgs, &msgs_max);
+        n = snprintf(buf + len, cap - len,
+                     "loader.images=%lu\nloader.image_msgs=%lu\n"
+                     "loader.image_msgs_max=%u\n",
+                     loads, msgs, msgs_max);
+        if (n > 0 && (size_t) n < cap - len)
+            len += (size_t) n;
+    }
     if (rc == EOK && timer_count > CONFIG_PROCESSORS_MAX)
         timer_count = CONFIG_PROCESSORS_MAX;
     for (unsigned h = 0; rc == EOK && h < timer_count && len < cap; h++) {

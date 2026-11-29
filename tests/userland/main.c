@@ -375,7 +375,8 @@ enum loader_mutation {
 
 enum { LOADER_EXPECTED_ENOEXEC = 42 };
 
-static int copy_loader_fixture(const char *dst)
+/* Copy /bin/true to dst, followed by extra zero bytes. */
+static int copy_loader_fixture_extra(const char *dst, size_t extra)
 {
     int in = open("/bin/true", O_RDONLY);
 
@@ -396,9 +397,10 @@ static int copy_loader_fixture(const char *dst)
         (void) close(in);
         return err;
     }
+    size_t maplen = (size_t) st.st_size + extra;
     flock_t space = {
         .l_whence = SEEK_SET,
-        .l_len = st.st_size,
+        .l_len = (off_t) maplen,
     };
     if (fcntl(out, F_ALLOCSP, &space) == -1) {
         int err = errno;
@@ -407,8 +409,7 @@ static int copy_loader_fixture(const char *dst)
         (void) close(out);
         return err;
     }
-    char *map = mmap(NULL, (size_t) st.st_size, PROT_READ | PROT_WRITE,
-                     MAP_SHARED, out, 0);
+    char *map = mmap(NULL, maplen, PROT_READ | PROT_WRITE, MAP_SHARED, out, 0);
     if (map == MAP_FAILED) {
         int err = errno;
 
@@ -423,7 +424,7 @@ static int copy_loader_fixture(const char *dst)
         if (n < 0) {
             int err = errno;
 
-            (void) munmap(map, (size_t) st.st_size);
+            (void) munmap(map, maplen);
             (void) close(in);
             (void) close(out);
             return err;
@@ -433,16 +434,21 @@ static int copy_loader_fixture(const char *dst)
         done += (size_t) n;
     }
     if (done != (size_t) st.st_size) {
-        (void) munmap(map, (size_t) st.st_size);
+        (void) munmap(map, maplen);
         (void) close(in);
         (void) close(out);
         return EIO;
     }
-    (void) munmap(map, (size_t) st.st_size);
+    (void) munmap(map, maplen);
     (void) close(in);
     if (close(out) != 0)
         return errno;
     return EOK;
+}
+
+static int copy_loader_fixture(const char *dst)
+{
+    return copy_loader_fixture_extra(dst, 0);
 }
 
 static int find_loader_pt_load(int fd, Elf64_Ehdr *ehdr, Elf64_Phdr *phdr,
@@ -549,6 +555,155 @@ static void check_loader_rejects(const char *name,
         check(status == ENOEXEC, name, "loader must reject malformed images");
     }
     (void) unlink(path);
+}
+
+#define LOADER_PT_GNU_STACK 0x6474e551
+#define LOADER_PT_RISCV_ATTRIBUTES 0x70000003
+
+/* Turn two program headers the loader ignores (PT_GNU_STACK and the RISC-V
+ * attributes) into PT_NOTEs over the file's unloaded tail: the first holds
+ * LOADER_NOTES valid foreign notes (960 bytes), so its walk advances past them,
+ * and the second spans 1 KiB from the same offset. The loader must walk each
+ * PT_NOTE from its own start: carrying the first walk's position into the
+ * second read wrote that read up to 960 bytes past the loader's 1 KiB note
+ * buffer.
+ */
+#define LOADER_NOTES 48
+static int mutate_loader_notes(const char *path)
+{
+    uint32_t notes[LOADER_NOTES * 5];
+    int fd = open(path, O_RDWR);
+    Elf64_Ehdr ehdr;
+    Elf64_Phdr ph;
+    off_t slot[2];
+    uint64_t tail = 0;
+    struct stat st;
+    int nslot = 0;
+    int status = EOK;
+
+    if (fd == -1)
+        return errno;
+    for (int i = 0; i < LOADER_NOTES; i++) {
+        /* namesz, descsz, type, "GNU" and a zero descriptor */
+        notes[i * 5] = 4;
+        notes[i * 5 + 1] = 4;
+        notes[i * 5 + 2] = 0x3f0 + (uint32_t) i;
+        notes[i * 5 + 3] = 0x00554e47;
+        notes[i * 5 + 4] = 0;
+    }
+    if (fstat(fd, &st) != 0 ||
+        pread(fd, &ehdr, sizeof ehdr, 0) != (ssize_t) sizeof ehdr ||
+        ehdr.e_phentsize != sizeof ph) {
+        (void) close(fd);
+        return ENOEXEC;
+    }
+    for (Elf64_Half i = 0; i < ehdr.e_phnum; i++) {
+        off_t off = (off_t) ehdr.e_phoff + (off_t) i * (off_t) sizeof ph;
+
+        if (pread(fd, &ph, sizeof ph, off) != (ssize_t) sizeof ph) {
+            (void) close(fd);
+            return EIO;
+        }
+        if (ph.p_type == PT_LOAD && ph.p_offset + ph.p_filesz > tail)
+            tail = ph.p_offset + ph.p_filesz;
+        else if ((ph.p_type == LOADER_PT_GNU_STACK ||
+                  ph.p_type == LOADER_PT_RISCV_ATTRIBUTES) &&
+                 nslot < 2)
+            slot[nslot++] = off;
+    }
+    tail = (tail + 3) & ~(uint64_t) 3;
+    if (nslot < 2 || tail + 1024 > (uint64_t) st.st_size) {
+        (void) close(fd);
+        return ENOEXEC;
+    }
+    if (pwrite(fd, notes, sizeof notes, (off_t) tail) != (ssize_t) sizeof notes)
+        status = EIO;
+    for (int i = 0; i < 2 && status == EOK; i++) {
+        memset(&ph, 0, sizeof ph);
+        ph.p_type = PT_NOTE;
+        ph.p_flags = PF_R;
+        ph.p_offset = tail;
+        ph.p_filesz = i ? 1024 : sizeof notes;
+        ph.p_align = 4;
+        if (pwrite(fd, &ph, sizeof ph, slot[i]) != (ssize_t) sizeof ph)
+            status = EIO;
+    }
+    if (close(fd) != 0 && status == EOK)
+        status = errno;
+    return status;
+}
+
+/* /bin/true copied to /dev/shmem/name with extra zero bytes after it and
+ * rewritten by mutate must load and run; what is the check's detail.
+ */
+static void check_loader_runs(const char *name,
+                              size_t extra,
+                              int (*mutate)(const char *),
+                              const char *what)
+{
+    char path[64];
+    char *argv[] = {(char *) "true", NULL}; /* the toolbox applet */
+    int child_status = -1;
+    pid_t pid;
+    int status;
+
+    (void) snprintf(path, sizeof(path), "/dev/shmem/%s", name);
+    status = copy_loader_fixture_extra(path, extra);
+    if (status == EOK)
+        status = mutate(path);
+    if (status == EOK)
+        status = posix_spawn(&pid, path, NULL, NULL, argv, NULL);
+    if (status != EOK)
+        test_fail(name, strerror(status));
+    else
+        check(test_waitpid(pid, &child_status) == pid && WIFEXITED(child_status) &&
+                  WEXITSTATUS(child_status) == 0,
+              name, what);
+    (void) unlink(path);
+}
+
+/* The most program headers the loader takes (loader-elf.c). */
+#define LOADER_PHNUM_MAX 64
+
+/* Move the program headers to the end of the file (the LOADER_PHNUM_MAX *
+ * Elf64_Phdr bytes copy_loader_fixture_extra added there) and pad them with
+ * PT_NULL entries to LOADER_PHNUM_MAX. PT_PHDR still names the original table,
+ * which the dynamic linker reads from memory. The loader then takes its
+ * largest image, with a PT_INTERP, down its deepest path: the executable's
+ * headers and the interpreter's segments at once.
+ */
+static int mutate_loader_phnum_max(const char *path)
+{
+    Elf64_Phdr table[LOADER_PHNUM_MAX];
+    int fd = open(path, O_RDWR);
+    Elf64_Ehdr ehdr;
+    struct stat st;
+    off_t at;
+    int status = EOK;
+
+    if (fd == -1)
+        return errno;
+    memset(table, 0, sizeof table);
+    if (fstat(fd, &st) != 0 ||
+        pread(fd, &ehdr, sizeof ehdr, 0) != (ssize_t) sizeof ehdr ||
+        ehdr.e_phentsize != sizeof table[0] || ehdr.e_phnum == 0 ||
+        ehdr.e_phnum > LOADER_PHNUM_MAX ||
+        st.st_size < (off_t) sizeof table ||
+        pread(fd, table, ehdr.e_phnum * sizeof table[0],
+              (off_t) ehdr.e_phoff) !=
+            (ssize_t) (ehdr.e_phnum * sizeof table[0])) {
+        (void) close(fd);
+        return ENOEXEC;
+    }
+    at = (st.st_size - (off_t) sizeof table) & ~(off_t) 7;
+    ehdr.e_phoff = (Elf64_Off) at;
+    ehdr.e_phnum = LOADER_PHNUM_MAX;
+    if (pwrite(fd, table, sizeof table, at) != (ssize_t) sizeof table ||
+        pwrite(fd, &ehdr, sizeof ehdr, 0) != (ssize_t) sizeof ehdr)
+        status = EIO;
+    if (close(fd) != 0 && status == EOK)
+        status = errno;
+    return status;
 }
 
 static int loader_execvp_child(const char *name)
@@ -796,6 +951,19 @@ static void test_loader_negative_subset(void)
     check_loader_rejects("loader-negative bad-size", LOADER_MUTATE_LOAD_SIZE);
     check_loader_rejects("loader-negative writable-exec",
                          LOADER_MUTATE_LOAD_WX);
+    /* An image with two PT_NOTEs (mutate_loader_notes) must load and run: a
+     * regression run of the loader's per-PT_NOTE walk. Each walk keeps its note
+     * position local to its own PT_NOTE, so no position can carry over from the
+     * first; this run only shows the image still loads.
+     */
+    check_loader_runs("loader-negative two-notes", 0, mutate_loader_notes,
+                      "an image with two PT_NOTEs must load and run");
+    /* The most program headers the loader takes and a PT_INTERP
+     * (mutate_loader_phnum_max).
+     */
+    check_loader_runs("loader-negative 64-phdrs-interp", LOADER_PHNUM_MAX * sizeof(Elf64_Phdr) + 8,
+                      mutate_loader_phnum_max,
+                      "an image with 64 program headers and a PT_INTERP must load and run");
     test_setid_loader();
 }
 

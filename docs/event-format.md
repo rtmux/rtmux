@@ -173,7 +173,7 @@ change or go with its code.
 | `pq_init_run` | diagnostic | roottask | errno, len | `servers/roottask/mem/mm-reference.c` |
 | `proc_lock_owner_mark` | diagnostic | roottask | pid, ra | `servers/roottask/mem/vm-support.c` |
 | `proc_mux_lock` | diagnostic | roottask | count, mux, owner, rc | `servers/roottask/sys/support.c` |
-| `proc_read` | diagnostic | roottask | buff, errno, nbytes, off | `servers/roottask/sys/proc-read.c` |
+| `proc_readv` | diagnostic | roottask | errno, fd, nbytes, off | `servers/roottask/sys/proc-read.c` |
 | `proc_spawn` | diagnostic | roottask | lcp, loader, pid | `servers/roottask/proc/spawn.c` |
 | `proc_wait` | diagnostic | roottask | child, id, idtype, options, pid | `servers/roottask/proc/wait.c` |
 | `proc_wait_check` | diagnostic | roottask | errno | `servers/roottask/proc/wait.c` |

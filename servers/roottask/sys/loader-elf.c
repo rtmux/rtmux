@@ -20,6 +20,7 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <libgen.h>
+#include <stdatomic.h>
 #include <cpu-paging.h> /* RTMUX_ROOTTASK_UADDR_BASE / _END */
 #include <elf-range.h>
 #include "externs.h"
@@ -38,6 +39,180 @@ struct seg {
     int prot;
     int read_in;
 };
+
+/* Image loads elf_load finished for a spawn, the messages they sent to read the
+ * image (the executable and its interpreter) and the most one load sent: the
+ * loader.* keys of /sys/kstats.
+ */
+static atomic_ulong image_loads;
+static atomic_ulong image_msgs;
+static atomic_uint image_msgs_max;
+
+static void image_note(unsigned msgs)
+{
+    unsigned max = atomic_load_explicit(&image_msgs_max, memory_order_relaxed);
+
+    atomic_fetch_add_explicit(&image_loads, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&image_msgs, msgs, memory_order_relaxed);
+    while (msgs > max && !atomic_compare_exchange_weak_explicit(
+                             &image_msgs_max, &max, msgs, memory_order_relaxed,
+                             memory_order_relaxed)) {
+    }
+}
+
+void loader_image_stats(unsigned long *loads,
+                        unsigned long *msgs,
+                        unsigned *msgs_max)
+{
+    *loads = atomic_load_explicit(&image_loads, memory_order_relaxed);
+    *msgs = atomic_load_explicit(&image_msgs, memory_order_relaxed);
+    *msgs_max = atomic_load_explicit(&image_msgs_max, memory_order_relaxed);
+}
+
+/* proc_read for elf_load: count the messages against the load when there is one
+ * (lsp != NULL).
+ */
+static ssize_t image_read(struct loader_startup *lsp,
+                          int fd,
+                          void *buff,
+                          ssize_t nbytes,
+                          off64_t off)
+{
+    iov_t iov;
+
+    if (nbytes < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    SETIOV(&iov, buff, nbytes);
+    return proc_readv(fd, &iov, 1, off, lsp ? &lsp->read_msgs : NULL);
+}
+
+/* The file bytes [off, off + len) of one PT_LOAD and where they go. */
+struct image_piece {
+    void *dst;
+    size_t len;
+    off64_t off;
+};
+
+/* The most file bytes between two PT_LOADs that one read still spans: they go
+ * to image_gap, which nothing reads, so concurrent loaders may share it.
+ */
+#define IMAGE_GAP_MAX __PAGESIZE
+static char image_gap[IMAGE_GAP_MAX];
+
+/* Read the file data of an image's PT_LOADs in as few messages as possible.
+ *
+ * Pieces whose file ranges follow one another, in order and at most
+ * IMAGE_GAP_MAX apart, are read by one proc_readv into a buffer list that
+ * scatters them to their destinations, so a reply that the server sends whole
+ * (the boot cpio) costs one message for all of them. Pieces out of file order,
+ * overlapping or far apart start a new read. Parameters:
+ *   lsp   : load whose message count this adds to; NULL for none
+ *   fd    : file descriptor of the image
+ *   piece : the PT_LOADs with file data, in program-header order
+ *   n     : number of entries in piece
+ * Return value: 0 when every piece was read in full; -1 on a failed or short
+ *               read (errno set by a failed one).
+ */
+static int image_read_pieces(struct loader_startup *lsp,
+                             int fd,
+                             const struct image_piece *piece,
+                             int n)
+{
+    int i = 0;
+
+    while (i < n) {
+        iov_t iov[PROC_READV_MAX];
+
+        /* Each piece has off <= INT64_MAX and len <= SSIZE_MAX (the callers
+         * check), so these sums cannot wrap.
+         */
+        uint64_t start = (uint64_t) piece[i].off;
+        uint64_t end = start + piece[i].len;
+        size_t want;
+        int niov = 1;
+
+        SETIOV(&iov[0], piece[i].dst, piece[i].len);
+        for (i++; i < n; i++) {
+            uint64_t off = (uint64_t) piece[i].off;
+            uint64_t gap = off - end;
+
+            if (off < end || gap > IMAGE_GAP_MAX ||
+                niov + (gap ? 2 : 1) > PROC_READV_MAX ||
+                off + piece[i].len - start > (uint64_t) INT_MAX)
+                break;
+            if (gap) {
+                SETIOV(&iov[niov], image_gap, gap);
+                niov++;
+            }
+            SETIOV(&iov[niov], piece[i].dst, piece[i].len);
+            niov++;
+            end = off + piece[i].len;
+        }
+        want = (size_t) (end - start);
+        if (proc_readv(fd, iov, niov, (off64_t) start,
+                       lsp ? &lsp->read_msgs : NULL) != (ssize_t) want) {
+            root_log("elf_load: FAILED fd=%d off=%llx sz=%zx errno=%d\n", fd,
+                     (unsigned long long) start, want, errno);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Read the start of an image, which holds the ELF header and, in any image a
+ * linker made, the program headers too, in one message. Parameters:
+ *   lsp  : load whose message count this adds to; NULL for none
+ *   fd   : file descriptor of the image
+ *   head : buffer for the first cap bytes of the file
+ *   cap  : size of head
+ *   ehdr : receives the ELF header
+ * Return value: the bytes read into head, at least sizeof *ehdr; -1 for a file
+ *               shorter than an ELF header or a failed read.
+ */
+static ssize_t image_read_head(struct loader_startup *lsp,
+                               int fd,
+                               void *head,
+                               size_t cap,
+                               Elf64_Ehdr *ehdr)
+{
+    ssize_t nread = image_read(lsp, fd, head, (ssize_t) cap, 0);
+
+    if (nread < (ssize_t) sizeof *ehdr)
+        return -1;
+    memcpy(ehdr, head, sizeof *ehdr);
+    return nread;
+}
+
+/* Fetch the program headers: from head when image_read_head brought them in,
+ * otherwise with one more read. phdrs may overlap head. Parameters:
+ *   lsp   : load whose message count this adds to; NULL for none
+ *   fd    : file descriptor of the image
+ *   head  : the nhead bytes image_read_head read from offset 0
+ *   nhead : number of bytes in head
+ *   ehdr  : the image's ELF header (e_phoff <= INT64_MAX)
+ *   phdrs : receives size bytes of program headers
+ *   size  : bytes of program headers, at most SSIZE_MAX
+ * Return value: 0 on success, -1 on a short or failed read.
+ */
+static int image_read_phdrs(struct loader_startup *lsp,
+                            int fd,
+                            const void *head,
+                            size_t nhead,
+                            const Elf64_Ehdr *ehdr,
+                            Elf64_Phdr *phdrs,
+                            size_t size)
+{
+    if (ehdr->e_phoff <= nhead && size <= nhead - ehdr->e_phoff) {
+        memmove(phdrs, (const char *) head + ehdr->e_phoff, size);
+        return 0;
+    }
+    return (size_t) image_read(lsp, fd, phdrs, (ssize_t) size,
+                               (off64_t) ehdr->e_phoff) == size
+               ? 0
+               : -1;
+}
 
 static int validate_pt_load_policy(const Elf64_Phdr *phdr, int error)
 {
@@ -120,8 +295,12 @@ int elf_load(int fd,
     int flags;
     char *interp;
     struct seg *seg;
+    struct image_piece *piece;
+    int npiece;
     int text_seg, data_seg;
-    char buffer[1024];
+    ssize_t nhead;
+    uintptr_t load_end;
+    char buffer[1024] __attribute__((aligned(8)));
     struct {
         Elf32_Nhdr nhdr;
         char strings[1];
@@ -132,16 +311,15 @@ int elf_load(int fd,
     } debug_msg;
 
 
+    if (lsp)
+        lsp->read_msgs = 0;
     if (strlen(path) >
         ((sizeof(debug_msg) - offsetof(struct _proc_spawn_debug, name)) - 1)) {
         return ENAMETOOLONG;
     }
-    {
-        ssize_t nread = proc_read(fd, &ehdr, sizeof ehdr, 0);
-        if (nread <= 0 || (size_t) nread != sizeof ehdr) {
-            return -1; /* not ELF — let caller try #! interpreter */
-        }
-    }
+    nhead = image_read_head(lsp, fd, buffer, sizeof buffer, &ehdr);
+    if (nhead < 0)
+        return -1; /* not ELF — let caller try #! interpreter */
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB) {
         return -1;
@@ -163,11 +341,12 @@ int elf_load(int fd,
     }
 
     /* e_phnum is a 16-bit field, so "> SIZE_MAX / sizeof" can never fire and
-     * the two alloca()s below would put up to ~65535 * (sizeof phdr + sizeof
-     * seg) — several MiB — on the loader thread's tiny (~18 KiB) stack, a stack
-     * overflow driven by a crafted exec image. Cap to a generous bound (real
-     * binaries have <= 7 program headers; matches lib/ldso map_object()); the
-     * alloca is ~64 * (56 + 40) bytes at the cap, well within the stack.
+     * the three alloca()s below would put up to ~65535 * (sizeof phdr + sizeof
+     * seg + sizeof piece) — several MiB — on the loader thread's tiny (~18 KiB)
+     * stack, a stack overflow driven by a crafted exec image. Cap to a generous
+     * bound (real binaries have <= 7 program headers; matches lib/ldso
+     * map_object()); the alloca is ~64 * (56 + 40 + 24) bytes at the cap,
+     * within the stack.
      */
     if (ehdr.e_phnum == 0 || ehdr.e_phnum > 64 ||
         ehdr.e_phoff > (uint64_t) INT64_MAX) {
@@ -175,9 +354,11 @@ int elf_load(int fd,
     }
 
     if (!(phdrs = alloca(sizeof *phdrs * ehdr.e_phnum)) ||
-        !(seg = alloca(sizeof *seg * ehdr.e_phnum))) {
+        !(seg = alloca(sizeof *seg * ehdr.e_phnum)) ||
+        !(piece = alloca(sizeof *piece * ehdr.e_phnum))) {
         return ENOEXEC;
     }
+    npiece = 0;
     memset(seg, 0x00, sizeof *seg * ehdr.e_phnum);
     memset(&debug_msg, 0x00, sizeof debug_msg);
 
@@ -205,14 +386,14 @@ int elf_load(int fd,
     root_trace("elf_load: %s: %d phdrs, phentsz=%u (expect %u), phoff=%lu\n",
                path, ehdr.e_phnum, ehdr.e_phentsize, (unsigned) sizeof(*phdrs),
                (unsigned long) ehdr.e_phoff);
-    if ((size_t) proc_read(fd, phdrs, (ssize_t) size, (off64_t) ehdr.e_phoff) !=
-        size) {
+    if (image_read_phdrs(lsp, fd, buffer, (size_t) nhead, &ehdr, phdrs, size)) {
         root_trace("elf_load: failed to read program headers\n");
         return ENOEXEC;
     }
 
     base_reloc = 0;
     base_addr = ~(uintptr_t) 0;
+    load_end = 0;
     text_seg = data_seg = -1;
     for (i = 0; i < ehdr.e_phnum; i++) {
         phdr = phdrs + i;
@@ -245,6 +426,17 @@ int elf_load(int fd,
                         (unsigned long) phdr->p_memsz,
                         (unsigned long) RTMUX_ROOTTASK_UADDR_BASE,
                         (unsigned long) RTMUX_ROOTTASK_UADDR_END);
+                    return ENOEXEC;
+                }
+
+                /* PT_LOADs ascend and their pages must not overlap: each is
+                 * mapped MAP_FIXED and read in after the last one is mapped, so
+                 * a segment sharing a page with an earlier one would have that
+                 * page replaced, and the earlier segment's bytes then written
+                 * over the later one's (its bss included).
+                 */
+                if (ROUNDDOWN(v_start, __PAGESIZE) < load_end ||
+                    elf_roundup_overflows(v_end, __PAGESIZE, &load_end)) {
                     return ENOEXEC;
                 }
             }
@@ -293,16 +485,11 @@ int elf_load(int fd,
                         phdr->p_offset > (uint64_t) INT64_MAX) {
                         return ENOEXEC;
                     }
-                    ssize_t got = proc_read(fd, addr, (ssize_t) phdr->p_filesz,
-                                            (off64_t) phdr->p_offset);
-                    if ((size_t) got != phdr->p_filesz) {
-                        root_log(
-                            "elf_load: FAILED fd=%d off=%lx sz=%lx got=%ld "
-                            "errno=%d\n",
-                            fd, (unsigned long) phdr->p_offset,
-                            (unsigned long) phdr->p_filesz, (long) got, errno);
-                        return ENOEXEC;
-                    }
+                    /* Read in after the loop, with the other segments. */
+                    piece[npiece].dst = addr;
+                    piece[npiece].len = phdr->p_filesz;
+                    piece[npiece].off = (off64_t) phdr->p_offset;
+                    npiece++;
                 }
                 seg[i].read_in = 1;
                 seg[i].reloc = (intptr_t) ((uintptr_t) addr - phdr->p_vaddr);
@@ -325,91 +512,111 @@ int elf_load(int fd,
             if (0 == phdr->p_filesz)
                 break;
             if (phdr->p_filesz >= sizeof *note) {
-                size = min(phdr->p_filesz, sizeof buffer);
-                if ((size_t) proc_read(fd, note, (ssize_t) size,
-                                       (off64_t) phdr->p_offset) == size) {
-                    while (size > 0) {
-                        size_t len;
-                        Elf32_Word *p;
-
-                        /* Validate the note fits in the remaining buffer before
-                         * touching its name/descriptor. A malformed note (from
-                         * a crafted exec image) could otherwise drive the
-                         * n_namesz/n_descsz-based offsets below past the
-                         * buffer.
-                         */
-                        if (size < sizeof note->nhdr)
-                            break;
-
-                        /* Round up in size_t: n_namesz/n_descsz are 32-bit, so
-                         * "(x + 3) & ~3" would wrap a near-UINT32_MAX field to
-                         * a tiny value and make a huge note pass the len <=
-                         * size check below. size_t (LP64) can't wrap for a
-                         * 32-bit input.
-                         */
-                        len =
-                            sizeof note->nhdr +
-                            (((size_t) note->nhdr.n_namesz + 3) & ~(size_t) 3) +
-                            (((size_t) note->nhdr.n_descsz + 3) & ~(size_t) 3);
-                        if (len > size)
-                            break;
-
-                        /* memcmp, not strcmp: n_namesz == sizeof
-                         * RTMUX_NOTE_NAME bounds the length but does not prove
-                         * a NUL terminator in the file data, so strcmp could
-                         * read past the name.
-                         */
-                        if (note->nhdr.n_namesz == sizeof RTMUX_NOTE_NAME &&
-                            !memcmp(note->strings, RTMUX_NOTE_NAME,
-                                    sizeof RTMUX_NOTE_NAME)) {
-                            p = (Elf32_Word *) &note
-                                    ->strings[(note->nhdr.n_namesz + 3) & ~3U];
-                            switch (note->nhdr.n_type) {
-                            case RTMUX_NT_STACK:
-                                if (lsp &&
-                                    note->nhdr.n_descsz >= sizeof(Elf32_Word)) {
-                                    lsp->stackalloc = lsp->stacksize = *p;
-                                    if ((note->nhdr.n_descsz >
-                                         sizeof(Elf32_Word)) &&
-                                        *(++p)) {
-                                        lsp->flags |= PROC_LF_LAZYSTACK;
-                                        lsp->stackalloc =
-                                            (*p + (__PAGESIZE - 1)) &
-                                            ~(__PAGESIZE - 1);
-                                    }
-                                }
-                                break;
-
-                            case RTMUX_NT_DEBUG_FULLPATH:
-                                break;
-
-                            case RTMUX_NT_DEBUG_RELOC:
-                                if (fpathconf(fd, ROOT_PC_IMAGE_VADDR) != -1) {
-                                    /* p[i] must lie inside the descriptor. */
-                                    if (text_seg != -1 &&
-                                        (size_t) (text_seg + 1) *
-                                                sizeof(Elf32_Word) <=
-                                            note->nhdr.n_descsz) {
-                                        seg[text_seg].reloc = p[text_seg];
-                                    }
-                                    if (data_seg != -1 &&
-                                        (size_t) (data_seg + 1) *
-                                                sizeof(Elf32_Word) <=
-                                            note->nhdr.n_descsz) {
-                                        seg[data_seg].reloc = p[data_seg];
-                                    }
-                                }
-                                break;
-
-                            default:
-                                break;
-                            }
-                        }
-                        note = (void *) ((char *) note + len);
-                        size -= len;
-                    }
+                /* A linker puts the notes right after the program headers, so
+                 * the head read brought them in: no message of their own.
+                 * Otherwise read them over the head (gone from then on). Each
+                 * PT_NOTE is walked from its own start.
+                 */
+                if (!(phdr->p_offset & 3) && phdr->p_offset <= (size_t) nhead &&
+                    phdr->p_filesz <= (size_t) nhead - phdr->p_offset) {
+                    note = (void *) (buffer + phdr->p_offset);
+                    size = phdr->p_filesz;
                 } else {
-                    return ENOEXEC;
+                    note = (void *) buffer;
+                    size = min(phdr->p_filesz, sizeof buffer);
+                    nhead = 0;
+
+                    /* The read must land inside buffer: a note position carried
+                     * over from an earlier PT_NOTE's walk would put it past the
+                     * end. Refusing the image makes such a regression a failed
+                     * spawn (the two-PT_NOTE loader case of
+                     * tests/userland/main.c), not a silent overrun.
+                     */
+                    if ((char *) note < buffer ||
+                        size >
+                            (size_t) (buffer + sizeof buffer - (char *) note))
+                        return ENOEXEC;
+                    if ((size_t) image_read(lsp, fd, note, (ssize_t) size,
+                                            (off64_t) phdr->p_offset) != size)
+                        return ENOEXEC;
+                }
+                while (size > 0) {
+                    size_t len;
+                    Elf32_Word *p;
+
+                    /* Validate the note fits in the remaining buffer before
+                     * touching its name/descriptor. A malformed note (from
+                     * a crafted exec image) could otherwise drive the
+                     * n_namesz/n_descsz-based offsets below past the
+                     * buffer.
+                     */
+                    if (size < sizeof note->nhdr)
+                        break;
+
+                    /* Round up in size_t: n_namesz/n_descsz are 32-bit, so
+                     * "(x + 3) & ~3" would wrap a near-UINT32_MAX field to
+                     * a tiny value and make a huge note pass the len <=
+                     * size check below. size_t (LP64) can't wrap for a
+                     * 32-bit input.
+                     */
+                    len = sizeof note->nhdr +
+                          (((size_t) note->nhdr.n_namesz + 3) & ~(size_t) 3) +
+                          (((size_t) note->nhdr.n_descsz + 3) & ~(size_t) 3);
+                    if (len > size)
+                        break;
+
+                    /* memcmp, not strcmp: n_namesz == sizeof
+                     * RTMUX_NOTE_NAME bounds the length but does not prove
+                     * a NUL terminator in the file data, so strcmp could
+                     * read past the name.
+                     */
+                    if (note->nhdr.n_namesz == sizeof RTMUX_NOTE_NAME &&
+                        !memcmp(note->strings, RTMUX_NOTE_NAME,
+                                sizeof RTMUX_NOTE_NAME)) {
+                        p = (Elf32_Word *) &note
+                                ->strings[(note->nhdr.n_namesz + 3) & ~3U];
+                        switch (note->nhdr.n_type) {
+                        case RTMUX_NT_STACK:
+                            if (lsp &&
+                                note->nhdr.n_descsz >= sizeof(Elf32_Word)) {
+                                lsp->stackalloc = lsp->stacksize = *p;
+                                if ((note->nhdr.n_descsz >
+                                     sizeof(Elf32_Word)) &&
+                                    *(++p)) {
+                                    lsp->flags |= PROC_LF_LAZYSTACK;
+                                    lsp->stackalloc = (*p + (__PAGESIZE - 1)) &
+                                                      ~(__PAGESIZE - 1);
+                                }
+                            }
+                            break;
+
+                        case RTMUX_NT_DEBUG_FULLPATH:
+                            break;
+
+                        case RTMUX_NT_DEBUG_RELOC:
+                            if (fpathconf(fd, ROOT_PC_IMAGE_VADDR) != -1) {
+                                /* p[i] must lie inside the descriptor. */
+                                if (text_seg != -1 &&
+                                    (size_t) (text_seg + 1) *
+                                            sizeof(Elf32_Word) <=
+                                        note->nhdr.n_descsz) {
+                                    seg[text_seg].reloc = p[text_seg];
+                                }
+                                if (data_seg != -1 &&
+                                    (size_t) (data_seg + 1) *
+                                            sizeof(Elf32_Word) <=
+                                        note->nhdr.n_descsz) {
+                                    seg[data_seg].reloc = p[data_seg];
+                                }
+                            }
+                            break;
+
+                        default:
+                            break;
+                        }
+                    }
+                    note = (void *) ((char *) note + len);
+                    size -= len;
                 }
             } else {
                 return ENOEXEC;
@@ -449,6 +656,8 @@ int elf_load(int fd,
     }
 
     if (lsp) {
+        if (image_read_pieces(lsp, fd, piece, npiece))
+            return ENOEXEC;
         for (i = 0; i < ehdr.e_phnum; i++) {
             if ((seg[i].size != 0) && seg[i].read_in) {
                 if ((seg[i].prot & PROT_WRITE) == 0) {
@@ -469,6 +678,16 @@ int elf_load(int fd,
     }
 
     if (lsp && interp) {
+        /* The interpreter's mapped PT_LOADs; its program headers fit buffer. */
+        struct {
+            void *vaddr;
+            size_t map_size;
+            uintptr_t seg_start;
+            int prot;
+            int phdr;
+        } imap[sizeof buffer / sizeof(Elf64_Phdr)];
+        struct image_piece ipiece[sizeof buffer / sizeof(Elf64_Phdr)];
+        int nimap;
         struct stat interpstat;
         int fd2;
 
@@ -507,8 +726,8 @@ int elf_load(int fd,
             return errno == EBUSY ? ETXTBSY : ELIBACC;
         }
 
-        if (proc_read(fd2, &ehdr, sizeof ehdr, 0) != sizeof ehdr ||
-            memcmp(ehdr.e_ident, ELFMAG, SELFMAG) ||
+        nhead = image_read_head(lsp, fd2, buffer, sizeof buffer, &ehdr);
+        if (nhead < 0 || memcmp(ehdr.e_ident, ELFMAG, SELFMAG) ||
             ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
             ehdr.e_phentsize != sizeof *phdr) {
             close(fd2);
@@ -528,11 +747,13 @@ int elf_load(int fd,
         }
         phdrs = (Elf64_Phdr *) buffer;
         size = ehdr.e_phnum * sizeof(*phdrs);
-        if ((size_t) proc_read(fd2, phdrs, (ssize_t) size,
-                               (off64_t) ehdr.e_phoff) != size) {
+        if (image_read_phdrs(lsp, fd2, buffer, (size_t) nhead, &ehdr, phdrs,
+                             size)) {
             close(fd2);
             return ELIBBAD;
         }
+        nimap = 0;
+        npiece = 0;
 
         base_addr = ~(uintptr_t) 0;
 
@@ -650,31 +871,39 @@ int elf_load(int fd,
                     close(fd2);
                     return ELIBBAD;
                 }
-                if ((size_t) proc_read(
-                        fd2, (void *) seg_start, (ssize_t) phdr->p_filesz,
-                        (off64_t) phdr->p_offset) != phdr->p_filesz) {
-                    close(fd2);
-                    return ENOEXEC;
-                }
+                ipiece[npiece].dst = (void *) seg_start;
+                ipiece[npiece].len = phdr->p_filesz;
+                ipiece[npiece].off = (off64_t) phdr->p_offset;
+                npiece++;
             }
+            imap[nimap].vaddr = vaddr;
+            imap[nimap].map_size = map_size;
+            imap[nimap].seg_start = seg_start;
+            imap[nimap].prot = prot;
+            imap[nimap].phdr = i;
+            nimap++;
+        }
 
-            /* Drop PROT_WRITE on text segments now that content is loaded,
-             * mirroring the main-exe path above.
-             */
-            if ((prot & PROT_WRITE) == 0) {
-                mprotect(vaddr, map_size, prot);
-                if (prot & PROT_EXEC)
-                    msync(vaddr, map_size, MS_INVALIDATE_ICACHE);
-            }
-            {
-                /* basename(3) may mutate its argument; give it a scratch copy.
-                 */
-                char interp_copy[PATH_MAX];
+        /* Read every segment in, then drop PROT_WRITE on the text segments now
+         * that their content is loaded, mirroring the main-exe path above.
+         */
+        if (image_read_pieces(lsp, fd2, ipiece, npiece)) {
+            close(fd2);
+            return ENOEXEC;
+        }
+        for (i = 0; i < nimap; i++) {
+            /* basename(3) may mutate its argument; give it a scratch copy. */
+            char interp_copy[PATH_MAX];
 
-                snprintf(interp_copy, sizeof interp_copy, "%s", interp);
-                debug_info((void *) seg_start, phdr, fd2,
-                           basename(interp_copy));
+            if ((imap[i].prot & PROT_WRITE) == 0) {
+                mprotect(imap[i].vaddr, imap[i].map_size, imap[i].prot);
+                if (imap[i].prot & PROT_EXEC)
+                    msync(imap[i].vaddr, imap[i].map_size,
+                          MS_INVALIDATE_ICACHE);
             }
+            snprintf(interp_copy, sizeof interp_copy, "%s", interp);
+            debug_info((void *) imap[i].seg_start, phdrs + imap[i].phdr, fd2,
+                       basename(interp_copy));
         }
 
         /* Sanity check: the interpreter must be self-contained (no PLT
@@ -750,5 +979,7 @@ int elf_load(int fd,
         offsetof(struct _proc_spawn_debug, name) + strlen(debug_msg.i.name) + 1,
         0, 0);
 
+    if (lsp)
+        image_note(lsp->read_msgs);
     return EOK;
 }
