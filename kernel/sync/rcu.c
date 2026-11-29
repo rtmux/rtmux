@@ -237,6 +237,7 @@ void rcu_sched_wait(rcu_epoch_t goal)
 
 int rcu_sched_synchronize_detail(struct rcu_sched_busy *busy)
 {
+    struct vector_retired *retired;
     unsigned busy_peers;
     uint64_t t0 = 0;
     uint64_t t1 = 0;
@@ -253,6 +254,11 @@ int rcu_sched_synchronize_detail(struct rcu_sched_busy *busy)
 #endif
     if (busy)
         t0 = cpu_clock_ticks();
+
+    /* Slot arrays vector grows replaced before now: free once the wait is over,
+     * like the objects the caller frees after it.
+     */
+    retired = vector_retired_take();
     /* Publish local enrollment before any skip/advance decision. */
     __atomic_store_n(&pcpu_array[get_cpunum()].pc_rcu_waiting, 1,
                      __ATOMIC_RELEASE);
@@ -275,6 +281,7 @@ int rcu_sched_synchronize_detail(struct rcu_sched_busy *busy)
     }
     __atomic_store_n(&pcpu_array[get_cpunum()].pc_rcu_waiting, 0,
                      __ATOMIC_RELEASE);
+    vector_retired_free(retired);
     return (int) busy_peers;
 }
 

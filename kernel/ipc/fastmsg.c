@@ -728,14 +728,10 @@ static
     if (!vec)
         return NULL;
 
-    /* Without vec_slock, a concurrent vector_add growth path can swap
-     * vec->vector to a freshly _scalloc'd buffer and _sfree the old one while
-     * we're mid-read. The result is observing the old buffer's contents after
-     * they've been returned to the heap — chp pointers derived from those reads
-     * look stale and ksys_msg_sendv falls into the chp->flags ENOSYS branch.
-     *
-     * Take vec_slock for the brief read. Same lock guards the mutator in
-     * lifecycle.c / channel.c / connect.c.
+    /* Read the slot under vec_slock, the lock of the mutators in lifecycle.c /
+     * channel.c / connect.c. A concurrent vector_add grow swaps vec->vector for
+     * a new array; the old one is kept until an RCU-sched grace period has
+     * passed (vector_retire), so it is not reused under a read either way.
      */
     kspinlock_lock(&prp->vec_slock);
     /* Do unsigned compare with 'coid' to catch negative values as well */
