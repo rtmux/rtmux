@@ -1033,6 +1033,44 @@ static int resv_fill(void)
     return finish(1);
 }
 
+/* --laps N MODE [ARG ...]: run one suite mode N times in one boot. Each lap
+ * spawns this binary as "syscall_testing MODE ARG ..." and waits for it, so a lap starts from a
+ * fresh process the way a single run does, and passes when the child exits 0.
+ * The cumulative failure count decides the exit status.
+ */
+static int run_mode_laps(const char *prog, int laps, int argc, char *argv[])
+{
+    char *child_argv[argc + 2];
+    int total_failed = 0;
+
+    child_argv[0] = "syscall_testing";
+    for (int i = 0; i < argc; i++)
+        child_argv[i + 1] = argv[i];
+    child_argv[argc + 1] = NULL;
+    for (int lap = 1; lap <= laps; lap++) {
+        pid_t pid;
+        int status = 0;
+        int rc;
+
+        printf("lap=%d BEGIN %s\n", lap, argv[0]);
+        (void) fflush(stdout);
+        rc = posix_spawn(&pid, prog, NULL, NULL, child_argv, test_initial_envp);
+        if (rc != EOK) {
+            printf("lap=%d spawn: %s\n", lap, strerror(rc));
+        } else if (waitpid(pid, &status, 0) != pid) {
+            printf("lap=%d waitpid: %s\n", lap, strerror(errno));
+            rc = -1;
+        } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            printf("lap=%d wait status %#x\n", lap, (unsigned) status);
+            rc = -1;
+        }
+        total_failed += rc != EOK;
+        printf("lap=%d %s\n", lap, rc != EOK ? "FAIL" : "PASS");
+    }
+    printf("laps: %d of %d passed\n", laps - total_failed, laps);
+    return total_failed ? EXIT_FAILURE : EXIT_SUCCESS;
+}
+
 /* --laps N: rerun every suite N times in one boot. Each lap resets the per-lap
  * counters, and leak_lap_check() compares the live kernel gauges with their
  * lap-1 values; the cumulative failure count decides the exit status.
@@ -2089,6 +2127,10 @@ int main(int argc, char *argv[])
         test_leak();
         return finish(1);
     }
+    if (argc >= 4 && !strcmp(argv[1], "--laps") && atoi(argv[2]) > 0)
+        /* The same binary: init runs the disk suite from /usr/bin. */
+        return run_mode_laps(strchr(argv[0], '/') ? argv[0] : "/bin/syscall_testing",
+                             atoi(argv[2]), argc - 3, argv + 3);
     if (argc == 3 && !strcmp(argv[1], "--laps") && atoi(argv[2]) > 0) {
         printf("=== RTMux Syscall Conformance Test Suite ===\n\n");
         return run_laps(atoi(argv[2]));

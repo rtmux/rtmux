@@ -48,7 +48,7 @@ LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 .PHONY: check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
 .PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-gap-anchors check-rt-extra check-irq-modes check-hart-watchdog check-smp-bringup
 .PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm
-.PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead check-event-contract
+.PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead check-event-contract check-laps
 .PHONY: check-qemu-deps check-lkl-differential-deps check-map-phys-inventory check-rcu-sched driver-gate indent check-indent check-style-deps
 .PHONY: posix-matrix check-posix-matrix check-posix-matrix-strict-ignore check-posix-matrix-options check-pse51 check-opts-pse51 check-posix-profile-header check-posix-profile-config check-posix-profile-surface posix-profile-boot-probe check-lkl-floor check-lkl-profile lkl-profile-smoke check-syscall-abi check-libc-abi
 
@@ -680,6 +680,14 @@ check-lkl-containment: check-lkl check-lkl-profile check-map-phys-inventory chec
 	$(Q)scripts/qemu-regress.sh --mode lkl-contain --timeout 60
 	$(Q)scripts/qemu-regress.sh --mode lkl-netd-direct-denied --timeout 60
 	$(Q)scripts/qemu-regress.sh --mode lkl-netd-iommu-fail-closed --timeout 60
+
+# N passes of one suite mode in one boot (scheduled: .github/workflows/laps.yml).
+LAPS ?= 20
+LAPS_MODE ?= syscall-testing
+LAPS_TIMEOUT ?= 6000
+check-laps: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+	$(msg) CHECK "$(LAPS) laps of $(LAPS_MODE) in one boot"
+	$(Q)scripts/qemu-regress.sh --mode $(LAPS_MODE) --laps $(LAPS) --timeout $(LAPS_TIMEOUT)
 
 check-event-contract:
 	$(msg) CHECK "console event-line contract"

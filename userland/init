@@ -38,6 +38,23 @@ if read cmdline < /sys/cmdline; then
     done
 fi
 
+# suite ARGS: one run of the suite binary with ARGS, or rtmux.laps of them in
+# this boot when rtmux.laps is set (syscall_testing --laps N ARGS prints a
+# "lap=<n> PASS" line per lap). Every suite mode goes through here, so --laps
+# works for each of them.
+suite_at() {
+    suite_bin=$1
+    shift
+    if test -n "$rtmux_laps"; then
+        "$suite_bin" --laps "$rtmux_laps" "$@"
+    else
+        "$suite_bin" "$@"
+    fi
+}
+suite() {
+    suite_at /bin/syscall_testing "$@"
+}
+
 # Userspace lock-rank checker demonstration. Under CONFIG_ULOCK_DEBUG the libc
 # runs the lockdep-style checker, so the AB/BA mutex stress records an A,B and a
 # B,A edge across its workers and the checker reports the cycle and aborts. With
@@ -156,52 +173,52 @@ if test "$rtmux_run" = "debug-inject"; then
     # Starts once the stall is over: the test's own cross-hart traffic would
     # otherwise trip the kernel's spin watchdog on the stalled hart.
     stage sleep 4
-    stage /bin/syscall_testing --disconnect-alloc-failure
+    stage suite --disconnect-alloc-failure
     # A failing kcall must keep its error status when its caller was switched
     # out inside the call, also when the caller may run on every hart.
-    stage /bin/syscall_testing --sched-set-error
-    stage /bin/syscall_testing --sched-set-error-migrate
+    stage suite --sched-set-error
+    stage suite --sched-set-error-migrate
     # A condition wait on a PI mutex must not lose the mutex to a failing
     # turnstile allocation.
-    stage /bin/syscall_testing --condvar-reacquire-alloc-failure
+    stage suite --condvar-reacquire-alloc-failure
     # A PI mutex waiter that has published itself but not yet queued must not
     # be stranded by another unlock.
     if test -z "$failed"; then
         /bin/pipe &
     fi
     stage waitfor /dev/pipe 10
-    stage /bin/syscall_testing --mutex-waiting-republish
+    stage suite --mutex-waiting-republish
     # An interrupt or a cancel that lost the race with the wakeup must leave
     # the woken thread alone.
-    stage /bin/syscall_testing --condvar-interrupt-stale
-    stage /bin/syscall_testing --wait-rewait
+    stage suite --condvar-interrupt-stale
+    stage suite --wait-rewait
     # A timer fire held past the end of its sleep must not end the next one.
-    stage /bin/syscall_testing --timer-fire-stale
-    stage /bin/syscall_testing --sync-kill-handoff
-    stage /bin/syscall_testing --block-request-race
-    stage /bin/syscall_testing --dispatch-window
-    stage /bin/syscall_testing --k65-windows
-    stage /bin/syscall_testing --intr-before-switch
-    stage /bin/syscall_testing --intr-after-select
+    stage suite --timer-fire-stale
+    stage suite --sync-kill-handoff
+    stage suite --block-request-race
+    stage suite --dispatch-window
+    stage suite --k65-windows
+    stage suite --intr-before-switch
+    stage suite --intr-after-select
     # A request parked behind another on one namespace node must not cost the
     # request it waited for its combined result or its connection state, nor
     # must an unlink that lands between a request's open and its stat, nor a
     # detach that frees the object an open is working on.
-    stage /bin/syscall_testing --ns-open-deferral
+    stage suite --ns-open-deferral
     # A MAP that meets a superpage half way must report its progress, so the
     # pages it already mapped are unmapped, and must leave no page behind.
-    stage /bin/syscall_testing --pte-partial-map
+    stage suite --pte-partial-map
     # A write that fails after growing its object must not give back a growth
     # another write has used meanwhile.
-    stage /bin/syscall_testing --write-undo
+    stage suite --write-undo
     # A loader context whose mapping fails part of the way must give its
     # physical memory back, every time.
-    stage /bin/syscall_testing --anon-map-failure
+    stage suite --anon-map-failure
     # A waiter that must lend its priority but is not yet queued still counts
     # when the owner hands the mutex on, and a contended lock that cannot get a
     # turnstile takes back the WAITING bit it published.
-    stage /bin/syscall_testing --mutex-handoff-loan
-    stage /bin/syscall_testing --mutex-waiting-withdrawn
+    stage suite --mutex-handoff-loan
+    stage suite --mutex-waiting-withdrawn
     # setpgid and tcsetsid(-1) racing a reap and a rebind, each held open at the
     # point where it has checked and not yet changed. The case spawns children
     # that wait on pipes, and binds a terminal the init session does not own.
@@ -213,11 +230,11 @@ if test "$rtmux_run" = "debug-inject"; then
     fi
     stage waitfor /dev/pipe 10
     stage waitfor /dev/ser1 5
-    stage /bin/syscall_testing --pgrp-races
+    stage suite --pgrp-races
     # A client that leaves REPLY by timeout while its server is blocked on a
     # second server must have the server settled in thread context, along the
     # chain, and no priority work run in the departure itself.
-    stage /bin/syscall_testing --prio-loan-context
+    stage suite --prio-loan-context
     # The wake-latency probe must report a hart held with interrupts off as a
     # late wake: the detector behind the smp-invariants gate, tested against
     # a real stall.
@@ -225,40 +242,40 @@ if test "$rtmux_run" = "debug-inject"; then
     # A reply must fail cleanly when a channel destroy detaches its connection
     # after the rcvid lookup, and must give its claim up when it restarts after
     # removing an unblock notification.
-    stage /bin/syscall_testing --reply-claim
+    stage suite --reply-claim
     # A stepped copy must resume where it stopped when its header peek meets a
     # pending preemption.
-    stage /bin/syscall_testing --xfer-resume
+    stage suite --xfer-resume
     # A long message with a capability header is copied in steps, and its
     # receiver sees the header the kernel examined.
-    stage /bin/syscall_testing --cap-step
+    stage suite --cap-step
     # A server thread that acts late on a receive id must not reach the
     # request that is blocked under the same id by then.
-    stage /bin/syscall_testing --rcvid-reuse
+    stage suite --rcvid-reuse
     # A service's reply is lost when its client leaves by the unblock path
     # with the kernel unable to tell the service: the binding it made for
     # that client must be closed.
-    stage /bin/syscall_testing --ioserv-lost-reply-unblock
+    stage suite --ioserv-lost-reply-unblock
     # A process that registers as the remote IPC service reaches the
     # kernel's remote IPC paths, with and without its service channel.
-    stage /bin/syscall_testing --remote-ipc
+    stage suite --remote-ipc
     # A forced exit whose threads take a while to destroy must not keep other
     # requests about the process waiting.
-    stage /bin/syscall_testing --slow-reap-kill
+    stage suite --slow-reap-kill
     # A spawn whose loader faults must fail with EFAULT, not ENOMEM.
-    stage /bin/syscall_testing --loader-fault
+    stage suite --loader-fault
     # Sixteen large posix_spawn requests held inside roottask's handler at
     # once must queue for its heap, not fail with ENOMEM.
-    stage /bin/syscall_testing --spawn-heap-gate
+    stage suite --spawn-heap-gate
     # A SIGKILL in the middle of a large MAP for the victim must not wait for
     # the MAP to finish zeroing its pages.
-    stage /bin/syscall_testing --map-kill
+    stage suite --map-kill
     # A SIGKILL while a thread create is held between publishing the thread and
     # its first run must reap the victim.
-    stage /bin/syscall_testing --create-kill
+    stage suite --create-kill
     # An exec given up in its first step must leave the caller able to start
     # threads and exec.
-    stage /bin/syscall_testing --exec-abandon
+    stage suite --exec-abandon
     if test -z "$failed"; then
         echo "RTMux debug-inject: PASS"
     else
@@ -540,7 +557,7 @@ fi
 # kernel, so the harness builds one for this mode.
 if test "$rtmux_run" = "trace-negative"; then
     echo "RTMux trace-negative: BEGIN"
-    if /bin/syscall_testing --trace-negative; then
+    if suite --trace-negative; then
         echo "RTMux trace-negative: PASS"
     else
         echo "RTMux trace-negative: FAIL"
@@ -562,9 +579,9 @@ if test "$rtmux_run" = "serial-unblock"; then
     echo "RTMux serial-unblock: BEGIN"
     serial_fail=0
     /bin/pipe &
-    waitfor /dev/pipe 10 && /bin/syscall_testing --console-poll || serial_fail=1
+    waitfor /dev/pipe 10 && suite --console-poll || serial_fail=1
     /bin/dev-serial-8250 &
-    waitfor /dev/ser1 5 && /bin/syscall_testing --serial-unblock || serial_fail=1
+    waitfor /dev/ser1 5 && suite --serial-unblock || serial_fail=1
     if test "$serial_fail" = "0"; then
         echo "RTMux serial-unblock: PASS"
     else
@@ -656,7 +673,7 @@ fi
 
 if test "$rtmux_run" = "fdt-reserved-memory"; then
     echo "RTMux fdt-reserved-memory: BEGIN"
-    if /bin/syscall_testing --resv-fill; then
+    if suite --resv-fill; then
         echo "RTMux fdt-reserved-memory: PASS"
     else
         echo "RTMux fdt-reserved-memory: FAIL"
@@ -668,7 +685,7 @@ fi
 
 if test "$rtmux_run" = "fault-recovery"; then
     echo "RTMux fault-recovery: BEGIN"
-    if /bin/syscall_testing --fault-recovery; then
+    if suite --fault-recovery; then
         echo "RTMux fault-recovery: PASS"
     else
         echo "RTMux fault-recovery: FAIL"
@@ -680,7 +697,7 @@ fi
 
 if test "$rtmux_run" = "loader-negative"; then
     echo "RTMux loader-negative: BEGIN"
-    if /bin/syscall_testing --loader-negative; then
+    if suite --loader-negative; then
         echo "RTMux loader-negative: PASS"
     else
         echo "RTMux loader-negative: FAIL"
@@ -810,7 +827,7 @@ run_shutdown_sync_wedge() {
 run_syslog_wrap() {
     echo
     echo "RTMux syslog-wrap: BEGIN"
-    if /bin/syscall_testing --sys-log-wrap; then
+    if suite --sys-log-wrap; then
         echo "RTMux syslog-wrap: PASS"
     else
         echo "RTMux syslog-wrap: FAIL"
@@ -1050,11 +1067,7 @@ if test "$mount_ok" = "1"; then
         echo
         echo "RTMux syscall-testing: BEGIN"
         /bin/pipe &
-        if test -n "$rtmux_laps"; then
-            /bin/syscall_testing --laps "$rtmux_laps" && st_ok=1 || st_ok=0
-        else
-            /bin/syscall_testing && st_ok=1 || st_ok=0
-        fi
+        suite && st_ok=1 || st_ok=0
         if test "$st_ok" = "1"; then
             echo "RTMux syscall-testing: PASS"
         else
@@ -1108,7 +1121,7 @@ if test "$mount_ok" = "1"; then
         echo
         echo "RTMux posix-cap-boundary: BEGIN"
         /bin/pipe &
-        if /bin/syscall_testing --posix-cap-boundary; then
+        if suite --posix-cap-boundary; then
             echo "RTMux posix-cap-boundary: PASS"
         else
             echo "RTMux posix-cap-boundary: FAIL"
@@ -1121,7 +1134,7 @@ if test "$mount_ok" = "1"; then
         echo
         echo "RTMux least-privilege-manifest: BEGIN"
         /bin/pipe &
-        if /bin/syscall_testing; then
+        if suite; then
             echo "RTMux least-privilege-manifest: PASS"
         else
             echo "RTMux least-privilege-manifest: FAIL"
@@ -1134,7 +1147,7 @@ if test "$mount_ok" = "1"; then
         echo
         echo "RTMux boot-manifest: BEGIN"
         /bin/pipe &
-        if /bin/syscall_testing; then
+        if suite; then
             echo "RTMux boot-manifest: PASS"
         else
             echo "RTMux boot-manifest: FAIL"
@@ -1151,7 +1164,7 @@ if test "$mount_ok" = "1"; then
         echo
         echo "RTMux syscall-testing-disk: BEGIN"
         /bin/pipe &
-        if /usr/bin/syscall_testing; then
+        if suite_at /usr/bin/syscall_testing; then
             echo "RTMux syscall-testing-disk: PASS"
         else
             echo "RTMux syscall-testing-disk: FAIL"

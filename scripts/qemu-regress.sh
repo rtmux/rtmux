@@ -682,8 +682,11 @@ Options:
                     single-server modes: 60; lkl-multi/lkl-multi-crash: 180;
                     lkl-multi --stress: 360)
   --repeat N        Number of boots to run (default: 1)
-  --laps N          syscall-testing/leak-gate: run the suite N times in one boot
-                    (guest rtmux.laps=N) and require N 'lap=<n> PASS' lines
+  --laps N          any suite mode (one that runs syscall_testing): run it N
+                    times in one boot (guest rtmux.laps=N) and require N
+                    'lap=<n> PASS' lines; a mode that never runs the suite
+                    prints none and fails. Not serial-unblock, whose input the
+                    host sends once per boot
   --procs N         spawn-storm: keep N idle processes alive across the storm
                     (guest rtmux.spawn_procs=N) and print the kernel's teardown
                     cost (pshut) and longest interrupts-off window (irqoff)
@@ -1573,8 +1576,10 @@ case "$LAPS" in
         exit 2
         ;;
     *)
-        if [ "$MODE" != "syscall-testing" ] && [ "$MODE" != "leak-gate" ]; then
-            echo "qemu-regress: --laps is only valid with --mode syscall-testing or leak-gate" >&2
+        # The host feeds serial-unblock its input once, by sequence number from
+        # boot; a second lap would wait for bytes that never come.
+        if [ "$MODE" = "serial-unblock" ]; then
+            echo "qemu-regress: --laps is not valid with serial-unblock (host-driven input)" >&2
             exit 2
         fi
         ;;
@@ -3097,6 +3102,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
 
     if [ -n "$LAPS" ]; then
         local lap
+        # A multi-stage mode prints one lap=1..N set per stage, so a PASS line
+        # for each lap does not mean every stage passed it: no lap may FAIL.
+        if tr -d '\r' <"$log" | grep -Eq '^lap=[0-9]+ FAIL$'; then
+            echo "  FAIL     ${MODE} lap failed: $(tr -d '\r' <"$log" | grep -Em1 '^lap=[0-9]+ FAIL$')"
+            tail -n 160 "$log"
+            return 1
+        fi
         for lap in $(seq 1 "$LAPS"); do
 
             # The serial log ends lines with CR LF, and grep -E does not read
@@ -3275,9 +3287,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  fault-recovery bad_syscall_enosys[[:space:]]*$' \
             '^fault-event event_id=illegal-syscall severity=deny subject=self cause=out-of-range-call action=return-ENOSYS authority_delta=none[[:space:]]*$' \
             '^  PASS  fault-recovery crash_loop[[:space:]]*$' || return 1
-        check_fault_report_bound "$log" 'ecall: invalid syscall' 100000 || return 1
-        # Five single faults above, then the crash loop's forty children.
-        check_fault_report_bound "$log" 'user fault: ' 45 || return 1
+        check_fault_report_bound "$log" 'ecall: invalid syscall' $((100000 * ${LAPS:-1})) ||
+            return 1
+        # Five single faults above, then the crash loop's forty children, per lap.
+        check_fault_report_bound "$log" 'user fault: ' $((45 * ${LAPS:-1})) || return 1
     fi
 
     if [ "$MODE" = "rcu-lookup-measure" ]; then

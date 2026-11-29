@@ -1056,12 +1056,24 @@ void test_sysfs_open_stress(void)
     check(started == 2 && !st.bad[0] && !st.bad[1],
           "sysfs two clients each read their own file", detail);
 
-    /* A slot taken twice is freed twice or never: count what is left. */
-    while (nopen <= SYSFS_STRESS_SLOTS &&
-           (fds[nopen] = open("/sys/version", O_RDONLY)) >= 0)
-        nopen++;
-    snprintf(detail, sizeof detail, "%d opens succeeded, errno %d", nopen,
-             errno);
+    /* A slot taken twice is freed twice or never: count what is left. Another
+     * reader (a soak's census of /sys/kstats) may hold one for a moment, so a
+     * short count is retried; a lost slot stays lost.
+     */
+    for (int tries = 0; tries < 5; tries++) {
+        struct timespec nap = {.tv_nsec = 200000000L};
+
+        while (nopen <= SYSFS_STRESS_SLOTS &&
+               (fds[nopen] = open("/sys/version", O_RDONLY)) >= 0)
+            nopen++;
+        snprintf(detail, sizeof detail, "%d opens succeeded, errno %d", nopen,
+                 errno);
+        if (nopen >= SYSFS_STRESS_SLOTS || tries == 4)
+            break;
+        while (nopen > 0)
+            (void) close(fds[--nopen]);
+        (void) nanosleep(&nap, NULL);
+    }
     check(nopen == SYSFS_STRESS_SLOTS,
           "sysfs pool holds all its slots after the stress", detail);
     while (nopen > 0)
