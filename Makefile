@@ -987,6 +987,9 @@ check-rt-budgets:
 	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
 	    'must cite exactly one of PB-IOMMU-ABSENT, PB-IOMMU-UNDESCRIBED' \
 	    tests/rt-budgets/bad-net-riscv-only.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    '`max-count` 65 exceeds budget-count 64' \
+	    tests/rt-budgets/bad-count-over-budget.md
 
 check-irq-contract:
 	$(msg) CHECK IRQ contract review coverage

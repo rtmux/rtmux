@@ -27,6 +27,12 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                        "platform-field.ere")) as _f:
     PLATFORM_RE = re.compile(_f.read().strip())
 
+# A block with `unit: count` measures how many times something happens, not how
+# long it takes: it carries max-count, p99-count and budget-count in place of the
+# -ns fields.
+COUNT_KEYS = {"max-ns": "max-count", "p99-ns": "p99-count",
+              "budget-ns": "budget-count"}
+
 PERF_REQUIRED = [
     "claim",
     "metric",
@@ -95,7 +101,20 @@ def main(argv):
             print(f"{path}: {exc}", file=sys.stderr)
             rc = 1
             continue
+        unit = data.get("unit")
+        if unit not in (None, "count"):
+            print(f"{path}: line {start_line}: `unit` must be `count` if present",
+                  file=sys.stderr)
+            rc = 1
+        names = COUNT_KEYS if unit == "count" else {k: k for k in COUNT_KEYS}
+        if unit == "count":
+            for key in COUNT_KEYS:
+                if key in data:
+                    print(f"{path}: line {start_line}: a `unit: count` block "
+                          f"takes `{COUNT_KEYS[key]}`, not `{key}`", file=sys.stderr)
+                    rc = 1
         for key in REQUIRED:
+            key = names.get(key, key)
             if key not in data or not data[key]:
                 print(f"{path}: line {start_line}: missing `{key}`", file=sys.stderr)
                 rc = 1
@@ -122,25 +141,26 @@ def main(argv):
             print(f"{path}: line {start_line}: date must be YYYY-MM-DD",
                   file=sys.stderr)
             rc = 1
-        for key in ("samples", "max-ns", "p99-ns"):
+        budget_key = names["budget-ns"]
+        for key in ("samples", names["max-ns"], names["p99-ns"]):
             if key in data and not re.match(r"^\d+$", data[key]):
                 print(f"{path}: line {start_line}: `{key}` must be integer",
                       file=sys.stderr)
                 rc = 1
-        if "budget-ns" in data:
-            if not re.match(r"^\d+$", data["budget-ns"]):
-                print(f"{path}: line {start_line}: `budget-ns` must be integer",
+        if budget_key in data:
+            if not re.match(r"^\d+$", data[budget_key]):
+                print(f"{path}: line {start_line}: `{budget_key}` must be integer",
                       file=sys.stderr)
                 rc = 1
             elif not schema_only:
-                budget = int(data["budget-ns"])
-                for key in ("max-ns", "p99-ns"):
+                budget = int(data[budget_key])
+                for key in (names["max-ns"], names["p99-ns"]):
                     if key in data and re.match(r"^\d+$", data[key]):
                         value = int(data[key])
                         if value > budget:
                             print(
                                 f"{path}: line {start_line}: `{key}` {value} "
-                                f"exceeds budget-ns {budget}",
+                                f"exceeds {budget_key} {budget}",
                                 file=sys.stderr)
                             rc = 1
     if not blocks:

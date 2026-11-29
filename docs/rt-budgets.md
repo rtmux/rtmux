@@ -55,6 +55,9 @@ Blocks with `unknown` fields or zero samples are acceptable only
 while no release claim cites them.  Release notes must cite measured blocks.
 Blocks that include `budget-ns` are enforced by `make check-rt-budgets`: both
 `max-ns` and `p99-ns` must be less than or equal to that ceiling.
+A block that counts events rather than timing them says `unit: count` and
+carries `max-count`, `p99-count` and `budget-count` in place of the three `-ns`
+fields, under the same rules.
 Generated trace budgets use raw `lkl-measure` rows when present; scheduler CSV
 rows remain the fallback and diagnostic histogram source.
 
@@ -1496,6 +1499,77 @@ The block carries no `budget-ns`: the realtime deviation is characterization,
 not a gated ceiling, for the TCG reason above. The gated facts are structural
 and asserted by the probe's exit status: hog reaches ENOMEM without a crash,
 canary intact at peak pressure, realtime loop not starved.
+
+### Allocator backing requests and the allocator lock
+
+libc's malloc (lib/libc/alloc/malloc-core.c) cuts small blocks from 256 KiB
+chunks, so one request for backing store (`__crt_morecore`, an mmap to the
+memory server with the default backing) serves many allocations, and it drops
+the allocator lock while the request is out, so a thread waiting for memory
+never makes the others wait for the lock. `__rtmux_mallocstats_morecore()`
+counts the requests, mapped blocks included.
+
+The malloc phase of `lock-rank-stress` (tests/userland/lock-rank-stress/malloc.c)
+gates both. Four threads each hold 2048 blocks of 16 to 2048 bytes (8192 in
+all, about 8.4 MB of bucket space if every thread held its peak at once, so 32
+chunks) and free them; the backing requests they cause must stay at or below
+8192 / K. The program replaces libc's `__crt_morecore` and `__crt_lesscore`,
+and each call first has a helper thread free a block, which takes the
+allocator lock and needs no backing, within 2 s; a caller holding the lock
+across the request fails the run. Eight mapped blocks must be one map and one unmap each.
+
+The first measurement found the lock drop costing memory. Threads that found
+the pool short at once each mapped a chunk; the first to get the lock back used
+its own and the others' were cut into class blocks, which made each one a
+single block of the 256 KiB class that no small request splits. With one hart,
+where every thread blocks in the mmap and the next runs into the same refill,
+the workload took 64 to 104 requests over 8 runs (CPUS=1); with eight harts 18
+to 32 over 28 runs. A chunk that loses the race is now kept whole for the next
+refill, which takes it before asking for another, so a race costs at most one
+idle chunk per other thread. After it: 28 to 33 requests over 12 runs with
+CPUS=1 and 18 to 19 over 12 runs with CPUS=8. The host test
+(tests/host/test-malloc-stats.c) forces the race with a slowed backing store:
+2 MiB of 2 KiB blocks from four threads takes 21 to 27 chunks before and stays
+within the 12 it allows after.
+
+K = 192 puts the bound at 42: above the largest count measured (33) and above
+what the workload can need with every block held at once (32 chunks, a short
+tail, and an idle chunk for each of the other three threads), and below the
+smallest count measured before the fix (64). Two deliberate regressions fail it:
+refill keeping the lock across `__crt_morecore` gives `held=1` on the first
+request, and 4 KiB chunks give 1890 requests.
+
+```rt-budget
+class: malloc backing requests per 8192 small allocations, 4 threads, 1 hart
+unit: count
+command: CPUS=1 scripts/qemu-regress.sh --mode smp-invariants --keep-logs (lock-rank-stress 100, malloc phase)
+config-hash: sha256:29eaee3b4f26cc5ec7e3dd492b740af217336c58b4cfa048c32abbfb94687004
+target: qemu-system-riscv64 8.2.2 virt, 1 vCPU, 256M, TCG
+platform: qemu-only PB-TLB-SFENCE
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 4fa3f1b-dirty
+samples: 12
+max-count: 33
+p99-count: 33
+budget-count: 42
+histogram-artifact: build/lkl-logs/smp-invariants-1.log
+```
+
+```rt-budget
+class: malloc backing requests per 8192 small allocations, 4 threads, 8 harts
+unit: count
+command: make check-smp-invariants (guest: lock-rank-stress 100, malloc phase)
+config-hash: sha256:29eaee3b4f26cc5ec7e3dd492b740af217336c58b4cfa048c32abbfb94687004
+target: qemu-system-riscv64 8.2.2 virt, 8 vCPU, 256M, TCG multi-thread
+platform: qemu-only PB-TLB-SFENCE
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 4fa3f1b-dirty
+samples: 12
+max-count: 19
+p99-count: 19
+budget-count: 42
+histogram-artifact: build/lkl-logs/smp-invariants-1.log
+```
 
 ### Fence in the Blocking Path (kill and cancel recheck)
 

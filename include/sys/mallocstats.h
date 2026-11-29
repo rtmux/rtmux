@@ -41,6 +41,15 @@ struct __rtmux_mallocstats {
 __BEGIN_DECLS
 /* Fill *__st; returns 0, or -1 with errno EINVAL if it is NULL. */
 extern int __rtmux_mallocstats(struct __rtmux_mallocstats *__st);
+
+/* Requests the allocator has made for backing store (__crt_morecore calls, each
+ * an mmap with the default backing): one per chunk a small-block class is
+ * refilled from, and one per directly mapped block, failed ones included. It is
+ * not a field of struct __rtmux_mallocstats because that struct is allocated by
+ * the caller: growing it would let the library write past the end of one a
+ * program built against the old header passes.
+ */
+extern unsigned long long __rtmux_mallocstats_morecore(void);
 __END_DECLS
 
 #endif /* _SYS_MALLOCSTATS_H_ */

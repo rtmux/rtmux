@@ -68,6 +68,11 @@ int __rtmux_mallocstats(struct __rtmux_mallocstats *st)
     return 0;
 }
 
+unsigned long long __rtmux_mallocstats_morecore(void)
+{
+    return __crt_mallocstats_morecore();
+}
+
 int posix_memalign(void **memptr, size_t alignment, size_t size)
 {
     void *p;

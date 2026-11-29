@@ -20,5 +20,6 @@ void __crt_free(void *cp) __hidden;
 void *__crt_malloc(size_t nbytes) __hidden;
 void *__crt_realloc(void *cp, size_t nbytes, int *bad) __hidden;
 void __crt_mallocstats(struct __rtmux_mallocstats *st) __hidden;
+unsigned long long __crt_mallocstats_morecore(void) __hidden;
 
 #endif

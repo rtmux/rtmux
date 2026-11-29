@@ -3,7 +3,8 @@
  * "LICENSE" for information on usage and redistribution of this file.
  *
  * malloc-stats-test.c - the allocator counters read through
- * __rtmux_mallocstats: allocations, frees, bytes in use, peak and failures.
+ * __rtmux_mallocstats: allocations, frees, bytes in use, peak and failures,
+ * and the backing requests read by __rtmux_mallocstats_morecore.
  *
  * The sizes are exact for this allocator: a small block is a power-of-two
  * bucket less its 8-byte header, and a mapped block (128 KiB and up) is the
@@ -90,6 +91,30 @@ void test_malloc_stats(void)
     check(p && b.allocs == a.allocs + 1 && b.bytes_in_use >= a.bytes_in_use + 300 * 1024 &&
               c.bytes_in_use == a.bytes_in_use && c.frees == a.frees + 1,
           "a mapped block is counted and returned", "wrong counters for a large block");
+
+    {
+        unsigned long long m0 = __rtmux_mallocstats_morecore(), m1;
+
+        int got;
+
+        p = malloc(300 * 1024);
+        got = p != NULL; /* p is indeterminate once freed */
+        m1 = __rtmux_mallocstats_morecore();
+        free(p);
+        check(got && m1 == m0 + 1 && __rtmux_mallocstats_morecore() == m1,
+              "a mapped block is one backing request and its free none",
+              "wrong backing request count for a large block");
+        p = malloc(24);
+        free(p);
+        m0 = __rtmux_mallocstats_morecore();
+        for (int i = 0; i < 32; i++)
+            v[i] = malloc(24);
+        m1 = __rtmux_mallocstats_morecore();
+        for (int i = 0; i < 32; i++)
+            free(v[i]);
+        check(m1 - m0 <= 1, "32 small blocks take at most one chunk",
+              "small blocks asked for backing more than once");
+    }
 
     a = snap();
     errno = 0;

@@ -3441,6 +3441,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     if [ "$MODE" = "smp-invariants" ]; then
         require_log_patterns_in_order "$log" "SMP invariant smoke" \
             '^lock-rank-stress: AB_workers=' \
+            '^lock-rank-stress: malloc threads=4 .* held=0 ok[[:space:]]*$' \
             '^rcu-lookup-measure: measure-overhead samples=100 ' \
             '^revoke-stress: PASS[[:space:]]*$' \
             '^preempt-latency: (PASS|AUDIT-REQUIRED) ' \
