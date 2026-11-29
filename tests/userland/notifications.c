@@ -388,6 +388,46 @@ int test_start_thread(pthread_t *tid, int policy, int prio, void *(*fn)(void *),
     return rc;
 }
 
+int kstats_read(int fd, char *buf, size_t cap)
+{
+    ssize_t n, total = 0;
+
+    if (lseek(fd, 0, SEEK_SET) != 0)
+        return -1;
+    while (total < (ssize_t) cap - 1 && (n = read(fd, buf + total, cap - 1 - (size_t) total)) > 0)
+        total += n;
+    buf[total < 0 ? 0 : total] = '\0';
+    return (int) total;
+}
+
+long kstats_get(const char *snap, const char *key)
+{
+    size_t klen = strlen(key);
+
+    for (const char *p = snap; p && *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL)
+        if (!strncmp(p, key, klen) && p[klen] == '=')
+            return strtol(p + klen + 1, NULL, 10);
+    return -1;
+}
+
+long kstats_lookup(const char *key, char *buf, size_t cap)
+{
+    int fd = open("/sys/kstats", O_RDONLY | O_CLOEXEC), n;
+
+    if (fd < 0)
+        return -1;
+    n = kstats_read(fd, buf, cap);
+    (void) close(fd);
+    return n > 0 ? kstats_get(buf, key) : -1;
+}
+
+long kstats_value(const char *key)
+{
+    static char buf[8192];
+
+    return kstats_lookup(key, buf, sizeof buf);
+}
+
 /* Keep the observer process alive through the injected window. Reaping an
  * inject helper here can wait for an RCU grace period on the stalled hart. */
 

@@ -215,6 +215,11 @@ jobs:
           - name: crash-storm
             run: make check-crash-storm
             experimental: true
+          # The ordered events, the miss count and the counters are functional;
+          # the lateness behind them is timing on a shared runner.
+          - name: rt-abuse
+            run: make check-rt-abuse
+            experimental: true
           - name: spawn-storm-200
             run: CPUS=4 ./scripts/qemu-regress.sh --mode spawn-storm --procs 200 --timeout 900
             experimental: true

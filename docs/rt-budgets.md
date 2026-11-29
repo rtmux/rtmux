@@ -23,6 +23,7 @@ the exact configuration of that run.
 | Per-kernel-call kernel-side cost | measured, absolute FU740-gated | per-kernel-call cost blocks below (tracelogger-kcall) | qemu-only PB-TIMER-RDTIME |
 | LKL host-op wait | measured, TCG-dependent | LKL host-op wait-span block below (tracelogger-lkl-fsd/netd) | qemu-only PB-TIMER-RDTIME |
 | Message round trip | under 100 us same CPU, under 250 us cross CPU | send/receive/reply benchmark | qemu-only PB-TIMER-RDTIME |
+| Periodic task lateness under abuse | 20 ms QEMU functional budget, no miss in 10 000 periods; hardware budget open (1 000 000 periods on a named board) | periodic task lateness under abuse blocks below (`make check-rt-abuse`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET |
 | LKL request round trip | under 2 ms on QEMU baseline | `lkl-measure` and traced `lkl-fsd`/`lkl-netd` QEMU rows; FU740 rows required before hardware claims | qemu-only PB-TIMER-RDTIME, PB-DMA-COHERENT |
 
 ## Measurement Block Format
@@ -57,7 +58,31 @@ Blocks that include `budget-ns` are enforced by `make check-rt-budgets`: both
 `max-ns` and `p99-ns` must be less than or equal to that ceiling.
 A block that counts events rather than timing them says `unit: count` and
 carries `max-count`, `p99-count` and `budget-count` in place of the three `-ns`
-fields, under the same rules.
+fields, under the same rules; a block without it takes no `-count` field.
+
+A published worst-case figure states the conditions it was taken under in an
+`rt-conditions` block beside its `rt-budget` block:
+
+```text
+class: the class of an rt-budget block in the same file
+board: the machine: QEMU version and accelerator, or the named board
+harts: how many harts ran, a positive integer
+load: what else ran, and the host load for a figure taken on a shared host
+duration: a count first: 10000 periods of 1000000 ns
+method: how the figure is measured, from what clock, in which source
+instrumentation: none, or the instrumentation the kernel was built with
+max-ns: the worst case
+p99-ns: optional
+budget-ns: optional; max-ns must not exceed it
+```
+
+`make check-rt-budgets` requires every field but `p99-ns` and `budget-ns`: a
+p99 alone does not publish a worst case. Conditions for a class no `rt-budget`
+block measures are refused, as are conditions whose `max-ns`, `p99-ns` or
+`budget-ns` differ from that block's or that the block does not carry.
+Conditions for a `unit: count` block take `max-count`, `p99-count` and
+`budget-count` in their place, and an `-ns` field there is refused. A measured
+block without conditions is still accepted: the older rows predate the rule.
 Generated trace budgets use raw `lkl-measure` rows when present; scheduler CSV
 rows remain the fallback and diagnostic histogram source.
 
@@ -1143,6 +1168,112 @@ The detector is tested against a real stall: on a CONFIG_DEBUG_INJECT kernel,
 for 300 ms in the middle of the cross-hart pass and passes only if the pass
 reports the late wake (part of `--mode debug-inject`). Under the host audit the
 same stall is refused as a FAIL, because the hart's thread was running.
+
+### Periodic task lateness under abuse
+
+`make check-rt-abuse` (`--mode rt-abuse`, then `rt-abuse-instr` on a
+`CONFIG_INSTRUMENTATION=y` kernel) runs a critical task for 10 000 periods of
+1 ms: its own process, SCHED_FIFO 60, sleeping to an absolute deadline
+advanced by one period each time (`rt_abuse_critical`,
+`tests/userland/rt-abuse.c`). Lateness is the CLOCK_MONOTONIC wake minus that
+deadline; a deadline is missed when the lateness exceeds the budget. Around
+it, from before its first period to after its last: a CPU hog at each of
+priorities 1 to 9 (bursts of 4 ms with 4 ms sleeps, so all nine run on four
+harts), the crash storm of `crash-storm` one child after another, NVMe reads
+of p8 with write-and-verify on p7, console bursts of 16 lines every 50 ms,
+and, a quarter of the way in, the containment scenario (a server denied the
+remote IPC registration it was never granted, then faulting with SIGSEGV,
+reaped and restarted by its supervisor, its old connection failing EBADF, the
+logger recording the recovery), followed by one `/dev/shmem` fill written at
+priority 30 until it is refused with ENOMEM, held 100 ms and released; the
+fill is over once `pa.free_bytes` is back within 8 MiB of its level before
+the fill, which must take at most 1 s.
+`scripts/rt-abuse-check.py` holds the ordered events, the miss count and the
+load and counter figures. QEMU runs with a 256 MiB TCG translation cache
+(`EMU_TCG_TB_SIZE`), since the storm keeps spawning fresh images.
+
+Measured on the reference host, 4 vCPU, five plain boots and three
+instrumented ones, host load average 3.9 to 5.5 on 64 cores. Plain: worst
+cases 4.99, 4.98, 4.79, 2.20 and 4.30 ms, p99 1.09 to 1.16 ms; the periods
+around the fault and the restart (115 to 168 of them) at most 2.46 ms.
+Instrumented: worst cases 5.32, 8.16 and 9.80 ms, p99 1.16 to 1.24 ms, the
+fault window at most 1.67 ms. 66 to 76 % of periods wake 100 to 250 us late;
+117 to 177 per run (1.2 to 1.8 %) wake more than 1 ms late, none more than
+5 ms on the plain kernel and 4 to 6 per run on the instrumented one. The
+figures are TCG timing on a shared host, not the kernel's: they
+are a functional bound for QEMU, and the hardware budget needs the board run
+below.
+
+```rt-budget
+class: periodic task lateness under abuse
+command: make check-rt-abuse (guest: syscall_testing --rt-abuse; 10000 periods of 1000000 ns, SCHED_FIFO 60)
+config-hash: sha256:68e739792f427f496cf055c779524fa60344b6631025179fe8a8b6dd0e8409b2
+target: qemu-system-riscv64 8.2.2 virt, 4 vCPU, 256M, TCG multi-thread, tb-size 256 MiB
+platform: qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 4f3c6a3 plus the rt-abuse harness of this change
+samples: 50000
+max-ns: 4989000
+p99-ns: 1160200
+budget-ns: 20000000
+histogram-artifact: artifacts/rt/qemu-virt-rt-abuse.txt
+```
+
+```rt-conditions
+class: periodic task lateness under abuse
+board: qemu-system-riscv64 8.2.2 virt, multi-threaded TCG, 256 MiB translation cache, 256M guest
+harts: 4
+load: hogs at priorities 1-9, crash storm, NVMe read and write-verify, console bursts, a server fault and restart, a /dev/shmem fill to ENOMEM; host load average 3.9-5.5 on 64 cores
+duration: 50000 periods of 1000000 ns (five boots of 10000)
+method: wake minus absolute deadline on CLOCK_MONOTONIC, deadline advanced one period per wake (tests/userland/rt-abuse.c rt_abuse_critical); max over all periods
+instrumentation: none
+max-ns: 4989000
+p99-ns: 1160200
+budget-ns: 20000000
+```
+
+```rt-budget
+class: periodic task lateness under abuse, instrumented kernel
+command: make check-rt-abuse (mode rt-abuse-instr, CONFIG_INSTRUMENTATION=y; same guest)
+config-hash: sha256:68e739792f427f496cf055c779524fa60344b6631025179fe8a8b6dd0e8409b2 plus CONFIG_INSTRUMENTATION=y
+target: qemu-system-riscv64 8.2.2 virt, 4 vCPU, 256M, TCG multi-thread, tb-size 256 MiB
+platform: qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 4f3c6a3 plus the rt-abuse harness of this change
+samples: 30000
+max-ns: 9803200
+p99-ns: 1241300
+budget-ns: 20000000
+histogram-artifact: artifacts/rt/qemu-virt-rt-abuse-instr.txt
+```
+
+```rt-conditions
+class: periodic task lateness under abuse, instrumented kernel
+board: qemu-system-riscv64 8.2.2 virt, multi-threaded TCG, 256 MiB translation cache, 256M guest
+harts: 4
+load: as the plain row; host load average 3.9-5.0 on 64 cores
+duration: 30000 periods of 1000000 ns (three boots of 10000)
+method: as the plain row
+instrumentation: CONFIG_INSTRUMENTATION=y
+max-ns: 9803200
+p99-ns: 1241300
+budget-ns: 20000000
+```
+
+The QEMU functional budget is 20 ms (`RTA_BUDGET_NS`, held again by
+`scripts/rt-abuse-check.py`): twice the worst case of the twenty boots run
+while building this harness, the instrumented 9.80 ms, since shared runners
+stretch the TCG tail. It is what the gate's zero-miss rule and the
+instrumented-against-plain comparison (worst cases within one budget of each
+other; 4.81 ms apart here) are held to, and it is not a hardware figure. The
+comparison cannot fail once both boots have passed, since each worst case then
+lies between 0 and the budget: it records that the instrumentation stays
+inside the functional budget, not how much it costs. An overhead bound
+tighter than the budget needs the board figures.
+
+The authoritative budget for this class is a board figure: the same guest on a
+named FU740 (or other [hw] board) for at least 1 000 000 periods, with its
+conditions block. That run has not been made; it is open.
 
 ### Contended PRIO_INHERIT mutex wake
 
@@ -4157,7 +4288,7 @@ provenance block exist.
 | Scheduling order | fixed-priority and round-robin dispatch order under contention | `--mode rr-fairness` and `--mode sporadic-budget` check ordering and budget behavior on the named QEMU configuration; no hardware timing claim | experimental | realtime engineer |
 | Capability denial | withheld-capability and stale-handle requests return the documented error | `tests/userland/capgate.c` and `make check-cap-namespace` check denial functionally; no denial-latency block yet | experimental | IPC owner |
 | Timer expiry | timer expiry delivery and tickless idle wake | `tests/userland/timers.c` and `--mode tickless-idle` check expiry and idle behavior functionally; the timer-jitter block above is the only measured timer row | experimental | realtime engineer |
-| Fault recovery | user fault, malformed capability, and illegal private call handled without widening authority | `--mode fault-recovery` smoke-tests four fault classes; no recovery-latency block yet | experimental | memory owner |
+| Fault recovery | user fault, malformed capability, and illegal private call handled without widening authority | `--mode fault-recovery` smoke-tests four fault classes; `--mode rt-abuse` faults and restarts a server under load while a periodic task's lateness stays within its QEMU functional budget (the abuse blocks above); no recovery-latency block yet | experimental | memory owner |
 
 ## Runtime Footprint Gate
 

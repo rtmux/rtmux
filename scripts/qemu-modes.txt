@@ -72,6 +72,8 @@ rcu-lookup-measure
 revoke-stress
 roottask-wait-watch
 rr-fairness
+rt-abuse
+rt-abuse-instr
 rt-check
 rt-check-instr
 serial-unblock

@@ -54,6 +54,9 @@ release criterion.
 - Teardown interrupt-off span on the HiFive Unmatched:
   `scripts/fu740-irqoff-budget.sh`. Proxy: the teardown rows of `make
   check-rt-instr` (8 vs 512 processes within 1.2x).
+- Worst-case lateness under abuse on the HiFive Unmatched: rt-abuse for at least
+  1 000 000 periods, published with its conditions block. Proxy: `make
+  check-rt-abuse` (10 000 periods against a 20 ms QEMU functional budget).
 - Spawn TLB and I-cache broadcasts on the HiFive Unmatched: before and after
   counts and spawn time (QEMU: 20 to 1 remote shootdowns and 9 to 4 fence.i
   broadcasts per spawn, asserted in `make check-spawn-storm`).

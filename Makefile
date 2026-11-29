@@ -48,6 +48,7 @@ LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 .PHONY: check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
 .PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-gap-anchors check-rt-extra check-irq-modes check-hart-watchdog check-smp-bringup
 .PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm
+.PHONY: check-rt-abuse
 .PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead check-event-contract check-laps
 .PHONY: check-qemu-deps check-lkl-differential-deps check-map-phys-inventory check-rcu-sched driver-gate indent check-indent check-style-deps
 .PHONY: posix-matrix check-posix-matrix check-posix-matrix-strict-ignore check-posix-matrix-options check-pse51 check-opts-pse51 check-posix-profile-header check-posix-profile-config check-posix-profile-surface posix-profile-boot-probe check-lkl-floor check-lkl-profile lkl-profile-smoke check-syscall-abi check-libc-abi
@@ -692,6 +693,7 @@ check-laps: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 check-event-contract:
 	$(msg) CHECK "console event-line contract"
 	$(Q)scripts/rtmux-events-test.sh
+	$(Q)scripts/rt-abuse-check-test.sh
 
 check-trace-export:
 	$(msg) CHECK trace exporters
@@ -864,6 +866,34 @@ check-crash-storm: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	$(msg) CHECK "crash storm"
 	$(Q)scripts/qemu-regress.sh --mode crash-storm --timeout $(CRASH_STORM_TIMEOUT)
 
+# A SCHED_FIFO periodic task under hogs at every non-realtime priority, the crash
+# storm, NVMe, console and filesystem-fill load and a server-fault containment
+# scenario, on a plain kernel and an instrumented one; scripts/rt-abuse-check.py
+# judges each boot (ordered events, no deadline missed against the QEMU
+# functional budget, counters), and the two worst cases must differ by less
+# than that budget, which the checker holds (implied once both boots pass; see
+# docs/rt-budgets.md). The logs must show which boot ran the instrumented
+# kernel: only that one prints irqoff reports.
+RT_ABUSE_TIMEOUT ?= 900
+RT_ABUSE_BUDGET_NS = $(shell sed -n 's/^BUDGET_NS = \([0-9][0-9]*\)$$/\1/p' scripts/rt-abuse-check.py)
+# Where qemu-regress.sh --keep-logs writes the boots' logs.
+RT_ABUSE_LOG_DIR = $(or $(QEMU_REGRESS_LOG_DIR),build/lkl-logs)
+check-rt-abuse: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+	$(msg) CHECK "realtime lateness under abuse"
+	$(Q)scripts/rt-abuse-check-test.sh
+	$(Q)rm -f '$(RT_ABUSE_LOG_DIR)'/rt-abuse-[0-9]*.log '$(RT_ABUSE_LOG_DIR)'/rt-abuse-instr-[0-9]*.log
+	$(Q)scripts/qemu-regress.sh --mode rt-abuse --timeout $(RT_ABUSE_TIMEOUT) --keep-logs
+	$(Q)scripts/qemu-regress.sh --mode rt-abuse-instr --timeout $(RT_ABUSE_TIMEOUT) --keep-logs
+	$(Q)test -n "$(RT_ABUSE_BUDGET_NS)" || { echo "no BUDGET_NS in scripts/rt-abuse-check.py" >&2; exit 1; }
+	$(Q)! grep -aq 'irqoff: ' '$(RT_ABUSE_LOG_DIR)/rt-abuse-1.log' || \
+	    { echo "check-rt-abuse: the baseline kernel is instrumented" >&2; exit 1; }
+	$(Q)grep -aq 'irqoff: ' '$(RT_ABUSE_LOG_DIR)/rt-abuse-instr-1.log' || \
+	    { echo "check-rt-abuse: rt-abuse-instr ran an uninstrumented kernel" >&2; exit 1; }
+	$(Q)$(PYTHON) scripts/rt-check-compare.py --abs \
+	    --max-max-delta-ns $$(($(RT_ABUSE_BUDGET_NS) - 1)) \
+	    --base '$(RT_ABUSE_LOG_DIR)/rt-abuse-[0-9]*.log' \
+	    --instr '$(RT_ABUSE_LOG_DIR)/rt-abuse-instr-[0-9]*.log'
+
 check-spawn-storm: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	$(msg) CHECK "concurrent spawn storm ($(SPAWN_STORM_REPEAT) boots on 4 harts, 2 on 2)"
 	$(Q)rc=0; \
@@ -1001,6 +1031,32 @@ check-rt-budgets:
 	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
 	    '`max-count` 65 exceeds budget-count 64' \
 	    tests/rt-budgets/bad-count-over-budget.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'a block without `unit: count` takes `max-ns`, not `max-count`' \
+	    tests/rt-budgets/bad-ns-count-field.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'missing `max-ns`' tests/rt-budgets/bad-conditions-p99-only.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'missing `board`' tests/rt-budgets/bad-conditions-no-board.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'which no rt-budget block measures' tests/rt-budgets/bad-conditions-orphan.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    '`harts` must be a positive integer' tests/rt-budgets/bad-conditions-harts.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    '`max-ns` 3 exceeds budget-ns 2' tests/rt-budgets/bad-conditions-over-budget.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    '`max-ns` 1 disagrees' tests/rt-budgets/bad-conditions-disagree.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    '`max-ns` does not match the rt-budget block' \
+	    tests/rt-budgets/bad-conditions-count-unit.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'missing `max-count`' tests/rt-budgets/bad-conditions-count-no-max.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    '`budget-ns` 5, which the rt-budget block does not carry' \
+	    tests/rt-budgets/bad-conditions-invented-budget.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'duplicate rt-budget class `periodic task lateness at rest`' \
+	    tests/rt-budgets/bad-duplicate-class.md
 
 check-irq-contract:
 	$(msg) CHECK IRQ contract review coverage

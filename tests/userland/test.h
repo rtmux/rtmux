@@ -165,6 +165,16 @@ int loader_hold_child(int n);
 void test_loader_context_hold(void);
 void test_loader_share_gate(void);
 void test_loader_context_share(void);
+/* /sys/kstats, one key=value a line (docs/kstats.md). kstats_read rereads a
+ * snapshot from the start of fd into buf, NUL-terminated, and returns its
+ * length or -1; kstats_get is the value of key in a snapshot, or -1 when no
+ * line starts with "key=". kstats_lookup reads one snapshot into buf and looks
+ * key up; kstats_value does the same in a static buffer, so only from one
+ * thread at a time.
+ */
+int kstats_read(int fd, char *buf, size_t cap);
+long kstats_get(const char *snap, const char *key);
+long kstats_lookup(const char *key, char *buf, size_t cap);
 long kstats_value(const char *key);
 int pgrp_races(void);
 int pgrp_debug_access(void);
@@ -200,6 +210,12 @@ int leak_lap_check(int lap);
 int leak_gauges_sample(int fd, long *base);
 const char *leak_gauges_settle(int fd, const long *base, long *was, long *now);
 int crash_storm(int iterations);
+#define CRASH_EXITED (-2)   /* crash_storm_child: the child exited, unsignalled */
+#define CRASH_UNREAPED (-3) /* crash_storm_child: waitpid failed */
+int crash_storm_child(int i, int *status_out, int *err_out);
+int rt_abuse(void);
+int rt_abuse_critical(void);
+int rt_abuse_server(const char *pid_arg, const char *chid_arg, const char *gen_arg);
 void leak_suite_delta(int lap, const char *suite);
 
 /* Malformed-user-pointer test helpers, shared by the negative suites.

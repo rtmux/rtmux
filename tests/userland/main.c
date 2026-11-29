@@ -1985,6 +1985,12 @@ int main(int argc, char *argv[])
     }
     if (argc == 3 && !strcmp(argv[1], "--crash-storm") && atoi(argv[2]) > 0)
         return crash_storm(atoi(argv[2]));
+    if (argc == 2 && !strcmp(argv[1], "--rt-abuse"))
+        return rt_abuse();
+    if (argc == 2 && !strcmp(argv[1], "--rt-abuse-critical"))
+        return rt_abuse_critical();
+    if (argc == 5 && !strcmp(argv[1], "--rt-abuse-server"))
+        return rt_abuse_server(argv[2], argv[3], argv[4]);
     if (argc == 2 && (!strcmp(argv[1], "--fault-mprotect-ro") ||
                       !strcmp(argv[1], "--mprotect-ro-readable"))) {
         /* Two halves of the page-isolation proof dev-nvme relies on to make its

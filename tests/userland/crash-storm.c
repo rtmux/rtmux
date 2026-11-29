@@ -134,18 +134,39 @@ static int heartbeat_start(pthread_t *tid, struct heartbeat *hb)
     return EOK;
 }
 
-/* One child of kind k; 0 when it was reaped with the kind's signal. */
-static int crash_one(const struct crash_kind *k)
+/* Child i of the storm, of kind i mod NKINDS: 0 when it was reaped with the
+ * kind's signal, the posix_spawn error when it could not start,
+ * CRASH_EXITED when it exited instead (as a child that cannot get memory for
+ * its worker thread does), CRASH_UNREAPED when waitpid failed, and -1 when it
+ * was killed by another signal. *err_out is the spawn's error, or waitpid's
+ * errno when the reap failed, else 0. rt-abuse.c runs the same storm under its
+ * load.
+ */
+int crash_storm_child(int i, int *status_out, int *err_out)
 {
+    const struct crash_kind *k = &crash_kinds[(size_t) i % NKINDS];
     char *quiet = k->signo == SIGSEGV && strstr(k->arg, "stack") ? "--quiet" : NULL;
     char *argv[] = {"syscall_testing", (char *) k->arg, quiet, NULL};
     pid_t pid;
-    int status;
+    int status = 0, rc;
 
-    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) != EOK)
-        return -1;
-    if (waitpid(pid, &status, 0) != pid)
-        return -1;
+    *status_out = -1;
+    *err_out = 0;
+    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+    if (rc != EOK) {
+        *err_out = rc;
+        return rc;
+    }
+    /* rt-abuse runs this under its load, where a caught signal can
+     * interrupt the reap.
+     */
+    if (test_waitpid(pid, &status) != pid) {
+        *err_out = errno;
+        return CRASH_UNREAPED;
+    }
+    *status_out = status;
+    if (WIFEXITED(status))
+        return CRASH_EXITED;
     return WIFSIGNALED(status) && WTERMSIG(status) == k->signo ? 0 : -1;
 }
 
@@ -172,10 +193,10 @@ int crash_storm(int iterations)
         return EXIT_FAILURE;
     }
     for (int i = 0; i < iterations; i++) {
-        const struct crash_kind *k = &crash_kinds[(size_t) i % NKINDS];
+        int status, err;
 
         atomic_store(&hb.iteration, i);
-        if (crash_one(k) == 0)
+        if (crash_storm_child(i, &status, &err) == 0)
             reaped++;
         else
             wrong[(size_t) i % NKINDS]++;

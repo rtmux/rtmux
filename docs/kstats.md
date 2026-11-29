@@ -35,7 +35,7 @@ Each kernel object pool `<name>` produces three live-count gauges.
 | --- | --- | --- |
 | `soul.<name>.used` | objects in use | live count: returns to baseline when the objects are freed |
 | `soul.<name>.reserved` | free objects held back for allocation-free realtime delivery | live count: tracks attached realtime sources |
-| `soul.<name>.total` | objects allocated, free or in use | retained capacity: may grow and plateau, does not shrink |
+| `soul.<name>.total` | objects allocated, free or in use | retained capacity: grows with demand and falls back toward recent use, never below the pool's floor (see Allowed exceptions below) |
 | `thread.live` | threads | live count of threads that are in some process's thread vector (summed over the process table, each vector under its `vec_slock`); a subset of `soul.thread.used`. The difference is threads whose soul nobody owns: a reap in flight (settles) or a leak. Server dispatch pools add a thread when requests overlap and shed one only past their high-water mark, so `soul.thread.used` itself rises by a few under load and stays; leak tests gate on `soul.thread.used - thread.live`. Not atomic with the pool counters: a thread created or reaped during the read shows as +-1 that settles |
 | `timeout.live` | timers | live count of the threads in `thread.live` that own a timeout timer (`thread_t.timeout`, allocated on a thread's first timed wait, freed with the thread); a subset of `soul.timer.used`. Which pool threads have timed out yet depends on scheduling, so `soul.timer.used` moves by +-1 or 2 with no leak; leak tests gate on `soul.timer.used - timeout.live`, which still counts a timer that outlived its thread and every explicit timer |
 | `prio.reply_depth` | hops | constant: `CONFIG_PRIO_REPLY_DEPTH`, the most REPLY or SEND hops one priority-propagation walk takes |
@@ -121,8 +121,11 @@ realtime paths in this profile:
 | kernel threads and the idle loop outside a kernel call | not on a client's path |
 
 These sites on realtime paths allocate only when a soul pool's free list is
-empty, and are counted when they do. The pools never shrink, so after boot
-they have grown past steady-state demand; the `object_alloc_common` and
+empty, and are counted when they do. A pool does shrink: every 100
+allocations its retained size is reset to the most it had in use over them,
+and `object_free` returns a soul above that to the heap, never going below the
+pool's floor (its `INITSOUL` minimum). Only the floor is capacity a realtime
+path can count on after a quiet spell; the `object_alloc_common` and
 `object_reserve` retry loops in `scripts/preempt-inventory.txt` are the same
 growth, classified there as `peer_dependent` with heap exhaustion as their exit:
 
@@ -139,6 +142,13 @@ Baseline, measured before the gate was added (`make check-rt`, 4 harts):
 site above fired during boot or the probes, in each of three runs. Over the
 same window `kheap.allocs` went from 67 to 182: the probes' 115 allocations
 were all on the allowed paths.
+
+`rt-abuse` (`make check-rt-abuse`, 4 harts) runs about twenty threads that
+each hold a timeout timer, against a timer pool floor that was 12: in three
+runs the counter rose by 36, 32 and 13, every one `ctx=timer call=75`, `ksys_timer_timeout`
+regrowing the pool after it had shrunk back. The floor is now 64, the floor of
+the notification, sync and connection pools, and the counter stays 0 over the
+whole `rt-abuse` run, load start-up included, in each run since.
 
 ## `/sys/log` — roottask log ring
 

@@ -587,6 +587,11 @@ Options:
                     spawn-storm (8x100 concurrent posix_spawn),
                     crash-storm (5000 crashing children of five kinds under a
                     10 ms heartbeat; scripts/crash-storm-check.sh),
+                    rt-abuse (a SCHED_FIFO periodic task under hogs, the crash
+                    storm, NVMe, console and filesystem-fill load and a
+                    server-fault containment scenario; CPUS=4 by default;
+                    scripts/rt-abuse-check.py), rt-abuse-instr (the same with
+                    CONFIG_INSTRUMENTATION=y),
                     pci-nvme-smoke, rt-check, leak-gate (opt-in killspawn + laps),
                     version-skew (kernel and initramfs from two trees; expects one
                     "version skew:" line),
@@ -690,7 +695,8 @@ Options:
                     times in one boot (guest rtmux.laps=N) and require N
                     'lap=<n> PASS' lines; a mode that never runs the suite
                     prints none and fails. Not serial-unblock, whose input the
-                    host sends once per boot
+                    host sends once per boot, nor rt-abuse and rt-abuse-instr,
+                    whose checker judges one run
   --crash-iterations N
                     crash-storm: crashing children per storm (default 5000)
   --procs N         spawn-storm: keep N idle processes alive across the storm
@@ -1143,23 +1149,28 @@ setup_fdt_sparse_harts_or_skip()
     export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-dtb $FDT_CPU_DTB"
 }
 
-# check_rt_heap LOG: rt-check samples kheap.rt_allocs (docs/kstats.md) before
-# and after its probes; a kernel heap allocation from a trap, IPC, scheduler or
-# timer path while they ran moves it. A missing or empty sample (a kernel built
-# without CONFIG_RT_HEAP_PROFILE) fails too. The rt-abuse mode is to assert the
-# same delta around its abuse load; it has no assertion here yet.
+# check_rt_heap LOG GUEST: the guest (rt-check around its probes, rt-abuse
+# around its abuse load) samples kheap.rt_allocs (docs/kstats.md) before and
+# after; a kernel heap allocation from a trap, IPC, scheduler or timer path in
+# between moves it. A missing or empty sample (a kernel built without
+# CONFIG_RT_HEAP_PROFILE) fails too.
 check_rt_heap()
 {
-    local log="$1" line before after t0 t1 excluded
+    local log="$1" guest="$2" line before after t0 t1 excluded
 
-    line="$(grep -a 'RTMux rt-check: kheap.rt_allocs before=' "$log" | tail -n 1)"
+    line="$(grep -a "RTMux ${guest}: kheap.rt_allocs before=" "$log" | tail -n 1)"
     before="$(printf '%s\n' "$line" | sed -n 's/.*before=\([0-9][0-9]*\) after=.*/\1/p')"
     after="$(printf '%s\n' "$line" | sed -n 's/.*after=\([0-9][0-9]*\).*/\1/p')"
-    # teardown-span is left out of the window (userland/init says why): the
-    # counter must not move up to it nor after it.
-    line="$(grep -a 'RTMux rt-check: kheap.rt_allocs teardown-span before=' "$log" | tail -n 1)"
-    t0="$(printf '%s\n' "$line" | sed -n 's/.*span before=\([0-9][0-9]*\) after=.*/\1/p')"
-    t1="$(printf '%s\n' "$line" | sed -n 's/.*span before=[0-9]* after=\([0-9][0-9]*\).*/\1/p')"
+    # rt-check leaves teardown-span out of its window (userland/init says
+    # why): the counter must not move up to it nor after it. A guest with no
+    # such line is asserted over its whole window.
+    t0=$before
+    t1=$before
+    line="$(grep -a "RTMux ${guest}: kheap.rt_allocs teardown-span before=" "$log" | tail -n 1)"
+    if [ -n "$line" ]; then
+        t0="$(printf '%s\n' "$line" | sed -n 's/.*span before=\([0-9][0-9]*\) after=.*/\1/p')"
+        t1="$(printf '%s\n' "$line" | sed -n 's/.*span before=[0-9]* after=\([0-9][0-9]*\).*/\1/p')"
+    fi
     if [ -z "$before" ] || [ -z "$after" ] || [ -z "$t0" ] || [ -z "$t1" ]; then
         echo "  FAIL     ${MODE}: no kheap.rt_allocs samples (CONFIG_RT_HEAP_PROFILE off?)"
         return 1
@@ -1623,6 +1634,12 @@ case "$LAPS" in
             echo "qemu-regress: --laps is not valid with serial-unblock (host-driven input)" >&2
             exit 2
         fi
+        # rt-abuse-check.py judges one run: one policy line and one event
+        # story, which a second lap would repeat.
+        if [ "$MODE" = "rt-abuse" ] || [ "$MODE" = "rt-abuse-instr" ]; then
+            echo "qemu-regress: --laps is not valid with $MODE (its checker judges one run)" >&2
+            exit 2
+        fi
         ;;
 esac
 
@@ -1670,9 +1687,19 @@ esac
 # filling; each whole-cache flush stops every hart for a time that grows with the
 # cache, and at QEMU's default it outlasts the heartbeat bound (see EMU_TCG_TB_SIZE
 # in scripts/emu.sh). A smaller cache flushes more often, each time briefly.
-if [ "$MODE" = "crash-storm" ]; then
+# rt-abuse runs the same storm under its critical task, on four harts unless
+# CPUS says otherwise, and says which cache its timing figures were taken with.
+case "$MODE" in
+crash-storm)
     export EMU_TCG_TB_SIZE="${EMU_TCG_TB_SIZE:-256}"
-fi
+    ;;
+rt-abuse|rt-abuse-instr)
+    export EMU_TCG_TB_SIZE="${EMU_TCG_TB_SIZE:-256}"
+    export CPUS="${CPUS:-4}"
+    echo "  NOTE     ${MODE}: spawn-heavy timing mode, CPUS=${CPUS}," \
+        "TCG translation cache ${EMU_TCG_TB_SIZE} MiB (EMU_TCG_TB_SIZE)"
+    ;;
+esac
 
 # leak-gate (opt-in) runs killspawn and then LAPS suite laps; default 3 laps.
 if [ "$MODE" = "leak-gate" ]; then
@@ -1695,7 +1722,7 @@ fi
 # regex (boot/pci-nvme-smoke's '^login:', sh-posix's anchored suite marker).
 PASS_GREP=-F
 case "$MODE" in
-    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm|crash-storm)
+    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm|crash-storm|rt-abuse)
         BEGIN_MARKER="RTMux ${MODE}: BEGIN"
         PASS_MARKER="RTMux ${MODE}: PASS"
         FAIL_MARKER="RTMux ${MODE}: FAIL"
@@ -1799,6 +1826,13 @@ case "$MODE" in
             echo "qemu-regress: --mode ${MODE} needs python3" >&2
             exit 2
         fi
+        ;;
+    rt-abuse-instr)
+        BEGIN_MARKER="RTMux rt-abuse: BEGIN"
+        PASS_MARKER="RTMux rt-abuse: PASS"
+        FAIL_MARKER="RTMux rt-abuse: FAIL"
+        MODE_ARG="rtmux.run=rt-abuse"
+        NEEDS_INSTRUMENTATION=1
         ;;
     rt-check-instr)
         BEGIN_MARKER="RTMux rt-check: BEGIN"
@@ -3341,6 +3375,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         report_teardown_span "$log" || return 1
     fi
 
+    if [ "$MODE" = "rt-abuse" ] || [ "$MODE" = "rt-abuse-instr" ]; then
+        python3 scripts/rt-abuse-check.py "$log" || {
+            echo "  FAIL     ${MODE} verdict"
+            return 1
+        }
+    fi
+
     if [ "$MODE" = "spawn-storm" ]; then
         check_spawn_storm_loader "$log" || return 1
         if [ -n "$PROCS" ]; then
@@ -3379,7 +3420,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
 
     case "$MODE" in
     rt-check|rt-check-instr)
-        check_rt_heap "$log" || return 1
+        check_rt_heap "$log" rt-check || return 1
+        ;;
+    rt-abuse|rt-abuse-instr)
+        check_rt_heap "$log" rt-abuse || return 1
         ;;
     esac
 

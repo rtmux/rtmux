@@ -1080,34 +1080,6 @@ void test_sysfs_open_stress(void)
         (void) close(fds[--nopen]);
 }
 
-/* /sys/kstats: every line is key=value, each documented key appears exactly
- * once, and soul.thread.used moves by exactly one while a thread is alive.
- */
-static int kstats_read(int fd, char *buf, size_t cap)
-{
-    ssize_t n, total = 0;
-
-    if (lseek(fd, 0, SEEK_SET) != 0)
-        return -1;
-    while (total < (ssize_t) cap - 1 &&
-           (n = read(fd, buf + total, cap - 1 - (size_t) total)) > 0)
-        total += n;
-    buf[total < 0 ? 0 : total] = '\0';
-    return (int) total;
-}
-
-/* Value of "key" in a kstats snapshot, or -1 if absent. */
-static long kstats_get(const char *snap, const char *key)
-{
-    size_t klen = strlen(key);
-
-    for (const char *p = snap; *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : p + strlen(p)) {
-        if (!strncmp(p, key, klen) && p[klen] == '=')
-            return strtol(p + klen + 1, NULL, 10);
-    }
-    return -1;
-}
-
 static void *kstats_thread_body(void *arg)
 {
     pthread_barrier_t *b = arg;
@@ -1119,6 +1091,9 @@ static void *kstats_thread_body(void *arg)
     return NULL;
 }
 
+/* /sys/kstats: every line is key=value, each documented key appears exactly
+ * once, and soul.thread.used moves by exactly one while a thread is alive.
+ */
 static void test_sys_kstats(void)
 {
     static const char *const pools[] = {

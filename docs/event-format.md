@@ -127,6 +127,8 @@ the sources against it, since the table alone cannot show what it used to hold.
 | `proc_terminate` | task | roottask | pid | `servers/roottask/proc/exit.c`, trace level |
 | `SPAWN_EXEC` | task | roottask | pid, nd | `servers/roottask/proc/spawn.c`, trace level |
 | `fault-event` | recovery | userland | event_id, severity, subject, cause, action, authority_delta | the fault fixtures of `tests/userland/main.c`; vocabulary in `docs/fault-recovery.md` |
+| `critical-task` | scheduler | userland | phase, pid, priority, period_ns, periods, budget_ns, after_recovery, misses, max_ns, window_max_ns | `tests/userland/rt-abuse.c`, the periodic task of `rt-abuse`: `phase=start` before its first period, `phase=continuing` after its last |
+| `kernel-alive` | watchdog | userland | harts, answered, gauges | `tests/userland/rt-abuse.c`, after the abuse: every online hart ran a thread pinned to it, and the kernel object gauges settled |
 
 ## Diagnostics
 
@@ -185,7 +187,9 @@ change or go with its code.
 ## The gate
 
 `make check-event-contract` (CI: the `static` job) runs
-`scripts/rtmux-events.py check` and the parser tests in `tests/events/`:
+`scripts/rtmux-events.py check` and the parser tests in `tests/events/`, and
+`scripts/rt-abuse-check-test.sh`, which holds the `rt-abuse` event story
+checker to a captured log and to mutations of it that must fail:
 
 - **Sources.** Every format printed in `kernel/` and `arch/riscv/` through
   `kprintf`, `kprintf_bounded`, `kprintf_emergency`,

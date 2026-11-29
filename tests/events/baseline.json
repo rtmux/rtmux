@@ -327,6 +327,29 @@
         "action",
         "authority_delta"
       ]
+    },
+    "userland/critical-task": {
+      "category": "scheduler",
+      "fields": [
+        "phase",
+        "pid",
+        "priority",
+        "period_ns",
+        "periods",
+        "budget_ns",
+        "after_recovery",
+        "misses",
+        "max_ns",
+        "window_max_ns"
+      ]
+    },
+    "userland/kernel-alive": {
+      "category": "watchdog",
+      "fields": [
+        "harts",
+        "answered",
+        "gauges"
+      ]
     }
   },
   "format": 1
