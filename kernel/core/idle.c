@@ -241,10 +241,20 @@ thread_t *idle_pick_thread(unsigned cpu)
     sie = kspinlock_lock_irqsave(&LOCAL_DPP->lock);
     rcu_sched_reader_enter();
     thp = NULL;
-    for (int t = 0; t < kernel_threads_prp->threads.nentries; t++) {
-        thread_t *cand =
-            vector_lookup(&kernel_threads_prp->threads, (unsigned) t);
 
+    /* One size and one array for the whole walk, read as vector_lookup reads
+     * them; a slot with a flag bit (free, or a thread being destroyed) is
+     * skipped as a lookup would miss it.
+     */
+    unsigned nslots = __atomic_load_n(&kernel_threads_prp->threads.nentries,
+                                      __ATOMIC_ACQUIRE);
+    void **slots = rcu_dereference(kernel_threads_prp->threads.vector);
+
+    for (unsigned t = 0; t < nslots; t++) {
+        thread_t *cand = __atomic_load_n(&slots[t], __ATOMIC_RELAXED);
+
+        if ((uintptr_t) cand & 3)
+            continue;
         if (cand && cand->state == STATE_READY &&
             (cand->runmask & (1u << cpu)) == 0 &&
             !thread_current_elsewhere(cand, cpu)) {

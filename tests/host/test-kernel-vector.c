@@ -27,6 +27,7 @@
 #define VEC(vec, index) ((vec)->vector[index])
 #define VECAND(ptr, bits) ((void *) ((uintptr_t) (bits) & (uintptr_t) (ptr)))
 #define VECOR(ptr, bits) ((void *) ((bits) | (uintptr_t) (ptr)))
+#define rcu_dereference(ptr) (ptr) /* kernel/include/rcu.h, one hart here */
 
 typedef struct vector_entry { /* kernel/include/objects.h */
     uint16_t nentries;

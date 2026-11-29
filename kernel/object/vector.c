@@ -70,10 +70,12 @@ static void check_vec(vector_t *vec)
 
 /* A grow replaces the slot array (vector_add) while lookups that take no lock
  * run on other harts: lookup_rcvid, lookup_pid_rcu, the owner lookup of a
- * contended mutex. Such a lookup reads the size before the array, each acquire,
- * so a size that includes the new slots comes with the array that has them; an
- * older size with either array names only slots both hold. The array it read
- * stays allocated for the rest of its kernel call (vector_retire).
+ * contended mutex. Such a lookup reads the size with acquire before the array,
+ * and a grow publishes the array before the size, so a size that includes the
+ * new slots comes with the array that has them; an older size with either array
+ * names only slots both hold. The slot is a dependent load of the array pointer
+ * and needs no fence of its own. The array read stays allocated for the rest of
+ * the caller's RCU-sched read section (vector_retire).
  */
 void *rdecl vector_lookup(vector_t *vec, unsigned id)
 {
@@ -82,7 +84,7 @@ void *rdecl vector_lookup(vector_t *vec, unsigned id)
 
     if (!vec || id >= __atomic_load_n(&vec->nentries, __ATOMIC_ACQUIRE))
         return NULL;
-    slots = __atomic_load_n(&vec->vector, __ATOMIC_ACQUIRE);
+    slots = rcu_dereference(vec->vector);
     ptr = __atomic_load_n(&slots[id], __ATOMIC_RELAXED);
     return ((uintptr_t) ptr & 3) ? NULL : ptr;
 }
