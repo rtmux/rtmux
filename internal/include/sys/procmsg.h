@@ -266,6 +266,11 @@ struct _proc_spawn_fd_info {
     int32_t coid;
     uint32_t key; /* msg_key_data key over the _IO_DUP the loader sends */
     uint32_t _pad;
+    /* The parent's endpoint cap for this fd: the kernel revokes it when the fd
+     * is closed, so a close and reopen at the same number, even one sharing
+     * the connection and its scoid, reads back another cap.
+     */
+    uint64_t endpoint_cap;
 };
 
 struct _proc_spawn_fd_reply {
