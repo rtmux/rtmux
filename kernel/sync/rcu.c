@@ -204,41 +204,64 @@ void rcu_sched_wait(rcu_epoch_t goal)
 {
     uint64_t online = cpu_online_snapshot();
     unsigned self = get_cpunum();
+    uint64_t pending = 0; /* harts not yet seen quiescent */
+    uint64_t noted = 0;   /* harts inject_note_rcu_wait() has counted */
 
     for (int i = 0; i < (int) num_processors; i++) {
         unsigned cpu = (unsigned) i;
-        unsigned depth;
 
         if (cpu == self || !cpu_in_mask(online, cpu))
             continue;
-        bool noted = false; /* inject_note_rcu_wait() until it counts */
+        pending |= 1ULL << cpu;
+    }
 
-        for (;;) {
+    /* Look at every hart still pending on each pass, rather than wait out one
+     * hart before looking at the next: a hart that only waits behind another
+     * (an interrupt dispatch spinning on a lock a stalled kernel call holds)
+     * then does not hide the one it waits for, and each hart the wait is held
+     * by is seen as such (inject_note_rcu_wait).
+     */
+    while (pending) {
+        for (int i = 0; i < (int) num_processors; i++) {
+            unsigned cpu = (unsigned) i;
+            unsigned depth;
+
+            if (!(pending & (1ULL << cpu)))
+                continue;
             if (__atomic_load_n(&pcpu_array[cpu].pc_rcu_waiting,
                                 __ATOMIC_RELAXED) != 0 &&
                 __atomic_load_n(&pcpu_array[cpu].pc_rcu_waiting,
-                                __ATOMIC_ACQUIRE) != 0)
-                break;
-            if (!cpu_online(cpu))
-                break;
+                                __ATOMIC_ACQUIRE) != 0) {
+                pending &= ~(1ULL << cpu);
+                continue;
+            }
+            if (!cpu_online(cpu)) {
+                pending &= ~(1ULL << cpu);
+                continue;
+            }
             /* Out of the kernel, and not dispatching an interrupt either. */
             depth = __atomic_load_n(&in_kcall[cpu], __ATOMIC_RELAXED);
             if (depth == 0 &&
                 __atomic_load_n(&in_kcall[cpu], __ATOMIC_ACQUIRE) == 0 &&
                 __atomic_load_n(&pcpu_array[cpu].pc_rcu_irq,
-                                __ATOMIC_ACQUIRE) == 0)
-                break;
+                                __ATOMIC_ACQUIRE) == 0) {
+                pending &= ~(1ULL << cpu);
+                continue;
+            }
             if (RCU_EPOCH_GEQ(__atomic_load_n(&pcpu_array[cpu].pc_rcu_qs,
                                               __ATOMIC_RELAXED),
                               goal) &&
                 RCU_EPOCH_GEQ(__atomic_load_n(&pcpu_array[cpu].pc_rcu_qs,
                                               __ATOMIC_ACQUIRE),
-                              goal))
-                break;
-            if (!noted)
-                noted = inject_note_rcu_wait(cpu);
-            rcu_cpu_relax();
+                              goal)) {
+                pending &= ~(1ULL << cpu);
+                continue;
+            }
+            if (!(noted & (1ULL << cpu)) && inject_note_rcu_wait(cpu))
+                noted |= 1ULL << cpu;
         }
+        if (pending)
+            rcu_cpu_relax();
     }
     cpu_smp_mb();
 }
