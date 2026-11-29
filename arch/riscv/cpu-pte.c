@@ -254,10 +254,11 @@ int cpu_pte_split(uintptr_t vaddr, struct mm_pte_manipulate *data)
     return EOK;
 }
 
-/* cpu_as_vaddrinfo — report the physical mapping for a virtual address.
+/* cpu_as_vaddrinfo — the identity-biased translation of a system address.
  *
- * Under the identity-biased mapping, the physical address is derived directly
- * from vaddr and the contiguous length runs to the end of the containing page.
+ * The physical address is derived directly from vaddr and the contiguous length
+ * runs to the end of the containing page. It walks no page table and claims
+ * every page is mapped: right only for system addresses (see ext_vaddrinfo).
  *
  * Parameters:
  *   prp    : owning process (unused — mapping is identity-biased)

@@ -62,26 +62,40 @@ int mm_mcreate(process_t *prp)
     adp->cpu.next = NULL;
     adp->cpu.prev = NULL;
 
+    /* prp is already in process_vector, so a page-table walker (ext_vaddrinfo)
+     * may look it up now: publish under the as_slock it reads prp->memory
+     * under, which also orders the fields above before the pointer.
+     */
+    kspinlock_lock(&as_slock);
     prp->memory = adp;
+    kspinlock_unlock(&as_slock);
     return EOK;
 }
 
 /* Tear down a process address space created by mm_mcreate.
  *
- * Unlinks the address_t from the process, frees the pgdir, and frees the
- * address_t. Parameters:
+ * Unlinks the address_t from the process under as_slock, then frees the pgdir
+ * and the address_t. A page-table walker that reads prp->memory under as_slock
+ * (ext_vaddrinfo) either sees NULL or finishes before the unlink, so the free
+ * never runs under its walk. The free itself runs unlocked: it takes the
+ * physical allocator's lock and broadcasts a TLB flush. Parameters:
  *   prp : the process to tear down
  */
 void mm_mdestroy(process_t *prp)
 {
     address_t *adp;
 
-    if (!prp || !(adp = prp->memory))
+    if (!prp)
+        return;
+    kspinlock_lock(&as_slock);
+    adp = prp->memory;
+    prp->memory = NULL;
+    kspinlock_unlock(&as_slock);
+    if (!adp)
         return;
 
     if (adp->cpu.pgdir)
         cpu_pgdir_free((pagetable_t) adp->cpu.pgdir);
 
     _sfree(adp, sizeof(*adp));
-    prp->memory = NULL;
 }

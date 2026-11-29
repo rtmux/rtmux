@@ -33,7 +33,8 @@
  *   lenp   : if non-NULL, receives the bytes from vaddr to the end of the
  *            leaf that maps it (4 KiB, 2 MiB or 1 GiB page)
  *   flags  : reserved (unused)
- * Return value: the PROT_* bits for the mapping, PROT_NONE if unmapped.
+ * Return value: the PROT_* bits for the mapping, PROT_NONE if no
+ * user-accessible leaf maps it or the address is non-canonical.
  */
 unsigned mm_vaddrinfo(pid_t pid,
                       process_t *prp,
@@ -59,6 +60,13 @@ unsigned mm_vaddrinfo(pid_t pid,
 
     (void) flags;
 
+    /* Between the top of the Sv39 user half and KERNEL_VIRT_BASE an address is
+     * non-canonical: the walk indexes only the low VPN bits and would answer
+     * for the user page it aliases.
+     */
+    if ((uintptr_t) vaddr >= (uintptr_t) MAXVA)
+        return PROT_NONE;
+
     /* Walk the target process's pgdir. Caller passes prp; we use its
      * address_t->cpu.pgdir (already a kernel high-VA pointer).
      */
@@ -75,9 +83,15 @@ unsigned mm_vaddrinfo(pid_t pid,
     if (!cpu_pte_lookup(pgdir, vaddr, &level, &pv))
         return PROT_NONE;
 
-    /* Translate PTE bits → POSIX prot bits. PTE_U doesn't matter for the caller
-     * (kernel S-mode access uses SUM); we report read/write/exec presence.
+    /* Every caller asks on behalf of user memory (an IPC buffer, a sync word,
+     * mem_offset). A supervisor-only leaf is not user memory: report it
+     * unmapped so its frame is never named. No such leaf is mapped below MAXVA
+     * in a user process today, so this is a backstop for one that is added.
      */
+    if (!(pv & PTE_U))
+        return PROT_NONE;
+
+    /* Translate PTE bits → POSIX prot bits: read/write/exec presence. */
     if (pv & PTE_R)
         prot |= PROT_READ;
     if (pv & PTE_W)
