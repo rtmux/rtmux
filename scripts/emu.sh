@@ -246,10 +246,19 @@ if [[ -n "${EMU_QEMU_OPTS:-}" ]]; then
     add_qemu_opts "${EMU_QEMU_EXTRA[@]}"
 fi
 
-# PCI serial device
+# PCI serial device. Nothing reads its output by default (the kernel monitor
+# writes there, and on QEMU virt those writes do not reach the backend), so it
+# goes to the null backend: a fixed shared file would let another user's file,
+# or a planted symlink, decide whether and where QEMU writes.
+# EMU_PCI_SERIAL_LOG=<file> keeps it; QEMU option values double their commas.
+if [[ -n "${EMU_PCI_SERIAL_LOG:-}" ]]; then
+    PCI_SERIAL_CHARDEV="file,id=pci-ser,path=${EMU_PCI_SERIAL_LOG//,/,,}"
+else
+    PCI_SERIAL_CHARDEV="null,id=pci-ser"
+fi
 add_qemu_opts \
     -device pci-serial,chardev=pci-ser \
-    -chardev file,id=pci-ser,path=/tmp/pci-serial.log
+    -chardev "$PCI_SERIAL_CHARDEV"
 
 # Any unrecognised script args we pass through to the kernel cmdline.
 if [[ ${#PASSTHROUGH[@]} -gt 0 ]]; then
