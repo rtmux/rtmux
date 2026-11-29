@@ -84,8 +84,9 @@ before allocating a thread.
 
 `interrupt_wait` rejects flag bits outside `RTMUX_INTR_WAIT_FLAGS_ALL`.
 
-`__timer_timeout` rejects undefined event notify bits before changing the
-current thread timeout.
+`__timer_timeout` rejects undefined event notify bits, and event types timer
+expiry cannot deliver (any but `SIGEV_NONE`, `SIGEV_NOTIFICATION` and
+`SIGEV_UNBLOCK`), before changing the current thread timeout.
 
 `connect_flags` rejects undefined bits in its mask and value before modifying
 the connection. Its defined bits are CLOEXEC and REVOKE_SEND.
@@ -106,11 +107,17 @@ callback, so attaching to one, masking or unmasking it fails with `EINVAL`
 when the id names an attachment, that attachment's own count. A named
 attachment must belong to the caller's process (`EPERM`) and be on the level
 the vector names (`EINVAL`); an id that names no attachment, such as -1,
-changes the level count alone.
+changes the level count alone. An unmask of that kind on a level with no
+attachment fails with `EINVAL`, since it would enable the source with no
+handler to take it.
 
 A `RTMUX_INTR_FLAGS_PROCESS` attachment outlives the thread that made it: when
-that thread exits it passes to another live thread of the process, and is
-detached when none is left to take it.
+that thread exits it passes to another live thread of the process, or to one
+being created that can no longer fail to start, and is detached when none is
+left to take it. A thread that its process's exit takes
+down while it waits in a send or reply releases its attachments the same way.
+An exec detaches every attachment of the old image, the caller's own and those
+passed to it by the threads the exec took down.
 
 Timer settime flags are zero, for a relative time, or `TIMER_ABSTIME`, the only
 defined bit; any other bit is rejected. Timer info accepts SEARCH and

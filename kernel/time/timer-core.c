@@ -959,23 +959,27 @@ void rdecl timer_period(void)
 }
 
 
-/* Report the time left before a timer fires. Parameters:
- *   tip  : timer to query
- *   left : receives the remaining and interval times (zeroed if inactive)
+/* The time left of a timer whose flags and itime the caller has read, so the
+ * clock read can run outside the lock that guarded those reads. Parameters:
+ *   flags : the timer's flags
+ *   itime : the timer's fire and interval times
+ *   left  : receives the remaining and interval times (zeroed if inactive)
  */
-void rdecl timer_remaining(ktimer_t *tip, struct _itimer *left)
+static void timer_left(unsigned flags,
+                       const struct _itimer *itime,
+                       struct _itimer *left)
 {
     uint64_t curtime;
 
-    if (!(tip->flags & RTMUX_TI_ACTIVE)) {
+    if (!(flags & RTMUX_TI_ACTIVE)) {
         left->nsec = left->interval_nsec = 0;
         return;
     }
 
-    left->interval_nsec = tip->itime.interval_nsec;
+    left->interval_nsec = itime->interval_nsec;
 
-    snap_time(&curtime, tip->flags & RTMUX_TI_TOD_BASED);
-    left->nsec = tip->itime.nsec - curtime;
+    snap_time(&curtime, flags & RTMUX_TI_TOD_BASED);
+    left->nsec = itime->nsec - curtime;
 
     /* Don't return negative time. Limit it to zero. */
     if ((int64_t) left->nsec < 0) {
@@ -1018,14 +1022,27 @@ int rdecl timer_past(int clockid, int flags, uint64_t *firetime)
  *   defer : capture a past-deadline fire on this CPU instead of delivering it
  *   held  : a lock of the caller's to release once the wheel lock is, before
  *           the fire is delivered, or NULL
+ * Return value: false when the timer was destroyed (timer_retire) and was left
+ *               off the wheel, else true.
  */
-static void timer_activate_impl(ktimer_t *tip, int defer, kspinlock_t *held)
+static bool timer_activate_impl(ktimer_t *tip, int defer, kspinlock_t *held)
 {
     uint64_t tod;
     struct timer_fire_defer fire;
     bool fired = false;
 
     WHEEL_LOCK();
+
+    /* A user timer destroyed since its settime looked at it stays off the
+     * wheel: timer_retire set the mark under this lock, so either it sees the
+     * timer queued here and takes it off, or this sees the mark.
+     */
+    if (__atomic_load_n(&tip->destroyed, __ATOMIC_RELAXED)) {
+        WHEEL_UNLOCK();
+        if (held)
+            kspinlock_unlock(held);
+        return false;
+    }
 
 #ifndef NDEBUG
     /* CRASHCHECK(tip->queue), naming the timer. crash_halt writes to the crash
@@ -1083,16 +1100,18 @@ static void timer_activate_impl(ktimer_t *tip, int defer, kspinlock_t *held)
             timer_fire_deliver(&fire);
         }
     }
+    return true;
 }
 
 /* Activate a timer whose own lock (tip->lock) the caller holds, and release
  * that lock. A past-deadline fire is delivered only after the release: the
  * delivery readies a thread under scheduler locks, which rank below
  * LOCK_CLASS_TIMER, so it must not run with a timer lock held.
+ * Return value: false when the timer was destroyed and so not activated.
  */
-void rdecl timer_activate_unlock(ktimer_t *tip)
+bool rdecl timer_activate_unlock(ktimer_t *tip)
 {
-    timer_activate_impl(tip, 0, &tip->lock);
+    return timer_activate_impl(tip, 0, &tip->lock);
 }
 
 /* Deliver this CPU's deferred timeout fire, if any. Called by block_release()
@@ -1121,7 +1140,8 @@ void rdecl timeout_deferred_fire(void)
 }
 
 
-/* Deactivate a timer, removing it from its queue.
+/* Deactivate a timer, removing it from its queue; the caller holds
+ * timer_wheel_slock (timer_deactivate takes it).
  *
  * Runs entirely under timer_wheel_slock, so no concurrent timer_expiry/
  * timer_fire can be mutating this timer: the timer is either still linked on a
@@ -1129,12 +1149,11 @@ void rdecl timeout_deferred_fire(void)
  *   tip : timer to deactivate
  * Return value: non-zero if the timer was still active, 0 otherwise.
  */
-int rdecl timer_deactivate(ktimer_t *tip)
+static int timer_deactivate_locked(ktimer_t *tip)
 {
     unsigned flags;
     struct timer_queue *queue;
 
-    WHEEL_LOCK();
     flags = tip->flags;
     /* Set interval to zero to prevent timer_rearm() from doing anything */
     tip->itime.interval_nsec = 0;
@@ -1165,8 +1184,103 @@ int rdecl timer_deactivate(ktimer_t *tip)
             timer_recompute_deadline();
     }
 
-    WHEEL_UNLOCK();
     return flags & RTMUX_TI_ACTIVE;
+}
+
+/* Deactivate a timer under the wheel lock (see timer_deactivate_locked). */
+int rdecl timer_deactivate(ktimer_t *tip)
+{
+    return timer_deactivate_remaining(tip, NULL);
+}
+
+
+/* Deactivate tip only while it still targets thp (any target when thp is NULL),
+ * tested under the wheel lock. A settime retargets the timer to its caller
+ * before the activation that takes this lock, so an exit that decided to drop
+ * thp's timers no longer undoes an arm another thread made meanwhile.
+ * Parameters:
+ *   tip : timer to deactivate
+ *   thp : the thread it must still target, or NULL
+ * Return value: non-zero if the timer was deactivated.
+ */
+int rdecl timer_deactivate_target(ktimer_t *tip, const thread_t *thp)
+{
+    int was_active = 0;
+
+    /* Only an active arm: a settime that has taken the timer off the wheel and
+     * not yet retargeted it is writing its new interval, which
+     * timer_deactivate_locked would clear.
+     */
+    WHEEL_LOCK();
+    if ((tip->flags & RTMUX_TI_ACTIVE) && (!thp || tip->thread == thp))
+        was_active = timer_deactivate_locked(tip);
+    WHEEL_UNLOCK();
+    return was_active;
+}
+
+/* Read a user timer's time left and take it off the wheel, in one hold of the
+ * wheel lock. The expiry (timer_rearm) and timer_retire write the fields the
+ * time left is read from under that lock alone, so a caller holding only
+ * tip->lock must not read them outside it. Only those fields are copied under
+ * the lock; the clock read and the arithmetic run after it. Parameters:
+ *   tip  : timer to deactivate
+ *   left : receives the time left, or NULL
+ * Return value: non-zero if the timer was active.
+ */
+int rdecl timer_deactivate_remaining(ktimer_t *tip, struct _itimer *left)
+{
+    struct _itimer itime;
+    unsigned flags;
+    int was_active;
+
+    WHEEL_LOCK();
+    flags = tip->flags;
+    itime = tip->itime;
+    was_active = timer_deactivate_locked(tip);
+    WHEEL_UNLOCK();
+    if (left)
+        timer_left(flags, &itime, left);
+    return was_active;
+}
+
+/* Snapshot a user timer's flags, times and time left in one hold of the wheel
+ * lock, for the same reason as timer_deactivate_remaining. Parameters:
+ *   tip   : timer to read
+ *   flags : receives tip->flags
+ *   itime : receives tip->itime
+ *   left  : receives the time left
+ */
+void rdecl timer_snapshot(ktimer_t *tip,
+                          uint32_t *flags,
+                          struct _itimer *itime,
+                          struct _itimer *left)
+{
+    WHEEL_LOCK();
+    *flags = tip->flags;
+    *itime = tip->itime;
+    WHEEL_UNLOCK();
+    timer_left(*flags, itime, left);
+}
+
+/* Mark a user timer destroyed and take it off the wheel for good, in one hold
+ * of the wheel lock: an activation that has not yet run (a settime holding the
+ * timer) leaves it off, and an expiry that runs after a lookup saw the mark
+ * finds it gone, so it is not fired again. A fire an expiry or activation
+ * recorded before the retirement is held by value and may still be delivered
+ * after it. Parameters:
+ *   tip : timer to retire
+ */
+void rdecl timer_retire(ktimer_t *tip)
+{
+    WHEEL_LOCK();
+    __atomic_store_n(&tip->destroyed, 1, __ATOMIC_RELEASE);
+
+    /* Off the wheel, a settime holding the timer may be writing its fields;
+     * leave them alone (its activation sees the mark).
+     */
+    if (tip->queue)
+        (void) timer_deactivate_locked(tip);
+    WHEEL_UNLOCK();
 }
 
 
@@ -1193,6 +1307,8 @@ ktimer_t *rdecl timer_alloc(process_t *prp)
          */
         tip->nresv = 0;
         tip->wait_bound = 0;
+        tip->destroyed = 0;
+        tip->refs = 1;
     }
     return tip;
 }
@@ -1222,6 +1338,14 @@ void rdecl timer_free(process_t *prp, ktimer_t *tip)
 
     CRASHCHECK(tip->queue);
     CRASHCHECK(tip->pending);
+#ifndef NDEBUG
+    /* A settime of this timer is still inside its own lock: it would write the
+     * freed timer and put it on the wheel.
+     */
+    if (tip->lock.owner_hart != 0xFF)
+        crash_halt("timer: freeing %p while hart %u holds its lock",
+                   (void *) tip, (unsigned) tip->lock.owner_hart);
+#endif
 
     /* Release the notification-soul reservation this timer took at create, but
      * only after any by-value deferred fire of this timer has drained. Draining
@@ -1358,7 +1482,7 @@ static void timeout_start_impl(thread_t *thp, int defer)
                  */
                 if (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
                     defer = 1;
-                timer_activate_impl(thp->timeout, defer, NULL);
+                (void) timer_activate_impl(thp->timeout, defer, NULL);
             }
             break;
         }
@@ -1405,18 +1529,24 @@ void rdecl timeout_stop(thread_t *thp)
             if (!tip)
                 crash();
 
+            struct _itimer *left = NULL;
+
             /* This is a special case since it returns a value. */
             if (thp->state == STATE_NANOSLEEP) {
                 /* Calculate time remaining if we were interrupted. */
                 atomic_or(&thp->flags, RTMUX_FLG_THR_NANOSLEEP);
                 /* Save time unslept for. */
                 if (KSTATUS(thp) != 0) {
-                    timer_remaining(thp->timeout, &thp->args.to.left);
+                    left = &thp->args.to.left;
                 } else {
                     thp->args.to.left.nsec = 0;
                 }
             }
-            timer_deactivate(tip);
+
+            /* The expiry writes flags and itime under the wheel lock alone, so
+             * the time left is read in the deactivation's hold of it.
+             */
+            (void) timer_deactivate_remaining(tip, left);
         }
         thp->timeout_flags = 0;
         break;

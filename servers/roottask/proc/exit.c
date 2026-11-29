@@ -9,6 +9,7 @@
  */
 
 #include <stdatomic.h>
+#include <stdbool.h>
 #include "externs.h"
 #include <sys/procmsg.h>
 #include <private/root-proc-info.h>
@@ -176,6 +177,40 @@ int proc_exit(ioserv_context_t *ctp, union proc_msg_union *msg)
     return IOSERV_NOREPLY;
 }
 
+#ifdef CONFIG_DEBUG_INJECT
+/* The pid whose exit next skips its whole-range unmap, as one that failed
+ * would, or 0 (_PROC_JOBCTL_DEBUG, PGRP_DEBUG_EXIT_UNMAP).
+ */
+static _Atomic pid_t exit_unmap_fail_pid;
+static _Atomic pid_t exit_unmap_taken_pid; /* the last exit that took it */
+
+/* Arm pid (0 disarms), or with -pid ask whether the exit of pid took the arm:
+ * EOK if it did, EBUSY if not.
+ */
+int proc_exit_unmap_fail_arm(pid_t pid)
+{
+    if (pid == INT32_MIN)
+        return EINVAL;
+    if (pid < 0)
+        return atomic_load(&exit_unmap_taken_pid) == -pid ? EOK : EBUSY;
+    atomic_store(&exit_unmap_fail_pid, pid);
+    return EOK;
+}
+
+static bool exit_unmap_fails(pid_t pid)
+{
+    pid_t armed = pid;
+
+    if (pid <= 0 ||
+        !atomic_compare_exchange_strong(&exit_unmap_fail_pid, &armed, 0))
+        return false;
+    atomic_store(&exit_unmap_taken_pid, pid);
+    return true;
+}
+#else
+#define exit_unmap_fails(pid) false
+#endif
+
 /* proc_terminate — PROC_CODE_TERM notification handler.
  *
  * Two entry paths:
@@ -336,7 +371,9 @@ int proc_terminate(message_context_t *ctp,
             (void) ProcessClearPls(pid);
             if (proc_wlock_adp(pid) != -1) {
                 proc_lock_owner_mark(pid);
-                root_vm_ops.munmap(pid, prp, 0, ~(size_t) 0, 0);
+                /* Whatever this leaves mapped, as_mdestroy_pid unmaps. */
+                if (!exit_unmap_fails(pid))
+                    (void) root_vm_ops.munmap(pid, prp, 0, ~(size_t) 0, 0);
                 as_mdestroy_pid(pid);
                 proc_unlock_adp(pid);
             }

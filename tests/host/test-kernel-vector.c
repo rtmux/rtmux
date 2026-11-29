@@ -95,6 +95,12 @@ static void _sfree(void *p, size_t size)
     frees++;
 }
 
+/* The debug-inject hold in vector_add is a no-op outside the kernel. */
+static void inject_vector_grow_window(const vector_t *vec)
+{
+    (void) vec;
+}
+
 #include "../../kernel/object/vector.c"
 
 static int objects[64] __attribute__((aligned(8)));
@@ -168,6 +174,20 @@ int main(void)
     assert(frees == 3 && !deferred &&
            freed_bytes == VECTOR_ARRAY_BYTES(older_n) + VECTOR_ARRAY_BYTES(old_n));
 
+    /* An object added with its flag set is hidden from the start: a lockless
+     * lookup never sees it unflagged, lookup2 finds it, and clearing the flag
+     * makes it visible (thread_create's publish).
+     */
+    {
+        vector_t hid = {0};
+        int id = vector_add(&hid, VECOR(&objects[0], 2), 0);
+
+        assert(id == 0 && vector_lookup(&hid, 0) == NULL);
+        assert(vector_lookup2(&hid, 0) == &objects[0]);
+        assert(vector_flag(&hid, 0, 0) == 0);
+        assert(vector_lookup(&hid, 0) == &objects[0]);
+        vector_free(&hid);
+    }
     /* The live array is freed with its trailer too. */
     old_n = vec.nentries;
     vector_free(&vec);

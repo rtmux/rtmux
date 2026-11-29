@@ -286,6 +286,7 @@ extern int memobj_pmem_walk_mm(
 /* These defines have to be different from all the user visible unmap flags */
 #define UNMAP_PRIVATIZE 0x80000000u
 #define UNMAP_NORLIMIT 0x40000000u
+#define UNMAP_KEEPNONE 0x20000000u /* unmap special entries too */
 
 extern int ms_unmap(pid_t pid,
                     address_t *adp,

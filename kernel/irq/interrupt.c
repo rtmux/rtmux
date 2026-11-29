@@ -190,6 +190,7 @@ ksys_interrupt_attach_event(thread_t *act,
     unsigned cpu;
     int level;
     int id;
+    int status;
 
     if (kap->flags & ~(uint32_t) RTMUX_INTR_FLAGS_ALL)
         return EINVAL;
@@ -201,14 +202,12 @@ ksys_interrupt_attach_event(thread_t *act,
         return EINVAL;
     if (user_slice_get(act, &event, kap->event, sizeof(event)))
         return EFAULT;
-    switch (SIGEV_GET_TYPE(&event)) {
-    case SIGEV_NONE:
-    case SIGEV_NOTIFICATION:
-    case SIGEV_UNBLOCK:
-        break;
-    default:
+    if (!sigevent_inline_ok(&event) || sigevent_register_check(&event) != EOK)
         return EINVAL;
-    }
+
+    /* Likewise a notification the delivery could never carry out. */
+    if ((status = sigevent_notification_target(&event)) != EOK)
+        return status;
 
     if ((level = interrupt_kcall_level(act, kap->intr)) == -1)
         return ENOERROR;
@@ -324,6 +323,15 @@ int kdecl ksys_interrupt_unmask(thread_t *act,
     if ((err = interrupt_mask_target(act, kap->id, (unsigned) level, &itp))) {
         kspinlock_unlock(&intr_attach_slock);
         return err;
+    }
+
+    /* A level-only unmask of a level with no attachment would enable the source
+     * with no handler to take it (and complete a claim no attachment asked
+     * for): refuse it. The queue changes only under intr_attach_slock.
+     */
+    if (!itp && !interrupt_level[level].queue) {
+        kspinlock_unlock(&intr_attach_slock);
+        return EINVAL;
     }
     status = interrupt_unmask((unsigned) level, itp);
     kspinlock_unlock(&intr_attach_slock);

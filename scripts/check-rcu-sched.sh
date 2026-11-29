@@ -3275,19 +3275,22 @@ if ! awk '
 fi
 
 if ! awk '
-    /int kdecl ksys_timer_create\(thread_t \*act,/ {
-        in_timer = 1
+    /int rdecl sigevent_notification_target\(const struct sigevent \*evp\)/ {
+        in_target = 1
     }
-    in_timer && /lookup_rcvid_open\(\);/ { saw_open = NR }
-    in_timer && /cop = lookup_connect/ { saw_lookup = NR }
-    in_timer && /chp = cop->channel/ { saw_channel = NR }
-    in_timer && /^}/ { in_timer = 0 }
+    in_target && /lookup_rcvid_open\(\);/ { saw_open = NR }
+    in_target && /cop = lookup_connect/ { saw_lookup = NR }
+    in_target && /chp = __atomic_load_n\(&cop->channel, __ATOMIC_ACQUIRE\)/ { saw_channel = NR }
+    in_target && /^}/ { in_target = 0 }
     END {
         exit !(saw_open && saw_lookup && saw_channel &&
                saw_open < saw_lookup && saw_lookup < saw_channel)
     }
-' kernel/time/timer.c; then
-    echo "RCU-sched: timer_create notification setup must open connobj_rcu before endpoint lookup/channel deref" >&2
+' kernel/ipc/event.c ||
+   ! grep -q 'sigevent_notification_target(&tip->event)' kernel/time/timer.c ||
+   ! grep -q 'sigevent_notification_target(&ev)' kernel/time/timer.c ||
+   ! grep -q 'sigevent_notification_target(&event)' kernel/irq/interrupt.c; then
+    echo "RCU-sched: notification setup (sigevent_notification_target, used by timer_create, timer_timeout and interrupt_attach_event) must open connobj_rcu before endpoint lookup/channel deref" >&2
     exit 1
 fi
 

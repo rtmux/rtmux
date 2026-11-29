@@ -333,9 +333,20 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
 
                 /* A thread stamped dead here skips thread_destroy's teardown
                  * (including its sync cleanup), yet may hold a mutex: hand
-                 * those on now.
+                 * those on now. Its interrupt attachments go too, or they would
+                 * outlive it naming the freed thread; once it was the last
+                 * active thread, every attachment of the process goes.
                  */
                 sync_thread_cleanup(thp);
+                if (prp->flags & RTMUX_FLG_PROC_CHECK_INTR) {
+                    /* Only a retarget needs this: it leaves no detach to wait
+                     * for handlers, and thread_destroy skips its flush for a
+                     * STATE_DEAD thread: drain any handler on another hart that
+                     * loaded thp before the retarget, as thread_destroy does.
+                     */
+                    if (interrupt_detach_owned(prp, thp))
+                        intrevent_flush();
+                }
             }
             thread_destroy(thp);
         }

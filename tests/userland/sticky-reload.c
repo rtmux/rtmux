@@ -344,6 +344,7 @@ struct sr_conns {
     long root;     /* roottask.connections */
     long objects;  /* mmapfd.objects */
     long zombies;  /* mmapfd.zombies */
+    long stale;    /* roottask.connections_stale */
 };
 
 static long sr_own_connections(void)
@@ -362,21 +363,22 @@ static long sr_own_connections(void)
 
 static void sr_sample(struct sr_conns *c)
 {
-    static const char *const keys[] = {"soul.connect.used",
-                                       "roottask.connections", "mmapfd.objects",
-                                       "mmapfd.zombies"};
-    long v[4] = {-1, -1, -1, -1};
+    static const char *const keys[] = {
+        "soul.connect.used", "roottask.connections", "mmapfd.objects",
+        "mmapfd.zombies", "roottask.connections_stale"};
+    long v[5] = {-1, -1, -1, -1, -1};
 
     c->own = sr_own_connections();
     /* One snapshot outside a soak census, which holds connections while it
      * runs; -1 throughout when it cannot be taken.
      */
-    if (kstats_quiet(-1, keys, v, 4) != 0)
-        v[0] = v[1] = v[2] = v[3] = -1;
+    if (kstats_quiet(-1, keys, v, 5) != 0)
+        v[0] = v[1] = v[2] = v[3] = v[4] = -1;
     c->used = v[0];
     c->root = v[1];
     c->objects = v[2];
     c->zombies = v[3];
+    c->stale = v[4];
 }
 
 /* Whether b holds more than a anywhere, or a gauge could not be read. */
@@ -386,23 +388,27 @@ static int sr_kept(const struct sr_conns *a, const struct sr_conns *b)
            b->own > a->own || b->root > a->root || b->objects > a->objects;
 }
 
-/* Name the owners of a difference in soul.connect.used between two samples. */
+/* Name the owners of a difference in soul.connect.used between two samples.
+ * The per-owner counts are connection ids and soul.connect.used counts
+ * connection objects, which two ids can share, so the remainder is only
+ * unattributed: most often another process, not certainly.
+ */
 static void sr_attribute(char *buf, size_t len, const struct sr_conns *a, const struct sr_conns *b)
 {
     long used = b->used - a->used, own = b->own - a->own, root = b->root - a->root;
 
     snprintf(buf, len,
              "soul.connect.used %ld -> %ld; own %+ld, roottask %+ld (mmapfd.objects %+ld, "
-             "zombies %ld -> %ld), other processes %+ld",
+             "zombies %ld -> %ld), roottask to a dead server %+ld, unattributed %+ld",
              a->used, b->used, own, root, b->objects - a->objects, a->zombies, b->zombies,
-             used - own - root);
+             b->stale - a->stale, used - own - root - (b->stale - a->stale));
 }
 
 void test_sticky_reload(void)
 {
     struct sr_ctl *ctl;
     pid_t server = -1, holder = -1;
-    char detail[224];
+    char detail[384];
     struct sr_conns conn0, conn1;
     int status = 0;
     int fd;

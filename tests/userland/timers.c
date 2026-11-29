@@ -563,6 +563,37 @@ static void test_timer_create_signal_event_rejected(void)
         (void) destroy_timer(tid);
 }
 
+/* A timeout whose event timer expiry cannot deliver is refused, as timer
+ * creation refuses it: armed, it would succeed and the event never arrive.
+ */
+static void test_timer_timeout_undeliverable_event(void)
+{
+    uint64_t ns = 10000000000ULL;
+    char detail[96] = "";
+    int bad = 0;
+
+    (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    for (int kind = 0; kind <= SIGEV_TYPE_MASK; kind++) {
+        struct sigevent ev = {.sigev_notify = kind};
+        int rc, err;
+
+        if (kind == SIGEV_NONE || kind == SIGEV_NOTIFICATION ||
+            kind == SIGEV_UNBLOCK)
+            continue;
+        errno = 0;
+        rc = __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, &ev, &ns,
+                             NULL);
+        err = errno;
+        if (rc != -1) /* armed: clear it before the next try */
+            (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+        if ((rc != -1 || err != EINVAL) && bad++ == 0)
+            snprintf(detail, sizeof detail, "type %d: rc=%d errno=%d", kind,
+                     rc, err);
+    }
+    check(bad == 0, "timer timeout rejects event types expiry cannot deliver",
+          detail);
+}
+
 static void test_timer_create_notification_bad_coid(void)
 {
     struct sigevent ev;
@@ -2363,6 +2394,7 @@ void test_timers(void)
     test_timer_create_null_event();
     test_timer_create_unknown_notify_bits();
     test_timer_create_signal_event_rejected();
+    test_timer_timeout_undeliverable_event();
     test_timer_create_notification_bad_coid();
 
     /* __timer_destroy success */
@@ -2584,40 +2616,59 @@ static void *settime_window_first(void *arg)
     return NULL;
 }
 
+/* Make the timer, arm the hold and start the first settime; name labels any
+ * fixture failure. Return value: 0 once the first thread is about to make its
+ * settime, -1 when the timer could not be made, -2 after another failure (the
+ * timer, and the first thread when *have_first, still need cleaning up).
+ */
+static int settime_window_begin(struct settime_window *w, pthread_t *first, int *have_first,
+                                const char *pidarg, const char *name)
+{
+    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+    char msarg[16];
+
+    if (timer_create(CLOCK_MONOTONIC, &ev, &w->tid) != 0) {
+        test_fail(name, strerror(errno));
+        return -1;
+    }
+    snprintf(msarg, sizeof msarg, "%d", SETTIME_WINDOW_MS);
+    if (inject_run("stall-timer-settime", pidarg, msarg) != 0) {
+        test_fail(name, "arm failed");
+        return -2;
+    }
+    if (pthread_create(first, NULL, settime_window_first, w) != 0) {
+        test_fail(name, "pthread_create failed");
+        return -2;
+    }
+    *have_first = 1;
+    if (!test_wait_flag(&w->started, 1, 5000)) {
+        test_fail(name, "the first settime did not start");
+        return -2;
+    }
+    if (atomic_load(&w->unpinned)) {
+        test_fail(name, "the first thread could not be pinned");
+        return -2;
+    }
+    return 0;
+}
+
 /* One try: 1 when the second call came inside the hold (and was checked), 0
  * when it missed it, -1 on a fixture failure.
  */
 static int settime_window_try(const char *pidarg)
 {
     struct settime_window w = {.rc = -1};
-    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
     struct itimerspec set = {.it_value = {.tv_sec = 4}, .it_interval = {.tv_sec = 2}};
     struct itimerspec got = {{0}};
-    char msarg[16], detail[192];
+    char detail[192];
     pthread_t first;
     int have_first = 0, rc = -1, err = 0, ret = -1;
     uint64_t t0 = 0, t1;
 
-    if (timer_create(CLOCK_MONOTONIC, &ev, &w.tid) != 0) {
-        test_fail("timer settime window fixture", strerror(errno));
+    switch (settime_window_begin(&w, &first, &have_first, pidarg, "timer settime window fixture")) {
+    case -1:
         return -1;
-    }
-    snprintf(msarg, sizeof msarg, "%d", SETTIME_WINDOW_MS);
-    if (inject_run("stall-timer-settime", pidarg, msarg) != 0) {
-        test_fail("timer settime window fixture", "arm failed");
-        goto out;
-    }
-    if (pthread_create(&first, NULL, settime_window_first, &w) != 0) {
-        test_fail("timer settime window fixture", "pthread_create failed");
-        goto out;
-    }
-    have_first = 1;
-    if (!test_wait_flag(&w.started, 1, 5000)) {
-        test_fail("timer settime window fixture", "the first settime did not start");
-        goto out;
-    }
-    if (atomic_load(&w.unpinned)) {
-        test_fail("timer settime window fixture", "the first thread could not be pinned");
+    case -2:
         goto out;
     }
     /* Into the hold, then set the same timer. */
@@ -2690,6 +2741,169 @@ int timer_settime_window(void)
         r = settime_window_try(pidarg);
     if (r == 0)
         test_fail("timer settime window fixture", "no try had the second settime inside the hold");
+    (void) test_pin_mask(~0U);
+    return 0;
+}
+
+/* --timer-destroy-window: a timer deleted while another thread's settime of it
+ * is held inside the timer's own lock must not be freed under that settime.
+ *
+ * A CONFIG_DEBUG_INJECT kernel holds the first settime in its locked window
+ * (STALL_TIMER_SETTIME) while this thread deletes the timer. Before the timer
+ * kept a reference for each call using it, the delete freed it there and the
+ * settime then wrote the freed timer and put it on the wheel; a kernel built
+ * with assertions halts on such a free ("freeing ... holds its lock"). Now the
+ * delete returns at once, the settime finds the timer destroyed and fails with
+ * EINVAL, and the last reference frees it off the wheel. Timers made after it
+ * must still work. Pinning and timing are as for --timer-settime-window.
+ * Return value: TC_EXIT_SKIP without three harts and fault injection, else 0.
+ */
+#define DESTROY_WINDOW_FIRE_MS 20
+#define DESTROY_WINDOW_AFTER 4 /* timers made and fired after the delete */
+
+/* A timer made after the delete fires and is deleted cleanly. */
+static void destroy_window_after(void)
+{
+    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+    struct itimerspec set = {.it_value = {.tv_nsec = DESTROY_WINDOW_FIRE_MS * 1000000L}};
+    struct _timer_info info = {0};
+    char detail[96];
+    timer_t tid;
+    int ok = 1;
+
+    for (int i = 0; i < DESTROY_WINDOW_AFTER && ok; i++) {
+        if (timer_create(CLOCK_MONOTONIC, &ev, &tid) != 0) {
+            snprintf(detail, sizeof detail, "create %d: %s", i, strerror(errno));
+            ok = 0;
+            continue;
+        }
+        if (timer_settime(tid, 0, &set, NULL) != 0) {
+            snprintf(detail, sizeof detail, "settime %d: %s", i, strerror(errno));
+            ok = 0;
+        } else {
+            sleep_ms(DESTROY_WINDOW_FIRE_MS * 3);
+            /* Fired: marked expired and off the wheel, not merely overdue. */
+            if (__timer_info(0, tid, 0, &info) < 0 || !(info.flags & RTMUX_TI_EXPIRED) ||
+                (info.flags & RTMUX_TI_ACTIVE)) {
+                snprintf(detail, sizeof detail, "timer %d did not fire (flags 0x%x)", i,
+                         (unsigned) info.flags);
+                ok = 0;
+            }
+        }
+        if (timer_delete(tid) != 0 && ok) {
+            snprintf(detail, sizeof detail, "delete %d: %s", i, strerror(errno));
+            ok = 0;
+        }
+    }
+    check(ok, "timers made after a delete inside a held settime work",
+          ok ? "fired and deleted" : detail);
+}
+
+/* One try: 1 when the delete came inside the hold (and was checked), 0 when it
+ * missed it, -1 on a fixture failure.
+ */
+static int destroy_window_try(const char *pidarg, struct inject_serve *srv)
+{
+    struct settime_window w = {.rc = -1};
+    struct itimerspec got;
+    char detail[192];
+    pthread_t first;
+    int have_first = 0, deleted = 0, held, rc, err, grc, gerr, ret = -1;
+    uint64_t t0, t1;
+
+    switch (settime_window_begin(&w, &first, &have_first, pidarg, "timer destroy window fixture")) {
+    case -1:
+        return -1;
+    case -2:
+        goto out;
+    }
+    /* Into the hold, then delete the timer, once the settime is seen to have
+     * reached the hold (a settime that had not yet looked the timer up would
+     * also fail with EINVAL after the delete). Asked through the helper
+     * started beforehand: a process spawned or reaped now would wait out the
+     * hold.
+     */
+    sleep_ms(SETTIME_WINDOW_INTO_MS);
+    held = inject_serve_cmd(srv, "site-status timer-settime");
+    if (held < 0) {
+        test_fail("timer destroy window fixture", "the inject helper did not answer");
+        goto out;
+    }
+    if (held != 0) {
+        ret = 0;
+        goto out;
+    }
+    t0 = clock_ns(CLOCK_MONOTONIC);
+    rc = timer_delete(w.tid);
+    err = errno;
+    t1 = clock_ns(CLOCK_MONOTONIC);
+    deleted = rc == 0;
+    grc = timer_gettime(w.tid, &got);
+    gerr = errno;
+    (void) pthread_join(first, NULL);
+    have_first = 0;
+    snprintf(detail, sizeof detail,
+             "settime rc %d errno %d after %llu ms, delete rc %d errno %d after %llu ms "
+             "(began %lld ms before the settime returned), gettime rc %d errno %d",
+             w.rc, w.err, (unsigned long long) ((w.end_ns - w.start_ns) / 1000000ULL), rc, err,
+             (unsigned long long) ((t1 - t0) / 1000000ULL),
+             ((long long) w.end_ns - (long long) t0) / 1000000LL, grc, gerr);
+    printf("  INFO  timer destroy window: %s\n", detail);
+    /* The settime was held, and the delete began well before it ended. */
+    if (!w.start_ns || !t0 || !w.end_ns ||
+        w.end_ns - w.start_ns < SETTIME_WINDOW_MS * 1000000ULL / 2 ||
+        t0 + SETTIME_WINDOW_MARGIN_MS * 1000000ULL > w.end_ns) {
+        ret = 0;
+        goto out;
+    }
+    /* The delete did not wait for the held settime: it returned well before
+     * the settime did. A deleting thread descheduled before its second
+     * timestamp also misses, and the next try repeats; a delete that waits
+     * misses every try, and the fixture fails.
+     */
+    if (!t1 || t1 + SETTIME_WINDOW_MARGIN_MS * 1000000ULL > w.end_ns) {
+        ret = 0;
+        goto out;
+    }
+    /* The settime, resumed after the delete, found the timer gone. */
+    check(rc == 0 && w.rc == -1 && w.err == EINVAL && grc == -1 && gerr == EINVAL,
+          "a timer deleted inside a held settime is not set by it", detail);
+    ret = 1;
+out:
+    if (have_first)
+        (void) pthread_join(first, NULL);
+    (void) inject_run("site-release", "timer-settime", NULL);
+    (void) inject_run("stall-timer-settime", "2147483647", "1"); /* disarm */
+    if (!deleted)
+        delete_timer(w.tid);
+    return ret;
+}
+
+int timer_destroy_window(void)
+{
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    char pidarg[16];
+    int r = 0;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3 || inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    if (inject_serve_start(&srv) != 0) {
+        test_fail("timer destroy window fixture", "the inject helper did not start");
+        return 0;
+    }
+    if (test_pin_mask(SETTIME_WINDOW_SECOND_MASK) != 0) {
+        test_fail("timer destroy window fixture", "this thread could not be pinned");
+        inject_serve_stop(&srv);
+        return 0;
+    }
+    for (int i = 0; i < SETTIME_WINDOW_TRIES && r == 0; i++)
+        r = destroy_window_try(pidarg, &srv);
+    inject_serve_stop(&srv);
+    if (r == 0)
+        test_fail("timer destroy window fixture", "no try had the delete inside the hold");
+    if (r == 1)
+        destroy_window_after();
     (void) test_pin_mask(~0U);
     return 0;
 }

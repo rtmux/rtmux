@@ -511,18 +511,74 @@ static bool prio_ipc_hop_find(thread_t *cur, struct prio_ipc_hop *hop)
     return found;
 }
 
-void rdecl channel_lend_pending(channel_t *chp, unsigned pending, bool walk)
+/* Move thp onto partition budget at its current priority, under sync_pi_slock
+ * as prio_apply adjusts, so a priority change made meanwhile is not undone.
+ * adjust_priority at an unchanged priority yields when thp is the active thread
+ * (a sender that last received on its own channel), which must not happen under
+ * the lock: that thread is left as it is.
+ */
+static void channel_take_budget(thread_t *thp, kdispatch_t *budget)
+{
+    if (thp == get_active_thread(get_cpunum()))
+        return;
+    kspinlock_lock(&sync_pi_slock);
+    adjust_priority(thp, thp->priority, budget, 1);
+    kspinlock_unlock(&sync_pi_slock);
+}
+
+/* Slots scanned per hold of vec_slock in channel_next_server. */
+#define CHANNEL_SCAN_BATCH 32
+
+/* The next thread of prp, from slot *ip on, that last received on chid, or NULL
+ * at the end of the vector; *ip is left past it. The vector is read under
+ * vec_slock, as vector_add regrows it under that lock. The thread returned
+ * stays valid after the lock is dropped because the caller is still in its
+ * kernel call, an RCU-sched read section, and thread_destroy waits for a grace
+ * period before it frees a thread. A hold scans at most CHANNEL_SCAN_BATCH
+ * slots, so the interrupts-off window stays fixed; the caller rechecks
+ * last_chid under the channel lock.
+ */
+static thread_t *channel_next_server(process_t *prp, int32_t chid, unsigned *ip)
+{
+    for (;;) {
+        thread_t *thp = NULL;
+        bool end = false;
+
+        kspinlock_lock(&prp->vec_slock);
+        for (unsigned n = 0; n < CHANNEL_SCAN_BATCH && !thp; ++n) {
+            if (*ip >= prp->threads.nentries) {
+                end = true;
+                break;
+            }
+            thp = vector_lookup(&prp->threads, (*ip)++);
+            if (thp &&
+                __atomic_load_n(&thp->last_chid, __ATOMIC_RELAXED) != chid)
+                thp = NULL;
+        }
+        kspinlock_unlock(&prp->vec_slock);
+        if (thp || end)
+            return thp;
+    }
+}
+
+void rdecl channel_lend_pending(channel_t *chp,
+                                unsigned pending,
+                                bool walk,
+                                kdispatch_t *budget)
 {
     process_t *prp = chp->process;
     thread_t *thp;
+    unsigned i = 0;
 
     if (!prp)
         return;
-    for (unsigned i = 0; i < prp->threads.nentries; ++i) {
+    while ((thp = channel_next_server(prp, chp->chid, &i))) {
+        kdispatch_t *dpp;
         unsigned queued;
-        bool raised = false;
+        bool applied, raised = false, serving, starved;
 
-        if (!VECP(thp, &prp->threads, i) || thp->last_chid != chp->chid ||
+        starved = budget && !may_thread_run(thp);
+        if (!starved &&
             __atomic_load_n(&thp->pend_loan, __ATOMIC_RELAXED) >= pending)
             continue;
 
@@ -535,14 +591,22 @@ void rdecl channel_lend_pending(channel_t *chp, unsigned pending, bool walk)
         queued = channel_pending_loan_locked(chp);
         if (queued > pending)
             queued = pending;
-        if (thp->last_chid == chp->chid &&
+        serving = thp->last_chid == chp->chid;
+        if (serving &&
             __atomic_load_n(&thp->pend_loan, __ATOMIC_RELAXED) < queued) {
             thread_raise_pend_loan(thp, queued);
             raised = true;
         }
         kspinlock_unlock(&chp->lock);
-        if (!raised)
+        if (!raised) {
+            /* Held as high already by what is still queued: a thread whose
+             * partition may not run still takes the sender's, unless it serves
+             * another channel by now.
+             */
+            if (starved && serving && queued)
+                channel_take_budget(thp, budget);
             continue;
+        }
 
         /* A receive on another channel can have begun after the check above and
          * reset the loan under that channel's lock before the raise: read the
@@ -551,12 +615,15 @@ void rdecl channel_lend_pending(channel_t *chp, unsigned pending, bool walk)
          * takes its channel's lock.
          */
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&thp->last_chid, __ATOMIC_RELAXED) != chp->chid)
+        if (__atomic_load_n(&thp->last_chid, __ATOMIC_RELAXED) != chp->chid) {
             thread_pend_loan_resettle(thp);
-        if (walk)
-            thread_prio_update(thp);
-        else
-            (void) prio_apply(thp, thp->dpp, 1, NULL);
+            starved = false; /* it serves another channel now */
+        }
+        dpp = starved ? budget : thp->dpp;
+        applied = walk ? thread_prio_update_dpp(thp, dpp, 1)
+                       : prio_apply(thp, dpp, 1, NULL);
+        if (!applied && starved) /* another loan holds it higher */
+            channel_take_budget(thp, budget);
     }
 }
 
@@ -654,7 +721,7 @@ static int prio_chain_walk(thread_t *waiter, turnstile_t *ts, thread_t *cur)
             /* channel_t outlives this kcall's RCU-sched section; its process
              * threads are walked unpinned, as the send path does.
              */
-            channel_lend_pending(hop.chp, hop.pending, false);
+            channel_lend_pending(hop.chp, hop.pending, false, NULL);
             tthread_unpin(cur);
             break;
         }

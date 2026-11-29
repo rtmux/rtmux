@@ -129,6 +129,8 @@ long ms_since(const struct timespec *start);
  * PGRP_WINDOW_ACTIVE, whether window ms is open now. 1 on success.
  */
 int test_window_arm(unsigned where, unsigned ms);
+/* Send _PROC_JOBCTL_DEBUG (arg, arg2) to roottask: EOK or the errno. */
+int test_jobctl_debug(unsigned arg, int arg2);
 void test_receive_within(uint64_t ns);
 /* CLOCK_MONOTONIC in ns. */
 uint64_t test_mono_ns(void);
@@ -142,6 +144,8 @@ void *test_shm_page(const char *name, int create);
 int test_start_thread(pthread_t *tid, int policy, int prio, void *(*fn)(void *), void *arg);
 int test_reply_claim(void);
 int test_kill_slow_reap(void);
+int test_exit_unmap_failure(void);
+int exit_unmap_child(void);
 int slow_reap_child(void);
 int test_xfer_resume(void);
 int test_cap_step(void);
@@ -161,6 +165,11 @@ int condvar_interrupt_stale(void);
 int wait_rewait(void);
 int timer_fire_stale(void);
 int timer_settime_window(void);
+int timer_destroy_window(void);
+int exit_heir_window(void);
+int exit_heir_child(void);
+int exit_flag_window(void);
+int exit_flag_child(void);
 int sync_kill_handoff(void);
 int block_request_race(void);
 int dispatch_window(void);
@@ -172,6 +181,7 @@ int ns_open_detach(void);
 void test_ioserv_lost_reply_binding(void);
 int test_ioserv_lost_reply_unblock(void);
 int pte_partial_map(void);
+int pte_privatize_child(void);
 void test_shm_past_end(void);
 int shm_past_end_child(const char *what);
 void test_sticky_reload(void);
@@ -227,6 +237,7 @@ int notification_flood_child(const char *mode, const char *pid_arg,
                               const char *chid_arg);
 int notification_lend_window(void);
 int send_handoff_window(void);
+int send_lend_window(void);
 void test_posix_options(void);
 void test_sysconf(void);
 

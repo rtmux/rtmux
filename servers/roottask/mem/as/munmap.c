@@ -131,6 +131,7 @@ int ms_unmap(pid_t pid,
     int prp_info_valid = 0;
     int haslock;
     bool has_unmapped = false;
+    bool frees_obj_pages;
 
     CRASHCHECK(!adp);
     data.pid = pid;
@@ -140,13 +141,14 @@ int ms_unmap(pid_t pid,
 
     proc_lock_owner_mark(pid);
 
-    if (!(unmap_flags & ~(UNMAP_PRIVATIZE | UNMAP_NORLIMIT))) {
+    if (!(unmap_flags & ~(UNMAP_PRIVATIZE | UNMAP_NORLIMIT | UNMAP_KEEPNONE))) {
         unmap_flags |= (unsigned) munmap_flags_default;
     }
     data.unmap_flags = unmap_flags;
     end_mm = ms->last->next;
     for (mm = ms->first; mm != end_mm; mm = mm->next) {
-        if (map_unmap_keeps(mm, prp_info_valid ? prp_info.flags : 0)) {
+        if (!(unmap_flags & UNMAP_KEEPNONE) &&
+            map_unmap_keeps(mm, prp_info_valid ? prp_info.flags : 0)) {
             ms->flags |= MI_SKIP_SPECIAL;
             continue;
         }
@@ -247,15 +249,28 @@ int ms_unmap(pid_t pid,
                 memref_walk(obp, check_last_ref, &data);
             }
 
+            frees_obj_pages =
+                (data.flags & PAQ_FLAG_INUSE) && (data.start < data.end);
             {
                 /* If none of the quantums has the PAQ_FLAG_INITIALIZED bit on
                  * (from clean_pmem), we can't have mapped any page, and can
                  * skip the unmapping, unless pages past the object's end may
                  * carry the PTE_SW_BUS mark (MM_MEM_HAS_BAD_PAGE): the unmap
                  * clears it, or a later fault there would be SIGBUS.
+                 *
+                 * A private copy (UNMAP_PRIVATIZE) keeps the entries: its
+                 * caller maps the copy over them, so a thread reading the range
+                 * meanwhile sees the object's pages rather than none (SIGSEGV).
+                 * Unless pages of the object are freed below, for which no
+                 * entry may stay, or the caller does not hold the object: with
+                 * the reference gone, a shrink or release of the object then
+                 * would not find the entries, and could free their pages.
                  */
-                if ((data.flags & PAQ_FLAG_INITIALIZED) ||
-                    (obp->mem.mm.flags & MM_MEM_HAS_BAD_PAGE)) {
+                bool keep_ptes = (data.unmap_flags & UNMAP_PRIVATIZE) &&
+                                 !frees_obj_pages && haslock;
+
+                if (!keep_ptes && ((data.flags & PAQ_FLAG_INITIALIZED) ||
+                                   (obp->mem.mm.flags & MM_MEM_HAS_BAD_PAGE))) {
                     pte_unmap(adp, mm->start, mm->end, obp);
                 }
             }
@@ -286,7 +301,7 @@ int ms_unmap(pid_t pid,
                 }
             }
 
-            if ((data.flags & PAQ_FLAG_INUSE) && (data.start < data.end)) {
+            if (frees_obj_pages) {
                 memobj_pmem_del_len(obp, data.start,
                                     (size_t) (data.end - data.start) + 1);
             }

@@ -323,10 +323,18 @@ static inline unsigned channel_pending_loan_locked(channel_t *chp)
  * that last received on chp (a send or notification was queued there) and
  * reapply; with `walk`, also carry the change along what each is blocked in.
  * The raise is made under chp->lock and goes no higher than the queue head
- * then, so a send received before the raise lends nothing. The caller holds no
- * spinlock. Defined in kernel/sync/wait.c.
+ * then, so a send received before the raise lends nothing. With `budget` (the
+ * sender's partition), a thread that may not run (may_thread_run) is reapplied
+ * with that partition passed to adjust_priority, even when it already holds the
+ * loan, as the send path always did; the default hook lets every thread run and
+ * adjust_priority ignores the partition, so this is inert today. The thread
+ * vector is read at most 32 slots per hold of the process's vec_slock. The
+ * caller holds no spinlock. Defined in kernel/sync/wait.c.
  */
-void rdecl channel_lend_pending(channel_t *chp, unsigned pending, bool walk);
+void rdecl channel_lend_pending(channel_t *chp,
+                                unsigned pending,
+                                bool walk,
+                                kdispatch_t *budget);
 
 /* Set thp's pending-send loan again from the queue of the channel it last
  * received on, or to nothing when that channel is gone. A loan is otherwise

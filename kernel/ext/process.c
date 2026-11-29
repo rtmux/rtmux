@@ -1284,8 +1284,27 @@ static void exec_commit(thread_t *act,
     prp->canstub = NULL;
     prp->priv_caps = kap->priv_caps;
     prp->valid_thp = cthp;
-    prp->exec_thp = NULL;
     process_child_locks_unlock(prp, shell);
+
+    /* The old image's interrupt attachments go with it: the caller's own and
+     * those its other threads passed to it as they were taken down.
+     */
+    if (prp->flags & RTMUX_FLG_PROC_CHECK_INTR)
+        (void) interrupt_detach_owned(prp, NULL);
+
+    /* An old attachment that fired at the caller during the exec left an
+     * interrupt pending on it; the new image attached nothing, so its first
+     * interrupt wait must not return for it. Nothing can set it again now.
+     */
+    atomic_clr(&cthp->flags, RTMUX_FLG_THR_INTR_PENDING);
+
+    /* Only now may another process create a thread here (thread_create refuses
+     * while exec_thp is set): one created during the sweep above could have
+     * attached an interrupt of the new image and lost it to the sweep.
+     */
+    kspinlock_lock(&prp->vec_slock);
+    prp->exec_thp = NULL;
+    kspinlock_unlock(&prp->vec_slock);
 
     kspinlock_lock(&cred_slock);
     cred_dirty(prp);

@@ -104,6 +104,13 @@ an address with no mapped page behind it, or outside the user address range,
 fails with `EACCES`; the contiguous length it reports ends at the end of the
 mapping, even for physical memory mapped directly.
 
+Any other private mapping of a file or shared memory object that is mapped
+without `PROT_WRITE` shows the object's own pages. An `mprotect` that adds
+`PROT_WRITE` copies them into private memory first, as `mmap` does for a
+mapping writable from the start, so a store never reaches the object. Physical
+memory mapped directly is not copied, by `mmap` or by `mprotect`, so a store
+through a private writable mapping of it does reach the memory.
+
 ## Omitted interfaces
 
 These interfaces are absent from libc by design. The gate

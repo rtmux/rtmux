@@ -18,7 +18,7 @@ instance-ordering rule.
 | 2 | `LOCK_CLASS_TURNSTILE` | sync-chain wait queues | Per-key chains in `kernel/sync/wait.c`; may hand off to scheduler blocking paths. |
 | 3 | `LOCK_CLASS_TURNSTILE_OWNER` | owner-held PI turnstile lists | Acquired after a sync-chain lock; dropped before scheduler priority adjustments. |
 | 4 | `LOCK_CLASS_SCHED` | per-CPU dispatch | `kdispatch_t` is the per-CPU runqueue state.  Multiple scheduler locks are ordered by stable dispatch address / hart id. |
-| 5 | `LOCK_CLASS_TIMER` | timer queues, per-timer `ktimer_t.lock` | Timer queue mutation; `ksys_timer_settime` holds a timer's own lock across its read, deactivation and rearm, taken before `timer_wheel_slock`. |
+| 5 | `LOCK_CLASS_TIMER` | timer queues, per-timer `ktimer_t.lock` | Timer queue mutation; `ksys_timer_settime` holds a timer's own lock across its read, deactivation and rearm, taken before `timer_wheel_slock`, and `ksys_timer_info` takes it for its snapshot.  The expiry (`timer_rearm`) and `timer_retire` write a timer's flags and times under `timer_wheel_slock` alone (a settime's own activation also holds the timer's lock), so settime reads the time left in the same wheel-lock hold as its deactivation (`timer_deactivate_remaining`) and info reads the flags and times under the wheel lock inside its own (`timer_snapshot`).  A user timer's lifetime is a reference count (`ktimer_t.refs`): settime, info, destroy and the thread-exit walk take one under `vec_slock` with the lookup, and the last `timer_put` frees the timer, so a destroy never frees a timer another call is using and never waits for its lock.  A destroy first retires the timer (`timer_retire` marks it destroyed under `timer_wheel_slock` and deactivates it), so an activation still to come from a settime holding it leaves it off the wheel, and no expiry or activation that takes the wheel lock after the retirement fires it; such a settime fails with `EINVAL` when it sees the mark.  A fire recorded under the wheel lock before the retirement (an expiry's deferred batch, a past-deadline activation) holds the event by value and is delivered after that lock is dropped, so it can still arrive after the destroy returns.  `vec_slock` ranks after the timer lock and the two are never nested. |
 | 6 | `LOCK_CLASS_INTREVENT` | interrupt event queues | IRQ attach/detach and event delivery metadata. |
 | 7 | `LOCK_CLASS_PROCVEC` | process vectors | Lookup namespace before channel/connect object locks. |
 | 8 | `LOCK_CLASS_CHANNEL` | channel object | Message receive queues and channel scalar state. |
@@ -285,6 +285,25 @@ server's receive as two separate stores, so a `force_ready` of the client may se
 the pair half-cleared; it clears the server's link with a compare-exchange against
 the client and does not treat the half-cleared state as corruption.
 
+A blocking hart clears the `blocked_on` of the thread it blocks while no other
+hart can wake that thread yet.  `block_release` (the mutex, condvar and
+semaphore waits) drops the wait's chain lock as soon as the hart has switched to
+its next thread, and `block_current` (`block()`) publishes the switch in
+`mark_running`; from then on a waker on another hart may ready the thread, which
+can run there and queue a send before the blocking hart is done.  The clear that
+ends the old wait is therefore made before the chain lock is released, and in
+`block_current` before `mark_running`: made after, it erased the new send's
+connection and left a sender on `send_queue` that no receive can take (the
+receive's NULL `blocked_on` rollback restarts on it for good) and no unblock can
+end.  (The sporadic-server accounting `block_release` still does after the
+unlock is a separate open question.)  The `block release` cases of
+`tests/userland/reply-claim.c` (mode `reply-claim`) hold the blocking hart in
+that window (`INJECT_OP_STALL_BLOCK_RELEASE`) until the woken thread is queued
+and then check its `blocked_on` (`INJECT_OP_BLOCK_RELEASE_SENDER`).  With
+`CONFIG_DEBUG_INJECT`, a receive that still meets a claimed sender with a NULL
+`blocked_on` prints a `blocked_on tripwire:` line naming the newest traced
+write (`IPC_BLK`) that left it NULL.
+
 It then ends the server's request loan of that client: `thread_client_departed`
 (link compare-exchange, loan end) is the primitive a departure uses, called by
 `force_ready` and `ksys_msg_current`.  The receive does not call it: it
@@ -542,11 +561,15 @@ whole range and finalizing the map (`as_mdestroy_pid`) under the process's
 address-space write lock before `process_shutdown`, so a later fault or map
 request finds no entry to map, while mappings reached through a shared object
 (`or->adp`) are taken off the object's reference list by that unmap
-(`memref_del`) under the object lock that those walks hold. One gap remains:
-exit does not check the unmap's result, and when a reference survives it
-(`as_mdestroy_pid` warns "still maps an object after exit unmap" and keeps the
-map) the address space is still shut down, leaving that reference's `adp`
-dangling for the next walk of the object.
+(`memref_del`) under the object lock that those walks hold. Exit does not
+check the unmap's result: `as_mdestroy_pid` unmaps whatever entry still
+references an object, special entries included (`UNMAP_KEEPNONE`), and warns
+"still maps an object after its unmap", so no reference names the address
+space once it is shut down; the debug-inject `--exit-unmap-failure` stage skips
+the exit's unmap and checks that the object's pages come back. Only an entry
+that survives even that keeps the map (warning "an object is still mapped"),
+and its reference's `adp` is then left dangling for the next walk of the
+object.
 
 The current regression suite includes a stale-map check: after `munmap()`, a
 spawned helper touches the old address and must die with `SIGSEGV`.  QEMU CI is

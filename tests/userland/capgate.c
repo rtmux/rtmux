@@ -666,8 +666,8 @@ static void test_keydata_unknown_op(void)
 }
 
 /* The only way a process in the guest comes to hold RTMUX_PRIV_CAP_IPC is the
- * debug fault-injection grant (/bin/inject grant-ipc-cap, as remote-ipc does):
- * a started process has priv_caps 0 and the manifest hands this cap to no
+ * debug fault-injection grant (/bin/inject grant-cap PID ipc, as remote-ipc
+ * does): a started process has priv_caps 0 and the manifest hands this cap to no
  * test fixture. The grant is process-wide and permanent, so the cap holder
  * runs in a child of its own and the rest of this suite stays cap-less.
  */
@@ -741,7 +741,7 @@ int capgate_child_keydata(void)
     if (inject_run("alloc-status", NULL, NULL) != 0)
         return TC_EXIT_SKIP;
     snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
-    rc = inject_run("grant-ipc-cap", pidarg, NULL);
+    rc = inject_run("grant-cap", pidarg, "ipc");
     if (rc != 0)
         return keydata_child_fail("cap grant refused", rc, 0);
 
@@ -903,7 +903,7 @@ int capgate_child_pa_sizes(void)
     if (inject_run("alloc-status", NULL, NULL) != 0)
         return TC_EXIT_SKIP;
     snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
-    if (inject_run("grant-pa-cap", pidarg, NULL) != 0)
+    if (inject_run("grant-cap", pidarg, "pa") != 0)
         return 2;
     for (unsigned bit = 1; bit < sizeof(unsigned) * 8; ++bit) {
         for (unsigned mixed = 0; mixed < 2; ++mixed) {
@@ -1074,11 +1074,11 @@ int capgate_child_debug_attach(const char *target_arg)
     snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
     if (!debug_attach_all_eperm(target))
         return 4;
-    if (inject_run("grant-pa-cap", pidarg, NULL) != 0)
+    if (inject_run("grant-cap", pidarg, "pa") != 0)
         return 5;
     if (!debug_attach_all_eperm(target))
         return 6;
-    if (inject_run("grant-debug-cap", pidarg, NULL) != 0)
+    if (inject_run("grant-cap", pidarg, "debug") != 0)
         return 7;
 
     /* A valid attach to a missing pid is ESRCH; with an undefined bit it is
@@ -2502,6 +2502,7 @@ static void gate_native_hdr(struct _io_native_hdr *hdr, uint64_t cap)
 
 /* The most holders gate_record_case keeps waiting at once. */
 #define GATE_RECORD_LIVE_MAX 12
+#define GATE_RECORD_REAP_MS 60000 /* every holder exits well before this */
 
 /* The parent's server: it hands out the gating cap of gchid, destroys gchid on
  * GATE_REQ_DESTROY, and on GATE_REQ_WAIT holds each waiter until want are in,
@@ -2762,7 +2763,7 @@ static void gate_record_case(const char *name,
 {
     struct gate_srv gs = {.chid = -1, .gchid = -1, .want = nlive};
     pid_t pids[GATE_RECORD_LIVE_MAX];
-    char detail[96];
+    char detail[160], stuck[48] = "";
     unsigned bad = 0, spawned = 0;
     long before, after;
     pthread_t th;
@@ -2802,13 +2803,51 @@ static void gate_record_case(const char *name,
     }
     /* A waiter that fails before it reaches GATE_REQ_WAIT leaves the others
      * waiting for it forever: on the first failure, destroy the server's
-     * channel as above, so the rest fail their sends instead of hanging.
+     * channel as above, so the rest fail their sends instead of hanging. A
+     * holder that still has not exited after GATE_RECORD_REAP_MS fails the
+     * case with its pid and is killed, so one stuck holder cannot hang the
+     * suite.
      */
     {
         int reaped[GATE_RECORD_LIVE_MAX] = {0};
         unsigned left = spawned;
+        struct timespec t0;
 
+        (void) clock_gettime(CLOCK_MONOTONIC, &t0);
         while (left > 0) {
+            if (ms_since(&t0) > GATE_RECORD_REAP_MS) {
+                /* Kill every stuck holder and fail the server's channel first,
+                 * then reap within a bound: a holder whose teardown never ends
+                 * must not hang the suite either.
+                 */
+                for (unsigned i = 0; i < spawned; i++) {
+                    if (reaped[i])
+                        continue;
+                    size_t n = strlen(stuck);
+
+                    snprintf(stuck + n, sizeof stuck - n, " stuck %d",
+                             (int) pids[i]);
+                    (void) kill(pids[i], SIGKILL);
+                    bad++;
+                }
+                if (gs.chid != -1) {
+                    (void) channel_destroy(gs.chid);
+                    gs.chid = -1;
+                }
+                (void) clock_gettime(CLOCK_MONOTONIC, &t0);
+                while (left > 0 && ms_since(&t0) < GATE_RECORD_REAP_MS) {
+                    for (unsigned i = 0; i < spawned; i++) {
+                        if (!reaped[i] &&
+                            waitpid(pids[i], &status, WNOHANG) == pids[i]) {
+                            reaped[i] = 1;
+                            left--;
+                        }
+                    }
+                    if (left > 0)
+                        sleep_ms(10);
+                }
+                break;
+            }
             for (unsigned i = 0; i < spawned; i++) {
                 pid_t got;
                 int failed;
@@ -2836,8 +2875,8 @@ static void gate_record_case(const char *name,
 
     after = kstats_value("channel.gate_overflows");
     snprintf(detail, sizeof detail,
-             "%u failed of %u, gate_overflows %ld -> %ld (want +%ld)", bad,
-             nexit + nlive, before, after, want_overflows);
+             "%u failed of %u, gate_overflows %ld -> %ld (want +%ld)%s", bad,
+             nexit + nlive, before, after, want_overflows, stuck);
     check(bad == 0 && gs.destroyed && before >= 0 &&
               after - before == want_overflows,
           name, detail);
@@ -3283,15 +3322,14 @@ static bool flag_row_check(const struct flag_row *row, char *detail,
  */
 int capgate_child_flag_table(void)
 {
-    static const char *const grants[] = {"grant-debug-cap", "grant-pa-cap",
-                                         "grant-process-cap"};
+    static const char *const grants[] = {"debug", "pa", "process"};
     char pidarg[16], detail[128];
 
     if (inject_run("alloc-status", NULL, NULL) != 0)
         return TC_EXIT_SKIP;
     snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
     for (size_t i = 0; i < sizeof grants / sizeof grants[0]; ++i)
-        if (inject_run(grants[i], pidarg, NULL) != 0)
+        if (inject_run("grant-cap", pidarg, grants[i]) != 0)
             return 2;
     for (size_t i = 0; i < sizeof flag_priv_rows / sizeof flag_priv_rows[0];
          ++i) {

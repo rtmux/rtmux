@@ -227,10 +227,11 @@ int rdecl interrupt_attach_check(unsigned level, unsigned flags);
 int rdecl interrupt_attach_commit(interrupt_t *itp);
 void rdecl interrupt_attach_discard(interrupt_t *itp);
 int rdecl interrupt_detach_entry(process_t *prp, unsigned index);
-void rdecl interrupt_detach_owned(process_t *prp, thread_t *thp);
+bool rdecl interrupt_detach_owned(process_t *prp, thread_t *thp);
 thread_t *rdecl interrupt_heir_locked(process_t *prp, thread_t *dying);
 void rdecl interrupt_proc_link(process_t *prp, interrupt_t *itp);
-void rdecl interrupt_release(process_t *prp, interrupt_t *itp);
+void rdecl interrupt_unlink_locked(interrupt_t *itp);
+void rdecl interrupt_reap(process_t *prp, interrupt_t *itp);
 struct interrupt_query_entry;
 void *rdecl interrupt_query_snapshot(unsigned index,
                                      unsigned *found,
@@ -508,7 +509,14 @@ void inject_thread_create_published(const process_t *prp);
 void inject_timer_settime_window(const process_t *prp);
 void inject_notification_lend_window(void);
 void inject_stop_window(const thread_t *thp);
+void inject_exit_heir_window(const process_t *prp);
+void inject_exit_flag_window(const process_t *prp);
+void inject_vector_grow_window(const vector_t *vec);
 void inject_send_handoff_window(const process_t *prp);
+void inject_send_lend_window(const process_t *prp);
+bool inject_block_release_window(thread_t *thp);
+void inject_block_release_done(void);
+void inject_note_queued_null(const thread_t *thp);
 void inject_unblock_reply_window(const thread_t *client);
 bool inject_reply_unblock_preempt(void);
 void inject_xfer_start(const thread_t *act);
@@ -707,9 +715,35 @@ static inline void inject_stop_window(const thread_t *thp)
 {
     (void) thp;
 }
+static inline void inject_exit_heir_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_exit_flag_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_vector_grow_window(const vector_t *vec)
+{
+    (void) vec;
+}
 static inline void inject_send_handoff_window(const process_t *prp)
 {
     (void) prp;
+}
+static inline void inject_send_lend_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline bool inject_block_release_window(thread_t *thp)
+{
+    (void) thp;
+    return false;
+}
+static inline void inject_block_release_done(void) {}
+static inline void inject_note_queued_null(const thread_t *thp)
+{
+    (void) thp;
 }
 static inline void inject_unblock_reply_window(const thread_t *client)
 {

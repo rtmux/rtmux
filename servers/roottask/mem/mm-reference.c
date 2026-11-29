@@ -600,7 +600,10 @@ static int pq_copy(path_object_t *obp,
  *
  * Maps the source read-only, allocates anonymous backing store, copies the
  * contents into it, then swaps the map structures over to the new anonymous
- * object (copy-on-write fault handling). Parameters:
+ * object (copy-on-write fault handling). When the caller holds the object and
+ * no page of it is freed (ms_unmap), the object's pages stay mapped for the
+ * caller to map the copy over, so the range never reads as unmapped.
+ * Parameters:
  *   data : the struct data describing the mapping; on success data->mm
  *          is updated to the new anonymous mapping
  * Return value: EOK on success, or an errno on failure.
@@ -728,6 +731,7 @@ static int privatize(struct data *data)
     data->mm = ms.first;
     data->unlock_obp = ANMEM_MULTI_REFS(anon);
     data->icache_check = 1;
+    proc_pgrp_window(PGRP_WINDOW_PRIVATIZE);
     return EOK;
 
 fail4:
@@ -781,6 +785,7 @@ int memory_reference(struct mm_map **mmp,
     int r;
     struct data data;
     uintptr_t valid_end;
+    path_object_t *copied_obp = NULL; /* the object privatize copied from */
 
     mm = *mmp;
 
@@ -897,6 +902,7 @@ int memory_reference(struct mm_map **mmp,
                 r = privatize(&data);
                 if (r != EOK)
                     return r;
+                copied_obp = obp;
                 if (mm != data.mm) {
                     if (ms) {
                         map_set_update(ms, mm, data.mm);
@@ -935,6 +941,24 @@ int memory_reference(struct mm_map **mmp,
     data.va = start;
     r = memobj_pmem_walk(MPW_PHYS | MPW_SYSRAM, obp, data.off_start,
                          data.off_end, pq_map, &data);
+    if (copied_obp) {
+        /* The object's pages privatize left mapped may not stay where the walk
+         * did not map the copy: all of the range if it failed, or past where it
+         * stopped.
+         */
+        uintptr_t last = start + (uintptr_t) (data.off_end - data.off_start);
+        uintptr_t from = (r == EOK) ? data.va : start;
+
+        /* On a failure the copy's own pages before data.va go too: unmap them
+         * as the copy's, and only the rest as the object's.
+         */
+        if (r != EOK && data.va > start && data.va <= last + 1) {
+            (void) pte_unmap(or->adp, start, data.va - 1, obp);
+            from = data.va;
+        }
+        if (from <= last)
+            (void) pte_unmap(or->adp, from, last, copied_obp);
+    }
     if (r != EOK)
         goto fail1;
 

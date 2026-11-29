@@ -462,16 +462,14 @@ struct kcall_args_debug_detach {
     pid_t pid;
 };
 
-/* Detach a debugger from a process (kernel extension body).
- *
- * Clears prp->debugger and, if the process was debug-stopped and is not
- * terminating, resolves the stop: under kill-on-last-close without
- * run-on-last-close the call reports 1 so the caller kills it, and otherwise
- * its threads continue. Threads the debugger froze are thawed unless the
- * process is killed or terminating, stopped or not. Frees the debug_t last.
- * Parameters:
- *   args : pointer to a struct kcall_args_debug_detach (pid)
- */
+/* End one detach's refusal of attaches on prp (see kext_debug_detach). */
+static void debug_detaching_drop(process_t *prp)
+{
+    kspinlock_lock(&prp->vec_slock);
+    prp->debug_detaching--;
+    kspinlock_unlock(&prp->vec_slock);
+}
+
 /* Look up and pin the process pid names, or NULL. A detach that raised
  * debug_detaching and fails to pin again (a live target with a saturated pin
  * count) drops that count here, while process_rcu still keeps prp valid, so the
@@ -482,11 +480,8 @@ static process_t *debug_pin_pid(pid_t pid, bool detaching)
     process_t *prp = lookup_pid_rcu(pid);
 
     if (prp && process_pin(prp) != EOK) {
-        if (detaching) {
-            kspinlock_lock(&prp->vec_slock);
-            prp->debug_detaching--;
-            kspinlock_unlock(&prp->vec_slock);
-        }
+        if (detaching)
+            debug_detaching_drop(prp);
         prp = NULL;
     }
     rcu_read_unlock(&process_rcu);
@@ -530,6 +525,16 @@ static void debug_detach_thaw(process_t *prp)
     }
 }
 
+/* Detach a debugger from a process (kernel extension body).
+ *
+ * Clears prp->debugger and, if the process was debug-stopped and is not
+ * terminating, resolves the stop: under kill-on-last-close without
+ * run-on-last-close the call reports 1 so the caller kills it, and otherwise
+ * its threads continue. Threads the debugger froze are thawed unless the
+ * process is killed or terminating, stopped or not. Frees the debug_t last.
+ * Parameters:
+ *   args : pointer to a struct kcall_args_debug_detach (pid)
+ */
 void kext_debug_detach(void *args)
 {
     struct kcall_args_debug_detach *kap = args;
@@ -620,9 +625,7 @@ void kext_debug_detach(void *args)
             debug_detach_thaw(prp);
         }
     }
-    kspinlock_lock(&prp->vec_slock);
-    prp->debug_detaching--;
-    kspinlock_unlock(&prp->vec_slock);
+    debug_detaching_drop(prp);
 out:
     process_unpin(prp);
 

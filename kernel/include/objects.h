@@ -1120,14 +1120,29 @@ typedef struct timer_entry {
     uint8_t nresv;
     uint8_t clockid;
     uint8_t flags;
+
+    /* Set under the wheel lock when a user timer is destroyed (timer_retire):
+     * an activation then leaves it off the wheel.
+     */
+    uint8_t destroyed;
+
+    /* References to a user timer: one for its slot in prp->timers, one for each
+     * call (settime, info, destroy, the thread-exit walk) that found it there
+     * and is using it. Taken under prp->vec_slock with the lookup, so a destroy
+     * cannot free the timer between the lookup and the reference; the last
+     * timer_put frees it.
+     */
+    uint32_t refs;
     struct sigevent event;
     struct _itimer itime;
 
     /* Per-object spinlock (LOCK_CLASS_TIMER). Initialized by timer_alloc() in
      * time/timer-core.c; covers the per-tip state fields
      * (flags/itime/event/thread/clockid; overruns is updated atomically, as
-     * timer_rearm adds to it under the wheel lock alone). Acquired before
-     * timer_wheel_slock when both are needed (see
+     * timer_rearm adds to it under the wheel lock alone). The expiry
+     * (timer_rearm) and timer_retire also write flags and itime under the wheel
+     * lock alone, so a holder of this lock reads those under the wheel lock
+     * too. Acquired before timer_wheel_slock when both are needed (see
      * doc/tex/KerFuncRef/ch06-timers-clocks.tex).
      */
     kspinlock_t lock;
@@ -1201,10 +1216,11 @@ struct interrupt_entry {
     uint8_t nresv;
 
     /* Hart this IRQ source is pinned to. 0xFF = no owner (broadcast). Set by
-     * ksys_interrupt_attach_thread / ksys_interrupt_attach_event right after
-     * interrupt_attach{,_event} returns, BEFORE the explicit unmask the
-     * kcall_exits perform. The PLIC unmask callback consults plic_owner_hart[]
-     * (which mirrors this for fast lookup without walking interrupt_vector).
+     * interrupt_attach_kcall under intr_attach_slock, after
+     * interrupt_attach_commit and before the unmask, so no detach or reattach
+     * of a sibling falls between the commit and the pinning. The PLIC unmask
+     * callback consults plic_owner_hart[] (which mirrors this for fast lookup
+     * without walking interrupt_vector).
      */
     uint8_t owner_hart;
 };

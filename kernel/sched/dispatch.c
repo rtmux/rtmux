@@ -2339,10 +2339,11 @@ static void block_current(bool interrupt_wait)
         }
     }
 
-    mark_running(act);
-    if (thp != act)
-        block_recheck_arm(thp);
-
+    /* While thp is still this hart's current thread: once mark_running has
+     * switched away from it, a waker on another hart (a timeout armed above,
+     * say) may ready it, and it may run there and queue a send whose blocked_on
+     * is not ours to clear.
+     */
     switch (thp->state) {
     case STATE_STOPPED:
     case STATE_WAITPAGE:
@@ -2352,6 +2353,10 @@ static void block_current(bool interrupt_wait)
         thp->blocked_on = NULL;
         IPC_BLK(thp);
     }
+
+    mark_running(act);
+    if (thp != act)
+        block_recheck_arm(thp);
 
     /* Mark execution and schedule a replenishment if needed */
     if (thp != act) {
@@ -2399,6 +2404,7 @@ void block_interrupt_wait(void)
 static void rdecl block_release(int newstate, kspinlock_t *to_release)
 {
     thread_t *act = get_active_thread(get_cpunum()), *thp = act;
+    bool held; /* by the debug-inject window */
 
     chk_dispatch(0);
 
@@ -2447,16 +2453,9 @@ static void rdecl block_release(int newstate, kspinlock_t *to_release)
     if (thp != act)
         block_recheck_arm(thp);
 
-    /* pc_curthread now points at the new active. Peer wakers observing thp on
-     * the chain will see pc_curthread != thp on this CPU. Release the chain
-     * lock — out-of-LIFO release relative to SCHED is fine; lock_debug matches
-     * by (class, instance).
-     */
-    kspinlock_unlock(to_release);
-
-    /* The state this call set, not thp->state: with to_release dropped a peer
-     * may already have readied thp, and it may be in a new wait on another hart
-     * whose blocked_on is not ours to clear.
+    /* Done with thp's wait before to_release goes: once it is dropped a peer
+     * may ready thp, which can then run on another hart and block in a new wait
+     * (a send queued on a channel) whose blocked_on is not ours to clear.
      */
     switch (newstate) {
     case STATE_STOPPED:
@@ -2467,6 +2466,14 @@ static void rdecl block_release(int newstate, kspinlock_t *to_release)
         thp->blocked_on = NULL;
         IPC_BLK(thp);
     }
+
+    /* pc_curthread now points at the new active. Peer wakers observing thp on
+     * the chain will see pc_curthread != thp on this CPU. Release the chain
+     * lock — out-of-LIFO release relative to SCHED is fine; lock_debug matches
+     * by (class, instance).
+     */
+    kspinlock_unlock(to_release);
+    held = inject_block_release_window(thp);
 
     if (thp != act) {
         SS_STOP_RUNNING_LOCKED(thp, (thp->priority < act->priority));
@@ -2479,6 +2486,8 @@ static void rdecl block_release(int newstate, kspinlock_t *to_release)
      * timeout fire now (force_ready re-takes the chain lock cleanly).
      */
     timeout_deferred_fire();
+    if (held)
+        inject_block_release_done();
 }
 
 /* Turnstile-style unready: stamps state and tail-calls block_release, so the

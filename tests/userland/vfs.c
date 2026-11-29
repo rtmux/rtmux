@@ -1207,9 +1207,12 @@ static void test_sys_kstats(void)
               kstats_get(snap, "mmapfd.handoffs") >= 0 &&
               kstats_get(snap, "mmapfd.stranded") >= 0 &&
               kstats_get(snap, "roottask.connections") > 0 &&
+              kstats_get(snap, "roottask.connections_stale") >= 0 &&
+              kstats_get(snap, "roottask.connections_partial") >= 0 &&
+              kstats_get(snap, "roottask.connections_partial") <= 1 &&
               kstats_get(snap, "exit.reap_max_ns") >= 0 &&
               kstats_get(snap, "exit.reap_over_100ms") >= 0 &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 38 +
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 40 +
                               (size_t) rt_heap + (size_t) harts),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");

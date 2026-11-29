@@ -410,7 +410,7 @@ static inline int interrupt_mask_locked(unsigned level, interrupt_t *itp);
  * handler still may, until interrupt_reap() has flushed it. Parameters:
  *   itp : the attachment, already claimed off its owner's list
  */
-static void interrupt_detach_unlink(interrupt_t *itp)
+void rdecl interrupt_unlink_locked(interrupt_t *itp)
 {
     bool last = false;
 
@@ -474,7 +474,7 @@ static void interrupt_detach_unlink(interrupt_t *itp)
         LINK1_REM(interrupt_level[itp->level].queue, itp, interrupt_t);
 }
 
-/* Free an attachment that interrupt_detach_unlink() took out.
+/* Free an attachment that interrupt_unlink_locked() took out.
  *
  * Waits for in-flight interrupt handlers that may still hold the entry, then
  * frees it. Called without intr_attach_slock: the entry is reachable by no one
@@ -482,7 +482,7 @@ static void interrupt_detach_unlink(interrupt_t *itp)
  *   prp : owning process (used to bill the freed object)
  *   itp : the unlinked attachment
  */
-static void interrupt_reap(process_t *prp, interrupt_t *itp)
+void rdecl interrupt_reap(process_t *prp, interrupt_t *itp)
 {
     /* flush out the interrupt queues to make sure there's nothing pending
      * that's still pointing at the interrupt_t object
@@ -504,29 +504,27 @@ static void interrupt_reap(process_t *prp, interrupt_t *itp)
 
 /* Report whether a thread of prp can take over a dying thread's attachment.
  *
- * It must be a published entry of prp->threads that is not STATE_DEAD. A dying
- * thread is STATE_DEAD (unready) and flags its slot before its own exit walk
- * takes intr_attach_slock, so a thread seen live here, under that lock, walks
- * every slot after this retarget and releases or passes the attachment in turn.
- * A flagged slot that is not STATE_DEAD is a thread counted active that has not
- * yet run its birth (thread_create flags it after counting it, and the thread
- * clears the flag when it first runs): it can no longer fail to be made, so it
- * takes the attachment, or a process left with only such threads would lose it.
- * An unflagged CREATING thread is refused: it is not counted yet, and a create
- * that fails at that point frees it with no exit walk. The caller holds
- * intr_attach_slock and prp->vec_slock. Parameters:
- *   thp     : a published entry of prp->threads
- *   flagged : non-zero when its slot is flagged
- *   dying   : the thread giving the attachment up
+ * It must be a published entry of prp->threads other than the dying thread, and
+ * either not STATE_DEAD or a thread thread_create has counted and not yet
+ * readied (RTMUX_ITF_COUNTED). A thread that is not STATE_DEAD has been
+ * readied, and a counted one is past the create's last rollback, so neither can
+ * still fail to be created; when it exits it releases or passes the attachment
+ * in turn. A dying thread is STATE_DEAD (unready) before its own exit walk
+ * takes intr_attach_slock and is never COUNTED, so a thread seen eligible here,
+ * under that lock, walks every slot after this retarget. An interrupt that
+ * reaches a counted thread before it first waits is kept pending, as for any
+ * IST that is not waiting. The caller holds intr_attach_slock and
+ * prp->vec_slock. Parameters:
+ *   thp   : a published entry of prp->threads
+ *   dying : the thread giving the attachment up
  * Return value: non-zero when thp may take it.
  */
-static int interrupt_heir_ok(thread_t *thp, int flagged, thread_t *dying)
+static int interrupt_heir_ok(thread_t *thp, thread_t *dying)
 {
     return thp != dying &&
-           __atomic_load_n(&thp->state, __ATOMIC_ACQUIRE) != STATE_DEAD &&
-           (flagged ||
-            !(__atomic_load_n(&thp->internal_flags, __ATOMIC_ACQUIRE) &
-              RTMUX_ITF_CREATING));
+           (__atomic_load_n(&thp->state, __ATOMIC_ACQUIRE) != STATE_DEAD ||
+            (__atomic_load_n(&thp->internal_flags, __ATOMIC_ACQUIRE) &
+             RTMUX_ITF_COUNTED));
 }
 
 /* Pick the thread a dying thread's RTMUX_INTR_FLAGS_PROCESS attachment passes
@@ -541,30 +539,14 @@ static int interrupt_heir_ok(thread_t *thp, int flagged, thread_t *dying)
 thread_t *rdecl interrupt_heir_locked(process_t *prp, thread_t *dying)
 {
     for (unsigned i = 0; i < prp->threads.nentries; ++i) {
-        uintptr_t slot = (uintptr_t) VEC(&prp->threads, i);
-        thread_t *thp = VECAND(slot, ~(uintptr_t) 3);
+        thread_t *thp;
 
-        if (thp && !(slot & 1) &&
-            interrupt_heir_ok(thp, (slot & 2) != 0, dying))
+        /* VECP2 leaves the tagged slot in thp and returns it untagged. */
+        if ((thp = VECP2(thp, &prp->threads, i)) &&
+            interrupt_heir_ok(thp, dying))
             return thp;
     }
     return NULL;
-}
-
-/* Release an interrupt entry already claimed off its owner's list
- * (kernel/irq/owner.c), so it is released once: unlink it under
- * intr_attach_slock, which serializes it with every attach, detach, mask and
- * query, then flush in-flight handlers and free it with the lock dropped.
- * Parameters:
- *   prp : owning process (used to bill the freed object)
- *   itp : the claimed entry
- */
-void rdecl interrupt_release(process_t *prp, interrupt_t *itp)
-{
-    kspinlock_lock(&intr_attach_slock);
-    interrupt_detach_unlink(itp);
-    kspinlock_unlock(&intr_attach_slock);
-    interrupt_reap(prp, itp);
 }
 
 /* Snapshot one attachment for _QUERY_INTERRUPT.

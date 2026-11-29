@@ -781,6 +781,19 @@ p99-ns: 2200
 histogram-artifact: build/lkl-logs/rt-check-instr-1.log.rt-budget.md
 ```
 
+The pending-send lend (`channel_lend_pending`, run when a message send or a
+notification queues with no receiver waiting, and by a priority walk that
+reaches a SEND-blocked thread) walks the channel process's thread vector
+under the process's `vec_slock`, at most 32 slots per hold, until it finds a
+thread that last received on the channel; for that thread it takes the
+channel's lock to raise the loan against the queue head. The two locks are
+never held together. The total work grows with the process's thread count,
+but each lock hold is bounded: a 32-slot scan, or a few loads and stores under
+the channel lock. As in the measurement method above, the spin to acquire
+either lock, which also runs with interrupts disabled, is not part of that
+bound. The message send used to make this walk with no lock held. Not
+separately measured.
+
 ### Notification REPLACE and IF_UNIQUE walk
 
 A notification send with REPLACE or IF_UNIQUE (`notification_add`,

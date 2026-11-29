@@ -10,7 +10,7 @@
  * attached, linked on its process_t.interrupts under its vec_slock, so a detach
  * and a thread teardown find the process's entries without walking
  * interrupt_vector, and claim each one off the list exactly once before
- * interrupt_release (core.c) frees it.
+ * interrupt_unlink_locked and interrupt_reap (core.c) take it out and free it.
  *
  * Built into the kernel and, with INTERRUPT_OWNER_HOST_TEST, into the host test
  * tests/host/test-interrupt-owner.c, which supplies the kernel interfaces used
@@ -71,6 +71,12 @@ int rdecl interrupt_detach_entry(process_t *prp, unsigned index)
 {
     interrupt_t *itp;
 
+    /* The claim and the unlink from interrupt_vector and the level queue are
+     * one step under intr_attach_slock: the owner's teardown takes that lock
+     * too, so it never finds the list empty while this entry is still where a
+     * query, a mask or a new interrupt can reach it and its thread.
+     */
+    kspinlock_lock(&intr_attach_slock);
     kspinlock_lock(&prp->vec_slock);
     for (itp = prp->interrupts; itp; itp = INTR_SOUL(itp)->proc_next) {
         if ((unsigned) itp->id == index) {
@@ -79,51 +85,70 @@ int rdecl interrupt_detach_entry(process_t *prp, unsigned index)
         }
     }
     kspinlock_unlock(&prp->vec_slock);
+    if (itp)
+        interrupt_unlink_locked(itp);
+    kspinlock_unlock(&intr_attach_slock);
     if (!itp)
         return ESRCH;
-    interrupt_release(prp, itp);
+    interrupt_reap(prp, itp);
     return EOK;
 }
 
 /* Release the interrupt entries of prp that the teardown of thread thp ends.
- * With no active thread left that is every entry; otherwise the entries bound
- * to thp, except a process-wide (RTMUX_INTR_FLAGS_PROCESS) one, which moves to
- * a live thread of prp (interrupt_heir_locked), or is released when none can
- * take it. The pass holds intr_attach_slock as well, so a query or a mask that
- * reads an entry's thread under that lock never sees one being retargeted. One
- * pass over prp's own list under its vec_slock claims the entries to release
- * onto a private list (reusing proc_next), and they are released with the lock
- * dropped: release masks the level, flushes the interrupt queues and frees the
- * soul, none of which may run under a PROCVEC lock. The cost follows the
- * process's own attach count, not the system's.
+ * With no active thread left, or with thp NULL (an exec replacing the image),
+ * that is every entry; otherwise the entries bound to thp, except a
+ * process-wide (RTMUX_INTR_FLAGS_PROCESS) one, which moves to a live thread of
+ * prp (interrupt_heir_locked), or is released when none can take it. The pass
+ * holds intr_attach_slock as well, so a query or a mask that reads an entry's
+ * thread under that lock never sees one being retargeted. One pass over prp's
+ * own list under its vec_slock claims the entries to release onto a private
+ * list (reusing proc_next), and they are released with the lock dropped:
+ * release masks the level, flushes the interrupt queues and frees the soul,
+ * none of which may run under a PROCVEC lock. The cost follows the process's
+ * own attach count, not the system's.
+ *
+ * Return value: true when an entry was retargeted, which a caller must drain
+ * handlers for itself (a released entry is flushed by interrupt_reap).
  */
-void rdecl interrupt_detach_owned(process_t *prp, thread_t *thp)
+bool rdecl interrupt_detach_owned(process_t *prp, thread_t *thp)
 {
     interrupt_t *itp, *next, *dead = NULL;
+    thread_t *heir = NULL;
+    bool heir_looked = false, moved = false;
 
     kspinlock_lock(&intr_attach_slock);
     kspinlock_lock(&prp->vec_slock);
     for (itp = prp->interrupts; itp; itp = next) {
-        thread_t *heir = NULL;
-
         next = INTR_SOUL(itp)->proc_next;
-        if (prp->num_active_threads != 0 && itp->thread != thp)
+        if (thp && prp->num_active_threads != 0 && itp->thread != thp)
             continue;
-        if (prp->num_active_threads != 0 &&
-            (itp->flags & RTMUX_INTR_FLAGS_PROCESS) &&
-            (heir = interrupt_heir_locked(prp, thp))) {
-            itp->thread = heir;
-            continue;
+        if (thp && prp->num_active_threads != 0 &&
+            (itp->flags & RTMUX_INTR_FLAGS_PROCESS)) {
+            /* One heir for the whole pass: the thread set does not change under
+             * vec_slock, so one scan serves every process-wide entry.
+             */
+            if (!heir_looked) {
+                heir = interrupt_heir_locked(prp, thp);
+                heir_looked = true;
+            }
+            if (heir) {
+                itp->thread = heir;
+                moved = true;
+                continue;
+            }
         }
         interrupt_proc_unlink_locked(itp);
         INTR_SOUL(itp)->proc_next = dead;
         dead = itp;
     }
     kspinlock_unlock(&prp->vec_slock);
+    for (itp = dead; itp; itp = INTR_SOUL(itp)->proc_next)
+        interrupt_unlink_locked(itp);
     kspinlock_unlock(&intr_attach_slock);
 
     for (itp = dead; itp; itp = next) {
         next = INTR_SOUL(itp)->proc_next;
-        interrupt_release(prp, itp);
+        interrupt_reap(prp, itp);
     }
+    return moved;
 }

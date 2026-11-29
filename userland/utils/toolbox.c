@@ -178,17 +178,21 @@ static const struct toolbox_applet applets[] = {
      "stall-thread-create PID MS | stall-irq-dispatch PID MS | "
      "stall-timer-settime PID MS | stall-notification-lend PID MS | "
      "stall-stop PID MS | stall-send-handoff PID MS | "
+     "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "
+     "stall-send-lend PID MS | "
+     "stall-block-release PID TID MS | "
+     "block-release-sender PID TID [repair] | "
      "xfer-trace PID | xfer-stats N | "
      "stall-claim-held PID MS | stall-force-claimed PID MS | "
-     "stall-cap-peek PID TID | stall-send-pick PID TID | grant-ipc-cap PID | "
-     "grant-pa-cap PID | grant-debug-cap PID | grant-process-cap PID | "
+     "stall-cap-peek PID TID | stall-send-pick PID TID | "
+     "grant-cap PID ipc|pa|debug|process | "
      "pte-superpage PID VA | "
      "pte-clear-superpage PID VA | pte-probe PID VA | "
      "fail-pte-map PID PAGES | manip-partial MIN | "
      "prio-settle-thread MIN | prio-settle-idle MIN | prio-settle-departure "
      "MAX | "
      "prio-settle-reset | prio-settle-hold MS | prio-settle-held MIN | "
-     "prio-settle-hold-settles MIN"},
+     "prio-settle-hold-settles MIN | rcu-stall-waits HART [reset]"},
     {"kill", applet_kill, "kill [-SIG] PID ..."},
     {"login", applet_login, "login [USER]"},
     {"less", applet_less, "less [FILE ...]"},
@@ -3223,6 +3227,7 @@ static int inject_check_stall_arm(const char *name)
         {"imto-bounce", INJECT_OP_STALL_IMTO_BOUNCE, STALL_IMTO_BOUNCE},
         {"block-recheck", INJECT_OP_STALL_BLOCK_RECHECK, STALL_BLOCK_RECHECK},
         {"timeout-start", INJECT_OP_STALL_TIMEOUT_START, STALL_TIMEOUT_START},
+        {"block-release", INJECT_OP_STALL_BLOCK_RELEASE, STALL_BLOCK_RELEASE},
     };
     const struct inject_arm_case *c = NULL;
     const uint64_t pid = INT32_MAX, first_tid = 1234, second_tid = 5678;
@@ -3870,6 +3875,11 @@ static int applet_inject(int argc, char **argv)
             [STALL_NOTIFICATION_LEND] = "notification-lend",
             [STALL_STOP] = "stop",
             [STALL_SEND_HANDOFF] = "send-handoff",
+            [STALL_BLOCK_RELEASE] = "block-release",
+            [STALL_EXIT_HEIR] = "exit-heir",
+            [STALL_EXIT_FLAG] = "exit-flag",
+            [STALL_VECTOR_GROW] = "vector-grow",
+            [STALL_SEND_LEND] = "send-lend",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
@@ -4162,18 +4172,53 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "stall-send-handoff")) {
         rc = inject_call(INJECT_OP_STALL_SEND_HANDOFF,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-exit-heir")) {
+        rc = inject_call(INJECT_OP_STALL_EXIT_HEIR, strtoul(argv[2], NULL, 0),
+                         strtoul(argv[3], NULL, 0));
+    } else if (argc == 5 && !strcmp(argv[1], "stall-exit-flag")) {
+        uint64_t pid, flag_ms, grow_ms;
+
+        /* Each delay has a 32-bit half of the argument: refuse one that would
+         * spill into the other rather than run with different delays.
+         */
+        if (inject_parse_u64(argv[2], &pid) ||
+            inject_parse_u64(argv[3], &flag_ms) ||
+            inject_parse_u64(argv[4], &grow_ms) || flag_ms > UINT32_MAX ||
+            grow_ms > UINT32_MAX)
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_EXIT_FLAG, pid,
+                         grow_ms << 32 | flag_ms);
+    } else if (argc == 4 && !strcmp(argv[1], "stall-send-lend")) {
+        rc = inject_call(INJECT_OP_STALL_SEND_LEND, strtoul(argv[2], NULL, 0),
+                         strtoul(argv[3], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "stall-stop")) {
         rc = inject_call(INJECT_OP_STALL_STOP, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));
     } else if (argc == 5 && (!strcmp(argv[1], "stall-imto-bounce") ||
                              !strcmp(argv[1], "stall-block-recheck") ||
-                             !strcmp(argv[1], "stall-timeout-start"))) {
+                             !strcmp(argv[1], "stall-timeout-start") ||
+                             !strcmp(argv[1], "stall-block-release"))) {
         return inject_tid_arm(!strcmp(argv[1], "stall-imto-bounce")
                                   ? INJECT_OP_STALL_IMTO_BOUNCE
                               : !strcmp(argv[1], "stall-block-recheck")
                                   ? INJECT_OP_STALL_BLOCK_RECHECK
+                              : !strcmp(argv[1], "stall-block-release")
+                                  ? INJECT_OP_STALL_BLOCK_RELEASE
                                   : INJECT_OP_STALL_TIMEOUT_START,
                               argv[2], argv[3], argv[4]);
+    } else if (argc >= 2 && !strcmp(argv[1], "block-release-sender")) {
+        /* Exit status: the answer (0 to 3), or 4 for an error, a usage error
+         * included: 2 is an answer.
+         */
+        uint64_t pid, tid;
+
+        if ((argc != 4 && (argc != 5 || strcmp(argv[4], "repair"))) ||
+            inject_parse_u64(argv[2], &pid) ||
+            inject_parse_u64(argv[3], &tid) || tid > UINT32_MAX)
+            return 4;
+        rc = inject_call(INJECT_OP_BLOCK_RELEASE_SENDER, pid,
+                         tid << 32 | (argc == 5));
+        return rc >= 0 && rc <= 3 ? rc : 4;
     } else if (argc == 4 && !strcmp(argv[1], "stall-unblock-race")) {
         rc = inject_call(INJECT_OP_STALL_UNBLOCK_RACE,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
@@ -4219,16 +4264,20 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "pte-clear-superpage")) {
         rc = inject_call(INJECT_OP_PTE_CLEAR_SUPERPAGE,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
-    } else if (argc == 3 && !strcmp(argv[1], "grant-ipc-cap")) {
-        rc = inject_call(INJECT_OP_GRANT_IPC_CAP, strtoul(argv[2], NULL, 0), 0);
-    } else if (argc == 3 && !strcmp(argv[1], "grant-pa-cap")) {
-        rc = inject_call(INJECT_OP_GRANT_PA_CAP, strtoul(argv[2], NULL, 0), 0);
-    } else if (argc == 3 && !strcmp(argv[1], "grant-debug-cap")) {
-        rc = inject_call(INJECT_OP_GRANT_DEBUG_CAP, strtoul(argv[2], NULL, 0),
-                         0);
-    } else if (argc == 3 && !strcmp(argv[1], "grant-process-cap")) {
-        rc = inject_call(INJECT_OP_GRANT_PROCESS_CAP, strtoul(argv[2], NULL, 0),
-                         0);
+    } else if (argc == 4 && !strcmp(argv[1], "grant-cap")) {
+        static const struct {
+            const char *name;
+            uint64_t cap;
+        } caps[] = {{"ipc", RTMUX_PRIV_CAP_IPC},
+                    {"pa", RTMUX_PRIV_CAP_PA},
+                    {"debug", RTMUX_PRIV_CAP_DEBUG},
+                    {"process", RTMUX_PRIV_CAP_PROCESS}};
+        uint64_t cap = 0; /* an unknown name passes none: the kernel refuses */
+
+        for (size_t i = 0; i < sizeof caps / sizeof caps[0]; ++i)
+            if (!strcmp(argv[3], caps[i].name))
+                cap = caps[i].cap;
+        rc = inject_call(INJECT_OP_GRANT_CAP, strtoul(argv[2], NULL, 0), cap);
     } else if (argc == 4 && !strcmp(argv[1], "pte-probe")) {
         /* Exit 0 when PID's page table has no leaf at VA, 3 when it has one. */
         rc = inject_call(INJECT_OP_PTE_PROBE, strtoul(argv[2], NULL, 0),
@@ -4255,44 +4304,7 @@ static int applet_inject(int argc, char **argv)
             return rc == 1 && !strcmp(argv[2], "consumed") ? 0 : 3;
         return rc < 0 ? 1 : 0;
     } else {
-        fprintf(
-            stderr,
-            "usage: inject spin-irqoff HART MS | spin-console HART MS | "
-            "hang-hart HART | fail-alloc POOL PID | fail-turnstile PID | "
-            "alloc-status [consumed] | fail-sched-set PID COUNT | "
-            "sched-set-status | "
-            "sched-set-displaced MIN | stall-lock PID MS | "
-            "stall-force-ready PID MS | stall-cancel PID MS | stall-sync-waker "
-            "PID MS | sync-wake-claims | intr-before-switch PID | "
-            "intr-after-select PID | intr-select-seen [TID] | "
-            "stall-block PID TID [MS] | stall-ready PID TID MS | "
-            "stall-steal PID TID MS | stall-reprio PID TID MS | "
-            "stall-timer-fire PID TID MS | "
-            "poke PID TID ready|stop | "
-            "hold-exit-destroy PID MS | abandon-exec PID | "
-            "sched-stats | steal-stats [CPUS] | serve | "
-            "stall-switch PID TID MS | crash [shutdown] | pte-superpage PID VA "
-            "| "
-            "pte-clear-superpage PID VA | pte-probe PID VA | "
-            "fail-pte-map PID PAGES | manip-partial MIN | "
-            "stall-lock-early PID MS | stall-lock-propagated PID MS | "
-            "site-status SITE | site-watch imto-disarm | disarm-imto | "
-            "imto-arm-is PID | imto-disarmed | check-stall-arm SITE | "
-            "check-snapshot | "
-            "expect-invalid-reply-claim PID MS | "
-            "fail-kpage-zero PID [SKIP] | kpage-zero-failed | "
-            "stall-imto-bounce PID TID MS | stall-block-recheck PID TID MS | "
-            "stall-timeout-start PID TID MS | stall-irq-dispatch PID MS | "
-            "stall-block-release PID TID MS | "
-            "block-release-sender PID TID [repair] | "
-            "pin PID TID saturate|restore|idle | "
-            "stall-timer-settime PID MS | stall-notification-lend PID MS | "
-            "stall-stop PID MS | stall-send-handoff PID MS | "
-            "prio-settle-thread MIN | prio-settle-idle MIN | "
-            "prio-settle-departure MAX | "
-            "prio-settle-reset | prio-settle-hold MS | prio-settle-held MIN | "
-            "prio-settle-hold-settles MIN | grant-ipc-cap PID | "
-            "grant-pa-cap PID | grant-debug-cap PID | grant-process-cap PID\n");
+        fprintf(stderr, "usage: %s\n", find_applet("inject")->usage);
         return 2;
     }
     return rc == 0 ? 0 : 1;

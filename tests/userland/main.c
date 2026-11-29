@@ -1376,6 +1376,10 @@ int main(int argc, char *argv[])
         return stdio_exit_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--rlimit-cpu-child"))
         return rlimit_cpu_child();
+    if (argc == 2 && !strcmp(argv[1], "--exit-heir-child"))
+        return exit_heir_child();
+    if (argc == 2 && !strcmp(argv[1], "--exit-flag-child"))
+        return exit_flag_child();
     if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-child"))
         return rlimit_inherit_child();
     if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-grandchild"))
@@ -1422,6 +1426,13 @@ int main(int argc, char *argv[])
         printf("[send_handoff_window]\n");
         if (send_handoff_window() == TC_EXIT_SKIP)
             test_skip("send_handoff_window",
+                      "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--send-lend-window")) {
+        printf("[send_lend_window]\n");
+        if (send_lend_window() == TC_EXIT_SKIP)
+            test_skip("send_lend_window",
                       "three harts and fault injection required");
         return finish(1);
     }
@@ -1477,6 +1488,14 @@ int main(int argc, char *argv[])
             test_skip("kill_slow_reap", "fault injection unavailable");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--exit-unmap-failure")) {
+        printf("[exit_unmap_failure]\n");
+        if (test_exit_unmap_failure() == TC_EXIT_SKIP)
+            test_skip("exit_unmap_failure", "fault injection unavailable");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--exit-unmap-child"))
+        return exit_unmap_child();
     if (argc == 2 && !strcmp(argv[1], "--slow-reap-child"))
         return slow_reap_child();
     if (argc == 2 && !strcmp(argv[1], "--reply-claim")) {
@@ -1730,6 +1749,24 @@ int main(int argc, char *argv[])
             test_skip("timer_settime_window", "three harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--exit-heir-window")) {
+        printf("[exit_heir_window]\n");
+        if (exit_heir_window() == TC_EXIT_SKIP)
+            test_skip("exit_heir_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--exit-flag-window")) {
+        printf("[exit_flag_window]\n");
+        if (exit_flag_window() == TC_EXIT_SKIP)
+            test_skip("exit_flag_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--timer-destroy-window")) {
+        printf("[timer_destroy_window]\n");
+        if (timer_destroy_window() == TC_EXIT_SKIP)
+            test_skip("timer_destroy_window", "three harts and fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--condvar-interrupt-stale")) {
         printf("[condvar_interrupt_stale]\n");
         if (condvar_interrupt_stale() == TC_EXIT_SKIP)
@@ -1787,6 +1824,8 @@ int main(int argc, char *argv[])
             test_skip("pte_partial_map", "fault injection unavailable");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--pte-privatize-child"))
+        return pte_privatize_child();
     if (argc == 2 && !strcmp(argv[1], "--shm-past-end")) {
         printf("[shm_past_end]\n");
         test_shm_past_end();

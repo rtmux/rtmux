@@ -715,11 +715,6 @@ static void *pipe_reader(void *raw)
     return NULL;
 }
 
-/* A write descriptor on the process itself attaches no debugger, so it cannot
- * freeze a thread: a freeze is a debugger's, and one taken with no debugger
- * attached could land after a detach thawed the process and leave the thread
- * frozen for good.
- */
 /* The scheduling state of thread tid of the process fd's /proc file is open
  * on, or -1.
  */
@@ -733,6 +728,11 @@ static int thread_state(int fd, pthread_t tid)
     return st.state;
 }
 
+/* A write descriptor on the process itself attaches no debugger, so it cannot
+ * freeze a thread: a freeze is a debugger's, and one taken with no debugger
+ * attached could land after a detach thawed the process and leave the thread
+ * frozen for good.
+ */
 static void freeze_without_debugger_case(void)
 {
     const char *name = "freeze needs an attached debugger";
@@ -766,9 +766,10 @@ static void freeze_without_debugger_case(void)
             break;
         }
         after = thread_state(fd, tid);
-        if (after == before)
-            ok = rc == EINVAL;
-        if (!ok && after == before) {
+        if (after != before)
+            continue;
+        ok = rc == EINVAL;
+        if (!ok) {
             snprintf(detail, sizeof detail, "freeze: %s, want EINVAL",
                      strerror(rc));
             break;

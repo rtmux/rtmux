@@ -1195,7 +1195,7 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
      * serving the channel until they next receive or reply.
      */
     if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
-        channel_lend_pending(chp, prio, true);
+        channel_lend_pending(chp, prio, true, NULL);
 
     return ENOERROR;
 }

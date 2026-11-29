@@ -42,7 +42,7 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_MANIP_PARTIAL || op == INJECT_OP_PRIO_SETTLE_STATS ||
            op == INJECT_OP_XFER_STATS || op == INJECT_OP_RCU_STALL_WAITS ||
            op == INJECT_OP_KPAGE_ZERO_STATUS || op == INJECT_OP_ARM_QUERY ||
-           op == INJECT_OP_PIN_COUNT;
+           op == INJECT_OP_PIN_COUNT || op == INJECT_OP_BLOCK_RELEASE_SENDER;
 }
 
 atomic_ullong inject_spin_state;
@@ -262,6 +262,11 @@ static struct {
     [STALL_NOTIFICATION_LEND] = {.pid = -1},
     [STALL_STOP] = {.pid = -1},
     [STALL_SEND_HANDOFF] = {.pid = -1},
+    [STALL_BLOCK_RELEASE] = {.pid = -1},
+    [STALL_EXIT_HEIR] = {.pid = -1},
+    [STALL_EXIT_FLAG] = {.pid = -1},
+    [STALL_VECTOR_GROW] = {.pid = -1},
+    [STALL_SEND_LEND] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -290,9 +295,12 @@ static int inject_poke(uint64_t pid, uint64_t arg)
         return EINVAL;
     prp = lookup_pid_rcu((pid_t) pid);
     if (prp) {
+        /* Under vec_slock, as in inject_block_release_sender. */
+        kspinlock_lock(&prp->vec_slock);
         thp = vector_lookup(&prp->threads, tid - 1);
         if (thp && (thp->tid != tid - 1 || tthread_pin(thp) != EOK))
             thp = NULL;
+        kspinlock_unlock(&prp->vec_slock);
     }
     rcu_sched_read_unlock();
     if (!thp)
@@ -425,10 +433,13 @@ bool inject_note_rcu_wait(unsigned cpu)
     return true;
 }
 
-static bool inject_stall_until(enum inject_site site,
-                               const process_t *prp,
-                               thread_t *waiter,
-                               void *const volatile *watch)
+/* Hold as inject_stall_until does, and also end the hold once done(arg). */
+static bool inject_stall_pred(enum inject_site site,
+                              const process_t *prp,
+                              thread_t *waiter,
+                              void *const volatile *watch,
+                              bool (*done)(void *),
+                              void *arg)
 {
     uint64_t end;
     bool release_seen;
@@ -452,7 +463,7 @@ static bool inject_stall_until(enum inject_site site,
                                             memory_order_acquire);
         if (release_seen ||
             (watch && !__atomic_load_n(watch, __ATOMIC_ACQUIRE)) ||
-            r_time() >= end)
+            (done && done(arg)) || r_time() >= end)
             break;
     }
     atomic_store_explicit(&stall_site[site].released_seen, release_seen,
@@ -463,6 +474,14 @@ static bool inject_stall_until(enum inject_site site,
     if (waiter)
         atomic_store_explicit(&stalled_waiter, NULL, memory_order_release);
     return true;
+}
+
+static bool inject_stall_until(enum inject_site site,
+                               const process_t *prp,
+                               thread_t *waiter,
+                               void *const volatile *watch)
+{
+    return inject_stall_pred(site, prp, waiter, watch, NULL, NULL);
 }
 
 static void inject_stall_once(enum inject_site site,
@@ -934,10 +953,213 @@ void inject_send_handoff_window(const process_t *prp)
     inject_stall_once(STALL_SEND_HANDOFF, prp, NULL);
 }
 
+/* Called by an exiting thread that has picked the thread prp->valid_thp passes
+ * to, before it stores it.
+ */
+void inject_exit_heir_window(const process_t *prp)
+{
+    inject_stall_once(STALL_EXIT_HEIR, prp, NULL);
+}
+
+/* Called by an exiting thread before it marks its slot in the thread vector. */
+void inject_exit_flag_window(const process_t *prp)
+{
+    inject_stall_once(STALL_EXIT_FLAG, prp, NULL);
+}
+
+/* The thread vector of the process STALL_VECTOR_GROW is armed for, resolved
+ * when it is armed. Should that process be gone and its memory reused, the
+ * stall still names the armed pid, which a new owner does not match.
+ */
+static _Atomic(const vector_t *) vector_grow_vec;
+
+/* Called by vector_add growing vec, between the copy of the slots and the
+ * switch to the copy: hold there if vec is the armed process's thread vector.
+ */
+void inject_vector_grow_window(const vector_t *vec)
+{
+    process_t *prp;
+
+    if (atomic_load_explicit(&vector_grow_vec, memory_order_acquire) != vec)
+        return;
+    prp = (process_t *) ((uintptr_t) vec - offsetof(process_t, threads));
+    inject_stall_once(STALL_VECTOR_GROW, prp, NULL);
+}
+
+/* Called by a message send that has queued on a channel of prp and blocked,
+ * before it lends its priority to the channel's threads.
+ */
+void inject_send_lend_window(const process_t *prp)
+{
+    inject_stall_once(STALL_SEND_LEND, prp, NULL);
+}
+
 /* Called by a thread taking a pending stop, before it publishes the stop. */
 void inject_stop_window(const thread_t *thp)
 {
     inject_stall_once(STALL_STOP, thp->process, NULL);
+}
+
+/* Trace of the writes to thread_t.blocked_on in the IPC paths, for a client
+ * found in STATE_REPLY with a NULL blocked_on while still linked on a channel's
+ * reply queue. Each IPC_BLK() site records who touched the thread last, so the
+ * hang dump can name the writer. Lock-free and lossy by design: a slot being
+ * rewritten when the dump reads it is just noise.
+ */
+struct ipc_blk_ev {
+    uint64_t t;
+    const char *file;
+    thread_t *thp;
+    void *blocked_on;
+    int line;
+    unsigned char cpu;
+    unsigned char state;
+    unsigned short itf;
+};
+
+#define IPC_BLK_RING 2048
+struct ipc_blk_ev ipc_blk_ring[IPC_BLK_RING];
+atomic_uint ipc_blk_idx;
+
+static bool inject_queued_null_writer(const thread_t *thp,
+                                      struct ipc_blk_ev *out);
+static void inject_report_queued_null(const thread_t *thp,
+                                      const struct ipc_blk_ev *e);
+static bool inject_queued_null_counted(void);
+
+/* STALL_BLOCK_RELEASE: the thread it is armed for (pthread_t), the connection
+ * the hold saw that thread's new send blocked on, and the holding hart plus 1
+ * (0 for none).
+ */
+static atomic_uint stall_block_release_tid;
+static connect_t *_Atomic block_release_cop;
+static thread_t *_Atomic block_release_thp; /* compared, not followed */
+
+/* Whether thp is a queued sender whose send is published (STATE_SEND,
+ * blocked_on set, WAIT_PENDING clear); if so, note the connection. The sender
+ * sets blocked_on and then clears WAIT_PENDING after a fence, so the bit is
+ * read last.
+ */
+static bool inject_published_send(void *arg)
+{
+    const thread_t *thp = arg;
+    connect_t *cop;
+
+    if (__atomic_load_n(&thp->state, __ATOMIC_ACQUIRE) != STATE_SEND)
+        return false;
+    cop = __atomic_load_n(&thp->blocked_on, __ATOMIC_ACQUIRE);
+    if (!cop || (__atomic_load_n(&thp->internal_flags, __ATOMIC_ACQUIRE) &
+                 RTMUX_ITF_WAIT_PENDING))
+        return false;
+    atomic_store_explicit(&block_release_cop, cop, memory_order_release);
+    return true;
+}
+
+/* Called by block_release on the hart thp blocked on, with that hart's dispatch
+ * lock held and the wait's chain lock dropped: thp may already be woken and
+ * running elsewhere. Holds until thp is a queued sender again, the site is
+ * released or the armed time passes.
+ *
+ * Returns whether it held.
+ */
+bool inject_block_release_window(thread_t *thp)
+{
+    if (thp->tid + 1 !=
+        atomic_load_explicit(&stall_block_release_tid, memory_order_acquire))
+        return false;
+    if (!inject_stall_pred(STALL_BLOCK_RELEASE, thp->process, NULL, NULL,
+                           inject_published_send, thp))
+        return false;
+
+    /* Only the thread that took the hold: a thread with the same number in
+     * another process, or one blocking after the arm was taken, must not
+     * repoint the query. Published before inject_block_release_done marks the
+     * site finished, which the query reads first.
+     */
+    atomic_store_explicit(&block_release_thp, thp, memory_order_relaxed);
+    return true;
+}
+
+/* Called by block_release on its way out after a hold: the held call has done
+ * all it does to its thread.
+ */
+void inject_block_release_done(void)
+{
+    atomic_store_explicit(&stall_site[STALL_BLOCK_RELEASE].finished, true,
+                          memory_order_release);
+}
+
+/* BLOCK_RELEASE_SENDER: see private/inject.h. One test at a time: it keeps the
+ * connection and the channel its thread sends on until it has asked, and
+ * re-arms only after that. A nonzero answer for the held thread consumes the
+ * observation, so a later query does not look at the saved connection again.
+ */
+static int inject_block_release_sender(uint64_t pid, uint64_t arg)
+{
+    unsigned tid = (unsigned) (arg >> 32);
+    bool repair = (uint32_t) arg != 0;
+    connect_t *cop =
+        atomic_load_explicit(&block_release_cop, memory_order_acquire);
+    struct ipc_blk_ev writer;
+    bool have_writer = false;
+    channel_t *chp;
+    process_t *prp;
+    thread_t *thp = NULL;
+    int ret = 3;
+
+    if (pid > INT32_MAX || tid == 0)
+        return -EINVAL;
+    if (!atomic_load_explicit(&stall_site[STALL_BLOCK_RELEASE].finished,
+                              memory_order_acquire) ||
+        !cop)
+        return 0;
+    prp = lookup_pid_rcu((pid_t) pid);
+    if (prp) {
+        /* Under vec_slock: a thread created meanwhile can grow the vector and
+         * free the array a lockless lookup reads.
+         */
+        kspinlock_lock(&prp->vec_slock);
+        thp = vector_lookup(&prp->threads, tid - 1);
+        if (!thp ||
+            thp != atomic_load_explicit(&block_release_thp,
+                                        memory_order_relaxed) ||
+            TYPE_MASK(thp->type) != TYPE_THREAD || thp->tid != tid - 1)
+            thp = NULL;
+        kspinlock_unlock(&prp->vec_slock);
+    }
+    if (!thp) {
+        rcu_sched_read_unlock();
+        return -ESRCH;
+    }
+    chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
+    if (chp) {
+        void *p;
+
+        kspinlock_lock(&chp->lock);
+        for (p = pril_first(&chp->send_queue); p && p != (void *) thp;
+             p = pril_next((pril_t *) p))
+            ;
+        if (p && thp->state == STATE_SEND &&
+            !(thp->internal_flags & RTMUX_ITF_WAIT_PENDING)) {
+            if (thp->blocked_on == cop) {
+                ret = 1;
+            } else if (!thp->blocked_on) {
+                ret = 2;
+                /* Find the writer before the repair, which is traced too. */
+                have_writer = inject_queued_null_writer(thp, &writer);
+                if (repair) {
+                    thp->blocked_on = cop;
+                    IPC_BLK(thp);
+                }
+            }
+        }
+        kspinlock_unlock(&chp->lock);
+    }
+    atomic_store_explicit(&block_release_cop, NULL, memory_order_relaxed);
+    if (ret == 2 && inject_queued_null_counted())
+        inject_report_queued_null(thp, have_writer ? &writer : NULL);
+    rcu_sched_read_unlock();
+    return ret;
 }
 
 /* Whether the reply that just removed an unblock notification restarts as if a
@@ -1208,6 +1430,8 @@ static atomic_uint *inject_arm_tid(unsigned site)
         return &stall_snapshot_tid;
     case STALL_TIMEOUT_START:
         return &stall_timeout_start_tid;
+    case STALL_BLOCK_RELEASE:
+        return &stall_block_release_tid;
     default:
         return NULL;
     }
@@ -1387,16 +1611,21 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_STALL_IMTO_BOUNCE:
     case INJECT_OP_STALL_BLOCK_RECHECK:
-    case INJECT_OP_STALL_TIMEOUT_START: {
+    case INJECT_OP_STALL_TIMEOUT_START:
+    case INJECT_OP_STALL_BLOCK_RELEASE: {
         enum inject_site site =
             op == INJECT_OP_STALL_IMTO_BOUNCE     ? STALL_IMTO_BOUNCE
             : op == INJECT_OP_STALL_BLOCK_RECHECK ? STALL_BLOCK_RECHECK
+            : op == INJECT_OP_STALL_BLOCK_RELEASE ? STALL_BLOCK_RELEASE
                                                   : STALL_TIMEOUT_START;
 
         if (!inject_stall_args_valid(arg0, (uint32_t) arg1)) {
             ret = EINVAL;
             break;
         }
+        if (site == STALL_BLOCK_RELEASE)
+            atomic_store_explicit(&block_release_cop, NULL,
+                                  memory_order_relaxed);
         atomic_store_explicit(inject_arm_tid(site), (unsigned) (arg1 >> 32),
                               memory_order_release);
         ret = inject_stall_arm(site, arg0, (uint32_t) arg1);
@@ -1426,6 +1655,32 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_STALL_SEND_HANDOFF:
         ret = inject_stall_arm(STALL_SEND_HANDOFF, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_EXIT_HEIR:
+        ret = inject_stall_arm(STALL_EXIT_HEIR, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_EXIT_FLAG:
+        /* Both or neither: validate the pair before arming either. */
+        if (!inject_stall_args_valid(arg0, arg1 & 0xffffffffU) ||
+            !inject_stall_args_valid(arg0, arg1 >> 32)) {
+            ret = EINVAL;
+            break;
+        }
+        {
+            process_t *prp = lookup_pid_rcu((pid_t) arg0);
+
+            atomic_store_explicit(&vector_grow_vec, prp ? &prp->threads : NULL,
+                                  memory_order_release);
+            rcu_sched_read_unlock();
+        }
+        (void) inject_stall_arm(STALL_VECTOR_GROW, arg0, arg1 >> 32);
+        ret = inject_stall_arm(STALL_EXIT_FLAG, arg0, arg1 & 0xffffffffU);
+        break;
+    case INJECT_OP_STALL_SEND_LEND:
+        ret = inject_stall_arm(STALL_SEND_LEND, arg0, arg1);
+        break;
+    case INJECT_OP_BLOCK_RELEASE_SENDER:
+        ret = inject_block_release_sender(arg0, arg1);
         break;
     case INJECT_OP_STALL_IRQ_DISPATCH:
         /* The release target first, so a dispatch the arm lets hold already has
@@ -1766,13 +2021,12 @@ void kext_debug_inject(void *data)
         rcu_sched_read_unlock();
         break;
     }
-    case INJECT_OP_GRANT_IPC_CAP:
-    case INJECT_OP_GRANT_PA_CAP:
-    case INJECT_OP_GRANT_DEBUG_CAP:
-    case INJECT_OP_GRANT_PROCESS_CAP: {
+    case INJECT_OP_GRANT_CAP: {
         process_t *prp;
 
-        if (arg0 > INT32_MAX) {
+        /* One bit of the grantable set: a nonzero power of two inside it. */
+        if (arg0 > INT32_MAX || !arg1 || (arg1 & (arg1 - 1)) ||
+            (arg1 & ~(uint64_t) INJECT_GRANT_CAPS)) {
             ret = EINVAL;
             break;
         }
@@ -1781,14 +2035,8 @@ void kext_debug_inject(void *data)
             ret = ESRCH;
         else if (prp->flags & RTMUX_FLG_PROC_LOADING)
             ret = EBUSY; /* its start sets the capabilities, over this one */
-        else if (op == INJECT_OP_GRANT_IPC_CAP)
-            prp->priv_caps |= RTMUX_PRIV_CAP_IPC;
-        else if (op == INJECT_OP_GRANT_PA_CAP)
-            prp->priv_caps |= RTMUX_PRIV_CAP_PA;
-        else if (op == INJECT_OP_GRANT_DEBUG_CAP)
-            prp->priv_caps |= RTMUX_PRIV_CAP_DEBUG;
         else
-            prp->priv_caps |= RTMUX_PRIV_CAP_PROCESS;
+            prp->priv_caps |= arg1;
         rcu_sched_read_unlock();
         break;
     }
@@ -1807,26 +2055,6 @@ void kext_debug_inject(void *data)
     SETKSTATUS(act, inject_op_is_status(op) ? EOK : ret);
 }
 
-/* Trace of the writes to thread_t.blocked_on in the IPC paths, for a client
- * found in STATE_REPLY with a NULL blocked_on while still linked on a channel's
- * reply queue. Each IPC_BLK() site records who touched the thread last, so the
- * hang dump can name the writer. Lock-free and lossy by design: a slot being
- * rewritten when the dump reads it is just noise.
- */
-struct ipc_blk_ev {
-    uint64_t t;
-    const char *file;
-    thread_t *thp;
-    void *blocked_on;
-    int line;
-    unsigned char cpu;
-    unsigned char state;
-    unsigned short itf;
-};
-
-#define IPC_BLK_RING 2048
-struct ipc_blk_ev ipc_blk_ring[IPC_BLK_RING];
-atomic_uint ipc_blk_idx;
 
 void ipc_blk_trace(const char *file, int line, thread_t *thp)
 {
@@ -1842,6 +2070,69 @@ void ipc_blk_trace(const char *file, int line, thread_t *thp)
     e->cpu = (unsigned char) get_cpunum();
     e->state = (unsigned char) thp->state;
     e->itf = (unsigned short) thp->internal_flags;
+}
+
+/* Tripwire: a receive found a sender it claimed on a send queue with a NULL
+ * blocked_on, which no path should leave. Name the newest IPC_BLK() write the
+ * ring holds for that thread, which is the writer when it left NULL, for the
+ * first few such senders; count them all. The ring is lossy: a slot is copied
+ * and kept only if it still names the thread at the same time afterwards, and a
+ * slot being filled can still mislead, so the name is a lead, not a proof.
+ */
+static atomic_uint queued_null_seen;
+
+/* Copy into *out the newest traced write to thp; whether one was found. */
+static bool inject_queued_null_writer(const thread_t *thp,
+                                      struct ipc_blk_ev *out)
+{
+    unsigned last = atomic_load_explicit(&ipc_blk_idx, memory_order_acquire);
+
+    /* Every slot: the index wraps, and a slot never written names no thread. */
+    for (unsigned i = 1; i <= IPC_BLK_RING; i++) {
+        const volatile struct ipc_blk_ev *c =
+            &ipc_blk_ring[(last - i) % IPC_BLK_RING];
+
+        if (c->thp != thp)
+            continue;
+        *out = *(const struct ipc_blk_ev *) c;
+        if (c->thp == thp && c->t == out->t)
+            return true;
+        /* Rewritten while copied: try the next older slot. */
+    }
+    return false;
+}
+
+/* Whether this one is among the first few reported. */
+static bool inject_queued_null_counted(void)
+{
+    return atomic_fetch_add_explicit(&queued_null_seen, 1,
+                                     memory_order_relaxed) < 8;
+}
+
+static void inject_report_queued_null(const thread_t *thp,
+                                      const struct ipc_blk_ev *e)
+{
+    if (e && !e->blocked_on)
+        kprintf(
+            "blocked_on tripwire: queued sender pid %d tid %u, cleared by "
+            "%s:%d on cpu %u in state %u\n",
+            thp->process ? thp->process->pid : -1, thp->tid + 1, e->file,
+            e->line, e->cpu, e->state);
+    else
+        kprintf(
+            "blocked_on tripwire: queued sender pid %d tid %u, no traced "
+            "write cleared it\n",
+            thp->process ? thp->process->pid : -1, thp->tid + 1);
+}
+
+void inject_note_queued_null(const thread_t *thp)
+{
+    struct ipc_blk_ev e;
+
+    /* Count first: a stuck sender meets this on every restart. */
+    if (inject_queued_null_counted())
+        inject_report_queued_null(
+            thp, inject_queued_null_writer(thp, &e) ? &e : NULL);
 }
 
 /* The last arms and clears of the per-hart xfer fault handler. A handler still

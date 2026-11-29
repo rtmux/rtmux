@@ -30,6 +30,11 @@
  *   bounce, and when the sender's send ends and the thread exits while the
  *   bounce is held. A pin kept back leaves the thread's soul unfreed, which
  *   /sys/kstats shows.
+ * - The hart that blocks a thread on a mutex lets the mutex's lock go before
+ *   it is done with the block. If the thread is woken on another hart and
+ *   queued as a sender meanwhile, what the blocking hart does next must leave
+ *   that send alone: clearing the sender's connection left it on the queue
+ *   where no receive could take it.
  *
  * These windows are a few instructions wide, so the cases hold them open with
  * the debug fault-injection call (/bin/inject, CONFIG_DEBUG_INJECT kernels
@@ -1575,12 +1580,200 @@ out:
     (void) test_pin_mask(~0U);
 }
 
+struct release_case {
+    pthread_mutex_t lock; /* the first wait, held by the waker */
+    pthread_t target;
+    int coid;
+    atomic_int locked, unlock, spinning, ready, go, sent;
+    int send_rc;
+};
+
+/* The target, on hart 1 until it blocks on the mutex. Woken by the waker on
+ * hart 0, it runs there while hart 1 is held in the block, and sends on a
+ * channel nobody receives on yet: it is a queued sender before the held hart
+ * leaves its block of the mutex wait.
+ */
+static void *release_target(void *raw)
+{
+    struct release_case *c = raw;
+    char req = 'b', rep = 0;
+
+    (void) test_pin_mask(2);
+    atomic_store(&c->ready, 1);
+    while (!atomic_load(&c->go))
+        ;
+    (void) test_pin_mask(3);
+    (void) pthread_mutex_lock(&c->lock);
+    (void) pthread_mutex_unlock(&c->lock);
+    /* Bounded, so a fixture that never receives it cannot hang the join. */
+    (void) __timer_timeout(CLOCK_MONOTONIC,
+                           RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY, NULL,
+                           &(uint64_t) {10000000000ULL}, NULL);
+    c->send_rc = msg_send(c->coid, &req, 1, &rep, 1);
+    atomic_store(&c->sent, 1);
+    return NULL;
+}
+
+/* Holds the mutex on hart 0 until told to end the target's wait, then sleeps
+ * in steps so the woken target has hart 0 to itself.
+ */
+static void *release_waker(void *raw)
+{
+    struct release_case *c = raw;
+    bool locked;
+
+    (void) test_pin_mask(1);
+    locked = pthread_mutex_lock(&c->lock) == 0;
+    atomic_store(&c->locked, locked ? 1 : -1);
+    while (!atomic_load(&c->unlock))
+        ;
+    if (locked)
+        (void) pthread_mutex_unlock(&c->lock);
+    while (atomic_load(&c->unlock) < 2)
+        sleep_ms(1);
+    return NULL;
+}
+
+/* Keeps hart 1 busy, so the block of the target there switches to this thread
+ * (the path that is held) and not to the idle loop.
+ */
+static void *release_spinner(void *raw)
+{
+    struct release_case *c = raw;
+
+    (void) test_pin_mask(2);
+    atomic_store(&c->spinning, 1);
+    while (atomic_load(&c->unlock) < 2)
+        ;
+    return NULL;
+}
+
+/* Hold the hart that blocks a thread on a mutex once it has let the mutex's
+ * chain lock go and before it is done with the block. Meanwhile the mutex is
+ * released on another hart, and the thread wakes there and blocks as a sender
+ * on a channel with no receiver. Once the held hart is done, the sender must
+ * still be blocked on its connection: a queued sender with no connection is
+ * one that no receive can take and no unblock can end. The inject helper is
+ * started first and takes every arm and query.
+ */
+static void block_release_rewait(const char *pid)
+{
+    static struct release_case c;
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    pthread_t waker, spinner;
+    bool target_started = false, waker_started = false, spinner_started = false;
+    bool serving = false, armed = false, entered = false, answered = false;
+    int chid = -1, seen = -1, rcvid = -1;
+    char detail[128], buf = 0, rep = 'k';
+    struct timespec at;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+        test_skip("block release leaves the next send blocked",
+                  "needs four harts");
+        return;
+    }
+    c = (struct release_case) {.coid = -1, .send_rc = -2};
+    if (test_pin_mask(4) != 0 || pthread_mutex_init(&c.lock, NULL) != 0) {
+        test_fail("block release race fixture", "pin or mutex failed");
+        (void) test_pin_mask(~0U);
+        return;
+    }
+    if (!test_chan_open(0, &chid, &c.coid))
+        goto out;
+    serving = inject_serve_start(&srv) == 0;
+    if (!serving)
+        goto out;
+    waker_started = pthread_create(&waker, NULL, release_waker, &c) == 0;
+    if (!waker_started || !test_wait_flag(&c.locked, 1, WAIT_MS))
+        goto out;
+    spinner_started = pthread_create(&spinner, NULL, release_spinner, &c) == 0;
+    if (!spinner_started || !test_wait_flag(&c.spinning, 1, WAIT_MS))
+        goto out;
+    target_started =
+        pthread_create(&c.target, NULL, release_target, &c) == 0;
+    if (!target_started || !test_wait_flag(&c.ready, 1, WAIT_MS))
+        goto out;
+    armed = true;
+    if (inject_serve_cmd(&srv, "stall-block-release %s %u 5000", pid,
+                         (unsigned) c.target) != 0)
+        goto out;
+    atomic_store(&c.go, 1);
+    entered = inject_serve_cmd(&srv, "site-wait block-release") == 0;
+    if (!entered)
+        goto out;
+    atomic_store(&c.unlock, 1);
+
+    /* The hold ends by itself once the target is queued; then ask what the
+     * held block left it as, and put back a connection it lost, so the send
+     * can be received below.
+     */
+    (void) clock_gettime(CLOCK_MONOTONIC, &at);
+    do {
+        seen = inject_serve_cmd(&srv, "block-release-sender %s %u repair", pid,
+                                (unsigned) c.target);
+        if (seen != 0)
+            break;
+        sleep_ms(1);
+    } while (ms_since(&at) < 8000);
+out:
+    if (serving) {
+        /* Point an arm no hold took elsewhere; one that was taken after
+         * all is left to end by itself.
+         */
+        if (armed && !entered &&
+            inject_serve_cmd(&srv, "site-status block-release") == 3)
+            (void) inject_serve_cmd(&srv,
+                                    "stall-block-release 2147483647 1 1");
+        (void) inject_serve_cmd(&srv, "site-release block-release");
+    }
+    snprintf(detail, sizeof detail, "held %d, sender answer %d", entered,
+             seen);
+    answered = seen == 1 || seen == 2;
+    check(entered && answered, "block release race fixture",
+          detail);
+    if (answered) {
+        printf("block_release_rewait: %s\n", detail);
+        check(seen == 1, "block release leaves the next send blocked",
+              "the queued sender's blocked_on was cleared");
+    }
+    atomic_store(&c.go, 1);
+    atomic_store(&c.unlock, 2);
+    if (target_started && seen >= 1 && seen <= 3) {
+        /* The send has a connection again or has ended: take it, or time
+         * out. Without an answer it is left to its own send timeout, as a
+         * receive could restart for good on a sender with none.
+         */
+        test_receive_within(5000000000ULL);
+        rcvid = msg_receive(chid, &buf, 1, NULL);
+        if (rcvid > 0)
+            (void) msg_reply(rcvid, 0, &rep, 1);
+    }
+    if (target_started)
+        (void) pthread_join(c.target, NULL);
+    if (spinner_started)
+        (void) pthread_join(spinner, NULL);
+    if (waker_started)
+        (void) pthread_join(waker, NULL);
+    if (answered)
+        check(rcvid > 0 && buf == 'b' && c.send_rc == 0,
+              "block release sender is received",
+              "the queued send was not received and replied");
+    if (srv.to >= 0)
+        inject_serve_stop(&srv);
+    if (c.coid != -1)
+        (void) __connect_detach((uint64_t) c.coid);
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    (void) pthread_mutex_destroy(&c.lock);
+    (void) test_pin_mask(~0U);
+}
+
 static void rejected_stall_arms(void)
 {
     static const char *const sites[] = {
         "ready",       "switch",        "timer-fire",    "steal",
         "reprio",      "block",         "cap-peek",      "send-pick",
-        "imto-bounce", "block-recheck", "timeout-start",
+        "imto-bounce", "block-recheck", "timeout-start", "block-release",
     };
     char name[80];
 
@@ -1645,5 +1838,6 @@ int test_reply_claim(void)
     imto_bounce_rewait(pid, false);
     timeout_start_wake_race(pid);
     block_recheck_rewait(pid);
+    block_release_rewait(pid);
     return 0;
 }

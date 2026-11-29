@@ -807,6 +807,15 @@ static __inline__ void __attribute__((__unused__)) atomic_boundary()
  */
 #define RTMUX_ITF_CREATING 0x2000U
 
+/* COUNTED: a CREATING thread that thread_create has counted in
+ * num_active_threads. Past that count the create cannot be rolled back, so the
+ * thread will be readied: an exiting sibling may hand it a process-wide
+ * interrupt attachment (interrupt_heir_ok). Set just before the count, cleared
+ * under vec_slock when the thread first runs, and again in thread_destroy for a
+ * thread killed before that clear.
+ */
+#define RTMUX_ITF_COUNTED 0x4000U
+
 /* internal_flags is a single 32-bit word whose bits are written from MULTIPLE
  * CPUs concurrently. A thread sets/clears its OWN WAIT_PENDING /
  * RCVNOTIFICATION / SPECRET_PENDING bits (e.g. ksys_msg_receivev clearing

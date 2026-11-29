@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/procmsg.h>
 #include <sys/select.h>
 #include <sys/rtmux-core.h>
 #include <sys/stat.h>
@@ -947,6 +948,94 @@ out:
         (void) munmap((void *) page, PTP_PAGE);
 }
 
+/* A private mapping made read-only maps the object's own pages, and has no
+ * private copy yet. An mprotect that makes it writable must give it one first:
+ * a store through it must not reach the object, which another, shared mapping
+ * of the object shows. The mapping covers the first pages of fd, which read as
+ * c; one of more than a page has its last page made writable first, then the
+ * whole of it, whose copy then joins the copy made first.
+ */
+static void ptp_mprotect_copy(int fd, int c, size_t pages, const char *name)
+{
+    const size_t len = pages * PTP_PAGE;
+    unsigned char *priv, *shared = MAP_FAILED;
+    char why[96];
+
+    priv = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (priv != MAP_FAILED)
+        shared = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
+    if (shared == MAP_FAILED) {
+        snprintf(why, sizeof why, "map failed: %s", strerror(errno));
+        test_fail(name, why);
+        goto out;
+    }
+    if (priv[0] != c || range_not_byte(shared, 0, len, c) != len) {
+        test_fail(name, "object read wrong before the stores");
+        goto out;
+    }
+    if ((pages > 1 && mprotect(priv + len - PTP_PAGE, PTP_PAGE,
+                               PROT_READ | PROT_WRITE) != 0) ||
+        mprotect(priv, len, PROT_READ | PROT_WRITE) != 0) {
+        snprintf(why, sizeof why, "mprotect failed: %s", strerror(errno));
+        test_fail(name, why);
+        goto out;
+    }
+    for (size_t i = 0; i < len; i += PTP_PAGE)
+        ((volatile unsigned char *) priv)[i] = 'X';
+    size_t bad = range_not_byte(shared, 0, len, c);
+    size_t lost = len;
+    for (size_t i = 0; i < len && lost == len; i += PTP_PAGE)
+        if (priv[i] != 'X' || range_not_byte(priv, i + 1, i + PTP_PAGE, c) !=
+                                  i + PTP_PAGE)
+            lost = i;
+    snprintf(why, sizeof why,
+             "shared byte %zu changed, private page at %zu wrong", bad, lost);
+    check(bad == len && lost == len, name, why);
+out:
+    if (shared != MAP_FAILED)
+        (void) munmap(shared, len);
+    if (priv != MAP_FAILED)
+        (void) munmap(priv, len);
+}
+
+#define PTP_SHM_NAME "/rtmux-pte-partial-copy"
+
+static void ptp_mprotect_private(void)
+{
+    struct flock space = {.l_whence = SEEK_SET, .l_len = 3 * PTP_PAGE};
+    void *keep;
+    unsigned char *w = MAP_FAILED;
+    int fd;
+
+    (void) shm_unlink(PTP_SHM_NAME);
+    fd = shm_open(PTP_SHM_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd != -1 && fcntl(fd, F_ALLOCSP, &space) != -1)
+        w = mmap(NULL, 3 * PTP_PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                 0);
+    if (w == MAP_FAILED) {
+        test_fail("mprotect private copy fixture", "no shared memory object");
+    } else {
+        memset(w, 'S', 3 * PTP_PAGE);
+        ptp_mprotect_copy(fd, 'S', 1,
+                          "mprotect write leaves a shared memory page intact");
+        ptp_mprotect_copy(fd, 'S', 3,
+                          "mprotect write in two steps leaves the object intact");
+        (void) munmap(w, 3 * PTP_PAGE);
+    }
+    if (fd != -1) {
+        (void) close(fd);
+        (void) shm_unlink(PTP_SHM_NAME);
+    }
+
+    fd = elf_file_start(0, &keep);
+    if (fd < 0)
+        test_fail("mprotect private copy fixture", "no file server");
+    else
+        ptp_mprotect_copy(fd, 'A', 1,
+                          "mprotect write leaves the file page intact");
+    elf_file_stop(fd, keep);
+}
+
 /* A private MAP_ELF mapping at an offset at or past the end of its file holds
  * no byte of it. Its anonymous tail must not start below the request: the
  * request is refused, and its page and the pages below and above it keep their
@@ -994,6 +1083,138 @@ out:
     if (at != MAP_FAILED)
         (void) munmap(at, 3 * PTP_PAGE);
     elf_file_stop(fd, keep);
+}
+
+/* A private copy made by mprotect maps the copy over the object's pages, which
+ * stay mapped until it does: a thread reading the mapping meanwhile must not
+ * fault. roottask holds the copy, once its map entries are switched and before
+ * its pages are mapped (PGRP_WINDOW_PRIVATIZE), while a second thread reads
+ * every page; the copy used to unmap the object's pages there, and that read
+ * was SIGSEGV. A child process runs it, so a fault ends only the child. Exit
+ * status: 0 read through the window, 1 a page read wrong, 2 the window was not
+ * seen, 3 fixture failure.
+ */
+#define PRV_NAME "/rtmux-pte-partial-privatize"
+#define PRV_PAGES 8
+#define PRV_HOLD_MS 600
+
+struct prv_reader {
+    const unsigned char *p;
+    atomic_int started;
+    atomic_int saw;
+    atomic_int bad;
+    atomic_int stop;
+};
+
+static void prv_read_all(struct prv_reader *r)
+{
+    if (range_not_byte(r->p, 0, PRV_PAGES * PTP_PAGE, 'P') !=
+        PRV_PAGES * PTP_PAGE)
+        atomic_fetch_add(&r->bad, 1);
+}
+
+/* Read the mapping without a pause; ask roottask whether the copy is held only
+ * every few milliseconds. Once it is, read on for a while within the hold;
+ * the reads count only if the copy is still held after them.
+ */
+static void *prv_read(void *raw)
+{
+    struct prv_reader *r = raw;
+    struct timespec t0;
+
+    atomic_store(&r->started, 1);
+    while (!atomic_load(&r->stop)) {
+        (void) clock_gettime(CLOCK_MONOTONIC, &t0);
+        while (ms_since(&t0) < 5)
+            prv_read_all(r);
+        if (!test_window_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_PRIVATIZE))
+            continue;
+        (void) clock_gettime(CLOCK_MONOTONIC, &t0);
+        do
+            prv_read_all(r);
+        while (ms_since(&t0) < PRV_HOLD_MS / 4);
+        if (test_window_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_PRIVATIZE))
+            atomic_store(&r->saw, 1);
+        break;
+    }
+    return NULL;
+}
+
+int pte_privatize_child(void)
+{
+    const size_t len = PRV_PAGES * PTP_PAGE;
+    struct prv_reader r = {0};
+    unsigned char *w = MAP_FAILED, *priv = MAP_FAILED;
+    pthread_t th;
+    int rc = 3;
+    int fd;
+
+    (void) shm_unlink(PRV_NAME);
+    fd = shm_open(PRV_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
+    struct flock space = {.l_whence = SEEK_SET, .l_len = (off_t) len};
+
+    if (fd != -1 && fcntl(fd, F_ALLOCSP, &space) != -1)
+        w = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (w == MAP_FAILED)
+        goto out;
+    memset(w, 'P', len);
+    priv = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (priv == MAP_FAILED)
+        goto out;
+    r.p = priv;
+    if (pthread_create(&th, NULL, prv_read, &r) != 0)
+        goto out;
+    int mp = -1;
+    if (test_wait_flag(&r.started, 1, 3000) &&
+        test_window_arm(PGRP_WINDOW_PRIVATIZE, PRV_HOLD_MS))
+        mp = mprotect(priv, len, PROT_READ | PROT_WRITE);
+    atomic_store(&r.stop, 1);
+    (void) pthread_join(th, NULL);
+    (void) test_window_arm(PGRP_WINDOW_NONE, 0);
+    if (mp != 0)
+        goto out;
+    priv[0] = 'X';
+    /* A wrong byte counts even when the hold was missed. */
+    rc = (atomic_load(&r.bad) || w[0] != 'P') ? 1 : !atomic_load(&r.saw) ? 2 : 0;
+out:
+    if (priv != MAP_FAILED)
+        (void) munmap(priv, len);
+    if (w != MAP_FAILED)
+        (void) munmap(w, len);
+    if (fd != -1) {
+        (void) close(fd);
+        (void) shm_unlink(PRV_NAME);
+    }
+    return rc;
+}
+
+static void ptp_privatize_read(void)
+{
+    char *argv[] = {"syscall_testing", "--pte-privatize-child", NULL};
+    char why[96];
+    pid_t pid;
+    int st = 0;
+
+    /* The window is roottask's, not the child's: a copy made elsewhere between
+     * the arm and the child's mprotect takes it (exit 2), so try again.
+     */
+    for (int tries = 0; tries < 3; tries++) {
+        if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv,
+                        NULL) != 0 ||
+            waitpid(pid, &st, 0) != pid) {
+            test_fail("mprotect copy keeps the pages readable", "spawn failed");
+            return;
+        }
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 2)
+            break;
+    }
+    if (WIFSIGNALED(st))
+        snprintf(why, sizeof why, "the reader took signal %d", WTERMSIG(st));
+    else
+        snprintf(why, sizeof why, "child exit %d (1 wrong bytes, 2 no window, "
+                 "3 fixture)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "mprotect copy keeps the pages readable", why);
 }
 
 /* mem_offset of directly mapped physical memory reports a contiguous length
@@ -1263,7 +1484,9 @@ int pte_partial_map(void)
     ptp_elf_tail_failure();
     ptp_elf_copy_cost();
     ptp_phys_elf();
+    ptp_mprotect_private();
     ptp_elf_past_eof();
+    ptp_privatize_read();
     ptp_phys_window_len();
     ptp_offset_unmapped();
     if (!ptp_offset_reinit()) {

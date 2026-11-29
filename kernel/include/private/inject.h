@@ -18,6 +18,8 @@
 #include <stdatomic.h>
 #include <stdint.h>
 
+#include "priv-calls.h" /* the RTMUX_PRIV_CAP_* bits INJECT_GRANT_CAPS names */
+
 /* SPIN_IRQOFF(hart, ms): hart busy-waits ms (<= 10000) with interrupts off. */
 #define INJECT_OP_SPIN_IRQOFF 1
 /* HANG_HART(hart): hart busy-waits for ever with interrupts off. */
@@ -246,13 +248,6 @@ enum {
  */
 #define INJECT_OP_STALL_SEND_PICK 38
 
-/* GRANT_IPC_CAP(pid): give pid RTMUX_PRIV_CAP_IPC, which a started process
- * never holds, so that a test can register as the remote IPC service and reach
- * the kernel's remote IPC paths. EBUSY for a process still loading: its start
- * sets its capabilities and would drop the grant.
- */
-#define INJECT_OP_GRANT_IPC_CAP 39
-
 /* STALL_STEAL(pid, tid << 32 | ms): the next steal of thread tid of pid from
  * another hart's run queue holds the stealing hart for ms milliseconds between
  * the two dispatch locks, with the thread off every queue and not yet current:
@@ -375,9 +370,6 @@ enum {
 #define INJECT_OP_STALL_IMTO_BOUNCE 54
 #define INJECT_OP_STALL_BLOCK_RECHECK 55
 
-/* Give a started test process the PA capability for privileged-call tests. */
-#define INJECT_OP_GRANT_PA_CAP 56
-
 /* ARM_QUERY(site, 0): for a tid-keyed site, returns pid in arg0 (UINT64_MAX
  * before the first arm, after it is claimed, or after it is disarmed),
  * tid << 32 | ms in arg1, and taken | release << 1 in ret. A negative ret
@@ -425,10 +417,6 @@ enum {
  */
 #define INJECT_OP_STALL_IRQ_DISPATCH 61
 
-/* Give a started test process the DEBUG capability for privileged-call tests.
- */
-#define INJECT_OP_GRANT_DEBUG_CAP 62
-
 /* PIN_COUNT(pid, tid << 32 | mode): mode 1 raises the lifetime pin count of
  * thread tid (as pthread_t) of pid from 0 to its ceiling, so every later
  * tthread_pin of it fails with EAGAIN; mode 0 lowers it from the ceiling back
@@ -468,11 +456,6 @@ enum {
  */
 #define INJECT_OP_STALL_STOP 66
 
-/* Give a started test process the PROCESS capability, for the process-flags
- * call's flag tests.
- */
-#define INJECT_OP_GRANT_PROCESS_CAP 67
-
 /* STALL_SEND_HANDOFF(pid, ms): the next message send handed to a waiting
  * receiver of process pid spins for ms milliseconds once it has taken the
  * receiver off the channel's receive queue and dropped the channel lock, and
@@ -482,6 +465,67 @@ enum {
  * it was taken; SITE_RELEASE ends it.
  */
 #define INJECT_OP_STALL_SEND_HANDOFF 74
+
+/* STALL_SEND_LEND(pid, ms): the next message send that queues on a channel of
+ * process pid, with no receiver waiting, spins for ms milliseconds once it has
+ * queued and blocked, and before it lends its priority to the threads that last
+ * received on the channel, so a receive can take the send in between. The
+ * channel's process is matched, not the sender's, as for STALL_SEND_HANDOFF.
+ * SITE_STATUS reports whether it was taken; SITE_RELEASE ends it.
+ */
+#define INJECT_OP_STALL_SEND_LEND 86
+
+/* STALL_BLOCK_RELEASE(pid, tid << 32 | ms): the next time thread tid (as
+ * pthread_t) of pid blocks through block_release (a mutex, condvar or semaphore
+ * wait) and its hart switches to another thread, that hart holds, with its
+ * dispatch lock taken, once it has dropped the wait's chain lock and before it
+ * leaves block_release: the window in which the thread can be woken on another
+ * hart and start a new wait. The hold ends once the thread is a queued sender
+ * (STATE_SEND, its blocked_on published), on SITE_RELEASE, or after ms
+ * milliseconds.
+ *
+ * BLOCK_RELEASE_SENDER(pid, tid << 32 | repair): what that thread is once the
+ * held block_release has returned. ret is 0 while the hold has not seen the
+ * thread queued as a sender or block_release has not returned yet, 1 when the
+ * thread is queued on the connection the hold saw with its blocked_on intact, 2
+ * when it is queued there with blocked_on NULL, 3 when it is no longer queued
+ * there as a published sender (or is blocked on another connection), and minus
+ * an errno. With repair nonzero, a 2 also puts back the blocked_on the hold
+ * saw, so the send can still be received and the thread can leave. One test at
+ * a time: it keeps that connection and its channel until it has asked, does not
+ * re-arm while a hold may still run, and a nonzero answer consumes the
+ * observation.
+ */
+#define INJECT_OP_STALL_BLOCK_RELEASE 70
+#define INJECT_OP_BLOCK_RELEASE_SENDER 71
+
+/* STALL_EXIT_HEIR(pid, ms): the next exiting thread of process pid that hands
+ * prp->valid_thp on spins for ms milliseconds once it has picked the thread to
+ * hand it to and before it stores it, so a second thread can exit in between.
+ * SITE_STATUS reports whether it was taken; SITE_RELEASE ends it.
+ */
+#define INJECT_OP_STALL_EXIT_HEIR 80
+
+/* STALL_EXIT_FLAG(pid, grow_ms << 32 | flag_ms): two holds in process pid. The
+ * next exiting thread spins for flag_ms milliseconds before it marks its slot
+ * in the thread vector (STALL_EXIT_FLAG), and the next growth of the thread
+ * vector spins for grow_ms milliseconds, with vec_slock held, once it has
+ * copied the slots and before it switches to the copy (STALL_VECTOR_GROW). A
+ * growth that starts inside the first hold and outlasts it has the mark made
+ * while the copy is under way. SITE_STATUS reports each; SITE_RELEASE ends it.
+ */
+#define INJECT_OP_STALL_EXIT_FLAG 81
+
+/* GRANT_CAP(pid, cap): give a started test process the one capability bit cap,
+ * one of INJECT_GRANT_CAPS, for privileged-call tests. RTMUX_PRIV_CAP_IPC,
+ * which a started process never holds, lets a test register as the remote IPC
+ * service. EINVAL for any other cap value; EBUSY for a process still loading:
+ * its start sets its capabilities and would drop the grant.
+ */
+#define INJECT_OP_GRANT_CAP 82
+#define INJECT_GRANT_CAPS                                            \
+    (RTMUX_PRIV_CAP_IPC | RTMUX_PRIV_CAP_PA | RTMUX_PRIV_CAP_DEBUG | \
+     RTMUX_PRIV_CAP_PROCESS)
 
 enum inject_site {
     STALL_LOCK,
@@ -515,6 +559,11 @@ enum inject_site {
     STALL_NOTIFICATION_LEND,
     STALL_STOP,
     STALL_SEND_HANDOFF,
+    STALL_BLOCK_RELEASE,
+    STALL_EXIT_HEIR,
+    STALL_EXIT_FLAG,
+    STALL_VECTOR_GROW,
+    STALL_SEND_LEND,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

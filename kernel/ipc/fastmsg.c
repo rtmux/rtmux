@@ -1527,39 +1527,17 @@ static int sendv_body(thread_t *act,
      */
     cpu_smp_mb();
     ITF_CLR(sender, RTMUX_ITF_WAIT_PENDING);
+    inject_send_lend_window(chp->process);
 
-    /* To prevent priority inversion, boost all threads in the server
-     *
-     * Raise the priority of any thread that last used this channel to at least
-     * the sender's priority, but do not inherit critical-event state.
+    /* To prevent priority inversion, lend the pending send to the threads that
+     * last received on this channel until they next receive or reply, without
+     * critical-event state; the sender's partition goes along for a thread
+     * whose own may not run (channel_lend_pending). The raise is made under
+     * chp->lock and capped at the queue head, so a send received meanwhile
+     * lends nothing.
      */
-    if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0) {
-        int i;
-
-        for (i = 0; i < chp->process->threads.nentries; ++i) {
-            if (VECP(thp, &chp->process->threads, i) &&
-                thp->last_chid == chp->chid) {
-                int may_run = may_thread_run(thp);
-
-                /* A loan for the pending send, whether or not another loan
-                 * already holds thp higher; it is reset when this thread next
-                 * receives or replies.
-                 */
-                if (thp->pend_loan < sender->priority) {
-                    thread_raise_pend_loan(thp, sender->priority);
-                    (void) thread_prio_update_dpp(
-                        thp, may_run ? thp->dpp : sender->dpp, 1);
-                } else {
-                    if (!may_run) {
-                        /* server threads are higher prio, but have no budget.
-                         * So inherit budget only
-                         */
-                        adjust_priority(thp, thp->priority, sender->dpp, 1);
-                    }
-                }
-            }
-        }
-    }
+    if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
+        channel_lend_pending(chp, sender->priority, true, sender->dpp);
 
     /* Deliver a send timeout that expired while arming (see the REPLY path). */
     timeout_deferred_fire();
@@ -1733,9 +1711,7 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
      * (roottask's process events), so another process may send only codes that
      * stay in the user range, or it could forge them.
      */
-    if (chp->process != act->process &&
-        (kap->code < _NOTIFICATION_CODE_MINAVAIL ||
-         kap->code > _NOTIFICATION_CODE_MAXAVAIL))
+    if (notification_code_foreign(chp, act->process, kap->code))
         return EINVAL;
 
     prio = (kap->priority == -1)
@@ -2119,6 +2095,7 @@ restart_recv:
          * copied or installed, and look at the queue again.
          */
         if (!__atomic_load_n(&thp->blocked_on, __ATOMIC_ACQUIRE)) {
+            inject_note_queued_null(thp);
             fastmsg_step_yield(chp, act, thp);
             KCALL_RESTART(act);
             return ENOERROR;
@@ -2307,6 +2284,7 @@ restart_recv:
             /* It went since the check after the claim: undo what the delivery
              * did for the receiver and start again.
              */
+            inject_note_queued_null(thp);
             fastmsg_native_cap_rollback(act, &captx);
             fastmsg_step_yield(chp, act, thp);
             KCALL_RESTART(act);

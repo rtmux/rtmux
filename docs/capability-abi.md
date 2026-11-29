@@ -52,8 +52,11 @@ takes only the low 8 bits of an explicit `sigev_priority` and ignores the rest;
 A notification send at priority 0 fails with `EINVAL` whether it would be
 queued or handed to a waiting receiver. A send over a connection to a global
 channel fails with `ENOSYS`, as a message send there does: a global channel has
-no owning process and takes no receive, and a sigevent aimed at one is not
-delivered. Notifications that `msg_send_notification` sends over another
+no owning process and takes no receive. A timer, timeout or interrupt
+event aimed at one could never be delivered, so `timer_create`,
+`timer_timeout` and `interrupt_attach_event` refuse it with `EINVAL`, and
+refuse a notification over a connection that does not exist or lacks the
+send right with `EBADF`. Notifications that `msg_send_notification` sends over another
 process's connection may keep at most 256 entries queued on one channel at a
 time; a send that would queue another fails with `EAGAIN`, while one that is
 dropped by IF_UNIQUE, replaces a queued value, or folds into the identical
@@ -73,8 +76,15 @@ receiver or forwarded over remote IPC. A notification keeps its code in 8
 signed bits, and the negative codes are the kernel's (unblock, disconnect,
 death and signal notices) or the receiving process's own (roottask's process
 events), so a larger code would wrap into them. A process may still send a
-negative code to its own channel, as libc's dispatch unblock does. Sigevent
-codes are not checked this way.
+negative code to its own channel, as libc's dispatch unblock does. A
+`SIGEV_NOTIFICATION` sigevent whose connection names another process's channel
+is held to the same range: `timer_create`, `timer_timeout` and
+`interrupt_attach_event` refuse it with `EINVAL` when it is registered,
+`msg_verify_event` and `msg_deliver_event` refuse it too (the connection is
+looked up in the process of the thread the event is for, the client's for a
+server's delivery), and a timer or interrupt event whose connection has come
+to name another process's channel since is not delivered. The kernel's own
+events to roottask keep their negative codes.
 Thread creation accepts the defined detach, scheduling, scope and initial
 cancellation attribute bits, and rejects other attribute flag bits before
 creating a thread. Process contention scope remains unsupported.

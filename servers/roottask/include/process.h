@@ -143,6 +143,7 @@ void proc_pgrp_reap(pid_t pid);
 #ifdef CONFIG_DEBUG_INJECT
 void proc_pgrp_window(unsigned where);
 int proc_pgrp_window_arm(unsigned where, unsigned ms);
+int proc_exit_unmap_fail_arm(pid_t pid);
 #else
 #define proc_pgrp_window(where) ((void) 0)
 #endif

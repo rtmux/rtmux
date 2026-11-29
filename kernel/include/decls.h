@@ -102,11 +102,19 @@ void rdecl timer_init(void);
 void rdecl timer_add_overruns(ktimer_t *tip, uint64_t n);
 ktimer_t *rdecl timer_alloc(process_t *);
 void rdecl timer_free(process_t *, ktimer_t *);
+ktimer_t *rdecl timer_hold(process_t *, unsigned id);
+void rdecl timer_put(process_t *, ktimer_t *);
+void rdecl timer_retire(ktimer_t *);
 void rdecl timer_period(void);
-void rdecl timer_remaining(ktimer_t *tip, struct _itimer *left);
 int rdecl timer_past(int clockid, int flags, uint64_t *firetime);
-void rdecl timer_activate_unlock(ktimer_t *tip);
+bool rdecl timer_activate_unlock(ktimer_t *tip);
 int rdecl timer_deactivate(ktimer_t *tip);
+int rdecl timer_deactivate_target(ktimer_t *tip, const thread_t *thp);
+int rdecl timer_deactivate_remaining(ktimer_t *tip, struct _itimer *left);
+void rdecl timer_snapshot(ktimer_t *tip,
+                          uint32_t *flags,
+                          struct _itimer *itime,
+                          struct _itimer *left);
 void rdecl timer_next(uint64_t *nexttime);
 void rdecl timer_next_deadline(uint64_t *nexttime);
 void rdecl timer_deadline_invalidate(void);
@@ -334,6 +342,8 @@ int rdecl sigevent_exe(const struct sigevent *evp,
  * the helper body and the invariants it relies on. reserved != 0 selects the
  * allocation-free reserve for the SIGEV_NOTIFICATION case.
  */
+bool sigevent_inline_ok(const struct sigevent *evp);
+int rdecl sigevent_notification_target(const struct sigevent *evp);
 void sigevent_deliver_inline(const struct sigevent *evp,
                              thread_t *target,
                              int reserved);
@@ -342,6 +352,22 @@ void sigevent_deliver_wait(const struct sigevent *evp,
                            int reserved,
                            const uint32_t *wait_seq);
 int rdecl sigevent_proc(const struct sigevent *evp);
+
+/* A notification that process prp sends, directly or through a
+ * SIGEV_NOTIFICATION sigevent, to another process's channel must carry a code
+ * in the user range (_NOTIFICATION_CODE_MINAVAIL to
+ * _NOTIFICATION_CODE_MAXAVAIL): the negative codes are the kernel's and the
+ * channel owner's. notification_code_foreign says whether code breaks that rule
+ * on chp; the kernel's own events (kernel_threads_prp) and a global channel,
+ * which takes no notification, are exempt. sigevent_register_check resolves
+ * evp's connection in the active thread's process, for a kcall that registers
+ * evp, and returns EINVAL or EOK (a connection it cannot resolve is left for
+ * delivery to refuse).
+ */
+bool rdecl notification_code_foreign(const channel_t *chp,
+                                     const process_t *prp,
+                                     int code);
+int rdecl sigevent_register_check(const struct sigevent *evp);
 int rdecl sigevent_notification_roottask(int code,
                                          unsigned priority,
                                          uintptr_t value);

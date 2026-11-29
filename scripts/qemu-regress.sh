@@ -3634,8 +3634,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  private ELF of MAP_PHYS memory ending mid-page is refused[[:space:]]*$' \
             '^  PASS  refused physical ELF mapping leaves nothing[[:space:]]*$' \
             '^  PASS  private ELF of whole physical pages maps the memory[[:space:]]*$' \
+            '^  PASS  mprotect write leaves a shared memory page intact[[:space:]]*$' \
+            '^  PASS  mprotect write leaves the file page intact[[:space:]]*$' \
+            '^  PASS  mprotect write in two steps leaves the object intact[[:space:]]*$' \
             '^  PASS  ELF mapping wholly past EOF is refused[[:space:]]*$' \
             '^  PASS  ELF mapping past EOF leaves its range and neighbours intact[[:space:]]*$' \
+            '^  PASS  mprotect copy keeps the pages readable[[:space:]]*$' \
             '^  PASS  mem_offset length of a physical window ends with it[[:space:]]*$' \
             '^  PASS  mem_offset fails on an unmapped address[[:space:]]*$' \
             '^  PASS  mem_offset fails outside the user address range[[:space:]]*$' \
@@ -3696,7 +3700,11 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  timeout_start_wake_race[[:space:]]*$' \
             '^  PASS  block recheck race fixture[[:space:]]*$' \
             '^  PASS  stale block recheck leaves the new wait intact[[:space:]]*$' \
-            '^  PASS  later cancel ends the new wait[[:space:]]*$' || return 1
+            '^  PASS  later cancel ends the new wait[[:space:]]*$' \
+            '^  PASS  rejected stall arm block-release[[:space:]]*$' \
+            '^  PASS  block release race fixture[[:space:]]*$' \
+            '^  PASS  block release leaves the next send blocked[[:space:]]*$' \
+            '^  PASS  block release sender is received[[:space:]]*$' || return 1
     fi
 
     if [ "$MODE" = "spawn-storm" ]; then

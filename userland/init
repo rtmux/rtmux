@@ -229,6 +229,12 @@ if test "$rtmux_run" = "debug-inject"; then
     stage suite --timer-fire-stale
     # A settime of a timer another settime holds off the wheel must wait.
     stage suite --timer-settime-window
+    # A timer deleted while a settime of it is held must not be freed under it.
+    stage suite --timer-destroy-window
+    # A process timer must pass to the thread that stays when two exit at once.
+    stage suite --exit-heir-window
+    # A thread exiting while another grows the thread vector must stay hidden.
+    stage suite --exit-flag-window
     # A notification send held between its unlock and its lend must not lend
     # once its notification, replaced or new, has been received.
     stage suite --notification-lend-window
@@ -236,6 +242,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # notification queued on the channel while the send is held, on both
     # hand-off branches (with and without timeouts).
     stage suite --send-handoff-window
+    # A message send held between queueing and its lend must not lend once
+    # its request has been received.
+    stage suite --send-lend-window
     # A continue that lands while a thread is taking its stop must not be lost.
     stage suite --stop-continue-window
     stage suite --sync-kill-handoff
@@ -330,6 +339,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A SIGKILL in the middle of a large MAP for the victim must not wait for
     # the MAP to finish zeroing its pages.
     stage suite --map-kill
+    # An exit whose whole-range unmap leaves a mapping behind must still let go
+    # of the object it maps.
+    stage suite --exit-unmap-failure
     # A SIGKILL while a thread create is held between publishing the thread and
     # its first run must reap the victim.
     stage suite --create-kill
