@@ -415,6 +415,40 @@ case "$(jobs)" in
     *) res="${res}bg-loop-jobs " ;;
 esac
 test -n "$bgpid" && kill "$bgpid" && echo "  ok bg-loop-kill" || res="${res}bg-loop-kill "
+# wait PID returns a background job's exit status, also when the job was
+# reaped before the wait; a killed job reports 128 + its signal
+sh -c 'sleep 1; exit 3' &
+wp=$!
+wait "$wp"
+test "$?" = 3 && echo "  ok wait-status" || res="${res}wait-status "
+sh -c 'exit 5' &
+wp=$!
+sleep 1
+true
+wait "$wp"
+test "$?" = 5 && echo "  ok wait-reaped" || res="${res}wait-reaped "
+sleep 30 &
+wp=$!
+kill -KILL "$wp"
+wait "$wp"
+test "$?" = 137 && echo "  ok wait-killed" || res="${res}wait-killed "
+wait 1
+test "$?" = 127 && echo "  ok wait-nochild" || res="${res}wait-nochild "
+# a PID past pid_t's range is not a pid, not the child it truncates to
+sh -c 'exit 6' &
+wp=$!
+wait $((wp + 4294967296))
+test "$?" = 2 && echo "  ok wait-range" || res="${res}wait-range "
+wait "$wp"
+test "$?" = 6 && echo "  ok wait-range-child" || res="${res}wait-range-child "
+# wait with no PID forgets every job, a reaped one's status included
+sh -c 'exit 4' &
+wp=$!
+sleep 1
+true
+wait
+wait "$wp"
+test "$?" = 127 && echo "  ok wait-all-forgets" || res="${res}wait-all-forgets "
 
 # --- quoting ----------------------------------------------------------------
 # a backslash is literal inside single quotes, so it cannot escape the quote

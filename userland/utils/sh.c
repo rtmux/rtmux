@@ -131,6 +131,8 @@ struct sh_job {
     pid_t pgid;
     pid_t pid; /* the process the shell waits for (the last of a pipeline) */
     bool stopped;
+    bool done;  /* reaped before a wait PID asked for it; status holds */
+    int status; /* its exit status as the shell reports it, once done */
     char cmd[48];
 };
 
@@ -140,7 +142,10 @@ static pid_t sh_jc_pgid;    /* group of the pipeline being started, else 0 */
 static pid_t sh_shell_pgid; /* the shell's own group */
 static char sh_jc_cmd[48];  /* text of the command being started */
 static pid_t sh_last_bg;    /* $!: the most recent background process */
-static pid_t sh_top_pid;    /* $$ when inherited from a parent shell */
+/* $! reaped while the job table had no slot for it: its status, for wait. */
+static pid_t sh_lost_pid;
+static int sh_lost_status;
+static pid_t sh_top_pid; /* $$ when inherited from a parent shell */
 
 /* $$: the shell's pid, which a subshell inherits from its parent. */
 static pid_t sh_pid(void)
@@ -218,7 +223,7 @@ static const char *const sh_builtin_names[] = {
     "eval", "exec",   "exit",    "export", "false",   "help",     "pwd",
     "read", "return", "set",     "shift",  "source",  "test",     "true",
     "type", "unset",  "waitfor", "[",      "[[",      "jobs",     "fg",
-    "bg",   "trap",   NULL,
+    "bg",   "trap",   "wait",    NULL,
 };
 
 static void sh_free_history(struct sh *sh)
@@ -3127,6 +3132,15 @@ static struct sh_job *sh_job_find(pid_t pid)
     return NULL;
 }
 
+/* A slot holds a job still running or stopped, as opposed to a free slot or a
+ * job that is done and kept only for its status.
+ */
+static bool sh_job_live(const struct sh_job *j)
+{
+    return j->pid != 0 && !j->done;
+}
+
+/* Record a job; a full table gives up the slot of a job that is done. */
 static struct sh_job *sh_job_add(pid_t pgid,
                                  pid_t pid,
                                  const char *cmd,
@@ -3136,11 +3150,15 @@ static struct sh_job *sh_job_add(pid_t pgid,
 
     if (!j)
         j = sh_job_find(0);
+    for (int i = 0; !j && i < SH_JOBS; i++)
+        if (sh_jobs[i].done)
+            j = &sh_jobs[i];
     if (!j)
         return NULL;
     j->pgid = pgid;
     j->pid = pid;
     j->stopped = stopped;
+    j->done = false;
     snprintf(j->cmd, sizeof j->cmd, "%s", cmd);
     return j;
 }
@@ -3215,10 +3233,10 @@ static struct sh_job *sh_job_arg(const char *name, const char *arg)
         n = atoi(arg[0] == '%' ? arg + 1 : arg);
     } else {
         for (int i = 0; i < SH_JOBS; i++)
-            if (sh_jobs[i].pid)
+            if (sh_job_live(&sh_jobs[i]))
                 n = i + 1;
     }
-    if (n < 1 || n > SH_JOBS || !sh_jobs[n - 1].pid) {
+    if (n < 1 || n > SH_JOBS || !sh_job_live(&sh_jobs[n - 1])) {
         fprintf(stderr, "%s: no such job\n", name);
         return NULL;
     }
@@ -3228,7 +3246,7 @@ static struct sh_job *sh_job_arg(const char *name, const char *arg)
 static int builtin_jobs(void)
 {
     for (int i = 0; i < SH_JOBS; i++)
-        if (sh_jobs[i].pid)
+        if (sh_job_live(&sh_jobs[i]))
             sh_job_report(&sh_jobs[i],
                           sh_jobs[i].stopped ? "Stopped" : "Running");
     return 0;
@@ -3417,6 +3435,61 @@ static int sh_exit_trap(struct sh *sh, int status)
     return sh->exit_requested ? rc : status;
 }
 
+/* wait [PID ...]: wait for each background job PID names and return the exit
+ * status of the last, 127 for a PID that is not a child of the shell. With no
+ * PID, wait for every child, forget every job, and return 0. A job the shell
+ * has already reaped answers with the status it was reaped with, once.
+ */
+static int builtin_wait(int argc, char **argv)
+{
+    int status = 0;
+    int st;
+
+    if (argc < 2) {
+        while (waitpid(-1, &st, 0) > 0 || errno == EINTR)
+            ;
+        memset(sh_jobs, 0, sizeof sh_jobs);
+        sh_lost_pid = 0;
+        return 0;
+    }
+    for (int a = 1; a < argc; a++) {
+        char *end;
+        long v;
+        pid_t pid;
+        struct sh_job *j;
+        pid_t r;
+
+        errno = 0;
+        v = strtol(argv[a], &end, 10);
+        if (end == argv[a] || *end != '\0' || errno || v <= 0 || v > INT_MAX) {
+            fprintf(stderr, "wait: %s: not a pid\n", argv[a]);
+            return 2;
+        }
+        pid = (pid_t) v;
+        j = sh_job_find(pid);
+        if (j && j->done) {
+            status = j->status;
+            memset(j, 0, sizeof *j);
+            continue;
+        }
+        if (!j && pid == sh_lost_pid) {
+            status = sh_lost_status;
+            sh_lost_pid = 0;
+            continue;
+        }
+        while ((r = waitpid(pid, &st, 0)) < 0 && errno == EINTR)
+            ;
+        if (r != pid) {
+            status = 127;
+            continue;
+        }
+        status = sh_child_status(st);
+        if (j)
+            memset(j, 0, sizeof *j);
+    }
+    return status;
+}
+
 static int run_builtin(struct sh *sh,
                        char **argv,
                        int argc,
@@ -3510,7 +3583,7 @@ static int run_builtin(struct sh *sh,
     if (!strcmp(argv[0], "help")) {
         puts(
             "builtins: : cd exit export unset set shift pwd echo read source "
-            "exec test trap waitfor help");
+            "exec test trap wait waitfor help");
         puts(
             "editing: arrows/home/end, backspace/delete, Ctrl-A/E/U/K/L/D, "
             "Tab");
@@ -3520,6 +3593,8 @@ static int run_builtin(struct sh *sh,
         return builtin_read(argv, in_fd);
     if (!strcmp(argv[0], "waitfor"))
         return builtin_waitfor(argc, argv);
+    if (!strcmp(argv[0], "wait"))
+        return builtin_wait(argc, argv);
     if (!strcmp(argv[0], "trap"))
         return builtin_trap(sh, argc, argv);
     if (!strcmp(argv[0], "jobs"))
@@ -3657,7 +3732,11 @@ static void sh_reap_zombies(void)
            0) {
         struct sh_job *j = sh_job_find(pid);
 
-        if (!j)
+        if (!j && pid == sh_last_bg && !WIFSTOPPED(st)) {
+            sh_lost_pid = pid;
+            sh_lost_status = sh_child_status(st);
+        }
+        if (!j || j->done)
             continue;
         if (WIFSTOPPED(st)) {
             j->stopped = true;
@@ -3665,7 +3744,8 @@ static void sh_reap_zombies(void)
         } else {
             if (sh_jc)
                 sh_job_report(j, "Done");
-            j->pid = 0;
+            j->done = true;
+            j->status = sh_child_status(st);
         }
     }
 }
@@ -3962,7 +4042,7 @@ static char *sh_state_blob(struct sh *sh,
     if (!getcwd(cwd, sizeof cwd))
         cwd[0] = '\0';
     for (int i = 0; i < SH_JOBS; i++)
-        njobs += sh_jobs[i].pid != 0;
+        njobs += sh_job_live(&sh_jobs[i]);
     for (int i = 0; i < SH_NTRAPS; i++)
         ntraps += sh->traps[i] != NULL;
     blob_put(&w, SH_STATE_MAGIC);
@@ -3991,7 +4071,7 @@ static char *sh_state_blob(struct sh *sh,
     for (int i = 0; i < SH_JOBS; i++) {
         struct sh_job *j = &sh_jobs[i];
 
-        if (!j->pid)
+        if (!sh_job_live(j))
             continue;
         blob_putn(&w, i);
         blob_putn(&w, j->pgid);

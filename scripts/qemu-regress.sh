@@ -3363,6 +3363,35 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         return 1
     fi
 
+    # A mode that runs /bin/tracelogger passes only on a capture that finished
+    # whole: tracelogger prints its closing lines after its last drain, so a
+    # capture the mode's end cut short, or that the bounded wait for it killed,
+    # has none, and the windows the trace exports are built from would be
+    # truncated without a word. A capture that lost buffers or records prints
+    # FAIL instead of PASS; any tracelogger FAIL line fails the mode.
+    case "$MODE" in
+        tracelogger | tracelogger-kcall | tracelogger-pi | tracelogger-lkl-fsd | \
+            tracelogger-lkl-netd | tracelogger-lkl-netd-default)
+            tl_verdict=$(tr -d '\r' <"$log" |
+                grep -E '^tracelogger: (FAIL|PASS$|captured [0-9]+ events$)')
+            case "$tl_verdict" in
+                *"tracelogger: FAIL"*)
+                    echo "  FAIL     ${MODE} tracelogger reported a failed capture"
+                    printf '%s\n' "$tl_verdict" | grep '^tracelogger: FAIL'
+                    return 1
+                    ;;
+            esac
+            case "$tl_verdict" in
+                *"tracelogger: captured "*"tracelogger: PASS"*) ;;
+                *)
+                    echo "  FAIL     ${MODE} tracelogger did not finish its capture"
+                    tail -n 160 "$log"
+                    return 1
+                    ;;
+            esac
+            ;;
+    esac
+
     if [ "$MODE" = "lkl-netd-direct-denied" ] &&
        ! grep -Fq 'lkl-netd: lkl_start_kernel returned' "$log"; then
         echo "  FAIL     ${MODE} did not boot lkl-netd directly"

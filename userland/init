@@ -419,6 +419,35 @@ report_rc() {
     esac
 }
 
+# Start the trace drainer in the background with arguments "$@" and give it a
+# second to allocate the ring and start tracing before the workload runs.
+trace_start() {
+    /bin/tracelogger "$@" &
+    trace_pid=$!
+    sleep 1
+}
+
+# Stop the drainer trace_start started and return its exit status. SIGTERM
+# ends its polling loop; it then drains the ring and prints its closing lines,
+# which the harness requires. tracelogger bounds that drain itself and exits
+# non-zero with a FAIL line if it overruns, so a plain wait cannot hang the mode
+# on a drain that never ends.
+trace_finish() {
+    kill -TERM "$trace_pid" 2>/dev/null
+    wait "$trace_pid"
+}
+
+# Trace lkl-measure windows: tracelogger runs with the arguments in $1 while
+# the commands in $2 and $3 run in turn, and is then stopped and waited for, so
+# its capture is complete before the mode reports.
+trace_measure() {
+    trace_start $1
+    $2 && $3
+    measure_rc=$?
+    trace_finish || return 1
+    return "$measure_rc"
+}
+
 # Preempt-latency probe: a timer wake of a high-priority thread must preempt a
 # busy same-hart low-priority thread; a watchdog on another hart names the gap
 # if it does not, instead of hanging.
@@ -645,11 +674,10 @@ fi
 # boost with its restore into a span. Needs three harts for mutex-wake.
 if test "$rtmux_run" = "tracelogger-pi"; then
     echo "RTMux tracelogger-pi: BEGIN"
-    /bin/tracelogger 0 4000 windowed &
-    sleep 1
+    trace_start 0 4000 windowed
     /bin/mutex-wake
     rc=$?
-    sleep 3
+    trace_finish || rc=1
     report_rc tracelogger-pi "$rc"
     shutdown -h
     sleep 1
@@ -876,9 +904,9 @@ run_lkl_regress() {
         lkl-netd-iommu-fail-closed) run_lkl_selftest lkl-netd-iommu-fail-closed '/bin/not /sbin/lkl-netd --serve-net' ;;
         tracelogger) run_lkl_selftest tracelogger '/bin/tracelogger' ;;
         tracelogger-kcall) run_lkl_selftest tracelogger-kcall '/bin/tracelogger 0 0 kcall' ;;
-        tracelogger-lkl-fsd) run_lkl_selftest tracelogger-lkl-fsd 'lkl_start_pipe && lkl_start_fsd && /bin/cat /fs/root/hello.txt; rc=$?; test "$rc" = "0" && /bin/tracelogger 0 700 windowed & sleep 1 && test "$rc" = "0" && /bin/lkl-measure fs 3 trace split && /bin/lkl-measure fs-rt 5 trace split; rc=$?; sleep 15; test "$rc" = "0"' ;;
-        tracelogger-lkl-netd) run_lkl_selftest tracelogger-lkl-netd 'lkl_start_pipe && lkl_start_net && /bin/verify-lkl-net --helpers; rc=$?; test "$rc" = "0" && /bin/tracelogger 0 700 windowed & sleep 1 && test "$rc" = "0" && /bin/lkl-measure net 3 trace split && /bin/lkl-measure net-rt 5 trace split; rc=$?; sleep 15; test "$rc" = "0"' ;;
-        tracelogger-lkl-netd-default) run_lkl_selftest tracelogger-lkl-netd-default 'lkl_start_pipe && lkl_start_net && /bin/verify-lkl-net --helpers; rc=$?; test "$rc" = "0" && /bin/tracelogger 0 3000 windowed 1000000 & sleep 1 && test "$rc" = "0" && /bin/lkl-measure net 10 trace && /bin/lkl-measure net-rt 100 trace; rc=$?; sleep 3; test "$rc" = "0"' ;;
+        tracelogger-lkl-fsd) run_lkl_selftest tracelogger-lkl-fsd 'lkl_start_pipe && lkl_start_fsd && /bin/cat /fs/root/hello.txt && trace_measure "0 700 windowed" "/bin/lkl-measure fs 3 trace split" "/bin/lkl-measure fs-rt 5 trace split"' ;;
+        tracelogger-lkl-netd) run_lkl_selftest tracelogger-lkl-netd 'lkl_start_pipe && lkl_start_net && /bin/verify-lkl-net --helpers && trace_measure "0 700 windowed" "/bin/lkl-measure net 3 trace split" "/bin/lkl-measure net-rt 5 trace split"' ;;
+        tracelogger-lkl-netd-default) run_lkl_selftest tracelogger-lkl-netd-default 'lkl_start_pipe && lkl_start_net && /bin/verify-lkl-net --helpers && trace_measure "0 3000 windowed 1000000" "/bin/lkl-measure net 10 trace" "/bin/lkl-measure net-rt 100 trace"' ;;
     esac
 }
 
