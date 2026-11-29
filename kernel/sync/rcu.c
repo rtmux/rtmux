@@ -167,6 +167,22 @@ static void rcu_sched_busy_add_peer(struct rcu_sched_busy *detail, unsigned cpu)
         detail, __atomic_load_n(&pcpu_array[cpu].pc_syscall, __ATOMIC_ACQUIRE));
 }
 
+/* Whether cpu may be inside an RCU-sched read section: in a kernel call, or in
+ * a section rcu_sched_reader_enter opened outside one (an interrupt dispatch,
+ * the idle orphan scan). A hart with neither is quiescent. A nonzero depth
+ * needs no ordering; a zero one is confirmed with acquire loads, so whatever
+ * the caller frees after seeing it is ordered behind the section's reads.
+ */
+static bool rcu_sched_hart_reading(unsigned cpu)
+{
+    unsigned depth = __atomic_load_n(&in_kcall[cpu], __ATOMIC_RELAXED);
+
+    if (depth == 0 && __atomic_load_n(&in_kcall[cpu], __ATOMIC_ACQUIRE) == 0 &&
+        __atomic_load_n(&pcpu_array[cpu].pc_rcu_reader, __ATOMIC_ACQUIRE) == 0)
+        return false;
+    return true;
+}
+
 static unsigned rcu_sched_busy_peers(struct rcu_sched_busy *detail)
 {
     unsigned self = get_cpunum();
@@ -175,17 +191,10 @@ static unsigned rcu_sched_busy_peers(struct rcu_sched_busy *detail)
 
     for (int i = 0; i < (int) num_processors; i++) {
         unsigned cpu = (unsigned) i;
-        unsigned depth;
 
         if (cpu == self)
             continue;
-
-        /* A hart in an interrupt dispatch reads like a kernel call does, also
-         * with in_kcall at 0 (pc_rcu_irq).
-         */
-        depth = __atomic_load_n(&in_kcall[cpu], __ATOMIC_ACQUIRE);
-        depth += __atomic_load_n(&pcpu_array[cpu].pc_rcu_irq, __ATOMIC_ACQUIRE);
-        if (depth == 0)
+        if (!rcu_sched_hart_reading(cpu))
             continue;
         if (__atomic_load_n(&pcpu_array[cpu].pc_rcu_waiting,
                             __ATOMIC_ACQUIRE) != 0)
@@ -224,7 +233,6 @@ void rcu_sched_wait(rcu_epoch_t goal)
     while (pending) {
         for (int i = 0; i < (int) num_processors; i++) {
             unsigned cpu = (unsigned) i;
-            unsigned depth;
 
             if (!(pending & (1ULL << cpu)))
                 continue;
@@ -235,16 +243,7 @@ void rcu_sched_wait(rcu_epoch_t goal)
                 pending &= ~(1ULL << cpu);
                 continue;
             }
-            if (!cpu_online(cpu)) {
-                pending &= ~(1ULL << cpu);
-                continue;
-            }
-            /* Out of the kernel, and not dispatching an interrupt either. */
-            depth = __atomic_load_n(&in_kcall[cpu], __ATOMIC_RELAXED);
-            if (depth == 0 &&
-                __atomic_load_n(&in_kcall[cpu], __ATOMIC_ACQUIRE) == 0 &&
-                __atomic_load_n(&pcpu_array[cpu].pc_rcu_irq,
-                                __ATOMIC_ACQUIRE) == 0) {
+            if (!cpu_online(cpu) || !rcu_sched_hart_reading(cpu)) {
                 pending &= ~(1ULL << cpu);
                 continue;
             }
