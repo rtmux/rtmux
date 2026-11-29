@@ -124,56 +124,46 @@ void *rdecl vector_search(vector_t *vec, unsigned id, unsigned *found)
 }
 
 
-/* A slot array a grow replaced, waiting out an RCU-sched grace period before it
- * is freed: a lookup that takes no lock may still be reading it. Freed at once,
+/* A slot array a grow replaced waits out an RCU-sched grace period before it is
+ * freed: a lookup that takes no lock may still be reading it. Freed at once,
  * the array went back to the heap under such a lookup, which then found a live
  * thread or connection missing. A reply whose rcvid lookup missed so was lost
  * (ESRCH to the server, its client left reply-blocked for good), and a
  * contended mutex whose owner lookup missed was failed as having a dead owner.
+ *
+ * Every slot array is allocated with room for this record after its last slot,
+ * where no reader looks (a lookup never indexes past nentries), so retiring an
+ * array needs no memory and cannot fail.
  */
-struct vector_retired {
-    struct vector_retired *next;
-    void *array;
-    size_t size;
+struct vector_trailer {
+    struct rcu_head rcu;
+    unsigned nentries; /* slots in the array that ends here */
 };
 
-/* Retired arrays, pushed by vector_add and taken whole by
- * rcu_sched_synchronize, so no lock is needed: a push races only the take.
+#define VECTOR_ARRAY_BYTES(n) \
+    ((size_t) (n) * sizeof(void *) + sizeof(struct vector_trailer))
+
+static void vector_array_free(struct rcu_head *head)
+{
+    struct vector_trailer *tr =
+        (struct vector_trailer *) ((char *) head -
+                                   offsetof(struct vector_trailer, rcu));
+    void **slots = (void **) tr - tr->nentries;
+
+    _sfree(slots, VECTOR_ARRAY_BYTES(tr->nentries));
+}
+
+/* Free the nentries-slot array a grow just replaced once every lookup that
+ * could still be reading it is done (rcu_sched_defer).
  */
-static struct vector_retired *vector_retired_list;
-
-static void vector_retire(struct vector_retired *rec, void *array, size_t size)
+static void vector_retire(void **slots, unsigned nentries)
 {
-    struct vector_retired *head =
-        __atomic_load_n(&vector_retired_list, __ATOMIC_RELAXED);
+    struct vector_trailer *tr = (struct vector_trailer *) &slots[nentries];
 
-    rec->array = array;
-    rec->size = size;
-    do {
-        rec->next = head;
-    } while (!__atomic_compare_exchange_n(&vector_retired_list, &head, rec, 1,
-                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tr->nentries = nentries;
+    rcu_sched_defer(&tr->rcu, vector_array_free);
 }
 
-/* Take every array retired so far. rcu_sched_synchronize takes them before it
- * waits and frees them after (vector_retired_free): a lookup that could still
- * read one began before the array was replaced, so the wait covers it.
- */
-struct vector_retired *rdecl vector_retired_take(void)
-{
-    return __atomic_exchange_n(&vector_retired_list, NULL, __ATOMIC_ACQ_REL);
-}
-
-void rdecl vector_retired_free(struct vector_retired *rec)
-{
-    while (rec) {
-        struct vector_retired *next = rec->next;
-
-        _sfree(rec->array, rec->size);
-        _sfree(rec, sizeof *rec);
-        rec = next;
-    }
-}
 
 /* The bottom bit of a pointer in the vector table vec->vector[n] is used as
  * follows:
@@ -189,7 +179,6 @@ int rdecl vector_add(vector_t *vec, void *object, unsigned index)
 {
     unsigned nentries, inc;
     void *ptr, *optr, **prev, **cur;
-    struct vector_retired *rec;
     ptrdiff_t adjust;
 
     /* all objects must be 32-bit aligned */
@@ -235,18 +224,12 @@ int rdecl vector_add(vector_t *vec, void *object, unsigned index)
     /* Note: since we need to fix up the entries, we cannot simply realloc a
      * bigger vector as this leave the vectors inconsistent (think timers firing
      * from the clock handler) See PR 24407. The old array, if any, outlives
-     * this call (vector_retire): take its record first, so that nothing can
-     * fail once the new array is in place.
+     * this call (vector_retire).
      */
     optr = vec->vector;
-    rec = optr ? _smalloc(sizeof *rec) : NULL;
-    if (optr && !rec)
-        return -1;
-    ptr = _scalloc(nentries * sizeof(void *));
+    ptr = _scalloc(VECTOR_ARRAY_BYTES(nentries));
 
     if (!ptr) {
-        if (rec)
-            _sfree(rec, sizeof *rec);
         return -1;
     }
     if (optr)
@@ -271,7 +254,7 @@ int rdecl vector_add(vector_t *vec, void *object, unsigned index)
      */
     __atomic_store_n(&vec->vector, ptr, __ATOMIC_RELEASE);
     if (optr)
-        vector_retire(rec, optr, vec->nentries * sizeof(void *));
+        vector_retire(optr, vec->nentries);
 
     /* Link all the new slots in the extended vector. Bottom bit indicates it is
      * on the free list.
@@ -338,7 +321,8 @@ int rdecl vector_flag(vector_t *vec, unsigned index, int flag)
 
 void rdecl vector_free(vector_t *vec)
 {
-    _sfree(vec->vector, vec->nentries * sizeof(void *));
+    if (vec->vector)
+        _sfree(vec->vector, VECTOR_ARRAY_BYTES(vec->nentries));
     vec->nentries = vec->nfree = 0;
     vec->vector = NULL;
 }

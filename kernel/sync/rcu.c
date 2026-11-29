@@ -16,6 +16,44 @@ rcu_t process_rcu = RCU_INITIALIZER("process_rcu");
 rcu_t tthread_rcu = RCU_INITIALIZER("tthread_rcu");
 rcu_t connobj_rcu = RCU_INITIALIZER("connobj_rcu");
 
+/* Records rcu_sched_defer queued, newest first. A push races only another push
+ * or the take of rcu_sched_synchronize, which takes the list whole, so no lock
+ * is needed.
+ */
+static struct rcu_head *rcu_sched_deferred;
+
+void rcu_sched_defer(struct rcu_head *head, void (*fn)(struct rcu_head *))
+{
+    struct rcu_head *first =
+        __atomic_load_n(&rcu_sched_deferred, __ATOMIC_RELAXED);
+
+    head->free = fn;
+    do {
+        head->next = first;
+    } while (!__atomic_compare_exchange_n(&rcu_sched_deferred, &first, head, 1,
+                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
+/* Take every record queued so far, or NULL; the relaxed load spares the
+ * exchange when there is none, the common case.
+ */
+static struct rcu_head *rcu_sched_deferred_take(void)
+{
+    if (!__atomic_load_n(&rcu_sched_deferred, __ATOMIC_RELAXED))
+        return NULL;
+    return __atomic_exchange_n(&rcu_sched_deferred, NULL, __ATOMIC_ACQ_REL);
+}
+
+static void rcu_sched_deferred_run(struct rcu_head *head)
+{
+    while (head) {
+        struct rcu_head *next = head->next;
+
+        head->free(head);
+        head = next;
+    }
+}
+
 static inline void rcu_cpu_relax(void)
 {
     /* RISC-V Zihintpause PAUSE encoding, kept raw for older assemblers. */
@@ -267,7 +305,7 @@ void rcu_sched_wait(rcu_epoch_t goal)
 
 int rcu_sched_synchronize_detail(struct rcu_sched_busy *busy)
 {
-    struct vector_retired *retired;
+    struct rcu_head *deferred;
     unsigned busy_peers;
     uint64_t t0 = 0;
     uint64_t t1 = 0;
@@ -285,10 +323,11 @@ int rcu_sched_synchronize_detail(struct rcu_sched_busy *busy)
     if (busy)
         t0 = cpu_clock_ticks();
 
-    /* Slot arrays vector grows replaced before now: free once the wait is over,
-     * like the objects the caller frees after it.
+    /* Memory deferred before now (rcu_sched_defer): a reader that could still
+     * see it began before it was unpublished, so the wait below covers it, and
+     * it is freed after, like the objects the caller frees.
      */
-    retired = vector_retired_take();
+    deferred = rcu_sched_deferred_take();
     /* Publish local enrollment before any skip/advance decision. */
     __atomic_store_n(&pcpu_array[get_cpunum()].pc_rcu_waiting, 1,
                      __ATOMIC_RELEASE);
@@ -311,7 +350,7 @@ int rcu_sched_synchronize_detail(struct rcu_sched_busy *busy)
     }
     __atomic_store_n(&pcpu_array[get_cpunum()].pc_rcu_waiting, 0,
                      __ATOMIC_RELEASE);
-    vector_retired_free(retired);
+    rcu_sched_deferred_run(deferred);
     return (int) busy_peers;
 }
 

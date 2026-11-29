@@ -61,6 +61,17 @@ struct rcu_sched_busy {
 
 #define RCU_INITIALIZER(nm) {.name = (nm)}
 
+/* A record of memory to reclaim once an RCU-sched grace period has passed,
+ * embedded in (or next to) that memory: rcu_sched_defer queues it, and the next
+ * rcu_sched_synchronize to start calls its free after the wait, with no
+ * kspinlock held.
+ */
+struct rcu_head {
+    struct rcu_head *next;
+    void (*free)(struct rcu_head *head);
+};
+
+void rcu_sched_defer(struct rcu_head *head, void (*fn)(struct rcu_head *));
 void rcu_sched_quiescent(void);
 rcu_epoch_t rcu_sched_advance(void);
 void rcu_sched_wait(rcu_epoch_t goal);
