@@ -1,0 +1,23 @@
+{"line": 1, "raw": "user fault: pid=7 tid=1 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001a590\r\n", "kind": "user fault", "category": "fault", "source": "kernel", "fields": [["pid", "7"], ["tid", "1"], ["signo", "11"], ["code", "1"], ["fltno", "11"], ["addr", "0000000000000001"], ["ip", "000000000001a590"]]}
+{"line": 2, "raw": "XFER fault: cpu=0 sepc=80201000 stval=37fff000 scause=15 (store page fault) flags=2 pid=9 tid=3\n", "kind": "XFER fault", "category": "fault", "source": "kernel", "words": ["(store", "page", "fault)"], "fields": [["cpu", "0"], ["sepc", "80201000"], ["stval", "37fff000"], ["scause", "15"], ["flags", "2"], ["pid", "9"], ["tid", "3"]]}
+{"line": 3, "raw": "XFER BUG: scause=13\n", "kind": "XFER BUG", "category": "diagnostic", "source": "kernel", "fields": [["scause", "13"]]}
+{"line": 4, "raw": "user faulty pid=1\n", "kind": null}
+{"line": 5, "raw": "RT   user fault: pid=1\n", "kind": null}
+{"line": 6, "raw": "version skew: kernel=a roottask=b\n", "kind": null}
+{"line": 7, "raw": "RT:W version skew: kernel=abc123 roottask=def456\n", "kind": "version skew", "category": "loader", "source": "roottask", "level": "warn", "fields": [["kernel", "abc123"], ["roottask", "def456"]]}
+{"line": 8, "raw": "RT:T proc_exit: pid=12 status=0\n", "kind": "proc_exit", "category": "task", "source": "roottask", "level": "trace", "fields": [["pid", "12"], ["status", "0"]]}
+{"line": 9, "raw": "RT:E sync: t=5\n", "kind": "sync", "category": "diagnostic", "source": "roottask", "level": "err", "fields": [["t", "5"]]}
+{"line": 10, "raw": "liveness: pid 7 tid 2 RECEIVE 1500ms chid=3\n", "kind": "liveness", "category": "watchdog", "source": "kernel", "words": ["pid", "7", "tid", "2", "RECEIVE", "1500ms"], "fields": [["chid", "3"]]}
+{"line": 11, "raw": "fault-event event_id=stack x=1 x=2\n", "kind": "fault-event", "category": "recovery", "source": "userland", "fields": [["event_id", "stack"], ["x", "1"], ["x", "2"]]}
+{"line": 12, "raw": "irqoff: cpu=1 count=40 max_ns=1200 max_class=2 p99_ns=900 [truncated]\n", "kind": "irqoff", "category": "scheduler", "source": "kernel", "truncated": true, "fields": [["cpu", "1"], ["count", "40"], ["max_ns", "1200"], ["max_class", "2"], ["p99_ns", "900"]]}
+{"line": 13, "raw": "\n", "kind": null}
+{"line": 14, "raw": "ecall: invalid syscall 65 from sepc=1e8c4 (3 suppressed, 19 total)\n", "kind": "ecall", "category": "fault", "source": "kernel", "ratelimit": {"suppressed": "3", "total": "19"}, "words": ["invalid", "syscall", "65", "from"], "fields": [["sepc", "1e8c4"]]}
+{"line": 15, "raw": "pshut: count=2 visited_avg=1\r\r\n", "kind": "pshut", "category": "task", "source": "kernel", "fields": [["count", "2"], ["visited_avg", "1"]]}
+{"line": 16, "raw": "not an event \udcff\udcfe bytes\n", "kind": null}
+{"line": 17, "raw": "irqoff: cpu=2 a\fb count=1\n", "kind": "irqoff", "category": "scheduler", "source": "kernel", "words": ["a\fb"], "fields": [["cpu", "2"], ["count", "1"]]}
+{"line": 18, "raw": "[3] user fault: pid=4105 tid=0 signo=11 code=1 fltno=11 addr=0000000037f7ee60 ip=98684\r\n", "kind": "user fault", "category": "fault", "source": "kernel", "hart": "3", "fields": [["pid", "4105"], ["tid", "0"], ["signo", "11"], ["code", "1"], ["fltno", "11"], ["addr", "0000000037f7ee60"], ["ip", "98684"]]}
+{"line": 19, "raw": "[a] irqoff: cpu=10 count=1\n", "kind": "irqoff", "category": "scheduler", "source": "kernel", "hart": "a", "fields": [["cpu", "10"], ["count", "1"]]}
+{"line": 20, "raw": "[0] RT   user fault: pid=1\n", "kind": null}
+{"line": 21, "raw": "[3] fault-event event_id=x\n", "kind": null}
+{"line": 22, "raw": "[33] user fault: pid=2\n", "kind": null}
+{"line": 23, "raw": "fpu_souls exhausted pid=4 tid=2", "kind": "fpu_souls exhausted", "category": "task", "source": "kernel", "fields": [["pid", "4"], ["tid", "2"]]}

@@ -11,7 +11,9 @@ include mk/recurse.mk
 
 # Host-side Python interpreter for tree-wide generator scripts.  Overridable
 # (e.g. PYTHON=python3.12) for environments where the default isn't on PATH.
+# Exported so the host-side test scripts run their Python under it too.
 PYTHON ?= python3
+export PYTHON
 
 # Canonical release version.  Drives internal/include/rtmux-version.h and the boot
 # banner.  Bump here when cutting a release; override with `make VERSION=x.y`
@@ -46,7 +48,7 @@ LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 .PHONY: check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
 .PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-gap-anchors check-rt-extra check-irq-modes check-hart-watchdog check-smp-bringup
 .PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm
-.PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead
+.PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead check-event-contract
 .PHONY: check-qemu-deps check-lkl-differential-deps check-map-phys-inventory check-rcu-sched driver-gate indent check-indent check-style-deps
 .PHONY: posix-matrix check-posix-matrix check-posix-matrix-strict-ignore check-posix-matrix-options check-pse51 check-opts-pse51 check-posix-profile-header check-posix-profile-config check-posix-profile-surface posix-profile-boot-probe check-lkl-floor check-lkl-profile lkl-profile-smoke check-syscall-abi check-libc-abi
 
@@ -318,7 +320,7 @@ check: check-posix-matrix check-posix-matrix-strict-ignore check-porting-contrac
 check: check-kernel-nofp check-formal-claims check-gate-cert
 check: check-posix-matrix-options check-pse51 check-posix-profile-header
 check: check-posix-profile-config check-posix-profile-surface check-lkl-profile
-check: check-syscall-abi check-libc-abi check-config-rebuild check-kcall-layouts check-make-target-names check-trace-export check-rt-budgets check-irq-contract
+check: check-syscall-abi check-libc-abi check-config-rebuild check-kcall-layouts check-make-target-names check-trace-export check-event-contract check-rt-budgets check-irq-contract
 check: check-platform-boundary-contracts
 check: check-serial-priority check-lock-rank check-driver-priorities check-prio-writes check-proc-flags check-preempt-inventory check-loader-negative check-fu740-smoke-scripts check-mkusr check-crash-signatures
 check: driver-gate $(LKL_CHECK_DEP) check-emu-headless check-rt check-qemu-deps
@@ -678,6 +680,10 @@ check-lkl-containment: check-lkl check-lkl-profile check-map-phys-inventory chec
 	$(Q)scripts/qemu-regress.sh --mode lkl-contain --timeout 60
 	$(Q)scripts/qemu-regress.sh --mode lkl-netd-direct-denied --timeout 60
 	$(Q)scripts/qemu-regress.sh --mode lkl-netd-iommu-fail-closed --timeout 60
+
+check-event-contract:
+	$(msg) CHECK "console event-line contract"
+	$(Q)scripts/rtmux-events-test.sh
 
 check-trace-export:
 	$(msg) CHECK trace exporters
