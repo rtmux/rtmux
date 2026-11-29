@@ -207,7 +207,20 @@ Equal uids, a root sender, or a guessed scoid grant nothing.
   service serves only a child's own loader about its parent, only while fd
   inheritance is open, one fd per call, and only an fd the parent's spawn
   request offered (an explicit list entry other than `SPAWN_FDCLOSED`, or in scan
-  mode a live non-close-on-exec fd at its own number). An ordered child file action may also name a close-on-exec source for dup or fchdir. The loader keeps its original flag until the actions finish and closes remaining close-on-exec descriptors before starting the image. The thread key is
+  mode a live non-close-on-exec fd at its own number). A scanned fd that is no
+  longer live and inheritable when the key is asked for (another thread of the
+  parent closed it, or closed it and opened another at its number) is answered
+  EBADF rather than EACCES, and the loader skips it, as if the close had come
+  before the spawn; so does an fd whose key reply names another connection than
+  the one the loader attached, or whose dup the server no longer finds. A
+  connection is named by the parent's endpoint cap for that fd alone: caps are
+  generation-tagged and the kernel revokes an fd's cap when it is closed, so a
+  close and reopen at the same number reads back another cap, even one that
+  reaches the same server over the same shared connection. The loader compares
+  the cap in the key reply with the one its lookup saw, and again after the
+  dup; when the second differs, a close came while the dup was in flight and
+  may have let the server copy the replacement, so the loader closes the
+  child's copy and treats the fd as closed. An fd the spawn request listed still fails the spawn. An ordered child file action may also name a close-on-exec source for dup or fchdir. The loader keeps its original flag until the actions finish and closes remaining close-on-exec descriptors before starting the image. The thread key is
   scrambled at `_PROC_SPAWN_DONE`, `_PROC_SPAWN_EXEC`, and when the loader
   abandons loading. Untrusted code first runs after `process_startup(start)` in
   `_PROC_SPAWN_DONE` (spawn) or after the `process_exec` swap in

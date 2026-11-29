@@ -25,6 +25,8 @@ __pycache__/
 *.fdb_latexmk
 *.fls
 *.log
+# Console logs captured as parser fixtures (docs/event-format.md).
+!/tests/events/*.log
 *.out
 *.pdf
 *.toc

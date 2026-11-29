@@ -49,6 +49,7 @@ void test_cputime(void);
 bool wait_thread_state(pthread_t tid, int state);
 void test_nanosleep_1ns_storm(void);
 int rlimit_cpu_child(void);
+int stack_guard_child(int worker, int quiet);
 int rlimit_inherit_child(void);
 int rlimit_inherit_grandchild(void);
 void test_mutex_owner_death(void);
@@ -105,12 +106,26 @@ int inject_run(const char *a1, const char *a2, const char *a3);
 int test_thread_blocked(pthread_t tid, int state);
 int test_chan_open(unsigned flags, int *chid, int *coid);
 int test_wait_flag(atomic_int *flag, int want, int ms);
+/* Reap pid as waitpid with no options does, retrying when a caught signal
+ * interrupts the wait.
+ */
+pid_t test_waitpid(pid_t pid, int *status);
 /* Arm a roottask debug window (_PROC_JOBCTL_DEBUG, CONFIG_DEBUG_INJECT): where
  * is a PGRP_WINDOW_* site, ms how long the next operation there is held; with
  * PGRP_WINDOW_ACTIVE, whether window ms is open now. 1 on success.
  */
 int test_window_arm(unsigned where, unsigned ms);
 void test_receive_within(uint64_t ns);
+/* CLOCK_MONOTONIC in ns. */
+uint64_t test_mono_ns(void);
+/* One zeroed page of shared memory by name, mapped read-write: created afresh
+ * (a stale one removed first) when create, else opened. NULL on failure.
+ */
+void *test_shm_page(const char *name, int create);
+/* Start fn(arg) on a thread with its own policy and priority, not inherited.
+ * Returns the pthread error.
+ */
+int test_start_thread(pthread_t *tid, int policy, int prio, void *(*fn)(void *), void *arg);
 int test_reply_claim(void);
 int test_kill_slow_reap(void);
 int slow_reap_child(void);
@@ -148,12 +163,38 @@ void test_sticky_reload(void);
 int test_write_undo(void);
 int sticky_reload_child(const char *what);
 int anon_map_failure(void);
+int cow_privatize_failure(void);
 int loader_share_child(size_t bytes);
 int loader_hold_child(int n);
 void test_loader_context_hold(void);
 void test_loader_share_gate(void);
 void test_loader_context_share(void);
+/* /sys/kstats, one key=value a line (docs/kstats.md). kstats_read rereads a
+ * snapshot from the start of fd into buf, NUL-terminated, and returns its
+ * length or -1; kstats_get is the value of key in a snapshot, or -1 when no
+ * line starts with "key=". kstats_lookup reads one snapshot into buf and looks
+ * key up; kstats_value does the same in a static buffer, so only from one
+ * thread at a time.
+ */
+int kstats_read(int fd, char *buf, size_t cap);
+long kstats_get(const char *snap, const char *key);
+long kstats_lookup(const char *key, char *buf, size_t cap);
 long kstats_value(const char *key);
+/* A gauge read outside a soak census (docs/kstats.md, "Soak census"), whose
+ * descriptors and connections would otherwise land in it: kstats_quiet reads
+ * the n keys into out from one snapshot, on fd or a fresh open when fd < 0,
+ * taken while no census sample is held and accepted only if none began during
+ * it. With no soak running it is one plain read. 0, or -1 when /sys/kstats
+ * could not be read, a key is missing, or no census-free read came in 10 s.
+ * kstats_wait polls key with kstats_quiet until it is want (at_least: want or
+ * more): 0, or -1 if it was not within 5 s; *v is the last value read.
+ */
+int kstats_quiet(int fd, const char *const *keys, long *out, int n);
+int kstats_wait(int fd, const char *key, long want, int at_least, long *v);
+/* The soak's census sequence (soak.c): odd while a census sample is held,
+ * advanced by two each sample. NULL when no soak runs beside this process.
+ */
+const _Atomic uint64_t *soak_census_seq(void);
 int pgrp_races(void);
 int pgrp_debug_access(void);
 int pgrp_tty_other(void);
@@ -178,10 +219,44 @@ void test_leak(void);
 void test_gauges(void);
 void test_detach_race_laps(int laps);
 int killspawn_child(const char *fd_arg);
+void test_shared_text(void);
+void test_shared_text_disk(void);
+int shared_text_child(const char *fd_arg, const char *write_arg);
 void test_orphan_send_kill(void);
 int gauge_child(int argc, char **argv);
 int leak_lap_check(int lap);
+/* The kernel object gauges killspawn tracks (thread, connect, channel,
+ * process), for another storm to compare before and after.
+ */
+#define LEAK_GAUGES 4
+int leak_gauges_sample(int fd, long *base);
+const char *leak_gauges_settle(int fd, const long *base, long *was, long *now);
+int crash_storm(int iterations);
+#define CRASH_EXITED (-2)   /* crash_storm_child: the child exited, unsignalled */
+#define CRASH_UNREAPED (-3) /* crash_storm_child: waitpid failed */
+int crash_storm_child(int i, int *status_out, int *err_out);
+int rt_abuse(void);
+int rt_abuse_critical(void);
+int rt_abuse_server(const char *pid_arg, const char *chid_arg, const char *gen_arg);
 void leak_suite_delta(int lap, const char *suite);
+int leak_census(int fd, char *out, size_t cap);
+int soak(long seconds, int laps, int interval_s);
+int soak_critical(void);
+int run_laps(int laps, long seconds);
+/* rt-abuse.c's critical task, which the soak reuses: its priority and period,
+ * and one period (sleep until *deadline advanced by a period; returns how late
+ * the wake was, in ns).
+ */
+extern const int rta_crit_prio;
+extern const long rta_period_ns;
+long rta_next_period(uint64_t *deadline);
+/* Their coarse lateness histogram: RTA_HIST_SLOTS counts, by the fixed edges
+ * rt-abuse.c lists and one for anything later, and its line, "label: <=Nns:C
+ * ... >Nns:C".
+ */
+#define RTA_HIST_SLOTS 10
+void rta_histogram_add(unsigned long *hist, long late_ns);
+void rta_histogram_print(const char *label, const unsigned long *hist);
 
 /* Malformed-user-pointer test helpers, shared by the negative suites.
  *
@@ -229,6 +304,13 @@ int kill_create_once_child(void);
 int kill_stuck_handler_child(void);
 void test_user_ptr_negative(void);
 int capgate_child_connect(const char *chid_arg);
+int capgate_child_holder(const char *pid_arg,
+                         const char *chid_arg,
+                         const char *gchid_arg);
+int capgate_child_record(const char *pid_arg,
+                         const char *chid_arg,
+                         const char *gchid_arg,
+                         const char *mode);
 int capgate_child_dup_attack(int argc, char **argv);
 int capgate_child_dup_replay(const char *hex);
 int nvme_raw_child(void);

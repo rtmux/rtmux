@@ -10,6 +10,7 @@ boot    # waived: the same ^login: and /usr-before-login checks run through pci-
 boot-manifest
 crash-inject    # waived: needs a gdb stub and a deliberately crashed guest (--gdb-on-timeout); run on demand, like hang-inject
 crash-inject-shutdown    # waived: as crash-inject, for a guest that crashes and powers off
+crash-storm
 debug-inject
 fault-recovery
 fdt-cpu-status
@@ -71,8 +72,10 @@ rcu-lookup-measure
 revoke-stress
 roottask-wait-watch
 rr-fairness
+rt-abuse
+rt-abuse-instr
 rt-check
-rt-check-instr    # waived: run only by check-trace-overhead (waived: needs a quiet host) and by scripts/fu740-irqoff-budget.sh on the board
+rt-check-instr
 serial-unblock
 sh-posix
 shutdown-sync
@@ -85,6 +88,7 @@ smp-hart-start-late
 smp-invariants
 smp-sparse-harts
 smp-too-many-harts
+soak
 spawn-storm
 sporadic-budget
 startup-crash

@@ -1,0 +1,23 @@
+user fault: pid=7 tid=1 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001a590
+XFER fault: cpu=0 sepc=80201000 stval=37fff000 scause=15 (store page fault) flags=2 pid=9 tid=3
+XFER BUG: scause=13
+user faulty pid=1
+RT   user fault: pid=1
+version skew: kernel=a roottask=b
+RT:W version skew: kernel=abc123 roottask=def456
+RT:T proc_exit: pid=12 status=0
+RT:E sync: t=5
+liveness: pid 7 tid 2 RECEIVE 1500ms chid=3
+fault-event event_id=stack x=1 x=2
+irqoff: cpu=1 count=40 max_ns=1200 max_class=2 p99_ns=900 [truncated]
+
+ecall: invalid syscall 65 from sepc=1e8c4 (3 suppressed, 19 total)
+pshut: count=2 visited_avg=1
+not an event ÿþ bytes
+irqoff: cpu=2 ab count=1
+[3] user fault: pid=4105 tid=0 signo=11 code=1 fltno=11 addr=0000000037f7ee60 ip=98684
+[a] irqoff: cpu=10 count=1
+[0] RT   user fault: pid=1
+[3] fault-event event_id=x
+[33] user fault: pid=2
+fpu_souls exhausted pid=4 tid=2

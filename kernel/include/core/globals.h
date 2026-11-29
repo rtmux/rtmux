@@ -362,6 +362,10 @@ EXT kspinlock_t pa_slock;    /* serializes the physical quantum */
 EXT kspinlock_t global_channel_slock; /* protects global_channel_vector
                                          (global-channel directory)
                                          */
+EXT kspinlock_t channel_gate_slock;   /* gated global channels' holder */
+                                      /* records (global_channel_t.gate_*).
+                                       * Leaf, rank CHAN_GATE.
+                                       */
 EXT kspinlock_t as_slock;             /* serializes ksys_manipulate's */
 /* do_manipulation state machine on adp. Rank MEMPART. */
 EXT kspinlock_t process_vector_slock; /* protects process_vector */
@@ -422,7 +426,16 @@ EXT int alloc_critical;
 EXT soul_t notification_souls
     INITSOUL(LIMITS_NOTIFICATION, sizeof(notification_t), 64, SOUL_CRITICAL, 0);
 EXT soul_t sync_souls INITSOUL(LIMITS_SYNC, sizeof(ksync_t), 64, 0, 0);
-EXT soul_t timer_souls INITSOUL(LIMITS_TIMER, sizeof(ktimer_t), 12, 0, 0);
+
+/* Every thread's first timed wait takes a timer from ksys_timer_timeout, a
+ * realtime path; the pool shrinks back to its recent high water (object_free),
+ * so its floor, not its peak, is what such a wait can count on. rt-abuse runs
+ * about twenty threads that each hold a timeout timer; against the old floor of
+ * 12 kheap.rt_allocs rose by 13 to 36 a run, all this pool regrowing on that
+ * path, and at 64, the floor of the notification, sync and connection pools, it
+ * stays 0 (docs/kstats.md "Allowed exceptions").
+ */
+EXT soul_t timer_souls INITSOUL(LIMITS_TIMER, sizeof(ktimer_t), 64, 0, 0);
 EXT soul_t thread_souls
     INITSOUL(LIMITS_THREAD, sizeof(thread_t), 24, SOUL_NOCLEAR, 0);
 EXT soul_t connect_souls INITSOUL(LIMITS_CONNECT, sizeof(connect_t), 64, 0, 0);
@@ -431,7 +444,7 @@ EXT soul_t process_souls INITSOUL(LIMITS_PROCESS, sizeof(process_t), 12, 0, 0);
 EXT soul_t global_channel_souls
     INITSOUL(LIMITS_CHANNEL, sizeof(global_channel_t), 8, 0, 0);
 EXT soul_t interrupt_souls
-    INITSOUL(LIMITS_INTERRUPT, sizeof(interrupt_t), 8, 0, 0);
+    INITSOUL(LIMITS_INTERRUPT, sizeof(interrupt_soul_t), 8, 0, 0);
 EXT soul_t syncevent_souls
     INITSOUL(LIMITS_SYNCEVENT, sizeof(sync_event_t), 4, 0, 0);
 EXT soul_t fpu_souls INITSOUL(0, sizeof(FPU_REGISTERS), 4, 0, FPUDATA_ALIGN);

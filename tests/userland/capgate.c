@@ -1132,11 +1132,406 @@ out:
     (void) channel_destroy(chid);
 }
 
+/* A gating cap delegated to another process must die with its channel.
+ *
+ * The parent serves a private channel. A child connects, is handed the gating
+ * cap of a gated global channel in a native reply, and proves the cap is live
+ * twice: a connect to the gated chid succeeds, and the cap transfers back in a
+ * native request. It then asks the parent to destroy the gated channel and
+ * tries the transfer again, which must fail ESTALE: the destroy revoked the
+ * child's copy. Destroy finds the child through the channel's holder record,
+ * so a transfer that skipped the record would leave this copy live.
+ */
+enum gate_req_kind {
+    GATE_REQ_GIVE = 1,
+    GATE_REQ_CHECK,
+    GATE_REQ_DESTROY,
+    GATE_REQ_STOP,
+    GATE_REQ_WAIT,
+};
+
+struct gate_req {
+    struct _io_native_hdr hdr; /* native only for GATE_REQ_CHECK */
+    uint32_t kind;
+    uint32_t zero;
+};
+
+static void gate_native_hdr(struct _io_native_hdr *hdr, uint64_t cap)
+{
+    memset(hdr, 0, sizeof *hdr);
+    hdr->msg.type = _IO_MSG;
+    hdr->msg.protocol = _IOMSG_RTMUX_NATIVE;
+    hdr->version = _IO_NATIVE_VERSION;
+    hdr->nxfers = 1;
+    hdr->xfers[0].id = cap;
+    hdr->xfers[0].rights = RTMUX_CAP_ENDPOINT_SEND;
+}
+
+/* The most holders gate_record_case keeps waiting at once. */
+#define GATE_RECORD_LIVE_MAX 12
+
+/* The parent's server: it hands out the gating cap of gchid, destroys gchid on
+ * GATE_REQ_DESTROY, and on GATE_REQ_WAIT holds each waiter until want are in,
+ * then destroys gchid and frees them all.
+ */
+struct gate_srv {
+    int chid;
+    int gchid;
+    uint64_t gcap;
+    unsigned want; /* GATE_REQ_WAIT holders to wait for before the destroy */
+    unsigned nwait;
+    int rcvids[GATE_RECORD_LIVE_MAX];
+    int destroyed;
+};
+
+static void *gate_server(void *arg)
+{
+    struct gate_srv *gs = arg;
+
+    for (;;) {
+        struct gate_req req;
+        struct _io_native_hdr out;
+        int rcvid = msg_receive(gs->chid, &req, sizeof req, NULL);
+
+        if (rcvid == -1)
+            return NULL;
+        switch (req.kind) {
+        case GATE_REQ_GIVE:
+            gate_native_hdr(&out, gs->gcap);
+            (void) msg_reply(rcvid, 0, &out, sizeof out);
+            break;
+        case GATE_REQ_DESTROY:
+            gs->destroyed = channel_destroy(gs->gchid) == 0;
+            (void) msg_reply(rcvid, 0, NULL, 0);
+            break;
+        case GATE_REQ_WAIT:
+            /* Hold every waiter until all are in, then destroy and free them,
+             * so the destroy runs with every holder alive.
+             */
+            if (gs->nwait == GATE_RECORD_LIVE_MAX) {
+                (void) msg_error(rcvid, ENOSPC);
+                break;
+            }
+            gs->rcvids[gs->nwait++] = rcvid;
+            if (gs->nwait == gs->want) {
+                gs->destroyed = channel_destroy(gs->gchid) == 0;
+                for (unsigned i = 0; i < gs->nwait; i++)
+                    (void) msg_reply(gs->rcvids[i], 0, NULL, 0);
+            }
+            break;
+        case GATE_REQ_STOP:
+            (void) msg_reply(rcvid, 0, NULL, 0);
+            return NULL;
+        default:
+            (void) msg_reply(rcvid, 0, NULL, 0);
+            break;
+        }
+    }
+}
+
+static int gate_call(int coid, uint32_t kind, uint64_t cap, void *rbuf,
+                     size_t rlen)
+{
+    struct gate_req req;
+
+    memset(&req, 0, sizeof req);
+    if (kind == GATE_REQ_CHECK)
+        gate_native_hdr(&req.hdr, cap);
+    req.kind = kind;
+    return msg_send(coid, &req, sizeof req, rbuf, rlen);
+}
+
+/* Stop the server thread th and join it. With no connection to ask it (or its
+ * channel already gone), destroying its channel fails its receive instead, so
+ * the join cannot hang.
+ */
+static void gate_server_stop(struct gate_srv *gs, pthread_t th)
+{
+    int coid = gs->chid == -1 ? -1 : connect_attach(0, getpid(), gs->chid, RTMUX_SIDE_CHANNEL, 0);
+
+    if (coid != -1) {
+        (void) gate_call(coid, GATE_REQ_STOP, 0, NULL, 0);
+        (void) __connect_detach((uint64_t) coid);
+    } else if (gs->chid != -1) {
+        (void) channel_destroy(gs->chid);
+        gs->chid = -1;
+    }
+    pthread_join(th, NULL);
+}
+
+/* Spawn a child of the server gs: --capgate-holder, or with mode
+ * --capgate-record in that mode. posix_spawn's result, the child in *pid.
+ */
+static int gate_spawn(const struct gate_srv *gs, const char *mode, pid_t *pid)
+{
+    char pid_str[24], chid_str[24], gchid_str[24];
+    char *argv[] = {"syscall_testing",
+                    mode ? "--capgate-record" : "--capgate-holder",
+                    pid_str,
+                    chid_str,
+                    gchid_str,
+                    (char *) mode,
+                    NULL};
+
+    snprintf(pid_str, sizeof pid_str, "%d", (int) getpid());
+    snprintf(chid_str, sizeof chid_str, "%d", gs->chid);
+    snprintf(gchid_str, sizeof gchid_str, "%d", gs->gchid);
+    return posix_spawn(pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+}
+
+/* What a child of the server holds once it has taken the gating cap. */
+struct gate_child {
+    pid_t ppid;
+    int gchid;
+    int coid; /* to the server's channel */
+    uint64_t cap;
+};
+
+/* A child's first steps, from its <pid> <chid> <gated chid> arguments: connect
+ * to the server, take the gating cap in a native reply, and prove it live (a
+ * connect to the gated chid succeeds, and the cap transfers back). 0, or the
+ * exit status (10 to 14) of the step that failed.
+ */
+static int gate_child_take(const char *pid_arg,
+                           const char *chid_arg,
+                           const char *gchid_arg,
+                           struct gate_child *gc)
+{
+    struct _io_native_hdr hdr;
+    int gcoid, rc;
+
+    gc->ppid = (pid_t) strtol(pid_arg, NULL, 0);
+    gc->gchid = (int) strtol(gchid_arg, NULL, 0);
+    gc->coid = connect_attach(0, gc->ppid, (int) strtol(chid_arg, NULL, 0), RTMUX_SIDE_CHANNEL, 0);
+    if (gc->coid == -1)
+        return 10;
+    memset(&hdr, 0, sizeof hdr);
+    if (thread_ctl(RTMUX_TCTL_NATIVE_REPLY, (void *) 1) != 0)
+        return 11;
+    rc = gate_call(gc->coid, GATE_REQ_GIVE, 0, &hdr, sizeof hdr);
+    (void) thread_ctl(RTMUX_TCTL_NATIVE_REPLY, (void *) 0);
+    if (rc != 0 || hdr.nxfers != 1 || hdr.xfers[0].id == 0)
+        return 12;
+    gc->cap = hdr.xfers[0].id;
+
+    gcoid = connect_attach(0, gc->ppid, gc->gchid, RTMUX_SIDE_CHANNEL, 0);
+    if (gcoid == -1)
+        return 13; /* the delegated cap must admit the connect */
+    (void) __connect_detach((uint64_t) gcoid);
+    if (gate_call(gc->coid, GATE_REQ_CHECK, gc->cap, NULL, 0) != 0)
+        return 14; /* the live cap must transfer */
+    return 0;
+}
+
+/* syscall_testing --capgate-holder <pid> <chid> <gated chid>: exit 0 iff the
+ * delegated cap works before the destroy and is revoked after it.
+ */
+int capgate_child_holder(const char *pid_arg, const char *chid_arg, const char *gchid_arg)
+{
+    struct gate_child gc;
+    int rc = gate_child_take(pid_arg, chid_arg, gchid_arg, &gc);
+
+    if (rc)
+        return rc;
+    if (gate_call(gc.coid, GATE_REQ_DESTROY, 0, NULL, 0) != 0)
+        return 15;
+    errno = 0;
+    if (gate_call(gc.coid, GATE_REQ_CHECK, gc.cap, NULL, 0) != -1 || errno != ESTALE)
+        return 16; /* the destroy must have revoked this copy */
+    (void) __connect_detach((uint64_t) gc.coid);
+    return 0;
+}
+
+static void test_capgate_delegated_revoked(void)
+{
+    struct gate_srv gs = {.chid = -1, .gchid = -1};
+    char detail[48];
+    pthread_t th;
+    pid_t pid;
+    int status = 0, rc;
+
+    gs.gchid = channel_create_cap(0, &gs.gcap);
+    gs.chid = channel_create(0);
+    if (gs.gchid == -1 || gs.chid == -1) {
+        test_fail("delegated gate fixture", strerror(errno));
+        goto out;
+    }
+    if (pthread_create(&th, NULL, gate_server, &gs)) {
+        test_fail("delegated gate fixture", "pthread_create");
+        goto out;
+    }
+    rc = gate_spawn(&gs, NULL, &pid);
+    if (rc == EOK && test_waitpid(pid, &status) != pid)
+        status = -1;
+    gate_server_stop(&gs, th);
+
+    /* gs.destroyed is the server thread's: read it only after the join. */
+    snprintf(detail, sizeof detail, "spawn %d, child status %#x", rc, status);
+    check(rc == EOK && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+              gs.destroyed,
+          "a delegated gating cap is revoked when its channel is destroyed",
+          detail);
+out:
+    if (gs.chid != -1)
+        (void) channel_destroy(gs.chid);
+    if (gs.gchid != -1 && !gs.destroyed)
+        (void) channel_destroy(gs.gchid);
+}
+
+/* syscall_testing --capgate-record <pid> <chid> <gated chid> <e|w>: take the
+ * gating cap and prove it live; then exit (e), or wait for the destroy and
+ * prove it revoked (w). Exit 0 on success.
+ */
+int capgate_child_record(const char *pid_arg,
+                         const char *chid_arg,
+                         const char *gchid_arg,
+                         const char *mode)
+{
+    struct gate_child gc;
+    int gcoid, rc = gate_child_take(pid_arg, chid_arg, gchid_arg, &gc);
+
+    if (rc)
+        return rc;
+    if (mode[0] == 'e')
+        return 0;
+
+    if (gate_call(gc.coid, GATE_REQ_WAIT, 0, NULL, 0) != 0)
+        return 15;
+    errno = 0;
+    if (gate_call(gc.coid, GATE_REQ_CHECK, gc.cap, NULL, 0) != -1 || errno != ESTALE)
+        return 16; /* the destroy must have revoked this copy */
+    gcoid = connect_attach(0, gc.ppid, gc.gchid, RTMUX_SIDE_CHANNEL, 0);
+    if (gcoid != -1) {
+        (void) __connect_detach((uint64_t) gcoid);
+        return 17;
+    }
+    (void) __connect_detach((uint64_t) gc.coid);
+    return 0;
+}
+
+/* The holder record over many processes. A server hands the gating cap of a
+ * gated global channel to child processes; every child proves its copy live (a
+ * connect to the gated chid, and the cap transfers back). With ten live holders
+ * and the creator the record overflows, and channel.gate_overflows counts it;
+ * with eight holders that exit first, the record drops them when it fills, so
+ * two more live ones fit and nothing overflows. Either way the destroy must
+ * revoke the copy of every live holder: its transfer fails ESTALE and its
+ * connect to the chid fails.
+ *
+ * Spawn nexit holders that exit, one at a time, then nlive that wait for the
+ * destroy; report whether every child succeeded and how far
+ * channel.gate_overflows moved.
+ */
+static void gate_record_case(const char *name,
+                             unsigned nexit,
+                             unsigned nlive,
+                             long want_overflows)
+{
+    struct gate_srv gs = {.chid = -1, .gchid = -1, .want = nlive};
+    pid_t pids[GATE_RECORD_LIVE_MAX];
+    char detail[96];
+    unsigned bad = 0, spawned = 0;
+    long before, after;
+    pthread_t th;
+    int status;
+
+    before = kstats_value("channel.gate_overflows");
+    gs.gchid = channel_create_cap(0, &gs.gcap);
+    gs.chid = channel_create(0);
+    if (gs.gchid == -1 || gs.chid == -1) {
+        test_fail(name, strerror(errno));
+        goto out;
+    }
+    if (pthread_create(&th, NULL, gate_server, &gs)) {
+        test_fail(name, "pthread_create");
+        goto out;
+    }
+    for (unsigned i = 0; i < nexit; i++) {
+        pid_t pid;
+
+        status = -1;
+        if (gate_spawn(&gs, "e", &pid) != EOK || test_waitpid(pid, &status) != pid ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            bad++;
+    }
+    for (unsigned i = 0; i < nlive; i++) {
+        if (gate_spawn(&gs, "w", &pids[i]) != EOK)
+            break;
+        spawned++;
+    }
+    if (spawned < nlive) {
+        /* The waiters already in would wait for the missing ones forever;
+         * destroying the server's channel fails their sends and its receive.
+         */
+        bad += nlive - spawned;
+        (void) channel_destroy(gs.chid);
+        gs.chid = -1;
+    }
+    /* A waiter that fails before it reaches GATE_REQ_WAIT leaves the others
+     * waiting for it forever: on the first failure, destroy the server's
+     * channel as above, so the rest fail their sends instead of hanging.
+     */
+    {
+        int reaped[GATE_RECORD_LIVE_MAX] = {0};
+        unsigned left = spawned;
+
+        while (left > 0) {
+            for (unsigned i = 0; i < spawned; i++) {
+                pid_t got;
+                int failed;
+
+                if (reaped[i])
+                    continue;
+                status = -1;
+                got = waitpid(pids[i], &status, WNOHANG);
+                if (got == 0 || (got == -1 && errno == EINTR))
+                    continue;
+                reaped[i] = 1;
+                left--;
+                failed = got != pids[i] || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+                bad += (unsigned) failed;
+                if (failed && left > 0 && gs.chid != -1) {
+                    (void) channel_destroy(gs.chid);
+                    gs.chid = -1;
+                }
+            }
+            if (left > 0)
+                sleep_ms(10);
+        }
+    }
+    gate_server_stop(&gs, th);
+
+    after = kstats_value("channel.gate_overflows");
+    snprintf(detail, sizeof detail,
+             "%u failed of %u, gate_overflows %ld -> %ld (want +%ld)", bad,
+             nexit + nlive, before, after, want_overflows);
+    check(bad == 0 && gs.destroyed && before >= 0 &&
+              after - before == want_overflows,
+          name, detail);
+out:
+    if (gs.chid != -1)
+        (void) channel_destroy(gs.chid);
+    if (gs.gchid != -1 && !gs.destroyed)
+        (void) channel_destroy(gs.gchid);
+}
+
+static void test_capgate_holder_record(void)
+{
+    gate_record_case(
+        "ten live holders overflow the gate record and are all "
+        "revoked",
+        0, 10, 1);
+    gate_record_case("holders that exit are dropped from a full gate record", 8,
+                     2, 0);
+}
+
 void test_capgate(void)
 {
     test_capgate_flag_requires_global();
     test_capgate_public_still_open();
     test_capgate_holder_and_stranger();
+    test_capgate_delegated_revoked();
+    test_capgate_holder_record();
     test_capgate_cross_process_thread_denied();
     test_proc_cap_spawn();
     test_native_reply_opt_in();

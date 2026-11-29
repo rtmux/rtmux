@@ -9,7 +9,7 @@ from collections import defaultdict
 from statistics import median
 
 LINE_RE = re.compile(
-    r"^(rt-latency|timer-jitter): .*?"
+    r"^(rt-latency|timer-jitter|rt-abuse): .*?"
     r"(?:period_ns=(\d+)|interval_ns=(\d+)).*?"
     r"max_ns=(\d+) p99_ns=(\d+)"
 )
@@ -72,6 +72,9 @@ def main():
                     help="fail if instrumentation max exceeds baseline max by more than this")
     ap.add_argument("--max-p99-delta-ns", type=int,
                     help="fail if instrumentation p99 exceeds baseline p99 by more than this")
+    ap.add_argument("--abs", action="store_true",
+                    help="hold the delta bounds in both directions: an instrumented run "
+                         "that is faster by more than the bound fails too")
     args = ap.parse_args()
 
     base = read_logs(args.base)
@@ -98,6 +101,11 @@ def main():
         p99_ratio = ratio_value(instr_p99, base_p99)
         max_delta = instr_max - base_max
         p99_delta = instr_p99 - base_p99
+        max_gap = abs(max_delta) if args.abs else max_delta
+        p99_gap = abs(p99_delta) if args.abs else p99_delta
+        # under --abs the bound holds the absolute gap, so name that
+        max_label = "|max_delta_ns|" if args.abs else "max_delta_ns"
+        p99_label = "|p99_delta_ns|" if args.abs else "p99_delta_ns"
         print(
             f"{key[0]},{key[1]},{len(b)},{len(i)},"
             f"{fmt_num(base_max)},{fmt_num(instr_max)},"
@@ -115,10 +123,10 @@ def main():
             )
             failed = True
         if (args.max_max_delta_ns is not None and
-                max_delta > args.max_max_delta_ns):
+                max_gap > args.max_max_delta_ns):
             print(
-                f"rt-check-compare: {key[0]} {key[1]} max_delta_ns "
-                f"{fmt_num(max_delta)} exceeds {args.max_max_delta_ns}",
+                f"rt-check-compare: {key[0]} {key[1]} {max_label} "
+                f"{fmt_num(max_gap)} exceeds {args.max_max_delta_ns}",
                 file=sys.stderr,
             )
             failed = True
@@ -130,10 +138,10 @@ def main():
             )
             failed = True
         if (args.max_p99_delta_ns is not None and
-                p99_delta > args.max_p99_delta_ns):
+                p99_gap > args.max_p99_delta_ns):
             print(
-                f"rt-check-compare: {key[0]} {key[1]} p99_delta_ns "
-                f"{fmt_num(p99_delta)} exceeds {args.max_p99_delta_ns}",
+                f"rt-check-compare: {key[0]} {key[1]} {p99_label} "
+                f"{fmt_num(p99_gap)} exceeds {args.max_p99_delta_ns}",
                 file=sys.stderr,
             )
             failed = True

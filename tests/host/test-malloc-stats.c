@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include <sys/mman.h>
 
 #include <sys/mallocstats.h>
 
@@ -33,6 +35,7 @@ void *__crt_realloc(void *, size_t, int *);
 void __crt_free(void *);
 void *__crt_aligned_alloc_offset(size_t, size_t, size_t);
 void __crt_mallocstats(struct __rtmux_mallocstats *);
+unsigned long long __crt_mallocstats_morecore(void);
 
 static int failures;
 static long checks;
@@ -216,6 +219,98 @@ static void test_realloc_and_align(void)
           "freeing an aligned block returns all its bytes");
 }
 
+/* Backing requests: one per mapped block, and small blocks are cut from 256 KiB
+ * chunks, so 1 MiB of them held at once takes about four. The tail of the
+ * current chunk and blocks freed by earlier tests can save one, and a tail
+ * left over can cost one.
+ */
+static void test_morecore(void)
+{
+    enum { NBLK = 1024 };
+    static void *v[NBLK];
+    unsigned long long m0, m1;
+    void *big;
+
+    m0 = __crt_mallocstats_morecore();
+    big = __crt_malloc(200000);
+    m1 = __crt_mallocstats_morecore();
+    CHECK(big && m1 == m0 + 1, "a mapped block is one backing request");
+    __crt_free(big);
+    CHECK(__crt_mallocstats_morecore() == m1, "a free asks for no backing");
+
+    m0 = __crt_mallocstats_morecore();
+    for (int i = 0; i < NBLK; i++)
+        v[i] = __crt_malloc(1000);
+    m1 = __crt_mallocstats_morecore();
+    CHECK(m1 - m0 >= 3 && m1 - m0 <= 5,
+          "1024 blocks of 1 KiB take 3 to 5 chunks, not %llu", m1 - m0);
+    for (int i = 0; i < NBLK; i++)
+        __crt_free(v[i]);
+}
+
+/* The backing store, slowed on request so that threads refilling at once all
+ * have a chunk mapped before any of them gets the lock back.
+ */
+static volatile int slow_morecore;
+
+void *__crt_morecore(size_t n)
+{
+    void *p =
+        mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+
+    if (slow_morecore)
+        usleep(2000);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+#define RACERS 4
+#define RACE_BLOCKS 256
+
+static void *race_alloc(void *arg)
+{
+    void **v = arg;
+
+    for (int i = 0; i < RACE_BLOCKS; i++)
+        if (!(v[i] = __crt_malloc(2000)))
+            return arg;
+    return NULL;
+}
+
+/* RACERS threads hold 2 MiB of 2 KiB blocks between them, a class no earlier
+ * test has blocks of: eight chunks. A thread that maps a chunk while another
+ * refilled keeps it for a later refill, so the races cost at most a chunk per
+ * other thread, plus a short tail.
+ */
+static void test_refill_race(void)
+{
+    static void *v[RACERS][RACE_BLOCKS];
+    pthread_t t[RACERS];
+    unsigned long long m0, m1;
+    int created = 0, done = 0;
+
+    slow_morecore = 1;
+    m0 = __crt_mallocstats_morecore();
+    while (created < RACERS &&
+           !pthread_create(&t[created], NULL, race_alloc, v[created]))
+        created++;
+    for (int i = 0; i < created; i++) {
+        void *rc;
+
+        pthread_join(t[i], &rc);
+        done += !rc;
+    }
+    m1 = __crt_mallocstats_morecore();
+    slow_morecore = 0;
+    CHECK(done == RACERS, "%d of %d racing threads allocated all their blocks",
+          done, RACERS);
+    CHECK(m1 - m0 <= 8 + 1 + (RACERS - 1),
+          "racing refills take %llu chunks for 2 MiB, not at most %d", m1 - m0,
+          8 + 1 + (RACERS - 1));
+    for (int i = 0; i < RACERS; i++)
+        for (int k = 0; k < RACE_BLOCKS; k++)
+            __crt_free(v[i][k]);
+}
+
 #define THREADS 4
 #define ROUNDS 50000
 
@@ -303,6 +398,8 @@ int main(int argc, char **argv)
     test_peak();
     test_invalid_pointer();
     test_realloc_and_align();
+    test_morecore();
+    test_refill_race();
     test_threads();
     printf("malloc-stats: %s (%ld checks, %d failures)\n",
            failures ? "FAIL" : "PASS", checks, failures);

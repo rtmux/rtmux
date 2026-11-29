@@ -1,0 +1,119 @@
+/*
+ * RTMux is freely redistributable under the Apache License. See the file
+ * "LICENSE" for information on usage and redistribution of this file.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * The per-process interrupt list: every interrupt entry an owner process has
+ * attached, linked on its process_t.interrupts under its vec_slock, so a detach
+ * and a thread teardown find the process's entries without walking
+ * interrupt_vector, and claim each one off the list exactly once before
+ * interrupt_release (core.c) frees it.
+ *
+ * Built into the kernel and, with INTERRUPT_OWNER_HOST_TEST, into the host test
+ * tests/host/test-interrupt-owner.c, which supplies the kernel interfaces used
+ * here.
+ */
+
+#ifndef INTERRUPT_OWNER_HOST_TEST
+#include <core/globals.h>
+#endif
+
+/* Link itp on its owner's process_t.interrupts list, under the owner's
+ * vec_slock, so thread teardown finds the process's entries without walking
+ * interrupt_vector.
+ */
+void rdecl interrupt_proc_link(process_t *prp, interrupt_t *itp)
+{
+    interrupt_soul_t *isp = INTR_SOUL(itp);
+
+    kspinlock_lock(&prp->vec_slock);
+    isp->proc_next = prp->interrupts;
+    if (prp->interrupts)
+        INTR_SOUL(prp->interrupts)->proc_pprev = &isp->proc_next;
+    isp->proc_pprev = &prp->interrupts;
+    prp->interrupts = itp;
+    kspinlock_unlock(&prp->vec_slock);
+}
+
+/* Take itp, found on its owner's list, off it. Caller holds the owner's
+ * vec_slock.
+ */
+static void interrupt_proc_unlink_locked(interrupt_t *itp)
+{
+    interrupt_soul_t *isp = INTR_SOUL(itp);
+
+    *isp->proc_pprev = isp->proc_next;
+    if (isp->proc_next)
+        INTR_SOUL(isp->proc_next)->proc_pprev = isp->proc_pprev;
+    isp->proc_next = NULL;
+    isp->proc_pprev = NULL;
+}
+
+/* Detach prp's interrupt entry with id index and release it.
+ *
+ * The entry is found on prp's own list, under its vec_slock, and claimed off it
+ * in the same lock window, so a detach that races the owner's teardown
+ * (interrupt_detach_owned) or another detach of the same id releases it once:
+ * the loser no longer finds it. Only an entry on the list is ever read here,
+ * and one on the list has not been released, so a slot that teardown has
+ * emptied or another attach has reused is never dereferenced. An attach links
+ * its entry last, after its level queue; until then its id is not detachable.
+ * The walk follows prp's own attach count. Parameters:
+ *   prp   : owning process (used to bill the freed object)
+ *   index : interrupt_vector slot to detach
+ * Return value: EOK once released; ESRCH when prp has no such entry (never
+ *               attached, or already claimed by another detach or teardown).
+ */
+int rdecl interrupt_detach_entry(process_t *prp, unsigned index)
+{
+    interrupt_t *itp;
+
+    kspinlock_lock(&prp->vec_slock);
+    for (itp = prp->interrupts; itp; itp = INTR_SOUL(itp)->proc_next) {
+        if ((unsigned) itp->id == index) {
+            interrupt_proc_unlink_locked(itp);
+            break;
+        }
+    }
+    kspinlock_unlock(&prp->vec_slock);
+    if (!itp)
+        return ESRCH;
+    interrupt_release(prp, itp);
+    return EOK;
+}
+
+/* Release the interrupt entries of prp that the teardown of thread thp ends.
+ * With no active thread left that is every entry; otherwise the entries bound
+ * to thp, except a process-wide (RTMUX_INTR_FLAGS_PROCESS) one, which moves to
+ * prp->valid_thp. One pass over prp's own list under its vec_slock claims the
+ * entries to release onto a private list (reusing proc_next), and they are
+ * released with the lock dropped: release masks the level, flushes the
+ * interrupt queues and frees the soul, none of which may run under a PROCVEC
+ * lock. The cost follows the process's own attach count, not the system's.
+ */
+void rdecl interrupt_detach_owned(process_t *prp, thread_t *thp)
+{
+    interrupt_t *itp, *next, *dead = NULL;
+
+    kspinlock_lock(&prp->vec_slock);
+    for (itp = prp->interrupts; itp; itp = next) {
+        next = INTR_SOUL(itp)->proc_next;
+        if (prp->num_active_threads == 0 ||
+            (itp->thread == thp && !(itp->flags & RTMUX_INTR_FLAGS_PROCESS))) {
+            interrupt_proc_unlink_locked(itp);
+            INTR_SOUL(itp)->proc_next = dead;
+            dead = itp;
+        } else if (itp->thread == thp) {
+            itp->thread = prp->valid_thp;
+        }
+    }
+    kspinlock_unlock(&prp->vec_slock);
+
+    for (itp = dead; itp; itp = next) {
+        next = INTR_SOUL(itp)->proc_next;
+        interrupt_release(prp, itp);
+    }
+}

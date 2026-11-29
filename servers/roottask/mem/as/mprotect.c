@@ -21,6 +21,7 @@ int as_mprotect(pid_t pid,
     struct mm_map *mm;
     unsigned old;
     unsigned cache_flags;
+    unsigned deferred;
     struct mm_object_ref * or ;
     path_object_t *obp;
     uintptr_t end_vaddr;
@@ -63,6 +64,45 @@ int as_mprotect(pid_t pid,
                 mm->mmap_flags =
                     (mm->mmap_flags & ~(unsigned) PROT_MASK) | (unsigned) prot;
 
+                /* A private mapping of a file shares the file's pages with
+                 * every other process mapping it: before one may store into
+                 * them, give it a copy of its own (privatize(), through a write
+                 * reference). Only setting the write bit would let this process
+                 * change the text every other one runs.
+                 */
+                if ((prot & PROT_WRITE) && !(old & PROT_WRITE) &&
+                    (mm->mmap_flags & MAP_TYPE) == MAP_PRIVATE &&
+                    obp->hdr.type != OBJECT_MEM_ANON) {
+                    memobj_lock(obp);
+                    r = memory_reference(&mm, mm->start, mm->end,
+                                         MR_WRITE | MR_TRUNC, &ms);
+                    memobj_unlock(obp);
+                    if (r != EOK) {
+                        /* privatize() maps the pages readable to copy them: put
+                         * the old protection back on the PTEs too. mm is the
+                         * file mapping (a failed privatize() leaves it in
+                         * place), or the anonymous copy privatize() put in its
+                         * place before a later step of memory_reference()
+                         * failed: either way it keeps the old protection, set
+                         * through its own object. Out of memory for the copy is
+                         * EAGAIN for mprotect (ENOMEM would say the range is
+                         * not mapped).
+                         */
+                        mm->mmap_flags =
+                            (mm->mmap_flags & ~(unsigned) PROT_MASK) | old;
+                        (void) pte_prot(NULL, as, mm->start, mm->end,
+                                        mm->mmap_flags,
+                                        mm->obj_ref ? mm->obj_ref->obp : obp);
+                        if (r == ENOMEM)
+                            r = EAGAIN;
+                        goto fail2;
+                    }
+                    if (mm->end >= end_vaddr)
+                        break;
+                    mm = mm->next;
+                    continue;
+                }
+
                 /* Permission-only change: use pte_prot() which issues
                  * PTE_OP_PROT — preserves the existing physical address in each
                  * PTE and only updates permission bits.
@@ -72,7 +112,8 @@ int as_mprotect(pid_t pid,
                  * to be in the walk data (stale/wrong), corrupting user page
                  * mappings.
                  */
-                r = pte_prot(as, mm->start, mm->end, mm->mmap_flags, obp);
+                r = pte_prot(&deferred, as, mm->start, mm->end, mm->mmap_flags,
+                             obp);
                 if (r != EOK)
                     goto fail2;
                 /* RUSH3: Can these be moved into memory_reference()? */
@@ -97,10 +138,13 @@ int as_mprotect(pid_t pid,
                  * stale instructions (the residual FU740 fault: sepc lands on a
                  * non-store instruction yet takes a store page-fault).
                  * Broadcast fence.i to every hart now. See
-                 * kernel_icache_sync_all / cpu_icache_sync_all.
+                 * kernel_icache_sync_all / cpu_icache_sync_all. Unless the
+                 * process is still being loaded: then the kernel owes the
+                 * broadcast to its start, once for the whole load.
                  */
-                if (cache_flags & MS_INVALIDATE_ICACHE) {
-                    (void) kernel_icache_sync_all();
+                if ((cache_flags & MS_INVALIDATE_ICACHE) &&
+                    !(deferred && (prot & PROT_EXEC))) {
+                    (void) kernel_icache_sync_all(as);
                 }
             }
         }

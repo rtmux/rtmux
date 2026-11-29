@@ -85,6 +85,8 @@ typedef union kcall_args kcall_args_t;
 
 #define RTMUX_PROCESS_ENDPOINT_CAP_SLOTS 128
 
+#include "channel-gate.h"
+
 #define THREAD_DESTROY_CLAIM_ACTIVE 1U
 #define THREAD_DESTROY_CLAIM_RESERVED_BASE 2U
 
@@ -348,6 +350,12 @@ typedef struct process_entry {
      * (acquire, vec op, release) — never nested under cop->lock or chp->lock.
      */
     kspinlock_t vec_slock;
+
+    /* Interrupt entries this process attached, linked through
+     * interrupt_soul_t.proc_next under vec_slock, so thread teardown releases
+     * them without walking the global interrupt_vector.
+     */
+    interrupt_t *interrupts;
 } process_t;
 
 #endif /* KERNEL_INTERNAL — close credential_t / process_t gate */
@@ -415,6 +423,18 @@ typedef struct channel_gbl_entry {
      * admitted only if the caller holds a live cap naming this channel object.
      */
     rtmux_cap_t required_cap;
+
+    /* Gate holders, under channel_gate_slock: the pids of the processes that
+     * were given a cap over this channel (the creator, then every receiver of a
+     * transferred one), so destroy revokes in those tables and not in every
+     * process. gate_overflow is set once more distinct live holders than fit
+     * have been seen; destroy then falls back to revoking in every table.
+     * gate_open is cleared when destroy takes its snapshot of the record.
+     */
+    pid_t gate_holders[GLOBAL_CHANNEL_GATE_HOLDERS];
+    uint8_t gate_nholders;
+    bool gate_overflow;
+    bool gate_open;
 } global_channel_t;
 
 typedef struct connect_entry {
@@ -1162,6 +1182,20 @@ struct interrupt_entry {
      */
     uint8_t owner_hart;
 };
+
+/* The object an interrupt_t soul really is: the entry, then its link on the
+ * owner's process_t.interrupts list. The link lives outside struct
+ * interrupt_entry so the query copy-out (sizeof(struct interrupt_entry)) keeps
+ * its layout. An interrupt_t * converts to its soul with INTR_SOUL().
+ * proc_pprev is NULL once the entry has been claimed off the list for release.
+ */
+typedef struct interrupt_soul {
+    interrupt_t entry;
+    interrupt_t *proc_next;
+    interrupt_t **proc_pprev;
+} interrupt_soul_t;
+
+#define INTR_SOUL(itp) ((interrupt_soul_t *) (void *) (itp))
 
 #endif /* KERNEL_INTERNAL — close sync_event_t / ksync_t / ktimer_t / \
           interrupt_entry gate */

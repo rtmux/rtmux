@@ -1,0 +1,249 @@
+
+OpenSBI v1.7
+   ____                    _____ ____ _____
+  / __ \                  / ____|  _ \_   _|
+ | |  | |_ __   ___ _ __ | (___ | |_) || |
+ | |  | | '_ \ / _ \ '_ \ \___ \|  _ < | |
+ | |__| | |_) |  __/ | | |____) | |_) || |_
+  \____/| .__/ \___|_| |_|_____/|____/_____|
+        | |
+        |_|
+
+Platform Name               : riscv-virtio,qemu
+Platform Features           : medeleg
+Platform HART Count         : 1
+Platform IPI Device         : aclint-mswi
+Platform Timer Device       : aclint-mtimer @ 10000000Hz
+Platform Console Device     : uart8250
+Platform HSM Device         : ---
+Platform PMU Device         : ---
+Platform Reboot Device      : syscon-reboot
+Platform Shutdown Device    : syscon-poweroff
+Platform Suspend Device     : ---
+Platform CPPC Device        : ---
+Firmware Base               : 0x80000000
+Firmware Size               : 317 KB
+Firmware RW Offset          : 0x40000
+Firmware RW Size            : 61 KB
+Firmware Heap Offset        : 0x46000
+Firmware Heap Size          : 37 KB (total), 2 KB (reserved), 11 KB (used), 23 KB (free)
+Firmware Scratch Size       : 4096 B (total), 1400 B (used), 2696 B (free)
+Runtime SBI Version         : 3.0
+Standard SBI Extensions     : ipi,pmu,srst,sse,hsm,rfnc,fwft,time,base,legacy,dbcn,dbtr
+Experimental SBI Extensions : none
+
+Domain0 Name                : root
+Domain0 Boot HART           : 0
+Domain0 HARTs               : 0*
+Domain0 Region00            : 0x0000000000100000-0x0000000000100fff M: (I,R,W) S/U: (R,W)
+Domain0 Region01            : 0x0000000010000000-0x0000000010000fff M: (I,R,W) S/U: (R,W)
+Domain0 Region02            : 0x0000000002000000-0x000000000200ffff M: (I,R,W) S/U: ()
+Domain0 Region03            : 0x0000000080040000-0x000000008004ffff M: (R,W) S/U: ()
+Domain0 Region04            : 0x0000000080000000-0x000000008003ffff M: (R,X) S/U: ()
+Domain0 Region05            : 0x000000000c400000-0x000000000c5fffff M: (I,R,W) S/U: (R,W)
+Domain0 Region06            : 0x000000000c000000-0x000000000c3fffff M: (I,R,W) S/U: (R,W)
+Domain0 Region07            : 0x0000000000000000-0xffffffffffffffff M: () S/U: (R,W,X)
+Domain0 Next Address        : 0x0000000080200000
+Domain0 Next Arg1           : 0x000000008fe00000
+Domain0 Next Mode           : S-mode
+Domain0 SysReset            : yes
+Domain0 SysSuspend          : yes
+
+Boot HART ID                : 0
+Boot HART Domain            : root
+Boot HART Priv Version      : v1.12
+Boot HART Base ISA          : rv64imafdch
+Boot HART ISA Extensions    : sstc,zicntr,zihpm,zicboz,zicbom,sdtrig,svadu
+Boot HART PMP Count         : 16
+Boot HART PMP Granularity   : 2 bits
+Boot HART PMP Address Bits  : 54
+Boot HART MHPM Info         : 16 (0x0007fff8)
+Boot HART Debug Triggers    : 2 triggers
+Boot HART MIDELEG           : 0x0000000000001666
+Boot HART MEDELEG           : 0x0000000000f0b509
+===============================================================================
+
+fdt: reserved mmode_resv1@80000000 [80000000..80040000) no-map
+fdt: reserved mmode_resv0@80040000 [80040000..80050000) no-map
+Boot command line: -Dsbi -T rtmux.run=fault-recovery mainfs=/dev/nvme0n1p8
+Board: riscv-virtio,qemu
+Compatible: riscv-virtio
++--------------------+
+| RTMux version 0.11 |
++--------------------+
+init_clocks
+init_raminfo
+asinfo: PCI IO  3000000 - 300ffff
+asinfo: PCI MEM 40000000 - 7fffffff
+asinfo: PCI MEM 400000000 - 7ffffffff
+init_mmu
+  ram_top = 90000000
+  identity_map RAM 80000000..90000000
+  identity_map UART 10000000
+  identity_map CLINT 2000000
+  identity_map PLIC c000000
+  high_va_map kernel image [80000000..8028f000)
+  high_va_map heap-tail [8028f000..80400000) PTE_U=0 (4K)
+  high_va_map heap [80400000..90000000) PTE_U=0
+  high_va_map UART
+  high_va_map CLINT
+  high_va_map PLIC
+  unmapped no-map [80000000..80040000)
+  unmapped no-map [80040000..80050000)
+  prealloc_kernel_l2: filled 254 empty kernel L2 slots
+  page tables ready, root at 80a9e000
+  enable_mmu...
+enable_mmu: Sv39 paging active
+  MMU enabled
+init_intrinfo: timer(base=5,n=1) plic(base=32,n=128)
+init_qtime: boot_time=1795824694 (Unix epoch)
+init_qtime: cycles_per_sec=10000000 timer_rate=100 intr=5
+init_cpuinfo: 1 CPUs, rv64imafdch_zicbom_zicboz_zicntr_zicsr_zifencei_zihintntl_zihin, 10 MHz timebase
+hwinfo: rtc google,goldfish-rtc @ 101000 irq 11
+hwinfo: serial ns16550a @ 10000000 irq 10
+hwinfo: 8 virtio-mmio slots
+hwinfo: pci pci-host-ecam-generic ecam 30000000/10000000 irq 32 windows 3
+init_system_private
+boot: stack [8028f000..80293000) used 896 of 16384 bytes, workspace [80293000..80295600) disjoint
+Startup complete, entering kernel...
+initramfs: bin/dev-nvme: executable (recorded)
+initramfs: bin/dev-serial-8250: executable (recorded)
+initramfs: bin/dev-serial-sifive: executable (recorded)
+initramfs: bin/gpio-latency: executable (recorded)
+initramfs: bin/ipc-contention: executable (recorded)
+initramfs: bin/ipc-priority-donation: executable (recorded)
+initramfs: bin/ipc-roundtrip: executable (recorded)
+initramfs: bin/irq-latency: executable (recorded)
+initramfs: bin/irq-notify: executable (recorded)
+initramfs: bin/ist-drain-load: executable (recorded)
+initramfs: bin/lkl-backpressure-test: executable (recorded)
+initramfs: bin/lkl-contain-test: executable (recorded)
+initramfs: bin/lkl-fsd-read-test: executable (recorded)
+initramfs: bin/lkl-gate: executable (recorded)
+initramfs: bin/lkl-iommu-probe: executable (recorded)
+initramfs: bin/lkl-measure: executable (recorded)
+initramfs: bin/lkl-multi-test: executable (recorded)
+initramfs: bin/lkl-native-test: executable (recorded)
+initramfs: bin/lkl-netd-poll-test: executable (recorded)
+initramfs: bin/lkl-runmask: executable (recorded)
+initramfs: bin/lkl-stale-handle-test: executable (recorded)
+initramfs: bin/lkl-supervisor: executable (recorded)
+initramfs: bin/lock-rank-stress: executable (recorded)
+initramfs: bin/logger-restart: executable (recorded)
+initramfs: bin/login: executable (recorded)
+initramfs: bin/mem-pressure: executable (recorded)
+initramfs: bin/monotonic-time: executable (recorded)
+initramfs: bin/mutex-uncontended: executable (recorded)
+initramfs: bin/mutex-wake: executable (recorded)
+initramfs: bin/namespace-roundtrip: executable (recorded)
+initramfs: bin/pi-inversion-xfail: executable (recorded)
+initramfs: bin/pipe: executable (recorded)
+initramfs: bin/preempt-latency: executable (recorded)
+initramfs: bin/rcu-lookup-measure: executable (recorded)
+initramfs: bin/revoke-stress: executable (recorded)
+initramfs: bin/romfs: executable (recorded)
+initramfs: bin/rr-fairness: executable (recorded)
+initramfs: bin/rt-latency: executable (recorded)
+initramfs: bin/setgid-probe: executable (recorded)
+initramfs: bin/setuid-probe: executable (recorded)
+initramfs: bin/setuid-probe-plain: executable (recorded)
+initramfs: bin/slow-server: executable (recorded)
+initramfs: bin/sporadic-budget: executable (recorded)
+initramfs: bin/sync-ignore: executable (recorded)
+initramfs: bin/syscall_testing: executable (recorded)
+initramfs: bin/tickless-idle: executable (recorded)
+initramfs: bin/timer-jitter: executable (recorded)
+initramfs: bin/toolbox: executable (recorded)
+initramfs: bin/tracelogger: executable (recorded)
+initramfs: bin/waitfor: executable (recorded)
+initramfs: boot/roottask: executable (recorded)
+initramfs: lib/ld-rtmux.so: shared library (recorded)
+initramfs: lib/libc.so: shared library (recorded)
+initramfs: lib/preload-probe.so: shared library (recorded)
+initramfs: sbin/coresrv: executable (recorded)
+initramfs: sbin/getty: executable (recorded)
+initramfs: sbin/logger: executable (recorded)
+initramfs: sbin/namesrv: executable (recorded)
+initramfs: sbin/pci-server: executable (recorded)
+initramfs: sbin/shutdown: executable (recorded)
+initramfs: sbin/virtio-mmio: executable (recorded)
+initramfs: 61 module(s) found
+plic_init: 127 sources configured
+
+RTMux User-Mode Roottask starting
+
+RT   roottask: message_init...
+RT   roottask: hwres_init...
+RT   roottask: conf init...
+RT   roottask: path_init...
+RT   roottask: bootimage_init...
+RT   roottask: namedsem_init...
+RT   roottask: message_start...
+smp: 1 harts online
+RT   bootimage_start: opening /dev/console
+RT   bootimage: spawned /sbin/init (pid 2)
+
+[ Welcome to RTMux ]
+
+RTMux fault-recovery: BEGIN
+=== RTMux Fault Recovery Test ===
+
+[fault-recovery]
+  PASS  fault-recovery illegal_syscall
+fault-event event_id=illegal-syscall severity=deny subject=self cause=unsupported-private-call action=return-EPERM authority_delta=none
+  PASS  fault-recovery invalid_capability
+fault-event event_id=invalid-capability severity=deny subject=self cause=malformed-cap action=return-EBADF authority_delta=none
+user fault: pid=5 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001a588
+  PASS  fault-recovery user_page_fault
+fault-event event_id=user-page-fault severity=thread-fatal subject=self cause=--fault-sigsegv action=reported-signal authority_delta=none
+user fault: pid=4101 tid=0 signo=11 code=1 fltno=11 addr=0000000020000000 ip=000000000001ce5c
+  PASS  fault-recovery readonly_write_fault
+fault-event event_id=user-page-fault severity=thread-fatal subject=self cause=--fault-mprotect-ro action=reported-signal authority_delta=none
+stack-guard kind=main pid=8197 lo=0000000037f7e000 hi=0000000037f7f000
+user fault: pid=8197 tid=0 signo=11 code=1 fltno=11 addr=0000000037f7ef50 ip=0000000000097eb8
+  PASS  fault-recovery main_stack_overflow
+fault-event event_id=user-page-fault severity=thread-fatal subject=self cause=--fault-main-stack-overflow action=reported-signal authority_delta=none
+stack-guard kind=worker pid=12293 lo=0000000037efd000 hi=0000000037efe000
+user fault: pid=12293 tid=2 signo=11 code=1 fltno=11 addr=0000000037efdf00 ip=0000000000097eb8
+  PASS  fault-recovery worker_stack_overflow
+fault-event event_id=user-page-fault severity=thread-fatal subject=self cause=--fault-worker-stack-overflow action=reported-signal authority_delta=none
+user fault: pid=16389 tid=0 signo=30 code=2 fltno=0 addr=0000000000000000 ip=0000000000000000
+  PASS  fault-recovery cpu_limit
+fault-event event_id=cpu-limit severity=thread-fatal subject=self cause=--rlimit-cpu-child action=reported-signal authority_delta=none
+ecall: invalid syscall 65 from sepc=1e8c4
+ecall: invalid syscall 66 from sepc=1e8c4
+ecall: invalid syscall 7fffffff from sepc=1e8c4
+ecall: invalid syscall ffffffffffffffff from sepc=1e8c4
+ecall: invalid syscall 100000000 from sepc=1e8c4
+ecall: invalid syscall 65 from sepc=1e8c4
+ecall: invalid syscall 66 from sepc=1e8c4
+ecall: invalid syscall 7fffffff from sepc=1e8c4
+ecall: invalid syscall ffffffffffffffff from sepc=1e8c4
+ecall: invalid syscall 100000000 from sepc=1e8c4
+ecall: invalid syscall 65 from sepc=1e8c4
+ecall: invalid syscall 66 from sepc=1e8c4
+ecall: invalid syscall 7fffffff from sepc=1e8c4
+ecall: invalid syscall ffffffffffffffff from sepc=1e8c4
+ecall: invalid syscall 100000000 from sepc=1e8c4
+ecall: invalid syscall 65 from sepc=1e8c4 (further reports rate-limited)
+ecall: invalid syscall 65 from sepc=1e8c4 (999 suppressed, 1016 total)
+  PASS  fault-recovery bad_syscall_enosys
+fault-event event_id=illegal-syscall severity=deny subject=self cause=out-of-range-call action=return-ENOSYS authority_delta=none
+user fault: pid=20485 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001a588
+user fault: pid=24581 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001a588
+user fault: pid=28677 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001a588
+user fault: pid=32773 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001a588
+user fault: pid=36869 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001a588
+user fault: pid=40965 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001a588
+user fault: pid=45061 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001a588
+user fault: pid=49157 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001a588
+user fault: pid=53253 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001a588
+user fault: pid=57349 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001a588
+user fault: pid=61445 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001a588 (further reports rate-limited)
+  PASS  fault-recovery crash_loop
+
+=== Results: 9 tests, 9 passed, 0 failed, 0 gap, 0 skipped ===
+RTMux fault-recovery: PASS
+Shutting down...
+RT   sync: start
+RT   sync: done t=0

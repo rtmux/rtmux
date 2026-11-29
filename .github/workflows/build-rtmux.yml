@@ -73,8 +73,8 @@ jobs:
                check-preempt-inventory check-assumptions \
                check-evidence-claims check-memory-safety-inventory \
                check-map-phys-inventory check-rcu-sched check-cap-v1 \
-               check-trace-export check-fu740-smoke-scripts check-mkusr \
-               driver-gate
+               check-trace-export check-event-contract check-soak-checker \
+               check-fu740-smoke-scripts check-mkusr driver-gate
 
       # Alone, not in the parallel list above: it touches shared headers, and a
       # target compiling at the same moment would see them rebuild.
@@ -189,6 +189,10 @@ jobs:
           - name: rt-extra
             run: make check-rt-extra
             experimental: true
+          # The teardown-span ratio is a timing comparison inside one boot.
+          - name: rt-instr
+            run: make check-rt-instr QEMU_RT_INSTR_TIMEOUT=1500
+            experimental: true
           - name: irq-modes
             run: make check-irq-modes
             experimental: true
@@ -206,6 +210,15 @@ jobs:
             experimental: true
           - name: spawn-storm
             run: make check-spawn-storm
+            experimental: true
+          # The heartbeat-gap bound is a timing figure on a shared runner.
+          - name: crash-storm
+            run: make check-crash-storm
+            experimental: true
+          # The ordered events, the miss count and the counters are functional;
+          # the lateness behind them is timing on a shared runner.
+          - name: rt-abuse
+            run: make check-rt-abuse
             experimental: true
           - name: spawn-storm-200
             run: CPUS=4 ./scripts/qemu-regress.sh --mode spawn-storm --procs 200 --timeout 900

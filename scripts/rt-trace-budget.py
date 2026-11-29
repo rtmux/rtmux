@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit rt-budget blocks from rt-trace-sched.py measure_summary rows."""
+"""Emit rt-budget blocks from rt-trace-sched.py measure_summary rows and teardown-span logs."""
 
 import argparse
 import csv
@@ -24,6 +24,25 @@ BUDGET_NS = {
     "net": 2000000,
     "net-rt": 2000000,
 }
+
+# teardown-span (tests/userland/rt-latency/teardown-span.c) prints one line per
+# round of timed gated-channel revokes at a given process count.
+TEARDOWN_ROUND_PREFIX = "teardown-span: procs="
+TEARDOWN_RE = re.compile(
+    r"^teardown-span: procs=(\d+) round=\d+ samples=(\d+) "
+    r"min_ns=(\d+) p50_ns=(\d+) p99_ns=(\d+) max_ns=(\d+)\s*$"
+)
+
+# Its verdict line: the boot set's and the full table's lowest round medians,
+# their ratio and the limit the probe applied.  The limit is the host's as well
+# (RATIO_LIMIT_X1000 in teardown-span.c, docs/rt-budgets.md): a probe that
+# loosened its own limit, or misreported its ratio, must not yield evidence.
+TEARDOWN_VERDICT_PREFIX = "teardown-span: base_procs="
+TEARDOWN_VERDICT_RE = re.compile(
+    r"^teardown-span: base_procs=(\d+) base_p50_ns=(\d+) full_procs=(\d+) "
+    r"full_p50_ns=(\d+) ratio_x1000=(\d+) limit_x1000=(\d+)\s*$"
+)
+TEARDOWN_RATIO_LIMIT_X1000 = 1200
 
 RAW_RE = re.compile(
     r"lkl-measure:\s+mode=([A-Za-z0-9_-]+)\s+samples=(\d+)\s+"
@@ -68,6 +87,91 @@ def lkl_host_rows(path):
             }
 
 
+def teardown_run(path):
+    """Parse the last teardown-span run in a guest log and check it.
+
+    A run is the round lines up to and including its verdict line; rounds
+    after the last verdict belong to no verdict and are ignored, as are those
+    of earlier runs.  The probe gates on the lowest round median at each of its
+    two process counts, so the rows are those rounds, and the verdict has to
+    name exactly those counts and those medians: a verdict the rows do not
+    back, or rows the verdict does not account for, yields no evidence.
+    Returns {procs: (samples, p50, p99, max)}; SystemExit on any mismatch.
+    """
+    text = path.read_text(encoding="utf-8", errors="replace").replace("\r", "")
+    rounds = []
+    verdict = None
+    for line in text.split("\n"):
+        # serial output can carry a prefix before the probe's text
+        at = line.find("teardown-span: ")
+        if at < 0:
+            continue
+        line = line[at:]
+        if line.startswith(TEARDOWN_VERDICT_PREFIX):
+            match = TEARDOWN_VERDICT_RE.match(line)
+            if not match:
+                raise SystemExit(f"rt-trace-budget: {path}: malformed teardown-span "
+                                 f"verdict line: {line}")
+            verdict = (tuple(int(g) for g in match.groups()), rounds)
+            rounds = []
+        elif line.startswith(TEARDOWN_ROUND_PREFIX):
+            match = TEARDOWN_RE.match(line)
+            if not match:
+                raise SystemExit(f"rt-trace-budget: {path}: malformed teardown-span "
+                                 f"round line: {line}")
+            rounds.append(tuple(int(g) for g in match.groups()))
+    if verdict is None:
+        raise SystemExit(f"rt-trace-budget: {path}: no teardown-span verdict line")
+    (base, base_p50, full, full_p50, ratio, limit), rounds = verdict
+
+    best = {}
+    for procs, count, low, p50, p99, peak in rounds:
+        if count == 0 or not low <= p50 <= p99 <= peak:
+            raise SystemExit(f"rt-trace-budget: {path}: inconsistent teardown-span "
+                             f"round at procs={procs}: samples={count} min_ns={low} "
+                             f"p50_ns={p50} p99_ns={p99} max_ns={peak}")
+        if procs not in best or p50 < best[procs][1]:
+            best[procs] = (count, p50, p99, peak)
+    for name, procs, p50 in (("base", base, base_p50), ("full", full, full_p50)):
+        if procs not in best:
+            raise SystemExit(f"rt-trace-budget: {path}: teardown-span verdict "
+                             f"{name}_procs={procs} has no round rows")
+        if best[procs][1] != p50:
+            raise SystemExit(f"rt-trace-budget: {path}: teardown-span verdict "
+                             f"{name}_p50_ns={p50} is not the lowest round median "
+                             f"{best[procs][1]} at procs={procs}")
+    extra = sorted(set(best) - {base, full})
+    if extra:
+        raise SystemExit(f"rt-trace-budget: {path}: teardown-span round rows at procs="
+                         f"{','.join(str(p) for p in extra)} are not in the verdict")
+
+    if limit != TEARDOWN_RATIO_LIMIT_X1000:
+        raise SystemExit(f"rt-trace-budget: {path}: teardown-span applied limit_x1000="
+                         f"{limit}, not {TEARDOWN_RATIO_LIMIT_X1000}")
+    if full <= base or base_p50 == 0 or ratio != full_p50 * 1000 // base_p50:
+        raise SystemExit(f"rt-trace-budget: {path}: teardown-span ratio_x1000={ratio} "
+                         f"does not follow from {full_p50} ns at {full} processes over "
+                         f"{base_p50} ns at {base}")
+    if ratio > TEARDOWN_RATIO_LIMIT_X1000:
+        raise SystemExit(f"rt-trace-budget: {path}: teardown-span ratio_x1000={ratio} "
+                         f"over the limit {TEARDOWN_RATIO_LIMIT_X1000}")
+    return best
+
+
+def teardown_rows(path):
+    """Yield one budget row per process count of the teardown-span log's
+    checked run: mode teardown_span_p<count>, from its lowest-median round."""
+    best = teardown_run(path)
+    for procs in sorted(best):
+        count, _p50, p99, peak = best[procs]
+        yield {
+            "mode": f"teardown_span_p{procs}",
+            "count": str(count),
+            "p99": str(p99),
+            "max": str(peak),
+        }
+
+
 def raw_measure_rows(path):
     if path is None:
         return {}
@@ -97,8 +201,8 @@ def merge_raw(row, raw_rows):
 
 # Platform citation per row class, never per tracelogger mode: a run can mix
 # classes (an LKL run also yields kcall rows), and each row must cite what that
-# row rests on.  kcall and pi_boost spans are rdtime deltas and nothing else,
-# so their field is fixed here.  fs, net and host each take their own explicit
+# row rests on.  kcall, pi_boost and teardown spans are rdtime deltas and
+# nothing else, so their field is fixed here.  fs, net and host each take their own explicit
 # option with no fallback to another class, and a mode that maps to no class is
 # an error rather than a default.  Interrupt latency is not a measure_summary
 # row (it is reported in measure_irq_summary, which this script does not read),
@@ -110,7 +214,8 @@ OPTION_FOR = {"fs": "platform_fs", "net": "platform_net",
 
 def row_class(mode):
     """Platform class of one measure row, or None when it is not classified."""
-    if mode == "pi_boost" or mode.startswith("kcall_"):
+    if (mode == "pi_boost" or mode.startswith("kcall_") or
+            mode.startswith("teardown_span_p")):
         return "timer"
     if mode.startswith("lkl_host_"):
         return "host"
@@ -146,6 +251,11 @@ def emit_block(args, path, row):
         cls = f"kcall-{mode[len('kcall_'):]}"
     elif mode.startswith("lkl_host_"):
         cls = f"LKL host {mode[len('lkl_host_'):]} wait span"
+    elif mode.startswith("teardown_span_p"):
+        # Interrupt-off budget proxy for the teardown phase: one gated-channel
+        # cap revoke, a non-preemptible kernel-call span.
+        cls = (f"teardown span, gated-channel revoke, "
+               f"{mode[len('teardown_span_p'):]} processes")
     else:
         cls = f"LKL {mode} traced measurement"
     print("```rt-budget")
@@ -170,7 +280,7 @@ def emit_block(args, path, row):
 
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    ap.add_argument("sched_csv", nargs="+", type=Path)
+    ap.add_argument("sched_csv", nargs="*", type=Path)
     ap.add_argument("--command", required=True)
     ap.add_argument("--config-hash", required=True)
     ap.add_argument("--target", required=True)
@@ -186,9 +296,13 @@ def main(argv):
                     help="guest serial log with raw lkl-measure rows")
     ap.add_argument("--lkl-host", type=Path,
                     help="rt-trace-lkl-host.py CSV for host-op wait-span blocks")
+    ap.add_argument("--teardown-log", type=Path,
+                    help="guest serial log with teardown-span round lines")
     ap.add_argument("--allow-empty", action="store_true",
                     help="a run with nothing to measure is not an error")
     args = ap.parse_args(argv)
+    if not args.sched_csv and args.teardown_log is None:
+        ap.error("give a sched CSV or --teardown-log")
     with open(Path(__file__).with_name("platform-field.ere")) as f:
         field_re = re.compile(f.read().strip())
     for cls, dest in OPTION_FOR.items():
@@ -210,6 +324,9 @@ def main(argv):
     if args.lkl_host is not None:
         for row in lkl_host_rows(args.lkl_host):
             rows.append((args.lkl_host, row))
+    if args.teardown_log is not None:
+        for row in teardown_rows(args.teardown_log):
+            rows.append((args.teardown_log, row))
     # name every platform field before printing anything, so an unclassified
     # row leaves no half-written output behind
     for _path, row in rows:

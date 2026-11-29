@@ -221,23 +221,3 @@ void kext_kpage_zero(void *data)
     }
     SETKSTATUS(act, EOK);
 }
-
-/* kext_icache_sync_all — broadcast an I-cache fence (fence.i) to every hart on
- * roottask's behalf. Slot __KSYS_PRIV_ICACHE_SYNC.
- *
- * RISC-V does not keep the I-cache coherent with data stores, and it has no
- * user-mode fence.i for cross-hart scope. After roottask's loader writes a
- * program's text into freshly-allocated (recycled) pages, the hart that ends up
- * executing it must have fence.i'd those physical pages — otherwise it fetches
- * the previous tenant's stale instructions. Roottask runs U-mode and cannot
- * issue fence.i / SBI itself, so it routes the sync through this kernel
- * extension. Takes no arguments.
- */
-void kext_icache_sync_all(void *data)
-{
-    thread_t *act = get_active_thread(get_cpunum());
-
-    (void) data;
-    cpu_icache_sync_all();
-    SETKSTATUS(act, EOK);
-}

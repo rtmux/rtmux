@@ -226,6 +226,7 @@ void *_sreallocfunc(void *data,
                     size_t (*alloc)(size_t size, void **addr),
                     enum heap_choice heap);
 void _sfree(void *data, size_t size);
+void kheap_held_adjust(size_t size, int sign);
 int purger_register(int (*purge)(size_t), unsigned prio);
 int purger_invoke(size_t amount);
 
@@ -334,6 +335,9 @@ int rdecl sigevent_proc(const struct sigevent *evp);
 int rdecl sigevent_notification_roottask(int code,
                                          unsigned priority,
                                          uintptr_t value);
+int rdecl sigevent_notification_roottask_reserved(int code,
+                                                  unsigned priority,
+                                                  uintptr_t value);
 
 /* There is no intrevent_pending queue. The two surviving entry points:
  *   - intrevent_preemption: writes per-CPU pending_preempt_prio.
@@ -361,7 +365,7 @@ int rdecl debug_break_list(process_t *pid, debug_breaklist_t *dbp);
 
 void rdecl send_ipi(unsigned cpu, int cmd);
 void rdecl smp_flush_tlb(void);
-void cpu_icache_sync_all(void);
+bool cpu_icache_sync_all(void);
 
 struct asinfo_entry;
 int walk_asinfo(const char *name,

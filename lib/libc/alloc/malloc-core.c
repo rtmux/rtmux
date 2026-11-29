@@ -17,16 +17,19 @@
  * async-signal-safe.
  *
  * Statistics: five counters (see struct __rtmux_mallocstats in
- * <sys/mallocstats.h>). Small blocks are counted inside the critical sections
- * the allocator already has, with a plain load and store each (the lock makes
- * the writers one at a time), so counting adds no atomic read-modify-write. A
- * mapped block never takes the lock: it has counters of its own, updated
- * atomically, and the two sets are added when read. So are the failure count
- * and the peak, which is raised by compare and exchange only when exceeded. A
- * block's size is its usable payload, the bucket size less the header or the
- * mapping less LARGE_HDR, which is all free can know. __crt_mallocstats reads
- * the counters one at a time without the lock, so a snapshot taken while other
- * threads allocate need not be consistent; with none it is exact.
+ * <sys/mallocstats.h>), and a sixth of the requests for backing store, read by
+ * __rtmux_mallocstats_morecore. Small blocks are counted inside the critical
+ * sections the allocator already has, with a plain load and store each (the
+ * lock makes the writers one at a time), so counting adds no atomic
+ * read-modify-write. A mapped block never takes the lock: it has counters of
+ * its own, updated atomically, and the two sets are added when read. So are the
+ * failure count and the peak, which is raised by compare and exchange only when
+ * exceeded. A block's size is its usable payload, the bucket size less the
+ * header or the mapping less LARGE_HDR, which is all free can know. A backing
+ * request is made with the lock dropped, so its count is atomic too.
+ * __crt_mallocstats reads the counters one at a time without the lock, so a
+ * snapshot taken while other threads allocate need not be consistent; with none
+ * it is exact.
  */
 
 #include <stddef.h>
@@ -91,6 +94,25 @@ union overhead {
 #define ov_index ovu.ovu_index
 };
 
+/* Whole chunks no refill has used yet, linked through their first word. Two
+ * threads that find the pool short at once both map a chunk with the lock
+ * dropped; the one that comes back second keeps its chunk here for the next
+ * refill. Cut into class blocks instead, a 256 KiB chunk would become one block
+ * of the 256 KiB class, which no small request ever splits, so every such race
+ * would cost a chunk.
+ */
+static union overhead *spare_chunks;
+
+/* The caller holds alloc_mutex. */
+static char *spare_take(void)
+{
+    union overhead *c = spare_chunks;
+
+    if (c)
+        spare_chunks = c->ov_next;
+    return (char *) c;
+}
+
 /* True for a request that is mapped directly rather than cut from a class. */
 static inline int is_large(size_t nbytes)
 {
@@ -147,14 +169,15 @@ static inline void alloc_unlock(void)
 static _Atomic unsigned long long st_allocs, st_frees, st_in_use;
 
 /* Each group is on a cache line of its own: mapped blocks write stm without the
- * lock and must not take the line from a holder updating st_*, and stx.peak and
- * stx.failed are written rarely and must not share one with either.
+ * lock and must not take the line from a holder updating st_*, and stx (the
+ * peak, the failures and the backing requests) is written rarely and must not
+ * share one with either.
  */
 static struct {
     _Alignas(64) _Atomic unsigned long long allocs, frees, in_use;
 } stm;
 static struct {
-    _Alignas(64) _Atomic unsigned long long peak, failed;
+    _Alignas(64) _Atomic unsigned long long peak, failed, morecore;
 } stx;
 
 #ifndef MALLOC_NO_STATS
@@ -203,6 +226,12 @@ static inline void stat_fail(void)
     atomic_fetch_add_explicit(&stx.failed, 1, memory_order_relaxed);
 }
 
+/* Made without the lock: refill drops it and a mapped block never takes it. */
+static inline void stat_morecore(void)
+{
+    atomic_fetch_add_explicit(&stx.morecore, 1, memory_order_relaxed);
+}
+
 /* A mapped block: counted without the lock. A free is counted before the unmap,
  * an allocation after the map, so the counters never show a block as live while
  * another takes its place.
@@ -226,6 +255,7 @@ static void stat_free_mapped(size_t usable)
 #define stat_alloc(usable) ((void) (usable))
 #define stat_free(usable) ((void) (usable))
 #define stat_fail() ((void) 0)
+#define stat_morecore() ((void) 0)
 #define stat_alloc_mapped(usable) ((void) (usable))
 #define stat_free_mapped(usable) ((void) (usable))
 #endif
@@ -240,6 +270,18 @@ void __crt_mallocstats(struct __rtmux_mallocstats *st)
                        atomic_load_explicit(&stm.in_use, memory_order_relaxed);
     st->bytes_peak = atomic_load_explicit(&stx.peak, memory_order_relaxed);
     st->failed = atomic_load_explicit(&stx.failed, memory_order_relaxed);
+}
+
+unsigned long long __crt_mallocstats_morecore(void)
+{
+    return atomic_load_explicit(&stx.morecore, memory_order_relaxed);
+}
+
+/* Every request for backing store goes through here, so it is counted. */
+static void *morecore(size_t n)
+{
+    stat_morecore();
+    return __crt_morecore(n);
 }
 
 static void *cp2op(void *cp)
@@ -262,7 +304,7 @@ static void *large_alloc(size_t nbytes)
         return NULL;
     total = (nbytes + LARGE_HDR + (RTMUX_PAGE_SIZE - 1)) &
             ~(size_t) (RTMUX_PAGE_SIZE - 1);
-    if (!(base = __crt_morecore(total)))
+    if (!(base = morecore(total)))
         return NULL;
     *(size_t *) (void *) base = total;
     op = (union overhead *) (void *) (base + LARGE_HDR - sizeof(*op));
@@ -429,8 +471,8 @@ static int steal(int bucket)
 
 /* Make nextf[bucket] non-empty. Called and returns with the lock held, but
  * drops it while asking for backing memory. With cached_only it asks for none
- * and keeps the lock: the block comes from the tail of the current chunk or
- * from a free block of a larger class, or not at all.
+ * and keeps the lock: the block comes from the tail of the current chunk, a
+ * spare chunk or a free block of a larger class, or not at all.
  *
  * Returns 0 if memory ran out.
  */
@@ -445,23 +487,33 @@ static int refill(int bucket, int cached_only)
         size_t want = amt > CHUNK_SIZE ? amt : CHUNK_SIZE;
         char *chunk;
 
+        if (want == CHUNK_SIZE && (chunk = spare_take()))
+            goto install;
         if (cached_only)
             return steal(bucket);
         alloc_unlock();
-        chunk = __crt_morecore(want);
+        chunk = morecore(want);
         if (!chunk && want > amt) {
             want = amt;
-            chunk = __crt_morecore(want);
+            chunk = morecore(want);
         }
         alloc_lock();
         if (nextf[bucket] || (size_t) (pagepool_end - pagepool_start) >= amt) {
             /* Another thread refilled while the lock was dropped. */
-            if (chunk)
+            if (chunk && want == CHUNK_SIZE) {
+                ((union overhead *) (void *) chunk)->ov_next = spare_chunks;
+                spare_chunks = (union overhead *) (void *) chunk;
+            } else if (chunk) {
                 donate(chunk, want);
+            }
             return 1;
         }
+        /* A thread that lost a race may have left a chunk meanwhile. */
+        if (!chunk && amt <= CHUNK_SIZE && (chunk = spare_take()))
+            want = CHUNK_SIZE;
         if (!chunk)
             return steal(bucket);
+    install:
         donate(pagepool_start, (size_t) (pagepool_end - pagepool_start));
         pagepool_start = chunk;
         pagepool_end = chunk + want;

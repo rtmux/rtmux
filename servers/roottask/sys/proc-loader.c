@@ -221,6 +221,8 @@ static void loader_revoke_key(struct loader_context *lcp)
     (void) msg_sendv(ROOTTASK_COID, &siov, 1, NULL, 0);
 }
 
+static int action_close(int fd);
+
 /* Get the fd list that needs duplicating, either from the explicit spawn fd
  * array or by walking the parent's inherited descriptors. connect_server_info()
  * supplies each server endpoint, and dup messages ask those servers to attach
@@ -321,20 +323,56 @@ static int loader_fd(struct loader_context *lcp)
         }
 
         if (!((unsigned) info.chid & RTMUX_GLOBAL_CHANNEL)) {
-            {
-                int err = loader_dup_key(lcp, parent_fd, fd, &ent);
+            int err = loader_dup_key(lcp, parent_fd, fd, &ent);
 
-                if (err != EOK)
-                    return err;
+            /* The parent's other threads run on: one can close the fd, or close
+             * it and open another at its number, after the lookup above. The
+             * kernel revokes an fd's endpoint cap when it is closed, and caps
+             * are generation-tagged (rtmux_cap_make), so a reopened fd reads
+             * back another cap. The key reply names the parent's fd as it is
+             * now: its cap must be the one this fd was attached for.
+             */
+            if (err == EOK && ent.endpoint_cap != info.endpoint_cap)
+                err = EBADF;
+            if (err == EOK) {
+                struct _server_info now;
+
+                spawn_dup_init(&msgdup, lcp->ctx.ppid, ent.srcnd, ent.scoid,
+                               ent.coid);
+                msgdup.i.key = ent.key;
+                root_trace("loader_fd: msg_send DUP fd=%d scoid=0x%x coid=%d\n",
+                           fd, info.scoid, info.coid);
+                /* ipc-send: roottask-fsio -> romfs,lkl-fsd,dev-nvme,pipe */
+                if (msg_send(fd, &msgdup.i, sizeof msgdup.i, 0, 0) == -1) {
+                    err = errno;
+                } else if (connect_server_info(lcp->ctx.ppid,
+                                               (uint64_t) parent_fd,
+                                               &now) != parent_fd ||
+                           now.endpoint_cap != info.endpoint_cap) {
+                    /* The server finds the parent's binding when the dup
+                     * arrives, and a close and reopen after the key reply can
+                     * have replaced it (with a close-on-exec file, say). A cap
+                     * that is still the fd's means no close came between the
+                     * lookup and here, so the dup copied the file the key was
+                     * checked for. Otherwise undo the dup.
+                     */
+                    err = action_close(fd);
+                    if (err != EOK)
+                        return err;
+                    err = EBADF;
+                }
             }
-            spawn_dup_init(&msgdup, lcp->ctx.ppid, ent.srcnd, ent.scoid,
-                           ent.coid);
-            msgdup.i.key = ent.key;
-            root_trace("loader_fd: msg_send DUP fd=%d scoid=0x%x coid=%d\n", fd,
-                       info.scoid, info.coid);
-            /* ipc-send: roottask-fsio -> romfs,lkl-fsd,dev-nvme,pipe */
-            if (msg_send(fd, &msgdup.i, sizeof msgdup.i, 0, 0) == -1)
-                return errno;
+
+            /* A scanned fd closed meanwhile was not there to inherit: the child
+             * goes without it, as if the close came before the spawn. An fd the
+             * spawn request named still fails the spawn.
+             */
+            if (err == EBADF && type == _FD_SPAWN_NOCLOEXC) {
+                (void) connect_detach_r((uint64_t) fd);
+                continue;
+            }
+            if (err != EOK)
+                return err;
         }
     }
 }
@@ -1251,9 +1289,11 @@ void *loader_load(void *parm)
         if (status == -1) {
             status = ENOEXEC;
         }
-    } else if (exec_on_boot) {
+    } else if (status == EOK && exec_on_boot) {
         /* The direct ELF load of the resolved path succeeded; bind the manifest
-         * grant to that boot-image path. The script or interpreter fallback
+         * grant to that boot-image path. A load that failed (a segment refused
+         * memory, say) keeps its errno for the exit below: the grant's EOK
+         * would start the part-loaded image. The script or interpreter fallback
          * above runs a generic interpreter, not the named server, so an image
          * that reaches U-mode through it gets no grant.
          */

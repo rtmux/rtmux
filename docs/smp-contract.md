@@ -28,8 +28,9 @@ instance-ordering rule.
 | 12 | `LOCK_CLASS_SOUL` | object soul freelists and accounting (`soul_slock`) | Ranked after the object locks held on an `object_alloc`/`object_free` path and before `MEMPART`. Only a free that returns a block to the heap nests `SOUL -> MEMPART`; a grow allocates with `soul_slock` released. |
 | 13 | `LOCK_CLASS_MEMPART` | kernel heap | May call into physical allocator. |
 | 14 | `LOCK_CLASS_PA` | physical allocator | Leaf after memory partition. |
-| 15 | `LOCK_CLASS_PRIO_DEFER` | per-hart deferred priority settle list | Leaf: `force_ready` takes it under any caller lock; nothing is acquired while it is held. |
-| 16 | `LOCK_CLASS_DEBUG` | debugger/crash interlocks | Avoid acquiring normal subsystem locks while held. |
+| 15 | `LOCK_CLASS_CHAN_GATE` | gated global channels' holder records (`channel_gate_slock`) | Leaf: taken at gated create under the channel directory and channel locks, and with no lock held at destroy and on a cap transfer; nothing is acquired while it is held (the pid lookups under it are RCU reads). |
+| 16 | `LOCK_CLASS_PRIO_DEFER` | per-hart deferred priority settle list | Leaf: `force_ready` takes it under any caller lock; nothing is acquired while it is held. |
+| 17 | `LOCK_CLASS_DEBUG` | debugger/crash interlocks | Avoid acquiring normal subsystem locks while held. |
 
 `CONFIG_LOCK_DEBUG` records nested acquisitions and rejects rank cycles.  It is
 part of the realtime test surface, not optional documentation.  It only catches
@@ -57,7 +58,8 @@ silently.
 | `kernel/sched/dispatch.c` | dispatch `LOCK_CLASS_SCHED` | Local runqueue lock only for same-CPU operations; multiple dispatch locks by ascending hart id / stable address. |
 | `kernel/time/timer-core.c` | timer object `LOCK_CLASS_TIMER`; scheduler locks for wakeup | `TIMER -> SCHED` only through documented wake paths; do not hold timer locks across unbounded callback work. |
 | `kernel/irq/interrupt.c` and `arch/riscv/trap-handler.c` | interrupt metadata `LOCK_CLASS_INTREVENT`; scheduler wake path | `INTREVENT -> SCHED` for readying attached ISTs; hard-IRQ code does not allocate or block. |
-| `kernel/ipc/channel.c` | process vector `LOCK_CLASS_PROCVEC`; channel `LOCK_CLASS_CHANNEL`; connect `LOCK_CLASS_CONNECT` | `PROCVEC -> CHANNEL -> CONNECT`; drop object locks before scheduler block/ready. |
+| `kernel/irq/owner.c` | owner `process_t.vec_slock` (`LOCK_CLASS_PROCVEC`) for the per-process interrupt list | Taken alone, around a link, an unlink or one pass of `interrupt_detach_owned`; the release (mask, queue flush, soul free) runs with it dropped. Thread teardown walks the process's own list, not `interrupt_vector`. |
+| `kernel/ipc/channel.c`, `channel-gate.c` | process vector `LOCK_CLASS_PROCVEC`; channel `LOCK_CLASS_CHANNEL`; connect `LOCK_CLASS_CONNECT`; gate record `LOCK_CLASS_CHAN_GATE` | `PROCVEC -> CHANNEL -> CONNECT`; drop object locks before scheduler block/ready. `PROCVEC -> CHANNEL -> CHAN_GATE` only at gated create. A gated channel's destroy revokes its cap in the processes its holder record names, never by walking `process_vector` unless the record overflowed. |
 | `kernel/ipc/message.c` | channel/connect locks plus scheduler locks | Queue mutation under `CHANNEL`/`CONNECT`; state transition through scheduler helpers after queue membership is published. |
 | `kernel/thread/lifecycle.c` | process vector `LOCK_CLASS_PROCVEC`; thread scalar `LOCK_CLASS_THREAD`; scheduler locks | `PROCVEC -> THREAD -> SCHED` only for bounded local state changes; teardown does not walk arbitrary foreign queues. `thread_as_slock` (`LOCK_CLASS_THREAD`) guards `thread_t.as_prp` and each address space's borrower list; address-space teardown walks that list and the dying process's own threads, never other processes (see `process_t.as_borrowers` in `objects.h`). |
 | `kernel/object/core.c` and allocators | object soul lists `LOCK_CLASS_SOUL`; memory partition `LOCK_CLASS_MEMPART`; physical allocator `LOCK_CLASS_PA` | `SOUL -> MEMPART` (a free that returns a block to the heap), `MEMPART -> PA`; allocator locks are leaf locks and not held across IPC/scheduler state changes. |

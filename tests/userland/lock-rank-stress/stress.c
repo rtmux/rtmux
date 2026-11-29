@@ -9,6 +9,9 @@
  * wedges the boot; the goal is to exercise the kernel's lock-rank graph, not to
  * prove userland is deadlock-free.
  *
+ * Then malloc.c checks that the allocator holds no lock across a request for
+ * backing store, and bounds how many requests it makes.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -81,6 +84,7 @@ static void *worker(void *raw)
 }
 
 int ticket_stress(void);
+int malloc_stress(void);
 
 int main(int argc, char **argv)
 {
@@ -114,5 +118,5 @@ int main(int argc, char **argv)
     }
     printf("lock-rank-stress: AB_workers=%d BA_workers=%d iterations=%d ok\n",
            AB_WORKERS, BA_WORKERS, iterations);
-    return EXIT_SUCCESS;
+    return malloc_stress() ? EXIT_FAILURE : EXIT_SUCCESS;
 }

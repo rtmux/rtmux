@@ -124,7 +124,7 @@ static int data_dup(path_object_t *obp,
                          data_dup_run, data);
         or = mm->obj_ref;
         if (!(orig_flags & PROT_WRITE)) {
-            (void) pte_prot(or->adp, start, end, orig_flags, or->obp);
+            (void) pte_prot(NULL, or->adp, start, end, orig_flags, or->obp);
         }
         (void) orig_flags;
         mm->mmap_flags = orig_flags;
@@ -271,7 +271,8 @@ int as_dup(pid_t pprp_pid, process_t *pprp, pid_t prp_pid, process_t *prp)
                     /* For MAP_PRIVATE, non anonymous memory, pre-allocate all
                      * anonymous memory we might need for copy-on-write.
                      */
-                    if ((pmm->mmap_flags & MAP_TYPE) == MAP_PRIVATE) {
+                    if ((pmm->mmap_flags & MAP_TYPE) == MAP_PRIVATE &&
+                        !(pmm->extra_flags & EXTRA_FLAG_COW_LAZY)) {
                         off64_t anmem_off;
 
                         memobj_lock(child_tmp->anon);

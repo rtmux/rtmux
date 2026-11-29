@@ -101,6 +101,8 @@ void init_objects()
      */
     kspinlock_init(&global_channel_slock, LOCK_CLASS_PROCVEC,
                    "global_channel_slock");
+    kspinlock_init(&channel_gate_slock, LOCK_CLASS_CHAN_GATE,
+                   "channel_gate_slock");
 
     /* as_slock — serializes ksys_manipulate. Without it, concurrent
      * ksys_manipulate on overlapping as_regions corrupts the PTE state machine

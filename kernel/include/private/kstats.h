@@ -63,6 +63,31 @@ struct kstat_soul_rec {
     uint32_t highwater; /* peak in use */
 };
 
+/* Kernel heap allocation counts (kernel/include/rt-heap.h). */
+struct kstat_heap {
+    uint64_t allocs;    /* allocation requests since boot */
+    uint64_t rt_allocs; /* those made on a realtime path */
+    unsigned
+        rt_profile; /* 1 if rt_allocs is counted (CONFIG_RT_HEAP_PROFILE) */
+    uint64_t used_bytes; /* bytes held in heap blocks now */
+};
+
+/* TLB shootdown counters, all monotonic since boot (kernel/ext/manipulate.c).
+ */
+struct kstat_tlb {
+    uint64_t remote_shootdowns;   /* flushes sent to at least one other hart */
+    uint64_t load_starts;         /* loaded processes that started */
+    uint64_t load_windows;        /* their PTE changes that needed a flush */
+    uint64_t load_shootdowns;     /* their remote shootdowns */
+    uint64_t load_over_half;      /* loads with more shootdowns than
+                                   * half their windows
+                                   */
+    uint64_t icache_remote_syncs; /* fence.i broadcasts to other harts */
+    uint64_t load_icache;         /* those sent for loads, start included */
+    uint32_t load_shootdowns_max; /* the most one load took */
+    uint32_t load_icache_max; /* the most fence.i broadcasts one load took */
+};
+
 struct kcall_args_soul_stats {
     struct kstat_soul_rec *out; /* caller buffer */
     unsigned n;                 /* capacity in records */
@@ -76,6 +101,11 @@ struct kcall_args_soul_stats {
                                    * CONFIG_PRIO_REPLY_DEPTH
                                    */
     unsigned prio_reply_depth;    /* out: CONFIG_PRIO_REPLY_DEPTH */
+    struct kstat_heap heap;       /* out: kernel heap allocation counts */
+    struct kstat_tlb tlb;         /* out: TLB shootdown counters */
+    uint64_t chan_gate_overflows; /* out: gated-channel holder records that
+                                   * overflowed (channel_gate_overflows)
+                                   */
     int ret;
 };
 

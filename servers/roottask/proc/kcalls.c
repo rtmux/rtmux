@@ -287,7 +287,8 @@ int process_destroy_call(pid_t pid)
     int rc;
 
     /* The kernel refuses (EAGAIN) while a roottask thread is inside a
-     * query_object() on this process; that window is short, so yield and retry.
+     * query_object() on this process, or while it is being moved to a new
+     * parent (kext_reparent); those windows are short, so yield and retry.
      * Releasing the roottask slot before the kernel half is really gone would
      * strand a live process (see root_proc_lock).
      */
@@ -303,6 +304,11 @@ int process_destroy_call(pid_t pid)
      * ESRCH means the pid is stale or another destroy owns the teardown, which
      * may still be running; that destroy releases the slot when it succeeds.
      */
+    if (rc == EAGAIN || rc == -EAGAIN)
+        root_warn(
+            "process destroy: pid %d still refused (EAGAIN) after retries; "
+            "left alive\n",
+            (int) pid);
     if (rc == EAGAIN || rc == -EAGAIN || rc == ESRCH || rc == -ESRCH)
         return rc;
 

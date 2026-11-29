@@ -754,6 +754,49 @@ static void test_stats_accounting(void)
     assert(stats.last_denied == ESTALE);
 }
 
+/* A cross-table transfer reports each moved cap's object and context, read
+ * under the locks it holds, and reports nothing when it fails.
+ */
+static void test_transfer_reports_context(void)
+{
+    rtmux_cap_slot_t src_slots[4], dst_slots[4];
+    rtmux_cap_table_t src, dst;
+    rtmux_cap_transfer_t xfers[2];
+    rtmux_cap_t caps[2], out[2];
+    const void *objs[2] = {NULL, NULL};
+    uint64_t ctxs[2] = {0, 0};
+    int a, b;
+
+    rtmux_cap_table_init(&src, src_slots,
+                         sizeof(src_slots) / sizeof(src_slots[0]));
+    rtmux_cap_table_init(&dst, dst_slots,
+                         sizeof(dst_slots) / sizeof(dst_slots[0]));
+    assert(rtmux_cap_alloc_context(&src, &a, 77, RIGHTS_READ, &caps[0]) == EOK);
+    assert(rtmux_cap_alloc_context(&src, &b, 1ULL << 63, RIGHTS_READ,
+                                   &caps[1]) == EOK);
+    for (int i = 0; i < 2; i++) {
+        xfers[i].cap = caps[i];
+        xfers[i].rights = RIGHTS_READ;
+        xfers[i].flags = 0;
+    }
+    assert(rtmux_cap_transfer_to_ctx(&src, &dst, xfers, out, 2, objs, ctxs) ==
+           EOK);
+    assert(objs[0] == &a && ctxs[0] == 77);
+    assert(objs[1] == &b && ctxs[1] == 1ULL << 63);
+    /* Either output may be left out. */
+    assert(rtmux_cap_transfer_to_ctx(&src, &dst, xfers, out, 1, NULL, ctxs) ==
+           EOK);
+    assert(ctxs[0] == 77);
+
+    /* A stale source cap fails the transfer and leaves the outputs alone. */
+    objs[0] = NULL;
+    ctxs[0] = 0;
+    assert(rtmux_cap_revoke(&src, caps[0], NULL) == EOK);
+    assert(rtmux_cap_transfer_to_ctx(&src, &dst, xfers, out, 1, objs, ctxs) ==
+           ESTALE);
+    assert(objs[0] == NULL && ctxs[0] == 0);
+}
+
 static void test_stats_retired_slots(void)
 {
     int a;
@@ -897,6 +940,7 @@ int main(void)
     test_transfer_retires_saturated_slot();
     test_abort_transfer_is_slot_local();
     test_stats_accounting();
+    test_transfer_reports_context();
     test_stats_retired_slots();
     test_has_object();
     test_typed_object_discrimination();

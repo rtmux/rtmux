@@ -811,6 +811,109 @@ static int find_sync_collision(sync_t *pool, sync_t **a, sync_t **b)
 
 static int wait_for_waiting_bit(sync_t *sync);
 
+/* Waiters a case can give up on. A case's waiters and all they touch (their
+ * arguments and flags, the sync objects they block on) live in one heap block,
+ * not in the case's frame: a waiter the case gives up on is left detached and
+ * may still run after the case has returned. The case holds one reference and
+ * each waiter it started holds one; the last to drop its reference runs
+ * release (destroying the case's sync objects) and frees the block, so a
+ * waiter that never finishes keeps the block for good. A waiter's last store
+ * is its finished flag, after its own unlocks: the case waits for that flag
+ * for a bounded time and joins only a waiter that set it.
+ */
+struct sync_case {
+    atomic_int refs;
+    void (*release)(struct sync_case *c);
+};
+
+struct sync_waiter {
+    struct sync_case *c;
+    void *(*body)(void *arg);
+    void *arg;
+    atomic_int finished; /* the waiter's last store */
+    int started;
+    pthread_t tid;
+};
+
+/* How long a case waits for a waiter's finished flag before giving it up. The
+ * cases poll their own flags first, so a sound waiter is at most a return away
+ * from finishing when the wait starts: over an 8-lap soak (32 reaps, a census
+ * every second beside them) the longest such wait was 66 us, and the bounded
+ * wait itself overshot by at most 74 ms (a 200 ms bound, test_sync_waiter_bound).
+ * The bound is for a waiter the kernel left blocked.
+ */
+#define SYNC_WAITER_BOUND_MS 2000
+
+/* Drop a reference to c; the last one releases and frees it. */
+static void sync_case_put(struct sync_case *c)
+{
+    if (atomic_fetch_sub_explicit(&c->refs, 1, memory_order_acq_rel) == 1) {
+        if (c->release)
+            c->release(c);
+        free(c);
+    }
+}
+
+static void *sync_waiter_main(void *raw)
+{
+    struct sync_waiter *w = raw;
+    struct sync_case *c = w->c;
+
+    (void) w->body(w->arg);
+    atomic_store_explicit(&w->finished, 1, memory_order_release);
+    sync_case_put(c); /* w may be freed from here on */
+    return NULL;
+}
+
+/* Start body(arg) as w, a waiter of c. Returns 1, or 0 if it could not start.
+ */
+static int sync_waiter_start(struct sync_case *c,
+                             struct sync_waiter *w,
+                             void *(*body)(void *),
+                             void *arg)
+{
+    w->c = c;
+    w->body = body;
+    w->arg = arg;
+    atomic_init(&w->finished, 0);
+    atomic_fetch_add_explicit(&c->refs, 1, memory_order_relaxed);
+    if (pthread_create(&w->tid, NULL, sync_waiter_main, w) != EOK) {
+        atomic_fetch_sub_explicit(&c->refs, 1, memory_order_relaxed);
+        return 0;
+    }
+    w->started = 1;
+    return 1;
+}
+
+/* Wait up to ms for w to finish, then join it; one that has not finished is
+ * detached instead and keeps its case's block. Returns 1 if w finished (or
+ * never started), 0 if it was given up.
+ */
+static int sync_waiter_reap(struct sync_waiter *w, int ms)
+{
+    if (!w->started)
+        return 1;
+    w->started = 0;
+    if (!test_wait_flag(&w->finished, 1, ms)) {
+        (void) pthread_detach(w->tid);
+        return 0;
+    }
+    (void) pthread_join(w->tid, NULL);
+    return 1;
+}
+
+/* Reap w for the case name, failing the case if w had to be given up. */
+static void sync_waiter_reap_case(struct sync_waiter *w, const char *name)
+{
+    char detail[96];
+
+    if (sync_waiter_reap(w, SYNC_WAITER_BOUND_MS))
+        return;
+    snprintf(detail, sizeof detail, "waiter not finished %d ms after the case; left detached",
+             SYNC_WAITER_BOUND_MS);
+    test_fail(name, detail);
+}
+
 static void *collision_waiter(void *raw)
 {
     struct collision_waiter *arg = raw;
@@ -1142,86 +1245,117 @@ static int wait_for_waiting_bit(sync_t *sync)
     return 0;
 }
 
+/* The mutex hash-collision case's block (struct sync_case). */
+struct mutex_collision_case {
+    struct sync_case c;
+    sync_t pool[TEST_COLLISION_POOL];
+    sync_t *a, *b;
+    unsigned made; /* bit 0: a created, bit 1: b */
+    atomic_int acquired_a, acquired_b, done_a, done_b;
+    struct collision_waiter arg_a, arg_b;
+    struct sync_waiter wa, wb;
+};
+
+static void mutex_collision_release(struct sync_case *c)
+{
+    struct mutex_collision_case *m = (struct mutex_collision_case *) c;
+
+    if (m->made & 1)
+        (void) __sync_destroy(m->a);
+    if (m->made & 2)
+        (void) __sync_destroy(m->b);
+}
+
 static void test_mutex_hash_collision_wake_is_keyed(void)
 {
-    static sync_t pool[TEST_COLLISION_POOL];
-    sync_t *a = NULL;
-    sync_t *b = NULL;
-    atomic_int acquired_a;
-    atomic_int acquired_b;
-    atomic_int done_a;
-    atomic_int done_b;
-    pthread_t tid_a;
-    pthread_t tid_b;
-    struct collision_waiter arg_a;
-    struct collision_waiter arg_b;
+    struct mutex_collision_case *m = calloc(1, sizeof *m);
+    char detail[96];
 
-    memset(pool, 0, sizeof(pool));
-    if (!find_sync_collision(pool, &a, &b)) {
+    if (!m) {
+        test_fail("sync hash-collision prerequisite", "no memory");
+        return;
+    }
+    atomic_init(&m->c.refs, 1);
+    m->c.release = mutex_collision_release;
+    if (!find_sync_collision(m->pool, &m->a, &m->b)) {
         test_fail("sync hash-collision prerequisite",
                   "no same-chain sync_t pair found");
+        sync_case_put(&m->c);
         return;
     }
-    if (sync_type_create(RTMUX_SYNC_MUTEX_FREE, a, NULL) != EOK ||
-        sync_type_create(RTMUX_SYNC_MUTEX_FREE, b, NULL) != EOK ||
-        __sync_mutex_lock(a) != EOK || __sync_mutex_lock(b) != EOK) {
+    if (sync_type_create(RTMUX_SYNC_MUTEX_FREE, m->a, NULL) == EOK)
+        m->made |= 1;
+    if (sync_type_create(RTMUX_SYNC_MUTEX_FREE, m->b, NULL) == EOK)
+        m->made |= 2;
+    if (m->made != 3 || __sync_mutex_lock(m->a) != EOK) {
         test_fail("sync hash-collision prerequisite", "setup failed");
+        sync_case_put(&m->c);
+        return;
+    }
+    if (__sync_mutex_lock(m->b) != EOK) {
+        test_fail("sync hash-collision prerequisite", "setup failed");
+        (void) __sync_mutex_unlock(m->a);
+        sync_case_put(&m->c);
         return;
     }
 
-    atomic_init(&acquired_a, 0);
-    atomic_init(&acquired_b, 0);
-    atomic_init(&done_a, 0);
-    atomic_init(&done_b, 0);
-    arg_a.sync = a;
-    arg_a.acquired = &acquired_a;
-    arg_a.done = &done_a;
-    arg_b.sync = b;
-    arg_b.acquired = &acquired_b;
-    arg_b.done = &done_b;
+    m->arg_a.sync = m->a;
+    m->arg_a.acquired = &m->acquired_a;
+    m->arg_a.done = &m->done_a;
+    m->arg_b.sync = m->b;
+    m->arg_b.acquired = &m->acquired_b;
+    m->arg_b.done = &m->done_b;
 
-    if (pthread_create(&tid_b, NULL, collision_waiter, &arg_b) != EOK ||
-        !wait_for_waiting_bit(b) ||
-        pthread_create(&tid_a, NULL, collision_waiter, &arg_a) != EOK ||
-        !wait_for_waiting_bit(a)) {
+    if (!sync_waiter_start(&m->c, &m->wb, collision_waiter, &m->arg_b) ||
+        !wait_for_waiting_bit(m->b) ||
+        !sync_waiter_start(&m->c, &m->wa, collision_waiter, &m->arg_a) ||
+        !wait_for_waiting_bit(m->a)) {
         test_fail("sync hash-collision prerequisite", "waiter setup failed");
-        (void) __sync_mutex_unlock(a);
-        (void) __sync_mutex_unlock(b);
+        (void) __sync_mutex_unlock(m->a);
+        (void) __sync_mutex_unlock(m->b);
+        sync_waiter_reap_case(&m->wa, "sync hash-collision waiter a exits");
+        sync_waiter_reap_case(&m->wb, "sync hash-collision waiter b exits");
+        sync_case_put(&m->c);
         return;
     }
 
-    (void) __sync_mutex_unlock(a);
+    (void) __sync_mutex_unlock(m->a);
     for (int i = 0; i < 200000; i++) {
-        if (atomic_load_explicit(&acquired_a, memory_order_acquire) == 1)
+        if (atomic_load_explicit(&m->acquired_a, memory_order_acquire) == 1)
             break;
         (void) __sched_yield();
     }
 
-    char detail[96];
     snprintf(detail, sizeof(detail),
              "acquired_a=%d acquired_b=%d done_a=%d done_b=%d",
-             atomic_load_explicit(&acquired_a, memory_order_acquire),
-             atomic_load_explicit(&acquired_b, memory_order_acquire),
-             atomic_load_explicit(&done_a, memory_order_acquire),
-             atomic_load_explicit(&done_b, memory_order_acquire));
-    check(atomic_load_explicit(&acquired_a, memory_order_acquire) == 1 &&
-              atomic_load_explicit(&acquired_b, memory_order_acquire) == 0,
+             atomic_load_explicit(&m->acquired_a, memory_order_acquire),
+             atomic_load_explicit(&m->acquired_b, memory_order_acquire),
+             atomic_load_explicit(&m->done_a, memory_order_acquire),
+             atomic_load_explicit(&m->done_b, memory_order_acquire));
+    check(atomic_load_explicit(&m->acquired_a, memory_order_acquire) == 1 &&
+              atomic_load_explicit(&m->acquired_b, memory_order_acquire) == 0,
           "sync hash-collision wake is per-key", detail);
 
-    (void) __sync_mutex_unlock(b);
+    (void) __sync_mutex_unlock(m->b);
     for (int i = 0; i < 10000; i++) {
-        if (atomic_load_explicit(&done_a, memory_order_acquire) == 1 &&
-            atomic_load_explicit(&done_b, memory_order_acquire) == 1)
+        if (atomic_load_explicit(&m->done_a, memory_order_acquire) == 1 &&
+            atomic_load_explicit(&m->done_b, memory_order_acquire) == 1)
             break;
         (void) __sched_yield();
     }
-    (void) __sync_destroy(a);
-    (void) __sync_destroy(b);
+    /* Reap the waiters: an unjoined thread stays in the process for good, and
+     * --laps would pile them up. One that does not finish is left detached
+     * with the block; the case fails instead of hanging.
+     */
+    sync_waiter_reap_case(&m->wa, "sync hash-collision waiter a exits");
+    sync_waiter_reap_case(&m->wb, "sync hash-collision waiter b exits");
+    sync_case_put(&m->c);
 }
 
 struct cv_collision_args {
     sync_t *cv;
     sync_t *mutex;
+    int *abandoned; /* under mutex: the case gave up, do not wait */
     atomic_int *waiting;
     atomic_int *woken; /* 0=never ran, 1=cv_wait returned EOK, -1=error */
 };
@@ -1229,17 +1363,64 @@ struct cv_collision_args {
 static void *cv_collision_waiter(void *raw)
 {
     struct cv_collision_args *arg = raw;
-    int rc;
+    int rc = ECANCELED;
 
     if (__sync_mutex_lock(arg->mutex) != EOK) {
         atomic_store_explicit(arg->woken, -1, memory_order_release);
         return NULL;
     }
     atomic_store_explicit(arg->waiting, 1, memory_order_release);
-    rc = sync_condvar_wait(arg->cv, arg->mutex);
+    if (!*arg->abandoned)
+        rc = sync_condvar_wait(arg->cv, arg->mutex);
+    /* The abandon broadcast is not the wake under test. */
+    if (rc == EOK && *arg->abandoned)
+        rc = ECANCELED;
     atomic_store_explicit(arg->woken, rc == EOK ? 1 : -1, memory_order_release);
     (void) __sync_mutex_unlock(arg->mutex);
     return NULL;
+}
+
+/* The cv/mutex hash-collision case's block (struct sync_case). */
+struct cv_collision_case {
+    struct sync_case c;
+    sync_t pool[TEST_COLLISION_POOL];
+    sync_t *cv, *mutex;
+    unsigned made; /* bit 0: cv created, bit 1: mutex */
+    int abandoned;
+    atomic_int waiting, woken;
+    struct cv_collision_args arg;
+    struct sync_waiter w;
+};
+
+static void cv_collision_release(struct sync_case *c)
+{
+    struct cv_collision_case *v = (struct cv_collision_case *) c;
+
+    if (v->made & 1)
+        (void) __sync_destroy(v->cv);
+    if (v->made & 2)
+        (void) __sync_destroy(v->mutex);
+}
+
+/* Give up on the cv collision case: mark it abandoned under the mutex and
+ * broadcast once, so a waiter already in sync_condvar_wait wakes and one that
+ * has not reached it yet does not block; then reap it within the bound. A
+ * waiter that never releases the mutex leaves the flag unset, and the reap
+ * fails the case instead of hanging it.
+ */
+static void cv_collision_abandon(struct cv_collision_case *v)
+{
+    for (int ms = 0; ms < SYNC_WAITER_BOUND_MS; ms++) {
+        if (pthread_mutex_trylock((pthread_mutex_t *) v->mutex) == EOK) {
+            v->abandoned = 1;
+            (void) sync_condvar_signal(v->cv, 1);
+            (void) pthread_mutex_unlock((pthread_mutex_t *) v->mutex);
+            break;
+        }
+        sleep_ms(1);
+    }
+    sync_waiter_reap_case(&v->w, "cv/mutex hash-collision waiter exits");
+    sync_case_put(&v->c);
 }
 
 /* cv_wait holds two chain spinlocks (cv chain + mutex chain). When cv and mutex
@@ -1252,36 +1433,41 @@ static void *cv_collision_waiter(void *raw)
  */
 static void test_condvar_hash_collision_wait_unblocks(void)
 {
-    static sync_t pool[TEST_COLLISION_POOL];
-    sync_t *cv = NULL;
-    sync_t *mutex = NULL;
-    atomic_int waiting;
-    atomic_int woken;
-    pthread_t tid;
-    struct cv_collision_args arg;
+    struct cv_collision_case *v = calloc(1, sizeof *v);
+    int saw_waiting = 0, locked = 0, result;
 
-    memset(pool, 0, sizeof(pool));
-    if (!find_sync_collision(pool, &cv, &mutex)) {
+    if (!v) {
+        test_fail("cv/mutex hash-collision prerequisite", "no memory");
+        return;
+    }
+    atomic_init(&v->c.refs, 1);
+    v->c.release = cv_collision_release;
+    if (!find_sync_collision(v->pool, &v->cv, &v->mutex)) {
         test_fail("cv/mutex hash-collision prerequisite",
                   "no same-chain sync_t pair found");
+        sync_case_put(&v->c);
         return;
     }
-    if (sync_type_create(RTMUX_SYNC_COND, cv, NULL) != EOK ||
-        sync_type_create(RTMUX_SYNC_MUTEX_FREE, mutex, NULL) != EOK) {
+    if (sync_type_create(RTMUX_SYNC_COND, v->cv, NULL) == EOK)
+        v->made |= 1;
+    if (sync_type_create(RTMUX_SYNC_MUTEX_FREE, v->mutex, NULL) == EOK)
+        v->made |= 2;
+    if (v->made != 3) {
         test_fail("cv/mutex hash-collision prerequisite", "setup failed");
+        sync_case_put(&v->c);
         return;
     }
 
-    atomic_init(&waiting, 0);
-    atomic_init(&woken, 0);
-    arg.cv = cv;
-    arg.mutex = mutex;
-    arg.waiting = &waiting;
-    arg.woken = &woken;
+    v->arg.cv = v->cv;
+    v->arg.mutex = v->mutex;
+    v->arg.abandoned = &v->abandoned;
+    v->arg.waiting = &v->waiting;
+    v->arg.woken = &v->woken;
 
-    if (pthread_create(&tid, NULL, cv_collision_waiter, &arg) != EOK) {
+    if (!sync_waiter_start(&v->c, &v->w, cv_collision_waiter, &v->arg)) {
         test_fail("cv/mutex hash-collision prerequisite",
                   "thread create failed");
+        sync_case_put(&v->c);
         return;
     }
 
@@ -1290,9 +1476,8 @@ static void test_condvar_hash_collision_wait_unblocks(void)
      * queues on the CV before releasing the mutex, so once this thread can
      * acquire the mutex, sync_condvar_signal cannot be lost.
      */
-    int saw_waiting = 0;
     for (int i = 0; i < 10000; i++) {
-        if (atomic_load_explicit(&waiting, memory_order_acquire) == 1) {
+        if (atomic_load_explicit(&v->waiting, memory_order_acquire) == 1) {
             saw_waiting = 1;
             break;
         }
@@ -1301,12 +1486,12 @@ static void test_condvar_hash_collision_wait_unblocks(void)
     if (!saw_waiting) {
         test_fail("cv/mutex hash-collision prerequisite",
                   "waiter did not reach cv_wait");
+        cv_collision_abandon(v);
         return;
     }
 
-    int locked = 0;
     for (int i = 0; i < 100000; i++) {
-        if (pthread_mutex_trylock((pthread_mutex_t *) mutex) == EOK) {
+        if (pthread_mutex_trylock((pthread_mutex_t *) v->mutex) == EOK) {
             locked = 1;
             break;
         }
@@ -1315,34 +1500,29 @@ static void test_condvar_hash_collision_wait_unblocks(void)
     if (!locked) {
         test_fail("cv/mutex hash-collision prerequisite",
                   "waiter did not release mutex in cv_wait");
+        cv_collision_abandon(v);
         return;
     }
 
-    (void) sync_condvar_signal(cv, 0);
-    (void) pthread_mutex_unlock((pthread_mutex_t *) mutex);
+    (void) sync_condvar_signal(v->cv, 0);
+    (void) pthread_mutex_unlock((pthread_mutex_t *) v->mutex);
 
     for (int i = 0; i < 100000; i++) {
-        if (atomic_load_explicit(&woken, memory_order_acquire) != 0)
+        if (atomic_load_explicit(&v->woken, memory_order_acquire) != 0)
             break;
         (void) __sched_yield();
     }
 
-    int result = atomic_load_explicit(&woken, memory_order_acquire);
+    result = atomic_load_explicit(&v->woken, memory_order_acquire);
     check(result == 1, "cv_wait survives cv/mutex chain collision",
           "expected sync_condvar_wait to return EOK without self-deadlock");
 
-    /* No join: this libc doesn't ship pthread_join, and a deadlocked kernel
-     * would hang here anyway. When result == 1 the waiter has reached its own
-     * __sync_mutex_unlock and is about to return; a short __sched_yield burst
-     * lets it exit before we destroy the sync_t objects.
+    /* The waiter sets woken before its own unlock, so a wedged unlock or exit
+     * would hang an unbounded join: it is reaped within the bound, and the
+     * sync_t objects go with the block once it has finished.
      */
-    if (result == 1) {
-        for (int i = 0; i < 200; i++)
-            (void) __sched_yield();
-    }
-    (void) tid;
-    (void) __sync_destroy(cv);
-    (void) __sync_destroy(mutex);
+    sync_waiter_reap_case(&v->w, "cv/mutex hash-collision waiter exits");
+    sync_case_put(&v->c);
 }
 
 struct cv_signal_args {
@@ -1727,18 +1907,49 @@ static void test_condvar_wait_errorcheck_type_preserved(void)
     (void) pthread_mutex_destroy(&mutex);
 }
 
-static void test_condvar_timeout_removes_waiter(void)
-{
+/* The condvar-timeout case's block (struct sync_case): its waiter blocks on
+ * the mutex and condvar, so they live here too.
+ */
+struct cv_timeout_case {
+    struct sync_case c;
     pthread_mutex_t mutex;
     pthread_cond_t cond;
+    unsigned made; /* bit 0: mutex initialized, bit 1: cond */
+    atomic_int waiting, woken;
+    struct cv_signal_args arg;
+    struct sync_waiter w;
+};
+
+static void cv_timeout_release(struct sync_case *c)
+{
+    struct cv_timeout_case *t = (struct cv_timeout_case *) c;
+
+    if (t->made & 2)
+        (void) pthread_cond_destroy(&t->cond);
+    if (t->made & 1)
+        (void) pthread_mutex_destroy(&t->mutex);
+}
+
+static void test_condvar_timeout_removes_waiter(void)
+{
+    struct cv_timeout_case *t = calloc(1, sizeof *t);
     struct timespec abstime;
     struct timeval now;
-    int rc;
+    int rc, locked = 0;
 
-    if (pthread_mutex_init(&mutex, NULL) != EOK ||
-        pthread_cond_init(&cond, NULL) != EOK ||
-        gettimeofday(&now, NULL) != EOK) {
+    if (!t) {
+        test_fail("condvar timeout prerequisite", "no memory");
+        return;
+    }
+    atomic_init(&t->c.refs, 1);
+    t->c.release = cv_timeout_release;
+    if (pthread_mutex_init(&t->mutex, NULL) == EOK)
+        t->made |= 1;
+    if (pthread_cond_init(&t->cond, NULL) == EOK)
+        t->made |= 2;
+    if (t->made != 3 || gettimeofday(&now, NULL) != EOK) {
         test_fail("condvar timeout prerequisite", "setup failed");
+        sync_case_put(&t->c);
         return;
     }
 
@@ -1750,45 +1961,39 @@ static void test_condvar_timeout_removes_waiter(void)
         abstime.tv_nsec -= 1000 * 1000 * 1000;
     }
 
-    rc = pthread_mutex_lock(&mutex);
+    rc = pthread_mutex_lock(&t->mutex);
     if (rc != EOK) {
         test_fail("condvar timeout prerequisite", "mutex lock failed");
+        sync_case_put(&t->c);
         return;
     }
-    rc = pthread_cond_timedwait(&cond, &mutex, &abstime);
+    rc = pthread_cond_timedwait(&t->cond, &t->mutex, &abstime);
     check(rc == ETIMEDOUT, "pthread_cond_timedwait timeout",
           "expected ETIMEDOUT");
-    check((mutex.owner & ~RTMUX_SYNC_WAITING) == __tls()->__owner,
+    check((t->mutex.owner & ~RTMUX_SYNC_WAITING) == __tls()->__owner,
           "pthread_cond_timedwait reacquires mutex",
           "expected mutex ownership after timeout");
-    (void) pthread_mutex_unlock(&mutex);
+    (void) pthread_mutex_unlock(&t->mutex);
 
-    atomic_int waiting;
-    atomic_int woken;
-    pthread_t tid;
-    struct cv_signal_args arg;
+    t->arg.cond = &t->cond;
+    t->arg.mutex = &t->mutex;
+    t->arg.waiting = &t->waiting;
+    t->arg.woken = &t->woken;
 
-    atomic_init(&waiting, 0);
-    atomic_init(&woken, 0);
-    arg.cond = &cond;
-    arg.mutex = &mutex;
-    arg.waiting = &waiting;
-    arg.woken = &woken;
-
-    if (pthread_create(&tid, NULL, cv_signal_waiter, &arg) != EOK) {
+    if (!sync_waiter_start(&t->c, &t->w, cv_signal_waiter, &t->arg)) {
         test_fail("condvar timeout prerequisite", "thread create failed");
+        sync_case_put(&t->c);
         return;
     }
 
     for (int i = 0; i < 10000; i++) {
-        if (atomic_load_explicit(&waiting, memory_order_acquire) == 1)
+        if (atomic_load_explicit(&t->waiting, memory_order_acquire) == 1)
             break;
         (void) __sched_yield();
     }
 
-    int locked = 0;
     for (int i = 0; i < 100000; i++) {
-        if (pthread_mutex_trylock(&mutex) == EOK) {
+        if (pthread_mutex_trylock(&t->mutex) == EOK) {
             locked = 1;
             break;
         }
@@ -1796,20 +2001,92 @@ static void test_condvar_timeout_removes_waiter(void)
     }
     if (!locked) {
         test_fail("condvar timeout signal target", "waiter did not block");
+        (void) pthread_cond_broadcast(&t->cond);
+        sync_waiter_reap_case(&t->w, "condvar timeout waiter exits");
+        sync_case_put(&t->c);
         return;
     }
 
-    (void) pthread_cond_signal(&cond);
-    (void) pthread_mutex_unlock(&mutex);
+    (void) pthread_cond_signal(&t->cond);
+    (void) pthread_mutex_unlock(&t->mutex);
 
     for (int i = 0; i < 100000; i++) {
-        if (atomic_load_explicit(&woken, memory_order_acquire) != 0)
+        if (atomic_load_explicit(&t->woken, memory_order_acquire) != 0)
             break;
         (void) __sched_yield();
     }
-    check(atomic_load_explicit(&woken, memory_order_acquire) == 1,
+    check(atomic_load_explicit(&t->woken, memory_order_acquire) == 1,
           "condvar signal after timeout", "expected live waiter to wake");
-    (void) tid;
+    /* Reap the waiter within the bound, or leave one that did not finish
+     * detached with the block: its mutex and condvar outlive this frame.
+     */
+    sync_waiter_reap_case(&t->w, "condvar timeout waiter exits");
+    sync_case_put(&t->c);
+}
+
+/* A waiter a case gives up on is reported within the bound, not joined, and
+ * keeps its block until it finishes. The waiter here blocks on a semaphore
+ * the case posts only after giving it up: an unbounded join would hang here,
+ * as it would on a waiter the kernel left blocked.
+ */
+struct wedge_case {
+    struct sync_case c;
+    sem_t gate;
+    int made;
+    struct sync_waiter w;
+};
+
+static void wedge_release(struct sync_case *c)
+{
+    struct wedge_case *g = (struct wedge_case *) c;
+
+    if (g->made)
+        (void) sem_destroy(&g->gate);
+}
+
+static void *wedge_waiter(void *raw)
+{
+    sem_t *gate = raw;
+
+    while (sem_wait(gate) != EOK && errno == EINTR)
+        ;
+    return NULL;
+}
+
+#define WEDGE_BOUND_MS 200
+
+static void test_sync_waiter_bound(void)
+{
+    struct wedge_case *g = calloc(1, sizeof *g);
+    struct timespec t0, t1;
+    char detail[96];
+    long ms;
+    int reaped, finished;
+
+    if (!g) {
+        test_fail("sync waiter bound prerequisite", "no memory");
+        return;
+    }
+    atomic_init(&g->c.refs, 1);
+    g->c.release = wedge_release;
+    g->made = sem_init(&g->gate, 0, 0) == EOK;
+    if (!g->made || !sync_waiter_start(&g->c, &g->w, wedge_waiter, &g->gate)) {
+        test_fail("sync waiter bound prerequisite", "setup failed");
+        sync_case_put(&g->c);
+        return;
+    }
+    (void) clock_gettime(CLOCK_MONOTONIC, &t0);
+    reaped = sync_waiter_reap(&g->w, WEDGE_BOUND_MS);
+    (void) clock_gettime(CLOCK_MONOTONIC, &t1);
+    ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+    /* The case still holds its reference, so the block stays readable. */
+    (void) sem_post(&g->gate);
+    finished = test_wait_flag(&g->w.finished, 1, SYNC_WAITER_BOUND_MS);
+    snprintf(detail, sizeof detail, "reap returned %d after %ld ms; waiter then %s", reaped,
+             ms, finished ? "finished" : "still blocked");
+    check(!reaped && ms >= WEDGE_BOUND_MS && finished,
+          "a waiter a case gives up on is reported within the bound", detail);
+    sync_case_put(&g->c);
 }
 
 /* Semaphore post / wait */
@@ -4074,6 +4351,7 @@ void test_sync(void)
     test_condvar_wait_loan_drop_with_ready_thread();
     test_condvar_wait_errorcheck_type_preserved();
     test_condvar_timeout_removes_waiter();
+    test_sync_waiter_bound();
     test_mutex_owner_death();
 
     test_sem_post_wait();
@@ -6043,21 +6321,6 @@ static void *kw_target(void *raw)
     return NULL;
 }
 
-static int kw_make(pthread_t *th, int prio, void *(*fn)(void *), void *arg)
-{
-    pthread_attr_t attr;
-    struct sched_param sp = {.sched_priority = prio};
-    int rc;
-
-    pthread_attr_init(&attr);
-    pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
-    pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
-    pthread_attr_setschedparam(&attr, &sp);
-    rc = pthread_create(th, &attr, fn, arg);
-    pthread_attr_destroy(&attr);
-    return rc;
-}
-
 /* Hart 1's high spinner: creates the target there (so it waits READY on hart
  * 1's queue), then spins until told to stop.
  */
@@ -6066,7 +6329,7 @@ static void *kw_s1(void *raw)
     struct kw *w = raw;
 
     (void) kw_pin(1U << 1, w->t_mask);
-    w->t_made = kw_make(&w->t, KW_LOW, kw_target, w) == EOK ? 1 : -1;
+    w->t_made = test_start_thread(&w->t, SCHED_FIFO, KW_LOW, kw_target, w) == EOK ? 1 : -1;
     while (!atomic_load(&w->stop_s1))
         ;
     return NULL;
@@ -6128,7 +6391,7 @@ static void kw_reprio_stop(struct kw_serve *k)
     bool ready = false, armed = false, stopped = false, frozen = false;
 
     w = (struct kw) {.t_mask = 1U << 1};
-    if (kw_make(&s1, KW_HIGH, kw_s1, &w) != EOK) {
+    if (test_start_thread(&s1, SCHED_FIFO, KW_HIGH, kw_s1, &w) != EOK) {
         test_fail(what, "spinner");
         return;
     }
@@ -6204,7 +6467,7 @@ static void *kw_rr_waker(void *raw)
 static bool kw_rr_spin(struct kw *w, pthread_t *s1)
 {
     atomic_store(&w->stop_s1, 0);
-    if (kw_make(s1, KW_HIGH, kw_s1_spin, w) != EOK)
+    if (test_start_thread(s1, SCHED_FIFO, KW_HIGH, kw_s1_spin, w) != EOK)
         return false;
     sleep_ms(50);
     return true;
@@ -6233,8 +6496,8 @@ static void kw_ready_reprio(struct kw_serve *k)
         return;
     }
     (void) kw_pin(1U, 1U << 1); /* both live on hart 1 */
-    if (kw_make(&t.tid, KW_LOW, kw_rr_target, &t) != EOK ||
-        kw_make(&u.tid, KW_LOW, kw_rr_target, &u) != EOK) {
+    if (test_start_thread(&t.tid, SCHED_FIFO, KW_LOW, kw_rr_target, &t) != EOK ||
+        test_start_thread(&u.tid, SCHED_FIFO, KW_LOW, kw_rr_target, &u) != EOK) {
         (void) kw_pin(1U, ~0U);
         test_fail(what, "fixture: threads");
         return;
@@ -6302,7 +6565,8 @@ static void kw_steal(struct kw_serve *k, bool stop)
     bool ready = false, armed = false, taken = false, poked = false, ok = true;
 
     w = (struct kw) {.t_mask = (1U << 1) | (1U << 2)};
-    if (kw_make(&s2, KW_HIGH, kw_s2, &w) != EOK || kw_make(&s1, KW_HIGH, kw_s1, &w) != EOK) {
+    if (test_start_thread(&s2, SCHED_FIFO, KW_HIGH, kw_s2, &w) != EOK ||
+        test_start_thread(&s1, SCHED_FIFO, KW_HIGH, kw_s1, &w) != EOK) {
         test_fail(what, "spinners");
         return;
     }

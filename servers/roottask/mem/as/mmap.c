@@ -979,7 +979,15 @@ int as_mmap(pid_t pid,
         }
     }
     if (((flags & MAP_TYPE) == MAP_PRIVATE) &&
-        (obp->hdr.type != OBJECT_MEM_ANON)) {
+        (obp->hdr.type != OBJECT_MEM_ANON) && !(flags & PROT_WRITE)) {
+        /* A read-only private mapping (an image's text) gets its private copy
+         * only if an mprotect makes it writable, and privatize() allocates the
+         * copy then: reserving it here would charge every process for a copy of
+         * text it shares.
+         */
+        extra_flags |= EXTRA_FLAG_COW_LAZY;
+    } else if (((flags & MAP_TYPE) == MAP_PRIVATE) &&
+               (obp->hdr.type != OBJECT_MEM_ANON)) {
         /* For MAP_PRIVATE, non anonymous memory, pre-allocate all anonymous
          * memory that we might end up needing for copy-on-write. This avoids
          * overcommitting memory and having processes randomly dying with

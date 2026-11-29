@@ -26,6 +26,7 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -359,5 +360,91 @@ int anon_map_failure(void)
     err = amf_spawn(bytes);
     snprintf(why, sizeof why, "errno %d", err);
     check(err == 0, "the spawn works after its context map failed", why);
+    return 0;
+}
+
+/* cow_privatize_failure: an mprotect that makes a read-only private mapping of
+ * a file writable first gives the process a copy of its own (privatize(), in
+ * roottask's mm-reference.c), allocated then for such a mapping (lazy COW).
+ * fail-pte-map on this process makes the copy's first step fail, the MAP of
+ * the file's pages it copies from: the mprotect must fail with EAGAIN (out of
+ * memory for the copy, not an unmapped range) and leave the mapping as it was,
+ * still the file's page and readable, and the same mprotect then works, its
+ * store landing on a page of this process alone. The later steps cannot be
+ * made to fail on demand; they come before the file mapping is replaced, so a
+ * failure there leaves it the same way.
+ */
+static uint64_t cpf_pa(const void *va)
+{
+    off_t pa = 0;
+    size_t run;
+
+    if (mem_offset(va, NOFD, PTP_PAGE, &pa, &run) != 0)
+        return 0;
+    return (uint64_t) pa;
+}
+
+int cow_privatize_failure(void)
+{
+    const size_t len = 2 * PTP_PAGE;
+    volatile unsigned char *p, *q;
+    uint64_t pa_file;
+    char why[160];
+    int fd, rc, err, taken;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    snprintf(ptp_pid, sizeof ptp_pid, "%d", (int) getpid());
+    if ((fd = open("/bin/true", O_RDONLY)) < 0) {
+        test_fail("cow privatize failure fixture", strerror(errno));
+        return 0;
+    }
+    p = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED) {
+        test_fail("cow privatize failure fixture", strerror(errno));
+        (void) close(fd);
+        return 0;
+    }
+    (void) p[0]; /* fault the file's page in */
+    pa_file = cpf_pa((const void *) p);
+
+    /* No page, only for the MAP that starts at the mapping. */
+    if (ptp_inject("fail-pte-map", (uintptr_t) p) != 0) {
+        test_fail("cow privatize failure fixture", "fail-pte-map refused");
+        (void) munmap((void *) p, len);
+        (void) close(fd);
+        return 0;
+    }
+    errno = 0;
+    rc = mprotect((void *) p, len, PROT_READ | PROT_WRITE);
+    err = errno;
+    taken = inject_run("alloc-status", "consumed", NULL) == 0;
+    if (!taken)
+        amf_disarm();
+    check(taken, "cow privatize failure was injected",
+          "the mprotect's copy did not map the file's pages");
+    snprintf(why, sizeof why, "mprotect returned %d, errno %d", rc, err);
+    check(rc == -1 && err == EAGAIN, "a failed cow privatize fails mprotect with EAGAIN",
+          why);
+    snprintf(why, sizeof why, "byte %#x, pa %#lx (file %#lx)", (unsigned) p[0],
+             (unsigned long) cpf_pa((const void *) p), (unsigned long) pa_file);
+    check(p[0] == 0x7f && pa_file && cpf_pa((const void *) p) == pa_file,
+          "a failed cow privatize leaves the file mapping", why);
+
+    /* The failure is gone: the mapping becomes writable, privately. */
+    rc = mprotect((void *) p, len, PROT_READ | PROT_WRITE);
+    if (rc == 0)
+        p[0] = 'X';
+    q = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    snprintf(why, sizeof why, "mprotect %d, pa %#lx (file %#lx), other mapping %#x", rc,
+             (unsigned long) cpf_pa((const void *) p), (unsigned long) pa_file,
+             q != MAP_FAILED ? (unsigned) q[0] : 0U);
+    check(rc == 0 && p[0] == 'X' && cpf_pa((const void *) p) != pa_file && q != MAP_FAILED &&
+              q[0] == 0x7f,
+          "cow privatize works after its failure, the store staying private", why);
+    if (q != MAP_FAILED)
+        (void) munmap((void *) q, len);
+    (void) munmap((void *) p, len);
+    (void) close(fd);
     return 0;
 }

@@ -23,6 +23,8 @@ the exact configuration of that run.
 | Per-kernel-call kernel-side cost | measured, absolute FU740-gated | per-kernel-call cost blocks below (tracelogger-kcall) | qemu-only PB-TIMER-RDTIME |
 | LKL host-op wait | measured, TCG-dependent | LKL host-op wait-span block below (tracelogger-lkl-fsd/netd) | qemu-only PB-TIMER-RDTIME |
 | Message round trip | under 100 us same CPU, under 250 us cross CPU | send/receive/reply benchmark | qemu-only PB-TIMER-RDTIME |
+| Periodic task lateness under abuse | 20 ms QEMU functional budget, no miss in 10 000 periods; hardware budget open (1 000 000 periods on a named board) | periodic task lateness under abuse blocks below (`make check-rt-abuse`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET |
+| Periodic task lateness over a soak | 115 ms QEMU functional threshold on one hart, no miss over the soak (not a 1 ms real-time claim: the period is 1 ms, the threshold bounds the emulator; the soak reports p50/p99/max and the longest late run) | periodic task lateness over a soak block below (`make check-soak`, `make check-laps LAPS_MODE=soak LAPS=8`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET |
 | LKL request round trip | under 2 ms on QEMU baseline | `lkl-measure` and traced `lkl-fsd`/`lkl-netd` QEMU rows; FU740 rows required before hardware claims | qemu-only PB-TIMER-RDTIME, PB-DMA-COHERENT |
 
 ## Measurement Block Format
@@ -55,6 +57,33 @@ Blocks with `unknown` fields or zero samples are acceptable only
 while no release claim cites them.  Release notes must cite measured blocks.
 Blocks that include `budget-ns` are enforced by `make check-rt-budgets`: both
 `max-ns` and `p99-ns` must be less than or equal to that ceiling.
+A block that counts events rather than timing them says `unit: count` and
+carries `max-count`, `p99-count` and `budget-count` in place of the three `-ns`
+fields, under the same rules; a block without it takes no `-count` field.
+
+A published worst-case figure states the conditions it was taken under in an
+`rt-conditions` block beside its `rt-budget` block:
+
+```text
+class: the class of an rt-budget block in the same file
+board: the machine: QEMU version and accelerator, or the named board
+harts: how many harts ran, a positive integer
+load: what else ran, and the host load for a figure taken on a shared host
+duration: a count first: 10000 periods of 1000000 ns
+method: how the figure is measured, from what clock, in which source
+instrumentation: none, or the instrumentation the kernel was built with
+max-ns: the worst case
+p99-ns: optional
+budget-ns: optional; max-ns must not exceed it
+```
+
+`make check-rt-budgets` requires every field but `p99-ns` and `budget-ns`: a
+p99 alone does not publish a worst case. Conditions for a class no `rt-budget`
+block measures are refused, as are conditions whose `max-ns`, `p99-ns` or
+`budget-ns` differ from that block's or that the block does not carry.
+Conditions for a `unit: count` block take `max-count`, `p99-count` and
+`budget-count` in their place, and an `-ns` field there is refused. A measured
+block without conditions is still accepted: the older rows predate the rule.
 Generated trace budgets use raw `lkl-measure` rows when present; scheduler CSV
 rows remain the fallback and diagnostic histogram source.
 
@@ -638,6 +667,105 @@ reviewed and recorded. The gate is pure static text analysis, so it runs in the
 default make check next to check-lock-rank. Check: make check-preempt-inventory.
 The current tree classifies 141 loops (73 bounded, 9 checkpointed, 59 irqoff).
 
+### Teardown span against the process table
+
+Two teardown phases used to walk a global table. Destroying a capability-gated
+global channel revoked its gating cap by scanning the endpoint cap table of every
+process in `process_vector`, and a thread exit in a process that had attached an
+interrupt scanned all of `interrupt_vector` for that process's entries. Both run
+in a kernel-call body, which nothing preempts, so their length was a
+non-preemptible span that grew with every process (or interrupt) in the system.
+
+Now a gated channel keeps a holder record (`global_channel_t.gate_holders`,
+under the leaf `channel_gate_slock`): the creator's pid, then the pid of every
+process a native cap transfer installs the gating cap in. The gating cap carries
+its channel's directory index in its context, so the transfer finds the channel
+in O(1) and checks the directory still holds it before touching it. Destroy
+closes the record and revokes in the recorded tables only; a transfer that lands
+after the close revokes its own copy. More than eight distinct live holders set an
+overflow bit, and only then does destroy fall back to the full walk; each record
+that overflows is counted in `/sys/kstats` `channel.gate_overflows`. Interrupt
+entries sit on their owner's `process_t.interrupts` list (under its `vec_slock`),
+and thread teardown releases from that list (`interrupt_detach_owned`).
+
+The span is measured by the kernel itself under `CONFIG_INSTRUMENTATION`
+(`teardown_span_begin`/`_end` around both phases, read through
+`RTMUX_TCTL_TEARDOWN_SPAN`) and gated by `/bin/teardown-span` in the rt-check
+sequence: it times one gated-channel destroy per sample with the boot process set
+alive, fills the process table to 512 with idle residents, and times it again. Each
+fill runs a 200 ms warm-up and then five rounds of 31 samples; the gate compares
+the lowest round median at each fill and fails above 1.2. The warm-up and the
+rounds are there because under QEMU a vCPU that has just idled runs this
+microsecond-scale path about twice as slow, and a whole round can land on such a
+stretch: one boot read 2.3 us for every round at 10 processes and 2.3, 4.1, 4.0,
+2.4 and 2.3 us at 512. On a kernel without the counters the probe prints SKIP, so
+`make check-rt` carries it at no cost; `make check-rt-instr` runs it (the
+mode raises the guest to 1280 MiB, since a resident takes about 2 MiB) and writes
+the blocks below next to its log through `scripts/rt-trace-budget.py
+--teardown-log`, which judges the probe's verdict line again: it refuses a limit
+other than 1.2, a ratio the two medians do not give, or one over 1.2, so a
+probe that loosened its own limit yields no blocks. The CI leg is experimental:
+it is a timing ratio on a shared runner.
+
+Measured (local host shared with other guests, rt-check-instr, CPUS=8 unless
+noted):
+
+- Before, the walk forced on (the same code path as the old revoke): 7.3 us at 8
+  processes, 624.5 us at 512, ratio 85.5. On the unmodified tree, with single-round
+  sampling, 9.1 us against 977.5 us (ratio 107).
+- After: 2.3 us at 8 processes against 2.5 us at 512 (ratio 1.086) on a probe-only
+  boot; in the full rt-check-instr sequence, which then passes, 2.3 us against
+  2.3 us (ratio 1.000) at 10 against 512, and 2.0 us against 2.1 us (ratio 1.050)
+  at 11 against 512 on the final tree with `make check-rt-instr` at its default
+  single hart (the blocks below).
+
+```perf-evidence
+claim: destroying a gated global channel no longer costs a revoke scan per process in the system
+metric: lowest round median of the kernel-timed gated-channel revoke span (teardown_span), boot set against 512 processes
+command: CPUS=8 scripts/qemu-regress.sh --mode rt-check-instr --timeout 900 --keep-logs (teardown-span lines)
+config: local host shared with other guests, CPUS=8, QEMU 8.2.2 TCG virt 1280 MiB, bundled OpenSBI, CONFIG_INSTRUMENTATION=y
+baseline: 7300 ns at 8 processes, 624500 ns at 512 (ratio 85.5) with the every-process walk
+result: 2300 ns at 8 processes, 2500 ns at 512 (ratio 1.086); in the full sequence 2300 ns at 10 against 2300 ns (ratio 1.000), and 2000 ns at 11 against 2100 ns (ratio 1.050) at CPUS=1
+rollback-threshold: a ratio above 1.2 between the boot set and 512 processes on a warmed, quiet round withdraws the claim
+```
+
+These are QEMU figures and the platform field says so. The interrupt-off budget
+on hardware for this phase is the Unmatched run through
+`scripts/fu740-irqoff-budget.sh`, which boots the same rt-check-instr sequence; it
+has not been run, so no hardware figure or `budget-ns` is asserted here. The
+interrupt-release phase is timed into the same counters but this probe does not
+attach interrupts, so its scaling rests on the list construction, not on a
+measured row. A gated channel handed to more than eight live processes still pays
+the full walk at destroy.
+
+```rt-budget
+class: teardown span, gated-channel revoke, 11 processes
+command: make check-rt-instr (scripts/qemu-regress.sh --mode rt-check-instr --timeout 900 --keep-logs)
+config-hash: sha256:5a2ad9f08659cd0521ce73b58695bc6e8e6eef019130f08c6b532c8c994466c8
+target: qemu-system-riscv64 8.2.2 virt, 1 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 4fa3f1b plus this change
+samples: 31
+max-ns: 2400
+p99-ns: 2300
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.rt-budget.md
+```
+
+```rt-budget
+class: teardown span, gated-channel revoke, 512 processes
+command: make check-rt-instr (scripts/qemu-regress.sh --mode rt-check-instr --timeout 900 --keep-logs)
+config-hash: sha256:5a2ad9f08659cd0521ce73b58695bc6e8e6eef019130f08c6b532c8c994466c8
+target: qemu-system-riscv64 8.2.2 virt, 1 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 4fa3f1b plus this change
+samples: 31
+max-ns: 2200
+p99-ns: 2200
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.rt-budget.md
+```
+
 ### msg_readiov walk over a large message
 
 `viov_to_piov` (kernel/ipc/message-core.c), the walk behind `msg_readiov`, used
@@ -1041,6 +1169,229 @@ The detector is tested against a real stall: on a CONFIG_DEBUG_INJECT kernel,
 for 300 ms in the middle of the cross-hart pass and passes only if the pass
 reports the late wake (part of `--mode debug-inject`). Under the host audit the
 same stall is refused as a FAIL, because the hart's thread was running.
+
+### Periodic task lateness under abuse
+
+`make check-rt-abuse` (`--mode rt-abuse`, then `rt-abuse-instr` on a
+`CONFIG_INSTRUMENTATION=y` kernel) runs a critical task for 10 000 periods of
+1 ms: its own process, SCHED_FIFO 60, sleeping to an absolute deadline
+advanced by one period each time (`rt_abuse_critical`,
+`tests/userland/rt-abuse.c`). Lateness is the CLOCK_MONOTONIC wake minus that
+deadline; a deadline is missed when the lateness exceeds the budget. Around
+it, from before its first period to after its last: a CPU hog at each of
+priorities 1 to 9 (bursts of 4 ms with 4 ms sleeps, so all nine run on four
+harts), the crash storm of `crash-storm` one child after another, NVMe reads
+of p8 with write-and-verify on p7, console bursts of 16 lines every 50 ms,
+and, a quarter of the way in, the containment scenario (a server denied the
+remote IPC registration it was never granted, then faulting with SIGSEGV,
+reaped and restarted by its supervisor, its old connection failing EBADF, the
+logger recording the recovery), followed by one `/dev/shmem` fill written at
+priority 30 until it is refused with ENOMEM, held 100 ms and released; the
+fill is over once `pa.free_bytes` is back within 8 MiB of its level before
+the fill, which must take at most 1 s.
+`scripts/rt-abuse-check.py` holds the ordered events, the miss count and the
+load and counter figures. QEMU runs with a 256 MiB TCG translation cache
+(`EMU_TCG_TB_SIZE`), since the storm keeps spawning fresh images.
+
+Measured on the reference host, 4 vCPU, five plain boots and three
+instrumented ones, host load average 3.9 to 5.5 on 64 cores. Plain: worst
+cases 4.99, 4.98, 4.79, 2.20 and 4.30 ms, p99 1.09 to 1.16 ms; the periods
+around the fault and the restart (115 to 168 of them) at most 2.46 ms.
+Instrumented: worst cases 5.32, 8.16 and 9.80 ms, p99 1.16 to 1.24 ms, the
+fault window at most 1.67 ms. 66 to 76 % of periods wake 100 to 250 us late;
+117 to 177 per run (1.2 to 1.8 %) wake more than 1 ms late, none more than
+5 ms on the plain kernel and 4 to 6 per run on the instrumented one. The
+figures are TCG timing on a shared host, not the kernel's: they
+are a functional bound for QEMU, and the hardware budget needs the board run
+below.
+
+```rt-budget
+class: periodic task lateness under abuse
+command: make check-rt-abuse (guest: syscall_testing --rt-abuse; 10000 periods of 1000000 ns, SCHED_FIFO 60)
+config-hash: sha256:68e739792f427f496cf055c779524fa60344b6631025179fe8a8b6dd0e8409b2
+target: qemu-system-riscv64 8.2.2 virt, 4 vCPU, 256M, TCG multi-thread, tb-size 256 MiB
+platform: qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 4f3c6a3 plus the rt-abuse harness of this change
+samples: 50000
+max-ns: 4989000
+p99-ns: 1160200
+budget-ns: 20000000
+histogram-artifact: artifacts/rt/qemu-virt-rt-abuse.txt
+```
+
+```rt-conditions
+class: periodic task lateness under abuse
+board: qemu-system-riscv64 8.2.2 virt, multi-threaded TCG, 256 MiB translation cache, 256M guest
+harts: 4
+load: hogs at priorities 1-9, crash storm, NVMe read and write-verify, console bursts, a server fault and restart, a /dev/shmem fill to ENOMEM; host load average 3.9-5.5 on 64 cores
+duration: 50000 periods of 1000000 ns (five boots of 10000)
+method: wake minus absolute deadline on CLOCK_MONOTONIC, deadline advanced one period per wake (tests/userland/rt-abuse.c rt_abuse_critical); max over all periods
+instrumentation: none
+max-ns: 4989000
+p99-ns: 1160200
+budget-ns: 20000000
+```
+
+```rt-budget
+class: periodic task lateness under abuse, instrumented kernel
+command: make check-rt-abuse (mode rt-abuse-instr, CONFIG_INSTRUMENTATION=y; same guest)
+config-hash: sha256:68e739792f427f496cf055c779524fa60344b6631025179fe8a8b6dd0e8409b2 plus CONFIG_INSTRUMENTATION=y
+target: qemu-system-riscv64 8.2.2 virt, 4 vCPU, 256M, TCG multi-thread, tb-size 256 MiB
+platform: qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 4f3c6a3 plus the rt-abuse harness of this change
+samples: 30000
+max-ns: 9803200
+p99-ns: 1241300
+budget-ns: 20000000
+histogram-artifact: artifacts/rt/qemu-virt-rt-abuse-instr.txt
+```
+
+```rt-conditions
+class: periodic task lateness under abuse, instrumented kernel
+board: qemu-system-riscv64 8.2.2 virt, multi-threaded TCG, 256 MiB translation cache, 256M guest
+harts: 4
+load: as the plain row; host load average 3.9-5.0 on 64 cores
+duration: 30000 periods of 1000000 ns (three boots of 10000)
+method: as the plain row
+instrumentation: CONFIG_INSTRUMENTATION=y
+max-ns: 9803200
+p99-ns: 1241300
+budget-ns: 20000000
+```
+
+The QEMU functional budget is 20 ms (`RTA_BUDGET_NS`, held again by
+`scripts/rt-abuse-check.py`): twice the worst case of the twenty boots run
+while building this harness, the instrumented 9.80 ms, since shared runners
+stretch the TCG tail. It is what the gate's zero-miss rule and the
+instrumented-against-plain comparison (worst cases within one budget of each
+other; 4.81 ms apart here) are held to, and it is not a hardware figure. The
+comparison cannot fail once both boots have passed, since each worst case then
+lies between 0 and the budget: it records that the instrumentation stays
+inside the functional budget, not how much it costs. An overhead bound
+tighter than the budget needs the board figures.
+
+The authoritative budget for this class is a board figure: the same guest on a
+named FU740 (or other [hw] board) for at least 1 000 000 periods, with its
+conditions block. That run has not been made; it is open.
+
+### Periodic task lateness over a soak
+
+A soak (`tests/userland/soak.c`; docs/kstats.md "Soak census") runs rt-abuse's
+critical task, SCHED_FIFO 60 with a 1 ms period on an absolute deadline
+(`rta_next_period`), for as long as the full suite runs in laps beside it, on
+one hart. A wake later than `SOAK_BUDGET_NS` is a miss; the census reports the
+misses and the latest wake of each interval, and `scripts/soak-check.py` holds
+both.
+
+rt-abuse's 20 ms budget does not hold here, and not because of the kernel. On
+one hart under the suite the latest wakes come in a few runs a lap of 20 to
+40 ms, which QEMU's whole translation-cache flushes explain (the suite keeps
+spawning fresh images; the stall grows with the cache, scripts/emu.sh): one lap
+measured 31.7 ms worst with a 256 MiB cache and 56.2 ms with 64 MiB (many more,
+shorter flushes), and on four harts 40.6 ms. On QEMU's instruction-count clock,
+which a flush cannot delay, the worst was 26.7 ms, a dense run of 17 ms wakes in
+the vfs suite: kernel work on one hart that no flush explains, open below.
+
+Measured on the reference host, 1 vCPU, 256 MiB translation cache: two soaks of
+8 laps (34 minutes each), the census every second. The first, on a suite that
+left four threads unjoined each lap, had a worst wake of 42.07 ms, and from its
+third lap on thousands of wakes over 10 ms in the vfs suite. The second, with
+those threads joined, 2 082 491 periods: worst 56.87 ms, nine wakes over 42.5 ms,
+all in one 12-second burst of lap 5; 1.6 % of periods over 10 ms, each stall
+leaving a run of late periods behind it while the task catches up. The p99 lies
+in the histogram's last bucket (over 10 ms), so the block gives the worst case
+as its bound.
+
+```rt-budget
+class: periodic task lateness over a soak
+command: scripts/qemu-regress.sh --mode soak --laps 8 --soak-interval 1 (guest: syscall_testing --soak 0 8 1; periods of 1000000 ns, SCHED_FIFO 60)
+config-hash: sha256:3c489b754680525b714b09d2bd77cd40314abc36dbd2879972a5f7e0845def3f
+target: qemu-system-riscv64 8.2.2 virt, 1 vCPU, 256M, TCG, tb-size 256 MiB
+platform: qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: b165399 plus the soak harness of this change
+samples: 2082491
+max-ns: 56870700
+p99-ns: 56870700
+budget-ns: 115000000
+histogram-artifact: artifacts/rt/qemu-virt-soak.txt
+```
+
+```rt-conditions
+class: periodic task lateness over a soak
+board: qemu-system-riscv64 8.2.2 virt, TCG, 256 MiB translation cache, 256M guest
+harts: 1
+load: the full syscall_testing suite in 8 laps beside it, a census every second at SCHED_FIFO 40; host load average under 3 on 64 cores
+duration: 2082491 periods of 1000000 ns (one boot, 8 laps)
+method: wake minus absolute deadline on CLOCK_MONOTONIC, deadline advanced one period per wake (tests/userland/rt-abuse.c rta_next_period); max over all periods
+instrumentation: none
+max-ns: 56870700
+p99-ns: 56870700
+budget-ns: 115000000
+```
+
+The soak's threshold is 115 ms (`SOAK_BUDGET_NS`, also the `crit.window_ns`
+ceiling `scripts/soak-check.py` reads): twice that worst case, as rt-abuse's is
+twice its own. It is a QEMU functional threshold: a bound on the emulator under
+this load, not a 1 ms real-time claim. The task's period is 1 ms, and nothing
+here says a wake comes within it. What the task does see is in its lateness
+line (`soak critical: lateness`): p50, p99 and p99.9 as the upper edge of a
+12.5 %-wide bucket, the exact worst wake, and the longest run of consecutive
+wakes each more than a period late, which is how many periods the worst stall
+cost. The checker prints them. The open items are the instruction-count run's
+17 ms spans and a board run.
+
+The census's own perturbation, measured once: three soaks of 8 laps on one
+hart, the same build and the same 256 MiB translation cache (qemu-system-riscv64
+11.0.2), differing only in the census interval.
+
+| Census interval | Samples | Periods | p50 | p99 | p99.9 | Worst wake | Longest late run | Episodes over 57.5 ms | Laps |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 s | 1798 | 1890805 | <= 128 us | <= 11.26 ms | <= 18.43 ms | 26.69 ms | 26 periods | 0 | 5 passed, then 3 failed on a connection leaked in lap 6 (docs/kstats.md) |
+| 60 s (the soak's) | 33 | 1868837 | <= 112 us | <= 320 us | <= 1.54 ms | 12.91 ms | 13 periods | 0 | 8 passed |
+| 600 s | 5 | 1870231 | <= 112 us | <= 7.17 ms | <= 14.34 ms | 68.44 ms | 68 periods | 1 (12 periods) | 8 passed |
+
+A census every second costs the hart a sample of 37 ms median, up to 423 ms,
+every second. It moved the lateness tail (p99 from 0.3 ms to 11 ms against the
+60 s run) and left no miss. A census every minute and one every ten minutes do
+not order the way perturbation would: the ten-minute run had the worse tail and
+the worst wake of all three, 68.4 ms, in lap 5, with 68 late periods behind it
+(12 of them over half the threshold). So at the soak's cadence the census is
+lost in the run-to-run spread of QEMU's stalls, and the worst wake is that
+spread's, not the census's. The 68.4 ms wake is over the 56.9 ms the threshold
+was set from, and under the threshold, as the factor of two is meant to allow.
+The 1 s run's lap 6 leak appeared during the vfs suite's own cases, and its
+cause is open (docs/kstats.md "Soak census tolerances").
+
+```rt-budget
+class: periodic task lateness over a soak, a census every minute
+command: scripts/qemu-regress.sh --mode soak --laps 8 (guest: syscall_testing --soak 0 8 60; periods of 1000000 ns, SCHED_FIFO 60)
+config-hash: sha256:3c489b754680525b714b09d2bd77cd40314abc36dbd2879972a5f7e0845def3f
+target: qemu-system-riscv64 11.0.2 virt, 1 vCPU, 256M, TCG, tb-size 256 MiB
+platform: qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: a4d35b0 plus the soak fixes of this change
+samples: 1868837
+max-ns: 12907800
+p99-ns: 320000
+budget-ns: 115000000
+histogram-artifact: artifacts/rt/qemu-virt-soak-60s.txt
+```
+
+```rt-conditions
+class: periodic task lateness over a soak, a census every minute
+board: qemu-system-riscv64 11.0.2 virt, TCG, 256 MiB translation cache, 256M guest
+harts: 1
+load: the full syscall_testing suite in 8 laps beside it, a census every minute at SCHED_FIFO 40
+duration: 1868837 periods of 1000000 ns (one boot, 8 laps)
+method: wake minus absolute deadline on CLOCK_MONOTONIC, deadline advanced one period per wake (tests/userland/rt-abuse.c rta_next_period); p99 the upper edge of its 12.5 % bucket (tests/userland/soak.c lat_bucket), max exact
+instrumentation: none
+max-ns: 12907800
+p99-ns: 320000
+budget-ns: 115000000
+```
 
 ### Contended PRIO_INHERIT mutex wake
 
@@ -1496,6 +1847,77 @@ The block carries no `budget-ns`: the realtime deviation is characterization,
 not a gated ceiling, for the TCG reason above. The gated facts are structural
 and asserted by the probe's exit status: hog reaches ENOMEM without a crash,
 canary intact at peak pressure, realtime loop not starved.
+
+### Allocator backing requests and the allocator lock
+
+libc's malloc (lib/libc/alloc/malloc-core.c) cuts small blocks from 256 KiB
+chunks, so one request for backing store (`__crt_morecore`, an mmap to the
+memory server with the default backing) serves many allocations, and it drops
+the allocator lock while the request is out, so a thread waiting for memory
+never makes the others wait for the lock. `__rtmux_mallocstats_morecore()`
+counts the requests, mapped blocks included.
+
+The malloc phase of `lock-rank-stress` (tests/userland/lock-rank-stress/malloc.c)
+gates both. Four threads each hold 2048 blocks of 16 to 2048 bytes (8192 in
+all, about 8.4 MB of bucket space if every thread held its peak at once, so 32
+chunks) and free them; the backing requests they cause must stay at or below
+8192 / K. The program replaces libc's `__crt_morecore` and `__crt_lesscore`,
+and each call first has a helper thread free a block, which takes the
+allocator lock and needs no backing, within 2 s; a caller holding the lock
+across the request fails the run. Eight mapped blocks must be one map and one unmap each.
+
+The first measurement found the lock drop costing memory. Threads that found
+the pool short at once each mapped a chunk; the first to get the lock back used
+its own and the others' were cut into class blocks, which made each one a
+single block of the 256 KiB class that no small request splits. With one hart,
+where every thread blocks in the mmap and the next runs into the same refill,
+the workload took 64 to 104 requests over 8 runs (CPUS=1); with eight harts 18
+to 32 over 28 runs. A chunk that loses the race is now kept whole for the next
+refill, which takes it before asking for another, so a race costs at most one
+idle chunk per other thread. After it: 28 to 33 requests over 12 runs with
+CPUS=1 and 18 to 19 over 12 runs with CPUS=8. The host test
+(tests/host/test-malloc-stats.c) forces the race with a slowed backing store:
+2 MiB of 2 KiB blocks from four threads takes 21 to 27 chunks before and stays
+within the 12 it allows after.
+
+K = 192 puts the bound at 42: above the largest count measured (33) and above
+what the workload can need with every block held at once (32 chunks, a short
+tail, and an idle chunk for each of the other three threads), and below the
+smallest count measured before the fix (64). Two deliberate regressions fail it:
+refill keeping the lock across `__crt_morecore` gives `held=1` on the first
+request, and 4 KiB chunks give 1890 requests.
+
+```rt-budget
+class: malloc backing requests per 8192 small allocations, 4 threads, 1 hart
+unit: count
+command: CPUS=1 scripts/qemu-regress.sh --mode smp-invariants --keep-logs (lock-rank-stress 100, malloc phase)
+config-hash: sha256:29eaee3b4f26cc5ec7e3dd492b740af217336c58b4cfa048c32abbfb94687004
+target: qemu-system-riscv64 8.2.2 virt, 1 vCPU, 256M, TCG
+platform: qemu-only PB-TLB-SFENCE
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 4fa3f1b-dirty
+samples: 12
+max-count: 33
+p99-count: 33
+budget-count: 42
+histogram-artifact: build/lkl-logs/smp-invariants-1.log
+```
+
+```rt-budget
+class: malloc backing requests per 8192 small allocations, 4 threads, 8 harts
+unit: count
+command: make check-smp-invariants (guest: lock-rank-stress 100, malloc phase)
+config-hash: sha256:29eaee3b4f26cc5ec7e3dd492b740af217336c58b4cfa048c32abbfb94687004
+target: qemu-system-riscv64 8.2.2 virt, 8 vCPU, 256M, TCG multi-thread
+platform: qemu-only PB-TLB-SFENCE
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 4fa3f1b-dirty
+samples: 12
+max-count: 19
+p99-count: 19
+budget-count: 42
+histogram-artifact: build/lkl-logs/smp-invariants-1.log
+```
 
 ### Fence in the Blocking Path (kill and cancel recheck)
 
@@ -3848,6 +4270,171 @@ p99-ns: 8939300
 histogram-artifact: /tmp/rtmux-rcu-measure-fix/build/lkl-logs/rcu-lookup-measure-{1,2,3}.log
 ```
 
+### Spawn image read
+
+A spawn's image is read by roottask's loader (`elf_load`,
+`servers/roottask/sys/loader-elf.c`) with `_IO_READ` messages to the server
+behind the file: the executable, then its interpreter (`/lib/ld.so.1`). The
+`loader.images`, `loader.image_msgs` and `loader.image_msgs_max` keys of
+`/sys/kstats` (docs/kstats.md) count the loads and their messages, and
+`spawn-storm` prints them after its storm. Every executable in the boot cpio
+has two PT_LOADs and no PT_NOTE, and the interpreter four PT_LOADs. A PT_NOTE
+that lies within the first 1 KiB of the image (where a linker puts the notes,
+right after the program headers) is taken from the header read; one further
+out costs one more message.
+
+The boot cpio (`cpiofs`, in roottask) replies to a read with the whole range
+asked for, so the count does not depend on the image's size: the 210 KiB
+toolbox (`/bin/cat`, 202 KiB of text) and the 790 KiB `syscall_testing` cost
+the same. The baseline read the ELF header, the program headers and each
+PT_LOAD with one message apiece: 1 + 1 + 2 for the executable and 1 + 1 + 4
+for the interpreter, 10 per spawn. The loader now reads the first 1 KiB of
+each image, which holds the ELF header and the program headers, with one
+message, and all PT_LOADs whose file ranges follow one another (at most a page
+apart) with one more, a buffer list scattering them to their segments:
+2 + 2 = 4 per spawn. A server that caps its replies (romfs replies with at most
+its receive buffer) still takes one message per piece, now for the whole
+image rather than per segment.
+
+`spawn-storm` requires `loader.image_msgs_max` <= 4 (`SPAWN_IMAGE_MSGS_MAX`
+in `tests/userland/vfs.c`): no spawn since boot, the boot servers included,
+may take more.
+
+```perf-evidence
+claim: a spawn reads its executable and interpreter from the boot cpio with 4 messages instead of 10
+metric: operation count: _IO_READ messages per spawned image (loader.image_msgs delta / loader.images delta, and loader.image_msgs_max)
+command: CPUS=4 scripts/qemu-regress.sh --mode spawn-storm --keep-logs --timeout 600 (spawn_storm: loader line)
+config: qemu-system-riscv64 8.2.2 virt, 4 vCPU, 256 MB, TCG, bundled OpenSBI, configs/defconfig; 1620 image loads in the storm, /bin/syscall_testing (790 KiB, 781 KiB of text) by default and the /bin/cat residents under --procs
+baseline: 16200 messages for 1620 loads, 10.00 per spawn, loader.image_msgs_max 10 (one message per header and per PT_LOAD)
+result: 6480 messages for 1620 loads, 4.00 per spawn, loader.image_msgs_max 4
+rollback-threshold: any spawn from the boot cpio taking more than 4 messages (spawn-storm fails)
+```
+
+### Spawn TLB shootdowns
+
+Every PTE change roottask makes to a spawn's address space while loading it
+(the PT_LOAD and stack mappings, the `mprotect` that takes the text from
+writable to executable) is a window that needs a TLB flush, and each used to
+send the flush to every other online hart and wait for them
+(`cpu_tlb_flush_complete`). The text `mprotect` also broadcast a `fence.i`,
+and the loader's `msync(MS_INVALIDATE_ICACHE)` after it a second one. The
+`tlb.load_*` and `icache.remote_syncs` keys of `/sys/kstats`
+(docs/kstats.md) count them, and `spawn-storm` prints them after its storm.
+
+While a process is being loaded the loader is its only thread, and a hart
+that is not running in its address space holds no translation of it, since
+`as_switch` flushes the whole TLB. So a change that frees no page (a MAP into
+empty slots, a PROT) now flushes only the harts running in that address space,
+usually none (a hart switching to it announces that in `pc_as_next`, fenced,
+before it writes satp, so it cannot slip past), and the flush of every hart is
+owed to the start
+(`mm_load_settle`, from `kext_process_startup` and the exec image swap), which
+pays it once together with the `fence.i` the text `mprotect`s owe. An UNMAP, a
+MAP over a mapped page and a refused call still flush every hart at once. The
+loader no longer sends the `msync`, and refuses the spawn when an `mprotect`
+fails rather than starting it with writable text.
+
+`spawn-storm` requires `tlb.load_over_half` not to rise over the storm: no
+load may take more remote shootdowns than half its windows. It also requires
+`tlb.load_shootdowns_max` to be at most 1, so no load since boot took more than
+the one flush of every hart at its start, and the storm's `tlb.load_icache` to
+rise by exactly its loads (none on one hart): each storm load writes no text,
+since its images are in memory before the storm, and maps text, so it owes the
+one `fence.i` broadcast at its start, and the total matches only if every load
+paid exactly that one. The kernel counts both per load (`mm_load_settle` in
+`kernel/ext/manipulate.c`), so neither bound needs a margin for the rest of the
+system. Of the 4.00 `icache.remote_syncs` per load the storm measures, that one
+is the load's; the other 3 come from the child's own run after its start, its
+dynamic linker's `mprotect`s, and are printed but not bounded. A cold load,
+which writes an image's text for the first time, fences once per run of text
+pages it writes and is not bounded: `tlb.load_icache_max` reached 9 for the
+first process of the boot and 5 for two later first loads of an image.
+
+```perf-evidence
+claim: a spawn sends one remote TLB shootdown instead of one per page-table window, and its fence.i broadcasts drop from one per text segment and msync to one per load
+metric: operation count: tlb.load_shootdowns and tlb.load_windows deltas per tlb.load_starts delta, tlb.load_shootdowns_max, tlb.load_over_half; icache.remote_syncs delta per load (the whole system's, so it includes the child's own run, its dynamic linker's mprotect of libc.so among it)
+command: CPUS=4 scripts/qemu-regress.sh --mode spawn-storm --keep-logs --timeout 600 (spawn_storm: tlb line)
+config: qemu-system-riscv64 8.2.2 virt, 4 vCPU, 256 MB, TCG, bundled OpenSBI, configs/defconfig; 1620 loads in the storm
+baseline: 32414 windows and 32414 remote shootdowns for 1620 loads, 20.00 of each per load, tlb.load_shootdowns_max 21; icache.remote_syncs 9.00 per load
+result: 32414 windows and 1620 remote shootdowns, 20.00 windows and 1.00 shootdown per load, tlb.load_shootdowns_max 1, tlb.load_over_half 0; icache.remote_syncs 4.00 per load, of which tlb.load_icache 1.00 (1620 for the 1620 loads; the other 3 are the children's own dynamic linkers after their start)
+rollback-threshold: any load with more remote shootdowns than half its windows, tlb.load_shootdowns_max above 1, or a storm whose tlb.load_icache delta differs from its tlb.load_starts delta (spawn-storm fails)
+```
+
+The same counts on hardware (FU740) are not measured yet, nor the time a
+spawn saves there; both are open.
+
+### Image text per process
+
+Every process running `/bin/syscall_testing` runs three images: the
+executable (198 pages of text and read-only data), the dynamic linker
+`/lib/ld.so.1` (29) and `libc.so` (62), 292 read-only PT_LOAD pages listed
+counting the pages two segments share once per segment. `test_shared_text`
+(`tests/userland/shared-text.c`, run by the leak gate after killspawn) keeps
+8 children of the same binary alive together, has each report the physical
+page behind every one of its read-only PT_LOAD pages (`mem_offset`), and counts
+the pages the parent, running the same images, does not have: the text each
+child adds. It also reads one child's resident pages from `/proc/<pid>`
+(`DEVCTL_PROC_PAGEDATA`): all of them, and the private ones (anonymous
+mappings, which no other process maps), and the drop in `pa.free_bytes` per
+child.
+
+The loader used to copy the executable's and the dynamic linker's text into
+anonymous pages of each process. The dynamic linker mapped `libc.so` from the
+file, but every mapping of a boot cpio file got a cpio connection of its own,
+and with it a mapped-file object of its own (`servers/roottask/mem/vm-fd.c`),
+so no page of it was shared either; on top of that, `as_mmap` reserved an
+anonymous copy of every private file mapping for copy-on-write, a second 62
+pages per process for `libc.so`.
+
+Now the loader maps every read-only PT_LOAD the file covers whole from the
+file, privately (`image_map_text` in `servers/roottask/sys/loader-elf.c`). A
+private mapping of a file on a read-only file system finds the object that
+already holds the file, by server channel, device, inode, size and
+modification time, and closes the connection the server made for it
+(`vm_fd_find`); a read-only private mapping reserves no copy, which
+`privatize()` allocates if an `mprotect` makes the mapping writable. That
+`mprotect` used to set the write bit on the shared pages; it now gives the
+process its own copy first (`as_mprotect`), which the gate checks for the
+executable's text and for `libc.so`'s. While the process is loading, the
+kernel owes the fence.i of an executable map to the start (`mm_load_settle`),
+as it does for the text `mprotect` the copied segments needed, so a spawn
+still broadcasts 4 fence.i on average (`spawn-storm`, 4 vCPU). Mapping the
+text from the file leaves a spawn's TLB windows where they were: the storm
+still counts 32414 windows and 1620 remote shootdowns for 1620 loads, 20.00
+windows and one shootdown per load, as in the block above.
+
+A program run from the `/usr` romfs (the NVMe disk image) shares its text the
+same way: romfs answers roottask's `_IO_MMAP` by binding an OCB for the file to
+roottask's mapping connection (`fs_mmap` in `userland/romfs/main.c`, as
+`cpiofs_mmap` does), at most half of its 64 OCBs, so mappings never take the
+ones opens need. Without it every read-only segment of a romfs image paid a
+connect, an `_IO_MMAP` that failed ENOSYS and a disconnect, and was then copied.
+`test_shared_text_disk` (`tests/userland/shared-text.c`, in the exec suite)
+spawns two children of `/usr/bin/syscall_testing` in `syscall-testing-disk`
+and requires the second to add fewer than 10% of its text pages over the first:
+it measured 0 of 304, against 213 without `fs_mmap` (the executable's text; the
+dynamic linker and `libc.so` come from the boot cpio). Other modes have no copy on
+`/usr` and skip it.
+
+The leak gate requires that the 8 children add fewer than 10% of their
+8 x their text pages, and that one child hold at most 247 private pages beyond
+its executable's writable segments (`ST_PRIVATE_OVER_IMAGE_MAX`). A bound on
+the child's whole private count (668 when first measured, 898 with the text
+copied) moved with the test binary's own data and bss: adding the rt-abuse
+sources grew its bss by 275 pages and its private count to 943, while the
+count beyond the writable segments stayed at 247 on both builds (668 - 421 and
+943 - 696 pages).
+
+```perf-evidence
+claim: the read-only pages of a process's images are shared with every other process running them instead of copied into each
+metric: memory: text pages a child adds (its read-only PT_LOAD pages whose physical page the parent running the same images lacks, of 8 children x 292), private resident pages of one child (DEVCTL_PROC_PAGEDATA, anonymous mappings), pa.free_bytes drop per child
+command: scripts/qemu-regress.sh --mode leak-gate --laps 1 --keep-logs (shared_text: line)
+config: qemu-system-riscv64 8.2.2 virt, 1 vCPU, 256 MB, TCG, bundled OpenSBI, configs/defconfig; 8 children of /bin/syscall_testing --shared-text-child alive together
+baseline: 2336 of 2336 text pages added (100.0%), 292 per child; one child 960 resident pages, 898 private; pa.free_bytes 4211712 bytes (1028 pages) per child (two runs: 4213248 and 4211712)
+result: 0 of 2336 text pages added (0.0%); one child 960 resident pages, 668 private; pa.free_bytes 2762752 bytes (674 pages) per child (two runs, both the same)
+rollback-threshold: 10% of 8 x the text pages added, or more than 247 private pages in one child beyond its executable's writable PT_LOAD pages (leak-gate fails); measured 247 with 421 writable pages (668 private) and with 696 (943 private, text_pages=297, 0 of 2376 added)
+```
+
 ## Required Tests
 
 Add these under `tests/userland/`:
@@ -3891,7 +4478,7 @@ provenance block exist.
 | Scheduling order | fixed-priority and round-robin dispatch order under contention | `--mode rr-fairness` and `--mode sporadic-budget` check ordering and budget behavior on the named QEMU configuration; no hardware timing claim | experimental | realtime engineer |
 | Capability denial | withheld-capability and stale-handle requests return the documented error | `tests/userland/capgate.c` and `make check-cap-namespace` check denial functionally; no denial-latency block yet | experimental | IPC owner |
 | Timer expiry | timer expiry delivery and tickless idle wake | `tests/userland/timers.c` and `--mode tickless-idle` check expiry and idle behavior functionally; the timer-jitter block above is the only measured timer row | experimental | realtime engineer |
-| Fault recovery | user fault, malformed capability, and illegal private call handled without widening authority | `--mode fault-recovery` smoke-tests four fault classes; no recovery-latency block yet | experimental | memory owner |
+| Fault recovery | user fault, malformed capability, and illegal private call handled without widening authority | `--mode fault-recovery` smoke-tests four fault classes; `--mode rt-abuse` faults and restarts a server under load while a periodic task's lateness stays within its QEMU functional budget (the abuse blocks above); no recovery-latency block yet | experimental | memory owner |
 
 ## Runtime Footprint Gate
 

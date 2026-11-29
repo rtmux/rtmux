@@ -1,0 +1,228 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * The per-process interrupt list (kernel/irq/owner.c) over stubbed kernel
+ * types: link and unlink, a detach by id, a thread teardown's release and
+ * hand-over of process-wide entries, and a detach racing a teardown, where each
+ * entry must be released exactly once and the loser must see ESRCH.
+ */
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+#define INTERRUPT_OWNER_HOST_TEST
+#define rdecl
+#define EOK 0
+#define RTMUX_INTR_FLAGS_PROCESS 0x04U /* internal/include/sys/rtmux-core.h */
+#define NENT 16
+
+typedef struct {
+    pthread_mutex_t m;
+    _Atomic(int) holder; /* tag of the holding thread, 0 when free */
+} kspinlock_t;
+typedef struct thread {
+    int tid;
+} thread_t;
+typedef struct interrupt_entry {
+    int id;
+    thread_t *thread;
+    unsigned flags;
+} interrupt_t;
+typedef struct process {
+    kspinlock_t vec_slock;
+    interrupt_t *interrupts;
+    unsigned num_active_threads;
+    thread_t *valid_thp;
+} process_t;
+typedef struct interrupt_soul {
+    interrupt_t entry;
+    interrupt_t *proc_next;
+    interrupt_t **proc_pprev;
+} interrupt_soul_t;
+#define INTR_SOUL(itp) ((interrupt_soul_t *) (void *) (itp))
+
+static _Thread_local int self_tag;
+
+static void kspinlock_lock(kspinlock_t *l)
+{
+    pthread_mutex_lock(&l->m);
+    atomic_store(&l->holder, self_tag);
+}
+
+static void kspinlock_unlock(kspinlock_t *l)
+{
+    assert(atomic_load(&l->holder) == self_tag);
+    atomic_store(&l->holder, 0);
+    pthread_mutex_unlock(&l->m);
+}
+
+static interrupt_soul_t souls[NENT];
+static atomic_int released[NENT];
+static process_t *release_prp;
+
+/* Released with the owner's list lock dropped, once per entry. */
+static void interrupt_release(process_t *prp, interrupt_t *itp)
+{
+    interrupt_soul_t *isp = INTR_SOUL(itp);
+
+    assert(prp == release_prp);
+    assert(atomic_load(&prp->vec_slock.holder) != self_tag);
+    assert(!isp->proc_pprev);
+    atomic_fetch_add(&released[isp - souls], 1);
+}
+
+void interrupt_proc_link(process_t *prp, interrupt_t *itp);
+int interrupt_detach_entry(process_t *prp, unsigned index);
+void interrupt_detach_owned(process_t *prp, thread_t *thp);
+
+#include "../../kernel/irq/owner.c"
+
+static process_t proc = {.vec_slock = {.m = PTHREAD_MUTEX_INITIALIZER}};
+static thread_t thr[2] = {{1}, {2}};
+
+/* Attach n entries; entry i gets id 10 + i, bound to thread owner(i). */
+static void attach(unsigned n, thread_t *(*owner)(unsigned), unsigned pflags)
+{
+    memset(souls, 0, sizeof souls);
+    for (unsigned i = 0; i < NENT; i++)
+        atomic_store(&released[i], 0);
+    proc.interrupts = NULL;
+    release_prp = &proc;
+    for (unsigned i = 0; i < n; i++) {
+        souls[i].entry.id = (int) (10 + i);
+        souls[i].entry.thread = owner(i);
+        souls[i].entry.flags = (i & 1) ? pflags : 0;
+        interrupt_proc_link(&proc, &souls[i].entry);
+    }
+}
+
+static thread_t *alternate(unsigned i)
+{
+    return &thr[(i >> 1) & 1];
+}
+
+static unsigned list_len(void)
+{
+    unsigned n = 0;
+    interrupt_t **pp = &proc.interrupts;
+
+    for (interrupt_t *itp = proc.interrupts; itp;
+         itp = INTR_SOUL(itp)->proc_next) {
+        assert(INTR_SOUL(itp)->proc_pprev == pp);
+        pp = &INTR_SOUL(itp)->proc_next;
+        n++;
+    }
+    return n;
+}
+
+/* A detach releases its entry once; the second claimant sees ESRCH, as does an
+ * id the process never attached. Unlinking the head, the middle and the tail
+ * keeps the back links consistent.
+ */
+static void test_detach_entry(void)
+{
+    attach(5, alternate, 0);
+    assert(list_len() == 5);
+    assert(interrupt_detach_entry(&proc, 12) == EOK); /* middle */
+    assert(released[2] == 1 && list_len() == 4);
+    assert(interrupt_detach_entry(&proc, 12) == ESRCH);
+    assert(released[2] == 1);
+    assert(interrupt_detach_entry(&proc, 14) == EOK); /* head: linked last */
+    assert(interrupt_detach_entry(&proc, 10) == EOK); /* tail */
+    assert(list_len() == 2);
+    assert(interrupt_detach_entry(&proc, 99) == ESRCH);
+    assert(interrupt_detach_entry(&proc, 11) == EOK);
+    assert(interrupt_detach_entry(&proc, 13) == EOK);
+    assert(proc.interrupts == NULL);
+    for (unsigned i = 0; i < 5; i++)
+        assert(released[i] == 1);
+}
+
+/* A thread teardown with other threads still active releases that thread's
+ * entries except a process-wide one, which moves to valid_thp; the last
+ * thread's teardown releases every entry left. A detach after either finds
+ * nothing.
+ */
+static void test_detach_owned(void)
+{
+    attach(8, alternate, RTMUX_INTR_FLAGS_PROCESS);
+    proc.num_active_threads = 1;
+    proc.valid_thp = &thr[1];
+    interrupt_detach_owned(&proc, &thr[0]);
+    /* thr[0] owns 0, 1, 4, 5; 1 and 5 are process-wide. */
+    assert(released[0] == 1 && released[4] == 1);
+    assert(released[1] == 0 && released[5] == 0);
+    assert(souls[1].entry.thread == &thr[1] &&
+           souls[5].entry.thread == &thr[1]);
+    assert(list_len() == 6);
+    assert(interrupt_detach_entry(&proc, 10) == ESRCH);
+
+    proc.num_active_threads = 0;
+    interrupt_detach_owned(&proc, &thr[1]);
+    assert(proc.interrupts == NULL);
+    for (unsigned i = 0; i < 8; i++)
+        assert(released[i] == 1);
+    assert(interrupt_detach_entry(&proc, 11) == ESRCH);
+}
+
+struct racer {
+    unsigned n;
+    int ok, esrch;
+};
+
+static void *detacher(void *arg)
+{
+    struct racer *r = arg;
+
+    self_tag = 2;
+    for (unsigned i = 0; i < r->n; i++) {
+        int e = interrupt_detach_entry(&proc, 10 + i);
+
+        if (e == EOK)
+            r->ok++;
+        else if (e == ESRCH)
+            r->esrch++;
+    }
+    return NULL;
+}
+
+static thread_t *first(unsigned i)
+{
+    (void) i;
+    return &thr[0];
+}
+
+/* A detach racing the last thread's teardown: every entry is released once, by
+ * whichever claims it first, and the detach gets ESRCH for each it lost.
+ */
+static void test_detach_races_teardown(void)
+{
+    for (int round = 0; round < 2000; round++) {
+        struct racer r = {.n = NENT};
+        pthread_t t;
+
+        attach(NENT, first, 0);
+        proc.num_active_threads = 0;
+        assert(pthread_create(&t, NULL, detacher, &r) == 0);
+        interrupt_detach_owned(&proc, &thr[0]);
+        pthread_join(t, NULL);
+        assert(proc.interrupts == NULL);
+        assert(r.ok + r.esrch == NENT);
+        for (unsigned i = 0; i < NENT; i++)
+            assert(released[i] == 1);
+    }
+}
+
+int main(void)
+{
+    self_tag = 1;
+    test_detach_entry();
+    test_detach_owned();
+    test_detach_races_teardown();
+    puts("interrupt-owner: PASS");
+    return 0;
+}

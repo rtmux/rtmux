@@ -8,6 +8,10 @@
 #include <core/globals.h>
 #include <sys/procmsg.h>
 
+/* Load accounting of a process's address space (kernel/ext/manipulate.c). */
+void mm_load_begin(process_t *prp);
+void mm_load_settle(process_t *prp);
+
 
 struct kcall_args_process_create {
     pid_t parent_pid;
@@ -109,6 +113,21 @@ static unsigned process_clear_as_bindings(process_t *target)
     return visited;
 }
 
+/* Every process created here holds one notification_souls reservation for its
+ * termination notice (PROC_CODE_TERM for its pid), the event that drives
+ * roottask's cleanup of it: the last-thread notice of thread_destroy, the
+ * detach of a debugger from it while it is stopped and terminating, and the
+ * reap kext_process_destroy hands roottask when it reparents it as a zombie.
+ * They go out with sigevent_notification_roottask_reserved, which coalesces
+ * them into one queued entry per pid, so the one reservation covers them and
+ * none can be lost for want of a soul. The reservation goes with the soul.
+ */
+static void process_soul_free(process_t *prp)
+{
+    object_free(NULL, &process_souls, prp);
+    object_unreserve(&notification_souls);
+}
+
 /* kext_process_create — allocate and initialize a new process_t.
  *
  * Allocates a process soul, creates its address space, inherits the parent's
@@ -167,8 +186,14 @@ void kext_process_create(void *data)
     }
     kspinlock_unlock(&process_vector_slock);
 
-    /* Alloc a process entry. */
+    /* Alloc a process entry, with the soul of its termination notice. */
+    if (!object_reserve(&notification_souls)) {
+        process_unpin(parent);
+        kcall_err(act, ENOMEM);
+        return;
+    }
     if (!(prp = object_alloc(NULL, &process_souls))) {
+        object_unreserve(&notification_souls);
         process_unpin(parent);
         kcall_err(act, ENOMEM);
         return;
@@ -186,7 +211,7 @@ void kext_process_create(void *data)
     prp->as_borrow_closed = false;
     if (rtmux_cap_table_init(&prp->endpoint_caps, prp->endpoint_cap_slots,
                              RTMUX_PROCESS_ENDPOINT_CAP_SLOTS) != EOK) {
-        object_free(NULL, &process_souls, prp);
+        process_soul_free(prp);
         process_unpin(parent);
         kcall_err(act, ENOMEM);
         return;
@@ -201,7 +226,7 @@ void kext_process_create(void *data)
 
     /* Allocate a vector for 1 thread but don't get a thread entry. */
     if (vector_add(&prp->threads, NULL, 1) == -1) {
-        object_free(NULL, &process_souls, prp);
+        process_soul_free(prp);
         process_unpin(parent);
         kcall_err(act, ENOMEM);
         return;
@@ -212,7 +237,7 @@ void kext_process_create(void *data)
     if ((pid = vector_add(&process_vector, prp, 0)) == -1) {
         kspinlock_unlock(&process_vector_slock);
         vector_free(&prp->threads);
-        object_free(NULL, &process_souls, prp);
+        process_soul_free(prp);
         process_unpin(parent);
         kcall_err(act, ENOMEM);
         return;
@@ -228,11 +253,12 @@ void kext_process_create(void *data)
         vector_rem(&process_vector, PINDEX(pid));
         kspinlock_unlock(&process_vector_slock);
         vector_free(&prp->threads);
-        object_free(NULL, &process_souls, prp);
+        process_soul_free(prp);
         process_unpin(parent);
         kcall_err(act, status);
         return;
     }
+    mm_load_begin(prp);
 
     /* Inherit parents information */
     kspinlock_lock(&cred_slock);
@@ -480,9 +506,25 @@ void kext_process_destroy(void *data)
         ++proc->num_processes;
         process_child_locks_unlock(prp, proc);
 
+        /* The reap this took on itself goes straight to roottask's process
+         * channel: sigevent_proc resolves ROOTTASK_COID through the unwired
+         * kernel_threads_prp and fails (ESRCH), and with ZOMBIE already cleared
+         * nothing else would ever reap the child. It draws on the soul the
+         * child has held since kext_process_create, so it cannot fail for want
+         * of one.
+         */
         if (send_event) {
+            int nrc;
+
             (*proc_hooks->proc_threads_destroyed)(child, &ev);
-            sigevent_proc(&ev);
+            nrc = sigevent_notification_roottask_reserved(
+                ev.sigev_code, (unsigned) ev.sigev_priority,
+                (uintptr_t) ev.sigev_value.sival_int);
+            if (nrc != EOK)
+                kprintf(
+                    "process_destroy: pid %d: reap notification for child %d "
+                    "failed (%d)\n",
+                    (int) pid, (int) ev.sigev_value.sival_int, nrc);
         }
         /* Loop might take a while - give intr queue a chance to drain. */
         KEXT_PREEMPT(act);
@@ -662,6 +704,7 @@ void kext_process_destroy(void *data)
      */
     cap_revoke_object_all_tables(prp);
     object_free(NULL, &process_souls, prp);
+    object_unreserve(&notification_souls); /* see process_soul_free */
     SETKSTATUS(act, 1);
 }
 
@@ -804,6 +847,7 @@ void kext_process_startup(void *data)
             extern void mm_roottask_view_remove(process_t *);
             mm_roottask_view_remove(prp);
         }
+        mm_load_settle(prp);
         if (thread_set_as_prp(thp, prp) != EOK)
             crash();
         cpu_thread_enter_umode(thp);
@@ -1251,6 +1295,7 @@ static void exec_commit(thread_t *act,
          */
         mm_roottask_view_remove(prp);
     }
+    mm_load_settle(prp);
     cpu_thread_enter_umode(cthp);
     SETKSTATUS(act, EOK);
 }
@@ -1364,14 +1409,6 @@ static inline uint64_t pshut_ticks(void)
     return cpu_clock_ticks();
 }
 
-/* Cycles to ns without forming cyc * 1e9, which wraps past about 1.8e10 cycles:
- * whole seconds first, then the remainder, which is below cps.
- */
-static uint64_t pshut_ns(uint64_t cyc, uint64_t cps)
-{
-    return cyc / cps * 1000000000ULL + cyc % cps * 1000000000ULL / cps;
-}
-
 /* Print the teardown cost in ns. Called throttled from clock_handler next to
  * nonpreempt_report(), outside any lock.
  */
@@ -1396,10 +1433,10 @@ void process_shutdown_report(void)
         "total_avg_ns=%llu total_max_ns=%llu\n",
         (unsigned long long) n, (unsigned long long) (visit_sum / n),
         (unsigned long long) visit_max,
-        (unsigned long long) pshut_ns(unbind_sum / n, cps),
-        (unsigned long long) pshut_ns(unbind_max, cps),
-        (unsigned long long) pshut_ns(total_sum / n, cps),
-        (unsigned long long) pshut_ns(total_max, cps));
+        (unsigned long long) cycles_to_ns(unbind_sum / n, cps),
+        (unsigned long long) cycles_to_ns(unbind_max, cps),
+        (unsigned long long) cycles_to_ns(total_sum / n, cps),
+        (unsigned long long) cycles_to_ns(total_max, cps));
 }
 #else
 static inline uint64_t pshut_ticks(void)
@@ -1853,8 +1890,10 @@ void kext_signal_deliver(void *arg)
  * Called from lifecycle.c:thread_destroy when the last live thread in a process
  * is removed. The job is purely to compose a sigevent that tells proc service
  * "pid X is now zero-thread; please run termination cleanup". The caller
- * (lifecycle.c) calls sigevent_proc(&ev) immediately after, which delivers the
- * notification to ROOTTASK_COID.
+ * (lifecycle.c, kext_debug_detach, and kext_process_destroy for a zombie child
+ * it hands to roottask) delivers it with
+ * sigevent_notification_roottask_reserved: sigevent_proc cannot reach
+ * ROOTTASK_COID.
  *
  * The PROC_CODE_TERM constant matches servers/roottask/proc/private.h:
  *   PROC_CODE_TERM = SI_MINAVAIL + 1

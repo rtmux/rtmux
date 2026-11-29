@@ -2245,7 +2245,7 @@ if ! awk '
     in_destroy && /proc_threads_destroyed\(prp, &ev\);/ && saw_notify_t0 {
         saw_notify_fill = NR
     }
-    in_destroy && /nrc = sigevent_notification_roottask\(/ &&
+    in_destroy && /nrc = sigevent_notification_roottask_reserved\(/ &&
         saw_notify_fill {
         saw_notify_send = NR
     }

@@ -1,0 +1,61 @@
+# Run one suite mode many times in a single boot.
+#
+# Not a pull-request gate: a lap leg runs for about an hour. It shows that a
+# suite can be repeated without a reboot, which is the state a long-running
+# system is in: a case that only passes on a fresh boot fails a later lap. The
+# full suite (syscall-testing, the nightly default) also compares the kernel's
+# live gauges between laps, so a leak fails it; a named mode's laps rerun the
+# mode as a fresh child each time and check only its exit status. On demand:
+# any suite mode and lap count.
+name: Laps
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'qemu-regress.sh suite mode'
+        default: 'syscall-testing'
+      laps:
+        description: 'Laps in one boot'
+        default: '20'
+
+concurrency:
+  group: laps-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  laps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rtmux
+      - run: make defconfig
+      - name: Build
+        run: make -j"$(nproc)"
+      - name: Laps
+        env:
+          LAPS_MODE: ${{ inputs.mode || 'syscall-testing' }}
+          LAPS: ${{ inputs.laps || '20' }}
+        run: |
+          case "$LAPS" in ''|*[!0-9]*|????*) echo "laps must be 1 to 3 digits" >&2; exit 2 ;; esac
+          LAPS=$((10#$LAPS))
+          # A syscall-testing lap took 228 s in one 20-lap boot (76 min); 300 s a
+          # lap leaves a third in hand, and 30 laps then fit the job's 180 minutes.
+          if [ "$LAPS" -lt 1 ] || [ "$LAPS" -gt 30 ]; then
+              echo "laps must be 1 to 30" >&2
+              exit 2
+          fi
+          case "$LAPS_MODE" in ''|*[!a-z0-9-]*) echo "bad mode" >&2; exit 2 ;; esac
+          make check-laps LAPS="$LAPS" LAPS_MODE="$LAPS_MODE" LAPS_TIMEOUT=$((LAPS * 300))
+      - if: failure() || cancelled()
+        uses: ./.github/actions/upload-logs
+        with:
+          name: laps-logs

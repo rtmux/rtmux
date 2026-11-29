@@ -132,6 +132,9 @@ static int fastmsg_native_cap_install_buffer(thread_t *sender,
     struct _io_native_hdr *hdr;
     rtmux_cap_transfer_t xfers[RTMUX_CAP_TRANSFER_MAX];
     rtmux_cap_t out[RTMUX_CAP_TRANSFER_MAX];
+    const void *objects[RTMUX_CAP_TRANSFER_MAX];
+    uint64_t contexts[RTMUX_CAP_TRANSFER_MAX];
+    bool cross = receiver->process != sender->process;
     bool all_optional = true;
     uint16_t i;
     int ret;
@@ -167,9 +170,9 @@ static int fastmsg_native_cap_install_buffer(thread_t *sender,
         if ((hdr->xfers[i].flags & _IO_NATIVE_CAP_XFER_OPTIONAL) == 0)
             all_optional = false;
     }
-    ret = rtmux_cap_transfer_to(&sender->process->endpoint_caps,
-                                &receiver->process->endpoint_caps, xfers, out,
-                                hdr->nxfers);
+    ret = rtmux_cap_transfer_to_ctx(&sender->process->endpoint_caps,
+                                    &receiver->process->endpoint_caps, xfers,
+                                    out, hdr->nxfers, objects, contexts);
     if (ret != EOK) {
         /* An all-optional transfer that will not fit in the receiver's table is
          * dropped, not fatal: the reply is delivered with no caps installed
@@ -183,6 +186,18 @@ static int fastmsg_native_cap_install_buffer(thread_t *sender,
         return ret;
     }
 
+    /* A gating cap that reached another process makes it a holder of the
+     * channel, so the channel's destroy revokes it there. The transfer read
+     * each cap's context under the table locks it held; any other cap costs one
+     * compare here.
+     */
+    if (cross) {
+        for (i = 0; i < hdr->nxfers; i++) {
+            if (rtmux_cap_context_is_channel_gate(contexts[i]))
+                global_channel_gate_transferred(receiver->process, objects[i],
+                                                contexts[i]);
+        }
+    }
     for (i = 0; i < hdr->nxfers; i++)
         hdr->xfers[i].id = out[i];
     tx->hdr = hdr;

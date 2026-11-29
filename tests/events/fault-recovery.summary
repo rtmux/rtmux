@@ -1,0 +1,13 @@
+lines 249
+category diagnostic 68
+category fault 33
+category recovery 8
+kind kernel/ecall 17
+kind kernel/enable_mmu 1
+kind kernel/fdt 2
+kind kernel/initramfs 62
+kind kernel/user fault 16
+kind roottask/bootimage 1
+kind roottask/sync 2
+kind userland/fault-event 8
+skipped 140

@@ -1,0 +1,356 @@
+{
+  "events": {
+    "kernel/FATAL": {
+      "category": "fault",
+      "fields": [
+        "a0",
+        "active",
+        "cpu",
+        "flags",
+        "new",
+        "pid",
+        "runcpu",
+        "sp",
+        "state",
+        "thp",
+        "tid",
+        "tp",
+        "type"
+      ],
+      "variants": {
+        "FATAL: __kernel_restore PC=0!": [
+          "cpu",
+          "thp"
+        ],
+        "FATAL: __kernel_restore S-mode return with broken ctx!": [
+          "cpu",
+          "sp",
+          "thp",
+          "tp"
+        ],
+        "FATAL: __kernel_restore U-mode return with kernel PC!": [
+          "cpu",
+          "thp"
+        ],
+        "FATAL: __kernel_restore bad ptr! (expected kernel address)": [
+          "a0"
+        ],
+        "FATAL: __kernel_restore corrupted sstatus 0x !": [
+          "cpu",
+          "thp"
+        ],
+        "FATAL: __thread_destroy(-1) called by": [
+          "pid",
+          "tid"
+        ],
+        "FATAL: cpu_idle picked thread process=NULL": [
+          "cpu",
+          "tid"
+        ],
+        "FATAL: mark_running process=NULL": [
+          "cpu",
+          "new",
+          "state",
+          "tid",
+          "type"
+        ],
+        "FATAL: thread exited without __exitfunc set (arg= )": [
+          "cpu",
+          "pid",
+          "tid"
+        ],
+        "FATAL: thread_destroy claim stuck": [
+          "flags",
+          "pid",
+          "state",
+          "thp",
+          "tid"
+        ],
+        "FATAL: thread_destroy dead stuck active on hart": [
+          "pid",
+          "thp",
+          "tid"
+        ],
+        "FATAL: thread_destroy stuck active on hart (in_kcall= , )": [
+          "pid",
+          "runcpu",
+          "state",
+          "thp",
+          "tid"
+        ],
+        "FATAL: thread_detach destroy claim stuck": [
+          "tid"
+        ],
+        "FATAL: thread_join destroy claim stuck": [
+          "tid"
+        ],
+        "FATAL: unready_release non-active": [
+          "active",
+          "thp"
+        ]
+      }
+    },
+    "kernel/XFER fault": {
+      "category": "fault",
+      "fields": [
+        "cpu",
+        "sepc",
+        "stval",
+        "scause",
+        "flags",
+        "pid",
+        "tid"
+      ],
+      "variants": {
+        "XFER fault: ( )": [
+          "cpu",
+          "flags",
+          "pid",
+          "scause",
+          "sepc",
+          "stval",
+          "tid"
+        ]
+      }
+    },
+    "kernel/ecall": {
+      "category": "fault",
+      "fields": [
+        "sepc",
+        "tid",
+        "a0",
+        "a1",
+        "a2"
+      ],
+      "variants": {
+        "ecall: ( )": [
+          "a0",
+          "a1",
+          "a2"
+        ],
+        "ecall: cpu thread has NULL process (teardown race), redispatching": [
+          "tid"
+        ],
+        "ecall: invalid syscall from": [
+          "sepc"
+        ]
+      }
+    },
+    "kernel/fpu_souls exhausted": {
+      "category": "task",
+      "fields": [
+        "pid",
+        "tid"
+      ],
+      "variants": {
+        "fpu_souls exhausted": [
+          "pid",
+          "tid"
+        ]
+      }
+    },
+    "kernel/hartwatch": {
+      "category": "watchdog",
+      "fields": [
+        "t",
+        "pid",
+        "tid"
+      ],
+      "variants": {
+        "hartwatch: hart silent for ms, last timer progress at ms, active": [
+          "pid",
+          "t",
+          "tid"
+        ]
+      }
+    },
+    "kernel/irqoff": {
+      "category": "scheduler",
+      "fields": [
+        "cpu",
+        "count",
+        "max_ns",
+        "max_class",
+        "p99_ns"
+      ],
+      "variants": {
+        "irqoff:": [
+          "count",
+          "cpu",
+          "max_class",
+          "max_ns",
+          "p99_ns"
+        ]
+      }
+    },
+    "kernel/liveness": {
+      "category": "watchdog",
+      "fields": [
+        "chid",
+        "obj"
+      ],
+      "variants": {
+        "liveness: pid tid ms": [
+          "chid",
+          "obj"
+        ]
+      }
+    },
+    "kernel/pshut": {
+      "category": "task",
+      "fields": [
+        "count",
+        "visited_avg",
+        "visited_max",
+        "unbind_avg_ns",
+        "unbind_max_ns",
+        "total_avg_ns",
+        "total_max_ns"
+      ],
+      "variants": {
+        "pshut:": [
+          "count",
+          "total_avg_ns",
+          "total_max_ns",
+          "unbind_avg_ns",
+          "unbind_max_ns",
+          "visited_avg",
+          "visited_max"
+        ]
+      }
+    },
+    "kernel/rt-heap": {
+      "category": "fault",
+      "fields": [
+        "ctx",
+        "call",
+        "cpu",
+        "size",
+        "site"
+      ],
+      "variants": {
+        "rt-heap: realtime-path allocation :": [
+          "call",
+          "cpu",
+          "ctx",
+          "site",
+          "size"
+        ]
+      }
+    },
+    "kernel/user fault": {
+      "category": "fault",
+      "fields": [
+        "pid",
+        "tid",
+        "signo",
+        "code",
+        "fltno",
+        "addr",
+        "ip"
+      ],
+      "variants": {
+        "user fault:": [
+          "addr",
+          "code",
+          "fltno",
+          "ip",
+          "pid",
+          "signo",
+          "tid"
+        ]
+      }
+    },
+    "roottask/SPAWN_EXEC": {
+      "category": "task",
+      "fields": [
+        "pid",
+        "nd"
+      ],
+      "variants": {
+        "SPAWN_EXEC:": [
+          "nd",
+          "pid"
+        ]
+      }
+    },
+    "roottask/proc_exit": {
+      "category": "task",
+      "fields": [
+        "pid",
+        "status"
+      ],
+      "variants": {
+        "proc_exit:": [
+          "pid",
+          "status"
+        ]
+      }
+    },
+    "roottask/proc_terminate": {
+      "category": "task",
+      "fields": [
+        "pid"
+      ],
+      "variants": {
+        "proc_terminate: abnormal cleanup": [
+          "pid"
+        ],
+        "proc_terminate: cleanup done": [
+          "pid"
+        ],
+        "proc_terminate: reaped": [
+          "pid"
+        ]
+      }
+    },
+    "roottask/version skew": {
+      "category": "loader",
+      "fields": [
+        "kernel",
+        "roottask"
+      ],
+      "variants": {
+        "version skew:": [
+          "kernel",
+          "roottask"
+        ]
+      }
+    },
+    "userland/fault-event": {
+      "category": "recovery",
+      "fields": [
+        "event_id",
+        "severity",
+        "subject",
+        "cause",
+        "action",
+        "authority_delta"
+      ]
+    },
+    "userland/critical-task": {
+      "category": "scheduler",
+      "fields": [
+        "phase",
+        "pid",
+        "priority",
+        "period_ns",
+        "periods",
+        "budget_ns",
+        "after_recovery",
+        "misses",
+        "max_ns",
+        "window_max_ns"
+      ]
+    },
+    "userland/kernel-alive": {
+      "category": "watchdog",
+      "fields": [
+        "harts",
+        "answered",
+        "gauges"
+      ]
+    }
+  },
+  "format": 1
+}

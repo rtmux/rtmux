@@ -77,6 +77,31 @@
 static unsigned dropped_events;
 static unsigned dropped_buffers;
 
+/* Make the buffer the ring has just advanced onto start from empty. Caller
+ * holds trace_masks.state_spin and not b_p's spin.
+ *
+ * In ring mode the writer overwrites the oldest buffer, so it always starts
+ * empty. A linear-mode buffer the consumer has drained (FLUSH cleared) still
+ * carries the count, tail and sequence number of its previous fill: nothing
+ * else resets them. Left as is, the writer appends after the stale events, and
+ * once every buffer has been filled to max_events each later lap puts one event
+ * in a buffer and flushes it. The ring then holds one event per buffer, the
+ * writer comes back to a still-undrained buffer after as many events as there
+ * are buffers, and _TRACE_CLR_BUFF discards it. A burst loses its first events
+ * that way, which for the lkl-measure windows is the BEGIN marker a windowed
+ * consumer keys on. A linear-mode buffer still flagged FLUSH has not been
+ * drained and is left for the event path to skip or drop, as before.
+ */
+static void trace_rearm(tracebuf_t *b_p)
+{
+    SPINLOCK(&b_p->h.spin);
+    if (trace_masks.ring_mode || !(b_p->h.flags & _TRACE_FLAGS_FLUSH)) {
+        b_p->h.tail_ptr = b_p->h.begin_ptr;
+        b_p->h.num_events = 0U;
+    }
+    SPINUNLOCK(&b_p->h.spin);
+}
+
 /* Triggers pseudo-interrupt handler */
 int em_event(tracebuf_t *t_b_p)
 {
@@ -444,6 +469,7 @@ int trace_flushbuffer(void)
                 privateptr->tracebuf = b_p;
 
                 SPINUNLOCK(&tracebuf->h.spin);
+                trace_rearm(b_p);
                 SPINUNLOCK(&trace_masks.state_spin);
 
                 memset(&force_emit, 0xff, sizeof(force_emit));
@@ -1237,6 +1263,7 @@ begin:
             /* skip to next buffer */
             privateptr->tracebuf = t_b_p->h.next;
             SPINUNLOCK(&t_b_p->h.spin);
+            trace_rearm(privateptr->tracebuf);
             SPINUNLOCK(&trace_masks.state_spin);
             interrupt_enable_unnested();
             retry--;
@@ -1310,17 +1337,13 @@ begin:
         SPINLOCK(&trace_masks.state_spin);
         if (t_b_p == privateptr->tracebuf) {
             tracebuf_t *b_p = t_b_p->h.next;
-            SPINLOCK(&t_b_p->h.spin);
-            if (trace_masks.ring_mode) {
-                SPINLOCK(&b_p->h.spin);
-                b_p->h.tail_ptr = b_p->h.begin_ptr;
-                b_p->h.num_events = 0;
-                SPINUNLOCK(&b_p->h.spin);
-            } else if (want_emit) {
+            if (!trace_masks.ring_mode && want_emit) {
+                SPINLOCK(&t_b_p->h.spin);
                 t_b_p->h.flags |= _TRACE_FLAGS_FLUSH;
+                SPINUNLOCK(&t_b_p->h.spin);
             }
-            SPINUNLOCK(&t_b_p->h.spin);
             privateptr->tracebuf = b_p;
+            trace_rearm(b_p);
             SPINUNLOCK(&trace_masks.state_spin);
             memset(&force_emit, 0xff, sizeof(force_emit));
             if (want_emit) {

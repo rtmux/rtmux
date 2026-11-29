@@ -98,7 +98,13 @@ int hwres_proc_query_pid(pid_t pid,
 int hwres_proc_devno(char *name, dev_t *devno, int minor_request, int flags);
 
 /* proc-read.c */
+#define PROC_READV_MAX 16 /* buffers one proc_readv call fills */
 ssize_t proc_read(int fd, void *buff, ssize_t nbytes, off64_t off);
+ssize_t proc_readv(int fd,
+                   const iov_t *iov,
+                   int niov,
+                   off64_t off,
+                   unsigned *nmsg);
 
 /* loader-elf.c */
 struct loader_startup;
@@ -108,3 +114,6 @@ int elf_load(int fd,
              struct loader_startup *lsp,
              struct stat *stat,
              struct inheritance *parms);
+void loader_image_stats(unsigned long *loads,
+                        unsigned long *msgs,
+                        unsigned *msgs_max);

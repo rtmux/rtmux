@@ -22,6 +22,7 @@
         __interrupt_mask;
         __interrupt_unmask;
         __rtmux_mallocstats;
+        __rtmux_mallocstats_morecore;
         __rtmux_syschan_init;
         __sched_get;
         __sched_get_r;

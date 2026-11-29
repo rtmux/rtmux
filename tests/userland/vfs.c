@@ -1056,44 +1056,28 @@ void test_sysfs_open_stress(void)
     check(started == 2 && !st.bad[0] && !st.bad[1],
           "sysfs two clients each read their own file", detail);
 
-    /* A slot taken twice is freed twice or never: count what is left. */
-    while (nopen <= SYSFS_STRESS_SLOTS &&
-           (fds[nopen] = open("/sys/version", O_RDONLY)) >= 0)
-        nopen++;
-    snprintf(detail, sizeof detail, "%d opens succeeded, errno %d", nopen,
-             errno);
+    /* A slot taken twice is freed twice or never: count what is left. Another
+     * reader (a soak's census of /sys/kstats) may hold one for a moment, so a
+     * short count is retried; a lost slot stays lost.
+     */
+    for (int tries = 0; tries < 5; tries++) {
+        struct timespec nap = {.tv_nsec = 200000000L};
+
+        while (nopen <= SYSFS_STRESS_SLOTS &&
+               (fds[nopen] = open("/sys/version", O_RDONLY)) >= 0)
+            nopen++;
+        snprintf(detail, sizeof detail, "%d opens succeeded, errno %d", nopen,
+                 errno);
+        if (nopen >= SYSFS_STRESS_SLOTS || tries == 4)
+            break;
+        while (nopen > 0)
+            (void) close(fds[--nopen]);
+        (void) nanosleep(&nap, NULL);
+    }
     check(nopen == SYSFS_STRESS_SLOTS,
           "sysfs pool holds all its slots after the stress", detail);
     while (nopen > 0)
         (void) close(fds[--nopen]);
-}
-
-/* /sys/kstats: every line is key=value, each documented key appears exactly
- * once, and soul.thread.used moves by exactly one while a thread is alive.
- */
-static int kstats_read(int fd, char *buf, size_t cap)
-{
-    ssize_t n, total = 0;
-
-    if (lseek(fd, 0, SEEK_SET) != 0)
-        return -1;
-    while (total < (ssize_t) cap - 1 &&
-           (n = read(fd, buf + total, cap - 1 - (size_t) total)) > 0)
-        total += n;
-    buf[total < 0 ? 0 : total] = '\0';
-    return (int) total;
-}
-
-/* Value of "key" in a kstats snapshot, or -1 if absent. */
-static long kstats_get(const char *snap, const char *key)
-{
-    size_t klen = strlen(key);
-
-    for (const char *p = snap; *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : p + strlen(p)) {
-        if (!strncmp(p, key, klen) && p[klen] == '=')
-            return strtol(p + klen + 1, NULL, 10);
-    }
-    return -1;
 }
 
 static void *kstats_thread_body(void *arg)
@@ -1107,6 +1091,9 @@ static void *kstats_thread_body(void *arg)
     return NULL;
 }
 
+/* /sys/kstats: every line is key=value, each documented key appears exactly
+ * once, and soul.thread.used moves by exactly one while a thread is alive.
+ */
 static void test_sys_kstats(void)
 {
     static const char *const pools[] = {
@@ -1121,7 +1108,7 @@ static void test_sys_kstats(void)
     long base, during = -1, after = -1, live_base, live_during = -1;
     long tmo_base, tmo_during = -1, timer_base, timer_during = -1;
     long harts = sysconf(_SC_NPROCESSORS_ONLN);
-    int fd, bad = 0, lines = 0;
+    int fd, bad = 0, lines = 0, rt_heap;
 
     fd = open("/sys/kstats", O_RDONLY);
     if (fd < 0) {
@@ -1177,13 +1164,20 @@ static void test_sys_kstats(void)
     snprintf(key, sizeof key, "timer.%ld.intr", harts);
     if (harts < 1 || kstats_get(snap, key) != -1)
         bad++;
+    /* kheap.rt_allocs exists only in a kernel built with the realtime heap
+     * profile; the boot itself allocates, so kheap.allocs is never 0.
+     */
+    rt_heap = kstats_get(snap, "kheap.rt_allocs") >= 0;
     check(bad == 0 && kstats_get(snap, "pa.free_bytes") > 0 &&
+              kstats_get(snap, "kheap.allocs") > 0 &&
+              kstats_get(snap, "kheap.used_bytes") > 0 &&
               kstats_get(snap, "roottask.heap_used") > 0 &&
               kstats_get(snap, "roottask.heap_size") > 0 &&
               kstats_get(snap, "roottask.heap_largest") >= 0 &&
               kstats_get(snap, "pa.largest_free_run") >= 4096 &&
               kstats_get(snap, "pa.largest_free_run") % 4096 == 0 &&
               kstats_get(snap, "roottask.loader_context_bytes") >= 20480 &&
+              kstats_get(snap, "roottask.loader_context_failures") >= 0 &&
               kstats_get(snap, "vm.rollback_pages") >= 0 &&
               kstats_get(snap, "ioserv.disconnects") >= 0 &&
               kstats_get(snap, "thread.live") > 0 &&
@@ -1192,11 +1186,25 @@ static void test_sys_kstats(void)
               kstats_get(snap, "timeout.live") <= kstats_get(snap, "thread.live") &&
               kstats_get(snap, "prio.reply_depth") > 0 &&
               kstats_get(snap, "prio.reply_depth_overflow") >= 0 &&
+              kstats_get(snap, "channel.gate_overflows") >= 0 &&
               kstats_get(snap, "cpiofs.ocbs") > 0 &&
               kstats_get(snap, "cpiofs.ocb_mappings") >= 0 &&
               kstats_get(snap, "cpiofs.ocb_peak") > 0 &&
               kstats_get(snap, "mmapfd.zombies") >= 0 &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 16 + (size_t) harts),
+              kstats_get(snap, "loader.images") > 0 &&
+              kstats_get(snap, "loader.image_msgs") >= kstats_get(snap, "loader.images") &&
+              kstats_get(snap, "loader.image_msgs_max") > 0 &&
+              kstats_get(snap, "tlb.remote_shootdowns") >= 0 &&
+              kstats_get(snap, "tlb.load_starts") > 0 &&
+              kstats_get(snap, "tlb.load_windows") >= 0 &&
+              kstats_get(snap, "tlb.load_shootdowns") >= 0 &&
+              kstats_get(snap, "tlb.load_shootdowns_max") >= 0 &&
+              kstats_get(snap, "tlb.load_icache") >= 0 &&
+              kstats_get(snap, "tlb.load_icache_max") >= 0 &&
+              kstats_get(snap, "tlb.load_over_half") >= 0 &&
+              kstats_get(snap, "icache.remote_syncs") >= 0 &&
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 32 +
+                              (size_t) rt_heap + (size_t) harts),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");
 
@@ -10356,6 +10364,20 @@ void test_loader_share_gate(void)
         (void) waitpid(probe, NULL, 0);
 }
 
+/* Mark the cases above that make spawns fail for want of a loader context on
+ * purpose (the stuck spawns of test_loader_context_share, test_loader_share_gate
+ * and test_loader_context_hold): one line at each edge with roottask's exact
+ * count of such failures, so a soak (scripts/soak-check.py) can tell those from
+ * any other. Every spawn of the cases has ended at "end": their stuck spawns
+ * are joined, their helpers reaped.
+ */
+static void loader_share_window(const char *edge)
+{
+    printf("loader-share window %s failures=%ld\n", edge,
+           kstats_value("roottask.loader_context_failures"));
+    (void) fflush(stdout);
+}
+
 void test_spawn_concurrent_arg_max(void)
 {
     spawn_concurrent_arg_max(false);
@@ -13405,6 +13427,143 @@ static void spawn_storm_report_memory(unsigned residents)
     (void) close(fd);
 }
 
+/* The most messages roottask's loader may send to read in one spawn's image,
+ * the executable and its interpreter from the boot cpio: one for the headers
+ * and one for all the PT_LOADs, of each (docs/rt-budgets.md, "Spawn image
+ * read").
+ */
+#define SPAWN_IMAGE_MSGS_MAX 4
+
+/* Roottask's image-read counters (loader.* in /sys/kstats): ELF loads, the
+ * messages they sent to read the image in, and the most one load sent. False
+ * if /sys/kstats has no such keys.
+ */
+static bool spawn_storm_loader_stats(long *images, long *msgs, long *msgs_max)
+{
+    char snap[4096];
+    int fd = open("/sys/kstats", O_RDONLY);
+    bool ok = false;
+
+    if (fd < 0)
+        return false;
+    if (kstats_read(fd, snap, sizeof snap) > 0) {
+        *images = kstats_get(snap, "loader.images");
+        *msgs = kstats_get(snap, "loader.image_msgs");
+        *msgs_max = kstats_get(snap, "loader.image_msgs_max");
+        ok = *images >= 0 && *msgs >= 0 && *msgs_max >= 0;
+    }
+    (void) close(fd);
+    return ok;
+}
+
+/* The tlb.load_* counters of /sys/kstats: loaded processes started, the PTE
+ * changes of their loads that needed a TLB flush (windows), their remote
+ * shootdowns and fence.i broadcasts, the most shootdowns one load took and the
+ * loads that took more than half their windows; and the fence.i broadcasts of
+ * the whole system. False if /sys/kstats has no such keys.
+ */
+struct spawn_tlb {
+    long starts, windows, shootdowns, max, load_icache, over_half, icache;
+};
+
+static bool spawn_storm_tlb_stats(struct spawn_tlb *t)
+{
+    char snap[4096];
+    int fd = open("/sys/kstats", O_RDONLY);
+    bool ok = false;
+
+    if (fd < 0)
+        return false;
+    if (kstats_read(fd, snap, sizeof snap) > 0) {
+        t->starts = kstats_get(snap, "tlb.load_starts");
+        t->windows = kstats_get(snap, "tlb.load_windows");
+        t->shootdowns = kstats_get(snap, "tlb.load_shootdowns");
+        t->max = kstats_get(snap, "tlb.load_shootdowns_max");
+        t->load_icache = kstats_get(snap, "tlb.load_icache");
+        t->over_half = kstats_get(snap, "tlb.load_over_half");
+        t->icache = kstats_get(snap, "icache.remote_syncs");
+        ok = t->starts >= 0 && t->windows >= 0 && t->shootdowns >= 0 && t->max >= 0 &&
+             t->load_icache >= 0 && t->over_half >= 0 && t->icache >= 0;
+    }
+    (void) close(fd);
+    return ok;
+}
+
+/* The most remote TLB shootdowns one load may cost (docs/rt-budgets.md,
+ * "Spawn TLB shootdowns"): the one flush of every hart its start pays.
+ */
+#define SPAWN_SHOOTDOWNS_MAX 1
+
+/* Print the TLB windows, remote shootdowns and fence.i broadcasts of the loads
+ * since the t0 sample, and the fence.i broadcasts of the whole system per load
+ * over the same span (the loads' own and those of the children's own runs,
+ * unbounded). Bound the shootdowns of every load since boot at
+ * SPAWN_SHOOTDOWNS_MAX, and require each storm load to have paid exactly the
+ * fence.i broadcast its start owes: one per load with other harts online, none
+ * on one hart, where the start fences only its own. The storm's images are in
+ * memory before it, so none of its loads writes text pages that would need a
+ * broadcast of their own; every load maps text, so it owes the one at its start
+ * and the total equals the loads only if each paid exactly one.
+ */
+static void spawn_storm_check_tlb(const struct spawn_tlb *t0)
+{
+    struct spawn_tlb t;
+    char detail[96];
+    long n, shootdowns, icache, load_icache, owed;
+
+    if (!spawn_storm_tlb_stats(&t) || (n = t.starts - t0->starts) <= 0) {
+        test_fail("spawn_storm tlb shootdowns", "no tlb.load_* counts in /sys/kstats");
+        return;
+    }
+    shootdowns = t.shootdowns - t0->shootdowns;
+    icache = t.icache - t0->icache;
+    load_icache = t.load_icache - t0->load_icache;
+    printf("spawn_storm: tlb loads=%ld windows=%ld shootdowns=%ld load_icache=%ld icache=%ld "
+           "windows_per_load=%ld.%02ld shootdowns_per_load=%ld.%02ld "
+           "shootdowns_max=%ld over_half=%ld icache_per_load=%ld.%02ld\n",
+           n, t.windows - t0->windows, shootdowns, load_icache, icache,
+           (t.windows - t0->windows) / n, (t.windows - t0->windows) * 100 / n % 100,
+           shootdowns / n, shootdowns * 100 / n % 100, t.max, t.over_half - t0->over_half,
+           icache / n, icache * 100 / n % 100);
+    snprintf(detail, sizeof detail, "a load took %ld shootdowns, more than %d", t.max,
+             SPAWN_SHOOTDOWNS_MAX);
+    check(t.max <= SPAWN_SHOOTDOWNS_MAX, "spawn_storm tlb shootdowns per load", detail);
+    owed = sysconf(_SC_NPROCESSORS_ONLN) > 1 ? n : 0;
+    snprintf(detail, sizeof detail, "%ld loads paid %ld fence.i broadcasts, not %ld", n,
+             load_icache, owed);
+    check(load_icache == owed, "spawn_storm fence.i broadcasts per load", detail);
+
+    /* A load's PTE changes shoot down only the harts running in its address
+     * space and leave the rest to one flush at its start (docs/rt-budgets.md,
+     * "Spawn TLB shootdowns"): no load may take more than half its windows.
+     */
+    snprintf(detail, sizeof detail, "%ld loads took more shootdowns than half their windows",
+             t.over_half - t0->over_half);
+    check(t.over_half == t0->over_half, "spawn_storm tlb shootdowns batched per load", detail);
+}
+
+/* Print the image-read messages of the spawns since the images0/msgs0 sample
+ * and require that no spawn since boot took more than SPAWN_IMAGE_MSGS_MAX.
+ */
+static void spawn_storm_check_loader(long images0, long msgs0)
+{
+    long images, msgs, msgs_max, n;
+    char detail[96];
+
+    if (!spawn_storm_loader_stats(&images, &msgs, &msgs_max) ||
+        (n = images - images0) <= 0) {
+        test_fail("spawn_storm image read", "no loader.* counts in /sys/kstats");
+        return;
+    }
+    printf("spawn_storm: loader images=%ld image_msgs=%ld msgs_per_image=%ld.%02ld "
+           "image_msgs_max=%ld\n",
+           n, msgs - msgs0, (msgs - msgs0) / n, (msgs - msgs0) * 100 / n % 100,
+           msgs_max);
+    snprintf(detail, sizeof detail, "a spawn sent %ld messages, more than %d", msgs_max,
+             SPAWN_IMAGE_MSGS_MAX);
+    check(msgs_max <= SPAWN_IMAGE_MSGS_MAX, "spawn_storm image read in bulk", detail);
+}
+
 /* The middle process of the orphan test: leave a grandchild blocked on stdin,
  * report its pid on stdout, and exit before it. Stdin is the gate the test
  * closes, stdout the report pipe.
@@ -13449,13 +13608,96 @@ static bool proc_listed(pid_t pid)
     return true;
 }
 
-/* A child that outlives its parent must still finish exiting. Roottask kept
- * the parent pid recorded at spawn, so once that parent was gone the orphan's
- * exit retried for ever to lock it, holding a pool thread and never leaving the
- * process table.
+/* Print every thread of pid that is not running or ready: state, priority,
+ * syscall, how long blocked and on what. Diagnostic for test_orphan_exit.
  */
-void test_orphan_exit(void)
+static void orphan_dump_threads(pid_t pid, const char *who)
 {
+    char path[32];
+    pthread_t tid = 1;
+    int fd;
+
+    snprintf(path, sizeof path, "/proc/%d", (int) pid);
+    if ((fd = open(path, O_RDONLY)) < 0) {
+        printf("  note  orphan_exit: %s %d: %s\n", who, (int) pid, strerror(errno));
+        return;
+    }
+    {
+        procfs_info pi;
+
+        memset(&pi, 0, sizeof pi);
+        if (devctl(fd, DEVCTL_PROC_INFO, &pi, sizeof pi, NULL) == EOK)
+            printf("  note  orphan_exit: %s %d parent %d flags %#x threads %u chancons %u"
+                   " fdcons %u\n",
+                   who, (int) pid, (int) pi.parent, pi.flags, pi.num_threads,
+                   pi.num_chancons, pi.num_fdcons);
+    }
+    for (int n = 0; n < 128; n++) {
+        procfs_status st = {.tid = tid};
+
+        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK || st.tid < tid)
+            break;
+        printf("  note  orphan_exit: %s %d tid %d state %u prio %u syscall %d blocked %llu ms"
+               " on pid %d chid %d sync %#llx flags %#x\n",
+               who, (int) pid, (int) st.tid, st.state, st.priority, st.syscall,
+               (unsigned long long) (st.nsec_since_block / 1000000ULL),
+               (int) st.blocked.connect.pid, (int) st.blocked.connect.chid,
+               (unsigned long long) st.blocked.sync.sync, st.flags);
+        tid = st.tid + 1;
+    }
+    (void) close(fd);
+}
+
+/* The kernel's flags of pid (RTMUX_FLG_PROC_*), or -1 if procfs cannot say. */
+static long proc_flags(pid_t pid)
+{
+    char path[32];
+    procfs_info pi;
+    int fd;
+    long flags = -1;
+
+    snprintf(path, sizeof path, "/proc/%d", (int) pid);
+    if ((fd = open(path, O_RDONLY)) < 0)
+        return -1;
+    memset(&pi, 0, sizeof pi);
+    if (devctl(fd, DEVCTL_PROC_INFO, &pi, sizeof pi, NULL) == EOK)
+        flags = (long) pi.flags;
+    (void) close(fd);
+    return flags;
+}
+
+/* Wait up to ms for pid to be a zombie; true if it is. */
+static bool proc_zombie_within(pid_t pid, int ms)
+{
+    for (int i = 0; i < ms / 10; i++) {
+        long f = proc_flags(pid);
+
+        if (f >= 0 && (f & RTMUX_FLG_PROC_ZOMBIE))
+            return true;
+        sleep_ms(10);
+    }
+    return false;
+}
+
+/* A child that outlives its parent must still finish exiting.
+ *
+ * zombie_first 0: the parent is reaped first and the orphan then exits.
+ * Roottask kept the parent pid recorded at spawn, so once that parent was gone
+ * the orphan's exit retried for ever to lock it, holding a pool thread and
+ * never leaving the process table.
+ *
+ * zombie_first 1: the orphan exits and is a zombie while its parent, exited
+ * too, is not reaped yet; reaping the parent then hands the zombie to roottask,
+ * and the kernel takes its reap on itself. It cleared the zombie's ZOMBIE flag
+ * and sent roottask the notification through sigevent_proc, which cannot reach
+ * roottask's channel (ESRCH), so the reap was lost and the zombie stayed for
+ * good. A loaded soak turned the first case into this order now and then.
+ */
+static void orphan_exit_case(int zombie_first)
+{
+    const char *name = zombie_first
+                           ? "orphan_exit a zombie handed to roottask is reaped"
+                           : "orphan_exit a child whose parent is gone finishes exiting";
     char *argv[] = {"syscall_testing", "--orphan-exit-mid", NULL};
     posix_spawn_file_actions_t fa;
     int gate[2] = {-1, -1}, rep[2] = {-1, -1}, status = 0, rc, gone = 0;
@@ -13496,17 +13738,34 @@ void test_orphan_exit(void)
         test_fail("orphan_exit fixture", "middle process did not report");
         goto out;
     }
+    if (zombie_first) {
+        /* The middle process exits but is not reaped; the orphan then exits
+         * while its parent is still there, and only then is the parent reaped.
+         */
+        if (!proc_zombie_within(mid, 5000) || !proc_listed(g)) {
+            test_fail("orphan_exit fixture", "middle process did not become a zombie");
+            goto out;
+        }
+        (void) close(gate[1]);
+        gate[1] = -1;
+        if (!proc_zombie_within(g, 5000)) {
+            test_fail("orphan_exit fixture", "the orphan did not become a zombie");
+            goto out;
+        }
+    }
     reaped = waitpid(mid, &status, 0) == mid;
     if (!reaped || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         test_fail("orphan_exit fixture", "middle process did not exit cleanly");
         goto out;
     }
-    if (!proc_listed(g)) {
-        test_fail("orphan_exit fixture", "the orphan is not in /proc");
-        goto out;
+    if (!zombie_first) {
+        if (!proc_listed(g)) {
+            test_fail("orphan_exit fixture", "the orphan is not in /proc");
+            goto out;
+        }
+        (void) close(gate[1]); /* EOF: the orphan reads it and exits */
+        gate[1] = -1;
     }
-    (void) close(gate[1]); /* EOF: the orphan reads it and exits */
-    gate[1] = -1;
     /* kill() already says ESRCH once a process is exiting: ask procfs, which
      * lists the orphan until roottask has destroyed it.
      */
@@ -13515,8 +13774,24 @@ void test_orphan_exit(void)
         if (!gone)
             sleep_ms(50);
     }
-    check(gone, "orphan_exit a child whose parent is gone finishes exiting",
-          "the orphan stayed in the process table");
+    if (!gone) {
+        long ms = 5000;
+
+        /* Tell a slow exit from a stuck one: who is blocked where, and when,
+         * if ever, the orphan leaves.
+         */
+        orphan_dump_threads(g, "orphan");
+        orphan_dump_threads(1, "roottask");
+        for (; ms < 60000 && proc_listed(g); ms += 50)
+            sleep_ms(50);
+        printf("  note  orphan_exit: orphan %d %s after %ld ms\n", (int) g,
+               proc_listed(g) ? "still listed" : "left", ms);
+        if (proc_listed(g)) {
+            orphan_dump_threads(g, "orphan");
+            orphan_dump_threads(1, "roottask");
+        }
+    }
+    check(gone, name, "the orphan stayed in the process table");
     if (!gone)
         (void) kill(g, SIGKILL);
 out:
@@ -13532,6 +13807,12 @@ out:
     }
 }
 
+void test_orphan_exit(void)
+{
+    orphan_exit_case(0);
+    orphan_exit_case(1);
+}
+
 #define SPAWN_HEAP_ROUNDS 2
 
 /* Run the spawn storm with residents idle processes alive across it: each is
@@ -13545,6 +13826,9 @@ void test_spawn_storm(unsigned residents)
     char *argv[] = {"cat", NULL};
     char *envp[] = {NULL};
     unsigned spawned = 0, bad_exit = 0;
+    long images0 = -1, msgs0 = -1, msgs_max;
+    bool loader_base_ok, tlb_base_ok;
+    struct spawn_tlb tlb0 = {-1, -1, -1, -1, -1, -1, -1};
     char detail[96];
     int p[2];
 
@@ -13560,6 +13844,8 @@ void test_spawn_storm(unsigned residents)
         (void) close(p[1]);
         return;
     }
+    loader_base_ok = spawn_storm_loader_stats(&images0, &msgs0, &msgs_max);
+    tlb_base_ok = spawn_storm_tlb_stats(&tlb0);
     spawn_storm_report_memory(0);
     for (; spawned < residents; spawned++) {
         posix_spawn_file_actions_t fa;
@@ -13597,6 +13883,14 @@ void test_spawn_storm(unsigned residents)
             test_spawn_large_arguments();
             spawn_storm_report_memory(spawned);
         }
+        if (loader_base_ok)
+            spawn_storm_check_loader(images0, msgs0);
+        else
+            test_fail("spawn_storm image read", "the baseline loader.* sample failed");
+        if (tlb_base_ok)
+            spawn_storm_check_tlb(&tlb0);
+        else
+            test_fail("spawn_storm tlb shootdowns", "the baseline tlb.load_* sample failed");
         sleep(2); /* let one more pshut/irqoff report land before the marker */
         printf("spawn_storm: storm done residents=%u\n", spawned);
     }
@@ -13753,9 +14047,11 @@ void test_vfs(void)
     test_spawn_arg_max();
     test_spawn_loader_einval_log();
     test_spawn_concurrent_arg_max();
+    loader_share_window("begin");
     test_loader_context_share();
     test_loader_share_gate();
     test_loader_context_hold();
+    loader_share_window("end");
     test_getsid_cases();
     test_pgrp_model();
     test_proc_lifecycle_burst_wait();

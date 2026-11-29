@@ -11,7 +11,9 @@ include mk/recurse.mk
 
 # Host-side Python interpreter for tree-wide generator scripts.  Overridable
 # (e.g. PYTHON=python3.12) for environments where the default isn't on PATH.
+# Exported so the host-side test scripts run their Python under it too.
 PYTHON ?= python3
+export PYTHON
 
 # Canonical release version.  Drives internal/include/rtmux-version.h and the boot
 # banner.  Bump here when cutting a release; override with `make VERSION=x.y`
@@ -34,7 +36,7 @@ NVME_P8_IMG = $(IMAGE_DIR)/nvme-p8.dat
 LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 
 .PHONY: all servers lkl-servers initramfs clean distclean qemu host-tests
-.PHONY: check-rt qemu-regress check-rt-budgets check-cap-namespace
+.PHONY: check-rt check-rt-instr qemu-regress check-rt-budgets check-cap-namespace
 .PHONY: check-emu-headless check-formal check-formal-claims check-gate-cert check-porting-contract check-kernel-nofp check-rcu-litmus check-ipc-litmus
 .PHONY: check-ipc-cbmc check-user-slice check-cap-smt check-srr-pi-smt check-temporal
 .PHONY: check-lifecycle-smt
@@ -45,8 +47,9 @@ LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 .PHONY: check-evidence-claims check-fault-recovery check-platform-boundary-contracts
 .PHONY: check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
 .PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-gap-anchors check-rt-extra check-irq-modes check-hart-watchdog check-smp-bringup
-.PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm
-.PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead
+.PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm
+.PHONY: check-rt-abuse check-soak check-soak-checker
+.PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead check-event-contract check-laps
 .PHONY: check-qemu-deps check-lkl-differential-deps check-map-phys-inventory check-rcu-sched driver-gate indent check-indent check-style-deps
 .PHONY: posix-matrix check-posix-matrix check-posix-matrix-strict-ignore check-posix-matrix-options check-pse51 check-opts-pse51 check-posix-profile-header check-posix-profile-config check-posix-profile-surface posix-profile-boot-probe check-lkl-floor check-lkl-profile lkl-profile-smoke check-syscall-abi check-libc-abi
 
@@ -318,7 +321,7 @@ check: check-posix-matrix check-posix-matrix-strict-ignore check-porting-contrac
 check: check-kernel-nofp check-formal-claims check-gate-cert
 check: check-posix-matrix-options check-pse51 check-posix-profile-header
 check: check-posix-profile-config check-posix-profile-surface check-lkl-profile
-check: check-syscall-abi check-libc-abi check-config-rebuild check-kcall-layouts check-make-target-names check-trace-export check-rt-budgets check-irq-contract
+check: check-syscall-abi check-libc-abi check-config-rebuild check-kcall-layouts check-make-target-names check-trace-export check-event-contract check-rt-budgets check-irq-contract
 check: check-platform-boundary-contracts
 check: check-serial-priority check-lock-rank check-driver-priorities check-prio-writes check-proc-flags check-preempt-inventory check-loader-negative check-fu740-smoke-scripts check-mkusr check-crash-signatures
 check: driver-gate $(LKL_CHECK_DEP) check-emu-headless check-rt check-qemu-deps
@@ -679,6 +682,41 @@ check-lkl-containment: check-lkl check-lkl-profile check-map-phys-inventory chec
 	$(Q)scripts/qemu-regress.sh --mode lkl-netd-direct-denied --timeout 60
 	$(Q)scripts/qemu-regress.sh --mode lkl-netd-iommu-fail-closed --timeout 60
 
+# N passes of one suite mode in one boot (scheduled: .github/workflows/laps.yml).
+LAPS ?= 20
+LAPS_MODE ?= syscall-testing
+LAPS_TIMEOUT ?= 6000
+LAPS_FLAGS ?=
+check-laps: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+	$(msg) CHECK "$(LAPS) laps of $(LAPS_MODE) in one boot"
+	$(Q)scripts/qemu-regress.sh --mode $(LAPS_MODE) --laps $(LAPS) --timeout $(LAPS_TIMEOUT) \
+	    $(LAPS_FLAGS)
+
+# The full suite in laps for HOURS (or MINUTES) under rt-abuse's periodic task,
+# with a census of kernel and roottask resources every minute that
+# scripts/soak-check.py judges against docs/kstats.md "Soak census" (scheduled:
+# .github/workflows/soak.yml, 24 hours). The proxy, about 31 minutes, is the
+# same mode bounded by laps: make check-laps LAPS_MODE=soak LAPS=8.
+HOURS ?=
+MINUTES ?= 30
+SOAK_BOUND = $(if $(HOURS),--hours $(HOURS),--minutes $(MINUTES))
+check-soak: check-soak-checker check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+	$(msg) CHECK "soak ($(if $(HOURS),$(HOURS) h,$(MINUTES) min) of suite laps, census each minute)"
+	$(Q)scripts/qemu-regress.sh --mode soak $(SOAK_BOUND) --keep-logs
+
+# The soak verdict's self-test: the captured census passes, and each mutation
+# of it fails with its own reason (a growing series, a plateau leak, per-lap
+# growth, a reset, a /proc failure, a missing sample, a loader-context failure
+# outside its window, ...; scripts/soak-check-test.sh lists them).
+check-soak-checker:
+	$(msg) CHECK "soak census checker"
+	$(Q)scripts/soak-check-test.sh
+
+check-event-contract:
+	$(msg) CHECK "console event-line contract"
+	$(Q)scripts/rtmux-events-test.sh
+	$(Q)scripts/rt-abuse-check-test.sh
+
 check-trace-export:
 	$(msg) CHECK trace exporters
 	$(Q)scripts/rt-trace-json-test.sh
@@ -771,6 +809,17 @@ check-rt: check-rcu-sched check-rt-budgets check-qemu-deps $(AUTOCONF_H) $(VER_F
 	$(Q)scripts/qemu-regress.sh --mode rt-check --timeout $(QEMU_BOOT_TIMEOUT)
 	$(Q)scripts/qemu-regress.sh --mode pi-inversion-xfail --timeout 140
 
+# rt-check on a CONFIG_INSTRUMENTATION kernel: the same probes, plus the kernel's
+# interrupt-off and teardown-span counters. teardown-span fails when the timed
+# teardown phase grows with the process table (512 against the boot set), and the
+# run leaves the teardown rt-budget blocks next to its log. The sequence runs
+# minutes of timing windows, so a slower host raises the timeout.
+QEMU_RT_INSTR_TIMEOUT ?= 900
+check-rt-instr: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+	$(msg) CHECK "instrumented realtime probes"
+	$(Q)scripts/qemu-regress.sh --mode rt-check-instr --timeout $(QEMU_RT_INSTR_TIMEOUT) \
+	    --keep-logs
+
 # QEMU modes with no gate of their own, grouped by what they exercise. Each mode
 # boots the guest once. scripts/check-ci-coverage.py requires every mode listed in
 # scripts/qemu-regress.sh to be run by a target here (or by another gate) or to be
@@ -832,6 +881,41 @@ check-trace-modes: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 SPAWN_STORM_REPEAT ?= 5
 SPAWN_STORM_PROCS ?=
 SPAWN_STORM_ARGS = $(if $(SPAWN_STORM_PROCS),--procs $(SPAWN_STORM_PROCS))
+# 5000 crashing children of five kinds under a 10 ms heartbeat; the verdict is
+# scripts/crash-storm-check.sh, shared with scripts/fu740-crash-storm.sh.
+CRASH_STORM_TIMEOUT ?= 1800
+check-crash-storm: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+	$(msg) CHECK "crash storm"
+	$(Q)scripts/qemu-regress.sh --mode crash-storm --timeout $(CRASH_STORM_TIMEOUT)
+
+# A SCHED_FIFO periodic task under hogs at every non-realtime priority, the crash
+# storm, NVMe, console and filesystem-fill load and a server-fault containment
+# scenario, on a plain kernel and an instrumented one; scripts/rt-abuse-check.py
+# judges each boot (ordered events, no deadline missed against the QEMU
+# functional budget, counters), and the two worst cases must differ by less
+# than that budget, which the checker holds (implied once both boots pass; see
+# docs/rt-budgets.md). The logs must show which boot ran the instrumented
+# kernel: only that one prints irqoff reports.
+RT_ABUSE_TIMEOUT ?= 900
+RT_ABUSE_BUDGET_NS = $(shell sed -n 's/^BUDGET_NS = \([0-9][0-9]*\)$$/\1/p' scripts/rt-abuse-check.py)
+# Where qemu-regress.sh --keep-logs writes the boots' logs.
+RT_ABUSE_LOG_DIR = $(or $(QEMU_REGRESS_LOG_DIR),build/lkl-logs)
+check-rt-abuse: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+	$(msg) CHECK "realtime lateness under abuse"
+	$(Q)scripts/rt-abuse-check-test.sh
+	$(Q)rm -f '$(RT_ABUSE_LOG_DIR)'/rt-abuse-[0-9]*.log '$(RT_ABUSE_LOG_DIR)'/rt-abuse-instr-[0-9]*.log
+	$(Q)scripts/qemu-regress.sh --mode rt-abuse --timeout $(RT_ABUSE_TIMEOUT) --keep-logs
+	$(Q)scripts/qemu-regress.sh --mode rt-abuse-instr --timeout $(RT_ABUSE_TIMEOUT) --keep-logs
+	$(Q)test -n "$(RT_ABUSE_BUDGET_NS)" || { echo "no BUDGET_NS in scripts/rt-abuse-check.py" >&2; exit 1; }
+	$(Q)! grep -aq 'irqoff: ' '$(RT_ABUSE_LOG_DIR)/rt-abuse-1.log' || \
+	    { echo "check-rt-abuse: the baseline kernel is instrumented" >&2; exit 1; }
+	$(Q)grep -aq 'irqoff: ' '$(RT_ABUSE_LOG_DIR)/rt-abuse-instr-1.log' || \
+	    { echo "check-rt-abuse: rt-abuse-instr ran an uninstrumented kernel" >&2; exit 1; }
+	$(Q)$(PYTHON) scripts/rt-check-compare.py --abs \
+	    --max-max-delta-ns $$(($(RT_ABUSE_BUDGET_NS) - 1)) \
+	    --base '$(RT_ABUSE_LOG_DIR)/rt-abuse-[0-9]*.log' \
+	    --instr '$(RT_ABUSE_LOG_DIR)/rt-abuse-instr-[0-9]*.log'
+
 check-spawn-storm: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	$(msg) CHECK "concurrent spawn storm ($(SPAWN_STORM_REPEAT) boots on 4 harts, 2 on 2)"
 	$(Q)rc=0; \
@@ -966,6 +1050,35 @@ check-rt-budgets:
 	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
 	    'must cite exactly one of PB-IOMMU-ABSENT, PB-IOMMU-UNDESCRIBED' \
 	    tests/rt-budgets/bad-net-riscv-only.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    '`max-count` 65 exceeds budget-count 64' \
+	    tests/rt-budgets/bad-count-over-budget.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'a block without `unit: count` takes `max-ns`, not `max-count`' \
+	    tests/rt-budgets/bad-ns-count-field.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'missing `max-ns`' tests/rt-budgets/bad-conditions-p99-only.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'missing `board`' tests/rt-budgets/bad-conditions-no-board.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'which no rt-budget block measures' tests/rt-budgets/bad-conditions-orphan.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    '`harts` must be a positive integer' tests/rt-budgets/bad-conditions-harts.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    '`max-ns` 3 exceeds budget-ns 2' tests/rt-budgets/bad-conditions-over-budget.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    '`max-ns` 1 disagrees' tests/rt-budgets/bad-conditions-disagree.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    '`max-ns` does not match the rt-budget block' \
+	    tests/rt-budgets/bad-conditions-count-unit.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'missing `max-count`' tests/rt-budgets/bad-conditions-count-no-max.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    '`budget-ns` 5, which the rt-budget block does not carry' \
+	    tests/rt-budgets/bad-conditions-invented-budget.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'duplicate rt-budget class `periodic task lateness at rest`' \
+	    tests/rt-budgets/bad-duplicate-class.md
 
 check-irq-contract:
 	$(msg) CHECK IRQ contract review coverage

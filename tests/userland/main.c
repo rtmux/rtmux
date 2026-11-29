@@ -27,6 +27,7 @@
 #include <time.h>
 #include <sys/dispatch.h>
 #include <sys/elf.h>
+#include <sys/mallocstats.h>
 #include <sys/mman.h>
 #include <sys/rtmux-core.h>
 #include <sys/stat.h>
@@ -154,16 +155,22 @@ static void *intr_spinner(void *arg)
             test_fail("fault-recovery " #name " spawn",                   \
                       strerror(name##_rc));                                \
         } else {                                                           \
-            int name##_ok =                                               \
-                waitpid(name##_pid, &name##_status, 0) == name##_pid &&    \
-                WIFSIGNALED(name##_status) &&                              \
-                WTERMSIG(name##_status) == (signo);                        \
+            pid_t name##_got = waitpid(name##_pid, &name##_status, 0);    \
+            int name##_ok = name##_got == name##_pid &&                    \
+                            WIFSIGNALED(name##_status) &&                  \
+                            WTERMSIG(name##_status) == (signo);            \
             FAULT_RECOVERY_CHECK(                                          \
                 name, name##_ok,                                           \
                 "faulting child must be reaped with the documented signal"); \
             if (name##_ok)                                                 \
                 FAULT_RECOVERY_EVENT((event), "thread-fatal", arg,         \
                                      "reported-signal");                   \
+            else if (name##_got == name##_pid)                             \
+                printf("fault-recovery " #name ": wait status %#x\n",      \
+                       (unsigned) name##_status);                          \
+            else                                                           \
+                printf("fault-recovery " #name ": waitpid: %s\n",          \
+                       strerror(errno));                                   \
         }                                                                  \
     } while (0)
 
@@ -369,7 +376,8 @@ enum loader_mutation {
 
 enum { LOADER_EXPECTED_ENOEXEC = 42 };
 
-static int copy_loader_fixture(const char *dst)
+/* Copy /bin/true to dst, followed by extra zero bytes. */
+static int copy_loader_fixture_extra(const char *dst, size_t extra)
 {
     int in = open("/bin/true", O_RDONLY);
 
@@ -390,9 +398,10 @@ static int copy_loader_fixture(const char *dst)
         (void) close(in);
         return err;
     }
+    size_t maplen = (size_t) st.st_size + extra;
     flock_t space = {
         .l_whence = SEEK_SET,
-        .l_len = st.st_size,
+        .l_len = (off_t) maplen,
     };
     if (fcntl(out, F_ALLOCSP, &space) == -1) {
         int err = errno;
@@ -401,8 +410,7 @@ static int copy_loader_fixture(const char *dst)
         (void) close(out);
         return err;
     }
-    char *map = mmap(NULL, (size_t) st.st_size, PROT_READ | PROT_WRITE,
-                     MAP_SHARED, out, 0);
+    char *map = mmap(NULL, maplen, PROT_READ | PROT_WRITE, MAP_SHARED, out, 0);
     if (map == MAP_FAILED) {
         int err = errno;
 
@@ -417,7 +425,7 @@ static int copy_loader_fixture(const char *dst)
         if (n < 0) {
             int err = errno;
 
-            (void) munmap(map, (size_t) st.st_size);
+            (void) munmap(map, maplen);
             (void) close(in);
             (void) close(out);
             return err;
@@ -427,16 +435,21 @@ static int copy_loader_fixture(const char *dst)
         done += (size_t) n;
     }
     if (done != (size_t) st.st_size) {
-        (void) munmap(map, (size_t) st.st_size);
+        (void) munmap(map, maplen);
         (void) close(in);
         (void) close(out);
         return EIO;
     }
-    (void) munmap(map, (size_t) st.st_size);
+    (void) munmap(map, maplen);
     (void) close(in);
     if (close(out) != 0)
         return errno;
     return EOK;
+}
+
+static int copy_loader_fixture(const char *dst)
+{
+    return copy_loader_fixture_extra(dst, 0);
 }
 
 static int find_loader_pt_load(int fd, Elf64_Ehdr *ehdr, Elf64_Phdr *phdr,
@@ -543,6 +556,155 @@ static void check_loader_rejects(const char *name,
         check(status == ENOEXEC, name, "loader must reject malformed images");
     }
     (void) unlink(path);
+}
+
+#define LOADER_PT_GNU_STACK 0x6474e551
+#define LOADER_PT_RISCV_ATTRIBUTES 0x70000003
+
+/* Turn two program headers the loader ignores (PT_GNU_STACK and the RISC-V
+ * attributes) into PT_NOTEs over the file's unloaded tail: the first holds
+ * LOADER_NOTES valid foreign notes (960 bytes), so its walk advances past them,
+ * and the second spans 1 KiB from the same offset. The loader must walk each
+ * PT_NOTE from its own start: carrying the first walk's position into the
+ * second read wrote that read up to 960 bytes past the loader's 1 KiB note
+ * buffer.
+ */
+#define LOADER_NOTES 48
+static int mutate_loader_notes(const char *path)
+{
+    uint32_t notes[LOADER_NOTES * 5];
+    int fd = open(path, O_RDWR);
+    Elf64_Ehdr ehdr;
+    Elf64_Phdr ph;
+    off_t slot[2];
+    uint64_t tail = 0;
+    struct stat st;
+    int nslot = 0;
+    int status = EOK;
+
+    if (fd == -1)
+        return errno;
+    for (int i = 0; i < LOADER_NOTES; i++) {
+        /* namesz, descsz, type, "GNU" and a zero descriptor */
+        notes[i * 5] = 4;
+        notes[i * 5 + 1] = 4;
+        notes[i * 5 + 2] = 0x3f0 + (uint32_t) i;
+        notes[i * 5 + 3] = 0x00554e47;
+        notes[i * 5 + 4] = 0;
+    }
+    if (fstat(fd, &st) != 0 ||
+        pread(fd, &ehdr, sizeof ehdr, 0) != (ssize_t) sizeof ehdr ||
+        ehdr.e_phentsize != sizeof ph) {
+        (void) close(fd);
+        return ENOEXEC;
+    }
+    for (Elf64_Half i = 0; i < ehdr.e_phnum; i++) {
+        off_t off = (off_t) ehdr.e_phoff + (off_t) i * (off_t) sizeof ph;
+
+        if (pread(fd, &ph, sizeof ph, off) != (ssize_t) sizeof ph) {
+            (void) close(fd);
+            return EIO;
+        }
+        if (ph.p_type == PT_LOAD && ph.p_offset + ph.p_filesz > tail)
+            tail = ph.p_offset + ph.p_filesz;
+        else if ((ph.p_type == LOADER_PT_GNU_STACK ||
+                  ph.p_type == LOADER_PT_RISCV_ATTRIBUTES) &&
+                 nslot < 2)
+            slot[nslot++] = off;
+    }
+    tail = (tail + 3) & ~(uint64_t) 3;
+    if (nslot < 2 || tail + 1024 > (uint64_t) st.st_size) {
+        (void) close(fd);
+        return ENOEXEC;
+    }
+    if (pwrite(fd, notes, sizeof notes, (off_t) tail) != (ssize_t) sizeof notes)
+        status = EIO;
+    for (int i = 0; i < 2 && status == EOK; i++) {
+        memset(&ph, 0, sizeof ph);
+        ph.p_type = PT_NOTE;
+        ph.p_flags = PF_R;
+        ph.p_offset = tail;
+        ph.p_filesz = i ? 1024 : sizeof notes;
+        ph.p_align = 4;
+        if (pwrite(fd, &ph, sizeof ph, slot[i]) != (ssize_t) sizeof ph)
+            status = EIO;
+    }
+    if (close(fd) != 0 && status == EOK)
+        status = errno;
+    return status;
+}
+
+/* /bin/true copied to /dev/shmem/name with extra zero bytes after it and
+ * rewritten by mutate must load and run; what is the check's detail.
+ */
+static void check_loader_runs(const char *name,
+                              size_t extra,
+                              int (*mutate)(const char *),
+                              const char *what)
+{
+    char path[64];
+    char *argv[] = {(char *) "true", NULL}; /* the toolbox applet */
+    int child_status = -1;
+    pid_t pid;
+    int status;
+
+    (void) snprintf(path, sizeof(path), "/dev/shmem/%s", name);
+    status = copy_loader_fixture_extra(path, extra);
+    if (status == EOK)
+        status = mutate(path);
+    if (status == EOK)
+        status = posix_spawn(&pid, path, NULL, NULL, argv, NULL);
+    if (status != EOK)
+        test_fail(name, strerror(status));
+    else
+        check(test_waitpid(pid, &child_status) == pid && WIFEXITED(child_status) &&
+                  WEXITSTATUS(child_status) == 0,
+              name, what);
+    (void) unlink(path);
+}
+
+/* The most program headers the loader takes (loader-elf.c). */
+#define LOADER_PHNUM_MAX 64
+
+/* Move the program headers to the end of the file (the LOADER_PHNUM_MAX *
+ * Elf64_Phdr bytes copy_loader_fixture_extra added there) and pad them with
+ * PT_NULL entries to LOADER_PHNUM_MAX. PT_PHDR still names the original table,
+ * which the dynamic linker reads from memory. The loader then takes its
+ * largest image, with a PT_INTERP, down its deepest path: the executable's
+ * headers and the interpreter's segments at once.
+ */
+static int mutate_loader_phnum_max(const char *path)
+{
+    Elf64_Phdr table[LOADER_PHNUM_MAX];
+    int fd = open(path, O_RDWR);
+    Elf64_Ehdr ehdr;
+    struct stat st;
+    off_t at;
+    int status = EOK;
+
+    if (fd == -1)
+        return errno;
+    memset(table, 0, sizeof table);
+    if (fstat(fd, &st) != 0 ||
+        pread(fd, &ehdr, sizeof ehdr, 0) != (ssize_t) sizeof ehdr ||
+        ehdr.e_phentsize != sizeof table[0] || ehdr.e_phnum == 0 ||
+        ehdr.e_phnum > LOADER_PHNUM_MAX ||
+        st.st_size < (off_t) sizeof table ||
+        pread(fd, table, ehdr.e_phnum * sizeof table[0],
+              (off_t) ehdr.e_phoff) !=
+            (ssize_t) (ehdr.e_phnum * sizeof table[0])) {
+        (void) close(fd);
+        return ENOEXEC;
+    }
+    at = (st.st_size - (off_t) sizeof table) & ~(off_t) 7;
+    ehdr.e_phoff = (Elf64_Off) at;
+    ehdr.e_phnum = LOADER_PHNUM_MAX;
+    if (pwrite(fd, table, sizeof table, at) != (ssize_t) sizeof table ||
+        pwrite(fd, &ehdr, sizeof ehdr, 0) != (ssize_t) sizeof ehdr)
+        status = EIO;
+    if (close(fd) != 0 && status == EOK)
+        status = errno;
+    return status;
 }
 
 static int loader_execvp_child(const char *name)
@@ -790,6 +952,19 @@ static void test_loader_negative_subset(void)
     check_loader_rejects("loader-negative bad-size", LOADER_MUTATE_LOAD_SIZE);
     check_loader_rejects("loader-negative writable-exec",
                          LOADER_MUTATE_LOAD_WX);
+    /* An image with two PT_NOTEs (mutate_loader_notes) must load and run: a
+     * regression run of the loader's per-PT_NOTE walk. Each walk keeps its note
+     * position local to its own PT_NOTE, so no position can carry over from the
+     * first; this run only shows the image still loads.
+     */
+    check_loader_runs("loader-negative two-notes", 0, mutate_loader_notes,
+                      "an image with two PT_NOTEs must load and run");
+    /* The most program headers the loader takes and a PT_INTERP
+     * (mutate_loader_phnum_max).
+     */
+    check_loader_runs("loader-negative 64-phdrs-interp", LOADER_PHNUM_MAX * sizeof(Elf64_Phdr) + 8,
+                      mutate_loader_phnum_max,
+                      "an image with 64 program headers and a PT_INTERP must load and run");
     test_setid_loader();
 }
 
@@ -894,6 +1069,11 @@ static void test_fault_recovery_subset(void)
                              "--fault-sigsegv", SIGSEGV);
     FAULT_RECOVERY_SPAWN_SIG(readonly_write_fault, "user-page-fault",
                              "--fault-mprotect-ro", SIGSEGV);
+    /* Stack overflow onto the guard page, main thread then worker. */
+    FAULT_RECOVERY_SPAWN_SIG(main_stack_overflow, "user-page-fault",
+                             "--fault-main-stack-overflow", SIGSEGV);
+    FAULT_RECOVERY_SPAWN_SIG(worker_stack_overflow, "user-page-fault",
+                             "--fault-worker-stack-overflow", SIGSEGV);
     /* RLIMIT_CPU: the kernel ends the spinning child with SIGXCPU. Its report
      * names no address (the harness checks addr=0).
      */
@@ -1022,16 +1202,59 @@ static int resv_fill(void)
     return finish(1);
 }
 
+/* --laps N MODE [ARG ...]: run one suite mode N times in one boot. Each lap
+ * spawns this binary as "syscall_testing MODE ARG ..." and waits for it, so a lap starts from a
+ * fresh process the way a single run does, and passes when the child exits 0.
+ * The cumulative failure count decides the exit status.
+ */
+static int run_mode_laps(const char *prog, int laps, int argc, char *argv[])
+{
+    char *child_argv[argc + 2];
+    int total_failed = 0;
+
+    child_argv[0] = "syscall_testing";
+    for (int i = 0; i < argc; i++)
+        child_argv[i + 1] = argv[i];
+    child_argv[argc + 1] = NULL;
+    for (int lap = 1; lap <= laps; lap++) {
+        pid_t pid;
+        int status = 0;
+        int rc;
+
+        printf("lap=%d BEGIN %s\n", lap, argv[0]);
+        (void) fflush(stdout);
+        rc = posix_spawn(&pid, prog, NULL, NULL, child_argv, test_initial_envp);
+        if (rc != EOK) {
+            printf("lap=%d spawn: %s\n", lap, strerror(rc));
+        } else if (waitpid(pid, &status, 0) != pid) {
+            printf("lap=%d waitpid: %s\n", lap, strerror(errno));
+            rc = -1;
+        } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            printf("lap=%d wait status %#x\n", lap, (unsigned) status);
+            rc = -1;
+        }
+        total_failed += rc != EOK;
+        printf("lap=%d %s\n", lap, rc != EOK ? "FAIL" : "PASS");
+    }
+    printf("laps: %d of %d passed\n", laps - total_failed, laps);
+    return total_failed ? EXIT_FAILURE : EXIT_SUCCESS;
+}
+
 /* --laps N: rerun every suite N times in one boot. Each lap resets the per-lap
  * counters, and leak_lap_check() compares the live kernel gauges with their
- * lap-1 values; the cumulative failure count decides the exit status.
+ * lap-1 values; the cumulative failure count decides the exit status. With
+ * seconds above 0 (the soak, soak.c) no lap starts once that many seconds have
+ * passed, and laps may then be INT_MAX.
  */
-static int run_laps(int laps)
+int run_laps(int laps, long seconds)
 {
     struct sched_param start;
+    struct timespec t0, now_ts;
     int start_policy;
     int have_start;
     int total_failed = 0;
+    int lap;
+    struct __rtmux_mallocstats ms;
 
     /* Suites change this thread's scheduling and some leave it changed for the
      * cases after them in the same lap (sync leaves it at FIFO 20). Each lap
@@ -1045,10 +1268,20 @@ static int run_laps(int laps)
     if (!have_start)
         printf("laps: could not read the starting scheduling: %s\n",
                strerror(errno));
-    for (int lap = 1; lap <= laps; lap++) {
+    (void) clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (lap = 1; lap <= laps; lap++) {
         struct sched_param now;
         int policy;
         int lap_failed;
+
+        /* The whole timestamp: the seconds alone can stop a lap short by up
+         * to a second.
+         */
+        (void) clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        if (seconds > 0 &&
+            (now_ts.tv_sec - t0.tv_sec) * 1000000000L + (now_ts.tv_nsec - t0.tv_nsec) >=
+                seconds * 1000000000L)
+            break;
 
         /* A lap that cannot start from that state is not run: it would not
          * repeat the first, and could hang on the inherited priority.
@@ -1076,9 +1309,16 @@ static int run_laps(int laps)
         if (!lap_failed && tc_status(&suite_counts, 1))
             lap_failed = 1;
         total_failed += lap_failed;
+        /* This process's own heap at the lap's end (libc's counters): with a
+         * soak's census of physical memory it tells memory the suite's process
+         * keeps across laps from memory the system keeps (docs/kstats.md).
+         */
+        if (__rtmux_mallocstats(&ms) == 0)
+            printf("lap=%d heap bytes_in_use=%llu bytes_peak=%llu morecore=%llu\n", lap,
+                   ms.bytes_in_use, ms.bytes_peak, __rtmux_mallocstats_morecore());
         printf("lap=%d %s\n", lap, lap_failed ? "FAIL" : "PASS");
     }
-    printf("laps=%d cumulative_failures=%d\n", laps, total_failed);
+    printf("laps=%d cumulative_failures=%d\n", lap - 1, total_failed);
     return total_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
@@ -1094,6 +1334,8 @@ int main(int argc, char *argv[])
         return pthread_cancel_child(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--killspawn-child"))
         return killspawn_child(argv[2]);
+    if (argc == 4 && !strcmp(argv[1], "--shared-text-child"))
+        return shared_text_child(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "--stdio-exit-child"))
         return stdio_exit_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--rlimit-cpu-child"))
@@ -1451,6 +1693,12 @@ int main(int argc, char *argv[])
             test_skip("anon_map_failure", "fault injection unavailable");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--cow-privatize-failure")) {
+        printf("[cow_privatize_failure]\n");
+        if (cow_privatize_failure() == TC_EXIT_SKIP)
+            test_skip("cow_privatize_failure", "fault injection unavailable");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--pte-partial-map")) {
         printf("[pte_partial_map]\n");
         if (pte_partial_map() == TC_EXIT_SKIP)
@@ -1609,6 +1857,18 @@ int main(int argc, char *argv[])
          */
         return capgate_child_connect(argv[2]);
     }
+    if (argc == 5 && !strcmp(argv[1], "--capgate-holder")) {
+        /* Child fixture for test_capgate: holds a delegated gating cap and
+         * checks it is revoked when the parent destroys the channel.
+         */
+        return capgate_child_holder(argv[2], argv[3], argv[4]);
+    }
+    if (argc == 6 && !strcmp(argv[1], "--capgate-record")) {
+        /* Child fixture for test_capgate: one holder of a gating cap handed to
+         * many processes; see test_capgate_holder_record.
+         */
+        return capgate_child_record(argv[2], argv[3], argv[4], argv[5]);
+    }
     if (argc >= 2 && !strcmp(argv[1], "--dup-attack"))
         return capgate_child_dup_attack(argc, argv);
     if (argc == 3 && !strcmp(argv[1], "--dup-replay-child"))
@@ -1744,6 +2004,26 @@ int main(int argc, char *argv[])
         *bad = 0x51525354U;
         return EXIT_FAILURE;
     }
+    if ((argc == 2 || (argc == 3 && !strcmp(argv[2], "--quiet"))) &&
+        (!strcmp(argv[1], "--fault-main-stack-overflow") ||
+         !strcmp(argv[1], "--fault-worker-stack-overflow")))
+        return stack_guard_child(!strcmp(argv[1], "--fault-worker-stack-overflow"), argc == 3);
+    if (argc == 2 && !strcmp(argv[1], "--fault-abort"))
+        abort(); /* the default disposition: the parent must see SIGABRT */
+    if (argc == 2 && !strcmp(argv[1], "--fault-illegal")) {
+        __asm__ volatile(".4byte 0"); /* all-zero is a reserved, illegal encoding */
+        return EXIT_FAILURE;
+    }
+    if (argc == 3 && !strcmp(argv[1], "--crash-storm") && atoi(argv[2]) > 0)
+        return crash_storm(atoi(argv[2]));
+    if (argc == 2 && !strcmp(argv[1], "--rt-abuse"))
+        return rt_abuse();
+    if (argc == 2 && !strcmp(argv[1], "--rt-abuse-critical"))
+        return rt_abuse_critical();
+    if (argc == 2 && !strcmp(argv[1], "--soak-critical"))
+        return soak_critical();
+    if (argc == 5 && !strcmp(argv[1], "--rt-abuse-server"))
+        return rt_abuse_server(argv[2], argv[3], argv[4]);
     if (argc == 2 && (!strcmp(argv[1], "--fault-mprotect-ro") ||
                       !strcmp(argv[1], "--mprotect-ro-readable"))) {
         /* Two halves of the page-isolation proof dev-nvme relies on to make its
@@ -2074,9 +2354,30 @@ int main(int argc, char *argv[])
         test_leak();
         return finish(1);
     }
+    if (argc >= 4 && !strcmp(argv[1], "--laps") && atoi(argv[2]) > 0)
+        /* The same binary: init runs the disk suite from /usr/bin. */
+        return run_mode_laps(strchr(argv[0], '/') ? argv[0] : "/bin/syscall_testing",
+                             atoi(argv[2]), argc - 3, argv + 3);
     if (argc == 3 && !strcmp(argv[1], "--laps") && atoi(argv[2]) > 0) {
         printf("=== RTMux Syscall Conformance Test Suite ===\n\n");
-        return run_laps(atoi(argv[2]));
+        return run_laps(atoi(argv[2]), 0);
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--soak")) {
+        long seconds = argc == 5 ? atol(argv[2]) : -1;
+        int laps = argc == 5 ? atoi(argv[3]) : -1, interval = argc == 5 ? atoi(argv[4]) : 0;
+
+        if (seconds >= 0 && laps >= 0 && interval > 0 && (seconds > 0 || laps > 0))
+            return soak(seconds, laps, interval);
+        /* Not the plain suite below: a soak with no bound would pass without
+         * running (init's rtmux.run=soak with neither bound set).
+         */
+        printf("soak: usage: --soak SECONDS LAPS INTERVAL, SECONDS or LAPS above 0, "
+               "INTERVAL above 0\n");
+        return EXIT_FAILURE;
+    }
+    if (argc == 4 && !strcmp(argv[1], "--soak-laps")) { /* the soak's workload (soak.c) */
+        printf("=== RTMux Syscall Conformance Test Suite ===\n\n");
+        return run_laps(atoi(argv[2]) > 0 ? atoi(argv[2]) : INT_MAX, atol(argv[3]));
     }
     if (argc == 2 && !strcmp(argv[1], "--native-file-io")) {
         printf("=== RTMux Native File I/O Regression ===\n\n");

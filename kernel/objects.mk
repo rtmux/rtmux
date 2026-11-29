@@ -8,7 +8,7 @@ KER_SRC = init/objects init/entry init/setup init/roottask \
           core/priv core/globals core/idle \
           core/sys \
           cap/table \
-          ipc/channel ipc/connect ipc/message ipc/fastmsg \
+          ipc/channel ipc/channel-gate ipc/connect ipc/message ipc/fastmsg \
           sched/thread sched/policy \
           sync/wait sync/rcu \
           time/timer time/clock \
@@ -41,6 +41,10 @@ ifdef CONFIG_DEBUG_DISPATCH_OWNER
 KER_SRC += debug/dispatch-owner
 endif
 
+ifdef CONFIG_RT_HEAP_PROFILE
+KER_SRC += object/rt-heap
+endif
+
 # RCU lookup lifetime support lives in sync/rcu.
 # Note: calls is arch-specific (RISC-V __kcall_dispatch).
 # It's built as part of ARCH_SRC in arch/riscv/Makefile.
@@ -60,7 +64,7 @@ KER_SUBSYS_SRC = $(KER_OBJECT_SRC) $(KER_THREAD_SRC) \
                  sched/dispatch \
                  sync/core \
                  time/timer-core time/clock-core \
-                 irq/core \
+                 irq/core irq/owner \
                  fault/core \
                  debug/thread-debug \
                  security/cred \

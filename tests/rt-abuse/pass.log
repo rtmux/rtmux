@@ -1,0 +1,43 @@
+RTMux rt-abuse: BEGIN
+=== RTMux rt-abuse ===
+rt-abuse console 000000 ................................................
+rt-abuse console 000001 ................................................
+rt-abuse console 000002 ................................................
+[2] user fault: pid=4105 tid=0 signo=11 code=1 fltno=11 addr=0000000037f7ee60 ip=0000000000098684
+critical-task phase=start pid=8202 priority=60 period_ns=1000000 periods=10000 budget_ns=20000000
+[1] user fault: pid=8201 tid=2 signo=11 code=1 fltno=11 addr=0000000037efdef0 ip=0000000000098684
+[1] user fault: pid=12297 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001c21c
+[3] user fault: pid=20489 tid=0 signo=4 code=1 fltno=11 addr=0000000000000000 ip=000000000001c354
+[1] user fault: pid=24585 tid=0 signo=11 code=1 fltno=11 addr=0000000037f7ee60 ip=0000000000098684
+[3] user fault: pid=28681 tid=2 signo=11 code=1 fltno=11 addr=0000000037efdef0 ip=0000000000098684
+[2] user fault: pid=32777 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001c21c
+[3] user fault: pid=40969 tid=0 signo=4 code=1 fltno=11 addr=0000000000000000 ip=000000000001c354
+[2] user fault: pid=45065 tid=0 signo=11 code=1 fltno=11 addr=0000000037f7ee60 ip=0000000000098684
+[1] user fault: pid=49161 tid=2 signo=11 code=1 fltno=11 addr=0000000037efdef0 ip=0000000000098684
+[3] user fault: pid=53257 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001c21c
+[1] user fault: pid=61449 tid=0 signo=4 code=1 fltno=11 addr=0000000000000000 ip=000000000001c354
+[3] user fault: pid=65545 tid=0 signo=11 code=1 fltno=11 addr=0000000037f7ee60 ip=0000000000098684
+[3] user fault: pid=69641 tid=2 signo=11 code=1 fltno=11 addr=0000000037efdef0 ip=0000000000098684
+[2] user fault: pid=73737 tid=0 signo=11 code=1 fltno=11 addr=0000000000000001 ip=000000000001c21c
+fault-event event_id=invalid-capability severity=deny subject=rt-abuse-server cause=withheld-ipc-cap action=return-EPERM authority_delta=none
+[1] user fault: pid=73739 tid=0 signo=11 code=1 fltno=11 addr=0000000000000000 ip=000000000009ac5c (further reports rate-limited)
+fault-event event_id=server-crash severity=service-fatal subject=rt-abuse-server cause=SIGSEGV action=reaped authority_delta=none
+fault-event event_id=invalid-capability severity=deny subject=rt-abuse-supervisor cause=stale-connection action=return-EBADF authority_delta=none
+fault-event event_id=invalid-capability severity=deny subject=rt-abuse-server cause=withheld-ipc-cap action=return-EPERM authority_delta=none
+fault-event event_id=server-crash severity=service-fatal subject=rt-abuse-server cause=generation-1-lost action=restarted authority_delta=none
+RT:W spawn: loader of pid 172041 (parent 4104) gave up at proc-loader.c:1316 (failure 1): Cannot allocate memory
+RT   elf_load: mmap FAILED path=/bin/syscall_testing phdr[4] vaddr=da150 memsz=2a7c80 prot=0x300 errno=12
+RT   elf_load: mmap FAILED path=/bin/syscall_testing phdr[4] vaddr=da150 memsz=2a7c80 prot=0x300 errno=12
+rt-abuse: policy=SCHED_FIFO priority=60 iterations=10000 period_ns=1000000 min_ns=3400 avg_ns=195687 max_ns=7953500 p99_ns=1124900 budget_ns=20000000 misses=0 window_periods=137 window_max_ns=1808000 after_recovery=7226
+rt-abuse histogram: <=10000ns:2 <=50000ns:8 <=100000ns:1287 <=250000ns:7233 <=500000ns:923 <=1000000ns:417 <=2500000ns:121 <=5000000ns:5 <=10000000ns:4 >10000000ns:0
+critical-task phase=continuing pid=8202 periods=10000 after_recovery=7226 misses=0 max_ns=7953500 window_max_ns=1808000
+rt-abuse load: hogs=9 idle_hogs=0 hog_prio=1-9 crash_children=62 crash_reaped=59 crash_refused=3 crash_excused=0 crash_wrong=0 crash_wrong_run=0 nvme_bytes=56582144 nvme_verified=2303 nvme_bad=0 nvme_errno=none console_lines=2550 fill_bytes=201326592 fill_ms=3742 fill_errno=ENOMEM fill_released=1 fill_recovered=1 fill_recover_ms=1
+rt-abuse scenario: gen1=73739 gen2=77836 poison_errno=ESRCH gen1_signal=11 stale_errno=EBADF gen2_answer=2 logger_before=3 logger_after=3 logged=1
+rt-abuse phases: snap_from=6 contain_from=2502 contain_to=2783 fill_from=2783 fill_to=6834 snap_to=9953 (periods done)
+RTMux rt-abuse: kheap.rt_allocs before=0 after=0
+kernel-alive harts=4 answered=4 gauges=settled
+RTMux rt-abuse verdict: PASS
+RTMux rt-abuse: PASS
+Shutting down...
+RT   sync: start
+RT   sync: done t=10

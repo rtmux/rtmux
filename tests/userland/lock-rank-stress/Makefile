@@ -1,12 +1,12 @@
 #
-# SMP lock-order stress probe.
+# SMP lock-order stress probe, and the allocator lock across backing requests.
 #
 
 include ../../../mk/def.mk
 include ../../../userland/lib/common.mk
 
 PROG = $(BUILD_BASE)/lock-rank-stress
-OBJS = $(OBJDIR)/stress.o $(OBJDIR)/tickets.o
+OBJS = $(OBJDIR)/stress.o $(OBJDIR)/tickets.o $(OBJDIR)/malloc.o
 CPPFLAGS += -I../../../arch/riscv/include
 
 all: $(PROG)

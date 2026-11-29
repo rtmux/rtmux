@@ -59,6 +59,7 @@ struct loader_startup {
     uintptr_t stackalloc; /* minimum number of bytes needed in stack */
     uintptr_t stacksize;  /* maximum stack size */
     unsigned flags;
+    unsigned read_msgs; /* messages elf_load sent to read the image in */
     auxv_t aux[AT_NUM + 1];
 };
 

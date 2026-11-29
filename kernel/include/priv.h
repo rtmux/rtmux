@@ -67,7 +67,7 @@ int roottask_mmap_phys_user(paddr_t paddr,
                             uintptr_t *vaddr_out);
 int roottask_mmap_anon_user(size_t size, int prot, uintptr_t *vaddr_out);
 int kernel_page_zero(paddr_t paddr, size_t len);
-int kernel_icache_sync_all(void);
+int kernel_icache_sync_all(address_t *adp);
 struct _thread_local_storage *thread_tls(struct _thread_local_storage *tls,
                                          uintptr_t stackaddr,
                                          size_t stacksize,

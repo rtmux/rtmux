@@ -129,6 +129,12 @@ enum lock_class {
                             * while held.  pa_alloc/_pa_free take no
                             * other lock while holding it.
                             */
+    LOCK_CLASS_CHAN_GATE,  /* gated global channels' holder records
+                            * (channel_gate_slock): leaf, taken with no
+                            * lock held or under a channel directory /
+                            * channel lock at gated create, and holding
+                            * nothing else.
+                            */
     LOCK_CLASS_PRIO_DEFER, /* the lists of servers awaiting a priority
                             * settle, one per hart: leaf, taken by force_ready
                             * under any caller lock and holding nothing else.

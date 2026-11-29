@@ -42,6 +42,32 @@ backed by generated evidence rather than this page:
 - HiFive Unmatched: bare-metal shell on the native UART, NVMe + `romfs`, SMP
   spawn/exit loops.
 
+## Open 1.0 criteria on hardware
+
+These run on a board and have a QEMU proxy that CI runs; the board figure is the
+release criterion.
+
+- Crash storm on the HiFive Unmatched: `scripts/fu740-crash-storm.sh` (5000
+  crashing children of five kinds; a 10 ms SCHED_FIFO 50 heartbeat never off the
+  CPU for more than 100 ms). Proxy: `make check-crash-storm`, whose gap is not
+  authoritative under TCG.
+- Teardown interrupt-off span on the HiFive Unmatched:
+  `scripts/fu740-irqoff-budget.sh`. Proxy: the teardown rows of `make
+  check-rt-instr` (8 vs 512 processes within 1.2x).
+- Worst-case lateness under abuse on the HiFive Unmatched: rt-abuse for at least
+  1 000 000 periods, published with its conditions block. Proxy: `make
+  check-rt-abuse` (10 000 periods against a 20 ms QEMU functional budget).
+- Spawn TLB and I-cache broadcasts on the HiFive Unmatched: before and after
+  counts and spawn time (QEMU: 20 to 1 remote shootdowns and 9 to 4 fence.i
+  broadcasts per spawn, the 4 being 1 the load owes its start and 3 the child's
+  own dynamic linker sends after it; `make check-spawn-storm` requires at most 1
+  shootdown per load and exactly the 1 owed fence.i per storm load).
+- Day-long soak: `.github/workflows/soak.yml` with `hours: 24` on the runner
+  named by the `SOAK_RUNNER` variable (a hosted runner stops at 6 hours), a
+  census every minute judged by `scripts/soak-check.py`; on the HiFive Unmatched,
+  the soak's periodic-task lateness. Proxy: `make check-laps LAPS_MODE=soak
+  LAPS=8` (about 31 minutes, 115 ms QEMU functional threshold, 0 misses).
+
 ## Roadmap
 
 - Root-cause the kernel-to-kernel `MsgRead` `EFAULT` on slab-allocated kernel

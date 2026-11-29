@@ -47,10 +47,17 @@ struct fs_ocb {
     unsigned ioflag;         /* mutable per-open flags for F_GETFL/F_SETFL */
     char path[PATH_MAX + 1]; /* absolute path for directory fdinfo */
     int inuse;               /* 1 if allocated */
+    int mapping;             /* 1 if bound for roottask's mapping (fs_mmap) */
 };
 
 #define MAX_OCBS 64
+
+/* The most OCBs mappings may hold, so that they never take the last ones opens
+ * need: a mapping holds its OCB as long as roottask keeps the mapped file.
+ */
+#define MAX_MAPPING_OCBS (MAX_OCBS / 2)
 static struct fs_ocb ocb_pool[MAX_OCBS];
+static int mapping_ocbs;
 static dev_t fs_devno;
 static char fs_mountpoint[PATH_MAX + 1];
 
@@ -68,6 +75,8 @@ static struct fs_ocb *ocb_alloc(void)
 
 static void ocb_free(struct fs_ocb *ocb)
 {
+    if (ocb->mapping)
+        mapping_ocbs--;
     ocb->inuse = 0;
 }
 
@@ -482,6 +491,38 @@ static int fs_devctl(ioserv_context_t *ctp,
     return ENOSYS;
 }
 
+/* IO: mmap. roottask sends _IO_MMAP, naming the client's open file, on a
+ * connection of its own, which it then reads the mapped file's pages through:
+ * bind an OCB for the same file to that connection. A private mapping of a file
+ * here (read-only medium) is then shared by every process mapping it, the text
+ * of a program run from this file system included (roottask vm-fd.c).
+ */
+static int fs_mmap(ioserv_context_t *ctp, io_mmap_t *msg, struct fs_ocb *ocb)
+{
+    struct fs_ocb *map;
+
+    if (!ocb)
+        return EBADF;
+    if (ocb->di.type != ROMFS_T_FILE)
+        return ENODEV;
+    if (mapping_ocbs >= MAX_MAPPING_OCBS || !(map = ocb_alloc()))
+        return ENOMEM;
+    map->inum = ocb->inum;
+    map->di = ocb->di;
+    map->ioflag = O_RDONLY;
+    map->mapping = 1;
+    mapping_ocbs++;
+    if (ioserv_open_bind(ctp, map, NULL) == -1) {
+        int err = errno;
+
+        ocb_free(map);
+        return err;
+    }
+    memset(&msg->o, 0, sizeof msg->o);
+    msg->o.coid = ctp->info.coid;
+    return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+}
+
 /* Function tables and main */
 
 static int fs_sync(ioserv_context_t *ctp, io_sync_t *msg, struct fs_ocb *ocb)
@@ -532,6 +573,7 @@ static const ioserv_ops_t fs_io_funcs = {
     .devctl = fs_devctl,
     .fdinfo = fs_fdinfo,
     .lseek = fs_lseek,
+    .mmap = fs_mmap,
     .sync = fs_sync,
 };
 

@@ -66,6 +66,37 @@ int kcall_op_thread_ctl(thread_t *act,
                         struct kcall_args_thread_ctl *kap);
 void rdecl thread_destroy_stats_snapshot(struct _thread_destroy_stats *out,
                                          int reset);
+int teardown_span_snapshot(struct _teardown_span_stats *out, int reset);
+
+/* Clock cycles to ns at cps cycles a second without forming cyc * 1e9, which
+ * wraps past about 1.8e10 cycles: whole seconds first, then the remainder,
+ * which is below cps.
+ */
+static inline uint64_t cycles_to_ns(uint64_t cyc, uint64_t cps)
+{
+    return cyc / cps * 1000000000ULL + cyc % cps * 1000000000ULL / cps;
+}
+
+void global_channel_gate_open(global_channel_t *gcp, process_t *creator);
+void global_channel_gate_transferred(process_t *prp,
+                                     const void *object,
+                                     uint64_t context);
+void global_channel_revoke_gates(channel_t *chp);
+extern uint64_t channel_gate_overflows;
+#if defined(CONFIG_INSTRUMENTATION)
+uint64_t teardown_span_begin(void);
+void teardown_span_end(uint64_t t0);
+#else
+static inline uint64_t teardown_span_begin(void)
+{
+    return 0;
+}
+
+static inline void teardown_span_end(uint64_t t0)
+{
+    (void) t0;
+}
+#endif
 
 int kdecl
 ksys_interrupt_attach_thread(thread_t *act,
@@ -175,7 +206,10 @@ int rdecl interrupt_attach(unsigned level,
 int rdecl interrupt_attach_event(unsigned level,
                                  const struct sigevent *event,
                                  unsigned flags);
-void rdecl interrupt_detach_entry(process_t *prp, unsigned index);
+int rdecl interrupt_detach_entry(process_t *prp, unsigned index);
+void rdecl interrupt_detach_owned(process_t *prp, thread_t *thp);
+void rdecl interrupt_proc_link(process_t *prp, interrupt_t *itp);
+void rdecl interrupt_release(process_t *prp, interrupt_t *itp);
 int rdecl interrupt_mask(unsigned level, interrupt_t *itp);
 int rdecl interrupt_unmask(unsigned level, interrupt_t *itp);
 int rdecl get_interrupt_level(thread_t *act, unsigned vector);
@@ -683,6 +717,12 @@ void rdecl pril_add(pril_head_t *, void *);
 void rdecl pril_rem(pril_head_t *, void *);
 void rdecl pril_update_register(pril_head_t *, struct pril_update *);
 void rdecl pril_update_unregister(pril_head_t *, struct pril_update *);
+
+/* Whether kernel call number call is one of the message-passing calls. */
+static inline bool ksys_call_is_msg(int call)
+{
+    return call >= __KSYS_MSG_CURRENT && call <= __KSYS_MSG_VERIFY_EVENT;
+}
 
 /* arch-provided */
 uint64_t clock_cycles(void);

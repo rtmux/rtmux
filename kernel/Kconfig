@@ -40,6 +40,21 @@ config PRIO_REPLY_DEPTH
       in /sys/kstats as prio.reply_depth_overflow. See
       docs/pi-pc-design.md "REPLY propagation".
 
+config RT_HEAP_PROFILE
+    bool "Realtime profile: count kernel heap allocations on realtime paths"
+    default y
+    help
+      Classify every kernel heap allocation made after boot by the path
+      that asked for it, and count one from a trap or interrupt handler,
+      a message-passing call, a scheduler call or the dispatch on the way
+      out of the kernel, or a clock or timer call as a realtime-path
+      violation.  The count is kheap.rt_allocs in /sys/kstats, the first
+      violations are logged with their call site, and the rt-check gate
+      requires the count not to move while it runs.  See docs/kstats.md.
+
+      With this off, kheap.rt_allocs is absent and the allocator and trap
+      paths carry no classification code.
+
 config INSTRUMENTATION
     bool "Kernel instrumentation (trace events)"
     default n

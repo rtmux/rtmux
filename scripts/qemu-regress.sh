@@ -15,6 +15,12 @@ TIMEOUT_SET=0
 REPEAT=1
 LAPS=
 PROCS=
+SOAK_HOURS=
+SOAK_MINUTES=
+SOAK_INTERVAL=60
+SOAK_INTERVAL_SET=0
+CRASH_ITERATIONS=5000
+CRASH_ITERATIONS_SET=0
 # QEMU_REGRESS_GDB_ON_TIMEOUT=1 is --gdb-on-timeout for a caller (CI) that
 # cannot pass the flag through its make targets.
 GDB_ON_TIMEOUT=${QEMU_REGRESS_GDB_ON_TIMEOUT:-0}
@@ -583,6 +589,16 @@ Options:
   --mode NAME       Guest rtmux.run mode: syscall-testing,
                     posix-cap-boundary, loader-negative, syscall-testing-disk,
                     spawn-storm (8x100 concurrent posix_spawn),
+                    crash-storm (5000 crashing children of five kinds under a
+                    10 ms heartbeat; scripts/crash-storm-check.sh),
+                    rt-abuse (a SCHED_FIFO periodic task under hogs, the crash
+                    storm, NVMe, console and filesystem-fill load and a
+                    server-fault containment scenario; CPUS=4 by default;
+                    scripts/rt-abuse-check.py), rt-abuse-instr (the same with
+                    CONFIG_INSTRUMENTATION=y),
+                    soak (the full suite in laps under rt-abuse's periodic task,
+                    with a resource census every minute, for --hours or
+                    --minutes, or for --laps laps; scripts/soak-check.py),
                     pci-nvme-smoke, rt-check, leak-gate (opt-in killspawn + laps),
                     version-skew (kernel and initramfs from two trees; expects one
                     "version skew:" line),
@@ -682,8 +698,20 @@ Options:
                     single-server modes: 60; lkl-multi/lkl-multi-crash: 180;
                     lkl-multi --stress: 360)
   --repeat N        Number of boots to run (default: 1)
-  --laps N          syscall-testing/leak-gate: run the suite N times in one boot
-                    (guest rtmux.laps=N) and require N 'lap=<n> PASS' lines
+  --laps N          any suite mode (one that runs syscall_testing): run it N
+                    times in one boot (guest rtmux.laps=N) and require N
+                    'lap=<n> PASS' lines; a mode that never runs the suite
+                    prints none and fails. Not serial-unblock, whose input the
+                    host sends once per boot, nor rt-abuse and rt-abuse-instr,
+                    whose checker judges one run
+  --crash-iterations N
+                    crash-storm: crashing children per storm (default 5000)
+  --hours N, --minutes N
+                    soak: start no lap after N hours (or minutes); the lap in
+                    progress then finishes. Without either, soak needs --laps
+  --soak-interval S soak: seconds between census samples (default 60; at most
+                    what soak-check.py --max-interval prints, 66 s for its
+                    10-minute rolling windows)
   --procs N         spawn-storm: keep N idle processes alive across the storm
                     (guest rtmux.spawn_procs=N) and print the kernel's teardown
                     cost (pshut) and longest interrupts-off window (irqoff)
@@ -1134,6 +1162,41 @@ setup_fdt_sparse_harts_or_skip()
     export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-dtb $FDT_CPU_DTB"
 }
 
+# check_rt_heap LOG GUEST: the guest (rt-check around its probes, rt-abuse
+# around its abuse load) samples kheap.rt_allocs (docs/kstats.md) before and
+# after; a kernel heap allocation from a trap, IPC, scheduler or timer path in
+# between moves it. A missing or empty sample (a kernel built without
+# CONFIG_RT_HEAP_PROFILE) fails too.
+check_rt_heap()
+{
+    local log="$1" guest="$2" line before after t0 t1 excluded
+
+    line="$(grep -a "RTMux ${guest}: kheap.rt_allocs before=" "$log" | tail -n 1)"
+    before="$(printf '%s\n' "$line" | sed -n 's/.*before=\([0-9][0-9]*\) after=.*/\1/p')"
+    after="$(printf '%s\n' "$line" | sed -n 's/.*after=\([0-9][0-9]*\).*/\1/p')"
+    # rt-check leaves teardown-span out of its window (userland/init says
+    # why): the counter must not move up to it nor after it. A guest with no
+    # such line is asserted over its whole window.
+    t0=$before
+    t1=$before
+    line="$(grep -a "RTMux ${guest}: kheap.rt_allocs teardown-span before=" "$log" | tail -n 1)"
+    if [ -n "$line" ]; then
+        t0="$(printf '%s\n' "$line" | sed -n 's/.*span before=\([0-9][0-9]*\) after=.*/\1/p')"
+        t1="$(printf '%s\n' "$line" | sed -n 's/.*span before=[0-9]* after=\([0-9][0-9]*\).*/\1/p')"
+    fi
+    if [ -z "$before" ] || [ -z "$after" ] || [ -z "$t0" ] || [ -z "$t1" ]; then
+        echo "  FAIL     ${MODE}: no kheap.rt_allocs samples (CONFIG_RT_HEAP_PROFILE off?)"
+        return 1
+    fi
+    if [ "$before" != "$t0" ] || [ "$t1" != "$after" ]; then
+        echo "  FAIL     ${MODE}: $((t0 - before + after - t1)) kernel heap allocation(s) on a realtime path"
+        grep -a 'rt-heap: realtime-path allocation' "$log"
+        return 1
+    fi
+    excluded=$((t1 - t0))
+    echo "  PASS     ${MODE}: kheap.rt_allocs delta 0 (at ${after}; ${excluded} during teardown-span, not asserted)"
+}
+
 # check_smp_bringup LOG: the bring-up verdicts for the smp-* modes. OpenSBI
 # picks the boot hart by lottery, so the checks name logical CPUs (the boot hart
 # is always CPU 0; the injected fault hits the last, CPU 3 of 4) rather than
@@ -1526,6 +1589,24 @@ while [ $# -gt 0 ]; do
             PROCS="$2"
             shift 2
             ;;
+        --crash-iterations)
+            CRASH_ITERATIONS="$2"
+            CRASH_ITERATIONS_SET=1
+            shift 2
+            ;;
+        --hours)
+            SOAK_HOURS="$2"
+            shift 2
+            ;;
+        --minutes)
+            SOAK_MINUTES="$2"
+            shift 2
+            ;;
+        --soak-interval)
+            SOAK_INTERVAL="$2"
+            SOAK_INTERVAL_SET=1
+            shift 2
+            ;;
         --keep-logs)
             KEEP_LOGS=1
             shift
@@ -1573,12 +1654,39 @@ case "$LAPS" in
         exit 2
         ;;
     *)
-        if [ "$MODE" != "syscall-testing" ] && [ "$MODE" != "leak-gate" ]; then
-            echo "qemu-regress: --laps is only valid with --mode syscall-testing or leak-gate" >&2
+        # The host feeds serial-unblock its input once, by sequence number from
+        # boot; a second lap would wait for bytes that never come.
+        if [ "$MODE" = "serial-unblock" ]; then
+            echo "qemu-regress: --laps is not valid with serial-unblock (host-driven input)" >&2
+            exit 2
+        fi
+        # rt-abuse-check.py judges one run: one policy line and one event
+        # story, which a second lap would repeat.
+        if [ "$MODE" = "rt-abuse" ] || [ "$MODE" = "rt-abuse-instr" ]; then
+            echo "qemu-regress: --laps is not valid with $MODE (its checker judges one run)" >&2
             exit 2
         fi
         ;;
 esac
+
+case "$CRASH_ITERATIONS" in
+    *[!0-9]* | "")
+        echo "qemu-regress: --crash-iterations needs a positive integer" >&2
+        exit 2
+        ;;
+esac
+if [ "$CRASH_ITERATIONS_SET" -eq 1 ] && [ "$MODE" != "crash-storm" ]; then
+    echo "qemu-regress: --crash-iterations is only valid with --mode crash-storm" >&2
+    exit 2
+fi
+# Normalize (the guest echoes the parsed count, which the verdict compares) and
+# bound it by the guest's atoi() into an int.
+CRASH_ITERATIONS=$(printf '%s' "$CRASH_ITERATIONS" | sed 's/^0*//')
+if [ -z "$CRASH_ITERATIONS" ] || [ "${#CRASH_ITERATIONS}" -gt 10 ] ||
+   [ "$CRASH_ITERATIONS" -gt 2147483647 ]; then
+    echo "qemu-regress: --crash-iterations is 1 to 2147483647" >&2
+    exit 2
+fi
 
 case "$PROCS" in
     "") ;;
@@ -1599,6 +1707,82 @@ case "$PROCS" in
             exit 2
         fi
         ;;
+esac
+
+# soak: one bound, hours or minutes (rtmux.soak_seconds) or laps (rtmux.laps).
+SOAK_SECONDS=0
+for v in "$SOAK_HOURS" "$SOAK_MINUTES" "$SOAK_INTERVAL"; do
+    case "$v" in
+        *[!0-9]*)
+            echo "qemu-regress: --hours, --minutes and --soak-interval take a whole number" >&2
+            exit 2
+            ;;
+    esac
+done
+if [ "$MODE" = "soak" ]; then
+    if [ -n "$SOAK_HOURS" ] && [ -n "$SOAK_MINUTES" ]; then
+        echo "qemu-regress: soak takes --hours or --minutes, not both" >&2
+        exit 2
+    fi
+    [ -n "$SOAK_HOURS" ] && SOAK_SECONDS=$((10#$SOAK_HOURS * 3600))
+    [ -n "$SOAK_MINUTES" ] && SOAK_SECONDS=$((10#$SOAK_MINUTES * 60))
+    if [ "$SOAK_SECONDS" -eq 0 ] && [ -z "$LAPS" ]; then
+        echo "qemu-regress: soak needs a positive --hours, --minutes or --laps" >&2
+        exit 2
+    fi
+    if [ "$SOAK_SECONDS" -gt 0 ] && [ -n "$LAPS" ]; then
+        echo "qemu-regress: soak takes a time or --laps, not both" >&2
+        exit 2
+    fi
+    if [ -z "$SOAK_INTERVAL" ] || [ "$((10#$SOAK_INTERVAL))" -eq 0 ]; then
+        echo "qemu-regress: --soak-interval needs a positive number of seconds" >&2
+        exit 2
+    fi
+    SOAK_INTERVAL=$((10#$SOAK_INTERVAL))
+    # A longer interval leaves soak-check.py's rolling windows (docs/kstats.md)
+    # too few samples to fit, which it would only say at the end of the run.
+    max_interval=$(python3 scripts/soak-check.py --max-interval) || exit 2
+    if [ "$SOAK_INTERVAL" -gt "$max_interval" ]; then
+        echo "qemu-regress: --soak-interval is at most $max_interval s (soak-check.py's rolling windows)" >&2
+        exit 2
+    fi
+    # The lap in progress at the deadline still runs (about 230 s on one
+    # hart), and a lap bound runs that long a lap; 300 s a lap leaves a margin.
+    if [ "$TIMEOUT_SET" -eq 0 ]; then
+        if [ -n "$LAPS" ]; then
+            TIMEOUT=$((10#$LAPS * 300 + 300))
+        else
+            TIMEOUT=$((SOAK_SECONDS + 900))
+        fi
+    fi
+elif [ -n "$SOAK_HOURS$SOAK_MINUTES" ] || [ "$SOAK_INTERVAL_SET" -eq 1 ]; then
+    echo "qemu-regress: --hours, --minutes and --soak-interval are only valid with --mode soak" >&2
+    exit 2
+fi
+
+# crash-storm spawns thousands of fresh images, so TCG's translation cache keeps
+# filling; each whole-cache flush stops every hart for a time that grows with the
+# cache, and at QEMU's default it outlasts the heartbeat bound (see EMU_TCG_TB_SIZE
+# in scripts/emu.sh). A smaller cache flushes more often, each time briefly.
+# rt-abuse runs the same storm under its critical task, on four harts unless
+# CPUS says otherwise, and says which cache its timing figures were taken with.
+case "$MODE" in
+crash-storm)
+    export EMU_TCG_TB_SIZE="${EMU_TCG_TB_SIZE:-256}"
+    ;;
+rt-abuse|rt-abuse-instr)
+    export EMU_TCG_TB_SIZE="${EMU_TCG_TB_SIZE:-256}"
+    export CPUS="${CPUS:-4}"
+    echo "  NOTE     ${MODE}: spawn-heavy timing mode, CPUS=${CPUS}," \
+        "TCG translation cache ${EMU_TCG_TB_SIZE} MiB (EMU_TCG_TB_SIZE)"
+    ;;
+soak)
+    # The suite's laps on the harts the nightly laps use (emu.sh's default),
+    # under rt-abuse's critical task: a timing mode, as rt-abuse is.
+    export EMU_TCG_TB_SIZE="${EMU_TCG_TB_SIZE:-256}"
+    echo "  NOTE     soak: timing mode, CPUS=${CPUS:-1}," \
+        "TCG translation cache ${EMU_TCG_TB_SIZE} MiB (EMU_TCG_TB_SIZE)"
+    ;;
 esac
 
 # leak-gate (opt-in) runs killspawn and then LAPS suite laps; default 3 laps.
@@ -1622,7 +1806,7 @@ fi
 # regex (boot/pci-nvme-smoke's '^login:', sh-posix's anchored suite marker).
 PASS_GREP=-F
 case "$MODE" in
-    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm)
+    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm|crash-storm|rt-abuse|soak)
         BEGIN_MARKER="RTMux ${MODE}: BEGIN"
         PASS_MARKER="RTMux ${MODE}: PASS"
         FAIL_MARKER="RTMux ${MODE}: FAIL"
@@ -1727,12 +1911,25 @@ case "$MODE" in
             exit 2
         fi
         ;;
+    rt-abuse-instr)
+        BEGIN_MARKER="RTMux rt-abuse: BEGIN"
+        PASS_MARKER="RTMux rt-abuse: PASS"
+        FAIL_MARKER="RTMux rt-abuse: FAIL"
+        MODE_ARG="rtmux.run=rt-abuse"
+        NEEDS_INSTRUMENTATION=1
+        ;;
     rt-check-instr)
         BEGIN_MARKER="RTMux rt-check: BEGIN"
         PASS_MARKER="RTMux rt-check: PASS"
         FAIL_MARKER="RTMux rt-check: FAIL"
         MODE_ARG="rtmux.run=rt-check"
         NEEDS_INSTRUMENTATION=1
+
+        # teardown-span fills the process table to 512 with idle residents of
+        # about 2 MiB each, which the default 256 MiB guest cannot hold.
+        if [ "${EMU_MEM_MB:-0}" -lt 1280 ]; then
+            export EMU_MEM_MB=1280
+        fi
         ;;
     trace-negative)
 
@@ -2524,6 +2721,39 @@ report_spawn_storm_cost()
     return $rc
 }
 
+# report_teardown_span LOG: rt-check-instr's teardown-span verdict line must be
+# there (on an instrumented kernel the probe may not SKIP), and its rounds become
+# rt-budget blocks in LOG.rt-budget.md through scripts/rt-trace-budget.py.
+report_teardown_span()
+{
+    local log="$1" summary git_sha qemu_version cfg_hash="unknown"
+
+    summary=$(tr -d '\r' <"$log" | grep -a '^teardown-span: base_procs=' | tail -n 1)
+    if [ -z "$summary" ]; then
+        echo "  FAIL     ${MODE}: teardown-span printed no verdict (skipped or died)"
+        tr -d '\r' <"$log" | grep -a '^teardown-span' | tail -n 5
+        return 1
+    fi
+    echo "  $summary"
+    if [ -f .config ]; then
+        if command -v sha256sum >/dev/null 2>&1; then
+            cfg_hash="sha256:$(sha256sum .config | cut -d' ' -f1)"
+        else
+            cfg_hash="sha256:$(shasum -a 256 .config | cut -d' ' -f1)"
+        fi
+    fi
+    qemu_version=$("${QEMU:-qemu-system-riscv64}" --version 2>/dev/null |
+        sed -n '1s/^QEMU emulator version //p')
+    git_sha=${RTMUX_GIT_SHA:-$(git rev-parse --short HEAD 2>/dev/null || printf unknown)}
+    echo "  TRACE    ${log}.rt-budget.md"
+    python3 scripts/rt-trace-budget.py --teardown-log "$log" \
+        --command "scripts/qemu-regress.sh --mode $MODE --timeout $TIMEOUT --keep-logs" \
+        --config-hash "$cfg_hash" \
+        --target "qemu-system-riscv64 ${qemu_version:-unknown} virt, ${CPUS:-1} vCPU, ${EMU_MEM_MB}M, TCG multi-thread" \
+        --opensbi "QEMU bundled default (-bios ${BIOS:-default})" \
+        --kernel-git-sha "$git_sha" >"${log}.rt-budget.md"
+}
+
 # check_hartwatch_reports LOG: neighbour-watchdog verdict. hart-watchdog needs
 # exactly one report, naming the injected hart, at 2000..2500 ms of silence (the
 # stall lasts 3 s, and the report must land within 2.5 s of the last progress);
@@ -2598,6 +2828,51 @@ check_fault_report_bound()
         return 1
     fi
     echo "  OK       ${MODE}: ${lines} '${pattern}' lines for ${events} events (limit ${limit})"
+}
+
+# check_stack_guard_fault LOG KIND: the stack-overflow child of KIND (main or
+# worker) printed the guard below its stack; the kernel's fault report for that
+# pid must name an address inside it, so the overflow faulted on the guard and
+# did not write into the mapping below. The report is rate-limited per call
+# site; the two overflows are the third and fourth user faults of the
+# fault-recovery boot, well inside KPRINTF_RL_BURST, so their lines print.
+check_stack_guard_fault()
+{
+    local log="$1" kind="$2" line pid lo hi addr
+
+    # The first child's: under --laps a later lap's report can be past the
+    # rate limiter's burst and suppressed.
+    line=$(grep -aE "^stack-guard kind=${kind} pid=[0-9]+ lo=[0-9a-f]{16} hi=[0-9a-f]{16}" "$log" |
+           head -n 1)
+    if [ -z "$line" ]; then
+        echo "  FAIL     ${MODE}: no stack-guard line for the ${kind} stack"
+        return 1
+    fi
+    [[ $line =~ pid=([0-9]+)\ lo=([0-9a-f]{16})\ hi=([0-9a-f]{16}) ]]
+    pid=${BASH_REMATCH[1]} lo=${BASH_REMATCH[2]} hi=${BASH_REMATCH[3]}
+    # The first report for that pid within a few lines of its stack-guard
+    # line: the kernel writes to the UART directly and the child through the
+    # console server, so the report can come a little early or late, while a
+    # later child that reuses the pid must not stand in for it.
+    addr=$(awk -v want="$line" -v pid="$pid" '
+        NR == FNR { if (!w && $0 == want) w = FNR; next }
+        FNR > w + 20 { exit }
+        FNR >= w - 20 && match($0, "user fault: pid=" pid " tid=[0-9]+ signo=11 .* addr=[0-9a-f]+ ") {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/.* addr=/, "", s)
+            sub(/ $/, "", s)
+            print s
+            exit
+        }' "$log" "$log")
+    if [ -z "$addr" ]; then
+        echo "  FAIL     ${MODE}: no SIGSEGV report for the ${kind} overflow (pid ${pid})"
+        return 1
+    fi
+    if (( 16#$addr < 16#$lo || 16#$addr >= 16#$hi )); then
+        echo "  FAIL     ${MODE}: ${kind} overflow faulted at ${addr}, outside the guard [${lo}, ${hi})"
+        return 1
+    fi
+    echo "  OK       ${MODE}: ${kind} overflow faulted at ${addr} in the guard [${lo}, ${hi})"
 }
 
 # check_roottask_wait_reports LOG: roottask wait-scan verdict. Each held sync
@@ -2754,6 +3029,12 @@ run_one()
     fi
     if [ -n "$LAPS" ]; then
         cmd+=("rtmux.laps=${LAPS}")
+    fi
+    if [ "$MODE" = "crash-storm" ]; then
+        cmd+=("rtmux.crash_iterations=${CRASH_ITERATIONS}")
+    fi
+    if [ "$MODE" = "soak" ]; then
+        cmd+=("rtmux.soak_seconds=${SOAK_SECONDS}" "rtmux.soak_interval=${SOAK_INTERVAL}")
     fi
     if [ -n "$PROCS" ]; then
         cmd+=("rtmux.spawn_procs=${PROCS}")
@@ -3052,6 +3333,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
 
     if [ -n "$LAPS" ]; then
         local lap
+        # A multi-stage mode prints one lap=1..N set per stage, so a PASS line
+        # for each lap does not mean every stage passed it: no lap may FAIL.
+        if tr -d '\r' <"$log" | grep -Eq '^lap=[0-9]+ FAIL$'; then
+            echo "  FAIL     ${MODE} lap failed: $(tr -d '\r' <"$log" | grep -Em1 '^lap=[0-9]+ FAIL$')"
+            tail -n 160 "$log"
+            return 1
+        fi
         for lap in $(seq 1 "$LAPS"); do
 
             # The serial log ends lines with CR LF, and grep -E does not read
@@ -3074,6 +3362,35 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         tail -n 160 "$log"
         return 1
     fi
+
+    # A mode that runs /bin/tracelogger passes only on a capture that finished
+    # whole: tracelogger prints its closing lines after its last drain, so a
+    # capture the mode's end cut short, or that the bounded wait for it killed,
+    # has none, and the windows the trace exports are built from would be
+    # truncated without a word. A capture that lost buffers or records prints
+    # FAIL instead of PASS; any tracelogger FAIL line fails the mode.
+    case "$MODE" in
+        tracelogger | tracelogger-kcall | tracelogger-pi | tracelogger-lkl-fsd | \
+            tracelogger-lkl-netd | tracelogger-lkl-netd-default)
+            tl_verdict=$(tr -d '\r' <"$log" |
+                grep -E '^tracelogger: (FAIL|PASS$|captured [0-9]+ events$)')
+            case "$tl_verdict" in
+                *"tracelogger: FAIL"*)
+                    echo "  FAIL     ${MODE} tracelogger reported a failed capture"
+                    printf '%s\n' "$tl_verdict" | grep '^tracelogger: FAIL'
+                    return 1
+                    ;;
+            esac
+            case "$tl_verdict" in
+                *"tracelogger: captured "*"tracelogger: PASS"*) ;;
+                *)
+                    echo "  FAIL     ${MODE} tracelogger did not finish its capture"
+                    tail -n 160 "$log"
+                    return 1
+                    ;;
+            esac
+            ;;
+    esac
 
     if [ "$MODE" = "lkl-netd-direct-denied" ] &&
        ! grep -Fq 'lkl-netd: lkl_start_kernel returned' "$log"; then
@@ -3163,6 +3480,31 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         check_roottask_wait_reports "$log" || return 1
     fi
 
+    if [ "$MODE" = "crash-storm" ]; then
+        scripts/crash-storm-check.sh "$log" "$CRASH_ITERATIONS" || {
+            echo "  FAIL     crash-storm verdict"
+            return 1
+        }
+    fi
+
+    if [ "$MODE" = "rt-check-instr" ]; then
+        report_teardown_span "$log" || return 1
+    fi
+
+    if [ "$MODE" = "soak" ]; then
+        python3 scripts/soak-check.py "$log" || {
+            echo "  FAIL     soak verdict"
+            return 1
+        }
+    fi
+
+    if [ "$MODE" = "rt-abuse" ] || [ "$MODE" = "rt-abuse-instr" ]; then
+        python3 scripts/rt-abuse-check.py "$log" || {
+            echo "  FAIL     ${MODE} verdict"
+            return 1
+        }
+    fi
+
     if [ "$MODE" = "spawn-storm" ]; then
         check_spawn_storm_loader "$log" || return 1
         if [ -n "$PROCS" ]; then
@@ -3199,6 +3541,15 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         fi
     fi
 
+    case "$MODE" in
+    rt-check|rt-check-instr)
+        check_rt_heap "$log" rt-check || return 1
+        ;;
+    rt-abuse|rt-abuse-instr)
+        check_rt_heap "$log" rt-abuse || return 1
+        ;;
+    esac
+
     if [ "$MODE" = "fault-recovery" ]; then
         require_log_patterns_in_order "$log" "fault recovery probes" \
             '^  PASS  fault-recovery illegal_syscall[[:space:]]*$' \
@@ -3210,6 +3561,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  fault-recovery readonly_write_fault[[:space:]]*$' || return 1
         require_log_patterns "$log" "fault recovery readonly event" \
             '^fault-event event_id=user-page-fault severity=thread-fatal subject=self cause=--fault-mprotect-ro action=reported-signal authority_delta=none[[:space:]]*$' || return 1
+        require_log_patterns_in_order "$log" "stack guard overflow" \
+            '^  PASS  fault-recovery main_stack_overflow[[:space:]]*$' \
+            '^fault-event event_id=user-page-fault severity=thread-fatal subject=self cause=--fault-main-stack-overflow action=reported-signal authority_delta=none[[:space:]]*$' \
+            '^  PASS  fault-recovery worker_stack_overflow[[:space:]]*$' \
+            '^fault-event event_id=user-page-fault severity=thread-fatal subject=self cause=--fault-worker-stack-overflow action=reported-signal authority_delta=none[[:space:]]*$' || return 1
+        check_stack_guard_fault "$log" main || return 1
+        check_stack_guard_fault "$log" worker || return 1
         # --fault-sigsegv stores to address 1: the report names that address,
         # not the signal number.
         require_log_patterns "$log" "fault address" \
@@ -3223,9 +3581,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  fault-recovery bad_syscall_enosys[[:space:]]*$' \
             '^fault-event event_id=illegal-syscall severity=deny subject=self cause=out-of-range-call action=return-ENOSYS authority_delta=none[[:space:]]*$' \
             '^  PASS  fault-recovery crash_loop[[:space:]]*$' || return 1
-        check_fault_report_bound "$log" 'ecall: invalid syscall' 100000 || return 1
-        # Three single faults above, then the crash loop's forty children.
-        check_fault_report_bound "$log" 'user fault: ' 43 || return 1
+        check_fault_report_bound "$log" 'ecall: invalid syscall' $((100000 * ${LAPS:-1})) ||
+            return 1
+        # Five single faults above, then the crash loop's forty children, per lap.
+        check_fault_report_bound "$log" 'user fault: ' $((45 * ${LAPS:-1})) || return 1
     fi
 
     if [ "$MODE" = "rcu-lookup-measure" ]; then
@@ -3298,6 +3657,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     if [ "$MODE" = "smp-invariants" ]; then
         require_log_patterns_in_order "$log" "SMP invariant smoke" \
             '^lock-rank-stress: AB_workers=' \
+            '^lock-rank-stress: malloc threads=4 .* held=0 ok[[:space:]]*$' \
             '^rcu-lookup-measure: measure-overhead samples=100 ' \
             '^revoke-stress: PASS[[:space:]]*$' \
             '^preempt-latency: (PASS|AUDIT-REQUIRED) ' \

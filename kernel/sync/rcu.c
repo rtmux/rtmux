@@ -125,8 +125,7 @@ static void rcu_sched_busy_add(struct rcu_sched_busy *detail, int syscall)
     } else if (syscall >= __KSYS_THREAD_CREATE &&
                syscall <= __KSYS_THREAD_CTL) {
         detail->thread++;
-    } else if (syscall >= __KSYS_MSG_CURRENT &&
-               syscall <= __KSYS_MSG_VERIFY_EVENT) {
+    } else if (ksys_call_is_msg(syscall)) {
         detail->msg++;
     } else if (syscall >= __KSYS_NOP && syscall <= __KSYS_SYS_SPARE1) {
         detail->sys++;

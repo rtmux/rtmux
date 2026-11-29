@@ -469,7 +469,16 @@ void kext_debug_detach(void *args)
                 struct sigevent ev;
 
                 (*proc_hooks->proc_threads_destroyed)(prp, &ev);
-                sigevent_proc(&ev);
+
+                /* Not sigevent_proc: it cannot reach ROOTTASK_COID. The notice
+                 * draws on the soul the process has held since it was created
+                 * (kext_process_create), so it cannot fail for want of one.
+                 */
+                if (sigevent_notification_roottask_reserved(
+                        ev.sigev_code, (unsigned) ev.sigev_priority,
+                        (uintptr_t) ev.sigev_value.sival_int) != EOK)
+                    kprintf("debug: pid %d: termination notification failed\n",
+                            (int) prp->pid);
             }
         } else if (!dep || (dep->flags & _DEBUG_FLAG_RLC)) {
             cont_threads(prp, 0);

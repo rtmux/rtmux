@@ -25,6 +25,7 @@
 #include <sched.h>
 #include <stdalign.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/procfs.h>
 #include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
@@ -209,55 +210,17 @@ static void test_connection_send_revoke(void)
  */
 #define DISC_CONNS 16
 #define DISC_ROUNDS 100
-#define DISC_SETTLE_NS 20000000L
-#define DISC_WAIT_POLLS 200 /* x DISC_SETTLE_NS = 4 s */
 #define DISC_PID_NONE "2147483647"
 
 static int disc_fd = -1;
 
-static long disc_stat(const char *key)
-{
-    char snap[4096];
-    size_t klen = strlen(key);
-    ssize_t n, total = 0;
-
-    if (lseek(disc_fd, 0, SEEK_SET) != 0)
-        return -1;
-    while (total < (ssize_t) sizeof snap - 1 &&
-           (n = read(disc_fd, snap + total, sizeof snap - 1 - (size_t) total)) > 0)
-        total += n;
-    snap[total < 0 ? 0 : total] = '\0';
-    for (const char *p = snap; p && *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL)
-        if (!strncmp(p, key, klen) && p[klen] == '=')
-            return strtol(p + klen + 1, NULL, 10);
-    return -1;
-}
-
-static void disc_nap(void)
-{
-    struct timespec ts = {.tv_nsec = DISC_SETTLE_NS};
-
-    (void) nanosleep(&ts, NULL);
-}
-
-/* Poll until "key" reaches "want" (want >= 0), or holds one value over two
- * consecutive samples (want < 0).
- *
- * Returns the last value read.
- */
-static long disc_wait(const char *key, long want)
-{
-    long v = disc_stat(key), prev = -2;
-
-    for (int i = 0; i < DISC_WAIT_POLLS; i++) {
-        if (want >= 0 ? v >= want : v == prev)
-            break;
-        prev = v;
-        disc_nap();
-        v = disc_stat(key);
-    }
-    return v;
-}
+/* The gauges a round must return to. */
+static const char *const disc_keys[] = {
+    "soul.connect.used",
+    "soul.notification.reserved",
+    "soul.notification.used",
+};
+#define DISC_KEYS (sizeof disc_keys / sizeof disc_keys[0])
 
 /* Run /bin/inject to completion: its exit status, or -1 if it did not run. */
 int inject_run(const char *a1, const char *a2, const char *a3)
@@ -333,11 +296,169 @@ int test_wait_flag(atomic_int *flag, int want, int ms)
     return atomic_load(flag) >= want;
 }
 
+/* A caught signal interrupts a blocking reap without consuming the child, so
+ * the wait is retried until it returns pid or another error.
+ */
+pid_t test_waitpid(pid_t pid, int *status)
+{
+    pid_t got;
+
+    do
+        got = waitpid(pid, status, 0);
+    while (got == -1 && errno == EINTR);
+    return got;
+}
+
 /* Arm a timeout for the calling thread's next receive. */
 void test_receive_within(uint64_t ns)
 {
     (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL, &ns,
                            NULL);
+}
+
+uint64_t test_mono_ns(void)
+{
+    struct timespec ts;
+
+    (void) clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+void *test_shm_page(const char *name, int create)
+{
+    static const char zero[__PAGESIZE];
+    int fd;
+    void *p;
+
+    if (create)
+        (void) shm_unlink(name);
+    fd = shm_open(name, O_RDWR | (create ? O_CREAT | O_EXCL : 0), 0600);
+    if (fd < 0)
+        return NULL;
+    if (create && pwrite(fd, zero, sizeof zero, 0) != (ssize_t) sizeof zero) {
+        (void) close(fd);
+        return NULL;
+    }
+    p = mmap(NULL, __PAGESIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    (void) close(fd);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+int test_start_thread(pthread_t *tid, int policy, int prio, void *(*fn)(void *), void *arg)
+{
+    pthread_attr_t attr;
+    struct sched_param sp = {.sched_priority = prio};
+    int rc;
+
+    rc = pthread_attr_init(&attr);
+    if (rc == EOK)
+        rc = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    if (rc == EOK)
+        rc = pthread_attr_setschedpolicy(&attr, policy);
+    if (rc == EOK)
+        rc = pthread_attr_setschedparam(&attr, &sp);
+    if (rc == EOK)
+        rc = pthread_create(tid, &attr, fn, arg);
+    (void) pthread_attr_destroy(&attr);
+    return rc;
+}
+
+int kstats_read(int fd, char *buf, size_t cap)
+{
+    ssize_t n, total = 0;
+
+    if (lseek(fd, 0, SEEK_SET) != 0)
+        return -1;
+    while (total < (ssize_t) cap - 1 && (n = read(fd, buf + total, cap - 1 - (size_t) total)) > 0)
+        total += n;
+    buf[total < 0 ? 0 : total] = '\0';
+    return (int) total;
+}
+
+long kstats_get(const char *snap, const char *key)
+{
+    size_t klen = strlen(key);
+
+    for (const char *p = snap; p && *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL)
+        if (!strncmp(p, key, klen) && p[klen] == '=')
+            return strtol(p + klen + 1, NULL, 10);
+    return -1;
+}
+
+long kstats_lookup(const char *key, char *buf, size_t cap)
+{
+    int fd = open("/sys/kstats", O_RDONLY | O_CLOEXEC), n;
+
+    if (fd < 0)
+        return -1;
+    n = kstats_read(fd, buf, cap);
+    (void) close(fd);
+    return n > 0 ? kstats_get(buf, key) : -1;
+}
+
+long kstats_value(const char *key)
+{
+    static char buf[8192];
+
+    return kstats_lookup(key, buf, sizeof buf);
+}
+
+enum {
+    KSTATS_QUIET_GIVEUP_MS = 10000, /* well above docs/kstats.md's census.ns ceiling */
+    KSTATS_WAIT_MS = 5000,
+    KSTATS_POLL_MS = 20,
+};
+
+/* One snapshot of keys into out, on fd or (fd < 0) a fresh open: 0, or -1 when
+ * /sys/kstats could not be read or a key is missing.
+ */
+static int kstats_sample(int fd, const char *const *keys, long *out, int n)
+{
+    char buf[8192];
+    int len, own = fd < 0, bad = 0;
+
+    if (own)
+        fd = open("/sys/kstats", O_RDONLY | O_CLOEXEC);
+    len = fd >= 0 ? kstats_read(fd, buf, sizeof buf) : -1;
+    if (own && fd >= 0)
+        (void) close(fd);
+    for (int i = 0; i < n; i++)
+        bad |= (out[i] = len > 0 ? kstats_get(buf, keys[i]) : -1) < 0;
+    return bad ? -1 : 0;
+}
+
+int kstats_quiet(int fd, const char *const *keys, long *out, int n)
+{
+    const _Atomic uint64_t *seq = soak_census_seq();
+    uint64_t give_up = test_mono_ns() + (uint64_t) KSTATS_QUIET_GIVEUP_MS * 1000000ULL, s0;
+
+    if (!seq)
+        return kstats_sample(fd, keys, out, n);
+    for (;;) {
+        s0 = atomic_load(seq);
+        if (!(s0 & 1)) {
+            if (kstats_sample(fd, keys, out, n) != 0)
+                return -1;
+            if (atomic_load(seq) == s0)
+                return 0;
+        }
+        if (test_mono_ns() >= give_up)
+            return -1;
+        sleep_ms(KSTATS_POLL_MS);
+    }
+}
+
+int kstats_wait(int fd, const char *key, long want, int at_least, long *v)
+{
+    uint64_t give_up = test_mono_ns() + (uint64_t) KSTATS_WAIT_MS * 1000000ULL;
+
+    for (;;) {
+        if (kstats_quiet(fd, &key, v, 1) == 0 && (at_least ? *v >= want : *v == want))
+            return 0;
+        if (test_mono_ns() >= give_up)
+            return -1;
+        sleep_ms(KSTATS_POLL_MS);
+    }
 }
 
 /* Keep the observer process alive through the injected window. Reaping an
@@ -434,27 +555,29 @@ static void disc_kill(pid_t pid)
     (void) waitpid(pid, &st, 0);
 }
 
-/* One round; returns NULL on success, else a static failure description. */
-static const char *disc_round(int chid, const char *pidarg, char *detail,
+/* One round from the gauges baseline (disc_keys); returns NULL on success, else
+ * a static failure description.
+ */
+static const char *disc_round(int chid,
+                              const char *pidarg,
+                              const long *base,
+                              char *detail,
                               size_t dsz)
 {
     char chidarg[16];
     char *cargv[] = {"syscall_testing", "--disconnect-child", (char *) pidarg,
                      chidarg, NULL};
-    long conn0 = disc_wait("soul.connect.used", -1);
-    long res0 = disc_stat("soul.notification.reserved");
-    long nused0 = disc_stat("soul.notification.used");
-    long conn1, res1, nused1;
-    int got = 0;
+    long conn0 = base[0], res0 = base[1], nused0 = base[2];
+    long conn1 = -1, res1 = -1, nused1 = -1;
+    int got = 0, back;
     pid_t pid;
 
     snprintf(chidarg, sizeof chidarg, "%d", chid);
     if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, cargv, NULL) != 0)
         return "spawn failed";
-    (void) disc_wait("soul.connect.used", conn0 + DISC_CONNS);
-    conn1 = disc_wait("soul.connect.used", -1); /* the child is parked */
-    res1 = disc_stat("soul.notification.reserved");
-    if (res1 < res0 + DISC_CONNS) {
+    /* The child has made its connections, all it makes before it parks. */
+    if (kstats_wait(disc_fd, "soul.connect.used", conn0 + DISC_CONNS, 1, &conn1) != 0 ||
+        kstats_wait(disc_fd, "soul.notification.reserved", res0 + DISC_CONNS, 1, &res1) != 0) {
         snprintf(detail, dsz, "reserved %ld -> %ld, connect.used %ld -> %ld",
                  res0, res1, conn0, conn1);
         disc_kill(pid);
@@ -466,9 +589,7 @@ static const char *disc_round(int chid, const char *pidarg, char *detail,
     }
 
     disc_kill(pid);
-    (void) disc_wait("soul.notification.used", nused0 + DISC_CONNS);
-    nused1 = disc_wait("soul.notification.used", -1);
-    if (nused1 != nused0 + DISC_CONNS) {
+    if (kstats_wait(disc_fd, "soul.notification.used", nused0 + DISC_CONNS, 0, &nused1) != 0) {
         snprintf(detail, dsz, "%ld of %d notices queued", nused1 - nused0,
                  DISC_CONNS);
         return "disconnect notice lost";
@@ -490,10 +611,10 @@ static const char *disc_round(int chid, const char *pidarg, char *detail,
             (void) __connect_detach((uint64_t) n.scoid);
         }
     }
-    conn1 = disc_wait("soul.connect.used", conn0);
-    res1 = disc_stat("soul.notification.reserved");
-    nused1 = disc_wait("soul.notification.used", -1);
-    if (got != DISC_CONNS || conn1 != conn0 || res1 != res0 || nused1 != nused0) {
+    back = kstats_wait(disc_fd, "soul.connect.used", conn0, 0, &conn1) == 0;
+    back &= kstats_wait(disc_fd, "soul.notification.reserved", res0, 0, &res1) == 0;
+    back &= kstats_wait(disc_fd, "soul.notification.used", nused0, 0, &nused1) == 0;
+    if (got != DISC_CONNS || !back) {
         snprintf(detail, dsz,
                  "received %d, connect.used %+ld reserved %+ld notification.used %+ld",
                  got, conn1 - conn0, res1 - res0, nused1 - nused0);
@@ -509,6 +630,7 @@ int disconnect_under_alloc_failure(void)
 {
     char pidarg[16], detail[160] = "";
     const char *why = NULL;
+    long base[DISC_KEYS];
     int chid, round;
 
     if (inject_run("alloc-status", NULL, NULL) != 0)
@@ -525,8 +647,17 @@ int disconnect_under_alloc_failure(void)
     }
     snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
 
+    /* Every round returns the gauges to one baseline, read outside a soak
+     * census, whose connections and notices would otherwise land in it.
+     */
+    if (kstats_quiet(disc_fd, disc_keys, base, (int) DISC_KEYS) != 0) {
+        test_fail("disconnect_under_alloc_failure baseline", "/sys/kstats unreadable");
+        (void) channel_destroy(chid);
+        (void) close(disc_fd);
+        return 0;
+    }
     for (round = 0; round < DISC_ROUNDS && !why; round++)
-        why = disc_round(chid, pidarg, detail, sizeof detail);
+        why = disc_round(chid, pidarg, base, detail, sizeof detail);
     if (why) {
         char msg[256];
 

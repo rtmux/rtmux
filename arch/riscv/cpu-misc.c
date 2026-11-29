@@ -461,6 +461,11 @@ void rdecl send_ipi_deferred(uint64_t cpus)
             sbi_send_ipi(1UL, hart_ids[cpu]);
 }
 
+/* Broadcasts since boot: cpu_icache_sync_all calls that fenced at least one
+ * other hart (kstat icache.remote_syncs).
+ */
+_Atomic uint64_t icache_remote_syncs;
+
 /* cpu_icache_sync_all — make freshly-written instructions visible to
  * instruction fetch on EVERY hart.
  *
@@ -475,9 +480,9 @@ void rdecl send_ipi_deferred(uint64_t cpus)
  * The loading hart fences locally; the others are fenced via the SBI
  * REMOTE_FENCE_I broadcast so the program is safe to run wherever the scheduler
  * later dispatches it. (On a single-hart system the local fence is sufficient
- * and the broadcast is skipped.)
+ * and the broadcast is skipped.) True if the broadcast went to another hart.
  */
-void cpu_icache_sync_all(void)
+bool cpu_icache_sync_all(void)
 {
     extern unsigned hart_ids[];
     unsigned self = get_cpunum();
@@ -488,7 +493,7 @@ void cpu_icache_sync_all(void)
     cpu_icache_sync(); /* local fence.i */
 
     if (num_processors <= 1)
-        return;
+        return false;
 
     /* Every admitted hart ID is below 64 (admit_hart() parks larger ones for
      * want of a PLIC context), so one mask from base 0 names them all.
@@ -497,8 +502,11 @@ void cpu_icache_sync_all(void)
         if (i != self && cpu_in_mask(online, i))
             mask |= 1UL << hart_ids[i];
     }
-    if (mask != 0)
-        sbi_remote_fence_i(mask, 0);
+    if (mask == 0)
+        return false;
+    sbi_remote_fence_i(mask, 0);
+    atomic_fetch_add_explicit(&icache_remote_syncs, 1, memory_order_relaxed);
+    return true;
 }
 
 /* smp_flush_tlb — flush TLB across all CPUs. */

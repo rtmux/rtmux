@@ -178,6 +178,8 @@ int mm_pmem_add(paddr_t start, paddr_t len)
     end = ((uintptr_t) (start + len) & ~(MEM_ALIGNMENT - 1));
 
     if ((end > addr) && (end != 0)) {
+        /* Free space for the heap, not a block it handed out. */
+        kheap_held_adjust(end - addr, 1);
         _sfree((void *) CPU_P2V(addr), end - addr);
     }
     return EOK;

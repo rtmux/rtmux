@@ -23,6 +23,8 @@
 
 #include <align.h>
 #include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,10 +66,22 @@
 #define SYSFS_IOSERV_ACCOUNTING_BUFSZ 2048
 #define SYSFS_NAMESPACE_STATS_BUFSZ 512
 
-/* 3 lines per pool (~40 B each) + pa.free_bytes + a line per hart, with
- * headroom.
+/* /sys/kstats at every field's widest (20 digits for a 64-bit value, 10 for a
+ * 32-bit one): three lines per soul pool, none longer than its .reserved line,
+ * then the other gauges (about 1.2 KiB, bounded by SYSFS_KSTATS_GAUGES) and a
+ * timer.N.intr line of at most 40 bytes per hart. A snapshot that still does
+ * not fit ends in kstats.truncated=1, which has room of its own.
  */
-#define SYSFS_KSTATS_BUFSZ 4096
+#define SYSFS_KSTATS_POOL(name, var) \
+    +3 * (sizeof("soul." #name ".reserved=\n") - 1 + 10)
+#define SYSFS_KSTATS_POOLS (0 KSTAT_SOUL_LIST(SYSFS_KSTATS_POOL))
+#define SYSFS_KSTATS_GAUGES 2048
+#define SYSFS_KSTATS_HART 40
+#define SYSFS_KSTATS_TRUNCATED "kstats.truncated=1\n"
+#define SYSFS_KSTATS_BUFSZ                       \
+    (SYSFS_KSTATS_POOLS + SYSFS_KSTATS_GAUGES +  \
+     SYSFS_KSTATS_HART * CONFIG_PROCESSORS_MAX + \
+     sizeof(SYSFS_KSTATS_TRUNCATED))
 
 static dev_t sysfs_devno;
 
@@ -93,6 +107,36 @@ static size_t synth_namespace_stats(char *buf, size_t cap)
     return namespace_stats_snapshot(buf, cap);
 }
 
+/* A /sys/kstats snapshot being written. room holds back the space of the
+ * kstats.truncated line, which a block that does not fit asks for.
+ */
+struct kstats_out {
+    char *buf;
+    size_t room;
+    size_t len;
+    bool truncated;
+};
+
+/* Append one block of lines to the snapshot, or none of it if it won't fit. */
+static void __attribute__((format(printf, 2, 3)))
+kstats_put(struct kstats_out *o, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    if (o->len >= o->room) {
+        o->truncated = true;
+        return;
+    }
+    va_start(ap, fmt);
+    n = vsnprintf(o->buf + o->len, o->room - o->len, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t) n >= o->room - o->len)
+        o->truncated = true;
+    else
+        o->len += (size_t) n;
+}
+
 /* /sys/kstats: "key=value" lines, one per gauge. Keys are documented in
  * docs/kstats.md. Only aggregate counts; no object ids or pointers.
  */
@@ -105,91 +149,135 @@ static size_t synth_kstats(char *buf, size_t cap)
     };
     struct kstat_soul_rec recs[KSTAT_SOUL_COUNT];
     unsigned count = 0;
-    unsigned live_threads = 0;
-    unsigned live_timeouts = 0;
     uint64_t timer_intr[CONFIG_PROCESSORS_MAX];
-    unsigned timer_count = 0;
-    uint64_t prio_reply_overflow = 0;
-    unsigned prio_reply_depth = 0;
-    size_t len = 0;
-    int n, rc; /* n: snprintf result; rc: soul_stats status */
+    struct kcall_args_soul_stats ks = {
+        .out = recs,
+        .n = KSTAT_SOUL_COUNT,
+        .count_out = &count,
+        .timer_intr = timer_intr,
+        .timer_n = CONFIG_PROCESSORS_MAX,
+    };
+    unsigned timer_count;
+    struct kstats_out o = {
+        .buf = buf,
+        .room = cap >= sizeof SYSFS_KSTATS_TRUNCATED
+                    ? cap - (sizeof SYSFS_KSTATS_TRUNCATED - 1)
+                    : 0,
+    };
+    int rc; /* soul_stats status */
 
-    rc = soul_stats(recs, KSTAT_SOUL_COUNT, &count, &live_threads,
-                    &live_timeouts, timer_intr, CONFIG_PROCESSORS_MAX,
-                    &timer_count, &prio_reply_overflow, &prio_reply_depth);
+    rc = soul_stats(&ks);
     if (rc != EOK) {
         /* Say so rather than return a file that looks healthy but has no pool
          * gauges.
          */
         count = 0;
-        len = (size_t) snprintf(buf, cap, "soul.error=%d\n", rc);
+        kstats_put(&o, "soul.error=%d\n", rc);
     }
-    for (unsigned i = 0; i < count && len < cap; i++) {
-        n = snprintf(buf + len, cap - len,
-                     "soul.%s.used=%u\nsoul.%s.reserved=%u\nsoul.%s.total=%u\n",
-                     names[recs[i].id], recs[i].used, names[recs[i].id],
-                     recs[i].reserved, names[recs[i].id], recs[i].total);
-        if (n < 0 || (size_t) n >= cap - len)
-            break;
-        len += (size_t) n;
-    }
-    if (len < cap) {
-        n = snprintf(buf + len, cap - len,
-                     "thread.live=%u\ntimeout.live=%u\n"
-                     "prio.reply_depth=%u\nprio.reply_depth_overflow=%llu\n",
-                     live_threads, live_timeouts, prio_reply_depth,
-                     (unsigned long long) prio_reply_overflow);
-        if (n > 0 && (size_t) n < cap - len)
-            len += (size_t) n;
-    }
-    if (len < cap) {
+    for (unsigned i = 0; i < count; i++)
+        kstats_put(&o,
+                   "soul.%s.used=%u\nsoul.%s.reserved=%u\nsoul.%s.total=%u\n",
+                   names[recs[i].id], recs[i].used, names[recs[i].id],
+                   recs[i].reserved, names[recs[i].id], recs[i].total);
+    kstats_put(&o,
+               "thread.live=%u\ntimeout.live=%u\n"
+               "prio.reply_depth=%u\nprio.reply_depth_overflow=%llu\n"
+               "channel.gate_overflows=%llu\n",
+               ks.live_threads, ks.live_timeouts, ks.prio_reply_depth,
+               (unsigned long long) ks.prio_reply_overflow,
+               (unsigned long long) ks.chan_gate_overflows);
+
+    /* kheap.rt_allocs only from a kernel that counts it, so a reader cannot
+     * take a missing profile for a clean run.
+     */
+    if (rc == EOK && ks.heap.rt_profile)
+        kstats_put(&o,
+                   "kheap.allocs=%llu\nkheap.rt_allocs=%llu\n"
+                   "kheap.used_bytes=%llu\n",
+                   (unsigned long long) ks.heap.allocs,
+                   (unsigned long long) ks.heap.rt_allocs,
+                   (unsigned long long) ks.heap.used_bytes);
+    else if (rc == EOK)
+        kstats_put(&o, "kheap.allocs=%llu\nkheap.used_bytes=%llu\n",
+                   (unsigned long long) ks.heap.allocs,
+                   (unsigned long long) ks.heap.used_bytes);
+    {
         struct roottask_heap_stats hs;
         memsize_t largest_run, free_bytes = pa_free_sizes(&largest_run);
 
         roottask_heap_stats(&hs);
-        n = snprintf(buf + len, cap - len,
-                     "vm.rollback_pages=%lu\npa.free_bytes=%llu\n"
-                     "pa.largest_free_run=%llu\nroottask.heap_used=%zu\n"
-                     "roottask.heap_size=%zu\nroottask.heap_largest=%zu\n"
-                     "roottask.loader_context_bytes=%zu\n",
-                     pte_rollback_pages(), (unsigned long long) free_bytes,
-                     (unsigned long long) largest_run, hs.used, hs.arena,
-                     hs.largest, loader_context_bytes());
-        if (n > 0 && (size_t) n < cap - len)
-            len += (size_t) n;
+        kstats_put(&o,
+                   "vm.rollback_pages=%lu\npa.free_bytes=%llu\n"
+                   "pa.largest_free_run=%llu\nroottask.heap_used=%zu\n"
+                   "roottask.heap_size=%zu\nroottask.heap_largest=%zu\n"
+                   "roottask.loader_context_bytes=%zu\n"
+                   "roottask.loader_context_failures=%u\n",
+                   pte_rollback_pages(), (unsigned long long) free_bytes,
+                   (unsigned long long) largest_run, hs.used, hs.arena,
+                   hs.largest, loader_context_bytes(),
+                   loader_context_failures());
     }
-    if (len < cap) {
-        ioserv_reply_counters_t rc;
+    {
+        ioserv_reply_counters_t rcs;
 
         /* roottask's own process-local libc counter, not a system-wide one. */
-        ioserv_reply_counters_snapshot(&rc);
-        n = snprintf(buf + len, cap - len, "ioserv.disconnects=%llu\n",
-                     (unsigned long long) rc.disconnects);
-        if (n > 0 && (size_t) n < cap - len)
-            len += (size_t) n;
+        ioserv_reply_counters_snapshot(&rcs);
+        kstats_put(&o, "ioserv.disconnects=%llu\n",
+                   (unsigned long long) rcs.disconnects);
     }
-    if (len < cap) {
+    {
         unsigned live, mappings, peak;
 
         cpiofs_ocb_stats(&live, &mappings, &peak);
-        n = snprintf(buf + len, cap - len,
-                     "cpiofs.ocbs=%u\ncpiofs.ocb_mappings=%u\n"
-                     "cpiofs.ocb_peak=%u\nmmapfd.zombies=%u\n",
-                     live, mappings, peak, vm_fd_zombie_count());
-        if (n > 0 && (size_t) n < cap - len)
-            len += (size_t) n;
+        kstats_put(&o,
+                   "cpiofs.ocbs=%u\ncpiofs.ocb_mappings=%u\n"
+                   "cpiofs.ocb_peak=%u\nmmapfd.zombies=%u\n",
+                   live, mappings, peak, vm_fd_zombie_count());
     }
+
+    /* The TLB and I-cache counters come from the same kernel call as the pools:
+     * left out, not shown as zeros, when it failed (soul.error says so).
+     */
+    if (rc == EOK)
+        kstats_put(&o,
+                   "tlb.remote_shootdowns=%llu\ntlb.load_starts=%llu\n"
+                   "tlb.load_windows=%llu\ntlb.load_shootdowns=%llu\n"
+                   "tlb.load_shootdowns_max=%u\ntlb.load_icache=%llu\n"
+                   "tlb.load_icache_max=%u\ntlb.load_over_half=%llu\n"
+                   "icache.remote_syncs=%llu\n",
+                   (unsigned long long) ks.tlb.remote_shootdowns,
+                   (unsigned long long) ks.tlb.load_starts,
+                   (unsigned long long) ks.tlb.load_windows,
+                   (unsigned long long) ks.tlb.load_shootdowns,
+                   (unsigned) ks.tlb.load_shootdowns_max,
+                   (unsigned long long) ks.tlb.load_icache,
+                   (unsigned) ks.tlb.load_icache_max,
+                   (unsigned long long) ks.tlb.load_over_half,
+                   (unsigned long long) ks.tlb.icache_remote_syncs);
+    {
+        unsigned long loads, msgs;
+        unsigned msgs_max;
+
+        loader_image_stats(&loads, &msgs, &msgs_max);
+        kstats_put(&o,
+                   "loader.images=%lu\nloader.image_msgs=%lu\n"
+                   "loader.image_msgs_max=%u\n",
+                   loads, msgs, msgs_max);
+    }
+    timer_count = ks.timer_count;
     if (rc == EOK && timer_count > CONFIG_PROCESSORS_MAX)
         timer_count = CONFIG_PROCESSORS_MAX;
-    for (unsigned h = 0; rc == EOK && h < timer_count && len < cap; h++) {
-        int w = snprintf(buf + len, cap - len, "timer.%u.intr=%llu\n", h,
-                         (unsigned long long) timer_intr[h]);
+    for (unsigned h = 0; rc == EOK && h < timer_count; h++)
+        kstats_put(&o, "timer.%u.intr=%llu\n", h,
+                   (unsigned long long) timer_intr[h]);
 
-        if (w < 0 || (size_t) w >= cap - len)
-            break;
-        len += (size_t) w;
+    /* The space held back from room takes this line. */
+    if (o.truncated && o.room) {
+        memcpy(buf + o.len, SYSFS_KSTATS_TRUNCATED,
+               sizeof SYSFS_KSTATS_TRUNCATED);
+        o.len += sizeof SYSFS_KSTATS_TRUNCATED - 1;
     }
-    return len;
+    return o.len;
 }
 
 static size_t synth_ioserv_accounting(char *buf, size_t cap)

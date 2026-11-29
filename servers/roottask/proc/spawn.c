@@ -50,6 +50,11 @@ static void spawn_key_revoke(int rcvid)
  * parent's fd `parent_fd`? Mirrors the loader's own selection so the key
  * service cannot be asked for anything the parent's fdmap did not offer; the
  * decision lives in spawn-fd-policy.h.
+ *
+ * Return value: EOK if it does, EACCES if the request does not offer it, EBADF
+ * if it offers the fd only while it is live and inheritable and it no longer
+ * is: another thread of the parent closed it, or closed it and opened another
+ * in its place, after the loader's scan found it.
  */
 static int spawn_fd_permitted(struct loader_context *lcp,
                               int base,
@@ -58,20 +63,27 @@ static int spawn_fd_permitted(struct loader_context *lcp,
     const int32_t *list = (const int32_t *) ((const char *) &lcp->msg.spawn.i +
                                              sizeof lcp->msg.spawn.i);
     struct _server_info si;
+    bool live;
 
     switch (spawn_fd_offer(lcp->msg.spawn.i.nfds, list,
                            (uint32_t) lcp->msg.spawn.i.parms.flags, base,
                            parent_fd)) {
     case SPAWN_OFFER_YES:
-        return 1;
+        return EOK;
     case SPAWN_OFFER_SCAN:
-        return connect_server_info(lcp->ctx.ppid, (uint64_t) parent_fd, &si) ==
-                   parent_fd &&
-               (spawn_fd_scan_ok(si.flags) ||
-                (!(si.flags & RTMUX_FLG_COF_DEAD) &&
-                 loader_action_source(lcp, parent_fd)));
+        /* Still the fd the scan found, and still one the child may inherit:
+         * inheritable as it stands, or not dead and the source of one of the
+         * request's file actions.
+         */
+        if (connect_server_info(lcp->ctx.ppid, (uint64_t) parent_fd, &si) !=
+            parent_fd)
+            return EBADF;
+        live = spawn_fd_scan_ok(si.flags) ||
+               (!(si.flags & RTMUX_FLG_COF_DEAD) &&
+                loader_action_source(lcp, parent_fd));
+        return live ? EOK : EBADF;
     default:
-        return 0;
+        return EACCES;
     }
 }
 
@@ -128,6 +140,7 @@ static int get_fdinfo(int rcvid,
                 pfdinfo->chid = sinfo.chid;
                 pfdinfo->scoid = sinfo.scoid;
                 pfdinfo->coid = sinfo.coid;
+                pfdinfo->endpoint_cap = sinfo.endpoint_cap;
                 if ((errno = spawn_key_entry(rcvid, pid, pfdinfo)) != EOK) {
                     return -1;
                 }
@@ -155,6 +168,7 @@ static int get_fdinfo(int rcvid,
                 pfdinfo->chid = sinfo.chid;
                 pfdinfo->coid = sinfo.coid;
                 pfdinfo->scoid = sinfo.scoid;
+                pfdinfo->endpoint_cap = sinfo.endpoint_cap;
                 if ((errno = spawn_key_entry(rcvid, pid, pfdinfo)) != EOK) {
                     return -1;
                 }
@@ -494,12 +508,13 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
          * loader will send this message to get fdinfo.
          */
     case _PROC_SPAWN_FD: {
-        int nfds, max;
+        int nfds, max, offer;
 
         /* Only a child's own loader may ask, only about its parent, only while
          * it is still inheriting fds, and only for one fd the parent's spawn
          * request offered. The reply names the parent's connection and carries
-         * a key that authorizes a dup of it.
+         * a key that authorizes a dup of it. A scanned fd the parent no longer
+         * has is EBADF, not a refusal: the loader skips it.
          */
         if (ctp->info.nd != RTMUX_LOCAL_NODE)
             return EACCES;
@@ -512,11 +527,13 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
             return EOK;
         }
         if (!spawn_fd_request_ok(lcp->ctx.fds_done, msg->spawn_fd.i.flags,
-                                 msg->spawn_fd.i.nfds, ctp->info.msglen) ||
-            !spawn_fd_permitted(lcp, msg->spawn_fd.i.base,
-                                *(int32_t *) ((char *) &msg->spawn_fd +
-                                              sizeof msg->spawn_fd.i)))
+                                 msg->spawn_fd.i.nfds, ctp->info.msglen))
             return EACCES;
+        offer = spawn_fd_permitted(
+            lcp, msg->spawn_fd.i.base,
+            *(int32_t *) ((char *) &msg->spawn_fd + sizeof msg->spawn_fd.i));
+        if (offer != EOK)
+            return offer;
 
         root_trace(
             "SPAWN_FD: msg.ppid=%d msg.nfds=%d msg.base=%d msg.flags=0x%x\n",

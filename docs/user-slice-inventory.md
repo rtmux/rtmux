@@ -52,6 +52,7 @@ condition "no unconverted site" is **not yet met**.
 | sched | `thread.c` `kcall_op_thread_ctl` `NAME` header, new name | in | `sizeof(struct _thread_name)`; `RTMUX_FLG_THREAD_NAME_MAX` bytes |
 | sched | `thread.c` `kcall_op_thread_ctl` `NAME` previous name | out | `name_buf_len` (any non-negative `int`); a prefix is copied out before the name is replaced |
 | sched | `thread.c` `kcall_op_thread_ctl` `THREAD_DESTROY_STATS` | in, out | `sizeof(struct _thread_destroy_stats)`; a `reset` snapshot is destructive, so a copy-out failure loses it |
+| sched | `thread.c` `kcall_op_thread_ctl` `TEARDOWN_SPAN` | in, out | `sizeof(struct _teardown_span_stats)`; a `reset` snapshot is destructive, so a copy-out failure loses it; `ENOTSUP` without `CONFIG_INSTRUMENTATION`, before any copy-out |
 | trace | `trace/instr/trace.c` `RTMUX_TRACE_ALLOCBUFFER` paddr_out | out | `sizeof(paddr_t)`; one slice, written twice (null pre-clear, then the buffer paddr). Reached only with `RTMUX_PRIV_CAP_TRACE`, so the userland cases cannot exercise it unprivileged |
 
 ## Not converted

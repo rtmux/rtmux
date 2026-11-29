@@ -207,6 +207,28 @@ static void check_prealloc(void)
     CHECK(slot(root, va) && !*slot(root, va));
 }
 
+/* What a write reports: a MAP into empty slots only SV39_CHANGED_FILLED (no
+ * hart can hold a translation to flush), a MAP over a mapped page and a PROT of
+ * one SV39_CHANGED_VALID.
+ */
+static void check_changed_kinds(void)
+{
+    pagetable_t root = new_root();
+    uintptr_t va = 0x10000000UL;
+    struct run r;
+
+    alloc_budget = 8;
+    r = manip(root, PTE_OP_MAP, va, va + 2 * PGSIZE, 0x80000000UL, USER_RW);
+    CHECK(r.err == 0 && r.changed == SV39_CHANGED_FILLED);
+    r = manip(root, PTE_OP_MAP, va + PGSIZE, va + 3 * PGSIZE, 0x80004000UL,
+              USER_RW);
+    CHECK(r.err == 0 &&
+          r.changed == (SV39_CHANGED_VALID | SV39_CHANGED_FILLED));
+    r = manip(root, PTE_OP_PROT, va, va + PGSIZE, 0,
+              PTE_V | PTE_A | PTE_R | PTE_U);
+    CHECK(r.err == 0 && r.changed == SV39_CHANGED_VALID);
+}
+
 /* UNMAP and PROT: a missing table is not an error, a valid leaf is changed, an
  * invalid one is left alone, and a superpage is EEXIST.
  */
@@ -391,6 +413,7 @@ int main(void)
     check_map_over_gigapage();
     check_map_enomem_midway();
     check_prealloc();
+    check_changed_kinds();
     check_unmap_prot();
     check_bad_mark();
     check_bad_mark_coarse();

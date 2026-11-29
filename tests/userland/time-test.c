@@ -80,14 +80,6 @@ static void expect_tm(const char *name,
     test_ok(name);
 }
 
-static uint64_t now_ns(void)
-{
-    struct timespec ts;
-
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
-}
-
 /* Check that a call failed with EOVERFLOW. Use as expect_overflow(name, (errno
  * = 0, f(...)) == failure_value).
  */
@@ -102,13 +94,13 @@ static void expect_overflow(const char *name, int failed)
 static uint64_t gmtime_avg_ns(long long base, long long step, int n)
 {
     struct tm tm;
-    uint64_t t0 = now_ns();
+    uint64_t t0 = test_mono_ns();
 
     for (int i = 0; i < n; i++) {
         time_t t = (time_t) (base + step * i);
         gmtime_r(&t, &tm);
     }
-    return (now_ns() - t0) / (uint64_t) n;
+    return (test_mono_ns() - t0) / (uint64_t) n;
 }
 
 static void test_gmtime_edges(void)

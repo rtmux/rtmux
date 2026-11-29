@@ -13,6 +13,11 @@ Every key appears exactly once. If the kernel call fails the file holds a single
 test can resample without opening another connection (which would itself
 change connection counts).
 
+The snapshot buffer is sized for every key at its widest value. Should a block
+of lines still not fit, that block is left out whole and the file ends with
+`kstats.truncated=1`; the key is absent from a snapshot that is complete, so a
+reader that finds it knows some gauges are missing rather than zero.
+
 ## Source and authority
 
 The kernel exports the pool counters through the `SOUL_STATS` private call
@@ -30,12 +35,16 @@ Each kernel object pool `<name>` produces three live-count gauges.
 | --- | --- | --- |
 | `soul.<name>.used` | objects in use | live count: returns to baseline when the objects are freed |
 | `soul.<name>.reserved` | free objects held back for allocation-free realtime delivery | live count: tracks attached realtime sources |
-| `soul.<name>.total` | objects allocated, free or in use | retained capacity: may grow and plateau, does not shrink |
+| `soul.<name>.total` | objects allocated, free or in use | retained capacity: grows with demand and falls back toward recent use, never below the pool's floor (see Allowed exceptions below) |
 | `thread.live` | threads | live count of threads that are in some process's thread vector (summed over the process table, each vector under its `vec_slock`); a subset of `soul.thread.used`. The difference is threads whose soul nobody owns: a reap in flight (settles) or a leak. Server dispatch pools add a thread when requests overlap and shed one only past their high-water mark, so `soul.thread.used` itself rises by a few under load and stays; leak tests gate on `soul.thread.used - thread.live`. Not atomic with the pool counters: a thread created or reaped during the read shows as +-1 that settles |
 | `timeout.live` | timers | live count of the threads in `thread.live` that own a timeout timer (`thread_t.timeout`, allocated on a thread's first timed wait, freed with the thread); a subset of `soul.timer.used`. Which pool threads have timed out yet depends on scheduling, so `soul.timer.used` moves by +-1 or 2 with no leak; leak tests gate on `soul.timer.used - timeout.live`, which still counts a timer that outlived its thread and every explicit timer |
 | `prio.reply_depth` | hops | constant: `CONFIG_PRIO_REPLY_DEPTH`, the most REPLY or SEND hops one priority-propagation walk takes |
 | `prio.reply_depth_overflow` | walks | monotonic: priority-propagation walks that reached an IPC hop (REPLY or SEND) past `CONFIG_PRIO_REPLY_DEPTH` and stopped before applying it (`prio_reply_depth_overflow`, `prio_chain_walk` in `kernel/sync/wait.c`), leaving the rest of the chain unboosted at the priority it had; see docs/pi-pc-design.md "REPLY propagation". A rising value means server chains deeper than the bound are being cut off there |
+| `channel.gate_overflows` | records | monotonic: capability-gated global channels whose holder record (`global_channel_t.gate_holders`, `kernel/ipc/channel-gate.c`) filled with more than `GLOBAL_CHANNEL_GATE_HOLDERS` (8) distinct live holder processes (`channel_gate_overflows`). Such a channel stays overflowed until destroyed, and its destroy revokes the gating cap in every process table instead of the recorded ones; see docs/rt-budgets.md "Teardown span against the process table". A rising value means gated channels are delegated more widely than the record covers |
 | `timer.<hart>.intr` | interrupts | monotonic: supervisor timer interrupts (`RISCV_INT_STIMER`) hart `<hart>` has taken since boot (`stimer_intr_count`, one relaxed counter per hart, bumped in `arch/riscv/trap-handler.c`). One key per online hart, `<hart>` = 0 .. harts-1. Read per hart without a cross-hart snapshot, so compare deltas on one key, not keys against each other. `nanosleep_1ns_storm` bounds the sleeper hart's delta with it |
+| `kheap.allocs` | requests | monotonic: kernel heap allocation requests (`_smalloc`, `_scalloc`, `_scalloc_pgalign`, a `_scalloc_page` the page cache cannot serve, `malloc`, `calloc`, and a growing `_srealloc` or `realloc`; `kernel/object/alloc.c`) made since the boot hart entered its idle loop. Boot-time allocations are not counted. Soul pools grow through `_scalloc`, so a pool growth counts once; an allocation served from a pool's free list does not touch the heap and is not counted |
+| `kheap.rt_allocs` | requests | monotonic: the part of `kheap.allocs` made on a realtime path (see "Realtime heap profile" below). Present only in a kernel built with `CONFIG_RT_HEAP_PROFILE` (on by default), so a reader can tell an unmeasured kernel from a clean one. `rt-check` requires it not to move while its probes run |
+| `kheap.used_bytes` | bytes | live count: bytes the kernel holds in kernel heap blocks (`kheap_used_bytes`, `kernel/object/alloc.c`), counted by the allocator (`_sreallocfunc`) inside the `alloc_slock` critical section that changes its free lists, in the block sizes it carves (a request rounded up to 8 bytes, at least 16): the anonymous mappings of `mm_mmap` (`kernel/mm/core.c`) among them, until `mm_munmap`. So a block freed is no longer counted by the time another hart can take it, and a read never counts a reused block twice. The one transient error is a heap growth in flight: the mapping is counted as a block until `_heap_alloc` takes it back out, then the new block is not counted until the allocation returns, at most one growth per hart, each the size of its mapping (a page multiple). Boot-time blocks count, the 16 KiB critical reserve among them; a block served from that reserve counts again while it is held; a page kept for `_scalloc_page` reuse stays counted; soul pools count with their retained capacity, so this rises and falls with `soul.*.total`. Memory given to the heap at boot and the mappings it grows by are free space, not blocks. The heap is a fixed region given to the kernel at boot, so a value that keeps rising at the same load is a kernel heap leak |
 | `pa.free_bytes` | bytes | live count: free physical memory from `pa_free_size()` |
 | `pa.largest_free_run` | bytes | the longest run of contiguous free physical memory, reserved or not, a multiple of the page size: the largest contiguous allocation that can succeed. It is read apart from `pa.free_bytes` (which leaves reserved memory out), so the two are not one snapshot; a value far below `pa.free_bytes` means physical memory is fragmented. Roottask's loader contexts are contiguous (20 KiB for an ordinary spawn, up to 512 KiB for one with large arguments or a long descriptor map), so a spawn that needs a new one larger than this fails with `EAGAIN` and a `spawn: no loader context` line in the log. Computed only for a `/sys/kstats` read, under the physical allocator's lock (interrupts off), by a walk of its free runs of eight pages or more that visits at most 256 of them: exact unless free memory is split into more such runs than that, and then a lower bound |
 | `vm.rollback_pages` | pages | Number of pages roottask successfully unmapped while rolling back a partially completed map. |
@@ -43,11 +52,25 @@ Each kernel object pool `<name>` produces three live-count gauges.
 | `roottask.heap_size` | bytes | the size of that arena |
 | `roottask.heap_largest` | bytes | the largest block a request for new backing could still get: the tail above the bump pointer or the largest free extent below it |
 | `roottask.loader_context_bytes` | bytes | monotonic: memory roottask has mapped for loader contexts since boot (`servers/roottask/proc/loader-context.c`). A context is kept for reuse and never returned, so this only grows; it is bounded, because each size class may have only so many contexts (64 of 20 KiB, 8 of 40 KiB, 8 of 80 KiB, 4 of 160 KiB, 2 of 320 KiB, 2 of 512 KiB, in all 4,653,056 bytes) and a spawn whose class is used up waits for a context instead of mapping another |
-| `cpiofs.ocbs` | OCBs | live count: open control blocks of the boot cpio service (`servers/roottask/path/cpiofs.c`), one per open file and one per mapping of a file; returns to baseline once the processes that opened or mapped files are gone and the mapped-file cleaner has retired their mappings. At `CPIOFS_MAX_OCBS` (2048) opens and mappings of boot files fail with `ENOMEM` and roottask logs an `OCB limit reached` line |
+| `roottask.loader_context_failures` | spawns | monotonic: spawns that failed with `EAGAIN` for want of a loader context since boot (`loader_context_failures`, `servers/roottask/proc/loader-context.c`), every one counted: the `spawn: no loader context` warning it accompanies is rate limited (`root_warn_due`: the first eight, then every 64th), so the log alone gives only a lower bound. The vfs loader-context cases provoke such failures on purpose and print it before and after (`loader-share window begin|end failures=N`); a soak requires none outside that window |
+| `loader.images` | loads | monotonic: ELF images roottask's loader has finished loading for a spawn since boot (`elf_load` in `servers/roottask/sys/loader-elf.c`, the executable together with its interpreter); a load that fails, and the probe of an image that is not ELF, are not counted |
+| `loader.image_msgs` | messages | monotonic: the `_IO_READ` messages those loads sent to read their images in (`proc_readv`), headers, notes and segments of the executable and its interpreter. Divide its delta by the delta of `loader.images` for the messages per spawn |
+| `loader.image_msgs_max` | messages | the most messages one of those loads sent. From the boot cpio, which replies with a whole read at once, a spawn of a dynamically linked executable sends 4 (headers, then all PT_LOADs, of each of the two images) whatever its size; a server that replies in smaller pieces (romfs caps a reply at its receive buffer) costs one more per piece. `spawn-storm` requires at most 4 |
+| `tlb.remote_shootdowns` | shootdowns | monotonic: TLB flushes the kernel sent to at least one other hart since boot (`tlb_flush_harts` in `arch/riscv/cpu-pte.c`), for any reason: a PTE change, a page-table free, a load's start |
+| `tlb.load_starts` | loads | monotonic: processes created to be loaded (`kext_process_create`) whose first thread started (`mm_load_settle` in `kernel/ext/manipulate.c`, from `kext_process_startup` and the exec image swap) |
+| `tlb.load_windows` | changes | monotonic: the PTE changes of those loads that needed a TLB flush, one per `__KSYS_PRIV_MANIPULATE` call that wrote a PTE (the segment and stack mappings, the `mprotect` of the text). Divide its delta by the delta of `tlb.load_starts` for the windows per spawn |
+| `tlb.load_shootdowns` | shootdowns | monotonic: the remote shootdowns those loads cost: one per window that flushed other harts, and the one flush of every hart a load owes its start. While a process is being loaded, a change that frees no page flushes only the harts running in its address space, and none usually are |
+| `tlb.load_shootdowns_max` | shootdowns | the most remote shootdowns one load took. `spawn-storm` requires at most 1 |
+| `tlb.load_icache` | broadcasts | monotonic: the `fence.i` broadcasts to other harts those loads cost (`kext_icache_sync_all` and `mm_load_settle` in `kernel/ext/manipulate.c`): one for each map or `mprotect` that wrote the text of a process still being loaded and had to fence at once, and the one its start pays for all the text it left owed. A load whose images are already in memory writes no text and costs only the one at its start; on one hart a load costs none, since the start fences only its own. Broadcasts the process sends once it runs (its dynamic linker's `mprotect` of `libc.so`) are not counted. `spawn-storm` requires its delta to equal the delta of `tlb.load_starts` (0 on one hart) |
+| `tlb.load_icache_max` | broadcasts | the most `fence.i` broadcasts one load took. A load that writes an image's text into memory for the first time (one at boot) fences once per run of text pages it writes, so this reflects the cold loads since boot, not a steady-state spawn |
+| `tlb.load_over_half` | loads | monotonic: loads whose remote shootdowns were more than half their windows. `spawn-storm` requires it not to rise over the storm |
+| `icache.remote_syncs` | broadcasts | monotonic: `fence.i` broadcasts to other harts (`cpu_icache_sync_all` in `arch/riscv/cpu-misc.c`), from `mprotect` making written pages executable, `msync(MS_INVALIDATE_ICACHE)` and a load's start, which pays the one a load owes instead of one per text segment. The part loads cost is `tlb.load_icache`; the rest is the system's own, a spawned child's dynamic linker among it |
+| `cpiofs.ocbs` | OCBs | live count: open control blocks of the boot cpio service (`servers/roottask/path/cpiofs.c`), one per open file and one per mapped-file object (`servers/roottask/mem/vm-fd.c`): private mappings of one boot file share one object, so the OCB of a later mapping is closed as soon as it is made; returns to baseline once the processes that opened or mapped files are gone and the mapped-file cleaner has retired their mappings. At `CPIOFS_MAX_OCBS` (2048) opens and mappings of boot files fail with `ENOMEM` and roottask logs an `OCB limit reached` line |
 | `cpiofs.ocb_mappings` | OCBs | live count: the part of `cpiofs.ocbs` held for mappings rather than client opens |
 | `cpiofs.ocb_peak` | OCBs | monotonic: the most OCBs that have been allocated at once since boot |
 | `mmapfd.zombies` | objects | live count: mapped-file objects whose last mapping is gone and which wait for the mapped-file cleaner (`servers/roottask/mem/vm-fd.c`) to close their file; each holds an open handle of the server behind the file, a cpiofs OCB for a boot file. Past 50 the cleaner's next pass is forced, so while the cleaner keeps up this stays near 50 under a spawn storm and falls to 0 within a second or two after it; a value far above that means the cleaner is not getting to run |
 | `ioserv.disconnects` | notices | monotonic: client-disconnect notifications roottask's own I/O service has handled (`_ioserv_disconnect_handler`). Not a system counter: it is roottask's process-local libc counter, so other servers' disconnects are not included |
+| `kstats.truncated` | flag | present, as `1`, only in a snapshot that did not fit its buffer (`synth_kstats` in `servers/roottask/path/sysfs.c`): a block of lines was left out whole, and this is the last line. A complete snapshot has no such key, so a reader that counts keys sees none extra |
 
 The `cpiofs.*` and `mmapfd.zombies` values are read one at a time without a
 lock, so one read is not a consistent snapshot of them: a count may be a moment
@@ -59,6 +82,279 @@ Pools: `notification`, `sync`, `timer`, `thread`, `connect`, `channel`,
 
 A leak test samples `used` after two warm-up reads (so lazily grown pools have
 settled) and requires it to return to its baseline.
+
+## Realtime heap profile
+
+With `CONFIG_RT_HEAP_PROFILE` every counted allocation is charged to the path
+that asked for it (`kernel/object/rt-heap.c`, `kernel/include/rt-heap.h`). A
+trap handler marks its hart (`pcpu.pc_heap_ctx`) for as long as it runs;
+otherwise the kernel call or in-kernel phase in progress (`pcpu.pc_syscall`)
+names the path. `kernel_exit` marks its timer drain and reschedules itself, so
+they are charged as realtime work whichever call is returning, and a nested
+in-kernel `syscall_priv` gives the outer call its phase back on return. These are realtime paths:
+
+| Class | Paths |
+| --- | --- |
+| `trap` | the external (PLIC) interrupt dispatch, IPIs (taken alone or drained ahead of another interrupt), the FP first-use trap, a user fault (`IN_KCALL_PHASE_FAULT`), and `InterruptWait`, `InterruptMask` and `InterruptUnmask` |
+| `ipc` | every message-passing call, `__KSYS_MSG_CURRENT` through `__KSYS_MSG_VERIFY_EVENT` (send, receive, reply, error, read, write, notifications, event delivery) |
+| `sched` | `SchedGet`, `SchedSet`, `SchedYield`, `SchedInfo`, the dispatch on the way out of the kernel (`IN_KCALL_PHASE_DISPATCH`), and the `resched` calls in `kernel_exit` |
+| `timer` | the supervisor timer interrupt, the deferred timer drain (`timer_pending`, from the idle loop or `kernel_exit`), `clock_catch_up` in `kernel_exit`, and `ClockTime`, `ClockPeriod`, `ClockId`, `TimerSettime`, `TimerInfo` and `TimerTimeout` |
+
+Each such allocation adds one to `kheap.rt_allocs`. The first eight are kept
+with their class, kernel call number (or negative in-kernel phase), hart, size
+and call site (the caller of the allocator entry point, for `addr2line -e
+build/arch/riscv/rtmux-kernel`; `object_grow` for a soul pool growth, where
+the call number names the path), and the next `/sys/kstats` read logs each
+once:
+
+    rt-heap: realtime-path allocation 1: ctx=ipc call=11 cpu=0 size=32 site=ffffffc08021bf40
+
+The hook runs before the allocator takes `alloc_slock`, takes no lock and does
+not allocate. With the option off the trap marks compile to nothing,
+`kheap.rt_allocs` is absent and only the `kheap.allocs` add remains.
+
+### Allowed exceptions
+
+These paths may allocate from the kernel heap and are deliberately not
+realtime paths in this profile:
+
+| Path | Why it is allowed |
+| --- | --- |
+| object creation and teardown calls: `ChannelCreate`/`Destroy`, `ConnectAttach`/`Detach` and the connection queries, `ThreadCreate` and the other thread calls, `InterruptAttach*`/`Detach`, `TimerCreate`/`Destroy`, `SyncCreate`/`Destroy` | setup and teardown, done before a realtime loop starts or after it ends; their soul and vector growth is what `soul.*.total` reports |
+| the sync calls (`SyncMutexLock`, `SyncCondvarWait`, ...) | outside the trap/IPC/scheduler/timer scope of this profile. A contended PI mutex or a condvar wait with no spare turnstile allocates one (`sync_ts_alloc`, `kernel/sync/wait.c`), as does a robust lock's first holder record; measured with the sync calls classified too, one such allocation (a `SyncCondvarWait` turnstile) happened during boot and none while `rt-check` ran |
+| the privileged roottask calls (`__KSYS_PRIV`) | the memory, process and loader manager's own work (address spaces, page tables, loader contexts); none of it is a realtime client path |
+| kernel threads and the idle loop outside a kernel call | not on a client's path |
+
+These sites on realtime paths allocate only when a soul pool's free list is
+empty, and are counted when they do. A pool does shrink: every 100
+allocations its retained size is reset to the most it had in use over them,
+and `object_free` returns a soul above that to the heap, never going below the
+pool's floor (its `INITSOUL` minimum). Only the floor is capacity a realtime
+path can count on after a quiet spell; the `object_alloc_common` and
+`object_reserve` retry loops in `scripts/preempt-inventory.txt` are the same
+growth, classified there as `peer_dependent` with heap exhaustion as their exit:
+
+| Site | Class | Fires when |
+| --- | --- | --- |
+| `fpu_first_use` (`arch/riscv/trap-handler.c`), `fpu_souls` | trap | a thread's first FP instruction with no free FP save area |
+| `ksys_timer_timeout` (`kernel/time/timer.c`), `timer_alloc` | timer | a thread's first timed wait with no free timer soul |
+| `notification_add` (`kernel/ipc/notification.c`), `notification_souls` | ipc | a notification that cannot be merged, with no free or reserved soul |
+| `sched_thread` policy change to `SCHED_SPORADIC` (`kernel/sched/dispatch.c`), `ssinfo_souls` | sched | the first switch of a thread to sporadic scheduling with no free soul |
+| `new_period` (`kernel/time/timer-core.c`) | timer | `ClockPeriod` changes the resolution while timers are queued (a new wheel) |
+
+Baseline, measured before the gate was added (`make check-rt`, 4 harts):
+`kheap.rt_allocs` was 0 at the start of `rt-check` and 0 at its end, so no
+site above fired during boot or the probes, in each of three runs. Over the
+same window `kheap.allocs` went from 67 to 182: the probes' 115 allocations
+were all on the allowed paths.
+
+`rt-abuse` (`make check-rt-abuse`, 4 harts) runs about twenty threads that
+each hold a timeout timer, against a timer pool floor that was 12: in three
+runs the counter rose by 36, 32 and 13, every one `ctx=timer call=75`, `ksys_timer_timeout`
+regrowing the pool after it had shrunk back. The floor is now 64, the floor of
+the notification, sync and connection pools, and the counter stays 0 over the
+whole `rt-abuse` run, load start-up included, in each run since.
+
+## Soak census
+
+A soak (`syscall_testing --soak SECONDS LAPS INTERVAL`, `tests/userland/soak.c`;
+`scripts/qemu-regress.sh --mode soak`, `make check-soak HOURS=N` or
+`MINUTES=N`, and the proxy of about 31 minutes bounded by laps, `make check-laps
+LAPS_MODE=soak LAPS=8`) runs the full suite in laps, as `--laps` does, under
+rt-abuse's periodic critical task, and samples these gauges every INTERVAL
+seconds (60 by default). `.github/workflows/soak.yml` runs the proxy nightly and
+the day-long soak weekly. `scripts/soak-check.py` judges the samples against the
+table below.
+
+Three processes, so that no suite case can reap, signal or close what the soak
+needs: the supervisor takes the census (`leak.c` `leak_census`, at SCHED_FIFO
+40, above the suite's threads and below the critical task, opening `/sys/kstats`
+for each sample only, since its server has a fixed pool of open files that a
+suite case counts; while a sample runs, its descriptor and the `/proc`
+directories it reads hold connections, so the supervisor keeps a census sequence
+in the soak's shared page, odd while a sample is held and until roottask has
+retired those connections, and a suite case that compares `soul.connect.used` or
+the notification gauges with a baseline reads them with `kstats_quiet`, which
+accepts a read only when the sequence was even and did not move across it; with
+no soak running that is one plain read); the critical task, SCHED_FIFO 60 with a
+1 ms period on an absolute deadline (`rt-abuse.c` `rta_next_period`); and the
+workload, the laps of `--laps` with their gauge comparison between laps. A soak
+whose census or critical task cannot get its priority fails (`prio_failed`, or
+no critical-task start): an unboosted census is starved for seconds by a suite
+case on one hart, and its samples would then measure the suite's scheduling, not
+the system.
+
+The census lines are not event lines (`docs/event-format.md`): their keys are the
+dotted `/sys/kstats` keys, outside the event grammar's key syntax. Values are
+decimal integers.
+
+    census begin seconds=S laps=L interval_s=I period_ns=P budget_ns=B stop_timeout_s=T
+    census sample=K t_ms=T soul.thread.used=... census.errors=E crit.periods=... census.ns=...
+    census end samples=N t_ms=T work_t_ms=W unreadable=U workload_status=W critical_status=C prio_failed=F periods=P misses=M max_ns=X
+
+`t_ms` is the time since the first sample, taken before the workload starts; the
+last is taken as soon as the workload's exit is seen (`work_t_ms`), and the end
+line follows once the critical task has stopped (within `stop_timeout_s`). A
+sample due while one was late is skipped, not taken early, so a gap shows in
+`t_ms`. A sample carries, from `/sys/kstats`, every key of the tolerance table
+that the file has; then `thread.unowned` (`soul.thread.used` - `thread.live`)
+and `timer.unowned` (`soul.timer.used` - `timeout.live`), the counts the leak
+tests gate on; from `/proc`, `proc.count` (processes whose `/proc/<pid>/fd` was
+read), `fd.total` (the entries of those directories, the census's own included)
+and `proc.gone` (processes listed that exited before their directory was read:
+`/proc/<pid>` is gone too); `census.errors`, the reads that failed (the
+snapshot, one that filled the census's 4 KiB buffer, `/proc` itself, a live
+process's fd directory, or a line too long), which also makes the sample count
+as `unreadable`, and when `/proc` cannot be read `proc.count` and `fd.total`
+are -1; from the critical task, `crit.periods`, `crit.misses` (wakes over the
+budget), `crit.episodes` (runs of wakes over half the budget) and
+`crit.window_ns` (the latest wake since the previous sample); and `census.ns`,
+what the sample cost.
+
+Beside the census the log carries, from the workload, `lap=N suite=S
+pa.free_bytes=.. roottask.heap_used=.. heap.bytes_in_use=..` after each suite
+and `lap=N heap bytes_in_use=B bytes_peak=P morecore=M` at each lap's end (the
+suite process's own allocator, `<sys/mallocstats.h>`), and the `loader-share window begin|end
+failures=N` lines around the vfs cases that make spawns fail for want of a
+loader context on purpose; and, from the critical task when it stops, `soak
+critical: lateness p50_ns=.. p99_ns=.. p999_ns=.. max_ns=.. late_run_periods=..
+late_run_t_ms=..`: the percentiles as the upper edge of a 12.5 %-wide bucket,
+the exact worst wake, and the longest run of consecutive wakes each more than a
+period late (the periods one stall cost) with when it began.
+
+### Soak census tolerances
+
+`scripts/soak-check.py` reads this table and the two lines below it; a series
+here is required in every sample, and a negative value in any sample (a census
+read that failed) fails the run. Warm-up is in minutes; Value, Band and Lap are
+in the series' unit; Trend and Window in units per hour, Lap per lap.
+
+- `level`: after its warm-up every sample is within Band of the centre. The
+  centre is Value when that is a number or `first` (the first post-warm-up
+  sample), so a level whose invariant is a value is held to it, and otherwise
+  the median of the post-warm-up samples. The Theil-Sen slope of the
+  post-warm-up samples (the median of the slopes between every pair; it follows
+  the level the series returns to between the suite's transient peaks, not the
+  peaks) is within Trend. So is that of every rolling window: a leak that grows
+  for a while and then stops leaves a whole-run fit flat. The baseline of each
+  lap whose samples all follow the warm-up, its minimum, may rise at most Lap a
+  lap (the Theil-Sen slope over the laps). A fit needs 10 post-warm-up samples,
+  and half the run's samples and time.
+- `counter` never decreases between samples, warm-up included (a reset);
+  `progress` rises between every two; `zero` is 0 throughout; `ceiling` stays
+  at or under Band throughout.
+- `lapend` is a value the workload prints after each suite (`lap=N suite=S
+  pa.free_bytes=.. heap.bytes_in_use=..`, `leak.c` `leak_suite_delta`), taken
+  after the last suite of each lap. It is a baseline at the same point of every
+  lap, whatever the census's cadence. Its Theil-Sen slope over the laps after
+  the first may move in the leak's direction by at most |Lap| a lap: up for a
+  positive limit, down for a negative one.
+
+Rolling windows: 10 minutes.
+Loader-share window: 26 failures.
+
+The second line is the exact number of `roottask.loader_context_failures` the
+vfs loader-context cases cause between their `loader-share window begin` and
+`end` lines each lap. Outside those windows the count must not move: the
+failures between the first sample and the last are the sum of the windows'.
+
+| Series | Kind | Warm-up | Value | Band | Trend | Window | Lap | Measured (8 laps, a census a second) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `soul.thread.used` | level | 5 | - | 260 | 36 | 170 | 1 | median 41, max deviation 130; steepest 25-minute window 18.0/h, 10-minute window 83.9/h, lap-minimum slope 0.5 a lap |
+| `thread.live` | level | 5 | - | 260 | 36 | 170 | 1 | as `soul.thread.used` |
+| `thread.unowned` | level | 5 | 0 | 1 | - | - | - | 0 in every sample; the band is the documented +-1 of a read racing a create or reap |
+| `soul.timer.used` | level | 5 | - | 38 | 15 | 60 | 2 | median 14, max deviation 19; 7.5/h, 30.0/h, 1.0 a lap |
+| `timeout.live` | level | 5 | - | 38 | 15 | 60 | 2 | median 13, max deviation 19; as `soul.timer.used` |
+| `timer.unowned` | level | 5 | first | 1 | - | - | - | 1 in every sample but one 2 in the first lap; the band is the documented +-1 |
+| `soul.sync.used` | level | 0 | 0 | 0 | - | - | - | 0 in every sample, warm-up included |
+| `soul.notification.used` | level | 5 | 0 | 10 | - | - | - | 0 but for transients up to 5 |
+| `soul.connect.used` | level | 5 | - | 330 | 21 | 180 | 0.5 | median 14, max deviation 165; 7.5/h, 86.7/h; lap minima flat until the lap 6 leak below, 0.3 a lap with it |
+| `soul.channel.used` | level | 5 | - | 18 | 0 | 18 | 0.5 | median 17, max deviation 9; 0/h, 8.6/h, 0 a lap |
+| `soul.process.used` | level | 5 | - | 130 | 7 | 110 | 0.5 | median 13, max deviation 65; 3.0/h, 51.5/h, 0 a lap |
+| `proc.count` | level | 5 | - | 130 | 8 | 90 | 0.5 | median 12, max deviation 65; 3.8/h, 45.0/h, 0 a lap |
+| `fd.total` | level | 5 | - | 530 | 59 | 630 | 1.4 | median 50, max deviation 261; 15.0/h, 312.1/h, 0.7 a lap |
+| `pa.free_bytes` | level | 5 | - | 80000000 | 53000000 | 150000000 | - | median 188273000, max deviation 38010880; 13884929/h, 71599266/h; per lap see `lapend` |
+| `pa.free_bytes` | lapend | - | - | - | - | - | -150000 | falls 49152 to 53248 bytes a lap (73728 once, in an earlier run) |
+| `heap.bytes_in_use` | lapend | - | - | - | - | - | 180000 | the suite process's own heap, rising 88008 to 88072 bytes a lap |
+| `pa.largest_free_run` | level | 5 | first | 0 | - | - | - | 122646528 in every sample |
+| `kheap.used_bytes` | level | 5 | - | 1200000 | 160000 | 820000 | 7600 | median 6789960, max deviation 571832; 76585/h, 407986/h, 3794 a lap |
+| `kheap.rt_allocs` | level | 5 | first | 0 | - | - | - | 4 from 0.6 minutes on: four 288-byte allocations of the FP save-area pool's growth (`object_grow`) on the first-FP-use trap (`rt-heap` lines, ctx=trap call=52), once a boot, in the sync suite's fp_isolation cases |
+| `kheap.rt_allocs` | counter | 0 | - | - | - | - | - | |
+| `roottask.heap_used` | level | 5 | - | 1600000 | 0 | - | - | median 524288, max deviation 786432 |
+| `roottask.loader_context_bytes` | level | 5 | first | 0 | - | - | - | 2252800 from 3.3 minutes on |
+| `roottask.loader_context_bytes` | counter | 0 | - | - | - | - | - | |
+| `roottask.loader_context_failures` | counter | 0 | - | - | - | - | - | 26 a lap, all inside the loader-share windows |
+| `cpiofs.ocbs` | level | 5 | - | 50 | 14 | 54 | 0.5 | median 10, max deviation 25; 2.6/h, 26.7/h, 0.2 a lap |
+| `mmapfd.zombies` | level | 5 | 0 | 6 | - | - | - | 0 in every sample; up to 3 in an earlier run |
+| `kheap.allocs` | counter | 0 | - | - | - | - | - | |
+| `census.errors` | zero | 0 | - | - | - | - | - | |
+| `crit.periods` | progress | 0 | - | - | - | - | - | |
+| `crit.misses` | zero | 0 | - | - | - | - | - | |
+| `crit.episodes` | counter | 0 | - | - | - | - | - | |
+| `crit.window_ns` | ceiling | 0 | - | 115000000 | - | - | - | the soak's QEMU functional threshold (`SOAK_BUDGET_NS`), not a 1 ms real-time claim; worst wake 68444400 over three 8-lap soaks (docs/rt-budgets.md) |
+| `census.ns` | ceiling | 0 | - | 850000000 | - | - | - | worst sample 422569900 ns |
+
+How these were measured: an 8-lap soak (`scripts/qemu-regress.sh --mode soak
+--laps 8 --soak-interval 1`, one hart, a 256 MiB TCG translation cache, the
+reference host), with the census taken every second rather than every minute.
+Its 1798 samples see the suite's transient peaks about as often as a day-long
+run's 1440 do. Each figure is the worst over every offset of a one-minute
+resampling, the cadence of a real soak. Where the table had a figure from the
+earlier 8-lap measurement (1988 samples, the same method), the larger is kept.
+`scripts/soak-check.py --measure LOG --warmup 5 --window W` prints them. The
+earlier measurement's first run found a leak, not noise: the `sync` suite left
+four joinable threads unjoined each lap.
+
+- **Warm-up.** Every series reaches the level it then returns to by the end of
+  the first lap (3.9 minutes): the timer pool and roottask's arena by the start
+  of the second, the loader contexts after 3.3 minutes, `kheap.rt_allocs` after
+  0.6. Five minutes covers the first lap at a census a minute.
+- **Band.** Twice the largest deviation from the post-warm-up median, rounded
+  up to two significant figures (the tree's convention for a QEMU functional
+  bound, as `RTA_BUDGET_NS`). The deviations are the suite's transient peaks: a
+  case that holds a hundred threads, a process table filled to 77.
+- **Trend.** Twice the steepest Theil-Sen slope over every 25-minute window of
+  the post-warm-up samples (62 windows at each offset: the length of the
+  proxy, about 31 minutes, past its warm-up). A day-long fit is far tighter than a
+  25-minute one, so these bounds are loose for it.
+- **Window.** Ten minutes is the shortest window that holds the fit's 10
+  samples at a census a minute, and spans two laps (3.9 minutes each), so the
+  lap's own cycle averages out. Twice the steepest slope over every such window
+  (260 at each offset).
+- **Lap.** Twice the largest Theil-Sen slope of the lap minima at a census a
+  minute, from every offset. A series whose lap minima never moved gets half a
+  unit a lap, the resolution of a count: one leaked object in two laps.
+- **Lap ends.** Twice the largest lap-to-lap step measured, rounded up to two
+  significant figures. `pa.free_bytes` falls 48 to 52 KiB a lap (72 KiB once,
+  in an earlier run) because the suite's own process keeps
+  `heap.bytes_in_use` growing by 88 KB a lap. Per suite, the env suite keeps
+  81400 bytes a lap: its cases call `setenv` and reassign `environ` over and
+  over in one process, and libc never frees a string `getenv` may have handed
+  out, nor a vector it copied from the program's. A few suites keep a few
+  hundred bytes more (time, strftime, getopt). The memory comes back when the
+  workload exits: the last sample's `pa.free_bytes` is the first's less the
+  loader contexts kept for reuse (2252800 bytes) and nine pages. So this is the test process, not
+  the system. The lap-end limits catch the system leaking about as much again
+  (`pa.free_bytes` falling 150000 bytes a lap; the whole-run trend tolerance
+  allows 53 MB an hour).
+- **Loader contexts.** In each of the 8 laps the loader-share window held
+  exactly 26 failures, and there were none outside it (`roottask.
+  loader_context_failures` counts each one; the rate-limited `spawn: no loader
+  context` lines gave only a lower bound). The checker also allows none of
+  `nomem:`, `OCB limit reached` or `fpu_souls exhausted`.
+
+What a week-long run must re-derive: the trend tolerances from a day of
+samples, since a 25-minute fit is far looser than a day's; the window and
+per-lap limits at the day-long run's own cadence, over hundreds of laps rather
+than eight; and the lap-end limits. The env suite's 88 KB a lap is about 30 MB
+over a day of laps in the workload process, which a day-long run must still
+have room for.
+
+Known and open: in lap 6 of the measurement soak `soul.connect.used` rose by
+one for good during the vfs suite, between its start and the `native combine`
+cases (exec, descriptor and fcntl cases among them). The leak check failed
+that lap and the two after it. No other soak, 8-lap or longer, has shown it.
+Its cause is open.
 
 ## `/sys/log` — roottask log ring
 

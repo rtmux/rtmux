@@ -55,18 +55,23 @@ static void map_grown_in(pid_t pid,
     proc_lock_owner_mark(pid);
     memobj_lock(obp);
     span.hi = min(span.hi, (uint64_t) ROUNDUP(obp->mem.mm.size, __PAGESIZE));
-    for (mm = tmp->map.head; mm; mm = mm->next) {
+    mm = tmp->map.head;
+    while (mm) {
         uintptr_t start;
         uintptr_t end;
         unsigned flags;
 
         if (!mm->obj_ref || mm->obj_ref->obp != obp ||
             mm->obj_ref->adp != tmp->adp ||
-            !span_vaddrs(mm, &span, &start, &end))
+            !span_vaddrs(mm, &span, &start, &end)) {
+            mm = mm->next;
             continue;
+        }
         flags = (mm->mmap_flags & PROT_WRITE) ? MR_WRITE | MR_TRUNC : MR_TRUNC;
+
         /* memory_reference() may replace mm; carry on after what it left. */
         (void) memory_reference(&mm, start, end, flags, NULL);
+        mm = mm->next;
     }
     memobj_unlock(obp);
     proc_unlock_adp(pid);

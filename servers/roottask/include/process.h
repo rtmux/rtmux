@@ -39,6 +39,7 @@ int loader_context_alloc(pid_t owner,
                          int *share_class);
 int loader_share_await(pid_t owner, int k, uint64_t *until);
 size_t loader_context_bytes(void);
+unsigned loader_context_failures(void);
 void loader_context_free(struct loader_context *lcp);
 void loader_thread_attr(struct _thread_attr *attr,
                         struct loader_context *lcp,

@@ -141,6 +141,8 @@ long syscall_priv(int id, void *arg)
     thread_t *act;
     long ret;
     unsigned cpu;
+    bool nested;
+    int outer;
 
     /* in_kcall[cpu]++ marks "doing kernel work on this CPU" so the timer-trap
      * routing takes its minimal kernel-self path while the kernel extension
@@ -150,6 +152,13 @@ long syscall_priv(int id, void *arg)
      * bumps the count further and unwinds symmetrically.
      */
     cpu = get_cpunum();
+
+    /* A nested call hands the outer call's phase back on return, so what the
+     * outer call does next (an allocation the kernel heap profile charges by
+     * phase, an RCU stall report) is still attributed to it.
+     */
+    nested = __atomic_load_n(&in_kcall[cpu], __ATOMIC_RELAXED) != 0;
+    outer = __atomic_load_n(&pcpu_array[cpu].pc_syscall, __ATOMIC_RELAXED);
     in_kcall_inc();
     in_kcall_phase(priv_call_phase((unsigned) id));
 
@@ -167,6 +176,8 @@ long syscall_priv(int id, void *arg)
     ret = (long) REGSTATUS(&act->reg);
 
 out:
+    if (nested)
+        in_kcall_phase(outer);
     in_kcall_dec();
     return ret;
 }

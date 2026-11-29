@@ -6,14 +6,113 @@
  */
 
 #include <errno.h>
+#include <limits.h>
 #include <sys/iomsg.h>
 #include <unistd.h>
 #include "externs.h"
 
-/* Read bytes from a file descriptor at an absolute offset.
+/* Read file bytes at an absolute offset into a list of buffers.
  *
- * Issues _IO_READ messages with _IO_XTYPE_OFFSET so each chunk is independent
- * of the connection's mutable seek position. Parameters:
+ * Issues _IO_READ messages with _IO_XTYPE_OFFSET so each message is independent
+ * of the connection's mutable seek position. The buffers take consecutive file
+ * bytes, so one message can fill several of them; a short reply resends for the
+ * rest from where it stopped, and a zero-byte reply (end of file) ends the
+ * read. Parameters:
+ *   fd   : the file descriptor (connection) to read from
+ *   iov  : destination buffers, filled in order; at most PROC_READV_MAX of
+ *          them and INT_MAX bytes in all
+ *   niov : number of entries in iov
+ *   off  : absolute file offset of the first byte of iov[0]
+ *   nmsg : if not NULL, incremented once per message sent
+ * Return value: the number of bytes read, or -1 with errno set on failure.
+ */
+ssize_t proc_readv(int fd,
+                   const iov_t *iov,
+                   int niov,
+                   off64_t off,
+                   unsigned *nmsg)
+{
+    struct offset_read {
+        struct _io_read read;
+        struct _xtype_offset offset;
+    } msg;
+    iov_t riov[PROC_READV_MAX];
+    iov_t siov;
+    size_t want, received;
+    ssize_t got;
+    int first;
+
+    if (niov < 0 || niov > PROC_READV_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    want = 0;
+    for (int i = 0; i < niov; i++) {
+        riov[i] = iov[i];
+        /* A reply's byte count is an int: no read may ask for more. */
+        if (GETIOVLEN(&riov[i]) > (size_t) INT_MAX - want) {
+            errno = EINVAL;
+            return -1;
+        }
+        want += GETIOVLEN(&riov[i]);
+    }
+    if (off < 0 || (uint64_t) want > (uint64_t) INT64_MAX - (uint64_t) off) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    msg.read.type = _IO_READ;
+    msg.read.combine_len = sizeof msg;
+    msg.read.xtype = _IO_XTYPE_OFFSET;
+    msg.read.zero = 0;
+    SETIOV(&siov, &msg, sizeof msg);
+    received = 0;
+    first = 0;
+
+    while (received < want) {
+        size_t left;
+
+        /* Skip the buffers already filled; riov[first] may be part filled. */
+        while (GETIOVLEN(&riov[first]) == 0)
+            first++;
+        msg.read.nbytes = want - received;
+        msg.offset.offset = off + (off64_t) received;
+        if (nmsg)
+            (*nmsg)++;
+        /* ipc-send: roottask-fsio -> romfs,lkl-fsd,dev-nvme,pipe */
+        got = msg_sendv(fd, &siov, 1, riov + first, niov - first);
+        if (got == -1) {
+            root_dbg(
+                "proc_readv: msg_sendv(fd=%d, nbytes=%zu, off=%lld) "
+                "FAILED errno=%d\n",
+                fd, msg.read.nbytes, (long long) msg.offset.offset, errno);
+            return -1;
+        }
+        if (got == 0)
+            break;
+        if ((size_t) got > msg.read.nbytes)
+            got = (ssize_t) msg.read.nbytes;
+        received += (size_t) got;
+
+        /* Advance the buffer list past the bytes this reply delivered. */
+        for (left = (size_t) got; left > 0; first++) {
+            size_t len = GETIOVLEN(&riov[first]);
+
+            if (len > left) {
+                SETIOV(&riov[first],
+                       (uint8_t *) GETIOVBASE(&riov[first]) + left, len - left);
+                break;
+            }
+            left -= len;
+            SETIOV(&riov[first], GETIOVBASE(&riov[first]), 0);
+        }
+    }
+
+    return (ssize_t) received;
+}
+
+/* Read bytes from a file descriptor at an absolute offset: proc_readv with one
+ * buffer. Parameters:
  *   fd     : the file descriptor (connection) to read from
  *   buff   : destination buffer
  *   nbytes : number of bytes requested
@@ -23,41 +122,12 @@
  */
 ssize_t proc_read(int fd, void *buff, ssize_t nbytes, off64_t off)
 {
-    struct offset_read {
-        struct _io_read read;
-        struct _xtype_offset offset;
-    } msg;
-    ssize_t received;
-    ssize_t got;
+    iov_t iov;
 
-    msg.read.type = _IO_READ;
-    msg.read.combine_len = sizeof msg;
-    msg.read.xtype = _IO_XTYPE_OFFSET;
-    msg.read.zero = 0;
-    received = 0;
-
-    for (;;) {
-        if (received >= nbytes)
-            break;
-        msg.read.nbytes = (size_t) (nbytes - received);
-        msg.offset.offset = off + received;
-        /* ipc-send: roottask-fsio -> romfs,lkl-fsd,dev-nvme,pipe */
-        got = msg_send(fd, &msg, sizeof msg, (uint8_t *) buff + received,
-                       msg.read.nbytes);
-        if (got == -1) {
-            root_dbg(
-                "proc_read: msg_send(fd=%d, buff=%p, nbytes=%zu, off=%lld"
-                ") FAILED errno=%d\n",
-                fd, (uint8_t *) buff + received, msg.read.nbytes,
-                (long long) msg.offset.offset, errno);
-            return -1;
-        }
-        if (got == 0)
-            break;
-        if (got > (ssize_t) msg.read.nbytes)
-            got = (ssize_t) msg.read.nbytes;
-        received += got;
+    if (nbytes < 0) {
+        errno = EINVAL;
+        return -1;
     }
-
-    return received;
+    SETIOV(&iov, buff, nbytes);
+    return proc_readv(fd, &iov, 1, off, NULL);
 }

@@ -70,14 +70,6 @@
 #define KB_STR_(x) #x
 #define KB_STR(x) KB_STR_(x)
 
-static uint64_t kb_now_ns(void)
-{
-    struct timespec ts;
-
-    (void) clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
-}
-
 /* --busy-map-child: map and unmap a 2 MiB object for ever. */
 int kill_busy_child(void)
 {
@@ -119,12 +111,12 @@ static const long kb_delay_ms[KILL_BUSY_ROUNDS] = {20, 37, 54, 200, 300, 400};
  */
 static int kb_reap(pid_t pid, int *status, uint64_t limit_ns)
 {
-    uint64_t t0 = kb_now_ns();
+    uint64_t t0 = test_mono_ns();
 
     for (;;) {
         if (waitpid(pid, status, WNOHANG) == pid)
             return 1;
-        if (kb_now_ns() - t0 > limit_ns)
+        if (test_mono_ns() - t0 > limit_ns)
             return 0;
         sleep_ms(2);
     }
@@ -181,7 +173,7 @@ static void kb_kill_rounds(const char *name)
             return;
         }
         sleep_ms(kb_delay_ms[i]);
-        t0 = kb_now_ns();
+        t0 = test_mono_ns();
         errno = 0;
         refused_now = kill(pid, SIGKILL) != 0;
         if (refused_now) {
@@ -200,13 +192,13 @@ static void kb_kill_rounds(const char *name)
                 reaped = 1;
                 break;
             }
-            if (kb_now_ns() - t0 > KILL_BUSY_GIVE_UP_NS)
+            if (test_mono_ns() - t0 > KILL_BUSY_GIVE_UP_NS)
                 break;
             if (refused_now && polls % 150 == 149)
                 (void) kill(pid, SIGKILL);
             sleep_ms(2);
         }
-        elapsed = kb_now_ns() - t0;
+        elapsed = test_mono_ns() - t0;
         if (elapsed > worst)
             worst = elapsed;
         if (!reaped) {
@@ -302,10 +294,10 @@ int kill_stuck_handler_child(void)
 static int kb_stuck_wait(pid_t pid, int which)
 {
     char shm[32];
-    uint64_t t0 = kb_now_ns();
+    uint64_t t0 = test_mono_ns();
 
     kb_stuck_name(shm, sizeof shm, pid);
-    while (kb_now_ns() - t0 < 3000000000ULL) {
+    while (test_mono_ns() - t0 < 3000000000ULL) {
         int fd = shm_open(shm, O_RDONLY, 0);
         struct stat st;
 
@@ -367,10 +359,10 @@ static void kb_kill_deaf(const char *name,
     } else {
         sleep_ms(50); /* it is loaded when the spawn returns; let it spin */
     }
-    t0 = kb_now_ns();
+    t0 = test_mono_ns();
     kill_rc = kill(pid, SIGKILL) != 0 ? errno : 0;
     reaped = kb_reap(pid, &status, KILL_BUSY_GIVE_UP_NS);
-    elapsed = kb_now_ns() - t0;
+    elapsed = test_mono_ns() - t0;
     (void) snprintf(detail, sizeof detail,
                     "kill errno %d, %s after %llu ms (limit %llu), status 0x%x",
                     kill_rc, reaped ? "reaped" : "not reaped",
@@ -611,14 +603,14 @@ static void test_kill_during_map(void)
         goto out;
     }
     sleep_ms(100); /* well inside the MAP */
-    t0 = kb_now_ns();
+    t0 = test_mono_ns();
     (void) kill(pid, SIGKILL);
     reaped = kb_reap(pid, &status, KILL_BUSY_LIMIT_NS);
-    waited = kb_now_ns() - t0;
+    waited = test_mono_ns() - t0;
     if (!reaped) {
         (void) inject_run("site-release", "kpage-zero", NULL);
         reaped = kb_reap(pid, &status, KILL_BUSY_OUTLIVE_NS);
-        waited = kb_now_ns() - t0;
+        waited = test_mono_ns() - t0;
     }
     (void) snprintf(detail, sizeof detail,
                     "reaped=%d after %llu ms (limit %llu), status 0x%x", reaped,
@@ -710,10 +702,10 @@ static void test_kill_during_create(void)
     /* The create is held: kill. The exit marks the victim and makes its passes
      * while the create spins, and the victim can only go once it has.
      */
-    t0 = kb_now_ns();
+    t0 = test_mono_ns();
     (void) kill(pid, SIGKILL);
     reaped = kb_reap(pid, &status, limit);
-    waited = kb_now_ns() - t0;
+    waited = test_mono_ns() - t0;
     (void) snprintf(detail, sizeof detail,
                     "reaped=%d after %llu ms (limit %llu), status 0x%x", reaped,
                     (unsigned long long) (waited / 1000000),

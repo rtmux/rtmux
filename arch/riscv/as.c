@@ -41,6 +41,12 @@ void as_switch(process_t *actprp, process_t **pactprp)
                         (adp->cpu.ptroot_paddr >> PGSHIFT);
 
         interrupt_disable();
+
+        /* Announce the switch before making it; pairs with the fence in
+         * tlb_flush_harts (arch/riscv/cpu-pte.c) after its PTE stores.
+         */
+        __atomic_store_n(&get_pcpu()->pc_as_next, actprp, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         w_satp(satp);
         sfence_vma();
         *pactprp = actprp;

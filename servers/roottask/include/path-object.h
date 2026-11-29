@@ -126,6 +126,20 @@ struct mm_object_fd {
     ino_t ino;
     dev_t dev;
     char *name;
+
+    /* The file as private mappings share it (vm-fd.c): the server's channel and
+     * the file's status when the object was made. Set once, under fdmem_mutex;
+     * share.ino 0 means the object is not shared.
+     */
+    struct {
+        uint32_t nd;
+        pid_t pid;
+        int32_t chid;
+        dev_t dev;
+        ino_t ino;
+        time_t mtime;
+        off_t size;
+    } share;
 };
 
 struct mm_object_typed {

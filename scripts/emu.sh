@@ -246,10 +246,19 @@ if [[ -n "${EMU_QEMU_OPTS:-}" ]]; then
     add_qemu_opts "${EMU_QEMU_EXTRA[@]}"
 fi
 
-# PCI serial device
+# PCI serial device. Nothing reads its output by default (the kernel monitor
+# writes there, and on QEMU virt those writes do not reach the backend), so it
+# goes to the null backend: a fixed shared file would let another user's file,
+# or a planted symlink, decide whether and where QEMU writes.
+# EMU_PCI_SERIAL_LOG=<file> keeps it; QEMU option values double their commas.
+if [[ -n "${EMU_PCI_SERIAL_LOG:-}" ]]; then
+    PCI_SERIAL_CHARDEV="file,id=pci-ser,path=${EMU_PCI_SERIAL_LOG//,/,,}"
+else
+    PCI_SERIAL_CHARDEV="null,id=pci-ser"
+fi
 add_qemu_opts \
     -device pci-serial,chardev=pci-ser \
-    -chardev file,id=pci-ser,path=/tmp/pci-serial.log
+    -chardev "$PCI_SERIAL_CHARDEV"
 
 # Any unrecognised script args we pass through to the kernel cmdline.
 if [[ ${#PASSTHROUGH[@]} -gt 0 ]]; then
@@ -276,12 +285,27 @@ CMDLINE="-Dsbi $EXTRA_CMDLINE mainfs=$MAINFS_DEV"
 # so guest-visible timing does not depend on how the host schedules QEMU. The
 # RTC follows the same clock. Harts then interleave at translation-block
 # boundaries only, so this mode is for timing checks, not for finding races.
+#
+# EMU_TCG_TB_SIZE=<MiB> sets the size of TCG's translation cache. When the cache
+# fills, QEMU flushes it whole and every hart stops while it re-translates: a
+# guest-invisible stall that grows with the cache (about 150 ms at the default,
+# 270 ms at 2048 MiB, under 41 ms at 256 MiB, measured under crash-storm, which
+# keeps translating new process images). A timing check that spawns that much
+# code sets a smaller cache.
+tcg_opts=
+if [[ -n "${EMU_TCG_TB_SIZE:-}" ]]; then
+    if [[ ! "$EMU_TCG_TB_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+        echo "EMU_TCG_TB_SIZE must be a size in MiB" >&2
+        exit 1
+    fi
+    tcg_opts=",tb-size=${EMU_TCG_TB_SIZE}"
+fi
 if [[ -n "${EMU_ICOUNT:-}" ]]; then
-    add_qemu_opts -accel tcg,thread=single \
+    add_qemu_opts -accel "tcg,thread=single${tcg_opts}" \
         -icount "shift=${EMU_ICOUNT},sleep=off" -rtc clock=vm
 else
     # One host thread per hart, for SMP debugging.
-    add_qemu_opts -accel tcg,thread=multi
+    add_qemu_opts -accel "tcg,thread=multi${tcg_opts}"
 fi
 
 enforce_headless_qemu_opts

@@ -155,7 +155,7 @@ int cpu_map_pages(pagetable_t pgdir,
 }
 
 extern void pa_free_paddr(paddr_t p, paddr_t s, paddr_t resv_size);
-extern void cpu_tlb_flush_complete(void);
+extern unsigned cpu_tlb_flush_complete(void);
 
 /* Free the table a non-leaf PTE points to, with the allocator that made it:
  * sv39_new_table (cpu-pte.c) takes intermediate tables from pa_alloc and

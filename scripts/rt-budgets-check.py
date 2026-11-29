@@ -27,6 +27,33 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                        "platform-field.ere")) as _f:
     PLATFORM_RE = re.compile(_f.read().strip())
 
+# A block with `unit: count` measures how many times something happens, not how
+# long it takes: it carries max-count, p99-count and budget-count in place of the
+# -ns fields.
+COUNT_KEYS = {"max-ns": "max-count", "p99-ns": "p99-count",
+              "budget-ns": "budget-count"}
+# Each -ns field and its -count counterpart, both ways.
+COUNTERPART = {**COUNT_KEYS, **{v: k for k, v in COUNT_KEYS.items()}}
+
+
+def unit_names(unit):
+    """{-ns field: the name a block of this unit gives it}."""
+    return COUNT_KEYS if unit == "count" else {k: k for k in COUNT_KEYS}
+
+# An `rt-conditions` block states the conditions a published worst-case figure
+# was taken under, for the `rt-budget` block of the same class. It carries the
+# worst case itself: a p99 alone does not publish a worst case.
+COND_REQUIRED = [
+    "class",
+    "board",
+    "harts",
+    "load",
+    "duration",
+    "method",
+    "instrumentation",
+    "max-ns",
+]
+
 PERF_REQUIRED = [
     "claim",
     "metric",
@@ -95,7 +122,22 @@ def main(argv):
             print(f"{path}: {exc}", file=sys.stderr)
             rc = 1
             continue
+        unit = data.get("unit")
+        if unit not in (None, "count"):
+            print(f"{path}: line {start_line}: `unit` must be `count` if present",
+                  file=sys.stderr)
+            rc = 1
+        names = unit_names(unit)
+        # both ways: a count block takes no -ns field, an ns block no -count one
+        for key in sorted(set(COUNTERPART) - set(names.values())):
+            if key in data:
+                kind = ("a `unit: count` block" if unit == "count"
+                        else "a block without `unit: count`")
+                print(f"{path}: line {start_line}: {kind} takes "
+                      f"`{COUNTERPART[key]}`, not `{key}`", file=sys.stderr)
+                rc = 1
         for key in REQUIRED:
+            key = names.get(key, key)
             if key not in data or not data[key]:
                 print(f"{path}: line {start_line}: missing `{key}`", file=sys.stderr)
                 rc = 1
@@ -122,29 +164,103 @@ def main(argv):
             print(f"{path}: line {start_line}: date must be YYYY-MM-DD",
                   file=sys.stderr)
             rc = 1
-        for key in ("samples", "max-ns", "p99-ns"):
+        budget_key = names["budget-ns"]
+        for key in ("samples", names["max-ns"], names["p99-ns"]):
             if key in data and not re.match(r"^\d+$", data[key]):
                 print(f"{path}: line {start_line}: `{key}` must be integer",
                       file=sys.stderr)
                 rc = 1
-        if "budget-ns" in data:
-            if not re.match(r"^\d+$", data["budget-ns"]):
-                print(f"{path}: line {start_line}: `budget-ns` must be integer",
+        if budget_key in data:
+            if not re.match(r"^\d+$", data[budget_key]):
+                print(f"{path}: line {start_line}: `{budget_key}` must be integer",
                       file=sys.stderr)
                 rc = 1
             elif not schema_only:
-                budget = int(data["budget-ns"])
-                for key in ("max-ns", "p99-ns"):
+                budget = int(data[budget_key])
+                for key in (names["max-ns"], names["p99-ns"]):
                     if key in data and re.match(r"^\d+$", data[key]):
                         value = int(data[key])
                         if value > budget:
                             print(
                                 f"{path}: line {start_line}: `{key}` {value} "
-                                f"exceeds budget-ns {budget}",
+                                f"exceeds {budget_key} {budget}",
                                 file=sys.stderr)
                             rc = 1
     if not blocks:
         print(f"{path}: no rt-budget blocks yet; schema only", file=sys.stderr)
+    classes = {}
+    for block in blocks:
+        try:
+            measured = parse_block(block.group(1), 0)
+        except ValueError:
+            continue
+        cls = measured.get("class")
+        # an rt-conditions block names its figure by class, so two blocks of
+        # one class would leave it matched against whichever came last
+        if cls and cls in classes:
+            start_line = text[:block.start(1)].count("\n") + 1
+            print(f"{path}: line {start_line}: duplicate rt-budget class `{cls}`",
+                  file=sys.stderr)
+            rc = 1
+            continue
+        classes[cls] = measured
+    for block in re.finditer(r"^```rt-conditions\n(.*?)^```", text, re.M | re.S):
+        start_line = text[:block.start(1)].count("\n") + 1
+        try:
+            data = parse_block(block.group(1), start_line)
+        except ValueError as exc:
+            print(f"{path}: {exc}", file=sys.stderr)
+            rc = 1
+            continue
+        measured = classes.get(data.get("class"), {})
+        # the worst case is in the matched block's unit: a condition on a
+        # `unit: count` block carries max-count, not max-ns
+        cnames = unit_names(measured.get("unit"))
+        for key in COND_REQUIRED:
+            key = cnames.get(key, key)
+            if key not in data or not data[key]:
+                print(f"{path}: line {start_line}: missing `{key}`", file=sys.stderr)
+                rc = 1
+        if data.get("class") and data["class"] not in classes:
+            print(f"{path}: line {start_line}: conditions for `{data['class']}`, "
+                  "which no rt-budget block measures", file=sys.stderr)
+            rc = 1
+        for other in sorted(set(COUNTERPART) - set(cnames.values())):
+            if other in data:
+                print(f"{path}: line {start_line}: `{other}` does not match the "
+                      f"rt-budget block's unit; it takes `{COUNTERPART[other]}`",
+                      file=sys.stderr)
+                rc = 1
+        for key in cnames.values():
+            if key not in data or not measured:
+                continue
+            if key not in measured:
+                print(f"{path}: line {start_line}: `{key}` {data[key]}, which the "
+                      "rt-budget block does not carry", file=sys.stderr)
+                rc = 1
+            elif data[key] != measured[key]:
+                print(f"{path}: line {start_line}: `{key}` {data[key]} disagrees with "
+                      f"the rt-budget block's {measured[key]}", file=sys.stderr)
+                rc = 1
+        if data.get("harts") and not re.fullmatch(r"[1-9]\d*", data["harts"]):
+            print(f"{path}: line {start_line}: `harts` must be a positive integer",
+                  file=sys.stderr)
+            rc = 1
+        if data.get("duration") and not re.match(r"^[1-9]\d* \S", data["duration"]):
+            print(f"{path}: line {start_line}: `duration` must start with a count "
+                  "(`10000 periods of ...`)", file=sys.stderr)
+            rc = 1
+        for key in cnames.values():
+            if data.get(key) and not re.fullmatch(r"\d+", data[key]):
+                print(f"{path}: line {start_line}: `{key}` must be integer", file=sys.stderr)
+                rc = 1
+        cmax, cbudget = cnames["max-ns"], cnames["budget-ns"]
+        if (not schema_only and re.fullmatch(r"\d+", data.get(cbudget, "")) and
+                re.fullmatch(r"\d+", data.get(cmax, "")) and
+                int(data[cmax]) > int(data[cbudget])):
+            print(f"{path}: line {start_line}: `{cmax}` {data[cmax]} exceeds "
+                  f"{cbudget} {data[cbudget]}", file=sys.stderr)
+            rc = 1
     perf_blocks = list(re.finditer(r"^```perf-evidence\n(.*?)^```",
                                    text, re.M | re.S))
     perf_ranges = []

@@ -21,13 +21,11 @@
  */
 
 #include <errno.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -481,30 +479,6 @@ static void test_reply_cycle_deadlock(void)
           detail);
     chan_close(k.chid, coid);
     (void) pthread_mutex_destroy(&m);
-}
-
-/* A /sys/kstats value, or -1. */
-long kstats_value(const char *key)
-{
-    static char buf[8192];
-    char want[64];
-    long v = -1;
-    ssize_t n;
-    char *p;
-    int fd = open("/sys/kstats", O_RDONLY);
-
-    if (fd < 0)
-        return -1;
-    n = read(fd, buf, sizeof buf - 1);
-    (void) close(fd);
-    if (n <= 0)
-        return -1;
-    buf[n] = '\0';
-    snprintf(want, sizeof want, "\n%s=", key);
-    p = strstr(buf, want);
-    if (p)
-        v = strtol(p + strlen(want), NULL, 10);
-    return v;
 }
 
 /* Case 5: the REPLY depth bound. A client holding M sends down a chain of
