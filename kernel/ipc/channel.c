@@ -153,6 +153,7 @@ int kdecl ksys_channel_create(thread_t *act,
     chp->destroyer = NULL;
     chp->flags = (uint16_t) kap->flags;
     chp->destroying = false;
+    chp->match_pins = 0;
 
     if (kap->flags & RTMUX_FLG_CHF_GLOBAL) {
         if (chp->reply_queue)
@@ -313,6 +314,18 @@ static void drain_force(thread_t *thp, unsigned err)
 {
     if (!force_ready(thp, err))
         drain_wait_claim(thp);
+}
+
+/* Let the matches at work on chp finish before it is freed (match_pins). Each
+ * pinned it under the lock before ->destroying was set, and each finds that
+ * flag on its next pass and stops. One may itself be waiting for a grace
+ * period, for which this hart has to pass a quiescent state: a synchronize
+ * waits with the hart counted as quiescent, so the wait is made of those.
+ */
+static void channel_wait_matches(channel_t *chp)
+{
+    while (__atomic_load_n(&chp->match_pins, __ATOMIC_ACQUIRE))
+        rcu_sched_synchronize();
 }
 
 /* _channel_destroy — internal variant with explicit process pointer. Used by
@@ -497,6 +510,7 @@ send_done:
      * a stale chp pointer to exit before recycling.
      */
     rcu_sched_synchronize();
+    channel_wait_matches(chp);
     object_free(prp, souls, chp);
 
     return EOK;
@@ -834,6 +848,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
      * its memory.
      */
     rcu_sched_synchronize();
+    channel_wait_matches(chp);
     /* Release the channel entry. */
     object_free(prp, souls, chp);
 

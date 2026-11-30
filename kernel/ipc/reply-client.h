@@ -29,6 +29,12 @@ int reply_client_claim(thread_t *act,
                        channel_t **chpp);
 void msg_claim_release(channel_t *chp, thread_t *peer);
 
+/* Send and receive claims (fastmsg.c): give one up with a rematch, and match
+ * after publishing an endpoint on a channel queue.
+ */
+void msg_claim_abandon(channel_t *chp, thread_t *peer);
+void msg_channel_match(channel_t *chp);
+
 /* Request identity: an rcvid is a thread number and a connection slot, and both
  * are reused, so it names whichever request is blocked under it now. The kernel
  * remembers which request a server thread's last receive gave it the rcvid for

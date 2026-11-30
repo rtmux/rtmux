@@ -1429,11 +1429,14 @@ static inline void force_ready_kill_self(thread_t *thp, unsigned err)
  *               unblock was deferred (e.g. awaiting an unblock notification or
  * a cross-CPU message-delivery completion).
  */
-static int force_ready_body(thread_t *thp, unsigned err, const uint32_t *seq);
+static int force_ready_body(thread_t *thp,
+                            unsigned err,
+                            const uint32_t *seq,
+                            bool owned);
 
 int rdecl force_ready(thread_t *thp, unsigned err)
 {
-    return force_ready_body(thp, err, NULL);
+    return force_ready_body(thp, err, NULL, false);
 }
 
 /* force_ready for the one wait the caller saw: wake_seq is thp->wake_seq as it
@@ -1448,12 +1451,48 @@ int rdecl force_ready_wait(thread_t *thp, unsigned err, uint32_t wake_seq)
 {
     if (thread_wake_seq(thp) != wake_seq)
         return 1;
-    return force_ready_body(thp, err, &wake_seq);
+    return force_ready_body(thp, err, &wake_seq, false);
 }
 
-static int force_ready_body(thread_t *thp, unsigned err, const uint32_t *seq)
+/* force_ready for a sender or a receiver that the caller has claimed
+ * (MSG_DELIVERY) while it waits on a channel queue, and now gives up with its
+ * wait ended: a refused send, a receiver that cannot be written to, a match
+ * abandoned for a wake deferred to the claim. The claim is dropped in the
+ * channel-lock window that unlinks thp, not before it: dropped first, the
+ * waiter would be eligible again, and another sender or receiver could claim
+ * and serve it before this wake, which would then end the wait that followed (a
+ * sender's reply wait) with this error. A wake deferred to the claim meanwhile
+ * (MSG_FORCE_RDY: a timeout, a signal, a teardown) wins over err and is
+ * delivered in its place, with its _FORCE_* bits, as the claimer would have
+ * replayed it. The claim also means that nothing else has ended the wait, so no
+ * wake count is needed to name it.
+ */
+int rdecl force_ready_claimed(thread_t *thp, unsigned err)
 {
-    uint32_t wait_seq;
+    return force_ready_body(thp, err, NULL, true);
+}
+
+#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
+/* Called under the channel lock by force_ready_claimed() once thp is known to
+ * be still queued: take the claim back, with the deferred wake if there is one.
+ */
+static unsigned force_ready_take_claim(thread_t *thp, unsigned err)
+{
+    if (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) {
+        err = (unsigned) KSTATUS(thp);
+        ITF_CLR(thp, RTMUX_ITF_MSG_FORCE_RDY);
+    }
+    ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY);
+    return err;
+}
+#endif
+
+static int force_ready_body(thread_t *thp,
+                            unsigned err,
+                            const uint32_t *seq,
+                            bool owned)
+{
+    uint32_t wait_seq, retry_seq;
 
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
 #ifndef NDEBUG
@@ -1499,10 +1538,15 @@ static int force_ready_body(thread_t *thp, unsigned err, const uint32_t *seq)
     /* Make sure short message flag is cleared. A caller naming one wait skips
      * this unlocked clear: that wait may have ended since its check, and the
      * flag would belong to a later buffered send. The next kcall entry clears
-     * the flag anyway.
+     * the flag anyway. A sender still queued keeps it until the SEND arm has it
+     * off its queue: a match on another hart reads it, under the channel lock,
+     * to know it can deliver the send, and a sender that seemed not to be
+     * buffered there would be stepped over and left queued with a receiver
+     * parked beside it once this wake is deferred to a claim or lost to one.
      */
     if (!seq && thp->state != STATE_READY && thp->state != STATE_RUNNING &&
-        thp->state != STATE_REPLY) {
+        thp->state != STATE_REPLY && thp->state != STATE_SEND &&
+        thp->state != STATE_NET_SEND) {
         atomic_clr(&thp->flags, RTMUX_FLG_THR_BUFF_MSG);
     }
 
@@ -1513,6 +1557,9 @@ reread_state:
     wait_seq = seq                                   ? *seq
                : TYPE_MASK(thp->type) == TYPE_THREAD ? thread_wake_seq(thp)
                                                      : 0;
+    (void) owned;
+    CRASHCHECK(owned && thp->state != STATE_SEND &&
+               thp->state != STATE_NET_SEND && thp->state != STATE_RECEIVE);
     switch (thp->state) {
     case STATE_READY:
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
@@ -1811,6 +1858,10 @@ reread_state:
              */
             void *bo = __atomic_load_n(&thp->blocked_on, __ATOMIC_ACQUIRE);
 
+            /* A claimed receiver is still on its queue: nothing else may take
+             * it off while the claim stands.
+             */
+            CRASHCHECK(owned && (thp->state != STATE_RECEIVE || !bo));
             if (thp->state != STATE_RECEIVE)
                 return 1;
             if (bo && TYPE_MASK(((channel_t *) bo)->type) != TYPE_CHANNEL)
@@ -1868,9 +1919,13 @@ reread_state:
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
             /* A sender claims this receiver (MSG_DELIVERY) under fr_chp->lock;
              * the lock-free test above can lose that race, and unlinking a
-             * claimed thread here would be repeated by the claimer.
+             * claimed thread here would be repeated by the claimer. The claimer
+             * itself, giving the receiver up, takes its claim back here, in the
+             * window that unlinks it.
              */
-            if (thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) {
+            if (owned && !from_reply)
+                err = force_ready_take_claim(thp, err);
+            else if (thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) {
                 force_ready_msgxfer(thp, err);
                 kspinlock_unlock(&fr_chp->lock);
                 return 0;
@@ -1910,6 +1965,7 @@ reread_state:
     case STATE_NET_SEND:
     case STATE_SEND: {
         connect_t *cop;
+        channel_t *schp;
 
         /* WAIT_PENDING spin-wait + pril_rem on chp->send_queue under
          * channel_slock. Mirrors the STATE_RECEIVE branch above. The spin comes
@@ -1921,15 +1977,17 @@ reread_state:
         while (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
             __asm__ volatile("" ::: "memory");
         cpu_smp_mb();
-        cop = thp->blocked_on;
+        cop = __atomic_load_n(&thp->blocked_on, __ATOMIC_ACQUIRE);
 
-#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
-        if (force_ready_deferred(
-                thp,
-                cop ? __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE) : NULL,
-                err, seq))
-            return 0;
-#endif
+        /* The state was read without a lock: the send may have been received
+         * and answered since, and the thread be in another wait, whose
+         * blocked_on is no connection (a receive's names a channel). That is
+         * not the wait this wake was for, and not a send to unwind.
+         */
+        if (cop && TYPE_MASK(cop->type) != TYPE_CONNECTION) {
+            CRASHCHECK(owned);
+            return 1;
+        }
 
         /* cop->channel == NULL only after channel_destroy / connect_detach have
          * already force-readied every queued sender (the drain runs before
@@ -1937,9 +1995,14 @@ reread_state:
          * NULL channel is not on any send_queue and needs no pril_rem — just
          * drop its link and detach. If a future path nulls cop->channel while a
          * sender is still queued, that thread would dangle on the stale list;
-         * keep the drain-before-null ordering to preserve this invariant.
+         * keep the drain-before-null ordering to preserve this invariant. The
+         * channel is read once: a destroy clears cop->channel once it has
+         * drained the queues, which a send moved on to its reply wait meanwhile
+         * (by a receive or a match) does not hold up, and the lock taken must
+         * be the one released.
          */
-        if (!cop || !cop->channel) {
+        schp = cop ? __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE) : NULL;
+        if (!schp) {
             /* No channel lock to claim the sender under: claim it by taking
              * blocked_on from cop to NULL in one step. Two force_readys (two
              * harts draining one detached connection) both got here, both
@@ -1949,6 +2012,15 @@ reread_state:
              */
             void *expected = cop;
 
+#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
+            if (!owned && force_ready_deferred(thp, NULL, err, seq))
+                return 0;
+#endif
+
+            /* A claimed sender is still on its queue, and its channel keeps the
+             * connection until the queue is drained.
+             */
+            CRASHCHECK(owned);
             if (!cop ||
                 (thp->state != STATE_SEND && thp->state != STATE_NET_SEND) ||
                 !__atomic_compare_exchange_n(&thp->blocked_on, &expected, NULL,
@@ -1956,42 +2028,74 @@ reread_state:
                                              __ATOMIC_ACQUIRE))
                 return 1;
             IPC_BLK(thp);
+            atomic_clr(&thp->flags, RTMUX_FLG_THR_BUFF_MSG);
             if (connect_links_drop(cop))
                 connect_detach(cop, thp->priority);
             break;
         }
-        kspinlock_lock(&cop->channel->lock);
+        kspinlock_lock(&schp->lock);
 
         /* A caller naming a wait ends only that send: a sender woken since and
          * sending again, claimed or queued, is not its to hand over or unlink.
          */
         if (seq && thread_wake_seq(thp) != *seq) {
-            kspinlock_unlock(&cop->channel->lock);
+            kspinlock_unlock(&schp->lock);
             return 1;
         }
-#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
-        /* A receiver claims this sender (MSG_DELIVERY) under the same lock; the
-         * lock-free test above can lose that race (see the STATE_RECEIVE arm).
-         */
-        if (thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) {
-            force_ready_msgxfer(thp, err);
-            kspinlock_unlock(&cop->channel->lock);
-            return 0;
-        }
-#endif
 
         /* A receiver moves a sender from send_queue to reply_queue and flips
          * its state under this lock. A force_ready that read STATE_SEND before
          * that and takes the lock after it must not unlink thp from the wrong
          * queue or drop its link a second time: the exchange moved on and the
-         * reply drops the link.
+         * reply drops the link. This comes before the claim test below, which
+         * is about this send: a claim found on a thread that has moved on is
+         * another exchange's, under another channel's lock.
          */
         if ((thp->state != STATE_SEND && thp->state != STATE_NET_SEND) ||
             thp->blocked_on != cop) {
-            kspinlock_unlock(&cop->channel->lock);
+            /* A send moved to the reply queue by its receiver, or by a match
+             * that completed it while both waited, is still the wait this wake
+             * was for: the request is in, the sender still blocked, and nothing
+             * else will end its wait. End the reply wait instead (a REPLY
+             * timeout or an unblock notification may then decide it).
+             */
+            bool replying =
+                TYPE_MASK(thp->type) == TYPE_THREAD &&
+                (thp->state == STATE_REPLY || thp->state == STATE_NET_REPLY) &&
+                thp->blocked_on == cop && thread_wake_seq(thp) == wait_seq;
+
+            CRASHCHECK(owned);
+            kspinlock_unlock(&schp->lock);
+            if (replying) {
+                /* Named by its wake count from here on: once the lock is
+                 * dropped the reply can come and the thread send again on the
+                 * same connection, a wait this wake is not for. A kill is for
+                 * whatever wait the thread is in and is not bound to one: a
+                 * kill bound to a wait the thread has left goes round
+                 * reread_state for as long as it waits elsewhere.
+                 */
+                if (!(err & _FORCE_KILL_SELF)) {
+                    retry_seq = wait_seq;
+                    seq = &retry_seq;
+                }
+                goto reread_state;
+            }
             return 1;
         }
-        pril_rem(&cop->channel->send_queue, thp);
+#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
+        /* A receiver claims this sender (MSG_DELIVERY) under the same lock,
+         * while it is queued: the wake is handed to the claimer. The claimer
+         * giving it up takes the claim back here instead.
+         */
+        if (owned)
+            err = force_ready_take_claim(thp, err);
+        else if (thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) {
+            force_ready_msgxfer(thp, err);
+            kspinlock_unlock(&schp->lock);
+            return 0;
+        }
+#endif
+        pril_rem(&schp->send_queue, thp);
 
         /* Unlinked and claimed in one lock window: a second force_ready now
          * sees blocked_on != cop and backs off instead of unlinking again. This
@@ -2000,7 +2104,8 @@ reread_state:
          */
         thp->blocked_on = NULL; /* == cop, checked above under the lock */
         IPC_BLK(thp);
-        kspinlock_unlock(&cop->channel->lock);
+        atomic_clr(&thp->flags, RTMUX_FLG_THR_BUFF_MSG); /* see the top */
+        kspinlock_unlock(&schp->lock);
 
         if (connect_links_drop(cop)) {
             connect_detach(cop, thp->priority);

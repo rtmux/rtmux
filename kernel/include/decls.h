@@ -92,6 +92,7 @@ void *nano_query(unsigned type,
                  size_t objsize);
 int rdecl force_ready(thread_t *thp, unsigned err);
 int rdecl force_ready_wait(thread_t *thp, unsigned err, uint32_t wake_seq);
+int rdecl force_ready_claimed(thread_t *thp, unsigned err);
 void prio_defer_init(void);
 void specialret_attr specialret(thread_t *thp);
 void rdecl deliver_fault(thread_t *thp, siginfo_t *info);
@@ -196,6 +197,11 @@ void rdecl get_rcvinfo(thread_t *thp,
                        int tid,
                        connect_t *cop,
                        struct _msg_info *rep);
+void rdecl get_rcvinfo_for(const thread_t *rcv,
+                           thread_t *thp,
+                           int tid,
+                           connect_t *cop,
+                           struct _msg_info *rep);
 void rdecl connect_detach(connect_t *cop, unsigned prio);
 int rdecl connect_client_drop(connect_t *cop, unsigned prio);
 void endpoint_cap_revoke_if_present(connect_t *cop);

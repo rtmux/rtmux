@@ -415,7 +415,33 @@ typedef struct channel_entry {
      * and send-blocked threads are not counted here (docs/rt-budgets.md).
      */
     uint16_t foreign_notifications;
+
+    /* Matches at work on this channel (msg_channel_match in fastmsg.c), which a
+     * destroy lets finish before it frees the channel. A match can wait out a
+     * grace period (a sender's wake that frees its connection), and the hart
+     * counts as quiescent while it waits, so its read section alone would not
+     * keep the channel allocated. Taken under lock while !destroying, so none
+     * is taken once a destroy has begun (channel_match_pin_locked).
+     */
+    unsigned match_pins;
 } channel_t;
+
+/* Pin chp for a match, with chp->lock held.
+ *
+ * Returns false once a destroy has begun, which leaves nothing to match.
+ */
+static inline bool channel_match_pin_locked(channel_t *chp)
+{
+    if (chp->destroying)
+        return false;
+    __atomic_add_fetch(&chp->match_pins, 1, __ATOMIC_RELAXED);
+    return true;
+}
+
+static inline void channel_match_unpin(channel_t *chp)
+{
+    __atomic_sub_fetch(&chp->match_pins, 1, __ATOMIC_RELEASE);
+}
 
 struct channel_async_entry {
     struct channel_entry ch; /* basic channel_entry */

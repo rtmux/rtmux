@@ -148,6 +148,18 @@ void rdecl get_rcvinfo(thread_t *thp,
                        connect_t *cop,
                        struct _msg_info *rep)
 {
+    get_rcvinfo_for(get_active_thread(get_cpunum()), thp, tid, cop, rep);
+}
+
+/* get_rcvinfo for the receiving thread rcv, named by the caller: a match on a
+ * third hart fills the info of a receiver that is not the thread running it.
+ */
+void rdecl get_rcvinfo_for(const thread_t *rcv,
+                           thread_t *thp,
+                           int tid,
+                           connect_t *cop,
+                           struct _msg_info *rep)
+{
     process_t *prp;
 
 #ifndef NDEBUG
@@ -205,9 +217,15 @@ void rdecl get_rcvinfo(thread_t *thp,
     if (TYPE_MASK(thp->type) == TYPE_THREAD) {
         prp = thp->process;
 
-        if (get_active_thread(get_cpunum())->process == remote_ipc.prp &&
-            rep->chid == remote_ipc.chp->chid &&
-            (cop->flags & COF_NETCON) == 0) {
+        channel_t *rchp = __atomic_load_n(&remote_ipc.chp, __ATOMIC_ACQUIRE);
+
+        /* remote_ipc is cleared by a destroy of that channel: read it once, and
+         * take the network manager's process from that channel rather than from
+         * remote_ipc.prp, a separate store a reader on another hart can see out
+         * of step with it.
+         */
+        if (rcv && rchp && rcv->process == rchp->process &&
+            rep->chid == rchp->chid && (cop->flags & COF_NETCON) == 0) {
             if (cop->flags & COF_VCONNECT) {
                 cop = cop->un.lcl.cop;
             }
@@ -1001,17 +1019,28 @@ int reply_client_claim(thread_t *act,
 void msg_claim_release(channel_t *chp, thread_t *peer)
 {
     unsigned status = 0;
+    uint32_t seq = 0;
     bool wake = false;
+    bool thread = TYPE_MASK(peer->type) == TYPE_THREAD;
 
     kspinlock_lock(&chp->lock);
     ITF_CLR(peer, RTMUX_ITF_MSG_DELIVERY);
     if (peer->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) {
         ITF_CLR(peer, RTMUX_ITF_MSG_FORCE_RDY);
         status = (unsigned) KSTATUS(peer);
+        if (thread)
+            seq = thread_wake_seq(peer);
         wake = true;
     }
     kspinlock_unlock(&chp->lock);
-    if (wake)
+
+    /* Once the claim is down another thread can answer the peer, and the peer
+     * go on to another wait before the wake below: name the wait it was
+     * deferred from (a vthread soul has no wake count).
+     */
+    if (wake && thread)
+        (void) force_ready_wait(peer, status, seq);
+    else if (wake)
         force_ready(peer, status);
 }
 

@@ -1655,6 +1655,7 @@ rcu_wait_callers=$(
 )
 rcu_wait_callers_expected='kernel/ext/debug.c:        (void) rcu_sched_synchronize();
 kernel/ext/process.c:    rcu_sched_synchronize();
+kernel/ipc/channel.c:        rcu_sched_synchronize();
 kernel/ipc/channel.c:    rcu_sched_synchronize();
 kernel/ipc/channel.c:    rcu_sched_synchronize();
 kernel/ipc/connect.c:    rcu_sched_synchronize();
