@@ -5,8 +5,10 @@
  * lookup that takes no lock (lookup_rcvid, lookup_pid_rcu, a mutex owner
  * lookup) can be reading it on another hart. Freed at once, it went back to the
  * heap under such a lookup, which then missed a live thread or connection and
- * lost a reply. The allocator here records every free, and poisons the memory
- * it frees, so a premature free shows.
+ * lost a reply. The array is queued for freeing through the record at its end
+ * (rcu_sched_defer, modelled here: a grace period ends when the test says so).
+ * The allocator records every free, and poisons the memory it frees, so a
+ * premature free shows.
  */
 #include <assert.h>
 #include <stddef.h>
@@ -68,7 +70,7 @@ static void grace_period_end(void)
 
 static int allocs, frees;
 static void *last_freed;
-static size_t last_freed_size;
+static size_t last_freed_size, freed_bytes;
 
 static void *_smalloc(size_t size)
 {
@@ -87,6 +89,7 @@ static void _sfree(void *p, size_t size)
 {
     last_freed = p;
     last_freed_size = size;
+    freed_bytes += size;
     memset(p, 0xa5, size); /* a reader of freed memory finds garbage */
     free(p);
     frees++;
@@ -99,8 +102,9 @@ static int objects[64] __attribute__((aligned(8)));
 int main(void)
 {
     vector_t vec = {0};
-    void **old;
-    unsigned old_n;
+    void **old, **older;
+    unsigned old_n, older_n, n;
+    struct vector_trailer *tr;
 
     /* The first grow has no array to retire. */
     for (int i = 0; i < 8; i++)
@@ -120,18 +124,54 @@ int main(void)
     }
     assert(vector_lookup(&vec, 8) == &objects[8]);
 
+    /* Its record is the trailer past its last slot, where no lookup reads. */
+    tr = (struct vector_trailer *) &old[old_n];
+    assert(deferred == &tr->rcu && tr->nentries == old_n);
+
     /* The grace period's end frees it, and only it, with its trailer. */
     grace_period_end();
     assert(frees == 1 && last_freed == old &&
            last_freed_size == VECTOR_ARRAY_BYTES(old_n));
-    while (vec.nfree) {
-        static int n = 9;
 
-        assert(vector_add(&vec, &objects[n], 0) == n);
+    /* A flagged slot is missed by vector_lookup, found by vector_lookup2. */
+    assert(vector_flag(&vec, 3, 1) == 0);
+    assert(!vector_lookup(&vec, 3) && vector_lookup2(&vec, 3) == &objects[3]);
+
+    /* Two grows before a grace period: both arrays are queued, each in its
+     * own trailer, and the flag set before them is in the array they made.
+     */
+    n = 9;
+    while (vec.nfree) {
+        assert(vector_add(&vec, &objects[n], 0) == (int) n);
         n++;
     }
+    older = vec.vector;
+    older_n = vec.nentries;
+    assert(vector_add(&vec, &objects[n], 0) == (int) n);
+    n++;
+    while (vec.nfree) {
+        assert(vector_add(&vec, &objects[n], 0) == (int) n);
+        n++;
+    }
+    old = vec.vector;
+    old_n = vec.nentries;
+    assert(vector_add(&vec, &objects[n], 0) == (int) n);
+    assert(deferrals == 3 && frees == 1);
+    assert(deferred == &((struct vector_trailer *) &old[old_n])->rcu);
+    assert(deferred->next ==
+           &((struct vector_trailer *) &older[older_n])->rcu);
+    assert(!vector_lookup(&vec, 3) && vector_lookup2(&vec, 3) == &objects[3]);
+    for (unsigned i = 0; i <= n; i++)
+        assert(i == 3 || vector_lookup(&vec, i) == &objects[i]);
+    freed_bytes = 0;
     grace_period_end();
+    assert(frees == 3 && !deferred &&
+           freed_bytes == VECTOR_ARRAY_BYTES(older_n) + VECTOR_ARRAY_BYTES(old_n));
+
+    /* The live array is freed with its trailer too. */
+    old_n = vec.nentries;
     vector_free(&vec);
+    assert(last_freed_size == VECTOR_ARRAY_BYTES(old_n));
     assert(allocs == frees);
     printf("kernel-vector-test: OK\n");
     return 0;
