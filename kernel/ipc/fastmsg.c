@@ -633,7 +633,6 @@ static int fastmsg_receive_again(thread_t *act)
     return ENOERROR;
 }
 
-#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
 /* Matching a queued send with a parked receiver, without either of them.
  *
  * A send that finds every parked receiver claimed by other senders queues
@@ -655,6 +654,11 @@ static int fastmsg_receive_again(thread_t *act)
  * channel destroy drain waits for the claims as it does for any other. The
  * transfer runs with both blocked, and the receiver is readied only with a
  * final result: a message, or the error that ended its wait.
+ *
+ * The matcher runs on a one-hart kernel too, where remote_ipc_msg relies on it.
+ * There force_ready does not defer to claims (CONFIG_SMP_MSGOPT), and the copy
+ * and commit rely on the kernel call not being preempted, as the send path's
+ * own copy to a waiting receiver does there.
  *
  * A send buffered in its sender (BUFF_MSG, at most the short-message buffer) is
  * copied here, by the matching thread. Any other entry of the send queue is
@@ -683,8 +687,23 @@ static enum match_kind match_sender_kind_locked(const thread_t *snd)
     if (__atomic_load_n(&snd->internal_flags, __ATOMIC_ACQUIRE) &
         (RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_WAIT_PENDING))
         return MATCH_STOP;
-    if (TYPE_MASK(snd->type) != TYPE_THREAD || snd->state != STATE_SEND ||
+
+    /* A thread's local send (STATE_SEND), or the remote IPC thread's send of a
+     * buffered message to a local channel (STATE_NET_SEND, remote_ipc_msg),
+     * which the receive path takes alike. A virtual thread's is not taken here:
+     * nothing creates one (ksys_msg_sendv), and its soul has no wake count and
+     * no lifetime the match could hold it by.
+     */
+    if (TYPE_MASK(snd->type) != TYPE_THREAD ||
+        (snd->state != STATE_SEND && snd->state != STATE_NET_SEND) ||
         !snd->blocked_on)
+        return MATCH_STOP;
+
+    /* A send on a network connection waits for its reply on the remote IPC
+     * channel's reply queue, not on this one's (force_ready takes the queue
+     * from remote_ipc for it): the receive path keeps that arrangement.
+     */
+    if (((const connect_t *) snd->blocked_on)->flags & COF_NETCON)
         return MATCH_STOP;
     if (IMTO(snd, STATE_REPLY))
         return MATCH_BOUNCE;
@@ -998,14 +1017,23 @@ static void match_deliver_buffered(channel_t *chp,
     memcpy(snd->args.msbuff.buff, msg, msglen); /* the translated ids, for
                                                  * the server's reads
                                                  */
-    snd->state = STATE_REPLY;
-    snap_time(&snd->timestamp_last_block, 0);
-    _TRACE_TH_EMIT_STATE(snd, REPLY);
+    if (snd->state == STATE_SEND) {
+        snd->state = STATE_REPLY;
+        snap_time(&snd->timestamp_last_block, 0);
+        _TRACE_TH_EMIT_STATE(snd, REPLY);
+        SETKSTATUS(rcv, (snd->tid << 16) | cop->scoid);
+        msg_request_received(rcv, snd, cop);
+    } else {
+        /* The remote IPC thread's send: a NET_REPLY client and a negative
+         * rcvid, as the receive path gives it.
+         */
+        snd->state = STATE_NET_REPLY;
+        _TRACE_TH_EMIT_STATE(snd, NET_REPLY);
+        SETKSTATUS(rcv, -((snd->tid << 16) | cop->scoid));
+    }
     LINKPRIL_BEG(chp->reply_queue, snd, thread_t);
     LINKPRIL_REM(rcv);
     RECEIVER_TAKEN(rcv);
-    SETKSTATUS(rcv, (snd->tid << 16) | cop->scoid);
-    msg_request_received(rcv, snd, cop);
     thread_set_pend_loan(rcv, channel_pending_loan_locked(chp));
     rcv->restart = NULL;
     snd->restart = NULL;
@@ -1144,18 +1172,6 @@ void msg_claim_abandon(channel_t *chp, thread_t *peer)
     ITF_CLR(peer, RTMUX_ITF_MSG_DELIVERY);
     kspinlock_unlock(&chp->lock);
 }
-#else
-/* One hart claims nothing: a send or a receive finds its partner itself. */
-void msg_channel_match(channel_t *chp)
-{
-    (void) chp;
-}
-
-void msg_claim_abandon(channel_t *chp, thread_t *peer)
-{
-    msg_claim_release(chp, peer);
-}
-#endif
 
 /* A stepped copy of a send or a receive used its step up and arranged for the
  * call to run again (xfer_yield did the KCALL_RESTART): give up our own side of

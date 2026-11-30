@@ -1472,9 +1472,10 @@ int rdecl force_ready_claimed(thread_t *thp, unsigned err)
     return force_ready_body(thp, err, NULL, true);
 }
 
-#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
 /* Called under the channel lock by force_ready_claimed() once thp is known to
  * be still queued: take the claim back, with the deferred wake if there is one.
+ * A one-hart kernel sets the claim too (the matcher), though nothing defers to
+ * it there, and it must not outlive the wait.
  */
 static unsigned force_ready_take_claim(thread_t *thp, unsigned err)
 {
@@ -1485,7 +1486,6 @@ static unsigned force_ready_take_claim(thread_t *thp, unsigned err)
     ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY);
     return err;
 }
-#endif
 
 static int force_ready_body(thread_t *thp,
                             unsigned err,
@@ -1748,10 +1748,13 @@ reread_state:
              * since the lock-free reads above, and the client may be blocked in
              * its next request on the same connection by now (req_gen); then
              * thp is no longer ours to unlink, nor its claimer ours to hand the
-             * wake to.
+             * wake to. A remote send does not start a new request generation,
+             * so a wake naming its wait (force_ready_wait) checks its count
+             * too.
              */
             if ((thp->state != STATE_REPLY && thp->state != STATE_NET_REPLY) ||
-                thp->blocked_on != cop || thp->req_gen != gen) {
+                thp->blocked_on != cop || thp->req_gen != gen ||
+                (seq && thread_wake_seq(thp) != *seq)) {
                 kspinlock_unlock(&fr_chp->lock);
                 return 1;
             }
@@ -1916,7 +1919,7 @@ reread_state:
                 kspinlock_unlock(&fr_chp->lock);
                 return 1;
             }
-#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
+
             /* A sender claims this receiver (MSG_DELIVERY) under fr_chp->lock;
              * the lock-free test above can lose that race, and unlinking a
              * claimed thread here would be repeated by the claimer. The claimer
@@ -1925,6 +1928,7 @@ reread_state:
              */
             if (owned && !from_reply)
                 err = force_ready_take_claim(thp, err);
+#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
             else if (thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) {
                 force_ready_msgxfer(thp, err);
                 kspinlock_unlock(&fr_chp->lock);
@@ -2082,13 +2086,14 @@ reread_state:
             }
             return 1;
         }
-#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
+
         /* A receiver claims this sender (MSG_DELIVERY) under the same lock,
          * while it is queued: the wake is handed to the claimer. The claimer
          * giving it up takes the claim back here instead.
          */
         if (owned)
             err = force_ready_take_claim(thp, err);
+#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
         else if (thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) {
             force_ready_msgxfer(thp, err);
             kspinlock_unlock(&schp->lock);
