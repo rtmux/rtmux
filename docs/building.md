@@ -134,6 +134,17 @@ suites. Narrower entry points: `make check-rt`, `make check-formal`,
 points are `tests/userland/syscall_testing` (boot and exec it) and
 `scripts/qemu-regress.sh --mode <mode>`.
 
+QEMU gates take their per-boot limit from `QEMU_BOOT_TIMEOUT`,
+`QEMU_SMP_TIMEOUT`, `QEMU_SYSCALL_TIMEOUT` and the other `*_TIMEOUT` make
+variables, or from fixed `mode:timeout` pairs. On a loaded host, set
+`RTMUX_TIMEOUT_SCALE` (an integer or decimal >= 1, default 1) in the
+environment rather than raising each one: `scripts/qemu-regress.sh` multiplies
+whatever `--timeout` it resolves, rounding up, along with its grace after the
+pass marker and its gdb dump bound, and logs the effective timeout when the
+scale is not 1. `scripts/vi-test.py` scales its waits for output the same way.
+Measured latencies, such as the 100 ms Ctrl-C bound in
+`make check-serial-priority`, are not scaled. A malformed value fails the run.
+
 ## Continuous integration
 
 GitHub Actions workflows in `.github/workflows/`. Independent jobs run in

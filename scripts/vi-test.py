@@ -27,8 +27,11 @@ vi editing + failure handling:
 Build first (kernel + initramfs), then run:
     make -j && python3 scripts/vi-test.py     # or: make tty-smoke
 
-Exit status is nonzero if any check fails.
+Exit status is nonzero if any check fails. RTMUX_TIMEOUT_SCALE (an integer or
+decimal >= 1, default 1) stretches every wait for output on a loaded host; the
+latency it measures keeps its bound.
 """
+import math
 import os
 import re
 import subprocess
@@ -50,6 +53,24 @@ ESC_SPINNER = b"\x1b[1;76H"   # kernel heartbeat corner
 ESC_DECSC = b"\x1b7"          # DECSC (save cursor) — used to leak '7'
 ESC_HIDE = b"\x1b[?25l"       # per-refresh cursor hide — removed
 STATUS_MSG = b"toolbox vi"    # vi's startup status line — marks the first frame
+
+# Multiplies every expect() timeout; read from RTMUX_TIMEOUT_SCALE on first use,
+# so a script that imports this module (tty-jobctl-test.py) gets it too.
+TIMEOUT_SCALE = None
+
+
+def timeout_scale():
+    """RTMUX_TIMEOUT_SCALE as a float >= 1, or exit 2 on a malformed value."""
+    raw = os.environ.get("RTMUX_TIMEOUT_SCALE") or "1"
+    if (not re.fullmatch(r"[0-9]+(\.[0-9]+)?", raw) or float(raw) < 1
+            or not math.isfinite(float(raw))):
+        print(f"vi-test: RTMUX_TIMEOUT_SCALE='{raw}' is not an integer or "
+              "decimal >= 1", file=sys.stderr)
+        sys.exit(2)
+    scale = float(raw)
+    if scale != 1:
+        print(f"vi-test: RTMUX_TIMEOUT_SCALE={raw}: waits for output x{raw}")
+    return scale
 
 
 class Qemu:
@@ -74,10 +95,14 @@ class Qemu:
                 self.buf += b
 
     def expect(self, needle, timeout=30):
-        """Wait until `needle` appears after the current cursor; advance past it."""
+        """Wait until `needle` appears after the current cursor; advance past it.
+        The wait is for progress, so RTMUX_TIMEOUT_SCALE stretches it."""
         if isinstance(needle, str):
             needle = needle.encode()
-        end = time.time() + timeout
+        global TIMEOUT_SCALE
+        if TIMEOUT_SCALE is None:
+            TIMEOUT_SCALE = timeout_scale()
+        end = time.time() + timeout * TIMEOUT_SCALE
         while time.time() < end:
             with self.lock:
                 idx = self.buf.find(needle, self.pos)
@@ -496,6 +521,8 @@ def serial_priority():
 
 
 def main():
+    global TIMEOUT_SCALE
+    TIMEOUT_SCALE = timeout_scale()
     if sys.argv[1:] == ["--serial-priority"]:
         return serial_priority()
     if not os.path.exists(os.path.join(TOP, "build", "initramfs.cpio")):
