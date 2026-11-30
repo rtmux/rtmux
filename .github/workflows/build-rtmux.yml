@@ -74,7 +74,9 @@ jobs:
                check-evidence-claims check-memory-safety-inventory \
                check-map-phys-inventory check-rcu-sched check-cap-v1 \
                check-trace-export check-event-contract check-soak-checker \
-               check-fu740-smoke-scripts check-mkusr driver-gate
+               check-fu740-smoke-scripts check-mkusr driver-gate \
+               check-kcall-layouts check-config-rebuild check-crash-signatures \
+               check-driver-priorities check-prio-writes check-proc-flags
 
       # Alone, not in the parallel list above: it touches shared headers, and a
       # target compiling at the same moment would see them rebuild.
@@ -152,9 +154,10 @@ jobs:
           - name: realtime
             run: make check-rt
           # Non-blocking: the 8-hart guest starves on a 4 vCPU runner and has
-          # stalled in ipc-contention; it passes on larger hosts.
+          # stalled in ipc-contention; it passes on larger hosts. lock-debug
+          # boots the same 8 harts with both debug configurations.
           - name: smp-invariants
-            run: make check-smp-invariants QEMU_SMP_TIMEOUT=400
+            run: make -k check-smp-invariants check-lock-debug QEMU_SMP_TIMEOUT=400
             experimental: true
           - name: fault-recovery
             run: make check-fault-recovery
@@ -178,14 +181,17 @@ jobs:
               ./scripts/qemu-regress.sh --mode pci-nvme-smoke --timeout 300
           - name: qemu-regress
             run: make qemu-regress
+          # The serial-priority case also bounds Ctrl-C to 100 ms of wall clock.
           - name: tty-smoke
-            run: make tty-smoke
+            run: make -k tty-smoke check-serial-priority
             experimental: true
           # Non-blocking until each has passed on shared runners: these modes are
           # timing-sensitive or slow (the realtime and IRQ modes use sub-second
           # windows, the watchdog modes stall harts on purpose, trace-modes
           # rebuilds an instrumented kernel, leak-gate runs the suite three times,
-          # version-skew builds two trees). Promote each once it has been green.
+          # version-skew builds two trees). Promote each once it has been green;
+          # EXPERIMENTAL in scripts/check-ci-coverage.py names every target only
+          # these legs run.
           - name: rt-extra
             run: make check-rt-extra
             experimental: true

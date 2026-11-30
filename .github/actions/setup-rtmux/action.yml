@@ -43,7 +43,7 @@ runs:
         EXTRA_PACKAGES: ${{ inputs.packages }}
       run: |
         mkdir -p ~/apt-cache
-        pkgs="build-essential lld python3 git e2fsprogs clang-format-20"
+        pkgs="build-essential lld python3 python3-yaml git e2fsprogs clang-format-20"
         if [ "$QEMU" = "true" ]; then
           pkgs="$pkgs qemu-system-misc opensbi ipxe-qemu"
         fi

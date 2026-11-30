@@ -148,4 +148,10 @@ built LKL archives are cached.
 | `lkl-qemu.yml` | RTMux+LKL on QEMU, one leg per gate: containment and libc floor, smoke modes, differential oracles, traced latency windows, LKL profile boot |
 
 `make check-ci-coverage` fails when a test target in the Makefile is run by no
-workflow and has no reasoned waiver in `scripts/check-ci-coverage.py`.
+push or pull-request workflow and has no reasoned waiver in `scripts/check-ci-coverage.py`.
+Only `make` commands in `run:` steps count, with matrix values and local actions
+expanded; job ids and other workflow text do not. A target that only
+non-blocking legs run (`continue-on-error`, or an `if:` condition) must be listed
+in the script's `EXPERIMENTAL` table with the reason, and the entry must go once
+a blocking leg runs it. The check reads the workflows with PyYAML
+(`python3-yaml`).
