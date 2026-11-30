@@ -109,6 +109,10 @@ static void ksys_start_roottask_umode(void)
      * kext_process_create / kernel/init/objects.c.
      */
     kspinlock_init(&prp->vec_slock, LOCK_CLASS_PROCVEC, "process_t.vec_slock");
+    vector_set_lock(&prp->threads, &prp->vec_slock);
+    vector_set_lock(&prp->chancons, &prp->vec_slock);
+    vector_set_lock(&prp->fdcons, &prp->vec_slock);
+    vector_set_lock(&prp->timers, &prp->vec_slock);
     prp->pin_count = 0;
     if (rtmux_cap_table_init(&prp->endpoint_caps, prp->endpoint_cap_slots,
                              RTMUX_PROCESS_ENDPOINT_CAP_SLOTS) != EOK)
@@ -208,7 +212,10 @@ static void ksys_start_roottask_umode(void)
         crash_halt("roottask launch: thread_souls alloc failed\n");
     memset(thp, 0, sizeof(*thp));
 
-    if (vector_add(&prp->threads, thp, 0) != 0)
+    kspinlock_lock(&prp->vec_slock);
+    int tid = vector_add(&prp->threads, thp, 0);
+    kspinlock_unlock(&prp->vec_slock);
+    if (tid != 0)
         crash_halt("roottask launch: cannot install thread at tid 0\n");
 
     thp->process = prp;

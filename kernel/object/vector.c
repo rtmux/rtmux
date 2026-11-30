@@ -9,6 +9,23 @@
 #include <core/globals.h>
 #endif
 
+/* A vector whose mutators share a lock (vector_set_lock) is checked to be
+ * mutated only by the hart that holds it.
+ */
+#if defined(CONFIG_LOCK_DEBUG) && !defined(KERNEL_VECTOR_HOST_TEST)
+static void vector_check_locked(const vector_t *vec, const char *op)
+{
+    if (vec->lock && vec->lock->owner_hart != get_cpunum()) {
+        kprintf("%s: vector %p mutated without its lock %s\n", op,
+                (const void *) vec, vec->lock->spin.name);
+        crash();
+    }
+}
+#define CHECK_VEC_LOCKED(v) vector_check_locked((v), __func__)
+#else
+#define CHECK_VEC_LOCKED(v) ((void) 0)
+#endif
+
 #if defined(CONFIG_DEBUG_VECTOR) && !defined(NDEBUG)
 static void check_vec(vector_t *vec)
 {
@@ -174,6 +191,12 @@ static void vector_retire(void **slots, unsigned nentries)
  * The next bit may be used as a flag for various purposes. Thread vectors use
  * it to indicate a destroyed thread which has not been joined while connections
  * use it to indicate close on exec.
+ *
+ * vector_add, vector_rem and vector_flag of one vector must be serialized by
+ * one lock (the vector's, see vector_set_lock); lookups need not take it. A
+ * grow copies the slot array and then publishes the copy, so a slot or flag a
+ * mutator without that lock stores into the old array between the two is lost:
+ * the copy, which every later lookup reads, never has it.
  */
 int rdecl vector_add(vector_t *vec, void *object, unsigned index)
 {
@@ -181,6 +204,7 @@ int rdecl vector_add(vector_t *vec, void *object, unsigned index)
     void *ptr, *optr, **prev, **cur;
     ptrdiff_t adjust;
 
+    CHECK_VEC_LOCKED(vec);
     /* all objects must be 32-bit aligned */
     if (VECAND(object, 3)) {
         crash();
@@ -278,6 +302,7 @@ void *rdecl vector_rem(vector_t *vec, unsigned index)
 {
     void *ptr, **vecp;
 
+    CHECK_VEC_LOCKED(vec);
     /* Verify index is range and that the entry is not already free. */
     if (index >= vec->nentries || VECAND(ptr = VEC(vec, index), 1)) {
         return NULL;
@@ -305,10 +330,16 @@ void *rdecl vector_rem(vector_t *vec, unsigned index)
 }
 
 
+/* Set (flag 1) or clear (0) the flag bit of a used slot. It is a store into the
+ * array like those of vector_add and vector_rem, so it is made under the
+ * vector's lock too: a grow that copied the array before it would lose it (see
+ * vector_add).
+ */
 int rdecl vector_flag(vector_t *vec, unsigned index, int flag)
 {
     void *ptr;
 
+    CHECK_VEC_LOCKED(vec);
     if (index >= vec->nentries || VECAND(ptr = VEC(vec, index), 1)) {
         return -1;
     }

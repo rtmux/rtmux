@@ -101,6 +101,7 @@ void init_objects()
      */
     kspinlock_init(&global_channel_slock, LOCK_CLASS_PROCVEC,
                    "global_channel_slock");
+    vector_set_lock(&global_channel_vector, &global_channel_slock);
     kspinlock_init(&channel_gate_slock, LOCK_CLASS_CHAN_GATE,
                    "channel_gate_slock");
 
@@ -141,6 +142,10 @@ void init_objects()
      * runtime case.
      */
     kspinlock_init(&prp->vec_slock, LOCK_CLASS_PROCVEC, "process_t.vec_slock");
+    vector_set_lock(&prp->threads, &prp->vec_slock);
+    vector_set_lock(&prp->chancons, &prp->vec_slock);
+    vector_set_lock(&prp->fdcons, &prp->vec_slock);
+    vector_set_lock(&prp->timers, &prp->vec_slock);
     prp->pin_count = 0;
     if (rtmux_cap_table_init(&prp->endpoint_caps, prp->endpoint_cap_slots,
                              RTMUX_PROCESS_ENDPOINT_CAP_SLOTS) != EOK)
@@ -220,8 +225,10 @@ void init_objects()
 
             thp = object_alloc(NULL, &thread_souls);
             memset(thp, 0, sizeof(*thp));
+            kspinlock_lock(&prp->vec_slock);
             thp->tid = (uint32_t) vector_add(&prp->threads, thp,
                                              0); /* always succeeds at init */
+            kspinlock_unlock(&prp->vec_slock);
             thp->state = STATE_RUNNING;
             thp->process = prp;
             thp->runcpu = cpu;

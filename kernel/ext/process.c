@@ -204,6 +204,10 @@ void kext_process_create(void *data)
      * lock. See struct comment in objects.h.
      */
     kspinlock_init(&prp->vec_slock, LOCK_CLASS_PROCVEC, "process_t.vec_slock");
+    vector_set_lock(&prp->threads, &prp->vec_slock);
+    vector_set_lock(&prp->chancons, &prp->vec_slock);
+    vector_set_lock(&prp->fdcons, &prp->vec_slock);
+    vector_set_lock(&prp->timers, &prp->vec_slock);
     prp->pin_count = 0;
     prp->exec_thp = NULL;
     prp->exec_shell = -1;
@@ -224,8 +228,14 @@ void kext_process_create(void *data)
     }
     snap_time(&prp->start_time, 1);
 
-    /* Allocate a vector for 1 thread but don't get a thread entry. */
-    if (vector_add(&prp->threads, NULL, 1) == -1) {
+    /* Allocate a vector for 1 thread but don't get a thread entry. Under
+     * vec_slock like every mutation of the vector, though no other hart can
+     * reach prp yet.
+     */
+    kspinlock_lock(&prp->vec_slock);
+    int grown = vector_add(&prp->threads, NULL, 1);
+    kspinlock_unlock(&prp->vec_slock);
+    if (grown == -1) {
         process_soul_free(prp);
         process_unpin(parent);
         kcall_err(act, ENOMEM);

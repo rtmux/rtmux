@@ -1174,11 +1174,10 @@ int rdecl kernel_thread_create(void (*entry)(void *),
 }
 
 /* Mark thp's slot in its process's thread vector invalid (flag 1) or valid (0)
- * for lookups. Under vec_slock, the lock of vector_add: a grow copies the slot
- * array and then publishes the copy, so a flag stored into the old array
- * between the two was lost. A thread whose birth lost the clear stayed invalid
- * for good, and every reply to it failed (lookup_rcvid found no thread), so its
- * first blocking send never returned.
+ * for lookups, under vec_slock, the lock of the vector's mutators. A flag that
+ * a concurrent grow lost (see vector_add) left a thread whose birth lost the
+ * clear invalid for good: every reply to it failed (lookup_rcvid found no
+ * thread), so its first blocking send never returned.
  */
 static void thread_slot_flag(process_t *prp, thread_t *thp, int flag)
 {

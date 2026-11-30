@@ -21,17 +21,15 @@
 /* Timer territory. Live kcalls: 70-75 (alarm = ENOSYS).
  *
  * Shared state:
- *   - prp->timers (per-process vector_t) — protected by prp->vec_slock
- *     for create/destroy; settime/info read under preempt fence.
+ *   - prp->timers (per-process vector_t) — create and destroy mutate it
+ *     under prp->vec_slock; settime/info look a timer up without it.
  *   - tip->{flags, itime, thread, event} — per-ktimer_t; tip->lock
  *     (LOCK_CLASS_TIMER) initialized in timer_alloc.
  *   - Active-timer wheel — managed by timer_activate/deactivate
  *     internals; self-locking via the timer subsystem.
  *
- * Cross-CPU residual: vector_add/vector_rem on prp->timers without vec_slock,
- * so concurrent __timer_create / timer_destroy on the same process from
- * different threads/CPUs is a race surface. Practical risk is low (timers per
- * process are few; create/destroy is infrequent).
+ * Residual: settime and info hold no reference on the timer they look up, so a
+ * concurrent timer_destroy on another hart can free it under them.
  */
 
 /* #70 __timer_create. */
@@ -122,7 +120,10 @@ int kdecl ksys_timer_create(thread_t *act, struct kcall_args_timer_create *kap)
     tip->flags &= (uint8_t) ~RTMUX_TI_ACTIVE;
     tip->flags |= RTMUX_TI_TARGET_PROCESS;
     /* Add the channel to the process's timers vector. */
-    if ((id = vector_add(&prp->timers, tip, 0)) == -1) {
+    kspinlock_lock(&prp->vec_slock);
+    id = vector_add(&prp->timers, tip, 0);
+    kspinlock_unlock(&prp->vec_slock);
+    if (id == -1) {
         timer_free(prp, tip);
         return EAGAIN;
     }
@@ -145,14 +146,25 @@ int kdecl ksys_timer_create(thread_t *act, struct kcall_args_timer_create *kap)
 }
 
 
-/* _timer_destroy — internal variant with explicit process pointer. Called under
- * the kernel lock (via syscall_priv).
+/* Remove timer id from prp's timer vector under the vector's lock. */
+static ktimer_t *timer_vector_rem(process_t *prp, int id)
+{
+    ktimer_t *tip;
+
+    kspinlock_lock(&prp->vec_slock);
+    tip = vector_rem(&prp->timers, (unsigned) id);
+    kspinlock_unlock(&prp->vec_slock);
+    return tip;
+}
+
+/* _timer_destroy — internal variant with explicit process pointer, for
+ * kext_timer_destroy.
  */
 int _timer_destroy(process_t *prp, int id)
 {
     ktimer_t *tip;
 
-    if (!(tip = vector_rem(&prp->timers, (unsigned) id)))
+    if (!(tip = timer_vector_rem(prp, id)))
         return EINVAL;
     timer_deactivate(tip);
     timer_free(prp, tip);
@@ -170,7 +182,7 @@ int kdecl ksys_timer_destroy(thread_t *act,
     prp = act->process;
 
     /* Remove the timer from the process's timer vector. */
-    if (!(tip = vector_rem(&prp->timers, (unsigned) id))) {
+    if (!(tip = timer_vector_rem(prp, id))) {
         return EINVAL;
     }
     /* If timer active we must unlink it from the list of active timers. */
@@ -183,9 +195,9 @@ int kdecl ksys_timer_destroy(thread_t *act,
 }
 
 
-/* #72 __timer_settime. tip lookup via prp->timers (residual: vec_slock not held
- * — see the territory banner). tip->lock would protect the field mutations on
- * tip; not yet wired through the timer subsystem helpers.
+/* #72 __timer_settime. tip lookup via prp->timers without a reference (see the
+ * territory banner). tip->lock would protect the field mutations on tip; not
+ * yet wired through the timer subsystem helpers.
  */
 int kdecl ksys_timer_settime(thread_t *act,
                              struct kcall_args_timer_settime *kap)
