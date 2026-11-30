@@ -61,6 +61,17 @@ struct rcu_sched_busy {
 
 #define RCU_INITIALIZER(nm) {.name = (nm)}
 
+/* A record of memory to reclaim once an RCU-sched grace period has passed,
+ * embedded in (or next to) that memory: rcu_sched_defer queues it, and the next
+ * rcu_sched_synchronize to start calls its free after the wait, with no
+ * kspinlock held.
+ */
+struct rcu_head {
+    struct rcu_head *next;
+    void (*free)(struct rcu_head *head);
+};
+
+void rcu_sched_defer(struct rcu_head *head, void (*fn)(struct rcu_head *));
 void rcu_sched_quiescent(void);
 rcu_epoch_t rcu_sched_advance(void);
 void rcu_sched_wait(rcu_epoch_t goal);
@@ -75,6 +86,34 @@ static inline void rcu_sched_read_lock(void)
 static inline void rcu_sched_read_unlock(void)
 {
     __asm__ volatile("" ::: "memory");
+}
+
+/* Open an RCU-sched read section on a path that runs outside a kernel call,
+ * with in_kcall possibly 0 (the interrupt dispatch, the idle orphan scan),
+ * which rcu_sched_synchronize would otherwise take for a quiescent hart. The
+ * count is raised before the full fence, so a synchronize that has not seen it
+ * cannot have freed anything the section is about to read. Owner hart only; an
+ * interrupt nested between the load and the store restores what it found. Needs
+ * struct pcpu (core/globals.h includes this header after it).
+ */
+static inline void rcu_sched_reader_enter(void)
+{
+    unsigned *cnt = &pcpu_array[get_cpunum()].pc_rcu_reader;
+
+    __atomic_store_n(cnt, __atomic_load_n(cnt, __ATOMIC_RELAXED) + 1,
+                     __ATOMIC_RELAXED);
+    cpu_smp_mb();
+}
+
+/* Close a section rcu_sched_reader_enter opened: the release orders every read
+ * in it before a synchronize can see the count drop.
+ */
+static inline void rcu_sched_reader_exit(void)
+{
+    unsigned *cnt = &pcpu_array[get_cpunum()].pc_rcu_reader;
+
+    __atomic_store_n(cnt, __atomic_load_n(cnt, __ATOMIC_RELAXED) - 1,
+                     __ATOMIC_RELEASE);
 }
 
 static inline void rcu_read_lock(rcu_t *rcu)

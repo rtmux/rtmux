@@ -120,6 +120,12 @@ struct pcpu {
     /* second cache line */
     uint32_t pc_rcu_qs;                  /* RCU-sched QS epoch */
     unsigned pc_rcu_waiting;             /* RCU-sched waiter state */
+    /* RCU-sched read sections this hart has open outside a kernel call (the
+     * interrupt dispatch, the idle orphan scan): rcu_sched_synchronize waits
+     * for a hart with this or in_kcall nonzero. Owner hart writes
+     * (rcu_sched_reader_enter/exit), any hart reads.
+     */
+    unsigned pc_rcu_reader;
     int pc_syscall;                      /* current syscall, or -1 */
     atomic_uint pc_ipicmds;             /* was ipicmds[] (cross-hart) */
     atomic_uint pc_tlb_flush_req;       /* requested remote sfence.vma ticket */
@@ -197,14 +203,7 @@ struct pcpu {
      * Owner hart only; unused without CONFIG_RT_HEAP_PROFILE.
      */
     uint8_t pc_heap_ctx;
-
-    /* Nonzero while this hart dispatches an interrupt (strap_handler_c). The
-     * handlers read RCU-sched data (the process and thread vectors, threads)
-     * with in_kcall possibly 0, so rcu_sched_synchronize waits for this too.
-     * Owner hart writes, any hart reads.
-     */
-    uint8_t pc_rcu_irq;
-    uint8_t pc_pad[21]; /* keep sizeof(struct pcpu) power-of-two */
+    uint8_t pc_pad[22]; /* keep sizeof(struct pcpu) power-of-two */
 };
 
 #ifndef __cplusplus
@@ -214,7 +213,7 @@ _Static_assert(offsetof(struct pcpu, pc_cpu) == PC_CPU,
                "pc_cpu offset mismatch — update PC_CPU macro");
 _Static_assert(offsetof(struct pcpu, pc_rcu_qs) >= 64,
                "RCU-sched fields must not share the first pcpu cache line");
-_Static_assert(offsetof(struct pcpu, pc_rcu_waiting) < 128,
+_Static_assert(offsetof(struct pcpu, pc_rcu_reader) < 128,
                "RCU-sched fields must stay in the second pcpu cache line");
 /* Power-of-2 sizing lets _smpstart (arch/riscv/cpu-misc.c) index pcpu_array
  * with a single "slli + add" using __builtin_ctz(sizeof). If the struct grows

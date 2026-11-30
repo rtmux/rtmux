@@ -111,6 +111,13 @@ typedef struct vector_entry {
     uint16_t nfree;
     void *free;
     void **vector;
+#if defined(CONFIG_LOCK_DEBUG) && defined(KERNEL_INTERNAL)
+    /* The lock every vector_add, vector_rem and vector_flag of this vector
+     * holds, checked by them; NULL for a vector with another scheme
+     * (interrupt_vector, process_vector, ...). Set with vector_set_lock.
+     */
+    const kspinlock_t *lock;
+#endif
 } vector_t;
 
 /* A list node and list header for use with the LINK3_* macros. */

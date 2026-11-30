@@ -62,8 +62,8 @@ int kdecl ksys_clock_time(thread_t *act, struct kcall_args_clock_time *kap)
          * unwind one.
          */
         rcu_read_lock(&process_rcu);
-        if ((pidx == 0) || (pidx >= process_vector.nentries) ||
-            !VECP(prp, &process_vector, pidx)) {
+        if ((pidx == 0) ||
+            !(prp = vector_lookup(&process_vector, (unsigned) pidx))) {
             rcu_read_unlock(&process_rcu);
             return ESRCH;
         }

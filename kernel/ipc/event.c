@@ -255,7 +255,7 @@ int rdecl sigevent_exe(const struct sigevent *evp,
 
     switch (SIGEV_GET_TYPE(evp)) {
     case SIGEV_NONE:
-        if (thp == kernel_threads_prp->threads.vector[0]) {
+        if (thp == vector_lookup(&kernel_threads_prp->threads, 0)) {
             if (!(get_inkernel() & INKERNEL_NOW)) {
                 /* If we're being invoked by an interrupt handler, we must queue
                  * the event - timer_pending() needs to be able to free memory.
@@ -307,12 +307,11 @@ int rdecl sigevent_exe(const struct sigevent *evp,
             vec = &prp->chancons;
         }
 
-        if (vec && (coid < vec->nentries) &&
-            (VECAND(cop = VEC(vec, coid), 1) == 0)) {
-            cop = VECAND(cop, ~3);
-        } else {
-            cop = NULL;
-        }
+        /* No vec_slock here (an interrupt handler may deliver), so the slot is
+         * read as a lock-free lookup must; a flagged (close-on-exec) connection
+         * still counts.
+         */
+        cop = vector_lookup2(vec, coid);
 
         if (!cop || cop->type != TYPE_CONNECTION) {
             return ESRCH;
@@ -383,7 +382,8 @@ int rdecl sigevent_proc(const struct sigevent *evp)
     if (evp) {
         CRASHCHECK(SIGEV_GET_TYPE(evp) == SIGEV_NOTIFICATION &&
                    evp->sigev_priority == -1);
-        return sigevent_exe(evp, kernel_threads_prp->threads.vector[0], 1, 0);
+        return sigevent_exe(evp, vector_lookup(&kernel_threads_prp->threads, 0),
+                            1, 0);
     }
 
     return -1;

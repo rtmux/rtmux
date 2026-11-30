@@ -1729,11 +1729,9 @@ fi
 if ! awk '
     /static unsigned rcu_sched_busy_peers\(struct rcu_sched_busy \*detail\)/ { in_fast = 1 }
     in_fast && /if \(cpu == self\)/ { saw_self = NR }
-    in_fast && /depth = __atomic_load_n\(&in_kcall\[cpu\], __ATOMIC_ACQUIRE\);/ {
+    in_fast && /in_kcall\[cpu\]/ { depth_loads++ }
+    in_fast && /if \(!rcu_sched_hart_reading\(cpu\)\)/ {
         saw_depth_acquire = NR
-        depth_loads++
-    }
-    in_fast && saw_depth_acquire && /if \(depth == 0\)/ {
         saw_depth_zero = NR
     }
     in_fast && saw_depth_zero && /continue;/ && !saw_depth_continue {
@@ -1759,8 +1757,7 @@ if ! awk '
         exit !(saw_self && saw_waiter_acquire && saw_waiter_continue &&
                saw_depth_acquire && saw_depth_zero && saw_depth_continue &&
                saw_busy && saw_busy_detail && saw_done &&
-               waiting_loads == 1 && depth_loads == 1 &&
-               saw_depth_acquire < saw_depth_zero &&
+               waiting_loads == 1 && depth_loads == 0 &&
                saw_depth_zero < saw_depth_continue &&
                saw_depth_continue < saw_waiter_acquire &&
                saw_waiter_acquire < saw_waiter_continue &&
@@ -2430,20 +2427,29 @@ if ! awk '
     /void rcu_sched_wait/ { in_wait = 1 }
     in_wait && /unsigned self = get_cpunum\(\);/ { saw_self = 1 }
     in_wait && /if \(cpu == self \|\| !cpu_in_mask\(online, cpu\)\)/ { saw_skip = 1 }
-    in_wait && /__atomic_load_n\(&in_kcall\[cpu\], __ATOMIC_RELAXED\)/ {
-        saw_relaxed_counter = 1
-    }
-    in_wait && /__atomic_load_n\(&in_kcall\[cpu\], __ATOMIC_ACQUIRE\)/ {
-        saw_acquire_counter = 1
-    }
-    in_wait && /pc_in_kcall/ { saw_stale_counter = 1 }
+    in_wait && /!rcu_sched_hart_reading\(cpu\)/ { saw_reading = 1 }
+    in_wait && /in_kcall/ { saw_stale_counter = 1 }
     in_wait && /^}/ { in_wait = 0 }
+    /static bool rcu_sched_hart_reading\(unsigned cpu\)/ { in_pred = 1 }
+    in_pred && /__atomic_load_n\(&in_kcall\[cpu\], __ATOMIC_RELAXED\)/ {
+        saw_relaxed_counter = NR
+    }
+    in_pred && /__atomic_load_n\(&in_kcall\[cpu\], __ATOMIC_ACQUIRE\) == 0/ {
+        saw_acquire_counter = NR
+    }
+    in_pred && /__atomic_load_n\(&pcpu_array\[cpu\]\.pc_rcu_reader, __ATOMIC_ACQUIRE\) == 0/ {
+        saw_reader_counter = NR
+    }
+    in_pred && /pc_in_kcall/ { saw_stale_counter = 1 }
+    in_pred && /^}/ { in_pred = 0 }
     END {
-        exit !(saw_self && saw_skip && saw_relaxed_counter &&
-               saw_acquire_counter && !saw_stale_counter)
+        exit !(saw_self && saw_skip && saw_reading && saw_relaxed_counter &&
+               saw_acquire_counter && saw_reader_counter &&
+               saw_relaxed_counter < saw_acquire_counter &&
+               saw_acquire_counter <= saw_reader_counter && !saw_stale_counter)
     }
 ' kernel/sync/rcu.c; then
-    echo "RCU-sched: rcu_sched_synchronize must skip self and use live in_kcall[]" >&2
+    echo "RCU-sched: rcu_sched_synchronize must skip self and test live in_kcall[] and pc_rcu_reader through rcu_sched_hart_reading" >&2
     exit 1
 fi
 

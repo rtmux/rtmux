@@ -68,15 +68,17 @@ unsigned rdecl object_register_data(soul_t *soulp, size_t size);
 #define object_to_data(o, c) ((void *) ((char *) (o) + (c)))
 #define object_from_data(o, c) ((void *) ((char *) (o) - (c)))
 void *rdecl vector_lookup(vector_t *vec, unsigned id);
-struct vector_retired;
-struct vector_retired *rdecl vector_retired_take(void);
-void rdecl vector_retired_free(struct vector_retired *rec);
 void *rdecl vector_lookup2(vector_t *vec, unsigned id);
 void *rdecl vector_search(vector_t *vec, unsigned id, unsigned *found);
 int rdecl vector_add(vector_t *vec, void *object, unsigned index);
 void *rdecl vector_rem(vector_t *vec, unsigned index);
 int rdecl vector_flag(vector_t *vec, unsigned index, int flag);
 void rdecl vector_free(vector_t *vec);
+#ifdef CONFIG_LOCK_DEBUG
+#define vector_set_lock(vec, lk) ((vec)->lock = (lk))
+#else
+#define vector_set_lock(vec, lk) ((void) (vec), (void) (lk))
+#endif
 void *nano_query(unsigned type,
                  unsigned index1,
                  int subtype,
