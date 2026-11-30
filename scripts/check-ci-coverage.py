@@ -63,7 +63,7 @@ WAIVERS = {
 EXPERIMENTAL = {
     "check-smp-invariants": "the 8-hart guest starves on a 4 vCPU runner and has stalled in ipc-contention",
     "check-lock-debug": "boots 8 harts with both debug configurations, as smp-invariants does",
-    "check-guest-misc": "the serial-unblock cat case has failed on a runner",
+    "check-guest-misc": "promote once the serial-unblock handshake has held on runners",
     "check-hart-watchdog": "stalls harts on purpose; debug-inject's wait_rewait case still fails at times",
     "check-leak-gate": "runs the suite three times; the timer storm has a wall-clock deadline",
     "check-lkl-trace": "the traced LKL guests hit their timeout on a 4 vCPU runner while still progressing",

@@ -9,6 +9,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <devctl.h>
+#include <devctl/proc.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -21,6 +23,8 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/procfs.h>
+#include <sys/rtmux-core.h>
 #include <sys/wait.h>
 
 #include "test.h"
@@ -330,6 +334,119 @@ static pid_t tty_program(const char *name, int tty, int *output)
     return pid;
 }
 
+/* Wait, for ms at most, until the first thread of pid is reply blocked on the
+ * server behind tty through its standard input: parked in a read of the line,
+ * so bytes injected from now on reach a reader that already waits for them.
+ */
+static int tty_reader_parked(pid_t pid, int tty, long ms)
+{
+    struct _server_info si;
+    char path[32];
+    int found = 0, fd;
+
+    if (connect_server_info(0, (uint64_t) tty, &si) != tty)
+        return 0;
+    snprintf(path, sizeof path, "/proc/%d", (int) pid);
+    if ((fd = open(path, O_RDONLY)) < 0)
+        return 0;
+    for (; ms > 0 && !found; ms -= 10) {
+        procfs_status st = {.tid = 1};
+
+        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK || st.tid != 1)
+            break;
+        found = st.state == STATE_REPLY && st.blocked.connect.coid == STDIN_FILENO &&
+                st.blocked.connect.pid == si.pid && st.blocked.connect.chid == si.chid;
+        if (!found)
+            sleep_ms(10);
+    }
+    close(fd);
+    return found;
+}
+
+/* Read from out into data until it holds want bytes, end of file, or ms pass.
+ * Returns the bytes held; *eof is set once read returns 0.
+ */
+static size_t tty_collect(int out, char *data, size_t used, size_t cap, size_t want,
+                          int *eof, long ms)
+{
+    struct pollfd pfd = {.fd = out, .events = POLLIN};
+
+    while (used < want && !*eof && ms > 0) {
+        int r = poll(&pfd, 1, 100);
+
+        ms -= 100;
+        if (r <= 0)
+            continue;
+        ssize_t n = read(out, data + used, cap - used);
+        if (n == 0)
+            *eof = 1;
+        else if (n > 0)
+            used += (size_t) n;
+    }
+    return used;
+}
+
+/* Describe a cat run that went wrong: the phase, and every byte it wrote. */
+static void tty_cat_why(char *why, size_t size, const char *phase, const char *data,
+                        size_t used, int eof)
+{
+    int len = snprintf(why, size, "%s; %zu byte(s)%s:", phase, used, eof ? " then EOF" : "");
+
+    for (size_t i = 0; i < used && len > 0 && (size_t) len + 4 < size; i++)
+        len += snprintf(why + len, size - (size_t) len, " %02x",
+                        (unsigned) (unsigned char) data[i]);
+}
+
+/* cat on the line: "abc" and ^D end its first read with the partial line, and a
+ * second ^D on the empty line gives it end of file. Each half is injected only
+ * once cat is parked in its read, so neither ^D can meet a reader that has not
+ * asked yet, and the output is read until cat closes it.
+ */
+static void tty_cat(int fd, void (*inject_byte)(int))
+{
+    int out, status, eof = 0;
+    size_t used = 0;
+    char data[128], why[160] = "";
+    const char *phase = NULL;
+    pid_t pid = tty_program("/bin/cat", fd, &out);
+    if (pid <= 0) {
+        test_fail("spawn terminal cat", strerror(errno));
+        return;
+    }
+    if (!tty_reader_parked(pid, fd, 5000))
+        phase = "cat not parked in its first read within 5 s";
+    if (!phase) {
+        static const char line[] = "abc\004";
+        for (size_t i = 0; i < sizeof line - 1; i++)
+            inject_byte(line[i]);
+        used = tty_collect(out, data, used, sizeof data, 3, &eof, 10000);
+        if (used != 3 || eof || memcmp(data, "abc", 3))
+            phase = "abc^D did not give abc within 10 s";
+    }
+    if (!phase && !tty_reader_parked(pid, fd, 5000))
+        phase = "cat not parked in its second read within 5 s";
+    if (!phase) {
+        inject_byte(004);
+        used = tty_collect(out, data, used, sizeof data, sizeof data, &eof, 10000);
+        if (!eof)
+            phase = "second ^D did not end the output within 10 s";
+        else if (used != 3)
+            phase = "bytes after abc";
+    }
+    if (!phase && (wait_for(pid, &status, 5000) != pid || !WIFEXITED(status) ||
+                   WEXITSTATUS(status)))
+        phase = "cat did not exit 0 within 5 s of EOF";
+    if (phase) {
+        tty_cat_why(why, sizeof why, phase, data, used, eof);
+        if (waitpid(pid, &status, WNOHANG) == 0) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+        }
+    }
+    check(!phase, "cat exits after abc^D^D", why);
+    close(out);
+}
+
 void test_tty_discipline(int fd, void (*inject_byte)(int))
 {
     struct termios saved, t;
@@ -348,24 +465,7 @@ void test_tty_discipline(int fd, void (*inject_byte)(int))
         test_fail("tty canonical setup", strerror(errno));
         return;
     }
-    pid_t pid = tty_program("/bin/cat", fd, &out);
-    if (pid > 0) {
-        static const char input[] = "abc\004\004";
-        for (size_t i = 0; i < sizeof input - 1; i++)
-            inject_byte(input[i]);
-        int done = wait_for(pid, &status, 5000) == pid;
-        if (!done) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
-        }
-        ssize_t n = read(out, data, sizeof data);
-        check(done && WIFEXITED(status) && !WEXITSTATUS(status) && n == 3 &&
-                  !memcmp(data, "abc", 3),
-              "cat exits after abc^D^D",
-              "expected one partial line followed by EOF");
-        close(out);
-    } else
-        test_fail("spawn terminal cat", strerror(errno));
+    tty_cat(fd, inject_byte);
 
     static const char edit[] = "ab\bc\n";
     for (size_t i = 0; i < sizeof edit - 1; i++)
@@ -375,7 +475,7 @@ void test_tty_discipline(int fd, void (*inject_byte)(int))
               !memcmp(data, "ac\n", 3),
           "canonical erase keeps ac", "expected ac and newline");
 
-    pid = tty_program("/bin/vi", fd, &out);
+    pid_t pid = tty_program("/bin/vi", fd, &out);
     if (pid > 0) {
         struct pollfd paint = {.fd = out, .events = POLLIN};
         size_t used = 0;
