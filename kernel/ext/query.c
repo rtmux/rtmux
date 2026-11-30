@@ -238,7 +238,7 @@ void kext_soul_stats(void *data)
     for (unsigned id = 0; id < process_vector.nentries; id++) {
         process_t *prp;
 
-        if (!VECP(prp, &process_vector, id))
+        if (!(prp = vector_lookup(&process_vector, id)))
             continue;
         kspinlock_lock(&prp->vec_slock);
         kap->live_threads +=

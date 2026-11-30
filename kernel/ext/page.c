@@ -38,8 +38,8 @@ static void page_wait_info(void *data)
 
     pt_info = kap->value;
     id = SYNC_PINDEX(pt_info);
-    if (id < process_vector.nentries &&
-        (prp = VECP(prp, &process_vector, id)) && id == PINDEX(prp->pid) &&
+    if ((prp = vector_lookup(&process_vector, (unsigned) id)) &&
+        id == PINDEX(prp->pid) &&
         (thp = vector_lookup(&prp->threads, SYNC_TID(pt_info))) &&
         (thp->state == STATE_WAITPAGE)) {
         kap->vaddr = (uintptr_t) thp->next.thread;
@@ -49,8 +49,8 @@ static void page_wait_info(void *data)
 
         pid = (pid_t) (intptr_t) thp->prev.thread;
         index = PINDEX(pid);
-        if ((index >= process_vector.nentries) ||
-            !(prp = VECP(prp, &process_vector, index)) || (prp->pid != pid)) {
+        if (!(prp = vector_lookup(&process_vector, index)) ||
+            (prp->pid != pid)) {
             pid = 0;
         }
         *kap->as_pidp = pid;

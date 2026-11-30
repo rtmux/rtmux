@@ -728,10 +728,14 @@ static
     if (!vec)
         return NULL;
 
-    /* Read the slot under vec_slock, the lock of the mutators in lifecycle.c /
-     * channel.c / connect.c. A concurrent vector_add grow swaps vec->vector for
-     * a new array; the old one is kept until an RCU-sched grace period has
-     * passed (vector_retire), so it is not reused under a read either way.
+    /* Read the slot under vec_slock, the lock of the connection vectors'
+     * mutators. A grow no longer needs it: the array it replaces is freed only
+     * after a grace period (vector_retire). What it still orders against is
+     * connect_attach, which adds a connection to the vector before it fills in
+     * the connection's type, channel and process, and on a later failure
+     * removes it and frees it at once, all under vec_slock: a read under the
+     * lock sees the slot either empty or holding a connection the attach has
+     * finished with.
      */
     kspinlock_lock(&prp->vec_slock);
     /* Do unsigned compare with 'coid' to catch negative values as well */

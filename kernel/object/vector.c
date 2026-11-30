@@ -107,15 +107,20 @@ void *rdecl vector_lookup(vector_t *vec, unsigned id)
 }
 
 
+/* As vector_lookup, but a slot with the flag bit set still counts (its object
+ * is returned with the bit masked). Safe without the vector's lock the same
+ * way.
+ */
 void *rdecl vector_lookup2(vector_t *vec, unsigned id)
 {
+    void **slots;
     void *ptr;
 
-    if (vec && id < vec->nentries && VECAND(ptr = VEC(vec, id), 1) == 0) {
-        return VECAND(ptr, ~3);
-    }
-
-    return NULL;
+    if (!vec || id >= __atomic_load_n(&vec->nentries, __ATOMIC_ACQUIRE))
+        return NULL;
+    slots = rcu_dereference(vec->vector);
+    ptr = __atomic_load_n(&slots[id], __ATOMIC_RELAXED);
+    return ((uintptr_t) ptr & 1) ? NULL : VECAND(ptr, ~3);
 }
 
 

@@ -719,7 +719,7 @@ int kdecl ksys_connect_detach(thread_t *act,
              * (they'll see EBADF on their next kcall via the channel teardown
              * path).
              */
-            if (!(thp = VECP(thp, &prp->threads, tid))) {
+            if (!(thp = vector_lookup(&prp->threads, (unsigned) tid))) {
                 KSYS_PREEMPT(act, ENOERROR);
                 continue;
             }
@@ -750,7 +750,7 @@ int kdecl ksys_connect_detach(thread_t *act,
 
             KSYS_PREEMPT(act, ENOERROR);
 
-            vthp = VECP(vthp, &vthread_vector, i);
+            vthp = vector_lookup(&vthread_vector, (unsigned) i);
             if (!vthp)
                 continue;
             if (vthp->args.ms.coid != kap->coid)
@@ -782,7 +782,8 @@ int kdecl ksys_connect_detach(thread_t *act,
             prio = act->priority;
             if (cop->channel) {
                 for (i = 0; i < cop->channel->process->threads.nentries; ++i) {
-                    thp = VECP(thp, &cop->channel->process->threads, i);
+                    thp = vector_lookup(&cop->channel->process->threads,
+                                        (unsigned) i);
                     if ((thp) && (thp->state == STATE_REPLY) &&
                         (thp->blocked_on == cop)) {
                         if (prio > thp->priority) {

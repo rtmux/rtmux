@@ -111,8 +111,8 @@ void kext_stack_wait_info(void *data)
 
     rcu_read_lock(&process_rcu);
     ret = -1;
-    if ((id = SYNC_PINDEX(kap->value.sival_int)) < process_vector.nentries &&
-        (prp = VECP(prp, &process_vector, id)) &&
+    id = SYNC_PINDEX(kap->value.sival_int);
+    if ((prp = vector_lookup(&process_vector, (unsigned) id)) &&
         SYNC_PINDEX(kap->value.sival_int) == PINDEX(prp->pid)) {
         kspinlock_lock(&prp->vec_slock);
         if ((thp = vector_lookup2(&prp->threads,

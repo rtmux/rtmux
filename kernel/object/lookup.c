@@ -19,10 +19,12 @@
 process_t *rdecl lookup_pid(pid_t pid)
 {
     process_t *prp;
-    unsigned id;
 
-    if ((id = PINDEX(pid)) < process_vector.nentries &&
-        VECP(prp, &process_vector, id) && prp->pid == pid) {
+    /* Callers do not hold process_vector_slock, so a grow may replace the array
+     * under the read: vector_lookup reads it the way that allows.
+     */
+    if ((prp = vector_lookup(&process_vector, (unsigned) PINDEX(pid))) &&
+        prp->pid == pid) {
         return prp;
     }
 
@@ -99,8 +101,10 @@ connect_t *rdecl lookup_connect(uint64_t coid)
     if (!vec)
         return NULL;
 
-    /* Pin vec_slock for the brief read to avoid observing a half-grown
-     * vec->vector (see the paired comment in fastmsg.c:inline_lookup_connect).
+    /* Read the slot under vec_slock, as inline_lookup_connect in fastmsg.c does
+     * and for the same reason: connect_attach publishes a connection before it
+     * fills it in, and frees it at once if the attach then fails, all under
+     * vec_slock.
      */
     kspinlock_lock(&prp->vec_slock);
     if ((unsigned) coid < vec->nentries &&
