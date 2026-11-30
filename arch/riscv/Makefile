@@ -16,6 +16,15 @@ CPPFLAGS += -DKERNEL_INTERNAL
 CFLAGS += -g
 CFLAGS += $(KERNEL_CFLAGS)
 LDFLAGS = -z max-page-size=4096
+# Physical load address (Kconfig). Default covers a .config made before the
+# symbol existed. The link address and the stack bounds in kern-va-range.h must
+# agree, and the bounds come from autoconf.h, so the value has to come from
+# .config too: reject the command line, the environment and make -e.
+ifneq ($(filter-out file undefined,$(origin CONFIG_KERNEL_LOAD_PA)),)
+$(error CONFIG_KERNEL_LOAD_PA comes from .config (make menuconfig or a DEFCONFIG fragment), not the command line or the environment)
+endif
+CONFIG_KERNEL_LOAD_PA ?= 0x80200000
+LDFLAGS += --defsym=KERNEL_LOAD_PA=$(CONFIG_KERNEL_LOAD_PA)
 
 # Out-of-source paths. Three object trees feed the final link:
 #   - $(STARTUP_OBJDIR) — arch-specific startup objects compiled here
@@ -70,8 +79,10 @@ all: startup_common kernel_objects
 	$(Q)$(MAKE) $(KERNEL_BIN)
 
 # The version header is also a link prerequisite, so a regenerated header always
-# relinks the kernel (object-level tracking comes from the .d files below).
-$(KERNEL_BIN): $(ALL_LINK_OBJS) rtmux_kernel.ld $(abspath $(TOPDIR))/internal/include/rtmux-version.h
+# relinks the kernel (object-level tracking comes from the .d files below), and
+# so is .config, whose CONFIG_KERNEL_LOAD_PA sets the link address.
+$(KERNEL_BIN): $(ALL_LINK_OBJS) rtmux_kernel.ld $(abspath $(TOPDIR))/internal/include/rtmux-version.h \
+              $(wildcard $(abspath $(TOPDIR))/.config)
 	@mkdir -p $(@D)
 	$(msg) LD $@
 	$(Q)$(LD) $(LDFLAGS) -T rtmux_kernel.ld -o $@ $(ALL_LINK_OBJS)

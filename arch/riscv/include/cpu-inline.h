@@ -10,6 +10,7 @@
 
 #include <inttypes.h>
 #include "ticket-lock.h"
+#include "kern-va-range.h" /* KERN_SP_LO_RAW, KERN_SP_HI_RAW */
 
 /* __cpu_membarrier — full hardware memory barrier (read+write).
  *
@@ -285,17 +286,17 @@ static inline void w_scounteren(uint64_t x)
 /* Sanity-check a kernel-side stack pointer.
  *
  * A legitimate kernel SP must lie in the direct-mapped RAM region
- * (KERNEL_VIRT_BASE + RAM). RAM size is bounded above by the Sv39 1 GiB L2 slot
- * at index 258 in our layout (4 GiB upper bound is safely conservative for any
- * plausible board). Anything outside this range — most notably anything in L2
- * slots 256/257 (0xffffffc000000000..0xffffffc080000000) — is a programming
- * bug: stale per-CPU state, page-table-propagation miss, uninitialized stack,
- * etc. Crash with a useful message so we don't end up taking a nested
- * store-page-fault during the next trap-save and dying without a banner (the
- * "romfs hang" fingerprint).
+ * (KERNEL_VIRT_BASE + RAM). The bounds come from kern-va-range.h:
+ * CONFIG_RAM_PA_START up to CONFIG_RAM_PA_END (with the defaults,
+ * 0xffffffc080000000..0xffffffc100000000). Anything outside this
+ * range — most notably the slots below the kernel — is a programming bug: stale
+ * per-CPU state, page-table-propagation miss, uninitialized stack, etc. Crash
+ * with a useful message so we don't end up taking a nested store-page-fault
+ * during the next trap-save and dying without a banner (the "romfs hang"
+ * fingerprint).
  */
-#define KERN_SP_LO 0xFFFFFFC080000000UL
-#define KERN_SP_HI 0xFFFFFFC100000000UL
+#define KERN_SP_LO ((unsigned long) (KERN_SP_LO_RAW))
+#define KERN_SP_HI ((unsigned long) (KERN_SP_HI_RAW))
 static inline void chk_kernel_sp(uintptr_t sp, const char *site)
 {
     if (sp < KERN_SP_LO || sp >= KERN_SP_HI) {
