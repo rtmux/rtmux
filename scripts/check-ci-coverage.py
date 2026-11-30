@@ -74,10 +74,6 @@ EXPERIMENTAL = {
     "check-spawn-storm": "has hit its 600 s timeout on a runner",
     "check-trace-modes": "rebuilds an instrumented kernel per mode",
     "tty-smoke": "drives the console by wall-clock waits",
-    "check-irq-modes": "the IRQ modes use sub-second windows",
-    "check-smp-bringup": "stalls harts on purpose",
-    "check-crash-storm": "the heartbeat-gap bound is a timing figure on a shared runner",
-    "check-version-skew": "builds two trees",
 }
 
 
