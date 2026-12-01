@@ -1366,6 +1366,8 @@ int main(int argc, char *argv[])
 
     test_initial_envp = argv + argc + 1; /* argv is NULL-terminated, envp follows */
 
+    if (argc == 3 && !strcmp(argv[1], "--dup-reopen-child"))
+        return dup_reopen_child(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--pthread-cancel-child"))
         return pthread_cancel_child(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--killspawn-child"))
@@ -1651,6 +1653,12 @@ int main(int argc, char *argv[])
     if (argc == 2 && !strcmp(argv[1], "--dispatch-window")) {
         if (dispatch_window() == TC_EXIT_SKIP)
             test_skip("dispatch window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--dup-reopen")) {
+        if (dup_reopen() == TC_EXIT_SKIP)
+            test_skip("dup reopen", "roottask debug windows (CONFIG_DEBUG_INJECT) "
+                                    "required");
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--block-request-race")) {

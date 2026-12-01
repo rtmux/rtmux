@@ -238,6 +238,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A notification send held between its unlock and its lend must not lend
     # once its notification, replaced or new, has been received.
     stage suite --notification-lend-window
+    # An inherited fd closed and reopened while its spawn's loader is held
+    # before the dup key or before the _IO_DUP must never pass its new file on.
+    stage suite --dup-reopen
     # A message handed to a waiting server must keep the loan of a
     # notification queued on the channel while the send is held, on both
     # hand-off branches (with and without timeouts).

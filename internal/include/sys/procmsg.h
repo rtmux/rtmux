@@ -613,8 +613,10 @@ enum {
 #define PGRP_WINDOW_WRITE_GROWN 4 /* a write grew its memory object, not copied */
 #define PGRP_WINDOW_FDMEM_RELEASE 5 /* mapped-file cleaner: walked, not released */
 #define PGRP_WINDOW_PRIVATIZE 7 /* private copy: map switched, pages not mapped */
-/* proc_pgrp_window_arm accepts the windows up to the highest, PRIVATIZE, but not
- * PGRP_DEBUG_EXIT_UNMAP, which is handled before it.
+#define PGRP_WINDOW_LOADER_KEY 8 /* loader_fd: fd looked up, dup key not asked */
+#define PGRP_WINDOW_LOADER_DUP 9 /* loader_fd: dup key checked, _IO_DUP not sent */
+/* proc_pgrp_window_arm accepts the windows up to the highest, LOADER_DUP, but
+ * not PGRP_DEBUG_EXIT_UNMAP, which is handled before it.
  */
 /* Not a window: arg2 names a pid whose exit skips its whole-range unmap, once,
  * as an unmap that failed would; 0 disarms, and -pid succeeds only if the exit

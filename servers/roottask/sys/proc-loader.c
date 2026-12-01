@@ -323,7 +323,13 @@ static int loader_fd(struct loader_context *lcp)
         }
 
         if (!((unsigned) info.chid & RTMUX_GLOBAL_CHANNEL)) {
-            int err = loader_dup_key(lcp, parent_fd, fd, &ent);
+            int err;
+
+            /* A test can hold either window open (CONFIG_DEBUG_INJECT) to close
+             * and reopen the parent's fd inside it.
+             */
+            proc_pgrp_window(PGRP_WINDOW_LOADER_KEY);
+            err = loader_dup_key(lcp, parent_fd, fd, &ent);
 
             /* The parent's other threads run on: one can close the fd, or close
              * it and open another at its number, after the lookup above. The
@@ -342,6 +348,7 @@ static int loader_fd(struct loader_context *lcp)
                 msgdup.i.key = ent.key;
                 root_trace("loader_fd: msg_send DUP fd=%d scoid=0x%x coid=%d\n",
                            fd, info.scoid, info.coid);
+                proc_pgrp_window(PGRP_WINDOW_LOADER_DUP);
                 /* ipc-send: roottask-fsio -> romfs,lkl-fsd,dev-nvme,pipe */
                 if (msg_send(fd, &msgdup.i, sizeof msgdup.i, 0, 0) == -1) {
                     err = errno;

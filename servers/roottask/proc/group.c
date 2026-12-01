@@ -61,7 +61,7 @@ int proc_pgrp_window_arm(unsigned where, unsigned ms)
 {
     if (where == PGRP_WINDOW_ACTIVE)
         return ms && atomic_load(&pgrp_window_active) == ms ? EOK : EAGAIN;
-    if (where > PGRP_WINDOW_PRIVATIZE || where == PGRP_DEBUG_EXIT_UNMAP ||
+    if (where > PGRP_WINDOW_LOADER_DUP || where == PGRP_DEBUG_EXIT_UNMAP ||
         ms > 5000)
         return EINVAL;
     atomic_store(&pgrp_window_ms, ms);
