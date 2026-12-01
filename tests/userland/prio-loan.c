@@ -26,7 +26,9 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/poll.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/rtmux-core.h>
@@ -1230,77 +1232,170 @@ out:
  * cannot run, and the setups below, which need one running during a stall,
  * failed at random that way. They are retried when the count of those waits
  * rose; check here that it does. */
+#define RCU_PROBE_POOL 64
+
 struct rcu_probe {
-    atomic_int done;
-    long long ns; /* how long its create and join took, once done */
+    atomic_int ready, go, done;
+    atomic_int exit[RCU_PROBE_POOL];
+    /* Children released and the longest exit and join of one. Atomic: a
+     * timed-out wait reads them while the probe may still run.
+     */
+    atomic_int tried;
+    _Atomic long long ns;
 };
 
+static long long rcu_probe_now(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long) t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+/* On hart 1, wait for its turn, then exit: its teardown waits for a grace
+ * period.
+ */
 static void *rcu_probe_child(void *arg)
 {
-    (void) arg;
+    atomic_int *turn = arg;
+
+    while (!atomic_load(turn))
+        sleep_ms(1);
     return NULL;
 }
 
-/* On hart 1, create a thread and join it: its teardown waits for a grace
- * period. */
+/* On hart 1, start the children before the stall. Once told to go, let them
+ * exit one at a time and join each, until one is held for more than a second:
+ * its grace-period wait overlapped the stall. Nothing here talks to another
+ * process, which a stall can hold up until it ends.
+ */
 static void *rcu_probe_run(void *arg)
 {
     struct rcu_probe *s = arg;
-    struct timespec a, b;
-    pthread_t c;
+    pthread_t c[RCU_PROBE_POOL];
+    int n = 0, tried = 0;
+    long long longest = 0;
 
-    (void) test_pin_mask(2);
-    clock_gettime(CLOCK_MONOTONIC, &a);
-    if (pthread_create(&c, NULL, rcu_probe_child, NULL) == 0)
-        (void) pthread_join(c, NULL);
-    clock_gettime(CLOCK_MONOTONIC, &b);
-    s->ns = (long long) (b.tv_sec - a.tv_sec) * 1000000000LL +
-            (b.tv_nsec - a.tv_nsec);
+    (void) test_pin_mask(2); /* the children inherit it */
+    while (n < RCU_PROBE_POOL &&
+           pthread_create(&c[n], NULL, rcu_probe_child, &s->exit[n]) == 0)
+        n++;
+    if (n == RCU_PROBE_POOL)
+        set_flag(&s->ready);
+    while (!atomic_load(&s->go))
+        sleep_ms(1);
+    for (int i = 0; i < n && longest <= 1000000000LL; i++) {
+        long long t0 = rcu_probe_now(), ns;
+
+        set_flag(&s->exit[i]);
+        (void) pthread_join(c[i], NULL);
+        ns = rcu_probe_now() - t0;
+        if (ns > longest)
+            longest = ns;
+        tried++;
+        atomic_store(&s->ns, longest);
+        atomic_store(&s->tried, tried);
+    }
+    for (int i = tried; i < n; i++) {
+        set_flag(&s->exit[i]);
+        (void) pthread_join(c[i], NULL);
+    }
     set_flag(&s->done);
     return NULL;
 }
 
+/* Wait at most ms for flag; returns whether it was set. */
+static bool rcu_probe_wait(atomic_int *flag, long ms)
+{
+    for (; ms > 0 && !atomic_load_explicit(flag, memory_order_acquire); ms--)
+        sleep_ms(1);
+    return atomic_load_explicit(flag, memory_order_acquire) != 0;
+}
+
+/* Hold hart 2 in a stall, let a thread on hart 1 wait for a grace period, and
+ * see the count rise. Each phase waits for what it needs, bounded, and names
+ * itself on failure. While hart 2 is held, anything that goes through another
+ * process (a spawn, the stall watch's pipe) can be held until the stall ends,
+ * so the handshake that the wait overlapped the stall stays in this process:
+ * the probe sees one of its children held. The count only rises while a hart is
+ * held, so a read after the stall still proves the wait was counted.
+ */
 static void mutex_stall_rcu_waits(void)
 {
+    static const char name[] = "a grace-period wait on a hart held in a stall is counted";
     struct bound_worker waiter = {.mask = 4, .priority = MHL_PRIO_B};
-    struct rcu_probe s = {0};
+    struct rcu_probe *s = calloc(1, sizeof *s);
     struct stall_watch watch = {.pid = -1};
+    struct pollfd pfd;
     pthread_t tw, ts;
-    bool hw, hs = false;
-    int n0, n1 = -1;
-    char pid[16], why[128];
+    bool hw = false, hs = false;
+    int n0 = -1, n1 = -1;
+    long long end;
+    char pid[16], why[192];
+    const char *phase = NULL;
 
+    if (!s) {
+        test_fail(name, "out of memory");
+        return;
+    }
     snprintf(pid, sizeof pid, "%d", (int) getpid());
-    n0 = rcu_stall_waits(true); /* hart 1 counts from 0, before the stall */
     pthread_mutex_lock(&mhl_mutex);
+    /* Phase 1: the children that will wait sit on hart 1 before any stall. */
+    hs = spawn(&ts, rcu_probe_run, s, "rcu wait probe");
+    if (!hs || !rcu_probe_wait(&s->ready, 5000)) {
+        phase = "probe: the children on hart 1 did not start within 5 s";
+        goto out;
+    }
+    n0 = rcu_stall_waits(true); /* hart 1 counts from 0, before the stall */
+    if (n0 < 0) {
+        phase = "reset: the count could not be read";
+        goto out;
+    }
+
+    /* Phase 2: arm a 10 s stall of hart 2 and its watch, then let the waiter
+     * lock and the probe start its children's exits at the same time.
+     */
     hw = spawn(&tw, bound_locker, &waiter, "rcu wait waiter");
     if (!hw || inject_run("stall-lock-propagated", pid, "10000") ||
         stall_watch_start(&watch, "propagated")) {
-        test_fail("rcu wait setup", "the propagated stall did not arm");
+        phase = "hold: the propagated stall did not arm";
         goto out;
     }
     set_flag(&waiter.go);
-    if (!stall_watch_entered(&watch)) {
-        test_fail("rcu wait setup", "the waiter did not reach the stall");
+    set_flag(&s->go);
+    /* Phase 3: a child's exit on hart 1 is held by hart 2. */
+    if (!rcu_probe_wait(&s->done, 20000)) {
+        phase = "wait: the probe did not finish within 20 s";
         goto out;
     }
-    hs = spawn(&ts, rcu_probe_run, &s, "rcu wait probe");
-    /* The probe's teardown on hart 1 waits for the stalled hart. */
-    for (int i = 0; i < 300 && (n1 = rcu_stall_waits(false)) <= 0; i++)
-        sleep_ms(10);
-    /* The probe was held: still, or for longer than a create and join take.
-     * Each read of the count is a spawn, slow while the stall lasts, so the
-     * stall may have ended, and the probe with it, before one returns. */
-    bool held = hs && (!atomic_load(&s.done) || s.ns > 1000000000LL);
+    if (atomic_load(&s->ns) <= 1000000000LL) {
+        phase = "wait: no child's exit was held by the stall";
+        goto out;
+    }
 
-    snprintf(why, sizeof why,
-             "hart 1 count %d (was %d before the reset), probe %s %lld ns", n1,
-             n0, atomic_load(&s.done) ? "took" : "still held after",
-             atomic_load(&s.done) ? s.ns : -1LL);
-    check(n0 >= 0 && n1 > 0 && held,
-          "a grace-period wait on a hart held in a stall is counted", why);
-out:
+    /* Phase 4: the count rose. A read may return only once the stall ends, so
+     * the bound covers the whole stall and more.
+     */
+    end = rcu_probe_now() + 20000000000LL;
+    while ((n1 = rcu_stall_waits(false)) <= 0 && rcu_probe_now() < end)
+        sleep_ms(10);
+    if (n1 <= 0) {
+        phase = "observe: hart 1 count did not rise within 20 s";
+        goto out;
+    }
+    /* Phase 5: the watch saw the waiter take the stall; release it. */
+    pfd = (struct pollfd){.fd = watch.events, .events = POLLIN};
+    if (poll(&pfd, 1, 15000) != 1 || !stall_watch_entered(&watch))
+        phase = "release: the watch did not see the stall taken within 15 s";
     stall_watch_release(&watch);
+out:
+    if (phase)
+        snprintf(why, sizeof why,
+                 "%s; hart 1 count %d (was %d before the reset), %d exit(s), longest %lld ns",
+                 phase, n1, n0, atomic_load(&s->tried), atomic_load(&s->ns));
+    check(!phase, name, phase ? why : "");
+    stall_watch_release(&watch);
+    set_flag(&s->go);
     set_flag(&waiter.go);
     set_flag(&waiter.done);
     pthread_mutex_unlock(&mhl_mutex);
@@ -1309,6 +1404,7 @@ out:
     if (hs)
         (void) pthread_join(ts, NULL);
     stall_watch_finish(&watch);
+    free(s);
 }
 
 /* The new owner takes a free word in user space while the only waiter
