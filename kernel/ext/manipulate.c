@@ -229,4 +229,3 @@ void mm_load_settle(process_t *prp)
         icache = 1;
     load_leave(adp, shootdowns, icache);
 }
-

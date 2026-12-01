@@ -969,7 +969,7 @@ typedef struct thread_entry { /* Also used for vthread_entry */
      * the transfer that saved it, and dropped with the iov scan state. Appended
      * at the tail like the fields above it.
      */
-    struct {
+    struct xfer_cursor {
         thread_t *sthp, *dthp;
         const void *smsg, *rmsg; /* the vectors the transfer was started on */
         int32_t sparts, rparts;
@@ -1003,6 +1003,26 @@ typedef struct thread_entry { /* Also used for vthread_entry */
      * under that run queue's lock; its priority may differ meanwhile.
      */
     uint8_t qprio;
+
+    /* A long send the msg copier delivers to a parked receiver (msg_copy_* in
+     * kernel/ipc/fastmsg.c), with this thread as one endpoint: the receiver,
+     * whose record holds the job, or the sender (MSG_COPY_SENDER, peer naming
+     * the receiver). Under msg_copy_slock. Both endpoints are claimed
+     * (MSG_DELIVERY) for the whole job, which is what keeps them allocated, so
+     * the record needs no allocation of its own. state is cleared when a thread
+     * is set up (thread_recycle_reset) and when the job ends. Appended at the
+     * tail like the fields above.
+     */
+    struct msg_copy_job {
+        thread_t *next, **pprev; /* receiver: its priority bucket */
+        thread_t *peer;          /* the other endpoint */
+        connect_t *cop;          /* receiver: the sender's connection */
+        channel_t *chp;          /* receiver: pinned (match_pins) */
+        struct xfer_cursor cur;  /* receiver: the cursor between steps */
+        uint8_t prio;            /* receiver: the job's priority */
+        uint8_t state;           /* 0 or MSG_COPY_* (fastmsg.c) */
+        uint8_t urgent;          /* receiver: a wake waits on it */
+    } copy_job;
 
 #ifdef CONFIG_DEBUG_DISPATCH_OWNER
     /* Dispatch-owner tripwire (kernel/debug/dispatch-owner.c): 1 + the hart

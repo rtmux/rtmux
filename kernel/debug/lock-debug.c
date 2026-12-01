@@ -94,6 +94,8 @@ static const char *class_name(uint8_t class_id)
         return "CHAN_GATE";
     case LOCK_CLASS_PRIO_DEFER:
         return "PRIO_DEFER";
+    case LOCK_CLASS_MSG_COPY:
+        return "MSG_COPY";
     case LOCK_CLASS_DEBUG:
         return "DEBUG";
     default:

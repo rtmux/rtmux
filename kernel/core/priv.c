@@ -130,6 +130,7 @@ extern void kext_proc_cap_stats(void *);
 extern void kext_proc_endpoint_cap(void *);
 extern void kext_proc_cap_mint(void *);
 extern void kext_soul_stats(void *);
+extern void kext_msg_copy(void *);
 #ifdef CONFIG_DEBUG_INJECT
 extern void kext_debug_inject(void *);
 #endif

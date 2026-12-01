@@ -1413,6 +1413,8 @@ int main(int argc, char *argv[])
     }
     if (argc == 4 && !strcmp(argv[1], "--disconnect-child"))
         return disconnect_child(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "--long-send-child"))
+        return long_send_child(argv[2], argv[3]);
     if (argc == 5 && !strcmp(argv[1], "--notification-flood"))
         return notification_flood_child(argv[2], argv[3], argv[4]);
     if (argc == 2 && !strcmp(argv[1], "--notification-lend-window")) {

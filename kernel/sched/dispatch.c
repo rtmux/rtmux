@@ -1246,6 +1246,12 @@ static void force_ready_msgxfer(thread_t *thp, unsigned err)
     SETKSTATUS(thp, err);
     ITF_SET(thp, RTMUX_ITF_MSG_FORCE_RDY);
 
+    /* A claim held by a job of the msg copier has no claimer in a kernel call
+     * to kick below: the copier serves the job ahead of its payload steps.
+     */
+    if (msg_copy_wake_deferred(thp))
+        return;
+
     /* only in a CPU which is not doing msg xfer could force_ready a thread
      * which is blocked and doing msg xfer search actives[] to see who is doing
      * the msgxfer, and send ipi to preempt that one

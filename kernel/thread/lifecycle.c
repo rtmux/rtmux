@@ -43,6 +43,7 @@ static void thread_recycle_reset(thread_t *thp)
     thp->reserved_word = 0;
     thp->runcpu = 0;
     thp->internal_flags = 0;
+    thp->copy_job.state = 0; /* in no copier job (fastmsg.c) */
     thp->timestamp_last_block = 0;
     thp->as_prp = NULL;
     thp->as_borrow_next = NULL;

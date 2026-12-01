@@ -93,6 +93,15 @@ void *nano_query(unsigned type,
 int rdecl force_ready(thread_t *thp, unsigned err);
 int rdecl force_ready_wait(thread_t *thp, unsigned err, uint32_t wake_seq);
 int rdecl force_ready_claimed(thread_t *thp, unsigned err);
+
+/* The msg copier (kernel/ipc/fastmsg.c): long sends matched with parked
+ * receivers, copied by a roottask thread a bounded step per kernel call.
+ */
+void msg_copy_init(void);
+bool msg_copy_cancel_claimed(thread_t *thp, channel_t *chp);
+void msg_copy_prio_changed(thread_t *thp);
+bool msg_copy_wake_deferred(thread_t *thp);
+bool msg_copy_resettle_copier(thread_t *thp);
 void prio_defer_init(void);
 void specialret_attr specialret(thread_t *thp);
 void rdecl deliver_fault(thread_t *thp, siginfo_t *info);

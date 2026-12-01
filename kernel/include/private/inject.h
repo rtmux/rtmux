@@ -184,7 +184,10 @@
  * that ended in a restart, INJECT_XFER_PEEKS transfers of a message's head to
  * or from a kernel buffer (the header peek and its write-back), and
  * INJECT_XFER_BUDGETS steps (of a copy or a vector scan) that ended because
- * their time was up, not because a preemption was pending.
+ * their time was up, not because a preemption was pending. INJECT_XFER_COPIER
+ * counts the msg copier's calls that took up a job (a long send matched with a
+ * parked receiver, copied by roottask's copier thread) whose sender is of the
+ * traced process: one per step, so more than one means the copy was stepped.
  */
 #define INJECT_OP_XFER_TRACE 29
 #define INJECT_OP_XFER_STATS 30
@@ -211,6 +214,7 @@ enum {
     INJECT_XFER_YIELDS,
     INJECT_XFER_PEEKS,
     INJECT_XFER_BUDGETS,
+    INJECT_XFER_COPIER,
     INJECT_XFER_COUNTERS
 };
 
@@ -475,6 +479,21 @@ enum {
  */
 #define INJECT_OP_STALL_SEND_LEND 86
 
+/* STALL_COPIER(pid, ms): the msg copier, once a step of a job whose sender is
+ * of process pid ends with the job queued again, spins for ms milliseconds in
+ * that kernel call: the job is held between two steps, both its endpoints
+ * claimed, with no copier step running, the state a channel destroy must give
+ * it up from. While it is armed, every step of such a job ends at its first
+ * read of the clock, after some of the copy is done, so the job is put back
+ * between steps however fast the hart copies. SITE_STATUS reports whether it
+ * was taken. The hold ends on SITE_RELEASE, after ms, or once a channel destroy
+ * gives the held job up; SITE_STATUS(INJECT_SITE_COPIER_CANCELLED) reports
+ * whether it ended that last way. An arm while a hold is on is refused (EBUSY).
+ * SITE_RELEASE before the hold is taken withdraws the arm: SITE_STATUS stays
+ * false and no hold begins until the next arm.
+ */
+#define INJECT_OP_STALL_COPIER 87
+
 /* STALL_BLOCK_RELEASE(pid, tid << 32 | ms): the next time thread tid (as
  * pthread_t) of pid blocks through block_release (a mutex, condvar or semaphore
  * wait) and its hart switches to another thread, that hart holds, with its
@@ -564,13 +583,15 @@ enum inject_site {
     STALL_EXIT_FLAG,
     STALL_VECTOR_GROW,
     STALL_SEND_LEND,
+    STALL_COPIER,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
     INJECT_SITE_SNAPSHOT_RELEASED,
     INJECT_SITE_IMTO_RELEASED,
     INJECT_SITE_RECHECK_RELEASED,
-    INJECT_SITE_IRQ_DISPATCH_RELEASED
+    INJECT_SITE_IRQ_DISPATCH_RELEASED,
+    INJECT_SITE_COPIER_CANCELLED
 };
 
 #define INJECT_SPIN_MAX_MS 10000

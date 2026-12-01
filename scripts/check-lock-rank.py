@@ -59,6 +59,9 @@ ANNOTATIONS = {
     # poison_slock (kernel/debug/poison-free.c) is declared with .class_id =
     # LOCK_CLASS_DEBUG, a leaf around the poisoned-page and thread rings.
     "poison_slock": "LOCK_CLASS_DEBUG",
+    # copier_hold_slock (kernel/debug/inject.c) is declared with .class_id =
+    # LOCK_CLASS_DEBUG, a leaf around the msg copier hold fixture's state.
+    "copier_hold_slock": "LOCK_CLASS_DEBUG",
 }
 
 # As ANNOTATIONS, for an acquire target inside one function only: a bare

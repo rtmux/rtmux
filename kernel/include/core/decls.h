@@ -523,6 +523,11 @@ void inject_xfer_start(const thread_t *act);
 void inject_xfer_yield(const thread_t *act);
 void inject_xfer_peek(const thread_t *act);
 void inject_xfer_budget(const thread_t *act);
+void inject_copier_step(pid_t pid);
+void inject_copier_hold_begin(pid_t pid, const thread_t *rcv);
+void inject_copier_hold(void);
+bool inject_copier_yield(pid_t pid);
+void inject_copier_cancelled(const thread_t *rcv);
 bool inject_note_rcu_wait(unsigned cpu);
 void inject_intr_before_switch(thread_t *thp);
 void inject_intr_after_select(thread_t *thp, const thread_t *chosen);
@@ -764,6 +769,25 @@ static inline void inject_xfer_yield(const thread_t *act)
 static inline void inject_xfer_peek(const thread_t *act)
 {
     (void) act;
+}
+static inline void inject_copier_step(pid_t pid)
+{
+    (void) pid;
+}
+static inline void inject_copier_hold_begin(pid_t pid, const thread_t *rcv)
+{
+    (void) pid;
+    (void) rcv;
+}
+static inline void inject_copier_hold(void) {}
+static inline bool inject_copier_yield(pid_t pid)
+{
+    (void) pid;
+    return false;
+}
+static inline void inject_copier_cancelled(const thread_t *rcv)
+{
+    (void) rcv;
 }
 static inline void inject_xfer_budget(const thread_t *act)
 {

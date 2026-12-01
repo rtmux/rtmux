@@ -101,6 +101,8 @@ struct stall_watch {
     int events, release;
 };
 int stall_watch_start(struct stall_watch *, const char *site);
+int stall_watch_start_spin(struct stall_watch *, const char *site);
+int stall_watch_go(struct stall_watch *);
 void stall_watch_release(struct stall_watch *);
 void stall_watch_finish(struct stall_watch *);
 int stall_watch_entered(struct stall_watch *);
@@ -233,6 +235,7 @@ int exec_swap_report(const char *arg);
 int exec_swap_chain(const char *count);
 int pgrp_tty_child(int race);
 int disconnect_child(const char *pid_arg, const char *chid_arg);
+int long_send_child(const char *pid_arg, const char *chid_arg);
 int notification_flood_child(const char *mode, const char *pid_arg,
                               const char *chid_arg);
 int notification_lend_window(void);

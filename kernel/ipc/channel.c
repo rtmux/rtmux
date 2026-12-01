@@ -306,13 +306,34 @@ static void drain_wait_claim(thread_t *thp)
         __asm__ volatile("" ::: "memory");
 }
 
-/* One drain step: force_ready() thp and, if the abort was deferred to a
- * claimer, wait (bounded) for the claim to drop. The caller must keep thp valid
- * with a tthread_rcu section and re-reads the queue head afterwards.
+/* One drain step: end the wait of thp that the caller saw at a queue head
+ * (force_ready_wait on the count it read there: a thread that has left that
+ * wait since, and maybe begun another on another channel, is left alone) and,
+ * if the abort was deferred to a claimer, wait (bounded) for the claim to drop.
+ * A claim held by a queued job of the msg copier has no kernel call running to
+ * drop it: that job is given up here instead (msg_copy_cancel_claimed), which
+ * ends thp's wait with the deferred status. ->destroying is stored before the
+ * drains, so a job published or requeued after this gives itself up. The caller
+ * must keep thp valid with a tthread_rcu section and re-reads the queue head
+ * afterwards. The wait of thp, read under chp->lock with thp at a queue head:
+ * the wait a drain step ends. A vthread soul has no wake count (0, unused).
  */
-static void drain_force(thread_t *thp, unsigned err)
+static uint32_t drain_seq(const thread_t *thp)
 {
-    if (!force_ready(thp, err))
+    return thp && TYPE_MASK(thp->type) == TYPE_THREAD ? thread_wake_seq(thp)
+                                                      : 0;
+}
+
+static void drain_force(thread_t *thp,
+                        channel_t *chp,
+                        unsigned err,
+                        uint32_t seq)
+{
+    int done = TYPE_MASK(thp->type) == TYPE_THREAD
+                   ? force_ready_wait(thp, err, seq)
+                   : force_ready(thp, err);
+
+    if (!done && !msg_copy_cancel_claimed(thp, chp))
         drain_wait_claim(thp);
 }
 
@@ -335,6 +356,7 @@ static void channel_wait_matches(channel_t *chp)
 int _channel_destroy(process_t *prp, int chid_arg)
 {
     channel_t *chp;
+    uint32_t seq;
     connect_t *cop;
     thread_t *thp;
     unsigned i;
@@ -360,7 +382,7 @@ int _channel_destroy(process_t *prp, int chid_arg)
     vector_flag(chvec, chid, 1);
     kspinlock_unlock(chvec_lock);
     kspinlock_lock(&chp->lock);
-    chp->destroying = true;
+    __atomic_store_n(&chp->destroying, true, __ATOMIC_RELEASE);
     kspinlock_unlock(&chp->lock);
     if ((prp == remote_ipc.prp) && (chp == remote_ipc.chp)) {
         remote_ipc.prp = NULL;
@@ -399,8 +421,9 @@ int _channel_destroy(process_t *prp, int chid_arg)
             kspinlock_unlock(&chp->lock);
             break;
         case TYPE_THREAD:
+            seq = drain_seq(thp);
             kspinlock_unlock(&chp->lock);
-            drain_force(thp, ESRCH);
+            drain_force(thp, chp, ESRCH, seq);
             break;
         default:
             kspinlock_unlock(&chp->lock);
@@ -419,6 +442,7 @@ send_done:
         rcu_read_lock(&tthread_rcu);
         kspinlock_lock(&chp->lock);
         thp = chp->receive_queue;
+        seq = drain_seq(thp);
         kspinlock_unlock(&chp->lock);
         if (!thp) {
             rcu_read_unlock(&tthread_rcu);
@@ -434,7 +458,7 @@ send_done:
             rcu_read_unlock(&tthread_rcu);
             break;
         }
-        drain_force(thp, ESRCH);
+        drain_force(thp, chp, ESRCH, seq);
         rcu_read_unlock(&tthread_rcu);
     }
 
@@ -443,12 +467,14 @@ send_done:
             rcu_read_lock(&tthread_rcu);
             kspinlock_lock(&chp->lock);
             thp = chp->reply_queue;
+            seq = drain_seq(thp);
             kspinlock_unlock(&chp->lock);
             if (!thp || TYPE_MASK(thp->type) != TYPE_THREAD) {
                 rcu_read_unlock(&tthread_rcu);
                 break;
             }
-            drain_force(thp, ESRCH | _FORCE_SET_ERROR | _FORCE_NO_UNBLOCK);
+            drain_force(thp, chp, ESRCH | _FORCE_SET_ERROR | _FORCE_NO_UNBLOCK,
+                        seq);
             rcu_read_unlock(&tthread_rcu);
         }
     }
@@ -530,6 +556,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
                                struct kcall_args_channel_destroy *kap)
 {
     process_t *prp;
+    uint32_t seq;
     channel_t *chp;
     connect_t *cop;
     thread_t *thp;
@@ -593,7 +620,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
     vector_flag(chvec, chid, 1);
     kspinlock_unlock(chvec_lock);
     kspinlock_lock(&chp->lock);
-    chp->destroying = true;
+    __atomic_store_n(&chp->destroying, true, __ATOMIC_RELEASE);
     kspinlock_unlock(&chp->lock);
     /* Check if the remote IPC service is releasing its message channel. */
     if ((prp == remote_ipc.prp) && (chp == remote_ipc.chp)) {
@@ -671,8 +698,9 @@ int kdecl ksys_channel_destroy(thread_t *act,
              * section before dropping the lock (see _channel_destroy).
              */
             rcu_read_lock(&tthread_rcu);
+            seq = drain_seq(thp);
             kspinlock_unlock(&chp->lock);
-            drain_force(thp, ESRCH);
+            drain_force(thp, chp, ESRCH, seq);
             rcu_read_unlock(&tthread_rcu);
             kspinlock_lock(&chp->lock);
             break;
@@ -698,6 +726,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
         rcu_read_lock(&tthread_rcu);
         kspinlock_lock(&chp->lock);
         thp = chp->receive_queue;
+        seq = drain_seq(thp);
         kspinlock_unlock(&chp->lock);
         if (!thp) {
             rcu_read_unlock(&tthread_rcu);
@@ -705,7 +734,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
         }
         CRASHCHECK((TYPE_MASK(thp->type) != TYPE_THREAD) &&
                    (TYPE_MASK(thp->type) != TYPE_VTHREAD));
-        drain_force(thp, ESRCH);
+        drain_force(thp, chp, ESRCH, seq);
         rcu_read_unlock(&tthread_rcu);
         KSYS_PREEMPT(act, ENOERROR);
     }
@@ -721,6 +750,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
             rcu_read_lock(&tthread_rcu);
             kspinlock_lock(&chp->lock);
             thp = chp->reply_queue;
+            seq = drain_seq(thp);
             kspinlock_unlock(&chp->lock);
             if (!thp) {
                 rcu_read_unlock(&tthread_rcu);
@@ -745,7 +775,8 @@ int kdecl ksys_channel_destroy(thread_t *act,
                  * stuff to this channel that we're in the process of
                  * destroying...
                  */
-                drain_force(thp, ESRCH | _FORCE_SET_ERROR | _FORCE_NO_UNBLOCK);
+                drain_force(thp, chp,
+                            ESRCH | _FORCE_SET_ERROR | _FORCE_NO_UNBLOCK, seq);
                 break;
             default:
                 crash();

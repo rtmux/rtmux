@@ -2250,6 +2250,40 @@ low-pool-sends: 1719
 histogram-artifact: /tmp/rtmux-ipc-budget/build/lkl-logs/ipc-contention-1.log
 ```
 
+### Long sends completed by the msg copier
+
+A long send left queued beside a parked receiver once a claim ended without a
+delivery is copied by the msg copier (`msg_copy_*` in `kernel/ipc/fastmsg.c`,
+the roottask thread started in `servers/roottask/sys/main.c`). Its work is
+split so that no step adds an unbounded non-preemptible window:
+
+- Payload: one `xfermsg_bounded` step per copier kernel call, with no spinlock
+  held (the go/no-go check takes and drops the channel lock before it), the
+  same `XFER_BUDGET_US` budget and per-piece preemption check as the receive
+  path; the step's `KCALL_RESTART` is the copier's preemption point.
+- Queue: `msg_copy_slock` (a leaf) is held for O(1) work: priority buckets with
+  a four-word nonempty map (a job a wake waits on goes ahead of the payload work
+  in its bucket), the copier's loan word.
+- Finish: in the call whose step ends the copy, the `_msg_info` write, the
+  capability header peek, install and write-back (at most 64 iov entries a
+  side, as on the receive path) and the commit window under the channel lock.
+- Priority: the copier's own priority is 1; its jobs lend it the higher of each
+  job's endpoint priorities (followed through `prio_apply`), so a copy runs as
+  its endpoints would and is preempted by anything more urgent at its step
+  boundaries. A wake deferred to a job's claim is served before the payload
+  steps of jobs no more urgent than it.
+- Not bounded by this path: a job that is given up (a deferred wake, a fault,
+  a refused capability) runs the claim-release tail every claimer runs: a
+  rematch of the channel (the matcher's queue walks under the channel lock)
+  and, for a sender ended by the wake, a possible grace period when that frees
+  its connection. One copier serves the system, so concurrent long matched
+  copies are serialized by priority, taking turns a step at a time.
+
+No measurement block is recorded for this path: the rt-abuse lane is the
+regression check that it adds no deadline misses, and on the loaded reference
+host its maxima moved by more between runs of one tree than between the trees
+with and without the copier.
+
 ### LKL Path (Non-Realtime)
 
 The LKL client request path is declared non-realtime; see `docs/lkl-domain.md`
