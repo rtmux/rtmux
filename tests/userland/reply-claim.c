@@ -30,6 +30,11 @@
  *   bounce, and when the sender's send ends and the thread exits while the
  *   bounce is held. A pin kept back leaves the thread's soul unfreed, which
  *   /sys/kstats shows.
+ * - A send claims the only parked receiver and gives the claim up without a
+ *   delivery, while a long send (beyond the kernel's short buffer) queues
+ *   behind it. The long send must still reach the receiver: no receive comes
+ *   to take it, so the kernel's msg copier copies it, in steps, while both
+ *   wait. Destroyed part way, both must be woken.
  * - The hart that blocks a thread on a mutex lets the mutex's lock go before
  *   it is done with the block. If the thread is woken on another hart and
  *   queued as a sender meanwhile, what the blocking hart does next must leave
@@ -44,10 +49,13 @@
  */
 
 #include <errno.h>
+#include <devctl.h>
+#include <devctl/proc.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <sched.h>
 #include <spawn.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -57,12 +65,15 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/procfs.h>
 #include <sys/rtmux-core.h>
 #include <sys/states.h>
 #include <sys/storage.h>
 #include <sys/wait.h>
 
 #include "test.h"
+#include "../../kernel/include/private/inject.h"
 
 #define WAIT_MS 5000    /* the longest any wait in a case may take */
 #define STALL_MS "3000" /* the stall's own limit, if no destroy ends it */
@@ -493,6 +504,602 @@ out_drain:
 out:
     (void) __connect_detach((uint64_t) coid);
     (void) channel_destroy(chid);
+    (void) test_pin_mask(~0U);
+}
+
+/* A long send queued behind a claim (long_send_behind_claim). */
+#define LONG_SEND_BYTES (1024 * 1024)
+#define LONG_SEND_TIMEOUT_NS 4000000000ULL /* the queued send gives up then */
+
+/* How long the copier is held between two steps for the destroy case, at
+ * most: the hold is meant to end sooner, when the destroy's drain gives the
+ * held job up.
+ */
+#define COPIER_HOLD_MS "10000"
+
+/* Calls in which the kernel's msg copier took up a job of this process's
+ * sender (one per step), since the last xfer-trace; -1 if they could not be
+ * read. Capped at 200.
+ */
+static int xr_copier_steps(void)
+{
+    char arg[8];
+    int n;
+
+    snprintf(arg, sizeof arg, "%u", (unsigned) INJECT_XFER_COPIER);
+    n = inject_run("xfer-stats", arg, NULL);
+    return n == 255 ? -1 : n;
+}
+
+struct long_send {
+    int chid, coid;
+    unsigned char *src, *dst;
+    atomic_int go, done[3]; /* the receiver, the claimer, the long sender */
+    atomic_int send_go;     /* the long sender (a thread) may send */
+    atomic_int pinned;      /* the claimer's pin: 1 done, -1 failed */
+    int rc[3], err[3];
+    struct _msg_info info;
+    bool destroy;           /* the destroy case */
+    bool cross;             /* the long send comes from a child process */
+    atomic_int child;       /* that child's pid, once spawned */
+    int gate;               /* a byte on it lets the child send; -1 */
+    char pid[16];           /* this process's pid, for the child */
+    atomic_int destroy_go; /* the destroyer may go */
+    int destroy_rc, destroy_err;
+};
+
+/* Parks first, and takes whatever send reaches it. */
+static void *long_send_receiver(void *raw)
+{
+    struct long_send *l = raw;
+
+    l->rc[0] = msg_receive(l->chid, l->dst, LONG_SEND_BYTES, &l->info);
+    l->err[0] = errno;
+    atomic_store(&l->done[0], 1);
+    return NULL;
+}
+
+/* Whether the claimer reported it is pinned to its hart (within WAIT_MS). */
+static bool long_send_claimer_pinned(struct long_send *l)
+{
+    for (int ms = 0; ms < WAIT_MS && !atomic_load(&l->pinned); ms++)
+        sleep_ms(1);
+    return atomic_load(&l->pinned) > 0;
+}
+
+/* Claims the parked receiver, is held there, then gives the claim up without a
+ * delivery: an immediate REPLY timeout.
+ */
+static void *long_send_claimer(void *raw)
+{
+    struct long_send *l = raw;
+    uint64_t immediate = 0;
+    char req = 'a', rep = 0;
+
+    /* The stall keeps this hart, the one the case is pinned off. A claimer
+     * that could not move there does not claim: the case gives up.
+     */
+    atomic_store(&l->pinned, test_pin_mask(2) == 0 ? 1 : -1);
+    if (atomic_load(&l->pinned) < 0) {
+        atomic_store(&l->done[1], 1);
+        return NULL;
+    }
+    while (!atomic_load(&l->go))
+        sleep_ms(1);
+    (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL,
+                           &immediate, NULL);
+    l->rc[1] = msg_send(l->coid, &req, 1, &rep, 1);
+    l->err[1] = errno;
+    atomic_store(&l->done[1], 1);
+    return NULL;
+}
+
+/* Finds the receiver claimed and queues: a send far beyond the short buffer, so
+ * only a stepped copy can deliver it.
+ */
+static void *long_send_sender(void *raw)
+{
+    struct long_send *l = raw;
+    uint64_t ns = LONG_SEND_TIMEOUT_NS;
+    char rep = 0;
+
+    (void) test_pin_mask(~2U); /* off the claimer's hart */
+    while (!atomic_load(&l->send_go))
+        (void) sched_yield(); /* started early, sends once the claim is held */
+
+    /* The delivery case bounds a send left stranded; the destroy case's own
+     * wake is the destroy, which a timeout deferred meanwhile would beat.
+     */
+    if (!l->destroy)
+        (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_SEND, NULL, &ns,
+                               NULL);
+    l->rc[2] = msg_send(l->coid, l->src, LONG_SEND_BYTES, &rep, 1);
+    l->err[2] = errno;
+    atomic_store(&l->done[2], 1);
+    return NULL;
+}
+
+/* The long message, the same in the child that sends it and in the check. */
+static void long_send_fill(unsigned char *p)
+{
+    for (size_t i = 0; i < LONG_SEND_BYTES; i++)
+        p[i] = (unsigned char) (i * 31 + (i >> 12));
+}
+
+/* Child (--long-send-child PID CHID): the long send from another process, so
+ * the copier maps its source from a foreign address space. Connected, it says so
+ * on its stdout, sends once a byte arrives on its stdin, and exits 0 once the
+ * send is replied to.
+ */
+int long_send_child(const char *pid_arg, const char *chid_arg)
+{
+    unsigned char *src = mmap(NULL, LONG_SEND_BYTES, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANON, -1, 0);
+    char rep = 0;
+    int coid;
+
+    /* No timeout of its own: the parent's wait bounds the case, and its
+     * cleanup's channel destroy ends a send left stranded.
+     */
+    if (src == MAP_FAILED)
+        return 2;
+    long_send_fill(src);
+    coid = connect_attach(0, atoi(pid_arg), atoi(chid_arg), 0, 0);
+    if (coid == -1)
+        return 3;
+
+    /* Ready (on stdout); the parent opens the gate (stdin) once the receiver
+     * is claimed.
+     */
+    if (write(STDOUT_FILENO, "a", 1) != 1 || read(STDIN_FILENO, &rep, 1) != 1)
+        return 4;
+    return msg_send(coid, src, LONG_SEND_BYTES, &rep, 1) == 0 ? 0 : 1;
+}
+
+/* Wait for *flag to be set, for up to ms milliseconds, without sleeping: for
+ * use while a hold may be on the hart that expires timers.
+ */
+static bool long_send_spin_flag(atomic_int *flag, int ms)
+{
+    struct timespec t0, now;
+
+    (void) clock_gettime(CLOCK_MONOTONIC, &t0);
+    do {
+        if (atomic_load(flag))
+            return true;
+        (void) sched_yield();
+        (void) clock_gettime(CLOCK_MONOTONIC, &now);
+    } while ((now.tv_sec - t0.tv_sec) * 1000 +
+                 (now.tv_nsec - t0.tv_nsec) / 1000000 <
+             ms);
+    return atomic_load(flag) != 0;
+}
+
+/* Start the child that sends the long message, and wait until it is connected
+ * and held at its gate (l->gate).
+ *
+ * Returns whether it got there; a child that started is recorded either way,
+ * for the cleanup to reap.
+ */
+static bool long_send_spawn(struct long_send *l)
+{
+    posix_spawn_file_actions_t actions;
+    char chid[16], ready = 0;
+    char *argv[] = {"syscall_testing", "--long-send-child", l->pid, chid,
+                    NULL};
+    int gate[2], ack[2], rc;
+    pid_t child;
+
+    snprintf(chid, sizeof chid, "%d", l->chid);
+    if (pipe(gate) < 0)
+        return false;
+    if (pipe(ack) < 0) {
+        close(gate[0]);
+        close(gate[1]);
+        return false;
+    }
+    rc = posix_spawn_file_actions_init(&actions);
+    if (!rc) {
+        rc = posix_spawn_file_actions_adddup2(&actions, gate[0], STDIN_FILENO);
+        if (!rc)
+            rc = posix_spawn_file_actions_adddup2(&actions, ack[1],
+                                                  STDOUT_FILENO);
+        if (!rc)
+            rc = posix_spawn_file_actions_addclose(&actions, gate[1]);
+        if (!rc)
+            rc = posix_spawn_file_actions_addclose(&actions, ack[0]);
+        if (!rc)
+            rc = posix_spawn(&child, "/bin/syscall_testing", &actions, NULL,
+                             argv, NULL);
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(gate[0]);
+    close(ack[1]);
+    if (rc) {
+        close(gate[1]);
+        close(ack[0]);
+        return false;
+    }
+    l->gate = gate[1];
+    atomic_store(&l->child, (int) child);
+    while ((rc = (int) read(ack[0], &ready, 1)) < 0 && errno == EINTR)
+        ;
+    close(ack[0]);
+    return rc == 1 && ready == 'a';
+}
+
+/* Waits for the child: its exit status stands for the send's result. */
+static void *long_send_reaper(void *raw)
+{
+    struct long_send *l = raw;
+    pid_t child = atomic_load(&l->child);
+    int status = 0;
+
+    if (test_waitpid(child, &status) != child) {
+        l->rc[2] = -1;
+        l->err[2] = errno;
+    } else {
+        l->rc[2] = WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+        l->err[2] = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    }
+    atomic_store(&l->done[2], 1);
+    return NULL;
+}
+
+/* Whether the main thread of process pid is blocked in state, waiting up to
+ * three seconds for it.
+ */
+static bool long_send_child_blocked(pid_t pid, int state)
+{
+    char path[32];
+    bool found = false;
+    int fd;
+
+    snprintf(path, sizeof path, "/proc/%d", (int) pid);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return false;
+    for (int i = 0; i < 300 && !found; i++) {
+        procfs_status st = {.tid = 1};
+
+        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK ||
+            st.tid != 1)
+            break;
+        found = st.state == state;
+        if (!found)
+            sleep_ms(10);
+    }
+    close(fd);
+    return found;
+}
+
+/* Destroys the case's channel when told to, which can then wait for a held
+ * hart. Started ahead: creating a thread needs roottask, which may itself be
+ * waiting for that hart (a watcher's exit) once the copier is held.
+ */
+static void *long_send_destroyer(void *raw)
+{
+    struct long_send *l = raw;
+
+    /* A spin, not a sleep: the hart the copier is held on may be the one that
+     * expires timers, and a sleep would then last as long as the hold.
+     */
+    while (!atomic_load(&l->destroy_go))
+        (void) sched_yield();
+    l->destroy_rc = channel_destroy(l->chid);
+    l->destroy_err = errno;
+    return NULL;
+}
+
+/* The receiver parks; a send claims it and is held in the window after its
+ * pick; a long send then finds the receiver claimed and queues. The claim ends
+ * without a delivery (the claimer's immediate REPLY timeout). Nothing else
+ * comes: the long send must reach the parked receiver anyway, copied in steps
+ * by the kernel's msg copier while both wait. With destroy set, the copier is
+ * held between two steps of the job and the channel destroyed: both waits must
+ * end with ESRCH, without another copier step.
+ */
+enum long_send_case { LONG_SEND_LOCAL, LONG_SEND_CROSS, LONG_SEND_DESTROY };
+
+static void long_send_behind_claim(const char *pid, enum long_send_case which)
+{
+    const bool destroy = which == LONG_SEND_DESTROY;
+    const bool cross = which == LONG_SEND_CROSS;
+    const char *name = destroy ? "long_send_destroyed_midway"
+                       : cross ? "long_send_behind_claim cross-process"
+                               : "long_send_behind_claim";
+    struct stall_watch watch = {.pid = -1}, held = {.pid = -1};
+    pthread_t td;
+    bool destroying = false;
+    struct long_send *l;
+    pthread_t tr, ta, tb;
+    bool started[3] = {false, false, false}, all_done = true;
+    char tid[24], child[16], detail[160], detail2[96];
+    bool cross_ready = false;
+    int steps = -1;
+
+    /* The claimer's hart is held by its stall, and in the destroy case the
+     * copier's by its hold and maybe another by the destroy waiting for that
+     * hart's grace period: the case runs on the rest.
+     */
+    if (sysconf(_SC_NPROCESSORS_ONLN) < (destroy ? 4 : 2)) {
+        test_skip(name, destroy ? "needs four harts" : "needs two harts");
+        return;
+    }
+
+    /* One context per case, left allocated if a thread of it never returns:
+     * that thread may still use it.
+     */
+    l = calloc(1, sizeof *l);
+    if (!l) {
+        test_fail(name, "no memory for the case");
+        return;
+    }
+    l->chid = l->coid = l->gate = -1;
+    l->destroy = destroy;
+    l->cross = cross;
+    snprintf(l->pid, sizeof l->pid, "%s", pid);
+    l->src = mmap(NULL, LONG_SEND_BYTES, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANON, -1, 0);
+    l->dst = mmap(NULL, LONG_SEND_BYTES, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (l->src == MAP_FAILED || l->dst == MAP_FAILED ||
+        test_pin_mask(~2U) != 0 ||
+        !test_chan_open(0, &l->chid, &l->coid)) {
+        test_fail(name, "buffer, pin or channel setup failed");
+        goto out;
+    }
+    long_send_fill(l->src);
+
+    started[0] = pthread_create(&tr, NULL, long_send_receiver, l) == 0;
+    started[1] =
+        started[0] && pthread_create(&ta, NULL, long_send_claimer, l) == 0;
+    if (started[1])
+        snprintf(tid, sizeof tid, "%u", (unsigned) ta);
+    /* To destroy the channel with the copy part way, hold the copier the first
+     * time it puts the job back between two steps: armed before anything is
+     * claimed (each inject call is a spawn, slower than the hold on the claim
+     * that the job waits behind). While armed, it also ends each step of the job
+     * at its first read of the clock, so the job is put back however fast the
+     * hart copies.
+     */
+    if (destroy && inject_run("stall-copier", pid, COPIER_HOLD_MS) != 0) {
+        test_fail(name, "inject refused to hold the copier");
+        atomic_store(&l->go, 1);
+        goto out;
+    }
+    if (destroy && stall_watch_start_spin(&held, "copier") != 0) {
+        test_fail(name, "the copier hold could not be watched");
+        (void) inject_run("site-release", "copier", NULL);
+        atomic_store(&l->go, 1);
+        goto out;
+    }
+    /* The child starts and connects now, held at its gate, so its copier steps
+     * are counted (for its pid) before the claim is held.
+     */
+    if (cross) {
+        cross_ready = long_send_spawn(l);
+        if (atomic_load(&l->child) > 0) {
+            started[2] =
+                pthread_create(&tb, NULL, long_send_reaper, l) == 0;
+            if (!started[2]) {
+                int status;
+
+                /* No reaper: let the child go and reap it here. */
+                close(l->gate);
+                l->gate = -1;
+                (void) test_waitpid(atomic_load(&l->child), &status);
+            }
+        }
+        snprintf(child, sizeof child, "%d", atomic_load(&l->child));
+    }
+    if (!started[1] || !long_send_claimer_pinned(l) ||
+        (cross && !(cross_ready && started[2])) ||
+        !test_thread_blocked(tr, STATE_RECEIVE) ||
+        inject_run("xfer-trace", cross ? child : pid, NULL) != 0 ||
+        inject_run("stall-send-pick", pid, tid) != 0) {
+        test_fail(name, "the receiver did not park, or inject refused to arm");
+        atomic_store(&l->go, 1);
+        goto out;
+    }
+
+    /* The long sender (a thread) and the destroyer exist before the claim's
+     * bounded hold, and its watcher, start: nothing the case does once the
+     * hold is on waits for a new thread.
+     */
+    if ((!cross &&
+         !(started[2] = pthread_create(&tb, NULL, long_send_sender, l) == 0)) ||
+        (destroy && !(destroying = pthread_create(&td, NULL,
+                                                  long_send_destroyer, l) == 0))) {
+        test_fail(name, "the long sender or the destroyer could not be started");
+        (void) inject_run("site-release", "send-pick", NULL);
+        atomic_store(&l->go, 1);
+        goto out;
+    }
+    if (stall_watch_start(&watch, "send-pick") != 0) {
+        test_fail(name, "the claiming send's hold could not be watched");
+        (void) inject_run("site-release", "send-pick", NULL);
+        atomic_store(&l->go, 1);
+        goto out;
+    }
+    atomic_store(&l->go, 1);
+    if (!stall_watch_entered(&watch)) {
+        test_fail(name, "the claiming send never reached the injected window");
+        goto out;
+    }
+
+    /* The receiver is claimed: the long send queues behind the claim. */
+    if (cross) {
+        bool opened = write(l->gate, "g", 1) == 1;
+
+        close(l->gate);
+        l->gate = -1;
+        if (!opened ||
+            !long_send_child_blocked(atomic_load(&l->child), STATE_SEND)) {
+            test_fail(name, "the child's long send did not queue");
+            goto out;
+        }
+    } else {
+        atomic_store(&l->send_go, 1);
+        if (!test_thread_blocked(tb, STATE_SEND)) {
+            test_fail(name, "the long send did not queue");
+            goto out;
+        }
+    }
+
+    /* The claim is given up now. The watcher is reaped at the end: in the
+     * destroy case reaping it can wait for a grace period on the hart the
+     * copier hold is about to take. The copier hold's watcher, started long
+     * before, polls from here on, so its time is the copier's to take the hold.
+     */
+    if (destroy && stall_watch_go(&held) != 0) {
+        test_fail(name, "the copier hold watcher did not start");
+        goto out;
+    }
+    stall_watch_release(&watch);
+
+    if (destroy) {
+        int later_steps;
+
+        if (!stall_watch_entered(&held)) {
+            test_fail(name, "the copier never held the job between steps");
+            goto out;
+        }
+
+        /* The job sits between two steps with both ends claimed and no copier
+         * step running. The destroy's drains must give it up and end both
+         * waits; the destroy itself then waits for the held hart to pass a
+         * grace period, so it runs on a thread of its own. The hold may be on
+         * the hart that expires timers, so nothing here sleeps until it ends:
+         * the watcher and the destroyer poll, and so does this wait.
+         */
+        atomic_store(&l->destroy_go, 1);
+        if (destroying && long_send_spin_flag(&l->done[0], WAIT_MS) &&
+            long_send_spin_flag(&l->done[2], WAIT_MS)) {
+            snprintf(detail, sizeof detail,
+                     "receive rc=%d errno=%d, long send rc=%d errno=%d",
+                     l->rc[0], l->err[0], l->rc[2], l->err[2]);
+            check(l->rc[0] == -1 && l->err[0] == ESRCH && l->rc[2] == -1 &&
+                      l->err[2] == ESRCH,
+                  name, detail);
+        } else {
+            test_fail(name, "a thread stayed blocked after the destroy");
+        }
+        stall_watch_finish(&held);
+
+        /* The hold ended because the destroy gave the queued job up, not on
+         * its time running out: the job was given up while the copier still
+         * held it, between two steps.
+         */
+        check(inject_run("site-wait", "copier-cancelled", NULL) == 0,
+              "long_send_destroyed_midway ended within the hold",
+              "the copier hold ran out before the destroy gave the job up");
+        if (destroying) {
+            (void) pthread_join(td, NULL);
+            snprintf(detail, sizeof detail, "destroy rc=%d errno=%d",
+                     l->destroy_rc, l->destroy_err);
+            check(l->destroy_rc == 0, "long_send_destroyed_midway destroyed",
+                  detail);
+            if (l->destroy_rc == 0)
+                l->chid = -1;
+        }
+
+        /* The copier took the job up once, for the step it was held after,
+         * and never again, however long the waits took: the destroy gave the
+         * held job up. A job the destroy left queued would be taken up once
+         * more when the hold ended, to find the destroy and give itself up
+         * only then. (xfer-trace zeroed the count before the job.)
+         */
+        later_steps = xr_copier_steps();
+        snprintf(detail, sizeof detail, "copier took the job up %d times",
+                 later_steps);
+        check(later_steps == 1,
+              "long_send_destroyed_midway gave the held job up", detail);
+        goto out;
+    }
+
+    /* A copy from another address space maps the source a page at a time. */
+    if (!test_wait_flag(&l->done[0], 1, cross ? 4 * WAIT_MS : WAIT_MS)) {
+        bool sent = atomic_load(&l->done[2]);
+
+        steps = xr_copier_steps();
+        snprintf(detail, sizeof detail,
+                 "the long send stayed queued beside the parked receiver "
+                 "(copier steps %d, send %s rc %d err %d)",
+                 steps, sent ? "ended" : "pending", sent ? l->rc[2] : 0,
+                 sent ? l->err[2] : 0);
+        test_fail(name, detail);
+        goto out;
+    }
+    steps = xr_copier_steps();
+    snprintf(detail, sizeof detail,
+             "receive rc=%d errno=%d msglen=%u srcmsglen=%u, copier steps=%d",
+             l->rc[0], l->err[0], (unsigned) l->info.msglen,
+             (unsigned) l->info.srcmsglen, steps);
+    check(l->rc[0] > 0 && l->info.msglen == LONG_SEND_BYTES &&
+              l->info.srcmsglen == LONG_SEND_BYTES &&
+              memcmp(l->src, l->dst, LONG_SEND_BYTES) == 0,
+          name, detail);
+    /* Copied by the copier: at least one of its calls took the job up (the
+     * lanes' 1 MiB takes many, a step being XFER_BUDGET_US of work).
+     */
+    snprintf(detail2, sizeof detail2, "%s copied by the copier", name);
+    check(steps >= 1, detail2, detail);
+    if (test_wait_flag(&l->done[1], 1, WAIT_MS)) {
+        snprintf(detail, sizeof detail, "claimer rc=%d errno=%d", l->rc[1],
+                 l->err[1]);
+        snprintf(detail2, sizeof detail2, "%s claimer timed out", name);
+        check(l->rc[1] == -1 && l->err[1] == ETIMEDOUT, detail2, detail);
+    } else {
+        test_fail(name, "the claiming send did not return");
+    }
+    if (l->rc[0] > 0)
+        (void) msg_reply(l->rc[0], 0, NULL, 0);
+    if (test_wait_flag(&l->done[2], 1, WAIT_MS)) {
+        snprintf(detail, sizeof detail, "long send rc=%d errno=%d", l->rc[2],
+                 l->rc[2] == -1 ? l->err[2] : 0);
+        snprintf(detail2, sizeof detail2, "%s replied", name);
+        check(l->rc[2] == 0, detail2, detail);
+    } else {
+        test_fail(name, "the long send did not return");
+    }
+out:
+    /* Both watchers let their holds go before the destroyer runs or is joined:
+     * a destroy can wait for a grace period on a held hart.
+     */
+    stall_watch_release(&held);
+    stall_watch_release(&watch);
+    atomic_store(&l->send_go, 1); /* a sender held back sends, and fails */
+    if (l->gate >= 0)
+        close(l->gate); /* the child sees the end and exits */
+    if (destroying && !atomic_load(&l->destroy_go)) {
+        atomic_store(&l->destroy_go, 1); /* it destroys the channel */
+        (void) pthread_join(td, NULL);
+        if (l->destroy_rc == 0)
+            l->chid = -1;
+    }
+    stall_watch_finish(&held); /* safe unstarted or finished */
+    stall_watch_finish(&watch);
+    if (l->chid >= 0)
+        (void) channel_destroy(l->chid);
+    if (l->coid >= 0)
+        (void) __connect_detach((uint64_t) l->coid);
+    for (unsigned i = 0; i < 3; i++) {
+        if (!started[i])
+            continue;
+        if (!test_wait_flag(&l->done[i], 1, WAIT_MS)) {
+            all_done = false;
+            continue;
+        }
+        (void) pthread_join(i == 0 ? tr : i == 1 ? ta : tb, NULL);
+    }
+    if (all_done) {
+        if (l->src != MAP_FAILED)
+            (void) munmap(l->src, LONG_SEND_BYTES);
+        if (l->dst != MAP_FAILED)
+            (void) munmap(l->dst, LONG_SEND_BYTES);
+        free(l);
+    }
     (void) test_pin_mask(~0U);
 }
 
@@ -1831,6 +2438,9 @@ int test_reply_claim(void)
     reply_detached_connection(pid);
     claim_release_keeps_wake(pid);
     send_skips_woken_notification_receiver(pid);
+    long_send_behind_claim(pid, LONG_SEND_LOCAL);
+    long_send_behind_claim(pid, LONG_SEND_CROSS);
+    long_send_behind_claim(pid, LONG_SEND_DESTROY);
     reply_unblock_race(pid);
     imto_pin_saturated(pid);
     imto_sender_exits(pid);

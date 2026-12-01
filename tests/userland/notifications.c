@@ -692,7 +692,9 @@ int kstats_wait(int fd, const char *key, long want, int at_least, long *v)
 
 /* Keep the observer alive through the injected window: reaping it can wait
  * for an RCU grace period on the stalled hart. */
-int stall_watch_start(struct stall_watch *watch, const char *site)
+static int stall_watch_start_cmd(struct stall_watch *watch,
+                                 const char *cmd,
+                                 const char *site)
 {
     int events[2], commands[2];
     watch->pid = watch->last_pid = -1;
@@ -722,7 +724,7 @@ int stall_watch_start(struct stall_watch *watch, const char *site)
         if (!rc)
             rc = posix_spawn_file_actions_addclose(&actions, commands[1]);
         if (!rc) {
-            char *argv[] = {"inject", "site-watch", (char *) site, NULL};
+            char *argv[] = {"inject", (char *) cmd, (char *) site, NULL};
             rc = posix_spawn(&watch->pid, "/bin/inject", &actions, NULL, argv,
                              NULL);
         }
@@ -749,6 +751,31 @@ int stall_watch_start(struct stall_watch *watch, const char *site)
         return -1;
     }
     return 0;
+}
+
+int stall_watch_start(struct stall_watch *watch, const char *site)
+{
+    return stall_watch_start_cmd(watch, "site-watch", site);
+}
+
+/* As stall_watch_start, polling without sleeping: for a hold that may be on the
+ * hart that expires timers, which would stretch every sleep until it ends. The
+ * watcher waits for stall_watch_go before it polls and its time starts.
+ */
+int stall_watch_start_spin(struct stall_watch *watch, const char *site)
+{
+    return stall_watch_start_cmd(watch, "site-watch-spin", site);
+}
+
+/* Start the polling of a watcher started by stall_watch_start_spin. */
+int stall_watch_go(struct stall_watch *w)
+{
+    ssize_t n = -1;
+
+    if (w->pid > 0 && w->release >= 0)
+        while ((n = write(w->release, "g", 1)) < 0 && errno == EINTR)
+            ;
+    return n == 1 ? 0 : -1;
 }
 
 void stall_watch_release(struct stall_watch *w)

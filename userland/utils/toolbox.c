@@ -151,7 +151,8 @@ static const struct toolbox_applet applets[] = {
      "inject spin-irqoff HART MS | spin-console HART MS | hang-hart HART | "
      "fail-alloc POOL PID | fail-turnstile PID | site-wait SITE | site-status "
      "SITE | site-release "
-     "SITE | site-watch imto-disarm | disarm-imto | imto-arm-is PID | "
+     "SITE | site-watch-spin SITE | site-watch imto-disarm | disarm-imto | "
+     "imto-arm-is PID | "
      "imto-disarmed | check-stall-arm SITE | check-snapshot | alloc-status | "
      "fail-sched-set PID COUNT | sched-set-status | "
      "sched-set-displaced MIN | stall-lock PID MS | "
@@ -179,7 +180,7 @@ static const struct toolbox_applet applets[] = {
      "stall-timer-settime PID MS | stall-notification-lend PID MS | "
      "stall-stop PID MS | stall-send-handoff PID MS | "
      "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "
-     "stall-send-lend PID MS | "
+     "stall-send-lend PID MS | stall-copier PID MS | "
      "stall-block-release PID TID MS | "
      "block-release-sender PID TID [repair] | "
      "xfer-trace PID | xfer-stats N | "
@@ -3159,6 +3160,16 @@ static int prio_settle_min_what(const char *name)
     return -1;
 }
 
+/* One byte of a site watcher's report on stdout, retried if interrupted. */
+static bool watch_put(char c)
+{
+    ssize_t n;
+
+    while ((n = write(STDOUT_FILENO, &c, 1)) < 0 && errno == EINTR)
+        ;
+    return n == 1;
+}
+
 static int inject_call(unsigned op, uint64_t a0, uint64_t a1)
 {
     struct kcall_args_debug_inject args = {.op = op, .arg0 = a0, .arg1 = a1};
@@ -3841,6 +3852,7 @@ static int applet_inject(int argc, char **argv)
                                                                           : 3;
     } else if (argc == 3 && (!strcmp(argv[1], "site-wait") ||
                              !strcmp(argv[1], "site-watch") ||
+                             !strcmp(argv[1], "site-watch-spin") ||
                              !strcmp(argv[1], "site-status") ||
                              !strcmp(argv[1], "site-release"))) {
         static const char *const names[] = {
@@ -3880,12 +3892,14 @@ static int applet_inject(int argc, char **argv)
             [STALL_EXIT_FLAG] = "exit-flag",
             [STALL_VECTOR_GROW] = "vector-grow",
             [STALL_SEND_LEND] = "send-lend",
+            [STALL_COPIER] = "copier",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
             [INJECT_SITE_IMTO_RELEASED] = "imto-released",
             [INJECT_SITE_RECHECK_RELEASED] = "recheck-released",
             [INJECT_SITE_IRQ_DISPATCH_RELEASED] = "irq-dispatch-released",
+            [INJECT_SITE_COPIER_CANCELLED] = "copier-cancelled",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -3903,19 +3917,54 @@ static int applet_inject(int argc, char **argv)
             rc = inject_call(INJECT_OP_SITE_STATUS, site, 0);
             return rc < 0 ? 4 : rc == 1 ? 0 : rc == 0 ? 3 : 4;
         }
-        bool watch = !strcmp(argv[1], "site-watch");
-        if (watch && write(STDOUT_FILENO, "R", 1) != 1)
+        bool spin = !strcmp(argv[1], "site-watch-spin");
+        bool watch = spin || !strcmp(argv[1], "site-watch");
+        if (watch && !watch_put('R'))
             return 1;
-        for (unsigned i = 0; i < INJECT_SPIN_MAX_MS; i++) {
-            rc = inject_call(INJECT_OP_SITE_STATUS, site, 0);
-            if (rc)
-                break;
-            (void) nanosleep(&(struct timespec) {.tv_nsec = 1000000}, NULL);
+        if (spin) {
+            /* Polled without sleeping, for a hold that may be on the hart that
+             * expires timers: the clock is read, not waited on. The poll and
+             * its time start on a byte from stdin; its end there skips it.
+             */
+            struct timespec t0, now;
+            char go;
+            ssize_t n;
+
+            rc = 0;
+            while ((n = read(STDIN_FILENO, &go, 1)) < 0 && errno == EINTR)
+                ;
+            if (n == 1) {
+                (void) clock_gettime(CLOCK_MONOTONIC, &t0);
+                do {
+                    rc = inject_call(INJECT_OP_SITE_STATUS, site, 0);
+                    if (rc)
+                        break;
+                    (void) sched_yield();
+                    (void) clock_gettime(CLOCK_MONOTONIC, &now);
+                } while ((now.tv_sec - t0.tv_sec) * 1000 +
+                             (now.tv_nsec - t0.tv_nsec) / 1000000 <
+                         INJECT_SPIN_MAX_MS);
+                if (!rc) /* what the last yield may have let happen */
+                    rc = inject_call(INJECT_OP_SITE_STATUS, site, 0);
+            }
+        } else {
+            for (unsigned i = 0; i < INJECT_SPIN_MAX_MS; i++) {
+                rc = inject_call(INJECT_OP_SITE_STATUS, site, 0);
+                if (rc)
+                    break;
+                struct timespec ms = {.tv_nsec = 1000000};
+
+                while (nanosleep(&ms, &ms) < 0 && errno == EINTR)
+                    ; /* a whole millisecond per attempt */
+            }
+            if (!rc) /* what the last sleep may have let happen */
+                rc = inject_call(INJECT_OP_SITE_STATUS, site, 0);
         }
         if (watch) {
             char done;
-            if (write(STDOUT_FILENO, rc == 1 ? "Y" : "N", 1) == 1)
-                (void) read(STDIN_FILENO, &done, 1);
+            if (watch_put(rc == 1 ? 'Y' : 'N'))
+                while (read(STDIN_FILENO, &done, 1) < 0 && errno == EINTR)
+                    ;
             if (disarm_watch)
                 (void) inject_call(INJECT_OP_DISARM_IMTO, 0, 0);
             else
@@ -4190,6 +4239,9 @@ static int applet_inject(int argc, char **argv)
                          grow_ms << 32 | flag_ms);
     } else if (argc == 4 && !strcmp(argv[1], "stall-send-lend")) {
         rc = inject_call(INJECT_OP_STALL_SEND_LEND, strtoul(argv[2], NULL, 0),
+                         strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-copier")) {
+        rc = inject_call(INJECT_OP_STALL_COPIER, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "stall-stop")) {
         rc = inject_call(INJECT_OP_STALL_STOP, strtoul(argv[2], NULL, 0),
