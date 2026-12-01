@@ -82,6 +82,7 @@ void avoid_ram(paddr_t, size_t size);
 void add_ram(paddr_t start, uint64_t size);
 paddr_t alloc_ram(paddr_t addr, paddr_t size, unsigned align);
 paddr_t calloc_ram(size_t size, unsigned align);
+void close_ram(void);
 void reserve_ram(unsigned size, unsigned align, unsigned pagesize);
 paddr_t ram_top(void);
 paddr_t ram_bytes(void);

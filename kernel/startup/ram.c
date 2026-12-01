@@ -26,6 +26,14 @@ struct avoid_entry {
 };
 
 static int sysram_added;
+
+/* Set once write_syspage_memory() has copied the syspage out. The published
+ * asinfo no longer follows the local lists, so alloc_ram (and so calloc_ram),
+ * avoid_ram and add_ram crash after that: an allocation or reservation would
+ * stay in the published sysram and be handed out again, and added RAM would
+ * never reach it.
+ */
+static int ram_closed;
 static paddr_t ws_early_next;
 static paddr_t temp_syspage = NULL_PADDR;
 
@@ -318,6 +326,10 @@ paddr_t alloc_ram(paddr_t addr, paddr_t size, unsigned align)
     LOGF_T("alloc_ram(%lx, %lx, %d) => ", (paddr64_t) addr, (paddr64_t) size,
            align);
 
+    if (ram_closed)
+        crash("alloc_ram(%lx, %lx) after the syspage was written\n",
+              (paddr64_t) addr, (paddr64_t) size);
+
     if (addr == NULL_PADDR) {
         addr = find_ram(size, align, 0, 0);
         if (addr == NULL_PADDR) {
@@ -411,6 +423,15 @@ paddr_t calloc_ram(size_t size, unsigned align)
 }
 
 /**
+ * \brief Forbid further alloc_ram(), avoid_ram() and add_ram() calls; the
+ *        syspage has been written out.
+ */
+void close_ram(void)
+{
+    ram_closed = 1;
+}
+
+/**
  * \brief Call add_mem() and TODO
  */
 void add_ram(paddr_t start, uint64_t size)
@@ -418,6 +439,10 @@ void add_ram(paddr_t start, uint64_t size)
     unsigned mem;
 
     /* LOGF_T("%s: %#p, size %#lx\n", __func__, start, size); */
+
+    if (ram_closed)
+        crash("add_ram(%lx, %lx) after the syspage was written\n",
+              (paddr64_t) start, (paddr64_t) size);
 
     if (lsp.asinfo.size == 0) {
         mem = as_default();
@@ -514,6 +539,10 @@ void avoid_ram(paddr_t start, size_t size)
     struct avoid_entry *avoid;
 
     LOGF_T("%s (%#p, %#x)\n", __func__, start, size);
+
+    if (ram_closed)
+        crash("avoid_ram(%lx, %lx) after the syspage was written\n",
+              (paddr64_t) start, (paddr64_t) size);
 
     if (!avoid_list) {
         ws_init();

@@ -606,7 +606,9 @@ Options:
                     soak (the full suite in laps under rt-abuse's periodic task,
                     with a resource census every minute, for --hours or
                     --minutes, or for --laps laps; scripts/soak-check.py),
-                    pci-nvme-smoke, rt-check, leak-gate (opt-in killspawn + laps),
+                    pci-nvme-smoke, boot-guard-split (boot with 512 MiB, where
+                    the ksys stack guard page splits a megapage),
+                    rt-check, leak-gate (opt-in killspawn + laps),
                     version-skew (kernel and initramfs from two trees; expects one
                     "version skew:" line),
                     rt-check-instr (rt-check with CONFIG_INSTRUMENTATION=y),
@@ -1880,7 +1882,8 @@ if [ "$STRESS" -eq 1 ]; then
 fi
 
 # PASS markers are fixed strings (grep -F) unless a mode sets PASS_GREP=-E for a
-# regex (boot/pci-nvme-smoke's '^login:', sh-posix's anchored suite marker).
+# regex (the '^login:' of boot, boot-guard-split and pci-nvme-smoke, sh-posix's
+# anchored suite marker).
 PASS_GREP=-F
 case "$MODE" in
     syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm|crash-storm|rt-abuse|soak)
@@ -2331,6 +2334,22 @@ case "$MODE" in
         PASS_GREP=-E
         FAIL_MARKER='*** /usr unavailable'
         MODE_ARG=''
+        ;;
+    boot-guard-split)
+
+        # boot with 512 MiB: the boot heap (RAM/32) then reaches past the 4K
+        # heap-tail mapping, so kernel_init's ksys stack guard page splits a
+        # megapage after startup wrote out the syspage. The split table must
+        # come from the kernel heap; alloc_ram there crashes (it would also be
+        # handed out as sysram). kernel_guard_page's split line is required
+        # too, so a layout change that ends the split fails the mode. run_one
+        # gives it boot's timeout handling and /usr-before-login check.
+        BEGIN_MARKER='Mounting '
+        PASS_MARKER='^login:'
+        PASS_GREP=-E
+        FAIL_MARKER='*** /usr unavailable'
+        MODE_ARG=''
+        export EMU_MEM_MB=512
         ;;
     pci-nvme-smoke)
         BEGIN_MARKER='Probing for NVMe'
@@ -3391,11 +3410,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         rc=0
     fi
 
-    # boot and pci-nvme-smoke never exit the guest (they idle at login:), so a
-    # timeout (rc=124) is expected once the pass marker is in the log; tolerate
-    # it for both and fall through to the login-in-log check below.
+    # boot, boot-guard-split and pci-nvme-smoke never exit the guest (they idle
+    # at login:), so a timeout (rc=124) is expected once the pass marker is in
+    # the log; tolerate it for all three and fall through to the login-in-log
+    # check below.
     if [ "$rc" -ne 0 ] &&
-       { { [ "$MODE" != "boot" ] && [ "$NVME_SMOKE" -ne 1 ]; } ||
+       { { [ "$MODE" != "boot" ] && [ "$MODE" != "boot-guard-split" ] &&
+           [ "$NVME_SMOKE" -ne 1 ]; } ||
          [ "$rc" -ne 124 ]; }; then
         if [ "$rc" -eq 124 ]; then
             echo "  FAIL     ${MODE} timed out after ${TIMEOUT}s"
@@ -3560,7 +3581,8 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             ;;
     esac
 
-    if [ "$MODE" = "boot" ] || [ "$NVME_SMOKE" -eq 1 ]; then
+    if [ "$MODE" = "boot" ] || [ "$MODE" = "boot-guard-split" ] ||
+       [ "$NVME_SMOKE" -eq 1 ]; then
         if grep -q 'login:.*romfs:' "$log"; then
             echo "  FAIL     ${MODE} log interleaves login prompt with romfs mount output"
             grep -n 'login:.*romfs:' "$log" | tail -n 5
@@ -3786,6 +3808,11 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             "smp: ${CPUS} harts online[[:space:]]*$" \
             '\[ Welcome to RTMux \]' \
             'dev-nvme: interrupt_attach_thread\(vector=[0-9]+\) failed: Invalid argument' || return 1
+    fi
+
+    if [ "$MODE" = "boot-guard-split" ]; then
+        require_log_patterns "$log" "guard page split" \
+            'kernel_guard_page: split a level-1 leaf at ffffffc[0-9a-f]+' || return 1
     fi
 
     if [ "$MODE" = "startup-crash" ]; then
