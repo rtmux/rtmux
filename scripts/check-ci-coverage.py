@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Fail when a test or gate target in the Makefile is not run by any workflow.
+"""Fail when a test or gate target in the Makefile is not run on every pull request.
 
 Every `check-*` and `host-*` target, plus the standalone gates listed in
-EXTRA, must be run by .github/ (named in a workflow or the setup action, or
-reached from a named target through Makefile prerequisites and recursive
-$(MAKE) calls), or carry an entry in WAIVERS saying why CI does not run it.  A
-waiver for a target that is now covered, or that no longer exists, is itself an
-error, so the list cannot rot.
+EXTRA, must be run by a workflow that a push or pull request triggers, or carry
+an entry in WAIVERS saying why CI does not run it.  A target counts as run when
+a `make` command in a `run:` step names it (matrix values and local composite
+actions are expanded), or when such a target reaches it through Makefile
+prerequisites and recursive $(MAKE) calls.  Other words in the workflow text,
+such as job ids, `needs:` and descriptions, are not commands and never count.
+
+A leg that cannot fail the workflow (`continue-on-error`, or a job or step with
+an `if:` condition) is non-blocking.  A target that only non-blocking legs run
+must be listed in EXPERIMENTAL with the reason, so a leg that is never promoted
+stays visible.  Scheduled and manual workflows do not count at all.  An entry in
+WAIVERS or EXPERIMENTAL that no longer matches what CI does is itself an error,
+so the lists cannot rot.
 
 The same holds for every QEMU mode in scripts/qemu-modes.txt: a covered target
 must run it (`--mode X` in its recipe, a mode list it loops over, or a script it
@@ -46,6 +54,26 @@ WAIVERS = {
     "verify": "needs an opam Frama-C switch; see formal/framac/README.md",
     "check-trace-overhead": "compares timer-jitter runs and needs a quiet host; shared runners flake",
     "check-lkl-iommu-live": "needs QEMU with riscv-iommu-sys; the Ubuntu 24.04 runner ships 8.2",
+    "check-laps": "repeats one suite mode for many laps; laps.yml runs it nightly",
+    "check-soak": "runs for hours; soak.yml runs it on a self-hosted runner when one is named",
+}
+
+# Targets only non-blocking legs run, with the reason the leg cannot gate yet.
+# Remove an entry when its leg is promoted; the check fails until then.
+EXPERIMENTAL = {
+    "check-smp-invariants": "the 8-hart guest starves on a 4 vCPU runner and has stalled in ipc-contention",
+    "check-lock-debug": "boots 8 harts with both debug configurations, as smp-invariants does",
+    "check-guest-misc": "promote once the serial-unblock handshake has held on runners",
+    "check-hart-watchdog": "stalls harts on purpose; debug-inject's wait_rewait case still fails at times",
+    "check-leak-gate": "runs the suite three times; the timer storm has a wall-clock deadline",
+    "check-lkl-trace": "the traced LKL guests hit their timeout on a 4 vCPU runner while still progressing",
+    "check-rt-abuse": "the lateness behind the ordered events is timing on a shared runner",
+    "check-rt-extra": "realtime modes with sub-second windows",
+    "check-rt-instr": "the teardown-span ratio is a timing comparison inside one boot",
+    "check-serial-priority": "bounds Ctrl-C to 100 ms of wall clock",
+    "check-spawn-storm": "has hit its 600 s timeout on a runner",
+    "check-trace-modes": "rebuilds an instrumented kernel per mode",
+    "tty-smoke": "drives the console by wall-clock waits",
 }
 
 
@@ -191,39 +219,179 @@ def reachable(graph, roots):
     return seen
 
 
-def workflow_text():
-    """Workflow text minus comments (whole-line and trailing) and step names, which
-    only describe."""
-    parts = []
-    for path in sorted((ROOT / ".github").rglob("*.yml")):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            stripped = line.lstrip(" -")
-            if stripped.startswith(("#", "name:")):
+GATING_EVENTS = {"push", "pull_request", "pull_request_target", "merge_group"}
+BLOCKING, NONBLOCKING = "blocking", "non-blocking"
+MATRIX_REF = re.compile(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}")
+ANY_EXPR = re.compile(r"\$\{\{.*?\}\}")
+
+
+def load_yaml(path):
+    try:
+        import yaml
+    except ImportError:
+        raise SystemExit("check-ci-coverage: needs PyYAML (apt install python3-yaml)")
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+
+def triggers(doc):
+    on = doc.get("on", doc.get(True))  # YAML 1.1 reads a bare `on` key as True
+    if isinstance(on, str):
+        return {on}
+    return set(on or ())
+
+
+def matrix_entries(job):
+    """One dict per leg, by GitHub's rules: the cross product of the axes less
+    the `exclude` matches; an `include` entry extends every leg whose axis values
+    it does not overwrite, or becomes a leg of its own when it fits none."""
+    matrix = (job.get("strategy") or {}).get("matrix")
+    if not isinstance(matrix, dict):
+        return [{}]
+    axes = {k: v if isinstance(v, list) else [v]
+            for k, v in matrix.items() if k not in ("include", "exclude")}
+    entries = [{}]
+    for key, values in axes.items():
+        entries = [dict(e, **{key: v}) for e in entries for v in values]
+    for ex in matrix.get("exclude") or ():
+        entries = [e for e in entries if any(e.get(k) != v for k, v in ex.items())]
+    if not axes:
+        entries = []
+    added = []
+    for inc in matrix.get("include") or ():
+        fits = [e for e in entries if all(e[k] == v for k, v in inc.items() if k in axes)]
+        for e in fits:
+            e.update(inc)
+        if not fits:
+            added.append(dict(inc))
+    return entries + added or [{}]
+
+
+def expand(value, entry):
+    """Substitute matrix references; any other expression becomes a blank."""
+    text = MATRIX_REF.sub(lambda m: str(entry.get(m.group(1), "")), str(value))
+    return ANY_EXPR.sub(" ", text)
+
+
+def truthy(value, entry):
+    """continue-on-error is true, or a matrix reference that is true for this leg."""
+    if isinstance(value, bool):
+        return value
+    refs = re.findall(r"\bmatrix\.([\w-]+)", str(value))
+    if refs:
+        return any(entry.get(r) in (True, "true") for r in refs)
+    return str(value).strip() not in ("", "false")
+
+
+def step_commands(steps, entry, blocking, out, depth=0):
+    for step in steps or ():
+        live = blocking and "if" not in step and not truthy(step.get("continue-on-error", False),
+                                                            entry)
+        if "run" in step:
+            out.append((expand(step["run"], entry), BLOCKING if live else NONBLOCKING))
+        uses = str(step.get("uses", ""))
+        if uses.startswith("./.github/actions/") and depth < 3:
+            action = ROOT / uses[2:] / "action.yml"
+            if action.exists():
+                runs = load_yaml(action).get("runs") or {}
+                step_commands(runs.get("steps"), entry, live, out, depth + 1)
+
+
+def workflow_commands():
+    """[(shell text, BLOCKING or NONBLOCKING)] for every command a push or pull
+    request runs; a reusable workflow is read through the job that calls it."""
+    out = []
+
+    def jobs(doc, blocking, depth=0):
+        for job in (doc.get("jobs") or {}).values():
+            for entry in matrix_entries(job):
+                live = (blocking and "if" not in job
+                        and not truthy(job.get("continue-on-error", False), entry))
+                uses = str(job.get("uses", ""))
+                if uses.startswith("./.github/workflows/") and depth < 3:
+                    jobs(load_yaml(ROOT / uses[2:]), live, depth + 1)
+                step_commands(job.get("steps"), entry, live, out)
+
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        doc = load_yaml(path)
+        if triggers(doc) & GATING_EVENTS:
+            jobs(doc, True)
+    return out
+
+
+def command_lines(text):
+    """Shell lines with continuations joined and comments dropped."""
+    lines = []
+    for line in text.replace("\\\n", " ").splitlines():
+        line = line.split(" #")[0].strip()
+        if line and not line.startswith("#"):
+            lines.append(line)
+    return lines
+
+
+def make_targets(lines):
+    """Targets named on `make` command lines (not echoed, not options or variables),
+    as (targets whose failure fails the step, targets a following `||` excuses)."""
+    found, excused = set(), set()
+    for line in lines:
+        parts = re.split(r"(&&|\|\||;|\|)", line)
+        for i in range(0, len(parts), 2):
+            words = parts[i].split()
+            while words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\S*", words[0]):
+                words.pop(0)  # VAR=value prefix
+            if not words or words[0] != "make":
                 continue
-            parts.append(line.split(" #")[0])
-    return "\n".join(parts)
+            into = excused if i + 1 < len(parts) and parts[i + 1] == "||" else found
+            skip = False
+            for word in words[1:]:
+                if skip:
+                    skip = False
+                elif word in ("-C", "-f", "-j", "-l", "-o", "-W"):
+                    skip = True
+                elif not word.startswith("-") and "=" not in word and "$" not in word:
+                    into.add(word)
+    return found, excused
 
 
 def main():
     graph = makefile_graph()
     targets = {name for name in graph if is_test_target(name)}
-    wf = workflow_text()
-    covered = reachable(graph, graph.keys() & set(re.findall(r"[\w-]+", wf)))
+    lines = {BLOCKING: [], NONBLOCKING: []}
+    for text, kind in workflow_commands():
+        lines[kind] += command_lines(text)
+    hard, excused = make_targets(lines[BLOCKING])
+    soft = set().union(*make_targets(lines[NONBLOCKING])) | excused
+    blocking = reachable(graph, graph.keys() & hard)
+    nonblocking = reachable(graph, graph.keys() & soft) - blocking
+    covered = blocking | nonblocking
     errors = []
     for name in sorted(targets):
         if name in WAIVERS:
             if name in covered:
                 errors.append(f"{name}: waived but now run by CI; drop the waiver")
+        elif name in EXPERIMENTAL:
+            if name in blocking:
+                errors.append(f"{name}: a blocking leg now runs it; drop it from EXPERIMENTAL")
+            elif name not in nonblocking:
+                errors.append(f"{name}: listed in EXPERIMENTAL but no leg runs it")
+        elif name in nonblocking:
+            errors.append(f"{name}: only non-blocking legs run it (promote the leg, or list it "
+                          "in EXPERIMENTAL with the reason)")
         elif name not in covered:
-            errors.append(f"{name}: not run by any workflow (add it or waive it)")
-    for name in sorted(WAIVERS):
+            errors.append(f"{name}: not run by any pull-request workflow (add it or waive it)")
+    for name in sorted(WAIVERS.keys() | EXPERIMENTAL.keys()):
         if name not in targets:
-            errors.append(f"{name}: waiver for a target that no longer exists")
+            errors.append(f"{name}: entry for a target that no longer exists")
+        elif name in WAIVERS and name in EXPERIMENTAL:
+            errors.append(f"{name}: in both WAIVERS and EXPERIMENTAL")
     run_by = makefile_modes()
-    from_workflows = modes_in_calls(wf.splitlines())
+    from_workflows = modes_in_calls(lines[BLOCKING] + lines[NONBLOCKING])
+    from_blocking = modes_in_calls(lines[BLOCKING])
     reg = registry()
+    soft_modes = 0
     for mode, reason in sorted(reg.items()):
         is_covered = bool(run_by.get(mode, set()) & covered) or mode in from_workflows
+        if is_covered and not (run_by.get(mode, set()) & blocking or mode in from_blocking):
+            soft_modes += 1
         if reason is not None and is_covered:
             errors.append(f"mode {mode}: waived but now run by CI; drop the waiver")
         elif reason is None and not is_covered:
@@ -241,37 +409,101 @@ def main():
             print(f"check-ci-coverage: {err}", file=sys.stderr)
         return 1
     waived_modes = sum(1 for r in reg.values() if r is not None)
-    print(f"check-ci-coverage: ok ({len(targets)} targets, {len(WAIVERS)} waived; "
-          f"{len(reg)} modes, {waived_modes} waived)")
+    print(f"check-ci-coverage: ok ({len(targets)} targets, {len(WAIVERS)} waived, "
+          f"{len(EXPERIMENTAL)} non-blocking; {len(reg)} modes, {waived_modes} waived, "
+          f"{soft_modes} non-blocking)")
     return 0
 
 
+def target_cases(verdict, registry_text, makefile):
+    """Cases on how workflow text becomes target coverage."""
+    global EXPERIMENTAL
+    pr = "on: [pull_request]\n"
+    umbrella = makefile + "check: check-run check-grp\n"
+    step = "on: [pull_request]\njobs:\n  t:\n    steps:\n      - run: {}\n"
+    matrix = (pr + "jobs:\n  t:\n    continue-on-error: ${{{{ matrix.experimental || false }}}}\n"
+              "    strategy:\n      matrix:\n        include:\n"
+              "          - run: make check-run\n"
+              "          - run: make check-grp\n            experimental: {}\n"
+              "    steps:\n      - run: ${{{{ matrix.run }}}}\n")
+    action = {".github/actions/a/action.yml":
+              "runs:\n  using: composite\n  steps:\n    - run: make check-run check-grp\n"}
+    cases = [
+        ("a matrix leg's run value is expanded", 0, matrix.format("false"), {}, None),
+        ("a target only a non-blocking leg runs fails", 1, matrix.format("true"), {}, None),
+        ("a listed non-blocking target passes", 0, matrix.format("true"), {"check-grp": "r"},
+         None),
+        ("an EXPERIMENTAL entry for a blocking target fails", 1, matrix.format("false"),
+         {"check-grp": "r"}, None),
+        ("a job id that names a target is not coverage", 1,
+         pr + "jobs:\n  check:\n    steps:\n      - run: echo done\n", {}, umbrella),
+        ("a description that names a target is not coverage", 1,
+         pr + "jobs:\n  t:\n    steps:\n      - uses: x\n        with:\n"
+         "          description: make check-run check-grp\n", {}, None),
+        ("an echoed make line is not coverage", 1, step.format("echo make check-run check-grp"),
+         {}, None),
+        ("variables and options on a make line are skipped", 0,
+         step.format("V=1 make -k -j4 check-run X=1 check-grp"), {}, None),
+        ("a scheduled workflow is not coverage", 1,
+         "on:\n  schedule:\n    - cron: '0 0 * * *'\njobs:\n  t:\n    steps:\n"
+         "      - run: make check-run check-grp\n", {}, None),
+        ("a job with an if: condition is non-blocking", 1,
+         pr + "jobs:\n  t:\n    if: github.event_name == 'push'\n    steps:\n"
+         "      - run: make check-run check-grp\n", {}, None),
+        ("a make line excused by || is non-blocking", 1,
+         step.format("make check-run check-grp || true"), {}, None),
+        ("an excluded matrix leg is not coverage", 1,
+         pr + "jobs:\n  t:\n    strategy:\n      matrix:\n        t: [check-run, check-grp]\n"
+         "        exclude:\n          - t: check-grp\n"
+         "    steps:\n      - run: make ${{ matrix.t }}\n", {}, None),
+        ("an include entry extends the legs it fits", 0,
+         pr + "jobs:\n  t:\n    strategy:\n      matrix:\n        t: [check-run]\n"
+         "        include:\n          - t: check-run\n            u: check-grp\n"
+         "    steps:\n      - run: make ${{ matrix.t }} ${{ matrix.u }}\n", {}, None),
+        ("a local composite action's commands count", 0,
+         pr + "jobs:\n  t:\n    steps:\n      - uses: ./.github/actions/a\n", {}, None),
+    ]
+    for what, want, flow, experimental, make in cases:
+        EXPERIMENTAL = experimental
+        rc, err = verdict(registry_text, make or makefile, flow=flow,
+                          extra=action if "actions/a" in flow else None)
+        EXPERIMENTAL = {}
+        if (rc != 0) != bool(want):
+            print(f"check-ci-coverage: self-test failed: {what}\n{err}", file=sys.stderr)
+            return False
+    return True
+
+
 def self_test():
-    """Prove the mode checks on a synthetic tree: each case must give its verdict."""
+    """Prove the target and mode checks on a synthetic tree: each case must give its
+    verdict."""
     import contextlib
     import io
     import tempfile
 
-    global ROOT, WAIVERS
-    real_root, real_waivers = ROOT, WAIVERS
-    WAIVERS = {}
+    global ROOT, WAIVERS, EXPERIMENTAL
+    real_root, real_waivers, real_experimental = ROOT, WAIVERS, EXPERIMENTAL
+    WAIVERS, EXPERIMENTAL = {}, {}
     makefile = (
         "all: x\n"
         "check-run: check-qemu-deps\n\t./scripts/qemu-regress.sh --mode wired --timeout 1\n"
         "check-grp: check-qemu-deps\n\t$(call run-qemu-modes,$(GRP_MODES),1)\n"
         "GRP_MODES = looped other:60\n"
     )
-    workflow = "jobs:\n  t:\n    steps:\n      - run: make check-run check-grp\n"
+    workflow = "on: [pull_request]\njobs:\n  t:\n    steps:\n      - run: make check-run check-grp\n"
     qemu = ('case "$MODE" in\n    wired|looped|other|loose|waived-ok) ;;\nesac\n')
 
-    def verdict(registry_text, make=makefile, script=qemu):
+    def verdict(registry_text, make=makefile, script=qemu, flow=workflow, extra=None):
         global ROOT
         with tempfile.TemporaryDirectory() as tmp:
             ROOT = Path(tmp)
             (ROOT / "scripts").mkdir()
-            (ROOT / ".github").mkdir()
+            (ROOT / ".github/workflows").mkdir(parents=True)
             (ROOT / "Makefile").write_text(make)
-            (ROOT / ".github/w.yml").write_text(workflow)
+            (ROOT / ".github/workflows/w.yml").write_text(flow)
+            for name, text in (extra or {}).items():
+                (ROOT / name).parent.mkdir(parents=True, exist_ok=True)
+                (ROOT / name).write_text(text)
             (ROOT / "scripts/qemu-regress.sh").write_text(script)
             (ROOT / "scripts/qemu-modes.txt").write_text(registry_text)
             err = io.StringIO()
@@ -329,9 +561,13 @@ def self_test():
             if (rc != 0) != bool(want):
                 print(f"check-ci-coverage: self-test failed: {what}\n{err}", file=sys.stderr)
                 return 1
+        if not target_cases(verdict, base + "loose # waived: r\nwaived-ok # waived: r\n",
+                            makefile):
+            return 1
     finally:
         ROOT = real_root
         WAIVERS = real_waivers
+        EXPERIMENTAL = real_experimental
     print("check-ci-coverage: self-test ok")
     return 0
 

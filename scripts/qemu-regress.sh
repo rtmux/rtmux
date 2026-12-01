@@ -12,6 +12,12 @@ AUTOCONF_H=internal/include/generated/autoconf.h
 MODE=syscall-testing
 TIMEOUT=180
 TIMEOUT_SET=0
+TIMEOUT_BASE=
+
+# Seconds a run goes on after the pass marker, for the guest to finish, and that
+# a gdb dump of every hart may take. RTMUX_TIMEOUT_SCALE stretches both.
+PASS_GRACE=20
+HANG_DUMP_S="${HANG_DUMP_TIMEOUT:-120}"
 REPEAT=1
 LAPS=
 PROCS=
@@ -696,7 +702,9 @@ Options:
                     (ECAM, BAR0 map, vendor id, GPT, IRQ/MSI vector, mainfs mount).
   --timeout SEC     Per-boot timeout in seconds (default: 180; LKL
                     single-server modes: 60; lkl-multi/lkl-multi-crash: 180;
-                    lkl-multi --stress: 360)
+                    lkl-multi --stress: 360). RTMUX_TIMEOUT_SCALE (an integer
+                    or decimal >= 1, default 1) multiplies it, rounded up, for
+                    a loaded host, with the other waits for guest progress
   --repeat N        Number of boots to run (default: 1)
   --laps N          any suite mode (one that runs syscall_testing): run it N
                     times in one boot (guest rtmux.laps=N) and require N
@@ -1647,6 +1655,44 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# RTMUX_TIMEOUT_SCALE stretches every wait for guest progress on a loaded host
+# (a shared CI runner): the per-boot timeout however it was set, the grace after
+# the pass marker, and the gdb dump's bound. Measured latencies and the guest's
+# own bounds are not waits and keep their limits.
+TIMEOUT_SCALE="${RTMUX_TIMEOUT_SCALE:-1}"
+if ! [[ "$TIMEOUT_SCALE" =~ ^[0-9]+(\.[0-9]+)?$ ]] ||
+   [ "$((10#${TIMEOUT_SCALE%%.*}))" -lt 1 ]; then
+    echo "qemu-regress: RTMUX_TIMEOUT_SCALE='${TIMEOUT_SCALE}' is not an integer or decimal >= 1" >&2
+    exit 2
+fi
+
+# scale_seconds N: N seconds times RTMUX_TIMEOUT_SCALE, rounded up to a second.
+# The epsilon keeps a product such as 180 * 1.1 from rounding up past 198.
+scale_seconds()
+{
+    awk -v n="$1" -v s="$TIMEOUT_SCALE" \
+        'BEGIN { v = n * s; c = int(v); if (v - c > 1e-6) c++; print c }'
+}
+
+# apply_timeout_scale: resolve TIMEOUT, PASS_GRACE and HANG_DUMP_S once every
+# default is in, and say what the per-boot timeout became.
+apply_timeout_scale()
+{
+    TIMEOUT_BASE="$TIMEOUT"
+    [[ "$TIMEOUT_SCALE" =~ ^0*1(\.0*)?$ ]] && return 0
+    local v
+    for v in "$TIMEOUT" "$HANG_DUMP_S"; do
+        if ! [[ "$v" =~ ^[0-9]+$ ]]; then
+            echo "qemu-regress: cannot scale '${v}': not a whole number of seconds" >&2
+            exit 2
+        fi
+    done
+    TIMEOUT=$(scale_seconds "$TIMEOUT")
+    PASS_GRACE=$(scale_seconds "$PASS_GRACE")
+    HANG_DUMP_S=$(scale_seconds "$HANG_DUMP_S")
+    echo "  NOTE     RTMUX_TIMEOUT_SCALE=${TIMEOUT_SCALE}: timeout ${TIMEOUT_BASE}s -> ${TIMEOUT}s"
+}
+
 case "$LAPS" in
     "") ;;
     *[!0-9]* | 0)
@@ -2184,10 +2230,10 @@ case "$MODE" in
         # Builds two trees with distinct build ids, boots one's kernel with the
         # other's initramfs, and requires exactly one "version skew:" line (and
         # none for a matching pair). Self-contained: see check-version-skew.sh.
-        if [ "$TIMEOUT_SET" -eq 1 ]; then
-            exec "$SCRIPT_DIR/check-version-skew.sh" --timeout "$TIMEOUT"
-        fi
-        exec "$SCRIPT_DIR/check-version-skew.sh"
+        # Without --timeout, scale check-version-skew.sh's own default.
+        [ "$TIMEOUT_SET" -eq 1 ] || TIMEOUT=120
+        apply_timeout_scale
+        exec "$SCRIPT_DIR/check-version-skew.sh" --timeout "$TIMEOUT"
         ;;
     boot)
         BEGIN_MARKER='Mounting '
@@ -2271,6 +2317,9 @@ if [ "$MODE" = "smp-invariants" ] && [ -z "${CPUS:-}" ]; then
     CPUS=8
     export CPUS
 fi
+
+# Every mode default for TIMEOUT is set by now.
+apply_timeout_scale
 
 BAD_RE="$RTMUX_BAD_RE"
 
@@ -2571,7 +2620,7 @@ postprocess_trace_log()
                   --platform-host "qemu-only PB-TIMER-RDTIME")
     echo "  TRACE    ${log}.rt-budget.md"
     python3 scripts/rt-trace-budget.py "${log}.sched.csv" \
-        --command "scripts/qemu-regress.sh --mode $MODE --timeout $TIMEOUT --keep-logs" \
+        --command "scripts/qemu-regress.sh --mode $MODE --timeout $TIMEOUT_BASE --keep-logs" \
         --config-hash "$cfg_hash" \
         --target "qemu-system-riscv64 ${qemu_version} virt, ${CPUS:-1} vCPU, 256M, TCG multi-thread" \
         --opensbi "QEMU bundled default (-bios ${BIOS:-default})" \
@@ -2643,7 +2692,7 @@ dump_guest_state()
         run_identity '# '
     } >"$dump"
     echo "  DUMP     ${MODE}: ${reason}, dumping harts to ${dump}"
-    if "$TIMEOUT_CMD" "${HANG_DUMP_TIMEOUT:-120}" "$gdb" -batch -ex "target remote :${port}" \
+    if "$TIMEOUT_CMD" "$HANG_DUMP_S" "$gdb" -batch -ex "target remote :${port}" \
         -x "$TOP_DIR/scripts/gdb/dump-state.gdb" "${after[@]}" "$kernel" >>"$dump" 2>&1 &&
        grep -q "DUMP COMPLETE" "$dump"; then
         echo "# result: complete" >>"$dump"
@@ -2747,7 +2796,7 @@ report_teardown_span()
     git_sha=${RTMUX_GIT_SHA:-$(git rev-parse --short HEAD 2>/dev/null || printf unknown)}
     echo "  TRACE    ${log}.rt-budget.md"
     python3 scripts/rt-trace-budget.py --teardown-log "$log" \
-        --command "scripts/qemu-regress.sh --mode $MODE --timeout $TIMEOUT --keep-logs" \
+        --command "scripts/qemu-regress.sh --mode $MODE --timeout $TIMEOUT_BASE --keep-logs" \
         --config-hash "$cfg_hash" \
         --target "qemu-system-riscv64 ${qemu_version:-unknown} virt, ${CPUS:-1} vCPU, ${EMU_MEM_MB}M, TCG multi-thread" \
         --opensbi "QEMU bundled default (-bios ${BIOS:-default})" \
@@ -2994,7 +3043,7 @@ run_one()
     local cmd
     local mounted_line login_line
     local pass_seen=0
-    local pass_grace=20
+    local pass_grace="$PASS_GRACE"
 
     # Kept logs go to a stable, findable path so follow-on post-processing
     # (differential checks, artifact collection) can name them
@@ -3065,7 +3114,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             gdb_port=
         [ -n "$gdb_port" ] || gdb_port=$((20000 + ($$ % 20000) + idx))
         cmd+=("-gdb-live=${gdb_port}")
-        wrap_timeout=$((TIMEOUT + ${HANG_DUMP_TIMEOUT:-120} + 20)) # headroom for the dump
+        wrap_timeout=$((TIMEOUT + HANG_DUMP_S + 20)) # headroom for the dump
 
         # A guest that powers off would take QEMU, and the state to dump, with
         # it: keep the stopped guest, and ask QMP whether it has shut down.

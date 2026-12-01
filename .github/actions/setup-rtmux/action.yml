@@ -41,9 +41,10 @@ runs:
         LKL: ${{ inputs.lkl }}
         FORMAL: ${{ inputs.formal }}
         EXTRA_PACKAGES: ${{ inputs.packages }}
+        CACHE_HIT: ${{ steps.apt-cache.outputs.cache-hit }}
       run: |
         mkdir -p ~/apt-cache
-        pkgs="build-essential lld python3 git e2fsprogs clang-format-20"
+        pkgs="build-essential lld python3 python3-yaml git e2fsprogs clang-format-20"
         if [ "$QEMU" = "true" ]; then
           pkgs="$pkgs qemu-system-misc opensbi ipxe-qemu"
         fi
@@ -79,16 +80,43 @@ runs:
         Components: main universe
         Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
         EOF
-        # By default a transient fetch failure only warns, and the install then
-        # fails on the missing index. Fail the update so that it is retried.
-        apt update --error-on=any
         install=(install -y --no-install-recommends
           -o "Dir::Cache::Archives=$HOME/apt-cache" $pkgs $EXTRA_PACKAGES)
-        apt "${install[@]}" --download-only
         # Unpack outside the retry loop: a timeout would leave dpkg half done,
         # and every later attempt would fail on that. With no retry here, wait
         # for a busy dpkg lock; apt-get does not by default.
-        sudo apt-get -o DPkg::Lock::Timeout=120 "${install[@]}" --no-download
+        unpack() {
+          sudo apt-get -o DPkg::Lock::Timeout=120 "${install[@]}" --no-download
+        }
+        # The cache also keeps the package indexes the packages were resolved
+        # from (lists/), so a hit installs without the network and an archive
+        # outage costs nothing. A cache that cannot satisfy the install falls
+        # through to the network. A hit therefore installs the versions resolved
+        # when the cache was saved: the key names the runner image, so those
+        # are refreshed with each image update (in practice weekly), as the
+        # image's own packages are.
+        offline=false
+        if [ "$CACHE_HIT" = "true" ] &&
+           compgen -G "$HOME/apt-cache/lists/*_Packages*" >/dev/null; then
+          sudo cp "$HOME"/apt-cache/lists/* /var/lib/apt/lists/
+          if unpack; then
+            offline=true
+          else
+            echo "The restored apt cache was not enough; using the network" >&2
+            sudo dpkg --configure -a || true
+          fi
+        fi
+        if [ "$offline" = false ]; then
+          # By default a transient fetch failure only warns, and the install
+          # then fails on the missing index. Fail the update so that it is
+          # retried.
+          apt update --error-on=any
+          apt "${install[@]}" --download-only
+          unpack
+          mkdir -p "$HOME/apt-cache/lists"
+          sudo find /var/lib/apt/lists -maxdepth 1 -type f ! -name lock \
+            -exec cp -t "$HOME/apt-cache/lists" {} +
+        fi
         clang-format-20 --version | grep -Eq 'clang-format version 20([.]|$)'
         # apt ran as root, and its partial directory is not readable by the
         # runner user that saves the cache next.

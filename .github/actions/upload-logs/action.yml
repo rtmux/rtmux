@@ -13,7 +13,8 @@ runs:
     - uses: actions/upload-artifact@v7
       with:
         name: ${{ inputs.name }}
-        retention-days: 3
+        # Long enough to compare a flake across a week of runs.
+        retention-days: 14
         path: |
           build/**/*.log
           build/lkl-logs/*.dump

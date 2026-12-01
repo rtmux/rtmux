@@ -298,6 +298,9 @@ LKL_TRACE_TIMEOUT ?= 360
 QEMU_SYSCALL_TIMEOUT ?= 300
 QEMU_SMP_TIMEOUT ?= 180
 # Seconds a guest boot or mode may run; slower hosts (CI runners) raise it.
+# RTMUX_TIMEOUT_SCALE (environment, an integer or decimal >= 1, default 1)
+# multiplies every --timeout scripts/qemu-regress.sh resolves, these and the
+# fixed LKL mode:timeout pairs alike, and the waits in scripts/vi-test.py.
 QEMU_BOOT_TIMEOUT ?= 180
 # The tracelogger modes rebuild the kernel with instrumentation and run longer.
 QEMU_TRACE_TIMEOUT ?= 600
