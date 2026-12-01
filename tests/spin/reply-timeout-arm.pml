@@ -7,7 +7,8 @@
  * Q76(a) reproduction: reply-timeout activation vs a concurrent force_ready.
  *
  * Source scenario (kernel/ipc/fastmsg.c, SEND->REPLY claim in ksys_msg_receivev,
- * commit 4965a01b): a SEND-blocked sender `thp` is claimed by the receiver's
+ * commit 4965a01b, before the fix described at the end of this comment): a
+ * SEND-blocked sender `thp` is claimed by the receiver's
  * hart under chp->lock (RTMUX_ITF_MSG_DELIVERY), linked on reply_queue in
  * STATE_REPLY, and then END_SMP_XFER drops the claim and chp->lock is released.
  * Only afterwards does the receiver run
@@ -45,11 +46,15 @@
  * timer expiry itself; the WAIT_PENDING defer branch is not taken here because
  * the receiver has cleared the bit before this point. The model starts with a
  * REPLY-only timeout and no active timer; SEND|REPLY timers already armed in
- * STATE_SEND are outside this model. Whether any protocol
- * covers both activation and deferred delivery is left OPEN: SERIAL_CTRL is a
- * non-vacuity control, not a proposed fix, and no such lock exists in the tree.
- * The replier is not a second racer: it is the same hart and runs after
- * timeout_start in program order.
+ * STATE_SEND are outside this model. The replier is not a second racer: it is
+ * the same hart and runs after timeout_start in program order.
+ *
+ * The fix: ksys_msg_receivev now arms the timeout before it drops the claim,
+ * with the channel lock released around the arm. While the claim is held a
+ * force_ready defers to the claimer (force_ready_deferred) and a reply on
+ * another hart restarts, so stop cannot run inside the start sequence; a wake
+ * deferred meanwhile is taken over after the arm and stops the timer. That is
+ * the ordering SERIAL_CTRL models.
  */
 
 #define S_REPLY 0

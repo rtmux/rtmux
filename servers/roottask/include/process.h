@@ -143,6 +143,7 @@ void proc_pgrp_reap(pid_t pid);
 #ifdef CONFIG_DEBUG_INJECT
 void proc_pgrp_window(unsigned where);
 int proc_pgrp_window_arm(unsigned where, unsigned ms);
+int proc_exit_unmap_fail_arm(pid_t pid);
 #else
 #define proc_pgrp_window(where) ((void) 0)
 #endif
@@ -156,6 +157,7 @@ session_t *root_session_link_of(pid_t pid, pid_t *sid, pid_t *pgid);
 
 /* exit.c */
 int proc_exit(ioserv_context_t *ctp, union proc_msg_union *msg);
+void proc_exit_reap_stats(uint64_t *max_ns, uint64_t *over_100ms);
 int proc_terminate(message_context_t *ctp,
                    int code,
                    unsigned flags,

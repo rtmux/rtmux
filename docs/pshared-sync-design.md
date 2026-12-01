@@ -253,8 +253,10 @@ is a documented follow-up.  This keeps v1 off the most delicate turnstile code
   the kernel slice lands, so the attr never claims support the kernel lacks.
 - mutex/cond init passes the shared flag through `sync_attr_t.flags` to
   `ksys_sync_create`.
-- `pthread_mutexattr_setpshared` still rejects `PROCESS_SHARED` combined with a
-  PI/PP protocol in v1 (ENOTSUP), matching the kernel scope.
+- `pthread_mutexattr_setpshared` accepts `PROCESS_SHARED` with any protocol;
+  `pthread_mutex_init` then refuses a process-shared mutex with a PI/PP protocol
+  (ENOTSUP), and `ksys_sync_create` refuses the same combination for a direct
+  `sync_type_create`, matching the kernel scope.
 
 ## Slicing plan (revised; each slice independently built + SMP-regressed)
 

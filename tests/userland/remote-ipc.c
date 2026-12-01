@@ -7,7 +7,7 @@
  *
  * No such service exists in the system, and a started process cannot become
  * one: it takes the IPC capability. The debug fault-injection call grants it
- * to this process (/bin/inject grant-ipc-cap, CONFIG_DEBUG_INJECT kernels
+ * to this process (/bin/inject grant-cap PID ipc, CONFIG_DEBUG_INJECT kernels
  * only), which then walks the paths a service reaches:
  *
  * - registering the service channel, once;
@@ -101,7 +101,7 @@ int test_remote_ipc(void)
           "remote_ipc refused without the capability", detail);
     if (svc != -1)
         (void) channel_destroy(svc);
-    if (inject_run("grant-ipc-cap", pid, NULL) != 0) {
+    if (inject_run("grant-cap", pid, "ipc") != 0) {
         test_fail("remote_ipc", "inject refused to grant the capability");
         return 0;
     }

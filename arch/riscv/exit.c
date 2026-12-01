@@ -224,6 +224,30 @@ static inline bool kexit_settle_deferred(unsigned cpu)
     return true;
 }
 
+/* The same settle on a hart with no thread to run: kernel_exit about to idle,
+ * or cpu_idle about to sleep after an interrupt taken in its wake window queued
+ * a departure. Interrupts stay off, and the caller holds in_kcall. The settle
+ * wakes and requeues through plain kspinlock pairs, whose outermost unlock
+ * would turn SIE back on; hold the nesting depth across it, as the trap
+ * dispatch does, so those unlocks are inner ones and SIE is still off after.
+ * Returns whether it ran.
+ */
+bool rdecl idle_settle_deferred(unsigned cpu)
+{
+    if (!__atomic_load_n(&prio_defer_pending[cpu], __ATOMIC_RELAXED))
+        return false;
+    pcpu_array[cpu].pc_kspin_depth++;
+#if defined(CONFIG_INSTRUMENTATION)
+    irqoff_open(LOCK_CLASS_PRIO_DEFER);
+#endif
+    thread_prio_run_deferred();
+#if defined(CONFIG_INSTRUMENTATION)
+    irqoff_close();
+#endif
+    pcpu_array[cpu].pc_kspin_depth--;
+    return true;
+}
+
 void __attribute__((noreturn)) kernel_exit(void)
 {
     thread_t *thp;
@@ -234,6 +258,7 @@ void __attribute__((noreturn)) kernel_exit(void)
     for (;;) {
         unsigned cpu = get_cpunum();
         thread_t *blocked = pcpu_array[cpu].pc_block_recheck;
+        uint32_t blocked_seq = pcpu_array[cpu].pc_block_recheck_seq;
 
         /* A kill or a cancel was pending on the thread this hart just blocked.
          * Deliver it before anything is dispatched. On a hart with no active
@@ -252,7 +277,7 @@ void __attribute__((noreturn)) kernel_exit(void)
                 irqoff_open(LOCK_CLASS_SCHED);
 #endif
             }
-            thread_block_recheck(blocked);
+            thread_block_recheck(blocked, blocked_seq);
             if (idle) {
 #if defined(CONFIG_INSTRUMENTATION)
                 irqoff_close();
@@ -273,24 +298,10 @@ void __attribute__((noreturn)) kernel_exit(void)
         if (!thp) {
             /* A hart about to idle settles its stale servers first. Interrupts
              * stay off: with no active thread a nested trap has no thread to
-             * run on, and an idle hart has no thread to delay. The settle wakes
-             * and requeues through plain kspinlock pairs, whose outermost
-             * unlock would turn SIE back on; hold the nesting depth across it,
-             * as the trap dispatch does, so those unlocks are inner ones and
-             * cpu_idle is entered with SIE still off.
+             * run on, and an idle hart has no thread to delay.
              */
-            if (__atomic_load_n(&prio_defer_pending[cpu], __ATOMIC_RELAXED)) {
-                pcpu_array[cpu].pc_kspin_depth++;
-#if defined(CONFIG_INSTRUMENTATION)
-                irqoff_open(LOCK_CLASS_PRIO_DEFER);
-#endif
-                thread_prio_run_deferred();
-#if defined(CONFIG_INSTRUMENTATION)
-                irqoff_close();
-#endif
-                pcpu_array[cpu].pc_kspin_depth--;
+            if (idle_settle_deferred(cpu))
                 continue;
-            }
 
             /* No runnable thread (block() cleared actives[cpu]). Re-enter
              * cpu_idle, which will pick a thread from the dispatch queue. Reset
@@ -512,10 +523,14 @@ void __attribute__((noreturn)) kernel_exit(void)
 
                 resched();
                 rt_heap_ctx_leave(cpu, heap_ctx);
-                /* Only loop if actives[] actually changed — otherwise the timer
-                 * tick just re-arms the same flag endlessly
+                /* Only loop if actives[] actually changed (otherwise the timer
+                 * tick just re-arms the same flag endlessly), or if resched
+                 * left this thread special-return work: an RLIMIT_CPU stop
+                 * marks it KILLSELF, and the kill is taken now, not after the
+                 * thread has run on in user mode to its next interrupt.
                  */
-                if (get_active_thread(cpu) != old_act)
+                if (get_active_thread(cpu) != old_act ||
+                    (thp->flags & RTMUX_FLG_THR_SPECRET_MASK))
                     continue;
             }
             /* Other async flags (not timeslice): always recheck */

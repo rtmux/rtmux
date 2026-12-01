@@ -60,6 +60,8 @@ static const char *class_name(uint8_t class_id)
     switch (class_id) {
     case LOCK_CLASS_UNCLASSIFIED:
         return "UNCLASSIFIED";
+    case LOCK_CLASS_STOP:
+        return "STOP";
     case LOCK_CLASS_TURNSTILE:
         return "TURNSTILE";
     case LOCK_CLASS_TURNSTILE_OWNER:

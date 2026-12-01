@@ -14,6 +14,8 @@
 #include <sys/iomsg.h>
 #include <sys/rtmux-core.h>
 
+#include "close-fd.h"
+
 /* AT_FDCWD: "current working directory" sentinel for *at() functions. RTMux
  * does not define this yet; use the POSIX standard value.
  */
@@ -37,18 +39,11 @@ int rtmux_ldso_open(const char *path, int flags, ...)
 int rtmux_ldso_close(int fd)
 {
     io_close_t msg;
-    int ret, err;
 
     msg.i.type = _IO_CLOSE;
     msg.i.combine_len = sizeof msg.i;
-    if ((ret = msg_send(fd, &msg.i, sizeof msg.i, 0, 0)) != -1 ||
-        errno != EINTR) {
-        if ((err = connect_detach_r((uint64_t) fd)) == EOK)
-            return ret;
-        if (ret != -1)
-            errno = err;
-    }
-    return -1;
+    return __close_detach(
+        fd, msg_send(fd, &msg.i, sizeof msg.i, 0, 0) == -1 ? errno : EOK);
 }
 
 ssize_t rtmux_ldso_read(int fd, void *buf, size_t nbytes)

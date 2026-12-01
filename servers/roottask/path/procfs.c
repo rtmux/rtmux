@@ -38,6 +38,15 @@ static bool procfs_track_pid_ocb(unsigned flags)
     return !(flags & PROCFS_FLAG_MASK) || (flags & PROCFS_FLAG_WAIT);
 }
 
+/* Whether opening this descriptor attached the kernel debugger: a write open of
+ * another process. Only such a descriptor may detach it.
+ */
+static bool procfs_ocb_attaches(const struct procfs_ocb *ocb)
+{
+    return (ocb->ioflag & _IO_FLAG_WR) && !(ocb->flags & PROCFS_FLAG_SELF) &&
+           ocb->pid != ROOTTASK_PID;
+}
+
 static int procfs_check_access(mode_t mode,
                                uid_t uid,
                                gid_t gid,
@@ -890,6 +899,7 @@ static int procfs_close_ocb(ioserv_context_t *ctp, void *reserved, void *vocb)
     struct procfs_ocb *p, **pp;
     process_t *prp;
     root_proc_info_t qinfo;
+    int killed = 0;
 
     if (ocb->pid > 0 && procfs_track_pid_ocb(ocb->flags)) {
         if ((prp = root_proc_lock(ocb->pid))) {
@@ -916,10 +926,11 @@ static int procfs_close_ocb(ioserv_context_t *ctp, void *reserved, void *vocb)
                 (void) pp;
             }
 
-            if (ocb->ioflag & _IO_FLAG_WR) {
-                (void) debug_detach(ocb->pid);
-            }
+            if (procfs_ocb_attaches(ocb) && debug_detach(ocb->pid) == 1)
+                killed = proc_exit_begin_locked(ocb->pid, SIGKILL, 1);
             root_proc_unlock(ocb->pid);
+            if (killed)
+                proc_exit_finish(ocb->pid);
         }
     }
     _sfree(ocb, sizeof *ocb + ((*ocb->tail) ? strlen(ocb->tail) : 0));
@@ -2392,15 +2403,21 @@ static int procfs_open(ioserv_context_t *ctp,
             }
         }
 
-        if (!(flags & PROCFS_FLAG_SELF) && pid != ROOTTASK_PID &&
-            debug_attach(pid, _DEBUG_FLAG_RLC) == -1) {
-            _sfree(ocb, sizeof *ocb);
-            return proc_error(errno, lock_pid);
+        /* The walk above refuses a second procfs debugger. debug_attach returns
+         * -errno: EBUSY if a debugger got attached another way.
+         */
+        if (procfs_ocb_attaches(ocb)) {
+            int rc = debug_attach(pid, _DEBUG_FLAG_RLC);
+
+            if (rc < 0) {
+                _sfree(ocb, sizeof *ocb);
+                return proc_error(-rc, lock_pid);
+            }
         }
     }
 
     if (ioserv_open_bind(ctp, ocb, 0) == -1) {
-        if (ocb->ioflag & _IO_FLAG_WR) {
+        if (procfs_ocb_attaches(ocb)) {
             CRASHCHECK(!prp);
             (void) debug_detach(pid);
         }
@@ -2459,6 +2476,24 @@ static int notification(message_context_t *ctp,
         root_proc_unlock(value.sival_int);
     }
     return 0;
+}
+
+/* Answer every debugger waiting for pid to stop: its threads are gone, so it
+ * never will, and the waiter would otherwise stay blocked until the slot is
+ * cleared under it. A waitstop that comes later finds no thread and is answered
+ * at once (procfs_waitstop). The caller holds root_proc_lock(pid). Parameters:
+ *   pid : a process whose last thread has exited
+ */
+void procfs_target_gone(pid_t pid)
+{
+    root_process_t *tmp = root_proc(pid);
+    struct procfs_waiting *wap;
+
+    while ((wap = tmp->debug_waiting)) {
+        tmp->debug_waiting = wap->next;
+        (void) msg_error_r(wap->rcvid, ESRCH);
+        _sfree(wap, sizeof *wap);
+    }
 }
 
 void procfs_init(void)

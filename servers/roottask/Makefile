@@ -82,6 +82,7 @@ MEM_OBJECTS = \
 	mem/vm-init.o \
 	mem/vm-ctrl.o \
 	mem/vm-fd.o \
+	mem/vm-fd-cleaner.o \
 	mem/vm-info.o \
 	mem/vm-map.o \
 	mem/vm-offset.o \

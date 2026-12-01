@@ -25,6 +25,7 @@ ipc-contention
 ipc-priority-donation
 ipc-roundtrip
 irq-notify
+irq-notify-hold
 irq-notify-suppress
 leak-gate
 least-privilege-manifest
@@ -68,7 +69,9 @@ pci-nvme-smoke
 pi-inversion-xfail
 posix-cap-boundary
 preempt-latency
+pte-partial
 rcu-lookup-measure
+reply-claim
 revoke-stress
 roottask-wait-watch
 rr-fairness

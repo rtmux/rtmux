@@ -20,6 +20,25 @@ The file-backed mapping path also preserves descriptor authority after the
 mapping is established: a read-only shared mapping is tagged read-only, and
 `mprotect()` cannot later add `PROT_WRITE`.
 
+For FD-backed objects, `msync()` applies PTE invalidation or protection changes
+to the intersection of the requested object-offset range and each mapping of
+that object. A shorter alias must not affect the neighboring virtual mapping, and
+a longer alias that contains the requested range must still update that range. The
+`pte-partial` guest mode exercises these cases with a shared-object test server.
+
+A `MAP_PRIVATE` mapping of a shared or file object maps the object's pages
+read-only until its private copy is made: when `mmap()` maps it writable, when
+`mprotect()` adds `PROT_WRITE`, or when the object grows under a writable one.
+One exception: a private `MAP_ELF | MAP_FIXED` mapping that ends inside a page
+gets a private copy of that last page when it is first referenced, even when
+read-only, so its BSS tail is zeroed without writing to the object.
+When the caller holds the object's lock, as `mprotect()` does, the copy is
+mapped over the object's pages in place, so another thread reading the range
+meanwhile reads the object's bytes rather than faulting. The pages are unmapped
+first when the caller does not hold that lock, or when the copy frees pages of
+the object: typed memory, or an unlinked shared object, with no other mapping
+of them. `pte-partial` covers the in-place case with a roottask debug window.
+
 Current revocation coverage also checks stale user mappings after unmap.  The
 VFS suite spawns a helper that maps `/dev/zero`, unmaps it, and then reads the
 old address; the parent must observe `WIFSIGNALED`/`SIGSEGV`.  This is coverage

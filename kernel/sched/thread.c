@@ -71,6 +71,8 @@ int kdecl ksys_thread_create(thread_t *act,
          */
         if (user_slice_get(act, &attr_copy, kap->attr, sizeof attr_copy))
             return EFAULT;
+        if ((uint32_t) attr_copy.flags & ~(uint32_t) PTHREAD_ATTR_FLAGS_ALL)
+            return EINVAL;
     }
 
     /* Verify the process to create the thread in exists. */
@@ -678,25 +680,29 @@ void rdecl thread_cancel_posted_refresh(thread_t *act)
  *
  * CANCEL_POSTED was true at the start of the kernel call that blocked thp or
  * was set during it, and thp cannot change its cancel state inside a kernel
- * call, so the cancel is pending and enabled for this wait. As in
- * ksys_thread_cancel, the wait is identified by the thread's state alone: a
- * thread that was woken, returned to user mode and blocked again before this
- * runs is unblocked in its new wait. Parameters:
- *   thp : a thread this hart blocked, pinned by block_recheck_arm; unpinned
- *         here
+ * call, so the cancel is pending and enabled for this wait. The sequence
+ * captured when the thread was displaced prevents a delayed recheck from
+ * interrupting a later wait. Parameters:
+ *   thp      : a thread this hart blocked, pinned by block_recheck_arm;
+ *              unpinned here
+ *   wake_seq : thp's wake count when block_recheck_arm saw it waiting
  */
-void rdecl thread_block_recheck(thread_t *thp)
+void rdecl thread_block_recheck(thread_t *thp, uint32_t wake_seq)
 {
+    bool held = inject_block_recheck_stall(thp);
+
     if (__atomic_load_n(&thp->flags, __ATOMIC_ACQUIRE) &
         RTMUX_FLG_THR_KILLSELF) {
         /* A thread that is no longer waiting is left alone by force_ready. */
         force_ready(thp, _FORCE_KILL_SELF);
     } else if ((thp->internal_flags & RTMUX_ITF_CANCEL_POSTED) &&
-               STATE_CANCELABLE(thp)) {
+               STATE_CANCELABLE(thp) && thread_wake_seq(thp) == wake_seq) {
         atomic_fetch_or_explicit(&thp->async_flags, RTMUX_ATF_CANCEL,
                                  memory_order_release);
-        force_ready(thp, EINTR);
+        force_ready_wait(thp, EINTR, wake_seq);
     }
+    if (held)
+        inject_block_recheck_done();
     tthread_unpin(thp);
 }
 

@@ -217,6 +217,11 @@ typedef struct process_entry {
     vector_t chancons; /* Channels and non-fd connect vector. */
     vector_t fdcons;   /* Fd connection vector. */
     debug_t *debugger;
+
+    /* Debug detaches under way (kext_debug_detach); an attach is refused with
+     * EBUSY while one is. Owner lock: vec_slock.
+     */
+    unsigned debug_detaching;
     struct _process_local_storage *pls;
     volatile uint64_t running_time;
     volatile uint64_t system_time;
@@ -305,6 +310,10 @@ typedef struct process_entry {
     uint64_t kids_running_time;
     uint64_t kids_system_time;
     uint64_t max_cpu_time; /* in nano-seconds */
+    /* User time (running_time less system_time) when RLIMIT_CPU fired, plus one
+     * so that 0 means it has not; what is billed after is the kill.
+     */
+    uint64_t cpu_limit_utime;
     uint32_t seq;
 
     /* Lifetime pins for process_t pointers promoted from process_rcu lookups.
@@ -397,7 +406,42 @@ typedef struct channel_entry {
      * chp->lock before force_ready / ready / block (SCHED ranks below CHANNEL).
      */
     kspinlock_t lock;
+
+    /* Notifications queued on send_queue by other processes' sends, under lock.
+     * A send that would queue a new one past CHANNEL_FOREIGN_NOTIFICATIONS_MAX
+     * fails with EAGAIN. That bounds only the foreign entries in the
+     * same-priority walk a REPLACE or IF_UNIQUE send makes under lock; sends by
+     * the channel's own process, sigevent notifications, kernel notifications
+     * and send-blocked threads are not counted here (docs/rt-budgets.md).
+     */
+    uint16_t foreign_notifications;
+
+    /* Matches at work on this channel (msg_channel_match in fastmsg.c), which a
+     * destroy lets finish before it frees the channel. A match can wait out a
+     * grace period (a sender's wake that frees its connection), and the hart
+     * counts as quiescent while it waits, so its read section alone would not
+     * keep the channel allocated. Taken under lock while !destroying, so none
+     * is taken once a destroy has begun (channel_match_pin_locked).
+     */
+    unsigned match_pins;
 } channel_t;
+
+/* Pin chp for a match, with chp->lock held.
+ *
+ * Returns false once a destroy has begun, which leaves nothing to match.
+ */
+static inline bool channel_match_pin_locked(channel_t *chp)
+{
+    if (chp->destroying)
+        return false;
+    __atomic_add_fetch(&chp->match_pins, 1, __ATOMIC_RELAXED);
+    return true;
+}
+
+static inline void channel_match_unpin(channel_t *chp)
+{
+    __atomic_sub_fetch(&chp->match_pins, 1, __ATOMIC_RELEASE);
+}
 
 struct channel_async_entry {
     struct channel_entry ch; /* basic channel_entry */
@@ -516,6 +560,7 @@ typedef struct remote_ipc_state {
 typedef struct notification_entry {
     PRIL_ENTRY_FIELDS
     bool terminal_signal;
+    bool foreign; /* counted in its channel's foreign_notifications */
     int8_t code;
     uintptr_t value;
     intptr_t id; /* scoid if TYPE_NOTIFICATION */
@@ -1101,14 +1146,29 @@ typedef struct timer_entry {
     uint8_t nresv;
     uint8_t clockid;
     uint8_t flags;
+
+    /* Set under the wheel lock when a user timer is destroyed (timer_retire):
+     * an activation then leaves it off the wheel.
+     */
+    uint8_t destroyed;
+
+    /* References to a user timer: one for its slot in prp->timers, one for each
+     * call (settime, info, destroy, the thread-exit walk) that found it there
+     * and is using it. Taken under prp->vec_slock with the lookup, so a destroy
+     * cannot free the timer between the lookup and the reference; the last
+     * timer_put frees it.
+     */
+    uint32_t refs;
     struct sigevent event;
     struct _itimer itime;
 
     /* Per-object spinlock (LOCK_CLASS_TIMER). Initialized by timer_alloc() in
      * time/timer-core.c; covers the per-tip state fields
      * (flags/itime/event/thread/clockid; overruns is updated atomically, as
-     * timer_rearm adds to it under the wheel lock alone). Acquired before
-     * timer_wheel_slock when both are needed (see
+     * timer_rearm adds to it under the wheel lock alone). The expiry
+     * (timer_rearm) and timer_retire also write flags and itime under the wheel
+     * lock alone, so a holder of this lock reads those under the wheel lock
+     * too. Acquired before timer_wheel_slock when both are needed (see
      * doc/tex/KerFuncRef/ch06-timers-clocks.tex).
      */
     kspinlock_t lock;
@@ -1182,10 +1242,11 @@ struct interrupt_entry {
     uint8_t nresv;
 
     /* Hart this IRQ source is pinned to. 0xFF = no owner (broadcast). Set by
-     * ksys_interrupt_attach_thread / ksys_interrupt_attach_event right after
-     * interrupt_attach{,_event} returns, BEFORE the explicit unmask the
-     * kcall_exits perform. The PLIC unmask callback consults plic_owner_hart[]
-     * (which mirrors this for fast lookup without walking interrupt_vector).
+     * interrupt_attach_kcall under intr_attach_slock, after
+     * interrupt_attach_commit and before the unmask, so no detach or reattach
+     * of a sibling falls between the commit and the pinning. The PLIC unmask
+     * callback consults plic_owner_hart[] (which mirrors this for fast lookup
+     * without walking interrupt_vector).
      */
     uint8_t owner_hart;
 };
@@ -1209,14 +1270,16 @@ typedef struct interrupt_soul {
 
 /* struct interrupt_query_entry — copy-out target for query_object
  * (_QUERY_INTERRUPT). Public so roottask /proc readers can inspect fields. The
- * embedded "struct interrupt_entry info" carries the kernel-private body;
- * roottask accesses its scalar fields freely (handler is a function pointer
- * that's only useful on the kernel side, but roottask shovels it through to
- * userspace /proc readers).
+ * kernel and roottask share this one layout: "info" holds the scalar fields of
+ * the attachment, copied one by one (handler is a function pointer that's only
+ * useful on the kernel side, but roottask shovels it through to userspace /proc
+ * readers). The kernel-private struct interrupt_entry is larger, so embedding
+ * it on the kernel side would put pid, tid, vector and event past where
+ * roottask reads them.
  */
 struct interrupt_entry_pub {
-    void *next;   /* interrupt_t * — opaque */
-    void *thread; /* thread_t *    — opaque */
+    void *next;   /* not filled in; reads as NULL */
+    void *thread; /* not filled in; reads as NULL */
     const struct sigevent *(*handler)(void *area, int id);
     void *area;
     unsigned flags;
@@ -1228,11 +1291,7 @@ struct interrupt_entry_pub {
 };
 
 struct interrupt_query_entry {
-#ifdef KERNEL_INTERNAL
-    struct interrupt_entry info;
-#else
     struct interrupt_entry_pub info;
-#endif
     pid_t pid;
     int tid;
     unsigned vector;
@@ -1273,8 +1332,16 @@ typedef struct dispatch_entry {
 #else
 #error NUM_PRI too high
 #endif
-} kdispatch_t; /* per-CPU runqueue */
-#endif         /* KERNEL_INTERNAL — kdispatch_t body */
+
+    /* Steal hints, written under lock and read lock-free by the steal scans
+     * (DISPATCH_HINT_* in core/macros.h): a superset of the harts some queued
+     * thread may run on, the highest queue priority, and an enqueue count.
+     */
+    uint8_t steal_hipri;
+    uint32_t steal_harts;
+    uint64_t steal_seq; /* 64 bits: never wraps back onto a record */
+} kdispatch_t;          /* per-CPU runqueue */
+#endif                  /* KERNEL_INTERNAL — kdispatch_t body */
 
 
 typedef struct session_entry {

@@ -183,6 +183,12 @@ extern int access(const char *__path, int __mode);
 extern int faccessat(int __fd, const char *__path, int __mode, int __flag);
 extern int chdir(const char *__path);
 extern int close(int __fildes);
+
+/* No interrupted close can be restarted: close() and posix_close() always
+ * release the descriptor, failing EINPROGRESS rather than EINTR.
+ */
+#define POSIX_CLOSE_RESTART 0
+extern int posix_close(int __fildes, int __flag);
 extern size_t confstr(int, char *, size_t);
 extern int dup(int __fildes);
 extern int dup2(int __fildes, int __fildes2);

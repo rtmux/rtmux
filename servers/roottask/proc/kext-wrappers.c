@@ -99,7 +99,7 @@ _Static_assert(offsetof(struct kcall_args_tctl_args, tctl) == 16 &&
 /* debug_attach — attach a debugger to a process. Parameters:
  *   pid   : target process pid
  *   flags : debug-attach flags
- * Return value: EOK on success, errno on failure.
+ * Return value: EOK on success, -errno on failure.
  */
 int debug_attach(pid_t pid, unsigned flags)
 {
@@ -111,7 +111,8 @@ int debug_attach(pid_t pid, unsigned flags)
 
 /* debug_detach — detach the debugger from a process. Parameters:
  *   pid : target process pid
- * Return value: EOK on success, errno on failure.
+ * Return value: EOK on success, 1 if the debugger asked for the stopped target
+ * to be killed on last close (the caller kills it), -errno on failure.
  */
 int debug_detach(pid_t pid)
 {
@@ -836,7 +837,9 @@ struct kcall_args_proc_flags_op {
  *   pid   : owning process pid
  *   set   : flag bits to OR in
  *   clear : flag bits to clear
- * Return value: EOK on success, errno on failure.
+ * Return value: EOK on success, EINVAL for a bit outside
+ * RTMUX_PRIV_PROC_FLAGS_SET or RTMUX_PRIV_PROC_FLAGS_CLEAR, or ESRCH if pid is
+ * gone.
  */
 int ProcessFlagsOp(pid_t pid, uint32_t set, uint32_t clear)
 {

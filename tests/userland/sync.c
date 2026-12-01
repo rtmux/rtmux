@@ -16,7 +16,6 @@
  */
 
 #include <errno.h>
-#include <stdarg.h>
 #include <devctl.h>
 #include <devctl/proc.h>
 #include <sys/procfs.h>
@@ -172,6 +171,13 @@ static void test_pthread_mutexattr_protocol(void)
         check(pthread_mutex_init(&shared_pp, &attr) == ENOTSUP,
               "pshared + PRIO_PROTECT mutex rejected",
               "cross-process priority protection is unsupported");
+        /* The kernel refuses it as well when libc is bypassed. */
+        errno = 0;
+        check(sync_type_create(RTMUX_SYNC_MUTEX_FREE, (sync_t *) &shared_pp,
+                               &attr) == -1 &&
+                  errno == ENOTSUP,
+              "pshared + PRIO_PROTECT sync_type_create rejected",
+              "the kernel must refuse it without libc's check");
     }
     check(pthread_mutexattr_setpshared(&attr, -1) == EINVAL,
           "pthread_mutexattr bad pshared", "expected EINVAL");
@@ -481,11 +487,122 @@ static void test_create_cond_monotonic(void)
     sync_attr_t attr;
     memset(&s, 0, sizeof(s));
     memset(&attr, 0, sizeof(attr));
+    attr.flags = RTMUX_ATTR_COND | RTMUX_ATTR_EXTRA_FLAG;
     attr.clockid = CLOCK_MONOTONIC;
     int rc = sync_type_create(RTMUX_SYNC_COND, &s, &attr);
-    check(rc == EOK, "sync_type_create(COND, MONOTONIC)", "expected EOK");
+    check(rc == EOK && s.count == CLOCK_MONOTONIC,
+          "sync_type_create(COND, MONOTONIC)", "expected monotonic clock");
     if (rc == EOK)
         (void) __sync_destroy(&s);
+}
+
+static void test_cond_short_attributes(void)
+{
+    struct short_attr {
+        int protocol;
+        unsigned int flags;
+        int prioceiling;
+    };
+    long page = sysconf(_SC_PAGESIZE);
+    sync_t s = {0};
+    sync_attr_t full = {0};
+    clockid_t clock = (clockid_t) -1;
+    int rc;
+
+    full.flags = RTMUX_ATTR_COND;
+    full.clockid = -999;
+    rc = sync_type_create(RTMUX_SYNC_COND, &s, &full);
+    check(rc == EOK && s.count == CLOCK_REALTIME,
+          "condition ignores absent clock extension", "expected realtime default");
+    if (rc == EOK)
+        (void) __sync_destroy(&s);
+    rc = pthread_condattr_getclock((const pthread_condattr_t *) &full, &clock);
+    check(rc == EOK && clock == CLOCK_REALTIME,
+          "condition attribute absent clock defaults to realtime",
+          "expected realtime default");
+
+    if (page <= 0 || (size_t) page < sizeof(struct short_attr)) {
+        test_fail("short condition attribute fixture", "invalid page size");
+        return;
+    }
+    char *mapping = mmap(NULL, (size_t) page * 2, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mapping == MAP_FAILED) {
+        test_fail("short condition attribute fixture", "mmap failed");
+        return;
+    }
+    if (mprotect(mapping + page, (size_t) page, PROT_NONE) != 0) {
+        test_fail("short condition attribute fixture", "mprotect failed");
+        (void) munmap(mapping, (size_t) page * 2);
+        return;
+    }
+    struct short_attr *short_attr =
+        (struct short_attr *) (mapping + page - sizeof *short_attr);
+    short_attr->protocol = PTHREAD_PRIO_NONE;
+    short_attr->flags = RTMUX_ATTR_COND;
+    short_attr->prioceiling = 0;
+    memset(&s, 0, sizeof s);
+    rc = sync_type_create(RTMUX_SYNC_COND, &s, (sync_attr_t *) short_attr);
+    check(rc == EOK && s.count == CLOCK_REALTIME,
+          "short condition attribute at page boundary", "expected realtime default");
+    if (rc == EOK)
+        (void) __sync_destroy(&s);
+    clock = (clockid_t) -1;
+    rc = pthread_condattr_getclock((const pthread_condattr_t *) short_attr,
+                                  &clock);
+    check(rc == EOK && clock == CLOCK_REALTIME,
+          "short condition getclock at page boundary", "expected realtime default");
+    short_attr->flags |= RTMUX_ATTR_EXTRA_FLAG;
+    memset(&s, 0, sizeof s);
+    errno = 0;
+    rc = sync_type_create(RTMUX_SYNC_COND, &s, (sync_attr_t *) short_attr);
+    check(rc == -1 && errno == EFAULT,
+          "condition rejects unreadable clock extension", "expected EFAULT");
+    if (rc == EOK)
+        (void) __sync_destroy(&s);
+    (void) munmap(mapping, (size_t) page * 2);
+}
+
+static void test_condattr_full_object_boundary(void)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    char *mapping;
+    pthread_condattr_t *attr;
+    clockid_t clock = (clockid_t) -1;
+    pthread_cond_t cond;
+    int init_rc, set_rc, get_rc, cond_rc;
+
+    if (page <= 0 || (size_t) page < sizeof *attr + 1) {
+        test_fail("full condition attribute boundary", "invalid page size");
+        return;
+    }
+    mapping = mmap(NULL, (size_t) page * 2, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mapping == MAP_FAILED) {
+        test_fail("full condition attribute boundary", "mmap failed");
+        return;
+    }
+    if (mprotect(mapping + page, (size_t) page, PROT_NONE) != 0) {
+        test_fail("full condition attribute boundary", "mprotect failed");
+        (void) munmap(mapping, (size_t) page * 2);
+        return;
+    }
+    attr = (pthread_condattr_t *) (mapping + page - sizeof *attr);
+    ((unsigned char *) attr)[-1] = 0xa5;
+    init_rc = pthread_condattr_init(attr);
+    set_rc = init_rc == EOK ? pthread_condattr_setclock(attr, CLOCK_MONOTONIC) : -1;
+    get_rc = set_rc == EOK ? pthread_condattr_getclock(attr, &clock) : -1;
+    cond_rc = get_rc == EOK ? pthread_cond_init(&cond, attr) : -1;
+    check(init_rc == EOK && set_rc == EOK && get_rc == EOK &&
+              clock == CLOCK_MONOTONIC && cond_rc == EOK &&
+              cond.count == CLOCK_MONOTONIC,
+          "full condition attribute boundary",
+          "init, selected clock, and condition creation must succeed");
+    check(((unsigned char *) attr)[-1] == 0xa5,
+          "condition attribute preserves preceding byte", "canary changed");
+    if (cond_rc == EOK)
+        (void) pthread_cond_destroy(&cond);
+    (void) munmap(mapping, (size_t) page * 2);
 }
 
 static void test_pthread_condattr_clock(void)
@@ -506,6 +623,12 @@ static void test_pthread_condattr_clock(void)
               pthread_condattr_getclock(&attr, &clockid) == EOK &&
               clockid == CLOCK_MONOTONIC,
           "pthread_condattr monotonic clock", "expected CLOCK_MONOTONIC");
+    pthread_cond_t cond;
+    int init_rc = pthread_cond_init(&cond, &attr);
+    check(init_rc == EOK && cond.count == CLOCK_MONOTONIC,
+          "pthread condition uses selected clock", "expected CLOCK_MONOTONIC");
+    if (init_rc == EOK)
+        (void) pthread_cond_destroy(&cond);
     check(pthread_condattr_setclock(&attr, -1) == EINVAL,
           "pthread_condattr bad clock", "expected EINVAL");
     check(pthread_condattr_getpshared(&attr, &pshared) == EOK &&
@@ -542,6 +665,94 @@ static void test_pthread_condattr_clock(void)
 
 /* sync_type_create — error paths */
 
+static void test_create_unknown_attribute_bits(void)
+{
+    _Static_assert(RTMUX_SYNC_ATTR_FLAGS_ALL == 0xc007000fU,
+                   "update the sync attribute flag test");
+    const unsigned types[] = {RTMUX_SYNC_MUTEX_FREE, RTMUX_SYNC_COND};
+    char detail[96] = "";
+    int bad = 0;
+
+    for (unsigned t = 0; t < sizeof types / sizeof types[0]; t++) {
+        for (unsigned bit = 0; bit < 32; bit++) {
+            unsigned flag = 1u << bit;
+            sync_attr_t attr = {0};
+            sync_t s = {.count = 123, .owner = 456};
+            int rc;
+
+            if (flag & (unsigned) RTMUX_SYNC_ATTR_FLAGS_ALL)
+                continue;
+            attr.flags = flag | (t == 0 ? RTMUX_ATTR_MUTEX : RTMUX_ATTR_COND);
+            attr.protocol = PTHREAD_PRIO_NONE;
+            errno = 0;
+            rc = sync_type_create(types[t], &s, &attr);
+            if (rc != -1 || errno != EINVAL || s.count != 123 || s.owner != 456) {
+                bad++;
+                snprintf(detail, sizeof detail, "type %u bit %u: rc=%d errno=%d",
+                         types[t], bit, rc, errno);
+            }
+            if (rc == EOK)
+                (void) __sync_destroy(&s);
+        }
+        for (unsigned kind = 5; kind < 16; kind++) {
+            sync_attr_t attr = {.protocol = PTHREAD_PRIO_NONE,
+                                .flags = kind << 16};
+            sync_t s = {.count = 123, .owner = 456};
+            int rc;
+
+            errno = 0;
+            rc = sync_type_create(types[t], &s, &attr);
+            if (rc != -1 || errno != EINVAL || s.count != 123 || s.owner != 456) {
+                bad++;
+                snprintf(detail, sizeof detail, "type %u kind %u: rc=%d errno=%d",
+                         types[t], kind, rc, errno);
+            }
+            if (rc == EOK)
+                (void) __sync_destroy(&s);
+        }
+    }
+    check(bad == 0, "sync create rejects undefined attribute bits", detail);
+}
+
+/* Only a MUTEX-kind attribute opts a mutex into priority inheritance, which is
+ * encoded as protocol zero; every other kind, RWLOCK included although its
+ * kind value shares the MUTEX bit, reads as a zero-filled attribute.
+ */
+static void test_create_mutex_inherit_needs_mutex_kind(void)
+{
+    static const struct {
+        unsigned kind;
+        unsigned expect;
+    } cases[] = {
+        {RTMUX_ATTR_MUTEX, RTMUX_SYNC_PRIOINHERIT},
+        {RTMUX_ATTR_UNKNOWN, RTMUX_SYNC_PRIONONE},
+        {RTMUX_ATTR_COND, RTMUX_SYNC_PRIONONE},
+        {RTMUX_ATTR_RWLOCK, RTMUX_SYNC_PRIONONE},
+        {RTMUX_ATTR_BARRIER, RTMUX_SYNC_PRIONONE},
+    };
+    char detail[96] = "";
+    int bad = 0;
+
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        sync_attr_t attr = {.protocol = PTHREAD_PRIO_INHERIT,
+                            .flags = cases[i].kind};
+        sync_t s = {0};
+        int rc = sync_type_create(RTMUX_SYNC_MUTEX_FREE, &s, &attr);
+        unsigned proto = (unsigned) s.count &
+                         (RTMUX_SYNC_PRIOINHERIT | RTMUX_SYNC_PRIONONE);
+
+        if (rc != EOK || proto != cases[i].expect) {
+            bad++;
+            snprintf(detail, sizeof detail, "kind %#x: rc=%d count=%#x",
+                     cases[i].kind, rc, (unsigned) s.count);
+        }
+        if (rc == EOK)
+            (void) __sync_destroy(&s);
+    }
+    check(bad == 0, "mutex create inherits priority only for a mutex attribute",
+          detail);
+}
+
 static void test_create_bad_type(void)
 {
     sync_t s;
@@ -558,6 +769,7 @@ static void test_create_cond_bad_clock(void)
     sync_attr_t attr;
     memset(&s, 0, sizeof(s));
     memset(&attr, 0, sizeof(attr));
+    attr.flags = RTMUX_ATTR_COND | RTMUX_ATTR_EXTRA_FLAG;
     attr.clockid = -999; /* not a valid clockid */
     errno = 0;
     int rc = sync_type_create(RTMUX_SYNC_COND, &s, &attr);
@@ -1000,12 +1212,14 @@ static void *pi_reuse_candidate(void *raw)
     while (!atomic_load_explicit(arg->check, memory_order_acquire) &&
            !atomic_load_explicit(arg->stop, memory_order_acquire))
         (void) __sched_yield();
-    if (__sched_get(0, 0, &sp) == EOK) {
-        atomic_store_explicit(arg->observed_prio, sp.sched_priority,
-                              memory_order_release);
-    }
-    while (!atomic_load_explicit(arg->stop, memory_order_acquire))
+    do {
+        if (__sched_get(0, 0, &sp) != -1 &&
+            sp.sched_curpriority > atomic_load_explicit(arg->observed_prio,
+                                                         memory_order_relaxed))
+            atomic_store_explicit(arg->observed_prio, sp.sched_curpriority,
+                                  memory_order_release);
         (void) __sched_yield();
+    } while (!atomic_load_explicit(arg->stop, memory_order_acquire));
     return NULL;
 }
 
@@ -1226,10 +1440,11 @@ static void test_pi_contender_timeout_does_not_match_reused_tid(void)
                  "mutex_owner=%#lx current=%#lx timed_out=%#lx "
                  "candidate_prio=%d",
                  mutex_owner, cur_owner, timed_out_owner, prio);
-        check(cur_owner == mutex_owner && prio < 30,
+        check(cur_owner == mutex_owner && prio >= 0 && prio < 30,
               "PI timed-out contender does not own recycled TID", detail);
     } else {
-        test_ok("PI timed-out contender TID was not recycled");
+        test_skip("PI timed-out contender TID reuse",
+                  "no candidate reused the timed-out TID");
     }
     (void) pthread_mutex_unlock(&mutex);
     (void) pthread_mutex_destroy(&mutex);
@@ -4327,9 +4542,13 @@ void test_sync(void)
     test_pthread_mutex_types();
     test_pthread_mutex_prio_protect_required_pass();
     test_create_cond_monotonic();
+    test_cond_short_attributes();
+    test_condattr_full_object_boundary();
     test_pthread_condattr_clock();
 
     test_create_bad_type();
+    test_create_unknown_attribute_bits();
+    test_create_mutex_inherit_needs_mutex_kind();
     test_create_cond_bad_clock();
     test_create_mutex_bad_protocol();
     test_create_mutex_prio_protect_required_pass();
@@ -4526,7 +4745,7 @@ static void *cbb_thread(void *raw)
     pthread_cleanup_push(cbb_finish, c);
     atomic_store(&c->ready, 1);
     while (!atomic_load(&c->go))
-        (void) sched_yield();
+        (void) __sched_yield();
     if (c->kind == CBB_RECEIVE)
         (void) msg_receive(c->chid, buf, sizeof buf, NULL);
     else if (c->kind == CBB_NANOSLEEP)
@@ -5413,7 +5632,7 @@ static void *blk_thread(void *raw)
      * thread's next block.
      */
     while (!atomic_load(&c->go))
-        (void) sched_yield();
+        (void) __sched_yield();
     switch (c->kind) {
     case BLK_RECEIVE:
         (void) msg_receive(c->chid, buf, sizeof buf, NULL);
@@ -5650,7 +5869,7 @@ static void *dw_receiver(void *raw)
 
     (void) test_pin_mask(1U << DW_RECV_HART);
     while (!atomic_load(&r->go))
-        (void) sched_yield();
+        (void) __sched_yield();
     (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL, &ns, NULL);
     r->rc = msg_receive_notification(r->chid, &r->n, sizeof r->n, NULL);
     r->err = errno;
@@ -5673,7 +5892,8 @@ static void dw_notify_timeout(void)
     const char *what = "notification claimed as the receive timeout fires";
     pthread_t th;
     int coid = -1;
-    bool armed = false, held = false, taken = false, made = false;
+    bool armed = false, rejected = false, held = false, taken = false;
+    bool made = false;
 
     r = (struct dw_recv) {.chid = channel_create(0)};
     if (r.chid != -1)
@@ -5684,6 +5904,8 @@ static void dw_notify_timeout(void)
         (void) test_pin_mask(1U << DW_SEND_HART);
         sleep_ms(10); /* the receiver has pinned itself and spins on go */
         armed = dw_inject("stall-ready", th, DW_STALL_MS) == 0;
+        /* A rejected re-arm must leave the original target in place. */
+        rejected = armed && dw_inject("stall-ready", (pthread_t) 0, 0) == 1;
         atomic_store(&r.go, 1);
         held = armed && wait_thread_state(th, STATE_RECEIVE);
         if (held)
@@ -5692,7 +5914,8 @@ static void dw_notify_timeout(void)
         (void) test_pin_mask(~0U);
         (void) pthread_join(th, NULL);
     }
-    check(armed && held && taken, what, "fixture: receiver not held at the wakeup");
+    check(rejected && held && taken, what,
+          "fixture: rejected arm changed the target or receiver was not held");
     if (taken)
         check(r.rc == 0 && r.n.code == DW_CODE, what,
               r.rc == 0 ? "wrong notification" : "the notification was lost to the timeout");
@@ -5762,7 +5985,7 @@ static void *dw_past_sleeper(void *raw)
 
     (void) test_pin_mask(DW_AWAY_FROM_BOOT);
     while (!atomic_load(&z->go))
-        (void) sched_yield();
+        (void) __sched_yield();
     z->rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &z->until, NULL);
     return NULL;
 }
@@ -6207,82 +6430,6 @@ int dispatch_window(void)
  * teardown makes it). A persistent "inject serve" helper takes the commands:
  * no process can be spawned while a hart is held in the kernel.
  */
-struct kw_serve {
-    pid_t pid;
-    int to, from;
-};
-
-static int kw_serve_start(struct kw_serve *k)
-{
-    int in[2], out[2];
-    posix_spawn_file_actions_t fa;
-    char *argv[] = {"inject", "serve", NULL};
-    int rc;
-
-    if (pipe(in) || pipe(out))
-        return -2;
-    (void) fcntl(in[1], F_SETFD, FD_CLOEXEC);
-    (void) fcntl(out[0], F_SETFD, FD_CLOEXEC);
-    rc = posix_spawn_file_actions_init(&fa);
-    if (!rc)
-        rc = posix_spawn_file_actions_adddup2(&fa, in[0], 0);
-    if (!rc)
-        rc = posix_spawn_file_actions_adddup2(&fa, out[1], 1);
-    if (!rc)
-        rc = posix_spawn(&k->pid, "/bin/inject", &fa, NULL, argv, NULL);
-    posix_spawn_file_actions_destroy(&fa);
-    close(in[0]);
-    close(out[1]);
-    k->to = in[1];
-    k->from = out[0];
-    return rc ? rc : 0;
-}
-
-/* Send one line to the helper. */
-static void kw_send(struct kw_serve *k, const char *line)
-{
-    (void) write(k->to, line, strlen(line));
-}
-
-/* Read one reply line from the helper into buf. */
-static bool kw_line(struct kw_serve *k, char *buf, size_t n)
-{
-    size_t i = 0;
-    char c;
-
-    while (i + 1 < n && read(k->from, &c, 1) == 1) {
-        if (c == '\n') {
-            buf[i] = '\0';
-            return true;
-        }
-        buf[i++] = c;
-    }
-    buf[i] = '\0';
-    return false;
-}
-
-/* Run one inject command line in the helper; its exit status. */
-static int kw_cmd(struct kw_serve *k, const char *fmt, ...)
-{
-    char line[160];
-    va_list ap;
-
-    va_start(ap, fmt);
-    vsnprintf(line, sizeof line - 1, fmt, ap);
-    va_end(ap);
-    strcat(line, "\n");
-    kw_send(k, line);
-    return kw_line(k, line, sizeof line) ? atoi(line) : -1;
-}
-
-static void kw_serve_stop(struct kw_serve *k)
-{
-    close(k->to);
-    close(k->from);
-    if (k->pid > 0)
-        (void) waitpid(k->pid, NULL, 0);
-}
-
 /* Run on exactly the harts in run; threads created from here may run anywhere
  * in inherit.
  */
@@ -6328,8 +6475,11 @@ static void *kw_s1(void *raw)
 {
     struct kw *w = raw;
 
-    (void) kw_pin(1U << 1, w->t_mask);
-    w->t_made = test_start_thread(&w->t, SCHED_FIFO, KW_LOW, kw_target, w) == EOK ? 1 : -1;
+    w->t_made = kw_pin(1U << 1, w->t_mask) == 0 &&
+                        test_start_thread(&w->t, SCHED_FIFO, KW_LOW, kw_target,
+                                          w) == EOK
+                    ? 1
+                    : -1;
     while (!atomic_load(&w->stop_s1))
         ;
     return NULL;
@@ -6383,7 +6533,7 @@ static void *kw_reprio_call(void *raw)
     return NULL;
 }
 
-static void kw_reprio_stop(struct kw_serve *k)
+static void kw_reprio_stop(struct inject_serve *k)
 {
     static struct kw w;
     const char *what = "stop during a priority change of a READY thread";
@@ -6398,19 +6548,20 @@ static void kw_reprio_stop(struct kw_serve *k)
     for (int i = 0; i < 300 && !w.t_made; i++)
         sleep_ms(10);
     ready = w.t_made == 1 && wait_thread_state(w.t, STATE_READY);
-    armed = ready && kw_cmd(k, "stall-reprio %d %d %d", (int) getpid(),
-                            (int) w.t, KW_HOLD_MS) == 0;
+    armed =
+        ready && inject_serve_cmd(k, "stall-reprio %d %d %d", (int) getpid(),
+                                  (int) w.t, KW_HOLD_MS) == 0;
     if (armed) {
         /* The helper stops the thread while this call is held in the window. */
         char line[64];
 
         snprintf(line, sizeof line, "site-wait reprio\npoke %d %d stop\n",
                  (int) getpid(), (int) w.t);
-        kw_send(k, line);
+        inject_serve_send(k, line);
         if (pthread_create(&call, NULL, kw_reprio_call, &w) == EOK)
             (void) pthread_join(call, NULL);
-        stopped = kw_line(k, line, sizeof line) &&
-                  kw_line(k, line, sizeof line) && atoi(line) == 0;
+        stopped = inject_serve_line(k, line, sizeof line) &&
+                  inject_serve_line(k, line, sizeof line) && atoi(line) == 0;
         atomic_store(&w.stop_s1,
                      1); /* hart 1 is free: the thread runs unless stopped */
         frozen = kw_frozen(&w, 300);
@@ -6422,7 +6573,8 @@ static void kw_reprio_stop(struct kw_serve *k)
     atomic_store(&w.stop_s1, 1);
     atomic_store(&w.stop_t, 1);
     if (w.t_made == 1) {
-        (void) kw_cmd(k, "poke %d %d ready", (int) getpid(), (int) w.t);
+        (void) inject_serve_cmd(k, "poke %d %d ready", (int) getpid(),
+                                (int) w.t);
         (void) pthread_join(w.t, NULL);
     }
     (void) pthread_join(s1, NULL);
@@ -6479,7 +6631,7 @@ static void kw_rr_free(struct kw *w, pthread_t s1)
     (void) pthread_join(s1, NULL);
 }
 
-static void kw_ready_reprio(struct kw_serve *k)
+static void kw_ready_reprio(struct inject_serve *k)
 {
     static struct kw w;
     static struct kw_rr t, u;
@@ -6509,13 +6661,13 @@ static void kw_ready_reprio(struct kw_serve *k)
         goto out;
     }
     /* Hart 1 is busy above T and U: each is queued, not run, when readied. */
-    waked = kw_cmd(k, "stall-ready %d %d %d", (int) getpid(), (int) t.tid,
-                   KW_HOLD_MS) == 0 &&
+    waked = inject_serve_cmd(k, "stall-ready %d %d %d", (int) getpid(),
+                             (int) t.tid, KW_HOLD_MS) == 0 &&
             pthread_create(&waker, NULL, kw_rr_waker, &t) == 0;
-    held = waked && kw_cmd(k, "site-wait ready") == 0;
+    held = waked && inject_serve_cmd(k, "site-wait ready") == 0;
     if (held) {
         changed = pthread_setschedparam(t.tid, SCHED_FIFO, &sp) == 0;
-        (void) kw_cmd(k, "site-release ready");
+        (void) inject_serve_cmd(k, "site-release ready");
     }
     if (waked)
         (void) pthread_join(waker, NULL);
@@ -6556,7 +6708,7 @@ out:
 /* A steal held between its two dispatch locks (STALL_STEAL), and a stop in
  * that window: the stealer must not run a thread stopped in transit.
  */
-static void kw_steal(struct kw_serve *k, bool stop)
+static void kw_steal(struct inject_serve *k, bool stop)
 {
     static struct kw w;
     const char *what = stop ? "stop of a thread a steal holds in transit"
@@ -6573,13 +6725,14 @@ static void kw_steal(struct kw_serve *k, bool stop)
     for (int i = 0; i < 300 && !w.t_made; i++)
         sleep_ms(10);
     ready = w.t_made == 1 && wait_thread_state(w.t, STATE_READY);
-    armed = ready && kw_cmd(k, "stall-steal %d %d %d", (int) getpid(), (int) w.t,
-                            KW_HOLD_MS) == 0;
+    armed = ready && inject_serve_cmd(k, "stall-steal %d %d %d", (int) getpid(),
+                                      (int) w.t, KW_HOLD_MS) == 0;
     if (armed) {
         atomic_store(&w.s2_sleep, 1); /* hart 2 blocks and steals the thread */
-        taken = kw_cmd(k, "site-wait steal") == 0;
-        poked = taken && kw_cmd(k, "poke %d %d %s", (int) getpid(), (int) w.t,
-                                stop ? "stop" : "ready") == 0;
+        taken = inject_serve_cmd(k, "site-wait steal") == 0;
+        poked =
+            taken && inject_serve_cmd(k, "poke %d %d %s", (int) getpid(),
+                                      (int) w.t, stop ? "stop" : "ready") == 0;
         if (stop && poked) {
             sleep_ms(KW_HOLD_MS); /* past the hold */
             ok = kw_frozen(&w, 300);
@@ -6594,7 +6747,8 @@ static void kw_steal(struct kw_serve *k, bool stop)
     atomic_store(&w.stop_s1, 1);
     atomic_store(&w.stop_s2, 1);
     if (w.t_made == 1) {
-        (void) kw_cmd(k, "poke %d %d ready", (int) getpid(), (int) w.t);
+        (void) inject_serve_cmd(k, "poke %d %d ready", (int) getpid(),
+                                (int) w.t);
         (void) pthread_join(w.t, NULL);
     }
     (void) pthread_join(s1, NULL);
@@ -6602,33 +6756,35 @@ static void kw_steal(struct kw_serve *k, bool stop)
 }
 
 /* SCHED_STATS 0 through the helper, or -1. */
-static int kw_steal_locks(struct kw_serve *k)
+static int kw_steal_locks(struct inject_serve *k)
 {
     static const char key[] = "empty-steal-locks=";
     char line[64];
     int n = -1;
 
-    kw_send(k, "sched-stats\n");
+    inject_serve_send(k, "sched-stats\n");
     /* A failed read prints only the status line: do not wait for another. */
-    if (kw_line(k, line, sizeof line) && !strncmp(line, key, sizeof key - 1)) {
+    if (inject_serve_line(k, line, sizeof line) &&
+        !strncmp(line, key, sizeof key - 1)) {
         n = atoi(line + sizeof key - 1);
-        (void) kw_line(k, line, sizeof line); /* the status line */
+        (void) inject_serve_line(k, line, sizeof line); /* the status line */
     }
     return n;
 }
 
 /* SCHED_STATS 1 through the helper, or -1. */
-static int kw_as_locks(struct kw_serve *k)
+static int kw_as_locks(struct inject_serve *k)
 {
     static const char key[] = "as-slock-takes=";
     char line[64];
     int n = -1;
 
-    kw_send(k, "as-lock-stats\n");
+    inject_serve_send(k, "as-lock-stats\n");
     /* A failed read prints only the status line: do not wait for another. */
-    if (kw_line(k, line, sizeof line) && !strncmp(line, key, sizeof key - 1)) {
+    if (inject_serve_line(k, line, sizeof line) &&
+        !strncmp(line, key, sizeof key - 1)) {
         n = atoi(line + sizeof key - 1);
-        (void) kw_line(k, line, sizeof line); /* the status line */
+        (void) inject_serve_line(k, line, sizeof line); /* the status line */
     }
     return n;
 }
@@ -6640,7 +6796,7 @@ static int kw_as_locks(struct kw_serve *k)
  */
 #define KW_AS_CALLS 1000
 
-static void kw_as_lock_free(struct kw_serve *k)
+static void kw_as_lock_free(struct inject_serve *k)
 {
     int c0 = kw_as_locks(k), c1, taken;
 
@@ -6660,7 +6816,7 @@ static void kw_as_lock_free(struct kw_serve *k)
 }
 
 /* An idle system: the harts' steal scans take no lock of an empty queue. */
-static void kw_empty_peek(struct kw_serve *k)
+static void kw_empty_peek(struct inject_serve *k)
 {
     int c0 = kw_steal_locks(k), c1;
 
@@ -6672,13 +6828,153 @@ static void kw_empty_peek(struct kw_serve *k)
           "remote dispatch locks taken on empty queues");
 }
 
+/* SCHED_STATS 2 and 3 through the helper: the locks of the dispatch queues of
+ * harts 1 and 2, where the fixture's thread can be queued, that the
+ * select_thread steal scan (n[0]) and the idle one (n[1]) took and let go of
+ * with nothing taken.
+ */
+static bool kw_futile_locks(struct inject_serve *k, int n[2])
+{
+    static const char key[] = "futile-steal-locks=";
+    char line[64];
+    bool ok;
+
+    inject_serve_send(k, "steal-stats 6\n");
+    /* A failed read prints only the status line: do not wait for another. */
+    if (!inject_serve_line(k, line, sizeof line) || strncmp(line, key, sizeof key - 1))
+        return false;
+    char *p = line + sizeof key - 1, *end;
+
+    n[0] = (int) strtol(p, &end, 10);
+    ok = end != p && *end == ' ';
+    p = end;
+    n[1] = (int) strtol(p, &end, 10);
+    ok = ok && end != p && *end == '\0';
+    (void) inject_serve_line(k, line, sizeof line); /* the status line */
+    return ok;
+}
+
+/* The drivers of the steal scans: a thread on one hart that sleeps in a loop
+ * (each sleep runs select_thread, then the idle loop, there), and a round-robin
+ * thread above the queued one that yields in a loop (each yield runs
+ * select_thread at its own priority).
+ */
+struct kw_drive {
+    unsigned hart;
+    atomic_int stop;
+    atomic_long rounds;
+};
+
+static void *kw_napper(void *raw)
+{
+    struct kw_drive *d = raw;
+
+    if (kw_pin(1U << d->hart, 1U << d->hart) != 0)
+        return NULL; /* no rounds: the fixture check fails */
+    while (!atomic_load(&d->stop)) {
+        sleep_ms(1);
+        atomic_fetch_add(&d->rounds, 1);
+    }
+    return NULL;
+}
+
+static void *kw_yielder(void *raw)
+{
+    struct kw_drive *d = raw;
+    struct sched_param sp = {.sched_priority = KW_HIGH};
+
+    if (kw_pin(1U << d->hart, 1U << d->hart) != 0 ||
+        pthread_setschedparam(pthread_self(), SCHED_RR, &sp) != EOK)
+        return NULL; /* no rounds: the fixture check fails */
+    while (!atomic_load(&d->stop)) {
+        (void) __sched_yield();
+        atomic_fetch_add(&d->rounds, 1);
+    }
+    return NULL;
+}
+
+/* A queue holding only a thread no scanning hart may take, either pinned to
+ * the busy hart it is queued on or below the priority the scan looks for: the
+ * steal scans pass over it without its lock (the steal hints), but for a few
+ * locks taken while the hints catch up. Pinned, the napper on hart 2 runs
+ * both scans there against hart 1's queue; lower, the yielder on hart 2 runs
+ * select_thread above the thread's priority (the priority hint), and the napper
+ * on hart 3 runs both scans against a thread pinned off that hart. Without the
+ * hints each nap and each yield takes such a lock.
+ */
+static void kw_futile_steal(struct inject_serve *k, bool low)
+{
+    static struct kw w;
+    static struct kw_drive nap, yield;
+    const char *what = low ? "steal scans pass over a lower-priority queue"
+                           : "steal scans pass over a queue pinned elsewhere";
+    pthread_t s1, napper, yielder;
+    bool fixture = false, yielding = false, ok = false;
+    int c0[2] = {-1, -1}, c1[2] = {-1, -1};
+    long naps = 0, yields = 0;
+
+    /* Pinned: T may run on hart 1 only; hart 2 sleeps in a loop. Lower: T may
+     * also run on hart 2, where a thread above it yields in a loop; hart 3
+     * sleeps in a loop.
+     */
+    w = (struct kw) {.t_mask = low ? (1U << 1) | (1U << 2) : 1U << 1};
+    nap = (struct kw_drive) {.hart = low ? 3U : 2U};
+    yield = (struct kw_drive) {.hart = 2U};
+    if (low) {
+        if (test_start_thread(&yielder, SCHED_FIFO, KW_HIGH, kw_yielder, &yield) != EOK) {
+            test_fail(what, "fixture: yielder");
+            return;
+        }
+        yielding = true;
+        sleep_ms(50); /* on hart 2 before T is queued */
+    }
+    if (test_start_thread(&s1, SCHED_FIFO, KW_HIGH, kw_s1, &w) != EOK) {
+        test_fail(what, "fixture: spinner");
+        goto out_yield;
+    }
+    for (int i = 0; i < 300 && !w.t_made; i++)
+        sleep_ms(10);
+    if (w.t_made == 1 && wait_thread_state(w.t, STATE_READY) &&
+        test_start_thread(&napper, SCHED_FIFO, KW_HIGH, kw_napper, &nap) == EOK) {
+        sleep_ms(50); /* the hints settle: a few locks */
+        fixture = kw_futile_locks(k, c0);
+        sleep_ms(500);
+        fixture = fixture && kw_futile_locks(k, c1);
+        naps = atomic_load(&nap.rounds);
+        yields = atomic_load(&yield.rounds);
+        ok = wait_thread_state(w.t, STATE_READY); /* still queued, not run */
+        atomic_store(&nap.stop, 1);
+        (void) pthread_join(napper, NULL);
+    }
+    printf("k65-windows: %s queue: futile steal locks over 500 ms: "
+           "select %d idle %d (%ld naps, %ld yields)\n",
+           low ? "lower-priority" : "pinned", c1[0] - c0[0], c1[1] - c0[1],
+           naps, yields);
+    check(fixture && ok && naps >= 50 && (!low || yields >= 100), what,
+          "fixture: no counters, T ran, or the drivers did not run");
+    check(fixture && c1[0] - c0[0] <= 4, what,
+          "select_thread locked queues it could take nothing from");
+    check(fixture && c1[1] - c0[1] <= 4, what,
+          "the idle loop locked queues it could take nothing from");
+    atomic_store(&w.stop_t, 1);
+    atomic_store(&w.stop_s1, 1);
+    if (w.t_made == 1)
+        (void) pthread_join(w.t, NULL); /* runs on hart 1 once s1 ends */
+    (void) pthread_join(s1, NULL);
+out_yield:
+    if (yielding) {
+        atomic_store(&yield.stop, 1);
+        (void) pthread_join(yielder, NULL);
+    }
+}
+
 int k65_windows(void)
 {
-    struct kw_serve k = {.to = -1, .from = -1};
+    struct inject_serve k = {.to = -1, .from = -1};
 
     if (sysconf(_SC_NPROCESSORS_ONLN) < 4 || inject_run("alloc-status", NULL, NULL))
         return TC_EXIT_SKIP;
-    int src = kw_serve_start(&k);
+    int src = inject_serve_start(&k);
 
     if (src) {
         char d[48];
@@ -6689,12 +6985,14 @@ int k65_windows(void)
     }
     (void) kw_pin(1U, ~0U); /* stay off harts 1 and 2 */
     kw_empty_peek(&k);
+    kw_futile_steal(&k, false);
+    kw_futile_steal(&k, true);
     kw_ready_reprio(&k);
     kw_as_lock_free(&k);
     kw_reprio_stop(&k);
     kw_steal(&k, true);
     (void) kw_pin(~0U, ~0U);
-    kw_serve_stop(&k);
+    inject_serve_stop(&k);
     return 0;
 }
 

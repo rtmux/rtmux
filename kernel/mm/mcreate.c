@@ -46,6 +46,7 @@ int mm_mcreate(process_t *prp)
     if (!prp)
         return EINVAL;
 
+    poison_free_selftest();
     pgdir = cpu_pgdir_create();
     if (!pgdir)
         return ENOMEM;
@@ -84,18 +85,33 @@ int mm_mcreate(process_t *prp)
 void mm_mdestroy(process_t *prp)
 {
     address_t *adp;
+    pagetable_t pgdir = NULL;
 
     if (!prp)
         return;
+
+    /* Take the address space and its tables away under as_slock, the lock
+     * ksys_manipulate holds across its walk: a manipulation of this address
+     * space already running finishes before they are freed, and one that starts
+     * before adp itself is freed finds no tables (ESRCH) instead of freed ones.
+     * prp->memory goes under the same lock, so only one caller claims adp, and
+     * a kernel reader that finds adp through prp under as_slock (inject_pte)
+     * sees both or neither. Roottask must still not hand the kernel this adp
+     * once process_shutdown has returned.
+     */
     kspinlock_lock(&as_slock);
-    adp = prp->memory;
-    prp->memory = NULL;
+    if ((adp = prp->memory)) {
+        pgdir = (pagetable_t) adp->cpu.pgdir;
+        prp->memory = NULL;
+#ifdef CONFIG_DEBUG_POISON_FREE
+        memset(adp, POISON_FREE_BYTE, sizeof(*adp));
+#endif
+        adp->cpu.pgdir = NULL;
+    }
     kspinlock_unlock(&as_slock);
     if (!adp)
         return;
-
-    if (adp->cpu.pgdir)
-        cpu_pgdir_free((pagetable_t) adp->cpu.pgdir);
-
+    if (pgdir)
+        cpu_pgdir_free(pgdir);
     _sfree(adp, sizeof(*adp));
 }

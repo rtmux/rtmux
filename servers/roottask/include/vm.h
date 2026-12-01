@@ -81,6 +81,9 @@ int vm_open_fd(ioserv_context_t *ctp,
                path_object_t **obp);
 int vm_fd_compact(void);
 unsigned vm_fd_zombie_count(void);
+unsigned vm_fd_object_count(void);
+unsigned vm_fd_handoff_count(void);
+unsigned vm_fd_stranded_count(void);
 void vm_fd_describe(char *buf, size_t len);
 int vm_fd_setname(path_object_t *obp, char *name);
 
@@ -92,6 +95,7 @@ int rdecl proc_rlock_adp(pid_t pid);
 int rdecl proc_wlock_adp(pid_t pid);
 int rdecl proc_unlock_adp(pid_t pid);
 int rdecl proc_rlock_promote_adp(pid_t pid);
+void rdecl proc_rlock_upgrade_adp(pid_t pid);
 void rdecl proc_lock_owner_mark(pid_t pid);
 
 int vm_tymem_open(const char *path,

@@ -137,6 +137,41 @@ kstats_put(struct kstats_out *o, const char *fmt, ...)
         o->len += (size_t) n;
 }
 
+/* Roottask's own connections, fd and side channel, those with a live channel; a
+ * walk of its connection vectors, made only for a /sys/kstats read. *stale
+ * receives how many it still holds whose channel is gone. One walk with an info
+ * buffer classifies each by RTMUX_FLG_COF_DEAD, so a channel that dies
+ * meanwhile cannot be counted in neither. Filling the buffer can fail with
+ * ENOSPC (no endpoint capability left); the live count is then taken by a walk
+ * without a buffer, which skips dead connections, and *partial is set, since
+ * *stale counts only those seen before the failure.
+ */
+static unsigned roottask_connections(unsigned *stale, bool *partial)
+{
+    struct _server_info info;
+    unsigned n = 0;
+    int coid = 0;
+
+    *stale = 0;
+    *partial = false;
+    for (int r; (r = connect_server_info(0, (uint64_t) coid, &info)) != -1;
+         coid = r + 1) {
+        if (info.flags & RTMUX_FLG_COF_DEAD)
+            ++*stale;
+        else
+            n++;
+    }
+    if (errno != ENOSPC)
+        return n;
+    *partial = true;
+    n = 0;
+    coid = 0;
+    for (int r; (r = connect_server_info(0, (uint64_t) coid, NULL)) != -1;
+         coid = r + 1)
+        n++;
+    return n;
+}
+
 /* /sys/kstats: "key=value" lines, one per gauge. Keys are documented in
  * docs/kstats.md. Only aggregate counts; no object ids or pointers.
  */
@@ -226,13 +261,21 @@ static size_t synth_kstats(char *buf, size_t cap)
                    (unsigned long long) rcs.disconnects);
     }
     {
-        unsigned live, mappings, peak;
+        unsigned live, mappings, peak, conns, stale;
+        bool partial;
 
         cpiofs_ocb_stats(&live, &mappings, &peak);
+        conns = roottask_connections(&stale, &partial);
         kstats_put(&o,
                    "cpiofs.ocbs=%u\ncpiofs.ocb_mappings=%u\n"
-                   "cpiofs.ocb_peak=%u\nmmapfd.zombies=%u\n",
-                   live, mappings, peak, vm_fd_zombie_count());
+                   "cpiofs.ocb_peak=%u\nmmapfd.zombies=%u\n"
+                   "mmapfd.objects=%u\nmmapfd.handoffs=%u\n"
+                   "mmapfd.stranded=%u\nroottask.connections=%u\n"
+                   "roottask.connections_stale=%u\n"
+                   "roottask.connections_partial=%u\n",
+                   live, mappings, peak, vm_fd_zombie_count(),
+                   vm_fd_object_count(), vm_fd_handoff_count(),
+                   vm_fd_stranded_count(), conns, stale, partial ? 1U : 0U);
     }
 
     /* The TLB and I-cache counters come from the same kernel call as the pools:
@@ -263,6 +306,14 @@ static size_t synth_kstats(char *buf, size_t cap)
                    "loader.images=%lu\nloader.image_msgs=%lu\n"
                    "loader.image_msgs_max=%u\n",
                    loads, msgs, msgs_max);
+    }
+    {
+        uint64_t reap_max, reap_slow;
+
+        proc_exit_reap_stats(&reap_max, &reap_slow);
+        kstats_put(&o, "exit.reap_max_ns=%llu\nexit.reap_over_100ms=%llu\n",
+                   (unsigned long long) reap_max,
+                   (unsigned long long) reap_slow);
     }
     timer_count = ks.timer_count;
     if (rc == EOK && timer_count > CONFIG_PROCESSORS_MAX)

@@ -168,9 +168,6 @@ void rdecl thread_specret(thread_t *thp);
 /* Notification-based replacement for SIGCHLD — implemented in roottask */
 void notification_notify_proc_terminated(process_t *parent, process_t *prp);
 
-/* Unconditional process kill (replaces SIGKILL) — implemented in roottask */
-void process_destroy(process_t *prp, pid_t killer_pid);
-
 void heap_init(size_t);
 int crit_sfree(void *p, size_t size);
 
@@ -194,8 +191,25 @@ void ksys_start_roottask(void);
 
 void _smpstart(void);
 void cpu_idle(unsigned cpu);
+bool rdecl idle_settle_deferred(unsigned cpu);
 void __attribute__((noreturn)) idle_run_thread(thread_t *thp);
 thread_t *idle_pick_thread(unsigned cpu);
+#if CONFIG_PROCESSORS_MAX > 1
+/* What a steal scan by one hart last found on each remote queue: the queue's
+ * steal_seq when a walk under its lock found nothing at or above prio
+ * (DISPATCH_HINT_FUTILE). Only the scanning hart reads or writes its row, kept
+ * on cache lines of its own; seq 0 is no record (a non-empty queue has had an
+ * enqueue).
+ */
+struct steal_futile {
+    uint64_t seq;
+    int32_t at; /* nothing at or above this priority */
+};
+struct steal_futile_row {
+    struct steal_futile q[CONFIG_PROCESSORS_MAX];
+} __attribute__((aligned(64)));
+extern struct steal_futile_row steal_futile[CONFIG_PROCESSORS_MAX];
+#endif
 
 void rdecl interrupt_init(void);
 int rdecl interrupt_attach(unsigned level,
@@ -203,15 +217,29 @@ int rdecl interrupt_attach(unsigned level,
                                                              int id),
                            void *area,
                            unsigned flags);
-int rdecl interrupt_attach_event(unsigned level,
-                                 const struct sigevent *event,
-                                 unsigned flags);
+interrupt_t *rdecl
+interrupt_attach_prepare(unsigned level,
+                         const struct sigevent *(*handler)(void *area, int id),
+                         void *area,
+                         const struct sigevent *event,
+                         unsigned flags);
+int rdecl interrupt_attach_check(unsigned level, unsigned flags);
+int rdecl interrupt_attach_commit(interrupt_t *itp);
+void rdecl interrupt_attach_discard(interrupt_t *itp);
 int rdecl interrupt_detach_entry(process_t *prp, unsigned index);
-void rdecl interrupt_detach_owned(process_t *prp, thread_t *thp);
+bool rdecl interrupt_detach_owned(process_t *prp, thread_t *thp);
+thread_t *rdecl interrupt_heir_locked(process_t *prp, thread_t *dying);
 void rdecl interrupt_proc_link(process_t *prp, interrupt_t *itp);
-void rdecl interrupt_release(process_t *prp, interrupt_t *itp);
+void rdecl interrupt_unlink_locked(interrupt_t *itp);
+void rdecl interrupt_reap(process_t *prp, interrupt_t *itp);
+struct interrupt_query_entry;
+void *rdecl interrupt_query_snapshot(unsigned index,
+                                     unsigned *found,
+                                     struct interrupt_query_entry *snap);
 int rdecl interrupt_mask(unsigned level, interrupt_t *itp);
+interrupt_t *rdecl interrupt_mask_claim(unsigned level, int irq);
 int rdecl interrupt_unmask(unsigned level, interrupt_t *itp);
+int rdecl interrupt_unmask_count(unsigned level, interrupt_t *itp, unsigned n);
 int rdecl get_interrupt_level(thread_t *act, unsigned vector);
 
 unsigned(xferiov_pos)(CPU_REGISTERS *regs);
@@ -423,6 +451,20 @@ void smp_inject_ap_crash(unsigned cpu);
 void plic_init(void);
 void plic_inithart(void);
 void cpu_force_fpu_save(thread_t *thp);
+
+/* debug/poison-free.c: freed page tables and thread souls are filled with
+ * POISON_FREE_BYTE and held back from reuse (CONFIG_DEBUG_POISON_FREE).
+ */
+#define POISON_FREE_BYTE 0x6b
+enum { POISON_PGTABLE_ROOT, POISON_PGTABLE_HEAP, POISON_PGTABLE_PA };
+#ifdef CONFIG_DEBUG_POISON_FREE
+size_t poison_free_find(const void *p, size_t len);
+void poison_free_pgtable(void *va, unsigned kind);
+bool poison_free_soul(void *ptr, size_t size);
+void poison_free_selftest(void);
+#else
+#define poison_free_selftest() ((void) 0)
+#endif
 #ifdef CONFIG_DEBUG_DISPATCH_OWNER
 /* debug/dispatch-owner.c */
 void dispatch_owner_run_site(void *ra);
@@ -444,6 +486,12 @@ void inject_mutex_lock_stall(process_t *prp);
 void inject_mutex_lock_early(process_t *prp);
 void inject_mutex_lock_propagated(process_t *prp);
 void inject_force_ready_stall(thread_t *thp);
+void inject_imto_bounce_stall(thread_t *thp);
+bool inject_block_recheck_stall(thread_t *thp);
+void inject_block_recheck_done(void);
+void inject_timeout_start_stall(const thread_t *thp);
+void inject_irq_dispatch_stall(const process_t *prp);
+void inject_irq_mask_seen(const process_t *prp);
 void inject_cancel_stall(thread_t *thp);
 void inject_sync_waker_stall(thread_t *thp);
 void inject_reply_claim_stall(const connect_t *received);
@@ -456,7 +504,19 @@ void inject_send_pick_window(const thread_t *act);
 void inject_force_ready_claimed(thread_t *thp);
 void inject_unblock_force_window(thread_t *thp);
 void inject_kpage_zero_slow(const thread_t *act);
+bool inject_kpage_zero_fail(const thread_t *act);
 void inject_thread_create_published(const process_t *prp);
+void inject_timer_settime_window(const process_t *prp);
+void inject_notification_lend_window(void);
+void inject_stop_window(const thread_t *thp);
+void inject_exit_heir_window(const process_t *prp);
+void inject_exit_flag_window(const process_t *prp);
+void inject_vector_grow_window(const vector_t *vec);
+void inject_send_handoff_window(const process_t *prp);
+void inject_send_lend_window(const process_t *prp);
+bool inject_block_release_window(thread_t *thp);
+void inject_block_release_done(void);
+void inject_note_queued_null(const thread_t *thp);
 void inject_unblock_reply_window(const thread_t *client);
 bool inject_reply_unblock_preempt(void);
 void inject_xfer_start(const thread_t *act);
@@ -479,6 +539,16 @@ extern atomic_uint inject_as_slock_takes;
             atomic_fetch_add_explicit(&inject_empty_steal_locks, 1, \
                                       memory_order_relaxed);        \
     } while (0)
+
+/* Remote dispatch locks a steal scan took and let go of with nothing taken, by
+ * scan and by the CPU whose queue it was (SCHED_STATS 2 and 3).
+ */
+enum { INJECT_STEAL_DISPATCH, INJECT_STEAL_IDLE, INJECT_STEAL_SCANS };
+extern atomic_uint inject_futile_steal_locks[INJECT_STEAL_SCANS]
+                                            [CONFIG_PROCESSORS_MAX];
+#define inject_note_futile_steal_lock(scan, src)                        \
+    atomic_fetch_add_explicit(&inject_futile_steal_locks[scan][src], 1, \
+                              memory_order_relaxed)
 void inject_ready_stall(thread_t *thp);
 void inject_switch_stall(thread_t *thp);
 void inject_timer_fire_stall(thread_t *thp, const uint32_t *wait_seq);
@@ -495,6 +565,7 @@ void inject_note_sched_return(thread_t *act, bool switched);
 void inject_in_departure(int on);
 void inject_note_prio_work(void);
 void inject_note_prio_deferred_run(void);
+bool inject_idle_hold(unsigned cpu);
 int inject_should_fail_turnstile(process_t *prp); /* debug/inject.c */
 void inject_note_manip_failure(unsigned pages);
 bool inject_pte_map_stop(const void *adp, uintptr_t start, uintptr_t *endp);
@@ -534,6 +605,7 @@ static inline void inject_reprio_stall(thread_t *thp)
     (void) thp;
 }
 #define inject_note_empty_steal_lock(dpp) ((void) 0)
+#define inject_note_futile_steal_lock(scan, src) ((void) 0)
 #define inject_note_as_slock() ((void) 0)
 static inline void inject_ready_stall(thread_t *thp)
 {
@@ -556,6 +628,28 @@ static inline void inject_sync_waker_stall(thread_t *thp)
 static inline void inject_force_ready_stall(thread_t *thp)
 {
     (void) thp;
+}
+static inline void inject_imto_bounce_stall(thread_t *thp)
+{
+    (void) thp;
+}
+static inline bool inject_block_recheck_stall(thread_t *thp)
+{
+    (void) thp;
+    return false;
+}
+static inline void inject_block_recheck_done(void) {}
+static inline void inject_timeout_start_stall(const thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_irq_dispatch_stall(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_irq_mask_seen(const process_t *prp)
+{
+    (void) prp;
 }
 static inline void inject_cancel_stall(thread_t *thp)
 {
@@ -603,9 +697,53 @@ static inline void inject_kpage_zero_slow(const thread_t *act)
 {
     (void) act;
 }
+static inline bool inject_kpage_zero_fail(const thread_t *act)
+{
+    (void) act;
+    return false;
+}
 static inline void inject_thread_create_published(const process_t *prp)
 {
     (void) prp;
+}
+static inline void inject_timer_settime_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_notification_lend_window(void) {}
+static inline void inject_stop_window(const thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_exit_heir_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_exit_flag_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_vector_grow_window(const vector_t *vec)
+{
+    (void) vec;
+}
+static inline void inject_send_handoff_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_send_lend_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline bool inject_block_release_window(thread_t *thp)
+{
+    (void) thp;
+    return false;
+}
+static inline void inject_block_release_done(void) {}
+static inline void inject_note_queued_null(const thread_t *thp)
+{
+    (void) thp;
 }
 static inline void inject_unblock_reply_window(const thread_t *client)
 {
@@ -658,6 +796,11 @@ static inline void inject_in_departure(int on)
 }
 static inline void inject_note_prio_work(void) {}
 static inline void inject_note_prio_deferred_run(void) {}
+static inline bool inject_idle_hold(unsigned cpu)
+{
+    (void) cpu;
+    return false;
+}
 static inline void inject_note_manip_failure(unsigned pages)
 {
     (void) pages;

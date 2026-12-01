@@ -578,6 +578,21 @@ void kext_process_destroy(void *data)
     if (prp->chancons.nentries && prp->chancons.nentries == prp->chancons.nfree)
         vector_free(&prp->chancons);
 
+    /* A debugger still attached goes with its target. Its owner (roottask's
+     * /proc writer) can outlive the target, and the close that would detach it
+     * comes later or never, so the process frees it here as its last holder: no
+     * thread is left (checked below) to fault into it, and the pins drained
+     * above were the only way a debug call could still hold it. The owner's
+     * later detach finds no process.
+     */
+    {
+        debug_t *dep =
+            __atomic_exchange_n(&prp->debugger, NULL, __ATOMIC_ACQ_REL);
+
+        if (dep)
+            debug_free(dep);
+    }
+
     /* Unlink the credential. cred_set mutates the shared per-euid refcount
      * (credential_t.links) and, on the last drop, unlinks and frees the entry
      * from credential_list. That shared state is serialized by cred_slock at
@@ -659,8 +674,6 @@ void kext_process_destroy(void *data)
     if (prp->join_queue)
         crash();
     /*  if(prp->session)            crash(); */
-    if (prp->debugger)
-        crash();
 
     /* prp->lock was a roottask-owned mux pointer; moved to root_process_t.
      * Roottask now asserts the slot is clean at root_process_fini time.
@@ -1271,8 +1284,27 @@ static void exec_commit(thread_t *act,
     prp->canstub = NULL;
     prp->priv_caps = kap->priv_caps;
     prp->valid_thp = cthp;
-    prp->exec_thp = NULL;
     process_child_locks_unlock(prp, shell);
+
+    /* The old image's interrupt attachments go with it: the caller's own and
+     * those its other threads passed to it as they were taken down.
+     */
+    if (prp->flags & RTMUX_FLG_PROC_CHECK_INTR)
+        (void) interrupt_detach_owned(prp, NULL);
+
+    /* An old attachment that fired at the caller during the exec left an
+     * interrupt pending on it; the new image attached nothing, so its first
+     * interrupt wait must not return for it. Nothing can set it again now.
+     */
+    atomic_clr(&cthp->flags, RTMUX_FLG_THR_INTR_PENDING);
+
+    /* Only now may another process create a thread here (thread_create refuses
+     * while exec_thp is set): one created during the sweep above could have
+     * attached an interrupt of the new image and lost it to the sweep.
+     */
+    kspinlock_lock(&prp->vec_slock);
+    prp->exec_thp = NULL;
+    kspinlock_unlock(&prp->vec_slock);
 
     kspinlock_lock(&cred_slock);
     cred_dirty(prp);

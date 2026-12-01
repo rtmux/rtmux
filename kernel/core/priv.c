@@ -72,7 +72,6 @@ extern void kext_register_mm_helpers_kex(void *);
 extern void kext_legal_cpu_mask(void *);
 extern void kext_get_kern_pgdir(void *);
 extern void kext_heartbeat(void *);
-extern void kext_stop_threads(void *);
 
 extern void kext_process_bind(void *);
 extern void kext_process_create(void *);

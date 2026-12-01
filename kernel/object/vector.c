@@ -195,7 +195,8 @@ static void vector_retire(void **slots, unsigned nentries)
  *
  * The next bit may be used as a flag for various purposes. Thread vectors use
  * it to indicate a destroyed thread which has not been joined while connections
- * use it to indicate close on exec.
+ * use it to indicate close on exec. A caller may pass object with that flag
+ * already set, so the slot is never visible to vector_lookup without it.
  *
  * vector_add, vector_rem and vector_flag of one vector must be serialized by
  * one lock (the vector's, see vector_set_lock); lookups need not take it. A
@@ -210,8 +211,8 @@ int rdecl vector_add(vector_t *vec, void *object, unsigned index)
     ptrdiff_t adjust;
 
     CHECK_VEC_LOCKED(vec);
-    /* all objects must be 32-bit aligned */
-    if (VECAND(object, 3)) {
+    /* all objects must be 32-bit aligned; bit 1 is the caller's flag */
+    if (VECAND(object, 1)) {
         crash();
     }
     /* Look for a free spot starting at index. */
@@ -263,6 +264,7 @@ int rdecl vector_add(vector_t *vec, void *object, unsigned index)
     }
     if (optr)
         memcpy(ptr, optr, vec->nentries * sizeof(void *));
+    inject_vector_grow_window(vec);
 
     /* Since we always allocate a new vector, we must fixup the freelist since
      * it runs through it.

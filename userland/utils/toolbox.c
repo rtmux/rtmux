@@ -18,7 +18,9 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
+#include <pthread.h>
 #include <pwd.h>
+#include <sched.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdbool.h>
@@ -147,8 +149,10 @@ static const struct toolbox_applet applets[] = {
     {"id", applet_id, "id [USER]"},
     {"inject", applet_inject,
      "inject spin-irqoff HART MS | spin-console HART MS | hang-hart HART | "
-     "fail-alloc POOL PID | fail-turnstile PID | site-wait SITE | site-release "
-     "SITE | alloc-status | "
+     "fail-alloc POOL PID | fail-turnstile PID | site-wait SITE | site-status "
+     "SITE | site-release "
+     "SITE | site-watch imto-disarm | disarm-imto | imto-arm-is PID | "
+     "imto-disarmed | check-stall-arm SITE | check-snapshot | alloc-status | "
      "fail-sched-set PID COUNT | sched-set-status | "
      "sched-set-displaced MIN | stall-lock PID MS | "
      "stall-lock-early PID MS | stall-lock-propagated PID MS | "
@@ -159,20 +163,36 @@ static const struct toolbox_applet applets[] = {
      "stall-block PID TID [MS] | stall-ready PID TID MS | stall-steal PID TID "
      "MS | "
      "stall-reprio PID TID MS | stall-timer-fire PID TID MS | "
-     "poke PID TID ready|stop | sched-stats | as-lock-stats | serve | "
+     "poke PID TID ready|stop | sched-stats | steal-stats [CPUS] | "
+     "as-lock-stats | "
+     "serve | "
      "hold-exit-destroy PID MS | abandon-exec PID | "
      "stall-switch PID TID MS | crash [shutdown] | stall-reply-claim PID MS | "
+     "expect-invalid-reply-claim PID MS | "
      "preempt-reply-unblock PID | stall-unblock-race PID MS | "
-     "slow-kpage-zero PID US/COUNT | stall-thread-create PID MS | "
+     "slow-kpage-zero PID US/COUNT | fail-kpage-zero PID [SKIP] | "
+     "kpage-zero-failed | "
+     "stall-imto-bounce PID TID MS | stall-block-recheck PID TID MS | "
+     "stall-timeout-start PID TID MS | "
+     "pin PID TID saturate|restore|idle | "
+     "stall-thread-create PID MS | stall-irq-dispatch PID MS | "
+     "stall-timer-settime PID MS | stall-notification-lend PID MS | "
+     "stall-stop PID MS | stall-send-handoff PID MS | "
+     "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "
+     "stall-send-lend PID MS | "
+     "stall-block-release PID TID MS | "
+     "block-release-sender PID TID [repair] | "
      "xfer-trace PID | xfer-stats N | "
      "stall-claim-held PID MS | stall-force-claimed PID MS | "
-     "stall-cap-peek PID TID | stall-send-pick PID TID | grant-ipc-cap PID | "
+     "stall-cap-peek PID TID | stall-send-pick PID TID | "
+     "grant-cap PID ipc|pa|debug|process | "
      "pte-superpage PID VA | "
      "pte-clear-superpage PID VA | pte-probe PID VA | "
      "fail-pte-map PID PAGES | manip-partial MIN | "
      "prio-settle-thread MIN | prio-settle-idle MIN | prio-settle-departure "
      "MAX | "
-     "prio-settle-reset"},
+     "prio-settle-reset | prio-settle-hold MS | prio-settle-held MIN | "
+     "prio-settle-hold-settles MIN | rcu-stall-waits HART [reset]"},
     {"kill", applet_kill, "kill [-SIG] PID ..."},
     {"login", applet_login, "login [USER]"},
     {"less", applet_less, "less [FILE ...]"},
@@ -3122,7 +3142,24 @@ static int applet_crash(int argc, char **argv)
 #include "../../kernel/include/private/inject.h"
 #include "../../kernel/include/private/kstats.h"
 
-static int inject_call(unsigned op, unsigned long a0, unsigned long a1)
+/* The PRIO_SETTLE_STATS counter a "NAME MIN" command reads, or -1: deferred
+ * settles in thread context, those on idle harts, idle holds begun, and settles
+ * run while a hold was in progress.
+ */
+static int prio_settle_min_what(const char *name)
+{
+    static const char *const names[] = {[0] = "prio-settle-thread",
+                                        [3] = "prio-settle-idle",
+                                        [5] = "prio-settle-held",
+                                        [6] = "prio-settle-hold-settles"};
+
+    for (int i = 0; i < (int) (sizeof names / sizeof names[0]); i++)
+        if (names[i] && !strcmp(name, names[i]))
+            return i;
+    return -1;
+}
+
+static int inject_call(unsigned op, uint64_t a0, uint64_t a1)
 {
     struct kcall_args_debug_inject args = {.op = op, .arg0 = a0, .arg1 = a1};
     long rc = syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &args);
@@ -3133,6 +3170,602 @@ static int inject_call(unsigned op, unsigned long a0, unsigned long a1)
         return -1;
     }
     return args.ret;
+}
+
+struct inject_arm_case {
+    const char *name;
+    unsigned op, site;
+};
+
+static int inject_parse_u64(const char *text, uint64_t *value)
+{
+    char *end;
+    unsigned long long n;
+
+    if (*text < '0' || *text > '9')
+        return -1;
+    errno = 0;
+    n = strtoull(text, &end, 0);
+    if (errno || *end)
+        return -1;
+    *value = (uint64_t) n;
+    return 0;
+}
+
+/* Pack only after checking each half: otherwise an oversized duration can
+ * silently change the target tid. Zero and values over the kernel's duration
+ * limit still reach the kernel so its EINVAL contract can be tested.
+ */
+static int inject_tid_arm(unsigned op,
+                          const char *pid_arg,
+                          const char *tid_arg,
+                          const char *ms_arg)
+{
+    uint64_t pid, tid, ms = INJECT_SPIN_MAX_MS;
+
+    if (inject_parse_u64(pid_arg, &pid) || inject_parse_u64(tid_arg, &tid) ||
+        (ms_arg && inject_parse_u64(ms_arg, &ms)) || tid > UINT32_MAX ||
+        ms > UINT32_MAX)
+        return 2;
+    return inject_call(op, pid, tid << 32 | ms) == 0 ? 0 : 1;
+}
+
+/* The test uses a pid that cannot be a fixture process, and serializes all arms
+ * and queries. ARM_QUERY is diagnostic, not an atomic snapshot.
+ */
+static int inject_check_stall_arm(const char *name)
+{
+    static const struct inject_arm_case cases[] = {
+        {"ready", INJECT_OP_STALL_READY, STALL_READY},
+        {"switch", INJECT_OP_STALL_SWITCH, STALL_SWITCH},
+        {"timer-fire", INJECT_OP_STALL_TIMER_FIRE, STALL_TIMER_FIRE},
+        {"steal", INJECT_OP_STALL_STEAL, STALL_STEAL},
+        {"reprio", INJECT_OP_STALL_REPRIO, STALL_REPRIO},
+        {"block", INJECT_OP_STALL_BLOCK, STALL_BLOCK},
+        {"cap-peek", INJECT_OP_STALL_CAP_PEEK, STALL_CAP_PEEK},
+        {"send-pick", INJECT_OP_STALL_SEND_PICK, STALL_SEND_PICK},
+        {"imto-bounce", INJECT_OP_STALL_IMTO_BOUNCE, STALL_IMTO_BOUNCE},
+        {"block-recheck", INJECT_OP_STALL_BLOCK_RECHECK, STALL_BLOCK_RECHECK},
+        {"timeout-start", INJECT_OP_STALL_TIMEOUT_START, STALL_TIMEOUT_START},
+        {"block-release", INJECT_OP_STALL_BLOCK_RELEASE, STALL_BLOCK_RELEASE},
+    };
+    const struct inject_arm_case *c = NULL;
+    const uint64_t pid = INT32_MAX, first_tid = 1234, second_tid = 5678;
+    struct kcall_args_debug_inject a;
+    long result;
+
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        if (!strcmp(name, cases[i].name))
+            c = &cases[i];
+    if (!c)
+        return 2;
+    const struct {
+        uint64_t site, reserved;
+    } bad_queries[] = {
+        {STALL_LOCK, 0},
+        {STALL_SITES, 0},
+        {UINT64_MAX, 0},
+        {c->site, 1},
+        {(1ULL << 32) | c->site, 0},
+        {c->site, 1ULL << 32},
+    };
+    for (size_t i = 0; i < sizeof bad_queries / sizeof bad_queries[0]; i++) {
+        a = (struct kcall_args_debug_inject) {.op = INJECT_OP_ARM_QUERY,
+                                              .arg0 = bad_queries[i].site,
+                                              .arg1 = bad_queries[i].reserved};
+        if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0 ||
+            a.ret != -EINVAL || a.arg0 != bad_queries[i].site ||
+            a.arg1 != bad_queries[i].reserved) {
+            fprintf(stderr, "inject: %s invalid query %u failed\n", name,
+                    (unsigned) i);
+            return 1;
+        }
+    }
+    a = (struct kcall_args_debug_inject) {
+        .op = c->op,
+        .arg0 = pid,
+        .arg1 = first_tid << 32 | INJECT_SPIN_MAX_MS,
+    };
+    if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0 ||
+        inject_call(INJECT_OP_SITE_RELEASE, c->site, 0) != 0) {
+        fprintf(stderr, "inject: %s baseline arm or release failed\n", name);
+        return 1;
+    }
+
+    const struct {
+        uint64_t pid, ms;
+    } invalid[] = {
+        {INT32_MAX + 1ULL, 1},
+        {UINT64_MAX, 1},
+        {(1ULL << 32) + INT32_MAX, 1},
+        {INT32_MAX, 0},
+        {INT32_MAX, INJECT_SPIN_MAX_MS + 1ULL},
+        {INT32_MAX, UINT32_MAX},
+        {INT32_MAX + 1ULL, 0},
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+        a = (struct kcall_args_debug_inject) {
+            .op = c->op,
+            .arg0 = invalid[i].pid,
+            .arg1 = second_tid << 32 | invalid[i].ms,
+        };
+        result = syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a);
+        if (result != EINVAL && result != -EINVAL) {
+            fprintf(stderr, "inject: %s invalid case %u returned %ld\n", name,
+                    (unsigned) i, result);
+            return 1;
+        }
+        a = (struct kcall_args_debug_inject) {.op = INJECT_OP_ARM_QUERY,
+                                              .arg0 = c->site};
+        if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0 || a.ret != 2 ||
+            a.arg0 != pid || a.arg1 != (first_tid << 32 | INJECT_SPIN_MAX_MS)) {
+            fprintf(stderr, "inject: %s invalid case %u changed arm state\n",
+                    name, (unsigned) i);
+            return 1;
+        }
+    }
+    a = (struct kcall_args_debug_inject) {
+        .op = c->op,
+        .arg0 = pid,
+        .arg1 = second_tid << 32 | 1,
+    };
+    if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0) {
+        fprintf(stderr, "inject: %s valid rearm failed\n", name);
+        return 1;
+    }
+    a = (struct kcall_args_debug_inject) {.op = INJECT_OP_ARM_QUERY,
+                                          .arg0 = c->site};
+    if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0 || a.ret != 0 ||
+        a.arg0 != pid || a.arg1 != (second_tid << 32 | 1)) {
+        fprintf(stderr, "inject: %s rearm state mismatch\n", name);
+        return 1;
+    }
+
+    /* A rejected command that happens to use the existing values must not
+     * silently re-arm: a re-arm would clear this release flag.
+     */
+    if (inject_call(INJECT_OP_SITE_RELEASE, c->site, 0) != 0)
+        return 1;
+
+    /* Exercise the real command dispatcher, not only the parser. Every
+     * malformed argument must fail before it can replace the valid arm.
+     */
+    char command[40];
+    snprintf(command, sizeof command, "stall-%s", name);
+    bool fixed_ms = c->site == STALL_CAP_PEEK || c->site == STALL_SEND_PICK;
+    const char *bad[] = {"4294967296", "-1", "1x", "", "18446744073709551616"};
+    for (unsigned field = 2; field <= (fixed_ms ? 3u : 4u); field++) {
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            /* 2^32 is a valid PID input; kernel PID validation covers it. */
+            if (field == 2 && i == 0)
+                continue;
+            char *argv[] = {"inject", command, "2147483647", "5678", "1", NULL};
+            argv[field] = (char *) bad[i];
+            if (applet_inject(fixed_ms ? 4 : 5, argv) != 2) {
+                fprintf(stderr,
+                        "inject: %s accepted malformed field %u case %u\n",
+                        name, field, (unsigned) i);
+                return 1;
+            }
+            a = (struct kcall_args_debug_inject) {.op = INJECT_OP_ARM_QUERY,
+                                                  .arg0 = c->site};
+            if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0 || a.ret != 2 ||
+                a.arg0 != pid || a.arg1 != (second_tid << 32 | 1)) {
+                fprintf(stderr, "inject: %s malformed field %u changed arm\n",
+                        name, field);
+                return 1;
+            }
+        }
+    }
+    const char *large_pid[] = {"4294967296", "6442450943"};
+    for (size_t i = 0; i < sizeof large_pid / sizeof large_pid[0]; i++) {
+        char *argv[] = {"inject", command, (char *) large_pid[i],
+                        "5678",   "1",     NULL};
+        if (applet_inject(fixed_ms ? 4 : 5, argv) != 1) {
+            fprintf(stderr, "inject: %s accepted oversized pid case %u\n", name,
+                    (unsigned) i);
+            return 1;
+        }
+        a = (struct kcall_args_debug_inject) {.op = INJECT_OP_ARM_QUERY,
+                                              .arg0 = c->site};
+        if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0 || a.ret != 2 ||
+            a.arg0 != pid || a.arg1 != (second_tid << 32 | 1)) {
+            fprintf(stderr, "inject: %s oversized pid changed arm\n", name);
+            return 1;
+        }
+    }
+
+    /* Check invalid arities for every command, including the optional block
+     * duration and the two commands with a fixed duration.
+     */
+    char *arity_argv[] = {"inject", command, "2147483647", "5678",
+                          "1",      "extra", NULL};
+    int short_argc = fixed_ms || c->site == STALL_BLOCK ? 3 : 4;
+    int long_argc = fixed_ms ? 5 : 6;
+    if (applet_inject(short_argc, arity_argv) != 2 ||
+        applet_inject(long_argc, arity_argv) != 2) {
+        fprintf(stderr, "inject: %s accepted an invalid argument count\n",
+                name);
+        return 1;
+    }
+    a = (struct kcall_args_debug_inject) {.op = INJECT_OP_ARM_QUERY,
+                                          .arg0 = c->site};
+    if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0 || a.ret != 2 ||
+        a.arg0 != pid || a.arg1 != (second_tid << 32 | 1)) {
+        fprintf(stderr, "inject: %s bad arity changed arm\n", name);
+        return 1;
+    }
+    if (!fixed_ms) {
+        char *explicit_argv[] = {"inject", command, "2147483647",
+                                 "5678",   "1234",  NULL};
+        if (applet_inject(5, explicit_argv) != 0) {
+            fprintf(stderr, "inject: %s explicit duration arm failed\n", name);
+            return 1;
+        }
+        a = (struct kcall_args_debug_inject) {.op = INJECT_OP_ARM_QUERY,
+                                              .arg0 = c->site};
+        if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0 || a.ret != 0 ||
+            a.arg0 != pid || a.arg1 != (second_tid << 32 | 1234)) {
+            fprintf(stderr, "inject: %s explicit duration mismatch\n", name);
+            return 1;
+        }
+    }
+    char max_ms[24];
+    snprintf(max_ms, sizeof max_ms, "%u", (unsigned) INJECT_SPIN_MAX_MS);
+    char *max_argv[] = {"inject",     command, "2147483647",
+                        "4294967295", max_ms,  NULL};
+    if (applet_inject(fixed_ms ? 4 : 5, max_argv) != 0) {
+        fprintf(stderr, "inject: %s rejected valid packed boundary\n", name);
+        return 1;
+    }
+    a = (struct kcall_args_debug_inject) {.op = INJECT_OP_ARM_QUERY,
+                                          .arg0 = c->site};
+    if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0 || a.ret != 0 ||
+        a.arg0 != pid ||
+        a.arg1 != ((uint64_t) UINT32_MAX << 32 | INJECT_SPIN_MAX_MS)) {
+        fprintf(stderr, "inject: %s packed boundary state mismatch\n", name);
+        return 1;
+    }
+    if (c->site == STALL_BLOCK) {
+        char *default_argv[] = {"inject", command, "2147483647", "5678", NULL};
+        if (applet_inject(4, default_argv) != 0) {
+            fprintf(stderr, "inject: %s default duration arm failed\n", name);
+            return 1;
+        }
+        a = (struct kcall_args_debug_inject) {.op = INJECT_OP_ARM_QUERY,
+                                              .arg0 = c->site};
+        if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0 || a.ret != 0 ||
+            a.arg0 != pid ||
+            a.arg1 != (second_tid << 32 | INJECT_SPIN_MAX_MS)) {
+            fprintf(stderr, "inject: %s default duration mismatch\n", name);
+            return 1;
+        }
+    }
+    a = (struct kcall_args_debug_inject) {.op = c->op, .arg0 = pid, .arg1 = 1};
+    if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0) {
+        fprintf(stderr, "inject: %s cleanup rearm failed\n", name);
+        return 1;
+    }
+    return 0;
+}
+
+struct inject_snapshot_fixture {
+    struct kcall_args_debug_inject args;
+    atomic_int ready, go, done;
+    pthread_t tid;
+    int pin_result;
+    long result;
+};
+
+static void *inject_snapshot_victim(void *raw)
+{
+    struct inject_snapshot_fixture *f = raw;
+
+    f->pin_result = thread_ctl(RTMUX_TCTL_RUNMASK, (void *) (uintptr_t) 2);
+    f->tid = pthread_self();
+    atomic_store_explicit(&f->ready, 1, memory_order_release);
+    while (!atomic_load_explicit(&f->go, memory_order_acquire))
+        sched_yield();
+    f->result = syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &f->args);
+    atomic_store_explicit(&f->done, 1, memory_order_release);
+    return NULL;
+}
+
+static bool inject_snapshot_wait(atomic_int *flag, unsigned ms)
+{
+    struct timespec start, now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
+        return false;
+    do {
+        if (atomic_load_explicit(flag, memory_order_acquire))
+            return true;
+        sched_yield();
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+            return false;
+    } while ((now.tv_sec - start.tv_sec) * 1000L +
+                 (now.tv_nsec - start.tv_nsec) / 1000000L <
+             (long) ms);
+    return atomic_load_explicit(flag, memory_order_acquire) != 0;
+}
+
+static bool inject_snapshot_arm_state(unsigned site,
+                                      uint64_t pid,
+                                      uint64_t packed)
+{
+    struct kcall_args_debug_inject a = {.op = INJECT_OP_ARM_QUERY,
+                                        .arg0 = site};
+
+    return syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) == 0 && a.ret == 0 &&
+           a.arg0 == pid && a.arg1 == packed;
+}
+
+/* Mutate one shared request only after the kernel has loaded its input and
+ * reported the injected hold. No child or thread is created while held.
+ */
+static int inject_check_snapshot(void)
+{
+    static struct inject_snapshot_fixture f;
+    static bool fixture_unusable;
+    const uint64_t pid = INT32_MAX, base_pid = INT32_MAX - 1ULL;
+    const uint64_t base = 9ULL << 32 | 1, original = 1234ULL << 32 | 10000;
+    const struct {
+        unsigned op, changed_op;
+        uint64_t arg0, arg1, changed0, changed1;
+        bool succeeds, expires;
+    } cases[] = {
+        {INJECT_OP_STALL_BLOCK, INJECT_OP_STALL_READY, pid, original, base_pid,
+         5678ULL << 32, true},
+        {INJECT_OP_STALL_BLOCK, INJECT_OP_STALL_READY, pid, original, pid,
+         original, true},
+        {INJECT_OP_STALL_BLOCK, INJECT_OP_STALL_BLOCK, pid, original,
+         (1ULL << 32) | INT32_MAX, original, true},
+        {INJECT_OP_STALL_BLOCK, INJECT_OP_STALL_BLOCK, pid, original, pid,
+         1234ULL << 32, true},
+        {INJECT_OP_STALL_BLOCK, INJECT_OP_STALL_BLOCK, pid, original, pid,
+         5678ULL << 32 | 10000, true},
+        {INJECT_OP_STALL_BLOCK, INJECT_OP_STALL_BLOCK, pid, 1234ULL << 32, pid,
+         original, false},
+        {0, INJECT_OP_SITE_STATUS, pid, original, pid, original, false},
+        {INJECT_OP_STALL_BLOCK, INJECT_OP_STALL_BLOCK, pid, original, pid,
+         5678ULL << 32 | 10000, true, true},
+    };
+    int answer = 1;
+    const char *stage = "processor count";
+    size_t case_index = 0;
+    bool snapshot_owned = false, victim_live = false;
+    bool controller_pinned = false;
+    unsigned saved_mask = 0;
+
+    if (fixture_unusable) {
+        fprintf(stderr, "inject: snapshot fixture has a live victim\n");
+        return 1;
+    }
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2)
+        goto out;
+    /* Invalid snapshot arms must not replace a valid one. */
+    struct kcall_args_debug_inject control = {
+        .op = INJECT_OP_STALL_SNAPSHOT,
+        .arg0 = pid,
+        .arg1 = 4321ULL << 32 | 1,
+    };
+    stage = "initial snapshot arm";
+    snapshot_owned = true; /* a failed helper call may still have armed it */
+    if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &control) != 0)
+        goto out;
+    const struct {
+        uint64_t pid, packed;
+    } invalid[] = {
+        {INT32_MAX, 1},
+        {INT32_MAX + 1ULL, 6789ULL << 32 | 1},
+        {INT32_MAX, 6789ULL << 32},
+        {INT32_MAX, 6789ULL << 32 | (INJECT_SPIN_MAX_MS + 1ULL)},
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+        stage = "invalid snapshot arm";
+        case_index = i;
+        control =
+            (struct kcall_args_debug_inject) {.op = INJECT_OP_STALL_SNAPSHOT,
+                                              .arg0 = invalid[i].pid,
+                                              .arg1 = invalid[i].packed};
+        long result = syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &control);
+        if ((result != EINVAL && result != -EINVAL) ||
+            !inject_snapshot_arm_state(STALL_INJECT_SNAPSHOT, pid,
+                                       4321ULL << 32 | 1))
+            goto out;
+    }
+
+    /* An arm for this thread must not consume itself on status or release.
+     * Releasing before the target call is latched and ends that call's hold.
+     */
+    control = (struct kcall_args_debug_inject) {
+        .op = INJECT_OP_STALL_SNAPSHOT,
+        .arg0 = (uint64_t) getpid(),
+        .arg1 = (uint64_t) (unsigned) pthread_self() << 32 | 1000,
+    };
+    stage = "self arm and early release";
+    case_index = 0;
+    if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &control) != 0 ||
+        inject_call(INJECT_OP_SITE_STATUS, INJECT_SITE_SNAPSHOT_RELEASED, 0) !=
+            0 ||
+        inject_call(INJECT_OP_SITE_STATUS, STALL_INJECT_SNAPSHOT, 0) != 0 ||
+        inject_call(INJECT_OP_SITE_RELEASE, STALL_INJECT_SNAPSHOT, 0) != 0)
+        goto out;
+    control = (struct kcall_args_debug_inject) {.op = INJECT_OP_ARM_QUERY,
+                                                .arg0 = STALL_BLOCK};
+    if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &control) != 0 ||
+        inject_call(INJECT_OP_SITE_STATUS, STALL_INJECT_SNAPSHOT, 0) != 1 ||
+        inject_call(INJECT_OP_SITE_STATUS, INJECT_SITE_SNAPSHOT_RELEASED, 0) !=
+            1)
+        goto out;
+    const uint64_t self_packed =
+        (uint64_t) (unsigned) pthread_self() << 32 | 1000;
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+        stage = "invalid arm after claim";
+        case_index = i;
+        control =
+            (struct kcall_args_debug_inject) {.op = INJECT_OP_STALL_SNAPSHOT,
+                                              .arg0 = invalid[i].pid,
+                                              .arg1 = invalid[i].packed};
+        long result = syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &control);
+        struct kcall_args_debug_inject query = {.op = INJECT_OP_ARM_QUERY,
+                                                .arg0 = STALL_INJECT_SNAPSHOT};
+        if ((result != EINVAL && result != -EINVAL) ||
+            syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &query) != 0 ||
+            query.ret != 3 || query.arg0 != UINT64_MAX ||
+            query.arg1 != self_packed ||
+            inject_call(INJECT_OP_SITE_STATUS, INJECT_SITE_SNAPSHOT_RELEASED,
+                        0) != 1)
+            goto out;
+    }
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        stage = "baseline arm";
+        case_index = i;
+        pthread_t victim;
+        struct kcall_args_debug_inject a = {
+            .op = INJECT_OP_STALL_BLOCK, .arg0 = base_pid, .arg1 = base};
+        if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0)
+            goto out;
+        a = (struct kcall_args_debug_inject) {
+            .op = INJECT_OP_STALL_READY, .arg0 = base_pid, .arg1 = base};
+        if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0)
+            goto out;
+        f = (struct inject_snapshot_fixture) {0};
+        f.args = (struct kcall_args_debug_inject) {
+            .op = cases[i].op, .arg0 = cases[i].arg0, .arg1 = cases[i].arg1};
+        stage = "victim creation and affinity";
+        if (pthread_create(&victim, NULL, inject_snapshot_victim, &f) != 0)
+            goto out;
+        victim_live = true;
+        bool ready = inject_snapshot_wait(&f.ready, 5000);
+        if (ready && f.pin_result == 0 && !controller_pinned) {
+            stage = "controller affinity";
+            saved_mask = 1;
+            controller_pinned =
+                thread_ctl(RTMUX_TCTL_RUNMASK_GET_AND_SET, &saved_mask) == 0;
+        }
+        if (!ready || f.pin_result != 0 || !controller_pinned) {
+            atomic_store_explicit(&f.go, 1, memory_order_release);
+            if (inject_snapshot_wait(&f.done, 10000)) {
+                (void) pthread_join(victim, NULL);
+                victim_live = false;
+            }
+            goto out;
+        }
+        a = (struct kcall_args_debug_inject) {
+            .op = INJECT_OP_STALL_SNAPSHOT,
+            .arg0 = (uint64_t) getpid(),
+            .arg1 = (uint64_t) (unsigned) f.tid << 32 |
+                    (cases[i].expires ? 1000 : INJECT_SPIN_MAX_MS),
+        };
+        stage = "hold and mutation";
+        bool armed = syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) == 0;
+        atomic_store_explicit(&f.go, 1, memory_order_release);
+        struct timespec start, now;
+        bool taken = false;
+        if (armed && clock_gettime(CLOCK_MONOTONIC, &start) == 0) {
+            do {
+                if (inject_call(INJECT_OP_SITE_STATUS, STALL_INJECT_SNAPSHOT,
+                                0) == 1) {
+                    taken = true;
+                    break;
+                }
+                sched_yield();
+                if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+                    break;
+            } while ((now.tv_sec - start.tv_sec) * 1000L +
+                         (now.tv_nsec - start.tv_nsec) / 1000000L <
+                     5000);
+        }
+        if (armed && !taken)
+            taken = inject_call(INJECT_OP_SITE_STATUS, STALL_INJECT_SNAPSHOT,
+                                0) == 1;
+        bool held =
+            taken && !atomic_load_explicit(&f.done, memory_order_acquire);
+        if (held) {
+            __atomic_store_n(&f.args.op, cases[i].changed_op, __ATOMIC_RELAXED);
+            __atomic_store_n(&f.args.arg0, cases[i].changed0, __ATOMIC_RELAXED);
+            __atomic_store_n(&f.args.arg1, cases[i].changed1, __ATOMIC_RELAXED);
+            held = !atomic_load_explicit(&f.done, memory_order_acquire) &&
+                   __atomic_load_n(&f.args.op, __ATOMIC_RELAXED) ==
+                       cases[i].changed_op &&
+                   __atomic_load_n(&f.args.arg0, __ATOMIC_RELAXED) ==
+                       cases[i].changed0 &&
+                   __atomic_load_n(&f.args.arg1, __ATOMIC_RELAXED) ==
+                       cases[i].changed1;
+        }
+
+        /* An expiry case proves the exit reason only. The released cases
+         * establish that mutation precedes the held thread's resumption.
+         */
+        int released = cases[i].expires ? 0
+                                        : inject_call(INJECT_OP_SITE_RELEASE,
+                                                      STALL_INJECT_SNAPSHOT, 0);
+        bool done = inject_snapshot_wait(&f.done, 10000);
+        if (done) {
+            (void) pthread_join(victim, NULL);
+            victim_live = false;
+        }
+        if (!held || released != 0 || !done)
+            goto out;
+        stage = "verify snapshot";
+        if (inject_call(INJECT_OP_SITE_STATUS, INJECT_SITE_SNAPSHOT_RELEASED,
+                        0) != (cases[i].expires ? 0 : 1) ||
+            (cases[i].succeeds ? f.result != 0
+                               : (f.result != EINVAL && f.result != -EINVAL)) ||
+            f.args.ret != (cases[i].succeeds ? 0 : EINVAL) ||
+            !inject_snapshot_arm_state(STALL_BLOCK,
+                                       cases[i].succeeds ? pid : base_pid,
+                                       cases[i].succeeds ? original : base) ||
+            !inject_snapshot_arm_state(STALL_READY, base_pid, base)) {
+            goto out;
+        }
+    }
+    answer = 0;
+out:
+    if (victim_live) {
+        (void) inject_call(INJECT_OP_SITE_RELEASE, STALL_INJECT_SNAPSHOT, 0);
+        fixture_unusable = true;
+    } else if (snapshot_owned) {
+        struct kcall_args_debug_inject cleanup = {
+            .op = INJECT_OP_STALL_SNAPSHOT,
+            .arg0 = INT32_MAX,
+            .arg1 = 1ULL << 32 | 1,
+        };
+        if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &cleanup) != 0) {
+            fprintf(stderr, "inject: snapshot cleanup arm failed\n");
+            if (answer == 0) {
+                stage = "cleanup arm";
+                case_index = 0;
+            }
+            answer = 1;
+        }
+    }
+    if (controller_pinned &&
+        thread_ctl(RTMUX_TCTL_RUNMASK, (void *) (uintptr_t) saved_mask) != 0) {
+        fprintf(stderr, "inject: snapshot affinity restore failed\n");
+        if (answer == 0) {
+            stage = "restore affinity";
+            case_index = 0;
+        }
+        answer = 1;
+    }
+    if (controller_pinned) {
+        unsigned observed_mask = 0; /* zero queries without changing it */
+        if (thread_ctl(RTMUX_TCTL_RUNMASK_GET_AND_SET, &observed_mask) != 0 ||
+            observed_mask != saved_mask) {
+            fprintf(stderr, "inject: snapshot affinity verification failed\n");
+            if (answer == 0) {
+                stage = "verify restored affinity";
+                case_index = 0;
+            }
+            answer = 1;
+        }
+    }
+    if (answer != 0)
+        fprintf(stderr, "inject: snapshot %s (case %u) failed\n", stage,
+                (unsigned) case_index);
+    return answer;
 }
 
 /* The kernel refuses to stall the hart its caller runs on, and a spawned
@@ -3157,7 +3790,11 @@ static int applet_inject(int argc, char **argv)
     };
     int rc;
 
-    if (argc == 4 && !strcmp(argv[1], "spin-irqoff")) {
+    if (argc == 2 && !strcmp(argv[1], "check-snapshot")) {
+        return inject_check_snapshot();
+    } else if (argc == 3 && !strcmp(argv[1], "check-stall-arm")) {
+        return inject_check_stall_arm(argv[2]);
+    } else if (argc == 4 && !strcmp(argv[1], "spin-irqoff")) {
         rc = inject_call(INJECT_OP_SPIN_IRQOFF, inject_off_hart(argv[2]),
                          strtoul(argv[3], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "spin-console")) {
@@ -3204,6 +3841,7 @@ static int applet_inject(int argc, char **argv)
                                                                           : 3;
     } else if (argc == 3 && (!strcmp(argv[1], "site-wait") ||
                              !strcmp(argv[1], "site-watch") ||
+                             !strcmp(argv[1], "site-status") ||
                              !strcmp(argv[1], "site-release"))) {
         static const char *const names[] = {
             [STALL_LOCK] = "lock",
@@ -3228,17 +3866,43 @@ static int applet_inject(int argc, char **argv)
             [STALL_KPAGE_ZERO] = "kpage-zero",
             [STALL_THREAD_CREATE] = "thread-create",
             [STALL_TIMER_FIRE] = "timer-fire",
+            [STALL_IMTO_BOUNCE] = "imto-bounce",
+            [STALL_BLOCK_RECHECK] = "block-recheck",
+            [STALL_INJECT_SNAPSHOT] = "inject-snapshot",
+            [STALL_TIMEOUT_START] = "timeout-start",
+            [STALL_IRQ_DISPATCH] = "irq-dispatch",
+            [STALL_TIMER_SETTIME] = "timer-settime",
+            [STALL_NOTIFICATION_LEND] = "notification-lend",
+            [STALL_STOP] = "stop",
+            [STALL_SEND_HANDOFF] = "send-handoff",
+            [STALL_BLOCK_RELEASE] = "block-release",
+            [STALL_EXIT_HEIR] = "exit-heir",
+            [STALL_EXIT_FLAG] = "exit-flag",
+            [STALL_VECTOR_GROW] = "vector-grow",
+            [STALL_SEND_LEND] = "send-lend",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
+            [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
+            [INJECT_SITE_IMTO_RELEASED] = "imto-released",
+            [INJECT_SITE_RECHECK_RELEASED] = "recheck-released",
+            [INJECT_SITE_IRQ_DISPATCH_RELEASED] = "irq-dispatch-released",
         };
+        bool disarm_watch =
+            !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
         unsigned site = 0;
-        while (site < sizeof(names) / sizeof(names[0]) &&
-               strcmp(argv[2], names[site]))
+        while (!disarm_watch && site < sizeof(names) / sizeof(names[0]) &&
+               (!names[site] || strcmp(argv[2], names[site])))
             site++;
+        if (disarm_watch)
+            site = STALL_IMTO_BOUNCE;
         if (site == sizeof(names) / sizeof(names[0]))
             return 2;
         if (!strcmp(argv[1], "site-release"))
             return inject_call(INJECT_OP_SITE_RELEASE, site, 0) != 0;
+        if (!strcmp(argv[1], "site-status")) {
+            rc = inject_call(INJECT_OP_SITE_STATUS, site, 0);
+            return rc < 0 ? 4 : rc == 1 ? 0 : rc == 0 ? 3 : 4;
+        }
         bool watch = !strcmp(argv[1], "site-watch");
         if (watch && write(STDOUT_FILENO, "R", 1) != 1)
             return 1;
@@ -3252,7 +3916,10 @@ static int applet_inject(int argc, char **argv)
             char done;
             if (write(STDOUT_FILENO, rc == 1 ? "Y" : "N", 1) == 1)
                 (void) read(STDIN_FILENO, &done, 1);
-            (void) inject_call(INJECT_OP_SITE_RELEASE, site, 0);
+            if (disarm_watch)
+                (void) inject_call(INJECT_OP_DISARM_IMTO, 0, 0);
+            else
+                (void) inject_call(INJECT_OP_SITE_RELEASE, site, 0);
         }
         return rc == 1 ? 0 : 3;
     } else if (argc == 3 && !strcmp(argv[1], "fail-turnstile")) {
@@ -3294,35 +3961,30 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 2 && !strcmp(argv[1], "crash")) {
         rc = inject_call(INJECT_OP_CRASH, 0, 0);
     } else if (argc == 4 && !strcmp(argv[1], "stall-cap-peek")) {
-        rc = inject_call(INJECT_OP_STALL_CAP_PEEK, strtoul(argv[2], NULL, 0),
-                         strtoul(argv[3], NULL, 0) << 32 | INJECT_SPIN_MAX_MS);
+        return inject_tid_arm(INJECT_OP_STALL_CAP_PEEK, argv[2], argv[3], NULL);
     } else if (argc == 4 && !strcmp(argv[1], "stall-send-pick")) {
-        rc = inject_call(INJECT_OP_STALL_SEND_PICK, strtoul(argv[2], NULL, 0),
-                         strtoul(argv[3], NULL, 0) << 32 | INJECT_SPIN_MAX_MS);
+        return inject_tid_arm(INJECT_OP_STALL_SEND_PICK, argv[2], argv[3],
+                              NULL);
     } else if (argc == 3 && !strcmp(argv[1], "crash") &&
                !strcmp(argv[2], "shutdown")) {
         rc = inject_call(INJECT_OP_CRASH, INJECT_CRASH_SHUTDOWN, 0);
     } else if (argc == 5 && (!strcmp(argv[1], "stall-steal") ||
                              !strcmp(argv[1], "stall-reprio"))) {
-        rc = inject_call(
-            !strcmp(argv[1], "stall-steal") ? INJECT_OP_STALL_STEAL
-                                            : INJECT_OP_STALL_REPRIO,
-            strtoul(argv[2], NULL, 0),
-            strtoul(argv[3], NULL, 0) << 32 | strtoul(argv[4], NULL, 0));
+        return inject_tid_arm(!strcmp(argv[1], "stall-steal")
+                                  ? INJECT_OP_STALL_STEAL
+                                  : INJECT_OP_STALL_REPRIO,
+                              argv[2], argv[3], argv[4]);
     } else if ((argc == 4 || argc == 5) && !strcmp(argv[1], "stall-block")) {
-        rc = inject_call(
-            INJECT_OP_STALL_BLOCK, strtoul(argv[2], NULL, 0),
-            strtoul(argv[3], NULL, 0) << 32 |
-                (argc == 5 ? strtoul(argv[4], NULL, 0) : INJECT_SPIN_MAX_MS));
+        return inject_tid_arm(INJECT_OP_STALL_BLOCK, argv[2], argv[3],
+                              argc == 5 ? argv[4] : NULL);
     } else if (argc == 5 && (!strcmp(argv[1], "stall-ready") ||
                              !strcmp(argv[1], "stall-switch") ||
                              !strcmp(argv[1], "stall-timer-fire"))) {
-        rc = inject_call(
+        return inject_tid_arm(
             !strcmp(argv[1], "stall-ready")    ? INJECT_OP_STALL_READY
             : !strcmp(argv[1], "stall-switch") ? INJECT_OP_STALL_SWITCH
                                                : INJECT_OP_STALL_TIMER_FIRE,
-            strtoul(argv[2], NULL, 0),
-            strtoul(argv[3], NULL, 0) << 32 | strtoul(argv[4], NULL, 0));
+            argv[2], argv[3], argv[4]);
     } else if (argc == 4 && (!strcmp(argv[1], "stall-claim-held") ||
                              !strcmp(argv[1], "stall-force-claimed"))) {
         rc = inject_call(argv[1][6] == 'c' ? INJECT_OP_STALL_CLAIM_HELD
@@ -3343,6 +4005,26 @@ static int applet_inject(int argc, char **argv)
         if (rc >= 0)
             printf("empty-steal-locks=%d\n", rc);
         return rc >= 0 ? 0 : 1;
+    } else if ((argc == 2 || argc == 3) && !strcmp(argv[1], "steal-stats")) {
+        unsigned long cpus = 0;
+        int idle;
+
+        if (argc == 3) {
+            char *end;
+
+            errno = 0;
+            cpus = strtoul(argv[2], &end, 0);
+            if (end == argv[2] || *end || errno) {
+                fprintf(stderr, "inject: steal-stats: bad CPU mask %s\n",
+                        argv[2]);
+                return 1;
+            }
+        }
+        rc = inject_call(INJECT_OP_SCHED_STATS, 2, cpus);
+        idle = rc >= 0 ? inject_call(INJECT_OP_SCHED_STATS, 3, cpus) : rc;
+        if (idle >= 0)
+            printf("futile-steal-locks=%d %d\n", rc, idle);
+        return idle >= 0 ? 0 : 1;
     } else if (argc == 2 && !strcmp(argv[1], "as-lock-stats")) {
         rc = inject_call(INJECT_OP_SCHED_STATS, 1, 0);
         if (rc >= 0)
@@ -3375,20 +4057,168 @@ static int applet_inject(int argc, char **argv)
         if (rc >= 0)
             printf("xfer-stats[%s]=%d\n", argv[2], rc);
         return rc < 0 ? 255 : (rc > 200 ? 200 : rc);
+    } else if (argc == 5 && !strcmp(argv[1], "pin")) {
+        unsigned mode = !strcmp(argv[4], "saturate")  ? INJECT_PIN_SATURATE
+                        : !strcmp(argv[4], "restore") ? INJECT_PIN_RESTORE
+                        : !strcmp(argv[4], "idle")    ? INJECT_PIN_IDLE
+                                                      : UINT_MAX;
+        uint64_t pid, tid;
+
+        /* 0 as expected, 3 no such thread, 4 another count, 1 refused. */
+        if (mode == UINT_MAX || inject_parse_u64(argv[2], &pid) ||
+            inject_parse_u64(argv[3], &tid) || tid > UINT32_MAX)
+            return 2;
+        rc = inject_call(INJECT_OP_PIN_COUNT, pid, tid << 32 | mode);
+        return rc == EOK ? 0 : rc == ESRCH ? 3 : rc == EBUSY ? 4 : 1;
+    } else if (argc == 2 && !strcmp(argv[1], "disarm-imto")) {
+        return inject_call(INJECT_OP_DISARM_IMTO, 0, 0) != 0;
+    } else if ((argc == 3 && !strcmp(argv[1], "imto-arm-is")) ||
+               (argc == 2 && !strcmp(argv[1], "imto-disarmed"))) {
+        uint64_t pid = UINT64_MAX;
+        struct kcall_args_debug_inject q = {.op = INJECT_OP_ARM_QUERY,
+                                            .arg0 = STALL_IMTO_BOUNCE};
+        if (argc == 3 && inject_parse_u64(argv[2], &pid))
+            return 2;
+        if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &q) != 0)
+            return 1;
+        if (q.arg0 != pid || q.ret != (argc == 2 ? 2 : 0))
+            return 1;
+        if (argc == 3) {
+            for (unsigned i = 0; i < 2; i++) {
+                struct kcall_args_debug_inject d = {
+                    .op = INJECT_OP_DISARM_IMTO,
+                    .arg0 = i == 0,
+                    .arg1 = i == 1,
+                };
+                long rc = syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &d);
+                if (rc != EINVAL && rc != -EINVAL)
+                    return 1;
+                q = (struct kcall_args_debug_inject) {
+                    .op = INJECT_OP_ARM_QUERY,
+                    .arg0 = STALL_IMTO_BOUNCE,
+                };
+                if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &q) != 0 ||
+                    q.arg0 != pid || q.ret != 0)
+                    return 1;
+            }
+        }
+        return 0;
+    } else if (argc == 4 && !strcmp(argv[1], "expect-invalid-reply-claim")) {
+        char *end;
+        unsigned long pid, ms;
+        errno = 0;
+        pid = strtoul(argv[2], &end, 0);
+        if (errno || end == argv[2] || *end || argv[2][0] < '0' ||
+            argv[2][0] > '9')
+            return 2;
+        errno = 0;
+        ms = strtoul(argv[3], &end, 0);
+        if (errno || end == argv[3] || *end || argv[3][0] < '0' ||
+            argv[3][0] > '9')
+            return 2;
+        struct kcall_args_debug_inject args = {
+            .op = INJECT_OP_STALL_REPLY_CLAIM,
+            .arg0 = pid,
+            .arg1 = ms,
+        };
+        long result = syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &args);
+        return result == EINVAL || result == -EINVAL ? 0 : 1;
     } else if (argc == 4 && !strcmp(argv[1], "stall-reply-claim")) {
-        rc = inject_call(INJECT_OP_STALL_REPLY_CLAIM, strtoul(argv[2], NULL, 0),
-                         strtoul(argv[3], NULL, 0));
+        uint64_t pid, ms;
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms))
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_REPLY_CLAIM, pid, ms);
     } else if (argc == 4 && !strcmp(argv[1], "slow-kpage-zero")) {
         /* US/COUNT: the delay per page and how many pages it applies to. */
-        char *end;
-        unsigned long us = strtoul(argv[3], &end, 0);
-        unsigned long count = *end == '/' ? strtoul(end + 1, NULL, 0) : 0;
+        char *end, *count_start;
+        uint64_t pid, count;
+        unsigned long long us;
 
-        rc = inject_call(INJECT_OP_SLOW_KPAGE_ZERO, strtoul(argv[2], NULL, 0),
-                         us << 32 | count);
+        if (inject_parse_u64(argv[2], &pid) || argv[3][0] < '0' ||
+            argv[3][0] > '9')
+            return 2;
+        errno = 0;
+        us = strtoull(argv[3], &end, 0);
+        if (errno || end == argv[3] || *end != '/' || us > UINT32_MAX)
+            return 2;
+        count_start = end + 1;
+        if (inject_parse_u64(count_start, &count) || count > UINT32_MAX)
+            return 2;
+        rc = inject_call(INJECT_OP_SLOW_KPAGE_ZERO, pid,
+                         (uint64_t) us << 32 | count);
+    } else if ((argc == 3 || argc == 4) &&
+               !strcmp(argv[1], "fail-kpage-zero")) {
+        uint64_t pid, skip = 0;
+
+        if (inject_parse_u64(argv[2], &pid) ||
+            (argc == 4 && inject_parse_u64(argv[3], &skip)))
+            return 2;
+        rc = inject_call(INJECT_OP_FAIL_KPAGE_ZERO, pid, skip);
+    } else if (argc == 2 && !strcmp(argv[1], "kpage-zero-failed")) {
+        rc = inject_call(INJECT_OP_KPAGE_ZERO_STATUS, 0, 0);
+        return rc == 1 ? 0 : 1;
     } else if (argc == 4 && !strcmp(argv[1], "stall-thread-create")) {
         rc = inject_call(INJECT_OP_STALL_THREAD_CREATE,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-irq-dispatch")) {
+        rc = inject_call(INJECT_OP_STALL_IRQ_DISPATCH,
+                         strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-timer-settime")) {
+        rc = inject_call(INJECT_OP_STALL_TIMER_SETTIME,
+                         strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-notification-lend")) {
+        rc = inject_call(INJECT_OP_STALL_NOTIFICATION_LEND,
+                         strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-send-handoff")) {
+        rc = inject_call(INJECT_OP_STALL_SEND_HANDOFF,
+                         strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-exit-heir")) {
+        rc = inject_call(INJECT_OP_STALL_EXIT_HEIR, strtoul(argv[2], NULL, 0),
+                         strtoul(argv[3], NULL, 0));
+    } else if (argc == 5 && !strcmp(argv[1], "stall-exit-flag")) {
+        uint64_t pid, flag_ms, grow_ms;
+
+        /* Each delay has a 32-bit half of the argument: refuse one that would
+         * spill into the other rather than run with different delays.
+         */
+        if (inject_parse_u64(argv[2], &pid) ||
+            inject_parse_u64(argv[3], &flag_ms) ||
+            inject_parse_u64(argv[4], &grow_ms) || flag_ms > UINT32_MAX ||
+            grow_ms > UINT32_MAX)
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_EXIT_FLAG, pid,
+                         grow_ms << 32 | flag_ms);
+    } else if (argc == 4 && !strcmp(argv[1], "stall-send-lend")) {
+        rc = inject_call(INJECT_OP_STALL_SEND_LEND, strtoul(argv[2], NULL, 0),
+                         strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-stop")) {
+        rc = inject_call(INJECT_OP_STALL_STOP, strtoul(argv[2], NULL, 0),
+                         strtoul(argv[3], NULL, 0));
+    } else if (argc == 5 && (!strcmp(argv[1], "stall-imto-bounce") ||
+                             !strcmp(argv[1], "stall-block-recheck") ||
+                             !strcmp(argv[1], "stall-timeout-start") ||
+                             !strcmp(argv[1], "stall-block-release"))) {
+        return inject_tid_arm(!strcmp(argv[1], "stall-imto-bounce")
+                                  ? INJECT_OP_STALL_IMTO_BOUNCE
+                              : !strcmp(argv[1], "stall-block-recheck")
+                                  ? INJECT_OP_STALL_BLOCK_RECHECK
+                              : !strcmp(argv[1], "stall-block-release")
+                                  ? INJECT_OP_STALL_BLOCK_RELEASE
+                                  : INJECT_OP_STALL_TIMEOUT_START,
+                              argv[2], argv[3], argv[4]);
+    } else if (argc >= 2 && !strcmp(argv[1], "block-release-sender")) {
+        /* Exit status: the answer (0 to 3), or 4 for an error, a usage error
+         * included: 2 is an answer.
+         */
+        uint64_t pid, tid;
+
+        if ((argc != 4 && (argc != 5 || strcmp(argv[4], "repair"))) ||
+            inject_parse_u64(argv[2], &pid) ||
+            inject_parse_u64(argv[3], &tid) || tid > UINT32_MAX)
+            return 4;
+        rc = inject_call(INJECT_OP_BLOCK_RELEASE_SENDER, pid,
+                         tid << 32 | (argc == 5));
+        return rc >= 0 && rc <= 3 ? rc : 4;
     } else if (argc == 4 && !strcmp(argv[1], "stall-unblock-race")) {
         rc = inject_call(INJECT_OP_STALL_UNBLOCK_RACE,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
@@ -3401,13 +4231,12 @@ static int applet_inject(int argc, char **argv)
                              ? INJECT_OP_STALL_CANCEL
                              : INJECT_OP_STALL_FORCE_READY,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
-    } else if (argc == 3 && (!strcmp(argv[1], "prio-settle-thread") ||
-                             !strcmp(argv[1], "prio-settle-idle"))) {
-        /* Exit 0 when at least MIN deferred priority settles ran in thread
-         * context since the last reset.
+    } else if (argc == 3 && prio_settle_min_what(argv[1]) >= 0) {
+        /* Exit 0 when at least MIN of the counted events happened since the
+         * last reset (prio_settle_min_what).
          */
         rc = inject_call(INJECT_OP_PRIO_SETTLE_STATS,
-                         !strcmp(argv[1], "prio-settle-idle") ? 3 : 0, 0);
+                         (uint64_t) prio_settle_min_what(argv[1]), 0);
         if (rc >= 0)
             printf("%s=%d\n", argv[1], rc);
         return rc >= 0 && (unsigned long) rc >= strtoul(argv[2], NULL, 0) ? 0
@@ -3423,14 +4252,32 @@ static int applet_inject(int argc, char **argv)
                                                                           : 3;
     } else if (argc == 2 && !strcmp(argv[1], "prio-settle-reset")) {
         rc = inject_call(INJECT_OP_PRIO_SETTLE_STATS, 2, 0);
+    } else if (argc == 3 && !strcmp(argv[1], "prio-settle-hold")) {
+        /* The boot hart's idle loop, finding a deferred settle queued, next
+         * dispatches nothing for MS.
+         */
+        rc = inject_call(INJECT_OP_PRIO_SETTLE_STATS, 4,
+                         strtoul(argv[2], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "pte-superpage")) {
         rc = inject_call(INJECT_OP_PTE_SUPERPAGE, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "pte-clear-superpage")) {
         rc = inject_call(INJECT_OP_PTE_CLEAR_SUPERPAGE,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
-    } else if (argc == 3 && !strcmp(argv[1], "grant-ipc-cap")) {
-        rc = inject_call(INJECT_OP_GRANT_IPC_CAP, strtoul(argv[2], NULL, 0), 0);
+    } else if (argc == 4 && !strcmp(argv[1], "grant-cap")) {
+        static const struct {
+            const char *name;
+            uint64_t cap;
+        } caps[] = {{"ipc", RTMUX_PRIV_CAP_IPC},
+                    {"pa", RTMUX_PRIV_CAP_PA},
+                    {"debug", RTMUX_PRIV_CAP_DEBUG},
+                    {"process", RTMUX_PRIV_CAP_PROCESS}};
+        uint64_t cap = 0; /* an unknown name passes none: the kernel refuses */
+
+        for (size_t i = 0; i < sizeof caps / sizeof caps[0]; ++i)
+            if (!strcmp(argv[3], caps[i].name))
+                cap = caps[i].cap;
+        rc = inject_call(INJECT_OP_GRANT_CAP, strtoul(argv[2], NULL, 0), cap);
     } else if (argc == 4 && !strcmp(argv[1], "pte-probe")) {
         /* Exit 0 when PID's page table has no leaf at VA, 3 when it has one. */
         rc = inject_call(INJECT_OP_PTE_PROBE, strtoul(argv[2], NULL, 0),
@@ -3457,30 +4304,7 @@ static int applet_inject(int argc, char **argv)
             return rc == 1 && !strcmp(argv[2], "consumed") ? 0 : 3;
         return rc < 0 ? 1 : 0;
     } else {
-        fprintf(
-            stderr,
-            "usage: inject spin-irqoff HART MS | spin-console HART MS | "
-            "hang-hart HART | fail-alloc POOL PID | fail-turnstile PID | "
-            "alloc-status [consumed] | fail-sched-set PID COUNT | "
-            "sched-set-status | "
-            "sched-set-displaced MIN | stall-lock PID MS | "
-            "stall-force-ready PID MS | stall-cancel PID MS | stall-sync-waker "
-            "PID MS | sync-wake-claims | intr-before-switch PID | "
-            "intr-after-select PID | intr-select-seen [TID] | "
-            "stall-block PID TID [MS] | stall-ready PID TID MS | "
-            "stall-steal PID TID MS | stall-reprio PID TID MS | "
-            "stall-timer-fire PID TID MS | "
-            "poke PID TID ready|stop | "
-            "hold-exit-destroy PID MS | abandon-exec PID | "
-            "sched-stats | serve | "
-            "stall-switch PID TID MS | crash [shutdown] | pte-superpage PID VA "
-            "| "
-            "pte-clear-superpage PID VA | pte-probe PID VA | "
-            "fail-pte-map PID PAGES | manip-partial MIN | "
-            "stall-lock-early PID MS | stall-lock-propagated PID MS | "
-            "prio-settle-thread MIN | prio-settle-idle MIN | "
-            "prio-settle-departure MAX | "
-            "prio-settle-reset | grant-ipc-cap PID\n");
+        fprintf(stderr, "usage: %s\n", find_applet("inject")->usage);
         return 2;
     }
     return rc == 0 ? 0 : 1;

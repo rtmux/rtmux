@@ -13,8 +13,27 @@ The kernel trap path may:
 - record pending state;
 - wake the attached IST or deliver the attached event.
 
-It must not allocate memory, call libc, block, call `msg_send()`, drain device
-queues, or run arbitrary driver policy.
+The PLIC dispatch records the claim and masks the level before it wakes or
+delivers anything. A woken receiver that is not pinned to the claiming hart (an
+`__interrupt_attach_event()` channel receiver) can run on another hart at once
+and call `__interrupt_unmask()`; that unmask must find the mask to drop and the
+claim to complete. Masking after delivery let such an unmask land first, as a
+no-op, so the late mask then held the level masked through the next fire.
+
+The PLIC unmask completes that deferred claim, on the context of the hart that
+took it, before it routes the source to its owner hart (rewriting the per-hart
+enable bits) and before it raises the source priority. The PLIC specification
+has a target silently ignore a completion for a source not enabled on it, so
+completing after a re-pin had cleared the claiming hart's enable bit would leave
+the source in service for good. The completion also sets the claiming hart's
+enable bit first, while the source priority is still 0: a hart records its claim
+only once it holds the interrupt lock, so a detach and re-attach pinned
+elsewhere can clear that bit before the claim is recorded. QEMU accepts a
+completion either way, so the guest lanes cannot show this ordering; it rests on
+the specification.
+
+The hard-IRQ path must not allocate memory, call libc, block, call `msg_send()`,
+drain device queues, or run arbitrary driver policy.
 
 ## IST Path
 
@@ -111,9 +130,12 @@ a notification carrying the exact code and value it was attached with (the
 unified receive works with a real IRQ); a higher-priority IRQ notification is
 dequeued ahead of a lower-priority pulse already queued on the same channel
 (priority order honored); and the dedicated interrupt_wait path wakes on the same
-IRQ. It runs as its own qemu-regress mode (scripts/qemu-regress.sh --mode
-irq-notify) rather than as an rt-check stage, so its blocking IRQ waits carry
-their own isolated timeout and cannot stall the shared rt-check gate.
+IRQ. Every wake must also find the level masked by the dispatch;
+`--mode irq-notify-hold` holds the dispatch open after delivery, on a debug-inject
+kernel, to force a receiver on another hart to run inside that window. The probe
+runs as its own qemu-regress mode (scripts/qemu-regress.sh --mode irq-notify)
+rather than as an rt-check stage, so its blocking IRQ waits carry their own
+isolated timeout and cannot stall the shared rt-check gate.
 
 Both wake latencies are reported but not gated. Under QEMU/TCG the absolute value
 is inflated by host descheduling and is noise-dominated (it varies run to run and

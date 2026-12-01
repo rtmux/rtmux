@@ -61,6 +61,33 @@ suite() {
     suite_at /bin/syscall_testing "$@"
 }
 
+# Focused page-table and page-zero fault-injection regressions.
+if test "$rtmux_run" = "pte-partial"; then
+    echo "RTMux pte-partial: BEGIN"
+    /bin/pipe &
+    if waitfor /dev/pipe 10 && /bin/syscall_testing --pte-partial-map; then
+        echo "RTMux pte-partial: PASS"
+    else
+        echo "RTMux pte-partial: FAIL"
+    fi
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
+if test "$rtmux_run" = "reply-claim"; then
+    echo "RTMux reply-claim: BEGIN"
+    /bin/pipe &
+    if waitfor /dev/pipe 10 && /bin/syscall_testing --reply-claim; then
+        echo "RTMux reply-claim: PASS"
+    else
+        echo "RTMux reply-claim: FAIL"
+    fi
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
 # Userspace lock-rank checker demonstration. Under CONFIG_ULOCK_DEBUG the libc
 # runs the lockdep-style checker, so the AB/BA mutex stress records an A,B and a
 # B,A edge across its workers and the checker reports the cycle and aborts. With
@@ -200,6 +227,26 @@ if test "$rtmux_run" = "debug-inject"; then
     stage suite --wait-rewait
     # A timer fire held past the end of its sleep must not end the next one.
     stage suite --timer-fire-stale
+    # A settime of a timer another settime holds off the wheel must wait.
+    stage suite --timer-settime-window
+    # A timer deleted while a settime of it is held must not be freed under it.
+    stage suite --timer-destroy-window
+    # A process timer must pass to the thread that stays when two exit at once.
+    stage suite --exit-heir-window
+    # A thread exiting while another grows the thread vector must stay hidden.
+    stage suite --exit-flag-window
+    # A notification send held between its unlock and its lend must not lend
+    # once its notification, replaced or new, has been received.
+    stage suite --notification-lend-window
+    # A message handed to a waiting server must keep the loan of a
+    # notification queued on the channel while the send is held, on both
+    # hand-off branches (with and without timeouts).
+    stage suite --send-handoff-window
+    # A message send held between queueing and its lend must not lend once
+    # its request has been received.
+    stage suite --send-lend-window
+    # A continue that lands while a thread is taking its stop must not be lost.
+    stage suite --stop-continue-window
     stage suite --sync-kill-handoff
     stage suite --block-request-race
     stage suite --dispatch-window
@@ -217,6 +264,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A write that fails after growing its object must not give back a growth
     # another write has used meanwhile.
     stage suite --write-undo
+    # A request that reaches the mapped-file cleaner after its pass walked
+    # the list must get a pass of its own, not wait for the stale timer.
+    stage suite --sticky-cleaner-window
     # A loader context whose mapping fails part of the way must give its
     # physical memory back, every time.
     stage suite --anon-map-failure
@@ -258,6 +308,12 @@ if test "$rtmux_run" = "debug-inject"; then
     # A long message with a capability header is copied in steps, and its
     # receiver sees the header the kernel examined.
     stage suite --cap-step
+    # A debug attach with an undefined flag bit is refused after the capability
+    # check and before the pid lookup, and leaves no debugger behind.
+    stage suite --debug-attach-flags
+    # The private flag-bearing kcalls refuse each undefined bit alone with
+    # EINVAL and leave the kernel object counts as they were.
+    stage suite --kcall-flag-table
     # A server thread that acts late on a receive id must not reach the
     # request that is blocked under the same id by then.
     stage suite --rcvid-reuse
@@ -271,6 +327,10 @@ if test "$rtmux_run" = "debug-inject"; then
     # A forced exit whose threads take a while to destroy must not keep other
     # requests about the process waiting.
     stage suite --slow-reap-kill
+    # An RLIMIT_CPU kill whose wake of the victim's blocked thread is held
+    # must bill the hold as system time, not push the user time past the
+    # limit.
+    stage suite --rlimit-kill-stall
     # A spawn whose loader faults must fail with EFAULT, not ENOMEM.
     stage suite --loader-fault
     # Sixteen large posix_spawn requests held inside roottask's handler at
@@ -279,6 +339,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A SIGKILL in the middle of a large MAP for the victim must not wait for
     # the MAP to finish zeroing its pages.
     stage suite --map-kill
+    # An exit whose whole-range unmap leaves a mapping behind must still let go
+    # of the object it maps.
+    stage suite --exit-unmap-failure
     # A SIGKILL while a thread create is held between publishing the thread and
     # its first run must reap the victim.
     stage suite --create-kill
@@ -585,6 +648,23 @@ if test "$rtmux_run" = "irq-notify-suppress"; then
         echo "RTMux irq-notify-suppress: PASS"
     else
         echo "RTMux irq-notify-suppress: FAIL"
+    fi
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
+# Same fixture with the dispatch of some channel IRQs held open after delivery
+# (debug-inject kernel): the woken receiver must still find the level masked.
+if test "$rtmux_run" = "irq-notify-hold"; then
+    /sbin/logger
+    /sbin/virtio-mmio
+    /sbin/virtio-mmio --register-boot
+    echo "RTMux irq-notify-hold: BEGIN"
+    if /bin/irq-notify --hold-dispatch; then
+        echo "RTMux irq-notify-hold: PASS"
+    else
+        echo "RTMux irq-notify-hold: FAIL"
     fi
     shutdown -h
     sleep 1

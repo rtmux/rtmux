@@ -64,6 +64,7 @@ static const struct test_suite test_suites[] = {
     TEST_SUITE(signals),
     TEST_SUITE(notifications),
     TEST_SUITE(capgate),
+    TEST_SUITE_NAMED("debug-lifetime", debug_lifetime),
     TEST_SUITE_NAMED("trace-negative", trace_negative),
     TEST_SUITE_NAMED("user-ptr-negative", user_ptr_negative),
     TEST_SUITE(vfs),
@@ -1324,8 +1325,43 @@ int run_laps(int laps, long seconds)
 
 char **test_initial_envp;
 
+static void *debug_stale_worker(void *unused)
+{
+    char byte;
+    (void) unused;
+    (void) read(STDIN_FILENO, &byte, 1);
+    return NULL;
+}
+
+static int debug_stale_child(void)
+{
+    pthread_t tid;
+    char done = 'D';
+
+    if (pthread_create(&tid, NULL, debug_stale_worker, NULL) != 0)
+        return 1;
+    if (write(STDOUT_FILENO, &tid, sizeof tid) != sizeof tid ||
+        pthread_join(tid, NULL) != 0 ||
+        write(STDOUT_FILENO, &done, 1) != 1)
+        return 1;
+    (void) read(STDIN_FILENO, &done, 1);
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
+    if (argc == 2 && !strcmp(argv[1], "--debug-stale-child"))
+        return debug_stale_child();
+    if (argc == 2 && !strcmp(argv[1], "--debug-lifetime-target"))
+        return debug_lifetime_target_child();
+    if (argc == 4 && !strcmp(argv[1], "--debug-lifetime-owner"))
+        return debug_lifetime_owner_child(argc, argv);
+    if (argc == 2 && !strcmp(argv[1], "--debug-stop-spin"))
+        return debug_stop_spin_child();
+    if (argc == 2 && !strcmp(argv[1], "--debug-flags-child")) {
+        sleep(120);
+        return 0;
+    }
     size_t i;
 
     test_initial_envp = argv + argc + 1; /* argv is NULL-terminated, envp follows */
@@ -1340,6 +1376,10 @@ int main(int argc, char *argv[])
         return stdio_exit_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--rlimit-cpu-child"))
         return rlimit_cpu_child();
+    if (argc == 2 && !strcmp(argv[1], "--exit-heir-child"))
+        return exit_heir_child();
+    if (argc == 2 && !strcmp(argv[1], "--exit-flag-child"))
+        return exit_flag_child();
     if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-child"))
         return rlimit_inherit_child();
     if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-grandchild"))
@@ -1373,6 +1413,29 @@ int main(int argc, char *argv[])
     }
     if (argc == 4 && !strcmp(argv[1], "--disconnect-child"))
         return disconnect_child(argv[2], argv[3]);
+    if (argc == 5 && !strcmp(argv[1], "--notification-flood"))
+        return notification_flood_child(argv[2], argv[3], argv[4]);
+    if (argc == 2 && !strcmp(argv[1], "--notification-lend-window")) {
+        printf("[notification_lend_window]\n");
+        if (notification_lend_window() == TC_EXIT_SKIP)
+            test_skip("notification_lend_window",
+                      "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--send-handoff-window")) {
+        printf("[send_handoff_window]\n");
+        if (send_handoff_window() == TC_EXIT_SKIP)
+            test_skip("send_handoff_window",
+                      "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--send-lend-window")) {
+        printf("[send_lend_window]\n");
+        if (send_lend_window() == TC_EXIT_SKIP)
+            test_skip("send_lend_window",
+                      "three harts and fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--disconnect-alloc-failure")) {
         printf("[disconnect_under_alloc_failure]\n");
         if (disconnect_under_alloc_failure() == TC_EXIT_SKIP)
@@ -1395,6 +1458,19 @@ int main(int argc, char *argv[])
         (void) test_rcvid_reuse();
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--debug-attach-flags")) {
+        printf("[debug_attach_flags]\n");
+        test_debug_attach_flags();
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--kcall-flag-table")) {
+        printf("[kcall_flag_table]\n");
+        /* The debug-inject stage: the private rows must run; the public
+         * ones run in the capgate suite.
+         */
+        test_kcall_flag_table_private(true);
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--cap-step")) {
         printf("[cap_step]\n");
         (void) test_cap_step();
@@ -1412,6 +1488,14 @@ int main(int argc, char *argv[])
             test_skip("kill_slow_reap", "fault injection unavailable");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--exit-unmap-failure")) {
+        printf("[exit_unmap_failure]\n");
+        if (test_exit_unmap_failure() == TC_EXIT_SKIP)
+            test_skip("exit_unmap_failure", "fault injection unavailable");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--exit-unmap-child"))
+        return exit_unmap_child();
     if (argc == 2 && !strcmp(argv[1], "--slow-reap-child"))
         return slow_reap_child();
     if (argc == 2 && !strcmp(argv[1], "--reply-claim")) {
@@ -1513,6 +1597,11 @@ int main(int argc, char *argv[])
         printf("[condvar_reacquire_alloc_failure]\n");
         if (condvar_reacquire_alloc_failure() == TC_EXIT_SKIP)
             test_skip("condvar_reacquire_alloc_failure", "fault injection unavailable");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--rlimit-kill-stall")) {
+        printf("[rlimit_kill_stall]\n");
+        test_rlimit_cpu_kill_stall();
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--cputime")) {
@@ -1648,6 +1737,36 @@ int main(int argc, char *argv[])
                       "three harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--stop-continue-window")) {
+        printf("[stop_continue_window]\n");
+        if (stop_continue_window() == TC_EXIT_SKIP)
+            test_skip("stop_continue_window", "fault injection unavailable");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--timer-settime-window")) {
+        printf("[timer_settime_window]\n");
+        if (timer_settime_window() == TC_EXIT_SKIP)
+            test_skip("timer_settime_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--exit-heir-window")) {
+        printf("[exit_heir_window]\n");
+        if (exit_heir_window() == TC_EXIT_SKIP)
+            test_skip("exit_heir_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--exit-flag-window")) {
+        printf("[exit_flag_window]\n");
+        if (exit_flag_window() == TC_EXIT_SKIP)
+            test_skip("exit_flag_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--timer-destroy-window")) {
+        printf("[timer_destroy_window]\n");
+        if (timer_destroy_window() == TC_EXIT_SKIP)
+            test_skip("timer_destroy_window", "three harts and fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--condvar-interrupt-stale")) {
         printf("[condvar_interrupt_stale]\n");
         if (condvar_interrupt_stale() == TC_EXIT_SKIP)
@@ -1705,6 +1824,8 @@ int main(int argc, char *argv[])
             test_skip("pte_partial_map", "fault injection unavailable");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--pte-privatize-child"))
+        return pte_privatize_child();
     if (argc == 2 && !strcmp(argv[1], "--shm-past-end")) {
         printf("[shm_past_end]\n");
         test_shm_past_end();
@@ -1716,6 +1837,12 @@ int main(int argc, char *argv[])
         printf("[write_undo]\n");
         if (test_write_undo() == TC_EXIT_SKIP)
             test_skip("write_undo", "no write window in this roottask");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--sticky-cleaner-window")) {
+        printf("[sticky_cleaner_window]\n");
+        if (test_sticky_cleaner_window() == TC_EXIT_SKIP)
+            test_skip("sticky_cleaner_window", "no cleaner window in this roottask");
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--sticky-reload")) {
@@ -1873,6 +2000,14 @@ int main(int argc, char *argv[])
         return capgate_child_dup_attack(argc, argv);
     if (argc == 3 && !strcmp(argv[1], "--dup-replay-child"))
         return capgate_child_dup_replay(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--keydata-cap-child"))
+        return capgate_child_keydata();
+    if (argc == 2 && !strcmp(argv[1], "--pa-sizes-cap-child"))
+        return capgate_child_pa_sizes();
+    if (argc == 3 && !strcmp(argv[1], "--debug-attach-cap-child"))
+        return capgate_child_debug_attach(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--flag-table-cap-child"))
+        return capgate_child_flag_table();
     if (argc == 2 && !strcmp(argv[1], "--cond-pi-cycle")) {
         test_cond_reacquire_cycle();
         return finish(0);

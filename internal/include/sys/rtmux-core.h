@@ -94,6 +94,11 @@ __BEGIN_DECLS
 #define RTMUX_TIMEOUT_JOIN (1 << STATE_JOIN)
 #define RTMUX_TIMEOUT_INTR (1 << STATE_INTR)
 #define RTMUX_TIMEOUT_SEM (1 << STATE_SEM)
+#define RTMUX_TIMEOUT_USER_STATES                                            \
+    (RTMUX_TIMEOUT_RECEIVE | RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY |      \
+     RTMUX_TIMEOUT_SIGSUSPEND | RTMUX_TIMEOUT_SIGWAITINFO |                  \
+     RTMUX_TIMEOUT_NANOSLEEP | RTMUX_TIMEOUT_MUTEX | RTMUX_TIMEOUT_CONDVAR | \
+     RTMUX_TIMEOUT_JOIN | RTMUX_TIMEOUT_INTR | RTMUX_TIMEOUT_SEM)
 
 struct _msg_info {      /* _msg_info    _server_info */
     uint32_t nd;        /*  client      server */
@@ -142,6 +147,8 @@ struct _vtid_info {
 
 #define RTMUX_TIMER_SEARCH 0x00000001
 #define RTMUX_TIMER_RESET_OVERRUNS 0x00000002
+#define RTMUX_TIMER_INFO_FLAGS_ALL \
+    (RTMUX_TIMER_SEARCH | RTMUX_TIMER_RESET_OVERRUNS)
 
 /* struct _sighandler_info removed — signal trampoline eliminated */
 
@@ -204,6 +211,11 @@ struct _notification {
 /* Define flags which can be applied to a notification type. */
 #define RTMUX_NOTIFICATION_IF_UNIQUE 0x1000
 #define RTMUX_NOTIFICATION_REPLACE 0x2000
+#define RTMUX_NOTIFICATION_PRIORITY_MASK 0xffU
+/* Update the aggregate when a notification priority flag is added. */
+#define RTMUX_NOTIFICATION_PRIORITY_ALL \
+    (RTMUX_NOTIFICATION_PRIORITY_MASK | RTMUX_NOTIFICATION_IF_UNIQUE | \
+     RTMUX_NOTIFICATION_REPLACE)
 
 /* Define the flags of a process (process_t.flags) */
 #define RTMUX_FLG_PROC_NOCLDSTOP 1U
@@ -394,7 +406,7 @@ struct _thread_runmask {
 #define RMSK_ISSET(cpu, p) \
     ((p)[(cpu) / __INT_BITS__] & (1U << ((cpu) % __INT_BITS__)))
 
-/* Define channel flags */
+/* Define channel flags. Add each new bit to RTMUX_FLG_CHF_ALL as well. */
 #define RTMUX_FLG_CHF_FIXED_PRIORITY 0x0001U
 #define RTMUX_FLG_CHF_UNBLOCK 0x0002U
 #define RTMUX_FLG_CHF_THREAD_DEATH 0x0004U
@@ -412,6 +424,13 @@ struct _thread_runmask {
  */
 #define RTMUX_FLG_CHF_CAP_GATED 0x0400U
 #define RTMUX_FLG_CHF_GLOBAL 0x0800U
+#define RTMUX_FLG_CHF_ALL                                                   \
+    (RTMUX_FLG_CHF_FIXED_PRIORITY | RTMUX_FLG_CHF_UNBLOCK |                 \
+     RTMUX_FLG_CHF_THREAD_DEATH | RTMUX_FLG_CHF_DISCONNECT |                \
+     RTMUX_FLG_CHF_NET_MSG | RTMUX_FLG_CHF_SENDER_LEN |                     \
+     RTMUX_FLG_CHF_COID_DISCONNECT | RTMUX_FLG_CHF_REPLY_LEN |              \
+     RTMUX_FLG_CHF_STICKY | RTMUX_FLG_CHF_ASYNC_NONBLOCK |                  \
+     RTMUX_FLG_CHF_CAP_GATED | RTMUX_FLG_CHF_GLOBAL)
 
 
 /* Define connect flags */
@@ -430,6 +449,15 @@ struct _thread_runmask {
  * connection itself stays live for its other operations.
  */
 #define RTMUX_FLG_COF_REVOKE_SEND 0x0800U
+/* connect_attach accepts these bits. DEAD and GLOBAL are reported or kept by
+ * the kernel and NONBLOCK and ASYNC have no attach meaning, so all four fail
+ * with EINVAL there.
+ */
+#define RTMUX_CONNECT_ATTACH_FLAGS_ALL \
+    (RTMUX_FLG_COF_CLOEXEC | RTMUX_FLG_COF_NOSHARE | RTMUX_FLG_COF_NETCON)
+/* connect_flags operates on these bits, not every stored COF flag. */
+#define RTMUX_CONNECT_FLAGS_ALL \
+    (RTMUX_FLG_COF_CLOEXEC | RTMUX_FLG_COF_REVOKE_SEND)
 
 #define RTMUX_CAP_ENDPOINT_SEND 0x00000001U
 #define RTMUX_CAP_ENDPOINT_RECEIVE 0x00000002U
@@ -474,12 +502,17 @@ struct _thread_runmask {
 #define RTMUX_FLG_TIMEOUT_ACTIVE (1 << STATE_MAX)
 #define RTMUX_FLG_TIMEOUT_IMMEDIATE (1 << (STATE_MAX + 1))
 
-/* Flag bits for interrupt_attach_thread / __interrupt_attach_event */
+/* Flag bits for interrupt_attach_thread / __interrupt_attach_event. Add each
+ * new public flag to RTMUX_INTR_FLAGS_ALL as well. */
 #define RTMUX_INTR_FLAGS_END 0x01
 #define RTMUX_INTR_FLAGS_NO_UNMASK 0x02
 #define RTMUX_INTR_FLAGS_PROCESS 0x04
 #define RTMUX_INTR_FLAGS_TRK_MSK 0x08
 #define RTMUX_INTR_FLAGS_EXCLUSIVE 0x10
+#define RTMUX_INTR_FLAGS_ALL                                                \
+    (RTMUX_INTR_FLAGS_END | RTMUX_INTR_FLAGS_NO_UNMASK |                     \
+     RTMUX_INTR_FLAGS_PROCESS | RTMUX_INTR_FLAGS_TRK_MSK |                   \
+     RTMUX_INTR_FLAGS_EXCLUSIVE)
 
 /* Flag bits for interrupt_wait. RTMux-only identifiers.
  *
@@ -497,6 +530,8 @@ struct _thread_runmask {
  */
 #define RTMUX_INTR_WAIT_FLAGS_UNMASK 0x01
 #define RTMUX_INTR_WAIT_FLAGS_FAST 0x02
+#define RTMUX_INTR_WAIT_FLAGS_ALL \
+    (RTMUX_INTR_WAIT_FLAGS_UNMASK | RTMUX_INTR_WAIT_FLAGS_FAST)
 
 /* System independent interrupt classes for interrupt_attach[Event] */
 #define RTMUX_INTR_CLASS_EXTERNAL (0x0000UL << 16)
@@ -511,6 +546,7 @@ struct _thread_runmask {
 #define RTMUX_READIOV_SEND 0
 #define RTMUX_READIOV_REPLY 1
 #define RTMUX_READIOV_CURSOR 2 /* the cursor argument is set */
+#define RTMUX_READIOV_FLAGS_ALL (RTMUX_READIOV_REPLY | RTMUX_READIOV_CURSOR)
 
 /* Where a msg_readiov continuation resumes in the client's iov. A zeroed
  * cursor means the start of the iov. The kernel reads it before the walk and
@@ -540,7 +576,10 @@ struct _clockperiod {
 #define LIMITS_SYNCEVENT 8
 #define LIMITS_NUM 9
 
-/* Operation to tell msg_key_data to verify instead of calculate */
+/* msg_key_data operations: the only two defined values of its op argument.
+ * VERIFY checks a key; CALCULATE mints one and needs RTMUX_PRIV_CAP_IPC. Any
+ * other value fails with EINVAL.
+ */
 #define RTMUX_KEYDATA_VERIFY 0
 #define RTMUX_KEYDATA_CALCULATE 1
 
@@ -804,7 +843,7 @@ extern int msg_replyv_r(int __rcvid,
  * budget (128 entries) fails with E2BIG. A client iov of more than 128 entries
  * needs a cursor for an offset past them. The kernel checks the cursor: spare
  * not zero, entry past the part count, start past __offset, or a nonzero start
- * at entry 0 fail with EINVAL.
+ * at entry 0 fail with EINVAL. Undefined flag bits also fail with EINVAL.
  */
 extern int msg_readiov(int __rcvid,
                        const struct iovec *__iov,

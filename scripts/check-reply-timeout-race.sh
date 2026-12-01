@@ -6,17 +6,21 @@
 #
 # Q76(a) reproduction check: reply-timeout activation vs concurrent force_ready.
 #
-# tests/spin/reply-timeout-arm.pml models timeout_start(thp) running on the
-# receiver's hart after MSG_DELIVERY is dropped, against force_ready ->
-# timeout_stop(thp) on another hart.  This is a REPRODUCTION gate, not a
+# tests/spin/reply-timeout-arm.pml models the ordering ksys_msg_receivev had
+# before its fix: timeout_start(thp) running on the receiver's hart after
+# MSG_DELIVERY is dropped, against force_ready -> timeout_stop(thp) on another
+# hart.  This is a REPRODUCTION gate, not a
 # proof-of-correctness gate: the unmodified model MUST violate the safety
 # assertion (an orphan timer / TIMEOUT_ACTIVE bit on a thread whose reply wait
 # was completed).  Two controls must NOT violate it:
 #   -DNO_FORCE    no concurrent force_ready (the violation needs the racer)
 #   -DSERIAL_CTRL start and stop atomic w.r.t. each other (the violation is the
 #                 unsynchronised check/arm window, not the model plumbing)
-# SERIAL_CTRL is NOT a proposed fix: no such lock exists, and deferred
-# delivery (timeout_deferred_fire) is not covered.  The fix is left OPEN.
+# ksys_msg_receivev now arms while it still holds the claim, so a force_ready
+# defers to the claimer and a reply restarts until the arm is done: the start
+# and stop no longer overlap, which is what SERIAL_CTRL models.  The guest
+# regression timeout_start_wake_race (tests/userland/reply-claim.c) holds the
+# arm open and checks the code itself.
 #
 # Needs Spin and a C compiler.  Writes only to a mktemp directory.
 set -eu
@@ -79,4 +83,4 @@ grep -q 'assertion violated' "$work/replay.out" ||
     { echo "reply-timeout-race: trail replay did not reach the violation" >&2; exit 1; }
 
 states=$(sed -n 's/^ *\([0-9]*\) states, stored.*/\1/p' "$work/base.out" | head -n 1)
-echo "reply-timeout-race: reproduced (errors: $base, $states states); NO_FORCE and SERIAL_CTRL controls hold; fix OPEN"
+echo "reply-timeout-race: reproduced (errors: $base, $states states); NO_FORCE and SERIAL_CTRL controls hold; the fixed arm order is the SERIAL_CTRL case"

@@ -116,6 +116,8 @@ void init_objects()
     kspinlock_init(&cred_slock, LOCK_CLASS_PROCESS, "cred_slock");
     kspinlock_init(&limits_slock, LOCK_CLASS_PROCESS, "limits_slock");
     kspinlock_init(&trace_slock, LOCK_CLASS_INTREVENT, "trace_slock");
+    kspinlock_init(&intr_attach_slock, LOCK_CLASS_INTREVENT,
+                   "intr_attach_slock");
 
     /* roottask_stack_cache free-list lock — guards the push/pop/drain race
      * between kext_register_pool_stack, roottask_stack_alloc,
@@ -124,6 +126,7 @@ void init_objects()
     kspinlock_init(&roottask_stack_slock, LOCK_CLASS_MEMPART,
                    "roottask_stack_slock");
     kspinlock_init(&pa_slock, LOCK_CLASS_PA, "pa_slock");
+    kspinlock_init(&thread_stop_slock, LOCK_CLASS_STOP, "thread_stop_slock");
     prio_defer_init();
 
     /* alloc_slock is initialized at the top of heap_init() — must be ready

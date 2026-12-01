@@ -194,6 +194,11 @@ jobs:
             run: make check-crash-storm
           - name: version-skew
             run: make check-version-skew
+          - name: pte-partial
+            run: CPUS=4 ./scripts/qemu-regress.sh --mode pte-partial --timeout 300
+          - name: reply-claim
+            run: make check-reply-claim
+            experimental: true # New timing-sensitive fixtures still need stability runs.
           # The serial-priority case also bounds Ctrl-C to 100 ms of wall clock.
           - name: tty-smoke
             run: make -k tty-smoke check-serial-priority

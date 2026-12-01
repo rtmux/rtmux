@@ -9,6 +9,111 @@
 #include "root-process.h"
 
 
+/* Whether mm, now writable, needs its private copy first: a private mapping of
+ * an object other than anonymous memory maps the object's pages read-only until
+ * it is first written, and mmap makes that copy for a mapping that is writable
+ * from the start. A writable entry still on the object (one a failed copy left
+ * so, or pages past the object's end) is copied again by the next mprotect,
+ * even one that keeps its protection. Memory mapped directly (no MAP_SYSRAM) is
+ * not copied.
+ */
+static int needs_private_copy(const struct mm_map *mm)
+{
+    return (mm->mmap_flags & PROT_WRITE) &&
+           (mm->mmap_flags & MAP_TYPE) == MAP_PRIVATE &&
+           (mm->mmap_flags & MAP_SYSRAM) &&
+           mm->obj_ref->obp->hdr.type != OBJECT_MEM_ANON;
+}
+
+/* Undo a failed private_copy over [start, end]: give the mapping there, the
+ * object's or a copy already made, its old protection old_prot again, and map
+ * its pages with it, where privatize may have marked or unmapped them. The
+ * range is split out again, since a coalesce on the way may have joined it to a
+ * neighbour; if that split finds no map entry (ENOMEM) the protection stays,
+ * only the pages of the range are mapped again, and the next mprotect of the
+ * range makes the copy again (needs_private_copy). A failure here leaves those
+ * pages faulting.
+ */
+static void private_copy_undo(struct mm_map_head *mh,
+                              uintptr_t start,
+                              uintptr_t end,
+                              unsigned old_prot)
+{
+    struct map_set ms;
+    struct mm_map *mm;
+    int split = map_isolate(&ms, mh, start, (end - start) + 1, MI_SPLIT) == EOK;
+
+    if (!split &&
+        map_isolate(&ms, mh, start, (end - start) + 1, MI_NONE) != EOK)
+        return;
+    if (!ms.first)
+        return;
+    for (mm = ms.first;; mm = mm->next) {
+        if (mm->obj_ref) {
+            path_object_t *obp = mm->obj_ref->obp;
+            uintptr_t lo = max(mm->start, start);
+            uintptr_t hi = min(mm->end, end);
+
+            if (split)
+                mm->mmap_flags =
+                    (mm->mmap_flags & ~(unsigned) PROT_MASK) | old_prot;
+
+            /* A copy maps with its protection; the object's pages without
+             * write, since MR_WRITE would copy them.
+             */
+            unsigned mr = (obp->hdr.type == OBJECT_MEM_ANON &&
+                           (mm->mmap_flags & PROT_WRITE))
+                              ? MR_WRITE | MR_TRUNC
+                              : MR_TRUNC;
+
+            memobj_lock(obp);
+            (void) memory_reference(&mm, lo, hi, mr, &ms);
+            memobj_unlock(obp);
+        }
+        if (mm->end >= end)
+            break;
+    }
+    map_coalese(&ms);
+}
+
+/* Make the private copy of mm (now writable, before it was old_prot) and map
+ * it, as mmap does for a writable private mapping (privatize, through
+ * memory_reference). The pages are the object's own, mapped read-only, and
+ * would otherwise take a store into the object. The copy replaces *mmp, and a
+ * coalesce, made by privatize also when it fails, may free another entry of ms,
+ * so ms is found again for the request [vaddr, vaddr + len).
+ */
+static int private_copy(struct mm_map_head *mh,
+                        struct map_set *ms,
+                        struct mm_map **mmp,
+                        unsigned old_prot,
+                        uintptr_t vaddr,
+                        size_t len)
+{
+    struct mm_map *mm = *mmp;
+    path_object_t *obp = mm->obj_ref->obp;
+    uintptr_t start = mm->start;
+    uintptr_t end = mm->end;
+    int r;
+
+    memobj_lock(obp);
+    r = memory_reference(mmp, start, end, MR_WRITE | MR_TRUNC, ms);
+    memobj_unlock(obp);
+    if (r != EOK)
+        private_copy_undo(mh, start, end, old_prot);
+    if (map_isolate(ms, mh, vaddr, len, MI_NONE) == EOK && ms->first) {
+        ms->flags = MI_SPLIT; /* coalesce the result at the end */
+        return r;
+    }
+
+    /* The range was not found again: ms may still name entries a coalesce
+     * freed. Leave it out of the final coalesce, and stop the mprotect, which
+     * may fail with part of the range already changed.
+     */
+    ms->flags = MI_NONE;
+    return r != EOK ? r : EAGAIN;
+}
+
 int as_mprotect(pid_t pid,
                 process_t *prp,
                 uintptr_t vaddr,
@@ -60,60 +165,30 @@ int as_mprotect(pid_t pid,
         if (or) {
             obp = or->obp;
             old = mm->mmap_flags & PROT_MASK;
-            if (old != prot) {
-                mm->mmap_flags =
-                    (mm->mmap_flags & ~(unsigned) PROT_MASK) | (unsigned) prot;
+            mm->mmap_flags =
+                (mm->mmap_flags & ~(unsigned) PROT_MASK) | (unsigned) prot;
+            if (old != prot || needs_private_copy(mm)) {
+                if (needs_private_copy(mm)) {
+                    /* No pte_prot to report a load deferral: the icache sync
+                     * below is owed here.
+                     */
+                    deferred = 0;
+                    r = private_copy(&tmp->map, &ms, &mm, old, vaddr, len);
 
-                /* A private mapping of a file shares the file's pages with
-                 * every other process mapping it: before one may store into
-                 * them, give it a copy of its own (privatize(), through a write
-                 * reference). Only setting the write bit would let this process
-                 * change the text every other one runs.
-                 */
-                if ((prot & PROT_WRITE) && !(old & PROT_WRITE) &&
-                    (mm->mmap_flags & MAP_TYPE) == MAP_PRIVATE &&
-                    obp->hdr.type != OBJECT_MEM_ANON) {
-                    memobj_lock(obp);
-                    r = memory_reference(&mm, mm->start, mm->end,
-                                         MR_WRITE | MR_TRUNC, &ms);
-                    memobj_unlock(obp);
-                    if (r != EOK) {
-                        /* privatize() maps the pages readable to copy them: put
-                         * the old protection back on the PTEs too. mm is the
-                         * file mapping (a failed privatize() leaves it in
-                         * place), or the anonymous copy privatize() put in its
-                         * place before a later step of memory_reference()
-                         * failed: either way it keeps the old protection, set
-                         * through its own object. Out of memory for the copy is
-                         * EAGAIN for mprotect (ENOMEM would say the range is
-                         * not mapped).
-                         */
-                        mm->mmap_flags =
-                            (mm->mmap_flags & ~(unsigned) PROT_MASK) | old;
-                        (void) pte_prot(NULL, as, mm->start, mm->end,
-                                        mm->mmap_flags,
-                                        mm->obj_ref ? mm->obj_ref->obp : obp);
-                        if (r == ENOMEM)
-                            r = EAGAIN;
-                        goto fail2;
-                    }
-                    if (mm->end >= end_vaddr)
-                        break;
-                    mm = mm->next;
-                    continue;
+                    /* No memory for the copy is EAGAIN for mprotect: ENOMEM
+                     * would say the range is not mapped.
+                     */
+                    if (r == ENOMEM)
+                        r = EAGAIN;
+                } else {
+                    /* Permission-only change: pte_prot() issues PTE_OP_PROT,
+                     * which keeps the physical address in each PTE and only
+                     * updates permission bits. memory_reference() would issue
+                     * PTE_OP_MAP with whatever paddr the walk data holds.
+                     */
+                    r = pte_prot(&deferred, as, mm->start, mm->end,
+                                 mm->mmap_flags, obp);
                 }
-
-                /* Permission-only change: use pte_prot() which issues
-                 * PTE_OP_PROT — preserves the existing physical address in each
-                 * PTE and only updates permission bits.
-                 *
-                 * The old code used memory_reference() → pte_map() which issues
-                 * PTE_OP_MAP and overwrites the PTE with whatever paddr happens
-                 * to be in the walk data (stale/wrong), corrupting user page
-                 * mappings.
-                 */
-                r = pte_prot(&deferred, as, mm->start, mm->end, mm->mmap_flags,
-                             obp);
                 if (r != EOK)
                     goto fail2;
                 /* RUSH3: Can these be moved into memory_reference()? */

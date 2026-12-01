@@ -64,20 +64,45 @@ static interrupt_soul_t souls[NENT];
 static atomic_int released[NENT];
 static process_t *release_prp;
 
-/* Released with the owner's list lock dropped, once per entry. */
-static void interrupt_release(process_t *prp, interrupt_t *itp)
+/* Stand-ins for the kernel's attachment lock and heir pick: the heir here is
+ * prp->valid_thp, which is what these tests set up.
+ */
+static kspinlock_t intr_attach_slock = {.m = PTHREAD_MUTEX_INITIALIZER};
+static thread_t *interrupt_heir_locked(process_t *prp, thread_t *dying)
+{
+    (void) dying;
+    return prp->valid_thp;
+}
+
+static atomic_int unlinked[NENT];
+
+/* Taken out of interrupt_vector and its level queue, with intr_attach_slock
+ * held, in the same section as the claim off the owner's list.
+ */
+static void interrupt_unlink_locked(interrupt_t *itp)
+{
+    interrupt_soul_t *isp = INTR_SOUL(itp);
+
+    assert(atomic_load(&intr_attach_slock.holder) == self_tag);
+    assert(!isp->proc_pprev);
+    atomic_fetch_add(&unlinked[isp - souls], 1);
+}
+
+/* Freed with every lock dropped, once per entry, after its unlink. */
+static void interrupt_reap(process_t *prp, interrupt_t *itp)
 {
     interrupt_soul_t *isp = INTR_SOUL(itp);
 
     assert(prp == release_prp);
     assert(atomic_load(&prp->vec_slock.holder) != self_tag);
-    assert(!isp->proc_pprev);
+    assert(atomic_load(&intr_attach_slock.holder) != self_tag);
+    assert(atomic_load(&unlinked[isp - souls]) == 1);
     atomic_fetch_add(&released[isp - souls], 1);
 }
 
 void interrupt_proc_link(process_t *prp, interrupt_t *itp);
 int interrupt_detach_entry(process_t *prp, unsigned index);
-void interrupt_detach_owned(process_t *prp, thread_t *thp);
+bool interrupt_detach_owned(process_t *prp, thread_t *thp);
 
 #include "../../kernel/irq/owner.c"
 
@@ -88,8 +113,10 @@ static thread_t thr[2] = {{1}, {2}};
 static void attach(unsigned n, thread_t *(*owner)(unsigned), unsigned pflags)
 {
     memset(souls, 0, sizeof souls);
-    for (unsigned i = 0; i < NENT; i++)
+    for (unsigned i = 0; i < NENT; i++) {
         atomic_store(&released[i], 0);
+        atomic_store(&unlinked[i], 0);
+    }
     proc.interrupts = NULL;
     release_prp = &proc;
     for (unsigned i = 0; i < n; i++) {
@@ -147,12 +174,27 @@ static void test_detach_entry(void)
  * thread's teardown releases every entry left. A detach after either finds
  * nothing.
  */
+/* An exec (thp NULL) releases every entry of the process, a process-wide one
+ * too, while threads remain: none is handed on.
+ */
+static void test_detach_owned_exec(void)
+{
+    attach(6, alternate, RTMUX_INTR_FLAGS_PROCESS);
+    proc.num_active_threads = 1;
+    proc.valid_thp = &thr[1];
+    assert(!interrupt_detach_owned(&proc, NULL)); /* released, none moved */
+    assert(proc.interrupts == NULL);
+    for (unsigned i = 0; i < 6; i++)
+        assert(released[i] == 1 && unlinked[i] == 1);
+    assert(interrupt_detach_entry(&proc, 10) == ESRCH);
+}
+
 static void test_detach_owned(void)
 {
     attach(8, alternate, RTMUX_INTR_FLAGS_PROCESS);
     proc.num_active_threads = 1;
     proc.valid_thp = &thr[1];
-    interrupt_detach_owned(&proc, &thr[0]);
+    assert(interrupt_detach_owned(&proc, &thr[0])); /* 1 and 5 moved */
     /* thr[0] owns 0, 1, 4, 5; 1 and 5 are process-wide. */
     assert(released[0] == 1 && released[4] == 1);
     assert(released[1] == 0 && released[5] == 0);
@@ -162,7 +204,7 @@ static void test_detach_owned(void)
     assert(interrupt_detach_entry(&proc, 10) == ESRCH);
 
     proc.num_active_threads = 0;
-    interrupt_detach_owned(&proc, &thr[1]);
+    assert(!interrupt_detach_owned(&proc, &thr[1]));
     assert(proc.interrupts == NULL);
     for (unsigned i = 0; i < 8; i++)
         assert(released[i] == 1);
@@ -208,7 +250,7 @@ static void test_detach_races_teardown(void)
         attach(NENT, first, 0);
         proc.num_active_threads = 0;
         assert(pthread_create(&t, NULL, detacher, &r) == 0);
-        interrupt_detach_owned(&proc, &thr[0]);
+        (void) interrupt_detach_owned(&proc, &thr[0]);
         pthread_join(t, NULL);
         assert(proc.interrupts == NULL);
         assert(r.ok + r.esrch == NENT);
@@ -222,6 +264,7 @@ int main(void)
     self_tag = 1;
     test_detach_entry();
     test_detach_owned();
+    test_detach_owned_exec();
     test_detach_races_teardown();
     puts("interrupt-owner: PASS");
     return 0;

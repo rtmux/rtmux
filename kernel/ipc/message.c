@@ -462,7 +462,8 @@ int kdecl ksys_msg_writev(thread_t *act, struct kcall_args_msg_writev *kap)
  *   act : the calling (active) thread (the server)
  *   kap : kcall args (rcvid, destination iov, offset, REPLY/SEND flag, cursor)
  * Return value: ENOERROR (part count reported via KSTATUS); EINVAL for a
- *               nonpositive part count or a short send the kernel buffered;
+ *               undefined flags, a nonpositive part count or a short send
+ *               the kernel buffered;
  *               ENOTSUP for a client iov array in another process; EINTR if
  *               the skip spent its budget before a part (call again); E2BIG
  *               if it did with no cursor; EFAULT if an iov entry cannot be
@@ -476,6 +477,9 @@ int kdecl ksys_msg_readiov(thread_t *act, struct kcall_args_msg_readiov *kap)
     channel_t *chp;
     iov_t *src_msg;
     int src_parts;
+
+    if (kap->flags & ~(uint32_t) RTMUX_READIOV_FLAGS_ALL)
+        return EINVAL;
 
     if (kap->parts <= 0)
         return EINVAL;
@@ -731,6 +735,10 @@ int kdecl ksys_msg_verify_event(thread_t *act,
 
 /* Generate or verify a message data key (msg_key_data kcall).
  *
+ * The operation is RTMUX_KEYDATA_VERIFY (0) or RTMUX_KEYDATA_CALCULATE (1); any
+ * other value fails with EINVAL first, before the capability test, the
+ * user-memory accesses and any change to the thread's secret or failure count.
+ *
  * CALCULATE requires RTMUX_PRIV_CAP_IPC. It draws a fresh random 64-bit secret
  * for the destination thread (the caller's seed argument is ignored), stores
  * it, and returns a SipHash tag of the message under it. VERIFY needs no cap:
@@ -761,6 +769,13 @@ int kdecl ksys_msg_keydata(thread_t *act, struct kcall_args_msg_keydata *kap)
     int32_t i;
     uint32_t newkey;
     struct user_slice key_slice;
+
+    /* Only the two defined operations; checked ahead of the capability test so
+     * an undefined one can neither mint a key nor be mistaken for a missing
+     * capability.
+     */
+    if (kap->op != RTMUX_KEYDATA_VERIFY && kap->op != RTMUX_KEYDATA_CALCULATE)
+        return EINVAL;
 
     /* Reissuing a message key is a net-IPC authority, gated by
      * RTMUX_PRIV_CAP_IPC rather than the root credential; a non-holder is
@@ -804,7 +819,7 @@ int kdecl ksys_msg_keydata(thread_t *act, struct kcall_args_msg_keydata *kap)
         return ESRCH;
     }
 
-    if (kap->op != RTMUX_KEYDATA_VERIFY) { /* Calculate key. */
+    if (kap->op == RTMUX_KEYDATA_CALCULATE) { /* Calculate key. */
         uint64_t secret = keydata_draw((uintptr_t) act ^ (uintptr_t) thp);
 
         /* Reset the budget before publishing the new secret so a concurrent

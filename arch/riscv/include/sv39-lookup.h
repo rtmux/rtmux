@@ -25,6 +25,26 @@
 #include <cpu-paging.h>
 #include "pte-op.h"
 
+/* CONFIG_DEBUG_POISON_FREE fills a freed page table with PTE_POISON
+ * (kernel/debug/poison-free.c); every walker checks each entry it reads, so a
+ * walk through a freed table crashes naming the entry instead of following it.
+ * A host test defines SV39_POISON_CHECKS and its own sv39_poison_hit.
+ */
+#define PTE_POISON 0x6b6b6b6b6b6b6b6bUL
+#if defined(CONFIG_DEBUG_POISON_FREE) && defined(KERNEL_INTERNAL)
+#define SV39_POISON_CHECKS 1
+#endif
+#ifdef SV39_POISON_CHECKS
+void __attribute__((noreturn)) sv39_poison_hit(const pte_t *slot);
+#define SV39_POISON_CHECK(slot, e)      \
+    do {                                \
+        if ((e) == PTE_POISON)          \
+            sv39_poison_hit(slot);      \
+    } while (0)
+#else
+#define SV39_POISON_CHECK(slot, e) ((void) 0)
+#endif
+
 /* sv39_leaf_size — bytes mapped by a leaf PTE at level (0, 1 or 2). */
 static inline uint64_t sv39_leaf_size(int level)
 {
@@ -88,6 +108,7 @@ static inline pte_t *sv39_lookup_leaf(pagetable_t pgdir,
         pte_t *pte = &pgdir[PX(level, va)];
         pte_t e = *pte; /* one load: the checks and the descent agree */
 
+        SV39_POISON_CHECK(pte, e);
         if (!(e & PTE_V))
             return NULL;
         if (sv39_is_leaf(e)) {
@@ -140,6 +161,7 @@ static inline pte_t *sv39_walk_to(pagetable_t pgdir,
         pte_t *pte = &pgdir[PX(level, va)];
         pte_t e = *pte; /* one load: the checks and the descent agree */
 
+        SV39_POISON_CHECK(pte, e);
         if (!(e & PTE_V)) {
             pte_t t;
 
@@ -168,7 +190,10 @@ static inline pte_t *sv39_walk_to(pagetable_t pgdir,
         }
         pgdir = (pagetable_t) PA_TO_VA(PTE2PA(e));
     }
-    return &pgdir[PX(target, va)];
+    pte_t *slot = &pgdir[PX(target, va)];
+
+    SV39_POISON_CHECK(slot, *slot);
+    return slot;
 }
 
 /* sv39_walk_slot — sv39_walk_to the level-zero slot for va. */
@@ -282,6 +307,7 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
             pages = slots;
         if (pte && op != PTE_OP_PREALLOC) {
             for (size_t i = 0; i < pages; i++) {
+                SV39_POISON_CHECK(&pte[i], pte[i]);
                 if (op == PTE_OP_MAP) {
                     pte_t old = pte[i];
 
@@ -323,6 +349,7 @@ static inline int sv39_past_end(pagetable_t pgdir, uintptr_t va)
     for (int level = 2; level >= 0; level--) {
         pte_t e = pgdir[PX(level, va)];
 
+        SV39_POISON_CHECK(&pgdir[PX(level, va)], e);
         if (!(e & PTE_V))
             return (e & PTE_SW_BUS) != 0;
         if (sv39_is_leaf(e))

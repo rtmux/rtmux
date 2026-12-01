@@ -174,7 +174,17 @@ is wake latency, the RTC at wake minus the programmed alarm, over the `ok` attem
 only; a normal run must report zero `early` and zero `timeout`. `irq-notify
 --suppress-one` (`--mode irq-notify-suppress`) gates the IRQ of one attempt, chosen by
 the seed, and must report exactly one `timeout` 1.0-1.1 s after arm, which proves a
-lost IRQ is counted rather than hung on.
+lost IRQ is counted rather than hung on. Each attempt line also carries `armed`, the
+RTC alarm status read at wake (0 once the alarm has fired), and `mask`, the level's
+mask count once the attempt's alarm is cleared again (`irq-notify`; read by masking
+once more and unmasking). A wake that reads `mask=0` ran before the dispatch masked
+the level; the run fails on any such wake, since that interleaving left the next
+attempt's IRQ masked (a `timeout` with `armed=0 mask=1`) and its fire latched until
+the attempt after (an `early`). `--mode irq-notify-hold` (debug-inject kernel, four
+harts) forces it: the channel receiver runs off the hart that takes the IRQ, and every
+tenth channel attempt holds that hart in the dispatch after delivery until the
+receiver's mask kcall, having read the count, releases the hold; the run also
+requires that every hold ended on that release.
 
 Measured under QEMU 8.2.2 virt TCG on a shared host (load average 20-27 on 64 cores),
 seeds below, 50 `ok` samples per path and no `early` or `timeout`. Wake latency
@@ -248,9 +258,14 @@ head). Two paths add a hart-count term. select_cpu, which the wakeup runs before
 enqueueing a readied thread, sweeps num_processors to choose the lowest-priority
 hart to preempt (O(num_processors), plus a short walk of same-priority alternates
 for run-CPU affinity). The steal phase, taken only when the local dispatch is
-empty, sweeps num_processors remote dispatches and walks each remote top-priority
-queue past affinity-excluded entries, so its bound is O(num_processors plus
-affinity-excluded top-priority entries on the scanned queues). The measurement is
+empty, sweeps num_processors remote dispatches. It reads each remote queue's
+steal hints without its lock (whether anything is queued, a superset of the
+harts a queued thread may run on, the highest queued priority, and whether this
+hart's last scan there found nothing and no thread was queued since) and locks
+only a queue the hints do not rule out; a locked queue is walked from its
+highest priority down, so its bound is O(num_processors plus the entries on the
+queues the hints let through). A walk that takes nothing rebuilds the hints, so
+the next scan passes over that queue. The measurement is
 the wake-to-dispatch probe (tests/userland/rt-latency/preempt-latency.c). The
 syscall-context ipc reply-to-dispatch sample below is a local-pick dispatch
 preceded by the select_cpu sweep: the reply keeps the client on its pinned hart,
@@ -766,6 +781,50 @@ p99-ns: 2200
 histogram-artifact: build/lkl-logs/rt-check-instr-1.log.rt-budget.md
 ```
 
+The pending-send lend (`channel_lend_pending`, run when a message send or a
+notification queues with no receiver waiting, and by a priority walk that
+reaches a SEND-blocked thread) walks the channel process's thread vector
+under the process's `vec_slock`, at most 32 slots per hold, until it finds a
+thread that last received on the channel; for that thread it takes the
+channel's lock to raise the loan against the queue head. The two locks are
+never held together. The total work grows with the process's thread count,
+but each lock hold is bounded: a 32-slot scan, or a few loads and stores under
+the channel lock. As in the measurement method above, the spin to acquire
+either lock, which also runs with interrupts disabled, is not part of that
+bound. The message send used to make this walk with no lock held. Not
+separately measured.
+
+### Notification REPLACE and IF_UNIQUE walk
+
+A notification send with REPLACE or IF_UNIQUE (`notification_add`,
+kernel/ipc/notification.c) scans every send-queue entry at its priority for one
+of the same code and source, with the channel lock held and so with interrupts
+off. The walk has no checkpoint; its length is the entry count at that
+priority. Bound: at most 256 (`CHANNEL_FOREIGN_NOTIFICATIONS_MAX`)
+notifications that `msg_send_notification` queued over other processes'
+connections, plus what the channel's own process sent itself, sigevent
+notifications (timer and interrupt events hold one reserved entry each; a
+`msg_deliver_event` notification is not counted), kernel notifications
+(disconnect, unblock, signal, death notices, each bounded by its source) and
+send-blocked threads at that priority. A send past the cap fails with `EAGAIN`
+(see `docs/capability-abi.md`), so a client can no longer lengthen another
+process's walk without limit by sending distinct values; a notification that
+folds, is replaced or is dropped by IF_UNIQUE allocates nothing and is not
+refused. What the cap does not cover: a process sending to its own channel,
+and a server delivering distinct `SIGEV_NOTIFICATION` events with
+`msg_deliver_event` over a client's connection, can each still add entries
+without a per-channel limit, bounded only by notification memory and any
+process limit; the bound above is not a constant for those.
+
+Measured (QEMU virt TCG, `CPUS=4`, syscall-testing notifications suite, mean of
+200 sends each, two runs): an IF_UNIQUE send of a fresh value refused at the
+cap took 19271 and 23001 ns with 256 entries at its priority, against 4685 and
+10600 ns with none: the full 256-entry walk adds 12.4 to 14.6 us, 48 to 57 ns
+per entry, to the send. The two sends differ only in the walk, which runs
+under the lock, so this is an estimate of its interrupts-off span taken from
+user-side timing, not a timing of the locked section itself. The figure is an emulation timing, not a hardware
+budget; it shares the real-hardware gate of the non-preemptible windows above.
+
 ### msg_readiov walk over a large message
 
 `viov_to_piov` (kernel/ipc/message-core.c), the walk behind `msg_readiov`, used
@@ -1122,8 +1181,9 @@ taken), the delays inside the late windows are spinlock waits: 152 waits of
 spinning hart or of the lock's owner off the CPU for much of the wait (of the
 36 waits whose owner was known, the owner's thread was waiting for a host CPU
 for at least half of 18). That is lock-holder preemption. It reaches the wake path from
-any hart because an idle hart's steal scan (`select_thread_default`) takes
-every other hart's dispatch lock, and because `ready_on_hart` sends the
+any hart because an idle hart's steal scan (`select_thread_default`) took
+every other non-empty hart's dispatch lock (it now skips a queue whose steal
+hints show nothing it could take), and because `ready_on_hart` sends the
 reschedule IPI under the target's dispatch lock, which in QEMU is an MMIO
 write that waits for QEMU's own big lock. No stage showed a wake that was due,
 with the harts running, and not delivered.
@@ -1392,6 +1452,60 @@ max-ns: 12907800
 p99-ns: 320000
 budget-ns: 115000000
 ```
+
+### RLIMIT_CPU stop
+
+RLIMIT_CPU is checked by the tick (`clock_handler`): it bills the running
+thread and flags it when its process's charge is past `max_cpu_time`. The
+flagged thread enters `resched_default` on its way out of the interrupt, which
+disarms the limit, records the process's user time, and kills the process the
+way an unhandled fault does (`deliver_fault`). `kernel_exit` then takes the
+KILLSELF special return before the thread resumes, so the thread that saw the
+limit never runs in user mode again. A busy hart ticks every resolution, so a
+process's user time stops at most one tick past its limit, plus whatever the
+hart did not run of that last tick (below).
+
+What the kill costs after the decision is kernel work, and it is read as
+system time (`process_system_time`, which the reap folds into the parent):
+the fault report on the console, waking the process's blocked threads on
+other harts, the teardown. It is not small. At 4 harts under QEMU with the
+host loaded (CPU pressure about 50%), a spinner's stop was measured at each
+stage with timebase stamps: the tick saw the charge a median 1.4 ms past a 1 s
+limit, then `deliver_fault` took 0.2 to 29 ms, nearly all of it in the
+`ready()` of the child's libc thread blocked in a receive, which crosses to
+another hart (a reschedule IPI is an MMIO write that waits for QEMU's big lock,
+see "Late wakes under TCG" above); the report itself took 0.8 to 1.6 ms (on
+hardware, 95 bytes at 115200 baud take 8 ms). The thread then ran on in user
+mode to its next interrupt, one more tick. Billed as user time, that made 33 of
+40 stops land 12 to 50 ms past the limit against a 10 ms tolerance. Taking the
+kill at once and billing it as system time, 40 of 40 stops on the same host,
+less loaded (CPU pressure 3 to 13%), landed 0.02 to 1.4 ms past the limit in
+user time, with 0.2 to 35 ms of system time.
+
+What this does not bound. The charge is timer time while the thread is
+current, so a stretch in which the hart did not run at all is charged too:
+under TCG on the host's wall clock that is the vCPU's host thread descheduled,
+and a tick taken that late bills the gap. A gap that covers the crossing moves
+the stop out by its length; the guest cannot see it before it ends, and a
+CPU-time deadline armed at the limit would fire late by the same gap. In the
+40 stops measured at CPU pressure about 50%, the tick that saw the crossing
+came up to 22 ms after the previous one, and 4 of the 40 crossings were seen
+more than 10 ms past the limit, so on a host that loaded the case can still
+fail, and its report then shows user time past the bound with the kill's cost
+in system time. A tick that finds the hart inside a kernel call returns before
+the check, so time in kernel calls can delay the decision as well, and in a
+multi-threaded process the other threads' user time until they take the kill
+is billed as system time.
+
+`syscall-testing` checks the bound unconditionally (`rlimit_cpu: user time
+stops within max(1%, 2 x resolution) past the limit`), that the stop is not
+early (user plus system time, which the limit is compared with), that the
+child ends by SIGXCPU, and that the kill is billed as system time.
+`--mode debug-inject` holds the kill's `force_ready` of the blocked thread for
+50 ms (`--rlimit-kill-stall`) and requires the user time to stay in the bound
+and the hold to show up as system time. Five runs of that case passed with the
+change and failed without it, the user time then landing 52 to 55 ms past the
+limit with no system time.
 
 ### Contended PRIO_INHERIT mutex wake
 

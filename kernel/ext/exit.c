@@ -333,9 +333,20 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
 
                 /* A thread stamped dead here skips thread_destroy's teardown
                  * (including its sync cleanup), yet may hold a mutex: hand
-                 * those on now.
+                 * those on now. Its interrupt attachments go too, or they would
+                 * outlive it naming the freed thread; once it was the last
+                 * active thread, every attachment of the process goes.
                  */
                 sync_thread_cleanup(thp);
+                if (prp->flags & RTMUX_FLG_PROC_CHECK_INTR) {
+                    /* Only a retarget needs this: it leaves no detach to wait
+                     * for handlers, and thread_destroy skips its flush for a
+                     * STATE_DEAD thread: drain any handler on another hart that
+                     * loaded thp before the retarget, as thread_destroy does.
+                     */
+                    if (interrupt_detach_owned(prp, thp))
+                        intrevent_flush();
+                }
             }
             thread_destroy(thp);
         }
@@ -531,26 +542,4 @@ void notification_notify_proc_terminated(process_t *parent, process_t *prp)
         chp, prp->terming_priority ? prp->terming_priority : 10,
         _NOTIFICATION_CODE_PROC_TERMINATED, (uintptr_t) prp->pid, -1, 0);
     rcu_read_unlock(&connobj_rcu);
-}
-
-/* process_destroy — replaces signal_kill_process(SIGKILL). Called from the
- * debugger's KLC detach path; flags the process for forced destruction and lets
- * the standard kext_exit path do the work.
- */
-void process_destroy(process_t *prp, pid_t killer_pid)
-{
-    thread_t *thp;
-
-    if (!prp)
-        return;
-
-    (void) killer_pid;
-
-    /* Find any active thread in the process */
-    thp = prp->valid_thp;
-    if (!thp)
-        return;
-
-    PROC_FLG_SET(prp, RTMUX_FLG_PROC_DESTROYALL);
-    atomic_or(&thp->flags, RTMUX_FLG_THR_DETACHED | RTMUX_FLG_THR_KILLSELF);
 }

@@ -9,6 +9,7 @@
 #include <private/root-proc-info.h>
 #include <private/kstats.h>
 #include <rt-heap.h>
+#include <private/priv-calls.h>
 #include <sys/mman.h>
 #include <sys/wait.h> /* WEXITED / WUNTRACED / WCONTINUED ... */
 #include "mm-xboundary.h"
@@ -141,7 +142,7 @@ void kext_proc_query(void *data)
     out->boundary_addr = prp->boundary_addr;
     out->max_cpu_time = prp->max_cpu_time;
     out->running_time = prp->running_time;
-    out->system_time = prp->system_time;
+    out->system_time = process_system_time(prp, out->running_time);
     out->kids_running_time = prp->kids_running_time;
     out->kids_system_time = prp->kids_system_time;
     out->has_memory = !!prp->memory;
@@ -581,8 +582,7 @@ void kext_proc_syschan_detach(void *data)
                 kap->sigs |= 1ULL << signo;
                 kap->sender = (pid_t) ((uint64_t) pup->value >> 32);
             }
-            pril_rem(&chp->send_queue, pup);
-            object_free(chp->process, &notification_souls, pup);
+            notification_free(chp, pup);
         }
         kspinlock_unlock(&chp->lock);
     }
@@ -679,10 +679,11 @@ void kext_proc_wait_finalize(void *data)
     switch (match) {
     case WEXITED:
         if (prp->flags & RTMUX_FLG_PROC_WAITINFO) {
-            parent->kids_running_time +=
-                prp->running_time + prp->kids_running_time;
+            uint64_t run = prp->running_time;
+
+            parent->kids_running_time += run + prp->kids_running_time;
             parent->kids_system_time +=
-                prp->system_time + prp->kids_system_time;
+                process_system_time(prp, run) + prp->kids_system_time;
             PROC_FLG_CLR(prp, RTMUX_FLG_PROC_WAITINFO);
             PROC_FLG_SET(prp, RTMUX_FLG_PROC_WAITDONE);
         }
@@ -908,8 +909,10 @@ void kext_proc_exit_finalize(void *data)
 /* kext_proc_flags_op — generic prp->flags update (clear-mask first, then
  * set-mask). Lifts inline "prp->flags |= X" / "prp->flags &= ~Y" out of
  * roottask; heap is PTE_U=0. Callers don't need a separate kernel extension per
- * flag-pattern.
+ * flag-pattern. Any bit outside RTMUX_PRIV_PROC_FLAGS_SET or
+ * RTMUX_PRIV_PROC_FLAGS_CLEAR fails with EINVAL before the pid is looked up.
  */
+
 struct kcall_args_proc_flags_op {
     pid_t pid;
     uint32_t flags_set;
@@ -921,20 +924,53 @@ void kext_proc_flags_op(void *data)
 {
     struct kcall_args_proc_flags_op *kap = data;
     thread_t *act = get_active_thread(get_cpunum());
-    process_t *prp = lookup_pid_rcu(kap->pid);
 
+    /* Read once: kap is the caller's memory, so the masks applied must be the
+     * ones checked.
+     */
+    uint32_t set = __atomic_load_n(&kap->flags_set, __ATOMIC_RELAXED);
+    uint32_t clear = __atomic_load_n(&kap->flags_clear, __ATOMIC_RELAXED);
+    process_t *prp;
+
+    if ((set & ~RTMUX_PRIV_PROC_FLAGS_SET) ||
+        (clear & ~RTMUX_PRIV_PROC_FLAGS_CLEAR)) {
+        kcall_err(act, EINVAL);
+        return;
+    }
+    prp = lookup_pid_rcu(kap->pid);
     if (!prp) {
         rcu_read_unlock(&process_rcu);
         kcall_err(act, ESRCH);
         return;
     }
     kspinlock_lock(&prp->vec_slock);
-    PROC_FLG_CLR(prp, kap->flags_clear);
-    PROC_FLG_SET(prp, kap->flags_set);
+    PROC_FLG_CLR(prp, clear);
+    PROC_FLG_SET(prp, set);
     kap->flags_after = __atomic_load_n(&prp->flags, __ATOMIC_RELAXED);
     kspinlock_unlock(&prp->vec_slock);
     rcu_read_unlock(&process_rcu);
     SETKSTATUS(act, EOK);
+}
+
+/* process_system_time — prp's system time, given its running_time as run.
+ *
+ * Once RLIMIT_CPU has fired, the user time resched_default recorded then is
+ * final: whatever the process is billed after it is the kernel's work for the
+ * kill, read as system time (docs/rt-budgets.md, "RLIMIT_CPU stop").
+ */
+uint64_t process_system_time(const process_t *prp, uint64_t run)
+{
+    uint64_t sys = prp->system_time;
+    uint64_t utime = __atomic_load_n(&prp->cpu_limit_utime, __ATOMIC_RELAXED);
+
+    /* system_time is read after run, so a bill landing in between could put it
+     * past run; user time (run less this) must not wrap.
+     */
+    if (sys > run)
+        sys = run;
+    if (utime-- != 0 && run > utime && run - utime > sys)
+        sys = run - utime;
+    return sys;
 }
 
 /* kext_proc_set_rlimit — record a settable rlimit (RLIMIT_CPU, RLIMIT_DATA or

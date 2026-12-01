@@ -27,9 +27,7 @@ int rdecl debug_process(process_t *prp, debug_process_t *dpp)
     do {
         runtime = prp->running_time;
     } while (runtime != prp->running_time);
-    do {
-        systime = prp->system_time;
-    } while (systime != prp->system_time);
+    systime = process_system_time(prp, runtime);
     dpp->utime = runtime - systime;
     dpp->stime = systime;
     dpp->cutime = prp->kids_running_time - prp->kids_system_time;
@@ -407,12 +405,8 @@ int rdecl debug_run(process_t *prp, debug_run_t *drp)
         if (thp->flags & RTMUX_FLG_THR_THREADS_HOLD) {
             return EBUSY;
         }
-        if (!(prp->flags & RTMUX_FLG_PROC_STOPPED)) {
-            atomic_clr(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED);
-            if (thp->state == STATE_STOPPED) {
-                ready(thp);
-            }
-        }
+        if (!(prp->flags & RTMUX_FLG_PROC_STOPPED))
+            thread_stop_clear(thp);
     } else {
         PROC_FLG_CLR(prp, RTMUX_FLG_PROC_DEBUG_STOPPED);
         cont_threads(prp, 0);
@@ -464,7 +458,7 @@ int rdecl debug_break(process_t *prp, debug_break_t *dbp)
         if (d) {
             (void) cpu_debug_brkpt(dep, d);
             *pd = d->next;
-            object_free(prp, &breakpt_souls, d);
+            object_free(NULL, &breakpt_souls, d);
             return EOK;
         }
         return EINVAL;
@@ -476,7 +470,7 @@ int rdecl debug_break(process_t *prp, debug_break_t *dbp)
         d->brk = *dbp;
     } else {
         /* Allocate new if requested */
-        if (!(d = object_alloc(prp, &breakpt_souls))) {
+        if (!(d = object_alloc(NULL, &breakpt_souls))) {
             return ENOMEM;
         }
         d->brk = *dbp;
@@ -485,7 +479,7 @@ int rdecl debug_break(process_t *prp, debug_break_t *dbp)
     }
     if ((status = cpu_debug_brkpt(dep, d))) {
         *pd = d->next;
-        object_free(prp, &breakpt_souls, d);
+        object_free(NULL, &breakpt_souls, d);
     }
     return status;
 }
@@ -532,6 +526,32 @@ int rdecl debug_break_list(process_t *prp, debug_breaklist_t *dbpl)
     dbpl->total_count = total_count;
 
     return EOK;
+}
+
+/* Free a debugger object that is no longer reachable.
+ *
+ * Unplants and frees every breakpoint, then the object itself. The caller has
+ * already taken dep off its process and made sure no reader can still hold it:
+ * after an RCU-sched grace period (kext_debug_detach), or once the process has
+ * no threads and no pins (kext_process_destroy). Debugger objects and their
+ * breakpoints are charged to no process (kext_debug_attach, debug_break), so
+ * this needs none and works after the target is gone. Parameters:
+ *   dep : the detached debugger object
+ */
+void rdecl debug_free(debug_t *dep)
+{
+    breakpoint_t *d, *next;
+
+    dep->skip_brk = 0;
+
+    /* The whole list, walked as debug_break and debug_break_list walk it. */
+    for (d = dep->brk; d; d = next) {
+        next = d->next;
+        d->brk.size = -1;
+        (void) cpu_debug_brkpt(dep, d);
+        object_free(NULL, &breakpt_souls, d);
+    }
+    object_free(NULL, &debug_souls, dep);
 }
 
 /* Hand a thread fault to an attached debugger.

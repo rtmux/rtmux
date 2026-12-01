@@ -23,6 +23,10 @@
  *     ahead of a lower-priority pulse already queued on the same channel
  *     (priority order honored);
  *   - dedicated path: interrupt_wait wakes on the same IRQ;
+ *   - every wake finds the level masked: the dispatch masks it before it
+ *     delivers, so a receiver woken on another hart cannot unmask ahead of
+ *     that mask and leave the next attempt's IRQ masked (--hold-dispatch holds
+ *     the dispatch open after delivery to force that interleaving);
  *   - both wake latencies are reported. Absolute latency under QEMU/TCG is
  *     inflated by host descheduling, so it is reported, not gated; the durable
  *     signal is that the channel path carries an extra receive-loop hop over the
@@ -31,6 +35,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <devctl.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -38,14 +43,19 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <sys/rtmux-core.h>
 #include <sys/siginfo.h>
 #include <sys/iomsg.h>
+#include <sys/procfs.h>
 #include <sys/virtio-mmio-msg.h>
 
 #include <arch/plic-vector.h>
@@ -89,7 +99,47 @@ struct path_result {
     uint64_t lat[LAT_ITERS]; /* wake - alarm of every `ok` attempt */
     unsigned nok;
     unsigned counts[3];       /* ok / early / timeout, this path only */
+    unsigned unmasked_wakes;  /* wakes that did not find the level masked */
 };
+
+/* --hold-dispatch: every HOLD_EVERY-th channel attempt has the dispatch of its
+ * IRQ held on the hart that took it, after the delivery, while the woken
+ * receiver runs on another hart. The receiver's settle probe masks the level,
+ * and that mask kcall releases the hold once it has read the count (HOLD_MS
+ * bounds the hold), so a hold that ended on the release proves the read ran
+ * before the dispatch was done. The receiver must find the level masked and
+ * the next attempt must get its own IRQ.
+ */
+#define HOLD_EVERY 10
+#define HOLD_MS "5000"
+static int hold_dispatch;
+static unsigned holds, holds_released;
+
+/* Run /bin/inject with up to three arguments; its exit status, or -1. */
+static int inject_run(char *a1, char *a2, char *a3)
+{
+    char *argv[] = {"inject", a1, a2, a3, NULL};
+    pid_t pid;
+    int st;
+
+    if (posix_spawn(&pid, "/bin/inject", NULL, NULL, argv, NULL) != 0)
+        return -1;
+    while (waitpid(pid, &st, 0) == -1)
+        if (errno != EINTR)
+            return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+/* Pin the calling thread to the harts in mask; 0, or -1 after reporting. */
+static int pin(unsigned mask)
+{
+    if (thread_ctl(RTMUX_TCTL_RUNMASK_GET_AND_SET, &mask) == -1) {
+        fprintf(stderr, "irq-notify: FAIL hold-dispatch: pin: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    return 0;
+}
 
 static int suppress_one;           /* --suppress-one */
 static int suppress_at = -1;       /* global attempt index to suppress */
@@ -120,8 +170,10 @@ static int chan_wait(void *ctx)
     return 0;
 }
 
-static const struct rtc_probe_ops chan_ops = {rtc_irq_prepare, chan_wait};
-static const struct rtc_probe_ops ist_ops = {rtc_irq_prepare, rtc_ist_wait};
+static const struct rtc_probe_ops chan_ops = {rtc_irq_prepare, chan_wait,
+                                             rtc_irq_settle};
+static const struct rtc_probe_ops ist_ops = {rtc_irq_prepare, rtc_ist_wait,
+                                            rtc_irq_settle};
 
 /* LAT_ITERS attempts on one wait path.  None is retaken; a bad one is counted
  * and the run is judged on the totals in main().  suppress_at names the one
@@ -130,18 +182,36 @@ static const struct rtc_probe_ops ist_ops = {rtc_irq_prepare, rtc_ist_wait};
 static int run_attempts(const struct rtc_probe_ops *ops,
                         void *ctx,
                         const char *path,
+                        int hold,
                         struct path_result *res)
 {
+    char pid[16];
+
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
     for (int i = 0; i < LAT_ITERS; i++) {
         struct rtc_attempt a;
         int sup = suppress_one && (int) probe.attempts == suppress_at;
+        int held = hold && i % HOLD_EVERY == HOLD_EVERY / 2;
 
+        if (held && inject_run("stall-irq-dispatch", pid, HOLD_MS) != 0) {
+            fprintf(stderr, "irq-notify: FAIL hold-dispatch: arm refused\n");
+            return -1;
+        }
         if (rtc_probe_attempt(&probe, ops, ctx, sup, "irq-notify", path, &a) !=
             0)
             return -1;
+        /* The hold is over by now; site-wait outlasts HOLD_MS. */
+        if (held) {
+            holds++;
+            if (inject_run("site-wait", "irq-dispatch-released", NULL) == 0)
+                holds_released++;
+        }
         res->counts[a.outcome]++;
         if (a.outcome == RTC_OUTCOME_OK)
             res->lat[res->nok++] = a.wake_ns - a.alarm_ns;
+        /* -1: the probe failed, which is not a pass either. */
+        if (a.outcome != RTC_OUTCOME_TIMEOUT && a.level_mask <= 0)
+            res->unmasked_wakes++;
         if (sup && a.outcome == RTC_OUTCOME_TIMEOUT) {
             uint64_t el = a.wake_ns - a.post_arm_ns;
 
@@ -155,6 +225,50 @@ static int run_attempts(const struct rtc_probe_ops *ops,
     return 0;
 }
 
+/* The procfs IRQ listing of this process must show the live event attachment
+ * on vector with the sigevent it registered.
+ */
+static int check_proc_irqs(int vector, const struct sigevent *ev)
+{
+    procfs_irq irqs[8];
+    char path[32];
+    int fd, n = 0, rc;
+
+    snprintf(path, sizeof path, "/proc/%d/as", (int) getpid());
+    fd = open(path, O_RDONLY);
+    if (fd == -1) {
+        fprintf(stderr, "irq-notify: FAIL proc irqs: open %s: %s\n", path,
+                strerror(errno));
+        return -1;
+    }
+    memset(irqs, 0, sizeof irqs);
+    rc = devctl(fd, DEVCTL_PROC_IRQS, irqs, sizeof irqs, &n);
+    (void) close(fd);
+    if (rc != EOK) {
+        fprintf(stderr, "irq-notify: FAIL proc irqs: devctl: %s\n",
+                strerror(rc));
+        return -1;
+    }
+    for (int i = 0; i < n && i < (int) (sizeof irqs / sizeof irqs[0]); i++) {
+        const procfs_irq *p = &irqs[i];
+
+        if (p->pid == getpid() && p->vector == (unsigned) vector &&
+            p->event.sigev_notify == ev->sigev_notify &&
+            p->event.sigev_coid == ev->sigev_coid &&
+            p->event.sigev_priority == ev->sigev_priority &&
+            p->event.sigev_code == ev->sigev_code &&
+            p->event.sigev_value.sival_ptr == ev->sigev_value.sival_ptr) {
+            printf("irq-notify: PASS proc irqs list the event attachment\n");
+            return 0;
+        }
+    }
+    fprintf(stderr,
+            "irq-notify: FAIL proc irqs: %d entries, none for vector %d with "
+            "its event\n",
+            n, vector);
+    return -1;
+}
+
 /* Channel path: attach the IRQ as a SIGEV_NOTIFICATION on a channel, prove the
  * unified receive works and that a higher-priority IRQ notification is dequeued
  * ahead of a lower-priority pulse already sitting on the same channel.
@@ -164,6 +278,8 @@ static int test_channel_priority(int vector, struct path_result *res)
     struct sigevent ev;
     struct _notification n;
     struct chan_ctx cc;
+    uint64_t when, recv_ns;
+    uint32_t armed;
     int chid, coid, id;
 
     chid = channel_create(0);
@@ -177,12 +293,17 @@ static int test_channel_priority(int vector, struct path_result *res)
         return -1;
     }
 
+    /* The attach makes the calling hart the one that takes the IRQ. */
+    if (hold_dispatch && pin(1U << 0) != 0)
+        return -1;
     SIGEV_NOTIFICATION_INIT(&ev, coid, IRQ_PRIORITY, IRQ_CODE, IRQ_VALUE);
     id = __interrupt_attach_event(vector, &ev, 0);
     if (id == -1) {
         fprintf(stderr, "irq-notify: attach_event: %s\n", strerror(errno));
         return -1;
     }
+    if (check_proc_irqs(vector, &ev) != 0)
+        return -1;
 
     /* Priority order: queue a low-priority pulse, then let the higher-priority
      * IRQ fire while nothing is receiving, so both sit on send_queue. The IRQ
@@ -201,7 +322,7 @@ static int test_channel_priority(int vector, struct path_result *res)
          * starved. Anchoring on the RTC advancing makes ordering deterministic;
          * the bound stops a misbehaving RTC from hanging the probe.
          */
-        uint64_t when = rtc_now(&probe) + ALARM_DELTA_NS;
+        when = rtc_now(&probe) + ALARM_DELTA_NS;
         struct timespec nap = {.tv_sec = 0, .tv_nsec = ALARM_DELTA_NS};
         int spins = 0;
 
@@ -214,6 +335,8 @@ static int test_channel_priority(int vector, struct path_result *res)
         (void) nanosleep(&nap, NULL);
     }
 
+    recv_ns = rtc_now(&probe);
+    armed = rtc_rd(&probe, RTC_ALARM_STATUS);
     memset(&n, 0, sizeof n);
     if (rtc_probe_deadline(RTMUX_TIMEOUT_RECEIVE) == -1 ||
         msg_receive_notification(chid, &n, sizeof n, NULL) != 0) {
@@ -227,6 +350,18 @@ static int test_channel_priority(int vector, struct path_result *res)
                 "val=%d scoid=%d (expected well-formed IRQ code=%d val=%d ahead "
                 "of the low pulse)\n",
                 n.type, n.code, n.value.sival_int, n.scoid, IRQ_CODE, IRQ_VALUE);
+        /* Say whether the IRQ was late or lost: when it fired at the RTC, and
+         * when, if ever, its notification arrived.
+         */
+        memset(&n, 0, sizeof n);
+        if (rtc_probe_deadline(RTMUX_TIMEOUT_RECEIVE) == -1 ||
+            msg_receive_notification(chid, &n, sizeof n, NULL) != 0)
+            n.code = -1;
+        fprintf(stderr,
+                "irq-notify: priority order: receive %lld ns after the alarm "
+                "(armed=%u); next out code=%d %lld ns after the alarm\n",
+                (long long) (recv_ns - when), armed, n.code,
+                (long long) (rtc_now(&probe) - when));
         return -1;
     }
     rtc_clear(&probe);
@@ -247,7 +382,10 @@ static int test_channel_priority(int vector, struct path_result *res)
     cc.chid = chid;
     cc.irq.vector = vector;
     cc.irq.id = id;
-    if (run_attempts(&chan_ops, &cc, "chan", res) != 0)
+    /* Receive away from the hart that takes the IRQ. */
+    if (hold_dispatch && pin(1U << 1) != 0)
+        return -1;
+    if (run_attempts(&chan_ops, &cc, "chan", hold_dispatch, res) != 0)
         return -1;
 
     (void) interrupt_detach(id);
@@ -271,7 +409,7 @@ static int test_dedicated(int vector, struct path_result *res)
     }
     ic.vector = vector;
     ic.id = iid;
-    if (run_attempts(&ist_ops, &ic, "ist", res) != 0) {
+    if (run_attempts(&ist_ops, &ic, "ist", 0, res) != 0) {
         (void) interrupt_detach(iid);
         return -1;
     }
@@ -300,6 +438,606 @@ static long kstat_get(const char *key)
         if (!strncmp(p, key, klen) && p[klen] == '=')
             return strtol(p + klen + 1, NULL, 10);
     return -1;
+}
+
+static int test_attach_unknown_flags(int vector)
+{
+    struct sigevent ev = {0};
+    int id;
+
+    _Static_assert(RTMUX_INTR_FLAGS_ALL == 0x1f,
+                   "update the interrupt attach flag test when adding flags");
+    SIGEV_NONE_INIT(&ev);
+    id = interrupt_attach_thread(vector, RTMUX_INTR_FLAGS_NO_UNMASK);
+    if (id == -1 || interrupt_detach(id) == -1) {
+        fprintf(stderr, "irq-notify: attach flags setup: %s\n", strerror(errno));
+        return -1;
+    }
+    id = __interrupt_attach_event(vector, &ev, RTMUX_INTR_FLAGS_NO_UNMASK);
+    if (id == -1 || interrupt_detach(id) == -1) {
+        fprintf(stderr, "irq-notify: event flags setup: %s\n", strerror(errno));
+        return -1;
+    }
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        uint32_t flag = 1U << bit;
+        if (flag & RTMUX_INTR_FLAGS_ALL)
+            continue;
+        for (unsigned event = 0; event < 2; ++event) {
+            long before, after;
+            int err;
+
+            before = kstat_get("soul.interrupt.used");
+            errno = 0;
+            id = event ? __interrupt_attach_event(
+                             vector, &ev, RTMUX_INTR_FLAGS_NO_UNMASK | flag)
+                       : interrupt_attach_thread(
+                             vector, RTMUX_INTR_FLAGS_NO_UNMASK | flag);
+            err = errno;
+            if (id != -1 && interrupt_detach(id) == -1) {
+                fprintf(stderr, "irq-notify: unexpected attach detach failed\n");
+                return -1;
+            }
+            after = kstat_get("soul.interrupt.used");
+            if (id != -1 || err != EINVAL || before < 0 || before != after) {
+                fprintf(stderr, "irq-notify: attach flags bit=%u event=%u "
+                                "id=%d errno=%d used=%ld/%ld\n",
+                        bit, event, id, err, before, after);
+                return -1;
+            }
+        }
+    }
+    printf("irq-notify: PASS attach-flags undefined bits rejected\n");
+    return 0;
+}
+
+/* An event attachment takes only the kinds the trap path delivers; any other
+ * would be given a live id for an event that never fires.
+ */
+static int test_attach_event_kinds(int vector)
+{
+    for (int kind = 0; kind <= SIGEV_TYPE_MASK; ++kind) {
+        struct sigevent ev = {.sigev_notify = kind};
+        int id, err;
+
+        if (kind == SIGEV_NONE || kind == SIGEV_NOTIFICATION ||
+            kind == SIGEV_UNBLOCK)
+            continue;
+        errno = 0;
+        id = __interrupt_attach_event(vector, &ev, RTMUX_INTR_FLAGS_NO_UNMASK);
+        err = errno;
+        if (id != -1)
+            (void) interrupt_detach(id);
+        if (id != -1 || err != EINVAL) {
+            fprintf(stderr,
+                    "irq-notify: FAIL attach event kind %d: id=%d errno=%d "
+                    "(expected -1/EINVAL)\n",
+                    kind, id, err);
+            return -1;
+        }
+    }
+    printf("irq-notify: PASS attach-event undeliverable kinds rejected\n");
+    return 0;
+}
+
+/* Attach one thread (event=0) or SIGEV_NONE event (event=1) attachment with
+ * extra flags on top of NO_UNMASK, which keeps the source quiet. Returns the id
+ * or -1 with errno set.
+ */
+static int excl_attach(int vector, int event, unsigned flags)
+{
+    struct sigevent ev;
+
+    SIGEV_NONE_INIT(&ev);
+    flags |= RTMUX_INTR_FLAGS_NO_UNMASK;
+    return event ? __interrupt_attach_event(vector, &ev, flags)
+                 : interrupt_attach_thread(vector, flags);
+}
+
+/* Expect an attach to fail with want and leave no interrupt object behind. */
+static int attach_expect_err(int vector, int event, unsigned flags, int want,
+                             const char *what)
+{
+    long before = kstat_get("soul.interrupt.used"), after;
+    int id, err;
+
+    errno = 0;
+    id = excl_attach(vector, event, flags);
+    err = errno;
+    if (id != -1)
+        (void) interrupt_detach(id);
+    after = kstat_get("soul.interrupt.used");
+    if (id != -1 || err != want || before < 0 || before != after) {
+        fprintf(stderr,
+                "irq-notify: FAIL %s: id=%d errno=%d used=%ld/%ld "
+                "(expected -1/%d, no leak)\n",
+                what, id, err, before, after, want);
+        return -1;
+    }
+    return 0;
+}
+
+/* Expect an exclusive conflict: EBUSY and no leak. */
+static int excl_expect_busy(int vector, int event, unsigned flags,
+                            const char *what)
+{
+    char label[96];
+
+    snprintf(label, sizeof label, "exclusive %s", what);
+    return attach_expect_err(vector, event, flags, EBUSY, label);
+}
+
+/* Attach that must succeed; returns the id or -1 after reporting. */
+static int excl_expect_ok(int vector, int event, unsigned flags,
+                          const char *what)
+{
+    int id = excl_attach(vector, event, flags);
+
+    if (id == -1)
+        fprintf(stderr, "irq-notify: FAIL exclusive %s: %s\n", what,
+                strerror(errno));
+    return id;
+}
+
+#define EXCL_WORKERS 4
+#define EXCL_ITERS 400
+
+struct excl_shared {
+    int vector;
+    atomic_uint holders;      /* attachments a worker holds right now */
+    atomic_uint excl_holders; /* of which exclusive */
+    atomic_uint violations;
+    atomic_uint ok_excl, ok_shared, busy, other_err;
+};
+
+struct excl_worker {
+    struct excl_shared *sh;
+    unsigned seed;
+};
+
+/* A worker attaches and detaches in a loop, mixing thread and event, exclusive
+ * and shared attachments. Every counted holder really is attached (counted
+ * after attach succeeds, uncounted before detach), so an exclusive holder that
+ * sees any other holder, or a shared holder that sees an exclusive one, means
+ * the kernel let two conflicting attachments coexist. It samples: an overlap
+ * that falls only in the short uncounted gaps after attach and before detach
+ * goes unseen, but nothing the kernel does right can raise a violation.
+ */
+static void *excl_worker_main(void *arg)
+{
+    struct excl_worker *w = arg;
+    struct excl_shared *sh = w->sh;
+
+    if (thread_ctl(RTMUX_TCTL_IO, 0) == -1) {
+        atomic_fetch_add(&sh->other_err, 1);
+        return NULL;
+    }
+    for (int i = 0; i < EXCL_ITERS; i++) {
+        unsigned r = (w->seed = w->seed * 1103515245u + 12345u) >> 16;
+        int event = r & 1, excl = (r >> 1) % 3 == 0;
+        int id = excl_attach(sh->vector, event,
+                             excl ? RTMUX_INTR_FLAGS_EXCLUSIVE : 0);
+
+        if (id == -1) {
+            atomic_fetch_add(errno == EBUSY ? &sh->busy : &sh->other_err, 1);
+            continue;
+        }
+        if (excl) {
+            atomic_fetch_add(&sh->excl_holders, 1);
+            if (atomic_fetch_add(&sh->holders, 1) != 0)
+                atomic_fetch_add(&sh->violations, 1);
+            atomic_fetch_add(&sh->ok_excl, 1);
+        } else {
+            atomic_fetch_add(&sh->holders, 1);
+            if (atomic_load(&sh->excl_holders) != 0)
+                atomic_fetch_add(&sh->violations, 1);
+            atomic_fetch_add(&sh->ok_shared, 1);
+        }
+        sched_yield(); /* widen the observed window */
+        atomic_fetch_sub(&sh->holders, 1);
+        if (excl)
+            atomic_fetch_sub(&sh->excl_holders, 1);
+        if (interrupt_detach(id) == -1)
+            atomic_fetch_add(&sh->other_err, 1);
+    }
+    return NULL;
+}
+
+/* RTMUX_INTR_FLAGS_EXCLUSIVE: an exclusive attachment needs an empty level,
+ * and nothing joins a level holding one. Both orders, thread and event kinds,
+ * reattachment after detach, and racing attach/detach on one vector.
+ */
+static int test_attach_exclusive(int vector)
+{
+    static const char *const kind[2] = {"thread", "event"};
+    const unsigned X = RTMUX_INTR_FLAGS_EXCLUSIVE;
+    long used_base = kstat_get("soul.interrupt.used"), used_end;
+    struct excl_shared sh = {.vector = vector};
+    struct excl_worker w[EXCL_WORKERS];
+    pthread_t th[EXCL_WORKERS];
+    int a, b;
+
+    /* Sharing stays permitted: a thread and an event share the level. */
+    if ((a = excl_expect_ok(vector, 0, 0, "shared thread")) == -1 ||
+        (b = excl_expect_ok(vector, 1, 0, "shared event")) == -1)
+        return -1;
+    (void) interrupt_detach(b);
+    (void) interrupt_detach(a);
+
+    for (int first = 0; first < 2; first++) {
+        for (int second = 0; second < 2; second++) {
+            char what[64];
+
+            /* Shared first: a later exclusive attach is refused. */
+            if ((a = excl_expect_ok(vector, first, 0, "shared first")) == -1)
+                return -1;
+            snprintf(what, sizeof what, "%s after shared %s", kind[second],
+                     kind[first]);
+            if (excl_expect_busy(vector, second, X, what) != 0)
+                return -1;
+            (void) interrupt_detach(a);
+
+            /* Exclusive first: any later attach is refused. */
+            if ((a = excl_expect_ok(vector, first, X, "exclusive first")) == -1)
+                return -1;
+            snprintf(what, sizeof what, "shared %s after exclusive %s",
+                     kind[second], kind[first]);
+            if (excl_expect_busy(vector, second, 0, what) != 0)
+                return -1;
+            snprintf(what, sizeof what, "exclusive %s after exclusive %s",
+                     kind[second], kind[first]);
+            if (excl_expect_busy(vector, second, X, what) != 0)
+                return -1;
+            (void) interrupt_detach(a);
+
+            /* Detach frees the level for either kind of reattachment. */
+            if ((a = excl_expect_ok(vector, second, X, "reattach")) == -1)
+                return -1;
+            (void) interrupt_detach(a);
+            if ((a = excl_expect_ok(vector, second, 0, "reattach shared")) ==
+                    -1 ||
+                (b = excl_expect_ok(vector, first, 0, "reattach shared")) == -1)
+                return -1;
+            (void) interrupt_detach(b);
+            (void) interrupt_detach(a);
+        }
+    }
+
+    for (int i = 0; i < EXCL_WORKERS; i++) {
+        w[i].sh = &sh;
+        w[i].seed = 0x9e3779b9u * (unsigned) (i + 1);
+        if (pthread_create(&th[i], NULL, excl_worker_main, &w[i]) != 0) {
+            fprintf(stderr, "irq-notify: FAIL exclusive race: create\n");
+            return -1;
+        }
+    }
+    for (int i = 0; i < EXCL_WORKERS; i++)
+        (void) pthread_join(th[i], NULL);
+    used_end = kstat_get("soul.interrupt.used");
+    printf("irq-notify: exclusive race ok_excl=%u ok_shared=%u busy=%u "
+           "other=%u violations=%u\n",
+           atomic_load(&sh.ok_excl), atomic_load(&sh.ok_shared),
+           atomic_load(&sh.busy), atomic_load(&sh.other_err),
+           atomic_load(&sh.violations));
+    if (atomic_load(&sh.violations) || atomic_load(&sh.other_err) ||
+        !atomic_load(&sh.ok_excl) || !atomic_load(&sh.ok_shared) ||
+        used_base < 0 || used_base != used_end) {
+        fprintf(stderr,
+                "irq-notify: FAIL exclusive race: soul.interrupt.used "
+                "%ld -> %ld\n",
+                used_base, used_end);
+        return -1;
+    }
+
+    /* The level is empty again: an exclusive attach succeeds. */
+    if ((a = excl_expect_ok(vector, 0, X, "after race")) == -1)
+        return -1;
+    (void) interrupt_detach(a);
+    printf("irq-notify: PASS exclusive attach enforced, sharing kept\n");
+    return 0;
+}
+
+/* Report a kernel call that had to fail with "want" and did not. */
+static int expect_errno(const char *what, int rc, int err, int want)
+{
+    if (rc == -1 && err == want)
+        return 0;
+    fprintf(stderr, "irq-notify: FAIL %s: rc=%d errno=%d (expected -1/%d)\n",
+            what, rc, err, want);
+    return -1;
+}
+
+#define ATTACH_MAX 32 /* INTR_LEVEL_ATTACH_MAX in kernel/include/core/macros.h */
+
+/* A level takes ATTACH_MAX attachments; the next one is EAGAIN and leaves no
+ * interrupt object behind.
+ */
+static int test_attach_limit(int vector)
+{
+    long before = kstat_get("soul.interrupt.used"), after;
+    int ids[ATTACH_MAX];
+    int n, bad = 0;
+
+    for (n = 0; n < ATTACH_MAX; n++) {
+        if ((ids[n] = excl_attach(vector, 1, 0)) == -1) {
+            fprintf(stderr, "irq-notify: FAIL attach limit: attachment %d: %s\n",
+                    n + 1, strerror(errno));
+            bad = -1;
+            break;
+        }
+    }
+    if (!bad)
+        bad = attach_expect_err(vector, 1, 0, EAGAIN,
+                                "attachment past the limit");
+    while (n-- > 0)
+        (void) interrupt_detach(ids[n]);
+    after = kstat_get("soul.interrupt.used");
+    if (before < 0 || before != after) {
+        fprintf(stderr, "irq-notify: FAIL attach limit: soul.interrupt.used "
+                        "%ld -> %ld\n",
+                before, after);
+        bad = -1;
+    }
+    if (bad)
+        return -1;
+    printf("irq-notify: PASS attach limit %d per level\n", ATTACH_MAX);
+    return 0;
+}
+
+#define SPARE_IRQ 20 /* a PLIC source no QEMU virt device drives */
+
+/* Take I/O privilege and attach a quiet event (SIGEV_NONE) to vector with
+ * flags and RTMUX_INTR_FLAGS_NO_UNMASK. Return value: 0, or -1 with errno.
+ */
+static int attach_quiet(int vector, unsigned flags)
+{
+    struct sigevent ev;
+
+    SIGEV_NONE_INIT(&ev);
+    if (thread_ctl(RTMUX_TCTL_IO, 0) == -1 ||
+        __interrupt_attach_event(vector, &ev,
+                                 flags | RTMUX_INTR_FLAGS_NO_UNMASK) == -1)
+        return -1;
+    return 0;
+}
+
+/* --hold-attach=VECTOR: the child side of foreign_attach(). Attach a quiet
+ * event to vector and hold it until killed.
+ */
+static int hold_attach(int vector)
+{
+    if (attach_quiet(vector, 0) != 0)
+        return 1;
+    for (;;)
+        (void) pause();
+}
+
+/* --reply-attach=VECTOR,CHID: attach an event to vector, then send to the
+ * parent's channel CHID and stay reply-blocked there until killed.
+ */
+static int reply_attach(const char *arg)
+{
+    char *end;
+    int vector = (int) strtol(arg, &end, 0), chid, coid;
+
+    if (*end != ',')
+        return 1;
+    chid = (int) strtol(end + 1, NULL, 0);
+    if (attach_quiet(vector, 0) != 0)
+        return 1;
+    coid = connect_attach(0, getppid(), chid, RTMUX_SIDE_CHANNEL, 0);
+    if (coid == -1)
+        return 1;
+    (void) msg_send(coid, &chid, sizeof chid, NULL, 0);
+    return 1; /* not reached: the parent never replies */
+}
+
+/* Attachments listed for pid in its procfs IRQ listing, or -1. */
+static int proc_irq_count(pid_t pid)
+{
+    procfs_irq irq[4];
+    char path[32];
+    int fd, n = 0, rc;
+
+    snprintf(path, sizeof path, "/proc/%d/as", (int) pid);
+    if ((fd = open(path, O_RDONLY)) == -1)
+        return -1;
+    rc = devctl(fd, DEVCTL_PROC_IRQS, irq, sizeof irq, &n);
+    (void) close(fd);
+    return rc == EOK ? n : -1;
+}
+
+struct exec_attach_ctx {
+    int vector;
+    atomic_int state; /* 0 starting, 1 attached, -1 failed */
+};
+
+/* A second thread that attaches for the whole process and stays. */
+static void *exec_attach_worker(void *arg)
+{
+    struct exec_attach_ctx *c = arg;
+
+    atomic_store(&c->state,
+                 attach_quiet(c->vector, RTMUX_INTR_FLAGS_PROCESS) == 0 ? 1
+                                                                       : -1);
+    for (;;)
+        (void) pause();
+    return NULL;
+}
+
+/* --exec-attach=VECTOR: attach one event from this thread and one for the
+ * whole process from a second thread, then exec "irq-notify --exec-check".
+ */
+static int exec_attach(int vector)
+{
+    struct exec_attach_ctx c = {.vector = vector};
+    struct timespec nap = {0, 1000000};
+    pthread_t th;
+    char *argv[] = {"irq-notify", "--exec-check", NULL};
+
+    if (attach_quiet(vector, 0) != 0 ||
+        pthread_create(&th, NULL, exec_attach_worker, &c) != 0)
+        return 1;
+    for (int i = 0; i < 5000 && !atomic_load(&c.state); i++)
+        (void) nanosleep(&nap, NULL);
+    if (atomic_load(&c.state) != 1)
+        return 1;
+    (void) execv("/bin/irq-notify", argv);
+    return 1;
+}
+
+/* --exec-check: the image an exec started holds no attachment of the old one.
+ * Exit status 0 when none is listed, 2 when one is, 1 when it cannot tell.
+ */
+static int exec_check(void)
+{
+    int n = proc_irq_count(getpid());
+
+    return n < 0 ? 1 : n ? 2 : 0;
+}
+
+#define FOREIGN_POLLS 500 /* 10 ms apart: the child's attach, in 5 s */
+
+/* Spawn a second irq-notify that holds an attachment on vector and read its id
+ * from the child's procfs IRQ listing; the id, or -1 after reporting.
+ */
+static int foreign_attach(int vector, pid_t *pid)
+{
+    struct timespec ts = {0, 10000000};
+    char arg[32], path[32];
+    char *argv[] = {"irq-notify", arg, NULL};
+    int rc;
+
+    snprintf(arg, sizeof arg, "--hold-attach=%d", vector);
+    if ((rc = posix_spawn(pid, "/bin/irq-notify", NULL, NULL, argv, NULL))) {
+        fprintf(stderr, "irq-notify: FAIL foreign attach: spawn: %s\n",
+                strerror(rc));
+        *pid = 0;
+        return -1;
+    }
+    snprintf(path, sizeof path, "/proc/%d/as", (int) *pid);
+    for (int i = 0; i < FOREIGN_POLLS; i++, (void) nanosleep(&ts, NULL)) {
+        procfs_irq irq;
+        int fd, n = 0;
+
+        if (waitpid(*pid, &rc, WNOHANG) == *pid) {
+            fprintf(stderr, "irq-notify: FAIL foreign attach: child exited "
+                            "with status %#x\n",
+                    rc);
+            *pid = 0;
+            return -1;
+        }
+        if ((fd = open(path, O_RDONLY)) == -1)
+            continue;
+        memset(&irq, 0, sizeof irq);
+        rc = devctl(fd, DEVCTL_PROC_IRQS, &irq, sizeof irq, &n);
+        (void) close(fd);
+        if (rc == EOK && n > 0 && irq.vector == (unsigned) vector)
+            return irq.id;
+    }
+    fprintf(stderr, "irq-notify: FAIL foreign attach: no attachment listed\n");
+    return -1;
+}
+
+/* Kill and reap the foreign_attach() child; its exit detaches it. */
+static void foreign_release(pid_t pid)
+{
+    int st;
+
+    (void) kill(pid, SIGKILL);
+    while (waitpid(pid, &st, 0) == -1 && errno == EINTR) {
+    }
+}
+
+/* Mask then unmask on one vector and id must both fail with want. Run in that
+ * order, a kernel without the check is left with the mask it took dropped.
+ */
+static int expect_mask_refused(const char *what, int vector, int id, int want)
+{
+    char label[64];
+    int mrc, merr, urc, uerr, bad = 0;
+
+    errno = 0;
+    mrc = __interrupt_mask(vector, id);
+    merr = errno;
+    errno = 0;
+    urc = __interrupt_unmask(vector, id);
+    uerr = errno;
+    snprintf(label, sizeof label, "mask %s", what);
+    bad |= expect_errno(label, mrc, merr, want);
+    snprintf(label, sizeof label, "unmask %s", what);
+    bad |= expect_errno(label, urc, uerr, want);
+    return bad;
+}
+
+/* A synthetic hook vector takes only a kernel callback: attaching to one or
+ * masking it is EINVAL, never an access past the interrupt level table.
+ */
+static int test_hook_vector(void)
+{
+    struct sigevent ev;
+    int bad = 0, rc;
+
+    SIGEV_NONE_INIT(&ev);
+    errno = 0;
+    rc = interrupt_attach_thread(RTMUX_HOOK_TRACE, RTMUX_INTR_FLAGS_NO_UNMASK);
+    if (rc != -1)
+        (void) interrupt_detach(rc);
+    bad |= expect_errno("hook thread attach", rc, errno, EINVAL);
+    errno = 0;
+    rc = __interrupt_attach_event(RTMUX_HOOK_TRACE, &ev,
+                                  RTMUX_INTR_FLAGS_NO_UNMASK);
+    if (rc != -1)
+        (void) interrupt_detach(rc);
+    bad |= expect_errno("hook event attach", rc, errno, EINVAL);
+    bad |= expect_mask_refused("hook", RTMUX_HOOK_TRACE, -1, EINVAL);
+    if (bad)
+        return -1;
+    printf("irq-notify: PASS hook vectors refused\n");
+    return 0;
+}
+
+/* Mask and unmask take an attachment id only of the caller's own process, and
+ * only on the level it is attached to.
+ */
+static int test_mask_ownership(int vector)
+{
+    pid_t child = 0;
+    int own, fid, rc, bad = 0;
+
+    if ((own = excl_attach(vector, 1, 0)) == -1) {
+        fprintf(stderr, "irq-notify: FAIL mask ownership: attach: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    bad |= expect_mask_refused("own id on another level",
+                               PLIC_VECTOR_BASE + SPARE_IRQ, own, EINVAL);
+    if (__interrupt_mask(vector, own) == -1 ||
+        __interrupt_unmask(vector, own) == -1) {
+        fprintf(stderr, "irq-notify: FAIL mask ownership: own id: %s\n",
+                strerror(errno));
+        bad = -1;
+    }
+    (void) interrupt_detach(own);
+    /* Nothing is attached to vector now: a level-only unmask, or one naming
+     * the stale id, would enable the source with no handler.
+     */
+    errno = 0;
+    rc = __interrupt_unmask(vector, -1);
+    bad |= expect_errno("level-only unmask of an empty level", rc, errno,
+                        EINVAL);
+    errno = 0;
+    rc = __interrupt_unmask(vector, own);
+    bad |= expect_errno("unmask by a detached id", rc, errno, EINVAL);
+    if ((fid = foreign_attach(vector, &child)) < 0)
+        bad = -1;
+    else
+        bad |= expect_mask_refused("another process's id", vector, fid, EPERM);
+    if (child > 0)
+        foreign_release(child);
+    if (bad)
+        return -1;
+    printf("irq-notify: PASS mask takes only the caller's attachment\n");
+    return 0;
 }
 
 struct ist_exit_ctx {
@@ -423,6 +1161,143 @@ static int test_ist_exit(int vector)
     return 0;
 }
 
+/* Reap pid within ms milliseconds, so a child whose exit never finishes fails
+ * the case instead of hanging the suite. Returns pid with *st set, or -1.
+ */
+static pid_t reap_within(pid_t pid, int *st, int ms)
+{
+    struct timespec nap = {0, 10000000}, now, end;
+
+    (void) clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += ms / 1000;
+    end.tv_nsec += (long) (ms % 1000) * 1000000L;
+    if (end.tv_nsec >= 1000000000L) {
+        end.tv_sec++;
+        end.tv_nsec -= 1000000000L;
+    }
+    for (;;) {
+        pid_t r = waitpid(pid, st, WNOHANG);
+
+        if (r == pid)
+            return pid;
+        if (r == -1 && errno != EINTR)
+            return -1;
+        (void) clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec > end.tv_sec ||
+            (now.tv_sec == end.tv_sec && now.tv_nsec >= end.tv_nsec))
+            break;
+        (void) nanosleep(&nap, NULL);
+    }
+    errno = ETIMEDOUT;
+    return -1;
+}
+
+/* A thread that dies reply-blocked is taken down in the exit's second pass
+ * (kernel/ext/exit.c), not by its own thread exit: its attachment must still
+ * go with it. Before, it stayed attached and named the freed thread, so the
+ * soul count stayed up and the next listing read freed memory.
+ */
+static int test_reply_exit(int vector)
+{
+    struct timespec nap = {0, 10000000};
+    uint64_t guard_ns = EXIT_GUARD_NS * 10;
+    char arg[48];
+    char *argv[] = {"irq-notify", arg, NULL};
+    long used0, used1;
+    pid_t pid;
+    int chid, rcvid, rc, st, n;
+
+    used0 = kstat_get("soul.interrupt.used");
+    if ((chid = channel_create(RTMUX_FLG_CHF_UNBLOCK)) == -1) {
+        fprintf(stderr, "irq-notify: FAIL reply-exit: channel_create: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    snprintf(arg, sizeof arg, "--reply-attach=%d,%d", vector, chid);
+    if ((rc = posix_spawn(&pid, "/bin/irq-notify", NULL, NULL, argv, NULL))) {
+        fprintf(stderr, "irq-notify: FAIL reply-exit: spawn: %s\n",
+                strerror(rc));
+        (void) channel_destroy(chid);
+        return -1;
+    }
+    (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL,
+                           &guard_ns, NULL);
+    rcvid = msg_receive(chid, &rc, sizeof rc, NULL);
+    (void) kill(pid, SIGKILL);
+    st = -1;
+    rc = (int) reap_within(pid, &st, 10000);
+    if (rc != pid) {
+        fprintf(stderr, "irq-notify: FAIL reply-exit: waitpid: %s\n",
+                strerror(errno));
+        (void) channel_destroy(chid);
+        return -1;
+    }
+    /* The child must have died reply-blocked by the kill: a send that came
+     * back early would let it exit normally and release through its own exit.
+     */
+    if (rcvid <= 0 || !WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) {
+        fprintf(stderr, "irq-notify: FAIL reply-exit: child not killed while "
+                        "reply-blocked (rcvid %d, status %#x)\n",
+                rcvid, st);
+        (void) channel_destroy(chid);
+        return -1;
+    }
+    /* The kill's unblock notification may still be queued; the exit is done
+     * once waitpid returned, so the count is final.
+     */
+    for (int i = 0; i < 10 && (used1 = kstat_get("soul.interrupt.used")) != used0;
+         i++)
+        (void) nanosleep(&nap, NULL);
+    n = proc_irq_count(getpid());
+    (void) channel_destroy(chid);
+    if (used0 < 0 || used1 != used0 || n != 0) {
+        fprintf(stderr,
+                "irq-notify: FAIL reply-exit: soul.interrupt.used %ld -> %ld, "
+                "own listing %d (expected no change and 0)\n",
+                used0, used1, n);
+        return -1;
+    }
+    printf("irq-notify: PASS reply-blocked exit detaches\n");
+    return 0;
+}
+
+/* An exec releases what the old image attached, its own and those handed to
+ * the exec caller by the threads the exec took down.
+ */
+static int test_exec_detach(int vector)
+{
+    char arg[32];
+    char *argv[] = {"irq-notify", arg, NULL};
+    pid_t pid;
+    int rc, st = -1;
+
+    snprintf(arg, sizeof arg, "--exec-attach=%d", vector);
+    if ((rc = posix_spawn(&pid, "/bin/irq-notify", NULL, NULL, argv, NULL))) {
+        fprintf(stderr, "irq-notify: FAIL exec-detach: spawn: %s\n",
+                strerror(rc));
+        return -1;
+    }
+    if (reap_within(pid, &st, 30000) != pid) {
+        int err = errno;
+
+        (void) kill(pid, SIGKILL);
+        /* Bounded, as above: a wait that cannot end would hang the suite. */
+        (void) reap_within(pid, &st, 10000);
+        fprintf(stderr, "irq-notify: FAIL exec-detach: child not reaped: %s\n",
+                strerror(err));
+        return -1;
+    }
+    if (st == -1 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        fprintf(stderr,
+                "irq-notify: FAIL exec-detach: child status %#x (exit 2: the "
+                "new image still holds the old one's attachments)\n",
+                st);
+        return -1;
+    }
+    printf("irq-notify: PASS exec detaches the old image's attachments\n");
+    return 0;
+}
+
 static int judge(const struct path_result *chan,
                  const struct path_result *ist)
 {
@@ -435,6 +1310,25 @@ static int judge(const struct path_result *chan,
     printf("irq-notify: outcomes ok=%u early=%u timeout=%u attempts=%u "
            "suppress_one=%d\n",
            ok, early, tmo, probe.attempts, suppress_one);
+    printf("irq-notify: unmasked wakes chan=%u/%u ist=%u/%u\n",
+           chan->unmasked_wakes, LAT_ITERS - chan->counts[RTC_OUTCOME_TIMEOUT],
+           ist->unmasked_wakes, LAT_ITERS - ist->counts[RTC_OUTCOME_TIMEOUT]);
+    if (hold_dispatch) {
+        printf("irq-notify: hold-dispatch holds=%u released=%u\n", holds,
+               holds_released);
+        if (!holds || holds_released != holds) {
+            printf("irq-notify: FAIL hold-dispatch: %u of %u holds not ended "
+                   "on the receiver's release\n",
+                   holds - holds_released, holds);
+            return -1;
+        }
+    }
+    if (chan->unmasked_wakes || ist->unmasked_wakes) {
+        printf("irq-notify: FAIL %u wakes ran before the dispatch masked the "
+               "level (expected 0)\n",
+               chan->unmasked_wakes + ist->unmasked_wakes);
+        return -1;
+    }
     if (ok + early + tmo != probe.attempts ||
         probe.attempts != 2 * LAT_ITERS) {
         printf("irq-notify: FAIL outcome accounting: %u+%u+%u != %u attempts\n",
@@ -480,13 +1374,31 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--suppress-one")) {
             suppress_one = 1;
+        } else if (!strcmp(argv[i], "--hold-dispatch")) {
+            hold_dispatch = 1;
+        } else if (!strncmp(argv[i], "--hold-attach=", 14)) {
+            return hold_attach(atoi(argv[i] + 14));
+        } else if (!strncmp(argv[i], "--reply-attach=", 15)) {
+            return reply_attach(argv[i] + 15);
+        } else if (!strncmp(argv[i], "--exec-attach=", 14)) {
+            return exec_attach(atoi(argv[i] + 14));
+        } else if (!strcmp(argv[i], "--exec-check")) {
+            return exec_check();
         } else if (!strncmp(argv[i], "--seed=", 7)) {
             seed = strtoull(argv[i] + 7, NULL, 0);
         } else {
             fprintf(stderr, "irq-notify: usage: irq-notify [--suppress-one] "
-                            "[--seed=N]\n");
+                            "[--hold-dispatch] [--seed=N]\n");
             return 1;
         }
+    }
+    /* A suppressed attempt takes no dispatch, so a hold armed for it would be
+     * left for a later one.
+     */
+    if (suppress_one && hold_dispatch) {
+        fprintf(stderr, "irq-notify: --suppress-one and --hold-dispatch "
+                        "cannot be combined\n");
+        return 1;
     }
 
     /* Run at a realtime priority so the wake-latency measurement is not
@@ -531,10 +1443,29 @@ int main(int argc, char **argv)
     if (judge(&chan, &ist) != 0)
         return 1;
     /* The ist-exit rounds are an unrelated lifecycle check; keep the suppress
-     * run to the one deadline it exists to prove.
+     * and hold runs to what they exist to prove.
      */
-    if (!suppress_one && test_ist_exit(vector) != 0)
-        return 1;
+    if (!suppress_one && !hold_dispatch) {
+        if (test_ist_exit(vector) != 0)
+            return 1;
+        /* Thread attachment pins this thread, so run these after the latency
+         * tests.
+         */
+        if (test_attach_unknown_flags(vector) != 0 ||
+            test_attach_event_kinds(vector) != 0 ||
+            test_attach_exclusive(vector) != 0)
+            return 1;
+        /* Each runs even after another failed, so one run shows them all. */
+        int gaps = 0;
+
+        gaps |= test_attach_limit(vector);
+        gaps |= test_mask_ownership(vector);
+        gaps |= test_hook_vector();
+        gaps |= test_exec_detach(vector);
+        gaps |= test_reply_exit(vector); /* last: a leak stays on vector */
+        if (gaps)
+            return 1;
+    }
 
     rtc_probe_stats(chan.lat, chan.nok, &chan_p50, &chan_max);
     rtc_probe_stats(ist.lat, ist.nok, &ist_p50, &ist_max);

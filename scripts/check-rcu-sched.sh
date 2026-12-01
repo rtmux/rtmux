@@ -1653,7 +1653,9 @@ rcu_wait_callers=$(
         grep -v ':[0-9][0-9]*:[[:space:]]*[*\/]' |
         sed 's/:[0-9][0-9]*:/:/'
 )
-rcu_wait_callers_expected='kernel/ext/process.c:    rcu_sched_synchronize();
+rcu_wait_callers_expected='kernel/ext/debug.c:        (void) rcu_sched_synchronize();
+kernel/ext/process.c:    rcu_sched_synchronize();
+kernel/ipc/channel.c:        rcu_sched_synchronize();
 kernel/ipc/channel.c:    rcu_sched_synchronize();
 kernel/ipc/channel.c:    rcu_sched_synchronize();
 kernel/ipc/connect.c:    rcu_sched_synchronize();
@@ -2874,14 +2876,16 @@ if ! awk '
     in_attach && /lookup_pid_rcu\(kap->pid\)/ { saw_lookup = NR }
     in_attach && /process_pin\(prp\)/ { saw_pin = NR }
     in_attach && /rcu_read_unlock\(&process_rcu\);/ { saw_unlock = NR }
-    in_attach && /object_alloc\(prp, &debug_souls\)/ { saw_alloc = NR }
-    in_attach && /process_unpin\(prp\)/ && saw_alloc { saw_unpin = NR }
+    in_attach && /object_alloc\(NULL, &debug_souls\)/ { saw_alloc = NR }
+    in_attach && /__atomic_compare_exchange_n\(&prp->debugger,/ { saw_cas = NR }
+    in_attach && /process_unpin\(prp\)/ && saw_cas { saw_unpin = NR }
     in_attach && /lookup_pid\(kap->pid\)/ { saw_plain = NR }
     in_attach && /^}/ { in_attach = 0 }
     END {
-        exit !(saw_lookup && saw_pin && saw_unlock && saw_alloc &&
+        exit !(saw_lookup && saw_pin && saw_unlock && saw_alloc && saw_cas &&
                saw_unpin && saw_lookup < saw_pin && saw_pin < saw_unlock &&
-               saw_unlock < saw_alloc && saw_alloc < saw_unpin && !saw_plain)
+               saw_unlock < saw_alloc && saw_alloc < saw_cas &&
+               saw_cas < saw_unpin && !saw_plain)
     }
 ' kernel/ext/debug.c; then
     echo "RCU-sched: debug_attach must pin process before debug object install" >&2
@@ -2889,23 +2893,31 @@ if ! awk '
 fi
 
 if ! awk '
+    /static process_t \*debug_pin_pid\(pid_t pid, bool detaching\)/ { in_pin = 1 }
+    in_pin && /lookup_pid_rcu\(pid\)/ { saw_lookup = NR }
+    in_pin && /process_pin\(prp\)/ { saw_pin = NR }
+    in_pin && /rcu_read_unlock\(&process_rcu\);/ { saw_unlock = NR }
+    in_pin && /^}/ { in_pin = 0 }
     /void kext_debug_detach\(void \*args\)/ { in_detach = 1 }
-    in_detach && /lookup_pid_rcu\(kap->pid\)/ { saw_lookup = NR }
-    in_detach && /process_pin\(prp\)/ { saw_pin = NR }
-    in_detach && /rcu_read_unlock\(&process_rcu\);/ { saw_unlock = NR }
-    in_detach && /prp->debugger = 0;/ { saw_clear = NR }
-    in_detach && /object_free\(prp, &debug_souls, dep\)/ { saw_free = NR }
-    in_detach && /process_unpin\(prp\)/ { saw_unpin = NR }
-    in_detach && /lookup_pid\(kap->pid\)/ { saw_plain = NR }
+    in_detach && /debug_pin_pid\(pid, (false|true)\)/ {
+        if (!saw_pin1) saw_pin1 = NR; else saw_pin2 = NR
+    }
+    in_detach && /__atomic_exchange_n\(&prp->debugger, NULL,/ { saw_clear = NR }
+    in_detach && /process_unpin\(prp\)/ {
+        if (!saw_unpin1) saw_unpin1 = NR; else saw_unpin2 = NR
+    }
+    in_detach && /rcu_sched_synchronize\(\);/ { saw_sync = NR }
+    in_detach && /debug_free\(dep\)/ { saw_free = NR }
+    in_detach && /lookup_pid(_rcu)?\(/ { saw_plain = NR }
     in_detach && /^}/ { in_detach = 0 }
     END {
-        exit !(saw_lookup && saw_pin && saw_unlock && saw_clear &&
-               saw_free && saw_unpin && saw_lookup < saw_pin &&
-               saw_pin < saw_unlock && saw_unlock < saw_clear &&
-               saw_clear < saw_free && saw_free < saw_unpin && !saw_plain)
+        exit !(saw_lookup && saw_lookup < saw_pin && saw_pin < saw_unlock &&
+               saw_pin1 && saw_pin1 < saw_clear && saw_clear < saw_unpin1 &&
+               saw_unpin1 < saw_sync && saw_sync < saw_free &&
+               saw_free < saw_pin2 && saw_pin2 < saw_unpin2 && !saw_plain)
     }
 ' kernel/ext/debug.c; then
-    echo "RCU-sched: debug_detach must pin process through debugger teardown" >&2
+    echo "RCU-sched: debug_detach must take the debugger off the pinned process, free it after a grace period waited for unpinned, and pin the process again to resolve the stop" >&2
     exit 1
 fi
 
@@ -3264,19 +3276,22 @@ if ! awk '
 fi
 
 if ! awk '
-    /int kdecl ksys_timer_create\(thread_t \*act,/ {
-        in_timer = 1
+    /int rdecl sigevent_notification_target\(const struct sigevent \*evp\)/ {
+        in_target = 1
     }
-    in_timer && /lookup_rcvid_open\(\);/ { saw_open = NR }
-    in_timer && /cop = lookup_connect/ { saw_lookup = NR }
-    in_timer && /chp = cop->channel/ { saw_channel = NR }
-    in_timer && /^}/ { in_timer = 0 }
+    in_target && /lookup_rcvid_open\(\);/ { saw_open = NR }
+    in_target && /cop = lookup_connect/ { saw_lookup = NR }
+    in_target && /chp = __atomic_load_n\(&cop->channel, __ATOMIC_ACQUIRE\)/ { saw_channel = NR }
+    in_target && /^}/ { in_target = 0 }
     END {
         exit !(saw_open && saw_lookup && saw_channel &&
                saw_open < saw_lookup && saw_lookup < saw_channel)
     }
-' kernel/time/timer.c; then
-    echo "RCU-sched: timer_create notification setup must open connobj_rcu before endpoint lookup/channel deref" >&2
+' kernel/ipc/event.c ||
+   ! grep -q 'sigevent_notification_target(&tip->event)' kernel/time/timer.c ||
+   ! grep -q 'sigevent_notification_target(&ev)' kernel/time/timer.c ||
+   ! grep -q 'sigevent_notification_target(&event)' kernel/irq/interrupt.c; then
+    echo "RCU-sched: notification setup (sigevent_notification_target, used by timer_create, timer_timeout and interrupt_attach_event) must open connobj_rcu before endpoint lookup/channel deref" >&2
     exit 1
 fi
 

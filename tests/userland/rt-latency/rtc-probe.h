@@ -46,6 +46,7 @@
 #define RTC_ALARM_HIGH 0x0c      /* write sets the high half */
 #define RTC_IRQ_ENABLED 0x10     /* write 1 to gate the alarm IRQ to the PLIC */
 #define RTC_CLEAR_ALARM 0x14     /* write disarms a pending alarm */
+#define RTC_ALARM_STATUS 0x18    /* read 1 while an armed alarm has not fired */
 #define RTC_CLEAR_INTERRUPT 0x1c /* write lowers the asserted IRQ */
 
 #define RTC_PROBE_DELAY_MIN_NS 1000000ULL       /* 1 ms */
@@ -65,6 +66,8 @@ struct rtc_attempt {
     uint64_t pre_arm_ns;  /* RTC read before arming */
     uint64_t post_arm_ns; /* RTC read after arming */
     uint64_t wake_ns;     /* RTC read once the wait returned */
+    uint32_t armed;       /* RTC_ALARM_STATUS at wake: 1 = alarm not yet fired */
+    int level_mask;       /* level mask count once settled, -1 if not probed */
     enum rtc_outcome outcome;
 };
 
@@ -80,10 +83,13 @@ struct rtc_probe {
  * the RTC alarm and IRQ already cleared, before the alarm is armed); wait must
  * block until the IRQ wakes the fixture and return 0, ETIMEDOUT if the deadline
  * it armed through rtc_probe_deadline() expired, or another errno on failure.
+ * settle, if set, runs once the attempt's alarm and IRQ are cleared again and
+ * returns the interrupt level's mask count, or -1.
  */
 struct rtc_probe_ops {
     void (*prepare)(void *ctx);
     int (*wait)(void *ctx);
+    int (*settle)(void *ctx);
 };
 
 static inline uint32_t rtc_rd(const struct rtc_probe *p, unsigned off)
@@ -170,6 +176,22 @@ static inline void rtc_irq_prepare(void *ctx)
     (void) __interrupt_unmask(c->vector, c->id);
 }
 
+/* The level's mask count, read by masking once more and unmasking again; the
+ * pair leaves the count where it was.  Once a fire has been taken the dispatch
+ * has masked the level, so an attempt that woke on its IRQ reads 1 here; 0
+ * means the wake came before the dispatch masked the level.
+ */
+static inline int rtc_irq_settle(void *ctx)
+{
+    struct rtc_irq_ctx *c = ctx;
+    int n = __interrupt_mask(c->vector, c->id);
+
+    if (n == -1)
+        return -1;
+    (void) __interrupt_unmask(c->vector, c->id);
+    return n - 1;
+}
+
 static inline int rtc_ist_wait(void *ctx)
 {
     (void) ctx;
@@ -245,6 +267,7 @@ static inline int rtc_probe_attempt(struct rtc_probe *p,
     memset(a, 0, sizeof *a);
     a->index = p->attempts;
     a->suppressed = suppress;
+    a->level_mask = -1;
 
     /* Alarm and IRQ cleared first, then the vector unmasked, then armed. */
     rtc_reset(p);
@@ -258,6 +281,7 @@ static inline int rtc_probe_attempt(struct rtc_probe *p,
 
     rc = ops->wait(ctx);
     a->wake_ns = rtc_now(p);
+    a->armed = rtc_rd(p, RTC_ALARM_STATUS);
 
     if (rc == 0)
         a->outcome =
@@ -273,11 +297,14 @@ static inline int rtc_probe_attempt(struct rtc_probe *p,
     }
     /* Leave nothing armed or asserted for whatever runs next. */
     rtc_reset(p);
+    if (ops->settle)
+        a->level_mask = ops->settle(ctx);
 
     p->attempts++;
     p->counts[a->outcome]++;
     printf("%s: attempt path=%s n=%u delay_ns=%llu alarm=%llu pre=%llu "
-           "post=%llu wake=%llu outcome=%s%s lat_ns=%lld elapsed_ns=%llu\n",
+           "post=%llu wake=%llu outcome=%s%s lat_ns=%lld elapsed_ns=%llu "
+           "armed=%u mask=%d\n",
            tag, path, a->index, (unsigned long long) a->delay_ns,
            (unsigned long long) a->alarm_ns,
            (unsigned long long) a->pre_arm_ns,
@@ -285,7 +312,8 @@ static inline int rtc_probe_attempt(struct rtc_probe *p,
            (unsigned long long) a->wake_ns, rtc_outcome_name(a->outcome),
            suppress ? " suppressed" : "",
            (long long) (a->wake_ns - a->alarm_ns),
-           (unsigned long long) (a->wake_ns - a->post_arm_ns));
+           (unsigned long long) (a->wake_ns - a->post_arm_ns), a->armed,
+           a->level_mask);
     return 0;
 }
 

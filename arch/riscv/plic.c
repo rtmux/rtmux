@@ -117,8 +117,9 @@ void plic_complete(int irq)
 /* plic_record_claim — note which hart took this claim, for the deferred
  * complete to target later.
  *
- * Called from the SEXT trap handler immediately after plic_claim(), in place of
- * plic_complete() for IST-dispatched sources.
+ * Called through interrupt_mask_claim() from the SEXT trap handler after
+ * plic_claim(), in place of plic_complete() for IST-dispatched sources, under
+ * the intr_slock section that masks the level.
  */
 void plic_record_claim(int irq)
 {
@@ -129,9 +130,19 @@ void plic_record_claim(int irq)
 /* plic_complete_deferred — complete a previously recorded claim.
  *
  * Called from riscv_plic_unmask (the unmask callback invoked when the IST
- * raises the level back out of masked state). The hart that originally claimed
- * is identified via plic_claim_hart[]; its SCLAIM register is addressed by
- * context, so any hart can perform the write.
+ * raises the level back out of masked state), under intr_slock once the kernel
+ * is up and before that callback rewrites the enable bits. A claim is recorded
+ * only together with a mask, so whenever one is outstanding here the source
+ * priority is still 0. The hart that originally claimed is identified via
+ * plic_claim_hart[]; its SCLAIM register is addressed by context, so any hart
+ * can perform the write.
+ *
+ * A PLIC ignores a completion for a source not enabled on the target context,
+ * so the claiming hart's enable bit is set first. An earlier unmask can have
+ * cleared it: a hart that read SCLAIM records the claim only once it holds
+ * intr_slock, and a detach and re-attach pinned elsewhere can unmask in that
+ * gap and find no claim to complete. With priority 0 the bit cannot deliver
+ * anything; the caller's enable update then sets the bits it wants.
  *
  * Idempotent when no claim is outstanding (e.g. the unmask path run at attach
  * time before the first interrupt has ever fired).
@@ -144,13 +155,21 @@ void plic_complete_deferred(int irq)
     if (hart == PLIC_NO_CLAIM)
         return;
     plic_claim_hart[irq] = PLIC_NO_CLAIM;
+    *PLIC_REG(PLIC_OFF_SENABLE(hart) + ((unsigned) irq / 32) * 4) |=
+        1U << ((unsigned) irq % 32);
+    /* Order the device writes even on a relaxed I/O region: the enable lands
+     * before the complete, and the complete before the caller's enable update.
+     */
+    __asm__ volatile("fence o, o" ::: "memory");
     *PLIC_REG(PLIC_OFF_SCLAIM(hart)) = (uint32_t) irq;
+    __asm__ volatile("fence o, o" ::: "memory");
 }
 
 /* plic_set_owner_hart / plic_clear_owner_hart — pin/unpin which hart handles a
  * given PLIC source. Called by ksys_interrupt_attach_{thread, event} (set) and
- * interrupt_release (clear, via the weak hook below for arch-independence),
- * which both a detach and a thread teardown reach. Read by riscv_plic_unmask.
+ * interrupt_unlink_locked (clear, via the weak hook below for
+ * arch-independence), which both a detach and a thread teardown reach. Read by
+ * riscv_plic_unmask.
  *
  * Out-of-range irq values are silently ignored — callers may compute irq from
  * arbitrary kernel vector numbers.

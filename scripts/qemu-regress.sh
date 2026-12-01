@@ -610,6 +610,8 @@ Options:
                     "version skew:" line),
                     rt-check-instr (rt-check with CONFIG_INSTRUMENTATION=y),
                     debug-inject (CONFIG_DEBUG_INJECT=y; stall hart 1 for 3 s),
+                    pte-partial (focused page-table, alias and zero-failure tests),
+                    reply-claim (focused message claim and wake tests; CPUS>=4),
                     hart-watchdog (CONFIG_STALL_DETECTOR=y + CONFIG_DEBUG_INJECT=y;
                     stall hart 2 for 3 s, expect one neighbour-watchdog report),
                     hart-watchdog-console (as hart-watchdog, with the stalled hart
@@ -651,6 +653,12 @@ Options:
                     irq-notify-suppress (irq-notify --suppress-one: one seeded
                     attempt has its IRQ gated off and must time out 1.0-1.1 s
                     after arm),
+                    irq-notify-hold (CONFIG_DEBUG_INJECT=y, 4 harts;
+                    irq-notify --hold-dispatch: some channel IRQ dispatches
+                    are held open after delivery until the receiver, on
+                    another hart, has read the level, which releases them;
+                    every wake must find the level masked and every
+                    attempt end ok),
                     fdt-cpu-status (disables cpu@1 in the QEMU DTB, once with
                     status before mmu-type and once after, and requires the
                     kernel to withhold that hart yet pass irq-notify),
@@ -1865,6 +1873,50 @@ case "$MODE" in
         MODE_ARG="rtmux.run=lock-debug"
         NEEDS_DEBUG_INJECT=1
         CPUS=8
+        export CPUS
+        ;;
+    irq-notify-hold)
+        BEGIN_MARKER="RTMux irq-notify-hold: BEGIN"
+        PASS_MARKER="RTMux irq-notify-hold: PASS"
+        FAIL_MARKER="RTMux irq-notify-hold: FAIL"
+        MODE_ARG="rtmux.run=irq-notify-hold"
+        NEEDS_DEBUG_INJECT=1
+        [ -n "${CPUS:-}" ] || CPUS=4
+        export CPUS
+        if [ "$CPUS" -lt 2 ]; then
+            echo "qemu-regress: irq-notify-hold needs CPUS >= 2" >&2
+            exit 2
+        fi
+        ;;
+    pte-partial)
+        BEGIN_MARKER="RTMux pte-partial: BEGIN"
+        PASS_MARKER="RTMux pte-partial: PASS"
+        FAIL_MARKER="RTMux pte-partial: FAIL"
+        MODE_ARG="rtmux.run=pte-partial"
+        NEEDS_DEBUG_INJECT=1
+        [ -n "${CPUS:-}" ] || CPUS=4
+        export CPUS
+        ;;
+    reply-claim)
+        BEGIN_MARKER="RTMux reply-claim: BEGIN"
+        PASS_MARKER="RTMux reply-claim: PASS"
+        FAIL_MARKER="RTMux reply-claim: FAIL"
+        MODE_ARG="rtmux.run=reply-claim"
+        NEEDS_DEBUG_INJECT=1
+        [ -n "${CPUS:-}" ] || CPUS=4
+        case "$CPUS" in
+            *[!0-9]*|'') echo "qemu-regress: reply-claim requires CPUS>=4" >&2; exit 2 ;;
+        esac
+        while [ "${CPUS#0}" != "$CPUS" ]; do CPUS=${CPUS#0}; done
+        [ -n "$CPUS" ] || CPUS=0
+        if [ "${#CPUS}" -gt 3 ]; then
+            echo "qemu-regress: reply-claim CPUS value is too large" >&2
+            exit 2
+        fi
+        if [ "$CPUS" -lt 4 ]; then
+            echo "qemu-regress: reply-claim requires CPUS>=4" >&2
+            exit 2
+        fi
         export CPUS
         ;;
     debug-inject)
@@ -3554,6 +3606,107 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         }
     fi
 
+    if [ "$MODE" = "pte-partial" ]; then
+        require_log_patterns "$log" "page-table and alias tests" \
+            '^  PASS  page zero rejects malformed numeric arguments[[:space:]]*$' \
+            '^  PASS  page zero disarm remains valid[[:space:]]*$' \
+            '^  PASS  slow zero numeric limits[[:space:]]*$' \
+            '^  PASS  fail zero numeric limits[[:space:]]*$' \
+            '^  PASS  fail zero rejection preserves arm[[:space:]]*$' \
+            '^  PASS  uncached page zero failure[[:space:]]*$' \
+            '^  PASS  file page zero failure[[:space:]]*$' \
+            '^  PASS  mem_offset fails closed on zero error[[:space:]]*$' \
+            '^  PASS  mem_offset zero failure was injected[[:space:]]*$' \
+            '^  PASS  mem_offset retries same mapping[[:space:]]*$' \
+            '^  PASS  msync invalidates contained alias range' \
+            '^  PASS  msync leaves nonoverlapping alias pages intact' \
+            '^  PASS  msync leaves disjoint alias intact[[:space:]]*$' \
+            '^  PASS  msync leaves adjacent mapping intact' \
+            '^  PASS  msync invalidates only overlapping aliases' \
+            '^  PASS  msync invalidates its full range[[:space:]]*$' \
+            '^  PASS  private ELF page holds file bytes then BSS[[:space:]]*$' \
+            '^  PASS  private ELF BSS leaves the shared page intact[[:space:]]*$' \
+            '^  PASS  ELF mapping past EOF zero failure[[:space:]]*$' \
+            '^  PASS  ELF past EOF zero failure was injected[[:space:]]*$' \
+            '^  PASS  failed ELF mapping leaves no anonymous tail[[:space:]]*$' \
+            '^  PASS  ELF mapping past EOF retries[[:space:]]*$' \
+            '^  PASS  private ELF of a physical object ending mid-page is refused[[:space:]]*$' \
+            '^  PASS  private ELF of MAP_PHYS memory ending mid-page is refused[[:space:]]*$' \
+            '^  PASS  refused physical ELF mapping leaves nothing[[:space:]]*$' \
+            '^  PASS  private ELF of whole physical pages maps the memory[[:space:]]*$' \
+            '^  PASS  mprotect write leaves a shared memory page intact[[:space:]]*$' \
+            '^  PASS  mprotect write leaves the file page intact[[:space:]]*$' \
+            '^  PASS  mprotect write in two steps leaves the object intact[[:space:]]*$' \
+            '^  PASS  ELF mapping wholly past EOF is refused[[:space:]]*$' \
+            '^  PASS  ELF mapping past EOF leaves its range and neighbours intact[[:space:]]*$' \
+            '^  PASS  mprotect copy keeps the pages readable[[:space:]]*$' \
+            '^  PASS  mem_offset length of a physical window ends with it[[:space:]]*$' \
+            '^  PASS  mem_offset fails on an unmapped address[[:space:]]*$' \
+            '^  PASS  mem_offset fails outside the user address range[[:space:]]*$' \
+            '^  PASS  mem_offset reports the reinitialized frame[[:space:]]*$' \
+            '^  PASS  mem_offset races mappings without deadlock[[:space:]]*$' \
+            '^  PASS  mem_offset race reports the mapping.s frames[[:space:]]*$' \
+            '^  PASS  mem_offset race mapper[[:space:]]*$' || return 1
+    fi
+
+    if [ "$MODE" = "reply-claim" ]; then
+        if grep -aEq '^  SKIP  ' "$log"; then
+            echo "  FAIL     reply-claim requires every race case to run"
+            grep -aE '^  SKIP  ' "$log"
+            return 1
+        fi
+        require_log_patterns "$log" "reply-claim race tests" \
+            '^  PASS  stall watch failed start cleans up[[:space:]]*$' \
+            '^  PASS  IMTO failed watch disarms pending hold[[:space:]]*$' \
+            '^  PASS  IMTO disarm releases claimed hold[[:space:]]*$' \
+            '^  PASS  inject input snapshot[[:space:]]*$' \
+            '^  PASS  rejected stall arm ready[[:space:]]*$' \
+            '^  PASS  rejected stall arm switch[[:space:]]*$' \
+            '^  PASS  rejected stall arm timer-fire[[:space:]]*$' \
+            '^  PASS  rejected stall arm steal[[:space:]]*$' \
+            '^  PASS  rejected stall arm reprio[[:space:]]*$' \
+            '^  PASS  rejected stall arm block[[:space:]]*$' \
+            '^  PASS  rejected stall arm cap-peek[[:space:]]*$' \
+            '^  PASS  rejected stall arm send-pick[[:space:]]*$' \
+            '^  PASS  rejected stall arm imto-bounce[[:space:]]*$' \
+            '^  PASS  rejected stall arm block-recheck[[:space:]]*$' \
+            '^  PASS  rejected stall arm timeout-start[[:space:]]*$' \
+            '^  PASS  reply_unblock_restart reply completes[[:space:]]*$' \
+            '^  PASS  reply_unblock_restart restart taken[[:space:]]*$' \
+            '^  PASS  reply_unblock_restart[[:space:]]*$' \
+            '^  PASS  reply_detached_connection stall taken[[:space:]]*$' \
+            '^  PASS  reply_detached_connection detach seen in the window[[:space:]]*$' \
+            '^  PASS  reply_detached_connection invalid duration[[:space:]]*$' \
+            '^  PASS  reply_detached_connection invalid duration preserves status[[:space:]]*$' \
+            '^  PASS  reply_detached_connection invalid pid[[:space:]]*$' \
+            '^  PASS  reply_detached_connection invalid pid preserves status[[:space:]]*$' \
+            '^  PASS  reply_detached_connection excessive duration[[:space:]]*$' \
+            '^  PASS  reply_detached_connection excessive duration preserves status[[:space:]]*$' \
+            '^  PASS  reply_detached_connection malformed arms preserve status[[:space:]]*$' \
+            '^  PASS  reply_detached_connection valid rearm resets status[[:space:]]*$' \
+            '^  PASS  reply_detached_connection[[:space:]]*$' \
+            '^  PASS  claim_release_keeps_wake timeout met the claim[[:space:]]*$' \
+            '^  PASS  claim_release_keeps_wake[[:space:]]*$' \
+            '^  PASS  send_skips_woken_notification_receiver window taken[[:space:]]*$' \
+            '^  PASS  send_skips_woken_notification_receiver drain woken[[:space:]]*$' \
+            '^  PASS  send_skips_woken_notification_receiver[[:space:]]*$' \
+            '^  PASS  send_skips_woken_notification_receiver replied[[:space:]]*$' \
+            '^  PASS  reply_unblock_race timeout held in the window[[:space:]]*$' \
+            '^  PASS  reply_unblock_race reply delivered[[:space:]]*$' \
+            '^  PASS  reply_unblock_race reply held in the window[[:space:]]*$' \
+            '^  PASS  reply_unblock_race[[:space:]]*$' \
+            '^  PASS  IMTO bounce race fixture[[:space:]]*$' \
+            '^  PASS  IMTO bounce leaves later send alone[[:space:]]*$' \
+            '^  PASS  timeout_start_wake_race[[:space:]]*$' \
+            '^  PASS  block recheck race fixture[[:space:]]*$' \
+            '^  PASS  stale block recheck leaves the new wait intact[[:space:]]*$' \
+            '^  PASS  later cancel ends the new wait[[:space:]]*$' \
+            '^  PASS  rejected stall arm block-release[[:space:]]*$' \
+            '^  PASS  block release race fixture[[:space:]]*$' \
+            '^  PASS  block release leaves the next send blocked[[:space:]]*$' \
+            '^  PASS  block release sender is received[[:space:]]*$' || return 1
+    fi
+
     if [ "$MODE" = "spawn-storm" ]; then
         check_spawn_storm_loader "$log" || return 1
         if [ -n "$PROCS" ]; then
@@ -3772,13 +3925,29 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     if [ "$MODE" = "irq-notify" ]; then
         require_log_patterns "$log" "IRQ attempt outcomes" \
             '^irq-notify: seed=[0-9]+ ' \
-            '^irq-notify: outcomes ok=100 early=0 timeout=0 attempts=100 suppress_one=0[[:space:]]*$' || return 1
+            '^irq-notify: outcomes ok=100 early=0 timeout=0 attempts=100 suppress_one=0[[:space:]]*$' \
+            '^irq-notify: unmasked wakes chan=0/[0-9]+ ist=0/[0-9]+[[:space:]]*$' \
+            '^irq-notify: PASS attach-flags undefined bits rejected[[:space:]]*$' \
+            '^irq-notify: exclusive race ok_excl=[1-9][0-9]* ok_shared=[1-9][0-9]* busy=[0-9]+ other=0 violations=0[[:space:]]*$' \
+            '^irq-notify: PASS exclusive attach enforced, sharing kept[[:space:]]*$' \
+            '^irq-notify: PASS proc irqs list the event attachment[[:space:]]*$' \
+            '^irq-notify: PASS attach limit 32 per level[[:space:]]*$' \
+            '^irq-notify: PASS mask takes only the caller.s attachment[[:space:]]*$' \
+            '^irq-notify: PASS hook vectors refused[[:space:]]*$' || return 1
     fi
 
     if [ "$MODE" = "tracelogger-irq" ]; then
         require_log_patterns "$log" "IRQ attempt outcomes" \
             '^irq-latency: seed=[0-9]+ ' \
             '^irq-latency: outcomes ok=50 early=0 timeout=0 attempts=50[[:space:]]*$' || return 1
+    fi
+
+    if [ "$MODE" = "irq-notify-hold" ]; then
+        require_log_patterns "$log" "held IRQ dispatches" \
+            '^irq-notify: seed=[0-9]+ ' \
+            '^irq-notify: outcomes ok=100 early=0 timeout=0 attempts=100 suppress_one=0[[:space:]]*$' \
+            '^irq-notify: unmasked wakes chan=0/50 ist=0/50[[:space:]]*$' \
+            '^irq-notify: hold-dispatch holds=5 released=5[[:space:]]*$' || return 1
     fi
 
     if [ "$MODE" = "irq-notify-suppress" ]; then

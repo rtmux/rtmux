@@ -205,9 +205,11 @@ int vm_map(ioserv_context_t *ctp,
     if (msg->i.prot & ~(uint32_t) PROT_MASK) {
         return EINVAL;
     }
+
     /* Protection bits belong in prot, never flags (PROT_NOCACHE included);
      * MAP_SYSRAM is a status indicator, and the reserved and page-mapping
-     * status bits are set internally. A caller may pass none of them. */
+     * status bits are set internally. A caller may pass none of them.
+     */
     if (msg->i.flags & (PROT_MASK | MAP_SYSRAM | MAP_RESERVMASK | MM_PG_MASK)) {
         return EINVAL;
     }

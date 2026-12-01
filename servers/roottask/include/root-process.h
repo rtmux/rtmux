@@ -170,8 +170,10 @@ typedef struct root_process_entry {
     unsigned char execed;
 
     /* proc_exit_begin_locked has started this process's exit: the status wait()
-     * reports is decided and nobody starts a second one. Under
-     * root_proc_lock(pid).
+     * reports is decided and nobody starts a second one; proc_terminate also
+     * sets it, for an exit the kernel began, before its unmap. Written and
+     * tested under root_proc_lock(pid); pq_zero also reads it without that
+     * lock, with an atomic load, as a hint.
      */
     unsigned char exit_begun;
 

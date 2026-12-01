@@ -274,6 +274,20 @@ static void object_free_track_heap_common(process_t *prp,
      */
     if (!(soulp->flags & SOUL_NOFREE) &&
         (soulp->total - 1 - soulp->used) >= soulp->reserved) {
+#ifdef CONFIG_DEBUG_POISON_FREE
+        /* Counted out as for a heap return; the heap gets it back only once it
+         * leaves the quarantine.
+         */
+        if (soulp == &thread_souls) {
+            --soulp->total;
+            bool evicted = poison_free_soul(ptr, soulp->size + soulp->align);
+
+            kspinlock_unlock_irqrestore(&soul_slock, iflags);
+            if (heap_returned)
+                *heap_returned = evicted;
+            return;
+        }
+#endif
         /* Do we have too many souls on this list? */
         if ((soulp->total > soulp->newmin)) {
             /* Yes. Free the soul back to the system. */

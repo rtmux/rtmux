@@ -47,7 +47,11 @@ int rdecl stop_one_thread(process_t *prp,
                           unsigned flags,
                           unsigned iflags);
 int rdecl cont_one_thread(process_t *prp, int tid, unsigned flags);
+void rdecl thread_stop_self(thread_t *thp);
+void rdecl thread_stop_clear(thread_t *thp);
+void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags);
 int rdecl set_runmask(thread_t *thp, unsigned runmask);
+void rdecl dispatch_hint_runmask(thread_t *thp, bool kick);
 void *rdecl object_alloc(process_t *prp, soul_t *soulp);
 void *rdecl object_alloc_reserved(process_t *prp, soul_t *soulp);
 bool rdecl object_reserve(soul_t *soulp);
@@ -88,20 +92,30 @@ void *nano_query(unsigned type,
                  size_t objsize);
 int rdecl force_ready(thread_t *thp, unsigned err);
 int rdecl force_ready_wait(thread_t *thp, unsigned err, uint32_t wake_seq);
+int rdecl force_ready_claimed(thread_t *thp, unsigned err);
 void prio_defer_init(void);
 void specialret_attr specialret(thread_t *thp);
 void rdecl deliver_fault(thread_t *thp, siginfo_t *info);
 uint64_t rlimit_cpu_to_ns(uint64_t secs);
+uint64_t process_system_time(const process_t *prp, uint64_t run);
 void rdecl usr_fault(int code_signo, thread_t *act, uintptr_t addr);
 void rdecl timer_init(void);
 void rdecl timer_add_overruns(ktimer_t *tip, uint64_t n);
 ktimer_t *rdecl timer_alloc(process_t *);
 void rdecl timer_free(process_t *, ktimer_t *);
+ktimer_t *rdecl timer_hold(process_t *, unsigned id);
+void rdecl timer_put(process_t *, ktimer_t *);
+void rdecl timer_retire(ktimer_t *);
 void rdecl timer_period(void);
-void rdecl timer_remaining(ktimer_t *tip, struct _itimer *left);
 int rdecl timer_past(int clockid, int flags, uint64_t *firetime);
-void rdecl timer_activate(ktimer_t *tip);
+bool rdecl timer_activate_unlock(ktimer_t *tip);
 int rdecl timer_deactivate(ktimer_t *tip);
+int rdecl timer_deactivate_target(ktimer_t *tip, const thread_t *thp);
+int rdecl timer_deactivate_remaining(ktimer_t *tip, struct _itimer *left);
+void rdecl timer_snapshot(ktimer_t *tip,
+                          uint32_t *flags,
+                          struct _itimer *itime,
+                          struct _itimer *left);
 void rdecl timer_next(uint64_t *nexttime);
 void rdecl timer_next_deadline(uint64_t *nexttime);
 void rdecl timer_deadline_invalidate(void);
@@ -162,7 +176,7 @@ int rdecl kernel_thread_checkpoint(CPU_REGISTERS *regs);
 void rdecl thread_destroy(thread_t *thp);
 void rdecl thread_destroyall(thread_t *thp);
 void rdecl thread_cancel(thread_t *thp);
-void rdecl thread_block_recheck(thread_t *thp);
+void rdecl thread_block_recheck(thread_t *thp, uint32_t wake_seq);
 void rdecl thread_cancel_posted_refresh(thread_t *act);
 int rdecl process_pin(process_t *prp);
 void rdecl process_unpin(process_t *prp);
@@ -183,6 +197,11 @@ void rdecl get_rcvinfo(thread_t *thp,
                        int tid,
                        connect_t *cop,
                        struct _msg_info *rep);
+void rdecl get_rcvinfo_for(const thread_t *rcv,
+                           thread_t *thp,
+                           int tid,
+                           connect_t *cop,
+                           struct _msg_info *rep);
 void rdecl connect_detach(connect_t *cop, unsigned prio);
 int rdecl connect_client_drop(connect_t *cop, unsigned prio);
 void endpoint_cap_revoke_if_present(connect_t *cop);
@@ -255,18 +274,19 @@ ksync_t *rdecl sync_lookup(sync_t *sync, unsigned create);
 void rdecl sync_wakeup(ksync_t *syp, int all);
 bool rdecl sync_chain_force_ready(thread_t *thp, const uint32_t *wake_seq);
 
-notification_t *rdecl notification_add(process_t *prp,
-                                       pril_head_t *queue,
+notification_t *rdecl notification_add(channel_t *chp,
                                        unsigned priority,
                                        int code,
                                        uintptr_t value,
-                                       intptr_t id);
-notification_t *rdecl notification_add_reserved(process_t *prp,
-                                                pril_head_t *queue,
+                                       intptr_t id,
+                                       bool foreign,
+                                       bool *fresh);
+notification_t *rdecl notification_add_reserved(channel_t *chp,
                                                 unsigned priority,
                                                 int code,
                                                 uintptr_t value,
-                                                intptr_t id);
+                                                intptr_t id,
+                                                bool *fresh);
 notification_t *rdecl notification_replace(process_t *prp,
                                            pril_head_t *queue,
                                            int priority,
@@ -279,9 +299,8 @@ int rdecl notification_deliver(channel_t *chp,
                                uintptr_t value,
                                intptr_t id,
                                unsigned notification_flags);
-void rdecl notification_remove(process_t *prp,
-                               pril_head_t *queue,
-                               notification_t *pup);
+void rdecl notification_remove(channel_t *chp, notification_t *pup);
+void rdecl notification_free(channel_t *chp, notification_t *pup);
 
 void rdecl remove_unblock(thread_t *thp, connect_t *cop, int rcvid);
 
@@ -329,6 +348,8 @@ int rdecl sigevent_exe(const struct sigevent *evp,
  * the helper body and the invariants it relies on. reserved != 0 selects the
  * allocation-free reserve for the SIGEV_NOTIFICATION case.
  */
+bool sigevent_inline_ok(const struct sigevent *evp);
+int rdecl sigevent_notification_target(const struct sigevent *evp);
 void sigevent_deliver_inline(const struct sigevent *evp,
                              thread_t *target,
                              int reserved);
@@ -337,6 +358,22 @@ void sigevent_deliver_wait(const struct sigevent *evp,
                            int reserved,
                            const uint32_t *wait_seq);
 int rdecl sigevent_proc(const struct sigevent *evp);
+
+/* A notification that process prp sends, directly or through a
+ * SIGEV_NOTIFICATION sigevent, to another process's channel must carry a code
+ * in the user range (_NOTIFICATION_CODE_MINAVAIL to
+ * _NOTIFICATION_CODE_MAXAVAIL): the negative codes are the kernel's and the
+ * channel owner's. notification_code_foreign says whether code breaks that rule
+ * on chp; the kernel's own events (kernel_threads_prp) and a global channel,
+ * which takes no notification, are exempt. sigevent_register_check resolves
+ * evp's connection in the active thread's process, for a kcall that registers
+ * evp, and returns EINVAL or EOK (a connection it cannot resolve is left for
+ * delivery to refuse).
+ */
+bool rdecl notification_code_foreign(const channel_t *chp,
+                                     const process_t *prp,
+                                     int code);
+int rdecl sigevent_register_check(const struct sigevent *evp);
 int rdecl sigevent_notification_roottask(int code,
                                          unsigned priority,
                                          uintptr_t value);
@@ -367,6 +404,7 @@ int rdecl debug_stop(process_t *prp);
 int rdecl debug_run(process_t *prp, debug_run_t *drp);
 int rdecl debug_break(process_t *pid, debug_break_t *dbp);
 int rdecl debug_break_list(process_t *pid, debug_breaklist_t *dbp);
+void rdecl debug_free(debug_t *dep);
 
 void rdecl send_ipi(unsigned cpu, int cmd);
 void rdecl smp_flush_tlb(void);

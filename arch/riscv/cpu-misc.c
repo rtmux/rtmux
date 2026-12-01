@@ -632,7 +632,8 @@ void cpu_idle(unsigned cpu)
             }
         }
 
-        thread_t *thp = idle_pick_thread(cpu);
+        /* A debug-inject idle hold dispatches nothing here for a while. */
+        thread_t *thp = inject_idle_hold(cpu) ? NULL : idle_pick_thread(cpu);
         if (thp) {
             if (!thp->process) {
                 kprintf(
@@ -758,8 +759,31 @@ void cpu_idle(unsigned cpu)
              * wfi below.
              */
             interrupt_disable();
+
+            /* A departure an interrupt delivered since the last pass (in the
+             * wfi window below, or in the prologue's lock pairs) left its
+             * server's priority stale on this hart. Settle it before sleeping:
+             * the hart may not dispatch a thread for a long time, and nothing
+             * else on it would. From here to the wfi interrupts stay off, so
+             * no new one can be queued unseen, and the re-pick below sees a
+             * thread the settle readied. Not on a single hart: there a
+             * priority change swaps the changed thread with the active one,
+             * the idle thread here, and a stale loan matters only once a
+             * thread is runnable, which this hart then dispatches through
+             * kernel_exit, settling first.
+             */
+#if CONFIG_PROCESSORS_MAX > 1
+            if (__atomic_load_n(&prio_defer_pending[cpu], __ATOMIC_RELAXED)) {
+                (void) inject_idle_hold(cpu); /* may begin one now */
+                in_kcall_inc();
+                in_kcall_phase(IN_KCALL_PHASE_DISPATCH);
+                (void) idle_settle_deferred(cpu);
+                in_kcall_dec();
+            }
+#endif
             {
-                thread_t *late = idle_pick_thread(cpu);
+                thread_t *late =
+                    inject_idle_hold(cpu) ? NULL : idle_pick_thread(cpu);
                 if (late) {
                     if (!late->process)
                         crash();

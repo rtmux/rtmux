@@ -131,6 +131,7 @@ int ms_unmap(pid_t pid,
     int prp_info_valid = 0;
     int haslock;
     bool has_unmapped = false;
+    bool frees_obj_pages;
 
     CRASHCHECK(!adp);
     data.pid = pid;
@@ -140,13 +141,14 @@ int ms_unmap(pid_t pid,
 
     proc_lock_owner_mark(pid);
 
-    if (!(unmap_flags & ~(UNMAP_PRIVATIZE | UNMAP_NORLIMIT))) {
+    if (!(unmap_flags & ~(UNMAP_PRIVATIZE | UNMAP_NORLIMIT | UNMAP_KEEPNONE))) {
         unmap_flags |= (unsigned) munmap_flags_default;
     }
     data.unmap_flags = unmap_flags;
     end_mm = ms->last->next;
     for (mm = ms->first; mm != end_mm; mm = mm->next) {
-        if (map_unmap_keeps(mm, prp_info_valid ? prp_info.flags : 0)) {
+        if (!(unmap_flags & UNMAP_KEEPNONE) &&
+            map_unmap_keeps(mm, prp_info_valid ? prp_info.flags : 0)) {
             ms->flags |= MI_SKIP_SPECIAL;
             continue;
         }
@@ -247,37 +249,49 @@ int ms_unmap(pid_t pid,
                 memref_walk(obp, check_last_ref, &data);
             }
 
+            frees_obj_pages =
+                (data.flags & PAQ_FLAG_INUSE) && (data.start < data.end);
             {
                 /* If none of the quantums has the PAQ_FLAG_INITIALIZED bit on
                  * (from clean_pmem), we can't have mapped any page, and can
                  * skip the unmapping, unless pages past the object's end may
                  * carry the PTE_SW_BUS mark (MM_MEM_HAS_BAD_PAGE): the unmap
                  * clears it, or a later fault there would be SIGBUS.
+                 *
+                 * A private copy (UNMAP_PRIVATIZE) keeps the entries: its
+                 * caller maps the copy over them, so a thread reading the range
+                 * meanwhile sees the object's pages rather than none (SIGSEGV).
+                 * Unless pages of the object are freed below, for which no
+                 * entry may stay, or the caller does not hold the object: with
+                 * the reference gone, a shrink or release of the object then
+                 * would not find the entries, and could free their pages.
                  */
-                if ((data.flags & PAQ_FLAG_INITIALIZED) ||
-                    (obp->mem.mm.flags & MM_MEM_HAS_BAD_PAGE)) {
+                bool keep_ptes = (data.unmap_flags & UNMAP_PRIVATIZE) &&
+                                 !frees_obj_pages && haslock;
+
+                if (!keep_ptes && ((data.flags & PAQ_FLAG_INITIALIZED) ||
+                                   (obp->mem.mm.flags & MM_MEM_HAS_BAD_PAGE))) {
                     pte_unmap(adp, mm->start, mm->end, obp);
                 }
             }
             memref_del(mm);
 
             if (obp->hdr.type != OBJECT_MEM_ANON) {
-                if (((mm->mmap_flags & MAP_TYPE) == MAP_PRIVATE) &&
+                /* For MAP_PRIVATE, non-anonymous objects, we pre-allocated all
+                 * potential anon memory for copy-on-write in as_mmap(), unless
+                 * the mapping was read-only (EXTRA_FLAG_COW_LAZY). Free that
+                 * now. Without an anonymous object there is none, and the
+                 * object's own pages and lock are still dealt with below.
+                 */
+                path_object_t *anmem_obp = tmp ? tmp->anon : NULL;
+
+                if (anmem_obp && ((mm->mmap_flags & MAP_TYPE) == MAP_PRIVATE) &&
                     !(mm->extra_flags & EXTRA_FLAG_COW_LAZY) &&
                     !(data.unmap_flags & UNMAP_PRIVATIZE)) {
-                    path_object_t *anmem_obp;
                     off64_t anmem_off;
                     size_t anmem_size;
                     int anmem_lock;
 
-                    /* For MAP_PRIVATE, non-anonymous objects, we pre-allocated
-                     * all potential anon memory for copy-on-write in as_mmap(),
-                     * unless the mapping was read-only (EXTRA_FLAG_COW_LAZY).
-                     * Free that now.
-                     */
-                    anmem_obp = tmp ? tmp->anon : NULL;
-                    if (!anmem_obp)
-                        continue;
                     anmem_size = (mm->end - mm->start) + 1;
                     anmem_lock = memobj_cond_lock(anmem_obp);
                     anmem_off = anmem_offset(anmem_obp, mm->start, anmem_size);
@@ -287,7 +301,7 @@ int ms_unmap(pid_t pid,
                 }
             }
 
-            if ((data.flags & PAQ_FLAG_INUSE) && (data.start < data.end)) {
+            if (frees_obj_pages) {
                 memobj_pmem_del_len(obp, data.start,
                                     (size_t) (data.end - data.start) + 1);
             }

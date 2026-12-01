@@ -97,6 +97,59 @@ static bool sigevent_unblock(const struct sigevent *evp,
     return true;
 }
 
+/* Whether a user-supplied evp is one an inline delivery from trap or
+ * timer-expiry context can carry out: no undefined notify bit, and a kind it
+ * handles. SIGEV_THREAD cannot be created there, and the signal kinds,
+ * SIGEV_INTR and unknown kinds are dropped, so an interrupt attachment or timer
+ * armed with one would succeed and its event never arrive.
+ */
+bool sigevent_inline_ok(const struct sigevent *evp)
+{
+    if ((unsigned) evp->sigev_notify &
+        ~(unsigned) (SIGEV_TYPE_MASK | SIGEV_FLAG_CRITICAL))
+        return false;
+    switch (SIGEV_GET_TYPE(evp)) {
+    case SIGEV_NONE:
+    case SIGEV_NOTIFICATION:
+    case SIGEV_UNBLOCK:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Check at registration that a SIGEV_NOTIFICATION event names a connection of
+ * the calling process that holds the endpoint send right, on a channel that
+ * takes notifications (not a global one), so a timer, timeout or interrupt
+ * event is not accepted only to be dropped at every delivery. Opens a
+ * connobj_rcu read section before lookup_connect, which looks the slot up under
+ * vec_slock, so the connection and channel read here cannot be freed by a
+ * concurrent _channel_destroy. The section is closed here, as in
+ * sigevent_register_check, so a caller's own guard stays balanced.
+ * Return value: EOK for any other kind or a deliverable target, EBADF for a
+ * missing connection or send right, EINVAL for a global channel.
+ */
+int rdecl sigevent_notification_target(const struct sigevent *evp)
+{
+    connect_t *cop;
+    channel_t *chp;
+    int status;
+
+    if (SIGEV_GET_TYPE(evp) != SIGEV_NOTIFICATION)
+        return EOK;
+    lookup_rcvid_open();
+    if (!(cop = lookup_connect((unsigned) evp->sigev_coid)) ||
+        cop->type != TYPE_CONNECTION ||
+        (__atomic_load_n(&cop->rights, __ATOMIC_RELAXED) &
+         RTMUX_CAP_ENDPOINT_SEND) == 0 ||
+        !(chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE)))
+        status = EBADF;
+    else
+        status = chp->flags & RTMUX_FLG_CHF_GLOBAL ? EINVAL : EOK;
+    lookup_rcvid_release();
+    return status;
+}
+
 /* sigevent_deliver_inline — helper for the direct-from-trap notification
  * delivery model. Called from:
  *   - arch/riscv/trap-handler.c PLIC branch (per attached
@@ -175,7 +228,7 @@ void sigevent_deliver_wait(const struct sigevent *evp,
 
 /* intrevent_flush — wait for in-flight IRQ handlers on remote CPUs to exit so
  * the caller can safely destroy state the IRQ path touches (thread_t,
- * interrupt_t). Called from thread_destroy (lifecycle.c) and interrupt_release
+ * interrupt_t). Called from thread_destroy (lifecycle.c) and interrupt_reap
  * (core.c).
  *
  * Spins on the cross-CPU INKERNEL_INTRMASK bit.
@@ -332,14 +385,31 @@ int rdecl sigevent_exe(const struct sigevent *evp,
             return EBADF;
         }
 
+        /* A global channel has no process (whose priority a -1 below would
+         * read) and takes no notification; notification_deliver refuses it too.
+         */
+        if (chp->flags & RTMUX_FLG_CHF_GLOBAL)
+            return ENOSYS;
+
+        /* A code outside the user range on another process's channel is refused
+         * here too, not only at registration: the connection may name another
+         * channel by now. The kernel's own events (sigevent_proc) carry its
+         * codes to roottask.
+         */
+        if (notification_code_foreign(chp, prp, evp->sigev_code))
+            return EINVAL;
+
         if (deliver) {
             /* A -1 notification priority means use the priority of the
-             * *process* of the receiver
+             * *process* of the receiver. Only the 8-bit priority is taken: the
+             * send options (IF_UNIQUE, REPLACE) apply to direct sends only, and
+             * no other bit of sigev_priority may reach notification_deliver as
+             * an internal control bit.
              */
             prio = (evp->sigev_priority == -1)
                        ? chp->process->process_priority
                        : (unsigned) evp->sigev_priority &
-                             _NOTIFICATION_PRIO_PUBLIC_MASK;
+                             RTMUX_NOTIFICATION_PRIORITY_MASK;
             _TRACE_COMM_EMIT_SNOTIFICATION_EXE(
                 cop, cop->scoid | RTMUX_SIDE_CHANNEL, prio);
             if ((status = notification_deliver(
@@ -368,6 +438,39 @@ int rdecl sigevent_exe(const struct sigevent *evp,
 
 
     return EOK;
+}
+
+bool rdecl notification_code_foreign(const channel_t *chp,
+                                     const process_t *prp,
+                                     int code)
+{
+    return prp != kernel_threads_prp && !(chp->flags & RTMUX_FLG_CHF_GLOBAL) &&
+           chp->process != prp &&
+           (code < _NOTIFICATION_CODE_MINAVAIL ||
+            code > _NOTIFICATION_CODE_MAXAVAIL);
+}
+
+int rdecl sigevent_register_check(const struct sigevent *evp)
+{
+    thread_t *act = get_active_thread(get_cpunum());
+    connect_t *cop;
+    channel_t *chp;
+    int status = EOK;
+
+    if (SIGEV_GET_TYPE(evp) != SIGEV_NOTIFICATION)
+        return EOK;
+
+    /* The read section keeps cop and its channel from being freed under the
+     * look. It is closed here, so a caller's own guard stays balanced.
+     */
+    lookup_rcvid_open();
+    cop = lookup_connect((unsigned) evp->sigev_coid);
+    if (cop && cop->type == TYPE_CONNECTION &&
+        (chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE)) &&
+        notification_code_foreign(chp, act->process, evp->sigev_code))
+        status = EINVAL;
+    lookup_rcvid_release();
+    return status;
 }
 
 /* sigevent_proc — execute a sigevent against the proc service.

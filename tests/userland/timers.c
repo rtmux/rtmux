@@ -431,6 +431,88 @@ static void test_timer_create_null_event(void)
           detail);
 }
 
+static void test_timer_create_unknown_notify_bits(void)
+{
+    _Static_assert((SIGEV_TYPE_MASK | SIGEV_FLAG_CRITICAL) == 0x1ff,
+                   "update the timer notify-bit test");
+    char detail[96] = "";
+    long timer_before = kstats_value("soul.timer.used");
+    int bad = 0;
+
+    for (unsigned bit = 0; bit < 32; bit++) {
+        unsigned flag = 1u << bit;
+        struct sigevent ev = {0};
+        int tid;
+
+        if (flag & (SIGEV_TYPE_MASK | SIGEV_FLAG_CRITICAL))
+            continue;
+        make_notification_event(&ev, 51, 0);
+        ev.sigev_notify = (int) ((unsigned) ev.sigev_notify | flag);
+        errno = 0;
+        tid = __timer_create(CLOCK_REALTIME, &ev);
+        if (tid != -1 || errno != EINVAL) {
+            if (bad++ == 0)
+                snprintf(detail, sizeof detail, "bit %u: tid=%d errno=%d", bit,
+                         tid, errno);
+        }
+        if (tid != -1)
+            (void) destroy_timer(tid);
+    }
+    for (unsigned kind = 0; kind <= SIGEV_TYPE_MASK; kind++) {
+        struct sigevent ev = {0};
+        int tid;
+
+        if (kind == SIGEV_NONE || kind == SIGEV_SIGNAL ||
+            kind == SIGEV_SIGNAL_THREAD || kind == SIGEV_NOTIFICATION ||
+            kind == SIGEV_UNBLOCK || kind == SIGEV_INTR || kind == SIGEV_THREAD)
+            continue;
+        ev.sigev_notify = (int) kind;
+        errno = 0;
+        tid = __timer_create(CLOCK_REALTIME, &ev);
+        if (tid != -1 || errno != EINVAL) {
+            if (bad++ == 0)
+                snprintf(detail, sizeof detail, "type %u: tid=%d errno=%d", kind,
+                         tid, errno);
+        }
+        if (tid != -1)
+            (void) destroy_timer(tid);
+    }
+    check(bad == 0, "timer create rejects undefined event notify bits", detail);
+    long timer_after = kstats_value("soul.timer.used");
+    snprintf(detail, sizeof detail, "timer pool %ld -> %ld", timer_before,
+             timer_after);
+    check(timer_before >= 0 && timer_after == timer_before,
+          "invalid timer events leave timer count unchanged", detail);
+
+    struct sigevent ev = {0};
+    make_notification_event(&ev, 51, 0);
+    SIGEV_MAKE_CRITICAL(&ev);
+    int tid = __timer_create(CLOCK_REALTIME, &ev);
+    check(tid != -1, "timer create accepts critical event", strerror(errno));
+    if (tid != -1)
+        (void) destroy_timer(tid);
+    ev.sigev_notify |= 0x200;
+    errno = 0;
+    tid = __timer_create(CLOCK_REALTIME, &ev);
+    check(tid == -1 && errno == EINVAL,
+          "timer create rejects undefined bit with critical flag",
+          "expected EINVAL");
+    if (tid != -1)
+        (void) destroy_timer(tid);
+    const int supported[] = {SIGEV_NONE, SIGEV_UNBLOCK};
+    for (unsigned i = 0; i < sizeof supported / sizeof supported[0]; i++) {
+        memset(&ev, 0, sizeof ev);
+        ev.sigev_notify = supported[i];
+        errno = 0;
+        tid = __timer_create(CLOCK_REALTIME, &ev);
+        snprintf(detail, sizeof detail, "type %d: tid=%d errno=%d",
+                 supported[i], tid, errno);
+        check(tid != -1, "timer create accepts supported event type", detail);
+        if (tid != -1)
+            (void) destroy_timer(tid);
+    }
+}
+
 static void test_timer_create_signal_event_rejected(void)
 {
     struct sigevent ev;
@@ -470,6 +552,46 @@ static void test_timer_create_signal_event_rejected(void)
           detail);
     if (tid != -1)
         (void) destroy_timer(tid);
+
+    memset(&ev, 0, sizeof ev);
+    ev.sigev_notify = SIGEV_THREAD;
+    errno = 0;
+    tid = __timer_create(CLOCK_REALTIME, &ev);
+    check(tid == -1 && errno == EINVAL, "__timer_create(SIGEV_THREAD) -> EINVAL",
+          "expected EINVAL");
+    if (tid != -1)
+        (void) destroy_timer(tid);
+}
+
+/* A timeout whose event timer expiry cannot deliver is refused, as timer
+ * creation refuses it: armed, it would succeed and the event never arrive.
+ */
+static void test_timer_timeout_undeliverable_event(void)
+{
+    uint64_t ns = 10000000000ULL;
+    char detail[96] = "";
+    int bad = 0;
+
+    (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    for (int kind = 0; kind <= SIGEV_TYPE_MASK; kind++) {
+        struct sigevent ev = {.sigev_notify = kind};
+        int rc, err;
+
+        if (kind == SIGEV_NONE || kind == SIGEV_NOTIFICATION ||
+            kind == SIGEV_UNBLOCK)
+            continue;
+        errno = 0;
+        rc = __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, &ev, &ns,
+                             NULL);
+        err = errno;
+        if (rc != -1) /* armed: clear it before the next try */
+            (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+        if ((rc != -1 || err != EINVAL) && bad++ == 0)
+            snprintf(detail, sizeof detail, "type %d: rc=%d errno=%d", kind,
+                     rc, err);
+    }
+    check(bad == 0, "timer timeout rejects event types expiry cannot deliver",
+          detail);
 }
 
 static void test_timer_create_notification_bad_coid(void)
@@ -648,6 +770,86 @@ static uint64_t clock_ns(clockid_t id)
     if (clock_gettime(id, &ts) != 0)
         return 0;
     return ts_ns(&ts);
+}
+
+/* Threads that rearm one timer at once: the settime calls contend for the
+ * timer's own lock and must all succeed and leave the timer usable. The window
+ * the lock closes is a few instructions wide, so this rarely meets it; the
+ * debug-inject stage --timer-settime-window holds a call inside it.
+ */
+#define SETTIME_RACE_THREADS 8
+#define SETTIME_RACE_NS 500000000ULL
+
+struct settime_race {
+    timer_t tid;
+    _Atomic uint64_t *end; /* 0 until every worker exists */
+    unsigned calls;
+    int failed_errno; /* first failure, 0 if none */
+};
+
+static void *settime_race_worker(void *arg)
+{
+    struct settime_race *r = arg;
+    struct itimerspec set = {.it_value = {.tv_sec = 5}}, old, off = {{0}};
+
+    while (!atomic_load(r->end))
+        sched_yield();
+    for (uint64_t now; (now = clock_ns(CLOCK_MONOTONIC)) != 0 && now < atomic_load(r->end);) {
+        for (int i = 0; i < 64; i++) {
+            const struct itimerspec *v = (i & 7) == 7 ? &off : &set;
+
+            if (timer_settime(r->tid, 0, v, (i & 1) ? &old : NULL) != 0) {
+                if (!r->failed_errno)
+                    r->failed_errno = errno;
+            }
+            r->calls++;
+        }
+    }
+    return NULL;
+}
+
+static void test_posix_timer_settime_concurrent(void)
+{
+    struct settime_race r[SETTIME_RACE_THREADS];
+    pthread_t t[SETTIME_RACE_THREADS];
+    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+    struct itimerspec set = {.it_value = {.tv_sec = 5}}, got;
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int n, made = 0, bad = 0, busy = 0;
+    unsigned calls = 0;
+    timer_t tid;
+    _Atomic uint64_t end = 0;
+    char detail[160];
+
+    n = ncpu < 2 ? 2 : ncpu > SETTIME_RACE_THREADS ? SETTIME_RACE_THREADS : (int) ncpu;
+    if (timer_create(CLOCK_MONOTONIC, &ev, &tid) != 0) {
+        test_fail("timer_settime concurrent setup", strerror(errno));
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        r[i] = (struct settime_race) {.tid = tid, .end = &end};
+        if (pthread_create(&t[i], NULL, settime_race_worker, &r[i]) != 0)
+            break;
+        made++;
+    }
+    atomic_store(&end, clock_ns(CLOCK_MONOTONIC) + SETTIME_RACE_NS);
+    for (int i = 0; i < made; i++) {
+        pthread_join(t[i], NULL);
+        calls += r[i].calls;
+        busy += r[i].calls > 0;
+        if (r[i].failed_errno && !bad)
+            bad = r[i].failed_errno;
+    }
+    /* The wheel must still take the timer: arm it once more and read it back. */
+    got.it_value.tv_sec = got.it_value.tv_nsec = 0;
+    if (timer_settime(tid, 0, &set, NULL) != 0 || timer_gettime(tid, &got) != 0)
+        bad = bad ? bad : errno;
+    snprintf(detail, sizeof detail, "%d threads (%d calling), %u calls, errno %d, left %lld.%09lld",
+             made, busy, calls, bad, (long long) got.it_value.tv_sec,
+             (long long) got.it_value.tv_nsec);
+    check(busy >= 2 && !bad && got.it_value.tv_sec >= 4 && got.it_value.tv_sec <= 5,
+          "timer_settime from many threads on one timer", detail);
+    delete_timer(tid);
 }
 
 /* Run n bursts of spin_ns busy time, each followed by a 100 us sleep.
@@ -1328,7 +1530,7 @@ static void test_cputime_yield_steal_stress(void)
 /* Q63(b): RLIMIT_CPU must stop a process with nothing else to reschedule. The
  * child lowers its soft and hard limit to 1 s of CPU and spins; the parent is
  * asleep, so no other thread is ready on the child's hart and the tick's
- * reschedule branch never fires for it. The child's billed CPU
+ * reschedule branch never fires for it. The child's user time
  * (RUSAGE_CHILDREN, which includes its startup) must land within max(1%, 2 x
  * resolution) of the limit, and the parent kills the child at a deadline if the
  * limit is not enforced.
@@ -1428,62 +1630,164 @@ int rlimit_inherit_child(void)
     return WIFEXITED(status) ? 8 : 0;
 }
 
-/* CPU time of every child this process has reaped, user plus system. */
-static uint64_t children_cpu_ns(void)
+/* User and system CPU time of every child this process has reaped; false when
+ * it cannot be read.
+ */
+static bool children_cpu_ns(uint64_t *user, uint64_t *sys)
 {
     struct rusage ru;
 
     if (getrusage(RUSAGE_CHILDREN, &ru) != 0)
-        return 0;
-    return ((uint64_t) ru.ru_utime.tv_sec + (uint64_t) ru.ru_stime.tv_sec) *
-               1000000000ULL +
-           ((uint64_t) ru.ru_utime.tv_usec + (uint64_t) ru.ru_stime.tv_usec) * 1000ULL;
+        return false;
+    *user = (uint64_t) ru.ru_utime.tv_sec * 1000000000ULL +
+            (uint64_t) ru.ru_utime.tv_usec * 1000ULL;
+    *sys = (uint64_t) ru.ru_stime.tv_sec * 1000000000ULL +
+           (uint64_t) ru.ru_stime.tv_usec * 1000ULL;
+    return true;
+}
+
+/* How one spinning child ended: whether it was reaped, its status, and the
+ * user and system time it was billed (RUSAGE_CHILDREN deltas).
+ */
+struct rlimit_stop {
+    pid_t pid;
+    bool reaped, measured;
+    int status;
+    uint64_t user, sys, wall;
+};
+
+/* Spawn the spinning child, wait for its limit to stop it (killing it at a
+ * deadline otherwise) and fill *st; false if it could not be spawned. When
+ * stall_ms is set, first arm the force_ready stall for the child once it is
+ * spinning, so that waking its blocked thread in the kill takes that long.
+ */
+static bool rlimit_cpu_run(const char *stall_ms, struct rlimit_stop *st)
+{
+    char *argv[] = {"syscall_testing", "--rlimit-cpu-child", NULL};
+    struct timespec nap = {.tv_sec = 0, .tv_nsec = 10000000};
+    uint64_t limit = RLIMIT_TEST_SECS * 1000000000ULL;
+    uint64_t user0 = 0, sys0 = 0, user1 = 0, sys1 = 0, w0, deadline;
+    bool armed = stall_ms == NULL;
+    pid_t r = 0;
+    int rc;
+
+    memset(st, 0, sizeof *st);
+    /* RUSAGE_CHILDREN accumulates every child this process ever reaped (an
+     * earlier lap's spinner included), so measure this child as a delta.
+     */
+    st->measured = children_cpu_ns(&user0, &sys0);
+    rc = posix_spawn(&st->pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+    if (rc != EOK) {
+        test_fail("rlimit_cpu spawn", strerror(rc));
+        return false;
+    }
+    w0 = clock_ns(CLOCK_MONOTONIC);
+    deadline = w0 + 20 * limit;
+    while ((r = waitpid(st->pid, &st->status, WNOHANG)) == 0 &&
+           clock_ns(CLOCK_MONOTONIC) < deadline) {
+        /* The stall is meant for the kill, not for a force_ready in the
+         * child's startup, so arm it once the child has had time to start
+         * spinning, well before its limit (another process's CPU clock cannot
+         * be read here).
+         */
+        if (!armed && clock_ns(CLOCK_MONOTONIC) - w0 >= limit / 4) {
+            char pid[16];
+
+            snprintf(pid, sizeof pid, "%d", (int) st->pid);
+            armed = true;
+            if (inject_run("stall-force-ready", pid, stall_ms) != 0)
+                test_fail("rlimit_cpu kill stall", "cannot arm force-ready");
+            /* inject is a child too: take the baseline after its reap. */
+            st->measured = children_cpu_ns(&user0, &sys0);
+            continue;
+        }
+        (void) nanosleep(&nap, NULL);
+    }
+    if (r == 0) {
+        kill(st->pid, SIGKILL);
+        (void) waitpid(st->pid, &st->status, 0);
+    }
+    if (!armed)
+        test_fail("rlimit_cpu kill stall", "child stopped before the arm");
+    st->wall = clock_ns(CLOCK_MONOTONIC) - w0;
+    st->reaped = r == st->pid;
+    st->measured = st->measured && children_cpu_ns(&user1, &sys1) &&
+                   user1 >= user0 && sys1 >= sys0;
+    if (st->measured) {
+        st->user = user1 - user0;
+        st->sys = sys1 - sys0;
+    }
+    return true;
+}
+
+/* The limit is checked by the tick against the whole charge, so the stop is
+ * never early, and the thread that sees it past the limit takes the kill
+ * without returning to user mode: its user time lands within max(1%, 2 x
+ * resolution) past the limit. The kill's own cost is system time
+ * (docs/rt-budgets.md, "RLIMIT_CPU stop").
+ */
+static void rlimit_cpu_check(const struct rlimit_stop *st,
+                             uint64_t min_sys,
+                             const char *what)
+{
+    struct timespec res;
+    uint64_t res_ns = 0, tol, limit = RLIMIT_TEST_SECS * 1000000000ULL;
+    bool stopped;
+    char detail[240], name[120];
+
+    if (clock_getres(CLOCK_MONOTONIC, &res) == 0)
+        res_ns = ts_ns(&res);
+    tol = limit / 100 > 2 * res_ns ? limit / 100 : 2 * res_ns;
+    snprintf(detail, sizeof detail,
+             "reaped=%d status=0x%x measured=%d user=%llu sys=%llu limit=%llu "
+             "tol=%llu wall=%llu res=%llu",
+             st->reaped, st->status, st->measured,
+             (unsigned long long) st->user, (unsigned long long) st->sys,
+             (unsigned long long) limit, (unsigned long long) tol,
+             (unsigned long long) st->wall, (unsigned long long) res_ns);
+    stopped = st->reaped && WIFSIGNALED(st->status) &&
+              WTERMSIG(st->status) == SIGXCPU;
+    snprintf(name, sizeof name, "rlimit_cpu%s: spinning child is stopped by "
+             "SIGXCPU", what);
+    check(stopped, name, detail);
+    snprintf(name, sizeof name, "rlimit_cpu%s: the stop is not early by more "
+             "than max(1%%, 2 x resolution)", what);
+    check(stopped && st->measured && st->user + st->sys + tol >= limit, name,
+          detail);
+    snprintf(name, sizeof name, "rlimit_cpu%s: user time stops within max(1%%, "
+             "2 x resolution) past the limit", what);
+    check(stopped && st->measured && st->user <= limit + tol, name, detail);
+    snprintf(name, sizeof name, "rlimit_cpu%s: the kill is billed as system "
+             "time", what);
+    check(stopped && st->measured && st->sys >= min_sys, name, detail);
 }
 
 static void test_rlimit_cpu_kill(void)
 {
-    char *argv[] = {"syscall_testing", "--rlimit-cpu-child", NULL};
-    struct timespec res, nap = {.tv_sec = 0, .tv_nsec = 10000000};
-    pid_t pid, r = 0;
-    int status = 0, rc;
-    uint64_t res_ns = 0, tol, limit = RLIMIT_TEST_SECS * 1000000000ULL;
-    uint64_t cpu = 0, cpu0 = 0, w0, deadline;
-    char detail[200];
+    struct rlimit_stop st;
 
-    /* RUSAGE_CHILDREN accumulates every child this process ever reaped (an
-     * earlier lap's spinner included), so measure this child as a delta.
-     */
-    cpu0 = children_cpu_ns();
-    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
-    if (rc != EOK) {
-        test_fail("rlimit_cpu spawn", strerror(rc));
+    if (rlimit_cpu_run(NULL, &st))
+        rlimit_cpu_check(&st, 1, "");
+}
+
+/* The kill's cost must not count against the limit however long it takes:
+ * hold the force_ready that wakes the child's blocked thread in the kill for
+ * 50 ms, and the child's user time must still land in the bound, with the
+ * stall in its system time. Needs a debug-inject kernel.
+ */
+void test_rlimit_cpu_kill_stall(void)
+{
+    struct rlimit_stop st;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0) {
+        test_skip("rlimit_cpu kill stall", "needs a debug-inject kernel");
         return;
     }
-    w0 = clock_ns(CLOCK_MONOTONIC);
-    deadline = w0 + 20 * limit;
-    while ((r = waitpid(pid, &status, WNOHANG)) == 0 &&
-           clock_ns(CLOCK_MONOTONIC) < deadline)
-        (void) nanosleep(&nap, NULL);
-    if (r == 0) {
-        kill(pid, SIGKILL);
-        (void) waitpid(pid, &status, 0);
-    }
-    if (clock_getres(CLOCK_MONOTONIC, &res) == 0)
-        res_ns = ts_ns(&res);
-    tol = limit / 100 > 2 * res_ns ? limit / 100 : 2 * res_ns;
-    cpu = children_cpu_ns() - cpu0;
-    snprintf(detail, sizeof detail,
-             "reaped=%d status=0x%x child cpu=%llu limit=%llu tol=%llu "
-             "wall=%llu res=%llu",
-             r == pid, status, (unsigned long long) cpu,
-             (unsigned long long) limit, (unsigned long long) tol,
-             (unsigned long long) (clock_ns(CLOCK_MONOTONIC) - w0),
-             (unsigned long long) res_ns);
-    check(r == pid && !(WIFEXITED(status) && WEXITSTATUS(status) != 0),
-          "rlimit_cpu: spinning child is stopped by its limit", detail);
-    check(r == pid && cpu + tol >= limit && cpu <= limit + tol,
-          "rlimit_cpu: stop lands within max(1%, 2 x resolution) of the limit",
-          detail);
+    if (!rlimit_cpu_run("50", &st))
+        return;
+    check(inject_run("site-status", "force-ready", NULL) == 0,
+          "rlimit_cpu kill stall: the kill took the force_ready stall", "");
+    rlimit_cpu_check(&st, 50000000ULL, " kill stall");
 }
 
 static void test_rlimit_inherit(void)
@@ -2074,6 +2378,7 @@ void test_timers(void)
     test_posix_timer_create_invalid_args();
     test_posix_timer_settime_gettime();
     test_posix_timer_settime_invalid();
+    test_posix_timer_settime_concurrent();
     test_posix_timer_getoverrun();
     test_posix_clock_edges();
 
@@ -2087,7 +2392,9 @@ void test_timers(void)
     test_timer_create_invalid_clock();
     test_timer_create_negative_clock();
     test_timer_create_null_event();
+    test_timer_create_unknown_notify_bits();
     test_timer_create_signal_event_rejected();
+    test_timer_timeout_undeliverable_event();
     test_timer_create_notification_bad_coid();
 
     /* __timer_destroy success */
@@ -2257,5 +2564,346 @@ int timer_fire_stale(void)
         test_fail("timer fire stale fixture",
                   "no attempt held the first sleep's fire past its "
                   "interrupt");
+    return 0;
+}
+
+/* --timer-settime-window: a settime of a timer that another thread's settime
+ * has taken off the wheel, and not yet put back, waits for it.
+ *
+ * A CONFIG_DEBUG_INJECT kernel holds the first settime in that window
+ * (STALL_TIMER_SETTIME) while this thread sets the same timer. Without the
+ * timer's own lock the second call put the timer on the wheel, and the first
+ * then put it on again: the kernel halted ("already queued").
+ *
+ * The hold spins with interrupts off, so a watch process may not run until it
+ * ends; instead the first thread times its own call, which shows it was held,
+ * and this thread makes its call well inside the hold.
+ * Return value: TC_EXIT_SKIP without three harts and fault injection, else 0.
+ */
+#define SETTIME_WINDOW_MS 1500
+#define SETTIME_WINDOW_INTO_MS 300
+#define SETTIME_WINDOW_MARGIN_MS 200 /* the second call starts this far inside */
+#define SETTIME_WINDOW_TRIES 3
+/* The held call spins on its hart with interrupts off: keep the second caller
+ * on another, or it cannot make its call until the hold is over.
+ */
+#define SETTIME_WINDOW_SECOND_MASK 1U
+#define SETTIME_WINDOW_FIRST_MASK 4U
+
+struct settime_window {
+    timer_t tid;
+    int rc, err;
+    uint64_t start_ns, end_ns; /* the first settime's call */
+    atomic_int started;        /* the first settime is about to be made */
+    atomic_int unpinned;       /* the first thread could not take its hart */
+};
+
+static void *settime_window_first(void *arg)
+{
+    struct settime_window *w = arg;
+    struct itimerspec set = {.it_value = {.tv_sec = 5}, .it_interval = {.tv_sec = 1}};
+
+    if (test_pin_mask(SETTIME_WINDOW_FIRST_MASK) != 0) {
+        atomic_store(&w->unpinned, 1);
+        atomic_store(&w->started, 1);
+        return NULL;
+    }
+    w->start_ns = clock_ns(CLOCK_MONOTONIC);
+    atomic_store(&w->started, 1);
+    w->rc = timer_settime(w->tid, 0, &set, NULL);
+    w->err = errno;
+    w->end_ns = clock_ns(CLOCK_MONOTONIC);
+    return NULL;
+}
+
+/* Make the timer, arm the hold and start the first settime; name labels any
+ * fixture failure. Return value: 0 once the first thread is about to make its
+ * settime, -1 when the timer could not be made, -2 after another failure (the
+ * timer, and the first thread when *have_first, still need cleaning up).
+ */
+static int settime_window_begin(struct settime_window *w, pthread_t *first, int *have_first,
+                                const char *pidarg, const char *name)
+{
+    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+    char msarg[16];
+
+    if (timer_create(CLOCK_MONOTONIC, &ev, &w->tid) != 0) {
+        test_fail(name, strerror(errno));
+        return -1;
+    }
+    snprintf(msarg, sizeof msarg, "%d", SETTIME_WINDOW_MS);
+    if (inject_run("stall-timer-settime", pidarg, msarg) != 0) {
+        test_fail(name, "arm failed");
+        return -2;
+    }
+    if (pthread_create(first, NULL, settime_window_first, w) != 0) {
+        test_fail(name, "pthread_create failed");
+        return -2;
+    }
+    *have_first = 1;
+    if (!test_wait_flag(&w->started, 1, 5000)) {
+        test_fail(name, "the first settime did not start");
+        return -2;
+    }
+    if (atomic_load(&w->unpinned)) {
+        test_fail(name, "the first thread could not be pinned");
+        return -2;
+    }
+    return 0;
+}
+
+/* One try: 1 when the second call came inside the hold (and was checked), 0
+ * when it missed it, -1 on a fixture failure.
+ */
+static int settime_window_try(const char *pidarg)
+{
+    struct settime_window w = {.rc = -1};
+    struct itimerspec set = {.it_value = {.tv_sec = 4}, .it_interval = {.tv_sec = 2}};
+    struct itimerspec got = {{0}};
+    char detail[192];
+    pthread_t first;
+    int have_first = 0, rc = -1, err = 0, ret = -1;
+    uint64_t t0 = 0, t1;
+
+    switch (settime_window_begin(&w, &first, &have_first, pidarg, "timer settime window fixture")) {
+    case -1:
+        return -1;
+    case -2:
+        goto out;
+    }
+    /* Into the hold, then set the same timer. */
+    sleep_ms(SETTIME_WINDOW_INTO_MS);
+    t0 = clock_ns(CLOCK_MONOTONIC);
+    rc = timer_settime(w.tid, 0, &set, NULL);
+    err = errno;
+    t1 = clock_ns(CLOCK_MONOTONIC);
+    /* Read at once: with the lock the first call's rearm is done by now. */
+    if (timer_gettime(w.tid, &got) != 0)
+        got.it_value.tv_sec = -1;
+    (void) pthread_join(first, NULL);
+    have_first = 0;
+    snprintf(detail, sizeof detail,
+             "first rc %d errno %d after %llu ms, second rc %d errno %d after %llu ms "
+             "(began %lld ms before the first returned), left %lld s",
+             w.rc, w.err, (unsigned long long) ((w.end_ns - w.start_ns) / 1000000ULL), rc, err,
+             (unsigned long long) ((t1 - t0) / 1000000ULL),
+             ((long long) w.end_ns - (long long) t0) / 1000000LL,
+             (long long) got.it_value.tv_sec);
+    printf("  INFO  timer settime window: %s\n", detail);
+    /* The first call was held, and the second began well before it ended
+     * (clock_ns gives 0 when it cannot read the clock). A second call that is
+     * preempted for the rest of the hold between its timestamp and its kernel
+     * entry would still count; that is left as a residual.
+     */
+    if (!w.start_ns || !t0 || !w.end_ns ||
+        w.end_ns - w.start_ns < SETTIME_WINDOW_MS * 1000000ULL / 2 ||
+        t0 + SETTIME_WINDOW_MARGIN_MS * 1000000ULL > w.end_ns) {
+        ret = 0;
+        goto out;
+    }
+    /* The second call waited for the first: it returned about when the first
+     * did, not at once, and its setting (interval 2 s) is the one left. A
+     * kernel without the lock and without the halt on a double queueing gets
+     * here with neither, so every try misses and the fixture fails. A first
+     * thread descheduled after its call, or a second call that took the hold
+     * itself, also misses; the next try repeats.
+     */
+    if (!t1 || t1 + SETTIME_WINDOW_MARGIN_MS * 1000000ULL / 2 < w.end_ns ||
+        got.it_interval.tv_sec != 2 || got.it_interval.tv_nsec != 0) {
+        ret = 0;
+        goto out;
+    }
+    check(w.rc == 0 && rc == 0 && got.it_value.tv_sec >= 3 && got.it_value.tv_sec < 4,
+          "a settime of a timer another settime holds off the wheel waits for it", detail);
+    ret = 1;
+out:
+    if (have_first)
+        (void) pthread_join(first, NULL);
+    (void) inject_run("site-release", "timer-settime", NULL);
+    (void) inject_run("stall-timer-settime", "2147483647", "1"); /* disarm */
+    delete_timer(w.tid);
+    return ret;
+}
+
+int timer_settime_window(void)
+{
+    char pidarg[16];
+    int r = 0;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3 || inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    if (test_pin_mask(SETTIME_WINDOW_SECOND_MASK) != 0) {
+        test_fail("timer settime window fixture", "this thread could not be pinned");
+        return 0;
+    }
+    for (int i = 0; i < SETTIME_WINDOW_TRIES && r == 0; i++)
+        r = settime_window_try(pidarg);
+    if (r == 0)
+        test_fail("timer settime window fixture", "no try had the second settime inside the hold");
+    (void) test_pin_mask(~0U);
+    return 0;
+}
+
+/* --timer-destroy-window: a timer deleted while another thread's settime of it
+ * is held inside the timer's own lock must not be freed under that settime.
+ *
+ * A CONFIG_DEBUG_INJECT kernel holds the first settime in its locked window
+ * (STALL_TIMER_SETTIME) while this thread deletes the timer. Before the timer
+ * kept a reference for each call using it, the delete freed it there and the
+ * settime then wrote the freed timer and put it on the wheel; a kernel built
+ * with assertions halts on such a free ("freeing ... holds its lock"). Now the
+ * delete returns at once, the settime finds the timer destroyed and fails with
+ * EINVAL, and the last reference frees it off the wheel. Timers made after it
+ * must still work. Pinning and timing are as for --timer-settime-window.
+ * Return value: TC_EXIT_SKIP without three harts and fault injection, else 0.
+ */
+#define DESTROY_WINDOW_FIRE_MS 20
+#define DESTROY_WINDOW_AFTER 4 /* timers made and fired after the delete */
+
+/* A timer made after the delete fires and is deleted cleanly. */
+static void destroy_window_after(void)
+{
+    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+    struct itimerspec set = {.it_value = {.tv_nsec = DESTROY_WINDOW_FIRE_MS * 1000000L}};
+    struct _timer_info info = {0};
+    char detail[96];
+    timer_t tid;
+    int ok = 1;
+
+    for (int i = 0; i < DESTROY_WINDOW_AFTER && ok; i++) {
+        if (timer_create(CLOCK_MONOTONIC, &ev, &tid) != 0) {
+            snprintf(detail, sizeof detail, "create %d: %s", i, strerror(errno));
+            ok = 0;
+            continue;
+        }
+        if (timer_settime(tid, 0, &set, NULL) != 0) {
+            snprintf(detail, sizeof detail, "settime %d: %s", i, strerror(errno));
+            ok = 0;
+        } else {
+            sleep_ms(DESTROY_WINDOW_FIRE_MS * 3);
+            /* Fired: marked expired and off the wheel, not merely overdue. */
+            if (__timer_info(0, tid, 0, &info) < 0 || !(info.flags & RTMUX_TI_EXPIRED) ||
+                (info.flags & RTMUX_TI_ACTIVE)) {
+                snprintf(detail, sizeof detail, "timer %d did not fire (flags 0x%x)", i,
+                         (unsigned) info.flags);
+                ok = 0;
+            }
+        }
+        if (timer_delete(tid) != 0 && ok) {
+            snprintf(detail, sizeof detail, "delete %d: %s", i, strerror(errno));
+            ok = 0;
+        }
+    }
+    check(ok, "timers made after a delete inside a held settime work",
+          ok ? "fired and deleted" : detail);
+}
+
+/* One try: 1 when the delete came inside the hold (and was checked), 0 when it
+ * missed it, -1 on a fixture failure.
+ */
+static int destroy_window_try(const char *pidarg, struct inject_serve *srv)
+{
+    struct settime_window w = {.rc = -1};
+    struct itimerspec got;
+    char detail[192];
+    pthread_t first;
+    int have_first = 0, deleted = 0, held, rc, err, grc, gerr, ret = -1;
+    uint64_t t0, t1;
+
+    switch (settime_window_begin(&w, &first, &have_first, pidarg, "timer destroy window fixture")) {
+    case -1:
+        return -1;
+    case -2:
+        goto out;
+    }
+    /* Into the hold, then delete the timer, once the settime is seen to have
+     * reached the hold (a settime that had not yet looked the timer up would
+     * also fail with EINVAL after the delete). Asked through the helper
+     * started beforehand: a process spawned or reaped now would wait out the
+     * hold.
+     */
+    sleep_ms(SETTIME_WINDOW_INTO_MS);
+    held = inject_serve_cmd(srv, "site-status timer-settime");
+    if (held < 0) {
+        test_fail("timer destroy window fixture", "the inject helper did not answer");
+        goto out;
+    }
+    if (held != 0) {
+        ret = 0;
+        goto out;
+    }
+    t0 = clock_ns(CLOCK_MONOTONIC);
+    rc = timer_delete(w.tid);
+    err = errno;
+    t1 = clock_ns(CLOCK_MONOTONIC);
+    deleted = rc == 0;
+    grc = timer_gettime(w.tid, &got);
+    gerr = errno;
+    (void) pthread_join(first, NULL);
+    have_first = 0;
+    snprintf(detail, sizeof detail,
+             "settime rc %d errno %d after %llu ms, delete rc %d errno %d after %llu ms "
+             "(began %lld ms before the settime returned), gettime rc %d errno %d",
+             w.rc, w.err, (unsigned long long) ((w.end_ns - w.start_ns) / 1000000ULL), rc, err,
+             (unsigned long long) ((t1 - t0) / 1000000ULL),
+             ((long long) w.end_ns - (long long) t0) / 1000000LL, grc, gerr);
+    printf("  INFO  timer destroy window: %s\n", detail);
+    /* The settime was held, and the delete began well before it ended. */
+    if (!w.start_ns || !t0 || !w.end_ns ||
+        w.end_ns - w.start_ns < SETTIME_WINDOW_MS * 1000000ULL / 2 ||
+        t0 + SETTIME_WINDOW_MARGIN_MS * 1000000ULL > w.end_ns) {
+        ret = 0;
+        goto out;
+    }
+    /* The delete did not wait for the held settime: it returned well before
+     * the settime did. A deleting thread descheduled before its second
+     * timestamp also misses, and the next try repeats; a delete that waits
+     * misses every try, and the fixture fails.
+     */
+    if (!t1 || t1 + SETTIME_WINDOW_MARGIN_MS * 1000000ULL > w.end_ns) {
+        ret = 0;
+        goto out;
+    }
+    /* The settime, resumed after the delete, found the timer gone. */
+    check(rc == 0 && w.rc == -1 && w.err == EINVAL && grc == -1 && gerr == EINVAL,
+          "a timer deleted inside a held settime is not set by it", detail);
+    ret = 1;
+out:
+    if (have_first)
+        (void) pthread_join(first, NULL);
+    (void) inject_run("site-release", "timer-settime", NULL);
+    (void) inject_run("stall-timer-settime", "2147483647", "1"); /* disarm */
+    if (!deleted)
+        delete_timer(w.tid);
+    return ret;
+}
+
+int timer_destroy_window(void)
+{
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    char pidarg[16];
+    int r = 0;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3 || inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    if (inject_serve_start(&srv) != 0) {
+        test_fail("timer destroy window fixture", "the inject helper did not start");
+        return 0;
+    }
+    if (test_pin_mask(SETTIME_WINDOW_SECOND_MASK) != 0) {
+        test_fail("timer destroy window fixture", "this thread could not be pinned");
+        inject_serve_stop(&srv);
+        return 0;
+    }
+    for (int i = 0; i < SETTIME_WINDOW_TRIES && r == 0; i++)
+        r = destroy_window_try(pidarg, &srv);
+    inject_serve_stop(&srv);
+    if (r == 0)
+        test_fail("timer destroy window fixture", "no try had the delete inside the hold");
+    if (r == 1)
+        destroy_window_after();
+    (void) test_pin_mask(~0U);
     return 0;
 }

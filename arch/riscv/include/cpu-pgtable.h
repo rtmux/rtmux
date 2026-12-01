@@ -25,6 +25,9 @@ int cpu_map_pages(pagetable_t pgdir,
                   size_t size,
                   uint64_t pte_flags);
 
+/* Give one page-table page back to its allocator (kind: POISON_PGTABLE_*) */
+void cpu_pgtable_page_release(void *va, unsigned kind);
+
 /* Free a page table tree (walk and free all levels) */
 void cpu_pgdir_free(pagetable_t pgdir);
 

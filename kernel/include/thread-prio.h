@@ -322,9 +322,19 @@ static inline unsigned channel_pending_loan_locked(channel_t *chp)
 /* Raise the pending-send loan to `pending` on every thread of chp's process
  * that last received on chp (a send or notification was queued there) and
  * reapply; with `walk`, also carry the change along what each is blocked in.
- * The caller holds no spinlock. Defined in kernel/sync/wait.c.
+ * The raise is made under chp->lock and goes no higher than the queue head
+ * then, so a send received before the raise lends nothing. With `budget` (the
+ * sender's partition), a thread that may not run (may_thread_run) is reapplied
+ * with that partition passed to adjust_priority, even when it already holds the
+ * loan, as the send path always did; the default hook lets every thread run and
+ * adjust_priority ignores the partition, so this is inert today. The thread
+ * vector is read at most 32 slots per hold of the process's vec_slock. The
+ * caller holds no spinlock. Defined in kernel/sync/wait.c.
  */
-void rdecl channel_lend_pending(channel_t *chp, unsigned pending, bool walk);
+void rdecl channel_lend_pending(channel_t *chp,
+                                unsigned pending,
+                                bool walk,
+                                kdispatch_t *budget);
 
 /* Set thp's pending-send loan again from the queue of the channel it last
  * received on, or to nothing when that channel is gone. A loan is otherwise
@@ -357,11 +367,13 @@ static inline void thread_prio_update(thread_t *thp)
 /* A client left server srv and its loan ended (thread_client_departed) in a
  * context that may not take the PI lock or walk a wait chain (force_ready runs
  * from timer and event delivery under caller locks): queue srv on this hart's
- * list of servers whose priority is stale. The hart settles them, following the
- * chain each is blocked in as the REPLY propagation does, at its next kernel
- * exit, before it resumes or idles (thread_prio_run_deferred). srv need be
- * neither running nor ready: a server blocked on a second server is settled
- * too. Takes one leaf spinlock (LOCK_CLASS_PRIO_DEFER) and no other lock.
+ * list of servers whose priority is stale, unless a hart's list already holds
+ * it. The hart holding srv settles it, following the chain srv is blocked in as
+ * the REPLY propagation does, at its next kernel exit, before it resumes or
+ * idles (idle_settle_deferred when it idles), and, on SMP only, also in the
+ * idle loop before it sleeps (idle_settle_deferred again). srv need be neither
+ * running nor ready: a server blocked on a second server is settled too. Takes
+ * one leaf spinlock (LOCK_CLASS_PRIO_DEFER) and no other lock.
  */
 void rdecl thread_prio_defer_settle(thread_t *srv);
 

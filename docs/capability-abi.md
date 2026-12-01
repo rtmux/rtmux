@@ -10,6 +10,103 @@ Append-only rule: keep existing kernel-call numbers, object tags, rights bits,
 and errno meanings stable. New authority-bearing calls must add a row to the
 kernel-call authority ledger before they land.
 
+New kernel calls that accept flags, options, or rights must define the accepted
+bits and reject any other bit with `EINVAL` before allocating or publishing an
+object. This keeps a future bit assignment from changing the meaning of a call
+made by an older binary.
+`channel_create` rejects undefined flag bits with `EINVAL`; callers that passed
+such bits previously may have seen them stored or silently discarded.
+`interrupt_wait` likewise rejects undefined flag bits instead of ignoring them.
+Interrupt attachment calls reject flag bits outside `RTMUX_INTR_FLAGS_ALL`.
+An attachment with `EXCLUSIVE` fails with `EBUSY` when its level already has
+an attachment, and any attachment to a level holding an exclusive one fails
+with `EBUSY`; both checks and the insertion happen under one lock, and a failed
+attach leaves no interrupt object behind.
+Timer settime accepts zero (relative) or `TIMER_ABSTIME`, timer info accepts SEARCH and
+RESET_OVERRUNS, and timeout input accepts `TIMER_ABSTIME` and the eleven
+`RTMUX_TIMEOUT_*` state bits. Other bits, including internal timer state, are
+rejected.
+Timer creation also rejects undefined `sigev_notify` bits and unsupported
+event types before allocating a timer; `SIGEV_FLAG_CRITICAL` remains accepted.
+`msg_readiov` accepts only its REPLY and CURSOR option bits and rejects all
+others before claiming a message.
+`connect_flags` accepts only CLOEXEC and REVOKE_SEND in its mask and value;
+REVOKE_SEND still uses the mask as the one-way operation selector.
+Notification sends accept an 8-bit priority, the REPLACE and IF_UNIQUE bits, or
+the `-1` priority sentinel; other bits are rejected. A send with IF_UNIQUE is
+dropped, and still returns success, when no receiver is waiting and the channel
+holds an unreceived notification of the same priority, code and value with the
+same source scoid, the connection identity a receiver sees in the notification;
+connections that share one scoid share one identity. Otherwise the send
+proceeds as usual: a waiting receiver gets it, since a notification it has
+received no longer counts. The queued notification may come from any source
+with that scoid, a sigevent included. Notifications at different priorities are
+distinct, and so are a disconnect notice queued ahead of its priority and a
+terminal-signal notification. With REPLACE set as well, REPLACE wins: if a
+notification of that priority and code with the same scoid is queued, the first
+such takes the new value and the send adds no entry. The options apply to
+direct sends on a local channel only; a send over the remote IPC service
+forwards the priority alone. Timer and other sigevent notification delivery
+takes only the low 8 bits of an explicit `sigev_priority` and ignores the rest;
+`-1` still selects the receiving process's priority.
+A notification send at priority 0 fails with `EINVAL` whether it would be
+queued or handed to a waiting receiver. A send over a connection to a global
+channel fails with `ENOSYS`, as a message send there does: a global channel has
+no owning process and takes no receive. A timer, timeout or interrupt
+event aimed at one could never be delivered, so `timer_create`,
+`timer_timeout` and `interrupt_attach_event` refuse it with `EINVAL`, and
+refuse a notification over a connection that does not exist or lacks the
+send right with `EBADF`. Notifications that `msg_send_notification` sends over another
+process's connection may keep at most 256 entries queued on one channel at a
+time; a send that would queue another fails with `EAGAIN`, while one that is
+dropped by IF_UNIQUE, replaces a queued value, or folds into the identical
+notification at the tail of its priority still succeeds. A place comes back
+when a receive takes the last count of a queued notification. The cap is one
+per channel, shared by every other process: a client that fills it makes the
+sends of all other clients on that channel fail with `EAGAIN` until the owner
+receives. A per-sender cap would not bound the walk, which is what the cap is
+for. The owner's own sends, sigevent notifications (`msg_deliver_event`
+included) and kernel notifications are not counted: refusing a sigevent would
+drop an event the server or a timer owes its client (see `docs/rt-budgets.md`,
+"Notification REPLACE and IF_UNIQUE walk").
+A send over another process's connection must carry a code from
+`_NOTIFICATION_CODE_MINAVAIL` (0) to `_NOTIFICATION_CODE_MAXAVAIL` (127) and
+fails with `EINVAL` otherwise, whether it would be queued, handed to a waiting
+receiver or forwarded over remote IPC. A notification keeps its code in 8
+signed bits, and the negative codes are the kernel's (unblock, disconnect,
+death and signal notices) or the receiving process's own (roottask's process
+events), so a larger code would wrap into them. A process may still send a
+negative code to its own channel, as libc's dispatch unblock does. A
+`SIGEV_NOTIFICATION` sigevent whose connection names another process's channel
+is held to the same range: `timer_create`, `timer_timeout` and
+`interrupt_attach_event` refuse it with `EINVAL` when it is registered,
+`msg_verify_event` and `msg_deliver_event` refuse it too (the connection is
+looked up in the process of the thread the event is for, the client's for a
+server's delivery), and a timer or interrupt event whose connection has come
+to name another process's channel since is not delivered. The kernel's own
+events to roottask keep their negative codes.
+Thread creation accepts the defined detach, scheduling, scope and initial
+cancellation attribute bits, and rejects other attribute flag bits before
+creating a thread. Process contention scope remains unsupported.
+The private debug-attach call accepts 0, `_DEBUG_FLAG_RLC`, `_DEBUG_FLAG_KLC`
+or both. Its errors come in this order: `EPERM` without `RTMUX_PRIV_CAP_DEBUG`
+(from the private-call dispatch), `EINVAL` for any other flag bit, then
+`ESRCH` for a missing pid, `EINVAL` for roottask's pid, `ENOMEM` when no
+debugger object is left, and `EBUSY` for a process that already has a
+debugger or whose debugger is still being detached. Callers that passed an
+undefined bit previously had it stored, or saw `ESRCH` or `EBUSY` for it.
+`connect_attach` with `RTMUX_SIDE_CHANNEL` in its index takes the first free
+side-channel id, so the index must be exactly `RTMUX_SIDE_CHANNEL`; any other
+bit beside it fails with `EINVAL` before a connection is made, where it used
+to be dropped. Connection flags go in the flags argument.
+`connect_attach` accepts only CLOEXEC, NOSHARE and NETCON in its flags
+(`RTMUX_CONNECT_ATTACH_FLAGS_ALL`). DEAD, NONBLOCK, ASYNC and GLOBAL used to be
+accepted with no effect of their own (like any nonzero flags, they only cost a
+SYSTEM-capable caller its exemption from `RLIMIT_NOFILE`); they now fail with
+`EINVAL` before a connection is made, like any other bit. DEAD remains a flag
+the connection-info query reports, and GLOBAL one the kernel keeps on a
+global-channel connection.
+
 Capability is authority; namespace is presentation. A path, pid, uid, gid,
 global chid, or guessed integer can select a presentation object, but it cannot
 grant authority by itself. No kernel syscall grants authority through a name,
@@ -98,7 +195,7 @@ or cross-object variants must use a held capability or fail closed.
 | `__KSYS_MSG_INFO` | live transaction | Reports only live transaction metadata. |
 | `__KSYS_MSG_SEND_NOTIFICATION` | endpoint capability | Requires endpoint send authority. |
 | `__KSYS_MSG_DELIVER_EVENT` | live event target | Delivers only through validated event/notification state. |
-| `__KSYS_MSG_KEYDATA` | live transaction | Operates only on live message key data. CALCULATE needs `RTMUX_PRIV_CAP_IPC` (`EPERM` otherwise); VERIFY needs no cap, since it only checks a key against a client thread on one of the caller's own connections. |
+| `__KSYS_MSG_KEYDATA` | live transaction | Operates only on live message key data. An operation other than VERIFY or CALCULATE is `EINVAL`, ahead of the cap check. CALCULATE needs `RTMUX_PRIV_CAP_IPC` (`EPERM` otherwise); VERIFY needs no cap, since it only checks a key against a client thread on one of the caller's own connections. |
 | `__KSYS_MSG_READIOV` | live transaction | Reads iov metadata only for a live transaction. |
 | `__KSYS_MSG_RECEIVENOTIFICATIONV` | held channel | Receives notifications only on a caller-held channel. |
 | `__KSYS_MSG_VERIFY_EVENT` | live event target | Verifies caller-supplied event metadata; grants no new authority. |

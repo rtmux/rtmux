@@ -250,28 +250,6 @@ void kext_register_mm_helpers(uintptr_t *va_rover_p,
  * raw pointers.
  */
 
-struct kcall_args_stop_threads {
-    process_t *prp;
-    unsigned flags;
-    unsigned iflags;
-};
-
-/* Stop the threads of a process via the __KSYS_PRIV_STOP_THREADS slot.
- * Parameters:
- *   prp    : the target process
- *   flags  : stop flags
- *   iflags : internal flags
- */
-void stop_threads(process_t *prp, unsigned flags, unsigned iflags)
-{
-    struct kcall_args_stop_threads args = {
-        .prp = prp,
-        .flags = flags,
-        .iflags = iflags,
-    };
-    syscall_priv(__KSYS_PRIV_STOP_THREADS, &args);
-}
-
 /* 5. Dynamic-array (vector_t) helpers.
  *
  * The implementation mirrors kernel/object/vector.c; the two copies operate on

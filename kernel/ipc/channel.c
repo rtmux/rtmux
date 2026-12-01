@@ -32,6 +32,10 @@ int kdecl ksys_channel_create(thread_t *act,
     struct _cred_info cred;
     struct user_slice cap_slice;
 
+    /* Reject unknown bits before allocation and the later uint16_t cast. */
+    if (kap->flags & ~RTMUX_FLG_CHF_ALL)
+        return EINVAL;
+
     /* Per-process vec_slock guards the chvec publication and the death_chp
      * write; per-channel chp->lock initialized before publish, then held for
      * the post-publish field writes that other CPUs can see via vector_lookup.
@@ -149,6 +153,7 @@ int kdecl ksys_channel_create(thread_t *act,
     chp->destroyer = NULL;
     chp->flags = (uint16_t) kap->flags;
     chp->destroying = false;
+    chp->match_pins = 0;
 
     if (kap->flags & RTMUX_FLG_CHF_GLOBAL) {
         if (chp->reply_queue)
@@ -311,6 +316,18 @@ static void drain_force(thread_t *thp, unsigned err)
         drain_wait_claim(thp);
 }
 
+/* Let the matches at work on chp finish before it is freed (match_pins). Each
+ * pinned it under the lock before ->destroying was set, and each finds that
+ * flag on its next pass and stops. One may itself be waiting for a grace
+ * period, for which this hart has to pass a quiescent state: a synchronize
+ * waits with the hart counted as quiescent, so the wait is made of those.
+ */
+static void channel_wait_matches(channel_t *chp)
+{
+    while (__atomic_load_n(&chp->match_pins, __ATOMIC_ACQUIRE))
+        rcu_sched_synchronize();
+}
+
 /* _channel_destroy — internal variant with explicit process pointer. Used by
  * process teardown to destroy channels belonging to a dying process. 'act' is
  * still needed for KSYS_PREEMPT.
@@ -378,8 +395,7 @@ int _channel_destroy(process_t *prp, int chid_arg)
         switch (TYPE_MASK(thp->type)) {
         case TYPE_NOTIFICATION:
         case TYPE_VNOTIFICATION:
-            pril_rem(&chp->send_queue, thp);
-            object_free(chp->process, &notification_souls, thp);
+            notification_free(chp, (notification_t *) thp);
             kspinlock_unlock(&chp->lock);
             break;
         case TYPE_THREAD:
@@ -494,6 +510,7 @@ send_done:
      * a stale chp pointer to exit before recycling.
      */
     rcu_sched_synchronize();
+    channel_wait_matches(chp);
     object_free(prp, souls, chp);
 
     return EOK;
@@ -634,8 +651,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
         switch (TYPE_MASK(thp->type)) {
         case TYPE_NOTIFICATION:
         case TYPE_VNOTIFICATION:
-            pril_rem(&chp->send_queue, thp);
-            object_free(chp->process, &notification_souls, thp);
+            notification_free(chp, (notification_t *) thp);
             break;
         case TYPE_VTHREAD:
             kspinlock_unlock(&chp->lock);
@@ -832,6 +848,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
      * its memory.
      */
     rcu_sched_synchronize();
+    channel_wait_matches(chp);
     /* Release the channel entry. */
     object_free(prp, souls, chp);
 

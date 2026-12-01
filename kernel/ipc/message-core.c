@@ -148,6 +148,18 @@ void rdecl get_rcvinfo(thread_t *thp,
                        connect_t *cop,
                        struct _msg_info *rep)
 {
+    get_rcvinfo_for(get_active_thread(get_cpunum()), thp, tid, cop, rep);
+}
+
+/* get_rcvinfo for the receiving thread rcv, named by the caller: a match on a
+ * third hart fills the info of a receiver that is not the thread running it.
+ */
+void rdecl get_rcvinfo_for(const thread_t *rcv,
+                           thread_t *thp,
+                           int tid,
+                           connect_t *cop,
+                           struct _msg_info *rep)
+{
     process_t *prp;
 
 #ifndef NDEBUG
@@ -205,9 +217,15 @@ void rdecl get_rcvinfo(thread_t *thp,
     if (TYPE_MASK(thp->type) == TYPE_THREAD) {
         prp = thp->process;
 
-        if (get_active_thread(get_cpunum())->process == remote_ipc.prp &&
-            rep->chid == remote_ipc.chp->chid &&
-            (cop->flags & COF_NETCON) == 0) {
+        channel_t *rchp = __atomic_load_n(&remote_ipc.chp, __ATOMIC_ACQUIRE);
+
+        /* remote_ipc is cleared by a destroy of that channel: read it once, and
+         * take the network manager's process from that channel rather than from
+         * remote_ipc.prp, a separate store a reader on another hart can see out
+         * of step with it.
+         */
+        if (rcv && rchp && rcv->process == rchp->process &&
+            rep->chid == rchp->chid && (cop->flags & COF_NETCON) == 0) {
             if (cop->flags & COF_VCONNECT) {
                 cop = cop->un.lcl.cop;
             }
@@ -730,8 +748,7 @@ void rdecl remove_unblock(thread_t *thp, connect_t *cop, int rcvid)
             (pup->code == _NOTIFICATION_CODE_UNBLOCK) &&
             (pup->value == rcvid)) {
             /* channel_slock above serializes the queue walk + pril_rem. */
-            pril_rem(&chp->send_queue, pup);
-            object_free(chp->process, &notification_souls, pup);
+            notification_free(chp, pup);
         }
     }
     kspinlock_unlock(&chp->lock);
@@ -1002,17 +1019,28 @@ int reply_client_claim(thread_t *act,
 void msg_claim_release(channel_t *chp, thread_t *peer)
 {
     unsigned status = 0;
+    uint32_t seq = 0;
     bool wake = false;
+    bool thread = TYPE_MASK(peer->type) == TYPE_THREAD;
 
     kspinlock_lock(&chp->lock);
     ITF_CLR(peer, RTMUX_ITF_MSG_DELIVERY);
     if (peer->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) {
         ITF_CLR(peer, RTMUX_ITF_MSG_FORCE_RDY);
         status = (unsigned) KSTATUS(peer);
+        if (thread)
+            seq = thread_wake_seq(peer);
         wake = true;
     }
     kspinlock_unlock(&chp->lock);
-    if (wake)
+
+    /* Once the claim is down another thread can answer the peer, and the peer
+     * go on to another wait before the wake below: name the wait it was
+     * deferred from (a vthread soul has no wake count).
+     */
+    if (wake && thread)
+        (void) force_ready_wait(peer, status, seq);
+    else if (wake)
         force_ready(peer, status);
 }
 
@@ -1038,123 +1066,73 @@ bool rdecl thread_disown_client(thread_t *srv)
     return ended;
 }
 
-/* Send a buffered remote IPC message from a vthread to a local channel.
+/* Send a buffered remote IPC message from the remote IPC thread to a local
+ * channel.
  *
- * If a receiver is waiting, hands it the buffered message and reply- blocks the
- * active remote IPC thread; otherwise queues the send on the channel and boosts
- * the server's threads to avoid priority inversion. Parameters:
+ * The send is queued on the channel and matched with a parked receiver there
+ * (msg_channel_match), which copies the buffered message into the receiver and
+ * reply-blocks this thread (STATE_NET_REPLY) as a receive that found it queued
+ * would; with no receiver free it waits on the queue, lending its priority to
+ * the server's threads. Handing the message to a receiver found here instead,
+ * for the receiver's special return to copy from this thread's buffer, left the
+ * buffer and the connection to a copy that a wake of this thread could not stop
+ * once begun. Parameters:
  *   act  : the active remote IPC thread carrying the buffered message
  *   cop  : the connection to the local channel
  *   prio : message-driven priority
- * Return value: ENOERROR on success, or an errno (EBADF/ENXIO).
+ * Return value: ENOERROR on success, or an errno (EBADF/ENXIO/ESRCH).
  */
 int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
 {
     channel_t *chp;
-    thread_t *thp;
 
     /* Get dst channel. */
     if (!(chp = cop->channel)) {
         return EBADF;
     }
 
+    /* A network connection is the remote IPC service's own way in to a local
+     * channel, not a way for it to send itself a notification: its reply wait
+     * would be on its own channel's reply queue, which the match does not
+     * arrange (match_sender_kind_locked).
+     */
+    if (cop->flags & COF_NETCON)
+        return EINVAL;
+
     act->args.msbuff.rmsg = (void *) -1;
     act->args.msbuff.rparts = 0;
-
-    atomic_or((volatile unsigned *) &act->flags, RTMUX_FLG_THR_BUFF_MSG);
-
-    /* chp->receive_queue scan + LINKPRIL_REM under channel_slock. Released
-     * before block_and_ready (SCHED < CHANNEL rank order) and reacquired for
-     * LINKPRIL_BEG on chp->reply_queue.
-     */
-    kspinlock_lock(&chp->lock);
-    if (chp->destroying || cop->channel != chp) {
-        kspinlock_unlock(&chp->lock);
-        atomic_clr((volatile unsigned *) &act->flags, RTMUX_FLG_THR_BUFF_MSG);
-        return ESRCH;
-    }
-    thp = chp->receive_queue;
-#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
-    while ((thp) && (thp->internal_flags & RTMUX_ITF_MSG_DELIVERY)) {
-        thp = thp->next.thread;
-    }
-#endif
-    if ((thp) && !(thp->internal_flags & RTMUX_ITF_RCVNOTIFICATION)) {
-        thp->short_msg_source = act;
-        atomic_or(&thp->flags, RTMUX_FLG_THR_SHORT_MSG);
-
-        /* Indicate that there is a receiver depending on data in our thread_t
-         * object.
-         */
-        ITF_SET(act, RTMUX_ITF_SPECRET_PENDING);
-
-        SETKSTATUS(thp, -((act->tid << 16) | cop->scoid));
-
-        thp->restart = NULL;
-        if (thp->args.ri.info) {
-            thp->args.ri.cop = cop;
-            thp->args.ri.thp = act;
-            atomic_or(&thp->flags, RTMUX_FLG_THR_RCVINFO);
-        }
-        /* Unlink receive thread from the receive queue. */
-        LINKPRIL_REM(thp);
-        RECEIVER_TAKEN(thp);
-        kspinlock_unlock(&chp->lock);
-
-        /* By default the receiver runs with message driven priority: the remote
-         * sender lends prio (a NET_REPLY client, so not a request loan that a
-         * reply ends; the next receive replaces it). thp is on no queue until
-         * block_and_ready() below.
-         */
-        thread_lend_msg(
-            thp, (chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0 ? prio : 0,
-            false);
-        thread_prio_settle(thp);
-
-        /* this is not a client blocked for server, no onbehalf */
-        act->args.ms.server = 0;
-
-        /* Block the active thread and ready the receiver thread */
-        act->state =
-            STATE_NET_REPLY; /* Must be set before calling block_and_ready() */
-
-        _TRACE_TH_EMIT_STATE(act, NET_REPLY);
-        block_and_ready(thp);
-        act->blocked_on = cop;
-        IPC_BLK(act);
-
-        /* Link the now reply blocked sending thread in the reply queue.
-         *
-         * No ->destroying recheck here (unlike the send-block path below): the
-         * common wake for a reply-blocked sender is the server's
-         * ksys_msg_replyv via rcvid, independent of this channel. chp is valid
-         * across this link (RCU-sched), but that section ends once the sender
-         * context-switches away, so in the narrow window where a
-         * channel_destroy links this sender after its reply drain (channel.c)
-         * has passed, chp can be freed with the sender still linked. That stale
-         * reply_queue linkage is made memory-safe by force_ready's
-         * STATE_REPLY->RECEIVE unlink, which skips LINKPRIL_REM when the owning
-         * channel is gone (dispatch.c). The residual is liveness only: such a
-         * sender waits until its own teardown wakes it.
-         */
-        kspinlock_lock(&chp->lock);
-        LINKPRIL_BEG(chp->reply_queue, act, thread_t);
-        kspinlock_unlock(&chp->lock);
-        (void) atomic_add_value(&cop->links, 1);
-
-        return ENOERROR;
-    }
-    kspinlock_unlock(&chp->lock);
 
     if (chp->process->flags & (RTMUX_FLG_PROC_TERMING | RTMUX_FLG_PROC_ZOMBIE |
                                RTMUX_FLG_PROC_COREDUMP)) {
         return ENXIO;
     }
+
+    /* block() below reports a quiescent state for this hart, after which the
+     * kernel call's read section no longer keeps chp or cop allocated: pin the
+     * channel first (a destroy waits for its pins), or fail as a destroy under
+     * way would, and take the send's link on the connection, which the queue
+     * holds from then on and the reply drops.
+     */
+    if (!connect_link_get(cop))
+        return EBADF;
+    kspinlock_lock(&chp->lock);
+    if (cop->channel != chp || !channel_match_pin_locked(chp)) {
+        kspinlock_unlock(&chp->lock);
+        if (connect_client_drop(cop, prio))
+            connect_soul_free(cop->process, cop);
+        return ESRCH;
+    }
+    kspinlock_unlock(&chp->lock);
+    atomic_or((volatile unsigned *) &act->flags, RTMUX_FLG_THR_BUFF_MSG);
+
+    /* WAIT_PENDING covers the step from the send state to the queue: a forced
+     * wake that sees STATE_NET_SEND spins on it before it looks for the sender
+     * on the send queue.
+     */
+    ITF_SET(act, RTMUX_ITF_WAIT_PENDING);
     act->state = STATE_NET_SEND; /* Must be set before calling block() */
     _TRACE_TH_EMIT_STATE(act, NET_SEND);
     block();
-    act->blocked_on = cop;
-    IPC_BLK(act);
 
     /* pril_add on chp->send_queue under chp->lock. Recheck ->destroying in the
      * same window, mirroring the send-block guard in ksys_msg_sendv: a
@@ -1162,7 +1140,7 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
      * drains send_queue, so if we see it clear our entry is guaranteed visible
      * to that drain; if we see it set, the drain may already have passed and
      * queueing now would strand this sender forever (no receiver ever arrives
-     * on a dead channel — unlike a reply-blocked sender, nothing wakes it via
+     * on a dead channel, and unlike a reply-blocked sender nothing wakes it via
      * rcvid). block() already took act off the run queue but it is not yet on
      * send_queue, so simply re-ready it.
      */
@@ -1182,21 +1160,40 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
          * and read a spurious success from a send to a destroyed channel.
          */
         atomic_clr((volatile unsigned *) &act->flags, RTMUX_FLG_THR_BUFF_MSG);
-        act->blocked_on = NULL;
-        IPC_BLK(act);
         SETKSTATUS(act, -ESRCH);
+        cpu_smp_mb();
+        ITF_CLR(act, RTMUX_ITF_WAIT_PENDING);
         ready(act);
+        channel_match_unpin(chp);
+
+        /* The link taken above was never handed to the queue. Freed here when
+         * it was the last, now that this hart waits for nothing it holds.
+         */
+        if (connect_client_drop(cop, prio))
+            connect_soul_free(cop->process, cop);
         return ESRCH;
     }
+
+    /* blocked_on and the queue entry are published in one locked step: a path
+     * that unlinks a sender it finds blocked on cop under this lock (a priority
+     * change) must not find it before it is queued.
+     */
+    act->blocked_on = cop;
+    IPC_BLK(act);
     pril_add(&chp->send_queue, act);
     kspinlock_unlock(&chp->lock);
-    (void) atomic_add_value(&cop->links, 1);
+    cpu_smp_mb();
+    ITF_CLR(act, RTMUX_ITF_WAIT_PENDING);
 
     /* To prevent priority inversion, lend the pending send to the threads
      * serving the channel until they next receive or reply.
      */
     if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
-        channel_lend_pending(chp, prio, true);
+        channel_lend_pending(chp, prio, true, NULL);
+
+    /* Hand the send to a parked receiver, if one is free. */
+    msg_channel_match(chp);
+    channel_match_unpin(chp);
 
     return ENOERROR;
 }

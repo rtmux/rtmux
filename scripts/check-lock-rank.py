@@ -56,6 +56,9 @@ ANNOTATIONS = {
     # its dpp are kdispatch_t, whose lock is a SCHED lock.
     "LOCAL_DPP->lock": "LOCK_CLASS_SCHED",
     "dpp->lock": "LOCK_CLASS_SCHED",
+    # poison_slock (kernel/debug/poison-free.c) is declared with .class_id =
+    # LOCK_CLASS_DEBUG, a leaf around the poisoned-page and thread rings.
+    "poison_slock": "LOCK_CLASS_DEBUG",
 }
 
 # As ANNOTATIONS, for an acquire target inside one function only: a bare

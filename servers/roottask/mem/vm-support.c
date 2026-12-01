@@ -154,7 +154,12 @@ int rdecl proc_rlock_promote_adp(pid_t pid)
             CRASHCHECK((mm_mux.owner & ~RTMUX_SYNC_WAITING) !=
                        __tls()->__owner);
         }
-        tmp->rwlock_lock = _WLOCK_BIT;
+
+        /* Keep _PENDING: a writer that queued while the readers drained (a
+         * failed promotion falls back to proc_wlock_adp) is woken only by the
+         * unlock that sees it.
+         */
+        tmp->rwlock_lock = _WLOCK_BIT | (tmp->rwlock_lock & _PENDING);
         ret = 0;
     }
 
@@ -162,6 +167,24 @@ int rdecl proc_rlock_promote_adp(pid_t pid)
     r = pthread_mutex_unlock(&mm_mux);
     CRASHCHECK(r != EOK);
     return ret;
+}
+
+/* Trade the caller's read lock on a process's address space for the write lock.
+ * A promotion keeps other writers out while the readers drain; when another
+ * promotion is pending, the read lock is dropped and the write lock taken, and
+ * the address space may have changed meanwhile. The caller cannot tell which
+ * happened, so it looks up again what it found under the read lock. Parameters:
+ *   pid : process whose address-space rwlock the caller holds for reading
+ */
+void rdecl proc_rlock_upgrade_adp(pid_t pid)
+{
+    int status;
+
+    if (proc_rlock_promote_adp(pid) == 0)
+        return;
+    proc_unlock_adp(pid);
+    status = proc_wlock_adp(pid);
+    CRASHCHECK(status == -1);
 }
 
 /* Release a read or write lock on a process's address space.

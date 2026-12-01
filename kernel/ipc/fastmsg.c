@@ -53,7 +53,8 @@
 
 #define RCVINFO_ENDIAN_FLAG (0)
 
-static void fastmsg_fill_rcvinfo(thread_t *thp,
+static void fastmsg_fill_rcvinfo(const thread_t *rcv,
+                                 thread_t *thp,
                                  connect_t *cop,
                                  struct _msg_info *rep)
 {
@@ -68,7 +69,7 @@ static void fastmsg_fill_rcvinfo(thread_t *thp,
     if ((cop->flags & COF_NETCON && TYPE_MASK(thp->type) == TYPE_VTHREAD) ||
         (thp->process == remote_ipc.prp && chp && rchp &&
          chp->chid == rchp->chid && (cop->flags & COF_NETCON) == 0)) {
-        get_rcvinfo(thp, -1, cop, rep);
+        get_rcvinfo_for(rcv, thp, -1, cop, rep);
     } else {
         rep->nd = RTMUX_LOCAL_NODE;
         rep->srcnd = cop->un.lcl.nd;
@@ -519,7 +520,8 @@ static bool fastmsg_native_cap_finish_long(thread_t *sender,
     return true;
 }
 
-#define STUFF_RCVINFO(thp, cop, info) fastmsg_fill_rcvinfo(thp, cop, info)
+#define STUFF_RCVINFO(thp, cop, info) \
+    fastmsg_fill_rcvinfo(get_active_thread(get_cpunum()), thp, cop, info)
 
 /* send_queue mixes thread senders with queued notifications, and only a thread
  * has internal_flags. A notification overlays that field with its value/id, so
@@ -602,17 +604,587 @@ static inline int fastmsg_xfer(thread_t *dthp, thread_t *sthp)
     return xfermsg_bounded(dthp, sthp, 0, 0);
 }
 
-/* A stepped copy used its step up and arranged for the call to run again
- * (xfer_yield did the KCALL_RESTART): give up our own side of the transfer and
- * the claim on the peer, so that another thread can use the peer in the
- * meantime, and honor a wake that was deferred while the claim was held. The
- * caller returns ENOERROR. The cursor and the restart links stay for the
- * restarted call to resume from.
+/* End the wait of thp, a queued sender or a parked receiver that the caller has
+ * claimed, with err (force_ready_claimed), holding no other claim beside.
+ *
+ * A send holds a link on its connection, which the wake drops: when it is the
+ * last one (a sibling closed the fd meanwhile), the detach frees the connection
+ * after a grace period, waited for in place. This hart counts as quiescent
+ * while it waits, so the read section that keeps the caller's channel allocated
+ * does not hold across this call: the caller either has the channel pinned
+ * (channel_match_pin_locked) or does not use it afterwards. And as a destroy
+ * drain may be waiting for a claim of the caller's while this hart waits for
+ * that drain's hart, the caller holds none.
+ */
+static void fastmsg_end_claimed(thread_t *thp, unsigned err)
+{
+    (void) force_ready_claimed(thp, err);
+}
+
+/* A receive ended the wait of the sender it claimed (a refused send, a source
+ * fault, a deferred wake) and means to look at the queue again: it restarts, to
+ * look the channel up afresh, since the wake may have waited out the grace
+ * period that kept chp allocated (fastmsg_end_claimed).
+ */
+static int fastmsg_receive_again(thread_t *act)
+{
+    KCALL_RESTART(act);
+    act->restart = NULL;
+    return ENOERROR;
+}
+
+/* Matching a queued send with a parked receiver, without either of them.
+ *
+ * A send that finds every parked receiver claimed by other senders queues
+ * itself, and a receive that finds every queued send claimed by other receivers
+ * parks. Either is right only while the claim it stepped around goes on to a
+ * delivery. A claim can end without one (an immediate timeout, a signal or
+ * cancel restart, a refused capability transfer, a fault on one side, a step
+ * that yields), and the endpoint it held is then eligible again with a partner
+ * already waiting for it on the other queue, and nobody left to bring the two
+ * together: both stay blocked for good. Waking one of them to look again (a
+ * restart of its kernel call from another thread) cannot be made right: its
+ * arguments, its timeout, its signal state all belong to its own entry.
+ *
+ * So the pair is completed here, by whichever thread ended the claim or
+ * published an endpoint, while both stay blocked. Under chp->lock the first
+ * eligible receiver and the first eligible entry of the send queue are claimed
+ * (MSG_DELIVERY) without changing either blocked_on, so a timeout, a signal or
+ * a teardown of either is deferred to this thread (MSG_FORCE_RDY) and the
+ * channel destroy drain waits for the claims as it does for any other. The
+ * transfer runs with both blocked, and the receiver is readied only with a
+ * final result: a message, or the error that ended its wait.
+ *
+ * The matcher runs on a one-hart kernel too, where remote_ipc_msg relies on it.
+ * There force_ready does not defer to claims (CONFIG_SMP_MSGOPT), and the copy
+ * and commit rely on the kernel call not being preempted, as the send path's
+ * own copy to a waiting receiver does there.
+ *
+ * A send buffered in its sender (BUFF_MSG, at most the short-message buffer) is
+ * copied here, by the matching thread. Any other entry of the send queue is
+ * passed over: a long send needs a stepped copy that can outlast this kernel
+ * entry, and a notification or a remote send has its own completion.
+ */
+
+/* What an entry of the send queue is to the matcher. */
+enum match_kind {
+    MATCH_STOP,   /* nothing it can complete now */
+    MATCH_BOUNCE, /* an immediate reply timeout: end the send with ETIMEDOUT */
+    MATCH_BUFFERED, /* a buffered local send: copy it to the receiver */
+    MATCH_NOTIFY    /* a queued notification: hand it to the receiver */
+};
+
+/* Under chp->lock: what can be done with snd, an unclaimed thread entry of the
+ * send queue. One still queueing itself (WAIT_PENDING) matches when it is done;
+ * one without a connection is in no state to deliver and is left alone, as the
+ * receive path leaves it.
+ */
+static enum match_kind match_sender_kind_locked(const thread_t *snd)
+{
+    /* The acquire orders the reads of the sender's state, blocked_on and saved
+     * arguments after its WAIT_PENDING clear, which follows their stores.
+     */
+    if (__atomic_load_n(&snd->internal_flags, __ATOMIC_ACQUIRE) &
+        (RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_WAIT_PENDING))
+        return MATCH_STOP;
+
+    /* A thread's local send (STATE_SEND), or the remote IPC thread's send of a
+     * buffered message to a local channel (STATE_NET_SEND, remote_ipc_msg),
+     * which the receive path takes alike. A virtual thread's is not taken here:
+     * nothing creates one (ksys_msg_sendv), and its soul has no wake count and
+     * no lifetime the match could hold it by.
+     */
+    if (TYPE_MASK(snd->type) != TYPE_THREAD ||
+        (snd->state != STATE_SEND && snd->state != STATE_NET_SEND) ||
+        !snd->blocked_on)
+        return MATCH_STOP;
+
+    /* A send on a network connection waits for its reply on the remote IPC
+     * channel's reply queue, not on this one's (force_ready takes the queue
+     * from remote_ipc for it): the receive path keeps that arrangement.
+     */
+    if (((const connect_t *) snd->blocked_on)->flags & COF_NETCON)
+        return MATCH_STOP;
+    if (IMTO(snd, STATE_REPLY))
+        return MATCH_BOUNCE;
+    if (!(snd->flags & RTMUX_FLG_THR_BUFF_MSG))
+        return MATCH_STOP;
+    return MATCH_BUFFERED;
+}
+
+/* Under chp->lock: choose the pair to complete, if any. The receivers are those
+ * on the receive queue that are parked and free: one still parking
+ * (WAIT_PENDING) matches when it is done, and one claimed is someone else's.
+ * For each, in queue order, the entry is the first of the send queue, in its
+ * order, that the receiver accepts and the matcher can complete now: an entry
+ * it cannot (a long send, which needs a stepped copy that can outlast this
+ * kernel entry) is passed over rather than allowed to hide the deliverable ones
+ * queued behind it, which would stay stranded beside the parked receiver after
+ * it leaves.
+ */
+static enum match_kind match_pick_locked(channel_t *chp,
+                                         thread_t **rcvp,
+                                         thread_t **sndp)
+{
+    unsigned tried = 0; /* receiver classes whose scan found nothing */
+    thread_t *rcv, *snd;
+
+    /* Nothing to pair: return before walking either queue, so a pass with no
+     * work costs no interrupts-off time beyond the lock.
+     */
+    if (chp->destroying || !chp->receive_queue || !pril_first(&chp->send_queue))
+        return MATCH_STOP;
+    for (rcv = chp->receive_queue; rcv; rcv = rcv->next.thread) {
+        /* Acquire, as for the sender: a receiver seen with WAIT_PENDING clear
+         * is seen with the state, blocked_on and args.ri it stored before.
+         */
+        unsigned f = __atomic_load_n(&rcv->internal_flags, __ATOMIC_ACQUIRE);
+        bool sends, info;
+        unsigned cls;
+
+        if (f & (RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_WAIT_PENDING))
+            continue;
+        if (rcv->state != STATE_RECEIVE || rcv->blocked_on != chp)
+            continue;
+        sends = !(f & RTMUX_ITF_RCVNOTIFICATION);
+        info = rcv->args.ri.info != NULL;
+        cls = 1U << ((sends ? 2 : 0) | (info ? 1 : 0));
+
+        /* What a receiver accepts depends only on whether it takes sends and
+         * whether it asked for msg_info: the send queue is scanned once for
+         * each such class of free receiver, the first of the class in queue
+         * order.
+         */
+        if (tried & cls)
+            continue;
+        tried |= cls;
+
+        /* Every later receiver is of a class already scanned: once all four
+         * are, the walk ends here, so a pass is one receive-queue walk and at
+         * most four send-queue walks.
+         */
+        for (snd = pril_first(&chp->send_queue); snd; snd = snd->next.thread) {
+            unsigned type = TYPE_MASK(snd->type);
+            enum match_kind kind;
+
+            /* A notification overlays internal_flags with its payload: test its
+             * type before anything else (send_entry_claimed).
+             */
+            if (type == TYPE_NOTIFICATION) {
+                kind = MATCH_NOTIFY;
+            } else if (type == TYPE_VNOTIFICATION) {
+                /* A remote send's notification names its sending thread, whose
+                 * msg_info a receive that asked for one is given: read from
+                 * that thread while it waits on another channel, with nothing
+                 * here to tell its wait from a later one, and under the reading
+                 * hart's own credentials. Only a receive without info takes it
+                 * from here; the receive path takes the others.
+                 */
+                if (info)
+                    continue;
+                kind = MATCH_NOTIFY;
+            } else if (!sends) {
+                continue;
+            } else {
+                kind = match_sender_kind_locked(snd);
+            }
+            if (kind != MATCH_STOP) {
+                *rcvp = rcv;
+                *sndp = snd;
+                return kind;
+            }
+        }
+        if (tried == 0xfU)
+            break;
+    }
+    return MATCH_STOP;
+}
+
+/* Hand the queued notification pup to rcv, a free parked receiver, picked with
+ * it in the caller's window of chp->lock, and ready rcv. The occurrence is
+ * taken off the queue in that window, so it is this receive's whatever happens
+ * next, as the receive path takes it; its bytes are copied by rcv itself, at
+ * its special return (RTMUX_FLG_THR_NOTIFICATION), as notification_deliver does
+ * for a receiver in another address space, and a fault there is the receive's
+ * own EFAULT.
+ *
+ * No claim is needed: rcv leaves the queue with no channel named
+ * (RECEIVER_TAKEN) in the window that chose it, so a force_ready either took it
+ * off before or now leaves it to us. Entered with chp->lock held, which it
+ * drops.
+ */
+static void notification_lend(thread_t *thp, channel_t *chp, unsigned prio);
+
+static void match_deliver_notification_locked(channel_t *chp,
+                                              thread_t *rcv,
+                                              notification_t *pup)
+{
+    unsigned prio = pup->priority;
+    int code = pup->code;
+    uintptr_t value = pup->value;
+    intptr_t id = (intptr_t) pup->id;
+    uint64_t gen = pup->gen;
+
+    if (pup->terminal_signal)
+        prio |= _NOTIFICATION_PRIO_SIGNAL;
+    notification_remove(chp, pup); /* may free pup */
+    thread_set_pend_loan(rcv, channel_pending_loan_locked(chp));
+
+    LINKPRIL_REM(rcv);
+    RECEIVER_TAKEN(rcv);
+    ITF_CLR(rcv, RTMUX_ITF_RCVNOTIFICATION);
+    rcv->restart = NULL;
+    rcv->args.ri.code = (int8_t) code;
+    rcv->args.ri.value = value;
+    rcv->args.ri.id = id;
+    atomic_or(&rcv->flags, RTMUX_FLG_THR_NOTIFICATION);
+    SETKSTATUS(rcv, 0);
+    msg_notification_received(rcv, code, (int) value, gen);
+    kspinlock_unlock(&chp->lock);
+
+    /* The loan and partition the receive path gives a notification's receiver
+     * (notification_lend), for a thread that is on no queue until ready()
+     * below.
+     */
+    notification_lend(rcv, chp, prio);
+    thread_prio_settle(rcv);
+    ready(rcv);
+}
+
+/* Give up the claim on thp, which stays queued for another partner. A wake
+ * deferred to the claim meanwhile ends its wait instead, and the claim goes in
+ * the window that unlinks it (force_ready_claimed), so no rematch can serve it
+ * first. Entered and left with chp->lock held, which the caller has pinned
+ * (fastmsg_end_claimed); the caller holds no claim but thp's.
+ */
+static void match_release_locked(channel_t *chp, thread_t *thp)
+{
+    if (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) {
+        kspinlock_unlock(&chp->lock);
+        fastmsg_end_claimed(thp, 0);
+        kspinlock_lock(&chp->lock);
+        return;
+    }
+    ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY);
+}
+
+/* Copy the buffered send of snd, blocked on cop, to rcv, both claimed by the
+ * caller, and complete the exchange: rcv readied with the rcvid, snd moved to
+ * the reply queue. A refused capability transfer ends the send with its error,
+ * a fault on the receiver's side ends the receive with EFAULT, and a wake
+ * deferred to either claim before the copy ends that wait; the other one stays
+ * queued, and the caller's next pass matches it again.
+ */
+static void match_deliver_buffered(channel_t *chp,
+                                   thread_t *rcv,
+                                   thread_t *snd,
+                                   connect_t *cop)
+{
+    fastmsg_native_cap_tx_t captx;
+    uint8_t msg[sizeof(snd->args.msbuff.buff)];
+    uint32_t msglen = snd->args.msbuff.msglen;
+    struct pcpu *pc = &pcpu_array[get_cpunum()];
+    process_t *saved_as = pc->pc_as_prp;
+    process_t *rcv_as = rcv->as_prp ? rcv->as_prp : rcv->process;
+    bool abort_rcv, abort_snd, deferred;
+    struct _msg_info rep;
+    bool measured = false;
+    unsigned deferred_status = 0;
+    uint32_t deferred_seq = 0;
+    int st = 0;
+
+    /* The message is parsed, and has the installed ids written into it, in a
+     * copy: a match that is given up leaves the sender queued with its buffer
+     * as it sent it. (An all-optional transfer that does not fit clears nxfers
+     * in place, which no rollback undoes, and the next receiver might have had
+     * room.)
+     */
+    if (msglen > sizeof(msg))
+        msglen = sizeof(msg);
+    memcpy(msg, snd->args.msbuff.buff, msglen);
+
+    /* A long send that yielded part way into this receiver left its restart
+     * link here, and a cursor that would resume past the bytes about to be
+     * overwritten if this match is given up and that send comes back: cut the
+     * link, so it starts over.
+     */
+    rcv->restart = NULL;
+
+    st =
+        fastmsg_native_cap_install_buffer(snd, rcv, msg, msglen, false, &captx);
+    if (st != EOK) {
+        kspinlock_lock(&chp->lock);
+        match_release_locked(chp, rcv);
+        kspinlock_unlock(&chp->lock);
+        fastmsg_end_claimed(snd, (unsigned) st);
+        return;
+    }
+
+    /* The last point at which the match can be given up without a trace: a wake
+     * deferred to either claim so far wins (it is about the wait as it stands),
+     * and a destroy in progress gets both endpoints back on their queues for
+     * its drain. Once the receiver's memory holds the message, the ids
+     * installed for it are visible to its siblings, which can pin them, and a
+     * rollback could no longer take them back: from then on the exchange
+     * commits, as the receive and send paths commit once they have copied, and
+     * a wake deferred meanwhile is dealt with as theirs are.
+     */
+    kspinlock_lock(&chp->lock);
+    abort_rcv = (rcv->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) != 0;
+    abort_snd = (snd->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) != 0;
+    if (abort_rcv || abort_snd || chp->destroying) {
+        kspinlock_unlock(&chp->lock);
+        fastmsg_native_cap_rollback(rcv, &captx);
+        kspinlock_lock(&chp->lock);
+        match_release_locked(chp, rcv);
+        match_release_locked(chp, snd);
+        kspinlock_unlock(&chp->lock);
+        return;
+    }
+    kspinlock_unlock(&chp->lock);
+
+    /* The receiver's buffers and its info are in its own address space, made
+     * current for the copy; the caller's is put back afterwards, as the kernel
+     * call that brought us here goes on in it.
+     */
+    if (pc->pc_as_prp != rcv_as)
+        vm_ops->as(rcv_as, &pc->pc_as_prp);
+
+    /* The info goes first: it names no capability, so a fault on it is given up
+     * with nothing visible to the receiver's siblings. msglen is clamped to
+     * what the receive had room for, which it saved in args.ms.srcmsglen before
+     * it parked (args.ri does not reach it).
+     */
+    if (rcv->args.ri.info) {
+        fastmsg_fill_rcvinfo(rcv, snd, cop, &rep);
+        if (rep.msglen > rcv->args.ms.srcmsglen)
+            rep.msglen = rcv->args.ms.srcmsglen;
+
+        /* The length a copy into the vector as it was measured would give;
+         * anything else in rep.msglen was set on purpose (get_rcvinfo_for gives
+         * the network manager 0) and is not corrected below.
+         */
+        measured = rep.msglen == min_size(msglen, rcv->args.ms.srcmsglen);
+        st = fastmsg_copy_rcvinfo(rcv, rcv->args.ri.info, &rep);
+    }
+    if (!st && rcv->args.ri.rparts <= 0) {
+        st = xfer_cpy_diov(rcv, rcv->args.ri.rmsg, msg, rcv->args.ri.rparts,
+                           msglen);
+    } else if (!st) {
+        unsigned idx = 0;
+        size_t placed = 0;
+
+        /* A step of entries at a time, as fastmsg_write_own_head walks, to know
+         * how many bytes the vector took; the vector was checked when the
+         * receive parked (at most XFER_IOV_LIMIT entries, inside its boundary),
+         * and the walk is the one the receive path makes itself.
+         */
+        do {
+            st = xfer_cpy_diov_step(rcv, rcv->args.ri.rmsg, rcv->args.ri.rparts,
+                                    msg, msglen, &idx, &placed);
+        } while (st == XFER_YIELD);
+
+        /* A sibling may have changed the vector since the receive measured it:
+         * the info says what was placed (unless its length was set on purpose,
+         * above). The message is delivered by now, so a fault on this second
+         * write is the receiver's own doing and does not undo it.
+         */
+        if (!st && rcv->args.ri.info && measured && rep.msglen != placed) {
+            rep.msglen = (uint32_t) placed;
+            (void) fastmsg_copy_rcvinfo(rcv, rcv->args.ri.info, &rep);
+        }
+    }
+    if (saved_as && pc->pc_as_prp != saved_as)
+        vm_ops->as(saved_as, &pc->pc_as_prp);
+    if (st) {
+        fastmsg_native_cap_rollback(rcv, &captx);
+        (void) force_ready_claimed(rcv, EFAULT);
+        kspinlock_lock(&chp->lock);
+        match_release_locked(chp, snd);
+        kspinlock_unlock(&chp->lock);
+        return;
+    }
+
+    kspinlock_lock(&chp->lock);
+
+    /* The exchange in one window, as the receive path makes it: the sender from
+     * the send queue to the reply queue, the receiver off its queue with no
+     * channel named (RECEIVER_TAKEN, so a force_ready from now on leaves it to
+     * us), the rcvid as the receive's status, the request identity, the client
+     * links and the loans.
+     */
+    pril_rem(&chp->send_queue, snd);
+    memcpy(snd->args.msbuff.buff, msg, msglen); /* the translated ids, for
+                                                 * the server's reads
+                                                 */
+    if (snd->state == STATE_SEND) {
+        snd->state = STATE_REPLY;
+        snap_time(&snd->timestamp_last_block, 0);
+        _TRACE_TH_EMIT_STATE(snd, REPLY);
+        SETKSTATUS(rcv, (snd->tid << 16) | cop->scoid);
+        msg_request_received(rcv, snd, cop);
+    } else {
+        /* The remote IPC thread's send: a NET_REPLY client and a negative
+         * rcvid, as the receive path gives it.
+         */
+        snd->state = STATE_NET_REPLY;
+        _TRACE_TH_EMIT_STATE(snd, NET_REPLY);
+        SETKSTATUS(rcv, -((snd->tid << 16) | cop->scoid));
+    }
+    LINKPRIL_BEG(chp->reply_queue, snd, thread_t);
+    LINKPRIL_REM(rcv);
+    RECEIVER_TAKEN(rcv);
+    thread_set_pend_loan(rcv, channel_pending_loan_locked(chp));
+    rcv->restart = NULL;
+    snd->restart = NULL;
+    snd->args.ms.server = rcv;
+    rcv->client = snd;
+
+    /* The loan is made while the sender is still claimed, so a wake ending its
+     * reply wait (which ends the loan through thread_client_departed) comes
+     * after it. By default the receiver runs with message driven priority.
+     */
+    if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0) {
+        thread_lend_msg(rcv, snd->priority, true);
+        rcv->dpp = snd->dpp;
+        CRITICAL_INHERIT(rcv, snd);
+    } else {
+        thread_lend_msg(rcv, 0, false);
+    }
+
+    /* The delivery completes the receive, so it supersedes a wake deferred to
+     * the receiver's claim since the last check, as in the send path's
+     * receiver-found commit; the rcvid stored above is its status.
+     */
+    ITF_CLR(rcv, RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_MSG_FORCE_RDY);
+
+    /* Arm the sender's reply timeout while it is still claimed, as the receive
+     * path does and for the same reason, and take over a wake deferred to the
+     * claim meanwhile: it now ends the reply wait.
+     */
+    if (!(snd->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) &&
+        (snd->timeout_flags & RTMUX_TIMEOUT_REPLY)) {
+        kspinlock_unlock(&chp->lock);
+        timeout_start(snd);
+        kspinlock_lock(&chp->lock);
+    }
+    deferred = (snd->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) != 0;
+    if (deferred) {
+        ITF_CLR(snd, RTMUX_ITF_MSG_FORCE_RDY);
+        deferred_status = (unsigned) KSTATUS(snd);
+        deferred_seq = thread_wake_seq(snd);
+    }
+    ITF_CLR(snd, RTMUX_ITF_MSG_DELIVERY);
+    kspinlock_unlock(&chp->lock);
+    thread_prio_settle(rcv); /* rcv is on no queue yet */
+    ready(rcv);
+
+    /* Last, as it can drop the sender's connection link (see
+     * fastmsg_end_claimed): its reply wait ends with the wake.
+     */
+    if (deferred)
+        (void) force_ready_wait(snd, deferred_status, deferred_seq);
+}
+
+/* Match queued sends with parked receivers on chp until no pair is left that
+ * can be completed now. Each pass either delivers a send, which takes a
+ * receiver off its queue, or ends one of the two waits, so the loop ends; it
+ * goes on past a refused or bounced send so that one cannot strand a
+ * deliverable send queued behind it. Entered with chp->lock held, which it
+ * drops.
+ *
+ * The caller is in a kernel call with chp kept allocated (its connobj_rcu
+ * section); the claimed threads are kept allocated by a tthread_rcu section,
+ * and cannot leave their waits while claimed.
+ */
+static void msg_channel_match_locked(channel_t *chp)
+{
+    /* A pass can wait out a grace period (fastmsg_end_claimed, the deferred
+     * sender wake), which ends the protection the caller's read section gives
+     * chp: pin it, unless a destroy is under way, which leaves nothing to match
+     * anyway.
+     */
+    if (!channel_match_pin_locked(chp)) {
+        kspinlock_unlock(&chp->lock);
+        return;
+    }
+    rcu_read_lock(&tthread_rcu);
+    for (;;) {
+        thread_t *rcv = NULL, *snd = NULL;
+        enum match_kind kind = MATCH_STOP;
+        connect_t *cop = NULL;
+
+        kind = match_pick_locked(chp, &rcv, &snd);
+        if (kind == MATCH_STOP)
+            break;
+        if (kind == MATCH_NOTIFY) {
+            match_deliver_notification_locked(chp, rcv,
+                                              (notification_t *) (void *) snd);
+            kspinlock_lock(&chp->lock);
+            continue;
+        }
+        cop = snd->blocked_on;
+        ITF_SET(snd, RTMUX_ITF_MSG_DELIVERY);
+        if (kind == MATCH_BUFFERED)
+            ITF_SET(rcv, RTMUX_ITF_MSG_DELIVERY);
+        kspinlock_unlock(&chp->lock);
+        if (kind == MATCH_BOUNCE)
+            fastmsg_end_claimed(snd, ETIMEDOUT);
+        else
+            match_deliver_buffered(chp, rcv, snd, cop);
+        kspinlock_lock(&chp->lock);
+    }
+    kspinlock_unlock(&chp->lock);
+    rcu_read_unlock(&tthread_rcu);
+    channel_match_unpin(chp);
+}
+
+/* Match on chp after an endpoint was published on one of its queues. */
+void msg_channel_match(channel_t *chp)
+{
+    kspinlock_lock(&chp->lock);
+    msg_channel_match_locked(chp);
+}
+
+/* Give up a send or receive claim on peer, still queued on chp, without a
+ * delivery, and match what that left eligible. A wake deferred to the claim
+ * ends peer's wait first (match_release_locked), so peer is not matched over
+ * it. The caller holds no other claim, and does not use chp afterwards.
+ */
+void msg_claim_abandon(channel_t *chp, thread_t *peer)
+{
+    kspinlock_lock(&chp->lock);
+    if (channel_match_pin_locked(chp)) {
+        match_release_locked(chp, peer);
+        msg_channel_match_locked(chp);
+        channel_match_unpin(chp);
+        return;
+    }
+
+    /* A destroy is under way: its drain takes peer, and nothing is matched. The
+     * deferred wake is still owed, with chp no longer locked after it.
+     */
+    if (peer->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) {
+        kspinlock_unlock(&chp->lock);
+        fastmsg_end_claimed(peer, 0);
+        return;
+    }
+    ITF_CLR(peer, RTMUX_ITF_MSG_DELIVERY);
+    kspinlock_unlock(&chp->lock);
+}
+
+/* A stepped copy of a send or a receive used its step up and arranged for the
+ * call to run again (xfer_yield did the KCALL_RESTART): give up our own side of
+ * the transfer and the claim on the queued peer, so that another thread can use
+ * the peer in the meantime, and honor a wake that was deferred while the claim
+ * was held. The caller returns ENOERROR. The cursor and the restart links stay
+ * for the restarted call to resume from. (A reply's client is not queued; its
+ * yield gives the claim back with msg_claim_release.)
  */
 static void fastmsg_step_yield(channel_t *chp, thread_t *act, thread_t *thp)
 {
     END_SMP_XFER_SELF(act);
-    msg_claim_release(chp, thp);
+    msg_claim_abandon(chp, thp);
 }
 
 /* Whether an iov array of parts entries, which the kernel reads itself, lies
@@ -1047,14 +1619,12 @@ static int sendv_body(thread_t *act,
         /* If an immediate timeout was specified we return immediately. */
         if (IMTO(act, STATE_REPLY)) {
             atomic_clr(&sender->flags, RTMUX_FLG_THR_BUFF_MSG);
-#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
 
             /* Release the MSG_DELIVERY claim acquired at the peek before
-             * returning — thp stays on the queue, free for the next sender to
-             * pick up.
+             * returning. thp stays on the queue, and a send that queued itself
+             * while thp was claimed is matched with it now.
              */
-            ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY);
-#endif
+            msg_claim_abandon(chp, thp);
             return ETIMEDOUT;
         }
         /* Is this a long message? */
@@ -1083,26 +1653,24 @@ static int sendv_body(thread_t *act,
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
 
             if (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) {
-                /* MSG_FORCE_RDY means a deferred wakeup is queued; proceed with
-                 * force_ready and KCALL_RESTART. Drop our delivery claim and
-                 * the flag together under chp->lock first (as replyv does), so
-                 * a later claimer's FORCE_RDY is not cleared after the fact;
-                 * force_ready will LINKPRIL_REM thp under chp->lock itself.
+                /* MSG_FORCE_RDY means a deferred wakeup is queued; deliver it
+                 * and KCALL_RESTART. The claim is dropped in the window that
+                 * unlinks thp (force_ready_claimed), so no other sender can be
+                 * handed thp in between and have its message overtaken by the
+                 * wake.
                  */
-                kspinlock_lock(&chp->lock);
-                ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_MSG_FORCE_RDY);
-                kspinlock_unlock(&chp->lock);
-                force_ready(thp, (unsigned) KSTATUS(thp));
+                fastmsg_end_claimed(thp, 0);
                 KCALL_RESTART(act);
                 act->restart = 0;
                 return ENOERROR;
             }
             if (act->flags &
                 (RTMUX_FLG_THR_SIG_ACTIVE | RTMUX_FLG_THR_CANCELSELF)) {
-                /* send is a cancelation point Release MSG_DELIVERY claim —
-                 * restart will re-peek and re-claim.
+                /* send is a cancelation point. Release the MSG_DELIVERY claim:
+                 * the restart will peek and claim again, and a send queued
+                 * meanwhile behind the claim is matched with thp now.
                  */
-                ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY);
+                msg_claim_abandon(chp, thp);
                 KCALL_RESTART(act);
                 act->restart = 0;
                 return ENOERROR;
@@ -1135,10 +1703,11 @@ static int sendv_body(thread_t *act,
                     goto rcv_fault;
                 }
 
-                /* The receiver stays queued for another sender; a wake that was
-                 * deferred to this claim meanwhile is delivered.
+                /* The receiver stays queued for another sender, and is matched
+                 * with one queued behind this claim; a wake that was deferred
+                 * to the claim meanwhile is delivered first.
                  */
-                msg_claim_release(chp, thp);
+                msg_claim_abandon(chp, thp);
                 return capst.err;
             }
         } else {
@@ -1150,9 +1719,9 @@ static int sendv_body(thread_t *act,
                 sender->args.msbuff.msglen, false, &captx);
             if (xferstat) {
                 atomic_clr(&sender->flags, RTMUX_FLG_THR_BUFF_MSG);
-#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
-                ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY);
-#endif
+
+                /* Refused: the receiver stays queued, as for a long message. */
+                msg_claim_abandon(chp, thp);
                 return xferstat;
             }
             if (thp->as_prp &&
@@ -1243,7 +1812,14 @@ static int sendv_body(thread_t *act,
         if (sender == act)
             msg_request_received(thp, sender, cop);
         ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_MSG_FORCE_RDY);
+
+        /* The receiver's pending loan starts again from the queue, here under
+         * the lock, so a send or notification queued once it is dropped raises
+         * it afterwards rather than being overwritten.
+         */
+        thread_set_pend_loan(thp, channel_pending_loan_locked(chp));
         kspinlock_unlock(&chp->lock);
+        inject_send_handoff_window(thp->process);
 
         sender->args.ms.server = thp;
         thp->client = sender;
@@ -1257,13 +1833,12 @@ static int sendv_body(thread_t *act,
             !IS_SCHED_SS(sender)) {
             /* By default the receiver runs with message driven priority: the
              * sender lends its priority for the request (thp->client was set
-             * above), and nothing is queued behind it, or thp would not have
-             * been waiting. thp is on no queue, so store the effective priority
-             * directly; settle below reconciles a loan change that raced the
-             * store.
+             * above), and the pending loan set under the lock covers what is
+             * queued behind it. thp is on no queue, so store the effective
+             * priority directly; settle below reconciles a loan change that
+             * raced the store.
              */
             thread_lend_msg(thp, sender->priority, true);
-            thread_set_pend_loan(thp, 0);
             thp->priority = (uint8_t) thread_effective_prio(thp);
             thp->dpp = sender->dpp;
             CRITICAL_INHERIT(thp, sender);
@@ -1321,7 +1896,6 @@ static int sendv_body(thread_t *act,
             } else {
                 thread_lend_msg(thp, 0, false);
             }
-            thread_set_pend_loan(thp, 0);
             thread_prio_settle(thp); /* thp is on no queue yet */
             _TRACE_TH_EMIT_STATE(sender, REPLY);
 
@@ -1522,42 +2096,39 @@ static int sendv_body(thread_t *act,
      */
     cpu_smp_mb();
     ITF_CLR(sender, RTMUX_ITF_WAIT_PENDING);
+    inject_send_lend_window(chp->process);
 
-    /* To prevent priority inversion, boost all threads in the server
-     *
-     * Raise the priority of any thread that last used this channel to at least
-     * the sender's priority, but do not inherit critical-event state.
+    /* To prevent priority inversion, lend the pending send to the threads that
+     * last received on this channel until they next receive or reply, without
+     * critical-event state; the sender's partition goes along for a thread
+     * whose own may not run (channel_lend_pending). The raise is made under
+     * chp->lock and capped at the queue head, so a send received meanwhile
+     * lends nothing.
      */
-    if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0) {
-        int i;
+    if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
+        channel_lend_pending(chp, sender->priority, true, sender->dpp);
 
-        for (i = 0; i < chp->process->threads.nentries; ++i) {
-            if (VECP(thp, &chp->process->threads, i) &&
-                thp->last_chid == chp->chid) {
-                int may_run = may_thread_run(thp);
-
-                /* A loan for the pending send, whether or not another loan
-                 * already holds thp higher; it is reset when this thread next
-                 * receives or replies.
-                 */
-                if (thp->pend_loan < sender->priority) {
-                    thread_raise_pend_loan(thp, sender->priority);
-                    (void) thread_prio_update_dpp(
-                        thp, may_run ? thp->dpp : sender->dpp, 1);
-                } else {
-                    if (!may_run) {
-                        /* server threads are higher prio, but have no budget.
-                         * So inherit budget only
-                         */
-                        adjust_priority(thp, thp->priority, sender->dpp, 1);
-                    }
-                }
-            }
-        }
+    /* Deliver a send timeout that expired while arming (see the REPLY path),
+     * then match. The send is published: a receiver that was claimed when the
+     * re-check above stepped over it may have been given up since, while this
+     * sender was still WAIT_PENDING and so passed over by that release's match,
+     * and is matched now, under the lock that orders the two. The timeout comes
+     * first, as it expired before the send could be matched. Its wake drops
+     * this send's connection link, the last one if a sibling closed the fd, and
+     * the free that follows waits out the grace period that keeps chp allocated
+     * for the match: chp is pinned across both.
+     */
+    kspinlock_lock(&chp->lock);
+    if (channel_match_pin_locked(chp)) {
+        kspinlock_unlock(&chp->lock);
+        timeout_deferred_fire();
+        msg_channel_match(chp);
+        channel_match_unpin(chp);
+    } else {
+        /* A destroy is under way: nothing to match, and its drain wakes us. */
+        kspinlock_unlock(&chp->lock);
+        timeout_deferred_fire();
     }
-
-    /* Deliver a send timeout that expired while arming (see the REPLY path). */
-    timeout_deferred_fire();
 
     return ENOERROR;
 
@@ -1565,10 +2136,10 @@ send_fault:
     atomic_clr(&sender->flags, RTMUX_FLG_THR_BUFF_MSG);
 
     /* The receiver was never unlinked (the fault was on the sender's side) and
-     * stays queued for another sender: give the claim up, and deliver a wake
-     * that was deferred to it meanwhile.
+     * stays queued for another sender: give the claim up, deliver a wake that
+     * was deferred to it meanwhile, and match it with a send queued behind it.
      */
-    msg_claim_release(chp, thp);
+    msg_claim_abandon(chp, thp);
     return EFAULT;
 
 rcv_fault:
@@ -1577,20 +2148,13 @@ rcv_fault:
      */
     fastmsg_native_cap_rollback(thp, &captx);
     atomic_clr(&sender->flags, RTMUX_FLG_THR_BUFF_MSG);
-    kcall_err(thp, rcv_errno);
 
-    /* LINKPRIL_REM under chp->lock; clear MSG_DELIVERY claim INSIDE the lock
-     * (after LINKPRIL_REM) so the same race window that bites the success path
-     * can't bite here either.
+    /* End the receive with the error, the claim dropped in the window that
+     * unlinks it. A wake deferred to the claim meanwhile wins and is delivered
+     * instead, rather than leaving its status over this one and its
+     * MSG_FORCE_RDY on a thread that is no longer waiting.
      */
-    kspinlock_lock(&chp->lock);
-    LINKPRIL_REM(thp);
-    RECEIVER_TAKEN(thp);
-#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
-    ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY);
-#endif
-    kspinlock_unlock(&chp->lock);
-    ready(thp);
+    (void) force_ready_claimed(thp, (unsigned) rcv_errno);
 
     /* Restart the kernel call - same behavior as receive path */
     KCALL_RESTART(act);
@@ -1695,6 +2259,10 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
     int status;
     thread_t *thp;
 
+    if (kap->priority != -1 &&
+        ((uint32_t) kap->priority & ~RTMUX_NOTIFICATION_PRIORITY_ALL))
+        return EINVAL;
+
     /* Channel-queue exclusion stays under chp->lock; the MSG_DELIVERY claim
      * used by sendv is not needed here because notification delivery doesn't
      * reuse the receiver's reply path.
@@ -1715,12 +2283,43 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
          RTMUX_CAP_ENDPOINT_SEND) == 0)
         return EBADF;
 
-    prio = (kap->priority == -1) ? act->priority
-                                 : ((unsigned) kap->priority & 0xffU);
+    /* No notification reaches a global channel, as no message does. */
+    if (chp->flags & RTMUX_FLG_CHF_GLOBAL)
+        return ENOSYS;
+
+    /* The code is kept as 8 signed bits, and the negative ones belong to the
+     * kernel (unblock, disconnect, signal) and to the channel's own process
+     * (roottask's process events), so another process may send only codes that
+     * stay in the user range, or it could forge them.
+     */
+    if (notification_code_foreign(chp, act->process, kap->code))
+        return EINVAL;
+
+    prio = (kap->priority == -1)
+               ? act->priority
+               : ((unsigned) kap->priority & RTMUX_NOTIFICATION_PRIORITY_MASK);
+
+    /* Priority 0 is refused whichever way the notification goes, the direct
+     * hand-off to a waiting receiver below as well as the queue.
+     */
+    if (prio == 0)
+        return EINVAL;
+
+    /* Translate the public options to internal bits; REPLACE wins over
+     * IF_UNIQUE, since overwriting an equal value already leaves one entry.
+     */
+    _Static_assert(
+        (_NOTIFICATION_PRIO_CONTROL_ALL & RTMUX_NOTIFICATION_PRIORITY_ALL) == 0,
+        "internal notification bits overlap the public options");
     deliver_prio = prio;
-    if (kap->priority != -1 &&
-        ((unsigned) kap->priority & RTMUX_NOTIFICATION_REPLACE) != 0)
-        deliver_prio |= _NOTIFICATION_PRIO_REPLACE;
+    if (kap->priority != -1) {
+        unsigned opts = (unsigned) kap->priority;
+
+        if (opts & RTMUX_NOTIFICATION_REPLACE)
+            deliver_prio |= _NOTIFICATION_PRIO_REPLACE;
+        else if (opts & RTMUX_NOTIFICATION_IF_UNIQUE)
+            deliver_prio |= _NOTIFICATION_PRIO_UNIQUE;
+    }
 
     /* Notification over the remote IPC service. */
     if (chp == remote_ipc.chp) {
@@ -1848,7 +2447,10 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
                     SOUL_OVERRIDE_NONCRITICAL;
                 status = notification_deliver(
                     chp, deliver_prio, kap->code, (uintptr_t) kap->value,
-                    (intptr_t) (cop->scoid | RTMUX_SIDE_CHANNEL), 0);
+                    (intptr_t) (cop->scoid | RTMUX_SIDE_CHANNEL),
+                    chp->process != act->process
+                        ? NOTIFICATION_DELIVER_FOREIGN_FLAG
+                        : 0);
                 pcpu_array[cpu].pc_soul_alloc_override = SOUL_OVERRIDE_NONE;
             }
 
@@ -1970,7 +2572,6 @@ int kdecl ksys_msg_receivev(thread_t *act, struct kcall_args_msg_receivev *kap)
     }
 
 
-restart:
     /* Probe + claim atomic under one chp->lock window.
      *
      * The single slock acquisition does:
@@ -1985,7 +2586,7 @@ restart:
      *   - if a thread sender matches and is NOT marked IMTO: claim it
      *     via START_SMP_XFER (sets MSG_DELIVERY).  IMTO senders are
      *     left in queue unclaimed; the IMTO branch outside the slock
-     *     calls force_ready on them.
+     *     pins the sender and calls force_ready_wait on the captured wait.
      *
      * After the drop, no other receiver will pick up our notification (it's
      * removed) or our claimed sender (MSG_DELIVERY blocks them at the skip-loop
@@ -1994,8 +2595,8 @@ restart:
      *
      * force_ready is NOT callable under chp->lock: force_ready takes chp->lock
      * itself for STATE_RECEIVE / REPLY / SEND. Hence the IMTO bounce is done
-     * outside the window, with thp left visible (unclaimed) so force_ready's
-     * queue walk finds it.
+     * outside the window, with thp pinned and the captured wait sequence passed
+     * to force_ready_wait.
      */
     int notification_chosen = 0;
     int notification_code = 0;
@@ -2005,6 +2606,7 @@ restart:
     unsigned notification_priority = 0;
     thread_t *vnotification_origin = NULL;
     int imto_bounce = 0;
+    uint32_t imto_seq = 0;
 
 restart_recv:
     notification_chosen = 0;
@@ -2030,12 +2632,22 @@ restart_recv:
             /* notification_remove may free pup; locals above are the survivors
              * of the slock drop.
              */
-            notification_remove(chp->process, &chp->send_queue, pup);
+            notification_remove(chp, pup);
             /* Under chp->lock, so a send queued meanwhile raises after it. */
             thread_set_pend_loan(act, channel_pending_loan_locked(chp));
-        } else if (IMTO(thp, STATE_REPLY)) {
-            /* Don't claim — leave for force_ready outside the lock. */
-            imto_bounce = 1;
+        } else if (type == TYPE_THREAD && IMTO(thp, STATE_REPLY)) {
+            /* Only real threads arm a local timeout; vthread souls have no wake
+             * sequence or lifetime pin and must not be read as threads. Don't
+             * claim — leave for force_ready outside the lock.
+             */
+            if (tthread_pin(thp) == EOK) {
+                imto_seq = thread_wake_seq(thp);
+                imto_bounce = 1;
+            } else {
+                /* The pin count is saturated; nothing has been claimed. */
+                kspinlock_unlock(&chp->lock);
+                return EAGAIN;
+            }
         } else {
             /* Thread sender — atomic claim via MSG_DELIVERY. */
             START_SMP_XFER(act, thp);
@@ -2048,9 +2660,8 @@ restart_recv:
      * xfer fields. The sender's path (ksys_msg_sendv no-receiver branch)
      * pril_adds BEFORE unreadying, so there is a brief window where thp is on
      * send_queue with state still RUNNING — we must wait it out or the
-     * post-xfer state transition (REPLY vs NET_REPLY) routes wrong.
-     * Notification and IMTO entries don't carry a transitioning sender, so the
-     * spin only applies to the thread-sender claim case.
+     * post-xfer state transition (REPLY vs NET_REPLY) routes wrong. The IMTO
+     * case waits separately below while holding a lifetime pin.
      */
     if (thp && !notification_chosen && !imto_bounce) {
         while (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
@@ -2064,6 +2675,7 @@ restart_recv:
          * copied or installed, and look at the queue again.
          */
         if (!__atomic_load_n(&thp->blocked_on, __ATOMIC_ACQUIRE)) {
+            inject_note_queued_null(thp);
             fastmsg_step_yield(chp, act, thp);
             KCALL_RESTART(act);
             return ENOERROR;
@@ -2111,9 +2723,20 @@ restart_recv:
     }
 
     if (imto_bounce) {
-        force_ready(thp, ETIMEDOUT);
-        KSYS_PREEMPT(act, ENOERROR); /* if needed, returns ENOERROR */
-        goto restart;
+        while ((thp->internal_flags & RTMUX_ITF_WAIT_PENDING) &&
+               thread_wake_seq(thp) == imto_seq)
+            __asm__ volatile("" ::: "memory");
+        cpu_smp_mb();
+        inject_imto_bounce_stall(thp);
+        (void) force_ready_wait(thp, ETIMEDOUT,
+                                imto_seq); /* re-probe either way */
+        tthread_unpin(thp);
+
+        /* The wake can free the sender's connection and wait out the grace
+         * period that keeps chp allocated (fastmsg_end_claimed): look the
+         * channel up again.
+         */
+        return fastmsg_receive_again(act);
     }
 
     if (thp) {
@@ -2124,6 +2747,10 @@ restart_recv:
         int xferstat;
         bool deferred;
         unsigned deferred_status = 0;
+        uint32_t deferred_seq = 0;
+        uint8_t buf[sizeof(thp->args.msbuff.buff)];
+        uint32_t buflen = 0;
+        bool buffered = false;
 
         captx.hdr = NULL;
         captx.nxfers = 0;
@@ -2140,12 +2767,23 @@ restart_recv:
          * pril_rem.
          */
         if (thp->flags & RTMUX_FLG_THR_BUFF_MSG) {
-            capstat = fastmsg_native_cap_install_buffer(
-                thp, act, thp->args.msbuff.buff, thp->args.msbuff.msglen, false,
-                &captx);
+            /* Parse and translate a copy: a receive that fails after the
+             * install leaves the sender queued for another receiver, with its
+             * buffer as it sent it (an all-optional transfer that does not fit
+             * here clears nxfers, which no rollback undoes). The translated
+             * copy replaces the buffer when the exchange commits, for the
+             * server's later reads of it.
+             */
+            buflen = thp->args.msbuff.msglen;
+            if (buflen > sizeof(buf))
+                buflen = sizeof(buf);
+            memcpy(buf, thp->args.msbuff.buff, buflen);
+            buffered = true;
+            capstat = fastmsg_native_cap_install_buffer(thp, act, buf, buflen,
+                                                        false, &captx);
             if (capstat == EOK)
-                xferstat = xfer_cpy_diov(act, kap->rmsg, thp->args.msbuff.buff,
-                                         kap->rparts, thp->args.msbuff.msglen);
+                xferstat =
+                    xfer_cpy_diov(act, kap->rmsg, buf, kap->rparts, buflen);
             else
                 xferstat = 0;
         } else {
@@ -2162,23 +2800,23 @@ restart_recv:
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
             if (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) {
                 /* Sender was force_ready'd by another CPU during our xfer
-                 * (e.g., channel destroy). Drop our claim, complete the
-                 * deferred force_ready, restart.
+                 * (e.g., channel destroy). Complete the deferred force_ready,
+                 * with the claim dropped in the window that unlinks thp, and
+                 * restart.
                  */
-                kspinlock_lock(&chp->lock);
-                END_SMP_XFER(act, thp);
-                ITF_CLR(thp, RTMUX_ITF_MSG_FORCE_RDY);
-                kspinlock_unlock(&chp->lock);
-                force_ready(thp, (unsigned) KSTATUS(thp));
+                END_SMP_XFER_SELF(act);
+                fastmsg_end_claimed(thp, 0);
                 KCALL_RESTART(act);
                 act->restart = 0;
                 return ENOERROR;
             }
             if (act->flags &
                 (RTMUX_FLG_THR_SIG_ACTIVE | RTMUX_FLG_THR_CANCELSELF)) {
-                kspinlock_lock(&chp->lock);
-                END_SMP_XFER(act, thp);
-                kspinlock_unlock(&chp->lock);
+                /* thp stays queued: a receiver that parked while this one held
+                 * it is matched with it now.
+                 */
+                END_SMP_XFER_SELF(act);
+                msg_claim_abandon(chp, thp);
                 KCALL_RESTART(act);
                 act->restart = 0;
                 return ENOERROR;
@@ -2197,34 +2835,34 @@ restart_recv:
         }
 
         if (capstat != EOK) {
-            kspinlock_lock(&chp->lock);
-            END_SMP_XFER(act, thp);
-            kspinlock_unlock(&chp->lock);
-            force_ready(thp, (unsigned) capstat);
-            KSYS_PREEMPT(act, ENOERROR);
-            goto restart;
+            /* The send is refused. thp keeps the claim until the window that
+             * unlinks it, so no other receiver takes it in between and has its
+             * reply wait ended with this error instead.
+             */
+            END_SMP_XFER_SELF(act);
+            fastmsg_end_claimed(thp, (unsigned) capstat);
+            return fastmsg_receive_again(act);
         }
 
         if (xferstat) {
             fastmsg_native_cap_rollback(act, &captx);
 
-            /* Drop our claim — both fault-recovery branches below leave thp on
-             * send_queue (the send-fault branch will force_ready it; the
-             * dst-fault branch fails the receiver, with EFAULT or with EINVAL
-             * for a vector too sparse at its head, while the sender stays
-             * send-blocked).
+            /* Drop our side. A send fault ends the sender's wait, with the
+             * claim dropped in the window that unlinks it (as for a refusal
+             * above); a fault on our side fails this receive, with EFAULT or
+             * with EINVAL for a vector too sparse at its head, while the sender
+             * stays send-blocked and is matched with a receiver that parked
+             * while we held it.
              */
-            kspinlock_lock(&chp->lock);
-            END_SMP_XFER(act, thp);
-            kspinlock_unlock(&chp->lock);
+            END_SMP_XFER_SELF(act);
 
             /* Only a send fault will unblock the sender. */
             if (xferstat & XFER_SRC_FAULT) {
                 /* Let sender know it faulted and restart receive. */
-                force_ready(thp, EFAULT);
-                KSYS_PREEMPT(act, ENOERROR);
-                goto restart;
+                fastmsg_end_claimed(thp, EFAULT);
+                return fastmsg_receive_again(act);
             }
+            msg_claim_abandon(chp, thp);
 
             if (thread_disown_client(act))
                 thread_prio_defer_settle(act);
@@ -2244,6 +2882,7 @@ restart_recv:
             /* It went since the check after the claim: undo what the delivery
              * did for the receiver and start again.
              */
+            inject_note_queued_null(thp);
             fastmsg_native_cap_rollback(act, &captx);
             fastmsg_step_yield(chp, act, thp);
             KCALL_RESTART(act);
@@ -2295,6 +2934,8 @@ restart_recv:
          */
         kspinlock_lock(&chp->lock);
         pril_rem(&chp->send_queue, thp);
+        if (buffered)
+            memcpy(thp->args.msbuff.buff, buf, buflen);
         /* Under chp->lock, so a send queued meanwhile raises after it. */
         thread_set_pend_loan(act, channel_pending_loan_locked(chp));
         if (thp->state == STATE_SEND) {
@@ -2311,31 +2952,47 @@ restart_recv:
         }
         LINKPRIL_BEG(chp->reply_queue, thp, thread_t);
 
-        /* A wake that was deferred to this claim (a timeout, a signal, a
-         * teardown) still stands for the sender, which waits for a reply now:
-         * take it over here, in the window that drops the claim, and deliver it
-         * below.
-         */
-        deferred = (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) != 0;
-        if (deferred) {
-            ITF_CLR(thp, RTMUX_ITF_MSG_FORCE_RDY);
-            deferred_status = (unsigned) KSTATUS(thp);
-        }
-        END_SMP_XFER(act, thp);
-        kspinlock_unlock(&chp->lock);
-        if (deferred)
-            (void) force_ready(thp, deferred_status);
-
         /* The sender blocked in SEND before any receiver was waiting, so its
          * reply timeout was not armed (timeout_start only arms for the state
          * the thread blocks in). It is reply-blocked now: arm it, or a timed
          * wait whose server was busy at send time waits for the reply forever.
          * A sender that already armed a SEND|REPLY timeout keeps its timer
-         * (TIMEOUT_ACTIVE guard). thp is on reply_queue with WAIT_PENDING clear
-         * and no lock is held, so an expired deadline may fire inline.
+         * (TIMEOUT_ACTIVE guard).
+         *
+         * Arm it while the claim is still held. A reply then finds the sender
+         * claimed and restarts, and any other wake (a signal, a teardown, the
+         * timer itself) is deferred to the claim and taken over below, so no
+         * wake can end the wait between the arm's look at it and the timer's
+         * activation; armed after the claim is dropped, a wake on another hart
+         * could, and the arm left an active timer on a thread that had moved
+         * on, which its next __timer_timeout() trips over. The channel lock is
+         * dropped around the arm, as it ranks above the timer wheel lock, and
+         * an expired deadline fires inline: its wake is deferred to the claim
+         * like any other.
          */
-        if (!deferred && (thp->timeout_flags & RTMUX_TIMEOUT_REPLY))
+        if (!(thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) &&
+            (thp->timeout_flags & RTMUX_TIMEOUT_REPLY)) {
+            kspinlock_unlock(&chp->lock);
             timeout_start(thp);
+            kspinlock_lock(&chp->lock);
+        }
+
+        /* A wake that was deferred to this claim (a timeout, a signal, a
+         * teardown) still stands for the sender, which waits for a reply now:
+         * take it over here, in the window that drops the claim, and deliver it
+         * below. Its wake stops a timeout armed above. Once the claim is
+         * dropped a reply can end this wait and the sender start another before
+         * the delivery, so the delivery to a thread names the wait seen here.
+         */
+        deferred = (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) != 0;
+        if (deferred) {
+            ITF_CLR(thp, RTMUX_ITF_MSG_FORCE_RDY);
+            deferred_status = (unsigned) KSTATUS(thp);
+            if (TYPE_MASK(thp->type) != TYPE_VTHREAD) /* a soul has no count */
+                deferred_seq = thread_wake_seq(thp);
+        }
+        END_SMP_XFER(act, thp);
+        kspinlock_unlock(&chp->lock);
 
         /* By default the receiver runs with message driven priority. RUSH: Fix
          * for partition inheritance
@@ -2350,6 +3007,14 @@ restart_recv:
             CRITICAL_CLEAR(act);
             reply_client_priority(act, NULL, NULL);
         }
+
+        /* Last: the wake can free the sender's connection and wait out the
+         * grace period that keeps chp and thp allocated (fastmsg_end_claimed).
+         */
+        if (deferred && TYPE_MASK(thp->type) != TYPE_VTHREAD)
+            (void) force_ready_wait(thp, deferred_status, deferred_seq);
+        else if (deferred)
+            (void) force_ready(thp, deferred_status);
 
         return ENOERROR;
     }
@@ -2485,6 +3150,13 @@ restart_recv:
 
     /* Deliver a receive timeout that expired while arming. */
     timeout_deferred_fire();
+
+    /* The receiver is published. A send that was claimed when the re-check
+     * above stepped over it may have been given up since, while this receiver
+     * was still WAIT_PENDING and so passed over by that release's match: match
+     * now, under the lock that orders the two.
+     */
+    msg_channel_match(chp);
 
     /* Hardware fence AFTER the WAIT_PENDING clear to force the clear out of
      * this hart's store buffer before the kcall returns. The fence BEFORE the
@@ -2686,7 +3358,11 @@ static int msg_replyv_body(thread_t *act,
             /* Yes. Transfer the data. */
             xferstat = fastmsg_xfer(thp, act);
             if (xferstat == XFER_RESTART) {
-                fastmsg_step_yield(chp, act, thp);
+                /* thp is a reply-blocked client, not a queued endpoint: its
+                 * claim goes back as a reply claim does, with nothing to match.
+                 */
+                END_SMP_XFER_SELF(act);
+                msg_claim_release(chp, thp);
                 return ENOERROR;
             }
             /* Keep thp's claim until the success tail unlinks it. */
@@ -2697,12 +3373,12 @@ static int msg_replyv_body(thread_t *act,
                 _TRACE_COMM_EMIT_REPLY(thp, cop, thp->tid + 1);
 
                 /* it could be channel destroy: drop our claim and the flag
-                 * together under chp->lock, then complete the abort.
+                 * together under chp->lock, then complete the abort, bound to
+                 * the wait it was deferred from (msg_claim_release): once the
+                 * claim is down another server can answer the client and the
+                 * client block again before the wake.
                  */
-                kspinlock_lock(&chp->lock);
-                ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_MSG_FORCE_RDY);
-                kspinlock_unlock(&chp->lock);
-                force_ready(thp, (unsigned) KSTATUS(thp));
+                msg_claim_release(chp, thp);
                 KCALL_RESTART(act);
                 act->restart = 0;
                 return ENOERROR;

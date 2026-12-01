@@ -267,21 +267,20 @@ int kdecl ksys_connect_attach(thread_t *act,
     special = (prpc->priv_caps & RTMUX_PRIV_CAP_SYSTEM) != 0 &&
               !(prpc->flags & RTMUX_FLG_PROC_LOADING) && !kap->flags;
 
-    if ((uint32_t) kap->flags &
-        ~(RTMUX_FLG_COF_CLOEXEC | RTMUX_FLG_COF_DEAD | RTMUX_FLG_COF_NOSHARE |
-          RTMUX_FLG_COF_NETCON | RTMUX_FLG_COF_NONBLOCK | RTMUX_FLG_COF_ASYNC |
-          RTMUX_FLG_COF_GLOBAL)) {
+    if ((uint32_t) kap->flags & ~RTMUX_CONNECT_ATTACH_FLAGS_ALL) {
         /* invalid flags specified */
         CONNECT_ATTACH_RETURN(EINVAL);
     }
 
     /* Don't let them pick an index for side channels. They always get first
-     * avail.
+     * avail, so a side-channel index carries no other bit: one would have been
+     * dropped without effect (a flag passed in the wrong argument).
      */
     if (kap->index & RTMUX_SIDE_CHANNEL) {
-        kap->index = RTMUX_SIDE_CHANNEL;
-        /* Make sure they don't pick one beyond their limits. */
+        if (kap->index != RTMUX_SIDE_CHANNEL)
+            CONNECT_ATTACH_RETURN(EINVAL);
     } else if (kap->index >= prpc->rlimit_vals_soft[RLIMIT_NOFILE]) {
+        /* Make sure they don't pick one beyond their limits. */
         CONNECT_ATTACH_RETURN(EINVAL);
     }
 
@@ -1170,8 +1169,9 @@ int kdecl ksys_connect_client_info(thread_t *act,
 
 /* Get and optionally modify a connection's flags (connect_flags kcall).
  *
- * Returns the connection's previous RTMUX_FLG_COF_CLOEXEC state and, if
- * kap->mask selects it, updates the CLOEXEC flag on the slot. Parameters:
+ * Returns the previous CLOEXEC state, updates it when selected and revokes the
+ * send right when REVOKE_SEND is selected. Unknown flag bits give EINVAL.
+ * Parameters:
  *   act : the calling (active) thread
  *   kap : kcall args (target pid, coid, mask, bits)
  * Return value: ENOERROR on success (old flags in KSTATUS); an errno on
@@ -1190,6 +1190,10 @@ int kdecl ksys_connect_flags(thread_t *act,
     uint64_t coid_context;
     int cap_pinned = 0;
     bool prp_rcu;
+
+    if (((uint32_t) kap->mask | (uint32_t) kap->bits) &
+        ~RTMUX_CONNECT_FLAGS_ALL)
+        return EINVAL;
 
     if (kap->pid == act->process->pid) {
         prp = act->process;

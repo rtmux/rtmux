@@ -16,6 +16,7 @@ struct data {
     struct mm_map *mm;
     struct pa_quantum *pq;
     uintptr_t va;
+    uintptr_t init_run_start;
     int unlock_obp;
     int icache_check;
     int fresh; /* pq_init wrote pages in this reference */
@@ -24,15 +25,62 @@ struct data {
 
 #define INIT_MPW_FLAGS MPW_SYSRAM /* Might be overridden - see pq_init(). */
 
+/* The physical address of va inside the quantum run that starts at
+ * data->init_run_start, for callbacks that may get a temporary VA.
+ */
+static inline paddr_t run_paddr(const struct data *data, uintptr_t va)
+{
+    return pa_quantum_to_paddr(data->pq) + (size_t) (va - data->init_run_start);
+}
 
+
+
+/* The most a mapping zeroes between looks at whether its process is ending. */
+#define PQ_ZERO_PIECE (256 * 1024)
+
+/* Zero len bytes of physical memory at paddr for a mapping of process pid, a
+ * piece at a time. A process whose exit has begun (exit_begun, set when
+ * roottask starts an exit and by the exit's cleanup before its unmap) gets no
+ * more zeroing: its address space goes with the exit, whose unmap waits for
+ * this request's address-space lock, so zeroing on to the end of a large run
+ * would hold the end of a killed process for as long as the run takes.
+ * Parameters:
+ *   pid   : process whose mapping the pages are for
+ *   paddr : physical base of the range
+ *   len   : bytes to zero
+ *   piece : the most to zero between the looks
+ * Return value: EOK, ESRCH when pid's exit has begun, or an errno from the
+ *               zeroing.
+ */
+static int pq_zero(pid_t pid, paddr_t paddr, size_t len, size_t piece)
+{
+    while (len) {
+        size_t n = len < piece ? len : piece;
+        int rc;
+
+        /* The caller holds pid's address-space lock, not its process lock, so
+         * read the flag as the hint it is.
+         */
+        if (pid > 0 &&
+            __atomic_load_n(&root_proc(pid)->exit_begun, __ATOMIC_RELAXED))
+            return ESRCH;
+        if ((rc = kernel_page_zero(paddr, n)) != EOK)
+            return rc;
+        paddr += n;
+        len -= n;
+    }
+    return EOK;
+}
 
 /* Initialize the contents of a temporarily-mapped run of pages.
  *
- * Called from pte_temp_map with a kernel-direct-map VA covering one run of
- * physical quanta. Zeroes the pages for anonymous/shared/typed objects, or
- * reads file contents (zero-filling any trailing bss) for fd-backed objects.
- * Parameters:
- *   dst : kernel-direct-map VA of the run to initialize
+ * Called from pte_temp_map with a direct or temporary VA covering part of a
+ * physically contiguous run. Zeroes pages for anonymous/shared/typed objects,
+ * or reads file contents for fd-backed objects, zero-filling past the end of
+ * the file. A file page is the object's, shared by every mapping of the file,
+ * so the BSS tail of a private MAP_ELF mapping is not zeroed here: privatize()
+ * zeroes it in the mapping's private copy (pq_copy_run). Parameters:
+ *   dst : mapped VA of the piece to initialize
  *   len : length of the run in bytes
  *   d   : pointer to the struct data describing the mapping
  * Return value: EOK on success, or an errno on failure.
@@ -44,11 +92,14 @@ static int pq_init_run(void *dst, size_t len, void *d)
     struct pa_quantum *pq;
     path_object_t *obp;
     size_t got;
-    unsigned last_page_bss; /* bounded by page size */
-    uintptr_t end;
-    uintptr_t real_end;
+    void *piece_start = dst;
+    size_t piece_offset = (size_t) (data->va - data->init_run_start);
+    paddr_t piece_paddr = run_paddr(data, data->va);
+/* The physical address of va inside this mapped piece. */
+#define PIECE_PA(va) \
+    (piece_paddr + (size_t) ((uint8_t *) (va) - (uint8_t *) piece_start))
 
-    pq = data->pq;
+    pq = data->pq + (piece_offset >> QUANTUM_BITS);
     mm = data->mm;
     obp = mm->obj_ref->obp;
     /* RUSH3: Make more object oriented... */
@@ -63,27 +114,19 @@ static int pq_init_run(void *dst, size_t len, void *d)
             return EINVAL;
         }
 
-        /* dst is a kernel-direct-map VA returned by pte_temp_map (paddr +
-         * KERNEL_VIRT_BASE). Roottask runs in U-mode with the heap mapped
-         * PTE_U=0, so it cannot memset the kernel-direct-map directly; the
-         * zeroing is routed through the kernel_page_zero kernel extension,
-         * which runs in S-mode where the direct map is writable.
+        /* The callback can receive a temporary VA; use the quantum run to
+         * locate the physical pages passed to the kernel zeroing extension.
          */
         if (mm->mmap_flags & PROT_NOCACHE) {
             /* Chunk the zeroing: one kernel_page_zero kernel extension over the
              * full run (up to 16 MiB) would memset uncached RAM in S-mode with
              * preemption disabled for milliseconds, blowing the RT budget. 64
-             * KiB chunks bound each non-preemptible burst.
+             * KiB chunks bound each non-preemptible burst (pq_zero).
              */
-            paddr_t p = (paddr_t) VA_TO_PA(dst);
-            size_t left = len;
+            int rc = pq_zero(mm->obj_ref->pid, piece_paddr, len, 64 * 1024);
 
-            while (left) {
-                size_t chunk = left < (64 * 1024) ? left : (64 * 1024);
-                (void) kernel_page_zero(p, chunk);
-                p += chunk;
-                left -= chunk;
-            }
+            if (rc)
+                return rc;
         } else {
             void *endp;
             void *run = NULL; /* the first page of a run still to zero */
@@ -95,10 +138,10 @@ static int pq_init_run(void *dst, size_t len, void *d)
             endp = (uint8_t *) dst + len;
             do {
                 if (pa_pq_flags(pq) & PAQ_FLAG_ZEROED) {
-                    if (run &&
-                        (rc = kernel_page_zero(
-                             (paddr_t) VA_TO_PA(run),
-                             (size_t) ((uint8_t *) dst - (uint8_t *) run))))
+                    if (run && (rc = pq_zero(mm->obj_ref->pid, PIECE_PA(run),
+                                             (size_t) ((uint8_t *) dst -
+                                                       (uint8_t *) run),
+                                             PQ_ZERO_PIECE)))
                         return rc; /* the run is not zero: do not expose it */
                     run = NULL;
                 } else {
@@ -117,9 +160,10 @@ static int pq_init_run(void *dst, size_t len, void *d)
                 ++pq;
                 dst = (uint8_t *) dst + QUANTUM_SIZE;
             } while (dst < endp);
-            if (run && (rc = kernel_page_zero(
-                            (paddr_t) VA_TO_PA(run),
-                            (size_t) ((uint8_t *) endp - (uint8_t *) run))))
+            if (run &&
+                (rc = pq_zero(mm->obj_ref->pid, PIECE_PA(run),
+                              (size_t) ((uint8_t *) endp - (uint8_t *) run),
+                              PQ_ZERO_PIECE)))
                 return rc;
         }
         break;
@@ -127,16 +171,7 @@ static int pq_init_run(void *dst, size_t len, void *d)
         if (proc_thread_pool_reserve() != 0) {
             return EAGAIN;
         }
-        end = data->va + len - 1;
-        real_end = mm->end - mm->last_page_bss;
-        if (end > real_end) {
-            last_page_bss = (unsigned) (end - real_end);
-            mm->last_page_bss -= (unsigned short) last_page_bss;
-        } else {
-            last_page_bss = 0;
-        }
-        size_t read_len = len - last_page_bss;
-        got = (size_t) proc_read(obp->fdmem.fd, dst, (ssize_t) read_len,
+        got = (size_t) proc_read(obp->fdmem.fd, dst, (ssize_t) len,
                                  mm->offset + (off64_t) (data->va - mm->start));
         proc_thread_pool_reserve_done();
         if (got == (size_t) -1) {
@@ -145,22 +180,20 @@ static int pq_init_run(void *dst, size_t len, void *d)
             return errno;
         }
 
-        /* Bound against the requested length, not len: a buggy/hostile fs
-         * server returning more than asked (but <= len) would otherwise let
-         * file data spill into the trailing bss that must be zero-filled.
-         */
-        if (got > read_len) {
+        /* A buggy or hostile file server may claim more than was asked. */
+        if (got > len) {
             root_log("pq_init_run: proc_read returned %lx > %lx (fd=%d)\n",
-                     (unsigned long) got, (unsigned long) read_len,
-                     obp->fdmem.fd);
+                     (unsigned long) got, (unsigned long) len, obp->fdmem.fd);
             return EIO;
         }
-        if ((len != got) && !(pa_pq_flags(pq) & PAQ_FLAG_ZEROED)) {
-            /* Partial last page — same kernel-direct-map issue as the ANON path
-             * above; route through kernel_page_zero.
+        if (len != got) {
+            /* Past the end of the file. U-mode roottask cannot write the kernel
+             * direct map: route through kernel_page_zero.
              */
-            uintptr_t pad = (uintptr_t) dst + got;
-            (void) kernel_page_zero((paddr_t) VA_TO_PA(pad), len - got);
+            int rc = pq_zero(mm->obj_ref->pid, piece_paddr + got, len - got,
+                             PQ_ZERO_PIECE);
+            if (rc)
+                return rc;
         }
         data->icache_check = 1;
         break;
@@ -171,6 +204,7 @@ static int pq_init_run(void *dst, size_t len, void *d)
     data->va += len;
     return EOK;
 }
+#undef PIECE_PA
 
 
 /* RUSH1: Have to be more careful here. If one guy has the page RUSH1: mapped
@@ -233,6 +267,7 @@ static int pq_init(path_object_t *obp,
         }
         /* find the run of pages that need initialization; */
         data->pq = pq;
+        data->init_run_start = data->va;
         i = 0;
         for (;;) {
             ++pq;
@@ -480,7 +515,8 @@ static int pq_map(path_object_t *obp,
 /* Copy a run of source pages into freshly-mapped private storage.
  *
  * Copies from the target process's user VA into the kernel-direct-map VA of the
- * new anonymous pages, zero-filling any trailing bss. Parameters:
+ * new anonymous pages, zero-filling the trailing bss of a MAP_ELF mapping.
+ * Parameters:
  *   dst : kernel-direct-map VA of the destination run
  *   len : length of the run in bytes
  *   d   : pointer to the struct data describing the mapping
@@ -489,19 +525,21 @@ static int pq_map(path_object_t *obp,
 static int pq_copy_run(void *dst, size_t len, void *d)
 {
     struct data *data = d;
-    struct mm_map *mm;
-    size_t last_page_bss;
-    uintptr_t src;
+    struct mm_map *mm = data->mm;
+    uintptr_t src = data->va;
+    size_t copy_len = len;
     pid_t target_pid;
     int r;
 
-    mm = data->mm;
-    last_page_bss = mm->last_page_bss;
-    src = data->va;
-    data->va += len;
-    if ((data->va - 1) > (mm->end - last_page_bss)) {
-        len -= last_page_bss;
-        memset((char *) dst + len, 0, last_page_bss);
+    if ((src + len - 1) > (mm->end - mm->last_page_bss)) {
+        /* The tail is the BSS of this private copy. U-mode roottask cannot
+         * write the kernel direct map that dst points into.
+         */
+        copy_len -= mm->last_page_bss;
+        r = kernel_page_zero(run_paddr(data, src) + copy_len,
+                             mm->last_page_bss);
+        if (r != EOK)
+            return r;
     }
 
     /* src is a user VA in the TARGET process's as. In U-mode roottask the satp
@@ -512,8 +550,12 @@ static int pq_copy_run(void *dst, size_t len, void *d)
      * which remains accessible across the satp swap.
      */
     target_pid = mm->obj_ref ? mm->obj_ref->pid : 0;
-    r = as_memcpy(target_pid, (void *) src, dst, len, AS_MEMCPY_FROM_TARGET);
-    return r ? r : EOK;
+    r = as_memcpy(target_pid, (void *) src, dst, copy_len,
+                  AS_MEMCPY_FROM_TARGET);
+    if (r != EOK)
+        return r;
+    data->va = src + len;
+    return EOK;
 }
 
 
@@ -539,16 +581,16 @@ static int pq_copy(path_object_t *obp,
     int r;
 
     mm = data->mm;
-    {
-        r = pte_temp_map(mm->obj_ref->adp, data->va, pq, mm,
-                         NQUANTUM_TO_LEN(num), pq_copy_run, d);
-        if (r == EOK) {
-            do {
-                pa_pq_or_flags(pq, PAQ_FLAG_INITIALIZED);
-                ++pq;
-                --num;
-            } while (num > 0);
-        }
+    data->pq = pq;
+    data->init_run_start = data->va;
+    r = pte_temp_map(mm->obj_ref->adp, data->va, pq, mm, NQUANTUM_TO_LEN(num),
+                     pq_copy_run, d);
+    if (r == EOK) {
+        do {
+            pa_pq_or_flags(pq, PAQ_FLAG_INITIALIZED);
+            ++pq;
+            --num;
+        } while (num > 0);
     }
     return r;
 }
@@ -558,7 +600,10 @@ static int pq_copy(path_object_t *obp,
  *
  * Maps the source read-only, allocates anonymous backing store, copies the
  * contents into it, then swaps the map structures over to the new anonymous
- * object (copy-on-write fault handling). Parameters:
+ * object (copy-on-write fault handling). When the caller holds the object and
+ * no page of it is freed (ms_unmap), the object's pages stay mapped for the
+ * caller to map the copy over, so the range never reads as unmapped.
+ * Parameters:
  *   data : the struct data describing the mapping; on success data->mm
  *          is updated to the new anonymous mapping
  * Return value: EOK on success, or an errno on failure.
@@ -586,6 +631,7 @@ static int privatize(struct data *data)
     or = mm->obj_ref;
     adp = or->adp;
     obp = or->obp;
+    pid = or->pid; /* ms_unmap below may free mm and its reference */
 
 
     /* Create a readable mapping. We turn off icache_check so that pq_map()
@@ -601,21 +647,23 @@ static int privatize(struct data *data)
     data->flags &= ~(unsigned) MR_WRITE;
     orig_mmap_flags = mm->mmap_flags;
     mm->mmap_flags |= PROT_READ;
+    len = (size_t) ((data->off_end - data->off_start) + 1);
     r = memobj_pmem_walk(MPW_PHYS | MPW_SYSRAM, obp, data->off_start,
                          data->off_end, pq_map, data);
     mm->mmap_flags = orig_mmap_flags;
     if (r != EOK)
-        goto fail1;
+        goto fail2; /* earlier runs of the walk may be mapped */
     data->flags |= MR_WRITE;
 
     /* Allocate anonymous memory.  adp->anon moved to root_process_t. */
-    anon = (or->pid != 0) ? (root_proc(or->pid))->anon : NULL;
-    if (!anon)
-        goto fail1;
+    anon = (pid != 0) ? (root_proc(pid))->anon : NULL;
+    if (!anon) {
+        r = EINVAL;
+        goto fail2;
+    }
     if (ANMEM_MULTI_REFS(anon)) {
         memobj_lock(anon);
     }
-    len = (size_t) ((data->off_end - data->off_start) + 1);
 
     /* RUSH2: Assuming that we always get the same offset for the same 'start'
      */
@@ -638,9 +686,8 @@ static int privatize(struct data *data)
     if (r != EOK)
         goto fail3;
     /* Switch the map structures to the anonymous memory */
-    r = map_create(&ms, &repl_ms,
-                   (or->pid != 0) ? &(root_proc(or->pid))->map : NULL, start,
-                   len, 0, MAP_FIXED);
+    r = map_create(&ms, &repl_ms, &(root_proc(pid))->map, start, len, 0,
+                   MAP_FIXED);
     if (r != EOK)
         goto fail3;
     new = ms.first;
@@ -655,21 +702,20 @@ static int privatize(struct data *data)
     new->extra_flags = mm->extra_flags & ~(unsigned) EXTRA_FLAG_COW_LAZY;
     new->reloc = mm->reloc;
 
-    /* MAPFIELDS: copy field data from 'mm' to 'new' The as owner's pid lives on
-     * or->pid (mm_object_ref); pass it so ms_unmap's proc_lock_owner_mark /
-     * rwlock checks see the correct root_process_t. The rwlock state is
-     * per-root_process_t, so a pid=0 fallback would trip the !WLOCK CRASHCHECK
-     * in proc_lock_owner_mark.
-     */
-    pid = or->pid;
-
-    /* The reference to the anonymous object is the step that can fail (it may
-     * allocate): take it while the file mapping is still in place, so that a
-     * failed privatize leaves the process as it found it.
+    /* Take the reference first: it is the last step that can fail, and once
+     * ms_unmap has run the old mapping is gone and cannot be restored.
      */
     r = memref_add(new, anon, pid, adp, NOFD);
     if (r != EOK)
         goto fail4;
+
+    /* MAPFIELDS: copy field data from 'mm' to 'new' The as owner's pid lives on
+     * or->pid (mm_object_ref); pass it so ms_unmap's proc_lock_owner_mark /
+     * rwlock checks see the correct root_process_t. The rwlock state is
+     * per-root_process_t, so a pid=0 fallback would trip the !WLOCK CRASHCHECK
+     * in proc_lock_owner_mark. Neither ms_unmap nor map_add fails; map_create
+     * refused a range holding a special mapping, the one kind ms_unmap keeps.
+     */
     r = ms_unmap(pid, adp, &repl_ms, UNMAP_PRIVATIZE | UNMAP_NORLIMIT);
     if (r != EOK) {
         memref_del(new);
@@ -685,6 +731,7 @@ static int privatize(struct data *data)
     data->mm = ms.first;
     data->unlock_obp = ANMEM_MULTI_REFS(anon);
     data->icache_check = 1;
+    proc_pgrp_window(PGRP_WINDOW_PRIVATIZE);
     return EOK;
 
 fail4:
@@ -698,7 +745,16 @@ fail3:
         memobj_unlock(anon);
     }
 
-fail1:
+fail2:
+    /* The mapping may show the object pages mapped above, whose tail is not
+     * this mapping's zeroed BSS. Mark them (SIGBUS) as a failed growth does, or
+     * drop them; a later reference of the range (mem_offset, a retried mmap)
+     * privatizes again.
+     */
+    if (pte_bad(adp, start, start + len - 1) == EOK)
+        obp->mem.mm.flags |= MM_MEM_HAS_BAD_PAGE;
+    else
+        (void) pte_unmap(adp, start, start + len - 1, obp);
     return r;
 }
 
@@ -729,6 +785,7 @@ int memory_reference(struct mm_map **mmp,
     int r;
     struct data data;
     uintptr_t valid_end;
+    path_object_t *copied_obp = NULL; /* the object privatize copied from */
 
     mm = *mmp;
 
@@ -845,6 +902,7 @@ int memory_reference(struct mm_map **mmp,
                 r = privatize(&data);
                 if (r != EOK)
                     return r;
+                copied_obp = obp;
                 if (mm != data.mm) {
                     if (ms) {
                         map_set_update(ms, mm, data.mm);
@@ -883,6 +941,24 @@ int memory_reference(struct mm_map **mmp,
     data.va = start;
     r = memobj_pmem_walk(MPW_PHYS | MPW_SYSRAM, obp, data.off_start,
                          data.off_end, pq_map, &data);
+    if (copied_obp) {
+        /* The object's pages privatize left mapped may not stay where the walk
+         * did not map the copy: all of the range if it failed, or past where it
+         * stopped.
+         */
+        uintptr_t last = start + (uintptr_t) (data.off_end - data.off_start);
+        uintptr_t from = (r == EOK) ? data.va : start;
+
+        /* On a failure the copy's own pages before data.va go too: unmap them
+         * as the copy's, and only the rest as the object's.
+         */
+        if (r != EOK && data.va > start && data.va <= last + 1) {
+            (void) pte_unmap(or->adp, start, data.va - 1, obp);
+            from = data.va;
+        }
+        if (from <= last)
+            (void) pte_unmap(or->adp, from, last, copied_obp);
+    }
     if (r != EOK)
         goto fail1;
 

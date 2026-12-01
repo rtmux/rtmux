@@ -20,6 +20,21 @@
  *   client must leave with no notification marked queued: a stale mark kept
  *   the kernel from asking for the unblock of the client's next request, which
  *   a server that parks requests then held for good.
+ * - The hart that blocks a thread with a cancel posted looks at it once more
+ *   on its way out of the kernel. If that look is delayed until the thread has
+ *   been woken and waits again, it must leave the new wait alone even when a
+ *   later cancel has been posted for it: that cancel ends the wait itself.
+ * - A receive that bounces a sender with an immediate REPLY timeout pins it
+ *   across the unlocked bounce. It must give the pin back on every path: when
+ *   the pin cannot be taken (the receive fails with EAGAIN), after a normal
+ *   bounce, and when the sender's send ends and the thread exits while the
+ *   bounce is held. A pin kept back leaves the thread's soul unfreed, which
+ *   /sys/kstats shows.
+ * - The hart that blocks a thread on a mutex lets the mutex's lock go before
+ *   it is done with the block. If the thread is woken on another hart and
+ *   queued as a sender meanwhile, what the blocking hart does next must leave
+ *   that send alone: clearing the sender's connection left it on the queue
+ *   where no receive could take it.
  *
  * These windows are a few instructions wide, so the cases hold them open with
  * the debug fault-injection call (/bin/inject, CONFIG_DEBUG_INJECT kernels
@@ -29,15 +44,23 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
+#include <semaphore.h>
+#include <spawn.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/rtmux-core.h>
 #include <sys/states.h>
+#include <sys/storage.h>
+#include <sys/wait.h>
 
 #include "test.h"
 
@@ -46,13 +69,15 @@
 #define UNBLOCK_MS 20
 #define REPLY_STATUS 77
 #define HOLD_MS "3000" /* reply_unblock_race's hold on each side */
-#define SPIN_MS 500    /* and when its reply goes out */
+#define IMTO_HOLD_MS "10000"
+#define SPIN_MS 500 /* and when its reply goes out */
 
 struct call {
     int id;              /* the coid to send on, or the rcvid to reply to */
     int status;          /* the reply's status */
     unsigned pin_mask;   /* the replier's harts; 0 for wherever it is */
     unsigned timeout_ms; /* the send's REPLY timeout; 0 for none */
+    atomic_int *go;      /* if set, the replier spins until it is nonzero */
     atomic_int done;
     int rc, err;
 };
@@ -81,6 +106,8 @@ static void *replier_main(void *raw)
 
     if (c->pin_mask)
         (void) test_pin_mask(c->pin_mask);
+    while (c->go && !atomic_load(c->go))
+        ; /* no kernel call of its own before the reply */
     c->rc = msg_reply(c->id, c->status, &rep, 1);
     c->err = errno;
     atomic_store(&c->done, 1);
@@ -96,12 +123,16 @@ static void reply_detached_connection(const char *pid)
 {
     static const char name[] = "reply_detached_connection";
     /* The replier runs off the destroyer's hart: the stall keeps its own. */
-    struct call client = {0}, replier = {.pin_mask = 2};
+    static struct call client,
+        replier; /* a timed-out peer may still use them */
     struct stall_watch watch = {.pid = -1};
     pthread_t tc, tr;
-    int chid, coid;
+    int chid = -1, coid = -1;
     char buf[1], detail[96];
-    bool entered;
+    bool entered, have_tc = false, have_tr = false, armed = false;
+
+    client = (struct call) {0};
+    replier = (struct call) {.pin_mask = 2};
 
     if (sysconf(_SC_NPROCESSORS_ONLN) < 2) {
         test_skip(name, "needs two harts");
@@ -109,21 +140,32 @@ static void reply_detached_connection(const char *pid)
     }
     if (test_pin_mask(1) != 0 || !test_chan_open(0, &chid, &coid)) {
         test_fail(name, "pin or channel setup failed");
-        return;
+        goto out;
     }
     client.id = coid;
     if (pthread_create(&tc, NULL, client_main, &client) != 0) {
         test_fail(name, "client thread");
-        return;
+        goto out;
     }
+    have_tc = true;
+    test_receive_within((uint64_t) WAIT_MS * 1000000ULL);
     replier.id = msg_receive(chid, buf, sizeof buf, NULL);
-    if (replier.id == -1 ||
-        inject_run("stall-reply-claim", pid, STALL_MS) != 0 ||
-        stall_watch_start(&watch, "reply-claim") != 0 ||
-        pthread_create(&tr, NULL, replier_main, &replier) != 0) {
-        test_fail(name, "receive, arm or replier thread failed");
-        return;
+    if (replier.id == -1) {
+        test_fail(name, "receive failed");
+        goto out;
     }
+    /* A failed helper wait can follow a successful arm. */
+    armed = true;
+    if (inject_run("stall-reply-claim", pid, STALL_MS) != 0) {
+        test_fail(name, "arm failed");
+        goto out;
+    }
+    if (stall_watch_start(&watch, "reply-claim") != 0 ||
+        pthread_create(&tr, NULL, replier_main, &replier) != 0) {
+        test_fail(name, "watch or replier thread failed");
+        goto out;
+    }
+    have_tr = true;
 
     /* The replier is now inside its kcall, past the lookup. The destroy
      * drains the client, unpublishes the connection and clears its channel,
@@ -131,23 +173,80 @@ static void reply_detached_connection(const char *pid)
      */
     entered = stall_watch_entered(&watch);
     (void) channel_destroy(chid);
+    chid = -1;
     stall_watch_finish(&watch);
     check(entered, "reply_detached_connection stall taken",
           "the reply never reached the injected window");
     if (!wait_done(&replier) || !wait_done(&client)) {
         test_fail(name, "reply or send did not return");
-        return;
+        goto out;
     }
     (void) pthread_join(tr, NULL);
+    have_tr = false;
     (void) pthread_join(tc, NULL);
+    have_tc = false;
     check(inject_run("site-wait", "reply-detached", NULL) == 0,
           "reply_detached_connection detach seen in the window",
           "the stall timed out before the destroy cleared the channel");
+    /* Neither invalid duration nor a PID that cannot fit in the kernel's
+     * stored PID may clear the result of the preceding stall. */
+    check(inject_run("expect-invalid-reply-claim", pid, "0") == 0,
+          "reply_detached_connection invalid duration", "expected EINVAL");
+    check(inject_run("site-status", "reply-claim", NULL) == 0 &&
+              inject_run("site-status", "reply-detached", NULL) == 0,
+          "reply_detached_connection invalid duration preserves status",
+          "taken or detached status was cleared");
+    check(inject_run("expect-invalid-reply-claim", "2147483648", STALL_MS) == 0,
+          "reply_detached_connection invalid pid", "expected EINVAL");
+    check(inject_run("site-status", "reply-claim", NULL) == 0 &&
+              inject_run("site-status", "reply-detached", NULL) == 0,
+          "reply_detached_connection invalid pid preserves status",
+          "taken or detached status was cleared");
+    check(inject_run("expect-invalid-reply-claim", pid, "10001") == 0,
+          "reply_detached_connection excessive duration", "expected EINVAL");
+    check(inject_run("site-status", "reply-claim", NULL) == 0 &&
+              inject_run("site-status", "reply-detached", NULL) == 0,
+          "reply_detached_connection excessive duration preserves status",
+          "taken or detached status was cleared");
+    check(
+        inject_run("stall-reply-claim", "-18446744073709551615", "1") == 2 &&
+            inject_run("stall-reply-claim", pid, "-18446744073709551615") ==
+                2 &&
+            inject_run("stall-reply-claim", "1junk", "1") == 2 &&
+            inject_run("stall-reply-claim", pid, "1junk") == 2 &&
+            inject_run("stall-reply-claim", "18446744073709551616", "1") == 2 &&
+            inject_run("stall-reply-claim", pid, "18446744073709551616") == 2 &&
+            inject_run("site-status", "reply-claim", NULL) == 0 &&
+            inject_run("site-status", "reply-detached", NULL) == 0,
+        "reply_detached_connection malformed arms preserve status",
+        "malformed argument accepted or status cleared");
+    check(inject_run("stall-reply-claim", "2147483647", "1") == 0 &&
+              inject_run("site-status", "reply-claim", NULL) == 3 &&
+              inject_run("site-status", "reply-detached", NULL) == 3,
+          "reply_detached_connection valid rearm resets status",
+          "valid arm failed or did not reset both statuses");
     snprintf(detail, sizeof detail, "reply rc=%d errno=%d, send rc=%d errno=%d",
              replier.rc, replier.err, client.rc, client.err);
     check(replier.rc == -1 && replier.err == ESRCH && client.rc == -1, name,
           detail);
-    (void) __connect_detach((uint64_t) coid);
+out:
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    stall_watch_finish(&watch);
+    if (have_tc && wait_done(&client)) {
+        (void) pthread_join(tc, NULL);
+        have_tc = false;
+    }
+    if (have_tr && wait_done(&replier)) {
+        (void) pthread_join(tr, NULL);
+        have_tr = false;
+    }
+    if (have_tc || have_tr)
+        test_fail(name, "cleanup left a thread running");
+    else if (armed)
+        (void) inject_run("stall-reply-claim", "2147483647", "1");
+    if (coid != -1)
+        (void) __connect_detach((uint64_t) coid);
     (void) test_pin_mask(~0U);
 }
 
@@ -537,17 +636,1208 @@ out:
     (void) test_pin_mask(~0U);
 }
 
+struct imto_case {
+    int chid, coid;
+    atomic_int stage, go;
+    int first_rc, first_errno, second_rc, second_errno;
+    int receive_rc;
+};
+
+static void *imto_client(void *raw)
+{
+    struct imto_case *c = raw;
+    uint64_t immediate = 0;
+    char req = 'x', reply;
+
+    (void) test_pin_mask(4);
+    (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL,
+                           &immediate, NULL);
+    c->first_rc = msg_send(c->coid, &req, 1, &reply, 1);
+    c->first_errno = errno;
+    atomic_store(&c->stage, 1);
+    while (!atomic_load(&c->go))
+        sleep_ms(1);
+    c->second_rc = msg_send(c->coid, &req, 1, &reply, 1);
+    c->second_errno = errno;
+    atomic_store(&c->stage, 2);
+    return NULL;
+}
+
+static void *imto_held_receiver(void *raw)
+{
+    struct imto_case *c = raw;
+    char req;
+
+    (void) test_pin_mask(2);
+    c->receive_rc = msg_receive(c->chid, &req, 1, NULL);
+    if (c->receive_rc > 0)
+        (void) msg_reply(c->receive_rc, 0, NULL, 0);
+    return NULL;
+}
+
+static void *imto_other_receiver(void *raw)
+{
+    struct imto_case *c = raw;
+    char req;
+
+    (void) test_pin_mask(8);
+    test_receive_within(100000000ULL);
+    (void) msg_receive(c->chid, &req, 1, NULL);
+    return NULL;
+}
+
+/* Hold a bounce after it selects an immediate-timeout sender. Another
+ * receiver ends that wait; the sender then enters a fresh send on the same
+ * channel before the held bounce resumes.
+ */
+static void imto_bounce_rewait(const char *pid, bool fail_watch)
+{
+    static struct imto_case c;
+    struct stall_watch watch = {.pid = -1};
+    pthread_t client, held, other;
+    bool client_started = false, held_started = false, other_started = false;
+    bool armed = false, attempted = false, entered = false, ready = false;
+    bool watch_failed = false, pending = false, disarmed = false;
+    char tid[24];
+    struct timespec start, now;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+        test_skip("IMTO bounce leaves later send alone", "needs four harts");
+        return;
+    }
+    c = (struct imto_case) {.chid = -1, .coid = -1};
+    if (test_pin_mask(1) != 0 || !test_chan_open(0, &c.chid, &c.coid)) {
+        test_fail("IMTO bounce fixture", "channel or pin failed");
+        if (c.coid != -1)
+            (void) __connect_detach((uint64_t) c.coid);
+        if (c.chid != -1)
+            (void) channel_destroy(c.chid);
+        (void) test_pin_mask(~0U);
+        return;
+    }
+    client_started = pthread_create(&client, NULL, imto_client, &c) == 0;
+    if (!client_started || !test_thread_blocked(client, STATE_SEND))
+        goto out;
+    snprintf(tid, sizeof tid, "%u", (unsigned) client);
+    attempted = true; /* a failed wait may still leave the arm set */
+    armed = inject_run4("stall-imto-bounce", pid, tid, IMTO_HOLD_MS) == 0;
+    if (!armed)
+        goto out;
+    if (fail_watch)
+        pending = inject_run("imto-arm-is", pid, NULL) == 0;
+    watch_failed = stall_watch_start(&watch, fail_watch ? "no-such-site"
+                                                        : "imto-disarm") != 0;
+    if (watch_failed || fail_watch)
+        goto out;
+    (void) clock_gettime(CLOCK_MONOTONIC, &start);
+    held_started = pthread_create(&held, NULL, imto_held_receiver, &c) == 0;
+    entered = held_started && stall_watch_entered(&watch);
+    if (!entered)
+        goto out;
+    other_started = pthread_create(&other, NULL, imto_other_receiver, &c) == 0;
+    if (!other_started || !test_wait_flag(&c.stage, 1, WAIT_MS))
+        goto out;
+    (void) pthread_join(other, NULL);
+    other_started = false;
+    atomic_store(&c.go, 1);
+    ready = test_thread_blocked(client, STATE_SEND);
+    (void) clock_gettime(CLOCK_MONOTONIC, &now);
+    if ((now.tv_sec - start.tv_sec) * 1000L +
+            (now.tv_nsec - start.tv_nsec) / 1000000L >=
+        9000)
+        ready = false; /* the bounded stall may have expired */
+    stall_watch_release(&watch);
+    if (ready)
+        (void) test_wait_flag(&c.stage, 2, WAIT_MS);
+out:
+    if (!fail_watch)
+        check(armed && entered && ready, "IMTO bounce race fixture",
+              "could not hold bounce across two sends");
+    if (ready)
+        check(c.first_rc == -1 && c.first_errno == ETIMEDOUT &&
+                  atomic_load(&c.stage) == 2 && c.second_rc == 0,
+              "IMTO bounce leaves later send alone",
+              "stale bounce interrupted the second send");
+    stall_watch_release(&watch);
+    if (attempted) {
+        disarmed = inject_run("disarm-imto", NULL, NULL) == 0;
+        if (fail_watch)
+            disarmed = disarmed && inject_run("imto-disarmed", NULL, NULL) == 0;
+    }
+    if (fail_watch)
+        check(armed && pending && watch_failed && disarmed,
+              "IMTO failed watch disarms pending hold",
+              "arm, watch failure, or disarm state was incorrect");
+    else if (attempted && !disarmed)
+        test_fail("IMTO bounce cleanup", "disarm failed");
+    atomic_store(&c.go, 1);
+    (void) __connect_detach((uint64_t) c.coid);
+    (void) channel_destroy(c.chid);
+    if (other_started)
+        (void) pthread_join(other, NULL);
+    if (held_started)
+        (void) pthread_join(held, NULL);
+    if (!fail_watch && entered)
+        check(inject_run("site-status", "imto-released", NULL) == 0,
+              "IMTO disarm releases claimed hold",
+              "hold ended without observing disarm release");
+    if (client_started)
+        (void) pthread_join(client, NULL);
+    stall_watch_finish(&watch);
+    (void) test_pin_mask(~0U);
+}
+
+long ms_since(const struct timespec *start)
+{
+    struct timespec now;
+
+    (void) clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - start->tv_sec) * 1000L +
+           (now.tv_nsec - start->tv_nsec) / 1000000L;
+}
+
+/* Thread souls that no process's thread vector holds, from one /sys/kstats
+ * snapshot: a reap in flight, or a thread kept by a pin that was never given
+ * back. LONG_MIN if the snapshot cannot be read. The cases that use it start
+ * only once it is 0, so a thread kept back by a pin cannot hide behind a reap
+ * that settles meanwhile.
+ */
+static long unowned_threads(void)
+{
+    static char buf[8192];
+    long used = -1, live = -1;
+    int fd = open("/sys/kstats", O_RDONLY);
+    size_t len = 0;
+    ssize_t n = 0;
+
+    if (fd < 0)
+        return LONG_MIN;
+    while (len < sizeof buf - 1 &&
+           (n = read(fd, buf + len, sizeof buf - 1 - len)) > 0)
+        len += (size_t) n;
+    (void) close(fd);
+    if (n < 0 || len == 0)
+        return LONG_MIN;
+    buf[len] = '\0';
+    for (char *p = buf; p; p = strchr(p, '\n'), p = p ? p + 1 : NULL) {
+        if (!strncmp(p, "soul.thread.used=", 17))
+            used = strtol(p + 17, NULL, 10);
+        else if (!strncmp(p, "thread.live=", 12))
+            live = strtol(p + 12, NULL, 10);
+    }
+    return used < 0 || live < 0 ? LONG_MIN : used - live;
+}
+
+/* Whether the unowned thread count comes back to want within WAIT_MS and stays
+ * there for three samples: the kernel counts the two gauges apart, so one
+ * snapshot can be off by a thread created or reaped between them.
+ */
+static bool unowned_threads_settle(long want, long *last)
+{
+    int hits = 0;
+
+    for (int i = 0; i < WAIT_MS / 10 && hits < 3; i++) {
+        hits = (*last = unowned_threads()) == want ? hits + 1 : 0;
+        if (hits < 3)
+            sleep_ms(10);
+    }
+    return hits == 3;
+}
+
+struct pin_case {
+    int coid;
+    pthread_t self;
+    atomic_int stage, done;
+    int send_rc, send_err;
+};
+
+/* One send with an immediate REPLY timeout, so a receiver bounces it. It stays
+ * until done is set unless done starts at -1, when it exits at once.
+ */
+static void *pin_sender(void *raw)
+{
+    struct pin_case *c = raw;
+    uint64_t immediate = 0;
+    char req = 'p', reply;
+
+    (void) test_pin_mask(4);
+    (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL,
+                           &immediate, NULL);
+    c->send_rc = msg_send(c->coid, &req, 1, &reply, 1);
+    c->send_err = errno;
+    atomic_store(&c->stage, 1);
+    while (atomic_load(&c->done) == 0)
+        sleep_ms(1);
+    return NULL;
+}
+
+/* A bounce that cannot pin its immediate-timeout sender takes nothing: the
+ * receive fails with EAGAIN and the sender stays queued with its pin count
+ * untouched. Once the count is back, the bounce pins it, ends its send and
+ * gives the pin back. While the count is at its ceiling nothing may look at
+ * the sender through a call that pins it, /proc thread status among them.
+ */
+static void imto_pin_saturated(const char *pid)
+{
+    static const char name[] = "IMTO bounce gives back the sender pin";
+    static struct pin_case c;
+    bool started = false, attempted = false, saturated = false;
+    bool restored = false, queued = false, refused = false, idle = false;
+    bool bounced = false, settled = false;
+    int rc0 = 0, err0 = 0, rc1 = 0, err1 = 0;
+    long before = LONG_MIN, after = LONG_MIN;
+    int chid = -1;
+    char tid[24], buf[1], detail[160];
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3) {
+        test_skip(name, "needs three harts");
+        return;
+    }
+    c = (struct pin_case) {.coid = -1};
+    if (!unowned_threads_settle(0, &before) || test_pin_mask(1) != 0 ||
+        !test_chan_open(0, &chid, &c.coid)) {
+        test_fail(name, "kstats, pin or channel setup failed");
+        goto out;
+    }
+    started = pthread_create(&c.self, NULL, pin_sender, &c) == 0;
+    if (!started || !test_thread_blocked(c.self, STATE_SEND))
+        goto out;
+    snprintf(tid, sizeof tid, "%u", (unsigned) c.self);
+    attempted = true; /* a helper that failed may still have moved it */
+    saturated = inject_run4("pin", pid, tid, "saturate") == 0;
+    if (!saturated)
+        goto out;
+    test_receive_within(100000000ULL);
+    rc0 = msg_receive(chid, buf, sizeof buf, NULL);
+    err0 = errno;
+    refused = rc0 == -1 && err0 == EAGAIN && atomic_load(&c.stage) == 0;
+    /* The count must be exactly where it was set: no pin or unpin landed. */
+    restored = inject_run4("pin", pid, tid, "restore") == 0;
+    if (!restored)
+        goto out;
+    queued = test_thread_blocked(c.self, STATE_SEND);
+    test_receive_within(100000000ULL);
+    rc1 = msg_receive(chid, buf, sizeof buf, NULL);
+    err1 = errno;
+    /* The bounce ends the send, then the receive finds nothing and times out. */
+    bounced = rc1 == -1 && err1 == ETIMEDOUT &&
+              test_wait_flag(&c.stage, 1, WAIT_MS) && c.send_rc == -1 &&
+              c.send_err == ETIMEDOUT;
+    idle = inject_run4("pin", pid, tid, "idle") == 0;
+out:
+    if (attempted && !restored)
+        restored = inject_run4("pin", pid, tid, "restore") == 0;
+    snprintf(detail, sizeof detail,
+             "saturated %d, first receive rc=%d errno=%d, restored %d, "
+             "queued %d, second receive rc=%d errno=%d, bounced %d, idle %d",
+             saturated, rc0, err0, restored, queued, rc1, err1, bounced, idle);
+    printf("imto_pin_saturated: %s\n", detail);
+    check(saturated && refused && restored && queued,
+          "IMTO pin saturation refuses bounce", detail);
+    check(bounced && idle, name, detail);
+    /* A thread whose count is not back at 0 cannot be reaped: its reap spins
+     * until the count is 0. Leave it blocked so the later cases still run and
+     * report; this process's exit will then hang on that reap.
+     */
+    if (started &&
+        (!attempted || idle || inject_run4("pin", pid, tid, "idle") == 0)) {
+        atomic_store(&c.done, 1);
+        (void) __connect_detach((uint64_t) c.coid);
+        (void) channel_destroy(chid); /* ends a send that was never taken */
+        (void) pthread_join(c.self, NULL);
+        settled = unowned_threads_settle(before, &after);
+        snprintf(detail, sizeof detail, "unowned threads %ld -> %ld", before,
+                 after);
+        check(settled, "IMTO bounced sender is reaped", detail);
+    } else if (started) {
+        test_fail("IMTO pin cleanup", "count not shown 0: sender left unreaped");
+    } else {
+        if (c.coid != -1)
+            (void) __connect_detach((uint64_t) c.coid);
+        if (chid != -1)
+            (void) channel_destroy(chid);
+    }
+    (void) test_pin_mask(~0U);
+}
+
+struct exit_case {
+    int chid;
+    atomic_int go_held, go_other, done;
+    int other_rc, other_err;
+    struct timespec t0;
+    atomic_long woke_ms, back_ms; /* the other receiver's, from t0; -1 unset */
+};
+
+static void *exit_held_receiver(void *raw)
+{
+    struct exit_case *c = raw;
+    char req;
+
+    (void) test_pin_mask(2);
+    while (!atomic_load(&c->go_held))
+        sleep_ms(1);
+    (void) msg_receive(c->chid, &req, 1, NULL); /* ends with the channel */
+    return NULL;
+}
+
+static void *exit_other_receiver(void *raw)
+{
+    struct exit_case *c = raw;
+    char req;
+
+    (void) test_pin_mask(8);
+    while (!atomic_load(&c->go_other))
+        sleep_ms(1);
+    atomic_store(&c->woke_ms, ms_since(&c->t0));
+    test_receive_within(100000000ULL);
+    c->other_rc = msg_receive(c->chid, &req, 1, NULL);
+    c->other_err = errno;
+    atomic_store(&c->back_ms, ms_since(&c->t0));
+    while (!atomic_load(&c->done))
+        sleep_ms(1);
+    return NULL;
+}
+
+/* Hold a bounce after it pins its immediate-timeout sender, end that send from
+ * another receiver and let the sender thread start its exit while the hold
+ * lasts (its reap may then wait for the held hart). The released bounce must
+ * leave the exiting sender alone and give its pin back, so the thread's reap
+ * finishes and its soul is freed. Every thread and the
+ * inject helper start before the hold, and the helper takes the arm, waits
+ * and releases.
+ */
+static void imto_sender_exits(const char *pid)
+{
+    static const char name[] = "IMTO bounce frees a sender that exits";
+    static struct exit_case c;
+    static struct pin_case s;
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    pthread_t held, other;
+    pthread_attr_t attr;
+    bool serving = false, held_started = false, other_started = false;
+    bool armed = false, entered = false, pinned = false, ended = false;
+    bool gone = false, released = false, settled = false;
+    long before = LONG_MIN, after = LONG_MIN, gone_ms = -1, release_ms = -1;
+    int coid = -1, release_rc = -9, wait_rc = -9;
+    struct timespec held_at;
+    char detail[260];
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+        test_skip(name, "needs four harts");
+        return;
+    }
+    c = (struct exit_case) {.chid = -1, .woke_ms = -1, .back_ms = -1};
+    s = (struct pin_case) {.done = -1};
+    serving = inject_serve_start(&srv) == 0;
+    if (!serving || !unowned_threads_settle(0, &before) ||
+        test_pin_mask(1) != 0 ||
+        !test_chan_open(0, &c.chid, &coid)) {
+        test_fail(name, "helper, kstats, pin or channel setup failed");
+        goto out;
+    }
+    s.coid = coid;
+    held_started = pthread_create(&held, NULL, exit_held_receiver, &c) == 0;
+    other_started = held_started &&
+                    pthread_create(&other, NULL, exit_other_receiver, &c) == 0;
+    if (!other_started || pthread_attr_init(&attr) != 0)
+        goto out;
+    if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0 ||
+        pthread_create(&s.self, &attr, pin_sender, &s) != 0) {
+        (void) pthread_attr_destroy(&attr);
+        goto out;
+    }
+    (void) pthread_attr_destroy(&attr);
+    if (!test_thread_blocked(s.self, STATE_SEND))
+        goto out;
+    armed = true; /* a failed arm may still leave it set */
+    if (inject_serve_cmd(&srv, "stall-imto-bounce %s %u %s", pid,
+                         (unsigned) s.self, IMTO_HOLD_MS) != 0)
+        goto out;
+    atomic_store(&c.go_held, 1);
+    entered = inject_serve_cmd(&srv, "site-wait imto-bounce") == 0;
+    if (!entered)
+        goto out;
+    (void) clock_gettime(CLOCK_MONOTONIC, &held_at);
+    /* The held bounce has the sender pinned: its count is not 0 (4). */
+    pinned = inject_serve_cmd(&srv, "pin %s %u idle", pid,
+                              (unsigned) s.self) == 4;
+    /* When the other receiver woke and its receive came back, read when the
+     * detail is written and set against the release time, tell on a send that
+     * did not end a receiver that never ran during the hold (its hart was
+     * taken) from one that ran and missed the sender.
+     */
+    c.t0 = held_at;
+    atomic_store(&c.go_other, 1);
+    ended = test_wait_flag(&s.stage, 1, WAIT_MS) && s.send_rc == -1 &&
+            s.send_err == ETIMEDOUT;
+    /* Release while the sender exits. No inject query runs before the
+     * release: the sender's reap can sit under its process's vec_slock
+     * waiting for the held hart, and the query takes that lock.
+     */
+    sleep_ms(50);
+    release_rc = inject_serve_cmd(&srv, "site-release imto-bounce");
+    release_ms = ms_since(&held_at);
+    if (release_rc == 0)
+        released = (wait_rc = inject_serve_cmd(
+                        &srv, "site-wait imto-released")) == 0;
+    /* Sample the gauge only once the sender has left its vector (3): before
+     * that its soul is owned, so a pin kept back would not show yet.
+     */
+    for (int i = 0; released && !gone && i < WAIT_MS / 10; i++) {
+        gone = inject_serve_cmd(&srv, "pin %s %u idle", pid,
+                                (unsigned) s.self) == 3;
+        if (!gone)
+            sleep_ms(10);
+    }
+    gone_ms = ms_since(&held_at);
+    if (gone)
+        settled = unowned_threads_settle(before, &after);
+out:
+    /* Disarm also releases a hold that is taken; wait for it to end before
+     * the receivers are woken and reaped.
+     */
+    if (serving && armed && inject_serve_cmd(&srv, "disarm-imto") != 0)
+        test_fail("IMTO sender exit cleanup", "disarm failed");
+    /* The arm can be taken after site-wait gave up and before the disarm. */
+    if (serving && armed && !released &&
+        inject_serve_cmd(&srv, "site-status imto-bounce") == 0)
+        (void) inject_serve_cmd(&srv, "site-wait imto-released");
+    snprintf(detail, sizeof detail,
+             "held %d, pinned %d, send ended %d (other woke %ld ms, back "
+             "%ld ms), released %d (rc %d/%d at %ld ms), left vector %d (%ld "
+             "ms), unowned %ld -> %ld",
+             entered, pinned, ended, atomic_load(&c.woke_ms),
+             atomic_load(&c.back_ms), released, release_rc,
+             wait_rc, release_ms, gone, gone_ms, before, after);
+    printf("imto_sender_exits: %s\n", detail);
+    check(entered && pinned && ended && released && gone,
+          "IMTO sender exit fixture", detail);
+    if (gone)
+        check(settled, name, detail);
+    atomic_store(&c.go_held, 1);
+    atomic_store(&c.go_other, 1);
+    atomic_store(&c.done, 1);
+    if (other_started) {
+        (void) pthread_join(other, NULL);
+        printf("imto_sender_exits: other receive rc=%d errno=%d\n",
+               c.other_rc, c.other_err);
+    }
+    if (coid != -1)
+        (void) __connect_detach((uint64_t) coid);
+    if (c.chid != -1)
+        (void) channel_destroy(c.chid);
+    if (held_started)
+        (void) pthread_join(held, NULL);
+    if (srv.to >= 0)
+        inject_serve_stop(&srv);
+    (void) test_pin_mask(~0U);
+}
+
+/* Receive one message on hart 1 into c->rc; c->id is the channel. */
+static void *arm_receiver(void *raw)
+{
+    struct call *c = raw;
+    char req;
+
+    (void) test_pin_mask(2);
+    c->rc = msg_receive(c->id, &req, 1, NULL);
+    c->err = errno;
+    atomic_store(&c->done, 1);
+    return NULL;
+}
+
+static atomic_int reply_go; /* releases timeout_start_wake_race's reply */
+
+/* The sender of timeout_start_wake_race: one untimed send whose rcvid the
+ * replier reuses, then a send with a long REPLY timeout that blocks before any
+ * receiver waits, then, once the held arm is over, a new timeout. It runs
+ * alone on hart 2.
+ */
+struct arm_case {
+    int coid;
+    atomic_int stage, go;
+    int send_rc, send_err, timeout_rc, timeout_err;
+};
+
+#define ARM_REPLY_TIMEOUT_NS 20000000000ULL /* never meant to fire */
+#define ARM_REPLY_WINDOW_MS 2000 /* how long the held arm waits for the reply */
+
+static void *arm_sender(void *raw)
+{
+    struct arm_case *c = raw;
+    uint64_t ns = ARM_REPLY_TIMEOUT_NS;
+    char req = 0, rep;
+
+    (void) test_pin_mask(4);
+    (void) msg_send(c->coid, &req, 1, &rep, 1);
+    atomic_store(&c->stage, 1);
+    (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL, &ns,
+                           NULL);
+    c->send_rc = msg_send(c->coid, &req, 1, &rep, 1);
+    c->send_err = c->send_rc == -1 ? errno : 0;
+    atomic_store(&c->stage, 2);
+    /* Spin, not sleep: a nanosleep would arm this thread's own timeout and so
+     * hide one the held arm leaves active.
+     */
+    while (!atomic_load(&c->go))
+        ;
+    /* A timeout timer left active by the ended wait stops the kernel here. */
+    c->timeout_rc = __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL,
+                                    &ns, NULL);
+    c->timeout_err = errno;
+    (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    atomic_store(&c->stage, 3);
+    return NULL;
+}
+
+/* A receive that takes a sender queued before it arms the sender's REPLY
+ * timeout. Hold that arm after it has seen the sender reply-blocked, and reply
+ * to the sender from another hart meanwhile. The reply ends the wait the arm
+ * was for: once both are done no timer of the sender may be left running, so
+ * its next __timer_timeout() must find the old timer stopped.
+ */
+static void timeout_start_wake_race(const char *pid)
+{
+    static const char name[] = "timeout_start_wake_race";
+    static struct arm_case c;
+    static struct call receiver, replier;
+    struct stall_watch watch = {.pid = -1}, mark = {.pid = -1};
+    pthread_t ts, tr, tp;
+    bool have_ts = false, have_tr = false, have_tp = false, armed = false;
+    bool early = false;
+    int chid = -1, rcvid;
+    char buf[1], tid[24], detail[128];
+    struct timespec start, now;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+        test_skip(name, "needs four harts");
+        return;
+    }
+    c = (struct arm_case) {.coid = -1};
+    receiver = (struct call) {0};
+    replier = (struct call) {.pin_mask = 8, .go = &reply_go};
+    atomic_store(&reply_go, 0);
+    if (test_pin_mask(1) != 0 || !test_chan_open(0, &chid, &c.coid)) {
+        test_fail(name, "pin or channel setup failed");
+        goto out;
+    }
+    if (pthread_create(&ts, NULL, arm_sender, &c) != 0) {
+        test_fail(name, "sender thread");
+        goto out;
+    }
+    have_ts = true;
+    test_receive_within((uint64_t) WAIT_MS * 1000000ULL);
+    rcvid = msg_receive(chid, buf, sizeof buf, NULL);
+    if (rcvid <= 0 || msg_reply(rcvid, 0, buf, 1) == -1 ||
+        !test_wait_flag(&c.stage, 1, WAIT_MS) ||
+        !test_thread_blocked(ts, STATE_SEND)) {
+        test_fail(name, "first exchange or second send failed");
+        goto out;
+    }
+    snprintf(tid, sizeof tid, "%u", (unsigned) ts);
+    /* A spawn while the arm is held can wait for the held hart: start every
+     * helper process and thread first. A 1 ms hold at the reply's client
+     * lookup marks the reply as reached, just before it takes the channel
+     * lock.
+     */
+    replier.id = rcvid; /* the same sender on the same connection */
+    if (pthread_create(&tp, NULL, replier_main, &replier) != 0) {
+        test_fail(name, "replier thread");
+        goto out;
+    }
+    have_tp = true;
+    armed = true; /* a failed watch can follow a successful arm */
+    if (inject_run4("stall-timeout-start", pid, tid, IMTO_HOLD_MS) != 0 ||
+        inject_run("stall-reply-claim", pid, "1") != 0 ||
+        stall_watch_start(&watch, "timeout-start") != 0 ||
+        stall_watch_start(&mark, "reply-claim") != 0) {
+        test_fail(name, "arm or watch failed");
+        goto out;
+    }
+    receiver.id = chid;
+    (void) clock_gettime(CLOCK_MONOTONIC, &start); /* no later than the hold */
+    if (pthread_create(&tr, NULL, arm_receiver, &receiver) != 0) {
+        test_fail(name, "receiver thread");
+        goto out;
+    }
+    have_tr = true;
+    if (!stall_watch_entered(&watch)) {
+        test_fail(name, "the receive never armed the sender's timeout");
+        goto out;
+    }
+    atomic_store(&reply_go, 1);
+    if (!stall_watch_entered(&mark)) {
+        test_fail(name, "the reply never reached its client lookup");
+        goto out;
+    }
+    /* Give the reply time to end the wait while the arm is held. */
+    early = test_wait_flag(&replier.done, 1, ARM_REPLY_WINDOW_MS);
+    (void) clock_gettime(CLOCK_MONOTONIC, &now);
+    stall_watch_release(&watch);
+    if ((now.tv_sec - start.tv_sec) * 1000L +
+            (now.tv_nsec - start.tv_nsec) / 1000000L >=
+        9000) {
+        test_fail(name, "the held arm may have ended before the reply");
+        goto out;
+    }
+    if (!wait_done(&receiver) || !wait_done(&replier) ||
+        !test_wait_flag(&c.stage, 2, WAIT_MS)) {
+        test_fail(name, "receive, reply or send did not return");
+        goto out;
+    }
+    atomic_store(&c.go, 1);
+    if (!test_wait_flag(&c.stage, 3, WAIT_MS)) {
+        test_fail(name, "the sender's next timeout did not return");
+        goto out;
+    }
+    printf("  INFO  %s reply %s the held arm\n", name,
+           early ? "returned during" : "waited for");
+    snprintf(detail, sizeof detail,
+             "receive %d/%d reply %d/%d send %d/%d timeout %d/%d",
+             receiver.rc, receiver.err, replier.rc, replier.err, c.send_rc,
+             c.send_err, c.timeout_rc, c.timeout_err);
+    check(receiver.rc == rcvid && replier.rc == 0 && c.send_rc == 0 &&
+              c.timeout_rc != -1,
+          name, detail);
+out:
+    atomic_store(&c.go, 1);
+    atomic_store(&reply_go, 1);
+    stall_watch_finish(&watch);
+    stall_watch_finish(&mark);
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    if (have_tp && wait_done(&replier)) {
+        (void) pthread_join(tp, NULL);
+        have_tp = false;
+    }
+    if (have_tr && wait_done(&receiver)) {
+        (void) pthread_join(tr, NULL);
+        have_tr = false;
+    }
+    if (have_ts && test_wait_flag(&c.stage, 3, WAIT_MS)) {
+        (void) pthread_join(ts, NULL);
+        have_ts = false;
+    }
+    if (have_ts || have_tr || have_tp)
+        test_fail(name, "cleanup left a thread running");
+    else {
+        if (armed) {
+            (void) inject_run4("stall-timeout-start", "2147483647", "0", "1");
+            (void) inject_run("stall-reply-claim", "2147483647", "1");
+        }
+    }
+    if (c.coid != -1)
+        (void) __connect_detach((uint64_t) c.coid);
+    (void) test_pin_mask(~0U);
+}
+
+struct recheck_case {
+    pthread_mutex_t first; /* the first wait, held by the waker */
+    sem_t second;          /* the second wait */
+    pthread_t target;
+    atomic_int locked, unlock, spinning, ready, go, woken, fire, ended;
+    int second_rc;
+};
+
+/* The second wait is over, by its return or by a cancel. */
+static void recheck_ended(void *raw)
+{
+    atomic_store(&((struct recheck_case *) raw)->ended, 1);
+}
+
+/* The target, on hart 1 until it blocks. It takes the first cancel while
+ * it runs, so only the hart that blocks it on the mutex can see that cancel.
+ * It may then also run on hart 0, where the waker readies it: the held hart
+ * cannot run it. Once woken it forgets the first cancel, whose word its next
+ * kernel call clears, and waits on the semaphore with cancellation enabled.
+ */
+static void *recheck_target(void *raw)
+{
+    struct recheck_case *c = raw;
+
+    (void) test_pin_mask(2);
+    atomic_store(&c->ready, 1);
+    while (!atomic_load(&c->go))
+        ; /* no kernel call, so no cancellation point */
+    (void) test_pin_mask(3);
+    (void) pthread_mutex_lock(&c->first);
+    __atomic_fetch_and(&__tls()->__flags, ~(unsigned) PTHREAD_CANCEL_PENDING,
+                       __ATOMIC_ACQ_REL);
+    (void) pthread_mutex_unlock(&c->first);
+    atomic_store(&c->woken, 1);
+    pthread_cleanup_push(recheck_ended, c);
+    c->second_rc = sem_wait(&c->second);
+    pthread_cleanup_pop(1);
+    return NULL;
+}
+
+/* Holds the mutex on hart 0 until told to end the first wait, then stays
+ * until the holds are over. It spins meanwhile: an idle hart 0 could take the
+ * target from hart 1 before it blocks, and the hold would then stall the
+ * waker's only hart.
+ */
+static void *recheck_waker(void *raw)
+{
+    struct recheck_case *c = raw;
+    bool locked;
+
+    (void) test_pin_mask(1);
+    locked = pthread_mutex_lock(&c->first) == 0;
+    atomic_store(&c->locked, locked ? 1 : -1);
+    while (!atomic_load(&c->unlock))
+        ;
+    if (locked)
+        (void) pthread_mutex_unlock(&c->first);
+    while (atomic_load(&c->unlock) < 2)
+        sleep_ms(1); /* exit only after the holds */
+    return NULL;
+}
+
+/* Keeps hart 1 busy, so the hart that blocks the target goes on to run this
+ * thread and holds the recheck with interrupts enabled. An idle hart holds it
+ * with interrupts disabled, and the clock stops meanwhile.
+ */
+static void *recheck_spinner(void *raw)
+{
+    struct recheck_case *c = raw;
+
+    (void) test_pin_mask(2);
+    atomic_store(&c->spinning, 1);
+    while (atomic_load(&c->unlock) < 2)
+        ;
+    return NULL;
+}
+
+/* The second canceller, on hart 3. */
+static void *recheck_canceller(void *raw)
+{
+    struct recheck_case *c = raw;
+
+    (void) test_pin_mask(8);
+    while (!atomic_load(&c->fire))
+        sleep_ms(1);
+    if (atomic_load(&c->fire) > 0)
+        (void) pthread_cancel(c->target);
+    return NULL;
+}
+
+
+/* Hold the block recheck of a thread that blocked on a mutex with a cancel
+ * posted. Meanwhile the mutex is released, the thread waits on a semaphore,
+ * and a second cancel is held after it has posted its word and read that
+ * wait. The released recheck then finds a cancel posted and a cancellable
+ * wait, but not the wait it saw: the thread must stay in it until the held
+ * cancel ends it. Every thread and the inject helper start before the first
+ * hold, and the helper takes all arms, queries and releases: a thread or
+ * process created or reaped while a hart is held waits for it.
+ */
+static void block_recheck_rewait(const char *pid)
+{
+    static struct recheck_case c;
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    pthread_t waker, spinner, canceller;
+    bool target_started = false, waker_started = false, spinner_started = false;
+    bool canceller_started = false, serving = false;
+    bool recheck_armed = false, cancel_armed = false;
+    bool entered = false, rewaited = false, cancel_entered = false;
+    bool released = false, ready = false, timely = false, blocked = false;
+    long go_ms = -1, fire_ms = -1, end_ms = -1;
+    void *target_rc = NULL;
+    char detail[128];
+    struct timespec go_at, fire_at, release_at;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+        test_skip("stale block recheck leaves the new wait intact",
+                  "needs four harts");
+        return;
+    }
+    c = (struct recheck_case) {.second_rc = -2};
+    if (test_pin_mask(4) != 0 || pthread_mutex_init(&c.first, NULL) != 0) {
+        test_fail("block recheck race fixture", "pin or mutex failed");
+        (void) test_pin_mask(~0U);
+        return;
+    }
+    if (sem_init(&c.second, 0, 0) != 0) {
+        test_fail("block recheck race fixture", "sem_init failed");
+        (void) pthread_mutex_destroy(&c.first);
+        (void) test_pin_mask(~0U);
+        return;
+    }
+    serving = inject_serve_start(&srv) == 0;
+    if (!serving)
+        goto out;
+    waker_started = pthread_create(&waker, NULL, recheck_waker, &c) == 0;
+    if (!waker_started || !test_wait_flag(&c.locked, 1, WAIT_MS))
+        goto out;
+    spinner_started = pthread_create(&spinner, NULL, recheck_spinner, &c) == 0;
+    if (!spinner_started || !test_wait_flag(&c.spinning, 1, WAIT_MS))
+        goto out;
+    target_started = pthread_create(&c.target, NULL, recheck_target, &c) == 0;
+    canceller_started =
+        target_started &&
+        pthread_create(&canceller, NULL, recheck_canceller, &c) == 0;
+    if (!canceller_started || !test_wait_flag(&c.ready, 1, WAIT_MS))
+        goto out;
+    /* The target runs, so this cancel only posts its word for the hart that
+     * blocks the target.
+     */
+    if (pthread_cancel(c.target) != 0)
+        goto out;
+    cancel_armed = true; /* a failed arm may still leave it set */
+    if (inject_serve_cmd(&srv, "stall-cancel %s 10000", pid) != 0)
+        goto out;
+    recheck_armed = true;
+    if (inject_serve_cmd(&srv, "stall-block-recheck %s %u 10000", pid,
+                         (unsigned) c.target) != 0)
+        goto out;
+    (void) clock_gettime(CLOCK_MONOTONIC, &go_at);
+    atomic_store(&c.go, 1);
+    entered = inject_serve_cmd(&srv, "site-wait block-recheck") == 0;
+    if (!entered)
+        goto out;
+    atomic_store(&c.unlock, 1);
+    rewaited = test_wait_flag(&c.woken, 1, WAIT_MS) &&
+               test_thread_blocked(c.target, STATE_SEM);
+    if (!rewaited)
+        goto out;
+    (void) clock_gettime(CLOCK_MONOTONIC, &fire_at);
+    atomic_store(&c.fire, 1);
+    cancel_entered = inject_serve_cmd(&srv, "site-wait cancel") == 0;
+    /* Each hold ends on its own 10 s after it is taken, which is after go and
+     * fire respectively.
+     */
+    go_ms = ms_since(&go_at);
+    ready = cancel_entered && go_ms < 8000;
+    if (ready && inject_serve_cmd(&srv, "site-release block-recheck") == 0) {
+        /* Watch the wait first, in memory: the helper's replies can stall
+         * behind the reap of a target that a stale recheck canceled.
+         */
+        (void) clock_gettime(CLOCK_MONOTONIC, &release_at);
+        if (test_wait_flag(&c.ended, 1, 500))
+            end_ms = ms_since(&release_at);
+        released = inject_serve_cmd(&srv, "site-wait recheck-released") == 0;
+    }
+    if (released) {
+        blocked = !atomic_load(&c.ended);
+        fire_ms = ms_since(&fire_at);
+        timely = fire_ms < 9000; /* the cancel hold has not ended on its own */
+    }
+out:
+    if (serving) {
+        /* A hold that was never taken keeps its arm: point it elsewhere before
+         * the releases, as an arm clears the release of a hold claimed
+         * meanwhile.
+         */
+        if (recheck_armed && !entered)
+            (void) inject_serve_cmd(&srv, "stall-block-recheck 2147483647 1 1");
+        if (cancel_armed && !cancel_entered)
+            (void) inject_serve_cmd(&srv, "stall-cancel 2147483647 1");
+        (void) inject_serve_cmd(&srv, "site-release block-recheck");
+        (void) inject_serve_cmd(&srv, "site-release cancel");
+    }
+    snprintf(detail, sizeof detail,
+             "held %d, rewaited %d, cancel held %d after %ld ms, released %d, "
+             "%ld ms after fire",
+             entered, rewaited, cancel_entered, go_ms, released, fire_ms);
+    check(entered && rewaited && released && timely,
+          "block recheck race fixture", detail);
+    if (released && timely) {
+        snprintf(detail, sizeof detail,
+                 "second wait %s (%ld ms after release), %ld ms after go, "
+                 "%ld ms after fire",
+                 blocked ? "held" : "ended before the later cancel", end_ms,
+                 go_ms, fire_ms);
+        printf("block_recheck_rewait: %s\n", detail);
+        check(blocked, "stale block recheck leaves the new wait intact",
+              detail);
+    }
+    atomic_store(&c.go, 1);
+    atomic_store(&c.unlock, 2);
+    if (canceller_started) {
+        if (!atomic_load(&c.fire))
+            atomic_store(&c.fire, -1);
+        (void) pthread_join(canceller, NULL);
+    }
+    if (target_started) {
+        if (!cancel_entered) {
+            (void) test_wait_flag(&c.woken, 1, WAIT_MS);
+            (void) sem_post(&c.second);
+        }
+        (void) pthread_join(c.target, &target_rc);
+    }
+    if (spinner_started)
+        (void) pthread_join(spinner, NULL);
+    if (waker_started)
+        (void) pthread_join(waker, NULL);
+    if (released)
+        check(target_rc == PTHREAD_CANCELED && c.second_rc == -2,
+              "later cancel ends the new wait",
+              "the target did not exit canceled from its second wait");
+    if (srv.to >= 0)
+        inject_serve_stop(&srv);
+    (void) sem_destroy(&c.second);
+    (void) pthread_mutex_destroy(&c.first);
+    (void) test_pin_mask(~0U);
+}
+
+struct release_case {
+    pthread_mutex_t lock; /* the first wait, held by the waker */
+    pthread_t target;
+    int coid;
+    atomic_int locked, unlock, spinning, ready, go, sent;
+    int send_rc;
+};
+
+/* The target, on hart 1 until it blocks on the mutex. Woken by the waker on
+ * hart 0, it runs there while hart 1 is held in the block, and sends on a
+ * channel nobody receives on yet: it is a queued sender before the held hart
+ * leaves its block of the mutex wait.
+ */
+static void *release_target(void *raw)
+{
+    struct release_case *c = raw;
+    char req = 'b', rep = 0;
+
+    (void) test_pin_mask(2);
+    atomic_store(&c->ready, 1);
+    while (!atomic_load(&c->go))
+        ;
+    (void) test_pin_mask(3);
+    (void) pthread_mutex_lock(&c->lock);
+    (void) pthread_mutex_unlock(&c->lock);
+    /* Bounded, so a fixture that never receives it cannot hang the join. */
+    (void) __timer_timeout(CLOCK_MONOTONIC,
+                           RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY, NULL,
+                           &(uint64_t) {10000000000ULL}, NULL);
+    c->send_rc = msg_send(c->coid, &req, 1, &rep, 1);
+    atomic_store(&c->sent, 1);
+    return NULL;
+}
+
+/* Holds the mutex on hart 0 until told to end the target's wait, then sleeps
+ * in steps so the woken target has hart 0 to itself.
+ */
+static void *release_waker(void *raw)
+{
+    struct release_case *c = raw;
+    bool locked;
+
+    (void) test_pin_mask(1);
+    locked = pthread_mutex_lock(&c->lock) == 0;
+    atomic_store(&c->locked, locked ? 1 : -1);
+    while (!atomic_load(&c->unlock))
+        ;
+    if (locked)
+        (void) pthread_mutex_unlock(&c->lock);
+    while (atomic_load(&c->unlock) < 2)
+        sleep_ms(1);
+    return NULL;
+}
+
+/* Keeps hart 1 busy, so the block of the target there switches to this thread
+ * (the path that is held) and not to the idle loop.
+ */
+static void *release_spinner(void *raw)
+{
+    struct release_case *c = raw;
+
+    (void) test_pin_mask(2);
+    atomic_store(&c->spinning, 1);
+    while (atomic_load(&c->unlock) < 2)
+        ;
+    return NULL;
+}
+
+/* Hold the hart that blocks a thread on a mutex once it has let the mutex's
+ * chain lock go and before it is done with the block. Meanwhile the mutex is
+ * released on another hart, and the thread wakes there and blocks as a sender
+ * on a channel with no receiver. Once the held hart is done, the sender must
+ * still be blocked on its connection: a queued sender with no connection is
+ * one that no receive can take and no unblock can end. The inject helper is
+ * started first and takes every arm and query.
+ */
+static void block_release_rewait(const char *pid)
+{
+    static struct release_case c;
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    pthread_t waker, spinner;
+    bool target_started = false, waker_started = false, spinner_started = false;
+    bool serving = false, armed = false, entered = false, answered = false;
+    int chid = -1, seen = -1, rcvid = -1;
+    char detail[128], buf = 0, rep = 'k';
+    struct timespec at;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+        test_skip("block release leaves the next send blocked",
+                  "needs four harts");
+        return;
+    }
+    c = (struct release_case) {.coid = -1, .send_rc = -2};
+    if (test_pin_mask(4) != 0 || pthread_mutex_init(&c.lock, NULL) != 0) {
+        test_fail("block release race fixture", "pin or mutex failed");
+        (void) test_pin_mask(~0U);
+        return;
+    }
+    if (!test_chan_open(0, &chid, &c.coid))
+        goto out;
+    serving = inject_serve_start(&srv) == 0;
+    if (!serving)
+        goto out;
+    waker_started = pthread_create(&waker, NULL, release_waker, &c) == 0;
+    if (!waker_started || !test_wait_flag(&c.locked, 1, WAIT_MS))
+        goto out;
+    spinner_started = pthread_create(&spinner, NULL, release_spinner, &c) == 0;
+    if (!spinner_started || !test_wait_flag(&c.spinning, 1, WAIT_MS))
+        goto out;
+    target_started =
+        pthread_create(&c.target, NULL, release_target, &c) == 0;
+    if (!target_started || !test_wait_flag(&c.ready, 1, WAIT_MS))
+        goto out;
+    armed = true;
+    if (inject_serve_cmd(&srv, "stall-block-release %s %u 5000", pid,
+                         (unsigned) c.target) != 0)
+        goto out;
+    atomic_store(&c.go, 1);
+    entered = inject_serve_cmd(&srv, "site-wait block-release") == 0;
+    if (!entered)
+        goto out;
+    atomic_store(&c.unlock, 1);
+
+    /* The hold ends by itself once the target is queued; then ask what the
+     * held block left it as, and put back a connection it lost, so the send
+     * can be received below.
+     */
+    (void) clock_gettime(CLOCK_MONOTONIC, &at);
+    do {
+        seen = inject_serve_cmd(&srv, "block-release-sender %s %u repair", pid,
+                                (unsigned) c.target);
+        if (seen != 0)
+            break;
+        sleep_ms(1);
+    } while (ms_since(&at) < 8000);
+out:
+    if (serving) {
+        /* Point an arm no hold took elsewhere; one that was taken after
+         * all is left to end by itself.
+         */
+        if (armed && !entered &&
+            inject_serve_cmd(&srv, "site-status block-release") == 3)
+            (void) inject_serve_cmd(&srv,
+                                    "stall-block-release 2147483647 1 1");
+        (void) inject_serve_cmd(&srv, "site-release block-release");
+    }
+    snprintf(detail, sizeof detail, "held %d, sender answer %d", entered,
+             seen);
+    answered = seen == 1 || seen == 2;
+    check(entered && answered, "block release race fixture",
+          detail);
+    if (answered) {
+        printf("block_release_rewait: %s\n", detail);
+        check(seen == 1, "block release leaves the next send blocked",
+              "the queued sender's blocked_on was cleared");
+    }
+    atomic_store(&c.go, 1);
+    atomic_store(&c.unlock, 2);
+    if (target_started && seen >= 1 && seen <= 3) {
+        /* The send has a connection again or has ended: take it, or time
+         * out. Without an answer it is left to its own send timeout, as a
+         * receive could restart for good on a sender with none.
+         */
+        test_receive_within(5000000000ULL);
+        rcvid = msg_receive(chid, &buf, 1, NULL);
+        if (rcvid > 0)
+            (void) msg_reply(rcvid, 0, &rep, 1);
+    }
+    if (target_started)
+        (void) pthread_join(c.target, NULL);
+    if (spinner_started)
+        (void) pthread_join(spinner, NULL);
+    if (waker_started)
+        (void) pthread_join(waker, NULL);
+    if (answered)
+        check(rcvid > 0 && buf == 'b' && c.send_rc == 0,
+              "block release sender is received",
+              "the queued send was not received and replied");
+    if (srv.to >= 0)
+        inject_serve_stop(&srv);
+    if (c.coid != -1)
+        (void) __connect_detach((uint64_t) c.coid);
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    (void) pthread_mutex_destroy(&c.lock);
+    (void) test_pin_mask(~0U);
+}
+
+static void rejected_stall_arms(void)
+{
+    static const char *const sites[] = {
+        "ready",       "switch",        "timer-fire",    "steal",
+        "reprio",      "block",         "cap-peek",      "send-pick",
+        "imto-bounce", "block-recheck", "timeout-start", "block-release",
+    };
+    char name[80];
+
+    for (size_t i = 0; i < sizeof sites / sizeof sites[0]; i++) {
+        snprintf(name, sizeof name, "rejected stall arm %s", sites[i]);
+        check(inject_run("check-stall-arm", sites[i], NULL) == 0, name,
+              "invalid arm changed state or valid rearm failed");
+    }
+}
+
 int test_reply_claim(void)
 {
     char pid[16];
+    struct stall_watch bad = {.pid = -1};
 
     if (inject_run("alloc-status", NULL, NULL) != 0)
         return TC_EXIT_SKIP;
+    int unknown = inject_run("site-watch", "no-such-site", NULL);
+    int holes[4];
+    bool fd_ok = true;
+    for (int fd = 0; fd < 3; fd++)
+        if (fcntl(fd, F_GETFD) == -1)
+            fd_ok = false;
+    /* Reserve the four slots that the two pipes will take, then verify every
+     * one of them was closed. A lowest-free-fd probe misses higher leaks. */
+    for (unsigned i = 0; i < 4; i++) {
+        holes[i] = fcntl(STDIN_FILENO, F_DUPFD, 3);
+        if (holes[i] < 0)
+            fd_ok = false;
+    }
+    for (unsigned i = 0; i < 4; i++)
+        if (holes[i] >= 0)
+            (void) close(holes[i]);
+    int rc = stall_watch_start(&bad, "no-such-site");
+    for (unsigned i = 0; i < 4; i++)
+        if (holes[i] < 0 || fcntl(holes[i], F_GETFD) != -1 || errno != EBADF)
+            fd_ok = false;
+    int status;
+    int no_children = bad.last_pid > 0 &&
+                      waitpid(bad.last_pid, &status, WNOHANG) == -1 &&
+                      errno == ECHILD;
+    check(unknown == 2 && fd_ok && rc == -1 && bad.pid == -1 &&
+              bad.events == -1 && bad.release == -1 && no_children,
+          "stall watch failed start cleans up", "watcher or pipes leaked");
+    stall_watch_finish(&bad); /* a failed start is safe to finish again */
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2)
+        test_skip("inject input snapshot", "needs two harts");
+    else
+        check(inject_run("check-snapshot", NULL, NULL) == 0,
+              "inject input snapshot",
+              "snapshot was changed or hold was not released");
+    rejected_stall_arms();
     snprintf(pid, sizeof pid, "%d", (int) getpid());
     reply_unblock_restart(pid);
     reply_detached_connection(pid);
     claim_release_keeps_wake(pid);
     send_skips_woken_notification_receiver(pid);
     reply_unblock_race(pid);
+    imto_pin_saturated(pid);
+    imto_sender_exits(pid);
+    imto_bounce_rewait(pid, true);
+    imto_bounce_rewait(pid, false);
+    timeout_start_wake_race(pid);
+    block_recheck_rewait(pid);
+    block_release_rewait(pid);
     return 0;
 }

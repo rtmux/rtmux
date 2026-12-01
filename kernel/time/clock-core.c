@@ -203,7 +203,13 @@ const struct sigevent *clock_handler(void *dummy, int id)
             if ((my_inkernel & INKERNEL_NOW) &&
                 ((act->process->pid != ROOTTASK_PID) ||
                  (act->tid >= num_processors))) {
-                act->process->system_time += elapsed_nsec;
+                /* Threads of one process tick on several harts: add atomically,
+                 * and release so that a reader which sees this system time also
+                 * sees the running_time billed above (resched_default's
+                 * RLIMIT_CPU stop reads them in that order).
+                 */
+                __atomic_fetch_add(&act->process->system_time, elapsed_nsec,
+                                   __ATOMIC_RELEASE);
             }
 
             /* This tick reads act's schedinfo.ss_info for a SPORADIC thread,

@@ -26,9 +26,7 @@ FILE *fopen(const char *__restrict file, const char *__restrict mode)
     if (f < 0 || f > SHRT_MAX) {
         int error = errno;
         if (f >= 0) {
-            /* An interrupted close leaves the descriptor attached. */
-            while (close(f) == -1 && errno == EINTR)
-                ;
+            (void) close(f);
             error = EMFILE;
         }
         __sfp_release(fp);

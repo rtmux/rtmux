@@ -109,6 +109,7 @@
  */
 
 #include <core/globals.h>
+#include <user-slice.h>
 
 /* Chain hash table. */
 
@@ -510,22 +511,119 @@ static bool prio_ipc_hop_find(thread_t *cur, struct prio_ipc_hop *hop)
     return found;
 }
 
-void rdecl channel_lend_pending(channel_t *chp, unsigned pending, bool walk)
+/* Move thp onto partition budget at its current priority, under sync_pi_slock
+ * as prio_apply adjusts, so a priority change made meanwhile is not undone.
+ * adjust_priority at an unchanged priority yields when thp is the active thread
+ * (a sender that last received on its own channel), which must not happen under
+ * the lock: that thread is left as it is.
+ */
+static void channel_take_budget(thread_t *thp, kdispatch_t *budget)
+{
+    if (thp == get_active_thread(get_cpunum()))
+        return;
+    kspinlock_lock(&sync_pi_slock);
+    adjust_priority(thp, thp->priority, budget, 1);
+    kspinlock_unlock(&sync_pi_slock);
+}
+
+/* Slots scanned per hold of vec_slock in channel_next_server. */
+#define CHANNEL_SCAN_BATCH 32
+
+/* The next thread of prp, from slot *ip on, that last received on chid, or NULL
+ * at the end of the vector; *ip is left past it. The vector is read under
+ * vec_slock, as vector_add regrows it under that lock. The thread returned
+ * stays valid after the lock is dropped because the caller is still in its
+ * kernel call, an RCU-sched read section, and thread_destroy waits for a grace
+ * period before it frees a thread. A hold scans at most CHANNEL_SCAN_BATCH
+ * slots, so the interrupts-off window stays fixed; the caller rechecks
+ * last_chid under the channel lock.
+ */
+static thread_t *channel_next_server(process_t *prp, int32_t chid, unsigned *ip)
+{
+    for (;;) {
+        thread_t *thp = NULL;
+        bool end = false;
+
+        kspinlock_lock(&prp->vec_slock);
+        for (unsigned n = 0; n < CHANNEL_SCAN_BATCH && !thp; ++n) {
+            if (*ip >= prp->threads.nentries) {
+                end = true;
+                break;
+            }
+            thp = vector_lookup(&prp->threads, (*ip)++);
+            if (thp &&
+                __atomic_load_n(&thp->last_chid, __ATOMIC_RELAXED) != chid)
+                thp = NULL;
+        }
+        kspinlock_unlock(&prp->vec_slock);
+        if (thp || end)
+            return thp;
+    }
+}
+
+void rdecl channel_lend_pending(channel_t *chp,
+                                unsigned pending,
+                                bool walk,
+                                kdispatch_t *budget)
 {
     process_t *prp = chp->process;
     thread_t *thp;
+    unsigned i = 0;
 
     if (!prp)
         return;
-    for (unsigned i = 0; i < prp->threads.nentries; ++i) {
-        if (VECP(thp, &prp->threads, i) && thp->last_chid == chp->chid &&
-            __atomic_load_n(&thp->pend_loan, __ATOMIC_RELAXED) < pending) {
-            thread_raise_pend_loan(thp, pending);
-            if (walk)
-                thread_prio_update(thp);
-            else
-                (void) prio_apply(thp, thp->dpp, 1, NULL);
+    while ((thp = channel_next_server(prp, chp->chid, &i))) {
+        kdispatch_t *dpp;
+        unsigned queued;
+        bool applied, raised = false, serving, starved;
+
+        starved = budget && !may_thread_run(thp);
+        if (!starved &&
+            __atomic_load_n(&thp->pend_loan, __ATOMIC_RELAXED) >= pending)
+            continue;
+
+        /* The send may have been received since it was queued, and the receive
+         * reset the loan under chp->lock. Raise under that lock too, and only
+         * as far as the queue still asks, so a loan for what is gone is never
+         * lent. One thread at a time keeps the interrupts-off span short.
+         */
+        kspinlock_lock(&chp->lock);
+        queued = channel_pending_loan_locked(chp);
+        if (queued > pending)
+            queued = pending;
+        serving = thp->last_chid == chp->chid;
+        if (serving &&
+            __atomic_load_n(&thp->pend_loan, __ATOMIC_RELAXED) < queued) {
+            thread_raise_pend_loan(thp, queued);
+            raised = true;
         }
+        kspinlock_unlock(&chp->lock);
+        if (!raised) {
+            /* Held as high already by what is still queued: a thread whose
+             * partition may not run still takes the sender's, unless it serves
+             * another channel by now.
+             */
+            if (starved && serving && queued)
+                channel_take_budget(thp, budget);
+            continue;
+        }
+
+        /* A receive on another channel can have begun after the check above and
+         * reset the loan under that channel's lock before the raise: read the
+         * loan again from the channel the thread now serves. The fence orders
+         * the raise before the read, as the receive stores last_chid before it
+         * takes its channel's lock.
+         */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&thp->last_chid, __ATOMIC_RELAXED) != chp->chid) {
+            thread_pend_loan_resettle(thp);
+            starved = false; /* it serves another channel now */
+        }
+        dpp = starved ? budget : thp->dpp;
+        applied = walk ? thread_prio_update_dpp(thp, dpp, 1)
+                       : prio_apply(thp, dpp, 1, NULL);
+        if (!applied && starved) /* another loan holds it higher */
+            channel_take_budget(thp, budget);
     }
 }
 
@@ -623,7 +721,7 @@ static int prio_chain_walk(thread_t *waiter, turnstile_t *ts, thread_t *cur)
             /* channel_t outlives this kcall's RCU-sched section; its process
              * threads are walked unpinned, as the send path does.
              */
-            channel_lend_pending(hop.chp, hop.pending, false);
+            channel_lend_pending(hop.chp, hop.pending, false, NULL);
             tthread_unpin(cur);
             break;
         }
@@ -3039,6 +3137,7 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
 {
     sync_t *sync = kap->sync;
     sync_attr_t *attr = kap->attr;
+    sync_attr_t attr_copy = {0};
     unsigned type = kap->type;
     int rc;
 
@@ -3048,13 +3147,44 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
         return ENOERROR;
     }
 
-    /* If attr was supplied, fault it in for read. */
-    if (attr) {
-        if (!WITHIN_BOUNDARY((uintptr_t) attr, (uintptr_t) (attr + 1),
-                             act->process->boundary_addr)) {
+    /* Only the first three fields exist unless the extension bit is set. */
+    if (attr && (type == RTMUX_SYNC_COND || type == RTMUX_SYNC_MUTEX_FREE)) {
+        if (user_slice_get(act, &attr_copy, attr,
+                           offsetof(sync_attr_t, clockid))) {
             kcall_err(act, EFAULT);
             return ENOERROR;
         }
+        if (attr_copy.flags & ~(unsigned) RTMUX_SYNC_ATTR_FLAGS_ALL) {
+            kcall_err(act, EINVAL);
+            return ENOERROR;
+        }
+        switch (attr_copy.flags & RTMUX_ATTR_MASK) {
+        case RTMUX_ATTR_UNKNOWN:
+        case RTMUX_ATTR_MUTEX:
+        case RTMUX_ATTR_COND:
+        case RTMUX_ATTR_RWLOCK:
+        case RTMUX_ATTR_BARRIER:
+            break;
+        default:
+            kcall_err(act, EINVAL);
+            return ENOERROR;
+        }
+        attr_copy.clockid = CLOCK_REALTIME;
+        if (type == RTMUX_SYNC_COND &&
+            (attr_copy.flags & RTMUX_ATTR_EXTRA_FLAG) &&
+            user_slice_get(act, &attr_copy.clockid,
+                           (const void *) ((uintptr_t) attr +
+                                           offsetof(sync_attr_t, clockid)),
+                           sizeof attr_copy.clockid)) {
+            kcall_err(act, EFAULT);
+            return ENOERROR;
+        }
+        attr = &attr_copy;
+    } else if (attr &&
+               !WITHIN_BOUNDARY((uintptr_t) attr, (uintptr_t) (attr + 1),
+                                act->process->boundary_addr)) {
+        kcall_err(act, EFAULT);
+        return ENOERROR;
     }
 
     /* Initialize the user lock word. The hash-chain design has no per-sync
@@ -3087,9 +3217,23 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
         if (attr) {
             int protocol = attr->protocol;
 
+            /* The attribute kind is a 4-bit value, not a set of bits: an RWLOCK
+             * kind shares the MUTEX bit and must not read as a mutex.
+             */
             if (protocol == PTHREAD_PRIO_INHERIT &&
-                (attr->flags & RTMUX_ATTR_MUTEX) == 0) {
+                (attr->flags & RTMUX_ATTR_MASK) != RTMUX_ATTR_MUTEX) {
                 protocol = PTHREAD_PRIO_NONE;
+            }
+
+            /* A process-shared mutex takes only PRIO_NONE: inheritance and
+             * protection would boost owners across processes, which is not
+             * supported. libc refuses it in pthread_mutex_init too; this covers
+             * a direct sync_type_create.
+             */
+            if ((attr->flags & PTHREAD_PROCESSSHARED_MASK) &&
+                protocol != PTHREAD_PRIO_NONE) {
+                kcall_err(act, ENOTSUP);
+                return ENOERROR;
             }
             switch (protocol) {
             case PTHREAD_PRIO_INHERIT:

@@ -14,23 +14,24 @@ instance-ordering rule.
 
 | Rank | Class | Scope | Notes |
 | --- | --- | --- | --- |
-| 1 | `LOCK_CLASS_TURNSTILE` | sync-chain wait queues | Per-key chains in `kernel/sync/wait.c`; may hand off to scheduler blocking paths. |
-| 2 | `LOCK_CLASS_TURNSTILE_OWNER` | owner-held PI turnstile lists | Acquired after a sync-chain lock; dropped before scheduler priority adjustments. |
-| 3 | `LOCK_CLASS_SCHED` | per-CPU dispatch | `kdispatch_t` is the per-CPU runqueue state.  Multiple scheduler locks are ordered by stable dispatch address / hart id. |
-| 4 | `LOCK_CLASS_TIMER` | timer queues | Timer queue mutation only. |
-| 5 | `LOCK_CLASS_INTREVENT` | interrupt event queues | IRQ attach/detach and event delivery metadata. |
-| 6 | `LOCK_CLASS_PROCVEC` | process vectors | Lookup namespace before channel/connect object locks. |
-| 7 | `LOCK_CLASS_CHANNEL` | channel object | Message receive queues and channel scalar state. |
-| 8 | `LOCK_CLASS_CONNECT` | connection object | Send-side connection state. |
-| 9 | `LOCK_CLASS_SYNC` | `ksync_t` paths | Do not use for new sync-chain code. |
-| 10 | `LOCK_CLASS_PROCESS` | process scalar state | Not for vector mutation. |
-| 11 | `LOCK_CLASS_THREAD` | thread scalar state | Per-thread fields outside queue ownership. |
-| 12 | `LOCK_CLASS_SOUL` | object soul freelists and accounting (`soul_slock`) | Ranked after the object locks held on an `object_alloc`/`object_free` path and before `MEMPART`. Only a free that returns a block to the heap nests `SOUL -> MEMPART`; a grow allocates with `soul_slock` released. |
-| 13 | `LOCK_CLASS_MEMPART` | kernel heap | May call into physical allocator. |
-| 14 | `LOCK_CLASS_PA` | physical allocator | Leaf after memory partition. |
-| 15 | `LOCK_CLASS_CHAN_GATE` | gated global channels' holder records (`channel_gate_slock`) | Leaf: taken at gated create under the channel directory and channel locks, and with no lock held at destroy and on a cap transfer; nothing is acquired while it is held (the pid lookups under it are RCU reads). |
-| 16 | `LOCK_CLASS_PRIO_DEFER` | per-hart deferred priority settle list | Leaf: `force_ready` takes it under any caller lock; nothing is acquired while it is held. |
-| 17 | `LOCK_CLASS_DEBUG` | debugger/crash interlocks | Avoid acquiring normal subsystem locks while held. |
+| 1 | `LOCK_CLASS_STOP` | `thread_stop_slock` | Orders a thread taking its own pending stop against a continue (`thread_stop_self`, `thread_stop_clear` in `kernel/sched/dispatch.c`).  The stopping thread holds it from its last look at `TO_BE_STOPPED` until it is off its hart (`unready_release`); a continue holds it around its `ready()`.  Lowest rank, so both may take any other lock while holding it. |
+| 2 | `LOCK_CLASS_TURNSTILE` | sync-chain wait queues | Per-key chains in `kernel/sync/wait.c`; may hand off to scheduler blocking paths. |
+| 3 | `LOCK_CLASS_TURNSTILE_OWNER` | owner-held PI turnstile lists | Acquired after a sync-chain lock; dropped before scheduler priority adjustments. |
+| 4 | `LOCK_CLASS_SCHED` | per-CPU dispatch | `kdispatch_t` is the per-CPU runqueue state.  Multiple scheduler locks are ordered by stable dispatch address / hart id. |
+| 5 | `LOCK_CLASS_TIMER` | timer queues, per-timer `ktimer_t.lock` | Timer queue mutation; `ksys_timer_settime` holds a timer's own lock across its read, deactivation and rearm, taken before `timer_wheel_slock`, and `ksys_timer_info` takes it for its snapshot.  The expiry (`timer_rearm`) and `timer_retire` write a timer's flags and times under `timer_wheel_slock` alone (a settime's own activation also holds the timer's lock), so settime reads the time left in the same wheel-lock hold as its deactivation (`timer_deactivate_remaining`) and info reads the flags and times under the wheel lock inside its own (`timer_snapshot`).  A user timer's lifetime is a reference count (`ktimer_t.refs`): settime, info, destroy and the thread-exit walk take one under `vec_slock` with the lookup, and the last `timer_put` frees the timer, so a destroy never frees a timer another call is using and never waits for its lock.  A destroy first retires the timer (`timer_retire` marks it destroyed under `timer_wheel_slock` and deactivates it), so an activation still to come from a settime holding it leaves it off the wheel, and no expiry or activation that takes the wheel lock after the retirement fires it; such a settime fails with `EINVAL` when it sees the mark.  A fire recorded under the wheel lock before the retirement (an expiry's deferred batch, a past-deadline activation) holds the event by value and is delivered after that lock is dropped, so it can still arrive after the destroy returns.  `vec_slock` ranks after the timer lock and the two are never nested. |
+| 6 | `LOCK_CLASS_INTREVENT` | interrupt event queues | IRQ attach/detach and event delivery metadata. |
+| 7 | `LOCK_CLASS_PROCVEC` | process vectors | Lookup namespace before channel/connect object locks. |
+| 8 | `LOCK_CLASS_CHANNEL` | channel object | Message receive queues and channel scalar state. |
+| 9 | `LOCK_CLASS_CONNECT` | connection object | Send-side connection state. |
+| 10 | `LOCK_CLASS_SYNC` | `ksync_t` paths | Do not use for new sync-chain code. |
+| 11 | `LOCK_CLASS_PROCESS` | process scalar state | Not for vector mutation. |
+| 12 | `LOCK_CLASS_THREAD` | thread scalar state | Per-thread fields outside queue ownership. |
+| 13 | `LOCK_CLASS_SOUL` | object soul freelists and accounting (`soul_slock`) | Ranked after the object locks held on an `object_alloc`/`object_free` path and before `MEMPART`. Only a free that returns a block to the heap nests `SOUL -> MEMPART`; a grow allocates with `soul_slock` released. |
+| 14 | `LOCK_CLASS_MEMPART` | kernel heap | May call into physical allocator. |
+| 15 | `LOCK_CLASS_PA` | physical allocator | Leaf after memory partition. |
+| 16 | `LOCK_CLASS_CHAN_GATE` | gated global channels' holder records (`channel_gate_slock`) | Leaf: taken at gated create under the channel directory and channel locks, and with no lock held at destroy and on a cap transfer; nothing is acquired while it is held (the pid lookups under it are RCU reads). |
+| 17 | `LOCK_CLASS_PRIO_DEFER` | per-hart deferred priority settle list | Leaf: `force_ready` takes it under any caller lock; nothing is acquired while it is held. |
+| 18 | `LOCK_CLASS_DEBUG` | debugger/crash interlocks | Avoid acquiring normal subsystem locks while held. |
 
 `CONFIG_LOCK_DEBUG` records nested acquisitions and rejects rank cycles.  It is
 part of the realtime test surface, not optional documentation.  It only catches
@@ -55,9 +56,9 @@ silently.
 | `kernel/debug/lock-debug.c` | per-CPU held-lock stack; may use crash/debug paths | Debug state is per-CPU while recording normal locks.  On violation it enters crash/debug handling and must not acquire ordinary subsystem locks after that point. |
 | `kernel/include/rcu.h` / `kernel/sync/rcu.c` | RCU-sched epoch plus per-CPU quiescent-state slots; no spinlock in readers | RCU read sections are outside the spinlock rank graph, but they must not block or call scheduler paths.  Writers may wait for readers only after unpublishing pointers. |
 | `kernel/sync/wait.c` | sync-chain `LOCK_CLASS_TURNSTILE`; PI owner list `LOCK_CLASS_TURNSTILE_OWNER`; scheduler handoff through block/ready paths | `TURNSTILE -> TURNSTILE_OWNER`; priority recompute drops PI state before taking `SCHED`.  No allocation while the chain lock is held.  Two sync keys must use `sync_lock_two()` for address-ordered chain locking; `CONFIG_LOCK_DEBUG` rejects ad hoc turnstile pairs. |
-| `kernel/sched/dispatch.c` | dispatch `LOCK_CLASS_SCHED` | Local runqueue lock only for same-CPU operations; multiple dispatch locks by ascending hart id / stable address. |
+| `kernel/sched/dispatch.c` | dispatch `LOCK_CLASS_SCHED`; `thread_stop_slock` (`LOCK_CLASS_STOP`) | Local runqueue lock only for same-CPU operations; multiple dispatch locks by ascending hart id / stable address.  `STOP -> SCHED` (and whatever `ready()` takes) on the stop and continue paths. |
 | `kernel/time/timer-core.c` | timer object `LOCK_CLASS_TIMER`; scheduler locks for wakeup | `TIMER -> SCHED` only through documented wake paths; do not hold timer locks across unbounded callback work. |
-| `kernel/irq/interrupt.c` and `arch/riscv/trap-handler.c` | interrupt metadata `LOCK_CLASS_INTREVENT`; scheduler wake path | `INTREVENT -> SCHED` for readying attached ISTs; hard-IRQ code does not allocate or block. |
+| `kernel/irq/interrupt.c`, `kernel/irq/core.c` and `arch/riscv/trap-handler.c` | `intr_attach_slock` (`LOCK_CLASS_INTREVENT`) for attachment state; scheduler wake path | Every non-interrupt reader and writer of `interrupt_vector` and the level queues (attach, detach, the mask/unmask kcalls, the `interrupt_wait` unmask walk, the thread-exit walk, `_QUERY_INTERRUPT`) holds `intr_attach_slock` from lookup through its last use of the entry.  An attach allocates its entry and any notification reserve before taking the lock (`interrupt_attach_prepare`), admits and publishes under it (`interrupt_attach_commit`, whose only allocation is an `interrupt_vector` growth, `INTREVENT -> MEMPART`), and frees a refused entry after dropping it; mask/unmask nest the raw `intr_slock`. Nothing under it loops on a caller-raised mask count: attach unmasks the level and a TRK_MSK detach drops its masks each in one `interrupt_unmask_count` step, and the `interrupt_wait` walk retakes it per slot. It is dropped before `set_runmask` and before `intrevent_flush`, which frees an entry already unlinked. The trap handler never takes it: it walks the queue through release-published links. Hard-IRQ code does not allocate or block. |
 | `kernel/irq/owner.c` | owner `process_t.vec_slock` (`LOCK_CLASS_PROCVEC`) for the per-process interrupt list | Taken alone, around a link, an unlink or one pass of `interrupt_detach_owned`; the release (mask, queue flush, soul free) runs with it dropped. Thread teardown walks the process's own list, not `interrupt_vector`. |
 | `kernel/ipc/channel.c`, `channel-gate.c` | process vector `LOCK_CLASS_PROCVEC`; channel `LOCK_CLASS_CHANNEL`; connect `LOCK_CLASS_CONNECT`; gate record `LOCK_CLASS_CHAN_GATE` | `PROCVEC -> CHANNEL -> CONNECT`; drop object locks before scheduler block/ready. `PROCVEC -> CHANNEL -> CHAN_GATE` only at gated create. A gated channel's destroy revokes its cap in the processes its holder record names, never by walking `process_vector` unless the record overflowed. |
 | `kernel/ipc/message.c` | channel/connect locks plus scheduler locks | Queue mutation under `CHANNEL`/`CONNECT`; state transition through scheduler helpers after queue membership is published. |
@@ -284,6 +285,25 @@ server's receive as two separate stores, so a `force_ready` of the client may se
 the pair half-cleared; it clears the server's link with a compare-exchange against
 the client and does not treat the half-cleared state as corruption.
 
+A blocking hart clears the `blocked_on` of the thread it blocks while no other
+hart can wake that thread yet.  `block_release` (the mutex, condvar and
+semaphore waits) drops the wait's chain lock as soon as the hart has switched to
+its next thread, and `block_current` (`block()`) publishes the switch in
+`mark_running`; from then on a waker on another hart may ready the thread, which
+can run there and queue a send before the blocking hart is done.  The clear that
+ends the old wait is therefore made before the chain lock is released, and in
+`block_current` before `mark_running`: made after, it erased the new send's
+connection and left a sender on `send_queue` that no receive can take (the
+receive's NULL `blocked_on` rollback restarts on it for good) and no unblock can
+end.  (The sporadic-server accounting `block_release` still does after the
+unlock is a separate open question.)  The `block release` cases of
+`tests/userland/reply-claim.c` (mode `reply-claim`) hold the blocking hart in
+that window (`INJECT_OP_STALL_BLOCK_RELEASE`) until the woken thread is queued
+and then check its `blocked_on` (`INJECT_OP_BLOCK_RELEASE_SENDER`).  With
+`CONFIG_DEBUG_INJECT`, a receive that still meets a claimed sender with a NULL
+`blocked_on` prints a `blocked_on tripwire:` line naming the newest traced
+write (`IPC_BLK`) that left it NULL.
+
 It then ends the server's request loan of that client: `thread_client_departed`
 (link compare-exchange, loan end) is the primitive a departure uses, called by
 `force_ready` and `ksys_msg_current`.  The receive does not call it: it
@@ -301,24 +321,32 @@ departing client cannot replace the fence: a notification lend or a REPLY
 propagation bumps the generation too, so a loan install failing on it could not
 tell a departed client from a busy server.
 
-The debug-inject loan-context test times out clients on a two-server reply
-chain eight times. It counts settles on idle harts and checks that interrupts
-are disabled there. Both four-hart parallel TCG and instruction-clock TCG
-passed with lock debugging enabled. Across five alternating paired loops of
-one million iterations, the full RISC-V departure fence added 1.93 to
-2.07 ns per iteration in the instruction-clock model (shift 1). This measures
-the additional instruction in that model. Parallel TCG showed host scheduling
-noise, including a negative paired delta. Hardware latency requires a board
-measurement.
+The debug-inject loan-context test times out clients on a two-server reply chain
+eight times. It counts settles on idle harts and checks that interrupts are
+disabled there. With two or more harts it then repeats the timeout with the
+case's threads kept off the boot hart and an idle hold (`prio-settle-hold`) that
+keeps the boot hart dispatching nothing once the timeout queues the settle
+there, so only the idle loop's own settle can end the loan; it checks that at
+least one hold began and that the settle ran during it. Both four-hart parallel
+TCG and instruction-clock TCG passed with lock debugging enabled. Across five
+alternating paired loops of one million iterations, the full RISC-V departure
+fence added 1.93 to 2.07 ns per iteration in the instruction-clock model (shift
+1). This measures the additional instruction in that model. Parallel TCG showed
+host scheduling noise, including a negative paired delta. Hardware latency
+requires a board measurement.
 
-The priority settle and the chain walk do not run here.  `force_ready` only
-queues the server on its hart's list (`thread_prio_defer_settle`, under the leaf
-lock `LOCK_CLASS_PRIO_DEFER`); `kernel_exit` settles that list before the hart
-resumes or idles, in thread context, and follows the chain a blocked server waits
-in.  The loan-end store precedes the list lock's release and the settle pops
-under the same lock, so it reads the store; a departure that finds the server
-already queued adds nothing because the settle has not popped it.
-`thread_destroy` takes a queued server off the list after the RCU drain and
+The priority settle and the chain walk do not run here. When the departure
+ended a loan, `force_ready` only queues the server on its hart's list, unless a
+hart's list already holds it (`thread_prio_defer_settle`, under the leaf lock
+`LOCK_CLASS_PRIO_DEFER`); `kernel_exit` on the hart holding it settles that
+list before the hart resumes or idles, in thread context, and follows the chain a blocked server
+waits in. An interrupt taken in the idle loop's wake window returns to the idle
+loop without passing `kernel_exit`, so on SMP the idle loop settles the list
+too, with interrupts off, before its final re-pick and `wfi`
+(`idle_settle_deferred`). The loan-end store precedes the list lock's release
+and the settle pops under the same lock, so it reads the store; a departure that
+finds the server already queued adds nothing because the settle has not popped
+it. `thread_destroy` takes a queued server off the list after the RCU drain and
 before the pin wait, so no entry outlives its thread and a settle in progress
 holds a pin the destroy waits out.
 
@@ -346,6 +374,23 @@ server's receive and its queueing of the client).  Two rules close it:
   second and sees the flag.  `servers/roottask/path/namedsem.c`
   (`sem_service_read`) follows this; other servers that park clients (those with
   an `unblock` handler) need the same check.
+
+### Reply timeout of a queued sender
+
+A sender that blocked in `STATE_SEND` before any receiver waited has its REPLY
+timeout armed by the receive that takes it (`ksys_msg_receivev`), on the
+receiver's hart. The receive arms it after the sender is on the reply queue in
+`STATE_REPLY` and before it drops its `ITF_MSG_DELIVERY` claim, with the channel
+lock released around the arm because `LOCK_CLASS_CHANNEL` ranks above
+`LOCK_CLASS_TIMER`. While the claim is held a reply on another hart restarts
+and any other wake, the timer's own included, is deferred to the claim, so no
+wake can end the wait between the arm's look at it and the timer's activation;
+the receive then takes a deferred wake over, which stops the timer. Armed after
+the claim was dropped, a reply could end the wait first and leave an active
+timer on a thread that had moved on, which its next `__timer_timeout()` met as
+an active timer and crashed on. The reply-claim regression
+`timeout_start_wake_race` holds the arm open with a debug-inject stall and
+replies meanwhile.
 
 ## Message Bridge Bits
 
@@ -503,6 +548,28 @@ sends `IPI_TLB_FLUSH` to every other hart, and waits until each target's
 `pc_tlb_flush_done` counter advances.  The receiver increments that counter
 only after its own `sfence.vma`, so callers may free or recycle page-table
 storage only after the helper returns.
+
+`mm_mdestroy` takes a process's page directory out of its `address_t` under
+`as_slock` before `cpu_pgdir_free` frees it: a manipulation of that address
+space already in `cpu_pte_manipulate` holds `as_slock` across its walk and
+finishes first, and one that starts later finds no directory and fails with
+`ESRCH` (the debug-inject PTE probe reads the directory under the same
+lock). That covers only the window before `mm_mdestroy` frees the
+`address_t` itself: roottask must not pass an `adp` to the kernel once
+`process_shutdown` has returned. Process exit keeps to that by unmapping the
+whole range and finalizing the map (`as_mdestroy_pid`) under the process's
+address-space write lock before `process_shutdown`, so a later fault or map
+request finds no entry to map, while mappings reached through a shared object
+(`or->adp`) are taken off the object's reference list by that unmap
+(`memref_del`) under the object lock that those walks hold. Exit does not
+check the unmap's result: `as_mdestroy_pid` unmaps whatever entry still
+references an object, special entries included (`UNMAP_KEEPNONE`), and warns
+"still maps an object after its unmap", so no reference names the address
+space once it is shut down; the debug-inject `--exit-unmap-failure` stage skips
+the exit's unmap and checks that the object's pages come back. Only an entry
+that survives even that keeps the map (warning "an object is still mapped"),
+and its reference's `adp` is then left dangling for the next walk of the
+object.
 
 The current regression suite includes a stale-map check: after `munmap()`, a
 spawned helper touches the old address and must die with `SIGSEGV`.  QEMU CI is

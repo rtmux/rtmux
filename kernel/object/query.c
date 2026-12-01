@@ -62,30 +62,26 @@ void *nano_query(unsigned type,
                 obj = NULL;
             }
             break;
-        case _QUERY_INTERRUPT:
-            obj = vector_search(vecp, index1, next);
+        case _QUERY_INTERRUPT: {
+            struct interrupt_query_entry snap;
+            unsigned found = 0;
+
+            obj = interrupt_query_snapshot(index1, next ? &found : NULL,
+                                           objbuf ? &snap : NULL);
+            if (obj && next)
+                *next = found;
+
+            /* The snapshot is in the layout procfs reads; its event is zeroed
+             * when the attachment has none. A buffer too small for it gets
+             * nothing, rather than a write past its end.
+             */
             if (obj && objbuf) {
-                struct interrupt_entry *iep = obj;
-                struct interrupt_query_entry *iqep = objbuf;
-                struct interrupt_level *ilp;
-
-                /* Fill the query entry. The generic memcpy below copies
-                 * sizeof(interrupt_entry) bytes from the kernel object into
-                 * iqep->info. We then fill the extra user-visible fields (pid,
-                 * tid, vector, event) that procfs reads from the query entry.
-                 */
-                if (!iep->handler && iep->area) {
-                    iqep->event = *(struct sigevent *) iep->area;
-                }
-                iqep->pid = iep->thread->process->pid;
-                iqep->tid = (int) (iep->thread->tid + 1);
-                ilp = &interrupt_level[iep->level];
-                iqep->vector =
-                    ilp->info->vector_base + iep->level - ilp->level_base;
-
-                objsize = sizeof(*iep);
+                if (objsize < sizeof(snap))
+                    return NULL;
+                memcpy(objbuf, &snap, sizeof(snap));
             }
-            break;
+            return obj;
+        }
         default:
             obj = vector_search(vecp, index1, next);
             break;

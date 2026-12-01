@@ -21,9 +21,12 @@
 
 /* Duplicate `fd` onto the lowest free descriptor >= `minfd`, setting the new
  * descriptor's close-on-exec flag to `fdflags` (0 for F_DUPFD, FD_CLOEXEC for
- * F_DUPFD_CLOEXEC).
+ * F_DUPFD_CLOEXEC). With `exact`, only `minfd` itself will do: when another
+ * thread holds it, the spare connection is detached before the server hears of
+ * it and the call fails EBUSY. An _IO_CLOSE on that spare would release the
+ * process's record locks on the file.
  */
-int __dup_fd(int fd, int minfd, unsigned fdflags, int track)
+int __dup_fd(int fd, int minfd, unsigned fdflags, int track, int exact)
 {
     struct _server_info info;
     io_dup_t dup;
@@ -40,6 +43,16 @@ int __dup_fd(int fd, int minfd, unsigned fdflags, int track)
     }
     if ((fd2 = connect_attach(info.nd, info.pid, info.chid, (unsigned) minfd,
                               RTMUX_FLG_COF_CLOEXEC)) == -1) {
+        /* The kernel refuses an index past the soft limit with EINVAL; for an
+         * exact target POSIX calls that a bad descriptor.
+         */
+        if (exact && errno == EINVAL)
+            errno = EBADF;
+        return -1;
+    }
+    if (exact && fd2 != minfd) {
+        connect_detach_r((uint64_t) fd2);
+        errno = EBUSY;
         return -1;
     }
     dup.i.type = _IO_DUP;
@@ -70,10 +83,10 @@ static int vfcntl(int fd, int cmd, va_list ap)
 
     switch (cmd) {
     case F_DUPFD:
-        return __dup_fd(fd, va_arg(ap, int), 0, 1);
+        return __dup_fd(fd, va_arg(ap, int), 0, 1, 0);
 
     case F_DUPFD_CLOEXEC:
-        return __dup_fd(fd, va_arg(ap, int), FD_CLOEXEC, 1);
+        return __dup_fd(fd, va_arg(ap, int), FD_CLOEXEC, 1, 0);
 
     case F_GETFD:
         return connect_flags(0, (uint64_t) fd, 0, 0);

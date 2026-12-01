@@ -228,6 +228,8 @@ int cpu_pte_manipulate(struct mm_pte_manipulate *data)
     bool cut = false;
     int r;
 
+    if (!pgdir) /* mm_mdestroy has taken the tables */
+        return ESRCH;
     if (op & PTE_OP_MAP) {
         mop = PTE_OP_MAP;
         paddr = data->paddr;

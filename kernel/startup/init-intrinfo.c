@@ -74,10 +74,10 @@ static int riscv_timer_unmask(struct syspage_entry *sp, int vector)
  * source are not re-delivered to the previously-enabled harts. QEMU's PLIC
  * model forgives this; FU740 does not.
  *
- * The priority-based scheme keeps the per-hart enable bits stable for the life
- * of the attachment (set once in unmask, never cleared) and uses the PLIC
- * source-priority register (0 = blocked, 1 = allow) as the mask gate.
- * complete() continues to work correctly because senable is undisturbed.
+ * The priority-based scheme leaves the per-hart enable bits alone in mask and
+ * uses the PLIC source-priority register (0 = blocked, 1 = allow) as the mask
+ * gate. Only unmask rewrites the enable bits, routing the source to its owner
+ * hart(s) after any deferred complete has gone out (riscv_plic_unmask).
  */
 static int riscv_plic_mask(struct syspage_entry *sp, int irq)
 {
@@ -86,9 +86,9 @@ static int riscv_plic_mask(struct syspage_entry *sp, int irq)
     return 0;
 }
 
-/* Unmask a PLIC source: enable it on the owner hart(s), acknowledge any
- * deferred completion, then raise its priority above the threshold so the IRQ
- * can fire.
+/* Unmask a PLIC source: acknowledge any deferred completion, enable it on the
+ * owner hart(s), then raise its priority above the threshold so the IRQ can
+ * fire.
  *
  * Parameters:
  *   sp  : syspage entry (unused)
@@ -101,16 +101,24 @@ static int riscv_plic_unmask(struct syspage_entry *sp, int irq)
     extern uint8_t plic_owner_hart[]; /* PLIC_NUM_SOURCES entries */
     unsigned ncpu = sp->num_cpu;
 
+    /* If the trap handler deferred completion for this source (IST model),
+     * acknowledge it now, while priority is still 0. Once the IST has drained
+     * the device the gateway moves InService->Idle, and priority=1 below
+     * reopens delivery with no spurious IRQ; a source still asserted is
+     * forwarded again and delivered then. No-op when nothing is outstanding
+     * (e.g. first unmask at attach time).
+     *
+     * The complete must precede the routing loop below: a PLIC ignores a
+     * completion for a source not enabled on the claiming context, which the
+     * loop may be about to clear (plic_complete_deferred, irq-contract.md).
+     */
+    plic_complete_deferred(irq);
+
     /* Per-hart pinning: if a kcall_exit recorded an owner via
      * plic_set_owner_hart(), SENABLE only that hart and clear the bit on every
      * other hart (to drop any stale broadcast SENABLE a previous attach may
      * have left behind). Otherwise, fall back to the broadcast model for
      * kernel-handler levels and sources that haven't been pinned yet.
-     *
-     * Pre-existing in-flight claim on a non-owner hart (rare; would require a
-     * broadcast pin earlier in this boot) completes harmlessly via
-     * plic_complete_deferred -> SCLAIM write below; SENABLE clearing only
-     * affects future deliveries.
      */
     uint8_t owner = (irq > 0 && irq < 128) ? plic_owner_hart[irq] : 0xff;
     if (owner != 0xff) {
@@ -135,17 +143,11 @@ static int riscv_plic_unmask(struct syspage_entry *sp, int irq)
         }
     }
 
-    /* If the trap handler deferred completion for this source (IST model),
-     * acknowledge it now, BEFORE raising priority. The device has been drained
-     * by the IST, so the gateway transitions InService→Idle; priority=1 then
-     * reopens delivery for the next genuine source assertion — no spurious IRQ.
-     *
-     * No-op when nothing is outstanding (e.g. first unmask at attach time, or
-     * for a kernel-handler source that completes in trap).
+    /* Raise priority above the per-hart threshold (0) so the IRQ can fire, only
+     * once the enable bits above have landed: a hart whose bit this call
+     * cleared must not see the source deliverable.
      */
-    plic_complete_deferred(irq);
-
-    /* Raise priority above the per-hart threshold (0) so the IRQ can fire. */
+    __asm__ volatile("fence o, o" ::: "memory");
     *PLIC_REG(PLIC_OFF_PRIORITY + (unsigned) irq * 4) = 1;
     return 0;
 }

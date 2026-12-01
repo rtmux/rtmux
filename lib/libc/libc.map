@@ -372,6 +372,7 @@
         perror;
         pipe;
         poll;
+        posix_close;
         posix_mem_offset;
         posix_memalign;
         posix_spawn;

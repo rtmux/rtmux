@@ -14,15 +14,14 @@
 #include <sys/ioserv.h>
 #include <time.h>
 #include "mm-internal.h"
+#include "vm-fd-cleaner.h"
 
 
 /* Functions to handle mmap'ing of generic files. */
 
-#define STALE_CLEAN_INTERVAL 1
-
 static vector_t vm_fd_vector;
 static int vm_fd_code;
-static int timerid;
+static int timerid = -1;
 
 /* We want to use !obp->hdr.next as an indicator that we're not on the zombie
  * list.
@@ -43,7 +42,12 @@ static unsigned fdmem_zombie_gen;
  * because vm_fd_zombie_count() reads it without the lock.
  */
 static unsigned fdmem_zombie_count;
-static unsigned fdmem_cleanup;
+
+/* Live fd-backed objects, each holding one connection to the server behind its
+ * file; changed atomically, read without the lock by vm_fd_object_count().
+ */
+static unsigned fdmem_object_count;
+static struct vm_fd_cleaner fdmem_cleaner;
 static path_object_t *fdmem_cleaner_object;
 
 
@@ -51,9 +55,6 @@ static path_object_t *fdmem_cleaner_object;
 #define MMAPFD_CLOSELOCK_MASK 0x7fffffff
 
 #define MMAPFD_STALES_HIGHWATER 50
-
-#define MMAPFD_CLEANUP_QUEUED 0x00000001
-#define MMAPFD_CLEANUP_INPROGRESS 0x00000002
 
 #define MMAPFD_WAKEUP_CLOSER                    \
     if (fdmem_open_lock == 0) {                 \
@@ -98,6 +99,7 @@ int fdmem_create(path_object_t *obp, void *extra)
             crash();
         return ENOMEM;
     }
+    __atomic_add_fetch(&fdmem_object_count, 1, __ATOMIC_RELAXED);
     return EOK;
 }
 
@@ -119,6 +121,7 @@ int fdmem_done(path_object_t *obp)
             crash();
         vector_rem(&vm_fd_vector, (unsigned) obp->fdmem.fd);
         free(obp->fdmem.name);
+        __atomic_sub_fetch(&fdmem_object_count, 1, __ATOMIC_RELAXED);
         return 1;
     }
 
@@ -596,13 +599,8 @@ again:
     return 0;
 }
 
-/* Cleaner activity, for the diagnostics below: requests sent, requests sent
- * again past the highwater mark although one was queued, requests folded into
- * one already queued or running, handler calls, calls that found a pass
- * running, passes that got a worker, and objects freed.
- */
-static unsigned vm_fd_sent, vm_fd_resent, vm_fd_folded, vm_fd_calls, vm_fd_busy,
-    vm_fd_passes, vm_fd_freed;
+/* Objects the cleaner has freed, for the diagnostics below. */
+static unsigned vm_fd_freed;
 
 /* Where the running cleanup call is, so a call that never returns shows which
  * step it is stuck in.
@@ -620,8 +618,11 @@ static unsigned vm_fd_stage;
 
 #define VM_FD_STAGE(s) __atomic_store_n(&vm_fd_stage, (s), __ATOMIC_RELAXED)
 
-#define VM_FD_TALLY(c) ((void) __atomic_add_fetch(&(c), 1, __ATOMIC_RELAXED))
-#define VM_FD_READ(c) __atomic_load_n(&(c), __ATOMIC_RELAXED)
+
+/* Restarts of one walk from the head of the list, after the list changed under
+ * it, before the walk stops and leaves the rest to another pass.
+ */
+#define VM_FD_SCAN_RESTARTS 16
 
 /* Mapped-file objects waiting on the zombie list, for diagnostics; read without
  * the lock, so the value may be a moment old.
@@ -631,69 +632,260 @@ unsigned vm_fd_zombie_count(void)
     return __atomic_load_n(&fdmem_zombie_count, __ATOMIC_RELAXED);
 }
 
+/* Live mapped-file objects, zombies included, for diagnostics; read without the
+ * lock, so the value may be a moment old.
+ */
+unsigned vm_fd_object_count(void)
+{
+    return __atomic_load_n(&fdmem_object_count, __ATOMIC_RELAXED);
+}
+
+/* Passes that sent a request on, and requests left with no call owed. */
+unsigned vm_fd_handoff_count(void)
+{
+    return VM_FD_READ(fdmem_cleaner.handoffs);
+}
+
+unsigned vm_fd_stranded_count(void)
+{
+    return VM_FD_READ(fdmem_cleaner.stranded);
+}
+
 /* Describe the cleaner's state in buf, for a log line that has to say why
  * zombies were not freed. Read without the lock, so the values may be a moment
  * old.
  */
 void vm_fd_describe(char *buf, size_t len)
 {
+    const struct vm_fd_cleaner *c = &fdmem_cleaner;
+
     snprintf(buf, len,
-             "cleanup %#x stage %u open %u close %#x sent %u resent %u folded "
-             "%u calls %u busy %u passes %u freed %u",
-             VM_FD_READ(fdmem_cleanup), VM_FD_READ(vm_fd_stage),
+             "state %#x stage %u open %u close %#x sent %u resent %u folded %u "
+             "calls %u busy %u passes %u handoffs %u retries %u stranded %u "
+             "freed %u",
+             VM_FD_READ(c->state), VM_FD_READ(vm_fd_stage),
              VM_FD_READ(fdmem_open_lock), VM_FD_READ(fdmem_close_lock),
-             VM_FD_READ(vm_fd_sent), VM_FD_READ(vm_fd_resent),
-             VM_FD_READ(vm_fd_folded), VM_FD_READ(vm_fd_calls),
-             VM_FD_READ(vm_fd_busy), VM_FD_READ(vm_fd_passes),
-             VM_FD_READ(vm_fd_freed));
+             VM_FD_READ(c->sent), VM_FD_READ(c->resent), VM_FD_READ(c->folded),
+             VM_FD_READ(c->calls), VM_FD_READ(c->busy), VM_FD_READ(c->passes),
+             VM_FD_READ(c->handoffs), VM_FD_READ(c->retries),
+             VM_FD_READ(c->stranded), VM_FD_READ(vm_fd_freed));
 }
 
-/* Schedule a pass to clean up stale mapped-file entries.
- *
- * Queues a cleanup by sending a notification to the cleanup handler unless one
- * is already queued or in progress. Always called from Proc or the termer.
+static int vm_fd_send(void)
+{
+    return msg_send_notification(ROOTTASK_COID, -1, vm_fd_code, 0) == 0 ? 0
+                                                                        : -1;
+}
+
+/* A request's fallback arms the timer without the cleaner held, so it can meet
+ * a pass's arm, and ksys_timer_settime does not yet take the timer's own lock
+ * around its field updates: keep the two settimes apart here.
+ */
+static pthread_mutex_t vm_fd_timer_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int vm_fd_arm(time_t when)
+{
+    struct _itimer value;
+    int rc;
+
+    if (timerid == -1)
+        return -1;
+    value.nsec = (uint64_t) when * 1000000000ULL;
+    value.interval_nsec = 0;
+    pthread_mutex_lock(&vm_fd_timer_mutex);
+    rc = __timer_settime((timer_t) timerid, TIMER_ABSTIME, &value, NULL);
+    pthread_mutex_unlock(&vm_fd_timer_mutex);
+    if (rc != 0) {
+        root_log(
+            "\nCannot arm timer (%d). Memory mapped file timed stale "
+            "cleaning may not work.",
+            errno);
+        return -1;
+    }
+    return 0;
+}
+
+static int vm_fd_reserve(void)
+{
+    VM_FD_STAGE(VM_FD_RESERVING);
+    if (proc_thread_pool_reserve() == 0)
+        return 0;
+    VM_FD_STAGE(VM_FD_IDLE);
+    return -1;
+}
+
+static time_t vm_fd_now(void)
+{
+    return time(0);
+}
+
+#ifdef CONFIG_DEBUG_INJECT
+/* The window a test arms between the last walk and the release. */
+static void vm_fd_window(void)
+{
+    proc_pgrp_window(PGRP_WINDOW_FDMEM_RELEASE);
+}
+#define VM_FD_WINDOW vm_fd_window
+#else
+#define VM_FD_WINDOW NULL
+#endif
+
+/* Walk the zombie list once and free what is due, or all of it when the list is
+ * past its highwater mark or memory is low, serializing against concurrent
+ * opens. Sets *due to the earliest time a zombie left falls due.
+ * Return value: VM_FD_SCAN_* flags.
+ */
+static unsigned vm_fd_scan(time_t *due)
+{
+    path_object_t **owner;
+    path_object_t *obp;
+    int force;
+    int have_due = 0;
+    unsigned restarts = 0;
+    unsigned ret = 0;
+    time_t currtime;
+    time_t mtime;
+    unsigned gen;
+
+    VM_FD_STAGE(VM_FD_LOCKING);
+    pthread_mutex_lock(&fdmem_mutex);
+    VM_FD_STAGE(VM_FD_WALKING);
+
+    /* Past MMAPFD_STALES_HIGHWATER entries the pass is forced, which makes new
+     * opens wait for it. Without that it waits for a moment with no open in
+     * flight, and a team of threads that spawn without a pause never leaves
+     * one: every exited process then kept its mapping connections, and the file
+     * system serving them ran out of open handles.
+     */
+    force = fdmem_zombie_count > MMAPFD_STALES_HIGHWATER;
+
+    currtime = time(0);
+    gen = fdmem_zombie_gen;
+    owner = &fdmem_zombies;
+    for (;;) {
+        if (gen != fdmem_zombie_gen) {
+            /* The list changed while the lock was dropped, so owner may no
+             * longer be on it: restart from the beginning, a bounded number of
+             * times; past that another pass does the rest.
+             */
+            if (++restarts > VM_FD_SCAN_RESTARTS) {
+                ret |= VM_FD_SCAN_AGAIN;
+                break;
+            }
+            gen = fdmem_zombie_gen;
+            owner = &fdmem_zombies;
+            have_due = 0;
+        }
+        obp = *owner;
+        CRASHCHECK(!obp);
+        if (obp == ZOMBIE_END)
+            break;
+        if (pa_free_size() < MIN_MEM_FREE_SIZE)
+            force = 1;
+        for (;;) {
+            /* Checked before every wait, so fdmem_done only has to wake us when
+             * the count crosses the mark while we sleep.
+             */
+            force |= fdmem_zombie_count > MMAPFD_STALES_HIGHWATER;
+            if (force)
+                atomic_or(&fdmem_close_lock, MMAPFD_CLOSE_WAIT);
+            if (!fdmem_open_lock)
+                break;
+
+            /* opening operation is still on, need to wait; fdmem_done wakes us
+             * when the list passes the highwater mark.
+             */
+            VM_FD_STAGE(VM_FD_WAITING);
+            pthread_cond_wait(&fdmem_condvar, &fdmem_mutex);
+            VM_FD_STAGE(VM_FD_WALKING);
+        }
+        atomic_clr(&fdmem_close_lock, MMAPFD_CLOSE_WAIT);
+        if (gen != fdmem_zombie_gen)
+            continue; /* changed during the wait */
+        mtime = obp->mem.pm.mtime;
+        if (force || (currtime >= mtime)) {
+            int r;
+            int fd = obp->fdmem.fd;
+
+            *owner = obp->hdr.next;
+            __atomic_sub_fetch(&fdmem_zombie_count, 1, __ATOMIC_RELAXED);
+            fdmem_cleaner_object = obp;
+            VM_FD_STAGE(VM_FD_FREEING);
+            r = object_done(obp);
+            VM_FD_STAGE(VM_FD_WALKING);
+            fdmem_cleaner_object = NULL;
+            if (r) {
+                VM_FD_TALLY(vm_fd_freed);
+
+                /* close may send _IO_CLOSE to this same worker pool. Let exit
+                 * handlers enqueue their objects and get back to receive. Keep
+                 * opens out until the old fd is gone.
+                 */
+                atomic_add(&fdmem_close_lock, 1);
+                pthread_mutex_unlock(&fdmem_mutex);
+                close(fd);
+                pthread_mutex_lock(&fdmem_mutex);
+                atomic_sub(&fdmem_close_lock, 1);
+                pthread_cond_broadcast(&fdmem_condvar);
+                continue;
+            }
+
+            /* Free failed for some reason, put things back and try again a
+             * moment later.
+             */
+            *owner = obp;
+            __atomic_add_fetch(&fdmem_zombie_count, 1, __ATOMIC_RELAXED);
+            mtime = currtime;
+        }
+        if (!have_due || mtime < *due) {
+            *due = mtime;
+            have_due = 1;
+        }
+        owner = &(*owner)->hdr.next;
+    }
+    VM_FD_STAGE(VM_FD_FINISHING);
+    pthread_mutex_unlock(&fdmem_mutex);
+
+    /* wake up opener if any */
+    MMAPFD_WAKEUP_OPENER
+
+    return ret | (have_due ? VM_FD_SCAN_DUE : 0);
+}
+
+static void vm_fd_reserve_done(void)
+{
+    proc_thread_pool_reserve_done();
+    /* Before the release, so it cannot overwrite the next call's stage. */
+    VM_FD_STAGE(VM_FD_IDLE);
+}
+
+static const struct vm_fd_cleaner_ops vm_fd_ops = {
+    .send = vm_fd_send,
+    .arm = vm_fd_arm,
+    .reserve = vm_fd_reserve,
+    .reserve_done = vm_fd_reserve_done,
+    .scan = vm_fd_scan,
+    .now = vm_fd_now,
+    .window = VM_FD_WINDOW,
+};
+
+/* Schedule a pass to clean up stale mapped-file entries: called from Proc or
+ * the termer with a zombie on the list, or when a mapping ran out of memory.
+ * See vm-fd-cleaner.c for who then owes the cleaner its call; past the
+ * highwater mark the request does not wait for an owed call that may be slow.
  * Return value: EOK.
  */
 int vm_fd_compact(void)
 {
-    unsigned old = atomic_or_value(&fdmem_cleanup, MMAPFD_CLEANUP_QUEUED);
-    int resend = 0;
-
-    /* Only the handler clears the queued flag, so a request whose notification
-     * never reached it (its sender stalled between setting the flag and
-     * sending, or the delivery was lost) used to fold every later request into
-     * nothing: under a spawn storm the list then grew until the file systems
-     * behind the mappings ran out of open handles. Past the highwater mark the
-     * cleaner is behind whatever the flag says, so send again; a pass there is
-     * forced and empties the list, which ends the extra sends.
-     */
-    if ((old & MMAPFD_CLEANUP_QUEUED) && !(old & MMAPFD_CLEANUP_INPROGRESS) &&
-        vm_fd_zombie_count() > MMAPFD_STALES_HIGHWATER)
-        resend = 1;
-    if (!(old & (MMAPFD_CLEANUP_QUEUED | MMAPFD_CLEANUP_INPROGRESS)) ||
-        resend) {
-        if (msg_send_notification(ROOTTASK_COID, -1, vm_fd_code, 0) != 0) {
-            if (!resend)
-                atomic_clr(&fdmem_cleanup, MMAPFD_CLEANUP_QUEUED);
-        } else if (resend) {
-            VM_FD_TALLY(vm_fd_resent);
-        } else {
-            VM_FD_TALLY(vm_fd_sent);
-        }
-    } else {
-        VM_FD_TALLY(vm_fd_folded);
-    }
-
+    vm_fd_cleaner_request(&fdmem_cleaner, &vm_fd_ops,
+                          vm_fd_zombie_count() > MMAPFD_STALES_HIGHWATER);
     return EOK;
 }
 
 
-/* Notification handler that reaps stale mapped-file objects.
- *
- * Walks the zombie list and frees objects whose stale time has passed (or all
- * of them when memory is low), serializing against concurrent opens. At most
- * one cleanup runs at a time. Re-arms the stale timer if zombies remain.
- * Parameters:
+/* Notification handler that reaps stale mapped-file objects: the stale timer, a
+ * request, or a pass that sent one on. Runs one pass of vm_fd_scan, or leaves
+ * the work to the pass already running. Parameters:
  *   ctp   : message context (unused)
  *   code  : notification code (unused)
  *   flags : dispatch flags (unused)
@@ -705,151 +897,11 @@ static int vm_fd_cleanup(message_context_t *ctp,
                          unsigned flags,
                          void *handle)
 {
-    path_object_t **owner;
-    path_object_t *obp;
-    int force;
-    time_t nexttime;
-    time_t currtime;
-    time_t mtime;
-    unsigned gen;
-
-#define TIME_INFINITY (~(time_t) 0)
-
-    nexttime = TIME_INFINITY;
-    VM_FD_TALLY(vm_fd_calls);
-
-    if (atomic_or_value(&fdmem_cleanup, MMAPFD_CLEANUP_INPROGRESS) &
-        MMAPFD_CLEANUP_INPROGRESS) {
-        /* Somebody's already in here */
-        VM_FD_TALLY(vm_fd_busy);
-        return EOK;
-    }
-
-    VM_FD_STAGE(VM_FD_RESERVING);
-    if (proc_thread_pool_reserve() == 0) {
-        VM_FD_TALLY(vm_fd_passes);
-        VM_FD_STAGE(VM_FD_LOCKING);
-        pthread_mutex_lock(&fdmem_mutex);
-        VM_FD_STAGE(VM_FD_WALKING);
-
-        /* Past MMAPFD_STALES_HIGHWATER entries the pass is forced, which makes
-         * new opens wait for it. Without that it waits for a moment with no
-         * open in flight, and a team of threads that spawn without a pause
-         * never leaves one: every exited process then kept its mapping
-         * connections, and the file system serving them ran out of open
-         * handles.
-         */
-        force = fdmem_zombie_count > MMAPFD_STALES_HIGHWATER;
-
-        currtime = time(0);
-        gen = fdmem_zombie_gen;
-        owner = &fdmem_zombies;
-        for (;;) {
-            obp = *owner;
-            CRASHCHECK(!obp);
-            if (obp == ZOMBIE_END)
-                break;
-            if (pa_free_size() < MIN_MEM_FREE_SIZE)
-                force = 1;
-            for (;;) {
-                /* Checked before every wait, so fdmem_done only has to wake us
-                 * when the count crosses the mark while we sleep.
-                 */
-                force |= fdmem_zombie_count > MMAPFD_STALES_HIGHWATER;
-                if (force)
-                    atomic_or(&fdmem_close_lock, MMAPFD_CLOSE_WAIT);
-                if (!fdmem_open_lock)
-                    break;
-
-                /* opening operation is still on, need to wait; fdmem_done wakes
-                 * us when the list passes the highwater mark.
-                 */
-                VM_FD_STAGE(VM_FD_WAITING);
-                pthread_cond_wait(&fdmem_condvar, &fdmem_mutex);
-                VM_FD_STAGE(VM_FD_WALKING);
-            }
-            atomic_clr(&fdmem_close_lock, MMAPFD_CLOSE_WAIT);
-            if (gen != fdmem_zombie_gen) {
-                /* List has been changed, restart from begining */
-                gen = fdmem_zombie_gen;
-                owner = &fdmem_zombies;
-                /* RUSH1: Do we want to limit the number of restarts? */
-                continue;
-            }
-            mtime = obp->mem.pm.mtime;
-            if (force || (currtime >= mtime)) {
-                int r;
-                int fd = obp->fdmem.fd;
-
-                *owner = obp->hdr.next;
-                __atomic_sub_fetch(&fdmem_zombie_count, 1, __ATOMIC_RELAXED);
-                fdmem_cleaner_object = obp;
-                VM_FD_STAGE(VM_FD_FREEING);
-                r = object_done(obp);
-                VM_FD_STAGE(VM_FD_WALKING);
-                fdmem_cleaner_object = NULL;
-                if (r) {
-                    VM_FD_TALLY(vm_fd_freed);
-
-                    /* close may send _IO_CLOSE to this same worker pool. Let
-                     * exit handlers enqueue their objects and get back to
-                     * receive. Keep opens out until the old fd is gone.
-                     */
-                    atomic_add(&fdmem_close_lock, 1);
-                    pthread_mutex_unlock(&fdmem_mutex);
-                    close(fd);
-                    pthread_mutex_lock(&fdmem_mutex);
-                    atomic_sub(&fdmem_close_lock, 1);
-                    pthread_cond_broadcast(&fdmem_condvar);
-                    if (gen != fdmem_zombie_gen) {
-                        gen = fdmem_zombie_gen;
-                        owner = &fdmem_zombies;
-                    }
-                    continue;
-                }
-                /* Free failed for some reason, put things back */
-                *owner = obp;
-                __atomic_add_fetch(&fdmem_zombie_count, 1, __ATOMIC_RELAXED);
-                nexttime = currtime;
-            } else if (mtime < nexttime) {
-                if (mtime == 0)
-                    crash();
-                nexttime = mtime;
-            }
-            owner = &(*owner)->hdr.next;
-        }
-        VM_FD_STAGE(VM_FD_FINISHING);
-        pthread_mutex_unlock(&fdmem_mutex);
-
-        proc_thread_pool_reserve_done();
-    }
-
-    /* Before the flags clear, so it cannot overwrite the next call's stage. */
-    VM_FD_STAGE(VM_FD_IDLE);
-    fdmem_cleanup = 0;
-
-    /* wake up opener if any */
-    MMAPFD_WAKEUP_OPENER if (fdmem_zombies != ZOMBIE_END)
-    {
-        struct _itimer value;
-
-        /* There are fd's pending to be cleaned */
-        currtime = time(0);
-        if (nexttime == TIME_INFINITY)
-            nexttime = currtime;
-        if (nexttime <= currtime)
-            nexttime = currtime + STALE_CLEAN_INTERVAL;
-        value.nsec = (uint64_t) nexttime * 1000000000ULL,
-        value.interval_nsec = 0;
-        if (__timer_settime((timer_t) timerid, TIMER_ABSTIME, &value, NULL) !=
-            0) {
-            root_log(
-                "\nCannot arm timer (%d). Memory mapped file timed stale "
-                "cleaning may not work.",
-                errno);
-        }
-    }
-
+    (void) ctp;
+    (void) code;
+    (void) flags;
+    (void) handle;
+    vm_fd_cleaner_run(&fdmem_cleaner, &vm_fd_ops);
     return EOK;
 }
 

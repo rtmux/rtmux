@@ -12,8 +12,11 @@
  * channel destroy (thread_client_departed), but it runs from timer and event
  * delivery under caller locks, so it may not take the PI lock or walk the wait
  * chain the server is blocked in. It queues the server on the running hart's
- * list instead; kernel_exit settles that list in thread context, where both are
- * allowed, before the hart resumes a thread or idles.
+ * list instead, unless a hart's list already holds it; kernel_exit on the hart
+ * holding it settles that list in thread context, where both are allowed,
+ * before the hart resumes a thread or idles. On SMP the idle loop also settles
+ * it before it sleeps (idle_settle_deferred), which handles departures queued
+ * by interrupts taken in the idle loop's wake window.
  *
  * Memory ordering: the loan-end store precedes the list lock's release, and the
  * settle pops the server under the same lock, so its recomputation reads that

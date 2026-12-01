@@ -45,6 +45,7 @@ void test_timers(void);
 void test_stdio_exit(void);
 int stdio_exit_child(const char *what);
 void test_cputime(void);
+void test_rlimit_cpu_kill_stall(void);
 /* Wait (up to 3 s) until thread tid is in state (a STATE_* of sys/states.h). */
 bool wait_thread_state(pthread_t tid, int state);
 void test_nanosleep_1ns_storm(void);
@@ -96,6 +97,7 @@ int serial_unblock_child(int announce);
 int disconnect_under_alloc_failure(void);
 struct stall_watch {
     pid_t pid;
+    pid_t last_pid; /* child spawned by the last start, even after reaping */
     int events, release;
 };
 int stall_watch_start(struct stall_watch *, const char *site);
@@ -103,6 +105,16 @@ void stall_watch_release(struct stall_watch *);
 void stall_watch_finish(struct stall_watch *);
 int stall_watch_entered(struct stall_watch *);
 int inject_run(const char *a1, const char *a2, const char *a3);
+int inject_run4(const char *a1, const char *a2, const char *a3, const char *a4);
+struct inject_serve {
+    pid_t pid;
+    int to, from;
+};
+int inject_serve_start(struct inject_serve *);
+void inject_serve_send(struct inject_serve *, const char *line);
+bool inject_serve_line(struct inject_serve *, char *buf, size_t n);
+int inject_serve_cmd(struct inject_serve *, const char *fmt, ...);
+void inject_serve_stop(struct inject_serve *);
 int test_thread_blocked(pthread_t tid, int state);
 int test_chan_open(unsigned flags, int *chid, int *coid);
 int test_wait_flag(atomic_int *flag, int want, int ms);
@@ -110,11 +122,15 @@ int test_wait_flag(atomic_int *flag, int want, int ms);
  * interrupts the wait.
  */
 pid_t test_waitpid(pid_t pid, int *status);
+/* Milliseconds since start (CLOCK_MONOTONIC). */
+long ms_since(const struct timespec *start);
 /* Arm a roottask debug window (_PROC_JOBCTL_DEBUG, CONFIG_DEBUG_INJECT): where
  * is a PGRP_WINDOW_* site, ms how long the next operation there is held; with
  * PGRP_WINDOW_ACTIVE, whether window ms is open now. 1 on success.
  */
 int test_window_arm(unsigned where, unsigned ms);
+/* Send _PROC_JOBCTL_DEBUG (arg, arg2) to roottask: EOK or the errno. */
+int test_jobctl_debug(unsigned arg, int arg2);
 void test_receive_within(uint64_t ns);
 /* CLOCK_MONOTONIC in ns. */
 uint64_t test_mono_ns(void);
@@ -128,6 +144,8 @@ void *test_shm_page(const char *name, int create);
 int test_start_thread(pthread_t *tid, int policy, int prio, void *(*fn)(void *), void *arg);
 int test_reply_claim(void);
 int test_kill_slow_reap(void);
+int test_exit_unmap_failure(void);
+int exit_unmap_child(void);
 int slow_reap_child(void);
 int test_xfer_resume(void);
 int test_cap_step(void);
@@ -146,6 +164,12 @@ int mutex_waiting_withdrawn(void);
 int condvar_interrupt_stale(void);
 int wait_rewait(void);
 int timer_fire_stale(void);
+int timer_settime_window(void);
+int timer_destroy_window(void);
+int exit_heir_window(void);
+int exit_heir_child(void);
+int exit_flag_window(void);
+int exit_flag_child(void);
 int sync_kill_handoff(void);
 int block_request_race(void);
 int dispatch_window(void);
@@ -157,10 +181,13 @@ int ns_open_detach(void);
 void test_ioserv_lost_reply_binding(void);
 int test_ioserv_lost_reply_unblock(void);
 int pte_partial_map(void);
+int pte_privatize_child(void);
 void test_shm_past_end(void);
 int shm_past_end_child(const char *what);
 void test_sticky_reload(void);
+void test_sticky_open_errors(void);
 int test_write_undo(void);
+int test_sticky_cleaner_window(void);
 int sticky_reload_child(const char *what);
 int anon_map_failure(void);
 int cow_privatize_failure(void);
@@ -206,6 +233,11 @@ int exec_swap_report(const char *arg);
 int exec_swap_chain(const char *count);
 int pgrp_tty_child(int race);
 int disconnect_child(const char *pid_arg, const char *chid_arg);
+int notification_flood_child(const char *mode, const char *pid_arg,
+                              const char *chid_arg);
+int notification_lend_window(void);
+int send_handoff_window(void);
+int send_lend_window(void);
 void test_posix_options(void);
 void test_sysconf(void);
 
@@ -215,6 +247,11 @@ void test_sysconf(void);
  */
 extern char **test_initial_envp;
 void test_capgate(void);
+void test_debug_lifetime(void);
+int debug_lifetime_target_child(void);
+int debug_lifetime_owner_child(int argc, char *argv[]);
+int debug_stop_spin_child(void);
+int stop_continue_window(void);
 void test_leak(void);
 void test_gauges(void);
 void test_detach_race_laps(int laps);
@@ -313,6 +350,13 @@ int capgate_child_record(const char *pid_arg,
                          const char *mode);
 int capgate_child_dup_attack(int argc, char **argv);
 int capgate_child_dup_replay(const char *hex);
+int capgate_child_keydata(void);
+int capgate_child_pa_sizes(void);
+int capgate_child_debug_attach(const char *target_arg);
+void test_debug_attach_flags(void);
+int capgate_child_flag_table(void);
+void test_kcall_flag_table(void);
+void test_kcall_flag_table_private(bool require_private);
 int nvme_raw_child(void);
 int sys_log_child(void);
 void test_sys_log_wrap(void);

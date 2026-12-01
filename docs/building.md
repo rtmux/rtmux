@@ -130,7 +130,9 @@ Per-component Makefiles, every output under `$(OUT)`:
 `make check` runs the static gates, boots RTMux, and runs the conformance
 suites. Narrower entry points: `make check-rt`, `make check-formal`,
 `make check-lkl`, `make check-lkl-qemu`, `make check-lkl-differential`,
-`make posix-profile-boot-probe`, `make lkl-profile-smoke`. The testing entry
+`make posix-profile-boot-probe`, `make lkl-profile-smoke`. `make check-reply-claim`
+runs the focused debug-inject claim and rejected-arm cases on four harts by default;
+it requires every case to pass and fails on a skip. The testing entry
 points are `tests/userland/syscall_testing` (boot and exec it) and
 `scripts/qemu-regress.sh --mode <mode>`.
 
@@ -144,6 +146,36 @@ pass marker and its gdb dump bound, and logs the effective timeout when the
 scale is not 1. `scripts/vi-test.py` scales its waits for output the same way.
 Measured latencies, such as the 100 ms Ctrl-C bound in
 `make check-serial-priority`, are not scaled. A malformed value fails the run.
+
+### Freed-memory poisoning
+
+`CONFIG_DEBUG_POISON_FREE=y` (development builds) fills each page-table page
+that `cpu_pgdir_free` releases, and each thread object the thread reap frees
+(`object_free` on `thread_souls`), with the byte `0x6b`, and holds the last
+256 pages and 128 threads back from their allocators, still in the kernel's
+direct map (`kernel/debug/poison-free.c`). A late use is then named rather than
+landing on another owner's data:
+
+- a pointer read from a freed thread is `0x6b6b6b6b6b6b6b6b`, a non-canonical
+  address, so the fault report carries the poison;
+- every software page-table walker (`sv39-lookup.h`) checks each entry it reads
+  and crashes with `poison: page-table walk read freed table`; a hardware walk
+  finds a leaf with reserved bits set and page-faults;
+- a store into a held page or thread is reported, with its offset, when the
+  object leaves the hold and is checked before it is really freed.
+
+Limits: an object older than the hold is reused as usual, so a late use of it
+reads its new owner's data and is not caught; a store is found only when its
+object leaves the hold, and one that writes `0x6b` is missed; a root page keeps
+its kernel half (L2 entries 256..511) so a hart still on that `satp` can take a
+trap, and only its user half is poisoned. `mm_mdestroy` also poisons the
+`address_t`, which goes back to the heap at once. The first address space
+created runs a self-test: it builds a page table with level-zero tables from
+both the kernel heap (`cpu_map_pages`) and `pa` (`cpu_pte_manipulate`), frees it
+with `cpu_pgdir_free`, frees a thread soul with `object_free`, checks each is
+poisoned and held, and prints `poison: self-test passed`. Put the option in
+`.config` before `scripts/qemu-regress.sh`, whose variant kernels build from it.
+The host test `sv39-poison-test` (`make host-tests`) checks the walker hook.
 
 ## Continuous integration
 
