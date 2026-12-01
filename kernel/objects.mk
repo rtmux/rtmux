@@ -79,7 +79,7 @@ KER_EXT_SRC = ext/bind ext/process \
                ext/trace ext/query \
                ext/exit \
                ext/mm-xboundary ext/vaddrinfo \
-               ext/manipulate ext/pa \
+               ext/manipulate ext/load-stats ext/pa \
                ext/smp ext/register \
                ext/as-memcpy
 
