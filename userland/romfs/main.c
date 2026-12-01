@@ -337,23 +337,27 @@ static int fs_readdir(ioserv_context_t *ctp, io_read_t *msg, struct fs_ocb *ocb)
 
 /* IO: stat */
 
+/* The stat of ocb's file, as fs_stat replies it and fs_mmap identifies it. */
+static void fs_fill_stat(const struct fs_ocb *ocb, struct stat *st)
+{
+    memset(st, 0, sizeof *st);
+    st->st_dev = fs_devno;
+    st->st_ino = ocb->inum;
+    st->st_mode = romfs_mode(&ocb->di);
+    st->st_nlink = ocb->di.nlink;
+    st->st_uid = (uid_t) ocb->di.uid;
+    st->st_gid = (gid_t) ocb->di.gid;
+    st->st_size = (off_t) ocb->di.size;
+    st->st_atime = (time_t) ocb->di.atime;
+    st->st_mtime = (time_t) ocb->di.mtime;
+    st->st_ctime = (time_t) ocb->di.ctime;
+    st->st_blksize = ROMFS_BSIZE;
+    st->st_blocks = (blkcnt_t) ((ocb->di.size + ROMFS_BSIZE - 1) / ROMFS_BSIZE);
+}
+
 static int fs_stat(ioserv_context_t *ctp, io_stat_t *msg, struct fs_ocb *ocb)
 {
-    memset(&msg->o, 0, sizeof(msg->o));
-    msg->o.st_dev = fs_devno;
-    msg->o.st_ino = ocb->inum;
-    msg->o.st_mode = romfs_mode(&ocb->di);
-    msg->o.st_nlink = ocb->di.nlink;
-    msg->o.st_uid = (uid_t) ocb->di.uid;
-    msg->o.st_gid = (gid_t) ocb->di.gid;
-    msg->o.st_size = (off_t) ocb->di.size;
-    msg->o.st_atime = (time_t) ocb->di.atime;
-    msg->o.st_mtime = (time_t) ocb->di.mtime;
-    msg->o.st_ctime = (time_t) ocb->di.ctime;
-    msg->o.st_blksize = ROMFS_BSIZE;
-    msg->o.st_blocks =
-        (blkcnt_t) ((ocb->di.size + ROMFS_BSIZE - 1) / ROMFS_BSIZE);
-
+    fs_fill_stat(ocb, &msg->o);
     return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o));
 }
 
@@ -500,6 +504,7 @@ static int fs_devctl(ioserv_context_t *ctp,
 static int fs_mmap(ioserv_context_t *ctp, io_mmap_t *msg, struct fs_ocb *ocb)
 {
     struct fs_ocb *map;
+    struct stat st;
 
     if (!ocb)
         return EBADF;
@@ -518,8 +523,15 @@ static int fs_mmap(ioserv_context_t *ctp, io_mmap_t *msg, struct fs_ocb *ocb)
         ocb_free(map);
         return err;
     }
+
+    /* Say which file this is, as fs_stat would, and that the file system is
+     * read-only, so roottask can share the mapping without an fstat and a
+     * devctl.
+     */
+    fs_fill_stat(map, &st);
     memset(&msg->o, 0, sizeof msg->o);
     msg->o.coid = ctp->info.coid;
+    _io_mmap_reply_ident(&msg->o, &st, _MOUNT_READONLY);
     return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
 }
 

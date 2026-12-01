@@ -4458,6 +4458,34 @@ result: 6480 messages for 1620 loads, 4.00 per spawn, loader.image_msgs_max 4
 rollback-threshold: any spawn from the boot cpio taking more than 4 messages (spawn-storm fails)
 ```
 
+### Private file mapping
+
+A private mapping of a file (`mmap(MAP_PRIVATE)`, which the loader's shared
+text also is: `image_map_text` in `servers/roottask/sys/loader-elf.c`)
+is resolved by roottask's `mem_map_fd` (`servers/roottask/mem/vm-fd.c`), which
+sends `_IO_MMAP` to the server behind the file. To share one object among every
+process that maps the same file, it used to follow with an `fstat` and a
+mount-flags devctl: three messages per map, and a fourth, the close of the
+server's new connection, when another object already holds the file (as every
+spawn's shared text finds). A server that identifies the file in its `_IO_MMAP`
+reply (`_IO_MMAP_REPLY_IDENT`, with mode, dev, ino, size, mtime and the mount
+flags) saves the `fstat` and the devctl; the boot cpio and
+romfs do, so a private map of either costs one message, two with the close. A
+server that leaves `_IO_MMAP_REPLY_IDENT` clear (the sticky-reload test server
+in `tests/userland/sticky-reload.c`) keeps the old path; `lkl-fsd` has
+no mmap handler. The `mmapfd.private_maps` and `mmapfd.private_map_msgs` keys of
+`/sys/kstats` count them.
+
+```perf-evidence
+claim: a private file mapping from the boot cpio or romfs costs 2 fewer messages: 1 instead of 3, or 2 instead of 4 with the duplicate connection's close
+metric: operation count: messages to the file's server per private map (mmapfd.private_map_msgs delta / mmapfd.private_maps delta)
+command: scripts/qemu-regress.sh --mode syscall-testing --keep-logs --timeout 900 (fdmem_private_map: lines)
+config: qemu-system-riscv64 virt, 4 vCPU, 256 MB, TCG, bundled OpenSBI, configs/defconfig; a one-page PROT_READ MAP_PRIVATE map of /bin/true (cpio) and /usr/conf/passwd
+baseline: 3 messages per map (4 with the close) with the servers not setting _IO_MMAP_REPLY_IDENT (_IO_MMAP, fstat, mount-flags devctl)
+result: 1 message per map, 2 with the close, for both files
+rollback-threshold: a private map of either file taking more than 2 messages (fdmem private map costs one message fails)
+```
+
 ### Spawn TLB shootdowns
 
 Every PTE change roottask makes to a spawn's address space while loading it

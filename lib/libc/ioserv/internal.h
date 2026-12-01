@@ -49,6 +49,11 @@ enum _ioserv_handle_type {
     _IOSERV_HANDLE_DISCONNECT,
     _IOSERV_HANDLE_UNLOCK,
     _IOSERV_HANDLE_LOCK = (int) (~0u ^ (~0u >> 1)),
+
+    /* With FIND: an info that names an endpoint cap finds only the binding set
+     * for that cap (EBADF otherwise).
+     */
+    _IOSERV_HANDLE_CHECK_CAP = (int) ((~0u ^ (~0u >> 1)) >> 1),
     _IOSERV_HANDLE_FIND_LOCK = _IOSERV_HANDLE_FIND | _IOSERV_HANDLE_LOCK,
     _IOSERV_HANDLE_DISCONNECT_LOCK =
         _IOSERV_HANDLE_DISCONNECT | _IOSERV_HANDLE_LOCK,
@@ -60,6 +65,12 @@ struct _ioserv_handle_entry {
     void *handle;
     int coid;
     struct _ioserv_handle_entry **prev;
+
+    /* The client's endpoint cap for coid when the binding was set: a close and
+     * reopen at the same coid reads back another, so a dup that names the cap
+     * it checked (_IOSERV_HANDLE_CHECK_CAP) cannot take the new binding.
+     */
+    uint64_t cap;
 };
 
 union _ioserv_entry_bucket {

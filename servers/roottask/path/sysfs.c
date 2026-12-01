@@ -272,10 +272,12 @@ static size_t synth_kstats(char *buf, size_t cap)
                    "mmapfd.objects=%u\nmmapfd.handoffs=%u\n"
                    "mmapfd.stranded=%u\nroottask.connections=%u\n"
                    "roottask.connections_stale=%u\n"
-                   "roottask.connections_partial=%u\n",
+                   "roottask.connections_partial=%u\n"
+                   "mmapfd.private_maps=%lu\nmmapfd.private_map_msgs=%lu\n",
                    live, mappings, peak, vm_fd_zombie_count(),
                    vm_fd_object_count(), vm_fd_handoff_count(),
-                   vm_fd_stranded_count(), conns, stale, partial ? 1U : 0U);
+                   vm_fd_stranded_count(), conns, stale, partial ? 1U : 0U,
+                   vm_fd_private_map_count(), vm_fd_private_map_msg_count());
     }
 
     /* The TLB and I-cache counters come from the same kernel call as the pools:
@@ -298,14 +300,16 @@ static size_t synth_kstats(char *buf, size_t cap)
                    (unsigned long long) ks.tlb.load_over_half,
                    (unsigned long long) ks.tlb.icache_remote_syncs);
     {
-        unsigned long loads, msgs;
+        unsigned long loads, msgs, fds, fd_calls;
         unsigned msgs_max;
 
         loader_image_stats(&loads, &msgs, &msgs_max);
+        loader_fd_stats(&fds, &fd_calls);
         kstats_put(&o,
                    "loader.images=%lu\nloader.image_msgs=%lu\n"
-                   "loader.image_msgs_max=%u\n",
-                   loads, msgs, msgs_max);
+                   "loader.image_msgs_max=%u\nloader.fds=%lu\n"
+                   "loader.fd_calls=%lu\n",
+                   loads, msgs, msgs_max, fds, fd_calls);
     }
     {
         uint64_t reap_max, reap_slow;

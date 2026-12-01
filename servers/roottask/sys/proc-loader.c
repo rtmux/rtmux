@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <exec-path.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <string.h>
 #include <termios.h>
@@ -221,7 +222,25 @@ static void loader_revoke_key(struct loader_context *lcp)
     (void) msg_sendv(ROOTTASK_COID, &siov, 1, NULL, 0);
 }
 
-static int action_close(int fd);
+/* Parent fds the loaders tried to dup into children through their servers, and
+ * the kernel calls loader_fd made for them (the lookup that found the fd, the
+ * attach, the dup key and, unless the key or the cap check failed, the
+ * _IO_DUP): the loader.fds and loader.fd_calls keys of /sys/kstats.
+ */
+static atomic_ulong loader_fds;
+static atomic_ulong loader_fd_calls;
+
+static void loader_fd_note(unsigned calls)
+{
+    atomic_fetch_add_explicit(&loader_fds, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&loader_fd_calls, calls, memory_order_relaxed);
+}
+
+void loader_fd_stats(unsigned long *fds, unsigned long *calls)
+{
+    *fds = atomic_load_explicit(&loader_fds, memory_order_relaxed);
+    *calls = atomic_load_explicit(&loader_fd_calls, memory_order_relaxed);
+}
 
 /* Get the fd list that needs duplicating, either from the explicit spawn fd
  * array or by walking the parent's inherited descriptors. connect_server_info()
@@ -233,7 +252,6 @@ static int loader_fd(struct loader_context *lcp)
     struct _server_info info;
     int *pfd, fd2, fd, nfds, i_nfds;
     enum { _FD_SPAWN_LIST, _FD_SPAWN_NOCLOEXC } type;
-    io_dup_t msgdup;
     struct _proc_spawn_fd_info ent;
     int parent_fd;
 
@@ -323,7 +341,14 @@ static int loader_fd(struct loader_context *lcp)
         }
 
         if (!((unsigned) info.chid & RTMUX_GLOBAL_CHANNEL)) {
-            int err = loader_dup_key(lcp, parent_fd, fd, &ent);
+            unsigned calls = 3; /* the lookup, the attach and the key */
+            int err;
+
+            /* A test can hold either window open (CONFIG_DEBUG_INJECT) to close
+             * and reopen the parent's fd inside it.
+             */
+            proc_pgrp_window(PGRP_WINDOW_LOADER_KEY);
+            err = loader_dup_key(lcp, parent_fd, fd, &ent);
 
             /* The parent's other threads run on: one can close the fd, or close
              * it and open another at its number, after the lookup above. The
@@ -335,33 +360,31 @@ static int loader_fd(struct loader_context *lcp)
             if (err == EOK && ent.endpoint_cap != info.endpoint_cap)
                 err = EBADF;
             if (err == EOK) {
-                struct _server_info now;
+                io_dup_t msgdup;
 
                 spawn_dup_init(&msgdup, lcp->ctx.ppid, ent.srcnd, ent.scoid,
-                               ent.coid);
+                               ent.coid, ent.endpoint_cap);
                 msgdup.i.key = ent.key;
                 root_trace("loader_fd: msg_send DUP fd=%d scoid=0x%x coid=%d\n",
                            fd, info.scoid, info.coid);
+                proc_pgrp_window(PGRP_WINDOW_LOADER_DUP);
+
+                /* The server finds the parent's binding when the dup arrives,
+                 * and a close and reopen after the key reply can have replaced
+                 * it. The dup names the cap checked above, so the server copies
+                 * the binding only if it is still that one and refuses another
+                 * with EBADF, in the same lookup (_ioserv_dup_handler, through
+                 * which every I/O server takes _IO_DUP; a server that did not
+                 * would need the old lookup after the dup back). A binding set
+                 * without a known cap (the parent's cap table was full at its
+                 * open) is not checked and is dup'd as before.
+                 */
+                calls++;
                 /* ipc-send: roottask-fsio -> romfs,lkl-fsd,dev-nvme,pipe */
-                if (msg_send(fd, &msgdup.i, sizeof msgdup.i, 0, 0) == -1) {
+                if (msg_send(fd, &msgdup.i, sizeof msgdup.i, 0, 0) == -1)
                     err = errno;
-                } else if (connect_server_info(lcp->ctx.ppid,
-                                               (uint64_t) parent_fd,
-                                               &now) != parent_fd ||
-                           now.endpoint_cap != info.endpoint_cap) {
-                    /* The server finds the parent's binding when the dup
-                     * arrives, and a close and reopen after the key reply can
-                     * have replaced it (with a close-on-exec file, say). A cap
-                     * that is still the fd's means no close came between the
-                     * lookup and here, so the dup copied the file the key was
-                     * checked for. Otherwise undo the dup.
-                     */
-                    err = action_close(fd);
-                    if (err != EOK)
-                        return err;
-                    err = EBADF;
-                }
             }
+            loader_fd_note(calls);
 
             /* A scanned fd closed meanwhile was not there to inherit: the child
              * goes without it, as if the close came before the spawn. An fd the

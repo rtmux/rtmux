@@ -175,6 +175,8 @@ int exit_flag_child(void);
 int sync_kill_handoff(void);
 int block_request_race(void);
 int dispatch_window(void);
+int dup_reopen(void);
+int dup_reopen_child(const char *fdarg);
 int k65_windows(void);
 int boot_tick_catch_up(void);
 int ns_open_deferral(void);
@@ -207,6 +209,7 @@ void test_loader_context_share(void);
  */
 int kstats_read(int fd, char *buf, size_t cap);
 long kstats_get(const char *snap, const char *key);
+int kstats_sample(int fd, const char *const *keys, long *out, int n);
 long kstats_lookup(const char *key, char *buf, size_t cap);
 long kstats_value(const char *key);
 /* A gauge read outside a soak census (docs/kstats.md, "Soak census"), whose

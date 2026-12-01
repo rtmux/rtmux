@@ -1091,6 +1091,130 @@ static void *kstats_thread_body(void *arg)
     return NULL;
 }
 
+/* One private PROT_READ map of fd, and the mmapfd.private_maps and
+ * mmapfd.private_map_msgs deltas across it. False if the map or /sys/kstats
+ * failed.
+ */
+static bool private_map_delta(int fd, long *maps, long *msgs)
+{
+    static const char *const keys[] = {"mmapfd.private_maps",
+                                       "mmapfd.private_map_msgs"};
+    long before[2], after[2];
+    void *p;
+
+    if (kstats_sample(-1, keys, before, 2) != 0)
+        return false;
+    p = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED)
+        return false;
+    (void) munmap(p, 4096);
+    if (kstats_sample(-1, keys, after, 2) != 0)
+        return false;
+    *maps = after[0] - before[0];
+    *msgs = after[1] - before[1];
+    return true;
+}
+
+/* A private mapping of a file whose server identifies it in the _IO_MMAP reply
+ * (the boot cpio and romfs, both read-only) costs that message, plus the close
+ * of the server's new connection when another object already holds the file
+ * (the usual case for /bin/true, whose text every spawn shares): roottask takes
+ * the file's identity and the read-only mount from the reply instead of an
+ * fstat and a mount-flags devctl, which cost two more. A map from another
+ * process may land in the same window (a spawn maps its image), so a window
+ * that counts other than one map is tried again.
+ */
+static void test_fdmem_private_map_msgs(void)
+{
+    /* /bin/true comes from the boot cpio; /usr is romfs on the NVMe mainfs
+     * unless CONFIG_USR_IN_INITRAMFS puts it in the cpio too.
+     */
+    static const char *const paths[] = {"/bin/true", "/usr/conf/passwd"};
+
+    for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {
+        long maps = 0, msgs = 0;
+        char what[96];
+        bool ok = false;
+        int fd = open(paths[i], O_RDONLY);
+
+        snprintf(what, sizeof what, "fdmem private map costs one message: %s",
+                 paths[i]);
+        if (fd < 0) {
+            test_skip(what, "file not present in this configuration");
+            continue;
+        }
+        for (int tries = 0; tries < 5; tries++) {
+            if (!(ok = private_map_delta(fd, &maps, &msgs)) || maps == 1)
+                break;
+        }
+        (void) close(fd);
+        if (!ok || maps != 1) {
+            test_fail(what, !ok ? "mmap or /sys/kstats failed"
+                                : "another map kept landing in the window");
+            continue;
+        }
+        if (msgs < 1)
+            test_fail(what, "a private map sent no _IO_MMAP");
+        else
+            check(msgs <= 2, what,
+                  "a private map sent an fstat or a devctl after its _IO_MMAP");
+        printf("fdmem_private_map: %s maps=%ld msgs=%ld\n", paths[i], maps,
+               msgs);
+    }
+}
+
+/* One spawn of /bin/true, and the loader.fds and loader.fd_calls deltas across
+ * it. False if the spawn or /sys/kstats failed.
+ */
+static bool spawn_true_fd_delta(long *fds, long *calls)
+{
+    static const char *const keys[] = {"loader.fds", "loader.fd_calls"};
+    char *argv[] = {"true", NULL};
+    long before[2], after[2];
+    pid_t pid;
+    int status;
+
+    if (kstats_sample(-1, keys, before, 2) != 0 ||
+        posix_spawn(&pid, "/bin/true", NULL, NULL, argv, environ) != 0 ||
+        test_waitpid(pid, &status) != pid || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0 || kstats_sample(-1, keys, after, 2) != 0)
+        return false;
+    *fds = after[0] - before[0];
+    *calls = after[1] - before[1];
+    return true;
+}
+
+/* An fd a spawn inherits costs the loader 4 kernel calls: the lookup that finds
+ * it, the attach in the child, the dup key and the _IO_DUP, which names the cap
+ * the loader checked so the server refuses a reopened fd itself, with no lookup
+ * after the dup to see whether it was. loader.fd_calls counts them for every
+ * loader, so the check is the ratio over a spawn of /bin/true that inherits the
+ * suite's stdio: other spawns meanwhile pay the same. The two keys are read in
+ * one snapshot but not updated as one, so a snapshot taken while another loader
+ * adds its fd is tried again; a loader that pays 5 per fd never gives a ratio
+ * of 4.
+ */
+static void test_loader_fd_calls(void)
+{
+    long fds = 0, calls = 0;
+    char why[96];
+    bool ok = false, pass = false;
+
+    for (int tries = 0; tries < 5 && !pass; tries++) {
+        ok = spawn_true_fd_delta(&fds, &calls);
+        pass = ok && fds >= 1 && calls == 4 * fds;
+    }
+    if (!ok) {
+        test_fail("loader inherited fd costs 4 kernel calls",
+                  "spawn of /bin/true or /sys/kstats failed");
+        return;
+    }
+    snprintf(why, sizeof why, "%ld fds took %ld calls (want 4 each)", fds,
+             calls);
+    check(pass, "loader inherited fd costs 4 kernel calls", why);
+    printf("loader_fd_calls: fds=%ld calls=%ld\n", fds, calls);
+}
+
 /* /sys/kstats: every line is key=value, each documented key appears exactly
  * once, and soul.thread.used moves by exactly one while a thread is alive.
  */
@@ -1212,7 +1336,13 @@ static void test_sys_kstats(void)
               kstats_get(snap, "roottask.connections_partial") <= 1 &&
               kstats_get(snap, "exit.reap_max_ns") >= 0 &&
               kstats_get(snap, "exit.reap_over_100ms") >= 0 &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 40 +
+              kstats_get(snap, "loader.fds") >= 0 &&
+              kstats_get(snap, "loader.fd_calls") >=
+                  kstats_get(snap, "loader.fds") &&
+              kstats_get(snap, "mmapfd.private_maps") >= 0 &&
+              kstats_get(snap, "mmapfd.private_map_msgs") >=
+                  kstats_get(snap, "mmapfd.private_maps") &&
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 44 +
                               (size_t) rt_heap + (size_t) harts),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");
@@ -14207,6 +14337,8 @@ void test_vfs(void)
     test_nvme_negative_lseek();
     test_nvme_raw_perm();
     test_sys_kstats();
+    test_fdmem_private_map_msgs();
+    test_loader_fd_calls();
     test_sys_log_read();
     test_sysfs_open_stress();
     test_spawn_concurrent();

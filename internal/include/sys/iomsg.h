@@ -636,11 +636,51 @@ struct _io_mmap {
 
 struct _io_mmap_reply {
     uint32_t zero;
-    uint32_t flags;
+    uint32_t flags; /* _IO_MMAP_REPLY_* */
     uint64_t offset;
     int32_t coid;
     int32_t fd;
+
+    /* The mapped file's identity and its file system's mount flags, valid when
+     * flags has _IO_MMAP_REPLY_IDENT: what an fstat and a
+     * DEVCTL_GET_MOUNT_FLAGS of coid would return, so the mapper need not ask.
+     * A server that sets no flag may reply with only the fields above.
+     */
+    uint32_t mode;
+    uint32_t dev;
+    uint64_t ino;
+    int64_t size;
+    int64_t mtime;
+    uint32_t mount_flags;
+    uint32_t zero2;
 };
+
+/* _io_mmap_reply.flags */
+#define _IO_MMAP_REPLY_IDENT 0x00000001U /* mode..mount_flags are set */
+
+/* The first 24 bytes are all a server that predates the identity sends. */
+_Static_assert(__builtin_offsetof(struct _io_mmap_reply, mode) == 24,
+               "_io_mmap_reply: identity follows the original reply");
+_Static_assert(sizeof(struct _io_mmap_reply) == 64, "_io_mmap_reply: size");
+_Static_assert(sizeof(struct _io_mmap_reply) <= sizeof(struct _io_mmap),
+               "_io_mmap_reply: fits the request a server replies over");
+
+/* Fill an _IO_MMAP reply's identity from the stat the server's _IO_STAT would
+ * return and the mount flags its DEVCTL_GET_MOUNT_FLAGS would, so the two
+ * answers cannot drift apart.
+ */
+static inline void _io_mmap_reply_ident(struct _io_mmap_reply *reply,
+                                        const struct stat *st,
+                                        unsigned mount_flags)
+{
+    reply->flags |= _IO_MMAP_REPLY_IDENT;
+    reply->mode = (uint32_t) st->st_mode;
+    reply->dev = (uint32_t) st->st_dev;
+    reply->ino = (uint64_t) st->st_ino;
+    reply->size = (int64_t) st->st_size;
+    reply->mtime = (int64_t) st->st_mtime;
+    reply->mount_flags = mount_flags;
+}
 
 typedef union {
     struct _io_mmap i;
