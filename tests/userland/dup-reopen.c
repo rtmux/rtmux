@@ -30,18 +30,18 @@ extern char **environ;
 /* An inherited fd closed and reopened while its spawn's loader is between the
  * fd's lookup and its dup. The loader checks the parent's fd twice: the dup key
  * names the fd as it is when the key is asked for (PGRP_WINDOW_LOADER_KEY, held
- * before that), and after the _IO_DUP it looks the fd up again
- * (PGRP_WINDOW_LOADER_DUP, held before the send). In both windows the
- * replacement must never reach the child: a scanned (inherited) fd is left out
- * and the child sees EBADF; an fd the spawn request lists fails the spawn with
- * EBADF. The post-dup recheck alone catches either window (the pre-send check
- * only saves sending a dup it would undo), so these cases prove the outcome,
- * not which check gave it. The swap goes in once roottask reports the window
- * open and counts only if it is still open after, so the race is forced, not
- * hoped for. Both files come from the boot cpio, the one server every boot has.
- * The suite runs this as its own process (`suite --dup-reopen`), so only its
- * own threads see fds 0-39 made close-on-exec while a scanned spawn runs, which
- * keeps fd 40 the one fd the loader inherits and holds at.
+ * before that), and the _IO_DUP names the fd's cap, so the server refuses a
+ * binding set for another cap (PGRP_WINDOW_LOADER_DUP, held before the send).
+ * In both windows the replacement must never reach the child: a scanned
+ * (inherited) fd is left out and the child sees EBADF; an fd the spawn request
+ * lists fails the spawn with EBADF. The loader's check of the key's cap catches
+ * the key window and the server's cap check the dup window: without either,
+ * that window's two cases fail. The swap goes in once roottask reports the
+ * window open and counts only if it is still open after, so the race is forced,
+ * not hoped for. Both files come from the boot cpio, the one server every boot
+ * has. The suite runs this as its own process (`suite --dup-reopen`), so only
+ * its own threads see fds 0-39 made close-on-exec while a scanned spawn runs,
+ * which keeps fd 40 the one fd the loader inherits and holds at.
  */
 #define DUP_REOPEN_FD 40
 #define DUP_REOPEN_HOLD_MS 500

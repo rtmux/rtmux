@@ -1163,6 +1163,58 @@ static void test_fdmem_private_map_msgs(void)
     }
 }
 
+/* One spawn of /bin/true, and the loader.fds and loader.fd_calls deltas across
+ * it. False if the spawn or /sys/kstats failed.
+ */
+static bool spawn_true_fd_delta(long *fds, long *calls)
+{
+    static const char *const keys[] = {"loader.fds", "loader.fd_calls"};
+    char *argv[] = {"true", NULL};
+    long before[2], after[2];
+    pid_t pid;
+    int status;
+
+    if (kstats_sample(-1, keys, before, 2) != 0 ||
+        posix_spawn(&pid, "/bin/true", NULL, NULL, argv, environ) != 0 ||
+        test_waitpid(pid, &status) != pid || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0 || kstats_sample(-1, keys, after, 2) != 0)
+        return false;
+    *fds = after[0] - before[0];
+    *calls = after[1] - before[1];
+    return true;
+}
+
+/* An fd a spawn inherits costs the loader 4 kernel calls: the lookup that finds
+ * it, the attach in the child, the dup key and the _IO_DUP, which names the cap
+ * the loader checked so the server refuses a reopened fd itself, with no lookup
+ * after the dup to see whether it was. loader.fd_calls counts them for every
+ * loader, so the check is the ratio over a spawn of /bin/true that inherits the
+ * suite's stdio: other spawns meanwhile pay the same. The two keys are read in
+ * one snapshot but not updated as one, so a snapshot taken while another loader
+ * adds its fd is tried again; a loader that pays 5 per fd never gives a ratio
+ * of 4.
+ */
+static void test_loader_fd_calls(void)
+{
+    long fds = 0, calls = 0;
+    char why[96];
+    bool ok = false, pass = false;
+
+    for (int tries = 0; tries < 5 && !pass; tries++) {
+        ok = spawn_true_fd_delta(&fds, &calls);
+        pass = ok && fds >= 1 && calls == 4 * fds;
+    }
+    if (!ok) {
+        test_fail("loader inherited fd costs 4 kernel calls",
+                  "spawn of /bin/true or /sys/kstats failed");
+        return;
+    }
+    snprintf(why, sizeof why, "%ld fds took %ld calls (want 4 each)", fds,
+             calls);
+    check(pass, "loader inherited fd costs 4 kernel calls", why);
+    printf("loader_fd_calls: fds=%ld calls=%ld\n", fds, calls);
+}
+
 /* /sys/kstats: every line is key=value, each documented key appears exactly
  * once, and soul.thread.used moves by exactly one while a thread is alive.
  */
@@ -1284,10 +1336,13 @@ static void test_sys_kstats(void)
               kstats_get(snap, "roottask.connections_partial") <= 1 &&
               kstats_get(snap, "exit.reap_max_ns") >= 0 &&
               kstats_get(snap, "exit.reap_over_100ms") >= 0 &&
+              kstats_get(snap, "loader.fds") >= 0 &&
+              kstats_get(snap, "loader.fd_calls") >=
+                  kstats_get(snap, "loader.fds") &&
               kstats_get(snap, "mmapfd.private_maps") >= 0 &&
               kstats_get(snap, "mmapfd.private_map_msgs") >=
                   kstats_get(snap, "mmapfd.private_maps") &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 42 +
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 44 +
                               (size_t) rt_heap + (size_t) harts),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");
@@ -14283,6 +14338,7 @@ void test_vfs(void)
     test_nvme_raw_perm();
     test_sys_kstats();
     test_fdmem_private_map_msgs();
+    test_loader_fd_calls();
     test_sys_log_read();
     test_sysfs_open_stress();
     test_spawn_concurrent();

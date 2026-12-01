@@ -7,6 +7,7 @@
 
 #include <stdarg.h>
 #include <stddef.h>
+#include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -55,6 +56,11 @@ int __dup_fd(int fd, int minfd, unsigned fdflags, int track, int exact)
         errno = EBUSY;
         return -1;
     }
+
+    /* Zero the rest: a dup that names an endpoint cap is checked against the
+     * binding (_ioserv_dup_handler), and this one names none.
+     */
+    memset(&dup, 0, sizeof dup);
     dup.i.type = _IO_DUP;
     dup.i.combine_len = sizeof dup;
     dup.i.info.nd = RTMUX_LOCAL_NODE;

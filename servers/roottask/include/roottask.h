@@ -118,3 +118,4 @@ int elf_load(int fd,
 void loader_image_stats(unsigned long *loads,
                         unsigned long *msgs,
                         unsigned *msgs_max);
+void loader_fd_stats(unsigned long *fds, unsigned long *calls);

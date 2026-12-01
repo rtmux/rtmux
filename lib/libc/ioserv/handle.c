@@ -56,11 +56,12 @@ void *_ioserv_handle(struct _msg_info *rep,
     struct _ioserv_handle_list *list;
     int scoid, tmp;
     int lidx;
-    int lock;
+    int lock, check_cap;
     struct _ioserv_handle_entry **newlists;
 
     lock = type & _IOSERV_HANDLE_LOCK;
-    type &= ~_IOSERV_HANDLE_LOCK;
+    check_cap = type & _IOSERV_HANDLE_CHECK_CAP;
+    type &= ~(_IOSERV_HANDLE_LOCK | _IOSERV_HANDLE_CHECK_CAP);
 
     if (type == _IOSERV_HANDLE_SET && handle == (void *) -1) {
         errno = EINVAL;
@@ -210,6 +211,18 @@ void *_ioserv_handle(struct _msg_info *rep,
             errno = EBUSY;
             return (void *) -1;
         }
+
+        /* The binding at this coid is not the one the caller checked: the
+         * client closed it and opened another in its place. A binding set
+         * without a cap (the client's cap table was full at its open) cannot be
+         * compared, and is taken as before rather than lost to a spawn.
+         */
+        if (check_cap && rep->endpoint_cap && p->cap &&
+            p->cap != rep->endpoint_cap) {
+            __mutex_unlock(&_ioserv_io_table.mutex);
+            errno = EBADF;
+            return (void *) -1;
+        }
     } else {
         if (type != _IOSERV_HANDLE_SET) {
             __mutex_unlock(&_ioserv_io_table.mutex);
@@ -284,6 +297,7 @@ void *_ioserv_handle(struct _msg_info *rep,
 
         p->coid = rep->coid;
         p->handle = handle;
+        p->cap = rep->endpoint_cap;
     }
 
     if (type == _IOSERV_HANDLE_REMOVE) {

@@ -30,7 +30,8 @@ static int spawn_key_entry(int rcvid,
     io_dup_t d;
     iov_t iov;
 
-    spawn_dup_init(&d, ppid, ent->srcnd, ent->scoid, ent->coid);
+    spawn_dup_init(&d, ppid, ent->srcnd, ent->scoid, ent->coid,
+                   ent->endpoint_cap);
     SETIOV(&iov, &d, offsetof(struct _io_dup, key));
     return msg_key_data_r(rcvid, RTMUX_KEYDATA_CALCULATE, 0, &ent->key, &iov,
                           1);

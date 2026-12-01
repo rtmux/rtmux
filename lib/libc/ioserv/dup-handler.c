@@ -19,8 +19,15 @@ int _ioserv_dup_handler(ioserv_context_t *ctp, ioserv_msg_t *msg)
     struct binding *binding;
     _ioserv_func_t func;
 
+    /* A dup that names the endpoint cap of the client's fd (a spawn's loader
+     * does) takes the binding only if it is still the one set for that cap, in
+     * the same lookup: a close and reopen at the fd's number after the loader
+     * checked it fails here with EBADF instead of being copied.
+     */
     if ((binding = (struct binding *) _ioserv_handle(
-             &msg->dup.i.info, 0, _IOSERV_HANDLE_FIND_LOCK)) == (void *) -1) {
+             &msg->dup.i.info, 0,
+             _IOSERV_HANDLE_FIND_LOCK | _IOSERV_HANDLE_CHECK_CAP)) ==
+        (void *) -1) {
         return EBADF;
     }
 

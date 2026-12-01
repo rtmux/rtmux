@@ -135,7 +135,8 @@ static inline void spawn_dup_init(io_dup_t *d,
                                   pid_t ppid,
                                   uint32_t srcnd,
                                   int32_t scoid,
-                                  int32_t coid)
+                                  int32_t coid,
+                                  uint64_t endpoint_cap)
 {
     memset(d, 0, sizeof *d);
     d->i.type = _IO_DUP;
@@ -144,6 +145,12 @@ static inline void spawn_dup_init(io_dup_t *d,
     d->i.info.pid = ppid;
     d->i.info.scoid = scoid;
     d->i.info.coid = coid;
+
+    /* The parent fd's cap the loader checked: the server copies the binding
+     * only if it is still the one set for that cap (_ioserv_dup_handler), and
+     * the key covers it, so it cannot be changed on the way.
+     */
+    d->i.info.endpoint_cap = endpoint_cap;
 }
 
 struct loader_startup;
