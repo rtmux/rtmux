@@ -361,7 +361,9 @@ static void channel_wait_matches(channel_t *chp)
  * lies between the slot read and the last access to cop, so a free by the
  * client waits for this hart before the memory is reused.
  */
-static void chancon_release(process_t *prp, channel_t *chp, unsigned i,
+static void chancon_release(process_t *prp,
+                            channel_t *chp,
+                            unsigned i,
                             unsigned prio)
 {
     connect_t *cop, *master;
