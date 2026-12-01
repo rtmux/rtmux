@@ -47,6 +47,15 @@ static unsigned fdmem_zombie_count;
  * file; changed atomically, read without the lock by vm_fd_object_count().
  */
 static unsigned fdmem_object_count;
+
+/* Private file mappings resolved or refused (vm_open_fd), and the messages
+ * they sent to the file's server to do it (_IO_MMAP; fstat and the mount-flags
+ * devctl when the reply did not identify the file; the close of the server's
+ * new connection when another object already holds the file): the
+ * mmapfd.private_* keys of /sys/kstats. Read without a lock.
+ */
+static unsigned long fdmem_private_maps;
+static unsigned long fdmem_private_map_msgs;
 static struct vm_fd_cleaner fdmem_cleaner;
 static path_object_t *fdmem_cleaner_object;
 
@@ -211,13 +220,16 @@ int vm_fd_setname(path_object_t *obp, char *name)
  *   ctp   : I/O service context of the requesting client
  *   mmapp : the client's mmap request
  *   prot  : protection bits to request
+ *   reply : OUT — the server's reply; zeroed first, so a server that replies
+ *           with only the original fields leaves the identity unset
  * Return value: the mapping coid, or -1 on error (errno set).
  */
 static int io_mmap(struct _msg_info *info,
                    int fd,
                    ioserv_context_t *ctp,
                    mem_map_t *mmapp,
-                   unsigned prot)
+                   unsigned prot,
+                   struct _io_mmap_reply *reply)
 {
     io_mmap_t msg;
 
@@ -235,16 +247,31 @@ static int io_mmap(struct _msg_info *info,
         "info.scoid=%d info.chid=%d\n",
         fd, msg.i.info.pid, msg.i.info.coid, msg.i.info.scoid, msg.i.info.chid);
 
+    memset(reply, 0, sizeof *reply);
     /* ipc-send: roottask-fsio -> romfs,lkl-fsd,dev-nvme,pipe */
-    int ret = msg_sendnc(fd, &msg.i, sizeof msg.i, &msg.o, sizeof msg.o);
+    int ret = msg_sendnc(fd, &msg.i, sizeof msg.i, reply, sizeof *reply);
     root_trace("io_mmap: msg_sendnc returned %d, errno=%d, reply coid=%d\n",
-               ret, errno, msg.o.coid);
+               ret, errno, reply->coid);
     if (ret != EOK) {
         if (ret > 0)
             errno = ret;
         return -1;
     }
-    return msg.o.coid;
+    return reply->coid;
+}
+
+
+/* The stat an _IO_MMAP reply's identity stands for (_IO_MMAP_REPLY_IDENT): the
+ * fields vm_fd_find and vm_open_fd read.
+ */
+static void reply_to_stat(const struct _io_mmap_reply *reply, struct stat *sbuf)
+{
+    memset(sbuf, 0, sizeof *sbuf);
+    sbuf->st_mode = (mode_t) reply->mode;
+    sbuf->st_dev = (dev_t) reply->dev;
+    sbuf->st_ino = (ino_t) reply->ino;
+    sbuf->st_size = (off_t) reply->size;
+    sbuf->st_mtime = (time_t) reply->mtime;
 }
 
 
@@ -292,6 +319,7 @@ static path_object_t *vm_fd_find(const struct _msg_info *info,
  *   object  : OUT — receives the locked memory object on success
  *   sbuf    : OUT — the file's stat, when *statted says it was taken
  *   statted : OUT — 1 if sbuf holds the stat of the object's file, else 0
+ *   msgs    : IN/OUT — raised by each message sent to the file's server
  * Return value: 0 on success, or an errno on failure.
  */
 static int mem_map_fd(ioserv_context_t *ctp,
@@ -300,7 +328,8 @@ static int mem_map_fd(ioserv_context_t *ctp,
                       mem_map_t *mmapp,
                       path_object_t **object,
                       struct stat *sbuf,
-                      int *statted)
+                      int *statted,
+                      unsigned *msgs)
 {
     int fd, error;
     int mmap_fd;
@@ -312,6 +341,8 @@ static int mem_map_fd(ioserv_context_t *ctp,
     int identified;
     int duplicate = 0;
     int status;
+    int private = (mmapp->i.flags & MAP_TYPE) == MAP_PRIVATE;
+    struct _io_mmap_reply reply;
 
     /* Get information on passed fd */
     if (connect_server_info(ctp->info.pid, (uint64_t) mmapp->i.fd, &info) !=
@@ -354,10 +385,11 @@ static int mem_map_fd(ioserv_context_t *ctp,
 
     orig_prot = mmapp->i.prot;
     prot = orig_prot | PROT_WRITE;
-    if ((mmapp->i.flags & MAP_TYPE) == MAP_PRIVATE) {
+    if (private) {
         orig_prot &= ~(unsigned) PROT_WRITE;
     }
-    mmap_fd = io_mmap(&info, fd, ctp, mmapp, prot);
+    ++*msgs;
+    mmap_fd = io_mmap(&info, fd, ctp, mmapp, prot, &reply);
     if (mmap_fd == -1) {
         switch (errno) {
         case EACCES:
@@ -365,7 +397,8 @@ static int mem_map_fd(ioserv_context_t *ctp,
             prot = orig_prot;
             if (!(prot & PROT_WRITE)) {
                 /* try again without forcing PROT_WRITE */
-                mmap_fd = io_mmap(&info, fd, ctp, mmapp, prot);
+                ++*msgs;
+                mmap_fd = io_mmap(&info, fd, ctp, mmapp, prot, &reply);
             }
             break;
         default:
@@ -395,13 +428,27 @@ static int mem_map_fd(ioserv_context_t *ctp,
      * file system, whose content cannot change under the object, so that every
      * process mapping an image shares the object's pages (vm_fd_find). The stat
      * taken here is the object's file either way (mmap_fd's, or the same file's
-     * for a duplicate): vm_open_fd uses it rather than ask again.
+     * for a duplicate): vm_open_fd uses it rather than ask again. A server that
+     * identified the file in its _IO_MMAP reply (the boot cpio and romfs) saves
+     * the fstat and the devctl (the fstat for a shared mapping too).
      */
-    *statted = fd == mmap_fd && (mmapp->i.flags & MAP_TYPE) == MAP_PRIVATE &&
-               fstat(mmap_fd, sbuf) == 0;
-    identified = *statted && S_ISREG(sbuf->st_mode) && sbuf->st_ino != 0 &&
-                 _devctl(mmap_fd, DEVCTL_GET_MOUNT_FLAGS, &mount_flags,
-                         sizeof mount_flags, 0) == EOK &&
+    *statted = 0;
+    if (fd == mmap_fd && (reply.flags & _IO_MMAP_REPLY_IDENT)) {
+        reply_to_stat(&reply, sbuf);
+        mount_flags = (int) reply.mount_flags;
+        *statted = 1;
+    } else if (fd == mmap_fd && private) {
+        ++*msgs;
+        *statted = fstat(mmap_fd, sbuf) == 0;
+        if (*statted && S_ISREG(sbuf->st_mode) && sbuf->st_ino != 0) {
+            ++*msgs;
+            if (_devctl(mmap_fd, DEVCTL_GET_MOUNT_FLAGS, &mount_flags,
+                        sizeof mount_flags, 0) != EOK)
+                mount_flags = 0;
+        }
+    }
+    identified = private && *statted && S_ISREG(sbuf->st_mode) &&
+                 sbuf->st_ino != 0 &&
                  ((unsigned) mount_flags & _MOUNT_READONLY);
 
     pthread_mutex_lock(&fdmem_mutex);
@@ -480,8 +527,10 @@ static int mem_map_fd(ioserv_context_t *ctp,
     /* The connection the server bound for this mapping is not needed: close it
      * (the open lock we hold keeps the cleaner off the object meanwhile).
      */
-    if (duplicate)
+    if (duplicate) {
+        ++*msgs;
         (void) close(mmap_fd);
+    }
 
     /* Have to re-obtain as write lock before locking the object to avoid
      * deadlocks
@@ -512,13 +561,15 @@ static int mem_map_fd(ioserv_context_t *ctp,
  *   prp     : requesting process (kernel-side handle)
  *   mmapp   : the client's mmap request
  *   obpp    : OUT — receives the locked memory object on success
+ *   msgs    : IN/OUT — raised by each message sent to the file's server
  * Return value: 0 on success, or an errno on failure.
  */
-int vm_open_fd(ioserv_context_t *ctp,
-               pid_t prp_pid,
-               process_t *prp,
-               mem_map_t *mmapp,
-               path_object_t **obpp)
+static int vm_open_fd_counted(ioserv_context_t *ctp,
+                              pid_t prp_pid,
+                              process_t *prp,
+                              mem_map_t *mmapp,
+                              path_object_t **obpp,
+                              unsigned *msgs)
 {
     int fd;
     struct stat sbuf;
@@ -534,7 +585,7 @@ int vm_open_fd(ioserv_context_t *ctp,
 
 again:
     proc_unlock_adp(prp_pid);
-    ret = mem_map_fd(ctp, prp_pid, prp, mmapp, obpp, &sbuf, &statted);
+    ret = mem_map_fd(ctp, prp_pid, prp, mmapp, obpp, &sbuf, &statted, msgs);
     if (ret != EOK) {
         /* If mem_map_fd failed, we still haven't re-locked the as, so do it
          * now.
@@ -549,6 +600,8 @@ again:
 
     fd = obp->fdmem.fd;
 
+    if (!statted)
+        ++*msgs;
     if ((!statted && fstat(fd, &sbuf)) || S_ISDIR(sbuf.st_mode)) {
         memobj_unlock(obp);
         return ENOTSUP;
@@ -599,6 +652,26 @@ again:
     return 0;
 }
 
+/* vm_open_fd_counted, adding a private mapping and the messages it took to the
+ * mmapfd.private_* counters once it is resolved or refused.
+ */
+int vm_open_fd(ioserv_context_t *ctp,
+               pid_t prp_pid,
+               process_t *prp,
+               mem_map_t *mmapp,
+               path_object_t **obpp)
+{
+    unsigned msgs = 0;
+    int ret = vm_open_fd_counted(ctp, prp_pid, prp, mmapp, obpp, &msgs);
+
+    if ((mmapp->i.flags & MAP_TYPE) == MAP_PRIVATE &&
+        !(mmapp->i.flags & MAP_ANON)) {
+        __atomic_add_fetch(&fdmem_private_maps, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&fdmem_private_map_msgs, msgs, __ATOMIC_RELAXED);
+    }
+    return ret;
+}
+
 /* Objects the cleaner has freed, for the diagnostics below. */
 static unsigned vm_fd_freed;
 
@@ -630,6 +703,19 @@ static unsigned vm_fd_stage;
 unsigned vm_fd_zombie_count(void)
 {
     return __atomic_load_n(&fdmem_zombie_count, __ATOMIC_RELAXED);
+}
+
+/* Private file mappings resolved or refused (mmapfd.private_maps), and the
+ * messages they sent their servers to resolve them (mmapfd.private_map_msgs).
+ */
+unsigned long vm_fd_private_map_count(void)
+{
+    return __atomic_load_n(&fdmem_private_maps, __ATOMIC_RELAXED);
+}
+
+unsigned long vm_fd_private_map_msg_count(void)
+{
+    return __atomic_load_n(&fdmem_private_map_msgs, __ATOMIC_RELAXED);
 }
 
 /* Live mapped-file objects, zombies included, for diagnostics; read without the

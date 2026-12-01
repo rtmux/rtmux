@@ -207,6 +207,7 @@ void test_loader_context_share(void);
  */
 int kstats_read(int fd, char *buf, size_t cap);
 long kstats_get(const char *snap, const char *key);
+int kstats_sample(int fd, const char *const *keys, long *out, int n);
 long kstats_lookup(const char *key, char *buf, size_t cap);
 long kstats_value(const char *key);
 /* A gauge read outside a soak census (docs/kstats.md, "Soak census"), whose

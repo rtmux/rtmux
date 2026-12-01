@@ -82,6 +82,8 @@ int vm_open_fd(ioserv_context_t *ctp,
 int vm_fd_compact(void);
 unsigned vm_fd_zombie_count(void);
 unsigned vm_fd_object_count(void);
+unsigned long vm_fd_private_map_count(void);
+unsigned long vm_fd_private_map_msg_count(void);
 unsigned vm_fd_handoff_count(void);
 unsigned vm_fd_stranded_count(void);
 void vm_fd_describe(char *buf, size_t len);

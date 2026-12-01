@@ -390,6 +390,22 @@ static ino_t cpiofs_inode(const uint8_t *data)
     return data ? (ino_t) (data - cpio_base) : 1;
 }
 
+/* The stat of ocb's file, as cpiofs_stat replies it and cpiofs_mmap identifies
+ * it.
+ */
+static void cpiofs_fill_stat(const ioserv_context_t *ctp,
+                             const struct cpiofs_ocb *ocb,
+                             struct stat *st)
+{
+    memset(st, 0, sizeof *st);
+    st->st_mode = ocb->mode;
+    st->st_size = (off_t) ocb->size;
+    st->st_nlink = 1;
+    st->st_dev = (ctp->info.srcnd << RTMUX_NODE_BITS) | cpiofs_devno;
+    st->st_ino = cpiofs_inode(ocb->data);
+    st->st_rdev = st->st_dev;
+}
+
 static int cpiofs_stat(ioserv_context_t *ctp, io_stat_t *msg, void *handle)
 {
     struct cpiofs_ocb *ocb = handle;
@@ -400,14 +416,7 @@ static int cpiofs_stat(ioserv_context_t *ctp, io_stat_t *msg, void *handle)
         return EBADF;
     }
 
-    memset(&msg->o, 0, sizeof(msg->o));
-    msg->o.st_mode = ocb->mode;
-    msg->o.st_size = (off_t) ocb->size;
-    msg->o.st_nlink = 1;
-    msg->o.st_dev = (ctp->info.srcnd << RTMUX_NODE_BITS) | cpiofs_devno;
-    msg->o.st_ino = cpiofs_inode(ocb->data);
-    msg->o.st_rdev = (ctp->info.srcnd << RTMUX_NODE_BITS) | cpiofs_devno;
-
+    cpiofs_fill_stat(ctp, ocb, &msg->o);
     return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o));
 }
 
@@ -622,6 +631,7 @@ static int cpiofs_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *handle)
 {
     struct cpiofs_ocb *oldocb = handle;
     struct cpiofs_ocb *ocb;
+    struct stat st;
 
     if (!oldocb) {
         root_log("cpiofs: NULL OCB in %s (pid=%d tid=%d)\n", __func__,
@@ -652,8 +662,14 @@ static int cpiofs_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *handle)
         return errno;
     }
 
+    /* Say which file this is, as cpiofs_stat would, and that the file system is
+     * read-only, so the mapper can share the mapping without an fstat and a
+     * devctl.
+     */
+    cpiofs_fill_stat(ctp, ocb, &st);
     memset(&msg->o, 0, sizeof(msg->o));
     msg->o.coid = ctp->info.coid;
+    _io_mmap_reply_ident(&msg->o, &st, _MOUNT_READONLY);
 
     return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o));
 }

@@ -272,10 +272,12 @@ static size_t synth_kstats(char *buf, size_t cap)
                    "mmapfd.objects=%u\nmmapfd.handoffs=%u\n"
                    "mmapfd.stranded=%u\nroottask.connections=%u\n"
                    "roottask.connections_stale=%u\n"
-                   "roottask.connections_partial=%u\n",
+                   "roottask.connections_partial=%u\n"
+                   "mmapfd.private_maps=%lu\nmmapfd.private_map_msgs=%lu\n",
                    live, mappings, peak, vm_fd_zombie_count(),
                    vm_fd_object_count(), vm_fd_handoff_count(),
-                   vm_fd_stranded_count(), conns, stale, partial ? 1U : 0U);
+                   vm_fd_stranded_count(), conns, stale, partial ? 1U : 0U,
+                   vm_fd_private_map_count(), vm_fd_private_map_msg_count());
     }
 
     /* The TLB and I-cache counters come from the same kernel call as the pools:

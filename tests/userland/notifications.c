@@ -641,7 +641,7 @@ enum {
 /* One snapshot of keys into out, on fd or (fd < 0) a fresh open: 0, or -1 when
  * /sys/kstats could not be read or a key is missing.
  */
-static int kstats_sample(int fd, const char *const *keys, long *out, int n)
+int kstats_sample(int fd, const char *const *keys, long *out, int n)
 {
     char buf[8192];
     int len, own = fd < 0, bad = 0;
