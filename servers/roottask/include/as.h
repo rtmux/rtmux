@@ -98,6 +98,12 @@ struct mm_as {
     unsigned load_windows;      /* PTE changes that needed a TLB flush */
     unsigned load_shootdowns;   /* remote shootdowns sent for them */
     unsigned load_icache_syncs; /* fence.i broadcasts sent for it */
+    /* Broadcasts for the load still in flight, and the settle while it pays
+     * what was owed (kernel/ext/load-stats.c); the last to finish after the
+     * settle began (load_settling) folds the counts above.
+     */
+    unsigned load_inflight;
+    unsigned load_settling;
 };
 
 

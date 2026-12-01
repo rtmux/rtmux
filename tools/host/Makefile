@@ -44,7 +44,7 @@ PROGS = $(BUILD_BASE)/mkasmoff $(BUILD_BASE)/mkromfs $(BUILD_BASE)/treeromfs \
         $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test \
         $(BUILD_BASE)/heap-arena-test $(BUILD_BASE)/kernel-alloc-test $(BUILD_BASE)/iodir-test \
         $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
-        $(BUILD_BASE)/kernel-vector-test
+        $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test
 
 # Each tool compiles and links its sources in one command, so -MMD cannot give a
 # per-tool dependency file (with several sources it writes one named after each
@@ -311,6 +311,11 @@ $(BUILD_BASE)/interrupt-owner-test: $(TEST_DIR)/test-interrupt-owner.c ../../ker
 	$(msg) HOSTCC $(notdir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -std=c11 -o $@ $< -pthread
 
+$(BUILD_BASE)/load-stats-test: $(TEST_DIR)/test-load-stats.c ../../kernel/ext/load-stats.c
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -std=c11 -o $@ $< -pthread
+
 $(BUILD_BASE)/heap-arena-test: $(HEAP_DEPS)
 	@mkdir -p $(@D)
 	$(msg) HOSTCC $(notdir $@)
@@ -506,7 +511,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
             $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test \
             $(BUILD_BASE)/sh-host $(BUILD_BASE)/iodir-test \
             $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
-            $(BUILD_BASE)/kernel-vector-test
+            $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test
 	$(Q)$<
 	$(Q)$(BUILD_BASE)/iodir-test
 	$(Q)$(BUILD_BASE)/cap-table-test
@@ -550,6 +555,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/kernel-vector-test
 	$(Q)$(BUILD_BASE)/channel-gate-test
 	$(Q)$(BUILD_BASE)/interrupt-owner-test
+	$(Q)$(BUILD_BASE)/load-stats-test
 	$(Q)$(BUILD_BASE)/pci-args-test
 	$(Q)out=$$($(BUILD_BASE)/libc-algorithms-test) || { printf '%s\n' "$$out"; exit 1; }
 	$(Q)$(PYTHON) $(TEST_DIR)/test-capability-namespace-doc.py

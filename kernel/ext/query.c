@@ -14,6 +14,7 @@
 #include <sys/wait.h> /* WEXITED / WUNTRACED / WCONTINUED ... */
 #include "mm-xboundary.h"
 #include "as.h" /* struct mm_pte_manipulate, PTE_OP_MAP */
+#include <load-stats.h>
 #include <string.h>
 
 extern int cpu_pte_manipulate(struct mm_pte_manipulate *data);
@@ -316,11 +317,7 @@ void kext_soul_stats(void *data)
     kap->heap.rt_allocs = 0;
     kap->heap.rt_profile = 0;
 #endif
-    {
-        extern void mm_load_stats(struct kstat_tlb *); /* manipulate.c */
-
-        mm_load_stats(&kap->tlb);
-    }
+    mm_load_stats(&kap->tlb);
     if (ret == EOK && kap->timer_intr && kap->timer_n) {
         uint64_t intr[CONFIG_PROCESSORS_MAX];
         unsigned n =
