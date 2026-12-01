@@ -8,11 +8,13 @@
 #include <sys/priority-bands.h>
 #include "externs.h"
 #include <stdalign.h>
+#include <stdatomic.h>
 #include <startup.h>
 #include <sys/rtmux-ident.h>
 #include <sys/path-registry.h>
 #include <sched.h>
 #include <pthread.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <time.h>
 #include "as.h"
@@ -79,6 +81,63 @@ static void *root_heartbeat_thread(void *arg)
         (void) syscall_priv(__KSYS_PRIV_HEARTBEAT, NULL);
     }
     return NULL;
+}
+
+/* The msg copier (kernel/ipc/fastmsg.c, msg_copy_*): a thread that does nothing
+ * but make the kernel call in which the kernel copies a long message to a
+ * parked receiver a bounded step at a time. The kernel needs a thread whose
+ * kernel calls block, restart and migrate as a user thread's do, and lends it
+ * the priority of the copy it makes; it runs at the lowest priority otherwise.
+ * A static stack as for the heartbeat: it is started before the pool.
+ */
+static alignas(16) char root_msg_copier_stack[ROOT_HEARTBEAT_STACK_SIZE];
+static atomic_long root_msg_copier_state = 1; /* the registration's result */
+
+static void *root_msg_copier_thread(void *arg)
+{
+    long rc = syscall_priv(__KSYS_PRIV_MSG_COPY, (void *) 1);
+
+    (void) arg;
+    atomic_store(&root_msg_copier_state, rc);
+    if (rc != EOK)
+        return NULL;
+    for (;;)
+        (void) syscall_priv(__KSYS_PRIV_MSG_COPY, NULL);
+    return NULL;
+}
+
+/* Start the msg copier and wait until the kernel has it, so that no long send
+ * is matched before there is a copier to take it: the kernel passes such sends
+ * over until then. Nothing is served yet, so nothing can be passed over. A
+ * kernel that needs the copier (an SMP one) needs it for good, so a create that
+ * fails is retried, and a registration refused for any reason but a kernel
+ * without the call stops roottask.
+ */
+static void root_msg_copier_start(void)
+{
+    struct _thread_attr attr;
+
+    memset(&attr, 0, sizeof(attr));
+    attr.stackaddr = root_msg_copier_stack;
+    attr.stacksize = sizeof(root_msg_copier_stack);
+    attr.flags = PTHREAD_CREATE_DETACHED;
+    while (__thread_create(0, root_msg_copier_thread, NULL, &attr) < 0) {
+        root_log("roottask: msg copier not started, retrying\n");
+        sleep_msec(10);
+    }
+    while (atomic_load(&root_msg_copier_state) == 1)
+        sleep_msec(1);
+
+    /* -ENOSYS: a one-hart kernel, which matches no long sends and needs no
+     * copier. Anything else leaves a kernel that does with long sends it can
+     * strand: do not go on.
+     */
+    if (atomic_load(&root_msg_copier_state) != EOK &&
+        atomic_load(&root_msg_copier_state) != -ENOSYS) {
+        dbgprintf("roottask: msg copier refused (%ld)\n",
+                  atomic_load(&root_msg_copier_state));
+        abort();
+    }
 }
 
 /**
@@ -256,6 +315,8 @@ int roottask_main(int argc, char **argv)
         attr.flags = PTHREAD_CREATE_DETACHED;
         (void) __thread_create(0, root_heartbeat_thread, NULL, &attr);
     }
+
+    root_msg_copier_start();
 
     /* Start message pool threads and wait until they are in msg_receive. */
     root_log("roottask: message_start...\n");

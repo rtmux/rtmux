@@ -410,13 +410,20 @@ struct native_cap_status {
  * tx records what was installed, for fastmsg_native_cap_rollback() if the
  * delivery still fails.
  *
+ * rcv_local: the active thread is neither side (the msg copier) and keeps the
+ * receiver's own address space current, so the head is written back there
+ * directly, as the receiver itself does it. A write-back through the transfer
+ * machinery would map the kernel snapshot as the sender's source, which the
+ * sender's boundary refuses.
+ *
  * Returns true when all is well.
  */
 static bool fastmsg_native_cap_finish_long(thread_t *sender,
                                            thread_t *receiver,
                                            bool reply,
                                            fastmsg_native_cap_tx_t *tx,
-                                           struct native_cap_status *st)
+                                           struct native_cap_status *st,
+                                           bool rcv_local)
 {
     struct _io_native_hdr hdr;
     thread_t *active = get_active_thread(get_cpunum());
@@ -441,9 +448,12 @@ static bool fastmsg_native_cap_finish_long(thread_t *sender,
         if (active == sender) {
             fastmsg_own_as(active);
             ret = fastmsg_copy_source_prefix(sender, &hdr, want, &copied);
-        } else
+        } else {
+            if (rcv_local)
+                fastmsg_own_as(receiver);
             ret =
                 fastmsg_head_xfer(sender, receiver, &hdr, want, false, &copied);
+        }
         if (ret == E2BIG || ret == XFER_YIELD) {
             st->err = EINVAL; /* the head is spread too wide to look at */
             return false;
@@ -502,8 +512,8 @@ static bool fastmsg_native_cap_finish_long(thread_t *sender,
      */
     if (copied > delivered)
         copied = delivered;
-    if (active == receiver) {
-        fastmsg_own_as(active);
+    if (active == receiver || rcv_local) {
+        fastmsg_own_as(receiver);
         ret = fastmsg_write_own_head(receiver, &hdr, copied);
     } else {
         ret = fastmsg_head_xfer(sender, receiver, &hdr, copied, true, &written);
@@ -661,18 +671,46 @@ static int fastmsg_receive_again(thread_t *act)
  * own copy to a waiting receiver does there.
  *
  * A send buffered in its sender (BUFF_MSG, at most the short-message buffer) is
- * copied here, by the matching thread. Any other entry of the send queue is
- * passed over: a long send needs a stepped copy that can outlast this kernel
- * entry, and a notification or a remote send has its own completion.
+ * copied here, by the matching thread. A long one (or a short one spread over
+ * more than the buffered path takes) needs a stepped copy that can outlast this
+ * kernel entry: the pair is claimed here and handed, as a job, to the msg
+ * copier (msg_copy_* below), which copies it a bounded step per kernel call and
+ * completes it as this thread would. Any other entry of the send queue is
+ * passed over.
  */
+
+/* Long sends are matched only where claims are honoured across kernel entries
+ * (see the msg copier below).
+ */
+#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
+#define MSG_COPY_JOBS
+#endif
+
+/* The classes of free receiver match_pick_locked scans for: bit (longs << 2 |
+ * sends << 1 | info), and longs implies sends, so 0-3 and 6-7.
+ */
+#ifdef MSG_COPY_JOBS
+#define MATCH_CLASSES_ALL 0xcfU
+#else
+#define MATCH_CLASSES_ALL 0x0fU /* longs is never set */
+#endif
 
 /* What an entry of the send queue is to the matcher. */
 enum match_kind {
     MATCH_STOP,   /* nothing it can complete now */
     MATCH_BOUNCE, /* an immediate reply timeout: end the send with ETIMEDOUT */
     MATCH_BUFFERED, /* a buffered local send: copy it to the receiver */
+    MATCH_LONG,     /* a local send left in its sender: a copier job */
     MATCH_NOTIFY    /* a queued notification: hand it to the receiver */
 };
+
+static bool msg_copy_takes_send_locked(const thread_t *snd);
+static bool msg_copy_takes_receiver_locked(const thread_t *rcv);
+static void msg_copy_prepare_locked(channel_t *chp,
+                                    thread_t *rcv,
+                                    thread_t *snd,
+                                    connect_t *cop);
+static void msg_copy_publish(thread_t *rcv);
 
 /* Under chp->lock: what can be done with snd, an unclaimed thread entry of the
  * send queue. One still queueing itself (WAIT_PENDING) matches when it is done;
@@ -708,7 +746,7 @@ static enum match_kind match_sender_kind_locked(const thread_t *snd)
     if (IMTO(snd, STATE_REPLY))
         return MATCH_BOUNCE;
     if (!(snd->flags & RTMUX_FLG_THR_BUFF_MSG))
-        return MATCH_STOP;
+        return msg_copy_takes_send_locked(snd) ? MATCH_LONG : MATCH_STOP;
     return MATCH_BUFFERED;
 }
 
@@ -716,11 +754,11 @@ static enum match_kind match_sender_kind_locked(const thread_t *snd)
  * on the receive queue that are parked and free: one still parking
  * (WAIT_PENDING) matches when it is done, and one claimed is someone else's.
  * For each, in queue order, the entry is the first of the send queue, in its
- * order, that the receiver accepts and the matcher can complete now: an entry
- * it cannot (a long send, which needs a stepped copy that can outlast this
- * kernel entry) is passed over rather than allowed to hide the deliverable ones
- * queued behind it, which would stay stranded beside the parked receiver after
- * it leaves.
+ * order, that the receiver accepts and the matcher can complete now or hand to
+ * the copier: an entry it cannot (a long send from a thread in a borrowed
+ * address space, say) is passed over rather than allowed to hide the
+ * deliverable ones queued behind it, which would stay stranded beside the
+ * parked receiver after it leaves.
  */
 static enum match_kind match_pick_locked(channel_t *chp,
                                          thread_t **rcvp,
@@ -739,7 +777,7 @@ static enum match_kind match_pick_locked(channel_t *chp,
          * is seen with the state, blocked_on and args.ri it stored before.
          */
         unsigned f = __atomic_load_n(&rcv->internal_flags, __ATOMIC_ACQUIRE);
-        bool sends, info;
+        bool sends, info, longs;
         unsigned cls;
 
         if (f & (RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_WAIT_PENDING))
@@ -748,20 +786,27 @@ static enum match_kind match_pick_locked(channel_t *chp,
             continue;
         sends = !(f & RTMUX_ITF_RCVNOTIFICATION);
         info = rcv->args.ri.info != NULL;
-        cls = 1U << ((sends ? 2 : 0) | (info ? 1 : 0));
+        longs = sends && msg_copy_takes_receiver_locked(rcv);
+        cls = 1U << ((longs ? 4 : 0) | (sends ? 2 : 0) | (info ? 1 : 0));
 
-        /* What a receiver accepts depends only on whether it takes sends and
-         * whether it asked for msg_info: the send queue is scanned once for
-         * each such class of free receiver, the first of the class in queue
-         * order.
+        /* What a receiver accepts depends only on whether it takes sends,
+         * whether it asked for msg_info, and whether the copier can write a
+         * long send into it: the send queue is scanned once for each such class
+         * of free receiver, the first of the class in queue order.
          */
         if (tried & cls)
             continue;
-        tried |= cls;
 
-        /* Every later receiver is of a class already scanned: once all four
-         * are, the walk ends here, so a pass is one receive-queue walk and at
-         * most four send-queue walks.
+        /* A receiver the copier can write into accepts all that the same
+         * receiver without it would, and long sends besides: its scan covers
+         * that class too, so a channel with no borrowed address space reaches
+         * every class from the four its receivers have.
+         */
+        tried |= cls | (longs ? cls >> 4 : 0);
+
+        /* Every later receiver is of a class already scanned: once all six that
+         * exist are, the walk ends here, so a pass is one receive-queue walk
+         * and at most six send-queue walks.
          */
         for (snd = pril_first(&chp->send_queue); snd; snd = snd->next.thread) {
             unsigned type = TYPE_MASK(snd->type);
@@ -788,13 +833,20 @@ static enum match_kind match_pick_locked(channel_t *chp,
             } else {
                 kind = match_sender_kind_locked(snd);
             }
+
+            /* The copier writes a long send into the receiver's own address
+             * space only (msg_copy_takes_receiver_locked): a receiver that runs
+             * in a borrowed one leaves it to the next receive.
+             */
+            if (kind == MATCH_LONG && !longs)
+                continue;
             if (kind != MATCH_STOP) {
                 *rcvp = rcv;
                 *sndp = snd;
                 return kind;
             }
         }
-        if (tried == 0xfU)
+        if (tried == MATCH_CLASSES_ALL)
             break;
     }
     return MATCH_STOP;
@@ -868,6 +920,98 @@ static void match_release_locked(channel_t *chp, thread_t *thp)
     ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY);
 }
 
+/* Complete the exchange of snd, blocked on cop, with rcv, both claimed by the
+ * caller and still queued on chp, once the message is in the receiver's buffers
+ * and anything it names installed: rcv readied with the rcvid, snd moved to the
+ * reply queue. Nothing in it can fail, and it takes no wake deferred to rcv's
+ * claim over the delivery. Entered with chp->lock held, which it drops; the
+ * caller has chp pinned and holds no other claim.
+ */
+static void match_commit_locked(channel_t *chp,
+                                thread_t *rcv,
+                                thread_t *snd,
+                                connect_t *cop)
+{
+    bool deferred;
+    unsigned deferred_status = 0;
+    uint32_t deferred_seq = 0;
+
+    /* The exchange in one window, as the receive path makes it: the sender from
+     * the send queue to the reply queue, the receiver off its queue with no
+     * channel named (RECEIVER_TAKEN, so a force_ready from now on leaves it to
+     * us), the rcvid as the receive's status, the request identity, the client
+     * links and the loans.
+     */
+    pril_rem(&chp->send_queue, snd);
+    if (snd->state == STATE_SEND) {
+        snd->state = STATE_REPLY;
+        snap_time(&snd->timestamp_last_block, 0);
+        _TRACE_TH_EMIT_STATE(snd, REPLY);
+        SETKSTATUS(rcv, (snd->tid << 16) | cop->scoid);
+        msg_request_received(rcv, snd, cop);
+    } else {
+        /* The remote IPC thread's send: a NET_REPLY client and a negative
+         * rcvid, as the receive path gives it.
+         */
+        snd->state = STATE_NET_REPLY;
+        _TRACE_TH_EMIT_STATE(snd, NET_REPLY);
+        SETKSTATUS(rcv, -((snd->tid << 16) | cop->scoid));
+    }
+    LINKPRIL_BEG(chp->reply_queue, snd, thread_t);
+    LINKPRIL_REM(rcv);
+    RECEIVER_TAKEN(rcv);
+    thread_set_pend_loan(rcv, channel_pending_loan_locked(chp));
+    rcv->restart = NULL;
+    snd->restart = NULL;
+    snd->args.ms.server = rcv;
+    rcv->client = snd;
+
+    /* The loan is made while the sender is still claimed, so a wake ending its
+     * reply wait (which ends the loan through thread_client_departed) comes
+     * after it. By default the receiver runs with message driven priority.
+     */
+    if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0) {
+        thread_lend_msg(rcv, snd->priority, true);
+        rcv->dpp = snd->dpp;
+        CRITICAL_INHERIT(rcv, snd);
+    } else {
+        thread_lend_msg(rcv, 0, false);
+    }
+
+    /* The delivery completes the receive, so it supersedes a wake deferred to
+     * the receiver's claim since the last check, as in the send path's
+     * receiver-found commit; the rcvid stored above is its status.
+     */
+    ITF_CLR(rcv, RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_MSG_FORCE_RDY);
+
+    /* Arm the sender's reply timeout while it is still claimed, as the receive
+     * path does and for the same reason, and take over a wake deferred to the
+     * claim meanwhile: it now ends the reply wait.
+     */
+    if (!(snd->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) &&
+        (snd->timeout_flags & RTMUX_TIMEOUT_REPLY)) {
+        kspinlock_unlock(&chp->lock);
+        timeout_start(snd);
+        kspinlock_lock(&chp->lock);
+    }
+    deferred = (snd->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) != 0;
+    if (deferred) {
+        ITF_CLR(snd, RTMUX_ITF_MSG_FORCE_RDY);
+        deferred_status = (unsigned) KSTATUS(snd);
+        deferred_seq = thread_wake_seq(snd);
+    }
+    ITF_CLR(snd, RTMUX_ITF_MSG_DELIVERY);
+    kspinlock_unlock(&chp->lock);
+    thread_prio_settle(rcv); /* rcv is on no queue yet */
+    ready(rcv);
+
+    /* Last, as it can drop the sender's connection link (see
+     * fastmsg_end_claimed): its reply wait ends with the wake.
+     */
+    if (deferred)
+        (void) force_ready_wait(snd, deferred_status, deferred_seq);
+}
+
 /* Copy the buffered send of snd, blocked on cop, to rcv, both claimed by the
  * caller, and complete the exchange: rcv readied with the rcvid, snd moved to
  * the reply queue. A refused capability transfer ends the send with its error,
@@ -886,11 +1030,9 @@ static void match_deliver_buffered(channel_t *chp,
     struct pcpu *pc = &pcpu_array[get_cpunum()];
     process_t *saved_as = pc->pc_as_prp;
     process_t *rcv_as = rcv->as_prp ? rcv->as_prp : rcv->process;
-    bool abort_rcv, abort_snd, deferred;
+    bool abort_rcv, abort_snd;
     struct _msg_info rep;
     bool measured = false;
-    unsigned deferred_status = 0;
-    uint32_t deferred_seq = 0;
     int st = 0;
 
     /* The message is parsed, and has the installed ids written into it, in a
@@ -1005,85 +1147,12 @@ static void match_deliver_buffered(channel_t *chp,
         return;
     }
 
+    /* The translated ids replace what the sender sent, for the server's later
+     * reads of the buffer.
+     */
     kspinlock_lock(&chp->lock);
-
-    /* The exchange in one window, as the receive path makes it: the sender from
-     * the send queue to the reply queue, the receiver off its queue with no
-     * channel named (RECEIVER_TAKEN, so a force_ready from now on leaves it to
-     * us), the rcvid as the receive's status, the request identity, the client
-     * links and the loans.
-     */
-    pril_rem(&chp->send_queue, snd);
-    memcpy(snd->args.msbuff.buff, msg, msglen); /* the translated ids, for
-                                                 * the server's reads
-                                                 */
-    if (snd->state == STATE_SEND) {
-        snd->state = STATE_REPLY;
-        snap_time(&snd->timestamp_last_block, 0);
-        _TRACE_TH_EMIT_STATE(snd, REPLY);
-        SETKSTATUS(rcv, (snd->tid << 16) | cop->scoid);
-        msg_request_received(rcv, snd, cop);
-    } else {
-        /* The remote IPC thread's send: a NET_REPLY client and a negative
-         * rcvid, as the receive path gives it.
-         */
-        snd->state = STATE_NET_REPLY;
-        _TRACE_TH_EMIT_STATE(snd, NET_REPLY);
-        SETKSTATUS(rcv, -((snd->tid << 16) | cop->scoid));
-    }
-    LINKPRIL_BEG(chp->reply_queue, snd, thread_t);
-    LINKPRIL_REM(rcv);
-    RECEIVER_TAKEN(rcv);
-    thread_set_pend_loan(rcv, channel_pending_loan_locked(chp));
-    rcv->restart = NULL;
-    snd->restart = NULL;
-    snd->args.ms.server = rcv;
-    rcv->client = snd;
-
-    /* The loan is made while the sender is still claimed, so a wake ending its
-     * reply wait (which ends the loan through thread_client_departed) comes
-     * after it. By default the receiver runs with message driven priority.
-     */
-    if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0) {
-        thread_lend_msg(rcv, snd->priority, true);
-        rcv->dpp = snd->dpp;
-        CRITICAL_INHERIT(rcv, snd);
-    } else {
-        thread_lend_msg(rcv, 0, false);
-    }
-
-    /* The delivery completes the receive, so it supersedes a wake deferred to
-     * the receiver's claim since the last check, as in the send path's
-     * receiver-found commit; the rcvid stored above is its status.
-     */
-    ITF_CLR(rcv, RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_MSG_FORCE_RDY);
-
-    /* Arm the sender's reply timeout while it is still claimed, as the receive
-     * path does and for the same reason, and take over a wake deferred to the
-     * claim meanwhile: it now ends the reply wait.
-     */
-    if (!(snd->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) &&
-        (snd->timeout_flags & RTMUX_TIMEOUT_REPLY)) {
-        kspinlock_unlock(&chp->lock);
-        timeout_start(snd);
-        kspinlock_lock(&chp->lock);
-    }
-    deferred = (snd->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) != 0;
-    if (deferred) {
-        ITF_CLR(snd, RTMUX_ITF_MSG_FORCE_RDY);
-        deferred_status = (unsigned) KSTATUS(snd);
-        deferred_seq = thread_wake_seq(snd);
-    }
-    ITF_CLR(snd, RTMUX_ITF_MSG_DELIVERY);
-    kspinlock_unlock(&chp->lock);
-    thread_prio_settle(rcv); /* rcv is on no queue yet */
-    ready(rcv);
-
-    /* Last, as it can drop the sender's connection link (see
-     * fastmsg_end_claimed): its reply wait ends with the wake.
-     */
-    if (deferred)
-        (void) force_ready_wait(snd, deferred_status, deferred_seq);
+    memcpy(snd->args.msbuff.buff, msg, msglen);
+    match_commit_locked(chp, rcv, snd, cop);
 }
 
 /* Match queued sends with parked receivers on chp until no pair is left that
@@ -1125,8 +1194,16 @@ static void msg_channel_match_locked(channel_t *chp)
         }
         cop = snd->blocked_on;
         ITF_SET(snd, RTMUX_ITF_MSG_DELIVERY);
-        if (kind == MATCH_BUFFERED)
+        if (kind != MATCH_BOUNCE)
             ITF_SET(rcv, RTMUX_ITF_MSG_DELIVERY);
+        if (kind == MATCH_LONG) {
+            /* Both claimed, for as long as the job lives: hand it over. */
+            msg_copy_prepare_locked(chp, rcv, snd, cop);
+            kspinlock_unlock(&chp->lock);
+            msg_copy_publish(rcv);
+            kspinlock_lock(&chp->lock);
+            continue;
+        }
         kspinlock_unlock(&chp->lock);
         if (kind == MATCH_BOUNCE)
             fastmsg_end_claimed(snd, ETIMEDOUT);
@@ -1171,6 +1248,843 @@ void msg_claim_abandon(channel_t *chp, thread_t *peer)
     }
     ITF_CLR(peer, RTMUX_ITF_MSG_DELIVERY);
     kspinlock_unlock(&chp->lock);
+}
+
+/* The msg copier: long sends matched with parked receivers.
+ *
+ * The matcher above completes a buffered send in place, but a long one (beyond
+ * the short buffer, or spread over more iov entries than it takes) needs a
+ * stepped copy, and a copy that outlasts the matching thread's kernel entry
+ * cannot run in it: the stepped transfer keeps its cursor in the active thread
+ * and resumes by restarting that thread's kernel call, which is the matching
+ * thread's own call (a send, a receive, a timed-out send) and not a copy. So
+ * the pair is claimed (MSG_DELIVERY on both, blocked_on unchanged, both still
+ * queued) and handed to the msg copier, a roottask thread that does nothing but
+ * call kext_msg_copy in a loop (servers/roottask/sys/main.c). Each call is one
+ * step: the stepped copy of the most urgent job with the copier as the active
+ * thread, so fastmsg_xfer is used as the receive path uses it and its
+ * KCALL_RESTART is the copier's own preemption point; or, in the call whose
+ * step ends the copy, the end of the job, completed as the matcher completes a
+ * buffered send. Between steps a job's cursor is kept in the job, so the copier
+ * can take a more urgent one at any step boundary. A job is in the copier's
+ * hands (RUNNING) only inside one of its calls; between calls it is QUEUED,
+ * where a destroy can take it.
+ *
+ * Why a thread of its own, and why that one. Making the parked receiver run the
+ * copy (at its special return) would end its receive wait before there is a
+ * result, and a source fault or a refused capability would then have to put it
+ * back on the queue with its timeout and signal state rebuilt. Copying in the
+ * thread that ended the claim would have an unrelated, often low-priority,
+ * thread do an unbounded copy that dies with it. A thread of the kernel process
+ * cannot make a kernel call (syscall_priv is a plain call in the kernel, an
+ * S-mode ecall goes to SBI) and would run its kernel work on its own stack,
+ * which another hart can resume it on while the first still leaves the kernel
+ * on it. A roottask thread is an ordinary user thread: its kernel calls enter
+ * and leave through thp->reg on the per-CPU kernel stack, and block, restart
+ * and migrate as every user thread's do. One copier is enough for a fallback
+ * path; concurrent long matched copies are taken in priority order.
+ *
+ * Lifetime. A claimed thread cannot leave its wait: force_ready defers to the
+ * claim (MSG_FORCE_RDY), process exit asks roottask to retry while a thread is
+ * claimed, and the channel drains wait for claims. So the two claims are the
+ * job's references to its threads, and the job's record lives in its receiver
+ * (thread_t.copy_job), which needs no allocation. The record is taken off every
+ * list under msg_copy_slock before either claim is given up, and the receiver
+ * is always given up first: its wake drops no connection link and so never
+ * waits for a grace period, while the sender's can (fastmsg_end_claimed), and
+ * by then the copier holds no claim that a destroy's drain could be spinning
+ * on. The channel is pinned once per job (match_pins), the sender's connection
+ * is held by its own send link until the commit moves it to its reply wait, and
+ * both address spaces are each endpoint's own (as_prp == process), which cannot
+ * go while the claimed thread lives.
+ *
+ * Wakes. A wake deferred to either claim (a timeout, a signal, a cancel, a
+ * teardown) wins up to the commit: the job is given up and that wait ends with
+ * the deferred status. The receiver's timer is left running until then. The
+ * deferral moves the job ahead of its bucket's payload work
+ * (msg_copy_wake_deferred), so the wake waits for the copier's current step,
+ * the give-up of urgent jobs ahead of it (each the claim release tail any
+ * claimer runs: a rematch of its channel, and for a sender ended with the wake
+ * possibly a grace period) and the steps of more urgent jobs, never for a copy
+ * no more urgent than its own. A destroy of the channel stores ->destroying,
+ * then gives up a queued job as its drain meets the job's claim
+ * (msg_copy_cancel_claimed); a running one gives itself up at the end of its
+ * step, and a job published after the store gives itself up at once.
+ *
+ * Priority. A job runs at max(receiver, sender), followed as either changes
+ * (msg_copy_prio_changed, from prio_apply), and the copier, whose own priority
+ * is 1, is lent the most urgent of its jobs (pend_loan), so a copy is neither
+ * held up by unrelated lower work nor holds up higher work beyond one step.
+ *
+ * Only an SMP kernel defers to claims (CONFIG_SMP_MSGOPT). A one-hart build
+ * cannot strand a send this way at all: its kernel calls are not preempted, so
+ * no claim outlives the kernel entry that took it and nothing can queue behind
+ * one. There the copier is never registered and long sends are passed over.
+ */
+
+/* thread_t.copy_job.state */
+enum {
+    MSG_COPY_QUEUED = 1, /* a receiver whose job waits for the copier */
+    MSG_COPY_RUNNING,    /* a receiver whose job a copier call is stepping */
+    MSG_COPY_SENDER      /* a job's sender; peer is its receiver */
+};
+
+/* The copier's own priority: the lowest above idle. Its jobs lend it theirs. */
+#define MSG_COPIER_PRIO 1
+
+/* msg_copy_slock guards the lists below, a published job's state, links and
+ * priority, the sender marks, the copier's pend_loan word and its parking. A
+ * job record is written before it is published by the matcher that claimed its
+ * endpoints (under the channel lock), and its cursor between steps only by the
+ * copier call that holds the job running. It is a leaf (LOCK_CLASS_MSG_COPY):
+ * nothing is taken while it is held but, with CONFIG_DEBUG_INJECT, the copier
+ * hold fixture's debug lock (inject_copier_hold_begin,
+ * inject_copier_cancelled). It is taken with no lock held, under a channel lock
+ * where a wake is deferred to a claim (msg_copy_wake_deferred), and possibly
+ * under a sync chain lock from prio_apply (msg_copy_prio_changed); a destroy
+ * flag read under it is read with an acquire load.
+ */
+static kspinlock_t msg_copy_slock;
+static thread_t *msg_copier;                /* set once, by its first call */
+static thread_t *msg_copy_head[NUM_PRI];    /* buckets of receivers */
+static thread_t **msg_copy_tail[NUM_PRI];   /* the link after the last job */
+static thread_t **msg_copy_utail[NUM_PRI];  /* the link after the last urgent */
+static uint64_t msg_copy_map[NUM_PRI / 64]; /* the nonempty buckets */
+static thread_t *msg_copy_running;          /* the job in a step, if any */
+static bool msg_copier_parked;              /* it waits for a job */
+static uint32_t msg_copier_park_seq;        /* the wait it parked in */
+
+_Static_assert(NUM_PRI % 64 == 0, "the bucket map is whole words");
+
+void msg_copy_init(void)
+{
+    kspinlock_init(&msg_copy_slock, LOCK_CLASS_MSG_COPY, "msg_copy_slock");
+    for (unsigned p = 0; p < NUM_PRI; p++)
+        msg_copy_tail[p] = msg_copy_utail[p] = &msg_copy_head[p];
+}
+
+/* Whether thp runs in its own process's address space, the only one the copier
+ * reads a source from or writes a receiver into (the receiver's is made current
+ * for each step): a thread in another process's (a bound roottask thread) is
+ * left to the receive path. A borrow cannot begin on a blocked thread, but its
+ * end clears as_prp, so a job checks again at every step.
+ */
+#ifdef MSG_COPY_JOBS
+static bool msg_copy_own_space(const thread_t *thp)
+{
+    return __atomic_load_n(&thp->as_prp, __ATOMIC_ACQUIRE) == thp->process;
+}
+#endif
+
+/* Under chp->lock: whether the copier can take snd's send, an unbuffered local
+ * send.
+ */
+static bool msg_copy_takes_send_locked(const thread_t *snd)
+{
+#ifdef MSG_COPY_JOBS
+    return snd->state == STATE_SEND &&
+           __atomic_load_n(&msg_copier, __ATOMIC_ACQUIRE) &&
+           msg_copy_own_space(snd);
+#else
+    (void) snd;
+    return false;
+#endif
+}
+
+/* Under chp->lock: whether the copier can write a long send into rcv, a free
+ * parked receiver.
+ */
+static bool msg_copy_takes_receiver_locked(const thread_t *rcv)
+{
+#ifdef MSG_COPY_JOBS
+    return __atomic_load_n(&msg_copier, __ATOMIC_ACQUIRE) &&
+           msg_copy_own_space(rcv);
+#else
+    (void) rcv;
+    return false;
+#endif
+}
+
+/* Under chp->lock, with rcv and snd just claimed by the matcher: fill in the
+ * job, which takes its own pin on chp (the pick found it not destroying under
+ * this lock). A long send that yielded part way into rcv left its restart link
+ * here, with a cursor in that sender's call: cut it, so the job starts over.
+ */
+static void msg_copy_prepare_locked(channel_t *chp,
+                                    thread_t *rcv,
+                                    thread_t *snd,
+                                    connect_t *cop)
+{
+    struct msg_copy_job *job = &rcv->copy_job;
+
+    if (!channel_match_pin_locked(chp))
+        crash(); /* the pick saw !destroying under this lock */
+    rcv->restart = NULL;
+    job->peer = snd;
+    job->cop = cop;
+    job->chp = chp;
+    job->cur.armed = false;
+    job->urgent = false;
+}
+
+#ifdef MSG_COPY_JOBS
+/* The job's priority: its receiver's or its sender's, whichever is higher. Each
+ * is stored before prio_apply reports a change, so a reader under
+ * msg_copy_slock that misses a change is followed by its report.
+ */
+static unsigned msg_copy_job_prio(const thread_t *rcv, const thread_t *snd)
+{
+    unsigned r = __atomic_load_n(&rcv->priority, __ATOMIC_ACQUIRE);
+    unsigned s = __atomic_load_n(&snd->priority, __ATOMIC_ACQUIRE);
+
+    return r > s ? r : s;
+}
+
+/* The highest set bit of v, nonzero (the kernel links no libgcc clz). */
+static unsigned msg_copy_msb(uint64_t v)
+{
+    unsigned n = 0;
+
+    for (unsigned shift = 32; shift; shift >>= 1) {
+        if (v >> shift) {
+            v >>= shift;
+            n += shift;
+        }
+    }
+    return n;
+}
+
+/* The most urgent nonempty bucket, or -1. */
+static int msg_copy_top_locked(void)
+{
+    for (int w = NUM_PRI / 64 - 1; w >= 0; w--)
+        if (msg_copy_map[w])
+            return w * 64 + (int) msg_copy_msb(msg_copy_map[w]);
+    return -1;
+}
+
+/* Queue rcv's job in its bucket: FIFO, an urgent job (one a wake waits on)
+ * after the urgent ones already there and ahead of the rest, so it is served
+ * before any payload step of a job no more urgent than it. Each bucket keeps a
+ * pointer to its tail and to the link after its urgent jobs, both the head when
+ * it is empty.
+ */
+static void msg_copy_queue_locked(thread_t *rcv)
+{
+    struct msg_copy_job *job = &rcv->copy_job;
+    unsigned p = job->prio;
+    thread_t **at = job->urgent ? msg_copy_utail[p] : msg_copy_tail[p];
+
+    job->next = *at;
+    job->pprev = at;
+    if (*at)
+        (*at)->copy_job.pprev = &job->next;
+    else
+        msg_copy_tail[p] = &job->next;
+    *at = rcv;
+    if (job->urgent)
+        msg_copy_utail[p] = &job->next;
+    msg_copy_map[p / 64] |= 1ULL << (p % 64);
+    job->state = MSG_COPY_QUEUED;
+}
+
+static void msg_copy_dequeue_locked(thread_t *rcv)
+{
+    struct msg_copy_job *job = &rcv->copy_job;
+    unsigned p = job->prio;
+
+    if (msg_copy_utail[p] == &job->next)
+        msg_copy_utail[p] = job->pprev;
+    *job->pprev = job->next;
+    if (job->next)
+        job->next->copy_job.pprev = job->pprev;
+    else
+        msg_copy_tail[p] = job->pprev;
+    if (!msg_copy_head[p])
+        msg_copy_map[p / 64] &= ~(1ULL << (p % 64));
+    job->next = NULL;
+    job->pprev = NULL;
+}
+
+/* A queued job a wake waits on: moved ahead of its bucket's payload work. */
+static void msg_copy_urgent_locked(thread_t *rcv)
+{
+    struct msg_copy_job *job = &rcv->copy_job;
+
+    if (job->urgent)
+        return;
+    msg_copy_dequeue_locked(rcv);
+    job->urgent = true;
+    msg_copy_queue_locked(rcv);
+}
+
+/* Lend the copier the most urgent of its jobs: the running one or the highest
+ * queued one, none when it has none. Compared with the loan word itself, so a
+ * loan some other path reset is put back by the next recomputation.
+ *
+ * Returns whether the word changed, for the caller to apply once the lock is
+ * dropped (a settle reads the word afresh, so the last one applies the newest
+ * value).
+ */
+static bool msg_copy_loan_locked(void)
+{
+    thread_t *copier = __atomic_load_n(&msg_copier, __ATOMIC_ACQUIRE);
+    int top = msg_copy_top_locked();
+    unsigned loan = top < 0 ? 0 : (unsigned) top;
+
+    if (msg_copy_running && msg_copy_running->copy_job.prio > loan)
+        loan = msg_copy_running->copy_job.prio;
+    if (!copier ||
+        loan == __atomic_load_n(&copier->pend_loan, __ATOMIC_ACQUIRE))
+        return false;
+    thread_set_pend_loan(copier, loan);
+    return true;
+}
+
+/* Take rcv's job off every list and end both endpoints' records: from here no
+ * other thread finds it, and the caller works from what it read beforehand.
+ */
+static void msg_copy_detach_locked(thread_t *rcv)
+{
+    struct msg_copy_job *job = &rcv->copy_job;
+
+    if (job->state == MSG_COPY_QUEUED)
+        msg_copy_dequeue_locked(rcv);
+    if (msg_copy_running == rcv)
+        msg_copy_running = NULL;
+    job->peer->copy_job.state = 0;
+    job->state = 0;
+}
+
+/* End the record of rcv's job, which the copier holds in a step. */
+static void msg_copy_detach(thread_t *rcv)
+{
+    bool settle;
+
+    kspinlock_lock(&msg_copy_slock);
+    msg_copy_detach_locked(rcv);
+    settle = msg_copy_loan_locked();
+    kspinlock_unlock(&msg_copy_slock);
+    if (settle)
+        thread_prio_settle(msg_copier);
+}
+
+/* Give up a job whose record is detached: both endpoints stay queued, except
+ * one with a wake deferred to its claim, which that wake ends
+ * (match_release_locked). The receiver goes first (see above). Then match what
+ * this left eligible (nothing once a destroy has begun) and drop the job's pin.
+ */
+static void msg_copy_give_up(thread_t *rcv, thread_t *snd, channel_t *chp)
+{
+    rcv->restart = NULL;
+    snd->restart = NULL;
+    kspinlock_lock(&chp->lock);
+    match_release_locked(chp, rcv);
+    match_release_locked(chp, snd);
+    msg_channel_match_locked(chp);
+    channel_match_unpin(chp);
+}
+
+/* The receive fails with err (its buffers or its info cannot be written); the
+ * send stays queued for another receive. Record detached.
+ */
+static void msg_copy_fail_receiver(thread_t *rcv,
+                                   thread_t *snd,
+                                   channel_t *chp,
+                                   unsigned err)
+{
+    rcv->restart = NULL;
+    snd->restart = NULL;
+    (void) force_ready_claimed(rcv, err);
+    kspinlock_lock(&chp->lock);
+    match_release_locked(chp, snd);
+    msg_channel_match_locked(chp);
+    channel_match_unpin(chp);
+}
+
+/* The send fails with err (a source fault, a refused capability); the receiver
+ * stays parked for another send. Record detached.
+ */
+static void msg_copy_fail_sender(thread_t *rcv,
+                                 thread_t *snd,
+                                 channel_t *chp,
+                                 unsigned err)
+{
+    rcv->restart = NULL;
+    snd->restart = NULL;
+    kspinlock_lock(&chp->lock);
+    match_release_locked(chp, rcv);
+    kspinlock_unlock(&chp->lock);
+    fastmsg_end_claimed(snd, err);
+    msg_channel_match(chp);
+    channel_match_unpin(chp);
+}
+
+/* Whether rcv's job may go on, read under chp->lock: no destroy, no wake
+ * deferred to either claim, and both threads still in their own address spaces
+ * (a copy must not go on in another space than it began in).
+ */
+static bool msg_copy_may_go(thread_t *rcv, thread_t *snd, channel_t *chp)
+{
+    bool go;
+
+    kspinlock_lock(&chp->lock);
+    go = !chp->destroying &&
+         !((rcv->internal_flags | snd->internal_flags) &
+           RTMUX_ITF_MSG_FORCE_RDY) &&
+         msg_copy_own_space(rcv) && msg_copy_own_space(snd);
+    kspinlock_unlock(&chp->lock);
+    return go;
+}
+#endif /* MSG_COPY_JOBS */
+
+/* Hand rcv's job, prepared under the channel lock (msg_copy_prepare_locked), to
+ * the copier, and wake it if it is parked. A destroy that began since the
+ * channel lock was dropped may already have looked for this channel's jobs: it
+ * stored ->destroying before it took msg_copy_slock, so the job is either found
+ * by it or sees the flag here and is given up. The priority is read here, under
+ * msg_copy_slock and after the sender is marked: a change reported before is
+ * read, and one reported after finds the job (msg_copy_prio_changed).
+ */
+static void msg_copy_publish(thread_t *rcv)
+{
+#ifdef MSG_COPY_JOBS
+    struct msg_copy_job *job = &rcv->copy_job;
+    thread_t *copier = __atomic_load_n(&msg_copier, __ATOMIC_ACQUIRE);
+    thread_t *snd = job->peer;
+    channel_t *chp = job->chp;
+    uint32_t seq;
+    bool settle, wake;
+
+    kspinlock_lock(&msg_copy_slock);
+    if (__atomic_load_n(&chp->destroying, __ATOMIC_ACQUIRE)) {
+        kspinlock_unlock(&msg_copy_slock);
+        msg_copy_give_up(rcv, snd, chp);
+        return;
+    }
+    snd->copy_job.peer = rcv;
+    snd->copy_job.state = MSG_COPY_SENDER;
+    job->prio = (uint8_t) msg_copy_job_prio(rcv, snd);
+    msg_copy_queue_locked(rcv);
+
+    /* A wake deferred to either claim since the matcher took it found no job to
+     * hurry (msg_copy_wake_deferred): look for it here, under the same lock.
+     */
+    if ((__atomic_load_n(&rcv->internal_flags, __ATOMIC_ACQUIRE) |
+         __atomic_load_n(&snd->internal_flags, __ATOMIC_ACQUIRE)) &
+        RTMUX_ITF_MSG_FORCE_RDY)
+        msg_copy_urgent_locked(rcv);
+    settle = msg_copy_loan_locked();
+    wake = msg_copier_parked;
+    seq = msg_copier_park_seq;
+    msg_copier_parked = false;
+    kspinlock_unlock(&msg_copy_slock);
+    if (settle)
+        thread_prio_settle(copier);
+
+    /* The copier parked in a kernel call that may not have left yet: wait for
+     * it to finish parking, as a sender waits for a receiver still parking, and
+     * end that wait. Only the thread that took the flag tries, for the wait the
+     * copier parked in: a wake from elsewhere that ended it first (the copier
+     * is a thread like any other) wins the claim, and the copier, awake, finds
+     * the job by itself.
+     */
+    if (wake) {
+        while (__atomic_load_n(&copier->internal_flags, __ATOMIC_ACQUIRE) &
+               RTMUX_ITF_WAIT_PENDING)
+            __asm__ volatile("" ::: "memory");
+        cpu_smp_mb();
+        if (thread_wake_claim(copier, seq))
+            ready(copier);
+    }
+#else
+    (void) rcv;
+    crash(); /* MATCH_LONG is never chosen without a copier */
+#endif
+}
+
+/* The job (if any) that thp, a claimed thread, is an endpoint of: its receiver.
+ * Under msg_copy_slock.
+ */
+#ifdef MSG_COPY_JOBS
+static thread_t *msg_copy_job_of_locked(thread_t *thp)
+{
+    thread_t *rcv;
+
+    /* A vthread soul ends before copy_job, and is in no job. */
+    if (TYPE_MASK(thp->type) != TYPE_THREAD)
+        return NULL;
+    rcv = thp->copy_job.state == MSG_COPY_SENDER ? thp->copy_job.peer : thp;
+
+    if (rcv->copy_job.state != MSG_COPY_QUEUED &&
+        rcv->copy_job.state != MSG_COPY_RUNNING)
+        return NULL;
+    return rcv;
+}
+#endif
+
+/* A destroy of chp, which thp is queued on (->destroying stored), found thp
+ * claimed (its force_ready was deferred): if the claim is a queued job's on
+ * chp, give the job up now, so the drain need not wait for the copier to reach
+ * it; the deferred wake then ends thp's wait, and the other endpoint is left
+ * for the drain. A job a copier call is stepping gives itself up when that step
+ * ends (msg_copy_requeue), in that call, on another hart.
+ *
+ * Returns whether it gave a job up.
+ */
+bool msg_copy_cancel_claimed(thread_t *thp, channel_t *chp)
+{
+#ifdef MSG_COPY_JOBS
+    thread_t *rcv, *snd = NULL;
+    bool settle = false;
+
+    if (!__atomic_load_n(&msg_copier, __ATOMIC_ACQUIRE))
+        return false;
+    kspinlock_lock(&msg_copy_slock);
+
+    /* The wake deferred to thp may have been delivered since, and thp gone on
+     * to a job on another channel, which is not this destroy's to end.
+     */
+    rcv = msg_copy_job_of_locked(thp);
+    if (rcv &&
+        (rcv->copy_job.state != MSG_COPY_QUEUED || rcv->copy_job.chp != chp))
+        rcv = NULL;
+    if (rcv) {
+        snd = rcv->copy_job.peer;
+        msg_copy_detach_locked(rcv);
+        inject_copier_cancelled(rcv);
+        settle = msg_copy_loan_locked();
+    }
+    kspinlock_unlock(&msg_copy_slock);
+    if (!rcv)
+        return false;
+    if (settle)
+        thread_prio_settle(msg_copier);
+    msg_copy_give_up(rcv, snd, chp);
+    return true;
+#else
+    (void) thp;
+    (void) chp;
+    return false;
+#endif
+}
+
+/* thp's effective priority changed (prio_apply) while it is claimed: if it is
+ * an endpoint of a job, the job takes the new priority, a queued job moves to
+ * its new bucket, and the copier's loan follows. The caller may hold a lock (a
+ * sync chain lock), so the copier is settled later, on this hart
+ * (thread_prio_defer_settle).
+ */
+void msg_copy_prio_changed(thread_t *thp)
+{
+#ifdef MSG_COPY_JOBS
+    thread_t *copier = __atomic_load_n(&msg_copier, __ATOMIC_ACQUIRE);
+    thread_t *rcv;
+    bool settle = false;
+
+    if (!copier)
+        return;
+    kspinlock_lock(&msg_copy_slock);
+    rcv = msg_copy_job_of_locked(thp);
+    if (rcv) {
+        struct msg_copy_job *job = &rcv->copy_job;
+        unsigned prio = msg_copy_job_prio(rcv, job->peer);
+
+        if (prio != job->prio && job->state == MSG_COPY_QUEUED) {
+            /* It stays urgent, if it was, in its new bucket. */
+            msg_copy_dequeue_locked(rcv);
+            job->prio = (uint8_t) prio;
+            msg_copy_queue_locked(rcv);
+        } else {
+            job->prio = (uint8_t) prio;
+        }
+        settle = msg_copy_loan_locked();
+    }
+    kspinlock_unlock(&msg_copy_slock);
+    if (settle)
+        thread_prio_defer_settle(copier);
+#else
+    (void) thp;
+#endif
+}
+
+/* A wake was deferred to thp's claim (force_ready_msgxfer, under the channel
+ * lock that claims it): if the claim is a queued job's, move the job ahead of
+ * its bucket's payload work. A running job is seen at the end of its step
+ * (msg_copy_requeue).
+ *
+ * Returns whether thp is in a job: no claimer's kernel call is then to be
+ * kicked, the copier finds the wake by itself.
+ */
+bool msg_copy_wake_deferred(thread_t *thp)
+{
+#ifdef MSG_COPY_JOBS
+    thread_t *rcv;
+
+    if (!__atomic_load_n(&msg_copier, __ATOMIC_ACQUIRE))
+        return false;
+    kspinlock_lock(&msg_copy_slock);
+    rcv = msg_copy_job_of_locked(thp);
+    if (rcv && rcv->copy_job.state == MSG_COPY_QUEUED)
+        msg_copy_urgent_locked(rcv);
+    kspinlock_unlock(&msg_copy_slock);
+    return rcv != NULL;
+#else
+    (void) thp;
+    return false;
+#endif
+}
+
+/* If thp is the msg copier, set its pending loan from its jobs (a SchedSet's
+ * resettle, which would otherwise clear it: the copier serves no channel).
+ *
+ * Returns whether it was the copier.
+ */
+bool msg_copy_resettle_copier(thread_t *thp)
+{
+#ifdef MSG_COPY_JOBS
+    if (thp != __atomic_load_n(&msg_copier, __ATOMIC_ACQUIRE))
+        return false;
+    kspinlock_lock(&msg_copy_slock);
+    (void) msg_copy_loan_locked();
+    kspinlock_unlock(&msg_copy_slock);
+    return true;
+#else
+    (void) thp;
+    return false;
+#endif
+}
+
+#ifdef MSG_COPY_JOBS
+/* Take the next job for a step, as the running one: the head of the most urgent
+ * bucket, which is one a wake waits on if the bucket has any. With none, park
+ * act until a job is published, in one decision under the lock: as a receive
+ * parks, act stays WAIT_PENDING until it is blocked, and the publisher that
+ * takes the flag waits for that and then ends this one wait (thread_wake_claim
+ * on the count read here).
+ */
+static thread_t *msg_copy_take(thread_t *act)
+{
+    thread_t *rcv = NULL;
+    bool settle = false;
+    int top;
+
+    kspinlock_lock(&msg_copy_slock);
+    top = msg_copy_top_locked();
+    if (top >= 0)
+        rcv = msg_copy_head[top];
+    if (rcv) {
+        /* The loan stays: the most urgent job moves from queued to running. */
+        msg_copy_dequeue_locked(rcv);
+        rcv->copy_job.state = MSG_COPY_RUNNING;
+        msg_copy_running = rcv;
+    } else {
+        /* WAIT_PENDING before the park is published: the publisher that takes
+         * the flag waits for it to clear.
+         */
+        ITF_SET(act, RTMUX_ITF_WAIT_PENDING);
+        msg_copier_parked = true;
+        msg_copier_park_seq = thread_wake_seq(act);
+        settle = msg_copy_loan_locked();
+    }
+    kspinlock_unlock(&msg_copy_slock);
+    if (settle)
+        thread_prio_settle(act);
+    if (rcv)
+        return rcv;
+    SETKSTATUS(act, EOK);
+    thread_wake_open(act); /* one waker may now end this wait */
+    unready(act, STATE_INTR);
+    cpu_smp_mb();
+    ITF_CLR(act, RTMUX_ITF_WAIT_PENDING);
+    return NULL;
+}
+
+/* The step of rcv's job ended with its cursor saved: put the job back at the
+ * end of its bucket (equal jobs take turns a step at a time), on the urgent
+ * list if a wake was deferred to either claim meanwhile, unless a destroy has
+ * begun, which the job then gives up, as the destroy's cancel may have passed
+ * it while it was running.
+ *
+ * Returns whether it was queued again.
+ */
+static bool msg_copy_requeue(thread_t *rcv)
+{
+    struct msg_copy_job *job = &rcv->copy_job;
+    thread_t *snd = job->peer;
+    channel_t *chp = job->chp;
+    bool drop, settle;
+
+    kspinlock_lock(&msg_copy_slock);
+    msg_copy_running = NULL;
+    drop = __atomic_load_n(&chp->destroying, __ATOMIC_ACQUIRE);
+    if (drop) {
+        msg_copy_detach_locked(rcv);
+    } else {
+        job->prio = (uint8_t) msg_copy_job_prio(rcv, snd);
+        msg_copy_queue_locked(rcv);
+        inject_copier_hold_begin(snd->process->pid, rcv);
+        if ((__atomic_load_n(&rcv->internal_flags, __ATOMIC_ACQUIRE) |
+             __atomic_load_n(&snd->internal_flags, __ATOMIC_ACQUIRE)) &
+            RTMUX_ITF_MSG_FORCE_RDY)
+            msg_copy_urgent_locked(rcv);
+    }
+    settle = msg_copy_loan_locked();
+    kspinlock_unlock(&msg_copy_slock);
+    if (settle)
+        thread_prio_settle(msg_copier);
+    if (drop)
+        msg_copy_give_up(rcv, snd, chp);
+    return !drop;
+}
+
+/* The copy of rcv's job is done: write its info, decide, install what the
+ * message names, and commit; or end whichever side failed.
+ */
+static void msg_copy_finish(thread_t *rcv)
+{
+    struct msg_copy_job *job = &rcv->copy_job;
+    thread_t *snd = job->peer;
+    channel_t *chp = job->chp;
+    connect_t *cop = job->cop;
+    fastmsg_native_cap_tx_t captx;
+    struct native_cap_status capst;
+    struct _msg_info rep;
+
+    /* The info first, as the buffered match writes it: it names no capability,
+     * so a fault on it fails the receive with nothing visible to anyone. Its
+     * msglen is what the copy delivered (args.ms.msglen of the sender), as on
+     * the receive path.
+     */
+    fastmsg_own_as(rcv);
+    if (rcv->args.ri.info) {
+        fastmsg_fill_rcvinfo(rcv, snd, cop, &rep);
+        if (fastmsg_copy_rcvinfo(rcv, rcv->args.ri.info, &rep)) {
+            msg_copy_detach(rcv);
+            msg_copy_fail_receiver(rcv, snd, chp, EFAULT);
+            return;
+        }
+    }
+
+    /* The last point at which the job can be given up without a trace: the
+     * receiver's buffers hold the bytes and the info, which a parked receiver
+     * does not look at. A wake deferred to either claim wins, and a destroy
+     * gets both back on their queues for its drains. From here on the
+     * capability header can make installed ids visible to the receiver's
+     * siblings, as on the receive path, and the exchange commits unless the
+     * install itself fails.
+     */
+    if (!msg_copy_may_go(rcv, snd, chp)) {
+        msg_copy_detach(rcv);
+        msg_copy_give_up(rcv, snd, chp);
+        return;
+    }
+    if (!fastmsg_native_cap_finish_long(snd, rcv, false, &captx, &capst,
+                                        true)) {
+        msg_copy_detach(rcv);
+        if (capst.fault & XFER_SRC_FAULT)
+            msg_copy_fail_sender(rcv, snd, chp, EFAULT);
+        else if (capst.fault)
+            msg_copy_fail_receiver(rcv, snd, chp, (unsigned) capst.rcv_err);
+        else
+            msg_copy_fail_sender(rcv, snd, chp, (unsigned) capst.err);
+        return;
+    }
+    msg_copy_detach(rcv);
+    kspinlock_lock(&chp->lock);
+    match_commit_locked(chp, rcv, snd, cop);
+    channel_match_unpin(chp);
+}
+
+/* One step of rcv's job, with act, the copier, as the active thread. */
+static void msg_copy_step(thread_t *act, thread_t *rcv)
+{
+    struct msg_copy_job *job = &rcv->copy_job;
+    thread_t *snd = job->peer;
+    channel_t *chp = job->chp;
+    int st;
+
+    inject_copier_step(snd->process->pid);
+    if (!msg_copy_may_go(rcv, snd, chp)) {
+        msg_copy_detach(rcv);
+        msg_copy_give_up(rcv, snd, chp);
+        return;
+    }
+
+    /* The receiver's space is current, so the copy writes its buffers directly
+     * and maps the sender's source, as the receive path does. The cursor is the
+     * job's: xfermsg_run resumes from it only for the same threads, vectors,
+     * offsets and byte count (and restart links, which nothing but this job
+     * touches while both are claimed), and starts over otherwise.
+     */
+    fastmsg_own_as(rcv);
+    act->xcur = job->cur; /* args.ri and args.ms share rmsg and rparts */
+    if (inject_copier_yield(snd->process->pid))
+        act->xfer_deadline = 1; /* spent: the first clock read ends the step */
+    st = fastmsg_xfer(rcv, snd);
+    if (st == XFER_RESTART) {
+        job->cur = act->xcur;
+        act->xcur.armed = false;
+        if (msg_copy_requeue(rcv))
+            inject_copier_hold(); /* a hold the requeue took, if any */
+        return;
+    }
+    if (st) {
+        msg_copy_detach(rcv);
+        if (st & XFER_SRC_FAULT)
+            msg_copy_fail_sender(rcv, snd, chp, EFAULT);
+        else
+            msg_copy_fail_receiver(rcv, snd, chp, EFAULT);
+        return;
+    }
+    msg_copy_finish(rcv);
+}
+#endif /* MSG_COPY_JOBS */
+
+/* The msg copier's kernel call (__KSYS_PRIV_MSG_COPY). With a non-NULL argument
+ * it registers its caller as the copier, which roottask does once before it
+ * serves anything, and lowers it to MSG_COPIER_PRIO (its jobs lend it theirs);
+ * any other thread is refused. With NULL it is one step of the most urgent job,
+ * or a park with none, and leaves the status alone: the copier ignores it, and
+ * a step that yielded has restarted the call with its arguments put back.
+ */
+void kext_msg_copy(void *data)
+{
+    thread_t *act = get_active_thread(get_cpunum());
+#ifdef MSG_COPY_JOBS
+    thread_t *expect = NULL, *rcv;
+
+    if (data) {
+        if (!__atomic_compare_exchange_n(&msg_copier, &expect, act, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            kcall_err(act, EBUSY);
+            return;
+        }
+
+        /* The copier is a roottask thread that never ends; the pin keeps the
+         * pointer good all the same, for publishers that read it without a
+         * lock. Its own priority drops to MSG_COPIER_PRIO (its jobs' loans are
+         * applied over it as they come), applied at its kernel exit like any
+         * settle, so it is not displaced inside this call.
+         */
+        if (tthread_pin(act) != EOK)
+            crash(); /* a fresh roottask thread holds no pins */
+        thread_set_base_prio(act, MSG_COPIER_PRIO);
+        thread_prio_settle(act);
+        SETKSTATUS(act, EOK);
+        return;
+    }
+    if (__atomic_load_n(&msg_copier, __ATOMIC_ACQUIRE) != act) {
+        kcall_err(act, EPERM);
+        return;
+    }
+    rcv = msg_copy_take(act);
+    if (rcv)
+        msg_copy_step(act, rcv);
+#else
+    (void) data;
+    kcall_err(act, ENOSYS);
+#endif
 }
 
 /* A stepped copy of a send or a receive used its step up and arranged for the
@@ -1695,7 +2609,7 @@ static int sendv_body(thread_t *act,
              * install the capabilities the message names, if any.
              */
             if (!fastmsg_native_cap_finish_long(sender, thp, false, &captx,
-                                                &capst)) {
+                                                &capst, false)) {
                 if (capst.fault & XFER_SRC_FAULT)
                     goto send_fault;
                 if (capst.fault) {
@@ -2189,6 +3103,10 @@ void rdecl thread_pend_loan_resettle(thread_t *thp)
     channel_t *chp;
 
     if (TYPE_MASK(thp->type) != TYPE_THREAD)
+        return;
+
+    /* The msg copier serves no channel: its pending loan is its jobs'. */
+    if (msg_copy_resettle_copier(thp))
         return;
     if (last < 0) {
         thread_set_pend_loan(thp, 0);
@@ -2826,8 +3744,8 @@ restart_recv:
             /* The bytes are across and nothing restarts the call from here:
              * install the capabilities the message names, if any.
              */
-            if (!xferstat && !fastmsg_native_cap_finish_long(thp, act, false,
-                                                             &captx, &capst)) {
+            if (!xferstat && !fastmsg_native_cap_finish_long(
+                                 thp, act, false, &captx, &capst, false)) {
                 xferstat = capst.fault;
                 capstat = capst.err;
                 rcv_errno = capst.rcv_err;
@@ -3389,8 +4307,8 @@ static int msg_replyv_body(thread_t *act,
              * reply the kernel cannot vouch for fails as a bad source does.
              */
             if (!xferstat && native_reply &&
-                !fastmsg_native_cap_finish_long(act, thp, true, &captx,
-                                                &capst)) {
+                !fastmsg_native_cap_finish_long(act, thp, true, &captx, &capst,
+                                                false)) {
                 xferstat = capst.fault ? capst.fault : XFER_SRC_FAULT;
                 if (capst.fault)
                     client_errno = capst.rcv_err;

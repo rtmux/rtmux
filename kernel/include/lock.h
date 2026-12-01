@@ -146,6 +146,14 @@ enum lock_class {
                             * settle, one per hart: leaf, taken by force_ready
                             * under any caller lock and holding nothing else.
                             */
+    LOCK_CLASS_MSG_COPY,   /* the kernel copier's job lists (msg_copy_slock,
+                            * kernel/ipc/fastmsg.c): a leaf, taken with no lock
+                            * held, under a channel lock (a deferred wake) or
+                            * under a sync chain lock (a priority change), and
+                            * holding nothing else but, with
+                            * CONFIG_DEBUG_INJECT, the copier hold fixture's
+                            * debug lock (kernel/debug/inject.c).
+                            */
     LOCK_CLASS_DEBUG,      /* debugger interlock */
 
     LOCK_CLASS_NR /* must stay last */

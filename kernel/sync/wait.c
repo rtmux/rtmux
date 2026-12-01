@@ -439,6 +439,13 @@ static bool prio_apply(thread_t *thp,
 
     if (key)
         sync_chain_requeue_waiter_locked(thp, held, key);
+
+    /* A claimed thread may be an endpoint of a msg copier job, whose priority
+     * follows its endpoints' (msg_copy_prio_changed takes only a leaf lock).
+     */
+    if (changed && (__atomic_load_n(&thp->internal_flags, __ATOMIC_ACQUIRE) &
+                    RTMUX_ITF_MSG_DELIVERY))
+        msg_copy_prio_changed(thp);
     return changed;
 }
 

@@ -149,7 +149,8 @@
     X(SOUL_STATS, SYSTEM, kext_soul_stats)                        \
     X(DEBUG_INJECT, INJECT, RTMUX_PRIV_INJECT_HANDLER)            \
     X(ICACHE_SYNC, PTE, kext_icache_sync_all)                     \
-    X(PROC_SYSCHAN_DETACH, PROCESS, kext_proc_syschan_detach)
+    X(PROC_SYSCHAN_DETACH, PROCESS, kext_proc_syschan_detach)     \
+    X(MSG_COPY, IPC, kext_msg_copy)
 
 enum {
 #define RTMUX_PRIV_ENUM(id, cap, handler) __KSYS_PRIV_##id,
