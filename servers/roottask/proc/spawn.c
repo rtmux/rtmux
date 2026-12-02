@@ -653,8 +653,14 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
         }
         lcp = process_startup(ctp->info.pid, 1, caps);
         process_bind(0);
-        if (!lcp || (uintptr_t) lcp >= (uintptr_t) -256L) {
+        if (!lcp) {
             break;
+        }
+        if ((uintptr_t) lcp >= (uintptr_t) -256L) {
+            /* The commit failed (EAGAIN: no credential for the saved IDs): the
+             * loader exits with it.
+             */
+            return (int) -(intptr_t) lcp;
         }
 
         /* The start is committed and the loader has handed over: a SIGKILL kept

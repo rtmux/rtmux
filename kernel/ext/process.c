@@ -813,12 +813,20 @@ void kext_process_startup(void *data)
          *   - prp->vec_slock around the valid_thp election walk
          */
 
+        /* A credential that cannot be allocated fails the start: the child must
+         * not run with the saved ids it was created with.
+         */
         kspinlock_lock(&cred_slock);
         info = prp->cred->info;
         info.suid = info.euid;
         info.sgid = info.egid;
-        cred_set(&prp->cred, &info);
+        status = cred_set(&prp->cred, &info);
         kspinlock_unlock(&cred_slock);
+        if (status != EOK) {
+            process_unpin(prp);
+            kcall_err(act, status);
+            return;
+        }
         kspinlock_lock(&prp->vec_slock);
         thp = prp->valid_thp;
 
