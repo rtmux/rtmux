@@ -167,7 +167,8 @@ static const struct toolbox_applet applets[] = {
      "poke PID TID ready|stop | sched-stats | steal-stats [CPUS] | "
      "as-lock-stats | "
      "serve | "
-     "hold-exit-destroy PID MS | abandon-exec PID | "
+     "hold-exit-destroy PID MS | hold-exit-thread PID TID MS | "
+     "slow-reap PPID MS | abandon-exec PID | "
      "stall-switch PID TID MS | crash [shutdown] | stall-reply-claim PID MS | "
      "expect-invalid-reply-claim PID MS | "
      "preempt-reply-unblock PID | stall-unblock-race PID MS | "
@@ -177,9 +178,12 @@ static const struct toolbox_applet applets[] = {
      "stall-timeout-start PID TID MS | "
      "pin PID TID saturate|restore|idle | "
      "stall-thread-create PID MS | stall-irq-dispatch PID MS | "
+     "stall-irq-target PID MS | stall-irq-claim PID MS | "
+     "stall-irq-claim-swap PID MS | "
      "stall-timer-settime PID MS | stall-notification-lend PID MS | "
      "stall-stop PID MS | stall-send-handoff PID MS | "
      "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "
+     "exit-overlaps MIN | stall-thread-counted PID MS | "
      "stall-send-lend PID MS | stall-copier PID MS | "
      "stall-chan-destroy PID MS | stall-force-join PID MS | "
      "stall-block-release PID TID MS | "
@@ -187,7 +191,8 @@ static const struct toolbox_applet applets[] = {
      "xfer-trace PID | xfer-stats N | "
      "stall-claim-held PID MS | stall-force-claimed PID MS | "
      "stall-cap-peek PID TID | stall-send-pick PID TID | "
-     "grant-cap PID ipc|pa|debug|process | "
+     "grant-cap PID ipc|pa|debug|process | net-cred PID COID | "
+     "net-vthread PID VTID | remote-reach MASK [reset] | "
      "pte-superpage PID VA | "
      "pte-clear-superpage PID VA | pte-probe PID VA | "
      "fail-pte-map PID PAGES | manip-partial MIN | "
@@ -3896,6 +3901,9 @@ static int applet_inject(int argc, char **argv)
             [STALL_COPIER] = "copier",
             [STALL_CHAN_DESTROY] = "chan-destroy",
             [STALL_FORCE_JOIN] = "force-join",
+            [STALL_IRQ_TARGET] = "irq-target",
+            [STALL_IRQ_CLAIM] = "irq-claim",
+            [STALL_THREAD_COUNTED] = "thread-counted",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
@@ -3904,6 +3912,8 @@ static int applet_inject(int argc, char **argv)
             [INJECT_SITE_IRQ_DISPATCH_RELEASED] = "irq-dispatch-released",
             [INJECT_SITE_COPIER_CANCELLED] = "copier-cancelled",
             [INJECT_SITE_FORCE_JOIN_DEAD] = "force-join-dead",
+            [INJECT_SITE_IRQ_TARGET_MOVED] = "irq-target-moved",
+            [INJECT_SITE_IRQ_CLAIM_MOVED] = "irq-claim-moved",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -4047,6 +4057,13 @@ static int applet_inject(int argc, char **argv)
         rc = inject_call(INJECT_OP_ABANDON_EXEC, strtoul(argv[2], NULL, 0), 0);
     } else if (argc == 4 && !strcmp(argv[1], "hold-exit-destroy")) {
         rc = inject_call(INJECT_OP_HOLD_EXIT_DESTROY, strtoul(argv[2], NULL, 0),
+                         strtoul(argv[3], NULL, 0));
+    } else if (argc == 5 && !strcmp(argv[1], "hold-exit-thread")) {
+        /* PID 0 disarms; MS 0 holds until then. */
+        return inject_tid_arm(INJECT_OP_HOLD_EXIT_THREAD, argv[2], argv[3],
+                              argv[4]);
+    } else if (argc == 4 && !strcmp(argv[1], "slow-reap")) {
+        rc = inject_call(INJECT_OP_SLOW_REAP, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));
     } else if (argc == 5 && !strcmp(argv[1], "poke")) {
         rc = inject_call(INJECT_OP_POKE, strtoul(argv[2], NULL, 0),
@@ -4213,6 +4230,17 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "stall-thread-create")) {
         rc = inject_call(INJECT_OP_STALL_THREAD_CREATE,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-irq-target")) {
+        rc = inject_call(INJECT_OP_STALL_IRQ_TARGET, strtoul(argv[2], NULL, 0),
+                         strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && (!strcmp(argv[1], "stall-irq-claim") ||
+                             !strcmp(argv[1], "stall-irq-claim-swap"))) {
+        uint64_t mode = !strcmp(argv[1], "stall-irq-claim-swap");
+        unsigned long ms = strtoul(argv[3], NULL, 0);
+
+        /* An ms past 32 bits would spill into the mode: send 0, refused. */
+        rc = inject_call(INJECT_OP_STALL_IRQ_CLAIM, strtoul(argv[2], NULL, 0),
+                         mode << 32 | (ms > UINT32_MAX ? 0 : ms));
     } else if (argc == 4 && !strcmp(argv[1], "stall-irq-dispatch")) {
         rc = inject_call(INJECT_OP_STALL_IRQ_DISPATCH,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
@@ -4240,6 +4268,19 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "stall-exit-heir")) {
         rc = inject_call(INJECT_OP_STALL_EXIT_HEIR, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));
+    } else if (argc == 3 && !strcmp(argv[1], "exit-overlaps")) {
+        /* Exit 0 once at least MIN exits overlapped the hold, 3 when fewer. */
+        uint64_t min;
+
+        if (inject_parse_u64(argv[2], &min))
+            return 2;
+        rc = inject_call(INJECT_OP_EXIT_OVERLAPS, 0, 0);
+        if (rc >= 0)
+            printf("exit-overlaps=%d\n", rc);
+        return rc < 0 ? 1 : (uint64_t) rc >= min ? 0 : 3;
+    } else if (argc == 4 && !strcmp(argv[1], "stall-thread-counted")) {
+        rc = inject_call(INJECT_OP_STALL_THREAD_COUNTED,
+                         strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
     } else if (argc == 5 && !strcmp(argv[1], "stall-exit-flag")) {
         uint64_t pid, flag_ms, grow_ms;
 
@@ -4346,6 +4387,21 @@ static int applet_inject(int argc, char **argv)
             if (!strcmp(argv[3], caps[i].name))
                 cap = caps[i].cap;
         rc = inject_call(INJECT_OP_GRANT_CAP, strtoul(argv[2], NULL, 0), cap);
+    } else if (argc == 4 && !strcmp(argv[1], "net-vthread")) {
+        rc = inject_call(INJECT_OP_NET_VTHREAD, strtoul(argv[2], NULL, 0),
+                         strtoul(argv[3], NULL, 0));
+    } else if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "reset"))) &&
+               !strcmp(argv[1], "remote-reach")) {
+        /* Exit 0 when every remote IPC site in MASK was reached. */
+        unsigned long want = strtoul(argv[2], NULL, 0);
+
+        rc = inject_call(INJECT_OP_REMOTE_REACH, argc == 4, 0);
+        if (rc >= 0)
+            printf("remote-reach=%#x\n", (unsigned) rc);
+        return rc >= 0 && ((unsigned long) rc & want) == want ? 0 : 3;
+    } else if (argc == 4 && !strcmp(argv[1], "net-cred")) {
+        rc = inject_call(INJECT_OP_NET_CRED, strtoul(argv[2], NULL, 0),
+                         strtoul(argv[3], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "pte-probe")) {
         /* Exit 0 when PID's page table has no leaf at VA, 3 when it has one. */
         rc = inject_call(INJECT_OP_PTE_PROBE, strtoul(argv[2], NULL, 0),

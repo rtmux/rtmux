@@ -36,8 +36,13 @@ struct mm_map;
 union path_object;
 typedef union path_object path_object_t;
 
-/* Where proc_terminate's cleanup of a process stands: root_process_t.cleanup. */
-enum root_cleanup { ROOT_CLEANUP_NONE, ROOT_CLEANUP_RUNNING, ROOT_CLEANUP_DONE };
+/* Where proc_terminate's cleanup of a process stands: root_process_t.cleanup.
+ */
+enum root_cleanup {
+    ROOT_CLEANUP_NONE,
+    ROOT_CLEANUP_RUNNING,
+    ROOT_CLEANUP_DONE
+};
 
 #include "mm-map-head.h"
 

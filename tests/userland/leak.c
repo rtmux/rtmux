@@ -6,6 +6,10 @@
  * kernel object gauges in /sys/kstats to baseline, and the between-lap gauge
  * comparison used by `syscall_testing --laps N`.
  *
+ * `syscall_testing --killspawn --slow-reap MS` (debug-inject kernels) is the
+ * gate's negative control: the debug fault injection holds one round's reap
+ * for MS milliseconds, and the reap-time check must then fail.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -224,6 +228,9 @@ static void *killspawn_drain(void *arg)
     return NULL;
 }
 
+/* The negative control's reap hold in ms, or 0 (--killspawn --slow-reap MS). */
+unsigned killspawn_slow_reap_ms;
+
 static void test_killspawn(void)
 {
     long base[NGAUGE], prev[NGAUGE], now[NGAUGE];
@@ -273,6 +280,17 @@ static void test_killspawn(void)
 
     /* No kill of the rounds may take roottask over 100 ms to reap. */
     slow0 = kstats_value("exit.reap_over_100ms");
+    if (killspawn_slow_reap_ms) {
+        char ppid[16], ms[16];
+
+        snprintf(ppid, sizeof ppid, "%d", (int) getpid());
+        snprintf(ms, sizeof ms, "%u", killspawn_slow_reap_ms);
+        if (inject_run("slow-reap", ppid, ms) != 0) {
+            test_fail("killspawn fixture", "slow-reap arm failed");
+            goto out;
+        }
+        printf("killspawn: negative control: one reap held %s ms\n", ms);
+    }
     for (round = 0; round < KILLSPAWN_ROUNDS; round++) {
         if ((why = killspawn_round(pfd)))
             break;

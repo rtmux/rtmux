@@ -155,13 +155,18 @@ void rdecl lookup_rcvid_open(void)
 connect_t *rdecl lookup_rcvid(kcall_args_t *kap, int rcvid, thread_t **thpp)
 {
     connect_t *cop;
+    process_t *client = NULL;
     thread_t *thp, *act = get_active_thread(get_cpunum());
     unsigned tid;
 
     lookup_rcvid_open();
 
+    /* A disconnect clears cop->process at any moment (connect_detach,
+     * connect_client_drop): read it once and use that copy below.
+     */
     if (!(cop = vector_lookup(&act->process->chancons, MCINDEX(rcvid))) ||
-        cop->type != TYPE_CONNECTION || !cop->process) {
+        cop->type != TYPE_CONNECTION ||
+        !(client = __atomic_load_n(&cop->process, __ATOMIC_ACQUIRE))) {
         kcall_err(act, ESRCH);
         return NULL;
     }
@@ -183,15 +188,25 @@ connect_t *rdecl lookup_rcvid(kcall_args_t *kap, int rcvid, thread_t **thpp)
             (cop->scoid != MCINDEX(rcvid) || !chp ||
              chp->process != remote_ipc.prp)) {
             thp = chp ? vector_lookup(&chp->process->threads, tid) : NULL;
+            inject_remote_reach(REMOTE_RCVID_SERVICE);
         } else {
+            /* The rcvid names its virtual thread by index, and nothing
+             * guarantees one is there. Fail here: remote_ipc_send reads the
+             * thread it is given (its state, blocked_on and reply arguments).
+             */
             thp = vector_lookup(&vthread_vector, tid);
+            if (!thp) {
+                kcall_err(act, ESRCH);
+                return NULL;
+            }
+            inject_remote_reach(REMOTE_RCVID_VTHREAD);
             if (kap) {
                 *thpp = thp;
                 return remote_ipc_send(kap, tid, cop, thp);
             }
         }
     } else {
-        thp = vector_lookup(&cop->process->threads, tid);
+        thp = vector_lookup(&client->threads, tid);
     }
 
     if (!thp) {
@@ -206,7 +221,7 @@ connect_t *rdecl lookup_rcvid(kcall_args_t *kap, int rcvid, thread_t **thpp)
                 break;
 
             default:
-                thp = cop->process->valid_thp;
+                thp = client->valid_thp;
             }
         }
 

@@ -35,16 +35,27 @@ static inline paddr_t run_paddr(const struct data *data, uintptr_t va)
 
 
 
-/* The most a mapping zeroes between looks at whether its process is ending. */
+/* The most a mapping zeroes, or reads from its file, between looks at whether
+ * its process is ending.
+ */
 #define PQ_ZERO_PIECE (256 * 1024)
 
+/* Whether the exit of process pid, for which a mapping is being filled, has
+ * begun (exit_begun, set when roottask starts an exit and by the exit's cleanup
+ * before its unmap). Such a mapping gets no more pages filled: its address
+ * space goes with the exit, whose unmap waits for this request's address-space
+ * lock, so filling on to the end of a large run would hold the end of a killed
+ * process for as long as the run takes. The caller holds pid's address-space
+ * lock, not its process lock, so the flag is read as the hint it is.
+ */
+static bool pq_exiting(pid_t pid)
+{
+    return pid > 0 &&
+           __atomic_load_n(&root_proc(pid)->exit_begun, __ATOMIC_RELAXED);
+}
+
 /* Zero len bytes of physical memory at paddr for a mapping of process pid, a
- * piece at a time. A process whose exit has begun (exit_begun, set when
- * roottask starts an exit and by the exit's cleanup before its unmap) gets no
- * more zeroing: its address space goes with the exit, whose unmap waits for
- * this request's address-space lock, so zeroing on to the end of a large run
- * would hold the end of a killed process for as long as the run takes.
- * Parameters:
+ * piece at a time, stopping once pid's exit has begun (pq_exiting). Parameters:
  *   pid   : process whose mapping the pages are for
  *   paddr : physical base of the range
  *   len   : bytes to zero
@@ -58,11 +69,7 @@ static int pq_zero(pid_t pid, paddr_t paddr, size_t len, size_t piece)
         size_t n = len < piece ? len : piece;
         int rc;
 
-        /* The caller holds pid's address-space lock, not its process lock, so
-         * read the flag as the hint it is.
-         */
-        if (pid > 0 &&
-            __atomic_load_n(&root_proc(pid)->exit_begun, __ATOMIC_RELAXED))
+        if (pq_exiting(pid))
             return ESRCH;
         if ((rc = kernel_page_zero(paddr, n)) != EOK)
             return rc;
@@ -168,23 +175,39 @@ static int pq_init_run(void *dst, size_t len, void *d)
         }
         break;
     case OBJECT_MEM_FD:
-        if (proc_thread_pool_reserve() != 0) {
-            return EAGAIN;
-        }
-        got = (size_t) proc_read(obp->fdmem.fd, dst, (ssize_t) len,
-                                 mm->offset + (off64_t) (data->va - mm->start));
-        proc_thread_pool_reserve_done();
-        if (got == (size_t) -1) {
-            root_log("pq_init_run: proc_read(fd=%d) failed, errno=%d\n",
-                     obp->fdmem.fd, errno);
-            return errno;
-        }
+        /* Read the run a piece at a time, as pq_zero zeroes, so that the exit
+         * of the mapping's process stops the reads: one read of a large run
+         * from a slow server held that exit for as long as the read took. A
+         * short read is the end of the file.
+         */
+        for (got = 0; got < len;) {
+            size_t want = len - got < PQ_ZERO_PIECE ? len - got : PQ_ZERO_PIECE;
+            size_t n;
 
-        /* A buggy or hostile file server may claim more than was asked. */
-        if (got > len) {
-            root_log("pq_init_run: proc_read returned %lx > %lx (fd=%d)\n",
-                     (unsigned long) got, (unsigned long) len, obp->fdmem.fd);
-            return EIO;
+            if (pq_exiting(mm->obj_ref->pid))
+                return ESRCH;
+            if (proc_thread_pool_reserve() != 0)
+                return EAGAIN;
+            n = (size_t) proc_read(
+                obp->fdmem.fd, (uint8_t *) dst + got, (ssize_t) want,
+                mm->offset + (off64_t) (data->va - mm->start) + (off64_t) got);
+            proc_thread_pool_reserve_done();
+            if (n == (size_t) -1) {
+                root_log("pq_init_run: proc_read(fd=%d) failed, errno=%d\n",
+                         obp->fdmem.fd, errno);
+                return errno;
+            }
+
+            /* A buggy or hostile file server may claim more than was asked. */
+            if (n > want) {
+                root_log("pq_init_run: proc_read returned %lx > %lx (fd=%d)\n",
+                         (unsigned long) n, (unsigned long) want,
+                         obp->fdmem.fd);
+                return EIO;
+            }
+            got += n;
+            if (n < want)
+                break;
         }
         if (len != got) {
             /* Past the end of the file. U-mode roottask cannot write the kernel

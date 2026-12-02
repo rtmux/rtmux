@@ -162,10 +162,10 @@ void kext_as_memcpy(void *data)
  * hands roottask a fresh pa_quantum, roottask needs to zero the page before
  * exposing it to a user mapping.
  *
- * The range must lie within one sysram block, so the slot cannot zero MMIO
- * or RAM that startup kept out of the allocator (see pa_sysram_contains). It
- * does not check who owns the pages: a holder of RTMUX_PRIV_CAP_PA can zero
- * any sysram page, free or allocated. len is capped at MEG(16) as a defensive
+ * The range must lie within one sysram block, so the slot cannot zero MMIO or
+ * RAM that startup kept out of the allocator (see pa_sysram_contains). It does
+ * not check who owns the pages: a holder of RTMUX_PRIV_CAP_PA can zero any
+ * sysram page, free or allocated. len is capped at MEG(16) as a defensive
  * safety net.
  *
  * A run of pages is zeroed a page at a time, for XFER_BUDGET_US per call at

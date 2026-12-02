@@ -75,6 +75,11 @@ void *rdecl vector_lookup(vector_t *vec, unsigned id);
 void *rdecl vector_lookup2(vector_t *vec, unsigned id);
 void *rdecl vector_search(vector_t *vec, unsigned id, unsigned *found);
 int rdecl vector_add(vector_t *vec, void *object, unsigned index);
+int rdecl vector_grow(vector_t *vec, unsigned index, kspinlock_t *lock);
+int rdecl vector_add_grow(vector_t *vec,
+                          void *object,
+                          unsigned index,
+                          kspinlock_t *lock);
 void *rdecl vector_rem(vector_t *vec, unsigned index);
 int rdecl vector_flag(vector_t *vec, unsigned index, int flag);
 void rdecl vector_free(vector_t *vec);
@@ -89,7 +94,8 @@ void *nano_query(unsigned type,
                  unsigned index2,
                  unsigned *next,
                  void *objbuf,
-                 size_t objsize);
+                 size_t objsize,
+                 int *err);
 int rdecl force_ready(thread_t *thp, unsigned err);
 int rdecl force_ready_wait(thread_t *thp, unsigned err, uint32_t wake_seq);
 int rdecl force_ready_claimed(thread_t *thp, unsigned err);
@@ -119,7 +125,9 @@ void rdecl timer_period(void);
 int rdecl timer_past(int clockid, int flags, uint64_t *firetime);
 bool rdecl timer_activate_unlock(ktimer_t *tip);
 int rdecl timer_deactivate(ktimer_t *tip);
-int rdecl timer_deactivate_target(ktimer_t *tip, const thread_t *thp);
+void rdecl timer_exit_handover(ktimer_t *tip,
+                               process_t *prp,
+                               const thread_t *thp);
 int rdecl timer_deactivate_remaining(ktimer_t *tip, struct _itimer *left);
 void rdecl timer_snapshot(ktimer_t *tip,
                           uint32_t *flags,
@@ -183,6 +191,7 @@ int rdecl kernel_thread_create(void (*entry)(void *),
                                thread_t **out);
 int rdecl kernel_thread_checkpoint(CPU_REGISTERS *regs);
 void rdecl thread_destroy(thread_t *thp);
+void rdecl thread_exit_handover(process_t *prp, thread_t *thp);
 void rdecl thread_destroyall(thread_t *thp);
 void rdecl thread_cancel(thread_t *thp);
 void rdecl thread_block_recheck(thread_t *thp, uint32_t wake_seq);

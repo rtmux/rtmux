@@ -48,8 +48,8 @@ static unsigned fdmem_zombie_count;
  */
 static unsigned fdmem_object_count;
 
-/* Private file mappings resolved or refused (vm_open_fd), and the messages
- * they sent to the file's server to do it (_IO_MMAP; fstat and the mount-flags
+/* Private file mappings resolved or refused (vm_open_fd), and the messages they
+ * sent to the file's server to do it (_IO_MMAP; fstat and the mount-flags
  * devctl when the reply did not identify the file; the close of the server's
  * new connection when another object already holds the file): the
  * mmapfd.private_* keys of /sys/kstats. Read without a lock.

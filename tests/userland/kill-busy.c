@@ -29,6 +29,11 @@
  * kill_during_map (--map-kill, debug-inject kernels) kills a victim in
  * the middle of a MAP that roottask is zeroing pages for.
  *
+ * kill_during_file_read and kill_during_peer_map kill a victim in the middle of
+ * a 64 MiB MAP of a file that a slow server (--slow-file-server) fills: one the
+ * victim asked for, and one that another process made in the victim's address
+ * space (_MEM_PEER), which held the victim's process lock throughout.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -43,9 +48,13 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/dispatch.h>
+#include <sys/iomsg.h>
+#include <sys/ioserv.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -77,6 +86,15 @@
 #define KILL_CREATE_JOIN_ROUNDS 6
 #define KB_STR_(x) #x
 #define KB_STR(x) KB_STR_(x)
+/* The slow file: its size, and how its server answers a read, a chunk at a
+ * time with a pause after each, so a read of the whole file takes over 2 s.
+ */
+#define KILL_FILE_BYTES (64UL * 1024 * 1024)
+#define KILL_FILE_CHUNK (64 * 1024)
+#define KILL_FILE_CHUNK_MS 2
+#define KILL_FILE_MOUNT "/kill-busy-file"
+#define KILL_FILE_PATH KILL_FILE_MOUNT "/f"
+#define KILL_FILE_WAIT_NS 20000000000ULL /* for the server and its first read */
 
 /* --busy-map-child: map and unmap a 2 MiB object for ever. */
 int kill_busy_child(void)
@@ -117,7 +135,7 @@ static const long kb_delay_ms[KILL_BUSY_ROUNDS] = {20, 37, 54, 200, 300, 400};
  * Every wait in this file is bounded, so a child that does not end fails its
  * case instead of hanging the suite.
  */
-static int kb_reap(pid_t pid, int *status, uint64_t limit_ns)
+int kb_reap(pid_t pid, int *status, uint64_t limit_ns)
 {
     uint64_t t0 = test_mono_ns();
 
@@ -536,6 +554,296 @@ static void test_kill_creating(void)
     check(failed == 0 && stuck == 0 && wrong == 0, name, detail);
 }
 
+/* --slow-file-server: serve KILL_FILE_PATH, a file of KILL_FILE_BYTES zeros
+ * whose reads take KILL_FILE_CHUNK_MS for each KILL_FILE_CHUNK. Writes 'R' on
+ * fd 4 once it is attached and 'S' when the first read begins.
+ */
+static unsigned char kf_zero[KILL_FILE_CHUNK]; /* bss, not the image */
+static int kf_reads;
+
+static int kf_open(ioserv_context_t *ctp, io_open_t *msg, void *handle,
+                   void *extra)
+{
+    static int ocb; /* every binding shares it: the server keeps no state */
+
+    (void) msg;
+    (void) handle;
+    (void) extra;
+    return ioserv_open_bind(ctp, &ocb, NULL) == -1 ? errno : EOK;
+}
+
+static int kf_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
+{
+    (void) ocb;
+    memset(&msg->o, 0, sizeof msg->o);
+    msg->o.st_ino = 9;
+    msg->o.st_dev = 0x4b42;
+    msg->o.st_mode = S_IFREG | 0644;
+    msg->o.st_nlink = 1;
+    msg->o.st_size = (off_t) KILL_FILE_BYTES;
+    return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+}
+
+static int kf_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
+{
+    uint64_t pos = 0;
+    size_t n = msg->i.nbytes < 0 ? 0 : (size_t) msg->i.nbytes;
+
+    (void) ocb;
+    if ((msg->i.xtype & _IO_XTYPE_MASK) == _IO_XTYPE_OFFSET)
+        pos = (uint64_t) ((struct _xtype_offset *) (&msg->i + 1))->offset;
+    else if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE)
+        return ENOSYS;
+    if (pos >= KILL_FILE_BYTES)
+        n = 0;
+    else if (n > KILL_FILE_BYTES - pos)
+        n = (size_t) (KILL_FILE_BYTES - pos);
+    if (n && !kf_reads++)
+        (void) write(4, "S", 1);
+    for (size_t done = 0; done < n; done += KILL_FILE_CHUNK) {
+        size_t c = n - done < KILL_FILE_CHUNK ? n - done : KILL_FILE_CHUNK;
+
+        if (msg_write(ctp->rcvid, kf_zero, (int) c, (int) done) == -1)
+            return errno;
+        sleep_ms(KILL_FILE_CHUNK_MS);
+    }
+    (void) msg_reply(ctp->rcvid, (int) n, NULL, 0);
+    return IOSERV_NOREPLY;
+}
+
+/* Roottask's mmap of the file: give it a binding of its own to read through. */
+static int kf_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *ocb)
+{
+    int rc = kf_open(ctp, NULL, NULL, NULL);
+
+    (void) ocb;
+    if (rc != EOK)
+        return rc;
+    memset(&msg->o, 0, sizeof msg->o);
+    msg->o.coid = ctp->info.coid;
+    return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+}
+
+int kill_file_server(void)
+{
+    static const ioserv_connect_ops_t connect_ops = {
+        .nfuncs = IOSERV_CONNECT_NFUNCS,
+        .open = kf_open,
+    };
+    static const ioserv_ops_t io_ops = {
+        .nfuncs = IOSERV_IO_NFUNCS,
+        .stat = kf_stat,
+        .read = kf_read,
+        .mmap = kf_mmap,
+    };
+    dispatch_t *dpp = dispatch_create();
+    dispatch_context_t *ctp;
+
+    if (!dpp || ioserv_attach(dpp, NULL, KILL_FILE_MOUNT, _FTYPE_ANY,
+                              IOSERV_FLAG_DIR, &connect_ops, &io_ops,
+                              NULL) == -1)
+        return 4;
+    if (write(4, "R", 1) != 1)
+        return 5;
+    ctp = dispatch_context_alloc(dpp);
+    while (ctp && (ctp = dispatch_block(ctp)))
+        (void) dispatch_handler(ctp);
+    return 6;
+}
+
+/* --file-map-child: map the slow file, which the kill must interrupt. A MAP
+ * that ends first ends the child with 5 (failed) or 6 (done), not SIGKILL.
+ */
+int kill_file_map_child(void)
+{
+    int fd = open(KILL_FILE_PATH, O_RDONLY);
+
+    if (fd < 0)
+        return 4;
+    return mmap(NULL, KILL_FILE_BYTES, PROT_READ, MAP_PRIVATE, fd, 0) ==
+                   MAP_FAILED
+               ? 5
+               : 6;
+}
+
+/* --peer-map-child PID: map the slow file into process PID's address space
+ * (_MEM_PEER), as a debugger or loader would. Exit 0 if the MAP succeeded, 1
+ * if it failed, 4 if the file could not be opened.
+ */
+int kill_peer_map_child(const char *pid_arg)
+{
+    struct {
+        struct _mem_peer peer;
+        struct _mem_map map;
+    } msg;
+    struct _mem_map_reply reply;
+    int fd = open(KILL_FILE_PATH, O_RDONLY);
+
+    if (fd < 0)
+        return 4;
+    memset(&msg, 0, sizeof msg);
+    msg.peer.type = _MEM_PEER;
+    msg.peer.peer_msg_len = sizeof msg.peer;
+    msg.peer.pid = (uint32_t) atoi(pid_arg);
+    msg.map.type = _MEM_MAP;
+    msg.map.len = KILL_FILE_BYTES;
+    msg.map.prot = PROT_READ;
+    msg.map.flags = MAP_PRIVATE;
+    msg.map.fd = fd;
+    return msg_sendnc(VM_COID, &msg, sizeof msg, &reply, sizeof reply) == -1;
+}
+
+
+/* Read one byte from fd, which is non-blocking, for at most limit_ns. */
+static int kb_read_byte(int fd, char *c, uint64_t limit_ns)
+{
+    uint64_t t0 = test_mono_ns();
+
+    while (read(fd, c, 1) != 1) {
+        if (errno != EAGAIN || test_mono_ns() - t0 > limit_ns)
+            return 0;
+        sleep_ms(2);
+    }
+    return 1;
+}
+
+/* Spawn child argv with its fd 4 the write end of a new non-blocking pipe,
+ * whose read end goes to *rd. Return its pid, or -1.
+ */
+static pid_t kb_spawn_piped(char **argv, int *rd)
+{
+    posix_spawn_file_actions_t fa;
+    int p[2];
+    pid_t pid = -1;
+
+    if (pipe(p) != 0)
+        return -1;
+    if (posix_spawn_file_actions_init(&fa) == 0) {
+        if (posix_spawn_file_actions_adddup2(&fa, p[1], 4) != 0 ||
+            posix_spawn(&pid, "/bin/syscall_testing", &fa, NULL, argv, NULL) !=
+                0)
+            pid = -1;
+        (void) posix_spawn_file_actions_destroy(&fa);
+    }
+    (void) close(p[1]);
+    if (pid == -1 || fcntl(p[0], F_SETFL, O_NONBLOCK) == -1) {
+        (void) close(p[0]);
+        if (pid != -1) {
+            int status;
+
+            (void) kill(pid, SIGKILL);
+            (void) kb_reap(pid, &status, KILL_BUSY_OUTLIVE_NS);
+        }
+        return -1;
+    }
+    *rd = p[0];
+    return pid;
+}
+
+/* A SIGKILL that lands while roottask fills a 64 MiB MAP of the victim from a
+ * slow file must reap the victim, and see it gone, within the usual limit, as
+ * kill_during_map requires. With peer set, the MAP is made by another process
+ * into the victim's address space (_MEM_PEER): it held the victim's process
+ * lock throughout, so the kill could not even start the exit until the MAP was
+ * over. Otherwise the victim makes the MAP itself, and roottask read each run
+ * of the file in one request, which the exit's unmap had to wait for: the
+ * victim was reaped at once but stayed until the read was over.
+ */
+static void kb_kill_file_map(const char *name, int peer)
+{
+    char *server_argv[] = {"syscall_testing", "--slow-file-server", NULL};
+    char *map_argv[] = {"syscall_testing", "--file-map-child", NULL};
+    char *idle_argv[] = {"syscall_testing", "--slow-reap-child", NULL};
+    char pidarg[16], c, detail[192];
+    char *peer_argv[] = {"syscall_testing", "--peer-map-child", pidarg, NULL};
+    pid_t server, victim = -1, mapper = -1;
+    int rd = -1, status = 0, mstatus = 0, reaped = 0, kill_rc = -1;
+    uint64_t t0, kill_ns = 0, waited = 0, gone_ns = 0;
+    bool gone = false;
+
+    server = kb_spawn_piped(server_argv, &rd);
+    if (server == -1 || !kb_read_byte(rd, &c, KILL_FILE_WAIT_NS) || c != 'R') {
+        test_fail(name, "the slow file server did not start");
+        goto out;
+    }
+    if (posix_spawn(&victim, "/bin/syscall_testing", NULL, NULL,
+                    peer ? idle_argv : map_argv, NULL) != 0) {
+        victim = -1;
+        test_fail(name, "spawn of the victim failed");
+        goto out;
+    }
+    if (peer) {
+        sleep_ms(50); /* let it start */
+        (void) snprintf(pidarg, sizeof pidarg, "%d", (int) victim);
+        if (posix_spawn(&mapper, "/bin/syscall_testing", NULL, NULL, peer_argv,
+                        NULL) != 0) {
+            mapper = -1;
+            test_fail(name, "spawn of the mapper failed");
+            goto out;
+        }
+    }
+    if (!kb_read_byte(rd, &c, KILL_FILE_WAIT_NS) || c != 'S') {
+        test_fail(name, "the MAP never reached the file's server");
+        goto out;
+    }
+    sleep_ms(200); /* well inside the MAP */
+
+    /* The mapper ends when its MAP does: one that has ended was not killed in
+     * the middle of it.
+     */
+    if (peer && waitpid(mapper, &mstatus, WNOHANG) == mapper) {
+        mapper = -1;
+        (void) snprintf(detail, sizeof detail,
+                        "the MAP was over before the kill (mapper status 0x%x)",
+                        mstatus);
+        test_fail(name, detail);
+        goto out;
+    }
+    t0 = test_mono_ns();
+    kill_rc = kill(victim, SIGKILL) != 0 ? errno : 0;
+    kill_ns = test_mono_ns() - t0;
+    reaped = kb_reap(victim, &status, KILL_BUSY_LIMIT_NS);
+    waited = test_mono_ns() - t0;
+    if (!reaped)
+        reaped = kb_reap(victim, &status, KILL_BUSY_OUTLIVE_NS);
+    if (reaped) {
+        /* Reaped is not gone: the exit frees the address space after it. */
+        while (!(gone = kb_process_gone(victim)) &&
+               test_mono_ns() - t0 <= KILL_BUSY_OUTLIVE_NS)
+            sleep_ms(2);
+        gone_ns = test_mono_ns() - t0;
+        victim = -1;
+    }
+    (void) snprintf(detail, sizeof detail,
+                    "kill errno %d took %llu ms; victim reaped=%d after %llu "
+                    "ms, gone=%d after %llu ms (limit %llu), status 0x%x",
+                    kill_rc, (unsigned long long) (kill_ns / 1000000), reaped,
+                    (unsigned long long) (waited / 1000000), gone,
+                    (unsigned long long) (gone_ns / 1000000),
+                    (unsigned long long) (KILL_BUSY_LIMIT_NS / 1000000),
+                    status);
+    printf("  INFO  %s: %s\n", name, detail);
+    check(kill_rc == 0 && reaped && waited <= KILL_BUSY_LIMIT_NS && gone &&
+              gone_ns <= KILL_BUSY_LIMIT_NS && WIFSIGNALED(status) &&
+              WTERMSIG(status) == SIGKILL,
+          name, detail);
+out:
+    if (victim != -1) {
+        (void) kill(victim, SIGKILL);
+        (void) kb_reap(victim, &status, KILL_BUSY_OUTLIVE_NS);
+    }
+    if (mapper != -1 && !kb_reap(mapper, &mstatus, KILL_BUSY_OUTLIVE_NS)) {
+        (void) kill(mapper, SIGKILL);
+        (void) kb_reap(mapper, &mstatus, KILL_BUSY_OUTLIVE_NS);
+    }
+    if (server != -1) {
+        (void) kill(server, SIGKILL);
+        (void) kb_reap(server, &status, KILL_BUSY_OUTLIVE_NS);
+    }
+    if (rd != -1)
+        (void) close(rd);
+}
+
 void test_kill_busy(void)
 {
     kb_kill_rounds("kill_busy");
@@ -543,6 +851,8 @@ void test_kill_busy(void)
     test_kill_busy_under_spawn();
     test_kill_resolving();
     test_kill_creating();
+    kb_kill_file_map("kill_during_file_read", 0);
+    kb_kill_file_map("kill_during_peer_map", 1);
 }
 
 /* --big-map-child: say so on fd 4, wait for a byte on fd 3, then make one MAP
@@ -588,7 +898,7 @@ static int kb_first_thread_state(pid_t pid)
 }
 
 /* Whether /proc/<pid> is gone: its lookup fails with ENOENT or ESRCH. */
-static bool kb_process_gone(pid_t pid)
+bool kb_process_gone(pid_t pid)
 {
     char path[32];
     int fd;

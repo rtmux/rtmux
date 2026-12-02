@@ -56,9 +56,10 @@ void rdecl deliver_fault(thread_t *thp, siginfo_t *info)
      * provoke the windows that let one escape.
      */
     if (vector_lookup2(&prp->threads, thp->tid) != thp) {
-        kprintf("FATAL: fault on thread %p (tid %d) not in process %p "
-                "(pid %d): a reaped thread ran in user mode\n",
-                (void *) thp, thp->tid, (void *) prp, prp->pid);
+        kprintf(
+            "FATAL: fault on thread %p (tid %d) not in process %p "
+            "(pid %d): a reaped thread ran in user mode\n",
+            (void *) thp, thp->tid, (void *) prp, prp->pid);
         crash();
     }
 #endif

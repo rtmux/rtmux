@@ -27,6 +27,7 @@
  * timeout after the test, where the leak gauges would count it.
  */
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -381,6 +382,115 @@ static void sr_sample(struct sr_conns *c)
     c->stale = v[4];
 }
 
+/* The fd connections of every process /proc lists, for naming who holds a
+ * connection the gauges cannot attribute. Side channels do not show in
+ * /proc/<pid>/fd, so a holder that gained only one of those is named only if
+ * it is a process the baseline did not list.
+ */
+#define SR_PROCS 64
+
+struct sr_census {
+    int n;        /* processes listed, at most SR_PROCS */
+    int complete; /* /proc was read, listed at most SR_PROCS, no soak census */
+    struct {
+        pid_t pid;
+        int fds; /* -2 when the walk of /proc/<pid>/fd failed */
+    } p[SR_PROCS];
+};
+
+static void sr_census(struct sr_census *c)
+{
+    /* A soak census holds connections while it runs, as sr_sample allows. */
+    const _Atomic uint64_t *seq = soak_census_seq();
+    uint64_t s0 = seq ? atomic_load(seq) : 0;
+    DIR *d = opendir("/proc");
+    struct dirent *de;
+
+    c->n = 0;
+    c->complete = d != NULL;
+    if (!d)
+        return;
+    for (errno = 0; (de = readdir(d)); errno = 0) {
+        char path[48];
+        struct dirent *fde;
+        DIR *fdd;
+        int fds = 0;
+
+        if (de->d_name[0] < '0' || de->d_name[0] > '9')
+            continue;
+        if (c->n == SR_PROCS) {
+            c->complete = 0;
+            break;
+        }
+        snprintf(path, sizeof path, "/proc/%s/fd", de->d_name);
+        if (!(fdd = opendir(path))) {
+            /* Gone if it exited during the walk; any other error loses it. */
+            if (errno != ENOENT && errno != ESRCH)
+                c->complete = 0;
+            continue;
+        }
+        for (errno = 0; (fde = readdir(fdd)); errno = 0)
+            fds += fde->d_name[0] != '.';
+        if (errno) {
+            fds = -2;
+            c->complete = 0;
+        }
+        (void) closedir(fdd);
+        c->p[c->n].pid = (pid_t) atoi(de->d_name);
+        c->p[c->n++].fds = fds;
+    }
+    if (errno)
+        c->complete = 0;
+    (void) closedir(d);
+    /* One that overlapped the walk may have shown its fds as gained. */
+    if (seq && ((s0 & 1) || atomic_load(seq) != s0))
+        c->complete = 0;
+}
+
+/* Append to buf each process of b that holds more fds than in a, or that a did
+ * not list, as " pid:name +n" (" new" for the latter), and say so when either
+ * walk was incomplete: a process may then be missed, or called new wrongly.
+ */
+static void sr_census_diff(char *buf, size_t len, const struct sr_census *a,
+                           const struct sr_census *b)
+{
+    size_t at = strlen(buf);
+    int named = 0, n;
+
+    /* The caveat first, so a list cut short by len cannot drop it. */
+    if ((!a->complete || !b->complete) && at < len) {
+        n = snprintf(buf + at, len - at, "; census incomplete");
+        at += n > 0 ? (size_t) n : 0;
+    }
+    for (int i = 0; i < b->n && at < len; i++) {
+        int was = -1, fd;
+        char path[48], name[32] = "?";
+        ssize_t got;
+
+        for (int j = 0; j < a->n; j++)
+            if (a->p[j].pid == b->p[i].pid) {
+                was = a->p[j].fds;
+                break;
+            }
+        /* -2: a count the walk could not finish, so nothing to compare. */
+        if (was == -2 || b->p[i].fds == -2 || was >= b->p[i].fds)
+            continue;
+        snprintf(path, sizeof path, "/proc/%d/name", (int) b->p[i].pid);
+        if ((fd = open(path, O_RDONLY)) >= 0) {
+            if ((got = read(fd, name, sizeof name - 1)) > 0)
+                name[got - (name[got - 1] == '\n')] = '\0';
+            (void) close(fd);
+        }
+        n = snprintf(buf + at, len - at, "%s %d:%s +%d%s", named ? "," : "; fds gained:",
+                     (int) b->p[i].pid, name, b->p[i].fds - (was < 0 ? 0 : was),
+                     was < 0 ? " new" : "");
+        at += n > 0 ? (size_t) n : 0;
+        named = 1;
+    }
+    if (!named && at < len)
+        snprintf(buf + at, len - at, "; no process gained an fd");
+}
+
 /* Whether b holds more than a anywhere, or a gauge could not be read. */
 static int sr_kept(const struct sr_conns *a, const struct sr_conns *b)
 {
@@ -409,8 +519,9 @@ void test_sticky_reload(void)
 {
     struct sr_ctl *ctl;
     pid_t server = -1, holder = -1;
-    char detail[384];
+    char detail[640];
     struct sr_conns conn0, conn1;
+    struct sr_census census0, census1;
     int status = 0;
     int fd;
     int clear_complete = 0;
@@ -428,6 +539,8 @@ void test_sticky_reload(void)
      */
     for (int i = 0; i < 250 && kstats_value("mmapfd.zombies") > 0; i++)
         sleep_ms(20);
+    /* Before the gauges: the walk's own connections are closed by then. */
+    sr_census(&census0);
     sr_sample(&conn0);
 
     server = sr_spawn("server");
@@ -526,6 +639,10 @@ out:
         sleep_ms(20);
     }
     sr_attribute(detail, sizeof detail, &conn0, &conn1);
+    if (sr_kept(&conn0, &conn1)) {
+        sr_census(&census1);
+        sr_census_diff(detail, sizeof detail, &census0, &census1);
+    }
     check(conn0.used >= 0 && conn0.root >= 0 && conn0.objects >= 0 && !sr_kept(&conn0, &conn1),
           "sticky reload leaves no connection behind", detail);
 }

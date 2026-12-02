@@ -269,7 +269,7 @@ thread below itself; the new thread's base is still the inherited priority.
 
 | Event | Loan |
 | --- | --- |
-| receive of a request (rendezvous, or from the send queue) | `msg_loan` = sender's effective priority, new generation, request flag; `pend_loan` = head of the send queue after it, read under the channel lock as the receiver is taken, so a send queued once the lock is dropped raises it afterwards |
+| receive of a request (rendezvous, or from the send queue) | `msg_loan` = sender's effective priority (for a notification forwarded over the remote IPC service, which waits in its sending thread, the notification's priority, as a local notification lends its own: `msg_client_notify_prio`; while it is queued, its send-queue entry is ordered by the sending thread's priority and lends no more than that), new generation, request flag; `pend_loan` = head of the send queue after it, read under the channel lock as the receiver is taken, so a send queued once the lock is dropped raises it afterwards |
 | `MsgCurrent` naming a client (`msg_current_take`) | `msg_loan` = that client's effective priority, new generation, request flag; on a `RTMUX_FLG_CHF_FIXED_PRIORITY` channel it lends nothing, so `msg_loan` is 0 with no request flag and an empty loan is left as it was; `pend_loan` unchanged |
 | receive of a notification, or a remote (`COF_NETCON`) message | `msg_loan` = its priority, new generation, no request flag, until the next receive |
 | receive on a `RTMUX_FLG_CHF_FIXED_PRIORITY` channel | `msg_loan` = 0 |

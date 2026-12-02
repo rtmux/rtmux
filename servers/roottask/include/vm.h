@@ -40,7 +40,8 @@ int vm_map(ioserv_context_t *ctp,
            pid_t prp_pid,
            process_t *prp,
            mem_map_t *msg,
-           path_object_t **grownp);
+           path_object_t **grownp,
+           int *peer_locked);
 int vm_handle(ioserv_context_t *ctp,
               pid_t prp_pid,
               process_t *prp,

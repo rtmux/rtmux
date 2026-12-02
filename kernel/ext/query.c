@@ -40,7 +40,8 @@ struct kcall_args_query_object {
  * it is marked "querying" so process_destroy_call won't free it while a reader
  * inspects its fields. process_rcu spans the nano_query call and the "querying"
  * write so the obj pointer's lifetime covers the mutation; nano_query takes its
- * own per-vector slocks (vec_slock etc.) internally. Parameters:
+ * own per-vector slocks (vec_slock etc.) internally. A buffer too small for an
+ * interrupt snapshot fails the call with ERANGE. Parameters:
  *   data : pointer to a struct kcall_args_query_object (query selectors +
  * buffer)
  */
@@ -49,6 +50,7 @@ void kext_query_object(void *data)
     struct kcall_args_query_object *kap = data;
     thread_t *act = get_active_thread(get_cpunum());
     void *obj;
+    int err = EOK;
 
     if (++kap->restarts > MAX_RESTARTS) {
         /* The interrupt rate is high enough that we're not able to complete the
@@ -61,7 +63,7 @@ void kext_query_object(void *data)
     }
     rcu_read_lock(&process_rcu);
     obj = nano_query(kap->type, kap->index1, kap->subtype, kap->index2,
-                     (unsigned *) kap->next, kap->objbuf, kap->objsize);
+                     (unsigned *) kap->next, kap->objbuf, kap->objsize, &err);
     if (obj && (kap->type == _QUERY_PROCESS) &&
         (kap->subtype == _QUERY_PROCESS_VECTOR)) {
         /* We got a process_t pointer back. We have to mark it as having a query
@@ -72,6 +74,10 @@ void kext_query_object(void *data)
     }
     rcu_read_unlock(&process_rcu);
 
+    if (err != EOK) {
+        kcall_err(act, err);
+        return;
+    }
     SETKSTATUS(act, obj);
 }
 

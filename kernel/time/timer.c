@@ -174,12 +174,16 @@ int kdecl ksys_timer_create(thread_t *act, struct kcall_args_timer_create *kap)
     /* Add the timer to the process's timers vector. The timer id goes in the
      * top 16 bits of the notify type before a lookup can see it: it is used in
      * intrevent_drain() to adjust overruns; interevent_exe() only looks at the
-     * lower 16 bits.
+     * lower 16 bits. A full vector is grown with the lock dropped (vector_grow)
+     * and the add made again.
      */
+retry_add:
     kspinlock_lock(&prp->vec_slock);
     if ((id = vector_add(&prp->timers, tip, 0)) != -1)
         tip->event.sigev_notify += (id + 1) << 16;
     kspinlock_unlock(&prp->vec_slock);
+    if (id == -1 && vector_grow(&prp->timers, 0, &prp->vec_slock) == 0)
+        goto retry_add;
     if (id == -1) {
         timer_free(prp, tip);
         return EAGAIN;

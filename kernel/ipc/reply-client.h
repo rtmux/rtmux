@@ -52,16 +52,43 @@ void msg_request_answered(thread_t *replier,
                           const thread_t *client,
                           const connect_t *cop);
 
+/* A notification forwarded over the remote IPC service (remote_ipc_notify)
+ * waits in its sending thread (STATE_NET_SEND, then STATE_NET_REPLY) and lends
+ * the server that takes it the notification's priority, kept at the head of its
+ * buffer, as a local notification lends its own (while queued it is ordered by
+ * its sending thread's priority, and lends no more than that): that priority,
+ * or 0 for any other client, which lends its own. Read it while the request is
+ * still the client's (under the lock that hands it over): once the wait can
+ * end, the buffer is the client's next call's.
+ */
+static inline unsigned msg_client_notify_prio(const thread_t *client)
+{
+    unsigned state = client->state, prio;
+
+    if ((state != STATE_NET_SEND && state != STATE_NET_REPLY) ||
+        client->args.msbuff.dstmsglen != __KSYS_MSG_SEND_NOTIFICATION)
+        return 0;
+    prio = *(const unsigned *) (const void *) client->args.msbuff.buff;
+    return prio < NUM_PRI ? prio : NUM_PRI - 1;
+}
+
 /* Called after publishing the new client and dropping the channel/connection
  * lock. Each caller applies the critical-thread policy for its receive path.
+ * notify_prio is msg_client_notify_prio(client), read under that lock; any
+ * other client's priority is read here, after the publication, so a REPLY
+ * propagation that raced it fails against the generation this lend starts.
  */
 static inline void reply_client_priority(thread_t *server,
                                          thread_t *client,
+                                         unsigned notify_prio,
                                          kdispatch_t *dispatch)
 {
     if (client) {
         thread_lend_msg(
-            server, __atomic_load_n(&client->priority, __ATOMIC_ACQUIRE), true);
+            server,
+            notify_prio ? notify_prio
+                        : __atomic_load_n(&client->priority, __ATOMIC_ACQUIRE),
+            true);
         (void) thread_end_orphan_loan(server);
         (void) thread_prio_update_dpp(server, dispatch, 1);
     } else {

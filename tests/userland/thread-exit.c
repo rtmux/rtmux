@@ -12,6 +12,7 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -22,6 +23,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
 #include <sys/wait.h>
 
@@ -41,7 +43,10 @@
  * on, so it fired at the freed thread. With CONFIG_DEBUG_POISON_FREE the fire
  * then faults on the poisoned thread; without it, it reaches the third thread
  * or not depending on who reuses the memory. The second exit must come within
- * 1300 ms of seeing the main thread's begin, so inside the hold.
+ * 1300 ms of seeing the main thread's begin, so inside the hold, and the kernel
+ * must have seen its exit call begin there, before the thread-vector lock the
+ * held exit keeps (EXIT_OVERLAPS): an exit that reached the kernel only
+ * after the hold would pass without the window.
  * Return value: TC_EXIT_SKIP without three harts and fault injection, else 0.
  */
 #define EXIT_HEIR_HOLD_MS "1500" /* the main thread's hold */
@@ -81,6 +86,28 @@ static int reap(pid_t pid)
         if (errno != EINTR)
             return -1;
     return st;
+}
+
+/* libc's system thread takes the slot after the main thread, so a hand-over
+ * from the main thread would always go to it: take it down (these children need
+ * no signals), and wait until its slot is free. Return value: nonzero once it
+ * is gone.
+ */
+static int drop_system_thread(int self)
+{
+    int gone = 0;
+
+    for (int t = 2; t < 16 && !gone; t++) {
+        struct sched_param sp;
+
+        if (t == self || __sched_get(0, t, &sp) == -1)
+            continue;
+        if (thread_destroy_r(t, -1, NULL) != EOK)
+            return 0;
+        for (int i = 0; i < 1000 && !gone; i++, sleep_ms(1))
+            gone = __sched_get(0, t, &sp) == -1 && errno == ESRCH;
+    }
+    return gone;
 }
 
 /* The two threads' own stacks: a stack the kernel allocated would be freed
@@ -167,7 +194,7 @@ int exit_heir_child(void)
     timer_t tid;
     char pidarg[16];
     const char *step;
-    int coid, gone = 0;
+    int coid;
 
     snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
     exit_heir_main = (int) pthread_self();
@@ -175,22 +202,8 @@ int exit_heir_child(void)
     if (!test_chan_open(0, &exit_heir_chid, &coid))
         goto fail;
     SIGEV_NOTIFICATION_INIT(&ev, coid, 10, EXIT_HEIR_CODE, NULL);
-    /* libc's system thread takes the slot after the main thread, so the
-     * hand-over would always go to it: take it down first (this child needs no
-     * signals), and wait until its slot is free.
-     */
     step = "system thread";
-    for (int t = 2; t < 16 && !gone; t++) {
-        struct sched_param sp;
-
-        if (t == exit_heir_main || __sched_get(0, t, &sp) == -1)
-            continue;
-        if (thread_destroy_r(t, -1, NULL) != EOK)
-            goto fail;
-        for (int i = 0; i < 1000 && !gone; i++, sleep_ms(1))
-            gone = __sched_get(0, t, &sp) == -1 && errno == ESRCH;
-    }
-    if (!gone)
+    if (!drop_system_thread(exit_heir_main))
         goto fail;
     step = "threads";
     if (test_pin_mask(EXIT_HEIR_HELD_MASK) != 0)
@@ -222,19 +235,22 @@ fail:
 }
 
 /* Run child mode flag in a new syscall_testing and check that its holds were
- * taken: sites names the holds, disarm the inject arguments that end the arm.
- * Status 0 passes, 3 fails what, any other is a fixture failure.
+ * taken: sites names the holds, disarm the inject arguments that end the arm,
+ * overlaps (or NULL) the least number of exit calls that must have begun
+ * inside an exit-heir hold. Status 0 passes, 3 fails what, any other is a
+ * fixture failure.
  */
 static void run_window(const char *flag,
                        const char *label,
                        const char *const sites[],
                        const char *const disarm[4],
+                       const char *overlaps,
                        const char *what)
 {
     char *argv[] = {"syscall_testing", (char *) flag, NULL};
     char detail[96];
     pid_t pid;
-    int st, taken = 1;
+    int st, taken = 1, overlapped;
 
     if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) !=
         0) {
@@ -244,15 +260,18 @@ static void run_window(const char *flag,
     st = reap(pid);
     for (int i = 0; sites[i]; i++)
         taken &= inject_run("site-status", sites[i], NULL) == 0;
+    /* Asked before the disarm, which re-arms and so resets what it counts. */
+    overlapped = !overlaps || inject_run("exit-overlaps", overlaps, NULL) == 0;
     (void) inject_run4(disarm[0], disarm[1], disarm[2], disarm[3]);
-    snprintf(detail, sizeof detail, "child status %#x, holds taken %d", st,
-             taken);
+    snprintf(detail, sizeof detail,
+             "child status %#x, holds taken %d, overlapped %d", st, taken,
+             overlapped);
     if (st == -1 || !WIFEXITED(st) ||
         (WEXITSTATUS(st) != 0 && WEXITSTATUS(st) != 3) || !taken) {
         test_fail(label, detail);
         return;
     }
-    check(WEXITSTATUS(st) == 0, what, detail);
+    check(WEXITSTATUS(st) == 0 && overlapped, what, detail);
 }
 
 static int window_unavailable(void)
@@ -269,7 +288,12 @@ int exit_heir_window(void)
 
     if (window_unavailable())
         return TC_EXIT_SKIP;
+    /* The second exit must reach the kernel inside the hold, not only leave
+     * user mode in time: one that came after the hold would pass without the
+     * window.
+     */
     run_window("--exit-heir-child", "exit heir window fixture", sites, disarm,
+               "1",
                "a process timer passes to the thread that stays when two "
                "exit");
     return 0;
@@ -407,6 +431,248 @@ int exit_flag_window(void)
     if (window_unavailable())
         return TC_EXIT_SKIP;
     run_window("--exit-flag-child", "exit flag window fixture", sites, disarm,
-               "a thread exiting while the thread vector grows is not found");
+               NULL, "a thread exiting while the thread vector grows is not found");
+    return 0;
+}
+
+/* Create a thread in another process (the caller holds its process
+ * capability), from a thread pinned to the harts in mask, so a hold there
+ * leaves the others free. rc and err receive what __thread_create returned.
+ */
+struct remote_create {
+    pid_t pid;
+    void *(*func)(void *);
+    unsigned mask;
+    int rc, err;
+};
+
+static void *remote_create(void *arg)
+{
+    struct remote_create *rcp = arg;
+
+    (void) test_pin_mask(rcp->mask);
+    errno = 0;
+    rcp->rc = __thread_create(rcp->pid, rcp->func, NULL, NULL);
+    rcp->err = errno;
+    return NULL;
+}
+
+/* The named semaphores a capped child posts ready on and waits go on. */
+#define CAPPED_READY_SEM "/exit-capped-ready"
+#define CAPPED_GO_SEM "/exit-capped-go"
+
+/* Spawn this binary with child flag flag, holding its process capability, and
+ * open the two named semaphores it waits on. Return value: its pid, or -1.
+ */
+static pid_t spawn_capped(const char *flag, sem_t **ready, sem_t **go)
+{
+    char *argv[] = {"syscall_testing", (char *) flag, NULL};
+    int fd_map[] = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO};
+    struct inheritance inherit = {.flags = 0};
+    uint64_t cap = 0;
+    pid_t pid;
+
+    (void) sem_unlink(CAPPED_READY_SEM);
+    (void) sem_unlink(CAPPED_GO_SEM);
+    *ready = sem_open(CAPPED_READY_SEM, O_CREAT, 0600, 0);
+    *go = sem_open(CAPPED_GO_SEM, O_CREAT, 0600, 0);
+    if (*ready == SEM_FAILED || *go == SEM_FAILED)
+        return -1;
+    /* A child without a capability is still returned, to be released and
+     * reaped: its cross-process create then fails, a fixture failure.
+     */
+    pid = rtmux_spawn_cap("/bin/syscall_testing", 3, fd_map, &inherit, argv,
+                          NULL, &cap);
+    return pid > 0 ? pid : -1;
+}
+
+static void close_capped(sem_t *ready, sem_t *go)
+{
+    if (ready != SEM_FAILED)
+        (void) sem_close(ready);
+    if (go != SEM_FAILED)
+        (void) sem_close(go);
+    (void) sem_unlink(CAPPED_READY_SEM);
+    (void) sem_unlink(CAPPED_GO_SEM);
+}
+
+/* --exit-counted-window: a process timer passes to a thread that is being
+ * created and is already counted, when the threads that could take it exit
+ * before that thread is readied.
+ *
+ * The parent holds the child's process capability and creates a thread in it;
+ * a CONFIG_DEBUG_INJECT kernel holds that create once the thread is counted
+ * active and before it is readied (STALL_THREAD_COUNTED). Meanwhile the child's
+ * main thread exits, and its second thread arms a one-shot process timer, so
+ * the timer targets it, and exits after it. The second exit found no thread to
+ * pass the timer to, as the counted one had not been readied, and stopped it:
+ * the new thread, once it ran, waited on the timer's channel in vain. A create
+ * by the child itself could not show this: its creator is a live thread, and
+ * takes the timer. The exits start 600 ms after the create, inside its hold;
+ * the kernel counts the exit hand-overs that end during the hold
+ * (EXIT_OVERLAPS), and a run where either missed it is a fixture failure. The
+ * timer fires two seconds after its arm, well after the second exit; a second
+ * thread held that long between the two would pass without the window, a
+ * residual. Run EXIT_COUNTED_RUNS times.
+ * Return value: TC_EXIT_SKIP without three harts and fault injection, else 0.
+ */
+#define EXIT_COUNTED_RUNS 20
+#define EXIT_COUNTED_HOLD_MS "2000" /* the create's hold */
+#define EXIT_COUNTED_DELAY_MS 600   /* the exits, after the create starts */
+#define EXIT_COUNTED_FIRE_S 2 /* after the second thread arms it */
+#define EXIT_COUNTED_READY_S 10 /* for the child to set up */
+#define EXIT_COUNTED_WAIT_NS 8000000000ULL
+#define EXIT_COUNTED_CODE 11
+#define EXIT_COUNTED_HELD 4U   /* the held create's hart */
+#define EXIT_COUNTED_MASK 0xbU /* the child's harts */
+
+static char exit_counted_stack[64 * 1024] __attribute__((aligned(16)));
+static int exit_counted_chid;
+static int exit_counted_main;
+static timer_t exit_counted_timer;
+
+/* The child's second thread: once the main thread's exit has begun, arms the
+ * timer, so the timer targets it, and exits. It ends the child with status 2,
+ * a fixture failure, when either step fails.
+ */
+static void *exit_counted_second(void *arg)
+{
+    struct itimerspec set = {.it_value = {.tv_sec = EXIT_COUNTED_FIRE_S}};
+    struct sched_param sp;
+    uint64_t end;
+
+    (void) test_pin_mask(EXIT_COUNTED_MASK);
+    if (sem_wait(arg) != 0)
+        _exit(2);
+    end = now_ns() + 5000000000ULL;
+    while (__sched_get(0, exit_counted_main, &sp) != -1 || errno != ESRCH)
+        if (now_ns() > end)
+            _exit(2); /* the main thread never exited: a fixture failure */
+    if (timer_settime(exit_counted_timer, 0, &set, NULL) != 0)
+        _exit(2);
+    return NULL;
+}
+
+/* The thread the parent creates in the child: the process's exit status is
+ * 0 once it gets the timer's notification, 3 when it does not.
+ */
+static void *exit_counted_last(void *arg)
+{
+    struct _notification n;
+    int rc;
+
+    (void) arg;
+    memset(&n, 0, sizeof n);
+    test_receive_within(EXIT_COUNTED_WAIT_NS);
+    rc = msg_receive_notification(exit_counted_chid, &n, sizeof n, NULL);
+    _exit(rc == 0 && n.code == EXIT_COUNTED_CODE ? 0 : 3);
+}
+
+int exit_counted_child(void)
+{
+    struct sigevent ev;
+    pthread_attr_t attr;
+    pthread_t second;
+    sem_t *ready, *go;
+    int coid;
+
+    exit_counted_main = (int) pthread_self();
+    ready = sem_open(CAPPED_READY_SEM, 0);
+    go = sem_open(CAPPED_GO_SEM, 0);
+    if (ready == SEM_FAILED || go == SEM_FAILED ||
+        !test_chan_open(0, &exit_counted_chid, &coid) ||
+        !drop_system_thread(exit_counted_main) ||
+        test_pin_mask(EXIT_COUNTED_MASK) != 0 ||
+        pthread_attr_init(&attr) != 0 ||
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0 ||
+        pthread_attr_setstack(&attr, exit_counted_stack,
+                              sizeof exit_counted_stack) != 0 ||
+        pthread_create(&second, &attr, exit_counted_second, go) != 0) {
+        printf("  INFO  exit counted window: setup failed: %s\n",
+               strerror(errno));
+        return 2;
+    }
+    SIGEV_NOTIFICATION_INIT(&ev, coid, 10, EXIT_COUNTED_CODE, NULL);
+    if (timer_create(CLOCK_MONOTONIC, &ev, &exit_counted_timer) != 0 ||
+        sem_post(ready) != 0 || sem_wait(go) != 0)
+        return 2;
+    /* Spun, not slept, and with no call to another process: the hold may
+     * keep a hart that a sleep or such a call would wait for.
+     */
+    spin_ms(EXIT_COUNTED_DELAY_MS);
+    pthread_exit(NULL);
+}
+
+/* One run: 0 when the counted thread got the timer, 3 when not, 2 when the
+ * fixture failed; detail says what happened.
+ */
+static int exit_counted_run(char *detail, size_t len)
+{
+    struct remote_create rc = {
+        .func = exit_counted_last, .mask = EXIT_COUNTED_HELD, .rc = -1};
+    sem_t *ready, *go;
+    pthread_t creator;
+    char pidarg[16];
+    int st = -1, taken = 0, started = 0, overlapped = 0;
+
+    rc.pid = spawn_capped("--exit-counted-child", &ready, &go);
+    if (rc.pid > 0) {
+        snprintf(pidarg, sizeof pidarg, "%d", (int) rc.pid);
+        struct timespec until;
+
+        (void) clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += EXIT_COUNTED_READY_S;
+        started =
+            sem_timedwait(ready, &until) == 0 &&
+            inject_run("stall-thread-counted", pidarg, EXIT_COUNTED_HOLD_MS) ==
+                0;
+        /* Posted in every case, so a child left waiting can end; the create
+         * starts right after, well before the child's exits. Posted before the
+         * hold starts: a post during it may wait for the held hart.
+         */
+        (void) sem_post(go);
+        (void) sem_post(go);
+        started = started &&
+                  pthread_create(&creator, NULL, remote_create, &rc) == 0;
+        if (started)
+            (void) pthread_join(creator, NULL);
+        st = reap(rc.pid);
+        taken = inject_run("site-status", "thread-counted", NULL) == 0;
+        /* Both exits handed over inside the hold. Asked before the disarm,
+         * which resets the count.
+         */
+        overlapped = inject_run("exit-overlaps", "2", NULL) == 0;
+        (void) inject_run("stall-thread-counted", "2147483647", "1");
+    }
+    close_capped(ready, go);
+    snprintf(detail, len,
+             "child status %#x, create rc %d errno %d, held %d, overlapped %d",
+             st, rc.rc, rc.rc == -1 ? rc.err : 0, taken, overlapped);
+    if (!taken || !overlapped || rc.rc == -1 || st == -1 || !WIFEXITED(st) ||
+        (WEXITSTATUS(st) != 0 && WEXITSTATUS(st) != 3))
+        return 2;
+    return WEXITSTATUS(st);
+}
+
+int exit_counted_window(void)
+{
+    char detail[128], what[192];
+    int run, rc = 0;
+
+    /* Off the hart the create is held on, as the polls need to run. */
+    if (window_unavailable() || test_pin_mask(EXIT_COUNTED_MASK) != 0)
+        return TC_EXIT_SKIP;
+    for (run = 0; run < EXIT_COUNTED_RUNS && rc == 0; run++)
+        rc = exit_counted_run(detail, sizeof detail);
+    snprintf(what, sizeof what, "run %d of %d: %s", run, EXIT_COUNTED_RUNS,
+             detail);
+    if (rc != 0 && rc != 3) {
+        test_fail("exit counted window fixture", what);
+        return 0;
+    }
+    check(rc == 0,
+          "a process timer passes to a counted thread still being created "
+          "when the other threads exit",
+          what);
     return 0;
 }

@@ -49,11 +49,18 @@ void init_objects()
     kdispatch_t *dpp;
 
     /* Link all vectors off the query vector. */
-    vector_add(&query_vector, &soul_vector, 0);
-    vector_add(&query_vector, &process_vector, 0);
-    vector_add(&query_vector, &interrupt_vector, 0);
-    vector_add(&query_vector, &vthread_vector, 0);
-    vector_add(&query_vector, &global_channel_vector, 0);
+    {
+        /* Each at the slot its query type names (nano_query). */
+        static vector_t *const queried[] = {
+            &soul_vector,    &process_vector,        &interrupt_vector,
+            &vthread_vector, &global_channel_vector,
+        };
+
+        for (i = 0; i < sizeof(queried) / sizeof(queried[0]); i++) {
+            if (vector_add_grow(&query_vector, queried[i], 0, NULL) != (int) i)
+                crash();
+        }
+    }
 
     /* soul_slock serializes every soul freelist pop/push and its accounting. It
      * must be live before the first init_soul below (object_grow links new
@@ -136,7 +143,8 @@ void init_objects()
      */
 
     /* Allocate the process table mapping vector. Reserves first slot. */
-    vector_add(&process_vector, 0, process_souls.min); /* Pregrow vector */
+    if (vector_grow(&process_vector, process_souls.min, NULL) != 0)
+        crash(); /* the adds below of slots 0 and 1 cannot grow it */
 
     /* Create a process container for all the kernel threads. */
     prp = object_alloc(NULL, &process_souls);
@@ -229,10 +237,14 @@ void init_objects()
 
             thp = object_alloc(NULL, &thread_souls);
             memset(thp, 0, sizeof(*thp));
-            kspinlock_lock(&prp->vec_slock);
-            thp->tid = (uint32_t) vector_add(&prp->threads, thp,
-                                             0); /* always succeeds at init */
-            kspinlock_unlock(&prp->vec_slock);
+            {
+                int tid =
+                    vector_add_grow(&prp->threads, thp, 0, &prp->vec_slock);
+
+                if (tid < 0)
+                    crash(); /* no memory for the thread vector at boot */
+                thp->tid = (uint32_t) tid;
+            }
             thp->state = STATE_RUNNING;
             thp->process = prp;
             thp->runcpu = cpu;

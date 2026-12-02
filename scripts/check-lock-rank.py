@@ -72,6 +72,12 @@ FUNC_ANNOTATIONS = {
     # bodies of the SCHED_LOCK* wrappers: their parameter is a dispatch lock.
     ("sched_lock", "l"): "LOCK_CLASS_SCHED",
     ("sched_unlock", "l"): "LOCK_CLASS_SCHED",
+    # vector_grow()/vector_add_grow() (kernel/object/vector.c) take the lock of
+    # the vector they grow, passed by the caller: a PROCVEC lock (vec_slock,
+    # process_vector_slock, global_channel_slock) or intr_attach_slock
+    # (INTREVENT). Each holds it alone, with no other lock taken under it.
+    ("vector_grow", "lock"): "LOCK_CLASS_PROCVEC",
+    ("vector_add_grow", "lock"): "LOCK_CLASS_PROCVEC",
 }
 
 # Lock primitive / runtime checker itself — not lock consumers.  Excluded from

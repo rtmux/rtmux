@@ -1371,8 +1371,12 @@ static void test_cputime_remote_monotonic(void)
  * stretch billed from both harts would inflate the sum. The threads stay
  * runnable almost always, so the harts are busy: the per-thread CPU sum must be
  * <= wall x harts (never over-billed) and, since busy harts bill nearly
- * everything, >= half of it (nothing lost); the process clock must equal the
- * sum of its threads' clocks. At CPUS=1 it is a plain yield-rotation check.
+ * everything, the workers' own billing must be >= half of the span in which
+ * every worker ran x harts (nothing lost); the process clock must equal the
+ * sum of its threads' clocks. The workers start together once all are
+ * created, and the floor is not half of wall x harts: creating the workers
+ * and waiting for them to park take a part of the wall that a loaded host
+ * stretches, with the harts not all busy. At CPUS=1 it is a plain yield-rotation check.
  *
  * Both exact checks compare clocks over the same interval. A worker's own
  * check runs from its first clock read, not from its creation, so thread
@@ -1386,9 +1390,10 @@ static void test_cputime_remote_monotonic(void)
 enum { STRESS_MAX_THREADS = 16 };
 
 struct yield_stress {
-    uint64_t end;
+    _Atomic uint64_t *end; /* 0 until every worker is created */
     uint64_t cpu;  /* CPU time from the worker's first clock read to its last */
     uint64_t life; /* wall time over at least that stretch */
+    uint64_t b0, b1; /* CLOCK_MONOTONIC inside the stretch cpu covers */
     sem_t *parked, *release;
 };
 
@@ -1396,17 +1401,24 @@ static void *yield_stress_worker(void *arg)
 {
     struct yield_stress *ys = arg;
     const struct timespec nap = {.tv_sec = 0, .tv_nsec = 50000};
-    uint64_t t0 = clock_ns(CLOCK_MONOTONIC);
-    uint64_t c0 = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    uint64_t end, t0, c0, t1;
 
-    for (unsigned i = 0; clock_ns(CLOCK_MONOTONIC) < ys->end; i++) {
+    /* Wait until the parent has created every worker it could. */
+    while (!(end = atomic_load(ys->end)))
+        (void) sched_yield();
+    t0 = clock_ns(CLOCK_MONOTONIC);
+    c0 = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    ys->b0 = clock_ns(CLOCK_MONOTONIC);
+    for (unsigned i = 0; clock_ns(CLOCK_MONOTONIC) < end; i++) {
         if ((i & 255) == 255)
             (void) nanosleep(&nap, NULL);
         else
             (void) sched_yield();
     }
+    ys->b1 = clock_ns(CLOCK_MONOTONIC);
     ys->cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID) - c0;
-    ys->life = clock_ns(CLOCK_MONOTONIC) - t0;
+    t1 = clock_ns(CLOCK_MONOTONIC);
+    ys->life = t1 - t0;
     (void) sem_post(ys->parked);
     (void) sem_wait(ys->release);
     return NULL;
@@ -1445,6 +1457,9 @@ static void test_cputime_yield_steal_stress(void)
     bool settled = false;
     uint64_t p0, p1, m0, m1, w0, w1, sum = 0, run = 0, pd, wall, tol;
     uint64_t over = 0;
+    uint64_t first_start = UINT64_MAX, last_start = 0, first_stop = UINT64_MAX, last_stop = 0;
+    uint64_t busy;
+    _Atomic uint64_t end = 0;
     char detail[240];
 
     if (ncpu < 1)
@@ -1461,13 +1476,14 @@ static void test_cputime_yield_steal_stress(void)
     m0 = clock_ns(CLOCK_THREAD_CPUTIME_ID);
     w0 = clock_ns(CLOCK_MONOTONIC);
     for (int i = 0; i < n; i++) {
-        ys[i].end = w0 + 400000000ULL;
+        ys[i].end = &end;
         ys[i].parked = &parked;
         ys[i].release = &release;
         if (pthread_create(&tid[i], NULL, yield_stress_worker, &ys[i]) != 0)
             break;
         created++;
     }
+    atomic_store(&end, clock_ns(CLOCK_MONOTONIC) + 400000000ULL);
     /* The workers run for 400 ms; give up well past that rather than hang. */
     {
         struct timespec dl;
@@ -1502,6 +1518,14 @@ static void test_cputime_yield_steal_stress(void)
          */
         if (ys[i].cpu > ys[i].life && ys[i].cpu - ys[i].life > over)
             over = ys[i].cpu - ys[i].life;
+        if (ys[i].b0 < first_start)
+            first_start = ys[i].b0;
+        if (ys[i].b0 > last_start)
+            last_start = ys[i].b0;
+        if (ys[i].b1 < first_stop)
+            first_stop = ys[i].b1;
+        if (ys[i].b1 > last_stop)
+            last_stop = ys[i].b1;
     }
     sum += m1 - m0;
     pd = p1 - p0;
@@ -1514,13 +1538,33 @@ static void test_cputime_yield_steal_stress(void)
              (unsigned long long) run, (unsigned long long) pd,
              (unsigned long long) wall, ncpu, (unsigned long long) tol,
              (unsigned long long) over);
+    /* Where the wall went, in microseconds from the start: the workers' first
+     * and last starts and stops. Harts are busy with workers only between the
+     * last start and the first stop; the rest is creation and parking.
+     */
+    if (created > 0)
+        printf("  INFO  cputime yield stress: %s; us from start: started %llu..%llu, "
+               "stopped %llu..%llu; half of wall x harts %s\n",
+               detail, (unsigned long long) (first_start - w0) / 1000,
+               (unsigned long long) (last_start - w0) / 1000,
+               (unsigned long long) (first_stop - w0) / 1000,
+               (unsigned long long) (last_stop - w0) / 1000,
+               sum >= wall * (uint64_t) ncpu / 2 ? "met" : "not met");
     check(created == n, "cputime yield stress: threads created", detail);
     check(sum <= wall * (uint64_t) ncpu + tol,
           "cputime yield stress: per-thread sum <= wall x harts", detail);
     check(over <= tol,
           "cputime yield stress: no thread clock exceeds its lifetime", detail);
-    check(sum >= wall * (uint64_t) ncpu / 2,
-          "cputime yield stress: busy harts bill at least half of wall x harts",
+    /* Every worker ran from the last start to the first stop; n >= ncpu of
+     * them, so all harts were busy then, and run counts what each worker was
+     * billed over a stretch that covers its own [b0, b1]. Without such a
+     * shared stretch the check has nothing to measure, and fails.
+     */
+    if (first_stop > atomic_load(&end))
+        first_stop = atomic_load(&end); /* a start past the end shares nothing */
+    busy = created > 0 && first_stop > last_start ? first_stop - last_start : 0;
+    check(busy > 0 && run >= busy * (uint64_t) ncpu / 2,
+          "cputime yield stress: busy harts bill at least half of the all-busy span x harts",
           detail);
     check(settled && pd + tol >= sum && pd <= sum + tol + 5000000,
           "cputime yield stress: sum of thread clocks == process clock",
@@ -2284,6 +2328,10 @@ void test_nanosleep_1ns_storm(void)
         test_fail("nanosleep_1ns_storm fixture", "no online harts");
         return;
     }
+    /* Each call starts afresh: a stop flag left set by the last call ends the
+     * watchdog at once, and the counts it left would add to these.
+     */
+    c = (struct storm_ctx) {0};
     c.sleeper_cpu = watchdog ? 1 : (int) harts - 1;
     c.watchdog_cpu = watchdog ? 2 : -1;
     c.intr_before = c.intr_after = -1;

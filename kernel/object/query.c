@@ -14,14 +14,59 @@ static const unsigned vec_offset[] = {
     offsetof(process_t, timers),
 };
 
+/* The size of an object a query of type and subtype finds: as many bytes as a
+ * copy of it may take. A channel with more state past its channel_t gives only
+ * the channel_t.
+ */
+static size_t query_object_size(unsigned type, int subtype)
+{
+    switch (type) {
+    case _QUERY_SOULS:
+        return sizeof(soul_t);
+    case _QUERY_PROCESS:
+        switch (subtype) {
+        case _QUERY_PROCESS_VECTOR:
+            return sizeof(process_t);
+        case _QUERY_PROCESS_CHANCONS:
+            /* Channels and server connections: no lock orders this read against
+             * the publication of a slot, so its type may not be set yet. Take
+             * the smaller.
+             */
+            return sizeof(connect_t) < sizeof(channel_t) ? sizeof(connect_t)
+                                                         : sizeof(channel_t);
+        case _QUERY_PROCESS_FDCONS:
+            return sizeof(connect_t);
+        case _QUERY_PROCESS_THREADS:
+            return sizeof(thread_t);
+        case _QUERY_PROCESS_TIMERS:
+            return sizeof(ktimer_t);
+        default:
+            return 0;
+        }
+    case _QUERY_VTHREAD:
+        return SIZEOF_VTHREAD;    /* the part of thread_t a vthread soul has */
+    case _QUERY_MEMORY_PARTITION: /* query_vector slot 4: global channels */
+        return sizeof(global_channel_t);
+    default:
+        return 0;
+    }
+}
 
+
+/* Find a kernel object for query_object, and copy it into objbuf if one is
+ * given, at most objsize bytes and never more than the object has. An interrupt
+ * attachment is copied as a whole snapshot (struct interrupt_query_entry): for
+ * a buffer smaller than that, *err is set to ERANGE and NULL returned, so the
+ * caller tells it from the end of the list.
+ */
 void *nano_query(unsigned type,
                  unsigned index1,
                  int subtype,
                  unsigned index2,
                  unsigned *next,
                  void *objbuf,
-                 size_t objsize)
+                 size_t objsize,
+                 int *err)
 {
     vector_t *vecp;
     void *obj;
@@ -73,11 +118,13 @@ void *nano_query(unsigned type,
 
             /* The snapshot is in the layout procfs reads; its event is zeroed
              * when the attachment has none. A buffer too small for it gets
-             * nothing, rather than a write past its end.
+             * nothing, rather than a write past its end, and an error.
              */
             if (obj && objbuf) {
-                if (objsize < sizeof(snap))
+                if (objsize < sizeof(snap)) {
+                    *err = ERANGE;
                     return NULL;
+                }
                 memcpy(objbuf, &snap, sizeof(snap));
             }
             return obj;
@@ -88,7 +135,9 @@ void *nano_query(unsigned type,
         }
 
         if (obj && objbuf) {
-            memcpy(objbuf, obj, objsize);
+            size_t size = query_object_size(type, subtype);
+
+            memcpy(objbuf, obj, objsize < size ? objsize : size);
         }
 
         return obj;

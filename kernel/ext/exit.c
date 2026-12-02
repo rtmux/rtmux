@@ -72,9 +72,12 @@ int exit_ready_stopped(thread_t *thp)
  * setting up (CREATING, see thread_destroy) is left to its creator and may not
  * yet be counted active: *creating is set for it, so the pass asks to be made
  * again rather than report the threads gone. The creator holds nothing a pass
- * waits for and readies the thread within its call. The thread returned stays
- * valid for the rest of the pass even if it is reaped meanwhile: a reap waits
- * for an RCU-sched grace period, and this kernel call is no quiescent state.
+ * waits for and readies the thread within its call. A debug kernel's
+ * HOLD_EXIT_THREAD hides the thread it holds from an exit's passes (not an
+ * exec's, which keep a thread), as one no pass can destroy. The thread returned
+ * stays valid for the rest of the pass even if it is reaped meanwhile: a reap
+ * waits for an RCU-sched grace period, and this kernel call is no quiescent
+ * state.
  */
 static thread_t *exit_pass_thread(process_t *prp,
                                   int tid,
@@ -89,6 +92,8 @@ static thread_t *exit_pass_thread(process_t *prp,
         *creating = true;
         thp = NULL;
     }
+    if (thp && !keep && inject_exit_thread_held(prp, thp))
+        thp = NULL;
     kspinlock_unlock(&prp->vec_slock);
     return thp == keep ? NULL : thp;
 }
@@ -318,17 +323,12 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
              * CV_WAIT REENTRY when it next calls cv_wait on that syp.
              */
             if (stamped_dead) {
-                /* Atomic: this can race thread_destroy's atomic body decrement
-                 * on another hart (a sibling self-reaping at the same time). A
-                 * plain -- here would lose an update and leave
-                 * prp->num_active_threads > 0 after every thread is gone,
-                 * tripping the assertion in kext_process_destroy (process.c).
-                 * The other num_active_threads writers (thread_create,
-                 * thread_destroy) are already atomic.
+                /* thread_destroy only reaps a STATE_DEAD thread, so make its
+                 * exit hand-over here: it leaves the active count and lookups,
+                 * and valid_thp and its timers pass to a thread that stays (the
+                 * exec caller, when an exec keeps one) or are dropped.
                  */
-                if (prp->num_active_threads > 0)
-                    (void) __atomic_sub_fetch(&prp->num_active_threads, 1,
-                                              __ATOMIC_ACQ_REL);
+                thread_exit_handover(prp, thp);
                 atomic_or(&thp->flags, RTMUX_FLG_THR_DETACHED);
 
                 /* A thread stamped dead here skips thread_destroy's teardown
@@ -380,6 +380,49 @@ void kext_exit_destroy_threads(void *arg)
         (__atomic_load_n(&prp->num_active_threads, __ATOMIC_ACQUIRE) != 0 ||
          inject_exit_destroy_held(prp)))
         kcall_err(act, EAGAIN);
+}
+
+/* kext_exit_thread_info — describe the first thread of a dying process at or
+ * after slot index, for roottask's report of an exit that is slow to destroy
+ * its threads. The debug thread-info call refuses a terminating process; this
+ * one serves only that diagnostic. The slot is read under vec_slock, and the
+ * thread stays valid until the call returns (a reap waits for an RCU-sched
+ * grace period); its fields are read as the snapshot a report needs. Called by
+ * roottask with the process lock held, which keeps prp. Parameters:
+ *   arg : struct kcall_args_exit_thread_info *; ESRCH when no slot is left
+ */
+void kext_exit_thread_info(void *arg)
+{
+    struct kcall_args_exit_thread_info *kap = arg;
+    thread_t *act = get_active_thread(get_cpunum());
+    process_t *prp = kap->prp;
+    thread_t *thp = NULL;
+    unsigned i;
+
+    kspinlock_lock(&prp->vec_slock);
+    for (i = kap->index; i < prp->threads.nentries; i++) {
+        if ((thp = vector_lookup2(&prp->threads, i)))
+            break;
+    }
+    if (thp) {
+        kap->index = i;
+        kap->tid = thp->tid + 1;
+        kap->state = __atomic_load_n(&thp->state, __ATOMIC_RELAXED);
+        kap->syscall = __atomic_load_n(&thp->syscall, __ATOMIC_RELAXED);
+        kap->flags = __atomic_load_n(&thp->flags, __ATOMIC_RELAXED);
+        kap->internal_flags =
+            __atomic_load_n(&thp->internal_flags, __ATOMIC_RELAXED);
+        kap->blocked_on =
+            (uintptr_t) __atomic_load_n(&thp->blocked_on, __ATOMIC_RELAXED);
+        kap->sync_key =
+            atomic_load_explicit(&thp->sync_wait_key, memory_order_relaxed);
+    }
+    kspinlock_unlock(&prp->vec_slock);
+    if (!thp) {
+        kcall_err(act, ESRCH);
+        return;
+    }
+    SETKSTATUS(act, EOK);
 }
 
 /* Per-process resource teardown bodies.

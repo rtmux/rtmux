@@ -557,6 +557,22 @@ enum {
  */
 #define INJECT_OP_STALL_EXIT_FLAG 81
 
+/* EXIT_OVERLAPS: how many thread exits of a held process overlapped its hold
+ * since STALL_EXIT_HEIR or STALL_THREAD_COUNTED was last armed: for
+ * STALL_EXIT_HEIR, exit kernel calls that began, before their first vec_slock,
+ * during the hold; for STALL_THREAD_COUNTED, exit hand-overs (valid_thp and
+ * timers) that ended during it. An exit test checks its exits really fell
+ * inside the hold.
+ */
+#define INJECT_OP_EXIT_OVERLAPS 115
+
+/* STALL_THREAD_COUNTED(pid, ms): the next thread_create in process pid spins
+ * for ms milliseconds once it has counted the new thread active and before it
+ * readies it, so the process's other threads can exit around a thread that can
+ * no longer fail to be made and has not run. SITE_STATUS reports it.
+ */
+#define INJECT_OP_STALL_THREAD_COUNTED 116
+
 /* GRANT_CAP(pid, cap): give a started test process the one capability bit cap,
  * one of INJECT_GRANT_CAPS, for privileged-call tests. RTMUX_PRIV_CAP_IPC,
  * which a started process never holds, lets a test register as the remote IPC
@@ -567,6 +583,70 @@ enum {
 #define INJECT_GRANT_CAPS                                            \
     (RTMUX_PRIV_CAP_IPC | RTMUX_PRIV_CAP_PA | RTMUX_PRIV_CAP_DEBUG | \
      RTMUX_PRIV_CAP_PROCESS)
+
+/* NET_CRED(pid, coid): give the network connection coid of process pid, which
+ * must be the remote IPC service, the remote credentials the service would
+ * install for a connected remote client. Nothing in the kernel installs them,
+ * and the rcvid calls on such a connection fail with EBADF until it has some.
+ * The credential is static, so the connection's free has nothing to release.
+ * ESRCH for no such process, EINVAL unless coid names a network connection of
+ * the remote IPC service.
+ */
+#define INJECT_OP_NET_CRED 102
+
+/* NET_VTHREAD(pid, vtid): create virtual thread vtid, stopped, for process pid,
+ * which must be the remote IPC service: what the service would ask for to act
+ * for a remote client's thread. Nothing in the kernel creates one. A destroy of
+ * the service channel frees it with the others. EINVAL unless pid is the
+ * service and vtid is below 0x8000, EBUSY for a vtid in use, ENOMEM or EAGAIN
+ * when the thread or its slot cannot be had. Nothing orders it against another
+ * NET_VTHREAD or the service channel's destroy: the test makes its calls one at
+ * a time, with the service channel in place.
+ */
+#define INJECT_OP_NET_VTHREAD 103
+
+/* REMOTE_REACH(reset): the set of remote IPC sites reached (enum
+ * inject_remote_site, one bit each) since the last reset; a nonzero reset
+ * clears it after reading.
+ */
+#define INJECT_OP_REMOTE_REACH 104
+
+/* STALL_IRQ_TARGET(pid, ms): the next PLIC dispatch that loads a thread of pid
+ * as the IST to wake holds the claiming hart once it has loaded it and before
+ * it wakes it or marks it pending, until the attachment names another thread
+ * (an exit passed it on), SITE_RELEASE, or ms milliseconds.
+ * SITE_STATUS(INJECT_SITE_IRQ_TARGET_MOVED) reports whether the hold ended on
+ * such a hand-over.
+ */
+#define INJECT_OP_STALL_IRQ_TARGET 111
+
+/* STALL_IRQ_CLAIM(pid, mode << 32 | ms): the next PLIC claim of a level whose
+ * first attachment belongs to pid holds the claiming hart before the claim's
+ * intr_slock section, until the level's first attachment changes (mode 0: a
+ * detach took it), or changes to another attachment (mode 1: a detach and an
+ * attach replaced it), SITE_RELEASE, or ms milliseconds.
+ * SITE_STATUS(INJECT_SITE_IRQ_CLAIM_MOVED) reports whether it ended on that
+ * change.
+ */
+#define INJECT_OP_STALL_IRQ_CLAIM 112
+
+/* HOLD_EXIT_THREAD(pid, tid << 32 | ms): the exit of process pid leaves its
+ * thread tid (as pthread_t) alone, as one it cannot destroy yet: no destroy
+ * pass acts on it, so it stays in whatever wait it is in, and each pass asks to
+ * be made again while it is there. The hold ends ms milliseconds after the arm,
+ * or, with ms 0, only on HOLD_EXIT_THREAD(0, 0), which disarms it: a thread
+ * that never dies. One thread at a time.
+ */
+#define INJECT_OP_HOLD_EXIT_THREAD 107
+
+/* SLOW_REAP(ppid, ms): the next child of ppid, other than the caller, whose
+ * exit finds its threads all gone (kext_exit_destroy_threads) has its
+ * destruction held for ms milliseconds from then, as HOLD_EXIT_DESTROY holds
+ * it: one reap that takes that long, the negative control of the reap-time
+ * gates. ppid 0 disarms it. One arming process at a time: the arm excludes the
+ * last process to arm it.
+ */
+#define INJECT_OP_SLOW_REAP 108
 
 enum inject_site {
     STALL_LOCK,
@@ -608,6 +688,9 @@ enum inject_site {
     STALL_COPIER,
     STALL_CHAN_DESTROY,
     STALL_FORCE_JOIN,
+    STALL_IRQ_TARGET,
+    STALL_IRQ_CLAIM,
+    STALL_THREAD_COUNTED,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -616,7 +699,9 @@ enum inject_site {
     INJECT_SITE_RECHECK_RELEASED,
     INJECT_SITE_IRQ_DISPATCH_RELEASED,
     INJECT_SITE_COPIER_CANCELLED,
-    INJECT_SITE_FORCE_JOIN_DEAD
+    INJECT_SITE_FORCE_JOIN_DEAD,
+    INJECT_SITE_IRQ_TARGET_MOVED,
+    INJECT_SITE_IRQ_CLAIM_MOVED
 };
 
 #define INJECT_SPIN_MAX_MS 10000

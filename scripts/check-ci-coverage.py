@@ -47,7 +47,6 @@ HELPERS = {
 
 # Targets CI deliberately does not run, with the reason.
 WAIVERS = {
-    "check-indent": "needs the project's clang-format and commentflow versions; enable once the formatted tree is committed",
     "host-sanitize": "host sanitizer build does not compile yet (kernel/xfer/length.c)",
     "host-fuzz": "libFuzzer campaign, run on demand rather than per push",
     "host-tools": "build step for the host tests, which CI runs through host-tests",

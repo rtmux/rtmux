@@ -213,8 +213,8 @@ static void interrupt_level_publish(interrupt_t **owner, interrupt_t *itp)
 /* Build a new attachment for a level, ready for interrupt_attach_commit().
  *
  * Does every allocation an attachment needs, so the commit under
- * intr_attach_slock allocates nothing but a possible vector growth. Three
- * kinds, recorded in itp->kind for the trap handler:
+ * intr_attach_slock allocates nothing (a full interrupt_vector is grown with
+ * the lock dropped). Three kinds, recorded in itp->kind for the trap handler:
  *   kernel callback (handler): kernel-internal ISR (clock_handler, trace);
  *   no callback, no event: IST model, the calling thread is woken from
  *                          interrupt_wait() when the interrupt fires;
@@ -324,7 +324,9 @@ void rdecl interrupt_attach_discard(interrupt_t *itp)
  * holds intr_attach_slock across this call and every later use of the entry, or
  * runs single-hart at boot. On failure nothing is published and the caller
  * frees the entry with interrupt_attach_discard() after dropping the lock.
- * Parameters:
+ * Should interrupt_vector be full, the lock is dropped while it grows
+ * (vector_grow) and the checks are made again, so the caller relies on nothing
+ * it read under the lock before this call. Parameters:
  *   itp : attachment from interrupt_attach_prepare()
  * Return value: the attachment id, or -1 with the errno set on the caller.
  */
@@ -332,18 +334,28 @@ int rdecl interrupt_attach_commit(interrupt_t *itp)
 {
     interrupt_t **owner;
     thread_t *act = itp->thread;
+    kspinlock_t *lock = pcpu_array[0].pc_alive ? &intr_attach_slock : NULL;
     int id;
     int err;
 
-    err =
-        interrupt_level_admit(&interrupt_level[itp->level], itp->flags, &owner);
-    if (err != EOK) {
-        kcall_err(act, err);
-        return -1;
-    }
-    if ((id = vector_add(&interrupt_vector, itp, 0)) == -1) {
-        kcall_err(act, EAGAIN);
-        return -1;
+    for (;;) {
+        err = interrupt_level_admit(&interrupt_level[itp->level], itp->flags,
+                                    &owner);
+        if (err != EOK) {
+            kcall_err(act, err);
+            return -1;
+        }
+        if ((id = vector_add(&interrupt_vector, itp, 0)) != -1)
+            break;
+        if (lock)
+            kspinlock_unlock(lock);
+        err = vector_grow(&interrupt_vector, 0, lock);
+        if (lock)
+            kspinlock_lock(lock);
+        if (err) {
+            kcall_err(act, EAGAIN);
+            return -1;
+        }
     }
     itp->id = id;
     PROC_FLG_SET(act->process, RTMUX_FLG_PROC_CHECK_INTR);
@@ -386,8 +398,8 @@ int rdecl interrupt_attach(unsigned level,
         return -1;
     if (locked)
         kspinlock_lock(&intr_attach_slock);
-    first = interrupt_level[level].queue == NULL;
     id = interrupt_attach_commit(itp);
+    first = interrupt_level[level].queue == itp && !itp->next;
     if (id != -1 && first && handler && !(flags & RTMUX_INTR_FLAGS_NO_UNMASK))
         (void) interrupt_unmask_count(level, NULL, UINT_MAX);
     if (locked)
@@ -549,6 +561,117 @@ thread_t *rdecl interrupt_heir_locked(process_t *prp, thread_t *dying)
     return NULL;
 }
 
+/* Claim the wait of an IST that waits in interrupt_wait, or else mark it
+ * pending for its next wait.
+ *
+ * A remote force_ready may be ending the wait: the loser keeps the interrupt
+ * pending. If the IST has moved on to a new wait meanwhile, claim that one, or
+ * it could sleep with the interrupt pending. Parameters:
+ *   target : the IST
+ *   here   : the thread active on this hart, which is never claimed
+ * Return value: true when the wait was claimed; the caller readies target.
+ */
+static bool interrupt_ist_claim(thread_t *target, const thread_t *here)
+{
+    for (;;) {
+        uint32_t wait_seq = thread_wake_seq(target);
+
+        if (target == here || target->state != STATE_INTR)
+            break;
+        if (thread_wake_claim(target, wait_seq))
+            return true;
+        if (thread_wake_seq(target) == wait_seq)
+            break;
+    }
+    atomic_or((volatile unsigned *) &target->flags, RTMUX_FLG_THR_INTR_PENDING);
+    return false;
+}
+
+/* Deliver one interrupt to an IST: wake it if it waits in interrupt_wait, or
+ * else mark it pending for its next wait (interrupt_ist_claim). Callable from
+ * trap context (the PLIC dispatch) and from a kernel call holding no spinlock.
+ * Parameters:
+ *   target : the IST
+ *   here   : the thread active on this hart, which is never woken
+ */
+void rdecl interrupt_ist_wake(thread_t *target, const thread_t *here)
+{
+    if (interrupt_ist_claim(target, here))
+        ready(target);
+}
+
+/* Pass to the thread that now holds moved an interrupt the dispatch left
+ * pending on dying.
+ *
+ * interrupt_detach_owned moved process-wide attachments of dying, moved among
+ * them, to heir. A dispatch on another hart that loaded dying as the
+ * attachment's thread before the move marks dying pending after it, and the
+ * interrupt would be lost with dying: the level stays masked with the claim
+ * taken, and heir never wakes. The flush waits out every such dispatch; then a
+ * pending interrupt on dying, whether from it or from one dying never waited
+ * for, is taken off dying and delivered to the thread that holds moved now (or,
+ * if moved is gone, another IST attachment heir still holds). The thread is
+ * found, and its wait claimed or the interrupt marked on it, under the locks a
+ * further hand-over takes: if that thread is exiting too, its own replay, which
+ * follows its hand-over, passes the mark on again. The thread is pinned first,
+ * and a claimed one is readied once the locks are dropped. heir is only
+ * compared, never read. An id is a reusable vector index, so a detach and an
+ * attach that reuse both the soul and the index between the move and this
+ * lookup take the interrupt instead. Called with no lock held. Parameters:
+ *   prp   : the process
+ *   dying : the thread the attachments moved from
+ *   heir  : the thread they moved to
+ *   moved : one IST attachment that moved, looked up again by address and id
+ *   id    : its id
+ */
+void rdecl interrupt_heir_replay(process_t *prp,
+                                 thread_t *dying,
+                                 thread_t *heir,
+                                 interrupt_t *moved,
+                                 int id)
+{
+    interrupt_t *itp, *found = NULL;
+    thread_t *to = NULL;
+    bool claimed = false;
+
+    intrevent_flush();
+    if (!(__atomic_fetch_and(&dying->flags, ~RTMUX_FLG_THR_INTR_PENDING,
+                             __ATOMIC_ACQ_REL) &
+          RTMUX_FLG_THR_INTR_PENDING))
+        return;
+    kspinlock_lock(&intr_attach_slock);
+    kspinlock_lock(&prp->vec_slock);
+    for (itp = prp->interrupts; itp; itp = INTR_SOUL(itp)->proc_next) {
+        if (itp->kind != INTR_KIND_THREAD || !itp->thread)
+            continue;
+        if (itp == moved && itp->id == id) {
+            found = itp;
+            break;
+        }
+        if (!found && itp->thread == heir &&
+            (itp->flags & RTMUX_INTR_FLAGS_PROCESS))
+            found = itp;
+    }
+    if (found) {
+        to = found->thread;
+        if (tthread_pin(to) == EOK) {
+            claimed = interrupt_ist_claim(to, get_active_thread(get_cpunum()));
+        } else {
+            /* A saturated pin count: no wake, only the mark. */
+            atomic_or((volatile unsigned *) &to->flags,
+                      RTMUX_FLG_THR_INTR_PENDING);
+            to = NULL;
+        }
+    }
+    kspinlock_unlock(&prp->vec_slock);
+    kspinlock_unlock(&intr_attach_slock);
+    if (to) {
+        if (claimed)
+            ready(to);
+        tthread_unpin(to);
+    }
+}
+
 /* Snapshot one attachment for _QUERY_INTERRUPT.
  *
  * Finds the attachment at or after index under intr_attach_slock, which keeps
@@ -652,6 +775,10 @@ interrupt_t *rdecl interrupt_mask_claim(unsigned level, int irq)
     intr_level_t *ilp = &interrupt_level[level];
     interrupt_t *queue;
 
+    /* Debug-inject can hold the claim here, taken from the controller but not
+     * yet recorded, while a detach or an attach changes the level queue.
+     */
+    inject_irq_claim_stall(ilp);
     interrupt_lock(&intr_slock);
     if (plic_record_claim)
         plic_record_claim(irq);

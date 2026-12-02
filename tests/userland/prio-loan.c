@@ -1194,13 +1194,10 @@ static void *bound_locker(void *arg)
 }
 
 /* How many RCU-sched waits on hart 1, where the threads these cases need to run
- * are pinned, have waited for a hart held in an injected stall (see
- * INJECT_OP_RCU_STALL_WAITS), or -1; reset clears the count after reading. */
+ * are pinned, have waited for a hart held in an injected stall, or -1. */
 static int rcu_stall_waits(bool reset)
 {
-    int n = inject_run("rcu-stall-waits", "1", reset ? "reset" : NULL);
-
-    return n == 255 ? -1 : n;
+    return inject_rcu_stall_waits(1, reset);
 }
 
 /* Release the mutex with both waiters bound but neither on the wait queue.

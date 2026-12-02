@@ -12,6 +12,8 @@
 #   - every scalar roottask writes, as (member path, bit offset, bit size), is
 #     one the kernel reads (a member of a kernel KARGSLOT union counts; bit
 #     fields and array elements are compared too).
+# A struct a shared header defines twice, once per side (SHARED), is compared
+# the same way.
 # A struct that neither image holds (compiled out in this config) is listed,
 # not failed; one that only one image holds fails, as does a run that checks
 # fewer than half the structs (a stripped ELF). --self-test checks the
@@ -36,6 +38,10 @@ DUMP = ROOT / "scripts/gdb/kcall-layout.py"
 ATTR = r"(?:__attribute__\s*\(\(.*?\)\)\s*)*"
 STRUCT_RE = re.compile(r"\bstruct\s+" + ATTR + r"([A-Za-z_]\w*)\s*" + ATTR + r"\{")
 SLOT_RE = re.compile(r"\._slot\d+$")  # KARGSLOT padding members
+# Defined in kernel/include for both sides, with a kernel and a roottask body
+# under one name (struct fault_info: kernel/include/objects.h), so the text
+# search below does not find it in servers/roottask.
+SHARED = {"fault_info"}
 
 
 def fail(msg):
@@ -143,7 +149,7 @@ def main():
     if not args.kernel or not args.roottask:
         fail("--kernel and --roottask are required")
 
-    names = defined(["servers/roottask"]) & defined(["kernel", "arch"])
+    names = (defined(["servers/roottask"]) & defined(["kernel", "arch"])) | SHARED
     k, rt = dump(args.gdb, [args.kernel, args.roottask], names)
 
     errs, absent, checked = [], [], 0

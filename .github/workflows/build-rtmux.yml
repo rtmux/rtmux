@@ -53,6 +53,18 @@ jobs:
       - uses: ./.github/actions/setup-rtmux
         with:
           qemu: 'false'
+      # check-indent skips its comment-reflow pass when commentflow is missing,
+      # which is right on a laptop and wrong here: clang-format leaves a comment
+      # wrapped short as it is, so only commentflow catches one. It ships as a
+      # release binary whose only tag is a rolling "latest", so its version is
+      # not frozen; a republished build shows up as drift in check-indent.
+      - name: Install commentflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/install-release-binary.sh sysprog21/commentflow latest \
+              commentflow-x86_64-unknown-linux-gnu.tar.gz commentflow
+          command -v commentflow
       - name: Configure
         run: make defconfig
       - name: Build
@@ -76,7 +88,8 @@ jobs:
                check-trace-export check-event-contract check-soak-checker \
                check-fu740-smoke-scripts check-mkusr driver-gate \
                check-kcall-layouts check-config-rebuild check-crash-signatures \
-               check-driver-priorities check-prio-writes check-proc-flags
+               check-driver-priorities check-prio-writes check-proc-flags \
+               check-indent
 
       # Alone, not in the parallel list above: it touches shared headers, and a
       # target compiling at the same moment would see them rebuild.

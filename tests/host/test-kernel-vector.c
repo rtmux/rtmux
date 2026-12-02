@@ -9,6 +9,11 @@
  * (rcu_sched_defer, modelled here: a grace period ends when the test says so).
  * The allocator records every free, and poisons the memory it frees, so a
  * premature free shows.
+ *
+ * The vector's lock is a kspinlock, which keeps interrupts off while held, so
+ * the allocator must never run under it: vector_add allocates nothing and a
+ * full vector is grown by vector_grow, which allocates before it takes the
+ * lock. The allocator here fails the test if called with the lock held.
  */
 #include <assert.h>
 #include <stddef.h>
@@ -68,12 +73,42 @@ static void grace_period_end(void)
     }
 }
 
+/* kernel/include/lock.h, one hart here. A test may make "another hart" grow
+ * the vector at the moment vector_grow takes the lock (on_lock).
+ */
+typedef struct {
+    int held;
+} kspinlock_t;
+
+static void (*on_lock)(void);
+
+static void kspinlock_lock(kspinlock_t *lock)
+{
+    void (*fn)(void) = on_lock;
+
+    assert(!lock->held);
+    if (fn) {
+        on_lock = NULL;
+        fn();
+    }
+    lock->held = 1;
+}
+
+static void kspinlock_unlock(kspinlock_t *lock)
+{
+    assert(lock->held);
+    lock->held = 0;
+}
+
+static kspinlock_t vec_lock;
+
 static int allocs, frees;
 static void *last_freed;
 static size_t last_freed_size, freed_bytes;
 
 static void *_smalloc(size_t size)
 {
+    assert(!vec_lock.held); /* never with interrupts off */
     allocs++;
     return malloc(size);
 }
@@ -87,6 +122,7 @@ static void *_scalloc(size_t size)
 
 static void _sfree(void *p, size_t size)
 {
+    assert(!vec_lock.held);
     last_freed = p;
     last_freed_size = size;
     freed_bytes += size;
@@ -105,6 +141,82 @@ static void inject_vector_grow_window(const vector_t *vec)
 
 static int objects[64] __attribute__((aligned(8)));
 
+/* What a kernel caller does: add under the lock, growing outside it. */
+static int add(vector_t *vec, void *object, unsigned index)
+{
+    return vector_add_grow(vec, object, index, &vec_lock);
+}
+
+static vector_t raced;
+
+/* Another hart grows the vector between vector_grow's allocation and its lock,
+ * and takes every slot the grow made.
+ */
+static void race_grow_and_fill(void)
+{
+    assert(vector_grow(&raced, 0, &vec_lock) == 0);
+    while (raced.nfree)
+        assert(add(&raced, &objects[40], 0) >= 0);
+}
+
+/* vector_add never allocates, and vector_grow allocates with the lock
+ * dropped, frees an array a racing grow made unneeded, and sizes it again
+ * when the race left the vector still full.
+ */
+static void test_grow_outside_lock(void)
+{
+    vector_t v = {0};
+    int a = allocs, f = frees;
+    unsigned n;
+
+    /* An empty vector has no room: -1, nothing allocated. */
+    kspinlock_lock(&vec_lock);
+    assert(vector_add(&v, &objects[0], 0) == -1);
+    kspinlock_unlock(&vec_lock);
+    assert(allocs == a && !v.vector);
+
+    /* Grow outside the lock, then the add under it succeeds. */
+    assert(vector_grow(&v, 0, &vec_lock) == 0 && allocs == a + 1);
+    assert(v.nentries == 8 && v.nfree == 8);
+    for (n = 0; n < 8; n++) {
+        kspinlock_lock(&vec_lock);
+        assert(vector_add(&v, &objects[n], 0) == (int) n);
+        kspinlock_unlock(&vec_lock);
+    }
+
+    /* Full again: vector_add fails without allocating. */
+    a = allocs;
+    kspinlock_lock(&vec_lock);
+    assert(vector_add(&v, &objects[8], 0) == -1);
+    kspinlock_unlock(&vec_lock);
+    assert(allocs == a);
+
+    /* A grow that finds room already made frees its array. */
+    vector_free(&v);
+    a = allocs;
+    f = frees;
+    assert(vector_grow(&v, 0, &vec_lock) == 0);
+    assert(vector_grow(&v, 3, &vec_lock) == 0 && allocs == a + 2 &&
+           frees == f + 1 && v.nentries == 8);
+    vector_free(&v);
+
+    /* A racing grow that leaves the vector full: the first array is freed
+     * and a larger one made for the new size.
+     */
+    assert(vector_grow(&raced, 0, &vec_lock) == 0);
+    while (raced.nfree)
+        assert(add(&raced, &objects[41], 0) >= 0);
+    n = raced.nentries;
+    on_lock = race_grow_and_fill;
+    a = allocs;
+    f = frees;
+    assert(vector_grow(&raced, 0, &vec_lock) == 0);
+    assert(raced.nentries > n && raced.nfree > 0 && !on_lock);
+    assert(frees >= f + 1); /* the array sized for the old count */
+    grace_period_end();
+    vector_free(&raced);
+}
+
 int main(void)
 {
     vector_t vec = {0};
@@ -114,14 +226,14 @@ int main(void)
 
     /* The first grow has no array to retire. */
     for (int i = 0; i < 8; i++)
-        assert(vector_add(&vec, &objects[i], 0) == i);
+        assert(add(&vec, &objects[i], 0) == i);
     assert(vec.nentries == 8 && !deferred);
 
     /* Fill it, then make it grow: the old array is retired, not freed. */
     old = vec.vector;
     old_n = vec.nentries;
     frees = 0;
-    assert(vector_add(&vec, &objects[8], 0) == 8);
+    assert(add(&vec, &objects[8], 0) == 8);
     assert(vec.vector != old && vec.nentries > 8 && frees == 0);
     assert(deferrals == 1 && deferred);
     for (int i = 0; i < 8; i++) {
@@ -148,20 +260,20 @@ int main(void)
      */
     n = 9;
     while (vec.nfree) {
-        assert(vector_add(&vec, &objects[n], 0) == (int) n);
+        assert(add(&vec, &objects[n], 0) == (int) n);
         n++;
     }
     older = vec.vector;
     older_n = vec.nentries;
-    assert(vector_add(&vec, &objects[n], 0) == (int) n);
+    assert(add(&vec, &objects[n], 0) == (int) n);
     n++;
     while (vec.nfree) {
-        assert(vector_add(&vec, &objects[n], 0) == (int) n);
+        assert(add(&vec, &objects[n], 0) == (int) n);
         n++;
     }
     old = vec.vector;
     old_n = vec.nentries;
-    assert(vector_add(&vec, &objects[n], 0) == (int) n);
+    assert(add(&vec, &objects[n], 0) == (int) n);
     assert(deferrals == 3 && frees == 1);
     assert(deferred == &((struct vector_trailer *) &old[old_n])->rcu);
     assert(deferred->next ==
@@ -180,7 +292,7 @@ int main(void)
      */
     {
         vector_t hid = {0};
-        int id = vector_add(&hid, VECOR(&objects[0], 2), 0);
+        int id = add(&hid, VECOR(&objects[0], 2), 0);
 
         assert(id == 0 && vector_lookup(&hid, 0) == NULL);
         assert(vector_lookup2(&hid, 0) == &objects[0]);
@@ -192,6 +304,9 @@ int main(void)
     old_n = vec.nentries;
     vector_free(&vec);
     assert(last_freed_size == VECTOR_ARRAY_BYTES(old_n));
+    assert(allocs == frees);
+    test_grow_outside_lock();
+    grace_period_end();
     assert(allocs == frees);
     printf("kernel-vector-test: OK\n");
     return 0;

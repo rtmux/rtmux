@@ -1868,6 +1868,7 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
                 p = &ioctl->irq;
                 nbytes = 0;
                 num = (int) ((ctp->msg_max_size - sizeof *msg) / sizeof *p);
+                errno = EOK;
                 while (num &&
                        (entryp = query_object(_QUERY_INTERRUPT, id, 0, 0, &id,
                                               &entry, sizeof(entry)))) {
@@ -1891,6 +1892,9 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
                     }
                     id++;
                 }
+                /* A failed query is not the end of the list: report it. */
+                if (!entryp && errno != EOK)
+                    return proc_error(errno, lock_pid);
                 if (nbytes) {
                     if (ioserv_msgwrite(ctp, &ioctl->irq, nbytes, offset) ==
                         -1) {

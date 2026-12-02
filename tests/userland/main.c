@@ -1366,6 +1366,8 @@ int main(int argc, char *argv[])
 
     test_initial_envp = argv + argc + 1; /* argv is NULL-terminated, envp follows */
 
+    if (argc == 4 && !strcmp(argv[1], "--remote-ipc-child"))
+        return remote_ipc_child(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "--dup-reopen-child"))
         return dup_reopen_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--loader-exit-child"))
@@ -1384,6 +1386,8 @@ int main(int argc, char *argv[])
         return exit_heir_child();
     if (argc == 2 && !strcmp(argv[1], "--exit-flag-child"))
         return exit_flag_child();
+    if (argc == 2 && !strcmp(argv[1], "--exit-counted-child"))
+        return exit_counted_child();
     if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-child"))
         return rlimit_inherit_child();
     if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-grandchild"))
@@ -1417,6 +1421,8 @@ int main(int argc, char *argv[])
     }
     if (argc == 4 && !strcmp(argv[1], "--disconnect-child"))
         return disconnect_child(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "--client-info-child"))
+        return client_info_child(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--long-send-child"))
         return long_send_child(argv[2], argv[3]);
     if (argc == 5 && !strcmp(argv[1], "--notification-flood"))
@@ -1469,6 +1475,12 @@ int main(int argc, char *argv[])
         test_debug_attach_flags();
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--query-object-buffer")) {
+        printf("[query_object_buffer]\n");
+        /* The debug-inject stage: the child must get its capability. */
+        test_query_object_buffer(true);
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--kcall-flag-table")) {
         printf("[kcall_flag_table]\n");
         /* The debug-inject stage: the private rows must run; the public
@@ -1494,6 +1506,20 @@ int main(int argc, char *argv[])
             test_skip("kill_slow_reap", "fault injection unavailable");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--exit-thread-report")) {
+        printf("[exit_thread_report]\n");
+        if (test_exit_thread_report() == TC_EXIT_SKIP)
+            test_skip("exit_thread_report", "fault injection unavailable");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--exit-never-dying")) {
+        printf("[exit_never_dying]\n");
+        if (test_exit_never_dying() == TC_EXIT_SKIP)
+            test_skip("exit_never_dying", "fault injection unavailable");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--exit-hold-child"))
+        return exit_hold_child();
     if (argc == 2 && !strcmp(argv[1], "--exit-unmap-failure")) {
         printf("[exit_unmap_failure]\n");
         if (test_exit_unmap_failure() == TC_EXIT_SKIP)
@@ -1785,6 +1811,12 @@ int main(int argc, char *argv[])
             test_skip("conn_teardown_window", "two harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--exit-counted-window")) {
+        printf("[exit_counted_window]\n");
+        if (exit_counted_window() == TC_EXIT_SKIP)
+            test_skip("exit_counted_window", "three harts and fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--timer-destroy-window")) {
         printf("[timer_destroy_window]\n");
         if (timer_destroy_window() == TC_EXIT_SKIP)
@@ -2028,6 +2060,8 @@ int main(int argc, char *argv[])
         return capgate_child_keydata();
     if (argc == 2 && !strcmp(argv[1], "--pa-sizes-cap-child"))
         return capgate_child_pa_sizes();
+    if (argc == 2 && !strcmp(argv[1], "--query-buffer-cap-child"))
+        return capgate_child_query_buffer();
     if (argc == 3 && !strcmp(argv[1], "--debug-attach-cap-child"))
         return capgate_child_debug_attach(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--flag-table-cap-child"))
@@ -2467,6 +2501,12 @@ int main(int argc, char *argv[])
         return kill_resolve_child();
     if (argc == 2 && !strcmp(argv[1], "--big-map-child"))
         return kill_map_child();
+    if (argc == 2 && !strcmp(argv[1], "--slow-file-server"))
+        return kill_file_server();
+    if (argc == 2 && !strcmp(argv[1], "--file-map-child"))
+        return kill_file_map_child();
+    if (argc == 3 && !strcmp(argv[1], "--peer-map-child"))
+        return kill_peer_map_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--map-kill")) {
         printf("[kill_during_map]\n");
         test_kill_map();
@@ -2513,7 +2553,23 @@ int main(int argc, char *argv[])
         test_orphan_send_kill();
         return finish(1);
     }
-    if (argc == 2 && !strcmp(argv[1], "--killspawn")) { /* opt-in: not in test_suites[] */
+    if ((argc == 2 || (argc == 4 && !strcmp(argv[2], "--slow-reap"))) &&
+        !strcmp(argv[1], "--killspawn")) { /* opt-in: not in test_suites[] */
+        if (argc == 4) {
+            /* A hold the 100 ms check cannot see, or one the injection
+             * refuses (over 10 s), would not exercise the gate.
+             */
+            char *end;
+            unsigned long ms = strtoul(argv[3], &end, 10);
+
+            if (*argv[3] < '0' || *argv[3] > '9' || *end || ms <= 100 ||
+                ms > 10000) {
+                fprintf(stderr, "--slow-reap takes 101 to 10000 ms, not '%s'\n",
+                        argv[3]);
+                return 2;
+            }
+            killspawn_slow_reap_ms = (unsigned) ms;
+        }
         printf("=== RTMux Leak Gate (killspawn) ===\n\n[leak]\n");
         test_leak();
         return finish(1);
