@@ -1607,7 +1607,7 @@ if ! awk '
     in_attach && /RTMUX_NODE_CMP\(kap->nd, RTMUX_LOCAL_NODE\)/ && !saw_remote {
         saw_remote = NR
     }
-    in_attach && /\(prps = remote_ipc.prp\)/ { saw_remote_prp = NR }
+    in_attach && /prps = __atomic_load_n\(&remote_ipc.prp,/ { saw_remote_prp = NR }
     in_attach && /\(chp = remote_ipc.chp\)/ { saw_remote_chp = NR }
     in_attach && /goto common;/ && saw_remote && !saw_remote_goto {
         saw_remote_goto = NR

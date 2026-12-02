@@ -324,9 +324,18 @@ int kdecl ksys_connect_attach(thread_t *act,
     }
     /* Check for a remote node. */
     if (RTMUX_NODE_CMP(kap->nd, RTMUX_LOCAL_NODE) != 0) {
-        if ((prps = remote_ipc.prp) == 0 || (chp = remote_ipc.chp) == 0) {
+        /* Read once. The service's process stays allocated up to the pin: this
+         * kernel call is an RCU-sched read section (it has no preemption point
+         * before the pin), and kext_process_destroy waits out a grace period
+         * after it unpublished the process and before it clears the pid and
+         * frees the soul. A service that died since keeps no pin: process_pin
+         * refuses a cleared pid.
+         */
+        prps = __atomic_load_n(&remote_ipc.prp, __ATOMIC_ACQUIRE);
+        if (!prps || (chp = remote_ipc.chp) == 0) {
             CONNECT_ATTACH_RETURN(EREMOTE);
         }
+        inject_remote_pin_window(prpc, prps);
 
         /* Pinned like a local server: a full vector of it is grown with no lock
          * held (CONNECT_ATTACH_REGROW).
