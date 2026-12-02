@@ -1188,6 +1188,23 @@ int kcall_op_thread_ctl(thread_t *act,
         break;
     }
 
+    case RTMUX_TCTL_PTE_SPAN: {
+        struct _pte_span_stats pss;
+
+        if (act->process->cred->info.euid != 0)
+            return EPERM;
+        if (user_slice_init(act, kap->data, sizeof pss, sizeof pss,
+                            USER_SLICE_WR, &in_slice) ||
+            user_slice_copyin(&pss, &in_slice))
+            return EFAULT;
+        r = pte_span_snapshot(&pss, pss.reset != 0);
+        if (r != EOK)
+            return r;
+        if (user_slice_copyout(&in_slice, &pss))
+            return EFAULT;
+        break;
+    }
+
     case RTMUX_TCTL_PERFCOUNT:
     default:
         return EINVAL;

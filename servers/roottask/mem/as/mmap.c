@@ -977,6 +977,12 @@ int as_mmap(pid_t pid,
     }
 
     if (ms_repl.first) {
+        /* Unlike munmap, no split of past-end marks is taken first: a MAP_ELF
+         * tail may have been replaced already (above), and failing here would
+         * leave a hole. An UNMAP that cannot split a mark keeps it whole, so
+         * what remains of the old mapping stays SIGBUS, and the new mapping is
+         * mapped over the rest.
+         */
         r = ms_unmap(pid, adp, &ms_repl, 0);
         if (r != EOK)
             goto fail2;

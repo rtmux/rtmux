@@ -618,11 +618,22 @@ appropriate barrier before or through the atomic operation it uses.
 
 PTE manipulation records `tlb_flush_pending` while the state machine is
 serialized by `as_slock`, then releases that spinlock before waiting for
-remote acknowledgements.  The completion helper performs the local `sfence.vma`,
-sends `IPI_TLB_FLUSH` to every other hart, and waits until each target's
-`pc_tlb_flush_done` counter advances.  The receiver increments that counter
-only after its own `sfence.vma`, so callers may free or recycle page-table
-storage only after the helper returns.
+remote acknowledgements.  Roottask hands `ksys_manipulate` at most one 2 MiB
+region per call (`PTE_OP_PREEMPT`, `EINVAL` otherwise), and the page tables a
+call creates are taken from the allocator before `as_slock` and only installed
+under it (`PTE_RESERVE_MAX`), so one hold covers a bounded walk.  The flush
+helper performs the local `sfence.vma`, sends `IPI_TLB_FLUSH` to the target
+harts, and waits until each target's `pc_tlb_flush_done` counter advances.
+Outside a spawn's load, a MAP that only filled empty slots needs no remote
+flush (the local fence covers it); any other change of a user address space
+flushes the harts whose satp holds it or is about to (`cpu_tlb_flush_adp`,
+reading the `pc_as_adp` and `pc_as_adp_next` that `as_switch` stores around
+its fence and satp write), since a hart in another address space dropped every
+translation of it at its last switch.  Kernel tables and a load's changes that
+cannot wait for its start still flush every hart (`cpu_tlb_flush_complete`).
+The receiver increments that counter only after its own `sfence.vma`, so
+callers may free or recycle page-table storage, or a page they unmapped, only
+after the helper returns.
 
 `mm_mdestroy` takes a process's page directory out of its `address_t` under
 `as_slock` before `cpu_pgdir_free` frees it: a manipulation of that address

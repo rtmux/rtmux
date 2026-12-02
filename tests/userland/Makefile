@@ -166,6 +166,7 @@ INSTALL_BIN = syscall_testing \
               rt-latency/ipc-contention \
               rt-latency/ist-drain-load \
               rt-latency/teardown-span \
+              rt-latency/pte-span \
               lock-rank-stress/lock-rank-stress \
               namespace-roundtrip/namespace-roundtrip
 

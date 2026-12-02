@@ -710,6 +710,14 @@ STUB_OVERRIDES = {
 }
 
 DESIGN_NOTES = {
+    "mprotect": "making a private mapping of a shared object writable copies "
+    "its pages first; no memory for the copy is EAGAIN, and if the undo then "
+    "cannot split the range out again the new protection stays in place and "
+    "the next mprotect of the range makes the copy again",
+    "munmap": "unmapping part of a 2 MiB region that lies wholly past the end "
+    "of a shared object needs a page table to keep the rest marked past the "
+    "end; with none to be had munmap fails with ENOMEM (not a POSIX munmap "
+    "error) and the mapping stays as it was",
     "pthread_mutex_consistent": "clears the inconsistent state an EOWNERDEAD "
     "lock left; an unlock without it makes the mutex ENOTRECOVERABLE",
     "pthread_mutexattr_setrobust": "a robust mutex always locks and unlocks "

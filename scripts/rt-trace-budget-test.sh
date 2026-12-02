@@ -177,7 +177,7 @@ expect_refused_early()
         echo "rt-trace-budget-test: no input was accepted" >&2
         exit 1
     fi
-    grep -q 'give a sched CSV or --teardown-log' "$tmp/err"
+    grep -q 'give a sched CSV, --teardown-log or --pte-span-log' "$tmp/err"
 }
 expect_refused_early
 
@@ -286,5 +286,34 @@ if "${PYTHON:-python3}" "$root/scripts/rt-budgets-check.py" "$tmp/over.md" >/dev
     exit 1
 fi
 "${PYTHON:-python3}" "$root/scripts/rt-budgets-check.py" --schema-only "$tmp/over.md"
+
+# pte-span: one block per kind of call it saw, timer-only, p99 the maximum (the
+# probe keeps maxima); a call over 2 MiB, a loosened limit or a map that did
+# not cover 64 MiB a round, no wake, or a run without its PASS line yields no
+# blocks.
+PTE_OK="pte-span: rounds=2 map_calls=64 map_bytes=134217728 map_max_ns=9000 unmap_calls=64 unmap_max_ns=7000 prealloc_calls=0 prealloc_max_ns=0 longest_len=2097152 limit_len=2097152 wakes=300 wake_late_max_ns=40000"
+printf '%s\npte-span: PASS\n' "$PTE_OK" >"$tmp/pte.log"
+# shellcheck disable=SC2086
+"${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" --pte-span-log "$tmp/pte.log" $COMMON \
+    >"$tmp/pte.md"
+"${PYTHON:-python3}" "$root/scripts/rt-budgets-check.py" "$tmp/pte.md"
+test "$(grep -c '^```rt-budget$' "$tmp/pte.md")" = 3
+test "$(grep -A11 'class: pte span, as_slock hold of one MAP call, 64 MiB mmap' "$tmp/pte.md" |
+        grep -E '^(platform|samples|p99-ns|max-ns): ' | tr '\n' ' ')" = \
+    "platform: qemu-only PB-TIMER-RDTIME samples: 64 max-ns: 9000 p99-ns: 9000 "
+for bad in "s/longest_len=2097152/longest_len=2101248/" \
+           "s/limit_len=2097152/limit_len=4194304/" \
+           "s/map_bytes=134217728/map_bytes=134213632/" \
+           "s/unmap_calls=64/unmap_calls=0/" \
+           "s/wakes=300/wakes=0/" \
+           "s/^pte-span: PASS$/pte-span: FAIL a call covered more than 2 MiB/"; do
+    printf '%s\npte-span: PASS\n' "$PTE_OK" | sed "$bad" >"$tmp/pte-bad.log"
+    # shellcheck disable=SC2086
+    if "${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" --pte-span-log "$tmp/pte-bad.log" \
+        $COMMON >/dev/null 2>&1; then
+        echo "rt-trace-budget-test: pte-span verdict passed with $bad" >&2
+        exit 1
+    fi
+done
 
 echo "rt-trace-budget-test: PASS"

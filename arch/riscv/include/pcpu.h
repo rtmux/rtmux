@@ -190,6 +190,14 @@ struct pcpu {
      */
     struct process_entry *pc_as_next;
 
+    /* The address space as_switch is loading or last loaded, as pc_as_next
+     * and pc_as_prp give its process: stored before the fence and satp write,
+     * and after the switch. A flush of one address space (cpu_tlb_flush_adp)
+     * reads these. Owner hart writes, any hart reads.
+     */
+    const void *pc_as_adp_next;
+    const void *pc_as_adp;
+
     /* Dispatch locks this hart holds (SCHED_LOCK nesting), and the CPUs whose
      * reschedule IPIs it queued meanwhile: send_ipi posts the command bits at
      * once but leaves the SBI call to the outermost SCHED_UNLOCK, so no SBI
@@ -211,7 +219,7 @@ struct pcpu {
      * only.
      */
     uint8_t pc_intr_depth;
-    uint8_t pc_pad[21]; /* keep sizeof(struct pcpu) power-of-two */
+    uint8_t pc_pad[5]; /* keep sizeof(struct pcpu) power-of-two */
 };
 
 #ifndef __cplusplus

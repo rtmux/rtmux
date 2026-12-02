@@ -81,6 +81,39 @@ static int user_fault_past_end(uintptr_t va)
     return va < MAXVA && sv39_past_end(pgdir, va);
 }
 
+/* user_fault_stale — whether a page fault at user va found an entry that now
+ * allows the access, so a local fence is all it needs and the access is
+ * retried. A MAP that only filled empty slots fences just the hart that made
+ * it (ksys_manipulate), and Sv39 lets another hart running the address space
+ * keep the invalid entry it read before. The walk is the read-only one
+ * user_fault_past_end makes; A is set on every user entry and D on every
+ * writable one (prot_to_pte_bits), so an entry that allows the access cannot
+ * fault again once fenced. An S-mode access counts only with SUM set, the one
+ * way the kernel touches user pages (xfer); an S-mode fetch never does.
+ */
+static int user_fault_stale(uintptr_t va, uint64_t scause, uint64_t sstatus)
+{
+    pagetable_t pgdir =
+        (pagetable_t) PA_TO_VA((r_satp() & PTE_PPN_MASK) << PGSHIFT);
+    uint64_t need = PTE_V | PTE_U | PTE_A;
+    pte_t e;
+
+    if ((sstatus & SSTATUS_SPP) &&
+        (!(sstatus & SSTATUS_SUM) || scause == RISCV_EXC_INSN_PAGE_FAULT))
+        return 0;
+    if (scause == RISCV_EXC_INSN_PAGE_FAULT)
+        need |= PTE_X;
+    else if (scause == RISCV_EXC_STORE_PAGE_FAULT)
+        need |= PTE_W | PTE_D;
+    else
+        need |= PTE_R;
+    if (va >= MAXVA || !sv39_lookup_leaf(pgdir, va, NULL, &e) ||
+        (e & need) != need)
+        return 0;
+    sfence_vma();
+    return 1;
+}
+
 /* ===================================================================== *
  * Verbose U-mode fault report — gated on CONFIG_UMODE_VERBOSE_FAULT_REPORT.
  *
@@ -1214,6 +1247,10 @@ void strap_handler_c(CPU_REGISTERS *regs)
     if (RISCV_EXC_IS_PAGE_FAULT(scause)) {
         unsigned cpu = get_cpunum();
         const struct fault_handlers *fh = pcpu_array[cpu].pc_xfer_handlers;
+
+        /* An entry filled since this hart cached it invalid: fence, retry. */
+        if (user_fault_stale(r_stval(), scause, regs->sstatus))
+            return;
         if (fh && fh->fault) {
             uint64_t fault_addr = r_stval();
             if (fault_addr < KERNEL_VIRT_BASE) {

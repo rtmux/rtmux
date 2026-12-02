@@ -1327,6 +1327,7 @@ static void test_sys_kstats(void)
               kstats_get(snap, "tlb.load_icache_max") >= 0 &&
               kstats_get(snap, "tlb.load_over_half") >= 0 &&
               kstats_get(snap, "icache.remote_syncs") >= 0 &&
+              kstats_get(snap, "tlb.remote_extra_targets") >= 0 &&
               kstats_get(snap, "mmapfd.objects") >= 0 &&
               kstats_get(snap, "mmapfd.handoffs") >= 0 &&
               kstats_get(snap, "mmapfd.stranded") >= 0 &&
@@ -1343,7 +1344,7 @@ static void test_sys_kstats(void)
               kstats_get(snap, "mmapfd.private_maps") >= 0 &&
               kstats_get(snap, "mmapfd.private_map_msgs") >=
                   kstats_get(snap, "mmapfd.private_maps") &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 45 +
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 46 +
                               (size_t) rt_heap + (size_t) harts),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");

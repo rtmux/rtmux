@@ -2984,6 +2984,38 @@ report_teardown_span()
         --kernel-git-sha "$git_sha" >"${log}.rt-budget.md"
 }
 
+# report_pte_span LOG: rt-check-instr's pte-span verdict line must be there,
+# and becomes rt-budget blocks in LOG.pte-span.rt-budget.md.
+report_pte_span()
+{
+    local log="$1" summary git_sha qemu_version cfg_hash="unknown"
+
+    summary=$(tr -d '\r' <"$log" | grep -a '^pte-span: rounds=' | tail -n 1)
+    if [ -z "$summary" ]; then
+        echo "  FAIL     ${MODE}: pte-span printed no verdict (skipped or died)"
+        tr -d '\r' <"$log" | grep -a '^pte-span' | tail -n 5
+        return 1
+    fi
+    echo "  $summary"
+    if [ -f .config ]; then
+        if command -v sha256sum >/dev/null 2>&1; then
+            cfg_hash="sha256:$(sha256sum .config | cut -d' ' -f1)"
+        else
+            cfg_hash="sha256:$(shasum -a 256 .config | cut -d' ' -f1)"
+        fi
+    fi
+    qemu_version=$("${QEMU:-qemu-system-riscv64}" --version 2>/dev/null |
+        sed -n '1s/^QEMU emulator version //p')
+    git_sha=${RTMUX_GIT_SHA:-$(git rev-parse --short HEAD 2>/dev/null || printf unknown)}
+    echo "  TRACE    ${log}.pte-span.rt-budget.md"
+    python3 scripts/rt-trace-budget.py --pte-span-log "$log" \
+        --command "scripts/qemu-regress.sh --mode $MODE --timeout $TIMEOUT_BASE --keep-logs" \
+        --config-hash "$cfg_hash" \
+        --target "qemu-system-riscv64 ${qemu_version:-unknown} virt, ${CPUS:-1} vCPU, ${EMU_MEM_MB}M, TCG multi-thread" \
+        --opensbi "QEMU bundled default (-bios ${BIOS:-default})" \
+        --kernel-git-sha "$git_sha" >"${log}.pte-span.rt-budget.md"
+}
+
 # check_hartwatch_reports LOG: neighbour-watchdog verdict. hart-watchdog needs
 # exactly one report, naming the injected hart, at 2000..2500 ms of silence (the
 # stall lasts 3 s, and the report must land within 2.5 s of the last progress);
@@ -3726,6 +3758,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
 
     if [ "$MODE" = "rt-check-instr" ]; then
         report_teardown_span "$log" || return 1
+        report_pte_span "$log" || return 1
     fi
 
     if [ "$MODE" = "soak" ]; then
@@ -3776,6 +3809,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  ELF mapping wholly past EOF is refused[[:space:]]*$' \
             '^  PASS  ELF mapping past EOF leaves its range and neighbours intact[[:space:]]*$' \
             '^  PASS  mprotect copy keeps the pages readable[[:space:]]*$' \
+            '^  PASS  mprotect copy of an unlinked object keeps the pages readable[[:space:]]*$' \
+            '^  PASS  munmap that cannot split a past-end mark keeps it[[:space:]]*$' \
+            '^  PASS  mmap that cannot mark past the end leaves no mark[[:space:]]*$' \
+            '^  PASS  mmap that cannot mark past the end leaves no mark in its first region[[:space:]]*$' \
             '^  PASS  mem_offset length of a physical window ends with it[[:space:]]*$' \
             '^  PASS  mem_offset fails on an unmapped address[[:space:]]*$' \
             '^  PASS  mem_offset fails outside the user address range[[:space:]]*$' \
