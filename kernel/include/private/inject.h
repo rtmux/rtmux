@@ -494,6 +494,15 @@ enum {
  */
 #define INJECT_OP_STALL_COPIER 87
 
+/* STALL_CHAN_DESTROY(pid, ms): the next channel destroy of process pid that
+ * finds a server connection still linked spins for ms milliseconds once it has
+ * taken the connection out of chancons and seen links nonzero, and before it
+ * clears the connection's channel, so the client's last detach can come in
+ * between. No lock is held there. SITE_STATUS reports whether it was taken;
+ * SITE_RELEASE ends it.
+ */
+#define INJECT_OP_STALL_CHAN_DESTROY 88
+
 /* STALL_BLOCK_RELEASE(pid, tid << 32 | ms): the next time thread tid (as
  * pthread_t) of pid blocks through block_release (a mutex, condvar or semaphore
  * wait) and its hart switches to another thread, that hart holds, with its
@@ -584,6 +593,7 @@ enum inject_site {
     STALL_VECTOR_GROW,
     STALL_SEND_LEND,
     STALL_COPIER,
+    STALL_CHAN_DESTROY,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

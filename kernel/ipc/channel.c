@@ -385,6 +385,7 @@ static void chancon_release(process_t *prp, channel_t *chp, unsigned i,
         return;
     }
     master = cop;
+    inject_chan_destroy_window(prp);
     do {
         /* A concurrent client drop clears cop->process: read it once. */
         client = __atomic_load_n(&cop->process, __ATOMIC_RELAXED);

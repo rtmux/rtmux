@@ -181,6 +181,7 @@ static const struct toolbox_applet applets[] = {
      "stall-stop PID MS | stall-send-handoff PID MS | "
      "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "
      "stall-send-lend PID MS | stall-copier PID MS | "
+     "stall-chan-destroy PID MS | "
      "stall-block-release PID TID MS | "
      "block-release-sender PID TID [repair] | "
      "xfer-trace PID | xfer-stats N | "
@@ -3893,6 +3894,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_VECTOR_GROW] = "vector-grow",
             [STALL_SEND_LEND] = "send-lend",
             [STALL_COPIER] = "copier",
+            [STALL_CHAN_DESTROY] = "chan-destroy",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
@@ -4221,6 +4223,12 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "stall-send-handoff")) {
         rc = inject_call(INJECT_OP_STALL_SEND_HANDOFF,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-chan-destroy")) {
+        uint64_t pid, ms;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms))
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_CHAN_DESTROY, pid, ms);
     } else if (argc == 4 && !strcmp(argv[1], "stall-exit-heir")) {
         rc = inject_call(INJECT_OP_STALL_EXIT_HEIR, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));

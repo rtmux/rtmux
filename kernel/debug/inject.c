@@ -268,6 +268,7 @@ static struct {
     [STALL_VECTOR_GROW] = {.pid = -1},
     [STALL_SEND_LEND] = {.pid = -1},
     [STALL_COPIER] = {.pid = -1},
+    [STALL_CHAN_DESTROY] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -968,6 +969,14 @@ void inject_send_handoff_window(const process_t *prp)
 void inject_exit_heir_window(const process_t *prp)
 {
     inject_stall_once(STALL_EXIT_HEIR, prp, NULL);
+}
+
+/* Called by a channel destroy of prp that has taken a server connection out of
+ * chancons and seen it still linked, before it clears the connection's channel.
+ */
+void inject_chan_destroy_window(const process_t *prp)
+{
+    inject_stall_once(STALL_CHAN_DESTROY, prp, NULL);
 }
 
 /* Called by an exiting thread before it marks its slot in the thread vector. */
@@ -1827,6 +1836,9 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_STALL_EXIT_HEIR:
         ret = inject_stall_arm(STALL_EXIT_HEIR, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_CHAN_DESTROY:
+        ret = inject_stall_arm(STALL_CHAN_DESTROY, arg0, arg1);
         break;
     case INJECT_OP_STALL_EXIT_FLAG:
         /* Both or neither: validate the pair before arming either. */
