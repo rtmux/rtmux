@@ -346,6 +346,7 @@ int kill_resolve_child(void);
 int kill_map_child(void);
 void test_kill_map(void);
 void test_kill_create(void);
+void test_kill_create_join(void);
 void test_exec_abandon(void);
 void test_spawn_exec_time(void);
 void test_nanosleep_1ns_storm_hog(void);

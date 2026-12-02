@@ -2493,6 +2493,11 @@ int main(int argc, char *argv[])
         test_kill_create();
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--create-kill-join")) {
+        printf("[kill_during_thread_create_join]\n");
+        test_kill_create_join();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--gauges")) { /* opt-in: just the gauge regressions */
         printf("=== RTMux gauge regressions ===\n\n[gauges]\n");
         test_gauges();

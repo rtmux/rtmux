@@ -269,6 +269,7 @@ static struct {
     [STALL_SEND_LEND] = {.pid = -1},
     [STALL_COPIER] = {.pid = -1},
     [STALL_CHAN_DESTROY] = {.pid = -1},
+    [STALL_FORCE_JOIN] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -977,6 +978,34 @@ void inject_exit_heir_window(const process_t *prp)
 void inject_chan_destroy_window(const process_t *prp)
 {
     inject_stall_once(STALL_CHAN_DESTROY, prp, NULL);
+}
+
+/* The STALL_FORCE_JOIN hold's end test: the held thread is dead. Seen inside
+ * the hold, that is what INJECT_SITE_FORCE_JOIN_DEAD reports; a hold released
+ * or run out first leaves it unset, and a read after the hold could find the
+ * soul already reused.
+ */
+static bool inject_thread_dead(void *arg)
+{
+    if (__atomic_load_n(&((const thread_t *) arg)->state, __ATOMIC_ACQUIRE) !=
+        STATE_DEAD)
+        return false;
+    atomic_store_explicit(&stall_site[STALL_FORCE_JOIN].finished, true,
+                          memory_order_release);
+    return true;
+}
+
+/* Called by force_ready for a thread it read waiting for a thread, before it
+ * takes vec_slock to claim that wait. A caller inside thread_destroy holds the
+ * thread's destroy claim, which its self-reap waits for before it can die: that
+ * one is passed over, and the stall stays armed for the next.
+ */
+void inject_force_join_window(const thread_t *thp)
+{
+    if (__atomic_load_n(&thp->destroy_claim, __ATOMIC_ACQUIRE))
+        return;
+    (void) inject_stall_pred(STALL_FORCE_JOIN, thp->process->pid, NULL, NULL,
+                             inject_thread_dead, (void *) thp);
 }
 
 /* Called by an exiting thread before it marks its slot in the thread vector. */
@@ -1840,6 +1869,9 @@ void kext_debug_inject(void *data)
     case INJECT_OP_STALL_CHAN_DESTROY:
         ret = inject_stall_arm(STALL_CHAN_DESTROY, arg0, arg1);
         break;
+    case INJECT_OP_STALL_FORCE_JOIN:
+        ret = inject_stall_arm(STALL_FORCE_JOIN, arg0, arg1);
+        break;
     case INJECT_OP_STALL_EXIT_FLAG:
         /* Both or neither: validate the pair before arming either. */
         if (!inject_stall_args_valid(arg0, arg1 & 0xffffffffU) ||
@@ -2053,6 +2085,9 @@ void kext_debug_inject(void *data)
                 memory_order_acquire);
         else if (arg0 == INJECT_SITE_COPIER_CANCELLED)
             ret = inject_copier_was_cancelled();
+        else if (arg0 == INJECT_SITE_FORCE_JOIN_DEAD)
+            ret = atomic_load_explicit(&stall_site[STALL_FORCE_JOIN].finished,
+                                       memory_order_acquire);
         else if (arg0 == INJECT_SITE_IMTO_RELEASED)
             ret = atomic_load_explicit(
                 &stall_site[STALL_IMTO_BOUNCE].released_seen,

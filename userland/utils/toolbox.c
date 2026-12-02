@@ -181,7 +181,7 @@ static const struct toolbox_applet applets[] = {
      "stall-stop PID MS | stall-send-handoff PID MS | "
      "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "
      "stall-send-lend PID MS | stall-copier PID MS | "
-     "stall-chan-destroy PID MS | "
+     "stall-chan-destroy PID MS | stall-force-join PID MS | "
      "stall-block-release PID TID MS | "
      "block-release-sender PID TID [repair] | "
      "xfer-trace PID | xfer-stats N | "
@@ -3895,6 +3895,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_SEND_LEND] = "send-lend",
             [STALL_COPIER] = "copier",
             [STALL_CHAN_DESTROY] = "chan-destroy",
+            [STALL_FORCE_JOIN] = "force-join",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
@@ -3902,6 +3903,7 @@ static int applet_inject(int argc, char **argv)
             [INJECT_SITE_RECHECK_RELEASED] = "recheck-released",
             [INJECT_SITE_IRQ_DISPATCH_RELEASED] = "irq-dispatch-released",
             [INJECT_SITE_COPIER_CANCELLED] = "copier-cancelled",
+            [INJECT_SITE_FORCE_JOIN_DEAD] = "force-join-dead",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -4229,6 +4231,12 @@ static int applet_inject(int argc, char **argv)
         if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms))
             return 2;
         rc = inject_call(INJECT_OP_STALL_CHAN_DESTROY, pid, ms);
+    } else if (argc == 4 && !strcmp(argv[1], "stall-force-join")) {
+        uint64_t pid, ms;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms))
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_FORCE_JOIN, pid, ms);
     } else if (argc == 4 && !strcmp(argv[1], "stall-exit-heir")) {
         rc = inject_call(INJECT_OP_STALL_EXIT_HEIR, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));

@@ -70,6 +70,11 @@
 #define KILL_CREATE_STALL_MS KB_STR(KILL_CREATE_STALL_MS_N)
 #define KILL_CREATE_STALL_NS (KILL_CREATE_STALL_MS_N * 1000000ULL)
 #define KILL_CREATE_ROUNDS 5
+/* The longest a kill's wake of the held creator waits for it to die. */
+#define KILL_CREATE_JOIN_MS_N 3000
+#define KILL_CREATE_JOIN_MS KB_STR(KILL_CREATE_JOIN_MS_N)
+#define KILL_CREATE_JOIN_NS (KILL_CREATE_JOIN_MS_N * 1000000ULL)
+#define KILL_CREATE_JOIN_ROUNDS 6
 #define KB_STR_(x) #x
 #define KB_STR(x) KB_STR_(x)
 
@@ -730,26 +735,30 @@ int kill_create_once_child(void)
  * over. With /bin/inject runs ending during the hold, as site-wait does, the
  * kill was only carried out once the create had finished, and the window was
  * never reached.
+ *
+ * With join_stall, a kill's wake of the creator waiting in the create is held
+ * too (STALL_FORCE_JOIN); returns whether the creator died inside that hold.
  */
-static void test_kill_during_create(void)
+static bool kill_during_create(const char *name, bool join_stall)
 {
-    const char *name = "kill_during_thread_create";
     char *argv[] = {"syscall_testing", "--create-once-child", NULL};
-    const uint64_t limit = KILL_CREATE_STALL_NS + KILL_BUSY_LIMIT_NS;
+    const uint64_t limit = KILL_CREATE_STALL_NS + KILL_BUSY_LIMIT_NS +
+                           (join_stall ? KILL_CREATE_JOIN_NS : 0);
     struct stall_watch watch = {.pid = -1, .events = -1, .release = -1};
     posix_spawn_file_actions_t fa;
     int go[2], status = 0, reaped;
     char pidarg[16], detail[128];
     pid_t pid = -1;
     uint64_t t0, waited;
+    bool held = false;
 
     if (inject_run("alloc-status", NULL, NULL) != 0) {
         test_skip(name, "fault injection unavailable");
-        return;
+        return false;
     }
     if (pipe(go) != 0 || fcntl(go[1], F_SETFD, FD_CLOEXEC) == -1) {
         test_fail(name, "pipe failed");
-        return;
+        return false;
     }
     if (posix_spawn_file_actions_init(&fa) != 0 ||
         posix_spawn_file_actions_adddup2(&fa, go[0], 3) != 0 ||
@@ -760,7 +769,7 @@ static void test_kill_during_create(void)
     if (pid == -1) {
         test_fail(name, "spawn failed");
         (void) close(go[1]);
-        return;
+        return false;
     }
     (void) snprintf(pidarg, sizeof pidarg, "%d", (int) pid);
     /* A victim that died before reading its byte must fail the case, not
@@ -768,6 +777,8 @@ static void test_kill_during_create(void)
      */
     (void) signal(SIGPIPE, SIG_IGN);
     if (inject_run("stall-thread-create", pidarg, KILL_CREATE_STALL_MS) != 0 ||
+        (join_stall &&
+         inject_run("stall-force-join", pidarg, KILL_CREATE_JOIN_MS) != 0) ||
         stall_watch_start(&watch, "thread-create") != 0 ||
         write(go[1], "G", 1) != 1 || !stall_watch_entered(&watch)) {
         test_fail(name, "the victim never reached the held thread create");
@@ -794,11 +805,25 @@ static void test_kill_during_create(void)
         (void) kill(pid, SIGKILL);
         (void) kb_reap(pid, &status, KILL_BUSY_OUTLIVE_NS);
     }
+
+    /* Held means the stalled wake was still waiting when the creator died: a
+     * hold that only ran out proves nothing.
+     */
+    held = join_stall &&
+           inject_run("site-status", "force-join-dead", NULL) == 0;
 out:
     (void) close(go[1]);
     (void) signal(SIGPIPE, SIG_DFL);
     stall_watch_finish(&watch);
     (void) inject_run("site-release", "thread-create", NULL);
+    if (join_stall)
+        (void) inject_run("site-release", "force-join", NULL);
+    return held;
+}
+
+static void test_kill_during_create(void)
+{
+    (void) kill_during_create("kill_during_thread_create", false);
 }
 
 /* --create-kill: the case, as a debug-inject stage. */
@@ -806,6 +831,34 @@ void test_kill_create(void)
 {
     for (int i = 0; i < KILL_CREATE_ROUNDS; i++)
         test_kill_during_create();
+}
+
+/* The case again, with the kill's wake of the creator, which waits in the
+ * create for its new thread to start, held until the creator has died: another
+ * waker ends that wait first (the new thread, or a second kill pass), the
+ * creator runs and reaps itself, and the held wake must then leave it alone.
+ * Readied again, the creator ran on in user mode once it had been freed, in an
+ * address space already gone, and its faults were charged to whichever process
+ * had the freed process_t next (a debug kernel now stops at the first such
+ * fault). A round whose only wake comes from the kill's own destroy pass, which
+ * holds the creator's destroy claim, is not held; one round in all must be. A
+ * plain round afterwards must still be reaped as SIGKILL.
+ */
+void test_kill_create_join(void)
+{
+    char detail[64];
+    int held = 0;
+
+    for (int i = 0; i < KILL_CREATE_JOIN_ROUNDS; i++)
+        held += kill_during_create("kill_during_thread_create_join", true);
+    (void) snprintf(detail, sizeof detail, "held in %d of %d rounds", held,
+                    KILL_CREATE_JOIN_ROUNDS);
+    printf("  INFO  kill_during_thread_create_join: %s\n", detail);
+    check(held > 0,
+          "kill_during_thread_create_join: a kill's wake of the waiting "
+          "creator was held",
+          detail);
+    test_kill_during_create();
 }
 
 /* --map-kill: the debug-inject stage's case alone. */

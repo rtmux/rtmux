@@ -359,8 +359,15 @@ retry:
             wake_joiner = 1;
         }
         kspinlock_unlock(&prp->vec_slock);
-        if (wake_joiner)
-            force_ready(joiner, EINVAL);
+
+        /* The link is this call's: ready the joiner itself, as an exit does
+         * (thread_destroy). A force_ready finds the link gone and leaves the
+         * wake to whoever took it.
+         */
+        if (wake_joiner) {
+            kcall_err(joiner, EINVAL);
+            ready(joiner);
+        }
         tthread_unpin(joiner);
     }
 

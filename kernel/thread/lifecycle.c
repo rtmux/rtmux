@@ -1541,7 +1541,13 @@ int rdecl thread_create(thread_t *act,
         SETKSTATUS(act, tid + 1);
         thp->join = act;
         act->debug_join_tid = (pthread_t) (thp->tid + 1);
-        act->state = STATE_WAITTHREAD;
+
+        /* Released: a force_ready that reads the wait (a kill) reads blocked_on
+         * after it, behind a fence, and must find this create's thread there.
+         * Seen without it, the creator was readied with no claim on the link,
+         * and then again by the new thread as it started: queued twice.
+         */
+        __atomic_store_n(&act->state, STATE_WAITTHREAD, __ATOMIC_RELEASE);
         _TRACE_TH_EMIT_STATE(act, WAITTHREAD);
         block_and_ready(thp);
     } else {

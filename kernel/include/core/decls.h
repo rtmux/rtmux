@@ -512,6 +512,7 @@ void inject_stop_window(const thread_t *thp);
 void inject_exit_heir_window(const process_t *prp);
 void inject_exit_flag_window(const process_t *prp);
 void inject_chan_destroy_window(const process_t *prp);
+void inject_force_join_window(const thread_t *thp);
 void inject_vector_grow_window(const vector_t *vec);
 void inject_send_handoff_window(const process_t *prp);
 void inject_send_lend_window(const process_t *prp);
@@ -732,6 +733,10 @@ static inline void inject_exit_flag_window(const process_t *prp)
 static inline void inject_chan_destroy_window(const process_t *prp)
 {
     (void) prp;
+}
+static inline void inject_force_join_window(const thread_t *thp)
+{
+    (void) thp;
 }
 static inline void inject_vector_grow_window(const vector_t *vec)
 {

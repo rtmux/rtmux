@@ -891,7 +891,9 @@ if ! grep -q 'thread_join_wait_ready(joiner)' kernel/sched/thread.c ||
        in_join && /RTMUX_ITF_WAIT_PENDING/ { saw_wait = NR }
        in_join && /cpu_smp_mb\(\);/ { saw_mb = NR }
        in_join && /kspinlock_lock\(&prp->vec_slock\);/ { saw_lock = NR }
-       in_join && /if \(!lost && target->join == thp\)/ { saw_guard = NR }
+       # The link belongs to this call only while it still names thp and no wake
+       # has moved the count since the wait was read.
+       in_join && /lost = moved \|\| target->join != thp;/ { saw_guard = NR }
        in_join && /target->join = NULL;/ {
            saw_clear = NR
        }
@@ -1908,7 +1910,9 @@ if ! awk '
 	    in_detach && /thp->join = NULL;/ { saw_clear = NR }
 	    in_detach && /wake_joiner = 1;/ { saw_owned = NR }
 	    in_detach && /if \(wake_joiner\)/ { saw_wake_guard = NR }
-	    in_detach && /force_ready\(joiner, EINVAL\)/ { saw_wake = NR }
+	    # The link taker readies the joiner itself, as thread_destroy does: a
+	    # force_ready would find the link gone and leave the wake to it.
+	    in_detach && /^[[:space:]]*ready\(joiner\);/ { saw_wake = NR }
 	    in_detach && /tthread_unpin\(joiner\)/ { saw_unpin = NR }
 	    in_detach && /thread_destroy\(thp\)/ { saw_destroy = NR }
 	    in_detach && /^}/ { in_detach = 0 }

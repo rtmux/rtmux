@@ -354,6 +354,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A SIGKILL while a thread create is held between publishing the thread and
     # its first run must reap the victim.
     stage suite --create-kill
+    # A kill's wake of that creator, held until another waker has readied it
+    # and it has started to reap itself, must not ready it again.
+    stage suite --create-kill-join
     # An exec given up in its first step must leave the caller able to start
     # threads and exec.
     stage suite --exec-abandon
