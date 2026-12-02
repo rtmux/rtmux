@@ -1471,16 +1471,33 @@ struct fault_info {
  * roottask's as_fault touches info->vaddr / info->sigcode; info->prp is
  * declared as "void *" here (it's a kernel-allocated process_t that roottask
  * cannot deref anyway). The kernel side has its own typedef-via-process_t
- * earlier — this is the shared-layout mirror. See the gated declaration higher
- * up.
+ * earlier — this is the shared-layout mirror, which the kernel sees as struct
+ * fault_info_shared and checks against its own below; make check-kcall-layouts
+ * compares the two in the built kernel and roottask.
  */
-#ifndef KERNEL_INTERNAL
-struct fault_info {
+#ifdef KERNEL_INTERNAL
+#define FAULT_INFO_SHARED fault_info_shared
+#else
+#define FAULT_INFO_SHARED fault_info
+#endif
+struct FAULT_INFO_SHARED {
     void *prp;
     uintptr_t vaddr;
     unsigned sigcode;
     struct cpu_fault_info cpu;
 };
+#undef FAULT_INFO_SHARED
+#ifdef KERNEL_INTERNAL
+#define FAULT_INFO_SAME(m)                                  \
+    (__builtin_offsetof(struct fault_info, m) ==            \
+         __builtin_offsetof(struct fault_info_shared, m) && \
+     sizeof(((struct fault_info *) 0)->m) ==                \
+         sizeof(((struct fault_info_shared *) 0)->m))
+_Static_assert(sizeof(struct fault_info) == sizeof(struct fault_info_shared) &&
+                   FAULT_INFO_SAME(prp) && FAULT_INFO_SAME(vaddr) &&
+                   FAULT_INFO_SAME(sigcode) && FAULT_INFO_SAME(cpu),
+               "struct fault_info differs between the kernel and roottask");
+#undef FAULT_INFO_SAME
 #endif
 
 #endif /* _KERNEL_OBJECTS_H */

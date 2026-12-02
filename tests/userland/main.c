@@ -1471,6 +1471,12 @@ int main(int argc, char *argv[])
         test_debug_attach_flags();
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--query-object-buffer")) {
+        printf("[query_object_buffer]\n");
+        /* The debug-inject stage: the child must get its capability. */
+        test_query_object_buffer(true);
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--kcall-flag-table")) {
         printf("[kcall_flag_table]\n");
         /* The debug-inject stage: the private rows must run; the public
@@ -2030,6 +2036,8 @@ int main(int argc, char *argv[])
         return capgate_child_keydata();
     if (argc == 2 && !strcmp(argv[1], "--pa-sizes-cap-child"))
         return capgate_child_pa_sizes();
+    if (argc == 2 && !strcmp(argv[1], "--query-buffer-cap-child"))
+        return capgate_child_query_buffer();
     if (argc == 3 && !strcmp(argv[1], "--debug-attach-cap-child"))
         return capgate_child_debug_attach(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--flag-table-cap-child"))

@@ -94,7 +94,8 @@ void *nano_query(unsigned type,
                  unsigned index2,
                  unsigned *next,
                  void *objbuf,
-                 size_t objsize);
+                 size_t objsize,
+                 int *err);
 int rdecl force_ready(thread_t *thp, unsigned err);
 int rdecl force_ready_wait(thread_t *thp, unsigned err, uint32_t wake_seq);
 int rdecl force_ready_claimed(thread_t *thp, unsigned err);

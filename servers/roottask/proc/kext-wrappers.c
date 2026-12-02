@@ -253,7 +253,8 @@ struct kcall_args_query_object {
  *   objbuf  : optional buffer that receives an object snapshot
  *   objsize : size of objbuf, in bytes
  * Return value: the kernel-VA object pointer, or NULL when iteration
- *   is exhausted.
+ *   is exhausted, or NULL with errno set when the call failed (ERANGE: objbuf
+ *   too small for an interrupt snapshot).
  */
 void *query_object(unsigned type,
                    unsigned index1,
@@ -264,6 +265,8 @@ void *query_object(unsigned type,
                    size_t objsize)
 {
     struct kcall_args_query_object data;
+    long ret;
+
     data.type = type;
     data.index1 = index1;
     data.subtype = subtype;
@@ -272,7 +275,13 @@ void *query_object(unsigned type,
     data.objbuf = objbuf;
     data.objsize = objsize;
     data.restarts = 0;
-    return (void *) syscall_priv(__KSYS_PRIV_QUERY_OBJECT, &data);
+    ret = syscall_priv(__KSYS_PRIV_QUERY_OBJECT, &data);
+    /* A kernel address is negative as a long too, but never this close to 0. */
+    if (ret < 0 && ret >= -4095) {
+        errno = (int) -ret;
+        return NULL;
+    }
+    return (void *) ret;
 }
 
 /* query_object_done — clear process_t.querying for "pid" so a pending

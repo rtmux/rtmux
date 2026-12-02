@@ -42,6 +42,7 @@
 
 #include "../../kernel/include/private/kstats.h"
 #include "../../kernel/include/private/priv-calls.h"
+#include "../../kernel/include/query.h"
 #include "test.h"
 
 /* Try to connect to a gated global channel from a fresh child that holds no
@@ -975,6 +976,144 @@ static void test_pa_sizes_flags(void)
         break;
     default:
         test_fail("pa sizes flags", "child returned unexpected status");
+    }
+}
+
+/* This private ABI mirrors roottask's query_object call. */
+struct query_object_test_args {
+    unsigned type;
+    unsigned index1;
+    int subtype;
+    unsigned index2;
+    unsigned *next;
+    void *objbuf;
+    size_t objsize;
+    unsigned restarts;
+};
+
+static long query_object_call(unsigned type,
+                              unsigned index1,
+                              int subtype,
+                              unsigned *next,
+                              void *buf,
+                              size_t size)
+{
+    struct query_object_test_args a = {
+        .type = type,
+        .index1 = index1,
+        .subtype = subtype,
+        .next = next,
+        .objbuf = buf,
+        .objsize = size,
+    };
+
+    return syscall_priv(__KSYS_PRIV_QUERY_OBJECT, &a);
+}
+
+/* Child fixture for test_query_object_buffer. Returns EXIT_SUCCESS,
+ * TC_EXIT_SKIP without fault injection, 2 if the grant failed, 3 if a short
+ * buffer for an interrupt snapshot did not fail with ERANGE, 4 if a whole one
+ * found no attachment, 5 if a thread copy wrote past the thread.
+ */
+int capgate_child_query_buffer(void)
+{
+    static unsigned char buf[16384];
+    char pidarg[16];
+    unsigned id = 0;
+    long rc;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    if (inject_run("grant-cap", pidarg, "process") != 0)
+        return 2;
+
+    /* The clock's attachment is always there. A buffer too small for its
+     * snapshot is an error, not the end of the list.
+     */
+    rc = query_object_call(_QUERY_INTERRUPT, 0, 0, &id, buf, 8);
+    if (rc != -ERANGE) {
+        printf("query short buffer: returned %ld, not -ERANGE\n", rc);
+        return 3;
+    }
+    id = 0;
+    rc = query_object_call(_QUERY_INTERRUPT, 0, 0, &id, buf, 1024);
+    if (rc == 0 || (rc < 0 && rc >= -4095)) {
+        printf("query whole buffer: returned %ld\n", rc);
+        return 4;
+    }
+
+    /* A copy takes no more than the object has, whatever the buffer size. */
+    memset(buf, 0x5a, sizeof buf);
+    rc = query_object_call(_QUERY_PROCESS, (unsigned) getpid(),
+                           _QUERY_PROCESS_THREADS, NULL, buf, sizeof buf);
+    if (rc == 0 || (rc < 0 && rc >= -4095)) {
+        printf("query own thread: returned %ld\n", rc);
+        return 5;
+    }
+    /* The thread's first word, its list link or flags, is not the canary in
+     * every byte: something was copied. Its size is not known here, so the
+     * canary is checked past 8 KiB, which no thread_t reaches.
+     */
+    if (buf[0] == 0x5a && buf[1] == 0x5a && buf[2] == 0x5a && buf[3] == 0x5a &&
+        buf[4] == 0x5a && buf[5] == 0x5a && buf[6] == 0x5a && buf[7] == 0x5a) {
+        printf("query own thread: nothing copied\n");
+        return 5;
+    }
+    for (size_t i = sizeof buf / 2; i < sizeof buf; ++i) {
+        if (buf[i] != 0x5a) {
+            printf("query own thread: byte %zu of %zu written\n", i,
+                   sizeof buf);
+            return 5;
+        }
+    }
+    return EXIT_SUCCESS;
+}
+
+/* query_object, the private call roottask's procfs reads interrupt snapshots
+ * through, in a child given the process capability. With require_private, a
+ * child that cannot get it fails instead of skipping.
+ */
+void test_query_object_buffer(bool require_private)
+{
+    char *argv[] = {"syscall_testing", "--query-buffer-cap-child", NULL};
+    int status, result;
+    pid_t pid;
+
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL)) {
+        test_fail("query object buffer", "child did not start");
+        return;
+    }
+    result = cap_child_reap(pid, &status);
+    if (result != 1 || !WIFEXITED(status)) {
+        test_fail("query object buffer", "child did not exit normally");
+        return;
+    }
+    switch (WEXITSTATUS(status)) {
+    case EXIT_SUCCESS:
+        check(true, "query object buffer", "");
+        break;
+    case TC_EXIT_SKIP:
+        if (require_private)
+            test_fail("query object buffer", "fault injection unavailable");
+        else
+            test_skip("query object buffer", "fault injection unavailable");
+        break;
+    case 2:
+        test_fail("query object buffer", "process capability grant failed");
+        break;
+    case 3:
+        test_fail("query object buffer",
+                  "short interrupt snapshot buffer not refused with ERANGE");
+        break;
+    case 4:
+        test_fail("query object buffer", "whole snapshot buffer found nothing");
+        break;
+    case 5:
+        test_fail("query object buffer", "thread copy wrote past the thread");
+        break;
+    default:
+        test_fail("query object buffer", "child returned unexpected status");
     }
 }
 
@@ -3434,6 +3573,7 @@ void test_capgate(void)
     test_keydata_unknown_op();
     test_keydata_cap_holder();
     test_pa_sizes_flags();
+    test_query_object_buffer(false);
     test_debug_attach_flags();
     test_debug_flag_status();
     test_debug_flag_stale_thread();

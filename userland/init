@@ -323,6 +323,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # The private flag-bearing kcalls refuse each undefined bit alone with
     # EINVAL and leave the kernel object counts as they were.
     stage suite --kcall-flag-table
+    # A buffer too small for an interrupt snapshot gets an error from
+    # query_object, and an object copy stops at the object's end.
+    stage suite --query-object-buffer
     # A server thread that acts late on a receive id must not reach the
     # request that is blocked under the same id by then.
     stage suite --rcvid-reuse
