@@ -664,12 +664,13 @@ int gauge_child(int argc, char **argv)
 
 /* A server thread: answer every message at once until the channel is destroyed.
  * With held set, answer none: park the first rcvid in *held and fail it once
- * stop is raised.
+ * stop is raised, or acknowledge its UNBLOCK notification when requested.
  */
 struct srv {
     int chid;
     atomic_int *held;
     atomic_int stop;
+    int unblock, unblocked;
 };
 
 static void *srv_thread(void *arg)
@@ -692,8 +693,20 @@ static void *srv_thread(void *arg)
         }
         if (sv->held) {
             atomic_store(sv->held, rcvid);
-            while (!atomic_load(&sv->stop))
-                sleep_ms(1);
+            if (sv->unblock) {
+                struct _notification n;
+                uint64_t ns = (uint64_t) ACK_TIMEOUT_MS * 1000000;
+
+                (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE,
+                                       NULL, &ns, NULL);
+                sv->unblocked = msg_receive_notification(sv->chid, &n, sizeof n,
+                                                         NULL) == 0 &&
+                                n.code == _NOTIFICATION_CODE_UNBLOCK &&
+                                n.value.sival_int == rcvid;
+            } else {
+                while (!atomic_load(&sv->stop))
+                    sleep_ms(1);
+            }
             (void) msg_error(rcvid, EINTR);
             return NULL;
         }
@@ -735,6 +748,54 @@ static int reaped_clean(pid_t pid)
 
     return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
            WEXITSTATUS(status) == EXIT_SUCCESS;
+}
+
+/* CONFIG_DEBUG_INJECT holds the child's _PROC_EXIT transfer claim until the
+ * second teardown pass defers it. Reaping must finish once the claim is gone.
+ * The status query makes an ordinary (uninjected) exit fail this fixture.
+ */
+static void test_exit_unblock(int fd)
+{
+    char pidarg[16];
+    char *argv[] = {"inject", "defer-exit", NULL};
+    uint64_t ns = (uint64_t) ACK_TIMEOUT_MS * 1000000;
+    pid_t pid, got = -1;
+    int status = 0, wait_error = 0;
+    long process0;
+
+    if (access("/bin/inject", X_OK) != 0) {
+        test_skip("exit-unblock", "needs CONFIG_DEBUG_INJECT");
+        return;
+    }
+    process0 = gauge_stable(fd, "soul.process.used");
+    if (posix_spawn(&pid, "/bin/inject", NULL, NULL, argv, NULL) != 0) {
+        test_fail("exit-unblock fixture", "spawn inject");
+        return;
+    }
+    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL, &ns,
+                        NULL) != -1) {
+        got = waitpid(pid, &status, 0);
+        wait_error = errno;
+        (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    } else {
+        wait_error = errno;
+    }
+    if (got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+        test_skip("exit-unblock", "needs SMP_MSGOPT");
+        return;
+    }
+    check(
+        got == pid && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS,
+        "waitpid after deferred _PROC_EXIT",
+        got == -1 ? strerror(wait_error) : "unexpected child status");
+    snprintf(pidarg, sizeof pidarg, "%d", (int) pid);
+    check(inject_run("exit-status", pidarg, NULL) == 0,
+          "exit-unblock second pass deferred",
+          "transfer claim did not defer teardown");
+    if (got != pid)
+        (void) kill(pid, SIGKILL);
+    gauge_check(fd, "exit after deferred second pass", "soul.process.used",
+                process0);
 }
 
 /* A multi-thread client detaches and re-attaches a coid while its siblings
@@ -782,11 +843,14 @@ static void test_detach_race(int fd)
 }
 
 /* A process killed while its thread waits in a timed MsgSend (reply timeout
- * armed) must free that timer, not crash or leak it.
+ * armed) must free that timer, not crash or leak it. A live CHF_UNBLOCK
+ * server must still receive the request's UNBLOCK notification during teardown.
  */
-static void test_timed_send_kill(int fd)
+static void test_timed_send_kill(int fd, int unblock)
 {
-    struct srv sv = {.chid = channel_create(0)};
+    struct srv sv = {
+        .chid = channel_create(unblock ? RTMUX_FLG_CHF_UNBLOCK : 0),
+        .unblock = unblock};
     atomic_int held = 0;
     pthread_t th;
     long timer0, process0;
@@ -817,6 +881,9 @@ static void test_timed_send_kill(int fd)
           "child was not reaped after SIGKILL");
     atomic_store(&sv.stop, 1);
     (void) pthread_join(th, NULL);
+    if (unblock)
+        check(sv.unblocked, "SIGKILL delivers UNBLOCK to a live server",
+              "missing UNBLOCK notification for the blocked request");
     (void) channel_destroy(sv.chid);
     gauge_check(fd, "SIGKILL in a timed MsgSend", "soul.timer.used", timer0);
     gauge_check(fd, "SIGKILL in a timed MsgSend", "soul.process.used", process0);
@@ -939,10 +1006,12 @@ void test_gauges(void)
         test_fail("gauges open /sys/kstats", strerror(errno));
         return;
     }
+    test_exit_unblock(fd);
     test_pipe_gauge(fd);
     test_spawn_gauge(fd);
     test_reap_races(fd);
-    test_timed_send_kill(fd);
+    test_timed_send_kill(fd, 0);
+    test_timed_send_kill(fd, 1);
     test_detach_race(fd);
     (void) close(fd);
 }

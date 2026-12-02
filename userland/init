@@ -222,6 +222,9 @@ if test "$rtmux_run" = "debug-inject"; then
         /bin/pipe &
     fi
     stage waitfor /dev/pipe 10
+    # The last _PROC_EXIT thread survives a deferred second pass; live servers
+    # still receive UNBLOCK when a client is killed.
+    stage suite --gauges
     stage suite --mutex-waiting-republish
     # An interrupt or a cancel that lost the race with the wakeup must leave
     # the woken thread alone.
