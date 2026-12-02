@@ -804,6 +804,86 @@ p99-ns: 2200
 histogram-artifact: build/lkl-logs/rt-check-instr-1.log.rt-budget.md
 ```
 
+### Page-table holds per 2 MiB region
+
+Roottask changes a process's page tables through `__KSYS_PRIV_MANIPULATE`,
+which holds the global `as_slock` with interrupts off. A call used to cover the
+whole range it was given, so a 64 MiB mmap was one hold for the whole walk.
+Roottask now issues one call per 2 MiB region (`PTE_OP_PREEMPT` in
+`servers/roottask/mem/mm-pte.c`) and the kernel refuses a call that crosses one
+(`kernel/ext/manipulate.c`), so one hold covers at most 512 leaf entries. The
+page tables a call needs are counted under the lock, allocated with it dropped,
+and installed under it; the count is a hold of its own (PREALLOC). A change
+that needs a remote flush targets only the harts running the address space.
+
+Under `CONFIG_INSTRUMENTATION` the kernel times every hold by operation and
+`/bin/pte-span` reads the maxima through `RTMUX_TCTL_PTE_SPAN` in the rt-check
+sequence: five rounds of mapping and unmapping 64 MiB of anonymous memory while
+a thread above it sleeps 1 ms at a time and records how late it wakes. The
+probe fails if any call covered more than 2 MiB or a round mapped less than
+64 MiB; `scripts/rt-trace-budget.py --pte-span-log` checks the verdict line
+again before it writes the blocks below. On a kernel without the counters the
+probe prints SKIP.
+
+The waker is not pinned, and pinning the probe would not place the holds:
+roottask issues the calls from its own threads. On more than one hart the waker
+can run on another hart than the one in a hold, so the lateness is a figure for
+the whole guest and bounds nothing about the delay on the holding hart. The
+per-hold maxima are the measurement of that.
+
+Measured with rt-check-instr at CPUS=4 on a local host running other guests
+(load average 37 to 43): the longest MAP hold was 39.6 us and the longest
+UNMAP hold 110.6 us over 160 calls each, every call 2 MiB at most. A second
+run under heavier load (load average 47) gave 554.9 us and 61.5 us. The
+waker's lateness, 14.1 ms and 29.6 ms, is more than fifty times the longest
+hold of its run and tracks the host load rather than the holds. The tree before this change
+has no counters, so there is no before figure; its one hold per range grew
+with the range. These are QEMU TCG figures and no `budget-ns` is asserted.
+No PREALLOC hold was recorded: the probe's tables survive from its first
+round, so no call needed a new one.
+
+```rt-budget
+class: pte span, as_slock hold of one MAP call, 64 MiB mmap
+command: scripts/qemu-regress.sh --mode rt-check-instr --timeout 2400 --keep-logs
+config-hash: sha256:9ac375ca5bc53ce8405e903d13f1d5dda726c15e4055006bbf641f38b1c986f5
+target: qemu-system-riscv64 11.0.0 virt, 4 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: build 1 plus this change
+samples: 160
+max-ns: 39600
+p99-ns: 39600
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.pte-span.rt-budget.md
+```
+
+```rt-budget
+class: pte span, as_slock hold of one UNMAP call, 64 MiB munmap
+command: scripts/qemu-regress.sh --mode rt-check-instr --timeout 2400 --keep-logs
+config-hash: sha256:9ac375ca5bc53ce8405e903d13f1d5dda726c15e4055006bbf641f38b1c986f5
+target: qemu-system-riscv64 11.0.0 virt, 4 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: build 1 plus this change
+samples: 160
+max-ns: 110600
+p99-ns: 110600
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.pte-span.rt-budget.md
+```
+
+```rt-budget
+class: pte span, 1 ms waker lateness over a 64 MiB mmap, munmap
+command: scripts/qemu-regress.sh --mode rt-check-instr --timeout 2400 --keep-logs
+config-hash: sha256:9ac375ca5bc53ce8405e903d13f1d5dda726c15e4055006bbf641f38b1c986f5
+target: qemu-system-riscv64 11.0.0 virt, 4 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: build 1 plus this change
+samples: 9437
+max-ns: 14103300
+p99-ns: 14103300
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.pte-span.rt-budget.md
+```
+
 The pending-send lend (`channel_lend_pending`, run when a message send or a
 notification queues with no receiver waiting, and by a priority walk that
 reaches a SEND-blocked thread) walks the channel process's thread vector

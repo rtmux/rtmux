@@ -22,6 +22,7 @@
 #include <sv39-lookup.h>
 #include <stdatomic.h>
 
+
 /* Cross-boundary remapping for roottask-resident dependencies. */
 #define restrict_proc (*kext_restrict_proc_pp)
 #define pgtbl_list (*kext_pgtbl_list_pp)
@@ -77,14 +78,19 @@ int cpu_pte_attr(paddr_t pa, paddr_t len, uint64_t *attr)
  * tlb.remote_shootdowns).
  */
 _Atomic uint64_t tlb_remote_shootdowns;
+/* The other harts those shootdowns went to beyond the first of each (kstat
+ * tlb.remote_extra_targets): one counter, so a sample cannot pair one
+ * shootdown's count with another's harts.
+ */
+_Atomic uint64_t tlb_remote_extra_targets;
 
 /* Flush this hart's TLB and those of the other online harts, all of them when
- * only is NULL, else those whose current address space is the process only, and
- * wait for them.
+ * only and only_adp are NULL, else those whose current address space is the
+ * process only or the address space only_adp, and wait for them.
  *
  * Return value: the number of other harts sent the flush.
  */
-static unsigned tlb_flush_harts(const process_t *only)
+static unsigned tlb_flush_harts(const process_t *only, const void *only_adp)
 {
     unsigned sent = 0;
 
@@ -137,6 +143,14 @@ static unsigned tlb_flush_harts(const process_t *only)
             wait[hi] = false;
             continue;
         }
+        if (only_adp &&
+            __atomic_load_n(&pcpu_array[cpu].pc_as_adp, __ATOMIC_RELAXED) !=
+                only_adp &&
+            __atomic_load_n(&pcpu_array[cpu].pc_as_adp_next,
+                            __ATOMIC_RELAXED) != only_adp) {
+            wait[hi] = false;
+            continue;
+        }
 
         /* Claim a ticket the target must reach with an sfence that causally
          * follows this hart's page-table store. A bare completion counter is
@@ -155,9 +169,12 @@ static unsigned tlb_flush_harts(const process_t *only)
         SENDIPI(cpu, IPI_TLB_FLUSH);
         sent++;
     }
-    if (sent)
+    if (sent) {
         atomic_fetch_add_explicit(&tlb_remote_shootdowns, 1,
                                   memory_order_relaxed);
+        atomic_fetch_add_explicit(&tlb_remote_extra_targets, sent - 1,
+                                  memory_order_relaxed);
+    }
 
     for (int hi = 0; hi < num_processors; hi++) {
         unsigned cpu = (unsigned) hi;
@@ -179,6 +196,7 @@ static unsigned tlb_flush_harts(const process_t *only)
     }
 #endif
     (void) only;
+    (void) only_adp;
     return sent;
 }
 
@@ -188,7 +206,7 @@ static unsigned tlb_flush_harts(const process_t *only)
  */
 unsigned cpu_tlb_flush_complete(void)
 {
-    return tlb_flush_harts(NULL);
+    return tlb_flush_harts(NULL, NULL);
 }
 
 /* Flush this hart's TLB and those of the harts now running in prp's address
@@ -198,7 +216,20 @@ unsigned cpu_tlb_flush_complete(void)
  */
 unsigned cpu_tlb_flush_as(const process_t *prp)
 {
-    return tlb_flush_harts(prp);
+    return tlb_flush_harts(prp, NULL);
+}
+
+/* Flush this hart's TLB and those of the harts whose satp holds the address
+ * space adp, or is about to (pc_as_adp_next), and wait for them. A hart in
+ * another address space holds no translation of adp's, since as_switch flushes
+ * the whole TLB, so once this returns no hart can use an entry the caller
+ * changed in adp, and a page it unmapped may be reused.
+ *
+ * Return value: the number of other harts sent the flush.
+ */
+unsigned cpu_tlb_flush_adp(const void *adp)
+{
+    return tlb_flush_harts(NULL, adp);
 }
 
 /* sv39_new_table — zeroed intermediate table for sv39_walk_slot.
@@ -222,6 +253,84 @@ static pte_t sv39_new_table(void)
     paddr = pa_quantum_to_paddr(pq);
     CPU_ZERO_PAGE((pagetable_t) PA_TO_VA(paddr), __PAGESIZE, 0);
     return PA2PTE(paddr) | PTE_V | PTE_SW_PA;
+}
+
+/* The tables reserved for the manipulation running under as_slock, or NULL:
+ * set and cleared under that lock (cpu_pte_reserve_use), so only that
+ * manipulation takes from it.
+ */
+static struct pte_reserve *pte_reserve_active;
+
+/* sv39_alloc_fn handing out the reserved tables, or 0 once they are gone. */
+static pte_t sv39_reserved_table(void)
+{
+    struct pte_reserve *rs = pte_reserve_active;
+
+    return rs->n ? rs->table[--rs->n] : 0;
+}
+
+/* Fill rs, with no lock held, up to want zeroed tables. Returns false when the
+ * allocator runs dry or want is more than a reserve holds; what was taken
+ * stays in rs for cpu_pte_reserve_drain.
+ */
+bool cpu_pte_reserve_fill(struct pte_reserve *rs, unsigned want)
+{
+    while (rs->n < want) {
+        pte_t t;
+
+        if (rs->n >= PTE_RESERVE_MAX || !(t = sv39_new_table()))
+            return false;
+        rs->table[rs->n++] = t;
+    }
+    return true;
+}
+
+/* Give the tables a manipulation left unused back to pa, with no lock held. */
+void cpu_pte_reserve_drain(struct pte_reserve *rs)
+{
+    while (rs->n)
+        cpu_pgtable_page_release(PHYS_TO_PTR(PTE2PA(rs->table[--rs->n])),
+                                 POISON_PGTABLE_PA);
+}
+
+/* Under as_slock: have cpu_pte_manipulate take its tables from rs, or with
+ * NULL from pa again.
+ */
+void cpu_pte_reserve_use(struct pte_reserve *rs)
+{
+    pte_reserve_active = rs;
+}
+
+/* The engine op for a PTE_OP_* set, or -1 for none. */
+static int pte_mop(unsigned op)
+{
+    if (op & PTE_OP_SPLITMARK)
+        return PTE_OP_SPLITMARK;
+    if (op & PTE_OP_MAP)
+        return PTE_OP_MAP;
+    if (op & PTE_OP_BAD)
+        return PTE_OP_BAD;
+    if (op & PTE_OP_UNMAP)
+        return PTE_OP_UNMAP;
+    if (op & PTE_OP_PROT)
+        return PTE_OP_PROT;
+    if (op & PTE_OP_PREALLOC)
+        return PTE_OP_PREALLOC;
+    return -1;
+}
+
+/* Under as_slock: how many tables cpu_pte_manipulate would create for data as
+ * the tables stand (sv39_tables_needed).
+ */
+unsigned cpu_pte_tables_needed(const struct mm_pte_manipulate *data)
+{
+    pagetable_t pgdir = data->adp ? data->adp->cpu.pgdir : pgtbl_list->pgdir;
+    int mop = pte_mop(data->op);
+
+    if (!pgdir || mop < 0)
+        return 0;
+    return sv39_tables_needed(pgdir, (enum pte_op) mop, data->start,
+                              data->end);
 }
 
 /* cpu_pte_manipulate — create, modify, or remove Sv39 page table entries.
@@ -252,27 +361,17 @@ int cpu_pte_manipulate(struct mm_pte_manipulate *data)
     uint64_t paddr = 0; /* only a MAP supplies one */
     uintptr_t start = data->start;
     uintptr_t end = data->end;
-    enum pte_op mop;
+    int mop = pte_mop(op);
     int changed = 0;
     bool cut = false;
     int r;
 
     if (!pgdir) /* mm_mdestroy has taken the tables */
         return ESRCH;
-    if (op & PTE_OP_MAP) {
-        mop = PTE_OP_MAP;
-        paddr = data->paddr;
-    }
-    else if (op & PTE_OP_BAD)
-        mop = PTE_OP_BAD;
-    else if (op & PTE_OP_UNMAP)
-        mop = PTE_OP_UNMAP;
-    else if (op & PTE_OP_PROT)
-        mop = PTE_OP_PROT;
-    else if (op & PTE_OP_PREALLOC)
-        mop = PTE_OP_PREALLOC;
-    else
+    if (mop < 0)
         return EOK;
+    if (mop == PTE_OP_MAP)
+        paddr = data->paddr;
 
     if (mop == PTE_OP_MAP && (bits & PTE_U) && start < KERNEL_VIRT_BASE) {
         extern char _text_start[], _end[];
@@ -309,7 +408,9 @@ int cpu_pte_manipulate(struct mm_pte_manipulate *data)
     /* Debug builds can make a MAP run dry part of the way (ENOMEM). */
     if (mop == PTE_OP_MAP)
         cut = inject_pte_map_stop(adp, start, &end);
-    r = sv39_manip_pages(pgdir, mop, &start, end, &paddr, bits, sv39_new_table,
+    r = sv39_manip_pages(pgdir, (enum pte_op) mop, &start, end, &paddr, bits,
+                         pte_reserve_active ? sv39_reserved_table
+                                            : sv39_new_table,
                          &changed);
     if (cut && r == EOK)
         r = ENOMEM;

@@ -182,7 +182,11 @@ static inline pte_t *sv39_walk_to(pagetable_t pgdir,
                 for (int i = 0; i <= PXMASK; i++)
                     table[i] = PTE_SW_BUS;
             }
-            *pte = e = t;
+            /* Publish the table only once its marks are in: a lockless walk
+             * (sv39_past_end) that sees the link must see them.
+             */
+            __atomic_store_n(pte, t, __ATOMIC_RELEASE);
+            e = t;
         } else if (sv39_is_leaf(e)) {
             if (errp)
                 *errp = EEXIST;
@@ -218,7 +222,8 @@ static inline pte_t *sv39_walk_slot(pagetable_t pgdir,
  * writes the invalid PTE_SW_BUS mark over whatever each slot held, or, for a
  * whole empty 2 MiB region, into its level-one slot; UNMAP clears the mark at
  * either level (splitting a level-one mark it covers in part), and PROT leaves
- * it as it is.
+ * it as it is. SPLITMARK only splits a level-one mark covered in part, as an
+ * UNMAP of the range would.
  *
  * Progress is kept in the caller's variables after each level-zero table run or
  * level-one mark: *startp is the first page not done and, for MAP, *paddrp the
@@ -242,14 +247,28 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
     int create = op == PTE_OP_MAP || op == PTE_OP_BAD || op == PTE_OP_PREALLOC;
 
     const uintptr_t mib2 = (uintptr_t) sv39_leaf_size(1);
-    uintptr_t va = *startp;
-    while (va < end) {
+    const uintptr_t va0 = *startp;
+    uintptr_t va = va0;
+    /* va >= va0: a step past the top of the address space wraps to 0. */
+    while (va < end && va >= va0) {
         /* A whole 2 MiB region: every page of it starts below end, whether end
          * is one past the range or its last byte.
          */
         int whole = !(va & (mib2 - 1)) && end - va > mib2 - PGSIZE;
         int err = 0;
         pte_t *pte;
+
+        /* SPLITMARK: only a mark covered in part is split; nothing else. */
+        if (op == PTE_OP_SPLITMARK) {
+            pte_t *l1 = sv39_walk_to(pgdir, va, 1, NULL, NULL);
+
+            if (!whole && l1 && sv39_is_mark(*l1) &&
+                !sv39_walk_slot(pgdir, va, alloc, &err))
+                return err;
+            va = (va | (mib2 - 1)) + 1;
+            *startp = va;
+            continue;
+        }
 
         /* BAD over a whole empty 2 MiB region: one mark in its level-one
          * slot, and no level-zero table, so marking costs at most one table
@@ -284,18 +303,22 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
         if (!pte && err == ENOENT && op == PTE_OP_UNMAP) {
             /* No table, but a level-one mark may cover va: an unmap clears
              * it, whole when the range covers its region, else by splitting
-             * it into a table of marks; with no table to be had, the whole
-             * mark goes (the rest of its region then faults SIGSEGV, not
-             * SIGBUS).
+             * it into a table of marks. With no table to be had the mark
+             * stays and the unmap fails (ENOMEM) here, so the rest of its
+             * region still faults SIGBUS.
              */
             pte_t *l1 = sv39_walk_to(pgdir, va, 1, NULL, NULL);
 
-            if (l1 && sv39_is_mark(*l1) &&
-                (whole || !(pte = sv39_walk_slot(pgdir, va, alloc, NULL)))) {
-                *l1 = 0;
-                va = (va | (mib2 - 1)) + 1;
-                *startp = va;
-                continue;
+            if (l1 && sv39_is_mark(*l1)) {
+                if (whole) {
+                    *l1 = 0;
+                    va = (va | (mib2 - 1)) + 1;
+                    *startp = va;
+                    continue;
+                }
+                pte = sv39_walk_slot(pgdir, va, alloc, &err);
+                if (!pte)
+                    return err;
             }
         }
         if (!pte && (create || err == EEXIST))
@@ -313,8 +336,10 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
 
                     pte[i] = PA2PTE(*paddrp) | bits;
                     *paddrp += PGSIZE;
-                    *changedp |= (old & PTE_V) ? SV39_CHANGED_VALID
-                                               : SV39_CHANGED_FILLED;
+                    /* The same entry again changes nothing a hart holds. */
+                    *changedp |= !(old & PTE_V)  ? SV39_CHANGED_FILLED
+                                 : old != pte[i] ? SV39_CHANGED_VALID
+                                                 : 0;
                     continue;
                 } else if (op == PTE_OP_BAD || op == PTE_OP_UNMAP) {
                     /* Rewriting an invalid entry needs no TLB flush: no
@@ -337,6 +362,66 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
         *startp = va;
     }
     return 0;
+}
+
+/* Zeroed tables taken before a manipulation's lock, for its walk to install
+ * under it (cpu_pte_reserve_fill, cpu_pte_reserve_use). A manipulation covers
+ * at most one 2 MiB region (PTE_OP_PREEMPT), which needs at most a level-one
+ * and a level-zero table.
+ */
+#define PTE_RESERVE_MAX 2
+struct pte_reserve {
+    pte_t table[PTE_RESERVE_MAX];
+    unsigned n;
+};
+
+/* sv39_tables_needed — at most how many tables sv39_manip_pages would create
+ * through alloc for op over the pages that start between start and end, as the
+ * tables stand now: a level-one table for each 1 GiB region with none, and a
+ * level-zero table for each 2 MiB region with none, except where BAD marks a
+ * whole empty region at level one, or where UNMAP only clears a level-one mark
+ * that covers its region whole. UNMAP and SPLITMARK need one only to split a
+ * mark they cover in part; PROT never needs one. A caller that hands alloc this many
+ * tables, reserved beforehand, never sees it fail. An overestimate is
+ * harmless. BAD over part of a region its level-one mark covers creates
+ * nothing, as the walk skips it.
+ */
+static inline unsigned sv39_tables_needed(pagetable_t pgdir,
+                                          enum pte_op op,
+                                          uintptr_t start,
+                                          uintptr_t end)
+{
+    const uintptr_t mib2 = (uintptr_t) sv39_leaf_size(1);
+    int create = op == PTE_OP_MAP || op == PTE_OP_BAD || op == PTE_OP_PREALLOC;
+    unsigned n = 0;
+    const uintptr_t va0 = start & ~(uintptr_t) (PGSIZE - 1);
+    uintptr_t va = va0;
+
+    if (!create && op != PTE_OP_UNMAP && op != PTE_OP_SPLITMARK)
+        return 0;
+    /* va >= va0: a step past the top of the address space wraps to 0. */
+    while (va < end && va >= va0) {
+        int whole = !(va & (mib2 - 1)) && end - va > mib2 - PGSIZE;
+        pte_t l2 = pgdir[PX(2, va)];
+        pte_t l1 = 0;
+
+        if (l2 & PTE_V) {
+            if (sv39_is_leaf(l2))
+                break; /* the walk stops there with EEXIST */
+            l1 = ((pagetable_t) PA_TO_VA(PTE2PA(l2)))[PX(1, va)];
+        } else if (create && (!(va & (sv39_leaf_size(2) - 1)) || va == va0)) {
+            n++; /* a level-one table for this 1 GiB region */
+        }
+        if (create) {
+            if (!(l1 & PTE_V) &&
+                !(op == PTE_OP_BAD && (whole || sv39_is_mark(l1))))
+                n++;
+        } else if (!whole && sv39_is_mark(l1)) {
+            n++;
+        }
+        va = (va | (mib2 - 1)) + 1;
+    }
+    return n;
 }
 
 /* sv39_past_end — whether va lies on a page marked PTE_SW_BUS: part of a

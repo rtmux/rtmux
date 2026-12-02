@@ -198,7 +198,8 @@ static const struct toolbox_applet applets[] = {
      "net-vthread PID VTID | remote-reach MASK [reset] | "
      "pte-superpage PID VA | "
      "pte-clear-superpage PID VA | pte-probe PID VA | "
-     "fail-pte-map PID PAGES | manip-partial MIN | "
+     "fail-pte-map PID PAGES | fail-pte-table PID [bad] | "
+     "manip-partial MIN | "
      "prio-settle-thread MIN | prio-settle-idle MIN | prio-settle-departure "
      "MAX | "
      "prio-settle-reset | prio-settle-hold MS | prio-settle-held MIN | "
@@ -4474,6 +4475,10 @@ static int applet_inject(int argc, char **argv)
         if (rc >= 0)
             printf("pte-mapped=%d\n", rc);
         return rc < 0 ? 1 : (rc ? 3 : 0);
+    } else if ((argc == 3 || argc == 4) && !strcmp(argv[1], "fail-pte-table")) {
+        /* With "bad", fail a BAD that needs a table, not an UNMAP. */
+        rc = inject_call(INJECT_OP_FAIL_PTE_TABLE, strtoul(argv[2], NULL, 0),
+                         argc == 4 && !strcmp(argv[3], "bad"));
     } else if (argc == 4 && !strcmp(argv[1], "fail-pte-map")) {
         rc = inject_call(INJECT_OP_FAIL_PTE_MAP, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));

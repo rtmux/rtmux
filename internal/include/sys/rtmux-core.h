@@ -287,6 +287,14 @@ struct _notification {
  * without CONFIG_INSTRUMENTATION, which keeps no such counters.
  */
 #define RTMUX_TCTL_TEARDOWN_SPAN 15
+
+/* data = struct _pte_span_stats *. Root only. Snapshot how long roottask's
+ * page-table calls (__KSYS_PRIV_MANIPULATE) kept interrupts off for as_slock,
+ * zeroing the counts when reset is nonzero. Each time runs from before the lock
+ * is taken, so it includes the spin for it, to just before the unlock. ENOTSUP
+ * on a kernel built without CONFIG_INSTRUMENTATION.
+ */
+#define RTMUX_TCTL_PTE_SPAN 16
 #define RTMUX_TCTL_RESERVED 0x80000000
 
 struct _thread_destroy_stats {
@@ -374,6 +382,31 @@ struct _teardown_span_stats {
     uint64_t sum_ns;
     uint64_t max_ns;
     uint64_t last_ns;
+};
+
+/* RTMUX_TCTL_PTE_SPAN: the page-table calls since the last reset. bytes adds up
+ * each call's range, map_bytes only those of MAP calls; longest_len is the
+ * longest range one call covered; max_ns is the longest time for as_slock,
+ * timed as RTMUX_TCTL_PTE_SPAN says, max_op (the call's PTE_OP_* bits) and
+ * max_len its call's, with max_len 0 for a table count that dropped the lock to
+ * allocate. The op_ arrays count the calls and their longest such time by kind.
+ */
+#define _PTE_SPAN_MAP 0
+#define _PTE_SPAN_UNMAP 1
+#define _PTE_SPAN_PREALLOC 2
+#define _PTE_SPAN_OTHER 3
+#define _PTE_SPAN_KINDS 4
+struct _pte_span_stats {
+    uint32_t reset;
+    uint32_t max_op;
+    uint64_t count;
+    uint64_t bytes;
+    uint64_t map_bytes;
+    uint64_t longest_len;
+    uint64_t max_ns;
+    uint64_t max_len;
+    uint64_t op_count[_PTE_SPAN_KINDS];
+    uint64_t op_max_ns[_PTE_SPAN_KINDS];
 };
 
 /* Limit on the maximum number of characters for a thread name */

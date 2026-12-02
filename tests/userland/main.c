@@ -53,6 +53,7 @@ static const struct test_suite test_suites[] = {
     TEST_SUITE(timers),
     TEST_SUITE(sync),
     TEST_SUITE_NAMED("prio-loan", prio_loan),
+    TEST_SUITE_NAMED("tlb-flush", tlb_flush),
     TEST_SUITE(printf),
     TEST_SUITE(setjmp),
     TEST_SUITE(time),
@@ -2075,8 +2076,14 @@ int main(int argc, char *argv[])
             test_skip("pte_partial_map", "fault injection unavailable");
         return finish(1);
     }
-    if (argc == 2 && !strcmp(argv[1], "--pte-privatize-child"))
-        return pte_privatize_child();
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--pte-privatize-child"))
+        return pte_privatize_child(argc == 3 ? argv[2] : NULL);
+    if (argc == 2 && !strcmp(argv[1], "--pte-split-child"))
+        return pte_split_child();
+    if (argc == 2 && !strcmp(argv[1], "--pte-bad-child"))
+        return pte_bad_child(false);
+    if (argc == 2 && !strcmp(argv[1], "--pte-bad-child-lead"))
+        return pte_bad_child(true);
     if (argc == 2 && !strcmp(argv[1], "--shm-past-end")) {
         printf("[shm_past_end]\n");
         test_shm_past_end();

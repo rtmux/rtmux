@@ -2237,6 +2237,35 @@ static address_t *inject_pid_memory(uint64_t pid)
     return prp ? prp->memory : NULL;
 }
 
+/* The armed FAIL_PTE_TABLE in one word, so a consumer takes the process and the
+ * ops it matched together: the process << 1, | 1 for a BAD; -1 disarmed.
+ */
+static atomic_llong armed_table = -1;
+
+/* Called by ksys_manipulate, with no lock held, when an op in adp needs a page
+ * table: if a failure is armed for adp's process and op, take the arm (once)
+ * and the caller fails as if no table could be had.
+ */
+bool inject_pte_table_fail(const void *adp, unsigned op)
+{
+    long long armed = atomic_load_explicit(&armed_table, memory_order_acquire);
+    unsigned ops = (armed & 1) ? PTE_OP_BAD : PTE_OP_UNMAP | PTE_OP_SPLITMARK;
+    process_t *prp;
+    bool match;
+
+    if (!adp || armed < 0 || !(op & ops))
+        return false;
+    prp = lookup_pid_rcu((pid_t) (armed >> 1));
+    match = prp && prp->memory == adp;
+    rcu_sched_read_unlock();
+    if (!match || !atomic_compare_exchange_strong_explicit(
+                      &armed_table, &armed, -1, memory_order_acq_rel,
+                      memory_order_relaxed))
+        return false;
+    atomic_store_explicit(&consumed, 1, memory_order_release);
+    return true;
+}
+
 /* The armed FAIL_PTE_MAP: the process, and how many pages it may map. */
 static atomic_int armed_map_pid = -1;
 static atomic_uint armed_map_pages;
@@ -2269,11 +2298,25 @@ bool inject_pte_map_stop(const void *adp, uintptr_t start, uintptr_t *endp)
         return false;
     pages = atomic_load_explicit(&armed_map_pages, memory_order_relaxed);
     va = atomic_load_explicit(&armed_map_va, memory_order_relaxed);
-    if (va && va != start)
+
+    /* *endp is the last byte of the range, not one past it. Roottask maps one 2
+     * MiB region per call, so a MAP from va stops at the page pages past it in
+     * whichever call covers that page.
+     */
+    if (va) {
+        uintptr_t stop = va + (uintptr_t) pages * __PAGESIZE;
+
+        /* The MAP from va itself, or one of its later 2 MiB calls; and the
+         * whole stop page, whether *endp is its last byte or one past.
+         */
+        if (start < va || start > stop ||
+            (start != va && (start & (sv39_leaf_size(1) - 1))) ||
+            *endp < stop + __PAGESIZE - 1)
+            return false;
+        pages = (unsigned) ((stop - start) / __PAGESIZE);
+    } else if (*endp < start || (*endp - start + 1) / __PAGESIZE <= pages) {
         return false;
-    /* *endp is the last byte of the range, not one past it. */
-    if (*endp < start || (*endp - start + 1) / __PAGESIZE <= pages)
-        return false;
+    }
 
     /* Only the caller that swaps this arm away takes it; a newer arm for
      * another address space stays.
@@ -3095,6 +3138,23 @@ void kext_debug_inject(void *data)
         ret = ret == EOK ? mapped : -ret; /* a status: errors read negative */
         break;
     }
+    case INJECT_OP_FAIL_PTE_TABLE:
+        if (arg0 > INT32_MAX || arg1 > 1) {
+            ret = EINVAL;
+        } else if (arg0 == 0) {
+            atomic_store_explicit(&armed_table, -1, memory_order_release);
+            ret = EOK;
+        } else if (!inject_pid_memory(arg0)) {
+            rcu_sched_read_unlock();
+            ret = ESRCH;
+        } else {
+            rcu_sched_read_unlock();
+            atomic_store_explicit(&consumed, 0, memory_order_relaxed);
+            atomic_store_explicit(&armed_table, (long long) (arg0 << 1 | arg1),
+                                  memory_order_release);
+            ret = EOK;
+        }
+        break;
     case INJECT_OP_FAIL_PTE_MAP: {
         address_t *adp;
 

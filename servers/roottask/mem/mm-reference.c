@@ -667,10 +667,9 @@ static int pq_copy(path_object_t *obp,
  *
  * Maps the source read-only, allocates anonymous backing store, copies the
  * contents into it, then swaps the map structures over to the new anonymous
- * object (copy-on-write fault handling). When the caller holds the object and
- * no page of it is freed (ms_unmap), the object's pages stay mapped for the
- * caller to map the copy over, so the range never reads as unmapped.
- * Parameters:
+ * object (copy-on-write fault handling). The copy is mapped over the object's
+ * pages before the old mapping is unmapped, which keeps the entries
+ * (UNMAP_PRIVATIZE), so the range never reads as unmapped. Parameters:
  *   data : the struct data describing the mapping; on success data->mm
  *          is updated to the new anonymous mapping
  * Return value: EOK on success, or an errno on failure.
@@ -701,14 +700,13 @@ static int privatize(struct data *data)
     pid = or->pid; /* ms_unmap below may free mm and its reference */
 
 
-    /* Create a readable mapping. We turn off icache_check so that pq_map()
-     * doesn't bother with any cache flushing, since we're not going to actually
-     * be executing from this storage. It gets turned on at the end of this
-     * function. We also turn of MR_WRITE since we're not actually modifying
-     * these pages We temporarily set PROT_READ to ensure that the mapping is
-     * readable. eg. if the mmap() specified only PROT_WRITE, the pq_map() will
-     * clear the PROT_WRITE to catch the first write, resulting in a crash in
-     * the pq_copy() below because the mapping will have no access permissions.
+    /* Create a readable mapping. icache_check is off so that pq_map() does no
+     * cache flushing, since nothing executes from the object's pages here; the
+     * copy's mapping below turns it on. MR_WRITE is off since these pages are
+     * not modified. PROT_READ is set for the walk so the mapping is readable:
+     * if the mmap() specified only PROT_WRITE, pq_map() would clear PROT_WRITE
+     * to catch the first write, and pq_copy() below would fault on a mapping
+     * with no access permissions.
      */
     data->icache_check = 0;
     data->flags &= ~(unsigned) MR_WRITE;
@@ -776,15 +774,33 @@ static int privatize(struct data *data)
     if (r != EOK)
         goto fail4;
 
-    /* MAPFIELDS: copy field data from 'mm' to 'new' The as owner's pid lives on
-     * or->pid (mm_object_ref); pass it so ms_unmap's proc_lock_owner_mark /
+    /* Map the copy over the object's pages before the old mapping lets them go,
+     * so a thread reading the range meanwhile never finds it unmapped, even
+     * when the unmap below frees the object's pages (the last mapping of an
+     * unlinked object, or typed memory): the entries name the copy by then. The
+     * copy's pages may be recycled and were written by data stores, so an
+     * executable range is synced (fence.i on every hart) before its entries are
+     * published: a thread of this process may be running in it. The caller maps
+     * the copy again, which changes nothing and owes no sync.
+     */
+    if (mm->mmap_flags & PROT_EXEC)
+        (void) kernel_icache_sync_all(adp);
+    data->mm = new;
+    data->va = start;
+    r = memobj_pmem_walk(MPW_SYSRAM, anon, off, data->off_end, pq_map, data);
+
+    /* MAPFIELDS: copy field data from 'mm' to 'new'. The as owner's pid lives
+     * on or->pid (mm_object_ref); pass it so ms_unmap's proc_lock_owner_mark /
      * rwlock checks see the correct root_process_t. The rwlock state is
      * per-root_process_t, so a pid=0 fallback would trip the !WLOCK CRASHCHECK
      * in proc_lock_owner_mark. Neither ms_unmap nor map_add fails; map_create
      * refused a range holding a special mapping, the one kind ms_unmap keeps.
      */
-    r = ms_unmap(pid, adp, &repl_ms, UNMAP_PRIVATIZE | UNMAP_NORLIMIT);
+    if (r == EOK)
+        r = ms_unmap(pid, adp, &repl_ms, UNMAP_PRIVATIZE | UNMAP_NORLIMIT);
     if (r != EOK) {
+        /* The copy's pages are unmapped before they can be freed below. */
+        (void) pte_unmap(adp, start, start + len - 1, anon);
         memref_del(new);
         goto fail4;
     }
@@ -797,7 +813,6 @@ static int privatize(struct data *data)
 
     data->mm = ms.first;
     data->unlock_obp = ANMEM_MULTI_REFS(anon);
-    data->icache_check = 1;
     proc_pgrp_window(PGRP_WINDOW_PRIVATIZE);
     return EOK;
 
@@ -852,7 +867,7 @@ int memory_reference(struct mm_map **mmp,
     int r;
     struct data data;
     uintptr_t valid_end;
-    path_object_t *copied_obp = NULL; /* the object privatize copied from */
+    bool copied = false; /* privatize mapped a copy over the range */
 
     mm = *mmp;
 
@@ -969,7 +984,7 @@ int memory_reference(struct mm_map **mmp,
                 r = privatize(&data);
                 if (r != EOK)
                     return r;
-                copied_obp = obp;
+                copied = true;
                 if (mm != data.mm) {
                     if (ms) {
                         map_set_update(ms, mm, data.mm);
@@ -1008,23 +1023,13 @@ int memory_reference(struct mm_map **mmp,
     data.va = start;
     r = memobj_pmem_walk(MPW_PHYS | MPW_SYSRAM, obp, data.off_start,
                          data.off_end, pq_map, &data);
-    if (copied_obp) {
-        /* The object's pages privatize left mapped may not stay where the walk
-         * did not map the copy: all of the range if it failed, or past where it
-         * stopped.
+    if (copied && r != EOK) {
+        /* privatize mapped the copy over all of the range, and the object it
+         * copied may be gone: a failure leaves none of the copy mapped.
          */
-        uintptr_t last = start + (uintptr_t) (data.off_end - data.off_start);
-        uintptr_t from = (r == EOK) ? data.va : start;
-
-        /* On a failure the copy's own pages before data.va go too: unmap them
-         * as the copy's, and only the rest as the object's.
-         */
-        if (r != EOK && data.va > start && data.va <= last + 1) {
-            (void) pte_unmap(or->adp, start, data.va - 1, obp);
-            from = data.va;
-        }
-        if (from <= last)
-            (void) pte_unmap(or->adp, from, last, copied_obp);
+        (void) pte_unmap(or->adp, start,
+                         start + (uintptr_t) (data.off_end - data.off_start),
+                         obp);
     }
     if (r != EOK)
         goto fail1;

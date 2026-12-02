@@ -259,15 +259,12 @@ int ms_unmap(pid_t pid,
                  * clears it, or a later fault there would be SIGBUS.
                  *
                  * A private copy (UNMAP_PRIVATIZE) keeps the entries: its
-                 * caller maps the copy over them, so a thread reading the range
-                 * meanwhile sees the object's pages rather than none (SIGSEGV).
-                 * Unless pages of the object are freed below, for which no
-                 * entry may stay, or the caller does not hold the object: with
-                 * the reference gone, a shrink or release of the object then
-                 * would not find the entries, and could free their pages.
+                 * caller has mapped the copy over them already, so they name
+                 * none of the object's pages, which may then be freed below,
+                 * and a thread reading the range meanwhile never finds it
+                 * unmapped (SIGSEGV).
                  */
-                bool keep_ptes = (data.unmap_flags & UNMAP_PRIVATIZE) &&
-                                 !frees_obj_pages && haslock;
+                bool keep_ptes = (data.unmap_flags & UNMAP_PRIVATIZE) != 0;
 
                 if (!keep_ptes && ((data.flags & PAQ_FLAG_INITIALIZED) ||
                                    (obp->mem.mm.flags & MM_MEM_HAS_BAD_PAGE))) {
@@ -321,6 +318,31 @@ int ms_unmap(pid_t pid,
 }
 
 
+/* An unmap of part of a mapping past the end of its object must split the
+ * level-one marks it covers in part, which needs page tables: take them first
+ * (pte_split_marks), so that with none to be had the caller fails with ENOMEM
+ * and leaves the mappings, marks included, as they were. ms_unmap unmaps each
+ * mapping of the set apart, so each one's edges are split, not only the set's.
+ * Only a mapping of an object that has marked pages (MM_MEM_HAS_BAD_PAGE) can
+ * hold a mark.
+ */
+int munmap_split_marks(address_t *adp, struct map_set *ms)
+{
+    struct mm_map *mm;
+    int r;
+
+    for (mm = ms->first; mm != ms->last->next; mm = mm->next) {
+        if (!mm->obj_ref ||
+            !(mm->obj_ref->obp->mem.mm.flags & MM_MEM_HAS_BAD_PAGE))
+            continue;
+        r = pte_split_marks(adp, mm->start, mm->end);
+        if (r != EOK)
+            return r;
+    }
+    return EOK;
+}
+
+
 int as_munmap(pid_t pid, process_t *prp, uintptr_t vaddr, size_t len, int flags)
 {
     int r;
@@ -361,6 +383,11 @@ int as_munmap(pid_t pid, process_t *prp, uintptr_t vaddr, size_t len, int flags)
     adp = tmp->adp;
     r = map_isolate(&ms, &tmp->map, vaddr, len, MI_SPLIT);
     if ((r == EOK) && (ms.first)) {
+        r = munmap_split_marks(adp, &ms);
+        if (r != EOK) {
+            map_coalese(&ms);
+            return r;
+        }
         r = ms_unmap(pid, adp, &ms, (unsigned) flags);
     }
     return r;

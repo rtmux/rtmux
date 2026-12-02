@@ -96,16 +96,18 @@
 
 /* MANIP_PARTIAL: ret is how many pages the most recent MAP that failed in
  * cpu_pte_manipulate had done when it failed, as the kernel reported it to
- * roottask (0 if none failed since a PTE_SUPERPAGE).
+ * roottask (0 if none failed since a PTE_SUPERPAGE). Roottask maps one 2 MiB
+ * region per call, so it counts the pages of the call that failed.
  */
 #define INJECT_OP_MANIP_PARTIAL 15
 
 /* FAIL_PTE_MAP(pid, pages | va): the next MAP of more than pages pages in that
  * process's address space stops after pages pages with ENOMEM, as if the page
  * table allocator ran dry there. The page-aligned va ORed into the low pages
- * bits (pages is under 4096) limits it to the MAP that starts at va; 0 means
- * any. ALLOC_STATUS reports whether it was taken. Planting a superpage or
- * arming this clears MANIP_PARTIAL.
+ * bits (pages is under 4096) limits it to the MAP that starts at va, which then
+ * stops at va plus pages pages in whichever of its 2 MiB calls covers that
+ * page; 0 means any. ALLOC_STATUS reports whether it was taken. Planting a
+ * superpage or arming this clears MANIP_PARTIAL.
  */
 #define INJECT_OP_FAIL_PTE_MAP 16
 
@@ -740,6 +742,16 @@ enum {
  */
 #define INJECT_OP_SOUL_GROW_CHECK 133
 #define SOUL_GROW_FAILED 255
+
+/* FAIL_PTE_TABLE(pid, bad): the next call in that process's address space that
+ * needs a page table finds none to be had: the table reserve taken before
+ * as_slock fails, as if the allocator ran dry, and the call fails with ENOMEM
+ * having changed nothing. With bad 0 the call is an UNMAP, or the SPLITMARK an
+ * munmap makes before it, that must split a level-one past-end mark; with bad 1
+ * it is a BAD that marks part of a 2 MiB region. ALLOC_STATUS reports whether
+ * it was taken. pid 0 disarms it.
+ */
+#define INJECT_OP_FAIL_PTE_TABLE 146
 
 enum inject_site {
     STALL_LOCK,

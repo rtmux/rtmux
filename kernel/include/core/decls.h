@@ -67,6 +67,7 @@ int kcall_op_thread_ctl(thread_t *act,
 void rdecl thread_destroy_stats_snapshot(struct _thread_destroy_stats *out,
                                          int reset);
 int teardown_span_snapshot(struct _teardown_span_stats *out, int reset);
+int pte_span_snapshot(struct _pte_span_stats *out, int reset);
 
 /* Clock cycles to ns at cps cycles a second without forming cyc * 1e9, which
  * wraps past about 1.8e10 cycles: whole seconds first, then the remainder,
@@ -637,6 +638,7 @@ bool inject_idle_hold(unsigned cpu);
 int inject_should_fail_turnstile(process_t *prp); /* debug/inject.c */
 void inject_note_manip_failure(unsigned pages);
 bool inject_pte_map_stop(const void *adp, uintptr_t start, uintptr_t *endp);
+bool inject_pte_table_fail(const void *adp, unsigned op);
 #else
 static inline void inject_mutex_lock_stall(process_t *prp)
 {
@@ -964,6 +966,12 @@ static inline bool inject_idle_hold(unsigned cpu)
 static inline void inject_note_manip_failure(unsigned pages)
 {
     (void) pages;
+}
+static inline bool inject_pte_table_fail(const void *adp, unsigned op)
+{
+    (void) adp;
+    (void) op;
+    return false;
 }
 static inline bool inject_pte_map_stop(const void *adp,
                                        uintptr_t start,

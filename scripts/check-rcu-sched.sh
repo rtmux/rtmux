@@ -23,6 +23,21 @@ need_order arch/riscv/cpu-misc.c \
     'wfi' \
     'idle entry must publish a quiescent state before WFI'
 
+if ! awk '
+    /static inline void sfence_vma\(\)/ { in_fence = 1 }
+    in_fence && /__asm__ volatile\("sfence\.vma zero, zero" ::: "memory"\);/ { ok = 1 }
+    in_fence && /^}/ { in_fence = 0 }
+    END { exit !ok }
+' arch/riscv/include/cpu-inline.h; then
+    echo "RCU-sched: sfence_vma must be a compiler memory barrier" >&2
+    exit 1
+fi
+
+need_order arch/riscv/as.c \
+    'sfence_vma();' \
+    '__atomic_store_n(&get_pcpu()->pc_as_adp, adp,' \
+    'a switch must record the address space it left only after the TLB flush'
+
 need_order arch/riscv/exit.c \
     'if (!(thp->reg.sstatus & SSTATUS_SPP))' \
     'rcu_sched_quiescent();' \

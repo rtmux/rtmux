@@ -347,8 +347,12 @@ static inline uint64_t r_ra()
 /* flush the TLB. */
 static inline void sfence_vma()
 {
-    /* the zero, zero means flush all TLB entries. */
-    __asm__ volatile("sfence.vma zero, zero");
+    /* the zero, zero means flush all TLB entries. The memory clobber keeps the
+     * compiler from moving an access across the flush: a PTE store before it,
+     * or the record that this hart switched address spaces after it
+     * (as_switch).
+     */
+    __asm__ volatile("sfence.vma zero, zero" ::: "memory");
 }
 
 static inline void cpu_icache_sync(void)

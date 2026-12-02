@@ -289,7 +289,7 @@ static size_t synth_kstats(char *buf, size_t cap)
                    "tlb.load_windows=%llu\ntlb.load_shootdowns=%llu\n"
                    "tlb.load_shootdowns_max=%u\ntlb.load_icache=%llu\n"
                    "tlb.load_icache_max=%u\ntlb.load_over_half=%llu\n"
-                   "icache.remote_syncs=%llu\n",
+                   "icache.remote_syncs=%llu\ntlb.remote_extra_targets=%llu\n",
                    (unsigned long long) ks.tlb.remote_shootdowns,
                    (unsigned long long) ks.tlb.load_starts,
                    (unsigned long long) ks.tlb.load_windows,
@@ -298,7 +298,8 @@ static size_t synth_kstats(char *buf, size_t cap)
                    (unsigned long long) ks.tlb.load_icache,
                    (unsigned) ks.tlb.load_icache_max,
                    (unsigned long long) ks.tlb.load_over_half,
-                   (unsigned long long) ks.tlb.icache_remote_syncs);
+                   (unsigned long long) ks.tlb.icache_remote_syncs,
+                   (unsigned long long) ks.tlb.remote_extra_targets);
     {
         unsigned long loads, msgs, fds, fd_calls;
         unsigned msgs_max;

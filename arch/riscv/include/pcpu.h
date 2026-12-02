@@ -190,6 +190,14 @@ struct pcpu {
      */
     struct process_entry *pc_as_next;
 
+    /* The address space as_switch is loading or last loaded, as pc_as_next
+     * and pc_as_prp give its process: stored before the fence and satp write,
+     * and after the switch. A flush of one address space (cpu_tlb_flush_adp)
+     * reads these. Owner hart writes, any hart reads.
+     */
+    const void *pc_as_adp_next;
+    const void *pc_as_adp;
+
     /* Dispatch locks this hart holds (SCHED_LOCK nesting), and the CPUs whose
      * reschedule IPIs it queued meanwhile: send_ipi posts the command bits at
      * once but leaves the SBI call to the outermost SCHED_UNLOCK, so no SBI
@@ -211,7 +219,7 @@ struct pcpu {
      * only.
      */
     uint8_t pc_intr_depth;
-    uint8_t pc_pad[21]; /* keep sizeof(struct pcpu) power-of-two */
+    uint8_t pc_pad[5]; /* keep sizeof(struct pcpu) power-of-two */
 };
 
 #ifndef __cplusplus
@@ -243,6 +251,22 @@ _Static_assert((sizeof(struct pcpu) & (sizeof(struct pcpu) - 1)) == 0,
  * The get_pcpu() accessor is defined in <arch/runtime.h>.
  */
 extern struct pcpu pcpu_array[];
+
+/* Saved on the trap stack across each counted interrupt scope. Zero represents
+ * idle, with no level or IST wake target. The IDs are copied while protected
+ * by the dispatch read section.
+ */
+struct intr_context {
+    unsigned depth;
+    unsigned level_plus_one;
+    int ist_pid;
+    unsigned ist_tid; /* Public TID, zero when absent. */
+};
+
+#if CONFIG_PROCESSORS_MAX > 1 && !defined(NDEBUG) && defined(CONFIG_DEBUG_INJECT)
+#define INTR_CONTEXT_DIAGNOSTICS 1
+bool intr_context_sample(unsigned cpu, struct intr_context *sample);
+#endif
 
 #endif /* __ASSEMBLY__ */
 

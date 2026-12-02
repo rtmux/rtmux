@@ -1177,6 +1177,14 @@ if test "$mount_ok" = "1"; then
         else
             rt_fail=1
         fi
+        # Times every address-space lock hold on an instrumented kernel; skips
+        # like teardown-span otherwise.
+        echo "RTMux rt-check: pte-span"
+        if /bin/pte-span; then
+            true
+        else
+            rt_fail=1
+        fi
 
         # Runs last: it drives the system into memory-pressure OOM to prove
         # admission control is bounded and protected memory is never reclaimed,

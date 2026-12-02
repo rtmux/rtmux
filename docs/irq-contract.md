@@ -222,6 +222,23 @@ replaced; queue-full is deterministic. Only the async pulse path keeps allocatin
 at send time, and that path already reports failure to the calling server, so it
 is not a hard-RT wakeup source.
 
+## Reading the IRQ flush watchdog report
+
+In an SMP debug-inject build with assertions enabled, the one-second
+`intrevent_flush` watchdog writes a header and one row per hart. Divide
+`waited_ticks` by `ticks_per_sec` to get the elapsed time in seconds.
+Each row samples that hart independently. `intr_nest` gives its counted
+interrupt depth. `level`, `ist_pid`, and `ist_tid` identify the current
+interrupt level and IST wake target when available. An absent field reads
+as −1. An “interrupt context updating” row means the snapshot overlapped
+a change of context on that hart.
+
+`timer_delta` counts guest timer entries since the baseline at
+`timer_baseline_ticks` into the wait. A value of −1 means the watchdog
+missed its baseline window. A zero establishes only that the guest timer
+counter stayed unchanged during the sample. Attributing that interval to
+host descheduling also requires host scheduling evidence for the same hart.
+
 ## Tracepoints
 
 Interrupt latency claims require two trace events:
