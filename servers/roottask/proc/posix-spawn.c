@@ -598,8 +598,10 @@ int proc_pspawn(ioserv_context_t *ctp, void *vmsg)
     if (msg->i.reserved[1] || msg->i.reserved[0] > PSPAWN_CHILD_ACTIONS ||
         (msg->i.reserved[0] && (msg->i.cwdlen || msg->i.filact_obytes)))
         return EINVAL;
-    if (msg->i.subtype != _PROC_SPAWN_START)
+    if (msg->i.subtype != _PROC_SPAWN_START) {
+        proc_reject_note(ctp, msg->i.type, msg->i.subtype);
         return ENOSYS;
+    }
 
     copied = len > ctp->info.msglen;
     charge = pspawn_heap_charge(msg, (size_t) len, copied);
