@@ -42,7 +42,8 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_MANIP_PARTIAL || op == INJECT_OP_PRIO_SETTLE_STATS ||
            op == INJECT_OP_XFER_STATS || op == INJECT_OP_RCU_STALL_WAITS ||
            op == INJECT_OP_KPAGE_ZERO_STATUS || op == INJECT_OP_ARM_QUERY ||
-           op == INJECT_OP_PIN_COUNT || op == INJECT_OP_BLOCK_RELEASE_SENDER;
+           op == INJECT_OP_PIN_COUNT || op == INJECT_OP_BLOCK_RELEASE_SENDER ||
+           op == INJECT_OP_REMOTE_REACH;
 }
 
 atomic_ullong inject_spin_state;
@@ -286,6 +287,104 @@ atomic_uint inject_as_slock_takes;    /* SCHED_STATS 1 */
 /* SCHED_STATS 2, 3 */
 atomic_uint inject_futile_steal_locks[INJECT_STEAL_SCANS]
                                      [CONFIG_PROCESSORS_MAX];
+
+/* NET_CRED: the remote credentials a connected remote client would have. It is
+ * on no credential_list and must never reach cred_set: no kernel path does pass
+ * a connection's remote credential there (connect_soul_free frees only the
+ * connection, ConnectClientInfo copies the data). The store is plain to the
+ * kernel's readers, so a test installs it before any rcvid call on the
+ * connection.
+ */
+static credential_t inject_net_credential = {.links = 1};
+
+static int inject_net_cred(uint64_t pid, uint64_t coid)
+{
+    process_t *prp;
+    connect_t *cop;
+    int ret = EINVAL;
+
+    if (pid > INT32_MAX || coid > UINT32_MAX)
+        return EINVAL;
+    prp = lookup_pid_rcu((pid_t) pid);
+    if (!prp || prp != remote_ipc.prp) {
+        rcu_sched_read_unlock();
+        return prp ? EINVAL : ESRCH;
+    }
+    kspinlock_lock(&prp->vec_slock);
+    cop = vector_lookup(
+        (coid & RTMUX_SIDE_CHANNEL) ? &prp->chancons : &prp->fdcons,
+        (unsigned) (coid & ~(uint64_t) RTMUX_SIDE_CHANNEL));
+    if (cop && cop->type == TYPE_CONNECTION && (cop->flags & COF_NETCON)) {
+        __atomic_store_n(&cop->un.remote.cred, &inject_net_credential,
+                         __ATOMIC_RELEASE);
+        ret = EOK;
+    }
+    kspinlock_unlock(&prp->vec_slock);
+    rcu_sched_read_unlock();
+    return ret;
+}
+
+/* NET_VTHREAD: a stopped virtual thread at index vtid, as the service would
+ * have one made to act for a remote client's thread. Its soul is the short one
+ * (SIZEOF_VTHREAD), and the service channel's destroy frees it.
+ */
+static int inject_net_vthread(uint64_t pid, uint64_t vtid)
+{
+    thread_t *act = get_active_thread(get_cpunum());
+    vthread_t *vthp;
+    process_t *prp;
+    int ret = EOK;
+
+    if (pid > INT32_MAX || vtid >= 0x8000)
+        return EINVAL;
+    prp = lookup_pid_rcu((pid_t) pid);
+    if (!prp || prp != remote_ipc.prp) {
+        rcu_sched_read_unlock();
+        return prp ? EINVAL : ESRCH;
+    }
+    if (vector_lookup(&vthread_vector, (unsigned) vtid)) {
+        ret = EBUSY;
+    } else if (!(vthp = object_alloc(NULL, &vthread_souls))) {
+        ret = ENOMEM;
+    } else {
+        memset(vthp, 0, SIZEOF_VTHREAD);
+        vthp->type = TYPE_VTHREAD;
+        vthp->process = prp;
+        vthp->state = STATE_STOPPED;
+        vthp->policy = SCHED_FIFO;
+        vthread_init_prio((thread_t *) (void *) vthp, act->real_priority);
+        vthp->dpp = vthp->orig_dpp = act->dpp;
+        vthp->last_chid = -1;
+        vthp->un.remote.vtid = (uint32_t) vtid;
+
+        /* No lock: the remote IPC service's calls and these, one at a time by
+         * contract, are this vector's only mutators.
+         */
+        int at = vector_add_grow(&vthread_vector, vthp, (unsigned) vtid, NULL);
+
+        if (at != (int) vtid) {
+            if (at != -1)
+                (void) vector_rem(&vthread_vector, (unsigned) at);
+            object_free(NULL, &vthread_souls, vthp);
+            ret = EAGAIN;
+        }
+    }
+    rcu_sched_read_unlock();
+    return ret;
+}
+
+static atomic_uint remote_reached; /* REMOTE_REACH: one bit per site */
+
+_Static_assert(REMOTE_SITE_COUNT <= 32, "one bit of remote_reached per site");
+
+void inject_remote_reach(unsigned site)
+{
+    /* Write the shared word only for a site not yet seen. */
+    if (!(atomic_load_explicit(&remote_reached, memory_order_relaxed) &
+          (1U << site)))
+        atomic_fetch_or_explicit(&remote_reached, 1U << site,
+                                 memory_order_relaxed);
+}
 
 /* POKE: find thread tid (pthread_t) of pid, pinned, and wake or stop it. */
 static int inject_poke(uint64_t pid, uint64_t arg)
@@ -2263,6 +2362,16 @@ void kext_debug_inject(void *data)
         rcu_sched_read_unlock();
         break;
     }
+    case INJECT_OP_NET_CRED:
+        ret = inject_net_cred(arg0, arg1);
+        break;
+    case INJECT_OP_NET_VTHREAD:
+        ret = inject_net_vthread(arg0, arg1);
+        break;
+    case INJECT_OP_REMOTE_REACH:
+        ret = (int) (arg0 ? atomic_exchange(&remote_reached, 0)
+                          : atomic_load(&remote_reached));
+        break;
     case INJECT_OP_MANIP_PARTIAL:
         ret = (int) atomic_load_explicit(&manip_partial, memory_order_acquire);
         break;

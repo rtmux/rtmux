@@ -746,33 +746,6 @@ static void *long_send_reaper(void *raw)
     return NULL;
 }
 
-/* Whether the main thread of process pid is blocked in state, waiting up to
- * three seconds for it.
- */
-static bool long_send_child_blocked(pid_t pid, int state)
-{
-    char path[32];
-    bool found = false;
-    int fd;
-
-    snprintf(path, sizeof path, "/proc/%d", (int) pid);
-    fd = open(path, O_RDONLY);
-    if (fd < 0)
-        return false;
-    for (int i = 0; i < 300 && !found; i++) {
-        procfs_status st = {.tid = 1};
-
-        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK ||
-            st.tid != 1)
-            break;
-        found = st.state == state;
-        if (!found)
-            sleep_ms(10);
-    }
-    close(fd);
-    return found;
-}
-
 /* Destroys the case's channel when told to, which can then wait for a held
  * hart. Started ahead: creating a thread needs roottask, which may itself be
  * waiting for that hart (a watcher's exit) once the copier is held.
@@ -935,7 +908,7 @@ static void long_send_behind_claim(const char *pid, enum long_send_case which)
         close(l->gate);
         l->gate = -1;
         if (!opened ||
-            !long_send_child_blocked(atomic_load(&l->child), STATE_SEND)) {
+            !test_child_blocked(atomic_load(&l->child), STATE_SEND, 3000)) {
             test_fail(name, "the child's long send did not queue");
             goto out;
         }

@@ -1446,7 +1446,14 @@ void rdecl timer_next(uint64_t *np)
  */
 static void timeout_start_impl(thread_t *thp, int defer)
 {
-    if (thp->timeout && (thp->timeout_flags & (1 << thp->state))) {
+    /* A notification forwarded over the remote IPC service waits for the
+     * service's answer in STATE_NET_REPLY, which no timeout bit names: the
+     * caller's REPLY timeout bounds it, as it bounds any other send's reply.
+     */
+    unsigned state =
+        thp->state == STATE_NET_REPLY ? STATE_REPLY : (unsigned) thp->state;
+
+    if (thp->timeout && (thp->timeout_flags & (1U << state))) {
         switch (thp->state) {
         case STATE_WAITPAGE:
         case STATE_STACK:

@@ -483,6 +483,33 @@ int test_thread_blocked(pthread_t tid, int state)
     return found;
 }
 
+/* Wait, for ms milliseconds at most, until the main thread of process pid is
+ * blocked in state.
+ */
+bool test_child_blocked(pid_t pid, int state, int ms)
+{
+    char path[32];
+    bool found = false;
+    int fd;
+
+    snprintf(path, sizeof path, "/proc/%d", (int) pid);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return false;
+    for (int i = 0; i < ms / 10 && !found; i++) {
+        procfs_status st = {.tid = 1};
+
+        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK ||
+            st.tid != 1)
+            break;
+        found = st.state == state;
+        if (!found)
+            sleep_ms(10);
+    }
+    close(fd);
+    return found;
+}
+
 /* A channel of this process and a side-channel connection to it. Returns
  * nonzero when both exist.
  */

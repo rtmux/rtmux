@@ -120,6 +120,16 @@ static inline void thread_init_prio(thread_t *thp, unsigned prio)
     thp->pi_loan = 0;
 }
 
+/* Initialise a virtual thread's priority: base and effective prio. A vthread
+ * ends at SIZEOF_VTHREAD, before the loan words, so thread_init_prio would
+ * write past it.
+ */
+static inline void vthread_init_prio(thread_t *vthp, unsigned prio)
+{
+    vthp->real_priority = (uint8_t) prio;
+    vthp->priority = (uint8_t) prio;
+}
+
 /* Start a new message loan (a new generation): prio lent by a client in REPLY
  * (request) or by a notification, or none (prio 0). The caller sets the
  * server's client link first, so a REPLY propagation that saw the old client

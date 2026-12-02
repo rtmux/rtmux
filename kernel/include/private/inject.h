@@ -568,6 +568,33 @@ enum {
     (RTMUX_PRIV_CAP_IPC | RTMUX_PRIV_CAP_PA | RTMUX_PRIV_CAP_DEBUG | \
      RTMUX_PRIV_CAP_PROCESS)
 
+/* NET_CRED(pid, coid): give the network connection coid of process pid, which
+ * must be the remote IPC service, the remote credentials the service would
+ * install for a connected remote client. Nothing in the kernel installs them,
+ * and the rcvid calls on such a connection fail with EBADF until it has some.
+ * The credential is static, so the connection's free has nothing to release.
+ * ESRCH for no such process, EINVAL unless coid names a network connection of
+ * the remote IPC service.
+ */
+#define INJECT_OP_NET_CRED 102
+
+/* NET_VTHREAD(pid, vtid): create virtual thread vtid, stopped, for process pid,
+ * which must be the remote IPC service: what the service would ask for to act
+ * for a remote client's thread. Nothing in the kernel creates one. A destroy of
+ * the service channel frees it with the others. EINVAL unless pid is the
+ * service and vtid is below 0x8000, EBUSY for a vtid in use, ENOMEM or EAGAIN
+ * when the thread or its slot cannot be had. Nothing orders it against another
+ * NET_VTHREAD or the service channel's destroy: the test makes its calls one at
+ * a time, with the service channel in place.
+ */
+#define INJECT_OP_NET_VTHREAD 103
+
+/* REMOTE_REACH(reset): the set of remote IPC sites reached (enum
+ * inject_remote_site, one bit each) since the last reset; a nonzero reset
+ * clears it after reading.
+ */
+#define INJECT_OP_REMOTE_REACH 104
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,

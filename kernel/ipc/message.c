@@ -74,6 +74,7 @@ static int msg_current_take(thread_t *act, struct kcall_args_msg_current *kap)
     thread_t *thp;
     int do_pi = 0;
     kdispatch_t *new_dpp = NULL;
+    unsigned notify_prio = 0;
 
     /* lookup_rcvid runs unlocked: the chancons/threads vec_lookups share the
      * helper-level vec_slock race surface common to every IPC kcall.
@@ -152,6 +153,7 @@ static int msg_current_take(thread_t *act, struct kcall_args_msg_current *kap)
     if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0) {
         do_pi = 1;
         new_dpp = thp->dpp;
+        notify_prio = msg_client_notify_prio(thp);
     }
 
     kspinlock_unlock(&cop->lock);
@@ -171,12 +173,12 @@ static int msg_current_take(thread_t *act, struct kcall_args_msg_current *kap)
          * here would stay.
          */
         CRITICAL_INHERIT(act, thp);
-        reply_client_priority(act, thp, new_dpp);
+        reply_client_priority(act, thp, notify_prio, new_dpp);
     } else {
         /* A fixed-priority channel lends nothing. Drop the loan an earlier
          * client left, or a REPLY propagation from thp would relend it.
          */
-        reply_client_priority(act, NULL, NULL);
+        reply_client_priority(act, NULL, 0, NULL);
     }
 
     return EOK;

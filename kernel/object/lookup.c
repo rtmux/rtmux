@@ -188,8 +188,18 @@ connect_t *rdecl lookup_rcvid(kcall_args_t *kap, int rcvid, thread_t **thpp)
             (cop->scoid != MCINDEX(rcvid) || !chp ||
              chp->process != remote_ipc.prp)) {
             thp = chp ? vector_lookup(&chp->process->threads, tid) : NULL;
+            inject_remote_reach(REMOTE_RCVID_SERVICE);
         } else {
+            /* The rcvid names its virtual thread by index, and nothing
+             * guarantees one is there. Fail here: remote_ipc_send reads the
+             * thread it is given (its state, blocked_on and reply arguments).
+             */
             thp = vector_lookup(&vthread_vector, tid);
+            if (!thp) {
+                kcall_err(act, ESRCH);
+                return NULL;
+            }
+            inject_remote_reach(REMOTE_RCVID_VTHREAD);
             if (kap) {
                 *thpp = thp;
                 return remote_ipc_send(kap, tid, cop, thp);

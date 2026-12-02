@@ -64,11 +64,15 @@ static void fastmsg_fill_rcvinfo(const thread_t *rcv,
      * window (open in every caller) keeps a channel that was read allocated.
      */
     channel_t *chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
-    channel_t *rchp = remote_ipc.chp;
+    channel_t *rchp = __atomic_load_n(&remote_ipc.chp, __ATOMIC_ACQUIRE);
 
+    /* A virtual thread's info, and any info the remote IPC service receives on
+     * its own channel (get_rcvinfo_for gives the service what it gives it), by
+     * the receiver: a local client of the service is in another process.
+     */
     if ((cop->flags & COF_NETCON && TYPE_MASK(thp->type) == TYPE_VTHREAD) ||
-        (thp->process == remote_ipc.prp && chp && rchp &&
-         chp->chid == rchp->chid && (cop->flags & COF_NETCON) == 0)) {
+        (chp && chp == rchp && rcv->process == rchp->process &&
+         (cop->flags & COF_NETCON) == 0)) {
         get_rcvinfo_for(rcv, thp, -1, cop, rep);
     } else {
         rep->nd = RTMUX_LOCAL_NODE;
@@ -530,9 +534,6 @@ static bool fastmsg_native_cap_finish_long(thread_t *sender,
     return true;
 }
 
-#define STUFF_RCVINFO(thp, cop, info) \
-    fastmsg_fill_rcvinfo(get_active_thread(get_cpunum()), thp, cop, info)
-
 /* send_queue mixes thread senders with queued notifications, and only a thread
  * has internal_flags. A notification overlays that field with its value/id, so
  * testing RTMUX_ITF_MSG_DELIVERY on one reads payload bits: a disconnect notice
@@ -971,7 +972,9 @@ static void match_commit_locked(channel_t *chp,
      * after it. By default the receiver runs with message driven priority.
      */
     if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0) {
-        thread_lend_msg(rcv, snd->priority, true);
+        unsigned notify_prio = msg_client_notify_prio(snd);
+
+        thread_lend_msg(rcv, notify_prio ? notify_prio : snd->priority, true);
         rcv->dpp = snd->dpp;
         CRITICAL_INHERIT(rcv, snd);
     } else {
@@ -2691,7 +2694,7 @@ static int sendv_body(thread_t *act,
             /* We can use a fast inline version as we know the thread does not
              * have an unblock pending
              */
-            STUFF_RCVINFO(sender, cop, &rep);
+            fastmsg_fill_rcvinfo(thp, sender, cop, &rep); /* thp receives */
 
             /* RUSH: Adjust msglen in better fashion... */
             if (thp->args.ms.srcmsglen < rep.msglen) {
@@ -2814,6 +2817,7 @@ static int sendv_body(thread_t *act,
             _TRACE_TH_EMIT_STATE(sender, REPLY);
 
             if (cop->flags & COF_NETCON) {
+                inject_remote_reach(REMOTE_NETCON_HANDOFF);
                 SETKSTATUS(act, 1);
                 if ((sender->flags & RTMUX_FLG_THR_BUFF_MSG) == 0) {
                     /* #### Note: use remote_srcmsglen saved above before we
@@ -2923,6 +2927,7 @@ static int sendv_body(thread_t *act,
         }
         pril_add(&chp->send_queue, sender);
         kspinlock_unlock(&chp->lock);
+        inject_remote_reach(REMOTE_NETCON_QUEUED);
     } else {
         /* Don't allow any msg_send's to processes that are dying. Only have to
          * check here because of code in nano_signal.c
@@ -3320,10 +3325,6 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
             if (status == 0 && thp->args.ri.info) {
                 struct _msg_info rep;
 
-                /* We can use a fast inline version as we know the thread does
-                 * not have an unblock pending STUFF_RCVINFO(act, cop,
-                 * thp->args.ri.info);
-                 */
                 get_rcvinfo(act, -1, cop, &rep);
                 status = fastmsg_copy_rcvinfo(thp, thp->args.ri.info, &rep);
             }
@@ -3668,7 +3669,7 @@ restart_recv:
         int rcv_errno = EFAULT;
         int xferstat;
         bool deferred;
-        unsigned deferred_status = 0;
+        unsigned deferred_status = 0, notify_prio;
         uint32_t deferred_seq = 0;
         uint8_t buf[sizeof(thp->args.msbuff.buff)];
         uint32_t buflen = 0;
@@ -3823,7 +3824,7 @@ restart_recv:
          */
         if (kap->info) {
             /*  get_rcvinfo(thp, -1, cop, kap->info); */
-            STUFF_RCVINFO(thp, cop, kap->info);
+            fastmsg_fill_rcvinfo(act, thp, cop, kap->info);
             if (thp->flags & RTMUX_FLG_THR_BUFF_MSG) {
                 if (kap->info->msglen > act->args.ms.srcmsglen)
                     kap->info->msglen = act->args.ms.srcmsglen;
@@ -3913,6 +3914,9 @@ restart_recv:
             if (TYPE_MASK(thp->type) != TYPE_VTHREAD) /* a soul has no count */
                 deferred_seq = thread_wake_seq(thp);
         }
+        notify_prio = (chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY)
+                          ? 0
+                          : msg_client_notify_prio(thp);
         END_SMP_XFER(act, thp);
         kspinlock_unlock(&chp->lock);
 
@@ -3924,10 +3928,10 @@ restart_recv:
                 CRITICAL_INHERIT(act, thp);
             else
                 CRITICAL_CLEAR(act);
-            reply_client_priority(act, thp, thp->dpp);
+            reply_client_priority(act, thp, notify_prio, thp->dpp);
         } else {
             CRITICAL_CLEAR(act);
-            reply_client_priority(act, NULL, NULL);
+            reply_client_priority(act, NULL, 0, NULL);
         }
 
         /* Last: the wake can free the sender's connection and wait out the

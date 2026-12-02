@@ -118,6 +118,7 @@ bool inject_serve_line(struct inject_serve *, char *buf, size_t n);
 int inject_serve_cmd(struct inject_serve *, const char *fmt, ...);
 void inject_serve_stop(struct inject_serve *);
 int test_thread_blocked(pthread_t tid, int state);
+bool test_child_blocked(pid_t pid, int state, int ms);
 int test_chan_open(unsigned flags, int *chid, int *coid);
 int test_wait_flag(atomic_int *flag, int want, int ms);
 /* Reap pid as waitpid with no options does, retrying when a caught signal
@@ -184,6 +185,7 @@ int dup_reopen(void);
 int dup_reopen_child(const char *fdarg);
 int loader_exit_twice(void);
 int loader_exit_child(void);
+int remote_ipc_child(const char *pidarg, const char *chidarg);
 int k65_windows(void);
 int boot_tick_catch_up(void);
 int ns_open_deferral(void);

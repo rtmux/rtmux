@@ -187,7 +187,8 @@ static const struct toolbox_applet applets[] = {
      "xfer-trace PID | xfer-stats N | "
      "stall-claim-held PID MS | stall-force-claimed PID MS | "
      "stall-cap-peek PID TID | stall-send-pick PID TID | "
-     "grant-cap PID ipc|pa|debug|process | "
+     "grant-cap PID ipc|pa|debug|process | net-cred PID COID | "
+     "net-vthread PID VTID | remote-reach MASK [reset] | "
      "pte-superpage PID VA | "
      "pte-clear-superpage PID VA | pte-probe PID VA | "
      "fail-pte-map PID PAGES | manip-partial MIN | "
@@ -4346,6 +4347,21 @@ static int applet_inject(int argc, char **argv)
             if (!strcmp(argv[3], caps[i].name))
                 cap = caps[i].cap;
         rc = inject_call(INJECT_OP_GRANT_CAP, strtoul(argv[2], NULL, 0), cap);
+    } else if (argc == 4 && !strcmp(argv[1], "net-vthread")) {
+        rc = inject_call(INJECT_OP_NET_VTHREAD, strtoul(argv[2], NULL, 0),
+                         strtoul(argv[3], NULL, 0));
+    } else if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "reset"))) &&
+               !strcmp(argv[1], "remote-reach")) {
+        /* Exit 0 when every remote IPC site in MASK was reached. */
+        unsigned long want = strtoul(argv[2], NULL, 0);
+
+        rc = inject_call(INJECT_OP_REMOTE_REACH, argc == 4, 0);
+        if (rc >= 0)
+            printf("remote-reach=%#x\n", (unsigned) rc);
+        return rc >= 0 && ((unsigned long) rc & want) == want ? 0 : 3;
+    } else if (argc == 4 && !strcmp(argv[1], "net-cred")) {
+        rc = inject_call(INJECT_OP_NET_CRED, strtoul(argv[2], NULL, 0),
+                         strtoul(argv[3], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "pte-probe")) {
         /* Exit 0 when PID's page table has no leaf at VA, 3 when it has one. */
         rc = inject_call(INJECT_OP_PTE_PROBE, strtoul(argv[2], NULL, 0),

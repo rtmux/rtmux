@@ -169,6 +169,7 @@ void rdecl get_rcvinfo_for(const thread_t *rcv,
 
     /* thp->process == cop->process if we used remote_ipc_send() */
     if ((cop->flags & COF_NETCON) && TYPE_MASK(thp->type) == TYPE_VTHREAD) {
+        inject_remote_reach(REMOTE_VTHREAD_INFO);
         rep->srcnd = thp->un.remote.srcnd;
         rep->nd = cop->un.remote.nd;
         rep->pid = cop->un.remote.pid;
@@ -498,6 +499,7 @@ static void remote_ipc_unqueue(connect_t *cop, thread_t *thp)
 
     if (!chp)
         return;
+    inject_remote_reach(REMOTE_SEND_UNQUEUE);
     kspinlock_lock(&chp->lock);
     switch (thp->state) {
     case STATE_SEND:
@@ -587,6 +589,7 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
         break;
 
     case __KSYS_MSG_READWRITEV:
+    case __KSYS_MSG_READIOV: /* no local pages to name for a remote client */
         kcall_err(act, EREMOTE);
         return NULL;
 
@@ -635,6 +638,7 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
     }
 
     if (type == __KSYS_MSG_REPLYV || type == __KSYS_MSG_ERROR) {
+        inject_remote_reach(REMOTE_SEND_ENDS);
         if (thp->args.ms.server != 0) {
             thp->args.ms.server->client = 0;
             thp->args.ms.server = 0;
@@ -655,6 +659,7 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
                               __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE));
     act->state = STATE_REPLY;
     act->restart = 0;
+    inject_remote_reach(REMOTE_SEND_BLOCK);
 
     _TRACE_TH_EMIT_STATE(act, REPLY);
     block();
@@ -1182,6 +1187,7 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
     IPC_BLK(act);
     pril_add(&chp->send_queue, act);
     kspinlock_unlock(&chp->lock);
+    inject_remote_reach(REMOTE_MSG_QUEUED);
     cpu_smp_mb();
     ITF_CLR(act, RTMUX_ITF_WAIT_PENDING);
 

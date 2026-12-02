@@ -479,6 +479,22 @@ void dispatch_owner_pick(thread_t *thp, void *ra);
 #define dispatch_owner_ready(thp, ra) ((void) 0)
 #define dispatch_owner_pick(thp, ra) ((void) 0)
 #endif
+
+/* The remote IPC sites a debug-inject kernel counts as reached
+ * (INJECT_OP_REMOTE_REACH), for the fixture that drives them.
+ */
+enum inject_remote_site {
+    REMOTE_RCVID_SERVICE, /* lookup_rcvid: the service names a local thread */
+    REMOTE_RCVID_VTHREAD, /* lookup_rcvid: an rcvid names a virtual thread */
+    REMOTE_SEND_UNQUEUE,  /* remote_ipc_unqueue found the channel */
+    REMOTE_SEND_ENDS,     /* remote_ipc_send: a reply or error ends the wait */
+    REMOTE_SEND_BLOCK,    /* remote_ipc_send: the caller waits on the service */
+    REMOTE_MSG_QUEUED,    /* remote_ipc_msg: queued on a live channel */
+    REMOTE_NETCON_HANDOFF, /* sendv_body: a virtual thread's send taken */
+    REMOTE_NETCON_QUEUED,  /* sendv_body: a virtual thread's send queued */
+    REMOTE_VTHREAD_INFO,   /* get_rcvinfo_for: a virtual thread's info */
+    REMOTE_SITE_COUNT
+};
 #ifdef CONFIG_DEBUG_INJECT
 int inject_should_fail_alloc(process_t *prp,
                              soul_t *soulp); /* debug/inject.c */
@@ -519,6 +535,7 @@ void inject_send_lend_window(const process_t *prp);
 bool inject_block_release_window(thread_t *thp);
 void inject_block_release_done(void);
 void inject_note_queued_null(const thread_t *thp);
+void inject_remote_reach(unsigned site);
 void inject_unblock_reply_window(const thread_t *client);
 bool inject_reply_unblock_preempt(void);
 void inject_xfer_start(const thread_t *act);
@@ -759,6 +776,10 @@ static inline void inject_block_release_done(void) {}
 static inline void inject_note_queued_null(const thread_t *thp)
 {
     (void) thp;
+}
+static inline void inject_remote_reach(unsigned site)
+{
+    (void) site;
 }
 static inline void inject_unblock_reply_window(const thread_t *client)
 {
