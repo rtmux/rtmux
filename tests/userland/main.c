@@ -850,6 +850,74 @@ static int setid_probe_status(const char *path, const char *preload)
     return WEXITSTATUS(status);
 }
 
+/* --cred-alloc-failure: a credential change whose new credential cannot be
+ * allocated fails with EAGAIN and leaves the process its old one. This process
+ * first takes an effective gid no other process has, so its credential is its
+ * own (one link); a CONFIG_DEBUG_INJECT kernel then fails the allocation of
+ * the next new credential for it (FAIL_NEXT_CRED_ALLOC) and a setuid to a uid
+ * nobody has needs one. A change that dropped the old link before allocating
+ * freed the credential the process still named, so its ids and groups read
+ * back from freed memory and soul.credential.used fell by one.
+ * Return value: TC_EXIT_SKIP without fault injection or root, else 0.
+ */
+#define CRED_FAIL_BASE 46000
+
+int cred_alloc_failure(void)
+{
+    static const char *const used_key = "soul.credential.used";
+    gid_t groups[NGROUPS_MAX], back[NGROUPS_MAX];
+    char pidarg[16], detail[256];
+    long before = -1, after = -1;
+    uid_t ruid, euid;
+    gid_t rgid, egid;
+    int ng, n, rc, err, consumed;
+
+    if (geteuid() != 0 || inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    if (setegid((gid_t) (CRED_FAIL_BASE + getpid() % 1000)) != 0) {
+        test_fail("cred alloc failure fixture", strerror(errno));
+        return 0;
+    }
+    ruid = getuid();
+    euid = geteuid();
+    rgid = getgid();
+    egid = getegid();
+    ng = getgroups(NGROUPS_MAX, groups);
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    /* Armed first, so its helper process has come and gone before the count
+     * is read; the two readings bracket only the setuid.
+     */
+    if (ng < 0 || inject_run("fail-cred-alloc", pidarg, NULL) != 0 ||
+        kstats_quiet(-1, &used_key, &before, 1) != 0) {
+        test_fail("cred alloc failure fixture",
+                  "no groups, arm refused or no kstats");
+        return 0;
+    }
+    errno = 0;
+    rc = setuid((uid_t) (CRED_FAIL_BASE + 1000 + getpid() % 1000));
+    err = errno;
+    if (kstats_quiet(-1, &used_key, &after, 1) != 0)
+        after = -1;
+    consumed = inject_run("alloc-status", "consumed", NULL) == 0;
+    n = getgroups(NGROUPS_MAX, back);
+    snprintf(detail, sizeof detail,
+             "setuid rc=%d errno=%d consumed=%d; uid %d/%d gid %d/%d (were "
+             "%d/%d %d/%d); %d groups (were %d); %s %ld before, %ld after",
+             rc, err, consumed, (int) getuid(), (int) geteuid(),
+             (int) getgid(), (int) getegid(), (int) ruid, (int) euid,
+             (int) rgid, (int) egid, n, ng, used_key, before, after);
+    printf("  INFO  cred alloc failure: %s\n", detail);
+    check(rc == -1 && err == EAGAIN && consumed,
+          "a credential change that cannot allocate fails with EAGAIN",
+          detail);
+    check(getuid() == ruid && geteuid() == euid && getgid() == rgid &&
+              getegid() == egid && n == ng &&
+              memcmp(back, groups, (size_t) ng * sizeof groups[0]) == 0 &&
+              after == before,
+          "a failed credential change leaves the old credential", detail);
+    return 0;
+}
+
 /* Child half: become (ruid, euid) with gid 1000, then spawn the root-owned
  * set-uid probe. Secure mode follows the spawner's REAL uid versus the image
  * owner (0): real != 0 means secure (LD_PRELOAD ignored, issetugid() true) even
@@ -1426,6 +1494,12 @@ int main(int argc, char *argv[])
     }
     if (argc == 4 && !strcmp(argv[1], "--disconnect-child"))
         return disconnect_child(argv[2], argv[3]);
+    if (argc == 3 && !strcmp(argv[1], "--nfds-race-child"))
+        return nfds_race_child(!strcmp(argv[2], "grow"));
+    if (argc == 5 && !strcmp(argv[1], "--client-gone-child"))
+        return client_gone_child(argv[2], argv[3], argv[4]);
+    if (argc == 4 && !strcmp(argv[1], "--remote-pin-service"))
+        return remote_pin_service_child(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--client-info-child"))
         return client_info_child(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--long-send-child"))
@@ -1814,6 +1888,30 @@ int main(int argc, char *argv[])
         printf("[exit_flag_window]\n");
         if (exit_flag_window() == TC_EXIT_SKIP)
             test_skip("exit_flag_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--client-gone")) {
+        printf("[client_gone]\n");
+        if (client_gone() == TC_EXIT_SKIP)
+            test_skip("client_gone", "fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--remote-pin")) {
+        printf("[remote_pin]\n");
+        if (remote_pin_window() == TC_EXIT_SKIP)
+            test_skip("remote_pin", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--attach-souls")) {
+        printf("[attach_souls]\n");
+        if (attach_souls() == TC_EXIT_SKIP)
+            test_skip("attach_souls", "fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--cred-alloc-failure")) {
+        printf("[cred_alloc_failure]\n");
+        if (cred_alloc_failure() == TC_EXIT_SKIP)
+            test_skip("cred_alloc_failure", "root and fault injection required");
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--conn-teardown-window")) {

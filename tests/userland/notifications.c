@@ -27,6 +27,7 @@
 #include <stdalign.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/procfs.h>
 #include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
@@ -470,6 +471,25 @@ int inject_rcu_stall_waits(int hart, bool reset)
     snprintf(arg, sizeof arg, "%d", hart);
     n = inject_run("rcu-stall-waits", arg, reset ? "reset" : NULL);
     return n < 0 || n == 255 ? -1 : n;
+}
+
+/* RCU-sched waits, summed over every online hart, that had to wait for a hart
+ * held in an injected stall; reset clears the counts after reading. -1 on an
+ * error. Spawns a helper per hart, so never call it while a hart is held.
+ */
+int inject_rcu_stall_waits_all(bool reset)
+{
+    long harts = sysconf(_SC_NPROCESSORS_ONLN);
+    int sum = 0;
+
+    for (int h = 0; h < harts; h++) {
+        int n = inject_rcu_stall_waits(h, reset);
+
+        if (n < 0)
+            return -1;
+        sum += n;
+    }
+    return sum;
 }
 
 /* Wait, for three seconds at most, until thread tid of this process is blocked
@@ -1100,10 +1120,222 @@ static void test_client_info_after_disconnect(void)
                  rc, err, rc2, err2);
         check(rc == -1 && err == ESRCH && rc2 == -1 && err2 == ESRCH,
               "client_info_after_disconnect gone client gives ESRCH", detail);
+
+        /* The rcvid of the client's message names no client either: a key
+         * call on it fails as the other rcvid calls do.
+         */
+        {
+            uint32_t out = 0xdeadbeef;
+
+            errno = 0;
+            rc = msg_key_data(rcvid, RTMUX_KEYDATA_VERIFY, 0, &out, NULL, 0);
+            err = errno;
+            snprintf(detail, sizeof detail, "rc=%d errno=%d out=%#x", rc, err,
+                     (unsigned) out);
+            check(rc == -1 && err == ESRCH && out == 0xdeadbeef,
+                  "client_info_after_disconnect key call on the gone client's "
+                  "rcvid gives ESRCH",
+                  detail);
+        }
     }
 
     (void) __connect_detach((uint64_t) info.scoid);
     (void) channel_destroy(chid);
+}
+
+/* Two connect attaches racing for the last connection RLIMIT_NOFILE allows:
+ * one gets it and the other EMFILE, and the count is back where it was once
+ * the winner closes. The limit was checked on entry, before the client's
+ * vec_slock, so both could pass it and both publish, leaving the process one
+ * connection over its limit. The child reads its limit, fills its table with
+ * side-channel connections to its own channel until EMFILE, closes one, and
+ * races two threads on separate harts for it.
+ *
+ * In side mode it does that NFDS_RACE_ROUNDS times with side channels. In
+ * grow mode it races once for descriptors at the two highest indices the
+ * limit allows: a fresh process holds only its few low descriptors, so the
+ * fd vector is short of both and each attach has to grow it, drop every lock
+ * and attach again. A grown vector stays grown, so every grow round is a
+ * fresh child. Exits 0, NFDS_RACE_SKIP when the descriptor limit is out of
+ * the range it handles, or 1 after printing what went wrong.
+ */
+#define NFDS_RACE_ROUNDS 48
+#define NFDS_RACE_GROW_ROUNDS 16
+#define NFDS_RACE_SKIP 2 /* the child's exit: a limit this test cannot use */
+
+struct nfds_racer {
+    int chid, index, coid, err, pin_err;
+    unsigned mask;
+};
+
+/* Counts the racers at the start line; NFDS_RACE_ABORT sends one back. */
+static atomic_int nfds_race_gate;
+#define NFDS_RACE_ABORT (-100)
+
+static void *nfds_racer_run(void *arg)
+{
+    struct nfds_racer *r = arg;
+
+    r->coid = -1;
+    r->pin_err = test_pin_mask(r->mask) != 0 ? (errno ? errno : -1) : 0;
+    (void) atomic_fetch_add(&nfds_race_gate, 1);
+    while (atomic_load(&nfds_race_gate) >= 0 &&
+           atomic_load(&nfds_race_gate) < 2)
+        ;
+    if (atomic_load(&nfds_race_gate) < 0)
+        return NULL;
+    errno = 0;
+    r->coid = connect_attach(0, getpid(), r->chid, (unsigned) r->index, 0);
+    r->err = r->coid == -1 ? errno : 0;
+    return NULL;
+}
+
+int nfds_race_child(bool grow)
+{
+    struct nfds_racer r[2];
+    struct rlimit rl;
+    pthread_t t[2];
+    int *coids = NULL;
+    int chid = -1, n = 0, max, extra, ret = 1, round, wins, emfiles;
+    int rounds = grow ? 1 : NFDS_RACE_ROUNDS;
+
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+        printf("nfds race: getrlimit failed (errno %d)\n", errno);
+        return 1;
+    }
+    if (rl.rlim_cur < 16 || rl.rlim_cur > 4096) {
+        printf("nfds race: RLIMIT_NOFILE %llu out of range\n",
+               (unsigned long long) rl.rlim_cur);
+        return NFDS_RACE_SKIP;
+    }
+    max = (int) rl.rlim_cur + 16;
+    if (!(coids = malloc((size_t) max * sizeof *coids)) ||
+        (chid = channel_create(0)) == -1)
+        goto out;
+    while (n < max && (coids[n] = connect_attach(0, getpid(), chid,
+                                                 RTMUX_SIDE_CHANNEL, 0)) != -1)
+        n++;
+    if (n == max || errno != EMFILE || n == 0) {
+        printf("nfds race: fill to a limit of %d stopped at %d errno %d\n",
+               (int) rl.rlim_cur, n, errno);
+        goto out;
+    }
+    (void) __connect_detach((uint64_t) coids[--n]); /* one left */
+    if (grow && (fcntl((int) rl.rlim_cur - 1, F_GETFD) != -1 ||
+                 fcntl((int) rl.rlim_cur - 2, F_GETFD) != -1)) {
+        printf("nfds race: descriptors %d and %d already open\n",
+               (int) rl.rlim_cur - 2, (int) rl.rlim_cur - 1);
+        goto out;
+    }
+
+    for (round = 0; round < rounds; round++) {
+        atomic_store(&nfds_race_gate, 0);
+        for (int i = 0; i < 2; i++) {
+            r[i] = (struct nfds_racer) {
+                .chid = chid,
+                .index = grow ? (int) rl.rlim_cur - 1 - i
+                              : (int) RTMUX_SIDE_CHANNEL,
+                .mask = 2U << i,
+            };
+            if (pthread_create(&t[i], NULL, nfds_racer_run, &r[i]) != 0) {
+                printf("nfds race: pthread_create failed\n");
+                if (i) {
+                    atomic_store(&nfds_race_gate, NFDS_RACE_ABORT);
+                    (void) pthread_join(t[0], NULL);
+                }
+                goto out;
+            }
+        }
+        wins = emfiles = 0;
+        for (int i = 0; i < 2; i++) {
+            (void) pthread_join(t[i], NULL);
+            wins += r[i].coid != -1;
+            emfiles += r[i].coid == -1 && r[i].err == EMFILE;
+        }
+        for (int i = 0; i < 2; i++)
+            if (r[i].coid != -1)
+                (void) __connect_detach((uint64_t) r[i].coid);
+        if (r[0].pin_err || r[1].pin_err) {
+            /* Not on harts of their own, they may not race at all. */
+            printf("nfds race: pinning the racers failed (errno %d/%d)\n",
+                   r[0].pin_err, r[1].pin_err);
+            goto out;
+        }
+        if (wins != 1 || emfiles != 1) {
+            printf("nfds race: round %d (%s): coids %d/%d errno %d/%d\n",
+                   round, grow ? "growing the fd vector" : "side channels",
+                   r[0].coid, r[1].coid, r[0].err, r[1].err);
+            goto out;
+        }
+    }
+
+    /* The count is where it was: one more fits, and no other. */
+    extra = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0);
+    errno = 0;
+    coids[n] = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0);
+    if (extra == -1 || coids[n] != -1 || errno != EMFILE) {
+        printf("nfds race: after the rounds, attaches gave %d then %d (errno "
+               "%d)\n",
+               extra, coids[n], errno);
+        if (coids[n] != -1)
+            n++;
+    } else {
+        ret = 0;
+    }
+    if (extra != -1)
+        (void) __connect_detach((uint64_t) extra);
+out:
+    while (n)
+        (void) __connect_detach((uint64_t) coids[--n]);
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    free(coids);
+    return ret;
+}
+
+static int nfds_race_spawn(char *mode)
+{
+    char *argv[] = {"syscall_testing", "--nfds-race-child", mode, NULL};
+    int status = -1, rc;
+    pid_t pid;
+
+    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+    if (rc != 0)
+        return -1;
+    if (test_waitpid(pid, &status) != pid)
+        status = -1;
+    return status;
+}
+
+static void test_nfds_race(void)
+{
+    char detail[64];
+    int status, round;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3) {
+        test_skip("nfds race", "three harts required");
+        return;
+    }
+    status = nfds_race_spawn("side");
+    if (status != -1 && WIFEXITED(status) &&
+        WEXITSTATUS(status) == NFDS_RACE_SKIP) {
+        test_skip("nfds race", "RLIMIT_NOFILE outside 16..4096");
+        return;
+    }
+    snprintf(detail, sizeof detail, "status %#x", status);
+    check(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "two attaches racing for the last connection: one EMFILE", detail);
+    for (round = 0; round < NFDS_RACE_GROW_ROUNDS; round++) {
+        status = nfds_race_spawn("grow");
+        if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            break;
+    }
+    snprintf(detail, sizeof detail, "round %d of %d, status %#x", round,
+             NFDS_RACE_GROW_ROUNDS, status);
+    check(round == NFDS_RACE_GROW_ROUNDS,
+          "attaches racing to grow the fd vector for the last connection: "
+          "one EMFILE",
+          detail);
 }
 
 /* A global channel has no owning process and takes no receive, so a
@@ -2426,6 +2658,7 @@ void test_notifications(void)
     test_sigevent_foreign_code();
     test_notification_global_channel();
     test_client_info_after_disconnect();
+    test_nfds_race();
     if (disconnect_under_alloc_failure() == TC_EXIT_SKIP)
         test_skip("disconnect_under_alloc_failure", "fault injection unavailable");
 }

@@ -203,6 +203,20 @@ static int ri_service_answer(int svc, char out[2])
     return rc;
 }
 
+/* msg_key_data over one buffer; the raw status (0 or minus an errno). */
+static int ri_keydata(int rcvid,
+                      int op,
+                      uint32_t key,
+                      uint32_t *out,
+                      const void *msg,
+                      size_t len)
+{
+    iov_t iov;
+
+    SETIOV(&iov, (void *) msg, len);
+    return msg_key_data_r(rcvid, op, key, out, &iov, 1);
+}
+
 /* The remote IPC sites the fixture drives (enum inject_remote_site). */
 static const char *const ri_sites[] = {
     "lookup_rcvid: the service names a local thread",
@@ -285,6 +299,28 @@ static void ri_vthread_paths(int svc, int coid, const char *pid)
     check(rc == 0 && info.coid == 77 && info.priority == 12,
           "remote_ipc msg_info of a virtual thread's rcvid", detail);
 
+    /* A message key for a network connection's rcvid is made here, from the
+     * connection, not its virtual thread: CALCULATE on one rcvid mints the
+     * connection's secret, and VERIFY accepts it on another of its rcvids.
+     */
+    {
+        static const char msg[] = "remote-key";
+        uint32_t k = 0, ok = ~0u;
+        int rc2;
+
+        rc = ri_keydata(rcv5, RTMUX_KEYDATA_CALCULATE, 0, &k, msg, sizeof msg);
+        rc2 = rcv6 > 0 ? ri_keydata(rcv6, RTMUX_KEYDATA_VERIFY, k, &ok, msg,
+                                    sizeof msg)
+                       : -1;
+        snprintf(detail, sizeof detail,
+                 "calculate on rcvid %#x rc=%d, verify on rcvid %#x rc=%d "
+                 "out=%#x",
+                 rcv5, rc, rcv6, rc2, (unsigned) ok);
+        check(rc == 0 && rc2 == 0 && ok == 0,
+              "remote_ipc msg_key_data on a network connection's rcvids",
+              detail);
+    }
+
     /* msg_readiov names the client's pages: a remote client has none here. */
     {
         struct iovec piov[1];
@@ -356,8 +392,22 @@ static void ri_vthread_paths(int svc, int coid, const char *pid)
         check(inject_run("remote-reach", mask, NULL) == 0, detail, mask);
     }
 out:
-    if (ncoid != -1)
+    if (ncoid != -1) {
         (void) __connect_detach((uint64_t) ncoid);
+
+        /* The service's last reference is gone: the rcvid names no client. */
+        if (rcv5 > 0) {
+            uint32_t ok = 0;
+
+            rc = ri_keydata(rcv5, RTMUX_KEYDATA_VERIFY, 0, &ok, "x", 1);
+            snprintf(detail, sizeof detail, "rc=%d out=%#x", rc,
+                     (unsigned) ok);
+            check(rc == -ESRCH,
+                  "remote_ipc msg_key_data on a detached network connection's "
+                  "rcvid",
+                  detail);
+        }
+    }
     if (lch != -1)
         (void) channel_destroy(lch);
 }
