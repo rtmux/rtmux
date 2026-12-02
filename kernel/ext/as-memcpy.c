@@ -162,8 +162,11 @@ void kext_as_memcpy(void *data)
  * hands roottask a fresh pa_quantum, roottask needs to zero the page before
  * exposing it to a user mapping.
  *
- * paddr is validated to lie within real RAM bounds (avoid using the slot to
- * scribble on MMIO). len is capped at MEG(16) as a defensive safety net.
+ * The range must lie within one sysram block, so the slot cannot zero MMIO
+ * or RAM that startup kept out of the allocator (see pa_sysram_contains). It
+ * does not check who owns the pages: a holder of RTMUX_PRIV_CAP_PA can zero
+ * any sysram page, free or allocated. len is capped at MEG(16) as a defensive
+ * safety net.
  *
  * A run of pages is zeroed a page at a time, for XFER_BUDGET_US per call at
  * most, as a message transfer is: the call stops early when the budget is spent
@@ -193,9 +196,7 @@ void kext_kpage_zero(void *data)
         return;
     }
 
-    /* Refuse anything not entirely backed by real RAM — the comment above
-     * promised this; without it the slot can zero MMIO.
-     */
+    /* Refuse anything not entirely in one sysram block. */
     if (!pa_sysram_contains(kap->paddr, kap->len)) {
         SETKSTATUS(act, EINVAL);
         return;

@@ -1613,8 +1613,11 @@ int pa_sysram_overlap(struct pa_restrict *res)
 
 
 /* pa_sysram_contains — is the WHOLE [start, start+len) range inside a single
- * sysram block? (bh->end.paddr is inclusive, matching pa_sysram_overlap.) Used
- * by kext_kpage_zero to refuse zeroing anything that isn't real RAM, e.g. MMIO.
+ * sysram block? (bh->end.paddr is inclusive, matching pa_sysram_overlap.)
+ * sysram is the RAM the allocator manages, free or allocated. RAM that startup
+ * took with alloc_ram, called directly or by add_sysram for the avoid list (RAM
+ * that must not be handed out and overwritten), is not in it. Used by
+ * kext_kpage_zero to refuse anything not within a single sysram block.
  *
  * Returns 1 if fully contained, 0 otherwise.
  */
