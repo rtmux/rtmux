@@ -202,7 +202,10 @@ static const struct toolbox_applet applets[] = {
      "prio-settle-thread MIN | prio-settle-idle MIN | prio-settle-departure "
      "MAX | "
      "prio-settle-reset | prio-settle-hold MS | prio-settle-held MIN | "
-     "prio-settle-hold-settles MIN | rcu-stall-waits HART [reset]"},
+     "prio-settle-hold-settles MIN | rcu-stall-waits HART [reset] | "
+     "poison-process PID | poison-status | poison-release | "
+     "stall-remote-pin PID MS | remote-pin-seen | fail-cred-alloc PID | "
+     "soul-grow POOL PID | soul-grow-status"},
     {"kill", applet_kill, "kill [-SIG] PID ..."},
     {"login", applet_login, "login [USER]"},
     {"less", applet_less, "less [FILE ...]"},
@@ -3908,6 +3911,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_IRQ_CLAIM] = "irq-claim",
             [STALL_THREAD_COUNTED] = "thread-counted",
             [STALL_IRQ_MARK] = "irq-mark",
+            [STALL_REMOTE_PIN] = "remote-pin",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
@@ -4480,6 +4484,70 @@ static int applet_inject(int argc, char **argv)
             printf("manip-partial=%d\n", rc);
         return rc >= 0 && (unsigned long) rc >= strtoul(argv[2], NULL, 0) ? 0
                                                                           : 3;
+    } else if (argc == 3 && !strcmp(argv[1], "poison-process")) {
+        uint64_t pid;
+
+        if (inject_parse_u64(argv[2], &pid))
+            return 2;
+        rc = inject_call(INJECT_OP_POISON_PROCESS, pid, INJECT_POISON_ARM);
+    } else if (argc == 2 && (!strcmp(argv[1], "poison-status") ||
+                             !strcmp(argv[1], "poison-release"))) {
+        /* Exit 0 when a poisoned process soul is held (checked unwritten), 3
+         * when none is; poison-release then gives it back.
+         */
+        rc = inject_call(INJECT_OP_POISON_PROCESS, 0,
+                         !strcmp(argv[1], "poison-status")
+                             ? INJECT_POISON_STATUS
+                             : INJECT_POISON_RELEASE);
+        if (rc >= 0) /* stderr: serve answers on stdout */
+            fprintf(stderr, "poison-held=%d\n", rc);
+        return rc < 0 ? 1 : rc == 1 ? 0 : 3;
+
+    } else if (argc == 4 && !strcmp(argv[1], "stall-remote-pin")) {
+        uint64_t pid, ms;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms) ||
+            pid == 0)
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_REMOTE_PIN, pid, ms);
+    } else if (argc == 2 && !strcmp(argv[1], "remote-pin-seen")) {
+        /* Exit with what the last hold found: 0 none ended, 1 the service
+         * process was allocated as it ended, 2 it was freed by then.
+         */
+        rc = inject_call(INJECT_OP_STALL_REMOTE_PIN, 0, 0);
+        if (rc >= 0)
+            fprintf(stderr, "remote-pin-seen=%d\n", rc);
+        return rc < 0 ? 255 : rc;
+    } else if (argc == 3 && !strcmp(argv[1], "fail-cred-alloc")) {
+        uint64_t pid;
+
+        if (inject_parse_u64(argv[2], &pid))
+            return 2;
+        rc = inject_call(INJECT_OP_FAIL_NEXT_CRED_ALLOC, pid, 0);
+    } else if (argc == 4 && !strcmp(argv[1], "soul-grow")) {
+        unsigned id;
+        uint64_t pid;
+
+        for (id = 0; id < KSTAT_SOUL_COUNT; id++)
+            if (!strcmp(argv[2], pools[id]))
+                break;
+        if (id == KSTAT_SOUL_COUNT || inject_parse_u64(argv[3], &pid)) {
+            fprintf(stderr, "inject: bad pool or pid\n");
+            return 2;
+        }
+        rc = inject_call(INJECT_OP_SOUL_GROW_CHECK, id, pid);
+    } else if (argc == 2 && !strcmp(argv[1], "soul-grow-status")) {
+        /* Exit 0 once the armed grow ran with no kspinlock held, 3 before it
+         * ran, 4 when it ran under one, 5 when it found no memory.
+         */
+        rc = inject_call(INJECT_OP_SOUL_GROW_CHECK, KSTAT_SOUL_COUNT, 0);
+        if (rc >= 0)
+            printf("soul-grow=%d\n", rc);
+        return rc < 0                   ? 1
+               : rc == 1                ? 0
+               : rc == 0                ? 3
+               : rc == SOUL_GROW_FAILED ? 5
+                                        : 4;
     } else if ((argc == 2 || argc == 3) && !strcmp(argv[1], "alloc-status")) {
         /* With "consumed", also exit nonzero until an armed injection fired. */
         rc = inject_call(INJECT_OP_ALLOC_STATUS, 0, 0);

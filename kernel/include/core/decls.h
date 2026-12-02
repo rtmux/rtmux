@@ -566,6 +566,11 @@ void inject_stop_window(const thread_t *thp);
 void inject_exit_heir_window(const process_t *prp);
 void inject_exit_flag_window(const process_t *prp);
 void inject_chan_destroy_window(const process_t *prp);
+bool inject_process_soul_hold(process_t *prp, pid_t pid_was);
+void inject_remote_pin_window(const process_t *act_prp, const process_t *srv);
+void inject_cred_target(const process_t *prp);
+bool inject_cred_alloc_fails(void);
+void inject_soul_grow_check(process_t *prp, soul_t *soulp);
 void inject_force_join_window(const thread_t *thp);
 void inject_exit_begin(const process_t *prp);
 void inject_exit_handed_over(const process_t *prp, const thread_t *thp);
@@ -824,6 +829,26 @@ static inline void inject_exit_flag_window(const process_t *prp)
 static inline void inject_chan_destroy_window(const process_t *prp)
 {
     (void) prp;
+}
+static inline bool inject_process_soul_hold(process_t *prp, pid_t pid_was)
+{
+    (void) prp;
+    (void) pid_was;
+    return false;
+}
+static inline void inject_remote_pin_window(const process_t *act_prp,
+                                            const process_t *srv)
+{
+    (void) act_prp;
+    (void) srv;
+}
+static inline void inject_cred_target(const process_t *prp)
+{
+    (void) prp;
+}
+static inline bool inject_cred_alloc_fails(void)
+{
+    return false;
 }
 static inline void inject_force_join_window(const thread_t *thp)
 {

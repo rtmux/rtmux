@@ -731,7 +731,8 @@ void kext_process_destroy(void *data)
      * can never open a use-after-free window.
      */
     cap_revoke_object_all_tables(prp);
-    object_free(NULL, &process_souls, prp);
+    if (!inject_process_soul_hold(prp, pid))
+        object_free(NULL, &process_souls, prp);
     object_unreserve(&notification_souls); /* see process_soul_free */
     SETKSTATUS(act, 1);
 }

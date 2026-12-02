@@ -696,6 +696,51 @@ enum {
  */
 #define INJECT_OP_STALL_IRQ_MARK 140
 
+/* POISON_PROCESS(pid, 0): the next free of process pid's soul (its destroy)
+ * fills the soul with the freed-heap poison byte (0x6d) and holds it, so it is
+ * neither reused nor returned to the heap: a later read through a stale pointer
+ * to the process loads poison, and a later write to it is found when the soul
+ * is checked. One soul is held at a time; an arm checks and releases the one
+ * held before. POISON_PROCESS(0, INJECT_POISON_STATUS): ret is 0 while no soul
+ * is held, 1 when one is held, unwritten. POISON_PROCESS(0,
+ * INJECT_POISON_RELEASE): the same answer, and the held soul goes back to its
+ * pool. A held soul whose bytes changed crashes the kernel, naming the offset.
+ */
+#define INJECT_OP_POISON_PROCESS 130
+#define INJECT_POISON_ARM 0
+#define INJECT_POISON_STATUS 1
+#define INJECT_POISON_RELEASE 2
+
+/* STALL_REMOTE_PIN(pid, ms): the next connect attach by process pid to a remote
+ * node spins for ms milliseconds once it has read the remote IPC service's
+ * process and before it pins it, until SITE_RELEASE, ms, or the service process
+ * is freed (POISON_PROCESS holds it). The kernel call is an RCU-sched read
+ * section all that time, so a destroy of the service process waits for the hold
+ * to end before it frees the soul. STALL_REMOTE_PIN(0, 0): ret is 0 when no
+ * hold has ended since the arm, 1 when the service process read was still
+ * allocated as the hold ended, and 2 when POISON_PROCESS had poisoned and held
+ * it by then (freed in the window).
+ */
+#define INJECT_OP_STALL_REMOTE_PIN 131
+
+/* FAIL_NEXT_CRED_ALLOC(pid): the next allocation of a new credential for a
+ * credential change of process pid (kext_cred_set) fails once, as if the
+ * credential pool could not grow. Credentials are allocated with no owning
+ * process, which FAIL_NEXT_ALLOC passes over. ALLOC_STATUS reports whether it
+ * was consumed.
+ */
+#define INJECT_OP_FAIL_NEXT_CRED_ALLOC 132
+
+/* SOUL_GROW_CHECK(kstat_soul_id, pid): the next ordinary object_alloc of that
+ * pool charged to that process grows the pool first, as an empty pool does, and
+ * records how many kspinlocks its hart held at the grow.
+ * SOUL_GROW_CHECK(KSTAT_SOUL_COUNT, 0): ret is 0 while the armed grow has not
+ * run, SOUL_GROW_FAILED when it found no memory, else 1 plus the number of
+ * kspinlocks held there (1: none, so the heap work ran with interrupts on).
+ */
+#define INJECT_OP_SOUL_GROW_CHECK 133
+#define SOUL_GROW_FAILED 255
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -740,6 +785,7 @@ enum inject_site {
     STALL_IRQ_CLAIM,
     STALL_THREAD_COUNTED,
     STALL_IRQ_MARK,
+    STALL_REMOTE_PIN,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

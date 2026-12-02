@@ -101,7 +101,9 @@ void kext_cred_set(void *data)
 
     kspinlock_lock(&cred_slock);
     cred_dirty(prp);
+    inject_cred_target(prp);
     status = cred_set(&prp->cred, kap->cip);
+    inject_cred_target(NULL);
     kspinlock_unlock(&cred_slock);
     process_unpin(prp);
     SETKSTATUS(act, status);
