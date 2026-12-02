@@ -120,9 +120,11 @@ int kdecl ksys_channel_create(thread_t *act,
     /* Take the appropriate vector lock for the chvec mutations below:
      * prp->vec_slock for the per-process case, global_channel_slock for the
      * global path. Both are LOCK_CLASS_PROCVEC, distinct instances; only one is
-     * ever held in this kcall.
+     * ever held in this kcall. A full chvec is grown with the lock dropped
+     * (vector_grow) and everything below made again.
      */
     chvec_lock = prp ? &prp->vec_slock : &global_channel_slock;
+retry_add:
     kspinlock_lock(chvec_lock);
 
     /* Re-check death_chp under vec_slock (per-process case only — death_chp is
@@ -172,28 +174,32 @@ int kdecl ksys_channel_create(thread_t *act,
          */
         if ((act->process->flags & RTMUX_FLG_PROC_LOADING) ||
             !(act->process->priv_caps & RTMUX_PRIV_CAP_IPC)) {
-            object_free(prp, &channel_souls, chp);
+            object_free(prp, souls, chp);
             kspinlock_unlock(chvec_lock);
             return EPERM;
         }
         if (remote_ipc.prp || remote_ipc.chp) {
-            object_free(prp, &channel_souls, chp);
+            object_free(prp, souls, chp);
             kspinlock_unlock(chvec_lock);
             return EAGAIN;
         }
-        remote_ipc.prp = prp;
-        remote_ipc.chp = chp;
     }
     /* Add the channel to the channels vector. */
     chid = vector_add(chvec, chp, 1);
     if (chid == -1) {
-        object_free(prp, &channel_souls, chp);
-        if (kap->flags & RTMUX_FLG_CHF_NET_MSG) {
-            remote_ipc.prp = NULL;
-            remote_ipc.chp = NULL;
-        }
+        object_free(prp, souls, chp);
         kspinlock_unlock(chvec_lock);
+        if (vector_grow(chvec, 1, chvec_lock) == 0)
+            goto retry_add;
         return EAGAIN;
+    }
+
+    /* Registered only once the channel has its slot: a failed add frees it, and
+     * a remote attach must not find it before then.
+     */
+    if (kap->flags & RTMUX_FLG_CHF_NET_MSG) {
+        remote_ipc.prp = prp;
+        remote_ipc.chp = chp;
     }
 
     /* vector_add has now published "chp" — other CPUs can find it via
@@ -232,6 +238,10 @@ int kdecl ksys_channel_create(thread_t *act,
                     &global_channel->required_cap) != EOK) {
                 kspinlock_unlock(&chp->lock);
                 vector_rem(chvec, (unsigned) chid);
+                if (kap->flags & RTMUX_FLG_CHF_NET_MSG) {
+                    remote_ipc.prp = NULL;
+                    remote_ipc.chp = NULL;
+                }
                 object_free(prp, souls, chp);
                 kspinlock_unlock(chvec_lock);
                 return EAGAIN;

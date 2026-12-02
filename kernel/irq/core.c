@@ -213,8 +213,8 @@ static void interrupt_level_publish(interrupt_t **owner, interrupt_t *itp)
 /* Build a new attachment for a level, ready for interrupt_attach_commit().
  *
  * Does every allocation an attachment needs, so the commit under
- * intr_attach_slock allocates nothing but a possible vector growth. Three
- * kinds, recorded in itp->kind for the trap handler:
+ * intr_attach_slock allocates nothing (a full interrupt_vector is grown with
+ * the lock dropped). Three kinds, recorded in itp->kind for the trap handler:
  *   kernel callback (handler): kernel-internal ISR (clock_handler, trace);
  *   no callback, no event: IST model, the calling thread is woken from
  *                          interrupt_wait() when the interrupt fires;
@@ -324,7 +324,9 @@ void rdecl interrupt_attach_discard(interrupt_t *itp)
  * holds intr_attach_slock across this call and every later use of the entry, or
  * runs single-hart at boot. On failure nothing is published and the caller
  * frees the entry with interrupt_attach_discard() after dropping the lock.
- * Parameters:
+ * Should interrupt_vector be full, the lock is dropped while it grows
+ * (vector_grow) and the checks are made again, so the caller relies on nothing
+ * it read under the lock before this call. Parameters:
  *   itp : attachment from interrupt_attach_prepare()
  * Return value: the attachment id, or -1 with the errno set on the caller.
  */
@@ -332,18 +334,28 @@ int rdecl interrupt_attach_commit(interrupt_t *itp)
 {
     interrupt_t **owner;
     thread_t *act = itp->thread;
+    kspinlock_t *lock = pcpu_array[0].pc_alive ? &intr_attach_slock : NULL;
     int id;
     int err;
 
-    err =
-        interrupt_level_admit(&interrupt_level[itp->level], itp->flags, &owner);
-    if (err != EOK) {
-        kcall_err(act, err);
-        return -1;
-    }
-    if ((id = vector_add(&interrupt_vector, itp, 0)) == -1) {
-        kcall_err(act, EAGAIN);
-        return -1;
+    for (;;) {
+        err = interrupt_level_admit(&interrupt_level[itp->level], itp->flags,
+                                    &owner);
+        if (err != EOK) {
+            kcall_err(act, err);
+            return -1;
+        }
+        if ((id = vector_add(&interrupt_vector, itp, 0)) != -1)
+            break;
+        if (lock)
+            kspinlock_unlock(lock);
+        err = vector_grow(&interrupt_vector, 0, lock);
+        if (lock)
+            kspinlock_lock(lock);
+        if (err) {
+            kcall_err(act, EAGAIN);
+            return -1;
+        }
     }
     itp->id = id;
     PROC_FLG_SET(act->process, RTMUX_FLG_PROC_CHECK_INTR);
@@ -386,8 +398,8 @@ int rdecl interrupt_attach(unsigned level,
         return -1;
     if (locked)
         kspinlock_lock(&intr_attach_slock);
-    first = interrupt_level[level].queue == NULL;
     id = interrupt_attach_commit(itp);
+    first = interrupt_level[level].queue == itp && !itp->next;
     if (id != -1 && first && handler && !(flags & RTMUX_INTR_FLAGS_NO_UNMASK))
         (void) interrupt_unmask_count(level, NULL, UINT_MAX);
     if (locked)

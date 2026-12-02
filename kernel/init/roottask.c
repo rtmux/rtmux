@@ -212,9 +212,7 @@ static void ksys_start_roottask_umode(void)
         crash_halt("roottask launch: thread_souls alloc failed\n");
     memset(thp, 0, sizeof(*thp));
 
-    kspinlock_lock(&prp->vec_slock);
-    int tid = vector_add(&prp->threads, thp, 0);
-    kspinlock_unlock(&prp->vec_slock);
+    int tid = vector_add_grow(&prp->threads, thp, 0, &prp->vec_slock);
     if (tid != 0)
         crash_halt("roottask launch: cannot install thread at tid 0\n");
 

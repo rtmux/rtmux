@@ -228,24 +228,26 @@ void kext_process_create(void *data)
     }
     snap_time(&prp->start_time, 1);
 
-    /* Allocate a vector for 1 thread but don't get a thread entry. Under
-     * vec_slock like every mutation of the vector, though no other hart can
-     * reach prp yet.
+    /* Allocate a vector for 1 thread but don't get a thread entry. The array is
+     * switched to under vec_slock like every mutation of the vector, though no
+     * other hart can reach prp yet.
      */
-    kspinlock_lock(&prp->vec_slock);
-    int grown = vector_add(&prp->threads, NULL, 1);
-    kspinlock_unlock(&prp->vec_slock);
-    if (grown == -1) {
+    if (vector_grow(&prp->threads, 1, &prp->vec_slock) == -1) {
         process_soul_free(prp);
         process_unpin(parent);
         kcall_err(act, ENOMEM);
         return;
     }
 
-    /* Add process to the process table vector. */
+    /* Add process to the process table vector, growing it outside the lock
+     * while it is full.
+     */
+retry_pid:
     kspinlock_lock(&process_vector_slock);
     if ((pid = vector_add(&process_vector, prp, 0)) == -1) {
         kspinlock_unlock(&process_vector_slock);
+        if (vector_grow(&process_vector, 0, &process_vector_slock) == 0)
+            goto retry_pid;
         vector_free(&prp->threads);
         process_soul_free(prp);
         process_unpin(parent);

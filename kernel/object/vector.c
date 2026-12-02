@@ -203,12 +203,15 @@ static void vector_retire(void **slots, unsigned nentries)
  * grow copies the slot array and then publishes the copy, so a slot or flag a
  * mutator without that lock stores into the old array between the two is lost:
  * the copy, which every later lookup reads, never has it.
+ *
+ * vector_add never allocates: it runs under that lock, a kspinlock that keeps
+ * interrupts off, and the heap allocator's walk and a heap grow would add to
+ * that window. With no free slot at or above index it returns -1, and the
+ * caller drops the lock, calls vector_grow and retries.
  */
 int rdecl vector_add(vector_t *vec, void *object, unsigned index)
 {
-    unsigned nentries, inc;
-    void *ptr, *optr, **prev, **cur;
-    ptrdiff_t adjust;
+    void **prev, **cur;
 
     CHECK_VEC_LOCKED(vec);
     /* all objects must be 32-bit aligned; bit 1 is the caller's flag */
@@ -227,41 +230,67 @@ int rdecl vector_add(vector_t *vec, void *object, unsigned index)
             return (int) i;
         }
     }
+    return -1;
+}
 
-    /* No free spot so we must grow the vector. Max it out at 65K-1. */
-    if (vec->nentries == VECTOR_MAX) {
-        return -1;
+
+/* Whether vec has a free slot at or above index. Under the vector's lock. */
+static int vector_has_room(const vector_t *vec, unsigned index)
+{
+    void **cur;
+
+    if (!vec->nfree || index >= vec->nentries)
+        return 0;
+    for (cur = VECAND(vec->free, ~3); cur; cur = VECAND(*cur, ~3)) {
+        if ((unsigned) (cur - &vec->vector[0]) >= index)
+            return 1;
     }
+    return 0;
+}
 
-    if (index >= vec->nentries) {
-        nentries = index + 1; /* Grow to what was asked. */
-    } else {
-        nentries = (unsigned) vec->nentries +
-                   ((unsigned) vec->nentries + 4) / 4; /* Grow by 25% */
+
+/* The size a grow of an nentries-slot vector that needs a free slot at or above
+ * index takes.
+ */
+static unsigned vector_grow_size(unsigned nentries, unsigned index)
+{
+    unsigned n;
+
+    n = nentries + (nentries + 4) / 4; /* Grow by 25% */
+    if (index >= n) {
+        n = index + 1; /* Grow to what was asked. */
     }
 
     /* Always start out with a vector capable of handling at least 8 entries to
      * avoid memory fragmentation
      */
-    if (nentries < 8) {
-        nentries = 8;
+    if (n < 8) {
+        n = 8;
     }
+    if (n > VECTOR_MAX) {
+        n = VECTOR_MAX;
+    }
+    return n;
+}
 
-    if (nentries > VECTOR_MAX) {
-        nentries = VECTOR_MAX;
-    }
+
+/* Switch vec to ptr, an empty nentries-slot array: copy the slots into it, fix
+ * up the free list that runs through them, publish it and link the new slots.
+ * Under the vector's lock; allocates nothing.
+ */
+static void vector_install(vector_t *vec, void **ptr, unsigned nentries)
+{
+    void **optr = vec->vector, **prev, **cur;
+    unsigned inc;
+    ptrdiff_t adjust;
+
+    CHECK_VEC_LOCKED(vec);
 
     /* Note: since we need to fix up the entries, we cannot simply realloc a
      * bigger vector as this leave the vectors inconsistent (think timers firing
      * from the clock handler) See PR 24407. The old array, if any, outlives
      * this call (vector_retire).
      */
-    optr = vec->vector;
-    ptr = _scalloc(VECTOR_ARRAY_BYTES(nentries));
-
-    if (!ptr) {
-        return -1;
-    }
     if (optr)
         memcpy(ptr, optr, vec->nentries * sizeof(void *));
     inject_vector_grow_window(vec);
@@ -299,9 +328,80 @@ int rdecl vector_add(vector_t *vec, void *object, unsigned index)
     /* Update the vector info for the new size and possible location. */
     vec->nfree += (uint16_t) (nentries - vec->nentries);
     __atomic_store_n(&vec->nentries, (uint16_t) nentries, __ATOMIC_RELEASE);
+    CHECK_VEC(vec);
+}
 
-    /* Now that we have grown the vector the add can't fail! */
-    return object ? vector_add(vec, object, index) : (int) index;
+
+/* Give vec a free slot at or above index, for a vector_add that found none.
+ *
+ * Called without lock, the lock every mutation of vec takes, or with lock NULL
+ * by a caller that has vec to itself (boot, a process no other hart can reach).
+ * The larger array is allocated before lock is taken and switched to under it,
+ * so the allocator never runs with lock held. Should another hart have grown
+ * vec in between, the array is freed after lock is dropped and the size worked
+ * out again. A vector_add after this returns may still find no room, if another
+ * hart took the slot first; the caller then grows again.
+ * Return value: 0 when vec had a free slot at or above index under lock, -1
+ * when it has none and cannot grow (no memory, or VECTOR_MAX slots).
+ */
+int rdecl vector_grow(vector_t *vec, unsigned index, kspinlock_t *lock)
+{
+    void **ptr;
+    unsigned have, nentries;
+    int ret;
+
+    if (index >= VECTOR_MAX)
+        return -1; /* past the last slot any vector can have */
+    for (;;) {
+        have = __atomic_load_n(&vec->nentries, __ATOMIC_ACQUIRE);
+        nentries = vector_grow_size(have, index);
+
+        /* NULL at VECTOR_MAX slots or with no memory: the add can still go
+         * ahead if a slot was freed meanwhile.
+         */
+        ptr = nentries > have ? _scalloc(VECTOR_ARRAY_BYTES(nentries)) : NULL;
+        if (lock)
+            kspinlock_lock(lock);
+        if (vector_has_room(vec, index)) {
+            ret = 0;
+        } else if (vec->nentries != have) {
+            ret = 1; /* grown meanwhile, and still short: size it again */
+        } else if (ptr) {
+            vector_install(vec, ptr, nentries);
+            ptr = NULL;
+            ret = 0;
+        } else {
+            ret = -1; /* no room, and no memory or VECTOR_MAX slots */
+        }
+        if (lock)
+            kspinlock_unlock(lock);
+        if (ptr)
+            _sfree(ptr, VECTOR_ARRAY_BYTES(nentries));
+        if (ret <= 0)
+            return ret;
+    }
+}
+
+
+/* vector_add under lock (NULL: as for vector_grow), growing vec outside lock
+ * while it has no room, for a caller with nothing else to check under lock.
+ * Return value: as vector_add; -1 once vector_grow fails.
+ */
+int rdecl vector_add_grow(vector_t *vec,
+                          void *object,
+                          unsigned index,
+                          kspinlock_t *lock)
+{
+    int id;
+
+    do {
+        if (lock)
+            kspinlock_lock(lock);
+        id = vector_add(vec, object, index);
+        if (lock)
+            kspinlock_unlock(lock);
+    } while (id == -1 && vector_grow(vec, index, lock) == 0);
+    return id;
 }
 
 

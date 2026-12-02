@@ -75,6 +75,11 @@ void *rdecl vector_lookup(vector_t *vec, unsigned id);
 void *rdecl vector_lookup2(vector_t *vec, unsigned id);
 void *rdecl vector_search(vector_t *vec, unsigned id, unsigned *found);
 int rdecl vector_add(vector_t *vec, void *object, unsigned index);
+int rdecl vector_grow(vector_t *vec, unsigned index, kspinlock_t *lock);
+int rdecl vector_add_grow(vector_t *vec,
+                          void *object,
+                          unsigned index,
+                          kspinlock_t *lock);
 void *rdecl vector_rem(vector_t *vec, unsigned index);
 int rdecl vector_flag(vector_t *vec, unsigned index, int flag);
 void rdecl vector_free(vector_t *vec);

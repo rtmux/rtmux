@@ -1143,9 +1143,8 @@ int rdecl kernel_thread_create(void (*entry)(void *),
     thp->un.lcl.tls->__flags = PTHREAD_CANCEL_DISABLE;
     thp->un.lcl.tls->__pid = kernel_threads_prp->pid;
 
-    kspinlock_lock(&kernel_threads_prp->vec_slock);
-    tid = vector_add(&kernel_threads_prp->threads, thp, 0);
-    kspinlock_unlock(&kernel_threads_prp->vec_slock);
+    tid = vector_add_grow(&kernel_threads_prp->threads, thp, 0,
+                          &kernel_threads_prp->vec_slock);
     if (tid == -1) {
         _sfree(thp->un.lcl.stackaddr, thp->un.lcl.stacksize);
         _sfree(thp->un.lcl.tls, sizeof(*thp->un.lcl.tls));
@@ -1370,8 +1369,10 @@ int rdecl thread_create(thread_t *act,
      * concurrent callers across CPUs corrupt it (check_vec catches this at
      * vector.c:35). Per-process vec_slock serializes this region. The same lock
      * is taken by the matching vector_rem in thread_destroy below, and by the
-     * iteration walks in kext_process_shutdown / *_destroyall.
+     * iteration walks in kext_process_shutdown / *_destroyall. A full vector is
+     * grown with the lock dropped (vector_grow) and the add made again.
      */
+retry_add:
     kspinlock_lock(&prp->vec_slock);
 
     /* A process whose exit has begun gets no new thread: the exit's destroy
@@ -1400,8 +1401,8 @@ int rdecl thread_create(thread_t *act,
         /* Published with lookups invalid: the slot is stored with its flag
          * already set, so a lockless vector_lookup on another hart never
          * resolves the thread before it is set up and readied. Under vec_slock,
-         * as a mark set beside the lock can be lost to a vector_add that copies
-         * the slot array.
+         * as a mark set beside the lock can be lost to a grow that copies the
+         * slot array.
          */
         tid = vector_add(&prp->threads, VECOR(thp, 2), 0);
     }
@@ -1409,6 +1410,8 @@ int rdecl thread_create(thread_t *act,
         prp->valid_thp = thp;
     }
     kspinlock_unlock(&prp->vec_slock);
+    if (tid == -1 && vector_grow(&prp->threads, 0, &prp->vec_slock) == 0)
+        goto retry_add;
     if (tid < 0) {
         /* Never published, so no reader can hold the sporadic state: free it
          * here, or a refused or failed create leaks it.

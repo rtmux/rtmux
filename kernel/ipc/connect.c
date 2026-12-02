@@ -228,12 +228,36 @@ int kdecl ksys_connect_attach(thread_t *act,
     unsigned status;
     int chid_is_global = 0;
     int prps_pinned = 0;
+    int remote = 0;
 
 #define CONNECT_ATTACH_RETURN(rc) \
     do {                          \
         if (prps_pinned)          \
             process_unpin(prps);  \
         return (rc);              \
+    } while (0)
+
+    /* A vector the add found full is grown with every lock dropped
+     * (vector_grow), and the attach made again from the channel lookup on: the
+     * channel may have gone while no lock was held, so it is looked up (and a
+     * global one's capability checked) again, the connection limit checked
+     * again, and the reuse search starts over. The server process stays pinned;
+     * a remote attach gives up if the remote service has changed.
+     */
+#define CONNECT_ATTACH_REGROW(gvec, idx, lk)                                \
+    do {                                                                    \
+        if (vector_grow((gvec), (idx), (lk)) != 0)                          \
+            CONNECT_ATTACH_RETURN(EAGAIN);                                  \
+        if (!special && prpc->nfds > prpc->rlimit_vals_soft[RLIMIT_NOFILE]) \
+            CONNECT_ATTACH_RETURN(EMFILE);                                  \
+        cop_master = NULL;                                                  \
+        if (remote) {                                                       \
+            if (remote_ipc.prp != prps || remote_ipc.chp != chp)            \
+                CONNECT_ATTACH_RETURN(EAGAIN);                              \
+            goto common;                                                    \
+        }                                                                   \
+        chp = NULL;                                                         \
+        goto local_again;                                                   \
     } while (0)
 
     /* Locking participants:
@@ -297,6 +321,14 @@ int kdecl ksys_connect_attach(thread_t *act,
         if ((prps = remote_ipc.prp) == 0 || (chp = remote_ipc.chp) == 0) {
             CONNECT_ATTACH_RETURN(EREMOTE);
         }
+
+        /* Pinned like a local server: a full vector of it is grown with no lock
+         * held (CONNECT_ATTACH_REGROW).
+         */
+        if (process_pin(prps) != EOK)
+            CONNECT_ATTACH_RETURN(EREMOTE);
+        prps_pinned = 1;
+        remote = 1;
         goto common;
     }
     if (kap->pid == prpc->pid) {
@@ -319,6 +351,7 @@ int kdecl ksys_connect_attach(thread_t *act,
 
     kap->pid = prps->pid;
 
+local_again:
     vec = &prps->chancons;
     chid = kap->chid;
     chid_is_global = (chid & RTMUX_GLOBAL_CHANNEL) != 0;
@@ -416,7 +449,9 @@ common:
                                  newvec, cop,
                                  kap->index & ~RTMUX_SIDE_CHANNEL)) == -1) {
                             vec_slocks_unlock(prpc, prps);
-                            CONNECT_ATTACH_RETURN(EAGAIN);
+                            CONNECT_ATTACH_REGROW(
+                                newvec, kap->index & ~RTMUX_SIDE_CHANNEL,
+                                &prpc->vec_slock);
                         }
                         /* Check coid is allowed */
                         if ((kap->index & RTMUX_SIDE_CHANNEL) == 0 &&
@@ -484,7 +519,8 @@ common:
         -1) {
         object_free(prpc, &connect_souls, cop);
         vec_slocks_unlock(prpc, prps);
-        CONNECT_ATTACH_RETURN(EAGAIN);
+        CONNECT_ATTACH_REGROW(newvec, kap->index & ~RTMUX_SIDE_CHANNEL,
+                              &prpc->vec_slock);
     }
     /* Check coid is allowed */
     if ((kap->index & RTMUX_SIDE_CHANNEL) == 0 && !special &&
@@ -535,8 +571,18 @@ common:
                 connect_unreserve(cop);
                 vector_rem(newvec, (unsigned) coid);
                 object_free(prpc, &connect_souls, cop);
+
+                unsigned grow_past = prps->chancons.nentries;
+
                 vec_slocks_unlock(prpc, prps);
-                CONNECT_ATTACH_RETURN(EAGAIN);
+
+                /* A side channel to its own process took a slot of this vector
+                 * too: make it grow past the size seen, or the slot freed above
+                 * would count as room.
+                 */
+                CONNECT_ATTACH_REGROW(
+                    &prps->chancons, newvec == &prps->chancons ? grow_past : 1u,
+                    &prps->vec_slock);
             }
             cop->next = NULL;
         }
@@ -589,6 +635,7 @@ common:
 
     vec_slocks_unlock(prpc, prps);
     CONNECT_ATTACH_RETURN(ENOERROR);
+#undef CONNECT_ATTACH_REGROW
 #undef CONNECT_ATTACH_RETURN
 }
 

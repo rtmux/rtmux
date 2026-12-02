@@ -794,6 +794,41 @@ either lock, which also runs with interrupts disabled, is not part of that
 bound. The message send used to make this walk with no lock held. Not
 separately measured.
 
+### Slot vector growth under the vector lock
+
+The slot vectors (a process's threads, timers, channels and connections, and the
+global `process_vector`, `global_channel_vector` and `interrupt_vector`) are
+mutated under a kspinlock: `vec_slock`, `process_vector_slock`,
+`global_channel_slock` or `intr_attach_slock`, each held with interrupts off.
+`vector_add` (kernel/object/vector.c) used to allocate the larger slot array
+with that lock held when the vector was full, so the heap allocator's free-list
+walk, and a heap grow with its page mapping, ran inside the caller's
+interrupts-off window.
+
+Now no slot array is allocated under a vector's lock. `vector_add` takes a free
+slot at or above the index asked for, or returns -1. The caller then drops the
+lock and calls `vector_grow`, which allocates the larger array with no lock
+held, takes the lock, switches the vector to it, drops the lock, and the caller
+makes its add again (thread create, timer create, channel create, connect
+attach, process create and interrupt attach; boot and kernel-thread callers use
+`vector_add_grow`). The
+work done with the lock held is bounded by the vector's size, at most
+VECTOR_MAX (65534) slots: the free-list scan for a slot at or above the index,
+and on a grow the copy of the old slots, the fix-up of the free list that runs
+through them and the linking of the new slots. When another hart grew the
+vector between the allocation and the lock, the array is freed after the lock
+is dropped. A caller repeats its add only when another hart took the slot made
+for it (the `vector_grow`, `vector_add_grow` and `interrupt_attach_commit`
+loops are `peer_dependent` in scripts/preempt-inventory.txt; the other callers
+retry with a backward goto, which that inventory does not scan). The host test
+tests/host/test-kernel-vector.c fails if the allocator is called with the
+vector's lock held. Other allocations under these locks are not covered:
+channel create still takes its channel from the soul pool under the vector's
+lock, and connect attach its connection under both processes' `vec_slock`, and
+an empty pool grows through the allocator there. Not separately measured; it
+shows in the interrupts-off windows measured above as part of whichever lock
+class the vector's lock belongs to.
+
 ### Notification REPLACE and IF_UNIQUE walk
 
 A notification send with REPLACE or IF_UNIQUE (`notification_add`,
