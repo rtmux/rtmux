@@ -530,6 +530,7 @@ void inject_unblock_force_window(thread_t *thp);
 void inject_kpage_zero_slow(const thread_t *act);
 bool inject_kpage_zero_fail(const thread_t *act);
 void inject_thread_create_published(const process_t *prp);
+void inject_thread_create_counted(const process_t *prp);
 void inject_timer_settime_window(const process_t *prp);
 void inject_notification_lend_window(void);
 void inject_stop_window(const thread_t *thp);
@@ -537,6 +538,8 @@ void inject_exit_heir_window(const process_t *prp);
 void inject_exit_flag_window(const process_t *prp);
 void inject_chan_destroy_window(const process_t *prp);
 void inject_force_join_window(const thread_t *thp);
+void inject_exit_begin(const process_t *prp);
+void inject_exit_handed_over(const process_t *prp);
 void inject_vector_grow_window(const vector_t *vec);
 void inject_send_handoff_window(const process_t *prp);
 void inject_send_lend_window(const process_t *prp);
@@ -747,6 +750,10 @@ static inline void inject_thread_create_published(const process_t *prp)
 {
     (void) prp;
 }
+static inline void inject_thread_create_counted(const process_t *prp)
+{
+    (void) prp;
+}
 static inline void inject_timer_settime_window(const process_t *prp)
 {
     (void) prp;
@@ -771,6 +778,14 @@ static inline void inject_chan_destroy_window(const process_t *prp)
 static inline void inject_force_join_window(const thread_t *thp)
 {
     (void) thp;
+}
+static inline void inject_exit_begin(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_exit_handed_over(const process_t *prp)
+{
+    (void) prp;
 }
 static inline void inject_vector_grow_window(const vector_t *vec)
 {

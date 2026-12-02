@@ -318,17 +318,12 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
              * CV_WAIT REENTRY when it next calls cv_wait on that syp.
              */
             if (stamped_dead) {
-                /* Atomic: this can race thread_destroy's atomic body decrement
-                 * on another hart (a sibling self-reaping at the same time). A
-                 * plain -- here would lose an update and leave
-                 * prp->num_active_threads > 0 after every thread is gone,
-                 * tripping the assertion in kext_process_destroy (process.c).
-                 * The other num_active_threads writers (thread_create,
-                 * thread_destroy) are already atomic.
+                /* thread_destroy only reaps a STATE_DEAD thread, so make its
+                 * exit hand-over here: it leaves the active count and lookups,
+                 * and valid_thp and its timers pass to a thread that stays (the
+                 * exec caller, when an exec keeps one) or are dropped.
                  */
-                if (prp->num_active_threads > 0)
-                    (void) __atomic_sub_fetch(&prp->num_active_threads, 1,
-                                              __ATOMIC_ACQ_REL);
+                thread_exit_handover(prp, thp);
                 atomic_or(&thp->flags, RTMUX_FLG_THR_DETACHED);
 
                 /* A thread stamped dead here skips thread_destroy's teardown

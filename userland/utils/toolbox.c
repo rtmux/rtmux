@@ -182,6 +182,7 @@ static const struct toolbox_applet applets[] = {
      "stall-timer-settime PID MS | stall-notification-lend PID MS | "
      "stall-stop PID MS | stall-send-handoff PID MS | "
      "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "
+     "exit-overlaps MIN | stall-thread-counted PID MS | "
      "stall-send-lend PID MS | stall-copier PID MS | "
      "stall-chan-destroy PID MS | stall-force-join PID MS | "
      "stall-block-release PID TID MS | "
@@ -3901,6 +3902,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_FORCE_JOIN] = "force-join",
             [STALL_IRQ_TARGET] = "irq-target",
             [STALL_IRQ_CLAIM] = "irq-claim",
+            [STALL_THREAD_COUNTED] = "thread-counted",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
@@ -4258,6 +4260,19 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "stall-exit-heir")) {
         rc = inject_call(INJECT_OP_STALL_EXIT_HEIR, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));
+    } else if (argc == 3 && !strcmp(argv[1], "exit-overlaps")) {
+        /* Exit 0 once at least MIN exits overlapped the hold, 3 when fewer. */
+        uint64_t min;
+
+        if (inject_parse_u64(argv[2], &min))
+            return 2;
+        rc = inject_call(INJECT_OP_EXIT_OVERLAPS, 0, 0);
+        if (rc >= 0)
+            printf("exit-overlaps=%d\n", rc);
+        return rc < 0 ? 1 : (uint64_t) rc >= min ? 0 : 3;
+    } else if (argc == 4 && !strcmp(argv[1], "stall-thread-counted")) {
+        rc = inject_call(INJECT_OP_STALL_THREAD_COUNTED,
+                         strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
     } else if (argc == 5 && !strcmp(argv[1], "stall-exit-flag")) {
         uint64_t pid, flag_ms, grow_ms;
 

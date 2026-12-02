@@ -125,7 +125,9 @@ void rdecl timer_period(void);
 int rdecl timer_past(int clockid, int flags, uint64_t *firetime);
 bool rdecl timer_activate_unlock(ktimer_t *tip);
 int rdecl timer_deactivate(ktimer_t *tip);
-int rdecl timer_deactivate_target(ktimer_t *tip, const thread_t *thp);
+void rdecl timer_exit_handover(ktimer_t *tip,
+                               process_t *prp,
+                               const thread_t *thp);
 int rdecl timer_deactivate_remaining(ktimer_t *tip, struct _itimer *left);
 void rdecl timer_snapshot(ktimer_t *tip,
                           uint32_t *flags,
@@ -189,6 +191,7 @@ int rdecl kernel_thread_create(void (*entry)(void *),
                                thread_t **out);
 int rdecl kernel_thread_checkpoint(CPU_REGISTERS *regs);
 void rdecl thread_destroy(thread_t *thp);
+void rdecl thread_exit_handover(process_t *prp, thread_t *thp);
 void rdecl thread_destroyall(thread_t *thp);
 void rdecl thread_cancel(thread_t *thp);
 void rdecl thread_block_recheck(thread_t *thp, uint32_t wake_seq);

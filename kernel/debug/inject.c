@@ -43,7 +43,7 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_XFER_STATS || op == INJECT_OP_RCU_STALL_WAITS ||
            op == INJECT_OP_KPAGE_ZERO_STATUS || op == INJECT_OP_ARM_QUERY ||
            op == INJECT_OP_PIN_COUNT || op == INJECT_OP_BLOCK_RELEASE_SENDER ||
-           op == INJECT_OP_REMOTE_REACH;
+           op == INJECT_OP_REMOTE_REACH || op == INJECT_OP_EXIT_OVERLAPS;
 }
 
 atomic_ullong inject_spin_state;
@@ -232,6 +232,7 @@ static struct {
     atomic_bool released_seen; /* the last hold ended on release */
     atomic_bool done_seen;     /* the last hold ended on its done() */
     atomic_bool finished;      /* the held caller has acted since the arm */
+    atomic_int holding;        /* pid + 1 of the process held now, or 0 */
 } stall_site[STALL_SITES] = {
     [STALL_LOCK] = {.pid = -1},
     [STALL_LOCK_EARLY] = {.pid = -1},
@@ -274,6 +275,7 @@ static struct {
     [STALL_FORCE_JOIN] = {.pid = -1},
     [STALL_IRQ_TARGET] = {.pid = -1},
     [STALL_IRQ_CLAIM] = {.pid = -1},
+    [STALL_THREAD_COUNTED] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -568,6 +570,8 @@ static bool inject_stall_pred(enum inject_site site,
      */
     atomic_fetch_or_explicit(&stall_harts, 1ULL << get_cpunum(),
                              memory_order_release);
+    atomic_store_explicit(&stall_site[site].holding, prp_pid + 1,
+                          memory_order_release);
     atomic_store_explicit(&stall_site[site].taken, true, memory_order_release);
     inject_spin_begin();
     for (;;) {
@@ -582,6 +586,7 @@ static bool inject_stall_pred(enum inject_site site,
                           memory_order_release);
     atomic_store_explicit(&stall_site[site].done_seen, done_seen,
                           memory_order_release);
+    atomic_store_explicit(&stall_site[site].holding, 0, memory_order_release);
     inject_spin_end();
     atomic_fetch_and_explicit(&stall_harts, ~(1ULL << get_cpunum()),
                               memory_order_release);
@@ -1136,6 +1141,21 @@ void inject_send_handoff_window(const process_t *prp)
     inject_stall_once(STALL_SEND_HANDOFF, prp, NULL);
 }
 
+/* How many thread exits of a held process overlapped its hold (EXIT_OVERLAPS):
+ * for STALL_EXIT_HEIR, an exit call that began during the hold; for
+ * STALL_THREAD_COUNTED, an exit hand-over that ended during it.
+ */
+static atomic_uint exit_overlaps;
+
+/* Count an exit of prp when site is holding prp now. */
+static void inject_exit_overlap_note(enum inject_site site,
+                                     const process_t *prp)
+{
+    if (atomic_load_explicit(&stall_site[site].holding, memory_order_acquire) ==
+        prp->pid + 1)
+        atomic_fetch_add_explicit(&exit_overlaps, 1, memory_order_relaxed);
+}
+
 /* Called by an exiting thread that has picked the thread prp->valid_thp passes
  * to, before it stores it.
  */
@@ -1178,6 +1198,30 @@ void inject_force_join_window(const thread_t *thp)
         return;
     (void) inject_stall_pred(STALL_FORCE_JOIN, thp->process->pid, NULL, NULL,
                              inject_thread_dead, (void *) thp);
+}
+
+/* Called by a thread-exit kernel call before it takes its process's vec_slock,
+ * which a STALL_EXIT_HEIR hold keeps.
+ */
+void inject_exit_begin(const process_t *prp)
+{
+    inject_exit_overlap_note(STALL_EXIT_HEIR, prp);
+}
+
+/* Called by thread_create once it has counted the new thread active, before it
+ * readies it.
+ */
+void inject_thread_create_counted(const process_t *prp)
+{
+    inject_stall_once(STALL_THREAD_COUNTED, prp, NULL);
+}
+
+/* Called by an exiting thread once its exit hand-over (valid_thp and timers) is
+ * done.
+ */
+void inject_exit_handed_over(const process_t *prp)
+{
+    inject_exit_overlap_note(STALL_THREAD_COUNTED, prp);
 }
 
 /* Called by an exiting thread before it marks its slot in the thread vector. */
@@ -2036,7 +2080,16 @@ void kext_debug_inject(void *data)
         ret = inject_stall_arm(STALL_SEND_HANDOFF, arg0, arg1);
         break;
     case INJECT_OP_STALL_EXIT_HEIR:
-        ret = inject_stall_arm(STALL_EXIT_HEIR, arg0, arg1);
+    case INJECT_OP_STALL_THREAD_COUNTED:
+        if (inject_stall_args_valid(arg0, arg1))
+            atomic_store_explicit(&exit_overlaps, 0, memory_order_relaxed);
+        ret = inject_stall_arm(op == INJECT_OP_STALL_EXIT_HEIR
+                                   ? STALL_EXIT_HEIR
+                                   : STALL_THREAD_COUNTED,
+                               arg0, arg1);
+        break;
+    case INJECT_OP_EXIT_OVERLAPS:
+        ret = (int) atomic_load_explicit(&exit_overlaps, memory_order_relaxed);
         break;
     case INJECT_OP_STALL_CHAN_DESTROY:
         ret = inject_stall_arm(STALL_CHAN_DESTROY, arg0, arg1);

@@ -1194,28 +1194,42 @@ int rdecl timer_deactivate(ktimer_t *tip)
 }
 
 
-/* Deactivate tip only while it still targets thp (any target when thp is NULL),
- * tested under the wheel lock. A settime retargets the timer to its caller
- * before the activation that takes this lock, so an exit that decided to drop
- * thp's timers no longer undoes an arm another thread made meanwhile.
- * Parameters:
- *   tip : timer to deactivate
- *   thp : the thread it must still target, or NULL
- * Return value: non-zero if the timer was deactivated.
+/* Pass on or stop a timer of prp whose thread thp is exiting.
+ *
+ * An active timer that targets thp, or any active one once prp has no active
+ * thread left, goes to prp->valid_thp when it is a process timer and there is
+ * one, and is deactivated otherwise. The wheel lock owns an armed timer's
+ * flags, itime and target: the expiry reads them under it, and a settime takes
+ * the timer off the wheel under it before it writes them, so the look and the
+ * change here are one step against both, and a timer a settime is rearming is
+ * not active and is left to that settime.
+ *
+ * valid_thp is stored under vec_slock and read here under the wheel lock. A
+ * thread read as heir walks the timers itself after it hands valid_thp on, and
+ * that walk takes the wheel lock for this timer after this one drops it, so it
+ * finds the timer passed to it. One whose hand-over came before this read has
+ * stored its heir by then (its walk took this lock since), so the read sees
+ * that heir instead. Parameters:
+ *   tip : the timer, held by the caller (timer_hold)
+ *   prp : its process
+ *   thp : the exiting thread
  */
-int rdecl timer_deactivate_target(ktimer_t *tip, const thread_t *thp)
+void rdecl timer_exit_handover(ktimer_t *tip,
+                               process_t *prp,
+                               const thread_t *thp)
 {
-    int was_active = 0;
-
-    /* Only an active arm: a settime that has taken the timer off the wheel and
-     * not yet retargeted it is writing its new interval, which
-     * timer_deactivate_locked would clear.
-     */
     WHEEL_LOCK();
-    if ((tip->flags & RTMUX_TI_ACTIVE) && (!thp || tip->thread == thp))
-        was_active = timer_deactivate_locked(tip);
+    if ((tip->flags & RTMUX_TI_ACTIVE) &&
+        (tip->thread == thp ||
+         __atomic_load_n(&prp->num_active_threads, __ATOMIC_ACQUIRE) == 0)) {
+        thread_t *heir = __atomic_load_n(&prp->valid_thp, __ATOMIC_ACQUIRE);
+
+        if ((tip->flags & RTMUX_TI_TARGET_PROCESS) && heir)
+            tip->thread = heir;
+        else
+            (void) timer_deactivate_locked(tip);
+    }
     WHEEL_UNLOCK();
-    return was_active;
 }
 
 /* Read a user timer's time left and take it off the wheel, in one hold of the

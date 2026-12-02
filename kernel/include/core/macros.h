@@ -809,9 +809,10 @@ static __inline__ void __attribute__((__unused__)) atomic_boundary()
 
 /* COUNTED: a CREATING thread that thread_create has counted in
  * num_active_threads. Past that count the create cannot be rolled back, so the
- * thread will be readied: an exiting sibling may hand it a process-wide
- * interrupt attachment (interrupt_heir_ok). Set just before the count, cleared
- * under vec_slock when the thread first runs, and again in thread_destroy for a
+ * thread will be readied: an exiting sibling may hand it valid_thp, a process
+ * timer (thread_exit_heir_ok) or a process-wide interrupt attachment
+ * (interrupt_heir_ok). Set with the count under vec_slock, cleared under
+ * vec_slock when the thread first runs, and again in its exit hand-over for a
  * thread killed before that clear.
  */
 #define RTMUX_ITF_COUNTED 0x4000U

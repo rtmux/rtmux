@@ -1407,7 +1407,7 @@ retry_add:
         tid = vector_add(&prp->threads, VECOR(thp, 2), 0);
     }
     if (tid >= 0 && !prp->valid_thp) {
-        prp->valid_thp = thp;
+        __atomic_store_n(&prp->valid_thp, thp, __ATOMIC_RELEASE);
     }
     kspinlock_unlock(&prp->vec_slock);
     if (tid == -1 && vector_grow(&prp->threads, 0, &prp->vec_slock) == 0)
@@ -1454,7 +1454,7 @@ retry_add:
             kspinlock_lock(&prp->vec_slock);
             (void) vector_rem(&prp->threads, (unsigned) tid);
             if (prp->valid_thp == thp)
-                prp->valid_thp = NULL;
+                __atomic_store_n(&prp->valid_thp, NULL, __ATOMIC_RELEASE);
             kspinlock_unlock(&prp->vec_slock);
             (void) thread_set_as_prp(thp, NULL);
             rcu_sched_synchronize();
@@ -1522,8 +1522,14 @@ retry_add:
         prp->process_priority = 0; /* Set later on in the specret */
     }
 
-    ITF_SET(thp, RTMUX_ITF_COUNTED); /* no rollback from here on */
+    /* No rollback from here on. Counted and marked in one vec_slock section: an
+     * exit electing an heir under that lock sees both or neither.
+     */
+    kspinlock_lock(&prp->vec_slock);
+    ITF_SET(thp, RTMUX_ITF_COUNTED);
     __atomic_add_fetch(&prp->num_active_threads, 1, __ATOMIC_ACQ_REL);
+    kspinlock_unlock(&prp->vec_slock);
+    inject_thread_create_counted(prp);
 
     _TRACE_TH_EMIT_CREATE(thp);
 
@@ -1557,14 +1563,14 @@ retry_add:
         ready(thp);
     }
 
-    /* An exit that found only unreadied threads left (still STATE_DEAD) cleared
+    /* An exit that found no heir before this thread was counted cleared
      * valid_thp; elect this one now it is readied. The pin keeps it, and a
      * thread exiting is STATE_DEAD before it takes vec_slock, so one seen live
      * here hands valid_thp on again when it exits.
      */
     kspinlock_lock(&prp->vec_slock);
     if (!prp->valid_thp && thread_state_load_acquire(thp) != STATE_DEAD)
-        prp->valid_thp = thp;
+        __atomic_store_n(&prp->valid_thp, thp, __ATOMIC_RELEASE);
     kspinlock_unlock(&prp->vec_slock);
 
     /* Readied: a destroy pass may take the thread from here. */
@@ -1592,6 +1598,109 @@ void fpu_drop_claims(thread_t *thp)
     }
 }
 
+/* Whether thp2 may take valid_thp or a process timer from the exiting thread
+ * dying: a thread of the process other than dying that is either not STATE_DEAD
+ * or one thread_create has counted and not yet run (RTMUX_ITF_COUNTED), which
+ * can no longer fail to be made. A thread that has run, or that exits, has the
+ * mark cleared under vec_slock, so a dead thread seen marked here, under that
+ * lock, makes its own hand-over after this one (the rule interrupt_heir_ok
+ * applies to an interrupt attachment). Parameters:
+ *   thp2  : a published entry of the process's thread vector
+ *   dying : the exiting thread
+ * Return value: true when thp2 may take it.
+ */
+static bool thread_exit_heir_ok(thread_t *thp2, const thread_t *dying)
+{
+    return thp2 != dying &&
+           (thread_state_load_acquire(thp2) != STATE_DEAD ||
+            (__atomic_load_n(&thp2->internal_flags, __ATOMIC_ACQUIRE) &
+             RTMUX_ITF_COUNTED));
+}
+
+/* Take an exiting thread out of lookups and out of its process's active count,
+ * and hand on what it held for the process: valid_thp and its timers.
+ * thread_destroy runs it for a thread it tears down, and an exit's second pass
+ * for each thread it stamps dead, which thread_destroy then only reaps.
+ *
+ * The slot mark and the valid_thp election are made under vec_slock. A grow of
+ * the vector copies the slot array under it, so a flag set beside the lock can
+ * land in the old copy and be lost. And two threads exiting at once each hand
+ * valid_thp on here: an exiting thread is STATE_DEAD before it gets here and
+ * loses RTMUX_ITF_COUNTED under the lock, so a thread picked under the lock
+ * hands valid_thp on again when it exits itself, and the timer walk, which
+ * reads valid_thp under the same lock, passes a timer only to a thread whose
+ * own walk is still to come.
+ *
+ * Atomic decrement: two threads of this process can get here on different harts
+ * (destroy_claim serializes per thread, not per process). This is NOT the "last
+ * thread out" signal; that is the empty-thread-vector check at thread_destroy's
+ * vector_rem, which every reap passes through. Parameters:
+ *   prp : the thread's process
+ *   thp : the exiting thread, STATE_DEAD
+ */
+void rdecl thread_exit_handover(process_t *prp, thread_t *thp)
+{
+    unsigned i;
+
+    inject_exit_flag_window(prp);
+    kspinlock_lock(&prp->vec_slock);
+    vector_flag(&prp->threads, thp->tid, 1);
+
+    /* A thread killed before its first run still carries COUNTED: drop it here,
+     * under the lock the heir picks read it in and before this thread's own
+     * hand-overs, so no sibling hands it anything after them.
+     */
+    ITF_CLR(thp, RTMUX_ITF_COUNTED);
+    unsigned remaining = (unsigned) __atomic_sub_fetch(&prp->num_active_threads,
+                                                       1, __ATOMIC_ACQ_REL);
+
+    /* Elect also when valid_thp is NULL: an earlier exit that found only dying
+     * threads and one not yet counted left it so, and a thread counted since
+     * would otherwise miss this thread's timers.
+     */
+    if (remaining && (prp->valid_thp == thp || !prp->valid_thp)) {
+        thread_t *thp2, *thp3 = NULL;
+
+        for (i = 0; i < prp->threads.nentries; i++) {
+            /* VECP() will not match our thread. */
+            if (VECP(thp2, &prp->threads, i) &&
+                thread_state_load_acquire(thp2) != STATE_DEAD) {
+                inject_exit_heir_window(prp);
+                __atomic_store_n(&prp->valid_thp, thp2, __ATOMIC_RELEASE);
+                break;
+            } else if ((thp2 = VECP2(thp2, &prp->threads, i)) &&
+                       thread_exit_heir_ok(thp2, thp)) {
+                thp3 = thp2;
+            }
+        }
+
+        /* Only threads starting up are left: one readied that has not run yet,
+         * or one thread_create has counted and not yet readied.
+         */
+        if (prp->valid_thp == thp || !prp->valid_thp) {
+            __atomic_store_n(&prp->valid_thp, thp3, __ATOMIC_RELEASE);
+        }
+    } else if (!remaining) {
+        __atomic_store_n(&prp->valid_thp, NULL, __ATOMIC_RELEASE);
+    }
+    kspinlock_unlock(&prp->vec_slock);
+
+    /* Stop the timers targeting this thread, or pass a process timer to
+     * valid_thp (timer_exit_handover). Each is held while it is looked at, as
+     * another thread may destroy it meanwhile; the last put frees it here then.
+     * The timer's own lock is not taken: this can run on a trap's return path.
+     */
+    for (i = 0; i < prp->timers.nentries; ++i) {
+        ktimer_t *tip = timer_hold(prp, i);
+
+        if (!tip)
+            continue;
+        timer_exit_handover(tip, prp, thp);
+        timer_put(prp, tip);
+    }
+    inject_exit_handed_over(prp);
+}
+
 /* Destroy a thread.
  *
  * Atomically claims the thread, defers destruction of a victim still running a
@@ -1607,7 +1716,6 @@ void fpu_drop_claims(thread_t *thp)
 void rdecl thread_destroy(thread_t *thp)
 {
     process_t *prp = thp->process;
-    unsigned i;
     thread_t *jthp = NULL;
     int join_owned = 0;
     int last_active = 0; /* set iff this reap emptied prp->threads */
@@ -1894,115 +2002,7 @@ void rdecl thread_destroy(thread_t *thp)
             atomic_clr(&thp->flags, RTMUX_FLG_THR_ALLOCED_STACK);
         }
 
-        /* Make thread lookups invalid, and if there are still active threads
-         * hand valid_thp on to one that is not dead.
-         *
-         * Both under vec_slock. A vector_add that grows the vector copies the
-         * slot array under it, so a flag set beside the lock can land in the
-         * old copy and be lost. And two threads exiting at once each hand
-         * valid_thp on here: an exiting thread is STATE_DEAD before it takes
-         * the lock, and flags its slot under it, so a thread picked under the
-         * lock hands it on again when it exits itself, and the timer walk
-         * below, which reads valid_thp under the same lock, passes a timer only
-         * to a thread whose own walk is still to come.
-         *
-         * Atomic decrement: two threads of this process can reach here on
-         * different harts (destroy_claim serializes per-thread, not
-         * per-process), and pass-2 of kext_exit_destroy_threads decrements
-         * num_active_threads without vec_slock. NOTE: this is NOT the "last
-         * thread out" signal: pass-2 also decrements num_active_threads for
-         * REPLY/SEND threads, so the reach-zero here may be missed. The
-         * notification trigger is the empty-thread-vector check at the
-         * vector_rem below, which every reap path passes through.
-         */
-        inject_exit_flag_window(prp);
-        kspinlock_lock(&prp->vec_slock);
-        vector_flag(&prp->threads, thp->tid, 1);
-
-        /* A thread killed before its first run still carries COUNTED: drop it
-         * here, under the lock the interrupt heir pick reads it in and before
-         * this thread's attachment walk, so no sibling hands it one.
-         */
-        ITF_CLR(thp, RTMUX_ITF_COUNTED);
-        unsigned remaining = (unsigned) __atomic_sub_fetch(
-            &prp->num_active_threads, 1, __ATOMIC_ACQ_REL);
-        if (remaining && prp->valid_thp == thp) {
-            thread_t *thp2, *thp3 = NULL;
-
-            for (i = 0; i < prp->threads.nentries; i++) {
-                /* VECP() will not match our thread. */
-                if (VECP(thp2, &prp->threads, i) &&
-                    thread_state_load_acquire(thp2) != STATE_DEAD) {
-                    inject_exit_heir_window(prp);
-                    prp->valid_thp = thp2;
-                    break;
-                } else if ((thp2 = VECP2(thp2, &prp->threads, i)) &&
-                           thread_state_load_acquire(thp2) != STATE_DEAD) {
-                    thp3 = thp2;
-                }
-            }
-
-            /* Could happen if we only have threads starting up left */
-            if (prp->valid_thp == thp) {
-                prp->valid_thp = thp3;
-            }
-        } else if (!remaining) {
-            prp->valid_thp = NULL;
-        }
-        kspinlock_unlock(&prp->vec_slock);
-
-        /* Deactivate any timers targeting this thread, or pass a process timer
-         * to valid_thp. Each is held while it is looked at, as another thread
-         * may destroy it meanwhile; the last put frees it here then. The
-         * timer's own lock is not taken: this can run on a trap's return path.
-         * The look and the hand-over are made under vec_slock (see above).
-         */
-        for (i = 0; i < prp->timers.nentries; ++i) {
-            ktimer_t *tip = timer_hold(prp, i);
-            bool deactivate = false;
-            const thread_t *target = NULL;
-
-            if (!tip)
-                continue;
-
-            /* A timer of another thread is left alone while threads remain;
-             * skip the lock for it, and look again under the lock.
-             */
-            if (!(tip->flags & RTMUX_TI_ACTIVE) ||
-                (prp->num_active_threads != 0 && tip->thread != thp)) {
-                timer_put(prp, tip);
-                continue;
-            }
-            kspinlock_lock(&prp->vec_slock);
-            if ((tip->flags & RTMUX_TI_ACTIVE) &&
-                (prp->num_active_threads == 0 || tip->thread == thp)) {
-                if ((tip->flags & RTMUX_TI_TARGET_PROCESS) &&
-                    (prp->valid_thp)) {
-                    /* have to retarget to a new thread */
-                    tip->thread = prp->valid_thp;
-                } else {
-                    deactivate = true;
-                    if (prp->num_active_threads != 0)
-                        target = thp;
-                }
-            }
-            kspinlock_unlock(&prp->vec_slock);
-
-            /* A settime by another thread after the lock above retargets the
-             * timer to itself; leave that arm alone.
-             */
-            if (deactivate)
-                (void) timer_deactivate_target(tip, target);
-            timer_put(prp, tip);
-        }
-        if (prp->alarm) {
-            ktimer_t *tip = prp->alarm;
-
-            /* Alarm timers are always process based. */
-            if (tip->thread == thp) {
-                tip->thread = prp->valid_thp;
-            }
-        }
+        thread_exit_handover(prp, thp);
 
         /* Clean up after a SPORADIC thread */
         if (thp->policy == SCHED_SPORADIC) {
@@ -2136,10 +2136,11 @@ void rdecl thread_destroy(thread_t *thp)
          * robust trigger for the proc_threads_destroyed notification (fired
          * below) — EVERY reap path reaches this vector_rem exactly once (the
          * normal body reap AND the pass-2 STATE_DEAD reap in
-         * kext_exit_destroy_threads), whereas num_active_threads is decremented
-         * in two places and so cannot reliably name the last reaper. Captured
-         * under vec_slock, so exactly one reaper sees the empty vector and
-         * fires once.
+         * kext_exit_destroy_threads), whereas num_active_threads drops in
+         * thread_exit_handover, which pass 2 runs before this reap and for
+         * threads that are not reaped here yet, so it cannot name the last
+         * reaper. Captured under vec_slock, so exactly one reaper sees the
+         * empty vector and fires once.
          */
         last_active = (prp->threads.nentries == prp->threads.nfree);
         kspinlock_unlock(&prp->vec_slock);
@@ -2161,9 +2162,6 @@ void rdecl thread_destroy(thread_t *thp)
         uint64_t t1 = cpu_clock_ticks();
         post_cpu_cycles = t1 - post_vec_end_cycles;
     }
-
-    /* Remember the priority for the notifications below */
-    i = thp->real_priority;
 
     thp->schedinfo.rr_ticks =
         0; /* sanity check before we return it to the pool */
@@ -2550,13 +2548,22 @@ void rdecl thread_specret(thread_t *thp)
     }
     tsp->__arg = thp->args.wa.arg;
     tsp->__exitfunc = thp->args.wa.exitfunc;
-    if (!tsp->__exitfunc && thp->process->valid_thp) {
+    if (!tsp->__exitfunc) {
         /* We don't have thread termination (exitfunc) for this thread. Likely
          * it was created with SIGEV_THREAD. Use the same one as for the
          * valid_thp's. This mostly works since all threads created via
-         * pthread_create have the same exit function.
+         * pthread_create have the same exit function. Read once: a sibling's
+         * exit may change it meanwhile. It may be this thread, or one that has
+         * not run yet and so has no TLS (thread_exit_heir_ok): nothing to copy
+         * then.
          */
-        tsp->__exitfunc = thp->process->valid_thp->un.lcl.tls->__exitfunc;
+        thread_t *donor =
+            __atomic_load_n(&thp->process->valid_thp, __ATOMIC_ACQUIRE);
+        struct _thread_local_storage *dtls =
+            donor && donor != thp ? donor->un.lcl.tls : NULL;
+
+        if (dtls)
+            tsp->__exitfunc = dtls->__exitfunc;
     }
 
     tsp->__errptr = &tsp->__errval;

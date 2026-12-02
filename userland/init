@@ -238,6 +238,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A connection whose client detaches while its channel is destroyed must
     # be freed.
     stage suite --conn-teardown-window
+    # A process timer must pass to a counted thread still being created when
+    # the threads that could take it exit first.
+    stage suite --exit-counted-window
     # A notification send held between its unlock and its lend must not lend
     # once its notification, replaced or new, has been received.
     stage suite --notification-lend-window

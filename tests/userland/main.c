@@ -1386,6 +1386,8 @@ int main(int argc, char *argv[])
         return exit_heir_child();
     if (argc == 2 && !strcmp(argv[1], "--exit-flag-child"))
         return exit_flag_child();
+    if (argc == 2 && !strcmp(argv[1], "--exit-counted-child"))
+        return exit_counted_child();
     if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-child"))
         return rlimit_inherit_child();
     if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-grandchild"))
@@ -1793,6 +1795,12 @@ int main(int argc, char *argv[])
         printf("[conn_teardown_window]\n");
         if (conn_teardown_window() == TC_EXIT_SKIP)
             test_skip("conn_teardown_window", "two harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--exit-counted-window")) {
+        printf("[exit_counted_window]\n");
+        if (exit_counted_window() == TC_EXIT_SKIP)
+            test_skip("exit_counted_window", "three harts and fault injection required");
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--timer-destroy-window")) {

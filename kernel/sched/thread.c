@@ -180,6 +180,7 @@ int kdecl ksys_thread_destroy(thread_t *act,
 
     /* Verify the target thread exists. */
     if (kap->tid != -1) {
+        inject_exit_begin(prp);
         kspinlock_lock(&prp->vec_slock);
         thp = kap->tid ? vector_lookup(&prp->threads, (unsigned) (kap->tid - 1))
                        : act;

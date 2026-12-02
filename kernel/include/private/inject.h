@@ -557,6 +557,22 @@ enum {
  */
 #define INJECT_OP_STALL_EXIT_FLAG 81
 
+/* EXIT_OVERLAPS: how many thread exits of a held process overlapped its hold
+ * since STALL_EXIT_HEIR or STALL_THREAD_COUNTED was last armed: for
+ * STALL_EXIT_HEIR, exit kernel calls that began, before their first vec_slock,
+ * during the hold; for STALL_THREAD_COUNTED, exit hand-overs (valid_thp and
+ * timers) that ended during it. An exit test checks its exits really fell
+ * inside the hold.
+ */
+#define INJECT_OP_EXIT_OVERLAPS 115
+
+/* STALL_THREAD_COUNTED(pid, ms): the next thread_create in process pid spins
+ * for ms milliseconds once it has counted the new thread active and before it
+ * readies it, so the process's other threads can exit around a thread that can
+ * no longer fail to be made and has not run. SITE_STATUS reports it.
+ */
+#define INJECT_OP_STALL_THREAD_COUNTED 116
+
 /* GRANT_CAP(pid, cap): give a started test process the one capability bit cap,
  * one of INJECT_GRANT_CAPS, for privileged-call tests. RTMUX_PRIV_CAP_IPC,
  * which a started process never holds, lets a test register as the remote IPC
@@ -656,6 +672,7 @@ enum inject_site {
     STALL_FORCE_JOIN,
     STALL_IRQ_TARGET,
     STALL_IRQ_CLAIM,
+    STALL_THREAD_COUNTED,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

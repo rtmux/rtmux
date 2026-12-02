@@ -178,6 +178,8 @@ int exit_heir_child(void);
 int exit_flag_window(void);
 int exit_flag_child(void);
 int conn_teardown_window(void);
+int exit_counted_window(void);
+int exit_counted_child(void);
 int sync_kill_handoff(void);
 int block_request_race(void);
 int dispatch_window(void);
