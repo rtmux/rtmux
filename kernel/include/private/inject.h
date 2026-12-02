@@ -630,6 +630,24 @@ enum {
  */
 #define INJECT_OP_STALL_IRQ_CLAIM 112
 
+/* HOLD_EXIT_THREAD(pid, tid << 32 | ms): the exit of process pid leaves its
+ * thread tid (as pthread_t) alone, as one it cannot destroy yet: no destroy
+ * pass acts on it, so it stays in whatever wait it is in, and each pass asks to
+ * be made again while it is there. The hold ends ms milliseconds after the arm,
+ * or, with ms 0, only on HOLD_EXIT_THREAD(0, 0), which disarms it: a thread
+ * that never dies. One thread at a time.
+ */
+#define INJECT_OP_HOLD_EXIT_THREAD 107
+
+/* SLOW_REAP(ppid, ms): the next child of ppid, other than the caller, whose
+ * exit finds its threads all gone (kext_exit_destroy_threads) has its
+ * destruction held for ms milliseconds from then, as HOLD_EXIT_DESTROY holds
+ * it: one reap that takes that long, the negative control of the reap-time
+ * gates. ppid 0 disarms it. One arming process at a time: the arm excludes the
+ * last process to arm it.
+ */
+#define INJECT_OP_SLOW_REAP 108
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,

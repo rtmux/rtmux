@@ -20,6 +20,7 @@ PASS_GRACE=20
 HANG_DUMP_S="${HANG_DUMP_TIMEOUT:-120}"
 REPEAT=1
 LAPS=
+SLOW_REAP=
 PROCS=
 SOAK_HOURS=
 SOAK_MINUTES=
@@ -723,6 +724,10 @@ Options:
                     prints none and fails. Not serial-unblock, whose input the
                     host sends once per boot, nor rt-abuse and rt-abuse-instr,
                     whose checker judges one run
+  --slow-reap MS     leak-gate: the negative control. Builds the debug-inject
+                    kernel and holds one killspawn round's reap for MS ms
+                    (101 to 10000; guest rtmux.slow_reap=MS); the gate must
+                    then FAIL
   --crash-iterations N
                     crash-storm: crashing children per storm (default 5000)
   --hours N, --minutes N
@@ -1604,6 +1609,10 @@ while [ $# -gt 0 ]; do
             LAPS="$2"
             shift 2
             ;;
+        --slow-reap)
+            SLOW_REAP="$2"
+            shift 2
+            ;;
         --procs)
             PROCS="$2"
             shift 2
@@ -1847,6 +1856,25 @@ if [ "$MODE" = "leak-gate" ]; then
     [ -n "$LAPS" ] || LAPS=3
     [ "$TIMEOUT_SET" -eq 1 ] || TIMEOUT=1800
 fi
+case "$SLOW_REAP" in
+    "") ;;
+    *[!0-9]*)
+        echo "qemu-regress: --slow-reap needs a number of ms" >&2
+        exit 2
+        ;;
+    *)
+        # Over the gate's 100 ms, and within the injection's 10 s.
+        if [ "$((10#$SLOW_REAP))" -le 100 ] || [ "$((10#$SLOW_REAP))" -gt 10000 ]; then
+            echo "qemu-regress: --slow-reap takes 101 to 10000 ms" >&2
+            exit 2
+        fi
+        if [ "$MODE" != "leak-gate" ]; then
+            echo "qemu-regress: --slow-reap is only valid with --mode leak-gate" >&2
+            exit 2
+        fi
+        NEEDS_DEBUG_INJECT=1
+        ;;
+esac
 
 # --stress is a sustained-load variant of lkl-multi: it runs the cross-subsystem
 # net->fs loop many times to pound the shared timer path under dual-LKL load.
@@ -3133,6 +3161,9 @@ run_one()
     fi
     if [ -n "$LAPS" ]; then
         cmd+=("rtmux.laps=${LAPS}")
+    fi
+    if [ -n "$SLOW_REAP" ]; then
+        cmd+=("rtmux.slow_reap=${SLOW_REAP}")
     fi
     if [ "$MODE" = "crash-storm" ]; then
         cmd+=("rtmux.crash_iterations=${CRASH_ITERATIONS}")

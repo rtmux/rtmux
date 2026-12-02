@@ -47,6 +47,22 @@ int process_shutdown(process_t *prp, int exec);
 int process_reparent(pid_t pid);
 int signal_kill(pid_t pid, int signo, pid_t sender_pid);
 int process_threads_destroy(process_t *prp);
+
+/* One thread of a process whose exit has not destroyed it yet, for the report
+ * of a slow exit (kext_exit_thread_info).
+ */
+struct kcall_args_exit_thread_info {
+    process_t *prp;
+    uint32_t index;          /* in: the slot to look from; out: the slot read */
+    uint32_t tid;            /* out: the thread's pthread_t */
+    uint32_t state;          /* out: STATE_* */
+    int32_t syscall;         /* out: the kernel call it last made */
+    uint32_t flags;          /* out: RTMUX_FLG_THR_* */
+    uint32_t internal_flags; /* out: RTMUX_ITF_* */
+    uint64_t blocked_on;     /* out: the object it waits on, or 0 */
+    uint64_t sync_key;       /* out: the sync object of a sync wait, or 0 */
+};
+int process_exit_thread_info(struct kcall_args_exit_thread_info *info);
 int process_timer_destroy(process_t *prp, int id);
 int process_connect_detach(process_t *prp, int coid);
 int process_bind(pid_t pid);

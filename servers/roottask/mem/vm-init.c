@@ -52,6 +52,7 @@ static int vm_handler(message_context_t *mctp,
     process_t *peer;
     pid_t prp_pid;
     pid_t peer_pid = 0;
+    int peer_locked = 0; /* holding root_proc_lock(prp_pid) for a peer */
 
     /* The kernel heap is PTE_U=0, so roottask cannot chase prp->cred /
      * peer->cred kernel-VA pointer chains. The credential snapshot is pulled
@@ -149,6 +150,7 @@ peer_restart:
             return proc_status(ctp, EINVAL);
         }
         /* Try again, with the peer process */
+        peer_locked = peer != prp;
         prp = peer;
         prp_pid = peer_pid;
         goto peer_restart;
@@ -156,7 +158,7 @@ peer_restart:
     case _MEM_MAP:
         status = proc_wlock_adp(prp_pid);
         CRASHCHECK(status == -1);
-        status = vm_map(ctp, prp_pid, prp, &msg->map, &grown);
+        status = vm_map(ctp, prp_pid, prp, &msg->map, &grown, &peer_locked);
         break;
 
     case _MEM_CTRL:
@@ -217,7 +219,7 @@ peer_restart:
 
     proc_unlock_adp(prp_pid);
 
-    if (prp_pid != ctp->info.pid) {
+    if (peer_locked) {
         /* We're doing a peer process manipulation */
         root_proc_unlock(prp_pid);
     }

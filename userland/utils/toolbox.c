@@ -167,7 +167,8 @@ static const struct toolbox_applet applets[] = {
      "poke PID TID ready|stop | sched-stats | steal-stats [CPUS] | "
      "as-lock-stats | "
      "serve | "
-     "hold-exit-destroy PID MS | abandon-exec PID | "
+     "hold-exit-destroy PID MS | hold-exit-thread PID TID MS | "
+     "slow-reap PPID MS | abandon-exec PID | "
      "stall-switch PID TID MS | crash [shutdown] | stall-reply-claim PID MS | "
      "expect-invalid-reply-claim PID MS | "
      "preempt-reply-unblock PID | stall-unblock-race PID MS | "
@@ -4056,6 +4057,13 @@ static int applet_inject(int argc, char **argv)
         rc = inject_call(INJECT_OP_ABANDON_EXEC, strtoul(argv[2], NULL, 0), 0);
     } else if (argc == 4 && !strcmp(argv[1], "hold-exit-destroy")) {
         rc = inject_call(INJECT_OP_HOLD_EXIT_DESTROY, strtoul(argv[2], NULL, 0),
+                         strtoul(argv[3], NULL, 0));
+    } else if (argc == 5 && !strcmp(argv[1], "hold-exit-thread")) {
+        /* PID 0 disarms; MS 0 holds until then. */
+        return inject_tid_arm(INJECT_OP_HOLD_EXIT_THREAD, argv[2], argv[3],
+                              argv[4]);
+    } else if (argc == 4 && !strcmp(argv[1], "slow-reap")) {
+        rc = inject_call(INJECT_OP_SLOW_REAP, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));
     } else if (argc == 5 && !strcmp(argv[1], "poke")) {
         rc = inject_call(INJECT_OP_POKE, strtoul(argv[2], NULL, 0),

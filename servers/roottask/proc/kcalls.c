@@ -102,6 +102,18 @@ int process_threads_destroy(process_t *prp)
     return rc < 0 ? -rc : rc;
 }
 
+/* process_exit_thread_info — describe the first thread of a dying process at or
+ * after slot info->index (kext_exit_thread_info). Parameters:
+ *   info : prp (valid under root_proc_lock) and index in; the thread out
+ * Return value: EOK, or ESRCH when no thread is left from that slot on.
+ */
+int process_exit_thread_info(struct kcall_args_exit_thread_info *info)
+{
+    int rc = (int) syscall_priv(__KSYS_PRIV_EXIT_THREAD_INFO, info);
+
+    return rc < 0 ? -rc : rc;
+}
+
 /* process_timer_destroy — destroy one timer of a process. Parameters:
  *   prp : opaque kernel-VA pointer to the target process
  *   id  : timer id to destroy

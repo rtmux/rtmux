@@ -937,10 +937,12 @@ check-spawn-storm: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	exit $$rc
 
 # Runs the whole suite three times in one boot after a kill-and-spawn storm: far
-# longer than the other modes.
+# longer than the other modes. SLOW_REAP=MS runs its negative control instead
+# (a debug-inject kernel holds one reap MS ms), which must fail.
 check-leak-gate: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	$(msg) CHECK "resource leak gate (kill storm and repeated suite laps)"
-	$(Q)./scripts/qemu-regress.sh --mode leak-gate --timeout 1800
+	$(Q)./scripts/qemu-regress.sh --mode leak-gate --timeout 1800 \
+	    $(if $(SLOW_REAP),--slow-reap $(SLOW_REAP))
 
 # Boots a kernel and an initramfs from two different trees and requires exactly
 # one version-skew report. Builds two trees, so it is slow.

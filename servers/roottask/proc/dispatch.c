@@ -167,6 +167,7 @@ void proc_dispatch_init(void)
     notification_attach(dpp, 0, PROC_CODE_TERM, proc_terminate, NULL);
     notification_attach(dpp, 0, PROC_CODE_STOP, proc_stop_or_continue, NULL);
     notification_attach(dpp, 0, PROC_CODE_CONT, proc_stop_or_continue, NULL);
+    proc_exit_init();
 
     (void) notification_attach(dpp, MSG_FLAG_ALLOC_NOTIFICATION, 0,
                                proc_coredump, NULL);

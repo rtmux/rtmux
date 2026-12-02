@@ -26,6 +26,7 @@ rtmux_spawn_procs=0
 rtmux_crash_iterations=5000
 rtmux_soak_seconds=0
 rtmux_soak_interval=60
+rtmux_slow_reap=
 preempt_latency_args=
 if read cmdline < /sys/cmdline; then
     for arg in $cmdline; do
@@ -37,6 +38,7 @@ if read cmdline < /sys/cmdline; then
             rtmux.crash_iterations=*) rtmux_crash_iterations=${arg#rtmux.crash_iterations=} ;;
             rtmux.soak_seconds=*) rtmux_soak_seconds=${arg#rtmux.soak_seconds=} ;;
             rtmux.soak_interval=*) rtmux_soak_interval=${arg#rtmux.soak_interval=} ;;
+            rtmux.slow_reap=*) rtmux_slow_reap=${arg#rtmux.slow_reap=} ;;
             # The host audits late wakes against its own scheduling
             # (scripts/vcpu-steal.py).
             rtmux.host_audit=1) preempt_latency_args=--host-audit ;;
@@ -342,6 +344,10 @@ if test "$rtmux_run" = "debug-inject"; then
     # A forced exit whose threads take a while to destroy must not keep other
     # requests about the process waiting.
     stage suite --slow-reap-kill
+    # A slow exit's report must name the thread it waits for, and a thread
+    # that never dies must not keep roottask passing over its exit for ever.
+    stage suite --exit-thread-report
+    stage suite --exit-never-dying
     # An RLIMIT_CPU kill whose wake of the victim's blocked thread is held
     # must bill the hold as system time, not push the user time past the
     # limit.
@@ -1282,8 +1288,15 @@ if test "$mount_ok" = "1"; then
         else
             leak_laps=3
         fi
-        /bin/syscall_testing --killspawn &&
-            /bin/syscall_testing --laps "$leak_laps" && st_ok=1 || st_ok=0
+        # rtmux.slow_reap=MS (a debug-inject kernel) is the negative control:
+        # one round's reap is held MS ms, and the gate must fail.
+        if test -n "$rtmux_slow_reap"; then
+            /bin/syscall_testing --killspawn --slow-reap "$rtmux_slow_reap" &&
+                /bin/syscall_testing --laps "$leak_laps" && st_ok=1 || st_ok=0
+        else
+            /bin/syscall_testing --killspawn &&
+                /bin/syscall_testing --laps "$leak_laps" && st_ok=1 || st_ok=0
+        fi
         if test "$st_ok" = "1"; then
             echo "RTMux leak-gate: PASS"
         else

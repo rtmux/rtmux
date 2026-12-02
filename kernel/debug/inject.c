@@ -900,11 +900,48 @@ void inject_claim_held(void)
 static atomic_int exit_hold_pid = -1;
 static _Atomic uint64_t exit_hold_end;
 
+/* SLOW_REAP: the arm, the parent whose next exiting child is held in the high
+ * half and for how long (ms) in the low (0: none), taken whole by one exit; and
+ * the process that armed it, which is no candidate.
+ */
+static atomic_ullong slow_reap_arm;
+static atomic_int slow_reap_caller;
+
+/* The pid of prp's parent, or 0. */
+static pid_t inject_parent_pid(const process_t *prp)
+{
+    const process_t *parent;
+    pid_t ppid;
+
+    rcu_read_lock(&process_rcu);
+    parent = __atomic_load_n(&prp->parent, __ATOMIC_ACQUIRE);
+    ppid = parent ? parent->pid : 0;
+    rcu_read_unlock(&process_rcu);
+    return ppid;
+}
+
 /* Whether kext_exit_destroy_threads must ask for another pass for prp. */
 bool inject_exit_destroy_held(const process_t *prp)
 {
-    int pid = atomic_load_explicit(&exit_hold_pid, memory_order_acquire);
+    unsigned long long arm =
+        atomic_load_explicit(&slow_reap_arm, memory_order_acquire);
+    int pid;
 
+    /* SLOW_REAP: the first matching exit takes the arm and becomes the hold. */
+    if (arm &&
+        prp->pid !=
+            atomic_load_explicit(&slow_reap_caller, memory_order_relaxed) &&
+        inject_parent_pid(prp) == (pid_t) (arm >> 32) &&
+        atomic_compare_exchange_strong_explicit(&slow_reap_arm, &arm, 0,
+                                                memory_order_acq_rel,
+                                                memory_order_relaxed)) {
+        atomic_store_explicit(
+            &exit_hold_end,
+            r_time() + (arm & 0xffffffffU) * (qtimeptr->cycles_per_sec / 1000),
+            memory_order_relaxed);
+        atomic_store_explicit(&exit_hold_pid, prp->pid, memory_order_release);
+    }
+    pid = atomic_load_explicit(&exit_hold_pid, memory_order_acquire);
     if (pid < 0 || prp->pid != pid)
         return false;
     if (r_time() < atomic_load_explicit(&exit_hold_end, memory_order_relaxed))
@@ -912,6 +949,29 @@ bool inject_exit_destroy_held(const process_t *prp)
     (void) atomic_compare_exchange_strong_explicit(
         &exit_hold_pid, &pid, -1, memory_order_acq_rel, memory_order_relaxed);
     return false;
+}
+
+/* HOLD_EXIT_THREAD: the process (-1: none) and thread (pthread_t) an exit
+ * leaves alone, and until when (r_time; 0 until disarmed).
+ */
+static atomic_int exit_thread_hold_pid = -1;
+static atomic_uint exit_thread_hold_tid;
+static _Atomic uint64_t exit_thread_hold_end;
+
+/* Whether an exit's destroy pass must leave thread thp of prp alone. */
+bool inject_exit_thread_held(const process_t *prp, const thread_t *thp)
+{
+    int pid = atomic_load_explicit(&exit_thread_hold_pid, memory_order_acquire);
+    uint64_t end;
+
+    if (pid < 0 || prp->pid != pid ||
+        thp->tid + 1 !=
+            atomic_load_explicit(&exit_thread_hold_tid, memory_order_relaxed))
+        return false;
+
+    /* An expired hold is left armed, and harmless, until the next arm. */
+    end = atomic_load_explicit(&exit_thread_hold_end, memory_order_relaxed);
+    return !end || r_time() < end;
 }
 
 /* ABANDON_EXEC: the process whose next exec is given up, how far that exec has
@@ -2158,6 +2218,41 @@ void kext_debug_inject(void *data)
             memory_order_relaxed);
         atomic_store_explicit(&exit_hold_pid, (int) arg0, memory_order_release);
         ret = EOK;
+        break;
+    case INJECT_OP_HOLD_EXIT_THREAD:
+        if (arg0 > INT32_MAX ||
+            (arg0 && ((arg1 >> 32) == 0 ||
+                      (arg1 & 0xffffffffU) > INJECT_SPIN_MAX_MS))) {
+            ret = EINVAL;
+            break;
+        }
+        /* Withdraw the old hold before the new thread and time are seen. */
+        atomic_store_explicit(&exit_thread_hold_pid, -1, memory_order_release);
+        if (!arg0)
+            break;
+        atomic_store_explicit(&exit_thread_hold_tid, (unsigned) (arg1 >> 32),
+                              memory_order_relaxed);
+        atomic_store_explicit(
+            &exit_thread_hold_end,
+            (arg1 & 0xffffffffU)
+                ? r_time() +
+                      (arg1 & 0xffffffffU) * (qtimeptr->cycles_per_sec / 1000)
+                : 0,
+            memory_order_relaxed);
+        atomic_store_explicit(&exit_thread_hold_pid, (int) arg0,
+                              memory_order_release);
+        break;
+    case INJECT_OP_SLOW_REAP:
+        if (arg0 > INT32_MAX ||
+            (arg0 && (arg1 == 0 || arg1 > INJECT_SPIN_MAX_MS))) {
+            ret = EINVAL;
+            break;
+        }
+        atomic_store_explicit(&slow_reap_caller,
+                              act && act->process ? act->process->pid : 0,
+                              memory_order_relaxed);
+        atomic_store_explicit(&slow_reap_arm, arg0 ? arg0 << 32 | arg1 : 0,
+                              memory_order_release);
         break;
     case INJECT_OP_ABANDON_EXEC:
         if (arg0 > INT32_MAX) {

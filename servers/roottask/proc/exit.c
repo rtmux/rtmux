@@ -10,6 +10,7 @@
 
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include "externs.h"
 #include <sys/procmsg.h>
 #include <private/root-proc-info.h>
@@ -67,8 +68,38 @@ static _Atomic uint64_t exit_reap_max_ns;
 static _Atomic uint64_t exit_reap_over_100ms;
 static _Atomic uint64_t exit_terminate_repeats;
 
-/* A pass count at which a slow exit is first reported. */
+/* A pass count at which a slow exit is first reported, with its threads. */
 #define EXIT_PASSES_REPORTED 100
+
+/* The passes proc_exit_finish makes before it leaves the exit to the retry
+ * timer: about 10 s at one pass a millisecond.
+ */
+#define EXIT_PASSES_MAX 10000
+
+/* How often an exit left to the retry timer gets another pass. */
+#define EXIT_RETRY_NS 100000000ULL
+
+/* The most threads one report of a slow exit lists: the threads still there
+ * after 100 passes are those held up, which are few, and the bound keeps a
+ * process with many threads from flooding the log ring.
+ */
+#define EXIT_REPORT_LINES 64
+
+/* An exit left to the retry timer. */
+struct exit_retry {
+    struct exit_retry *next;
+    pid_t pid;
+};
+
+/* The exits left to the retry timer, and whether the timer runs: once armed it
+ * fires every EXIT_RETRY_NS until the list is empty. Both are under
+ * exit_retry_mutex, which is never taken with a process lock held (the timer's
+ * passes take process locks under it). exit_retry_timer is -1 without a timer.
+ */
+static pthread_mutex_t exit_retry_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct exit_retry *exit_retry_list;
+static bool exit_retry_running;
+static int exit_retry_timer = -1;
 
 void proc_exit_reap_stats(uint64_t *max_ns,
                           uint64_t *over_100ms,
@@ -90,6 +121,127 @@ static void exit_reap_account(uint64_t ns)
         atomic_fetch_add(&exit_reap_over_100ms, 1);
 }
 
+/* Log the threads of process pid that its exit has not destroyed yet: tid,
+ * state, last kernel call, flags, and what each waits on (the object of a
+ * message or other kernel wait, the sync object of a mutex, condvar or
+ * semaphore wait). Called with root_proc_lock(pid) held, which keeps prp.
+ * Parameters:
+ *   pid : the process
+ *   prp : its kernel process, from root_proc_lock
+ */
+static void exit_report_threads(pid_t pid, process_t *prp)
+{
+    struct kcall_args_exit_thread_info info = {.prp = prp};
+    unsigned n;
+
+    for (n = 0; n < EXIT_REPORT_LINES && process_exit_thread_info(&info) == EOK;
+         n++, info.index++)
+        root_warn(
+            "exit: pid %d: tid %u state %u syscall %d flags 0x%x "
+            "iflags 0x%x blocked_on 0x%llx sync 0x%llx\n",
+            (int) pid, info.tid, info.state, info.syscall, info.flags,
+            info.internal_flags, (unsigned long long) info.blocked_on,
+            (unsigned long long) info.sync_key);
+    if (n == EXIT_REPORT_LINES && process_exit_thread_info(&info) == EOK)
+        root_warn("exit: pid %d: more threads from slot %u\n", (int) pid,
+                  info.index);
+}
+
+/* Leave the exit of process pid to the retry timer, starting the timer if it is
+ * not running. Called without the process lock.
+ *
+ * Return value: 0, or -1 when the exit could not be left to it (no memory, or
+ * the timer would not start); the caller then goes on passing itself.
+ */
+static int exit_retry_add(pid_t pid)
+{
+    struct _itimer value = {.nsec = EXIT_RETRY_NS,
+                            .interval_nsec = EXIT_RETRY_NS};
+    struct exit_retry *er = malloc(sizeof *er);
+    int rc = 0;
+
+    if (!er)
+        return -1;
+    er->pid = pid;
+    pthread_mutex_lock(&exit_retry_mutex);
+    if (!exit_retry_running) {
+        if (__timer_settime((timer_t) exit_retry_timer, 0, &value, NULL) == 0) {
+            exit_retry_running = true;
+        } else {
+            root_warn("exit: cannot start the retry timer (%d)\n", errno);
+            rc = -1;
+        }
+    }
+    if (rc == 0) {
+        er->next = exit_retry_list;
+        exit_retry_list = er;
+    }
+    pthread_mutex_unlock(&exit_retry_mutex);
+    if (rc)
+        free(er);
+    return rc;
+}
+
+/* proc_exit_retry — the retry timer's notification: one destroy pass for each
+ * exit proc_exit_finish left to it. An exit whose threads are gone, or whose
+ * process is (a pid names one process: a slot reused under a new generation
+ * fails the lock), leaves the list; the timer stops once it is empty.
+ */
+static int proc_exit_retry(message_context_t *ctp,
+                           int code,
+                           unsigned flags,
+                           void *handle)
+{
+    static const struct _itimer off;
+    struct exit_retry **pp, *er;
+
+    (void) ctp;
+    (void) code;
+    (void) flags;
+    (void) handle;
+    pthread_mutex_lock(&exit_retry_mutex);
+    for (pp = &exit_retry_list; (er = *pp);) {
+        process_t *prp = root_proc_lock(er->pid);
+        int rc = prp ? process_threads_destroy(prp) : ESRCH;
+
+        if (prp)
+            root_proc_unlock(er->pid);
+        if (rc == EAGAIN) {
+            pp = &er->next;
+            continue;
+        }
+        if (prp && rc == EOK)
+            root_warn("exit: pid %d: threads destroyed on a retry\n",
+                      (int) er->pid);
+        else if (prp)
+            root_warn("exit: pid %d: retry pass failed (%d), given up\n",
+                      (int) er->pid, rc);
+        *pp = er->next;
+        free(er);
+    }
+    if (!exit_retry_list && exit_retry_running &&
+        __timer_settime((timer_t) exit_retry_timer, 0, &off, NULL) == 0)
+        exit_retry_running = false;
+    pthread_mutex_unlock(&exit_retry_mutex);
+    return 0;
+}
+
+/* proc_exit_init — set up the retry timer of proc_exit_finish. Without it, an
+ * exit is never left to the timer: proc_exit_finish passes until it is done.
+ */
+void proc_exit_init(void)
+{
+    struct sigevent event;
+    int code = notification_attach(dpp, MSG_FLAG_ALLOC_NOTIFICATION, 0,
+                                   proc_exit_retry, NULL);
+
+    SIGEV_NOTIFICATION_INIT(&event, ROOTTASK_COID, -1, code, 0);
+    if (code == -1 ||
+        (exit_retry_timer = __timer_create(CLOCK_MONOTONIC, &event)) == -1)
+        root_warn("exit: no retry timer (%d): slow exits are not bounded\n",
+                  errno);
+}
+
 /* proc_exit_finish — destroy the threads of a process whose exit
  * proc_exit_begin_locked started, without holding its lock.
  *
@@ -97,31 +249,59 @@ static void exit_reap_account(uint64_t ns)
  * the call, and drops it before the 1 ms pause that a pass asking to be made
  * again is followed by. The passes end when every thread is gone or the process
  * is: nothing outside the process holds a thread up for longer than one message
- * transfer. An exit still at it after EXIT_PASSES_REPORTED passes is reported,
- * and again every 1000; the time each call takes goes to /sys/kstats.
- * Parameters:
+ * transfer. An exit still at it after EXIT_PASSES_REPORTED passes is reported
+ * with the threads it has left, and again every 1000. After EXIT_PASSES_MAX
+ * passes the threads are reported once more and the exit is left to the retry
+ * timer, which makes a pass every EXIT_RETRY_NS until they are gone, so that a
+ * thread that never dies does not keep this roottask thread, and the request it
+ * serves, for ever. The callers (an _exit, a SIGKILL, a /proc kill, a failed
+ * exec, a retired loader shell, a kill kept while loading or before the system
+ * channel) only start the exit and reply: none uses the process after this
+ * returns, so one left to the timer is a process that is still ending, as it is
+ * while this runs. The time each call takes goes to /sys/kstats. Parameters:
  *   pid : the process
  */
 void proc_exit_finish(pid_t pid)
 {
     static const struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
     uint64_t t0 = root_now_ns();
+    unsigned tries;
 
-    for (unsigned tries = 1;; tries++) {
+    for (tries = 1;; tries++) {
         process_t *prp = root_proc_lock(pid);
         int rc;
 
         if (!prp)
             break;
         rc = process_threads_destroy(prp);
-        root_proc_unlock(pid);
-        if (rc != EAGAIN)
-            break;
-        if (tries == EXIT_PASSES_REPORTED || tries % 1000 == 0)
+        if (rc == EAGAIN &&
+            (tries == EXIT_PASSES_REPORTED || tries % 1000 == 0)) {
             root_warn(
                 "exit: pid %d: threads still being destroyed after %u "
                 "passes\n",
                 (int) pid, tries);
+
+            /* Also at each hand-off to the timer, which may take more than one
+             * attempt.
+             */
+            if (tries == EXIT_PASSES_REPORTED || tries >= EXIT_PASSES_MAX)
+                exit_report_threads(pid, prp);
+        }
+        root_proc_unlock(pid);
+        if (rc != EAGAIN)
+            break;
+
+        /* Without a timer, or should it not start, the passes go on, and the
+         * hand-off is tried again with each report rather than each pass, so
+         * that a timer that will not start does not log, nor allocate, once a
+         * millisecond.
+         */
+        if (tries >= EXIT_PASSES_MAX && tries % 1000 == 0 &&
+            exit_retry_timer != -1 && exit_retry_add(pid) == 0) {
+            root_warn("exit: pid %d: left to the retry timer after %u passes\n",
+                      (int) pid, tries);
+            break;
+        }
         (void) nanosleep(&ts, NULL);
     }
     exit_reap_account(root_now_ns() - t0);

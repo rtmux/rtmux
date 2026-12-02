@@ -521,6 +521,7 @@ void inject_sync_waker_stall(thread_t *thp);
 void inject_reply_claim_stall(const connect_t *received);
 void inject_claim_held(void);
 bool inject_exit_destroy_held(const process_t *prp);
+bool inject_exit_thread_held(const process_t *prp, const thread_t *thp);
 bool inject_exec_begin_again(const process_t *prp, pid_t shell);
 bool inject_exec_begin_gone(const process_t *prp, pid_t shell);
 void inject_cap_peek_window(const thread_t *act);
@@ -719,6 +720,13 @@ static inline bool inject_exec_begin_gone(const process_t *prp, pid_t shell)
 static inline bool inject_exit_destroy_held(const process_t *prp)
 {
     (void) prp;
+    return false;
+}
+static inline bool inject_exit_thread_held(const process_t *prp,
+                                           const thread_t *thp)
+{
+    (void) prp;
+    (void) thp;
     return false;
 }
 static inline void inject_cap_peek_window(const thread_t *act)

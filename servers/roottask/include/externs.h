@@ -201,6 +201,7 @@ void signal_loaded(pid_t pid);
 /* Defined in servers/roottask/proc/exit.c. */
 int proc_exit_begin_locked(pid_t pid, int status, int by_signal);
 void proc_exit_finish(pid_t pid);
+void proc_exit_init(void);
 
 /* DBGOUT — now in <kernel/log.h> */
 #include <log.h>

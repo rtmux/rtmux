@@ -1506,6 +1506,20 @@ int main(int argc, char *argv[])
             test_skip("kill_slow_reap", "fault injection unavailable");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--exit-thread-report")) {
+        printf("[exit_thread_report]\n");
+        if (test_exit_thread_report() == TC_EXIT_SKIP)
+            test_skip("exit_thread_report", "fault injection unavailable");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--exit-never-dying")) {
+        printf("[exit_never_dying]\n");
+        if (test_exit_never_dying() == TC_EXIT_SKIP)
+            test_skip("exit_never_dying", "fault injection unavailable");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--exit-hold-child"))
+        return exit_hold_child();
     if (argc == 2 && !strcmp(argv[1], "--exit-unmap-failure")) {
         printf("[exit_unmap_failure]\n");
         if (test_exit_unmap_failure() == TC_EXIT_SKIP)
@@ -2487,6 +2501,12 @@ int main(int argc, char *argv[])
         return kill_resolve_child();
     if (argc == 2 && !strcmp(argv[1], "--big-map-child"))
         return kill_map_child();
+    if (argc == 2 && !strcmp(argv[1], "--slow-file-server"))
+        return kill_file_server();
+    if (argc == 2 && !strcmp(argv[1], "--file-map-child"))
+        return kill_file_map_child();
+    if (argc == 3 && !strcmp(argv[1], "--peer-map-child"))
+        return kill_peer_map_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--map-kill")) {
         printf("[kill_during_map]\n");
         test_kill_map();
@@ -2533,7 +2553,23 @@ int main(int argc, char *argv[])
         test_orphan_send_kill();
         return finish(1);
     }
-    if (argc == 2 && !strcmp(argv[1], "--killspawn")) { /* opt-in: not in test_suites[] */
+    if ((argc == 2 || (argc == 4 && !strcmp(argv[2], "--slow-reap"))) &&
+        !strcmp(argv[1], "--killspawn")) { /* opt-in: not in test_suites[] */
+        if (argc == 4) {
+            /* A hold the 100 ms check cannot see, or one the injection
+             * refuses (over 10 s), would not exercise the gate.
+             */
+            char *end;
+            unsigned long ms = strtoul(argv[3], &end, 10);
+
+            if (*argv[3] < '0' || *argv[3] > '9' || *end || ms <= 100 ||
+                ms > 10000) {
+                fprintf(stderr, "--slow-reap takes 101 to 10000 ms, not '%s'\n",
+                        argv[3]);
+                return 2;
+            }
+            killspawn_slow_reap_ms = (unsigned) ms;
+        }
         printf("=== RTMux Leak Gate (killspawn) ===\n\n[leak]\n");
         test_leak();
         return finish(1);

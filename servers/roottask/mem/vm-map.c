@@ -150,6 +150,28 @@ int vm_find_object(ioserv_context_t *ctp,
     return status;
 }
 
+/* Drop the process lock of a MAP's target, held when another process makes the
+ * MAP in its address space (_MEM_PEER), once the object is resolved and before
+ * its pages are filled. The address-space write lock, held from here to the end
+ * of the MAP, is enough to keep the target: its exit takes it (proc_terminate)
+ * before it unmaps and shuts the process down, and an exec before it drops the
+ * old address space. Holding the process lock as well kept a SIGKILL of the
+ * target, which needs it to start the exit, waiting for the whole fill, so the
+ * fill's exit check (pq_zero) never saw the exit begin. The object is resolved
+ * under both: that may drop the address-space lock to ask a file's server
+ * (vm_open_fd), and the process lock keeps the target the same process
+ * meanwhile. Parameters:
+ *   pid    : the target
+ *   locked : nonzero while its process lock is held; cleared here
+ */
+static void vm_map_peer_unlock(pid_t pid, int *locked)
+{
+    if (*locked) {
+        root_proc_unlock(pid);
+        *locked = 0;
+    }
+}
+
 /* Service a _MEM_MAP request: validate, resolve the object, and map it.
  *
  * Normalizes the requested flags/protection, resolves anonymous, physical, or
@@ -163,13 +185,17 @@ int vm_find_object(ioserv_context_t *ctp,
  *   msg     : the mmap request / reply buffer
  *   grownp  : OUT — set to a reference on the object when a growth of it may
  *             still have mappings to make (vm_grow_drain), else left alone
+ *   peer_locked : nonzero when the MAP is made by another process (_MEM_PEER)
+ *             and the target's process lock is held; dropped and cleared
+ *             here once the object is resolved (vm_map_peer_unlock)
  * Return value: a IOSERV_PTR reply on success, or an errno on failure.
  */
 int vm_map(ioserv_context_t *ctp,
            pid_t prp_pid,
            process_t *prp,
            mem_map_t *msg,
-           path_object_t **grownp)
+           path_object_t **grownp,
+           int *peer_locked)
 {
     void *addr;
     size_t size;
@@ -302,6 +328,7 @@ int vm_map(ioserv_context_t *ctp,
         return EAGAIN;
     }
 
+    vm_map_peer_unlock(prp_pid, peer_locked);
     status = root_vm_ops.mmap(prp_pid, prp, msg->i.addr, msg->i.len,
                               (int) msg->i.prot, (int) msg->i.flags, object,
                               (uint64_t) msg->i.offset, msg->i.align,
