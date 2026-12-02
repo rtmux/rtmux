@@ -61,4 +61,26 @@ if ! printf '%s\n' "$weak" |
     exit 1
 fi
 
+# herd_expect file observation-regex message: run herd7 on a litmus file and
+# fail with message unless its Observation line matches.
+herd_expect() {
+    out=$(herd7 "$1")
+    printf '%s\n' "$out"
+    if ! printf '%s\n' "$out" | grep -Eq "$2"; then
+        echo "IPC litmus: $3" >&2
+        exit 1
+    fi
+}
+
+# Connection teardown: the channel destroy's NULL store and the last client
+# drop's links decrement each fence before reading the other's word, so at
+# least one side sees the other (docs/smp-contract.md, "Who frees a server
+# connection").  The control drops both fences and must show both reads stale.
+herd_expect tests/litmus/conn-teardown-sb.litmus \
+    '^Observation CONN-TEARDOWN-SB Never 0([[:space:]]|$)' \
+    "connection teardown fences allow both sides to miss the other"
+herd_expect tests/litmus/conn-teardown-sb-nofence.litmus \
+    '^Observation CONN-TEARDOWN-SB-NOFENCE (Sometimes|Always) [1-9]' \
+    "connection teardown control did not show the outcome reachable"
+
 echo "ipc-litmus: ok"

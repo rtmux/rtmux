@@ -254,6 +254,51 @@ which the server's `ConnectDetach` of its scoid frees the soul; a connection
 whose channel is already destroyed is freed by the dropping client.  Any other
 last client drop leaves the soul to channel destroy or process exit.
 
+### Who frees a server connection
+
+The last client drop and the server's channel destroy decide who frees a
+connection of a local (not `RTMUX_FLG_CHF_GLOBAL`) channel with no common lock,
+so each side checks for the other.  Global channels keep their connections on
+the channel's `cons` list instead and are not covered here:
+
+- Channel destroy (`chancon_release`, for `_channel_destroy` and
+  `ksys_channel_destroy`) unpublishes the chancons slot under `vec_slock`.  With
+  `links` 0 it frees.  Otherwise it stores `cop->channel = NULL`, issues a full
+  fence, re-reads `links`, and frees if it is now 0.
+- The last client drop drops `links` and, on the drop that reaches 0, issues a
+  full fence and reads `cop->channel`: `connect_client_drop` for an fd close or
+  a send that did not block (it drops `links` itself), or `connect_detach`,
+  which the reply side calls once its own `connect_links_drop()` was the last.
+  NULL means the destroy has run: it frees.  A failed send in `ksys_msg_sendv`
+  frees too, after closing its lookup window, since nothing else will once it
+  has won the claim.  A channel still set leaves the free to the server: a
+  `CHF_DISCONNECT` channel gets the notice, and the server's `ConnectDetach` of
+  its scoid, or the destroy's re-read, frees it; for any other channel
+  `connect_detach` removes the slot itself (below), and `connect_client_drop`
+  leaves it to the destroy or to process exit.
+- A virtual connection (`COF_VCONNECT`, another quality of service on the same
+  server connection) holds a reference on its master and never takes part
+  itself: the drop that takes the master's `links` to 0 runs the protocol on
+  the master, and the destroy runs it on the master too, after clearing the
+  channel of every connection on the master's chain.
+- The two fences make a store-buffering pair: at least one side sees the other's
+  write.  Both can, so both frees go through `connect_reap_claim()`, an atomic
+  exchange on `cop->reaped` that exactly one caller wins.
+- The reply-side drop of a connection whose channel wants no notice removes the
+  server's slot itself; it removes it, and frees, only while the slot still names
+  the connection.  A channel destroy or a server `ConnectDetach` that removed it
+  first frees the connection instead.
+
+The side that loses the claim still touches the connection after the winner may
+have started its free.  That is safe because `connect_soul_free()` runs
+`rcu_sched_synchronize()` before `object_free()`, and neither loser reaches a
+preemption checkpoint between first loading the connection and its last access:
+the destroy's slot iteration (`chancon_release`) ends before its
+`KSYS_PREEMPT`, the client drop runs inside its `connobj_rcu` section, and
+`connect_detach` and the failed send run within one kernel call.  `make check-channel-teardown-race` model-checks the protocol
+(`tests/spin/channel-teardown-drop.pml`), with each part of it removed in turn
+as a control; `tests/litmus/conn-teardown-sb.litmus` checks the fence pair.
+
 ### Process-exit kill of a reply-blocked client
 
 `kext_exit_destroy_threads` second pass kills a client still in `STATE_REPLY`

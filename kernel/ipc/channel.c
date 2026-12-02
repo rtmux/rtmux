@@ -349,6 +349,58 @@ static void channel_wait_matches(channel_t *chp)
         rcu_sched_synchronize();
 }
 
+/* Unpublish the server connection in chancons slot i if it belongs to chp, and
+ * free it or leave it to its client.
+ *
+ * With no client reference left it is freed here. Otherwise every connection of
+ * its chain loses its channel, and the client's last drop frees it once it
+ * reads that. The drop may instead have come between the links test and the
+ * stores, have read the channel still set and left the free to the server: the
+ * fence and re-read catch that, and connect_reap_claim settles which of the two
+ * frees (docs/smp-contract.md, "Who frees a server connection"). No checkpoint
+ * lies between the slot read and the last access to cop, so a free by the
+ * client waits for this hart before the memory is reused.
+ */
+static void chancon_release(process_t *prp, channel_t *chp, unsigned i,
+                            unsigned prio)
+{
+    connect_t *cop, *master;
+    process_t *client;
+    channel_t *death;
+
+    kspinlock_lock(&prp->vec_slock);
+    cop = VECP2(cop, &prp->chancons, i);
+    if (cop && cop->type == TYPE_CONNECTION && cop->channel == chp &&
+        cop->scoid == i) {
+        vector_rem(&prp->chancons, i);
+    } else {
+        cop = NULL;
+    }
+    kspinlock_unlock(&prp->vec_slock);
+    if (!cop)
+        return;
+
+    if (__atomic_load_n(&cop->links, __ATOMIC_RELAXED) == 0) {
+        connect_soul_free(prp, cop);
+        return;
+    }
+    master = cop;
+    do {
+        /* A concurrent client drop clears cop->process: read it once. */
+        client = __atomic_load_n(&cop->process, __ATOMIC_RELAXED);
+        death = client ? __atomic_load_n(&client->death_chp, __ATOMIC_RELAXED)
+                       : NULL;
+        if (death)
+            connect_coid_disconnect(cop, death, prio);
+        __atomic_store_n(&cop->channel, NULL, __ATOMIC_RELEASE);
+    } while ((cop = cop->next));
+
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&master->links, __ATOMIC_RELAXED) == 0 &&
+        connect_reap_claim(master))
+        connect_soul_free(prp, master);
+}
+
 /* _channel_destroy — internal variant with explicit process pointer. Used by
  * process teardown to destroy channels belonging to a dying process. 'act' is
  * still needed for KSYS_PREEMPT.
@@ -480,31 +532,8 @@ send_done:
     }
 
     if (!(chp->flags & RTMUX_FLG_CHF_GLOBAL)) {
-        for (i = 0; i < prp->chancons.nentries; ++i) {
-            kspinlock_lock(&prp->vec_slock);
-            cop = VECP2(cop, &prp->chancons, i);
-            if (cop && cop->type == TYPE_CONNECTION && cop->channel == chp &&
-                cop->scoid == i) {
-                vector_rem(&prp->chancons, i);
-            } else {
-                cop = NULL;
-            }
-            kspinlock_unlock(&prp->vec_slock);
-
-            if (cop) {
-                if (cop->links == 0) {
-                    connect_soul_free(prp, cop);
-                } else {
-                    do {
-                        if (cop->process && cop->process->death_chp)
-                            connect_coid_disconnect(cop,
-                                                    cop->process->death_chp,
-                                                    prp->terming_priority);
-                        __atomic_store_n(&cop->channel, NULL, __ATOMIC_RELEASE);
-                    } while ((cop = cop->next));
-                }
-            }
-        }
+        for (i = 0; i < prp->chancons.nentries; ++i)
+            chancon_release(prp, chp, i, prp->terming_priority);
     } else {
         cop = ((global_channel_t *) chp)->cons;
         while (cop) {
@@ -815,32 +844,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
     /* Find all server connections and mark their channels as NULL. */
     if (!(chp->flags & RTMUX_FLG_CHF_GLOBAL)) {
         for (i = 0; i < prp->chancons.nentries; ++i) {
-            kspinlock_lock(&prp->vec_slock);
-            cop = VECP2(cop, &prp->chancons, i);
-            if (cop && cop->type == TYPE_CONNECTION && cop->channel == chp &&
-                cop->scoid == i) {
-                vector_rem(&prp->chancons, i);
-            } else {
-                cop = NULL;
-            }
-            kspinlock_unlock(&prp->vec_slock);
-
-            if (cop) {
-                if (cop->links == 0) {
-                    /* Server connection unpublished from chancons; recycle it.
-                     */
-                    connect_soul_free(prp, cop);
-                } else {
-                    do {
-                        if (cop->process && cop->process->death_chp) {
-                            connect_coid_disconnect(
-                                cop, cop->process->death_chp, act->priority);
-                        }
-                        /* Null channel pointer since it is gone. */
-                        __atomic_store_n(&cop->channel, NULL, __ATOMIC_RELEASE);
-                    } while ((cop = cop->next));
-                }
-            }
+            chancon_release(prp, chp, i, act->priority);
             KSYS_PREEMPT(act, ENOERROR);
         }
     } else {

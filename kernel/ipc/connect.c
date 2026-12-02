@@ -497,6 +497,7 @@ common:
     /* Add connect to the servers channel vector. */
     scoid = 0;
     cop->nresv = 0;
+    cop->reaped = 0;
     if (!(chp->flags & RTMUX_FLG_CHF_GLOBAL)) {
         if (cop_master) {
             /* same connection, different quality of service */
@@ -614,6 +615,16 @@ int _connect_detach(process_t *prp, int coid_arg)
     server_side = vec == &prp->chancons &&
                   !(cop->flags & RTMUX_FLG_COF_GLOBAL) && cop->channel &&
                   cop->channel->process == prp && coid == cop->scoid;
+
+    /* As ksys_connect_detach: the server's slot goes with its last client
+     * reference, never before. Dropping a client's link from here would leave
+     * the client holding a connection whose slot is gone, which its last drop
+     * (connect_detach) no longer frees.
+     */
+    if (server_side && __atomic_load_n(&cop->links, __ATOMIC_RELAXED) != 0) {
+        kspinlock_unlock(&prp->vec_slock);
+        return EINVAL;
+    }
 
     vector_rem(vec, coid);
     if (!server_side)

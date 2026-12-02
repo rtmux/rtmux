@@ -1,0 +1,22 @@
+RISCV CONN-TEARDOWN-SB
+(*
+ * Who frees a server connection (docs/smp-contract.md): the channel destroy
+ * (P0) stores cop->channel = NULL, fences, and re-reads cop->links; the last
+ * client drop (P1) drops links to 0, fences, and reads cop->channel.  The
+ * forbidden outcome is both reading the old value (P0 sees links 1, P1 sees the
+ * channel), which leaves the connection with nobody to free it.  The drop is a
+ * plain store here, weaker than the kernel's atomic decrement, so the fences
+ * alone carry the ordering.  Both fences are __atomic_thread_fence(SEQ_CST).
+ *)
+{
+0:x1=channel; 0:x2=links;
+1:x1=links; 1:x2=channel;
+channel=1; links=1;
+}
+
+P0            | P1            ;
+sw x0,0(x1)   | sw x0,0(x1)   ;
+fence rw,rw   | fence rw,rw   ;
+lw x7,0(x2)   | lw x8,0(x2)   ;
+
+exists (0:x7=1 /\ 1:x8=1)

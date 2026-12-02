@@ -502,6 +502,9 @@ typedef struct connect_entry {
      * padding before "process".
      */
     uint8_t nresv;
+
+    /* Set by the one free of a server connection (connect_reap_claim). */
+    uint8_t reaped;
     process_t *process;
     channel_t *channel;
 
