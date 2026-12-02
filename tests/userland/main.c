@@ -1389,6 +1389,10 @@ int main(int argc, char *argv[])
         return exit_flag_child();
     if (argc == 2 && !strcmp(argv[1], "--exit-counted-child"))
         return exit_counted_child();
+    if (argc == 2 && !strcmp(argv[1], "--create-window-child"))
+        return create_window_child();
+    if (argc == 2 && !strcmp(argv[1], "--exit-func-child"))
+        return exit_func_child();
     if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-child"))
         return rlimit_inherit_child();
     if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-grandchild"))
@@ -1822,6 +1826,18 @@ int main(int argc, char *argv[])
         printf("[exit_counted_window]\n");
         if (exit_counted_window() == TC_EXIT_SKIP)
             test_skip("exit_counted_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--create-window")) {
+        printf("[create_window]\n");
+        if (create_window() == TC_EXIT_SKIP)
+            test_skip("create_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--exit-func-window")) {
+        printf("[exit_func_window]\n");
+        if (exit_func_window() == TC_EXIT_SKIP)
+            test_skip("exit_func_window", "three harts and fault injection required");
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--timer-destroy-window")) {

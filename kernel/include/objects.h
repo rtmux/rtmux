@@ -294,6 +294,15 @@ typedef struct process_entry {
     struct kdebug_entry kdebug;
     thread_t *valid_thp;
 
+    /* The exit function a thread created with none returns to: the first one a
+     * thread of this image created for itself named (libc's pthread exit
+     * trampoline, given with its system thread), a code address of the image
+     * that lives as long as the image, unlike a sibling's TLS. Set once, under
+     * vec_slock, by thread_create; cleared by the exec commit, while no other
+     * thread can be made, for the new image.
+     */
+    void (*thread_exitfunc)(void *status);
+
     /* The thread that called exec while its swap is under way (set by the begin
      * step, cleared by the commit, by a failed begin step or when the thread
      * dies), compared and never dereferenced: it tells a retry of the begin
@@ -1074,15 +1083,19 @@ static inline uint32_t thread_wake_seq(const thread_t *thp)
 
 static inline void thread_note_wakeup(thread_t *thp)
 {
-    uint32_t ended = __atomic_fetch_add(&thp->wake_seq, 1, __ATOMIC_ACQ_REL);
+    uint32_t ended = thread_wake_seq(thp);
 
     /* However the wait ended, it is claimed now, and the next one stays closed
      * until the thread opens it as it enters that wait (thread_wake_open). The
-     * count moves before the state leaves the old wait: a waker that reads the
-     * new count and the old state must not win the next wait and ready the
-     * thread a second time while this wake is still queueing it.
+     * claim is closed before the count moves: in between, a waker that reads
+     * the new count would find the old wait's claim, which reads as the next
+     * wait open, and win it. The count moves before the state leaves the old
+     * wait: a waker that reads the new count and the old state must not win the
+     * next wait and ready the thread a second time while this wake is still
+     * queueing it. The count's release orders the claim before it.
      */
-    __atomic_store_n(&thp->wake_claimed, ended + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&thp->wake_claimed, ended + 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&thp->wake_seq, 1, __ATOMIC_ACQ_REL);
 }
 
 /* The thread enters lockless wait wake_seq: let one waker claim it. Called by

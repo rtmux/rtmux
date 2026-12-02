@@ -2388,13 +2388,41 @@ static void dispatch_requeue_head(thread_t *thp)
     DISPATCH_SET(dpp, thp);
 }
 
-/* An interrupt reached the IST between its interrupt_wait and the switch away
- * from it: consume it and keep running. Called with the local dispatch lock
- * held and the IST still this hart's active thread; drops the lock.
+/* End ist's published wait on a pending interrupt: the mark's bits
+ * (intr_take_pending) when this call claimed the wait and took it, else 0. The
+ * wait is claimed first, as a remote waker claims it: one that holds it (an
+ * interrupt delivery or a timeout) readies ist, and the mark stays for the next
+ * wait. A delivery on another hart that sees ist waiting takes back a mark it
+ * set and claims the wait itself (interrupt_ist_claim); losing that claim to
+ * this one, it marks again at once, so the take waits for that mark.
  */
-static void block_interrupt_arrived(thread_t *ist)
+static unsigned block_take_pending(thread_t *ist)
 {
-    atomic_clr(&ist->flags, RTMUX_FLG_THR_INTR_PENDING);
+    unsigned mark;
+
+    if (!(__atomic_load_n(&ist->flags, __ATOMIC_ACQUIRE) &
+          RTMUX_FLG_THR_INTR_PENDING))
+        return 0;
+    inject_take_race(ist, TAKE_RACE_SEEN);
+    if (!thread_wake_claim(ist, thread_wake_seq(ist)))
+        return 0;
+    inject_take_race(ist, TAKE_RACE_CLAIMED);
+    while (!(mark = intr_take_pending(ist)))
+        inject_take_race(ist, TAKE_RACE_RETRY);
+    return mark;
+}
+
+/* An interrupt reached the IST between its interrupt_wait and the switch away
+ * from it (block_take_pending took it): keep running. Called with the local
+ * dispatch lock held and the IST still this hart's active thread; drops the
+ * lock.
+ */
+static void block_interrupt_arrived(thread_t *ist, unsigned mark)
+{
+    /* Taken back to user mode through kernel_exit, where a kill may still land
+     * first (RTMUX_ITF_INTR_WOKEN).
+     */
+    intr_note_woken(ist, mark & RTMUX_FLG_THR_INTR_PROCESS);
     /* The STATE_INTR wait it published ends here (force_ready_wait). */
     thread_note_wakeup(ist);
     ist->state = STATE_RUNNING;
@@ -2408,6 +2436,7 @@ static void block_interrupt_arrived(thread_t *ist)
 static void block_current(bool interrupt_wait)
 {
     thread_t *act = get_active_thread(get_cpunum()), *thp = act;
+    unsigned mark;
 
     chk_dispatch(0);
 
@@ -2429,8 +2458,8 @@ static void block_current(bool interrupt_wait)
      * lock, which masks local IRQs. This first look saves the selection below
      * when the interrupt is already there.
      */
-    if (interrupt_wait && (act->flags & RTMUX_FLG_THR_INTR_PENDING)) {
-        block_interrupt_arrived(act);
+    if (interrupt_wait && (mark = block_take_pending(act))) {
+        block_interrupt_arrived(act, mark);
         return;
     }
 
@@ -2446,7 +2475,7 @@ static void block_current(bool interrupt_wait)
      */
     if (interrupt_wait) {
         inject_intr_after_select(thp, act);
-        if (thp->flags & RTMUX_FLG_THR_INTR_PENDING) {
+        if ((mark = block_take_pending(thp))) {
             /* The IST keeps the hart. A thread taken for it goes back to the
              * head of its list; if it outranks the IST, kernel_exit switches
              * (ksys_interrupt_wait returns through it).
@@ -2458,7 +2487,7 @@ static void block_current(bool interrupt_wait)
                 kick_idle_hart(act);
 #endif
             }
-            block_interrupt_arrived(thp);
+            block_interrupt_arrived(thp, mark);
             return;
         }
     }

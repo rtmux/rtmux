@@ -56,8 +56,15 @@
 #define RTMUX_FLG_THR_ASYNC_RECEIVE 0x00004000U
 
 /* public RTMUX_FLG_THR_INTR_PENDING 0x00010000U public RTMUX_FLG_THR_DETACHED
- * 0x00020000U unused 0x00040000U
+ * 0x00020000U
  */
+
+/* INTR_PROCESS: the pending interrupt mark (RTMUX_FLG_THR_INTR_PENDING) holds
+ * an interrupt of a process-wide attachment, which an exit passes to the heir
+ * of that attachment. Set and taken with the mark, in one operation
+ * (intr_mark_pending, intr_take_pending).
+ */
+#define RTMUX_FLG_THR_INTR_PROCESS 0x00040000U
 #define RTMUX_FLG_THR_KCALL_ACTIVE 0x00080000U
 /* public RTMUX_FLG_THR_THREADS_HOLD   0x00100000U */
 #define RTMUX_FLG_THR_ONLYME 0x00200000U

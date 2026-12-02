@@ -338,15 +338,15 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
                  * active thread, every attachment of the process goes.
                  */
                 sync_thread_cleanup(thp);
-                if (prp->flags & RTMUX_FLG_PROC_CHECK_INTR) {
-                    /* Only a retarget needs this: it leaves no detach to wait
-                     * for handlers, and thread_destroy skips its flush for a
-                     * STATE_DEAD thread: drain any handler on another hart that
-                     * loaded thp before the retarget, as thread_destroy does.
-                     */
-                    if (interrupt_detach_owned(prp, thp))
-                        intrevent_flush();
-                }
+
+                /* thread_destroy skips its flush for a STATE_DEAD thread: drain
+                 * any timer or interrupt handler on another hart that loaded
+                 * thp before the hand-overs, as thread_destroy does. A detach
+                 * that released or moved an entry has drained them itself.
+                 */
+                if (!(prp->flags & RTMUX_FLG_PROC_CHECK_INTR) ||
+                    !interrupt_detach_owned(prp, thp))
+                    intrevent_flush();
             }
             thread_destroy(thp);
         }

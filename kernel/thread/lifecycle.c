@@ -1593,6 +1593,15 @@ retry_add:
      * exit electing an heir under that lock sees both or neither.
      */
     kspinlock_lock(&prp->vec_slock);
+
+    /* The image's default exit function (thread_exitfunc), set past the last
+     * rollback: only one a thread of the process names for its own thread, as a
+     * creator in another process names an address of its own image.
+     */
+    if (kattr && kattr->exitfunc && act->process == prp &&
+        !prp->thread_exitfunc)
+        __atomic_store_n(&prp->thread_exitfunc, kattr->exitfunc,
+                         __ATOMIC_RELEASE);
     ITF_SET(thp, RTMUX_ITF_COUNTED);
     __atomic_add_fetch(&prp->num_active_threads, 1, __ATOMIC_ACQ_REL);
     kspinlock_unlock(&prp->vec_slock);
@@ -1665,22 +1674,28 @@ void fpu_drop_claims(thread_t *thp)
     }
 }
 
-/* Whether thp2 may take valid_thp or a process timer from the exiting thread
- * dying: a thread of the process other than dying that is either not STATE_DEAD
- * or one thread_create has counted and not yet run (RTMUX_ITF_COUNTED), which
- * can no longer fail to be made. A thread that has run, or that exits, has the
- * mark cleared under vec_slock, so a dead thread seen marked here, under that
- * lock, makes its own hand-over after this one (the rule interrupt_heir_ok
- * applies to an interrupt attachment). Parameters:
- *   thp2  : a published entry of the process's thread vector
+/* Whether thp may take over what the exiting thread dying held for the process:
+ * valid_thp, a process timer (thread_exit_handover) or a process-wide interrupt
+ * attachment (interrupt_heir_locked). thp is a published entry of the process's
+ * thread vector other than dying that is either not STATE_DEAD, so it has been
+ * readied, or one thread_create has counted and not yet readied
+ * (RTMUX_ITF_COUNTED), which is past the create's last rollback; neither can
+ * still fail to be made. A thread that has run, or that exits, has the mark
+ * cleared under vec_slock, and an exiting thread is STATE_DEAD before it takes
+ * that lock for its own hand-overs, so a thread seen eligible here, under that
+ * lock, makes its own hand-overs after this one and passes on what it takes. An
+ * interrupt that reaches a counted thread before it first waits is kept
+ * pending, as for any IST that is not waiting. The caller holds the process's
+ * vec_slock. Parameters:
+ *   thp   : a published entry of the process's thread vector
  *   dying : the exiting thread
- * Return value: true when thp2 may take it.
+ * Return value: true when thp may take it.
  */
-static bool thread_exit_heir_ok(thread_t *thp2, const thread_t *dying)
+bool rdecl thread_heir_ok(const thread_t *thp, const thread_t *dying)
 {
-    return thp2 != dying &&
-           (thread_state_load_acquire(thp2) != STATE_DEAD ||
-            (__atomic_load_n(&thp2->internal_flags, __ATOMIC_ACQUIRE) &
+    return thp != dying &&
+           (__atomic_load_n(&thp->state, __ATOMIC_ACQUIRE) != STATE_DEAD ||
+            (__atomic_load_n(&thp->internal_flags, __ATOMIC_ACQUIRE) &
              RTMUX_ITF_COUNTED));
 }
 
@@ -1736,7 +1751,7 @@ void rdecl thread_exit_handover(process_t *prp, thread_t *thp)
                 __atomic_store_n(&prp->valid_thp, thp2, __ATOMIC_RELEASE);
                 break;
             } else if ((thp2 = VECP2(thp2, &prp->threads, i)) &&
-                       thread_exit_heir_ok(thp2, thp)) {
+                       thread_heir_ok(thp2, thp)) {
                 thp3 = thp2;
             }
         }
@@ -1765,7 +1780,7 @@ void rdecl thread_exit_handover(process_t *prp, thread_t *thp)
         timer_exit_handover(tip, prp, thp);
         timer_put(prp, tip);
     }
-    inject_exit_handed_over(prp);
+    inject_exit_handed_over(prp, thp);
 }
 
 /* The last-thread notification: tell roottask that prp has no thread left, so
@@ -2244,19 +2259,22 @@ void rdecl thread_destroy(thread_t *thp)
         }
 
         /* Release any attached interrupts: the process's own list, not the
-         * global interrupt_vector.
+         * global interrupt_vector. The timers are handed over by now; a detach
+         * that released or moved an entry has drained the handlers on every
+         * hart after both, so only one that changed nothing leaves the flush
+         * below, which waits out a timer or interrupt handler still pointing at
+         * this thread, to do.
          */
+        bool drained = false;
+
         if (prp->flags & RTMUX_FLG_PROC_CHECK_INTR) {
             uint64_t t0 = teardown_span_begin();
 
-            (void) interrupt_detach_owned(prp, thp);
+            drained = interrupt_detach_owned(prp, thp);
             teardown_span_end(t0);
         }
-
-        /* timers/interrupts have been detached, so flush the interrupt queues
-         * to get rid of anything pending that's pointing at this thread
-         */
-        intrevent_flush();
+        if (!drained)
+            intrevent_flush();
 
         /* If requested send a death notification to a channel. */
         if (prp->death_chp &&
@@ -2761,24 +2779,16 @@ void rdecl thread_specret(thread_t *thp)
         tsp->__flags = attr->flags & (PTHREAD_CSTATE_MASK | PTHREAD_CTYPE_MASK);
     }
     tsp->__arg = thp->args.wa.arg;
-    tsp->__exitfunc = thp->args.wa.exitfunc;
-    if (!tsp->__exitfunc) {
-        /* We don't have thread termination (exitfunc) for this thread. Likely
-         * it was created with SIGEV_THREAD. Use the same one as for the
-         * valid_thp's. This mostly works since all threads created via
-         * pthread_create have the same exit function. Read once: a sibling's
-         * exit may change it meanwhile. It may be this thread, or one that has
-         * not run yet and so has no TLS (thread_exit_heir_ok): nothing to copy
-         * then.
-         */
-        thread_t *donor =
-            __atomic_load_n(&thp->process->valid_thp, __ATOMIC_ACQUIRE);
-        struct _thread_local_storage *dtls =
-            donor && donor != thp ? donor->un.lcl.tls : NULL;
 
-        if (dtls)
-            tsp->__exitfunc = dtls->__exitfunc;
-    }
+    /* A thread created with no exit function (a SIGEV_THREAD thread, or one
+     * made with no attributes) returns to the image's default
+     * (thread_exitfunc), not to a sibling's: that one's TLS may not be set up
+     * yet, or may be being unmapped as the sibling exits.
+     */
+    tsp->__exitfunc = thp->args.wa.exitfunc;
+    if (!tsp->__exitfunc)
+        tsp->__exitfunc =
+            __atomic_load_n(&thp->process->thread_exitfunc, __ATOMIC_ACQUIRE);
 
     tsp->__errptr = &tsp->__errval;
     if (thp->process->pid == ROOTTASK_PID) {

@@ -198,6 +198,7 @@ void rdecl thread_destroy(thread_t *thp);
 extern thread_t *thread_reap_list;
 void thread_reap_poll(void);
 void rdecl thread_exit_handover(process_t *prp, thread_t *thp);
+bool rdecl thread_heir_ok(const thread_t *thp, const thread_t *dying);
 void rdecl thread_destroyall(thread_t *thp);
 void rdecl thread_cancel(thread_t *thp);
 void rdecl thread_block_recheck(thread_t *thp, uint32_t wake_seq);

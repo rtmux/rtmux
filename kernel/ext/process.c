@@ -211,6 +211,7 @@ void kext_process_create(void *data)
     prp->pin_count = 0;
     prp->exec_thp = NULL;
     prp->exec_shell = -1;
+    prp->thread_exitfunc = NULL;
     prp->as_borrowers = NULL;
     prp->as_borrow_closed = false;
     if (rtmux_cap_table_init(&prp->endpoint_caps, prp->endpoint_cap_slots,
@@ -1286,6 +1287,7 @@ static void exec_commit(thread_t *act,
     prp->base_addr = shell->base_addr;
     prp->pls = NULL;
     prp->canstub = NULL;
+    prp->thread_exitfunc = NULL;
     prp->priv_caps = kap->priv_caps;
     prp->valid_thp = cthp;
     process_child_locks_unlock(prp, shell);
@@ -1300,7 +1302,7 @@ static void exec_commit(thread_t *act,
      * interrupt pending on it; the new image attached nothing, so its first
      * interrupt wait must not return for it. Nothing can set it again now.
      */
-    atomic_clr(&cthp->flags, RTMUX_FLG_THR_INTR_PENDING);
+    (void) intr_take_pending(cthp);
 
     /* Only now may another process create a thread here (thread_create refuses
      * while exec_thp is set): one created during the sweep above could have
