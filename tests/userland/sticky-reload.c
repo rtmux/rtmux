@@ -390,8 +390,9 @@ static int sr_kept(const struct sr_conns *a, const struct sr_conns *b)
 
 /* Name the owners of a difference in soul.connect.used between two samples.
  * The per-owner counts are connection ids and soul.connect.used counts
- * connection objects, which two ids can share, so the remainder is only
- * unattributed: most often another process, not certainly.
+ * connection objects, which two ids can share, and the samples are not taken at
+ * one instant, so the remainder names no owner: it is what the own and roottask
+ * ids do not account for, most often another process, not certainly.
  */
 static void sr_attribute(char *buf, size_t len, const struct sr_conns *a, const struct sr_conns *b)
 {
@@ -399,7 +400,7 @@ static void sr_attribute(char *buf, size_t len, const struct sr_conns *a, const 
 
     snprintf(buf, len,
              "soul.connect.used %ld -> %ld; own %+ld, roottask %+ld (mmapfd.objects %+ld, "
-             "zombies %ld -> %ld), roottask to a dead server %+ld, unattributed %+ld",
+             "zombies %ld -> %ld), roottask to a dead server %+ld, not in own or roottask ids %+ld",
              a->used, b->used, own, root, b->objects - a->objects, a->zombies, b->zombies,
              b->stale - a->stale, used - own - root - (b->stale - a->stale));
 }
