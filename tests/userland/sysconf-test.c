@@ -4,7 +4,8 @@
  *
  * sysconf-test.c — value sanity for sysconf() and confstr().
  *
- * This suite pins the page size from three independent sources (sysconf, getpagesize, the loader's AT_PAGESZ),
+ * This suite pins the page size from three independent sources (sysconf, getpagesize, the loader's AT_PAGESZ,
+ * which a static and a dynamic image must each see once),
  * holds every _SC_* value libc or roottask answers to a range, sweeps every
  * name for a value with garbage in its upper 32 bits, and checks every seeded
  * _CS_* string.
@@ -15,6 +16,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -22,6 +24,7 @@
 #include <sys/conf.h>
 #include <sys/rtmux-core.h>
 #include <sys/sysmsg.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "test.h"
@@ -60,6 +63,33 @@ static void test_pagesize(void)
     check(sysconf(_SC_PAGE_SIZE) == sc, "_SC_PAGE_SIZE aliases _SC_PAGESIZE", detail);
     check(getpagesize() == RTMUX_PAGE_SIZE, "getpagesize() == 4096", detail);
     check(auxv_pagesz() == RTMUX_PAGE_SIZE, "AT_PAGESZ == 4096", detail);
+}
+
+/* An image with an interpreter and one without must each find the page size
+ * in their aux vector exactly once (auxv-probe.c gives the exit codes).
+ */
+static void test_auxv_pagesz_once(void)
+{
+    static const char *const probes[] = {"/bin/auxv-probe",
+                                         "/bin/auxv-probe-static"};
+
+    for (size_t i = 0; i < sizeof probes / sizeof probes[0]; i++) {
+        char *argv[] = {(char *) probes[i], NULL};
+        char name[80], detail[64];
+        int status = -1, rc;
+        pid_t pid;
+
+        snprintf(name, sizeof name, "%s sees AT_PAGESZ once", probes[i]);
+        rc = posix_spawn(&pid, probes[i], NULL, NULL, argv, test_initial_envp);
+        if (rc != 0) {
+            test_fail(name, strerror(rc));
+            continue;
+        }
+        (void) test_waitpid(pid, &status);
+        snprintf(detail, sizeof detail, "probe status %#x (1 none, 2 many, 3 wrong)",
+                 status);
+        check(WIFEXITED(status) && WEXITSTATUS(status) == 0, name, detail);
+    }
 }
 
 struct sc_range {
@@ -211,8 +241,68 @@ static size_t bounded_len(const char *s, size_t n)
     return nul ? (size_t) (nul - s) : n;
 }
 
+static int untouched(const char *buf, size_t n)
+{
+    while (n--)
+        if (buf[n] != POISON)
+            return 0;
+    return 1;
+}
+
+/* One raw _CONF_STR request for the size bytes of name from offset on, into
+ * out; *chunk and *value get the reply's chunk and full length. 0 on a reply.
+ */
+static int confstr_raw(int name, int32_t offset, int64_t size, char *out,
+                       uint32_t *chunk, int64_t *value)
+{
+    sys_conf_t msg;
+    iov_t iov[2];
+    int rc;
+
+    memset(&msg, 0, sizeof msg);
+    msg.i.type = _SYS_CONF;
+    msg.i.subtype = _SYS_SUB_GET;
+    msg.i.cmd = _CONF_STR;
+    msg.i.name = name;
+    msg.i.offset = offset;
+    msg.i.value = size;
+    SETIOV(iov + 0, &msg.o, sizeof msg.o);
+    SETIOV(iov + 1, out, size > 0 ? (size_t) size : 0);
+    rc = msg_sendvnc_r(ROOTTASK_COID, (iov_t *) &msg.i, -(ssize_t) sizeof msg.i, iov, 2);
+    *chunk = msg.o.chunk;
+    *value = msg.o.value;
+    return rc;
+}
+
+/* Every slice of a value a request from an offset gets must be the bytes the
+ * whole value has there, byte for byte: confstr() puts a value longer than one
+ * reply together from such slices.
+ */
+static int confstr_slices_match(int name, const char *whole, size_t need, char *detail,
+                                size_t detail_len)
+{
+    for (size_t off = 0; off < need; off++) {
+        char part[3];
+        uint32_t chunk;
+        int64_t value;
+        size_t want = need - off < sizeof part ? need - off : sizeof part;
+
+        memset(part, POISON, sizeof part);
+        if (confstr_raw(name, (int32_t) off, sizeof part, part, &chunk, &value) != 0 ||
+            value != (int64_t) need || chunk != want || memcmp(part, whole + off, want) ||
+            !untouched(part + want, sizeof part - want)) {
+            snprintf(detail, detail_len, "offset %zu: chunk=%u value=%lld want %zu of %zu", off,
+                     (unsigned) chunk, (long long) value, want, need);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* Each seeded string reports one length however it is asked, comes back
- * NUL-terminated at that length, and truncates into a short buffer.
+ * NUL-terminated at that length, and truncates into a short buffer: a zero-length
+ * query, a one-byte buffer (just the NUL), an exact fit (every byte and the NUL),
+ * and slices from every offset.
  */
 static void test_confstr_values(void)
 {
@@ -238,15 +328,26 @@ static void test_confstr_values(void)
         check(bounded_len(small, sizeof small) == sizeof small - 1 &&
                   !memcmp(small, buf, sizeof small - 1),
               name, "a short buffer must hold a NUL-terminated prefix");
-    }
-}
+        if (need < 2 || need > sizeof buf)
+            continue;
+        {
+            char one[2], exact[sizeof buf];
 
-static int untouched(const char *buf, size_t n)
-{
-    while (n--)
-        if (buf[n] != POISON)
-            return 0;
-    return 1;
+            memset(one, POISON, sizeof one);
+            snprintf(name, sizeof name, "confstr(%s) one-byte buffer", cs_names[i].label);
+            check(confstr(cs_names[i].name, one, 1) == need && one[0] == '\0' &&
+                      untouched(one + 1, 1),
+                  name, "a one-byte buffer must hold only the NUL");
+            memset(exact, POISON, sizeof exact);
+            snprintf(name, sizeof name, "confstr(%s) exact fit", cs_names[i].label);
+            check(confstr(cs_names[i].name, exact, need) == need && !memcmp(exact, buf, need) &&
+                      untouched(exact + need, sizeof exact - need),
+                  name, "an exact-size buffer must hold the whole value and its NUL");
+            snprintf(name, sizeof name, "confstr(%s) slices by offset", cs_names[i].label);
+            check(confstr_slices_match(cs_names[i].name, buf, need, detail, sizeof detail), name,
+                  detail);
+        }
+    }
 }
 
 /* Ask roottask for an unseeded name with a raw request carrying `size` as the
@@ -295,6 +396,7 @@ static void test_confstr_unmatched(void)
 void test_sysconf(void)
 {
     test_pagesize();
+    test_auxv_pagesz_once();
     test_sc_ranges();
     test_sc_sweep();
     test_sc_errno();

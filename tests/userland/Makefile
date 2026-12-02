@@ -17,7 +17,8 @@ SRCS = main.c timers.c sync.c prio-loan.c printf-test.c stdio-exit.c setjmp-test
 OBJS = $(SRCS:%.c=$(OBJDIR)/%.o)
 # Single-file helper programs built by the rules below, outside the main binary.
 PROBE_OBJS = $(addprefix $(OBJDIR)/, crypttest.o setuid-probe.o preload-probe.o \
-                                     sync-ignore.o slow-server.o no-syschan.o)
+                                     sync-ignore.o slow-server.o no-syschan.o \
+                                     auxv-probe.o)
 PROG = $(BUILD_BASE)/syscall_testing
 CRYPTTEST = $(BUILD_BASE)/crypttest
 
@@ -43,6 +44,8 @@ endif
 SYNC_IGNORE = $(BUILD_BASE)/sync-ignore
 SLOW_SERVER = $(BUILD_BASE)/slow-server
 NO_SYSCHAN = $(BUILD_BASE)/no-syschan
+AUXV_PROBE = $(BUILD_BASE)/auxv-probe
+AUXV_PROBE_STATIC = $(BUILD_BASE)/auxv-probe-static
 
 PROBE = $(BUILD_BASE)/setuid-probe
 PROBE_PLAIN = $(BUILD_BASE)/setuid-probe-plain
@@ -50,7 +53,7 @@ PROBE_SETGID = $(BUILD_BASE)/setgid-probe
 PRELOAD_PROBE = $(BUILD_BASE)/preload-probe.so
 
 all: $(PROG) $(CRYPTTEST) $(PROBE) $(PROBE_PLAIN) $(PROBE_SETGID) $(PRELOAD_PROBE) \
-     $(SYNC_IGNORE) $(SLOW_SERVER) $(NO_SYSCHAN) \
+     $(SYNC_IGNORE) $(SLOW_SERVER) $(NO_SYSCHAN) $(AUXV_PROBE) $(AUXV_PROBE_STATIC) \
      $(RT_LATENCY_TARGETS) \
      $(LOCK_RANK_STRESS_TARGETS) $(NAMESPACE_ROUNDTRIP_TARGETS)
 
@@ -104,6 +107,19 @@ $(NO_SYSCHAN): $(OBJDIR)/no-syschan.o $(LIBC_SO)
 	$(msg) LD $@
 	$(Q)$(LD) -nostdlib -o $@ $(OBJDIR)/no-syschan.o $(LIBC_SO)
 
+# One source, two images: one with the dynamic linker, one with no interpreter.
+$(AUXV_PROBE): $(OBJDIR)/auxv-probe.o $(CRT0_O) $(LIBC_SO)
+	@mkdir -p $(@D)
+	$(msg) LD $@
+	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $(OBJDIR)/auxv-probe.o $(LIBC_SO)
+
+$(AUXV_PROBE_STATIC): $(OBJDIR)/auxv-probe.o $(CRT0_O) $(LIBC_A)
+	@mkdir -p $(@D)
+	$(msg) LD $@
+	$(Q)$(LD) -nostdlib -static -e auxv_probe_static_start -o $@ $(CRT0_O) \
+	    $(OBJDIR)/auxv-probe.o \
+	    --start-group $(LIBC_A) --end-group
+
 # Each entry is a path under $(BUILD_BASE) to a built binary; the install dst in
 # $(INITRAMFS_DIR)/bin/ is just the basename. crypttest is built but not shipped.
 INSTALL_BIN = syscall_testing \
@@ -113,6 +129,8 @@ INSTALL_BIN = syscall_testing \
               sync-ignore \
               slow-server \
               no-syschan \
+              auxv-probe \
+              auxv-probe-static \
               rt-latency/rt-latency \
               rt-latency/timer-jitter \
               rt-latency/pi-inversion-xfail \
