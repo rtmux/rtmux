@@ -763,8 +763,10 @@ int kdecl ksys_msg_verify_event(thread_t *act,
  */
 int kdecl ksys_msg_keydata(thread_t *act, struct kcall_args_msg_keydata *kap)
 {
-    thread_t *thp;
     connect_t *cop;
+    thread_t *thp;
+    uint64_t *keyp;
+    uint32_t *failp;
     iov_t parts[KEYDATA_MAX_PARTS];
     unsigned char buf[KEYDATA_MAX_BYTES];
     size_t total = 0;
@@ -812,26 +814,37 @@ int kdecl ksys_msg_keydata(thread_t *act, struct kcall_args_msg_keydata *kap)
         total += len;
     }
 
-    /* Make sure connection is valid and extract destination thread. */
-    if ((cop = vector_lookup(&act->process->chancons, MCINDEX(kap->rcvid))) ==
-            NULL ||
-        (cop->type != TYPE_CONNECTION) ||
-        (thp = vector_lookup(&cop->process->threads, MTINDEX(kap->rcvid))) ==
-            NULL) {
-        return ESRCH;
+    /* Make sure connection is valid and extract destination thread, as the
+     * other rcvid calls do: lookup_rcvid fails for a client that is gone (a
+     * disconnect notice or its last drop cleared the connection's client), and
+     * its read section keeps the connection and a local thread until the
+     * release below. A network connection's rcvid names a virtual thread, which
+     * is freed without waiting for readers, so it is answered from the
+     * connection instead: one secret per network connection, replaced by a
+     * CALCULATE on any of its rcvids, and nothing is forwarded to the remote
+     * IPC service.
+     */
+    if (!(cop = lookup_rcvid(NULL, kap->rcvid, &thp)))
+        return ENOERROR; /* lookup_rcvid set the error */
+    if (cop->flags & COF_NETCON) {
+        keyp = &cop->un.remote.key;
+        failp = &cop->un.remote.key_fail;
+    } else {
+        keyp = &thp->key;
+        failp = &thp->key_fail;
     }
 
     if (kap->op == RTMUX_KEYDATA_CALCULATE) { /* Calculate key. */
-        uint64_t secret = keydata_draw((uintptr_t) act ^ (uintptr_t) thp);
+        uint64_t secret = keydata_draw((uintptr_t) act ^ (uintptr_t) keyp);
 
         /* Reset the budget before publishing the new secret so a concurrent
          * VERIFY of the old one cannot retire the fresh secret.
          */
-        __atomic_store_n(&thp->key_fail, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&thp->key, secret, __ATOMIC_RELEASE);
+        __atomic_store_n(failp, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(keyp, secret, __ATOMIC_RELEASE);
         newkey = keygen(buf, total, secret);
     } else { /* Verify key */
-        uint64_t secret = __atomic_load_n(&thp->key, __ATOMIC_ACQUIRE);
+        uint64_t secret = __atomic_load_n(keyp, __ATOMIC_ACQUIRE);
 
         if (secret != 0 && keygen(buf, total, secret) == kap->key) {
             newkey = 0;
@@ -841,17 +854,16 @@ int kdecl ksys_msg_keydata(thread_t *act, struct kcall_args_msg_keydata *kap)
             /* Too many wrong guesses: retire the secret, but only the one this
              * VERIFY read, so a racing re-mint is never zeroed.
              */
-            if (secret != 0 &&
-                __atomic_add_fetch(&thp->key_fail, 1, __ATOMIC_RELAXED) >=
-                    KEYDATA_MAX_FAILS) {
+            if (secret != 0 && __atomic_add_fetch(failp, 1, __ATOMIC_RELAXED) >=
+                                   KEYDATA_MAX_FAILS) {
                 uint64_t expect = secret;
 
-                (void) __atomic_compare_exchange_n(&thp->key, &expect, 0, 0,
-                                                   __ATOMIC_ACQ_REL,
-                                                   __ATOMIC_RELAXED);
+                (void) __atomic_compare_exchange_n(
+                    keyp, &expect, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
             }
         }
     }
+    lookup_rcvid_release();
 
     return user_slice_copyout(&key_slice, &newkey) ? EFAULT : EOK;
 }

@@ -549,6 +549,8 @@ typedef struct connect_entry {
             pid_t sid;
             uint32_t flags; /* RTMUX_CI_* */
             uint32_t coid;
+            uint64_t key;      /* msg_key_data secret for its rcvids */
+            uint32_t key_fail; /* failed VERIFYs against key */
         } remote;
     } un;
 

@@ -688,6 +688,8 @@ common:
         }
         cop->flags |= COF_NETCON;
         cop->un.remote.coid = (uint32_t) coid;
+        cop->un.remote.key = 0; /* no msg_key_data secret yet */
+        cop->un.remote.key_fail = 0;
         /* Remote credential fields are supplied by the remote IPC path. */
     } else {
         cop->un.lcl.nd = kap->nd;
