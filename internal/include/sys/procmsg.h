@@ -615,7 +615,8 @@ enum {
 #define PGRP_WINDOW_PRIVATIZE 7 /* private copy: map switched, pages not mapped */
 #define PGRP_WINDOW_LOADER_KEY 8 /* loader_fd: fd looked up, dup key not asked */
 #define PGRP_WINDOW_LOADER_DUP 9 /* loader_fd: dup key checked, _IO_DUP not sent */
-/* proc_pgrp_window_arm accepts the windows up to the highest, LOADER_DUP, but
+#define PGRP_WINDOW_LOADER_EXIT 10 /* loader_exit: spawner answered, context held */
+/* proc_pgrp_window_arm accepts the windows up to the highest, LOADER_EXIT, but
  * not PGRP_DEBUG_EXIT_UNMAP, which is handled before it.
  */
 /* Not a window: arg2 names a pid whose exit skips its whole-range unmap, once,
