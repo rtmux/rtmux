@@ -530,10 +530,12 @@ static int fpu_first_use(thread_t *thp, CPU_REGISTERS *regs)
 static inline void inkernel_intr_enter(void)
 {
     (void) __atomic_fetch_add(&inkernel, 1, __ATOMIC_ACQUIRE);
+    get_pcpu()->pc_intr_depth++;
 }
 
 static inline void inkernel_intr_leave(void)
 {
+    get_pcpu()->pc_intr_depth--;
     (void) __atomic_fetch_sub(&inkernel, 1, __ATOMIC_RELEASE);
 }
 
@@ -604,10 +606,9 @@ void strap_handler_c(CPU_REGISTERS *regs)
             inkernel_intr_leave();
         }
 
-        /* Interrupt — increment nesting depth (byte 0 of inkernel). Matches
-         * MIPS ADJUST_INKERNEL(k0,k1,k1,1,1) at interrupt entry. Read by
-         * INKERNEL_INTRMASK consumers in ipc/event.c, trace/core.c and
-         * ext/page.c to detect interrupt context.
+        /* Interrupt: count it in byte 0 of inkernel, which every hart shares
+         * (intrevent_flush in ipc/event.c waits for it to drain), and in this
+         * hart's pc_intr_depth, which in_interrupt() reads.
          */
         inkernel_intr_enter();
 

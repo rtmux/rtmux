@@ -849,7 +849,7 @@ void kext_stack_purge(void *p)
 {
     int r;
 
-    CRASHCHECK(get_inkernel() & INKERNEL_INTRMASK);
+    CRASHCHECK(in_interrupt());
     r = roottask_stack_purge((size_t) p);
     SETKSTATUS(get_active_thread(get_cpunum()), r);
 }

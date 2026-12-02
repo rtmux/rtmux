@@ -1186,7 +1186,7 @@ void inject_notification_lend_window(void)
 {
     thread_t *act;
 
-    if (get_inkernel() & INKERNEL_INTRMASK)
+    if (in_interrupt())
         return;
     act = get_active_thread(get_cpunum());
     if (act)

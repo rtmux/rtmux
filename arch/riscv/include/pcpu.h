@@ -204,7 +204,14 @@ struct pcpu {
      * Owner hart only; unused without CONFIG_RT_HEAP_PROFILE.
      */
     uint8_t pc_heap_ctx;
-    uint8_t pc_pad[22]; /* keep sizeof(struct pcpu) power-of-two */
+
+    /* Interrupt handlers this hart is running, nested (the trap handler's
+     * inkernel_intr_enter/leave). Unlike the low bits of the global inkernel,
+     * which count every hart's, it says whether this hart is in one. Owner hart
+     * only.
+     */
+    uint8_t pc_intr_depth;
+    uint8_t pc_pad[21]; /* keep sizeof(struct pcpu) power-of-two */
 };
 
 #ifndef __cplusplus

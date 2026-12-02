@@ -281,6 +281,15 @@ EXT unsigned rr_interval_mul INIT1(RTMUX_RR_INTERVAL_MUL_DEFAULT);
 EXT volatile unsigned inkernel;
 #endif
 
+/* Whether this hart is running an interrupt handler. Not get_inkernel() &
+ * INKERNEL_INTRMASK: those bits count the handlers of every hart, so they are
+ * set whenever any hart takes an interrupt.
+ */
+static inline bool in_interrupt(void)
+{
+    return get_pcpu()->pc_intr_depth != 0;
+}
+
 /* Wrappers around pcpu_array[cpu].pc_curthread. Use these instead of indexing
  * pcpu_array directly — they centralize the NULL-check (_chk variant) and the
  * bogus-pointer guard on store, so a stray write crashes at the store site
