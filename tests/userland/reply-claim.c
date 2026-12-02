@@ -1429,6 +1429,7 @@ struct pin_case {
     pthread_t self;
     atomic_int stage, done;
     int send_rc, send_err;
+    struct timespec back_at; /* when the send returned, once stage is 1 */
 };
 
 /* One send with an immediate REPLY timeout, so a receiver bounces it. It stays
@@ -1445,6 +1446,7 @@ static void *pin_sender(void *raw)
                            &immediate, NULL);
     c->send_rc = msg_send(c->coid, &req, 1, &reply, 1);
     c->send_err = errno;
+    (void) clock_gettime(CLOCK_MONOTONIC, &c->back_at);
     atomic_store(&c->stage, 1);
     while (atomic_load(&c->done) == 0)
         sleep_ms(1);
@@ -1540,6 +1542,9 @@ out:
     (void) test_pin_mask(~0U);
 }
 
+/* The harts whose grace-period waits imto_sender_exits reports. */
+#define RCU_WAIT_HARTS 8
+
 struct exit_case {
     int chid;
     atomic_int go_held, go_other, done;
@@ -1596,18 +1601,30 @@ static void imto_sender_exits(const char *pid)
     pthread_attr_t attr;
     bool serving = false, held_started = false, other_started = false;
     bool armed = false, entered = false, pinned = false, ended = false;
-    bool gone = false, released = false, settled = false;
+    bool gone = false, released = false, settled = false, hold_over;
+    bool cleanup_released = false;
     long before = LONG_MIN, after = LONG_MIN, gone_ms = -1, release_ms = -1;
+    long ended_ms = -1;
     int coid = -1, release_rc = -9, wait_rc = -9;
+    int rcu_waits[RCU_WAIT_HARTS]; /* -1 not read, -2 not reset */
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int harts = ncpu > RCU_WAIT_HARTS ? RCU_WAIT_HARTS : (int) ncpu;
+    char waits[RCU_WAIT_HARTS * 5 + 8] = "";
     struct timespec held_at;
-    char detail[260];
+    char detail[360];
 
-    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+    if (ncpu < 4) {
         test_skip(name, "needs four harts");
         return;
     }
     c = (struct exit_case) {.chid = -1, .woke_ms = -1, .back_ms = -1};
     s = (struct pin_case) {.done = -1};
+    /* Count, per hart, the grace-period waits that find the held hart from
+     * here on: a hart spinning in one cannot run the thread pinned to it.
+     * Before the settle below, so these helpers' exits are not counted.
+     */
+    for (int hart = 0; hart < harts; hart++)
+        rcu_waits[hart] = inject_rcu_stall_waits(hart, true) < 0 ? -2 : -1;
     serving = inject_serve_start(&srv) == 0;
     if (!serving || !unowned_threads_settle(0, &before) ||
         test_pin_mask(1) != 0 ||
@@ -1681,14 +1698,31 @@ out:
     /* The arm can be taken after site-wait gave up and before the disarm. */
     if (serving && armed && !released &&
         inject_serve_cmd(&srv, "site-status imto-bounce") == 0)
-        (void) inject_serve_cmd(&srv, "site-wait imto-released");
+        cleanup_released = inject_serve_cmd(&srv, "site-wait imto-released") == 0;
+    /* Spawn the helpers only once no hart is held: after the release, or once
+     * a hold that ran out must have ended (it ends by itself at its length).
+     */
+    hold_over = entered && (released || cleanup_released ||
+                            ms_since(&held_at) > atol(IMTO_HOLD_MS) + 1000);
+    for (int hart = 0; hold_over && hart < harts; hart++)
+        if (rcu_waits[hart] != -2)
+            rcu_waits[hart] = inject_rcu_stall_waits(hart, false);
+    if (entered && atomic_load(&s.stage))
+        ended_ms = (s.back_at.tv_sec - held_at.tv_sec) * 1000L +
+                   (s.back_at.tv_nsec - held_at.tv_nsec) / 1000000L;
+    for (int hart = 0; hart < harts; hart++)
+        snprintf(waits + strlen(waits), sizeof waits - strlen(waits), "%s%d",
+                 hart ? "/" : "", rcu_waits[hart]);
+    if (ncpu > RCU_WAIT_HARTS)
+        strcat(waits, "/..."); /* the harts past RCU_WAIT_HARTS are not read */
     snprintf(detail, sizeof detail,
-             "held %d, pinned %d, send ended %d (other woke %ld ms, back "
-             "%ld ms), released %d (rc %d/%d at %ld ms), left vector %d (%ld "
-             "ms), unowned %ld -> %ld",
-             entered, pinned, ended, atomic_load(&c.woke_ms),
-             atomic_load(&c.back_ms), released, release_rc,
-             wait_rc, release_ms, gone, gone_ms, before, after);
+             "held %d, pinned %d, send ended %d (returned %ld ms; other woke %ld "
+             "ms, back %ld ms), released %d (rc %d/%d at %ld ms), left vector "
+             "%d (%ld ms), unowned %ld -> %ld, rcu waits on the hold by hart "
+             "%s",
+             entered, pinned, ended, ended_ms, atomic_load(&c.woke_ms),
+             atomic_load(&c.back_ms), released, release_rc, wait_rc,
+             release_ms, gone, gone_ms, before, after, waits);
     printf("imto_sender_exits: %s\n", detail);
     check(entered && pinned && ended && released && gone,
           "IMTO sender exit fixture", detail);

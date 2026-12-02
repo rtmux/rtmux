@@ -457,6 +457,21 @@ int inject_run(const char *a1, const char *a2, const char *a3)
     return inject_run4(a1, a2, a3, NULL);
 }
 
+/* The RCU-sched waits on hart that found a hart held in an injected stall
+ * (INJECT_OP_RCU_STALL_WAITS), at most 254, or -1 on an error; reset clears
+ * the count after reading. Spawns a helper, so never call it while a hart is
+ * held.
+ */
+int inject_rcu_stall_waits(int hart, bool reset)
+{
+    char arg[12];
+    int n;
+
+    snprintf(arg, sizeof arg, "%d", hart);
+    n = inject_run("rcu-stall-waits", arg, reset ? "reset" : NULL);
+    return n < 0 || n == 255 ? -1 : n;
+}
+
 /* Wait, for three seconds at most, until thread tid of this process is blocked
  * in state: the way to know which side of an exchange is already waiting.
  */

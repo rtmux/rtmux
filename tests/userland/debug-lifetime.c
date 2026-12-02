@@ -881,12 +881,9 @@ static int rcu_stall_waits_all(bool reset)
     int total = 0;
 
     for (int hart = 0; hart < 4; hart++) {
-        char arg[4];
-        int n;
+        int n = inject_rcu_stall_waits(hart, reset);
 
-        snprintf(arg, sizeof arg, "%d", hart);
-        n = inject_run("rcu-stall-waits", arg, reset ? "reset" : NULL);
-        if (n == 255 || n < 0)
+        if (n < 0)
             return -1;
         total += n;
     }

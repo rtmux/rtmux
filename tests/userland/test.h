@@ -108,6 +108,7 @@ void stall_watch_finish(struct stall_watch *);
 int stall_watch_entered(struct stall_watch *);
 int inject_run(const char *a1, const char *a2, const char *a3);
 int inject_run4(const char *a1, const char *a2, const char *a3, const char *a4);
+int inject_rcu_stall_waits(int hart, bool reset);
 struct inject_serve {
     pid_t pid;
     int to, from;
