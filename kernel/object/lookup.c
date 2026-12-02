@@ -155,13 +155,18 @@ void rdecl lookup_rcvid_open(void)
 connect_t *rdecl lookup_rcvid(kcall_args_t *kap, int rcvid, thread_t **thpp)
 {
     connect_t *cop;
+    process_t *client = NULL;
     thread_t *thp, *act = get_active_thread(get_cpunum());
     unsigned tid;
 
     lookup_rcvid_open();
 
+    /* A disconnect clears cop->process at any moment (connect_detach,
+     * connect_client_drop): read it once and use that copy below.
+     */
     if (!(cop = vector_lookup(&act->process->chancons, MCINDEX(rcvid))) ||
-        cop->type != TYPE_CONNECTION || !cop->process) {
+        cop->type != TYPE_CONNECTION ||
+        !(client = __atomic_load_n(&cop->process, __ATOMIC_ACQUIRE))) {
         kcall_err(act, ESRCH);
         return NULL;
     }
@@ -191,7 +196,7 @@ connect_t *rdecl lookup_rcvid(kcall_args_t *kap, int rcvid, thread_t **thpp)
             }
         }
     } else {
-        thp = vector_lookup(&cop->process->threads, tid);
+        thp = vector_lookup(&client->threads, tid);
     }
 
     if (!thp) {
@@ -206,7 +211,7 @@ connect_t *rdecl lookup_rcvid(kcall_args_t *kap, int rcvid, thread_t **thpp)
                 break;
 
             default:
-                thp = cop->process->valid_thp;
+                thp = client->valid_thp;
             }
         }
 

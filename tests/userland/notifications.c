@@ -961,6 +961,109 @@ int disconnect_under_alloc_failure(void)
     return 0;
 }
 
+/* Child: connect to the parent's channel, send it one message, then park
+ * until killed.
+ */
+int client_info_child(const char *pid_arg, const char *chid_arg)
+{
+    char rep = 0;
+    int coid = connect_attach(0, atoi(pid_arg), atoi(chid_arg), 0, 0);
+
+    if (coid == -1)
+        return 2;
+    if (msg_send(coid, "c", 1, &rep, 1) != 0)
+        return 3;
+    for (;;)
+        (void) sleep(1000);
+}
+
+/* A CHF_DISCONNECT server asks ConnectClientInfo about a scoid whose client was
+ * killed: after the disconnect notice and before the server detaches the
+ * scoid, the connection names no client, and the call fails with ESRCH instead
+ * of reading through the cleared client pointer.
+ */
+static void test_client_info_after_disconnect(void)
+{
+    char pidarg[16], chidarg[16], detail[128];
+    char *argv[] = {"syscall_testing", "--client-info-child", pidarg, chidarg,
+                    NULL};
+    struct _msg_info info;
+    struct _client_info ci;
+    struct _notification n;
+    int chid, rcvid, rc, err, rc2, err2, got;
+    char buf = 0;
+    pid_t pid;
+
+    chid = channel_create(RTMUX_FLG_CHF_DISCONNECT);
+    if (chid == -1) {
+        test_fail("client_info_after_disconnect channel_create",
+                  strerror(errno));
+        return;
+    }
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    snprintf(chidarg, sizeof chidarg, "%d", chid);
+    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+    if (rc != 0) {
+        test_fail("client_info_after_disconnect spawn", strerror(rc));
+        (void) channel_destroy(chid);
+        return;
+    }
+
+    test_receive_within(5000000000ULL);
+    memset(&info, 0, sizeof info);
+    rcvid = msg_receive(chid, &buf, sizeof buf, &info);
+    if (rcvid <= 0 || info.pid != pid) {
+        snprintf(detail, sizeof detail, "rcvid=%d errno=%d pid=%d want %d",
+                 rcvid, errno, (int) info.pid, (int) pid);
+        test_fail("client_info_after_disconnect receive", detail);
+        disc_kill(pid);
+        (void) channel_destroy(chid);
+        return;
+    }
+    (void) msg_reply(rcvid, 0, &buf, 1);
+
+    memset(&ci, 0, sizeof ci);
+    rc = connect_client_info(info.scoid, &ci, 0);
+    snprintf(detail, sizeof detail, "rc=%d errno=%d pid=%d want %d", rc,
+             rc ? errno : 0, (int) ci.pid, (int) pid);
+    check(rc == 0 && ci.pid == pid,
+          "client_info_after_disconnect live client described", detail);
+
+    /* The reap comes after the exit's connection teardown, which clears the
+     * connection's client before queueing the notice.
+     */
+    if (kill(pid, SIGKILL) != 0 || test_waitpid(pid, NULL) != pid) {
+        test_fail("client_info_after_disconnect kill", strerror(errno));
+        (void) __connect_detach((uint64_t) info.scoid);
+        (void) channel_destroy(chid);
+        return;
+    }
+
+    test_receive_within(5000000000ULL);
+    memset(&n, 0, sizeof n);
+    got = msg_receive_notification(chid, &n, sizeof n, NULL) == 0 &&
+          n.code == _NOTIFICATION_CODE_DISCONNECT && n.scoid == info.scoid;
+    snprintf(detail, sizeof detail, "code=%d scoid=%#x want %#x", n.code,
+             (unsigned) n.scoid, (unsigned) info.scoid);
+    check(got, "client_info_after_disconnect disconnect notice", detail);
+
+    if (got) {
+        errno = 0;
+        rc = connect_client_info(info.scoid, &ci, 0);
+        err = errno;
+        errno = 0;
+        rc2 = connect_client_info(info.scoid, NULL, 0);
+        err2 = errno;
+        snprintf(detail, sizeof detail, "rc=%d errno=%d, no buffer rc=%d errno=%d",
+                 rc, err, rc2, err2);
+        check(rc == -1 && err == ESRCH && rc2 == -1 && err2 == ESRCH,
+              "client_info_after_disconnect gone client gives ESRCH", detail);
+    }
+
+    (void) __connect_detach((uint64_t) info.scoid);
+    (void) channel_destroy(chid);
+}
+
 /* A global channel has no owning process and takes no receive, so a
  * notification sent over a connection to one has nowhere to go: it is refused
  * as the message send is, instead of being queued for a process that is not
@@ -2280,6 +2383,7 @@ void test_notifications(void)
     test_notification_foreign_code();
     test_sigevent_foreign_code();
     test_notification_global_channel();
+    test_client_info_after_disconnect();
     if (disconnect_under_alloc_failure() == TC_EXIT_SKIP)
         test_skip("disconnect_under_alloc_failure", "fault injection unavailable");
 }

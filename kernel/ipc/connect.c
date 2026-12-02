@@ -1091,90 +1091,130 @@ found:
  * credential block (clamped to the requested ngroups). Parameters:
  *   act : the calling (active) thread
  *   kap : kcall args (scoid, info buffer, requested ngroups)
- * Return value: EOK on success; an errno on failure.
+ * Return value: EOK on success; ESRCH when the connection's client is gone (a
+ * CHF_DISCONNECT server was sent the disconnect notice and has not detached the
+ * scoid yet); another errno on failure.
+ *
+ * Lifetime: cop->process is read once, under vec_slock, and the client's pid,
+ * flags and credential are copied into a local _client_info before the read
+ * sections end, with no preemption point between (the credential under
+ * cred_slock). The connobj_rcu section keeps cop from being recycled by a
+ * concurrent ConnectDetach of the scoid. The client is kept by its process exit
+ * order: the exit clears cop->process (connect_detach, connect_client_drop)
+ * before process_destroy unpublishes the process, and process_destroy waits for
+ * an RCU-sched grace period before it drops the credential and frees the
+ * process. A non-NULL cop->process read here was therefore read inside a
+ * section that grace period waits for. The user copy runs only after the
+ * sections end, from the local copy. Not covered: a connection whose last
+ * reference goes without connect_detach or the disconnect notice keeps its
+ * process pointer after the client exits. That is a channel without
+ * CHF_DISCONNECT whose client closed its last coid while alive, and a sender
+ * killed by process exit after a sibling closed the last coid (the exit drops
+ * that reference without the last-drop handling).
  */
 int kdecl ksys_connect_client_info(thread_t *act,
                                    struct kcall_args_connect_client_info *kap)
 {
-    process_t *prp = act->process;
-    connect_t *cop;
+    process_t *self = act->process;
+    process_t *prp = self;
+    connect_t *cop = NULL;
     channel_t *chp;
     client_info_t ci;
+    credential_t *crp;
+    struct _cred_info *cip;
     struct user_slice ci_slice;
+    unsigned ngroups;
     unsigned scoid = (unsigned) kap->scoid & ~RTMUX_SIDE_CHANNEL;
+    bool netcon;
+    int err = EOK;
 
+    /* Probe the buffer before the read sections: a fault there must not land
+     * inside them.
+     */
+    if (kap->info && user_slice_init(act, kap->info, sizeof(ci), sizeof(ci),
+                                     USER_SLICE_WR, &ci_slice))
+        return EFAULT;
+
+    rcu_read_lock(&connobj_rcu);
+    rcu_read_lock(&process_rcu);
 
     /* If scoid is -1 it get info on calling process */
-    cop = NULL;
     if (kap->scoid != -1) {
-        /* vector_lookup on prp->chancons under prp->vec_slock so the cop
-         * pointer can't be vector_rem'd between lookup and the subsequent field
-         * reads. Released as soon as cop is captured.
+        /* vector_lookup on chancons under vec_slock so the cop pointer can't be
+         * vector_rem'd between lookup and the reads of its fields.
          */
-        kspinlock_lock(&prp->vec_slock);
+        kspinlock_lock(&self->vec_slock);
         if (((unsigned) kap->scoid & RTMUX_SIDE_CHANNEL) == 0 ||
-            !(cop = vector_lookup(&prp->chancons, scoid)) ||
+            !(cop = vector_lookup(&self->chancons, scoid)) ||
             (cop->type != TYPE_CONNECTION) || !(chp = cop->channel) ||
-            chp->process != prp || cop->scoid != scoid) {
-            kspinlock_unlock(&prp->vec_slock);
-            return EINVAL;
+            chp->process != self || cop->scoid != scoid) {
+            kspinlock_unlock(&self->vec_slock);
+            err = EINVAL;
+            goto out;
         }
-        kspinlock_unlock(&prp->vec_slock);
-
-        prp = cop->process;
+        prp = __atomic_load_n(&cop->process, __ATOMIC_ACQUIRE);
+        kspinlock_unlock(&self->vec_slock);
+        if (!prp) {
+            err = ESRCH;
+            goto out;
+        }
     }
 
-    if (kap->info) {
-        client_info_t *clp = &ci;
-        struct _cred_info *cip;
-        unsigned ngroups;
+    if (!kap->info)
+        goto out;
 
-        if (user_slice_init(act, kap->info, sizeof(ci), sizeof(ci),
-                            USER_SLICE_WR, &ci_slice))
-            return EFAULT;
-        memset(clp, 0, sizeof(*clp));
-
-        if (cop && (cop->flags & COF_NETCON) != 0) {
-            credential_t *crp;
-
-            if (!(crp = cop->un.remote.cred)) {
-                /* Not a complete connection yet!! */
-                return EINVAL;
-            }
-            cip = &crp->info;
-            clp->nd = cop->un.remote.nd;
-            clp->pid = cop->un.remote.pid;
-            clp->sid = 0; /* sid dropped — see comment below */
-            clp->flags = cop->un.remote.flags;
-        } else {
-            /* RTMux no longer bundles POSIX session info into _client_info: the
-             * kernel doesn't know about sessions any more (they live in
-             * root_process_t, roottask side). Servers that genuinely need the
-             * caller's session id should ask roottask directly via a
-             * proc_get_session(client_pid) message — only tty drivers actually
-             * care. See doc/md/rtmux_signal_removal.md for the matching
-             * argument re: signal-related fields.
-             */
-            clp->nd = RTMUX_LOCAL_NODE;
-            clp->pid = prp->pid;
-            clp->sid = 0;
-            clp->flags = 0;
-            if (prp->flags & RTMUX_FLG_PROC_STOPPED) {
-                clp->flags |= RTMUX_FLG_CI_STOPPED;
-            }
-            cip = &prp->cred->info;
+    memset(&ci, 0, sizeof(ci));
+    netcon = cop && (cop->flags & COF_NETCON) != 0;
+    if (netcon) {
+        ci.nd = cop->un.remote.nd;
+        ci.pid = cop->un.remote.pid;
+        ci.sid = 0; /* sid dropped — see comment below */
+        ci.flags = cop->un.remote.flags;
+    } else {
+        /* RTMux no longer bundles POSIX session info into _client_info: the
+         * kernel doesn't know about sessions any more (they live in
+         * root_process_t, roottask side). Servers that genuinely need the
+         * caller's session id should ask roottask directly via a
+         * proc_get_session(client_pid) message — only tty drivers actually
+         * care. See doc/md/rtmux_signal_removal.md for the matching argument
+         * re: signal-related fields.
+         */
+        ci.nd = RTMUX_LOCAL_NODE;
+        ci.pid = prp->pid;
+        ci.sid = 0;
+        ci.flags = 0;
+        if (prp->flags & RTMUX_FLG_PROC_STOPPED) {
+            ci.flags |= RTMUX_FLG_CI_STOPPED;
         }
-        ngroups = min_uint((unsigned) kap->ngroups, cip->ngroups);
-        memcpy(&clp->cred, cip,
-               offsetof(struct _cred_info, grouplist) +
-                   ngroups * sizeof(clp->cred.grouplist[0]));
-        /* If users passes 0 for number of groups, return the count */
-        clp->cred.ngroups = (kap->ngroups) ? ngroups : cip->ngroups;
-        if (user_slice_copyout(&ci_slice, clp))
-            return EFAULT;
     }
 
-    return EOK;
+    /* cred_set frees a credential on its last unlink without a grace period, so
+     * a client changing its ids would free the one being copied: snapshot it
+     * under cred_slock, as kext_cred_get does.
+     */
+    kspinlock_lock(&cred_slock);
+    crp = netcon ? cop->un.remote.cred : prp->cred;
+    if (!crp) {
+        /* Not a complete connection yet!! */
+        kspinlock_unlock(&cred_slock);
+        err = EINVAL;
+        goto out;
+    }
+    cip = &crp->info;
+    ngroups = min_uint((unsigned) kap->ngroups, cip->ngroups);
+    memcpy(&ci.cred, cip,
+           offsetof(struct _cred_info, grouplist) +
+               ngroups * sizeof(ci.cred.grouplist[0]));
+    /* If users passes 0 for number of groups, return the count */
+    ci.cred.ngroups = (kap->ngroups) ? ngroups : cip->ngroups;
+    kspinlock_unlock(&cred_slock);
+
+out:
+    rcu_read_unlock(&process_rcu);
+    rcu_read_unlock(&connobj_rcu);
+    if (err == EOK && kap->info && user_slice_copyout(&ci_slice, &ci))
+        err = EFAULT;
+    return err;
 }
 
 

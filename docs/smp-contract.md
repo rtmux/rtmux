@@ -249,8 +249,11 @@ is visible, the party that sees the last drop is unique: the detaching client, o
 the reply-side drop of the last blocked sender.  A sender that looked the
 connection up before the last fd was closed either wins the race (its reference
 makes the client's drop not the last) or loses it and fails with `EBADF`.  The
-last drop of a `CHF_DISCONNECT` connection sends the disconnect notice, after
-which the server's `ConnectDetach` of its scoid frees the soul; a connection
+last drop of a `CHF_DISCONNECT` connection clears `cop->process` and then
+sends the disconnect notice, after which the server's `ConnectDetach` of its
+scoid frees the soul.  Because the clear is ordered before the notice is
+queued, a server that has the notice finds the scoid naming no client:
+`lookup_rcvid` and `ConnectClientInfo` on it fail with `ESRCH`.  A connection
 whose channel is already destroyed is freed by the dropping client.  Any other
 last client drop leaves the soul to channel destroy or process exit.
 

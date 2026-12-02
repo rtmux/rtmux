@@ -25,6 +25,13 @@ void rdecl connect_detach(connect_t *cop, unsigned prio)
         chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
         if (chp) {
             if (chp->flags & RTMUX_FLG_CHF_DISCONNECT) {
+                /* The client is no longer associated with the connection. Clear
+                 * process before the notice is queued, so a server that has the
+                 * notice finds lookup_rcvid() and ConnectClientInfo() failing
+                 * on the rcvid instead of naming the old client.
+                 */
+                __atomic_store_n(&cop->process, NULL, __ATOMIC_RELEASE);
+
                 /* Tell the server. */
                 _TRACE_COMM_EMIT_SNOTIFICATION_DIS(
                     cop, cop->scoid | RTMUX_SIDE_CHANNEL,
@@ -42,12 +49,6 @@ void rdecl connect_detach(connect_t *cop, unsigned prio)
                  * server is gone). The reservation has done its job.
                  */
                 connect_unreserve(cop);
-
-                /* The client is no longer associated with the connection.
-                 * Setting process to NULL will allow lookup_rcvid() to fail if
-                 * further operations are attempted on the rcvid.
-                 */
-                cop->process = 0;
                 return;
             } else {
                 /* A reply can drop the last reference while another CPU
@@ -131,6 +132,10 @@ int rdecl connect_client_drop(connect_t *cop, unsigned prio)
             reap = connect_reap_claim(cop);
         } else if ((chp->flags & RTMUX_FLG_CHF_DISCONNECT) &&
                    !(chp->flags & RTMUX_FLG_CHF_GLOBAL)) {
+            /* No longer associated with the client: lookup_rcvid() must fail by
+             * the time the server can see the notice.
+             */
+            __atomic_store_n(&cop->process, NULL, __ATOMIC_RELEASE);
             _TRACE_COMM_EMIT_SNOTIFICATION_DIS(cop,
                                                cop->scoid | RTMUX_SIDE_CHANNEL,
                                                prio | _NOTIFICATION_PRIO_BOOST);
@@ -141,10 +146,6 @@ int rdecl connect_client_drop(connect_t *cop, unsigned prio)
                                      ? NOTIFICATION_DELIVER_RESERVED_FLAG
                                      : 0);
             connect_unreserve(cop);
-
-            /* No longer associated with the client: lookup_rcvid() must fail.
-             */
-            cop->process = 0;
         }
     }
     rcu_read_unlock(&connobj_rcu);

@@ -245,6 +245,7 @@ int exec_swap_report(const char *arg);
 int exec_swap_chain(const char *count);
 int pgrp_tty_child(int race);
 int disconnect_child(const char *pid_arg, const char *chid_arg);
+int client_info_child(const char *pid_arg, const char *chid_arg);
 int long_send_child(const char *pid_arg, const char *chid_arg);
 int notification_flood_child(const char *mode, const char *pid_arg,
                               const char *chid_arg);
