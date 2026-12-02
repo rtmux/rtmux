@@ -502,6 +502,13 @@ struct _thread_runmask {
 #define RTMUX_FLG_TIMEOUT_ACTIVE (1 << STATE_MAX)
 #define RTMUX_FLG_TIMEOUT_IMMEDIATE (1 << (STATE_MAX + 1))
 
+/* With RTMUX_TIMEOUT_REPLY: the timeout ends the reply wait even when the
+ * server's channel asks to be told of unblocks first (CHF_UNBLOCK), as the
+ * caller's death would; the server's later reply finds the request gone.
+ * Roottask only: it bounds its own waits on servers it does not trust.
+ */
+#define RTMUX_TIMEOUT_NO_UNBLOCK (1 << (STATE_MAX + 2))
+
 /* Flag bits for interrupt_attach_thread / __interrupt_attach_event. Add each
  * new public flag to RTMUX_INTR_FLAGS_ALL as well. */
 #define RTMUX_INTR_FLAGS_END 0x01

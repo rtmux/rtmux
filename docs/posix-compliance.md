@@ -40,7 +40,7 @@ The Option group column attributes each interface to the POSIX option that requi
 | `execl` | - | - | implemented | include/unistd.h | lib/libc/posix/exec.c | tests/userland/exec-swap.c<br>tests/userland/vfs.c | - |
 | `execle` | - | - | implemented | include/unistd.h | lib/libc/posix/exec.c | tests/userland/vfs.c | - |
 | `execlp` | - | - | implemented | include/unistd.h | lib/libc/posix/exec.c | tests/userland/vfs.c | - |
-| `execv` | - | - | implemented | include/unistd.h | lib/libc/posix/exec.c | tests/userland/exec-signal.c<br>tests/userland/exec-swap.c<br>tests/userland/leak.c<br>tests/userland/pgrp-races.c<br>tests/userland/rt-latency/irq-notify.c<br>tests/userland/vfs.c | - |
+| `execv` | - | - | implemented | include/unistd.h | lib/libc/posix/exec.c | tests/userland/exec-signal.c<br>tests/userland/exec-swap.c<br>tests/userland/kill-busy.c<br>tests/userland/leak.c<br>tests/userland/pgrp-races.c<br>tests/userland/rt-latency/irq-notify.c<br>tests/userland/vfs.c | - |
 | `execve` | - | - | implemented | include/unistd.h | lib/libc/posix/exec.c | tests/userland/exec-swap.c<br>tests/userland/vfs.c | - |
 | `execvp` | - | - | implemented | include/unistd.h | lib/libc/posix/exec.c | tests/userland/exec-swap.c<br>tests/userland/main.c<br>tests/userland/vfs.c | - |
 | `faccessat` | - | - | implemented | include/unistd.h | lib/libc/posix/access.c | tests/userland/main.c<br>tests/userland/vfs.c | AT_FDCWD, absolute paths, and a real dirfd with a relative path all resolve (AT_EACCESS selects effective ids, the default uses real ids like access; AT_SYMLINK_NOFOLLOW checks the link itself; libc fd->path tracking plus _IO_FDINFO for inherited dirfds, regression-tested) |

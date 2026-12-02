@@ -19,6 +19,76 @@ static vm_ops_t as = {.pagesize = __PAGESIZE,
 #define MMF(r, f, p, e) .f = e##_##f,
                       AS_FUNCS(as)};
 
+/* Whether process self may change the address space of process peer, whose
+ * process lock the caller holds and whose info is peer_info: ESRCH when
+ * roottask has begun peer's exit, EPERM unless self is root or shares a user id
+ * with it.
+ */
+static int vm_peer_creds(pid_t self,
+                         pid_t peer,
+                         const root_proc_info_t *peer_info)
+{
+    root_proc_info_t self_info;
+
+    if (root_proc_exit_begun(peer) ||
+        process_query_info(self, &self_info) != EOK)
+        return ESRCH;
+    if (!(self_info.cred.euid == 0 ||
+          self_info.cred.ruid == peer_info->cred.ruid ||
+          self_info.cred.ruid == peer_info->cred.suid ||
+          self_info.cred.euid == peer_info->cred.ruid ||
+          self_info.cred.euid == peer_info->cred.suid))
+        return EPERM;
+    return EOK;
+}
+
+/* vm_peer_creds for a peer whose process lock was retaken: ESRCH as well when
+ * it is now terminating.
+ */
+static int vm_peer_access(pid_t self, pid_t peer)
+{
+    root_proc_info_t peer_info;
+
+    if (process_query_info(peer, &peer_info) != EOK ||
+        (peer_info.flags & (RTMUX_FLG_PROC_TERMING | RTMUX_FLG_PROC_DESTROYALL |
+                            RTMUX_FLG_PROC_ZOMBIE)))
+        return ESRCH;
+    return vm_peer_creds(self, peer, &peer_info);
+}
+
+/* Take the address-space write lock of pid, the target of a peer MAP or CTRL by
+ * process self, whose process lock (pid's, not self's) the caller holds,
+ * without holding that lock while another request has the address space: a MAP
+ * filling pages there holds it for as long as the fill takes, and a SIGKILL of
+ * pid needs the process lock to start the exit that makes the fill stop. While
+ * the address space is busy the process lock is dropped and the address space
+ * waited for, not taken (the slot may go to another process meanwhile); then
+ * the process is locked and checked again, its credentials included.
+ * Parameters:
+ *   self : the requester
+ *   pid  : the target
+ *   prpp : its kernel process, looked up again when relocked
+ * Return value: EOK with both locks held, or an errno with neither: ESRCH when
+ * the target went or began to end meanwhile, EPERM when self may no longer
+ * change it.
+ */
+static int vm_peer_wlock(pid_t self, pid_t pid, process_t **prpp)
+{
+    int status;
+
+    while (proc_trywlock_adp(pid) != 0) {
+        root_proc_unlock(pid);
+        proc_wait_adp(pid);
+        if (!(*prpp = root_proc_lock(pid)))
+            return ESRCH;
+        if ((status = vm_peer_access(self, pid)) != EOK) {
+            root_proc_unlock(pid);
+            return status;
+        }
+    }
+    return EOK;
+}
+
 /* Handle an incoming VM message.
  *
  * Dispatches _MEM_MAP, _MEM_CTRL, _MEM_INFO, _MEM_OFFSET, _MEM_DEBUG_INFO, and
@@ -59,7 +129,7 @@ static int vm_handler(message_context_t *mctp,
      * from process_query_info (qinfo.cred is a "struct _cred_info" value,
      * copied out by the kernel extension).
      */
-    root_proc_info_t prp_info, peer_info;
+    root_proc_info_t peer_info;
     path_object_t *grown = NULL;
     int status;
 
@@ -121,22 +191,14 @@ peer_restart:
         switch (msg->type) {
         case _MEM_MAP:
         case _MEM_CTRL:
-            if (process_query_info(prp_pid, &prp_info) != EOK) {
+            /* Only root and processes with the same userid are allowed to
+             * manipulate another process.
+             */
+            if ((status = vm_peer_creds(prp_pid, peer_pid, &peer_info)) !=
+                EOK) {
                 if (peer != prp)
                     root_proc_unlock(peer_pid);
-                return proc_status(ctp, ESRCH);
-            }
-            if (!(prp_info.cred.euid == 0 ||
-                  prp_info.cred.ruid == peer_info.cred.ruid ||
-                  prp_info.cred.ruid == peer_info.cred.suid ||
-                  prp_info.cred.euid == peer_info.cred.ruid ||
-                  prp_info.cred.euid == peer_info.cred.suid)) {
-                /* Only root and processes with the same userid are allowed to
-                 * manipulate another process.
-                 */
-                if (peer != prp)
-                    root_proc_unlock(peer_pid);
-                return proc_status(ctp, EPERM);
+                return proc_status(ctp, status);
             }
             break;
         case _MEM_INFO:
@@ -156,15 +218,19 @@ peer_restart:
         goto peer_restart;
 
     case _MEM_MAP:
-        status = proc_wlock_adp(prp_pid);
-        CRASHCHECK(status == -1);
-        status = vm_map(ctp, prp_pid, prp, &msg->map, &grown, &peer_locked);
-        break;
-
     case _MEM_CTRL:
-        status = proc_wlock_adp(prp_pid);
-        CRASHCHECK(status == -1);
-        status = vm_ctrl(prp_pid, prp, &msg->ctrl);
+        if (!peer_locked) {
+            status = proc_wlock_adp(prp_pid);
+            CRASHCHECK(status == -1);
+        } else if ((status = vm_peer_wlock(ctp->info.pid, prp_pid, &prp)) !=
+                   EOK) {
+            process_bind(0);
+            return proc_status(ctp, status);
+        }
+        if (msg->type == _MEM_MAP)
+            status = vm_map(ctp, prp_pid, prp, &msg->map, &grown, &peer_locked);
+        else
+            status = vm_ctrl(prp_pid, prp, &msg->ctrl);
         break;
 
     case _MEM_INFO:

@@ -126,6 +126,51 @@ int rdecl proc_wlock_adp(pid_t pid)
 }
 
 
+/* Wait until no request holds a process's address space, without taking it. For
+ * a caller that holds no lock of the process and so may find its slot given to
+ * another process by the time it would let go of a lock it took. Parameters:
+ *   pid : process whose address-space rwlock to wait for
+ */
+void rdecl proc_wait_adp(pid_t pid)
+{
+    root_process_t *tmp = root_proc(pid);
+    int r;
+
+    mm_mutex_lock_checked("proc_wait_adp", pid, tmp);
+    while (tmp->rwlock_lock & (_WLOCK_BIT | _RLOCK_MASK | _PROMOTE_REQ)) {
+        tmp->rwlock_lock |= _PENDING;
+        r = pthread_cond_wait(&mm_cond, &mm_mux);
+        CRASHCHECK(r != EOK);
+        CRASHCHECK((mm_mux.owner & ~RTMUX_SYNC_WAITING) != __tls()->__owner);
+    }
+    CRASHCHECK((mm_mux.owner & ~RTMUX_SYNC_WAITING) != __tls()->__owner);
+    r = pthread_mutex_unlock(&mm_mux);
+    CRASHCHECK(r != EOK);
+}
+
+/* Take the write lock on a process's address space if it is free, without
+ * waiting. Parameters:
+ *   pid : process whose address-space rwlock to try
+ * Return value: 0 when taken, -1 when another holder has it.
+ */
+int rdecl proc_trywlock_adp(pid_t pid)
+{
+    root_process_t *tmp = root_proc(pid);
+    int ret = -1;
+    int r;
+
+    mm_mutex_lock_checked("proc_trywlock_adp", pid, tmp);
+    if ((tmp->rwlock_lock & (_WLOCK_BIT | _RLOCK_MASK | _PROMOTE_REQ)) == 0) {
+        tmp->rwlock_lock = _WLOCK_BIT | (tmp->rwlock_lock & _PENDING);
+        ret = 0;
+    }
+
+    CRASHCHECK((mm_mux.owner & ~RTMUX_SYNC_WAITING) != __tls()->__owner);
+    r = pthread_mutex_unlock(&mm_mux);
+    CRASHCHECK(r != EOK);
+    return ret;
+}
+
 /* Promote an already-held read lock to a write lock.
  *
  * Sets the promote-request bit, drops this caller's reader count, and waits for

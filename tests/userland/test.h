@@ -356,12 +356,18 @@ int exec_signal_loop(const char *count);
 int kill_busy_child(void);
 int kill_resolve_child(void);
 int kill_map_child(void);
-int kill_file_server(void);
+int kill_file_server(const char *mode);
 int kb_reap(pid_t pid, int *status, uint64_t limit_ns);
 bool kb_process_gone(pid_t pid);
+/* Whether thread 1 of pid becomes REPLY-blocked on coid within 5 s. */
+bool thread_blocks_on(pid_t pid, int coid);
 int kill_file_map_child(void);
-int kill_peer_map_child(const char *pid_arg);
+int kill_file_map_exec_child(void);
+int kill_exec_ack_child(void);
+int kill_peer_map_child(const char *pid_arg, bool tell);
 void test_kill_map(void);
+void test_kill_file_read_hold(void);
+char *eh_read_log(void); /* the whole of /sys/log, to free, or NULL */
 void test_kill_create(void);
 void test_kill_create_join(void);
 void test_exec_abandon(void);

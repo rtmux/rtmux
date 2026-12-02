@@ -177,6 +177,13 @@ typedef struct root_process_entry {
      */
     unsigned char execed;
 
+    /* Raised by each exec as it drops the old image's address space and as it
+     * installs the new one, under the address-space write lock, so that a
+     * request that let go of that lock can tell whether the address space it
+     * worked on is still the process's (vm_open_fd).
+     */
+    uint32_t exec_gen;
+
     /* proc_exit_begin_locked has started this process's exit: the status wait()
      * reports is decided and nobody starts a second one; proc_terminate also
      * sets it, for an exit the kernel began, before its unmap. Written and
@@ -239,6 +246,14 @@ extern root_process_t root_process[ROOT_PROCESS_MAX];
 static inline root_process_t *root_proc(pid_t pid)
 {
     return &root_process[ROOT_PINDEX(pid)];
+}
+
+/* exit_begun of pid's slot read without root_proc_lock(pid), as a hint: an
+ * atomic load, so that it pairs with the locked write.
+ */
+static inline bool root_proc_exit_begun(pid_t pid)
+{
+    return __atomic_load_n(&root_proc(pid)->exit_begun, __ATOMIC_RELAXED);
 }
 
 /* The one rule for a process with no session: it belongs to the system session,

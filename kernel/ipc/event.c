@@ -89,10 +89,20 @@ static bool sigevent_unblock(const struct sigevent *evp,
         if (!thread_wake_claim(thp, seq))
             return false;
         ready(thp);
-    } else if (wait_seq) {
-        (void) force_ready_wait(thp, ETIMEDOUT, seq);
     } else {
-        force_ready(thp, ETIMEDOUT);
+        /* The expiry of a reply wait armed with RTMUX_TIMEOUT_NO_UNBLOCK ends
+         * it now, without waiting for the server to answer an unblock
+         * notification. An unbound SIGEV_UNBLOCK (no wait_seq) is not that
+         * timeout and keeps the notification.
+         */
+        unsigned err = ETIMEDOUT;
+
+        if (wait_seq && (thp->timeout_flags & RTMUX_TIMEOUT_NO_UNBLOCK))
+            err |= _FORCE_NO_UNBLOCK;
+        if (wait_seq)
+            (void) force_ready_wait(thp, err, seq);
+        else
+            force_ready(thp, err);
     }
     return true;
 }

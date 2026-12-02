@@ -434,7 +434,7 @@ out:
 /* True once thread 1 of pid is blocked in a reply on connection coid, read
  * through a descriptor that does not attach.
  */
-static bool thread_blocks_on(pid_t pid, int coid)
+bool thread_blocks_on(pid_t pid, int coid)
 {
     char path[48];
     bool seen = false;

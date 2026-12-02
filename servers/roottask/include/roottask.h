@@ -101,6 +101,11 @@ int hwres_proc_devno(char *name, dev_t *devno, int minor_request, int flags);
 /* proc-read.c */
 #define PROC_READV_MAX 16 /* buffers one proc_readv call fills */
 ssize_t proc_read(int fd, void *buff, ssize_t nbytes, off64_t off);
+ssize_t proc_read_wait(int fd,
+                       void *buff,
+                       size_t nbytes,
+                       off64_t off,
+                       uint64_t wait_ns);
 ssize_t proc_readv(int fd,
                    const iov_t *iov,
                    int niov,

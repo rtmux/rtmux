@@ -2508,12 +2508,21 @@ int main(int argc, char *argv[])
         return kill_resolve_child();
     if (argc == 2 && !strcmp(argv[1], "--big-map-child"))
         return kill_map_child();
-    if (argc == 2 && !strcmp(argv[1], "--slow-file-server"))
-        return kill_file_server();
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--slow-file-server"))
+        return kill_file_server(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--file-map-child"))
         return kill_file_map_child();
-    if (argc == 3 && !strcmp(argv[1], "--peer-map-child"))
-        return kill_peer_map_child(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--file-map-exec-child"))
+        return kill_file_map_exec_child();
+    if (argc == 2 && !strcmp(argv[1], "--exec-ack-child"))
+        return kill_exec_ack_child();
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--peer-map-child"))
+        return kill_peer_map_child(argv[2], argc == 4);
+    if (argc == 2 && !strcmp(argv[1], "--file-read-kill")) {
+        printf("[kill_during_held_file_read]\n");
+        test_kill_file_read_hold();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--map-kill")) {
         printf("[kill_during_map]\n");
         test_kill_map();
