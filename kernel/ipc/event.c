@@ -86,7 +86,8 @@ static bool sigevent_unblock(const struct sigevent *evp,
          * an older sequence means the sleep this timer was for has ended
          * already.
          */
-        if (!thread_wake_claim(thp, seq))
+        if (!thread_wake_claim_blocked(thp, seq, STATE_NANOSLEEP,
+                                       THREAD_WAIT_SLEEP))
             return false;
         ready(thp);
     } else {
@@ -98,7 +99,7 @@ static bool sigevent_unblock(const struct sigevent *evp,
         unsigned err = ETIMEDOUT;
 
         if (wait_seq && (thp->timeout_flags & RTMUX_TIMEOUT_NO_UNBLOCK))
-            err |= _FORCE_NO_UNBLOCK;
+            err |= _FORCE_NO_UNBLOCK | _FORCE_LOCAL_TIMEOUT;
         if (wait_seq)
             (void) force_ready_wait(thp, err, seq);
         else
@@ -366,6 +367,20 @@ int rdecl sigevent_exe(const struct sigevent *evp,
                        int deliver,
                        int reserved)
 {
+    return sigevent_exe_limit(evp, thp, deliver, reserved, NUM_PRI - 1);
+}
+
+/* sigevent_exe_limit: sigevent_exe with a ceiling on the priority a
+ * notification is delivered at, whatever it names or resolves to (a -1 takes
+ * that of the receiver's process, which the event's sender does not choose).
+ * limit : the highest priority; 0 is taken as 1, since 0 is never delivered
+ */
+int rdecl sigevent_exe_limit(const struct sigevent *evp,
+                             thread_t *thp,
+                             int deliver,
+                             int reserved,
+                             unsigned limit)
+{
     connect_t *cop;
     channel_t *chp;
     process_t *prp;
@@ -467,15 +482,23 @@ int rdecl sigevent_exe(const struct sigevent *evp,
 
         if (deliver) {
             /* A -1 notification priority means use the priority of the
-             * *process* of the receiver. Only the 8-bit priority is taken: the
-             * send options (IF_UNIQUE, REPLACE) apply to direct sends only, and
-             * no other bit of sigev_priority may reach notification_deliver as
-             * an internal control bit.
+             * *process* of the receiver. The receiver sets that for itself, so
+             * without RTMUX_PRIV_CAP_SCHED the thread the event is for is held
+             * to its own set priority, as it is for a priority it names. Only
+             * the 8-bit priority is taken: the send options (IF_UNIQUE,
+             * REPLACE) apply to direct sends only, and no other bit of
+             * sigev_priority may reach notification_deliver as an internal
+             * control bit.
              */
-            prio = (evp->sigev_priority == -1)
-                       ? chp->process->process_priority
-                       : (unsigned) evp->sigev_priority &
-                             RTMUX_NOTIFICATION_PRIORITY_MASK;
+            if (evp->sigev_priority == -1) {
+                prio = chp->process->process_priority;
+                if (!(prp->priv_caps & RTMUX_PRIV_CAP_SCHED))
+                    prio = min(prio, max((unsigned) thp->real_priority, 1U));
+            } else {
+                prio = (unsigned) evp->sigev_priority &
+                       RTMUX_NOTIFICATION_PRIORITY_MASK;
+            }
+            prio = min(prio, max(limit, 1U));
             _TRACE_COMM_EMIT_SNOTIFICATION_EXE(
                 cop, cop->scoid | RTMUX_SIDE_CHANNEL, prio);
             if ((status = notification_deliver(
@@ -485,8 +508,8 @@ int rdecl sigevent_exe(const struct sigevent *evp,
                      (evp->sigev_notify & SIGEV_FLAG_CRITICAL
                           ? NOTIFICATION_DELIVER_CRITICAL_FLAG
                           : 0) |
-                         (reserved ? NOTIFICATION_DELIVER_RESERVED_FLAG
-                                   : 0)))) {
+                         (reserved ? NOTIFICATION_DELIVER_RESERVED_FLAG : 0),
+                     NULL))) {
                 return status;
             }
         }
@@ -607,7 +630,7 @@ static int notification_roottask(int code,
     }
 
     return notification_deliver(chp, priority, code, value,
-                                (intptr_t) RTMUX_SIDE_CHANNEL, flags);
+                                (intptr_t) RTMUX_SIDE_CHANNEL, flags, NULL);
 }
 
 int rdecl sigevent_notification_roottask(int code,

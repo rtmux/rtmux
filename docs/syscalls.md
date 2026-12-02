@@ -146,6 +146,14 @@ RESET_OVERRUNS. Timer timeout accepts the defined wait-state bits and
 before the capability check, key stirring, user-memory access, or any change to
 the thread's key or failure count.
 
+The rcvid is resolved as the other rcvid calls resolve it: one whose client is
+gone (a disconnect notice, or the client's last reference dropped) fails with
+`ESRCH`. The secret and its failure count belong to the client thread the rcvid
+names, except on a network (remote IPC) connection, whose rcvids name virtual
+threads: there the call is answered from the connection, with one secret for
+all its rcvids that a CALCULATE on any of them replaces, and nothing is
+forwarded to the remote IPC service.
+
 Behavior change: previously every nonzero operation value was treated as
 CALCULATE. A caller holding `RTMUX_PRIV_CAP_IPC` that passed such a value got a
 newly minted key (and the thread's old key was replaced); a caller without the

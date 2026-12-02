@@ -7,6 +7,9 @@
 
 #include <devctl/proc.h>
 #include "mm-internal.h"
+#ifdef CONFIG_DEBUG_INJECT
+#include "root-process.h"
+#endif
 
 
 int shmem_create(path_object_t *obp, void *d)
@@ -58,7 +61,17 @@ int shmem_done(path_object_t *obp)
 {
     if (obp->mem.mm.refs)
         return 0;
-    (void) root_vm_ops.resize(obp, 0);
+    int rc = root_vm_ops.resize(obp, 0);
+#ifdef CONFIG_DEBUG_INJECT
+    if (rc == EOK && obp->hdr.type == OBJECT_MEM_SHARED &&
+        obp->shmem.private_copy_pid && !obp->mem.mm.pmem) {
+        root_process_t *tmp = root_proc(obp->shmem.private_copy_pid);
+        if (tmp->pid == obp->shmem.private_copy_pid)
+            __atomic_fetch_add(&tmp->privatize_frees, 1, __ATOMIC_RELAXED);
+    }
+#else
+    (void) rc;
+#endif
     return 1;
 }
 

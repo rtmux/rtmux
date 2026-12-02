@@ -1622,7 +1622,9 @@ if ! awk '
     in_attach && /RTMUX_NODE_CMP\(kap->nd, RTMUX_LOCAL_NODE\)/ && !saw_remote {
         saw_remote = NR
     }
-    in_attach && /\(prps = remote_ipc.prp\)/ { saw_remote_prp = NR }
+    in_attach && /prps = __atomic_load_n\(&remote_ipc\.prp, __ATOMIC_ACQUIRE\);/ {
+        saw_remote_prp = NR
+    }
     in_attach && /\(chp = remote_ipc.chp\)/ { saw_remote_chp = NR }
     in_attach && /goto common;/ && saw_remote && !saw_remote_goto {
         saw_remote_goto = NR
@@ -2929,13 +2931,13 @@ if ! awk '
 fi
 
 if ! awk '
-    /static process_t \*debug_pin_pid\(pid_t pid, bool detaching\)/ { in_pin = 1 }
+    /static process_t \*debug_pin_pid\(pid_t pid\)/ { in_pin = 1 }
     in_pin && /lookup_pid_rcu\(pid\)/ { saw_lookup = NR }
-    in_pin && /process_pin\(prp\)/ { saw_pin = NR }
+    in_pin && /process_pin_reserved\(prp\)/ { saw_pin = NR }
     in_pin && /rcu_read_unlock\(&process_rcu\);/ { saw_unlock = NR }
     in_pin && /^}/ { in_pin = 0 }
     /void kext_debug_detach\(void \*args\)/ { in_detach = 1 }
-    in_detach && /debug_pin_pid\(pid, (false|true)\)/ {
+    in_detach && /debug_pin_pid\(pid\)/ {
         if (!saw_pin1) saw_pin1 = NR; else saw_pin2 = NR
     }
     in_detach && /__atomic_exchange_n\(&prp->debugger, NULL,/ { saw_clear = NR }

@@ -90,8 +90,9 @@ WNOHANG)`. When it returns `child` and `WIFSTOPPED(status)` is true,
 `WSTOPSIG(status)` identifies the signal. `SIGCONT` resumes the child. Poll with
 `WCONTINUED | WNOHANG` and check `WIFCONTINUED(status)` when the wait returns
 `child`. An explicit `SIGSTOP` also stops a child that blocks and ignores
-`SIGTSTP`. To exercise these cases in the guest, run `syscall_testing
---jobctl-stop-continue`.
+`SIGTSTP`. To exercise the stop and continue of a child sent with `kill` in the
+guest, run `syscall_testing --jobctl-stop-continue`. That run covers no
+terminal or orphaned process group behavior.
 
 ## Memory
 

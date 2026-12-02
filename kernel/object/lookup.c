@@ -179,15 +179,18 @@ connect_t *rdecl lookup_rcvid(kcall_args_t *kap, int rcvid, thread_t **thpp)
         }
 
         /* A channel destroy clears cop->channel at any moment: read it once. A
-         * detached connection has no server process to look the thread up in,
-         * and is not the remote IPC service's own.
+         * detached connection, or one to a global channel, has no server
+         * process to look the thread up in, and is not the remote IPC service's
+         * own.
          */
         channel_t *chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
 
         if (act->process == remote_ipc.prp &&
             (cop->scoid != MCINDEX(rcvid) || !chp ||
              chp->process != remote_ipc.prp)) {
-            thp = chp ? vector_lookup(&chp->process->threads, tid) : NULL;
+            thp = chp && chp->process
+                      ? vector_lookup(&chp->process->threads, tid)
+                      : NULL;
             inject_remote_reach(REMOTE_RCVID_SERVICE);
         } else {
             /* The rcvid names its virtual thread by index, and nothing

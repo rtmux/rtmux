@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/procfs.h>
 #include <sys/procmsg.h>
 #include <sys/select.h>
 #include <sys/rtmux-core.h>
@@ -1991,6 +1992,119 @@ static uint64_t cpf_pa(const void *va)
     return (uint64_t) pa;
 }
 
+/* Each reader's mapping stays live from its first sample through its join. */
+struct fresh_reader {
+    volatile unsigned char *page;
+    unsigned char marker;
+    atomic_int ready, stop;
+    unsigned long reads;
+    bool bad;
+};
+
+static void *fresh_read(void *arg)
+{
+    struct fresh_reader *r = arg;
+    if (test_pin_mask(2U) != 0) {
+        r->bad = true;
+        atomic_store(&r->ready, 1);
+        return NULL;
+    }
+    do {
+        if (r->page[0] != r->marker)
+            r->bad = true;
+        if (!r->reads++)
+            atomic_store(&r->ready, 1);
+    } while (!atomic_load(&r->stop));
+    /* stop is published after mprotect returns. */
+    if (r->page[0] != r->marker)
+        r->bad = true;
+    r->reads++;
+    return NULL;
+}
+
+void fresh_privatizations(void)
+{
+    enum { ROUNDS = 1000 };
+    char name[48], why[160];
+    unsigned copies = 0, frees = 0;
+    unsigned long reads = 0;
+    unsigned char page[PTP_PAGE] = {0};
+
+    if (test_pin_mask(1U) != 0) {
+        test_fail("fresh privatization fixture", "could not pin writer");
+        return;
+    }
+    snprintf(name, sizeof name, "/rtmux-private-%d", (int) getpid());
+    (void) test_jobctl_debug(PGRP_DEBUG_PRIVATIZE_FREES, 0);
+    for (int i = 0; i < ROUNDS; i++) {
+        struct fresh_reader r = {.marker = (unsigned char) (1 + i % 251)};
+        pthread_t reader;
+        void *p = MAP_FAILED;
+        int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (fd == -1)
+            break;
+        page[0] = r.marker;
+        if (pwrite(fd, page, sizeof page, 0) == sizeof page)
+            p = mmap(NULL, sizeof page, PROT_READ, MAP_PRIVATE, fd, 0);
+        int closed = close(fd);
+        int unlinked = shm_unlink(name);
+        if (p == MAP_FAILED)
+            break;
+        r.page = p;
+        uint64_t before = cpf_pa(p);
+        bool ok = closed == 0 && unlinked == 0 && before &&
+                  pthread_create(&reader, NULL, fresh_read, &r) == 0;
+        if (ok) {
+            ok = test_wait_flag(&r.ready, 1, 3000) &&
+                 mprotect(p, sizeof page, PROT_READ | PROT_WRITE) == 0;
+            atomic_store(&r.stop, 1);
+            (void) pthread_join(reader, NULL);
+            uint64_t after = cpf_pa(p);
+            ok = ok && after && before != after && !r.bad;
+            if (ok) {
+                copies++;
+                reads += r.reads;
+                if (test_jobctl_debug(PGRP_DEBUG_PRIVATIZE_FREES, 1) == EOK)
+                    frees++;
+            }
+        }
+        if (munmap(p, sizeof page) != 0) {
+            test_fail("fresh privatization fixture", "munmap failed");
+            break;
+        }
+        if (!ok)
+            break;
+        if (copies % 250 == 0)
+            printf("  INFO  completed %u fresh copies, %u releases\n", copies, frees);
+    }
+    (void) test_pin_mask(~0U);
+    snprintf(why, sizeof why, "fresh copies with reader %u, reads %lu, "
+             "object-freeing rounds %u", copies, reads, frees);
+    printf("  INFO  unlinked shm: %s\n", why);
+    check(copies == ROUNDS && frees == ROUNDS,
+          "1000 fresh unlinked shm copies preserve the reader", why);
+}
+
+static int cpf_protection(const void *p)
+{
+    static procfs_mapinfo maps[256];
+    char path[32];
+    int n = 0;
+    snprintf(path, sizeof path, "/proc/%d", (int) getpid());
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    int rc = devctl(fd, DEVCTL_PROC_MAPINFO, maps, sizeof maps, &n);
+    (void) close(fd);
+    if (rc != EOK || n > 256)
+        return -1;
+    for (int i = 0; i < n; i++)
+        if ((uintptr_t) p >= maps[i].vaddr &&
+            (uintptr_t) p - maps[i].vaddr < maps[i].size)
+            return (int) maps[i].flags & (PROT_READ | PROT_WRITE);
+    return -1;
+}
+
 int cow_privatize_failure(void)
 {
     const size_t len = 2 * PTP_PAGE;
@@ -2037,6 +2151,32 @@ int cow_privatize_failure(void)
              (unsigned long) cpf_pa((const void *) p), (unsigned long) pa_file);
     check(p[0] == 0x7f && pa_file && cpf_pa((const void *) p) == pa_file,
           "a failed cow privatize leaves the file mapping", why);
+
+    /* Observe the map entry without writing through the failed mapping.
+     * Exercise the undo fallback by declining its MI_SPLIT isolation once.
+     */
+    int restored = cpf_protection((const void *) p);
+    check(restored == PROT_READ, "a failed cow copy restores read protection",
+          "unexpected mapinfo protection");
+    if (test_jobctl_debug(PGRP_DEBUG_UNDO_SPLIT, 1) == EOK &&
+        ptp_inject("fail-pte-map", (uintptr_t) p) == 0) {
+        errno = 0;
+        rc = mprotect((void *) p, len, PROT_READ | PROT_WRITE);
+        err = errno;
+        taken = inject_run("alloc-status", "consumed", NULL) == 0;
+        int retained = cpf_protection((const void *) p);
+        snprintf(why, sizeof why, "mprotect %d errno %d, protection %#x, copy failure taken %d",
+                 rc, err, retained, taken);
+        printf("  INFO  cow undo fallback: %s\n", why);
+        check(taken && rc == -1 && err == EAGAIN &&
+                  retained == (PROT_READ | PROT_WRITE) && p[0] == 0x7f,
+              "a failed cow undo split retains the requested protection", why);
+        if (!taken)
+            amf_disarm();
+    } else {
+        test_fail("cow undo split fixture", "could not arm both failures");
+    }
+    (void) test_jobctl_debug(PGRP_DEBUG_UNDO_SPLIT, 0);
 
     /* The failure is gone: the mapping becomes writable, privately. */
     rc = mprotect((void *) p, len, PROT_READ | PROT_WRITE);

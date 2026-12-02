@@ -14,7 +14,7 @@ instance-ordering rule.
 
 | Rank | Class | Scope | Notes |
 | --- | --- | --- | --- |
-| 1 | `LOCK_CLASS_STOP` | `thread_stop_slock` | Orders a thread taking its own pending stop against a continue (`thread_stop_self`, `thread_stop_clear` in `kernel/sched/dispatch.c`).  The stopping thread holds it from its last look at `TO_BE_STOPPED` until it is off its hart (`unready_release`); a continue holds it around its `ready()`.  Lowest rank, so both may take any other lock while holding it. |
+| 1 | `LOCK_CLASS_STOP` | `thread_stop_slock` | Orders a stop request against the thread taking its own pending stop and a continue (`thread_stop_request`, `thread_stop_self`, `thread_stop_clear` in `kernel/sched/dispatch.c`).  The stopping thread holds it from its last look at `TO_BE_STOPPED` until it is off its hart (`unready_release`); a continue holds it around its `ready()`, and `thread_cont` also around its look at the process's stop flags, so a process stop that marks the process and then requests each thread's stop is not undone by a continue that looked before the mark.  A thread whose pending stop is found by a ready path (`ready_default`, `block_and_ready_switch`) is parked without this lock: the path names the thread in its hart's `stop_parking[]` entry before the last look and the store of `STATE_STOPPED`, and a continue, having cleared the flag under the lock, waits for every hart's entry to stop naming it (`thread_stop_park`, `thread_stop_park_wait`).  The STOP rank precedes every lock that the stopping and continuing paths take. |
 | 2 | `LOCK_CLASS_TURNSTILE` | sync-chain wait queues | Per-key chains in `kernel/sync/wait.c`; may hand off to scheduler blocking paths. |
 | 3 | `LOCK_CLASS_TURNSTILE_OWNER` | owner-held PI turnstile lists | Acquired after a sync-chain lock; dropped before scheduler priority adjustments. |
 | 4 | `LOCK_CLASS_SCHED` | per-CPU dispatch | `kdispatch_t` is the per-CPU runqueue state.  Multiple scheduler locks are ordered by stable dispatch address / hart id. |
@@ -30,7 +30,7 @@ instance-ordering rule.
 | 14 | `LOCK_CLASS_MEMPART` | kernel heap | May call into physical allocator. |
 | 15 | `LOCK_CLASS_PA` | physical allocator | Leaf after memory partition. |
 | 16 | `LOCK_CLASS_CHAN_GATE` | gated global channels' holder records (`channel_gate_slock`) | Leaf: taken at gated create under the channel directory and channel locks, and with no lock held at destroy and on a cap transfer; nothing is acquired while it is held (the pid lookups under it are RCU reads). |
-| 17 | `LOCK_CLASS_PRIO_DEFER` | per-hart deferred priority settle list | Leaf: `force_ready` takes it under any caller lock; nothing is acquired while it is held. |
+| 17 | `LOCK_CLASS_PRIO_DEFER` | per-hart deferred priority settle list | Leaf: `force_ready` takes it under any caller lock; nothing is acquired while it is held but, with `CONFIG_DEBUG_INJECT`, the `LOCK_CLASS_DEBUG` lock of the busy-return settle sample (`busy_slock`, `kernel/debug/inject.c`). |
 | 18 | `LOCK_CLASS_MSG_COPY` | the msg copier's job queue (`msg_copy_slock`, `kernel/ipc/fastmsg.c`): priority buckets of long sends matched with parked receivers (urgent jobs first in each), every job record (`thread_t.copy_job`) and the copier's parking and `pend_loan` word | Leaf: nothing is acquired while it is held but, with `CONFIG_DEBUG_INJECT`, the `LOCK_CLASS_DEBUG` lock of the copier hold fixture (`copier_hold_slock`, `kernel/debug/inject.c`). Taken with no lock held by the matcher publishing a job, by the copier picking and requeueing one and by a channel drain giving one up; under the channel lock by `force_ready_msgxfer` deferring a wake to a job's claim; and after `sync_pi_slock` is dropped, possibly under a sync chain lock, by `prio_apply` reporting a claimed thread's priority change. `chp->destroying` is read under it with an acquire load: both destroy paths store it with release before their drains. |
 | 19 | `LOCK_CLASS_DEBUG` | debugger/crash interlocks | Avoid acquiring normal subsystem locks while held. |
 
@@ -248,7 +248,14 @@ drops through `connect_client_drop()`.  Because every sender is counted before i
 is visible, the party that sees the last drop is unique: the detaching client, or
 the reply-side drop of the last blocked sender.  A sender that looked the
 connection up before the last fd was closed either wins the race (its reference
-makes the client's drop not the last) or loses it and fails with `EBADF`.  Every
+makes the client's drop not the last) or loses it and fails with `EBADF`.  A
+read, write or event delivery forwarded to the remote IPC service takes its
+reference the same way (`remote_ipc_send`) and fails with `ESRCH` instead.  It
+first waits out `WAIT_PENDING` on the virtual thread: a hand-off to a waiting
+receiver readies the receiver before the send names its connection.  A reply,
+an error and a channel destroy end a virtual thread's send under its channel's
+lock, where `force_ready()` ends it too, so only one of them does; a reply that
+lost fails with `ESRCH`.  Every
 client-side last drop clears `cop->process` (a release store) before any notice:
 an fd close, a send that did not block, and the drop of a sender's reference
 when process exit kills it all go through `connect_client_drop()`.  Only a drop
@@ -271,7 +278,14 @@ destroy or process exit.
 The last client drop and the server's channel destroy decide who frees a
 connection of a local (not `RTMUX_FLG_CHF_GLOBAL`) channel with no common lock,
 so each side checks for the other.  Global channels keep their connections on
-the channel's `cons` list instead and are not covered here:
+the channel's `cons` list instead, under the channel's lock: an attach inserts
+with the lock held and tests `destroying` under it (`ESRCH`), the destroy takes
+connections off and clears their channel one per hold, and the last drop
+(`connect_global_drop`) takes a connection off under the same lock before it
+frees it.  The `cons` list and a master's chain of virtual connections (below)
+are linked both ways (`connect_t.prev`), so a drop takes its connection off in
+constant time: clients set both lengths, and each lock holds interrupts off.
+For local channels:
 
 - Channel destroy (`chancon_release`, for `_channel_destroy` and
   `ksys_channel_destroy`) unpublishes the chancons slot under `vec_slock`.  With
@@ -281,18 +295,21 @@ the channel's `cons` list instead and are not covered here:
   full fence and reads `cop->channel`: `connect_client_drop` for an fd close or
   a send that did not block (it drops `links` itself), or `connect_detach`,
   which the reply side calls once its own `connect_links_drop()` was the last.
-  NULL means the destroy has run: it frees.  A failed send in `ksys_msg_sendv`
-  frees too, after closing its lookup window, since nothing else will once it
-  has won the claim.  A channel still set leaves the free to the server: a
-  `CHF_DISCONNECT` channel gets the notice, and the server's `ConnectDetach` of
-  its scoid, or the destroy's re-read, frees it; for any other channel
-  `connect_detach` removes the slot itself (below), and `connect_client_drop`
-  leaves it to the destroy or to process exit.
+  NULL means the destroy has run: it frees, a remote (`COF_NETCON`) connection
+  included.  A failed send in `ksys_msg_sendv` frees too, after closing its
+  lookup window, since nothing else will once it has won the claim.  A channel
+  still set leaves the free to the server: a `CHF_DISCONNECT` channel gets the
+  notice, and the server's `ConnectDetach` of its scoid, or the destroy's
+  re-read, frees it; for any other channel `connect_detach` removes the slot
+  itself (below), and `connect_client_drop` leaves it to the destroy or to
+  process exit, as it does a remote connection, which gets no notice from it.
 - A virtual connection (`COF_VCONNECT`, another quality of service on the same
-  server connection) holds a reference on its master and never takes part
-  itself: the drop that takes the master's `links` to 0 runs the protocol on
-  the master, and the destroy runs it on the master too, after clearing the
-  channel of every connection on the master's chain.
+  server connection) holds a reference on its master, taken only while the
+  master's `links` is not 0 (an attach otherwise searches again), and has no
+  server slot of its own.  Its last drop unchains it under the master's lock,
+  frees it and gives the reference up; the drop that takes the master's `links`
+  to 0 runs the protocol on the master.  The destroy runs it on the master too,
+  after clearing the channel of every connection on the master's chain.
 - The two fences make a store-buffering pair: at least one side sees the other's
   write.  Both can, so both frees go through `connect_reap_claim()`, an atomic
   exchange on `cop->reaped` that exactly one caller wins.
@@ -561,7 +578,7 @@ applies before trading the uniform `cpu_smp_mb()` macro for a bespoke fence).
 | Barrier (site) | Producer to consumer | Protected data | Required ordering | Fence used | Narrowable? |
 | --- | --- | --- | --- | --- | --- |
 | WAIT_PENDING publish (`kernel/ipc/fastmsg.c` 985 reply, 1123 send, 1983 receive) | blocking waiter to waker | waiter `state`, `blocked_on`, queue links | data stores before the bridge-bit clear (StoreStore) | `cpu_smp_mb()` before `ITF_CLR(WAIT_PENDING)` | yes to `fence w,w`, proven RVWMO-safe by `ipc-wait-pending-mp-weak.litmus`; not applied (no measured win, shared macro) |
-| WAIT_PENDING observe (`fastmsg.c` 701, 1295, 1612, 2038; `kernel/ipc/notification.c:164`; `kernel/sched/dispatch.c` 1146 receive, 1179 send in `force_ready()`) | waker to waiter | same waiter state, read after the spin | bridge-bit load before the state loads (LoadLoad) | `cpu_smp_mb()` after the WAIT_PENDING spin | not proven: several of these sites also order a prior `MSG_DELIVERY` claim store (`START_SMP_XFER`) that a bare `fence r,r` would not; `ipc-wait-pending-mp-weak.litmus` covers only the isolated bridge-bit MP, so the full fence stays until a model including the claim handoff proves a narrower form |
+| WAIT_PENDING observe (`fastmsg.c` 701, 1295, 1612, 2038; `kernel/ipc/notification.c:164`; `kernel/sched/dispatch.c` 1146 receive, 1179 send in `force_ready()`; `kernel/ipc/message-core.c` `remote_ipc_send_on()`) | waker to waiter | same waiter state, read after the spin | bridge-bit load before the state loads (LoadLoad) | `cpu_smp_mb()` after the WAIT_PENDING spin | not proven: several of these sites also order a prior `MSG_DELIVERY` claim store (`START_SMP_XFER`) that a bare `fence r,r` would not; `ipc-wait-pending-mp-weak.litmus` covers only the isolated bridge-bit MP, so the full fence stays until a model including the claim handoff proves a narrower form |
 | WAIT_PENDING drain (`fastmsg.c` 1994) | waiter store buffer to remote spinner | the bridge-bit clear itself | drain the clear so a remote spinner stops seeing the stale value (progress) | `cpu_smp_mb()` after `ITF_CLR` | no; a liveness/progress fence retained by implementation policy, outside the stale-state MP proof |
 | NVMe SQ doorbell (`userland/dev-nvme/nvme-ctrl.c:206`) | driver to NVMe controller | submission-queue entry stores | SQE stores before the MMIO doorbell store | `fence w,o` | already narrow (device-store ordering, not a full fence) |
 | NVMe CQ phase/CQE (`nvme-ctrl.c:239`, `nvme-ist.c:76`) | NVMe controller to driver / IST | completion-queue entry fields | phase-bit read before the CQE-tail reads | `fence rw,rw` | no; the source records that `volatile` and `__atomic_thread_fence` are insufficient for the DMA-coherent CQE reads on RISC-V |
@@ -581,7 +598,7 @@ rationale lives at the cited source lines.
 | Receive blocks waiting for send | receiver `STATE_RECEIVE`, channel receive queue links, bridge bit | queue insert under channel lock plus `cpu_smp_mb()` before bridge clear | sender observes bridge clear before matching receiver | receiver thread remains pinned by queue membership until send/reply state transition. |
 | Reply wakes sender | reply data and sender state transition | data copy and state update before readying sender | sender returns through kernel exit after scheduler acquire | reply buffer lifetime is caller-owned; kernel only guarantees copied bytes and final status. |
 | Notification delivery | notification payload, target queue link or pending bit | queue/pending update before readying target | target observes under channel lock or scheduler acquire | notification object stays queued until receive consumes it. |
-| Kill or cancel of a blocking thread | requester: `RTMUX_FLG_THR_KILLSELF`, or `PTHREAD_CANCEL_PENDING` in the target's TLS plus `RTMUX_ITF_CANCEL_POSTED`; blocking hart: the wait state and `pc_curthread` | requester: `cpu_smp_mb()` after its stores, then it reads the target's state and active hart; blocking hart: `cpu_smp_mb()` in `block_recheck_arm()` after the displacement, then it reads the two flags | whichever side loads second sees the other's store: the requester calls `force_ready()` on a blocked target, or the blocking hart notes the thread in `pc_block_recheck` and `kernel_exit` delivers the request (`thread_block_recheck()`) before it dispatches anything | the noted thread is pinned (`tthread_pin`) from the note to the delivery; `force_ready()` claims the wait under the wait's own lock, so both sides acting is harmless. |
+| Kill or cancel of a blocking thread | requester: `RTMUX_FLG_THR_KILLSELF`, or `PTHREAD_CANCEL_PENDING` in the target's TLS plus `RTMUX_ITF_CANCEL_POSTED`; blocking hart: the wait state and `pc_curthread` | requester: `cpu_smp_mb()` after its stores, then it reads the target's state and active hart; blocking hart: `cpu_smp_mb()` in `block_recheck_arm()` after the displacement, then it reads the two flags | whichever side loads second sees the other's store: the requester calls `force_ready()` on a blocked target, or the blocking hart notes the thread in `pc_block_recheck` and `kernel_exit` delivers the request (`thread_block_recheck()`) before it dispatches anything | the noted thread is pinned (`tthread_pin`) from the note to the delivery; `force_ready()` claims the wait under the wait's own lock, so both sides acting is harmless; a cancel passes `_FORCE_CANCEL`, and only the wake that ends the wait, or marks the unblock of a reply wait for its server to end, posts `RTMUX_ATF_CANCEL`, before the thread can run, so a cancel whose wait another wake ended first leaves the thread alone. |
 
 RTMux notification = the single async-delivery primitive unifying what Linux
 splits across threaded-IRQ wakeups, eventfd, and completions. It is
@@ -703,7 +720,11 @@ Sender identity is kernel-derived, never taken from message payload.
 (`cop->process->pid`), so a client cannot forge a peer pid by embedding one in
 the message body.  Endpoint authority follows the same rule: a `MsgSend*` is
 authorized by the generation-tagged endpoint cap behind the descriptor, not by
-any caller-supplied identifier.
+any caller-supplied identifier.  An operation forwarded to the remote IPC
+service for a virtual thread (a read, write, reply, error, event delivery or
+channel destroy) is the exception to the connection rule: it travels on the
+service's own connection, while the thread that sends it is the local server's.
+Its `_msg_info.pid` and `_msg_info.tid` both name that thread.
 
 Cross-CPU process snapshots (`kext_proc_query`, the `fault_siginfo` exit
 status) are lockless advisory reads post-BKL.  A field mutated by the target on

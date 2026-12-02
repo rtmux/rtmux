@@ -557,7 +557,7 @@ int kdecl ksys_thread_cancel(thread_t *act,
      * section (the protocol thread_destroy waits on), then drop the section:
      * force_ready takes sched_slock, which must not be nested under it. The
      * target may be running on another hart, so this function never writes its
-     * registers; it posts RTMUX_ATF_CANCEL and the owning hart does the
+     * registers; RTMUX_ATF_CANCEL is posted for it and the owning hart does the
      * redirect.
      */
     if (kap->tid == (int32_t) (act->tid + 1)) {
@@ -575,9 +575,12 @@ int kdecl ksys_thread_cancel(thread_t *act,
     }
 
     /* Check for WAAA as stack (where tls is usually located) may not have a
-     * stack yet.
+     * stack yet. Read once: a birth that ends between two reads would take
+     * neither the birth cancel nor the TLS's pending bit.
      */
-    if (!(thp->flags & RTMUX_FLG_THR_WAAA)) {
+    bool unborn = (thp->flags & RTMUX_FLG_THR_WAAA) != 0;
+
+    if (!unborn) {
         /* The target's TLS is user memory it can unmap under us: publish
          * PENDING and read the old flags in one fault-safe atomic access (so
          * the cancel decision cannot see flags older than the publish), and
@@ -609,8 +612,7 @@ int kdecl ksys_thread_cancel(thread_t *act,
         if (!(tlsflags & PTHREAD_CANCEL_DISABLE))
             ITF_SET(thp, RTMUX_ITF_CANCEL_POSTED);
         cpu_smp_mb();
-        if (!(tlsflags & PTHREAD_CANCEL_DISABLE) &&
-            !(thp->flags & RTMUX_FLG_THR_WAAA) &&
+        if (!(tlsflags & PTHREAD_CANCEL_DISABLE) && !unborn &&
             (tls_flags_load(thp) & PTHREAD_CANCEL_DISABLE))
             ITF_CLR(thp, RTMUX_ITF_CANCEL_POSTED);
     }
@@ -624,7 +626,7 @@ int kdecl ksys_thread_cancel(thread_t *act,
      * address of cancelation handler. We also make thread birth a cancellation
      * point.
      */
-    if ((thp->flags & RTMUX_FLG_THR_WAAA) ||
+    if (unborn ||
         ((tlsflags & PTHREAD_CANCEL_DISABLE) == 0 &&
          (STATE_CANCELABLE(thp) || (tlsflags & PTHREAD_CANCEL_ASYNCHRONOUS)))) {
         if (thp == act) {
@@ -632,10 +634,26 @@ int kdecl ksys_thread_cancel(thread_t *act,
             thread_cancel(thp);
         } else {
             inject_cancel_stall(thp);
-            atomic_fetch_or_explicit(&thp->async_flags, RTMUX_ATF_CANCEL,
-                                     memory_order_release);
-            force_ready_wait(thp, EINTR, wake_seq);
-            if (thp->state == STATE_RUNNING)
+
+            /* An unborn thread or an asynchronous cancel acts wherever the
+             * thread is, so its word goes up now. A deferred cancel acts only
+             * in the wait read above: the wake that ends it posts the word
+             * before the thread can run, and none is posted if another wake
+             * ended it first.
+             */
+            bool direct = unborn || (tlsflags & PTHREAD_CANCEL_ASYNCHRONOUS);
+
+            if (direct)
+                atomic_fetch_or_explicit(&thp->async_flags, RTMUX_ATF_CANCEL,
+                                         memory_order_release);
+            force_ready_wait(thp, EINTR | (direct ? 0 : _FORCE_CANCEL),
+                             wake_seq);
+
+            /* Only a word posted here can be waiting for the running thread: a
+             * deferred cancel's word goes up before the readied thread leaves
+             * its kernel call, and none goes up for a wait it lost.
+             */
+            if (direct && thp->state == STATE_RUNNING)
                 SENDIPI(thp->runcpu, IPI_RESCHED);
         }
     }
@@ -682,7 +700,8 @@ void rdecl thread_cancel_posted_refresh(thread_t *act)
  * the requester saw the blocked, displaced thread and unblocked it, or the
  * blocking hart sees the request: each side has a full fence between its store
  * and its load. force_ready claims the wait under the wait's own lock, so both
- * doing it is harmless, and the kernel call has finished queueing by now (its
+ * doing it is harmless: only the one that ends the wait posts the cancel word
+ * (_FORCE_CANCEL). The kernel call has finished queueing by now (its
  * WAIT_PENDING bridge is closed).
  *
  * CANCEL_POSTED was true at the start of the kernel call that blocked thp or
@@ -704,9 +723,7 @@ void rdecl thread_block_recheck(thread_t *thp, uint32_t wake_seq)
         force_ready(thp, _FORCE_KILL_SELF);
     } else if ((thp->internal_flags & RTMUX_ITF_CANCEL_POSTED) &&
                STATE_CANCELABLE(thp) && thread_wake_seq(thp) == wake_seq) {
-        atomic_fetch_or_explicit(&thp->async_flags, RTMUX_ATF_CANCEL,
-                                 memory_order_release);
-        force_ready_wait(thp, EINTR, wake_seq);
+        force_ready_wait(thp, EINTR | _FORCE_CANCEL, wake_seq);
     }
     if (held)
         inject_block_recheck_done();
@@ -1030,11 +1047,17 @@ int kcall_op_thread_ctl(thread_t *act,
         *uintp = (unsigned) (~op->default_runmask & LEGAL_CPU_BITMASK);
         if (user_slice_copyout(&out_slice, &rm_copy))
             return EFAULT;
+
+        /* The inherit mask is stored before set_runmask(), which can move a
+         * calling thread to another hart: it runs on there, creating threads,
+         * while this call is still returning here. A run mask set_runmask() is
+         * going to refuse changes neither mask.
+         */
+        if (set_inherit && (!set_rmask || (new[0] & LEGAL_CPU_BITMASK) != 0))
+            op->default_runmask = ~inherit[0];
         if (set_rmask != 0 && set_runmask(op, new[0]) != 0) {
             return ENOERROR;
         }
-        if (set_inherit)
-            op->default_runmask = ~inherit[0];
 #endif
         break;
 

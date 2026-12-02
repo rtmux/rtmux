@@ -95,6 +95,9 @@ void test_device_identity(const char *second_mount);
 void console_inject(int c);
 void sleep_ms(long ms);
 int serial_unblock_child(int announce);
+int notification_clamp_child(const char *mode,
+                             const char *pid_arg,
+                             const char *chid_arg);
 int disconnect_under_alloc_failure(void);
 int thread_create_alloc_failure(void);
 struct stall_watch {
@@ -156,6 +159,7 @@ void *test_shm_page(const char *name, int create);
  */
 int test_start_thread(pthread_t *tid, int policy, int prio, void *(*fn)(void *), void *arg);
 int test_reply_claim(void);
+int test_long_send_destroy(void);
 int test_kill_slow_reap(void);
 int test_exit_thread_report(void);
 int test_exit_never_dying(void);
@@ -168,12 +172,14 @@ int test_cap_step(void);
 int test_cap_sweep(void);
 int cap_sweep_holder(const char *pid_arg, const char *chid_arg);
 int test_rcvid_reuse(void);
-int test_remote_ipc(void);
+int test_remote_ipc(bool ordinary);
 void test_reply_fault(void);
 int test_pin_mask(unsigned mask);
 int condloan_create(pthread_t *tid, int prio, void *(*fn)(void *), void *arg);
 int sched_set_error_after_lowering(void);
+void loan_busy_return(void);
 int loan_settle_context(void);
+void runmask_inherit_move(void);
 int sched_set_error_while_migrating(void);
 int condvar_reacquire_alloc_failure(void);
 int mutex_waiting_republish(void);
@@ -181,6 +187,7 @@ int mutex_handoff_loan(void);
 int mutex_waiting_withdrawn(void);
 int condvar_interrupt_stale(void);
 int wait_rewait(void);
+int wake_kind_claim(void);
 int timer_fire_stale(void);
 int timer_settime_window(void);
 int timer_destroy_window(void);
@@ -194,6 +201,7 @@ int client_gone(void);
 int client_gone_child(const char *pid_arg, const char *chid_arg,
                       const char *mode);
 int remote_pin_window(void);
+int attach_races(void);
 int remote_pin_service_child(const char *pid_arg, const char *chid_arg);
 int attach_souls(void);
 int cred_alloc_failure(void);
@@ -214,6 +222,7 @@ int dup_reopen_child(const char *fdarg);
 int loader_exit_twice(void);
 int loader_exit_child(void);
 int remote_ipc_child(const char *pidarg, const char *chidarg);
+int remote_ipc_server_child(const char *pidarg, const char *chidarg);
 int k65_windows(void);
 int boot_tick_catch_up(void);
 int ns_open_deferral(void);
@@ -294,6 +303,8 @@ int notification_flood_child(const char *mode, const char *pid_arg,
                               const char *chid_arg);
 int notification_lend_window(void);
 int send_handoff_window(void);
+void fresh_privatizations(void);
+void held_loan_move(void);
 int send_lend_window(void);
 void test_posix_options(void);
 int posix_nthr_limit_child(void);
@@ -310,6 +321,11 @@ int debug_lifetime_target_child(void);
 int debug_lifetime_owner_child(int argc, char *argv[]);
 int debug_stop_spin_child(void);
 int stop_continue_window(void);
+int debug_stop_park_child(void);
+int debug_edge_child(void);
+int debug_thaw_stop_child(const char *target_arg, const char *tid_arg);
+int debug_klc_gap_child(const char *target_arg);
+int debug_edges(void);
 void test_leak(void);
 extern unsigned killspawn_slow_reap_ms;
 void test_gauges(void);
@@ -438,5 +454,8 @@ void test_sys_log_wrap(void);
 int fp_isolation_child(void);
 int cancel_tls_child(void);
 int kill_child(int argc, char **argv);
+
+/* --keydata-cap: the msg_key_data checks that need fault injection. */
+void test_keydata_cap_holder(void);
 
 #endif

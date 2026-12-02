@@ -107,6 +107,12 @@ ssize_t proc_read_wait(int fd,
                        size_t nbytes,
                        off64_t off,
                        uint64_t wait_ns);
+ssize_t proc_read_wait_ex(int fd,
+                          void *buff,
+                          size_t nbytes,
+                          off64_t off,
+                          uint64_t wait_ns,
+                          bool *local_expired);
 ssize_t proc_readv(int fd,
                    const iov_t *iov,
                    int niov,

@@ -8,6 +8,7 @@
 #ifndef PATH_OBJECT_H
 #define PATH_OBJECT_H
 
+#include <generated/autoconf.h>
 #include <path-node.h>
 
 enum {
@@ -110,6 +111,9 @@ struct mm_object_shared {
     struct mm_object mem;
     off64_t write_end; /* reserved destination EOF, under the object lock */
     unsigned special;
+#ifdef CONFIG_DEBUG_INJECT
+    pid_t private_copy_pid;
+#endif
     uintptr_t vaddr;
 };
 

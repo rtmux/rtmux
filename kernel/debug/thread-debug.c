@@ -183,7 +183,7 @@ int rdecl debug_thread(process_t *prp, thread_t *thp, debug_thread_t *dtp)
         dtp->blocked.join.tid = thp->debug_join_tid;
         break;
     case STATE_RECEIVE:
-        dtp->blocked.channel.chid = thp->last_chid;
+        dtp->blocked.channel.chid = thread_last_chid(thp);
         break;
     case STATE_WAITPAGE:
         waitpage_status_get(thp, dtp);
@@ -201,7 +201,7 @@ int rdecl debug_thread(process_t *prp, thread_t *thp, debug_thread_t *dtp)
     }
     dtp->last_cpu = (uint16_t) thp->runcpu;
     dtp->timeout = thp->timeout_flags;
-    dtp->last_chid = thp->last_chid;
+    dtp->last_chid = thread_last_chid(thp);
     memset(&dtp->sig_blocked, 0, sizeof(dtp->sig_blocked));
 
     dtp->nsec_since_block = get_nsec_since_block(thp);
@@ -589,6 +589,8 @@ static int rdecl thread_fault(thread_t *thp, siginfo_t *info)
         dep->skip_brk = 0;
         debug_attach_brkpts(dep);
         if (!(prp->flags & RTMUX_FLG_PROC_DEBUG_STOPPED)) {
+            /* Pairs with the thaw's fence (kext_debug_process). */
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
             skip = _DEBUG_FLAG_SSTEP;
             cont_threads(prp, 0);
         }

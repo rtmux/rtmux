@@ -208,6 +208,7 @@ ksys_interrupt_attach_event(thread_t *act,
     /* Likewise a notification the delivery could never carry out. */
     if ((status = sigevent_notification_target(&event)) != EOK)
         return status;
+    sigevent_prio_clamp(act, &event);
 
     if ((level = interrupt_kcall_level(act, kap->intr)) == -1)
         return ENOERROR;
@@ -468,7 +469,8 @@ int kdecl ksys_interrupt_wait(thread_t *act,
     }
 
     SETKSTATUS(act, 0);
-    thread_wake_open(act); /* one waker may now end this wait */
+    /* one waker may now end this wait */
+    thread_wake_open(act, THREAD_WAIT_INTR);
     act->state = STATE_INTR;
     _TRACE_TH_EMIT_STATE(act, INTR);
 

@@ -130,6 +130,7 @@ int kdecl ksys_timer_create(thread_t *act, struct kcall_args_timer_create *kap)
         return EFAULT;
     if (!sigevent_inline_ok(&ev))
         return EINVAL;
+    sigevent_prio_clamp(act, &ev);
 
     prp = act->process;
 
@@ -481,6 +482,8 @@ int kdecl ksys_timer_timeout(thread_t *act,
     /* A notification the expiry could never deliver is refused now instead. */
     if (kap->event && (status = sigevent_notification_target(&ev)) != EOK)
         return status;
+    if (kap->event)
+        sigevent_prio_clamp(act, &ev);
 
     /* Validate only: the pointer is kept in act->args.to.timeptr and written
      * back at special-return through xfer_memcpy
@@ -492,7 +495,13 @@ int kdecl ksys_timer_timeout(thread_t *act,
         return EFAULT;
 
     /* Return prev flags and load new flags. */
-    SETKSTATUS(act, act->timeout_flags);
+    unsigned previous = act->timeout_flags;
+    if (act->internal_flags & RTMUX_ITF_LOCAL_EXPIRED) {
+        if (!kap->timeout_flags)
+            previous |= RTMUX_TIMEOUT_LOCAL_EXPIRED;
+        ITF_CLR(act, RTMUX_ITF_LOCAL_EXPIRED);
+    }
+    SETKSTATUS(act, previous);
     act->timeout_flags = kap->timeout_flags &
                          (RTMUX_FLG_TIMEOUT_MASK | RTMUX_TIMEOUT_NO_UNBLOCK);
 
@@ -509,8 +518,10 @@ int kdecl ksys_timer_timeout(thread_t *act,
         crash();
     if (kap->timeout_flags == 0)
         return ENOERROR;
-    if (!tip && !(act->timeout = tip = timer_alloc(NULL))) /* uncharged */
+    if (!tip && !(act->timeout = tip = timer_alloc(NULL))) { /* uncharged */
+        act->timeout_flags = 0;
         return EAGAIN;
+    }
 
     tip->clockid = (uint8_t) id;
     tip->thread = act;
@@ -547,7 +558,7 @@ int kdecl ksys_timer_timeout(thread_t *act,
         act->args.to.timeptr = kap->otime; /* Save return time ptr. */
         SETKSTATUS(act, 0);
         inject_block_stall(act);
-        thread_wake_open(act); /* one waker may now end this sleep */
+        thread_wake_open(act, THREAD_WAIT_SLEEP); /* one waker may end it now */
         act->state = STATE_NANOSLEEP;
         _TRACE_TH_EMIT_STATE(act, NANOSLEEP);
         /* block() is sched_slock-internal; drop preempt fence first. */

@@ -1155,7 +1155,11 @@ void rdecl timeout_deferred_fire(void)
          */
         if (!(fire.thp->timeout_flags & RTMUX_FLG_TIMEOUT_ACTIVE))
             return;
+        bool held = inject_deferred_fire_stall(fire.thp, fire.wait_seq);
+
         timer_fire_deliver(&fire);
+        if (held)
+            inject_deferred_fire_done();
     }
 }
 

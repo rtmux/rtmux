@@ -40,6 +40,7 @@ Each kernel object pool `<name>` produces three live-count gauges.
 | `timeout.live` | timers | live count of the threads in `thread.live` that own a timeout timer (`thread_t.timeout`, allocated with the thread by `thread_create`, or on the first timed wait of a thread made at boot, and freed with the thread); a subset of `soul.timer.used`. Leak tests gate on `soul.timer.used - timeout.live`, which still counts a timer that outlived its thread and every explicit timer |
 | `prio.reply_depth` | hops | constant: `CONFIG_PRIO_REPLY_DEPTH`, the most REPLY or SEND hops one priority-propagation walk takes |
 | `prio.reply_depth_overflow` | walks | monotonic: priority-propagation walks that reached an IPC hop (REPLY or SEND) past `CONFIG_PRIO_REPLY_DEPTH` and stopped before applying it (`prio_reply_depth_overflow`, `prio_chain_walk` in `kernel/sync/wait.c`), leaving the rest of the chain unboosted at the priority it had; see docs/pi-pc-design.md "REPLY propagation". A rising value means server chains deeper than the bound are being cut off there |
+| `ipc.reply_stale_gen_refusals` | refused MsgReplyv calls | System-wide count since boot. The local reply guard found the same numeric rcvid in the caller’s saved record, a different generation (low 32 bits), and another thread serving the current request. |
 | `channel.gate_overflows` | records | monotonic: capability-gated global channels whose holder record (`global_channel_t.gate_holders`, `kernel/ipc/channel-gate.c`) filled with more than `GLOBAL_CHANNEL_GATE_HOLDERS` (8) distinct live holder processes (`channel_gate_overflows`). Such a channel stays overflowed until destroyed, and its destroy revokes the gating cap in every process table instead of the recorded ones; see docs/rt-budgets.md "Teardown span against the process table". A rising value means gated channels are delegated more widely than the record covers |
 | `timer.<hart>.intr` | interrupts | monotonic: supervisor timer interrupts (`RISCV_INT_STIMER`) hart `<hart>` has taken since boot (`stimer_intr_count`, one relaxed counter per hart, bumped in `arch/riscv/trap-handler.c`). One key per online hart, `<hart>` = 0 .. harts-1. Read per hart without a cross-hart snapshot, so compare deltas on one key, not keys against each other. `nanosleep_1ns_storm` bounds the sleeper hart's delta with it |
 | `kheap.allocs` | requests | monotonic: kernel heap allocation requests (`_smalloc`, `_scalloc`, `_scalloc_pgalign`, a `_scalloc_page` the page cache cannot serve, `malloc`, `calloc`, and a growing `_srealloc` or `realloc`; `kernel/object/alloc.c`) made since the boot hart entered its idle loop. Boot-time allocations are not counted. Soul pools grow through `_scalloc`, so a pool growth counts once; an allocation served from a pool's free list does not touch the heap and is not counted |
@@ -85,6 +86,21 @@ Each kernel object pool `<name>` produces three live-count gauges.
 | `exit.reap_max_ns` | ns | high-water mark: the longest roottask has taken to destroy the threads of a process whose exit it started (`proc_exit_finish`, `servers/roottask/proc/exit.c`: an `_exit`, a SIGKILL roottask carries out, a `/proc` kill, a failed exec, and the loader shell every exec retires), from the first destroy pass to the last. Each pass that leaves a thread behind is followed by a 1 ms pause; an exit still at it after 100 passes is logged with a line for each thread it has left (tid, state, last kernel call, flags, the object it waits on), and again every 1000. After 10000 passes (`EXIT_PASSES_MAX`) the threads are logged once more and the exit is left to a retry timer that makes a pass every 100 ms until they are gone, so the time counted here is then about 10 s |
 | `exit.reap_over_100ms` | exits | monotonic: those exits that took over 100 ms. A soak that kills busy processes reads this to see whether any reap was slow without scraping the log |
 | `exit.terminate_repeats` | notices | monotonic: process-end notices roottask got for a process whose cleanup another notice had already begun or finished (the reap notice the kernel posts for a child when its parent is destroyed, after the child's own last-thread notice). One that arrives while that cleanup runs is dropped, and the cleanup's own end reaps; one that arrives after it reaps. Before, either ran the cleanup a second time. `a failed load's cleanup runs once when its spawner is reaped` waits for it to rise inside a held `loader_exit` |
+
+A receive, an unblock notification or MsgCurrent can supply the saved record.
+A late reply after cancellation can therefore increase the refusal count.
+Lookup misses, claim retries, MsgError and follow-up reads or writes are excluded.
+Worker handoffs can lack a matching record, MsgCurrent can adopt a newer
+request, and virtual or network clients bypass the check. A zero count cannot
+establish correct delivery of all replies.
+
+Roottask omits `ipc.reply_stale_gen_refusals` if its separate SYSTEM private
+query fails. The normal kill-busy checks sample the counter before each set of
+rounds, before starting the background spawner when present. A failed foreground
+check or spawner startup reports the system-wide delta from that baseline. If
+the background spawner reports a failure, the parent samples again after joining
+it. The diagnostic shows `unavailable` if either sample is missing. Concurrent
+processes can contribute to the delta.
 
 The `cpiofs.*` and `mmapfd.*` values are read one at a time without a
 lock, so one read is not a consistent snapshot of them: a count may be a moment

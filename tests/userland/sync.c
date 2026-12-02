@@ -3154,22 +3154,136 @@ struct fp_job {
     int pin; /* cpu to pin to, or -1 */
 };
 
-int test_pin_mask(unsigned mask)
+/* Set the calling thread's run and inherit masks from masks[0] and masks[1], a
+ * zero leaving that one alone, and read back in masks what they were.
+ */
+static int runmask_exchange(unsigned masks[2])
 {
     size_t bytes = sizeof(struct _thread_runmask) + 2U * sizeof(unsigned);
     struct _thread_runmask *m = calloc(1U, bytes);
-    unsigned *runmask;
     int rc;
 
     if (!m)
         return -1;
     m->size = 1U;
-    runmask = (unsigned *) (m + 1);
-    runmask[0] = mask; /* run mask */
-    runmask[1] = mask; /* inherit mask: threads created from here follow */
+    memcpy(m + 1, masks, 2U * sizeof(unsigned));
     rc = thread_ctl(RTMUX_TCTL_RUNMASK_GET_AND_SET_INHERIT, m);
+    if (rc == 0)
+        memcpy(masks, m + 1, 2U * sizeof(unsigned));
     free(m);
     return rc;
+}
+
+int test_pin_mask(unsigned mask)
+{
+    /* Threads created from here follow. */
+    unsigned masks[2] = {mask, mask};
+
+    return runmask_exchange(masks);
+}
+
+#define RUNMASK_HOLD_MS 2000
+
+/* Read the new thread's run and inherit masks into the two zeros at raw. */
+static void *runmask_read_main(void *raw)
+{
+    (void) runmask_exchange(raw);
+    return NULL;
+}
+
+/* One self-move from hart 2 to hart 3 with the injection holding hart 2, and a
+ * thread created from there on a stack of attr's, whose masks go to got. held
+ * says the move took the hold, elapsed how long after the move began the
+ * creation returned. Returns false when it could not be run.
+ */
+static bool runmask_move_once(const pthread_attr_t *attr,
+                              unsigned got[2],
+                              bool *held,
+                              long *elapsed)
+{
+    char pid[16], ms[16];
+    struct timespec start, end;
+    pthread_t child;
+    int created = -1, moved;
+
+    got[0] = got[1] = 0;
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    snprintf(ms, sizeof ms, "%d", RUNMASK_HOLD_MS);
+    if (test_pin_mask(4U) != 0 ||
+        inject_run("stall-runmask-move", pid, ms) != 0)
+        return false;
+    /* Arming ran a helper process; the pin below is the next self-move. */
+    (void) clock_gettime(CLOCK_MONOTONIC, &start);
+    moved = test_pin_mask(8U);
+    if (moved == 0)
+        created = pthread_create(&child, attr, runmask_read_main, got);
+    (void) clock_gettime(CLOCK_MONOTONIC, &end);
+    *held = inject_run("site-status", "runmask-move", NULL) == 0;
+    (void) inject_run("site-release", "runmask-move", NULL);
+    /* A hold no move took is left to a pid that does not exist. */
+    if (!*held)
+        (void) inject_run("stall-runmask-move", "2147483647", "1");
+    if (created == 0)
+        (void) pthread_join(child, NULL);
+    *elapsed = (end.tv_sec - start.tv_sec) * 1000L +
+               (end.tv_nsec - start.tv_nsec) / 1000000L;
+    return moved == 0 && created == 0;
+}
+
+/* A thread that moves itself to another hart with a new inherit mask runs there
+ * while the call that moved it is still finishing on the old hart, which the
+ * injection holds: a thread it creates then already inherits the new mask. A
+ * creation can itself wait for the held hart; one that outlasted the hold shows
+ * nothing, so the move is made again.
+ */
+void runmask_inherit_move(void)
+{
+    const char *name =
+        "a thread created during a self-move inherits the new mask";
+    static _Alignas(16) char stack[64 * 1024];
+    unsigned got[2] = {0, 0};
+    bool held = false, ran = false;
+    long elapsed = 0;
+    int tries = 0;
+    pthread_attr_t attr;
+    char detail[160];
+    int err;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+        test_skip(name, "needs four harts");
+        return;
+    }
+    if (inject_run("stall-runmask-move", "2147483647", "1") != 0) {
+        test_skip(name, "fault injection unavailable");
+        return;
+    }
+    /* A stack of its own: allocating one can wait for the held hart. */
+    err = pthread_attr_init(&attr);
+    if (err == 0) {
+        err = pthread_attr_setstack(&attr, stack, sizeof stack);
+        if (err != 0)
+            (void) pthread_attr_destroy(&attr);
+    }
+    if (err != 0) {
+        snprintf(detail, sizeof detail, "cannot set up the thread's stack: %s",
+                 strerror(err));
+        test_fail(name, detail);
+        return;
+    }
+    do {
+        tries++;
+        ran = runmask_move_once(&attr, got, &held, &elapsed);
+    } while (ran && held && got[0] == 8U && got[1] == 8U &&
+             elapsed >= RUNMASK_HOLD_MS && tries < 5);
+    (void) pthread_attr_destroy(&attr);
+    snprintf(detail, sizeof detail,
+             "try %d: ran %d, held %d, created after %ld ms (hold %d), "
+             "run mask %#x, inherit mask %#x (want 0x8)",
+             tries, ran, held, elapsed, RUNMASK_HOLD_MS, got[0], got[1]);
+    check(ran && held && elapsed < RUNMASK_HOLD_MS && got[0] == 8U &&
+              got[1] == 8U,
+          name, detail);
+    (void) test_pin_mask(~0U);
 }
 
 static int fp_pin(int cpu)
@@ -5502,6 +5616,104 @@ int wait_rewait(void)
     wait_rewait_case(REWAIT_RECEIVE);
     wait_rewait_case(REWAIT_CANCEL);
     (void) test_pin_mask(~0U);
+    return 0;
+}
+
+/* A lockless wait is claimed by its wake count and its kind, so a waker that
+ * went by a state left from another kind of wait cannot end this one with the
+ * same count. A thread is put into a sleep, then into an interrupt wait; each
+ * time the kernel takes its open wait as wakers of the other kinds would
+ * (INJECT_OP_WAKE_CLAIM) and then as one of its own: only the last may wake it,
+ * well before the wait's end. Run WAKE_KIND_ROUNDS times.
+ */
+#define WAKE_KIND_ROUNDS 20
+#define WAKE_KIND_WAIT_NS 30000000000ULL
+
+struct wake_kind {
+    bool intr;       /* interrupt_wait, else a sleep */
+    int rc;          /* 0 woken, else the errno */
+    atomic_int done; /* the wait returned */
+};
+
+static void *wake_kind_waiter(void *arg)
+{
+    struct wake_kind *w = arg;
+    uint64_t ns = WAKE_KIND_WAIT_NS;
+    struct timespec nap = {.tv_sec = WAKE_KIND_WAIT_NS / 1000000000ULL};
+
+    if (!w->intr)
+        w->rc = clock_nanosleep(CLOCK_MONOTONIC, 0, &nap, NULL);
+    else if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_INTR, NULL, &ns,
+                             NULL) == -1 ||
+             interrupt_wait(0, NULL) == -1)
+        w->rc = errno;
+    else
+        w->rc = 0;
+    atomic_store(&w->done, 1);
+    return NULL;
+}
+
+/* One wait of the kind named by intr; detail says what went wrong. */
+static bool wake_kind_round(bool intr, char *detail, size_t len)
+{
+    const char *own = intr ? "intr" : "sleep";
+    const char *other = intr ? "sleep" : "intr";
+    int state = intr ? STATE_INTR : STATE_NANOSLEEP;
+    /* Static: a waiter a lost wake leaves blocked keeps using it. */
+    static struct wake_kind w;
+    char pid[16], tid[16];
+    int blocked, wrong, copier, still, matched;
+    uint64_t t0 = test_mono_ns(), ms;
+    pthread_t th;
+
+    w.intr = intr;
+    w.rc = -1;
+    atomic_store(&w.done, 0);
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    if (pthread_create(&th, NULL, wake_kind_waiter, &w) != 0) {
+        snprintf(detail, len, "%s: create", own);
+        return false;
+    }
+    snprintf(tid, sizeof tid, "%d", (int) th);
+    blocked = test_thread_blocked(th, state);
+    wrong = inject_run4("wake-claim", pid, tid, other);
+    copier = inject_run4("wake-claim", pid, tid, "copier");
+    still = test_thread_blocked(th, state);
+    matched = inject_run4("wake-claim", pid, tid, own);
+    /* Past the wait's own end: a waiter that never returns is left behind. */
+    if (!test_wait_flag(&w.done, 1,
+                        (int) (WAKE_KIND_WAIT_NS / 1000000ULL) + 10000)) {
+        snprintf(detail, len, "%s wait never ended, own claim %d", own,
+                 matched);
+        return false;
+    }
+    (void) pthread_join(th, NULL);
+    ms = (test_mono_ns() - t0) / 1000000ULL;
+    snprintf(
+        detail, len,
+        "%s wait: blocked %d, claim as %s %d, as copier %d (want 3/3), "
+        "still blocked %d, own claim %d (want 0), wait rc %d after %llu ms",
+        own, blocked, other, wrong, copier, still, matched, w.rc,
+        (unsigned long long) ms);
+    return blocked && wrong == 3 && copier == 3 && still && matched == 0 &&
+           w.rc == 0 && ms < WAKE_KIND_WAIT_NS / 2000000ULL;
+}
+
+int wake_kind_claim(void)
+{
+    char detail[192] = "", what[224];
+    int round;
+    bool ok = true;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    for (round = 0; round < WAKE_KIND_ROUNDS && ok; round++)
+        ok = wake_kind_round(false, detail, sizeof detail) &&
+             wake_kind_round(true, detail, sizeof detail);
+    snprintf(what, sizeof what, "round %d of %d: %s", round, WAKE_KIND_ROUNDS,
+             detail);
+    check(ok, "a waker of another kind of wait cannot claim a lockless wait",
+          what);
     return 0;
 }
 

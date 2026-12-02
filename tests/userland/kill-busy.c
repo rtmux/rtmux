@@ -204,15 +204,30 @@ static int kb_spawn_victim(pid_t *pid,
     return rc;
 }
 
+#define KB_REPLY_REFUSALS "ipc.reply_stale_gen_refusals"
+
+static void kb_failure_detail(char *detail, size_t len, long before)
+{
+    size_t used = strlen(detail);
+    long after = kstats_value(KB_REPLY_REFUSALS);
+
+    if (before < 0 || after < before)
+        snprintf(detail + used, len - used,
+                 ", system-wide " KB_REPLY_REFUSALS " delta unavailable");
+    else
+        snprintf(detail + used, len - used,
+                 ", system-wide " KB_REPLY_REFUSALS " delta %ld", after - before);
+}
+
 /* Kill KILL_BUSY_ROUNDS victims; report the slowest kill-to-reap time and how
  * many did not die of SIGKILL.
  */
-static void kb_kill_rounds(const char *name)
+static void kb_kill_rounds(const char *name, long before)
 {
     char *argv[] = {"syscall_testing", "--busy-map-child", NULL};
     uint64_t worst = 0;
     int wrong = 0, last = 0, kill_errno = 0, refused = 0, stuck = 0;
-    char detail[200];
+    char detail[288];
 
     for (int i = 0; i < KILL_BUSY_ROUNDS; i++) {
         uint64_t t0, elapsed;
@@ -220,6 +235,7 @@ static void kb_kill_rounds(const char *name)
         int status = 0, refused_now, reaped = 0;
 
         if (kb_spawn_victim(&pid, argv, i, detail, sizeof detail)) {
+            kb_failure_detail(detail, sizeof detail, before);
             test_fail(name, detail);
             return;
         }
@@ -268,9 +284,11 @@ static void kb_kill_rounds(const char *name)
                     (unsigned long long) (KILL_BUSY_LIMIT_NS / 1000000), wrong,
                     last, refused, kill_errno, stuck);
     printf("  INFO  %s: %s\n", name, detail);
-    check(
-        wrong == 0 && refused == 0 && stuck == 0 && worst <= KILL_BUSY_LIMIT_NS,
-        name, detail);
+    int passed = wrong == 0 && refused == 0 && stuck == 0 &&
+                 worst <= KILL_BUSY_LIMIT_NS;
+    if (!passed)
+        kb_failure_detail(detail, sizeof detail, before);
+    check(passed, name, detail);
 }
 
 static void test_kill_busy_under_spawn(void)
@@ -278,17 +296,22 @@ static void test_kill_busy_under_spawn(void)
     const char *name = "kill_busy_under_spawn";
     unsigned long spawn_failed = 0;
     pthread_t spawner;
+    long before = kstats_value(KB_REPLY_REFUSALS);
+    char detail[160] = "a spawn beside the kills failed";
 
     kb_stop = 0;
     if (pthread_create(&spawner, NULL, kb_spawner, &spawn_failed) != 0) {
-        test_fail(name, "pthread_create failed");
+        strcpy(detail, "pthread_create failed");
+        kb_failure_detail(detail, sizeof detail, before);
+        test_fail(name, detail);
         return;
     }
-    kb_kill_rounds(name);
+    kb_kill_rounds(name, before);
     kb_stop = 1;
     (void) pthread_join(spawner, NULL);
-    check(spawn_failed == 0, "kill_busy_under_spawn: spawns beside the kills",
-          "a spawn beside the kills failed");
+    if (spawn_failed)
+        kb_failure_detail(detail, sizeof detail, before);
+    check(spawn_failed == 0, "kill_busy_under_spawn: spawns beside the kills", detail);
 }
 
 /* --stuck-handler-child: catch SIGUSR1 with a handler that does not return for
@@ -580,13 +603,14 @@ static void test_kill_creating(void)
     check(failed == 0 && stuck == 0 && wrong == 0, name, detail);
 }
 
-/* --slow-file-server [mmap-hold|read-hold]: serve KILL_FILE_PATH, a file of
+/* --slow-file-server [mmap-hold|read-hold|read-timeout]: serve KILL_FILE_PATH, a file of
  * KILL_FILE_BYTES zeros whose reads take KILL_FILE_CHUNK_MS for each
  * KILL_FILE_CHUNK. Writes 'R' on fd 4 once it is attached and 'S' when the
  * first read begins. With mmap-hold it writes 'M' when roottask first asks it
  * for a mapping (_IO_MMAP) and answers KILL_FILE_HOLD_MS later, writing 'm'
  * as it does; with read-hold
- * the first read is answered KILL_FILE_HOLD_READ_MS late.
+ * the first read is answered KILL_FILE_HOLD_READ_MS late. In read-timeout
+ * mode offset reads return ETIMEDOUT and an ordinary read returns their count.
  */
 static unsigned char kf_zero[KILL_FILE_CHUNK]; /* bss, not the image */
 static int kf_reads, kf_mmaps;
@@ -621,6 +645,20 @@ static int kf_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
     size_t n = msg->i.nbytes < 0 ? 0 : (size_t) msg->i.nbytes;
 
     (void) ocb;
+    if (!strcmp(kf_mode, "read-timeout")) {
+        switch (msg->i.xtype & _IO_XTYPE_MASK) {
+        case _IO_XTYPE_OFFSET:
+            ++kf_reads;
+            return ETIMEDOUT;
+        case _IO_XTYPE_NONE:
+            if (n > sizeof kf_reads)
+                n = sizeof kf_reads;
+            (void) msg_reply(ctp->rcvid, (int) n, &kf_reads, (int) n);
+            return IOSERV_NOREPLY;
+        default:
+            return ENOSYS;
+        }
+    }
     if ((msg->i.xtype & _IO_XTYPE_MASK) == _IO_XTYPE_OFFSET)
         pos = (uint64_t) ((struct _xtype_offset *) (&msg->i + 1))->offset;
     else if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE)
@@ -673,6 +711,30 @@ static int kf_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *ocb)
     return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
 }
 
+/* Run the mapping in a child so the parent can bound the whole operation. */
+static int kf_timeout_client(void)
+{
+    int fd = open(KILL_FILE_PATH, O_RDONLY);
+    size_t len = (size_t) getpagesize();
+    int reads = -1, saved;
+    void *map;
+
+    if (fd == -1)
+        return 4;
+    map = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    saved = errno;
+    if (read(fd, &reads, sizeof reads) != sizeof reads)
+        reads = -1;
+    printf("  INFO  file_read_server_timeout: MAP_FAILED=%d errno=%d reads=%d\n",
+           map == MAP_FAILED, saved, reads);
+    if (map != MAP_FAILED)
+        (void) munmap(map, len);
+    (void) close(fd);
+    return map == MAP_FAILED && saved == ETIMEDOUT && reads == 1 ? 0 : 1;
+}
+
+static int test_file_read_server_timeout(void);
+
 int kill_file_server(const char *mode)
 {
     static const ioserv_connect_ops_t connect_ops = {
@@ -685,9 +747,14 @@ int kill_file_server(const char *mode)
         .read = kf_read,
         .mmap = kf_mmap,
     };
-    dispatch_t *dpp = dispatch_create();
+    dispatch_t *dpp;
     dispatch_context_t *ctp;
 
+    if (mode && !strcmp(mode, "read-timeout-test"))
+        return test_file_read_server_timeout();
+    if (mode && !strcmp(mode, "read-timeout-client"))
+        return kf_timeout_client();
+    dpp = dispatch_create();
     if (mode)
         kf_mode = mode;
     if (!dpp || ioserv_attach(dpp, NULL, KILL_FILE_MOUNT, _FTYPE_ANY,
@@ -836,6 +903,44 @@ static pid_t kb_spawn_piped(char **argv, int *rd)
     return pid;
 }
 
+
+/* Also runnable alone with --slow-file-server read-timeout-test. */
+static int test_file_read_server_timeout(void)
+{
+    const char *name = "file_read_server_timeout";
+    char *server_args[] = {"syscall_testing", "--slow-file-server",
+                           "read-timeout", NULL};
+    char *client_args[] = {"syscall_testing", "--slow-file-server",
+                           "read-timeout-client", NULL};
+    int rd = -1, status;
+    pid_t server = kb_spawn_piped(server_args, &rd);
+    pid_t client;
+    char ready;
+    const char *failure = NULL;
+
+    if (server == -1 || !kb_read_byte(rd, &ready, KILL_FILE_WAIT_NS) ||
+        ready != 'R')
+        failure = "file server did not start";
+    else if (posix_spawn(&client, "/bin/syscall_testing", NULL, NULL,
+                         client_args, NULL) != 0)
+        failure = "could not start mapping child";
+    else if (!kb_reap(client, &status, KILL_BUSY_GIVE_UP_NS)) {
+        failure = "mapping child exceeded its deadline";
+        (void) kill(client, SIGKILL);
+        (void) kb_reap(client, &status, KILL_BUSY_GIVE_UP_NS);
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        failure = "expected MAP_FAILED with ETIMEDOUT after one offset read";
+
+    if (server != -1) {
+        (void) kill(server, SIGKILL);
+        if (!kb_reap(server, &status, KILL_BUSY_GIVE_UP_NS) && !failure)
+            failure = "file server did not exit";
+    }
+    if (rd != -1)
+        (void) close(rd);
+    check(!failure, name, failure ? failure : "one offset read, ETIMEDOUT");
+    return failure != NULL;
+}
 
 /* How a kb_kill_file_map case is set up. */
 struct kb_file_case {
@@ -1206,13 +1311,13 @@ static void test_kill_bad_spawn_subtype(void)
 
 void test_kill_busy_normal(void)
 {
-    kb_kill_rounds("kill_busy");
+    kb_kill_rounds("kill_busy", kstats_value(KB_REPLY_REFUSALS));
     test_kill_busy_under_spawn();
 }
 
 void test_kill_busy(void)
 {
-    kb_kill_rounds("kill_busy");
+    kb_kill_rounds("kill_busy", kstats_value(KB_REPLY_REFUSALS));
     test_kill_deaf();
     test_kill_busy_under_spawn();
     test_kill_resolving();
@@ -1227,6 +1332,7 @@ void test_kill_busy(void)
          KILL_FILE_HOLD_MS * 1000000ULL, 0},
     };
 
+    (void) test_file_read_server_timeout();
     test_kill_bad_spawn_subtype();
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
         kb_kill_file_map(&cases[i]);

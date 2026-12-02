@@ -614,8 +614,11 @@ Options:
                     "version skew:" line),
                     rt-check-instr (rt-check with CONFIG_INSTRUMENTATION=y),
                     debug-inject (CONFIG_DEBUG_INJECT=y; stall hart 1 for 3 s),
+                    loan-privatize (held channel loan and fresh private mappings),
                     pte-partial (focused page-table, alias and zero-failure tests),
                     reply-claim (focused message claim and wake tests; CPUS>=4),
+                    long-send-destroy (only reply-claim's
+                    long_send_destroyed_midway; CPUS>=4),
                     hart-watchdog (CONFIG_STALL_DETECTOR=y + CONFIG_DEBUG_INJECT=y;
                     stall hart 2 for 3 s, expect one neighbour-watchdog report),
                     hart-watchdog-console (as hart-watchdog, with the stalled hart
@@ -1971,33 +1974,37 @@ case "$MODE" in
             exit 2
         fi
         ;;
-    pte-partial)
-        BEGIN_MARKER="RTMux pte-partial: BEGIN"
-        PASS_MARKER="RTMux pte-partial: PASS"
-        FAIL_MARKER="RTMux pte-partial: FAIL"
-        MODE_ARG="rtmux.run=pte-partial"
+    pte-partial|loan-privatize)
+        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
+        PASS_MARKER="RTMux ${MODE}: PASS"
+        FAIL_MARKER="RTMux ${MODE}: FAIL"
+        MODE_ARG="rtmux.run=${MODE}"
         NEEDS_DEBUG_INJECT=1
         [ -n "${CPUS:-}" ] || CPUS=4
         export CPUS
+        if [ "$MODE" = "loan-privatize" ] && [ "$CPUS" -lt 3 ]; then
+            echo "qemu-regress: loan-privatize needs CPUS >= 3" >&2
+            exit 2
+        fi
         ;;
-    reply-claim)
-        BEGIN_MARKER="RTMux reply-claim: BEGIN"
-        PASS_MARKER="RTMux reply-claim: PASS"
-        FAIL_MARKER="RTMux reply-claim: FAIL"
-        MODE_ARG="rtmux.run=reply-claim"
+    reply-claim|long-send-destroy)
+        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
+        PASS_MARKER="RTMux ${MODE}: PASS"
+        FAIL_MARKER="RTMux ${MODE}: FAIL"
+        MODE_ARG="rtmux.run=${MODE}"
         NEEDS_DEBUG_INJECT=1
         [ -n "${CPUS:-}" ] || CPUS=4
         case "$CPUS" in
-            *[!0-9]*|'') echo "qemu-regress: reply-claim requires CPUS>=4" >&2; exit 2 ;;
+            *[!0-9]*|'') echo "qemu-regress: ${MODE} requires CPUS>=4" >&2; exit 2 ;;
         esac
         while [ "${CPUS#0}" != "$CPUS" ]; do CPUS=${CPUS#0}; done
         [ -n "$CPUS" ] || CPUS=0
         if [ "${#CPUS}" -gt 3 ]; then
-            echo "qemu-regress: reply-claim CPUS value is too large" >&2
+            echo "qemu-regress: ${MODE} CPUS value is too large" >&2
             exit 2
         fi
         if [ "$CPUS" -lt 4 ]; then
-            echo "qemu-regress: reply-claim requires CPUS>=4" >&2
+            echo "qemu-regress: ${MODE} requires CPUS>=4" >&2
             exit 2
         fi
         export CPUS
@@ -3829,6 +3836,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         }
     fi
 
+    if [ "$MODE" = "loan-privatize" ]; then
+        require_log_patterns "$log" "held loan and private mappings" \
+            "^  PASS  a held raise for A preserves C's pending priority[[:space:]]*$" \
+            '^  PASS  a failed cow undo split retains the requested protection[[:space:]]*$' \
+            '^  PASS  1000 fresh unlinked shm copies preserve the reader[[:space:]]*$' || return 1
+    fi
     if [ "$MODE" = "pte-partial" ]; then
         require_log_patterns "$log" "page-table and alias tests" \
             '^  PASS  page zero rejects malformed numeric arguments[[:space:]]*$' \
@@ -3898,6 +3911,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  rejected stall arm imto-bounce[[:space:]]*$' \
             '^  PASS  rejected stall arm block-recheck[[:space:]]*$' \
             '^  PASS  rejected stall arm timeout-start[[:space:]]*$' \
+            '^  PASS  inject arm contract[[:space:]]*$' \
             '^  PASS  reply_unblock_restart reply completes[[:space:]]*$' \
             '^  PASS  reply_unblock_restart restart taken[[:space:]]*$' \
             '^  PASS  reply_unblock_restart[[:space:]]*$' \
@@ -3918,6 +3932,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  send_skips_woken_notification_receiver drain woken[[:space:]]*$' \
             '^  PASS  send_skips_woken_notification_receiver[[:space:]]*$' \
             '^  PASS  send_skips_woken_notification_receiver replied[[:space:]]*$' \
+            '^  PASS  long_send_destroyed_midway[[:space:]]*$' \
+            '^  PASS  long_send_destroyed_midway ended within the hold[[:space:]]*$' \
+            '^  PASS  long_send_destroyed_midway destroyed[[:space:]]*$' \
+            '^  PASS  long_send_destroyed_midway gave the held job up[[:space:]]*$' \
             '^  PASS  reply_unblock_race timeout held in the window[[:space:]]*$' \
             '^  PASS  reply_unblock_race reply delivered[[:space:]]*$' \
             '^  PASS  reply_unblock_race reply held in the window[[:space:]]*$' \
@@ -3925,13 +3943,52 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  IMTO bounce race fixture[[:space:]]*$' \
             '^  PASS  IMTO bounce leaves later send alone[[:space:]]*$' \
             '^  PASS  timeout_start_wake_race[[:space:]]*$' \
+            '^  PASS  rejected stall arm deferred-fire[[:space:]]*$' \
+            '^  PASS  rejected stall arm imto-pending[[:space:]]*$' \
+            '^  PASS  rejected stall arm stop-park[[:space:]]*$' \
+            '^  PASS  rejected stall arm stop-parked[[:space:]]*$' \
+            '^  PASS  rejected stall arm thread-cont[[:space:]]*$' \
+            '^  PASS  IMTO bounce waits for a queuing sender[[:space:]]*$' \
+            '^  PASS  deferred timeout leaves a later receive alone[[:space:]]*$' \
             '^  PASS  block recheck race fixture[[:space:]]*$' \
             '^  PASS  stale block recheck leaves the new wait intact[[:space:]]*$' \
             '^  PASS  later cancel ends the new wait[[:space:]]*$' \
+            '^  PASS  block recheck lost-claim fixture[[:space:]]*$' \
+            '^  PASS  stale block recheck leaves the new wait intact \(lost claim\)[[:space:]]*$' \
+            '^  PASS  lost cancel claims post no cancel[[:space:]]*$' \
             '^  PASS  rejected stall arm block-release[[:space:]]*$' \
             '^  PASS  block release race fixture[[:space:]]*$' \
             '^  PASS  block release leaves the next send blocked[[:space:]]*$' \
             '^  PASS  block release sender is received[[:space:]]*$' || return 1
+    fi
+
+    if [ "$MODE" = "long-send-destroy" ]; then
+        # Account for every result, including duplicates and skipped checks.
+        if ! awk -v laps="${LAPS:-1}" '
+            BEGIN {
+                name = "  PASS  long_send_destroyed_midway"
+                expected[name] = expected[name " ended within the hold"] = 1
+                expected[name " destroyed"] = expected[name " gave the held job up"] = 1
+            }
+            /^  (PASS|FAIL|SKIP|GAP) +/ {
+                sub(/[[:space:]]+$/, "")
+                if (!($0 in expected) || seen[$0]++) exit 1
+            }
+            /^=== Results:/ {
+                for (line in expected) {
+                    if (!seen[line]) exit 1
+                    delete seen[line]
+                }
+                runs++
+            }
+            END {
+                if (runs != laps) exit 1
+                for (line in seen) exit 1
+            }
+        ' "$log"; then
+            echo "  FAIL     expected four long_send_destroyed_midway passes per lap"
+            return 1
+        fi
     fi
 
     if [ "$MODE" = "spawn-storm" ]; then

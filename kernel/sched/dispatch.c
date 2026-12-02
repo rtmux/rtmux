@@ -26,7 +26,7 @@
 
 static void rdecl ready_default(thread_t *thp);
 
-static void chk_dispatch(int chkstate)
+static void check_dispatch(int chkstate, const char *caller, unsigned line)
 {
     unsigned int i;
     thread_t *thp;
@@ -47,8 +47,13 @@ static void chk_dispatch(int chkstate)
         crash();
     if (!act->dpp)
         crash();
-    if (chkstate && act->state != STATE_RUNNING)
-        crash();
+    if (chkstate) {
+        unsigned state = act->state;
+
+        if (state != STATE_RUNNING)
+            crash("%s:%u: active pid=%d tid=%d state=%u", caller, line,
+                  act->process->pid, act->tid, state);
+    }
 
     /* chk_dispatch is retired as a runtime check under per-CPU sched locks.
      * Most callers invoke it BEFORE taking the local lock, and even when our
@@ -114,6 +119,8 @@ static void chk_dispatch(int chkstate)
         }
     }
 }
+
+#define chk_dispatch(chkstate) check_dispatch(chkstate, __func__, __LINE__)
 
 #else
 
@@ -770,6 +777,29 @@ uint64_t rdecl sched_account_read(thread_t *thp, uint64_t now)
     return __atomic_load_n(&thp->running_time, __ATOMIC_RELAXED);
 }
 
+/* Caller holds the dispatch lock. During publication the channel lock orders
+ * the priority change with insertion, even before blocked_on is available.
+ */
+static void store_dispatch_priority(thread_t *thp, unsigned prio)
+{
+    channel_t *chp = thp->publishing_send;
+    if (!chp) {
+        thp->priority = (uint8_t) prio;
+        return;
+    }
+    if (thp->priority == prio)
+        return;
+
+    kspinlock_lock(&chp->lock);
+    bool queued = thp->send_loan.type != 0;
+    if (queued)
+        channel_send_rem_locked(chp, thp);
+    thp->priority = (uint8_t) prio;
+    if (queued)
+        channel_send_add_locked(chp, thp);
+    kspinlock_unlock(&chp->lock);
+}
+
 /*** Sporadic scheduler policy functions ***/
 /**
  * This code is used to update the replenishment object(s) adding them to the
@@ -841,7 +871,7 @@ void rdecl sched_ss_update(thread_t *thp,
              * change on thp reapplies it under sync_pi_slock.
              */
             target = thread_effective_prio(thp);
-            thp->priority = (uint8_t) target;
+            store_dispatch_priority(thp, target);
         } else {
             (void) thread_prio_update_dpp(thp, thp->dpp, 0); /* CHECKME */
         }
@@ -1265,9 +1295,17 @@ int rdecl sched_thread(thread_t *thp, int policy, struct sched_param *param)
 static void force_ready_msgxfer(thread_t *thp, unsigned err)
 {
     /* The claimer passes this back to force_ready() as it stands, error and
-     * _FORCE_* bits together: it is not negated.
+     * _FORCE_* bits together: it is not negated. Replacing a pending wake also
+     * takes over its retirement duty.
      */
-    SETKSTATUS(thp, err);
+    if (TYPE_MASK(thp->type) == TYPE_VTHREAD) {
+        if ((thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) &&
+            (thp->un.remote.deferred_status & _FORCE_RETIRE_VTHREAD))
+            err |= _FORCE_RETIRE_VTHREAD | _FORCE_SET_ERROR;
+        thp->un.remote.deferred_status = err;
+    } else {
+        SETKSTATUS(thp, err);
+    }
     ITF_SET(thp, RTMUX_ITF_MSG_FORCE_RDY);
 
     /* A claim held by a job of the msg copier has no claimer in a kernel call
@@ -1364,6 +1402,20 @@ static inline void unblock_chp_unlock(channel_t *chp)
 #endif
 }
 
+/* A cancel wake (_FORCE_CANCEL) that ends thp's wait leaves word for its owning
+ * hart (RTMUX_ATF_CANCEL), posted before thp can run, so the kernel call
+ * returns into the cancel. A wake that ends no wait, or only hands its error to
+ * a claimer (which may still complete the exchange, or replays err and posts
+ * then), posts nothing: a thread woken some other way must not be canceled
+ * where it returns.
+ */
+static inline void force_ready_post_cancel(thread_t *thp, unsigned err)
+{
+    if (err & _FORCE_CANCEL)
+        atomic_fetch_or_explicit(&thp->async_flags, RTMUX_ATF_CANCEL,
+                                 memory_order_release);
+}
+
 /* What force_ready_unblock_mark() decided. */
 enum {
     UNBLOCK_HANDED_OVER,   /* a claimer has thp and gets the wake */
@@ -1380,20 +1432,23 @@ enum {
  * next request, under the same rcvid, then finds a notification "queued" and
  * gets none, so a server that parks it never hears of its timeout. Made here,
  * the mark is seen by any later claimer, and a claim found here gets the wake
- * as force_ready_deferred() hands it over.
+ * as force_ready_deferred() hands it over. A caller naming a wait (seq) ends
+ * only that one: a request on the same connection whose gen did not move (a
+ * remote one) is a later wait all the same.
  */
 static int force_ready_unblock_mark(thread_t *thp,
                                     channel_t *chp,
                                     const connect_t *cop,
                                     uint64_t gen,
-                                    unsigned err)
+                                    unsigned err,
+                                    const uint32_t *seq)
 {
     int ret;
 
     unblock_chp_lock(chp);
     /* The request first: a claim on a later one is not this wake's. */
     if (__atomic_load_n(&thp->blocked_on, __ATOMIC_ACQUIRE) != cop ||
-        thp->req_gen != gen) {
+        thp->req_gen != gen || (seq && thread_wake_seq(thp) != *seq)) {
         ret = UNBLOCK_EXCHANGE_OVER;
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
     } else if (thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) {
@@ -1409,6 +1464,14 @@ static int force_ready_unblock_mark(thread_t *thp,
          */
         if ((err & _FORCE_SET_ERROR) == 0)
             atomic_or(&thp->flags, RTMUX_FLG_THR_UNBLOCK_REQ);
+        else /* this request's, under the lock a later request's mark takes */
+            atomic_clr(&thp->flags, RTMUX_FLG_THR_UNBLOCK_REQ);
+
+        /* The server decides how the request ends, and the call returns into
+         * the cancel either way; a reply claims thp under this lock, so it
+         * cannot run before the word is up.
+         */
+        force_ready_post_cancel(thp, err);
         ret = (thp->internal_flags & RTMUX_ITF_UNBLOCK_QUEUED)
                   ? UNBLOCK_MARKED_BEFORE
                   : UNBLOCK_QUEUE_NOW;
@@ -1419,23 +1482,28 @@ static int force_ready_unblock_mark(thread_t *thp,
     return ret;
 }
 
-/* The notification for thp's request gen could not be queued: take the mark
- * back, unless the request was answered meanwhile.
+/* The notification for thp's request gen could not be queued: take the mark and
+ * the request's UNBLOCK_REQ back, under the lock a later request's mark takes,
+ * unless the request was answered meanwhile. As for the mark, a caller naming a
+ * wait (seq) takes them back from that wait only.
  *
  * Returns whether it was still the request blocked on cop.
  */
 static bool force_ready_unblock_unmark(thread_t *thp,
                                        channel_t *chp,
                                        const connect_t *cop,
-                                       uint64_t gen)
+                                       uint64_t gen,
+                                       const uint32_t *seq)
 {
     bool ours;
 
     unblock_chp_lock(chp);
     ours = __atomic_load_n(&thp->blocked_on, __ATOMIC_ACQUIRE) == cop &&
-           thp->req_gen == gen;
-    if (ours)
+           thp->req_gen == gen && !(seq && thread_wake_seq(thp) != *seq);
+    if (ours) {
         ITF_CLR(thp, RTMUX_ITF_UNBLOCK_QUEUED);
+        atomic_clr(&thp->flags, RTMUX_FLG_THR_UNBLOCK_REQ);
+    }
     unblock_chp_unlock(chp);
     return ours;
 }
@@ -1464,9 +1532,20 @@ static int force_ready_body(thread_t *thp,
                             const uint32_t *seq,
                             bool owned);
 
+static int force_ready_unbound(thread_t *thp, unsigned err, bool owned)
+{
+    if (TYPE_MASK(thp->type) != TYPE_VTHREAD)
+        return force_ready_body(thp, err, NULL, owned);
+    if (!vthread_wake_pin(thp))
+        return 1;
+    int done = force_ready_body(thp, err, NULL, owned);
+    vthread_wake_unpin(thp);
+    return done;
+}
+
 int rdecl force_ready(thread_t *thp, unsigned err)
 {
-    return force_ready_body(thp, err, NULL, false);
+    return force_ready_unbound(thp, err, false);
 }
 
 /* force_ready for the one wait the caller saw: wake_seq is thp->wake_seq as it
@@ -1499,7 +1578,7 @@ int rdecl force_ready_wait(thread_t *thp, unsigned err, uint32_t wake_seq)
  */
 int rdecl force_ready_claimed(thread_t *thp, unsigned err)
 {
-    return force_ready_body(thp, err, NULL, true);
+    return force_ready_unbound(thp, err, true);
 }
 
 /* Called under the channel lock by force_ready_claimed() once thp is known to
@@ -1510,7 +1589,7 @@ int rdecl force_ready_claimed(thread_t *thp, unsigned err)
 static unsigned force_ready_take_claim(thread_t *thp, unsigned err)
 {
     if (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) {
-        err = (unsigned) KSTATUS(thp);
+        err = msg_deferred_status(thp);
         ITF_CLR(thp, RTMUX_ITF_MSG_FORCE_RDY);
     }
     ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY);
@@ -1523,6 +1602,7 @@ static int force_ready_body(thread_t *thp,
                             bool owned)
 {
     uint32_t wait_seq, retry_seq;
+    uint8_t seen; /* the state the switch below went by */
 
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
 #ifndef NDEBUG
@@ -1590,7 +1670,8 @@ reread_state:
     (void) owned;
     CRASHCHECK(owned && thp->state != STATE_SEND &&
                thp->state != STATE_NET_SEND && thp->state != STATE_RECEIVE);
-    switch (thp->state) {
+    seen = thp->state;
+    switch (seen) {
     case STATE_READY:
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
         if (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) {
@@ -1600,9 +1681,6 @@ reread_state:
             if (TYPE_MASK(thp->type) == TYPE_VTHREAD) {
                 thp->state = STATE_STOPPED;
                 snap_time(&thp->timestamp_last_block, 0);
-                if (thp->flags & RTMUX_FLG_THR_KILLSELF) {
-                    object_free(NULL, &vthread_souls, thp);
-                }
             } else {
                 ready(thp);
             }
@@ -1615,7 +1693,7 @@ reread_state:
 
     case STATE_DEAD:
     case STATE_STOPPED:
-        return 1;
+        goto success;
     case STATE_WAITPAGE:
     case STATE_STACK:
         return 0;
@@ -1652,7 +1730,7 @@ reread_state:
          * request of the wait it named.
          */
         if (seq && thread_wake_seq(thp) != *seq)
-            return 1;
+            goto success;
 
         /* A concurrent reply on another hart can complete the exchange
          * (clearing blocked_on) between our read of thp->state and here; there
@@ -1660,7 +1738,7 @@ reread_state:
          * the _channel_destroy sender drain at CPUS=8).
          */
         if (!cop)
-            return 1;
+            goto success;
 
         if ((TYPE_MASK(thp->type) != TYPE_VTHREAD) &&
             (cop->flags & COF_NETCON)) {
@@ -1702,7 +1780,7 @@ reread_state:
             _TRACE_COMM_EMIT_SNOTIFICATION_UN(
                 cop, cop->scoid | RTMUX_SIDE_CHANNEL, thp->priority);
             inject_unblock_force_window(thp);
-            mark = force_ready_unblock_mark(thp, chp, cop, gen, err);
+            mark = force_ready_unblock_mark(thp, chp, cop, gen, err, seq);
 
             /* A claimer gets err, KILL_SELF included, as from
              * force_ready_deferred().
@@ -1711,7 +1789,7 @@ reread_state:
                 return 0;
             if (mark == UNBLOCK_EXCHANGE_OVER) {
                 force_ready_kill_self(thp, err);
-                return 1;
+                goto success;
             }
             if (mark == UNBLOCK_QUEUE_NOW) {
                 /* Force SOUL_CRITICAL for the unblock-notification alloc via
@@ -1732,7 +1810,8 @@ reread_state:
                 pcpu_array[cpu].pc_unblock_gen = gen;
                 rc = notification_deliver(
                     chp, thp->priority, _NOTIFICATION_CODE_UNBLOCK,
-                    (uintptr_t) rcvid, cop->scoid | RTMUX_SIDE_CHANNEL, 0);
+                    (uintptr_t) rcvid, cop->scoid | RTMUX_SIDE_CHANNEL, 0,
+                    NULL);
                 pcpu_array[cpu].pc_unblock_gen = 0;
                 pcpu_array[cpu].pc_soul_alloc_override = SOUL_OVERRIDE_NONE;
 
@@ -1741,17 +1820,17 @@ reread_state:
                  * the notification, if it still waits for this request.
                  */
                 if (rc != EOK) {
-                    if (!force_ready_unblock_unmark(thp, chp, cop, gen)) {
+                    if (!force_ready_unblock_unmark(thp, chp, cop, gen, seq)) {
                         force_ready_kill_self(thp, err);
-                        return 1;
+                        goto success;
                     }
                     err |= _FORCE_SET_ERROR;
                 }
             }
             force_ready_kill_self(thp, err);
+            /* UNBLOCK_REQ was published, or taken back, under the lock. */
             if ((err & _FORCE_SET_ERROR) == 0)
-                return 0; /* UNBLOCK_REQ was published above */
-            atomic_clr(&thp->flags, RTMUX_FLG_THR_UNBLOCK_REQ);
+                return 0;
         }
 
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
@@ -1786,7 +1865,7 @@ reread_state:
                 thp->blocked_on != cop || thp->req_gen != gen ||
                 (seq && thread_wake_seq(thp) != *seq)) {
                 kspinlock_unlock(&fr_chp->lock);
-                return 1;
+                goto success;
             }
             if (thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) {
                 force_ready_msgxfer(thp, err);
@@ -1808,7 +1887,7 @@ reread_state:
             if (!__atomic_compare_exchange_n(&thp->blocked_on, &expected, NULL,
                                              false, __ATOMIC_ACQ_REL,
                                              __ATOMIC_ACQUIRE))
-                return 1;
+                goto success;
             IPC_BLK(thp);
         }
 #endif
@@ -1896,9 +1975,9 @@ reread_state:
              */
             CRASHCHECK(owned && (thp->state != STATE_RECEIVE || !bo));
             if (thp->state != STATE_RECEIVE)
-                return 1;
+                goto success;
             if (bo && TYPE_MASK(((channel_t *) bo)->type) != TYPE_CHANNEL)
-                return 1;
+                goto success;
 
             /* Whoever takes a receiver off its queue to deliver to it clears
              * blocked_on under the channel lock, in the step that unlinks it,
@@ -1907,7 +1986,7 @@ reread_state:
              * it), and the wait is its deliverer's to end.
              */
             if (!bo)
-                return 1;
+                goto success;
             fr_chp = (channel_t *) bo;
         }
 
@@ -1947,7 +2026,7 @@ reread_state:
                  (seq && thread_wake_seq(thp) != *seq))) {
                 /* Moved on between the lock-free checks and the lock. */
                 kspinlock_unlock(&fr_chp->lock);
-                return 1;
+                goto success;
             }
 
             /* A sender claims this receiver (MSG_DELIVERY) under fr_chp->lock;
@@ -2020,7 +2099,7 @@ reread_state:
          */
         if (cop && TYPE_MASK(cop->type) != TYPE_CONNECTION) {
             CRASHCHECK(owned);
-            return 1;
+            goto success;
         }
 
         /* cop->channel == NULL only after channel_destroy / connect_detach have
@@ -2060,7 +2139,7 @@ reread_state:
                 !__atomic_compare_exchange_n(&thp->blocked_on, &expected, NULL,
                                              false, __ATOMIC_ACQ_REL,
                                              __ATOMIC_ACQUIRE))
-                return 1;
+                goto success;
             IPC_BLK(thp);
             atomic_clr(&thp->flags, RTMUX_FLG_THR_BUFF_MSG);
             if (connect_links_drop(cop))
@@ -2074,7 +2153,7 @@ reread_state:
          */
         if (seq && thread_wake_seq(thp) != *seq) {
             kspinlock_unlock(&schp->lock);
-            return 1;
+            goto success;
         }
 
         /* A receiver moves a sender from send_queue to reply_queue and flips
@@ -2093,10 +2172,11 @@ reread_state:
              * else will end its wait. End the reply wait instead (a REPLY
              * timeout or an unblock notification may then decide it).
              */
+            bool virtual_thread = TYPE_MASK(thp->type) == TYPE_VTHREAD;
             bool replying =
-                TYPE_MASK(thp->type) == TYPE_THREAD &&
                 (thp->state == STATE_REPLY || thp->state == STATE_NET_REPLY) &&
-                thp->blocked_on == cop && thread_wake_seq(thp) == wait_seq;
+                thp->blocked_on == cop &&
+                (virtual_thread || thread_wake_seq(thp) == wait_seq);
 
             CRASHCHECK(owned);
             kspinlock_unlock(&schp->lock);
@@ -2108,13 +2188,13 @@ reread_state:
                  * kill bound to a wait the thread has left goes round
                  * reread_state for as long as it waits elsewhere.
                  */
-                if (!(err & _FORCE_KILL_SELF)) {
+                if (!virtual_thread && !(err & _FORCE_KILL_SELF)) {
                     retry_seq = wait_seq;
                     seq = &retry_seq;
                 }
                 goto reread_state;
             }
-            return 1;
+            goto success;
         }
 
         /* A receiver claims this sender (MSG_DELIVERY) under the same lock,
@@ -2130,7 +2210,7 @@ reread_state:
             return 0;
         }
 #endif
-        pril_rem(&schp->send_queue, thp);
+        channel_send_rem_locked(schp, thp);
 
         /* Unlinked and claimed in one lock window: a second force_ready now
          * sees blocked_on != cop and backs off instead of unlinking again. This
@@ -2167,7 +2247,7 @@ reread_state:
         inject_force_ready_stall(thp);
         if (!sync_chain_force_ready(thp, seq)) {
             if (!(err & _FORCE_KILL_SELF))
-                return 1;
+                goto success;
 
             /* KILLSELF is persistent and runs first at special return. A
              * still-blocked waiter with an empty key belongs to its waker. If
@@ -2188,13 +2268,25 @@ reread_state:
     case STATE_JOIN: {
         thread_t *target;
         process_t *prp;
+        unsigned state;
         bool lost = false, moved = false;
 
         while (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
             __asm__ volatile("" ::: "memory");
         cpu_smp_mb();
-        target = thp->blocked_on;
-        if (target) {
+
+        /* The link read before the count and the state: a later wait's link
+         * (another type of object, in IPC), or none, is set after the wake that
+         * moved the count and readied the thread. The count can move before the
+         * state leaves this wait, so the state is read again: a link seen with
+         * a join state still on is a thread's.
+         */
+        target = __atomic_load_n(&thp->blocked_on, __ATOMIC_ACQUIRE);
+        state = __atomic_load_n(&thp->state, __ATOMIC_ACQUIRE);
+        if (thread_wake_seq(thp) != wait_seq ||
+            (state != STATE_JOIN && state != STATE_WAITTHREAD)) {
+            moved = lost = true;
+        } else if (target) {
             prp = target->process;
             inject_force_join_window(thp);
             if (prp)
@@ -2234,60 +2326,83 @@ reread_state:
         if (moved && !seq)
             goto reread_state;
         if (lost)
-            return 1;
+            goto success;
         break;
     }
 
-    case STATE_SIGSUSPEND:
-    case STATE_SIGWAITINFO:
+    /* No lock decides who ends the lockless waits: claim the wait of the kind
+     * the state names, or leave it to the waker that did (thread_wake_claim).
+     * That waker is in the kernel and readies the thread within its own path. A
+     * caller naming a wait (force_ready_wait) ends only that one. Any other
+     * wants the thread awake whatever wait it is in: it leaves the thread only
+     * while the state this call went by still reads and the wait of that count
+     * is closed (thread_wake_taken). Otherwise it looks again, also at a wait
+     * that was open but not yet published when the claim was tried.
+     */
     case STATE_NANOSLEEP:
-    case STATE_INTR:
-        /* No lock decides who ends these waits: claim this one, or leave it to
-         * the waker that did (thread_wake_claim). That waker is in the kernel
-         * and readies the thread within its own path. A caller naming a wait
-         * (force_ready_wait) ends only that one. Any other wants the thread
-         * awake whatever wait it is in: if it lost because the thread has since
-         * moved on to another wait, look again.
-         */
-        if (thread_wake_claim(thp, wait_seq))
+        if (thread_wake_claim_blocked(thp, wait_seq, STATE_NANOSLEEP,
+                                      THREAD_WAIT_SLEEP))
             break;
-        if (seq || thread_wake_seq(thp) == wait_seq)
-            return 1;
+        goto claim_lost;
+
+    case STATE_INTR:
+        if (thread_wake_claim_blocked(thp, wait_seq, STATE_INTR,
+                                      THREAD_WAIT_INTR) ||
+            thread_wake_claim_blocked(thp, wait_seq, STATE_INTR,
+                                      THREAD_WAIT_COPIER))
+            break;
+        /* fall through */
+    case STATE_SIGSUSPEND:
+    case STATE_SIGWAITINFO: /* no path opens a wait of these two states */
+    claim_lost:
+        if (seq || (__atomic_load_n(&thp->state, __ATOMIC_ACQUIRE) == seen &&
+                    thread_wake_taken(thp, wait_seq)))
+            goto success;
         goto reread_state;
-        break;
 
     default:
         crash();
     }
 
     if (thp->state != STATE_READY && thp->state != STATE_RUNNING) {
-        kcall_err(thp, (int) (err & ~_FORCE_BITS));
+        /* A forced wake completes a remote ChannelDestroy wait in place of
+         * MsgError. Resume the drain with the original channel argument.
+         */
+        if (from_reply && TYPE_MASK(thp->type) == TYPE_THREAD &&
+            _TRACE_GETSYSCALL(thp->syscall) == __KSYS_CHANNEL_DESTROY) {
+            KCALL_RESTART(thp);
+        } else {
+            if ((err & _FORCE_LOCAL_TIMEOUT) &&
+                (thp->state == STATE_SEND || thp->state == STATE_REPLY))
+                send_timeout_completed(thp);
+            kcall_err(thp, (int) (err & ~_FORCE_BITS));
+        }
         if (TYPE_MASK(thp->type) == TYPE_VTHREAD) {
             CRASHCHECK(thp->state != STATE_SEND && thp->state != STATE_REPLY);
             thp->state = STATE_STOPPED;
             snap_time(&thp->timestamp_last_block, 0);
 
             _TRACE_TH_EMIT_STATE(thp, STOPPED);
-            if (thp->flags & RTMUX_FLG_THR_KILLSELF) {
-                CRASHCHECK(vector_lookup(&vthread_vector, thp->un.remote.vtid));
-                object_free(NULL, &vthread_souls, thp);
-            }
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
-            if (!(thp->internal_flags & RTMUX_ITF_NET_UNBLOCK) &&
-                remote_ipc.chp) {
+            channel_t *service = remote_ipc.chp;
+            if (!(thp->internal_flags & RTMUX_ITF_NET_UNBLOCK) && service) {
                 /* Notify the remote IPC service to release the client thread.
                  */
                 _TRACE_COMM_EMIT_SNOTIFICATION_QUN((-1), thp->priority);
-                notification_deliver(remote_ipc.chp, thp->priority,
+                notification_deliver(service, thp->priority,
                                      _NOTIFICATION_CODE_NET_UNBLOCK,
-                                     thp->un.remote.vtid, -1, 0);
+                                     thp->un.remote.vtid, -1, 0, NULL);
             }
 #endif
         } else {
+            force_ready_post_cancel(thp, err);
             ready(thp);
         }
     }
 
+success:
+    if (err & _FORCE_RETIRE_VTHREAD)
+        vthread_retire(thp);
     return 1;
 }
 
@@ -2404,7 +2519,7 @@ static unsigned block_take_pending(thread_t *ist)
           RTMUX_FLG_THR_INTR_PENDING))
         return 0;
     inject_take_race(ist, TAKE_RACE_SEEN);
-    if (!thread_wake_claim(ist, thread_wake_seq(ist)))
+    if (!thread_wake_claim(ist, thread_wake_seq(ist), THREAD_WAIT_INTR))
         return 0;
     inject_take_race(ist, TAKE_RACE_CLAIMED);
     while (!(mark = intr_take_pending(ist)))
@@ -2645,6 +2760,10 @@ static void rdecl block_release(int newstate, kspinlock_t *to_release)
         IPC_BLK(thp);
     }
 
+    /* Charge this activation before a peer can wake thp and start the next. */
+    if (thp != act)
+        SS_STOP_RUNNING_LOCKED(thp, (thp->priority < act->priority));
+
     /* pc_curthread now points at the new active. Peer wakers observing thp on
      * the chain will see pc_curthread != thp on this CPU. Release the chain
      * lock — out-of-LIFO release relative to SCHED is fine; lock_debug matches
@@ -2652,10 +2771,6 @@ static void rdecl block_release(int newstate, kspinlock_t *to_release)
      */
     kspinlock_unlock(to_release);
     held = inject_block_release_window(thp);
-
-    if (thp != act) {
-        SS_STOP_RUNNING_LOCKED(thp, (thp->priority < act->priority));
-    }
 
     chk_dispatch(1);
     SCHED_UNLOCK_LOCAL();
@@ -2837,6 +2952,55 @@ static bool ready_wait_switch_out(const thread_t *thp)
 }
 #endif
 
+/* The thread each hart is parking for a pending stop (thread_stop_park). */
+static thread_t *stop_parking[CONFIG_PROCESSORS_MAX];
+
+/* Park thp, whose wait is ending, if its pending stop still stands.
+ *
+ * A continue takes the pending stop off and readies thp if it reads as stopped
+ * (thread_stop_clear), so one that came between a look at the stop and the
+ * store of STATE_STOPPED would find neither, and thp would stay stopped with
+ * nothing pending to resume it. This hart names thp in stop_parking before it
+ * looks at the stop again, and until the state is stored; a continue takes the
+ * stop off before it reads stop_parking, and waits there. So either the look
+ * finds the stop gone and thp is not parked, or the continue finds thp stopped
+ * and is the one that readies it. A lock cannot order the two: the wake holds
+ * locks that rank above thread_stop_slock.
+ *
+ * Called with a dispatch lock held, so interrupts are off and the continue
+ * never waits for a preempted hart. Nothing is locked or called out to while
+ * thp is named: the caller traces the stop afterwards.
+ * Returns whether thp was parked.
+ */
+static bool rdecl thread_stop_park(thread_t *thp)
+{
+    unsigned cpu = get_cpunum();
+    bool stop;
+
+    __atomic_store_n(&stop_parking[cpu], thp, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    stop = (__atomic_load_n(&thp->flags, __ATOMIC_RELAXED) &
+            (RTMUX_FLG_THR_TO_BE_STOPPED | RTMUX_FLG_THR_KILLSELF)) ==
+           RTMUX_FLG_THR_TO_BE_STOPPED;
+    if (stop) {
+        inject_stop_park_stall(thp, false);
+        thp->state = STATE_STOPPED;
+        snap_time(&thp->timestamp_last_block, 0);
+        inject_stop_park_stall(thp, true);
+    }
+    __atomic_store_n(&stop_parking[cpu], NULL, __ATOMIC_RELEASE);
+    return stop;
+}
+
+/* Wait until no hart is parking thp, whose pending stop the caller took off. */
+static void rdecl thread_stop_park_wait(const thread_t *thp)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (unsigned cpu = 0; cpu < num_processors; cpu++)
+        while (__atomic_load_n(&stop_parking[cpu], __ATOMIC_ACQUIRE) == thp)
+            inject_note_stop_waited(thp);
+}
+
 /* ready_default takes the per-CPU dispatch lock internally around the
  * dispatch-list mutation; all callers funnel through the same lock.
  *
@@ -2852,7 +3016,11 @@ static void rdecl ready_default(thread_t *thp)
     int was_sendvnc = 0;
 
     inject_ready_stall(thp);
-    chk_dispatch(1);
+
+    /* A wake can run after the local thread publishes a wait and before
+     * block_current switches it out. Enqueuing thp does not end that window.
+     */
+    chk_dispatch(0);
     chk_thread(thp);
     THR_EV(thp);
     sync_chains_assert_readied(thp);
@@ -2863,8 +3031,24 @@ static void rdecl ready_default(thread_t *thp)
     dispatch_owner_ready(thp,
                          __builtin_return_address(0)); /* before any lock */
 
-    if (thp->timeout_flags)
+    if (thp->timeout_flags) {
+        /* A server-requested restart of the private timed send keeps its
+         * original deadline. Stop the old sequence's fire before rearming.
+         */
+        unsigned arm =
+            thp->timeout_flags & ~(unsigned) RTMUX_FLG_TIMEOUT_ACTIVE;
         timeout_stop(thp);
+        if (thp->internal_flags & RTMUX_ITF_RESTART_TIMEOUT) {
+            ktimer_t *tip = thp->timeout;
+            int clock = (tip->flags & RTMUX_TI_TOD_BASED) ? CLOCK_REALTIME
+                                                          : CLOCK_MONOTONIC;
+
+            ITF_CLR(thp, RTMUX_ITF_RESTART_TIMEOUT);
+            if (timer_past(clock, TIMER_ABSTIME, &tip->itime.nsec))
+                arm |= RTMUX_FLG_TIMEOUT_IMMEDIATE;
+            thp->timeout_flags = arm;
+        }
+    }
 
     if (thp->state == STATE_REPLY &&
         _TRACE_GETSYSCALL(thp->syscall) == __KSYS_MSG_SENDVNC) {
@@ -2887,14 +3071,13 @@ static void rdecl ready_default(thread_t *thp)
 
     /* Make sure the thread does not have a pending stop */
     if ((thp->flags & RTMUX_FLG_THR_TO_BE_STOPPED) &&
-        !(thp->flags & RTMUX_FLG_THR_KILLSELF)) {
-        thp->state = STATE_STOPPED;
-        snap_time(&thp->timestamp_last_block, 0);
+        !(thp->flags & RTMUX_FLG_THR_KILLSELF) && thread_stop_park(thp)) {
         _TRACE_TH_EMIT_STATE(thp, STOPPED);
-        chk_dispatch(1);
+        chk_dispatch(0);
         SCHED_UNLOCK_LOCAL();
         return;
     }
+    inject_note_stop_ready(thp);
 
     /* The wakeup is decided: the wait it ends is over (force_ready_wait). A
      * duplicate ready() returned above without touching the count.
@@ -3130,7 +3313,7 @@ static void rdecl ready_default(thread_t *thp)
 #endif
     _TRACE_TH_EMIT_STATE(thp, READY);
     DISPATCH_SET(dpp, thp);
-    chk_dispatch(1);
+    chk_dispatch(0);
     SCHED_UNLOCK_LOCAL();
 }
 
@@ -3175,13 +3358,20 @@ static void rdecl block_and_ready_switch(thread_t *thp)
      */
     if ((thp->flags & RTMUX_FLG_THR_TO_BE_STOPPED) &&
         !(thp->flags & RTMUX_FLG_THR_KILLSELF)) {
-        thp->state = STATE_STOPPED;
-        _TRACE_TH_EMIT_STATE(thp, STOPPED);
-        /* block() takes sched_slock — call it before our acquire. */
-        block();
-        chk_dispatch(1);
-        return;
+        bool parked;
+
+        SCHED_LOCK_LOCAL();
+        parked = thread_stop_park(thp);
+        SCHED_UNLOCK_LOCAL();
+        if (parked) {
+            _TRACE_TH_EMIT_STATE(thp, STOPPED);
+            /* block() takes sched_slock — call it before our acquire. */
+            block();
+            chk_dispatch(1);
+            return;
+        }
     }
+    inject_note_stop_ready(thp);
 
     dispatch_owner_ready(thp,
                          __builtin_return_address(0)); /* before the lock */
@@ -3757,7 +3947,7 @@ static void rdecl adjust_priority_default(thread_t *thp,
 
         bool boost = prio > thp->priority;
 
-        thp->priority = (uint8_t) prio;
+        store_dispatch_priority(thp, prio);
 #if CONFIG_PROCESSORS_MAX > 1
 
         /* Requeue at the new priority on the same queue, under the same lock,
@@ -3814,7 +4004,7 @@ static void rdecl adjust_priority_default(thread_t *thp,
 #if CONFIG_PROCESSORS_MAX > 1
         /* Thread is running on another processor so kick it to adjust. */
         if (act != thp) {
-            thp->priority = (uint8_t) prio;
+            store_dispatch_priority(thp, prio);
             SENDIPI(thp->runcpu, IPI_RESCHED);
             break;
         }
@@ -3839,7 +4029,7 @@ static void rdecl adjust_priority_default(thread_t *thp,
                                          RTMUX_ATF_SMP_RESCHED,
                                          memory_order_release);
             }
-            act->priority = (uint8_t) prio;
+            store_dispatch_priority(act, prio);
             _TRACE_TH_EMIT_ANY_STATE(act, act->state);
             chk_dispatch(1);
             break;
@@ -3855,11 +4045,11 @@ static void rdecl adjust_priority_default(thread_t *thp,
              * unready/block point.
              */
             if (act->internal_flags & RTMUX_ITF_WAIT_PENDING) {
-                act->priority = (uint8_t) prio;
+                store_dispatch_priority(act, prio);
                 break;
             }
             if (sched_defer_displacement(act)) {
-                act->priority = (uint8_t) prio;
+                store_dispatch_priority(act, prio);
                 _TRACE_TH_EMIT_ANY_STATE(act, act->state);
                 break;
             }
@@ -3873,7 +4063,7 @@ static void rdecl adjust_priority_default(thread_t *thp,
                                            can steal act
                                            */
                 act->state = STATE_READY;
-                act->priority = (uint8_t) prio;
+                store_dispatch_priority(act, prio);
                 if (priority_inherit) {
                     RR_ADD_PREEMPT_TICK(act);
                     DISPATCH_LINK_BEG(dpp, act->priority, act);
@@ -3890,11 +4080,11 @@ static void rdecl adjust_priority_default(thread_t *thp,
 
                 SS_STOP_RUNNING(act, 1);
             } else {
-                act->priority = (uint8_t) prio;
+                store_dispatch_priority(act, prio);
                 _TRACE_TH_EMIT_ANY_STATE(act, act->state);
             }
         } else {
-            act->priority = (uint8_t) prio;
+            store_dispatch_priority(act, prio);
             _TRACE_TH_EMIT_ANY_STATE(act, act->state);
         }
 #else
@@ -3903,7 +4093,7 @@ static void rdecl adjust_priority_default(thread_t *thp,
             thread_t *oldact = act;
 
             /* Put active into ready queue */
-            act->priority = (uint8_t) prio;
+            store_dispatch_priority(act, prio);
             sched_account_expose(); /* single-writer: bill before idle_pick can
                                        steal act
                                        */
@@ -3928,7 +4118,7 @@ static void rdecl adjust_priority_default(thread_t *thp,
 
             SS_STOP_RUNNING(oldact, 1);
         } else {
-            act->priority = (uint8_t) prio;
+            store_dispatch_priority(act, prio);
             _TRACE_TH_EMIT_ANY_STATE(act, act->state);
         }
 #endif
@@ -3940,6 +4130,11 @@ static void rdecl adjust_priority_default(thread_t *thp,
         connect_t *cop;
         uint8_t cur_state;
         channel_t *schp;
+
+        if (thp->publishing_send) {
+            store_dispatch_priority(thp, prio);
+            break;
+        }
 
         /* Re-check state under the lock. A concurrent force_ready
          * (ksys_connect_detach's EBADF wakeup) or other path that pril_rem's
@@ -3960,9 +4155,9 @@ static void rdecl adjust_priority_default(thread_t *thp,
             cur_state = thp->state;
             if ((cur_state == STATE_SEND || cur_state == STATE_NET_SEND) &&
                 thp->blocked_on == cop) {
-                pril_rem(&schp->send_queue, thp);
+                channel_send_rem_locked(schp, thp);
                 thp->priority = (uint8_t) prio;
-                pril_add(&schp->send_queue, thp);
+                channel_send_add_locked(schp, thp);
             }
             kspinlock_unlock(&schp->lock);
             thp->priority = (uint8_t) prio;
@@ -3983,6 +4178,26 @@ static void rdecl adjust_priority_default(thread_t *thp,
     SCHED_UNLOCK(outer_dpp);
 }
 
+/* Publish the stop and its flags under the same lock as thread_stop_clear. A
+ * newborn supplies a process mask: a continue that has already cleared those
+ * process flags must also cancel this request. Readers that need a consistent
+ * view of internal_flags and TO_BE_STOPPED must hold this lock.
+ */
+void rdecl thread_stop_request(thread_t *thp,
+                               unsigned flags,
+                               unsigned iflags,
+                               unsigned proc_mask)
+{
+    inject_note_stop_request(thp);
+    kspinlock_lock(&thread_stop_slock);
+    if (!proc_mask || (thp->process->flags & proc_mask)) {
+        if (iflags)
+            ITF_SET(thp, iflags);
+        atomic_or(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED | flags);
+    }
+    kspinlock_unlock(&thread_stop_slock);
+}
+
 int rdecl stop_one_thread(process_t *prp,
                           int tid,
                           unsigned flags,
@@ -3990,12 +4205,10 @@ int rdecl stop_one_thread(process_t *prp,
 {
     thread_t *thp, *thp2;
 
-
     if ((tid < prp->threads.nentries) &&
         (thp = VECP2(thp2, &prp->threads, tid))) {
         if ((thp == thp2) || (thp->flags & RTMUX_FLG_THR_WAAA)) {
-            atomic_or(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED | flags);
-            ITF_SET(thp, iflags);
+            thread_stop_request(thp, flags, iflags, 0);
 #if CONFIG_PROCESSORS_MAX > 1
             if (thp->state == STATE_RUNNING &&
                 thp != get_active_thread(get_cpunum())) {
@@ -4065,33 +4278,47 @@ void rdecl thread_stop_self(thread_t *thp)
     unready_release(thp, STATE_STOPPED, &thread_stop_slock);
 }
 
+/* thread_stop_clear with thread_stop_slock held. */
+static void rdecl thread_stop_clear_locked(thread_t *thp)
+{
+    atomic_clr(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED);
+    thread_stop_park_wait(thp);
+    if (thp->state == STATE_STOPPED)
+        ready(thp);
+}
+
 /* Continue thp of prp, unless prp is stopped: clear flags (the hold or freeze
  * being released) and, if no freeze or hold is left, take its pending stop off
- * (thread_stop_clear). Parameters:
+ * (thread_stop_clear). The look at the process is made under thread_stop_slock:
+ * a process stop marks the process before it requests the stop of each thread,
+ * so the continue either sees the mark or is followed by the request, and never
+ * takes that request off. Parameters:
  *   prp   : thp's process
  *   thp   : the thread to continue
  *   flags : thread flags the continue releases
  */
 void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags)
 {
-    if (prp->flags & (RTMUX_FLG_PROC_STOPPED | RTMUX_FLG_PROC_DEBUG_STOPPED |
-                      RTMUX_FLG_PROC_COREDUMP))
-        return;
-    atomic_clr(&thp->flags, flags);
-    if (!(thp->flags & (RTMUX_FLG_THR_FROZEN | RTMUX_FLG_THR_THREADS_HOLD)))
-        thread_stop_clear(thp);
+    kspinlock_lock(&thread_stop_slock);
+    if (!(prp->flags & (RTMUX_FLG_PROC_STOPPED | RTMUX_FLG_PROC_DEBUG_STOPPED |
+                        RTMUX_FLG_PROC_COREDUMP))) {
+        inject_thread_cont_stall(thp);
+        atomic_clr(&thp->flags, flags);
+        if (!(thp->flags & (RTMUX_FLG_THR_FROZEN | RTMUX_FLG_THR_THREADS_HOLD)))
+            thread_stop_clear_locked(thp);
+    }
+    kspinlock_unlock(&thread_stop_slock);
 }
 
 /* Take thp's pending stop off and ready it if it is stopped: the continue side
- * of thread_stop_self. Parameters:
+ * of thread_stop_self and of a wake that parks thp (thread_stop_park).
+ * Parameters:
  *   thp : a thread of a process the caller continues
  */
 void rdecl thread_stop_clear(thread_t *thp)
 {
     kspinlock_lock(&thread_stop_slock);
-    atomic_clr(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED);
-    if (thp->state == STATE_STOPPED)
-        ready(thp);
+    thread_stop_clear_locked(thp);
     kspinlock_unlock(&thread_stop_slock);
 }
 
@@ -4186,6 +4413,7 @@ int rdecl set_runmask(thread_t *thp, unsigned runmask)
                 SCHED_UNLOCK_LOCAL();
             }
             ready(thp);
+            inject_runmask_move_window(thp->process);
         } else if (thp->state == STATE_RUNNING) {
             SENDIPI(thp->runcpu, IPI_RESCHED);
         }

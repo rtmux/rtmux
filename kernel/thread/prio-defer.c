@@ -59,6 +59,7 @@ void rdecl thread_prio_defer_settle(thread_t *srv)
         srv->prio_defer_cpu = (uint8_t) (cpu + 1);
         srv->prio_defer_next = prio_defer_head[cpu];
         prio_defer_head[cpu] = srv;
+        inject_busy_queued(srv);
         __atomic_store_n(&prio_defer_pending[cpu], 1, __ATOMIC_RELAXED);
     }
     kspinlock_unlock_irqrestore(&prio_defer_slock, flags);
@@ -88,6 +89,7 @@ void rdecl thread_prio_run_deferred(void)
         if (pinned) {
             inject_note_prio_deferred_run();
             thread_prio_update(srv);
+            inject_busy_settled(srv);
             tthread_unpin(srv);
         }
     }

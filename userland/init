@@ -63,11 +63,26 @@ suite() {
     suite_at /bin/syscall_testing "$@"
 }
 
+if test "$rtmux_run" = "loan-privatize"; then
+    echo "RTMux loan-privatize: BEGIN"
+    /bin/pipe &
+    result=PASS
+    waitfor /dev/pipe 10 || result=FAIL
+    suite --held-loan-move || result=FAIL
+    suite --cow-privatize-failure || result=FAIL
+    suite --fresh-privatizations || result=FAIL
+    echo "RTMux loan-privatize: $result"
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
 # Focused page-table and page-zero fault-injection regressions.
 if test "$rtmux_run" = "pte-partial"; then
     echo "RTMux pte-partial: BEGIN"
     /bin/pipe &
-    if waitfor /dev/pipe 10 && /bin/syscall_testing --pte-partial-map; then
+    if waitfor /dev/pipe 10 && /bin/syscall_testing --pte-partial-map &&
+        /bin/syscall_testing --fresh-privatizations; then
         echo "RTMux pte-partial: PASS"
     else
         echo "RTMux pte-partial: FAIL"
@@ -84,6 +99,19 @@ if test "$rtmux_run" = "reply-claim"; then
         echo "RTMux reply-claim: PASS"
     else
         echo "RTMux reply-claim: FAIL"
+    fi
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
+if test "$rtmux_run" = "long-send-destroy"; then
+    echo "RTMux long-send-destroy: BEGIN"
+    /bin/pipe &
+    if waitfor /dev/pipe 10 && suite_at /bin/syscall_testing --long-send-destroy; then
+        echo "RTMux long-send-destroy: PASS"
+    else
+        echo "RTMux long-send-destroy: FAIL"
     fi
     shutdown -h
     sleep 1
@@ -230,6 +258,8 @@ if test "$rtmux_run" = "debug-inject"; then
     # the woken thread alone.
     stage suite --condvar-interrupt-stale
     stage suite --wait-rewait
+    # A waker of one kind of lockless wait must not claim another kind.
+    stage suite --wake-kind
     # A timer fire held past the end of its sleep must not end the next one.
     stage suite --timer-fire-stale
     # A settime of a timer another settime holds off the wheel must wait.
@@ -250,8 +280,14 @@ if test "$rtmux_run" = "debug-inject"; then
     # cannot allocate must leave the old credential.
     stage suite --client-gone
     stage suite --remote-pin
+    # An attach racing its channel's destroy fails, and a virtual connection
+    # gives up its master with its own last detach.
+    stage suite --attach-races
     stage suite --attach-souls
     stage suite --cred-alloc-failure
+    # A wrong message key checked against a secret re-minted under it must not
+    # spend the new secret's budget.
+    stage suite --keydata-cap
     # A process timer must pass to a counted thread still being created when
     # the threads that could take it exit first.
     stage suite --exit-counted-window
@@ -277,8 +313,12 @@ if test "$rtmux_run" = "debug-inject"; then
     # A message send held between queueing and its lend must not lend once
     # its request has been received.
     stage suite --send-lend-window
+    stage suite --held-loan-move
     # A continue that lands while a thread is taking its stop must not be lost.
     stage suite --stop-continue-window
+    # A kill-on-last-close detach must refuse attaches until the kill, and a
+    # detach must resolve its stop with the target's pins all in use.
+    stage suite --debug-edges
     stage suite --sync-kill-handoff
     stage suite --block-request-race
     stage suite --dispatch-window
@@ -329,6 +369,12 @@ if test "$rtmux_run" = "debug-inject"; then
     # second server must have the server settled in thread context, along the
     # chain, and no priority work run in the departure itself.
     stage suite --prio-loan-context
+    # A thread created while the call that moved its creator is still finishing
+    # on the old hart inherits the new run mask.
+    stage suite --runmask-inherit-move
+    # A settle queued under a busy user thread sends that thread's interrupt
+    # return to the dispatcher.
+    stage suite --prio-busy-return
     # The wake-latency probe must report a hart held with interrupts off as a
     # late wake: the detector behind the smp-invariants gate, tested against
     # a real stall.

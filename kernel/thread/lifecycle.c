@@ -34,12 +34,11 @@ static void thread_recycle_reset(thread_t *thp)
     memset(thp, 0, __builtin_offsetof(thread_t, real_priority));
     thp->state = STATE_DEAD;
 
-    /* wake_seq survives recycling; keep its claim closed until the new thread
-     * opens its first lockless wait (thread_wake_open), so a late waker of the
-     * old one cannot claim it.
+    /* wake_seq survives recycling; no lockless wait is open until the new
+     * thread opens its first (thread_wake_open), so a late waker of the old one
+     * claims nothing.
      */
-    __atomic_store_n(&thp->wake_claimed, thread_wake_seq(thp),
-                     __ATOMIC_RELAXED);
+    __atomic_store_n(&thp->wake_token, 0, __ATOMIC_RELAXED);
     thp->reserved_word = 0;
     thp->runcpu = 0;
     thp->internal_flags = 0;
@@ -92,7 +91,6 @@ static void thread_recycle_reset(thread_t *thp)
     memset(&thp->debug_connect, 0, sizeof thp->debug_connect);
     thp->debug_join_tid = 0;
     thp->debug_sync_mutex = 0;
-    thp->last_chid = -1;
     thp->status = NULL;
     thp->req_gen = 0;
     thp->rcv_key = 0;
@@ -1129,7 +1127,6 @@ int rdecl kernel_thread_create(void (*entry)(void *),
     thread_init_prio(thp, priority);
     thp->dpp = thp->orig_dpp = kernel_threads_prp->default_dpp;
     thp->runmask = thp->default_runmask = runmask;
-    thp->last_chid = -1;
     thp->flags = RTMUX_FLG_THR_NOMULTISIG | RTMUX_FLG_THR_DETACHED;
     thp->start_time = kernel_threads_prp->start_time;
 
@@ -1294,7 +1291,6 @@ int rdecl thread_create(thread_t *act,
     thread_recycle_reset(thp);
     thp->process = prp;
     thp->type = TYPE_THREAD;
-    thp->last_chid = -1;
     thp->syscall = -1;
     thp->client = 0;
     thp->blocked_on_turnstile = NULL;
@@ -2316,7 +2312,7 @@ void rdecl thread_destroy(thread_t *thp)
             (prp->death_chp->flags & RTMUX_FLG_CHF_THREAD_DEATH)) {
             notification_deliver(prp->death_chp, thp->real_priority,
                                  _NOTIFICATION_CODE_THREADDEATH, thp->tid + 1,
-                                 -1, 0);
+                                 -1, 0, NULL);
         }
     }
 
@@ -2901,19 +2897,15 @@ void rdecl thread_specret(thread_t *thp)
 
     /* A thread is born unto a stopped process: make sure it stops too. A
      * continue clears the process flag before it takes the pending stop off
-     * each thread under thread_stop_slock, so look at the flag again under that
-     * lock: a continue that came between the first look and the stop request
-     * would otherwise find no stop to take off, and the thread would stay
-     * stopped for good.
+     * each thread under thread_stop_slock, so thread_stop_request looks at the
+     * flag again under that lock: a continue that came between the first look
+     * and the stop request would otherwise find no stop to take off, and the
+     * thread would stay stopped for good.
      */
     if (thp->process->flags &
-        (RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_STOPPED)) {
-        kspinlock_lock(&thread_stop_slock);
-        if (thp->process->flags &
-            (RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_STOPPED))
-            atomic_or(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED);
-        kspinlock_unlock(&thread_stop_slock);
-    }
+        (RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_STOPPED))
+        thread_stop_request(
+            thp, 0, 0, RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_STOPPED);
     atomic_clr(&thp->flags, RTMUX_FLG_THR_WAAA);
 }
 

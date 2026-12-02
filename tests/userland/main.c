@@ -1578,6 +1578,14 @@ int main(int argc, char *argv[])
         return debug_lifetime_target_child();
     if (argc == 4 && !strcmp(argv[1], "--debug-lifetime-owner"))
         return debug_lifetime_owner_child(argc, argv);
+    if (argc == 2 && !strcmp(argv[1], "--debug-edge-target"))
+        return debug_edge_child();
+    if (argc == 3 && !strcmp(argv[1], "--debug-klc-gap"))
+        return debug_klc_gap_child(argv[2]);
+    if (argc == 4 && !strcmp(argv[1], "--debug-thaw-stop"))
+        return debug_thaw_stop_child(argv[2], argv[3]);
+    if (argc == 2 && !strcmp(argv[1], "--debug-stop-park"))
+        return debug_stop_park_child();
     if (argc == 2 && !strcmp(argv[1], "--debug-stop-spin"))
         return debug_stop_spin_child();
     if (argc == 2 && !strcmp(argv[1], "--debug-flags-child")) {
@@ -1590,6 +1598,8 @@ int main(int argc, char *argv[])
 
     if (argc == 4 && !strcmp(argv[1], "--remote-ipc-child"))
         return remote_ipc_child(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "--remote-ipc-server"))
+        return remote_ipc_server_child(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "--dup-reopen-child"))
         return dup_reopen_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--loader-exit-child"))
@@ -1675,6 +1685,8 @@ int main(int argc, char *argv[])
         return client_loan_child(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--long-send-child"))
         return long_send_child(argv[2], argv[3]);
+    if (argc == 5 && !strcmp(argv[1], "--notification-clamp"))
+        return notification_clamp_child(argv[2], argv[3], argv[4]);
     if (argc == 5 && !strcmp(argv[1], "--notification-flood"))
         return notification_flood_child(argv[2], argv[3], argv[4]);
     if (argc == 2 && !strcmp(argv[1], "--notification-lend-window")) {
@@ -1689,6 +1701,10 @@ int main(int argc, char *argv[])
         if (send_handoff_window() == TC_EXIT_SKIP)
             test_skip("send_handoff_window",
                       "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--held-loan-move")) {
+        held_loan_move();
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--send-lend-window")) {
@@ -1715,9 +1731,10 @@ int main(int argc, char *argv[])
         test_reply_fault();
         return finish(1);
     }
-    if (argc == 2 && !strcmp(argv[1], "--remote-ipc")) {
+    if (argc == 2 && (!strcmp(argv[1], "--remote-ipc") ||
+                      !strcmp(argv[1], "--remote-ipc-ordinary"))) {
         printf("[remote_ipc]\n");
-        if (test_remote_ipc() == TC_EXIT_SKIP)
+        if (test_remote_ipc(!strcmp(argv[1], "--remote-ipc-ordinary")) == TC_EXIT_SKIP)
             test_skip("remote_ipc", "fault injection unavailable");
         return finish(1);
     }
@@ -1794,6 +1811,12 @@ int main(int argc, char *argv[])
         return exit_unmap_child();
     if (argc == 2 && !strcmp(argv[1], "--slow-reap-child"))
         return slow_reap_child();
+    if (argc == 2 && !strcmp(argv[1], "--long-send-destroy")) {
+        printf("[long_send_destroy]\n");
+        if (test_long_send_destroy() == TC_EXIT_SKIP)
+            test_skip("long_send_destroy", "fault injection unavailable");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--reply-claim")) {
         printf("[reply_claim]\n");
         if (test_reply_claim() == TC_EXIT_SKIP)
@@ -1877,6 +1900,16 @@ int main(int argc, char *argv[])
         }
         fprintf(stderr, "syscall_testing: no suite named %s\n", argv[2]);
         return EXIT_FAILURE;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--runmask-inherit-move")) {
+        printf("[runmask_inherit_move]\n");
+        runmask_inherit_move();
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--prio-busy-return")) {
+        printf("[loan_busy_return]\n");
+        loan_busy_return();
+        return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--prio-loan-context")) {
         printf("[loan_settle_context]\n");
@@ -2038,11 +2071,23 @@ int main(int argc, char *argv[])
             test_skip("wait_rewait", "two harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--wake-kind")) {
+        printf("[wake_kind]\n");
+        if (wake_kind_claim() == TC_EXIT_SKIP)
+            test_skip("wake_kind", "fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--timer-fire-stale")) {
         printf("[timer_fire_stale]\n");
         if (timer_fire_stale() == TC_EXIT_SKIP)
             test_skip("timer_fire_stale",
                       "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--debug-edges")) {
+        printf("[debug_edges]\n");
+        if (debug_edges() == TC_EXIT_SKIP)
+            test_skip("debug_edges", "fault injection unavailable");
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--stop-continue-window")) {
@@ -2081,6 +2126,13 @@ int main(int argc, char *argv[])
             test_skip("remote_pin", "three harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--attach-races")) {
+        printf("[attach_races]\n");
+        if (attach_races() == TC_EXIT_SKIP)
+            test_skip("attach_races",
+                      "three harts and fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--attach-souls")) {
         printf("[attach_souls]\n");
         if (attach_souls() == TC_EXIT_SKIP)
@@ -2091,6 +2143,11 @@ int main(int argc, char *argv[])
         printf("[cred_alloc_failure]\n");
         if (cred_alloc_failure() == TC_EXIT_SKIP)
             test_skip("cred_alloc_failure", "root and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--keydata-cap")) {
+        printf("[keydata_cap]\n");
+        test_keydata_cap_holder();
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--conn-teardown-window")) {
@@ -2174,6 +2231,10 @@ int main(int argc, char *argv[])
         printf("[anon_map_failure]\n");
         if (anon_map_failure() == TC_EXIT_SKIP)
             test_skip("anon_map_failure", "fault injection unavailable");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--fresh-privatizations")) {
+        fresh_privatizations();
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--cow-privatize-failure")) {

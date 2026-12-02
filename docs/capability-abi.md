@@ -33,7 +33,26 @@ others before claiming a message.
 `connect_flags` accepts only CLOEXEC and REVOKE_SEND in its mask and value;
 REVOKE_SEND still uses the mask as the one-way operation selector.
 Notification sends accept an 8-bit priority, the REPLACE and IF_UNIQUE bits, or
-the `-1` priority sentinel; other bits are rejected. A send with IF_UNIQUE is
+the `-1` priority sentinel; other bits are rejected. A process without
+`RTMUX_PRIV_CAP_SCHED` notifies at no more than its own priority: a higher
+priority is lowered to the calling thread's current priority, silently, in
+`msg_send_notification` and in the explicit `sigev_priority` of a
+`SIGEV_NOTIFICATION` event given to `timer_create`, `timer_timeout`,
+`interrupt_attach_event` or `msg_deliver_event`. A registered event keeps the
+priority it was held to when it was registered, and `timer_info` reports that
+value. `msg_deliver_event` delivers an event for the client that armed it: when
+that client lacks the capability, the event is also held to the priority the
+client's thread has set (its real priority, without what it inherits) when the
+event is delivered, whatever the server may use. The kernel keeps no record of
+the priority the client had when it handed the event to the server. An event's
+`-1` asks for the receiving process's priority, which that process sets with
+`__sched_set` and a thread id of -1: it must be from 1 to 255, and at or above
+`priv_prio` it requires `RTMUX_PRIV_CAP_SCHED`. When the thread the event is
+for (the one that armed it, or for `msg_deliver_event` the client) lacks the
+capability, a `-1` is also held to that thread's real priority at delivery. A
+`-1` that `msg_deliver_event` delivers is held to the priority of the calling
+thread as well, when its process lacks the capability, like an explicit one. The
+kernel's own events are not held to these rules. A send with IF_UNIQUE is
 dropped, and still returns success, when no receiver is waiting and the channel
 holds an unreceived notification of the same priority, code and value with the
 same source scoid, the connection identity a receiver sees in the notification;
@@ -48,7 +67,7 @@ such takes the new value and the send adds no entry. The options apply to
 direct sends on a local channel only; a send over the remote IPC service
 forwards the priority alone. Timer and other sigevent notification delivery
 takes only the low 8 bits of an explicit `sigev_priority` and ignores the rest;
-`-1` still selects the receiving process's priority.
+`-1` selects the receiving process's priority, held as above.
 A notification send at priority 0 fails with `EINVAL` whether it would be
 queued or handed to a waiting receiver. A send over a connection to a global
 channel fails with `ENOSYS`, as a message send there does: a global channel has
@@ -256,7 +275,7 @@ or cross-object variants must use a held capability or fail closed.
 | `__KSYS_SYNC_CTL` | caller memory object | Controls caller-provided sync state; no global lookup. |
 | `__KSYS_SYNC_MUTEX_REVIVE` | caller memory object | Revives caller-provided sync state; no global lookup. |
 | `__KSYS_SCHED_GET` | process-local scheduler state | Reports only caller-process scheduler state. |
-| `__KSYS_SCHED_SET` | process-local or scheduler capability | Caller-process changes are local; priorities at or above `priv_prio` require `RTMUX_PRIV_CAP_SCHED`. |
+| `__KSYS_SCHED_SET` | process-local or scheduler capability | Caller-process changes are local; thread and process priorities at or above `priv_prio` require `RTMUX_PRIV_CAP_SCHED`. |
 | `__KSYS_SCHED_YIELD` | self only | Yields the calling thread only. |
 | `__KSYS_SCHED_INFO` | process-local metadata | Reports caller-process scheduler metadata without granting authority. |
 | `__KSYS_SCHED_SPARE0` | closed slot | Reserved; returns `ENOSYS` and grants no authority. |
@@ -279,7 +298,7 @@ VERIFY accepts for the sender's thread over the exact bytes preceding the key.
 Equal uids, a root sender, or a guessed scoid grant nothing.
 
 - **Key construction.** CALCULATE (needs `RTMUX_PRIV_CAP_IPC`) draws a fresh
-  64-bit secret for the destination thread, stores it in the thread, and returns
+  60-bit secret for the destination thread, stores it in the thread, and returns
   the low 32 bits of SipHash-2-4 of the message under that secret. The caller's
   seed argument is ignored. A thread with no secret never verifies. The wire key
   is 32 bits; the secret is not recoverable from samples (the earlier FNV-style
@@ -302,6 +321,8 @@ Equal uids, a root sender, or a guessed scoid grant nothing.
   limit that is a 2^32 search (hours at most). Each minted secret is therefore
   retired after `KEYDATA_MAX_FAILS` (8) wrong VERIFYs, so a guess has about
   8 / 2^32 chance per mint, and every new mint costs a `/dev/tty` open or a spawn.
+  The secret (60 bits) and its failure count (4 bits) are one word, so a wrong
+  VERIFY is only ever charged to the secret it was compared against.
   A legitimate server sees EACCES on a stale key, never a retry window.
 - **Spawn.** The loader thread asks `_PROC_SPAWN_FD` for a key per fd; the proc
   service serves only a child's own loader about its parent, only while fd

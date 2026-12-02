@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <stdalign.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -242,7 +243,7 @@ static void test_notification_if_unique(void)
 
     /* Sigevent delivery ignores the options: two identical events with
      * IF_UNIQUE both arrive, and a high priority bit (an internal boost on the
-     * kernel side) does not put a priority 5 event ahead of a priority 12 send.
+     * kernel side) does not put a priority 5 event ahead of a priority 9 send.
      */
     {
         struct notification_wait_sender sender = {.coid = coid, .result = -1};
@@ -267,7 +268,7 @@ static void test_notification_if_unique(void)
                 ok &= msg_deliver_event(rcvid, &ev) == EOK;
                 SIGEV_NOTIFICATION_INIT(&ev, coid, 5 | 0x4000, 81, 810);
                 ok &= msg_deliver_event(rcvid, &ev) == EOK;
-                ok &= msg_send_notification(coid, 12, 82, 820) == EOK;
+                ok &= msg_send_notification(coid, 9, 82, 820) == EOK;
                 check(ok, "if_unique event deliveries succeed",
                       "msg_deliver_event or send failed");
                 (void) msg_reply(rcvid, EOK, NULL, 0);
@@ -1836,7 +1837,7 @@ int notification_flood_child(const char *mode, const char *pid_arg,
             return 5;
     if (!flood_refused(coid, FLOOD_PRIO | u, FLOOD_CAP))
         return 6;
-    if (!flood_refused(coid, FLOOD_PRIO + 1, 0))
+    if (!flood_refused(coid, FLOOD_PRIO - 1, 0))
         return 7;
     /* At the cap: a duplicate is dropped, a REPLACE overwrites the first
      * entry, and a plain send equal to the last entry folds into it.
@@ -1849,7 +1850,7 @@ int notification_flood_child(const char *mode, const char *pid_arg,
     if (msg_send_notification(coid, FLOOD_PRIO, FLOOD_CODE, FLOOD_CAP - 1) != EOK)
         return 10;
     full = flood_time_refused(coid, FLOOD_PRIO);
-    empty = flood_time_refused(coid, FLOOD_PRIO + 1);
+    empty = flood_time_refused(coid, FLOOD_PRIO - 1);
     if (!full || !empty)
         return 11;
     printf("  INFO  notification walk: refused IF_UNIQUE send %llu ns with %d "
@@ -2032,6 +2033,7 @@ static void test_notification_foreign_cap(void)
 struct lend_window {
     int chid, coid;
     pthread_t server, bystander;
+    struct stall_watch *watch;
     atomic_int primed, go, took, done;
     atomic_int reply;    /* the send lend case: the server may reply */
     atomic_int unpinned; /* a thread of the case could not take its hart */
@@ -2086,9 +2088,16 @@ static void *lend_sender(void *arg)
 
     if (test_pin_mask(LEND_SENDER_MASK) != 0) {
         atomic_store(&w->unpinned, 1);
+        if (w->watch)
+            stall_watch_release(w->watch);
         return NULL; /* send_rc stays -1 and no hold is taken */
     }
     (void) set_self_fifo(LEND_SENDER_PRIO);
+    /* Start the bounded poll once the sender is ready to enter the syscall. */
+    if (w->watch && stall_watch_go(w->watch) != 0) {
+        stall_watch_release(w->watch);
+        return NULL;
+    }
     w->send_start_ns = mono_ns();
     errno = 0;
     w->send_rc = msg_send_notification(
@@ -2723,6 +2732,672 @@ int send_lend_window(void)
     return 0;
 }
 
+/* A pending loan belongs to the channel it was lent for. The thread serves A
+ * (a timed-out receive names it), a notification queued there lends it its
+ * priority, and a receive on B, which times out with nothing queued, must end
+ * that loan: B's queue is empty, so nothing is left to lend.
+ */
+#define MOVE_BASE 10
+#define MOVE_PRIO 20
+
+static int move_curprio(void)
+{
+    struct sched_param sp;
+
+    return __sched_get(0, 0, &sp) == -1 ? -1 : sp.sched_curpriority;
+}
+
+/* A notification above this thread's priority comes from a thread of that
+ * priority, started before anything is held and told when to send.
+ */
+struct move_send {
+    int coid, prio, code, value, rc;
+    atomic_int go, done;
+    pthread_t thread;
+    bool started;
+};
+
+static void *move_send_main(void *arg)
+{
+    struct move_send *s = arg;
+
+    if (test_wait_flag(&s->go, 1, 30000))
+        s->rc = msg_send_notification(s->coid, s->prio, s->code, s->value);
+    atomic_store(&s->done, 1);
+    return NULL;
+}
+
+static bool move_send_start(struct move_send *s)
+{
+    s->rc = -1;
+    s->started = test_start_thread(&s->thread, SCHED_FIFO, s->prio,
+                                   move_send_main, s) == EOK;
+    return s->started;
+}
+
+/* Whether the notification was sent. */
+static bool move_send_go(struct move_send *s)
+{
+    atomic_store(&s->go, 1);
+    return test_wait_flag(&s->done, 1, 5000) && s->rc == EOK;
+}
+
+static void move_send_end(struct move_send *s)
+{
+    if (!s->started)
+        return;
+    atomic_store(&s->go, 1);
+    (void) pthread_join(s->thread, NULL);
+}
+
+static bool move_to_empty(int chid)
+{
+    struct _notification n;
+    test_receive_within(1000000ULL);
+    return msg_receive_notification(chid, &n, sizeof n, NULL) == -1 &&
+           errno == ETIMEDOUT;
+}
+
+void held_loan_move(void)
+{
+    enum { C_PRIO = 14 };
+    struct stall_watch watch = {.pid = -1};
+    struct lend_window w = {.chid = -1, .coid = -1, .send_rc = -1, .watch = &watch};
+    struct sched_param before;
+    char pid[24], chid[16], why[160];
+    int b = -1, c = -1, coid_c = -1, during = -1, after = -1;
+    int policy = __sched_get(0, 0, &before);
+    struct move_send high = {.prio = C_PRIO, .code = LEND_CODE, .value = 3};
+    pthread_t sender;
+    bool entered = false, moved = false;
+    uint64_t moved_at = 0;
+
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    if (policy < 0 || test_pin_mask(LEND_SERVER_MASK) ||
+        set_self_fifo(MOVE_BASE) != EOK ||
+        !test_chan_open(0, &w.chid, &w.coid) ||
+        (b = channel_create(0)) == -1 || !test_chan_open(0, &c, &coid_c) ||
+        !move_to_empty(w.chid)) {
+        test_fail("held loan move fixture", "could not serve A");
+        goto out;
+    }
+    snprintf(chid, sizeof chid, "%d", w.chid);
+    high.coid = coid_c;
+    if (!move_send_start(&high) ||
+        inject_run("stall-loan-match", pid, chid) != 0 ||
+        stall_watch_start_spin(&watch, "loan-match") != 0 ||
+        pthread_create(&sender, NULL, lend_sender, &w) != 0) {
+        test_fail("held loan move fixture", "could not start sender or watcher");
+        goto out;
+    }
+    entered = stall_watch_entered(&watch);
+    moved = entered && move_to_empty(b) && move_to_empty(c) &&
+            move_send_go(&high);
+    during = move_curprio();
+    moved_at = mono_ns();
+    if (entered)
+        stall_watch_release(&watch);
+    (void) pthread_join(sender, NULL);
+    after = move_curprio();
+    bool released = inject_run("site-status", "loan-match-released", NULL) == 0;
+    snprintf(why, sizeof why, "held %d, released %d, moved %d, A send %d, C priority %d -> %d",
+             entered, released, moved, w.send_rc, during, after);
+    printf("  INFO  held loan move: %s\n", why);
+    if (!entered)
+        printf("  INFO  loan-match post-send site-status rc %d (0 taken, 3 untaken)\n",
+               inject_run("site-status", "loan-match", NULL));
+    check(moved && w.send_rc == EOK && during == C_PRIO && after == C_PRIO &&
+              released && w.send_start_ns <= moved_at && moved_at <= w.send_end_ns,
+          "a held raise for A preserves C's pending priority", why);
+out:
+    stall_watch_finish(&watch);
+    (void) inject_run("stall-loan-match", DISC_PID_NONE, "1");
+    move_send_end(&high);
+    if (w.coid != -1)
+        (void) __connect_detach((uint64_t) w.coid);
+    if (coid_c != -1)
+        (void) __connect_detach((uint64_t) coid_c);
+    if (w.chid != -1)
+        (void) channel_destroy(w.chid);
+    if (b != -1)
+        (void) channel_destroy(b);
+    if (c != -1)
+        (void) channel_destroy(c);
+    if (policy >= 0)
+        (void) __sched_set(0, 0, policy, &before);
+    (void) test_pin_mask(~0U);
+}
+
+static void test_pending_loan_moves_with_channel(void)
+{
+    struct sched_param before, base = {.sched_priority = MOVE_BASE};
+    struct _notification n;
+    int policy, chid_a = -1, coid_a = -1, chid_b = -1;
+    int lent = -1, after = -1, rc_a, rc_b, err_b;
+    struct move_send high = {.prio = MOVE_PRIO, .code = 11, .value = 1};
+    char detail[128];
+
+    policy = __sched_get(0, 0, &before);
+    if (policy == -1 || __sched_set(0, 0, SCHED_FIFO, &base) != EOK) {
+        test_fail("pending loan move fixture", strerror(errno));
+        return;
+    }
+    if (!test_chan_open(0, &chid_a, &coid_a) ||
+        (chid_b = channel_create(0)) == -1) {
+        test_fail("pending loan move fixture", strerror(errno));
+        goto out;
+    }
+    high.coid = coid_a;
+    if (!move_send_start(&high)) {
+        test_fail("pending loan move fixture", "could not start the sender");
+        goto out;
+    }
+    test_receive_within(1000000ULL);
+    rc_a = msg_receive_notification(chid_a, &n, sizeof n, NULL);
+    if (rc_a != -1 || !move_send_go(&high)) {
+        test_fail("pending loan move fixture", "could not serve A");
+        goto out;
+    }
+    lent = move_curprio();
+    test_receive_within(1000000ULL);
+    errno = 0;
+    rc_b = msg_receive_notification(chid_b, &n, sizeof n, NULL);
+    err_b = errno;
+    after = move_curprio();
+    snprintf(detail, sizeof detail,
+             "lent %d (want %d), receive on B rc %d errno %d, then at %d (want %d)",
+             lent, MOVE_PRIO, rc_b, err_b, after, MOVE_BASE);
+    check(lent == MOVE_PRIO && rc_b == -1 && err_b == ETIMEDOUT &&
+              after == MOVE_BASE,
+          "a receive on another channel ends the pending loan", detail);
+out:
+    move_send_end(&high);
+    if (coid_a != -1)
+        (void) __connect_detach((uint64_t) coid_a);
+    if (chid_a != -1)
+        (void) channel_destroy(chid_a);
+    if (chid_b != -1)
+        (void) channel_destroy(chid_b);
+    (void) __sched_set(0, 0, policy, &before);
+}
+
+/* The priority clamp: the child runs at CLAMP_SENDER and the receiver below
+ * both it and CLAMP_LOW, so the receiver's current priority after a receive is
+ * the priority the notification was queued at. The receiver's process priority
+ * is CLAMP_PROCESS, which an event of priority -1 asks for.
+ */
+enum {
+    CLAMP_RECEIVER = 4,
+    CLAMP_LOW = 8,
+    CLAMP_BOOST = 11, /* inherited by the second client, from a waiter */
+    CLAMP_SENDER = 12,
+    CLAMP_PROCESS = 40,
+    CLAMP_ASKED = 255,
+    CLAMP_SEND = 60, /* msg_send_notification above the sender's priority */
+    CLAMP_BELOW,     /* and one below it, which is kept */
+    CLAMP_TIMER,     /* timer_create */
+    CLAMP_DELIVER,   /* msg_deliver_event */
+    CLAMP_TIMEOUT,   /* timer_timeout */
+    CLAMP_TIMER_DEF, /* the same three, of priority -1 */
+    CLAMP_DELIVER_DEF,
+    CLAMP_TIMEOUT_DEF,
+    CLAMP_FROM_LOW, /* an event of priority -1 delivered by a lower thread */
+    CLAMP_PRIVILEGED,
+    CLAMP_SERVER_CHID,
+    CLAMP_FOR_CLIENT, /* a privileged server delivering a client's event */
+    CLAMP_FOR_CLIENT_DEF,
+    CLAMP_FOR_BOOSTED, /* the same for a client that inherited a priority */
+    CLAMP_END,
+};
+
+struct clamp_call {
+    int chid, coid, rc;
+};
+
+static void *clamp_call_main(void *arg)
+{
+    struct clamp_call *c = arg;
+    int msg = 0;
+
+    c->rc = msg_send(c->coid, &msg, sizeof msg, NULL, 0) == -1 ? errno : 0;
+    return NULL;
+}
+
+static void *clamp_late_send(void *arg)
+{
+    sleep_ms(100);
+    return clamp_call_main(arg);
+}
+
+/* A timer, a delivered event and a timeout over coid, each of priority asked,
+ * with the codes first and the two after it. c names the child's own channel.
+ */
+static int clamp_arm(int coid, struct clamp_call *c, short asked, int first)
+{
+    struct itimerspec spec = {.it_value.tv_nsec = 1000000};
+    struct sigevent ev;
+    uint64_t ns = 1000000;
+    timer_t timer;
+    pthread_t th;
+    int msg, rcvid;
+
+    SIGEV_NOTIFICATION_INIT(&ev, coid, asked, first, 0);
+    if (timer_create(CLOCK_MONOTONIC, &ev, &timer) != 0 ||
+        timer_settime(timer, 0, &spec, NULL) != 0)
+        return 4;
+
+    if (pthread_create(&th, NULL, clamp_call_main, c) != 0)
+        return 5;
+    test_receive_within(2000000000ULL);
+    rcvid = msg_receive(c->chid, &msg, sizeof msg, NULL);
+    SIGEV_NOTIFICATION_INIT(&ev, coid, asked, first + 1, 0);
+    if (rcvid <= 0 || msg_deliver_event(rcvid, &ev) != EOK ||
+        msg_reply(rcvid, 0, NULL, 0) != 0 || pthread_join(th, NULL) != 0)
+        return 6;
+
+    /* The timeout expires while this thread waits for a later request. */
+    if (pthread_create(&th, NULL, clamp_late_send, c) != 0)
+        return 7;
+    SIGEV_NOTIFICATION_INIT(&ev, coid, asked, first + 2, 0);
+    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, &ev, &ns,
+                        NULL) == -1)
+        return 8;
+    rcvid = msg_receive(c->chid, &msg, sizeof msg, NULL);
+    if (rcvid <= 0 || msg_reply(rcvid, 0, NULL, 0) != 0 ||
+        pthread_join(th, NULL) != 0)
+        return 9;
+    /* The timer's notification is queued before its owner goes. */
+    sleep_ms(50);
+    return 0;
+}
+
+static int clamp_thread(pthread_t *th,
+                        int priority,
+                        void *(*fn)(void *),
+                        void *arg);
+
+struct clamp_deliver {
+    int rcvid, coid, rc;
+};
+
+static void *clamp_deliver_main(void *arg)
+{
+    struct clamp_deliver *d = arg;
+    struct sigevent ev;
+
+    SIGEV_NOTIFICATION_INIT(&ev, d->coid, -1, CLAMP_FROM_LOW, 0);
+    d->rc = msg_deliver_event(d->rcvid, &ev);
+    return NULL;
+}
+
+/* An event of priority -1 that a thread of CLAMP_LOW delivers for a client at
+ * CLAMP_SENDER: it resolves to the process priority, and the server's own
+ * priority holds it, not only the client's.
+ */
+static int clamp_deliver_low(int coid, struct clamp_call *c)
+{
+    struct clamp_deliver d = {.coid = coid};
+    pthread_t client, low;
+    int msg;
+
+    if (pthread_create(&client, NULL, clamp_call_main, c) != 0)
+        return 10;
+    test_receive_within(2000000000ULL);
+    d.rcvid = msg_receive(c->chid, &msg, sizeof msg, NULL);
+    if (d.rcvid <= 0 ||
+        clamp_thread(&low, CLAMP_LOW, clamp_deliver_main, &d) != 0 ||
+        pthread_join(low, NULL) != 0 || d.rc != EOK ||
+        msg_reply(d.rcvid, 0, NULL, 0) != 0 || pthread_join(client, NULL) != 0)
+        return 11;
+    sleep_ms(50);
+    return 0;
+}
+
+/* The errno of setting the process priority, which an unprivileged process may
+ * set only below the privileged band.
+ */
+static int clamp_process_priority(int priority)
+{
+    struct sched_param sp = {.sched_priority = priority};
+
+    return __sched_set(0, -1, RTMUX_SCHED_NOCHANGE, &sp) == -1 ? errno : EOK;
+}
+
+/* Every way an unprivileged process hands the kernel a notification priority,
+ * each asking for CLAMP_ASKED over coid, and then for -1.
+ */
+static int clamp_send_unprivileged(int coid)
+{
+    struct clamp_call c = {.rc = -1};
+    int rc;
+
+    if (msg_send_notification(coid, CLAMP_ASKED, CLAMP_SEND, 0) != EOK ||
+        msg_send_notification(coid, CLAMP_LOW, CLAMP_BELOW, 0) != EOK)
+        return 3;
+
+    if ((c.chid = channel_create(0)) == -1 ||
+        (c.coid = connect_attach(0, getpid(), c.chid, RTMUX_SIDE_CHANNEL,
+                                 0)) == -1)
+        return 5;
+    if ((rc = clamp_arm(coid, &c, CLAMP_ASKED, CLAMP_TIMER)) != 0 ||
+        (rc = clamp_arm(coid, &c, -1, CLAMP_TIMER_DEF)) != 0 ||
+        (rc = clamp_deliver_low(coid, &c)) != 0)
+        return rc;
+
+    if (clamp_process_priority(CLAMP_ASKED) != EPERM)
+        return 20;
+    if (clamp_process_priority(0) != EINVAL ||
+        clamp_process_priority(256) != EINVAL)
+        return 21;
+    if (clamp_process_priority(CLAMP_PROCESS) != EOK)
+        return 22;
+    return 0;
+}
+
+/* With RTMUX_PRIV_CAP_SCHED the child's own priority is delivered, and as the
+ * server of the parent, which lacks it, an event it delivers for the parent is
+ * held to the priority of the client that asked.
+ */
+static int clamp_send_privileged(int coid)
+{
+    struct sigevent ev;
+    char pidarg[16];
+    int chid, msg_coid, rcvid;
+
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    if (inject_run("grant-cap", pidarg, "sched") != 0)
+        return 3;
+    if (msg_send_notification(coid, CLAMP_ASKED, CLAMP_PRIVILEGED, 0) != EOK)
+        return 4;
+    if ((chid = channel_create(0)) == -1 ||
+        msg_send_notification(coid, CLAMP_SENDER, CLAMP_SERVER_CHID, chid) !=
+            EOK)
+        return 5;
+    for (int i = 0; i < 2; i++) {
+        test_receive_within(5000000000ULL);
+        rcvid = msg_receive(chid, &msg_coid, sizeof msg_coid, NULL);
+        if (rcvid <= 0)
+            return 6;
+        SIGEV_NOTIFICATION_INIT(&ev, msg_coid, CLAMP_ASKED,
+                                i ? CLAMP_FOR_BOOSTED : CLAMP_FOR_CLIENT, 0);
+        if (msg_deliver_event(rcvid, &ev) != EOK)
+            return 7;
+        SIGEV_NOTIFICATION_INIT(&ev, msg_coid, -1, CLAMP_FOR_CLIENT_DEF, 0);
+        if ((!i && msg_deliver_event(rcvid, &ev) != EOK) ||
+            msg_reply(rcvid, 0, NULL, 0) != 0)
+            return 8;
+    }
+    return 0;
+}
+
+int notification_clamp_child(const char *mode,
+                             const char *pid_arg,
+                             const char *chid_arg)
+{
+    struct sched_param sp = {.sched_priority = CLAMP_SENDER};
+    int coid = connect_attach(0, atoi(pid_arg), atoi(chid_arg),
+                              RTMUX_SIDE_CHANNEL, 0);
+
+    if (coid == -1 || __sched_set(0, 0, SCHED_FIFO, &sp) == -1)
+        return 2;
+    return strcmp(mode, "privileged") ? clamp_send_unprivileged(coid)
+                                      : clamp_send_privileged(coid);
+}
+
+static pid_t clamp_spawn(const char *mode, int chid)
+{
+    char pidarg[16], chidarg[16];
+    char *argv[] = {"syscall_testing",
+                    "--notification-clamp",
+                    (char *) mode,
+                    pidarg,
+                    chidarg,
+                    NULL};
+    pid_t pid;
+
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    snprintf(chidarg, sizeof chidarg, "%d", chid);
+    return posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL)
+               ? -1
+               : pid;
+}
+
+static int clamp_wait(pid_t pid)
+{
+    int st;
+
+    while (waitpid(pid, &st, 0) == -1)
+        if (errno != EINTR)
+            return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+/* Receive one notification, recording by code the priority it ran this thread
+ * at in seen[]. Returns its value, or -1 when none came.
+ */
+static int clamp_take(int chid, int *seen)
+{
+    struct _notification n;
+    struct sched_param sp;
+
+    test_receive_within(5000000000ULL);
+    if (msg_receive_notification(chid, &n, sizeof n, NULL) != 0 ||
+        __sched_get(0, 0, &sp) == -1)
+        return -1;
+    if (n.code >= CLAMP_SEND && n.code < CLAMP_END)
+        seen[n.code - CLAMP_SEND] = sp.sched_curpriority;
+    return n.value.sival_int;
+}
+
+#define CLAMP_SEEN(code) seen[(code) -CLAMP_SEND]
+
+/* A client of the privileged server, at CLAMP_LOW. With a mutex it holds that
+ * while it sends, and sends once a waiter's priority is its own.
+ */
+struct clamp_client {
+    int coid, event_coid, rc, inherited;
+    pthread_mutex_t *mutex;
+    sem_t held, go;
+};
+
+static void *clamp_client_main(void *arg)
+{
+    struct clamp_client *c = arg;
+    struct sched_param sp = {0};
+
+    if (c->mutex) {
+        (void) pthread_mutex_lock(c->mutex);
+        (void) sem_post(&c->held);
+        (void) sem_wait(&c->go);
+        for (int i = 0; i < 1000; i++) {
+            if (__sched_get(0, 0, &sp) != -1 &&
+                sp.sched_curpriority == CLAMP_BOOST)
+                break;
+            sleep_ms(1);
+        }
+        c->inherited = sp.sched_curpriority;
+    }
+    c->rc = msg_send(c->coid, &c->event_coid, sizeof c->event_coid, NULL, 0) ==
+                    -1
+                ? errno
+                : EOK;
+    if (c->mutex)
+        (void) pthread_mutex_unlock(c->mutex);
+    return NULL;
+}
+
+static void *clamp_waiter_main(void *arg)
+{
+    if (pthread_mutex_lock(arg) == 0)
+        (void) pthread_mutex_unlock(arg);
+    return NULL;
+}
+
+static int clamp_thread(pthread_t *th,
+                        int priority,
+                        void *(*fn)(void *),
+                        void *arg)
+{
+    struct sched_param sp = {.sched_priority = priority};
+    pthread_attr_t attr;
+    int rc = pthread_attr_init(&attr);
+
+    if (rc != 0)
+        return rc;
+    if ((rc = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED)) ==
+            0 &&
+        (rc = pthread_attr_setschedpolicy(&attr, SCHED_FIFO)) == 0 &&
+        (rc = pthread_attr_setschedparam(&attr, &sp)) == 0)
+        rc = pthread_create(th, &attr, fn, arg);
+    (void) pthread_attr_destroy(&attr);
+    return rc;
+}
+
+/* The server's two requests: from a client at CLAMP_LOW, then from one that
+ * runs at CLAMP_BOOST because it holds a mutex wanted at that priority.
+ * Return value: whether both were answered and the second had inherited.
+ */
+static bool clamp_clients(int coid, int event_coid, int chid, int *seen)
+{
+    struct clamp_client c = {.coid = coid, .event_coid = event_coid};
+    pthread_mutexattr_t attr;
+    pthread_mutex_t mutex;
+    pthread_t client, waiter;
+    bool ok;
+
+    if (clamp_thread(&client, CLAMP_LOW, clamp_client_main, &c) != 0 ||
+        pthread_join(client, NULL) != 0 || c.rc != EOK)
+        return false;
+    (void) clamp_take(chid, seen);
+    (void) clamp_take(chid, seen);
+
+    if (pthread_mutexattr_init(&attr) != 0 ||
+        pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT) != 0 ||
+        pthread_mutex_init(&mutex, &attr) != 0 ||
+        sem_init(&c.held, 0, 0) != 0 || sem_init(&c.go, 0, 0) != 0)
+        return false;
+    c.mutex = &mutex;
+    if (clamp_thread(&client, CLAMP_LOW, clamp_client_main, &c) != 0)
+        return false;
+    (void) sem_wait(&c.held);
+    ok = clamp_thread(&waiter, CLAMP_BOOST, clamp_waiter_main, &mutex) == 0;
+    (void) sem_post(&c.go);
+    (void) pthread_join(client, NULL);
+    if (ok)
+        (void) pthread_join(waiter, NULL);
+    ok = ok && c.rc == EOK && c.inherited == CLAMP_BOOST;
+    if (ok)
+        (void) clamp_take(chid, seen);
+    (void) sem_destroy(&c.held);
+    (void) sem_destroy(&c.go);
+    (void) pthread_mutex_destroy(&mutex);
+    (void) pthread_mutexattr_destroy(&attr);
+    return ok;
+}
+
+static void test_notification_priority_clamp(void)
+{
+    struct sched_param before, sp = {.sched_priority = CLAMP_RECEIVER};
+    int seen[CLAMP_END - CLAMP_SEND] = {0};
+    int chid, policy, status, server_chid, coid, event_coid;
+    bool clients = false;
+    char detail[128];
+    pid_t pid;
+
+    policy = __sched_get(0, 0, &before);
+    if (policy == -1 || (chid = channel_create(0)) == -1) {
+        test_fail("notification clamp setup", strerror(errno));
+        return;
+    }
+    if (__sched_set(0, 0, SCHED_FIFO, &sp) == -1 ||
+        clamp_process_priority(CLAMP_PROCESS) != EOK) {
+        test_fail("notification clamp priority", strerror(errno));
+        goto restore;
+    }
+
+    /* The child has exited, so all nine notifications are queued. */
+    pid = clamp_spawn("unprivileged", chid);
+    status = pid == -1 ? -1 : clamp_wait(pid);
+    for (int i = 0; (status == 0 || status >= 20) && i < 9; i++)
+        (void) clamp_take(chid, seen);
+    check(status == 0,
+          "an unprivileged process priority stays below the privileged band",
+          status == 0 ? "" : "child status 20, 21 or 22");
+    if (status >= 20)
+        status = 0;
+    snprintf(detail, sizeof detail, "status=%d send=%d below=%d", status,
+             CLAMP_SEEN(CLAMP_SEND), CLAMP_SEEN(CLAMP_BELOW));
+    check(status == 0 && CLAMP_SEEN(CLAMP_SEND) == CLAMP_SENDER &&
+              CLAMP_SEEN(CLAMP_BELOW) == CLAMP_LOW,
+          "a notification send is held to the sender's priority", detail);
+    snprintf(detail, sizeof detail, "status=%d timer=%d deliver=%d timeout=%d",
+             status, CLAMP_SEEN(CLAMP_TIMER), CLAMP_SEEN(CLAMP_DELIVER),
+             CLAMP_SEEN(CLAMP_TIMEOUT));
+    check(status == 0 && CLAMP_SEEN(CLAMP_TIMER) == CLAMP_SENDER &&
+              CLAMP_SEEN(CLAMP_DELIVER) == CLAMP_SENDER &&
+              CLAMP_SEEN(CLAMP_TIMEOUT) == CLAMP_SENDER,
+          "an unprivileged sigevent is held to the arming priority", detail);
+    snprintf(detail, sizeof detail, "status=%d timer=%d deliver=%d timeout=%d",
+             status, CLAMP_SEEN(CLAMP_TIMER_DEF),
+             CLAMP_SEEN(CLAMP_DELIVER_DEF), CLAMP_SEEN(CLAMP_TIMEOUT_DEF));
+    check(status == 0 && CLAMP_SEEN(CLAMP_TIMER_DEF) == CLAMP_SENDER &&
+              CLAMP_SEEN(CLAMP_DELIVER_DEF) == CLAMP_SENDER &&
+              CLAMP_SEEN(CLAMP_TIMEOUT_DEF) == CLAMP_SENDER,
+          "an unprivileged event of priority -1 is held to the arming priority",
+          detail);
+
+    snprintf(detail, sizeof detail, "status=%d from a lower thread=%d", status,
+             CLAMP_SEEN(CLAMP_FROM_LOW));
+    check(status == 0 && CLAMP_SEEN(CLAMP_FROM_LOW) == CLAMP_LOW,
+          "an event of priority -1 is held to the priority of its server",
+          detail);
+
+    if (inject_run("alloc-status", NULL, NULL) != 0) {
+        test_skip("a privileged sender keeps its notification priority",
+                  "fault injection unavailable");
+        goto restore;
+    }
+    pid = clamp_spawn("privileged", chid);
+    status = -1;
+    if (pid != -1) {
+        (void) clamp_take(chid, seen);
+        server_chid = clamp_take(chid, seen);
+        coid = connect_attach(0, pid, server_chid, RTMUX_SIDE_CHANNEL, 0);
+        /* The request carries the connection the events are to name. */
+        event_coid = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0);
+        if (coid != -1 && event_coid != -1)
+            clients = clamp_clients(coid, event_coid, chid, seen);
+        if (event_coid != -1)
+            (void) __connect_detach((uint64_t) event_coid);
+        if (coid != -1)
+            (void) __connect_detach((uint64_t) coid);
+        if (!clients)
+            (void) kill(pid, SIGKILL);
+        status = clamp_wait(pid);
+    }
+    snprintf(detail, sizeof detail, "status=%d send=%d", status,
+             CLAMP_SEEN(CLAMP_PRIVILEGED));
+    check(status == 0 && CLAMP_SEEN(CLAMP_PRIVILEGED) == CLAMP_ASKED,
+          "a privileged sender keeps its notification priority", detail);
+    snprintf(detail, sizeof detail, "status=%d explicit=%d default=%d", status,
+             CLAMP_SEEN(CLAMP_FOR_CLIENT), CLAMP_SEEN(CLAMP_FOR_CLIENT_DEF));
+    check(status == 0 && CLAMP_SEEN(CLAMP_FOR_CLIENT) == CLAMP_LOW &&
+              CLAMP_SEEN(CLAMP_FOR_CLIENT_DEF) == CLAMP_LOW,
+          "a privileged server delivers a client event at the client's "
+          "priority",
+          detail);
+    snprintf(detail, sizeof detail, "status=%d boosted=%d", status,
+             CLAMP_SEEN(CLAMP_FOR_BOOSTED));
+    check(clients && CLAMP_SEEN(CLAMP_FOR_BOOSTED) == CLAMP_LOW,
+          "an inherited priority does not raise a client event", detail);
+
+restore:
+    check(clamp_process_priority(before.sched_priority) == EOK &&
+              __sched_set(0, 0, policy, &before) == 0,
+          "notification clamp scheduling restore", strerror(errno));
+    (void) channel_destroy(chid);
+}
+
 void test_notifications(void)
 {
     struct sched_param before;
@@ -2766,6 +3441,13 @@ void test_notifications(void)
         return;
     }
 
+    /* A send is held to the sender's priority: send at the highest priority
+     * queued, then receive below it.
+     */
+    if (check_boost) {
+        sp.sched_priority = 12;
+        check_boost = __sched_set(0, 0, SCHED_FIFO, &sp) == EOK;
+    }
     check(msg_send_notification(coid, 5, 10, 100) == EOK &&
               msg_send_notification(coid, 5, 10, 100) == EOK &&
               msg_send_notification(coid, 12, 20, 200) == EOK &&
@@ -2775,6 +3457,10 @@ void test_notifications(void)
                                     301) == EOK,
           "notification send queue setup",
           "expected all queued notification sends to succeed");
+    if (check_boost) {
+        sp.sched_priority = 4;
+        check_boost = __sched_set(0, 0, SCHED_FIFO, &sp) == EOK;
+    }
 
     receive_ok = recv_notification(chid, 20, 200,
                                    "notification priority delivery order") == 0;
@@ -2799,6 +3485,7 @@ void test_notifications(void)
     test_connection_send_revoke();
     test_notification_with_queued_sender();
     test_notification_priority_zero();
+    test_notification_priority_clamp();
     test_notification_foreign_cap();
     test_notification_foreign_code();
     test_sigevent_foreign_code();
@@ -2811,6 +3498,7 @@ void test_notifications(void)
     test_disconnect_notice_prio("disconnect notice after refused thread destroy priorities",
                                 "--client-destroy-child");
     test_nfds_race();
+    test_pending_loan_moves_with_channel();
     if (disconnect_under_alloc_failure() == TC_EXIT_SKIP)
         test_skip("disconnect_under_alloc_failure", "fault injection unavailable");
 }

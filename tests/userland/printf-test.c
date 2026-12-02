@@ -1260,13 +1260,119 @@ struct stream_worker {
     int open_errno, read_byte, read_errno, close_errno;
 };
 
+struct connect_error {
+    const char *stage;
+    unsigned attempt;
+    int fd, error;
+};
+
+struct stream_probe {
+    const int *owner;
+    struct connect_error first, last;
+};
+static struct stream_probe probes[POOL_WORKERS];
+
+/* Each live worker registers its thread-local errno address. Only the owner
+ * writes its records. The observer itself uses no libc calls or locks.
+ */
+void __rtmux_test_connect_error(const int *owner, const char *stage,
+                                unsigned attempt, int fd, int error)
+{
+    for (unsigned i = 0; i < POOL_WORKERS; i++) {
+        struct stream_probe *probe = &probes[i];
+        if (__atomic_load_n(&probe->owner, __ATOMIC_RELAXED) == owner) {
+            probe->last = (struct connect_error){stage, attempt, fd, error};
+            if (!probe->first.stage)
+                probe->first = probe->last;
+            return;
+        }
+    }
+}
+
+static struct {
+    unsigned claimed, worker, round;
+    const char *operation;
+    int error, byte;
+    struct connect_error first, last;
+} stream_failure;
+
+static void record_stream_failure(unsigned worker, unsigned round,
+                                  const char *operation, int error, int byte,
+                                  const struct stream_probe *probe)
+{
+    /* First reporter across all workers. Joins publish the winner's detail. */
+    if (__atomic_exchange_n(&stream_failure.claimed, 1, __ATOMIC_RELAXED))
+        return;
+    stream_failure.worker = worker;
+    stream_failure.round = round;
+    stream_failure.operation = operation;
+    stream_failure.error = error;
+    stream_failure.byte = byte;
+    if (probe && probe->first.stage) {
+        stream_failure.first = probe->first;
+        stream_failure.last = probe->last;
+    }
+}
+
+static void check_failed_stream(const char *path, const char *mode,
+                                int expected, const char *stage, const char *name)
+{
+    struct stream_probe *probe = &probes[0];
+    probe->first = probe->last = (struct connect_error){0};
+    __atomic_store_n(&probe->owner, &errno, __ATOMIC_RELAXED);
+    errno = 0;
+    FILE *fp = fopen(path, mode);
+    int error = errno;
+    __atomic_store_n(&probe->owner, NULL, __ATOMIC_RELAXED);
+
+    struct connect_error first = probe->first, last = probe->last;
+    printf("    %s: fopen errno=%d first=%s attempt=%u fd=%d errno=%d "
+           "last=%s attempt=%u fd=%d errno=%d\n",
+           path, error, first.stage ? first.stage : "unobserved", first.attempt,
+           first.fd, first.error, last.stage ? last.stage : "unobserved",
+           last.attempt, last.fd, last.error);
+    int retry = last.attempt == 2 && !strcmp(stage, "send") && first.stage &&
+                !strcmp(first.stage, "send") && first.attempt == 1 &&
+                first.fd >= 0 && first.error == EADDRINUSE;
+    check(!fp && error == expected && last.stage && !strcmp(last.stage, stage) &&
+              (last.attempt == 1 || retry) && last.fd >= 0 && last.error == expected,
+          name, "see fopen detail");
+    if (fp)
+        fclose(fp);
+}
+
+static void test_redirected_stream(void)
+{
+    const char *name = "redirected stream reports the failed connect send";
+    if (geteuid() != 0) {
+        test_skip(name, "proc fd reopen requires root");
+        return;
+    }
+    int fd = open("/dev/zero", O_RDONLY);
+    if (fd == -1) {
+        test_fail(name, "open /dev/zero failed");
+        return;
+    }
+    char path[64];
+    /* The dot sends this reopen through the namespace resolver. */
+    snprintf(path, sizeof path, "/./proc/self/fd/%d", fd);
+    check_failed_stream(path, "r+", EACCES, "redirect-send", name);
+    close(fd);
+}
+
 static void *exercise_stream_slot(void *arg)
 {
     struct stream_worker *worker = arg;
+    struct stream_probe *probe = &probes[worker->index];
+    __atomic_store_n(&probe->owner, &errno, __ATOMIC_RELAXED);
     for (unsigned round = 0; round < POOL_ROUNDS; round++) {
+        probe->first.stage = NULL;
+        errno = 0;
         FILE *fp = fopen("/bin/sh", "r");
         if (!fp) {
             worker->open_errno = errno;
+            record_stream_failure(worker->index, round, "fopen",
+                                  worker->open_errno, 0, probe);
             worker->open_failed++;
             worker->failures++;
             continue;
@@ -1274,6 +1380,7 @@ static void *exercise_stream_slot(void *arg)
         pthread_mutex_lock(&stream_test_lock);
         for (unsigned i = 0; i < POOL_WORKERS; i++) {
             if (open_streams[i] == fp) {
+                record_stream_failure(worker->index, round, "collision", 0, 0, NULL);
                 worker->collided++;
                 worker->failures++;
             }
@@ -1285,6 +1392,8 @@ static void *exercise_stream_slot(void *arg)
         if (byte != 0x7f) {
             worker->read_byte = byte;
             worker->read_errno = errno;
+            record_stream_failure(worker->index, round, "fgetc",
+                                  worker->read_errno, byte, NULL);
             worker->read_failed++;
             worker->failures++;
         }
@@ -1293,10 +1402,13 @@ static void *exercise_stream_slot(void *arg)
         pthread_mutex_unlock(&stream_test_lock);
         if (fclose(fp) != 0) {
             worker->close_errno = errno;
+            record_stream_failure(worker->index, round, "fclose",
+                                  worker->close_errno, 0, NULL);
             worker->close_failed++;
             worker->failures++;
         }
     }
+    __atomic_store_n(&probe->owner, NULL, __ATOMIC_RELAXED);
     return NULL;
 }
 
@@ -1315,6 +1427,10 @@ static void test_stream_pool(void)
     while (count)
         fclose(streams[--count]);
 
+    check_failed_stream("/bin/.printf-test-missing", "r", ENOENT, "send",
+                        "missing stream reports the failed connect send");
+    test_redirected_stream();
+    memset(&stream_failure, 0, sizeof stream_failure);
     struct stream_worker workers[POOL_WORKERS] = {0};
     pthread_t threads[POOL_WORKERS];
     unsigned started = 0, failures = 0;
@@ -1341,6 +1457,24 @@ static void test_stream_pool(void)
         }
         if (workers[i].close_failed)
             sum.close_errno = workers[i].close_errno;
+    }
+    if (stream_failure.claimed) {
+        printf("    first worker failure: worker=%u round=%u op=%s errno=%d",
+               stream_failure.worker, stream_failure.round,
+               stream_failure.operation, stream_failure.error);
+        if (!strcmp(stream_failure.operation, "fgetc"))
+            printf(" byte=%d", stream_failure.byte);
+        putchar('\n');
+        if (stream_failure.first.stage) {
+            struct connect_error first = stream_failure.first;
+            struct connect_error last = stream_failure.last;
+            printf("    connect errors: first=%s attempt=%u fd=%d errno=%d "
+                   "last=%s attempt=%u fd=%d errno=%d\n",
+                   first.stage, first.attempt, first.fd, first.error,
+                   last.stage, last.attempt, last.fd, last.error);
+        } else if (!strcmp(stream_failure.operation, "fopen")) {
+            printf("    no attach or send error observed during fopen\n");
+        }
     }
     snprintf(stream_detail, sizeof stream_detail,
              "started=%u fopen failed=%u (errno %d) collisions=%u fgetc "

@@ -56,14 +56,18 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_SITE_STATUS || op == INJECT_OP_INTR_SELECT_SEEN ||
            op == INJECT_OP_ALLOC_STATUS || op == INJECT_OP_SCHED_SET_STATUS ||
            op == INJECT_OP_SCHED_SET_DISPLACED || op == INJECT_OP_PTE_PROBE ||
-           op == INJECT_OP_MANIP_PARTIAL || op == INJECT_OP_PRIO_SETTLE_STATS ||
-           op == INJECT_OP_XFER_STATS || op == INJECT_OP_RCU_STALL_WAITS ||
+           op == INJECT_OP_BUSY_SETTLE || op == INJECT_OP_MANIP_PARTIAL ||
+           op == INJECT_OP_PRIO_SETTLE_STATS || op == INJECT_OP_XFER_STATS ||
+           op == INJECT_OP_RCU_STALL_WAITS ||
+           op == INJECT_OP_STOP_PARK_READIES ||
            op == INJECT_OP_KPAGE_ZERO_STATUS || op == INJECT_OP_ARM_QUERY ||
            op == INJECT_OP_PIN_COUNT || op == INJECT_OP_BLOCK_RELEASE_SENDER ||
            op == INJECT_OP_REMOTE_REACH || op == INJECT_OP_EXIT_OVERLAPS ||
            op == INJECT_OP_IRQ_HEIR_PASSED || op == INJECT_OP_VALID_THP ||
            op == INJECT_OP_POISON_PROCESS || op == INJECT_OP_STALL_REMOTE_PIN ||
-           op == INJECT_OP_SOUL_GROW_CHECK || op == INJECT_OP_TAKE_RACE;
+           op == INJECT_OP_SOUL_GROW_CHECK ||
+           op == INJECT_OP_COPIER_HOLD_INFO || op == INJECT_OP_WAKE_CLAIM ||
+           op == INJECT_OP_TAKE_RACE;
 }
 
 atomic_ullong inject_spin_state;
@@ -161,6 +165,120 @@ void inject_note_prio_work(void)
                                   memory_order_relaxed);
 }
 
+/* The busy-return sample (BUSY_SETTLE). The boot hart alone advances an armed
+ * sample; the lock, a leaf of the debug class, keeps an arm or a report from
+ * another hart out of a hook in flight.
+ */
+enum { BUSY_OFF, BUSY_ARMED, BUSY_QUEUED, BUSY_GATED, BUSY_RETURNED };
+static struct {
+    unsigned stage;
+    unsigned pid, spinner, server; /* pthread_t values, tid plus one */
+    unsigned preempt;
+    uint64_t queued, settled;
+    bool dispatched;
+} busy;
+static kspinlock_t busy_slock = {
+    .spin.name = "busy_slock",
+    .class_id = LOCK_CLASS_DEBUG,
+    .owner_hart = 0xFF,
+};
+
+static bool busy_is(const thread_t *thp, unsigned tid)
+{
+    return thp->process && (unsigned) thp->process->pid == busy.pid &&
+           thp->tid + 1 == tid;
+}
+
+void inject_busy_queued(const thread_t *srv)
+{
+    if (get_cpunum() != boot_cpunum)
+        return;
+    unsigned long flags = kspinlock_lock_irqsave(&busy_slock);
+    if (busy.stage == BUSY_ARMED && busy_is(srv, busy.server)) {
+        busy.queued = r_time();
+        busy.stage = BUSY_QUEUED;
+    }
+    kspinlock_unlock_irqrestore(&busy_slock, flags);
+}
+
+bool inject_busy_gate(const thread_t *cur)
+{
+    bool take;
+
+    if (get_cpunum() != boot_cpunum)
+        return false;
+    unsigned long flags = kspinlock_lock_irqsave(&busy_slock);
+
+    /* A settle that already ran leaves nothing to sample: what is queued now is
+     * another server's.
+     */
+    take = busy.stage == BUSY_QUEUED && !busy.settled &&
+           busy_is(cur, busy.spinner);
+    if (take) {
+        busy.preempt = pcpu_array[boot_cpunum].pc_pending_preempt_prio;
+        busy.stage = BUSY_GATED;
+    }
+    kspinlock_unlock_irqrestore(&busy_slock, flags);
+    return take;
+}
+
+void inject_busy_return(bool dispatch)
+{
+    unsigned long flags = kspinlock_lock_irqsave(&busy_slock);
+    if (busy.stage == BUSY_GATED) {
+        busy.dispatched = dispatch;
+        busy.stage = BUSY_RETURNED;
+    }
+    kspinlock_unlock_irqrestore(&busy_slock, flags);
+}
+
+void inject_busy_settled(const thread_t *srv)
+{
+    if (get_cpunum() != boot_cpunum)
+        return;
+    unsigned long flags = kspinlock_lock_irqsave(&busy_slock);
+    if (busy.stage >= BUSY_QUEUED && !busy.settled && busy_is(srv, busy.server))
+        busy.settled = r_time();
+    kspinlock_unlock_irqrestore(&busy_slock, flags);
+}
+
+static int busy_settle_op(uint64_t pid, uint64_t tids)
+{
+    unsigned spinner = (unsigned) (tids >> 32), server = (unsigned) tids;
+    unsigned long flags;
+
+    if (pid) {
+        if (pid > INT_MAX || !spinner || !server || spinner == server)
+            return -EINVAL;
+        flags = kspinlock_lock_irqsave(&busy_slock);
+        busy.stage = BUSY_ARMED;
+        busy.pid = (unsigned) pid;
+        busy.spinner = spinner;
+        busy.server = server;
+        busy.preempt = 0;
+        busy.queued = busy.settled = 0;
+        busy.dispatched = false;
+        kspinlock_unlock_irqrestore(&busy_slock, flags);
+        return 0;
+    }
+    flags = kspinlock_lock_irqsave(&busy_slock);
+    bool sampled = busy.stage == BUSY_RETURNED, dispatched = busy.dispatched;
+    unsigned preempt = busy.preempt;
+    uint64_t settled = busy.settled;
+    uint64_t delay = settled ? settled - busy.queued : 0;
+    busy.stage = BUSY_OFF;
+    kspinlock_unlock_irqrestore(&busy_slock, flags);
+
+    uint64_t tick =
+        qtimeptr->cycles_per_sec * qtimeptr->nsec_inc / 1000000000ULL;
+    kprintf(
+        "busy-settle sampled=%u dispatched=%u preempt=%u settled=%u "
+        "delay=%llu tick=%llu\n",
+        sampled, dispatched, preempt, settled != 0, (unsigned long long) delay,
+        (unsigned long long) tick);
+    return sampled && dispatched && settled ? 0 : -ENOENT;
+}
+
 /* The idle hold (PRIO_SETTLE_STATS 4), one word so that a reset and the boot
  * hart's start of a hold cannot interleave: 0 none; IDLE_HOLD_ARMED plus its
  * length in ms while armed; its end in timer cycles once the boot hart began
@@ -253,6 +371,7 @@ static struct {
     atomic_bool done_seen;     /* the last hold ended on its done() */
     atomic_bool finished;      /* the held caller has acted since the arm */
     atomic_int holding;        /* pid + 1 of the process held now, or 0 */
+    atomic_bool arming;        /* an arm is writing the site's state */
 } stall_site[STALL_SITES] = {
     [STALL_LOCK] = {.pid = -1},
     [STALL_LOCK_EARLY] = {.pid = -1},
@@ -289,6 +408,7 @@ static struct {
     [STALL_EXIT_HEIR] = {.pid = -1},
     [STALL_EXIT_FLAG] = {.pid = -1},
     [STALL_VECTOR_GROW] = {.pid = -1},
+    [STALL_LOAN_MATCH] = {.pid = -1},
     [STALL_SEND_LEND] = {.pid = -1},
     [STALL_COPIER] = {.pid = -1},
     [STALL_CHAN_DESTROY] = {.pid = -1},
@@ -298,7 +418,18 @@ static struct {
     [STALL_THREAD_COUNTED] = {.pid = -1},
     [STALL_IRQ_MARK] = {.pid = -1},
     [STALL_REMOTE_PIN] = {.pid = -1},
+    [STALL_DEFERRED_FIRE] = {.pid = -1},
+    [STALL_IMTO_PENDING] = {.pid = -1},
+    [STALL_STOP_PARK] = {.pid = -1},
+    [STALL_STOP_PARKED] = {.pid = -1},
+    [STALL_THREAD_CONT] = {.pid = -1},
+    [STALL_KEYDATA] = {.pid = -1},
     [STALL_CAP_SWEEP] = {.pid = -1},
+    [STALL_REMOTE_END] = {.pid = -1},
+    [STALL_ATTACH_PUBLISH] = {.pid = -1},
+    [STALL_ARM] = {.pid = -1},
+    [STALL_NETCON_READY] = {.pid = -1},
+    [STALL_RUNMASK_MOVE] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -352,10 +483,7 @@ static int inject_net_cred(uint64_t pid, uint64_t coid)
     return ret;
 }
 
-/* NET_VTHREAD: a stopped virtual thread at index vtid, as the service would
- * have one made to act for a remote client's thread. Its soul is the short one
- * (SIZEOF_VTHREAD), and the service channel's destroy frees it.
- */
+/* Publish a stopped virtual sender at the requested service vtid. */
 static int inject_net_vthread(uint64_t pid, uint64_t vtid)
 {
     thread_t *act = get_active_thread(get_cpunum());
@@ -375,27 +503,39 @@ static int inject_net_vthread(uint64_t pid, uint64_t vtid)
     } else if (!(vthp = object_alloc(NULL, &vthread_souls))) {
         ret = ENOMEM;
     } else {
-        memset(vthp, 0, SIZEOF_VTHREAD);
+        memset(vthp, 0, sizeof(struct vthread_soul));
         vthp->type = TYPE_VTHREAD;
         vthp->process = prp;
         vthp->state = STATE_STOPPED;
         vthp->policy = SCHED_FIFO;
         vthread_init_prio((thread_t *) (void *) vthp, act->real_priority);
         vthp->dpp = vthp->orig_dpp = act->dpp;
-        vthp->last_chid = -1;
         vthp->un.remote.vtid = (uint32_t) vtid;
 
-        /* No lock: the remote IPC service's calls and these, one at a time by
-         * contract, are this vector's only mutators.
-         */
-        int at = vector_add_grow(&vthread_vector, vthp, (unsigned) vtid, NULL);
-
-        if (at != (int) vtid) {
-            if (at != -1)
-                (void) vector_rem(&vthread_vector, (unsigned) at);
-            object_free(NULL, &vthread_souls, vthp);
-            ret = EAGAIN;
+        for (;;) {
+            kspinlock_lock(&vthread_slock);
+            if (prp != remote_ipc.prp || !remote_ipc.chp ||
+                __atomic_load_n(&remote_ipc.chp->destroying, __ATOMIC_ACQUIRE))
+                ret = EINVAL;
+            else if (vector_lookup2(&vthread_vector, (unsigned) vtid))
+                ret = EBUSY;
+            else if (vtid < vthread_vector.nentries) {
+                int at = vector_add(&vthread_vector, vthp, (unsigned) vtid);
+                if (at != (int) vtid)
+                    crash(); /* Exact free slot under the writer lock. */
+            } else {
+                kspinlock_unlock(&vthread_slock);
+                if (vector_grow(&vthread_vector, (unsigned) vtid,
+                                &vthread_slock) == 0)
+                    continue;
+                ret = EAGAIN;
+                break;
+            }
+            kspinlock_unlock(&vthread_slock);
+            break;
         }
+        if (ret)
+            object_free(NULL, &vthread_souls, vthp);
     }
     rcu_sched_read_unlock();
     return ret;
@@ -478,6 +618,48 @@ static int inject_pin_count(uint64_t pid, uint64_t arg)
         kspinlock_unlock(&prp->vec_slock);
     }
     rcu_sched_read_unlock();
+    return ret;
+}
+
+/* WAKE_CLAIM: take thread tid's open wait as a waker of kind would. */
+static int inject_wake_claim(uint64_t pid, uint64_t arg)
+{
+    unsigned tid = (unsigned) (arg >> 32), kind = (unsigned) arg;
+    thread_t *thp = NULL;
+    process_t *prp;
+    uint8_t state;
+    int ret = ESRCH;
+
+    _Static_assert(INJECT_WAKE_SLEEP == THREAD_WAIT_SLEEP &&
+                       INJECT_WAKE_INTR == THREAD_WAIT_INTR &&
+                       INJECT_WAKE_COPIER == THREAD_WAIT_COPIER,
+                   "injected wait kinds follow enum thread_wait_kind");
+    if (pid > INT32_MAX || tid == 0 || kind < INJECT_WAKE_SLEEP ||
+        kind > INJECT_WAKE_COPIER)
+        return EINVAL;
+    prp = lookup_pid_rcu((pid_t) pid);
+    if (prp) {
+        kspinlock_lock(&prp->vec_slock);
+        thp = vector_lookup2(&prp->threads, tid - 1);
+        if (!thp || TYPE_MASK(thp->type) != TYPE_THREAD ||
+            thp->tid != tid - 1 || tthread_pin(thp) != EOK)
+            thp = NULL;
+        kspinlock_unlock(&prp->vec_slock);
+    }
+    rcu_sched_read_unlock();
+    if (!thp)
+        return ret;
+    state = __atomic_load_n(&thp->state, __ATOMIC_ACQUIRE);
+    if (state != STATE_NANOSLEEP && state != STATE_INTR) {
+        ret = EAGAIN;
+    } else if (thread_wake_claim_blocked(thp, thread_wake_seq(thp), state,
+                                         (enum thread_wait_kind) kind)) {
+        ready(thp);
+        ret = EOK;
+    } else {
+        ret = EBUSY;
+    }
+    tthread_unpin(thp);
     return ret;
 }
 
@@ -608,6 +790,10 @@ static atomic_uint stall_ready_tid;  /* and the STALL_READY site */
 static atomic_uint stall_switch_tid; /* and the STALL_SWITCH site */
 static atomic_uint stall_timer_tid;  /* and the STALL_TIMER_FIRE site */
 static atomic_uint stall_imto_tid, stall_recheck_tid;
+static atomic_uint stall_deferred_tid; /* and the STALL_DEFERRED_FIRE site */
+static atomic_uint stall_pending_tid;  /* and the STALL_IMTO_PENDING site */
+static atomic_uint stall_park_tid, stall_parked_tid; /* STALL_STOP_PARK(ED) */
+static atomic_uint stall_cont_tid; /* and the STALL_THREAD_CONT site */
 static atomic_uint stall_snapshot_tid;
 
 /* Stand in for the PLIC handler finding thp as its hart's active thread: set
@@ -764,12 +950,75 @@ static bool inject_stall_args_valid(uint64_t pid, uint64_t ms)
     return pid <= INT32_MAX && ms != 0 && ms <= INJECT_SPIN_MAX_MS;
 }
 
-/* Arm a stall at site for pid and ms milliseconds; an errno. */
-static int inject_stall_arm(enum inject_site site, uint64_t pid, uint64_t ms)
+static atomic_uint *inject_arm_tid(unsigned site);
+static connect_t *_Atomic block_release_cop;
+static atomic_uint stall_arm_tid, stall_arm_site; /* the STALL_ARM hold */
+
+/* Arming a site is begin, disarm (both inject_arm_prepare for a single site),
+ * the site's parameters if any, then commit; or abort after begin. Begin
+ * validates and takes the site's arm word, which excludes a concurrent arm
+ * (EBUSY, inject.h), and changes nothing else; an errno. Disarming the previous
+ * arm before any parameter changes keeps a hold from pairing its pid with a tid
+ * or parameter of this one.
+ */
+static int inject_arm_begin(enum inject_site site, uint64_t pid, uint64_t ms)
 {
+    const thread_t *act = get_active_thread(get_cpunum());
+    bool idle = false;
+
     /* A pid past INT32_MAX would truncate to another process's pid below. */
     if (!inject_stall_args_valid(pid, ms))
         return EINVAL;
+    if (!atomic_compare_exchange_strong_explicit(
+            &stall_site[site].arming, &idle, true, memory_order_acquire,
+            memory_order_relaxed))
+        return EBUSY;
+    if (act && site != STALL_ARM &&
+        atomic_load_explicit(&stall_arm_site, memory_order_acquire) == site &&
+        atomic_load_explicit(&stall_arm_tid, memory_order_acquire) ==
+            act->tid + 1)
+        inject_stall_once(STALL_ARM, act->process, NULL);
+    return EOK;
+}
+
+static void inject_arm_disarm(enum inject_site site)
+{
+    atomic_store_explicit(&stall_site[site].pid, -1, memory_order_release);
+}
+
+/* Begin an arm of a single site and disarm its previous arm, before any
+ * parameter of the site changes; an errno.
+ */
+static int inject_arm_prepare(enum inject_site site, uint64_t pid, uint64_t ms)
+{
+    int ret = inject_arm_begin(site, pid, ms);
+
+    if (ret == EOK)
+        inject_arm_disarm(site);
+    return ret;
+}
+
+/* Release the arm word of a begun arm without arming it. */
+static void inject_arm_abort(enum inject_site site)
+{
+    atomic_store_explicit(&stall_site[site].arming, false,
+                          memory_order_release);
+}
+
+/* Arm a begun site for pid and ms milliseconds, and for tid where the site
+ * names a thread (inject_arm_tid), and release its arm word.
+ */
+static void inject_arm_commit(enum inject_site site,
+                              uint64_t pid,
+                              uint64_t ms,
+                              unsigned tid)
+{
+    atomic_uint *tid_word = inject_arm_tid(site);
+
+    if (tid_word)
+        atomic_store_explicit(tid_word, tid, memory_order_release);
+    if (site == STALL_BLOCK_RELEASE)
+        atomic_store_explicit(&block_release_cop, NULL, memory_order_relaxed);
     atomic_store_explicit(&stall_site[site].taken, false, memory_order_relaxed);
     atomic_store_explicit(&stall_site[site].release, false,
                           memory_order_relaxed);
@@ -783,7 +1032,25 @@ static int inject_stall_arm(enum inject_site site, uint64_t pid, uint64_t ms)
                           memory_order_relaxed);
     atomic_store_explicit(&stall_site[site].pid, (int) pid,
                           memory_order_release);
-    return EOK;
+    inject_arm_abort(site);
+}
+
+/* Arm a stall at site with no parameters of its own; an errno. */
+static int inject_stall_arm_tid(enum inject_site site,
+                                uint64_t pid,
+                                uint64_t ms,
+                                unsigned tid)
+{
+    int ret = inject_arm_prepare(site, pid, ms);
+
+    if (ret == EOK)
+        inject_arm_commit(site, pid, ms, tid);
+    return ret;
+}
+
+static int inject_stall_arm(enum inject_site site, uint64_t pid, uint64_t ms)
+{
+    return inject_stall_arm_tid(site, pid, ms, 0);
 }
 
 /* Called from the contended lock path with the chain lock dropped, after the
@@ -1357,6 +1624,14 @@ void inject_thread_create_published(const process_t *prp)
     inject_stall_once(STALL_THREAD_CREATE, prp, NULL);
 }
 
+/* Called by set_runmask once it has readied a calling thread of prp it moved
+ * off this hart.
+ */
+void inject_runmask_move_window(const process_t *prp)
+{
+    inject_stall_once(STALL_RUNMASK_MOVE, prp, NULL);
+}
+
 /* Called by timer_settime with the timer off the wheel and its lock held. */
 void inject_timer_settime_window(const process_t *prp)
 {
@@ -1384,6 +1659,46 @@ void inject_notification_lend_window(void)
 void inject_send_handoff_window(const process_t *prp)
 {
     inject_stall_once(STALL_SEND_HANDOFF, prp, NULL);
+}
+
+/* Called by a send for a virtual thread, from a thread of prp, once it has
+ * readied the receiver it handed the message to.
+ */
+static atomic_uint netcon_window_hart; /* 1 + the hart that took the hold */
+
+/* A hold that expired on its own is not marked: the test may not have armed
+ * what it watches for by then.
+ */
+void inject_netcon_ready_window(const process_t *prp)
+{
+    if (inject_stall_until(STALL_NETCON_READY, prp, NULL, NULL) &&
+        atomic_load_explicit(&stall_site[STALL_NETCON_READY].released_seen,
+                             memory_order_relaxed))
+        atomic_store_explicit(&netcon_window_hart, get_cpunum() + 1,
+                              memory_order_relaxed);
+}
+
+/* Called by a reply, error or channel destroy of a thread of prp before it ends
+ * a virtual thread's send.
+ */
+void inject_remote_end_window(const process_t *prp)
+{
+    inject_stall_once(STALL_REMOTE_END, prp, NULL);
+}
+
+/* The send that took the hold is past the old arm (INJECT_SITE_NETCON_PASSED);
+ * the hart runs it from the window to here without a switch.
+ */
+void inject_netcon_ready_passed(void)
+{
+    unsigned hart = get_cpunum() + 1;
+
+    if (atomic_load_explicit(&netcon_window_hart, memory_order_relaxed) ==
+        hart) {
+        atomic_store_explicit(&netcon_window_hart, 0, memory_order_relaxed);
+        atomic_store_explicit(&stall_site[STALL_NETCON_READY].finished, true,
+                              memory_order_release);
+    }
 }
 
 /* How many thread exits of a held process overlapped its hold (EXIT_OVERLAPS):
@@ -1556,6 +1871,16 @@ void inject_remote_pin_window(const process_t *act_prp, const process_t *srv)
         &remote_pin_seen, &armed,
         armed | (inject_remote_pin_freed((void *) srv) ? 2u : 1u),
         memory_order_release, memory_order_relaxed);
+}
+
+void inject_attach_publish_window(const process_t *prp)
+{
+    inject_stall_once(STALL_ATTACH_PUBLISH, prp, NULL);
+}
+
+void inject_keydata_window(const process_t *prp)
+{
+    inject_stall_once(STALL_KEYDATA, prp, NULL);
 }
 
 /* FAIL_NEXT_CRED_ALLOC: the pid armed (-1: none). */
@@ -1777,6 +2102,19 @@ void inject_send_lend_window(const process_t *prp)
     inject_stall_once(STALL_SEND_LEND, prp, NULL);
 }
 
+static atomic_uint loan_match_chid;
+
+void inject_loan_match_window(const channel_t *chp)
+{
+    if (!intr_get() || in_interrupt()) /* not a kernel call */
+        return;
+    thread_t *act = get_active_thread(get_cpunum());
+    if (act && act->process == chp->process &&
+        (unsigned) chp->chid ==
+            atomic_load_explicit(&loan_match_chid, memory_order_acquire))
+        inject_stall_once(STALL_LOAN_MATCH, chp->process, NULL);
+}
+
 /* Called by a thread taking a pending stop, before it publishes the stop. */
 void inject_stop_window(const thread_t *thp)
 {
@@ -1787,8 +2125,14 @@ void inject_stop_window(const thread_t *thp)
  * found in STATE_REPLY with a NULL blocked_on while still linked on a channel's
  * reply queue. Each IPC_BLK() site records who touched the thread last, so the
  * hang dump can name the writer. Lock-free and lossy by design: a slot being
- * rewritten when the dump reads it is just noise.
+ * rewritten when the dump reads it is just noise. Both event records keep the
+ * whole of thread_t.internal_flags.
  */
+#define ITF_RECORDED(ev)                                         \
+    _Static_assert(sizeof(((struct ev *) 0)->itf) ==             \
+                       sizeof(((thread_t *) 0)->internal_flags), \
+                   "struct " #ev " truncates internal_flags")
+
 struct ipc_blk_ev {
     uint64_t t;
     const char *file;
@@ -1797,8 +2141,9 @@ struct ipc_blk_ev {
     int line;
     unsigned char cpu;
     unsigned char state;
-    unsigned short itf;
+    int_fl_t itf;
 };
+ITF_RECORDED(ipc_blk_ev);
 
 #define IPC_BLK_RING 2048
 struct ipc_blk_ev ipc_blk_ring[IPC_BLK_RING];
@@ -1983,18 +2328,24 @@ void inject_xfer_peek(const thread_t *act)
     inject_xfer_note(act, INJECT_XFER_PEEKS);
 }
 
-/* The STALL_COPIER hold, whose state copier_hold_slock guards (all but the
- * copier's own hand-off, copier_hold_pending): an arm, the copier taking the
- * hold (inject_copier_hold_begin, under msg_copy_slock in the section that
- * queues the job again), a destroy reporting its give-up of a job
+/* The STALL_COPIER hold, whose state copier_hold_slock guards: an arm, the
+ * copier taking the hold (inject_copier_hold_begin, under msg_copy_slock in the
+ * section that queues the job again), a destroy reporting its give-up of a job
  * (inject_copier_cancelled, under msg_copy_slock at detach), a release, and the
- * spin's own decision to end. Each is one critical section, so they happen in
- * one order: a hold is taken only from the arm that is current, an arm is
- * refused while a hold is on, a release ends only the hold it finds, and a
- * give-up counts only if it comes while the hold is on, before its time is up
- * or it is released. copier_held, the held job's receiver, is compared and
- * never dereferenced. The lock is a leaf of the debug class, taken under
- * msg_copy_slock or with no lock held.
+ * copier's own check that its time is up (inject_copier_held). Each is one
+ * critical section, so they happen in one order: a hold is taken only from the
+ * arm that is current, an arm is refused while a hold is on, a release ends
+ * only the hold it finds, and a give-up counts only if it comes while the hold
+ * is on, before its time is up or it is released. copier_held, the held job's
+ * receiver, is compared and never dereferenced. The lock is a leaf of the debug
+ * class, taken under msg_copy_slock or with no lock held.
+ *
+ * The hold does not spin in the copier's kernel call: a hart spinning there for
+ * seconds keeps the threads queued on it from running until an idle hart they
+ * may use takes them, and the test's own threads, which must run while the job
+ * is held, could wait out the whole hold that way. The copier's calls instead
+ * leave the held job queued and yield while the hold is on, at the priority its
+ * jobs lend it: the held job's, which is that of the threads the test runs.
  */
 static kspinlock_t copier_hold_slock = {
     .spin.name = "copier_hold_slock",
@@ -2005,36 +2356,64 @@ static bool copier_holding;         /* a hold is on */
 static bool copier_hold_cancelled;  /* the last one ended on a give-up */
 static const thread_t *copier_held; /* its job's receiver */
 static uint64_t copier_hold_end;    /* when its time is up */
-/* Set by inject_copier_hold_begin and consumed by inject_copier_hold, outside
- * the lock: both run in the one msg copier thread, in the same kernel call, so
- * the hand-off needs no more than that.
+/* For COPIER_HOLD_INFO: when the last hold began and ended, and how it ended
+ * (INJECT_COPIER_HOLD_*); none was taken since the arm while began is 0.
  */
-static atomic_bool copier_hold_pending;
+static uint64_t copier_hold_began, copier_hold_ended;
+static int copier_hold_how;
+static bool copier_hold_ran_out; /* a time-up end not yet reported */
 static atomic_uint diag_copier_polls;
 static atomic_int diag_copier_last;
 
+/* Under copier_hold_slock: the hold that is on ends at time at, the way how. */
+static void copier_hold_stop(int how, uint64_t at)
+{
+    copier_holding = false;
+    copier_hold_ended = at;
+    copier_hold_how = how;
+}
+
+/* Under copier_hold_slock, first thing in each section that looks at the hold,
+ * with now the section's one reading of the clock: a hold whose time is up
+ * ends, at its deadline, whichever section sees it first.
+ */
+static void copier_hold_expire_locked(uint64_t now)
+{
+    if (copier_holding && now >= copier_hold_end) {
+        copier_hold_stop(INJECT_COPIER_HOLD_TIME_UP, copier_hold_end);
+        copier_hold_ran_out = true;
+        atomic_store_explicit(&stall_site[STALL_COPIER].released_seen, false,
+                              memory_order_release);
+    }
+}
+
 /* Called by the msg copier under msg_copy_slock as it queues the job of
  * receiver rcv again between two steps, its sender of process pid: take the
- * hold if it is armed for pid. inject_copier_hold spins in it once that lock is
- * dropped.
+ * hold if it is armed for pid.
  */
 void inject_copier_hold_begin(pid_t pid, const thread_t *rcv)
 {
     kspinlock_lock(&copier_hold_slock);
     if (!copier_holding &&
         inject_stall_claim_pid(STALL_COPIER, pid, &copier_hold_end)) {
+        /* The claim's own reading of the clock: the deadline less the length,
+         * which only an arm changes, under this lock.
+         */
+        copier_hold_began =
+            copier_hold_end -
+            (uint64_t) atomic_load_explicit(&stall_site[STALL_COPIER].ms,
+                                            memory_order_relaxed) *
+                (qtimeptr->cycles_per_sec / 1000);
         copier_holding = true;
         copier_held = rcv;
+        copier_hold_how = INJECT_COPIER_HOLD_ON;
         atomic_store_explicit(&diag_copier_polls, 0, memory_order_relaxed);
 
         /* Holding before it is seen taken: the destroy the test starts once it
          * sees the hold must find it on.
          */
-        atomic_fetch_or_explicit(&stall_harts, 1ULL << get_cpunum(),
-                                 memory_order_release);
         atomic_store_explicit(&stall_site[STALL_COPIER].taken, true,
                               memory_order_release);
-        atomic_store_explicit(&copier_hold_pending, true, memory_order_relaxed);
     }
     kspinlock_unlock(&copier_hold_slock);
 }
@@ -2045,10 +2424,14 @@ void inject_copier_hold_begin(pid_t pid, const thread_t *rcv)
  */
 void inject_copier_cancelled(const thread_t *rcv)
 {
+    uint64_t now;
+
     kspinlock_lock(&copier_hold_slock);
+    now = r_time();
+    copier_hold_expire_locked(now);
     if (copier_holding && copier_held == rcv) {
-        copier_holding = false;
-        copier_hold_cancelled = r_time() < copier_hold_end;
+        copier_hold_cancelled = true;
+        copier_hold_stop(INJECT_COPIER_HOLD_CANCELLED, now);
         atomic_store_explicit(&stall_site[STALL_COPIER].released_seen, false,
                               memory_order_release);
     }
@@ -2060,55 +2443,44 @@ void inject_copier_cancelled(const thread_t *rcv)
  */
 static void inject_copier_release(void)
 {
+    uint64_t now;
+
     kspinlock_lock(&copier_hold_slock);
+    now = r_time();
+    copier_hold_expire_locked(now);
     atomic_store_explicit(&stall_site[STALL_COPIER].release, true,
                           memory_order_release);
     atomic_store_explicit(&stall_site[STALL_COPIER].pid, -1,
                           memory_order_release);
     if (copier_holding) {
-        copier_holding = false;
+        copier_hold_stop(INJECT_COPIER_HOLD_RELEASED, now);
         atomic_store_explicit(&stall_site[STALL_COPIER].released_seen, true,
                               memory_order_release);
     }
     kspinlock_unlock(&copier_hold_slock);
 }
 
-/* Called by the msg copier with msg_copy_slock dropped after a requeue: spin in
- * the hold inject_copier_hold_begin took, if it took one, until the job is
- * given up, the hold is released, or its time is up.
+/* Called by the msg copier at the start of each of its calls: whether a hold is
+ * on, in which case the call takes no job. A hold whose time is up ends here.
  */
-void inject_copier_hold(void)
+bool inject_copier_held(void)
 {
-    bool on = true;
+    bool on, ran_out;
 
-    if (!atomic_exchange_explicit(&copier_hold_pending, false,
-                                  memory_order_relaxed))
-        return;
-    inject_spin_begin();
-    while (on) {
-        bool timed_out = false;
-
-        kspinlock_lock(&copier_hold_slock);
-        if (copier_holding && r_time() >= copier_hold_end) {
-            timed_out = true;
-            copier_holding = false;
-            atomic_store_explicit(&stall_site[STALL_COPIER].released_seen,
-                                  false, memory_order_release);
-        }
-        on = copier_holding;
-        kspinlock_unlock(&copier_hold_slock);
-        if (timed_out) {
-            kprintf(
-                "DIAG copier taken=%d polls=%u last=%d\n",
+    kspinlock_lock(&copier_hold_slock);
+    copier_hold_expire_locked(r_time());
+    on = copier_holding;
+    ran_out = copier_hold_ran_out;
+    copier_hold_ran_out = false;
+    kspinlock_unlock(&copier_hold_slock);
+    if (ran_out) {
+        kprintf("DIAG copier taken=%d polls=%u last=%d\n",
                 (int) atomic_load(&stall_site[STALL_COPIER].taken),
                 atomic_load_explicit(&diag_copier_polls, memory_order_relaxed),
                 atomic_load_explicit(&diag_copier_last, memory_order_relaxed));
-            inject_diag_dump("copier hold ran out");
-        }
+        inject_diag_dump("copier hold ran out");
     }
-    inject_spin_end();
-    atomic_fetch_and_explicit(&stall_harts, ~(1ULL << get_cpunum()),
-                              memory_order_release);
+    return on;
 }
 
 /* Arm STALL_COPIER. Refused (EINVAL) with nothing changed for arguments
@@ -2116,15 +2488,42 @@ void inject_copier_hold(void)
  */
 static int inject_copier_arm(uint64_t pid, uint64_t ms)
 {
-    int ret = EBUSY;
+    /* The arm word first: a STALL_ARM hold must not spin under the lock. */
+    int ret = inject_arm_begin(STALL_COPIER, pid, ms);
 
-    if (!inject_stall_args_valid(pid, ms))
-        return EINVAL;
+    if (ret != EOK)
+        return ret;
     kspinlock_lock(&copier_hold_slock);
-    if (!copier_holding) {
+    copier_hold_expire_locked(r_time());
+    if (copier_holding) {
+        ret = EBUSY;
+        inject_arm_abort(STALL_COPIER);
+    } else {
+        inject_arm_disarm(STALL_COPIER);
         copier_hold_cancelled = false;
         copier_held = NULL;
-        ret = inject_stall_arm(STALL_COPIER, pid, ms);
+        copier_hold_how = INJECT_COPIER_HOLD_ON;
+        copier_hold_began = 0;
+        inject_arm_commit(STALL_COPIER, pid, ms, 0);
+    }
+    kspinlock_unlock(&copier_hold_slock);
+    return ret;
+}
+
+/* COPIER_HOLD_INFO: one snapshot of the last hold. */
+static int inject_copier_hold_info(void)
+{
+    uint64_t now, ticks;
+    int ret = INJECT_COPIER_HOLD_NONE;
+
+    kspinlock_lock(&copier_hold_slock);
+    now = r_time();
+    copier_hold_expire_locked(now);
+    if (copier_hold_began) {
+        ticks = (copier_holding ? now : copier_hold_ended) - copier_hold_began;
+        ret = (int) (ticks / (qtimeptr->cycles_per_sec / 1000)) *
+                  INJECT_COPIER_HOLD_HOWS +
+              copier_hold_how;
     }
     kspinlock_unlock(&copier_hold_slock);
     return ret;
@@ -2200,6 +2599,280 @@ void inject_timer_fire_stall(thread_t *thp, const uint32_t *wait_seq)
     inject_spin_end();
     atomic_fetch_and_explicit(&stall_harts, ~(1ULL << get_cpunum()),
                               memory_order_release);
+}
+
+/* The wait a deferred fire names, and its thread. */
+struct deferred_fire_wait {
+    thread_t *thp;
+    uint32_t seq;
+};
+
+/* DEFERRED_FIRE_RETURNED: the receive the fire names has returned to its caller
+ * since the arm.
+ */
+static atomic_bool deferred_returned;
+
+/* Whether the thread has left that wait and is published in a receive again.
+ * The wake counts the wait before it takes the thread out of it, so only the
+ * caller's word that the receive returned tells a receive seen now from that
+ * one.
+ */
+static bool inject_deferred_fire_past(void *arg)
+{
+    const struct deferred_fire_wait *w = arg;
+
+    return atomic_load_explicit(&deferred_returned, memory_order_acquire) &&
+           thread_wake_seq(w->thp) != w->seq &&
+           __atomic_load_n(&w->thp->state, __ATOMIC_ACQUIRE) == STATE_RECEIVE &&
+           !(__atomic_load_n(&w->thp->internal_flags, __ATOMIC_ACQUIRE) &
+             RTMUX_ITF_WAIT_PENDING);
+}
+
+/* Called by timeout_deferred_fire between its last look at thp's timeout and
+ * the delivery of the captured fire.
+ *
+ * Returns whether it held.
+ */
+bool inject_deferred_fire_stall(thread_t *thp, uint32_t wait_seq)
+{
+    struct deferred_fire_wait w = {.thp = thp, .seq = wait_seq};
+
+    if (thp->tid + 1 !=
+            atomic_load_explicit(&stall_deferred_tid, memory_order_acquire) ||
+        !thp->process)
+        return false;
+    return inject_stall_pred(STALL_DEFERRED_FIRE, thp->process->pid, NULL, NULL,
+                             inject_deferred_fire_past, &w);
+}
+
+/* Called once the held fire has been delivered. */
+void inject_deferred_fire_done(void)
+{
+    atomic_store_explicit(&stall_site[STALL_DEFERRED_FIRE].finished, true,
+                          memory_order_release);
+}
+
+/* DEBUG_PINS: the process FILL holds pins on, and how many. pins_busy admits
+ * one FILL until its GIVE; pins_pid, nonzero while there are pins to return, is
+ * published after the other two.
+ */
+static atomic_bool pins_busy;
+static atomic_uint pins_pid;
+static process_t *pins_prp;
+static unsigned pins_held;
+
+/* Take every pin process_pin() still grants on prp. Returns how many. */
+static unsigned inject_take_pins(process_t *prp)
+{
+    unsigned count = __atomic_load_n(&prp->pin_count, __ATOMIC_RELAXED);
+
+    while (count < PROCESS_PIN_LIMIT &&
+           !__atomic_compare_exchange_n(&prp->pin_count, &count,
+                                        PROCESS_PIN_LIMIT, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED))
+        ;
+    return count < PROCESS_PIN_LIMIT ? PROCESS_PIN_LIMIT - count : 0;
+}
+
+/* GIVE returns exactly what FILL took, to the process it took it from: those
+ * pins keep it from being freed, though its pid may be gone by then. A FILL
+ * that finds none to take fails, as it would hold nothing.
+ */
+static int inject_debug_pins(uint64_t pid, uint64_t mode)
+{
+    process_t *prp;
+    int ret = ESRCH;
+
+    if (pid > INT32_MAX || mode > INJECT_PINS_GIVE)
+        return EINVAL;
+    if (mode == INJECT_PINS_GIVE) {
+        unsigned filled = (unsigned) pid;
+
+        /* Claimed before the process is touched: until a GIVE has dropped them,
+         * the pins keep it.
+         */
+        if (!filled || !atomic_compare_exchange_strong(&pins_pid, &filled, 0))
+            return ESRCH;
+        prp = pins_prp;
+        (void) __atomic_fetch_sub(&prp->pin_count, pins_held, __ATOMIC_RELEASE);
+        atomic_store_explicit(&pins_busy, false, memory_order_release);
+        return EOK;
+    }
+    if (atomic_exchange(&pins_busy, true))
+        return EBUSY;
+    prp = lookup_pid_rcu((pid_t) pid);
+    if (prp) {
+        pins_held = inject_take_pins(prp);
+        if (pins_held) {
+            pins_prp = prp;
+            atomic_store_explicit(&pins_pid, (unsigned) pid,
+                                  memory_order_release);
+            ret = EOK;
+        } else
+            ret = EAGAIN;
+    }
+    rcu_read_unlock(&process_rcu);
+    if (ret != EOK)
+        atomic_store_explicit(&pins_busy, false, memory_order_release);
+    return ret;
+}
+
+/* For each of STALL_STOP_PARK and STALL_STOP_PARKED: the thread its last arm
+ * named, as pid << 32 | tid, and how often a wake readied that thread from
+ * STATE_STOPPED.
+ */
+static struct stop_park_probe {
+    atomic_ullong target;
+    atomic_uint readies;
+} stop_park_probe[2];
+
+/* The thread a continue last waited for while a hart parked it. A waiting
+ * continue notes it on every pass, so a new arm may clear it under a hold.
+ */
+static const thread_t *_Atomic stop_waited;
+
+static unsigned long long inject_stop_park_key(const thread_t *thp)
+{
+    return thp->process
+               ? (unsigned long long) thp->process->pid << 32 | (thp->tid + 1)
+               : 0;
+}
+
+static bool inject_stop_park_continued(void *arg)
+{
+    return atomic_load_explicit(&stop_waited, memory_order_acquire) == arg;
+}
+
+/* Called by a thread's ready path between its look at a pending stop and the
+ * store of STATE_STOPPED, and again after the store (parked). Ends once a
+ * continue of the thread waits for this hart.
+ */
+void inject_stop_park_stall(thread_t *thp, bool parked)
+{
+    enum inject_site site = parked ? STALL_STOP_PARKED : STALL_STOP_PARK;
+    atomic_uint *tid = parked ? &stall_parked_tid : &stall_park_tid;
+
+    if (thp->tid + 1 != atomic_load_explicit(tid, memory_order_acquire) ||
+        !thp->process)
+        return;
+    (void) inject_stall_pred(site, thp->process->pid, NULL, NULL,
+                             inject_stop_park_continued, thp);
+}
+
+/* Called on each pass of a continue waiting for a hart that parks thp. */
+void inject_note_stop_waited(const thread_t *thp)
+{
+    atomic_store_explicit(&stop_waited, thp, memory_order_release);
+}
+
+/* Called by a wake past its last return that leaves thp off a run queue, so
+ * each count from STATE_STOPPED is one insertion of a stopped thread.
+ */
+void inject_note_stop_ready(const thread_t *thp)
+{
+    if (thp->state != STATE_STOPPED)
+        return;
+    for (int i = 0; i < 2; i++)
+        if (inject_stop_park_key(thp) ==
+            atomic_load_explicit(&stop_park_probe[i].target,
+                                 memory_order_acquire))
+            atomic_fetch_add_explicit(&stop_park_probe[i].readies, 1,
+                                      memory_order_relaxed);
+}
+
+static int inject_stall_stop_park(enum inject_site site,
+                                  uint64_t pid,
+                                  uint64_t arg1)
+{
+    struct stop_park_probe *probe = &stop_park_probe[site == STALL_STOP_PARKED];
+    unsigned tid = (unsigned) (arg1 >> 32);
+    int ret = inject_arm_prepare(site, pid, (uint32_t) arg1);
+
+    if (ret != EOK)
+        return ret;
+    atomic_store_explicit(&stop_waited, NULL, memory_order_relaxed);
+    atomic_store_explicit(&probe->readies, 0, memory_order_relaxed);
+    atomic_store_explicit(&probe->target, pid << 32 | tid,
+                          memory_order_release);
+    inject_arm_commit(site, pid, (uint32_t) arg1, tid);
+    return EOK;
+}
+
+/* The process whose thread's continue STALL_THREAD_CONT holds, and whether a
+ * stop request for any thread of it has arrived since the arm. Any thread: a
+ * process stop requests its threads in turn, and waits at the first for the
+ * lock the held continue has.
+ */
+static const process_t *_Atomic cont_held;
+static atomic_bool cont_stop_seen;
+
+/* The predicate of that hold: it only marks whose continue is held. */
+static bool inject_cont_holding(void *arg)
+{
+    atomic_store_explicit(&cont_held, arg, memory_order_release);
+    return false;
+}
+
+/* Called by a continue that holds thread_stop_slock and has found the process
+ * of thp not stopped, before it takes anything off thp.
+ */
+void inject_thread_cont_stall(thread_t *thp)
+{
+    if (thp->tid + 1 !=
+            atomic_load_explicit(&stall_cont_tid, memory_order_acquire) ||
+        !thp->process)
+        return;
+    if (inject_stall_pred(STALL_THREAD_CONT, thp->process->pid, NULL, NULL,
+                          inject_cont_holding, thp->process))
+        atomic_store_explicit(&cont_held, NULL, memory_order_release);
+}
+
+/* Called by a stop request for thp before it takes thread_stop_slock. */
+void inject_note_stop_request(const thread_t *thp)
+{
+    if (thp->process &&
+        atomic_load_explicit(&cont_held, memory_order_acquire) == thp->process)
+        atomic_store_explicit(&cont_stop_seen, true, memory_order_release);
+}
+
+static int inject_stall_thread_cont(uint64_t pid, uint64_t arg1)
+{
+    int ret = inject_arm_prepare(STALL_THREAD_CONT, pid, (uint32_t) arg1);
+
+    if (ret != EOK)
+        return ret;
+    atomic_store_explicit(&cont_stop_seen, false, memory_order_relaxed);
+    inject_arm_commit(STALL_THREAD_CONT, pid, (uint32_t) arg1,
+                      (unsigned) (arg1 >> 32));
+    return EOK;
+}
+
+/* The sender a receive last bounced while its WAIT_PENDING bit was set. */
+static const thread_t *_Atomic imto_pending_seen;
+
+void inject_note_imto_pending(const thread_t *sender)
+{
+    atomic_store_explicit(&imto_pending_seen, sender, memory_order_release);
+}
+
+static bool inject_imto_pending_waited(void *arg)
+{
+    return atomic_load_explicit(&imto_pending_seen, memory_order_acquire) ==
+           arg;
+}
+
+/* Called by a send on a local channel between queueing its sender and making it
+ * unready, WAIT_PENDING still set.
+ */
+void inject_imto_pending_stall(thread_t *sender)
+{
+    if (sender->tid + 1 !=
+            atomic_load_explicit(&stall_pending_tid, memory_order_acquire) ||
+        !sender->process)
+        return;
+    atomic_store_explicit(&imto_pending_seen, NULL, memory_order_relaxed);
+    (void) inject_stall_pred(STALL_IMTO_PENDING, sender->process->pid, NULL,
+                             NULL, inject_imto_pending_waited, sender);
 }
 
 /* Called on the hart of thp, still its current thread, before the hart switches
@@ -2402,7 +3075,9 @@ static int inject_pte(unsigned op, uint64_t pid, uint64_t va, int *probedp)
     return ret;
 }
 
-/* Diagnostic mapping for tid-keyed arms; called only by ARM_QUERY. */
+/* The tid word of a tid-keyed arm, for the arm and ARM_QUERY; NULL for a site
+ * that names no thread.
+ */
 static atomic_uint *inject_arm_tid(unsigned site)
 {
     switch (site) {
@@ -2426,6 +3101,16 @@ static atomic_uint *inject_arm_tid(unsigned site)
         return &stall_send_pick_tid;
     case STALL_IMTO_BOUNCE:
         return &stall_imto_tid;
+    case STALL_DEFERRED_FIRE:
+        return &stall_deferred_tid;
+    case STALL_IMTO_PENDING:
+        return &stall_pending_tid;
+    case STALL_STOP_PARK:
+        return &stall_park_tid;
+    case STALL_STOP_PARKED:
+        return &stall_parked_tid;
+    case STALL_THREAD_CONT:
+        return &stall_cont_tid;
     case STALL_BLOCK_RECHECK:
         return &stall_recheck_tid;
     case STALL_INJECT_SNAPSHOT:
@@ -2504,7 +3189,8 @@ void kext_debug_inject(void *data)
         break;
     }
     case INJECT_OP_FAIL_NEXT_ALLOC:
-        if (arg0 >= KSTAT_SOUL_COUNT) {
+        /* A pid past INT32_MAX would truncate to another process's pid. */
+        if (arg0 >= KSTAT_SOUL_COUNT || arg1 > INT32_MAX) {
             ret = EINVAL;
             break;
         }
@@ -2544,6 +3230,9 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_TAKE_RACE:
         ret = inject_take_race_arm(arg0, arg1);
+        break;
+    case INJECT_OP_WAKE_CLAIM:
+        ret = inject_wake_claim(arg0, arg1);
         break;
     case INJECT_OP_INTR_SELECT_SEEN:
         ret = atomic_exchange_explicit(&intr_select_seen, 0,
@@ -2598,10 +3287,13 @@ void kext_debug_inject(void *data)
             ret = EINVAL;
             break;
         }
+        ret = inject_arm_prepare(STALL_KPAGE_ZERO, arg0, 1);
+        if (ret != EOK)
+            break;
         atomic_store_explicit(&kpage_zero_thr, NULL, memory_order_relaxed);
         atomic_store_explicit(&kpage_zero_us, us, memory_order_relaxed);
         atomic_store_explicit(&kpage_zero_left, count, memory_order_relaxed);
-        ret = inject_stall_arm(STALL_KPAGE_ZERO, arg0, 1);
+        inject_arm_commit(STALL_KPAGE_ZERO, arg0, 1, 0);
         break;
     }
     case INJECT_OP_FAIL_KPAGE_ZERO:
@@ -2627,35 +3319,49 @@ void kext_debug_inject(void *data)
             : op == INJECT_OP_STALL_BLOCK_RELEASE ? STALL_BLOCK_RELEASE
                                                   : STALL_TIMEOUT_START;
 
-        if (!inject_stall_args_valid(arg0, (uint32_t) arg1)) {
-            ret = EINVAL;
-            break;
-        }
-        if (site == STALL_BLOCK_RELEASE)
-            atomic_store_explicit(&block_release_cop, NULL,
-                                  memory_order_relaxed);
-        atomic_store_explicit(inject_arm_tid(site), (unsigned) (arg1 >> 32),
-                              memory_order_release);
-        ret = inject_stall_arm(site, arg0, (uint32_t) arg1);
+        ret = inject_stall_arm_tid(site, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
         break;
     }
     case INJECT_OP_STALL_SNAPSHOT:
-        if ((arg1 >> 32) == 0 ||
-            !inject_stall_args_valid(arg0, (uint32_t) arg1)) {
+        if ((arg1 >> 32) == 0) {
             ret = EINVAL;
             break;
         }
-        atomic_store_explicit(&stall_snapshot_tid, (unsigned) (arg1 >> 32),
+        ret = inject_stall_arm_tid(STALL_INJECT_SNAPSHOT, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
+        break;
+    case INJECT_OP_STALL_ARM:
+        if ((uint32_t) arg1 >= STALL_SITES || (uint32_t) arg1 == STALL_ARM ||
+            (arg1 >> 32) == 0) {
+            ret = EINVAL;
+            break;
+        }
+        ret = inject_arm_prepare(STALL_ARM, arg0, INJECT_SPIN_MAX_MS);
+        if (ret != EOK)
+            break;
+        atomic_store_explicit(&stall_arm_site, (uint32_t) arg1,
+                              memory_order_relaxed);
+        atomic_store_explicit(&stall_arm_tid, (unsigned) (arg1 >> 32),
                               memory_order_release);
-        ret = inject_stall_arm(STALL_INJECT_SNAPSHOT, arg0, (uint32_t) arg1);
+        inject_arm_commit(STALL_ARM, arg0, INJECT_SPIN_MAX_MS, 0);
+        break;
+    case INJECT_OP_STALL_RUNMASK_MOVE:
+        ret = inject_stall_arm(STALL_RUNMASK_MOVE, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_REMOTE_END:
+        ret = inject_stall_arm(STALL_REMOTE_END, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_NETCON_READY:
+        ret = inject_stall_arm(STALL_NETCON_READY, arg0, arg1);
         break;
     case INJECT_OP_STALL_THREAD_CREATE:
-        if (inject_stall_args_valid(arg0, arg1)) {
-            atomic_store_explicit(&exit_overlaps, 0, memory_order_relaxed);
-            atomic_store_explicit(&create_held_valid_thp, -1,
-                                  memory_order_relaxed);
-        }
-        ret = inject_stall_arm(STALL_THREAD_CREATE, arg0, arg1);
+        ret = inject_arm_prepare(STALL_THREAD_CREATE, arg0, arg1);
+        if (ret != EOK)
+            break;
+        atomic_store_explicit(&exit_overlaps, 0, memory_order_relaxed);
+        atomic_store_explicit(&create_held_valid_thp, -1, memory_order_relaxed);
+        inject_arm_commit(STALL_THREAD_CREATE, arg0, arg1, 0);
         break;
     case INJECT_OP_STALL_TIMER_SETTIME:
         ret = inject_stall_arm(STALL_TIMER_SETTIME, arg0, arg1);
@@ -2670,14 +3376,18 @@ void kext_debug_inject(void *data)
         ret = inject_stall_arm(STALL_SEND_HANDOFF, arg0, arg1);
         break;
     case INJECT_OP_STALL_EXIT_HEIR:
-    case INJECT_OP_STALL_THREAD_COUNTED:
-        if (inject_stall_args_valid(arg0, arg1))
-            atomic_store_explicit(&exit_overlaps, 0, memory_order_relaxed);
-        ret = inject_stall_arm(op == INJECT_OP_STALL_EXIT_HEIR
-                                   ? STALL_EXIT_HEIR
-                                   : STALL_THREAD_COUNTED,
-                               arg0, arg1);
+    case INJECT_OP_STALL_THREAD_COUNTED: {
+        enum inject_site site = op == INJECT_OP_STALL_EXIT_HEIR
+                                    ? STALL_EXIT_HEIR
+                                    : STALL_THREAD_COUNTED;
+
+        ret = inject_arm_prepare(site, arg0, arg1);
+        if (ret != EOK)
+            break;
+        atomic_store_explicit(&exit_overlaps, 0, memory_order_relaxed);
+        inject_arm_commit(site, arg0, arg1, 0);
         break;
+    }
     case INJECT_OP_IRQ_HEIR_PASSED:
         if (arg0 > INT32_MAX) {
             ret = -EINVAL;
@@ -2745,12 +3455,17 @@ void kext_debug_inject(void *data)
         ret = inject_stall_arm(STALL_FORCE_JOIN, arg0, arg1);
         break;
     case INJECT_OP_STALL_EXIT_FLAG:
-        /* Both or neither: validate the pair before arming either. */
-        if (!inject_stall_args_valid(arg0, arg1 & 0xffffffffU) ||
-            !inject_stall_args_valid(arg0, arg1 >> 32)) {
-            ret = EINVAL;
+        /* Both or neither: begin both before changing either. */
+        ret = inject_arm_begin(STALL_VECTOR_GROW, arg0, arg1 >> 32);
+        if (ret != EOK)
+            break;
+        ret = inject_arm_begin(STALL_EXIT_FLAG, arg0, arg1 & 0xffffffffU);
+        if (ret != EOK) {
+            inject_arm_abort(STALL_VECTOR_GROW);
             break;
         }
+        inject_arm_disarm(STALL_VECTOR_GROW);
+        inject_arm_disarm(STALL_EXIT_FLAG);
         {
             process_t *prp = lookup_pid_rcu((pid_t) arg0);
 
@@ -2758,15 +3473,26 @@ void kext_debug_inject(void *data)
                                   memory_order_release);
             rcu_sched_read_unlock();
         }
-        (void) inject_stall_arm(STALL_VECTOR_GROW, arg0, arg1 >> 32);
         atomic_store_explicit(&exit_flag_valid_thp, -1, memory_order_release);
-        ret = inject_stall_arm(STALL_EXIT_FLAG, arg0, arg1 & 0xffffffffU);
+        inject_arm_commit(STALL_VECTOR_GROW, arg0, arg1 >> 32, 0);
+        inject_arm_commit(STALL_EXIT_FLAG, arg0, arg1 & 0xffffffffU, 0);
+        break;
+    case INJECT_OP_STALL_LOAN_MATCH:
+        ret = inject_arm_prepare(STALL_LOAN_MATCH, arg0, INJECT_SPIN_MAX_MS);
+        if (ret == EOK) {
+            atomic_store_explicit(&loan_match_chid, (unsigned) arg1,
+                                  memory_order_release);
+            inject_arm_commit(STALL_LOAN_MATCH, arg0, INJECT_SPIN_MAX_MS, 0);
+        }
         break;
     case INJECT_OP_STALL_SEND_LEND:
         ret = inject_stall_arm(STALL_SEND_LEND, arg0, arg1);
         break;
     case INJECT_OP_STALL_COPIER:
         ret = inject_copier_arm(arg0, arg1);
+        break;
+    case INJECT_OP_COPIER_HOLD_INFO:
+        ret = inject_copier_hold_info();
         break;
     case INJECT_OP_BLOCK_RELEASE_SENDER:
         ret = inject_block_release_sender(arg0, arg1);
@@ -2775,13 +3501,12 @@ void kext_debug_inject(void *data)
         /* The release target first, so a dispatch the arm lets hold already has
          * it.
          */
-        if (!inject_stall_args_valid(arg0, arg1)) {
-            ret = EINVAL;
+        ret = inject_arm_prepare(STALL_IRQ_DISPATCH, arg0, arg1);
+        if (ret != EOK)
             break;
-        }
         atomic_store_explicit(&irq_dispatch_pid, (int) arg0,
                               memory_order_release);
-        ret = inject_stall_arm(STALL_IRQ_DISPATCH, arg0, arg1);
+        inject_arm_commit(STALL_IRQ_DISPATCH, arg0, arg1, 0);
         break;
     case INJECT_OP_STALL_IRQ_TARGET:
         ret = inject_stall_arm(STALL_IRQ_TARGET, arg0, arg1);
@@ -2790,14 +3515,16 @@ void kext_debug_inject(void *data)
         ret = inject_stall_arm(STALL_IRQ_MARK, arg0, arg1);
         break;
     case INJECT_OP_STALL_IRQ_CLAIM:
-        if (arg1 >> 32 > 1 ||
-            !inject_stall_args_valid(arg0, arg1 & 0xffffffffU)) {
+        if (arg1 >> 32 > 1) {
             ret = EINVAL;
             break;
         }
+        ret = inject_arm_prepare(STALL_IRQ_CLAIM, arg0, arg1 & 0xffffffffU);
+        if (ret != EOK)
+            break;
         atomic_store_explicit(&irq_claim_mode, (unsigned) (arg1 >> 32),
                               memory_order_release);
-        ret = inject_stall_arm(STALL_IRQ_CLAIM, arg0, arg1 & 0xffffffffU);
+        inject_arm_commit(STALL_IRQ_CLAIM, arg0, arg1 & 0xffffffffU, 0);
         break;
     case INJECT_OP_HOLD_EXIT_DESTROY:
         if (arg0 > INT32_MAX || arg1 == 0 || arg1 > INJECT_SPIN_MAX_MS) {
@@ -2878,62 +3605,66 @@ void kext_debug_inject(void *data)
             ret = -EINVAL;
         break;
     case INJECT_OP_STALL_STEAL:
-        if (!inject_stall_args_valid(arg0, (uint32_t) arg1)) {
-            ret = EINVAL;
-            break;
-        }
-        atomic_store_explicit(&stall_steal_tid, (unsigned) (arg1 >> 32),
-                              memory_order_release);
-        ret = inject_stall_arm(STALL_STEAL, arg0, (uint32_t) arg1);
+        ret = inject_stall_arm_tid(STALL_STEAL, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
         break;
     case INJECT_OP_STALL_REPRIO:
-        if (!inject_stall_args_valid(arg0, (uint32_t) arg1)) {
-            ret = EINVAL;
-            break;
-        }
-        atomic_store_explicit(&stall_reprio_tid, (unsigned) (arg1 >> 32),
-                              memory_order_release);
-        ret = inject_stall_arm(STALL_REPRIO, arg0, (uint32_t) arg1);
+        ret = inject_stall_arm_tid(STALL_REPRIO, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
         break;
     case INJECT_OP_STALL_CAP_SWEEP:
         ret = inject_stall_arm_tid(STALL_CAP_SWEEP, arg0, (uint32_t) arg1,
                                    (unsigned) (arg1 >> 32));
         break;
     case INJECT_OP_STALL_BLOCK:
-        if (!inject_stall_args_valid(arg0, (uint32_t) arg1)) {
-            ret = EINVAL;
-            break;
-        }
-        atomic_store_explicit(&stall_block_tid, (unsigned) (arg1 >> 32),
-                              memory_order_release);
-        ret = inject_stall_arm(STALL_BLOCK, arg0, (uint32_t) arg1);
+        ret = inject_stall_arm_tid(STALL_BLOCK, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
         break;
     case INJECT_OP_STALL_READY:
-        if (!inject_stall_args_valid(arg0, (uint32_t) arg1)) {
-            ret = EINVAL;
-            break;
-        }
-        atomic_store_explicit(&stall_ready_tid, (unsigned) (arg1 >> 32),
-                              memory_order_release);
-        ret = inject_stall_arm(STALL_READY, arg0, (uint32_t) arg1);
+        ret = inject_stall_arm_tid(STALL_READY, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
         break;
     case INJECT_OP_STALL_SWITCH:
-        if (!inject_stall_args_valid(arg0, (uint32_t) arg1)) {
-            ret = EINVAL;
-            break;
-        }
-        atomic_store_explicit(&stall_switch_tid, (unsigned) (arg1 >> 32),
-                              memory_order_release);
-        ret = inject_stall_arm(STALL_SWITCH, arg0, (uint32_t) arg1);
+        ret = inject_stall_arm_tid(STALL_SWITCH, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
         break;
     case INJECT_OP_STALL_TIMER_FIRE:
-        if (!inject_stall_args_valid(arg0, (uint32_t) arg1)) {
-            ret = EINVAL;
-            break;
+        ret = inject_stall_arm_tid(STALL_TIMER_FIRE, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
+        break;
+    case INJECT_OP_DEBUG_PINS:
+        ret = inject_debug_pins(arg0, arg1);
+        break;
+    case INJECT_OP_STALL_STOP_PARK:
+        ret = inject_stall_stop_park(STALL_STOP_PARK, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_STOP_PARKED:
+        ret = inject_stall_stop_park(STALL_STOP_PARKED, arg0, arg1);
+        break;
+    case INJECT_OP_STOP_PARK_READIES:
+        ret = arg0 > 1
+                  ? -EINVAL
+                  : (int) atomic_load_explicit(&stop_park_probe[arg0].readies,
+                                               memory_order_relaxed);
+        break;
+    case INJECT_OP_STALL_IMTO_PENDING:
+        ret = inject_stall_arm_tid(STALL_IMTO_PENDING, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
+        break;
+    case INJECT_OP_DEFERRED_FIRE_RETURNED:
+        atomic_store_explicit(&deferred_returned, true, memory_order_release);
+        break;
+    case INJECT_OP_STALL_THREAD_CONT:
+        ret = inject_stall_thread_cont(arg0, arg1);
+        break;
+    case INJECT_OP_STALL_DEFERRED_FIRE:
+        ret = inject_arm_prepare(STALL_DEFERRED_FIRE, arg0, (uint32_t) arg1);
+        if (ret == EOK) {
+            atomic_store_explicit(&deferred_returned, false,
+                                  memory_order_relaxed);
+            inject_arm_commit(STALL_DEFERRED_FIRE, arg0, (uint32_t) arg1,
+                              (unsigned) (arg1 >> 32));
         }
-        atomic_store_explicit(&stall_timer_tid, (unsigned) (arg1 >> 32),
-                              memory_order_release);
-        ret = inject_stall_arm(STALL_TIMER_FIRE, arg0, (uint32_t) arg1);
         break;
     case INJECT_OP_SYNC_WAKE_CLAIMS:
         ret = atomic_load_explicit(&wake_claims, memory_order_acquire);
@@ -2951,22 +3682,12 @@ void kext_debug_inject(void *data)
         ret = EOK;
         break;
     case INJECT_OP_STALL_CAP_PEEK:
-        if (!inject_stall_args_valid(arg0, (uint32_t) arg1)) {
-            ret = EINVAL;
-            break;
-        }
-        atomic_store_explicit(&stall_cap_peek_tid, (unsigned) (arg1 >> 32),
-                              memory_order_release);
-        ret = inject_stall_arm(STALL_CAP_PEEK, arg0, (uint32_t) arg1);
+        ret = inject_stall_arm_tid(STALL_CAP_PEEK, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
         break;
     case INJECT_OP_STALL_SEND_PICK:
-        if (!inject_stall_args_valid(arg0, (uint32_t) arg1)) {
-            ret = EINVAL;
-            break;
-        }
-        atomic_store_explicit(&stall_send_pick_tid, (unsigned) (arg1 >> 32),
-                              memory_order_release);
-        ret = inject_stall_arm(STALL_SEND_PICK, arg0, (uint32_t) arg1);
+        ret = inject_stall_arm_tid(STALL_SEND_PICK, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
         break;
     case INJECT_OP_STALL_CLAIM_HELD:
         ret = inject_stall_arm(STALL_CLAIM_HELD, arg0, arg1);
@@ -2981,24 +3702,40 @@ void kext_debug_inject(void *data)
                   : -EINVAL;
         break;
     case INJECT_OP_STALL_REPLY_CLAIM:
-        if (!inject_stall_args_valid(arg0, arg1)) {
-            ret = EINVAL;
+        ret = inject_arm_prepare(STALL_REPLY_CLAIM, arg0, arg1);
+        if (ret != EOK)
             break;
-        }
         atomic_store_explicit(&reply_claim_detached, false,
                               memory_order_relaxed);
-        ret = inject_stall_arm(STALL_REPLY_CLAIM, arg0, arg1);
+        inject_arm_commit(STALL_REPLY_CLAIM, arg0, arg1, 0);
         break;
     case INJECT_OP_STALL_UNBLOCK_RACE:
-        ret = inject_stall_arm(STALL_UNBLOCK_FORCE, arg0, arg1);
-        if (ret == EOK)
-            ret = inject_stall_arm(STALL_UNBLOCK_REPLY, arg0, arg1);
+        /* Both or neither, as STALL_EXIT_FLAG. */
+        ret = inject_arm_begin(STALL_UNBLOCK_FORCE, arg0, arg1);
+        if (ret != EOK)
+            break;
+        ret = inject_arm_begin(STALL_UNBLOCK_REPLY, arg0, arg1);
+        if (ret != EOK) {
+            inject_arm_abort(STALL_UNBLOCK_FORCE);
+            break;
+        }
+        inject_arm_disarm(STALL_UNBLOCK_FORCE);
+        inject_arm_disarm(STALL_UNBLOCK_REPLY);
+        inject_arm_commit(STALL_UNBLOCK_FORCE, arg0, arg1, 0);
+        inject_arm_commit(STALL_UNBLOCK_REPLY, arg0, arg1, 0);
         break;
     case INJECT_OP_PREEMPT_REPLY_UNBLOCK:
         ret = inject_stall_arm(STALL_REPLY_UNBLOCK, arg0, 1);
         break;
     case INJECT_OP_SITE_STATUS:
-        if (arg0 == INJECT_SITE_TURNSTILE)
+        if (arg0 == INJECT_SITE_LOAN_MATCH_RELEASED)
+            ret = atomic_load_explicit(
+                &stall_site[STALL_LOAN_MATCH].released_seen,
+                memory_order_acquire);
+        else if (arg0 == INJECT_SITE_KEYDATA_RELEASED)
+            ret = atomic_load_explicit(&stall_site[STALL_KEYDATA].released_seen,
+                                       memory_order_acquire);
+        else if (arg0 == INJECT_SITE_TURNSTILE)
             ret = atomic_load_explicit(&ts_consumed, memory_order_acquire);
         else if (arg0 == INJECT_SITE_REPLY_DETACHED)
             ret = atomic_load_explicit(&reply_claim_detached,
@@ -3019,6 +3756,29 @@ void kext_debug_inject(void *data)
                                        memory_order_acquire);
         else if (arg0 == INJECT_SITE_IRQ_MARK_WAITED)
             ret = atomic_load_explicit(&stall_site[STALL_IRQ_MARK].done_seen,
+                                       memory_order_acquire);
+        else if (arg0 == INJECT_SITE_DEFERRED_FIRE_PAST)
+            ret =
+                atomic_load_explicit(&stall_site[STALL_DEFERRED_FIRE].finished,
+                                     memory_order_acquire) &&
+                atomic_load_explicit(&stall_site[STALL_DEFERRED_FIRE].done_seen,
+                                     memory_order_acquire);
+        else if (arg0 == INJECT_SITE_THREAD_CONT_STOP)
+            ret = atomic_load_explicit(&cont_stop_seen, memory_order_acquire);
+        else if (arg0 == INJECT_SITE_STOP_PARK_WAITED ||
+                 arg0 == INJECT_SITE_STOP_PARKED_WAITED)
+            ret = atomic_load_explicit(
+                &stall_site[arg0 == INJECT_SITE_STOP_PARK_WAITED
+                                ? STALL_STOP_PARK
+                                : STALL_STOP_PARKED]
+                     .done_seen,
+                memory_order_acquire);
+        else if (arg0 == INJECT_SITE_IMTO_PENDING_SEEN)
+            ret =
+                atomic_load_explicit(&stall_site[STALL_IMTO_PENDING].done_seen,
+                                     memory_order_acquire);
+        else if (arg0 == INJECT_SITE_NETCON_PASSED)
+            ret = atomic_load_explicit(&stall_site[STALL_NETCON_READY].finished,
                                        memory_order_acquire);
         else if (arg0 == INJECT_SITE_COPIER_CANCELLED)
             ret = inject_copier_was_cancelled();
@@ -3120,6 +3880,9 @@ void kext_debug_inject(void *data)
     case INJECT_OP_SCHED_SET_DISPLACED:
         ret = atomic_load_explicit(&sched_displaced, memory_order_acquire);
         break;
+    case INJECT_OP_BUSY_SETTLE:
+        ret = busy_settle_op(arg0, arg1);
+        break;
     case INJECT_OP_PRIO_SETTLE_STATS:
         if (arg0 == 2) {
             atomic_store_explicit(&prio_idle_runs, 0, memory_order_relaxed);
@@ -3131,7 +3894,7 @@ void kext_debug_inject(void *data)
             atomic_store_explicit(&idle_hold_settles, 0, memory_order_relaxed);
         } else if (arg0 == 4) {
             if (arg1 == 0 || arg1 > INJECT_SPIN_MAX_MS)
-                ret = EINVAL;
+                ret = -EINVAL; /* a count op: errors read negative */
             else
                 atomic_store_explicit(&idle_hold, IDLE_HOLD_ARMED | arg1,
                                       memory_order_relaxed);
@@ -3147,7 +3910,7 @@ void kext_debug_inject(void *data)
                 arg0 ? &prio_departure_work : &prio_thread_runs,
                 memory_order_relaxed);
         } else {
-            ret = EINVAL;
+            ret = -EINVAL;
         }
         break;
     case INJECT_OP_PTE_SUPERPAGE:
@@ -3267,6 +4030,12 @@ void kext_debug_inject(void *data)
             atomic_store_explicit(&remote_pin_seen, next, memory_order_release);
         }
         break;
+    case INJECT_OP_STALL_ATTACH_PUBLISH:
+        ret = inject_stall_arm(STALL_ATTACH_PUBLISH, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_KEYDATA:
+        ret = inject_stall_arm(STALL_KEYDATA, arg0, arg1);
+        break;
     case INJECT_OP_FAIL_NEXT_CRED_ALLOC:
         if (arg0 == 0 || arg0 > INT32_MAX) {
             ret = EINVAL;
@@ -3304,7 +4073,7 @@ void ipc_blk_trace(const char *file, int line, thread_t *thp)
     e->blocked_on = thp->blocked_on;
     e->cpu = (unsigned char) get_cpunum();
     e->state = (unsigned char) thp->state;
-    e->itf = (unsigned short) thp->internal_flags;
+    e->itf = thp->internal_flags;
 }
 
 /* Tripwire: a receive found a sender it claimed on a send queue with a NULL
@@ -3431,8 +4200,9 @@ struct thr_ev {
     int line;
     unsigned char cpu;
     unsigned char state;
-    unsigned short itf;
+    int_fl_t itf;
 };
+ITF_RECORDED(thr_ev);
 
 #define THR_RING 4096
 static struct thr_ev thr_ring[THR_RING];
@@ -3450,7 +4220,7 @@ void thr_trace(const char *file, int line, thread_t *thp, void *ra)
     e->ra = ra;
     e->cpu = (unsigned char) get_cpunum();
     e->state = (unsigned char) thp->state;
-    e->itf = (unsigned short) thp->internal_flags;
+    e->itf = thp->internal_flags;
 }
 
 void thr_trace_dump(const thread_t *thp)

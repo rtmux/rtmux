@@ -206,17 +206,20 @@ static int pq_init_run(void *dst, size_t len, void *d)
         for (got = 0; got < len;) {
             size_t want = len - got < piece ? len - got : piece;
             size_t n;
+            bool local_expired;
+            int read_err;
 
             if (pq_exiting(mm->obj_ref->pid))
                 return ESRCH;
             if (proc_thread_pool_reserve() != 0)
                 return EAGAIN;
-            n = (size_t) proc_read_wait(
+            n = (size_t) proc_read_wait_ex(
                 obp->fdmem.fd, (uint8_t *) dst + got, want,
                 mm->offset + (off64_t) (data->va - mm->start) + (off64_t) got,
-                wait_ns);
+                wait_ns, &local_expired);
+            read_err = errno;
             proc_thread_pool_reserve_done();
-            if (n == (size_t) -1 && errno == ETIMEDOUT) {
+            if (n == (size_t) -1 && read_err == ETIMEDOUT && local_expired) {
                 if (want > __PAGESIZE) {
                     piece = want / 2 > __PAGESIZE ? want / 2 : __PAGESIZE;
                 } else if ((floor_ns += wait_ns) >= PQ_READ_WAIT_MAX_NS) {
@@ -230,8 +233,8 @@ static int pq_init_run(void *dst, size_t len, void *d)
             }
             if (n == (size_t) -1) {
                 root_log("pq_init_run: proc_read(fd=%d) failed, errno=%d\n",
-                         obp->fdmem.fd, errno);
-                return errno;
+                         obp->fdmem.fd, read_err);
+                return read_err;
             }
 
             /* A buggy or hostile file server may claim more than was asked. */
