@@ -363,6 +363,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A SIGKILL in the middle of a large MAP for the victim must not wait for
     # the MAP to finish zeroing its pages.
     stage suite --map-kill
+    # A SIGKILL while a file's server holds the answer to a read for the
+    # victim's MAP must not wait for the answer, which must then do no harm.
+    stage suite --file-read-kill
     # An exit whose whole-range unmap leaves a mapping behind must still let go
     # of the object it maps.
     stage suite --exit-unmap-failure

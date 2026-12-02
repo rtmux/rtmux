@@ -424,6 +424,23 @@ server's receive and its queueing of the client).  Two rules close it:
   (`sem_service_read`) follows this; other servers that park clients (those with
   an `unblock` handler) need the same check.
 
+One REPLY timeout does unblock the client at once: roottask's own, armed with
+`RTMUX_TIMEOUT_NO_UNBLOCK` (refused with `EINVAL` from any other process). It
+passes `_FORCE_NO_UNBLOCK`, so the client leaves the reply queue with
+`ETIMEDOUT` as if it had died, and the server's later reply, error, read or
+write on the `rcvid` finds no request (`ESRCH`), or a later request under the
+same `rcvid` that it must not reach (the request identity above). Roottask
+arms it for each read it makes to fill a file mapping
+(`servers/roottask/sys/proc-read.c`, `proc_read_wait`: 200 ms, and 400 ms for
+a one-page retry, `PQ_READ_WAIT_MAX_NS` in `docs/assumptions.md`): a file server
+that holds the answer to that read used to hold the exit of the mapping's
+process with it. The limit of the request identity applies to such a late
+answer: a server that parks a read and answers it from another thread later
+can still deliver it into a later read of the same roottask thread on the same
+connection that it has parked too. The servers whose files roottask maps
+(romfs, lkl-fsd, the boot cpio) answer a read from the thread that received
+it.
+
 ### Reply timeout of a queued sender
 
 A sender that blocked in `STATE_SEND` before any receiver waited has its REPLY

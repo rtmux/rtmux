@@ -469,7 +469,8 @@ int kdecl ksys_timer_timeout(thread_t *act,
     VALID_CLOCKID(kap);
 
     if (kap->timeout_flags &
-        ~((uint32_t) RTMUX_TIMEOUT_USER_STATES | (uint32_t) TIMER_ABSTIME))
+        ~((uint32_t) RTMUX_TIMEOUT_USER_STATES | (uint32_t) TIMER_ABSTIME |
+          (act->process->pid == ROOTTASK_PID ? RTMUX_TIMEOUT_NO_UNBLOCK : 0)))
         return EINVAL;
 
     if (kap->ntime && user_slice_get(act, &ntime, kap->ntime, sizeof(ntime)))
@@ -495,7 +496,8 @@ int kdecl ksys_timer_timeout(thread_t *act,
 
     /* Return prev flags and load new flags. */
     SETKSTATUS(act, act->timeout_flags);
-    act->timeout_flags = kap->timeout_flags & RTMUX_FLG_TIMEOUT_MASK;
+    act->timeout_flags = kap->timeout_flags &
+                         (RTMUX_FLG_TIMEOUT_MASK | RTMUX_TIMEOUT_NO_UNBLOCK);
 
     /* If no ntime is provided they don't want to block at all. */
     if (!kap->ntime || timer_past(id, (int) kap->timeout_flags, &ntime))

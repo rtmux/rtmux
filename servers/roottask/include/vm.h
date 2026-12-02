@@ -96,6 +96,8 @@ int vm_fd_setname(path_object_t *obp, char *name);
  */
 int rdecl proc_rlock_adp(pid_t pid);
 int rdecl proc_wlock_adp(pid_t pid);
+int rdecl proc_trywlock_adp(pid_t pid);
+void rdecl proc_wait_adp(pid_t pid);
 int rdecl proc_unlock_adp(pid_t pid);
 int rdecl proc_rlock_promote_adp(pid_t pid);
 void rdecl proc_rlock_upgrade_adp(pid_t pid);

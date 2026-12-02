@@ -15,6 +15,7 @@
 #include <time.h>
 #include "mm-internal.h"
 #include "vm-fd-cleaner.h"
+#include "root-process.h"
 
 
 /* Functions to handle mmap'ing of generic files. */
@@ -550,6 +551,24 @@ static int mem_map_fd(ioserv_context_t *ctp,
 }
 
 
+/* Whether process pid is still the one, with the address space, that a request
+ * saw under that address space's write lock before letting go of it to talk to
+ * a file's server: gen is the exec generation it read then. Meanwhile an exit
+ * may have unmapped the address space and freed the process, its slot may have
+ * gone to another process, or an exec may have replaced the image; a mapping
+ * made now would outlive the exit's unmap, or land in an image that never asked
+ * for it. Called with the write lock taken again; exit_begun is read as a hint
+ * (root_proc_exit_begun), since the exit's unmap, which a mapping must not
+ * outlive, takes this lock after setting it.
+ */
+static bool vm_fd_image_same(pid_t pid, uint32_t gen)
+{
+    const root_process_t *tmp = root_proc(pid);
+
+    return tmp->pid == pid && tmp->exec_gen == gen &&
+           !root_proc_exit_begun(pid);
+}
+
 /* Open the fd-backed memory object for a (non-anonymous) mmap request.
  *
  * Releases the as lock, resolves the object via mem_map_fd, then validates the
@@ -578,6 +597,7 @@ static int vm_open_fd_counted(ioserv_context_t *ctp,
     int ret;
     path_object_t *obp;
     int status;
+    uint32_t gen = root_proc(prp_pid)->exec_gen;
 
     if (mmapp->i.flags & MAP_ANON) {
         return EINVAL;
@@ -597,6 +617,10 @@ again:
 
     obp = *obpp;
     /* Successful lookup means that the object has been locked */
+    if (!vm_fd_image_same(prp_pid, gen)) {
+        memobj_unlock(obp);
+        return ESRCH;
+    }
 
     fd = obp->fdmem.fd;
 

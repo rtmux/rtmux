@@ -40,6 +40,21 @@ static inline paddr_t run_paddr(const struct data *data, uintptr_t va)
  */
 #define PQ_ZERO_PIECE (256 * 1024)
 
+/* The most one read of a mapping's file waits for its server, to receive the
+ * request and to answer it, before the fill looks again at whether the
+ * mapping's process is ending. A server that holds a read, or answers it
+ * slowly, delayed that process's exit for as long as it held the read.
+ */
+#define PQ_READ_WAIT_NS (200ULL * 1000 * 1000)
+
+/* A server that cannot answer a one-page read within PQ_READ_WAIT_NS is asked
+ * again with this wait, which is also the longest an exit waits for a fill to
+ * look again, until its one-page reads of one offset have waited
+ * PQ_READ_WAIT_MAX_NS in all; past it the fill fails with ETIMEDOUT.
+ */
+#define PQ_READ_FLOOR_WAIT_NS (400ULL * 1000 * 1000)
+#define PQ_READ_WAIT_MAX_NS (3200ULL * 1000 * 1000)
+
 /* Whether the exit of process pid, for which a mapping is being filled, has
  * begun (exit_begun, set when roottask starts an exit and by the exit's cleanup
  * before its unmap). Such a mapping gets no more pages filled: its address
@@ -50,8 +65,7 @@ static inline paddr_t run_paddr(const struct data *data, uintptr_t va)
  */
 static bool pq_exiting(pid_t pid)
 {
-    return pid > 0 &&
-           __atomic_load_n(&root_proc(pid)->exit_begun, __ATOMIC_RELAXED);
+    return pid > 0 && root_proc_exit_begun(pid);
 }
 
 /* Zero len bytes of physical memory at paddr for a mapping of process pid, a
@@ -99,6 +113,9 @@ static int pq_init_run(void *dst, size_t len, void *d)
     struct pa_quantum *pq;
     path_object_t *obp;
     size_t got;
+    size_t piece = PQ_ZERO_PIECE; /* the most one read of the file asks for */
+    uint64_t wait_ns = PQ_READ_WAIT_NS; /* the most one read waits */
+    uint64_t floor_ns = 0; /* how long one offset's one-page reads waited */
     void *piece_start = dst;
     size_t piece_offset = (size_t) (data->va - data->init_run_start);
     paddr_t piece_paddr = run_paddr(data, data->va);
@@ -178,20 +195,39 @@ static int pq_init_run(void *dst, size_t len, void *d)
         /* Read the run a piece at a time, as pq_zero zeroes, so that the exit
          * of the mapping's process stops the reads: one read of a large run
          * from a slow server held that exit for as long as the read took. A
-         * short read is the end of the file.
+         * read also waits for its server at most PQ_READ_WAIT_NS. One that
+         * timed out is asked again, if the process is not ending, for half as
+         * much, down to a page and then with PQ_READ_FLOOR_WAIT_NS until
+         * PQ_READ_WAIT_MAX_NS in all, so that a slow server still gets the run
+         * read and no single wait holds an exit longer. The retry reads the
+         * same bytes, so a late answer to the abandoned read can only bring
+         * those. A reply of 0 bytes is the end of the file.
          */
         for (got = 0; got < len;) {
-            size_t want = len - got < PQ_ZERO_PIECE ? len - got : PQ_ZERO_PIECE;
+            size_t want = len - got < piece ? len - got : piece;
             size_t n;
 
             if (pq_exiting(mm->obj_ref->pid))
                 return ESRCH;
             if (proc_thread_pool_reserve() != 0)
                 return EAGAIN;
-            n = (size_t) proc_read(
-                obp->fdmem.fd, (uint8_t *) dst + got, (ssize_t) want,
-                mm->offset + (off64_t) (data->va - mm->start) + (off64_t) got);
+            n = (size_t) proc_read_wait(
+                obp->fdmem.fd, (uint8_t *) dst + got, want,
+                mm->offset + (off64_t) (data->va - mm->start) + (off64_t) got,
+                wait_ns);
             proc_thread_pool_reserve_done();
+            if (n == (size_t) -1 && errno == ETIMEDOUT) {
+                if (want > __PAGESIZE) {
+                    piece = want / 2 > __PAGESIZE ? want / 2 : __PAGESIZE;
+                } else if ((floor_ns += wait_ns) >= PQ_READ_WAIT_MAX_NS) {
+                    return pq_exiting(mm->obj_ref->pid) ? ESRCH : ETIMEDOUT;
+                } else {
+                    wait_ns = PQ_READ_WAIT_MAX_NS - floor_ns;
+                    if (wait_ns > PQ_READ_FLOOR_WAIT_NS)
+                        wait_ns = PQ_READ_FLOOR_WAIT_NS;
+                }
+                continue;
+            }
             if (n == (size_t) -1) {
                 root_log("pq_init_run: proc_read(fd=%d) failed, errno=%d\n",
                          obp->fdmem.fd, errno);
@@ -205,9 +241,17 @@ static int pq_init_run(void *dst, size_t len, void *d)
                          obp->fdmem.fd);
                 return EIO;
             }
-            got += n;
-            if (n < want)
+            if (n == 0)
                 break;
+            got += n;
+
+            /* Each offset gets its own one-page retries, and a server that
+             * answers again gets larger reads again.
+             */
+            floor_ns = 0;
+            wait_ns = PQ_READ_WAIT_NS;
+            if (piece < PQ_ZERO_PIECE)
+                piece = piece * 2 < PQ_ZERO_PIECE ? piece * 2 : PQ_ZERO_PIECE;
         }
         if (len != got) {
             /* Past the end of the file. U-mode roottask cannot write the kernel

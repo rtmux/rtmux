@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <sys/iomsg.h>
+#include <time.h>
 #include <unistd.h>
 #include "externs.h"
 
@@ -24,13 +25,19 @@
  *   niov : number of entries in iov
  *   off  : absolute file offset of the first byte of iov[0]
  *   nmsg : if not NULL, incremented once per message sent
+ *   wait_ns : if not 0, the most the message may wait for the server, to be
+ *          received and to be answered (RTMUX_TIMEOUT_NO_UNBLOCK: the server
+ *          is not waited for to let it go); past it the read fails with
+ *          ETIMEDOUT, and the server's late answer finds the request gone.
+ *          Only one message is sent: a short reply is returned as it is.
  * Return value: the number of bytes read, or -1 with errno set on failure.
  */
-ssize_t proc_readv(int fd,
-                   const iov_t *iov,
-                   int niov,
-                   off64_t off,
-                   unsigned *nmsg)
+static ssize_t proc_readv_wait(int fd,
+                               const iov_t *iov,
+                               int niov,
+                               off64_t off,
+                               unsigned *nmsg,
+                               uint64_t wait_ns)
 {
     struct offset_read {
         struct _io_read read;
@@ -79,8 +86,23 @@ ssize_t proc_readv(int fd,
         msg.offset.offset = off + (off64_t) received;
         if (nmsg)
             (*nmsg)++;
+        if (wait_ns &&
+            __timer_timeout(CLOCK_MONOTONIC,
+                            RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY |
+                                RTMUX_TIMEOUT_NO_UNBLOCK,
+                            NULL, &wait_ns, NULL) == -1)
+            return -1;
         /* ipc-send: roottask-fsio -> romfs,lkl-fsd,dev-nvme,pipe */
         got = msg_sendv(fd, &siov, 1, riov + first, niov - first);
+        if (got == -1 && wait_ns) {
+            /* A send refused before it blocked (a closed connection, a gone
+             * server) leaves the timeout armed for this thread's next send.
+             */
+            int err = errno;
+
+            (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+            errno = err;
+        }
         if (got == -1) {
             root_dbg(
                 "proc_readv: msg_sendv(fd=%d, nbytes=%zu, off=%lld) "
@@ -93,6 +115,8 @@ ssize_t proc_readv(int fd,
         if ((size_t) got > msg.read.nbytes)
             got = (ssize_t) msg.read.nbytes;
         received += (size_t) got;
+        if (wait_ns)
+            break; /* the caller asks again for the rest, when it wants it */
 
         /* Advance the buffer list past the bytes this reply delivered. */
         for (left = (size_t) got; left > 0; first++) {
@@ -109,6 +133,31 @@ ssize_t proc_readv(int fd,
     }
 
     return (ssize_t) received;
+}
+
+/* proc_readv_wait with no bound on the wait for the server. */
+ssize_t proc_readv(int fd,
+                   const iov_t *iov,
+                   int niov,
+                   off64_t off,
+                   unsigned *nmsg)
+{
+    return proc_readv_wait(fd, iov, niov, off, nmsg, 0);
+}
+
+/* Read up to nbytes at off into buff with one message, which waits at most
+ * wait_ns for the server (proc_readv_wait). 0 is the end of the file.
+ */
+ssize_t proc_read_wait(int fd,
+                       void *buff,
+                       size_t nbytes,
+                       off64_t off,
+                       uint64_t wait_ns)
+{
+    iov_t iov;
+
+    SETIOV(&iov, buff, nbytes);
+    return proc_readv_wait(fd, &iov, 1, off, NULL, wait_ns);
 }
 
 /* Read bytes from a file descriptor at an absolute offset: proc_readv with one
