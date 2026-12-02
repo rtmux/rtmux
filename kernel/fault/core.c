@@ -46,6 +46,23 @@ void rdecl deliver_fault(thread_t *thp, siginfo_t *info)
     if (!prp)
         return;
 
+#ifdef CONFIG_DEBUG_INJECT
+    /* A thread no longer in its process's thread vector has been reaped from
+     * it: its process may be gone and the soul reused by another process.
+     * Recording the fault and marking DESTROYALL there kills that unrelated
+     * process, and the thread itself, in no vector, is never marked KILLSELF
+     * and faults for ever. Such a thread must never have returned to user mode:
+     * stop here with both named. Debug builds only, where the forced cases
+     * provoke the windows that let one escape.
+     */
+    if (vector_lookup2(&prp->threads, thp->tid) != thp) {
+        kprintf("FATAL: fault on thread %p (tid %d) not in process %p "
+                "(pid %d): a reaped thread ran in user mode\n",
+                (void *) thp, thp->tid, (void *) prp, prp->pid);
+        crash();
+    }
+#endif
+
     prp->fault_siginfo = *info;
 
     /* Kill all threads in the process. thread_destroyall marks every thread

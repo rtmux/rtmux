@@ -124,6 +124,10 @@ int test_wait_flag(atomic_int *flag, int want, int ms);
  * interrupts the wait.
  */
 pid_t test_waitpid(pid_t pid, int *status);
+/* Reap pid within ms milliseconds, polling with WNOHANG: true, with *status,
+ * once it was reaped; false on timeout or another error, the child left as is.
+ */
+bool test_waitpid_ms(pid_t pid, int *status, int ms);
 /* Milliseconds since start (CLOCK_MONOTONIC). */
 long ms_since(const struct timespec *start);
 /* Arm a roottask debug window (_PROC_JOBCTL_DEBUG, CONFIG_DEBUG_INJECT): where
@@ -178,6 +182,8 @@ int block_request_race(void);
 int dispatch_window(void);
 int dup_reopen(void);
 int dup_reopen_child(const char *fdarg);
+int loader_exit_twice(void);
+int loader_exit_child(void);
 int k65_windows(void);
 int boot_tick_catch_up(void);
 int ns_open_deferral(void);
@@ -340,6 +346,7 @@ int kill_resolve_child(void);
 int kill_map_child(void);
 void test_kill_map(void);
 void test_kill_create(void);
+void test_kill_create_join(void);
 void test_exec_abandon(void);
 void test_spawn_exec_time(void);
 void test_nanosleep_1ns_storm_hog(void);

@@ -36,6 +36,9 @@ struct mm_map;
 union path_object;
 typedef union path_object path_object_t;
 
+/* Where proc_terminate's cleanup of a process stands: root_process_t.cleanup. */
+enum root_cleanup { ROOT_CLEANUP_NONE, ROOT_CLEANUP_RUNNING, ROOT_CLEANUP_DONE };
+
 #include "mm-map-head.h"
 
 /* root_process_t
@@ -176,6 +179,14 @@ typedef struct root_process_entry {
      * lock, with an atomic load, as a hint.
      */
     unsigned char exit_begun;
+
+    /* Where proc_terminate's cleanup of the process stands (enum root_cleanup).
+     * Two notices can ask for it: the last thread's, and the reap notice
+     * kext_process_destroy posts for a NOZOMBIE or zombie child when its parent
+     * is destroyed. Only the first runs the cleanup. Written and tested under
+     * root_proc_lock(pid).
+     */
+    unsigned char cleanup;
 
     /* Job control: which of SIGTTIN/SIGTTOU the process blocks or ignores
      * (_JOBCTL_HOLD_* bits), as its libc reports through _PROC_JOBCTL_STATE. A

@@ -538,6 +538,20 @@ pid_t test_waitpid(pid_t pid, int *status)
     return got;
 }
 
+bool test_waitpid_ms(pid_t pid, int *status, int ms)
+{
+    for (int i = 0; i < ms; i++) {
+        pid_t got = waitpid(pid, status, WNOHANG);
+
+        if (got == pid)
+            return true;
+        if (got == -1 && errno != EINTR)
+            return false;
+        sleep_ms(1);
+    }
+    return false;
+}
+
 /* Arm a timeout for the calling thread's next receive. */
 void test_receive_within(uint64_t ns)
 {

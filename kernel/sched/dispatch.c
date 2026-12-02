@@ -2164,7 +2164,7 @@ reread_state:
     case STATE_JOIN: {
         thread_t *target;
         process_t *prp;
-        bool lost = false;
+        bool lost = false, moved = false;
 
         while (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
             __asm__ volatile("" ::: "memory");
@@ -2172,34 +2172,43 @@ reread_state:
         target = thp->blocked_on;
         if (target) {
             prp = target->process;
+            inject_force_join_window(thp);
             if (prp)
                 kspinlock_lock(&prp->vec_slock);
-            if (seq) {
-                /* A caller naming a wait (force_ready_wait) ends only that one,
-                 * tested again under the lock that publishes a join: a thread
-                 * woken since may wait on another target (blocked_on read
-                 * above), whose link it must not take. One whose link its waker
-                 * took (an exit, a detach, the new thread's start) is readied
-                 * by that waker, which counts the wake only then.
-                 */
-                lost = thread_wake_seq(thp) != *seq || target->join != thp;
-            }
-            if (!lost && thp->state == STATE_WAITTHREAD) {
-                /* The new thread took the link as it started, under this lock,
-                 * and readies its creator itself (thread_specret): readying it
-                 * here too would queue it twice. That thread has started and
-                 * its create succeeded, so it is not killed either.
-                 */
-                lost = target->join != thp;
-                if (!lost)
+
+            /* The wait this call ends was named (wait_seq) before the state
+             * that brought it here, and both were read before this lock. The
+             * wait may be over since: its waker took the link and readied the
+             * thread, which can have run, met its kill and be reaping itself,
+             * or be waiting again. Readying it from the stale view put a dying
+             * thread back on a run queue: it was freed there, then ran on in
+             * user mode in its process's freed address space, faulting for ever
+             * into whatever process got the freed process_t next. Any wake
+             * moves the count (ready), so a moved count means the wait is not
+             * this call's: a caller naming a wait (force_ready_wait) stops, and
+             * any other looks again at whatever the thread does now.
+             *
+             * Whoever takes the link under this lock readies the thread, and
+             * only that one: the new thread as it starts (thread_specret), the
+             * target's exit (thread_destroy), its detach (thread_detach), or
+             * this call. A waker readies the thread after dropping the lock, so
+             * the thread can still read as waiting here: readying it too queued
+             * it twice. That new thread has started and its create succeeded,
+             * so it is not killed either.
+             */
+            moved = thread_wake_seq(thp) != wait_seq;
+            lost = moved || target->join != thp;
+            if (!lost) {
+                if (thp->state == STATE_WAITTHREAD)
                     atomic_or(&target->flags,
                               (RTMUX_FLG_THR_KILLSELF | RTMUX_FLG_THR_ONLYME));
-            }
-            if (!lost && target->join == thp)
                 target->join = NULL;
+            }
             if (prp)
                 kspinlock_unlock(&prp->vec_slock);
         }
+        if (moved && !seq)
+            goto reread_state;
         if (lost)
             return 1;
         break;

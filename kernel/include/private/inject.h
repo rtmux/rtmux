@@ -503,6 +503,19 @@ enum {
  */
 #define INJECT_OP_STALL_CHAN_DESTROY 88
 
+/* STALL_FORCE_JOIN(pid, ms): the next force_ready of a thread of process pid
+ * that read it waiting for a thread (STATE_WAITTHREAD, a creator waiting for
+ * its new thread to start, or STATE_JOIN) spins, before it takes vec_slock to
+ * claim that wait, until the thread reads STATE_DEAD or for ms milliseconds.
+ * Another waker can then end the wait, and the thread run and start to reap
+ * itself, while this one still holds its stale view of the wait. A force_ready
+ * from thread_destroy, which holds the thread's destroy claim, is passed over:
+ * the thread cannot die until it lets go. SITE_STATUS reports whether it was
+ * taken, SITE_STATUS(INJECT_SITE_FORCE_JOIN_DEAD) whether the hold ended with
+ * the thread read STATE_DEAD rather than at its time; SITE_RELEASE ends it.
+ */
+#define INJECT_OP_STALL_FORCE_JOIN 89
+
 /* STALL_BLOCK_RELEASE(pid, tid << 32 | ms): the next time thread tid (as
  * pthread_t) of pid blocks through block_release (a mutex, condvar or semaphore
  * wait) and its hart switches to another thread, that hart holds, with its
@@ -594,6 +607,7 @@ enum inject_site {
     STALL_SEND_LEND,
     STALL_COPIER,
     STALL_CHAN_DESTROY,
+    STALL_FORCE_JOIN,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -601,7 +615,8 @@ enum inject_site {
     INJECT_SITE_IMTO_RELEASED,
     INJECT_SITE_RECHECK_RELEASED,
     INJECT_SITE_IRQ_DISPATCH_RELEASED,
-    INJECT_SITE_COPIER_CANCELLED
+    INJECT_SITE_COPIER_CANCELLED,
+    INJECT_SITE_FORCE_JOIN_DEAD
 };
 
 #define INJECT_SPIN_MAX_MS 10000

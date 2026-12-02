@@ -59,19 +59,24 @@ int proc_exit_begin_locked(pid_t pid, int status, int by_signal)
     return 1;
 }
 
-/* The slowest proc_exit_finish so far, and how many took over 100 ms, for
- * /sys/kstats (exit.reap_max_ns, exit.reap_over_100ms).
+/* The slowest proc_exit_finish so far, how many took over 100 ms, and the
+ * proc_terminate runs that found the process's cleanup claimed by another, for
+ * /sys/kstats (exit.reap_max_ns, exit.reap_over_100ms, exit.terminate_repeats).
  */
 static _Atomic uint64_t exit_reap_max_ns;
 static _Atomic uint64_t exit_reap_over_100ms;
+static _Atomic uint64_t exit_terminate_repeats;
 
 /* A pass count at which a slow exit is first reported. */
 #define EXIT_PASSES_REPORTED 100
 
-void proc_exit_reap_stats(uint64_t *max_ns, uint64_t *over_100ms)
+void proc_exit_reap_stats(uint64_t *max_ns,
+                          uint64_t *over_100ms,
+                          uint64_t *terminate_repeats)
 {
     *max_ns = atomic_load(&exit_reap_max_ns);
     *over_100ms = atomic_load(&exit_reap_over_100ms);
+    *terminate_repeats = atomic_load(&exit_terminate_repeats);
 }
 
 static void exit_reap_account(uint64_t ns)
@@ -211,6 +216,64 @@ static bool exit_unmap_fails(pid_t pid)
 #define exit_unmap_fails(pid) false
 #endif
 
+/* proc_terminate_reap — reap a process whose cleanup is done, or leave it a
+ * zombie for its parent's wait.
+ *
+ * waited: the cleanup answered one of the parent's waiters; a run for a later
+ * notice passes false. Two runs may both reap: the second destroy fails on the
+ * dead pid, which proc_terminate's path 1 and process_destroy_call tolerate.
+ * Parameters:
+ *   pid  : the process
+ *   waited : a waiter was answered with its exit status
+ */
+static void proc_terminate_reap(pid_t pid, bool waited)
+{
+    /* A child detached NOZOMBIE (rtmux_detach, SPAWN_NOZOMBIE; a child that
+     * dies while loading still carries the flag from creation) is never waited
+     * for, so marking it ZOMBIE below would pin it until its parent exits.
+     * Normal children had the flag cleared at spawn completion.
+     */
+    root_proc_info_t qinfo;
+
+    if (!waited && process_query_info(pid, &qinfo) == EOK &&
+        (qinfo.flags & RTMUX_FLG_PROC_NOZOMBIE))
+        waited = true;
+
+    if (waited) {
+        process_destroy_call(pid);
+    } else {
+        /* No waiter was queued, so the parent either has not called waitpid()
+         * yet (it will find the ZOMBIE flag and ask for the reap), or it
+         * already did while the cleanup above ran: ProcessExitMark made the
+         * exit status visible at the start of the cleanup, and a waitpid() in
+         * that window is answered, WAITINFO becomes WAITDONE, and
+         * kext_proc_wait_finalize sends no PROC_CODE_TERM because the process
+         * is not a zombie yet. Nobody will ask again (WAITDONE hides the child
+         * from every later wait), so reap it here. Order matters: set ZOMBIE
+         * FIRST, then test WAITDONE. A waiter finalizing before ZOMBIE is set
+         * leaves WAITDONE, which the test sees; one finalizing after sees
+         * ZOMBIE and sends the notification itself. Both at once only means a
+         * second destroy, which fails on the dead pid (proc_terminate path 1
+         * and process_destroy_call both tolerate that).
+         */
+        (void) ProcessFlagsOp(pid, RTMUX_FLG_PROC_ZOMBIE, 0);
+
+        /* A parent destroyed after the check above handed the child to roottask
+         * before it was a zombie, so no reap was requested. Roottask never
+         * waits for a child, so a zombie it adopted would stay for ever: look
+         * again now that ZOMBIE is set and reap it here. The kernel clears
+         * ZOMBIE when it takes the reap on itself, so a cleared flag means that
+         * is under way and must not be repeated.
+         */
+        if (process_query_info(pid, &qinfo) == EOK &&
+            ((qinfo.flags & RTMUX_FLG_PROC_WAITDONE) ||
+             (qinfo.parent_pid == ROOTTASK_PID &&
+              (qinfo.flags & RTMUX_FLG_PROC_ZOMBIE)))) {
+            process_destroy_call(pid);
+        }
+    }
+}
+
 /* proc_terminate — PROC_CODE_TERM notification handler.
  *
  * Two entry paths:
@@ -293,6 +356,28 @@ int proc_terminate(message_context_t *ctp,
             root_proc_unlock(pid);
             return 0;
         }
+    }
+
+    /* A second notice for a process whose cleanup another run has begun: the
+     * reap notice kext_process_destroy posts for a NOZOMBIE or zombie child
+     * when its parent is destroyed (it clears ZOMBIE first, so path 1 above
+     * misses it), after the child's own last-thread notice. Running the cleanup
+     * twice freed a failed load's loader context twice (loader_exit). While the
+     * first run is under way, its end reaps the process; once it is done, this
+     * notice is what asks for the reap, so it reaps.
+     */
+    {
+        enum root_cleanup st = root_proc(pid)->cleanup;
+
+        if (st != ROOT_CLEANUP_NONE) {
+            root_proc_unlock(pid);
+            atomic_fetch_add_explicit(&exit_terminate_repeats, 1,
+                                      memory_order_relaxed);
+            if (st == ROOT_CLEANUP_DONE)
+                proc_terminate_reap(pid, false);
+            return 0;
+        }
+        root_proc(pid)->cleanup = ROOT_CLEANUP_RUNNING;
     }
 
     root_trace("proc_terminate: pid=%d abnormal cleanup\n", pid);
@@ -452,55 +537,12 @@ int proc_terminate(message_context_t *ctp,
         }
     }
 
-    /* A child detached NOZOMBIE (rtmux_detach, SPAWN_NOZOMBIE; a child that
-     * dies while loading still carries the flag from creation) is never waited
-     * for, so marking it ZOMBIE below would pin it until its parent exits.
-     * Normal children had the flag cleared at spawn completion.
-     */
-    if (woke == 0) {
-        root_proc_info_t qinfo_fin;
-
-        if (process_query_info(pid, &qinfo_fin) == EOK &&
-            (qinfo_fin.flags & RTMUX_FLG_PROC_NOZOMBIE))
-            woke++;
+    /* Done before the reap: a reap notice from here on reaps it itself. */
+    if (root_proc_lock(pid)) {
+        root_proc(pid)->cleanup = ROOT_CLEANUP_DONE;
+        root_proc_unlock(pid);
     }
-
-    if (woke > 0) {
-        process_destroy_call(pid);
-    } else {
-        root_proc_info_t qinfo_zomb;
-
-        /* No waiter was queued, so the parent either has not called waitpid()
-         * yet (it will find the ZOMBIE flag and ask for the reap), or it
-         * already did while the cleanup above ran: ProcessExitMark made the
-         * exit status visible at the start of the cleanup, and a waitpid() in
-         * that window is answered, WAITINFO becomes WAITDONE, and
-         * kext_proc_wait_finalize sends no PROC_CODE_TERM because the process
-         * is not a zombie yet. Nobody will ask again (WAITDONE hides the child
-         * from every later wait), so reap it here. Order matters: set ZOMBIE
-         * FIRST, then test WAITDONE. A waiter finalizing before ZOMBIE is set
-         * leaves WAITDONE, which the test sees; one finalizing after sees
-         * ZOMBIE and sends the notification itself. Both at once only means a
-         * second destroy, which fails on the dead pid (proc_terminate path 1
-         * and process_destroy_call both tolerate that).
-         */
-        (void) ProcessFlagsOp(pid, RTMUX_FLG_PROC_ZOMBIE, 0);
-
-        /* A parent destroyed after the check above handed the child to roottask
-         * before it was a zombie, so no reap was requested. Roottask never
-         * waits for a child, so a zombie it adopted would stay for ever: look
-         * again now that ZOMBIE is set and reap it here. The kernel clears
-         * ZOMBIE when it takes the reap on itself, so a cleared flag means that
-         * is under way and must not be repeated.
-         */
-        if (process_query_info(pid, &qinfo_zomb) == EOK &&
-            ((qinfo_zomb.flags & RTMUX_FLG_PROC_WAITDONE) ||
-             (qinfo_zomb.parent_pid == ROOTTASK_PID &&
-              (qinfo_zomb.flags & RTMUX_FLG_PROC_ZOMBIE)))) {
-            process_destroy_call(pid);
-        }
-    }
-
+    proc_terminate_reap(pid, woke > 0);
     root_trace("proc_terminate: pid=%d cleanup done\n", pid);
     return 0;
 }

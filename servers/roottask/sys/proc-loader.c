@@ -163,6 +163,11 @@ int loader_exit(ioserv_context_t *ctp, union proc_msg_union *msg, pid_t pid)
         msg_error(lcp->ctx.rcvid, r);
         replied = 1;
     }
+
+    /* A test can hold the context here, its spawner answered and free to exit
+     * (CONFIG_DEBUG_INJECT), so that a second notice for pid arrives inside.
+     */
+    proc_pgrp_window(PGRP_WINDOW_LOADER_EXIT);
     loader_context_free(lcp);
     (void) process_clear_lcp(pid);
     return replied;
