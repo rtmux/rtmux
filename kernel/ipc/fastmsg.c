@@ -1544,8 +1544,7 @@ static bool msg_copy_loan_locked(void)
 
     if (msg_copy_running && msg_copy_running->copy_job.prio > loan)
         loan = msg_copy_running->copy_job.prio;
-    if (!copier ||
-        loan == __atomic_load_n(&copier->pend_loan, __ATOMIC_ACQUIRE))
+    if (!copier || loan == thread_pend_prio(copier))
         return false;
     thread_set_pend_loan(copier, loan);
     return true;
@@ -3015,13 +3014,12 @@ static int sendv_body(thread_t *act,
 
     /* To prevent priority inversion, lend the pending send to the threads that
      * last received on this channel until they next receive or reply, without
-     * critical-event state; the sender's partition goes along for a thread
-     * whose own may not run (channel_lend_pending). The raise is made under
+     * critical-event state (channel_lend_pending). The raise is made under
      * chp->lock and capped at the queue head, so a send received meanwhile
      * lends nothing.
      */
     if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
-        channel_lend_pending(chp, sender->priority, true, sender->dpp);
+        channel_lend_pending(chp, sender->priority, true);
 
     /* Deliver a send timeout that expired while arming (see the REPLY path),
      * then match. The send is published: a receiver that was claimed when the
@@ -3111,7 +3109,7 @@ int kdecl ksys_msg_sendv(thread_t *act, struct kcall_args_msg_sendv *kap)
 
 void rdecl thread_pend_loan_resettle(thread_t *thp)
 {
-    int32_t last = thp->last_chid;
+    int32_t last = thread_last_chid(thp);
     unsigned chid = (unsigned) last;
     vector_t *chvec = &thp->process->chancons;
     kspinlock_t *lookup_lock = &thp->process->vec_slock;
@@ -3124,7 +3122,7 @@ void rdecl thread_pend_loan_resettle(thread_t *thp)
     if (msg_copy_resettle_copier(thp))
         return;
     if (last < 0) {
-        thread_set_pend_loan(thp, 0);
+        thread_set_pend_loan_on(thp, last, 0);
         return;
     }
     if (chid & RTMUX_GLOBAL_CHANNEL) {
@@ -3140,17 +3138,15 @@ void rdecl thread_pend_loan_resettle(thread_t *thp)
     kspinlock_lock(lookup_lock);
     chp = vector_lookup(chvec, chid);
     kspinlock_unlock(lookup_lock);
-    if (!chp || chp->type != TYPE_CHANNEL) {
-        thread_set_pend_loan(thp, 0);
+    if (!chp || chp->type != TYPE_CHANNEL || chp->chid != last) {
+        thread_set_pend_loan_on(thp, last, 0);
     } else {
         /* Under chp->lock, so a send queued meanwhile raises after it. A
-         * receive on another channel since the read above owns the loan now.
+         * receive on another channel since the read above ended the loan and
+         * owns the word now, which the set leaves alone.
          */
         kspinlock_lock(&chp->lock);
-        if (thp->last_chid == last)
-            thread_set_pend_loan(thp, thp->last_chid == chp->chid
-                                          ? channel_pending_loan_locked(chp)
-                                          : 0);
+        thread_set_pend_loan_on(thp, last, channel_pending_loan_locked(chp));
         kspinlock_unlock(&chp->lock);
     }
     rcu_read_unlock(&connobj_rcu);
@@ -3418,8 +3414,12 @@ int kdecl ksys_msg_receivev(thread_t *act, struct kcall_args_msg_receivev *kap)
      * MSG_DELIVERY (probe-and-claim).
      */
 
-    chid =
-        (unsigned) (act->last_chid = kap->chid); /* Used for priority boost */
+    /* Used for priority boost. A loan lent for the channel served before ends
+     * here, settled at kernel exit.
+     */
+    if (thread_serve_channel(act, kap->chid))
+        thread_prio_defer_settle(act);
+    chid = (unsigned) kap->chid;
     chvec = &act->process->chancons;
 
     /* Open a connobj_rcu read section so the receiver's own chp (looked up
@@ -4125,10 +4125,10 @@ static void reply_pending_loan_locked(thread_t *act,
 {
     unsigned pending;
 
-    if (act->client || act->last_chid != chp->chid)
+    if (act->client || thread_last_chid(act) != chp->chid)
         return;
     pending = channel_pending_loan_locked(chp);
-    if (act->pend_loan != pending) {
+    if (thread_pend_prio(act) != pending) {
         thread_set_pend_loan(act, pending);
         *changedp = true;
     }

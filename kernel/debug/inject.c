@@ -381,7 +381,6 @@ static int inject_net_vthread(uint64_t pid, uint64_t vtid)
         vthp->policy = SCHED_FIFO;
         vthread_init_prio((thread_t *) (void *) vthp, act->real_priority);
         vthp->dpp = vthp->orig_dpp = act->dpp;
-        vthp->last_chid = -1;
         vthp->un.remote.vtid = (uint32_t) vtid;
 
         /* No lock: the remote IPC service's calls and these, one at a time by

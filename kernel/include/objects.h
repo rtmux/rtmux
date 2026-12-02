@@ -833,7 +833,6 @@ typedef struct thread_entry { /* Also used for vthread_entry */
     __typeof__(((debug_thread_t *) 0)->blocked.connect) debug_connect;
     pthread_t debug_join_tid;
     uintptr_t debug_sync_mutex;
-    int32_t last_chid;
     void *status;
 
     /* Request identity (kernel/ipc/message-core.c). req_gen names the request
@@ -960,7 +959,8 @@ typedef struct thread_entry { /* Also used for vthread_entry */
      *
      * pend_loan: the highest send or notification still queued on the channel
      * this thread serves; raised when one is queued, reset from the queue head
-     * when this thread receives or replies.
+     * when this thread receives or replies. Packed with that channel, the one
+     * this thread last received on (thread_last_chid), in one word.
      *
      * pi_loan: the highest priority a PI waiter or a PRIO_PROTECT ceiling
      * lends: the cached result of the owned-turnstile walk, refreshed under
@@ -970,7 +970,7 @@ typedef struct thread_entry { /* Also used for vthread_entry */
      * and real_priority; scripts/check-prio-writes.sh enforces that.
      */
     uint64_t msg_loan;
-    uint8_t pend_loan;
+    uint64_t pend_loan;
     uint8_t pi_loan;
 
     /* Link in a hart's list of servers whose priority settle a client's

@@ -250,7 +250,6 @@ static void ksys_start_roottask_umode(void)
      * checks "did this thread's stack come from proc service".
      */
     thp->flags = RTMUX_FLG_THR_NOMULTISIG | RTMUX_FLG_THR_ALLOCED_STACK;
-    thp->last_chid = -1;
     thp->start_time = prp->start_time;
     thp->tid = 0;
 

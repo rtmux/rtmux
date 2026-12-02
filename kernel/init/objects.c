@@ -250,7 +250,6 @@ void init_objects()
             thp->runcpu = cpu;
             /* default_runmask stays zero so children inherit the parent. */
             thp->runmask = ~(1U << cpu);
-            thp->last_chid = -1;
             thp->policy = SCHED_RR;
             thp->sched_flags = 0;
             thp->dpp = thp->orig_dpp = dpp;

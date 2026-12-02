@@ -92,7 +92,6 @@ static void thread_recycle_reset(thread_t *thp)
     memset(&thp->debug_connect, 0, sizeof thp->debug_connect);
     thp->debug_join_tid = 0;
     thp->debug_sync_mutex = 0;
-    thp->last_chid = -1;
     thp->status = NULL;
     thp->req_gen = 0;
     thp->rcv_key = 0;
@@ -1123,7 +1122,6 @@ int rdecl kernel_thread_create(void (*entry)(void *),
     thread_init_prio(thp, priority);
     thp->dpp = thp->orig_dpp = kernel_threads_prp->default_dpp;
     thp->runmask = thp->default_runmask = runmask;
-    thp->last_chid = -1;
     thp->flags = RTMUX_FLG_THR_NOMULTISIG | RTMUX_FLG_THR_DETACHED;
     thp->start_time = kernel_threads_prp->start_time;
 
@@ -1288,7 +1286,6 @@ int rdecl thread_create(thread_t *act,
     thread_recycle_reset(thp);
     thp->process = prp;
     thp->type = TYPE_THREAD;
-    thp->last_chid = -1;
     thp->syscall = -1;
     thp->client = 0;
     thp->blocked_on_turnstile = NULL;

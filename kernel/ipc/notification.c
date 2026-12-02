@@ -453,7 +453,7 @@ int rdecl notification_deliver(channel_t *chp,
          */
         inject_notification_lend_window();
         if (fresh && (chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
-            channel_lend_pending(chp, prio, true, NULL);
+            channel_lend_pending(chp, prio, true);
 
         rcu_read_unlock(&tthread_rcu);
         return EOK;

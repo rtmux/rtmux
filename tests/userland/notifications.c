@@ -2577,6 +2577,68 @@ int send_lend_window(void)
     return 0;
 }
 
+/* A pending loan belongs to the channel it was lent for. The thread serves A
+ * (a timed-out receive names it), a notification queued there lends it its
+ * priority, and a receive on B, which times out with nothing queued, must end
+ * that loan: B's queue is empty, so nothing is left to lend.
+ */
+#define MOVE_BASE 10
+#define MOVE_PRIO 20
+
+static int move_curprio(void)
+{
+    struct sched_param sp;
+
+    return __sched_get(0, 0, &sp) == -1 ? -1 : sp.sched_curpriority;
+}
+
+static void test_pending_loan_moves_with_channel(void)
+{
+    struct sched_param before, base = {.sched_priority = MOVE_BASE};
+    struct _notification n;
+    int policy, chid_a = -1, coid_a = -1, chid_b = -1;
+    int lent = -1, after = -1, rc_a, rc_b, err_b;
+    char detail[128];
+
+    policy = __sched_get(0, 0, &before);
+    if (policy == -1 || __sched_set(0, 0, SCHED_FIFO, &base) != EOK) {
+        test_fail("pending loan move fixture", strerror(errno));
+        return;
+    }
+    if (!test_chan_open(0, &chid_a, &coid_a) ||
+        (chid_b = channel_create(0)) == -1) {
+        test_fail("pending loan move fixture", strerror(errno));
+        goto out;
+    }
+    test_receive_within(1000000ULL);
+    rc_a = msg_receive_notification(chid_a, &n, sizeof n, NULL);
+    if (rc_a != -1 ||
+        msg_send_notification(coid_a, MOVE_PRIO, 11, 1) != EOK) {
+        test_fail("pending loan move fixture", "could not serve A");
+        goto out;
+    }
+    lent = move_curprio();
+    test_receive_within(1000000ULL);
+    errno = 0;
+    rc_b = msg_receive_notification(chid_b, &n, sizeof n, NULL);
+    err_b = errno;
+    after = move_curprio();
+    snprintf(detail, sizeof detail,
+             "lent %d (want %d), receive on B rc %d errno %d, then at %d (want %d)",
+             lent, MOVE_PRIO, rc_b, err_b, after, MOVE_BASE);
+    check(lent == MOVE_PRIO && rc_b == -1 && err_b == ETIMEDOUT &&
+              after == MOVE_BASE,
+          "a receive on another channel ends the pending loan", detail);
+out:
+    if (coid_a != -1)
+        (void) __connect_detach((uint64_t) coid_a);
+    if (chid_a != -1)
+        (void) channel_destroy(chid_a);
+    if (chid_b != -1)
+        (void) channel_destroy(chid_b);
+    (void) __sched_set(0, 0, policy, &before);
+}
+
 void test_notifications(void)
 {
     struct sched_param before;
@@ -2659,6 +2721,7 @@ void test_notifications(void)
     test_notification_global_channel();
     test_client_info_after_disconnect();
     test_nfds_race();
+    test_pending_loan_moves_with_channel();
     if (disconnect_under_alloc_failure() == TC_EXIT_SKIP)
         test_skip("disconnect_under_alloc_failure", "fault injection unavailable");
 }

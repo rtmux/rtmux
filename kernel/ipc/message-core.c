@@ -1201,7 +1201,7 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
      * serving the channel until they next receive or reply.
      */
     if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
-        channel_lend_pending(chp, prio, true, NULL);
+        channel_lend_pending(chp, prio, true);
 
     /* Hand the send to a parked receiver, if one is free. */
     msg_channel_match(chp);
