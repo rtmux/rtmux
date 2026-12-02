@@ -1,5 +1,34 @@
 if ARCH_RISCV
 
+choice
+    prompt "Target machine"
+    default MACHINE_QEMU_VIRT
+
+config MACHINE_QEMU_VIRT
+    bool "QEMU virt"
+    select RISCV_PLIC
+
+config MACHINE_HIFIVE_UNMATCHED
+    bool "SiFive HiFive Unmatched (FU740)"
+    select RISCV_PLIC
+
+config MACHINE_SPACEMIT_K3
+    bool "SpacemiT K3"
+    help
+      AIA APLIC + IMSIC and no PLIC: the kernel boots with external
+      interrupts disabled until APLIC/IMSIC support lands.
+
+endchoice
+
+config RISCV_PLIC
+    bool
+    help
+      The machine routes external interrupts through a PLIC. Without it,
+      or on a device tree that describes no PLIC, the kernel boots with
+      external interrupts disabled: SIE.SEIE stays clear and an interrupt
+      attach fails with EINVAL. PB-INTC-ABSENT in
+      docs/platform-boundary-contracts.md lists what that costs userland.
+
 config PAGE_OFFSET
     hex "Kernel virtual address base (PAGE_OFFSET)"
     default 0xffffffe000000000
