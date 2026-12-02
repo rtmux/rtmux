@@ -619,11 +619,18 @@ static __inline__ void __attribute__((__unused__)) atomic_boundary()
 #define _FORCE_KILL_SELF (_TOPBIT32 >> 1)
 #define _FORCE_NO_UNBLOCK (_TOPBIT32 >> 2)
 
+/* The wake is a cancel: the call that ends the wait, or that marks the unblock
+ * of a reply wait for its server to end, posts RTMUX_ATF_CANCEL before the
+ * thread can run; any other call posts nothing.
+ */
+#define _FORCE_CANCEL (_TOPBIT32 >> 3)
+
 /* If another _FORCE_* flag is added, be sure to add it to _FORCE_BITS below and
  * make sure that dispatch.c is recompiled so that we properly mask all these
  * bits off before passing the errno to kcall_err().
  */
-#define _FORCE_BITS (_FORCE_SET_ERROR | _FORCE_KILL_SELF | _FORCE_NO_UNBLOCK)
+#define _FORCE_BITS \
+    (_FORCE_SET_ERROR | _FORCE_KILL_SELF | _FORCE_NO_UNBLOCK | _FORCE_CANCEL)
 
 /* Smallest ticksize allowed (10 us for now) */
 #define RTMUX_TICKSIZE_MIN 10000

@@ -577,6 +577,8 @@ void inject_exit_begin(const process_t *prp);
 void inject_exit_handed_over(const process_t *prp, const thread_t *thp);
 void inject_vector_grow_window(const vector_t *vec);
 void inject_send_handoff_window(const process_t *prp);
+void inject_netcon_ready_window(const process_t *prp);
+void inject_netcon_ready_passed(void);
 void inject_send_lend_window(const process_t *prp);
 bool inject_block_release_window(thread_t *thp);
 void inject_block_release_done(void);
@@ -874,6 +876,11 @@ static inline void inject_send_handoff_window(const process_t *prp)
 {
     (void) prp;
 }
+static inline void inject_netcon_ready_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_netcon_ready_passed(void) {}
 static inline void inject_send_lend_window(const process_t *prp)
 {
     (void) prp;

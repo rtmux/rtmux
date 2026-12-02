@@ -153,7 +153,8 @@ static const struct toolbox_applet applets[] = {
      "SITE | site-release "
      "SITE | site-watch-spin SITE | site-watch imto-disarm | disarm-imto | "
      "imto-arm-is PID | "
-     "imto-disarmed | check-stall-arm SITE | check-snapshot | alloc-status | "
+     "imto-disarmed | check-stall-arm SITE | check-snapshot | "
+     "check-arm-contract | alloc-status | "
      "fail-sched-set PID COUNT | sched-set-status | "
      "sched-set-displaced MIN | stall-lock PID MS | "
      "stall-lock-early PID MS | stall-lock-propagated PID MS | "
@@ -185,6 +186,7 @@ static const struct toolbox_applet applets[] = {
      "irq-heir-passed PID MIN | valid-thp PID TID [exit-held|create-held] | "
      "stall-timer-settime PID MS | stall-notification-lend PID MS | "
      "stall-stop PID MS | stall-send-handoff PID MS | "
+     "stall-netcon-ready PID MS | "
      "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "
      "exit-overlaps MIN | stall-thread-counted PID MS | "
      "stall-send-lend PID MS | stall-copier PID MS | "
@@ -3525,8 +3527,112 @@ static bool inject_snapshot_arm_state(unsigned site,
 }
 
 /* Mutate one shared request only after the kernel has loaded its input and
- * reported the injected hold. No child or thread is created while held.
+ * reported the injected hold. No child or thread is created while held. The arm
+ * contract: an out-of-range pid for an allocation failure and an unknown or
+ * malformed priority-settle query are refused, the query with a negative errno
+ * (it returns a count), and an arm of a site whose arm word another arm holds
+ * fails with EBUSY and leaves the armed tid as it was.
  */
+static int inject_check_arm_contract(void)
+{
+    static struct inject_snapshot_fixture f;
+    const uint64_t pid = INT32_MAX;
+    const uint64_t first = 1234ULL << 32 | 1000, held = 5678ULL << 32 | 1000;
+    struct kcall_args_debug_inject a;
+    const char *stage = "allocation failure pid";
+    unsigned saved_mask = 1;
+    bool pinned = false, victim_live = false;
+    pthread_t victim;
+    long result;
+    int answer = 1;
+
+    a = (struct kcall_args_debug_inject) {
+        .op = INJECT_OP_FAIL_NEXT_ALLOC, .arg0 = 0, .arg1 = INT32_MAX + 1ULL};
+    result = syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a);
+    if (result != EINVAL && result != -EINVAL)
+        goto out;
+    stage = "priority-settle query";
+    static const uint64_t settle_bad[][2] = {
+        {7, 0}, {4, 0}, {4, INJECT_SPIN_MAX_MS + 1ULL}};
+    for (size_t i = 0; i < sizeof settle_bad / sizeof settle_bad[0]; i++) {
+        if (inject_call(INJECT_OP_PRIO_SETTLE_STATS, settle_bad[i][0],
+                        settle_bad[i][1]) != -EINVAL)
+            goto out;
+    }
+
+    stage = "two harts";
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2)
+        goto out;
+    stage = "baseline arm";
+    a = (struct kcall_args_debug_inject) {
+        .op = INJECT_OP_STALL_BLOCK_RECHECK, .arg0 = pid, .arg1 = first};
+    if (syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0 ||
+        !inject_snapshot_arm_state(STALL_BLOCK_RECHECK, pid, first))
+        goto out;
+    f = (struct inject_snapshot_fixture) {0};
+    f.args = (struct kcall_args_debug_inject) {
+        .op = INJECT_OP_STALL_BLOCK_RECHECK, .arg0 = pid, .arg1 = held};
+    stage = "victim";
+    if (pthread_create(&victim, NULL, inject_snapshot_victim, &f) != 0)
+        goto out;
+    victim_live = true;
+    if (!inject_snapshot_wait(&f.ready, 5000) || f.pin_result != 0)
+        goto out;
+    pinned = thread_ctl(RTMUX_TCTL_RUNMASK_GET_AND_SET, &saved_mask) == 0;
+    stage = "hold the victim's arm";
+    a = (struct kcall_args_debug_inject) {
+        .op = INJECT_OP_STALL_ARM,
+        .arg0 = (uint64_t) getpid(),
+        .arg1 = (uint64_t) (unsigned) f.tid << 32 | STALL_BLOCK_RECHECK};
+    if (!pinned || syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a) != 0)
+        goto out;
+    atomic_store_explicit(&f.go, 1, memory_order_release);
+    struct timespec start, now;
+    bool taken = false;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
+        goto out;
+    do {
+        taken = inject_call(INJECT_OP_SITE_STATUS, STALL_ARM, 0) == 1;
+        if (taken || clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+            break;
+        sched_yield();
+    } while ((now.tv_sec - start.tv_sec) * 1000L +
+                 (now.tv_nsec - start.tv_nsec) / 1000000L <
+             5000);
+    if (!taken)
+        goto out;
+    stage = "concurrent arm";
+    a = (struct kcall_args_debug_inject) {.op = INJECT_OP_STALL_BLOCK_RECHECK,
+                                          .arg0 = pid,
+                                          .arg1 = 9999ULL << 32 | 1000};
+    result = syscall_priv(__KSYS_PRIV_DEBUG_INJECT, &a);
+    if ((result != EBUSY && result != -EBUSY) ||
+        !inject_snapshot_arm_state(STALL_BLOCK_RECHECK, pid, first))
+        goto out;
+    stage = "held arm completes";
+    (void) inject_call(INJECT_OP_SITE_RELEASE, STALL_ARM, 0);
+    if (!inject_snapshot_wait(&f.done, 10000))
+        goto out;
+    (void) pthread_join(victim, NULL);
+    victim_live = false;
+    if (f.result != 0 ||
+        !inject_snapshot_arm_state(STALL_BLOCK_RECHECK, pid, held))
+        goto out;
+    answer = 0;
+out:
+    (void) inject_call(INJECT_OP_SITE_RELEASE, STALL_ARM, 0);
+    if (victim_live) {
+        atomic_store_explicit(&f.go, 1, memory_order_release);
+        if (inject_snapshot_wait(&f.done, 10000))
+            (void) pthread_join(victim, NULL);
+    }
+    if (pinned)
+        (void) thread_ctl(RTMUX_TCTL_RUNMASK, (void *) (uintptr_t) saved_mask);
+    if (answer)
+        fprintf(stderr, "inject: arm contract failed at %s\n", stage);
+    return answer;
+}
+
 static int inject_check_snapshot(void)
 {
     static struct inject_snapshot_fixture f;
@@ -3816,6 +3922,8 @@ static int applet_inject(int argc, char **argv)
 
     if (argc == 2 && !strcmp(argv[1], "check-snapshot")) {
         return inject_check_snapshot();
+    } else if (argc == 2 && !strcmp(argv[1], "check-arm-contract")) {
+        return inject_check_arm_contract();
     } else if (argc == 3 && !strcmp(argv[1], "check-stall-arm")) {
         return inject_check_stall_arm(argv[2]);
     } else if (argc == 4 && !strcmp(argv[1], "spin-irqoff")) {
@@ -3913,6 +4021,8 @@ static int applet_inject(int argc, char **argv)
             [STALL_THREAD_COUNTED] = "thread-counted",
             [STALL_IRQ_MARK] = "irq-mark",
             [STALL_REMOTE_PIN] = "remote-pin",
+            [STALL_ARM] = "arm",
+            [STALL_NETCON_READY] = "netcon-ready",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
@@ -3924,6 +4034,7 @@ static int applet_inject(int argc, char **argv)
             [INJECT_SITE_IRQ_TARGET_MOVED] = "irq-target-moved",
             [INJECT_SITE_IRQ_CLAIM_MOVED] = "irq-claim-moved",
             [INJECT_SITE_IRQ_MARK_WAITED] = "irq-mark-waited",
+            [INJECT_SITE_NETCON_PASSED] = "netcon-passed",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -4315,6 +4426,9 @@ static int applet_inject(int argc, char **argv)
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "stall-notification-lend")) {
         rc = inject_call(INJECT_OP_STALL_NOTIFICATION_LEND,
+                         strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-netcon-ready")) {
+        rc = inject_call(INJECT_OP_STALL_NETCON_READY,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "stall-send-handoff")) {
         rc = inject_call(INJECT_OP_STALL_SEND_HANDOFF,

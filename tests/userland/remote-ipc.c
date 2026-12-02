@@ -24,11 +24,15 @@
  * - a REPLY timeout on a notification the service holds;
  * - the priority such a notification lends the service thread that takes
  *   it;
+ * - a send for a virtual thread whose receiver, readied, blocks in a timed
+ *   send of its own before the hand-off returns: the hand-off must not arm a
+ *   timeout of the receiver;
  * - all of it again after the service channel is destroyed under the
  *   connections: every call must fail, and none may fault.
  *
- * This runs the paths that can be reached. It is not a race test: nothing
- * here overlaps a destroy, and each exchange is made one at a time.
+ * This runs the paths that can be reached. Only the hand-off case holds a
+ * window open (with /bin/inject stalls); nothing here overlaps a destroy, and
+ * each exchange is made one at a time.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -412,6 +416,306 @@ out:
         (void) channel_destroy(lch);
 }
 
+/* ri_netcon_rearm: the receiver R of virtual thread sends, which then sends
+ * with a REPLY timeout of its own to a second server S; the virtual thread's
+ * sender V; and how far each round has got.
+ */
+#define RI_REARM_TRIES 100
+#define RI_REARM_REPLY_NS 8000000000ULL /* R's own REPLY timeout */
+
+struct ri_rearm {
+    int lch, l2coid, l2ch, ncoid, svc;
+    atomic_int round;       /* main: the round V may send in */
+    atomic_int received;    /* R: the round it received */
+    atomic_int s_received;  /* S: the round whose send it holds */
+    atomic_int s_go;        /* main: the round S may reply in */
+    atomic_int own_done;    /* R: the round whose own send returned */
+    atomic_int own_ok;      /* R: the round whose own send was answered */
+    atomic_int sent;        /* V: the round whose send returned */
+    atomic_int drain;       /* main: answer the service until cleared */
+    atomic_int stop;
+    atomic_int r_err, own_err; /* R's, read unjoined if need be */
+    atomic_int v_rc;
+};
+
+/* R, on hart 1: receive a virtual thread's send, send to S with a REPLY
+ * timeout, then answer the virtual thread (through the service). A receive
+ * that ends otherwise ends the loop, its errno kept; so does an own send that
+ * fails other than by timing out, or is not timed (own_err), after the answer.
+ */
+static void *ri_rearm_receiver(void *raw)
+{
+    struct ri_rearm *x = raw;
+    char buf[2], ok = 'k', rep;
+
+    (void) test_pin_mask(2);
+    for (int i = 1; !atomic_load(&x->stop); i++) {
+        int rcvid = msg_receive(x->lch, buf, sizeof buf, NULL);
+        uint64_t ns = RI_REARM_REPLY_NS;
+
+        if (rcvid <= 0) {
+            atomic_store(&x->r_err, rcvid == -1 ? errno : -1);
+            break;
+        }
+        atomic_store(&x->received, i);
+        if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL, &ns,
+                            NULL) == -1)
+            atomic_store(&x->own_err, errno ? errno : -1);
+        else if (msg_send(x->l2coid, &ok, 1, &rep, 1) == 0)
+            atomic_store(&x->own_ok, i);
+        else if (errno != ETIMEDOUT)
+            atomic_store(&x->own_err, errno ? errno : -1);
+        atomic_store(&x->own_done, i);
+        (void) msg_reply(rcvid, 0, &ok, 1);
+        if (atomic_load(&x->own_err))
+            break;
+    }
+    return NULL;
+}
+
+/* S, on hart 2: hold each of R's sends until main lets it reply. */
+static void *ri_rearm_server(void *raw)
+{
+    struct ri_rearm *x = raw;
+    char buf, ok = 'k';
+
+    (void) test_pin_mask(4);
+    for (int i = 1;; i++) {
+        test_receive_within(30000000000ULL);
+        int rcvid = msg_receive(x->l2ch, &buf, 1, NULL);
+
+        if (rcvid <= 0)
+            break;
+        atomic_store(&x->s_received, i);
+        while (atomic_load(&x->s_go) < i && !atomic_load(&x->stop))
+            sleep_ms(1);
+        (void) msg_reply(rcvid, 0, &ok, 1);
+    }
+    return NULL;
+}
+
+/* V, on hart 3: the service's send for virtual thread 7, once per round. */
+static void *ri_rearm_sender(void *raw)
+{
+    struct ri_rearm *x = raw;
+
+    (void) test_pin_mask(8);
+    for (int i = 1; !atomic_load(&x->stop); i++) {
+        while (atomic_load(&x->round) < i && !atomic_load(&x->stop))
+            sleep_ms(1);
+        if (atomic_load(&x->stop))
+            break;
+        atomic_store(&x->v_rc, ri_vthread_send(x->ncoid, 7, 'x'));
+        atomic_store(&x->sent, i);
+    }
+    return NULL;
+}
+
+/* At cleanup, R's answer to a virtual thread waits on the service: answer it
+ * whenever R gets there, until every thread is joined.
+ */
+static void *ri_rearm_drainer(void *raw)
+{
+    struct ri_rearm *x = raw;
+    char got[2];
+
+    while (atomic_load(&x->drain))
+        (void) ri_service_answer(x->svc, got);
+    return NULL;
+}
+
+/* A send for a virtual thread that hands its message to a waiting receiver
+ * readies the receiver, which can then run on another hart and block in a send
+ * of its own with a REPLY timeout before the hand-off returns. Hold the
+ * hand-off there until the receiver is reply-blocked, then let it go with an
+ * arm of the receiver's timeout held (timeout-start) and the receiver's own
+ * send answered meanwhile. The hand-off has no wait of the receiver's to time:
+ * it must not reach that arm. One that does binds the receiver's timer to a
+ * wait that ended, and the timer ends the receiver's next receive.
+ */
+static void ri_netcon_rearm(int svc, const char *pid)
+{
+    static struct ri_rearm x;
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    pthread_t tr, ts, tv, td;
+    bool have_r = false, have_s = false, have_v = false, serving = false;
+    bool drainer;
+    int tries, rounds = 0, slow = 0, misbound = 0, lost = 0, n;
+    char cbuf[16], tid[24], got[2], detail[200];
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+        test_skip("remote_ipc hand-off arms no receiver timeout",
+                  "needs four harts");
+        return;
+    }
+    memset(&x, 0, sizeof x);
+    x.l2ch = x.l2coid = -1;
+    /* This thread and the inject helper on hart 0, off V's held hart 3. */
+    (void) test_pin_mask(1);
+    x.lch = channel_create(0);
+    x.ncoid = x.lch == -1 ? -1
+                          : connect_attach(0, getpid(), x.lch,
+                                           RTMUX_SIDE_CHANNEL,
+                                           RTMUX_FLG_COF_NETCON);
+    snprintf(cbuf, sizeof cbuf, "%d", x.ncoid);
+    if (x.ncoid == -1 || !test_chan_open(0, &x.l2ch, &x.l2coid) ||
+        inject_run("net-cred", pid, cbuf) != 0 ||
+        inject_run("net-vthread", pid, "7") != 0 ||
+        inject_serve_start(&srv) != 0) {
+        test_fail("remote_ipc hand-off arm fixture", strerror(errno));
+        goto out;
+    }
+    serving = true;
+    have_r = pthread_create(&tr, NULL, ri_rearm_receiver, &x) == 0;
+    have_s = have_r && pthread_create(&ts, NULL, ri_rearm_server, &x) == 0;
+    have_v = have_s && pthread_create(&tv, NULL, ri_rearm_sender, &x) == 0;
+    if (!have_v)
+        goto out;
+    snprintf(tid, sizeof tid, "%u", (unsigned) tr);
+    for (tries = 1; tries <= RI_REARM_TRIES; tries++) {
+        bool armed, taken = false, passed = false;
+
+        if (!test_thread_blocked(tr, STATE_RECEIVE) ||
+            inject_serve_cmd(&srv, "stall-netcon-ready %s 10000", pid) != 0)
+            break;
+        atomic_store(&x.round, tries);
+        if (inject_serve_cmd(&srv, "site-wait netcon-ready") != 0)
+            break;
+        /* R received and is blocked in its own send. Its hart arms R's own
+         * timer as it switches away, microseconds after the state seen here;
+         * only then may an arm of R's timeout hold, so R's does not. A round
+         * that finds R past that wait already (this thread was held off
+         * longer than R's timeout) tests nothing.
+         */
+        armed = test_wait_flag(&x.s_received, tries, 5000) &&
+                test_thread_blocked(tr, STATE_REPLY);
+        if (armed) {
+            sleep_ms(2);
+            armed = inject_serve_cmd(&srv, "stall-timeout-start %s %s 2000",
+                                     pid, tid) == 0;
+        }
+        (void) inject_serve_cmd(&srv, "site-release netcon-ready");
+        /* The hand-off gets past the old arm's place, or holds in an arm. */
+        for (int ms = 0; armed && ms < 10000; ms++) {
+            if (inject_serve_cmd(&srv, "site-status timeout-start") == 0) {
+                taken = true;
+                break;
+            }
+            if (inject_serve_cmd(&srv, "site-status netcon-passed") == 0) {
+                passed = true;
+                break;
+            }
+            sleep_ms(1);
+        }
+        /* The hold the probe takes is sticky: a stray arm that held and
+         * expired while this thread was held off reads as passed too.
+         */
+        if (passed && inject_serve_cmd(&srv, "site-status timeout-start") == 0)
+            taken = true;
+        /* Disarmed before R runs on, unless a stray arm is held: R's own send
+         * is then answered under it.
+         */
+        if (armed && !taken)
+            (void) inject_serve_cmd(&srv, "stall-timeout-start 2147483647 1 1");
+        atomic_store(&x.s_go, tries);
+        if (!test_wait_flag(&x.own_done, tries, 10000) ||
+            atomic_load(&x.own_err))
+            lost++; /* R's own send hung, failed or was not timed */
+        if (taken) {
+            misbound++;
+            (void) inject_serve_cmd(&srv, "site-release timeout-start");
+            (void) inject_serve_cmd(&srv,
+                                    "stall-timeout-start 2147483647 1 1");
+        }
+        n = ri_service_answer(svc, got);
+        /* V's send returns 1 once handed off. */
+        if (n != 1 || !test_wait_flag(&x.sent, tries, 5000) ||
+            atomic_load(&x.v_rc) != 1)
+            lost++;
+        if (lost) {
+            printf("ri_netcon_rearm: round %d lost: armed %d, taken %d, passed "
+                   "%d, own done %d ok %d err %d, answer %d, sent %d rc %d\n",
+                   tries, armed, taken, passed, atomic_load(&x.own_done),
+                   atomic_load(&x.own_ok), atomic_load(&x.own_err), n,
+                   atomic_load(&x.sent), atomic_load(&x.v_rc));
+            break;
+        }
+        /* A round tested nothing if its netcon hold expired before its release
+         * or R's own timer ended R's wait first (this thread was held off that
+         * long): it is slow, not lost.
+         */
+        if (taken || (passed && atomic_load(&x.own_ok) == tries))
+            rounds++;
+        else
+            slow++;
+        if (taken) {
+            /* The stray timer, if any, ends R's next receive. */
+            sleep_ms((long) (RI_REARM_REPLY_NS / 1000000) + 500);
+            break;
+        }
+    }
+out:
+    atomic_store(&x.stop, 1);
+    atomic_store(&x.round, INT32_MAX);
+    atomic_store(&x.s_go, INT32_MAX);
+    if (serving) {
+        (void) inject_serve_cmd(&srv, "stall-netcon-ready 2147483647 1");
+        (void) inject_serve_cmd(&srv, "site-release netcon-ready");
+        (void) inject_serve_cmd(&srv, "site-release timeout-start");
+        inject_serve_stop(&srv);
+    }
+    /* Detaching and destroying end V's send, R's receive and own send and S's
+     * receive; the drainer answers what R waits on the service for.
+     */
+    x.svc = svc;
+    atomic_store(&x.drain, 1);
+    drainer = pthread_create(&td, NULL, ri_rearm_drainer, &x) == 0;
+    if (!drainer) {
+        /* R may wait on the service for good: leave the threads, which end
+         * with the channels, unjoined.
+         */
+        test_fail("remote_ipc hand-off arm fixture", "no service drainer");
+        have_r = have_s = have_v = false;
+    }
+    /* The network connection first: a channel destroyed with one still
+     * attached waits on the service for its remote side.
+     */
+    if (x.ncoid != -1)
+        (void) __connect_detach((uint64_t) x.ncoid);
+    if (x.l2ch != -1)
+        (void) channel_destroy(x.l2ch);
+    if (x.lch != -1)
+        (void) channel_destroy(x.lch);
+    if (have_v)
+        (void) pthread_join(tv, NULL);
+    if (have_s)
+        (void) pthread_join(ts, NULL);
+    if (have_r)
+        (void) pthread_join(tr, NULL);
+    atomic_store(&x.drain, 0);
+    if (drainer)
+        (void) pthread_join(td, NULL);
+    (void) test_pin_mask(~0U);
+    snprintf(detail, sizeof detail,
+             "%d of %d rounds, %d slow, %d reached the receiver's arm, %d "
+             "lost; receiver's last receive errno %d, own send errno %d",
+             rounds, RI_REARM_TRIES, slow, misbound, lost,
+             atomic_load(&x.r_err), atomic_load(&x.own_err));
+    printf("ri_netcon_rearm: %s\n", detail);
+    /* Every round complete or slow, a tenth slow at most, or the last round
+     * the stray arm ended.
+     */
+    check(have_v && lost == 0 &&
+              ((rounds + slow == RI_REARM_TRIES &&
+                slow <= RI_REARM_TRIES / 10) ||
+               misbound > 0),
+          "remote_ipc hand-off arm fixture", detail);
+    check(misbound == 0 && atomic_load(&x.r_err) != ETIMEDOUT,
+          "remote_ipc hand-off arms no receiver timeout", detail);
+    if (x.l2coid != -1)
+        (void) __connect_detach((uint64_t) x.l2coid);
+}
+
 /* A local client of the remote IPC service, in a process of its own: one
  * send of one byte on a connection to the service channel. Exits 0 once the
  * service replied.
@@ -760,6 +1064,7 @@ int test_remote_ipc(void)
     ri_foreign_client_info(svc, false);
     ri_foreign_client_info(svc, true);
     ri_notify_reply_timeout(svc, coid);
+    ri_netcon_rearm(svc, pid);
     ri_notify_lent_priority(svc, coid);
 
     /* The service channel goes, under both connections. The registration

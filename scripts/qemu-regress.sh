@@ -3844,6 +3844,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  rejected stall arm imto-bounce[[:space:]]*$' \
             '^  PASS  rejected stall arm block-recheck[[:space:]]*$' \
             '^  PASS  rejected stall arm timeout-start[[:space:]]*$' \
+            '^  PASS  inject arm contract[[:space:]]*$' \
             '^  PASS  reply_unblock_restart reply completes[[:space:]]*$' \
             '^  PASS  reply_unblock_restart restart taken[[:space:]]*$' \
             '^  PASS  reply_unblock_restart[[:space:]]*$' \
@@ -3874,6 +3875,9 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  block recheck race fixture[[:space:]]*$' \
             '^  PASS  stale block recheck leaves the new wait intact[[:space:]]*$' \
             '^  PASS  later cancel ends the new wait[[:space:]]*$' \
+            '^  PASS  block recheck lost-claim fixture[[:space:]]*$' \
+            '^  PASS  stale block recheck leaves the new wait intact \(lost claim\)[[:space:]]*$' \
+            '^  PASS  lost cancel claims post no cancel[[:space:]]*$' \
             '^  PASS  rejected stall arm block-release[[:space:]]*$' \
             '^  PASS  block release race fixture[[:space:]]*$' \
             '^  PASS  block release leaves the next send blocked[[:space:]]*$' \

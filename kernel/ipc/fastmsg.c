@@ -2823,14 +2823,19 @@ static int sendv_body(thread_t *act,
 
                 SETKSTATUS(thp, (sender->args.ms.rparts << 16) | cop->scoid);
                 ready(thp);
+                inject_netcon_ready_window(act->process);
             } else {
                 block_and_ready(thp);
             }
 
-            if (thp->timeout_flags & RTMUX_TIMEOUT_REPLY) {
-                /* arm the timeout for reply block */
-                timeout_start(thp);
-            }
+            /* No timeout is armed for thp here. Its receive is over, and it
+             * waits for no reply of this exchange: a REPLY timeout of its own
+             * is armed by its own send. Readied above, it may already be
+             * blocked in such a send on another hart, and an arm from here,
+             * with no claim on it, could bind a timer to a wait that ended
+             * meanwhile.
+             */
+            inject_netcon_ready_passed();
         }
 
         /* Block the active thread and ready the receiver thread */

@@ -1364,6 +1364,20 @@ static inline void unblock_chp_unlock(channel_t *chp)
 #endif
 }
 
+/* A cancel wake (_FORCE_CANCEL) that ends thp's wait leaves word for its owning
+ * hart (RTMUX_ATF_CANCEL), posted before thp can run, so the kernel call
+ * returns into the cancel. A wake that ends no wait, or only hands its error to
+ * a claimer (which may still complete the exchange, or replays err and posts
+ * then), posts nothing: a thread woken some other way must not be canceled
+ * where it returns.
+ */
+static inline void force_ready_post_cancel(thread_t *thp, unsigned err)
+{
+    if (err & _FORCE_CANCEL)
+        atomic_fetch_or_explicit(&thp->async_flags, RTMUX_ATF_CANCEL,
+                                 memory_order_release);
+}
+
 /* What force_ready_unblock_mark() decided. */
 enum {
     UNBLOCK_HANDED_OVER,   /* a claimer has thp and gets the wake */
@@ -1380,20 +1394,23 @@ enum {
  * next request, under the same rcvid, then finds a notification "queued" and
  * gets none, so a server that parks it never hears of its timeout. Made here,
  * the mark is seen by any later claimer, and a claim found here gets the wake
- * as force_ready_deferred() hands it over.
+ * as force_ready_deferred() hands it over. A caller naming a wait (seq) ends
+ * only that one: a request on the same connection whose gen did not move (a
+ * remote one) is a later wait all the same.
  */
 static int force_ready_unblock_mark(thread_t *thp,
                                     channel_t *chp,
                                     const connect_t *cop,
                                     uint64_t gen,
-                                    unsigned err)
+                                    unsigned err,
+                                    const uint32_t *seq)
 {
     int ret;
 
     unblock_chp_lock(chp);
     /* The request first: a claim on a later one is not this wake's. */
     if (__atomic_load_n(&thp->blocked_on, __ATOMIC_ACQUIRE) != cop ||
-        thp->req_gen != gen) {
+        thp->req_gen != gen || (seq && thread_wake_seq(thp) != *seq)) {
         ret = UNBLOCK_EXCHANGE_OVER;
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
     } else if (thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) {
@@ -1409,6 +1426,14 @@ static int force_ready_unblock_mark(thread_t *thp,
          */
         if ((err & _FORCE_SET_ERROR) == 0)
             atomic_or(&thp->flags, RTMUX_FLG_THR_UNBLOCK_REQ);
+        else /* this request's, under the lock a later request's mark takes */
+            atomic_clr(&thp->flags, RTMUX_FLG_THR_UNBLOCK_REQ);
+
+        /* The server decides how the request ends, and the call returns into
+         * the cancel either way; a reply claims thp under this lock, so it
+         * cannot run before the word is up.
+         */
+        force_ready_post_cancel(thp, err);
         ret = (thp->internal_flags & RTMUX_ITF_UNBLOCK_QUEUED)
                   ? UNBLOCK_MARKED_BEFORE
                   : UNBLOCK_QUEUE_NOW;
@@ -1419,23 +1444,28 @@ static int force_ready_unblock_mark(thread_t *thp,
     return ret;
 }
 
-/* The notification for thp's request gen could not be queued: take the mark
- * back, unless the request was answered meanwhile.
+/* The notification for thp's request gen could not be queued: take the mark and
+ * the request's UNBLOCK_REQ back, under the lock a later request's mark takes,
+ * unless the request was answered meanwhile. As for the mark, a caller naming a
+ * wait (seq) takes them back from that wait only.
  *
  * Returns whether it was still the request blocked on cop.
  */
 static bool force_ready_unblock_unmark(thread_t *thp,
                                        channel_t *chp,
                                        const connect_t *cop,
-                                       uint64_t gen)
+                                       uint64_t gen,
+                                       const uint32_t *seq)
 {
     bool ours;
 
     unblock_chp_lock(chp);
     ours = __atomic_load_n(&thp->blocked_on, __ATOMIC_ACQUIRE) == cop &&
-           thp->req_gen == gen;
-    if (ours)
+           thp->req_gen == gen && !(seq && thread_wake_seq(thp) != *seq);
+    if (ours) {
         ITF_CLR(thp, RTMUX_ITF_UNBLOCK_QUEUED);
+        atomic_clr(&thp->flags, RTMUX_FLG_THR_UNBLOCK_REQ);
+    }
     unblock_chp_unlock(chp);
     return ours;
 }
@@ -1702,7 +1732,7 @@ reread_state:
             _TRACE_COMM_EMIT_SNOTIFICATION_UN(
                 cop, cop->scoid | RTMUX_SIDE_CHANNEL, thp->priority);
             inject_unblock_force_window(thp);
-            mark = force_ready_unblock_mark(thp, chp, cop, gen, err);
+            mark = force_ready_unblock_mark(thp, chp, cop, gen, err, seq);
 
             /* A claimer gets err, KILL_SELF included, as from
              * force_ready_deferred().
@@ -1741,7 +1771,7 @@ reread_state:
                  * the notification, if it still waits for this request.
                  */
                 if (rc != EOK) {
-                    if (!force_ready_unblock_unmark(thp, chp, cop, gen)) {
+                    if (!force_ready_unblock_unmark(thp, chp, cop, gen, seq)) {
                         force_ready_kill_self(thp, err);
                         return 1;
                     }
@@ -1749,9 +1779,9 @@ reread_state:
                 }
             }
             force_ready_kill_self(thp, err);
+            /* UNBLOCK_REQ was published, or taken back, under the lock. */
             if ((err & _FORCE_SET_ERROR) == 0)
-                return 0; /* UNBLOCK_REQ was published above */
-            atomic_clr(&thp->flags, RTMUX_FLG_THR_UNBLOCK_REQ);
+                return 0;
         }
 
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
@@ -2188,13 +2218,25 @@ reread_state:
     case STATE_JOIN: {
         thread_t *target;
         process_t *prp;
+        unsigned state;
         bool lost = false, moved = false;
 
         while (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
             __asm__ volatile("" ::: "memory");
         cpu_smp_mb();
-        target = thp->blocked_on;
-        if (target) {
+
+        /* The link read before the count and the state: a later wait's link
+         * (another type of object, in IPC), or none, is set after the wake that
+         * moved the count and readied the thread. The count can move before the
+         * state leaves this wait, so the state is read again: a link seen with
+         * a join state still on is a thread's.
+         */
+        target = __atomic_load_n(&thp->blocked_on, __ATOMIC_ACQUIRE);
+        state = __atomic_load_n(&thp->state, __ATOMIC_ACQUIRE);
+        if (thread_wake_seq(thp) != wait_seq ||
+            (state != STATE_JOIN && state != STATE_WAITTHREAD)) {
+            moved = lost = true;
+        } else if (target) {
             prp = target->process;
             inject_force_join_window(thp);
             if (prp)
@@ -2284,6 +2326,7 @@ reread_state:
             }
 #endif
         } else {
+            force_ready_post_cancel(thp, err);
             ready(thp);
         }
     }

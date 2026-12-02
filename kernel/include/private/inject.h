@@ -753,6 +753,31 @@ enum {
  */
 #define INJECT_OP_FAIL_PTE_TABLE 146
 
+/* Arming a stall site: one armer per site at a time. An arm takes the site's
+ * arm word with a compare-and-swap before it writes any of the site's state
+ * (its tid, pid and duration), and gives it back once that state is whole; an
+ * arm of the site that finds the word taken changes nothing and fails with
+ * EBUSY. Arms one after the other are fine: a later arm replaces an earlier one
+ * that no hold has taken yet.
+ *
+ * STALL_ARM(pid, tid << 32 | site): thread tid (as pthread_t) of pid, arming
+ * stall site site next, holds once it has taken that site's arm word and before
+ * it writes anything, for up to INJECT_SPIN_MAX_MS or until
+ * SITE_RELEASE(STALL_ARM). SITE_STATUS(STALL_ARM) reports whether it was taken.
+ * Tests the rule above.
+ */
+#define INJECT_OP_STALL_ARM 134
+
+/* STALL_NETCON_READY(pid, ms): the next send that a thread of process pid makes
+ * for a virtual thread and hands to a waiting receiver spins for ms
+ * milliseconds once it has readied the receiver, before it returns, so the
+ * receiver can run and wait again meanwhile. SITE_STATUS reports whether it was
+ * taken; SITE_RELEASE ends it. SITE_STATUS(INJECT_SITE_NETCON_PASSED) reports
+ * whether the send then got past the point where it used to arm the receiver's
+ * timeout.
+ */
+#define INJECT_OP_STALL_NETCON_READY 135
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -798,6 +823,8 @@ enum inject_site {
     STALL_THREAD_COUNTED,
     STALL_IRQ_MARK,
     STALL_REMOTE_PIN,
+    STALL_ARM,
+    STALL_NETCON_READY,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -809,7 +836,8 @@ enum inject_site {
     INJECT_SITE_FORCE_JOIN_DEAD,
     INJECT_SITE_IRQ_TARGET_MOVED,
     INJECT_SITE_IRQ_CLAIM_MOVED,
-    INJECT_SITE_IRQ_MARK_WAITED
+    INJECT_SITE_IRQ_MARK_WAITED,
+    INJECT_SITE_NETCON_PASSED
 };
 
 #define INJECT_SPIN_MAX_MS 10000
