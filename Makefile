@@ -603,9 +603,9 @@ check-reply-timeout-race:
 	$(Q)sh scripts/check-reply-timeout-race.sh
 .PHONY: check-reply-timeout-race
 
-# Diagnostic reproduction of open teardown races, not a correctness gate.
+# Spin model of who frees a server connection (tests/spin/channel-teardown-drop.pml).
 check-channel-teardown-race:
-	$(msg) CHECK "channel teardown race reproduction"
+	$(msg) CHECK "channel teardown race model"
 	$(Q)sh scripts/check-channel-teardown-race.sh
 .PHONY: check-channel-teardown-race
 

@@ -1,6 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# Diagnostic only: reproduce two open teardown races in an abstract model.
+# Who frees a server connection: the unfixed model must show the leak and the
+# double frees, the fixed one must pass every scenario, and removing any part of
+# the fix must bring a violation back.
 set -eu
 
 command -v spin >/dev/null 2>&1 || { echo 'channel-teardown-race: spin not found' >&2; exit 1; }
@@ -55,11 +57,34 @@ run() { # name, expected assertion fragment (empty for control), options
     fi
 }
 
-run orphan '(((freed==1)||slot)||(links!=0))' -DWITH_C -DWITH_D
-run serial '' -DWITH_C -DWITH_D -DSERIAL_CTRL
-run double '(freed<=1)' -DWITH_D -DWITH_S -DCLIENT_GONE
-run slot '' -DWITH_D -DWITH_S -DCLIENT_GONE -DSLOT_CTRL
+leak='(((freed==1)||slot)||(links!=0))'
+double='(freed<=1)'
+
+# The races as the code had them.
+run orphan "$leak" -DWITH_C -DWITH_D
+run orphan_notice "$leak" -DWITH_C -DWITH_D -DNOTICE
+run double_reply "$double" -DWITH_R -DWITH_D
+run double_server "$double" -DWITH_R -DWITH_S
+
+# The fix, against every pairing and the three-way ones.
+run fix_c_d '' -DFIX -DWITH_C -DWITH_D
+run fix_c_d_notice '' -DFIX -DWITH_C -DWITH_D -DNOTICE
+run fix_r_d '' -DFIX -DWITH_R -DWITH_D
+run fix_r_d_notice '' -DFIX -DWITH_R -DWITH_D -DNOTICE
+run fix_r_s '' -DFIX -DWITH_R -DWITH_S
+run fix_c_s_notice '' -DFIX -DWITH_C -DWITH_S -DNOTICE
+run fix_r_d_s '' -DFIX -DWITH_R -DWITH_D -DWITH_S
+run fix_c_d_s_notice '' -DFIX -DWITH_C -DWITH_D -DWITH_S -DNOTICE
+run fix_r_d_s_notice '' -DFIX -DWITH_R -DWITH_D -DWITH_S -DNOTICE
+run fix_d_s '' -DFIX -DWITH_D -DWITH_S -DCLIENT_GONE
+
+# Each part of the fix is needed.
+run no_reread "$leak" -DFIX -DNO_REREAD -DWITH_C -DWITH_D -DNOTICE
+run no_claim "$double" -DFIX -DNO_CLAIM -DWITH_C -DWITH_D
+run no_slotown "$double" -DFIX -DNO_SLOTOWN -DWITH_R -DWITH_S
+
+# Single actors.
 run client '' -DWITH_C
+run reply '' -DWITH_R
 run destroy '' -DWITH_D
-run marker '' -DWITH_D -DCLIENT_GONE
-echo 'channel-teardown-race: orphan and double-free counterexamples; abstract controls pass'
+echo 'channel-teardown-race: unfixed races reproduce; the fix passes; each part is needed'
