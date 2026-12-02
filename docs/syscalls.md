@@ -114,7 +114,10 @@ handler to take it.
 A `RTMUX_INTR_FLAGS_PROCESS` attachment outlives the thread that made it: when
 that thread exits it passes to another live thread of the process, or to one
 being created that can no longer fail to start, and is detached when none is
-left to take it. A thread that its process's exit takes
+left to take it. An interrupt the attachment took for the exiting thread, and
+that the thread never waited for, passes on with it: the dispatch is drained
+first, and the pending interrupt is then delivered to the new thread, waking it
+if it waits in `interrupt_wait`. A thread that its process's exit takes
 down while it waits in a send or reply releases its attachments the same way.
 An exec detaches every attachment of the old image, the caller's own and those
 passed to it by the threads the exec took down.

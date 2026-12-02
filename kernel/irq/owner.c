@@ -105,14 +105,19 @@ int rdecl interrupt_detach_entry(process_t *prp, unsigned index)
  * list (reusing proc_next), and they are released with the lock dropped:
  * release masks the level, flushes the interrupt queues and frees the soul,
  * none of which may run under a PROCVEC lock. The cost follows the process's
- * own attach count, not the system's.
+ * own attach count, not the system's. After an IST attachment moves, an
+ * interrupt left pending on thp is passed to the heir (interrupt_heir_replay),
+ * which drains the handlers that may still mark thp first.
  *
  * Return value: true when an entry was retargeted, which a caller must drain
- * handlers for itself (a released entry is flushed by interrupt_reap).
+ * handlers for itself unless an IST attachment moved (the replay drains then; a
+ * released entry is flushed by interrupt_reap).
  */
 bool rdecl interrupt_detach_owned(process_t *prp, thread_t *thp)
 {
     interrupt_t *itp, *next, *dead = NULL;
+    interrupt_t *replay = NULL; /* an IST attachment that moved */
+    int replay_id = -1;
     thread_t *heir = NULL;
     bool heir_looked = false, moved = false;
 
@@ -134,6 +139,10 @@ bool rdecl interrupt_detach_owned(process_t *prp, thread_t *thp)
             if (heir) {
                 itp->thread = heir;
                 moved = true;
+                if (itp->kind == INTR_KIND_THREAD) {
+                    replay = itp;
+                    replay_id = itp->id;
+                }
                 continue;
             }
         }
@@ -150,5 +159,7 @@ bool rdecl interrupt_detach_owned(process_t *prp, thread_t *thp)
         next = INTR_SOUL(itp)->proc_next;
         interrupt_reap(prp, itp);
     }
+    if (replay)
+        interrupt_heir_replay(prp, thp, heir, replay, replay_id);
     return moved;
 }

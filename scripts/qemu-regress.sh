@@ -653,12 +653,15 @@ Options:
                     irq-notify-suppress (irq-notify --suppress-one: one seeded
                     attempt has its IRQ gated off and must time out 1.0-1.1 s
                     after arm),
-                    irq-notify-hold (CONFIG_DEBUG_INJECT=y, 4 harts;
+                    irq-notify-hold (CONFIG_DEBUG_INJECT=y, 4 or more harts;
                     irq-notify --hold-dispatch: some channel IRQ dispatches
                     are held open after delivery until the receiver, on
                     another hart, has read the level, which releases them;
                     every wake must find the level masked and every
-                    attempt end ok),
+                    attempt end ok; then holds across interrupt hand-overs:
+                    a dispatch across an exit's hand-over must wake the
+                    waiting heir, and a claim across the last detach or a
+                    detach and attach must reach the next attachment),
                     fdt-cpu-status (disables cpu@1 in the QEMU DTB, once with
                     status before mmu-type and once after, and requires the
                     kernel to withhold that hart yet pass irq-notify),
@@ -1883,8 +1886,8 @@ case "$MODE" in
         NEEDS_DEBUG_INJECT=1
         [ -n "${CPUS:-}" ] || CPUS=4
         export CPUS
-        if [ "$CPUS" -lt 2 ]; then
-            echo "qemu-regress: irq-notify-hold needs CPUS >= 2" >&2
+        if [ "$CPUS" -lt 4 ]; then
+            echo "qemu-regress: irq-notify-hold needs CPUS >= 4" >&2
             exit 2
         fi
         ;;
@@ -3947,7 +3950,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^irq-notify: seed=[0-9]+ ' \
             '^irq-notify: outcomes ok=100 early=0 timeout=0 attempts=100 suppress_one=0[[:space:]]*$' \
             '^irq-notify: unmasked wakes chan=0/50 ist=0/50[[:space:]]*$' \
-            '^irq-notify: hold-dispatch holds=5 released=5[[:space:]]*$' || return 1
+            '^irq-notify: hold-dispatch holds=5 released=5[[:space:]]*$' \
+            '^irq-notify: PASS heir wake: ' \
+            '^irq-notify: PASS claim racing the last detach ' \
+            '^irq-notify: PASS claim racing a detach and attach ' || return 1
     fi
 
     if [ "$MODE" = "irq-notify-suppress" ]; then

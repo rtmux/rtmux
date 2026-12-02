@@ -229,6 +229,12 @@ void rdecl interrupt_attach_discard(interrupt_t *itp);
 int rdecl interrupt_detach_entry(process_t *prp, unsigned index);
 bool rdecl interrupt_detach_owned(process_t *prp, thread_t *thp);
 thread_t *rdecl interrupt_heir_locked(process_t *prp, thread_t *dying);
+void rdecl interrupt_heir_replay(process_t *prp,
+                                 thread_t *dying,
+                                 thread_t *heir,
+                                 interrupt_t *moved,
+                                 int id);
+void rdecl interrupt_ist_wake(thread_t *target, const thread_t *here);
 void rdecl interrupt_proc_link(process_t *prp, interrupt_t *itp);
 void rdecl interrupt_unlink_locked(interrupt_t *itp);
 void rdecl interrupt_reap(process_t *prp, interrupt_t *itp);
@@ -508,6 +514,8 @@ void inject_block_recheck_done(void);
 void inject_timeout_start_stall(const thread_t *thp);
 void inject_irq_dispatch_stall(const process_t *prp);
 void inject_irq_mask_seen(const process_t *prp);
+void inject_irq_target_stall(interrupt_t *itp, thread_t *target);
+void inject_irq_claim_stall(intr_level_t *ilp);
 void inject_cancel_stall(thread_t *thp);
 void inject_sync_waker_stall(thread_t *thp);
 void inject_reply_claim_stall(const connect_t *received);
@@ -674,6 +682,15 @@ static inline void inject_irq_dispatch_stall(const process_t *prp)
 static inline void inject_irq_mask_seen(const process_t *prp)
 {
     (void) prp;
+}
+static inline void inject_irq_target_stall(interrupt_t *itp, thread_t *target)
+{
+    (void) itp;
+    (void) target;
+}
+static inline void inject_irq_claim_stall(intr_level_t *ilp)
+{
+    (void) ilp;
 }
 static inline void inject_cancel_stall(thread_t *thp)
 {

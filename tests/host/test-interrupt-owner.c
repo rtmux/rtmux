@@ -31,6 +31,7 @@ typedef struct interrupt_entry {
     int id;
     thread_t *thread;
     unsigned flags;
+    int kind;
 } interrupt_t;
 typedef struct process {
     kspinlock_t vec_slock;
@@ -100,6 +101,29 @@ static void interrupt_reap(process_t *prp, interrupt_t *itp)
     atomic_fetch_add(&released[isp - souls], 1);
 }
 
+/* An IST attachment that moved is handed to the replay, which runs with every
+ * lock dropped.
+ */
+#define INTR_KIND_THREAD 1
+static int replays;
+static thread_t *replay_dying, *replay_heir;
+static interrupt_t *replay_itp;
+
+static void interrupt_heir_replay(process_t *prp,
+                                  thread_t *dying,
+                                  thread_t *heir,
+                                  interrupt_t *moved,
+                                  int id)
+{
+    assert(moved->id == id);
+    replay_heir = heir;
+    assert(atomic_load(&prp->vec_slock.holder) != self_tag);
+    assert(atomic_load(&intr_attach_slock.holder) != self_tag);
+    replay_dying = dying;
+    replay_itp = moved;
+    replays++;
+}
+
 void interrupt_proc_link(process_t *prp, interrupt_t *itp);
 int interrupt_detach_entry(process_t *prp, unsigned index);
 bool interrupt_detach_owned(process_t *prp, thread_t *thp);
@@ -123,6 +147,7 @@ static void attach(unsigned n, thread_t *(*owner)(unsigned), unsigned pflags)
         souls[i].entry.id = (int) (10 + i);
         souls[i].entry.thread = owner(i);
         souls[i].entry.flags = (i & 1) ? pflags : 0;
+        souls[i].entry.kind = INTR_KIND_THREAD;
         interrupt_proc_link(&proc, &souls[i].entry);
     }
 }
@@ -194,7 +219,10 @@ static void test_detach_owned(void)
     attach(8, alternate, RTMUX_INTR_FLAGS_PROCESS);
     proc.num_active_threads = 1;
     proc.valid_thp = &thr[1];
+    replays = 0;
     assert(interrupt_detach_owned(&proc, &thr[0])); /* 1 and 5 moved */
+    assert(replays == 1 && replay_dying == &thr[0] && replay_heir == &thr[1] &&
+           (replay_itp == &souls[1].entry || replay_itp == &souls[5].entry));
     /* thr[0] owns 0, 1, 4, 5; 1 and 5 are process-wide. */
     assert(released[0] == 1 && released[4] == 1);
     assert(released[1] == 0 && released[5] == 0);
@@ -205,6 +233,7 @@ static void test_detach_owned(void)
 
     proc.num_active_threads = 0;
     assert(!interrupt_detach_owned(&proc, &thr[1]));
+    assert(replays == 1); /* nothing moved, nothing replayed */
     assert(proc.interrupts == NULL);
     for (unsigned i = 0; i < 8; i++)
         assert(released[i] == 1);

@@ -230,6 +230,7 @@ static struct {
     atomic_uint ms;
     atomic_bool taken, release;
     atomic_bool released_seen; /* the last hold ended on release */
+    atomic_bool done_seen;     /* the last hold ended on its done() */
     atomic_bool finished;      /* the held caller has acted since the arm */
 } stall_site[STALL_SITES] = {
     [STALL_LOCK] = {.pid = -1},
@@ -271,6 +272,8 @@ static struct {
     [STALL_COPIER] = {.pid = -1},
     [STALL_CHAN_DESTROY] = {.pid = -1},
     [STALL_FORCE_JOIN] = {.pid = -1},
+    [STALL_IRQ_TARGET] = {.pid = -1},
+    [STALL_IRQ_CLAIM] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -551,7 +554,7 @@ static bool inject_stall_pred(enum inject_site site,
                               void *arg)
 {
     uint64_t end;
-    bool release_seen;
+    bool release_seen, done_seen = false;
 
     if (!inject_stall_claim_pid(site, prp_pid, &end))
         return false;
@@ -572,10 +575,12 @@ static bool inject_stall_pred(enum inject_site site,
                                             memory_order_acquire);
         if (release_seen ||
             (watch && !__atomic_load_n(watch, __ATOMIC_ACQUIRE)) ||
-            (done && done(arg)) || r_time() >= end)
+            (done_seen = done && done(arg)) || r_time() >= end)
             break;
     }
     atomic_store_explicit(&stall_site[site].released_seen, release_seen,
+                          memory_order_release);
+    atomic_store_explicit(&stall_site[site].done_seen, done_seen,
                           memory_order_release);
     inject_spin_end();
     atomic_fetch_and_explicit(&stall_harts, ~(1ULL << get_cpunum()),
@@ -617,6 +622,8 @@ static int inject_stall_arm(enum inject_site site, uint64_t pid, uint64_t ms)
     atomic_store_explicit(&stall_site[site].release, false,
                           memory_order_relaxed);
     atomic_store_explicit(&stall_site[site].released_seen, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&stall_site[site].done_seen, false,
                           memory_order_relaxed);
     atomic_store_explicit(&stall_site[site].finished, false,
                           memory_order_relaxed);
@@ -721,6 +728,72 @@ void inject_irq_mask_seen(const process_t *prp)
                         memory_order_relaxed))
         atomic_store_explicit(&stall_site[STALL_IRQ_DISPATCH].release, true,
                               memory_order_release);
+}
+
+/* The STALL_IRQ_CLAIM mode. */
+static atomic_uint irq_claim_mode;
+
+struct irq_target_watch {
+    interrupt_t *itp;
+    thread_t *target;
+};
+
+static bool irq_target_moved_on(void *arg)
+{
+    const struct irq_target_watch *w = arg;
+
+    return __atomic_load_n(&w->itp->thread, __ATOMIC_ACQUIRE) != w->target;
+}
+
+/* Called from the PLIC dispatch in trap context once it has loaded target, the
+ * thread of IST attachment itp, and before it wakes it or marks it pending.
+ */
+void inject_irq_target_stall(interrupt_t *itp, thread_t *target)
+{
+    struct irq_target_watch w = {itp, target};
+
+    if (atomic_load_explicit(&stall_site[STALL_IRQ_TARGET].pid,
+                             memory_order_relaxed) >= 0)
+        (void) inject_stall_pred(STALL_IRQ_TARGET, target->process->pid, NULL,
+                                 NULL, irq_target_moved_on, &w);
+}
+
+struct irq_claim_watch {
+    intr_level_t *ilp;
+    interrupt_t *head;
+    int mode; /* -1 until the first look */
+};
+
+/* Mode 1 waits for another attachment, not for an empty queue. The mode is read
+ * here on the first look, once the hold is taken, so it is the one its arm
+ * published, and an arm made during the hold does not change it.
+ */
+static bool irq_claim_moved_on(void *arg)
+{
+    struct irq_claim_watch *w = arg;
+    interrupt_t *now = __atomic_load_n(&w->ilp->queue, __ATOMIC_ACQUIRE);
+
+    if (w->mode < 0)
+        w->mode =
+            (int) atomic_load_explicit(&irq_claim_mode, memory_order_acquire);
+    return now != w->head && (now || !w->mode);
+}
+
+/* Called by the PLIC dispatch's claim (interrupt_mask_claim) in trap context
+ * before it takes intr_slock. The first attachment is read without the lock:
+ * none is freed while this hart is in the interrupt (interrupt_reap flushes
+ * first), so its thread and process stay readable.
+ */
+void inject_irq_claim_stall(intr_level_t *ilp)
+{
+    struct irq_claim_watch w = {
+        ilp, __atomic_load_n(&ilp->queue, __ATOMIC_ACQUIRE), -1};
+
+    if (atomic_load_explicit(&stall_site[STALL_IRQ_CLAIM].pid,
+                             memory_order_relaxed) >= 0 &&
+        w.head && w.head->thread)
+        (void) inject_stall_pred(STALL_IRQ_CLAIM, w.head->thread->process->pid,
+                                 NULL, NULL, irq_claim_moved_on, &w);
 }
 
 /* Called from ksys_thread_cancel between its read of a foreign target's wait
@@ -2009,6 +2082,19 @@ void kext_debug_inject(void *data)
                               memory_order_release);
         ret = inject_stall_arm(STALL_IRQ_DISPATCH, arg0, arg1);
         break;
+    case INJECT_OP_STALL_IRQ_TARGET:
+        ret = inject_stall_arm(STALL_IRQ_TARGET, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_IRQ_CLAIM:
+        if (arg1 >> 32 > 1 ||
+            !inject_stall_args_valid(arg0, arg1 & 0xffffffffU)) {
+            ret = EINVAL;
+            break;
+        }
+        atomic_store_explicit(&irq_claim_mode, (unsigned) (arg1 >> 32),
+                              memory_order_release);
+        ret = inject_stall_arm(STALL_IRQ_CLAIM, arg0, arg1 & 0xffffffffU);
+        break;
     case INJECT_OP_HOLD_EXIT_DESTROY:
         if (arg0 > INT32_MAX || arg1 == 0 || arg1 > INJECT_SPIN_MAX_MS) {
             ret = EINVAL;
@@ -2182,6 +2268,12 @@ void kext_debug_inject(void *data)
             ret = atomic_load_explicit(
                 &stall_site[STALL_IRQ_DISPATCH].released_seen,
                 memory_order_acquire);
+        else if (arg0 == INJECT_SITE_IRQ_TARGET_MOVED)
+            ret = atomic_load_explicit(&stall_site[STALL_IRQ_TARGET].done_seen,
+                                       memory_order_acquire);
+        else if (arg0 == INJECT_SITE_IRQ_CLAIM_MOVED)
+            ret = atomic_load_explicit(&stall_site[STALL_IRQ_CLAIM].done_seen,
+                                       memory_order_acquire);
         else if (arg0 == INJECT_SITE_COPIER_CANCELLED)
             ret = inject_copier_was_cancelled();
         else if (arg0 == INJECT_SITE_FORCE_JOIN_DEAD)

@@ -595,6 +595,25 @@ enum {
  */
 #define INJECT_OP_REMOTE_REACH 104
 
+/* STALL_IRQ_TARGET(pid, ms): the next PLIC dispatch that loads a thread of pid
+ * as the IST to wake holds the claiming hart once it has loaded it and before
+ * it wakes it or marks it pending, until the attachment names another thread
+ * (an exit passed it on), SITE_RELEASE, or ms milliseconds.
+ * SITE_STATUS(INJECT_SITE_IRQ_TARGET_MOVED) reports whether the hold ended on
+ * such a hand-over.
+ */
+#define INJECT_OP_STALL_IRQ_TARGET 111
+
+/* STALL_IRQ_CLAIM(pid, mode << 32 | ms): the next PLIC claim of a level whose
+ * first attachment belongs to pid holds the claiming hart before the claim's
+ * intr_slock section, until the level's first attachment changes (mode 0: a
+ * detach took it), or changes to another attachment (mode 1: a detach and an
+ * attach replaced it), SITE_RELEASE, or ms milliseconds.
+ * SITE_STATUS(INJECT_SITE_IRQ_CLAIM_MOVED) reports whether it ended on that
+ * change.
+ */
+#define INJECT_OP_STALL_IRQ_CLAIM 112
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -635,6 +654,8 @@ enum inject_site {
     STALL_COPIER,
     STALL_CHAN_DESTROY,
     STALL_FORCE_JOIN,
+    STALL_IRQ_TARGET,
+    STALL_IRQ_CLAIM,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -643,7 +664,9 @@ enum inject_site {
     INJECT_SITE_RECHECK_RELEASED,
     INJECT_SITE_IRQ_DISPATCH_RELEASED,
     INJECT_SITE_COPIER_CANCELLED,
-    INJECT_SITE_FORCE_JOIN_DEAD
+    INJECT_SITE_FORCE_JOIN_DEAD,
+    INJECT_SITE_IRQ_TARGET_MOVED,
+    INJECT_SITE_IRQ_CLAIM_MOVED
 };
 
 #define INJECT_SPIN_MAX_MS 10000

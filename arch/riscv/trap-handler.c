@@ -774,40 +774,15 @@ void strap_handler_c(CPU_REGISTERS *regs)
                              * Otherwise the IST is blocked on STATE_INTR
                              * locally; wake it via ready().
                              */
-                            thread_t *here = get_active_thread(get_cpunum());
-
                             /* IST dispatch trace fires from ksys_interrupt_wait
                              * — see docs/irq-contract.md: the measured interval
                              * is trap entry to IST dispatch (the point
                              * interrupt_wait returns to U-mode), not trap entry
                              * to ready().
                              */
-                            /* A remote force_ready may be ending this wait: the
-                             * loser keeps the interrupt pending. If the IST has
-                             * moved on to a new wait meanwhile, claim that one,
-                             * or it could sleep with the interrupt pending.
-                             */
-                            bool claimed = false;
-
-                            for (;;) {
-                                uint32_t wait_seq = thread_wake_seq(target);
-
-                                if (target == here ||
-                                    target->state != STATE_INTR)
-                                    break;
-                                if (thread_wake_claim(target, wait_seq)) {
-                                    claimed = true;
-                                    break;
-                                }
-                                if (thread_wake_seq(target) == wait_seq)
-                                    break;
-                            }
-                            if (!claimed) {
-                                atomic_or((volatile unsigned *) &target->flags,
-                                          RTMUX_FLG_THR_INTR_PENDING);
-                            } else {
-                                ready(target);
-                            }
+                            inject_irq_target_stall(itp, target);
+                            interrupt_ist_wake(target,
+                                               get_active_thread(get_cpunum()));
                         } else if (itp->kind == INTR_KIND_EVENT) {
                             /* Pre-registered sigevent via
                              * __interrupt_attach_event — deliver inline.

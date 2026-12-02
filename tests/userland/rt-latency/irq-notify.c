@@ -533,11 +533,76 @@ static int excl_attach(int vector, int event, unsigned flags)
                  : interrupt_attach_thread(vector, flags);
 }
 
-/* Expect an attach to fail with want and leave no interrupt object behind. */
+#define SPARE_IRQ 20 /* a PLIC source no QEMU virt device drives */
+
+static int proc_irq_count(pid_t pid);
+static int churn_start(int vector, pid_t *pid);
+static int churn_alive(pid_t *pid);
+
+/* The attach and detach cycles a churn_attach() child has made, counted in
+ * shared memory named for the parent. Not signals: a handler runs on libc's
+ * system thread, which the race workers can keep off the harts.
+ */
+static atomic_uint *churn_cycles;
+
+static void churn_shm_name(char *buf, size_t len, pid_t parent)
+{
+    snprintf(buf, len, "/irq-notify-churn-%d", (int) parent);
+}
+
+/* Map the cycle counter of parent's churn child, creating it if create. */
+static atomic_uint *churn_shm_map(pid_t parent, int create)
+{
+    char name[48];
+    void *p;
+    int fd;
+
+    churn_shm_name(name, sizeof name, parent);
+    fd = shm_open(name, create ? O_RDWR | O_CREAT | O_EXCL : O_RDWR, 0600);
+    if (fd == -1)
+        return NULL;
+    if (create) {
+        flock_t space;
+
+        memset(&space, 0, sizeof space);
+        space.l_whence = SEEK_SET;
+        space.l_len = 4096;
+        if (fcntl(fd, F_ALLOCSP, &space) == -1) {
+            (void) close(fd);
+            (void) shm_unlink(name);
+            return NULL;
+        }
+    }
+    p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    (void) close(fd);
+    if (p == MAP_FAILED) {
+        if (create)
+            (void) shm_unlink(name);
+        return NULL;
+    }
+    return p;
+}
+
+/* Drop the parent's mapping and name of the cycle counter. */
+static void churn_shm_release(void)
+{
+    char name[48];
+
+    churn_shm_name(name, sizeof name, getpid());
+    (void) shm_unlink(name);
+    (void) munmap((void *) churn_cycles, 4096);
+    churn_cycles = NULL;
+}
+static void foreign_release(pid_t pid);
+
+/* Expect an attach to fail with want and leave this process no attachment it
+ * did not have. Its own count, not the system's: another process may attach
+ * or detach meanwhile.
+ */
 static int attach_expect_err(int vector, int event, unsigned flags, int want,
                              const char *what)
 {
-    long before = kstat_get("soul.interrupt.used"), after;
+    int before = proc_irq_count(getpid()), after;
     int id, err;
 
     errno = 0;
@@ -545,10 +610,10 @@ static int attach_expect_err(int vector, int event, unsigned flags, int want,
     err = errno;
     if (id != -1)
         (void) interrupt_detach(id);
-    after = kstat_get("soul.interrupt.used");
+    after = proc_irq_count(getpid());
     if (id != -1 || err != want || before < 0 || before != after) {
         fprintf(stderr,
-                "irq-notify: FAIL %s: id=%d errno=%d used=%ld/%ld "
+                "irq-notify: FAIL %s: id=%d errno=%d attachments=%d/%d "
                 "(expected -1/%d, no leak)\n",
                 what, id, err, before, after, want);
         return -1;
@@ -587,11 +652,15 @@ struct excl_shared {
     atomic_uint excl_holders; /* of which exclusive */
     atomic_uint violations;
     atomic_uint ok_excl, ok_shared, busy, other_err;
+    unsigned acks_start, acks_end; /* churn cycles around worker 0's loop */
+    atomic_uint done;   /* workers past their last detach */
+    atomic_int release; /* set once the parent has counted */
 };
 
 struct excl_worker {
     struct excl_shared *sh;
     unsigned seed;
+    int first; /* records the churn acks seen while it runs */
 };
 
 /* A worker attaches and detaches in a loop, mixing thread and event, exclusive
@@ -609,8 +678,11 @@ static void *excl_worker_main(void *arg)
 
     if (thread_ctl(RTMUX_TCTL_IO, 0) == -1) {
         atomic_fetch_add(&sh->other_err, 1);
+        atomic_fetch_add(&sh->done, 1);
         return NULL;
     }
+    if (w->first)
+        sh->acks_start = atomic_load(churn_cycles);
     for (int i = 0; i < EXCL_ITERS; i++) {
         unsigned r = (w->seed = w->seed * 1103515245u + 12345u) >> 16;
         int event = r & 1, excl = (r >> 1) % 3 == 0;
@@ -639,6 +711,14 @@ static void *excl_worker_main(void *arg)
         if (interrupt_detach(id) == -1)
             atomic_fetch_add(&sh->other_err, 1);
     }
+    if (w->first)
+        sh->acks_end = atomic_load(churn_cycles);
+    /* Stay alive until the parent has counted: a thread's exit detaches what
+     * it still holds, which would hide an attachment a failed attach left.
+     */
+    atomic_fetch_add(&sh->done, 1);
+    while (!atomic_load(&sh->release))
+        sched_yield();
     return NULL;
 }
 
@@ -654,7 +734,8 @@ static int test_attach_exclusive(int vector)
     struct excl_shared sh = {.vector = vector};
     struct excl_worker w[EXCL_WORKERS];
     pthread_t th[EXCL_WORKERS];
-    int a, b;
+    int a, b, own_base, own_end, churned;
+    pid_t churn;
 
     /* Sharing stays permitted: a thread and an event share the level. */
     if ((a = excl_expect_ok(vector, 0, 0, "shared thread")) == -1 ||
@@ -702,17 +783,58 @@ static int test_attach_exclusive(int vector)
         }
     }
 
+    /* The race: a worker's attach can pass the kernel's first admission check
+     * and then lose the level to another worker before its commit, which then
+     * fails and discards the entry it built. Another process attaches and
+     * detaches on a spare source all the while, so the system's interrupt
+     * count moves under the race; this process's own count must not.
+     */
+    own_base = proc_irq_count(getpid());
+    if (!(churn_cycles = churn_shm_map(getpid(), 1))) {
+        fprintf(stderr, "irq-notify: FAIL exclusive race: shm: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    if (churn_start(PLIC_VECTOR_BASE + SPARE_IRQ, &churn) != 0) {
+        churn_shm_release();
+        return -1;
+    }
     for (int i = 0; i < EXCL_WORKERS; i++) {
         w[i].sh = &sh;
         w[i].seed = 0x9e3779b9u * (unsigned) (i + 1);
+        w[i].first = i == 0;
         if (pthread_create(&th[i], NULL, excl_worker_main, &w[i]) != 0) {
             fprintf(stderr, "irq-notify: FAIL exclusive race: create\n");
+            atomic_store(&sh.release, 1);
+            while (i-- > 0)
+                (void) pthread_join(th[i], NULL);
+            foreign_release(churn);
+            churn_shm_release();
             return -1;
         }
     }
+    while (atomic_load(&sh.done) < EXCL_WORKERS)
+        sched_yield();
+    own_end = proc_irq_count(getpid());
+    atomic_store(&sh.release, 1);
     for (int i = 0; i < EXCL_WORKERS; i++)
         (void) pthread_join(th[i], NULL);
-    used_end = kstat_get("soul.interrupt.used");
+    /* The other process went on attaching and detaching through the race. */
+    churned = sh.acks_end != sh.acks_start && churn_alive(&churn);
+    if (churn)
+        foreign_release(churn);
+    churn_shm_release();
+    /* With the other process gone, every interrupt object the race made must
+     * be freed too, those its failed commits discarded among them. The other
+     * process's own are freed as its exit completes, so give that a second.
+     */
+    for (int i = 0; i < 100; i++) {
+        struct timespec ts = {0, 10000000};
+
+        if ((used_end = kstat_get("soul.interrupt.used")) == used_base)
+            break;
+        (void) nanosleep(&ts, NULL);
+    }
     printf("irq-notify: exclusive race ok_excl=%u ok_shared=%u busy=%u "
            "other=%u violations=%u\n",
            atomic_load(&sh.ok_excl), atomic_load(&sh.ok_shared),
@@ -720,10 +842,12 @@ static int test_attach_exclusive(int vector)
            atomic_load(&sh.violations));
     if (atomic_load(&sh.violations) || atomic_load(&sh.other_err) ||
         !atomic_load(&sh.ok_excl) || !atomic_load(&sh.ok_shared) ||
-        used_base < 0 || used_base != used_end) {
+        !churned || own_base < 0 || own_base != own_end || used_base < 0 ||
+        used_base != used_end) {
         fprintf(stderr,
-                "irq-notify: FAIL exclusive race: soul.interrupt.used "
-                "%ld -> %ld\n",
+                "irq-notify: FAIL exclusive race: attachments %d -> %d, "
+                "other process %s, soul.interrupt.used %ld -> %ld\n",
+                own_base, own_end, churned ? "churned" : "did not churn",
                 used_base, used_end);
         return -1;
     }
@@ -782,8 +906,6 @@ static int test_attach_limit(int vector)
     printf("irq-notify: PASS attach limit %d per level\n", ATTACH_MAX);
     return 0;
 }
-
-#define SPARE_IRQ 20 /* a PLIC source no QEMU virt device drives */
 
 /* Take I/O privilege and attach a quiet event (SIGEV_NONE) to vector with
  * flags and RTMUX_INTR_FLAGS_NO_UNMASK. Return value: 0, or -1 with errno.
@@ -946,6 +1068,88 @@ static void foreign_release(pid_t pid)
     (void) kill(pid, SIGKILL);
     while (waitpid(pid, &st, 0) == -1 && errno == EINTR) {
     }
+}
+
+/* --churn-attach=VECTOR,PID: hold one attachment on vector, and attach and
+ * detach a second there until killed, counting the cycles in PID's shared
+ * counter (churn_shm_map). Exits with status 1 when it cannot start or PID is
+ * gone, 2 when a later attach or detach fails.
+ */
+static int churn_attach(const char *arg)
+{
+    char *end;
+    int vector = (int) strtol(arg, &end, 0);
+    atomic_uint *cycles;
+    pid_t parent;
+    struct sigevent ev;
+
+    if (*end != ',')
+        return 1;
+    parent = (pid_t) strtol(end + 1, NULL, 0);
+    if (!(cycles = churn_shm_map(parent, 0)))
+        return 1;
+    SIGEV_NONE_INIT(&ev);
+    if (attach_quiet(vector, 0) != 0)
+        return 1;
+    for (unsigned n = 1;; n++) {
+        int id = __interrupt_attach_event(vector, &ev,
+                                          RTMUX_INTR_FLAGS_NO_UNMASK);
+
+        if (id == -1 || interrupt_detach(id) == -1)
+            return 2;
+        atomic_fetch_add(cycles, 1);
+        if (n % 64 == 0 && kill(parent, 0) == -1)
+            return 1;
+    }
+}
+
+/* Whether the churn_attach() child *pid is still running. One that has exited
+ * is reaped here and *pid cleared, so it is not killed after its pid is reused.
+ */
+static int churn_alive(pid_t *pid)
+{
+    pid_t rc;
+    int st;
+
+    while ((rc = waitpid(*pid, &st, WNOHANG)) == -1 && errno == EINTR) {
+    }
+    if (rc == 0)
+        return 1;
+    if (rc == *pid)
+        *pid = 0;
+    return 0;
+}
+
+/* Spawn a churn_attach() child on vector and wait until it is attached.
+ * Return value: 0, or -1 after reporting; release the child with
+ * foreign_release().
+ */
+static int churn_start(int vector, pid_t *pid)
+{
+    struct timespec ts = {0, 10000000};
+    char arg[32];
+    char *argv[] = {"irq-notify", arg, NULL};
+    int rc;
+
+    snprintf(arg, sizeof arg, "--churn-attach=%d,%d", vector, (int) getpid());
+    if ((rc = posix_spawn(pid, "/bin/irq-notify", NULL, NULL, argv, NULL))) {
+        fprintf(stderr, "irq-notify: FAIL churn attach: spawn: %s\n",
+                strerror(rc));
+        return -1;
+    }
+    for (int i = 0; i < FOREIGN_POLLS; i++, (void) nanosleep(&ts, NULL)) {
+        if (waitpid(*pid, &rc, WNOHANG) == *pid) {
+            fprintf(stderr, "irq-notify: FAIL churn attach: child exited "
+                            "with status %#x\n",
+                    rc);
+            return -1;
+        }
+        if (proc_irq_count(*pid) > 0)
+            return 0;
+    }
+    fprintf(stderr, "irq-notify: FAIL churn attach: no attachment listed\n");
+    foreign_release(*pid);
+    return -1;
 }
 
 /* Mask then unmask on one vector and id must both fail with want. Run in that
@@ -1298,6 +1502,295 @@ static int test_exec_detach(int vector)
     return 0;
 }
 
+/* --hold-dispatch hand-over cases. Each holds one window open on a debug-inject
+ * kernel (/bin/inject) and checks what an attachment of vector does across it:
+ * an interrupt held across an exit's hand-over, and a claim held across the
+ * last detach and across a detach and an attach. The PLIC pins the source to
+ * the hart that attached it, so the attaching thread takes hart 1 and the
+ * others stay off it while it is held.
+ *
+ * A hold keeps its hart from taking part in a grace period, so no /bin/inject
+ * run is waited for while one is on: a process exit waits for the hold. Each
+ * case acts a fixed time after it lets the held event happen, well inside the
+ * hold, and reads what the holds saw once they are over.
+ */
+#define HAND_HOLD_MS "3000"
+#define HAND_SETTLE_MS 300   /* for the held event to be reached */
+#define HAND_GUARD_NS 1000000000ULL /* a lost interrupt fails, not hangs */
+#define HAND_WAIT_NS 5000000000ULL  /* the heir's wait spans the setup */
+#define HAND_POLLS 2000 /* 1 ms apart */
+
+/* Exit 0 from /bin/inject: the site was taken, or the status is true. */
+static int site(const char *how, const char *name)
+{
+    return inject_run((char *) how, (char *) name, NULL) == 0;
+}
+
+static void nap_ms(long ms)
+{
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+    }
+}
+
+/* Wait for one interrupt with a guard; 0 on a wake, else the errno. */
+static int guarded_wait(uint64_t ns)
+{
+    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_INTR, NULL, &ns, NULL) ==
+        -1)
+        return errno;
+    return interrupt_wait(0, NULL) == 0 ? 0 : errno ? errno : EIO;
+}
+
+/* Take any interrupt an earlier case left pending on the caller. */
+static void drain_pending(void)
+{
+    while (guarded_wait(1000000ULL) == 0) {
+    }
+}
+
+struct heir_owner {
+    int vector, id;
+    atomic_int state; /* 0 starting, 1 attached, -1 failed */
+    atomic_int go;    /* set once the dispatch is held: exit */
+    int armed;
+};
+
+/* Attach a process-wide IST from hart 1, move to hart 2 and exit when told,
+ * still attached: the exit passes the attachment to the main thread.
+ */
+static void *heir_owner_main(void *arg)
+{
+    struct heir_owner *o = arg;
+
+    if (pin(1U << 1) != 0 || thread_ctl(RTMUX_TCTL_IO, 0) == -1 ||
+        (o->id = interrupt_attach_thread(o->vector,
+                                         RTMUX_INTR_FLAGS_PROCESS)) == -1 ||
+        pin(1U << 2) != 0) {
+        atomic_store(&o->state, -1);
+        return NULL;
+    }
+    atomic_store(&o->state, 1);
+    while (!atomic_load(&o->go))
+        nap_ms(1);
+    return NULL;
+}
+
+/* Drive the heir wake case from hart 0 while the main thread waits: arm the
+ * hold, fire the interrupt, and once the dispatch is held let the owner exit.
+ */
+static void *heir_driver_main(void *arg)
+{
+    struct heir_owner *o = arg;
+
+    /* The owner runs on a stack of its own: an exit that gives back a stack
+     * the kernel allocated waits for the unmap, whose TLB shootdown the held
+     * hart would answer only once the hold is over.
+     */
+    static char stack[64 * 1024] __attribute__((aligned(16)));
+    pthread_attr_t attr;
+    char pid[16];
+    pthread_t th;
+
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    if (pin(1U << 0) != 0 || pthread_attr_init(&attr) != 0 ||
+        pthread_attr_setstack(&attr, stack, sizeof stack) != 0 ||
+        pthread_create(&th, &attr, heir_owner_main, o) != 0)
+        return NULL;
+    for (int i = 0; i < HAND_POLLS && !atomic_load(&o->state); i++)
+        nap_ms(1);
+    if (atomic_load(&o->state) == 1 &&
+        inject_run("stall-irq-target", pid, HAND_HOLD_MS) == 0) {
+        o->armed = 1;
+        rtc_arm(&probe, rtc_now(&probe) + ALARM_DELTA_NS, 1);
+        nap_ms(HAND_SETTLE_MS);
+    }
+    atomic_store(&o->go, 1);
+    (void) pthread_join(th, NULL);
+    return NULL;
+}
+
+/* The dispatch of an interrupt for a process-wide IST is held once it has
+ * loaded the IST as the thread to wake; the IST exits and its attachment passes
+ * to the main thread, already waiting in interrupt_wait, and only then is the
+ * dispatch let go. The main thread must still wake: the interrupt the dispatch
+ * marks pending on the dead IST is passed on to it.
+ */
+static int test_heir_wake(int vector)
+{
+    struct heir_owner o = {.vector = vector, .id = -1};
+    pthread_t th;
+    int rc, held, moved;
+
+    if (pin(1U << 3) != 0)
+        return -1;
+    drain_pending();
+    rtc_reset(&probe);
+    if (pthread_create(&th, NULL, heir_driver_main, &o) != 0) {
+        fprintf(stderr, "irq-notify: FAIL heir wake: create\n");
+        return -1;
+    }
+    rc = guarded_wait(HAND_WAIT_NS);
+    (void) pthread_join(th, NULL);
+    rtc_reset(&probe);
+    if (o.id != -1)
+        (void) interrupt_detach(o.id); /* the main thread's now */
+    held = site("site-status", "irq-target");
+    moved = site("site-status", "irq-target-moved");
+    if (!o.armed || !held || !moved || rc != 0) {
+        fprintf(stderr,
+                "irq-notify: FAIL heir wake: attach=%d armed=%d held=%d "
+                "moved=%d wait=%d (want 1/1/1/1/0)\n",
+                atomic_load(&o.state), o.armed, held, moved, rc);
+        return -1;
+    }
+    printf("irq-notify: PASS heir wake: an interrupt held across the hand-over "
+           "wakes the waiting heir\n");
+    return 0;
+}
+
+/* A claim is held before its intr_slock section while the level's only
+ * attachment is detached. The claim then finds the level empty and masked by
+ * the detach, and takes no mask of its own, so the first unmask of a later
+ * attachment made with RTMUX_INTR_FLAGS_NO_UNMASK enables the source and
+ * completes the claim: the next interrupt reaches it.
+ */
+static int test_claim_last_detach(int vector)
+{
+    char pid[16];
+    int id, id2 = -1, held, moved, rc = -1;
+
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    rtc_reset(&probe);
+    if (pin(1U << 1) != 0 || (id = interrupt_attach_thread(vector, 0)) == -1)
+    {
+        fprintf(stderr, "irq-notify: FAIL claim last detach: attach\n");
+        return -1;
+    }
+    if (pin(1U << 2) != 0) {
+        (void) interrupt_detach(id);
+        return -1;
+    }
+    drain_pending();
+    if (inject_run("stall-irq-claim", pid, HAND_HOLD_MS) != 0) {
+        fprintf(stderr, "irq-notify: FAIL claim last detach: arm\n");
+        (void) interrupt_detach(id);
+        return -1;
+    }
+    rtc_arm(&probe, rtc_now(&probe) + ALARM_DELTA_NS, 1);
+    nap_ms(HAND_SETTLE_MS);
+    (void) interrupt_detach(id); /* returns once the held claim is done */
+    rtc_reset(&probe);
+    id2 = interrupt_attach_thread(vector, RTMUX_INTR_FLAGS_NO_UNMASK);
+    if (id2 != -1 && __interrupt_unmask(vector, id2) != -1) {
+        rtc_arm(&probe, rtc_now(&probe) + ALARM_DELTA_NS, 1);
+        rc = guarded_wait(HAND_GUARD_NS);
+    }
+    rtc_reset(&probe);
+    if (id2 != -1)
+        (void) interrupt_detach(id2);
+    held = site("site-status", "irq-claim");
+    moved = site("site-status", "irq-claim-moved");
+    if (!held || !moved || rc != 0) {
+        fprintf(stderr,
+                "irq-notify: FAIL claim last detach: held=%d moved=%d "
+                "attach=%d wait=%d (want 1/1/1/0)\n",
+                held, moved, id2 != -1, rc);
+        return -1;
+    }
+    printf("irq-notify: PASS claim racing the last detach leaves one mask\n");
+    return 0;
+}
+
+struct swap_owner {
+    int vector;
+    atomic_int state; /* 0 starting, 1 attached, -1 failed */
+    atomic_int go;    /* set once the claim is held: detach */
+};
+
+/* Attach an IST from hart 1, move to hart 2 and detach when told. */
+static void *swap_owner_main(void *arg)
+{
+    struct swap_owner *o = arg;
+    int id;
+
+    if (pin(1U << 1) != 0 || thread_ctl(RTMUX_TCTL_IO, 0) == -1 ||
+        (id = interrupt_attach_thread(o->vector, 0)) == -1 || pin(1U << 2)) {
+        atomic_store(&o->state, -1);
+        return NULL;
+    }
+    atomic_store(&o->state, 1);
+    while (!atomic_load(&o->go))
+        nap_ms(1);
+    (void) interrupt_detach(id); /* returns once the held claim is done */
+    return NULL;
+}
+
+/* A claim is held before its intr_slock section while another thread's
+ * attachment is detached and this thread attaches in its place. The claim reads
+ * the level queue in its section, so it delivers to the new attachment; read
+ * before it, the queue still held the old one, and this thread would never
+ * wake.
+ */
+static int test_claim_attach_swap(int vector)
+{
+    struct swap_owner o = {.vector = vector};
+    char pid[16];
+    pthread_t th;
+    int id2 = -1, held, gone = 0, moved, rc = -1;
+
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    rtc_reset(&probe);
+    if (pin(1U << 3) != 0)
+        return -1;
+    drain_pending();
+    if (pthread_create(&th, NULL, swap_owner_main, &o) != 0) {
+        fprintf(stderr, "irq-notify: FAIL claim attach swap: create\n");
+        return -1;
+    }
+    for (int i = 0; i < HAND_POLLS && !atomic_load(&o.state); i++)
+        nap_ms(1);
+    if (atomic_load(&o.state) != 1 ||
+        inject_run("stall-irq-claim-swap", pid, HAND_HOLD_MS) != 0) {
+        fprintf(stderr, "irq-notify: FAIL claim attach swap: attach or arm\n");
+        atomic_store(&o.go, 1);
+        (void) pthread_join(th, NULL);
+        return -1;
+    }
+    rtc_arm(&probe, rtc_now(&probe) + ALARM_DELTA_NS, 1);
+    nap_ms(HAND_SETTLE_MS);
+    atomic_store(&o.go, 1);
+    for (int i = 0; i < HAND_POLLS && !gone; i++) {
+        gone = proc_irq_count(getpid()) == 0;
+        if (!gone)
+            nap_ms(1);
+    }
+    /* No unmask of its own: one that completed the held claim would let the
+     * still asserted line fire again and reach the new attachment anyway.
+     */
+    if (gone)
+        id2 = interrupt_attach_thread(vector, RTMUX_INTR_FLAGS_NO_UNMASK);
+    if (id2 != -1)
+        rc = guarded_wait(HAND_GUARD_NS);
+    (void) pthread_join(th, NULL);
+    rtc_reset(&probe);
+    if (id2 != -1)
+        (void) interrupt_detach(id2);
+    held = site("site-status", "irq-claim");
+    moved = site("site-status", "irq-claim-moved");
+    if (!held || !gone || !moved || rc != 0) {
+        fprintf(stderr,
+                "irq-notify: FAIL claim attach swap: held=%d gone=%d moved=%d "
+                "attach=%d wait=%d (want 1/1/1/1/0)\n",
+                held, gone, moved, id2 != -1, rc);
+        return -1;
+    }
+    printf("irq-notify: PASS claim racing a detach and attach delivers to the "
+           "new attachment\n");
+    return 0;
+}
+
 static int judge(const struct path_result *chan,
                  const struct path_result *ist)
 {
@@ -1378,6 +1871,8 @@ int main(int argc, char **argv)
             hold_dispatch = 1;
         } else if (!strncmp(argv[i], "--hold-attach=", 14)) {
             return hold_attach(atoi(argv[i] + 14));
+        } else if (!strncmp(argv[i], "--churn-attach=", 15)) {
+            return churn_attach(argv[i] + 15);
         } else if (!strncmp(argv[i], "--reply-attach=", 15)) {
             return reply_attach(argv[i] + 15);
         } else if (!strncmp(argv[i], "--exec-attach=", 14)) {
@@ -1442,6 +1937,16 @@ int main(int argc, char **argv)
         return 1;
     if (judge(&chan, &ist) != 0)
         return 1;
+    if (hold_dispatch) {
+        /* Each runs even after another failed, so one run shows them all. */
+        int gaps = 0;
+
+        gaps |= test_heir_wake(vector);
+        gaps |= test_claim_last_detach(vector);
+        gaps |= test_claim_attach_swap(vector);
+        if (gaps)
+            return 1;
+    }
     /* The ist-exit rounds are an unrelated lifecycle check; keep the suppress
      * and hold runs to what they exist to prove.
      */

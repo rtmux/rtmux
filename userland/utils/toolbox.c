@@ -177,6 +177,8 @@ static const struct toolbox_applet applets[] = {
      "stall-timeout-start PID TID MS | "
      "pin PID TID saturate|restore|idle | "
      "stall-thread-create PID MS | stall-irq-dispatch PID MS | "
+     "stall-irq-target PID MS | stall-irq-claim PID MS | "
+     "stall-irq-claim-swap PID MS | "
      "stall-timer-settime PID MS | stall-notification-lend PID MS | "
      "stall-stop PID MS | stall-send-handoff PID MS | "
      "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "
@@ -3897,6 +3899,8 @@ static int applet_inject(int argc, char **argv)
             [STALL_COPIER] = "copier",
             [STALL_CHAN_DESTROY] = "chan-destroy",
             [STALL_FORCE_JOIN] = "force-join",
+            [STALL_IRQ_TARGET] = "irq-target",
+            [STALL_IRQ_CLAIM] = "irq-claim",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
@@ -3905,6 +3909,8 @@ static int applet_inject(int argc, char **argv)
             [INJECT_SITE_IRQ_DISPATCH_RELEASED] = "irq-dispatch-released",
             [INJECT_SITE_COPIER_CANCELLED] = "copier-cancelled",
             [INJECT_SITE_FORCE_JOIN_DEAD] = "force-join-dead",
+            [INJECT_SITE_IRQ_TARGET_MOVED] = "irq-target-moved",
+            [INJECT_SITE_IRQ_CLAIM_MOVED] = "irq-claim-moved",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -4214,6 +4220,17 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "stall-thread-create")) {
         rc = inject_call(INJECT_OP_STALL_THREAD_CREATE,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-irq-target")) {
+        rc = inject_call(INJECT_OP_STALL_IRQ_TARGET, strtoul(argv[2], NULL, 0),
+                         strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && (!strcmp(argv[1], "stall-irq-claim") ||
+                             !strcmp(argv[1], "stall-irq-claim-swap"))) {
+        uint64_t mode = !strcmp(argv[1], "stall-irq-claim-swap");
+        unsigned long ms = strtoul(argv[3], NULL, 0);
+
+        /* An ms past 32 bits would spill into the mode: send 0, refused. */
+        rc = inject_call(INJECT_OP_STALL_IRQ_CLAIM, strtoul(argv[2], NULL, 0),
+                         mode << 32 | (ms > UINT32_MAX ? 0 : ms));
     } else if (argc == 4 && !strcmp(argv[1], "stall-irq-dispatch")) {
         rc = inject_call(INJECT_OP_STALL_IRQ_DISPATCH,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));

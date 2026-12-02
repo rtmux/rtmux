@@ -132,10 +132,14 @@ dequeued ahead of a lower-priority pulse already queued on the same channel
 (priority order honored); and the dedicated interrupt_wait path wakes on the same
 IRQ. Every wake must also find the level masked by the dispatch;
 `--mode irq-notify-hold` holds the dispatch open after delivery, on a debug-inject
-kernel, to force a receiver on another hart to run inside that window. The probe
-runs as its own qemu-regress mode (scripts/qemu-regress.sh --mode irq-notify)
-rather than as an rt-check stage, so its blocking IRQ waits carry their own
-isolated timeout and cannot stall the shared rt-check gate.
+kernel, to force a receiver on another hart to run inside that window. The same
+mode then holds the interrupt hand-overs open: a dispatch held after it loaded
+an exiting IST, across the exit's hand-over to a waiting heir, and a claim held
+before its intr_slock section, across the level's last detach and across a
+detach and an attach. The probe runs as its own qemu-regress mode
+(scripts/qemu-regress.sh --mode irq-notify) rather than as an rt-check stage, so
+its blocking IRQ waits carry their own isolated timeout and cannot stall the
+shared rt-check gate.
 
 Both wake latencies are reported but not gated. Under QEMU/TCG the absolute value
 is inflated by host descheduling and is noise-dominated (it varies run to run and
