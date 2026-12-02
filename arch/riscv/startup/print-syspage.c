@@ -187,7 +187,7 @@ static void print_qtime(void)
     struct qtime_entry *qtime = _SYSPAGE_ENTRY(PSP_SYSPAGE, qtime);
 
     kprintf("  boot:%lx CPS:%lx rate/scale:%d/-%d intr:%d\n",
-            PSP_NATIVE_ENDIAN32(qtime->boot_time),
+            (unsigned long) PSP_NATIVE_ENDIAN64(qtime->boot_time),
             (unsigned long) PSP_NATIVE_ENDIAN64(qtime->cycles_per_sec),
             PSP_NATIVE_ENDIAN32(qtime->timer_rate),
             -(int) PSP_NATIVE_ENDIAN32(qtime->timer_scale),

@@ -52,6 +52,16 @@ extern void (*smp_spin_vaddr)(void);
 
 /* Read RTC before MMU is enabled (PA == VA) */
 void read_rtc_boot_time(void);
+/* Seconds since the Unix epoch read_rtc_boot_time() found, or 0. */
+extern uint64_t rtc_boot_time;
+
+/* Seconds since the Unix epoch in a goldfish RTC's nanosecond count, read as
+ * its low then its high word. 64-bit, so a time after 2106 is kept whole.
+ */
+static inline uint64_t goldfish_rtc_seconds(uint32_t lo, uint32_t hi)
+{
+    return (((uint64_t) hi << 32) | lo) / 1000000000ULL;
+}
 
 /* Only needed on systems with an MMU */
 void init_mmu(void);

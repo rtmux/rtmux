@@ -1143,7 +1143,7 @@ unsigned board_smp_num_cpu(void)
  *   offset 0x00: time_low  (32-bit LE)
  *   offset 0x04: time_high (32-bit LE)
  */
-uint32_t rtc_boot_time;
+uint64_t rtc_boot_time;
 
 void read_rtc_boot_time(void)
 {
@@ -1153,7 +1153,8 @@ void read_rtc_boot_time(void)
     volatile uint32_t *rtc = (volatile uint32_t *) rtc_base;
     uint32_t lo = rtc[0];
     uint32_t hi = rtc[1];
-    uint64_t nsec = ((uint64_t) hi << 32) | lo;
-    rtc_boot_time = (uint32_t) (nsec / 1000000000ULL);
-    kprintf("RTC: boot time = %u (Unix epoch)\n", rtc_boot_time);
+
+    rtc_boot_time = goldfish_rtc_seconds(lo, hi);
+    kprintf("RTC: boot time = %lu (Unix epoch)\n",
+            (unsigned long) rtc_boot_time);
 }

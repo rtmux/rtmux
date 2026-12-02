@@ -37,7 +37,7 @@ PROGS = $(BUILD_BASE)/mkasmoff $(BUILD_BASE)/mkromfs $(BUILD_BASE)/treeromfs \
         $(BUILD_BASE)/ldso-parse-test $(BUILD_BASE)/ldso-path-test \
         $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
         $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
-        $(BUILD_BASE)/confstr-test \
+        $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
         $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test \
         $(BUILD_BASE)/strftime-test $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/tz-test \
         $(BUILD_BASE)/malloc-stats-test $(BUILD_BASE)/pci-args-test \
@@ -190,6 +190,17 @@ $(BUILD_BASE)/confstr-test: $(TEST_DIR)/test-confstr.c $(CONFSTR_SRCS) \
 	$(Q)$(HOST_CC) -I../../include -I../../internal/include $(HOST_CFLAGS) \
 	    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -Wno-stringop-truncation -o $@ \
 	    $(TEST_DIR)/test-confstr.c $(CONFSTR_SRCS)
+
+# The goldfish RTC conversion and the boot time it feeds, for a date past 2106.
+$(BUILD_BASE)/rtc-boot-time-test: $(TEST_DIR)/test-rtc-boot-time.c \
+                                  ../../kernel/include/startup-api.h \
+                                  ../../internal/include/sys/syspage.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) -I../../kernel/include -I../../arch/riscv/include -I../../include \
+	    -I../../internal/include \
+	    $(HOST_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -o $@ \
+	    $(TEST_DIR)/test-rtc-boot-time.c
 
 IOSERV_DIR = ../../lib/libc/ioserv
 $(BUILD_BASE)/open-bind-test: $(TEST_DIR)/test-open-bind.c $(IOSERV_DIR)/open-bind.c \
@@ -514,7 +525,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
             $(BUILD_BASE)/ldso-parse-test $(BUILD_BASE)/ldso-path-test \
             $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
             $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
-            $(BUILD_BASE)/confstr-test \
+            $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
             $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test \
             $(BUILD_BASE)/strftime-test $(BUILD_BASE)/strftime-asan-test \
             $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/libc-algorithms-test \
@@ -547,6 +558,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/vm-fd-cleaner-test
 	$(Q)$(BUILD_BASE)/serial-reply-test
 	$(Q)$(BUILD_BASE)/confstr-test
+	$(Q)$(BUILD_BASE)/rtc-boot-time-test
 	$(Q)$(BUILD_BASE)/open-bind-test
 	$(Q)$(BUILD_BASE)/outcomes-test >/dev/null
 	$(Q)$(BUILD_BASE)/sv39-lookup-test
