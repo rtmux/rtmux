@@ -178,6 +178,7 @@ jobs:
             run: |
               make -j"$(nproc)" startup initramfs
               ./scripts/qemu-regress.sh --mode syscall-testing-disk --timeout 900
+              CPUS=4 ./scripts/qemu-regress.sh --mode syscall-testing-disk --timeout 900
               ./scripts/qemu-regress.sh --mode pci-nvme-smoke --timeout 300
           - name: qemu-regress
             run: make qemu-regress

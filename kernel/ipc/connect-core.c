@@ -18,9 +18,11 @@ void rdecl connect_detach(connect_t *cop, unsigned prio)
 
     if ((cop->flags & COF_VCONNECT) == 0) {
         /* Inform the server that the connection has been dropped via a
-         * notification.
+         * notification. Fenced against channel teardown: see
+         * connect_reap_claim.
          */
-        chp = cop->channel;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
         if (chp) {
             if (chp->flags & RTMUX_FLG_CHF_DISCONNECT) {
                 /* Tell the server. */
@@ -53,10 +55,20 @@ void rdecl connect_detach(connect_t *cop, unsigned prio)
                  * slot/free-list update with connect_attach's vec_slocks;
                  * otherwise a vector growth can copy the soon-to-be-removed
                  * slot, leaving a stale connection in the replacement table.
+                 * The slot is this drop's only while it still names cop: a
+                 * channel teardown or the server's own detach that removed it
+                 * first frees cop itself, and the slot may name another
+                 * connection by now.
                  */
-                kspinlock_lock(&chp->process->vec_slock);
-                vector_rem(&chp->process->chancons, cop->scoid);
-                kspinlock_unlock(&chp->process->vec_slock);
+                process_t *srv = chp->process;
+
+                kspinlock_lock(&srv->vec_slock);
+                if (vector_lookup2(&srv->chancons, cop->scoid) != cop) {
+                    kspinlock_unlock(&srv->vec_slock);
+                    return;
+                }
+                vector_rem(&srv->chancons, cop->scoid);
+                kspinlock_unlock(&srv->vec_slock);
             }
         }
     } else {
@@ -70,9 +82,12 @@ void rdecl connect_detach(connect_t *cop, unsigned prio)
      * path, or LINK1_REM from the vconnect chain); drain RCU, revoke every cap
      * naming it, and recycle the soul. The owner-only revoke at the top of this
      * function misses a cap that was IPC-transferred to another process, so the
-     * fan-out inside connect_soul_free is what actually closes that hole.
+     * fan-out inside connect_soul_free is what actually closes that hole. A
+     * channel teardown that re-read links as 0 may free it instead: the claim
+     * decides (docs/smp-contract.md, "Who frees a server connection").
      */
-    connect_soul_free(cop->process, cop);
+    if (connect_reap_claim(cop))
+        connect_soul_free(cop->process, cop);
 }
 
 
@@ -89,7 +104,8 @@ void rdecl connect_detach(connect_t *cop, unsigned prio)
  * - channel already destroyed (cop->channel NULL): channel_destroy unpublished
  *    the server side and nothing else names cop, so return 1 and the caller
  *    frees the soul (connect_soul_free synchronizes, so not inside a read
- *    section);
+ *    section), unless channel_destroy's re-read of links won connect_reap_claim
+ *    first;
  * - CHF_DISCONNECT channel: send the disconnect notice; the server's
  *    ConnectDetach of its scoid then frees the soul (links == 0);
  * - anything else (no notice wanted, shared VCONNECT or remote connection):
@@ -109,9 +125,10 @@ int rdecl connect_client_drop(connect_t *cop, unsigned prio)
     rcu_read_lock(&connobj_rcu);
     if (connect_links_drop(cop) &&
         !(cop->flags & (COF_VCONNECT | COF_NETCON))) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
         if (!chp) {
-            reap = 1;
+            reap = connect_reap_claim(cop);
         } else if ((chp->flags & RTMUX_FLG_CHF_DISCONNECT) &&
                    !(chp->flags & RTMUX_FLG_CHF_GLOBAL)) {
             _TRACE_COMM_EMIT_SNOTIFICATION_DIS(cop,

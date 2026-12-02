@@ -1,0 +1,17 @@
+RISCV CONN-TEARDOWN-SB-NOFENCE
+(*
+ * Control for conn-teardown-sb.litmus: the same store-buffering pair with both
+ * fences removed.  Under RVWMO both sides may then read the old value, so the
+ * gate requires the outcome reachable here, proving the fences carry it.
+ *)
+{
+0:x1=channel; 0:x2=links;
+1:x1=links; 1:x2=channel;
+channel=1; links=1;
+}
+
+P0            | P1            ;
+sw x0,0(x1)   | sw x0,0(x1)   ;
+lw x7,0(x2)   | lw x8,0(x2)   ;
+
+exists (0:x7=1 /\ 1:x8=1)

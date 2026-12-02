@@ -4,52 +4,55 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * Channel teardown vs last-client-drop vs server-slot detach (one connect_t).
+ * Who frees one server connection (connect_t): channel destroy, the last client
+ * drop, and the server's own detach of its scoid.
  *
  * Source (kernel/ipc/channel.c, connect-core.c, connect.c):
  *
- *   D = ksys_channel_destroy, "find all server connections" loop, one slot:
- *         read chancons[i] (no vec_slock); cop->channel == chp && scoid == i
- *         vector_rem(chancons, i)               (result ignored)
- *         if (cop->links == 0) connect_soul_free(cop)      plain load
- *         else cop->channel = NULL                         plain store
- *       then rcu_sched_synchronize(); object_free(chp).
- *   C = last client reference dropped: ksys_connect_detach -> connect_client_drop
- *         [connobj_rcu] old = atomic links--; if old == 1:
- *            ch = cop->channel (acquire)
- *            NULL        -> reap: caller connect_soul_free(cop)
- *            DISCONNECT  -> notification_deliver(ch); process = 0; NO free
- *            else        -> nothing (relies on channel_destroy / server detach)
- *   S = server thread ConnectDetach(scoid | SIDE_CHANNEL) in the same process:
- *         [vec_slock] lookup; links != 0 -> EINVAL; vector_rem; [unlock]
- *         if (cop->links == 0) connect_soul_free(cop)      (re-read, no lock)
+ *   D = _channel_destroy / ksys_channel_destroy, one chancons slot:
+ *         [vec_slock] slot names cop -> vector_rem; [unlock]
+ *         links == 0 -> free
+ *         else cop->channel = NULL; FIX: fence, re-read links, 0 -> claim, free
+ *       then rcu_sched_synchronize(); free chp.
+ *   L = the last client drop, after the atomic links-- that reached 0:
+ *       C = connect_client_drop (fd close, a send that did not block),
+ *       R = connect_detach (the reply-side drop of the last blocked sender).
+ *         FIX: fence; ch = cop->channel
+ *         NULL        -> claim (FIX), free
+ *         DISCONNECT  -> notice, process = 0, no free (the server's S frees)
+ *         other       -> C: nothing (D or process exit reaps)
+ *                        R: [vec_slock] vector_rem(scoid) [unlock]; free.
+ *                           FIX: remove only while the slot still names cop,
+ *                           and free only if this drop removed it.
+ *   S = the server's ConnectDetach(scoid | SIDE_CHANNEL):
+ *         [vec_slock] slot names cop and links == 0 -> vector_rem [unlock]
+ *         then, past preemption checkpoints, free.
  *
- * connect_soul_free = rcu_sched_synchronize + object_free.  Assumption A1 (not
- * proven here): rcu-sched waits for a hart that is inside a kernel call, so
- * D's per-iteration window (slot read .. cop->next read) counts as a reader,
- * and so does C's connobj_rcu section.  S's tail after vec_slock/rcu unlock
- * does NOT.  vector_rem is modelled as an ATOMIC check-and-clear; the real one
- * is a non-atomic freelist splice (see report), so the model is generous.
+ * free = connect_soul_free = rcu_sched_synchronize + object_free.
+ * rcu_sched_synchronize waits for every hart inside a kernel call to reach a
+ * checkpoint, so D's slot iteration, C's connobj_rcu section and R's drop
+ * (each with no checkpoint inside) count as readers. S's tail does not: it
+ * crosses KSYS_PREEMPT before its free. The claim (connect_reap_claim) is an
+ * atomic exchange on cop->reaped; the loser does not free.
+ *
+ * Spin explores sequentially consistent interleavings only, so the fences are
+ * not modelled here: tests/litmus/conn-teardown-sb.litmus checks that D's
+ * store/fence/load and L's links--/fence/load cannot both read the old value.
  *
  * Properties, checked on every path:
- *   - no cop access after free (UAF), chp not freed under a C reader
- *   - cop freed at most once (double free)
- *   - at the end the cop was freed, or is still published in chancons (so
- *     process-exit reap can find it); otherwise it is an ORPHAN (leak: slot
- *     unpublished, fd gone, channel gone, nobody will free it)
+ *   - no cop access after its free (TOUCH)
+ *   - cop freed at most once
+ *   - at the end cop was freed, is still published in chancons (process exit
+ *     reaps it), or still has a client reference; otherwise it leaked
  *
- * Scenario macros (exactly the actors to run):
- *   -DWITH_C  client last drop, links starts 1       -DWITH_D  channel destroy
- *   -DWITH_S  server ConnectDetach of the scoid
- *   -DCLIENT_GONE  links starts 0 (client already dropped + notice sent)
- *   -DSERIAL_CTRL  D's whole iteration and C's whole drop are mutually
- *                  exclusive (non-vacuity control, NOT a proposed fix)
- *   -DSLOT_CTRL    D revalidates and claims the slot before reaping; an
- *                  abstract control for the D/S race, not a complete fix
- * The client/drop scenario excludes CHF_DISCONNECT and does not model notices,
- * reservation release, vector-slot reuse, or weak memory ordering. The terminal
- * property assumes a retained server slot can later be reaped on process exit;
- * that reaper and the channel-flags read are not modeled.
+ * Scenario macros:
+ *   -DWITH_D  channel destroy        -DWITH_S  server detach of the scoid
+ *   -DWITH_C  last drop by connect_client_drop
+ *   -DWITH_R  last drop by connect_detach (not with WITH_C: one last drop)
+ *   -DNOTICE  the channel has RTMUX_FLG_CHF_DISCONNECT
+ *   -DCLIENT_GONE  links starts 0 (the last drop already ran)
+ *   -DFIX     the fix; -DNO_REREAD, -DNO_CLAIM, -DNO_SLOTOWN each remove one
+ *             part of it, to show that part is needed
  */
 
 #define NULLCH 0
@@ -61,118 +64,127 @@ byte links = 0;
 byte links = 1;
 #endif
 byte channel = CHP;
-bool slot = true;        /* chancons[scoid] -> cop */
+bool slot = true;        /* chancons[scoid] names cop */
 byte freed = 0;          /* object_free count of cop */
-bool rd_c = false, rd_d = false, rd_s = false;  /* rcu readers */
-bool ser = false;
+bool reaped = false;     /* cop->reaped */
+bool rd_l = false, rd_d = false;  /* rcu-sched readers */
 byte done = 0;
 
-#ifdef SERIAL_CTRL
-inline sl() { atomic { !ser -> ser = true } }
-inline su() { ser = false }
-#else
-inline sl() { skip }
-inline su() { skip }
+#if defined(FIX) && !defined(NO_REREAD)
+#define REREAD 1
+#endif
+#if defined(FIX) && !defined(NO_CLAIM)
+#define CLAIM 1
+#endif
+#if defined(FIX) && !defined(NO_SLOTOWN)
+#define SLOTOWN 1
 #endif
 
 #define TOUCH assert(freed == 0)   /* cop dereference */
 
-/* connect_soul_free: synchronize waits for every OTHER reader, then frees. */
+/* connect_soul_free: synchronize waits for every other reader, then frees. */
 inline soul_free(me) {
-    atomic { (me == 1 -> (!rd_d && !rd_s) : (me == 2 -> (!rd_c && !rd_s) : (!rd_c && !rd_d))) ->
+    atomic { (me == 1 -> !rd_d : (me == 2 -> !rd_l : (!rd_l && !rd_d))) ->
         freed++ }
     assert(freed <= 1)
 }
 
-#ifdef WITH_C
-active proctype client() {
-    byte old, ch;
-    bool reap = false;
-    sl();
-    rd_c = true;                          /* rcu_read_lock(connobj_rcu) */
-    atomic { TOUCH; old = links; links = links - 1 }
-    assert(old != 0);
+/* connect_reap_claim: true for exactly one caller. */
+inline claim(won) {
+#ifdef CLAIM
+    atomic { TOUCH; won = !reaped; reaped = true }
+#else
+    won = true
+#endif
+}
+
+#if defined(WITH_C) || defined(WITH_R)
+active proctype last_drop() {
+    byte ch;
+    bool reap = false, won;
+    rd_l = true;
+    atomic { TOUCH; assert(links == 1); links = 0 }
+    atomic { TOUCH; ch = channel }
     if
-    :: old == 1 ->
-        atomic { TOUCH; ch = channel }
-        if
-        :: ch == NULLCH -> reap = true
-        :: ch == CHP -> skip
-        fi
-    :: else -> skip
-    fi
-    rd_c = false;
-    su();
-    if :: reap -> soul_free(1) :: else -> skip fi
+    :: ch == NULLCH ->
+        claim(won);
+        reap = won
+#ifdef NOTICE
+    :: ch == CHP -> TOUCH                 /* notice; process = 0 */
+#else
+    :: ch == CHP ->
+#ifdef WITH_R
+        atomic {
+            TOUCH;
+#ifdef SLOTOWN
+            if :: slot -> slot = false; reap = true :: else -> skip fi
+#else
+            slot = false; reap = true
+#endif
+        }
+#else
+        skip
+#endif
+#endif
+    fi;
+    rd_l = false;
+    if :: reap -> soul_free(1) :: else -> skip fi;
     done++
 }
 #endif
 
 #ifdef WITH_D
 active proctype destroyer() {
-    bool hit, won = true;
-    byte l, ch;
-    sl();
-    rd_d = true;                          /* no quiescent state in iteration */
-    atomic { hit = slot }                 /* VECP2(cop, &chancons, i) */
+    bool hit = false, won;
+    byte l;
+    rd_d = true;
+    atomic { if :: slot -> TOUCH; slot = false; hit = true :: else -> skip fi }
     if
     :: hit ->
-        atomic { TOUCH; ch = channel }
+        atomic { TOUCH; l = links }
         if
-        :: ch == CHP ->
-#ifdef SLOT_CTRL
-            atomic { if :: slot -> slot = false :: else -> won = false fi }
-#else
-            atomic { slot = false }       /* vector_rem, result ignored */
-#endif
-            if
-            :: won ->
+        :: l == 0 -> rd_d = false; soul_free(2)
+        :: else ->
+            atomic { TOUCH; channel = NULLCH }
+#ifdef REREAD
             atomic { TOUCH; l = links }
             if
-            :: l == 0 -> rd_d = false; soul_free(2)
-            :: else ->
-                atomic { TOUCH; channel = NULLCH }   /* cop->channel = NULL */
-                atomic { TOUCH }                     /* cop = cop->next */
-                rd_d = false
-            fi
+            :: l == 0 ->
+                claim(won);
+                rd_d = false;
+                if :: won -> soul_free(2) :: else -> skip fi
             :: else -> rd_d = false
             fi
-        :: else -> rd_d = false
+#else
+            rd_d = false
+#endif
         fi
     :: else -> rd_d = false
-    fi
-    su();
-    atomic { !rd_c -> skip }             /* rcu_sched_synchronize; free chp */
+    fi;
+    atomic { !rd_l -> skip }              /* rcu_sched_synchronize; free chp */
     done++
 }
 #endif
 
 #ifdef WITH_S
 active proctype srv_detach() {
-    byte l;
     bool got = false;
-    rd_s = true;                          /* connobj_rcu + vec_slock */
     atomic {
         if
-        :: slot -> TOUCH; if :: links != 0 -> skip :: else -> slot = false; got = true fi
+        :: slot && links == 0 -> TOUCH; slot = false; got = true
         :: else -> skip
         fi
     }
-    rd_s = false;                         /* unlock + rcu_read_unlock */
-    if
-    :: got ->
-        atomic { TOUCH; l = links }       /* "if (cop->links == 0)" re-read */
-        if :: l == 0 -> soul_free(3) :: else -> skip fi
-    :: else -> skip
-    fi
+    /* KSYS_PREEMPT: no longer a reader */
+    if :: got -> TOUCH; soul_free(3) :: else -> skip fi;
     done++
 }
 #endif
 
-#ifdef WITH_C
-#define NC 1
+#if defined(WITH_C) || defined(WITH_R)
+#define NL 1
 #else
-#define NC 0
+#define NL 0
 #endif
 #ifdef WITH_D
 #define ND 1
@@ -186,8 +198,6 @@ active proctype srv_detach() {
 #endif
 
 init {
-    (done == NC + ND + NS);
-    /* terminal: freed once, still published in chancons (process-exit reap),
-     * or still held by a client fd/sender (links != 0, later drop reaps) */
+    (done == NL + ND + NS);
     assert(freed == 1 || slot || links != 0);
 }

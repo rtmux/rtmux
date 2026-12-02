@@ -206,6 +206,19 @@ static inline int connect_links_drop(connect_t *cop)
     return old == 1;
 }
 
+/* connect_reap_claim - claim the right to free a connection that no vector
+ * names any more. The last client drop (links -> 0, fence, then reads channel)
+ * and the server's channel teardown (channel = NULL, fence, then reads links)
+ * race without a common lock. The fences make at least one of them see the
+ * other's write; both can, and then only the first claim frees. See
+ * docs/smp-contract.md, "Who frees a server connection".
+ * Returns 1 for the caller that may free the soul.
+ */
+static inline int connect_reap_claim(connect_t *cop)
+{
+    return __atomic_exchange_n(&cop->reaped, 1, __ATOMIC_ACQ_REL) == 0;
+}
+
 /* connect_link_get - take a sender's reference on a connection found by lookup.
  *
  * links counts client references only (the fd slots plus one per sender blocked

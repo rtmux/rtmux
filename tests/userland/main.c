@@ -1771,6 +1771,12 @@ int main(int argc, char *argv[])
             test_skip("exit_flag_window", "three harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--conn-teardown-window")) {
+        printf("[conn_teardown_window]\n");
+        if (conn_teardown_window() == TC_EXIT_SKIP)
+            test_skip("conn_teardown_window", "two harts and fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--timer-destroy-window")) {
         printf("[timer_destroy_window]\n");
         if (timer_destroy_window() == TC_EXIT_SKIP)

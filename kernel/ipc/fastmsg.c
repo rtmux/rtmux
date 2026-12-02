@@ -3085,12 +3085,16 @@ int kdecl ksys_msg_sendv(thread_t *act, struct kcall_args_msg_sendv *kap)
     connect_t *held = NULL;
     int r = sendv_body(act, kap, &held);
 
-    /* A reap request is ignored: freeing synchronizes RCU and this kcall still
-     * holds its read section. That needs the fd closed, the channel destroyed
-     * and the send failing all at once; the soul then stays until exit.
+    /* The last reference of a connection whose channel is gone: this drop won
+     * connect_reap_claim, so nothing else will free it. sendv_body's lookup
+     * window stays open until trap exit and nothing past here uses what it
+     * covers, so close it before the free; the free's grace period waits for
+     * the other harts, as ksys_connect_detach's does.
      */
-    if (held)
-        (void) connect_client_drop(held, thread_base_prio(act));
+    if (held && connect_client_drop(held, thread_base_prio(act))) {
+        lookup_rcvid_release();
+        connect_soul_free(held->process, held);
+    }
     return r;
 }
 

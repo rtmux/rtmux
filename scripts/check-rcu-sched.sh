@@ -3225,14 +3225,21 @@ if ! awk '
     in_send && /^}/ { in_send = 0 }
     /int kdecl ksys_msg_sendv\(thread_t \*act,/ { in_wrapper = 1 }
     in_wrapper && /sendv_body\(act, kap, &held\)/ { saw_call = NR }
-    in_wrapper && /if \(held\)/ { saw_held = NR }
-    in_wrapper && /connect_client_drop\(held, thread_base_prio\(act\)\)/ { saw_drop = NR }
+    in_wrapper && /if \(held && connect_client_drop\(held, thread_base_prio\(act\)\)\)/ {
+        saw_held = NR
+        saw_drop = NR
+    }
+    # A drop that won the reap claim frees, after closing the lookup window.
+    in_wrapper && /lookup_rcvid_release\(\);/ { saw_release = NR }
+    in_wrapper && /connect_soul_free\(held->process, held\)/ { saw_free = NR }
     in_wrapper && /^}/ { in_wrapper = 0 }
     END {
         if (!saw_open) print "RCU detail: send lock" > "/dev/stderr"
         exit !(saw_open && saw_lookup && saw_channel && saw_call && saw_held && saw_drop &&
+               saw_release && saw_free &&
                saw_open < saw_lookup && saw_lookup < saw_channel &&
-               saw_call < saw_held && saw_held < saw_drop)
+               saw_call < saw_held && saw_held <= saw_drop &&
+               saw_drop < saw_release && saw_release < saw_free)
     }
 ' kernel/ipc/fastmsg.c; then
     echo "RCU-sched: msg_sendv must open connobj_rcu before endpoint lookup/channel deref" >&2
