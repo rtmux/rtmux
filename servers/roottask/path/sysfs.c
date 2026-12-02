@@ -312,12 +312,15 @@ static size_t synth_kstats(char *buf, size_t cap)
                    loads, msgs, msgs_max, fds, fd_calls);
     }
     {
-        uint64_t reap_max, reap_slow;
+        uint64_t reap_max, reap_slow, repeats;
 
-        proc_exit_reap_stats(&reap_max, &reap_slow);
-        kstats_put(&o, "exit.reap_max_ns=%llu\nexit.reap_over_100ms=%llu\n",
+        proc_exit_reap_stats(&reap_max, &reap_slow, &repeats);
+        kstats_put(&o,
+                   "exit.reap_max_ns=%llu\nexit.reap_over_100ms=%llu\n"
+                   "exit.terminate_repeats=%llu\n",
                    (unsigned long long) reap_max,
-                   (unsigned long long) reap_slow);
+                   (unsigned long long) reap_slow,
+                   (unsigned long long) repeats);
     }
     timer_count = ks.timer_count;
     if (rc == EOK && timer_count > CONFIG_PROCESSORS_MAX)

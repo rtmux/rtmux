@@ -521,7 +521,9 @@ void kext_process_destroy(void *data)
          * kernel_threads_prp and fails (ESRCH), and with ZOMBIE already cleared
          * nothing else would ever reap the child. It draws on the soul the
          * child has held since kext_process_create, so it cannot fail for want
-         * of one.
+         * of one. A child whose own last-thread notice went out already gets
+         * this one too; roottask's proc_terminate runs the cleanup once and
+         * only reaps on the second.
          */
         if (send_event) {
             int nrc;

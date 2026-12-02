@@ -1336,13 +1336,14 @@ static void test_sys_kstats(void)
               kstats_get(snap, "roottask.connections_partial") <= 1 &&
               kstats_get(snap, "exit.reap_max_ns") >= 0 &&
               kstats_get(snap, "exit.reap_over_100ms") >= 0 &&
+              kstats_get(snap, "exit.terminate_repeats") >= 0 &&
               kstats_get(snap, "loader.fds") >= 0 &&
               kstats_get(snap, "loader.fd_calls") >=
                   kstats_get(snap, "loader.fds") &&
               kstats_get(snap, "mmapfd.private_maps") >= 0 &&
               kstats_get(snap, "mmapfd.private_map_msgs") >=
                   kstats_get(snap, "mmapfd.private_maps") &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 44 +
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 45 +
                               (size_t) rt_heap + (size_t) harts),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");
