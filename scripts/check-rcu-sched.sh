@@ -894,16 +894,17 @@ if ! grep -q 'thread_join_wait_ready(joiner)' kernel/sched/thread.c ||
        # The link belongs to this call only while it still names thp and no wake
        # has moved the count since the wait was read.
        in_join && /lost = moved \|\| target->join != thp;/ { saw_guard = NR }
+       in_join && /if \(!lost\) \{/ { saw_if = NR }
        in_join && /target->join = NULL;/ {
            saw_clear = NR
        }
        in_join && /kspinlock_unlock\(&prp->vec_slock\);/ { saw_unlock = NR }
        in_join && /break;/ { in_join = 0 }
-       END { exit !(saw_wait && saw_mb && saw_lock && saw_guard &&
+       END { exit !(saw_wait && saw_mb && saw_lock && saw_guard && saw_if &&
                     saw_clear && saw_unlock &&
                     saw_wait < saw_mb && saw_mb < saw_lock &&
-                    saw_lock < saw_guard && saw_guard < saw_clear &&
-                    saw_clear < saw_unlock) }
+                    saw_lock < saw_guard && saw_guard < saw_if &&
+                    saw_if < saw_clear && saw_clear < saw_unlock) }
    ' kernel/sched/dispatch.c; then
     echo "RCU-sched: join wake paths must wait for WAIT_PENDING before consuming blocked_on" >&2
     exit 1
