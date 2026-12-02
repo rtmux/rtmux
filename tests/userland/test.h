@@ -110,6 +110,7 @@ int stall_watch_entered(struct stall_watch *);
 int inject_run(const char *a1, const char *a2, const char *a3);
 int inject_run4(const char *a1, const char *a2, const char *a3, const char *a4);
 int inject_rcu_stall_waits(int hart, bool reset);
+int inject_rcu_stall_waits_all(bool reset);
 struct inject_serve {
     pid_t pid;
     int to, from;
@@ -184,6 +185,13 @@ int exit_heir_child(void);
 int exit_flag_window(void);
 int exit_flag_child(void);
 int conn_teardown_window(void);
+int client_gone(void);
+int client_gone_child(const char *pid_arg, const char *chid_arg,
+                      const char *mode);
+int remote_pin_window(void);
+int remote_pin_service_child(const char *pid_arg, const char *chid_arg);
+int attach_souls(void);
+int cred_alloc_failure(void);
 void timer_exit_scan(void);
 void test_thread_exit(void);
 int thread_exit_child(void);
@@ -265,6 +273,7 @@ int disconnect_child(const char *pid_arg, const char *chid_arg);
 int client_info_child(const char *pid_arg, const char *chid_arg);
 int client_loan_child(const char *pid_arg, const char *chid_arg);
 int client_destroy_child(const char *pid_arg, const char *chid_arg);
+int nfds_race_child(bool grow);
 int long_send_child(const char *pid_arg, const char *chid_arg);
 int notification_flood_child(const char *mode, const char *pid_arg,
                               const char *chid_arg);

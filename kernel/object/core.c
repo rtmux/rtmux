@@ -149,6 +149,7 @@ void *rdecl object_alloc(process_t *prp, soul_t *soulp)
     /* Ordinary allocation only: object_alloc_reserved never fails this way. */
     if (inject_should_fail_alloc(prp, soulp))
         return NULL;
+    inject_soul_grow_check(prp, soulp);
 #endif
     return object_alloc_common(prp, soulp, soulp->reserved, true, false);
 }

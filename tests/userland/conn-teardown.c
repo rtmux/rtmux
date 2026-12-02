@@ -12,11 +12,16 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/rtmux-core.h>
 
@@ -157,5 +162,530 @@ out:
     if (t.chid != -1)
         (void) channel_destroy(t.chid);
     (void) test_pin_mask(~0U);
+    return 0;
+}
+
+/* A connection whose client process is gone. The server is this process; a
+ * child is its client. The last client reference goes without a disconnect
+ * notice (the channel has no CHF_DISCONNECT), so the connection stays in this
+ * process's chancons, named by the scoid and the rcvids of its messages, after
+ * the child's process is freed. A CONFIG_DEBUG_INJECT kernel poisons the
+ * freed process soul and holds it (POISON_PROCESS): a ConnectClientInfo or an
+ * rcvid lookup that still went through the connection's client pointer then
+ * loads poison, and a write into it is found when the soul is released.
+ */
+#define CLIENT_GONE_WAIT_NS 5000000000ULL
+#define CLIENT_GONE_POISON_MS 10000
+
+/* Child for --client-gone. mode "close": one message, then close the
+ * connection and exit. mode "sender": a thread's message on connection A stays
+ * unanswered while the main thread, on connection B, first waits for a reply,
+ * then closes A and sends again, so A's only reference is the blocked
+ * thread's when the parent kills this process.
+ */
+struct client_gone_send {
+    int coid;
+    char byte;
+};
+
+static void *client_gone_sender(void *arg)
+{
+    struct client_gone_send *s = arg;
+    char rep = 0;
+
+    (void) msg_send(s->coid, &s->byte, 1, &rep, 1);
+    return NULL;
+}
+
+int client_gone_child(const char *pid_arg, const char *chid_arg,
+                      const char *mode)
+{
+    pid_t srv = (pid_t) atoi(pid_arg);
+    int chid = atoi(chid_arg);
+    char rep = 0, req;
+    int a = connect_attach(0, srv, chid, 0, RTMUX_FLG_COF_NOSHARE);
+    static struct client_gone_send s;
+    pthread_t t;
+
+    if (a == -1)
+        return 2;
+    if (!strcmp(mode, "close")) {
+        req = 'c';
+        if (msg_send(a, &req, 1, &rep, 1) != 0)
+            return 3;
+        return __connect_detach((uint64_t) a) == 0 ? 0 : 4;
+    }
+
+    int b = connect_attach(0, srv, chid, 0, RTMUX_FLG_COF_NOSHARE);
+
+    if (b == -1)
+        return 2;
+    s.coid = a;
+    s.byte = '1';
+    if (pthread_create(&t, NULL, client_gone_sender, &s) != 0)
+        return 5;
+    req = '2';
+    if (msg_send(b, &req, 1, &rep, 1) != 0)
+        return 3;
+    if (__connect_detach((uint64_t) a) != 0)
+        return 4;
+    req = '3';
+    (void) msg_send(b, &req, 1, &rep, 1); /* killed while it waits */
+    return 6;
+}
+
+/* Wait for the poisoned soul of the child to be held: its process freed. */
+static bool client_gone_freed(void)
+{
+    for (int i = 0; i < CLIENT_GONE_POISON_MS / 50; i++) {
+        if (inject_run("poison-status", NULL, NULL) == 0)
+            return true;
+        sleep_ms(50);
+    }
+    return false;
+}
+
+static void client_gone_case(const char *mode)
+{
+    char pidarg[16], chidarg[16], modearg[16], detail[224], name[96];
+    char *argv[] = {"syscall_testing", "--client-gone-child", pidarg, chidarg,
+                    modearg, NULL};
+    struct _msg_info info, kept = {0};
+    struct _client_info ci;
+    int chid, rcvid, kept_rcvid = -1, second = -1, rc, err, irc, ierr;
+    int got = 0, status = -1;
+    bool killed = false, exited, freed;
+    pid_t pid = -1;
+    union {
+        char c;
+        struct _notification n;
+    } m;
+    bool sender = strcmp(mode, "close") != 0;
+
+    snprintf(name, sizeof name, "client gone (%s)", mode);
+    /* sender: CHF_UNBLOCK keeps the thread on A reply-blocked when the child
+     * closes A (the server is sent an unblock notice instead), so A's last
+     * reference is that thread's until the child is killed.
+     */
+    chid = channel_create(sender ? RTMUX_FLG_CHF_UNBLOCK : 0);
+    if (chid == -1) {
+        test_fail(name, strerror(errno));
+        return;
+    }
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    snprintf(chidarg, sizeof chidarg, "%d", chid);
+    snprintf(modearg, sizeof modearg, "%s", mode);
+    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+    if (rc != 0) {
+        test_fail(name, strerror(rc));
+        (void) channel_destroy(chid);
+        return;
+    }
+    snprintf(pidarg, sizeof pidarg, "%d", (int) pid);
+    if (inject_run("poison-process", pidarg, NULL) != 0) {
+        snprintf(detail, sizeof detail, "%s: poison arm refused", name);
+        test_fail(detail, "inject poison-process");
+        goto out;
+    }
+
+    /* close: one message. sender: '1' and '2' in either order, '2' answered
+     * only once '1' is in (the child closes A when '2' returns), then '3'.
+     */
+    while (got < (sender ? 3 : 1)) {
+        test_receive_within(CLIENT_GONE_WAIT_NS);
+        memset(&info, 0, sizeof info);
+        rcvid = msg_receive(chid, &m, sizeof m, &info);
+        if (rcvid == 0)
+            continue; /* the unblock notice for A: left unanswered */
+        if (rcvid < 0 || info.pid != pid) {
+            snprintf(detail, sizeof detail, "rcvid=%d errno=%d pid=%d want %d",
+                     rcvid, errno, (int) info.pid, (int) pid);
+            test_fail(name, detail);
+            goto out;
+        }
+        got++;
+        if (m.c == 'c') {
+            (void) msg_reply(rcvid, 0, &m.c, 1);
+            kept = info;
+            kept_rcvid = rcvid;
+        } else if (m.c == '1') {
+            kept = info; /* left reply-blocked on connection A */
+            kept_rcvid = rcvid;
+        } else if (m.c == '2') {
+            second = rcvid;
+        }
+        if (second > 0 && kept_rcvid > 0) {
+            (void) msg_reply(second, 0, &m.c, 1);
+            second = -1;
+        }
+    }
+    if (kept_rcvid <= 0) {
+        test_fail(name, "the client's message on its first connection never "
+                        "came");
+        goto out;
+    }
+
+    /* sender: '3' came after the close of A, so A's last reference is the
+     * blocked thread's: its message still names a live client. Kill it there,
+     * so the exit drops that reference.
+     */
+    if (sender) {
+        struct _msg_info still;
+
+        if (msg_info(kept_rcvid, &still) != 0) {
+            snprintf(detail, sizeof detail,
+                     "%s: the thread on the closed connection is not blocked "
+                     "on it (errno %d)",
+                     name, errno);
+            test_fail(detail, "msg_info");
+            goto out;
+        }
+        if (kill(pid, SIGKILL) != 0) {
+            test_fail(name, strerror(errno));
+            goto out;
+        }
+    }
+    killed = test_waitpid(pid, &status) == pid;
+    /* close: the child closes A and exits 0; anything else is its failure. */
+    exited = sender || (WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    freed = killed && exited && client_gone_freed();
+    if (!freed) {
+        snprintf(detail, sizeof detail,
+                 "%s: the client's process was not freed (reaped %d, status "
+                 "%#x)",
+                 name, killed, status);
+        test_fail(detail, exited ? "no poisoned soul held"
+                                 : "the client did not exit cleanly");
+        goto out;
+    }
+
+    /* The connection is still the server's, with no client. */
+    errno = 0;
+    rc = connect_client_info(kept.scoid, &ci, 0);
+    err = errno;
+    errno = 0;
+    irc = msg_info(kept_rcvid, &info);
+    ierr = errno;
+    snprintf(detail, sizeof detail,
+             "ConnectClientInfo rc=%d errno=%d, msg_info rc=%d errno=%d", rc,
+             err, irc, ierr);
+    snprintf(name, sizeof name,
+             "client gone (%s): the connection names no client", mode);
+    check(rc == -1 && err == ESRCH && irc == -1 && ierr == ESRCH, name, detail);
+
+    /* Nothing wrote to the freed process. */
+    snprintf(name, sizeof name, "client gone (%s): freed process unwritten",
+             mode);
+    check(inject_run("poison-release", NULL, NULL) == 0, name,
+          "no poisoned soul was held");
+out:
+    if (pid > 0 && !killed) {
+        (void) kill(pid, SIGKILL);
+        (void) test_waitpid(pid, NULL);
+    }
+    (void) inject_run("poison-release", NULL, NULL);
+    if (kept.scoid)
+        (void) __connect_detach((uint64_t) kept.scoid);
+    (void) channel_destroy(chid);
+}
+
+/* --client-gone: the two last drops that leave no notice, (a) a live client's
+ * close and (b) a dying sender's reference after a sibling's close.
+ * Return value: TC_EXIT_SKIP without fault injection, else 0.
+ */
+int client_gone(void)
+{
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    client_gone_case("close");
+    client_gone_case("sender");
+    return 0;
+}
+
+/* --remote-pin: a connect attach to a remote node reads the remote IPC
+ * service's process and pins it. A CONFIG_DEBUG_INJECT kernel holds the
+ * attach between the read and the pin (STALL_REMOTE_PIN) while the service, a
+ * child, is killed and reaped; the hold ends early if the service's soul is
+ * freed (POISON_PROCESS holds it poisoned). The attach's kernel call is an
+ * RCU-sched read section all that time, and the exit and the destroy wait out
+ * grace periods before they free the process: the grace-period waits must
+ * find the held hart (RCU_STALL_WAITS), the soul must still be allocated when
+ * the hold ends, and nothing may write to it after it is freed. The waits are
+ * counted on every hart, so a wait in the exit's thread or channel teardown
+ * counts as well as the destroy's: the test shows that the process outlives
+ * the attach, not which grace period keeps it.
+ */
+#define REMOTE_PIN_HOLD_MS "3000"
+#define REMOTE_PIN_HART 2
+#define REMOTE_PIN_NODE 1
+
+/* Child for --remote-pin: register as the remote IPC service, then tell the
+ * parent with a message it never answers.
+ */
+int remote_pin_service_child(const char *pid_arg, const char *chid_arg)
+{
+    char pidarg[16], req = 'r', rep = 0;
+    int coid;
+
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    if (inject_run("grant-cap", pidarg, "ipc") != 0)
+        return 2;
+    if (channel_create(RTMUX_FLG_CHF_NET_MSG) == -1)
+        return 3;
+    coid = connect_attach(0, (pid_t) atoi(pid_arg), atoi(chid_arg), 0, 0);
+    if (coid == -1)
+        return 4;
+    (void) msg_send(coid, &req, 1, &rep, 1); /* killed while it waits */
+    return 5;
+}
+
+struct remote_pin_attach {
+    pid_t srv;
+    int coid, err;
+    atomic_int done;
+};
+
+static void *remote_pin_attacher(void *arg)
+{
+    struct remote_pin_attach *a = arg;
+
+    /* Held on its own hart, away from this process's other threads. */
+    if (test_pin_mask(1u << REMOTE_PIN_HART) != 0) {
+        a->coid = -1;
+        a->err = errno;
+        atomic_store(&a->done, 1);
+        return NULL;
+    }
+    errno = 0;
+    a->coid = connect_attach(REMOTE_PIN_NODE, a->srv, 1, 0, 0);
+    a->err = a->coid == -1 ? errno : 0;
+    atomic_store(&a->done, 1);
+    return NULL;
+}
+
+int remote_pin_window(void)
+{
+    static struct remote_pin_attach a;
+    char pidarg[16], chidarg[16], detail[224];
+    char *argv[] = {"syscall_testing", "--remote-pin-service", pidarg, chidarg,
+                    NULL};
+    struct stall_watch w = {.pid = -1, .events = -1, .release = -1};
+    struct _msg_info info;
+    pthread_t t;
+    bool have_attacher = false, have_watch = false, held = false;
+    bool killed = false, reaped = false;
+    int chid, rcvid, rc, seen = -1, waits = -1;
+    pid_t pid = -1;
+    char buf = 0;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) <= REMOTE_PIN_HART ||
+        inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    /* Everything but the held attach runs on hart 0, so nothing this test
+     * waits for is queued behind the hold.
+     */
+    if (test_pin_mask(1u) != 0 || (chid = channel_create(0)) == -1) {
+        test_fail("remote pin window fixture", strerror(errno));
+        return 0;
+    }
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    snprintf(chidarg, sizeof chidarg, "%d", chid);
+    if ((rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv,
+                          NULL)) != 0) {
+        test_fail("remote pin window spawn", strerror(rc));
+        pid = -1;
+        goto out;
+    }
+    test_receive_within(CLIENT_GONE_WAIT_NS);
+    memset(&info, 0, sizeof info);
+    rcvid = msg_receive(chid, &buf, sizeof buf, &info);
+    if (rcvid <= 0 || info.pid != pid || buf != 'r') {
+        snprintf(detail, sizeof detail, "rcvid=%d errno=%d pid=%d want %d",
+                 rcvid, errno, (int) info.pid, (int) pid);
+        test_fail("remote pin window service registered", detail);
+        goto out;
+    }
+    snprintf(detail, sizeof detail, "%d", (int) pid);
+    if (inject_run("poison-process", detail, NULL) != 0 ||
+        inject_run("stall-remote-pin", pidarg, REMOTE_PIN_HOLD_MS) != 0 ||
+        inject_rcu_stall_waits_all(true) < 0) {
+        test_fail("remote pin window fixture", "arm failed");
+        goto out;
+    }
+    /* Watched with a spin: the hold may be on the hart that expires timers,
+     * so nothing may sleep until it is seen.
+     */
+    if (stall_watch_start_spin(&w, "remote-pin") != 0) {
+        test_fail("remote pin window fixture", "the site watch did not start");
+        goto out;
+    }
+    have_watch = true;
+    a.srv = pid;
+    if (pthread_create(&t, NULL, remote_pin_attacher, &a) != 0) {
+        test_fail("remote pin window fixture", "pthread_create failed");
+        goto out;
+    }
+    have_attacher = true;
+
+    /* Inside the hold: kill the service and reap it. Its exit and destroy
+     * wait for the held attach before they free it, so these return once the
+     * hold has ended.
+     */
+    held = stall_watch_go(&w) == 0 && stall_watch_entered(&w);
+    /* The attach still held as the kill goes: the teardown overlaps it. The
+     * kill itself returns only after the hold, as the service's exit waits
+     * for a grace period.
+     */
+    if (held && !atomic_load(&a.done) && kill(pid, SIGKILL) == 0) {
+        killed = true;
+        reaped = test_waitpid(pid, NULL) == pid;
+    }
+    stall_watch_release(&w);
+    (void) pthread_join(t, NULL);
+    have_attacher = false;
+    stall_watch_finish(&w);
+    have_watch = false;
+    if (a.coid != -1)
+        (void) __connect_detach((uint64_t) a.coid);
+    seen = inject_run("remote-pin-seen", NULL, NULL);
+    waits = inject_rcu_stall_waits_all(false);
+    snprintf(detail, sizeof detail,
+             "hold taken %d, killed in the hold %d, reaped %d, grace-period "
+             "waits that "
+             "found the hold %d, attach coid %d errno %d, service process at "
+             "the hold's end: %s",
+             held, killed, reaped, waits, a.coid, a.err,
+             seen == 1 ? "allocated" : seen == 2 ? "freed" : "not seen");
+    printf("  INFO  remote pin window: %s\n", detail);
+    check(held && killed && reaped && waits > 0 && seen == 1,
+          "a remote attach held before its pin keeps the service process",
+          detail);
+    check(reaped && client_gone_freed() &&
+              inject_run("poison-release", NULL, NULL) == 0,
+          "the service process freed after the remote attach is unwritten",
+          "no poisoned soul held, or the service was not reaped");
+    if (reaped)
+        pid = -1;
+out:
+    if (have_watch)
+        stall_watch_release(&w);
+    if (have_attacher) {
+        (void) pthread_join(t, NULL);
+        if (a.coid != -1)
+            (void) __connect_detach((uint64_t) a.coid);
+    }
+    if (have_watch)
+        stall_watch_finish(&w);
+    (void) inject_run("stall-remote-pin", "2147483647", "1"); /* disarm */
+    if (pid > 0) {
+        (void) kill(pid, SIGKILL);
+        (void) test_waitpid(pid, NULL);
+    }
+    (void) inject_run("poison-release", NULL, NULL);
+    (void) channel_destroy(chid);
+    return 0;
+}
+
+/* --attach-souls: a new connection's soul, and a new channel's, are taken
+ * before the vector locks. A CONFIG_DEBUG_INJECT kernel makes the next
+ * allocation from the pool grow it first and reports how many kspinlocks the
+ * grow ran under (SOUL_GROW_CHECK): none. A failed allocation instead
+ * (FAIL_NEXT_ALLOC) gives the error and leaves the slots and the pool's count
+ * as they were: the next attach or create takes the slot it would have.
+ * Return value: TC_EXIT_SKIP without fault injection, else 0.
+ */
+/* A side channel: a descriptor would be inherited by the inject helpers
+ * spawned meanwhile, whose start-up would then wait on this channel.
+ */
+static int attach_souls_new(bool is_channel, int chid)
+{
+    return is_channel ? channel_create(0)
+                      : connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL,
+                                       RTMUX_FLG_COF_NOSHARE);
+}
+
+/* Undo attach_souls_new; nothing for -1. */
+static void attach_souls_drop(bool is_channel, int id)
+{
+    if (id != -1)
+        (void) (is_channel ? channel_destroy(id)
+                           : __connect_detach((uint64_t) id));
+}
+
+static void attach_souls_pool(const char *pool, bool is_channel, int chid)
+{
+    char pidarg[16], key[48], detail[224], name[96];
+    const char *keyp = key;
+    long before = -1, after = -1;
+    int id, probe = -1, rc, err = 0, again = -1, st = -1, kst = -1, kfd;
+    bool ok = false;
+
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    snprintf(key, sizeof key, "soul.%s.used", pool);
+
+    /* The grow, with the pool made to look empty. */
+    rc = inject_run("soul-grow", pool, pidarg);
+    id = rc == 0 ? attach_souls_new(is_channel, chid) : -1;
+    st = inject_run("soul-grow-status", NULL, NULL);
+    snprintf(detail, sizeof detail, "arm %d, id %d, status %d (0: no lock, "
+             "4: under a lock, 5: no memory)", rc, id, st);
+    snprintf(name, sizeof name, "%s soul grows outside the vector locks",
+             pool);
+    check(id != -1 && st == 0, name, detail);
+    attach_souls_drop(is_channel, id);
+    id = -1;
+
+    /* The failure: where the next one goes, before and after. The pool's
+     * count is system-wide, so another process's allocation between the two
+     * readings shows as a change: up to three tries, each armed before its
+     * first reading (the arm's own helper process comes and goes first).
+     * The stats file is open beforehand: opening it there would take the
+     * failing connection itself.
+     */
+    kfd = open("/sys/kstats", O_RDONLY | O_CLOEXEC);
+    for (int tries = 0; kfd >= 0 && tries < 3; tries++) {
+        attach_souls_drop(is_channel, again); /* a retry's; id is -1 */
+        probe = attach_souls_new(is_channel, chid);
+        attach_souls_drop(is_channel, probe);
+        rc = inject_run("fail-alloc", pool, pidarg);
+        kst = kstats_quiet(kfd, &keyp, &before, 1);
+        errno = 0;
+        id = attach_souls_new(is_channel, chid);
+        err = errno;
+        kst |= kstats_quiet(kfd, &keyp, &after, 1);
+        st = inject_run("alloc-status", "consumed", NULL);
+        again = attach_souls_new(is_channel, chid);
+        ok = rc == 0 && id == -1 && err == (is_channel ? EAGAIN : ENFILE) &&
+             st == 0 && kst == 0 && before == after && probe != -1 &&
+             again == probe;
+        if (ok || rc != 0 || id != -1 || st != 0)
+            break;
+    }
+    snprintf(detail, sizeof detail,
+             "arm %d, failed id %d errno %d (consumed %d), %s %ld before and "
+             "%ld after (read %d), next id %d then %d",
+             rc, id, err, st == 0, key, before, after, kst == 0, probe, again);
+    snprintf(name, sizeof name,
+             "%s alloc failure leaves the slots and count unchanged", pool);
+    check(ok, name, detail);
+    if (kfd >= 0)
+        (void) close(kfd);
+    attach_souls_drop(is_channel, id);
+    attach_souls_drop(is_channel, again);
+}
+
+int attach_souls(void)
+{
+    int chid;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    if ((chid = channel_create(0)) == -1) {
+        test_fail("attach souls fixture", strerror(errno));
+        return 0;
+    }
+    attach_souls_pool("connect", false, chid);
+    attach_souls_pool("channel", true, chid);
+    (void) channel_destroy(chid);
     return 0;
 }

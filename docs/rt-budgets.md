@@ -845,12 +845,15 @@ for it (the `vector_grow`, `vector_add_grow` and `interrupt_attach_commit`
 loops are `peer_dependent` in scripts/preempt-inventory.txt; the other callers
 retry with a backward goto, which that inventory does not scan). The host test
 tests/host/test-kernel-vector.c fails if the allocator is called with the
-vector's lock held. Other allocations under these locks are not covered:
-channel create still takes its channel from the soul pool under the vector's
-lock, and connect attach its connection under both processes' `vec_slock`, and
-an empty pool grows through the allocator there. Not separately measured; it
-shows in the interrupts-off windows measured above as part of whichever lock
-class the vector's lock belongs to.
+vector's lock held. The souls are taken before the locks too: channel create
+takes its channel from the soul pool before `chvec_lock`, and connect attach
+takes its connection (and, for a channel that wants disconnect notices, the
+notice reservation) before both processes' `vec_slock`, dropping the locks and
+starting again when it finds it needs one it lacks. An empty pool therefore
+grows through the allocator with no vector lock held; the `--attach-souls`
+debug-inject stage reports the kspinlock depth at that grow (0) for both pools.
+A soul taken for an attempt that then fails is returned after the locks are
+dropped.
 
 ### Notification REPLACE and IF_UNIQUE walk
 

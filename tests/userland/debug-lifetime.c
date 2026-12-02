@@ -872,24 +872,6 @@ static void *stop_requester(void *raw)
     return NULL;
 }
 
-/* RCU-sched waits, summed over the four harts, that had to wait for a hart
- * held in an injected stall; reset clears the counts after reading. -1 on an
- * error. Spawns a helper per hart, so never call it while a hart is held.
- */
-static int rcu_stall_waits_all(bool reset)
-{
-    int total = 0;
-
-    for (int hart = 0; hart < 4; hart++) {
-        int n = inject_rcu_stall_waits(hart, reset);
-
-        if (n < 0)
-            return -1;
-        total += n;
-    }
-    return total;
-}
-
 /* How long the stop is held, and by when after the stop request the continue
  * must have been seen to land: the hold starts after the request.
  */
@@ -954,7 +936,7 @@ static enum stop_window_result stop_window_attempt(bool debugger,
         if (!requester)
             goto out;
     }
-    counted = rcu_stall_waits_all(true) >= 0;
+    counted = inject_rcu_stall_waits_all(true) >= 0;
     armed = true;
     if (inject_serve_cmd(&srv, "stall-stop %d %d", (int) t.pid,
                          STOP_HOLD_MS) != 0)
@@ -1006,7 +988,7 @@ static enum stop_window_result stop_window_attempt(bool debugger,
         state = st.state;
     stranded = later_thread_stopped(rfd);
     runs = (state == STATE_RUNNING || state == STATE_READY) && !stranded;
-    rcu_waits = counted ? rcu_stall_waits_all(false) : -1;
+    rcu_waits = counted ? inject_rcu_stall_waits_all(false) : -1;
     snprintf(detail, detail_len,
              "continue %s %ld ms after the stop (held %ld, stop seen %ld, "
              "continue seen %ld; run status %d), thread state %d after the "

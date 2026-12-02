@@ -243,6 +243,15 @@ if test "$rtmux_run" = "debug-inject"; then
     # A connection whose client detaches while its channel is destroyed must
     # be freed.
     stage suite --conn-teardown-window
+    # A connection whose client closed it, or whose last sender died, must
+    # name no client once the client's process is freed; a remote attach must
+    # keep the service process it pins; a new connection's and channel's soul
+    # must come from outside the vector locks; a credential change that
+    # cannot allocate must leave the old credential.
+    stage suite --client-gone
+    stage suite --remote-pin
+    stage suite --attach-souls
+    stage suite --cred-alloc-failure
     # A process timer must pass to a counted thread still being created when
     # the threads that could take it exit first.
     stage suite --exit-counted-window

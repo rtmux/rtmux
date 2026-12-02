@@ -10,9 +10,11 @@
 void rdecl connect_detach(connect_t *cop, unsigned prio)
 {
     channel_t *chp;
+    /* Read once: a client's last drop clears it concurrently. */
+    process_t *client = __atomic_load_n(&cop->process, __ATOMIC_ACQUIRE);
 
-    if (cop->process && cop->cap != 0) {
-        (void) rtmux_cap_revoke(&cop->process->endpoint_caps, cop->cap, NULL);
+    if (client && cop->cap != 0) {
+        (void) rtmux_cap_revoke(&client->endpoint_caps, cop->cap, NULL);
         cop->cap = 0;
     }
 
@@ -113,29 +115,44 @@ void rdecl connect_detach(connect_t *cop, unsigned prio)
  *    nothing, as before; channel_destroy / process exit reap it.
  *    connect_detach's vector_rem on the server's chancons is not safe from a
  *    live client.
- * The read section keeps chp and cop valid across the notice: the server may
- * free cop as soon as the notice is queued, and that free waits for readers.
- * channel_destroy writes cop->channel and reads cop->next with no preemption
- * point between, so a reaped cop is never freed under that walk.
+ * Every last drop also clears cop->process first: once no client reference is
+ * left, the client may exit and its process be freed while the server still
+ * holds the connection, and lookup_rcvid() and ConnectClientInfo() must find no
+ * client rather than the freed one. A dying sender's reference dropped by the
+ * process exit (exit_destroy_threads) comes through here too. The read section
+ * keeps chp and cop valid across the notice: the server may free cop as soon as
+ * the notice is queued, and that free waits for readers. channel_destroy writes
+ * cop->channel and reads cop->next with no preemption point between, so a
+ * reaped cop is never freed under that walk.
  */
 int rdecl connect_client_drop(connect_t *cop, unsigned prio)
 {
-    channel_t *chp;
+    channel_t *chp = NULL;
     int reap = 0;
 
     rcu_read_lock(&connobj_rcu);
-    if (connect_links_drop(cop) &&
-        !(cop->flags & (COF_VCONNECT | COF_NETCON))) {
+    if (!connect_links_drop(cop)) {
+        rcu_read_unlock(&connobj_rcu);
+        return 0;
+    }
+
+    if (!(cop->flags & (COF_VCONNECT | COF_NETCON))) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
-        if (!chp) {
+        if (!chp)
             reap = connect_reap_claim(cop);
-        } else if ((chp->flags & RTMUX_FLG_CHF_DISCONNECT) &&
-                   !(chp->flags & RTMUX_FLG_CHF_GLOBAL)) {
-            /* No longer associated with the client: lookup_rcvid() must fail by
-             * the time the server can see the notice.
-             */
-            __atomic_store_n(&cop->process, NULL, __ATOMIC_RELEASE);
+    }
+
+    /* No longer associated with the client: lookup_rcvid() must fail by the
+     * time the server can see a notice, and once the client's process is gone.
+     * A connection this drop frees is unpublished already and keeps its client
+     * for the caller's connect_soul_free (the limits it was charged to).
+     */
+    if (!reap)
+        __atomic_store_n(&cop->process, NULL, __ATOMIC_RELEASE);
+    if (chp) { /* only a plain connection's is read */
+        if ((chp->flags & RTMUX_FLG_CHF_DISCONNECT) &&
+            !(chp->flags & RTMUX_FLG_CHF_GLOBAL)) {
             _TRACE_COMM_EMIT_SNOTIFICATION_DIS(cop,
                                                cop->scoid | RTMUX_SIDE_CHANNEL,
                                                prio | _NOTIFICATION_PRIO_BOOST);

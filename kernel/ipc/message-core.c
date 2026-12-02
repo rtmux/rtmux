@@ -178,9 +178,15 @@ void rdecl get_rcvinfo_for(const thread_t *rcv,
             rep->flags |= RTMUX_MI_ENDIAN_DIFF;
         }
     } else {
+        /* Read once: a client's last drop clears it at any moment, even while a
+         * sender with no reference of its own (a notification) is here. The
+         * sender thread is in the client's process.
+         */
+        process_t *client = __atomic_load_n(&cop->process, __ATOMIC_ACQUIRE);
+
         rep->srcnd = cop->un.lcl.nd;
         rep->nd = RTMUX_LOCAL_NODE;
-        rep->pid = cop->process->pid;
+        rep->pid = client ? client->pid : thp->process->pid;
         rep->flags = 0;
     }
     {

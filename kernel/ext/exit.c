@@ -258,13 +258,18 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
                         stamped_dead = 1;
                         kspinlock_unlock(&chp->lock);
 
-                        /* Unlink-only drop of this dying thread's send/reply
-                         * reference during process exit. No last-drop handling
-                         * by design (not routed through connect_links_drop):
-                         * teardown of the connection itself is owned by
-                         * _connect_detach and channel destroy.
+                        /* Drop this dying thread's send/reply reference as a
+                         * client drop: when a sibling already closed the coid
+                         * it is the last one, which clears the connection's
+                         * client (no reference of this process is left, in an
+                         * exit or an exec) and sends the disconnect notice the
+                         * channel asks for. Teardown of the connection itself
+                         * stays with the server's detach and channel destroy,
+                         * unless the channel is gone and this drop won the free
+                         * (connect_client_drop).
                          */
-                        (void) atomic_sub_value(&cop->links, 1);
+                        if (connect_client_drop(cop, prp->terming_priority))
+                            connect_soul_free(cop->process, cop);
                     } else if (THR_IN_IPC_WAIT(thp) && thp->blocked_on == cop &&
                                thp->prev.pril && cop->channel == chp) {
                         /* Transiently claimed: only MSG_DELIVERY made the

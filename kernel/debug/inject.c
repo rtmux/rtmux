@@ -62,7 +62,8 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_PIN_COUNT || op == INJECT_OP_BLOCK_RELEASE_SENDER ||
            op == INJECT_OP_REMOTE_REACH || op == INJECT_OP_EXIT_OVERLAPS ||
            op == INJECT_OP_IRQ_HEIR_PASSED || op == INJECT_OP_VALID_THP ||
-           op == INJECT_OP_TAKE_RACE;
+           op == INJECT_OP_POISON_PROCESS || op == INJECT_OP_STALL_REMOTE_PIN ||
+           op == INJECT_OP_SOUL_GROW_CHECK || op == INJECT_OP_TAKE_RACE;
 }
 
 atomic_ullong inject_spin_state;
@@ -296,6 +297,7 @@ static struct {
     [STALL_IRQ_CLAIM] = {.pid = -1},
     [STALL_THREAD_COUNTED] = {.pid = -1},
     [STALL_IRQ_MARK] = {.pid = -1},
+    [STALL_REMOTE_PIN] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -1397,6 +1399,237 @@ void inject_exit_heir_window(const process_t *prp)
 void inject_chan_destroy_window(const process_t *prp)
 {
     inject_stall_once(STALL_CHAN_DESTROY, prp, NULL);
+}
+
+/* POISON_PROCESS: the pid armed (-1: none) and the soul held, poisoned. The
+ * lock, a leaf of the debug class, serializes the arm, the hold, the check and
+ * the release, so a soul is never checked while another party frees it; a soul
+ * taken out of the slot is freed after the lock is dropped.
+ */
+#define INJECT_POISON_BYTE 0x6d /* what the heap free (_sfree) writes */
+static kspinlock_t poison_hold_slock = {
+    .spin.name = "poison_hold_slock",
+    .class_id = LOCK_CLASS_DEBUG,
+    .owner_hart = 0xFF,
+};
+static int poison_pid = -1; /* atomic: read unlocked by the destroy hook */
+static process_t *poison_held;
+
+/* Crash unless p, a held soul, is still all poison, naming the first byte that
+ * is not.
+ */
+static void inject_poison_check(const process_t *p)
+{
+    const unsigned char *b = (const unsigned char *) p;
+
+    for (size_t i = 0; i < sizeof(*p); i++)
+        if (b[i] != INJECT_POISON_BYTE)
+            crash_halt(
+                "poison: freed process %p written after free at "
+                "offset %#lx: %#x\n",
+                (const void *) p, (unsigned long) i, (unsigned) b[i]);
+}
+
+/* Take the held soul out and check it, under poison_hold_slock. The caller
+ * frees what this returns once it has dropped the lock.
+ */
+static process_t *inject_poison_take(void)
+{
+    process_t *p = poison_held;
+
+    poison_held = NULL;
+    if (p)
+        inject_poison_check(p);
+    return p;
+}
+
+static void inject_poison_free(process_t *p)
+{
+    if (p)
+        object_free(NULL, &process_souls, p);
+}
+
+/* Called by kext_process_destroy instead of freeing prp's soul; pid_was is the
+ * pid it had (prp->pid is already 0 here: the destroy cleared it).
+ *
+ * Returns true when the soul was poisoned and is held (the caller must not free
+ * it).
+ */
+bool inject_process_soul_hold(process_t *prp, pid_t pid_was)
+{
+    process_t *old;
+
+    if (__atomic_load_n(&poison_pid, __ATOMIC_RELAXED) != pid_was)
+        return false; /* the common case: not armed for this one */
+    kspinlock_lock(&poison_hold_slock);
+    if (poison_pid < 0 || pid_was != poison_pid) {
+        kspinlock_unlock(&poison_hold_slock);
+        return false;
+    }
+    __atomic_store_n(&poison_pid, -1, __ATOMIC_RELAXED);
+    memset(prp, INJECT_POISON_BYTE, sizeof(*prp));
+    old = inject_poison_take(); /* one held at a time */
+    poison_held = prp;
+    kspinlock_unlock(&poison_hold_slock);
+    inject_poison_free(old);
+    return true;
+}
+
+static int inject_poison_process(uint64_t pid, uint64_t mode)
+{
+    process_t *p = NULL;
+    int ret = EOK;
+
+    if (mode == INJECT_POISON_ARM && (pid == 0 || pid > INT32_MAX))
+        return EINVAL;
+    kspinlock_lock(&poison_hold_slock);
+    switch (mode) {
+    case INJECT_POISON_ARM:
+        p = inject_poison_take();
+        __atomic_store_n(&poison_pid, (int) pid, __ATOMIC_RELAXED);
+        break;
+    case INJECT_POISON_STATUS:
+        if (poison_held)
+            inject_poison_check(poison_held);
+        ret = poison_held != NULL;
+        break;
+    case INJECT_POISON_RELEASE: /* and disarm: no later destroy is held */
+        ret = poison_held != NULL;
+        p = inject_poison_take();
+        __atomic_store_n(&poison_pid, -1, __ATOMIC_RELAXED);
+        break;
+    default:
+        ret = EINVAL;
+        break;
+    }
+    kspinlock_unlock(&poison_hold_slock);
+    inject_poison_free(p);
+    return ret;
+}
+
+/* STALL_REMOTE_PIN: what the last hold found as it ended (op comment), in the
+ * low two bits, under the arm's generation: a hold publishes only into the arm
+ * it was taken under, never into a later one.
+ */
+static atomic_uint remote_pin_seen;
+
+/* Whether the process soul arg was poisoned and held: freed. */
+static bool inject_remote_pin_freed(void *arg)
+{
+    bool freed;
+
+    kspinlock_lock(&poison_hold_slock);
+    freed = poison_held == arg;
+    kspinlock_unlock(&poison_hold_slock);
+    return freed;
+}
+
+/* Called by connect attach to a remote node once it has read the service
+ * process srv and before it pins it. The hold ends early if srv is freed.
+ */
+void inject_remote_pin_window(const process_t *act_prp, const process_t *srv)
+{
+    unsigned armed =
+        atomic_load_explicit(&remote_pin_seen, memory_order_acquire) & ~3u;
+
+    if (!inject_stall_pred(STALL_REMOTE_PIN, act_prp ? act_prp->pid : -1, NULL,
+                           NULL, inject_remote_pin_freed, (void *) srv))
+        return;
+    (void) atomic_compare_exchange_strong_explicit(
+        &remote_pin_seen, &armed,
+        armed | (inject_remote_pin_freed((void *) srv) ? 2u : 1u),
+        memory_order_release, memory_order_relaxed);
+}
+
+/* FAIL_NEXT_CRED_ALLOC: the pid armed (-1: none). */
+static atomic_int cred_fail_pid = -1;
+
+/* Called by cred_set before it makes a new credential for a change made for
+ * process prp.
+ */
+bool inject_cred_alloc_fails(const process_t *prp)
+{
+    int pid = atomic_load_explicit(&cred_fail_pid, memory_order_acquire);
+
+    if (pid < 0 || prp->pid != pid ||
+        !atomic_compare_exchange_strong_explicit(&cred_fail_pid, &pid, -1,
+                                                 memory_order_acq_rel,
+                                                 memory_order_relaxed))
+        return false;
+    atomic_store_explicit(&consumed, 1, memory_order_release);
+    return true;
+}
+
+/* SOUL_GROW_CHECK: the armed pool (KSTAT_SOUL_COUNT: none), its process, the
+ * answer (0: not run yet) and the arm it belongs to. The lock, a leaf of the
+ * debug class, makes the arm, the claim and the answer whole; the grow itself
+ * runs with it dropped.
+ */
+static kspinlock_t grow_slock = {
+    .spin.name = "grow_slock",
+    .class_id = LOCK_CLASS_DEBUG,
+    .owner_hart = 0xFF,
+};
+static unsigned grow_soul = KSTAT_SOUL_COUNT; /* atomic: read unlocked */
+static int grow_pid;
+static int grow_seen;
+static unsigned grow_gen; /* bumped by each arm */
+
+/* Called by object_alloc: grow the armed pool once, before the pop, and note
+ * the kspinlocks this hart holds there.
+ */
+void inject_soul_grow_check(process_t *prp, soul_t *soulp)
+{
+    static soul_t *const pools[KSTAT_SOUL_COUNT] = {
+#define KSTAT_SOUL_PTR(name, var) [KSTAT_SOUL_##name] = &var,
+        KSTAT_SOUL_LIST(KSTAT_SOUL_PTR)
+#undef KSTAT_SOUL_PTR
+    };
+    unsigned depth, gen, pool;
+    bool grown;
+
+    if (!prp ||
+        __atomic_load_n(&grow_soul, __ATOMIC_RELAXED) >= KSTAT_SOUL_COUNT)
+        return; /* the common case: nothing armed */
+    depth = pcpu_array[get_cpunum()].pc_kspin_depth; /* before grow_slock */
+    kspinlock_lock(&grow_slock);
+    pool = __atomic_load_n(&grow_soul, __ATOMIC_RELAXED);
+    if (pool >= KSTAT_SOUL_COUNT || pools[pool] != soulp ||
+        prp->pid != grow_pid) {
+        kspinlock_unlock(&grow_slock);
+        return;
+    }
+    __atomic_store_n(&grow_soul, KSTAT_SOUL_COUNT, __ATOMIC_RELAXED);
+    gen = grow_gen;
+    kspinlock_unlock(&grow_slock);
+    grown = object_grow(soulp);
+    kspinlock_lock(&grow_slock);
+    if (grow_gen == gen)
+        grow_seen = grown ? (int) depth + 1 : SOUL_GROW_FAILED;
+    kspinlock_unlock(&grow_slock);
+}
+
+/* SOUL_GROW_CHECK(pool, pid) arms it; SOUL_GROW_CHECK(KSTAT_SOUL_COUNT, 0)
+ * reads the answer.
+ */
+static int inject_soul_grow_op(uint64_t pool, uint64_t pid)
+{
+    int ret = EOK;
+
+    if (pool != KSTAT_SOUL_COUNT &&
+        (pool > KSTAT_SOUL_COUNT || pid == 0 || pid > INT32_MAX))
+        return EINVAL;
+    kspinlock_lock(&grow_slock);
+    if (pool == KSTAT_SOUL_COUNT) {
+        ret = grow_seen;
+    } else {
+        grow_gen++;
+        grow_seen = 0;
+        grow_pid = (int) pid;
+        __atomic_store_n(&grow_soul, (unsigned) pool, __ATOMIC_RELAXED);
+    }
+    kspinlock_unlock(&grow_slock);
+    return ret;
 }
 
 /* The STALL_FORCE_JOIN hold's end test: the held thread is dead. Seen inside
@@ -2918,6 +3151,49 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_MANIP_PARTIAL:
         ret = (int) atomic_load_explicit(&manip_partial, memory_order_acquire);
+        break;
+    case INJECT_OP_POISON_PROCESS:
+        ret = inject_poison_process(arg0, arg1);
+        break;
+    case INJECT_OP_STALL_REMOTE_PIN:
+        if (arg0 == 0 && arg1 == 0) {
+            ret = (int) (atomic_load_explicit(&remote_pin_seen,
+                                              memory_order_acquire) &
+                         3u);
+            break;
+        }
+        if (!inject_stall_args_valid(arg0, arg1)) {
+            ret = EINVAL; /* the last answer stands */
+            break;
+        }
+
+        /* A new generation, nothing seen, once the arm has replaced the last
+         * one: a hold of the old arm read the old generation and cannot
+         * publish, and one of this arm that read it too loses its result (reads
+         * as not seen, never as a wrong answer). Arms must not race each other
+         * (one may clear the other's result): a test makes them from one
+         * thread.
+         */
+        ret = inject_stall_arm(STALL_REMOTE_PIN, arg0, arg1);
+        if (ret == EOK) {
+            unsigned next =
+                (atomic_load_explicit(&remote_pin_seen, memory_order_relaxed) &
+                 ~3u) +
+                4u;
+
+            atomic_store_explicit(&remote_pin_seen, next, memory_order_release);
+        }
+        break;
+    case INJECT_OP_FAIL_NEXT_CRED_ALLOC:
+        if (arg0 == 0 || arg0 > INT32_MAX) {
+            ret = EINVAL;
+            break;
+        }
+        atomic_store_explicit(&consumed, 0, memory_order_relaxed);
+        atomic_store_explicit(&cred_fail_pid, (int) arg0, memory_order_release);
+        break;
+    case INJECT_OP_SOUL_GROW_CHECK:
+        ret = inject_soul_grow_op(arg0, arg1);
         break;
     default:
         ret = EINVAL;
