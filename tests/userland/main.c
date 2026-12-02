@@ -370,10 +370,16 @@ static int pthread_cancel_child(const char *name)
     return EXIT_FAILURE;
 }
 
+#define LOADER_PT_GNU_STACK 0x6474e551
+#define LOADER_PT_RISCV_ATTRIBUTES 0x70000003
+
 enum loader_mutation {
     LOADER_MUTATE_PHENTSIZE,
     LOADER_MUTATE_LOAD_SIZE,
     LOADER_MUTATE_LOAD_WX,
+    LOADER_MUTATE_INTERP_DUP,     /* PT_GNU_STACK becomes a second PT_INTERP */
+    LOADER_MUTATE_INTERP_UNTERM,  /* the PT_INTERP string loses its NUL */
+    LOADER_MUTATE_INTERP_OUTSIDE, /* the PT_INTERP string starts past EOF */
 };
 
 enum { LOADER_EXPECTED_ENOEXEC = 42 };
@@ -480,6 +486,18 @@ static int find_loader_pt_load(int fd, Elf64_Ehdr *ehdr, Elf64_Phdr *phdr,
     return ENOEXEC;
 }
 
+/* The first program header of type in a mapped image, or NULL. */
+static Elf64_Phdr *loader_map_phdr(char *map, const Elf64_Ehdr *ehdr, uint32_t type)
+{
+    for (Elf64_Half i = 0; i < ehdr->e_phnum; i++) {
+        Elf64_Phdr *ph = (Elf64_Phdr *) (void *) (map + ehdr->e_phoff + i * sizeof *ph);
+
+        if (ph->p_type == type)
+            return ph;
+    }
+    return NULL;
+}
+
 static int mutate_loader_fixture(const char *path, enum loader_mutation mutation)
 {
     int fd = open(path, O_RDWR);
@@ -523,6 +541,24 @@ static int mutate_loader_fixture(const char *path, enum loader_mutation mutation
         phdr.p_flags |= PF_R | PF_W | PF_X;
         memcpy(map + (size_t) phoff, &phdr, sizeof(phdr));
         break;
+    case LOADER_MUTATE_INTERP_DUP:
+    case LOADER_MUTATE_INTERP_UNTERM:
+    case LOADER_MUTATE_INTERP_OUTSIDE: {
+        Elf64_Phdr *interp = loader_map_phdr(map, &ehdr, PT_INTERP);
+        Elf64_Phdr *spare = loader_map_phdr(map, &ehdr, LOADER_PT_GNU_STACK);
+
+        if (!interp || interp->p_filesz < 2 || !spare) {
+            status = ENOEXEC;
+            break;
+        }
+        if (mutation == LOADER_MUTATE_INTERP_DUP)
+            *spare = *interp;
+        else if (mutation == LOADER_MUTATE_INTERP_UNTERM)
+            interp->p_filesz--;
+        else
+            interp->p_offset = (Elf64_Off) st.st_size;
+        break;
+    }
     }
 
     (void) munmap(map, (size_t) st.st_size);
@@ -559,9 +595,6 @@ static void check_loader_rejects(const char *name,
     }
     (void) unlink(path);
 }
-
-#define LOADER_PT_GNU_STACK 0x6474e551
-#define LOADER_PT_RISCV_ATTRIBUTES 0x70000003
 
 /* Turn two program headers the loader ignores (PT_GNU_STACK and the RISC-V
  * attributes) into PT_NOTEs over the file's unloaded tail: the first holds
@@ -1022,6 +1055,12 @@ static void test_loader_negative_subset(void)
     check_loader_rejects("loader-negative bad-size", LOADER_MUTATE_LOAD_SIZE);
     check_loader_rejects("loader-negative writable-exec",
                          LOADER_MUTATE_LOAD_WX);
+    /* PT_INTERP: at most one, read from the file and NUL-terminated there. */
+    check_loader_rejects("loader-negative interp-dup", LOADER_MUTATE_INTERP_DUP);
+    check_loader_rejects("loader-negative interp-unterminated",
+                         LOADER_MUTATE_INTERP_UNTERM);
+    check_loader_rejects("loader-negative interp-outside",
+                         LOADER_MUTATE_INTERP_OUTSIDE);
     /* An image with two PT_NOTEs (mutate_loader_notes) must load and run: a
      * regression run of the loader's per-PT_NOTE walk. Each walk keeps its note
      * position local to its own PT_NOTE, so no position can carry over from the

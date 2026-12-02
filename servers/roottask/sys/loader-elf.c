@@ -146,6 +146,40 @@ struct interp_seg {
     int phdr;
 };
 
+/* Read an image's PT_INTERP string into path (cap bytes): from head when the
+ * head read brought it in, else with a read of its own. The string must lie in
+ * the file, be 1 to cap bytes long and end with its NUL. Parameters:
+ *   lsp   : load whose message count a read adds to
+ *   fd    : file descriptor of the image
+ *   head  : the nhead bytes read from offset 0
+ *   nhead : number of bytes in head (0 once something else reused it)
+ *   phdr  : the PT_INTERP header
+ *   path  : where the string goes
+ *   cap   : size of path
+ * Return value: EOK, or ENOEXEC for a string that breaks those rules.
+ */
+static int image_read_interp(struct loader_startup *lsp,
+                             int fd,
+                             const char *head,
+                             ssize_t nhead,
+                             const Elf64_Phdr *phdr,
+                             char *path,
+                             size_t cap)
+{
+    size_t len = (size_t) phdr->p_filesz;
+
+    if (phdr->p_filesz == 0 || phdr->p_filesz > cap ||
+        phdr->p_offset > (uint64_t) INT64_MAX)
+        return ENOEXEC;
+    if (phdr->p_offset <= (uint64_t) nhead &&
+        len <= (size_t) nhead - phdr->p_offset)
+        memcpy(path, head + phdr->p_offset, len);
+    else if (image_read(lsp, fd, path, (ssize_t) len,
+                        (off64_t) phdr->p_offset) != (ssize_t) len)
+        return ENOEXEC;
+    return path[len - 1] == '\0' ? EOK : ENOEXEC;
+}
+
 /* Entries the spawn loader appends to the aux vector after elf_load returns
  * (AT_RTMUX_SIGMASK, AT_RTMUX_SIGIGN and AT_EXEFILE, proc-loader.c); the vector
  * has AT_NUM + 1 slots and its last holds AT_NULL.
@@ -379,6 +413,7 @@ int elf_load(int fd,
     ssize_t nhead;
     uintptr_t load_end;
     char buffer[1024] __attribute__((aligned(8)));
+    char interp_path[_POSIX_PATH_MAX];
     struct {
         struct _proc_spawn_debug i;
         char filler[_POSIX_PATH_MAX];
@@ -593,10 +628,12 @@ int elf_load(int fd,
                 void *vaddr;
                 size_t lsize;
 
-                (void) root_vm_ops.mmap(0, NULL, (phdr->p_vaddr),
-                                        (phdr->p_memsz), prot,
-                                        MAP_PHYS + MAP_SHARED + MAP_SYSRAM,
-                                        NULL, 0, 0, 0, NOFD, &vaddr, &lsize);
+                status =
+                    root_vm_ops.mmap(0, NULL, (phdr->p_vaddr), (phdr->p_memsz),
+                                     prot, MAP_PHYS + MAP_SHARED + MAP_SYSRAM,
+                                     NULL, 0, 0, 0, NOFD, &vaddr, &lsize);
+                if (status != EOK)
+                    return status;
             }
             break;
 
@@ -717,10 +754,16 @@ int elf_load(int fd,
             break;
 
         case PT_INTERP:
+            /* At most one, read from the file range it names, not from the
+             * segment memory p_vaddr points into, which need not hold it.
+             */
             if (auxv) {
-                interp = (char *) (uintptr_t) phdr->p_vaddr;
-                if (aux_put(lsp, &auxv, AT_ENTRY, (long) ehdr.e_entry))
+                if (interp ||
+                    image_read_interp(lsp, fd, buffer, nhead, phdr, interp_path,
+                                      sizeof interp_path) ||
+                    aux_put(lsp, &auxv, AT_ENTRY, (long) ehdr.e_entry))
                     return ENOEXEC;
+                interp = interp_path;
             }
             break;
 
@@ -776,7 +819,6 @@ int elf_load(int fd,
         if (seg[text_seg].reloc) {
             auxv_t *p;
 
-            interp += seg[text_seg].reloc;
             for (p = lsp->aux; p < auxv; p++) {
                 switch (p->a_type) {
                 case AT_ENTRY:
