@@ -75,9 +75,12 @@ static void fastmsg_fill_rcvinfo(const thread_t *rcv,
          (cop->flags & COF_NETCON) == 0)) {
         get_rcvinfo_for(rcv, thp, -1, cop, rep);
     } else {
+        /* Read once: a client's last drop clears it at any moment. */
+        process_t *client = __atomic_load_n(&cop->process, __ATOMIC_ACQUIRE);
+
         rep->nd = RTMUX_LOCAL_NODE;
         rep->srcnd = cop->un.lcl.nd;
-        rep->pid = cop->process->pid;
+        rep->pid = client ? client->pid : thp->process->pid;
         rep->tid = (int32_t) (thp->tid + 1);
         rep->chid = chp ? chp->chid : -1;
         rep->scoid = cop->scoid | RTMUX_SIDE_CHANNEL;

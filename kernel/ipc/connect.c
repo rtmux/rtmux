@@ -122,9 +122,15 @@ void connect_soul_free(process_t *prp, connect_t *cop)
 
 static void endpoint_cap_revoke_coid(connect_t *cop, uint64_t coid)
 {
-    if (cop && cop->process)
-        (void) rtmux_cap_revoke_object_context(&cop->process->endpoint_caps,
-                                               cop, coid);
+    /* Read once: a client's last drop clears it concurrently. The process
+     * outlives this kernel call (an RCU-sched read section) once seen.
+     */
+    process_t *client =
+        cop ? __atomic_load_n(&cop->process, __ATOMIC_ACQUIRE) : NULL;
+
+    if (client)
+        (void) rtmux_cap_revoke_object_context(&client->endpoint_caps, cop,
+                                               coid);
 }
 
 static int endpoint_cap_pin_context(process_t *prp,
@@ -1138,9 +1144,9 @@ found:
  * credential block (clamped to the requested ngroups). Parameters:
  *   act : the calling (active) thread
  *   kap : kcall args (scoid, info buffer, requested ngroups)
- * Return value: EOK on success; ESRCH when the connection's client is gone (a
- * CHF_DISCONNECT server was sent the disconnect notice and has not detached the
- * scoid yet); another errno on failure.
+ * Return value: EOK on success; ESRCH when the connection's client is gone (its
+ * last client reference was dropped, with or without a disconnect notice, and
+ * the server has not detached the scoid yet); another errno on failure.
  *
  * Lifetime: cop->process is read once, under vec_slock, and the client's pid,
  * flags and credential are copied into a local _client_info before the read
@@ -1152,12 +1158,10 @@ found:
  * an RCU-sched grace period before it drops the credential and frees the
  * process. A non-NULL cop->process read here was therefore read inside a
  * section that grace period waits for. The user copy runs only after the
- * sections end, from the local copy. Not covered: a connection whose last
- * reference goes without connect_detach or the disconnect notice keeps its
- * process pointer after the client exits. That is a channel without
- * CHF_DISCONNECT whose client closed its last coid while alive, and a sender
- * killed by process exit after a sibling closed the last coid (the exit drops
- * that reference without the last-drop handling).
+ * sections end, from the local copy. Every client-side last drop clears
+ * cop->process too (connect_client_drop), including a close on a channel
+ * without CHF_DISCONNECT and the reference of a sender killed by process exit,
+ * so a connection that outlives its client never names the freed process.
  */
 int kdecl ksys_connect_client_info(thread_t *act,
                                    struct kcall_args_connect_client_info *kap)

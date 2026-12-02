@@ -248,14 +248,23 @@ drops through `connect_client_drop()`.  Because every sender is counted before i
 is visible, the party that sees the last drop is unique: the detaching client, or
 the reply-side drop of the last blocked sender.  A sender that looked the
 connection up before the last fd was closed either wins the race (its reference
-makes the client's drop not the last) or loses it and fails with `EBADF`.  The
-last drop of a `CHF_DISCONNECT` connection clears `cop->process` and then
-sends the disconnect notice, after which the server's `ConnectDetach` of its
-scoid frees the soul.  Because the clear is ordered before the notice is
-queued, a server that has the notice finds the scoid naming no client:
-`lookup_rcvid` and `ConnectClientInfo` on it fail with `ESRCH`.  A connection
-whose channel is already destroyed is freed by the dropping client.  Any other
-last client drop leaves the soul to channel destroy or process exit.
+makes the client's drop not the last) or loses it and fails with `EBADF`.  Every
+client-side last drop clears `cop->process` (a release store) before any notice:
+an fd close, a send that did not block, and the drop of a sender's reference
+when process exit kills it all go through `connect_client_drop()`.  Only a drop
+that frees the connection itself (its channel already destroyed, so nothing can
+look it up) keeps the client, for the limits the free returns it to.
+The reply side's last drop (`connect_detach`) clears it before a notice, or
+unpublishes and frees the connection.  The client process can be
+freed once its last reference is gone, so a connection that outlives it names
+no client: `lookup_rcvid`, `ConnectClientInfo` and `MsgKeyData` on its scoid or
+rcvid fail with `ESRCH` instead of reading the freed process.  The last drop of
+a `CHF_DISCONNECT` connection then sends the disconnect notice, after which the
+server's `ConnectDetach` of its scoid frees the soul; the clear is ordered
+before the notice is queued, so a server that has the notice finds the scoid
+naming no client.  A connection whose channel is already destroyed is freed by
+the dropping client.  Any other last client drop leaves the soul to channel
+destroy or process exit.
 
 ### Who frees a server connection
 
