@@ -136,7 +136,31 @@ kernel, to force a receiver on another hart to run inside that window. The same
 mode then holds the interrupt hand-overs open: a dispatch held after it loaded
 an exiting IST, across the exit's hand-over to a waiting heir, and a claim held
 before its intr_slock section, across the level's last detach and across a
-detach and an attach. The probe runs as its own qemu-regress mode
+detach and an attach. It also holds a delivery to an heir on another hart before
+it marks the interrupt pending, until the heir has entered its wait and switched
+away: the delivery looks at the heir's state again after its mark, fenced
+against the wait's own look, takes the mark back and claims the wait, so the
+heir wakes once (20 rounds). An IST woken and then ended by a kill
+before it returned to user mode passes that interrupt to its heir, and one that
+took it to user mode before it exited does not (`RTMUX_ITF_INTR_WOKEN`, set when
+a wait ends on an interrupt and cleared as the thread resumes in user mode).
+Only an interrupt of a process-wide attachment is passed on, and at most one:
+the pending mark and the woken flag each carry a bit recording that
+(`RTMUX_FLG_THR_INTR_PROCESS`, `RTMUX_ITF_INTR_WOKEN_PROCESS`). An interrupt
+does not name which attachment raised it, so the heir is woken on the moved
+attachment it looks up, or another process-wide one it holds. An IST holding one
+attachment of each kind is delivered one of them, a second attachment's
+interrupt standing in on the debug kernel for a source nothing drives, and is
+ended while woken, marked pending, or both: the waiting heir takes one interrupt
+for the process-wide attachment and none for the IST's own, and takes one where
+the wake and the mark are of different kinds (20 rounds each).
+The delivery to an heir is also made to meet the heir's take of the pending
+mark step by step, as the heir begins to wait: the delivery takes its mark back,
+loses the claim of the wait to the heir and marks again, and the heir, whose take
+waits for that mark, gets the interrupt once (20 rounds). And a
+child whose exited, unjoined main thread comes first in its thread vector hands
+a process-wide attachment past that thread to a live one, the kernel counting
+the dead thread the pick passed over (20 children). The probe runs as its own qemu-regress mode
 (scripts/qemu-regress.sh --mode irq-notify) rather than as an rt-check stage, so
 its blocking IRQ waits carry their own isolated timeout and cannot stall the
 shared rt-check gate.

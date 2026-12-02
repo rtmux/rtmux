@@ -246,6 +246,12 @@ if test "$rtmux_run" = "debug-inject"; then
     # A process timer must pass to a counted thread still being created when
     # the threads that could take it exit first.
     stage suite --exit-counted-window
+    # An exit that finds only a thread still being made leaves the process to
+    # that thread once it is readied.
+    stage suite --create-window
+    # A thread made with no exit function returns through pthread_exit while
+    # the thread the process is handed to exits.
+    stage suite --exit-func-window
     # A notification send held between its unlock and its lend must not lend
     # once its notification, replaced or new, has been received.
     stage suite --notification-lend-window

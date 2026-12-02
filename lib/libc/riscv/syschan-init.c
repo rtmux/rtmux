@@ -48,6 +48,8 @@ extern char **environ __attribute__((weak));
 
 #define SYSTHRD_STACK_SIZE 4096
 
+extern void __my_thread_exit(void *) __hidden;
+
 /* Static stack for the system thread — avoids needing malloc before main() */
 static alignas(16) char __systhrd_stack[SYSTHRD_STACK_SIZE];
 
@@ -188,6 +190,13 @@ void __rtmux_syschan_init(void)
     attr.stackaddr = __systhrd_stack;
     attr.stacksize = SYSTHRD_STACK_SIZE;
     attr.flags = PTHREAD_CREATE_DETACHED;
+
+    /* The first thread this image makes for itself: its exit function becomes
+     * the one the kernel gives a thread created with none (a SIGEV_THREAD
+     * thread, or __thread_create with no attributes), so such a thread
+     * returning ends in pthread_exit.
+     */
+    attr.exitfunc = __my_thread_exit;
 
     /* Inherit the startup thread's scheduling policy and priority, and never
      * change it (the channel is FIXED_PRIORITY): handlers run at the priority

@@ -234,10 +234,16 @@ void rdecl interrupt_heir_replay(process_t *prp,
                                  thread_t *heir,
                                  interrupt_t *moved,
                                  int id);
-void rdecl interrupt_ist_wake(thread_t *target, const thread_t *here);
+void rdecl interrupt_ist_wake(thread_t *target,
+                              const thread_t *here,
+                              bool process);
+#ifdef CONFIG_DEBUG_INJECT
+int interrupt_ist_fire(process_t *prp, int id);
+#endif
 void rdecl interrupt_proc_link(process_t *prp, interrupt_t *itp);
 void rdecl interrupt_unlink_locked(interrupt_t *itp);
 void rdecl interrupt_reap(process_t *prp, interrupt_t *itp);
+void rdecl interrupt_free(process_t *prp, interrupt_t *itp);
 struct interrupt_query_entry;
 void *rdecl interrupt_query_snapshot(unsigned index,
                                      unsigned *found,
@@ -501,6 +507,25 @@ enum inject_remote_site {
     REMOTE_VTHREAD_INFO,   /* get_rcvinfo_for: a virtual thread's info */
     REMOTE_SITE_COUNT
 };
+
+/* The steps of an interrupt delivery to a waiting IST and of that IST's own
+ * take of the pending mark, in the order INJECT_OP_TAKE_RACE makes them meet.
+ * Delivery: MARK before its first mark, TAKE_BACK before it takes the mark
+ * back, TOOK_BACK before it claims the wait, LOST before it marks again after
+ * losing the claim. IST: SEEN once it saw the mark, CLAIMED once it claimed its
+ * own wait, RETRY after a take that found no mark.
+ */
+enum inject_take_race_point {
+    TAKE_RACE_MARK,
+    TAKE_RACE_SWITCH,
+    TAKE_RACE_TAKE_BACK,
+    TAKE_RACE_SEEN,
+    TAKE_RACE_TOOK_BACK,
+    TAKE_RACE_CLAIMED,
+    TAKE_RACE_LOST,
+    TAKE_RACE_RETRY,
+};
+
 #ifdef CONFIG_DEBUG_INJECT
 int inject_should_fail_alloc(process_t *prp,
                              soul_t *soulp); /* debug/inject.c */
@@ -515,6 +540,9 @@ void inject_timeout_start_stall(const thread_t *thp);
 void inject_irq_dispatch_stall(const process_t *prp);
 void inject_irq_mask_seen(const process_t *prp);
 void inject_irq_target_stall(interrupt_t *itp, thread_t *target);
+void inject_irq_heir_passed(const process_t *prp);
+void inject_irq_mark_stall(thread_t *target);
+void inject_take_race(thread_t *thp, enum inject_take_race_point point);
 void inject_irq_claim_stall(intr_level_t *ilp);
 void inject_cancel_stall(thread_t *thp);
 void inject_sync_waker_stall(thread_t *thp);
@@ -540,7 +568,7 @@ void inject_exit_flag_window(const process_t *prp);
 void inject_chan_destroy_window(const process_t *prp);
 void inject_force_join_window(const thread_t *thp);
 void inject_exit_begin(const process_t *prp);
-void inject_exit_handed_over(const process_t *prp);
+void inject_exit_handed_over(const process_t *prp, const thread_t *thp);
 void inject_vector_grow_window(const vector_t *vec);
 void inject_send_handoff_window(const process_t *prp);
 void inject_send_lend_window(const process_t *prp);
@@ -692,6 +720,20 @@ static inline void inject_irq_target_stall(interrupt_t *itp, thread_t *target)
     (void) itp;
     (void) target;
 }
+static inline void inject_irq_heir_passed(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_irq_mark_stall(thread_t *target)
+{
+    (void) target;
+}
+static inline void inject_take_race(thread_t *thp,
+                                    enum inject_take_race_point point)
+{
+    (void) thp;
+    (void) point;
+}
 static inline void inject_irq_claim_stall(intr_level_t *ilp)
 {
     (void) ilp;
@@ -791,9 +833,11 @@ static inline void inject_exit_begin(const process_t *prp)
 {
     (void) prp;
 }
-static inline void inject_exit_handed_over(const process_t *prp)
+static inline void inject_exit_handed_over(const process_t *prp,
+                                           const thread_t *thp)
 {
     (void) prp;
+    (void) thp;
 }
 static inline void inject_vector_grow_window(const vector_t *vec)
 {

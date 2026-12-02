@@ -10,7 +10,8 @@
  * attached, linked on its process_t.interrupts under its vec_slock, so a detach
  * and a thread teardown find the process's entries without walking
  * interrupt_vector, and claim each one off the list exactly once before
- * interrupt_unlink_locked and interrupt_reap (core.c) take it out and free it.
+ * interrupt_unlink_locked and interrupt_reap or interrupt_free (core.c) take it
+ * out and free it.
  *
  * Built into the kernel and, with INTERRUPT_OWNER_HOST_TEST, into the host test
  * tests/host/test-interrupt-owner.c, which supplies the kernel interfaces used
@@ -105,13 +106,15 @@ int rdecl interrupt_detach_entry(process_t *prp, unsigned index)
  * list (reusing proc_next), and they are released with the lock dropped:
  * release masks the level, flushes the interrupt queues and frees the soul,
  * none of which may run under a PROCVEC lock. The cost follows the process's
- * own attach count, not the system's. After an IST attachment moves, an
- * interrupt left pending on thp is passed to the heir (interrupt_heir_replay),
- * which drains the handlers that may still mark thp first.
+ * own attach count, not the system's. Once every entry is unlinked or moved,
+ * one intrevent_flush waits out the handlers that may still hold an entry or
+ * thp; then the released entries are freed and an interrupt left pending on thp
+ * is passed to the heir of an IST attachment that moved
+ * (interrupt_heir_replay).
  *
- * Return value: true when an entry was retargeted, which a caller must drain
- * handlers for itself unless an IST attachment moved (the replay drains then; a
- * released entry is flushed by interrupt_reap).
+ * Return value: true when the pass released or moved an entry, and so has
+ * drained the handlers on every hart after its changes and after the caller's
+ * timer hand-over; a caller that must drain them flushes only on false.
  */
 bool rdecl interrupt_detach_owned(process_t *prp, thread_t *thp)
 {
@@ -155,11 +158,14 @@ bool rdecl interrupt_detach_owned(process_t *prp, thread_t *thp)
         interrupt_unlink_locked(itp);
     kspinlock_unlock(&intr_attach_slock);
 
+    if (!dead && !moved)
+        return false;
+    intrevent_flush();
     for (itp = dead; itp; itp = next) {
         next = INTR_SOUL(itp)->proc_next;
-        interrupt_reap(prp, itp);
+        interrupt_free(prp, itp);
     }
     if (replay)
         interrupt_heir_replay(prp, thp, heir, replay, replay_id);
-    return moved;
+    return true;
 }

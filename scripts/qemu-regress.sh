@@ -663,8 +663,12 @@ Options:
                     every wake must find the level masked and every
                     attempt end ok; then holds across interrupt hand-overs:
                     a dispatch across an exit's hand-over must wake the
-                    waiting heir, and a claim across the last detach or a
-                    detach and attach must reach the next attachment),
+                    waiting heir, a claim across the last detach or a
+                    detach and attach must reach the next attachment, a
+                    delivery held before its pending mark must wake an
+                    heir that began to wait, an interrupt an exiting IST
+                    never saw must reach its heir (and one it saw must not),
+                    and a hand-over must pass an exited thread over),
                     fdt-cpu-status (disables cpu@1 in the QEMU DTB, once with
                     status before mmu-type and once after, and requires the
                     kernel to withhold that hart yet pass irq-notify),
@@ -1915,6 +1919,8 @@ case "$MODE" in
         FAIL_MARKER="RTMux irq-notify-hold: FAIL"
         MODE_ARG="rtmux.run=irq-notify-hold"
         NEEDS_DEBUG_INJECT=1
+        # Its hand-over rounds spawn an injection each.
+        [ "$TIMEOUT_SET" -eq 1 ] || TIMEOUT=600
         [ -n "${CPUS:-}" ] || CPUS=4
         export CPUS
         if [ "$CPUS" -lt 4 ]; then
@@ -4043,7 +4049,9 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^irq-notify: hold-dispatch holds=5 released=5[[:space:]]*$' \
             '^irq-notify: PASS heir wake: ' \
             '^irq-notify: PASS claim racing the last detach ' \
-            '^irq-notify: PASS claim racing a detach and attach ' || return 1
+            '^irq-notify: PASS claim racing a detach and attach ' \
+            '^irq-notify: PASS interrupt class: ' \
+            '^irq-notify: PASS take race: ' || return 1
     fi
 
     if [ "$MODE" = "irq-notify-suppress" ]; then

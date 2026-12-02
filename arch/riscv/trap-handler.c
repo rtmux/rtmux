@@ -783,8 +783,9 @@ void strap_handler_c(CPU_REGISTERS *regs)
                              * to ready().
                              */
                             inject_irq_target_stall(itp, target);
-                            interrupt_ist_wake(target,
-                                               get_active_thread(get_cpunum()));
+                            interrupt_ist_wake(
+                                target, get_active_thread(get_cpunum()),
+                                itp->flags & RTMUX_INTR_FLAGS_PROCESS);
                         } else if (itp->kind == INTR_KIND_EVENT) {
                             /* Pre-registered sigevent via
                              * __interrupt_attach_event — deliver inline.
@@ -1184,6 +1185,13 @@ void strap_handler_c(CPU_REGISTERS *regs)
             kernel_exit();
             /* NOTREACHED — same as above. */
         }
+
+        /* The caller resumes from here, bypassing kernel_exit: an interrupt the
+         * call returns with (ksys_interrupt_wait's pending mark) is the
+         * thread's now (RTMUX_ITF_INTR_WOKEN).
+         */
+        if (act->internal_flags & RTMUX_ITF_INTR_WOKEN)
+            ITF_CLR(act, RTMUX_ITF_INTR_WOKEN_ALL);
 
         /* S-mode: regs is the caller's stack frame, a different copy from
          * act->reg, so it needs the return value too.

@@ -137,6 +137,23 @@
  */
 #define INJECT_OP_PRIO_SETTLE_STATS 19
 
+/* FIRE_IST(pid, id): deliver one interrupt of interrupt attachment id of
+ * process pid to its thread, as the dispatch of its source would, without the
+ * mask and claim of a real source: EOK, or ESRCH for no such attachment. A test
+ * with one real interrupt source raises a second attachment's interrupt.
+ */
+#define INJECT_OP_FIRE_IST 221
+
+/* TAKE_RACE(pid, tid): arm the next interrupt delivery to thread tid (as
+ * pthread_t) of process pid that finds it not waiting to meet that thread's
+ * next interrupt wait step by step: the delivery marks the interrupt pending
+ * after the thread published its wait, takes the mark back once the thread has
+ * seen it, loses the claim of the wait to the thread, and marks again only
+ * after the thread's first take found no mark. TAKE_RACE(0, 0): EOK when every
+ * step was met, else EBUSY. Each step waits TAKE_RACE_WAIT_MS at most.
+ */
+#define INJECT_OP_TAKE_RACE 222
+
 /* SITE_STATUS(site) returns one after that particular injection was taken.
  * SITE_RELEASE(site) ends the current stall before its watchdog expires.
  */
@@ -319,10 +336,9 @@ enum {
 #define INJECT_OP_SLOW_KPAGE_ZERO 47
 
 /* STALL_THREAD_CREATE(pid, ms): the next thread_create in process pid, once it
- * has published the new thread and counted it active and before the thread
- * first runs, spins for ms milliseconds (STALL_THREAD_CREATE), so a kill of pid
- * lands while the thread is half made. SITE_STATUS reports whether it was
- * taken.
+ * has published the new thread and before it counts it active, spins for ms
+ * milliseconds (STALL_THREAD_CREATE), so a kill of pid lands while the thread
+ * is half made. SITE_STATUS reports whether it was taken.
  */
 #define INJECT_OP_STALL_THREAD_CREATE 48
 
@@ -558,9 +574,9 @@ enum {
 #define INJECT_OP_STALL_EXIT_FLAG 81
 
 /* EXIT_OVERLAPS: how many thread exits of a held process overlapped its hold
- * since STALL_EXIT_HEIR or STALL_THREAD_COUNTED was last armed: for
- * STALL_EXIT_HEIR, exit kernel calls that began, before their first vec_slock,
- * during the hold; for STALL_THREAD_COUNTED, exit hand-overs (valid_thp and
+ * since STALL_EXIT_HEIR, STALL_THREAD_COUNTED or STALL_THREAD_CREATE was last
+ * armed: for STALL_EXIT_HEIR, exit kernel calls that began, before their first
+ * vec_slock, during the hold; for the other two, exit hand-overs (valid_thp and
  * timers) that ended during it. An exit test checks its exits really fell
  * inside the hold.
  */
@@ -648,6 +664,38 @@ enum {
  */
 #define INJECT_OP_SLOW_REAP 108
 
+/* IRQ_HEIR_PASSED(pid, arm): with arm nonzero, count from zero the threads of
+ * process pid that an interrupt heir pick (interrupt_heir_locked) looks at and
+ * passes over as unable to take a process-wide attachment (thread_heir_ok
+ * false; the dying thread itself is not counted), and return 0. With arm 0, the
+ * count so far for pid (0 for a pid not armed); minus EINVAL for a pid out of
+ * range. A test shows its pick ran with an ineligible thread in view.
+ */
+#define INJECT_OP_IRQ_HEIR_PASSED 138
+
+/* VALID_THP(pid, at_exit_hold): the thread id (1-based) of process pid's
+ * valid_thp, the thread its exits hand the process to, 0 when it has none, or
+ * minus ESRCH for no such process. With at_exit_hold set, the id valid_thp had
+ * as the last STALL_EXIT_FLAG hold ended, before that exit's hand-over, or
+ * minus ENOENT when none of pid's ended since that site was armed. With
+ * at_exit_hold INJECT_VALID_THP_CREATE_HELD, the id valid_thp had once the last
+ * exit hand-over that ended during a STALL_THREAD_CREATE hold of pid was done,
+ * or minus ENOENT when none did since that site was armed.
+ */
+#define INJECT_OP_VALID_THP 139
+#define INJECT_VALID_THP_CREATE_HELD 2
+
+/* STALL_IRQ_MARK(pid, ms): the next interrupt delivery to an IST of pid that
+ * finds it not waiting (interrupt_ist_claim), other than one that interrupted
+ * the IST itself, holds its hart before it marks the interrupt pending, until
+ * the IST is in its interrupt wait and has switched away, SITE_RELEASE, or ms
+ * milliseconds: the window in which an IST on another hart enters its wait and
+ * checks for a pending mark that is not there yet.
+ * SITE_STATUS(INJECT_SITE_IRQ_MARK_WAITED) reports whether the hold ended on
+ * that switch.
+ */
+#define INJECT_OP_STALL_IRQ_MARK 140
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -691,6 +739,7 @@ enum inject_site {
     STALL_IRQ_TARGET,
     STALL_IRQ_CLAIM,
     STALL_THREAD_COUNTED,
+    STALL_IRQ_MARK,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -701,7 +750,8 @@ enum inject_site {
     INJECT_SITE_COPIER_CANCELLED,
     INJECT_SITE_FORCE_JOIN_DEAD,
     INJECT_SITE_IRQ_TARGET_MOVED,
-    INJECT_SITE_IRQ_CLAIM_MOVED
+    INJECT_SITE_IRQ_CLAIM_MOVED,
+    INJECT_SITE_IRQ_MARK_WAITED
 };
 
 #define INJECT_SPIN_MAX_MS 10000

@@ -177,9 +177,12 @@ static const struct toolbox_applet applets[] = {
      "stall-imto-bounce PID TID MS | stall-block-recheck PID TID MS | "
      "stall-timeout-start PID TID MS | "
      "pin PID TID saturate|restore|idle | "
+     "fire-ist PID ID | take-race PID TID | take-race-status | "
      "stall-thread-create PID MS | stall-irq-dispatch PID MS | "
      "stall-irq-target PID MS | stall-irq-claim PID MS | "
-     "stall-irq-claim-swap PID MS | "
+     "stall-irq-claim-swap PID MS | stall-irq-mark PID MS | "
+     "irq-heir-arm PID | "
+     "irq-heir-passed PID MIN | valid-thp PID TID [exit-held|create-held] | "
      "stall-timer-settime PID MS | stall-notification-lend PID MS | "
      "stall-stop PID MS | stall-send-handoff PID MS | "
      "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "
@@ -3904,6 +3907,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_IRQ_TARGET] = "irq-target",
             [STALL_IRQ_CLAIM] = "irq-claim",
             [STALL_THREAD_COUNTED] = "thread-counted",
+            [STALL_IRQ_MARK] = "irq-mark",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
@@ -3914,6 +3918,7 @@ static int applet_inject(int argc, char **argv)
             [INJECT_SITE_FORCE_JOIN_DEAD] = "force-join-dead",
             [INJECT_SITE_IRQ_TARGET_MOVED] = "irq-target-moved",
             [INJECT_SITE_IRQ_CLAIM_MOVED] = "irq-claim-moved",
+            [INJECT_SITE_IRQ_MARK_WAITED] = "irq-mark-waited",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -4140,6 +4145,20 @@ static int applet_inject(int argc, char **argv)
             return 2;
         rc = inject_call(INJECT_OP_PIN_COUNT, pid, tid << 32 | mode);
         return rc == EOK ? 0 : rc == ESRCH ? 3 : rc == EBUSY ? 4 : 1;
+    } else if (argc == 4 && (!strcmp(argv[1], "fire-ist") ||
+                             !strcmp(argv[1], "take-race"))) {
+        uint64_t pid, arg;
+
+        if (inject_parse_u64(argv[2], &pid) ||
+            inject_parse_u64(argv[3], &arg) || !pid)
+            return 2;
+        rc = inject_call(!strcmp(argv[1], "fire-ist") ? INJECT_OP_FIRE_IST
+                                                      : INJECT_OP_TAKE_RACE,
+                         pid, arg);
+        return rc == EOK ? 0 : 1;
+    } else if (argc == 2 && !strcmp(argv[1], "take-race-status")) {
+        rc = inject_call(INJECT_OP_TAKE_RACE, 0, 0);
+        return rc == EOK ? 0 : rc == EBUSY ? 3 : 1;
     } else if (argc == 2 && !strcmp(argv[1], "disarm-imto")) {
         return inject_call(INJECT_OP_DISARM_IMTO, 0, 0) != 0;
     } else if ((argc == 3 && !strcmp(argv[1], "imto-arm-is")) ||
@@ -4233,6 +4252,48 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "stall-irq-target")) {
         rc = inject_call(INJECT_OP_STALL_IRQ_TARGET, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-irq-mark")) {
+        uint64_t pid, ms;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms))
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_IRQ_MARK, pid, ms);
+    } else if (argc == 3 && !strcmp(argv[1], "irq-heir-arm")) {
+        uint64_t pid;
+
+        if (inject_parse_u64(argv[2], &pid))
+            return 2;
+        rc = inject_call(INJECT_OP_IRQ_HEIR_PASSED, pid, 1);
+    } else if (argc == 4 && !strcmp(argv[1], "irq-heir-passed")) {
+        /* Exit 0 once the heir picks passed over at least MIN threads. */
+        uint64_t pid, min;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &min))
+            return 2;
+        rc = inject_call(INJECT_OP_IRQ_HEIR_PASSED, pid, 0);
+        if (rc >= 0)
+            printf("irq-heir-passed=%d\n", rc);
+        return rc < 0 ? 1 : (uint64_t) rc >= min ? 0 : 3;
+    } else if ((argc == 4 ||
+                (argc == 5 && (!strcmp(argv[4], "exit-held") ||
+                               !strcmp(argv[4], "create-held")))) &&
+               !strcmp(argv[1], "valid-thp")) {
+        /* Exit 0 when PID's valid_thp is thread TID (any thread for TID 0), 3
+         * when it is another or none; with exit-held, the one it was as the
+         * last stall-exit-flag hold ended; with create-held, the one the last
+         * hand-over within a stall-thread-create hold left.
+         */
+        uint64_t pid, tid;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &tid))
+            return 2;
+        rc = inject_call(INJECT_OP_VALID_THP, pid,
+                         argc == 4 ? 0
+                         : !strcmp(argv[4], "exit-held")
+                             ? 1
+                             : INJECT_VALID_THP_CREATE_HELD);
+        printf("valid-thp=%d\n", rc);
+        return rc < 0 ? 1 : (tid ? (uint64_t) rc == tid : rc > 0) ? 0 : 3;
     } else if (argc == 4 && (!strcmp(argv[1], "stall-irq-claim") ||
                              !strcmp(argv[1], "stall-irq-claim-swap"))) {
         uint64_t mode = !strcmp(argv[1], "stall-irq-claim-swap");

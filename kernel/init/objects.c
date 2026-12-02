@@ -279,12 +279,9 @@ void init_objects()
             thp->un.lcl.tls->__tid =
                 (int) (thp->tid + 1); /* tid+1 fits in int */
             /* Give idle threads a sentinel __exitfunc. Idle threads themselves
-             * never exit, but they're the first threads in the process:
-             * prp->valid_thp below is set to the last idle thread, and
-             * thread_specret() in lifecycle.c copies __exitfunc from valid_thp
-             * into any child whose TLS didn't get an explicit hook. Without
-             * this, such children inherit NULL and crash silently at pc=0 when
-             * their entry returns.
+             * never exit: a return from one ends in a diagnostic, not a silent
+             * fault at pc=0. A thread created with no exit function takes its
+             * process's thread_exitfunc (thread_specret), not valid_thp's.
              */
             {
                 extern void kernel_thread_exit_fallback(void *arg);

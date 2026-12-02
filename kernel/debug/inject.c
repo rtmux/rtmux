@@ -60,7 +60,9 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_XFER_STATS || op == INJECT_OP_RCU_STALL_WAITS ||
            op == INJECT_OP_KPAGE_ZERO_STATUS || op == INJECT_OP_ARM_QUERY ||
            op == INJECT_OP_PIN_COUNT || op == INJECT_OP_BLOCK_RELEASE_SENDER ||
-           op == INJECT_OP_REMOTE_REACH || op == INJECT_OP_EXIT_OVERLAPS;
+           op == INJECT_OP_REMOTE_REACH || op == INJECT_OP_EXIT_OVERLAPS ||
+           op == INJECT_OP_IRQ_HEIR_PASSED || op == INJECT_OP_VALID_THP ||
+           op == INJECT_OP_TAKE_RACE;
 }
 
 atomic_ullong inject_spin_state;
@@ -293,6 +295,7 @@ static struct {
     [STALL_IRQ_TARGET] = {.pid = -1},
     [STALL_IRQ_CLAIM] = {.pid = -1},
     [STALL_THREAD_COUNTED] = {.pid = -1},
+    [STALL_IRQ_MARK] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -475,6 +478,129 @@ static int inject_pin_count(uint64_t pid, uint64_t arg)
     return ret;
 }
 
+/* TAKE_RACE: the armed thread, and the step reached. Each hart's step waits for
+ * the other's, in the order below; a wait that ends on its bound aborts the
+ * race, which then never completes.
+ */
+#define TAKE_RACE_WAIT_MS 1000
+static atomic_int take_race_pid, take_race_tid, take_race_step;
+
+static bool take_race_wait(int step)
+{
+    uint64_t end =
+        r_time() + TAKE_RACE_WAIT_MS * (qtimeptr->cycles_per_sec / 1000);
+    int now;
+
+    inject_spin_begin();
+    while ((now = atomic_load_explicit(&take_race_step,
+                                       memory_order_acquire)) >= 0 &&
+           now < step && r_time() < end) {
+    }
+    inject_spin_end();
+    if (now >= step)
+        return true;
+    atomic_store_explicit(&take_race_step, -1, memory_order_release);
+    return false;
+}
+
+/* Wait for the other word of the race: thp's pending mark to read set. */
+static void take_race_wait_mark(thread_t *thp, bool set)
+{
+    uint64_t end =
+        r_time() + TAKE_RACE_WAIT_MS * (qtimeptr->cycles_per_sec / 1000);
+
+    inject_spin_begin();
+    while (!!(__atomic_load_n(&thp->flags, __ATOMIC_ACQUIRE) &
+              RTMUX_FLG_THR_INTR_PENDING) != set) {
+        if (r_time() >= end) {
+            atomic_store_explicit(&take_race_step, -1, memory_order_release);
+            break;
+        }
+    }
+    inject_spin_end();
+}
+
+/* Move the race from step to step + 1; false when it is not at step. */
+static bool take_race_advance(int step)
+{
+    return atomic_compare_exchange_strong_explicit(
+        &take_race_step, &step, step + 1, memory_order_acq_rel,
+        memory_order_relaxed);
+}
+
+void inject_take_race(thread_t *thp, enum inject_take_race_point point)
+{
+    if (atomic_load_explicit(&take_race_pid, memory_order_acquire) !=
+            thp->process->pid ||
+        atomic_load_explicit(&take_race_tid, memory_order_relaxed) !=
+            thp->tid + 1)
+        return;
+    switch (point) {
+    case TAKE_RACE_MARK: /* delivery, before the IST waits */
+        if (take_race_advance(0))
+            (void) take_race_wait(2);
+        break;
+    case TAKE_RACE_SWITCH: /* IST, its wait published */
+        if (thp->state == STATE_INTR && take_race_advance(1))
+            take_race_wait_mark(thp, true);
+        break;
+    case TAKE_RACE_TAKE_BACK: /* delivery, marked */
+        if (atomic_load_explicit(&take_race_step, memory_order_acquire) == 2)
+            (void) take_race_wait(3);
+        break;
+    case TAKE_RACE_SEEN: /* IST, saw the mark */
+        if (take_race_advance(2))
+            take_race_wait_mark(thp, false);
+        break;
+    case TAKE_RACE_TOOK_BACK: /* delivery, before its claim */
+        if (take_race_advance(3))
+            (void) take_race_wait(5);
+        break;
+    case TAKE_RACE_CLAIMED: /* IST, the claim is its own */
+        if (take_race_wait(4))
+            (void) take_race_advance(4);
+        break;
+    case TAKE_RACE_LOST: /* delivery, before it marks again */
+        if (take_race_advance(5))
+            (void) take_race_wait(7);
+        break;
+    case TAKE_RACE_RETRY: /* IST, its take found no mark */
+        if (atomic_load_explicit(&take_race_step, memory_order_acquire) >= 5 &&
+            take_race_wait(6))
+            (void) take_race_advance(6);
+        break;
+    }
+}
+
+static int inject_take_race_arm(uint64_t pid, uint64_t tid)
+{
+    if (pid == 0)
+        return atomic_load_explicit(&take_race_step, memory_order_acquire) == 7
+                   ? EOK
+                   : EBUSY;
+    if (pid > INT32_MAX || tid == 0 || tid > INT32_MAX)
+        return EINVAL;
+    atomic_store_explicit(&take_race_pid, 0, memory_order_relaxed);
+    atomic_store_explicit(&take_race_tid, (int) tid, memory_order_relaxed);
+    atomic_store_explicit(&take_race_step, 0, memory_order_relaxed);
+    atomic_store_explicit(&take_race_pid, (int) pid, memory_order_release);
+    return EOK;
+}
+
+static int inject_fire_ist(uint64_t pid, uint64_t id)
+{
+    process_t *prp;
+    int ret = ESRCH;
+
+    if (pid > INT32_MAX || id > INT32_MAX)
+        return EINVAL;
+    prp = lookup_pid_rcu((pid_t) pid);
+    if (prp)
+        ret = interrupt_ist_fire(prp, (int) id);
+    rcu_sched_read_unlock();
+    return ret;
+}
+
 static atomic_uint stall_ready_tid;  /* and the STALL_READY site */
 static atomic_uint stall_switch_tid; /* and the STALL_SWITCH site */
 static atomic_uint stall_timer_tid;  /* and the STALL_TIMER_FIRE site */
@@ -500,6 +626,7 @@ static bool inject_intr_pending(atomic_int *armed, thread_t *thp)
 
 void inject_intr_before_switch(thread_t *thp)
 {
+    inject_take_race(thp, TAKE_RACE_SWITCH);
     (void) inject_intr_pending(&intr_before_switch_pid, thp);
 }
 
@@ -780,6 +907,27 @@ void inject_irq_target_stall(interrupt_t *itp, thread_t *target)
                                  NULL, irq_target_moved_on, &w);
 }
 
+/* The IST waits and has switched away, so its wait has looked for the mark. */
+static bool irq_mark_waiting(void *arg)
+{
+    const thread_t *ist = arg;
+
+    return __atomic_load_n(&ist->state, __ATOMIC_ACQUIRE) == STATE_INTR &&
+           !thread_current_elsewhere(ist, get_cpunum());
+}
+
+/* Called by an interrupt delivery that found target not waiting, before it
+ * marks the interrupt pending on it. Trap context, or a kernel call holding
+ * intr_attach_slock and a vec_slock (the hand-over replay).
+ */
+void inject_irq_mark_stall(thread_t *target)
+{
+    if (atomic_load_explicit(&stall_site[STALL_IRQ_MARK].pid,
+                             memory_order_relaxed) >= 0)
+        (void) inject_stall_pred(STALL_IRQ_MARK, target->process->pid, NULL,
+                                 NULL, irq_mark_waiting, target);
+}
+
 struct irq_claim_watch {
     intr_level_t *ilp;
     interrupt_t *head;
@@ -803,8 +951,9 @@ static bool irq_claim_moved_on(void *arg)
 
 /* Called by the PLIC dispatch's claim (interrupt_mask_claim) in trap context
  * before it takes intr_slock. The first attachment is read without the lock:
- * none is freed while this hart is in the interrupt (interrupt_reap flushes
- * first), so its thread and process stay readable.
+ * none is freed while this hart is in the interrupt (interrupt_reap and
+ * interrupt_detach_owned flush before the free), so its thread and process stay
+ * readable.
  */
 void inject_irq_claim_stall(intr_level_t *ilp)
 {
@@ -1181,8 +1330,8 @@ void inject_kpage_zero_slow(const thread_t *act)
     inject_spin_end();
 }
 
-/* Called by thread_create once the new thread is published and counted active,
- * before it first runs: hold that window open for an armed process.
+/* Called by thread_create once the new thread is published, before it is
+ * counted active: hold that window open for an armed process.
  */
 void inject_thread_create_published(const process_t *prp)
 {
@@ -1220,7 +1369,8 @@ void inject_send_handoff_window(const process_t *prp)
 
 /* How many thread exits of a held process overlapped its hold (EXIT_OVERLAPS):
  * for STALL_EXIT_HEIR, an exit call that began during the hold; for
- * STALL_THREAD_COUNTED, an exit hand-over that ended during it.
+ * STALL_THREAD_COUNTED and STALL_THREAD_CREATE, an exit hand-over that ended
+ * during it.
  */
 static atomic_uint exit_overlaps;
 
@@ -1293,18 +1443,61 @@ void inject_thread_create_counted(const process_t *prp)
     inject_stall_once(STALL_THREAD_COUNTED, prp, NULL);
 }
 
-/* Called by an exiting thread once its exit hand-over (valid_thp and timers) is
- * done.
+/* The process and valid_thp's id (VALID_THP) as the last exit hand-over that
+ * ended during a STALL_THREAD_CREATE hold left it, pid << 32 | id, or -1.
  */
-void inject_exit_handed_over(const process_t *prp)
+static atomic_llong create_held_valid_thp = -1;
+
+static long long inject_valid_thp_note(const process_t *prp)
 {
-    inject_exit_overlap_note(STALL_THREAD_COUNTED, prp);
+    /* The soul outlives this exit's kernel call (RCU-sched). */
+    thread_t *thp = __atomic_load_n(&prp->valid_thp, __ATOMIC_ACQUIRE);
+
+    return (long long) prp->pid << 32 | (thp ? (long long) thp->tid + 1 : 0);
 }
+
+/* Called by an exiting thread once its exit hand-over (valid_thp and timers) is
+ * done. The create's hold records the main thread's alone: another thread's
+ * hand-over can end in it too.
+ */
+void inject_exit_handed_over(const process_t *prp, const thread_t *thp)
+{
+    if (atomic_load_explicit(&stall_site[STALL_THREAD_CREATE].holding,
+                             memory_order_acquire) == prp->pid + 1 &&
+        thp->tid == 0)
+        atomic_store_explicit(&create_held_valid_thp,
+                              inject_valid_thp_note(prp), memory_order_release);
+    inject_exit_overlap_note(STALL_THREAD_COUNTED, prp);
+    inject_exit_overlap_note(STALL_THREAD_CREATE, prp);
+}
+
+/* IRQ_HEIR_PASSED: the process armed, and the threads its heir picks passed
+ * over since the arm.
+ */
+static atomic_int irq_heir_pid = -1;
+static atomic_uint irq_heir_passed;
+
+/* Called by an interrupt heir pick under intr_attach_slock and prp's vec_slock
+ * for each thread of prp other than the dying one that cannot take a
+ * process-wide attachment.
+ */
+void inject_irq_heir_passed(const process_t *prp)
+{
+    if (atomic_load_explicit(&irq_heir_pid, memory_order_acquire) == prp->pid)
+        atomic_fetch_add_explicit(&irq_heir_passed, 1, memory_order_relaxed);
+}
+
+/* The process and valid_thp's id (VALID_THP) as the last STALL_EXIT_FLAG hold
+ * ended, pid << 32 | id, or -1 for none.
+ */
+static atomic_llong exit_flag_valid_thp = -1;
 
 /* Called by an exiting thread before it marks its slot in the thread vector. */
 void inject_exit_flag_window(const process_t *prp)
 {
-    inject_stall_once(STALL_EXIT_FLAG, prp, NULL);
+    if (inject_stall_until(STALL_EXIT_FLAG, prp, NULL, NULL))
+        atomic_store_explicit(&exit_flag_valid_thp, inject_valid_thp_note(prp),
+                              memory_order_release);
 }
 
 /* The thread vector of the process STALL_VECTOR_GROW is armed for, resolved
@@ -2051,6 +2244,12 @@ void kext_debug_inject(void *data)
     case INJECT_OP_STALL_CANCEL:
         ret = inject_stall_arm(STALL_CANCEL, arg0, arg1);
         break;
+    case INJECT_OP_FIRE_IST:
+        ret = inject_fire_ist(arg0, arg1);
+        break;
+    case INJECT_OP_TAKE_RACE:
+        ret = inject_take_race_arm(arg0, arg1);
+        break;
     case INJECT_OP_INTR_SELECT_SEEN:
         ret = atomic_exchange_explicit(&intr_select_seen, 0,
                                        memory_order_acq_rel);
@@ -2156,6 +2355,11 @@ void kext_debug_inject(void *data)
         ret = inject_stall_arm(STALL_INJECT_SNAPSHOT, arg0, (uint32_t) arg1);
         break;
     case INJECT_OP_STALL_THREAD_CREATE:
+        if (inject_stall_args_valid(arg0, arg1)) {
+            atomic_store_explicit(&exit_overlaps, 0, memory_order_relaxed);
+            atomic_store_explicit(&create_held_valid_thp, -1,
+                                  memory_order_relaxed);
+        }
         ret = inject_stall_arm(STALL_THREAD_CREATE, arg0, arg1);
         break;
     case INJECT_OP_STALL_TIMER_SETTIME:
@@ -2179,6 +2383,63 @@ void kext_debug_inject(void *data)
                                    : STALL_THREAD_COUNTED,
                                arg0, arg1);
         break;
+    case INJECT_OP_IRQ_HEIR_PASSED:
+        if (arg0 > INT32_MAX) {
+            ret = -EINVAL;
+        } else if (arg1) {
+            /* Under the lock the counting pick holds: a pick for the process
+             * armed before cannot count into this arm's count.
+             */
+            kspinlock_lock(&intr_attach_slock);
+            atomic_store_explicit(&irq_heir_passed, 0, memory_order_relaxed);
+            atomic_store_explicit(&irq_heir_pid, (int) arg0,
+                                  memory_order_release);
+            kspinlock_unlock(&intr_attach_slock);
+            ret = 0;
+        } else {
+            /* Under the lock the arm and the count take. */
+            kspinlock_lock(&intr_attach_slock);
+            ret = atomic_load_explicit(&irq_heir_pid, memory_order_acquire) ==
+                          (int) arg0
+                      ? (int) atomic_load_explicit(&irq_heir_passed,
+                                                   memory_order_relaxed)
+                      : 0;
+            kspinlock_unlock(&intr_attach_slock);
+        }
+        break;
+    case INJECT_OP_VALID_THP: {
+        process_t *prp;
+        thread_t *thp;
+
+        if (arg0 > INT32_MAX) {
+            ret = -EINVAL;
+            break;
+        }
+        if (arg1) {
+            long long noted = atomic_load_explicit(
+                arg1 == INJECT_VALID_THP_CREATE_HELD ? &create_held_valid_thp
+                                                     : &exit_flag_valid_thp,
+                memory_order_acquire);
+
+            ret = noted >= 0 && (uint64_t) noted >> 32 == arg0
+                      ? (int) (noted & 0xffffffff)
+                      : -ENOENT;
+            break;
+        }
+
+        /* The thread soul outlives this RCU-sched section: its reap waits for a
+         * grace period before the free.
+         */
+        prp = lookup_pid_rcu((pid_t) arg0);
+        if (!prp) {
+            ret = -ESRCH;
+        } else {
+            thp = __atomic_load_n(&prp->valid_thp, __ATOMIC_ACQUIRE);
+            ret = thp ? (int) thp->tid + 1 : 0;
+        }
+        rcu_sched_read_unlock();
+        break;
+    }
     case INJECT_OP_EXIT_OVERLAPS:
         ret = (int) atomic_load_explicit(&exit_overlaps, memory_order_relaxed);
         break;
@@ -2203,6 +2464,7 @@ void kext_debug_inject(void *data)
             rcu_sched_read_unlock();
         }
         (void) inject_stall_arm(STALL_VECTOR_GROW, arg0, arg1 >> 32);
+        atomic_store_explicit(&exit_flag_valid_thp, -1, memory_order_release);
         ret = inject_stall_arm(STALL_EXIT_FLAG, arg0, arg1 & 0xffffffffU);
         break;
     case INJECT_OP_STALL_SEND_LEND:
@@ -2228,6 +2490,9 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_STALL_IRQ_TARGET:
         ret = inject_stall_arm(STALL_IRQ_TARGET, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_IRQ_MARK:
+        ret = inject_stall_arm(STALL_IRQ_MARK, arg0, arg1);
         break;
     case INJECT_OP_STALL_IRQ_CLAIM:
         if (arg1 >> 32 > 1 ||
@@ -2452,6 +2717,9 @@ void kext_debug_inject(void *data)
                                        memory_order_acquire);
         else if (arg0 == INJECT_SITE_IRQ_CLAIM_MOVED)
             ret = atomic_load_explicit(&stall_site[STALL_IRQ_CLAIM].done_seen,
+                                       memory_order_acquire);
+        else if (arg0 == INJECT_SITE_IRQ_MARK_WAITED)
+            ret = atomic_load_explicit(&stall_site[STALL_IRQ_MARK].done_seen,
                                        memory_order_acquire);
         else if (arg0 == INJECT_SITE_COPIER_CANCELLED)
             ret = inject_copier_was_cancelled();

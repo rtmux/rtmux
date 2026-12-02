@@ -1383,12 +1383,22 @@ int main(int argc, char *argv[])
         return stdio_exit_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--rlimit-cpu-child"))
         return rlimit_cpu_child();
+    if (argc == 2 && !strcmp(argv[1], "--thread-exit-child"))
+        return thread_exit_child();
+    if (argc == 2 && !strcmp(argv[1], "--thread-exit")) {
+        test_thread_exit();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--exit-heir-child"))
         return exit_heir_child();
     if (argc == 2 && !strcmp(argv[1], "--exit-flag-child"))
         return exit_flag_child();
     if (argc == 2 && !strcmp(argv[1], "--exit-counted-child"))
         return exit_counted_child();
+    if (argc == 2 && !strcmp(argv[1], "--create-window-child"))
+        return create_window_child();
+    if (argc == 2 && !strcmp(argv[1], "--exit-func-child"))
+        return exit_func_child();
     if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-child"))
         return rlimit_inherit_child();
     if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-grandchild"))
@@ -1822,10 +1832,30 @@ int main(int argc, char *argv[])
             test_skip("conn_teardown_window", "two harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--timer-exit-scan")) {
+        timer_exit_scan();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--exit-counted-window")) {
         printf("[exit_counted_window]\n");
         if (exit_counted_window() == TC_EXIT_SKIP)
             test_skip("exit_counted_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--create-window")) {
+        printf("[create_window]\n");
+        if (create_window() == TC_EXIT_SKIP)
+            test_skip("create_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--exit-func-window")) {
+        printf("[exit_func_window]\n");
+        if (exit_func_window() == TC_EXIT_SKIP)
+            test_skip("exit_func_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--timer-target-lifecycle")) {
+        test_timer_target_lifecycle();
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--timer-destroy-window")) {

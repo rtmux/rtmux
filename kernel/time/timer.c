@@ -292,14 +292,11 @@ int kdecl ksys_timer_settime(thread_t *act,
         tip->itime.interval_nsec = in.interval_nsec;
         tip->flags &= (uint8_t) ~RTMUX_TI_EXPIRED;
 
-        /* Set the thread to use for delivery */
-        tip->thread = act;
-
         /* Releases tip->lock before a past-deadline fire is delivered. A
          * destroy that retired the timer since the check above leaves it
          * unarmed: report it gone, as the check would have.
          */
-        if (!timer_activate_unlock(tip)) {
+        if (!timer_activate_unlock(tip, act)) {
             timer_put(act->process, tip);
             return EINVAL;
         }
