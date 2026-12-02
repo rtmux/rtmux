@@ -1655,14 +1655,22 @@ int sched_set_error_while_migrating(void)
  */
 #define CS_BASE 1
 #define CS_SPIN 20
+#define CS_EXPLICIT ((CS_BASE + CS_SPIN) / 2)
 #define CS_LOAN 30
+#define CS_ABOVE (CS_LOAN + 10)
 #define CS_SPIN_MS 1500 /* how long the spinner holds the hart at most */
+
+_Static_assert(CS_BASE < CS_EXPLICIT && CS_EXPLICIT < CS_SPIN &&
+                   CS_LOAN < CS_ABOVE && CS_ABOVE < OBSERVER_PRIO,
+               "explicit priorities must stay in their test ranges");
 
 struct create_start {
     int chid;
     int rc;
+    const pthread_attr_t *attr;
     long create_ms;
     int child_prio, child_base; /* what the new thread runs at once started */
+    int child_policy;
     atomic_int stop;
 };
 
@@ -1685,14 +1693,17 @@ static void *cs_spinner(void *raw)
     return NULL;
 }
 
-/* The loan ends once the creator is running again, so the new thread is back
- * at the base it inherits.
- */
+/* The loan ends before user code, leaving the inherited or explicit base. */
 static void *cs_child(void *raw)
 {
     struct create_start *k = raw;
+    struct sched_param sp;
 
-    k->child_prio = self_prio(&k->child_base);
+    k->child_policy = __sched_get(0, 0, &sp);
+    if (k->child_policy != -1) {
+        k->child_prio = sp.sched_curpriority;
+        k->child_base = sp.sched_priority;
+    }
     return NULL;
 }
 
@@ -1707,7 +1718,7 @@ static void *cs_creator(void *raw)
     if (msg_receive(k->chid, buf, sizeof buf, NULL) != 0)
         return NULL; /* not the notification */
     clock_gettime(CLOCK_MONOTONIC, &a);
-    k->rc = pthread_create(&c, NULL, cs_child, k);
+    k->rc = pthread_create(&c, k->attr, cs_child, k);
     clock_gettime(CLOCK_MONOTONIC, &b);
     k->create_ms = ms_between(&a, &b);
     set_flag(&k->stop);
@@ -1716,14 +1727,47 @@ static void *cs_creator(void *raw)
     return NULL;
 }
 
-static void test_create_starts_at_creator_prio(void)
+/* Zero inherits the base, so only the creation-loan teardown ends the loan.
+ * A nonzero priority requests explicit RR: sched_thread() sets that base
+ * before the teardown, and the child must reach user code at it with no loan
+ * left. Which of the two ends the loan is not observable from here.
+ *
+ * CS_LOAN checks the base write when the requested priority equals the
+ * loan. The explicit policy lands only after the creator is woken, so the
+ * timing check still needs the loan, but a leftover loan at the same value
+ * is invisible: the lower-priority cases check loan removal.
+ * CS_ABOVE checks that the child's effective priority can rise above the
+ * loan at user entry.
+ */
+static void test_create_starts_at_creator_prio(int priority)
 {
-    struct create_start k = {
-        .chid = -1, .rc = -1, .create_ms = -1, .child_prio = -1};
+    struct create_start k = {.chid = -1,
+                             .rc = -1,
+                             .create_ms = -1,
+                             .child_prio = -1,
+                             .child_policy = -1};
     pthread_t creator, spinner;
+    pthread_attr_t attr;
+    struct sched_param sp = {.sched_priority = priority};
     int coid = -1, created = 0, sent = -1;
+    int want = priority ? priority : CS_BASE;
+    int want_policy = priority ? SCHED_RR : SCHED_FIFO;
     char detail[96];
 
+    if (pthread_attr_init(&attr) != EOK) {
+        test_fail("create_start fixture", "pthread_attr_init");
+        return;
+    }
+    if (priority) {
+        if (pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) !=
+                EOK ||
+            pthread_attr_setschedpolicy(&attr, SCHED_RR) != EOK ||
+            pthread_attr_setschedparam(&attr, &sp) != EOK) {
+            test_fail("create_start fixture", "explicit RR attributes");
+            goto out;
+        }
+        k.attr = &attr;
+    }
     if (test_pin_mask(1U) == -1 || chan_open(&k.chid, &coid) == -1) {
         test_fail("create_start fixture", strerror(errno));
         goto out;
@@ -1761,22 +1805,25 @@ out:
         (void) pthread_join(spinner, NULL);
     if (created == 2) {
         snprintf(detail, sizeof detail,
-                 "pthread_create took %ld ms beside a %d ms spinner (rc %d, "
-                 "sent %d)",
-                 k.create_ms, CS_SPIN_MS, k.rc, sent);
+                 "pthread_create took %ld ms beside a %d ms spinner "
+                 "(want %d, rc %d, sent %d)",
+                 k.create_ms, CS_SPIN_MS, want, k.rc, sent);
         check(sent == 0 && k.rc == EOK && k.create_ms >= 0 &&
                   k.create_ms < CS_SPIN_MS / 2,
               "create_start: a new thread runs at its blocked creator's "
               "priority until it starts",
               detail);
-        snprintf(detail, sizeof detail, "new thread at %d, base %d, want %d",
-                 k.child_prio, k.child_base, CS_BASE);
-        check(k.rc == EOK && k.child_prio == CS_BASE &&
-                  k.child_base == CS_BASE,
-              "create_start: the new thread then runs at the base it inherits",
-              detail);
+        snprintf(detail, sizeof detail,
+                 "new thread at %d, base %d, policy %d; want %d, policy %d",
+                 k.child_prio, k.child_base, k.child_policy, want, want_policy);
+        check(
+            k.rc == EOK && k.child_prio == want && k.child_base == want &&
+                k.child_policy == want_policy,
+            "create_start: the child uses its inherited or explicit scheduling",
+            detail);
     }
     chan_close(k.chid, coid);
+    (void) pthread_attr_destroy(&attr);
     (void) test_pin_mask(~0U);
 }
 
@@ -1799,6 +1846,9 @@ void test_prio_loan(void)
     test_loan_ends_for_blocked_server();
     test_loan_ends_at_failed_msg_current();
     test_pending_loan_after_sender_timeout();
-    test_create_starts_at_creator_prio();
+    test_create_starts_at_creator_prio(0);
+    test_create_starts_at_creator_prio(CS_EXPLICIT);
+    test_create_starts_at_creator_prio(CS_LOAN);
+    test_create_starts_at_creator_prio(CS_ABOVE);
     (void) __sched_set(0, 0, policy, &saved);
 }
