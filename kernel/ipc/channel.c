@@ -124,6 +124,21 @@ int kdecl ksys_channel_create(thread_t *act,
      * (vector_grow) and everything below made again.
      */
     chvec_lock = prp ? &prp->vec_slock : &global_channel_slock;
+
+    /* Allocate a channel entry before the lock: a pool that has to grow goes to
+     * the heap allocator, which must not run in the lock's interrupts-off
+     * window. Kept across a grow's retry; every failure frees it into the pool
+     * it came from.
+     */
+    if (!(chp = object_alloc(prp, souls))) {
+        /* Another create may hold the soul for the death channel this one asks
+         * for: report that, as the check under the lock would.
+         */
+        return want_death_chp && prp &&
+                       __atomic_load_n(&prp->death_chp, __ATOMIC_ACQUIRE)
+                   ? EBUSY
+                   : EAGAIN;
+    }
 retry_add:
     kspinlock_lock(chvec_lock);
 
@@ -136,12 +151,8 @@ retry_add:
      */
     if (want_death_chp && prp && prp->death_chp) {
         kspinlock_unlock(chvec_lock);
+        object_free(prp, souls, chp);
         return EBUSY;
-    }
-    /* Allocate a channel entry. */
-    if (!(chp = object_alloc(prp, souls))) {
-        kspinlock_unlock(chvec_lock);
-        return EAGAIN;
     }
 
     /* Per-channel lock — initialized before any field write so that a
@@ -174,23 +185,23 @@ retry_add:
          */
         if ((act->process->flags & RTMUX_FLG_PROC_LOADING) ||
             !(act->process->priv_caps & RTMUX_PRIV_CAP_IPC)) {
-            object_free(prp, souls, chp);
             kspinlock_unlock(chvec_lock);
+            object_free(prp, souls, chp);
             return EPERM;
         }
         if (remote_ipc.prp || remote_ipc.chp) {
-            object_free(prp, souls, chp);
             kspinlock_unlock(chvec_lock);
+            object_free(prp, souls, chp);
             return EAGAIN;
         }
     }
     /* Add the channel to the channels vector. */
     chid = vector_add(chvec, chp, 1);
     if (chid == -1) {
-        object_free(prp, souls, chp);
         kspinlock_unlock(chvec_lock);
         if (vector_grow(chvec, 1, chvec_lock) == 0)
             goto retry_add;
+        object_free(prp, souls, chp);
         return EAGAIN;
     }
 
@@ -242,8 +253,8 @@ retry_add:
                     remote_ipc.prp = NULL;
                     remote_ipc.chp = NULL;
                 }
-                object_free(prp, souls, chp);
                 kspinlock_unlock(chvec_lock);
+                object_free(prp, souls, chp);
                 return EAGAIN;
             }
             gate_cap = global_channel->required_cap;

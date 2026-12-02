@@ -235,35 +235,49 @@ int kdecl ksys_connect_attach(thread_t *act,
     int chid_is_global = 0;
     int prps_pinned = 0;
     int remote = 0;
+    connect_t *spare = NULL; /* a new connection's soul, taken unlocked */
+    int spare_resv = 0;      /* and its disconnect notice's reservation */
+    int short_once = 0;      /* an alloc failed once: search again */
 
-#define CONNECT_ATTACH_RETURN(rc) \
-    do {                          \
-        if (prps_pinned)          \
-            process_unpin(prps);  \
-        return (rc);              \
+    /* A soul taken but not published goes back as it came: never seen by
+     * another hart, it needs none of connect_soul_free's steps.
+     */
+#define CONNECT_ATTACH_RETURN(rc)                     \
+    do {                                              \
+        if (spare)                                    \
+            object_free(prpc, &connect_souls, spare); \
+        if (spare_resv)                               \
+            object_unreserve(&notification_souls);    \
+        if (prps_pinned)                              \
+            process_unpin(prps);                      \
+        return (rc);                                  \
     } while (0)
 
     /* A vector the add found full is grown with every lock dropped
-     * (vector_grow), and the attach made again from the channel lookup on: the
-     * channel may have gone while no lock was held, so it is looked up (and a
-     * global one's capability checked) again, the connection limit checked
-     * again, and the reuse search starts over. The server process stays pinned;
-     * a remote attach gives up if the remote service has changed.
+     * (vector_grow), and a new connection's soul and notice reservation are
+     * taken the same way (no allocation runs under the vec_slocks); then the
+     * attach is made again from the channel lookup on: the channel may have
+     * gone while no lock was held, so it is looked up (and a global one's
+     * capability checked) again, the connection limit checked again, and the
+     * reuse search starts over. The server process stays pinned; a remote
+     * attach gives up if the remote service has changed.
      */
-#define CONNECT_ATTACH_REGROW(gvec, idx, lk)                                \
-    do {                                                                    \
-        if (vector_grow((gvec), (idx), (lk)) != 0)                          \
-            CONNECT_ATTACH_RETURN(EAGAIN);                                  \
-        if (!special && prpc->nfds > prpc->rlimit_vals_soft[RLIMIT_NOFILE]) \
-            CONNECT_ATTACH_RETURN(EMFILE);                                  \
-        cop_master = NULL;                                                  \
-        if (remote) {                                                       \
-            if (remote_ipc.prp != prps || remote_ipc.chp != chp)            \
-                CONNECT_ATTACH_RETURN(EAGAIN);                              \
-            goto common;                                                    \
-        }                                                                   \
-        chp = NULL;                                                         \
-        goto local_again;                                                   \
+#define CONNECT_ATTACH_AGAIN()                                   \
+    do {                                                         \
+        cop_master = NULL;                                       \
+        if (remote) {                                            \
+            if (remote_ipc.prp != prps || remote_ipc.chp != chp) \
+                CONNECT_ATTACH_RETURN(EAGAIN);                   \
+            goto common;                                         \
+        }                                                        \
+        chp = NULL;                                              \
+        goto local_again;                                        \
+    } while (0)
+#define CONNECT_ATTACH_REGROW(gvec, idx, lk)       \
+    do {                                           \
+        if (vector_grow((gvec), (idx), (lk)) != 0) \
+            CONNECT_ATTACH_RETURN(EAGAIN);         \
+        CONNECT_ATTACH_AGAIN();                    \
     } while (0)
 
     /* Locking participants:
@@ -426,6 +440,16 @@ common:
      */
     vec_slocks_lock(prpc, prps);
 
+    /* The connection limit, under the client's vec_slock that every counted
+     * publication below (and the detach's count) holds, so two attaches cannot
+     * both take the last free one. '>' rather than '>=' leaves room for the
+     * proc channel connection, as the check on entry does.
+     */
+    if (!special && prpc->nfds > prpc->rlimit_vals_soft[RLIMIT_NOFILE]) {
+        vec_slocks_unlock(prpc, prps);
+        CONNECT_ATTACH_RETURN(EMFILE);
+    }
+
     /* Per-process chp lookup happens inside the vec_slocks_lock window so it's
      * atomic with the subsequent search/publish steps. Skip when we already
      * resolved chp via the global_channel_slock path above, or via the remote
@@ -516,11 +540,48 @@ common:
         }
     }
 
-    /* Allocate a new conection. */
-    if (!(cop = object_alloc(prpc, &connect_souls))) {
+    /* A new connection. Its soul, and the soul connect_detach will need to tell
+     * a CHF_DISCONNECT server this client is gone (so the notice cannot be lost
+     * to an allocation failure at teardown), are taken with the vec_slocks
+     * dropped: a pool that has to grow goes to the heap allocator, which must
+     * not run in their interrupts-off window. Then the attach is made again
+     * with them in hand.
+     */
+    bool need_resv = !(chp->flags & RTMUX_FLG_CHF_GLOBAL) && !cop_master &&
+                     (chp->flags & RTMUX_FLG_CHF_DISCONNECT) != 0;
+
+    if (!spare || (need_resv && !spare_resv)) {
+        bool shareable = ((uint32_t) kap->flags &
+                          (RTMUX_FLG_COF_NOSHARE | RTMUX_FLG_COF_NETCON)) == 0;
+
         vec_slocks_unlock(prpc, prps);
-        CONNECT_ATTACH_RETURN(ENFILE);
+
+        /* What the allocation is short of may be held by another attach making
+         * the very connection this one could share (a soul the client's
+         * connection limit refuses, or the last notice reservation). Search
+         * once more before giving up: that attach has what it needs and
+         * publishes as soon as it has the locks, so it has usually done so by
+         * then.
+         */
+        if (!spare && !(spare = object_alloc(prpc, &connect_souls))) {
+            if (short_once || !shareable)
+                CONNECT_ATTACH_RETURN(ENFILE);
+            short_once = 1;
+            CONNECT_ATTACH_AGAIN();
+        }
+        if (need_resv && !spare_resv) {
+            if (!object_reserve(&notification_souls)) {
+                if (short_once || !shareable)
+                    CONNECT_ATTACH_RETURN(EAGAIN);
+                short_once = 1;
+                CONNECT_ATTACH_AGAIN();
+            }
+            spare_resv = 1;
+        }
+        CONNECT_ATTACH_AGAIN();
     }
+    cop = spare;
+    spare = NULL;
 
     /* Per-connection lock — initialized before vector_add publishes "cop" to
      * other CPUs, so any observer that finds it via vector_lookup sees a usable
@@ -532,7 +593,7 @@ common:
     /* Add connect to the clients channel vector. */
     if ((coid = vector_add(newvec, cop, kap->index & ~RTMUX_SIDE_CHANNEL)) ==
         -1) {
-        object_free(prpc, &connect_souls, cop);
+        spare = cop; /* kept for the retry */
         vec_slocks_unlock(prpc, prps);
         CONNECT_ATTACH_REGROW(newvec, kap->index & ~RTMUX_SIDE_CHANNEL,
                               &prpc->vec_slock);
@@ -541,7 +602,7 @@ common:
     if ((kap->index & RTMUX_SIDE_CHANNEL) == 0 && !special &&
         (unsigned) coid >= prpc->rlimit_vals_soft[RLIMIT_NOFILE]) {
         vector_rem(newvec, (unsigned) coid);
-        object_free(prpc, &connect_souls, cop);
+        spare = cop;
         vec_slocks_unlock(prpc, prps);
         CONNECT_ATTACH_RETURN(EMFILE);
     }
@@ -569,23 +630,19 @@ common:
             LINK1_BEG(cop_master->next, cop, connect_t);
             kspinlock_unlock(&cop_master->lock);
         } else {
-            /* Reserve the soul connect_detach will need to tell the server this
-             * client is gone, so the notice cannot be lost to an allocation
-             * failure at teardown. Fail the attach instead.
-             */
-            if ((chp->flags & RTMUX_FLG_CHF_DISCONNECT) != 0) {
-                if (!object_reserve(&notification_souls)) {
-                    vector_rem(newvec, (unsigned) coid);
-                    object_free(prpc, &connect_souls, cop);
-                    vec_slocks_unlock(prpc, prps);
-                    CONNECT_ATTACH_RETURN(EAGAIN);
-                }
+            /* The reservation taken above for the disconnect notice. */
+            if (need_resv) {
                 cop->nresv = 1;
+                spare_resv = 0;
             }
             if ((scoid = vector_add(&prps->chancons, cop, 1)) == -1) {
-                connect_unreserve(cop);
+                /* Both kept for the retry (a reservation this channel did not
+                 * need stays held too, until the attach returns).
+                 */
+                if (__atomic_exchange_n(&cop->nresv, 0, __ATOMIC_RELAXED))
+                    spare_resv = 1;
                 vector_rem(newvec, (unsigned) coid);
-                object_free(prpc, &connect_souls, cop);
+                spare = cop;
 
                 unsigned grow_past = prps->chancons.nentries;
 
@@ -625,8 +682,8 @@ common:
             connect_unreserve(cop);
             vector_rem(&prps->chancons, (unsigned) scoid);
             vector_rem(newvec, (unsigned) coid);
-            object_free(prpc, &connect_souls, cop);
             vec_slocks_unlock(prpc, prps);
+            object_free(prpc, &connect_souls, cop);
             CONNECT_ATTACH_RETURN(EINVAL);
         }
         cop->flags |= COF_NETCON;
@@ -651,6 +708,7 @@ common:
     vec_slocks_unlock(prpc, prps);
     CONNECT_ATTACH_RETURN(ENOERROR);
 #undef CONNECT_ATTACH_REGROW
+#undef CONNECT_ATTACH_AGAIN
 #undef CONNECT_ATTACH_RETURN
 }
 
