@@ -57,4 +57,12 @@ struct proc_snap {
 
 int proc_snapshot(pid_t pid, struct proc_snap *s);
 
+/* Log, rate limited, a process-service request refused with ENOSYS for its type
+ * or subtype (dispatch.c).
+ */
+struct _ioserv_context;
+void proc_reject_note(const struct _ioserv_context *ctp,
+                      unsigned type,
+                      unsigned subtype);
+
 #endif
