@@ -48,19 +48,24 @@ enum {
 /* struct _sys_cmd flags */
 #define _SYS_CMD_FLAG_NOSYNC 0x0001 /* shutdown/reboot: skip the sync sweep */
 
-/* Message of _SYS_CONF */
+/* Message of _SYS_CONF. A _CONF_STR get asks for the bytes of the value from
+ * offset on, value of them at most; the reply carries the value's full length
+ * (NUL included) in value and the bytes it copied, which one message bounds,
+ * in chunk. confstr() asks again from where a short chunk ended.
+ */
 struct _sys_conf {
     uint16_t type;
     uint16_t subtype;
     uint32_t cmd;
     int32_t name;
-    int32_t spare;
+    int32_t offset;
     int64_t value;
     /* char                         set_info[] */
 };
 
 struct _sys_conf_reply {
-    uint32_t zero[3];
+    uint32_t chunk;
+    uint32_t zero[2];
     int32_t match;
     int64_t value;
     /* char                         get_info[] */

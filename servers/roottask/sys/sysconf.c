@@ -264,34 +264,58 @@ int roottask_sysconf_msg(ioserv_context_t *ctp, sys_conf_t *msg)
         ENDIAN_SWAP16(&msg->i.subtype);
         ENDIAN_SWAP32(&msg->i.cmd);
         ENDIAN_SWAP32(&msg->i.name);
+        ENDIAN_SWAP32(&msg->i.offset);
         ENDIAN_SWAP64(&msg->i.value);
     }
     switch (msg->i.subtype) {
     case _SYS_SUB_GET:
         if (msg->i.cmd & _CONF_STR) {
             long room = (long) (ctp->msg_max_size - sizeof msg->i);
-            size_t size;
+            char *out = (char *) (&msg->o + 1);
+            long offset = msg->i.offset;
+            size_t size, chunk = 0;
 
-            /* A negative size copies nothing, and so does a miss: value would
-             * still hold the buffer size, i.e. stale receive-buffer bytes. On a
-             * hit value is the full length, which confstr() reports. Fix the
-             * payload length before the reply is byte-swapped.
+            /* A negative size or offset copies nothing, and so does a miss:
+             * value would still hold the buffer size, i.e. stale receive-buffer
+             * bytes. On a hit value is the full length, which confstr()
+             * reports. Fix the payload length before the reply is byte-swapped.
              */
-            size = msg->i.value < 0 || room < 0
+            size = msg->i.value < 0 || room < 0 || offset < 0
                        ? 0
                        : (size_t) min_long(msg->i.value, room);
-            value = (long) size;
-            msg->o.match = _conf_get(roottask_sysconf_table, msg->i.name,
-                                     &value, (char *) (&msg->o + 1));
+            value = offset ? 0 : (long) size;
+            msg->o.match =
+                _conf_get(roottask_sysconf_table, msg->i.name, &value, out);
             if (msg->o.match == -1 || value < 0)
                 value = 0;
+            if (!offset) {
+                chunk = min_size(size, (size_t) value);
+            } else if (size && value > offset) {
+                /* Past the first chunk: take the whole value and copy the part
+                 * asked for. Its length is bounded by what was stored.
+                 */
+                char *whole = malloc((size_t) value);
+                long full = value;
+
+                if (!whole)
+                    return ENOMEM;
+                if (_conf_get(roottask_sysconf_table, msg->i.name, &full,
+                              whole) != -1 &&
+                    full == value) {
+                    chunk = min_size(size, (size_t) (value - offset));
+                    memcpy(out, whole + offset, chunk);
+                }
+                free(whole);
+            }
             msg->o.value = value;
-            size = min_size(size, (size_t) value);
+            msg->o.chunk = (uint32_t) chunk;
+            msg->o.zero[0] = msg->o.zero[1] = 0;
             if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF) {
+                ENDIAN_SWAP32(&msg->o.chunk);
                 ENDIAN_SWAP32(&msg->o.match);
                 ENDIAN_SWAP64(&msg->o.value);
             }
-            return IOSERV_PTR(ctp, &msg->o, sizeof msg->o + size);
+            return IOSERV_PTR(ctp, &msg->o, sizeof msg->o + chunk);
         } else if (msg->i.cmd & _CONF_NUM) {
             value = msg->i.value;
             msg->o.match =

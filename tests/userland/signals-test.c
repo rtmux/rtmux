@@ -612,6 +612,8 @@ static pid_t jc_wait(pid_t pid, int *st, int opts, int ms)
 
     for (int t = 0; t < ms / 10; t++) {
         r = waitpid(pid, st, opts | WNOHANG);
+        if (r < 0 && errno == EINTR)
+            r = 0; /* an interrupted poll spends its turn of the budget */
         if (r != 0)
             return r;
         nap();
@@ -896,21 +898,19 @@ static void jc_sems_drop(void)
 static void test_jobctl_stop(const char *mode, const char *name, int signo)
 {
     int st = 0, ticks;
-    pid_t pid;
-    sem_t *tick;
+    pid_t pid, waited = -1;
+    sem_t *tick = SEM_FAILED;
 
     jc_sems_create();
     pid = jc_spawn(mode, 0);
     if (pid < 0 || !kill_wait_sem("jcready", JC_IDX, JC_WAIT_MS)) {
         test_fail(name, "child did not start");
-        jc_sems_drop();
-        return;
+        goto out;
     }
     tick = kill_sem("jctick", JC_IDX, 0);
     if (tick == SEM_FAILED) {
         test_fail(name, "tick semaphore");
-        jc_sems_drop();
-        return;
+        goto out;
     }
     nap();
     nap();
@@ -952,18 +952,30 @@ static void test_jobctl_stop(const char *mode, const char *name, int signo)
         /* A stopped process still dies to SIGKILL. */
         check(kill(pid, SIGSTOP) == 0 &&
                   jc_wait(pid, &st, WUNTRACED, JC_WAIT_MS) == pid &&
-                  WIFSTOPPED(st),
-              "jobctl stop again", "a continued process stops again");
-        (void) kill(pid, SIGKILL);
-        check(jc_wait(pid, &st, 0, JC_WAIT_MS) == pid && !WIFSTOPPED(st),
+                  WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP,
+              "jobctl stop again", "waitpid must report SIGSTOP after the continue");
+        int rc = kill(pid, SIGKILL);
+        waited = jc_wait(pid, &st, 0, JC_WAIT_MS);
+        check(rc == 0 && waited == pid &&
+                  WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL,
               "jobctl SIGKILL ends a stopped process",
               "the stopped process must be reaped, not stay stopped");
     } else {
         kill_post("jcstop", JC_IDX);
-        check(jc_wait(pid, &st, 0, JC_WAIT_MS) == pid && WIFEXITED(st),
-              "jobctl child exits", "the child must exit once told to");
+        waited = jc_wait(pid, &st, 0, JC_WAIT_MS);
+        check(waited == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+              "jobctl child exits", "the child must exit with status zero");
     }
-    (void) sem_close(tick);
+out:
+    if (pid > 0 && waited != pid) {
+        if (jc_wait(pid, &st, 0, 10) == 0) {
+            (void) kill(pid, SIGKILL);
+            if (jc_wait(pid, &st, 0, JC_WAIT_MS) != pid)
+                test_fail(name, "child cleanup timed out or waitpid failed");
+        }
+    }
+    if (tick != SEM_FAILED)
+        (void) sem_close(tick);
     jc_sems_drop();
 }
 
@@ -1258,11 +1270,16 @@ static void test_jobctl_authority(void)
     jc_sems_drop();
 }
 
-static void test_jobctl(void)
+void test_jobctl_stop_continue(void)
 {
     test_jobctl_stop("spin", "jobctl SIGTSTP stops, waitpid(WUNTRACED)", SIGTSTP);
     test_jobctl_stop("spinhard", "jobctl SIGSTOP stops a blocked process",
                      SIGTSTP);
+}
+
+static void test_jobctl(void)
+{
+    test_jobctl_stop_continue();
     test_jobctl_handler();
     test_jobctl_authority();
     test_jobctl_tty();

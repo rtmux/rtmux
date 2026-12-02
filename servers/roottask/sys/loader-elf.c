@@ -146,6 +146,31 @@ struct interp_seg {
     int phdr;
 };
 
+/* Entries the spawn loader appends to the aux vector after elf_load returns
+ * (AT_RTMUX_SIGMASK, AT_RTMUX_SIGIGN and AT_EXEFILE, proc-loader.c); the vector
+ * has AT_NUM + 1 slots and its last holds AT_NULL.
+ */
+#define AUX_LOADER_TAIL 3
+
+/* Append one aux entry at *auxv, leaving room for the spawn loader's tail and
+ * the AT_NULL that ends the vector.
+ *
+ * Return value: EOK, or ENOEXEC when the image would overrun the vector (a
+ * header repeated over and over).
+ */
+static int aux_put(const struct loader_startup *lsp,
+                   auxv_t **auxv,
+                   long type,
+                   long val)
+{
+    if (*auxv >= lsp->aux + AT_NUM - AUX_LOADER_TAIL)
+        return ENOEXEC;
+    (*auxv)->a_type = type;
+    (*auxv)->a_un.a_val = val;
+    (*auxv)++;
+    return EOK;
+}
+
 /* The most file bytes between two PT_LOADs that one read still spans: they go
  * to image_gap, which nothing reads, so concurrent loaders may share it.
  */
@@ -684,25 +709,18 @@ int elf_load(int fd,
         }
 
         case PT_PHDR:
-            if (auxv) {
-                auxv->a_type = AT_PHDR;
-                auxv->a_un.a_ptr = (void *) (uintptr_t) phdr->p_vaddr;
-                auxv++;
-                auxv->a_type = AT_PHENT;
-                auxv->a_un.a_val = ehdr.e_phentsize;
-                auxv++;
-                auxv->a_type = AT_PHNUM;
-                auxv->a_un.a_val = (long) (phdr->p_memsz / ehdr.e_phentsize);
-                auxv++;
-            }
+            if (auxv && (aux_put(lsp, &auxv, AT_PHDR, (long) phdr->p_vaddr) ||
+                         aux_put(lsp, &auxv, AT_PHENT, ehdr.e_phentsize) ||
+                         aux_put(lsp, &auxv, AT_PHNUM,
+                                 (long) (phdr->p_memsz / ehdr.e_phentsize))))
+                return ENOEXEC;
             break;
 
         case PT_INTERP:
             if (auxv) {
                 interp = (char *) (uintptr_t) phdr->p_vaddr;
-                auxv->a_type = AT_ENTRY;
-                auxv->a_un.a_fcn = (void (*)(void))(uintptr_t) ehdr.e_entry;
-                auxv++;
+                if (aux_put(lsp, &auxv, AT_ENTRY, (long) ehdr.e_entry))
+                    return ENOEXEC;
             }
             break;
 
@@ -771,14 +789,9 @@ int elf_load(int fd,
                 }
             }
         }
-        if (seg[text_seg].reloc != seg[data_seg].reloc) {
-            auxv->a_type = AT_DATA;
-            auxv->a_un.a_ptr = (void *) seg[data_seg].addr;
-            auxv++;
-        }
-        auxv->a_type = AT_PAGESZ;
-        auxv->a_un.a_val = root_vm_ops.pagesize;
-        auxv++;
+        if (seg[text_seg].reloc != seg[data_seg].reloc &&
+            aux_put(lsp, &auxv, AT_DATA, (long) seg[data_seg].addr))
+            return ENOEXEC;
 
         root_trace("elf_load: interp=%s\n", interp);
 
@@ -1007,19 +1020,13 @@ int elf_load(int fd,
             }
         }
 
-        auxv->a_type = AT_BASE;
-        auxv->a_un.a_ptr = (void *) base_addr;
-        auxv++;
-
-        /* Stuff the aux vector with the DEVICE/INODE of the interpreter */
-        auxv->a_type = AT_INTP_DEVICE;
-        auxv->a_un.a_val = interpstat.st_dev;
-        auxv++;
-        auxv->a_type = AT_INTP_INODE;
-        auxv->a_un.a_val = (long) interpstat.st_ino;
-        auxv++;
-
         close(fd2);
+
+        /* The interpreter's base and the DEVICE/INODE it was loaded from. */
+        if (aux_put(lsp, &auxv, AT_BASE, (long) base_addr) ||
+            aux_put(lsp, &auxv, AT_INTP_DEVICE, (long) interpstat.st_dev) ||
+            aux_put(lsp, &auxv, AT_INTP_INODE, (long) interpstat.st_ino))
+            return ENOEXEC;
 
         lsp->start_ip = ehdr.e_entry + (uintptr_t) base_reloc;
         root_trace(
@@ -1029,7 +1036,10 @@ int elf_load(int fd,
             (void *) base_reloc, (void *) base_addr);
     }
 
+    /* Every image, static or dynamic, gets the page size once. */
     if (auxv) {
+        if (aux_put(lsp, &auxv, AT_PAGESZ, (long) root_vm_ops.pagesize))
+            return ENOEXEC;
         auxv->a_type = AT_NULL;
         auxv->a_un.a_val = 0;
     }

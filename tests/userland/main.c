@@ -1505,6 +1505,10 @@ int main(int argc, char *argv[])
         return rlimit_cpu_child();
     if (argc == 2 && !strcmp(argv[1], "--thread-exit-child"))
         return thread_exit_child();
+    if (argc == 2 && !strcmp(argv[1], "--jobctl-stop-continue")) {
+        test_jobctl_stop_continue();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--thread-exit")) {
         test_thread_exit();
         return finish(1);

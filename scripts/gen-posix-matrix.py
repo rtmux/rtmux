@@ -1028,6 +1028,10 @@ SYS_CONF_EVIDENCED = {
         ("userland/utils/toolbox.c", "fdatasync(fd)"),
         ("servers/lkl-fsd/main.c", "lkl_sys_fsync"),
     ],
+    "JOB_CONTROL": [
+        ("tests/userland/signals-test.c", "void test_jobctl_stop_continue"),
+        ("tests/userland/sysconf-test.c", "SC_EXACT(_SC_JOB_CONTROL"),
+    ],
     "SYNCHRONIZED_IO": [
         ("userland/init", "/bin/sync /fs/root/copy.txt"),
         ("userland/utils/toolbox.c", "fdatasync(fd)"),

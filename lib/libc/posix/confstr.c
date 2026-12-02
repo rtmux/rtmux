@@ -12,25 +12,53 @@
 #include <sys/sysmsg.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <minmax.h>
 
+/* Ask roottask for the value of name: *value is the size of str on entry and
+ * the value's full length (NUL included) on return. One reply carries what fits
+ * a message, so a longer value is fetched in further requests, each from where
+ * the bytes so far end, until str holds min(*value, length) bytes. A value
+ * whose length changes between requests is read again from the start, a few
+ * times at most; one that never reads whole is reported as no value.
+ */
 static int _confstr_get(int name, long *value, char *str)
 {
+    long size = *value, got = 0, total = -1;
+    int restarts = 4, changed;
     sys_conf_t msg;
     iov_t iov[2];
 
-    msg.i.type = _SYS_CONF;
-    msg.i.subtype = _SYS_SUB_GET;
-    msg.i.cmd = _CONF_STR;
-    msg.i.name = name;
-    msg.i.value = *value;
-    SETIOV(iov + 0, &msg.o, sizeof msg.o);
-    SETIOV(iov + 1, str, *value);
-    if (msg_sendvnc_r(ROOTTASK_COID, (iov_t *) &msg.i, -(ssize_t) sizeof msg.i,
-                      iov, 2)) {
-        return -1;
+    for (;;) {
+        msg.i.type = _SYS_CONF;
+        msg.i.subtype = _SYS_SUB_GET;
+        msg.i.cmd = _CONF_STR;
+        msg.i.name = name;
+        msg.i.offset = (int32_t) got;
+        msg.i.value = size - got;
+        SETIOV(iov + 0, &msg.o, sizeof msg.o);
+        SETIOV(iov + 1, str ? str + got : NULL, (size_t) (size - got));
+        if (msg_sendvnc_r(ROOTTASK_COID, (iov_t *) &msg.i,
+                          -(ssize_t) sizeof msg.i, iov, 2)) {
+            return -1;
+        }
+        if (msg.o.match == -1)
+            return -1;
+        changed = got && msg.o.value != total;
+        total = msg.o.value;
+        if (changed) {
+            if (--restarts == 0)
+                return -1;
+            got = 0;
+            continue;
+        }
+        got += min_long((long) msg.o.chunk, size - got);
+        if (got >= size || got >= total)
+            break;
+        if (!msg.o.chunk || got > INT32_MAX)
+            return -1;
     }
 
-    *value = msg.o.value;
+    *value = total;
     return msg.o.match;
 }
 

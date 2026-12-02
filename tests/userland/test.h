@@ -75,6 +75,7 @@ void test_env(void);
 void test_malloc_stats(void);
 int env_expect_child(const char *assignment);
 void test_signals(void);
+void test_jobctl_stop_continue(void);
 void test_vfs(void);
 void test_native_file_io(void);
 void test_native_io_boundaries(void);
