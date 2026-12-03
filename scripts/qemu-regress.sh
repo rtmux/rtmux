@@ -40,6 +40,7 @@ KEEP_LOGS=$GDB_ON_TIMEOUT
 REQUIRE_SUPPORTED=0
 DISK_SUITE=0
 NVME_SMOKE=0
+IDLES_AT_LOGIN=0 # boot modes that idle at login: (set per mode below)
 STRESS=0
 DIFFERENTIAL=0
 NET_LOG_DIFF=0
@@ -676,6 +677,8 @@ Options:
                     the kernel must say so and start init, and dev-nvme's
                     interrupt attach must fail with EINVAL),
                     interactive-smoke, boot,
+                    boot-reserve (check a 4 GiB reservation, the only aligned
+                    span in a fragmented bank, and oversized -R arguments),
                     lkl-host-selftest, lkl-fsd-crash, lkl-fsd-tree,
                     lkl-fsd-tree-split (pins lkl-measure load to CPU1 and the
                     native RT probe to CPU0), lkl-fsd-tree-isolated (also pins
@@ -1467,6 +1470,44 @@ check_fdt_cpu_status()
         return 1
     fi
     FDT_CPU_SEEN="$seen"
+}
+
+# Keep early workspace below the initrd, then split the bank immediately
+# before the only usable 128 MiB boundary. The aligned upper gap is smaller.
+patch_boot_reserve_dts()
+{
+    sed '/^\/dts-v1\/;/a\
+/memreserve/ 0x8a800000 0x1000;\
+/memreserve/ 0x87fff000 0x1000;' "$1" >"$2"
+}
+
+# check_boot_reserve LOG SIZE [START] matches a reserved asinfo entry.
+# The entry names its string by offset, which -Sstrings prints as [off]'name'.
+check_boot_reserve()
+{
+    local size="$2" start="${3:-}" off line s e
+
+    if [ -n "$start" ]; then
+        require_log_patterns "$1" "fragmented RAM fixture" \
+            'fdt: reserved /memreserve/ \[8a800000\.\.8a801000\)' \
+            'fdt: reserved /memreserve/ \[87fff000\.\.88000000\)' || return 1
+    fi
+    off="$(grep -aoE "\[[0-9]+\]'reserved'" "$1" | head -n 1 | tr -dc '0-9')"
+    if [ -z "$off" ]; then
+        echo "  FAIL     ${MODE} the strings section has no 'reserved'"
+        return 1
+    fi
+    while read -r line; do
+        [[ $line =~ \)\ ([0-9a-f]+)-([0-9a-f]+)\  ]] || continue
+        s="${BASH_REMATCH[1]}" e="${BASH_REMATCH[2]}"
+        (( 0x$e - 0x$s + 1 == size )) || continue
+        [[ -z $start ]] || (( 0x$s == start )) || continue
+        echo "  PASS     ${MODE} reserved [${s}..${e}]"
+        return 0
+    done < <(grep -aE "\) [0-9a-f]+-[0-9a-f]+ o:.* n:${off}[[:space:]]*\$" "$1" | tr -d '\r')
+    echo "  FAIL     ${MODE} missing expected reserved asinfo entry (name offset ${off})"
+    grep -aE '\) [0-9a-f]+-[0-9a-f]+ o:' "$1" | tail -n 40
+    return 1
 }
 
 mode_needs_lkl_ext4_seed()
@@ -2342,12 +2383,22 @@ case "$MODE" in
         apply_timeout_scale
         exec "$SCRIPT_DIR/check-version-skew.sh" --timeout "$TIMEOUT"
         ;;
-    boot)
+    boot|boot-reserve)
         BEGIN_MARKER='Mounting '
         PASS_MARKER='^login:'
         PASS_GREP=-E
         FAIL_MARKER='*** /usr unavailable'
         MODE_ARG=''
+        IDLES_AT_LOGIN=1
+        # boot-reserve: a reservation of 4 GiB or more must not be cut to 32
+        # bits. Boot with 8 GiB of RAM and -R4G, have the kernel print its
+        # asinfo and strings (-vvv -Sasinfo -Sstrings), and require a reserved
+        # entry of exactly 4 GiB (check_boot_reserve).
+        if [ "$MODE" = boot-reserve ]; then
+            export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-snapshot"
+            export EMU_MEM_MB=8192
+            export EMU_EXTRA_CMDLINE="-T -vvv -Sasinfo -Sstrings -R4G"
+        fi
         ;;
     boot-guard-split)
 
@@ -2363,6 +2414,7 @@ case "$MODE" in
         PASS_GREP=-E
         FAIL_MARKER='*** /usr unavailable'
         MODE_ARG=''
+        IDLES_AT_LOGIN=1
         export EMU_MEM_MB=512
         ;;
     pci-nvme-smoke)
@@ -3165,6 +3217,7 @@ check_hang_inject_dump()
     return 1
 }
 
+# run_one INDEX [RESERVED_SIZE [RESERVED_START]]
 run_one()
 {
     local idx="$1"
@@ -3244,7 +3297,7 @@ s = socket.socket()
 s.bind(("127.0.0.1", 0))
 print(s.getsockname()[1])' 2>/dev/null) ||
             gdb_port=
-        [ -n "$gdb_port" ] || gdb_port=$((20000 + ($$ % 20000) + idx))
+        [ -n "$gdb_port" ] || gdb_port=$((20000 + ($$ % 20000) + ${idx%%-*}))
         cmd+=("-gdb-live=${gdb_port}")
         wrap_timeout=$((TIMEOUT + HANG_DUMP_S + 20)) # headroom for the dump
 
@@ -3424,13 +3477,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         rc=0
     fi
 
-    # boot, boot-guard-split and pci-nvme-smoke never exit the guest (they idle
-    # at login:), so a timeout (rc=124) is expected once the pass marker is in
-    # the log; tolerate it for all three and fall through to the login-in-log
-    # check below.
+    # boot, boot-guard-split, boot-reserve and pci-nvme-smoke never exit the
+    # guest (they idle at login:), so a timeout (rc=124) is expected once the
+    # pass marker is in the log; tolerate it for them and fall through to the
+    # login-in-log check below.
     if [ "$rc" -ne 0 ] &&
-       { { [ "$MODE" != "boot" ] && [ "$MODE" != "boot-guard-split" ] &&
-           [ "$NVME_SMOKE" -ne 1 ]; } ||
+       { { [ "$IDLES_AT_LOGIN" -ne 1 ] && [ "$NVME_SMOKE" -ne 1 ]; } ||
          [ "$rc" -ne 124 ]; }; then
         if [ "$rc" -eq 124 ]; then
             echo "  FAIL     ${MODE} timed out after ${TIMEOUT}s"
@@ -3597,8 +3649,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             ;;
     esac
 
-    if [ "$MODE" = "boot" ] || [ "$MODE" = "boot-guard-split" ] ||
-       [ "$NVME_SMOKE" -eq 1 ]; then
+    if [ "$IDLES_AT_LOGIN" -eq 1 ] || [ "$NVME_SMOKE" -eq 1 ]; then
         if grep -q 'login:.*romfs:' "$log"; then
             echo "  FAIL     ${MODE} log interleaves login prompt with romfs mount output"
             grep -n 'login:.*romfs:' "$log" | tail -n 5
@@ -3809,6 +3860,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
 
     if [ "$MODE" = "fdt-reserved-memory" ]; then
         check_fdt_resv "$log" || return 1
+    fi
+
+    if [ "$#" -gt 1 ]; then
+        check_boot_reserve "$log" "${@:2}" || return 1
     fi
 
     case "$MODE" in
@@ -4248,6 +4303,41 @@ i=1
 INVALID_RUNS=0
 FDT_CPU_BASE_OPTS="${EMU_QEMU_OPTS:-}"
 while [ "$i" -le "$REPEAT" ]; do
+    if [ "$MODE" = "boot-reserve" ]; then
+        run_one "$i" $((1 << 32)) || exit 1
+
+        for reserve_arg in -R512M -R17179869184G -R4K,17179869184G; do
+            (
+                export EMU_MEM_MB=256 EMU_EXTRA_CMDLINE="$reserve_arg"
+                IDLES_AT_LOGIN=0
+                BAD_RE="$RTMUX_FATAL_RE|$RTMUX_SETUP_RE"
+                BEGIN_MARKER="size suffix overflows physical address range"
+                if [ "$reserve_arg" = "-R512M" ]; then
+                    BEGIN_MARKER="reserve_ram: -R asks for 20000000 bytes, more than"
+                fi
+                PASS_MARKER="=== END CRASH DUMP ==="
+                PASS_GREP=-F
+                FAIL_MARKER="Startup complete, entering kernel"
+                run_one "$i$reserve_arg"
+            ) || exit 1
+        done
+
+        # Last: without dtc this leaves the mode, after the cases above ran.
+        if [ -z "$FDT_RESV_DTB" ]; then
+            FDT_RESV_DTB="$(mktemp /tmp/rtmux-boot-reserve.XXXXXX)"
+            FDT_RESV_DTS="$(mktemp /tmp/rtmux-boot-reserve.XXXXXX)"
+            build_patched_dtb "$FDT_RESV_DTB" "$FDT_RESV_DTS" patch_boot_reserve_dts ||
+                fixture_unsupported "cannot build aligned reservation fixture"
+        fi
+        (
+            export EMU_MEM_MB=256
+            export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-dtb $FDT_RESV_DTB"
+            export EMU_EXTRA_CMDLINE="-T -vvv -Sasinfo -Sstrings -R1048575,128M"
+            run_one "$i-aligned" $((1 << 20)) 0x88000000
+        ) || exit 1
+        i=$((i + 1))
+        continue
+    fi
     if [ "$MODE" = "fdt-cpu-status" ]; then
         FDT_CPU_SEEN=
         for placement in first last; do

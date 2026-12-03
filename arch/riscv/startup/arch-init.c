@@ -447,8 +447,6 @@ void init_hwinfo(void)
  */
 void init_qtime(void)
 {
-    extern uint32_t rtc_boot_time;
-
     set_syspage_section(&lsp.qtime, sizeof(struct qtime_entry));
     systime_t *qtp = lsp.qtime.p;
     memset(qtp, 0, sizeof(*qtp));
@@ -466,7 +464,7 @@ void init_qtime(void)
 
     if (rtc_boot_time) {
         qtp->boot_time = rtc_boot_time;
-        kprintf("%s: boot_time=%u (Unix epoch)\n", __func__, qtp->boot_time);
+        kprintf("%s: boot_time=%lu (Unix epoch)\n", __func__, qtp->boot_time);
     }
 
     LOGF_I("%s: cycles_per_sec=%lu timer_rate=%lu intr=%ld\n", __func__,
