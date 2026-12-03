@@ -63,11 +63,26 @@ suite() {
     suite_at /bin/syscall_testing "$@"
 }
 
+if test "$rtmux_run" = "loan-privatize"; then
+    echo "RTMux loan-privatize: BEGIN"
+    /bin/pipe &
+    result=PASS
+    waitfor /dev/pipe 10 || result=FAIL
+    suite --held-loan-move || result=FAIL
+    suite --cow-privatize-failure || result=FAIL
+    suite --fresh-privatizations || result=FAIL
+    echo "RTMux loan-privatize: $result"
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
 # Focused page-table and page-zero fault-injection regressions.
 if test "$rtmux_run" = "pte-partial"; then
     echo "RTMux pte-partial: BEGIN"
     /bin/pipe &
-    if waitfor /dev/pipe 10 && /bin/syscall_testing --pte-partial-map; then
+    if waitfor /dev/pipe 10 && /bin/syscall_testing --pte-partial-map &&
+        /bin/syscall_testing --fresh-privatizations; then
         echo "RTMux pte-partial: PASS"
     else
         echo "RTMux pte-partial: FAIL"
@@ -290,6 +305,7 @@ if test "$rtmux_run" = "debug-inject"; then
     # A message send held between queueing and its lend must not lend once
     # its request has been received.
     stage suite --send-lend-window
+    stage suite --held-loan-move
     # A continue that lands while a thread is taking its stop must not be lost.
     stage suite --stop-continue-window
     stage suite --sync-kill-handoff

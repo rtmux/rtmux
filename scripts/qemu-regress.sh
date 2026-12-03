@@ -614,6 +614,7 @@ Options:
                     "version skew:" line),
                     rt-check-instr (rt-check with CONFIG_INSTRUMENTATION=y),
                     debug-inject (CONFIG_DEBUG_INJECT=y; stall hart 1 for 3 s),
+                    loan-privatize (held channel loan and fresh private mappings),
                     pte-partial (focused page-table, alias and zero-failure tests),
                     reply-claim (focused message claim and wake tests; CPUS>=4),
                     long-send-destroy (only reply-claim's
@@ -1971,14 +1972,18 @@ case "$MODE" in
             exit 2
         fi
         ;;
-    pte-partial)
-        BEGIN_MARKER="RTMux pte-partial: BEGIN"
-        PASS_MARKER="RTMux pte-partial: PASS"
-        FAIL_MARKER="RTMux pte-partial: FAIL"
-        MODE_ARG="rtmux.run=pte-partial"
+    pte-partial|loan-privatize)
+        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
+        PASS_MARKER="RTMux ${MODE}: PASS"
+        FAIL_MARKER="RTMux ${MODE}: FAIL"
+        MODE_ARG="rtmux.run=${MODE}"
         NEEDS_DEBUG_INJECT=1
         [ -n "${CPUS:-}" ] || CPUS=4
         export CPUS
+        if [ "$MODE" = "loan-privatize" ] && [ "$CPUS" -lt 3 ]; then
+            echo "qemu-regress: loan-privatize needs CPUS >= 3" >&2
+            exit 2
+        fi
         ;;
     reply-claim|long-send-destroy)
         BEGIN_MARKER="RTMux ${MODE}: BEGIN"
@@ -3777,6 +3782,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         }
     fi
 
+    if [ "$MODE" = "loan-privatize" ]; then
+        require_log_patterns "$log" "held loan and private mappings" \
+            "^  PASS  a held raise for A preserves C's pending priority[[:space:]]*$" \
+            '^  PASS  a failed cow undo split retains the requested protection[[:space:]]*$' \
+            '^  PASS  1000 fresh unlinked shm copies preserve the reader[[:space:]]*$' || return 1
+    fi
     if [ "$MODE" = "pte-partial" ]; then
         require_log_patterns "$log" "page-table and alias tests" \
             '^  PASS  page zero rejects malformed numeric arguments[[:space:]]*$' \

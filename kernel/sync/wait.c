@@ -567,6 +567,8 @@ void rdecl channel_lend_pending(channel_t *chp, unsigned pending, bool walk)
         if (thread_pend_prio(thp) >= pending)
             continue;
 
+        inject_loan_match_window(chp);
+
         /* The send may have been received since it was queued, and the receive
          * reset the loan under chp->lock. Raise under that lock too, and only
          * as far as the queue still asks, so a loan for what is gone is never

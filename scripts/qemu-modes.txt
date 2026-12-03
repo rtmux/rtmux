@@ -61,6 +61,7 @@ lkl-netd-restart
 lkl-netd-revoke
 lkl-netd-stale
 loader-negative
+loan-privatize    # waived: debug-inject runs the held loan and copy failure checks; pte-partial runs the 1000 fresh copies
 lock-debug
 logger-restart
 long-send-destroy    # waived: reply-claim runs the same channel teardown checks in CI

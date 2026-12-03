@@ -1870,6 +1870,7 @@ static void test_notification_foreign_cap(void)
 struct lend_window {
     int chid, coid;
     pthread_t server, bystander;
+    struct stall_watch *watch;
     atomic_int primed, go, took, done;
     atomic_int reply;    /* the send lend case: the server may reply */
     atomic_int unpinned; /* a thread of the case could not take its hart */
@@ -1940,9 +1941,16 @@ static void *lend_sender(void *arg)
 
     if (test_pin_mask(LEND_SENDER_MASK) != 0) {
         atomic_store(&w->unpinned, 1);
+        if (w->watch)
+            stall_watch_release(w->watch);
         return NULL; /* send_rc stays -1 and no hold is taken */
     }
     (void) lend_set_fifo(LEND_SENDER_PRIO);
+    /* Start the bounded poll once the sender is ready to enter the syscall. */
+    if (w->watch && stall_watch_go(w->watch) != 0) {
+        stall_watch_release(w->watch);
+        return NULL;
+    }
     w->send_start_ns = mono_ns();
     errno = 0;
     w->send_rc = msg_send_notification(
@@ -2590,6 +2598,80 @@ static int move_curprio(void)
     struct sched_param sp;
 
     return __sched_get(0, 0, &sp) == -1 ? -1 : sp.sched_curpriority;
+}
+
+static bool move_to_empty(int chid)
+{
+    struct _notification n;
+    test_receive_within(1000000ULL);
+    return msg_receive_notification(chid, &n, sizeof n, NULL) == -1 &&
+           errno == ETIMEDOUT;
+}
+
+void held_loan_move(void)
+{
+    enum { C_PRIO = 14 };
+    struct stall_watch watch = {.pid = -1};
+    struct lend_window w = {.chid = -1, .coid = -1, .send_rc = -1, .watch = &watch};
+    struct sched_param before;
+    char pid[24], chid[16], why[160];
+    int b = -1, c = -1, coid_c = -1, during = -1, after = -1;
+    int policy = __sched_get(0, 0, &before);
+    pthread_t sender;
+    bool entered = false, moved = false;
+    uint64_t moved_at = 0;
+
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    if (policy < 0 || test_pin_mask(LEND_SERVER_MASK) ||
+        lend_set_fifo(MOVE_BASE) != EOK ||
+        !test_chan_open(0, &w.chid, &w.coid) ||
+        (b = channel_create(0)) == -1 || !test_chan_open(0, &c, &coid_c) ||
+        !move_to_empty(w.chid)) {
+        test_fail("held loan move fixture", "could not serve A");
+        goto out;
+    }
+    snprintf(chid, sizeof chid, "%d", w.chid);
+    if (inject_run("stall-loan-match", pid, chid) != 0 ||
+        stall_watch_start_spin(&watch, "loan-match") != 0 ||
+        pthread_create(&sender, NULL, lend_sender, &w) != 0) {
+        test_fail("held loan move fixture", "could not start sender or watcher");
+        goto out;
+    }
+    entered = stall_watch_entered(&watch);
+    moved = entered && move_to_empty(b) && move_to_empty(c) &&
+            msg_send_notification(coid_c, C_PRIO, LEND_CODE, 3) == EOK;
+    during = move_curprio();
+    moved_at = mono_ns();
+    if (entered)
+        stall_watch_release(&watch);
+    (void) pthread_join(sender, NULL);
+    after = move_curprio();
+    bool released = inject_run("site-status", "loan-match-released", NULL) == 0;
+    snprintf(why, sizeof why, "held %d, released %d, moved %d, A send %d, C priority %d -> %d",
+             entered, released, moved, w.send_rc, during, after);
+    printf("  INFO  held loan move: %s\n", why);
+    if (!entered)
+        printf("  INFO  loan-match post-send site-status rc %d (0 taken, 3 untaken)\n",
+               inject_run("site-status", "loan-match", NULL));
+    check(moved && w.send_rc == EOK && during == C_PRIO && after == C_PRIO &&
+              released && w.send_start_ns <= moved_at && moved_at <= w.send_end_ns,
+          "a held raise for A preserves C's pending priority", why);
+out:
+    stall_watch_finish(&watch);
+    (void) inject_run("stall-loan-match", DISC_PID_NONE, "1");
+    if (w.coid != -1)
+        (void) __connect_detach((uint64_t) w.coid);
+    if (coid_c != -1)
+        (void) __connect_detach((uint64_t) coid_c);
+    if (w.chid != -1)
+        (void) channel_destroy(w.chid);
+    if (b != -1)
+        (void) channel_destroy(b);
+    if (c != -1)
+        (void) channel_destroy(c);
+    if (policy >= 0)
+        (void) __sched_set(0, 0, policy, &before);
+    (void) test_pin_mask(~0U);
 }
 
 static void test_pending_loan_moves_with_channel(void)

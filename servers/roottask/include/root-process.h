@@ -8,6 +8,7 @@
 #ifndef _ROOTTASK_ROOT_PROCESS_H
 #define _ROOTTASK_ROOT_PROCESS_H
 
+#include <generated/autoconf.h>
 #include <pthread.h>
 #include <sys/types.h>
 #include <sys/siginfo.h>
@@ -70,20 +71,24 @@ enum root_cleanup {
  * path.
  */
 typedef struct root_process_entry {
-    pid_t pid;                            /* full pid; 0 = slot free */
-    pid_t parent_pid;                     /* parent at spawn; stale once
-                                           * the kernel reparents the child,
-                                           * so only a fallback for
-                                           * root_proc_lock_parent
-                                           */
-    struct proc_mux_lock *lock;           /* roottask-side process mux —
-                                           * lazily allocated by acquire_lock
-                                           * (see servers/roottask/sys/support.c).
-                                           * Was process_t.lock; moved here
-                                           * because the lock state is purely
-                                           * roottask-managed and the kernel
-                                           * never observes it.
-                                           */
+    pid_t pid;                  /* full pid; 0 = slot free */
+    pid_t parent_pid;           /* parent at spawn; stale once
+                                 * the kernel reparents the child,
+                                 * so only a fallback for
+                                 * root_proc_lock_parent
+                                 */
+    struct proc_mux_lock *lock; /* roottask-side process mux —
+                                 * lazily allocated by acquire_lock
+                                 * (see servers/roottask/sys/support.c).
+                                 * Was process_t.lock; moved here
+                                 * because the lock state is purely
+                                 * roottask-managed and the kernel
+                                 * never observes it.
+                                 */
+#ifdef CONFIG_DEBUG_INJECT
+    unsigned privatize_frees;
+    unsigned fail_undo_split;
+#endif
     struct node_entry *root;              /* roottask namespace root dir */
     struct node_entry *cwd;               /* roottask namespace current dir */
     struct vector_entry *events;          /* proc_event vector */

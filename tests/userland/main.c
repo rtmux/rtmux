@@ -1564,6 +1564,10 @@ int main(int argc, char *argv[])
                       "three harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--held-loan-move")) {
+        held_loan_move();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--send-lend-window")) {
         printf("[send_lend_window]\n");
         if (send_lend_window() == TC_EXIT_SKIP)
@@ -2045,6 +2049,10 @@ int main(int argc, char *argv[])
         printf("[anon_map_failure]\n");
         if (anon_map_failure() == TC_EXIT_SKIP)
             test_skip("anon_map_failure", "fault injection unavailable");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--fresh-privatizations")) {
+        fresh_privatizations();
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--cow-privatize-failure")) {

@@ -291,6 +291,7 @@ static struct {
     [STALL_EXIT_HEIR] = {.pid = -1},
     [STALL_EXIT_FLAG] = {.pid = -1},
     [STALL_VECTOR_GROW] = {.pid = -1},
+    [STALL_LOAN_MATCH] = {.pid = -1},
     [STALL_SEND_LEND] = {.pid = -1},
     [STALL_COPIER] = {.pid = -1},
     [STALL_CHAN_DESTROY] = {.pid = -1},
@@ -1882,6 +1883,19 @@ void inject_send_lend_window(const process_t *prp)
     inject_stall_once(STALL_SEND_LEND, prp, NULL);
 }
 
+static atomic_uint loan_match_chid;
+
+void inject_loan_match_window(const channel_t *chp)
+{
+    if (!intr_get() || in_interrupt()) /* not a kernel call */
+        return;
+    thread_t *act = get_active_thread(get_cpunum());
+    if (act && act->process == chp->process &&
+        (unsigned) chp->chid ==
+            atomic_load_explicit(&loan_match_chid, memory_order_acquire))
+        inject_stall_once(STALL_LOAN_MATCH, chp->process, NULL);
+}
+
 /* Called by a thread taking a pending stop, before it publishes the stop. */
 void inject_stop_window(const thread_t *thp)
 {
@@ -2942,6 +2956,14 @@ void kext_debug_inject(void *data)
         inject_arm_commit(STALL_VECTOR_GROW, arg0, arg1 >> 32, 0);
         inject_arm_commit(STALL_EXIT_FLAG, arg0, arg1 & 0xffffffffU, 0);
         break;
+    case INJECT_OP_STALL_LOAN_MATCH:
+        ret = inject_arm_prepare(STALL_LOAN_MATCH, arg0, INJECT_SPIN_MAX_MS);
+        if (ret == EOK) {
+            atomic_store_explicit(&loan_match_chid, (unsigned) arg1,
+                                  memory_order_release);
+            inject_arm_commit(STALL_LOAN_MATCH, arg0, INJECT_SPIN_MAX_MS, 0);
+        }
+        break;
     case INJECT_OP_STALL_SEND_LEND:
         ret = inject_stall_arm(STALL_SEND_LEND, arg0, arg1);
         break;
@@ -3147,7 +3169,11 @@ void kext_debug_inject(void *data)
         ret = inject_stall_arm(STALL_REPLY_UNBLOCK, arg0, 1);
         break;
     case INJECT_OP_SITE_STATUS:
-        if (arg0 == INJECT_SITE_TURNSTILE)
+        if (arg0 == INJECT_SITE_LOAN_MATCH_RELEASED)
+            ret = atomic_load_explicit(
+                &stall_site[STALL_LOAN_MATCH].released_seen,
+                memory_order_acquire);
+        else if (arg0 == INJECT_SITE_TURNSTILE)
             ret = atomic_load_explicit(&ts_consumed, memory_order_acquire);
         else if (arg0 == INJECT_SITE_REPLY_DETACHED)
             ret = atomic_load_explicit(&reply_claim_detached,

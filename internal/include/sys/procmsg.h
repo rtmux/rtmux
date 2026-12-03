@@ -630,6 +630,8 @@ enum {
  * failure selectors share a namespace. Keep each selector unique.
  */
 #define PGRP_DEBUG_WRITE_FAIL 12
+#define PGRP_DEBUG_PRIVATIZE_FREES 15 /* compare and clear caller's count */
+#define PGRP_DEBUG_UNDO_SPLIT 16 /* 1: fail next undo isolate, 0: clear */
 #define PGRP_WRITE_FAIL_RESERVE 1 /* its buffer, ENOMEM */
 #define PGRP_WRITE_FAIL_COPY 2    /* its copy from the client, EFAULT */
 #define PGRP_WRITE_FAIL_DEST 3    /* its destination mapping, ENOMEM */

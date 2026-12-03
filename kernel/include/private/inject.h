@@ -796,6 +796,12 @@ enum {
     INJECT_COPIER_HOLD_HOWS
 };
 
+/* STALL_LOAN_MATCH(pid, chid) holds an own-process lend after the server match
+ * and before its raise, with interrupts enabled. SITE_RELEASE ends the hold,
+ * bounded by INJECT_SPIN_MAX_MS.
+ */
+#define INJECT_OP_STALL_LOAN_MATCH 147
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -843,6 +849,7 @@ enum inject_site {
     STALL_REMOTE_PIN,
     STALL_ARM,
     STALL_NETCON_READY,
+    STALL_LOAN_MATCH,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -855,7 +862,8 @@ enum inject_site {
     INJECT_SITE_IRQ_TARGET_MOVED,
     INJECT_SITE_IRQ_CLAIM_MOVED,
     INJECT_SITE_IRQ_MARK_WAITED,
-    INJECT_SITE_NETCON_PASSED
+    INJECT_SITE_NETCON_PASSED,
+    INJECT_SITE_LOAN_MATCH_RELEASED
 };
 
 #define INJECT_SPIN_MAX_MS 10000
