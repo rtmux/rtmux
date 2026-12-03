@@ -44,7 +44,8 @@ void rdecl connect_detach(connect_t *cop, unsigned prio)
                     cop->scoid | (int) RTMUX_SIDE_CHANNEL,
                     __atomic_load_n(&cop->nresv, __ATOMIC_ACQUIRE)
                         ? NOTIFICATION_DELIVER_RESERVED_FLAG
-                        : 0);
+                        : 0,
+                    NULL);
 
                 /* The notice is delivered: it popped the reserved soul, merged
                  * with a queued notice, or went straight to a receiver (or the
@@ -161,7 +162,8 @@ int rdecl connect_client_drop(connect_t *cop, unsigned prio)
                                  cop->scoid | (int) RTMUX_SIDE_CHANNEL,
                                  __atomic_load_n(&cop->nresv, __ATOMIC_ACQUIRE)
                                      ? NOTIFICATION_DELIVER_RESERVED_FLAG
-                                     : 0);
+                                     : 0,
+                                 NULL);
             connect_unreserve(cop);
         }
     }
@@ -187,7 +189,8 @@ void rdecl connect_coid_disconnect(connect_t *cop,
             if (VECP2(cop2, vec, i) == cop) {
                 _TRACE_COMM_EMIT_SNOTIFICATION_DEA(cop, (-1), prio);
                 notification_deliver(chp, prio, _NOTIFICATION_CODE_COIDDEATH,
-                                     (unsigned) i | (unsigned) flag, -1, 0);
+                                     (unsigned) i | (unsigned) flag, -1, 0,
+                                     NULL);
             }
         }
 

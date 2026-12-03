@@ -100,6 +100,8 @@ enum {
     TYPE_VNOTIFICATION,
     TYPE_SYNCEVENT,
     TYPE_TURNSTILE,
+    TYPE_SEND_LOAN,
+    TYPE_FORWARDED_LOAN,
     TYPE_TYPE_MASK = 0x0f,
     TYPE_FLAG_FIRST = 0x10
 };
@@ -411,6 +413,8 @@ typedef struct channel_entry {
                           * a flagged channel on a KCALL_RESTART'd call
                           */
     pril_head_t send_queue;
+    pril_head_t ordinary_loans;
+    pril_head_t forwarded_loans;
     thread_t *receive_queue;
     thread_t *reply_queue;
     mode_t mode; /* permissions */
@@ -592,8 +596,10 @@ typedef struct notification_entry {
     uintptr_t value;
     intptr_t id; /* scoid if TYPE_NOTIFICATION */
 
+    struct _msg_info origin; /* TYPE_VNOTIFICATION only */
     unsigned count;
     uint64_t gen; /* an unblock notification's request; see req_gen */
+    pril_t send_loan;
 } notification_t;
 
 /* Entries for the sporadic scheduling policy */
@@ -691,6 +697,11 @@ typedef struct thread_entry { /* Also used for vthread_entry */
                                         * blocked_on channel state
                                         */
     thread_t *ts_bound_next; /* link in blocked_on_turnstile's bound list */
+    /* Set only across publication of a real thread on an inheriting remote
+     * service channel. See thread_send_publish for the two writer locks.
+     */
+    channel_t *publishing_send;
+    pril_t send_loan;
     pril_head_t owned_turnstiles; /* highest inherited mutex priority first */
     /* Robust mutexes this thread holds (under sync_pi_slock), and one spare
      * record kept so a lock after an unlock does not allocate. Only the thread
@@ -777,6 +788,7 @@ typedef struct thread_entry { /* Also used for vthread_entry */
             uintptr_t value;
             intptr_t id;
             int8_t code;
+            struct _msg_info origin; /* deferred notification copyout */
         } ri;
 
 #define RTMUX_NOIOV \

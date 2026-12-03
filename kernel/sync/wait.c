@@ -383,6 +383,30 @@ static bool prio_on_sync_chain(const thread_t *thp)
     return state == STATE_MUTEX || state == STATE_CONDVAR || state == STATE_SEM;
 }
 
+/* Ordinary adjustments hold sync_pi_slock. A sporadic budget drop while
+ * blocking already holds the dispatch lock and cannot take sync_pi_slock.
+ * Publish under both so either writer sees the marker for its entire store. A
+ * steal can finish while we wait for the old dispatch lock.
+ */
+void rdecl thread_send_publish(thread_t *thp, channel_t *chp)
+{
+    for (;;) {
+        kspinlock_lock(&sync_pi_slock);
+        kdispatch_t *dpp = thp->dpp;
+        SCHED_LOCK(dpp);
+        bool current = thp->dpp == dpp;
+        if (current) {
+            if (chp)
+                thp->send_loan.type = 0; /* not linked yet */
+            thp->publishing_send = chp;
+        }
+        SCHED_UNLOCK(dpp);
+        kspinlock_unlock(&sync_pi_slock);
+        if (current)
+            return;
+    }
+}
+
 /* Bring thp->priority to thread_effective_prio(thp).
  *
  * The inputs (base and loans) are stored by other harts without a common lock,
@@ -454,7 +478,7 @@ struct prio_ipc_hop {
     thread_t *srv;    /* REPLY: the server serving cur, pinned */
     uint64_t seen;    /* REPLY: srv->msg_loan while cur was its client */
     channel_t *chp;   /* SEND: the channel cur is queued on */
-    unsigned pending; /* SEND: the head of chp's send queue */
+    unsigned pending; /* SEND: the pending loan on chp */
 };
 
 /* Find the IPC hop for cur, which waits on no turnstile, under the lock of the

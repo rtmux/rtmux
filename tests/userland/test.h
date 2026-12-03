@@ -164,7 +164,7 @@ int slow_reap_child(void);
 int test_xfer_resume(void);
 int test_cap_step(void);
 int test_rcvid_reuse(void);
-int test_remote_ipc(void);
+int test_remote_ipc(bool ordinary);
 void test_reply_fault(void);
 int test_pin_mask(unsigned mask);
 int condloan_create(pthread_t *tid, int prio, void *(*fn)(void *), void *arg);

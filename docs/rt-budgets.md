@@ -860,9 +860,9 @@ notification queues with no receiver waiting, and by a priority walk that
 reaches a SEND-blocked thread) walks the channel process's thread vector
 under the process's `vec_slock`, at most 32 slots per hold, until it finds a
 thread that last received on the channel; for that thread it takes the
-channel's lock to raise the loan against the queue head. The two locks are
-never held together. The total work grows with the process's thread count,
-but each lock hold is bounded: a 32-slot scan, or a few loads and stores under
+channel's lock to raise the loan against the current pending priority. The
+two locks are never held together. The total work grows with the process's
+thread count, but each lock hold is bounded: a 32-slot scan, or a few loads and stores under
 the channel lock. As in the measurement method above, the spin to acquire
 either lock, which also runs with interrupts disabled, is not part of that
 bound. The message send used to make this walk with no lock held. Not
@@ -2451,8 +2451,10 @@ with and without the copier.
 The fixture parks 64 notification-only receivers on one channel, 32 with a
 message-info buffer. They cannot accept the 63 ordinary one-byte sends
 queued on that channel. In each of 32 rounds, the controller queues the 64th
-send, triggering one scan, then its 20 ms send timeout removes it. Each scan
-walks the receive queue once and the send queue twice, once per receiver class.
+send, triggering one scan, then its 20 ms send timeout removes it. At the measured revision each scan
+walked the receive queue once and the send queue twice. With origin info stored
+in forwarded notifications, both halves of this fixture now share one receiver
+class and require one send-queue walk.
 
 The probe reads the time CSR immediately before `match_pick_locked` and on
 its `MATCH_STOP` return while holding `chp->lock`. After the second read it

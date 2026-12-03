@@ -299,13 +299,6 @@ ksync_t *rdecl sync_lookup(sync_t *sync, unsigned create);
 void rdecl sync_wakeup(ksync_t *syp, int all);
 bool rdecl sync_chain_force_ready(thread_t *thp, const uint32_t *wake_seq);
 
-notification_t *rdecl notification_add(channel_t *chp,
-                                       unsigned priority,
-                                       int code,
-                                       uintptr_t value,
-                                       intptr_t id,
-                                       bool foreign,
-                                       bool *fresh);
 notification_t *rdecl notification_add_reserved(channel_t *chp,
                                                 unsigned priority,
                                                 int code,
@@ -323,7 +316,13 @@ int rdecl notification_deliver(channel_t *chp,
                                int code,
                                uintptr_t value,
                                intptr_t id,
-                               unsigned notification_flags);
+                               unsigned notification_flags,
+                               const struct _msg_info *origin);
+void notification_stage(thread_t *rcv,
+                        int code,
+                        uintptr_t value,
+                        intptr_t id,
+                        const struct _msg_info *origin);
 void rdecl notification_remove(channel_t *chp, notification_t *pup);
 void rdecl notification_free(channel_t *chp, notification_t *pup);
 

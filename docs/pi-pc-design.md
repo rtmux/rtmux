@@ -233,8 +233,8 @@ lend it priority through three fields beside it:
   generation that every new loan bumps (`thread_lend_msg`).
 - `pend_loan`: the highest send or notification still queued on the channel it
   serves. A queued send raises it on the channel's server threads; a receive
-  or reply resets it to the queue head, storing it under `chp->lock` so that a
-  send queued meanwhile raises it again afterwards. It shares one 64-bit word
+  or reply reads the pending loan under `chp->lock` so that a send queued
+  meanwhile raises it again afterwards. It shares one 64-bit word
   with that channel, the one the thread last received on: a receive on another
   channel swaps in the new channel with no loan, and a raise is a
   compare-and-swap that requires the channel it was lent for, so a server that
@@ -271,16 +271,28 @@ thread below itself; the new thread's base is still the inherited priority.
 
 ### When a message loan starts and ends
 
+The remote service's send queue orders a forwarded notification by the sending
+thread's priority. Its loan uses the notification's priority both while queued
+and at handoff. Under the channel lock, the kernel keeps ordinary lenders in
+delivery order and forwarded loans in notification priority order. A change in
+a queued sender's effective priority refiles its delivery and loan entries
+together, including while the sender is still completing its block. A boosted control notification at the
+delivery head retains delivery precedence. A higher-priority forwarded
+notification still lends its priority while the control is queued.
+A fixed-priority channel has zero pending loan. A forwarded notification also
+lends zero at handoff. A terminal-signal notification can still lend its
+priority to the receiving thread.
+
 | Event | Loan |
 | --- | --- |
-| receive of a request (rendezvous, or from the send queue) | `msg_loan` = sender's effective priority (for a notification forwarded over the remote IPC service, which waits in its sending thread, the notification's priority, as a local notification lends its own: `msg_client_notify_prio`; while it is queued, its send-queue entry is ordered by the sending thread's priority and lends no more than that), new generation, request flag; `pend_loan` = head of the send queue after it, read under the channel lock as the receiver is taken, so a send queued once the lock is dropped raises it afterwards |
+| receive of a request (rendezvous, or from the send queue) | `msg_loan` = sender's effective priority (for a notification forwarded over the remote IPC service, which waits in its sending thread, the notification's priority, as a local notification lends its own: `msg_client_notify_prio`; while it is queued, its send-queue entry is ordered by the sending thread's priority and lends the notification's priority), new generation, request flag; `pend_loan` = pending loan of the remaining queue, read under the channel lock as the receiver is taken, so a send queued once the lock is dropped raises it afterwards |
 | `MsgCurrent` naming a client (`msg_current_take`) | `msg_loan` = that client's effective priority, new generation, request flag; on a `RTMUX_FLG_CHF_FIXED_PRIORITY` channel it lends nothing, so `msg_loan` is 0 with no request flag and an empty loan is left as it was; `pend_loan` unchanged |
 | receive of a notification, or a remote (`COF_NETCON`) message | `msg_loan` = its priority, new generation, no request flag, until the next receive |
-| receive on a `RTMUX_FLG_CHF_FIXED_PRIORITY` channel | `msg_loan` = 0 |
+| receive on a `RTMUX_FLG_CHF_FIXED_PRIORITY` channel | `msg_loan` = 0 except for a terminal-signal notification, which lends its priority |
 | `thread_create` whose creator blocks until the new thread runs, with the creator running above the priority the new thread inherits | the new thread's `msg_loan` = the creator's running priority, no request flag; `thread_specret` ends it once it has readied the creator and applied any explicit policy, or a `SchedSet` on the new thread ends it before that |
-| send or notification queued with no receiver | on a channel without `RTMUX_FLG_CHF_FIXED_PRIORITY`, `pend_loan` raised to its priority on each thread whose `last_chid` is the channel, whatever that thread's current priority (a notification that folds into, replaces or matches an entry queued at its priority raises nothing more); for a notification, including the ones the remote IPC paths queue on the remote IPC service's channel (`remote_ipc_send` delivers a message sent over a remote connection as a notification; `remote_ipc_notify` has `remote_ipc_msg` queue a notification sent over one as a buffered send), and for a local message send queued by `msg_sendv`, each raise is made under the channel lock (`channel_lend_pending`) and goes no higher than the send-queue head then, so a send already taken by a receive lends only what is still queued; each thread keeps its own partition |
+| send or notification queued with no receiver | on a channel without `RTMUX_FLG_CHF_FIXED_PRIORITY`, `pend_loan` raised to its priority on each thread whose `last_chid` is the channel, whatever that thread's current priority (a notification that folds into, replaces or matches an entry queued at its priority raises nothing more); for a notification, including the ones the remote IPC paths queue on the remote IPC service's channel (`remote_ipc_send` delivers a message sent over a remote connection as a notification; `remote_ipc_notify` has `remote_ipc_msg` queue a notification sent over one as a buffered send), and for a local message send queued by `msg_sendv`, each raise is made under the channel lock (`channel_lend_pending`) and goes no higher than the current pending loan, so a send already taken by a receive lends only what is still queued; each thread keeps its own partition |
 | receive on a channel other than the one the thread last received on, before it takes anything | `pend_loan` = 0 for the new channel, in the same store that names it; the thread's priority is settled at kernel exit (`thread_prio_defer_settle`) |
-| `MsgReply` / `MsgError` that leaves the thread with no client | the request loan ends; if the call completed an exchange on the channel the thread serves, `pend_loan` = the send-queue head read as the client was unlinked |
+| `MsgReply` / `MsgError` that leaves the thread with no client | the request loan ends; if the call completed an exchange on the channel the thread serves, `pend_loan` = the pending loan read as the client was unlinked |
 | reply to an older client while serving a newer one | unchanged: the newer client's loan stays |
 | the client leaves REPLY by timeout, signal, cancellation or death | `force_ready` clears the server's `client` link and ends the request loan of that client (`thread_client_departed`, the same primitive `MsgCurrent` uses) and, when that ended a loan, queues the server on the hart's deferred-settle list unless it is already on one (`thread_prio_defer_settle`); this departure step takes only that list's leaf lock and walks nothing, since it runs under caller locks and in interrupt context. The next kernel exit of the hart whose list holds the server then recomputes the server's priority and follows the chain it is blocked in, before the hart resumes or idles (on SMP an idle hart's loop does the same before it sleeps, for a departure queued by an interrupt taken in its wake window), so a second server or mutex owner that the departed loan held up is lowered too, whether or not the server runs. A client that leaves between the server's receive taking it and installing its loan is caught by the receive (`thread_end_orphan_loan`). `MsgCurrent` ends the old client's loan on its error returns as well. The server's later `MsgReply` or `MsgError` fails with `ESRCH` |
 | `MsgCurrent(0)` | the request loan ends at once; a notification loan stays until the next receive |
@@ -301,7 +313,7 @@ A priority change carries along the wait-for chain in `prio_chain_walk()`
   priority, and the walk continues from that server, through further REPLY,
   SEND or mutex waits;
 - if it is SEND-blocked, the `pend_loan` of the channel's server threads is
-  raised to the send-queue head, and the walk ends there.
+  raised to the current pending loan, and the walk ends there.
 
 So a priority-60 waiter on a mutex whose owner is REPLY-blocked on a
 priority-10 server runs that server at 60, and the loan follows changes in both

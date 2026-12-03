@@ -928,7 +928,7 @@ int kdecl ksys_connect_detach(thread_t *act,
             if (remote_ipc.chp) {
                 notification_deliver(remote_ipc.chp, prio,
                                      _NOTIFICATION_CODE_NET_DETACH, kap->coid,
-                                     0, 0);
+                                     0, 0, NULL);
             }
         }
     }

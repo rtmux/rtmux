@@ -2304,7 +2304,7 @@ void rdecl thread_destroy(thread_t *thp)
             (prp->death_chp->flags & RTMUX_FLG_CHF_THREAD_DEATH)) {
             notification_deliver(prp->death_chp, thp->real_priority,
                                  _NOTIFICATION_CODE_THREADDEATH, thp->tid + 1,
-                                 -1, 0);
+                                 -1, 0, NULL);
         }
     }
 

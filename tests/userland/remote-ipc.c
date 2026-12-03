@@ -22,17 +22,16 @@
  *   notification on the service channel (ri_vthread_paths);
  * - the service's receive info for a client in another process;
  * - a REPLY timeout on a notification the service holds;
- * - the priority such a notification lends the service thread that takes
- *   it;
+ * - the priority such a notification lends a busy service thread before
+ *   receive and the thread that takes it;
  * - a send for a virtual thread whose receiver, readied, blocks in a timed
  *   send of its own before the hand-off returns: the hand-off must not arm a
  *   timeout of the receiver;
  * - all of it again after the service channel is destroyed under the
  *   connections: every call must fail, and none may fault.
  *
- * This runs the paths that can be reached. Only the hand-off case holds a
- * window open (with /bin/inject stalls); nothing here overlaps a destroy, and
- * each exchange is made one at a time.
+ * The hand-off and claimed-receiver cases use /bin/inject to hold a window
+ * open. Each exchange completes before the next one starts.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -49,6 +48,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/calls.h>
 #include <sys/rtmux-core.h>
 #include <sys/states.h>
 #include <sys/wait.h>
@@ -108,9 +108,10 @@ struct ri_call {
     char buf[8];
     struct _msg_info info;
     atomic_int done;
+    atomic_int send_go; /* claimed forward starts after the send-pick watch */
 };
 
-enum { RI_RECEIVE, RI_REPLY, RI_ERROR, RI_NOTIFY, RI_NOTIFY_TIMED, RI_NOTIFY_PRIO };
+enum { RI_RECEIVE, RI_READ, RI_REPLY, RI_ERROR, RI_NOTIFY, RI_NOTIFY_TIMED, RI_NOTIFY_PRIO };
 
 static void *ri_call_run(void *raw)
 {
@@ -121,6 +122,9 @@ static void *ri_call_run(void *raw)
     case RI_RECEIVE:
         test_receive_within(5000000000ULL);
         c->rc = msg_receive(c->id, c->buf, sizeof c->buf, &c->info);
+        break;
+    case RI_READ:
+        c->rc = msg_read(c->id, c->buf, sizeof c->buf, 0);
         break;
     case RI_REPLY:
         c->rc = msg_reply(c->id, 0, ok, sizeof ok);
@@ -146,6 +150,18 @@ static void *ri_call_run(void *raw)
     c->err = c->rc == -1 ? errno : 0;
     atomic_store(&c->done, 1);
     return NULL;
+}
+
+static void *ri_claimed_forward(void *raw)
+{
+    struct ri_call *op = raw;
+
+    if (!test_wait_flag(&op->send_go, 1, 10000)) {
+        op->rc = -1;
+        atomic_store(&op->done, 1);
+        return NULL;
+    }
+    return ri_call_run(op);
 }
 
 static bool ri_call_start(pthread_t *t, struct ri_call *c, int op, int id)
@@ -188,23 +204,197 @@ static int ri_vthread_send(int ncoid, int vtid, char byte)
 
 /* The service takes what its service channel holds for it: a request from a
  * local thread blocked on one of its network connections (a notification
- * whose value is the rcvid), reads the request's two bytes and answers it.
+ * whose value is the rcvid), reads the payload and answers it.
  * Returns the bytes read, or -1.
  */
+static int ri_service_receive(int svc,
+                              char *out,
+                              int capacity,
+                              struct _notification *n,
+                              struct _msg_info *info)
+{
+    int rc;
+    test_receive_within(5000000000ULL);
+    rc = msg_receive(svc, n, sizeof *n, info);
+    if (rc != 0)
+        return -1;
+    rc = msg_read(n->value.sival_int, out, capacity, 0);
+    (void) msg_reply(n->value.sival_int, 0, NULL, 0);
+    return rc;
+}
+
 static int ri_service_answer(int svc, char out[2])
 {
     struct _notification n;
     struct _msg_info info;
-    int rc;
 
-    memset(&n, 0, sizeof n);
-    test_receive_within(5000000000ULL);
-    rc = msg_receive(svc, &n, sizeof n, &info);
-    if (rc != 0)
-        return -1;
-    rc = msg_read(n.value.sival_int, out, 2, 0);
-    (void) msg_reply(n.value.sival_int, 0, NULL, 0);
-    return rc;
+    return ri_service_receive(svc, out, 2, &n, &info);
+}
+
+struct ri_forward {
+    int svc, coid, count;
+    int claim_rc, claim_err;
+    atomic_int go;
+    struct _notification note;
+    struct _msg_info info;
+    char bytes[sizeof(int)];
+};
+
+static void *ri_forward_receiver(void *raw)
+{
+    struct ri_forward *f = raw;
+
+    f->count = ri_service_receive(f->svc, f->bytes, sizeof f->bytes, &f->note,
+                                  &f->info);
+    return NULL;
+}
+
+static void *ri_forward_claimer(void *raw)
+{
+    struct ri_forward *f = raw;
+    uint64_t immediate = 0;
+    char req = 'c';
+
+    f->claim_rc = test_pin_mask(2);
+    if (f->claim_rc || !test_wait_flag(&f->go, 1, 10000))
+        return NULL;
+    if (__timer_timeout(CLOCK_MONOTONIC,
+                        RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY, NULL,
+                        &immediate, NULL) == -1)
+        return NULL;
+    f->claim_rc = msg_send(f->coid, &req, 1, NULL, 0);
+    f->claim_err = errno;
+    return NULL;
+}
+
+enum ri_delivery { RI_QUEUED, RI_DIRECT, RI_CLAIMED };
+
+/* A positive pending loan proves the notification was enqueued before the
+ * claiming send is released or the arriving receiver enters its receive.
+ */
+static void ri_forward_info(int svc,
+                            int coid,
+                            int lch,
+                            int ncoid,
+                            int rcvid,
+                            enum ri_delivery path,
+                            const char *pid)
+{
+    static struct ri_call operations[3];
+    struct ri_call *op = &operations[path];
+    struct ri_forward f = {.svc = svc, .coid = coid, .count = -1};
+    struct stall_watch watch = {.pid = -1};
+    pthread_t receiver, claimer, sender;
+    bool receiving = false, claiming = false, sending = false;
+    bool queued = false, answered = false;
+    int vtid = rcvid >> 16;
+    bool reply = path != RI_DIRECT;
+    char tid[24], detail[200];
+    const char *name = path == RI_QUEUED   ? "remote_ipc queued reply origin"
+                       : path == RI_DIRECT ? "remote_ipc parked error origin"
+                                           : "remote_ipc matched reply origin";
+
+    if (path == RI_CLAIMED && test_pin_mask(~2U) != 0)
+        goto out;
+    if (path == RI_QUEUED) {
+        struct _notification unused;
+        test_receive_within(1000000ULL);
+        if (msg_receive_r(svc, &unused, sizeof unused, NULL) != -ETIMEDOUT)
+            goto out;
+        receiver = pthread_self();
+    } else {
+        receiving = test_start_thread(&receiver, SCHED_FIFO, 10,
+                                      ri_forward_receiver, &f) == 0;
+        if (!receiving || !test_thread_blocked(receiver, STATE_RECEIVE))
+            goto out;
+    }
+    if (path != RI_DIRECT) {
+        struct sched_param sp;
+        if (__sched_get(0, (int) receiver, &sp) == -1 ||
+            sp.sched_curpriority >= 23)
+            goto out;
+    }
+    /* Create the forwarding thread before holding a hart in send-pick. */
+    op->id = rcvid;
+    op->op = reply ? RI_REPLY : RI_ERROR;
+    sending =
+        test_start_thread(&sender, SCHED_FIFO, 23,
+                          path == RI_CLAIMED ? ri_claimed_forward : ri_call_run,
+                          op) == 0;
+    if (!sending)
+        goto out;
+    if (path == RI_CLAIMED) {
+        claiming = pthread_create(&claimer, NULL, ri_forward_claimer, &f) == 0;
+        if (!claiming)
+            goto out;
+        snprintf(tid, sizeof tid, "%u", (unsigned) claimer);
+        if (inject_run("stall-send-pick", pid, tid) != 0 ||
+            stall_watch_start(&watch, "send-pick") != 0)
+            goto out;
+        atomic_store(&f.go, 1);
+        if (!stall_watch_entered(&watch))
+            goto out;
+    }
+    atomic_store(&op->send_go, 1);
+    if (path != RI_DIRECT) {
+        struct sched_param sp;
+        for (int i = 0; i < 200; ++i) {
+            if (__sched_get(0, (int) receiver, &sp) != -1 &&
+                sp.sched_curpriority == 23) {
+                queued = true;
+                break;
+            }
+            sleep_ms(5);
+        }
+        if (path == RI_QUEUED)
+            ri_forward_receiver(&f);
+    }
+out:
+    atomic_store(&op->send_go, 1);
+    if (claiming)
+        atomic_store(&f.go, 1);
+    stall_watch_finish(&watch);
+    if (claiming)
+        (void) pthread_join(claimer, NULL);
+    if (receiving)
+        (void) pthread_join(receiver, NULL);
+    /* A missed match times out the original receive. Drain only for cleanup
+     * so the service can finish its later rounds. f.count records the miss.
+     */
+    if (sending && f.count < 0 && test_thread_blocked(sender, STATE_REPLY)) {
+        char unused[2];
+        (void) ri_service_answer(svc, unused);
+    }
+    if (sending)
+        answered = ri_call_end(sender, op, 3000) && op->rc == 0;
+    if (path == RI_CLAIMED)
+        (void) test_pin_mask(~0U);
+    snprintf(detail, sizeof detail,
+             "read=%d code=%d pid=%d tid=%d chid=%d scoid=%#x coid=%d "
+             "priority=%d lengths=%u/%u/%u queued=%d claim errno=%d answered=%d",
+             f.count, f.note.code, (int) f.info.pid, f.info.tid, f.info.chid,
+             f.info.scoid, f.info.coid, f.info.priority, f.info.msglen,
+             f.info.srcmsglen, f.info.dstmsglen, queued, f.claim_err, answered);
+    int error = 0;
+    if (!reply)
+        memcpy(&error, f.bytes, sizeof f.bytes);
+    check(answered && f.count == (reply ? 2 : (int) sizeof error) &&
+              (reply ? memcmp(f.bytes, "ok", 2) == 0 : error == EIO) &&
+              f.note.code == (reply ? __KSYS_MSG_REPLYV : __KSYS_MSG_ERROR) &&
+              f.note.value.sival_int ==
+                  (int) (((unsigned) (sender - 1) << 16) | (ncoid & 0xffff)) &&
+              f.info.pid == getpid() && f.info.tid == (int) sender &&
+              f.info.chid == lch && f.info.coid == vtid &&
+              f.info.scoid == ((rcvid & 0xffff) | RTMUX_SIDE_CHANNEL) &&
+              f.info.priority == 23 &&
+              f.info.msglen == (reply ? 0 : sizeof(int)) &&
+              f.info.srcmsglen == (reply ? 2 : sizeof(int)) &&
+              f.info.dstmsglen == 0 &&
+              f.info.endpoint_rights == RTMUX_CAP_ENDPOINT_ALL &&
+              f.info.endpoint_cap && (path == RI_DIRECT || queued) &&
+              (path != RI_CLAIMED ||
+               (f.claim_rc == -1 && f.claim_err == ETIMEDOUT)),
+          name, detail);
 }
 
 /* msg_key_data over one buffer; the raw status (0 or minus an errno). */
@@ -244,14 +434,14 @@ static const char *const ri_sites[] = {
  * and the service reads and answers them as it would. A local thread's
  * notification on the service channel waits there for the service.
  */
-static void ri_vthread_paths(int svc, int coid, const char *pid)
+static void ri_vthread_paths(int svc, int coid, const char *pid, bool ordinary)
 {
     /* A caller left waiting is detached and outlives us: one record each. */
-    static struct ri_call srv, cli5, cli6, note;
-    pthread_t ts, tc, tn;
+    static struct ri_call srv, note;
+    pthread_t ts, tn;
     char cbuf[16], detail[200], got[2] = {0, 0};
     struct _msg_info info;
-    int lch, ncoid, rc, rcv5 = -1, rcv6 = -1, n;
+    int lch, ncoid, rc, rcv5 = -1, rcv6 = -1;
 
     lch = channel_create(0);
     ncoid = lch == -1 ? -1
@@ -326,7 +516,7 @@ static void ri_vthread_paths(int svc, int coid, const char *pid)
     }
 
     /* msg_readiov names the client's pages: a remote client has none here. */
-    {
+    if (!ordinary) {
         struct iovec piov[1];
 
         rc = msg_readiov(rcv5, piov, 1, 0, 0, NULL);
@@ -336,35 +526,47 @@ static void ri_vthread_paths(int svc, int coid, const char *pid)
               "remote_ipc msg_readiov of a virtual thread's rcvid", detail);
     }
 
+    /* A forwarded read supplies a destination even when the service returns
+     * fewer bytes than fit. Check both the advertised capacity and the copy.
+     */
+    if (rcv5 > 0) {
+        static struct ri_call read;
+        struct _notification request;
+        bool answered = false;
+        if (ri_call_start(&ts, &read, RI_READ, rcv5)) {
+            test_receive_within(5000000000ULL);
+            if (msg_receive(svc, &request, sizeof request, &info) == 0)
+                answered = msg_reply(request.value.sival_int, 2, "ok", 2) == 0;
+            answered = ri_call_end(ts, &read, 5000) && answered;
+        }
+        snprintf(detail, sizeof detail, "answered=%d read=%d capacity=%u",
+                 answered, answered ? read.rc : -1, info.dstmsglen);
+        check(answered && request.code == __KSYS_MSG_READV &&
+                  info.dstmsglen == sizeof read.buf && read.rc == 2 &&
+                  memcmp(read.buf, "ok", 2) == 0,
+              "remote_ipc forwarded read destination capacity", detail);
+    }
+
     /* The local server's reply and error go to the service, which reads the
      * reply's bytes and answers each.
      */
-    if (rcv5 > 0 && ri_call_start(&tc, &cli5, RI_REPLY, rcv5)) {
-        bool done;
-
-        n = ri_service_answer(svc, got);
-        done = ri_call_end(tc, &cli5, 5000);
-        snprintf(detail, sizeof detail,
-                 "service read %d bytes '%c%c'; reply %s rc=%d errno=%d", n,
-                 got[0] ? got[0] : '-', got[1] ? got[1] : '-',
-                 done ? "returned" : "did not return", done ? cli5.rc : 0,
-                 done ? cli5.err : 0);
-        check(n == 2 && got[0] == 'o' && got[1] == 'k' && done &&
-                  cli5.rc == 0,
-              "remote_ipc reply to a virtual thread reaches the service",
-              detail);
-    }
-    if (rcv6 > 0 && ri_call_start(&tc, &cli6, RI_ERROR, rcv6)) {
-        bool done;
-
-        n = ri_service_answer(svc, got);
-        done = ri_call_end(tc, &cli6, 5000);
-        snprintf(detail, sizeof detail, "service read %d; error %s rc=%d errno=%d",
-                 n, done ? "returned" : "did not return", done ? cli6.rc : 0,
-                 done ? cli6.err : 0);
-        check(done && cli6.rc == 0,
-              "remote_ipc error to a virtual thread reaches the service",
-              detail);
+    if (rcv5 > 0)
+        ri_forward_info(svc, coid, lch, ncoid, rcv5, RI_QUEUED, pid);
+    if (rcv6 > 0)
+        ri_forward_info(svc, coid, lch, ncoid, rcv6, RI_DIRECT, pid);
+    if (ordinary)
+        goto out;
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2) {
+        test_skip("remote_ipc matched reply origin", "needs two harts");
+    } else if (ri_vthread_send(ncoid, 5, 'c') == 1) {
+        test_receive_within(2000000000ULL);
+        rc = msg_receive(lch, got, sizeof got, NULL);
+        if (rc > 0)
+            ri_forward_info(svc, coid, lch, ncoid, rc, RI_CLAIMED, pid);
+        else
+            test_fail("remote_ipc matched reply origin", "missing request");
+    } else {
+        test_fail("remote_ipc matched reply origin", "virtual send failed");
     }
 
     /* A local thread's notification on the service channel waits there for
@@ -400,7 +602,7 @@ out:
         (void) __connect_detach((uint64_t) ncoid);
 
         /* The service's last reference is gone: the rcvid names no client. */
-        if (rcv5 > 0) {
+        if (!ordinary && rcv5 > 0) {
             uint32_t ok = 0;
 
             rc = ri_keydata(rcv5, RTMUX_KEYDATA_VERIFY, 0, &ok, "x", 1);
@@ -863,23 +1065,70 @@ static void ri_notify_reply_timeout(int svc, int coid)
           "remote_ipc notification's REPLY timeout ends its wait", detail);
 }
 
+enum ri_prio_round { RI_PARKED, RI_BUSY, RI_CONTROL };
+
 struct ri_prio {
     int svc;
     int rc, cur;
+    enum ri_prio_round round;
+    int control_rc, control_code;
+    atomic_int primed, queued;
+    int prime_rc, before, pending;
+    struct _msg_info info;
 };
 
-/* A service thread that receives once on the service channel and records its
- * effective priority while it holds what it received.
+static int ri_curpriority(void)
+{
+    struct sched_param sp;
+
+    return __sched_get(0, 0, &sp) == -1 ? -1 : sp.sched_curpriority;
+}
+
+/* Sample the service thread's effective priority before it answers. In the
+ * busy round, also sample it while the notification is waiting for receive.
  */
 static void *ri_prio_receiver(void *raw)
 {
     struct ri_prio *p = raw;
     struct _notification n;
-    struct sched_param sp;
 
+    if (p->round != RI_PARKED) {
+        /* A timed receive registers this thread as serving the channel. */
+        test_receive_within(1000000ULL);
+        p->prime_rc = msg_receive_r(p->svc, &n, sizeof n, NULL);
+        p->before = ri_curpriority();
+        if (p->round == RI_CONTROL) {
+            /* Last drop at base priority 10 queues a boosted DISCONNECT. */
+            int fd = connect_attach(0, getpid(), p->svc, RTMUX_SIDE_CHANNEL,
+                                    RTMUX_FLG_COF_NOSHARE);
+            if (fd >= 0)
+                (void) __connect_detach((uint64_t) fd);
+        }
+        atomic_store(&p->primed, 1);
+        if (!test_wait_flag(&p->queued, 1, 5000))
+            return NULL;
+        /* NET_SEND can become visible before the pending loan is applied. */
+        for (int i = 0; i < 200; ++i) {
+            p->pending = ri_curpriority();
+            if (p->pending == 30)
+                break;
+            sleep_ms(5);
+        }
+    }
     test_receive_within(5000000000ULL);
-    p->rc = msg_receive_r(p->svc, &n, sizeof n, NULL);
-    p->cur = __sched_get(0, 0, &sp) == -1 ? -1 : sp.sched_curpriority;
+    p->rc = msg_receive_r(p->svc, &n, sizeof n,
+                          p->round == RI_PARKED ? &p->info : NULL);
+    if (p->round == RI_CONTROL) {
+        p->control_rc = p->rc;
+        if (p->rc == 0) {
+            p->control_code = n.code;
+            if (n.code == _NOTIFICATION_CODE_DISCONNECT)
+                (void) __connect_detach((uint64_t) n.scoid);
+            test_receive_within(5000000000ULL);
+            p->rc = msg_receive_r(p->svc, &n, sizeof n, NULL);
+        }
+    }
+    p->cur = ri_curpriority();
     if (p->rc < -0xffff)
         (void) msg_reply(-p->rc, 0, NULL, 0);
     return NULL;
@@ -890,64 +1139,87 @@ static void *ri_prio_receiver(void *raw)
  * priority it lent while queued: once to a receiver that waits (the
  * matcher), once to one that comes for it (the receive path).
  */
-static void ri_notify_lent_priority(int svc, int coid)
+static void ri_notify_lent_priority(int svc, int coid, enum ri_prio_round round)
 {
     /* A thread left waiting is detached and outlives us: a record per round. */
-    static struct ri_call notes[2];
-    static struct ri_prio ps[2];
+    static struct ri_call notes[3];
+    static struct ri_prio ps[3];
     pthread_t tr, tn;
     char detail[160];
     bool done;
+    bool parked = round == RI_PARKED;
+    bool mixed = round == RI_CONTROL;
+    struct ri_call *n = &notes[round];
+    struct ri_prio *pp = &ps[round];
 
-    for (int parked = 1; parked >= 0; --parked) {
-        struct ri_call *n = &notes[parked];
-        struct ri_prio *pp = &ps[parked];
-
-        memset(pp, 0, sizeof *pp);
-        memset(n, 0, sizeof *n);
-        pp->svc = svc;
-        n->op = RI_NOTIFY_PRIO;
-        n->id = coid;
-        if (parked) {
-            if (test_start_thread(&tr, SCHED_FIFO, 10, ri_prio_receiver, pp) !=
-                0) {
-                test_fail("remote_ipc lent priority", "receiver");
-                return;
-            }
-            if (!test_thread_blocked(tr, STATE_RECEIVE))
-                test_fail("remote_ipc lent priority",
-                          "the receiver did not wait in time");
-        }
-        if (test_start_thread(&tn, SCHED_FIFO, 15, ri_call_run, n) != 0) {
-            test_fail("remote_ipc lent priority", "sender");
-            return;
-        }
-        if (!parked) {
-            if (!test_thread_blocked(tn, STATE_NET_SEND))
-                test_fail("remote_ipc lent priority",
-                          "the notification was not queued in time");
-            if (test_start_thread(&tr, SCHED_FIFO, 10, ri_prio_receiver, pp) !=
-                0) {
-                test_fail("remote_ipc lent priority", "receiver");
-                return;
-            }
-        }
+    memset(pp, 0, sizeof *pp);
+    memset(n, 0, sizeof *n);
+    pp->svc = svc;
+    n->op = RI_NOTIFY_PRIO;
+    n->id = coid;
+    pp->round = round;
+    if (test_start_thread(&tr, SCHED_FIFO, 10, ri_prio_receiver, pp) != 0) {
+        test_fail("remote_ipc lent priority", "receiver");
+        return;
+    }
+    if (parked ? !test_thread_blocked(tr, STATE_RECEIVE)
+               : !test_wait_flag(&pp->primed, 1, 3000)) {
+        test_fail("remote_ipc lent priority", "receiver did not start");
         (void) pthread_join(tr, NULL);
-        done = ri_call_end(tn, n, 3000);
-        snprintf(detail, sizeof detail,
-                 "%s receiver: rc=%d effective priority %d (want 30); "
-                 "notify %s rc=%d errno=%d",
-                 parked ? "waiting" : "arriving", pp->rc, pp->cur,
-                 done ? "returned" : "did not return", done ? n->rc : 0,
-                 done ? n->err : 0);
-        check(pp->rc < -0xffff && pp->cur == 30 && done,
-              parked ? "remote_ipc matched notification lends its priority"
-                     : "remote_ipc received notification lends its priority",
+        return;
+    }
+    if (test_start_thread(&tn, SCHED_FIFO, 15, ri_call_run, n) != 0) {
+        test_fail("remote_ipc lent priority", "sender");
+        (void) pthread_join(tr, NULL);
+        return;
+    }
+    if (!parked) {
+        if (!test_thread_blocked(tn, STATE_NET_SEND))
+            test_fail("remote_ipc lent priority",
+                      "the notification was not queued in time");
+        atomic_store(&pp->queued, 1);
+    }
+    (void) pthread_join(tr, NULL);
+    done = ri_call_end(tn, n, 3000);
+    if (parked) {
+        snprintf(detail, sizeof detail, "pid=%d tid=%d coid=%d priority=%d",
+                 (int) pp->info.pid, pp->info.tid, pp->info.coid,
+                 pp->info.priority);
+        check(pp->info.pid == getpid() && pp->info.tid == (int) tn &&
+                  pp->info.coid == coid && pp->info.priority == 15,
+              "remote_ipc parked receive reports buffered sender priority",
               detail);
     }
+    if (!parked) {
+        snprintf(detail, sizeof detail,
+                 "priming receive rc=%d, before send %d, while queued %d",
+                 pp->prime_rc, pp->before, pp->pending);
+        if (mixed) {
+            check(pp->control_rc == 0 &&
+                      pp->control_code == _NOTIFICATION_CODE_DISCONNECT,
+                  "remote_ipc boosted disconnect is delivered first",
+                  "first receive must take the disconnect notification");
+        }
+        check(
+            pp->prime_rc == -ETIMEDOUT && pp->before == 10 && pp->pending == 30,
+            mixed ? "remote_ipc forwarded loan above queued control"
+                  : "remote_ipc queued notification lends to busy receiver",
+            detail);
+    }
+    snprintf(detail, sizeof detail,
+             "%s receiver: rc=%d effective priority %d (want 30); "
+             "notify %s rc=%d errno=%d",
+             parked ? "waiting" : "arriving", pp->rc, pp->cur,
+             done ? "returned" : "did not return", done ? n->rc : 0,
+             done ? n->err : 0);
+    check(pp->rc < -0xffff && pp->cur == 30 && done && n->rc == 0,
+          mixed    ? "remote_ipc forwarded handoff after boosted disconnect"
+          : parked ? "remote_ipc matched notification lends its priority"
+                   : "remote_ipc received notification lends its priority",
+          detail);
 }
 
-int test_remote_ipc(void)
+int test_remote_ipc(bool ordinary)
 {
     struct ri_send snd;
     struct _server_info sinfo;
@@ -974,6 +1246,20 @@ int test_remote_ipc(void)
     }
 
     svc = channel_create(RTMUX_FLG_CHF_NET_MSG);
+    if (ordinary) {
+        coid = svc == -1
+                   ? -1
+                   : connect_attach(0, getpid(), svc, RTMUX_SIDE_CHANNEL, 0);
+        if (coid == -1)
+            test_fail("remote_ipc service setup", strerror(errno));
+        else {
+            ri_vthread_paths(svc, coid, pid, true);
+            (void) __connect_detach((uint64_t) coid);
+        }
+        if (svc != -1)
+            (void) channel_destroy(svc);
+        return 0;
+    }
     again = channel_create(RTMUX_FLG_CHF_NET_MSG);
     serr = errno;
     snprintf(detail, sizeof detail, "service chid=%d, second chid=%d errno=%d",
@@ -1060,12 +1346,13 @@ int test_remote_ipc(void)
         (void) msg_reply(rcvid, 0, &rep, 1);
     if (!test_wait_flag(&snd.done, 1, 2000))
         test_fail("remote_ipc sender", "the send did not return");
-    ri_vthread_paths(svc, coid, pid);
+    ri_vthread_paths(svc, coid, pid, false);
     ri_foreign_client_info(svc, false);
     ri_foreign_client_info(svc, true);
     ri_notify_reply_timeout(svc, coid);
+    ri_notify_lent_priority(svc, coid, RI_PARKED);
+    ri_notify_lent_priority(svc, coid, RI_BUSY);
     ri_netcon_rearm(svc, pid);
-    ri_notify_lent_priority(svc, coid);
 
     /* The service channel goes, under both connections. The registration
      * goes with it, and every call above fails where it used to succeed or
@@ -1082,14 +1369,22 @@ int test_remote_ipc(void)
         serr, err[0], err[1], err[2], plain, plain == -1 ? errno : 0);
     check(serr != 0 && err[0] != 0 && err[1] != 0 && err[2] != 0 && plain == -1,
           "remote_ipc calls fail on a destroyed service channel", detail);
-    svc = channel_create(RTMUX_FLG_CHF_NET_MSG);
+    svc = channel_create(RTMUX_FLG_CHF_NET_MSG | RTMUX_FLG_CHF_DISCONNECT);
     serr = errno;
     snprintf(detail, sizeof detail, "chid=%d errno=%d", svc,
              svc == -1 ? serr : 0);
     check(svc != -1,
           "remote_ipc service registers again after its channel went", detail);
-    if (svc != -1)
+    if (svc != -1) {
+        int client = connect_attach(0, getpid(), svc, RTMUX_SIDE_CHANNEL, 0);
+        if (client != -1)
+            ri_notify_lent_priority(svc, client, RI_CONTROL);
+        else
+            test_fail("remote_ipc mixed priority", strerror(errno));
         (void) channel_destroy(svc);
+        if (client != -1)
+            (void) __connect_detach((uint64_t) client);
+    }
     (void) __connect_detach((uint64_t) ncoid);
     (void) __connect_detach((uint64_t) coid);
     return 0;

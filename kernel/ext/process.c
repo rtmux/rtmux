@@ -1930,7 +1930,7 @@ void kext_signal_deliver(void *arg)
     rcu_read_lock(&connobj_rcu);
     chp = __atomic_load_n(&prp->sys_chp, __ATOMIC_ACQUIRE);
     status = chp ? notification_deliver(chp, prio, _NOTIFICATION_CODE_SIGNAL,
-                                        (uintptr_t) value, 0, 0)
+                                        (uintptr_t) value, 0, 0, NULL)
                  : ENXIO;
     rcu_read_unlock(&connobj_rcu);
     process_unpin(prp);

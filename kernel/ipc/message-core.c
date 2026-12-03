@@ -494,6 +494,45 @@ done:
 }
 
 
+static pril_t *send_loan_entry(pril_t *p)
+{
+    if (TYPE_MASK(p->type) == TYPE_THREAD || TYPE_MASK(p->type) == TYPE_VTHREAD)
+        return &((thread_t *) p)->send_loan;
+    return &((notification_t *) p)->send_loan;
+}
+
+void rdecl channel_send_add_locked(channel_t *chp, void *entry)
+{
+    pril_t *p = entry;
+
+    pril_add(&chp->send_queue, p);
+    if (channel_tracks_loans(chp)) {
+        pril_t *loan = send_loan_entry(p);
+        unsigned notify = TYPE_MASK(p->type) == TYPE_THREAD
+                              ? msg_client_notify_prio(entry)
+                              : 0;
+
+        loan->priority = notify ? (uint8_t) notify : p->priority;
+        loan->type = notify ? TYPE_FORWARDED_LOAN
+                            : TYPE_SEND_LOAN | (p->type & TYPE_FLAG_FIRST);
+        pril_add(notify ? &chp->forwarded_loans : &chp->ordinary_loans, loan);
+    }
+}
+
+void rdecl channel_send_rem_locked(channel_t *chp, void *entry)
+{
+    if (channel_tracks_loans(chp)) {
+        pril_t *loan = send_loan_entry(entry);
+
+        pril_rem(TYPE_MASK(loan->type) == TYPE_FORWARDED_LOAN
+                     ? &chp->forwarded_loans
+                     : &chp->ordinary_loans,
+                 loan);
+        loan->type = 0;
+    }
+    pril_rem(&chp->send_queue, entry);
+}
+
 /* Take a vthread off the queue of cop's channel, the send queue or the reply
  * queue by its state, under the channel's lock. The channel is read once: a
  * channel destroy clears cop->channel at any moment, after it has drained both
@@ -510,7 +549,7 @@ static void remote_ipc_unqueue(connect_t *cop, thread_t *thp)
     switch (thp->state) {
     case STATE_SEND:
     case STATE_NET_SEND:
-        pril_rem(&chp->send_queue, thp);
+        channel_send_rem_locked(chp, thp);
         break;
     default:
         LINKPRIL_REM(thp);
@@ -585,11 +624,13 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
     }
 
     act->args.ms.rparts = 0;
+    act->args.ms.dstmsglen = 0;
 
     switch (type) {
     case __KSYS_MSG_READV:
         act->args.ms.srcmsglen =
             (uint32_t) xferlen(act, kap->msg_readv.rmsg, kap->msg_readv.rparts);
+        act->args.ms.dstmsglen = act->args.ms.srcmsglen;
         act->args.ms.rmsg = kap->msg_readv.rmsg;
         act->args.ms.rparts = kap->msg_readv.rparts;
         act->args.ms.sparts = 0;
@@ -663,6 +704,13 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
     /* this is not a client blocked for server, no onbehalf */
     act->args.ms.server = 0;
     act->args.ms.coid = vtid;
+
+    /* The operation arguments are complete and still belong to this call. A
+     * NETCON never participates in the manager credential-sequence update.
+     */
+    struct _msg_info origin = {0};
+    get_rcvinfo_for(NULL, act, -1, cop, &origin);
+    uintptr_t value = (act->tid << 16) | (cop->un.remote.coid & 0xffff);
     debug_set_blocked_connect(act, cop,
                               __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE));
     act->state = STATE_REPLY;
@@ -681,13 +729,13 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
     LINKPRIL_BEG(remote_ipc.chp->reply_queue, act, thread_t);
     kspinlock_unlock(&remote_ipc.chp->lock);
 
-    prio = act->priority;
+    prio = (unsigned) origin.priority;
     if (prio > NUM_PRI - 1)
         prio = NUM_PRI - 1;
-    if ((status = notification_deliver(
-             remote_ipc.chp, prio | _NOTIFICATION_PRIO_VTID, type,
-             (act->tid << 16) | (cop->un.remote.coid & 0xffff), (intptr_t) act,
-             0)) != EOK) {
+    status =
+        notification_deliver(remote_ipc.chp, prio | _NOTIFICATION_PRIO_VTID,
+                             type, value, (int32_t) (intptr_t) act, 0, &origin);
+    if (status != EOK) {
         force_ready(act, (unsigned) status | _FORCE_SET_ERROR);
     }
 
@@ -1143,6 +1191,9 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
      * on the send queue.
      */
     ITF_SET(act, RTMUX_ITF_WAIT_PENDING);
+    bool tracked = channel_tracks_loans(chp);
+    if (tracked)
+        thread_send_publish(act, chp);
     act->state = STATE_NET_SEND; /* Must be set before calling block() */
     _TRACE_TH_EMIT_STATE(act, NET_SEND);
     block();
@@ -1174,6 +1225,8 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
          */
         atomic_clr((volatile unsigned *) &act->flags, RTMUX_FLG_THR_BUFF_MSG);
         SETKSTATUS(act, -ESRCH);
+        if (tracked)
+            thread_send_publish(act, NULL);
         cpu_smp_mb();
         ITF_CLR(act, RTMUX_ITF_WAIT_PENDING);
         ready(act);
@@ -1193,8 +1246,10 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
      */
     act->blocked_on = cop;
     IPC_BLK(act);
-    pril_add(&chp->send_queue, act);
+    channel_send_add_locked(chp, act);
     kspinlock_unlock(&chp->lock);
+    if (tracked)
+        thread_send_publish(act, NULL);
     inject_remote_reach(REMOTE_MSG_QUEUED);
     cpu_smp_mb();
     ITF_CLR(act, RTMUX_ITF_WAIT_PENDING);

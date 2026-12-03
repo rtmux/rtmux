@@ -404,23 +404,40 @@ static inline bool thread_raise_pend_loan(thread_t *thp,
     return false;
 }
 
-/* The loan a send queued on chp lends its server threads: the priority of the
- * queue head, or 0. Caller holds chp->lock.
+static inline bool channel_tracks_loans(const channel_t *chp)
+{
+    return (chp->flags &
+            (RTMUX_FLG_CHF_NET_MSG | RTMUX_FLG_CHF_FIXED_PRIORITY)) ==
+           RTMUX_FLG_CHF_NET_MSG;
+}
+
+void rdecl thread_send_publish(thread_t *thp, channel_t *chp);
+
+/* Send queue mutation and pending loan lookup. Caller holds chp->lock. */
+void rdecl channel_send_add_locked(channel_t *chp, void *entry);
+void rdecl channel_send_rem_locked(channel_t *chp, void *entry);
+
+/* The first ordinary entry includes boosted controls in delivery order.
+ * Forwarded entries lend the notification priority recorded at enqueue.
  */
 static inline unsigned channel_pending_loan_locked(channel_t *chp)
 {
-    pril_t *head;
-
     if (chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY)
         return 0;
-    head = pril_first(&chp->send_queue);
-    return head ? head->priority : 0;
+    pril_t *head = pril_first(&chp->send_queue);
+    pril_t *forwarded = pril_first(&chp->forwarded_loans);
+    if (!forwarded)
+        return head ? head->priority : 0;
+    pril_t *ordinary = pril_first(&chp->ordinary_loans);
+    return ordinary && ordinary->priority > forwarded->priority
+               ? ordinary->priority
+               : forwarded->priority;
 }
 
 /* Raise the pending-send loan to `pending` on every thread of chp's process
  * that last received on chp (a send or notification was queued there) and
  * reapply; with `walk`, also carry the change along what each is blocked in.
- * The raise is made under chp->lock and goes no higher than the queue head
+ * The raise is made under chp->lock and goes no higher than the pending loan
  * then, so a send received before the raise lends nothing. Each thread keeps
  * its own partition. The thread vector is read at most 32 slots per hold of the
  * process's vec_slock. The caller holds no spinlock. Defined in

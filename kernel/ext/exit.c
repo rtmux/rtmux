@@ -228,7 +228,7 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
                         thread_t *srv = thp->args.ms.server;
 
                         if (thp->state == STATE_SEND) {
-                            pril_rem(&chp->send_queue, thp);
+                            channel_send_rem_locked(chp, thp);
                         } else {
                             LINKPRIL_REM(thp);
 
@@ -588,6 +588,6 @@ void notification_notify_proc_terminated(process_t *parent, process_t *prp)
 
     notification_deliver(
         chp, prp->terming_priority ? prp->terming_priority : 10,
-        _NOTIFICATION_CODE_PROC_TERMINATED, (uintptr_t) prp->pid, -1, 0);
+        _NOTIFICATION_CODE_PROC_TERMINATED, (uintptr_t) prp->pid, -1, 0, NULL);
     rcu_read_unlock(&connobj_rcu);
 }

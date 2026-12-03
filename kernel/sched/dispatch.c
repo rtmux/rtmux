@@ -777,6 +777,29 @@ uint64_t rdecl sched_account_read(thread_t *thp, uint64_t now)
     return __atomic_load_n(&thp->running_time, __ATOMIC_RELAXED);
 }
 
+/* Caller holds the dispatch lock. During publication the channel lock orders
+ * the priority change with insertion, even before blocked_on is available.
+ */
+static void store_dispatch_priority(thread_t *thp, unsigned prio)
+{
+    channel_t *chp = thp->publishing_send;
+    if (!chp) {
+        thp->priority = (uint8_t) prio;
+        return;
+    }
+    if (thp->priority == prio)
+        return;
+
+    kspinlock_lock(&chp->lock);
+    bool queued = thp->send_loan.type != 0;
+    if (queued)
+        channel_send_rem_locked(chp, thp);
+    thp->priority = (uint8_t) prio;
+    if (queued)
+        channel_send_add_locked(chp, thp);
+    kspinlock_unlock(&chp->lock);
+}
+
 /*** Sporadic scheduler policy functions ***/
 /**
  * This code is used to update the replenishment object(s) adding them to the
@@ -848,7 +871,7 @@ void rdecl sched_ss_update(thread_t *thp,
              * change on thp reapplies it under sync_pi_slock.
              */
             target = thread_effective_prio(thp);
-            thp->priority = (uint8_t) target;
+            store_dispatch_priority(thp, target);
         } else {
             (void) thread_prio_update_dpp(thp, thp->dpp, 0); /* CHECKME */
         }
@@ -1769,7 +1792,8 @@ reread_state:
                 pcpu_array[cpu].pc_unblock_gen = gen;
                 rc = notification_deliver(
                     chp, thp->priority, _NOTIFICATION_CODE_UNBLOCK,
-                    (uintptr_t) rcvid, cop->scoid | RTMUX_SIDE_CHANNEL, 0);
+                    (uintptr_t) rcvid, cop->scoid | RTMUX_SIDE_CHANNEL, 0,
+                    NULL);
                 pcpu_array[cpu].pc_unblock_gen = 0;
                 pcpu_array[cpu].pc_soul_alloc_override = SOUL_OVERRIDE_NONE;
 
@@ -2167,7 +2191,7 @@ reread_state:
             return 0;
         }
 #endif
-        pril_rem(&schp->send_queue, thp);
+        channel_send_rem_locked(schp, thp);
 
         /* Unlinked and claimed in one lock window: a second force_ready now
          * sees blocked_on != cop and backs off instead of unlinking again. This
@@ -2340,7 +2364,7 @@ reread_state:
                 _TRACE_COMM_EMIT_SNOTIFICATION_QUN((-1), thp->priority);
                 notification_deliver(remote_ipc.chp, thp->priority,
                                      _NOTIFICATION_CODE_NET_UNBLOCK,
-                                     thp->un.remote.vtid, -1, 0);
+                                     thp->un.remote.vtid, -1, 0, NULL);
             }
 #endif
         } else {
@@ -3838,7 +3862,7 @@ static void rdecl adjust_priority_default(thread_t *thp,
 
         bool boost = prio > thp->priority;
 
-        thp->priority = (uint8_t) prio;
+        store_dispatch_priority(thp, prio);
 #if CONFIG_PROCESSORS_MAX > 1
 
         /* Requeue at the new priority on the same queue, under the same lock,
@@ -3895,7 +3919,7 @@ static void rdecl adjust_priority_default(thread_t *thp,
 #if CONFIG_PROCESSORS_MAX > 1
         /* Thread is running on another processor so kick it to adjust. */
         if (act != thp) {
-            thp->priority = (uint8_t) prio;
+            store_dispatch_priority(thp, prio);
             SENDIPI(thp->runcpu, IPI_RESCHED);
             break;
         }
@@ -3920,7 +3944,7 @@ static void rdecl adjust_priority_default(thread_t *thp,
                                          RTMUX_ATF_SMP_RESCHED,
                                          memory_order_release);
             }
-            act->priority = (uint8_t) prio;
+            store_dispatch_priority(act, prio);
             _TRACE_TH_EMIT_ANY_STATE(act, act->state);
             chk_dispatch(1);
             break;
@@ -3936,11 +3960,11 @@ static void rdecl adjust_priority_default(thread_t *thp,
              * unready/block point.
              */
             if (act->internal_flags & RTMUX_ITF_WAIT_PENDING) {
-                act->priority = (uint8_t) prio;
+                store_dispatch_priority(act, prio);
                 break;
             }
             if (sched_defer_displacement(act)) {
-                act->priority = (uint8_t) prio;
+                store_dispatch_priority(act, prio);
                 _TRACE_TH_EMIT_ANY_STATE(act, act->state);
                 break;
             }
@@ -3954,7 +3978,7 @@ static void rdecl adjust_priority_default(thread_t *thp,
                                            can steal act
                                            */
                 act->state = STATE_READY;
-                act->priority = (uint8_t) prio;
+                store_dispatch_priority(act, prio);
                 if (priority_inherit) {
                     RR_ADD_PREEMPT_TICK(act);
                     DISPATCH_LINK_BEG(dpp, act->priority, act);
@@ -3971,11 +3995,11 @@ static void rdecl adjust_priority_default(thread_t *thp,
 
                 SS_STOP_RUNNING(act, 1);
             } else {
-                act->priority = (uint8_t) prio;
+                store_dispatch_priority(act, prio);
                 _TRACE_TH_EMIT_ANY_STATE(act, act->state);
             }
         } else {
-            act->priority = (uint8_t) prio;
+            store_dispatch_priority(act, prio);
             _TRACE_TH_EMIT_ANY_STATE(act, act->state);
         }
 #else
@@ -3984,7 +4008,7 @@ static void rdecl adjust_priority_default(thread_t *thp,
             thread_t *oldact = act;
 
             /* Put active into ready queue */
-            act->priority = (uint8_t) prio;
+            store_dispatch_priority(act, prio);
             sched_account_expose(); /* single-writer: bill before idle_pick can
                                        steal act
                                        */
@@ -4009,7 +4033,7 @@ static void rdecl adjust_priority_default(thread_t *thp,
 
             SS_STOP_RUNNING(oldact, 1);
         } else {
-            act->priority = (uint8_t) prio;
+            store_dispatch_priority(act, prio);
             _TRACE_TH_EMIT_ANY_STATE(act, act->state);
         }
 #endif
@@ -4021,6 +4045,11 @@ static void rdecl adjust_priority_default(thread_t *thp,
         connect_t *cop;
         uint8_t cur_state;
         channel_t *schp;
+
+        if (thp->publishing_send) {
+            store_dispatch_priority(thp, prio);
+            break;
+        }
 
         /* Re-check state under the lock. A concurrent force_ready
          * (ksys_connect_detach's EBADF wakeup) or other path that pril_rem's
@@ -4041,9 +4070,9 @@ static void rdecl adjust_priority_default(thread_t *thp,
             cur_state = thp->state;
             if ((cur_state == STATE_SEND || cur_state == STATE_NET_SEND) &&
                 thp->blocked_on == cop) {
-                pril_rem(&schp->send_queue, thp);
+                channel_send_rem_locked(schp, thp);
                 thp->priority = (uint8_t) prio;
-                pril_add(&schp->send_queue, thp);
+                channel_send_add_locked(schp, thp);
             }
             kspinlock_unlock(&schp->lock);
             thp->priority = (uint8_t) prio;

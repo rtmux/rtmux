@@ -430,8 +430,8 @@ int rdecl sigevent_exe(const struct sigevent *evp,
                      (evp->sigev_notify & SIGEV_FLAG_CRITICAL
                           ? NOTIFICATION_DELIVER_CRITICAL_FLAG
                           : 0) |
-                         (reserved ? NOTIFICATION_DELIVER_RESERVED_FLAG
-                                   : 0)))) {
+                         (reserved ? NOTIFICATION_DELIVER_RESERVED_FLAG : 0),
+                     NULL))) {
                 return status;
             }
         }
@@ -552,7 +552,7 @@ static int notification_roottask(int code,
     }
 
     return notification_deliver(chp, priority, code, value,
-                                (intptr_t) RTMUX_SIDE_CHANNEL, flags);
+                                (intptr_t) RTMUX_SIDE_CHANNEL, flags, NULL);
 }
 
 int rdecl sigevent_notification_roottask(int code,

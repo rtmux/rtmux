@@ -1598,9 +1598,10 @@ int main(int argc, char *argv[])
         test_reply_fault();
         return finish(1);
     }
-    if (argc == 2 && !strcmp(argv[1], "--remote-ipc")) {
+    if (argc == 2 && (!strcmp(argv[1], "--remote-ipc") ||
+                      !strcmp(argv[1], "--remote-ipc-ordinary"))) {
         printf("[remote_ipc]\n");
-        if (test_remote_ipc() == TC_EXIT_SKIP)
+        if (test_remote_ipc(!strcmp(argv[1], "--remote-ipc-ordinary")) == TC_EXIT_SKIP)
             test_skip("remote_ipc", "fault injection unavailable");
         return finish(1);
     }
