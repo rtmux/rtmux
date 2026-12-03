@@ -498,17 +498,19 @@ enum {
 #define INJECT_OP_STALL_SEND_LEND 86
 
 /* STALL_COPIER(pid, ms): the msg copier, once a step of a job whose sender is
- * of process pid ends with the job queued again, spins for ms milliseconds in
- * that kernel call: the job is held between two steps, both its endpoints
- * claimed, with no copier step running, the state a channel destroy must give
- * it up from. While it is armed, every step of such a job ends at its first
- * read of the clock, after some of the copy is done, so the job is put back
- * between steps however fast the hart copies. SITE_STATUS reports whether it
- * was taken. The hold ends on SITE_RELEASE, after ms, or once a channel destroy
- * gives the held job up; SITE_STATUS(INJECT_SITE_COPIER_CANCELLED) reports
- * whether it ended that last way. An arm while a hold is on is refused (EBUSY).
- * SITE_RELEASE before the hold is taken withdraws the arm: SITE_STATUS stays
- * false and no hold begins until the next arm.
+ * of process pid ends with the job queued again, takes no job for ms
+ * milliseconds: its calls leave the job queued and yield, so the job is held
+ * between two steps, both its endpoints claimed, with no copier step running,
+ * the state a channel destroy must give it up from, and the copier's hart goes
+ * on running other threads. While it is armed, every step of such a job ends at
+ * its first read of the clock, after some of the copy is done, so the job is
+ * put back between steps however fast the hart copies. SITE_STATUS reports
+ * whether it was taken. The hold ends on SITE_RELEASE, after ms, or once a
+ * channel destroy gives the held job up;
+ * SITE_STATUS(INJECT_SITE_COPIER_CANCELLED) reports whether it ended that last
+ * way. An arm while a hold is on is refused (EBUSY). SITE_RELEASE before the
+ * hold is taken withdraws the arm: SITE_STATUS stays false and no hold begins
+ * until the next arm.
  */
 #define INJECT_OP_STALL_COPIER 87
 
@@ -777,6 +779,22 @@ enum {
  * timeout.
  */
 #define INJECT_OP_STALL_NETCON_READY 135
+
+/* COPIER_HOLD_INFO(0, 0): the last STALL_COPIER hold, for a test to report when
+ * its check fails, in one snapshot: INJECT_COPIER_HOLD_NONE if none was taken
+ * since the arm, else the milliseconds it lasted (so far, while it is on) times
+ * INJECT_COPIER_HOLD_HOWS plus how it ended: INJECT_COPIER_HOLD_ON (it is still
+ * on), _CANCELLED (a destroy gave the held job up), _TIME_UP or _RELEASED.
+ */
+#define INJECT_OP_COPIER_HOLD_INFO 164
+#define INJECT_COPIER_HOLD_NONE (-2)
+enum {
+    INJECT_COPIER_HOLD_ON,
+    INJECT_COPIER_HOLD_CANCELLED,
+    INJECT_COPIER_HOLD_TIME_UP,
+    INJECT_COPIER_HOLD_RELEASED,
+    INJECT_COPIER_HOLD_HOWS
+};
 
 enum inject_site {
     STALL_LOCK,

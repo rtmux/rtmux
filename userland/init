@@ -90,6 +90,19 @@ if test "$rtmux_run" = "reply-claim"; then
     exec /bin/sh -i
 fi
 
+if test "$rtmux_run" = "long-send-destroy"; then
+    echo "RTMux long-send-destroy: BEGIN"
+    /bin/pipe &
+    if waitfor /dev/pipe 10 && suite_at /bin/syscall_testing --long-send-destroy; then
+        echo "RTMux long-send-destroy: PASS"
+    else
+        echo "RTMux long-send-destroy: FAIL"
+    fi
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
 # Userspace lock-rank checker demonstration. Under CONFIG_ULOCK_DEBUG the libc
 # runs the lockdep-style checker, so the AB/BA mutex stress records an A,B and a
 # B,A edge across its workers and the checker reports the cycle and aborts. With

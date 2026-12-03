@@ -63,7 +63,8 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_REMOTE_REACH || op == INJECT_OP_EXIT_OVERLAPS ||
            op == INJECT_OP_IRQ_HEIR_PASSED || op == INJECT_OP_VALID_THP ||
            op == INJECT_OP_POISON_PROCESS || op == INJECT_OP_STALL_REMOTE_PIN ||
-           op == INJECT_OP_SOUL_GROW_CHECK || op == INJECT_OP_TAKE_RACE;
+           op == INJECT_OP_SOUL_GROW_CHECK ||
+           op == INJECT_OP_COPIER_HOLD_INFO || op == INJECT_OP_TAKE_RACE;
 }
 
 atomic_ullong inject_spin_state;
@@ -2087,18 +2088,24 @@ void inject_xfer_peek(const thread_t *act)
     inject_xfer_note(act, INJECT_XFER_PEEKS);
 }
 
-/* The STALL_COPIER hold, whose state copier_hold_slock guards (all but the
- * copier's own hand-off, copier_hold_pending): an arm, the copier taking the
- * hold (inject_copier_hold_begin, under msg_copy_slock in the section that
- * queues the job again), a destroy reporting its give-up of a job
+/* The STALL_COPIER hold, whose state copier_hold_slock guards: an arm, the
+ * copier taking the hold (inject_copier_hold_begin, under msg_copy_slock in the
+ * section that queues the job again), a destroy reporting its give-up of a job
  * (inject_copier_cancelled, under msg_copy_slock at detach), a release, and the
- * spin's own decision to end. Each is one critical section, so they happen in
- * one order: a hold is taken only from the arm that is current, an arm is
- * refused while a hold is on, a release ends only the hold it finds, and a
- * give-up counts only if it comes while the hold is on, before its time is up
- * or it is released. copier_held, the held job's receiver, is compared and
- * never dereferenced. The lock is a leaf of the debug class, taken under
- * msg_copy_slock or with no lock held.
+ * copier's own check that its time is up (inject_copier_held). Each is one
+ * critical section, so they happen in one order: a hold is taken only from the
+ * arm that is current, an arm is refused while a hold is on, a release ends
+ * only the hold it finds, and a give-up counts only if it comes while the hold
+ * is on, before its time is up or it is released. copier_held, the held job's
+ * receiver, is compared and never dereferenced. The lock is a leaf of the debug
+ * class, taken under msg_copy_slock or with no lock held.
+ *
+ * The hold does not spin in the copier's kernel call: a hart spinning there for
+ * seconds keeps the threads queued on it from running until an idle hart they
+ * may use takes them, and the test's own threads, which must run while the job
+ * is held, could wait out the whole hold that way. The copier's calls instead
+ * leave the held job queued and yield while the hold is on, at the priority its
+ * jobs lend it: the held job's, which is that of the threads the test runs.
  */
 static kspinlock_t copier_hold_slock = {
     .spin.name = "copier_hold_slock",
@@ -2109,36 +2116,64 @@ static bool copier_holding;         /* a hold is on */
 static bool copier_hold_cancelled;  /* the last one ended on a give-up */
 static const thread_t *copier_held; /* its job's receiver */
 static uint64_t copier_hold_end;    /* when its time is up */
-/* Set by inject_copier_hold_begin and consumed by inject_copier_hold, outside
- * the lock: both run in the one msg copier thread, in the same kernel call, so
- * the hand-off needs no more than that.
+/* For COPIER_HOLD_INFO: when the last hold began and ended, and how it ended
+ * (INJECT_COPIER_HOLD_*); none was taken since the arm while began is 0.
  */
-static atomic_bool copier_hold_pending;
+static uint64_t copier_hold_began, copier_hold_ended;
+static int copier_hold_how;
+static bool copier_hold_ran_out; /* a time-up end not yet reported */
 static atomic_uint diag_copier_polls;
 static atomic_int diag_copier_last;
 
+/* Under copier_hold_slock: the hold that is on ends at time at, the way how. */
+static void copier_hold_stop(int how, uint64_t at)
+{
+    copier_holding = false;
+    copier_hold_ended = at;
+    copier_hold_how = how;
+}
+
+/* Under copier_hold_slock, first thing in each section that looks at the hold,
+ * with now the section's one reading of the clock: a hold whose time is up
+ * ends, at its deadline, whichever section sees it first.
+ */
+static void copier_hold_expire_locked(uint64_t now)
+{
+    if (copier_holding && now >= copier_hold_end) {
+        copier_hold_stop(INJECT_COPIER_HOLD_TIME_UP, copier_hold_end);
+        copier_hold_ran_out = true;
+        atomic_store_explicit(&stall_site[STALL_COPIER].released_seen, false,
+                              memory_order_release);
+    }
+}
+
 /* Called by the msg copier under msg_copy_slock as it queues the job of
  * receiver rcv again between two steps, its sender of process pid: take the
- * hold if it is armed for pid. inject_copier_hold spins in it once that lock is
- * dropped.
+ * hold if it is armed for pid.
  */
 void inject_copier_hold_begin(pid_t pid, const thread_t *rcv)
 {
     kspinlock_lock(&copier_hold_slock);
     if (!copier_holding &&
         inject_stall_claim_pid(STALL_COPIER, pid, &copier_hold_end)) {
+        /* The claim's own reading of the clock: the deadline less the length,
+         * which only an arm changes, under this lock.
+         */
+        copier_hold_began =
+            copier_hold_end -
+            (uint64_t) atomic_load_explicit(&stall_site[STALL_COPIER].ms,
+                                            memory_order_relaxed) *
+                (qtimeptr->cycles_per_sec / 1000);
         copier_holding = true;
         copier_held = rcv;
+        copier_hold_how = INJECT_COPIER_HOLD_ON;
         atomic_store_explicit(&diag_copier_polls, 0, memory_order_relaxed);
 
         /* Holding before it is seen taken: the destroy the test starts once it
          * sees the hold must find it on.
          */
-        atomic_fetch_or_explicit(&stall_harts, 1ULL << get_cpunum(),
-                                 memory_order_release);
         atomic_store_explicit(&stall_site[STALL_COPIER].taken, true,
                               memory_order_release);
-        atomic_store_explicit(&copier_hold_pending, true, memory_order_relaxed);
     }
     kspinlock_unlock(&copier_hold_slock);
 }
@@ -2149,10 +2184,14 @@ void inject_copier_hold_begin(pid_t pid, const thread_t *rcv)
  */
 void inject_copier_cancelled(const thread_t *rcv)
 {
+    uint64_t now;
+
     kspinlock_lock(&copier_hold_slock);
+    now = r_time();
+    copier_hold_expire_locked(now);
     if (copier_holding && copier_held == rcv) {
-        copier_holding = false;
-        copier_hold_cancelled = r_time() < copier_hold_end;
+        copier_hold_cancelled = true;
+        copier_hold_stop(INJECT_COPIER_HOLD_CANCELLED, now);
         atomic_store_explicit(&stall_site[STALL_COPIER].released_seen, false,
                               memory_order_release);
     }
@@ -2164,55 +2203,44 @@ void inject_copier_cancelled(const thread_t *rcv)
  */
 static void inject_copier_release(void)
 {
+    uint64_t now;
+
     kspinlock_lock(&copier_hold_slock);
+    now = r_time();
+    copier_hold_expire_locked(now);
     atomic_store_explicit(&stall_site[STALL_COPIER].release, true,
                           memory_order_release);
     atomic_store_explicit(&stall_site[STALL_COPIER].pid, -1,
                           memory_order_release);
     if (copier_holding) {
-        copier_holding = false;
+        copier_hold_stop(INJECT_COPIER_HOLD_RELEASED, now);
         atomic_store_explicit(&stall_site[STALL_COPIER].released_seen, true,
                               memory_order_release);
     }
     kspinlock_unlock(&copier_hold_slock);
 }
 
-/* Called by the msg copier with msg_copy_slock dropped after a requeue: spin in
- * the hold inject_copier_hold_begin took, if it took one, until the job is
- * given up, the hold is released, or its time is up.
+/* Called by the msg copier at the start of each of its calls: whether a hold is
+ * on, in which case the call takes no job. A hold whose time is up ends here.
  */
-void inject_copier_hold(void)
+bool inject_copier_held(void)
 {
-    bool on = true;
+    bool on, ran_out;
 
-    if (!atomic_exchange_explicit(&copier_hold_pending, false,
-                                  memory_order_relaxed))
-        return;
-    inject_spin_begin();
-    while (on) {
-        bool timed_out = false;
-
-        kspinlock_lock(&copier_hold_slock);
-        if (copier_holding && r_time() >= copier_hold_end) {
-            timed_out = true;
-            copier_holding = false;
-            atomic_store_explicit(&stall_site[STALL_COPIER].released_seen,
-                                  false, memory_order_release);
-        }
-        on = copier_holding;
-        kspinlock_unlock(&copier_hold_slock);
-        if (timed_out) {
-            kprintf(
-                "DIAG copier taken=%d polls=%u last=%d\n",
+    kspinlock_lock(&copier_hold_slock);
+    copier_hold_expire_locked(r_time());
+    on = copier_holding;
+    ran_out = copier_hold_ran_out;
+    copier_hold_ran_out = false;
+    kspinlock_unlock(&copier_hold_slock);
+    if (ran_out) {
+        kprintf("DIAG copier taken=%d polls=%u last=%d\n",
                 (int) atomic_load(&stall_site[STALL_COPIER].taken),
                 atomic_load_explicit(&diag_copier_polls, memory_order_relaxed),
                 atomic_load_explicit(&diag_copier_last, memory_order_relaxed));
-            inject_diag_dump("copier hold ran out");
-        }
+        inject_diag_dump("copier hold ran out");
     }
-    inject_spin_end();
-    atomic_fetch_and_explicit(&stall_harts, ~(1ULL << get_cpunum()),
-                              memory_order_release);
+    return on;
 }
 
 /* Arm STALL_COPIER. Refused (EINVAL) with nothing changed for arguments
@@ -2226,6 +2254,7 @@ static int inject_copier_arm(uint64_t pid, uint64_t ms)
     if (ret != EOK)
         return ret;
     kspinlock_lock(&copier_hold_slock);
+    copier_hold_expire_locked(r_time());
     if (copier_holding) {
         ret = EBUSY;
         inject_arm_abort(STALL_COPIER);
@@ -2233,7 +2262,28 @@ static int inject_copier_arm(uint64_t pid, uint64_t ms)
         inject_arm_disarm(STALL_COPIER);
         copier_hold_cancelled = false;
         copier_held = NULL;
+        copier_hold_how = INJECT_COPIER_HOLD_ON;
+        copier_hold_began = 0;
         inject_arm_commit(STALL_COPIER, pid, ms, 0);
+    }
+    kspinlock_unlock(&copier_hold_slock);
+    return ret;
+}
+
+/* COPIER_HOLD_INFO: one snapshot of the last hold. */
+static int inject_copier_hold_info(void)
+{
+    uint64_t now, ticks;
+    int ret = INJECT_COPIER_HOLD_NONE;
+
+    kspinlock_lock(&copier_hold_slock);
+    now = r_time();
+    copier_hold_expire_locked(now);
+    if (copier_hold_began) {
+        ticks = (copier_holding ? now : copier_hold_ended) - copier_hold_began;
+        ret = (int) (ticks / (qtimeptr->cycles_per_sec / 1000)) *
+                  INJECT_COPIER_HOLD_HOWS +
+              copier_hold_how;
     }
     kspinlock_unlock(&copier_hold_slock);
     return ret;
@@ -2897,6 +2947,9 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_STALL_COPIER:
         ret = inject_copier_arm(arg0, arg1);
+        break;
+    case INJECT_OP_COPIER_HOLD_INFO:
+        ret = inject_copier_hold_info();
         break;
     case INJECT_OP_BLOCK_RELEASE_SENDER:
         ret = inject_block_release_sender(arg0, arg1);

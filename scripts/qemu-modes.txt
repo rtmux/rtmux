@@ -63,6 +63,7 @@ lkl-netd-stale
 loader-negative
 lock-debug
 logger-restart
+long-send-destroy    # waived: reply-claim runs the same channel teardown checks in CI
 monotonic-time
 mutex-uncontended
 mutex-wake

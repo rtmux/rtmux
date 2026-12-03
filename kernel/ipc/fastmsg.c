@@ -1914,10 +1914,8 @@ static thread_t *msg_copy_take(thread_t *act)
  * list if a wake was deferred to either claim meanwhile, unless a destroy has
  * begun, which the job then gives up, as the destroy's cancel may have passed
  * it while it was running.
- *
- * Returns whether it was queued again.
  */
-static bool msg_copy_requeue(thread_t *rcv)
+static void msg_copy_requeue(thread_t *rcv)
 {
     struct msg_copy_job *job = &rcv->copy_job;
     thread_t *snd = job->peer;
@@ -1944,7 +1942,6 @@ static bool msg_copy_requeue(thread_t *rcv)
         thread_prio_settle(msg_copier);
     if (drop)
         msg_copy_give_up(rcv, snd, chp);
-    return !drop;
 }
 
 /* The copy of rcv's job is done: write its info, decide, install what the
@@ -2034,8 +2031,7 @@ static void msg_copy_step(thread_t *act, thread_t *rcv)
     if (st == XFER_RESTART) {
         job->cur = act->xcur;
         act->xcur.armed = false;
-        if (msg_copy_requeue(rcv))
-            inject_copier_hold(); /* a hold the requeue took, if any */
+        msg_copy_requeue(rcv);
         return;
     }
     if (st) {
@@ -2085,6 +2081,14 @@ void kext_msg_copy(void *data)
     }
     if (__atomic_load_n(&msg_copier, __ATOMIC_ACQUIRE) != act) {
         kcall_err(act, EPERM);
+        return;
+    }
+
+    /* A job held between two steps by the copier hold fixture stays queued:
+     * this call takes nothing, and gives the hart to the threads waiting there.
+     */
+    if (inject_copier_held()) {
+        yield();
         return;
     }
     rcv = msg_copy_take(act);

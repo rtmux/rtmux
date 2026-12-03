@@ -153,6 +153,7 @@ void *test_shm_page(const char *name, int create);
  */
 int test_start_thread(pthread_t *tid, int policy, int prio, void *(*fn)(void *), void *arg);
 int test_reply_claim(void);
+int test_long_send_destroy(void);
 int test_kill_slow_reap(void);
 int test_exit_thread_report(void);
 int test_exit_never_dying(void);

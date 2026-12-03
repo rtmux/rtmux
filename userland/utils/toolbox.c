@@ -193,7 +193,7 @@ static const struct toolbox_applet applets[] = {
      "stall-chan-destroy PID MS | stall-force-join PID MS | "
      "stall-block-release PID TID MS | "
      "block-release-sender PID TID [repair] | "
-     "xfer-trace PID | xfer-stats N | "
+     "xfer-trace PID | xfer-stats N | copier-hold-info | "
      "stall-claim-held PID MS | stall-force-claimed PID MS | "
      "stall-cap-peek PID TID | stall-send-pick PID TID | "
      "grant-cap PID ipc|pa|debug|process | net-cred PID COID | "
@@ -4248,6 +4248,21 @@ static int applet_inject(int argc, char **argv)
         if (rc >= 0)
             printf("xfer-stats[%s]=%d\n", argv[2], rc);
         return rc < 0 ? 255 : (rc > 200 ? 200 : rc);
+    } else if (argc == 2 && !strcmp(argv[1], "copier-hold-info")) {
+        static const char *const how[INJECT_COPIER_HOLD_HOWS] = {
+            "still on", "cancelled", "time up", "released"};
+        int info = inject_call(INJECT_OP_COPIER_HOLD_INFO, 0, 0);
+
+        if (info == INJECT_COPIER_HOLD_NONE) {
+            printf("copier-hold: none taken\n");
+            return 3;
+        }
+        if (info < 0)
+            return 1; /* inject_call reported the refusal. */
+        printf("copier-hold: lasted %d ms, ended: %s\n",
+               info / INJECT_COPIER_HOLD_HOWS,
+               how[info % INJECT_COPIER_HOLD_HOWS]);
+        return 0;
     } else if (argc == 5 && !strcmp(argv[1], "pin")) {
         unsigned mode = !strcmp(argv[4], "saturate")  ? INJECT_PIN_SATURATE
                         : !strcmp(argv[4], "restore") ? INJECT_PIN_RESTORE

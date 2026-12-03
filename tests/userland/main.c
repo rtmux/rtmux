@@ -1659,6 +1659,12 @@ int main(int argc, char *argv[])
         return exit_unmap_child();
     if (argc == 2 && !strcmp(argv[1], "--slow-reap-child"))
         return slow_reap_child();
+    if (argc == 2 && !strcmp(argv[1], "--long-send-destroy")) {
+        printf("[long_send_destroy]\n");
+        if (test_long_send_destroy() == TC_EXIT_SKIP)
+            test_skip("long_send_destroy", "fault injection unavailable");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--reply-claim")) {
         printf("[reply_claim]\n");
         if (test_reply_claim() == TC_EXIT_SKIP)
