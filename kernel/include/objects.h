@@ -262,6 +262,14 @@ typedef struct process_entry {
      */
     uint32_t num_active_threads;
     uint32_t num_processes; /* # of processes created */
+    /* Reaps of its threads under way: counted when a thread leaves the thread
+     * vector, uncounted once its soul is freed, which can wait for a grace
+     * period in thread_reap_poll. The last thread out sets reap_last_out, and
+     * the reap that brings the count to 0 notifies roottask, which frees the
+     * process: no thread of it is freed after that.
+     */
+    unsigned reap_inflight;
+    bool reap_last_out;
     channel_t *death_chp;
     channel_t *sys_chp; /* system channel for notification delivery */
     /* The fields root, cwd, events, wap, and debug_waiting used to live here.
@@ -956,6 +964,16 @@ typedef struct thread_entry { /* Also used for vthread_entry */
      */
     thread_t *prio_defer_next;
     uint8_t prio_defer_cpu;
+
+    /* A reap whose grace period outlasted thread_destroy's wait, queued for
+     * thread_reap_poll: the link and grace period (goal, pending harts, and
+     * deferred callbacks). Written by the reaper before the push and by the
+     * poll after the take.
+     */
+    thread_t *reap_next;
+    struct rcu_head *reap_deferred;
+    uint64_t reap_harts;
+    uint32_t reap_goal;
 
     /* timestamp_last_block value the stall detector has already reported for
      * this thread (stall_scan_roottask_waiters, CONFIG_STALL_DETECTOR). Written

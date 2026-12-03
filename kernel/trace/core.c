@@ -1313,7 +1313,7 @@ begin:
                 want_next = 1;
                 /* Nada? */
             } else {
-                if ((get_inkernel() & INKERNEL_INTRMASK) == 0) {
+                if (!in_interrupt()) {
                     want_next = 1;
                     /* Schedule a flush */
                     want_emit = 1;

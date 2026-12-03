@@ -191,6 +191,12 @@ int rdecl kernel_thread_create(void (*entry)(void *),
                                thread_t **out);
 int rdecl kernel_thread_checkpoint(CPU_REGISTERS *regs);
 void rdecl thread_destroy(thread_t *thp);
+
+/* Finish reaps whose grace periods have passed. A poll temporarily takes the
+ * entire list. Called with no kspinlock held, from kernel_exit and idle.
+ */
+extern thread_t *thread_reap_list;
+void thread_reap_poll(void);
 void rdecl thread_exit_handover(process_t *prp, thread_t *thp);
 void rdecl thread_destroyall(thread_t *thp);
 void rdecl thread_cancel(thread_t *thp);

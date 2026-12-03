@@ -252,10 +252,10 @@ void kext_soul_stats(void *data)
         kap->live_threads +=
             (unsigned) (prp->threads.nentries - prp->threads.nfree);
 
-        /* A thread's timeout timer is allocated on its first timed wait and
-         * freed with the thread, so how many exist depends on which threads
-         * happened to time out. Counting them lets a leak test subtract that
-         * bounded, per-thread part from soul.timer.used.
+        /* A thread's timeout timer is allocated with the thread (or, for a
+         * thread made at boot, on its first timed wait) and freed with it.
+         * Counting them lets a leak test subtract that bounded, per-thread part
+         * from soul.timer.used.
          */
         for (unsigned t = 0; t < prp->threads.nentries; t++) {
             thread_t *thp = vector_lookup2(&prp->threads, t);

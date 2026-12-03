@@ -281,6 +281,15 @@ EXT unsigned rr_interval_mul INIT1(RTMUX_RR_INTERVAL_MUL_DEFAULT);
 EXT volatile unsigned inkernel;
 #endif
 
+/* Whether this hart is running an interrupt handler. Not get_inkernel() &
+ * INKERNEL_INTRMASK: those bits count the handlers of every hart, so they are
+ * set whenever any hart takes an interrupt.
+ */
+static inline bool in_interrupt(void)
+{
+    return get_pcpu()->pc_intr_depth != 0;
+}
+
 /* Wrappers around pcpu_array[cpu].pc_curthread. Use these instead of indexing
  * pcpu_array directly — they centralize the NULL-check (_chk variant) and the
  * bogus-pointer guard on store, so a stray write crashes at the store site
@@ -458,12 +467,13 @@ EXT soul_t notification_souls INITSOUL(LIMITS_NOTIFICATION,
                                        0);
 EXT soul_t sync_souls INITSOUL(LIMITS_SYNC, sizeof(ksync_t), 64, 0, 0);
 
-/* Every thread's first timed wait takes a timer from ksys_timer_timeout, a
- * realtime path; the pool shrinks back to its recent high water (object_free),
- * so its floor, not its peak, is what such a wait can count on. rt-abuse runs
- * about twenty threads that each hold a timeout timer; against the old floor of
- * 12 kheap.rt_allocs rose by 13 to 36 a run, all this pool regrowing on that
- * path, and at 64, the floor of the sync and connection pools, it stays 0
+/* A thread made at boot takes its timeout timer on its first timed wait, in
+ * ksys_timer_timeout, a realtime path (thread_create allocates the rest); the
+ * pool shrinks back to its recent high water (object_free), so its floor, not
+ * its peak, is what such a wait can count on. rt-abuse runs about twenty
+ * threads that each hold a timeout timer; against the old floor of 12
+ * kheap.rt_allocs rose by 13 to 36 a run, all this pool regrowing on that path,
+ * and at 64, the floor of the sync and connection pools, it stays 0
  * (docs/kstats.md "Allowed exceptions").
  */
 EXT soul_t timer_souls INITSOUL(LIMITS_TIMER, sizeof(ktimer_t), 64, 0, 0);
@@ -513,14 +523,9 @@ EXT int need_to_run_cpu INIT1(-1);
 EXT void *kcallptr;
 /* alives[] now lives at pcpu_array[hart].pc_alive */
 
-/* clockcycles_offset[] now lives at pcpu_array[hart].pc_clockcycles_offset */
-#if CONFIG_PROCESSORS_MAX > 1
-
-/* ipicmds[] now lives at pcpu_array[hart].pc_ipicmds */
+/* clockcycles_offset[] and ipicmds[] live in the per-hart pcpu. */
 EXT intrspin_t intr_slock;
 EXT intrspin_t clock_slock;
-
-#endif
 
 
 /* Prototypes for external declarations */

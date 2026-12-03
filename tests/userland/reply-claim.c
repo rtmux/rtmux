@@ -546,6 +546,8 @@ struct long_send {
     char pid[16];           /* this process's pid, for the child */
     atomic_int destroy_go; /* the destroyer may go */
     int destroy_rc, destroy_err;
+    /* When the destroyer was told to go, saw it, and had destroyed. */
+    uint64_t release_ns, go_ns, seen_ns, end_ns;
 };
 
 /* Parks first, and takes whatever send reaches it. */
@@ -759,8 +761,10 @@ static void *long_send_destroyer(void *raw)
      */
     while (!atomic_load(&l->destroy_go))
         (void) sched_yield();
+    l->seen_ns = test_mono_ns();
     l->destroy_rc = channel_destroy(l->chid);
     l->destroy_err = errno;
+    l->end_ns = test_mono_ns();
     return NULL;
 }
 
@@ -787,7 +791,7 @@ static void long_send_behind_claim(const char *pid, enum long_send_case which)
     struct long_send *l;
     pthread_t tr, ta, tb;
     bool started[3] = {false, false, false}, all_done = true;
-    char tid[24], child[16], detail[160], detail2[96];
+    char tid[24], child[16], detail[224], detail2[96];
     bool cross_ready = false;
     int steps = -1;
 
@@ -929,6 +933,7 @@ static void long_send_behind_claim(const char *pid, enum long_send_case which)
         test_fail(name, "the copier hold watcher did not start");
         goto out;
     }
+    l->release_ns = test_mono_ns();
     stall_watch_release(&watch);
 
     if (destroy) {
@@ -946,6 +951,7 @@ static void long_send_behind_claim(const char *pid, enum long_send_case which)
          * the hart that expires timers, so nothing here sleeps until it ends:
          * the watcher and the destroyer poll, and so does this wait.
          */
+        l->go_ns = test_mono_ns();
         atomic_store(&l->destroy_go, 1);
         if (destroying && long_send_spin_flag(&l->done[0], WAIT_MS) &&
             long_send_spin_flag(&l->done[2], WAIT_MS)) {
@@ -984,8 +990,14 @@ static void long_send_behind_claim(const char *pid, enum long_send_case which)
          * only then. (xfer-trace zeroed the count before the job.)
          */
         later_steps = xr_copier_steps();
-        snprintf(detail, sizeof detail, "copier took the job up %d times",
-                 later_steps);
+        snprintf(detail, sizeof detail,
+                 "copier took the job up %d times; the hold was seen %lld ms after "
+                 "the claim's release; the destroyer started %lld ms after its go "
+                 "and destroyed in %lld ms",
+                 later_steps, (long long) (l->go_ns - l->release_ns) / 1000000,
+                 l->seen_ns ? (long long) (l->seen_ns - l->go_ns) / 1000000 : -1LL,
+                 l->end_ns ? (long long) (l->end_ns - l->seen_ns) / 1000000 : -1LL);
+        printf("  INFO  long_send_destroyed_midway: %s\n", detail);
         check(later_steps == 1,
               "long_send_destroyed_midway gave the held job up", detail);
         goto out;
@@ -2200,6 +2212,7 @@ struct release_case {
     int coid;
     atomic_int locked, unlock, spinning, ready, go, sent;
     int send_rc;
+    _Atomic uint64_t unlocked_ns, woke_ns; /* when the waker let go, the target got it */
 };
 
 /* The target, on hart 1 until it blocks on the mutex. Woken by the waker on
@@ -2218,6 +2231,7 @@ static void *release_target(void *raw)
         ;
     (void) test_pin_mask(3);
     (void) pthread_mutex_lock(&c->lock);
+    atomic_store(&c->woke_ns, test_mono_ns());
     (void) pthread_mutex_unlock(&c->lock);
     /* Bounded, so a fixture that never receives it cannot hang the join. */
     (void) __timer_timeout(CLOCK_MONOTONIC,
@@ -2243,6 +2257,7 @@ static void *release_waker(void *raw)
         ;
     if (locked)
         (void) pthread_mutex_unlock(&c->lock);
+    atomic_store(&c->unlocked_ns, test_mono_ns());
     while (atomic_load(&c->unlock) < 2)
         sleep_ms(1);
     return NULL;
@@ -2278,7 +2293,8 @@ static void block_release_rewait(const char *pid)
     bool target_started = false, waker_started = false, spinner_started = false;
     bool serving = false, armed = false, entered = false, answered = false;
     int chid = -1, seen = -1, rcvid = -1;
-    char detail[128], buf = 0, rep = 'k';
+    uint64_t go_ns = 0, unlocked, woke;
+    char detail[192], buf = 0, rep = 'k';
     struct timespec at;
 
     if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
@@ -2315,6 +2331,7 @@ static void block_release_rewait(const char *pid)
     entered = inject_serve_cmd(&srv, "site-wait block-release") == 0;
     if (!entered)
         goto out;
+    go_ns = test_mono_ns();
     atomic_store(&c.unlock, 1);
 
     /* The hold ends by itself once the target is queued; then ask what the
@@ -2340,8 +2357,14 @@ out:
                                     "stall-block-release 2147483647 1 1");
         (void) inject_serve_cmd(&srv, "site-release block-release");
     }
-    snprintf(detail, sizeof detail, "held %d, sender answer %d", entered,
-             seen);
+    unlocked = atomic_load(&c.unlocked_ns);
+    woke = atomic_load(&c.woke_ns);
+    snprintf(detail, sizeof detail,
+             "held %d, sender answer %d; the waker let go %lld ms and the target "
+             "got the mutex %lld ms after the hold was seen",
+             entered, seen,
+             unlocked && go_ns ? (long long) (unlocked - go_ns) / 1000000 : -1LL,
+             woke && go_ns ? (long long) (woke - go_ns) / 1000000 : -1LL);
     answered = seen == 1 || seen == 2;
     check(entered && answered, "block release race fixture",
           detail);

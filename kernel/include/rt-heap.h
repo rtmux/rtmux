@@ -26,11 +26,12 @@
 
 /* The realtime path classes, in pcpu.pc_heap_ctx and the violation log. */
 enum rt_heap_ctx {
-    RT_HEAP_CTX_NONE,  /* not a realtime path */
-    RT_HEAP_CTX_TRAP,  /* interrupt, IPI or exception handler */
-    RT_HEAP_CTX_IPC,   /* message-passing call */
-    RT_HEAP_CTX_SCHED, /* scheduler call or dispatch on kernel exit */
-    RT_HEAP_CTX_TIMER, /* clock interrupt, clock or timer call, expiry */
+    RT_HEAP_CTX_NONE,   /* not a realtime path */
+    RT_HEAP_CTX_TRAP,   /* interrupt, IPI or exception handler */
+    RT_HEAP_CTX_IPC,    /* message-passing call */
+    RT_HEAP_CTX_SCHED,  /* scheduler call or dispatch on kernel exit */
+    RT_HEAP_CTX_TIMER,  /* clock interrupt, clock or timer call, expiry */
+    RT_HEAP_CTX_EXEMPT, /* on such a path, but an allowed exception */
 };
 
 extern _Atomic uint64_t kheap_postboot_allocs;
@@ -50,9 +51,10 @@ void rt_heap_note(size_t size, const void *site);
  */
 void rt_heap_report(void);
 
-/* Mark the calling hart as running a trap handler of class ctx and return the
- * previous mark, which the handler hands back to rt_heap_ctx_leave when it is
- * done. Marks nest: an interrupt taken in a kernel call restores the call's.
+/* Mark the calling hart as running a trap handler of class ctx, or an allowed
+ * exception (RT_HEAP_CTX_EXEMPT), and return the previous mark, which the
+ * caller hands back to rt_heap_ctx_leave when it is done. Marks nest: an
+ * interrupt taken in a kernel call restores the call's.
  */
 #define rt_heap_ctx_enter(cpu, ctx)                     \
     ({                                                  \

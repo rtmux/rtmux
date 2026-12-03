@@ -74,6 +74,7 @@ static const struct test_suite test_suites[] = {
     TEST_SUITE(sysconf),
     TEST_SUITE(gauges),
     TEST_SUITE_NAMED("kill-busy", kill_busy),
+    TEST_SUITE_NAMED("yield-steal", yield_steal),
 #undef TEST_SUITE_NAMED
 #undef TEST_SUITE
 };
@@ -1446,6 +1447,12 @@ int main(int argc, char *argv[])
         if (send_lend_window() == TC_EXIT_SKIP)
             test_skip("send_lend_window",
                       "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--thread-create-alloc-failure")) {
+        printf("[thread_create_alloc_failure]\n");
+        if (thread_create_alloc_failure() == TC_EXIT_SKIP)
+            test_skip("thread_create_alloc_failure", "fault injection unavailable");
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--disconnect-alloc-failure")) {

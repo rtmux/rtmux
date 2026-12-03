@@ -141,6 +141,9 @@ change or go with its code.
 | `BAD set_active_thread` | diagnostic | kernel | cpu, thp | `kernel/core/globals.c` |
 | `BUG` | diagnostic | kernel | prot | `arch/riscv/cpu-pte.c` |
 | `cpu_map_pages` | diagnostic | kernel | va | `arch/riscv/cpu-pgtable.c` |
+| `DIAG` | diagnostic | kernel | next-timer, now | `kernel/debug/inject.c` |
+| `DIAG copier` | diagnostic | kernel | last, polls, taken | `kernel/debug/inject.c` |
+| `DIAG hart` | diagnostic | kernel | kcall, phase | `kernel/debug/inject.c` |
 | `elf64_dyn` | diagnostic | kernel | r_offset | `kernel/module/initramfs-elf.c` |
 | `fdt` | diagnostic | kernel | status | `arch/riscv/startup/board.c` |
 | `first-server post-load state invalid` | diagnostic | kernel | entry | `kernel/init/roottask.c`, through `crash_halt` |

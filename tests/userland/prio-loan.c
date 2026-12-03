@@ -1272,18 +1272,18 @@ out:
 
 /* A grace-period wait spins its hart until every other hart is out of its
  * kernel call, so a hart held seconds in an injected stall holds every hart
- * that waits for a grace period meanwhile: thread teardown, a connection or
- * channel freed anywhere in a busy system. A test thread pinned to such a hart
- * cannot run, and the setups below, which need one running during a stall,
+ * that waits for a grace period meanwhile: a connection or channel freed
+ * anywhere in a busy system. (A thread's teardown gives its wait up after a
+ * moment and finishes later, so it does not.) A test thread pinned to such a
+ * hart cannot run, and the setups below, which need one running during a stall,
  * failed at random that way. They are retried when the count of those waits
  * rose; check here that it does. */
-#define RCU_PROBE_POOL 64
+#define RCU_PROBE_MAX_MS 12000 /* inside the stall, and the wait for the probe */
 
 struct rcu_probe {
     atomic_int ready, go, done;
-    atomic_int exit[RCU_PROBE_POOL];
-    /* Children released and the longest exit and join of one. Atomic: a
-     * timed-out wait reads them while the probe may still run.
+    /* Channels destroyed and the longest destroy of one. Atomic: a timed-out
+     * wait reads them while the probe may still run.
      */
     atomic_int tried;
     _Atomic long long ns;
@@ -1297,53 +1297,37 @@ static long long rcu_probe_now(void)
     return (long long) t.tv_sec * 1000000000LL + t.tv_nsec;
 }
 
-/* On hart 1, wait for its turn, then exit: its teardown waits for a grace
- * period.
- */
-static void *rcu_probe_child(void *arg)
-{
-    atomic_int *turn = arg;
-
-    while (!atomic_load(turn))
-        sleep_ms(1);
-    return NULL;
-}
-
-/* On hart 1, start the children before the stall. Once told to go, let them
- * exit one at a time and join each, until one is held for more than a second:
- * its grace-period wait overlapped the stall. Nothing here talks to another
- * process, which a stall can hold up until it ends.
+/* Pinned to hart 1. Once told to go, create and destroy a channel (the destroy
+ * waits for a grace period) until one destroy is held for more than a second:
+ * its wait overlapped the stall. Nothing here talks to another process, which
+ * a stall can hold up until it ends.
  */
 static void *rcu_probe_run(void *arg)
 {
     struct rcu_probe *s = arg;
-    pthread_t c[RCU_PROBE_POOL];
-    int n = 0, tried = 0;
-    long long longest = 0;
+    long long begin, longest = 0;
+    int tried = 0;
 
-    (void) test_pin_mask(2); /* the children inherit it */
-    while (n < RCU_PROBE_POOL &&
-           pthread_create(&c[n], NULL, rcu_probe_child, &s->exit[n]) == 0)
-        n++;
-    if (n == RCU_PROBE_POOL)
+    if (test_pin_mask(2) == 0)
         set_flag(&s->ready);
     while (!atomic_load(&s->go))
         sleep_ms(1);
-    for (int i = 0; i < n && longest <= 1000000000LL; i++) {
+    begin = rcu_probe_now();
+    while (longest <= 1000000000LL &&
+           rcu_probe_now() - begin < RCU_PROBE_MAX_MS * 1000000LL) {
         long long t0 = rcu_probe_now(), ns;
+        int chid = channel_create(0);
 
-        set_flag(&s->exit[i]);
-        (void) pthread_join(c[i], NULL);
+        if (chid == -1)
+            break;
+        (void) channel_destroy(chid);
         ns = rcu_probe_now() - t0;
         if (ns > longest)
             longest = ns;
         tried++;
         atomic_store(&s->ns, longest);
         atomic_store(&s->tried, tried);
-    }
-    for (int i = tried; i < n; i++) {
-        set_flag(&s->exit[i]);
-        (void) pthread_join(c[i], NULL);
+        sleep_ms(1);
     }
     set_flag(&s->done);
     return NULL;
@@ -1362,7 +1346,7 @@ static bool rcu_probe_wait(atomic_int *flag, long ms)
  * itself on failure. While hart 2 is held, anything that goes through another
  * process (a spawn, the stall watch's pipe) can be held until the stall ends,
  * so the handshake that the wait overlapped the stall stays in this process:
- * the probe sees one of its children held. The count only rises while a hart is
+ * the probe sees one of its destroys held. The count only rises while a hart is
  * held, so a read after the stall still proves the wait was counted.
  */
 static void mutex_stall_rcu_waits(void)
@@ -1385,10 +1369,10 @@ static void mutex_stall_rcu_waits(void)
     }
     snprintf(pid, sizeof pid, "%d", (int) getpid());
     pthread_mutex_lock(&mhl_mutex);
-    /* Phase 1: the children that will wait sit on hart 1 before any stall. */
+    /* Phase 1: the probe that will wait sits on hart 1 before any stall. */
     hs = spawn(&ts, rcu_probe_run, s, "rcu wait probe");
     if (!hs || !rcu_probe_wait(&s->ready, 5000)) {
-        phase = "probe: the children on hart 1 did not start within 5 s";
+        phase = "probe: the probe did not pin itself to hart 1 within 5 s";
         goto out;
     }
     n0 = rcu_stall_waits(true); /* hart 1 counts from 0, before the stall */
@@ -1398,7 +1382,7 @@ static void mutex_stall_rcu_waits(void)
     }
 
     /* Phase 2: arm a 10 s stall of hart 2 and its watch, then let the waiter
-     * lock and the probe start its children's exits at the same time.
+     * lock and the probe start its destroys at the same time.
      */
     hw = spawn(&tw, bound_locker, &waiter, "rcu wait waiter");
     if (!hw || inject_run("stall-lock-propagated", pid, "10000") ||
@@ -1408,13 +1392,13 @@ static void mutex_stall_rcu_waits(void)
     }
     set_flag(&waiter.go);
     set_flag(&s->go);
-    /* Phase 3: a child's exit on hart 1 is held by hart 2. */
+    /* Phase 3: a channel destroy on hart 1 is held by hart 2. */
     if (!rcu_probe_wait(&s->done, 20000)) {
         phase = "wait: the probe did not finish within 20 s";
         goto out;
     }
     if (atomic_load(&s->ns) <= 1000000000LL) {
-        phase = "wait: no child's exit was held by the stall";
+        phase = "wait: no channel destroy was held by the stall";
         goto out;
     }
 
@@ -1436,7 +1420,7 @@ static void mutex_stall_rcu_waits(void)
 out:
     if (phase)
         snprintf(why, sizeof why,
-                 "%s; hart 1 count %d (was %d before the reset), %d exit(s), longest %lld ns",
+                 "%s; hart 1 count %d (was %d before the reset), %d destroy(s), longest %lld ns",
                  phase, n1, n0, atomic_load(&s->tried), atomic_load(&s->ns));
     check(!phase, name, phase ? why : "");
     stall_watch_release(&watch);

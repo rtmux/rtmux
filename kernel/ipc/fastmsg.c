@@ -1348,14 +1348,18 @@ enum {
  * flag read under it is read with an acquire load.
  */
 static kspinlock_t msg_copy_slock;
-static thread_t *msg_copier;                /* set once, by its first call */
-static thread_t *msg_copy_head[NUM_PRI];    /* buckets of receivers */
-static thread_t **msg_copy_tail[NUM_PRI];   /* the link after the last job */
-static thread_t **msg_copy_utail[NUM_PRI];  /* the link after the last urgent */
+#ifdef MSG_COPY_JOBS
+static thread_t *msg_copier; /* set once, by its first call */
+#endif
+static thread_t *msg_copy_head[NUM_PRI];   /* buckets of receivers */
+static thread_t **msg_copy_tail[NUM_PRI];  /* the link after the last job */
+static thread_t **msg_copy_utail[NUM_PRI]; /* the link after the last urgent */
+#ifdef MSG_COPY_JOBS
 static uint64_t msg_copy_map[NUM_PRI / 64]; /* the nonempty buckets */
 static thread_t *msg_copy_running;          /* the job in a step, if any */
 static bool msg_copier_parked;              /* it waits for a job */
 static uint32_t msg_copier_park_seq;        /* the wait it parked in */
+#endif
 
 _Static_assert(NUM_PRI % 64 == 0, "the bucket map is whole words");
 
@@ -2269,18 +2273,7 @@ static int sendv_body(thread_t *act,
      * - check for cancellation
      */
 
-    /* Open a connobj_rcu read section for the cop/chp deref window. vec_slock
-     * around the vector_lookup (in inline_lookup_connect) protects the
-     * vector_add/grow path, but once we drop vec_slock a concurrent
-     * ksys_channel_destroy can vector_rem + rcu_sched_synchronize
-     * + object_free the chp out from under us, leaving cop->channel pointing at
-     * recycled heap memory whose first 16 bits are no longer the channel's
-     * flags.
-     *
-     * lookup_rcvid_open() uses the same per-CPU nesting guard as lookup_rcvid;
-     * lookup_rcvid_release at trap exit closes it.
-     */
-    lookup_rcvid_open();
+    /* Runs inside the lookup window ksys_msg_sendv opened. */
     captx.hdr = NULL;
     captx.nxfers = 0;
 
@@ -3082,19 +3075,29 @@ rcv_fault:
 }
 
 
-/* msg_sendv kcall: sendv_body() with the sender's connection reference released
- * on every path that did not publish the sender.
+/* msg_sendv kcall: sendv_body() inside a lookup window, with the sender's
+ * connection reference released on every path that did not publish the sender.
  */
 int kdecl ksys_msg_sendv(thread_t *act, struct kcall_args_msg_sendv *kap)
 {
     connect_t *held = NULL;
-    int r = sendv_body(act, kap, &held);
+    int r;
+
+    /* Open a connobj_rcu read section for sendv_body's cop/chp deref window.
+     * vec_slock around the vector_lookup (in inline_lookup_connect) protects
+     * the vector_add/grow path, but once it is dropped a concurrent
+     * ksys_channel_destroy can vector_rem + rcu_sched_synchronize + object_free
+     * the chp out from under the send, leaving cop->channel pointing at
+     * recycled heap memory. It uses the same per-CPU nesting guard as
+     * lookup_rcvid, and trap exit closes it, unless the free below does first.
+     */
+    lookup_rcvid_open();
+    r = sendv_body(act, kap, &held);
 
     /* The last reference of a connection whose channel is gone: this drop won
-     * connect_reap_claim, so nothing else will free it. sendv_body's lookup
-     * window stays open until trap exit and nothing past here uses what it
-     * covers, so close it before the free; the free's grace period waits for
-     * the other harts, as ksys_connect_detach's does.
+     * connect_reap_claim, so nothing else will free it. Nothing past here uses
+     * what the window covers, so close it before the free; the free's grace
+     * period waits for the other harts, as ksys_connect_detach's does.
      */
     if (held && connect_client_drop(held, thread_base_prio(act))) {
         lookup_rcvid_release();

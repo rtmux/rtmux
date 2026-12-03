@@ -478,9 +478,10 @@ static int insn_is_fp(uint32_t insn)
 }
 
 /* First FP instruction since this thread last lost the FP registers: allocate
- * its save area if it has none (zeroed, so a thread reads zeros before its
- * first write), load its context, take ownership of this hart's registers, and
- * let the instruction retry.
+ * its save area if it has none (only a thread made at boot; thread_create
+ * allocates the rest, zeroed, so a thread reads zeros before its first write),
+ * load its context, take ownership of this hart's registers, and let the
+ * instruction retry.
  *
  * Returns 0 if the trap is not an FP use or no memory is left, in which case
  * the caller treats it as an illegal instruction.
@@ -504,7 +505,7 @@ static int fpu_first_use(thread_t *thp, CPU_REGISTERS *regs)
 
     fp = FPUDATA_PTR(thp->fpudata);
     if (!fp) {
-        if (!(fp = object_alloc(thp->process, &fpu_souls))) {
+        if (!(fp = object_alloc(NULL, &fpu_souls))) { /* uncharged */
             KPRINTF_RATELIMITED("fpu_souls exhausted pid=%d tid=%u\n",
                                 thp->process->pid, thp->tid);
             return 0;
@@ -530,10 +531,12 @@ static int fpu_first_use(thread_t *thp, CPU_REGISTERS *regs)
 static inline void inkernel_intr_enter(void)
 {
     (void) __atomic_fetch_add(&inkernel, 1, __ATOMIC_ACQUIRE);
+    get_pcpu()->pc_intr_depth++;
 }
 
 static inline void inkernel_intr_leave(void)
 {
+    get_pcpu()->pc_intr_depth--;
     (void) __atomic_fetch_sub(&inkernel, 1, __ATOMIC_RELEASE);
 }
 
@@ -604,10 +607,9 @@ void strap_handler_c(CPU_REGISTERS *regs)
             inkernel_intr_leave();
         }
 
-        /* Interrupt — increment nesting depth (byte 0 of inkernel). Matches
-         * MIPS ADJUST_INKERNEL(k0,k1,k1,1,1) at interrupt entry. Read by
-         * INKERNEL_INTRMASK consumers in ipc/event.c, trace/core.c and
-         * ext/page.c to detect interrupt context.
+        /* Interrupt: count it in byte 0 of inkernel, which every hart shares
+         * (intrevent_flush in ipc/event.c waits for it to drain), and in this
+         * hart's pc_intr_depth, which in_interrupt() reads.
          */
         inkernel_intr_enter();
 

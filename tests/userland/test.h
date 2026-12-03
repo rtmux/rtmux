@@ -95,6 +95,7 @@ void console_inject(int c);
 void sleep_ms(long ms);
 int serial_unblock_child(int announce);
 int disconnect_under_alloc_failure(void);
+int thread_create_alloc_failure(void);
 struct stall_watch {
     pid_t pid;
     pid_t last_pid; /* child spawned by the last start, even after reaping */
@@ -347,6 +348,7 @@ int orphan_exit_mid(void);
 void test_spawn_storm(unsigned residents);
 void test_spawn_ocb_storm(unsigned laps);
 void test_kill_busy(void);
+void test_yield_steal(void);
 void test_exec_signal(void);
 int exec_signal_child(const char *what);
 int exec_signal_chain(const char *count);

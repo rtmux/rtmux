@@ -43,6 +43,23 @@ env:
   # the setup action's "packages" input.
 
 jobs:
+  single-hart-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rtmux
+      - name: Configure one hart
+        run: |
+          make defconfig
+          sed -i 's/^CONFIG_PROCESSORS_MAX=.*/CONFIG_PROCESSORS_MAX=1/' .config
+      - name: Build
+        run: make -j"$(nproc)"
+      - name: Boot one hart
+        run: CPUS=1 ./scripts/qemu-regress.sh --mode boot --timeout "$QEMU_BOOT_TIMEOUT"
+
   static:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

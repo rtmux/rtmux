@@ -274,7 +274,7 @@ unsigned cpu_start_others(uintptr_t start)
     if (CPU_VADDR_IN_RANGE(start))
         start = CPU_V2P(start);
 
-    for (unsigned i = 0; i < num_processors; i++) {
+    for (unsigned i = 0; i < num_processors && i < PROCESSORS_MAX; i++) {
         if (i == get_cpunum())
             continue;
 #ifdef CONFIG_DEBUG_INJECT
@@ -709,6 +709,22 @@ void cpu_idle(unsigned cpu)
                 atomic_store_explicit(&timer_drain_busy, 0,
                                       memory_order_release);
                 continue;
+            }
+
+            /* Reaps a long grace period left queued (thread_destroy): finish
+             * those whose grace period has passed, as kernel_exit does. Inside
+             * a counted kernel call, as the timer drain is, but with interrupts
+             * kept off: the nesting depth is held so the reap's lock pairs do
+             * not turn them on. Any left wait for the next look, here or at a
+             * kernel_exit.
+             */
+            if (__atomic_load_n(&thread_reap_list, __ATOMIC_RELAXED)) {
+                in_kcall_inc();
+                in_kcall_phase(IN_KCALL_PHASE_DISPATCH);
+                pcpu_array[cpu].pc_kspin_depth++;
+                thread_reap_poll();
+                pcpu_array[cpu].pc_kspin_depth--;
+                in_kcall_dec();
             }
 
             /* Clear the per-CPU pending-preempt-prio before we wfi. An IRQ that

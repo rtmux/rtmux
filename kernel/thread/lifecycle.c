@@ -849,7 +849,7 @@ void kext_stack_purge(void *p)
 {
     int r;
 
-    CRASHCHECK(get_inkernel() & INKERNEL_INTRMASK);
+    CRASHCHECK(in_interrupt());
     r = roottask_stack_purge((size_t) p);
     SETKSTATUS(get_active_thread(get_cpunum()), r);
 }
@@ -1173,6 +1173,63 @@ int rdecl kernel_thread_create(void (*entry)(void *),
     return EOK;
 }
 
+static void thread_wait_state_free(thread_t *thp);
+
+/* With no owner to match, an injected allocation failure is asked for here, for
+ * prp, the process the thread is made in.
+ */
+static bool thread_wait_state_fail(process_t *prp, soul_t *soulp)
+{
+#ifdef CONFIG_DEBUG_INJECT
+    return inject_should_fail_alloc(prp, soulp);
+#else
+    (void) prp;
+    (void) soulp;
+    return false;
+#endif
+}
+
+/* A thread's timeout timer and FP save area, allocated when it is made so that
+ * neither its first timed wait nor its first FP instruction grows a pool on a
+ * realtime path. Both stay with the thread until its teardown frees them; the
+ * timeout kcall and the first-FP-use trap allocate only for a thread made at
+ * boot, which does not come through thread_create. Neither is charged to the
+ * process's limits (NULL owner, at every allocation and free): the timer is not
+ * one of its timers (LIMITS_TIMER), and fpu_souls has no limit type of its own.
+ *
+ * Return value: ENOERROR, or EAGAIN with nothing held.
+ */
+static int thread_wait_state_alloc(process_t *prp, thread_t *thp)
+{
+    if (thread_wait_state_fail(prp, &timer_souls) ||
+        !(thp->timeout = timer_alloc(NULL)))
+        return EAGAIN;
+
+    /* object_alloc hands a soul back zeroed, so the thread reads zeros before
+     * its first FP write. No hart owns the registers yet: ownership is
+     * pc_active_fpu, set on first use.
+     */
+    if (thread_wait_state_fail(prp, &fpu_souls) ||
+        !(thp->fpudata = object_alloc(NULL, &fpu_souls))) {
+        thread_wait_state_free(thp);
+        return EAGAIN;
+    }
+    return ENOERROR;
+}
+
+/* Undo thread_wait_state_alloc for a thread that never ran. */
+static void thread_wait_state_free(thread_t *thp)
+{
+    if (thp->timeout) {
+        timer_free(NULL, thp->timeout);
+        thp->timeout = NULL;
+    }
+    if (thp->fpudata) {
+        object_free(NULL, &fpu_souls, FPUDATA_PTR(thp->fpudata));
+        thp->fpudata = NULL;
+    }
+}
+
 /* Create a new thread.
  *
  * Allocates and initializes a thread_t (address space, priority, scheduler
@@ -1229,6 +1286,11 @@ int rdecl thread_create(thread_t *act,
     snap_time(&thp->start_time, 1);
     /* no need to init thp->timestamp_since_block since we start READY */
 
+    if (thread_wait_state_alloc(prp, thp) != ENOERROR) {
+        object_free(prp, &thread_souls, thp);
+        return EAGAIN;
+    }
+
     /* Determine the new thread's address space. Three cases:
      *   (a) sibling thread (act->process == prp): inherit caller's
      *       as.  Common case for pthread_create within a process.
@@ -1261,6 +1323,7 @@ int rdecl thread_create(thread_t *act,
         extern int mm_roottask_view_install(process_t *);
         int rc = mm_roottask_view_install(prp);
         if (rc != EOK) {
+            thread_wait_state_free(thp);
             object_free(prp, &thread_souls, thp);
             return rc;
         }
@@ -1272,6 +1335,7 @@ int rdecl thread_create(thread_t *act,
             as_prp = prp;
         int status = thread_set_as_prp(thp, as_prp);
         if (status != EOK) {
+            thread_wait_state_free(thp);
             object_free(prp, &thread_souls, thp);
             return status;
         }
@@ -1337,6 +1401,7 @@ int rdecl thread_create(thread_t *act,
     if (IS_SCHED_SS(thp)) {
         if (!(thp->schedinfo.ss_info = object_alloc(prp, &ssinfo_souls))) {
             (void) thread_set_as_prp(thp, NULL);
+            thread_wait_state_free(thp);
             object_free(prp, &thread_souls, thp);
             return EAGAIN;
         }
@@ -1421,6 +1486,7 @@ retry_add:
             thp->schedinfo.ss_info = NULL;
         }
         (void) thread_set_as_prp(thp, NULL);
+        thread_wait_state_free(thp);
         object_free(prp, &thread_souls, thp);
 
         /* pthread_create in a process whose exit has begun gets EAGAIN, the
@@ -1463,6 +1529,7 @@ retry_add:
                 object_free(prp, &ssinfo_souls, thp->schedinfo.ss_info);
                 thp->schedinfo.ss_info = NULL;
             }
+            thread_wait_state_free(thp);
             thread_soul_free(prp, thp);
             return r;
         }
@@ -1701,6 +1768,173 @@ void rdecl thread_exit_handover(process_t *prp, thread_t *thp)
     inject_exit_handed_over(prp);
 }
 
+/* The last-thread notification: tell roottask that prp has no thread left, so
+ * that it frees the process's resources and answers its parent's wait. This is
+ * the sole trigger for that cleanup, for a normal exit and an abnormal death
+ * alike: proc_exit only marks TERMING and steers the threads to self-reap, and
+ * the single cleanup path in proc_terminate then frees channels, timers, fds,
+ * memory and the soul and notifies the parent, by causality once every thread
+ * is gone.
+ *
+ * It goes straight into roottask's process channel
+ * (sigevent_notification_roottask_reserved), not through sigevent_proc, which
+ * resolves ROOTTASK_COID through kernel_threads_prp->chancons[0] and fails. The
+ * notice draws on the soul the process has held since it was created
+ * (kext_process_create), so it cannot fail for want of one.
+ */
+static void thread_notify_last_out(process_t *prp)
+{
+    struct sigevent ev;
+    pid_t pid = prp->pid; /* prp may be freed once roottask is readied */
+    int nrc;
+
+    proc_threads_destroyed(prp, &ev);
+    nrc = sigevent_notification_roottask_reserved(
+        ev.sigev_code, (unsigned) ev.sigev_priority,
+        (uintptr_t) ev.sigev_value.sival_int);
+
+    /* Losing this leaves the process with no threads and nobody to free it, and
+     * its parent's wait unanswered: say so.
+     */
+    if (nrc != EOK)
+        kprintf(
+            "thread_destroy: pid %d: last-thread notification failed (%d)\n",
+            (int) pid, nrc);
+}
+
+/* A reap of prp's has freed its thread. The one that leaves no reap under way
+ * after the last thread out sends the last-thread notification.
+ */
+static void thread_reap_done(process_t *prp)
+{
+    bool notify = false;
+
+    /* Serialize the zero-count decision with vector removal and enrollment.
+     * Otherwise a new last reap can set reap_last_out after this reap drops the
+     * count to zero but before it reads the flag, causing an early notice.
+     */
+    kspinlock_lock(&prp->vec_slock);
+    if (--prp->reap_inflight == 0 && prp->reap_last_out) {
+        prp->reap_last_out = false;
+        notify = true;
+    }
+    kspinlock_unlock(&prp->vec_slock);
+    if (notify)
+        thread_notify_last_out(prp);
+}
+
+/* The rest of a reap once its grace period has passed: no kernel reader that
+ * found thp before it left the thread vector is left. Wait out its pins and any
+ * hart that still names it current (the self-reaping hart until its kernel_exit
+ * moves on), then free it.
+ */
+static void thread_reap_finish(process_t *prp, thread_t *thp)
+{
+    thread_prio_defer_cancel(thp);
+    (void) tthread_wait_unpinned(thp);
+    thread_destroy_wait_inactive(thp, prp);
+    thread_soul_free(prp, thp);
+    thread_reap_done(prp);
+}
+
+/* How long thread_destroy waits for its grace period before it leaves the rest
+ * of the reap to thread_reap_poll. A hart outside any kernel call is quiescent
+ * at once, so a grace period that takes longer means one held in a long kernel
+ * call.
+ */
+#define THREAD_REAP_WAIT_NS 1000000ULL
+
+/* Reaps whose grace period outlasted thread_destroy's wait, newest first. A
+ * push races only another push or the poll's take, which takes the list whole,
+ * so no lock is needed.
+ */
+thread_t *thread_reap_list;
+
+static void thread_reap_push(thread_t *first, thread_t *last)
+{
+    thread_t *head = __atomic_load_n(&thread_reap_list, __ATOMIC_RELAXED);
+
+    do {
+        last->reap_next = head;
+    } while (!__atomic_compare_exchange_n(&thread_reap_list, &head, first, 1,
+                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
+/* Queue the rest of thp's reap. Its grace period also waits for this hart,
+ * which the wait left out: a self-reap reads thp on its way out of the kernel
+ * after thread_destroy returns, and the poll may run on another hart.
+ */
+static void thread_reap_queue(thread_t *thp, const struct rcu_sched_grace *gp)
+{
+    thp->reap_goal = gp->goal;
+    thp->reap_deferred = gp->deferred;
+    thp->reap_harts = gp->pending | (1ULL << get_cpunum());
+    thread_reap_push(thp, thp);
+}
+
+/* Do not spin in an idle poll with interrupts masked. Once the grace period has
+ * passed no new lookup can acquire a pin; an existing pin or active hart can
+ * instead be checked on the next poll. A priority settle queued for thp is
+ * withdrawn first: one that ran later could pin thp after this check, and
+ * thread_reap_finish would then wait for that pin.
+ */
+static bool thread_reap_ready(thread_t *thp)
+{
+    thread_prio_defer_cancel(thp);
+    uint64_t online = cpu_online_snapshot();
+    bool active = false;
+
+    if (__atomic_load_n(&thp->pin_count, __ATOMIC_ACQUIRE) != 0)
+        return false;
+    for (unsigned cpu = 0; cpu < num_processors; cpu++) {
+        if (!cpu_in_mask(online, cpu) ||
+            __atomic_load_n(&pcpu_array[cpu].pc_curthread, __ATOMIC_ACQUIRE) !=
+                thp)
+            continue;
+        active = true;
+        if (cpu != get_cpunum())
+            SENDIPI(cpu, IPI_RESCHED);
+    }
+    return !active;
+}
+
+/* Reaps one poll finishes at most. The idle loop polls with interrupts masked,
+ * and a long grace period can leave many reaps ready at once: the rest wait for
+ * the next poll, here or at another hart's kernel_exit.
+ */
+#define THREAD_REAP_BATCH 8
+
+void thread_reap_poll(void)
+{
+    thread_t *thp, *next, *keep = NULL, *keep_last = NULL;
+    unsigned finished = 0;
+
+    if (!__atomic_load_n(&thread_reap_list, __ATOMIC_RELAXED))
+        return;
+    thp = __atomic_exchange_n(&thread_reap_list, NULL, __ATOMIC_ACQUIRE);
+    for (; thp; thp = next) {
+        struct rcu_sched_grace gp = {.goal = thp->reap_goal,
+                                     .pending = thp->reap_harts,
+                                     .deferred = thp->reap_deferred};
+
+        next = thp->reap_next;
+        if (finished < THREAD_REAP_BATCH && rcu_sched_poll(&gp) &&
+            thread_reap_ready(thp)) {
+            thread_reap_finish(thp->process, thp);
+            finished++;
+            continue;
+        }
+        thp->reap_harts = gp.pending;
+        thp->reap_deferred = gp.deferred;
+        thp->reap_next = keep;
+        if (!keep)
+            keep_last = thp;
+        keep = thp;
+    }
+    if (keep)
+        thread_reap_push(keep, keep_last);
+}
+
 /* Destroy a thread.
  *
  * Atomically claims the thread, defers destruction of a victim still running a
@@ -1928,7 +2162,7 @@ void rdecl thread_destroy(thread_t *thp)
 
         thp->timeout_flags = 0;
         if (thp->timeout) {
-            timer_free(prp, thp->timeout);
+            timer_free(NULL, thp->timeout);
             thp->timeout = NULL;
         }
 
@@ -2112,7 +2346,7 @@ void rdecl thread_destroy(thread_t *thp)
      */
     if (thp->timeout) {
         timeout_stop(thp);
-        timer_free(prp, thp->timeout);
+        timer_free(NULL, thp->timeout);
         thp->timeout = NULL;
     }
 
@@ -2143,6 +2377,15 @@ void rdecl thread_destroy(thread_t *thp)
          * empty vector and fires once.
          */
         last_active = (prp->threads.nentries == prp->threads.nfree);
+
+        /* Counted before the lock drops, so the reap that empties the vector
+         * finds every earlier one that has not freed its thread yet; its mark
+         * is set while it is itself counted, so no reap sees the count reach 0
+         * before the mark is there.
+         */
+        prp->reap_inflight++;
+        if (last_active)
+            prp->reap_last_out = true;
         kspinlock_unlock(&prp->vec_slock);
         if (stats_enabled && join_woke) {
             t1 = cpu_clock_ticks();
@@ -2180,10 +2423,7 @@ void rdecl thread_destroy(thread_t *thp)
             post_name_cycles = cpu_clock_ticks() - t0;
     }
 
-    /* Reaping is synchronous on every path: join_woke is stats-only attribution
-     * and never selects a deferred or worker-thread reclaim handoff.
-     *
-     * RCU drain. At this point thp has been removed from prp->threads
+    /* RCU drain. At this point thp has been removed from prp->threads
      * (vector_rem above) so no NEW reader can find it. But a concurrent
      * BKL-less kcall on another CPU may still hold a thp pointer from a
      * vector_lookup performed BEFORE our vector_rem. Wait here for every
@@ -2229,58 +2469,32 @@ void rdecl thread_destroy(thread_t *thp)
         stats_destroy_t4 = cpu_clock_ticks();
         stats_have = true;
     } else {
-        rcu_sched_synchronize();
-        thread_prio_defer_cancel(thp);
-        (void) tthread_wait_unpinned(thp);
-        thread_destroy_wait_inactive(thp, prp);
-        thread_soul_free(prp, thp);
+        struct rcu_sched_grace gp;
+
+        /* A grace period that outlasts the wait (a hart held in a long kernel
+         * call) finishes in thread_reap_poll instead, rather than hold this
+         * hart, and on the boot hart every timer, for as long. Idle harts poll
+         * deferred reaps on their bounded idle timer. With timers disabled
+         * there may be no further interrupt anywhere, so do not defer: wait
+         * here and finish without relying on a future poll.
+         */
+        if (kopt.disable_timer) {
+            rcu_sched_synchronize();
+        } else if (!rcu_sched_try_synchronize(THREAD_REAP_WAIT_NS, &gp)) {
+            thread_reap_queue(thp, &gp);
+            return;
+        }
+        thread_reap_finish(prp, thp);
+        return;
     }
 
-    /* If this was the last active thread, notify roottask so it can clean up
-     * process resources (FDs, channels, memory) and wake the parent's
-     * waitpid(). Without this, abnormal termination (e.g. ldso failure →
-     * DESTROYALL) leaves the process as a resource-leaking zombie and the
-     * parent blocked forever.
-     *
-     * Route directly to roottask via sigevent_notification_roottask rather than
-     * sigevent_proc: the latter resolves ROOTTASK_COID through the dangling
-     * "kernel_threads_prp->chancons[0]" and returns ESRCH, so the notification
-     * never arrives and the dead process's parent stays blocked in STATE_REPLY.
-     * The resident proc_threads_destroyed() callback fills the sigevent fields,
-     * then sigevent_notification_roottask() delivers straight into roottask's
-     * process channel — no connection-table indirection. See the helper's
-     * banner in event.c. rc12 — this is now the SOLE trigger for process
-     * resource cleanup, for BOTH normal exit and abnormal death. The TERMING
-     * suppression is gone: normal exit (proc_exit) only marks TERMING + steers
-     * the threads to self-reap and returns; the last thread out fires this
-     * notification, and the single cleanup path in proc_terminate frees
-     * channels / timers / FDs / memory / soul and notifies the parent.
-     * Resources are thus freed only after every thread is gone — by causality,
-     * not by the old hopeful in-line sequencing that raced still-reaping
-     * threads.
+    /* The instrumented reap waits its grace period out, so that the stats
+     * measure the whole of it; it ends like thread_reap_finish.
      */
-    if (last_active) {
-        struct sigevent ev;
+    {
         uint64_t t0 = stats_enabled && join_woke ? cpu_clock_ticks() : 0;
-        pid_t pid = prp->pid; /* prp may be freed once roottask is readied */
-        int nrc;
 
-        /* The notice draws on the soul the process has held since it was
-         * created (kext_process_create), so it cannot fail for want of one.
-         */
-        proc_threads_destroyed(prp, &ev);
-        nrc = sigevent_notification_roottask_reserved(
-            ev.sigev_code, (unsigned) ev.sigev_priority,
-            (uintptr_t) ev.sigev_value.sival_int);
-
-        /* Losing this leaves the process with no threads and nobody to free it,
-         * and its parent's wait unanswered: say so.
-         */
-        if (nrc != EOK)
-            kprintf(
-                "thread_destroy: pid %d: last-thread notification failed "
-                "(%d)\n",
-                (int) pid, nrc);
+        thread_reap_done(prp);
         if (stats_enabled && join_woke)
             post_notify_cycles = cpu_clock_ticks() - t0;
     }
