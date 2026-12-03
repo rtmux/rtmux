@@ -60,6 +60,28 @@
  */
 #define PTE_FLAG_BITS 0x3FFUL
 
+/* T-Head C9xx memory attributes, in PTE bits 59..63 while the M-mode bit
+ * MXSTATUS.MAEE is set. An all-zero field then means non-cacheable, and an
+ * atomic on such a page faults. Values follow Linux _PAGE_PMA_THEAD and
+ * _PAGE_IO_THEAD; bit 60 (SH) is not in the openc906 user manual (5.2), Linux
+ * sets it anyway.
+ */
+#define PTE_THEAD_SO (1UL << 63) /* strong order (device) */
+#define PTE_THEAD_C (1UL << 62)  /* cacheable */
+#define PTE_THEAD_B (1UL << 61)  /* bufferable */
+#define PTE_THEAD_SH (1UL << 60) /* shareable */
+
+/* Memory type of every leaf PTE that maps RAM, and of one that maps anything
+ * else. Non-leaf PTEs carry neither.
+ */
+#ifdef CONFIG_THEAD_MAE
+#define PTE_ATTR_MEM (PTE_THEAD_C | PTE_THEAD_B | PTE_THEAD_SH)
+#define PTE_ATTR_IO (PTE_THEAD_SO | PTE_THEAD_SH)
+#else
+#define PTE_ATTR_MEM 0UL
+#define PTE_ATTR_IO 0UL
+#endif
+
 /* The kernel's direct map of physical memory: a table's or a page's physical
  * address as a pointer. The one definition for the kernel, roottask and the
  * walkers in sv39-lookup.h; a host test that has no direct map defines

@@ -35,6 +35,8 @@ config RISCV_PLIC
       attach fails with EINVAL. PB-INTC-ABSENT in
       docs/platform-boundary-contracts.md lists what that costs userland.
 
+menu "MMU"
+
 config PAGE_OFFSET
     hex "Kernel virtual address base (PAGE_OFFSET)"
     default 0xffffffe000000000
@@ -46,6 +48,21 @@ config PA_BITS
 config VA_BITS
     int "Virtual address bits"
     default 39
+
+config THEAD_MAE
+    bool "T-Head C9xx memory attributes in PTEs"
+    default n
+    help
+      Set the T-Head memory type bits (PTE bits 59..63) in every leaf PTE.
+      Needed on C9xx cores whose firmware leaves MXSTATUS.MAEE set, such as
+      the C906 in the Milk-V Duo 256M: with the bits zero, RAM is
+      non-cacheable there and the first atomic faults.
+
+      The bits are reserved everywhere else.  A kernel built with this
+      faults as soon as paging is on when MAEE is clear or the core is not
+      a T-Head one, QEMU included.
+
+endmenu
 
 config KERNEL_LOAD_PA
     hex "Physical address the kernel is linked to run at"

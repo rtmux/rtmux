@@ -28,6 +28,19 @@ int cpu_map_pages(pagetable_t pgdir,
 /* Give one page-table page back to its allocator (kind: POISON_PGTABLE_*) */
 void cpu_pgtable_page_release(void *va, unsigned kind);
 
+/* Memory type bits for leaf PTEs mapping [pa, pa + len); -1 if none fits */
+#ifdef CONFIG_THEAD_MAE
+int cpu_pte_attr(paddr_t pa, paddr_t len, uint64_t *attr);
+#else
+static inline int cpu_pte_attr(paddr_t pa, paddr_t len, uint64_t *attr)
+{
+    (void) pa;
+    (void) len;
+    *attr = 0;
+    return 0;
+}
+#endif
+
 /* Free a page table tree (walk and free all levels) */
 void cpu_pgdir_free(pagetable_t pgdir);
 

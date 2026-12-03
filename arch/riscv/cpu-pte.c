@@ -18,6 +18,7 @@
 #include "as.h"
 #include "mm-xboundary.h"
 #include <cpu-inline.h>
+#include <cpu-pgtable.h>
 #include <sv39-lookup.h>
 #include <stdatomic.h>
 
@@ -42,6 +43,34 @@ static uint64_t prot_to_pte_bits(unsigned prot)
 
     return bits;
 }
+
+#ifdef CONFIG_THEAD_MAE
+/* Set by startup from the first /memory range in the FDT. */
+extern paddr_t ram_phys_start, ram_phys_end;
+
+/* cpu_pte_attr — memory type for leaf PTEs mapping [pa, pa + len), into
+ * *attr. Returns -1, and leaves *attr alone, when the range is part RAM and
+ * part not: no one type fits it.
+ *
+ * Goes by the address alone. PROT_NOCACHE RAM stays cacheable: nothing cleans
+ * the D-cache before a non-cacheable PTE goes in (T-Head th.dcache.cipa would),
+ * so the new view would read stale memory and a later writeback would land on
+ * what a device wrote.
+ */
+int cpu_pte_attr(paddr_t pa, paddr_t len, uint64_t *attr)
+{
+    paddr_t last = pa + len - 1;
+
+    if (pa_ram_contains(pa, len)) {
+        *attr = PTE_ATTR_MEM;
+        return 0;
+    }
+    if (pa < ram_phys_end && last >= ram_phys_start)
+        return -1;
+    *attr = PTE_ATTR_IO;
+    return 0;
+}
+#endif
 
 /* Remote shootdowns since boot: tlb_flush_harts calls (cpu_tlb_flush_complete
  * and cpu_tlb_flush_as) that sent the flush to at least one other hart (kstat
@@ -266,6 +295,15 @@ int cpu_pte_manipulate(struct mm_pte_manipulate *data)
                 (unsigned long) paddr, (unsigned long) start, op, data->prot);
             crash();
         }
+    }
+
+    /* PROT keeps the type MAP gave the page. */
+    if (mop == PTE_OP_MAP && end > start) {
+        uint64_t attr;
+
+        if (cpu_pte_attr(paddr, ROUNDUP(end - start, __PAGESIZE), &attr))
+            return EINVAL;
+        bits |= attr;
     }
 
     /* Debug builds can make a MAP run dry part of the way (ENOMEM). */
