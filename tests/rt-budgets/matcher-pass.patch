@@ -1,0 +1,255 @@
+diff --git a/kernel/ipc/fastmsg.c b/kernel/ipc/fastmsg.c
+index 48e7c921..4cdc4b52 100644
+--- a/kernel/ipc/fastmsg.c
++++ b/kernel/ipc/fastmsg.c
+@@ -1161,6 +1161,35 @@ static void match_deliver_buffered(channel_t *chp,
+     match_commit_locked(chp, rcv, snd, cop);
+ }
+ 
++#if defined(CONFIG_INSTRUMENTATION) && defined(RTMUX_MATCHER_PROBE)
++/* Measurement-only build. Inspect the unchanged STOP queues after the
++ * closing timestamp. A longer queue, a transitioning endpoint, or a different
++ * receiver class mix disqualifies the sample.
++ */
++static bool match_probe_population(channel_t *chp)
++{
++    thread_t *r = chp->receive_queue;
++    thread_t *s = pril_first(&chp->send_queue);
++    unsigned info = 0;
++
++    for (unsigned i = 0; i < 64; i++) {
++        if (!r || !s || TYPE_MASK(s->type) != TYPE_THREAD)
++            return false;
++        unsigned flags = __atomic_load_n(&r->internal_flags, __ATOMIC_ACQUIRE);
++        if ((flags & (RTMUX_ITF_WAIT_PENDING | RTMUX_ITF_MSG_DELIVERY |
++                      RTMUX_ITF_RCVNOTIFICATION)) != RTMUX_ITF_RCVNOTIFICATION ||
++            r->state != STATE_RECEIVE || r->blocked_on != chp ||
++            match_sender_kind_locked(s) != MATCH_BUFFERED ||
++            s->state != STATE_SEND || ((connect_t *) s->blocked_on)->channel != chp)
++            return false;
++        info += r->args.ri.info != NULL;
++        r = r->next.thread;
++        s = s->next.thread;
++    }
++    return !r && !s && info == 32;
++}
++#endif
++
+ /* Match queued sends with parked receivers on chp until no pair is left that
+  * can be completed now. Each pass either delivers a send, which takes a
+  * receiver off its queue, or ends one of the two waits, so the loop ends; it
+@@ -1183,15 +1212,32 @@ static void msg_channel_match_locked(channel_t *chp)
+         kspinlock_unlock(&chp->lock);
+         return;
+     }
++#if defined(CONFIG_INSTRUMENTATION) && defined(RTMUX_MATCHER_PROBE)
++    bool sample = false;
++    uint64_t ticks = 0;
++    int pid = 0, chid = 0;
++#endif
+     rcu_read_lock(&tthread_rcu);
+     for (;;) {
+         thread_t *rcv = NULL, *snd = NULL;
+         enum match_kind kind = MATCH_STOP;
+         connect_t *cop = NULL;
+ 
++#if defined(CONFIG_INSTRUMENTATION) && defined(RTMUX_MATCHER_PROBE)
++        uint64_t start = cpu_clock_ticks();
++#endif
+         kind = match_pick_locked(chp, &rcv, &snd);
+-        if (kind == MATCH_STOP)
++        if (kind == MATCH_STOP) {
++#if defined(CONFIG_INSTRUMENTATION) && defined(RTMUX_MATCHER_PROBE)
++            ticks = cpu_clock_ticks() - start;
++            sample = match_probe_population(chp);
++            if (sample) {
++                pid = chp->process->pid;
++                chid = chp->chid;
++            }
++#endif
+             break;
++        }
+         if (kind == MATCH_NOTIFY) {
+             match_deliver_notification_locked(chp, rcv,
+                                               (notification_t *) (void *) snd);
+@@ -1220,6 +1266,12 @@ static void msg_channel_match_locked(channel_t *chp)
+     kspinlock_unlock(&chp->lock);
+     rcu_read_unlock(&tthread_rcu);
+     channel_match_unpin(chp);
++#if defined(CONFIG_INSTRUMENTATION) && defined(RTMUX_MATCHER_PROBE)
++    if (sample)
++        kprintf("matcher-pass: pid=%d chid=%d recv=64 info=32 send=64 "
++                "stop_ticks=%lu hz=%lu\n", pid, chid, (unsigned long) ticks,
++                (unsigned long) qtimeptr->cycles_per_sec);
++#endif
+ }
+ 
+ /* Match on chp after an endpoint was published on one of its queues. */
+diff --git a/tests/userland/rt-latency/matcher-pass.c b/tests/userland/rt-latency/matcher-pass.c
+new file mode 100644
+index 00000000..544cc2db
+--- /dev/null
++++ b/tests/userland/rt-latency/matcher-pass.c
+@@ -0,0 +1,102 @@
++/* Matcher pass timing fixture. SPDX-License-Identifier: Apache-2.0 */
++#include <devctl.h>
++#include <devctl/proc.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/procfs.h>
++#include <sys/rtmux-core.h>
++
++enum { DEPTH = 64, ROUNDS = 32 };
++static int chid, coid;
++
++static void *receiver(void *with_info)
++{
++    struct _notification notice;
++    struct _msg_info info;
++    msg_receive_notification(chid, &notice, sizeof notice,
++                             with_info ? &info : NULL);
++    return NULL;
++}
++
++static void *sender(void *unused)
++{
++    char byte = 0;
++    (void) unused;
++    msg_send(coid, &byte, sizeof byte, NULL, 0);
++    return NULL;
++}
++
++static int wait_parked(int fd, pthread_t tid, int state)
++{
++    for (unsigned i = 0; i < 300; i++) {
++        procfs_status st = {.tid = tid};
++        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK ||
++            st.tid != tid)
++            return -1;
++        if (st.state == state)
++            return 0;
++        nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
++    }
++    return -1;
++}
++
++int main(void)
++{
++    pthread_t workers[2 * DEPTH - 1];
++    unsigned started = 0, rounds = 0;
++    char path[32], byte = 0;
++    int rc = 1;
++    snprintf(path, sizeof path, "/proc/%d", (int) getpid());
++    int fd = open(path, O_RDONLY);
++    if (fd < 0 || (chid = channel_create(0)) == -1)
++        return 1;
++    coid = connect_attach(0, 0, chid, RTMUX_SIDE_CHANNEL, 0);
++    if (coid == -1)
++        goto cleanup;
++    printf("matcher-pass: begin pid=%d chid=%d\n", (int) getpid(), chid);
++    for (unsigned i = 0; i < 2 * DEPTH - 1; i++) {
++        int receiving = i < DEPTH;
++        int err = pthread_create(&workers[i], NULL, receiving ? receiver : sender,
++                                 receiving && (i % 2) ? &chid : NULL);
++        if (err) {
++            fprintf(stderr, "matcher-pass: worker %u create error %d\n", i, err);
++            goto cleanup;
++        }
++        started++;
++        if (wait_parked(fd, workers[i], receiving ? STATE_RECEIVE : STATE_SEND)) {
++            fprintf(stderr, "matcher-pass: worker %u failed to park\n", i);
++            goto cleanup;
++        }
++    }
++
++    /* Each timed-out send publishes the 64th sender once. The same 127
++     * other workers remain parked across rounds. The kernel log independently
++     * verifies their state and the exact list lengths for each timed pass.
++     */
++    for (; rounds < ROUNDS; rounds++) {
++        const uint64_t ns = 20000000;
++        if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_SEND, NULL, &ns,
++                            NULL) == -1 ||
++            msg_send(coid, &byte, sizeof byte, NULL, 0) != -1 ||
++            errno != ETIMEDOUT)
++            goto cleanup;
++    }
++    rc = 0;
++
++cleanup:
++    if (channel_destroy(chid) == -1)
++        return 1;
++    for (unsigned i = 0; i < started; i++)
++        if (pthread_join(workers[i], NULL) != 0)
++            rc = 1;
++    if (coid != -1)
++        __connect_detach((uint64_t) coid);
++    close(fd);
++    printf("matcher-pass: rounds=%u %s\n", rounds, rc ? "FAIL" : "PASS");
++    return rc;
++}
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -33,3 +33,5 @@
+ .PHONY: all clean
+ 
+ $(eval $(call dep-include,$(OBJECTS)))
++
++$(OBJDIR)/ipc/fastmsg.o: CPPFLAGS += -DRTMUX_MATCHER_PROBE
+--- a/tests/userland/rt-latency/Makefile
++++ b/tests/userland/rt-latency/Makefile
+@@ -29,7 +29,7 @@
+         $(BUILD_BASE)/ipc-contention \
+         $(BUILD_BASE)/ist-drain-load \
+         $(BUILD_BASE)/teardown-span \
+-        $(BUILD_BASE)/pte-span \
++        $(BUILD_BASE)/matcher-pass $(BUILD_BASE)/pte-span \
+         $(BUILD_BASE)/irq-latency \
+         $(BUILD_BASE)/gpio-latency
+ SRCS = latency.c timer-jitter.c pi-inversion-xfail.c lkl-gate.c lkl-measure.c \
+@@ -41,7 +41,7 @@
+        ipc-priority-donation.c mem-pressure.c irq-notify.c tickless-idle.c \
+        monotonic-time.c rr-fairness.c sporadic-budget.c logger-restart.c \
+        preempt-latency.c mutex-wake.c mutex-uncontended.c ipc-contention.c \
+-       ist-drain-load.c teardown-span.c pte-span.c \
++       ist-drain-load.c teardown-span.c matcher-pass.c pte-span.c \
+        irq-latency.c gpio-latency.c
+ OBJS = $(SRCS:%.c=$(OBJDIR)/%.o)
+ 
+@@ -230,6 +230,11 @@
+ 	$(msg) LD $@
+ 	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $< $(LIBC_SO)
+ 
++$(BUILD_BASE)/matcher-pass: $(OBJDIR)/matcher-pass.o $(CRT0_O) $(LIBC_SO)
++	@mkdir -p $(@D)
++	$(msg) LD $@
++	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $< $(LIBC_SO)
++
+ $(BUILD_BASE)/pte-span: $(OBJDIR)/pte-span.o $(CRT0_O) $(LIBC_SO)
+ 	@mkdir -p $(@D)
+ 	$(msg) LD $@
+--- a/tests/userland/Makefile
++++ b/tests/userland/Makefile
+@@ -166,6 +166,7 @@
+               rt-latency/ipc-contention \
+               rt-latency/ist-drain-load \
+               rt-latency/teardown-span \
++              rt-latency/matcher-pass \
+               rt-latency/pte-span \
+               lock-rank-stress/lock-rank-stress \
+               namespace-roundtrip/namespace-roundtrip
+--- a/userland/init
++++ b/userland/init
+@@ -1105,6 +1105,7 @@
+         echo
+         echo "RTMux rt-check: BEGIN"
+         rt_fail=0
++        /bin/matcher-pass || rt_fail=1
+ 
+         # The kernel heap profile counts kernel heap allocations made from
+         # trap, IPC, scheduler and timer paths (kheap.rt_allocs, see

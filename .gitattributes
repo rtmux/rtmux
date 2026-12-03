@@ -1,3 +1,4 @@
 scripts/lkl/patches/*.patch -whitespace
+tests/rt-budgets/*.patch -whitespace
 # Console logs kept byte for byte as parser fixtures (CR LF, raw bytes).
 tests/events/*.log -text -whitespace
