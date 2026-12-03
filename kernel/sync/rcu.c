@@ -247,12 +247,14 @@ static unsigned rcu_sched_busy_peers(struct rcu_sched_busy *detail)
     return peers;
 }
 
-void rcu_sched_wait(rcu_epoch_t goal)
+/* The online harts other than the caller's: those a grace period starting now
+ * must see pass a quiescent state.
+ */
+static uint64_t rcu_sched_peer_mask(void)
 {
     uint64_t online = cpu_online_snapshot();
     unsigned self = get_cpunum();
-    uint64_t pending = 0; /* harts not yet seen quiescent */
-    uint64_t noted = 0;   /* harts inject_note_rcu_wait() has counted */
+    uint64_t pending = 0;
 
     for (int i = 0; i < (int) num_processors; i++) {
         unsigned cpu = (unsigned) i;
@@ -261,46 +263,113 @@ void rcu_sched_wait(rcu_epoch_t goal)
             continue;
         pending |= 1ULL << cpu;
     }
+    return pending;
+}
 
-    /* Look at every hart still pending on each pass, rather than wait out one
-     * hart before looking at the next: a hart that only waits behind another
-     * (an interrupt dispatch spinning on a lock a stalled kernel call holds)
-     * then does not hide the one it waits for, and each hart the wait is held
-     * by is seen as such (inject_note_rcu_wait).
-     */
-    while (pending) {
-        for (int i = 0; i < (int) num_processors; i++) {
-            unsigned cpu = (unsigned) i;
+/* One look at every hart still in pending, for a grace period whose goal is
+ * goal: returns those not yet seen quiescent. A hart is done once it is waiting
+ * in a synchronize itself, offline, outside any read section, or past a
+ * quiescent state at goal. With noted, each hart the wait is still held by is
+ * counted once (inject_note_rcu_wait).
+ *
+ * Every hart still pending is looked at on each pass, rather than one waited
+ * out before the next: a hart that only waits behind another (an interrupt
+ * dispatch spinning on a lock a stalled kernel call holds) then does not hide
+ * the one it waits for.
+ */
+static uint64_t rcu_sched_scan(rcu_epoch_t goal,
+                               uint64_t pending,
+                               uint64_t *noted)
+{
+    for (int i = 0; i < (int) num_processors; i++) {
+        unsigned cpu = (unsigned) i;
 
-            if (!(pending & (1ULL << cpu)))
-                continue;
-            if (__atomic_load_n(&pcpu_array[cpu].pc_rcu_waiting,
-                                __ATOMIC_RELAXED) != 0 &&
-                __atomic_load_n(&pcpu_array[cpu].pc_rcu_waiting,
-                                __ATOMIC_ACQUIRE) != 0) {
-                pending &= ~(1ULL << cpu);
-                continue;
-            }
-            if (!cpu_online(cpu) || !rcu_sched_hart_reading(cpu)) {
-                pending &= ~(1ULL << cpu);
-                continue;
-            }
-            if (RCU_EPOCH_GEQ(__atomic_load_n(&pcpu_array[cpu].pc_rcu_qs,
-                                              __ATOMIC_RELAXED),
-                              goal) &&
-                RCU_EPOCH_GEQ(__atomic_load_n(&pcpu_array[cpu].pc_rcu_qs,
-                                              __ATOMIC_ACQUIRE),
-                              goal)) {
-                pending &= ~(1ULL << cpu);
-                continue;
-            }
-            if (!(noted & (1ULL << cpu)) && inject_note_rcu_wait(cpu))
-                noted |= 1ULL << cpu;
+        if (!(pending & (1ULL << cpu)))
+            continue;
+        if (__atomic_load_n(&pcpu_array[cpu].pc_rcu_waiting,
+                            __ATOMIC_RELAXED) != 0 &&
+            __atomic_load_n(&pcpu_array[cpu].pc_rcu_waiting,
+                            __ATOMIC_ACQUIRE) != 0) {
+            pending &= ~(1ULL << cpu);
+            continue;
         }
-        if (pending)
-            rcu_cpu_relax();
+        if (!cpu_online(cpu) || !rcu_sched_hart_reading(cpu)) {
+            pending &= ~(1ULL << cpu);
+            continue;
+        }
+        if (RCU_EPOCH_GEQ(
+                __atomic_load_n(&pcpu_array[cpu].pc_rcu_qs, __ATOMIC_RELAXED),
+                goal) &&
+            RCU_EPOCH_GEQ(
+                __atomic_load_n(&pcpu_array[cpu].pc_rcu_qs, __ATOMIC_ACQUIRE),
+                goal)) {
+            pending &= ~(1ULL << cpu);
+            continue;
+        }
+        if (noted && !(*noted & (1ULL << cpu)) && inject_note_rcu_wait(cpu))
+            *noted |= 1ULL << cpu;
+    }
+    return pending;
+}
+
+void rcu_sched_wait(rcu_epoch_t goal)
+{
+    uint64_t pending = rcu_sched_peer_mask();
+    uint64_t noted = 0; /* harts inject_note_rcu_wait() has counted */
+
+    while ((pending = rcu_sched_scan(goal, pending, &noted))) {
+        rcu_cpu_relax();
     }
     cpu_smp_mb();
+}
+
+bool rcu_sched_try_synchronize(uint64_t budget_ns, struct rcu_sched_grace *gp)
+{
+    uint64_t noted = 0;
+    uint64_t end;
+
+#ifdef CONFIG_LOCK_DEBUG
+    if (lock_debug_held_depth() != 0) {
+        kprintf(
+            "RCU-sched: rcu_sched_try_synchronize while holding a "
+            "kspinlock\n");
+        crash();
+    }
+#endif
+    gp->deferred = rcu_sched_deferred_take();
+
+    /* Enrolled while it waits, as rcu_sched_synchronize is: a synchronize on
+     * another hart need not wait for this one meanwhile.
+     */
+    __atomic_store_n(&pcpu_array[get_cpunum()].pc_rcu_waiting, 1,
+                     __ATOMIC_RELEASE);
+    cpu_smp_mb();
+    gp->goal = rcu_sched_advance();
+    gp->pending = rcu_sched_peer_mask();
+    end = arch_timer_now_ns(qtimeptr) + budget_ns;
+    while ((gp->pending = rcu_sched_scan(gp->goal, gp->pending, &noted)) &&
+           arch_timer_now_ns(qtimeptr) < end) {
+        rcu_cpu_relax();
+    }
+    __atomic_store_n(&pcpu_array[get_cpunum()].pc_rcu_waiting, 0,
+                     __ATOMIC_RELEASE);
+    if (gp->pending)
+        return false;
+    return rcu_sched_poll(gp);
+}
+
+bool rcu_sched_poll(struct rcu_sched_grace *gp)
+{
+    struct rcu_head *deferred;
+
+    if (gp->pending &&
+        (gp->pending = rcu_sched_scan(gp->goal, gp->pending, NULL)))
+        return false;
+    cpu_smp_mb();
+    deferred = gp->deferred;
+    gp->deferred = NULL;
+    rcu_sched_deferred_run(deferred);
+    return true;
 }
 
 int rcu_sched_synchronize_detail(struct rcu_sched_busy *busy)

@@ -15,6 +15,23 @@
 #include <private/inject.h>
 #include <private/kstats.h>
 
+/* Snapshot per-hart counters without walking live scheduler queues. */
+static void inject_diag_dump(const char *why)
+{
+    uint64_t dl = 0;
+
+    timer_next_deadline(&dl);
+    kprintf("DIAG %s now=%llu next-timer=%llu\n", why,
+            (unsigned long long) arch_timer_now_ns(qtimeptr),
+            (unsigned long long) dl);
+    for (unsigned c = 0; c < num_processors; c++) {
+        kprintf(
+            "DIAG hart %u kcall=%u phase=%d\n", c,
+            __atomic_load_n(&in_kcall[c], __ATOMIC_RELAXED),
+            (int) __atomic_load_n(&pcpu_array[c].pc_syscall, __ATOMIC_RELAXED));
+    }
+}
+
 /* The armed one-shot allocation failure. Two words, both written only here and
  * consumed with an atomic exchange of `armed` in inject_should_fail_alloc, so a
  * failure is delivered to exactly one caller.
@@ -1550,6 +1567,8 @@ static uint64_t copier_hold_end;    /* when its time is up */
  * the hand-off needs no more than that.
  */
 static atomic_bool copier_hold_pending;
+static atomic_uint diag_copier_polls;
+static atomic_int diag_copier_last;
 
 /* Called by the msg copier under msg_copy_slock as it queues the job of
  * receiver rcv again between two steps, its sender of process pid: take the
@@ -1563,6 +1582,7 @@ void inject_copier_hold_begin(pid_t pid, const thread_t *rcv)
         inject_stall_claim_pid(STALL_COPIER, pid, &copier_hold_end)) {
         copier_holding = true;
         copier_held = rcv;
+        atomic_store_explicit(&diag_copier_polls, 0, memory_order_relaxed);
 
         /* Holding before it is seen taken: the destroy the test starts once it
          * sees the hold must find it on.
@@ -1623,14 +1643,25 @@ void inject_copier_hold(void)
         return;
     inject_spin_begin();
     while (on) {
+        bool timed_out = false;
+
         kspinlock_lock(&copier_hold_slock);
         if (copier_holding && r_time() >= copier_hold_end) {
-            copier_holding = false; /* its time is up */
+            timed_out = true;
+            copier_holding = false;
             atomic_store_explicit(&stall_site[STALL_COPIER].released_seen,
                                   false, memory_order_release);
         }
         on = copier_holding;
         kspinlock_unlock(&copier_hold_slock);
+        if (timed_out) {
+            kprintf(
+                "DIAG copier taken=%d polls=%u last=%d\n",
+                (int) atomic_load(&stall_site[STALL_COPIER].taken),
+                atomic_load_explicit(&diag_copier_polls, memory_order_relaxed),
+                atomic_load_explicit(&diag_copier_last, memory_order_relaxed));
+            inject_diag_dump("copier hold ran out");
+        }
     }
     inject_spin_end();
     atomic_fetch_and_explicit(&stall_harts, ~(1ULL << get_cpunum()),
@@ -2443,6 +2474,11 @@ void kext_debug_inject(void *data)
                                        memory_order_acquire);
         else
             ret = -EINVAL;
+        if (arg0 == STALL_COPIER) { /* DIAG */
+            atomic_fetch_add_explicit(&diag_copier_polls, 1,
+                                      memory_order_relaxed);
+            atomic_store_explicit(&diag_copier_last, ret, memory_order_relaxed);
+        }
         break;
     case INJECT_OP_ARM_QUERY: {
         atomic_uint *tid =

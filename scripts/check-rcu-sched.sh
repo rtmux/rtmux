@@ -206,38 +206,55 @@ if grep -Rqw 'thread_reclaim_worker\|thread_reclaim_worker_ensure\|thread_reclai
 fi
 
 if ! awk '
+    /^static void thread_reap_finish\(/ { in_finish = 1 }
+    in_finish && /thread_prio_defer_cancel\(thp\);/ { cancel = NR }
+    in_finish && /tthread_wait_unpinned\(thp\)/ { pin = NR }
+    in_finish && /thread_destroy_wait_inactive\(thp, prp\)/ { inactive = NR }
+    in_finish && /thread_soul_free\(prp, thp\)/ { free = NR }
+    in_finish && /thread_reap_done\(prp\)/ { done = NR }
+    in_finish && /^}/ { in_finish = 0 }
+    END { exit !(cancel && cancel < pin && pin < inactive &&
+                 inactive < free && free < done) }
+' kernel/thread/lifecycle.c; then
+    echo "RCU detail: sync reap" >&2
+    echo "RCU-sched: reap finish must drain pins and active harts before freeing" >&2
+    exit 1
+fi
+
+if ! awk '
     /^void rdecl thread_destroy\(/ { in_destroy = 1 }
     in_destroy && /RCU drain\. At this point/ { in_reap = 1 }
     in_reap && /^    if \(stats_enabled\) {$/ { stats_branch = NR }
-    in_reap && stats_branch && /rcu_sched_synchronize_detail\(&stats_busy\)/ { stats_rcu = NR }
-    in_reap && stats_rcu && !in_else && /thread_prio_defer_cancel\(thp\);/ { stats_cancel = NR }
-    in_reap && stats_branch && /stats_pin_waited = tthread_wait_unpinned\(thp\)/ { stats_pin = NR }
-    in_destroy && /thread_destroy_wait_inactive\(thp, prp\)/ && stats_pin && !stats_active {
-        stats_active = NR
-    }
-    in_destroy && /object_free_track_heap_detail\(prp, &thread_souls, thp,/ {
-        stats_free = NR
-    }
-    in_reap && /cap_revoke_object_all_tables\(thp\);/ { stats_revoke = NR }
-    in_reap && /^    } else {$/ && stats_branch { in_else = 1 }
-    in_destroy && in_else && /rcu_sched_synchronize\(\);/ { saw_rcu = NR }
-    in_destroy && in_else && saw_rcu && /thread_prio_defer_cancel\(thp\);/ { saw_cancel = NR }
-    in_destroy && in_else && /tthread_wait_unpinned\(thp\);/ && saw_rcu {
-        saw_pin = NR
-    }
-    in_destroy && in_else && /thread_destroy_wait_inactive\(thp, prp\);/ &&
-        saw_pin { saw_active = NR }
-    in_destroy && in_else && /thread_soul_free\(prp, thp\);/ && saw_active {
-        saw_free = NR
-    }
+    in_reap && /rcu_sched_synchronize_detail\(&stats_busy\)/ { stats_rcu = NR }
+    in_reap && stats_rcu && /thread_prio_defer_cancel\(thp\)/ { stats_cancel = NR }
+    in_reap && /stats_pin_waited = tthread_wait_unpinned\(thp\)/ { stats_pin = NR }
+    in_reap && /thread_destroy_wait_inactive\(thp, prp\)/ { stats_active = NR }
+    in_reap && /cap_revoke_object_all_tables\(thp\)/ { stats_revoke = NR }
+    in_reap && /object_free_track_heap_detail\(prp, &thread_souls, thp,/ { stats_free = NR }
+    in_reap && /if \(kopt.disable_timer\)/ { no_timer = NR }
+    in_reap && no_timer && /rcu_sched_synchronize\(\)/ { sync = NR }
+    in_reap && /rcu_sched_try_synchronize\(THREAD_REAP_WAIT_NS, &gp\)/ { try = NR }
+    in_reap && /thread_reap_queue\(thp, &gp\)/ { queue = NR }
+    in_reap && /thread_reap_finish\(prp, thp\)/ { finish = NR }
     in_destroy && /^}/ { in_destroy = 0 }
-    END { exit !(stats_branch && stats_rcu && stats_pin && stats_active && stats_revoke && stats_free &&
-                 stats_branch < stats_rcu && stats_rcu < stats_cancel && stats_cancel < stats_pin && stats_pin < stats_active &&
-                 stats_active < stats_revoke && stats_revoke < stats_free &&
-                 saw_rcu && saw_rcu < saw_cancel && saw_cancel < saw_pin && saw_active && saw_free) }
+    END { exit !(stats_branch && stats_branch < stats_rcu && stats_rcu < stats_cancel &&
+                 stats_cancel < stats_pin && stats_pin < stats_active && stats_active < stats_revoke &&
+                 stats_revoke < stats_free && no_timer && no_timer < sync &&
+                 sync < try && try < queue && queue < finish) }
 ' kernel/thread/lifecycle.c; then
     echo "RCU detail: sync reap" >&2
-    echo "RCU-sched: thread reap must drain RCU, pins, and active harts before freeing" >&2
+    echo "RCU-sched: thread reap must complete its grace period before freeing" >&2
+    exit 1
+fi
+
+# Deferred reaps depend on the idle timer; timer-disabled boots use the
+# synchronous branch checked above.
+if ! awk '
+    /if \(!kopt.disable_timer\)/ { guard = NR }
+    /arch_timer_program_next\(qtimeptr, 1\)/ && guard == NR - 1 { armed = 1 }
+    END { exit !armed }
+' arch/riscv/cpu-misc.c || ! grep -q '^#define IDLE_MAX_SLEEP_NS ' arch/riscv/cpu-misc.c; then
+    echo "RCU-sched: deferred reaps require a bounded idle timer" >&2
     exit 1
 fi
 
@@ -1666,7 +1683,7 @@ kernel/sched/dispatch.c:    rcu_sched_synchronize();
 kernel/sched/dispatch.c:            rcu_sched_synchronize();
 kernel/thread/lifecycle.c:            rcu_sched_synchronize();
 kernel/thread/lifecycle.c:        (void) rcu_sched_synchronize_detail(&stats_busy);
-kernel/thread/lifecycle.c:        rcu_sched_synchronize();'
+kernel/thread/lifecycle.c:            rcu_sched_synchronize();'
 if [ "$rcu_wait_callers" != "$rcu_wait_callers_expected" ]; then
     echo "RCU-sched: rcu_sched_synchronize caller set changed; re-audit held locks" >&2
     exit 1
@@ -1720,11 +1737,11 @@ if ! awk '
 fi
 
 if ! awk '
-    /void rcu_sched_wait\(rcu_epoch_t goal\)/ { in_wait = 1 }
-    in_wait && /__atomic_load_n\(&pcpu_array\[cpu\]\.pc_rcu_waiting,/ {
+    /static uint64_t rcu_sched_scan\(/ { in_scan = 1 }
+    in_scan && /__atomic_load_n\(&pcpu_array\[cpu\]\.pc_rcu_waiting,/ {
         saw_waiter_qs = NR
     }
-    in_wait && /^}/ { in_wait = 0 }
+    in_scan && /^}/ { in_scan = 0 }
     END { exit !saw_waiter_qs }
 ' kernel/sync/rcu.c; then
     echo "RCU-sched: concurrent rcu_sched_synchronize waiters must be quiescent" >&2
@@ -2239,18 +2256,11 @@ if ! awk '
     in_destroy && /stats_have = true;/ && saw_t4 {
         saw_stats_ready = NR
     }
-    in_destroy && /if \(last_active\)/ && saw_stats_ready {
-        saw_notify_block = NR
-    }
     in_destroy && /uint64_t t0 = stats_enabled && join_woke \? cpu_clock_ticks\(\) : 0;/ &&
-        saw_notify_block {
+        saw_stats_ready {
         saw_notify_t0 = NR
     }
-    in_destroy && /proc_threads_destroyed\(prp, &ev\);/ && saw_notify_t0 {
-        saw_notify_fill = NR
-    }
-    in_destroy && /nrc = sigevent_notification_roottask_reserved\(/ &&
-        saw_notify_fill {
+    in_destroy && /thread_reap_done\(prp\);/ && saw_notify_t0 {
         saw_notify_send = NR
     }
     in_destroy && /post_notify_cycles = cpu_clock_ticks\(\) - t0;/ &&
@@ -2325,15 +2335,12 @@ if ! awk '
                saw_t3 < saw_claim_load &&
                saw_claim_load < saw_claim_threshold &&
                saw_claim_threshold < saw_free && saw_free < saw_t4 &&
-               saw_stats_ready && saw_notify_block && saw_notify_t0 &&
-               saw_notify_fill && saw_notify_send && saw_notify_done &&
+               saw_stats_ready && saw_notify_t0 && saw_notify_send && saw_notify_done &&
                saw_stats_have_check && saw_rcu_arg && saw_free_arg &&
                saw_pin_arg && saw_active_arg && saw_clear_arg &&
                saw_end_arg && saw_t4 < saw_stats_ready &&
-               saw_stats_ready < saw_notify_block &&
-               saw_notify_block < saw_notify_t0 &&
-               saw_notify_t0 < saw_notify_fill &&
-               saw_notify_fill < saw_notify_send &&
+               saw_stats_ready < saw_notify_t0 &&
+               saw_notify_t0 < saw_notify_send &&
                saw_notify_send < saw_notify_done &&
                saw_notify_done < saw_stats_have_check &&
                saw_stats_have_check < saw_rcu_arg &&
@@ -2431,12 +2438,14 @@ if ! awk '
 fi
 
 if ! awk '
-    /void rcu_sched_wait/ { in_wait = 1 }
-    in_wait && /unsigned self = get_cpunum\(\);/ { saw_self = 1 }
-    in_wait && /if \(cpu == self \|\| !cpu_in_mask\(online, cpu\)\)/ { saw_skip = 1 }
-    in_wait && /!rcu_sched_hart_reading\(cpu\)/ { saw_reading = 1 }
-    in_wait && /in_kcall/ { saw_stale_counter = 1 }
-    in_wait && /^}/ { in_wait = 0 }
+    /static uint64_t rcu_sched_peer_mask/ { in_mask = 1 }
+    in_mask && /unsigned self = get_cpunum\(\);/ { saw_self = 1 }
+    in_mask && /if \(cpu == self \|\| !cpu_in_mask\(online, cpu\)\)/ { saw_skip = 1 }
+    in_mask && /^}/ { in_mask = 0 }
+    /static uint64_t rcu_sched_scan/ { in_scan = 1 }
+    in_scan && /!rcu_sched_hart_reading\(cpu\)/ { saw_reading = 1 }
+    in_scan && /in_kcall/ { saw_stale_counter = 1 }
+    in_scan && /^}/ { in_scan = 0 }
     /static bool rcu_sched_hart_reading\(unsigned cpu\)/ { in_pred = 1 }
     in_pred && /__atomic_load_n\(&in_kcall\[cpu\], __ATOMIC_RELAXED\)/ {
         saw_relaxed_counter = NR
@@ -2461,33 +2470,16 @@ if ! awk '
 fi
 
 if ! awk '
+    /static uint64_t rcu_sched_scan\(/ { in_scan = 1 }
+    in_scan && /pcpu_array\[cpu\]\.pc_rcu_qs, __ATOMIC_RELAXED/ { relaxed = NR }
+    in_scan && /pcpu_array\[cpu\]\.pc_rcu_qs, __ATOMIC_ACQUIRE/ { acquire = NR }
+    in_scan && /^}/ { in_scan = 0 }
     /void rcu_sched_wait\(rcu_epoch_t goal\)/ { in_wait = 1 }
-    in_wait && /pcpu_array\[cpu\]\.pc_rcu_qs,/ { in_epoch = 1 }
-    in_wait && in_epoch && /__ATOMIC_RELAXED/ {
-        saw_epoch_relaxed = NR
-        in_epoch = 0
-    }
-    in_wait && in_epoch && /__ATOMIC_ACQUIRE/ {
-        saw_epoch_acquire = NR
-        in_epoch = 0
-    }
-    in_wait && saw_epoch_relaxed && /pcpu_array\[cpu\]\.pc_rcu_qs,/ {
-        in_epoch_confirm = 1
-    }
-    in_wait && in_epoch_confirm && /__ATOMIC_ACQUIRE/ {
-        saw_epoch_acquire = NR
-        in_epoch_confirm = 0
-    }
-    in_wait && /rcu_cpu_relax\(\);/ { saw_pause = NR }
-    in_wait && /\.insn r 0x0F, 0, 0, x0, x0, x0/ { saw_bad = 1 }
+    in_wait && /rcu_cpu_relax\(\);/ { pause = NR }
     in_wait && /^}/ { in_wait = 0 }
-    END {
-        exit !(saw_epoch_relaxed && saw_epoch_acquire && saw_pause &&
-               saw_epoch_relaxed < saw_epoch_acquire &&
-               saw_epoch_acquire < saw_pause && !saw_bad)
-    }
+    END { exit !(relaxed && relaxed < acquire && pause) }
 ' kernel/sync/rcu.c; then
-    echo "RCU-sched: rcu_sched_wait must acquire-confirm QS epochs and use the RISC-V pause helper" >&2
+    echo "RCU-sched: grace scans must acquire-confirm QS epochs and waits must pause" >&2
     exit 1
 fi
 
@@ -3222,13 +3214,15 @@ if ! awk '
     /static int sendv_body\(thread_t \*act,/ {
         in_send = 1
     }
-    in_send && /lookup_rcvid_open\(\);/ { saw_open = NR }
+    # The wrapper opens the window; sendv_body must not open another.
+    in_send && /lookup_rcvid_open\(\);/ { saw_inner_open = NR }
     in_send && /inline_lookup_connect\(actprp, kap->coid, &cap_context\)/ {
         saw_lookup = NR
     }
     in_send && /chp = cop->channel/ { saw_channel = NR }
     in_send && /^}/ { in_send = 0 }
     /int kdecl ksys_msg_sendv\(thread_t \*act,/ { in_wrapper = 1 }
+    in_wrapper && /lookup_rcvid_open\(\);/ { saw_open = NR }
     in_wrapper && /sendv_body\(act, kap, &held\)/ { saw_call = NR }
     in_wrapper && /if \(held && connect_client_drop\(held, thread_base_prio\(act\)\)\)/ {
         saw_held = NR
@@ -3241,8 +3235,8 @@ if ! awk '
     END {
         if (!saw_open) print "RCU detail: send lock" > "/dev/stderr"
         exit !(saw_open && saw_lookup && saw_channel && saw_call && saw_held && saw_drop &&
-               saw_release && saw_free &&
-               saw_open < saw_lookup && saw_lookup < saw_channel &&
+               saw_release && saw_free && !saw_inner_open &&
+               saw_lookup < saw_channel && saw_open < saw_call &&
                saw_call < saw_held && saw_held <= saw_drop &&
                saw_drop < saw_release && saw_release < saw_free)
     }

@@ -283,6 +283,21 @@ void __attribute__((noreturn)) kernel_exit(void)
                 pcpu_array[cpu].pc_kspin_depth--;
             }
         }
+        /* Reaps a long grace period left queued (thread_destroy). On a hart
+         * with no active thread interrupts stay off and the nesting depth is
+         * held, as for the recheck above.
+         */
+        if (__atomic_load_n(&thread_reap_list, __ATOMIC_RELAXED)) {
+            bool idle = !get_active_thread(cpu);
+
+            if (idle) {
+                interrupt_disable();
+                pcpu_array[cpu].pc_kspin_depth++;
+            }
+            thread_reap_poll();
+            if (idle)
+                pcpu_array[cpu].pc_kspin_depth--;
+        }
         /* A timer that fell due while the boot hart was in a kernel call is
          * expired here (clock_catch_up), not a tick later.
          */
