@@ -375,6 +375,7 @@ void test_spawn_storm(unsigned residents);
 void test_spawn_ocb_storm(unsigned laps);
 void test_kill_busy(void);
 void test_yield_steal(void);
+void test_kill_busy_normal(void);
 void test_exec_signal(void);
 int exec_signal_child(const char *what);
 int exec_signal_chain(const char *count);

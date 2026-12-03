@@ -398,6 +398,7 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
             }
         }
         lcp->ctx.rcvid = ctp->rcvid;
+        lcp->ctx.request_tid = ctp->info.tid;
 
         /* Signal mask inheritance removed — signals eliminated */
         memset(&lcp->ctx.mask, 0, sizeof(lcp->ctx.mask));
@@ -409,9 +410,12 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
             if (prp == (void *) -1) {
                 int err = errno ? errno : EAGAIN;
 
-                root_log(
-                    "proc_spawn: process_create failed for parent %d: %s\n",
-                    (int) ppid, strerror(err));
+                static atomic_uint failures;
+                if (root_warn_due(&failures))
+                    root_warn(
+                        "spawn: process_create pid %d tid %d rcvid %#x "
+                        "errno %d\n",
+                        ppid, ctp->info.tid, (unsigned) ctp->rcvid, err);
                 loader_context_free(lcp);
                 return err;
             }
@@ -451,8 +455,9 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
             if (n)
                 root_warn(
                     "spawn: no loader thread for pid %d (failure %u): "
-                    "%s\n",
-                    (int) lcp->ctx.pid, n, strerror(-status));
+                    "parent %d tid %d rcvid %#x errno %d\n",
+                    (int) lcp->ctx.pid, n, ppid, ctp->info.tid,
+                    (unsigned) ctp->rcvid, -status);
             (void) msg_send_notification_r(ROOTTASK_COID,
                                            attr.sched_param.sched_priority,
                                            PROC_CODE_TERM, lcp->ctx.pid);

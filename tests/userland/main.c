@@ -1513,6 +1513,10 @@ int main(int argc, char *argv[])
         return cancel_tls_child();
     if (argc == 4 && !strcmp(argv[1], "--setid-loader-child"))
         return setid_loader_child((uid_t) atoi(argv[2]), (uid_t) atoi(argv[3]));
+    if (argc == 2 && !strcmp(argv[1], "--kill-busy-normal")) {
+        test_kill_busy_normal();
+        return finish(1);
+    }
     if (argc >= 2 && !strncmp(argv[1], "--kill-", 7))
         return kill_child(argc, argv);
     if (argc == 2 && !strcmp(argv[1], "--nvme-raw-child"))
