@@ -186,7 +186,7 @@ extern paddr_t uart_base;
 extern paddr_t plic_base;
 extern size_t plic_size;
 extern paddr_t clint_base;
-extern paddr_t ram_phys_start;
+extern paddr_t ram_phys_start, ram_phys_end;
 
 /* Start and end addresses of our kernel */
 extern const uint8_t _start[], _end[];
