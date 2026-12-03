@@ -280,6 +280,32 @@ static int rdecl select_cpu(thread_t *thp)
     return cpu;
 }
 
+/* Whether a steal scan by cpu for prio or above should lock odpp, the queue of
+ * hart other: not when it is empty (DISPATCH_ANY), nor when its hints say it
+ * holds nothing for cpu. A racy peek; the scan rechecks under the lock.
+ */
+static inline bool steal_worth_lock(kdispatch_t *odpp,
+                                    unsigned other,
+                                    unsigned cpu,
+                                    int prio)
+{
+    return odpp && DISPATCH_ANY(odpp) &&
+           DISPATCH_HINT_MAY_STEAL(odpp, other, cpu, prio);
+}
+
+/* Whether another hart's queue may hold a thread cpu could take at prio or
+ * above, by the same peek.
+ */
+static bool steal_may_find(unsigned cpu, int prio)
+{
+    for (unsigned other = 0; other < num_processors; other++) {
+        if (other != cpu &&
+            steal_worth_lock(pcpu_array[other].pc_dispatch, other, cpu, prio))
+            return true;
+    }
+    return false;
+}
+
 /**
  * Select_thread function for SMP. Given cpu and prio, returns a runnable thread
  * with priority equal to or better than prio.
@@ -342,10 +368,8 @@ static thread_t *rdecl select_thread_default(int cpu, int prio)
             if (other == (unsigned) cpu)
                 continue;
             kdispatch_t *odpp = pcpu_array[other].pc_dispatch;
-            if (!odpp || !DISPATCH_ANY(odpp))
-                continue; /* empty: not worth its lock (DISPATCH_ANY) */
-            if (!DISPATCH_HINT_MAY_STEAL(odpp, other, cpu, prio))
-                continue; /* nothing for us: not worth it either */
+            if (!steal_worth_lock(odpp, other, (unsigned) cpu, prio))
+                continue;
             SCHED_LOCK(odpp);
             inject_note_empty_steal_lock(odpp);
 
@@ -3327,9 +3351,19 @@ void rdecl unready(thread_t *thp, int newstate)
  */
 
 
+/* Have resched() at kernel_exit, after the trap handler has stored the kcall's
+ * status, put act behind the threads at its level and run one of them, taken
+ * from another hart's queue if none is here.
+ */
+static void sched_post_yield_tail(thread_t *act)
+{
+    ITF_SET(act, RTMUX_ITF_YIELD_TAIL);
+    atomic_fetch_or_explicit(&act->async_flags, RTMUX_ATF_SMP_RESCHED,
+                             memory_order_release);
+}
+
 /* A kcall that asked for its own displacement to wait (see
- * RTMUX_ITF_DEFER_DISPLACE): post it for resched() at kernel_exit, which runs
- * after the trap handler has stored the kcall's status.
+ * RTMUX_ITF_DEFER_DISPLACE): post it for resched() at kernel_exit.
  *
  * Returns whether it was deferred.
  */
@@ -3337,9 +3371,7 @@ static bool sched_defer_displacement(thread_t *act)
 {
     if (!(act->internal_flags & RTMUX_ITF_DEFER_DISPLACE))
         return false;
-    ITF_SET(act, RTMUX_ITF_YIELD_TAIL);
-    atomic_fetch_or_explicit(&act->async_flags, RTMUX_ATF_SMP_RESCHED,
-                             memory_order_release);
+    sched_post_yield_tail(act);
     return true;
 }
 
@@ -3376,10 +3408,26 @@ static void rdecl yield_default(void)
                 !thread_current_elsewhere(thp, get_cpunum()))
                 break;
         }
+
+        /* None here. A peer may wait on the queue of a hart that is busy, and
+         * only an idle hart takes from another's queue by itself: when the
+         * hints say another queue may hold one, have resched_default's
+         * select_thread look there.
+         */
+        if (!thp) {
+            if (steal_may_find(get_cpunum(), prio))
+                sched_post_yield_tail(act);
+            SCHED_UNLOCK_LOCAL();
+            return;
+        }
 #else
         thp = DISPATCH_THP(dpp, prio);
+        if (!thp) {
+            SCHED_UNLOCK_LOCAL();
+            return;
+        }
 #endif
-        if (!thp || sched_defer_displacement(act)) {
+        if (sched_defer_displacement(act)) {
             SCHED_UNLOCK_LOCAL();
             return;
         }

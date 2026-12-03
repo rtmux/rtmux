@@ -74,6 +74,7 @@ static const struct test_suite test_suites[] = {
     TEST_SUITE(sysconf),
     TEST_SUITE(gauges),
     TEST_SUITE_NAMED("kill-busy", kill_busy),
+    TEST_SUITE_NAMED("yield-steal", yield_steal),
 #undef TEST_SUITE_NAMED
 #undef TEST_SUITE
 };
