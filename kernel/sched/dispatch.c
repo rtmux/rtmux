@@ -2746,6 +2746,10 @@ static void rdecl block_release(int newstate, kspinlock_t *to_release)
         IPC_BLK(thp);
     }
 
+    /* Charge this activation before a peer can wake thp and start the next. */
+    if (thp != act)
+        SS_STOP_RUNNING_LOCKED(thp, (thp->priority < act->priority));
+
     /* pc_curthread now points at the new active. Peer wakers observing thp on
      * the chain will see pc_curthread != thp on this CPU. Release the chain
      * lock — out-of-LIFO release relative to SCHED is fine; lock_debug matches
@@ -2753,10 +2757,6 @@ static void rdecl block_release(int newstate, kspinlock_t *to_release)
      */
     kspinlock_unlock(to_release);
     held = inject_block_release_window(thp);
-
-    if (thp != act) {
-        SS_STOP_RUNNING_LOCKED(thp, (thp->priority < act->priority));
-    }
 
     chk_dispatch(1);
     SCHED_UNLOCK_LOCAL();
