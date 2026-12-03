@@ -165,8 +165,13 @@ were all on the allowed paths.
 each hold a timeout timer, against a timer pool floor that was 12: in three
 runs the counter rose by 36, 32 and 13, every one `ctx=timer call=75`, `ksys_timer_timeout`
 regrowing the pool after it had shrunk back. The floor is now 64, the floor of
-the notification, sync and connection pools, and the counter stays 0 over the
+the sync and connection pools, and the counter stays 0 over the
 whole `rt-abuse` run, load start-up included, in each run since.
+
+The notification pool retains 320 entries: the 256-entry foreign queue limit
+plus the former 64-entry baseline. This capacity is shared with reserved and
+other queued notifications, so larger combined loads may still allocate on
+the IPC path.
 
 ## Soak census
 
