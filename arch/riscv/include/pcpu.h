@@ -252,6 +252,22 @@ _Static_assert((sizeof(struct pcpu) & (sizeof(struct pcpu) - 1)) == 0,
  */
 extern struct pcpu pcpu_array[];
 
+/* Saved on the trap stack across each counted interrupt scope. Zero represents
+ * idle, with no level or IST wake target. The IDs are copied while protected
+ * by the dispatch read section.
+ */
+struct intr_context {
+    unsigned depth;
+    unsigned level_plus_one;
+    int ist_pid;
+    unsigned ist_tid; /* Public TID, zero when absent. */
+};
+
+#if CONFIG_PROCESSORS_MAX > 1 && !defined(NDEBUG) && defined(CONFIG_DEBUG_INJECT)
+#define INTR_CONTEXT_DIAGNOSTICS 1
+bool intr_context_sample(unsigned cpu, struct intr_context *sample);
+#endif
+
 #endif /* __ASSEMBLY__ */
 
 #endif /* _KERNEL_ARCH_RISCV_PCPU_H */

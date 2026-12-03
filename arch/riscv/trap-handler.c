@@ -553,6 +553,75 @@ static int fpu_first_use(thread_t *thp, CPU_REGISTERS *regs)
     return 1;
 }
 
+#ifdef INTR_CONTEXT_DIAGNOSTICS
+/* One writer per slot. Publish only with SIE off, keeping the sequence even
+ * throughout dispatch itself so a stopped handler still has a readable row.
+ */
+static struct {
+    _Alignas(64) atomic_uint seq;
+    struct intr_context ctx;
+} intr_slots[CONFIG_PROCESSORS_MAX];
+
+static struct intr_context intr_context_load(unsigned cpu)
+{
+    const struct intr_context *ctx = &intr_slots[cpu].ctx;
+
+    return (struct intr_context) {
+        .depth = __atomic_load_n(&ctx->depth, __ATOMIC_RELAXED),
+        .level_plus_one =
+            __atomic_load_n(&ctx->level_plus_one, __ATOMIC_RELAXED),
+        .ist_pid = __atomic_load_n(&ctx->ist_pid, __ATOMIC_RELAXED),
+        .ist_tid =
+            __atomic_load_n(&ctx->ist_tid, __ATOMIC_RELAXED),
+    };
+}
+
+static void intr_context_publish(unsigned cpu, struct intr_context next)
+{
+    struct intr_context *ctx = &intr_slots[cpu].ctx;
+    atomic_uint *seq = &intr_slots[cpu].seq;
+    /* IPI_TLB_SAFE can return from as_switch with SIE set. */
+    unsigned long sie = interrupt_save();
+    unsigned s = atomic_load_explicit(seq, memory_order_relaxed);
+
+    atomic_store_explicit(seq, s + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    __atomic_store_n(&ctx->depth, next.depth, __ATOMIC_RELAXED);
+    __atomic_store_n(&ctx->level_plus_one, next.level_plus_one,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&ctx->ist_pid, next.ist_pid, __ATOMIC_RELAXED);
+    __atomic_store_n(&ctx->ist_tid, next.ist_tid,
+                     __ATOMIC_RELAXED);
+    atomic_store_explicit(seq, s + 2, memory_order_release);
+    interrupt_restore(sie);
+}
+
+bool intr_context_sample(unsigned cpu, struct intr_context *sample)
+{
+    atomic_uint *seq = &intr_slots[cpu].seq;
+    unsigned s = atomic_load_explicit(seq, memory_order_acquire);
+
+    if (s & 1)
+        return false;
+    *sample = intr_context_load(cpu);
+    atomic_thread_fence(memory_order_acquire);
+    return s == atomic_load_explicit(seq, memory_order_relaxed);
+}
+
+static void intr_context_mark(unsigned cpu, unsigned depth, int level,
+                              const thread_t *ist)
+{
+    intr_context_publish(cpu, (struct intr_context) {
+        .depth = depth,
+        .level_plus_one = (unsigned) (level + 1),
+        .ist_pid = ist && ist->process ? ist->process->pid : 0,
+        .ist_tid = ist ? ist->tid + 1 : 0,
+    });
+}
+#else
+#define intr_context_mark(cpu, depth, level, ist) ((void) 0)
+#endif
+
 /* Enter and leave interrupt context on inkernel, the count intrevent_flush
  * waits on before an attachment or thread the handlers use is freed. The flush
  * unlinks, then fences and reads the count; for that to prove no handler still
@@ -561,14 +630,22 @@ static int fpu_first_use(thread_t *thp, CPU_REGISTERS *regs)
  * release on the decrement give that; each is still one amoadd.w (the .aq and
  * .rl bits), as the plain atomic_add and atomic_sub were.
  */
-static inline void inkernel_intr_enter(void)
+static inline void inkernel_intr_enter(unsigned cpu, struct intr_context *outer)
 {
     (void) __atomic_fetch_add(&inkernel, 1, __ATOMIC_ACQUIRE);
     get_pcpu()->pc_intr_depth++;
+#ifdef INTR_CONTEXT_DIAGNOSTICS
+    *outer = intr_context_load(cpu);
+    intr_context_mark(cpu, outer->depth + 1, -1, NULL);
+#endif
 }
 
-static inline void inkernel_intr_leave(void)
+static inline void inkernel_intr_leave(unsigned cpu,
+                                      const struct intr_context *outer)
 {
+#ifdef INTR_CONTEXT_DIAGNOSTICS
+    intr_context_publish(cpu, *outer);
+#endif
     get_pcpu()->pc_intr_depth--;
     (void) __atomic_fetch_sub(&inkernel, 1, __ATOMIC_RELEASE);
 }
@@ -589,6 +666,7 @@ void strap_handler_c(CPU_REGISTERS *regs)
     pcpu_array[_mon_cpu].pc_last_scause = scause;
 
     if (scause & (1UL << 63)) {
+        struct intr_context outer;
         bool from_user = !(regs->sstatus & SSTATUS_SPP);
         unsigned long _cause_early = scause & ~(1UL << 63);
 
@@ -600,9 +678,9 @@ void strap_handler_c(CPU_REGISTERS *regs)
         if (_cause_early == RISCV_INT_SSW) {
             uint8_t heap_ctx = rt_heap_ctx_enter(_mon_cpu, RT_HEAP_CTX_TRAP);
 
-            inkernel_intr_enter();
+            inkernel_intr_enter(_mon_cpu, &outer);
             ipi_handler();
-            inkernel_intr_leave();
+            inkernel_intr_leave(_mon_cpu, &outer);
             rt_heap_ctx_leave(_mon_cpu, heap_ctx);
 
             /* On a U-mode return, honor a reschedule that ipi_handler flagged
@@ -635,16 +713,16 @@ void strap_handler_c(CPU_REGISTERS *regs)
          */
         if (atomic_load_explicit(&pcpu_array[_mon_cpu].pc_ipicmds,
                                  memory_order_acquire) != 0) {
-            inkernel_intr_enter();
+            inkernel_intr_enter(_mon_cpu, &outer);
             ipi_handler();
-            inkernel_intr_leave();
+            inkernel_intr_leave(_mon_cpu, &outer);
         }
 
         /* Interrupt: count it in byte 0 of inkernel, which every hart shares
          * (intrevent_flush in ipc/event.c waits for it to drain), and in this
          * hart's pc_intr_depth, which in_interrupt() reads.
          */
-        inkernel_intr_enter();
+        inkernel_intr_enter(_mon_cpu, &outer);
 
         /* The dispatch reads RCU-sched data (the process and thread vectors,
          * threads), and it can run with in_kcall at 0 (an interrupt taken in
@@ -736,6 +814,7 @@ void strap_handler_c(CPU_REGISTERS *regs)
                  * enqueue here.
                  */
                 intr_level_t *ilp = &interrupt_level[0];
+                intr_context_mark(_mon_cpu, outer.depth + 1, 0, NULL);
                 interrupt_t *itp = ilp->queue;
                 while (itp) {
                     itp->fire_count++;
@@ -778,6 +857,7 @@ void strap_handler_c(CPU_REGISTERS *regs)
                      * an attach racing this claim either is in it or completes
                      * this claim with its unmask (interrupt_mask_claim).
                      */
+                    intr_context_mark(_mon_cpu, outer.depth + 1, level, NULL);
                     itp = interrupt_mask_claim((unsigned) level, irq);
 
                     while (itp) {
@@ -815,10 +895,14 @@ void strap_handler_c(CPU_REGISTERS *regs)
                              * interrupt_wait returns to U-mode), not trap entry
                              * to ready().
                              */
+                            intr_context_mark(_mon_cpu, outer.depth + 1,
+                                              level, target);
                             inject_irq_target_stall(itp, target);
                             interrupt_ist_wake(
                                 target, get_active_thread(get_cpunum()),
                                 itp->flags & RTMUX_INTR_FLAGS_PROCESS);
+                            intr_context_mark(_mon_cpu, outer.depth + 1,
+                                              level, NULL);
                         } else if (itp->kind == INTR_KIND_EVENT) {
                             /* Pre-registered sigevent via
                              * __interrupt_attach_event — deliver inline.
@@ -887,7 +971,7 @@ void strap_handler_c(CPU_REGISTERS *regs)
         pcpu_array[_mon_cpu].pc_kspin_depth--;
         if (rcu_reader)
             rcu_sched_reader_exit();
-        inkernel_intr_leave();
+        inkernel_intr_leave(_mon_cpu, &outer);
         rt_heap_ctx_leave(_mon_cpu, heap_ctx);
 
         /* On return to U-mode (SPP=0), route through kernel_exit when dispatch
