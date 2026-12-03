@@ -2349,12 +2349,21 @@ static const ioserv_ops_t poll_fault_io_ops = {
     .notify = poll_fault_notify,
 };
 
+static void poll_fault_context_free(void *raw)
+{
+    dispatch_context_free(raw);
+}
+
 static void *poll_fault_server(void *raw)
 {
     dispatch_context_t *ctp = dispatch_context_alloc(raw);
 
-    while (ctp && (ctp = dispatch_block(ctp)))
-        (void) dispatch_handler(ctp);
+    if (ctp) {
+        pthread_cleanup_push(poll_fault_context_free, ctp);
+        while (dispatch_block(ctp))
+            (void) dispatch_handler(ctp);
+        pthread_cleanup_pop(1);
+    }
     return NULL;
 }
 
@@ -12202,16 +12211,11 @@ static void test_named_endpoint_destroy_stress(void)
          i++)
         (void) nanosleep(&start_delay, NULL);
 
-    if (__clock_time(CLOCK_MONOTONIC, NULL, &detach_start) == -1)
-        detach_start = 0;
+    int start_rc = __clock_time(CLOCK_MONOTONIC, NULL, &detach_start);
     rc = name_detach(attach, 0);
-    if (__clock_time(CLOCK_MONOTONIC, NULL, &detach_end) == -1)
-        detach_end = detach_start;
+    int end_rc = __clock_time(CLOCK_MONOTONIC, NULL, &detach_end);
     check(rc == EOK, "endpoint revoke detach",
           "owner detach must destroy the named endpoint under client churn");
-    check(detach_start == 0 || detach_end - detach_start < DETACH_BUDGET_NS,
-          "endpoint revoke detach latency",
-          "endpoint detach under sender churn must remain bounded");
     check(
         atomic_load_explicit(&endpoint_probe_args.sends, memory_order_relaxed) >
                 0 &&
@@ -12233,6 +12237,20 @@ static void test_named_endpoint_destroy_stress(void)
     atomic_store_explicit(&endpoint_revoke_args.stop, 1, memory_order_release);
     endpoint_probe_stop(&endpoint_probe_args, probe_client_started,
                         probe_server_started, WAIT_LOOPS);
+    if (start_rc == -1) {
+        test_fail("endpoint revoke detach latency", "start clock read failed");
+    } else if (end_rc == -1) {
+        test_fail("endpoint revoke detach latency", "end clock read failed");
+    } else if (detach_end < detach_start) {
+        test_fail("endpoint revoke detach latency",
+                  "monotonic clock went backward");
+    } else {
+        uint64_t elapsed = detach_end - detach_start;
+        printf("  note  endpoint revoke detach: elapsed_ns=%llu budget_ns=%d\n",
+               (unsigned long long) elapsed, DETACH_BUDGET_NS);
+        check(elapsed < DETACH_BUDGET_NS, "endpoint revoke detach latency",
+              "endpoint detach under sender churn must remain bounded");
+    }
 
     {
         int sends = atomic_load_explicit(&endpoint_revoke_args.sends,
@@ -12381,11 +12399,8 @@ static void test_name_detach_savedpp_preserves_channel(void)
 
 static void *pthread_null_destructor_worker(void *arg)
 {
-    pthread_key_t key;
+    pthread_key_t key = (pthread_key_t) (uintptr_t) arg;
 
-    (void) arg;
-    if (pthread_key_create(&key, NULL) != EOK)
-        return (void *) 1;
     if (pthread_setspecific(key, (void *) 0x1234) != EOK)
         return (void *) 2;
     pthread_exit(NULL);
@@ -12395,16 +12410,26 @@ static void test_pthread_null_key_destructor(void)
 {
     pthread_t tid;
     void *ret = (void *) 1;
+    pthread_key_t key;
     int rc;
 
-    rc = pthread_create(&tid, NULL, pthread_null_destructor_worker, NULL);
+    rc = pthread_key_create(&key, NULL);
     if (rc != EOK) {
+        test_fail("pthread null key destructor setup", strerror(rc));
+        return;
+    }
+    rc = pthread_create(&tid, NULL, pthread_null_destructor_worker,
+                        (void *) (uintptr_t) key);
+    if (rc != EOK) {
+        (void) pthread_key_delete(key);
         test_fail("pthread null key destructor setup", strerror(rc));
         return;
     }
     rc = pthread_join(tid, &ret);
     check(rc == EOK && !ret, "pthread null key destructor exit",
           "thread exit must ignore NULL key destructors");
+    if (rc == EOK)
+        check(pthread_key_delete(key) == EOK, "release null destructor key", "key delete failed");
 }
 
 static void check_pthread_cancel_child(const char *mode, const char *name)

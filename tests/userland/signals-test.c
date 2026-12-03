@@ -24,12 +24,14 @@
 #include <semaphore.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <sys/states.h>
 #include <sys/rtmux-core.h>
 #include <sys/procmsg.h>
 #include <devctl.h>
@@ -471,6 +473,7 @@ static int si_sender(pid_t target);
 static int si_prio_child(void);
 
 static int eintr_remote_child(void);
+static int eintr_one_child(int report_fd);
 static int jc_child(int argc, char **argv);
 
 int kill_child(int argc, char **argv)
@@ -495,6 +498,8 @@ int kill_child(int argc, char **argv)
         }
         return 2;
     }
+    if (argc == 3 && !strcmp(argv[1], "--kill-eintr-one"))
+        return eintr_one_child(atoi(argv[2]));
     if (argc == 2 && !strcmp(argv[1], "--kill-eintr"))
         return eintr_remote_child();
     if (argc >= 3 && !strcmp(argv[1], "--kill-jc"))
@@ -1805,7 +1810,7 @@ static void test_eintr_masked_thread(void)
 
 /* One signal interrupts one waiter: the lowest tid. */
 static int one_fds[2];
-static volatile int one_ret[2], one_err[2], one_done[2];
+static int one_entered[2], one_ret[2], one_err[2], one_done[2];
 
 static void *eintr_one_reader(void *arg)
 {
@@ -1813,42 +1818,181 @@ static void *eintr_one_reader(void *arg)
     char b;
 
     errno = 0;
+    __atomic_store_n(&one_entered[i], 1, __ATOMIC_RELEASE);
     one_ret[i] = (int) read(one_fds[0], &b, 1);
     one_err[i] = errno;
     __atomic_store_n(&one_done[i], 1, __ATOMIC_RELEASE);
     return NULL;
 }
 
-static void test_eintr_one_waiter(void)
+static int one_wait_done(int i)
 {
-    pthread_t t[2];
+    for (int n = 0;
+         n < 200 && !__atomic_load_n(&one_done[i], __ATOMIC_ACQUIRE); n++)
+        nap();
+    return __atomic_load_n(&one_done[i], __ATOMIC_ACQUIRE);
+}
+
+static void one_cleanup_reason(char *detail, size_t size, const char *fmt, ...)
+{
+    size_t used = strlen(detail);
+    va_list ap;
+
+    if (used && used + 2 < size) {
+        detail[used++] = ',';
+        detail[used++] = ' ';
+    }
+    va_start(ap, fmt);
+    vsnprintf(detail + used, size - used, fmt, ap);
+    va_end(ap);
+}
+
+static int eintr_one_child(int report_fd)
+{
+    struct sigaction sa = {.sa_handler = eintr_handler}, old;
+    pthread_t t[2] = {0};
+    int started = 0, done[2] = {0}, low = -1;
+    int sent = -1, send_err = 0;
+    bool close_before_join;
+    char detail[512] = "";
 
     if (pipe(one_fds) != 0) {
-        test_fail("eintr_one_waiter fixture", "pipe failed");
+        snprintf(detail, sizeof detail, "pipe errno=%d", errno);
+        goto report;
+    }
+    bool installed = sigaction(SIGUSR1, &sa, &old) == 0;
+    if (!installed) {
+        snprintf(detail, sizeof detail, "sigaction errno=%d", errno);
+        goto release_readers;
+    }
+    eintr_hits = 0;
+    for (long i = 0; i < 2; i++) {
+        one_entered[i] = one_done[i] = 0;
+        int rc = pthread_create(&t[i], NULL, eintr_one_reader, (void *) i);
+        if (rc != 0) {
+            snprintf(detail, sizeof detail, "reader %ld create=%d started=%d",
+                     i, rc, started);
+            goto release_readers;
+        }
+        started++;
+        for (int n = 0;
+             n < 200 && !__atomic_load_n(&one_entered[i], __ATOMIC_ACQUIRE);
+             n++)
+            nap();
+        /* After the marker the worker's only request is read's registered
+         * _IO_READ. The empty pipe holds that reply until signal or cleanup.
+         */
+        if (!__atomic_load_n(&one_entered[i], __ATOMIC_ACQUIRE) ||
+            !test_thread_blocked(t[i], STATE_REPLY)) {
+            snprintf(detail, sizeof detail,
+                     "reader %ld tid=%d entered=%d reply not observed", i, t[i],
+                     __atomic_load_n(&one_entered[i], __ATOMIC_ACQUIRE));
+            goto release_readers;
+        }
+    }
+
+    low = t[0] < t[1] ? 0 : 1;
+    /* Self-kill runs the handler and attempts the interrupt before returning.
+     * The selected reader can still need CPU time to publish its result.
+     */
+    sent = kill(getpid(), SIGUSR1);
+    send_err = sent < 0 ? errno : 0;
+    (void) one_wait_done(low);
+    for (int i = 0; i < 2; i++)
+        done[i] = __atomic_load_n(&one_done[i], __ATOMIC_ACQUIRE);
+    if (sent != 0 || eintr_hits != 1 || !done[low] || done[1 - low] ||
+        one_ret[low] != -1 || one_err[low] != EINTR)
+        snprintf(detail, sizeof detail,
+                 "low tid=%d kill=%d errno=%d hits=%d, "
+                 "tid=%d done=%d, tid=%d done=%d before EOF",
+                 t[low], sent, send_err, (int) eintr_hits, t[0], done[0], t[1],
+                 done[1]);
+
+release_readers:
+    /* Give each started reader time to finish after last-writer close.
+     * If EOF fails to release one, close_dup can release its queued read.
+     */
+    close_before_join = close(one_fds[1]) != 0;
+    if (close_before_join) {
+        one_cleanup_reason(detail, sizeof detail, "writer close errno=%d", errno);
+    } else {
+        for (int i = 0; i < started; i++) {
+            if (!one_wait_done(i)) {
+                one_cleanup_reason(detail, sizeof detail,
+                                   "tid=%d timed out after writer close", t[i]);
+                close_before_join = true;
+            }
+        }
+    }
+    if (close_before_join && close(one_fds[0]) != 0)
+        one_cleanup_reason(detail, sizeof detail, "reader close errno=%d", errno);
+    for (int i = 0; i < started; i++) {
+        /* Process exit owns any reader still outstanding. Its static result
+         * slot stays live and this child opens no fds after fallback close.
+         */
+        if (!one_wait_done(i)) {
+            one_cleanup_reason(detail, sizeof detail,
+                               "outstanding tid=%d after reader close", t[i]);
+            continue;
+        }
+        int rc = pthread_join(t[i], NULL);
+        if (rc != 0)
+            one_cleanup_reason(detail, sizeof detail,
+                               "tid=%d join=%d, result unavailable", t[i], rc);
+        else if (i != low && one_ret[i] != 0)
+            one_cleanup_reason(detail, sizeof detail,
+                               "tid=%d expected EOF, read=%d errno=%d", t[i],
+                               one_ret[i], one_err[i]);
+        else if (i == low && done[low] &&
+                 (one_ret[i] != -1 || one_err[i] != EINTR))
+            one_cleanup_reason(detail, sizeof detail,
+                               "tid=%d expected EINTR, read=%d errno=%d", t[i],
+                               one_ret[i], one_err[i]);
+    }
+    if (!close_before_join && close(one_fds[0]) != 0)
+        one_cleanup_reason(detail, sizeof detail, "reader close errno=%d", errno);
+    if (installed && sigaction(SIGUSR1, &old, NULL) != 0)
+        one_cleanup_reason(detail, sizeof detail, "restore sigaction errno=%d",
+                           errno);
+report:
+    if (!detail[0])
+        return 0;
+    (void) write(report_fd, detail, strlen(detail));
+    return 1;
+}
+
+static void test_eintr_one_waiter(void)
+{
+    const char *name =
+        "eintr_one_waiter: only the lowest-tid waiter returns EINTR";
+    char fd[16], detail[512] = "";
+    char *argv[] = {"syscall_testing", "--kill-eintr-one", fd, NULL};
+    int report[2], status;
+    pid_t child;
+
+    if (pipe(report) != 0) {
+        test_fail(name, "report pipe failed");
         return;
     }
-    one_done[0] = one_done[1] = 0;
-    eintr_install(0);
-    pthread_create(&t[0], NULL, eintr_one_reader, (void *) 0L);
-    for (int i = 0; i < 5; i++)
-        nap();
-    pthread_create(&t[1], NULL, eintr_one_reader, (void *) 1L);
-    for (int i = 0; i < 10; i++)
-        nap();
-    (void) kill(getpid(), SIGUSR1);
-    for (int i = 0; i < 200 && !one_done[0] && !one_done[1]; i++)
-        nap();
-    for (int i = 0; i < 10; i++)
-        nap();
-    check(one_done[0] && one_ret[0] == -1 && one_err[0] == EINTR && !one_done[1],
-          "eintr_one_waiter: only the lowest-tid waiter returns EINTR",
-          "wrong waiter interrupted or both returned");
-    (void) write(one_fds[1], "x", 1);
-    pthread_join(t[0], NULL);
-    pthread_join(t[1], NULL);
-    eintr_uninstall();
-    close(one_fds[0]);
-    close(one_fds[1]);
+    snprintf(fd, sizeof fd, "%d", report[1]);
+    int rc = posix_spawn(&child, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+    close(report[1]);
+    pid_t waited = -1;
+    if (rc == 0) {
+        do {
+            waited = waitpid(child, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+    }
+    if (rc != 0)
+        snprintf(detail, sizeof detail, "spawn=%d", rc);
+    else if (waited != child)
+        snprintf(detail, sizeof detail, "waitpid errno=%d", errno);
+    else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        if (read(report[0], detail, sizeof detail - 1) <= 0)
+            snprintf(detail, sizeof detail, "child status=%#x", (unsigned) status);
+    }
+    close(report[0]);
+    check(!detail[0], name, detail);
 }
 
 /* waitpid() blocked on a live child (a _PROC_WAIT message to roottask). */

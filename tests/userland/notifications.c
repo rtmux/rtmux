@@ -426,13 +426,15 @@ static void test_connection_send_revoke(void)
 
 static int disc_fd = -1;
 
-/* The gauges a round must return to. */
+/* The first three gauges must return to baseline. Process use is diagnostic. */
 static const char *const disc_keys[] = {
     "soul.connect.used",
     "soul.notification.reserved",
     "soul.notification.used",
+    "soul.process.used",
 };
 #define DISC_KEYS (sizeof disc_keys / sizeof disc_keys[0])
+#define DISC_VERDICT_KEYS 3
 
 /* Run /bin/inject to completion with up to four arguments (NULL ends the
  * list): its exit status, or -1 if it did not run.
@@ -716,9 +718,9 @@ enum {
 };
 
 /* One snapshot of keys into out, on fd or (fd < 0) a fresh open: 0, or -1 when
- * /sys/kstats could not be read or a key is missing.
+ * /sys/kstats could not be read or one of the first required keys is missing.
  */
-int kstats_sample(int fd, const char *const *keys, long *out, int n)
+static int kstats_sample_keys(int fd, const char *const *keys, long *out, int n, int required)
 {
     char buf[8192];
     int len, own = fd < 0, bad = 0;
@@ -728,22 +730,30 @@ int kstats_sample(int fd, const char *const *keys, long *out, int n)
     len = fd >= 0 ? kstats_read(fd, buf, sizeof buf) : -1;
     if (own && fd >= 0)
         (void) close(fd);
-    for (int i = 0; i < n; i++)
-        bad |= (out[i] = len > 0 ? kstats_get(buf, keys[i]) : -1) < 0;
+    for (int i = 0; i < n; i++) {
+        out[i] = len > 0 ? kstats_get(buf, keys[i]) : -1;
+        bad |= i < required && out[i] < 0;
+    }
     return bad ? -1 : 0;
 }
 
-int kstats_quiet(int fd, const char *const *keys, long *out, int n)
+int kstats_sample(int fd, const char *const *keys, long *out, int n)
+{
+    return kstats_sample_keys(fd, keys, out, n, n);
+}
+
+static int kstats_quiet_until(int fd, const char *const *keys, long *out, int n,
+                              int required, uint64_t give_up)
 {
     const _Atomic uint64_t *seq = soak_census_seq();
-    uint64_t give_up = test_mono_ns() + (uint64_t) KSTATS_QUIET_GIVEUP_MS * 1000000ULL, s0;
+    uint64_t s0;
 
     if (!seq)
-        return kstats_sample(fd, keys, out, n);
+        return kstats_sample_keys(fd, keys, out, n, required);
     for (;;) {
         s0 = atomic_load(seq);
         if (!(s0 & 1)) {
-            if (kstats_sample(fd, keys, out, n) != 0)
+            if (kstats_sample_keys(fd, keys, out, n, required) != 0)
                 return -1;
             if (atomic_load(seq) == s0)
                 return 0;
@@ -752,6 +762,13 @@ int kstats_quiet(int fd, const char *const *keys, long *out, int n)
             return -1;
         sleep_ms(KSTATS_POLL_MS);
     }
+}
+
+int kstats_quiet(int fd, const char *const *keys, long *out, int n)
+{
+    uint64_t give_up = test_mono_ns() + (uint64_t) KSTATS_QUIET_GIVEUP_MS * 1000000ULL;
+
+    return kstats_quiet_until(fd, keys, out, n, n, give_up);
 }
 
 int kstats_wait(int fd, const char *key, long want, int at_least, long *v)
@@ -905,6 +922,80 @@ static void disc_kill(pid_t pid)
     (void) waitpid(pid, &st, 0);
 }
 
+/* Wait for one quiet snapshot matching the campaign baseline. A failed
+ * read (including a census overlap) cannot replace the last valid sample.
+ */
+static const char *disc_wait_restore(const long *base, int got, char *detail, size_t dsz)
+{
+    uint64_t start = test_mono_ns();
+    uint64_t deadline = start + (uint64_t) KSTATS_WAIT_MS * 1000000ULL;
+    uint64_t now = start;
+    long sample[DISC_KEYS], last[DISC_KEYS];
+    int valid = 0;
+
+    do {
+        int rc = kstats_quiet_until(disc_fd, disc_keys, sample, DISC_KEYS,
+                                    DISC_VERDICT_KEYS, deadline);
+        now = test_mono_ns();
+        if (rc == 0 && now <= deadline) {
+            memcpy(last, sample, sizeof last);
+            valid = 1;
+            if (!memcmp(last, base, DISC_VERDICT_KEYS * sizeof *base)) {
+                if (got == DISC_CONNS)
+                    return NULL;
+                break;
+            }
+        }
+        if (now >= deadline)
+            break;
+        sleep_ms(KSTATS_POLL_MS);
+        now = test_mono_ns();
+    } while (now < deadline);
+
+    unsigned long ms = (unsigned long) ((now - start) / 1000000ULL);
+    if (valid)
+        snprintf(detail, dsz,
+                 "received %d, %lu ms, connect.used %ld->%ld notification.reserved %ld->%ld "
+                 "notification.used %ld->%ld process.used %ld->%ld",
+                 got, ms, base[0], last[0], base[1], last[1],
+                 base[2], last[2], base[3], last[3]);
+    else
+        snprintf(detail, dsz, "received %d, %lu ms, no valid final snapshot by deadline", got, ms);
+    return got == DISC_CONNS ? "gauges did not return to baseline" : "missing disconnect notice";
+}
+
+/* The baseline of disc_keys into base: a sample that has held for
+ * DISC_STILL samples with no more processes than procs, the count before the
+ * case spawned anything. A helper that waitpid has already returned can still
+ * hold its process soul and a reserved notification, which a baseline must not
+ * count. -1 if no such sample came by the deadline.
+ */
+#define DISC_STILL 25 /* half a second of unchanged samples */
+
+static int disc_baseline(long procs, long *base)
+{
+    uint64_t deadline = test_mono_ns() + (uint64_t) KSTATS_QUIET_GIVEUP_MS * 1000000ULL;
+    long sample[DISC_KEYS];
+    int still = 0, valid = 0;
+
+    if (procs < 0) /* unread: no sample could qualify */
+        return -1;
+    do {
+        if (kstats_quiet_until(disc_fd, disc_keys, sample, DISC_KEYS,
+                               DISC_KEYS, deadline) == 0) {
+            still = valid && !memcmp(sample, base, sizeof sample) ? still + 1 : 0;
+            memcpy(base, sample, sizeof sample);
+            valid = 1;
+            /* A read that waited out a census can end past the deadline. */
+            if (still >= DISC_STILL && sample[DISC_VERDICT_KEYS] <= procs &&
+                test_mono_ns() <= deadline)
+                return 0;
+        }
+        sleep_ms(KSTATS_POLL_MS);
+    } while (test_mono_ns() < deadline);
+    return -1;
+}
+
 /* One round from the gauges baseline (disc_keys); returns NULL on success, else
  * a static failure description.
  */
@@ -919,7 +1010,7 @@ static const char *disc_round(int chid,
                      chidarg, NULL};
     long conn0 = base[0], res0 = base[1], nused0 = base[2];
     long conn1 = -1, res1 = -1, nused1 = -1;
-    int got = 0, back;
+    int got = 0;
     pid_t pid;
 
     snprintf(chidarg, sizeof chidarg, "%d", chid);
@@ -961,16 +1052,7 @@ static const char *disc_round(int chid,
             (void) __connect_detach((uint64_t) n.scoid);
         }
     }
-    back = kstats_wait(disc_fd, "soul.connect.used", conn0, 0, &conn1) == 0;
-    back &= kstats_wait(disc_fd, "soul.notification.reserved", res0, 0, &res1) == 0;
-    back &= kstats_wait(disc_fd, "soul.notification.used", nused0, 0, &nused1) == 0;
-    if (got != DISC_CONNS || !back) {
-        snprintf(detail, dsz,
-                 "received %d, connect.used %+ld reserved %+ld notification.used %+ld",
-                 got, conn1 - conn0, res1 - res0, nused1 - nused0);
-        return "gauges did not return to baseline";
-    }
-    return NULL;
+    return disc_wait_restore(base, got, detail, dsz);
 }
 
 /* Returns 0 when it ran (the verdict goes through check), or TC_EXIT_SKIP when
@@ -978,11 +1060,14 @@ static const char *disc_round(int chid,
  */
 int disconnect_under_alloc_failure(void)
 {
-    char pidarg[16], detail[160] = "";
+    char pidarg[16], detail[320] = "";
     const char *why = NULL;
     long base[DISC_KEYS];
+    long procs;
     int chid, round;
 
+    if (kstats_quiet(-1, &disc_keys[DISC_VERDICT_KEYS], &procs, 1) != 0)
+        procs = -1; /* reported by the baseline, once the case runs */
     if (inject_run("alloc-status", NULL, NULL) != 0)
         return TC_EXIT_SKIP;
     disc_fd = open("/sys/kstats", O_RDONLY);
@@ -1000,8 +1085,9 @@ int disconnect_under_alloc_failure(void)
     /* Every round returns the gauges to one baseline, read outside a soak
      * census, whose connections and notices would otherwise land in it.
      */
-    if (kstats_quiet(disc_fd, disc_keys, base, (int) DISC_KEYS) != 0) {
-        test_fail("disconnect_under_alloc_failure baseline", "/sys/kstats unreadable");
+    if (disc_baseline(procs, base) != 0) {
+        test_fail("disconnect_under_alloc_failure baseline",
+                  "/sys/kstats unreadable, or its gauges did not settle");
         (void) channel_destroy(chid);
         (void) close(disc_fd);
         return 0;
@@ -1009,7 +1095,7 @@ int disconnect_under_alloc_failure(void)
     for (round = 0; round < DISC_ROUNDS && !why; round++)
         why = disc_round(chid, pidarg, base, detail, sizeof detail);
     if (why) {
-        char msg[256];
+        char msg[sizeof detail + 96];
 
         snprintf(msg, sizeof msg, "round %d: %s (%s)", round - 1, why, detail);
         test_fail("disconnect_under_alloc_failure", msg);

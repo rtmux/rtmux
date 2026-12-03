@@ -42,7 +42,7 @@ Each kernel object pool `<name>` produces three live-count gauges.
 | `prio.reply_depth_overflow` | walks | monotonic: priority-propagation walks that reached an IPC hop (REPLY or SEND) past `CONFIG_PRIO_REPLY_DEPTH` and stopped before applying it (`prio_reply_depth_overflow`, `prio_chain_walk` in `kernel/sync/wait.c`), leaving the rest of the chain unboosted at the priority it had; see docs/pi-pc-design.md "REPLY propagation". A rising value means server chains deeper than the bound are being cut off there |
 | `ipc.reply_stale_gen_refusals` | refused MsgReplyv calls | System-wide count since boot. The local reply guard found the same numeric rcvid in the caller’s saved record, a different generation (low 32 bits), and another thread serving the current request. |
 | `channel.gate_overflows` | records | monotonic: capability-gated global channels whose holder record (`global_channel_t.gate_holders`, `kernel/ipc/channel-gate.c`) filled with more than `GLOBAL_CHANNEL_GATE_HOLDERS` (8) distinct live holder processes (`channel_gate_overflows`). Such a channel stays overflowed until destroyed, and its destroy revokes the gating cap in every process table instead of the recorded ones; see docs/rt-budgets.md "Teardown span against the process table". A rising value means gated channels are delegated more widely than the record covers |
-| `timer.<hart>.intr` | interrupts | monotonic: supervisor timer interrupts (`RISCV_INT_STIMER`) hart `<hart>` has taken since boot (`stimer_intr_count`, one relaxed counter per hart, bumped in `arch/riscv/trap-handler.c`). One key per online hart, `<hart>` = 0 .. harts-1. Read per hart without a cross-hart snapshot, so compare deltas on one key, not keys against each other. `nanosleep_1ns_storm` bounds the sleeper hart's delta with it |
+| `timer.<hart>.intr` | interrupts | monotonic: supervisor timer interrupts (`RISCV_INT_STIMER`) hart `<hart>` has taken since boot (`stimer_intr_count`, one relaxed counter per hart, bumped in `arch/riscv/trap-handler.c`). One key per online hart, `<hart>` = 0 .. harts-1. Read per hart without a cross-hart snapshot, so compare deltas on one key, not keys against each other. The `syscall_testing --nanosleep-1ns-storm` fixture reports the sleeper hart's delta as `intr_delta` and checks its upper bound. Each EINTR in the timed loop increments `eintr_retries`, including repeated interruptions of the same sleep. The `--nanosleep-1ns-storm-hog` variant verifies that its extra worker pinned to hart 0 before measurement. If a worker join fails, the fixture reports the worker and pthread error and terminates the test process with a failure status. |
 | `kheap.allocs` | requests | monotonic: kernel heap allocation requests (`_smalloc`, `_scalloc`, `_scalloc_pgalign`, a `_scalloc_page` the page cache cannot serve, `malloc`, `calloc`, and a growing `_srealloc` or `realloc`; `kernel/object/alloc.c`) made since the boot hart entered its idle loop. Boot-time allocations are not counted. Soul pools grow through `_scalloc`, so a pool growth counts once; an allocation served from a pool's free list does not touch the heap and is not counted |
 | `kheap.rt_allocs` | requests | monotonic: the part of `kheap.allocs` made on a realtime path (see "Realtime heap profile" below). Present only in a kernel built with `CONFIG_RT_HEAP_PROFILE` (on by default), so a reader can tell an unmeasured kernel from a clean one. `rt-check` requires it not to move while its probes run |
 | `kheap.used_bytes` | bytes | live count: bytes the kernel holds in kernel heap blocks (`kheap_used_bytes`, `kernel/object/alloc.c`), counted by the allocator (`_sreallocfunc`) inside the `alloc_slock` critical section that changes its free lists, in the block sizes it carves (a request rounded up to 8 bytes, at least 16): the anonymous mappings of `mm_mmap` (`kernel/mm/core.c`) among them, until `mm_munmap`. So a block freed is no longer counted by the time another hart can take it, and a read never counts a reused block twice. The one transient error is a heap growth in flight: the mapping is counted as a block until `_heap_alloc` takes it back out, then the new block is not counted until the allocation returns, at most one growth per hart, each the size of its mapping (a page multiple). Boot-time blocks count, the 16 KiB critical reserve among them; a block served from that reserve counts again while it is held; a page kept for `_scalloc_page` reuse stays counted; soul pools count with their retained capacity, so this rises and falls with `soul.*.total`. Memory given to the heap at boot and the mappings it grows by are free space, not blocks. The heap is a fixed region given to the kernel at boot, so a value that keeps rising at the same load is a kernel heap leak |
@@ -407,19 +407,57 @@ for `kheap.used_bytes`; lap-minimum slope 1 a lap for `fd.total`.
 - **Lap.** Twice the largest Theil-Sen slope of the lap minima at a census a
   minute, from every offset. A series whose lap minima never moved gets half a
   unit a lap, the resolution of a count: one leaked object in two laps.
-- **Lap ends.** Twice the largest lap-to-lap step measured, rounded up to two
-  significant figures. `pa.free_bytes` falls 48 to 52 KiB a lap (72 KiB once,
-  in an earlier run) because the suite's own process keeps
-  `heap.bytes_in_use` growing by 88 KB a lap. Per suite, the env suite keeps
-  81400 bytes a lap: its cases call `setenv` and reassign `environ` over and
-  over in one process, and libc never frees a string `getenv` may have handed
-  out, nor a vector it copied from the program's. A few suites keep a few
-  hundred bytes more (time, strftime, getopt). The memory comes back when the
-  workload exits: the last sample's `pa.free_bytes` is the first's less the
-  loader contexts kept for reuse (2252800 bytes) and nine pages. So this is the test process, not
-  the system. The lap-end limits catch the system leaking about as much again
-  (`pa.free_bytes` falling 150000 bytes a lap; the whole-run trend tolerance
-  allows 77 MB an hour).
+- **Lap ends.** The table uses twice the largest lap-to-lap step in the
+  historical soak measurements, rounded up to two significant figures. In a later
+  50-lap four-hart measurement (build 1, listed under Development Builds in docs/rt-budgets.md), the environment tests alone kept
+  81,400 user-heap bytes each lap after the first. Of these, 81,296 were
+  outgrown vectors that libc retires to preserve readers. The fixture also
+  copied the caller's environment each time. These cases now run in a child
+  and pass their assertion counts back to the workload.
+  VFS grew by 6,224 to 6,480 bytes a lap, including three dispatch contexts
+  lost at thread exit. One poll-service-fault worker and two lost-reply workers
+  use the same server routine. It now frees its dispatch context on exit or
+  cancellation. The NULL-destructor fixture releases its pthread key after joining.
+  On the RV64 test image, the affected suites retained 464 user-heap bytes per
+  warmed lap in a ten-lap focused run. The single-hart full workload grew
+  by 3,248 bytes from lap 3 (21,856 live bytes) to lap 10 (25,104).
+  Each of the seven steps added 464 bytes. This run recorded 26 assertion failures
+  across ten laps. In the four-hart full workload, laps 3 through 7 each ended
+  464 bytes above the preceding lap. The guest crashed at `ipc/event.c:274`
+  during lap 8, and the runner timed out afterward.
+  A separate four-hart full-suite campaign ran on build 10.
+  From lap 3 to lap 10, live heap grew from 21,856 to 25,112 bytes
+  (3,256 bytes). The allowance is 4 KB of live-heap growth over that
+  interval. Laps 4 through 9 grew by 464 bytes each. Lap 10 grew by 472 bytes.
+  Its VFS end sample showed an 88-byte increase across the suite, 8 above
+  the usual 80. The extra allocation site is unknown. The first ten laps
+  recorded 21 failed assertions. In the same guest, each of laps 11 through
+  65 added 464 bytes, bringing live heap to 50,632 bytes. A separate
+  four-hart run on build 5 retained 3,248 bytes from lap 3 to lap 10,
+  with seven equal 464-byte steps. The 4 KB tolerance applies to that
+  lap 3–10 interval. On clean main 137a2682, the same four-hart
+  workload grew by 616,184 bytes over that interval, from 284,552 to
+  900,736. Comparing suite-end measurements with build 5 attributes
+  569,800 bytes of the difference to env and 43,136 to VFS.
+  Over the longer baseline on 137a2682, live heap grew by 4,313,568 bytes
+  from the end of lap 1 to the end of lap 50. The env suite accounted for
+  3,988,600 bytes and VFS for 305,936. Over the same interval, system-wide
+  free memory fell by 6,676,480 bytes. Roottask heap usage held at 524,288
+  bytes at every lap end.
+  Libc tracks the requested length of each string for reuse by `setenv`;
+  the heap gauge counts the usable payload of the allocator bucket. Repeatedly
+  lengthening or unsetting a variable retains the superseded strings.
+  The time suite's five growing `TZ` strings account for 248 bytes
+  (24 + 4 × 56), and strftime's two `TZ` strings account for 112 bytes.
+  Getopt's `POSIXLY_CORRECT` costs 24 bytes. In VFS, the login fixture's
+  `LOGNAME` costs 24 bytes and the spawn-search fixture's three `PATH`
+  allocations cost 8 + 24 + 24 bytes. The isolated environment tests retained
+  zero bytes in the parent. The printf suite stopped growing after lap 2 in
+  the historical full-suite run.
+  Physical memory also covered six two-page guard allocations a lap, outside
+  malloc's counters. The fixtures now share a single pair. The original
+  soak's final census after workload exit was within nine pages of its first
+  after accounting for the 2,252,800 bytes of reusable loader contexts.
 - **Loader contexts.** In each of the 8 laps the loader-share window held
   exactly 26 failures, and there were none outside it (`roottask.
   loader_context_failures` counts each one; the rate-limited `spawn: no loader

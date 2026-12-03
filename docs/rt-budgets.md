@@ -122,6 +122,7 @@ recorded timings.
 | build 7 | Charge a blocked sporadic thread before releasing its wait lock |
 | build 8 | Keep a process stop that lands during a continue |
 | build 9 | Identify the loader operation behind a failed spawn |
+| build 10 | Exclude two timeout state flags from bound discovery |
 | build 11 | Stop message parts from crossing into another frame |
 | build 12 | tests: keep PI cycle workers inside their fixture lifetime |
 | build 13 | sync: close owner registration before scanning dead-thread waiters |
