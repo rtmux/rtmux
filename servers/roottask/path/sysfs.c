@@ -40,6 +40,7 @@
 #include <generated/autoconf.h> /* CONFIG_MAX_BOOTLINE_SIZE */
 #include <rtmux-version.h>
 #include <private/kstats.h>
+#include <private/priv-calls.h>
 #include "mm-internal.h"
 #include "root-process.h"
 #include "pinode.h"
@@ -193,6 +194,7 @@ static size_t synth_kstats(char *buf, size_t cap)
         .timer_n = CONFIG_PROCESSORS_MAX,
     };
     unsigned timer_count;
+    uint64_t reply_refusals;
     struct kstats_out o = {
         .buf = buf,
         .room = cap >= sizeof SYSFS_KSTATS_TRUNCATED
@@ -221,6 +223,11 @@ static size_t synth_kstats(char *buf, size_t cap)
                ks.live_threads, ks.live_timeouts, ks.prio_reply_depth,
                (unsigned long long) ks.prio_reply_overflow,
                (unsigned long long) ks.chan_gate_overflows);
+
+    if (syscall_priv(__KSYS_PRIV_REPLY_STALE_GEN_REFUSALS, &reply_refusals) ==
+        0)
+        kstats_put(&o, "ipc.reply_stale_gen_refusals=%llu\n",
+                   (unsigned long long) reply_refusals);
 
     /* kheap.rt_allocs only from a kernel that counts it, so a reader cannot
      * take a missing profile for a clean run.

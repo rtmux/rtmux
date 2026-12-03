@@ -1332,6 +1332,7 @@ static void *path_sender(void *arg)
         (void) __timer_timeout(CLOCK_MONOTONIC,
                                RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY, NULL,
                                &(const uint64_t){STRADDLE_TIMEOUT_NS}, NULL);
+        c->out[0] = (unsigned char) (i + 1); /* distinguish consecutive echoes */
         c->t_send = read_time();
         r = msg_sendv(coid, c->sarr, c->parts, c->rarr, c->parts);
         if (r == -1 ||
@@ -1378,7 +1379,7 @@ static int path_round(int chid, int receiver_first, int parts, int entry)
 {
     static struct path_ctx c;
     static unsigned char sin[PATH_BIG * PATH_ENTRY];
-    static iov_t siov[PATH_BIG], riov[PATH_BIG];
+    static iov_t riov[PATH_BIG];
     static uint64_t snd[IOV_STEP_CALLS], rcv[IOV_STEP_CALLS],
         rep[IOV_STEP_CALLS];
     int timed = parts <= PATH_PARTS;
@@ -1399,7 +1400,6 @@ static int path_round(int chid, int receiver_first, int parts, int entry)
     for (int i = 0; i < parts; i++) {
         SETIOV(&c.sarr[i], c.out + i * entry, entry);
         SETIOV(&c.rarr[i], c.in + i * entry, entry);
-        SETIOV(&siov[i], c.out + i * entry, entry);
         SETIOV(&riov[i], sin + i * entry, entry);
     }
     if (pthread_create(&tid, NULL, path_sender, &c) != EOK)
@@ -1419,13 +1419,14 @@ static int path_round(int chid, int receiver_first, int parts, int entry)
             ok = 0;
             break;
         }
+        uint64_t t_send = c.t_send;
         t2 = read_time();
-        if (msg_replyv(rcvid, 0, siov, parts) == -1) {
+        if (msg_replyv(rcvid, 0, riov, parts) == -1) {
             fprintf(stderr, "ipc-roundtrip: path reply round %d: %s\n", i,
                     strerror(errno));
             ok = 0;
         }
-        snd[i % IOV_STEP_CALLS] = ticks_to_ns(t1 - c.t_send, cps);
+        snd[i % IOV_STEP_CALLS] = ticks_to_ns(t1 - t_send, cps);
         rcv[i % IOV_STEP_CALLS] = ticks_to_ns(t1 - t0, cps);
         rep[i % IOV_STEP_CALLS] = ticks_to_ns(read_time() - t2, cps);
         memset(sin, 0, sizeof sin);

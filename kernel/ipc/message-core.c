@@ -7,6 +7,7 @@
 
 #include <core/globals.h>
 #include "reply-client.h"
+#include "request-current.h"
 #include <unistd.h>
 #include <user-slice.h>
 
@@ -881,21 +882,6 @@ void msg_request_begin(thread_t *sender)
     atomic_clr(&sender->flags, RTMUX_FLG_THR_UNBLOCK_REQ);
 }
 
-static int msg_request_rcvid(const thread_t *client, const connect_t *cop)
-{
-    return (int) ((client->tid << 16) | cop->scoid);
-}
-
-static uint64_t msg_key(int rcvid, uint64_t gen)
-{
-    return gen << 31 | (uint32_t) rcvid;
-}
-
-static int msg_key_rcvid(uint64_t key)
-{
-    return (int) (key & 0x7fffffffU);
-}
-
 /* server is given client's request, blocked on cop, with its rcvid. */
 void msg_request_received(thread_t *server,
                           const thread_t *client,
@@ -954,25 +940,19 @@ void msg_request_answered(thread_t *replier,
     rcu_read_unlock(&tthread_rcu);
 }
 
-/* Whether the active thread may act on client's request under its rcvid: not
- * when it holds that rcvid for another request and somebody else is serving
- * this one.
- */
-static bool msg_request_current(const thread_t *client, const connect_t *bound)
-{
-    const thread_t *act = get_active_thread(get_cpunum());
-    const thread_t *server;
-    uint64_t key;
-    int rcvid;
+static uint64_t reply_stale_gen_refusals;
 
-    if (TYPE_MASK(client->type) == TYPE_VTHREAD || (bound->flags & COF_NETCON))
-        return true;
-    rcvid = msg_request_rcvid(client, bound);
-    key = __atomic_load_n(&act->rcv_key, __ATOMIC_ACQUIRE);
-    if (msg_key_rcvid(key) != rcvid || key == msg_key(rcvid, client->req_gen))
-        return true;
-    server = __atomic_load_n(&client->args.ms.server, __ATOMIC_ACQUIRE);
-    return !server || server == act;
+void kext_reply_stale_gen_refusals(void *data)
+{
+    thread_t *act = get_active_thread(get_cpunum());
+    uint64_t count =
+        __atomic_load_n(&reply_stale_gen_refusals, __ATOMIC_RELAXED);
+    int err = user_slice_put(act, data, &count, sizeof count);
+
+    if (err)
+        kcall_err(act, err);
+    else
+        SETKSTATUS(act, EOK);
 }
 
 /* Lock the channel that serves the reply-blocked client an rcvid named.
@@ -1015,7 +995,8 @@ connect_t *reply_client_lock(connect_t *received,
     if ((client->state == STATE_REPLY || client->state == STATE_NET_REPLY) &&
         !(client->internal_flags & RTMUX_ITF_SPECRET_PENDING) &&
         (bound = reply_client_connection(client, received)) != NULL &&
-        msg_request_current(client, bound)) {
+        msg_request_current(get_active_thread(get_cpunum()), client, bound,
+                            &reply_stale_gen_refusals)) {
         *chpp = chp;
         return bound;
     }

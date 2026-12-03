@@ -1311,6 +1311,7 @@ static void test_sys_kstats(void)
               kstats_get(snap, "prio.reply_depth") > 0 &&
               kstats_get(snap, "prio.reply_depth_overflow") >= 0 &&
               kstats_get(snap, "channel.gate_overflows") >= 0 &&
+              kstats_get(snap, "ipc.reply_stale_gen_refusals") >= 0 &&
               kstats_get(snap, "cpiofs.ocbs") > 0 &&
               kstats_get(snap, "cpiofs.ocb_mappings") >= 0 &&
               kstats_get(snap, "cpiofs.ocb_peak") > 0 &&
@@ -1344,7 +1345,7 @@ static void test_sys_kstats(void)
               kstats_get(snap, "mmapfd.private_maps") >= 0 &&
               kstats_get(snap, "mmapfd.private_map_msgs") >=
                   kstats_get(snap, "mmapfd.private_maps") &&
-              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 46 +
+              lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 47 +
                               (size_t) rt_heap + (size_t) harts),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");

@@ -44,7 +44,7 @@ PROGS = $(BUILD_BASE)/mkasmoff $(BUILD_BASE)/mkromfs $(BUILD_BASE)/treeromfs \
         $(BUILD_BASE)/libc-algorithms-test $(BUILD_BASE)/pgrp-table-test $(BUILD_BASE)/process-slot-test \
         $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test \
         $(BUILD_BASE)/heap-arena-test $(BUILD_BASE)/kernel-alloc-test $(BUILD_BASE)/iodir-test \
-        $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
+        $(BUILD_BASE)/request-current-test $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
         $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test
 
 # Each tool compiles and links its sources in one command, so -MMD cannot give a
@@ -323,6 +323,12 @@ $(BUILD_BASE)/kernel-vector-test: $(TEST_DIR)/test-kernel-vector.c ../../kernel/
 	$(msg) HOSTCC $(notdir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -std=c11 -o $@ $<
 
+$(BUILD_BASE)/request-current-test: $(TEST_DIR)/test-request-current.c ../../kernel/ipc/request-current.h \
+                                   ../../internal/include/sys/calls.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -std=c11 -idirafter ../../internal/include -o $@ $<
+
 $(BUILD_BASE)/channel-gate-test: $(TEST_DIR)/test-channel-gate.c ../../kernel/ipc/channel-gate.c \
                                  ../../kernel/include/channel-gate.h
 	@mkdir -p $(@D)
@@ -534,7 +540,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
             $(BUILD_BASE)/pgrp-table-test $(BUILD_BASE)/process-slot-test $(BUILD_BASE)/heap-arena-test $(BUILD_BASE)/kernel-alloc-test \
             $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test \
             $(BUILD_BASE)/sh-host $(BUILD_BASE)/iodir-test \
-            $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
+            $(BUILD_BASE)/request-current-test $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
             $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test
 	$(Q)$<
 	$(Q)$(BUILD_BASE)/iodir-test
@@ -579,6 +585,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/heap-arena-test
 	$(Q)$(BUILD_BASE)/kernel-alloc-test
 	$(Q)$(BUILD_BASE)/kernel-vector-test
+	$(Q)$(BUILD_BASE)/request-current-test
 	$(Q)$(BUILD_BASE)/channel-gate-test
 	$(Q)$(BUILD_BASE)/interrupt-owner-test
 	$(Q)$(BUILD_BASE)/load-stats-test

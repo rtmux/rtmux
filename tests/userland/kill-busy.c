@@ -204,15 +204,30 @@ static int kb_spawn_victim(pid_t *pid,
     return rc;
 }
 
+#define KB_REPLY_REFUSALS "ipc.reply_stale_gen_refusals"
+
+static void kb_failure_detail(char *detail, size_t len, long before)
+{
+    size_t used = strlen(detail);
+    long after = kstats_value(KB_REPLY_REFUSALS);
+
+    if (before < 0 || after < before)
+        snprintf(detail + used, len - used,
+                 ", system-wide " KB_REPLY_REFUSALS " delta unavailable");
+    else
+        snprintf(detail + used, len - used,
+                 ", system-wide " KB_REPLY_REFUSALS " delta %ld", after - before);
+}
+
 /* Kill KILL_BUSY_ROUNDS victims; report the slowest kill-to-reap time and how
  * many did not die of SIGKILL.
  */
-static void kb_kill_rounds(const char *name)
+static void kb_kill_rounds(const char *name, long before)
 {
     char *argv[] = {"syscall_testing", "--busy-map-child", NULL};
     uint64_t worst = 0;
     int wrong = 0, last = 0, kill_errno = 0, refused = 0, stuck = 0;
-    char detail[200];
+    char detail[288];
 
     for (int i = 0; i < KILL_BUSY_ROUNDS; i++) {
         uint64_t t0, elapsed;
@@ -220,6 +235,7 @@ static void kb_kill_rounds(const char *name)
         int status = 0, refused_now, reaped = 0;
 
         if (kb_spawn_victim(&pid, argv, i, detail, sizeof detail)) {
+            kb_failure_detail(detail, sizeof detail, before);
             test_fail(name, detail);
             return;
         }
@@ -268,9 +284,11 @@ static void kb_kill_rounds(const char *name)
                     (unsigned long long) (KILL_BUSY_LIMIT_NS / 1000000), wrong,
                     last, refused, kill_errno, stuck);
     printf("  INFO  %s: %s\n", name, detail);
-    check(
-        wrong == 0 && refused == 0 && stuck == 0 && worst <= KILL_BUSY_LIMIT_NS,
-        name, detail);
+    int passed = wrong == 0 && refused == 0 && stuck == 0 &&
+                 worst <= KILL_BUSY_LIMIT_NS;
+    if (!passed)
+        kb_failure_detail(detail, sizeof detail, before);
+    check(passed, name, detail);
 }
 
 static void test_kill_busy_under_spawn(void)
@@ -278,17 +296,22 @@ static void test_kill_busy_under_spawn(void)
     const char *name = "kill_busy_under_spawn";
     unsigned long spawn_failed = 0;
     pthread_t spawner;
+    long before = kstats_value(KB_REPLY_REFUSALS);
+    char detail[160] = "a spawn beside the kills failed";
 
     kb_stop = 0;
     if (pthread_create(&spawner, NULL, kb_spawner, &spawn_failed) != 0) {
-        test_fail(name, "pthread_create failed");
+        strcpy(detail, "pthread_create failed");
+        kb_failure_detail(detail, sizeof detail, before);
+        test_fail(name, detail);
         return;
     }
-    kb_kill_rounds(name);
+    kb_kill_rounds(name, before);
     kb_stop = 1;
     (void) pthread_join(spawner, NULL);
-    check(spawn_failed == 0, "kill_busy_under_spawn: spawns beside the kills",
-          "a spawn beside the kills failed");
+    if (spawn_failed)
+        kb_failure_detail(detail, sizeof detail, before);
+    check(spawn_failed == 0, "kill_busy_under_spawn: spawns beside the kills", detail);
 }
 
 /* --stuck-handler-child: catch SIGUSR1 with a handler that does not return for
@@ -1288,13 +1311,13 @@ static void test_kill_bad_spawn_subtype(void)
 
 void test_kill_busy_normal(void)
 {
-    kb_kill_rounds("kill_busy");
+    kb_kill_rounds("kill_busy", kstats_value(KB_REPLY_REFUSALS));
     test_kill_busy_under_spawn();
 }
 
 void test_kill_busy(void)
 {
-    kb_kill_rounds("kill_busy");
+    kb_kill_rounds("kill_busy", kstats_value(KB_REPLY_REFUSALS));
     test_kill_deaf();
     test_kill_busy_under_spawn();
     test_kill_resolving();
