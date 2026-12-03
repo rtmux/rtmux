@@ -447,8 +447,15 @@ EXT int(rdecl *kcall_op_thread_ctl_hook)(thread_t *act,
 
 /* Object allocator - put most-used object pools at beginning. */
 EXT int alloc_critical;
-EXT soul_t notification_souls
-    INITSOUL(LIMITS_NOTIFICATION, sizeof(notification_t), 64, SOUL_CRITICAL, 0);
+
+/* Keep room for one full foreign notification queue as well as the original
+ * 64-entry baseline, so repeated floods do not regrow the pool on IPC paths.
+ */
+EXT soul_t notification_souls INITSOUL(LIMITS_NOTIFICATION,
+                                       sizeof(notification_t),
+                                       CHANNEL_FOREIGN_NOTIFICATIONS_MAX + 64,
+                                       SOUL_CRITICAL,
+                                       0);
 EXT soul_t sync_souls INITSOUL(LIMITS_SYNC, sizeof(ksync_t), 64, 0, 0);
 
 /* Every thread's first timed wait takes a timer from ksys_timer_timeout, a
@@ -456,8 +463,8 @@ EXT soul_t sync_souls INITSOUL(LIMITS_SYNC, sizeof(ksync_t), 64, 0, 0);
  * so its floor, not its peak, is what such a wait can count on. rt-abuse runs
  * about twenty threads that each hold a timeout timer; against the old floor of
  * 12 kheap.rt_allocs rose by 13 to 36 a run, all this pool regrowing on that
- * path, and at 64, the floor of the notification, sync and connection pools, it
- * stays 0 (docs/kstats.md "Allowed exceptions").
+ * path, and at 64, the floor of the sync and connection pools, it stays 0
+ * (docs/kstats.md "Allowed exceptions").
  */
 EXT soul_t timer_souls INITSOUL(LIMITS_TIMER, sizeof(ktimer_t), 64, 0, 0);
 EXT soul_t thread_souls
