@@ -6,6 +6,7 @@
  */
 
 #include <core/globals.h>
+#include <rt-heap.h>
 #include "reply-client.h"
 
 
@@ -112,7 +113,17 @@ notification_t *rdecl notification_add(channel_t *chp,
     if (foreign &&
         chp->foreign_notifications >= CHANNEL_FOREIGN_NOTIFICATIONS_MAX)
         return NULL;
+
+    /* Another process's new entry may grow the pool, as an allowed exception
+     * (docs/kstats.md): its count is bounded per channel by the cap above, and
+     * a realtime source reserves its soul instead.
+     */
+    unsigned cpu = foreign ? get_cpunum() : 0;
+    uint8_t heap_ctx = foreign ? rt_heap_ctx_enter(cpu, RT_HEAP_CTX_EXEMPT) : 0;
+
     pup = object_alloc(chp->process, &notification_souls);
+    if (foreign)
+        rt_heap_ctx_leave(cpu, heap_ctx);
     if (!pup) {
         return NULL;
     }

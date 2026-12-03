@@ -37,7 +37,7 @@ Each kernel object pool `<name>` produces three live-count gauges.
 | `soul.<name>.reserved` | free objects held back for allocation-free realtime delivery | live count: tracks attached realtime sources |
 | `soul.<name>.total` | objects allocated, free or in use | retained capacity: grows with demand and falls back toward recent use, never below the pool's floor (see Allowed exceptions below) |
 | `thread.live` | threads | live count of threads that are in some process's thread vector (summed over the process table, each vector under its `vec_slock`); a subset of `soul.thread.used`. The difference is threads whose soul nobody owns: a reap in flight (settles) or a leak. Server dispatch pools add a thread when requests overlap and shed one only past their high-water mark, so `soul.thread.used` itself rises by a few under load and stays; leak tests gate on `soul.thread.used - thread.live`. Not atomic with the pool counters: a thread created or reaped during the read shows as +-1 that settles |
-| `timeout.live` | timers | live count of the threads in `thread.live` that own a timeout timer (`thread_t.timeout`, allocated on a thread's first timed wait, freed with the thread); a subset of `soul.timer.used`. Which pool threads have timed out yet depends on scheduling, so `soul.timer.used` moves by +-1 or 2 with no leak; leak tests gate on `soul.timer.used - timeout.live`, which still counts a timer that outlived its thread and every explicit timer |
+| `timeout.live` | timers | live count of the threads in `thread.live` that own a timeout timer (`thread_t.timeout`, allocated with the thread by `thread_create`, or on the first timed wait of a thread made at boot, and freed with the thread); a subset of `soul.timer.used`. Leak tests gate on `soul.timer.used - timeout.live`, which still counts a timer that outlived its thread and every explicit timer |
 | `prio.reply_depth` | hops | constant: `CONFIG_PRIO_REPLY_DEPTH`, the most REPLY or SEND hops one priority-propagation walk takes |
 | `prio.reply_depth_overflow` | walks | monotonic: priority-propagation walks that reached an IPC hop (REPLY or SEND) past `CONFIG_PRIO_REPLY_DEPTH` and stopped before applying it (`prio_reply_depth_overflow`, `prio_chain_walk` in `kernel/sync/wait.c`), leaving the rest of the chain unboosted at the priority it had; see docs/pi-pc-design.md "REPLY propagation". A rising value means server chains deeper than the bound are being cut off there |
 | `channel.gate_overflows` | records | monotonic: capability-gated global channels whose holder record (`global_channel_t.gate_holders`, `kernel/ipc/channel-gate.c`) filled with more than `GLOBAL_CHANNEL_GATE_HOLDERS` (8) distinct live holder processes (`channel_gate_overflows`). Such a channel stays overflowed until destroyed, and its destroy revokes the gating cap in every process table instead of the recorded ones; see docs/rt-budgets.md "Teardown span against the process table". A rising value means gated channels are delegated more widely than the record covers |
@@ -137,6 +137,7 @@ realtime paths in this profile:
 | the sync calls (`SyncMutexLock`, `SyncCondvarWait`, ...) | outside the trap/IPC/scheduler/timer scope of this profile. A contended PI mutex or a condvar wait with no spare turnstile allocates one (`sync_ts_alloc`, `kernel/sync/wait.c`), as does a robust lock's first holder record; measured with the sync calls classified too, one such allocation (a `SyncCondvarWait` turnstile) happened during boot and none while `rt-check` ran |
 | the privileged roottask calls (`__KSYS_PRIV`) | the memory, process and loader manager's own work (address spaces, page tables, loader contexts); none of it is a realtime client path |
 | kernel threads and the idle loop outside a kernel call | not on a client's path |
+| a new entry queued by another process's `MsgSendNotification` (`notification_add`, marked `RT_HEAP_CTX_EXEMPT`) | bounded per channel by `CHANNEL_FOREIGN_NOTIFICATIONS_MAX`, and a flood up to it is a client's own abuse of a server; the realtime notification sources (timers, interrupts, disconnect and death notices) reserve their souls instead. A realtime client's foreign notification that finds the pool dry is therefore not counted either |
 
 These sites on realtime paths allocate only when a soul pool's free list is
 empty, and are counted when they do. A pool does shrink: every 100
@@ -149,11 +150,16 @@ growth, classified there as `peer_dependent` with heap exhaustion as their exit:
 
 | Site | Class | Fires when |
 | --- | --- | --- |
-| `fpu_first_use` (`arch/riscv/trap-handler.c`), `fpu_souls` | trap | a thread's first FP instruction with no free FP save area |
-| `ksys_timer_timeout` (`kernel/time/timer.c`), `timer_alloc` | timer | a thread's first timed wait with no free timer soul |
-| `notification_add` (`kernel/ipc/notification.c`), `notification_souls` | ipc | a notification that cannot be merged, with no free or reserved soul |
+| `fpu_first_use` (`arch/riscv/trap-handler.c`), `fpu_souls` | trap | the first FP instruction of a thread made at boot, with no free FP save area |
+| `ksys_timer_timeout` (`kernel/time/timer.c`), `timer_alloc` | timer | the first timed wait of a thread made at boot, with no free timer soul |
+| `notification_add` (`kernel/ipc/notification.c`), `notification_souls` | ipc | a notification from the channel's own process or the kernel that cannot be merged, with no free or reserved soul (another process's is an allowed exception, above) |
 | `sched_thread` policy change to `SCHED_SPORADIC` (`kernel/sched/dispatch.c`), `ssinfo_souls` | sched | the first switch of a thread to sporadic scheduling with no free soul |
 | `new_period` (`kernel/time/timer-core.c`) | timer | `ClockPeriod` changes the resolution while timers are queued (a new wheel) |
+
+Every thread `thread_create` makes brings its timeout timer and FP save area with
+it (136 and 272 bytes, 408 a thread beside its `thread_t`), so neither the first
+timed wait nor the first FP instruction of such a thread grows a pool; the two
+rows above fire only for the threads the kernel makes at boot.
 
 Baseline, measured before the gate was added (`make check-rt`, 4 harts):
 `kheap.rt_allocs` was 0 at the start of `rt-check` and 0 at its end, so no
@@ -281,8 +287,8 @@ failures between the first sample and the last are the sum of the windows'.
 | `soul.thread.used` | level | 5 | - | 260 | 36 | 170 | 1 | median 41, max deviation 130; steepest 25-minute window 18.0/h, 10-minute window 83.9/h, lap-minimum slope 0.5 a lap |
 | `thread.live` | level | 5 | - | 260 | 36 | 170 | 1 | as `soul.thread.used` |
 | `thread.unowned` | level | 5 | 0 | 1 | - | - | - | 0 in every sample; the band is the documented +-1 of a read racing a create or reap |
-| `soul.timer.used` | level | 5 | - | 38 | 15 | 60 | 2 | median 14, max deviation 19; 7.5/h, 30.0/h, 1.0 a lap |
-| `timeout.live` | level | 5 | - | 38 | 15 | 60 | 2 | median 13, max deviation 19; as `soul.timer.used` |
+| `soul.timer.used` | level | 5 | - | 260 | 36 | 170 | 1 | as `soul.thread.used`, one or two below it: every thread `thread_create` makes holds its timeout timer, so the count follows the live threads (one 8-lap proxy run: 172 threads, 171 timers at its peak) |
+| `timeout.live` | level | 5 | - | 260 | 36 | 170 | 1 | as `soul.timer.used` |
 | `timer.unowned` | level | 5 | first | 1 | - | - | - | 1 in every sample but one 2 in the first lap; the band is the documented +-1 |
 | `soul.sync.used` | level | 0 | 0 | 0 | - | - | - | 0 in every sample, warm-up included |
 | `soul.notification.used` | level | 5 | 0 | 10 | - | - | - | 0 but for transients up to 5 |
@@ -296,7 +302,7 @@ failures between the first sample and the last are the sum of the windows'.
 | `heap.bytes_in_use` | lapend | - | - | - | - | - | 180000 | the suite process's own heap, rising 88008 to 88072 bytes a lap |
 | `pa.largest_free_run` | level | 5 | first | 0 | - | - | - | 122646528 in every sample |
 | `kheap.used_bytes` | level | 5 | - | 1200000 | 160000 | 820000 | 7600 | median 6789960, max deviation 571832; 76585/h, 407986/h, 3794 a lap |
-| `kheap.rt_allocs` | level | 5 | first | 0 | - | - | - | 4 from 0.6 minutes on: four 288-byte allocations of the FP save-area pool's growth (`object_grow`) on the first-FP-use trap (`rt-heap` lines, ctx=trap call=52), once a boot, in the sync suite's fp_isolation cases |
+| `kheap.rt_allocs` | level | 5 | first | 0 | - | - | - | 0 in every sample: the FP save area and the timeout timer come with each thread (before, four 288-byte first-FP-use trap allocations a boot, ctx=trap call=52), and the suite's `--notification-flood`, whose foreign sends grew the notification pool by about 28 souls a lap while its floor was 64, is an allowed exception (before, those counted, ctx=ipc call=20) |
 | `kheap.rt_allocs` | counter | 0 | - | - | - | - | - | |
 | `roottask.heap_used` | level | 5 | - | 1600000 | 0 | - | - | median 524288, max deviation 786432 |
 | `roottask.loader_context_bytes` | level | 5 | first | 0 | - | - | - | 2252800 from 3.3 minutes on |
@@ -325,8 +331,8 @@ four joinable threads unjoined each lap.
 
 - **Warm-up.** Every series reaches the level it then returns to by the end of
   the first lap (3.9 minutes): the timer pool and roottask's arena by the start
-  of the second, the loader contexts after 3.3 minutes, `kheap.rt_allocs` after
-  0.6. Five minutes covers the first lap at a census a minute.
+  of the second, the loader contexts after 3.3 minutes (`kheap.rt_allocs` is 0
+  throughout). Five minutes covers the first lap at a census a minute.
 - **Band.** Twice the largest deviation from the post-warm-up median, rounded
   up to two significant figures (the tree's convention for a QEMU functional
   bound, as `RTA_BUDGET_NS`). The deviations are the suite's transient peaks: a

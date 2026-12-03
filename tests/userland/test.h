@@ -95,6 +95,7 @@ void console_inject(int c);
 void sleep_ms(long ms);
 int serial_unblock_child(int announce);
 int disconnect_under_alloc_failure(void);
+int thread_create_alloc_failure(void);
 struct stall_watch {
     pid_t pid;
     pid_t last_pid; /* child spawned by the last start, even after reaping */

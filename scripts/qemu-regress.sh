@@ -1196,32 +1196,21 @@ setup_fdt_sparse_harts_or_skip()
 # CONFIG_RT_HEAP_PROFILE) fails too.
 check_rt_heap()
 {
-    local log="$1" guest="$2" line before after t0 t1 excluded
+    local log="$1" guest="$2" line before after
 
     line="$(grep -a "RTMux ${guest}: kheap.rt_allocs before=" "$log" | tail -n 1)"
     before="$(printf '%s\n' "$line" | sed -n 's/.*before=\([0-9][0-9]*\) after=.*/\1/p')"
     after="$(printf '%s\n' "$line" | sed -n 's/.*after=\([0-9][0-9]*\).*/\1/p')"
-    # rt-check leaves teardown-span out of its window (userland/init says
-    # why): the counter must not move up to it nor after it. A guest with no
-    # such line is asserted over its whole window.
-    t0=$before
-    t1=$before
-    line="$(grep -a "RTMux ${guest}: kheap.rt_allocs teardown-span before=" "$log" | tail -n 1)"
-    if [ -n "$line" ]; then
-        t0="$(printf '%s\n' "$line" | sed -n 's/.*span before=\([0-9][0-9]*\) after=.*/\1/p')"
-        t1="$(printf '%s\n' "$line" | sed -n 's/.*span before=[0-9]* after=\([0-9][0-9]*\).*/\1/p')"
-    fi
-    if [ -z "$before" ] || [ -z "$after" ] || [ -z "$t0" ] || [ -z "$t1" ]; then
+    if [ -z "$before" ] || [ -z "$after" ]; then
         echo "  FAIL     ${MODE}: no kheap.rt_allocs samples (CONFIG_RT_HEAP_PROFILE off?)"
         return 1
     fi
-    if [ "$before" != "$t0" ] || [ "$t1" != "$after" ]; then
-        echo "  FAIL     ${MODE}: $((t0 - before + after - t1)) kernel heap allocation(s) on a realtime path"
+    if [ "$before" != "$after" ]; then
+        echo "  FAIL     ${MODE}: $((after - before)) kernel heap allocation(s) on a realtime path"
         grep -a 'rt-heap: realtime-path allocation' "$log"
         return 1
     fi
-    excluded=$((t1 - t0))
-    echo "  PASS     ${MODE}: kheap.rt_allocs delta 0 (at ${after}; ${excluded} during teardown-span, not asserted)"
+    echo "  PASS     ${MODE}: kheap.rt_allocs delta 0 (at ${after})"
 }
 
 # check_smp_bringup LOG: the bring-up verdicts for the smp-* modes. OpenSBI

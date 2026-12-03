@@ -501,23 +501,17 @@ int kdecl ksys_timer_timeout(thread_t *act,
     if (!kap->ntime || timer_past(id, (int) kap->timeout_flags, &ntime))
         act->timeout_flags |= RTMUX_FLG_TIMEOUT_IMMEDIATE;
 
-    /* Is there already a timeout timer inplace? If so replace it. */
-    if ((tip = act->timeout)) {
-        if (tip->flags & RTMUX_TI_ACTIVE)
-            crash();
-        if (kap->timeout_flags == 0) {
-            /* Delete the timer. */
-            act->timeout = NULL;
-            timer_free(act->process, tip);
-            return ENOERROR;
-        }
-    } else if (kap->timeout_flags) {
-        if (!(act->timeout = tip = timer_alloc(act->process))) {
-            return EAGAIN;
-        }
-    } else {
+    /* Reuse the thread's timeout timer, which thread_create allocated. Clearing
+     * the timeout keeps it for the next timed wait, so no wait grows the timer
+     * pool; only a thread made at boot gets one here, on its first timed wait.
+     */
+    tip = act->timeout;
+    if (tip && (tip->flags & RTMUX_TI_ACTIVE))
+        crash();
+    if (kap->timeout_flags == 0)
         return ENOERROR;
-    }
+    if (!tip && !(act->timeout = tip = timer_alloc(NULL))) /* uncharged */
+        return EAGAIN;
 
     tip->clockid = (uint8_t) id;
     tip->thread = act;

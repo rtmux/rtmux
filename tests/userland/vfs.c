@@ -1085,7 +1085,7 @@ static void *kstats_thread_body(void *arg)
     pthread_barrier_t *b = arg;
     struct timespec nap = {.tv_nsec = 1000000L};
 
-    (void) nanosleep(&nap, NULL); /* a timed wait: allocates this thread's timeout timer */
+    (void) nanosleep(&nap, NULL); /* a timed wait, on the timer the create allocated */
     (void) pthread_barrier_wait(b);
     (void) pthread_barrier_wait(b);
     return NULL;
@@ -1392,8 +1392,9 @@ static void test_sys_kstats(void)
     check(live_base > 0 && live_during == live_base + 1 && during - live_during == base - live_base,
           "sys_kstats_thread_live +1 with the live thread", key);
 
-    /* The new thread slept once, so it owns a timeout timer: both gauges rise
-     * by one and the leak gate's difference (timers nobody owns) stays put.
+    /* The new thread owns a timeout timer (thread_create allocated it): both
+     * gauges rise by one and the leak gate's difference (timers nobody owns)
+     * stays put.
      */
     check(tmo_base >= 0 && tmo_during == tmo_base + 1 &&
               timer_during - tmo_during == timer_base - tmo_base,

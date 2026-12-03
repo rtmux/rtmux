@@ -92,14 +92,18 @@ int killspawn_child(const char *fd_arg)
  */
 static long pool_adjust(const char *snap, const char *name, long used)
 {
-    /* A thread's timeout timer is allocated on its first timed wait, so the
-     * timers of live threads depend on which pool thread timed out yet:
-     * subtract them (timeout.live) and keep the timers nobody owns.
+    /* Every live thread holds a timeout timer (allocated with the thread, or on
+     * the first timed wait of a thread made at boot), so the timers follow the
+     * live threads: subtract them (timeout.live) and keep the timers nobody
+     * owns. The FP pool follows them too: thread_create gives each thread an FP
+     * save area, and a thread made at boot holds one only once it has used FP,
+     * a fixed offset the lap baseline absorbs.
      */
     long live = kstats_get(snap, !strcmp(name, "soul.timer.used") ? "timeout.live"
                                                                   : "thread.live");
 
-    if (strcmp(name, "soul.thread.used") && strcmp(name, "soul.timer.used"))
+    if (strcmp(name, "soul.thread.used") && strcmp(name, "soul.timer.used") &&
+        strcmp(name, "soul.fpu.used"))
         return used;
     return live < 0 ? used : used - live;
 }
@@ -353,11 +357,10 @@ void test_leak(void)
 enum { GAUGE_PAIRS = 100, GAUGE_CHILDREN = 10, GAUGE_FAILED_SPAWNS = 8 };
 
 /* A gauge as the checks compare it. soul.timer.used counts the timeout timer
- * every thread keeps from its first timed wait on: a roottask or pipe-server
- * pool thread that first times out during a batch adds one that belongs to a
- * live thread, and the raw count then stayed one above its baseline although
- * nothing leaked. Compare the timers no live thread owns (pool_adjust); a
- * leaked timer is one of those.
+ * every live thread holds: a roottask or pipe-server pool thread added during a
+ * batch adds one that belongs to a live thread, and the raw count then stays
+ * one above its baseline although nothing leaked. Compare the timers no live
+ * thread owns (pool_adjust); a leaked timer is one of those.
  */
 static long gauge_value(const char *snap, const char *key)
 {

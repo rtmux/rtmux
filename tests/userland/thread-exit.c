@@ -676,3 +676,91 @@ int exit_counted_window(void)
           what);
     return 0;
 }
+
+/* --thread-create-alloc-failure: a thread's create allocates the thread, its
+ * timeout timer and its FP save area, so that neither its first timed wait nor
+ * its first FP instruction grows a pool on a realtime path. With any one of the
+ * three failed (fail-alloc, armed for this process), the create fails EAGAIN
+ * and gives back what it had taken: the souls no live thread owns stay where
+ * they were. The /bin/inject runs around the create make and reap threads of
+ * their own, and a server pool may add a thread meanwhile, so the raw used
+ * counts move without a leak: compare each pool less what live threads hold
+ * (thread.live for threads and FP save areas, timeout.live for timers), and
+ * give a reap still in flight time to settle.
+ * Return value: TC_EXIT_SKIP without fault injection, else 0.
+ */
+static void *create_alloc_noop(void *arg)
+{
+    return arg;
+}
+
+enum { CREATE_POOLS = 3, CREATE_KEYS = 5 };
+
+/* The unowned soul counts of the three pools into out: 0, or -1 when
+ * /sys/kstats is unreadable.
+ */
+static int create_alloc_unowned(long out[CREATE_POOLS])
+{
+    static const char *const keys[CREATE_KEYS] = {
+        "soul.thread.used", "thread.live", "soul.timer.used", "timeout.live",
+        "soul.fpu.used"};
+    long v[CREATE_KEYS];
+
+    if (kstats_quiet(-1, keys, v, CREATE_KEYS) != 0)
+        return -1;
+    out[0] = v[0] - v[1];
+    out[1] = v[2] - v[3];
+    out[2] = v[4] - v[1];
+    return 0;
+}
+
+int thread_create_alloc_failure(void)
+{
+    static const char *const pools[CREATE_POOLS] = {"thread", "timer", "fpu"};
+    char pidarg[16], name[96], detail[160];
+    long base[CREATE_POOLS], after[CREATE_POOLS];
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    for (int i = 0; i < CREATE_POOLS; i++) {
+        pthread_t t;
+        int rc, consumed, readable = 1;
+
+        snprintf(name, sizeof name,
+                 "a create whose %s allocation fails is refused and leaks nothing",
+                 pools[i]);
+        if (create_alloc_unowned(base) != 0 ||
+            inject_run("fail-alloc", pools[i], pidarg) != 0) {
+            test_fail(name, "baseline unreadable, or inject refused to arm");
+            break;
+        }
+        rc = pthread_create(&t, NULL, create_alloc_noop, NULL);
+        consumed = inject_run("alloc-status", "consumed", NULL) == 0;
+        (void) inject_run("fail-alloc", pools[i], "2147483647"); /* disarm */
+        if (rc == 0)
+            (void) pthread_join(t, NULL);
+        /* A reap in flight settles within a second. */
+        for (int tries = 0; tries < 100; tries++) {
+            if (create_alloc_unowned(after) != 0) {
+                readable = 0;
+                break;
+            }
+            if (!memcmp(after, base, sizeof base))
+                break;
+            sleep_ms(10);
+        }
+        if (!readable) {
+            test_fail(name, "/sys/kstats unreadable");
+            break;
+        }
+        snprintf(detail, sizeof detail,
+                 "create rc %d (want EAGAIN %d), failure delivered %d; "
+                 "unowned thread %+ld timer %+ld fpu %+ld",
+                 rc, EAGAIN, consumed, after[0] - base[0], after[1] - base[1],
+                 after[2] - base[2]);
+        check(rc == EAGAIN && consumed && !memcmp(after, base, sizeof base),
+              name, detail);
+    }
+    return 0;
+}

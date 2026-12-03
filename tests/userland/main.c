@@ -1448,6 +1448,12 @@ int main(int argc, char *argv[])
                       "three harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--thread-create-alloc-failure")) {
+        printf("[thread_create_alloc_failure]\n");
+        if (thread_create_alloc_failure() == TC_EXIT_SKIP)
+            test_skip("thread_create_alloc_failure", "fault injection unavailable");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--disconnect-alloc-failure")) {
         printf("[disconnect_under_alloc_failure]\n");
         if (disconnect_under_alloc_failure() == TC_EXIT_SKIP)

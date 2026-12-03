@@ -478,9 +478,10 @@ static int insn_is_fp(uint32_t insn)
 }
 
 /* First FP instruction since this thread last lost the FP registers: allocate
- * its save area if it has none (zeroed, so a thread reads zeros before its
- * first write), load its context, take ownership of this hart's registers, and
- * let the instruction retry.
+ * its save area if it has none (only a thread made at boot; thread_create
+ * allocates the rest, zeroed, so a thread reads zeros before its first write),
+ * load its context, take ownership of this hart's registers, and let the
+ * instruction retry.
  *
  * Returns 0 if the trap is not an FP use or no memory is left, in which case
  * the caller treats it as an illegal instruction.
@@ -504,7 +505,7 @@ static int fpu_first_use(thread_t *thp, CPU_REGISTERS *regs)
 
     fp = FPUDATA_PTR(thp->fpudata);
     if (!fp) {
-        if (!(fp = object_alloc(thp->process, &fpu_souls))) {
+        if (!(fp = object_alloc(NULL, &fpu_souls))) { /* uncharged */
             KPRINTF_RATELIMITED("fpu_souls exhausted pid=%d tid=%u\n",
                                 thp->process->pid, thp->tid);
             return 0;

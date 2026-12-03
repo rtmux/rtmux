@@ -467,12 +467,13 @@ EXT soul_t notification_souls INITSOUL(LIMITS_NOTIFICATION,
                                        0);
 EXT soul_t sync_souls INITSOUL(LIMITS_SYNC, sizeof(ksync_t), 64, 0, 0);
 
-/* Every thread's first timed wait takes a timer from ksys_timer_timeout, a
- * realtime path; the pool shrinks back to its recent high water (object_free),
- * so its floor, not its peak, is what such a wait can count on. rt-abuse runs
- * about twenty threads that each hold a timeout timer; against the old floor of
- * 12 kheap.rt_allocs rose by 13 to 36 a run, all this pool regrowing on that
- * path, and at 64, the floor of the sync and connection pools, it stays 0
+/* A thread made at boot takes its timeout timer on its first timed wait, in
+ * ksys_timer_timeout, a realtime path (thread_create allocates the rest); the
+ * pool shrinks back to its recent high water (object_free), so its floor, not
+ * its peak, is what such a wait can count on. rt-abuse runs about twenty
+ * threads that each hold a timeout timer; against the old floor of 12
+ * kheap.rt_allocs rose by 13 to 36 a run, all this pool regrowing on that path,
+ * and at 64, the floor of the sync and connection pools, it stays 0
  * (docs/kstats.md "Allowed exceptions").
  */
 EXT soul_t timer_souls INITSOUL(LIMITS_TIMER, sizeof(ktimer_t), 64, 0, 0);

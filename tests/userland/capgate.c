@@ -422,8 +422,7 @@ static void test_interrupt_wait_unknown_flags(void)
           "unmask request with an undefined bit was accepted");
 }
 
-/* Avoid sleeping while sampling timers: sleep would create a timeout timer
- * for this thread and disturb the count being measured. */
+/* Sample without sleeping, so only the timers under test move the count. */
 static long timer_count_stable(void)
 {
     long previous = -1;

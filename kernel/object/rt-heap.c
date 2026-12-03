@@ -74,10 +74,13 @@ void rt_heap_note(size_t size, const void *site)
     int call = __atomic_load_n(&pcpu_array[cpu].pc_syscall, __ATOMIC_RELAXED);
     uint64_t n;
 
-    /* A trap handler's own mark wins; otherwise a kernel call or in-kernel
-     * phase in progress on this hart names the path. Outside both (a kernel
-     * thread, or the idle loop) the allocation is not on a realtime path.
+    /* A mark wins: a trap handler's own, or an allowed exception's, which is
+     * not counted. Otherwise a kernel call or in-kernel phase in progress on
+     * this hart names the path. Outside both (a kernel thread, or the idle
+     * loop) the allocation is not on a realtime path.
      */
+    if (ctx == RT_HEAP_CTX_EXEMPT)
+        return;
     if (ctx == RT_HEAP_CTX_NONE) {
         if (__atomic_load_n(&in_kcall[cpu], __ATOMIC_RELAXED) == 0)
             return;

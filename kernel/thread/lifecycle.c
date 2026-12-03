@@ -1173,6 +1173,63 @@ int rdecl kernel_thread_create(void (*entry)(void *),
     return EOK;
 }
 
+static void thread_wait_state_free(thread_t *thp);
+
+/* With no owner to match, an injected allocation failure is asked for here, for
+ * prp, the process the thread is made in.
+ */
+static bool thread_wait_state_fail(process_t *prp, soul_t *soulp)
+{
+#ifdef CONFIG_DEBUG_INJECT
+    return inject_should_fail_alloc(prp, soulp);
+#else
+    (void) prp;
+    (void) soulp;
+    return false;
+#endif
+}
+
+/* A thread's timeout timer and FP save area, allocated when it is made so that
+ * neither its first timed wait nor its first FP instruction grows a pool on a
+ * realtime path. Both stay with the thread until its teardown frees them; the
+ * timeout kcall and the first-FP-use trap allocate only for a thread made at
+ * boot, which does not come through thread_create. Neither is charged to the
+ * process's limits (NULL owner, at every allocation and free): the timer is not
+ * one of its timers (LIMITS_TIMER), and fpu_souls has no limit type of its own.
+ *
+ * Return value: ENOERROR, or EAGAIN with nothing held.
+ */
+static int thread_wait_state_alloc(process_t *prp, thread_t *thp)
+{
+    if (thread_wait_state_fail(prp, &timer_souls) ||
+        !(thp->timeout = timer_alloc(NULL)))
+        return EAGAIN;
+
+    /* object_alloc hands a soul back zeroed, so the thread reads zeros before
+     * its first FP write. No hart owns the registers yet: ownership is
+     * pc_active_fpu, set on first use.
+     */
+    if (thread_wait_state_fail(prp, &fpu_souls) ||
+        !(thp->fpudata = object_alloc(NULL, &fpu_souls))) {
+        thread_wait_state_free(thp);
+        return EAGAIN;
+    }
+    return ENOERROR;
+}
+
+/* Undo thread_wait_state_alloc for a thread that never ran. */
+static void thread_wait_state_free(thread_t *thp)
+{
+    if (thp->timeout) {
+        timer_free(NULL, thp->timeout);
+        thp->timeout = NULL;
+    }
+    if (thp->fpudata) {
+        object_free(NULL, &fpu_souls, FPUDATA_PTR(thp->fpudata));
+        thp->fpudata = NULL;
+    }
+}
+
 /* Create a new thread.
  *
  * Allocates and initializes a thread_t (address space, priority, scheduler
@@ -1229,6 +1286,11 @@ int rdecl thread_create(thread_t *act,
     snap_time(&thp->start_time, 1);
     /* no need to init thp->timestamp_since_block since we start READY */
 
+    if (thread_wait_state_alloc(prp, thp) != ENOERROR) {
+        object_free(prp, &thread_souls, thp);
+        return EAGAIN;
+    }
+
     /* Determine the new thread's address space. Three cases:
      *   (a) sibling thread (act->process == prp): inherit caller's
      *       as.  Common case for pthread_create within a process.
@@ -1261,6 +1323,7 @@ int rdecl thread_create(thread_t *act,
         extern int mm_roottask_view_install(process_t *);
         int rc = mm_roottask_view_install(prp);
         if (rc != EOK) {
+            thread_wait_state_free(thp);
             object_free(prp, &thread_souls, thp);
             return rc;
         }
@@ -1272,6 +1335,7 @@ int rdecl thread_create(thread_t *act,
             as_prp = prp;
         int status = thread_set_as_prp(thp, as_prp);
         if (status != EOK) {
+            thread_wait_state_free(thp);
             object_free(prp, &thread_souls, thp);
             return status;
         }
@@ -1337,6 +1401,7 @@ int rdecl thread_create(thread_t *act,
     if (IS_SCHED_SS(thp)) {
         if (!(thp->schedinfo.ss_info = object_alloc(prp, &ssinfo_souls))) {
             (void) thread_set_as_prp(thp, NULL);
+            thread_wait_state_free(thp);
             object_free(prp, &thread_souls, thp);
             return EAGAIN;
         }
@@ -1421,6 +1486,7 @@ retry_add:
             thp->schedinfo.ss_info = NULL;
         }
         (void) thread_set_as_prp(thp, NULL);
+        thread_wait_state_free(thp);
         object_free(prp, &thread_souls, thp);
 
         /* pthread_create in a process whose exit has begun gets EAGAIN, the
@@ -1463,6 +1529,7 @@ retry_add:
                 object_free(prp, &ssinfo_souls, thp->schedinfo.ss_info);
                 thp->schedinfo.ss_info = NULL;
             }
+            thread_wait_state_free(thp);
             thread_soul_free(prp, thp);
             return r;
         }
@@ -1928,7 +1995,7 @@ void rdecl thread_destroy(thread_t *thp)
 
         thp->timeout_flags = 0;
         if (thp->timeout) {
-            timer_free(prp, thp->timeout);
+            timer_free(NULL, thp->timeout);
             thp->timeout = NULL;
         }
 
@@ -2112,7 +2179,7 @@ void rdecl thread_destroy(thread_t *thp)
      */
     if (thp->timeout) {
         timeout_stop(thp);
-        timer_free(prp, thp->timeout);
+        timer_free(NULL, thp->timeout);
         thp->timeout = NULL;
     }
 
