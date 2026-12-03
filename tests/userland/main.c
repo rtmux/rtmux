@@ -2056,6 +2056,8 @@ int main(int argc, char *argv[])
     }
     if (argc == 3 && !strcmp(argv[1], "--shm-past-end-child"))
         return shm_past_end_child(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--write-undo-touch"))
+        return test_write_undo_touch();
     if (argc == 2 && !strcmp(argv[1], "--write-undo")) {
         printf("[write_undo]\n");
         if (test_write_undo() == TC_EXIT_SKIP)

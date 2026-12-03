@@ -88,7 +88,7 @@ struct mm_object {
          * from?
          */
         struct pa_restrict *restriction;
-        off64_t size;
+        _Atomic off64_t size; /* committed EOF, sampled by lockless readers */
         unsigned flags;
 
         /* A growth whose existing mappings are not made yet (as/resize.c,
@@ -98,13 +98,6 @@ struct mm_object {
         off64_t grow_from;
         union path_object *grow_next;
         unsigned grow_busy; /* queue entries not yet drained, grow_mutex */
-
-        /* Bumped by every vm_grow (every write calls it), every size change and
-         * every mapping a process other than roottask gets, under the object
-         * lock: a failed write undoes its growth only if nothing could have put
-         * bytes in the grown range since (vm_undo_grow).
-         */
-        uint64_t wgen; /* 64 bits: it does not wrap while a write is out */
     } mm;
 };
 
@@ -115,6 +108,7 @@ struct mm_object_anon {
 
 struct mm_object_shared {
     struct mm_object mem;
+    off64_t write_end; /* reserved destination EOF, under the object lock */
     unsigned special;
     uintptr_t vaddr;
 };

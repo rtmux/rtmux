@@ -380,6 +380,8 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
             return EPERM;
         if ((unsigned) arg == PGRP_DEBUG_EXIT_UNMAP)
             return proc_exit_unmap_fail_arm((pid_t) arg2);
+        if ((unsigned) arg == PGRP_DEBUG_WRITE_FAIL)
+            return mem_write_fail_arm(arg2);
         return proc_pgrp_window_arm((unsigned) arg, (unsigned) arg2);
 #endif
 

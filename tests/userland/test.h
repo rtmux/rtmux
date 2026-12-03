@@ -221,6 +221,7 @@ void test_shm_past_end(void);
 int shm_past_end_child(const char *what);
 void test_sticky_reload(void);
 void test_sticky_open_errors(void);
+int test_write_undo_touch(void);
 int test_write_undo(void);
 int test_sticky_cleaner_window(void);
 void test_memcap_contend(void);

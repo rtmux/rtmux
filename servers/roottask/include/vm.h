@@ -17,17 +17,15 @@ extern const struct object_funcs mem_funcs;
 
 /* mem/as/resize.c, each called with no object or address-space lock held.
  * vm_grow grows an object and makes its existing mappings reach the new pages;
- * vm_undo_grow takes back the growth of a write that failed; vm_grow_drain
- * makes the mappings of the growths that paths holding locks queued.
+ * vm_grow_drain makes the mappings of the growths that paths holding locks
+ * queued.
  */
-struct vm_growth {
-    uint64_t from; /* size before vm_grow */
-    uint64_t to;   /* size after it */
-    uint64_t gen;  /* the object's write generation it set */
-};
-int vm_grow(path_object_t *obp, size_t size, struct vm_growth *g);
-void vm_undo_grow(path_object_t *obp, const struct vm_growth *g);
+int vm_grow(path_object_t *obp, size_t size);
 void vm_grow_drain(path_object_t *grown);
+
+/* Growing write, under the object lock throughout. */
+int vm_write_reserve(path_object_t *obp, size_t end);
+void vm_write_finish(path_object_t *obp, bool commit);
 
 /* vm-map.c */
 int vm_find_object(ioserv_context_t *ctp,

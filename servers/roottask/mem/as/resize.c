@@ -192,29 +192,19 @@ void vm_grow_drain(path_object_t *grown)
 
 
 /* vm_grow — grow obp to at least size bytes and map what the growth made
- * reachable in existing mappings. The size check, the resize and the record in
- * g are one hold of the object lock, so a concurrent change cannot turn the
- * call into a shrink. When g is not NULL it receives the size before the call
- * (from), the size it left (to), and the object's write generation, which every
- * call bumps (gen). Called with no object or address-space lock held.
+ * reachable in existing mappings. The size check and the resize are one hold of
+ * the object lock, so a concurrent change cannot turn the call into a shrink.
+ * Called with no object or address-space lock held.
  *
  * Returns EOK or an errno from the resize.
  */
-int vm_grow(path_object_t *obp, size_t size, struct vm_growth *g)
+int vm_grow(path_object_t *obp, size_t size)
 {
-    uint64_t oldsize;
     int r = EOK;
 
     memobj_lock(obp);
-    oldsize = (uint64_t) obp->mem.mm.size;
-    if (size > oldsize)
+    if (size > (uint64_t) obp->mem.mm.size)
         r = root_vm_ops.resize(obp, size);
-    ++obp->mem.mm.wgen; /* a write that does not grow is still a writer */
-    if (g) {
-        g->from = oldsize;
-        g->to = (uint64_t) obp->mem.mm.size;
-        g->gen = obp->mem.mm.wgen;
-    }
     memobj_unlock(obp);
 
     /* Also when this call did not grow it: another growth may still be having
@@ -222,22 +212,6 @@ int vm_grow(path_object_t *obp, size_t size, struct vm_growth *g)
      */
     vm_grow_drain(obp);
     return r;
-}
-
-
-/* vm_undo_grow — a write that grew obp (vm_grow, g) failed: take the growth
- * back, unless anything since could have put bytes in the grown range. The
- * write generation moves on with every write and size change, and with every
- * page a process other than roottask gets mapped (memory_reference): a store
- * through a mapping leaves no other trace, so a mapping made over the new
- * pages, by the growth's own drain or a later mmap, keeps the growth.
- */
-void vm_undo_grow(path_object_t *obp, const struct vm_growth *g)
-{
-    memobj_lock(obp);
-    if ((uint64_t) obp->mem.mm.size == g->to && obp->mem.mm.wgen == g->gen)
-        (void) root_vm_ops.resize(obp, (size_t) g->from);
-    memobj_unlock(obp);
 }
 
 
@@ -294,15 +268,14 @@ static int zero_tail(path_object_t *obp, size_t size)
 }
 
 
-int as_resize(path_object_t *obp, size_t size)
+/* Prepare backing without publishing EOF or queuing work for existing maps. The
+ * caller holds the object lock. Both sizes are page aligned.
+ */
+static int reserve_pages(path_object_t *obp, uint64_t oldsize, uint64_t newsize)
 {
-    uint64_t newsize;
-    uint64_t oldsize;
-    struct resize_span span;
     unsigned flags;
-    int r;
-    int has_lock;
     uintptr_t vaddr;
+    int r;
 
     flags = MAP_ANON;
     switch (obp->hdr.type) {
@@ -345,6 +318,58 @@ int as_resize(path_object_t *obp, size_t size)
         return EINVAL;
     }
 
+    if (newsize == oldsize)
+        return EOK;
+    if (vaddr != VA_INVALID)
+        return ENOMEM;
+    r = memobj_offset_check(obp, 0, newsize);
+    if (r != EOK)
+        return r;
+    return memobj_pmem_add(obp, (off64_t) oldsize, newsize - oldsize,
+                           (int) flags);
+}
+
+int vm_write_reserve(path_object_t *obp, size_t end)
+{
+    int r;
+
+    if (obp->hdr.type != OBJECT_MEM_SHARED)
+        return EINVAL;
+    r = reserve_pages(obp, (uint64_t) ROUNDUP(obp->mem.mm.size, __PAGESIZE),
+                      ROUNDUP(end, __PAGESIZE));
+    if (r == EOK)
+        obp->shmem.write_end = (off64_t) end;
+    return r;
+}
+
+void vm_write_finish(path_object_t *obp, bool commit)
+{
+    off64_t end = obp->shmem.write_end;
+    off64_t first = ROUNDUP(obp->mem.mm.size, __PAGESIZE);
+
+    obp->shmem.write_end = 0;
+    if (commit) {
+        if (end > first)
+            grow_pending(obp, (uint64_t) first);
+        obp->mem.mm.size = end;
+    } else if (end > first) {
+        /* Removing this suffix needs no split allocation. The old partial last
+         * page was never written and retains its original contents.
+         */
+        (void) memobj_pmem_del_end(obp, first, ~(off64_t) 0);
+    }
+}
+
+int as_resize(path_object_t *obp, size_t size)
+{
+    uint64_t newsize;
+    uint64_t oldsize;
+    struct resize_span span;
+    int r;
+    int has_lock;
+
+    if (obp->hdr.type != OBJECT_MEM_SHARED && obp->hdr.type != OBJECT_MEM_FD)
+        return EINVAL;
     has_lock = proc_mux_haslock(&obp->mem.mm.mux, 0);
     if (!has_lock)
         memobj_lock(obp);
@@ -362,21 +387,7 @@ int as_resize(path_object_t *obp, size_t size)
     newsize = ROUNDUP(size, __PAGESIZE);
 
     if (newsize > oldsize) {
-        /* growing... */
-        if (vaddr != VA_INVALID) {
-            /* Can't grow a global object after it's been assigned an address */
-            r = ENOMEM;
-            goto fail2;
-        }
-        r = memobj_offset_check(obp, 0, newsize);
-        if (r == EOK) {
-            r = memobj_pmem_add(obp, (off64_t) oldsize, newsize - oldsize,
-                                (int) flags);
-        }
-
-        /* The mappings of the new pages are made by vm_grow_drain, once the
-         * caller has dropped its locks.
-         */
+        r = reserve_pages(obp, oldsize, newsize);
         if (r == EOK)
             grow_pending(obp, oldsize);
     } else if (newsize < oldsize) {
@@ -395,8 +406,6 @@ int as_resize(path_object_t *obp, size_t size)
         goto fail2;
 
     obp->mem.mm.size = (off64_t) size;
-    obp->mem.mm
-        .wgen++; /* any size change voids a pending undo (vm_undo_grow) */
     if (!has_lock)
         memobj_unlock(obp);
     return EOK;
