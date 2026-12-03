@@ -26,7 +26,7 @@
 
 static void rdecl ready_default(thread_t *thp);
 
-static void chk_dispatch(int chkstate)
+static void check_dispatch(int chkstate, const char *caller, unsigned line)
 {
     unsigned int i;
     thread_t *thp;
@@ -47,8 +47,13 @@ static void chk_dispatch(int chkstate)
         crash();
     if (!act->dpp)
         crash();
-    if (chkstate && act->state != STATE_RUNNING)
-        crash();
+    if (chkstate) {
+        unsigned state = act->state;
+
+        if (state != STATE_RUNNING)
+            crash("%s:%u: active pid=%d tid=%d state=%u", caller, line,
+                  act->process->pid, act->tid, state);
+    }
 
     /* chk_dispatch is retired as a runtime check under per-CPU sched locks.
      * Most callers invoke it BEFORE taking the local lock, and even when our
@@ -114,6 +119,8 @@ static void chk_dispatch(int chkstate)
         }
     }
 }
+
+#define chk_dispatch(chkstate) check_dispatch(chkstate, __func__, __LINE__)
 
 #else
 
@@ -2903,7 +2910,11 @@ static void rdecl ready_default(thread_t *thp)
     int was_sendvnc = 0;
 
     inject_ready_stall(thp);
-    chk_dispatch(1);
+
+    /* A wake can run after the local thread publishes a wait and before
+     * block_current switches it out. Enqueuing thp does not end that window.
+     */
+    chk_dispatch(0);
     chk_thread(thp);
     THR_EV(thp);
     sync_chains_assert_readied(thp);
@@ -2942,7 +2953,7 @@ static void rdecl ready_default(thread_t *thp)
         thp->state = STATE_STOPPED;
         snap_time(&thp->timestamp_last_block, 0);
         _TRACE_TH_EMIT_STATE(thp, STOPPED);
-        chk_dispatch(1);
+        chk_dispatch(0);
         SCHED_UNLOCK_LOCAL();
         return;
     }
@@ -3181,7 +3192,7 @@ static void rdecl ready_default(thread_t *thp)
 #endif
     _TRACE_TH_EMIT_STATE(thp, READY);
     DISPATCH_SET(dpp, thp);
-    chk_dispatch(1);
+    chk_dispatch(0);
     SCHED_UNLOCK_LOCAL();
 }
 
