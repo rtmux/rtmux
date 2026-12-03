@@ -350,6 +350,11 @@ typedef struct process_entry {
      */
     thread_t *as_borrowers;
     bool as_borrow_closed;
+
+    /* Creates admitted under vec_slock, charged against RLIMIT_NTHR until
+     * counted active or rolled back.
+     */
+    uint32_t pending_thread_creates;
     ulong_t rlimit_vals_soft[RLIM_NLIMITS];
     ulong_t rlimit_vals_hard[RLIM_NLIMITS];
 

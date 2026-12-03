@@ -292,6 +292,7 @@ int notification_lend_window(void);
 int send_handoff_window(void);
 int send_lend_window(void);
 void test_posix_options(void);
+int posix_nthr_limit_child(void);
 void test_sysconf(void);
 
 /* The initial envp, found after main()'s argv rather than through environ,
@@ -379,6 +380,7 @@ void test_spawn_storm(unsigned residents);
 void test_spawn_ocb_storm(unsigned laps);
 void test_kill_busy(void);
 void test_yield_steal(void);
+void test_kill_busy_normal(void);
 void test_exec_signal(void);
 int exec_signal_child(const char *what);
 int exec_signal_chain(const char *count);

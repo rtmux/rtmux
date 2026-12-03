@@ -371,10 +371,16 @@ static int pthread_cancel_child(const char *name)
     return EXIT_FAILURE;
 }
 
+#define LOADER_PT_GNU_STACK 0x6474e551
+#define LOADER_PT_RISCV_ATTRIBUTES 0x70000003
+
 enum loader_mutation {
     LOADER_MUTATE_PHENTSIZE,
     LOADER_MUTATE_LOAD_SIZE,
     LOADER_MUTATE_LOAD_WX,
+    LOADER_MUTATE_INTERP_DUP,     /* PT_GNU_STACK becomes a second PT_INTERP */
+    LOADER_MUTATE_INTERP_UNTERM,  /* the PT_INTERP string loses its NUL */
+    LOADER_MUTATE_INTERP_OUTSIDE, /* the PT_INTERP string starts past EOF */
 };
 
 enum { LOADER_EXPECTED_ENOEXEC = 42 };
@@ -481,6 +487,18 @@ static int find_loader_pt_load(int fd, Elf64_Ehdr *ehdr, Elf64_Phdr *phdr,
     return ENOEXEC;
 }
 
+/* The first program header of type in a mapped image, or NULL. */
+static Elf64_Phdr *loader_map_phdr(char *map, const Elf64_Ehdr *ehdr, uint32_t type)
+{
+    for (Elf64_Half i = 0; i < ehdr->e_phnum; i++) {
+        Elf64_Phdr *ph = (Elf64_Phdr *) (void *) (map + ehdr->e_phoff + i * sizeof *ph);
+
+        if (ph->p_type == type)
+            return ph;
+    }
+    return NULL;
+}
+
 static int mutate_loader_fixture(const char *path, enum loader_mutation mutation)
 {
     int fd = open(path, O_RDWR);
@@ -524,6 +542,24 @@ static int mutate_loader_fixture(const char *path, enum loader_mutation mutation
         phdr.p_flags |= PF_R | PF_W | PF_X;
         memcpy(map + (size_t) phoff, &phdr, sizeof(phdr));
         break;
+    case LOADER_MUTATE_INTERP_DUP:
+    case LOADER_MUTATE_INTERP_UNTERM:
+    case LOADER_MUTATE_INTERP_OUTSIDE: {
+        Elf64_Phdr *interp = loader_map_phdr(map, &ehdr, PT_INTERP);
+        Elf64_Phdr *spare = loader_map_phdr(map, &ehdr, LOADER_PT_GNU_STACK);
+
+        if (!interp || interp->p_filesz < 2 || !spare) {
+            status = ENOEXEC;
+            break;
+        }
+        if (mutation == LOADER_MUTATE_INTERP_DUP)
+            *spare = *interp;
+        else if (mutation == LOADER_MUTATE_INTERP_UNTERM)
+            interp->p_filesz--;
+        else
+            interp->p_offset = (Elf64_Off) st.st_size;
+        break;
+    }
     }
 
     (void) munmap(map, (size_t) st.st_size);
@@ -560,9 +596,6 @@ static void check_loader_rejects(const char *name,
     }
     (void) unlink(path);
 }
-
-#define LOADER_PT_GNU_STACK 0x6474e551
-#define LOADER_PT_RISCV_ATTRIBUTES 0x70000003
 
 /* Turn two program headers the loader ignores (PT_GNU_STACK and the RISC-V
  * attributes) into PT_NOTEs over the file's unloaded tail: the first holds
@@ -705,6 +738,63 @@ static int mutate_loader_phnum_max(const char *path)
     if (pwrite(fd, table, sizeof table, at) != (ssize_t) sizeof table ||
         pwrite(fd, &ehdr, sizeof ehdr, 0) != (ssize_t) sizeof ehdr)
         status = EIO;
+    if (close(fd) != 0 && status == EOK)
+        status = errno;
+    return status;
+}
+
+/* Bytes copy_loader_fixture_extra must add for mutate_loader_long_interp. */
+#define LOADER_LONG_INTERP_EXTRA \
+    (LOADER_PHNUM_MAX * sizeof(Elf64_Phdr) + PATH_MAX + 8)
+
+/* mutate_loader_phnum_max, then name the interpreter by a path that fills
+ * PATH_MAX bytes with its NUL, written ahead of the moved program headers.
+ */
+static int mutate_loader_long_interp(const char *path)
+{
+    char name[PATH_MAX], real[PATH_MAX];
+    Elf64_Ehdr ehdr;
+    Elf64_Phdr ph;
+    size_t len = 0;
+    off_t slot = 0;
+    int status = mutate_loader_phnum_max(path);
+    int fd;
+
+    if (status != EOK)
+        return status;
+    if ((fd = open(path, O_RDWR)) == -1)
+        return errno;
+    status = ENOEXEC;
+    if (pread(fd, &ehdr, sizeof ehdr, 0) != (ssize_t) sizeof ehdr)
+        goto out;
+    for (Elf64_Half i = 0; i < ehdr.e_phnum && !slot; i++) {
+        off_t off = (off_t) ehdr.e_phoff + (off_t) i * (off_t) sizeof ph;
+
+        if (pread(fd, &ph, sizeof ph, off) != (ssize_t) sizeof ph)
+            goto out;
+        if (ph.p_type == PT_INTERP)
+            slot = off;
+    }
+    if (!slot || ph.p_filesz < 2 || ph.p_filesz > PATH_MAX / 2 ||
+        pread(fd, real, ph.p_filesz, (off_t) ph.p_offset) !=
+            (ssize_t) ph.p_filesz ||
+        real[0] != '/')
+        goto out;
+    /* "/." components, and a doubled slash when one byte is left over. */
+    while (len + 2 + ph.p_filesz <= PATH_MAX) {
+        memcpy(name + len, "/.", 2);
+        len += 2;
+    }
+    if (len + ph.p_filesz < PATH_MAX)
+        name[len++] = '/';
+    memcpy(name + len, real, ph.p_filesz);
+    ph.p_filesz = PATH_MAX;
+    ph.p_offset = ehdr.e_phoff - PATH_MAX;
+    if (pwrite(fd, name, PATH_MAX, (off_t) ph.p_offset) != PATH_MAX ||
+        pwrite(fd, &ph, sizeof ph, slot) != (ssize_t) sizeof ph)
+        goto out;
+    status = EOK;
+out:
     if (close(fd) != 0 && status == EOK)
         status = errno;
     return status;
@@ -1075,6 +1165,12 @@ static void test_loader_negative_subset(void)
     check_loader_rejects("loader-negative bad-size", LOADER_MUTATE_LOAD_SIZE);
     check_loader_rejects("loader-negative writable-exec",
                          LOADER_MUTATE_LOAD_WX);
+    /* PT_INTERP: at most one, read from the file and NUL-terminated there. */
+    check_loader_rejects("loader-negative interp-dup", LOADER_MUTATE_INTERP_DUP);
+    check_loader_rejects("loader-negative interp-unterminated",
+                         LOADER_MUTATE_INTERP_UNTERM);
+    check_loader_rejects("loader-negative interp-outside",
+                         LOADER_MUTATE_INTERP_OUTSIDE);
     /* An image with two PT_NOTEs (mutate_loader_notes) must load and run: a
      * regression run of the loader's per-PT_NOTE walk. Each walk keeps its note
      * position local to its own PT_NOTE, so no position can carry over from the
@@ -1088,6 +1184,10 @@ static void test_loader_negative_subset(void)
     check_loader_runs("loader-negative 64-phdrs-interp", LOADER_PHNUM_MAX * sizeof(Elf64_Phdr) + 8,
                       mutate_loader_phnum_max,
                       "an image with 64 program headers and a PT_INTERP must load and run");
+    /* A PT_INTERP path as long as a pathname may be. */
+    check_loader_runs("loader-negative longest-interp", LOADER_LONG_INTERP_EXTRA,
+                      mutate_loader_long_interp,
+                      "an image whose interpreter path fills PATH_MAX must load and run");
     test_setid_loader();
 }
 
@@ -1536,6 +1636,10 @@ int main(int argc, char *argv[])
         return cancel_tls_child();
     if (argc == 4 && !strcmp(argv[1], "--setid-loader-child"))
         return setid_loader_child((uid_t) atoi(argv[2]), (uid_t) atoi(argv[3]));
+    if (argc == 2 && !strcmp(argv[1], "--kill-busy-normal")) {
+        test_kill_busy_normal();
+        return finish(1);
+    }
     if (argc >= 2 && !strncmp(argv[1], "--kill-", 7))
         return kill_child(argc, argv);
     if (argc == 2 && !strcmp(argv[1], "--nvme-raw-child"))
@@ -2608,6 +2712,8 @@ int main(int argc, char *argv[])
         (void) p[0];
         return EXIT_FAILURE;
     }
+    if (argc == 2 && !strcmp(argv[1], "--nthr-limit"))
+        return posix_nthr_limit_child();
     if (argc == 4 && !strcmp(argv[1], "--pshared-count")) {
         long n = atol(argv[3]);
         int fd = shm_open(argv[2], O_RDWR, 0600);

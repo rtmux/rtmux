@@ -187,6 +187,23 @@ static void *kb_spawner(void *arg)
     return NULL;
 }
 
+/* A foreground thread has at most one outstanding spawn. Match its failure
+ * to the server's pid/tid and rcvid even with kb_spawner running beside it.
+ */
+static int kb_spawn_victim(pid_t *pid,
+                           char **argv,
+                           int round,
+                           char *detail,
+                           size_t len)
+{
+    int rc = posix_spawn(pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+    if (rc)
+        snprintf(detail, len,
+                 "spawn of victim %d failed: errno %d pid %d tid %d", round, rc,
+                 (int) getpid(), (int) pthread_self());
+    return rc;
+}
+
 /* Kill KILL_BUSY_ROUNDS victims; report the slowest kill-to-reap time and how
  * many did not die of SIGKILL.
  */
@@ -202,12 +219,7 @@ static void kb_kill_rounds(const char *name)
         pid_t pid;
         int status = 0, refused_now, reaped = 0;
 
-        int rc =
-            posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
-
-        if (rc != 0) {
-            (void) snprintf(detail, sizeof detail,
-                            "spawn of victim %d failed: errno %d", i, rc);
+        if (kb_spawn_victim(&pid, argv, i, detail, sizeof detail)) {
             test_fail(name, detail);
             return;
         }
@@ -378,8 +390,9 @@ static void kb_kill_deaf(const char *name,
 
     rc = posix_spawn(&pid, path, NULL, NULL, argv, NULL);
     if (rc != 0) {
-        (void) snprintf(detail, sizeof detail, "spawn of %s failed: errno %d",
-                        path, rc);
+        (void) snprintf(detail, sizeof detail,
+                        "spawn of %s failed: errno %d pid %d tid %d", path, rc,
+                        (int) getpid(), (int) pthread_self());
         test_fail(name, detail);
         return;
     }
@@ -478,8 +491,8 @@ static void test_kill_resolving(void)
         pid_t pid;
         int status = 0;
 
-        if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv,
-                        NULL) != 0) {
+        if (kb_spawn_victim(&pid, argv, i, detail, sizeof detail)) {
+            printf("  INFO  %s: %s\n", name, detail);
             failed++;
             continue;
         }
@@ -541,8 +554,8 @@ static void test_kill_creating(void)
         pid_t pid;
         int status = 0;
 
-        if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv,
-                        NULL) != 0) {
+        if (kb_spawn_victim(&pid, argv, i, detail, sizeof detail)) {
+            printf("  INFO  %s: %s\n", name, detail);
             failed++;
             continue;
         }
@@ -1189,6 +1202,12 @@ static void test_kill_bad_spawn_subtype(void)
                     wrong, last, logged);
     printf("  INFO  %s: %s\n", name, detail);
     check(wrong == 0 && logged, name, detail);
+}
+
+void test_kill_busy_normal(void)
+{
+    kb_kill_rounds("kill_busy");
+    test_kill_busy_under_spawn();
 }
 
 void test_kill_busy(void)

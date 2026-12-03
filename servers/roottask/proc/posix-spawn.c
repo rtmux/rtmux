@@ -9,6 +9,7 @@
 #include "private.h"
 #include <limits.h>
 #include <spawn.h>
+#include <stdio.h>
 #include <sys/spawn-action-wire.h>
 #include <sys/spawn-limits.h>
 #include "root-mutex.h"
@@ -133,13 +134,26 @@ static int fill_struct_inheritance(struct inheritance *inherit,
     return EOK;
 }
 
+/* Keep the allocation and its request in the same heap snapshot. */
+static void pspawn_nomem(const ioserv_context_t *ctp,
+                         const char *site,
+                         size_t bytes)
+{
+    char label[96];
+
+    snprintf(label, sizeof label, "%s pid %d tid %d rcvid %#x", site,
+             ctp->info.pid, ctp->info.tid, (unsigned) ctp->rcvid);
+    roottask_heap_note_nomem(label, bytes);
+}
+
 /* fact_list_get — the actions of a file-actions object as a heap array of *num
  * entries, which the caller frees. The sender sets the action count, so the
  * list is not put on the worker stack.
  *
  * Returns: EOK on success, otherwise an errno and *list is NULL.
  */
-static int fact_list_get(posix_spawn_file_actions_t *factp,
+static int fact_list_get(const ioserv_context_t *ctp,
+                         posix_spawn_file_actions_t *factp,
                          posix_spawn_file_actions_list_t **list,
                          unsigned *num)
 {
@@ -152,8 +166,8 @@ static int fact_list_get(posix_spawn_file_actions_t *factp,
     CRASHCHECK(num_fact > 0);
     num_fact = -num_fact;
     if (!(*list = calloc((size_t) num_fact + 1, sizeof(**list)))) {
-        roottask_heap_note_nomem("spawn action list",
-                                 ((size_t) num_fact + 1) * sizeof(**list));
+        pspawn_nomem(ctp, "spawn action list",
+                     ((size_t) num_fact + 1) * sizeof(**list));
         return ENOMEM;
     }
     if ((r = rtmux_spawn_file_getactions(factp, &num_fact, *list)) != EOK) {
@@ -200,14 +214,16 @@ static int fact_target_fd(const posix_spawn_file_actions_list_t *fact)
  * Returns: EOK on success, otherwise an errno and *fdcnt should be considered
  * 			garbage.
  */
-static int calc_fdcnt(posix_spawn_file_actions_t *factp, unsigned *fdcnt)
+static int calc_fdcnt(const ioserv_context_t *ctp,
+                      posix_spawn_file_actions_t *factp,
+                      unsigned *fdcnt)
 {
     posix_spawn_file_actions_list_t *fact_list;
     unsigned i, num_fact;
     int highest_fd = -1;
     int r;
 
-    if ((r = fact_list_get(factp, &fact_list, &num_fact)) != EOK)
+    if ((r = fact_list_get(ctp, factp, &fact_list, &num_fact)) != EOK)
         return r;
     for (i = *fdcnt = 0; i < num_fact; i++) {
         int fd = fact_target_fd(&fact_list[i]);
@@ -232,7 +248,8 @@ static int calc_fdcnt(posix_spawn_file_actions_t *factp, unsigned *fdcnt)
  * Returns: EOK on success, otherwise errno and the fdmap should be considered
  * 			garbage
  */
-static int add_fdmap(posix_spawn_file_actions_t *factp,
+static int add_fdmap(const ioserv_context_t *ctp,
+                     posix_spawn_file_actions_t *factp,
                      int32_t fdmap[],
                      unsigned fdcnt)
 {
@@ -240,7 +257,7 @@ static int add_fdmap(posix_spawn_file_actions_t *factp,
     unsigned i, num_fact;
     int r;
 
-    if ((r = fact_list_get(factp, &fact_list, &num_fact)) != EOK)
+    if ((r = fact_list_get(ctp, factp, &fact_list, &num_fact)) != EOK)
         return r;
 
     /* first, initialize entire fdmap to inherit */
@@ -268,9 +285,16 @@ static int add_fdmap(posix_spawn_file_actions_t *factp,
             new_fd = fact->_type.dup.new_fd;
             if (fd < 0 || new_fd < 0 || new_fd >= (int) fdcnt)
                 r = EINVAL;
-            else if (fd < (int) fdcnt && fdmap[fd] == SPAWN_FDCLOSED)
+            else if (fd < (int) fdcnt && fdmap[fd] == SPAWN_FDCLOSED) {
+                static atomic_uint failures;
+                if (root_warn_due(&failures))
+                    root_warn(
+                        "spawn: dup of closed fd %d to %d pid %d "
+                        "tid %d rcvid %#x errno %d\n",
+                        fd, new_fd, ctp->info.pid, ctp->info.tid,
+                        (unsigned) ctp->rcvid, EBADF);
                 r = EBADF;
-            else if (fd != new_fd)
+            } else if (fd != new_fd)
                 fdmap[new_fd] = fd < (int) fdcnt ? fdmap[fd] : fd;
             break;
         default: /* open actions arrive here already opened, as dup2 */
@@ -289,7 +313,7 @@ static int add_fdmap(posix_spawn_file_actions_t *factp,
  * The memory for the new proc_spawn_t message and the part_list is allocated.
  * It is the responsibility of the caller to free it
  */
-static int parse_pspawn_msg(pid_t ppid,
+static int parse_pspawn_msg(const ioserv_context_t *ctp,
                             proc_posixspawn_t *msg,
                             proc_spawn_t **spawn_msg)
 {
@@ -335,7 +359,7 @@ static int parse_pspawn_msg(pid_t ppid,
         set_factp(&factp, _factp, (unsigned) key_mask_create(_factp));
         factp_p = (posix_spawn_file_actions_t *) obj_key_adj(&factp, _factp);
 
-        if ((r = calc_fdcnt(&factp, &fdcnt)) != EOK) {
+        if ((r = calc_fdcnt(ctp, &factp, &fdcnt)) != EOK) {
             return r;
         }
         if (fdcnt > UINT16_MAX ||
@@ -364,7 +388,7 @@ static int parse_pspawn_msg(pid_t ppid,
     if (spawn_msg_len > SPAWN_MSG_MAX)
         return E2BIG;
     if (!(new_msg = calloc(1, spawn_msg_len))) {
-        roottask_heap_note_nomem("spawn message", spawn_msg_len);
+        pspawn_nomem(ctp, "spawn message", spawn_msg_len);
         return ENOMEM;
     }
 
@@ -380,7 +404,8 @@ static int parse_pspawn_msg(pid_t ppid,
 
     /* now, add the 'fdmap' in the new message as required */
     if (factp_p) {
-        if ((r = add_fdmap(factp_p, (int32_t *) (new_msg + 1), fdcnt)) != EOK) {
+        if ((r = add_fdmap(ctp, factp_p, (int32_t *) (new_msg + 1), fdcnt)) !=
+            EOK) {
             free(new_msg);
             return r;
         }
@@ -621,7 +646,7 @@ retry:;
 
         tail = (int) len - head;
         if (!(whole = malloc((size_t) len))) {
-            roottask_heap_note_nomem("spawn request", (size_t) len);
+            pspawn_nomem(ctp, "spawn request", (size_t) len);
             r = ENOMEM;
             goto out;
         }
@@ -643,7 +668,7 @@ retry:;
         memchr(path, 0, msg->i.pathlen) != path + msg->i.pathlen - 1)
         r = EINVAL;
     else
-        r = parse_pspawn_msg(ctp->info.pid, msg, &spawn_msg);
+        r = parse_pspawn_msg(ctp, msg, &spawn_msg);
 
     if (r == EOK) {
         size_t spawn_msg_len = sizeof(*spawn_msg) + spawn_msg->i.searchlen +

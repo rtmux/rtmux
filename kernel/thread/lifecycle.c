@@ -765,15 +765,20 @@ static int roottask_stack_alloc(thread_t *thp)
         kspinlock_unlock(&roottask_stack_slock);
         return EOK;
     }
+    const size_t requested = thp->un.lcl.stacksize;
+    const size_t configured = roottask_stack_size;
+    const unsigned empty = roottask_stack_cache == NULL;
     kspinlock_unlock(&roottask_stack_slock);
 
     /* The caller turns this into EAGAIN for whatever needed the thread: say so,
      * or a spawn or mmap fails far from its cause.
      */
     KPRINTF_RATELIMITED(
-        "roottask: no pool stack for a new thread (%u active "
-        "threads)\n",
-        (unsigned) thp->process->num_active_threads);
+        "roottask: no pool stack for a new thread (%u active threads) "
+        "requested=%lu configured=%lu empty=%u size_mismatch=%u\n",
+        (unsigned) thp->process->num_active_threads, (unsigned long) requested,
+        (unsigned long) configured, empty,
+        (unsigned) (configured && requested != configured));
     return EAGAIN;
 }
 
@@ -1231,6 +1236,15 @@ static void thread_wait_state_free(thread_t *thp)
     }
 }
 
+/* Release the admission slot on every failure before the thread is counted. */
+static int thread_create_failed(process_t *prp, int error)
+{
+    kspinlock_lock(&prp->vec_slock);
+    prp->pending_thread_creates--;
+    kspinlock_unlock(&prp->vec_slock);
+    return error;
+}
+
 /* Create a new thread.
  *
  * Allocates and initializes a thread_t (address space, priority, scheduler
@@ -1261,9 +1275,21 @@ int rdecl thread_create(thread_t *act,
     int align;
     unsigned inherit, start;
 
+    /* Reserve before allocation or loader setup. Syscall and SIGEV_THREAD
+     * creates both charge the target until rollback or the active count below.
+     */
+    kspinlock_lock(&prp->vec_slock);
+    if ((ulong_t) prp->num_active_threads + prp->pending_thread_creates >=
+        prp->rlimit_vals_soft[RLIMIT_NTHR]) {
+        kspinlock_unlock(&prp->vec_slock);
+        return EAGAIN;
+    }
+    prp->pending_thread_creates++;
+    kspinlock_unlock(&prp->vec_slock);
+
     /* Allocate a thread object. */
     if (!(thp = object_alloc(prp, &thread_souls))) {
-        return EAGAIN;
+        return thread_create_failed(prp, EAGAIN);
     }
     thread_recycle_reset(thp);
     thp->process = prp;
@@ -1289,7 +1315,7 @@ int rdecl thread_create(thread_t *act,
 
     if (thread_wait_state_alloc(prp, thp) != ENOERROR) {
         object_free(prp, &thread_souls, thp);
-        return EAGAIN;
+        return thread_create_failed(prp, EAGAIN);
     }
 
     /* Determine the new thread's address space. Three cases:
@@ -1326,7 +1352,7 @@ int rdecl thread_create(thread_t *act,
         if (rc != EOK) {
             thread_wait_state_free(thp);
             object_free(prp, &thread_souls, thp);
-            return rc;
+            return thread_create_failed(prp, rc);
         }
         thp->as_prp = prp;
     } else {
@@ -1338,7 +1364,7 @@ int rdecl thread_create(thread_t *act,
         if (status != EOK) {
             thread_wait_state_free(thp);
             object_free(prp, &thread_souls, thp);
-            return status;
+            return thread_create_failed(prp, status);
         }
     }
 
@@ -1404,7 +1430,7 @@ int rdecl thread_create(thread_t *act,
             (void) thread_set_as_prp(thp, NULL);
             thread_wait_state_free(thp);
             object_free(prp, &thread_souls, thp);
-            return EAGAIN;
+            return thread_create_failed(prp, EAGAIN);
         }
         memset(thp->schedinfo.ss_info, 0, sizeof(*thp->schedinfo.ss_info));
         /* Transfer the inherited attributes across, may be reset later */
@@ -1494,7 +1520,8 @@ retry_add:
          * code POSIX gives it for a thread that cannot be made; a creator in
          * another process (roottask) is told the target is gone.
          */
-        return (tid == -2 && act->process != prp) ? ESRCH : EAGAIN;
+        return thread_create_failed(
+            prp, (tid == -2 && act->process != prp) ? ESRCH : EAGAIN);
     }
     thp->tid = (uint32_t) tid; /* always >= 0 after vector_add succeeds */
 
@@ -1532,7 +1559,7 @@ retry_add:
             }
             thread_wait_state_free(thp);
             thread_soul_free(prp, thp);
-            return r;
+            return thread_create_failed(prp, r);
         }
     }
     /* Figure out the default aligment */
@@ -1607,6 +1634,7 @@ retry_add:
         !prp->thread_exitfunc)
         __atomic_store_n(&prp->thread_exitfunc, kattr->exitfunc,
                          __ATOMIC_RELEASE);
+    prp->pending_thread_creates--;
     ITF_SET(thp, RTMUX_ITF_COUNTED);
     __atomic_add_fetch(&prp->num_active_threads, 1, __ATOMIC_ACQ_REL);
     kspinlock_unlock(&prp->vec_slock);

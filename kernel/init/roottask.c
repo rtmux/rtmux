@@ -154,7 +154,7 @@ static void ksys_start_roottask_umode(void)
     /* rlimits: copy from kernel_threads_prp (RLIM_INFINITY for everything
      * except NOFILE which is kopt.max_fds). Without this, ksys_thread_create
      * sees rlimit_vals_soft[RLIMIT_NTHR] = 0 and rejects every pthread_create
-     * with EINVAL — roottask's thread_pool_start fails on the first pool
+     * with EAGAIN — roottask's thread_pool_start fails on the first pool
      * thread, prints "FATAL: thread_pool_start failed", and crash()es.
      */
     for (int i = 0; i < RLIM_NLIMITS; i++) {

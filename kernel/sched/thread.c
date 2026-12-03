@@ -36,12 +36,12 @@ static int thread_reserve_destroy(thread_t *thp)
 
 /* Create a thread in a process (__thread_create kcall).
  *
- * Looks up the target process (default: the caller's own), enforces the
- * thread-count rlimit, and creates a blocked thread via thread_create from the
- * supplied attributes and entry/argument. Parameters:
+ * Looks up the target process (default: the caller's own) and passes the
+ * attributes and entry/argument to thread_create. Parameters:
  *   act : the calling (active) thread
  *   kap : kcall args (target pid, attr, func, arg)
- * Return value: the thread_create result; ESRCH/EPERM/EINVAL on failure.
+ * Return value: the thread_create result; ESRCH/EPERM/EINVAL on failure, or
+ * EAGAIN at the process's RLIMIT_NTHR.
  */
 int kdecl ksys_thread_create(thread_t *act,
                              struct kcall_args_thread_create *kap)
@@ -56,12 +56,6 @@ int kdecl ksys_thread_create(thread_t *act,
      * Foreign-pid lookup then uses process_rcu only long enough to pin the
      * target process, and thread_create() runs after the RCU read section is
      * closed.
-     *
-     * Residual: the prp->num_active_threads check is best-effort (TOCTOU
-     * against another concurrent thread_create on the same prp). The
-     * authoritative rlimit enforcement belongs inside thread_create under
-     * prp->vec_slock; that's a lifecycle.c audit item, not in this kcall's
-     * scope.
      */
 
     /* Probe caller attributes before pinning a target process. */
@@ -114,15 +108,10 @@ int kdecl ksys_thread_create(thread_t *act,
         ret = EPERM;
         goto out;
     }
-    /* check that we're not exceed any imposed limits */
-    if (prp->num_active_threads >= prp->rlimit_vals_soft[RLIMIT_NTHR]) {
-        ret = EINVAL; /* is this the right error code? */
-        goto out;
-    }
+
     event.sigev_notify_attributes = NULL;
     event.sigev_notify_function = kap->func;
     event.sigev_value.sival_ptr = kap->arg;
-
 
     ret = thread_create(act, prp, &event, THREAD_CREATE_BLOCK_FLAG,
                         kap->attr ? &attr_copy : NULL);
