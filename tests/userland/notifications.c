@@ -1025,16 +1025,29 @@ static int cur_prio_of(pthread_t t)
 /* Exits while a notification lends it DISC_LOAN_PRIO, which must not become the
  * process's termination priority.
  */
+static void *disc_loan_sender(void *arg)
+{
+    /* A notification lends no more than its sender runs at. */
+    if (set_self_fifo(DISC_LOAN_PRIO) == EOK)
+        (void) msg_send_notification(*(int *) arg, DISC_LOAN_PRIO, 1, 0);
+    return NULL;
+}
+
 static void *disc_exit_on_loan(void *arg)
 {
     struct _notification n;
+    pthread_t sender;
     int chid, coid;
+    bool lent;
 
-    if (test_chan_open(0, &chid, &coid) &&
-        msg_send_notification(coid, DISC_LOAN_PRIO, 1, 0) == EOK &&
-        msg_receive_notification(chid, &n, sizeof n, NULL) == 0 &&
-        cur_prio_of(pthread_self()) == DISC_LOAN_PRIO)
-        *(bool *) arg = true;
+    if (!test_chan_open(0, &chid, &coid) ||
+        pthread_create(&sender, NULL, disc_loan_sender, &coid) != EOK)
+        return NULL;
+    test_receive_within(5000000000ULL);
+    lent = msg_receive_notification(chid, &n, sizeof n, NULL) == 0 &&
+           cur_prio_of(pthread_self()) == DISC_LOAN_PRIO;
+    (void) pthread_join(sender, NULL);
+    *(bool *) arg = lent;
     return NULL;
 }
 

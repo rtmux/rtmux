@@ -2803,15 +2803,20 @@ if ! awk '
     in_destroy && /process_child_locks_lock\(prp, proc\);/ { saw_lock = NR }
     in_destroy && /prp->child = child->sibling;/ { saw_unlink = NR }
     in_destroy && /proc->child = child;/ { saw_link = NR }
-    in_destroy && /process_child_locks_unlock\(prp, proc\);/ { saw_unlock = NR }
-    in_destroy && /kspinlock_lock\(&process_vector_slock\);/ && saw_unlock {
+    in_destroy && /process_child_locks_unlock\(prp, proc\);/ && saw_unlink {
+        if (!saw_link) early_unlock = 1
+        saw_unlock = NR
+    }
+    in_destroy && /^    kspinlock_lock\(&process_vector_slock\);/ && saw_unlock {
         saw_after = NR
         in_destroy = 0
     }
+    in_destroy && /^}/ { in_destroy = 0 }
     END {
-        exit !(saw_lock && saw_unlink && saw_link && saw_unlock && saw_after &&
-               saw_lock < saw_unlink && saw_unlink < saw_link &&
-               saw_link < saw_unlock && saw_unlock < saw_after)
+        exit !(!early_unlock && saw_lock && saw_unlink && saw_link &&
+               saw_unlock && saw_after && saw_lock < saw_unlink &&
+               saw_unlink < saw_link && saw_link < saw_unlock &&
+               saw_unlock < saw_after)
     }
 ' kernel/ext/process.c; then
     echo "RCU-sched: process_destroy child retarget must hold both child-list locks" >&2

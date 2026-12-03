@@ -104,6 +104,21 @@ rollback-threshold: maximum tolerated regression or condition that reverts the c
 cannot fill in the baseline/result fields, remove the performance claim and land
 the mechanism as an unmeasured functional change.
 
+## Development Builds
+
+Some measurements below were taken on revisions from the development history
+that the published history does not hold. Each is named here by the subject of
+its last change. A run on a published revision repeats the method, not the
+recorded timings.
+
+| Name | Last change |
+| --- | --- |
+| build 11 | Stop message parts from crossing into another frame |
+| build 12 | tests: keep PI cycle workers inside their fixture lifetime |
+| build 13 | sync: close owner registration before scanning dead-thread waiters |
+| build 14 | sched: avoid redundant locks on untimed waits and non-sporadic reschedules |
+| build 15 | test: hold the steal window open and count empty-queue steal locks |
+
 ## Baseline Measurements
 
 These are engineering baselines from `make check-rt` on QEMU.  They are not
@@ -1071,7 +1086,7 @@ claim: one msg_readiov call over a 64 MiB message no longer walks the whole mess
 metric: p99 and max latency of one msg_readiov call (rdtime span, upper bound on its non-preemptible span)
 command: scripts/qemu-regress.sh --mode ipc-roundtrip --timeout 600 (readiov-large line)
 config: local host (48 cores, load average 20 to 35 from other guests), CPUS=1, QEMU 11.0.0 TCG virt 256 MB, bundled OpenSBI, 64 MiB message, 16384-entry output array, 4 walks
-baseline: max 7108400 ns (one boot) and max 7780900 ns, p99 6795300 ns (a second boot): the whole message in 1 call per walk, without the step cap (dev 98d4eb5 plus the readiov-large check)
+baseline: max 7108400 ns (one boot) and max 7780900 ns, p99 6795300 ns (a second boot): the whole message in 1 call per walk, without the step cap (build 11 plus the readiov-large check)
 result: VIOV_STEP_MAX 128, 128 calls per walk, 512 calls per boot: max 124000 ns on a quieter boot, then p99 212700 to 260000 ns and max 329300 ns to 2197900 ns on four loaded boots (the 2.2 ms max is host descheduling: same cap, same boot class); the 260000 ns p99 is above the per-call threshold below, so these loaded boots do not settle it and a reference-host run of the readiov-large line is still owed
 rollback-threshold: a walk that takes one call or fails to cover the message withdraws the cap claim on any host; a p99 per call above 250000 ns on the reference host withdraws it as well
 ```
@@ -4903,9 +4918,9 @@ are shown where they differ. Values are ns per operation.
 
 | Kernel | thread create+join | semaphore handoff round | raw mutex lock+unlock |
 | --- | --- | --- | --- |
-| bcef2f6 (before) | 2920253 / 2924539 | 11143 / 11134 | 3538 |
-| b812a27 (exit skips the chain scan) | 2890242 / 2894466 | 11135 / 11126 | 3538 |
-| a265932 (one SCHED lock per untimed block) | 2891301 / 2894467 | 10969 / 10977 | 3538 |
+| build 12 (before) | 2920253 / 2924539 | 11143 / 11134 | 3538 |
+| build 13 (exit skips the chain scan) | 2890242 / 2894466 | 11135 / 11126 | 3538 |
+| build 14 (one SCHED lock per untimed block) | 2891301 / 2894467 | 10969 / 10977 | 3538 |
 | one probe per sync call | 2890344 / 2894316 | 10316 / 10315 | 3208 |
 | no PI lock for unbound waiters | 2890242 / 2894425 | 10168 / 10159 | 3208 |
 
@@ -4917,13 +4932,13 @@ turnstile saves about 38 (one `sync_pi_slock` round trip). The create+join
 figure is dominated by the RCU grace period the reap waits for, so its 1%
 understates the share of the exit path itself.
 
-The rows above were measured before the series was rebased onto bf98048,
+The rows above were measured before the series was rebased onto build 15,
 which added the K65a dispatch changes. Measured again on that base, with one
 test binary under three kernels:
 
 | Kernel | thread create+join | semaphore handoff round | raw mutex lock+unlock |
 | --- | --- | --- | --- |
-| dev bf98048 (before) | 2999908 / 3001132 | 11346 / 11347 | 3643 / 3640 |
+| build 15 (before) | 2999908 / 3001132 | 11346 / 11347 | 3643 / 3640 |
 | this series without the PI lock change | 2999453 / 3001089 | 10693 / 10693 | 3309 / 3309 |
 | this series | 2999458 / 3001089 | 10537 / 10546 | 3309 / 3309 |
 
@@ -4936,7 +4951,7 @@ claim: a sync kernel call arms one fault-safe probe instead of two, and a wake, 
 metric: instruction-clock time per operation of syscall_testing --sync-path-cost (2 ns per guest instruction): raw mutex lock+unlock (two sync calls), semaphore handoff round (four sync calls, two wakes)
 command: EMU_QEMU_OPTS="-icount shift=1,sleep=off -accel tcg,thread=single" CPUS=1 scripts/qemu-regress.sh --mode syscall-testing, on an image whose init runs syscall_testing --sync-path-cost twice
 config: local host (48 cores, saturated by other guests; the instruction clock keeps host load out of the figures), CPUS=1, QEMU 11 TCG virt, bundled OpenSBI, one test binary under each kernel
-baseline: dev bf98048: raw mutex 3643 and 3640 ns, semaphore handoff 11346 and 11347 ns per round
+baseline: build 15: raw mutex 3643 and 3640 ns, semaphore handoff 11346 and 11347 ns per round
 result: without the PI lock change: raw mutex 3309 ns, semaphore handoff 10693 ns; with it: raw mutex 3309 ns, semaphore handoff 10537 and 10546 ns
 rollback-threshold: a raw mutex figure at or above the baseline 3640 ns, or a semaphore handoff figure at or above 11250 ns, on the same instruction-clock run withdraws the claim
 ```

@@ -48,8 +48,9 @@
 #                  bound, so it is neither peer_dependent nor bounded
 #   input_dependent finite work whose length a user controls (an iovec part
 #                  count, a per-user thread list) with no kernel cap and no
-#                  checkpoint. The reason has "input:" and "review: Q<n>"; it
-#                  is an open latency gap that every run reports
+#                  checkpoint. The reason has "input:" and "review:" (a
+#                  Q<n> reference, or "open"); it is an open latency gap
+#                  that every run reports
 #
 # A loop whose while/for header spans several lines is keyed on the joined
 # header, so a RTMUX_ITF_WAIT_PENDING test on a continuation line still forces
@@ -403,8 +404,8 @@ awk -F'\t' -v inv="$INV" '
             if (a[1] == "bounded" && a[5] !~ /(cap|bound):/)
                 badclass("bounded needs bound: or cap:")
             if (a[1] == "input_dependent") {
-                if (a[5] !~ /input:/ || a[5] !~ /review: Q[0-9]+/)
-                    badclass("input_dependent needs input: and review: Q<n>")
+                if (a[5] !~ /input:/ || a[5] !~ /review: (Q[0-9]+|open)/)
+                    badclass("input_dependent needs input: and review: Q<n> or open")
                 print "REVIEW\t" a[2] "\t" a[3] "\t" a[4]
             }
             invc[a[2] SUBSEP a[3] SUBSEP a[4]]++
