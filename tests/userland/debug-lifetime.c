@@ -878,6 +878,18 @@ static void *stop_requester(void *raw)
 #define STOP_HOLD_MS 3000
 #define STOP_LAND_MS 2000
 
+static long stop_clock_ms(const struct timespec *ts)
+{
+    return ts->tv_sec * 1000L + ts->tv_nsec / 1000000L;
+}
+
+static long stop_phase_ms(void)
+{
+    struct timespec now;
+
+    return clock_gettime(CLOCK_MONOTONIC, &now) == 0 ? stop_clock_ms(&now) : -1;
+}
+
 /* Hold the target's thread after it has decided to take a stop and before it
  * publishes STATE_STOPPED (STALL_STOP), and continue the target in that
  * window: by SIGCONT after a SIGSTOP, or by a debugger run after a debugger
@@ -899,7 +911,7 @@ static void *stop_requester(void *raw)
  */
 enum stop_window_result { STOP_WINDOW_PASS, STOP_WINDOW_LATE, STOP_WINDOW_FAIL };
 
-static enum stop_window_result stop_window_attempt(bool debugger,
+static enum stop_window_result stop_window_attempt(bool debugger, int attempt,
                                                    char *detail,
                                                    size_t detail_len)
 {
@@ -907,11 +919,15 @@ static enum stop_window_result stop_window_attempt(bool debugger,
     struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
     static struct stop_request req;
     struct child t = {.pid = -1, .in = -1, .out = -1};
-    struct timespec asked_at, held_at;
+    struct timespec asked_at, held_at, observed_at;
     char byte = 0;
     bool serving, armed = false, held = false, landed = false, runs = false;
     bool requester = false, stranded = false;
     long land_ms, held_ms, stopped_ms = -1, conted_ms = -1;
+    long ready_at = -1, stop_return = -1, stop_seen = -1, cont_call = -1;
+    long cont_return = -1, cont_seen = -1, clear_seen = -1, observation_end = -1;
+    long release_return = -1, checked_at = -1, reaped_at = -1;
+    pid_t target_pid = -1;
     int rcu_waits = -1;
     bool counted = false;
     int fd = -1, rfd = -1, run_rc = EOK, state = -1;
@@ -925,6 +941,9 @@ static enum stop_window_result stop_window_attempt(bool debugger,
     if (!serving || !spawn_child(&t, argv) || !read_byte(t.out, &byte, 5000) ||
         byte != TARGET_READY)
         goto out;
+    target_pid = t.pid;
+    if (!debugger)
+        ready_at = stop_phase_ms();
     snprintf(path, sizeof path, "/proc/%d/as", (int) t.pid);
     if ((rfd = open(path, O_RDONLY)) < 0)
         goto out;
@@ -944,11 +963,14 @@ static enum stop_window_result stop_window_attempt(bool debugger,
     (void) clock_gettime(CLOCK_MONOTONIC, &asked_at);
     if (debugger)
         atomic_store(&req.go, 1);
-    else if (kill(t.pid, SIGSTOP) != 0)
-        goto out;
+    else {
+        if (kill(t.pid, SIGSTOP) != 0)
+            goto out;
+        stop_return = stop_phase_ms();
+    }
     held = inject_serve_cmd(&srv, "site-wait stop") == 0;
     (void) clock_gettime(CLOCK_MONOTONIC, &held_at);
-    held_ms = ms_since(&asked_at);
+    held_ms = stop_clock_ms(&held_at) - stop_clock_ms(&asked_at);
     if (!held) {
         snprintf(detail, detail_len, "the stop was never held");
         goto out;
@@ -962,17 +984,35 @@ static enum stop_window_result stop_window_attempt(bool debugger,
         /* SIGCONT is taken once the stop has been reported. */
         int st = wait_report(t.pid, WUNTRACED, STOP_LAND_MS);
 
-        if (st != -1 && WIFSTOPPED(st))
-            stopped_ms = ms_since(&asked_at);
-        if (stopped_ms >= 0 && kill(t.pid, SIGCONT) == 0) {
-            st = wait_report(t.pid, WCONTINUED, STOP_LAND_MS);
-            landed = st != -1 && WIFCONTINUED(st);
-            if (landed)
-                conted_ms = ms_since(&asked_at);
+        if (st != -1 && WIFSTOPPED(st)) {
+            int rc;
+
+            stop_seen = stop_phase_ms();
+            if (stop_seen >= 0)
+                stopped_ms = stop_seen - stop_clock_ms(&asked_at);
+            cont_call = stop_phase_ms();
+            rc = kill(t.pid, SIGCONT);
+
+            cont_return = stop_phase_ms();
+            if (rc == 0) {
+                st = wait_report(t.pid, WCONTINUED, STOP_LAND_MS);
+                landed = st != -1 && WIFCONTINUED(st);
+                if (landed) {
+                    cont_seen = stop_phase_ms();
+                    if (cont_seen >= 0)
+                        conted_ms = cont_seen - stop_clock_ms(&asked_at);
+                }
+            }
         }
     }
     landed = landed && stop_taken_off(rfd, STOP_LAND_MS);
-    land_ms = ms_since(&asked_at);
+    (void) clock_gettime(CLOCK_MONOTONIC, &observed_at);
+    /* Use the same sample for the timeline and the ms_since deadline. */
+    land_ms = (observed_at.tv_sec - asked_at.tv_sec) * 1000L +
+              (observed_at.tv_nsec - asked_at.tv_nsec) / 1000000L;
+    observation_end = stop_clock_ms(&observed_at);
+    if (landed)
+        clear_seen = observation_end;
     landed = landed && land_ms < STOP_LAND_MS;
 
     /* Read the outcome even after a continue that did not land: a refused
@@ -980,6 +1020,8 @@ static enum stop_window_result stop_window_attempt(bool debugger,
      * it is over by then even if the release did not reach it.
      */
     (void) inject_serve_cmd(&srv, "site-release stop");
+    if (!debugger)
+        release_return = stop_phase_ms();
     long left = STOP_HOLD_MS + 500 - ms_since(&held_at);
 
     if (left > 0)
@@ -987,6 +1029,8 @@ static enum stop_window_result stop_window_attempt(bool debugger,
     if (first_thread(rfd, &st))
         state = st.state;
     stranded = later_thread_stopped(rfd);
+    if (!debugger)
+        checked_at = stop_phase_ms();
     runs = (state == STATE_RUNNING || state == STATE_READY) && !stranded;
     rcu_waits = counted ? inject_rcu_stall_waits_all(false) : -1;
     snprintf(detail, detail_len,
@@ -1008,6 +1052,8 @@ out:
     if (t.pid > 0) {
         (void) kill(t.pid, SIGKILL);
         (void) reap_child(&t, 10000);
+        if (!debugger && t.pid <= 0)
+            reaped_at = stop_phase_ms();
     }
 
     /* A target that is still there may never answer the stop request. */
@@ -1029,9 +1075,22 @@ out:
                  "; the target was not reaped");
         return STOP_WINDOW_FAIL;
     }
-    return held && landed && runs ? STOP_WINDOW_PASS
-           : held && runs         ? STOP_WINDOW_LATE
-                                  : STOP_WINDOW_FAIL;
+    /* Controller observations on one clock. A missing observation is -1. */
+    if (!held || !runs)
+        return STOP_WINDOW_FAIL;
+    if (landed)
+        return STOP_WINDOW_PASS;
+    if (!debugger)
+        printf("stop_window: sigcont LATE attempt=%d pid=%d monotonic_ms "
+               "ready=%ld sigstop_call=%ld sigstop_return=%ld hold_seen=%ld "
+               "wuntraced_seen=%ld sigcont_call=%ld sigcont_return=%ld "
+               "wcontinued_seen=%ld clear_seen=%ld observation_end=%ld "
+               "release_return=%ld post_hold_checked=%ld reaped=%ld\n",
+               attempt, (int) target_pid, ready_at, stop_clock_ms(&asked_at),
+               stop_return, stop_clock_ms(&held_at), stop_seen, cont_call,
+               cont_return, cont_seen, clear_seen, observation_end, release_return,
+               checked_at, reaped_at);
+    return STOP_WINDOW_LATE;
 }
 
 /* A late attempt is tried again, up to three times in all: a continue that is
@@ -1047,7 +1106,7 @@ static void stop_window_case(bool debugger)
     int late = 0;
 
     while (late < 3 &&
-           (r = stop_window_attempt(debugger, detail, sizeof detail)) ==
+           (r = stop_window_attempt(debugger, late + 1, detail, sizeof detail)) ==
                STOP_WINDOW_LATE)
         late++;
     if (r == STOP_WINDOW_LATE)
