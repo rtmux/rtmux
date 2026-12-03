@@ -1194,9 +1194,9 @@ static void *pi_timeout_waiter(void *raw)
                              &timeout_ns, NULL);
     rc = pthread_mutex_lock(arg->mutex);
     (void) __timer_timeout_r(CLOCK_REALTIME, 0, NULL, NULL, NULL);
+    atomic_store_explicit(arg->result, rc, memory_order_release);
     if (rc == EOK)
         (void) pthread_mutex_unlock(arg->mutex);
-    atomic_store_explicit(arg->result, rc, memory_order_release);
     return NULL;
 }
 
@@ -1351,9 +1351,36 @@ static void test_pi_large_pid(void)
           "owner lookup failed once the pid exceeded the owner word width");
 }
 
-static void test_pi_contender_timeout_does_not_match_reused_tid(void)
+static int init_pi_mutex(pthread_mutex_t *mutex)
 {
     pthread_mutexattr_t attr;
+    int rc = pthread_mutexattr_init(&attr);
+
+    if (rc != EOK)
+        return rc;
+    rc = pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+    if (rc == EOK)
+        rc = pthread_mutex_init(mutex, &attr);
+    (void) pthread_mutexattr_destroy(&attr);
+    return rc;
+}
+
+/* These joinable workers borrow their caller's stack until they exit. */
+static void join_pi_worker(pthread_t tid)
+{
+    int rc;
+
+    do {
+        rc = pthread_join(tid, NULL);
+    } while (rc == EINTR);
+    if (rc != EOK) {
+        test_fail("PI worker join", strerror(rc));
+        _exit(EXIT_FAILURE);
+    }
+}
+
+static void test_pi_contender_timeout_does_not_match_reused_tid(void)
+{
     pthread_mutex_t mutex;
     pthread_t waiter1;
     pthread_t candidate;
@@ -1371,15 +1398,13 @@ static void test_pi_contender_timeout_does_not_match_reused_tid(void)
     int saw_reuse = 0;
     char detail[160];
 
-    if (pthread_mutexattr_init(&attr) != EOK ||
-        pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT) != EOK ||
-        pthread_mutex_init(&mutex, &attr) != EOK) {
-        test_fail("PI contender TID reuse prerequisite", "setup failed");
+    if (init_pi_mutex(&mutex) != EOK) {
+        test_fail("PI contender TID reuse prerequisite", "mutex setup failed");
         return;
     }
     if (pthread_mutex_lock(&mutex) != EOK) {
         test_fail("PI contender TID reuse prerequisite", "main lock failed");
-        return;
+        goto destroy_mutex;
     }
     mutex_owner = mutex.owner & ~RTMUX_SYNC_WAITING;
 
@@ -1388,12 +1413,22 @@ static void test_pi_contender_timeout_does_not_match_reused_tid(void)
     waiter_arg.mutex = &mutex;
     waiter_arg.result = &waiter1_result;
     waiter_arg.owner_word = &waiter_owner;
-    if (pthread_create(&waiter1, NULL, pi_timeout_waiter, &waiter_arg) != EOK ||
-        !wait_for_waiting_bit(&mutex)) {
-        test_fail("PI contender TID reuse prerequisite", "waiter failed");
-        return;
+    if (pthread_create(&waiter1, NULL, pi_timeout_waiter, &waiter_arg) != EOK) {
+        test_fail("PI contender TID reuse prerequisite", "waiter create failed");
+        goto unlock;
     }
-    (void) thread_join(waiter1, NULL);
+    if (!wait_for_waiting_bit(&mutex)) {
+        test_fail("PI contender TID reuse prerequisite", "waiter did not block");
+        (void) pthread_mutex_unlock(&mutex);
+        join_pi_worker(waiter1);
+        goto destroy_mutex;
+    }
+    join_pi_worker(waiter1);
+    if (atomic_load_explicit(&waiter1_result, memory_order_acquire) !=
+        ETIMEDOUT) {
+        test_fail("PI contender TID reuse prerequisite", "expected timeout");
+        goto unlock;
+    }
     timed_out_owner = atomic_load_explicit(&waiter_owner, memory_order_acquire);
 
     for (int attempt = 0; attempt < 32 && !saw_reuse; attempt++) {
@@ -1411,7 +1446,7 @@ static void test_pi_contender_timeout_does_not_match_reused_tid(void)
                            &candidate_arg) != EOK) {
             test_fail("PI contender TID reuse prerequisite",
                       "candidate create failed");
-            return;
+            goto unlock;
         }
         for (int i = 0; i < 10000; i++) {
             if (atomic_load_explicit(&candidate_ready, memory_order_acquire))
@@ -1421,7 +1456,7 @@ static void test_pi_contender_timeout_does_not_match_reused_tid(void)
         if (atomic_load_explicit(&candidate_owner, memory_order_acquire) !=
             timed_out_owner) {
             atomic_store_explicit(&candidate_stop, 1, memory_order_release);
-            (void) thread_join(candidate, NULL);
+            join_pi_worker(candidate);
             continue;
         }
         saw_reuse = 1;
@@ -1429,7 +1464,7 @@ static void test_pi_contender_timeout_does_not_match_reused_tid(void)
         for (int i = 0; i < 1000; i++)
             (void) __sched_yield();
         atomic_store_explicit(&candidate_stop, 1, memory_order_release);
-        (void) thread_join(candidate, NULL);
+        join_pi_worker(candidate);
     }
 
     if (saw_reuse) {
@@ -1446,7 +1481,9 @@ static void test_pi_contender_timeout_does_not_match_reused_tid(void)
         test_skip("PI timed-out contender TID reuse",
                   "no candidate reused the timed-out TID");
     }
+unlock:
     (void) pthread_mutex_unlock(&mutex);
+destroy_mutex:
     (void) pthread_mutex_destroy(&mutex);
 }
 
@@ -1856,7 +1893,6 @@ static void *mutex_lock_waiter(void *raw)
 
 static void test_condvar_wait_pi_mutex_handoff(void)
 {
-    pthread_mutexattr_t attr;
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     pthread_t tid;
@@ -1864,30 +1900,38 @@ static void test_condvar_wait_pi_mutex_handoff(void)
     struct timeval now;
     atomic_int acquired;
     struct mutex_lock_waiter_args arg;
-    int rc;
+    char detail[80];
+    int rc, got;
 
-    if (pthread_mutexattr_init(&attr) != EOK ||
-        pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT) != EOK ||
-        pthread_mutex_init(&mutex, &attr) != EOK ||
-        pthread_cond_init(&cond, NULL) != EOK ||
-        gettimeofday(&now, NULL) != EOK) {
-        test_fail("PI condvar handoff prerequisite", "setup failed");
+    if (init_pi_mutex(&mutex) != EOK) {
+        test_fail("PI condvar handoff prerequisite", "mutex setup failed");
         return;
     }
-
+    if (pthread_cond_init(&cond, NULL) != EOK) {
+        test_fail("PI condvar handoff prerequisite", "cond init failed");
+        goto destroy_mutex;
+    }
     if (pthread_mutex_lock(&mutex) != EOK) {
         test_fail("PI condvar handoff prerequisite", "initial lock failed");
-        return;
+        goto destroy_cond;
     }
 
     atomic_init(&acquired, 0);
     arg.mutex = &mutex;
     arg.acquired = &acquired;
-    if (pthread_create(&tid, NULL, mutex_lock_waiter, &arg) != EOK ||
-        !wait_for_waiting_bit(&mutex)) {
-        test_fail("PI condvar handoff prerequisite", "waiter did not block");
+    if (pthread_create(&tid, NULL, mutex_lock_waiter, &arg) != EOK) {
+        test_fail("PI condvar handoff prerequisite", "waiter create failed");
         (void) pthread_mutex_unlock(&mutex);
-        return;
+        goto destroy_cond;
+    }
+    /* PI lock publishes WAITING before it queues the contender. */
+    if (!wait_thread_state(tid, STATE_MUTEX)) {
+        test_fail("PI condvar handoff prerequisite", "waiter did not block");
+        goto unlock_join;
+    }
+    if (gettimeofday(&now, NULL) != EOK) {
+        test_fail("PI condvar handoff prerequisite", "clock read failed");
+        goto unlock_join;
     }
 
     abstime.tv_sec = now.tv_sec;
@@ -1898,13 +1942,19 @@ static void test_condvar_wait_pi_mutex_handoff(void)
     }
 
     rc = pthread_cond_timedwait(&cond, &mutex, &abstime);
-    check(rc == ETIMEDOUT &&
-              atomic_load_explicit(&acquired, memory_order_acquire) == 1,
+    got = atomic_load_explicit(&acquired, memory_order_acquire);
+    snprintf(detail, sizeof detail, "wait %d, handoff %d (want ETIMEDOUT, 1)",
+             rc, got);
+    check(rc == ETIMEDOUT && got == 1,
           "pthread_cond_timedwait releases PI mutex to waiter",
-          "expected queued mutex waiter to acquire during cond wait");
+          detail);
 
+unlock_join:
     (void) pthread_mutex_unlock(&mutex);
-    (void) thread_join(tid, NULL);
+    join_pi_worker(tid);
+destroy_cond:
+    (void) pthread_cond_destroy(&cond);
+destroy_mutex:
     (void) pthread_mutex_destroy(&mutex);
 }
 
@@ -2046,12 +2096,15 @@ static void *mutex_type_probe_waiter(void *raw)
         atomic_store_explicit(arg->acquired, -1, memory_order_release);
         return NULL;
     }
+    /* Record the results while holding the mutex: the last unlock below can
+     * hand it to the cond waiter, which reads them as soon as it returns.
+     */
+    atomic_store_explicit(arg->acquired, 1, memory_order_release);
     relock = pthread_mutex_lock(arg->mutex);
     atomic_store_explicit(arg->relock, relock, memory_order_release);
     if (relock == EOK)
         (void) pthread_mutex_unlock(arg->mutex);
     (void) pthread_mutex_unlock(arg->mutex);
-    atomic_store_explicit(arg->acquired, 1, memory_order_release);
     return NULL;
 }
 
@@ -2072,7 +2125,8 @@ static void test_condvar_wait_errorcheck_type_preserved(void)
     atomic_int acquired;
     atomic_int relock;
     struct mutex_type_probe_args arg;
-    int rc;
+    char detail[96];
+    int rc, got, again;
 
     if (pthread_mutexattr_init(&attr) != EOK ||
         pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK) != EOK ||
@@ -2086,7 +2140,7 @@ static void test_condvar_wait_errorcheck_type_preserved(void)
     if (pthread_mutex_lock(&mutex) != EOK) {
         test_fail("errorcheck condvar handoff prerequisite",
                   "initial lock failed");
-        return;
+        goto out;
     }
 
     atomic_init(&acquired, 0);
@@ -2094,12 +2148,19 @@ static void test_condvar_wait_errorcheck_type_preserved(void)
     arg.mutex = &mutex;
     arg.acquired = &acquired;
     arg.relock = &relock;
-    if (pthread_create(&tid, NULL, mutex_type_probe_waiter, &arg) != EOK ||
-        !wait_for_waiting_bit(&mutex)) {
+    if (pthread_create(&tid, NULL, mutex_type_probe_waiter, &arg) != EOK) {
+        test_fail("errorcheck condvar handoff prerequisite",
+                  "waiter create failed");
+        (void) pthread_mutex_unlock(&mutex);
+        goto out;
+    }
+    if (!wait_for_waiting_bit(&mutex)) {
         test_fail("errorcheck condvar handoff prerequisite",
                   "waiter did not block");
+        /* The waiter uses this frame's mutex and atomics: let it finish. */
         (void) pthread_mutex_unlock(&mutex);
-        return;
+        (void) thread_join(tid, NULL);
+        goto out;
     }
 
     abstime.tv_sec = now.tv_sec;
@@ -2110,16 +2171,21 @@ static void test_condvar_wait_errorcheck_type_preserved(void)
     }
 
     rc = pthread_cond_timedwait(&cond, &mutex, &abstime);
-    check(rc == ETIMEDOUT &&
-              atomic_load_explicit(&acquired, memory_order_acquire) == 1 &&
-              atomic_load_explicit(&relock, memory_order_acquire) == EDEADLK,
+    got = atomic_load_explicit(&acquired, memory_order_acquire);
+    again = atomic_load_explicit(&relock, memory_order_acquire);
+    snprintf(detail, sizeof detail,
+             "wait %d, handoff %d, re-lock %d (want ETIMEDOUT, 1, EDEADLK)", rc,
+             got, again);
+    check(rc == ETIMEDOUT && got == 1 && again == EDEADLK,
           "cond_wait preserves the bound mutex type for the handoff owner",
-          "errorcheck re-lock during handoff was not EDEADLK "
-          "(cond_wait cleared the type flags)");
+          detail);
 
     (void) pthread_mutex_unlock(&mutex);
     (void) thread_join(tid, NULL);
+out:
+    (void) pthread_cond_destroy(&cond);
     (void) pthread_mutex_destroy(&mutex);
+    (void) pthread_mutexattr_destroy(&attr);
 }
 
 /* The condvar-timeout case's block (struct sync_case): its waiter blocks on
