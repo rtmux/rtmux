@@ -170,43 +170,35 @@ static int fix_size(paddr64_t *sp, paddr64_t *ep, paddr_t as, paddr_t ae)
     return 1;
 }
 
-/**
- * \brief TODO
+/* Both size and align are page multiples. Search downwards so an avoid range
+ * splitting a bank cannot hide a smaller, suitably aligned gap.
  */
-static paddr_t find_top_ram_aligned(paddr_t size,
-                                    unsigned align,
-                                    unsigned pagesize)
+static paddr_t find_top_ram_aligned(paddr_t size, paddr_t align)
 {
-    struct ram_entry *r;
-    struct avoid_entry *a;
-    paddr64_t s;
-    paddr64_t e;
-    paddr_t chk;
-    paddr_t top = 0;
+    paddr_t top = NULL_PADDR;
 
-    size = ROUND(size, pagesize);
-    for (r = ram_list; r->size != 0; r++) {
-        s = r->addr;
-        e = s + r->size;
-        for (a = avoid_list; a->end != 0; ++a) {
-            if (!fix_size(&s, &e, a->start, a->end))
-                goto next_one;
-        }
+    for (struct ram_entry *r = ram_list; r->size != 0; ++r) {
+        paddr_t end = r->addr + r->size;
+        while (end >= size) {
+            paddr_t start = TRUNC(end - size, align);
+            if (start < r->addr)
+                break;
 
-        /* Find an address at the end of the ram block. If align is given,
-         * truncate to the alignment value.
-         */
-        if ((e - s) >= size) {
-            chk = align ? TRUNC(e - size, align) : e - size;
-            if (chk >= s) {
-                if (chk > top)
-                    top = chk;
+            struct avoid_entry *a;
+            for (a = avoid_list; a->end != 0; ++a) {
+                if (a->start < a->end && a->start < start + size &&
+                    a->end > start)
+                    break;
             }
+            if (a->end == 0) {
+                /* RAM banks are sorted by increasing address. */
+                top = start;
+                break;
+            }
+            /* Retry below the overlapping range. */
+            end = a->start;
         }
-    next_one:;
     }
-    if (top == 0)
-        top = NULL_PADDR;
     return top;
 }
 
@@ -634,25 +626,42 @@ void *ws_alloc(size_t size)
  * \brief Allocate some RAM and create a "reserved" asinfo for it.
  *
  * \param[in] size Size in bytes of the RAM to allocate.
- * \param[in] align Alignment requirement for the ram or 0 for no alignment.
+ * \param[in] align Alignment requirement for the ram; below pagesize (or 0)
+ *                  means page alignment.
  * \param[in] pagesize System page size. Block will be rounded up to this size.
  */
-void reserve_ram(unsigned size, unsigned align, unsigned pagesize)
+void reserve_ram(size_t size, size_t align, unsigned pagesize)
 {
     paddr_t reserved;
 
-    LOGF_T("%s: size %#x, align %#x, pagesize %#x\n", size, align, pagesize);
+    LOGF_T("%s: size %#lx, align %#lx, pagesize %#x\n", __func__,
+           (unsigned long) size, (unsigned long) align, pagesize);
 
     if (size == 0) {
         return;
     }
+    if (size > ram_bytes() || ROUND(size, pagesize) < size) {
+        crash("%s: -R asks for %#lx bytes, more than the %#lx bytes of RAM\n",
+              __func__, (unsigned long) size, (unsigned long) ram_bytes());
+    }
+    if (align & (align - 1)) {
+        crash("%s: -R alignment %#lx is not a power of two\n", __func__,
+              (unsigned long) align);
+    }
+    size = ROUND(size, pagesize);
 
-    reserved = find_top_ram_aligned(size, align ? align : pagesize, pagesize);
+    /* The block is whole pages: an alignment below a page (0 included) would
+     * let a RAM end that an avoided range cut mid-page start it off a page.
+     */
+    if (align < pagesize)
+        align = pagesize;
+    reserved = find_top_ram_aligned(size, align);
     if (reserved == NULL_PADDR) {
-        crash("%s: could not reserve %#lx bytes of memory\n", __func__, size);
+        crash("%s: could not reserve %#lx bytes of memory\n", __func__,
+              (unsigned long) size);
     }
 
-    alloc_ram(reserved, size, align ? align : pagesize);
+    alloc_ram(reserved, size, pagesize);
     as_add_containing(reserved, (reserved + size - 1), AS_ATTR_RAM, "reserved",
                       "ram");
 }

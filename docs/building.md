@@ -83,6 +83,18 @@ romfs). On a normal boot init mounts /usr, starts the pipe service, then runs
 inherited /dev/text console. The accounts are `root`/`RTMux` and
 `rtmuxuser`/`rtmux`.
 
+Use `EMU_EXTRA_CMDLINE="-T -R1M,128M" ./scripts/emu.sh` to reserve 1 MiB
+at the highest available 128 MiB boundary; `EMU_EXTRA_CMDLINE` replaces
+the default `-T` (auto-trace), so name it to keep it. The startup option
+is `-Rsize[,alignment]`. Both arguments take byte counts or a binary K,
+M or G suffix in either case. A size of zero skips the reservation.
+Otherwise, startup rounds the size up to a whole page. Omitted or zero
+alignment uses page alignment. An explicit nonzero alignment must be a
+power of two. Startup raises a valid sub-page alignment to one page. It
+stops with a diagnostic if suffix scaling overflows or no aligned span
+fits. When `-R` is repeated, the last size applies, and an `-R` without
+an alignment keeps the alignment an earlier one gave.
+
 ## /usr without NVMe
 
 A board with no NVMe can carry `/usr` in the initramfs instead.
