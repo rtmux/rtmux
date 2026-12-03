@@ -37,7 +37,8 @@ static ssize_t proc_readv_wait(int fd,
                                int niov,
                                off64_t off,
                                unsigned *nmsg,
-                               uint64_t wait_ns)
+                               uint64_t wait_ns,
+                               bool *local_expired)
 {
     struct offset_read {
         struct _io_read read;
@@ -49,6 +50,8 @@ static ssize_t proc_readv_wait(int fd,
     ssize_t got;
     int first;
 
+    if (local_expired)
+        *local_expired = false;
     if (niov < 0 || niov > PROC_READV_MAX) {
         errno = EINVAL;
         return -1;
@@ -94,20 +97,21 @@ static ssize_t proc_readv_wait(int fd,
             return -1;
         /* ipc-send: roottask-fsio -> romfs,lkl-fsd,dev-nvme,pipe */
         got = msg_sendv(fd, &siov, 1, riov + first, niov - first);
-        if (got == -1 && wait_ns) {
-            /* A send refused before it blocked (a closed connection, a gone
-             * server) leaves the timeout armed for this thread's next send.
-             */
+        if (got == -1) {
             int err = errno;
 
-            (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
-            errno = err;
-        }
-        if (got == -1) {
+            /* A send refused before it blocked leaves the timer armed. */
+            if (wait_ns) {
+                int flags =
+                    __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+                if (local_expired && flags >= 0)
+                    *local_expired = (flags & RTMUX_TIMEOUT_LOCAL_EXPIRED) != 0;
+            }
             root_dbg(
                 "proc_readv: msg_sendv(fd=%d, nbytes=%zu, off=%lld) "
                 "FAILED errno=%d\n",
-                fd, msg.read.nbytes, (long long) msg.offset.offset, errno);
+                fd, msg.read.nbytes, (long long) msg.offset.offset, err);
+            errno = err;
             return -1;
         }
         if (got == 0)
@@ -142,7 +146,7 @@ ssize_t proc_readv(int fd,
                    off64_t off,
                    unsigned *nmsg)
 {
-    return proc_readv_wait(fd, iov, niov, off, nmsg, 0);
+    return proc_readv_wait(fd, iov, niov, off, nmsg, 0, NULL);
 }
 
 /* Read up to nbytes at off into buff with one message, which waits at most
@@ -154,10 +158,20 @@ ssize_t proc_read_wait(int fd,
                        off64_t off,
                        uint64_t wait_ns)
 {
+    return proc_read_wait_ex(fd, buff, nbytes, off, wait_ns, NULL);
+}
+
+ssize_t proc_read_wait_ex(int fd,
+                          void *buff,
+                          size_t nbytes,
+                          off64_t off,
+                          uint64_t wait_ns,
+                          bool *local_expired)
+{
     iov_t iov;
 
     SETIOV(&iov, buff, nbytes);
-    return proc_readv_wait(fd, &iov, 1, off, NULL, wait_ns);
+    return proc_readv_wait(fd, &iov, 1, off, NULL, wait_ns, local_expired);
 }
 
 /* Read bytes from a file descriptor at an absolute offset: proc_readv with one

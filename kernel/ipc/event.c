@@ -98,7 +98,7 @@ static bool sigevent_unblock(const struct sigevent *evp,
         unsigned err = ETIMEDOUT;
 
         if (wait_seq && (thp->timeout_flags & RTMUX_TIMEOUT_NO_UNBLOCK))
-            err |= _FORCE_NO_UNBLOCK;
+            err |= _FORCE_NO_UNBLOCK | _FORCE_LOCAL_TIMEOUT;
         if (wait_seq)
             (void) force_ready_wait(thp, err, seq);
         else

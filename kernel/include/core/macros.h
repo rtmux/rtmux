@@ -624,13 +624,15 @@ static __inline__ void __attribute__((__unused__)) atomic_boundary()
  * thread can run; any other call posts nothing.
  */
 #define _FORCE_CANCEL (_TOPBIT32 >> 3)
+#define _FORCE_LOCAL_TIMEOUT (_TOPBIT32 >> 4)
 
 /* If another _FORCE_* flag is added, be sure to add it to _FORCE_BITS below and
  * make sure that dispatch.c is recompiled so that we properly mask all these
  * bits off before passing the errno to kcall_err().
  */
-#define _FORCE_BITS \
-    (_FORCE_SET_ERROR | _FORCE_KILL_SELF | _FORCE_NO_UNBLOCK | _FORCE_CANCEL)
+#define _FORCE_BITS                                                            \
+    (_FORCE_SET_ERROR | _FORCE_KILL_SELF | _FORCE_NO_UNBLOCK | _FORCE_CANCEL | \
+     _FORCE_LOCAL_TIMEOUT)
 
 /* Smallest ticksize allowed (10 us for now) */
 #define RTMUX_TICKSIZE_MIN 10000
@@ -834,6 +836,8 @@ static __inline__ void __attribute__((__unused__)) atomic_boundary()
  * (interrupt_heir_replay).
  */
 #define RTMUX_ITF_INTR_WOKEN 0x8000U
+#define RTMUX_ITF_LOCAL_EXPIRED 0x10000U
+#define RTMUX_ITF_RESTART_TIMEOUT 0x20000U
 
 /* INTR_WOKEN_PROCESS: with INTR_WOKEN, that interrupt is of a process-wide
  * attachment. Set and cleared with INTR_WOKEN.
@@ -889,6 +893,13 @@ static inline unsigned intr_take_pending(thread_t *thp)
 static inline void intr_note_woken(thread_t *thp, bool process)
 {
     ITF_SET(thp, process ? RTMUX_ITF_INTR_WOKEN_ALL : RTMUX_ITF_INTR_WOKEN);
+}
+
+/* Only the owner of the final send completion may publish its origin. */
+static inline void send_timeout_completed(thread_t *thp)
+{
+    if (thp->timeout_flags & RTMUX_TIMEOUT_NO_UNBLOCK)
+        ITF_SET(thp, RTMUX_ITF_LOCAL_EXPIRED);
 }
 
 /* process_t.flags is written from several paths that hold no common lock: the

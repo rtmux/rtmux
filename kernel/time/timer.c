@@ -492,7 +492,13 @@ int kdecl ksys_timer_timeout(thread_t *act,
         return EFAULT;
 
     /* Return prev flags and load new flags. */
-    SETKSTATUS(act, act->timeout_flags);
+    unsigned previous = act->timeout_flags;
+    if (act->internal_flags & RTMUX_ITF_LOCAL_EXPIRED) {
+        if (!kap->timeout_flags)
+            previous |= RTMUX_TIMEOUT_LOCAL_EXPIRED;
+        ITF_CLR(act, RTMUX_ITF_LOCAL_EXPIRED);
+    }
+    SETKSTATUS(act, previous);
     act->timeout_flags = kap->timeout_flags &
                          (RTMUX_FLG_TIMEOUT_MASK | RTMUX_TIMEOUT_NO_UNBLOCK);
 
@@ -509,8 +515,10 @@ int kdecl ksys_timer_timeout(thread_t *act,
         crash();
     if (kap->timeout_flags == 0)
         return ENOERROR;
-    if (!tip && !(act->timeout = tip = timer_alloc(NULL))) /* uncharged */
+    if (!tip && !(act->timeout = tip = timer_alloc(NULL))) { /* uncharged */
+        act->timeout_flags = 0;
         return EAGAIN;
+    }
 
     tip->clockid = (uint8_t) id;
     tip->thread = act;

@@ -2317,6 +2317,9 @@ reread_state:
             _TRACE_GETSYSCALL(thp->syscall) == __KSYS_CHANNEL_DESTROY) {
             KCALL_RESTART(thp);
         } else {
+            if ((err & _FORCE_LOCAL_TIMEOUT) &&
+                (thp->state == STATE_SEND || thp->state == STATE_REPLY))
+                send_timeout_completed(thp);
             kcall_err(thp, (int) (err & ~_FORCE_BITS));
         }
         if (TYPE_MASK(thp->type) == TYPE_VTHREAD) {
@@ -2925,8 +2928,24 @@ static void rdecl ready_default(thread_t *thp)
     dispatch_owner_ready(thp,
                          __builtin_return_address(0)); /* before any lock */
 
-    if (thp->timeout_flags)
+    if (thp->timeout_flags) {
+        /* A server-requested restart of the private timed send keeps its
+         * original deadline. Stop the old sequence's fire before rearming.
+         */
+        unsigned arm =
+            thp->timeout_flags & ~(unsigned) RTMUX_FLG_TIMEOUT_ACTIVE;
         timeout_stop(thp);
+        if (thp->internal_flags & RTMUX_ITF_RESTART_TIMEOUT) {
+            ktimer_t *tip = thp->timeout;
+            int clock = (tip->flags & RTMUX_TI_TOD_BASED) ? CLOCK_REALTIME
+                                                          : CLOCK_MONOTONIC;
+
+            ITF_CLR(thp, RTMUX_ITF_RESTART_TIMEOUT);
+            if (timer_past(clock, TIMER_ABSTIME, &tip->itime.nsec))
+                arm |= RTMUX_FLG_TIMEOUT_IMMEDIATE;
+            thp->timeout_flags = arm;
+        }
+    }
 
     if (thp->state == STATE_REPLY &&
         _TRACE_GETSYSCALL(thp->syscall) == __KSYS_MSG_SENDVNC) {

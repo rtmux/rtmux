@@ -1212,7 +1212,7 @@ static void msg_channel_match_locked(channel_t *chp)
         }
         kspinlock_unlock(&chp->lock);
         if (kind == MATCH_BOUNCE)
-            fastmsg_end_claimed(snd, ETIMEDOUT);
+            fastmsg_end_claimed(snd, ETIMEDOUT | _FORCE_LOCAL_TIMEOUT);
         else
             match_deliver_buffered(chp, rcv, snd, cop);
         kspinlock_lock(&chp->lock);
@@ -2541,6 +2541,7 @@ static int sendv_body(thread_t *act,
              * while thp was claimed is matched with it now.
              */
             msg_claim_abandon(chp, thp);
+            send_timeout_completed(act);
             return ETIMEDOUT;
         }
         /* Is this a long message? */
@@ -2884,6 +2885,7 @@ static int sendv_body(thread_t *act,
 
 
     if (IMTO(sender, STATE_SEND)) {
+        send_timeout_completed(sender);
         atomic_clr(&sender->flags, RTMUX_FLG_THR_BUFF_MSG);
         return ETIMEDOUT;
     }
@@ -3666,7 +3668,7 @@ restart_recv:
             __asm__ volatile("" ::: "memory");
         cpu_smp_mb();
         inject_imto_bounce_stall(thp);
-        (void) force_ready_wait(thp, ETIMEDOUT,
+        (void) force_ready_wait(thp, ETIMEDOUT | _FORCE_LOCAL_TIMEOUT,
                                 imto_seq); /* re-probe either way */
         tthread_unpin(thp);
 
@@ -4441,7 +4443,6 @@ xfer_err:
      * him know and abort the operation and wakup the sender with an error.
      */
     status = EFAULT;
-    kcall_err(thp, client_errno);
     msg_request_answered(act, thp, cop); /* the request ends here too */
 
     /* Same LINKPRIL_REM + claim/flag clear under chp->lock as the success path.
@@ -4461,6 +4462,7 @@ xfer_err:
     if (connect_links_drop(cop)) {
         connect_detach(cop, thp->priority);
     }
+    kcall_err(thp, client_errno);
     ready(thp);
 
     return status;
@@ -4512,15 +4514,6 @@ static int msg_error_body(thread_t *act,
 
     bool destroy = TYPE_MASK(thp->type) == TYPE_THREAD &&
                    _TRACE_GETSYSCALL(thp->syscall) == __KSYS_CHANNEL_DESTROY;
-    if (destroy) {
-        if (kap->err != EOK && kap->err != ERESTART)
-            LOGF_W("remote channel_destroy failed %d\n", kap->err);
-    } else if (kap->err == ERESTART) {
-        CRASHCHECK(TYPE_MASK(thp->type) != TYPE_THREAD);
-        SETKIP(thp, KIP(thp) - KSYS_ENTRY_SIZE);
-    } else {
-        kcall_err(thp, kap->err);
-    }
     _TRACE_COMM_EMIT_ERROR(thp, cop, thp->tid + 1);
 
     /* LINKPRIL_REM + MSG_DELIVERY claim clear under chp->lock. Same atomicity
@@ -4548,11 +4541,25 @@ static int msg_error_body(thread_t *act,
         connect_detach(cop, thp->priority);
     }
 
-    /* A deferred wake can use the status register until the unlink. Restore the
-     * destroy arguments once we own the wake, before publishing ready.
+    /* A deferred wake could write the client's status until the unlink. Publish
+     * the winning error, or restore the original call arguments, now.
      */
-    if (destroy)
+    if (destroy) {
+        if (kap->err != EOK && kap->err != ERESTART)
+            LOGF_W("remote channel_destroy failed %d\n", kap->err);
         KCALL_RESTART(thp);
+    } else if (kap->err == ERESTART) {
+        /* A fresh send must rescan the vectors. Only the deadline carries over,
+         * not the transfer cursor used by an in-kernel preemption.
+         */
+        CRASHCHECK(TYPE_MASK(thp->type) != TYPE_THREAD);
+        KSYS_RESTORE_KCALL_C_ARGS(thp);
+        SETKIP(thp, KIP(thp) - KSYS_ENTRY_SIZE);
+        if (thp->timeout_flags & RTMUX_TIMEOUT_NO_UNBLOCK)
+            ITF_SET(thp, RTMUX_ITF_RESTART_TIMEOUT);
+    } else {
+        kcall_err(thp, kap->err);
+    }
     ready(thp);
 
     act->restart = NULL;

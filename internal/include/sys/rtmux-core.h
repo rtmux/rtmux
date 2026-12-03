@@ -539,6 +539,8 @@ struct _thread_runmask {
  * Roottask only: it bounds its own waits on servers it does not trust.
  */
 #define RTMUX_TIMEOUT_NO_UNBLOCK (1 << (STATE_MAX + 2))
+/* Disarm result for a private send whose local deadline ended the wait. */
+#define RTMUX_TIMEOUT_LOCAL_EXPIRED (1 << (STATE_MAX + 3))
 
 /* Flag bits for interrupt_attach_thread / __interrupt_attach_event. Add each
  * new public flag to RTMUX_INTR_FLAGS_ALL as well. */
