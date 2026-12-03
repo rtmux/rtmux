@@ -764,15 +764,20 @@ static int roottask_stack_alloc(thread_t *thp)
         kspinlock_unlock(&roottask_stack_slock);
         return EOK;
     }
+    const size_t requested = thp->un.lcl.stacksize;
+    const size_t configured = roottask_stack_size;
+    const unsigned empty = roottask_stack_cache == NULL;
     kspinlock_unlock(&roottask_stack_slock);
 
     /* The caller turns this into EAGAIN for whatever needed the thread: say so,
      * or a spawn or mmap fails far from its cause.
      */
     KPRINTF_RATELIMITED(
-        "roottask: no pool stack for a new thread (%u active "
-        "threads)\n",
-        (unsigned) thp->process->num_active_threads);
+        "roottask: no pool stack for a new thread (%u active threads) "
+        "requested=%lu configured=%lu empty=%u size_mismatch=%u\n",
+        (unsigned) thp->process->num_active_threads, (unsigned long) requested,
+        (unsigned long) configured, empty,
+        (unsigned) (configured && requested != configured));
     return EAGAIN;
 }
 
