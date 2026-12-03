@@ -559,8 +559,10 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
             snap_time(&thp->timestamp_last_block, 0);
 
             _TRACE_TH_EMIT_STATE(thp, STOPPED);
+            KCALL_RESTART(act);
+        } else {
+            kcall_err(act, EREMOTE);
         }
-        kcall_err(act, EREMOTE);
         return NULL;
     }
 

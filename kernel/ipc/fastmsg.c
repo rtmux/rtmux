@@ -4180,10 +4180,11 @@ static int msg_replyv_body(thread_t *act,
     if (status)
         return status == EAGAIN ? ENOERROR : status;
 
-    /* Channel destruction with remote connections is answered by msg_error,
-     * never by a reply (see ksys_msg_error).
-     */
-    CRASHCHECK(_TRACE_GETSYSCALL(thp->syscall) == __KSYS_CHANNEL_DESTROY);
+    /* The remote service completes ChannelDestroy with MsgError. */
+    if (_TRACE_GETSYSCALL(thp->syscall) == __KSYS_CHANNEL_DESTROY) {
+        msg_claim_release(chp, thp);
+        return EINVAL;
+    }
 
     if (thp->internal_flags & RTMUX_ITF_UNBLOCK_QUEUED) {
         remove_unblock(thp, cop, kap->rcvid);
@@ -4504,30 +4505,17 @@ static int msg_error_body(thread_t *act,
 
     atomic_clr(&thp->flags,
                (RTMUX_FLG_THR_BUFF_MSG | RTMUX_FLG_THR_UNBLOCK_REQ));
-    if (kap->err == ERESTART) {
+
+    bool destroy = TYPE_MASK(thp->type) == TYPE_THREAD &&
+                   _TRACE_GETSYSCALL(thp->syscall) == __KSYS_CHANNEL_DESTROY;
+    if (destroy) {
+        if (kap->err != EOK && kap->err != ERESTART)
+            LOGF_W("remote channel_destroy failed %d\n", kap->err);
+    } else if (kap->err == ERESTART) {
         CRASHCHECK(TYPE_MASK(thp->type) != TYPE_THREAD);
         SETKIP(thp, KIP(thp) - KSYS_ENTRY_SIZE);
     } else {
-        if (_TRACE_GETSYSCALL(thp->syscall) == __KSYS_CHANNEL_DESTROY) {
-            /* you may think we're crazy... but... ok, we ARE, but it's for the
-             * best, really.
-             *
-             * The only way we could be doing a msg_error on a thread that is
-             * really calling channel_destroy is if we were handling the
-             * destruction of a channel with remote connections. The remote send
-             * path is doing a msg_error to let us know the status of that
-             * message. Unfortunately, the status field will overwrite the
-             * syscall type field of the thread, which will mean that he will
-             * restart his kernel call with the wrong kernel call number!
-             *
-             * Aiieeeeee!
-             */
-            if (kap->err != EOK) {
-                LOGF_W("remote channel_destroy failed %d\n", kap->err);
-            }
-        } else {
-            kcall_err(thp, kap->err);
-        }
+        kcall_err(thp, kap->err);
     }
     _TRACE_COMM_EMIT_ERROR(thp, cop, thp->tid + 1);
 
@@ -4555,6 +4543,12 @@ static int msg_error_body(thread_t *act,
     if (connect_links_drop(cop)) {
         connect_detach(cop, thp->priority);
     }
+
+    /* A deferred wake can use the status register until the unlink. Restore the
+     * destroy arguments once we own the wake, before publishing ready.
+     */
+    if (destroy)
+        KCALL_RESTART(thp);
     ready(thp);
 
     act->restart = NULL;

@@ -736,15 +736,8 @@ int kdecl ksys_channel_destroy(thread_t *act,
         case TYPE_VTHREAD:
             kspinlock_unlock(&chp->lock);
 
-            /* Turn on RTMUX_FLG_THR_KCALL_ERR_SET so that if remote_ipc_send()
-             * calls kcall_err(), it won't advance the IP - we're going to be
-             * restarting the kernel call so that the remote IPC service can
-             * process the notification
-             */
-            atomic_or(&act->flags, RTMUX_FLG_THR_KCALL_ERR_SET);
             (void) remote_ipc_send((kcall_args_t *) (void *) kap,
                                    thp->un.remote.vtid, thp->blocked_on, thp);
-            KCALL_RESTART(act);
             return ENOERROR;
         case TYPE_THREAD:
             /* thp is still queued under chp->lock, so it is valid; open the RCU
@@ -811,17 +804,10 @@ int kdecl ksys_channel_destroy(thread_t *act,
             }
             switch (TYPE_MASK(thp->type)) {
             case TYPE_VTHREAD:
-                /* Turn on RTMUX_FLG_THR_KCALL_ERR_SET so that if
-                 * remote_ipc_send() calls kcall_err(), it won't advance the IP
-                 * - we're going to be restarting the kernel call so that the
-                 * remote IPC service can process the notification
-                 */
-                atomic_or(&act->flags, RTMUX_FLG_THR_KCALL_ERR_SET);
                 (void) remote_ipc_send((kcall_args_t *) (void *) kap,
                                        thp->un.remote.vtid, thp->blocked_on,
                                        thp);
                 rcu_read_unlock(&tthread_rcu);
-                KCALL_RESTART(act);
                 return ENOERROR;
             case TYPE_THREAD:
                 /* Disable unblock notification since we don't want to add more

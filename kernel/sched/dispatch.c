@@ -2303,7 +2303,15 @@ reread_state:
     }
 
     if (thp->state != STATE_READY && thp->state != STATE_RUNNING) {
-        kcall_err(thp, (int) (err & ~_FORCE_BITS));
+        /* A forced wake completes a remote ChannelDestroy wait in place of
+         * MsgError. Resume the drain with the original channel argument.
+         */
+        if (from_reply && TYPE_MASK(thp->type) == TYPE_THREAD &&
+            _TRACE_GETSYSCALL(thp->syscall) == __KSYS_CHANNEL_DESTROY) {
+            KCALL_RESTART(thp);
+        } else {
+            kcall_err(thp, (int) (err & ~_FORCE_BITS));
+        }
         if (TYPE_MASK(thp->type) == TYPE_VTHREAD) {
             CRASHCHECK(thp->state != STATE_SEND && thp->state != STATE_REPLY);
             thp->state = STATE_STOPPED;
