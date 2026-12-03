@@ -121,6 +121,7 @@ recorded timings.
 | build 6 | Measure when the last thread joins the exit batch |
 | build 7 | Charge a blocked sporadic thread before releasing its wait lock |
 | build 8 | Keep a process stop that lands during a continue |
+| build 9 | Identify the loader operation behind a failed spawn |
 | build 11 | Stop message parts from crossing into another frame |
 | build 12 | tests: keep PI cycle workers inside their fixture lifetime |
 | build 13 | sync: close owner registration before scanning dead-thread waiters |
@@ -2494,6 +2495,71 @@ No measurement block is recorded for this path: the rt-abuse lane is the
 regression check that it adds no deadline misses, and on the loaded reference
 host its maxima moved by more between runs of one tree than between the trees
 with and without the copier.
+
+### Matcher scan with 64 parked receivers and 64 queued senders
+
+The fixture parks 64 notification-only receivers on one channel, 32 with a
+message-info buffer. They cannot accept the 63 ordinary one-byte sends
+queued on that channel. In each of 32 rounds, the controller queues the 64th
+send, triggering one scan, then its 20 ms send timeout removes it. Each scan
+walks the receive queue once and the send queue twice, once per receiver class.
+
+The probe reads the time CSR immediately before `match_pick_locked` and on
+its `MATCH_STOP` return while holding `chp->lock`. After the second read it
+checks both queue lengths, endpoint states, claim flags, connections and
+receiver classes under the lock. It logs the sample after unlocking.
+At 10 MHz the 32 qualified scans had a minimum of 9,200 ns, a nearest-rank
+p50 of 17,500 ns and a p99 and maximum of 19,600 ns. These timings cover a
+single no-pair scan at the stated depths on one QEMU hart. Successful
+deliveries take other paths, and the outer matcher loop is `peer_dependent`.
+
+The samples were taken on build 9, a development revision that the published
+history does not hold. The commit named below carries the same change, but its
+tree differs from the measured one, in the kernel too, so a run there repeats
+the fixture and the verifier, not the archived timings.
+
+From the checkpoint root, verify the archived samples and create a disposable
+tree at the commit that carries the measured change. The original run used xPack riscv-none-elf-gcc
+15.2.0. The patch includes the kernel probe, guest fixture and build wiring.
+The instrumented lane enables `CONFIG_INSTRUMENTATION=y`.
+
+```sh
+evidence="$PWD/tests/rt-budgets"
+python3 "$evidence/matcher-pass.py" "$evidence/matcher-pass-samples.txt"
+work=$(mktemp -d)
+git clone --quiet --no-checkout . "$work"
+cd "$work"
+git checkout --quiet --detach 7478b005ae62e1cc1bea5449c5500d8db9a0b768
+git apply "$evidence/matcher-pass.patch"
+make defconfig
+CPUS=1 scripts/qemu-regress.sh --mode rt-check-instr --timeout 900 --keep-logs
+```
+
+Verify the saved guest log from the same directory, independently of the lane exit status.
+
+```sh
+python3 "$evidence/matcher-pass.py" build/lkl-logs/rt-check-instr-1.log
+```
+
+The recorded guest completed the matcher fixture, then reported
+`ipc-roundtrip: iov-steps FAIL` later in the same log. On the control kernel
+at the same revision, the identical fixture initramfs also printed
+`matcher-pass: rounds=32 PASS`, but the verifier rejected the log with zero
+qualified samples.
+
+```rt-budget
+class: matcher no-pair scan, 64 notification receivers and 64 buffered senders
+command: CPUS=1 scripts/qemu-regress.sh --mode rt-check-instr --timeout 900 --keep-logs
+config-hash: sha256:e5ed68c8be86530e33198a242ec7f41eddf64b167dea5586da0f192765e084fa
+target: qemu-system-riscv64 11.0.0 virt, 1 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default), OpenSBI v1.7
+kernel-git-sha: build 9 plus measurement-only fastmsg instrumentation
+samples: 32
+max-ns: 19600
+p99-ns: 19600
+histogram-artifact: tests/rt-budgets/matcher-pass-samples.txt
+```
 
 ### LKL Path (Non-Realtime)
 
