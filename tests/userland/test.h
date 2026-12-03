@@ -194,6 +194,8 @@ int remote_pin_service_child(const char *pid_arg, const char *chid_arg);
 int attach_souls(void);
 int cred_alloc_failure(void);
 void timer_exit_scan(void);
+void test_thread_exit(void);
+int thread_exit_child(void);
 int exit_counted_window(void);
 int exit_counted_child(void);
 int create_window(void);

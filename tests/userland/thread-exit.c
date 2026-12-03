@@ -110,6 +110,53 @@ static int drop_system_thread(int self)
     return gone;
 }
 
+/* Freshly spawned, only main and libc's detached system thread exist. */
+int thread_exit_child(void)
+{
+    if (!drop_system_thread((int) pthread_self()))
+        return 2;
+    pthread_exit(NULL);
+}
+
+static void check_child_reap(const char *path, char **argv, int sig)
+{
+    const char *label =
+        sig ? "SIGKILL child reaped" : "last pthread_exit child reaped";
+    int status = -1;
+    pid_t pid;
+    int rc = posix_spawn(&pid, path, NULL, NULL, argv, NULL);
+
+    if (rc != 0) {
+        test_fail(label, strerror(rc));
+        return;
+    }
+    if (sig && kill(pid, sig) == -1) {
+        test_fail(label, strerror(errno));
+    } else if (test_waitpid_ms(pid, &status, 5000)) {
+        char detail[48];
+
+        snprintf(detail, sizeof detail, "pid %d wait status %#x", (int) pid,
+                 status);
+        check(sig ? WIFSIGNALED(status) && WTERMSIG(status) == sig
+                  : WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              label, detail);
+        return;
+    } else {
+        test_fail(label, "bounded waitpid did not reap the child");
+    }
+    (void) kill(pid, SIGKILL);
+    (void) test_waitpid_ms(pid, &status, 5000);
+}
+
+void test_thread_exit(void)
+{
+    char *sleeper[] = {"sleep", "30", NULL};
+    char *leaver[] = {"syscall_testing", "--thread-exit-child", NULL};
+
+    check_child_reap("/bin/sleep", sleeper, SIGKILL);
+    check_child_reap("/bin/syscall_testing", leaver, 0);
+}
+
 /* The two threads' own stacks: a stack the kernel allocated would be freed
  * through roottask, whose unmap waits for the held hart, and the exit would not
  * reach the hand-over until the hold is over.

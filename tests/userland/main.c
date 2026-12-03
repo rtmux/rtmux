@@ -1491,6 +1491,12 @@ int main(int argc, char *argv[])
         return stdio_exit_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--rlimit-cpu-child"))
         return rlimit_cpu_child();
+    if (argc == 2 && !strcmp(argv[1], "--thread-exit-child"))
+        return thread_exit_child();
+    if (argc == 2 && !strcmp(argv[1], "--thread-exit")) {
+        test_thread_exit();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--exit-heir-child"))
         return exit_heir_child();
     if (argc == 2 && !strcmp(argv[1], "--exit-flag-child"))
