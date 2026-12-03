@@ -96,6 +96,7 @@ static void thread_recycle_reset(thread_t *thp)
     thp->req_gen = 0;
     thp->rcv_key = 0;
     thp->timeout = NULL;
+    thp->timer_target_count = 0;
     thp->join = NULL;
     thp->start_time = 0;
     thp->fpudata = NULL;
@@ -1729,9 +1730,9 @@ bool rdecl thread_heir_ok(const thread_t *thp, const thread_t *dying)
  * land in the old copy and be lost. And two threads exiting at once each hand
  * valid_thp on here: an exiting thread is STATE_DEAD before it gets here and
  * loses RTMUX_ITF_COUNTED under the lock, so a thread picked under the lock
- * hands valid_thp on again when it exits itself, and the timer walk, which
- * reads valid_thp under the same lock, passes a timer only to a thread whose
- * own walk is still to come.
+ * hands valid_thp on again when it exits itself. After the election, the wheel
+ * lock orders the target-count check against a sibling passing a timer to the
+ * elected heir. The final exit scans even for timers a sibling holds.
  *
  * Atomic decrement: two threads of this process can get here on different harts
  * (destroy_claim serializes per thread, not per process). This is NOT the "last
@@ -1792,13 +1793,15 @@ void rdecl thread_exit_handover(process_t *prp, thread_t *thp)
      * another thread may destroy it meanwhile; the last put frees it here then.
      * The timer's own lock is not taken: this can run on a trap's return path.
      */
-    for (i = 0; i < prp->timers.nentries; ++i) {
-        ktimer_t *tip = timer_hold(prp, i);
+    if (!remaining || timer_thread_has_targets(thp)) {
+        for (i = 0; i < prp->timers.nentries; ++i) {
+            ktimer_t *tip = timer_hold(prp, i);
 
-        if (!tip)
-            continue;
-        timer_exit_handover(tip, prp, thp);
-        timer_put(prp, tip);
+            if (!tip)
+                continue;
+            timer_exit_handover(tip, prp, thp);
+            timer_put(prp, tip);
+        }
     }
     inject_exit_handed_over(prp, thp);
 }

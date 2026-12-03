@@ -501,6 +501,18 @@ insert_before:
 }
 
 
+/* Private wait timeouts keep their thread across arms. Process timers hold a
+ * counted delivery target only while active. The wheel lock owns both fields.
+ */
+static void timer_drop_target(ktimer_t *tip)
+{
+    if (tip->flags & RTMUX_TI_TARGET_PROCESS) {
+        CRASHCHECK(!tip->thread || !tip->thread->timer_target_count);
+        --tip->thread->timer_target_count;
+        tip->thread = NULL;
+    }
+}
+
 /* Re-arm or retire a timer after it fires.
  *
  * Unlinks the timer from its queue (unless called from FS_ACTIVATE), clears the
@@ -540,7 +552,7 @@ static void timer_rearm(ktimer_t *tip, enum fire_source src)
     tip->pending = NULL;
 
     if (tip->itime.interval_nsec == 0) {
-        /* Timer expired normally */
+        timer_drop_target(tip);
         tip->flags =
             (uint8_t) ((tip->flags & ~RTMUX_TI_ACTIVE) | RTMUX_TI_EXPIRED);
         tip->queue = NULL;
@@ -1019,13 +1031,17 @@ int rdecl timer_past(int clockid, int flags, uint64_t *firetime)
  * kernel extension context) and is re-armed; otherwise the timer is inserted at
  * its fire time. Parameters:
  *   tip   : timer to activate
+ *   target : delivery thread for a process timer
  *   defer : capture a past-deadline fire on this CPU instead of delivering it
  *   held  : a lock of the caller's to release once the wheel lock is, before
  *           the fire is delivered, or NULL
  * Return value: false when the timer was destroyed (timer_retire) and was left
  *               off the wheel, else true.
  */
-static bool timer_activate_impl(ktimer_t *tip, int defer, kspinlock_t *held)
+static bool timer_activate_impl(ktimer_t *tip,
+                                thread_t *target,
+                                int defer,
+                                kspinlock_t *held)
 {
     uint64_t tod;
     struct timer_fire_defer fire;
@@ -1055,6 +1071,10 @@ static bool timer_activate_impl(ktimer_t *tip, int defer, kspinlock_t *held)
             (void *) tip, (void *) tip->queue, (unsigned) tip->flags,
             (unsigned long long) tip->itime.nsec);
 #endif
+    if (tip->flags & RTMUX_TI_TARGET_PROCESS) {
+        tip->thread = target;
+        ++target->timer_target_count;
+    }
     tip->flags |= RTMUX_TI_ACTIVE;
 
     if (tip->flags & RTMUX_TI_ABSOLUTE) {
@@ -1109,9 +1129,9 @@ static bool timer_activate_impl(ktimer_t *tip, int defer, kspinlock_t *held)
  * LOCK_CLASS_TIMER, so it must not run with a timer lock held.
  * Return value: false when the timer was destroyed and so not activated.
  */
-bool rdecl timer_activate_unlock(ktimer_t *tip)
+bool rdecl timer_activate_unlock(ktimer_t *tip, thread_t *target)
 {
-    return timer_activate_impl(tip, 0, &tip->lock);
+    return timer_activate_impl(tip, target, 0, &tip->lock);
 }
 
 /* Deliver this CPU's deferred timeout fire, if any. Called by block_release()
@@ -1170,6 +1190,7 @@ static int timer_deactivate_locked(ktimer_t *tip)
         int was_next =
             timer_deadline_mono(tip) ==
             atomic_load_explicit(&cached_next_deadline, memory_order_relaxed);
+        timer_drop_target(tip);
         tip->flags &= (uint8_t) ~RTMUX_TI_ACTIVE;
 
         /* Unlink under the wheel lock; no concurrent timer_expiry can touch
@@ -1193,6 +1214,18 @@ int rdecl timer_deactivate(ktimer_t *tip)
     return timer_deactivate_remaining(tip, NULL);
 }
 
+
+/* Serialize the post-election check with every hand-over. A sibling that
+ * already chose thp has credited it before unlocking. A later sibling reads
+ * valid_thp after this lock release and sees the new election.
+ */
+bool rdecl timer_thread_has_targets(const thread_t *thp)
+{
+    WHEEL_LOCK();
+    bool has_targets = thp->timer_target_count != 0;
+    WHEEL_UNLOCK();
+    return has_targets;
+}
 
 /* Pass on or stop a timer of prp whose thread thp is exiting.
  *
@@ -1219,15 +1252,18 @@ void rdecl timer_exit_handover(ktimer_t *tip,
                                const thread_t *thp)
 {
     WHEEL_LOCK();
-    if ((tip->flags & RTMUX_TI_ACTIVE) &&
+    if (tip->queue &&
         (tip->thread == thp ||
          __atomic_load_n(&prp->num_active_threads, __ATOMIC_ACQUIRE) == 0)) {
         thread_t *heir = __atomic_load_n(&prp->valid_thp, __ATOMIC_ACQUIRE);
 
-        if ((tip->flags & RTMUX_TI_TARGET_PROCESS) && heir)
+        if ((tip->flags & RTMUX_TI_TARGET_PROCESS) && heir) {
+            timer_drop_target(tip);
             tip->thread = heir;
-        else
+            ++heir->timer_target_count;
+        } else {
             (void) timer_deactivate_locked(tip);
+        }
     }
     WHEEL_UNLOCK();
 }
@@ -1287,13 +1323,13 @@ void rdecl timer_snapshot(ktimer_t *tip,
 void rdecl timer_retire(ktimer_t *tip)
 {
     WHEEL_LOCK();
-    __atomic_store_n(&tip->destroyed, 1, __ATOMIC_RELEASE);
 
     /* Off the wheel, a settime holding the timer may be writing its fields;
      * leave them alone (its activation sees the mark).
      */
     if (tip->queue)
         (void) timer_deactivate_locked(tip);
+    __atomic_store_n(&tip->destroyed, 1, __ATOMIC_RELEASE);
     WHEEL_UNLOCK();
 }
 
@@ -1503,7 +1539,7 @@ static void timeout_start_impl(thread_t *thp, int defer)
                  */
                 if (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
                     defer = 1;
-                (void) timer_activate_impl(thp->timeout, defer, NULL);
+                (void) timer_activate_impl(thp->timeout, thp, defer, NULL);
             }
             break;
         }

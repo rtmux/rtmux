@@ -123,7 +123,8 @@ void rdecl timer_put(process_t *, ktimer_t *);
 void rdecl timer_retire(ktimer_t *);
 void rdecl timer_period(void);
 int rdecl timer_past(int clockid, int flags, uint64_t *firetime);
-bool rdecl timer_activate_unlock(ktimer_t *tip);
+bool rdecl timer_activate_unlock(ktimer_t *tip, thread_t *target);
+bool rdecl timer_thread_has_targets(const thread_t *thp);
 int rdecl timer_deactivate(ktimer_t *tip);
 void rdecl timer_exit_handover(ktimer_t *tip,
                                process_t *prp,

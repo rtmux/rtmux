@@ -848,6 +848,7 @@ typedef struct thread_entry { /* Also used for vthread_entry */
     uint64_t start_time;
     FPU_REGISTERS *fpudata;
     volatile unsigned ticker_using;
+    unsigned timer_target_count; /* active process timers, under wheel lock */
     volatile uint64_t running_time;
 
     /* Dispatch ready-queue linkage. Distinct from PRIL_ENTRY_FIELDS

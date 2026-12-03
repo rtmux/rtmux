@@ -2955,3 +2955,109 @@ int timer_destroy_window(void)
     (void) test_pin_mask(~0U);
     return 0;
 }
+
+/* Each join brackets one worker's exit for the exit-scan cycle probe. */
+struct target_lifecycle {
+    timer_t tid;
+    int chid;
+    bool periodic;
+    bool deleted;
+    const char *step;
+};
+
+static bool target_notification(int chid)
+{
+    struct _notification notice;
+    test_receive_within(2000000000ULL);
+    return msg_receive_notification(chid, &notice, sizeof notice, NULL) == 0 &&
+           notice.code == 46;
+}
+
+static void *timer_target_worker(void *arg)
+{
+    struct target_lifecycle *w = arg;
+    struct itimerspec arm = {.it_value = {.tv_sec = 60}};
+    const struct itimerspec disarm = {0};
+
+    w->step = "pin worker";
+    if (test_pin_mask(1U) != 0)
+        return NULL;
+    if (w->periodic) {
+        arm.it_value.tv_sec = 0;
+        arm.it_value.tv_nsec = arm.it_interval.tv_nsec = 50000000;
+        w->step = "periodic expiry";
+        if (timer_settime(w->tid, 0, &arm, NULL) || !target_notification(w->chid))
+            return NULL;
+    } else {
+        w->step = "cross-thread rearm and disarm";
+        if (timer_settime(w->tid, 0, &arm, NULL) ||
+            timer_settime(w->tid, 0, &disarm, NULL))
+            return NULL;
+        arm.it_value.tv_sec = 0;
+        arm.it_value.tv_nsec = 1;
+        w->step = "past-deadline one-shot";
+        if (timer_settime(w->tid, TIMER_ABSTIME, &arm, NULL) ||
+            !target_notification(w->chid))
+            return NULL;
+        arm.it_value.tv_nsec = 5000000;
+        w->step = "wheel-expired one-shot";
+        if (timer_settime(w->tid, 0, &arm, NULL) || !target_notification(w->chid))
+            return NULL;
+        arm.it_value.tv_sec = 60;
+        w->step = "delete armed timer";
+        if (timer_settime(w->tid, 0, &arm, NULL) || timer_delete(w->tid))
+            return NULL;
+        w->deleted = true;
+    }
+    w->step = NULL;
+    return NULL;
+}
+
+void test_timer_target_lifecycle(void)
+{
+    struct target_lifecycle w = {0};
+    struct itimerspec arm = {.it_value = {.tv_sec = 60}};
+    struct sigevent ev;
+    int coid;
+
+    if (!test_chan_open(0, &w.chid, &coid)) {
+        test_fail("timer target lifecycle channel", strerror(errno));
+        goto close_channel;
+    }
+    SIGEV_NOTIFICATION_INIT(&ev, coid, 10, 46, NULL);
+    for (unsigned phase = 0; phase < 2; ++phase) {
+        pthread_t worker;
+        w.periodic = phase != 0;
+        w.deleted = false;
+        if (timer_create(CLOCK_MONOTONIC, &ev, &w.tid)) {
+            test_fail("timer target lifecycle create", strerror(errno));
+            break;
+        }
+        printf("timer target lifecycle %s begin\n", phase ? "one" : "zero");
+        w.step = "initial arm or create worker";
+        if (timer_settime(w.tid, 0, &arm, NULL) == 0 &&
+            pthread_create(&worker, NULL, timer_target_worker, &w) == 0) {
+            if (pthread_join(worker, NULL) != 0)
+                abort();
+            if (!w.step && w.periodic) {
+                struct itimerspec remaining;
+                if (timer_gettime(w.tid, &remaining) ||
+                    remaining.it_interval.tv_nsec != 50000000 ||
+                    !target_notification(w.chid))
+                    w.step = "periodic timer after hand-over";
+            }
+        }
+        check(!w.step, phase ? "periodic timer survives target exit" :
+                               "disarm, one-shot expiry and delete on new target",
+              w.step ? w.step : "");
+        if (!w.deleted)
+            (void) timer_delete(w.tid);
+        if (w.step)
+            break;
+    }
+    printf("timer target lifecycle end\n");
+    (void) __connect_detach((uint64_t) coid);
+close_channel:
+    if (w.chid != -1)
+        (void) channel_destroy(w.chid);
+}

@@ -5001,3 +5001,55 @@ rollback-threshold: a raw mutex figure at or above the baseline 3640 ns, or a se
 The lock windows these paths keep are in `scripts/preempt-inventory.txt`
 (`kernel/sync/wait.c`); the PI loan update bound, 512 list steps under
 `sync_pi_slock`, is derived in `docs/pi-pc-design.md` "Exit Paths".
+
+### Timer vector scan on thread exit
+
+`syscall_testing --timer-exit-scan` joins 100 workers in each of three
+conditions. The first group exits before the process creates any timers. For
+the other groups the main thread creates 48 timers, retains every fourth
+timer, and arms all 12 for one hour. Workers in the last group rearm one of
+those timers on themselves before exiting. Each group checks that all the
+retained timers are still armed.
+
+The measurement starts after the exiting thread releases the process vector
+lock following the heir election. It ends before the handover injection hook
+and the handler drain. The probe reads guest `rdcycle`, counts visited slots
+and successful holds, and prints after the second counter read. Each held
+timer takes one wheel lock in the scan. On the candidate each non-final exit
+also takes one wheel lock to test its target count.
+
+| Exit condition | Vector extent | Live timers | Slots visited, baseline / candidate | Wheel locks, baseline / candidate | Baseline p99 / max cycles | Candidate p99 / max cycles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Empty | 0 | 0 | 0 / 0 | 0 / 1 | 20 / 20 | 104 / 104 |
+| All target sibling | 59 | 12 | 59 / 0 | 12 / 1 | 12014 / 12014 | 104 / 104 |
+| One targets exiting worker | 59 | 12 | 59 / 59 | 12 / 13 | 12024 / 12024 | 12108 / 12108 |
+
+To repeat the measurement, use disposable trees for baseline `3150b44f` and
+the candidate. From each tree root, pipe the candidate's
+`tests/rt-budgets/timer-exit-probe.py` output to `git apply`, then run
+`make defconfig && make -j`. From the candidate tree run the following command
+once per instrumented kernel with `EMU_KERNEL` set to its absolute
+`build/arch/riscv/rtmux-kernel` path. Use the same candidate initramfs both
+times and save each serial transcript.
+
+```sh
+CPUS=1 EMU_QEMU_OPTS='-icount shift=1,sleep=off -accel tcg,thread=single' scripts/emu.sh
+```
+
+At the guest shell run `syscall_testing --timer-target-lifecycle`, then
+`syscall_testing --timer-exit-scan`. Run the probe script on the host with
+`baseline <log>` or `candidate <log>` to verify the scan shapes and
+report nearest-rank p99 and maximum cycles. In the lifecycle test, the worker
+that disarmed, expired and deleted timers visited 8 slots on baseline and
+0 on candidate. The worker leaving a periodic timer visited 8 slots on both
+and its heir received the next notification.
+
+```perf-evidence
+claim: a non-final thread exit skips the process timer vector when all active timers target a sibling
+metric: guest rdcycle delta for the decision and walk, 100 exits per row, including the probe's slot and hold counts
+command: syscall_testing --timer-exit-scan under the timer-exit-probe.py measurement patch
+config: QEMU 11.0.0 virt, bundled OpenSBI, hart 0 only, single-thread TCG icount shift=1 sleep=off, full profile, debug injection disabled, xPack GCC 15.2.0
+baseline: 3150b44f visited 59 slots, 12014 cycles p99 in the sibling-only case
+result: the candidate visited 0 slots, 104 cycles p99 in the sibling-only case
+rollback-threshold: a sibling-only slot visit or a p99 at or above the baseline with the same fixture and instruction clock invalidates this claim
+```

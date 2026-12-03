@@ -963,6 +963,71 @@ int exit_func_window(void)
     return 0;
 }
 
+/* Keep the first of every four timers. The vector retains its high-water
+ * extent, giving the zero- and one-target rows the same holes and live set.
+ * Each exit in the one-target row follows a fresh cross-thread arm.
+ */
+#define EXIT_SCAN_TIMERS 48
+#define EXIT_SCAN_SAMPLES 100
+
+static const struct itimerspec exit_scan_arm = {.it_value = {.tv_sec = 3600}};
+
+static void *exit_scan_worker(void *arg)
+{
+    if (arg && timer_settime(*(timer_t *) arg, 0, &exit_scan_arm, NULL) == -1)
+        return arg;
+    return NULL;
+}
+
+void timer_exit_scan(void)
+{
+    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+    const char *rows[] = {"empty", "sibling", "one"};
+    timer_t timers[EXIT_SCAN_TIMERS];
+    int created = 0;
+    int row;
+
+    for (row = 0; row < 3; row++) {
+        if (row == 1) {
+            for (; created < EXIT_SCAN_TIMERS; created++) {
+                if (timer_create(CLOCK_MONOTONIC, &ev, &timers[created]) != 0)
+                    goto done;
+            }
+            for (int i = 0; i < created; i++) {
+                if (i % 4) {
+                    if (timer_delete(timers[i]) != 0)
+                        goto done;
+                    timers[i] = (timer_t) -1;
+                } else if (timer_settime(timers[i], 0, &exit_scan_arm, NULL) !=
+                           0)
+                    goto done;
+            }
+        }
+        printf("timer-exit-scan pid=%d row=%s\n", (int) getpid(), rows[row]);
+        for (int i = 0; i < EXIT_SCAN_SAMPLES; i++) {
+            pthread_t th;
+            void *result;
+            if (pthread_create(&th, NULL, exit_scan_worker,
+                               row == 2 ? &timers[0] : NULL) != 0 ||
+                pthread_join(th, &result) != 0 || result != NULL)
+                goto done;
+        }
+        for (int i = 0; i < created; i += 4) {
+            struct itimerspec left;
+            if (timer_gettime(timers[i], &left) != 0 ||
+                left.it_value.tv_sec == 0)
+                goto done;
+        }
+    }
+done:
+    for (int i = 0; i < created; i++) {
+        if (timers[i] != (timer_t) -1)
+            timer_delete(timers[i]);
+    }
+    check(row == 3, "workers exit with zero or one active timer target",
+          row < 3 ? rows[row] : "100 exits per row");
+}
+
 /* --thread-create-alloc-failure: a thread's create allocates the thread, its
  * timeout timer and its FP save area, so that neither its first timed wait nor
  * its first FP instruction grows a pool on a realtime path. With any one of the

@@ -1960,6 +1960,10 @@ int main(int argc, char *argv[])
             test_skip("conn_teardown_window", "two harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--timer-exit-scan")) {
+        timer_exit_scan();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--exit-counted-window")) {
         printf("[exit_counted_window]\n");
         if (exit_counted_window() == TC_EXIT_SKIP)
@@ -1976,6 +1980,10 @@ int main(int argc, char *argv[])
         printf("[exit_func_window]\n");
         if (exit_func_window() == TC_EXIT_SKIP)
             test_skip("exit_func_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--timer-target-lifecycle")) {
+        test_timer_target_lifecycle();
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--timer-destroy-window")) {
