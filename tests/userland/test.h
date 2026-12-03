@@ -281,6 +281,7 @@ int notification_lend_window(void);
 int send_handoff_window(void);
 int send_lend_window(void);
 void test_posix_options(void);
+int posix_nthr_limit_child(void);
 void test_sysconf(void);
 
 /* The initial envp, found after main()'s argv rather than through environ,

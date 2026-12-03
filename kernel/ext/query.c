@@ -1004,7 +1004,11 @@ void kext_proc_set_rlimit(void *data)
     int res = kap->resource;
     process_t *prp;
 
-    if (!rlimit_settable(res)) {
+    /* Every process has a thread, so a thread limit of zero is below its usage
+     * (EINVAL); it would also leave a child spawned under it with no loader
+     * thread and no way to be reaped.
+     */
+    if (!rlimit_settable(res) || (res == RLIMIT_NTHR && kap->cur == 0)) {
         kcall_err(act, EINVAL);
         return;
     }
@@ -1029,7 +1033,7 @@ void kext_proc_set_rlimit(void *data)
         kcall_err(act, err);
         return;
     }
-    prp->rlimit_vals_soft[res] = kap->cur;
+    __atomic_store_n(&prp->rlimit_vals_soft[res], kap->cur, __ATOMIC_RELAXED);
     prp->rlimit_vals_hard[res] = kap->max;
     if (res == RLIMIT_CPU)
         __atomic_store_n(&prp->max_cpu_time, rlimit_cpu_to_ns(kap->cur),

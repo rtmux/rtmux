@@ -2525,6 +2525,8 @@ int main(int argc, char *argv[])
         (void) p[0];
         return EXIT_FAILURE;
     }
+    if (argc == 2 && !strcmp(argv[1], "--nthr-limit"))
+        return posix_nthr_limit_child();
     if (argc == 4 && !strcmp(argv[1], "--pshared-count")) {
         long n = atol(argv[3]);
         int fd = shm_open(argv[2], O_RDWR, 0600);
