@@ -57,6 +57,9 @@ void *rdecl object_alloc_reserved(process_t *prp, soul_t *soulp);
 bool rdecl object_reserve(soul_t *soulp);
 void rdecl object_unreserve(soul_t *soulp);
 bool rdecl object_grow(soul_t *soulp);
+bool vthread_wake_pin(vthread_t *vthp);
+void vthread_wake_unpin(vthread_t *vthp);
+void vthread_retire(vthread_t *vthp);
 void rdecl object_free(process_t *prp, soul_t *soulp, void *ptr);
 void rdecl object_free_track_heap(process_t *prp,
                                   soul_t *soulp,

@@ -8,6 +8,61 @@
 #include <core/globals.h>
 
 
+static void vthread_free(struct rcu_head *head)
+{
+    struct vthread_soul *soul =
+        (void *) ((char *) head - offsetof(struct vthread_soul, rcu));
+    object_free(NULL, &vthread_souls, soul);
+}
+
+/* A last connection drop in force_ready can wait out the grace period
+ * protecting its lookup. Hold the soul through the entire wake. The retiring
+ * owner closes admission, and the last wake queues the callback.
+ */
+#define VTHREAD_RETIRED (1U << 31)
+
+bool vthread_wake_pin(vthread_t *vthp)
+{
+    struct vthread_soul *soul = (void *) vthp;
+    unsigned refs = __atomic_load_n(&soul->wake_refs, __ATOMIC_RELAXED);
+
+    while (!(refs & VTHREAD_RETIRED)) {
+        if (__atomic_compare_exchange_n(&soul->wake_refs, &refs, refs + 1,
+                                        false, __ATOMIC_ACQUIRE,
+                                        __ATOMIC_RELAXED))
+            return true;
+    }
+    return false;
+}
+
+/* Exactly one transition reaches retired with zero admitted wakes. */
+static void vthread_finish_retirement(struct vthread_soul *soul)
+{
+    kspinlock_lock(&vthread_slock);
+    CRASHCHECK(!service_retire_pins);
+    --service_retire_pins;
+    kspinlock_unlock(&vthread_slock);
+    rcu_sched_defer(&soul->rcu, vthread_free);
+}
+
+void vthread_wake_unpin(vthread_t *vthp)
+{
+    struct vthread_soul *soul = (void *) vthp;
+    unsigned refs = __atomic_fetch_sub(&soul->wake_refs, 1, __ATOMIC_ACQ_REL);
+    if (refs == VTHREAD_RETIRED + 1)
+        vthread_finish_retirement(soul);
+}
+
+void vthread_retire(vthread_t *vthp)
+{
+    struct vthread_soul *soul = (void *) vthp;
+    CRASHCHECK(TYPE_MASK(vthp->type) != TYPE_VTHREAD);
+    CRASHCHECK(vector_lookup(&vthread_vector, vthp->un.remote.vtid) == vthp);
+    if (__atomic_fetch_or(&soul->wake_refs, VTHREAD_RETIRED,
+                          __ATOMIC_ACQ_REL) == 0)
+        vthread_finish_retirement(soul);
+}
+
 /* The object allocator for the system. All kernel objects are a fixed size and
  * allocated using this routine. There is a soul list for each type of object.
  * When an object is released we place it back on the soul list where it can be

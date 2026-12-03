@@ -575,17 +575,18 @@ static void remote_ipc_unqueue(connect_t *cop, thread_t *thp)
  * Return value: cop for __KSYS_MSG_CURRENT, otherwise NULL (with an errno
  *               set on the active thread on failure).
  */
-connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
-                                 unsigned vtid,
-                                 connect_t *cop,
-                                 thread_t *thp)
+static connect_t *remote_ipc_send_on(channel_t *service,
+                                     kcall_args_t *kap,
+                                     unsigned vtid,
+                                     connect_t *cop,
+                                     thread_t *thp)
 {
     thread_t *act = get_active_thread(get_cpunum());
     int type = (int) KTYPE(act);
     int status;
     unsigned prio;
 
-    if (!remote_ipc.chp) {
+    if (!service) {
         /* The remote IPC service is either dead or never started. For the dead
          * case, repair vthreads.
          */
@@ -723,19 +724,18 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
     act->blocked_on = cop;
     IPC_BLK(act);
 
-    /* LINKPRIL_BEG on remote_ipc.chp->reply_queue under remote_ipc.chp->lock.
-     * Released before notification_deliver / force_ready (both take SCHED).
+    /* LINKPRIL_BEG on service->reply_queue under service->lock. Released before
+     * notification_deliver / force_ready (both take SCHED).
      */
-    kspinlock_lock(&remote_ipc.chp->lock);
-    LINKPRIL_BEG(remote_ipc.chp->reply_queue, act, thread_t);
-    kspinlock_unlock(&remote_ipc.chp->lock);
+    kspinlock_lock(&service->lock);
+    LINKPRIL_BEG(service->reply_queue, act, thread_t);
+    kspinlock_unlock(&service->lock);
 
     prio = (unsigned) origin.priority;
     if (prio > NUM_PRI - 1)
         prio = NUM_PRI - 1;
-    status =
-        notification_deliver(remote_ipc.chp, prio | _NOTIFICATION_PRIO_VTID,
-                             type, value, (int32_t) (intptr_t) act, 0, &origin);
+    status = notification_deliver(service, prio | _NOTIFICATION_PRIO_VTID, type,
+                                  value, (int32_t) (intptr_t) act, 0, &origin);
     if (status != EOK) {
         force_ready(act, (unsigned) status | _FORCE_SET_ERROR);
     }
@@ -743,6 +743,31 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
     return NULL;
 }
 
+
+connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
+                                 unsigned vtid,
+                                 connect_t *cop,
+                                 thread_t *thp)
+{
+    /* A send admitted before close can still enqueue a real reply waiter.
+     * Finish its queue and notification work before the service queue drain.
+     */
+    kspinlock_lock(&vthread_slock);
+    channel_t *service = remote_ipc.chp;
+    if (service && !__atomic_load_n(&service->destroying, __ATOMIC_ACQUIRE))
+        ++service_retire_pins;
+    else
+        service = NULL;
+    kspinlock_unlock(&vthread_slock);
+
+    connect_t *result = remote_ipc_send_on(service, kap, vtid, cop, thp);
+    if (service) {
+        kspinlock_lock(&vthread_slock);
+        --service_retire_pins;
+        kspinlock_unlock(&vthread_slock);
+    }
+    return result;
+}
 
 /* Prime a virtual thread with remote IPC send parameters.
  *
@@ -1069,7 +1094,7 @@ void msg_claim_release(channel_t *chp, thread_t *peer)
     ITF_CLR(peer, RTMUX_ITF_MSG_DELIVERY);
     if (peer->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) {
         ITF_CLR(peer, RTMUX_ITF_MSG_FORCE_RDY);
-        status = (unsigned) KSTATUS(peer);
+        status = msg_deferred_status(peer);
         if (thread)
             seq = thread_wake_seq(peer);
         wake = true;

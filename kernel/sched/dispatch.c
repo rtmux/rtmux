@@ -1295,9 +1295,17 @@ int rdecl sched_thread(thread_t *thp, int policy, struct sched_param *param)
 static void force_ready_msgxfer(thread_t *thp, unsigned err)
 {
     /* The claimer passes this back to force_ready() as it stands, error and
-     * _FORCE_* bits together: it is not negated.
+     * _FORCE_* bits together: it is not negated. Replacing a pending wake also
+     * takes over its retirement duty.
      */
-    SETKSTATUS(thp, err);
+    if (TYPE_MASK(thp->type) == TYPE_VTHREAD) {
+        if ((thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) &&
+            (thp->un.remote.deferred_status & _FORCE_RETIRE_VTHREAD))
+            err |= _FORCE_RETIRE_VTHREAD | _FORCE_SET_ERROR;
+        thp->un.remote.deferred_status = err;
+    } else {
+        SETKSTATUS(thp, err);
+    }
     ITF_SET(thp, RTMUX_ITF_MSG_FORCE_RDY);
 
     /* A claim held by a job of the msg copier has no claimer in a kernel call
@@ -1524,9 +1532,20 @@ static int force_ready_body(thread_t *thp,
                             const uint32_t *seq,
                             bool owned);
 
+static int force_ready_unbound(thread_t *thp, unsigned err, bool owned)
+{
+    if (TYPE_MASK(thp->type) != TYPE_VTHREAD)
+        return force_ready_body(thp, err, NULL, owned);
+    if (!vthread_wake_pin(thp))
+        return 1;
+    int done = force_ready_body(thp, err, NULL, owned);
+    vthread_wake_unpin(thp);
+    return done;
+}
+
 int rdecl force_ready(thread_t *thp, unsigned err)
 {
-    return force_ready_body(thp, err, NULL, false);
+    return force_ready_unbound(thp, err, false);
 }
 
 /* force_ready for the one wait the caller saw: wake_seq is thp->wake_seq as it
@@ -1559,7 +1578,7 @@ int rdecl force_ready_wait(thread_t *thp, unsigned err, uint32_t wake_seq)
  */
 int rdecl force_ready_claimed(thread_t *thp, unsigned err)
 {
-    return force_ready_body(thp, err, NULL, true);
+    return force_ready_unbound(thp, err, true);
 }
 
 /* Called under the channel lock by force_ready_claimed() once thp is known to
@@ -1570,7 +1589,7 @@ int rdecl force_ready_claimed(thread_t *thp, unsigned err)
 static unsigned force_ready_take_claim(thread_t *thp, unsigned err)
 {
     if (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) {
-        err = (unsigned) KSTATUS(thp);
+        err = msg_deferred_status(thp);
         ITF_CLR(thp, RTMUX_ITF_MSG_FORCE_RDY);
     }
     ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY);
@@ -1660,9 +1679,6 @@ reread_state:
             if (TYPE_MASK(thp->type) == TYPE_VTHREAD) {
                 thp->state = STATE_STOPPED;
                 snap_time(&thp->timestamp_last_block, 0);
-                if (thp->flags & RTMUX_FLG_THR_KILLSELF) {
-                    object_free(NULL, &vthread_souls, thp);
-                }
             } else {
                 ready(thp);
             }
@@ -1675,7 +1691,7 @@ reread_state:
 
     case STATE_DEAD:
     case STATE_STOPPED:
-        return 1;
+        goto success;
     case STATE_WAITPAGE:
     case STATE_STACK:
         return 0;
@@ -1712,7 +1728,7 @@ reread_state:
          * request of the wait it named.
          */
         if (seq && thread_wake_seq(thp) != *seq)
-            return 1;
+            goto success;
 
         /* A concurrent reply on another hart can complete the exchange
          * (clearing blocked_on) between our read of thp->state and here; there
@@ -1720,7 +1736,7 @@ reread_state:
          * the _channel_destroy sender drain at CPUS=8).
          */
         if (!cop)
-            return 1;
+            goto success;
 
         if ((TYPE_MASK(thp->type) != TYPE_VTHREAD) &&
             (cop->flags & COF_NETCON)) {
@@ -1771,7 +1787,7 @@ reread_state:
                 return 0;
             if (mark == UNBLOCK_EXCHANGE_OVER) {
                 force_ready_kill_self(thp, err);
-                return 1;
+                goto success;
             }
             if (mark == UNBLOCK_QUEUE_NOW) {
                 /* Force SOUL_CRITICAL for the unblock-notification alloc via
@@ -1804,7 +1820,7 @@ reread_state:
                 if (rc != EOK) {
                     if (!force_ready_unblock_unmark(thp, chp, cop, gen, seq)) {
                         force_ready_kill_self(thp, err);
-                        return 1;
+                        goto success;
                     }
                     err |= _FORCE_SET_ERROR;
                 }
@@ -1847,7 +1863,7 @@ reread_state:
                 thp->blocked_on != cop || thp->req_gen != gen ||
                 (seq && thread_wake_seq(thp) != *seq)) {
                 kspinlock_unlock(&fr_chp->lock);
-                return 1;
+                goto success;
             }
             if (thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) {
                 force_ready_msgxfer(thp, err);
@@ -1869,7 +1885,7 @@ reread_state:
             if (!__atomic_compare_exchange_n(&thp->blocked_on, &expected, NULL,
                                              false, __ATOMIC_ACQ_REL,
                                              __ATOMIC_ACQUIRE))
-                return 1;
+                goto success;
             IPC_BLK(thp);
         }
 #endif
@@ -1957,9 +1973,9 @@ reread_state:
              */
             CRASHCHECK(owned && (thp->state != STATE_RECEIVE || !bo));
             if (thp->state != STATE_RECEIVE)
-                return 1;
+                goto success;
             if (bo && TYPE_MASK(((channel_t *) bo)->type) != TYPE_CHANNEL)
-                return 1;
+                goto success;
 
             /* Whoever takes a receiver off its queue to deliver to it clears
              * blocked_on under the channel lock, in the step that unlinks it,
@@ -1968,7 +1984,7 @@ reread_state:
              * it), and the wait is its deliverer's to end.
              */
             if (!bo)
-                return 1;
+                goto success;
             fr_chp = (channel_t *) bo;
         }
 
@@ -2008,7 +2024,7 @@ reread_state:
                  (seq && thread_wake_seq(thp) != *seq))) {
                 /* Moved on between the lock-free checks and the lock. */
                 kspinlock_unlock(&fr_chp->lock);
-                return 1;
+                goto success;
             }
 
             /* A sender claims this receiver (MSG_DELIVERY) under fr_chp->lock;
@@ -2081,7 +2097,7 @@ reread_state:
          */
         if (cop && TYPE_MASK(cop->type) != TYPE_CONNECTION) {
             CRASHCHECK(owned);
-            return 1;
+            goto success;
         }
 
         /* cop->channel == NULL only after channel_destroy / connect_detach have
@@ -2121,7 +2137,7 @@ reread_state:
                 !__atomic_compare_exchange_n(&thp->blocked_on, &expected, NULL,
                                              false, __ATOMIC_ACQ_REL,
                                              __ATOMIC_ACQUIRE))
-                return 1;
+                goto success;
             IPC_BLK(thp);
             atomic_clr(&thp->flags, RTMUX_FLG_THR_BUFF_MSG);
             if (connect_links_drop(cop))
@@ -2135,7 +2151,7 @@ reread_state:
          */
         if (seq && thread_wake_seq(thp) != *seq) {
             kspinlock_unlock(&schp->lock);
-            return 1;
+            goto success;
         }
 
         /* A receiver moves a sender from send_queue to reply_queue and flips
@@ -2154,10 +2170,11 @@ reread_state:
              * else will end its wait. End the reply wait instead (a REPLY
              * timeout or an unblock notification may then decide it).
              */
+            bool virtual_thread = TYPE_MASK(thp->type) == TYPE_VTHREAD;
             bool replying =
-                TYPE_MASK(thp->type) == TYPE_THREAD &&
                 (thp->state == STATE_REPLY || thp->state == STATE_NET_REPLY) &&
-                thp->blocked_on == cop && thread_wake_seq(thp) == wait_seq;
+                thp->blocked_on == cop &&
+                (virtual_thread || thread_wake_seq(thp) == wait_seq);
 
             CRASHCHECK(owned);
             kspinlock_unlock(&schp->lock);
@@ -2169,13 +2186,13 @@ reread_state:
                  * kill bound to a wait the thread has left goes round
                  * reread_state for as long as it waits elsewhere.
                  */
-                if (!(err & _FORCE_KILL_SELF)) {
+                if (!virtual_thread && !(err & _FORCE_KILL_SELF)) {
                     retry_seq = wait_seq;
                     seq = &retry_seq;
                 }
                 goto reread_state;
             }
-            return 1;
+            goto success;
         }
 
         /* A receiver claims this sender (MSG_DELIVERY) under the same lock,
@@ -2228,7 +2245,7 @@ reread_state:
         inject_force_ready_stall(thp);
         if (!sync_chain_force_ready(thp, seq)) {
             if (!(err & _FORCE_KILL_SELF))
-                return 1;
+                goto success;
 
             /* KILLSELF is persistent and runs first at special return. A
              * still-blocked waiter with an empty key belongs to its waker. If
@@ -2307,7 +2324,7 @@ reread_state:
         if (moved && !seq)
             goto reread_state;
         if (lost)
-            return 1;
+            goto success;
         break;
     }
 
@@ -2325,7 +2342,7 @@ reread_state:
         if (thread_wake_claim(thp, wait_seq))
             break;
         if (seq || thread_wake_seq(thp) == wait_seq)
-            return 1;
+            goto success;
         goto reread_state;
         break;
 
@@ -2352,17 +2369,13 @@ reread_state:
             snap_time(&thp->timestamp_last_block, 0);
 
             _TRACE_TH_EMIT_STATE(thp, STOPPED);
-            if (thp->flags & RTMUX_FLG_THR_KILLSELF) {
-                CRASHCHECK(vector_lookup(&vthread_vector, thp->un.remote.vtid));
-                object_free(NULL, &vthread_souls, thp);
-            }
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
-            if (!(thp->internal_flags & RTMUX_ITF_NET_UNBLOCK) &&
-                remote_ipc.chp) {
+            channel_t *service = remote_ipc.chp;
+            if (!(thp->internal_flags & RTMUX_ITF_NET_UNBLOCK) && service) {
                 /* Notify the remote IPC service to release the client thread.
                  */
                 _TRACE_COMM_EMIT_SNOTIFICATION_QUN((-1), thp->priority);
-                notification_deliver(remote_ipc.chp, thp->priority,
+                notification_deliver(service, thp->priority,
                                      _NOTIFICATION_CODE_NET_UNBLOCK,
                                      thp->un.remote.vtid, -1, 0, NULL);
             }
@@ -2373,6 +2386,9 @@ reread_state:
         }
     }
 
+success:
+    if (err & _FORCE_RETIRE_VTHREAD)
+        vthread_retire(thp);
     return 1;
 }
 

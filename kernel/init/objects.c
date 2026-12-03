@@ -108,6 +108,8 @@ void init_objects()
      */
     kspinlock_init(&global_channel_slock, LOCK_CLASS_PROCVEC,
                    "global_channel_slock");
+    kspinlock_init(&vthread_slock, LOCK_CLASS_PROCVEC, "vthread_slock");
+    vector_set_lock(&vthread_vector, &vthread_slock);
     vector_set_lock(&global_channel_vector, &global_channel_slock);
     kspinlock_init(&channel_gate_slock, LOCK_CLASS_CHAN_GATE,
                    "channel_gate_slock");

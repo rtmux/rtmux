@@ -409,6 +409,8 @@ typedef struct channel_entry {
     uint8_t zero;
     uint16_t flags; /* RTMUX_CHF_* */
     process_t *process;
+    bool bulk_destroy;        /* privileged teardown owns the service channel */
+    unsigned vthread_retries; /* service drain restart watchdog */
     thread_t *destroyer; /* thread that began ChannelDestroy; only it resumes
                           * a flagged channel on a KCALL_RESTART'd call
                           */
@@ -683,6 +685,7 @@ typedef struct thread_entry { /* Also used for vthread_entry */
                                */
             void *reserved;
             uint32_t vtid; /* virtual thread id (index in thread_vector) */
+            unsigned deferred_status; /* vthreads have no register frame */
         } remote;
     } un;
     thread_t *client; /* the client that the server thread works on behalf */

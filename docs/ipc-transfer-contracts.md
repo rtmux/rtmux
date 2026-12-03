@@ -32,6 +32,14 @@ priority and take turns a step at a time.
 
 Not covered, with the reason:
 
+- `match_sender_kind_locked` accepts only real-thread senders. At commit,
+  if a wake was deferred to the sender's claim, the matcher snapshots its
+  saved status and `wake_seq` under the channel lock. After unlocking, it passes
+  both to `force_ready_wait` to end the observed reply wait. A virtual
+  thread's `thread_entry` prefix ends at `SIZEOF_VTHREAD`, before the saved
+  registers and `wake_seq`. Its enclosing `vthread_soul` tracks admitted
+  wakes with `wake_refs`. Retirement defers the free through RCU once those
+  wakes finish. The wake references carry no wait identity.
 - a capability installed for a long send and pinned by a sibling of the receiver
   between two iov entries of the header write-back is not taken back
   (`rtmux_cap_abort` refuses a pinned slot), which needs install-then-publish

@@ -356,10 +356,7 @@ static int inject_net_cred(uint64_t pid, uint64_t coid)
     return ret;
 }
 
-/* NET_VTHREAD: a stopped virtual thread at index vtid, as the service would
- * have one made to act for a remote client's thread. Its soul is the short one
- * (SIZEOF_VTHREAD), and the service channel's destroy frees it.
- */
+/* Publish a stopped virtual sender at the requested service vtid. */
 static int inject_net_vthread(uint64_t pid, uint64_t vtid)
 {
     thread_t *act = get_active_thread(get_cpunum());
@@ -379,7 +376,7 @@ static int inject_net_vthread(uint64_t pid, uint64_t vtid)
     } else if (!(vthp = object_alloc(NULL, &vthread_souls))) {
         ret = ENOMEM;
     } else {
-        memset(vthp, 0, SIZEOF_VTHREAD);
+        memset(vthp, 0, sizeof(struct vthread_soul));
         vthp->type = TYPE_VTHREAD;
         vthp->process = prp;
         vthp->state = STATE_STOPPED;
@@ -388,17 +385,30 @@ static int inject_net_vthread(uint64_t pid, uint64_t vtid)
         vthp->dpp = vthp->orig_dpp = act->dpp;
         vthp->un.remote.vtid = (uint32_t) vtid;
 
-        /* No lock: the remote IPC service's calls and these, one at a time by
-         * contract, are this vector's only mutators.
-         */
-        int at = vector_add_grow(&vthread_vector, vthp, (unsigned) vtid, NULL);
-
-        if (at != (int) vtid) {
-            if (at != -1)
-                (void) vector_rem(&vthread_vector, (unsigned) at);
-            object_free(NULL, &vthread_souls, vthp);
-            ret = EAGAIN;
+        for (;;) {
+            kspinlock_lock(&vthread_slock);
+            if (prp != remote_ipc.prp || !remote_ipc.chp ||
+                __atomic_load_n(&remote_ipc.chp->destroying, __ATOMIC_ACQUIRE))
+                ret = EINVAL;
+            else if (vector_lookup2(&vthread_vector, (unsigned) vtid))
+                ret = EBUSY;
+            else if (vtid < vthread_vector.nentries) {
+                int at = vector_add(&vthread_vector, vthp, (unsigned) vtid);
+                if (at != (int) vtid)
+                    crash(); /* Exact free slot under the writer lock. */
+            } else {
+                kspinlock_unlock(&vthread_slock);
+                if (vector_grow(&vthread_vector, (unsigned) vtid,
+                                &vthread_slock) == 0)
+                    continue;
+                ret = EAGAIN;
+                break;
+            }
+            kspinlock_unlock(&vthread_slock);
+            break;
         }
+        if (ret)
+            object_free(NULL, &vthread_souls, vthp);
     }
     rcu_sched_read_unlock();
     return ret;

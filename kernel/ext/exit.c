@@ -505,7 +505,17 @@ void kext_proc_destroy_chancons(void *data)
         if (chp->type != kap->type_filter)
             continue;
         if (kap->type_filter == TYPE_CHANNEL) {
-            (void) _channel_destroy(prp, (int) i);
+            int rc = _channel_destroy(prp, (int) i);
+            if (rc == EBUSY) {
+                process_unpin(prp);
+                kcall_err(act, rc);
+                return;
+            }
+            if (rc == EAGAIN) {
+                process_unpin(prp);
+                KCALL_RESTART(act);
+                return;
+            }
         } else {
             (void) _connect_detach(prp, (int) (RTMUX_SIDE_CHANNEL | i));
         }

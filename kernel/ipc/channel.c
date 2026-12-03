@@ -8,6 +8,8 @@
 #include <core/globals.h>
 #include <user-slice.h>
 
+static bool service_registering; /* protected by vthread_slock */
+
 /* Create a channel (channel_create kcall).
  *
  * Allocates a channel_t (regular, async, or global), publishes it into the
@@ -164,6 +166,8 @@ retry_add:
     chp->type = TYPE_CHANNEL;
     chp->process = prp;
     chp->destroyer = NULL;
+    chp->vthread_retries = 0;
+    chp->bulk_destroy = false;
     chp->flags = (uint16_t) kap->flags;
     chp->destroying = false;
     chp->match_pins = 0;
@@ -189,7 +193,9 @@ retry_add:
             object_free(prp, souls, chp);
             return EPERM;
         }
-        if (remote_ipc.prp || remote_ipc.chp) {
+        kspinlock_lock(&vthread_slock);
+        if (service_registering || remote_ipc.prp || remote_ipc.chp) {
+            kspinlock_unlock(&vthread_slock);
             kspinlock_unlock(chvec_lock);
             object_free(prp, souls, chp);
             return EAGAIN;
@@ -198,6 +204,8 @@ retry_add:
     /* Add the channel to the channels vector. */
     chid = vector_add(chvec, chp, 1);
     if (chid == -1) {
+        if (kap->flags & RTMUX_FLG_CHF_NET_MSG)
+            kspinlock_unlock(&vthread_slock);
         kspinlock_unlock(chvec_lock);
         if (vector_grow(chvec, 1, chvec_lock) == 0)
             goto retry_add;
@@ -205,12 +213,10 @@ retry_add:
         return EAGAIN;
     }
 
-    /* Registered only once the channel has its slot: a failed add frees it, and
-     * a remote attach must not find it before then.
-     */
+    /* Reserve the identity while channel initialization can still fail. */
     if (kap->flags & RTMUX_FLG_CHF_NET_MSG) {
-        remote_ipc.prp = prp;
-        remote_ipc.chp = chp;
+        service_registering = true;
+        kspinlock_unlock(&vthread_slock);
     }
 
     /* vector_add has now published "chp" — other CPUs can find it via
@@ -250,8 +256,9 @@ retry_add:
                 kspinlock_unlock(&chp->lock);
                 vector_rem(chvec, (unsigned) chid);
                 if (kap->flags & RTMUX_FLG_CHF_NET_MSG) {
-                    remote_ipc.prp = NULL;
-                    remote_ipc.chp = NULL;
+                    kspinlock_lock(&vthread_slock);
+                    service_registering = false;
+                    kspinlock_unlock(&vthread_slock);
                 }
                 kspinlock_unlock(chvec_lock);
                 object_free(prp, souls, chp);
@@ -278,6 +285,13 @@ retry_add:
 
     kspinlock_unlock(&chp->lock);
 
+    if (kap->flags & RTMUX_FLG_CHF_NET_MSG) {
+        kspinlock_lock(&vthread_slock);
+        remote_ipc.prp = prp;
+        remote_ipc.chp = chp;
+        service_registering = false;
+        kspinlock_unlock(&vthread_slock);
+    }
     kspinlock_unlock(chvec_lock);
 
     /* Hand the minted gating cap id back to the creator outside the locks.
@@ -425,6 +439,70 @@ static void chancon_release(process_t *prp,
         connect_soul_free(prp, master);
 }
 
+/* Both channel teardown interfaces use the same drain. The normal destroyer
+ * resumes by thread identity. Bulk teardown runs after exec has removed the
+ * siblings or exit has reaped the last thread, and resumes abandoned slots.
+ */
+static int drain_service_vthreads(channel_t *chp, thread_t *act)
+{
+    kspinlock_lock(&vthread_slock);
+    if (chp != remote_ipc.chp) {
+        kspinlock_unlock(&vthread_slock);
+        return EOK;
+    }
+    unsigned limit = vthread_vector.nentries;
+    kspinlock_unlock(&vthread_slock);
+
+    for (unsigned i = 0; i < limit; ++i) {
+        vthread_t *vthp;
+
+        /* The channel drain owns each flagged slot. Flagging hides the sender
+         * from detach and IPC while reserving its exact slot.
+         */
+        kspinlock_lock(&vthread_slock);
+        vthp = vector_lookup2(&vthread_vector, i);
+        if (vthp)
+            vector_flag(&vthread_vector, i, 1);
+        kspinlock_unlock(&vthread_slock);
+        if (vthp) {
+            atomic_clr(&vthp->flags, RTMUX_FLG_THR_KILLSELF);
+            if (!force_ready(vthp, EINTR | _FORCE_SET_ERROR)) {
+                if (++chp->vthread_retries == 1000000)
+                    crash();
+                return EAGAIN;
+            }
+            kspinlock_lock(&vthread_slock);
+            vthp = vector_rem(&vthread_vector, i);
+            ++service_retire_pins;
+            kspinlock_unlock(&vthread_slock);
+            vthread_retire(vthp);
+        }
+        if (NEED_PREEMPT(act))
+            return EAGAIN;
+    }
+    kspinlock_lock(&vthread_slock);
+    if (service_retire_pins) {
+        kspinlock_unlock(&vthread_slock);
+        return EAGAIN;
+    }
+    kspinlock_unlock(&vthread_slock);
+    return EOK;
+}
+
+/* Real NETCON reply waiters resolve their queue through the service identity.
+ * Both destroy paths drain them before releasing that identity.
+ */
+static void deregister_service(channel_t *chp)
+{
+    kspinlock_lock(&vthread_slock);
+    if (chp == remote_ipc.chp) {
+        CRASHCHECK(service_retire_pins);
+        remote_ipc.prp = NULL;
+        remote_ipc.chp = NULL;
+    }
+    kspinlock_unlock(&vthread_slock);
+}
+
 /* _channel_destroy — internal variant with explicit process pointer. Used by
  * process teardown to destroy channels belonging to a dying process. 'act' is
  * still needed for KSYS_PREEMPT.
@@ -454,16 +532,33 @@ int _channel_destroy(process_t *prp, int chid_arg)
         return EINVAL;
     }
 
+    if (chp->flags & RTMUX_FLG_CHF_NET_MSG) {
+        thread_t *act = get_active_thread(get_cpunum());
+        if (chp->destroyer && chp->destroyer != act) {
+            /* A dying service may have left a flagged channel between kcall
+             * attempts. Its threads are protected by prp->vec_slock. Exec keeps
+             * only the caller blocked on the exec request.
+             */
+            if (chvec != &prp->chancons || chp->bulk_destroy ||
+                (prp->threads.nentries != prp->threads.nfree &&
+                 !(prp->threads.nentries - prp->threads.nfree == 1 &&
+                   prp->exec_thp))) {
+                kspinlock_unlock(chvec_lock);
+                return EBUSY;
+            }
+        }
+        chp->destroyer = act;
+        chp->bulk_destroy = true;
+    }
+
 
     vector_flag(chvec, chid, 1);
     kspinlock_unlock(chvec_lock);
     kspinlock_lock(&chp->lock);
     __atomic_store_n(&chp->destroying, true, __ATOMIC_RELEASE);
     kspinlock_unlock(&chp->lock);
-    if ((prp == remote_ipc.prp) && (chp == remote_ipc.chp)) {
-        remote_ipc.prp = NULL;
-        remote_ipc.chp = NULL;
-    }
+    if (drain_service_vthreads(chp, get_active_thread(get_cpunum())) == EAGAIN)
+        return EAGAIN;
     if (chp == prp->death_chp)
         prp->death_chp = NULL;
     if (chp == prp->sys_chp)
@@ -569,6 +664,7 @@ send_done:
     }
 
     kspinlock_lock(chvec_lock);
+    deregister_service(chp);
     chp = vector_rem(chvec, chid);
     kspinlock_unlock(chvec_lock);
     if (!chp)
@@ -675,42 +771,9 @@ int kdecl ksys_channel_destroy(thread_t *act,
     kspinlock_lock(&chp->lock);
     __atomic_store_n(&chp->destroying, true, __ATOMIC_RELEASE);
     kspinlock_unlock(&chp->lock);
-    /* Check if the remote IPC service is releasing its message channel. */
-    if ((prp == remote_ipc.prp) && (chp == remote_ipc.chp)) {
-        static unsigned retries;
-
-        for (i = 0; i < vthread_vector.nentries; ++i) {
-            vthread_t *vthp;
-
-            vthp = vector_rem(&vthread_vector, i);
-            if (vthp) {
-                unsigned saved_flags;
-                saved_flags = vthp->flags;
-                atomic_clr(&vthp->flags, RTMUX_FLG_THR_KILLSELF);
-                if (!force_ready((thread_t *) (void *) vthp,
-                                 EINTR | _FORCE_SET_ERROR)) {
-                    /* We couldn't force_ready the thread, we must have been in
-                     * the middle of a CONFIG_SMP_MSGOPT message pass. The
-                     * force_ready() call would have invoked
-                     * force_ready_msgxfer() to abort the transfer, so let's get
-                     * out of the kernel and let that be processed. If we
-                     * restart 1 million times without getting out of here,
-                     * something's gone wrong....
-                     */
-                    if (++retries == 1000000)
-                        crash();
-                    vthp->flags = saved_flags;
-                    vector_add(&vthread_vector, vthp, i);
-                    KCALL_RESTART(act);
-                    return ENOERROR;
-                }
-                object_free(NULL, &vthread_souls, vthp);
-            }
-            KSYS_PREEMPT(act, ENOERROR);
-        }
-        retries = 0;
-        remote_ipc.prp = NULL;
-        remote_ipc.chp = NULL;
+    if (drain_service_vthreads(chp, act) == EAGAIN) {
+        KCALL_RESTART(act);
+        return ENOERROR;
     }
     /* Check for destruction of the death channel. */
     if (chp == prp->death_chp) {
@@ -872,6 +935,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
      * half of the publish/unpublish atomic pair.
      */
     kspinlock_lock(chvec_lock);
+    deregister_service(chp);
     chp = vector_rem(chvec, chid);
     kspinlock_unlock(chvec_lock);
     if (!chp) {

@@ -440,6 +440,25 @@ common:
      */
     vec_slocks_lock(prpc, prps);
 
+    /* Remote attach also uses this directory lock. A destroy flags its slot
+     * before releasing the lock, even while the queue identity remains
+     * published for existing reply waiters.
+     */
+    if (remote &&
+        (remote_ipc.prp != prps || remote_ipc.chp != chp ||
+         vector_lookup(&prps->chancons, (unsigned) chp->chid) != chp)) {
+        vec_slocks_unlock(prpc, prps);
+        CONNECT_ATTACH_RETURN(EAGAIN);
+    }
+
+    if (((uint32_t) kap->flags & RTMUX_FLG_COF_NETCON) &&
+        (prpc != remote_ipc.prp || !remote_ipc.chp ||
+         __atomic_load_n(&remote_ipc.chp->destroying, __ATOMIC_ACQUIRE) ||
+         (kap->index & RTMUX_SIDE_CHANNEL) == 0)) {
+        vec_slocks_unlock(prpc, prps);
+        CONNECT_ATTACH_RETURN(EINVAL);
+    }
+
     /* The connection limit, under the client's vec_slock that every counted
      * publication below (and the detach's count) holds, so two attaches cannot
      * both take the last free one. '>' rather than '>=' leaves room for the
@@ -677,15 +696,6 @@ common:
     }
     /* Remote IPC service allocates a place to hold remote process info. */
     if ((uint32_t) kap->flags & RTMUX_FLG_COF_NETCON) {
-        if (prpc != remote_ipc.prp || (kap->index & RTMUX_SIDE_CHANNEL) == 0) {
-            endpoint_cap_revoke_if_present(cop);
-            connect_unreserve(cop);
-            vector_rem(&prps->chancons, (unsigned) scoid);
-            vector_rem(newvec, (unsigned) coid);
-            vec_slocks_unlock(prpc, prps);
-            object_free(prpc, &connect_souls, cop);
-            CONNECT_ATTACH_RETURN(EINVAL);
-        }
         cop->flags |= COF_NETCON;
         cop->un.remote.coid = (uint32_t) coid;
         cop->un.remote.key = 0; /* no msg_key_data secret yet */
@@ -876,41 +886,57 @@ int kdecl ksys_connect_detach(thread_t *act,
         unsigned prio;
         thread_t *thp;
 
-        for (i = 0; i < vthread_vector.nentries; ++i) {
+        unsigned limit =
+            __atomic_load_n(&vthread_vector.nentries, __ATOMIC_ACQUIRE);
+        for (i = 0; (unsigned) i < limit; ++i) {
             vthread_t *vthp;
-            connect_t *cop1;
 
             KSYS_PREEMPT(act, ENOERROR);
-
+            kspinlock_lock(&vthread_slock);
+            if (remote_ipc.prp != act->process || !remote_ipc.chp ||
+                __atomic_load_n(&remote_ipc.chp->destroying,
+                                __ATOMIC_ACQUIRE)) {
+                kspinlock_unlock(&vthread_slock);
+                break; /* The destroying service owns its remaining slots. */
+            }
             vthp = vector_lookup(&vthread_vector, (unsigned) i);
+            if (vthp && vthp->args.ms.coid == kap->coid &&
+                (vthp->state == STATE_SEND || vthp->state == STATE_REPLY)) {
+                connect_t *blocked = vthp->blocked_on;
+                if (blocked == cop ||
+                    (blocked && (blocked->flags & COF_VCONNECT) &&
+                     blocked->un.lcl.cop == cop)) {
+                    vthp = vector_rem(&vthread_vector, (unsigned) i);
+                    ++service_retire_pins;
+                } else
+                    vthp = NULL;
+            } else {
+                vthp = NULL;
+            }
+            kspinlock_unlock(&vthread_slock);
             if (!vthp)
                 continue;
-            if (vthp->args.ms.coid != kap->coid)
-                continue;
-            switch (vthp->state) {
-            case STATE_SEND:
-            case STATE_REPLY:
-                break;
-            default:
-                continue;
-            }
-            cop1 = vthp->blocked_on;
-            if (cop1 != cop) {
-                if (!(cop1->flags & COF_VCONNECT))
-                    continue;
-                if (cop1->un.lcl.cop != cop)
-                    continue;
-            }
-            vector_rem(&vthread_vector, (unsigned) i);
-            if (force_ready((thread_t *) (void *) vthp, EBADF)) {
-                object_free(NULL, &vthread_souls, vthp);
-            }
+            /* Removal transfers retirement to the completing wake or replay. */
+            atomic_clr(&vthp->flags, RTMUX_FLG_THR_KILLSELF);
+            force_ready(vthp, EBADF | _FORCE_RETIRE_VTHREAD | _FORCE_SET_ERROR);
         }
 
         /* Connect detach notification for the remote IPC service. */
-        if ((act->process == remote_ipc.prp) &&
-            ((cop->channel && cop->channel->process != remote_ipc.prp) ||
-             (cop->scoid != coid))) {
+        channel_t *service = NULL;
+        kspinlock_lock(&vthread_slock);
+        if (act->process == remote_ipc.prp && remote_ipc.chp &&
+            !__atomic_load_n(&remote_ipc.chp->destroying, __ATOMIC_ACQUIRE) &&
+            ((cop->channel && cop->channel->process != act->process) ||
+             cop->scoid != coid)) {
+            service = remote_ipc.chp;
+            ++service_retire_pins;
+        }
+        kspinlock_unlock(&vthread_slock);
+
+        /* Once admission closes, channel destruction drains the service's real
+         * NETCON reply waiters while the queue identity is still live.
+         */
+        if (service) {
             prio = act->priority;
             if (cop->channel) {
                 for (i = 0; i < cop->channel->process->threads.nentries; ++i) {
@@ -925,11 +951,11 @@ int kdecl ksys_connect_detach(thread_t *act,
                     }
                 }
             }
-            if (remote_ipc.chp) {
-                notification_deliver(remote_ipc.chp, prio,
-                                     _NOTIFICATION_CODE_NET_DETACH, kap->coid,
-                                     0, 0, NULL);
-            }
+            notification_deliver(service, prio, _NOTIFICATION_CODE_NET_DETACH,
+                                 kap->coid, 0, 0, NULL);
+            kspinlock_lock(&vthread_slock);
+            --service_retire_pins;
+            kspinlock_unlock(&vthread_slock);
         }
     }
 

@@ -731,9 +731,9 @@ static enum match_kind match_sender_kind_locked(const thread_t *snd)
 
     /* A thread's local send (STATE_SEND), or the remote IPC thread's send of a
      * buffered message to a local channel (STATE_NET_SEND, remote_ipc_msg),
-     * which the receive path takes alike. A virtual thread's is not taken here:
-     * nothing creates one (ksys_msg_sendv), and its soul has no wake count and
-     * no lifetime the match could hold it by.
+     * which the receive path takes alike. A virtual thread's wake reference
+     * protects its allocation during retirement. The deferred matcher wake
+     * needs the real thread's saved status and reply-wait sequence.
      */
     if (TYPE_MASK(snd->type) != TYPE_THREAD ||
         (snd->state != STATE_SEND && snd->state != STATE_NET_SEND) ||
@@ -909,6 +909,12 @@ static void match_commit_locked(channel_t *chp,
     bool deferred;
     unsigned deferred_status = 0;
     uint32_t deferred_seq = 0;
+
+    /* Both the buffered match and the copier take their sender from
+     * match_sender_kind_locked. The deferred wake below uses its real-thread
+     * status register and reply-wait sequence.
+     */
+    CRASHCHECK(TYPE_MASK(snd->type) != TYPE_THREAD);
 
     /* The exchange in one window, as the receive path makes it: the sender from
      * the send queue to the reply queue, the receiver off its queue with no
@@ -3906,7 +3912,7 @@ restart_recv:
         deferred = (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) != 0;
         if (deferred) {
             ITF_CLR(thp, RTMUX_ITF_MSG_FORCE_RDY);
-            deferred_status = (unsigned) KSTATUS(thp);
+            deferred_status = msg_deferred_status(thp);
             if (TYPE_MASK(thp->type) != TYPE_VTHREAD) /* a soul has no count */
                 deferred_seq = thread_wake_seq(thp);
         }

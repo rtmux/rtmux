@@ -153,6 +153,9 @@ extern rcu_t connobj_rcu;
 EXT vector_t query_vector;
 EXT vector_t soul_vector;
 EXT vector_t vthread_vector;
+EXT kspinlock_t vthread_slock;
+/* Unlinked souls, active detach notifications and sends using the service. */
+EXT unsigned service_retire_pins; /* protected by vthread_slock */
 EXT vector_t global_channel_vector;
 EXT credential_t *credential_list;
 EXT limits_t *limits_list;
@@ -491,7 +494,13 @@ EXT soul_t syncevent_souls
 EXT soul_t fpu_souls INITSOUL(0, sizeof(FPU_REGISTERS), 4, 0, FPUDATA_ALIGN);
 EXT soul_t credential_souls INITSOUL(0, sizeof(credential_t), 4, 0, 0);
 EXT soul_t limits_souls INITSOUL(0, sizeof(limits_t), 4, 0, 0);
-EXT soul_t vthread_souls INITSOUL(0, SIZEOF_VTHREAD, 4, 0, 0);
+/* Keep the callback outside the prefix exposed by object queries. */
+struct vthread_soul {
+    _Alignas(thread_t) unsigned char thread[SIZEOF_VTHREAD];
+    unsigned wake_refs; /* high bit closes admission after unlink */
+    struct rcu_head rcu;
+};
+EXT soul_t vthread_souls INITSOUL(0, sizeof(struct vthread_soul), 4, 0, 0);
 EXT soul_t debug_souls INITSOUL(0, sizeof(debug_t), 1, 0, 0);
 EXT soul_t breakpt_souls INITSOUL(0, sizeof(breakpoint_t), 1, SOUL_CRITICAL, 0);
 EXT soul_t ssinfo_souls INITSOUL(0, sizeof(sched_info_t), 1, 0, 0);
