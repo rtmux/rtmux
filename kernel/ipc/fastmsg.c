@@ -1348,14 +1348,18 @@ enum {
  * flag read under it is read with an acquire load.
  */
 static kspinlock_t msg_copy_slock;
-static thread_t *msg_copier;                /* set once, by its first call */
-static thread_t *msg_copy_head[NUM_PRI];    /* buckets of receivers */
-static thread_t **msg_copy_tail[NUM_PRI];   /* the link after the last job */
-static thread_t **msg_copy_utail[NUM_PRI];  /* the link after the last urgent */
+#ifdef MSG_COPY_JOBS
+static thread_t *msg_copier; /* set once, by its first call */
+#endif
+static thread_t *msg_copy_head[NUM_PRI];   /* buckets of receivers */
+static thread_t **msg_copy_tail[NUM_PRI];  /* the link after the last job */
+static thread_t **msg_copy_utail[NUM_PRI]; /* the link after the last urgent */
+#ifdef MSG_COPY_JOBS
 static uint64_t msg_copy_map[NUM_PRI / 64]; /* the nonempty buckets */
 static thread_t *msg_copy_running;          /* the job in a step, if any */
 static bool msg_copier_parked;              /* it waits for a job */
 static uint32_t msg_copier_park_seq;        /* the wait it parked in */
+#endif
 
 _Static_assert(NUM_PRI % 64 == 0, "the bucket map is whole words");
 

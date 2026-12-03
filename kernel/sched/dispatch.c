@@ -2850,12 +2850,13 @@ static void rdecl ready_default(thread_t *thp)
     thp->link3_link.next = NULL;
     thp->link3_link.prev = NULL;
 
+    act = get_active_thread(get_cpunum());
 #if CONFIG_PROCESSORS_MAX <= 1
-    SS_CHECK_EXPIRY(get_active_thread(get_cpunum()));
+    if (act)
+        SS_CHECK_EXPIRY(act);
 #endif
 
     /* If new thread is higher priority we make it active */
-    act = get_active_thread(get_cpunum());
     if (!act) {
         /* Set the activation time, clear the consumed, as the path below does
          * for a hart with an active thread.

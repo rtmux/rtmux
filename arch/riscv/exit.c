@@ -186,9 +186,7 @@ void __kernel_restore_kernel_pc_on_u_return(CPU_REGISTERS *regs)
 }
 
 /* num_processors is set in syspage_init(). */
-#if CONFIG_PROCESSORS_MAX > 1
 unsigned num_processors;
-#endif
 
 /* __kernel_restore — assembly function in entry.S Restores all GPRs from
  * CPU_REGISTERS and srets to the thread. Never returns.

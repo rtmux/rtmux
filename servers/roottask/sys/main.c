@@ -99,8 +99,11 @@ static void *root_msg_copier_thread(void *arg)
 
     (void) arg;
     atomic_store(&root_msg_copier_state, rc);
-    if (rc != EOK)
+    if (rc != EOK) {
+        /* Threads made with __thread_create have no return trampoline. */
+        (void) thread_destroy_r(0, -1, NULL);
         return NULL;
+    }
     for (;;)
         (void) syscall_priv(__KSYS_PRIV_MSG_COPY, NULL);
     return NULL;

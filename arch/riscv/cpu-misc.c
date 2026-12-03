@@ -274,7 +274,7 @@ unsigned cpu_start_others(uintptr_t start)
     if (CPU_VADDR_IN_RANGE(start))
         start = CPU_V2P(start);
 
-    for (unsigned i = 0; i < num_processors; i++) {
+    for (unsigned i = 0; i < num_processors && i < PROCESSORS_MAX; i++) {
         if (i == get_cpunum())
             continue;
 #ifdef CONFIG_DEBUG_INJECT

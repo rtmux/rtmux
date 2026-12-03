@@ -523,14 +523,9 @@ EXT int need_to_run_cpu INIT1(-1);
 EXT void *kcallptr;
 /* alives[] now lives at pcpu_array[hart].pc_alive */
 
-/* clockcycles_offset[] now lives at pcpu_array[hart].pc_clockcycles_offset */
-#if CONFIG_PROCESSORS_MAX > 1
-
-/* ipicmds[] now lives at pcpu_array[hart].pc_ipicmds */
+/* clockcycles_offset[] and ipicmds[] live in the per-hart pcpu. */
 EXT intrspin_t intr_slock;
 EXT intrspin_t clock_slock;
-
-#endif
 
 
 /* Prototypes for external declarations */

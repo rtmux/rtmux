@@ -86,8 +86,6 @@
 
 #define INKERNEL_BITS_SHIFT 8
 
-#if CONFIG_PROCESSORS_MAX > 1
-
 /* get_cpunum — return the logical CPU number of the CPU we are running on.
  *
  * A dense index in 0..num_processors-1, with the boot hart at 0. Every per-CPU
@@ -206,8 +204,6 @@ static inline bool in_kernel_context(void)
 {
     return in_kcall_get_self() != 0;
 }
-
-#endif /* SMP */
 
 #if !defined(RISCV_CAUSE2SIGMAP_CONST)
 #define RISCV_CAUSE2SIGMAP_CONST const
