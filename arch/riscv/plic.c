@@ -66,6 +66,24 @@ void plic_init(void)
         plic_owner_hart[i] = PLIC_NO_OWNER;
     }
 
+    /* No PLIC in the device tree (e.g. SpacemiT K3, which has APLIC + IMSIC),
+     * or CONFIG_RISCV_PLIC off: leave external interrupts off. plic_inithart()
+     * then clears SIE.SEIE on every hart, so plic_claim() and
+     * plic_complete() are never reached, and init_intrinfo() registers no PLIC
+     * vectors, so an interrupt attach, mask or unmask fails with EINVAL and the
+     * mask/unmask callbacks are never called.
+     */
+    if (!plic_base) {
+#ifdef CONFIG_RISCV_PLIC
+        kprintf("plic_init: no PLIC in the device tree, external interrupts "
+                "disabled\n");
+#else
+        kprintf("plic_init: the configured machine has no PLIC, external "
+                "interrupts disabled\n");
+#endif
+        return;
+    }
+
     for (int i = 1; i < PLIC_NUM_SOURCES; i++)
         *PLIC_REG(PLIC_OFF_PRIORITY + i * 4) = 1;
 
@@ -75,13 +93,20 @@ void plic_init(void)
 /* plic_inithart — per-hart PLIC initialization.
  *
  * Sets the S-mode priority threshold to 0 (accept all priorities >= 1) and
- * enables the SIE_SEIE bit so external interrupts are delivered.
+ * enables the SIE_SEIE bit so external interrupts are delivered. Without a PLIC
+ * (see plic_init) it clears SIE_SEIE instead, so this is the one place that
+ * decides SEIE; cpu_idle() carries the bit through.
  *
  * Note: individual interrupt sources are enabled/disabled by the intrinfo
  * mask/unmask callbacks, not here.
  */
 void plic_inithart(void)
 {
+    if (!plic_base) {
+        w_sie(r_sie() & ~SIE_SEIE); /* no PLIC: keep SIE.SEIE clear */
+        return;
+    }
+
     unsigned hart = get_cpunum();
 
     /* Accept all interrupt priorities */

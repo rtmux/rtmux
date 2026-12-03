@@ -666,6 +666,9 @@ Options:
                     fdt-cpu-status (disables cpu@1 in the QEMU DTB, once with
                     status before mmu-type and once after, and requires the
                     kernel to withhold that hart yet pass irq-notify),
+                    no-plic (QEMU virt with aia=aplic-imsic, which has no PLIC;
+                    the kernel must say so and start init, and dev-nvme's
+                    interrupt attach must fail with EINVAL),
                     interactive-smoke, boot,
                     lkl-host-selftest, lkl-fsd-crash, lkl-fsd-tree,
                     lkl-fsd-tree-split (pins lkl-measure load to CPU1 and the
@@ -2218,6 +2221,21 @@ case "$MODE" in
             exit 2
         fi
         ;;
+    no-plic)
+
+        # AIA (APLIC + IMSIC) instead of a PLIC, as on the SpacemiT K3. The
+        # kernel must run without external interrupts and start init. With no
+        # interrupt vectors dev-nvme cannot attach its IRQ, so /usr is
+        # unavailable; an attach that succeeds would wait forever instead.
+        BEGIN_MARKER='Boot command line:'
+        PASS_MARKER='*** /usr unavailable'
+        FAIL_MARKER='dev-nvme: using interrupt mode'
+        MODE_ARG=''
+        append_qemu_machine_opt aia=aplic-imsic
+        [ -n "${CPUS:-}" ] || CPUS=2
+        export CPUS
+        [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
+        ;;
     lkl-iommu-sys-probe)
         BEGIN_MARKER="RTMux ${MODE}: BEGIN"
         PASS_MARKER="RTMux ${MODE}: PASS"
@@ -2410,6 +2428,12 @@ BAD_RE="$RTMUX_BAD_RE"
 # themselves.
 if [ "$MODE" = "smp-ap-crash-early" ] || [ "$MODE" = "startup-crash" ]; then
     BAD_RE="$RTMUX_FATAL_RE|$RTMUX_SETUP_RE"
+fi
+
+# no-plic expects /usr to be unavailable; a crash or an unresolved symbol still
+# fails it.
+if [ "$MODE" = "no-plic" ]; then
+    BAD_RE="$RTMUX_CRASH_RE|$RTMUX_SYMBOL_RE"
 fi
 
 # spawn-storm --procs measures teardown cost, which only an instrumented kernel
@@ -3765,6 +3789,15 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         check_smp_bringup "$log" || return 1
         ;;
     esac
+
+    if [ "$MODE" = "no-plic" ]; then
+        require_log_patterns "$log" "PLIC-less boot" \
+            'init_intrinfo: timer\(base=[0-9]+,n=1\), no PLIC' \
+            'plic_init: (no PLIC in the device tree|the configured machine has no PLIC), external interrupts disabled' \
+            "smp: ${CPUS} harts online[[:space:]]*$" \
+            '\[ Welcome to RTMux \]' \
+            'dev-nvme: interrupt_attach_thread\(vector=[0-9]+\) failed: Invalid argument' || return 1
+    fi
 
     if [ "$MODE" = "startup-crash" ]; then
         require_log_patterns "$log" "startup crash dump" \

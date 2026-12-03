@@ -576,8 +576,10 @@ void cpu_idle(unsigned cpu)
     __atomic_or_fetch(&online_cpu_mask, 1ULL << cpu, __ATOMIC_RELEASE);
     __atomic_store_n(&pcpu_array[cpu].pc_alive, true, __ATOMIC_RELEASE);
 
-    /* Set PLIC threshold to 0 so this hart can receive external interrupts.
-     * Must be done per-hart.
+    /* Per hart: with a PLIC, set its threshold to 0 and set SIE.SEIE so this
+     * hart receives external interrupts; without one (plic_base == 0), clear
+     * SIE.SEIE. The w_sie() below leaves SEIE as this call put it, and the
+     * check after it crashes if SEIE is set without a PLIC.
      */
     {
         extern void plic_inithart(void);
@@ -588,8 +590,11 @@ void cpu_idle(unsigned cpu)
      * DISABLED (sstatus.SIE=0) except inside wfi — enabling interrupts while
      * spinning in acquire_kernel() or while setting up actives[] causes trap
      * handler re-entry on the same kernel stack, corrupting the stack frame.
+     * SEIE is set or cleared by plic_inithart() above.
      */
-    w_sie(r_sie() | SIE_SSIE | SIE_SEIE | (kopt.disable_timer ? 0 : SIE_STIE));
+    w_sie(r_sie() | SIE_SSIE | (kopt.disable_timer ? 0 : SIE_STIE));
+    if (!plic_base && (r_sie() & SIE_SEIE))
+        crash("cpu %u: SIE.SEIE set without a PLIC", cpu);
 
     for (;;) {
         /* SIE stays off in this loop except across the wfi window below (see

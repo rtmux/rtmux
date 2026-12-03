@@ -64,6 +64,7 @@ logger-restart
 monotonic-time
 mutex-uncontended
 mutex-wake
+no-plic
 opts-pse51
 pci-nvme-smoke
 pi-inversion-xfail

@@ -6,7 +6,8 @@
  *
  * Two interrupt controllers: [0] Timer — S-mode timer interrupt (scause
  * cause=5), 1 vector [1] PLIC — external device interrupts (scause cause=9),
- * 128 vectors PLIC IRQ N maps to interrupt level (32 + N)
+ * 128 vectors PLIC IRQ N maps to interrupt level (32 + N). Without a PLIC in
+ * the device tree only [0] is registered.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -175,15 +176,20 @@ static int riscv_plic_unmask(struct syspage_entry *sp, int irq)
  */
 #define KVA(fn) ((typeof(fn) *) ((uintptr_t) (fn) | KERNEL_VIRT_BASE))
 
-/* Populate the syspage intrinfo section with the timer and PLIC
- * interrupt-controller entries and their mask/unmask callbacks.
+/* Populate the syspage intrinfo section with the timer and, when the device
+ * tree has one, the PLIC interrupt-controller entries and their mask/unmask
+ * callbacks.
  */
 void init_intrinfo()
 {
-    /* Allocate space for 2 intrinfo entries: timer + PLIC */
-    set_syspage_section(&lsp.intrinfo, 2 * sizeof(struct intrinfo_entry));
+    /* Two entries, timer + PLIC, or only the timer when the device tree has no
+     * PLIC: its vectors then do not exist, and interrupt_attach_thread() on one
+     * fails with EINVAL instead of waiting for an interrupt that never comes.
+     */
+    unsigned n = plic_base ? 2 : 1;
+    set_syspage_section(&lsp.intrinfo, n * sizeof(struct intrinfo_entry));
     struct intrinfo_entry *iip = lsp.intrinfo.p;
-    memset(iip, 0, 2 * sizeof(*iip));
+    memset(iip, 0, n * sizeof(*iip));
 
     /* [0] Timer interrupt */
     iip[0].vector_base = 5;
@@ -191,6 +197,12 @@ void init_intrinfo()
     iip[0].cascade_vector = ~0U;
     iip[0].mask = KVA(riscv_timer_mask);
     iip[0].unmask = KVA(riscv_timer_unmask);
+
+    if (!plic_base) {
+        LOGF_I("%s: timer(base=%u,n=%u), no PLIC\n", __func__,
+               iip[0].vector_base, iip[0].num_vectors);
+        return;
+    }
 
     /* [1] PLIC — external device interrupts */
     iip[1].vector_base = PLIC_VECTOR_BASE;

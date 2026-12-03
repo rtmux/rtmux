@@ -685,10 +685,15 @@ static void handle_property_early(const char *node,
         if (!strncmp(node, "plic@", 5) ||
             !strncmp(node, "interrupt-controller@", 21))
     {
+        /* On a machine without RISCV_PLIC a PLIC node is never adopted, so
+         * plic_base stays 0 and the kernel boots as on a platform without one.
+         */
+#ifdef CONFIG_RISCV_PLIC
         if (!strcmp(prop, "compatible") && datalen > 0) {
             node_is_plic = (compat_match(data, datalen, "sifive,plic", 11) ||
                             compat_match(data, datalen, "riscv,plic", 10));
         }
+#endif
         if (!strcmp(prop, "reg") && datalen >= 16) {
             uint32_t *cells = data;
             pending_plic_base = ((uint64_t) ENDIAN_RET32(cells[0]) << 32) |

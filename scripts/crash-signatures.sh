@@ -12,13 +12,16 @@
 #                   LKL kernel's panic.
 #   RTMUX_FATAL_RE  the part of RTMUX_CRASH_RE printed outside a crash dump
 #                   (for a mode that crashes on purpose and checks its dump).
-#   RTMUX_SETUP_RE  init's rescue banner and the dynamic loader's unresolved
-#                   symbol.
-#   RTMUX_BAD_RE    both.
+#   RTMUX_USR_RE    init's rescue banner when /usr cannot be mounted.
+#   RTMUX_SYMBOL_RE the dynamic loader's unresolved symbol.
+#   RTMUX_SETUP_RE  both of the above.
+#   RTMUX_BAD_RE    RTMUX_CRASH_RE and RTMUX_SETUP_RE.
 
 RTMUX_FATAL_RE='FATAL[: ]|Kernel panic|panic:|FREED-ACTIVE|__kernel_restore bad ptr'
 RTMUX_CRASH_RE="=== CRASH DUMP ===|RT:CRASH|lkl-host: panic|$RTMUX_FATAL_RE"
-RTMUX_SETUP_RE='/usr unavailable|Undefined symbol'
+RTMUX_USR_RE='/usr unavailable'
+RTMUX_SYMBOL_RE='Undefined symbol'
+RTMUX_SETUP_RE="$RTMUX_USR_RE|$RTMUX_SYMBOL_RE"
 RTMUX_BAD_RE="$RTMUX_CRASH_RE|$RTMUX_SETUP_RE"
 
 # crash_signature_report LOG RE: print the first and the last lines of LOG
