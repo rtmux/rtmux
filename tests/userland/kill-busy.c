@@ -1136,20 +1136,33 @@ static void kb_kill_file_map(const struct kb_file_case *fc)
                                  : "--file-map-child",
                         NULL};
     char *idle_argv[] = {"syscall_testing", "--slow-reap-child", NULL};
+    char *ack_argv[] = {"syscall_testing", "--exec-ack-child", NULL};
     char pidarg[16], c, detail[384];
     char *peer_argv[] = {"syscall_testing", "--peer-map-child", pidarg,
                          shared ? "shared" : NULL, NULL};
     char *tell_argv[] = {"syscall_testing", "--peer-map-child", pidarg, "tell",
                          NULL};
-    pid_t server, victim = -1, mapper[2] = {-1, -1};
-    int rd = -1, mrd = -1, vrd = -1, status = 0, mstatus = 0, reaped = 0, kill_rc = -1;
+    pid_t server = -1, victim = -1, mapper[2] = {-1, -1}, image = -1;
+    int rd = -1, mrd = -1, vrd = -1, ird = -1, status = 0, mstatus = 0,
+        reaped = 0, kill_rc = -1;
     uint64_t t0, t_wait = 0, kill_ns = 0, waited = 0, gone_ns = 0;
     long conn0 = -1, obj0 = -1, conn = -1, obj = -1;
     bool gone = false, checked = false;
 
+    /* The image the victim execs stays mapped while the victim lives, and
+     * processes running one image share its mapped-file object. Where no
+     * process runs /bin/syscall_testing yet (the suite run from /usr), the
+     * victim would add that object itself, so an idle process holds it from
+     * before the first reading.
+     */
+    if (fc->exec && ((image = kb_spawn_piped(ack_argv, &ird)) == -1 ||
+                     !kb_read_byte(ird, &c, KILL_FILE_WAIT_NS) || c != 'X')) {
+        test_fail(name, "the idle copy of the new image did not start");
+        goto out;
+    }
     if (fc->gauges && kb_file_gauges_settled(&conn0, &obj0) != 0) {
         test_fail(name, "/sys/kstats unreadable or not settling");
-        return;
+        goto out;
     }
     server = kb_spawn_piped(server_argv, &rd);
     if (server == -1 || !kb_read_byte(rd, &c, KILL_FILE_WAIT_NS) || c != 'R') {
@@ -1364,6 +1377,10 @@ out:
         printf("  INFO  %s: %s\n", name, detail);
         test_fail(name, detail);
     }
+    if (image != -1)
+        kb_kill_gone(image);
+    if (ird != -1)
+        (void) close(ird);
 }
 
 static volatile sig_atomic_t kf_slot_go;
