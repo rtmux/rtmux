@@ -86,7 +86,8 @@ static bool sigevent_unblock(const struct sigevent *evp,
          * an older sequence means the sleep this timer was for has ended
          * already.
          */
-        if (!thread_wake_claim(thp, seq))
+        if (!thread_wake_claim_blocked(thp, seq, STATE_NANOSLEEP,
+                                       THREAD_WAIT_SLEEP))
             return false;
         ready(thp);
     } else {

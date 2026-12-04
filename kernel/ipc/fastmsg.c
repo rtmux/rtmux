@@ -1679,7 +1679,7 @@ static void msg_copy_publish(thread_t *rcv)
                RTMUX_ITF_WAIT_PENDING)
             __asm__ volatile("" ::: "memory");
         cpu_smp_mb();
-        if (thread_wake_claim(copier, seq))
+        if (thread_wake_claim(copier, seq, THREAD_WAIT_COPIER))
             ready(copier);
     }
 #else
@@ -1878,7 +1878,7 @@ static thread_t *msg_copy_take(thread_t *act)
     if (rcv)
         return rcv;
     SETKSTATUS(act, EOK);
-    thread_wake_open(act); /* one waker may now end this wait */
+    thread_wake_open(act, THREAD_WAIT_COPIER); /* one waker may now end it */
     unready(act, STATE_INTR);
     cpu_smp_mb();
     ITF_CLR(act, RTMUX_ITF_WAIT_PENDING);

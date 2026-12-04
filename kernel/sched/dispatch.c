@@ -1602,6 +1602,7 @@ static int force_ready_body(thread_t *thp,
                             bool owned)
 {
     uint32_t wait_seq, retry_seq;
+    uint8_t seen; /* the state the switch below went by */
 
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
 #ifndef NDEBUG
@@ -1669,7 +1670,8 @@ reread_state:
     (void) owned;
     CRASHCHECK(owned && thp->state != STATE_SEND &&
                thp->state != STATE_NET_SEND && thp->state != STATE_RECEIVE);
-    switch (thp->state) {
+    seen = thp->state;
+    switch (seen) {
     case STATE_READY:
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
         if (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) {
@@ -2328,23 +2330,35 @@ reread_state:
         break;
     }
 
-    case STATE_SIGSUSPEND:
-    case STATE_SIGWAITINFO:
+    /* No lock decides who ends the lockless waits: claim the wait of the kind
+     * the state names, or leave it to the waker that did (thread_wake_claim).
+     * That waker is in the kernel and readies the thread within its own path. A
+     * caller naming a wait (force_ready_wait) ends only that one. Any other
+     * wants the thread awake whatever wait it is in: it leaves the thread only
+     * while the state this call went by still reads and the wait of that count
+     * is closed (thread_wake_taken). Otherwise it looks again, also at a wait
+     * that was open but not yet published when the claim was tried.
+     */
     case STATE_NANOSLEEP:
-    case STATE_INTR:
-        /* No lock decides who ends these waits: claim this one, or leave it to
-         * the waker that did (thread_wake_claim). That waker is in the kernel
-         * and readies the thread within its own path. A caller naming a wait
-         * (force_ready_wait) ends only that one. Any other wants the thread
-         * awake whatever wait it is in: if it lost because the thread has since
-         * moved on to another wait, look again.
-         */
-        if (thread_wake_claim(thp, wait_seq))
+        if (thread_wake_claim_blocked(thp, wait_seq, STATE_NANOSLEEP,
+                                      THREAD_WAIT_SLEEP))
             break;
-        if (seq || thread_wake_seq(thp) == wait_seq)
+        goto claim_lost;
+
+    case STATE_INTR:
+        if (thread_wake_claim_blocked(thp, wait_seq, STATE_INTR,
+                                      THREAD_WAIT_INTR) ||
+            thread_wake_claim_blocked(thp, wait_seq, STATE_INTR,
+                                      THREAD_WAIT_COPIER))
+            break;
+        /* fall through */
+    case STATE_SIGSUSPEND:
+    case STATE_SIGWAITINFO: /* no path opens a wait of these two states */
+    claim_lost:
+        if (seq || (__atomic_load_n(&thp->state, __ATOMIC_ACQUIRE) == seen &&
+                    thread_wake_taken(thp, wait_seq)))
             goto success;
         goto reread_state;
-        break;
 
     default:
         crash();
@@ -2505,7 +2519,7 @@ static unsigned block_take_pending(thread_t *ist)
           RTMUX_FLG_THR_INTR_PENDING))
         return 0;
     inject_take_race(ist, TAKE_RACE_SEEN);
-    if (!thread_wake_claim(ist, thread_wake_seq(ist)))
+    if (!thread_wake_claim(ist, thread_wake_seq(ist), THREAD_WAIT_INTR))
         return 0;
     inject_take_race(ist, TAKE_RACE_CLAIMED);
     while (!(mark = intr_take_pending(ist)))

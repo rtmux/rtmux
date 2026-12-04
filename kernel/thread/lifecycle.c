@@ -34,12 +34,11 @@ static void thread_recycle_reset(thread_t *thp)
     memset(thp, 0, __builtin_offsetof(thread_t, real_priority));
     thp->state = STATE_DEAD;
 
-    /* wake_seq survives recycling; keep its claim closed until the new thread
-     * opens its first lockless wait (thread_wake_open), so a late waker of the
-     * old one cannot claim it.
+    /* wake_seq survives recycling; no lockless wait is open until the new
+     * thread opens its first (thread_wake_open), so a late waker of the old one
+     * claims nothing.
      */
-    __atomic_store_n(&thp->wake_claimed, thread_wake_seq(thp),
-                     __ATOMIC_RELAXED);
+    __atomic_store_n(&thp->wake_token, 0, __ATOMIC_RELAXED);
     thp->reserved_word = 0;
     thp->runcpu = 0;
     thp->internal_flags = 0;

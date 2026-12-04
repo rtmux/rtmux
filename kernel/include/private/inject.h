@@ -150,6 +150,19 @@
  */
 #define INJECT_OP_BUSY_SETTLE 210
 
+/* WAKE_CLAIM(pid, tid << 32 | kind): claim the open lockless wait of thread tid
+ * (as pthread_t) of pid, at its current wake count, as a waker of a wait of
+ * kind (INJECT_WAKE_*) would once it had seen the thread blocked, and ready the
+ * thread when the claim wins: EOK. EBUSY when it is refused, as for a kind
+ * other than the one the thread opened; ESRCH for no such thread, EAGAIN for
+ * one in no lockless wait. A waker that read a state left from another kind of
+ * wait comes with the count of this one, which the claim must not accept.
+ */
+#define INJECT_OP_WAKE_CLAIM 220
+#define INJECT_WAKE_SLEEP 1
+#define INJECT_WAKE_INTR 2
+#define INJECT_WAKE_COPIER 3
+
 /* FIRE_IST(pid, id): deliver one interrupt of interrupt attachment id of
  * process pid to its thread, as the dispatch of its source would, without the
  * mask and claim of a real source: EOK, or ESRCH for no such attachment. A test

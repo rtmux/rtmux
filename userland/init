@@ -258,6 +258,8 @@ if test "$rtmux_run" = "debug-inject"; then
     # the woken thread alone.
     stage suite --condvar-interrupt-stale
     stage suite --wait-rewait
+    # A waker of one kind of lockless wait must not claim another kind.
+    stage suite --wake-kind
     # A timer fire held past the end of its sleep must not end the next one.
     stage suite --timer-fire-stale
     # A settime of a timer another settime holds off the wheel must wait.

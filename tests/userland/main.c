@@ -1994,6 +1994,12 @@ int main(int argc, char *argv[])
             test_skip("wait_rewait", "two harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--wake-kind")) {
+        printf("[wake_kind]\n");
+        if (wake_kind_claim() == TC_EXIT_SKIP)
+            test_skip("wake_kind", "fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--timer-fire-stale")) {
         printf("[timer_fire_stale]\n");
         if (timer_fire_stale() == TC_EXIT_SKIP)

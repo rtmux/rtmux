@@ -181,6 +181,7 @@ int mutex_handoff_loan(void);
 int mutex_waiting_withdrawn(void);
 int condvar_interrupt_stale(void);
 int wait_rewait(void);
+int wake_kind_claim(void);
 int timer_fire_stale(void);
 int timer_settime_window(void);
 int timer_destroy_window(void);

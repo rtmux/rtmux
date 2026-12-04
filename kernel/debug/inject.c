@@ -66,7 +66,8 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_IRQ_HEIR_PASSED || op == INJECT_OP_VALID_THP ||
            op == INJECT_OP_POISON_PROCESS || op == INJECT_OP_STALL_REMOTE_PIN ||
            op == INJECT_OP_SOUL_GROW_CHECK ||
-           op == INJECT_OP_COPIER_HOLD_INFO || op == INJECT_OP_TAKE_RACE;
+           op == INJECT_OP_COPIER_HOLD_INFO || op == INJECT_OP_WAKE_CLAIM ||
+           op == INJECT_OP_TAKE_RACE;
 }
 
 atomic_ullong inject_spin_state;
@@ -615,6 +616,48 @@ static int inject_pin_count(uint64_t pid, uint64_t arg)
         kspinlock_unlock(&prp->vec_slock);
     }
     rcu_sched_read_unlock();
+    return ret;
+}
+
+/* WAKE_CLAIM: take thread tid's open wait as a waker of kind would. */
+static int inject_wake_claim(uint64_t pid, uint64_t arg)
+{
+    unsigned tid = (unsigned) (arg >> 32), kind = (unsigned) arg;
+    thread_t *thp = NULL;
+    process_t *prp;
+    uint8_t state;
+    int ret = ESRCH;
+
+    _Static_assert(INJECT_WAKE_SLEEP == THREAD_WAIT_SLEEP &&
+                       INJECT_WAKE_INTR == THREAD_WAIT_INTR &&
+                       INJECT_WAKE_COPIER == THREAD_WAIT_COPIER,
+                   "injected wait kinds follow enum thread_wait_kind");
+    if (pid > INT32_MAX || tid == 0 || kind < INJECT_WAKE_SLEEP ||
+        kind > INJECT_WAKE_COPIER)
+        return EINVAL;
+    prp = lookup_pid_rcu((pid_t) pid);
+    if (prp) {
+        kspinlock_lock(&prp->vec_slock);
+        thp = vector_lookup2(&prp->threads, tid - 1);
+        if (!thp || TYPE_MASK(thp->type) != TYPE_THREAD ||
+            thp->tid != tid - 1 || tthread_pin(thp) != EOK)
+            thp = NULL;
+        kspinlock_unlock(&prp->vec_slock);
+    }
+    rcu_sched_read_unlock();
+    if (!thp)
+        return ret;
+    state = __atomic_load_n(&thp->state, __ATOMIC_ACQUIRE);
+    if (state != STATE_NANOSLEEP && state != STATE_INTR) {
+        ret = EAGAIN;
+    } else if (thread_wake_claim_blocked(thp, thread_wake_seq(thp), state,
+                                         (enum thread_wait_kind) kind)) {
+        ready(thp);
+        ret = EOK;
+    } else {
+        ret = EBUSY;
+    }
+    tthread_unpin(thp);
     return ret;
 }
 
@@ -3152,6 +3195,9 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_TAKE_RACE:
         ret = inject_take_race_arm(arg0, arg1);
+        break;
+    case INJECT_OP_WAKE_CLAIM:
+        ret = inject_wake_claim(arg0, arg1);
         break;
     case INJECT_OP_INTR_SELECT_SEEN:
         ret = atomic_exchange_explicit(&intr_select_seen, 0,

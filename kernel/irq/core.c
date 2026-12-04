@@ -606,7 +606,8 @@ static bool interrupt_ist_claim(thread_t *target,
             inject_take_race(target, TAKE_RACE_TOOK_BACK);
         }
         marked = false;
-        if (thread_wake_claim(target, wait_seq)) {
+        if (thread_wake_claim_blocked(target, wait_seq, STATE_INTR,
+                                      THREAD_WAIT_INTR)) {
             intr_note_woken(target, process);
             return true;
         }
@@ -626,8 +627,8 @@ static bool interrupt_ist_claim(thread_t *target,
             marked = true;
             cpu_smp_mb();
             seq = thread_wake_seq(target);
-            if (__atomic_load_n(&target->wake_claimed, __ATOMIC_ACQUIRE) !=
-                seq - 1)
+            if (__atomic_load_n(&target->wake_token, __ATOMIC_ACQUIRE) !=
+                thread_wake_token(seq, THREAD_WAIT_INTR))
                 return false;
         }
     }

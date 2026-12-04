@@ -183,6 +183,7 @@ static const struct toolbox_applet applets[] = {
      "stall-thread-cont PID TID MS | "
      "debug-pins fill|give PID | "
      "pin PID TID saturate|restore|idle | "
+     "wake-claim PID TID sleep|intr|copier | "
      "fire-ist PID ID | take-race PID TID | take-race-status | "
      "stall-thread-create PID MS | stall-irq-dispatch PID MS | "
      "stall-irq-target PID MS | stall-irq-claim PID MS | "
@@ -4338,6 +4339,19 @@ static int applet_inject(int argc, char **argv)
             return 2;
         rc = inject_call(INJECT_OP_PIN_COUNT, pid, tid << 32 | mode);
         return rc == EOK ? 0 : rc == ESRCH ? 3 : rc == EBUSY ? 4 : 1;
+    } else if (argc == 5 && !strcmp(argv[1], "wake-claim")) {
+        uint64_t kind = !strcmp(argv[4], "sleep")    ? INJECT_WAKE_SLEEP
+                        : !strcmp(argv[4], "intr")   ? INJECT_WAKE_INTR
+                        : !strcmp(argv[4], "copier") ? INJECT_WAKE_COPIER
+                                                     : 0;
+        uint64_t pid, tid;
+
+        /* 0 claimed, 3 refused, 1 no such wait. */
+        if (!kind || inject_parse_u64(argv[2], &pid) ||
+            inject_parse_u64(argv[3], &tid) || tid > UINT32_MAX)
+            return 2;
+        rc = inject_call(INJECT_OP_WAKE_CLAIM, pid, tid << 32 | kind);
+        return rc == EOK ? 0 : rc == EBUSY ? 3 : 1;
     } else if (argc == 4 && (!strcmp(argv[1], "fire-ist") ||
                              !strcmp(argv[1], "take-race"))) {
         uint64_t pid, arg;

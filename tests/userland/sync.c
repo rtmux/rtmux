@@ -5676,6 +5676,104 @@ int wait_rewait(void)
     return 0;
 }
 
+/* A lockless wait is claimed by its wake count and its kind, so a waker that
+ * went by a state left from another kind of wait cannot end this one with the
+ * same count. A thread is put into a sleep, then into an interrupt wait; each
+ * time the kernel takes its open wait as wakers of the other kinds would
+ * (INJECT_OP_WAKE_CLAIM) and then as one of its own: only the last may wake it,
+ * well before the wait's end. Run WAKE_KIND_ROUNDS times.
+ */
+#define WAKE_KIND_ROUNDS 20
+#define WAKE_KIND_WAIT_NS 30000000000ULL
+
+struct wake_kind {
+    bool intr;       /* interrupt_wait, else a sleep */
+    int rc;          /* 0 woken, else the errno */
+    atomic_int done; /* the wait returned */
+};
+
+static void *wake_kind_waiter(void *arg)
+{
+    struct wake_kind *w = arg;
+    uint64_t ns = WAKE_KIND_WAIT_NS;
+    struct timespec nap = {.tv_sec = WAKE_KIND_WAIT_NS / 1000000000ULL};
+
+    if (!w->intr)
+        w->rc = clock_nanosleep(CLOCK_MONOTONIC, 0, &nap, NULL);
+    else if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_INTR, NULL, &ns,
+                             NULL) == -1 ||
+             interrupt_wait(0, NULL) == -1)
+        w->rc = errno;
+    else
+        w->rc = 0;
+    atomic_store(&w->done, 1);
+    return NULL;
+}
+
+/* One wait of the kind named by intr; detail says what went wrong. */
+static bool wake_kind_round(bool intr, char *detail, size_t len)
+{
+    const char *own = intr ? "intr" : "sleep";
+    const char *other = intr ? "sleep" : "intr";
+    int state = intr ? STATE_INTR : STATE_NANOSLEEP;
+    /* Static: a waiter a lost wake leaves blocked keeps using it. */
+    static struct wake_kind w;
+    char pid[16], tid[16];
+    int blocked, wrong, copier, still, matched;
+    uint64_t t0 = test_mono_ns(), ms;
+    pthread_t th;
+
+    w.intr = intr;
+    w.rc = -1;
+    atomic_store(&w.done, 0);
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    if (pthread_create(&th, NULL, wake_kind_waiter, &w) != 0) {
+        snprintf(detail, len, "%s: create", own);
+        return false;
+    }
+    snprintf(tid, sizeof tid, "%d", (int) th);
+    blocked = test_thread_blocked(th, state);
+    wrong = inject_run4("wake-claim", pid, tid, other);
+    copier = inject_run4("wake-claim", pid, tid, "copier");
+    still = test_thread_blocked(th, state);
+    matched = inject_run4("wake-claim", pid, tid, own);
+    /* Past the wait's own end: a waiter that never returns is left behind. */
+    if (!test_wait_flag(&w.done, 1,
+                        (int) (WAKE_KIND_WAIT_NS / 1000000ULL) + 10000)) {
+        snprintf(detail, len, "%s wait never ended, own claim %d", own,
+                 matched);
+        return false;
+    }
+    (void) pthread_join(th, NULL);
+    ms = (test_mono_ns() - t0) / 1000000ULL;
+    snprintf(
+        detail, len,
+        "%s wait: blocked %d, claim as %s %d, as copier %d (want 3/3), "
+        "still blocked %d, own claim %d (want 0), wait rc %d after %llu ms",
+        own, blocked, other, wrong, copier, still, matched, w.rc,
+        (unsigned long long) ms);
+    return blocked && wrong == 3 && copier == 3 && still && matched == 0 &&
+           w.rc == 0 && ms < WAKE_KIND_WAIT_NS / 2000000ULL;
+}
+
+int wake_kind_claim(void)
+{
+    char detail[192] = "", what[224];
+    int round;
+    bool ok = true;
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    for (round = 0; round < WAKE_KIND_ROUNDS && ok; round++)
+        ok = wake_kind_round(false, detail, sizeof detail) &&
+             wake_kind_round(true, detail, sizeof detail);
+    snprintf(what, sizeof what, "round %d of %d: %s", round, WAKE_KIND_ROUNDS,
+             detail);
+    check(ok, "a waker of another kind of wait cannot claim a lockless wait",
+          what);
+    return 0;
+}
+
 static void *sync_kill_waiter(void *arg)
 {
     (void) sem_wait(arg);

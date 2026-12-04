@@ -1045,17 +1045,20 @@ typedef struct thread_entry { /* Also used for vthread_entry */
      */
     uint32_t wake_seq;
 
-    /* The wake_seq of the last lockless wait a waker claimed the right to end
-     * (thread_wake_claim). NANOSLEEP, SIGSUSPEND, SIGWAITINFO and INTR have no
-     * lock that decides who wakes the thread, and force_ready, the sleep timer
-     * and the PLIC path may each try at once on different harts; ready()'s
-     * duplicate test runs under a per-hart lock, so two of them used to queue
-     * the thread twice, and its stale entry later dispatched it after it died.
+    /* The lockless wait the thread has open: its wake_seq and its kind
+     * (thread_wake_token), or 0 when none is open. NANOSLEEP and INTR have no
+     * lock that decides who wakes the thread, and force_ready, the sleep timer,
+     * the PLIC path and the msg copier's publisher may each try at once on
+     * different harts; ready()'s duplicate test runs under a per-hart lock, so
+     * two of them used to queue the thread twice, and its stale entry later
+     * dispatched it after it died. A waker takes the token (thread_wake_claim),
+     * naming the wait and its kind, so one that saw a sleep cannot end an
+     * interrupt wait that reads the same count, or the reverse.
      * thread_note_wakeup closes it past the wait it ends, however that wait
      * ended, and the thread opens the next one as it enters it
      * (thread_wake_open), so a late waker that saw an earlier wait loses.
      */
-    uint32_t wake_claimed;
+    uint64_t wake_token;
 
     /* The priority list this thread is queued on while READY (DISPATCH_LINK_*),
      * under that run queue's lock; its priority may differ meanwhile.
@@ -1109,48 +1112,96 @@ static inline uint32_t thread_wake_seq(const thread_t *thp)
     return __atomic_load_n(&thp->wake_seq, __ATOMIC_ACQUIRE);
 }
 
+/* The lockless waits: who publishes STATE_NANOSLEEP and STATE_INTR. */
+enum thread_wait_kind {
+    THREAD_WAIT_SLEEP = 1, /* ksys_timer_timeout's sleep, STATE_NANOSLEEP */
+    THREAD_WAIT_INTR,      /* interrupt_wait, STATE_INTR */
+    THREAD_WAIT_COPIER,    /* the msg copier's park, STATE_INTR */
+};
+
+/* The wake_token of wait seq of kind, never 0. */
+static inline uint64_t thread_wake_token(uint32_t seq,
+                                         enum thread_wait_kind kind)
+{
+    return (uint64_t) seq << 32 | (uint32_t) kind;
+}
+
 static inline void thread_note_wakeup(thread_t *thp)
 {
-    uint32_t ended = thread_wake_seq(thp);
-
-    /* However the wait ended, it is claimed now, and the next one stays closed
-     * until the thread opens it as it enters that wait (thread_wake_open). The
-     * claim is closed before the count moves: in between, a waker that reads
-     * the new count would find the old wait's claim, which reads as the next
-     * wait open, and win it. The count moves before the state leaves the old
-     * wait: a waker that reads the new count and the old state must not win the
-     * next wait and ready the thread a second time while this wake is still
-     * queueing it. The count's release orders the claim before it.
+    /* However the wait ended, it is closed now, before the count moves, and the
+     * next one stays closed until the thread opens it as it enters that wait
+     * (thread_wake_open). The count moves before the state leaves the old wait:
+     * a waker that reads the new count and the old state finds no token to
+     * take, and cannot ready the thread a second time while this wake is still
+     * queueing it. The count's release orders the close before it.
      */
-    __atomic_store_n(&thp->wake_claimed, ended + 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&thp->wake_token, 0, __ATOMIC_RELAXED);
     __atomic_fetch_add(&thp->wake_seq, 1, __ATOMIC_ACQ_REL);
 }
 
-/* The thread enters lockless wait wake_seq: let one waker claim it. Called by
- * the thread itself before it publishes the wait state; the fence orders the
- * open before that state store.
+/* The thread enters a lockless wait of kind: let one waker claim it. Called by
+ * the thread itself, still running, before it publishes the wait state; the
+ * release orders its running state before the token, and the fence the token
+ * before that state store.
  */
-static inline void thread_wake_open(thread_t *thp)
+static inline void thread_wake_open(thread_t *thp, enum thread_wait_kind kind)
 {
-    __atomic_store_n(&thp->wake_claimed, thread_wake_seq(thp) - 1,
-                     __ATOMIC_RELAXED);
+    __atomic_store_n(&thp->wake_token,
+                     thread_wake_token(thread_wake_seq(thp), kind),
+                     __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
-/* Claim the right to end thp's lockless wait seq. While thp is in wait s,
- * wake_claimed is s - 1 (free) or s (claimed); outside an opened wait it is
- * neither, so a waker holding an older sequence, or one that read a newer count
- * with a stale wait state, can neither win nor disturb a later claim. Exactly
- * one waker of a wait gets true. The fence orders the caller's read of the wait
- * state before the claim.
+/* Claim the right to end thp's lockless wait seq of kind. The token reads (seq,
+ * kind) only while that wait is open and unclaimed, so a waker holding an older
+ * sequence or another kind can neither win nor disturb a later claim. Exactly
+ * one waker of a wait gets true. The fence orders the caller's earlier reads
+ * before the claim.
  */
-static inline bool thread_wake_claim(thread_t *thp, uint32_t seq)
+static inline bool thread_wake_claim(thread_t *thp,
+                                     uint32_t seq,
+                                     enum thread_wait_kind kind)
 {
-    uint32_t free_seq = seq - 1;
+    uint64_t open = thread_wake_token(seq, kind);
 
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    return __atomic_compare_exchange_n(&thp->wake_claimed, &free_seq, seq, 0,
+    return __atomic_compare_exchange_n(&thp->wake_token, &open, 0, 0,
                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+/* thread_wake_claim() for a waker that goes by thp's state, from another thread
+ * or from a trap: claim only if thp reads as state once wait seq is seen open.
+ * A state read before that may be left from the wait before, of this kind too:
+ * the thread has since run, and opened wait seq, but not yet published its
+ * state, and a claim taken then would be spent on a thread no one readies,
+ * which would sleep with nobody able to end its wait. Having seen the token,
+ * the state read after it is the thread's running state or one it published
+ * later. The first fence is for a caller that already saw the state published:
+ * the token read after it is then that wait's open one or a later value, not
+ * one from before the open.
+ */
+static inline bool thread_wake_claim_blocked(thread_t *thp,
+                                             uint32_t seq,
+                                             uint8_t state,
+                                             enum thread_wait_kind kind)
+{
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&thp->wake_token, __ATOMIC_ACQUIRE) ==
+               thread_wake_token(seq, kind) &&
+           __atomic_load_n(&thp->state, __ATOMIC_ACQUIRE) == state &&
+           thread_wake_claim(thp, seq, kind);
+}
+
+/* True once wait seq of thp is closed and thp has not moved past it: a waker
+ * that saw thp blocked in it and failed to claim it may then leave thp to the
+ * one that did, or to the wake under way. Read after the state the caller goes
+ * by (an acquire load), so that a wait opened before that state was published
+ * is not missed.
+ */
+static inline bool thread_wake_taken(const thread_t *thp, uint32_t seq)
+{
+    return __atomic_load_n(&thp->wake_token, __ATOMIC_ACQUIRE) == 0 &&
+           thread_wake_seq(thp) == seq;
 }
 
 /* Map a dispatch-list LINK3_NODE pointer back to its enclosing thread_t. The
