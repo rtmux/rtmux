@@ -2349,12 +2349,21 @@ static const ioserv_ops_t poll_fault_io_ops = {
     .notify = poll_fault_notify,
 };
 
+static void poll_fault_context_free(void *raw)
+{
+    dispatch_context_free(raw);
+}
+
 static void *poll_fault_server(void *raw)
 {
     dispatch_context_t *ctp = dispatch_context_alloc(raw);
 
-    while (ctp && (ctp = dispatch_block(ctp)))
-        (void) dispatch_handler(ctp);
+    if (ctp) {
+        pthread_cleanup_push(poll_fault_context_free, ctp);
+        while (dispatch_block(ctp))
+            (void) dispatch_handler(ctp);
+        pthread_cleanup_pop(1);
+    }
     return NULL;
 }
 
@@ -12126,11 +12135,8 @@ static void test_name_detach_savedpp_preserves_channel(void)
 
 static void *pthread_null_destructor_worker(void *arg)
 {
-    pthread_key_t key;
+    pthread_key_t key = (pthread_key_t) (uintptr_t) arg;
 
-    (void) arg;
-    if (pthread_key_create(&key, NULL) != EOK)
-        return (void *) 1;
     if (pthread_setspecific(key, (void *) 0x1234) != EOK)
         return (void *) 2;
     pthread_exit(NULL);
@@ -12140,16 +12146,26 @@ static void test_pthread_null_key_destructor(void)
 {
     pthread_t tid;
     void *ret = (void *) 1;
+    pthread_key_t key;
     int rc;
 
-    rc = pthread_create(&tid, NULL, pthread_null_destructor_worker, NULL);
+    rc = pthread_key_create(&key, NULL);
     if (rc != EOK) {
+        test_fail("pthread null key destructor setup", strerror(rc));
+        return;
+    }
+    rc = pthread_create(&tid, NULL, pthread_null_destructor_worker,
+                        (void *) (uintptr_t) key);
+    if (rc != EOK) {
+        (void) pthread_key_delete(key);
         test_fail("pthread null key destructor setup", strerror(rc));
         return;
     }
     rc = pthread_join(tid, &ret);
     check(rc == EOK && !ret, "pthread null key destructor exit",
           "thread exit must ignore NULL key destructors");
+    if (rc == EOK)
+        check(pthread_key_delete(key) == EOK, "release null destructor key", "key delete failed");
 }
 
 static void check_pthread_cancel_child(const char *mode, const char *name)

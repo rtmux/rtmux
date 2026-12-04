@@ -2225,6 +2225,8 @@ int main(int argc, char *argv[])
     }
     if (argc == 3 && !strcmp(argv[1], "--loader-execvp-child"))
         return loader_execvp_child(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "--env-cases"))
+        return env_cases_child(atoi(argv[2]));
     if (argc == 3 && !strcmp(argv[1], "--env-expect"))
         return env_expect_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--orphan-exit-mid"))

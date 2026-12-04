@@ -402,19 +402,57 @@ for `kheap.used_bytes`; lap-minimum slope 1 a lap for `fd.total`.
 - **Lap.** Twice the largest Theil-Sen slope of the lap minima at a census a
   minute, from every offset. A series whose lap minima never moved gets half a
   unit a lap, the resolution of a count: one leaked object in two laps.
-- **Lap ends.** Twice the largest lap-to-lap step measured, rounded up to two
-  significant figures. `pa.free_bytes` falls 48 to 52 KiB a lap (72 KiB once,
-  in an earlier run) because the suite's own process keeps
-  `heap.bytes_in_use` growing by 88 KB a lap. Per suite, the env suite keeps
-  81400 bytes a lap: its cases call `setenv` and reassign `environ` over and
-  over in one process, and libc never frees a string `getenv` may have handed
-  out, nor a vector it copied from the program's. A few suites keep a few
-  hundred bytes more (time, strftime, getopt). The memory comes back when the
-  workload exits: the last sample's `pa.free_bytes` is the first's less the
-  loader contexts kept for reuse (2252800 bytes) and nine pages. So this is the test process, not
-  the system. The lap-end limits catch the system leaking about as much again
-  (`pa.free_bytes` falling 150000 bytes a lap; the whole-run trend tolerance
-  allows 77 MB an hour).
+- **Lap ends.** The table uses twice the largest lap-to-lap step in the
+  historical soak measurements, rounded up to two significant figures. In a later
+  50-lap four-hart measurement (eabcea67), the environment tests alone kept
+  81,400 user-heap bytes each lap after the first. Of these, 81,296 were
+  outgrown vectors that libc retires to preserve readers. The fixture also
+  copied the caller's environment each time. These cases now run in a child
+  and pass their assertion counts back to the workload.
+  VFS grew by 6,224 to 6,480 bytes a lap, including three dispatch contexts
+  lost at thread exit. One poll-service-fault worker and two lost-reply workers
+  use the same server routine. It now frees its dispatch context on exit or
+  cancellation. The NULL-destructor fixture releases its pthread key after joining.
+  On the RV64 test image, the affected suites retained 464 user-heap bytes per
+  warmed lap in a ten-lap focused run. The single-hart full workload grew
+  by 3,248 bytes from lap 3 (21,856 live bytes) to lap 10 (25,104).
+  Each of the seven steps added 464 bytes. This run recorded 26 assertion failures
+  across ten laps. In the four-hart full workload, laps 3 through 7 each ended
+  464 bytes above the preceding lap. The guest crashed at `ipc/event.c:274`
+  during lap 8, and the runner timed out afterward.
+  A separate four-hart full-suite campaign ran on 7c986524.
+  From lap 3 to lap 10, live heap grew from 21,856 to 25,112 bytes
+  (3,256 bytes). The allowance is 4 KB of live-heap growth over that
+  interval. Laps 4 through 9 grew by 464 bytes each. Lap 10 grew by 472 bytes.
+  Its VFS end sample showed an 88-byte increase across the suite, 8 above
+  the usual 80. The extra allocation site is unknown. The first ten laps
+  recorded 21 failed assertions. In the same guest, each of laps 11 through
+  65 added 464 bytes, bringing live heap to 50,632 bytes. A separate
+  four-hart run on 10f6c054 retained 3,248 bytes from lap 3 to lap 10,
+  with seven equal 464-byte steps. The 4 KB tolerance applies to that
+  lap 3–10 interval. On clean main 137a2682, the same four-hart
+  workload grew by 616,184 bytes over that interval, from 284,552 to
+  900,736. Comparing suite-end measurements with 10f6c054 attributes
+  569,800 bytes of the difference to env and 43,136 to VFS.
+  Over the longer baseline on 137a2682, live heap grew by 4,313,568 bytes
+  from the end of lap 1 to the end of lap 50. The env suite accounted for
+  3,988,600 bytes and VFS for 305,936. Over the same interval, system-wide
+  free memory fell by 6,676,480 bytes. Roottask heap usage held at 524,288
+  bytes at every lap end.
+  Libc tracks the requested length of each string for reuse by `setenv`;
+  the heap gauge counts the usable payload of the allocator bucket. Repeatedly
+  lengthening or unsetting a variable retains the superseded strings.
+  The time suite's five growing `TZ` strings account for 248 bytes
+  (24 + 4 × 56), and strftime's two `TZ` strings account for 112 bytes.
+  Getopt's `POSIXLY_CORRECT` costs 24 bytes. In VFS, the login fixture's
+  `LOGNAME` costs 24 bytes and the spawn-search fixture's three `PATH`
+  allocations cost 8 + 24 + 24 bytes. The isolated environment tests retained
+  zero bytes in the parent. The printf suite stopped growing after lap 2 in
+  the historical full-suite run.
+  Physical memory also covered six two-page guard allocations a lap, outside
+  malloc's counters. The fixtures now share a single pair. The original
+  soak's final census after workload exit was within nine pages of its first
+  after accounting for the 2,252,800 bytes of reusable loader contexts.
 - **Loader contexts.** In each of the 8 laps the loader-share window held
   exactly 26 failures, and there were none outside it (`roottask.
   loader_context_failures` counts each one; the rate-limited `spawn: no loader
