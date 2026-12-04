@@ -762,7 +762,9 @@ Options:
                     (scripts/gdb/dump-state.gdb) into build/lkl-logs/MODE-N.dump
                     before killing QEMU; implies --keep-logs.
                     QEMU_REGRESS_DUMP_EVERY=N also dumps the running guest
-                    every N seconds and lets it run on
+                    every N seconds and lets it run on. In syscall-testing
+                    this keeps observing after PASS until QMP reports shutdown
+                    (requires python3).
   --keep-logs       Keep passing logs (at build/lkl-logs/MODE-idx.log) instead
                     of deleting them; IOMMU DTB preflights also keep
                     build/lkl-logs/MODE-iommu.{dtb,dts}
@@ -2885,29 +2887,37 @@ dump_guest_state()
        grep -q "DUMP COMPLETE" "$dump"; then
         echo "# result: complete" >>"$dump"
 
-        # User-mode return addresses (roottask is a fixed-VA image at
-        # 0xc0000000) do not resolve in the kernel ELF; symbolize them here.
-        local roottask="${EMU_BUILD_DIR:-${BUILD_DIR:-$TOP_DIR/build}}/servers/roottask/roottask"
-        local a2l="${ADDR2LINE:-${CROSS_COMPILE:-riscv-none-elf-}addr2line}"
-        if [ -f "$roottask" ] && command -v "$a2l" >/dev/null 2>&1; then
-            echo "# roottask symbols for \$ra/\$sepc values at 0xc0000000+:" >>"$dump"
-            grep -aoE '^\$(ra|sepc) = (0xc[0-9a-f]{7}|[0-9]{10})' "$dump" |
-                while read -r _ _ v; do
-                    case "$v" in 0x*) ;; *) v=$(printf '0x%x' "$v") ;; esac
-                    printf '#   %s -> %s\n' "$v" \
-                        "$("$a2l" -f -e "$roottask" "$v" 2>/dev/null | paste -sd' ')" >>"$dump"
-                done
-            # The saved pc/ra of each READY or running thread, by the same map.
-            echo "# thread pc/ra at 0xc0000000+:" >>"$dump"
-            grep -aoE '(pc|ra)=0xc[0-9a-f]{7}' "$dump" | sort -u |
-                while IFS== read -r k v; do
-                    printf '#   %s %s -> %s\n' "$k" "$v" \
-                        "$("$a2l" -f -e "$roottask" "$v" 2>/dev/null | paste -sd' ')" >>"$dump"
-                done
+        if [ "${6:-}" != defer-symbols ]; then
+            symbolize_guest_dump "$dump"
         fi
     else
         echo "# result: GDB FAILED or timed out; this dump is INCOMPLETE" >>"$dump"
         echo "  HANG     ${MODE}: gdb dump failed or incomplete (see ${dump})"
+    fi
+}
+
+symbolize_guest_dump()
+{
+    local dump="$1"
+    # User-mode return addresses (roottask is a fixed-VA image at
+    # 0xc0000000) do not resolve in the kernel ELF; symbolize them here.
+    local roottask="${EMU_BUILD_DIR:-${BUILD_DIR:-$TOP_DIR/build}}/servers/roottask/roottask"
+    local a2l="${ADDR2LINE:-${CROSS_COMPILE:-riscv-none-elf-}addr2line}"
+    if [ -f "$roottask" ] && command -v "$a2l" >/dev/null 2>&1; then
+        echo "# roottask symbols for \$ra/\$sepc values at 0xc0000000+:" >>"$dump"
+        grep -aoE '^\$(ra|sepc) = (0xc[0-9a-f]{7}|[0-9]{10})' "$dump" |
+            while read -r _ _ v; do
+                case "$v" in 0x*) ;; *) v=$(printf '0x%x' "$v") ;; esac
+                printf '#   %s -> %s\n' "$v" \
+                    "$("$a2l" -f -e "$roottask" "$v" 2>/dev/null | paste -sd' ')" >>"$dump"
+            done
+        # The saved pc/ra of each READY or running thread, by the same map.
+        echo "# thread pc/ra at 0xc0000000+:" >>"$dump"
+        grep -aoE '(pc|ra)=0xc[0-9a-f]{7}' "$dump" | sort -u |
+            while IFS== read -r k v; do
+                printf '#   %s %s -> %s\n' "$k" "$v" \
+                    "$("$a2l" -f -e "$roottask" "$v" 2>/dev/null | paste -sd' ')" >>"$dump"
+            done
     fi
 }
 
@@ -3264,6 +3274,11 @@ run_one()
     local cmd
     local mounted_line login_line
     local pass_seen=0
+    local observe_shutdown=0 qmp_shutdown_seen=0
+    if [ "$MODE" = "syscall-testing" ] && [ "$GDB_ON_TIMEOUT" -eq 1 ] &&
+       [ "$DUMP_EVERY" -gt 0 ]; then
+        observe_shutdown=1
+    fi
     local pass_grace="$PASS_GRACE"
 
     # Kept logs go to a stable, findable path so follow-on post-processing
@@ -3339,6 +3354,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         [ -n "$gdb_port" ] || gdb_port=$((20000 + ($$ % 20000) + ${idx%%-*}))
         cmd+=("-gdb-live=${gdb_port}")
         wrap_timeout=$((TIMEOUT + HANG_DUMP_S + 20)) # headroom for the dump
+        if [ "$observe_shutdown" -eq 1 ]; then
+            # The inner timeout excludes time spent collecting live dumps.
+            wrap_timeout=$((wrap_timeout + (TIMEOUT / DUMP_EVERY) * (HANG_DUMP_S + 2)))
+        fi
 
         # A guest that powers off would take QEMU, and the state to dump, with
         # it: keep the stopped guest, and ask QMP whether it has shut down.
@@ -3346,6 +3365,9 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         if command -v python3 >/dev/null 2>&1; then
             qmp_sock="$(mktemp -u /tmp/rtmux-qmp.XXXXXX)"
             qmp_opts="-no-shutdown -qmp unix:${qmp_sock},server=on,wait=off"
+        elif [ "$observe_shutdown" -eq 1 ]; then
+            echo "  FAIL     syscall-testing periodic dumps need python3 to observe shutdown via QMP"
+            return 1
         fi
     fi
 
@@ -3377,12 +3399,15 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     EMU_QEMU_OPTS="$steal_opts" \
         "$TIMEOUT_CMD" "$wrap_timeout" "${cmd[@]}" <"$stdin_src" >"$log" 2>&1 &
     local runner=$!
-    local terminal=0
+    local terminal=0 dump_symbols=inline
+    local deferred_dumps=()
+    [ "$observe_shutdown" -eq 0 ] || dump_symbols=defer-symbols
     while kill -0 "$runner" 2>/dev/null; do
         # crash-inject-shutdown's crash report comes before its power-off:
         # once it is in the log, leave it to the shutdown check below, which
         # dumps the stopped guest. Any signature before it ends the run here.
-        if grep -Fq -e "$FAIL_MARKER" -e "RTMux ${MODE}: SKIP" "$log" ||
+        if { [ "$observe_shutdown" -eq 0 ] && grep -Fq "$FAIL_MARKER" "$log"; } ||
+           grep -Fq "RTMux ${MODE}: SKIP" "$log" ||
            { { [ "$MODE" != "crash-inject-shutdown" ] ||
                ! grep -aFq "FATAL: power-off crash requested by debug-inject" "$log"; } &&
              grep -Eq "$BAD_RE" "$log"; }; then
@@ -3419,7 +3444,15 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         # ends the run as QEMU exiting would have.
         if [ -n "$qmp_sock" ]; then
             log_size="$(wc -c <"$log")"
-            if [ "$log_size" = "$last_size" ] && guest_shut_down "$qmp_sock"; then
+            if [ "$log_size" = "$last_size" ] && guest_shut_down "$qmp_sock" &&
+               { [ "$observe_shutdown" -eq 0 ] ||
+                 [ $((SECONDS - start_s)) -lt "$TIMEOUT" ]; }; then
+                # A diagnostic run accepts no answer that arrived at or after
+                # its deadline: it falls through to the timeout dump instead.
+                qmp_shutdown_seen=1
+                if [ "$observe_shutdown" -eq 1 ]; then
+                    echo "  INFO     syscall-testing: QMP reported shutdown"
+                fi
                 if log_has_crash "$log"; then
                     dump_guest_state "$log" "$gdb_port" "guest shutdown after a crash"
                     if [ "$MODE" = "crash-inject-shutdown" ] &&
@@ -3434,7 +3467,9 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             fi
             last_size="$log_size"
         fi
-        if [ "$pass_seen" -eq 0 ] &&
+        # Diagnostic syscall runs need the timeout and periodic dumps through
+        # shutdown. Init prints its suite verdict before invoking shutdown -h.
+        if [ "$observe_shutdown" -eq 0 ] && [ "$pass_seen" -eq 0 ] &&
            grep -q "$PASS_GREP" "$PASS_MARKER" "$log"; then
             pass_seen=1
         fi
@@ -3458,12 +3493,16 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         # the timeout's start by it, and look at the log again before
         # judging the run.
         if [ "$GDB_ON_TIMEOUT" -eq 1 ] && [ "$DUMP_EVERY" -gt 0 ] &&
+           { [ "$observe_shutdown" -eq 0 ] || [ $((SECONDS - start_s)) -lt "$TIMEOUT" ]; } &&
            kill -0 "$runner" 2>/dev/null &&
            [ $((SECONDS - start_s)) -ge $(((live_dumps + 1) * DUMP_EVERY)) ]; then
             local dump_s="$SECONDS"
             live_dumps=$((live_dumps + 1))
             dump_guest_state "$log" "$gdb_port" "live dump ${live_dumps}" \
-                "${log%.log}.live-${live_dumps}.dump" detach
+                "${log%.log}.live-${live_dumps}.dump" detach "$dump_symbols"
+            if [ "$observe_shutdown" -eq 1 ]; then
+                deferred_dumps+=("${log%.log}.live-${live_dumps}.dump")
+            fi
             grep -q '^# result: complete' "${log%.log}.live-${live_dumps}.dump" ||
                 live_bad=$((live_bad + 1))
             start_s=$((start_s + SECONDS - dump_s))
@@ -3476,7 +3515,11 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         # the count reached TIMEOUT and the dump was taken.
         if [ "$GDB_ON_TIMEOUT" -eq 1 ] &&
            [ $((SECONDS - start_s)) -ge "$TIMEOUT" ]; then
-            dump_guest_state "$log" "$gdb_port" "timeout after ${TIMEOUT}s"
+            dump_guest_state "$log" "$gdb_port" "timeout after ${TIMEOUT}s" \
+                "${log%.log}.dump" "" "$dump_symbols"
+            if [ "$observe_shutdown" -eq 1 ]; then
+                deferred_dumps+=("${log%.log}.dump")
+            fi
             kill "$runner" 2>/dev/null || true
             hung=1
             if [ "$MODE" = "hang-inject" ]; then
@@ -3488,6 +3531,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         fi
     done
     wait "$runner" 2>/dev/null || rc=$?
+    local dump
+    for dump in ${deferred_dumps[@]+"${deferred_dumps[@]}"}; do
+        if grep -q '^# result: complete' "$dump"; then
+            symbolize_guest_dump "$dump"
+        fi
+    done
     if [ -n "$qmp_sock" ]; then
         rm -f "$qmp_sock"
     fi
@@ -3590,6 +3639,11 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     if ! grep -q "$PASS_GREP" "$PASS_MARKER" "$log"; then
         echo "  FAIL     ${MODE} missing pass marker: ${PASS_MARKER}"
         tail -n 160 "$log"
+        return 1
+    fi
+
+    if [ "$observe_shutdown" -eq 1 ] && [ "$qmp_shutdown_seen" -eq 0 ]; then
+        echo "  FAIL     syscall-testing ended without observing shutdown"
         return 1
     fi
 
