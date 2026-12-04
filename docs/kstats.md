@@ -257,13 +257,16 @@ in the series' unit; Trend and Window in units per hour, Lap per lap.
   centre is Value when that is a number or `first` (the first post-warm-up
   sample), so a level whose invariant is a value is held to it, and otherwise
   the median of the post-warm-up samples. The Theil-Sen slope of the
-  post-warm-up samples (the median of the slopes between every pair; it follows
-  the level the series returns to between the suite's transient peaks, not the
-  peaks) is within Trend. So is that of every rolling window: a leak that grows
-  for a while and then stops leaves a whole-run fit flat. The baseline of each
-  lap whose samples all follow the warm-up, its minimum, may rise at most Lap a
-  lap (the Theil-Sen slope over the laps). A fit needs 10 post-warm-up samples,
-  and half the run's samples and time.
+  post-warm-up samples taken while the laps run (the median of the slopes
+  between every pair; it follows the level the series returns to between the
+  suite's transient peaks, not the peaks) is within Trend. So is that of every
+  rolling window of them: a leak that grows for a while and then stops leaves
+  a whole-run fit flat. The fits leave out the first sample, before the
+  workload, and the last, at its exit, which see its memory and threads come
+  and go at once; the band holds them too. The baseline of each lap whose
+  samples all follow the warm-up, its minimum, may rise at most Lap a lap (the
+  Theil-Sen slope over the laps). A fit needs 10 post-warm-up samples taken
+  in the laps, and half the run's samples and time.
 - `counter` never decreases between samples, warm-up included (a reset);
   `progress` rises between every two; `zero` is 0 throughout; `ceiling` stays
   at or under Band throughout.
@@ -297,10 +300,10 @@ failures between the first sample and the last are the sum of the windows'.
 | `soul.process.used` | level | 5 | - | 130 | 7 | 110 | 0.5 | median 13, max deviation 65; 3.0/h, 51.5/h, 0 a lap |
 | `proc.count` | level | 5 | - | 130 | 8 | 90 | 0.5 | median 12, max deviation 65; 3.8/h, 45.0/h, 0 a lap |
 | `fd.total` | level | 5 | - | 530 | 59 | 630 | 1.4 | median 50, max deviation 261; 15.0/h, 312.1/h, 0.7 a lap |
-| `pa.free_bytes` | level | 5 | - | 80000000 | 53000000 | 150000000 | - | median 188273000, max deviation 38010880; 13884929/h, 71599266/h; per lap see `lapend` |
+| `pa.free_bytes` | level | 5 | - | 160000000 | 53000000 | 210000000 | - | median 186536000, max deviation 76636160 (a census inside a kill-busy 64 MiB MAP); 21029281/h, 101589392/h; per lap see `lapend` |
 | `pa.free_bytes` | lapend | - | - | - | - | - | -150000 | falls 49152 to 53248 bytes a lap (73728 once, in an earlier run) |
 | `heap.bytes_in_use` | lapend | - | - | - | - | - | 180000 | the suite process's own heap, rising 88008 to 88072 bytes a lap |
-| `pa.largest_free_run` | level | 5 | first | 0 | - | - | - | 122646528 in every sample |
+| `pa.largest_free_run` | level | 5 | - | 68000000 | 0 | 0 | - | 122605568 but in a census inside kill-busy's 64 MiB MAP (8 of 1754 samples, one a lap): 67108864 less; slopes 0/h. The band passes that dip and no more; a fragmentation that stays for a rolling window's samples, however small, tilts the fits, which the dips cannot |
 | `kheap.used_bytes` | level | 5 | - | 1200000 | 160000 | 820000 | 7600 | median 6789960, max deviation 571832; 76585/h, 407986/h, 3794 a lap |
 | `kheap.rt_allocs` | level | 5 | first | 0 | - | - | - | 0 in every sample: the FP save area and the timeout timer come with each thread (before, four 288-byte first-FP-use trap allocations a boot, ctx=trap call=52), and the suite's `--notification-flood`, whose foreign sends grew the notification pool by about 28 souls a lap while its floor was 64, is an allowed exception (before, those counted, ctx=ipc call=20) |
 | `kheap.rt_allocs` | counter | 0 | - | - | - | - | - | |
@@ -327,7 +330,9 @@ resampling, the cadence of a real soak. Where the table had a figure from the
 earlier 8-lap measurement (1988 samples, the same method), the larger is kept.
 `scripts/soak-check.py --measure LOG --warmup 5 --window W` prints them. The
 earlier measurement's first run found a leak, not noise: the `sync` suite left
-four joinable threads unjoined each lap.
+four joinable threads unjoined each lap. The `pa.` rows were measured again
+(1754 samples, the same method) once kill-busy's 64 MiB MAP cases joined the
+suite, after a proxy's census landed in one.
 
 - **Warm-up.** Every series reaches the level it then returns to by the end of
   the first lap (3.9 minutes): the timer pool and roottask's arena by the start
@@ -336,7 +341,15 @@ four joinable threads unjoined each lap.
 - **Band.** Twice the largest deviation from the post-warm-up median, rounded
   up to two significant figures (the tree's convention for a QEMU functional
   bound, as `RTA_BUDGET_NS`). The deviations are the suite's transient peaks: a
-  case that holds a hundred threads, a process table filled to 77.
+  case that holds a hundred threads, a process table filled to 77, or
+  kill-busy's `kill_during_file_read` and `kill_during_peer_map`, each of which
+  holds a 64 MiB MAP for about 65 ms. A census that lands in one sees
+  `pa.free_bytes` about 77 MB below its median (the MAP, and the case's
+  processes beside it) and `pa.largest_free_run` exactly 64 MiB short. That
+  band is the MAP rounded up, not twice it, which would pass any
+  fragmentation; a constant series' Theil-Sen fits stay 0 through a dip, so
+  Trend and Window 0 still catch one that lasts for a rolling window (a loss
+  that begins in the run's last few minutes can end it unfitted).
 - **Trend.** Twice the steepest Theil-Sen slope over every 25-minute window of
   the post-warm-up samples (62 windows at each offset: the length of the
   proxy, about 31 minutes, past its warm-up). A day-long fit is far tighter than a
