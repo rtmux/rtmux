@@ -23,6 +23,7 @@
  */
 
 #include <core/globals.h>
+#include <cpu-pgtable.h>
 #include <paging.h>
 #include <sv39-lookup.h>
 
@@ -136,6 +137,14 @@ int cpu_map_pages(pagetable_t pgdir,
 
     uintptr_t a = PGROUNDDOWN(va);
     uintptr_t last = PGROUNDDOWN(va + size - 1);
+
+    uint64_t attr;
+    if (cpu_pte_attr(pa, last - a + PGSIZE, &attr)) {
+        kprintf("cpu_map_pages: pa=%lx size=%lx is part RAM\n",
+                (unsigned long) pa, (unsigned long) size);
+        return -1;
+    }
+    pte_flags |= attr;
 
     for (;;) {
         pte_t *pte = walk(pgdir, a, 1);

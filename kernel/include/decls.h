@@ -438,6 +438,7 @@ struct asinfo_entry;
 int walk_asinfo(const char *name,
                 int (*func)(struct asinfo_entry *, char *, void *),
                 void *data);
+int pa_ram_contains(paddr_t start, paddr_t len);
 
 /* STRLCPY(dst, src, len)
  *

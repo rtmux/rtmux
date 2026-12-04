@@ -50,7 +50,7 @@ static void riscv_init_pgdir(void)
  */
 static uint64_t map_flags_to_pte(unsigned flags)
 {
-    uint64_t pte_flags = PTE_V;
+    uint64_t pte_flags = PTE_V | PTE_ATTR_MEM;
 
     if (flags == RISCV_MAP_SYSPAGE) {
         /* Kernel RW, no exec */
@@ -68,7 +68,7 @@ static uint64_t map_flags_to_pte(unsigned flags)
         if (flags & RISCV_MAP_NOEXEC)
             pte_flags &= ~PTE_X;
         if (flags & RISCV_MAP_DEVICE)
-            pte_flags &= ~PTE_X;
+            pte_flags = (pte_flags & ~(PTE_X | PTE_ATTR_MEM)) | PTE_ATTR_IO;
         /* RISCV_MAP_USER is reserved for narrow per-region exposure (e.g. the
          * kcall trampoline, the syspage's read-only view). The kernel heap is
          * NEVER mapped with PTE_U=1: it holds kernel objects (channels,

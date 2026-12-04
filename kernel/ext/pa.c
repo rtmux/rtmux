@@ -1638,6 +1638,27 @@ int pa_sysram_contains(paddr_t start, paddr_t len)
 }
 
 
+/* Set by startup from the first /memory range in the FDT. */
+extern paddr_t ram_phys_start, ram_phys_end;
+
+/* pa_ram_contains — is the WHOLE [start, start+len) range RAM? Unlike
+ * pa_sysram_contains, it also counts RAM that startup kept out of the
+ * allocator, and it works before pa_init.
+ *
+ * RAM is assumed to be one range: only the first /memory range is checked.
+ * Every board supported so far has one; RAM in another range is reported as not
+ * RAM.
+ */
+int pa_ram_contains(paddr_t start, paddr_t len)
+{
+    paddr_t last = start + len - 1;
+
+    if (len == 0 || last < start) /* empty or overflow */
+        return 0;
+    return start >= ram_phys_start && last < ram_phys_end;
+}
+
+
 /* pa_get_sizes — report used and free-unreserved memory totals. Parameters:
  *   used            : if non-NULL, receives total allocated (incl.
  * reserved-used) free_unreserved : if non-NULL, receives free unreserved memory

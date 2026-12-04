@@ -117,6 +117,7 @@ paddr_t plic_base;      /* PLIC base address */
 size_t plic_size;       /* PLIC region size */
 paddr_t clint_base;     /* CLINT base address */
 paddr_t ram_phys_start; /* Physical RAM start (from memory@ node) */
+paddr_t ram_phys_end;   /* End of that range, exclusive */
 
 /* PCIe controller info — struct defined in startup-api.h */
 struct pci_fdt_info pci_fdt;
@@ -759,6 +760,7 @@ static void handle_property_early(const char *node,
         if (!strcmp(prop, "reg") && datalen >= 16) {
             uint64_t *ptr = data;
             ram_phys_start = ENDIAN_RET64(ptr[0]);
+            ram_phys_end = ram_phys_start + ENDIAN_RET64(ptr[1]);
             LOGF_D("RAM starts at %#lx\n", (unsigned long) ram_phys_start);
         }
     }
@@ -1020,7 +1022,7 @@ void parse_fdt(size_t *fdt_size)
         case FDT_END:
             TRACETAG("(END FDT)\n");
             if (fdt_size)
-                *fdt_size = ROUND(PTR_DIFF(&node->tag, fdt), __PAGESIZE);
+                *fdt_size = ROUND(_BE(fdt->totalsize), __PAGESIZE);
             finished = 1;
             break;
 
