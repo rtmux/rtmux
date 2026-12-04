@@ -24,6 +24,7 @@
 #include <signal.h>
 #include <semaphore.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -667,11 +668,13 @@ static void test_keydata_unknown_op(void)
 
 /* The only way a process in the guest comes to hold RTMUX_PRIV_CAP_IPC is the
  * debug fault-injection grant (/bin/inject grant-cap PID ipc, as remote-ipc
- * does): a started process has priv_caps 0 and the manifest hands this cap to no
- * test fixture. The grant is process-wide and permanent, so the cap holder
- * runs in a child of its own and the rest of this suite stays cap-less.
+ * does): a started process has priv_caps 0 and the manifest hands this cap to
+ * no test fixture. The grant is process-wide and permanent, so the cap holder
+ * runs in a child of its own and the rest of this suite stays cap-less. The
+ * client's send outlasts every step, a held VERIFY and its helpers included,
+ * and still ends within CAP_CHILD_REAP_MS.
  */
-#define KEYDATA_WAIT_NS 5000000000ULL
+#define KEYDATA_WAIT_NS 20000000000ULL
 #define CAP_CHILD_REAP_MS 30000
 #define CAP_CHILD_KILL_REAP_MS 5000
 
@@ -719,6 +722,118 @@ static int keydata_child_fail(const char *what, int a, unsigned b)
 {
     printf("keydata cap child: %s (%d/%#x)\n", what, a, b);
     return EXIT_FAILURE;
+}
+
+/* What a wrong key differs from the minted one by. */
+#define KEYDATA_WRONG_BITS 0x5a5a5a5au
+
+/* VERIFY a wrong key one time short of the budget of the secret that minted
+ * key.
+ *
+ * Returns EXIT_SUCCESS, or EXIT_FAILURE after printing the failing call.
+ */
+static int keydata_spend_budget(int rcvid,
+                                uint32_t key,
+                                const void *msg,
+                                size_t len)
+{
+    for (int i = 0; i < KEYDATA_MAX_FAILS - 1; i++) {
+        uint32_t out = 0;
+        int rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY,
+                              key ^ KEYDATA_WRONG_BITS, &out, msg, len);
+
+        if (rc != EOK || out == 0)
+            return keydata_child_fail("wrong key accepted", rc, out);
+    }
+    return EXIT_SUCCESS;
+}
+
+/* Arguments and result of the held VERIFY. */
+struct keydata_stale {
+    int rcvid, rc;
+    uint32_t key, out;
+    const char *rx;
+    size_t len;
+};
+
+/* The hart the held VERIFY spins on, away from the threads that release it. */
+#define KEYDATA_HOLD_HART 2
+
+static bool keydata_can_hold(void)
+{
+    return sysconf(_SC_NPROCESSORS_ONLN) > KEYDATA_HOLD_HART;
+}
+
+static void *keydata_stale_verify(void *arg)
+{
+    struct keydata_stale *v = arg;
+
+    if (test_pin_mask(1u << KEYDATA_HOLD_HART) != 0) {
+        v->rc = -errno;
+        return NULL;
+    }
+    v->rc = keydata_call(v->rcvid, RTMUX_KEYDATA_VERIFY, v->key, &v->out, v->rx,
+                         v->len);
+    return NULL;
+}
+
+/* A VERIFY with a wrong key is held (STALL_KEYDATA) after it compared against
+ * one secret; the secret is re-minted; the VERIFY goes on. The new secret must
+ * still survive one wrong key short of its budget.
+ *
+ * Returns EXIT_SUCCESS, also when there are too few harts for the hold (the
+ * parent reports that as a skip), or EXIT_FAILURE after printing the failing
+ * step.
+ */
+static int keydata_stale_charge(int rcvid,
+                                const char *pidarg,
+                                char *rx,
+                                size_t len)
+{
+    struct keydata_stale v;
+    struct stall_watch w;
+    uint32_t k = 0, out = 0;
+    pthread_t th;
+    int rc, entered, released;
+
+    if (!keydata_can_hold())
+        return EXIT_SUCCESS;
+    if (test_pin_mask(1u) != 0)
+        return keydata_child_fail("pin away from the hold", errno, 0);
+    rc = keydata_call(rcvid, RTMUX_KEYDATA_CALCULATE, 0, &k, rx, len);
+    if (rc != EOK)
+        return keydata_child_fail("CALCULATE before the held VERIFY", rc, 0);
+    if (inject_run("stall-keydata", pidarg, "10000") != 0)
+        return keydata_child_fail("arm of the VERIFY hold", 0, 0);
+    /* Watched with a spin: the hold may be on the hart that expires timers. */
+    if (stall_watch_start_spin(&w, "keydata") != 0)
+        return keydata_child_fail("watcher", 0, 0);
+    v = (struct keydata_stale) {
+        .rcvid = rcvid, .key = k ^ KEYDATA_WRONG_BITS, .rx = rx, .len = len};
+    if (pthread_create(&th, NULL, keydata_stale_verify, &v) != 0) {
+        stall_watch_finish(&w);
+        return keydata_child_fail("verifier thread", 0, 0);
+    }
+    entered = stall_watch_go(&w) == 0 && stall_watch_entered(&w);
+    rc = keydata_call(rcvid, RTMUX_KEYDATA_CALCULATE, 0, &k, rx, len);
+    stall_watch_finish(&w);
+    (void) pthread_join(th, NULL);
+    /* The release after the re-mint ended the hold, not its time. */
+    released = inject_run("site-status", "keydata-released", NULL) == 0;
+    if (!entered || !released || rc != EOK || v.rc != EOK || v.out == 0) {
+        printf(
+            "keydata cap child: held VERIFY (entered %d, released %d, "
+            "re-mint %d, VERIFY %d/%#x)\n",
+            entered, released, rc, v.rc, (unsigned) v.out);
+        return EXIT_FAILURE;
+    }
+    if (keydata_spend_budget(rcvid, k, rx, len) != EXIT_SUCCESS)
+        return EXIT_FAILURE;
+    rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY, k, &out, rx, len);
+    if (rc != EOK || out != 0)
+        return keydata_child_fail("a stale failure spent the new budget", rc,
+                                  out);
+    return EXIT_SUCCESS;
 }
 
 /* Child fixture for test_keydata_cap_holder. Returns EXIT_SUCCESS, TC_EXIT_SKIP
@@ -782,15 +897,8 @@ int capgate_child_keydata(void)
     }
 
     /* Spend all but one of the wrong-key budget. */
-    for (int i = 0; i < KEYDATA_MAX_FAILS - 1; i++) {
-        out = 0;
-        rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY, k1 ^ 0x5a5a5a5au, &out,
-                          rx, sizeof rx);
-        if (rc != EOK || out == 0) {
-            ret = keydata_child_fail("wrong key accepted", rc, out);
-            goto out;
-        }
-    }
+    if (keydata_spend_budget(rcvid, k1, rx, sizeof rx) != EXIT_SUCCESS)
+        goto out;
 
     /* Undefined operations must be refused before anything is touched. If one
      * were treated as CALCULATE, this caller would get EOK with a fresh key
@@ -817,8 +925,8 @@ int capgate_child_keydata(void)
      * retires it, so k1 stops verifying.
      */
     out = 0;
-    rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY, k1 ^ 0x5a5a5a5au, &out, rx,
-                      sizeof rx);
+    rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY, k1 ^ KEYDATA_WRONG_BITS,
+                      &out, rx, sizeof rx);
     if (rc != EOK || out == 0) {
         ret = keydata_child_fail("last wrong key accepted", rc, out);
         goto out;
@@ -830,7 +938,7 @@ int capgate_child_keydata(void)
                                  out);
         goto out;
     }
-    ret = EXIT_SUCCESS;
+    ret = keydata_stale_charge(rcvid, pidarg, rx, sizeof rx);
 
 out:
     /* Release the client on every path; its bounded send covers the case
@@ -1365,7 +1473,7 @@ void test_debug_attach_flags(void)
               : "child returned unexpected status");
 }
 
-static void test_keydata_cap_holder(void)
+void test_keydata_cap_holder(void)
 {
     char *argv[] = {"syscall_testing", "--keydata-cap-child", NULL};
     pid_t pid;
@@ -1396,6 +1504,9 @@ static void test_keydata_cap_holder(void)
           "msg_key_data invalid op as an IPC cap holder is refused and "
           "preserves the key, output and failure budget",
           "child reported a failed step above");
+    if (!keydata_can_hold())
+        test_skip("msg_key_data wrong key checked before a re-mint",
+                  "three harts required");
 }
 
 /* A side-channel connect takes the first free side-channel id, so its index
@@ -2174,7 +2285,7 @@ static void *dupsrv_thread(void *arg)
                 SETIOV(&iov, &m, offsetof(struct _io_dup, key));
                 for (int b = 0; b < KEYDATA_MAX_FAILS; b++)
                     (void) msg_key_data_r(rcvid, RTMUX_KEYDATA_VERIFY,
-                                          m.i.key ^ 0x5a5a5a5au, &r2, &iov, 1);
+                                          m.i.key ^ KEYDATA_WRONG_BITS, &r2, &iov, 1);
                 r2 = 0;
                 s->retire_rc = msg_key_data_r(rcvid, RTMUX_KEYDATA_VERIFY,
                                               m.i.key, &r2, &iov, 1);

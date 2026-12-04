@@ -484,6 +484,17 @@ int env_expect_child(const char *assignment)
 }
 #endif
 
+static void env_cases(void)
+{
+    test_env_basic();
+    test_env_putenv();
+    test_env_reassign();
+    test_env_reassign_loop();
+    test_env_large();
+    test_env_growth();
+}
+
+#ifdef LIBC_HOST_TEST
 /* A private copy of the environment: a vector and strings of the test's own,
  * which libc never frees. The tests assign environ freely, and libc frees what
  * it replaces, so the vector and strings in place when the suite starts cannot
@@ -513,18 +524,67 @@ void test_env(void)
         test_skip("environment", "no memory to save the environment");
         return;
     }
-    test_env_basic();
-    test_env_putenv();
-    test_env_reassign();
-    test_env_reassign_loop();
-    test_env_large();
-    test_env_growth();
-#ifdef LIBC_HOST_TEST
+    env_cases();
     test_env_alloc_failure();
-#endif
-    /* Back to the process environment before anything spawns. */
     environ = saved;
-#ifndef LIBC_HOST_TEST
-    test_env_spawn();
-#endif
 }
+#else
+/* The growth cases deliberately retire environment vectors and exercise
+ * pointers that survive replacement. Give those allocations the lifetime of
+ * this suite even when the caller repeats laps in a long-lived process.
+ */
+int env_cases_child(int report_fd)
+{
+    char **initial = environ; /* the loader's vector in this fresh process */
+    ssize_t n;
+
+    env_cases();
+    environ = initial;
+    test_env_spawn();
+    do {
+        n = write(report_fd, &suite_counts, sizeof suite_counts);
+    } while (n == -1 && errno == EINTR);
+    return n == sizeof suite_counts ? 0 : 1;
+}
+
+void test_env(void)
+{
+    int fds[2], status;
+    char fd_arg[24];
+    char *argv[] = {"syscall_testing", "--env-cases", fd_arg, NULL};
+    struct test_counts counts;
+    pid_t pid, waited;
+    int rc;
+
+    if (pipe(fds) == -1) {
+        test_fail("environment result pipe", strerror(errno));
+        return;
+    }
+    snprintf(fd_arg, sizeof fd_arg, "%d", fds[1]);
+    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+    close(fds[1]);
+    if (rc != 0) {
+        test_fail("spawn environment suite", strerror(rc));
+    } else {
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited == -1 && errno == EINTR);
+        ssize_t n = -1;
+        if (waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            do {
+                n = read(fds[0], &counts, sizeof counts);
+            } while (n == -1 && errno == EINTR);
+        }
+        if (n == sizeof counts) {
+            suite_counts.run += counts.run;
+            suite_counts.passed += counts.passed;
+            suite_counts.failed += counts.failed;
+            suite_counts.gap += counts.gap;
+            suite_counts.skipped += counts.skipped;
+        } else {
+            test_fail("environment suite results", "child failed or returned incomplete counts");
+        }
+    }
+    close(fds[0]);
+}
+#endif

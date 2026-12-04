@@ -87,26 +87,25 @@ extern void *_mmap2(void *addr,
  * variable named lcp. Not for use once _PROC_SPAWN_DONE has been sent: the
  * context is no longer this loader's.
  */
-#define LOADER_EXIT(code)              \
-    do {                               \
-        lcp->ctx.exit_line = __LINE__; \
-        _exit(code);                   \
+#define LOADER_EXIT(code)                  \
+    do {                                   \
+        if (!lcp->ctx.exit_line)           \
+            lcp->ctx.exit_line = __LINE__; \
+        _exit(code);                       \
     } while (0)
 
-/* A spawn fails after its loader started. Say why when the reason is not an
- * ordinary one (ENOENT, EACCES, ...), which the spawner's errno tells well
- * enough: ENOMEM and EINVAL, where the loader exits with the errno of whatever
- * step failed (a cpiofs open or mapping at its OCB limit, the stack mapping, a
- * malformed argument block, ...) and only the line says which, and a loader
- * that was killed. A client can provoke EINVAL at will with a raw request, so
- * it has a rate limit of its own and cannot use up the other's.
+/* Record the helper operation only when its error will leave the loader. */
+#define LOADER_FAILURE(err) (lcp->ctx.exit_line = __LINE__, (err))
+
+/* A terminal loader error, sampled separately by errno so ordinary denied
+ * spawns do not consume the allocation or bad-descriptor diagnostics.
  */
 static void loader_exit_note(const struct loader_context *lcp,
                              pid_t pid,
                              int signo,
                              int error)
 {
-    static atomic_uint nfail, ninval;
+    static atomic_uint nfail, ninval, ndenied, nbadfd, nnomem;
     unsigned n;
 
     if (signo) {
@@ -119,13 +118,29 @@ static void loader_exit_note(const struct loader_context *lcp,
                 strerror(error));
         return;
     }
-    if ((error != ENOMEM && error != EINVAL) ||
-        !(n = root_warn_due(error == EINVAL ? &ninval : &nfail)))
+    atomic_uint *counter;
+    switch (error) {
+    case EINVAL:
+        counter = &ninval;
+        break;
+    case ENOMEM:
+        counter = &nnomem;
+        break;
+    case EACCES:
+        counter = &ndenied;
+        break;
+    case EBADF:
+        counter = &nbadfd;
+        break;
+    default:
         return;
-    root_warn(
-        "spawn: loader of pid %d (parent %d) gave up at "
-        "proc-loader.c:%d (failure %u): %s\n",
-        (int) pid, (int) lcp->ctx.ppid, lcp->ctx.exit_line, n, strerror(error));
+    }
+    if ((n = root_warn_due(counter)))
+        root_warn(
+            "spawn: loader of pid %d parent %d tid %d rcvid %#x "
+            "proc-loader.c:%d errno %d (failure %u)\n",
+            pid, lcp->ctx.ppid, lcp->ctx.request_tid, (unsigned) lcp->ctx.rcvid,
+            lcp->ctx.exit_line, error, n);
 }
 
 /* loader_exit — runs when a child died during loading (failed to exec, fault,
@@ -293,7 +308,7 @@ static int loader_fd(struct loader_context *lcp)
             if ((connect_server_info(lcp->ctx.ppid, (uint64_t) fd2, &info) !=
                  fd2) ||
                 (info.flags & RTMUX_FLG_COF_DEAD)) {
-                return EBADF;
+                return LOADER_FAILURE(EBADF);
             }
             info.flags = 0;
 
@@ -341,8 +356,7 @@ static int loader_fd(struct loader_context *lcp)
             info.nd, info.pid, info.chid, fd, info.flags);
         if (connect_attach(info.nd, info.pid, info.chid, (unsigned) fd,
                            info.flags) != fd) {
-            root_trace("loader_fd: connect_attach FAILED errno=%d\n", errno);
-            return errno;
+            return LOADER_FAILURE(errno);
         }
 
         if (!((unsigned) info.chid & RTMUX_GLOBAL_CHANNEL)) {
@@ -353,6 +367,7 @@ static int loader_fd(struct loader_context *lcp)
              * and reopen the parent's fd inside it.
              */
             proc_pgrp_window(PGRP_WINDOW_LOADER_KEY);
+            int site = __LINE__;
             err = loader_dup_key(lcp, parent_fd, fd, &ent);
 
             /* The parent's other threads run on: one can close the fd, or close
@@ -362,8 +377,10 @@ static int loader_fd(struct loader_context *lcp)
              * back another cap. The key reply names the parent's fd as it is
              * now: its cap must be the one this fd was attached for.
              */
-            if (err == EOK && ent.endpoint_cap != info.endpoint_cap)
+            if (err == EOK && ent.endpoint_cap != info.endpoint_cap) {
+                site = __LINE__;
                 err = EBADF;
+            }
             if (err == EOK) {
                 io_dup_t msgdup;
 
@@ -386,6 +403,7 @@ static int loader_fd(struct loader_context *lcp)
                  */
                 calls++;
                 /* ipc-send: roottask-fsio -> romfs,lkl-fsd,dev-nvme,pipe */
+                site = __LINE__;
                 if (msg_send(fd, &msgdup.i, sizeof msgdup.i, 0, 0) == -1)
                     err = errno;
             }
@@ -399,8 +417,10 @@ static int loader_fd(struct loader_context *lcp)
                 (void) connect_detach_r((uint64_t) fd);
                 continue;
             }
-            if (err != EOK)
+            if (err != EOK) {
+                lcp->ctx.exit_line = site;
                 return err;
+            }
         }
     }
 }
@@ -408,29 +428,30 @@ static int loader_fd(struct loader_context *lcp)
 /* Apply actions on the child's descriptors while its requested credentials and
  * working directory are active. No file is opened in the parent.
  */
-static int action_chdir(int fd, const char *path)
+static int action_chdir(struct loader_context *lcp, int fd, const char *path)
 {
     char dir[PATH_MAX + 1], resolved[PATH_MAX + 1];
     if (fd >= 0) {
         struct stat st;
         if (fstat(fd, &st) < 0)
-            return errno;
+            return LOADER_FAILURE(errno);
         if (!S_ISDIR(st.st_mode))
             return ENOTDIR;
         if (__atfd_fdinfo_path(fd, dir, sizeof dir) < 0)
-            return errno;
+            return LOADER_FAILURE(errno);
         if (!__loader_root(resolved, sizeof resolved))
-            return errno;
+            return LOADER_FAILURE(errno);
         size_t root = strlen(resolved);
         while (root && resolved[root - 1] == '/')
             root--;
         if (strncmp(dir, resolved, root) || (dir[root] && dir[root] != '/'))
-            return EACCES;
+            return LOADER_FAILURE(EACCES);
         path = dir[root] ? dir + root : "/";
     }
-    if (__chdir_resolve(path, resolved, sizeof resolved) < 0 ||
-        __chdir_send(resolved) < 0)
-        return errno;
+    if (__chdir_resolve(path, resolved, sizeof resolved) < 0)
+        return LOADER_FAILURE(errno);
+    if (__chdir_send(resolved) < 0)
+        return LOADER_FAILURE(errno);
     return EOK;
 }
 
@@ -485,7 +506,7 @@ static int loader_actions(struct loader_context *lcp, const char *image)
     if (has_open && (*image == '/' || !changes_dir)) {
         struct stat st;
         if (stat(image, &st) < 0)
-            return errno;
+            return LOADER_FAILURE(errno);
     }
     cursor = records;
     left = lcp->ctx.action_bytes;
@@ -496,32 +517,39 @@ static int loader_actions(struct loader_context *lcp, const char *image)
         switch (r.type) {
         case posix_file_action_type_CLOSE:
             err = action_close(r.fd);
+            if (err)
+                return LOADER_FAILURE(err);
             break;
         case posix_file_action_type_DUP:
             err = action_dup(r.fd, r.target, 0);
+            if (err)
+                return LOADER_FAILURE(err);
             break;
         case posix_file_action_type_OPEN: {
             err = action_close(r.target);
             if (err)
-                return err;
+                return LOADER_FAILURE(err);
             int fd =
                 __loader_open(path, (int) r.flags | O_NOCTTY, (mode_t) r.mode);
-            if (fd < 0)
-                return errno;
+            if (fd < 0) {
+                return LOADER_FAILURE(errno);
+            }
             if (fd != r.target) {
                 err = action_dup(fd, r.target,
                                  (r.flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
                 int closed = action_close(fd);
-                if (!err)
-                    err = closed;
+                if (err)
+                    return LOADER_FAILURE(err); /* action_dup */
+                if (closed)
+                    return LOADER_FAILURE(closed);
             }
             break;
         }
         case posix_file_action_type_CHDIR:
-            err = action_chdir(-1, path);
+            err = action_chdir(lcp, -1, path);
             break;
         case posix_file_action_type_FCHDIR:
-            err = action_chdir(r.fd, NULL);
+            err = action_chdir(lcp, r.fd, NULL);
             break;
         }
         if (err)
@@ -534,7 +562,7 @@ static int loader_actions(struct loader_context *lcp, const char *image)
         if (si.flags & RTMUX_FLG_COF_CLOEXEC) {
             int err = action_close(fd);
             if (err)
-                return err;
+                return LOADER_FAILURE(err);
         }
         fd++;
     }
@@ -546,20 +574,25 @@ static int loader_actions(struct loader_context *lcp, const char *image)
  *   path : the pathname to check
  * Return value: 0 if executable; -1 with errno set otherwise.
  */
-static int is_exec(const char *path)
+static int is_exec(const char *path, int *site)
 {
     struct stat st;
 
-    if (stat(path, &st) == -1)
+    if (stat(path, &st) == -1) {
+        *site = __LINE__;
         return -1;
+    }
 
     if (!S_ISREG(st.st_mode) && !S_ISNAM(st.st_mode)) {
+        *site = __LINE__;
         errno = EACCES;
         return -1;
     }
 
-    if (access(path, X_OK) == -1)
+    if (access(path, X_OK) == -1) {
+        *site = __LINE__;
         return -1;
+    }
 
     return 0;
 }
@@ -576,21 +609,27 @@ static int is_exec(const char *path)
 static int searchpath(const char *name,
                       const char *path,
                       char *buffer,
-                      size_t bufsize)
+                      size_t bufsize,
+                      int *site)
 {
-    int saved = ENOENT;
+    int saved = ENOENT, saved_site = 0;
     while (name && *name && path) {
+        int candidate_site = __LINE__;
         int rc = exec_path_candidate(&path, name, buffer, bufsize, false);
         if (rc == EOK) {
-            if (is_exec(buffer) == 0)
+            if (is_exec(buffer, &candidate_site) == 0)
                 return 0;
             rc = errno;
         }
         if (!exec_path_continue(rc, &saved)) {
             saved = rc;
+            saved_site = candidate_site;
             break;
         }
+        if (rc == saved)
+            saved_site = candidate_site;
     }
+    *site = saved_site;
     *buffer = 0;
     errno = saved;
     return -1;
@@ -937,21 +976,27 @@ static void loader_debug_fault(const char *path)
  *   statp : out — stat of the opened file
  * Return value: the open file descriptor, or -1.
  */
-static int open_exe(const char *name, struct stat *statp)
+static int open_exe(const char *name, struct stat *statp, int *site)
 {
     int fd;
     unsigned flags;
 
     /* ipc-send: roottask-fsio -> romfs,lkl-fsd,dev-nvme,pipe */
     fd = open(name, O_RDONLY);
-    if ((fd == -1) || (fstat(fd, statp) == -1)) {
+    if (fd == -1) {
+        *site = __LINE__;
+        if (errno == EBUSY)
+            errno = ETXTBSY;
+        return -1;
+    }
+    if (fstat(fd, statp) == -1) {
+        *site = __LINE__;
         int err = errno == EBUSY ? ETXTBSY : errno;
 
         /* The caller only sees -1, so a descriptor whose stat failed is closed
          * here.
          */
-        if (fd != -1)
-            (void) close(fd);
+        (void) close(fd);
         errno = err;
         return -1;
     }
@@ -1195,11 +1240,12 @@ void *loader_load(void *parm)
 
     loader_debug_fault(p);
     if (lcp->msg.spawn.i.parms.flags & SPAWN_SEARCH_PATH) {
-        if (searchpath(p, search, buffer, sizeof buffer) == -1) {
+        if (searchpath(p, search, buffer, sizeof buffer, &lcp->ctx.exit_line) ==
+            -1) {
             LOADER_EXIT(errno);
         }
     } else {
-        if (is_exec(p) == -1) {
+        if (is_exec(p, &lcp->ctx.exit_line) == -1) {
             LOADER_EXIT(errno);
         } else if (*p != '/') {
             if (!getcwd(buffer, sizeof buffer))
@@ -1216,7 +1262,7 @@ void *loader_load(void *parm)
         }
     }
 
-    if ((fd = open_exe(buffer, &statl)) == -1)
+    if ((fd = open_exe(buffer, &statl, &lcp->ctx.exit_line)) == -1)
         LOADER_EXIT(errno);
 
     /* Provenance for the bootstrap capability grant: a manifest grant is
@@ -1302,10 +1348,10 @@ void *loader_load(void *parm)
         close(fd);
 
         if (status == EOK) {
-            if (is_exec(interp_name) == -1) {
+            if (is_exec(interp_name, &lcp->ctx.exit_line) == -1) {
                 LOADER_EXIT(errno);
             }
-            if ((fd = open_exe(interp_name, &statl)) == -1)
+            if ((fd = open_exe(interp_name, &statl, &lcp->ctx.exit_line)) == -1)
                 LOADER_EXIT(errno);
             status = elf_load_hook(fd, interp_name, &lcp->ctx.start, &statl,
                                    &lcp->msg.spawn.i.parms);

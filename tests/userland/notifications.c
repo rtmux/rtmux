@@ -27,6 +27,7 @@
 #include <stdalign.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/procfs.h>
 #include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
@@ -424,13 +425,15 @@ static void test_connection_send_revoke(void)
 
 static int disc_fd = -1;
 
-/* The gauges a round must return to. */
+/* The first three gauges must return to baseline. Process use is diagnostic. */
 static const char *const disc_keys[] = {
     "soul.connect.used",
     "soul.notification.reserved",
     "soul.notification.used",
+    "soul.process.used",
 };
 #define DISC_KEYS (sizeof disc_keys / sizeof disc_keys[0])
+#define DISC_VERDICT_KEYS 3
 
 /* Run /bin/inject to completion with up to four arguments (NULL ends the
  * list): its exit status, or -1 if it did not run.
@@ -470,6 +473,25 @@ int inject_rcu_stall_waits(int hart, bool reset)
     snprintf(arg, sizeof arg, "%d", hart);
     n = inject_run("rcu-stall-waits", arg, reset ? "reset" : NULL);
     return n < 0 || n == 255 ? -1 : n;
+}
+
+/* RCU-sched waits, summed over every online hart, that had to wait for a hart
+ * held in an injected stall; reset clears the counts after reading. -1 on an
+ * error. Spawns a helper per hart, so never call it while a hart is held.
+ */
+int inject_rcu_stall_waits_all(bool reset)
+{
+    long harts = sysconf(_SC_NPROCESSORS_ONLN);
+    int sum = 0;
+
+    for (int h = 0; h < harts; h++) {
+        int n = inject_rcu_stall_waits(h, reset);
+
+        if (n < 0)
+            return -1;
+        sum += n;
+    }
+    return sum;
 }
 
 /* Wait, for three seconds at most, until thread tid of this process is blocked
@@ -695,9 +717,9 @@ enum {
 };
 
 /* One snapshot of keys into out, on fd or (fd < 0) a fresh open: 0, or -1 when
- * /sys/kstats could not be read or a key is missing.
+ * /sys/kstats could not be read or one of the first required keys is missing.
  */
-int kstats_sample(int fd, const char *const *keys, long *out, int n)
+static int kstats_sample_keys(int fd, const char *const *keys, long *out, int n, int required)
 {
     char buf[8192];
     int len, own = fd < 0, bad = 0;
@@ -707,22 +729,30 @@ int kstats_sample(int fd, const char *const *keys, long *out, int n)
     len = fd >= 0 ? kstats_read(fd, buf, sizeof buf) : -1;
     if (own && fd >= 0)
         (void) close(fd);
-    for (int i = 0; i < n; i++)
-        bad |= (out[i] = len > 0 ? kstats_get(buf, keys[i]) : -1) < 0;
+    for (int i = 0; i < n; i++) {
+        out[i] = len > 0 ? kstats_get(buf, keys[i]) : -1;
+        bad |= i < required && out[i] < 0;
+    }
     return bad ? -1 : 0;
 }
 
-int kstats_quiet(int fd, const char *const *keys, long *out, int n)
+int kstats_sample(int fd, const char *const *keys, long *out, int n)
+{
+    return kstats_sample_keys(fd, keys, out, n, n);
+}
+
+static int kstats_quiet_until(int fd, const char *const *keys, long *out, int n,
+                              int required, uint64_t give_up)
 {
     const _Atomic uint64_t *seq = soak_census_seq();
-    uint64_t give_up = test_mono_ns() + (uint64_t) KSTATS_QUIET_GIVEUP_MS * 1000000ULL, s0;
+    uint64_t s0;
 
     if (!seq)
-        return kstats_sample(fd, keys, out, n);
+        return kstats_sample_keys(fd, keys, out, n, required);
     for (;;) {
         s0 = atomic_load(seq);
         if (!(s0 & 1)) {
-            if (kstats_sample(fd, keys, out, n) != 0)
+            if (kstats_sample_keys(fd, keys, out, n, required) != 0)
                 return -1;
             if (atomic_load(seq) == s0)
                 return 0;
@@ -731,6 +761,13 @@ int kstats_quiet(int fd, const char *const *keys, long *out, int n)
             return -1;
         sleep_ms(KSTATS_POLL_MS);
     }
+}
+
+int kstats_quiet(int fd, const char *const *keys, long *out, int n)
+{
+    uint64_t give_up = test_mono_ns() + (uint64_t) KSTATS_QUIET_GIVEUP_MS * 1000000ULL;
+
+    return kstats_quiet_until(fd, keys, out, n, n, give_up);
 }
 
 int kstats_wait(int fd, const char *key, long want, int at_least, long *v)
@@ -884,6 +921,80 @@ static void disc_kill(pid_t pid)
     (void) waitpid(pid, &st, 0);
 }
 
+/* Wait for one quiet snapshot matching the campaign baseline. A failed
+ * read (including a census overlap) cannot replace the last valid sample.
+ */
+static const char *disc_wait_restore(const long *base, int got, char *detail, size_t dsz)
+{
+    uint64_t start = test_mono_ns();
+    uint64_t deadline = start + (uint64_t) KSTATS_WAIT_MS * 1000000ULL;
+    uint64_t now = start;
+    long sample[DISC_KEYS], last[DISC_KEYS];
+    int valid = 0;
+
+    do {
+        int rc = kstats_quiet_until(disc_fd, disc_keys, sample, DISC_KEYS,
+                                    DISC_VERDICT_KEYS, deadline);
+        now = test_mono_ns();
+        if (rc == 0 && now <= deadline) {
+            memcpy(last, sample, sizeof last);
+            valid = 1;
+            if (!memcmp(last, base, DISC_VERDICT_KEYS * sizeof *base)) {
+                if (got == DISC_CONNS)
+                    return NULL;
+                break;
+            }
+        }
+        if (now >= deadline)
+            break;
+        sleep_ms(KSTATS_POLL_MS);
+        now = test_mono_ns();
+    } while (now < deadline);
+
+    unsigned long ms = (unsigned long) ((now - start) / 1000000ULL);
+    if (valid)
+        snprintf(detail, dsz,
+                 "received %d, %lu ms, connect.used %ld->%ld notification.reserved %ld->%ld "
+                 "notification.used %ld->%ld process.used %ld->%ld",
+                 got, ms, base[0], last[0], base[1], last[1],
+                 base[2], last[2], base[3], last[3]);
+    else
+        snprintf(detail, dsz, "received %d, %lu ms, no valid final snapshot by deadline", got, ms);
+    return got == DISC_CONNS ? "gauges did not return to baseline" : "missing disconnect notice";
+}
+
+/* The baseline of disc_keys into base: a sample that has held for
+ * DISC_STILL samples with no more processes than procs, the count before the
+ * case spawned anything. A helper that waitpid has already returned can still
+ * hold its process soul and a reserved notification, which a baseline must not
+ * count. -1 if no such sample came by the deadline.
+ */
+#define DISC_STILL 25 /* half a second of unchanged samples */
+
+static int disc_baseline(long procs, long *base)
+{
+    uint64_t deadline = test_mono_ns() + (uint64_t) KSTATS_QUIET_GIVEUP_MS * 1000000ULL;
+    long sample[DISC_KEYS];
+    int still = 0, valid = 0;
+
+    if (procs < 0) /* unread: no sample could qualify */
+        return -1;
+    do {
+        if (kstats_quiet_until(disc_fd, disc_keys, sample, DISC_KEYS,
+                               DISC_KEYS, deadline) == 0) {
+            still = valid && !memcmp(sample, base, sizeof sample) ? still + 1 : 0;
+            memcpy(base, sample, sizeof sample);
+            valid = 1;
+            /* A read that waited out a census can end past the deadline. */
+            if (still >= DISC_STILL && sample[DISC_VERDICT_KEYS] <= procs &&
+                test_mono_ns() <= deadline)
+                return 0;
+        }
+        sleep_ms(KSTATS_POLL_MS);
+    } while (test_mono_ns() < deadline);
+    return -1;
+}
+
 /* One round from the gauges baseline (disc_keys); returns NULL on success, else
  * a static failure description.
  */
@@ -898,7 +1009,7 @@ static const char *disc_round(int chid,
                      chidarg, NULL};
     long conn0 = base[0], res0 = base[1], nused0 = base[2];
     long conn1 = -1, res1 = -1, nused1 = -1;
-    int got = 0, back;
+    int got = 0;
     pid_t pid;
 
     snprintf(chidarg, sizeof chidarg, "%d", chid);
@@ -940,16 +1051,7 @@ static const char *disc_round(int chid,
             (void) __connect_detach((uint64_t) n.scoid);
         }
     }
-    back = kstats_wait(disc_fd, "soul.connect.used", conn0, 0, &conn1) == 0;
-    back &= kstats_wait(disc_fd, "soul.notification.reserved", res0, 0, &res1) == 0;
-    back &= kstats_wait(disc_fd, "soul.notification.used", nused0, 0, &nused1) == 0;
-    if (got != DISC_CONNS || !back) {
-        snprintf(detail, dsz,
-                 "received %d, connect.used %+ld reserved %+ld notification.used %+ld",
-                 got, conn1 - conn0, res1 - res0, nused1 - nused0);
-        return "gauges did not return to baseline";
-    }
-    return NULL;
+    return disc_wait_restore(base, got, detail, dsz);
 }
 
 /* Returns 0 when it ran (the verdict goes through check), or TC_EXIT_SKIP when
@@ -957,11 +1059,14 @@ static const char *disc_round(int chid,
  */
 int disconnect_under_alloc_failure(void)
 {
-    char pidarg[16], detail[160] = "";
+    char pidarg[16], detail[320] = "";
     const char *why = NULL;
     long base[DISC_KEYS];
+    long procs;
     int chid, round;
 
+    if (kstats_quiet(-1, &disc_keys[DISC_VERDICT_KEYS], &procs, 1) != 0)
+        procs = -1; /* reported by the baseline, once the case runs */
     if (inject_run("alloc-status", NULL, NULL) != 0)
         return TC_EXIT_SKIP;
     disc_fd = open("/sys/kstats", O_RDONLY);
@@ -979,8 +1084,9 @@ int disconnect_under_alloc_failure(void)
     /* Every round returns the gauges to one baseline, read outside a soak
      * census, whose connections and notices would otherwise land in it.
      */
-    if (kstats_quiet(disc_fd, disc_keys, base, (int) DISC_KEYS) != 0) {
-        test_fail("disconnect_under_alloc_failure baseline", "/sys/kstats unreadable");
+    if (disc_baseline(procs, base) != 0) {
+        test_fail("disconnect_under_alloc_failure baseline",
+                  "/sys/kstats unreadable, or its gauges did not settle");
         (void) channel_destroy(chid);
         (void) close(disc_fd);
         return 0;
@@ -988,7 +1094,7 @@ int disconnect_under_alloc_failure(void)
     for (round = 0; round < DISC_ROUNDS && !why; round++)
         why = disc_round(chid, pidarg, base, detail, sizeof detail);
     if (why) {
-        char msg[256];
+        char msg[sizeof detail + 96];
 
         snprintf(msg, sizeof msg, "round %d: %s (%s)", round - 1, why, detail);
         test_fail("disconnect_under_alloc_failure", msg);
@@ -1100,10 +1206,222 @@ static void test_client_info_after_disconnect(void)
                  rc, err, rc2, err2);
         check(rc == -1 && err == ESRCH && rc2 == -1 && err2 == ESRCH,
               "client_info_after_disconnect gone client gives ESRCH", detail);
+
+        /* The rcvid of the client's message names no client either: a key
+         * call on it fails as the other rcvid calls do.
+         */
+        {
+            uint32_t out = 0xdeadbeef;
+
+            errno = 0;
+            rc = msg_key_data(rcvid, RTMUX_KEYDATA_VERIFY, 0, &out, NULL, 0);
+            err = errno;
+            snprintf(detail, sizeof detail, "rc=%d errno=%d out=%#x", rc, err,
+                     (unsigned) out);
+            check(rc == -1 && err == ESRCH && out == 0xdeadbeef,
+                  "client_info_after_disconnect key call on the gone client's "
+                  "rcvid gives ESRCH",
+                  detail);
+        }
     }
 
     (void) __connect_detach((uint64_t) info.scoid);
     (void) channel_destroy(chid);
+}
+
+/* Two connect attaches racing for the last connection RLIMIT_NOFILE allows:
+ * one gets it and the other EMFILE, and the count is back where it was once
+ * the winner closes. The limit was checked on entry, before the client's
+ * vec_slock, so both could pass it and both publish, leaving the process one
+ * connection over its limit. The child reads its limit, fills its table with
+ * side-channel connections to its own channel until EMFILE, closes one, and
+ * races two threads on separate harts for it.
+ *
+ * In side mode it does that NFDS_RACE_ROUNDS times with side channels. In
+ * grow mode it races once for descriptors at the two highest indices the
+ * limit allows: a fresh process holds only its few low descriptors, so the
+ * fd vector is short of both and each attach has to grow it, drop every lock
+ * and attach again. A grown vector stays grown, so every grow round is a
+ * fresh child. Exits 0, NFDS_RACE_SKIP when the descriptor limit is out of
+ * the range it handles, or 1 after printing what went wrong.
+ */
+#define NFDS_RACE_ROUNDS 48
+#define NFDS_RACE_GROW_ROUNDS 16
+#define NFDS_RACE_SKIP 2 /* the child's exit: a limit this test cannot use */
+
+struct nfds_racer {
+    int chid, index, coid, err, pin_err;
+    unsigned mask;
+};
+
+/* Counts the racers at the start line; NFDS_RACE_ABORT sends one back. */
+static atomic_int nfds_race_gate;
+#define NFDS_RACE_ABORT (-100)
+
+static void *nfds_racer_run(void *arg)
+{
+    struct nfds_racer *r = arg;
+
+    r->coid = -1;
+    r->pin_err = test_pin_mask(r->mask) != 0 ? (errno ? errno : -1) : 0;
+    (void) atomic_fetch_add(&nfds_race_gate, 1);
+    while (atomic_load(&nfds_race_gate) >= 0 &&
+           atomic_load(&nfds_race_gate) < 2)
+        ;
+    if (atomic_load(&nfds_race_gate) < 0)
+        return NULL;
+    errno = 0;
+    r->coid = connect_attach(0, getpid(), r->chid, (unsigned) r->index, 0);
+    r->err = r->coid == -1 ? errno : 0;
+    return NULL;
+}
+
+int nfds_race_child(bool grow)
+{
+    struct nfds_racer r[2];
+    struct rlimit rl;
+    pthread_t t[2];
+    int *coids = NULL;
+    int chid = -1, n = 0, max, extra, ret = 1, round, wins, emfiles;
+    int rounds = grow ? 1 : NFDS_RACE_ROUNDS;
+
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+        printf("nfds race: getrlimit failed (errno %d)\n", errno);
+        return 1;
+    }
+    if (rl.rlim_cur < 16 || rl.rlim_cur > 4096) {
+        printf("nfds race: RLIMIT_NOFILE %llu out of range\n",
+               (unsigned long long) rl.rlim_cur);
+        return NFDS_RACE_SKIP;
+    }
+    max = (int) rl.rlim_cur + 16;
+    if (!(coids = malloc((size_t) max * sizeof *coids)) ||
+        (chid = channel_create(0)) == -1)
+        goto out;
+    while (n < max && (coids[n] = connect_attach(0, getpid(), chid,
+                                                 RTMUX_SIDE_CHANNEL, 0)) != -1)
+        n++;
+    if (n == max || errno != EMFILE || n == 0) {
+        printf("nfds race: fill to a limit of %d stopped at %d errno %d\n",
+               (int) rl.rlim_cur, n, errno);
+        goto out;
+    }
+    (void) __connect_detach((uint64_t) coids[--n]); /* one left */
+    if (grow && (fcntl((int) rl.rlim_cur - 1, F_GETFD) != -1 ||
+                 fcntl((int) rl.rlim_cur - 2, F_GETFD) != -1)) {
+        printf("nfds race: descriptors %d and %d already open\n",
+               (int) rl.rlim_cur - 2, (int) rl.rlim_cur - 1);
+        goto out;
+    }
+
+    for (round = 0; round < rounds; round++) {
+        atomic_store(&nfds_race_gate, 0);
+        for (int i = 0; i < 2; i++) {
+            r[i] = (struct nfds_racer) {
+                .chid = chid,
+                .index = grow ? (int) rl.rlim_cur - 1 - i
+                              : (int) RTMUX_SIDE_CHANNEL,
+                .mask = 2U << i,
+            };
+            if (pthread_create(&t[i], NULL, nfds_racer_run, &r[i]) != 0) {
+                printf("nfds race: pthread_create failed\n");
+                if (i) {
+                    atomic_store(&nfds_race_gate, NFDS_RACE_ABORT);
+                    (void) pthread_join(t[0], NULL);
+                }
+                goto out;
+            }
+        }
+        wins = emfiles = 0;
+        for (int i = 0; i < 2; i++) {
+            (void) pthread_join(t[i], NULL);
+            wins += r[i].coid != -1;
+            emfiles += r[i].coid == -1 && r[i].err == EMFILE;
+        }
+        for (int i = 0; i < 2; i++)
+            if (r[i].coid != -1)
+                (void) __connect_detach((uint64_t) r[i].coid);
+        if (r[0].pin_err || r[1].pin_err) {
+            /* Not on harts of their own, they may not race at all. */
+            printf("nfds race: pinning the racers failed (errno %d/%d)\n",
+                   r[0].pin_err, r[1].pin_err);
+            goto out;
+        }
+        if (wins != 1 || emfiles != 1) {
+            printf("nfds race: round %d (%s): coids %d/%d errno %d/%d\n",
+                   round, grow ? "growing the fd vector" : "side channels",
+                   r[0].coid, r[1].coid, r[0].err, r[1].err);
+            goto out;
+        }
+    }
+
+    /* The count is where it was: one more fits, and no other. */
+    extra = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0);
+    errno = 0;
+    coids[n] = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0);
+    if (extra == -1 || coids[n] != -1 || errno != EMFILE) {
+        printf("nfds race: after the rounds, attaches gave %d then %d (errno "
+               "%d)\n",
+               extra, coids[n], errno);
+        if (coids[n] != -1)
+            n++;
+    } else {
+        ret = 0;
+    }
+    if (extra != -1)
+        (void) __connect_detach((uint64_t) extra);
+out:
+    while (n)
+        (void) __connect_detach((uint64_t) coids[--n]);
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    free(coids);
+    return ret;
+}
+
+static int nfds_race_spawn(char *mode)
+{
+    char *argv[] = {"syscall_testing", "--nfds-race-child", mode, NULL};
+    int status = -1, rc;
+    pid_t pid;
+
+    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+    if (rc != 0)
+        return -1;
+    if (test_waitpid(pid, &status) != pid)
+        status = -1;
+    return status;
+}
+
+static void test_nfds_race(void)
+{
+    char detail[64];
+    int status, round;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3) {
+        test_skip("nfds race", "three harts required");
+        return;
+    }
+    status = nfds_race_spawn("side");
+    if (status != -1 && WIFEXITED(status) &&
+        WEXITSTATUS(status) == NFDS_RACE_SKIP) {
+        test_skip("nfds race", "RLIMIT_NOFILE outside 16..4096");
+        return;
+    }
+    snprintf(detail, sizeof detail, "status %#x", status);
+    check(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "two attaches racing for the last connection: one EMFILE", detail);
+    for (round = 0; round < NFDS_RACE_GROW_ROUNDS; round++) {
+        status = nfds_race_spawn("grow");
+        if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            break;
+    }
+    snprintf(detail, sizeof detail, "round %d of %d, status %#x", round,
+             NFDS_RACE_GROW_ROUNDS, status);
+    check(round == NFDS_RACE_GROW_ROUNDS,
+          "attaches racing to grow the fd vector for the last connection: "
+          "one EMFILE",
+          detail);
 }
 
 /* A global channel has no owning process and takes no receive, so a
@@ -1638,6 +1956,7 @@ static void test_notification_foreign_cap(void)
 struct lend_window {
     int chid, coid;
     pthread_t server, bystander;
+    struct stall_watch *watch;
     atomic_int primed, go, took, done;
     atomic_int reply;    /* the send lend case: the server may reply */
     atomic_int unpinned; /* a thread of the case could not take its hart */
@@ -1708,9 +2027,16 @@ static void *lend_sender(void *arg)
 
     if (test_pin_mask(LEND_SENDER_MASK) != 0) {
         atomic_store(&w->unpinned, 1);
+        if (w->watch)
+            stall_watch_release(w->watch);
         return NULL; /* send_rc stays -1 and no hold is taken */
     }
     (void) lend_set_fifo(LEND_SENDER_PRIO);
+    /* Start the bounded poll once the sender is ready to enter the syscall. */
+    if (w->watch && stall_watch_go(w->watch) != 0) {
+        stall_watch_release(w->watch);
+        return NULL;
+    }
     w->send_start_ns = mono_ns();
     errno = 0;
     w->send_rc = msg_send_notification(
@@ -2345,6 +2671,142 @@ int send_lend_window(void)
     return 0;
 }
 
+/* A pending loan belongs to the channel it was lent for. The thread serves A
+ * (a timed-out receive names it), a notification queued there lends it its
+ * priority, and a receive on B, which times out with nothing queued, must end
+ * that loan: B's queue is empty, so nothing is left to lend.
+ */
+#define MOVE_BASE 10
+#define MOVE_PRIO 20
+
+static int move_curprio(void)
+{
+    struct sched_param sp;
+
+    return __sched_get(0, 0, &sp) == -1 ? -1 : sp.sched_curpriority;
+}
+
+static bool move_to_empty(int chid)
+{
+    struct _notification n;
+    test_receive_within(1000000ULL);
+    return msg_receive_notification(chid, &n, sizeof n, NULL) == -1 &&
+           errno == ETIMEDOUT;
+}
+
+void held_loan_move(void)
+{
+    enum { C_PRIO = 14 };
+    struct stall_watch watch = {.pid = -1};
+    struct lend_window w = {.chid = -1, .coid = -1, .send_rc = -1, .watch = &watch};
+    struct sched_param before;
+    char pid[24], chid[16], why[160];
+    int b = -1, c = -1, coid_c = -1, during = -1, after = -1;
+    int policy = __sched_get(0, 0, &before);
+    pthread_t sender;
+    bool entered = false, moved = false;
+    uint64_t moved_at = 0;
+
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    if (policy < 0 || test_pin_mask(LEND_SERVER_MASK) ||
+        lend_set_fifo(MOVE_BASE) != EOK ||
+        !test_chan_open(0, &w.chid, &w.coid) ||
+        (b = channel_create(0)) == -1 || !test_chan_open(0, &c, &coid_c) ||
+        !move_to_empty(w.chid)) {
+        test_fail("held loan move fixture", "could not serve A");
+        goto out;
+    }
+    snprintf(chid, sizeof chid, "%d", w.chid);
+    if (inject_run("stall-loan-match", pid, chid) != 0 ||
+        stall_watch_start_spin(&watch, "loan-match") != 0 ||
+        pthread_create(&sender, NULL, lend_sender, &w) != 0) {
+        test_fail("held loan move fixture", "could not start sender or watcher");
+        goto out;
+    }
+    entered = stall_watch_entered(&watch);
+    moved = entered && move_to_empty(b) && move_to_empty(c) &&
+            msg_send_notification(coid_c, C_PRIO, LEND_CODE, 3) == EOK;
+    during = move_curprio();
+    moved_at = mono_ns();
+    if (entered)
+        stall_watch_release(&watch);
+    (void) pthread_join(sender, NULL);
+    after = move_curprio();
+    bool released = inject_run("site-status", "loan-match-released", NULL) == 0;
+    snprintf(why, sizeof why, "held %d, released %d, moved %d, A send %d, C priority %d -> %d",
+             entered, released, moved, w.send_rc, during, after);
+    printf("  INFO  held loan move: %s\n", why);
+    if (!entered)
+        printf("  INFO  loan-match post-send site-status rc %d (0 taken, 3 untaken)\n",
+               inject_run("site-status", "loan-match", NULL));
+    check(moved && w.send_rc == EOK && during == C_PRIO && after == C_PRIO &&
+              released && w.send_start_ns <= moved_at && moved_at <= w.send_end_ns,
+          "a held raise for A preserves C's pending priority", why);
+out:
+    stall_watch_finish(&watch);
+    (void) inject_run("stall-loan-match", DISC_PID_NONE, "1");
+    if (w.coid != -1)
+        (void) __connect_detach((uint64_t) w.coid);
+    if (coid_c != -1)
+        (void) __connect_detach((uint64_t) coid_c);
+    if (w.chid != -1)
+        (void) channel_destroy(w.chid);
+    if (b != -1)
+        (void) channel_destroy(b);
+    if (c != -1)
+        (void) channel_destroy(c);
+    if (policy >= 0)
+        (void) __sched_set(0, 0, policy, &before);
+    (void) test_pin_mask(~0U);
+}
+
+static void test_pending_loan_moves_with_channel(void)
+{
+    struct sched_param before, base = {.sched_priority = MOVE_BASE};
+    struct _notification n;
+    int policy, chid_a = -1, coid_a = -1, chid_b = -1;
+    int lent = -1, after = -1, rc_a, rc_b, err_b;
+    char detail[128];
+
+    policy = __sched_get(0, 0, &before);
+    if (policy == -1 || __sched_set(0, 0, SCHED_FIFO, &base) != EOK) {
+        test_fail("pending loan move fixture", strerror(errno));
+        return;
+    }
+    if (!test_chan_open(0, &chid_a, &coid_a) ||
+        (chid_b = channel_create(0)) == -1) {
+        test_fail("pending loan move fixture", strerror(errno));
+        goto out;
+    }
+    test_receive_within(1000000ULL);
+    rc_a = msg_receive_notification(chid_a, &n, sizeof n, NULL);
+    if (rc_a != -1 ||
+        msg_send_notification(coid_a, MOVE_PRIO, 11, 1) != EOK) {
+        test_fail("pending loan move fixture", "could not serve A");
+        goto out;
+    }
+    lent = move_curprio();
+    test_receive_within(1000000ULL);
+    errno = 0;
+    rc_b = msg_receive_notification(chid_b, &n, sizeof n, NULL);
+    err_b = errno;
+    after = move_curprio();
+    snprintf(detail, sizeof detail,
+             "lent %d (want %d), receive on B rc %d errno %d, then at %d (want %d)",
+             lent, MOVE_PRIO, rc_b, err_b, after, MOVE_BASE);
+    check(lent == MOVE_PRIO && rc_b == -1 && err_b == ETIMEDOUT &&
+              after == MOVE_BASE,
+          "a receive on another channel ends the pending loan", detail);
+out:
+    if (coid_a != -1)
+        (void) __connect_detach((uint64_t) coid_a);
+    if (chid_a != -1)
+        (void) channel_destroy(chid_a);
+    if (chid_b != -1)
+        (void) channel_destroy(chid_b);
+    (void) __sched_set(0, 0, policy, &before);
+}
+
 void test_notifications(void)
 {
     struct sched_param before;
@@ -2426,6 +2888,8 @@ void test_notifications(void)
     test_sigevent_foreign_code();
     test_notification_global_channel();
     test_client_info_after_disconnect();
+    test_nfds_race();
+    test_pending_loan_moves_with_channel();
     if (disconnect_under_alloc_failure() == TC_EXIT_SKIP)
         test_skip("disconnect_under_alloc_failure", "fault injection unavailable");
 }
@@ -2508,7 +2972,15 @@ int inject_serve_cmd(struct inject_serve *k, const char *fmt, ...)
     va_end(ap);
     strcat(line, "\n");
     inject_serve_send(k, line);
-    return inject_serve_line(k, line, sizeof line) ? atoi(line) : -1;
+    /* A command may print lines of its own before its status. */
+    while (inject_serve_line(k, line, sizeof line)) {
+        char *end;
+        long status = strtol(line, &end, 10);
+
+        if (end != line && !*end)
+            return (int) status;
+    }
+    return -1;
 }
 
 void inject_serve_stop(struct inject_serve *k)

@@ -140,6 +140,7 @@ change or go with its code.
 | --- | --- | --- | --- | --- |
 | `BAD set_active_thread` | diagnostic | kernel | cpu, thp | `kernel/core/globals.c` |
 | `BUG` | diagnostic | kernel | prot | `arch/riscv/cpu-pte.c` |
+| `busy-settle` | diagnostic | kernel | sampled, dispatched, preempt, settled, delay, tick | `kernel/debug/inject.c` |
 | `cpu_map_pages` | diagnostic | kernel | va | `arch/riscv/cpu-pgtable.c` |
 | `DIAG` | diagnostic | kernel | next-timer, now | `kernel/debug/inject.c` |
 | `DIAG copier` | diagnostic | kernel | last, polls, taken | `kernel/debug/inject.c` |
@@ -160,6 +161,7 @@ change or go with its code.
 | `PCIe window` | diagnostic | kernel | cpu, flags, pci, size | `arch/riscv/startup/board.c` |
 | `proc_exit` | diagnostic | kernel | pid | `kernel/ext/exit.c` |
 | `riscv_map` | diagnostic | kernel | flags, pa, size, va | `arch/riscv/startup/mmu.c` |
+| `roottask` | diagnostic | kernel | requested, configured, empty, size_mismatch | `kernel/thread/lifecycle.c`, a roottask pool thread refused for want of a stack (rate-limited) |
 | `syspage` | diagnostic | kernel | cpupage, kern_cpupage, kern_syspage, size, total, user_cpupage, user_syspage, window | `kernel/startup/cpu-syspage-memory.c` |
 | `walk_asinfo` | diagnostic | kernel | as, name, num, str | `kernel/lib/walk-asinfo.c` |
 | `as_mmap ENTER` | diagnostic | roottask | boff, fd, flags, obp, pid, prot, sz, va | `servers/roottask/mem/as/mmap.c` |

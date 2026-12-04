@@ -555,6 +555,14 @@ void __attribute__((noreturn)) kernel_exit(void)
         break;
     }
 
+    /* The thread resumes in user mode with no kill left to take: an interrupt
+     * the wait it returns from took is the thread's now, and an exit hands
+     * nothing on for it (interrupt_heir_replay).
+     */
+    if (!(thp->reg.sstatus & SSTATUS_SPP) &&
+        (thp->internal_flags & RTMUX_ITF_INTR_WOKEN))
+        ITF_CLR(thp, RTMUX_ITF_INTR_WOKEN_ALL);
+
     /* FP ownership. User FP registers are loaded lazily: only a thread whose
      * context is still live in this hart's registers (it was the last to load
      * them here, and no other hart has loaded it since) may resume with FP

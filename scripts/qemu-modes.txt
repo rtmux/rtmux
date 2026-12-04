@@ -9,6 +9,7 @@
 boot
 boot-guard-split
 boot-manifest
+boot-reserve
 crash-inject    # waived: needs a gdb stub and a deliberately crashed guest (--gdb-on-timeout); run on demand, like hang-inject
 crash-inject-shutdown    # waived: as crash-inject, for a guest that crashes and powers off
 crash-storm
@@ -60,8 +61,10 @@ lkl-netd-restart
 lkl-netd-revoke
 lkl-netd-stale
 loader-negative
+loan-privatize    # waived: debug-inject runs the held loan and copy failure checks; pte-partial runs the 1000 fresh copies
 lock-debug
 logger-restart
+long-send-destroy    # waived: reply-claim runs the same channel teardown checks in CI
 monotonic-time
 mutex-uncontended
 mutex-wake

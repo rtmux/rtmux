@@ -40,6 +40,7 @@ KEEP_LOGS=$GDB_ON_TIMEOUT
 REQUIRE_SUPPORTED=0
 DISK_SUITE=0
 NVME_SMOKE=0
+IDLES_AT_LOGIN=0 # boot modes that idle at login: (set per mode below)
 STRESS=0
 DIFFERENTIAL=0
 NET_LOG_DIFF=0
@@ -613,8 +614,11 @@ Options:
                     "version skew:" line),
                     rt-check-instr (rt-check with CONFIG_INSTRUMENTATION=y),
                     debug-inject (CONFIG_DEBUG_INJECT=y; stall hart 1 for 3 s),
+                    loan-privatize (held channel loan and fresh private mappings),
                     pte-partial (focused page-table, alias and zero-failure tests),
                     reply-claim (focused message claim and wake tests; CPUS>=4),
+                    long-send-destroy (only reply-claim's
+                    long_send_destroyed_midway; CPUS>=4),
                     hart-watchdog (CONFIG_STALL_DETECTOR=y + CONFIG_DEBUG_INJECT=y;
                     stall hart 2 for 3 s, expect one neighbour-watchdog report),
                     hart-watchdog-console (as hart-watchdog, with the stalled hart
@@ -663,8 +667,12 @@ Options:
                     every wake must find the level masked and every
                     attempt end ok; then holds across interrupt hand-overs:
                     a dispatch across an exit's hand-over must wake the
-                    waiting heir, and a claim across the last detach or a
-                    detach and attach must reach the next attachment),
+                    waiting heir, a claim across the last detach or a
+                    detach and attach must reach the next attachment, a
+                    delivery held before its pending mark must wake an
+                    heir that began to wait, an interrupt an exiting IST
+                    never saw must reach its heir (and one it saw must not),
+                    and a hand-over must pass an exited thread over),
                     fdt-cpu-status (disables cpu@1 in the QEMU DTB, once with
                     status before mmu-type and once after, and requires the
                     kernel to withhold that hart yet pass irq-notify),
@@ -672,6 +680,8 @@ Options:
                     the kernel must say so and start init, and dev-nvme's
                     interrupt attach must fail with EINVAL),
                     interactive-smoke, boot,
+                    boot-reserve (check a 4 GiB reservation, the only aligned
+                    span in a fragmented bank, and oversized -R arguments),
                     lkl-host-selftest, lkl-fsd-crash, lkl-fsd-tree,
                     lkl-fsd-tree-split (pins lkl-measure load to CPU1 and the
                     native RT probe to CPU0), lkl-fsd-tree-isolated (also pins
@@ -752,7 +762,9 @@ Options:
                     (scripts/gdb/dump-state.gdb) into build/lkl-logs/MODE-N.dump
                     before killing QEMU; implies --keep-logs.
                     QEMU_REGRESS_DUMP_EVERY=N also dumps the running guest
-                    every N seconds and lets it run on
+                    every N seconds and lets it run on. In syscall-testing
+                    this keeps observing after PASS until QMP reports shutdown
+                    (requires python3).
   --keep-logs       Keep passing logs (at build/lkl-logs/MODE-idx.log) instead
                     of deleting them; IOMMU DTB preflights also keep
                     build/lkl-logs/MODE-iommu.{dtb,dts}
@@ -1465,6 +1477,44 @@ check_fdt_cpu_status()
     FDT_CPU_SEEN="$seen"
 }
 
+# Keep early workspace below the initrd, then split the bank immediately
+# before the only usable 128 MiB boundary. The aligned upper gap is smaller.
+patch_boot_reserve_dts()
+{
+    sed '/^\/dts-v1\/;/a\
+/memreserve/ 0x8a800000 0x1000;\
+/memreserve/ 0x87fff000 0x1000;' "$1" >"$2"
+}
+
+# check_boot_reserve LOG SIZE [START] matches a reserved asinfo entry.
+# The entry names its string by offset, which -Sstrings prints as [off]'name'.
+check_boot_reserve()
+{
+    local size="$2" start="${3:-}" off line s e
+
+    if [ -n "$start" ]; then
+        require_log_patterns "$1" "fragmented RAM fixture" \
+            'fdt: reserved /memreserve/ \[8a800000\.\.8a801000\)' \
+            'fdt: reserved /memreserve/ \[87fff000\.\.88000000\)' || return 1
+    fi
+    off="$(grep -aoE "\[[0-9]+\]'reserved'" "$1" | head -n 1 | tr -dc '0-9')"
+    if [ -z "$off" ]; then
+        echo "  FAIL     ${MODE} the strings section has no 'reserved'"
+        return 1
+    fi
+    while read -r line; do
+        [[ $line =~ \)\ ([0-9a-f]+)-([0-9a-f]+)\  ]] || continue
+        s="${BASH_REMATCH[1]}" e="${BASH_REMATCH[2]}"
+        (( 0x$e - 0x$s + 1 == size )) || continue
+        [[ -z $start ]] || (( 0x$s == start )) || continue
+        echo "  PASS     ${MODE} reserved [${s}..${e}]"
+        return 0
+    done < <(grep -aE "\) [0-9a-f]+-[0-9a-f]+ o:.* n:${off}[[:space:]]*\$" "$1" | tr -d '\r')
+    echo "  FAIL     ${MODE} missing expected reserved asinfo entry (name offset ${off})"
+    grep -aE '\) [0-9a-f]+-[0-9a-f]+ o:' "$1" | tail -n 40
+    return 1
+}
+
 mode_needs_lkl_ext4_seed()
 {
     case "$MODE" in
@@ -1915,6 +1965,8 @@ case "$MODE" in
         FAIL_MARKER="RTMux irq-notify-hold: FAIL"
         MODE_ARG="rtmux.run=irq-notify-hold"
         NEEDS_DEBUG_INJECT=1
+        # Its hand-over rounds spawn an injection each.
+        [ "$TIMEOUT_SET" -eq 1 ] || TIMEOUT=600
         [ -n "${CPUS:-}" ] || CPUS=4
         export CPUS
         if [ "$CPUS" -lt 4 ]; then
@@ -1922,33 +1974,37 @@ case "$MODE" in
             exit 2
         fi
         ;;
-    pte-partial)
-        BEGIN_MARKER="RTMux pte-partial: BEGIN"
-        PASS_MARKER="RTMux pte-partial: PASS"
-        FAIL_MARKER="RTMux pte-partial: FAIL"
-        MODE_ARG="rtmux.run=pte-partial"
+    pte-partial|loan-privatize)
+        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
+        PASS_MARKER="RTMux ${MODE}: PASS"
+        FAIL_MARKER="RTMux ${MODE}: FAIL"
+        MODE_ARG="rtmux.run=${MODE}"
         NEEDS_DEBUG_INJECT=1
         [ -n "${CPUS:-}" ] || CPUS=4
         export CPUS
+        if [ "$MODE" = "loan-privatize" ] && [ "$CPUS" -lt 3 ]; then
+            echo "qemu-regress: loan-privatize needs CPUS >= 3" >&2
+            exit 2
+        fi
         ;;
-    reply-claim)
-        BEGIN_MARKER="RTMux reply-claim: BEGIN"
-        PASS_MARKER="RTMux reply-claim: PASS"
-        FAIL_MARKER="RTMux reply-claim: FAIL"
-        MODE_ARG="rtmux.run=reply-claim"
+    reply-claim|long-send-destroy)
+        BEGIN_MARKER="RTMux ${MODE}: BEGIN"
+        PASS_MARKER="RTMux ${MODE}: PASS"
+        FAIL_MARKER="RTMux ${MODE}: FAIL"
+        MODE_ARG="rtmux.run=${MODE}"
         NEEDS_DEBUG_INJECT=1
         [ -n "${CPUS:-}" ] || CPUS=4
         case "$CPUS" in
-            *[!0-9]*|'') echo "qemu-regress: reply-claim requires CPUS>=4" >&2; exit 2 ;;
+            *[!0-9]*|'') echo "qemu-regress: ${MODE} requires CPUS>=4" >&2; exit 2 ;;
         esac
         while [ "${CPUS#0}" != "$CPUS" ]; do CPUS=${CPUS#0}; done
         [ -n "$CPUS" ] || CPUS=0
         if [ "${#CPUS}" -gt 3 ]; then
-            echo "qemu-regress: reply-claim CPUS value is too large" >&2
+            echo "qemu-regress: ${MODE} CPUS value is too large" >&2
             exit 2
         fi
         if [ "$CPUS" -lt 4 ]; then
-            echo "qemu-regress: reply-claim requires CPUS>=4" >&2
+            echo "qemu-regress: ${MODE} requires CPUS>=4" >&2
             exit 2
         fi
         export CPUS
@@ -2336,12 +2392,22 @@ case "$MODE" in
         apply_timeout_scale
         exec "$SCRIPT_DIR/check-version-skew.sh" --timeout "$TIMEOUT"
         ;;
-    boot)
+    boot|boot-reserve)
         BEGIN_MARKER='Mounting '
         PASS_MARKER='^login:'
         PASS_GREP=-E
         FAIL_MARKER='*** /usr unavailable'
         MODE_ARG=''
+        IDLES_AT_LOGIN=1
+        # boot-reserve: a reservation of 4 GiB or more must not be cut to 32
+        # bits. Boot with 8 GiB of RAM and -R4G, have the kernel print its
+        # asinfo and strings (-vvv -Sasinfo -Sstrings), and require a reserved
+        # entry of exactly 4 GiB (check_boot_reserve).
+        if [ "$MODE" = boot-reserve ]; then
+            export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-snapshot"
+            export EMU_MEM_MB=8192
+            export EMU_EXTRA_CMDLINE="-T -vvv -Sasinfo -Sstrings -R4G"
+        fi
         ;;
     boot-guard-split)
 
@@ -2357,6 +2423,7 @@ case "$MODE" in
         PASS_GREP=-E
         FAIL_MARKER='*** /usr unavailable'
         MODE_ARG=''
+        IDLES_AT_LOGIN=1
         export EMU_MEM_MB=512
         ;;
     pci-nvme-smoke)
@@ -2820,29 +2887,37 @@ dump_guest_state()
        grep -q "DUMP COMPLETE" "$dump"; then
         echo "# result: complete" >>"$dump"
 
-        # User-mode return addresses (roottask is a fixed-VA image at
-        # 0xc0000000) do not resolve in the kernel ELF; symbolize them here.
-        local roottask="${EMU_BUILD_DIR:-${BUILD_DIR:-$TOP_DIR/build}}/servers/roottask/roottask"
-        local a2l="${ADDR2LINE:-${CROSS_COMPILE:-riscv-none-elf-}addr2line}"
-        if [ -f "$roottask" ] && command -v "$a2l" >/dev/null 2>&1; then
-            echo "# roottask symbols for \$ra/\$sepc values at 0xc0000000+:" >>"$dump"
-            grep -aoE '^\$(ra|sepc) = (0xc[0-9a-f]{7}|[0-9]{10})' "$dump" |
-                while read -r _ _ v; do
-                    case "$v" in 0x*) ;; *) v=$(printf '0x%x' "$v") ;; esac
-                    printf '#   %s -> %s\n' "$v" \
-                        "$("$a2l" -f -e "$roottask" "$v" 2>/dev/null | paste -sd' ')" >>"$dump"
-                done
-            # The saved pc/ra of each READY or running thread, by the same map.
-            echo "# thread pc/ra at 0xc0000000+:" >>"$dump"
-            grep -aoE '(pc|ra)=0xc[0-9a-f]{7}' "$dump" | sort -u |
-                while IFS== read -r k v; do
-                    printf '#   %s %s -> %s\n' "$k" "$v" \
-                        "$("$a2l" -f -e "$roottask" "$v" 2>/dev/null | paste -sd' ')" >>"$dump"
-                done
+        if [ "${6:-}" != defer-symbols ]; then
+            symbolize_guest_dump "$dump"
         fi
     else
         echo "# result: GDB FAILED or timed out; this dump is INCOMPLETE" >>"$dump"
         echo "  HANG     ${MODE}: gdb dump failed or incomplete (see ${dump})"
+    fi
+}
+
+symbolize_guest_dump()
+{
+    local dump="$1"
+    # User-mode return addresses (roottask is a fixed-VA image at
+    # 0xc0000000) do not resolve in the kernel ELF; symbolize them here.
+    local roottask="${EMU_BUILD_DIR:-${BUILD_DIR:-$TOP_DIR/build}}/servers/roottask/roottask"
+    local a2l="${ADDR2LINE:-${CROSS_COMPILE:-riscv-none-elf-}addr2line}"
+    if [ -f "$roottask" ] && command -v "$a2l" >/dev/null 2>&1; then
+        echo "# roottask symbols for \$ra/\$sepc values at 0xc0000000+:" >>"$dump"
+        grep -aoE '^\$(ra|sepc) = (0xc[0-9a-f]{7}|[0-9]{10})' "$dump" |
+            while read -r _ _ v; do
+                case "$v" in 0x*) ;; *) v=$(printf '0x%x' "$v") ;; esac
+                printf '#   %s -> %s\n' "$v" \
+                    "$("$a2l" -f -e "$roottask" "$v" 2>/dev/null | paste -sd' ')" >>"$dump"
+            done
+        # The saved pc/ra of each READY or running thread, by the same map.
+        echo "# thread pc/ra at 0xc0000000+:" >>"$dump"
+        grep -aoE '(pc|ra)=0xc[0-9a-f]{7}' "$dump" | sort -u |
+            while IFS== read -r k v; do
+                printf '#   %s %s -> %s\n' "$k" "$v" \
+                    "$("$a2l" -f -e "$roottask" "$v" 2>/dev/null | paste -sd' ')" >>"$dump"
+            done
     fi
 }
 
@@ -2924,6 +2999,38 @@ report_teardown_span()
         --target "qemu-system-riscv64 ${qemu_version:-unknown} virt, ${CPUS:-1} vCPU, ${EMU_MEM_MB}M, TCG multi-thread" \
         --opensbi "QEMU bundled default (-bios ${BIOS:-default})" \
         --kernel-git-sha "$git_sha" >"${log}.rt-budget.md"
+}
+
+# report_pte_span LOG: rt-check-instr's pte-span verdict line must be there,
+# and becomes rt-budget blocks in LOG.pte-span.rt-budget.md.
+report_pte_span()
+{
+    local log="$1" summary git_sha qemu_version cfg_hash="unknown"
+
+    summary=$(tr -d '\r' <"$log" | grep -a '^pte-span: rounds=' | tail -n 1)
+    if [ -z "$summary" ]; then
+        echo "  FAIL     ${MODE}: pte-span printed no verdict (skipped or died)"
+        tr -d '\r' <"$log" | grep -a '^pte-span' | tail -n 5
+        return 1
+    fi
+    echo "  $summary"
+    if [ -f .config ]; then
+        if command -v sha256sum >/dev/null 2>&1; then
+            cfg_hash="sha256:$(sha256sum .config | cut -d' ' -f1)"
+        else
+            cfg_hash="sha256:$(shasum -a 256 .config | cut -d' ' -f1)"
+        fi
+    fi
+    qemu_version=$("${QEMU:-qemu-system-riscv64}" --version 2>/dev/null |
+        sed -n '1s/^QEMU emulator version //p')
+    git_sha=${RTMUX_GIT_SHA:-$(git rev-parse --short HEAD 2>/dev/null || printf unknown)}
+    echo "  TRACE    ${log}.pte-span.rt-budget.md"
+    python3 scripts/rt-trace-budget.py --pte-span-log "$log" \
+        --command "scripts/qemu-regress.sh --mode $MODE --timeout $TIMEOUT_BASE --keep-logs" \
+        --config-hash "$cfg_hash" \
+        --target "qemu-system-riscv64 ${qemu_version:-unknown} virt, ${CPUS:-1} vCPU, ${EMU_MEM_MB}M, TCG multi-thread" \
+        --opensbi "QEMU bundled default (-bios ${BIOS:-default})" \
+        --kernel-git-sha "$git_sha" >"${log}.pte-span.rt-budget.md"
 }
 
 # check_hartwatch_reports LOG: neighbour-watchdog verdict. hart-watchdog needs
@@ -3159,6 +3266,7 @@ check_hang_inject_dump()
     return 1
 }
 
+# run_one INDEX [RESERVED_SIZE [RESERVED_START]]
 run_one()
 {
     local idx="$1"
@@ -3166,6 +3274,11 @@ run_one()
     local cmd
     local mounted_line login_line
     local pass_seen=0
+    local observe_shutdown=0 qmp_shutdown_seen=0
+    if [ "$MODE" = "syscall-testing" ] && [ "$GDB_ON_TIMEOUT" -eq 1 ] &&
+       [ "$DUMP_EVERY" -gt 0 ]; then
+        observe_shutdown=1
+    fi
     local pass_grace="$PASS_GRACE"
 
     # Kept logs go to a stable, findable path so follow-on post-processing
@@ -3238,9 +3351,13 @@ s = socket.socket()
 s.bind(("127.0.0.1", 0))
 print(s.getsockname()[1])' 2>/dev/null) ||
             gdb_port=
-        [ -n "$gdb_port" ] || gdb_port=$((20000 + ($$ % 20000) + idx))
+        [ -n "$gdb_port" ] || gdb_port=$((20000 + ($$ % 20000) + ${idx%%-*}))
         cmd+=("-gdb-live=${gdb_port}")
         wrap_timeout=$((TIMEOUT + HANG_DUMP_S + 20)) # headroom for the dump
+        if [ "$observe_shutdown" -eq 1 ]; then
+            # The inner timeout excludes time spent collecting live dumps.
+            wrap_timeout=$((wrap_timeout + (TIMEOUT / DUMP_EVERY) * (HANG_DUMP_S + 2)))
+        fi
 
         # A guest that powers off would take QEMU, and the state to dump, with
         # it: keep the stopped guest, and ask QMP whether it has shut down.
@@ -3248,6 +3365,9 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         if command -v python3 >/dev/null 2>&1; then
             qmp_sock="$(mktemp -u /tmp/rtmux-qmp.XXXXXX)"
             qmp_opts="-no-shutdown -qmp unix:${qmp_sock},server=on,wait=off"
+        elif [ "$observe_shutdown" -eq 1 ]; then
+            echo "  FAIL     syscall-testing periodic dumps need python3 to observe shutdown via QMP"
+            return 1
         fi
     fi
 
@@ -3279,12 +3399,15 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     EMU_QEMU_OPTS="$steal_opts" \
         "$TIMEOUT_CMD" "$wrap_timeout" "${cmd[@]}" <"$stdin_src" >"$log" 2>&1 &
     local runner=$!
-    local terminal=0
+    local terminal=0 dump_symbols=inline
+    local deferred_dumps=()
+    [ "$observe_shutdown" -eq 0 ] || dump_symbols=defer-symbols
     while kill -0 "$runner" 2>/dev/null; do
         # crash-inject-shutdown's crash report comes before its power-off:
         # once it is in the log, leave it to the shutdown check below, which
         # dumps the stopped guest. Any signature before it ends the run here.
-        if grep -Fq -e "$FAIL_MARKER" -e "RTMux ${MODE}: SKIP" "$log" ||
+        if { [ "$observe_shutdown" -eq 0 ] && grep -Fq "$FAIL_MARKER" "$log"; } ||
+           grep -Fq "RTMux ${MODE}: SKIP" "$log" ||
            { { [ "$MODE" != "crash-inject-shutdown" ] ||
                ! grep -aFq "FATAL: power-off crash requested by debug-inject" "$log"; } &&
              grep -Eq "$BAD_RE" "$log"; }; then
@@ -3321,7 +3444,15 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         # ends the run as QEMU exiting would have.
         if [ -n "$qmp_sock" ]; then
             log_size="$(wc -c <"$log")"
-            if [ "$log_size" = "$last_size" ] && guest_shut_down "$qmp_sock"; then
+            if [ "$log_size" = "$last_size" ] && guest_shut_down "$qmp_sock" &&
+               { [ "$observe_shutdown" -eq 0 ] ||
+                 [ $((SECONDS - start_s)) -lt "$TIMEOUT" ]; }; then
+                # A diagnostic run accepts no answer that arrived at or after
+                # its deadline: it falls through to the timeout dump instead.
+                qmp_shutdown_seen=1
+                if [ "$observe_shutdown" -eq 1 ]; then
+                    echo "  INFO     syscall-testing: QMP reported shutdown"
+                fi
                 if log_has_crash "$log"; then
                     dump_guest_state "$log" "$gdb_port" "guest shutdown after a crash"
                     if [ "$MODE" = "crash-inject-shutdown" ] &&
@@ -3336,7 +3467,9 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             fi
             last_size="$log_size"
         fi
-        if [ "$pass_seen" -eq 0 ] &&
+        # Diagnostic syscall runs need the timeout and periodic dumps through
+        # shutdown. Init prints its suite verdict before invoking shutdown -h.
+        if [ "$observe_shutdown" -eq 0 ] && [ "$pass_seen" -eq 0 ] &&
            grep -q "$PASS_GREP" "$PASS_MARKER" "$log"; then
             pass_seen=1
         fi
@@ -3360,12 +3493,16 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         # the timeout's start by it, and look at the log again before
         # judging the run.
         if [ "$GDB_ON_TIMEOUT" -eq 1 ] && [ "$DUMP_EVERY" -gt 0 ] &&
+           { [ "$observe_shutdown" -eq 0 ] || [ $((SECONDS - start_s)) -lt "$TIMEOUT" ]; } &&
            kill -0 "$runner" 2>/dev/null &&
            [ $((SECONDS - start_s)) -ge $(((live_dumps + 1) * DUMP_EVERY)) ]; then
             local dump_s="$SECONDS"
             live_dumps=$((live_dumps + 1))
             dump_guest_state "$log" "$gdb_port" "live dump ${live_dumps}" \
-                "${log%.log}.live-${live_dumps}.dump" detach
+                "${log%.log}.live-${live_dumps}.dump" detach "$dump_symbols"
+            if [ "$observe_shutdown" -eq 1 ]; then
+                deferred_dumps+=("${log%.log}.live-${live_dumps}.dump")
+            fi
             grep -q '^# result: complete' "${log%.log}.live-${live_dumps}.dump" ||
                 live_bad=$((live_bad + 1))
             start_s=$((start_s + SECONDS - dump_s))
@@ -3378,7 +3515,11 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         # the count reached TIMEOUT and the dump was taken.
         if [ "$GDB_ON_TIMEOUT" -eq 1 ] &&
            [ $((SECONDS - start_s)) -ge "$TIMEOUT" ]; then
-            dump_guest_state "$log" "$gdb_port" "timeout after ${TIMEOUT}s"
+            dump_guest_state "$log" "$gdb_port" "timeout after ${TIMEOUT}s" \
+                "${log%.log}.dump" "" "$dump_symbols"
+            if [ "$observe_shutdown" -eq 1 ]; then
+                deferred_dumps+=("${log%.log}.dump")
+            fi
             kill "$runner" 2>/dev/null || true
             hung=1
             if [ "$MODE" = "hang-inject" ]; then
@@ -3390,6 +3531,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         fi
     done
     wait "$runner" 2>/dev/null || rc=$?
+    local dump
+    for dump in ${deferred_dumps[@]+"${deferred_dumps[@]}"}; do
+        if grep -q '^# result: complete' "$dump"; then
+            symbolize_guest_dump "$dump"
+        fi
+    done
     if [ -n "$qmp_sock" ]; then
         rm -f "$qmp_sock"
     fi
@@ -3418,13 +3565,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         rc=0
     fi
 
-    # boot, boot-guard-split and pci-nvme-smoke never exit the guest (they idle
-    # at login:), so a timeout (rc=124) is expected once the pass marker is in
-    # the log; tolerate it for all three and fall through to the login-in-log
-    # check below.
+    # boot, boot-guard-split, boot-reserve and pci-nvme-smoke never exit the
+    # guest (they idle at login:), so a timeout (rc=124) is expected once the
+    # pass marker is in the log; tolerate it for them and fall through to the
+    # login-in-log check below.
     if [ "$rc" -ne 0 ] &&
-       { { [ "$MODE" != "boot" ] && [ "$MODE" != "boot-guard-split" ] &&
-           [ "$NVME_SMOKE" -ne 1 ]; } ||
+       { { [ "$IDLES_AT_LOGIN" -ne 1 ] && [ "$NVME_SMOKE" -ne 1 ]; } ||
          [ "$rc" -ne 124 ]; }; then
         if [ "$rc" -eq 124 ]; then
             echo "  FAIL     ${MODE} timed out after ${TIMEOUT}s"
@@ -3493,6 +3639,11 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     if ! grep -q "$PASS_GREP" "$PASS_MARKER" "$log"; then
         echo "  FAIL     ${MODE} missing pass marker: ${PASS_MARKER}"
         tail -n 160 "$log"
+        return 1
+    fi
+
+    if [ "$observe_shutdown" -eq 1 ] && [ "$qmp_shutdown_seen" -eq 0 ]; then
+        echo "  FAIL     syscall-testing ended without observing shutdown"
         return 1
     fi
 
@@ -3591,8 +3742,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             ;;
     esac
 
-    if [ "$MODE" = "boot" ] || [ "$MODE" = "boot-guard-split" ] ||
-       [ "$NVME_SMOKE" -eq 1 ]; then
+    if [ "$IDLES_AT_LOGIN" -eq 1 ] || [ "$NVME_SMOKE" -eq 1 ]; then
         if grep -q 'login:.*romfs:' "$log"; then
             echo "  FAIL     ${MODE} log interleaves login prompt with romfs mount output"
             grep -n 'login:.*romfs:' "$log" | tail -n 5
@@ -3669,6 +3819,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
 
     if [ "$MODE" = "rt-check-instr" ]; then
         report_teardown_span "$log" || return 1
+        report_pte_span "$log" || return 1
     fi
 
     if [ "$MODE" = "soak" ]; then
@@ -3685,6 +3836,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         }
     fi
 
+    if [ "$MODE" = "loan-privatize" ]; then
+        require_log_patterns "$log" "held loan and private mappings" \
+            "^  PASS  a held raise for A preserves C's pending priority[[:space:]]*$" \
+            '^  PASS  a failed cow undo split retains the requested protection[[:space:]]*$' \
+            '^  PASS  1000 fresh unlinked shm copies preserve the reader[[:space:]]*$' || return 1
+    fi
     if [ "$MODE" = "pte-partial" ]; then
         require_log_patterns "$log" "page-table and alias tests" \
             '^  PASS  page zero rejects malformed numeric arguments[[:space:]]*$' \
@@ -3719,6 +3876,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  ELF mapping wholly past EOF is refused[[:space:]]*$' \
             '^  PASS  ELF mapping past EOF leaves its range and neighbours intact[[:space:]]*$' \
             '^  PASS  mprotect copy keeps the pages readable[[:space:]]*$' \
+            '^  PASS  mprotect copy of an unlinked object keeps the pages readable[[:space:]]*$' \
+            '^  PASS  munmap that cannot split a past-end mark keeps it[[:space:]]*$' \
+            '^  PASS  mmap that cannot mark past the end leaves no mark[[:space:]]*$' \
+            '^  PASS  mmap that cannot mark past the end leaves no mark in its first region[[:space:]]*$' \
             '^  PASS  mem_offset length of a physical window ends with it[[:space:]]*$' \
             '^  PASS  mem_offset fails on an unmapped address[[:space:]]*$' \
             '^  PASS  mem_offset fails outside the user address range[[:space:]]*$' \
@@ -3750,6 +3911,7 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  rejected stall arm imto-bounce[[:space:]]*$' \
             '^  PASS  rejected stall arm block-recheck[[:space:]]*$' \
             '^  PASS  rejected stall arm timeout-start[[:space:]]*$' \
+            '^  PASS  inject arm contract[[:space:]]*$' \
             '^  PASS  reply_unblock_restart reply completes[[:space:]]*$' \
             '^  PASS  reply_unblock_restart restart taken[[:space:]]*$' \
             '^  PASS  reply_unblock_restart[[:space:]]*$' \
@@ -3770,6 +3932,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  send_skips_woken_notification_receiver drain woken[[:space:]]*$' \
             '^  PASS  send_skips_woken_notification_receiver[[:space:]]*$' \
             '^  PASS  send_skips_woken_notification_receiver replied[[:space:]]*$' \
+            '^  PASS  long_send_destroyed_midway[[:space:]]*$' \
+            '^  PASS  long_send_destroyed_midway ended within the hold[[:space:]]*$' \
+            '^  PASS  long_send_destroyed_midway destroyed[[:space:]]*$' \
+            '^  PASS  long_send_destroyed_midway gave the held job up[[:space:]]*$' \
             '^  PASS  reply_unblock_race timeout held in the window[[:space:]]*$' \
             '^  PASS  reply_unblock_race reply delivered[[:space:]]*$' \
             '^  PASS  reply_unblock_race reply held in the window[[:space:]]*$' \
@@ -3777,13 +3943,52 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  IMTO bounce race fixture[[:space:]]*$' \
             '^  PASS  IMTO bounce leaves later send alone[[:space:]]*$' \
             '^  PASS  timeout_start_wake_race[[:space:]]*$' \
+            '^  PASS  rejected stall arm deferred-fire[[:space:]]*$' \
+            '^  PASS  rejected stall arm imto-pending[[:space:]]*$' \
+            '^  PASS  rejected stall arm stop-park[[:space:]]*$' \
+            '^  PASS  rejected stall arm stop-parked[[:space:]]*$' \
+            '^  PASS  rejected stall arm thread-cont[[:space:]]*$' \
+            '^  PASS  IMTO bounce waits for a queuing sender[[:space:]]*$' \
+            '^  PASS  deferred timeout leaves a later receive alone[[:space:]]*$' \
             '^  PASS  block recheck race fixture[[:space:]]*$' \
             '^  PASS  stale block recheck leaves the new wait intact[[:space:]]*$' \
             '^  PASS  later cancel ends the new wait[[:space:]]*$' \
+            '^  PASS  block recheck lost-claim fixture[[:space:]]*$' \
+            '^  PASS  stale block recheck leaves the new wait intact \(lost claim\)[[:space:]]*$' \
+            '^  PASS  lost cancel claims post no cancel[[:space:]]*$' \
             '^  PASS  rejected stall arm block-release[[:space:]]*$' \
             '^  PASS  block release race fixture[[:space:]]*$' \
             '^  PASS  block release leaves the next send blocked[[:space:]]*$' \
             '^  PASS  block release sender is received[[:space:]]*$' || return 1
+    fi
+
+    if [ "$MODE" = "long-send-destroy" ]; then
+        # Account for every result, including duplicates and skipped checks.
+        if ! awk -v laps="${LAPS:-1}" '
+            BEGIN {
+                name = "  PASS  long_send_destroyed_midway"
+                expected[name] = expected[name " ended within the hold"] = 1
+                expected[name " destroyed"] = expected[name " gave the held job up"] = 1
+            }
+            /^  (PASS|FAIL|SKIP|GAP) +/ {
+                sub(/[[:space:]]+$/, "")
+                if (!($0 in expected) || seen[$0]++) exit 1
+            }
+            /^=== Results:/ {
+                for (line in expected) {
+                    if (!seen[line]) exit 1
+                    delete seen[line]
+                }
+                runs++
+            }
+            END {
+                if (runs != laps) exit 1
+                for (line in seen) exit 1
+            }
+        ' "$log"; then
+            echo "  FAIL     expected four long_send_destroyed_midway passes per lap"
+            return 1
+        fi
     fi
 
     if [ "$MODE" = "spawn-storm" ]; then
@@ -3803,6 +4008,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
 
     if [ "$MODE" = "fdt-reserved-memory" ]; then
         check_fdt_resv "$log" || return 1
+    fi
+
+    if [ "$#" -gt 1 ]; then
+        check_boot_reserve "$log" "${@:2}" || return 1
     fi
 
     case "$MODE" in
@@ -4043,7 +4252,9 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^irq-notify: hold-dispatch holds=5 released=5[[:space:]]*$' \
             '^irq-notify: PASS heir wake: ' \
             '^irq-notify: PASS claim racing the last detach ' \
-            '^irq-notify: PASS claim racing a detach and attach ' || return 1
+            '^irq-notify: PASS claim racing a detach and attach ' \
+            '^irq-notify: PASS interrupt class: ' \
+            '^irq-notify: PASS take race: ' || return 1
     fi
 
     if [ "$MODE" = "irq-notify-suppress" ]; then
@@ -4240,6 +4451,41 @@ i=1
 INVALID_RUNS=0
 FDT_CPU_BASE_OPTS="${EMU_QEMU_OPTS:-}"
 while [ "$i" -le "$REPEAT" ]; do
+    if [ "$MODE" = "boot-reserve" ]; then
+        run_one "$i" $((1 << 32)) || exit 1
+
+        for reserve_arg in -R512M -R17179869184G -R4K,17179869184G; do
+            (
+                export EMU_MEM_MB=256 EMU_EXTRA_CMDLINE="$reserve_arg"
+                IDLES_AT_LOGIN=0
+                BAD_RE="$RTMUX_FATAL_RE|$RTMUX_SETUP_RE"
+                BEGIN_MARKER="size suffix overflows physical address range"
+                if [ "$reserve_arg" = "-R512M" ]; then
+                    BEGIN_MARKER="reserve_ram: -R asks for 20000000 bytes, more than"
+                fi
+                PASS_MARKER="=== END CRASH DUMP ==="
+                PASS_GREP=-F
+                FAIL_MARKER="Startup complete, entering kernel"
+                run_one "$i$reserve_arg"
+            ) || exit 1
+        done
+
+        # Last: without dtc this leaves the mode, after the cases above ran.
+        if [ -z "$FDT_RESV_DTB" ]; then
+            FDT_RESV_DTB="$(mktemp /tmp/rtmux-boot-reserve.XXXXXX)"
+            FDT_RESV_DTS="$(mktemp /tmp/rtmux-boot-reserve.XXXXXX)"
+            build_patched_dtb "$FDT_RESV_DTB" "$FDT_RESV_DTS" patch_boot_reserve_dts ||
+                fixture_unsupported "cannot build aligned reservation fixture"
+        fi
+        (
+            export EMU_MEM_MB=256
+            export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-dtb $FDT_RESV_DTB"
+            export EMU_EXTRA_CMDLINE="-T -vvv -Sasinfo -Sstrings -R1048575,128M"
+            run_one "$i-aligned" $((1 << 20)) 0x88000000
+        ) || exit 1
+        i=$((i + 1))
+        continue
+    fi
     if [ "$MODE" = "fdt-cpu-status" ]; then
         FDT_CPU_SEEN=
         for placement in first last; do

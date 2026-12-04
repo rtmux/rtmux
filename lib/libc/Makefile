@@ -215,11 +215,14 @@ $(LIBC_A): $(ALL_OBJS)
 
 # Shared library (for user-space)
 # libc.map is the export list: a prerequisite, but not a link input ($^).
+# Every PT_LOAD starts on a page of its own. Packed, the writable data and bss
+# start in their first page wherever the sizes of the sections before them leave
+# off, so growth of the text alone can cost every process another private page.
 $(LIBC_SO): $(ALL_OBJS) libc.map
 	@mkdir -p $(@D)
 	$(msg) LD $@
-	$(Q)$(LDSHARED) -nostdlib -Wl,-soname,libc.so -Wl,--version-script=libc.map -o $@ \
-	    $(ALL_OBJS)
+	$(Q)$(LDSHARED) -nostdlib -Wl,-soname,libc.so -Wl,--version-script=libc.map \
+	    -Wl,-z,separate-loadable-segments -o $@ $(ALL_OBJS)
 
 # Pattern rules by source directory
 $(OBJDIR)/%.o: string/%.c | $(OBJDIR)

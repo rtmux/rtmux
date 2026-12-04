@@ -1,0 +1,34 @@
+matcher-pass: begin pid=4104 chid=2
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=92 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=196 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=169 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=175 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=174 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=176 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=175 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=164 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=192 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=190 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=193 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=173 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=169 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=176 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=167 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=168 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=169 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=189 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=179 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=171 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=181 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=179 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=182 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=176 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=177 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=159 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=183 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=166 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=173 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=192 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=164 hz=10000000
+matcher-pass: pid=4104 chid=2 recv=64 info=32 send=64 stop_ticks=184 hz=10000000
+matcher-pass: rounds=32 PASS

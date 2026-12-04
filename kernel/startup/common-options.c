@@ -83,7 +83,7 @@ void handle_common_option(int opt)
         case 'R':
             kopt.reserved_size = getsize(optarg, &cp);
             if (*cp == ',') {
-                kopt.reserved_align = (unsigned) getsize(cp + 1, &cp);
+                kopt.reserved_align = getsize(cp + 1, &cp);
             }
             break;
         case 'P':

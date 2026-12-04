@@ -36,12 +36,12 @@ static int thread_reserve_destroy(thread_t *thp)
 
 /* Create a thread in a process (__thread_create kcall).
  *
- * Looks up the target process (default: the caller's own), enforces the
- * thread-count rlimit, and creates a blocked thread via thread_create from the
- * supplied attributes and entry/argument. Parameters:
+ * Looks up the target process (default: the caller's own) and passes the
+ * attributes and entry/argument to thread_create. Parameters:
  *   act : the calling (active) thread
  *   kap : kcall args (target pid, attr, func, arg)
- * Return value: the thread_create result; ESRCH/EPERM/EINVAL on failure.
+ * Return value: the thread_create result; ESRCH/EPERM/EINVAL on failure, or
+ * EAGAIN at the process's RLIMIT_NTHR.
  */
 int kdecl ksys_thread_create(thread_t *act,
                              struct kcall_args_thread_create *kap)
@@ -56,12 +56,6 @@ int kdecl ksys_thread_create(thread_t *act,
      * Foreign-pid lookup then uses process_rcu only long enough to pin the
      * target process, and thread_create() runs after the RCU read section is
      * closed.
-     *
-     * Residual: the prp->num_active_threads check is best-effort (TOCTOU
-     * against another concurrent thread_create on the same prp). The
-     * authoritative rlimit enforcement belongs inside thread_create under
-     * prp->vec_slock; that's a lifecycle.c audit item, not in this kcall's
-     * scope.
      */
 
     /* Probe caller attributes before pinning a target process. */
@@ -114,15 +108,10 @@ int kdecl ksys_thread_create(thread_t *act,
         ret = EPERM;
         goto out;
     }
-    /* check that we're not exceed any imposed limits */
-    if (prp->num_active_threads >= prp->rlimit_vals_soft[RLIMIT_NTHR]) {
-        ret = EINVAL; /* is this the right error code? */
-        goto out;
-    }
+
     event.sigev_notify_attributes = NULL;
     event.sigev_notify_function = kap->func;
     event.sigev_value.sival_ptr = kap->arg;
-
 
     ret = thread_create(act, prp, &event, THREAD_CREATE_BLOCK_FLAG,
                         kap->attr ? &attr_copy : NULL);
@@ -558,7 +547,7 @@ int kdecl ksys_thread_cancel(thread_t *act,
      * section (the protocol thread_destroy waits on), then drop the section:
      * force_ready takes sched_slock, which must not be nested under it. The
      * target may be running on another hart, so this function never writes its
-     * registers; it posts RTMUX_ATF_CANCEL and the owning hart does the
+     * registers; RTMUX_ATF_CANCEL is posted for it and the owning hart does the
      * redirect.
      */
     if (kap->tid == (int32_t) (act->tid + 1)) {
@@ -576,9 +565,12 @@ int kdecl ksys_thread_cancel(thread_t *act,
     }
 
     /* Check for WAAA as stack (where tls is usually located) may not have a
-     * stack yet.
+     * stack yet. Read once: a birth that ends between two reads would take
+     * neither the birth cancel nor the TLS's pending bit.
      */
-    if (!(thp->flags & RTMUX_FLG_THR_WAAA)) {
+    bool unborn = (thp->flags & RTMUX_FLG_THR_WAAA) != 0;
+
+    if (!unborn) {
         /* The target's TLS is user memory it can unmap under us: publish
          * PENDING and read the old flags in one fault-safe atomic access (so
          * the cancel decision cannot see flags older than the publish), and
@@ -610,8 +602,7 @@ int kdecl ksys_thread_cancel(thread_t *act,
         if (!(tlsflags & PTHREAD_CANCEL_DISABLE))
             ITF_SET(thp, RTMUX_ITF_CANCEL_POSTED);
         cpu_smp_mb();
-        if (!(tlsflags & PTHREAD_CANCEL_DISABLE) &&
-            !(thp->flags & RTMUX_FLG_THR_WAAA) &&
+        if (!(tlsflags & PTHREAD_CANCEL_DISABLE) && !unborn &&
             (tls_flags_load(thp) & PTHREAD_CANCEL_DISABLE))
             ITF_CLR(thp, RTMUX_ITF_CANCEL_POSTED);
     }
@@ -625,7 +616,7 @@ int kdecl ksys_thread_cancel(thread_t *act,
      * address of cancelation handler. We also make thread birth a cancellation
      * point.
      */
-    if ((thp->flags & RTMUX_FLG_THR_WAAA) ||
+    if (unborn ||
         ((tlsflags & PTHREAD_CANCEL_DISABLE) == 0 &&
          (STATE_CANCELABLE(thp) || (tlsflags & PTHREAD_CANCEL_ASYNCHRONOUS)))) {
         if (thp == act) {
@@ -633,10 +624,26 @@ int kdecl ksys_thread_cancel(thread_t *act,
             thread_cancel(thp);
         } else {
             inject_cancel_stall(thp);
-            atomic_fetch_or_explicit(&thp->async_flags, RTMUX_ATF_CANCEL,
-                                     memory_order_release);
-            force_ready_wait(thp, EINTR, wake_seq);
-            if (thp->state == STATE_RUNNING)
+
+            /* An unborn thread or an asynchronous cancel acts wherever the
+             * thread is, so its word goes up now. A deferred cancel acts only
+             * in the wait read above: the wake that ends it posts the word
+             * before the thread can run, and none is posted if another wake
+             * ended it first.
+             */
+            bool direct = unborn || (tlsflags & PTHREAD_CANCEL_ASYNCHRONOUS);
+
+            if (direct)
+                atomic_fetch_or_explicit(&thp->async_flags, RTMUX_ATF_CANCEL,
+                                         memory_order_release);
+            force_ready_wait(thp, EINTR | (direct ? 0 : _FORCE_CANCEL),
+                             wake_seq);
+
+            /* Only a word posted here can be waiting for the running thread: a
+             * deferred cancel's word goes up before the readied thread leaves
+             * its kernel call, and none goes up for a wait it lost.
+             */
+            if (direct && thp->state == STATE_RUNNING)
                 SENDIPI(thp->runcpu, IPI_RESCHED);
         }
     }
@@ -683,7 +690,8 @@ void rdecl thread_cancel_posted_refresh(thread_t *act)
  * the requester saw the blocked, displaced thread and unblocked it, or the
  * blocking hart sees the request: each side has a full fence between its store
  * and its load. force_ready claims the wait under the wait's own lock, so both
- * doing it is harmless, and the kernel call has finished queueing by now (its
+ * doing it is harmless: only the one that ends the wait posts the cancel word
+ * (_FORCE_CANCEL). The kernel call has finished queueing by now (its
  * WAIT_PENDING bridge is closed).
  *
  * CANCEL_POSTED was true at the start of the kernel call that blocked thp or
@@ -705,9 +713,7 @@ void rdecl thread_block_recheck(thread_t *thp, uint32_t wake_seq)
         force_ready(thp, _FORCE_KILL_SELF);
     } else if ((thp->internal_flags & RTMUX_ITF_CANCEL_POSTED) &&
                STATE_CANCELABLE(thp) && thread_wake_seq(thp) == wake_seq) {
-        atomic_fetch_or_explicit(&thp->async_flags, RTMUX_ATF_CANCEL,
-                                 memory_order_release);
-        force_ready_wait(thp, EINTR, wake_seq);
+        force_ready_wait(thp, EINTR | _FORCE_CANCEL, wake_seq);
     }
     if (held)
         inject_block_recheck_done();
@@ -1031,11 +1037,17 @@ int kcall_op_thread_ctl(thread_t *act,
         *uintp = (unsigned) (~op->default_runmask & LEGAL_CPU_BITMASK);
         if (user_slice_copyout(&out_slice, &rm_copy))
             return EFAULT;
+
+        /* The inherit mask is stored before set_runmask(), which can move a
+         * calling thread to another hart: it runs on there, creating threads,
+         * while this call is still returning here. A run mask set_runmask() is
+         * going to refuse changes neither mask.
+         */
+        if (set_inherit && (!set_rmask || (new[0] & LEGAL_CPU_BITMASK) != 0))
+            op->default_runmask = ~inherit[0];
         if (set_rmask != 0 && set_runmask(op, new[0]) != 0) {
             return ENOERROR;
         }
-        if (set_inherit)
-            op->default_runmask = ~inherit[0];
 #endif
         break;
 
@@ -1195,6 +1207,23 @@ int kcall_op_thread_ctl(thread_t *act,
         if (r != EOK)
             return r;
         if (user_slice_copyout(&in_slice, &tss))
+            return EFAULT;
+        break;
+    }
+
+    case RTMUX_TCTL_PTE_SPAN: {
+        struct _pte_span_stats pss;
+
+        if (act->process->cred->info.euid != 0)
+            return EPERM;
+        if (user_slice_init(act, kap->data, sizeof pss, sizeof pss,
+                            USER_SLICE_WR, &in_slice) ||
+            user_slice_copyin(&pss, &in_slice))
+            return EFAULT;
+        r = pte_span_snapshot(&pss, pss.reset != 0);
+        if (r != EOK)
+            return r;
+        if (user_slice_copyout(&in_slice, &pss))
             return EFAULT;
         break;
     }

@@ -275,7 +275,7 @@ static pid_t eh_spawn(int *tid)
 /* Read the whole of /sys/log into a buffer the caller frees, or NULL. A read
  * that fails (the ring wrapped past the reader) starts the read over.
  */
-static char *eh_read_log(void)
+char *eh_read_log(void)
 {
     char *buf = malloc(EXIT_LOG_BYTES + 1);
 

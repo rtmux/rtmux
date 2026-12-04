@@ -60,8 +60,7 @@ void init_system_private()
      * mapping area as possible.
      */
     if (kopt.reserved_size > 0) {
-        reserve_ram((unsigned) kopt.reserved_size, kopt.reserved_align,
-                    private->pagesize);
+        reserve_ram(kopt.reserved_size, kopt.reserved_align, private->pagesize);
     }
 
     /* Add system RAM */

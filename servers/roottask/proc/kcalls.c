@@ -31,7 +31,7 @@
  * space (pid 0 unbinds). Switches the active satp so roottask code can run with
  * the target process's page tables. Parameters:
  *   pid : target process pid, or 0 to unbind
- * Return value: EOK on success, errno on failure.
+ * Return value: the pid bound (0 after an unbind), or a negative errno.
  */
 int process_bind(pid_t pid)
 {

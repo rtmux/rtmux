@@ -25,15 +25,6 @@
  */
 root_process_t root_process[ROOT_PROCESS_MAX];
 
-/* root_process_clear zeroes everything except `lock` by clearing the two byte
- * ranges around it; this assert keeps that reasoning honest if the struct is
- * reordered so `lock` is no longer the single slot-persistent pointer member.
- */
-_Static_assert(offsetof(root_process_t, parent_pid) +
-                       sizeof(((root_process_t *) 0)->parent_pid) ==
-                   offsetof(root_process_t, lock),
-               "unexpected padding before root_process_t.lock");
-
 /* Serializes slot init against slot fini. The kernel frees a pid's index when
  * it destroys the process, which is before roottask calls root_process_fini for
  * it, so a new process can be created at the same index (pid + 4096) while the
@@ -43,12 +34,15 @@ _Static_assert(offsetof(root_process_t, parent_pid) +
  */
 static pthread_mutex_t slot_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Zero a slot whose tag the caller has already cleared (proc_slot_tag, the one
+ * way the tag changes), from parent_pid on: what lies before it is the tag and
+ * the members that belong to the slot.
+ */
 static void root_process_clear(root_process_t *tmp)
 {
-    size_t tail = offsetof(root_process_t, lock) + sizeof(tmp->lock);
+    size_t head = offsetof(root_process_t, parent_pid);
 
-    memset(tmp, 0, offsetof(root_process_t, lock));
-    memset((char *) tmp + tail, 0, sizeof(*tmp) - tail);
+    memset((char *) tmp + head, 0, sizeof(*tmp) - head);
 }
 
 /* Transfer the old generation's session reference to the caller while slot_lock
@@ -61,6 +55,7 @@ static session_t *root_process_release(root_process_t *tmp)
     free(tmp->debug_name);
     proc_pgrp_reap(tmp->pid);
     memcap_process_fini(tmp);
+    proc_slot_tag(tmp, 0);
     root_process_clear(tmp);
     return sep;
 }
@@ -85,7 +80,7 @@ void root_process_init(pid_t pid, pid_t parent_pid)
     pthread_mutex_lock(&slot_lock);
     if (tmp->pid)
         sep = root_process_release(tmp);
-    tmp->pid = pid;
+    proc_slot_tag(tmp, pid);
     tmp->parent_pid = parent_pid;
     tmp->pgrp = pid;
     pthread_mutex_unlock(&slot_lock);

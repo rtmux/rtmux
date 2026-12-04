@@ -96,16 +96,18 @@
 
 /* MANIP_PARTIAL: ret is how many pages the most recent MAP that failed in
  * cpu_pte_manipulate had done when it failed, as the kernel reported it to
- * roottask (0 if none failed since a PTE_SUPERPAGE).
+ * roottask (0 if none failed since a PTE_SUPERPAGE). Roottask maps one 2 MiB
+ * region per call, so it counts the pages of the call that failed.
  */
 #define INJECT_OP_MANIP_PARTIAL 15
 
 /* FAIL_PTE_MAP(pid, pages | va): the next MAP of more than pages pages in that
  * process's address space stops after pages pages with ENOMEM, as if the page
  * table allocator ran dry there. The page-aligned va ORed into the low pages
- * bits (pages is under 4096) limits it to the MAP that starts at va; 0 means
- * any. ALLOC_STATUS reports whether it was taken. Planting a superpage or
- * arming this clears MANIP_PARTIAL.
+ * bits (pages is under 4096) limits it to the MAP that starts at va, which then
+ * stops at va plus pages pages in whichever of its 2 MiB calls covers that
+ * page; 0 means any. ALLOC_STATUS reports whether it was taken. Planting a
+ * superpage or arming this clears MANIP_PARTIAL.
  */
 #define INJECT_OP_FAIL_PTE_MAP 16
 
@@ -136,6 +138,47 @@
  * progress. A reset disarms the hold and ends one in progress.
  */
 #define INJECT_OP_PRIO_SETTLE_STATS 19
+
+/* BUSY_SETTLE(pid, spinner << 32 | server, as pthread_t values) arms one sample
+ * of a deferred priority settle that meets a busy user thread on the boot hart:
+ * the server of that process queued there, and the next interrupt that finds a
+ * settle queued as the spinner's frame, with no reschedule flag set on it,
+ * returns, unless the server was settled before then. That return is decided
+ * without the preemption sentinel, so only the queued settle can send it to the
+ * dispatcher. BUSY_SETTLE(0, 0) disarms, prints the sample and returns EOK when
+ * the return took the dispatch path and the settle ran, ENOENT otherwise.
+ */
+#define INJECT_OP_BUSY_SETTLE 210
+
+/* WAKE_CLAIM(pid, tid << 32 | kind): claim the open lockless wait of thread tid
+ * (as pthread_t) of pid, at its current wake count, as a waker of a wait of
+ * kind (INJECT_WAKE_*) would once it had seen the thread blocked, and ready the
+ * thread when the claim wins: EOK. EBUSY when it is refused, as for a kind
+ * other than the one the thread opened; ESRCH for no such thread, EAGAIN for
+ * one in no lockless wait. A waker that read a state left from another kind of
+ * wait comes with the count of this one, which the claim must not accept.
+ */
+#define INJECT_OP_WAKE_CLAIM 220
+#define INJECT_WAKE_SLEEP 1
+#define INJECT_WAKE_INTR 2
+#define INJECT_WAKE_COPIER 3
+
+/* FIRE_IST(pid, id): deliver one interrupt of interrupt attachment id of
+ * process pid to its thread, as the dispatch of its source would, without the
+ * mask and claim of a real source: EOK, or ESRCH for no such attachment. A test
+ * with one real interrupt source raises a second attachment's interrupt.
+ */
+#define INJECT_OP_FIRE_IST 221
+
+/* TAKE_RACE(pid, tid): arm the next interrupt delivery to thread tid (as
+ * pthread_t) of process pid that finds it not waiting to meet that thread's
+ * next interrupt wait step by step: the delivery marks the interrupt pending
+ * after the thread published its wait, takes the mark back once the thread has
+ * seen it, loses the claim of the wait to the thread, and marks again only
+ * after the thread's first take found no mark. TAKE_RACE(0, 0): EOK when every
+ * step was met, else EBUSY. Each step waits TAKE_RACE_WAIT_MS at most.
+ */
+#define INJECT_OP_TAKE_RACE 222
 
 /* SITE_STATUS(site) returns one after that particular injection was taken.
  * SITE_RELEASE(site) ends the current stall before its watchdog expires.
@@ -319,10 +362,9 @@ enum {
 #define INJECT_OP_SLOW_KPAGE_ZERO 47
 
 /* STALL_THREAD_CREATE(pid, ms): the next thread_create in process pid, once it
- * has published the new thread and counted it active and before the thread
- * first runs, spins for ms milliseconds (STALL_THREAD_CREATE), so a kill of pid
- * lands while the thread is half made. SITE_STATUS reports whether it was
- * taken.
+ * has published the new thread and before it counts it active, spins for ms
+ * milliseconds (STALL_THREAD_CREATE), so a kill of pid lands while the thread
+ * is half made. SITE_STATUS reports whether it was taken.
  */
 #define INJECT_OP_STALL_THREAD_CREATE 48
 
@@ -480,17 +522,19 @@ enum {
 #define INJECT_OP_STALL_SEND_LEND 86
 
 /* STALL_COPIER(pid, ms): the msg copier, once a step of a job whose sender is
- * of process pid ends with the job queued again, spins for ms milliseconds in
- * that kernel call: the job is held between two steps, both its endpoints
- * claimed, with no copier step running, the state a channel destroy must give
- * it up from. While it is armed, every step of such a job ends at its first
- * read of the clock, after some of the copy is done, so the job is put back
- * between steps however fast the hart copies. SITE_STATUS reports whether it
- * was taken. The hold ends on SITE_RELEASE, after ms, or once a channel destroy
- * gives the held job up; SITE_STATUS(INJECT_SITE_COPIER_CANCELLED) reports
- * whether it ended that last way. An arm while a hold is on is refused (EBUSY).
- * SITE_RELEASE before the hold is taken withdraws the arm: SITE_STATUS stays
- * false and no hold begins until the next arm.
+ * of process pid ends with the job queued again, takes no job for ms
+ * milliseconds: its calls leave the job queued and yield, so the job is held
+ * between two steps, both its endpoints claimed, with no copier step running,
+ * the state a channel destroy must give it up from, and the copier's hart goes
+ * on running other threads. While it is armed, every step of such a job ends at
+ * its first read of the clock, after some of the copy is done, so the job is
+ * put back between steps however fast the hart copies. SITE_STATUS reports
+ * whether it was taken. The hold ends on SITE_RELEASE, after ms, or once a
+ * channel destroy gives the held job up;
+ * SITE_STATUS(INJECT_SITE_COPIER_CANCELLED) reports whether it ended that last
+ * way. An arm while a hold is on is refused (EBUSY). SITE_RELEASE before the
+ * hold is taken withdraws the arm: SITE_STATUS stays false and no hold begins
+ * until the next arm.
  */
 #define INJECT_OP_STALL_COPIER 87
 
@@ -558,9 +602,9 @@ enum {
 #define INJECT_OP_STALL_EXIT_FLAG 81
 
 /* EXIT_OVERLAPS: how many thread exits of a held process overlapped its hold
- * since STALL_EXIT_HEIR or STALL_THREAD_COUNTED was last armed: for
- * STALL_EXIT_HEIR, exit kernel calls that began, before their first vec_slock,
- * during the hold; for STALL_THREAD_COUNTED, exit hand-overs (valid_thp and
+ * since STALL_EXIT_HEIR, STALL_THREAD_COUNTED or STALL_THREAD_CREATE was last
+ * armed: for STALL_EXIT_HEIR, exit kernel calls that began, before their first
+ * vec_slock, during the hold; for the other two, exit hand-overs (valid_thp and
  * timers) that ended during it. An exit test checks its exits really fell
  * inside the hold.
  */
@@ -648,6 +692,223 @@ enum {
  */
 #define INJECT_OP_SLOW_REAP 108
 
+/* IRQ_HEIR_PASSED(pid, arm): with arm nonzero, count from zero the threads of
+ * process pid that an interrupt heir pick (interrupt_heir_locked) looks at and
+ * passes over as unable to take a process-wide attachment (thread_heir_ok
+ * false; the dying thread itself is not counted), and return 0. With arm 0, the
+ * count so far for pid (0 for a pid not armed); minus EINVAL for a pid out of
+ * range. A test shows its pick ran with an ineligible thread in view.
+ */
+#define INJECT_OP_IRQ_HEIR_PASSED 138
+
+/* VALID_THP(pid, at_exit_hold): the thread id (1-based) of process pid's
+ * valid_thp, the thread its exits hand the process to, 0 when it has none, or
+ * minus ESRCH for no such process. With at_exit_hold set, the id valid_thp had
+ * as the last STALL_EXIT_FLAG hold ended, before that exit's hand-over, or
+ * minus ENOENT when none of pid's ended since that site was armed. With
+ * at_exit_hold INJECT_VALID_THP_CREATE_HELD, the id valid_thp had once the last
+ * exit hand-over that ended during a STALL_THREAD_CREATE hold of pid was done,
+ * or minus ENOENT when none did since that site was armed.
+ */
+#define INJECT_OP_VALID_THP 139
+#define INJECT_VALID_THP_CREATE_HELD 2
+
+/* STALL_IRQ_MARK(pid, ms): the next interrupt delivery to an IST of pid that
+ * finds it not waiting (interrupt_ist_claim), other than one that interrupted
+ * the IST itself, holds its hart before it marks the interrupt pending, until
+ * the IST is in its interrupt wait and has switched away, SITE_RELEASE, or ms
+ * milliseconds: the window in which an IST on another hart enters its wait and
+ * checks for a pending mark that is not there yet.
+ * SITE_STATUS(INJECT_SITE_IRQ_MARK_WAITED) reports whether the hold ended on
+ * that switch.
+ */
+#define INJECT_OP_STALL_IRQ_MARK 140
+
+/* POISON_PROCESS(pid, 0): the next free of process pid's soul (its destroy)
+ * fills the soul with the freed-heap poison byte (0x6d) and holds it, so it is
+ * neither reused nor returned to the heap: a later read through a stale pointer
+ * to the process loads poison, and a later write to it is found when the soul
+ * is checked. One soul is held at a time; an arm checks and releases the one
+ * held before. POISON_PROCESS(0, INJECT_POISON_STATUS): ret is 0 while no soul
+ * is held, 1 when one is held, unwritten. POISON_PROCESS(0,
+ * INJECT_POISON_RELEASE): the same answer, and the held soul goes back to its
+ * pool. A held soul whose bytes changed crashes the kernel, naming the offset.
+ */
+#define INJECT_OP_POISON_PROCESS 130
+#define INJECT_POISON_ARM 0
+#define INJECT_POISON_STATUS 1
+#define INJECT_POISON_RELEASE 2
+
+/* STALL_REMOTE_PIN(pid, ms): the next connect attach by process pid to a remote
+ * node spins for ms milliseconds once it has read the remote IPC service's
+ * process and before it pins it, until SITE_RELEASE, ms, or the service process
+ * is freed (POISON_PROCESS holds it). The kernel call is an RCU-sched read
+ * section all that time, so a destroy of the service process waits for the hold
+ * to end before it frees the soul. STALL_REMOTE_PIN(0, 0): ret is 0 when no
+ * hold has ended since the arm, 1 when the service process read was still
+ * allocated as the hold ended, and 2 when POISON_PROCESS had poisoned and held
+ * it by then (freed in the window).
+ */
+#define INJECT_OP_STALL_REMOTE_PIN 131
+
+/* FAIL_NEXT_CRED_ALLOC(pid): the next new credential a change made for process
+ * pid needs (its own change, or the create of a child of it) fails once, as if
+ * the credential pool could not grow. Credentials are allocated with no owning
+ * process, which FAIL_NEXT_ALLOC passes over. ALLOC_STATUS reports whether it
+ * was consumed.
+ */
+#define INJECT_OP_FAIL_NEXT_CRED_ALLOC 132
+
+/* STALL_KEYDATA(pid, ms): the next msg_key_data VERIFY by process pid that
+ * finds a wrong key holds before it charges the failure, so a test can re-mint
+ * the secret in between. SITE_STATUS(INJECT_SITE_KEYDATA_RELEASED) reports
+ * whether the last hold ended on SITE_RELEASE rather than its time.
+ */
+#define INJECT_OP_STALL_KEYDATA 181
+
+/* STALL_ATTACH_PUBLISH(pid, ms): the next connect attach by process pid to a
+ * global channel or a remote node that has its new connection's soul holds
+ * before it takes the vector locks it publishes under, past the global channel
+ * lookup or the read of the remote service, so a test can destroy the channel
+ * in between.
+ */
+#define INJECT_OP_STALL_ATTACH_PUBLISH 180
+
+/* SOUL_GROW_CHECK(kstat_soul_id, pid): the next ordinary object_alloc of that
+ * pool charged to that process grows the pool first, as an empty pool does, and
+ * records how many kspinlocks its hart held at the grow.
+ * SOUL_GROW_CHECK(KSTAT_SOUL_COUNT, 0): ret is 0 while the armed grow has not
+ * run, SOUL_GROW_FAILED when it found no memory, else 1 plus the number of
+ * kspinlocks held there (1: none, so the heap work ran with interrupts on).
+ */
+#define INJECT_OP_SOUL_GROW_CHECK 133
+#define SOUL_GROW_FAILED 255
+
+/* FAIL_PTE_TABLE(pid, bad): the next call in that process's address space that
+ * needs a page table finds none to be had: the table reserve taken before
+ * as_slock fails, as if the allocator ran dry, and the call fails with ENOMEM
+ * having changed nothing. With bad 0 the call is an UNMAP, or the SPLITMARK an
+ * munmap makes before it, that must split a level-one past-end mark; with bad 1
+ * it is a BAD that marks part of a 2 MiB region. ALLOC_STATUS reports whether
+ * it was taken. pid 0 disarms it.
+ */
+#define INJECT_OP_FAIL_PTE_TABLE 146
+
+/* Arming a stall site: one armer per site at a time. An arm takes the site's
+ * arm word with a compare-and-swap before it writes any of the site's state
+ * (its tid, pid and duration), and gives it back once that state is whole; an
+ * arm of the site that finds the word taken changes nothing and fails with
+ * EBUSY. Arms one after the other are fine: a later arm replaces an earlier one
+ * that no hold has taken yet.
+ *
+ * STALL_ARM(pid, tid << 32 | site): thread tid (as pthread_t) of pid, arming
+ * stall site site next, holds once it has taken that site's arm word and before
+ * it writes anything, for up to INJECT_SPIN_MAX_MS or until
+ * SITE_RELEASE(STALL_ARM). SITE_STATUS(STALL_ARM) reports whether it was taken.
+ * Tests the rule above.
+ */
+#define INJECT_OP_STALL_ARM 134
+
+/* STALL_NETCON_READY(pid, ms): the next send that a thread of process pid makes
+ * for a virtual thread and hands to a waiting receiver spins for ms
+ * milliseconds once it has readied the receiver, before it returns, so the
+ * receiver can run and wait again meanwhile. SITE_STATUS reports whether it was
+ * taken; SITE_RELEASE ends it. SITE_STATUS(INJECT_SITE_NETCON_PASSED) reports
+ * whether the send then got past the point where it used to arm the receiver's
+ * timeout.
+ */
+#define INJECT_OP_STALL_NETCON_READY 135
+
+/* COPIER_HOLD_INFO(0, 0): the last STALL_COPIER hold, for a test to report when
+ * its check fails, in one snapshot: INJECT_COPIER_HOLD_NONE if none was taken
+ * since the arm, else the milliseconds it lasted (so far, while it is on) times
+ * INJECT_COPIER_HOLD_HOWS plus how it ended: INJECT_COPIER_HOLD_ON (it is still
+ * on), _CANCELLED (a destroy gave the held job up), _TIME_UP or _RELEASED.
+ */
+#define INJECT_OP_COPIER_HOLD_INFO 164
+#define INJECT_COPIER_HOLD_NONE (-2)
+enum {
+    INJECT_COPIER_HOLD_ON,
+    INJECT_COPIER_HOLD_CANCELLED,
+    INJECT_COPIER_HOLD_TIME_UP,
+    INJECT_COPIER_HOLD_RELEASED,
+    INJECT_COPIER_HOLD_HOWS
+};
+
+/* STALL_LOAN_MATCH(pid, chid) holds an own-process lend after the server match
+ * and before its raise, with interrupts enabled. SITE_RELEASE ends the hold,
+ * bounded by INJECT_SPIN_MAX_MS.
+ */
+#define INJECT_OP_STALL_LOAN_MATCH 147
+
+/* STALL_RUNMASK_MOVE(pid, ms): the next thread of process pid that moves itself
+ * off its hart by changing its run mask holds that hart, once it is ready on
+ * the new one, with the call not yet returned there. SITE_RELEASE ends the
+ * hold.
+ */
+#define INJECT_OP_STALL_RUNMASK_MOVE 211
+
+/* STALL_DEFERRED_FIRE(pid, tid << 32 | ms): the next past-deadline timeout of
+ * thread tid (as pthread_t) of pid that block_release() or an IPC or join
+ * transition captured holds that hart in timeout_deferred_fire() after it found
+ * the timeout still armed and before it delivers the fire. The hold ends once
+ * tid has left the wait the fire names and is blocked in a receive again
+ * (judged only once DEFERRED_FIRE_RETURNED has said the first receive
+ * returned), on SITE_RELEASE, or after ms milliseconds.
+ * SITE_STATUS(INJECT_SITE_DEFERRED_FIRE_PAST) reports whether it ended on that
+ * new receive and the fire has since been delivered.
+ */
+#define INJECT_OP_STALL_DEFERRED_FIRE 200
+
+/* STALL_IMTO_PENDING(pid, tid << 32 | ms): the next send of thread tid (as
+ * pthread_t) of pid that queues on a local channel holds its hart with the send
+ * on the queue and the sender's WAIT_PENDING bit still set. The hold ends once
+ * a receive that bounces this sender for its immediate REPLY timeout has found
+ * the bit set and goes on to wait for it, on SITE_RELEASE, or after ms
+ * milliseconds. SITE_STATUS(INJECT_SITE_IMTO_PENDING_SEEN) reports whether it
+ * ended on that bounce.
+ */
+#define INJECT_OP_STALL_IMTO_PENDING 201
+
+/* STALL_STOP_PARK(pid, tid << 32 | ms) and STALL_STOP_PARKED(...): the next
+ * wake that parks thread tid (as pthread_t) of pid for a pending stop holds its
+ * hart, interrupts off and its dispatch lock held, before (PARK) or after
+ * (PARKED) it stores STATE_STOPPED. The hold ends once a continue is waiting
+ * for this hart to finish the park, on SITE_RELEASE, or after ms milliseconds.
+ * SITE_STATUS(INJECT_SITE_STOP_PARK_WAITED or _PARKED_WAITED) reports whether
+ * it ended on that continue. Each arm also restarts STOP_PARK_READIES().
+ */
+#define INJECT_OP_STALL_STOP_PARK 202
+#define INJECT_OP_STALL_STOP_PARKED 203
+
+/* STOP_PARK_READIES(parked): how often the thread last named by STALL_STOP_PARK
+ * (parked 0) or STALL_STOP_PARKED (1) was readied from STATE_STOPPED since that
+ * arm.
+ */
+#define INJECT_OP_STOP_PARK_READIES 204
+
+/* DEBUG_PINS(pid, mode): FILL takes every pin process_pin() grants on pid, and
+ * GIVE returns them; the process cannot be freed in between. One process at a
+ * time: a second FILL gets EBUSY, and one that finds no pin to take EAGAIN.
+ */
+#define INJECT_OP_DEBUG_PINS 205
+#define INJECT_PINS_FILL 0
+#define INJECT_PINS_GIVE 1
+
+/* DEFERRED_FIRE_RETURNED(): the receive named by the fire that
+ * STALL_DEFERRED_FIRE holds has returned to its caller.
+ */
+#define INJECT_OP_DEFERRED_FIRE_RETURNED 206
+
+/* STALL_THREAD_CONT(pid, tid << 32 | ms): the next continue of thread tid (as
+ * pthread_t) of pid that finds the process not stopped holds its hart there,
+ * thread_stop_slock held and the pending stop not yet taken off, until
+ * SITE_RELEASE or after ms milliseconds.
+ * SITE_STATUS(INJECT_SITE_THREAD_CONT_STOP) reports whether a stop request for
+ * a thread of pid arrived while it held.
+ */
+#define INJECT_OP_STALL_THREAD_CONT 207
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -691,6 +952,19 @@ enum inject_site {
     STALL_IRQ_TARGET,
     STALL_IRQ_CLAIM,
     STALL_THREAD_COUNTED,
+    STALL_IRQ_MARK,
+    STALL_REMOTE_PIN,
+    STALL_ATTACH_PUBLISH,
+    STALL_ARM,
+    STALL_NETCON_READY,
+    STALL_LOAN_MATCH,
+    STALL_RUNMASK_MOVE,
+    STALL_DEFERRED_FIRE,
+    STALL_IMTO_PENDING,
+    STALL_STOP_PARK,
+    STALL_STOP_PARKED,
+    STALL_THREAD_CONT,
+    STALL_KEYDATA,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -701,7 +975,16 @@ enum inject_site {
     INJECT_SITE_COPIER_CANCELLED,
     INJECT_SITE_FORCE_JOIN_DEAD,
     INJECT_SITE_IRQ_TARGET_MOVED,
-    INJECT_SITE_IRQ_CLAIM_MOVED
+    INJECT_SITE_IRQ_CLAIM_MOVED,
+    INJECT_SITE_IRQ_MARK_WAITED,
+    INJECT_SITE_NETCON_PASSED,
+    INJECT_SITE_LOAN_MATCH_RELEASED,
+    INJECT_SITE_DEFERRED_FIRE_PAST,
+    INJECT_SITE_IMTO_PENDING_SEEN,
+    INJECT_SITE_STOP_PARK_WAITED,
+    INJECT_SITE_STOP_PARKED_WAITED,
+    INJECT_SITE_THREAD_CONT_STOP,
+    INJECT_SITE_KEYDATA_RELEASED
 };
 
 #define INJECT_SPIN_MAX_MS 10000

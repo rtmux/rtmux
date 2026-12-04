@@ -151,7 +151,8 @@
     X(ICACHE_SYNC, PTE, kext_icache_sync_all)                     \
     X(PROC_SYSCHAN_DETACH, PROCESS, kext_proc_syschan_detach)     \
     X(MSG_COPY, IPC, kext_msg_copy)                               \
-    X(EXIT_THREAD_INFO, PROCESS, kext_exit_thread_info)
+    X(EXIT_THREAD_INFO, PROCESS, kext_exit_thread_info)           \
+    X(REPLY_STALE_GEN_REFUSALS, SYSTEM, kext_reply_stale_gen_refusals)
 
 enum {
 #define RTMUX_PRIV_ENUM(id, cap, handler) __KSYS_PRIV_##id,

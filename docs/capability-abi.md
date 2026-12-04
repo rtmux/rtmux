@@ -276,7 +276,7 @@ VERIFY accepts for the sender's thread over the exact bytes preceding the key.
 Equal uids, a root sender, or a guessed scoid grant nothing.
 
 - **Key construction.** CALCULATE (needs `RTMUX_PRIV_CAP_IPC`) draws a fresh
-  64-bit secret for the destination thread, stores it in the thread, and returns
+  60-bit secret for the destination thread, stores it in the thread, and returns
   the low 32 bits of SipHash-2-4 of the message under that secret. The caller's
   seed argument is ignored. A thread with no secret never verifies. The wire key
   is 32 bits; the secret is not recoverable from samples (the earlier FNV-style
@@ -299,6 +299,8 @@ Equal uids, a root sender, or a guessed scoid grant nothing.
   limit that is a 2^32 search (hours at most). Each minted secret is therefore
   retired after `KEYDATA_MAX_FAILS` (8) wrong VERIFYs, so a guess has about
   8 / 2^32 chance per mint, and every new mint costs a `/dev/tty` open or a spawn.
+  The secret (60 bits) and its failure count (4 bits) are one word, so a wrong
+  VERIFY is only ever charged to the secret it was compared against.
   A legitimate server sees EACCES on a stale key, never a retry window.
 - **Spawn.** The loader thread asks `_PROC_SPAWN_FD` for a key per fd; the proc
   service serves only a child's own loader about its parent, only while fd

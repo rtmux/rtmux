@@ -1783,11 +1783,11 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
 
         case DEVCTL_PROC_MAPDEBUG: {
             size_t space;
-            if (proc_rlock_adp(ocb->pid) == -1) {
-                return proc_error(ENXIO, lock_pid);
-            }
             if ((unsigned) msg->i.nbytes <= offsetof(procfs_debuginfo, path)) {
                 return proc_error(EINVAL, lock_pid);
+            }
+            if (proc_rlock_adp(ocb->pid) == -1) {
+                return proc_error(ENXIO, lock_pid);
             }
             space =
                 min(ctp->msg_max_size - sizeof(*msg), (size_t) msg->i.nbytes);

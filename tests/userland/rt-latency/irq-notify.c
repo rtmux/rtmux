@@ -36,6 +36,7 @@
  */
 
 #include <devctl.h>
+#include <devctl/proc.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -44,6 +45,7 @@
 #include <stdint.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -56,6 +58,7 @@
 #include <sys/siginfo.h>
 #include <sys/iomsg.h>
 #include <sys/procfs.h>
+#include <sys/states.h>
 #include <sys/virtio-mmio-msg.h>
 
 #include <arch/plic-vector.h>
@@ -1791,6 +1794,661 @@ static int test_claim_attach_swap(int vector)
     return 0;
 }
 
+/* The thread id of pid's only listed attachment, 0 for none, -1 on an error. */
+static int proc_irq_tid(pid_t pid)
+{
+    procfs_irq irq[2];
+    char path[32];
+    int fd, n = 0, rc;
+
+    snprintf(path, sizeof path, "/proc/%d/as", (int) pid);
+    if ((fd = open(path, O_RDONLY)) == -1)
+        return -1;
+    rc = devctl(fd, DEVCTL_PROC_IRQS, irq, sizeof irq, &n);
+    (void) close(fd);
+    return rc != EOK || n > 1 ? -1 : n ? (int) irq[0].tid : 0;
+}
+
+/* Make the caller the holder of a process-wide IST attachment of vector the
+ * way an exit hands one on: a thread attaches it from hart 1, so the PLIC
+ * delivers on hart 1, and exits; the attachment passes to the caller, which
+ * runs on hart 3. Return value: the attachment id, or -1 after reporting.
+ */
+static int heir_take(int vector, const char *what)
+{
+    struct heir_owner o = {.vector = vector, .id = -1};
+    pthread_t th;
+
+    if (pthread_create(&th, NULL, heir_owner_main, &o) != 0) {
+        fprintf(stderr, "irq-notify: FAIL %s: create\n", what);
+        return -1;
+    }
+    for (int i = 0; i < HAND_POLLS && !atomic_load(&o.state); i++)
+        nap_ms(1);
+    atomic_store(&o.go, 1);
+    (void) pthread_join(th, NULL);
+    if (atomic_load(&o.state) != 1 || proc_irq_tid(getpid()) !=
+                                          (int) pthread_self()) {
+        fprintf(stderr, "irq-notify: FAIL %s: attach or hand-over\n", what);
+        if (o.id != -1)
+            (void) interrupt_detach(o.id);
+        return -1;
+    }
+    return o.id;
+}
+
+/* The delivery to an IST that an exit handed the attachment to, on another
+ * hart than the PLIC's, finds it not yet waiting and is held before it marks
+ * the interrupt pending, until the IST has entered its wait, found no mark and
+ * switched away (the kernel reports the hold ended on that). The IST must still wake, once: the delivery looks again after
+ * its mark, and takes the mark back as it claims the wait, so a second wait
+ * before the unmask times out. Run HEIR_MARK_ROUNDS times.
+ */
+#define HEIR_MARK_ROUNDS 20
+
+static int test_heir_mark(int vector)
+{
+    char pid[16];
+    int id, round, rc = 0, again = ETIMEDOUT, held = 1;
+
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    if (pin(1U << 3) != 0)
+        return -1;
+    rtc_reset(&probe);
+    if ((id = heir_take(vector, "heir mark")) == -1)
+        return -1;
+    for (round = 0;
+         round < HEIR_MARK_ROUNDS && rc == 0 && again == ETIMEDOUT && held;
+         round++) {
+        drain_pending();
+        rtc_reset(&probe);
+        if (inject_run("stall-irq-mark", pid, HAND_HOLD_MS) != 0) {
+            held = 0;
+            round++; /* reported as round - 1, like a round that ran */
+            break;
+        }
+        rtc_arm(&probe, rtc_now(&probe) + ALARM_DELTA_NS, 1);
+        nap_ms(HAND_SETTLE_MS); /* the delivery is held before its mark */
+        rc = guarded_wait(HAND_GUARD_NS);
+        held = site("site-status", "irq-mark-waited");
+        rtc_reset(&probe);
+        again = guarded_wait(HAND_GUARD_NS / 5); /* still masked: no mark */
+        (void) __interrupt_unmask(vector, id);
+    }
+    (void) interrupt_detach(id);
+    rtc_reset(&probe);
+    if (rc != 0 || again != ETIMEDOUT || !held) {
+        fprintf(stderr,
+                "irq-notify: FAIL heir mark round %d: held=%d wait=%d "
+                "again=%d (want 1/0/ETIMEDOUT)\n",
+                round - 1, held, rc, again);
+        return -1;
+    }
+    printf("irq-notify: PASS heir mark: %d of %d interrupts marked as the "
+           "heir began to wait woke it\n",
+           HEIR_MARK_ROUNDS, HEIR_MARK_ROUNDS);
+    return 0;
+}
+
+/* An IST holding a process-wide attachment is woken by an interrupt and then
+ * exits: if it took the interrupt to user mode, its heir must not get it again;
+ * if a kill ended it after its wait was claimed and before it ran, the heir
+ * must get it. Each order is run UNSEEN_ROUNDS times; each interrupt must be
+ * delivered once, to one of the two.
+ */
+#define UNSEEN_ROUNDS 5
+#define UNSEEN_BLOCKER_PRIORITY 62 /* above the IST, under the user cap 63 */
+
+struct unseen_ist {
+    int vector, id;
+    atomic_int state; /* 0 starting, 1 attached, -1 failed */
+    atomic_int got;   /* its wait returned with the interrupt */
+    _Atomic uint64_t waiting; /* when its wait began (monotonic ns) */
+};
+
+static void *unseen_ist_main(void *arg)
+{
+    struct unseen_ist *u = arg;
+
+    if (pin(1U << 1) != 0 || thread_ctl(RTMUX_TCTL_IO, 0) == -1 ||
+        (u->id = interrupt_attach_thread(u->vector,
+                                         RTMUX_INTR_FLAGS_PROCESS)) == -1) {
+        atomic_store(&u->state, -1);
+        return NULL;
+    }
+    atomic_store(&u->waiting, rtc_probe_mono_ns());
+    atomic_store(&u->state, 1);
+    if (guarded_wait(HAND_WAIT_NS) == 0)
+        atomic_store(&u->got, 1);
+    return NULL; /* exits still attached, the level masked */
+}
+
+struct unseen_blocker {
+    atomic_int on, stop;
+};
+
+static void *unseen_blocker_main(void *arg)
+{
+    struct unseen_blocker *b = arg;
+    struct sched_param sp = {.sched_priority = UNSEEN_BLOCKER_PRIORITY};
+
+    if (__sched_set(0, 0, SCHED_FIFO, &sp) == -1 || pin(1U << 1) != 0) {
+        atomic_store(&b->on, -1);
+        return NULL;
+    }
+    atomic_store(&b->on, 1);
+    while (!atomic_load(&b->stop)) {
+    }
+    return NULL;
+}
+
+/* Thread tid's state in this process, or -1. */
+static int own_thread_state(int tid)
+{
+    char path[32];
+    procfs_status st = {.tid = tid};
+    int fd, rc;
+
+    snprintf(path, sizeof path, "/proc/%d", (int) getpid());
+    if ((fd = open(path, O_RDONLY)) < 0)
+        return -1;
+    rc = devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL);
+    (void) close(fd);
+    return rc == EOK && (int) st.tid == tid ? (int) st.state : -1;
+}
+
+/* One round; killed selects the order. 0 when the interrupt reached exactly
+ * one of the IST and the heir, else -1 after reporting. In the killed order
+ * the IST must be seen waiting before the blocker starts and as the interrupt
+ * is raised, and readied (its wait claimed, the blocker keeping it off its
+ * hart) before the kill, or the interrupt could reach the heir directly.
+ */
+static int unseen_round(int vector, int killed)
+{
+    struct unseen_ist u = {.vector = vector, .id = -1};
+    struct unseen_blocker b = {0};
+    pthread_t ist, blocker;
+    int heir, again = ETIMEDOUT, blocked = 0, claimed = !killed;
+
+    drain_pending();
+    rtc_reset(&probe);
+    if (pthread_create(&ist, NULL, unseen_ist_main, &u) != 0)
+        return -1;
+    for (int i = 0; i < HAND_POLLS && !atomic_load(&u.state); i++)
+        nap_ms(1);
+    nap_ms(HAND_SETTLE_MS); /* the IST waits */
+    if (killed && atomic_load(&u.state) == 1 &&
+        own_thread_state((int) ist) == STATE_INTR &&
+        pthread_create(&blocker, NULL, unseen_blocker_main, &b) == 0) {
+        blocked = 1;
+        for (int i = 0; i < HAND_POLLS && !atomic_load(&b.on); i++)
+            nap_ms(1);
+    }
+    if (atomic_load(&u.state) == 1 && (!killed || atomic_load(&b.on) == 1) &&
+        (!killed || own_thread_state((int) ist) == STATE_INTR)) {
+        rtc_arm(&probe, rtc_now(&probe) + ALARM_DELTA_NS, 1);
+        nap_ms(HAND_SETTLE_MS); /* its wait is claimed */
+        for (int i = 0; killed && !claimed && i < HAND_POLLS; i++)
+            if (!(claimed = own_thread_state((int) ist) == STATE_READY))
+                nap_ms(1);
+        /* Readied well before its guard could end the wait: the claim did. */
+        claimed = claimed && (!killed || rtc_probe_mono_ns() - atomic_load(&u.waiting) <
+                                             HAND_WAIT_NS / 2);
+    }
+    if (killed)
+        (void) __thread_destroy((int) ist, -1, NULL);
+    atomic_store(&b.stop, 1);
+    if (blocked)
+        (void) pthread_join(blocker, NULL);
+    (void) pthread_join(ist, NULL);
+    heir = guarded_wait(killed ? HAND_GUARD_NS : HAND_GUARD_NS / 5);
+    rtc_reset(&probe);
+    /* Still masked: a replay that also left a mark would wake this. */
+    if (killed && heir == 0)
+        again = guarded_wait(HAND_GUARD_NS / 5);
+    if (u.id != -1) {
+        (void) __interrupt_unmask(vector, u.id);
+        (void) interrupt_detach(u.id); /* the heir's now */
+    }
+    if (atomic_load(&u.state) != 1 || (killed && atomic_load(&b.on) != 1) ||
+        !claimed || atomic_load(&u.got) == killed ||
+        heir != (killed ? 0 : ETIMEDOUT) || again != ETIMEDOUT) {
+        fprintf(stderr,
+                "irq-notify: FAIL unseen wake (%s): attach=%d blocker=%d "
+                "claimed=%d ist got=%d heir wait=%d again=%d (want "
+                "1/%d/1/%d/%s/ETIMEDOUT)\n",
+                killed ? "killed before it ran" : "taken, then exited",
+                atomic_load(&u.state), atomic_load(&b.on), claimed,
+                atomic_load(&u.got), heir, again, killed ? 1 : 0, !killed,
+                killed ? "0" : "ETIMEDOUT");
+        return -1;
+    }
+    return 0;
+}
+
+static int test_unseen_wake(int vector)
+{
+    if (pin(1U << 3) != 0)
+        return -1;
+    for (int r = 0; r < UNSEEN_ROUNDS; r++)
+        if (unseen_round(vector, 0) != 0 || unseen_round(vector, 1) != 0)
+            return -1;
+    printf("irq-notify: PASS unseen wake: %d rounds each, an interrupt the "
+           "exiting IST took is not passed on and one it never saw is\n",
+           UNSEEN_ROUNDS);
+    return 0;
+}
+
+/* The interrupt an exiting IST has not taken to user mode is passed on only
+ * when it came through a process-wide attachment, once. An IST holds two
+ * attachments, to the RTC's vector and to a source nothing drives, and is
+ * delivered interrupts of one of them (fire-ist, standing in for the dispatch
+ * of either). In one order it is blocked, kept off its hart and then killed,
+ * with the delivery's claim of its wait, and in the last case also with a
+ * pending mark from a second delivery; in the other it naps, so the delivery
+ * only marks it, and exits. Its heir, this thread, must then take exactly one
+ * interrupt if that attachment is process-wide and none if it was the IST's
+ * own. The IST exits only once the heir is seen in its wait, so a second
+ * delivery would end a wait of its own. Where the attachment that woke the IST
+ * and the one that marked it differ, the heir's interrupt is the process-wide
+ * one's. Each case runs CLASS_ROUNDS times.
+ */
+#define CLASS_ROUNDS 20
+/* The IST is killed in its wait, which must not time out before the fire. */
+#define CLASS_IST_WAIT_NS 60000000000ULL
+
+enum class_wake { CLASS_CLAIMED, CLASS_MARKED, CLASS_CLAIMED_AND_MARKED };
+
+struct class_case {
+    const char *name;
+    enum class_wake wake;
+    int fired;        /* the attachment delivered: 0 or 1, in attach order */
+    int process_wide; /* the one that is process-wide */
+    int marked;       /* CLAIMED_AND_MARKED: the one delivered second */
+};
+
+/* Releases the IST into its exit once thread heir waits for an interrupt. */
+struct class_release {
+    int heir;
+    struct class_ist *c;
+    struct unseen_blocker *b;
+    int seen;
+};
+
+struct class_ist {
+    int vector[2];
+    unsigned flags[2];
+    int id[2];
+    bool blocks;         /* in interrupt_wait, else napping until go */
+    atomic_int state;    /* 0 starting, 1 attached, -1 failed */
+    atomic_int got;      /* its wait returned with an interrupt */
+    _Atomic uint64_t go; /* monotonic ns to exit at; 0 not yet */
+};
+
+static void *class_ist_main(void *arg)
+{
+    struct class_ist *c = arg;
+
+    if (pin(1U << 1) != 0 || thread_ctl(RTMUX_TCTL_IO, 0) == -1) {
+        atomic_store(&c->state, -1);
+        return NULL;
+    }
+    for (int i = 0; i < 2; i++)
+        if ((c->id[i] = interrupt_attach_thread(c->vector[i], c->flags[i])) ==
+            -1) {
+            atomic_store(&c->state, -1);
+            return NULL;
+        }
+    atomic_store(&c->state, 1);
+    if (c->blocks) {
+        if (guarded_wait(CLASS_IST_WAIT_NS) == 0)
+            atomic_store(&c->got, 1);
+    } else {
+        while (!atomic_load(&c->go) ||
+               rtc_probe_mono_ns() < atomic_load(&c->go))
+            nap_ms(1);
+    }
+    return NULL; /* exits still attached */
+}
+
+static int fire_ist(int id)
+{
+    char pid[16], arg[16];
+
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    snprintf(arg, sizeof arg, "%d", id);
+    return inject_run("fire-ist", pid, arg);
+}
+
+/* Wait until thread tid of this process is in state. */
+static int await_own_state(int tid, int state)
+{
+    for (int i = 0; i < HAND_POLLS; i++) {
+        if (own_thread_state(tid) == state)
+            return 1;
+        nap_ms(1);
+    }
+    return 0;
+}
+
+static void *class_release_main(void *arg)
+{
+    struct class_release *r = arg;
+
+    r->seen = pin(1U << 2) == 0 && await_own_state(r->heir, STATE_INTR);
+    atomic_store(&r->c->go, 1);
+    atomic_store(&r->b->stop, 1);
+    return NULL;
+}
+
+static int class_round(int vector, const struct class_case *k)
+{
+    struct class_ist c = {.vector = {vector, PLIC_VECTOR_BASE + SPARE_IRQ},
+                          .id = {-1, -1},
+                          .blocks = k->wake != CLASS_MARKED};
+    struct unseen_blocker b = {0};
+    struct class_release r = {.heir = (int) pthread_self(), .c = &c, .b = &b};
+    pthread_t ist, blocker, releaser;
+    int ready_ok = 1, blocked = 0, released, heir, again = ETIMEDOUT;
+    int want =
+        k->fired == k->process_wide || (k->wake == CLASS_CLAIMED_AND_MARKED &&
+                                        k->marked == k->process_wide)
+            ? 0
+            : ETIMEDOUT;
+
+    c.flags[k->process_wide] = RTMUX_INTR_FLAGS_PROCESS;
+    drain_pending();
+    if (pthread_create(&ist, NULL, class_ist_main, &c) != 0)
+        return -1;
+    for (int i = 0; i < HAND_POLLS && !atomic_load(&c.state); i++)
+        nap_ms(1);
+    if (atomic_load(&c.state) != 1) {
+        ready_ok = 0;
+    } else if (c.blocks) {
+        ready_ok = await_own_state((int) ist, STATE_INTR) &&
+                   pthread_create(&blocker, NULL, unseen_blocker_main, &b) == 0;
+        blocked = ready_ok;
+        for (int i = 0; blocked && i < HAND_POLLS && !atomic_load(&b.on); i++)
+            nap_ms(1);
+        /* The claim readies the IST; the blocker keeps it off its hart. */
+        ready_ok = ready_ok && atomic_load(&b.on) == 1 &&
+                   own_thread_state((int) ist) == STATE_INTR &&
+                   fire_ist(c.id[k->fired]) == 0 &&
+                   await_own_state((int) ist, STATE_READY);
+        if (ready_ok && k->wake == CLASS_CLAIMED_AND_MARKED)
+            ready_ok = fire_ist(c.id[k->marked]) == 0;
+    } else {
+        ready_ok = fire_ist(c.id[k->fired]) == 0;
+    }
+    if (c.blocks)
+        (void) __thread_destroy((int) ist, -1, NULL);
+    released = pthread_create(&releaser, NULL, class_release_main, &r) == 0;
+    heir = guarded_wait(HAND_GUARD_NS);
+    if (released)
+        (void) pthread_join(releaser, NULL);
+    ready_ok = ready_ok && released && r.seen;
+    atomic_store(&c.go, 1);
+    atomic_store(&b.stop, 1);
+    if (blocked)
+        (void) pthread_join(blocker, NULL);
+    (void) pthread_join(ist, NULL);
+    /* The exit is over, so nothing can follow this wait's look. */
+    again = guarded_wait(HAND_GUARD_NS / 5);
+    if (c.id[k->process_wide] != -1)
+        (void) interrupt_detach(c.id[k->process_wide]); /* the heir's now */
+    if (!ready_ok || atomic_load(&c.got) || heir != want ||
+        again != ETIMEDOUT) {
+        fprintf(stderr,
+                "irq-notify: FAIL interrupt class (%s): setup=%d ist got=%d "
+                "heir wait=%d again=%d (want 1/0/%s/ETIMEDOUT)\n",
+                k->name, ready_ok, atomic_load(&c.got), heir, again,
+                want == 0 ? "0" : "ETIMEDOUT");
+        return -1;
+    }
+    return 0;
+}
+
+static int test_intr_class(int vector)
+{
+    static const struct class_case cases[] = {
+        {"woken by its own, attached second", CLASS_CLAIMED, 1, 0, 0},
+        {"woken by the process-wide one, attached second", CLASS_CLAIMED, 1, 1,
+         0},
+        {"marked by its own", CLASS_MARKED, 0, 1, 0},
+        {"marked by the process-wide one", CLASS_MARKED, 0, 0, 0},
+        {"woken and marked", CLASS_CLAIMED_AND_MARKED, 0, 0, 0},
+        {"woken by the process-wide one, marked by its own",
+         CLASS_CLAIMED_AND_MARKED, 0, 0, 1},
+        {"woken by its own, marked by the process-wide one",
+         CLASS_CLAIMED_AND_MARKED, 1, 0, 0},
+    };
+
+    if (pin(1U << 3) != 0)
+        return -1;
+    rtc_reset(&probe);
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        for (int r = 0; r < CLASS_ROUNDS; r++)
+            if (class_round(vector, &cases[i]) != 0) {
+                fprintf(stderr, "irq-notify: FAIL interrupt class round %d\n",
+                        r);
+                return -1;
+            }
+    printf(
+        "irq-notify: PASS interrupt class: %d rounds each, an exiting "
+        "IST's heir takes one interrupt for a process-wide attachment's "
+        "wake, mark or both, none for the IST's own\n",
+        CLASS_ROUNDS);
+    return 0;
+}
+
+/* The delivery of an exiting IST's interrupt to its heir meets the heir's own
+ * take of the pending mark as that wait begins (take-race): the delivery marks
+ * the heir, takes the mark back to claim the wait, loses the claim to the heir
+ * and marks again, which the heir's take waits for. The interrupt must reach
+ * the heir once. Run TAKE_RACE_ROUNDS times; a round whose IST reached its
+ * delivery only after the heir had begun to wait, the interrupt arriving once
+ * all the same, is run again, up to TAKE_RACE_MISSES in all.
+ */
+#define TAKE_RACE_ROUNDS 20
+#define TAKE_RACE_MISSES 5
+
+static int take_race_round(int vector, int *met)
+{
+    struct class_ist c = {.vector = {vector, PLIC_VECTOR_BASE + SPARE_IRQ},
+                          .flags = {RTMUX_INTR_FLAGS_PROCESS, 0},
+                          .id = {-1, -1}};
+    char pid[16], tid[16];
+    pthread_t ist;
+    int armed = 0, heir = -1, again = -1;
+
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    snprintf(tid, sizeof tid, "%d", (int) pthread_self());
+    drain_pending();
+    if (pthread_create(&ist, NULL, class_ist_main, &c) != 0)
+        return -1;
+    for (int i = 0; i < HAND_POLLS && !atomic_load(&c.state); i++)
+        nap_ms(1);
+    if (atomic_load(&c.state) == 1)
+        armed =
+            fire_ist(c.id[0]) == 0 && inject_run("take-race", pid, tid) == 0;
+    atomic_store(&c.go, 1);
+    if (armed) {
+        nap_ms(20); /* the hand-over's delivery is held before its mark */
+        heir = guarded_wait(HAND_GUARD_NS);
+    }
+    (void) pthread_join(ist, NULL);
+    if (armed)
+        again = guarded_wait(HAND_GUARD_NS / 5);
+    *met = armed && inject_run("take-race-status", NULL, NULL) == 0;
+    if (c.id[0] != -1)
+        (void) interrupt_detach(c.id[0]);
+    if (armed && !*met && heir == 0 && again == ETIMEDOUT)
+        return 1;
+    if (!*met || heir != 0 || again != ETIMEDOUT) {
+        fprintf(stderr,
+                "irq-notify: FAIL take race: armed=%d met=%d heir wait=%d "
+                "again=%d (want 1/1/0/ETIMEDOUT)\n",
+                armed, *met, heir, again);
+        return -1;
+    }
+    return 0;
+}
+
+static int test_take_race(int vector)
+{
+    int met = 0;
+
+    if (pin(1U << 3) != 0)
+        return -1;
+    rtc_reset(&probe);
+    for (int r = 0, missed = 0; r < TAKE_RACE_ROUNDS;) {
+        int rc = take_race_round(vector, &met);
+
+        if (rc == 1 && ++missed <= TAKE_RACE_MISSES)
+            continue;
+        if (rc != 0) {
+            fprintf(stderr, "irq-notify: FAIL take race round %d (%d missed)\n",
+                    r, missed);
+            return -1;
+        }
+        r++;
+    }
+    printf(
+        "irq-notify: PASS take race: %d rounds, an interrupt passed on as "
+        "the heir took its mark reached it once\n",
+        TAKE_RACE_ROUNDS);
+    return 0;
+}
+
+/* --dead-heir-child=VECTOR: the child of test_dead_heir(). No libc system
+ * thread; the main thread M (slot 0) attaches nothing and exits joinable, so it
+ * stays in the thread vector as a dead thread no one joins. Thread A attaches a
+ * quiet process-wide event to vector; thread L, once M is gone, has the
+ * kernel count the threads the heir pick passes over, lets A exit and joins it,
+ * and checks the attachment passed over the dead M to itself. Exit status 0
+ * for that, 4 when it names another thread, 5 when it is gone, 6 when the pick
+ * passed over no thread, 2 for a fixture failure.
+ */
+struct dead_heir {
+    int vector;
+    pthread_t main, a;
+    atomic_int attached; /* 1 once A is attached, -1 on a failure */
+    atomic_int go;       /* A exits */
+};
+
+static void *dead_heir_a(void *arg)
+{
+    struct dead_heir *d = arg;
+
+    atomic_store(&d->attached,
+                 attach_quiet(d->vector, RTMUX_INTR_FLAGS_PROCESS) == 0 ? 1
+                                                                       : -1);
+    while (!atomic_load(&d->go))
+        nap_ms(1);
+    return NULL; /* exits with the attachment still live */
+}
+
+static void *dead_heir_l(void *arg)
+{
+    struct dead_heir *d = arg;
+    struct sched_param sp;
+    char pid[16];
+    int tid, passed, i;
+
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    for (i = 0; i < HAND_POLLS && !atomic_load(&d->attached); i++)
+        nap_ms(1);
+    for (; i < HAND_POLLS && (__sched_get(0, (int) d->main, &sp) != -1 ||
+                              errno != ESRCH);
+         i++)
+        nap_ms(1);
+    if (atomic_load(&d->attached) != 1 || i == HAND_POLLS ||
+        inject_run("irq-heir-arm", pid, NULL) != 0)
+        _exit(2);
+    atomic_store(&d->go, 1);
+    if (pthread_join(d->a, NULL) != 0)
+        _exit(2);
+    tid = proc_irq_tid(getpid());
+    passed = inject_run("irq-heir-passed", pid, "1") == 0;
+    printf("irq-notify: dead heir: attachment on tid %d (want %d, main %d), "
+           "dead thread passed over %d\n",
+           tid, (int) pthread_self(), (int) d->main, passed);
+    (void) fflush(stdout);
+    _exit(tid < 0 ? 2 : tid == 0 ? 5 : tid != (int) pthread_self() ? 4
+          : !passed                                              ? 6
+                                                                 : 0);
+}
+
+static int dead_heir_child(int vector)
+{
+    static struct dead_heir d;
+    struct sched_param sp;
+    pthread_t l;
+    int gone = 0;
+
+    d.vector = vector;
+    d.main = pthread_self();
+    if (__thread_destroy(2, -1, NULL) == -1)
+        return 2;
+    for (int i = 0; i < HAND_POLLS && !gone; i++) {
+        gone = __sched_get(0, 2, &sp) == -1 && errno == ESRCH;
+        if (!gone)
+            nap_ms(1);
+    }
+    if (!gone || pthread_create(&d.a, NULL, dead_heir_a, &d) != 0 ||
+        pthread_create(&l, NULL, dead_heir_l, &d) != 0)
+        return 2;
+    for (int i = 0; i < HAND_POLLS && !atomic_load(&d.attached); i++)
+        nap_ms(1);
+    pthread_exit(NULL); /* joinable: stays a dead thread in slot 0 */
+}
+
+/* A process-wide attachment whose thread exits passes to a live thread, never
+ * to one that has exited: the child's exited main thread, first in its thread
+ * vector, is passed over (the kernel counts it) for the live thread after it.
+ * DEAD_HEIR_ROUNDS children, each must pass.
+ */
+#define DEAD_HEIR_ROUNDS 20
+
+static int test_dead_heir(void)
+{
+    char arg[40];
+    char *argv[] = {"irq-notify", arg, NULL};
+    int st = -1, round, rc;
+    pid_t pid = -1;
+
+    snprintf(arg, sizeof arg, "--dead-heir-child=%d",
+             PLIC_VECTOR_BASE + SPARE_IRQ);
+    for (round = 0; round < DEAD_HEIR_ROUNDS; round++) {
+        st = -1;
+        if ((rc = posix_spawn(&pid, "/bin/irq-notify", NULL, NULL, argv,
+                              NULL))) {
+            fprintf(stderr, "irq-notify: FAIL dead heir: spawn: %s\n",
+                    strerror(rc));
+            return -1;
+        }
+        if (reap_within(pid, &st, 10000) != pid) {
+            (void) kill(pid, SIGKILL);
+            (void) reap_within(pid, &st, 5000);
+            st = -1;
+        }
+        if (st == -1 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+            break;
+    }
+    if (round < DEAD_HEIR_ROUNDS) {
+        fprintf(stderr,
+                "irq-notify: FAIL dead heir round %d: child status %#x (want "
+                "0; 4 the attachment passed to another thread, 5 it was "
+                "released, 6 no dead thread passed over, 2 fixture)\n",
+                round, st);
+        return -1;
+    }
+    printf("irq-notify: PASS dead heir: %d of %d attachments passed over an "
+           "exited thread to a live one\n",
+           DEAD_HEIR_ROUNDS, DEAD_HEIR_ROUNDS);
+    return 0;
+}
+
 static int judge(const struct path_result *chan,
                  const struct path_result *ist)
 {
@@ -1877,6 +2535,8 @@ int main(int argc, char **argv)
             return reply_attach(argv[i] + 15);
         } else if (!strncmp(argv[i], "--exec-attach=", 14)) {
             return exec_attach(atoi(argv[i] + 14));
+        } else if (!strncmp(argv[i], "--dead-heir-child=", 18)) {
+            return dead_heir_child(atoi(argv[i] + 18));
         } else if (!strcmp(argv[i], "--exec-check")) {
             return exec_check();
         } else if (!strncmp(argv[i], "--seed=", 7)) {
@@ -1944,6 +2604,11 @@ int main(int argc, char **argv)
         gaps |= test_heir_wake(vector);
         gaps |= test_claim_last_detach(vector);
         gaps |= test_claim_attach_swap(vector);
+        gaps |= test_heir_mark(vector);
+        gaps |= test_unseen_wake(vector);
+        gaps |= test_intr_class(vector);
+        gaps |= test_take_race(vector);
+        gaps |= test_dead_heir();
         if (gaps)
             return 1;
     }

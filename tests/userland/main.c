@@ -53,6 +53,7 @@ static const struct test_suite test_suites[] = {
     TEST_SUITE(timers),
     TEST_SUITE(sync),
     TEST_SUITE_NAMED("prio-loan", prio_loan),
+    TEST_SUITE_NAMED("tlb-flush", tlb_flush),
     TEST_SUITE(printf),
     TEST_SUITE(setjmp),
     TEST_SUITE(time),
@@ -370,10 +371,16 @@ static int pthread_cancel_child(const char *name)
     return EXIT_FAILURE;
 }
 
+#define LOADER_PT_GNU_STACK 0x6474e551
+#define LOADER_PT_RISCV_ATTRIBUTES 0x70000003
+
 enum loader_mutation {
     LOADER_MUTATE_PHENTSIZE,
     LOADER_MUTATE_LOAD_SIZE,
     LOADER_MUTATE_LOAD_WX,
+    LOADER_MUTATE_INTERP_DUP,     /* PT_GNU_STACK becomes a second PT_INTERP */
+    LOADER_MUTATE_INTERP_UNTERM,  /* the PT_INTERP string loses its NUL */
+    LOADER_MUTATE_INTERP_OUTSIDE, /* the PT_INTERP string starts past EOF */
 };
 
 enum { LOADER_EXPECTED_ENOEXEC = 42 };
@@ -480,6 +487,18 @@ static int find_loader_pt_load(int fd, Elf64_Ehdr *ehdr, Elf64_Phdr *phdr,
     return ENOEXEC;
 }
 
+/* The first program header of type in a mapped image, or NULL. */
+static Elf64_Phdr *loader_map_phdr(char *map, const Elf64_Ehdr *ehdr, uint32_t type)
+{
+    for (Elf64_Half i = 0; i < ehdr->e_phnum; i++) {
+        Elf64_Phdr *ph = (Elf64_Phdr *) (void *) (map + ehdr->e_phoff + i * sizeof *ph);
+
+        if (ph->p_type == type)
+            return ph;
+    }
+    return NULL;
+}
+
 static int mutate_loader_fixture(const char *path, enum loader_mutation mutation)
 {
     int fd = open(path, O_RDWR);
@@ -523,6 +542,24 @@ static int mutate_loader_fixture(const char *path, enum loader_mutation mutation
         phdr.p_flags |= PF_R | PF_W | PF_X;
         memcpy(map + (size_t) phoff, &phdr, sizeof(phdr));
         break;
+    case LOADER_MUTATE_INTERP_DUP:
+    case LOADER_MUTATE_INTERP_UNTERM:
+    case LOADER_MUTATE_INTERP_OUTSIDE: {
+        Elf64_Phdr *interp = loader_map_phdr(map, &ehdr, PT_INTERP);
+        Elf64_Phdr *spare = loader_map_phdr(map, &ehdr, LOADER_PT_GNU_STACK);
+
+        if (!interp || interp->p_filesz < 2 || !spare) {
+            status = ENOEXEC;
+            break;
+        }
+        if (mutation == LOADER_MUTATE_INTERP_DUP)
+            *spare = *interp;
+        else if (mutation == LOADER_MUTATE_INTERP_UNTERM)
+            interp->p_filesz--;
+        else
+            interp->p_offset = (Elf64_Off) st.st_size;
+        break;
+    }
     }
 
     (void) munmap(map, (size_t) st.st_size);
@@ -559,9 +596,6 @@ static void check_loader_rejects(const char *name,
     }
     (void) unlink(path);
 }
-
-#define LOADER_PT_GNU_STACK 0x6474e551
-#define LOADER_PT_RISCV_ATTRIBUTES 0x70000003
 
 /* Turn two program headers the loader ignores (PT_GNU_STACK and the RISC-V
  * attributes) into PT_NOTEs over the file's unloaded tail: the first holds
@@ -850,6 +884,126 @@ static int setid_probe_status(const char *path, const char *preload)
     return WEXITSTATUS(status);
 }
 
+/* --cred-alloc-failure: a credential change whose new credential cannot be
+ * allocated fails with EAGAIN and leaves the process its old one. This process
+ * first takes an effective gid no other process has, so its credential is its
+ * own (one link); a CONFIG_DEBUG_INJECT kernel then fails the allocation of
+ * the next new credential for it (FAIL_NEXT_CRED_ALLOC) and a setuid to a uid
+ * nobody has needs one. A change that dropped the old link before allocating
+ * freed the credential the process still named, so its ids and groups read
+ * back from freed memory and soul.credential.used fell by one. A child of this
+ * process then needs a credential of its own too (its saved gid is the unique
+ * effective one): with that allocation failed, posix_spawn fails with EAGAIN
+ * and leaves no process and no credential. The helper that arms that failure
+ * starts before the gid is taken, so no live process shares such a credential.
+ * Return value: TC_EXIT_SKIP without fault injection or root, else 0.
+ */
+#define CRED_FAIL_BASE 46000
+
+static void cred_alloc_failure_create(struct inject_serve *helper)
+{
+    static const char *const keys[] = {"soul.credential.used",
+                                       "soul.process.used"};
+    char *argv[] = {"true", NULL};
+    long before[2] = {-1, -1}, after[2] = {-1, -1};
+    int armed, consumed, rc, status = 0;
+    char detail[200];
+    pid_t pid = -1;
+
+    if (kstats_quiet(-1, keys, before, 2) != 0) {
+        test_fail("cred alloc failure fixture", "no kstats");
+        return;
+    }
+    armed = inject_serve_cmd(helper, "fail-cred-alloc %d", (int) getpid());
+    rc = armed == 0 ? posix_spawn(&pid, "/bin/true", NULL, NULL, argv, NULL)
+                    : -1;
+    consumed = inject_serve_cmd(helper, "alloc-status consumed") == 0;
+    if (rc == 0)
+        (void) test_waitpid(pid, &status);
+    if (kstats_quiet(-1, keys, after, 2) != 0)
+        after[0] = after[1] = -1;
+    snprintf(detail, sizeof detail,
+             "armed=%d spawn=%d consumed=%d; %s %ld/%ld, %s %ld/%ld", armed, rc,
+             consumed, keys[0], before[0], after[0], keys[1], before[1],
+             after[1]);
+    check(armed == 0 && rc == EAGAIN && consumed && after[0] == before[0] &&
+              after[1] == before[1],
+          "a process that cannot get its credential is not created", detail);
+}
+
+int cred_alloc_failure(void)
+{
+    static const char *const used_key = "soul.credential.used";
+    gid_t groups[NGROUPS_MAX], back[NGROUPS_MAX];
+    struct inject_serve helper;
+    char detail[256];
+    long before = -1, after = -1;
+    uid_t ruid, euid;
+    gid_t rgid, egid;
+    int ng, n, rc, err, consumed;
+
+    if (geteuid() != 0)
+        return TC_EXIT_SKIP;
+    /* One helper for every inject command: a helper process started for one
+     * may still be going, with its credential, when the next count is read.
+     */
+    rc = inject_serve_start(&helper);
+    if (rc == ENOENT) /* no /bin/inject: built without fault injection */
+        return TC_EXIT_SKIP;
+    if (rc != 0) {
+        test_fail("cred alloc failure fixture",
+                  "the inject helper did not start");
+        return 0;
+    }
+    if (inject_serve_cmd(&helper, "alloc-status") != 0) {
+        inject_serve_stop(&helper);
+        return TC_EXIT_SKIP;
+    }
+    if (setegid((gid_t) (CRED_FAIL_BASE + getpid() % 1000)) != 0) {
+        test_fail("cred alloc failure fixture", strerror(errno));
+        goto out;
+    }
+    ruid = getuid();
+    euid = geteuid();
+    rgid = getgid();
+    egid = getegid();
+    ng = getgroups(NGROUPS_MAX, groups);
+    /* The two readings bracket only the setuid. */
+    if (ng < 0 ||
+        inject_serve_cmd(&helper, "fail-cred-alloc %d", (int) getpid()) != 0 ||
+        kstats_quiet(-1, &used_key, &before, 1) != 0) {
+        test_fail("cred alloc failure fixture",
+                  "no groups, arm refused or no kstats");
+        goto out;
+    }
+    errno = 0;
+    rc = setuid((uid_t) (CRED_FAIL_BASE + 1000 + getpid() % 1000));
+    err = errno;
+    if (kstats_quiet(-1, &used_key, &after, 1) != 0)
+        after = -1;
+    consumed = inject_serve_cmd(&helper, "alloc-status consumed") == 0;
+    n = getgroups(NGROUPS_MAX, back);
+    snprintf(detail, sizeof detail,
+             "setuid rc=%d errno=%d consumed=%d; uid %d/%d gid %d/%d (were "
+             "%d/%d %d/%d); %d groups (were %d); %s %ld before, %ld after",
+             rc, err, consumed, (int) getuid(), (int) geteuid(),
+             (int) getgid(), (int) getegid(), (int) ruid, (int) euid,
+             (int) rgid, (int) egid, n, ng, used_key, before, after);
+    printf("  INFO  cred alloc failure: %s\n", detail);
+    check(rc == -1 && err == EAGAIN && consumed,
+          "a credential change that cannot allocate fails with EAGAIN",
+          detail);
+    check(getuid() == ruid && geteuid() == euid && getgid() == rgid &&
+              getegid() == egid && n == ng &&
+              memcmp(back, groups, (size_t) ng * sizeof groups[0]) == 0 &&
+              after == before,
+          "a failed credential change leaves the old credential", detail);
+    cred_alloc_failure_create(&helper);
+out:
+    inject_serve_stop(&helper);
+    return 0;
+}
+
 /* Child half: become (ruid, euid) with gid 1000, then spawn the root-owned
  * set-uid probe. Secure mode follows the spawner's REAL uid versus the image
  * owner (0): real != 0 means secure (LD_PRELOAD ignored, issetugid() true) even
@@ -954,6 +1108,12 @@ static void test_loader_negative_subset(void)
     check_loader_rejects("loader-negative bad-size", LOADER_MUTATE_LOAD_SIZE);
     check_loader_rejects("loader-negative writable-exec",
                          LOADER_MUTATE_LOAD_WX);
+    /* PT_INTERP: at most one, read from the file and NUL-terminated there. */
+    check_loader_rejects("loader-negative interp-dup", LOADER_MUTATE_INTERP_DUP);
+    check_loader_rejects("loader-negative interp-unterminated",
+                         LOADER_MUTATE_INTERP_UNTERM);
+    check_loader_rejects("loader-negative interp-outside",
+                         LOADER_MUTATE_INTERP_OUTSIDE);
     /* An image with two PT_NOTEs (mutate_loader_notes) must load and run: a
      * regression run of the loader's per-PT_NOTE walk. Each walk keeps its note
      * position local to its own PT_NOTE, so no position can carry over from the
@@ -1357,6 +1517,14 @@ int main(int argc, char *argv[])
         return debug_lifetime_target_child();
     if (argc == 4 && !strcmp(argv[1], "--debug-lifetime-owner"))
         return debug_lifetime_owner_child(argc, argv);
+    if (argc == 2 && !strcmp(argv[1], "--debug-edge-target"))
+        return debug_edge_child();
+    if (argc == 3 && !strcmp(argv[1], "--debug-klc-gap"))
+        return debug_klc_gap_child(argv[2]);
+    if (argc == 4 && !strcmp(argv[1], "--debug-thaw-stop"))
+        return debug_thaw_stop_child(argv[2], argv[3]);
+    if (argc == 2 && !strcmp(argv[1], "--debug-stop-park"))
+        return debug_stop_park_child();
     if (argc == 2 && !strcmp(argv[1], "--debug-stop-spin"))
         return debug_stop_spin_child();
     if (argc == 2 && !strcmp(argv[1], "--debug-flags-child")) {
@@ -1383,12 +1551,26 @@ int main(int argc, char *argv[])
         return stdio_exit_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--rlimit-cpu-child"))
         return rlimit_cpu_child();
+    if (argc == 2 && !strcmp(argv[1], "--thread-exit-child"))
+        return thread_exit_child();
+    if (argc == 2 && !strcmp(argv[1], "--jobctl-stop-continue")) {
+        test_jobctl_stop_continue();
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--thread-exit")) {
+        test_thread_exit();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--exit-heir-child"))
         return exit_heir_child();
     if (argc == 2 && !strcmp(argv[1], "--exit-flag-child"))
         return exit_flag_child();
     if (argc == 2 && !strcmp(argv[1], "--exit-counted-child"))
         return exit_counted_child();
+    if (argc == 2 && !strcmp(argv[1], "--create-window-child"))
+        return create_window_child();
+    if (argc == 2 && !strcmp(argv[1], "--exit-func-child"))
+        return exit_func_child();
     if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-child"))
         return rlimit_inherit_child();
     if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-grandchild"))
@@ -1401,6 +1583,10 @@ int main(int argc, char *argv[])
         return cancel_tls_child();
     if (argc == 4 && !strcmp(argv[1], "--setid-loader-child"))
         return setid_loader_child((uid_t) atoi(argv[2]), (uid_t) atoi(argv[3]));
+    if (argc == 2 && !strcmp(argv[1], "--kill-busy-normal")) {
+        test_kill_busy_normal();
+        return finish(1);
+    }
     if (argc >= 2 && !strncmp(argv[1], "--kill-", 7))
         return kill_child(argc, argv);
     if (argc == 2 && !strcmp(argv[1], "--nvme-raw-child"))
@@ -1422,6 +1608,12 @@ int main(int argc, char *argv[])
     }
     if (argc == 4 && !strcmp(argv[1], "--disconnect-child"))
         return disconnect_child(argv[2], argv[3]);
+    if (argc == 3 && !strcmp(argv[1], "--nfds-race-child"))
+        return nfds_race_child(!strcmp(argv[2], "grow"));
+    if (argc == 5 && !strcmp(argv[1], "--client-gone-child"))
+        return client_gone_child(argv[2], argv[3], argv[4]);
+    if (argc == 4 && !strcmp(argv[1], "--remote-pin-service"))
+        return remote_pin_service_child(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--client-info-child"))
         return client_info_child(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--long-send-child"))
@@ -1440,6 +1632,10 @@ int main(int argc, char *argv[])
         if (send_handoff_window() == TC_EXIT_SKIP)
             test_skip("send_handoff_window",
                       "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--held-loan-move")) {
+        held_loan_move();
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--send-lend-window")) {
@@ -1466,9 +1662,10 @@ int main(int argc, char *argv[])
         test_reply_fault();
         return finish(1);
     }
-    if (argc == 2 && !strcmp(argv[1], "--remote-ipc")) {
+    if (argc == 2 && (!strcmp(argv[1], "--remote-ipc") ||
+                      !strcmp(argv[1], "--remote-ipc-ordinary"))) {
         printf("[remote_ipc]\n");
-        if (test_remote_ipc() == TC_EXIT_SKIP)
+        if (test_remote_ipc(!strcmp(argv[1], "--remote-ipc-ordinary")) == TC_EXIT_SKIP)
             test_skip("remote_ipc", "fault injection unavailable");
         return finish(1);
     }
@@ -1537,6 +1734,12 @@ int main(int argc, char *argv[])
         return exit_unmap_child();
     if (argc == 2 && !strcmp(argv[1], "--slow-reap-child"))
         return slow_reap_child();
+    if (argc == 2 && !strcmp(argv[1], "--long-send-destroy")) {
+        printf("[long_send_destroy]\n");
+        if (test_long_send_destroy() == TC_EXIT_SKIP)
+            test_skip("long_send_destroy", "fault injection unavailable");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--reply-claim")) {
         printf("[reply_claim]\n");
         if (test_reply_claim() == TC_EXIT_SKIP)
@@ -1620,6 +1823,16 @@ int main(int argc, char *argv[])
         }
         fprintf(stderr, "syscall_testing: no suite named %s\n", argv[2]);
         return EXIT_FAILURE;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--runmask-inherit-move")) {
+        printf("[runmask_inherit_move]\n");
+        runmask_inherit_move();
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--prio-busy-return")) {
+        printf("[loan_busy_return]\n");
+        loan_busy_return();
+        return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--prio-loan-context")) {
         printf("[loan_settle_context]\n");
@@ -1781,11 +1994,23 @@ int main(int argc, char *argv[])
             test_skip("wait_rewait", "two harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--wake-kind")) {
+        printf("[wake_kind]\n");
+        if (wake_kind_claim() == TC_EXIT_SKIP)
+            test_skip("wake_kind", "fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--timer-fire-stale")) {
         printf("[timer_fire_stale]\n");
         if (timer_fire_stale() == TC_EXIT_SKIP)
             test_skip("timer_fire_stale",
                       "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--debug-edges")) {
+        printf("[debug_edges]\n");
+        if (debug_edges() == TC_EXIT_SKIP)
+            test_skip("debug_edges", "fault injection unavailable");
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--stop-continue-window")) {
@@ -1812,16 +2037,72 @@ int main(int argc, char *argv[])
             test_skip("exit_flag_window", "three harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--client-gone")) {
+        printf("[client_gone]\n");
+        if (client_gone() == TC_EXIT_SKIP)
+            test_skip("client_gone", "fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--remote-pin")) {
+        printf("[remote_pin]\n");
+        if (remote_pin_window() == TC_EXIT_SKIP)
+            test_skip("remote_pin", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--attach-races")) {
+        printf("[attach_races]\n");
+        if (attach_races() == TC_EXIT_SKIP)
+            test_skip("attach_races",
+                      "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--attach-souls")) {
+        printf("[attach_souls]\n");
+        if (attach_souls() == TC_EXIT_SKIP)
+            test_skip("attach_souls", "fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--cred-alloc-failure")) {
+        printf("[cred_alloc_failure]\n");
+        if (cred_alloc_failure() == TC_EXIT_SKIP)
+            test_skip("cred_alloc_failure", "root and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--keydata-cap")) {
+        printf("[keydata_cap]\n");
+        test_keydata_cap_holder();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--conn-teardown-window")) {
         printf("[conn_teardown_window]\n");
         if (conn_teardown_window() == TC_EXIT_SKIP)
             test_skip("conn_teardown_window", "two harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--timer-exit-scan")) {
+        timer_exit_scan();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--exit-counted-window")) {
         printf("[exit_counted_window]\n");
         if (exit_counted_window() == TC_EXIT_SKIP)
             test_skip("exit_counted_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--create-window")) {
+        printf("[create_window]\n");
+        if (create_window() == TC_EXIT_SKIP)
+            test_skip("create_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--exit-func-window")) {
+        printf("[exit_func_window]\n");
+        if (exit_func_window() == TC_EXIT_SKIP)
+            test_skip("exit_func_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--timer-target-lifecycle")) {
+        test_timer_target_lifecycle();
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--timer-destroy-window")) {
@@ -1875,6 +2156,10 @@ int main(int argc, char *argv[])
             test_skip("anon_map_failure", "fault injection unavailable");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--fresh-privatizations")) {
+        fresh_privatizations();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--cow-privatize-failure")) {
         printf("[cow_privatize_failure]\n");
         if (cow_privatize_failure() == TC_EXIT_SKIP)
@@ -1887,8 +2172,14 @@ int main(int argc, char *argv[])
             test_skip("pte_partial_map", "fault injection unavailable");
         return finish(1);
     }
-    if (argc == 2 && !strcmp(argv[1], "--pte-privatize-child"))
-        return pte_privatize_child();
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--pte-privatize-child"))
+        return pte_privatize_child(argc == 3 ? argv[2] : NULL);
+    if (argc == 2 && !strcmp(argv[1], "--pte-split-child"))
+        return pte_split_child();
+    if (argc == 2 && !strcmp(argv[1], "--pte-bad-child"))
+        return pte_bad_child(false);
+    if (argc == 2 && !strcmp(argv[1], "--pte-bad-child-lead"))
+        return pte_bad_child(true);
     if (argc == 2 && !strcmp(argv[1], "--shm-past-end")) {
         printf("[shm_past_end]\n");
         test_shm_past_end();
@@ -1896,6 +2187,8 @@ int main(int argc, char *argv[])
     }
     if (argc == 3 && !strcmp(argv[1], "--shm-past-end-child"))
         return shm_past_end_child(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--write-undo-touch"))
+        return test_write_undo_touch();
     if (argc == 2 && !strcmp(argv[1], "--write-undo")) {
         printf("[write_undo]\n");
         if (test_write_undo() == TC_EXIT_SKIP)
@@ -1906,6 +2199,11 @@ int main(int argc, char *argv[])
         printf("[sticky_cleaner_window]\n");
         if (test_sticky_cleaner_window() == TC_EXIT_SKIP)
             test_skip("sticky_cleaner_window", "no cleaner window in this roottask");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--memcap-contend")) {
+        printf("[memcap_contend]\n");
+        test_memcap_contend();
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--sticky-reload")) {
@@ -2025,6 +2323,8 @@ int main(int argc, char *argv[])
     }
     if (argc == 3 && !strcmp(argv[1], "--loader-execvp-child"))
         return loader_execvp_child(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "--env-cases"))
+        return env_cases_child(atoi(argv[2]));
     if (argc == 3 && !strcmp(argv[1], "--env-expect"))
         return env_expect_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--orphan-exit-mid"))
@@ -2406,6 +2706,8 @@ int main(int argc, char *argv[])
         (void) p[0];
         return EXIT_FAILURE;
     }
+    if (argc == 2 && !strcmp(argv[1], "--nthr-limit"))
+        return posix_nthr_limit_child();
     if (argc == 4 && !strcmp(argv[1], "--pshared-count")) {
         long n = atol(argv[3]);
         int fd = shm_open(argv[2], O_RDWR, 0600);
@@ -2508,12 +2810,29 @@ int main(int argc, char *argv[])
         return kill_resolve_child();
     if (argc == 2 && !strcmp(argv[1], "--big-map-child"))
         return kill_map_child();
-    if (argc == 2 && !strcmp(argv[1], "--slow-file-server"))
-        return kill_file_server();
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--slow-file-server"))
+        return kill_file_server(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--file-map-child"))
         return kill_file_map_child();
-    if (argc == 3 && !strcmp(argv[1], "--peer-map-child"))
-        return kill_peer_map_child(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--file-map-shared-child"))
+        return kill_file_map_shared_child();
+    if (argc == 3 && !strcmp(argv[1], "--map-exec-held"))
+        return kill_map_exec_held_child(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "--map-exec-probe"))
+        return kill_map_exec_probe_child(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--slot-map-child"))
+        return kill_slot_map_child();
+    if (argc == 2 && !strcmp(argv[1], "--file-map-exec-child"))
+        return kill_file_map_exec_child();
+    if (argc == 2 && !strcmp(argv[1], "--exec-ack-child"))
+        return kill_exec_ack_child();
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--peer-map-child"))
+        return kill_peer_map_child(argv[2], argc == 4 ? argv[3] : NULL);
+    if (argc == 2 && !strcmp(argv[1], "--file-read-kill")) {
+        printf("[kill_during_held_file_read]\n");
+        test_kill_file_read_hold();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--map-kill")) {
         printf("[kill_during_map]\n");
         test_kill_map();

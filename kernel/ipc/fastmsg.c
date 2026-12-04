@@ -75,9 +75,12 @@ static void fastmsg_fill_rcvinfo(const thread_t *rcv,
          (cop->flags & COF_NETCON) == 0)) {
         get_rcvinfo_for(rcv, thp, -1, cop, rep);
     } else {
+        /* Read once: a client's last drop clears it at any moment. */
+        process_t *client = __atomic_load_n(&cop->process, __ATOMIC_ACQUIRE);
+
         rep->nd = RTMUX_LOCAL_NODE;
         rep->srcnd = cop->un.lcl.nd;
-        rep->pid = cop->process->pid;
+        rep->pid = client ? client->pid : thp->process->pid;
         rep->tid = (int32_t) (thp->tid + 1);
         rep->chid = chp ? chp->chid : -1;
         rep->scoid = cop->scoid | RTMUX_SIDE_CHANNEL;
@@ -687,13 +690,12 @@ static int fastmsg_receive_again(thread_t *act)
 #define MSG_COPY_JOBS
 #endif
 
-/* The classes of free receiver match_pick_locked scans for: bit (longs << 2 |
- * sends << 1 | info), and longs implies sends, so 0-3 and 6-7.
- */
+/* Each receiver class accepts everything a more selective class does. */
+enum match_receiver_class { MATCH_NONE, MATCH_NOTES, MATCH_SENDS, MATCH_LONGS };
 #ifdef MSG_COPY_JOBS
-#define MATCH_CLASSES_ALL 0xcfU
+#define MATCH_WIDEST_CLASS MATCH_LONGS
 #else
-#define MATCH_CLASSES_ALL 0x0fU /* longs is never set */
+#define MATCH_WIDEST_CLASS MATCH_SENDS
 #endif
 
 /* What an entry of the send queue is to the matcher. */
@@ -729,9 +731,9 @@ static enum match_kind match_sender_kind_locked(const thread_t *snd)
 
     /* A thread's local send (STATE_SEND), or the remote IPC thread's send of a
      * buffered message to a local channel (STATE_NET_SEND, remote_ipc_msg),
-     * which the receive path takes alike. A virtual thread's is not taken here:
-     * nothing creates one (ksys_msg_sendv), and its soul has no wake count and
-     * no lifetime the match could hold it by.
+     * which the receive path takes alike. A virtual thread's wake reference
+     * protects its allocation during retirement. The deferred matcher wake
+     * needs the real thread's saved status and reply-wait sequence.
      */
     if (TYPE_MASK(snd->type) != TYPE_THREAD ||
         (snd->state != STATE_SEND && snd->state != STATE_NET_SEND) ||
@@ -765,7 +767,7 @@ static enum match_kind match_pick_locked(channel_t *chp,
                                          thread_t **rcvp,
                                          thread_t **sndp)
 {
-    unsigned tried = 0; /* receiver classes whose scan found nothing */
+    enum match_receiver_class tried = MATCH_NONE;
     thread_t *rcv, *snd;
 
     /* Nothing to pair: return before walking either queue, so a pass with no
@@ -778,37 +780,20 @@ static enum match_kind match_pick_locked(channel_t *chp,
          * is seen with the state, blocked_on and args.ri it stored before.
          */
         unsigned f = __atomic_load_n(&rcv->internal_flags, __ATOMIC_ACQUIRE);
-        bool sends, info, longs;
-        unsigned cls;
+        bool sends, longs;
+        enum match_receiver_class cls;
 
         if (f & (RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_WAIT_PENDING))
             continue;
         if (rcv->state != STATE_RECEIVE || rcv->blocked_on != chp)
             continue;
         sends = !(f & RTMUX_ITF_RCVNOTIFICATION);
-        info = rcv->args.ri.info != NULL;
         longs = sends && msg_copy_takes_receiver_locked(rcv);
-        cls = 1U << ((longs ? 4 : 0) | (sends ? 2 : 0) | (info ? 1 : 0));
-
-        /* What a receiver accepts depends only on whether it takes sends,
-         * whether it asked for msg_info, and whether the copier can write a
-         * long send into it: the send queue is scanned once for each such class
-         * of free receiver, the first of the class in queue order.
-         */
-        if (tried & cls)
+        cls = longs ? MATCH_LONGS : sends ? MATCH_SENDS : MATCH_NOTES;
+        if (cls <= tried)
             continue;
 
-        /* A receiver the copier can write into accepts all that the same
-         * receiver without it would, and long sends besides: its scan covers
-         * that class too, so a channel with no borrowed address space reaches
-         * every class from the four its receivers have.
-         */
-        tried |= cls | (longs ? cls >> 4 : 0);
-
-        /* Every later receiver is of a class already scanned: once all six that
-         * exist are, the walk ends here, so a pass is one receive-queue walk
-         * and at most six send-queue walks.
-         */
+        tried = cls;
         for (snd = pril_first(&chp->send_queue); snd; snd = snd->next.thread) {
             unsigned type = TYPE_MASK(snd->type);
             enum match_kind kind;
@@ -816,18 +801,7 @@ static enum match_kind match_pick_locked(channel_t *chp,
             /* A notification overlays internal_flags with its payload: test its
              * type before anything else (send_entry_claimed).
              */
-            if (type == TYPE_NOTIFICATION) {
-                kind = MATCH_NOTIFY;
-            } else if (type == TYPE_VNOTIFICATION) {
-                /* A remote send's notification names its sending thread, whose
-                 * msg_info a receive that asked for one is given: read from
-                 * that thread while it waits on another channel, with nothing
-                 * here to tell its wait from a later one, and under the reading
-                 * hart's own credentials. Only a receive without info takes it
-                 * from here; the receive path takes the others.
-                 */
-                if (info)
-                    continue;
+            if (type == TYPE_NOTIFICATION || type == TYPE_VNOTIFICATION) {
                 kind = MATCH_NOTIFY;
             } else if (!sends) {
                 continue;
@@ -847,7 +821,7 @@ static enum match_kind match_pick_locked(channel_t *chp,
                 return kind;
             }
         }
-        if (tried == MATCH_CLASSES_ALL)
+        if (tried == MATCH_WIDEST_CLASS)
             break;
     }
     return MATCH_STOP;
@@ -880,6 +854,9 @@ static void match_deliver_notification_locked(channel_t *chp,
 
     if (pup->terminal_signal)
         prio |= _NOTIFICATION_PRIO_SIGNAL;
+    notification_stage(
+        rcv, code, value, id,
+        TYPE_MASK(pup->type) == TYPE_VNOTIFICATION ? &pup->origin : NULL);
     notification_remove(chp, pup); /* may free pup */
     thread_set_pend_loan(rcv, channel_pending_loan_locked(chp));
 
@@ -887,10 +864,6 @@ static void match_deliver_notification_locked(channel_t *chp,
     RECEIVER_TAKEN(rcv);
     ITF_CLR(rcv, RTMUX_ITF_RCVNOTIFICATION);
     rcv->restart = NULL;
-    rcv->args.ri.code = (int8_t) code;
-    rcv->args.ri.value = value;
-    rcv->args.ri.id = id;
-    atomic_or(&rcv->flags, RTMUX_FLG_THR_NOTIFICATION);
     SETKSTATUS(rcv, 0);
     msg_notification_received(rcv, code, (int) value, gen);
     kspinlock_unlock(&chp->lock);
@@ -937,13 +910,19 @@ static void match_commit_locked(channel_t *chp,
     unsigned deferred_status = 0;
     uint32_t deferred_seq = 0;
 
+    /* Both the buffered match and the copier take their sender from
+     * match_sender_kind_locked. The deferred wake below uses its real-thread
+     * status register and reply-wait sequence.
+     */
+    CRASHCHECK(TYPE_MASK(snd->type) != TYPE_THREAD);
+
     /* The exchange in one window, as the receive path makes it: the sender from
      * the send queue to the reply queue, the receiver off its queue with no
      * channel named (RECEIVER_TAKEN, so a force_ready from now on leaves it to
      * us), the rcvid as the receive's status, the request identity, the client
      * links and the loans.
      */
-    pril_rem(&chp->send_queue, snd);
+    channel_send_rem_locked(chp, snd);
     if (snd->state == STATE_SEND) {
         snd->state = STATE_REPLY;
         snap_time(&snd->timestamp_last_block, 0);
@@ -1209,7 +1188,7 @@ static void msg_channel_match_locked(channel_t *chp)
         }
         kspinlock_unlock(&chp->lock);
         if (kind == MATCH_BOUNCE)
-            fastmsg_end_claimed(snd, ETIMEDOUT);
+            fastmsg_end_claimed(snd, ETIMEDOUT | _FORCE_LOCAL_TIMEOUT);
         else
             match_deliver_buffered(chp, rcv, snd, cop);
         kspinlock_lock(&chp->lock);
@@ -1541,8 +1520,7 @@ static bool msg_copy_loan_locked(void)
 
     if (msg_copy_running && msg_copy_running->copy_job.prio > loan)
         loan = msg_copy_running->copy_job.prio;
-    if (!copier ||
-        loan == __atomic_load_n(&copier->pend_loan, __ATOMIC_ACQUIRE))
+    if (!copier || loan == thread_pend_prio(copier))
         return false;
     thread_set_pend_loan(copier, loan);
     return true;
@@ -1701,7 +1679,7 @@ static void msg_copy_publish(thread_t *rcv)
                RTMUX_ITF_WAIT_PENDING)
             __asm__ volatile("" ::: "memory");
         cpu_smp_mb();
-        if (thread_wake_claim(copier, seq))
+        if (thread_wake_claim(copier, seq, THREAD_WAIT_COPIER))
             ready(copier);
     }
 #else
@@ -1900,7 +1878,7 @@ static thread_t *msg_copy_take(thread_t *act)
     if (rcv)
         return rcv;
     SETKSTATUS(act, EOK);
-    thread_wake_open(act); /* one waker may now end this wait */
+    thread_wake_open(act, THREAD_WAIT_COPIER); /* one waker may now end it */
     unready(act, STATE_INTR);
     cpu_smp_mb();
     ITF_CLR(act, RTMUX_ITF_WAIT_PENDING);
@@ -1912,10 +1890,8 @@ static thread_t *msg_copy_take(thread_t *act)
  * list if a wake was deferred to either claim meanwhile, unless a destroy has
  * begun, which the job then gives up, as the destroy's cancel may have passed
  * it while it was running.
- *
- * Returns whether it was queued again.
  */
-static bool msg_copy_requeue(thread_t *rcv)
+static void msg_copy_requeue(thread_t *rcv)
 {
     struct msg_copy_job *job = &rcv->copy_job;
     thread_t *snd = job->peer;
@@ -1942,7 +1918,6 @@ static bool msg_copy_requeue(thread_t *rcv)
         thread_prio_settle(msg_copier);
     if (drop)
         msg_copy_give_up(rcv, snd, chp);
-    return !drop;
 }
 
 /* The copy of rcv's job is done: write its info, decide, install what the
@@ -2032,8 +2007,7 @@ static void msg_copy_step(thread_t *act, thread_t *rcv)
     if (st == XFER_RESTART) {
         job->cur = act->xcur;
         act->xcur.armed = false;
-        if (msg_copy_requeue(rcv))
-            inject_copier_hold(); /* a hold the requeue took, if any */
+        msg_copy_requeue(rcv);
         return;
     }
     if (st) {
@@ -2083,6 +2057,14 @@ void kext_msg_copy(void *data)
     }
     if (__atomic_load_n(&msg_copier, __ATOMIC_ACQUIRE) != act) {
         kcall_err(act, EPERM);
+        return;
+    }
+
+    /* A job held between two steps by the copier hold fixture stays queued:
+     * this call takes nothing, and gives the hart to the threads waiting there.
+     */
+    if (inject_copier_held()) {
+        yield();
         return;
     }
     rcv = msg_copy_take(act);
@@ -2535,6 +2517,7 @@ static int sendv_body(thread_t *act,
              * while thp was claimed is matched with it now.
              */
             msg_claim_abandon(chp, thp);
+            send_timeout_completed(act);
             return ETIMEDOUT;
         }
         /* Is this a long message? */
@@ -2821,14 +2804,19 @@ static int sendv_body(thread_t *act,
 
                 SETKSTATUS(thp, (sender->args.ms.rparts << 16) | cop->scoid);
                 ready(thp);
+                inject_netcon_ready_window(act->process);
             } else {
                 block_and_ready(thp);
             }
 
-            if (thp->timeout_flags & RTMUX_TIMEOUT_REPLY) {
-                /* arm the timeout for reply block */
-                timeout_start(thp);
-            }
+            /* No timeout is armed for thp here. Its receive is over, and it
+             * waits for no reply of this exchange: a REPLY timeout of its own
+             * is armed by its own send. Readied above, it may already be
+             * blocked in such a send on another hart, and an arm from here,
+             * with no claim on it, could bind a timer to a wait that ended
+             * meanwhile.
+             */
+            inject_netcon_ready_passed();
         }
 
         /* Block the active thread and ready the receiver thread */
@@ -2873,6 +2861,7 @@ static int sendv_body(thread_t *act,
 
 
     if (IMTO(sender, STATE_SEND)) {
+        send_timeout_completed(sender);
         atomic_clr(&sender->flags, RTMUX_FLG_THR_BUFF_MSG);
         return ETIMEDOUT;
     }
@@ -2918,7 +2907,7 @@ static int sendv_body(thread_t *act,
             sender->state = STATE_STOPPED;
             return ESRCH;
         }
-        pril_add(&chp->send_queue, sender);
+        channel_send_add_locked(chp, sender);
         kspinlock_unlock(&chp->lock);
         inject_remote_reach(REMOTE_NETCON_QUEUED);
     } else {
@@ -2953,9 +2942,14 @@ static int sendv_body(thread_t *act,
          * NULL blocked_on. The WAIT_PENDING bridge keeps both fields (state,
          * blocked_on) invisible to wakers until the bit clears.
          */
+        bool tracked = channel_tracks_loans(chp);
+        if (tracked)
+            thread_send_publish(sender, chp);
         kspinlock_lock(&chp->lock);
         if (chp->destroying || cop->channel != chp) {
             kspinlock_unlock(&chp->lock);
+            if (tracked)
+                thread_send_publish(sender, NULL);
             ITF_CLR(sender, RTMUX_ITF_WAIT_PENDING);
             atomic_clr(&sender->flags, RTMUX_FLG_THR_BUFF_MSG);
             return ESRCH;
@@ -2975,14 +2969,17 @@ static int sendv_body(thread_t *act,
                  * RUNNING.
                  */
                 kspinlock_unlock(&chp->lock);
+                if (tracked)
+                    thread_send_publish(sender, NULL);
                 ITF_CLR(sender, RTMUX_ITF_WAIT_PENDING);
                 atomic_clr(&sender->flags, RTMUX_FLG_THR_BUFF_MSG);
                 KCALL_RESTART(act);
                 return ENOERROR;
             }
-            pril_add(&chp->send_queue, sender);
+            channel_send_add_locked(chp, sender);
         }
         kspinlock_unlock(&chp->lock);
+        inject_imto_pending_stall(sender);
 
         /* Now actually take sender off the runnable queue. In the window
          * between pril_add and unready, sender is on send_queue with state
@@ -2998,6 +2995,8 @@ static int sendv_body(thread_t *act,
          */
         sender->blocked_on = cop;
         IPC_BLK(sender);
+        if (tracked)
+            thread_send_publish(sender, NULL);
     }
 
     *heldp = NULL; /* the reply-side drop releases it */
@@ -3012,13 +3011,12 @@ static int sendv_body(thread_t *act,
 
     /* To prevent priority inversion, lend the pending send to the threads that
      * last received on this channel until they next receive or reply, without
-     * critical-event state; the sender's partition goes along for a thread
-     * whose own may not run (channel_lend_pending). The raise is made under
-     * chp->lock and capped at the queue head, so a send received meanwhile
-     * lends nothing.
+     * critical-event state (channel_lend_pending). The raise is made under
+     * chp->lock and capped at the current pending loan, so a send received
+     * meanwhile lends nothing.
      */
     if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
-        channel_lend_pending(chp, sender->priority, true, sender->dpp);
+        channel_lend_pending(chp, sender->priority, true);
 
     /* Deliver a send timeout that expired while arming (see the REPLY path),
      * then match. The send is published: a receiver that was claimed when the
@@ -3108,7 +3106,7 @@ int kdecl ksys_msg_sendv(thread_t *act, struct kcall_args_msg_sendv *kap)
 
 void rdecl thread_pend_loan_resettle(thread_t *thp)
 {
-    int32_t last = thp->last_chid;
+    int32_t last = thread_last_chid(thp);
     unsigned chid = (unsigned) last;
     vector_t *chvec = &thp->process->chancons;
     kspinlock_t *lookup_lock = &thp->process->vec_slock;
@@ -3121,7 +3119,7 @@ void rdecl thread_pend_loan_resettle(thread_t *thp)
     if (msg_copy_resettle_copier(thp))
         return;
     if (last < 0) {
-        thread_set_pend_loan(thp, 0);
+        thread_set_pend_loan_on(thp, last, 0);
         return;
     }
     if (chid & RTMUX_GLOBAL_CHANNEL) {
@@ -3137,26 +3135,25 @@ void rdecl thread_pend_loan_resettle(thread_t *thp)
     kspinlock_lock(lookup_lock);
     chp = vector_lookup(chvec, chid);
     kspinlock_unlock(lookup_lock);
-    if (!chp || chp->type != TYPE_CHANNEL) {
-        thread_set_pend_loan(thp, 0);
+    if (!chp || chp->type != TYPE_CHANNEL || chp->chid != last) {
+        thread_set_pend_loan_on(thp, last, 0);
     } else {
         /* Under chp->lock, so a send queued meanwhile raises after it. A
-         * receive on another channel since the read above owns the loan now.
+         * receive on another channel since the read above ended the loan and
+         * owns the word now, which the set leaves alone.
          */
         kspinlock_lock(&chp->lock);
-        if (thp->last_chid == last)
-            thread_set_pend_loan(thp, thp->last_chid == chp->chid
-                                          ? channel_pending_loan_locked(chp)
-                                          : 0);
+        thread_set_pend_loan_on(thp, last, channel_pending_loan_locked(chp));
         kspinlock_unlock(&chp->lock);
     }
     rcu_read_unlock(&connobj_rcu);
 }
 
 /* A received notification lends its priority to its receiver until the next
- * receive; a fixed-priority channel lends nothing and drops a loan left from an
- * earlier receive. Either way the receiver moves to its process's default
- * partition, as message-driven priority always did.
+ * receive. On a fixed-priority channel only a terminal signal lends its
+ * priority. Other notifications clear the previous message loan. Either way the
+ * receiver moves to its process's default partition, as message-driven priority
+ * always did.
  */
 static void notification_lend(thread_t *thp, channel_t *chp, unsigned prio)
 {
@@ -3328,7 +3325,7 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
             if (status == 0 && thp->args.ri.info) {
                 struct _msg_info rep;
 
-                get_rcvinfo(act, -1, cop, &rep);
+                get_rcvinfo_for(thp, act, -1, cop, &rep);
                 status = fastmsg_copy_rcvinfo(thp, thp->args.ri.info, &rep);
             }
 
@@ -3376,7 +3373,8 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
                     (intptr_t) (cop->scoid | RTMUX_SIDE_CHANNEL),
                     chp->process != act->process
                         ? NOTIFICATION_DELIVER_FOREIGN_FLAG
-                        : 0);
+                        : 0,
+                    NULL);
                 pcpu_array[cpu].pc_soul_alloc_override = SOUL_OVERRIDE_NONE;
             }
 
@@ -3415,8 +3413,12 @@ int kdecl ksys_msg_receivev(thread_t *act, struct kcall_args_msg_receivev *kap)
      * MSG_DELIVERY (probe-and-claim).
      */
 
-    chid =
-        (unsigned) (act->last_chid = kap->chid); /* Used for priority boost */
+    /* Used for priority boost. A loan lent for the channel served before ends
+     * here, settled at kernel exit.
+     */
+    if (thread_serve_channel(act, kap->chid))
+        thread_prio_defer_settle(act);
+    chid = (unsigned) kap->chid;
     chvec = &act->process->chancons;
 
     /* Open a connobj_rcu read section so the receiver's own chp (looked up
@@ -3530,14 +3532,15 @@ int kdecl ksys_msg_receivev(thread_t *act, struct kcall_args_msg_receivev *kap)
     intptr_t notification_id = 0;
     uint64_t notification_gen = 0;
     unsigned notification_priority = 0;
-    thread_t *vnotification_origin = NULL;
+    struct _msg_info origin;
+    bool copy_origin;
     int imto_bounce = 0;
     uint32_t imto_seq = 0;
 
 restart_recv:
     notification_chosen = 0;
     imto_bounce = 0;
-    vnotification_origin = NULL;
+    copy_origin = false;
     kspinlock_lock(&chp->lock);
     thp = receive_candidate(chp, notification_only);
     if (thp) {
@@ -3552,8 +3555,10 @@ restart_recv:
             notification_priority = pup->priority;
             if (pup->terminal_signal)
                 notification_priority |= _NOTIFICATION_PRIO_SIGNAL;
-            if (type == TYPE_VNOTIFICATION)
-                vnotification_origin = (thread_t *) pup->id;
+            if (type == TYPE_VNOTIFICATION && kap->info) {
+                origin = pup->origin;
+                copy_origin = true;
+            }
 
             /* notification_remove may free pup; locals above are the survivors
              * of the slock drop.
@@ -3616,13 +3621,8 @@ restart_recv:
             act, kap->rmsg, kap->rparts, (uint32_t) notification_code,
             notification_value, (int32_t) notification_id);
 
-        if (xferstat == 0 && vnotification_origin && kap->info) {
-            struct _msg_info rep;
-
-            get_rcvinfo(vnotification_origin, -1,
-                        vnotification_origin->blocked_on, &rep);
-            xferstat = fastmsg_copy_rcvinfo(act, kap->info, &rep);
-        }
+        if (!xferstat && copy_origin)
+            xferstat = fastmsg_copy_rcvinfo(act, kap->info, &origin);
 
         act->timeout_flags = 0;
 
@@ -3650,11 +3650,13 @@ restart_recv:
 
     if (imto_bounce) {
         while ((thp->internal_flags & RTMUX_ITF_WAIT_PENDING) &&
-               thread_wake_seq(thp) == imto_seq)
+               thread_wake_seq(thp) == imto_seq) {
+            inject_note_imto_pending(thp);
             __asm__ volatile("" ::: "memory");
+        }
         cpu_smp_mb();
         inject_imto_bounce_stall(thp);
-        (void) force_ready_wait(thp, ETIMEDOUT,
+        (void) force_ready_wait(thp, ETIMEDOUT | _FORCE_LOCAL_TIMEOUT,
                                 imto_seq); /* re-probe either way */
         tthread_unpin(thp);
 
@@ -3859,7 +3861,7 @@ restart_recv:
          * safe.
          */
         kspinlock_lock(&chp->lock);
-        pril_rem(&chp->send_queue, thp);
+        channel_send_rem_locked(chp, thp);
         if (buffered)
             memcpy(thp->args.msbuff.buff, buf, buflen);
         /* Under chp->lock, so a send queued meanwhile raises after it. */
@@ -3913,7 +3915,7 @@ restart_recv:
         deferred = (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) != 0;
         if (deferred) {
             ITF_CLR(thp, RTMUX_ITF_MSG_FORCE_RDY);
-            deferred_status = (unsigned) KSTATUS(thp);
+            deferred_status = msg_deferred_status(thp);
             if (TYPE_MASK(thp->type) != TYPE_VTHREAD) /* a soul has no count */
                 deferred_seq = thread_wake_seq(thp);
         }
@@ -4113,8 +4115,9 @@ restart_recv:
  */
 /* Caller holds chp->lock, having just unlinked a replied client. If that left
  * act with no client on the channel it serves, reset its pending-send loan to
- * the queue head here, under the lock, so a send queued meanwhile raises it
- * afterwards rather than being overwritten. Sets *changedp when it changed.
+ * the current queue loan here, under the lock, so a send queued meanwhile
+ * raises it afterwards rather than being overwritten. Sets *changedp when it
+ * changed.
  */
 static void reply_pending_loan_locked(thread_t *act,
                                       channel_t *chp,
@@ -4122,10 +4125,10 @@ static void reply_pending_loan_locked(thread_t *act,
 {
     unsigned pending;
 
-    if (act->client || act->last_chid != chp->chid)
+    if (act->client || thread_last_chid(act) != chp->chid)
         return;
     pending = channel_pending_loan_locked(chp);
-    if (act->pend_loan != pending) {
+    if (thread_pend_prio(act) != pending) {
         thread_set_pend_loan(act, pending);
         *changedp = true;
     }
@@ -4172,10 +4175,11 @@ static int msg_replyv_body(thread_t *act,
     if (status)
         return status == EAGAIN ? ENOERROR : status;
 
-    /* Channel destruction with remote connections is answered by msg_error,
-     * never by a reply (see ksys_msg_error).
-     */
-    CRASHCHECK(_TRACE_GETSYSCALL(thp->syscall) == __KSYS_CHANNEL_DESTROY);
+    /* The remote service completes ChannelDestroy with MsgError. */
+    if (_TRACE_GETSYSCALL(thp->syscall) == __KSYS_CHANNEL_DESTROY) {
+        msg_claim_release(chp, thp);
+        return EINVAL;
+    }
 
     if (thp->internal_flags & RTMUX_ITF_UNBLOCK_QUEUED) {
         remove_unblock(thp, cop, kap->rcvid);
@@ -4428,7 +4432,6 @@ xfer_err:
      * him know and abort the operation and wakup the sender with an error.
      */
     status = EFAULT;
-    kcall_err(thp, client_errno);
     msg_request_answered(act, thp, cop); /* the request ends here too */
 
     /* Same LINKPRIL_REM + claim/flag clear under chp->lock as the success path.
@@ -4448,6 +4451,7 @@ xfer_err:
     if (connect_links_drop(cop)) {
         connect_detach(cop, thp->priority);
     }
+    kcall_err(thp, client_errno);
     ready(thp);
 
     return status;
@@ -4496,31 +4500,9 @@ static int msg_error_body(thread_t *act,
 
     atomic_clr(&thp->flags,
                (RTMUX_FLG_THR_BUFF_MSG | RTMUX_FLG_THR_UNBLOCK_REQ));
-    if (kap->err == ERESTART) {
-        CRASHCHECK(TYPE_MASK(thp->type) != TYPE_THREAD);
-        SETKIP(thp, KIP(thp) - KSYS_ENTRY_SIZE);
-    } else {
-        if (_TRACE_GETSYSCALL(thp->syscall) == __KSYS_CHANNEL_DESTROY) {
-            /* you may think we're crazy... but... ok, we ARE, but it's for the
-             * best, really.
-             *
-             * The only way we could be doing a msg_error on a thread that is
-             * really calling channel_destroy is if we were handling the
-             * destruction of a channel with remote connections. The remote send
-             * path is doing a msg_error to let us know the status of that
-             * message. Unfortunately, the status field will overwrite the
-             * syscall type field of the thread, which will mean that he will
-             * restart his kernel call with the wrong kernel call number!
-             *
-             * Aiieeeeee!
-             */
-            if (kap->err != EOK) {
-                LOGF_W("remote channel_destroy failed %d\n", kap->err);
-            }
-        } else {
-            kcall_err(thp, kap->err);
-        }
-    }
+
+    bool destroy = TYPE_MASK(thp->type) == TYPE_THREAD &&
+                   _TRACE_GETSYSCALL(thp->syscall) == __KSYS_CHANNEL_DESTROY;
     _TRACE_COMM_EMIT_ERROR(thp, cop, thp->tid + 1);
 
     /* LINKPRIL_REM + MSG_DELIVERY claim clear under chp->lock. Same atomicity
@@ -4546,6 +4528,26 @@ static int msg_error_body(thread_t *act,
     kspinlock_unlock(&chp->lock);
     if (connect_links_drop(cop)) {
         connect_detach(cop, thp->priority);
+    }
+
+    /* A deferred wake could write the client's status until the unlink. Publish
+     * the winning error, or restore the original call arguments, now.
+     */
+    if (destroy) {
+        if (kap->err != EOK && kap->err != ERESTART)
+            LOGF_W("remote channel_destroy failed %d\n", kap->err);
+        KCALL_RESTART(thp);
+    } else if (kap->err == ERESTART) {
+        /* A fresh send must rescan the vectors. Only the deadline carries over,
+         * not the transfer cursor used by an in-kernel preemption.
+         */
+        CRASHCHECK(TYPE_MASK(thp->type) != TYPE_THREAD);
+        KSYS_RESTORE_KCALL_C_ARGS(thp);
+        SETKIP(thp, KIP(thp) - KSYS_ENTRY_SIZE);
+        if (thp->timeout_flags & RTMUX_TIMEOUT_NO_UNBLOCK)
+            ITF_SET(thp, RTMUX_ITF_RESTART_TIMEOUT);
+    } else {
+        kcall_err(thp, kap->err);
     }
     ready(thp);
 

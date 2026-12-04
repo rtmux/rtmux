@@ -4,29 +4,87 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
+#include "externs.h"
 #include "mm-internal.h"
 #include "root-process.h"
 
 #define MEMCAP_SLOTS 64U
 
+/* Locking.
+ *
+ * kernel/cap/table.c guards a table with a ticket spin lock, which is sound in
+ * the kernel but not in roottask's preemptible pool threads. Two requests can
+ * work on one process's table at once: a peer _MEM_MAP by handle looks the
+ * handle up in the caller's table under the peer's address-space lock, while a
+ * _MEM_HANDLE or a mapping of its own runs under the caller's. A waiter that
+ * spins while the holder is preempted spins forever on one hart if it has the
+ * higher priority. So every rtmux_cap_* call on mem_caps is made under
+ * mem_caps_mux, a priority-inheriting mutex: a waiter blocks and lends the
+ * holder its priority, and the spin lock inside is never contended.
+ *
+ * Order: a process's address-space lock (proc_wlock_adp, of the caller or of a
+ * peer) before mem_caps_mux. mem_caps_mux is a leaf: nothing else is locked,
+ * allocated or sent while it is held. Object references are dropped, and
+ * memobj_lock is taken, after it is released.
+ *
+ * The mutex lives from a process's first handle (memcap_ensure) to
+ * memcap_process_fini. mem_cap_slots is published last, with release order, so
+ * a reader that sees it set also sees the mutex and the table initialized.
+ */
+static rtmux_cap_slot_t *memcap_slots(root_process_t *tmp)
+{
+    return __atomic_load_n(&tmp->mem_cap_slots, __ATOMIC_ACQUIRE);
+}
+
+static int memcap_lock(root_process_t *tmp)
+{
+    int status = pthread_mutex_lock(&tmp->mem_caps_mux);
+
+    if (status != EOK)
+        return status;
+
+    /* A debug window holds the mutex, so that a test can put a second request
+     * on this table while the first is inside it.
+     */
+    proc_pgrp_window(PGRP_WINDOW_MEMCAP);
+    return EOK;
+}
+
+static void memcap_unlock(root_process_t *tmp)
+{
+    pthread_mutex_unlock(&tmp->mem_caps_mux);
+}
+
+/* Create the table on a process's first handle. Only _MEM_HANDLE calls this,
+ * under the caller's address-space lock, so two first creates cannot race.
+ */
 static int memcap_ensure(root_process_t *tmp)
 {
     rtmux_cap_slot_t *slots;
+    int status;
 
-    if (tmp->mem_cap_slots)
+    if (memcap_slots(tmp))
         return EOK;
 
     slots = calloc(MEMCAP_SLOTS, sizeof(*slots));
     if (!slots)
         return ENOMEM;
+    status = root_mutex_init_pi_r(&tmp->mem_caps_mux);
+    if (status != EOK) {
+        free(slots);
+        return status;
+    }
     if (rtmux_cap_table_init(&tmp->mem_caps, slots, MEMCAP_SLOTS) != EOK) {
+        (void) pthread_mutex_destroy(&tmp->mem_caps_mux);
         free(slots);
         return EINVAL;
     }
-    tmp->mem_cap_slots = slots;
+    __atomic_store_n(&tmp->mem_cap_slots, slots, __ATOMIC_RELEASE);
     return EOK;
 }
 
@@ -138,8 +196,12 @@ int vm_handle(ioserv_context_t *ctp,
         if (status != EOK)
             return status;
         path_object_clone(object);
-        status = rtmux_cap_alloc_context(&tmp->mem_caps, object, flags,
-                                         msg->i.rights, &cap);
+        status = memcap_lock(tmp);
+        if (status == EOK) {
+            status = rtmux_cap_alloc_context(&tmp->mem_caps, object, flags,
+                                             msg->i.rights, &cap);
+            memcap_unlock(tmp);
+        }
         if (status != EOK) {
             path_object_done(object);
             return status;
@@ -148,9 +210,13 @@ int vm_handle(ioserv_context_t *ctp,
         return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o));
 
     case _MEM_HANDLE_CLOSE:
-        if (!tmp->mem_cap_slots)
+        if (!memcap_slots(tmp))
             return EBADF;
+        status = memcap_lock(tmp);
+        if (status != EOK)
+            return status;
         status = rtmux_cap_revoke(&tmp->mem_caps, msg->i.handle, &dead);
+        memcap_unlock(tmp);
         if (dead)
             path_object_done(dead);
         return status == EOK ? EOK : EBADF;
@@ -168,24 +234,35 @@ int memcap_lookup_map(ioserv_context_t *ctp,
 {
     root_process_t *tmp = root_proc(ctp->info.pid);
     uint64_t context = 0;
-    void *dead;
+    void *dead = NULL;
     void *object = NULL;
     unsigned rights;
     int status;
 
-    if (!tmp->mem_cap_slots)
+    if (!memcap_slots(tmp))
         return EBADF;
 
     rights = memcap_rights_from_prot(prot);
+    status = memcap_lock(tmp);
+    if (status != EOK)
+        return status;
     status = rtmux_cap_lookup_pin_context(&tmp->mem_caps, handle, rights,
                                           &object, &context);
+    if (status == EOK) {
+        /* Keep the object by a reference of its own rather than by the pin, so
+         * that the table is not needed again once memobj_lock has waited, and a
+         * close of the handle meanwhile cannot free it under the caller.
+         */
+        path_object_clone(object);
+        dead = rtmux_cap_unpin(&tmp->mem_caps, handle);
+    }
+    memcap_unlock(tmp);
     if (status != EOK)
         return EBADF;
 
-    memobj_lock(object);
-    dead = rtmux_cap_unpin(&tmp->mem_caps, handle);
     if (dead)
         path_object_done(dead);
+    memobj_lock(object);
     *obpp = object;
     if (flagsp)
         *flagsp = (uint32_t) context;
@@ -194,14 +271,15 @@ int memcap_lookup_map(ioserv_context_t *ctp,
 
 void memcap_process_fini(root_process_t *tmp)
 {
-    rtmux_cap_slot_t *slots = tmp->mem_cap_slots;
+    rtmux_cap_slot_t *slots = memcap_slots(tmp);
 
     if (!slots)
         return;
 
-    /* Reads slot fields without the cap table lock, which is only sound here:
-     * the owning process is already dead, so no lookup, revoke, or transfer can
-     * still reach this table. Anywhere else, go through the rtmux_cap_* API.
+    /* Reads slot fields without mem_caps_mux or the cap table lock, which is
+     * only sound here: the owning process is already dead, so no lookup,
+     * revoke, or transfer can still reach this table. Anywhere else, go through
+     * the rtmux_cap_* API.
      */
     for (uint32_t i = 1; i < tmp->mem_caps.nslots; i++) {
         if ((slots[i].state == RTMUX_CAP_LIVE ||
@@ -209,6 +287,7 @@ void memcap_process_fini(root_process_t *tmp)
             slots[i].object)
             path_object_done(slots[i].object);
     }
+    __atomic_store_n(&tmp->mem_cap_slots, NULL, __ATOMIC_RELAXED);
     free(slots);
-    tmp->mem_cap_slots = NULL;
+    (void) pthread_mutex_destroy(&tmp->mem_caps_mux);
 }

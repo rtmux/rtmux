@@ -355,6 +355,7 @@ check-toolbox: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 check-emu-headless:
 	$(Q)scripts/emu-headless-test.sh
 	$(Q)sh tests/hunt-hang/artifacts.sh
+	$(Q)sh tests/qemu-regress/shutdown.sh
 
 # Boot coverage by target, one owner per mode so no gate repeats another's boot:
 #   check              syscall-testing once, syscall-testing-disk, pci-nvme, toolbox
@@ -843,7 +844,7 @@ SMP_BRINGUP_MODES = startup-crash boot-guard-split smp-hart-start-fail \
                     smp-hart-start-late smp-ap-crash-early smp-sparse-harts \
                     smp-too-many-harts
 GUEST_MISC_MODES = posix-cap-boundary sh-posix serial-unblock trace-negative syslog-wrap \
-                   shutdown-sync-wedge
+                   shutdown-sync-wedge boot-reserve
 # Each rebuilds the kernel with instrumentation, so they are slower than the others.
 TRACE_MODES = tracelogger tracelogger-irq tracelogger-kcall tracelogger-pi
 

@@ -41,7 +41,7 @@ int vm_info(ioserv_context_t *ctp,
     paddr_t size;
 
     if (msg->i.fd != NOFD) {
-        r = vm_find_object(ctp, prp_pid, prp, msg->i.fd, NULL, &obp);
+        r = vm_find_object(ctp, NULL, msg->i.fd, NULL, &obp);
         switch (r) {
         case EOK:
             if (obp)

@@ -77,6 +77,12 @@ static thread_t *interrupt_heir_locked(process_t *prp, thread_t *dying)
 
 static atomic_int unlinked[NENT];
 
+/* The handler drain: counted per thread, so a free can check one ran after
+ * its unlink (flushes_at_unlink).
+ */
+static _Thread_local int flushes;
+static int flushes_at_unlink[NENT];
+
 /* Taken out of interrupt_vector and its level queue, with intr_attach_slock
  * held, in the same section as the claim off the owner's list.
  */
@@ -86,19 +92,34 @@ static void interrupt_unlink_locked(interrupt_t *itp)
 
     assert(atomic_load(&intr_attach_slock.holder) == self_tag);
     assert(!isp->proc_pprev);
+    flushes_at_unlink[isp - souls] = flushes;
     atomic_fetch_add(&unlinked[isp - souls], 1);
 }
 
-/* Freed with every lock dropped, once per entry, after its unlink. */
-static void interrupt_reap(process_t *prp, interrupt_t *itp)
+static void intrevent_flush(void)
+{
+    flushes++;
+}
+
+/* Freed with every lock dropped, once per entry, after its unlink and a
+ * flush.
+ */
+static void interrupt_free(process_t *prp, interrupt_t *itp)
 {
     interrupt_soul_t *isp = INTR_SOUL(itp);
 
     assert(prp == release_prp);
+    assert(flushes > flushes_at_unlink[isp - souls]);
     assert(atomic_load(&prp->vec_slock.holder) != self_tag);
     assert(atomic_load(&intr_attach_slock.holder) != self_tag);
     assert(atomic_load(&unlinked[isp - souls]) == 1);
     atomic_fetch_add(&released[isp - souls], 1);
+}
+
+static void interrupt_reap(process_t *prp, interrupt_t *itp)
+{
+    intrevent_flush();
+    interrupt_free(prp, itp);
 }
 
 /* An IST attachment that moved is handed to the replay, which runs with every
@@ -207,7 +228,9 @@ static void test_detach_owned_exec(void)
     attach(6, alternate, RTMUX_INTR_FLAGS_PROCESS);
     proc.num_active_threads = 1;
     proc.valid_thp = &thr[1];
-    assert(!interrupt_detach_owned(&proc, NULL)); /* released, none moved */
+    flushes = 0;
+    assert(interrupt_detach_owned(&proc, NULL)); /* released, none moved */
+    assert(flushes == 1); /* one drain for the whole pass */
     assert(proc.interrupts == NULL);
     for (unsigned i = 0; i < 6; i++)
         assert(released[i] == 1 && unlinked[i] == 1);
@@ -220,7 +243,9 @@ static void test_detach_owned(void)
     proc.num_active_threads = 1;
     proc.valid_thp = &thr[1];
     replays = 0;
+    flushes = 0;
     assert(interrupt_detach_owned(&proc, &thr[0])); /* 1 and 5 moved */
+    assert(flushes == 1);
     assert(replays == 1 && replay_dying == &thr[0] && replay_heir == &thr[1] &&
            (replay_itp == &souls[1].entry || replay_itp == &souls[5].entry));
     /* thr[0] owns 0, 1, 4, 5; 1 and 5 are process-wide. */
@@ -232,7 +257,11 @@ static void test_detach_owned(void)
     assert(interrupt_detach_entry(&proc, 10) == ESRCH);
 
     proc.num_active_threads = 0;
-    assert(!interrupt_detach_owned(&proc, &thr[1]));
+    flushes = 0;
+    assert(interrupt_detach_owned(&proc, &thr[1])); /* released the rest */
+    assert(flushes == 1);
+    assert(!interrupt_detach_owned(&proc, &thr[1])); /* nothing left */
+    assert(flushes == 1); /* and no drain */
     assert(replays == 1); /* nothing moved, nothing replayed */
     assert(proc.interrupts == NULL);
     for (unsigned i = 0; i < 8; i++)

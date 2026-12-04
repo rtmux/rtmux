@@ -67,6 +67,7 @@ int kcall_op_thread_ctl(thread_t *act,
 void rdecl thread_destroy_stats_snapshot(struct _thread_destroy_stats *out,
                                          int reset);
 int teardown_span_snapshot(struct _teardown_span_stats *out, int reset);
+int pte_span_snapshot(struct _pte_span_stats *out, int reset);
 
 /* Clock cycles to ns at cps cycles a second without forming cyc * 1e9, which
  * wraps past about 1.8e10 cycles: whole seconds first, then the remainder,
@@ -234,10 +235,16 @@ void rdecl interrupt_heir_replay(process_t *prp,
                                  thread_t *heir,
                                  interrupt_t *moved,
                                  int id);
-void rdecl interrupt_ist_wake(thread_t *target, const thread_t *here);
+void rdecl interrupt_ist_wake(thread_t *target,
+                              const thread_t *here,
+                              bool process);
+#ifdef CONFIG_DEBUG_INJECT
+int interrupt_ist_fire(process_t *prp, int id);
+#endif
 void rdecl interrupt_proc_link(process_t *prp, interrupt_t *itp);
 void rdecl interrupt_unlink_locked(interrupt_t *itp);
 void rdecl interrupt_reap(process_t *prp, interrupt_t *itp);
+void rdecl interrupt_free(process_t *prp, interrupt_t *itp);
 struct interrupt_query_entry;
 void *rdecl interrupt_query_snapshot(unsigned index,
                                      unsigned *found,
@@ -501,6 +508,25 @@ enum inject_remote_site {
     REMOTE_VTHREAD_INFO,   /* get_rcvinfo_for: a virtual thread's info */
     REMOTE_SITE_COUNT
 };
+
+/* The steps of an interrupt delivery to a waiting IST and of that IST's own
+ * take of the pending mark, in the order INJECT_OP_TAKE_RACE makes them meet.
+ * Delivery: MARK before its first mark, TAKE_BACK before it takes the mark
+ * back, TOOK_BACK before it claims the wait, LOST before it marks again after
+ * losing the claim. IST: SEEN once it saw the mark, CLAIMED once it claimed its
+ * own wait, RETRY after a take that found no mark.
+ */
+enum inject_take_race_point {
+    TAKE_RACE_MARK,
+    TAKE_RACE_SWITCH,
+    TAKE_RACE_TAKE_BACK,
+    TAKE_RACE_SEEN,
+    TAKE_RACE_TOOK_BACK,
+    TAKE_RACE_CLAIMED,
+    TAKE_RACE_LOST,
+    TAKE_RACE_RETRY,
+};
+
 #ifdef CONFIG_DEBUG_INJECT
 int inject_should_fail_alloc(process_t *prp,
                              soul_t *soulp); /* debug/inject.c */
@@ -509,12 +535,24 @@ void inject_mutex_lock_early(process_t *prp);
 void inject_mutex_lock_propagated(process_t *prp);
 void inject_force_ready_stall(thread_t *thp);
 void inject_imto_bounce_stall(thread_t *thp);
+bool inject_deferred_fire_stall(thread_t *thp, uint32_t wait_seq);
+void inject_deferred_fire_done(void);
+void inject_stop_park_stall(thread_t *thp, bool parked);
+void inject_note_stop_waited(const thread_t *thp);
+void inject_note_stop_ready(const thread_t *thp);
+void inject_thread_cont_stall(thread_t *thp);
+void inject_note_stop_request(const thread_t *thp);
+void inject_imto_pending_stall(thread_t *sender);
+void inject_note_imto_pending(const thread_t *sender);
 bool inject_block_recheck_stall(thread_t *thp);
 void inject_block_recheck_done(void);
 void inject_timeout_start_stall(const thread_t *thp);
 void inject_irq_dispatch_stall(const process_t *prp);
 void inject_irq_mask_seen(const process_t *prp);
 void inject_irq_target_stall(interrupt_t *itp, thread_t *target);
+void inject_irq_heir_passed(const process_t *prp);
+void inject_irq_mark_stall(thread_t *target);
+void inject_take_race(thread_t *thp, enum inject_take_race_point point);
 void inject_irq_claim_stall(intr_level_t *ilp);
 void inject_cancel_stall(thread_t *thp);
 void inject_sync_waker_stall(thread_t *thp);
@@ -538,11 +576,21 @@ void inject_stop_window(const thread_t *thp);
 void inject_exit_heir_window(const process_t *prp);
 void inject_exit_flag_window(const process_t *prp);
 void inject_chan_destroy_window(const process_t *prp);
+bool inject_process_soul_hold(process_t *prp, pid_t pid_was);
+void inject_remote_pin_window(const process_t *act_prp, const process_t *srv);
+void inject_attach_publish_window(const process_t *prp);
+bool inject_cred_alloc_fails(const process_t *prp);
+void inject_keydata_window(const process_t *prp);
+void inject_soul_grow_check(process_t *prp, soul_t *soulp);
 void inject_force_join_window(const thread_t *thp);
 void inject_exit_begin(const process_t *prp);
-void inject_exit_handed_over(const process_t *prp);
+void inject_exit_handed_over(const process_t *prp, const thread_t *thp);
 void inject_vector_grow_window(const vector_t *vec);
 void inject_send_handoff_window(const process_t *prp);
+void inject_netcon_ready_window(const process_t *prp);
+void inject_runmask_move_window(const process_t *prp);
+void inject_netcon_ready_passed(void);
+void inject_loan_match_window(const channel_t *chp);
 void inject_send_lend_window(const process_t *prp);
 bool inject_block_release_window(thread_t *thp);
 void inject_block_release_done(void);
@@ -556,7 +604,7 @@ void inject_xfer_peek(const thread_t *act);
 void inject_xfer_budget(const thread_t *act);
 void inject_copier_step(pid_t pid);
 void inject_copier_hold_begin(pid_t pid, const thread_t *rcv);
-void inject_copier_hold(void);
+bool inject_copier_held(void);
 bool inject_copier_yield(pid_t pid);
 void inject_copier_cancelled(const thread_t *rcv);
 bool inject_note_rcu_wait(unsigned cpu);
@@ -601,10 +649,15 @@ void inject_note_sched_return(thread_t *act, bool switched);
 void inject_in_departure(int on);
 void inject_note_prio_work(void);
 void inject_note_prio_deferred_run(void);
+void inject_busy_queued(const thread_t *srv);
+bool inject_busy_gate(const thread_t *cur);
+void inject_busy_return(bool dispatch);
+void inject_busy_settled(const thread_t *srv);
 bool inject_idle_hold(unsigned cpu);
 int inject_should_fail_turnstile(process_t *prp); /* debug/inject.c */
 void inject_note_manip_failure(unsigned pages);
 bool inject_pte_map_stop(const void *adp, uintptr_t start, uintptr_t *endp);
+bool inject_pte_table_fail(const void *adp, unsigned op);
 #else
 static inline void inject_mutex_lock_stall(process_t *prp)
 {
@@ -669,6 +722,42 @@ static inline void inject_imto_bounce_stall(thread_t *thp)
 {
     (void) thp;
 }
+static inline bool inject_deferred_fire_stall(thread_t *thp, uint32_t wait_seq)
+{
+    (void) thp;
+    (void) wait_seq;
+    return false;
+}
+static inline void inject_deferred_fire_done(void) {}
+static inline void inject_stop_park_stall(thread_t *thp, bool parked)
+{
+    (void) thp;
+    (void) parked;
+}
+static inline void inject_note_stop_waited(const thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_note_stop_ready(const thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_thread_cont_stall(thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_note_stop_request(const thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_imto_pending_stall(thread_t *sender)
+{
+    (void) sender;
+}
+static inline void inject_note_imto_pending(const thread_t *sender)
+{
+    (void) sender;
+}
 static inline bool inject_block_recheck_stall(thread_t *thp)
 {
     (void) thp;
@@ -691,6 +780,20 @@ static inline void inject_irq_target_stall(interrupt_t *itp, thread_t *target)
 {
     (void) itp;
     (void) target;
+}
+static inline void inject_irq_heir_passed(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_irq_mark_stall(thread_t *target)
+{
+    (void) target;
+}
+static inline void inject_take_race(thread_t *thp,
+                                    enum inject_take_race_point point)
+{
+    (void) thp;
+    (void) point;
 }
 static inline void inject_irq_claim_stall(intr_level_t *ilp)
 {
@@ -783,6 +886,31 @@ static inline void inject_chan_destroy_window(const process_t *prp)
 {
     (void) prp;
 }
+static inline bool inject_process_soul_hold(process_t *prp, pid_t pid_was)
+{
+    (void) prp;
+    (void) pid_was;
+    return false;
+}
+static inline void inject_remote_pin_window(const process_t *act_prp,
+                                            const process_t *srv)
+{
+    (void) act_prp;
+    (void) srv;
+}
+static inline void inject_attach_publish_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_keydata_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline bool inject_cred_alloc_fails(const process_t *prp)
+{
+    (void) prp;
+    return false;
+}
 static inline void inject_force_join_window(const thread_t *thp)
 {
     (void) thp;
@@ -791,9 +919,11 @@ static inline void inject_exit_begin(const process_t *prp)
 {
     (void) prp;
 }
-static inline void inject_exit_handed_over(const process_t *prp)
+static inline void inject_exit_handed_over(const process_t *prp,
+                                           const thread_t *thp)
 {
     (void) prp;
+    (void) thp;
 }
 static inline void inject_vector_grow_window(const vector_t *vec)
 {
@@ -802,6 +932,19 @@ static inline void inject_vector_grow_window(const vector_t *vec)
 static inline void inject_send_handoff_window(const process_t *prp)
 {
     (void) prp;
+}
+static inline void inject_runmask_move_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_netcon_ready_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_netcon_ready_passed(void) {}
+static inline void inject_loan_match_window(const channel_t *chp)
+{
+    (void) chp;
 }
 static inline void inject_send_lend_window(const process_t *prp)
 {
@@ -850,7 +993,10 @@ static inline void inject_copier_hold_begin(pid_t pid, const thread_t *rcv)
     (void) pid;
     (void) rcv;
 }
-static inline void inject_copier_hold(void) {}
+static inline bool inject_copier_held(void)
+{
+    return false;
+}
 static inline bool inject_copier_yield(pid_t pid)
 {
     (void) pid;
@@ -891,6 +1037,23 @@ static inline void inject_in_departure(int on)
 }
 static inline void inject_note_prio_work(void) {}
 static inline void inject_note_prio_deferred_run(void) {}
+static inline void inject_busy_queued(const thread_t *srv)
+{
+    (void) srv;
+}
+static inline bool inject_busy_gate(const thread_t *cur)
+{
+    (void) cur;
+    return false;
+}
+static inline void inject_busy_return(bool dispatch)
+{
+    (void) dispatch;
+}
+static inline void inject_busy_settled(const thread_t *srv)
+{
+    (void) srv;
+}
 static inline bool inject_idle_hold(unsigned cpu)
 {
     (void) cpu;
@@ -899,6 +1062,12 @@ static inline bool inject_idle_hold(unsigned cpu)
 static inline void inject_note_manip_failure(unsigned pages)
 {
     (void) pages;
+}
+static inline bool inject_pte_table_fail(const void *adp, unsigned op)
+{
+    (void) adp;
+    (void) op;
+    return false;
 }
 static inline bool inject_pte_map_stop(const void *adp,
                                        uintptr_t start,

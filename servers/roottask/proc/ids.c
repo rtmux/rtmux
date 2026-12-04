@@ -24,7 +24,7 @@ int proc_getsetid(ioserv_context_t *ctp, proc_getsetid_t *msg)
 {
     process_t *prp;
     pid_t locked_pid;
-    int isroot;
+    int isroot, rc;
     int *rid, *eid, *sid;
     struct _cred_info info;
     root_proc_info_t qinfo; /* snapshot of prp's kernel-half fields */
@@ -103,7 +103,9 @@ int proc_getsetid(ioserv_context_t *ctp, proc_getsetid_t *msg)
         info.ngroups = (uint32_t) msg->i.ngroups;
         memcpy(info.grouplist, (&msg->i + 1),
                (size_t) msg->i.ngroups * sizeof info.grouplist[0]);
-        cred_set_call(locked_pid, &info);
+        /* A credential the kernel cannot allocate leaves the old one. */
+        if ((rc = cred_set_call(locked_pid, &info)) != EOK)
+            return proc_error(rc < 0 ? -rc : rc, locked_pid);
         break;
 
     case _PROC_ID_SETUID:
@@ -186,7 +188,8 @@ int proc_getsetid(ioserv_context_t *ctp, proc_getsetid_t *msg)
                         (msg->i.eid != -1 && msg->i.eid != *rid))) {
                 *sid = *eid;
             }
-            cred_set_call(locked_pid, &info);
+            if ((rc = cred_set_call(locked_pid, &info)) != EOK)
+                return proc_error(rc < 0 ? -rc : rc, locked_pid);
             break;
         default:
             break;

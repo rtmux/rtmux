@@ -86,13 +86,24 @@ static bool sigevent_unblock(const struct sigevent *evp,
          * an older sequence means the sleep this timer was for has ended
          * already.
          */
-        if (!thread_wake_claim(thp, seq))
+        if (!thread_wake_claim_blocked(thp, seq, STATE_NANOSLEEP,
+                                       THREAD_WAIT_SLEEP))
             return false;
         ready(thp);
-    } else if (wait_seq) {
-        (void) force_ready_wait(thp, ETIMEDOUT, seq);
     } else {
-        force_ready(thp, ETIMEDOUT);
+        /* The expiry of a reply wait armed with RTMUX_TIMEOUT_NO_UNBLOCK ends
+         * it now, without waiting for the server to answer an unblock
+         * notification. An unbound SIGEV_UNBLOCK (no wait_seq) is not that
+         * timeout and keeps the notification.
+         */
+        unsigned err = ETIMEDOUT;
+
+        if (wait_seq && (thp->timeout_flags & RTMUX_TIMEOUT_NO_UNBLOCK))
+            err |= _FORCE_NO_UNBLOCK | _FORCE_LOCAL_TIMEOUT;
+        if (wait_seq)
+            (void) force_ready_wait(thp, err, seq);
+        else
+            force_ready(thp, err);
     }
     return true;
 }
@@ -226,10 +237,56 @@ void sigevent_deliver_wait(const struct sigevent *evp,
     }
 }
 
+#ifdef INTR_CONTEXT_DIAGNOSTICS
+extern _Atomic uint64_t stimer_intr_count[];
+
+/* Rows are sampled independently. A zero timer delta means no observed guest
+ * timer entries in the interval. Write each line directly to the SBI console so
+ * a busy kprintf lock cannot hold up the existing timeout action.
+ */
+static void intrevent_flush_report(uint64_t waited,
+                                   uint64_t baseline_ticks,
+                                   const uint64_t *baseline)
+{
+    char line[192];
+    int len =
+        ksnprintf(line, sizeof line,
+                  "\nintrevent_flush: cpu=%u inkernel=0x%x waited_ticks=%lu "
+                  "timer_baseline_ticks=%lu ticks_per_sec=%lu\n",
+                  get_cpunum(), (unsigned) get_inkernel(),
+                  (unsigned long) waited, (unsigned long) baseline_ticks,
+                  (unsigned long) qtimeptr->cycles_per_sec);
+    con_write(line, (size_t) len);
+    for (unsigned cpu = 0; cpu < num_processors; ++cpu) {
+        struct intr_context ctx;
+        long delta = -1;
+
+        if (baseline_ticks)
+            delta = (long) (atomic_load_explicit(&stimer_intr_count[cpu],
+                                                 memory_order_relaxed) -
+                            baseline[cpu]);
+        if (intr_context_sample(cpu, &ctx))
+            len = ksnprintf(line, sizeof line,
+                            "  cpu%u intr_nest=%u level=%ld ist_pid=%d "
+                            "ist_tid=%ld timer_delta=%ld\n",
+                            cpu, ctx.depth, (long) ctx.level_plus_one - 1,
+                            ctx.ist_tid ? ctx.ist_pid : -1,
+                            ctx.ist_tid ? (long) ctx.ist_tid : -1, delta);
+        else
+            len = ksnprintf(
+                line, sizeof line,
+                "  cpu%u interrupt context updating timer_delta=%ld\n", cpu,
+                delta);
+        con_write(line, (size_t) len);
+    }
+}
+#endif
+
 /* intrevent_flush — wait for in-flight IRQ handlers on remote CPUs to exit so
  * the caller can safely destroy state the IRQ path touches (thread_t,
- * interrupt_t). Called from thread_destroy (lifecycle.c) and interrupt_reap
- * (core.c).
+ * interrupt_t). Called from thread_destroy (lifecycle.c), the stamped-dead
+ * teardown in exit_destroy_threads (exit.c), interrupt_detach_owned (owner.c)
+ * and interrupt_reap (core.c).
  *
  * Spins on the cross-CPU INKERNEL_INTRMASK bit.
  */
@@ -237,8 +294,12 @@ void intrevent_flush(void)
 {
 #if CONFIG_PROCESSORS_MAX > 1
 #ifndef NDEBUG
-    unsigned start = (unsigned) qtimeptr->nsec;
-#ifdef CONFIG_DEBUG_INJECT
+    /* The hardware time counter keeps running during a minimal timer IRQ. */
+    const uint64_t ticks_per_sec = qtimeptr->cycles_per_sec;
+    uint64_t start = r_time();
+#ifdef INTR_CONTEXT_DIAGNOSTICS
+    uint64_t baseline[CONFIG_PROCESSORS_MAX];
+    uint64_t baseline_ticks = 0;
     unsigned long long inj_token = inject_stall_token();
 #endif
 #endif
@@ -255,23 +316,29 @@ void intrevent_flush(void)
         interrupt_enable();
         interrupt_disable();
 #ifndef NDEBUG
-        if (((unsigned) qtimeptr->nsec - start) > 1000000000
-#ifdef CONFIG_DEBUG_INJECT
-            && !inject_stall_overlapped(inj_token)
+        uint64_t waited = r_time() - start;
+#ifdef INTR_CONTEXT_DIAGNOSTICS
+        if (!baseline_ticks && waited > ticks_per_sec / 2 &&
+            waited <= ticks_per_sec) {
+            for (unsigned cpu = 0; cpu < num_processors; ++cpu)
+                baseline[cpu] = atomic_load_explicit(&stimer_intr_count[cpu],
+                                                     memory_order_relaxed);
+            baseline_ticks = waited;
+        }
 #endif
-        ) {
+        if (waited > ticks_per_sec) {
+#ifdef INTR_CONTEXT_DIAGNOSTICS
+            /* Give an overlapping injected stall a fresh one-second budget. */
+            if (inject_stall_overlapped(inj_token)) {
+                inj_token = inject_stall_token();
+                start = r_time();
+                baseline_ticks = 0;
+                continue;
+            }
+            intrevent_flush_report(waited, baseline_ticks, baseline);
+#endif
             crash();
         }
-#ifdef CONFIG_DEBUG_INJECT
-        /* An injected stall explains the wait so far: start the one-second
-         * budget afresh, so an unrelated stuck flush after it still trips.
-         */
-        if (((unsigned) qtimeptr->nsec - start) > 1000000000 &&
-            inject_stall_overlapped(inj_token)) {
-            start = (unsigned) qtimeptr->nsec;
-            inj_token = inject_stall_token();
-        }
-#endif
 #endif
     }
 #endif
@@ -419,8 +486,8 @@ int rdecl sigevent_exe(const struct sigevent *evp,
                      (evp->sigev_notify & SIGEV_FLAG_CRITICAL
                           ? NOTIFICATION_DELIVER_CRITICAL_FLAG
                           : 0) |
-                         (reserved ? NOTIFICATION_DELIVER_RESERVED_FLAG
-                                   : 0)))) {
+                         (reserved ? NOTIFICATION_DELIVER_RESERVED_FLAG : 0),
+                     NULL))) {
                 return status;
             }
         }
@@ -541,7 +608,7 @@ static int notification_roottask(int code,
     }
 
     return notification_deliver(chp, priority, code, value,
-                                (intptr_t) RTMUX_SIDE_CHANNEL, flags);
+                                (intptr_t) RTMUX_SIDE_CHANNEL, flags, NULL);
 }
 
 int rdecl sigevent_notification_roottask(int code,

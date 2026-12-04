@@ -8,6 +8,8 @@
 #ifndef _ROOTTASK_ROOT_PROCESS_H
 #define _ROOTTASK_ROOT_PROCESS_H
 
+#include <generated/autoconf.h>
+#include <pthread.h>
 #include <sys/types.h>
 #include <sys/siginfo.h>
 #include <private/root-proc-info.h>
@@ -69,20 +71,45 @@ enum root_cleanup {
  * path.
  */
 typedef struct root_process_entry {
-    pid_t pid;                            /* full pid; 0 = slot free */
-    pid_t parent_pid;                     /* parent at spawn; stale once
-                                           * the kernel reparents the child,
-                                           * so only a fallback for
-                                           * root_proc_lock_parent
-                                           */
-    struct proc_mux_lock *lock;           /* roottask-side process mux —
-                                           * lazily allocated by acquire_lock
-                                           * (see servers/roottask/sys/support.c).
-                                           * Was process_t.lock; moved here
-                                           * because the lock state is purely
-                                           * roottask-managed and the kernel
-                                           * never observes it.
-                                           */
+    pid_t pid; /* full pid; 0 = slot free */
+    /* From here to parent_pid the members belong to the slot, not to the
+     * process in it: root_process_clear leaves them.
+     */
+    struct proc_mux_lock *lock; /* roottask-side process mux —
+                                 * lazily allocated by acquire_lock
+                                 * (see servers/roottask/sys/support.c).
+                                 * Was process_t.lock; moved here
+                                 * because the lock state is purely
+                                 * roottask-managed and the kernel
+                                 * never observes it.
+                                 */
+    /* Address-space rwlock state, used to serialize roottask-side ops on a
+     * process's address_t (mmap / munmap / fault / etc.). Used to live in
+     * adp->rwlock and adp->fault_owner, but the kernel never observed them —
+     * purely roottask-managed coordination. A request that took it may outlive
+     * the process, and releasing the slot must not free a lock somebody holds
+     * or waits for.
+     */
+    unsigned rwlock_lock;
+
+    /* Raised as a process claims the slot (proc_slot_tag), and by each exec as
+     * it drops the old image's address space and as it installs the new one,
+     * under the address-space write lock. A request that let go of that lock
+     * can so tell whether the address space it worked on is still there
+     * (proc_slot_image_same), even if a later process has the same pid.
+     */
+    uint32_t exec_gen;
+    unsigned long fault_owner; /* write-lock holder serving a fault */
+
+    pid_t parent_pid; /* parent at spawn; stale once
+                       * the kernel reparents the child,
+                       * so only a fallback for
+                       * root_proc_lock_parent
+                       */
+#ifdef CONFIG_DEBUG_INJECT
+    unsigned privatize_frees;
+    unsigned fail_undo_split;
+#endif
     struct node_entry *root;              /* roottask namespace root dir */
     struct node_entry *cwd;               /* roottask namespace current dir */
     struct vector_entry *events;          /* proc_event vector */
@@ -104,15 +131,6 @@ typedef struct root_process_entry {
      */
     bool system;
 
-    /* Address-space rwlock state, used to serialize roottask-side ops on a
-     * process's address_t (mmap / munmap / fault / etc.). Used to live in
-     * adp->rwlock and adp->fault_owner, but the kernel never observed them —
-     * purely roottask-managed coordination. Moved here so roottask can
-     * read/write them without dereferencing the kernel-allocated address_t.
-     */
-    unsigned rwlock_lock;
-    unsigned long fault_owner;
-
     /* Address-space content (the user-VA mm_map list, anon backing object,
      * rlimit accounting, temp-map scratch). These fields used to live in struct
      * mm_as (kernel-allocated address_t), where the kernel never read them —
@@ -132,6 +150,12 @@ typedef struct root_process_entry {
     path_object_t *anon;
     rtmux_cap_table_t mem_caps;
     rtmux_cap_slot_t *mem_cap_slots;
+
+    /* Priority-inheriting mutex held around every rtmux_cap_* call on mem_caps,
+     * after the address-space lock; set up with mem_cap_slots. See
+     * servers/roottask/mem/memcap.c.
+     */
+    pthread_mutex_t mem_caps_mux;
     uintptr_t tmap_base;
     size_t tmap_size;
 
@@ -241,6 +265,14 @@ static inline root_process_t *root_proc(pid_t pid)
     return &root_process[ROOT_PINDEX(pid)];
 }
 
+/* exit_begun of pid's slot read without root_proc_lock(pid), as a hint: an
+ * atomic load, so that it pairs with the locked write.
+ */
+static inline bool root_proc_exit_begun(pid_t pid)
+{
+    return __atomic_load_n(&root_proc(pid)->exit_begun, __ATOMIC_RELAXED);
+}
+
 /* The one rule for a process with no session: it belongs to the system session,
  * which roottask leads. Boot gives roottask that session and every process
  * inherits one (root_process_boot_session), so no process is without one after
@@ -257,6 +289,8 @@ pid_t root_process_pgrp(const root_process_t *p);
 void root_process_init(pid_t pid, pid_t parent_pid); /* claim slot at create */
 void root_process_boot_session(pid_t pid); /* give pid a session it leads */
 void root_process_fini(pid_t pid);         /* release slot at destroy */
+void proc_slot_tag(root_process_t *tmp, pid_t pid); /* vm-support.c */
+void proc_slot_new_image(pid_t pid);                /* vm-support.c */
 void memcap_process_fini(root_process_t *tmp);
 
 /* root_proc_info_t — see kernel/include/private/root-proc-info.h for the shared

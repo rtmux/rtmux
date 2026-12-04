@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/procfs.h>
 #include <sys/procmsg.h>
 #include <sys/select.h>
 #include <sys/rtmux-core.h>
@@ -228,13 +229,22 @@ static void ptp_enomem_midway(void)
     void *m;
     int err;
 
-    /* A range that is free now stays free: nothing else maps in this process. */
-    at = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (at == MAP_FAILED) {
+    /* A range that is free now stays free: nothing else maps in this process.
+     * It lies in one 2 MiB region, so the MAP is one kernel call, the one
+     * manip-partial reports.
+     */
+    const size_t mib2 = (size_t) 2 << 20;
+    char *room =
+        mmap(NULL, len + mib2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+             -1, 0);
+    if (room == MAP_FAILED) {
         test_fail("pte_partial_map fixture", strerror(errno));
         return;
     }
-    (void) munmap(at, len);
+    (void) munmap(room, len + mib2);
+    at = room;
+    if (((uintptr_t) at ^ ((uintptr_t) at + len - 1)) & ~(mib2 - 1))
+        at = (void *) (((uintptr_t) at + mib2 - 1) & ~(mib2 - 1));
     /* Two pages, only for the MAP that starts at this range. */
     snprintf(arm, sizeof arm, "%#lx", (unsigned long) at | 2);
 
@@ -1090,9 +1100,11 @@ out:
  * fault. roottask holds the copy, once its map entries are switched and before
  * its pages are mapped (PGRP_WINDOW_PRIVATIZE), while a second thread reads
  * every page; the copy used to unmap the object's pages there, and that read
- * was SIGSEGV. A child process runs it, so a fault ends only the child. Exit
- * status: 0 read through the window, 1 a page read wrong, 2 the window was not
- * seen, 3 fixture failure.
+ * was SIGSEGV. In the unlinked mode the private mapping is the last reference
+ * of an unlinked shared memory object, so the copy may free the object's
+ * pages: it must still map the copy before any of them goes. A child process runs it, so a fault ends only
+ * the child. Exit status: 0 read through the window, 1 a page read wrong, 2 the
+ * window was not seen, 3 fixture failure.
  */
 #define PRV_NAME "/rtmux-pte-partial-privatize"
 #define PRV_PAGES 8
@@ -1100,6 +1112,7 @@ out:
 
 struct prv_reader {
     const unsigned char *p;
+    const unsigned char *want; /* what the mapping held before the copy */
     atomic_int started;
     atomic_int saw;
     atomic_int bad;
@@ -1108,8 +1121,7 @@ struct prv_reader {
 
 static void prv_read_all(struct prv_reader *r)
 {
-    if (range_not_byte(r->p, 0, PRV_PAGES * PTP_PAGE, 'P') !=
-        PRV_PAGES * PTP_PAGE)
+    if (memcmp(r->p, r->want, PRV_PAGES * PTP_PAGE) != 0)
         atomic_fetch_add(&r->bad, 1);
 }
 
@@ -1140,20 +1152,26 @@ static void *prv_read(void *raw)
     return NULL;
 }
 
-int pte_privatize_child(void)
+int pte_privatize_child(const char *mode)
 {
     const size_t len = PRV_PAGES * PTP_PAGE;
-    struct prv_reader r = {0};
+    bool unlinked = mode && !strcmp(mode, "unlinked");
+    static unsigned char want[PRV_PAGES * PTP_PAGE];
+    struct prv_reader r = {.want = want};
     unsigned char *w = MAP_FAILED, *priv = MAP_FAILED;
     pthread_t th;
+    const char *step = "open";
     int rc = 3;
     int fd;
 
     (void) shm_unlink(PRV_NAME);
     fd = shm_open(PRV_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd == -1)
+        goto out;
+    step = "map";
     struct flock space = {.l_whence = SEEK_SET, .l_len = (off_t) len};
 
-    if (fd != -1 && fcntl(fd, F_ALLOCSP, &space) != -1)
+    if (fcntl(fd, F_ALLOCSP, &space) != -1)
         w = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (w == MAP_FAILED)
         goto out;
@@ -1161,36 +1179,282 @@ int pte_privatize_child(void)
     priv = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
     if (priv == MAP_FAILED)
         goto out;
+    if (unlinked) {
+        /* The private mapping is left as the object's only reference. */
+        if (munmap(w, len) != 0)
+            goto out;
+        w = MAP_FAILED;
+        if (close(fd) != 0 || shm_unlink(PRV_NAME) != 0) {
+            fd = -1;
+            goto out;
+        }
+        fd = -1;
+    }
+    step = "mprotect";
+    memcpy(want, priv, len);
     r.p = priv;
     if (pthread_create(&th, NULL, prv_read, &r) != 0)
         goto out;
-    int mp = -1;
+    int mp = -1, mperr = ETIMEDOUT; /* no reader, or no window */
     if (test_wait_flag(&r.started, 1, 3000) &&
-        test_window_arm(PGRP_WINDOW_PRIVATIZE, PRV_HOLD_MS))
+        test_window_arm(PGRP_WINDOW_PRIVATIZE, PRV_HOLD_MS)) {
         mp = mprotect(priv, len, PROT_READ | PROT_WRITE);
+        mperr = errno;
+    }
     atomic_store(&r.stop, 1);
     (void) pthread_join(th, NULL);
     (void) test_window_arm(PGRP_WINDOW_NONE, 0);
-    if (mp != 0)
+    if (mp != 0) {
+        errno = mperr;
         goto out;
+    }
     priv[0] = 'X';
     /* A wrong byte counts even when the hold was missed. */
-    rc = (atomic_load(&r.bad) || w[0] != 'P') ? 1 : !atomic_load(&r.saw) ? 2 : 0;
+    rc = (atomic_load(&r.bad) || (w != MAP_FAILED && w[0] != 'P')) ? 1
+         : !atomic_load(&r.saw)                                    ? 2
+                                                                   : 0;
 out:
+    if (rc == 3)
+        fprintf(stderr, "pte-privatize-child %s: %s failed: %s\n",
+                mode ? mode : "shared", step, strerror(errno));
     if (priv != MAP_FAILED)
         (void) munmap(priv, len);
     if (w != MAP_FAILED)
         (void) munmap(w, len);
-    if (fd != -1) {
+    if (fd != -1)
         (void) close(fd);
-        (void) shm_unlink(PRV_NAME);
-    }
+    (void) shm_unlink(PRV_NAME);
     return rc;
 }
 
-static void ptp_privatize_read(void)
+/* An munmap of part of a 2 MiB region that a level-one past-end mark covers
+ * splits the mark into a table of marks. With fail-pte-table no table can
+ * be had: the munmap must fail with ENOMEM and leave the mapping as it was, so
+ * the page it named still faults SIGBUS. Run in a child, which that SIGBUS
+ * ends; exit 3 is a fixture failure, 4 an munmap that did not fail with
+ * ENOMEM, 5 an injection never taken, 6 a touch that did not fault, 7 a
+ * mapping the failed munmap removed.
+ */
+#define PSC_NAME "/rtmux-pte-split"
+#define PSC_LEN ((size_t) 6 << 20)
+#define PSC_MIB2 ((uintptr_t) 2 << 20)
+#define PSC_TOUCH_FD 3 /* the child writes T on it just before its touch */
+#define PSC_AREA ((uintptr_t) 0x3c000000) /* where pte_bad_child looks first */
+
+int pte_split_child(void)
 {
-    char *argv[] = {"syscall_testing", "--pte-privatize-child", NULL};
+    struct flock space = {.l_whence = SEEK_SET, .l_len = PTP_PAGE};
+    char pid[24];
+    char *m = MAP_FAILED;
+    int rc = 3;
+    int fd;
+
+    (void) shm_unlink(PSC_NAME);
+    fd = shm_open(PSC_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd == -1 || fcntl(fd, F_ALLOCSP, &space) == -1)
+        goto out;
+    /* One page of object, so every whole 2 MiB region of the rest is marked
+     * in its level-one slot.
+     */
+    m = mmap(NULL, PSC_LEN, PROT_READ, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED)
+        goto out;
+    volatile char *region =
+        (char *) (((uintptr_t) m + PTP_PAGE + PSC_MIB2 - 1) & ~(PSC_MIB2 - 1));
+
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    if (inject_run("fail-pte-table", pid, NULL) != 0)
+        goto out;
+    errno = 0;
+    int um = munmap((char *) region + PTP_PAGE, PTP_PAGE);
+    int err = errno;
+    int taken = inject_run("alloc-status", "consumed", NULL) == 0;
+
+    (void) inject_run("fail-pte-table", "0", NULL);
+    if (um != -1 || err != ENOMEM) {
+        rc = 4;
+        goto out;
+    }
+    if (!taken) {
+        rc = 5;
+        goto out;
+    }
+    /* The mapping is still there, not only its mark. */
+    if (msync((char *) region + PTP_PAGE, PTP_PAGE, MS_ASYNC) != 0) {
+        rc = 7;
+        goto out;
+    }
+    (void) shm_unlink(PSC_NAME);
+    (void) write(PSC_TOUCH_FD, "T", 1); /* the fault is the touch's */
+    (void) region[PTP_PAGE]; /* past the end: must not return */
+    _exit(6);                 /* no cleanup whose fault could pass for it */
+out:
+    if (m != MAP_FAILED)
+        (void) munmap(m, PSC_LEN);
+    if (fd != -1)
+        (void) close(fd);
+    (void) shm_unlink(PSC_NAME);
+    return rc;
+}
+
+/* An mmap of an object past its end marks the pages past it (BAD), one 2 MiB
+ * region per kernel call. A region marked whole needs no table, one marked in
+ * part does; with fail-pte-table bad, that table cannot be had, so the mmap
+ * fails with ENOMEM, and the whole region marked before it must not keep its
+ * mark: a touch of that unmapped page is SIGSEGV, not SIGBUS. Exit codes as
+ * pte_split_child's.
+ */
+int pte_bad_child(bool lead)
+{
+    struct flock space = {.l_whence = SEEK_SET, .l_len = PTP_PAGE};
+    /* With lead, the object page sits two pages below the boundary instead of
+     * one, so the past-end range starts with a page of the region below.
+     */
+    const size_t below = (lead ? 2 : 1) * PTP_PAGE;
+    const size_t len = below + PSC_MIB2 + 2 * PTP_PAGE;
+    char pid[24];
+    char *m;
+    int rc = 3;
+    int fd;
+
+    (void) shm_unlink(PSC_NAME);
+    fd = shm_open(PSC_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd == -1 || fcntl(fd, F_ALLOCSP, &space) == -1)
+        goto out;
+    /* The object page ends just below a 2 MiB boundary, so the past-end range
+     * is one whole region and then two pages of the next. A page table once
+     * made stays, so the regions are ones this fresh process has not mapped
+     * (msync fails ENOMEM on every page). The level-one table over the user
+     * space is always there, so the whole region is marked without a table and
+     * only the part region needs one: the failure comes after a mark was made.
+     */
+    volatile char *region = NULL;
+
+    for (uintptr_t a = PSC_AREA; a >= PSC_AREA / 2 && !region; a -= PSC_MIB2) {
+        bool free = true;
+
+        for (uintptr_t v = a - PSC_MIB2; v < a + 3 * PSC_MIB2 && free;
+             v += PTP_PAGE)
+            free = msync((void *) v, PTP_PAGE, MS_ASYNC) == -1 &&
+                   errno == ENOMEM;
+        if (free)
+            region = (char *) a;
+    }
+    if (!region) {
+        fprintf(stderr, "pte-bad-child: no unused 8 MiB\n");
+        goto out;
+    }
+    /* With lead, a locked page at the bottom of the region below gives it a
+     * table, so its part is marked without one and is done before the
+     * failure; the page stays, and must still read back after it, so the
+     * rollback did not clear the region beyond the range.
+     */
+    volatile char *keep = MAP_FAILED;
+
+    if (lead) {
+        keep = mmap((char *) region - PSC_MIB2, PTP_PAGE,
+                    PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED,
+                    -1, 0);
+        if (keep == MAP_FAILED || mlock((void *) keep, PTP_PAGE) != 0)
+            goto out;
+        keep[0] = 'K';
+    }
+
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    if (inject_run("fail-pte-table", pid, "bad") != 0)
+        goto out;
+    errno = 0;
+    m = mmap((char *) region - below, len, PROT_READ, MAP_SHARED | MAP_FIXED,
+             fd, 0);
+    int err = errno;
+    int taken = inject_run("alloc-status", "consumed", NULL) == 0;
+
+    (void) inject_run("fail-pte-table", "0", NULL);
+    if (m != MAP_FAILED || err != ENOMEM) {
+        fprintf(stderr, "pte-bad-child: mmap %s, errno %d, injection %s\n",
+                m != MAP_FAILED ? "succeeded" : "failed", err,
+                taken ? "taken" : "not taken");
+        if (m != MAP_FAILED)
+            (void) munmap(m, len);
+        rc = 4;
+        goto out;
+    }
+    if (!taken) {
+        rc = 5;
+        goto out;
+    }
+    (void) close(fd);
+    (void) shm_unlink(PSC_NAME);
+    if (lead && keep[0] != 'K') /* a fault here is before the touch */
+        _exit(8);
+    (void) write(PSC_TOUCH_FD, "T", 1); /* the fault is the touch's */
+    (void) region[lead ? -(long) PTP_PAGE : 0]; /* unmapped: no return */
+    _exit(6);
+out:
+    if (fd != -1)
+        (void) close(fd);
+    (void) shm_unlink(PSC_NAME);
+    return rc;
+}
+
+static void ptp_mark_child(const char *flag, int sig, const char *name)
+{
+    char *argv[] = {"syscall_testing", (char *) flag, NULL};
+    posix_spawn_file_actions_t fa;
+    char why[112], mark = 0;
+    int p[2] = {-1, -1};
+    pid_t pid;
+    int st = 0, spawned = -1;
+
+    if (pipe(p) == 0 && posix_spawn_file_actions_init(&fa) == 0) {
+        if (posix_spawn_file_actions_adddup2(&fa, p[1], PSC_TOUCH_FD) == 0)
+            spawned = posix_spawn(&pid, "/bin/syscall_testing", &fa, NULL,
+                                  argv, NULL);
+        (void) posix_spawn_file_actions_destroy(&fa);
+    }
+    if (p[1] != -1)
+        (void) close(p[1]);
+    if (spawned != 0 || test_waitpid(pid, &st) != pid) {
+        test_fail(name, "spawn failed");
+        if (p[0] != -1)
+            (void) close(p[0]);
+        return;
+    }
+    /* A signal before the touch (in the fixture, the call or its cleanup)
+     * proves nothing: the child marks the touch first.
+     */
+    if (read(p[0], &mark, 1) != 1)
+        mark = 0;
+    (void) close(p[0]);
+    if (WIFSIGNALED(st) && mark != 'T')
+        snprintf(why, sizeof why, "signal %d before the touch",
+                 WTERMSIG(st));
+    else if (WIFSIGNALED(st))
+        snprintf(why, sizeof why, "the touch took signal %d, want %d",
+                 WTERMSIG(st), sig);
+    else
+        snprintf(why, sizeof why, "child exit %d (3 fixture, 4 call not "
+                 "ENOMEM, 5 not injected, 6 no fault, 7 unmapped, 8 lost page)",
+                 WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    check(WIFSIGNALED(st) && WTERMSIG(st) == sig && mark == 'T', name, why);
+}
+
+static void ptp_unmap_split_fail(void)
+{
+    ptp_mark_child("--pte-split-child", SIGBUS,
+                   "munmap that cannot split a past-end mark keeps it");
+    ptp_mark_child("--pte-bad-child", SIGSEGV,
+                   "mmap that cannot mark past the end leaves no mark");
+    ptp_mark_child("--pte-bad-child-lead", SIGSEGV,
+                   "mmap that cannot mark past the end leaves no mark in its "
+                   "first region");
+}
+
+static void ptp_privatize_read(const char *mode, const char *name)
+{
+    char *argv[] = {"syscall_testing", "--pte-privatize-child", (char *) mode,
+                    NULL};
+
     char why[96];
     pid_t pid;
     int st = 0;
@@ -1202,7 +1466,7 @@ static void ptp_privatize_read(void)
         if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv,
                         NULL) != 0 ||
             waitpid(pid, &st, 0) != pid) {
-            test_fail("mprotect copy keeps the pages readable", "spawn failed");
+            test_fail(name, "spawn failed");
             return;
         }
         if (!WIFEXITED(st) || WEXITSTATUS(st) != 2)
@@ -1213,8 +1477,7 @@ static void ptp_privatize_read(void)
     else
         snprintf(why, sizeof why, "child exit %d (1 wrong bytes, 2 no window, "
                  "3 fixture)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
-    check(WIFEXITED(st) && WEXITSTATUS(st) == 0,
-          "mprotect copy keeps the pages readable", why);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0, name, why);
 }
 
 /* mem_offset of directly mapped physical memory reports a contiguous length
@@ -1486,7 +1749,10 @@ int pte_partial_map(void)
     ptp_phys_elf();
     ptp_mprotect_private();
     ptp_elf_past_eof();
-    ptp_privatize_read();
+    ptp_privatize_read(NULL, "mprotect copy keeps the pages readable");
+    ptp_privatize_read("unlinked", "mprotect copy of an unlinked object keeps "
+                                   "the pages readable");
+    ptp_unmap_split_fail();
     ptp_phys_window_len();
     ptp_offset_unmapped();
     if (!ptp_offset_reinit()) {
@@ -1726,6 +1992,119 @@ static uint64_t cpf_pa(const void *va)
     return (uint64_t) pa;
 }
 
+/* Each reader's mapping stays live from its first sample through its join. */
+struct fresh_reader {
+    volatile unsigned char *page;
+    unsigned char marker;
+    atomic_int ready, stop;
+    unsigned long reads;
+    bool bad;
+};
+
+static void *fresh_read(void *arg)
+{
+    struct fresh_reader *r = arg;
+    if (test_pin_mask(2U) != 0) {
+        r->bad = true;
+        atomic_store(&r->ready, 1);
+        return NULL;
+    }
+    do {
+        if (r->page[0] != r->marker)
+            r->bad = true;
+        if (!r->reads++)
+            atomic_store(&r->ready, 1);
+    } while (!atomic_load(&r->stop));
+    /* stop is published after mprotect returns. */
+    if (r->page[0] != r->marker)
+        r->bad = true;
+    r->reads++;
+    return NULL;
+}
+
+void fresh_privatizations(void)
+{
+    enum { ROUNDS = 1000 };
+    char name[48], why[160];
+    unsigned copies = 0, frees = 0;
+    unsigned long reads = 0;
+    unsigned char page[PTP_PAGE] = {0};
+
+    if (test_pin_mask(1U) != 0) {
+        test_fail("fresh privatization fixture", "could not pin writer");
+        return;
+    }
+    snprintf(name, sizeof name, "/rtmux-private-%d", (int) getpid());
+    (void) test_jobctl_debug(PGRP_DEBUG_PRIVATIZE_FREES, 0);
+    for (int i = 0; i < ROUNDS; i++) {
+        struct fresh_reader r = {.marker = (unsigned char) (1 + i % 251)};
+        pthread_t reader;
+        void *p = MAP_FAILED;
+        int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (fd == -1)
+            break;
+        page[0] = r.marker;
+        if (pwrite(fd, page, sizeof page, 0) == sizeof page)
+            p = mmap(NULL, sizeof page, PROT_READ, MAP_PRIVATE, fd, 0);
+        int closed = close(fd);
+        int unlinked = shm_unlink(name);
+        if (p == MAP_FAILED)
+            break;
+        r.page = p;
+        uint64_t before = cpf_pa(p);
+        bool ok = closed == 0 && unlinked == 0 && before &&
+                  pthread_create(&reader, NULL, fresh_read, &r) == 0;
+        if (ok) {
+            ok = test_wait_flag(&r.ready, 1, 3000) &&
+                 mprotect(p, sizeof page, PROT_READ | PROT_WRITE) == 0;
+            atomic_store(&r.stop, 1);
+            (void) pthread_join(reader, NULL);
+            uint64_t after = cpf_pa(p);
+            ok = ok && after && before != after && !r.bad;
+            if (ok) {
+                copies++;
+                reads += r.reads;
+                if (test_jobctl_debug(PGRP_DEBUG_PRIVATIZE_FREES, 1) == EOK)
+                    frees++;
+            }
+        }
+        if (munmap(p, sizeof page) != 0) {
+            test_fail("fresh privatization fixture", "munmap failed");
+            break;
+        }
+        if (!ok)
+            break;
+        if (copies % 250 == 0)
+            printf("  INFO  completed %u fresh copies, %u releases\n", copies, frees);
+    }
+    (void) test_pin_mask(~0U);
+    snprintf(why, sizeof why, "fresh copies with reader %u, reads %lu, "
+             "object-freeing rounds %u", copies, reads, frees);
+    printf("  INFO  unlinked shm: %s\n", why);
+    check(copies == ROUNDS && frees == ROUNDS,
+          "1000 fresh unlinked shm copies preserve the reader", why);
+}
+
+static int cpf_protection(const void *p)
+{
+    static procfs_mapinfo maps[256];
+    char path[32];
+    int n = 0;
+    snprintf(path, sizeof path, "/proc/%d", (int) getpid());
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    int rc = devctl(fd, DEVCTL_PROC_MAPINFO, maps, sizeof maps, &n);
+    (void) close(fd);
+    if (rc != EOK || n > 256)
+        return -1;
+    for (int i = 0; i < n; i++)
+        if ((uintptr_t) p >= maps[i].vaddr &&
+            (uintptr_t) p - maps[i].vaddr < maps[i].size)
+            return (int) maps[i].flags & (PROT_READ | PROT_WRITE);
+    return -1;
+}
+
 int cow_privatize_failure(void)
 {
     const size_t len = 2 * PTP_PAGE;
@@ -1773,6 +2152,32 @@ int cow_privatize_failure(void)
     check(p[0] == 0x7f && pa_file && cpf_pa((const void *) p) == pa_file,
           "a failed cow privatize leaves the file mapping", why);
 
+    /* Observe the map entry without writing through the failed mapping.
+     * Exercise the undo fallback by declining its MI_SPLIT isolation once.
+     */
+    int restored = cpf_protection((const void *) p);
+    check(restored == PROT_READ, "a failed cow copy restores read protection",
+          "unexpected mapinfo protection");
+    if (test_jobctl_debug(PGRP_DEBUG_UNDO_SPLIT, 1) == EOK &&
+        ptp_inject("fail-pte-map", (uintptr_t) p) == 0) {
+        errno = 0;
+        rc = mprotect((void *) p, len, PROT_READ | PROT_WRITE);
+        err = errno;
+        taken = inject_run("alloc-status", "consumed", NULL) == 0;
+        int retained = cpf_protection((const void *) p);
+        snprintf(why, sizeof why, "mprotect %d errno %d, protection %#x, copy failure taken %d",
+                 rc, err, retained, taken);
+        printf("  INFO  cow undo fallback: %s\n", why);
+        check(taken && rc == -1 && err == EAGAIN &&
+                  retained == (PROT_READ | PROT_WRITE) && p[0] == 0x7f,
+              "a failed cow undo split retains the requested protection", why);
+        if (!taken)
+            amf_disarm();
+    } else {
+        test_fail("cow undo split fixture", "could not arm both failures");
+    }
+    (void) test_jobctl_debug(PGRP_DEBUG_UNDO_SPLIT, 0);
+
     /* The failure is gone: the mapping becomes writable, privately. */
     rc = mprotect((void *) p, len, PROT_READ | PROT_WRITE);
     if (rc == 0)
@@ -1789,4 +2194,265 @@ int cow_privatize_failure(void)
     (void) munmap((void *) p, len);
     (void) close(fd);
     return 0;
+}
+
+/* Which harts a page-table change flushes (tlb.remote_shootdowns counts the
+ * flushes sent to at least one other hart). A MAP into empty slots needs no
+ * remote flush, even with a thread of the process on another hart; an UNMAP or a MAP_FIXED over mapped pages flushes only the
+ * harts running in this address space, and it must reach a hart that is. Other
+ * processes' flushes land in the same counter, so the quiet cases judge the
+ * best of TLB_TRIES. With a thread of this process spinning on another hart,
+ * a try must flush (one may not, if the spinner was switched out), the best
+ * one only the spinner's hart
+ * (tlb.remote_extra_targets), and a MAP_FIXED of a page the spinner has read must
+ * show it the new page as soon as the call returns: a translation it kept
+ * would read the old page's bytes. The new pages are a shared memory object
+ * filled with TLB_NEW, so neither a fresh zeroed page nor the old one passes,
+ * and nothing but the MAP_FIXED changes the page tables before the read. The
+ * spinner pauses its reads over the call, which unmaps before it maps (a read
+ * in between is SIGSEGV), and keeps the translation cached meanwhile.
+ */
+#define TLB_TRIES 8
+#define TLB_LEN ((size_t) 16 * PTP_PAGE)
+#define TLB_OLD 0x5a
+#define TLB_NEW 0x33
+#define TLB_SHM_NAME "/rtmux-pte-partial-tlb"
+
+struct tlb_spin {
+    _Atomic(volatile char *) p; /* the page to read, or NULL for idle */
+    atomic_int started, stop;
+    atomic_int pause, paused; /* hold the reads over the replacement */
+    atomic_int gen, acked; /* the replacement the spinner was told of, saw */
+    atomic_int seen;       /* what it read after it */
+    atomic_uint reads;     /* reads of the old page so far */
+};
+
+static void *tlb_spin(void *raw)
+{
+    struct tlb_spin *s = raw;
+    volatile char idle = 0;
+
+    atomic_store(&s->started, test_pin_mask(1U << 1) == 0 ? 1 : -1);
+    while (!atomic_load(&s->stop)) {
+        /* gen first: the page a new gen comes with is stored before it. */
+        int g = atomic_load(&s->gen);
+        volatile char *q = atomic_load(&s->p);
+
+        if (!q) {
+            (void) idle;
+            continue;
+        }
+        if (g == atomic_load(&s->acked)) {
+            if (atomic_load(&s->pause)) {
+                atomic_store(&s->paused, 1);
+                (void) idle;
+            } else {
+                (void) *q; /* keep the old translation in this TLB */
+                atomic_fetch_add(&s->reads, 1);
+            }
+            continue;
+        }
+        /* Told the page was replaced: read it once, and let go of it. */
+        atomic_store(&s->seen, (int) (unsigned char) *q);
+        atomic_store(&s->p, NULL);
+        atomic_store(&s->paused, 0);
+        atomic_store(&s->pause, 0);
+        atomic_store(&s->acked, g);
+    }
+    return NULL;
+}
+
+enum tlb_case { TLB_FRESH, TLB_UNMAP, TLB_REPLACE };
+
+/* What the spinner reads in place of a replacement that failed. */
+static volatile char tlb_safe;
+
+/* Wait up to a second for the spinner to read the page it was given. */
+static bool tlb_spin_reads(struct tlb_spin *s, unsigned from)
+{
+    struct timespec t0;
+
+    (void) clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (atomic_load(&s->reads) - from < 64U) {
+        if (ms_since(&t0) >= 1000)
+            return false;
+    }
+    return true;
+}
+
+/* One change of the case's kind, with the shootdowns sent across it, or -1.
+ * A REPLACE maps repl, the TLB_NEW object, over the range. With s, it is made
+ * while s reads the mapping, and *stale is set when s then read anything but
+ * TLB_NEW, or did not read at all within a second; an UNMAP leaves s spinning
+ * on a page of its own (a read of the unmapped range would kill the process).
+ */
+static long tlb_shootdowns(int fd, int repl, enum tlb_case what,
+                           struct tlb_spin *s, bool *stale, long *extra)
+{
+    static const char *const key[] = {"tlb.remote_shootdowns",
+                                      "tlb.remote_extra_targets"};
+    const int rw = PROT_READ | PROT_WRITE, anon = MAP_PRIVATE | MAP_ANON;
+    const bool watch = s && what == TLB_REPLACE;
+    long before[2] = {0}, after[2] = {0};
+    char *m = MAP_FAILED;
+    int rc = -1, g = 0;
+
+    if (what == TLB_FRESH && kstats_sample(fd, key, before, 2) != 0)
+        return -1;
+    m = mmap(NULL, TLB_LEN, rw, anon, -1, 0);
+    if (m == MAP_FAILED || mlock(m, TLB_LEN) != 0)
+        goto out;
+    if (what == TLB_FRESH) {
+        rc = 0;
+    } else {
+        if (watch) {
+            unsigned from = atomic_load(&s->reads);
+
+            memset(m, TLB_OLD, TLB_LEN);
+            g = atomic_load(&s->acked) + 1;
+            atomic_store(&s->p, m);
+            if (!tlb_spin_reads(s, from))
+                goto out; /* it never cached the translation */
+            atomic_store(&s->pause, 1);
+            if (!test_wait_flag(&s->paused, 1, 1000))
+                goto out;
+        }
+        if (kstats_sample(fd, key, before, 2) != 0)
+            goto out;
+        if (what == TLB_UNMAP) {
+            rc = munmap(m, TLB_LEN);
+            if (rc == 0)
+                m = MAP_FAILED;
+        } else if (mmap(m, TLB_LEN, rw, MAP_SHARED | MAP_FIXED, repl, 0) ==
+                   m) {
+            rc = 0;
+        }
+    }
+    if (watch && g) {
+        if (rc != 0)
+            atomic_store(&s->p, &tlb_safe); /* m may be a hole now */
+        atomic_store(&s->gen, g);
+        *stale = rc != 0 || !test_wait_flag(&s->acked, g, 1000) ||
+                 atomic_load(&s->seen) != TLB_NEW;
+    }
+    if (rc == 0 && kstats_sample(fd, key, after, 2) != 0)
+        rc = -1;
+out:
+    if (watch && g) {
+        /* The spinner must be off the mapping before it goes. */
+        if (rc != 0)
+            atomic_store(&s->p, &tlb_safe);
+        atomic_store(&s->gen, g);
+        if (!test_wait_flag(&s->acked, g, 1000))
+            rc = -1; /* it might still read: leave the mapping in place */
+        else if (m != MAP_FAILED)
+            (void) munmap(m, TLB_LEN);
+    } else if (m != MAP_FAILED) {
+        (void) munmap(m, TLB_LEN);
+    }
+    *extra = after[1] - before[1]; /* harts beyond one per shootdown */
+    return rc == 0 ? after[0] - before[0] : -1;
+}
+
+static void tlb_case(int fd, int repl, enum tlb_case what, const char *name,
+                     struct tlb_spin *s)
+{
+    long n, least = -1, most = -1, extra, least_extra = -1;
+    int stale = 0, exact = 0; /* tries that flushed just one hart each time */
+    char why[160];
+
+    for (int i = 0; i < TLB_TRIES; i++) {
+        bool old = false;
+
+        n = tlb_shootdowns(fd, repl, what, s, &old, &extra);
+        if (n < 0) {
+            test_fail(name, "mmap, mlock, munmap, /sys/kstats or the spinner "
+                            "failed");
+            return;
+        }
+        least = least < 0 || n < least ? n : least;
+        most = n > most ? n : most;
+        least_extra = least_extra < 0 || extra < least_extra ? extra
+                                                             : least_extra;
+        exact += n >= 1 && extra == 0;
+        stale += old;
+    }
+    snprintf(why, sizeof why,
+             "shootdowns per change: least %ld, most %ld; %d stale reads; "
+             "least %ld harts beyond one per shootdown, %d exact tries",
+             least, most, stale, least_extra, exact);
+    /* A fresh MAP flushes no other hart, even one running the process. One
+     * that flushes reaches the spinner's hart and no other: with two harts
+     * that is every other hart, so the count only tells with three or more.
+     */
+    if (s && what != TLB_FRESH)
+        check(most >= 1 && stale == 0 &&
+                  (sysconf(_SC_NPROCESSORS_ONLN) < 3 || exact > 0),
+              name, why);
+    else
+        check(least == 0, name, why);
+}
+
+void test_tlb_flush(void)
+{
+    struct flock space = {.l_whence = SEEK_SET, .l_len = TLB_LEN};
+    struct tlb_spin s = {0};
+    long harts = sysconf(_SC_NPROCESSORS_ONLN);
+    bool spinning;
+    pthread_t th;
+    char *fill = MAP_FAILED;
+    int fd, repl;
+
+    if (harts < 2) {
+        test_skip("tlb flush targeting", "one hart online");
+        return;
+    }
+    (void) shm_unlink(TLB_SHM_NAME);
+    repl = shm_open(TLB_SHM_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (repl != -1 && fcntl(repl, F_ALLOCSP, &space) != -1)
+        fill = mmap(NULL, TLB_LEN, PROT_READ | PROT_WRITE, MAP_SHARED, repl,
+                    0);
+    if (fill != MAP_FAILED) {
+        memset(fill, TLB_NEW, TLB_LEN);
+        (void) munmap(fill, TLB_LEN);
+    }
+    fd = open("/sys/kstats", O_RDONLY | O_CLOEXEC);
+    if (fill == MAP_FAILED || fd == -1 || test_pin_mask(1U << 0) != 0) {
+        test_fail("tlb flush targeting fixture",
+                  "shared memory object, open or pin failed");
+        if (fd != -1)
+            (void) close(fd);
+        if (repl != -1)
+            (void) close(repl);
+        (void) shm_unlink(TLB_SHM_NAME);
+        return;
+    }
+    tlb_case(fd, repl, TLB_FRESH, "a MAP into empty slots sends no shootdown", NULL);
+    tlb_case(fd, repl, TLB_UNMAP, "an munmap flushes no hart outside the process",
+             NULL);
+    tlb_case(fd, repl, TLB_REPLACE,
+             "a MAP_FIXED over mapped pages flushes no hart outside the "
+             "process",
+             NULL);
+    spinning = pthread_create(&th, NULL, tlb_spin, &s) == 0;
+    if (!spinning || !test_wait_flag(&s.started, 1, 3000)) {
+        test_fail("tlb flush targeting fixture", "spinner did not start");
+    } else {
+        tlb_case(fd, repl, TLB_FRESH,
+                 "a MAP into empty slots flushes no hart running the process",
+                 &s);
+        tlb_case(fd, repl, TLB_UNMAP,
+                 "an munmap flushes a hart running in the process", &s);
+        tlb_case(fd, repl, TLB_REPLACE,
+                 "a MAP_FIXED over pages another hart reads shows it the new "
+                 "page",
+                 &s);
+    }
+    atomic_store(&s.stop, 1);
+    if (spinning)
+        (void) pthread_join(th, NULL);
+    (void) test_pin_mask(~0U);
+    (void) close(fd);
+    (void) close(repl);
+    (void) shm_unlink(TLB_SHM_NAME);
 }

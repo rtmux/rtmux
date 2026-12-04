@@ -75,14 +75,15 @@ int proc_msg_resource(ioserv_context_t *ctp, void *vmsg)
         }
 
     case _PROC_RESOURCE_SETLIMIT:
-        /* Only RLIMIT_CPU, RLIMIT_DATA and RLIMIT_AS are settable, and only on
-         * the caller itself: the rlimit arrays live kernel-side (heap is
-         * PTE_U=0), so the pair goes through ProcessSetRlimit, which checks it
-         * against the hard limit under the lock that guards it (EINVAL for cur
-         * > max, EPERM for a raised hard limit: no privilege override yet).
-         * RLIMIT_DATA and RLIMIT_AS take effect at the next mapping
-         * (rlimit_blown); lowering one below the current usage leaves existing
-         * mappings alone.
+        /* Only RLIMIT_CPU, RLIMIT_DATA, RLIMIT_AS and RLIMIT_NTHR are settable,
+         * and only on the caller itself: the rlimit arrays live kernel-side
+         * (heap is PTE_U=0), so the pair goes through ProcessSetRlimit, which
+         * checks it against the hard limit under the lock that guards it
+         * (EINVAL for cur > max, EPERM for a raised hard limit: no privilege
+         * override yet). RLIMIT_DATA and RLIMIT_AS take effect at the next
+         * mapping (rlimit_blown), RLIMIT_NTHR at the next thread creation
+         * (EAGAIN); lowering one below the current usage leaves existing
+         * mappings and threads alone, but a thread limit of zero is EINVAL.
          */
         if (msg->hdr.pid) {
             return proc_error(EPERM, locked_pid);

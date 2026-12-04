@@ -66,6 +66,7 @@ EXACT_SKIP = {
     "ROOTTASK_L2_SLOT",
     "RTMUX_CAP_SLOT_MASK",
     "RTMUX_FLG_PROC_NO_LIMITS",
+    "RTMUX_ITF_RESTART_TIMEOUT",  # preserves a deadline across restart
     "RTMUX_ITF_UNBLOCK_QUEUED",
     "RTMUX_PRIV_ENUM",
     "RTMUX_ITF_COUNTED",  # a thread flag bit, not a count
@@ -91,6 +92,7 @@ EXACT_SKIP = {
     "VIRTIO_MMIO_QUEUE_PFN",
     "VIRTIO_MMIO_QUEUE_READY",
     "VIRTIO_MMIO_QUEUE_SEL",
+    "_FORCE_LOCAL_TIMEOUT",  # identifies the source of a completed wait
     "_CONF_NUM_MAX",
     "_CONF_VALUE_MAX",
     "_MEMSIZE_T_",

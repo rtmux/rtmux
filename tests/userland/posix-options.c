@@ -15,6 +15,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <devctl.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mqueue.h>
@@ -22,9 +23,12 @@
 #include <sched.h>
 #include <semaphore.h>
 #include <spawn.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/procfs.h>
+#include <sys/resource.h>
 #include <sys/siginfo.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -46,6 +50,191 @@ static void *opt_thread_report_policy(void *arg)
     return NULL;
 }
 
+/* Hold a thread until the semaphore at arg is posted. */
+static void *opt_thread_hold(void *arg)
+{
+    while (sem_wait(arg) == -1 && errno == EINTR)
+        ;
+    return NULL;
+}
+
+#define NTHR_LIMIT 4
+#define NTHR_TRIES 16
+#define NTHR_RACE_ROUNDS 16
+
+/* The threads this process has, from its /proc entry, or -1. */
+static int nthr_count(void)
+{
+    procfs_info info;
+    int fd = open("/proc/self", O_RDONLY), rc;
+
+    if (fd < 0)
+        return -1;
+    memset(&info, 0, sizeof info);
+    rc = devctl(fd, DEVCTL_PROC_INFO, &info, sizeof info, NULL);
+    (void) close(fd);
+    return rc == EOK ? (int) info.num_threads : -1;
+}
+
+struct nthr_race {
+    pthread_barrier_t gate;
+    sem_t hold;
+    pthread_t child;
+    int rc;
+};
+
+static void *nthr_contender(void *arg)
+{
+    struct nthr_race *race = arg;
+
+    pthread_barrier_wait(&race->gate);
+    race->rc = pthread_create(&race->child, NULL, opt_thread_hold, &race->hold);
+    pthread_barrier_wait(&race->gate);
+    return NULL;
+}
+
+/* A join can return before the dying thread's slot has retired. */
+static bool nthr_wait_baseline(int own)
+{
+    uint64_t deadline = test_mono_ns() + 3000000000ULL;
+
+    do {
+        int count = nthr_count();
+        if (count <= own)
+            return count == own;
+        sleep_ms(1);
+    } while (test_mono_ns() < deadline);
+    return false;
+}
+
+static int nthr_last_slot(void)
+{
+    struct nthr_race race;
+    pthread_t contender, child;
+    int rc;
+
+    if (sem_init(&race.hold, 0, 0) != 0 ||
+        pthread_barrier_init(&race.gate, NULL, 2) != 0 ||
+        pthread_create(&contender, NULL, nthr_contender, &race) != 0)
+        return 254;
+
+    pthread_barrier_wait(&race.gate);
+    rc = pthread_create(&child, NULL, opt_thread_hold, &race.hold);
+    /* Both creators keep their slots until both attempts have returned. */
+    pthread_barrier_wait(&race.gate);
+    pthread_join(contender, NULL);
+    /* Either held child can consume the first post if both were admitted. */
+    if (rc == 0)
+        sem_post(&race.hold);
+    if (race.rc == 0)
+        sem_post(&race.hold);
+    if (rc == 0)
+        pthread_join(child, NULL);
+    if (race.rc == 0)
+        pthread_join(race.child, NULL);
+    pthread_barrier_destroy(&race.gate);
+    sem_destroy(&race.hold);
+    if ((rc == 0 && race.rc == EAGAIN) || (rc == EAGAIN && race.rc == 0))
+        return 0;
+    fprintf(stderr, "last-slot pthread_create returned %d and %d\n", rc, race.rc);
+    return 250;
+}
+
+static void nthr_timer_notify(union sigval value)
+{
+    (void) value;
+}
+
+static int nthr_timer_at_limit(void)
+{
+    struct sigevent ev = {0};
+    timer_t timer;
+
+    SIGEV_THREAD_INIT(&ev, nthr_timer_notify, NULL, NULL);
+    errno = 0;
+    if (timer_create(CLOCK_REALTIME, &ev, &timer) == -1)
+        return errno == EINVAL ? 0 : 249;
+    timer_delete(timer);
+    return 249;
+}
+
+/* posix_nthr_limit_child: lower this process's RLIMIT_NTHR soft limit to
+ * NTHR_LIMIT and create held threads until pthread_create refuses one. The
+ * process may run threads of its own besides main, so it counts them first:
+ * the refusal must be EAGAIN and come when the threads reach NTHR_LIMIT, a
+ * limit one higher must then let exactly one more in, and the create after
+ * that must be refused with EAGAIN again. Exit status 0 for that; else the
+ * first refusal's error number, 100 plus the threads the process had when it
+ * came at another count, 251 when the create past the raised limit was not
+ * refused with EAGAIN, 252 when the raised limit let none in, 253 when a limit
+ * of zero, below the one running thread, was not refused with EINVAL, 254 when
+ * setup failed and 255 when no create was refused. The final-slot race returns
+ * 250 for the wrong admission results, 249 for the wrong timer result and
+ * 248 if the process fails to return to its baseline before a race.
+ */
+int posix_nthr_limit_child(void)
+{
+    pthread_t t[NTHR_TRIES + 2];
+    struct rlimit rl;
+    sem_t hold;
+    int n = 0, rc = 0, ret, own = nthr_count();
+
+    if (own < 1 || own >= NTHR_LIMIT || sem_init(&hold, 0, 0) != 0 ||
+        getrlimit(RLIMIT_NTHR, &rl) != 0)
+        return 254;
+    rl.rlim_cur = 0;
+    errno = 0;
+    if (setrlimit(RLIMIT_NTHR, &rl) != -1 || errno != EINVAL)
+        return 253;
+    rl.rlim_cur = NTHR_LIMIT;
+    if (setrlimit(RLIMIT_NTHR, &rl) != 0)
+        return 254;
+    while (n < NTHR_TRIES &&
+           (rc = pthread_create(&t[n], NULL, opt_thread_hold, &hold)) == 0)
+        n++;
+    if (!rc) {
+        ret = 255;
+    } else if (rc != EAGAIN) {
+        ret = rc;
+    } else if (own + n != NTHR_LIMIT) {
+        ret = 100 + own + n;
+    } else {
+        /* The refusal must be the limit's, not the kernel running out of
+         * threads: with the others still held, one more limit lets one more
+         * in, and no more.
+         */
+        rl.rlim_cur = NTHR_LIMIT + 1;
+        if (setrlimit(RLIMIT_NTHR, &rl) != 0 ||
+            pthread_create(&t[n], NULL, opt_thread_hold, &hold) != 0) {
+            ret = 252;
+        } else {
+            n++;
+            rc = pthread_create(&t[n], NULL, opt_thread_hold, &hold);
+            if (rc == 0)
+                n++;
+            ret = rc == EAGAIN ? nthr_timer_at_limit() : 251;
+        }
+    }
+    for (int i = 0; i < n; i++)
+        (void) sem_post(&hold);
+    for (int i = 0; i < n; i++)
+        (void) pthread_join(t[i], NULL);
+    sem_destroy(&hold);
+    if (ret)
+        return ret;
+    rl.rlim_cur = (rlim_t) own + 2;
+    if (setrlimit(RLIMIT_NTHR, &rl) != 0)
+        return 254;
+    for (int round = 0; round < NTHR_RACE_ROUNDS; round++) {
+        ret = nthr_wait_baseline(own) ? nthr_last_slot() : 248;
+        if (ret) {
+            fprintf(stderr, "RLIMIT_NTHR race round %d failed (%d)\n", round + 1, ret);
+            return ret;
+        }
+    }
+    return 0;
+}
+
 void test_posix_options(void)
 {
     /* _POSIX_VERSION — the reported version matches the compile-time macro. */
@@ -59,6 +248,29 @@ void test_posix_options(void)
         check(pthread_create(&t, NULL, opt_thread_noop, NULL) == 0 &&
                   pthread_join(t, NULL) == 0,
               "_POSIX_THREADS create/join", "threads must work");
+    }
+    /* A thread past the process's RLIMIT_NTHR is refused with EAGAIN, the
+     * error POSIX gives for a system or user thread limit; the limit is
+     * lowered in a child so this process keeps its own.
+     */
+    {
+        char *argv[] = {"syscall_testing", "--nthr-limit", NULL};
+        char detail[96];
+        pid_t pid;
+        int status = 0, rc;
+
+        rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+        if (rc != 0) {
+            test_fail("pthread_create past RLIMIT_NTHR", strerror(rc));
+        } else {
+            pid_t got = test_waitpid(pid, &status);
+
+            snprintf(detail, sizeof detail,
+                     "child status %#x (248 retirement, 249 SIGEV_THREAD timer, 250 last-slot race)",
+                     status);
+            check(got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "pthread_create past RLIMIT_NTHR is EAGAIN", detail);
+        }
     }
 
     /* _POSIX_THREAD_ATTR_STACKSIZE — the stack size round-trips through attr.

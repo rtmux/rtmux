@@ -292,14 +292,11 @@ int kdecl ksys_timer_settime(thread_t *act,
         tip->itime.interval_nsec = in.interval_nsec;
         tip->flags &= (uint8_t) ~RTMUX_TI_EXPIRED;
 
-        /* Set the thread to use for delivery */
-        tip->thread = act;
-
         /* Releases tip->lock before a past-deadline fire is delivered. A
          * destroy that retired the timer since the check above leaves it
          * unarmed: report it gone, as the check would have.
          */
-        if (!timer_activate_unlock(tip)) {
+        if (!timer_activate_unlock(tip, act)) {
             timer_put(act->process, tip);
             return EINVAL;
         }
@@ -469,7 +466,8 @@ int kdecl ksys_timer_timeout(thread_t *act,
     VALID_CLOCKID(kap);
 
     if (kap->timeout_flags &
-        ~((uint32_t) RTMUX_TIMEOUT_USER_STATES | (uint32_t) TIMER_ABSTIME))
+        ~((uint32_t) RTMUX_TIMEOUT_USER_STATES | (uint32_t) TIMER_ABSTIME |
+          (act->process->pid == ROOTTASK_PID ? RTMUX_TIMEOUT_NO_UNBLOCK : 0)))
         return EINVAL;
 
     if (kap->ntime && user_slice_get(act, &ntime, kap->ntime, sizeof(ntime)))
@@ -494,8 +492,15 @@ int kdecl ksys_timer_timeout(thread_t *act,
         return EFAULT;
 
     /* Return prev flags and load new flags. */
-    SETKSTATUS(act, act->timeout_flags);
-    act->timeout_flags = kap->timeout_flags & RTMUX_FLG_TIMEOUT_MASK;
+    unsigned previous = act->timeout_flags;
+    if (act->internal_flags & RTMUX_ITF_LOCAL_EXPIRED) {
+        if (!kap->timeout_flags)
+            previous |= RTMUX_TIMEOUT_LOCAL_EXPIRED;
+        ITF_CLR(act, RTMUX_ITF_LOCAL_EXPIRED);
+    }
+    SETKSTATUS(act, previous);
+    act->timeout_flags = kap->timeout_flags &
+                         (RTMUX_FLG_TIMEOUT_MASK | RTMUX_TIMEOUT_NO_UNBLOCK);
 
     /* If no ntime is provided they don't want to block at all. */
     if (!kap->ntime || timer_past(id, (int) kap->timeout_flags, &ntime))
@@ -510,8 +515,10 @@ int kdecl ksys_timer_timeout(thread_t *act,
         crash();
     if (kap->timeout_flags == 0)
         return ENOERROR;
-    if (!tip && !(act->timeout = tip = timer_alloc(NULL))) /* uncharged */
+    if (!tip && !(act->timeout = tip = timer_alloc(NULL))) { /* uncharged */
+        act->timeout_flags = 0;
         return EAGAIN;
+    }
 
     tip->clockid = (uint8_t) id;
     tip->thread = act;
@@ -548,7 +555,7 @@ int kdecl ksys_timer_timeout(thread_t *act,
         act->args.to.timeptr = kap->otime; /* Save return time ptr. */
         SETKSTATUS(act, 0);
         inject_block_stall(act);
-        thread_wake_open(act); /* one waker may now end this sleep */
+        thread_wake_open(act, THREAD_WAIT_SLEEP); /* one waker may end it now */
         act->state = STATE_NANOSLEEP;
         _TRACE_TH_EMIT_STATE(act, NANOSLEEP);
         /* block() is sched_slock-internal; drop preempt fence first. */

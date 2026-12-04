@@ -40,6 +40,8 @@ enum {
     KS_SETTLE_MS = 2000,     /* a gauge must reach baseline within this */
     KS_LATE_MS = 8000,       /* extra wait after a failure, to classify it */
     KS_POLL_MS = 10,
+    KS_BASE_SAMPLES = 5,     /* equal samples, KS_BASE_GAP_MS apart, for a baseline */
+    KS_BASE_GAP_MS = 100,
     LAP_BASELINE = 2,        /* lap whose end records the baseline; lap 1 warms pools */
     KILLSPAWN_WARMUP = 10,
     KILLSPAWN_ROUNDS = 1000,
@@ -130,8 +132,9 @@ static int gauge_sample(int fd, long *out)
 enum { ACK_TIMEOUT_MS = 10000 };
 
 /* Spawn the child, wait for its ack, SIGKILL it and reap it. NULL on success.
+ * The child's pid goes to *pidp once it is spawned.
  */
-static const char *killspawn_round(const int *pfd)
+static const char *killspawn_round(const int *pfd, pid_t *pidp)
 {
     char fdarg[16], byte;
     char *argv[] = {"syscall_testing", "--killspawn-child", fdarg, NULL};
@@ -142,6 +145,7 @@ static const char *killspawn_round(const int *pfd)
     snprintf(fdarg, sizeof fdarg, "%d", pfd[1]);
     if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) != 0)
         return "spawn";
+    *pidp = pid;
     for (waited = 0; read(pfd[0], &byte, 1) != 1; waited += KS_POLL_MS) {
         if (waited >= ACK_TIMEOUT_MS) {
             why = "child did not acknowledge";
@@ -247,6 +251,7 @@ static void test_killspawn(void)
     int draining = 0;
     int fd, round, bad = -1, stable = 0;
     long slow0 = -1, slow1 = -1;
+    pid_t last = -1;
 
     fd = open("/sys/kstats", O_RDONLY);
     attach = name_attach(NULL, "killspawn", 0);
@@ -263,19 +268,32 @@ static void test_killspawn(void)
     draining = 1;
 
     for (round = 0; round < KILLSPAWN_WARMUP && !why; round++)
-        why = killspawn_round(pfd);
-    /* Baseline: three consecutive equal samples after the warm-up rounds. */
+        why = killspawn_round(pfd, &last);
+    /* Baseline: KS_BASE_SAMPLES equal samples KS_BASE_GAP_MS apart, once the
+     * last warm-up child is gone. Reaped is not gone, and a process that boot
+     * left still ending dropped the process gauge below a baseline taken over
+     * a few tens of ms, which every round was then measured against.
+     */
+    for (int waited = 0; !why && last > 0 && !kb_process_gone(last); waited += KS_POLL_MS) {
+        if (waited >= KS_LATE_MS) {
+            why = "last warm-up child not gone";
+            break;
+        }
+        sleep_ms(KS_POLL_MS);
+    }
     memset(prev, -1, sizeof prev);
-    for (int i = 0; i < KS_SETTLE_MS / KS_POLL_MS && stable < 3 && !why; i++) {
+    for (int i = 0; i < KS_LATE_MS / KS_BASE_GAP_MS && stable < KS_BASE_SAMPLES - 1 && !why;
+         i++) {
         if (gauge_sample(fd, base) != 0) {
             why = "kstats unreadable";
             break;
         }
         stable = memcmp(base, prev, sizeof base) ? 0 : stable + 1;
         memcpy(prev, base, sizeof prev);
-        sleep_ms(KS_POLL_MS);
+        if (stable < KS_BASE_SAMPLES - 1)
+            sleep_ms(KS_BASE_GAP_MS);
     }
-    if (!why && stable < 3)
+    if (!why && stable < KS_BASE_SAMPLES - 1)
         why = "gauges did not settle after warm-up";
     if (why) {
         test_fail("killspawn warm-up", why);
@@ -296,7 +314,7 @@ static void test_killspawn(void)
         printf("killspawn: negative control: one reap held %s ms\n", ms);
     }
     for (round = 0; round < KILLSPAWN_ROUNDS; round++) {
-        if ((why = killspawn_round(pfd)))
+        if ((why = killspawn_round(pfd, &last)))
             break;
         bad = gauges_settle(fd, base, now);
         if (bad == GAUGES_UNREADABLE) {
@@ -1116,9 +1134,16 @@ void leak_suite_delta(int lap, const char *suite)
     }
     (void) close(fd);
 
-    /* Physical memory is not a soul pool; report it so a lap that runs the
-     * allocator dry shows which suite took the memory, and this process's own
-     * heap (libc's counters), so a suite that keeps its allocations shows too.
+    /* Sample system-wide free physical bytes, roottask's heap and this
+     * process's live malloc payload at the same suite boundary. A change
+     * in free physical bytes identifies the interval but leaves ownership
+     * unknown. In the focused RV64 run, retained setenv strings accounted
+     * for 464 bytes per warmed lap (time 248, strftime 112, getopt 24,
+     * VFS 80). One full-suite lap retained another 8 bytes during VFS,
+     * making 472 bytes the largest step observed after lap 3.
+     * Live malloc growth from the end of lap 3 to the end of lap 10 is
+     * allowed up to 4 KiB. See docs/kstats.md for measurements and
+     * attribution.
      */
     if (__rtmux_mallocstats(&ms) != 0)
         ms.bytes_in_use = 0;

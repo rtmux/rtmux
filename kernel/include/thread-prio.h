@@ -32,6 +32,13 @@
  * that every new loan bumps. REPLY propagation updates the priority only with a
  * compare-and-swap on the generation it saw while the client was still the
  * server's client, so a late update can never overwrite a newer client's loan.
+ *
+ * pend_loan packs the loan (bits 0-7) with the channel it was lent for, the
+ * channel the thread last received on, stored plus one (bits 32-63) so that an
+ * all-zero word is no channel and no loan. A receive on another channel swaps
+ * in the new channel with no loan in one store, and a raise is a
+ * compare-and-swap that also checks the channel, so a loan lent for one channel
+ * never lands on a thread that has moved on to another.
  */
 
 #ifndef _KERNEL_THREAD_PRIO_H
@@ -46,6 +53,45 @@
 static inline unsigned msg_loan_prio(uint64_t word)
 {
     return (unsigned) (word & MSG_LOAN_PRIO_MASK);
+}
+
+#define PEND_LOAN_PRIO_MASK 0xffULL
+#define PEND_LOAN_CHID_SHIFT 32
+
+static inline uint64_t pend_loan_word(int32_t chid, unsigned prio)
+{
+    return ((uint64_t) ((uint32_t) chid + 1U) << PEND_LOAN_CHID_SHIFT) |
+           (prio & PEND_LOAN_PRIO_MASK);
+}
+
+static inline int32_t pend_loan_chid(uint64_t word)
+{
+    return (int32_t) ((uint32_t) (word >> PEND_LOAN_CHID_SHIFT) - 1U);
+}
+
+static inline unsigned pend_loan_prio(uint64_t word)
+{
+    return (unsigned) (word & PEND_LOAN_PRIO_MASK);
+}
+
+/* The pending loan word of thp; a vthread, which ends before it, has none. */
+static inline uint64_t thread_pend_word(const thread_t *thp)
+{
+    if (TYPE_MASK(thp->type) != TYPE_THREAD)
+        return 0;
+    return __atomic_load_n(&thp->pend_loan, __ATOMIC_ACQUIRE);
+}
+
+/* The channel thp last received on, or -1. */
+static inline int32_t thread_last_chid(const thread_t *thp)
+{
+    return pend_loan_chid(thread_pend_word(thp));
+}
+
+/* The loan of the sends still queued on that channel. */
+static inline unsigned thread_pend_prio(const thread_t *thp)
+{
+    return pend_loan_prio(thread_pend_word(thp));
 }
 
 /* The base priority: the thread's own scheduling parameter. */
@@ -64,7 +110,7 @@ static inline unsigned thread_loan_prio(const thread_t *thp)
     if (TYPE_MASK(thp->type) != TYPE_THREAD)
         return 0;
     loan = msg_loan_prio(__atomic_load_n(&thp->msg_loan, __ATOMIC_ACQUIRE));
-    v = __atomic_load_n(&thp->pend_loan, __ATOMIC_ACQUIRE);
+    v = thread_pend_prio(thp);
     if (loan < v)
         loan = v;
     v = __atomic_load_n(&thp->pi_loan, __ATOMIC_ACQUIRE);
@@ -293,58 +339,111 @@ static inline bool thread_msg_loan_is_request(const thread_t *thp)
     return (thread_msg_loan_word(thp) & MSG_LOAN_REQUEST) != 0;
 }
 
-/* Set the pending-send loan: the head of the queue thp serves, read under that
- * channel's lock.
+/* thp starts a receive on chid. A new channel replaces the old one and ends the
+ * loan lent for it; the same channel keeps its loan.
+ *
+ * Returns whether a loan ended, so the caller settles thp's priority.
  */
-static inline void thread_set_pend_loan(thread_t *thp, unsigned prio)
+static inline bool thread_serve_channel(thread_t *thp, int32_t chid)
 {
-    if (TYPE_MASK(thp->type) == TYPE_THREAD)
-        __atomic_store_n(&thp->pend_loan, (uint8_t) prio, __ATOMIC_RELEASE);
+    uint64_t old = __atomic_load_n(&thp->pend_loan, __ATOMIC_RELAXED);
+
+    while (pend_loan_chid(old) != chid)
+        if (__atomic_compare_exchange_n(&thp->pend_loan, &old,
+                                        pend_loan_word(chid, 0), false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return pend_loan_prio(old) != 0;
+    return false;
 }
 
-/* Raise the pending-send loan to at least prio (a send was queued). */
-static inline void thread_raise_pend_loan(thread_t *thp, unsigned prio)
+/* Set the pending-send loan of the channel thp serves while that channel is
+ * still chid: the head of its queue, read under its lock. A thread that
+ * received on another channel since keeps the loan of that one.
+ */
+static inline void thread_set_pend_loan_on(thread_t *thp,
+                                           int32_t chid,
+                                           unsigned prio)
 {
-    uint8_t old;
+    uint64_t old;
 
     if (TYPE_MASK(thp->type) != TYPE_THREAD)
         return;
     old = __atomic_load_n(&thp->pend_loan, __ATOMIC_RELAXED);
-    while (old < prio && !__atomic_compare_exchange_n(
-                             &thp->pend_loan, &old, (uint8_t) prio, false,
-                             __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    while (pend_loan_chid(old) == chid &&
+           !__atomic_compare_exchange_n(&thp->pend_loan, &old,
+                                        pend_loan_word(chid, prio), false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED))
         ;
 }
 
-/* The loan a send queued on chp lends its server threads: the priority of the
- * queue head, or 0. Caller holds chp->lock.
+/* Set the pending-send loan of the channel thp last received on. */
+static inline void thread_set_pend_loan(thread_t *thp, unsigned prio)
+{
+    thread_set_pend_loan_on(thp, thread_last_chid(thp), prio);
+}
+
+/* Raise the pending-send loan to at least prio (a send was queued on chid),
+ * only while chid is still the channel thp serves.
+ *
+ * Returns whether it rose.
+ */
+static inline bool thread_raise_pend_loan(thread_t *thp,
+                                          int32_t chid,
+                                          unsigned prio)
+{
+    uint64_t old;
+
+    if (TYPE_MASK(thp->type) != TYPE_THREAD)
+        return false;
+    old = __atomic_load_n(&thp->pend_loan, __ATOMIC_RELAXED);
+    while (pend_loan_chid(old) == chid && pend_loan_prio(old) < prio)
+        if (__atomic_compare_exchange_n(&thp->pend_loan, &old,
+                                        pend_loan_word(chid, prio), false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            return true;
+    return false;
+}
+
+static inline bool channel_tracks_loans(const channel_t *chp)
+{
+    return (chp->flags &
+            (RTMUX_FLG_CHF_NET_MSG | RTMUX_FLG_CHF_FIXED_PRIORITY)) ==
+           RTMUX_FLG_CHF_NET_MSG;
+}
+
+void rdecl thread_send_publish(thread_t *thp, channel_t *chp);
+
+/* Send queue mutation and pending loan lookup. Caller holds chp->lock. */
+void rdecl channel_send_add_locked(channel_t *chp, void *entry);
+void rdecl channel_send_rem_locked(channel_t *chp, void *entry);
+
+/* The first ordinary entry includes boosted controls in delivery order.
+ * Forwarded entries lend the notification priority recorded at enqueue.
  */
 static inline unsigned channel_pending_loan_locked(channel_t *chp)
 {
-    pril_t *head;
-
     if (chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY)
         return 0;
-    head = pril_first(&chp->send_queue);
-    return head ? head->priority : 0;
+    pril_t *head = pril_first(&chp->send_queue);
+    pril_t *forwarded = pril_first(&chp->forwarded_loans);
+    if (!forwarded)
+        return head ? head->priority : 0;
+    pril_t *ordinary = pril_first(&chp->ordinary_loans);
+    return ordinary && ordinary->priority > forwarded->priority
+               ? ordinary->priority
+               : forwarded->priority;
 }
 
 /* Raise the pending-send loan to `pending` on every thread of chp's process
  * that last received on chp (a send or notification was queued there) and
  * reapply; with `walk`, also carry the change along what each is blocked in.
- * The raise is made under chp->lock and goes no higher than the queue head
- * then, so a send received before the raise lends nothing. With `budget` (the
- * sender's partition), a thread that may not run (may_thread_run) is reapplied
- * with that partition passed to adjust_priority, even when it already holds the
- * loan, as the send path always did; the default hook lets every thread run and
- * adjust_priority ignores the partition, so this is inert today. The thread
- * vector is read at most 32 slots per hold of the process's vec_slock. The
- * caller holds no spinlock. Defined in kernel/sync/wait.c.
+ * The raise is made under chp->lock and goes no higher than the pending loan
+ * then, so a send received before the raise lends nothing. Each thread keeps
+ * its own partition. The thread vector is read at most 32 slots per hold of the
+ * process's vec_slock. The caller holds no spinlock. Defined in
+ * kernel/sync/wait.c.
  */
-void rdecl channel_lend_pending(channel_t *chp,
-                                unsigned pending,
-                                bool walk,
-                                kdispatch_t *budget);
+void rdecl channel_lend_pending(channel_t *chp, unsigned pending, bool walk);
 
 /* Set thp's pending-send loan again from the queue of the channel it last
  * received on, or to nothing when that channel is gone. A loan is otherwise
@@ -383,7 +482,8 @@ static inline void thread_prio_update(thread_t *thp)
  * idles (idle_settle_deferred when it idles), and, on SMP only, also in the
  * idle loop before it sleeps (idle_settle_deferred again). srv need be neither
  * running nor ready: a server blocked on a second server is settled too. Takes
- * one leaf spinlock (LOCK_CLASS_PRIO_DEFER) and no other lock.
+ * one spinlock (LOCK_CLASS_PRIO_DEFER), under which only a CONFIG_DEBUG_INJECT
+ * kernel takes another, a debug-class leaf.
  */
 void rdecl thread_prio_defer_settle(thread_t *srv);
 

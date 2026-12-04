@@ -40,6 +40,21 @@ static inline paddr_t run_paddr(const struct data *data, uintptr_t va)
  */
 #define PQ_ZERO_PIECE (256 * 1024)
 
+/* The most one read of a mapping's file waits for its server, to receive the
+ * request and to answer it, before the fill looks again at whether the
+ * mapping's process is ending. A server that holds a read, or answers it
+ * slowly, delayed that process's exit for as long as it held the read.
+ */
+#define PQ_READ_WAIT_NS (200ULL * 1000 * 1000)
+
+/* A server that cannot answer a one-page read within PQ_READ_WAIT_NS is asked
+ * again with this wait, which is also the longest an exit waits for a fill to
+ * look again, until its one-page reads of one offset have waited
+ * PQ_READ_WAIT_MAX_NS in all; past it the fill fails with ETIMEDOUT.
+ */
+#define PQ_READ_FLOOR_WAIT_NS (400ULL * 1000 * 1000)
+#define PQ_READ_WAIT_MAX_NS (3200ULL * 1000 * 1000)
+
 /* Whether the exit of process pid, for which a mapping is being filled, has
  * begun (exit_begun, set when roottask starts an exit and by the exit's cleanup
  * before its unmap). Such a mapping gets no more pages filled: its address
@@ -50,8 +65,7 @@ static inline paddr_t run_paddr(const struct data *data, uintptr_t va)
  */
 static bool pq_exiting(pid_t pid)
 {
-    return pid > 0 &&
-           __atomic_load_n(&root_proc(pid)->exit_begun, __ATOMIC_RELAXED);
+    return pid > 0 && root_proc_exit_begun(pid);
 }
 
 /* Zero len bytes of physical memory at paddr for a mapping of process pid, a
@@ -99,6 +113,9 @@ static int pq_init_run(void *dst, size_t len, void *d)
     struct pa_quantum *pq;
     path_object_t *obp;
     size_t got;
+    size_t piece = PQ_ZERO_PIECE; /* the most one read of the file asks for */
+    uint64_t wait_ns = PQ_READ_WAIT_NS; /* the most one read waits */
+    uint64_t floor_ns = 0; /* how long one offset's one-page reads waited */
     void *piece_start = dst;
     size_t piece_offset = (size_t) (data->va - data->init_run_start);
     paddr_t piece_paddr = run_paddr(data, data->va);
@@ -178,24 +195,46 @@ static int pq_init_run(void *dst, size_t len, void *d)
         /* Read the run a piece at a time, as pq_zero zeroes, so that the exit
          * of the mapping's process stops the reads: one read of a large run
          * from a slow server held that exit for as long as the read took. A
-         * short read is the end of the file.
+         * read also waits for its server at most PQ_READ_WAIT_NS. One that
+         * timed out is asked again, if the process is not ending, for half as
+         * much, down to a page and then with PQ_READ_FLOOR_WAIT_NS until
+         * PQ_READ_WAIT_MAX_NS in all, so that a slow server still gets the run
+         * read and no single wait holds an exit longer. The retry reads the
+         * same bytes, so a late answer to the abandoned read can only bring
+         * those. A reply of 0 bytes is the end of the file.
          */
         for (got = 0; got < len;) {
-            size_t want = len - got < PQ_ZERO_PIECE ? len - got : PQ_ZERO_PIECE;
+            size_t want = len - got < piece ? len - got : piece;
             size_t n;
+            bool local_expired;
+            int read_err;
 
             if (pq_exiting(mm->obj_ref->pid))
                 return ESRCH;
             if (proc_thread_pool_reserve() != 0)
                 return EAGAIN;
-            n = (size_t) proc_read(
-                obp->fdmem.fd, (uint8_t *) dst + got, (ssize_t) want,
-                mm->offset + (off64_t) (data->va - mm->start) + (off64_t) got);
+            n = (size_t) proc_read_wait_ex(
+                obp->fdmem.fd, (uint8_t *) dst + got, want,
+                mm->offset + (off64_t) (data->va - mm->start) + (off64_t) got,
+                wait_ns, &local_expired);
+            read_err = errno;
             proc_thread_pool_reserve_done();
+            if (n == (size_t) -1 && read_err == ETIMEDOUT && local_expired) {
+                if (want > __PAGESIZE) {
+                    piece = want / 2 > __PAGESIZE ? want / 2 : __PAGESIZE;
+                } else if ((floor_ns += wait_ns) >= PQ_READ_WAIT_MAX_NS) {
+                    return pq_exiting(mm->obj_ref->pid) ? ESRCH : ETIMEDOUT;
+                } else {
+                    wait_ns = PQ_READ_WAIT_MAX_NS - floor_ns;
+                    if (wait_ns > PQ_READ_FLOOR_WAIT_NS)
+                        wait_ns = PQ_READ_FLOOR_WAIT_NS;
+                }
+                continue;
+            }
             if (n == (size_t) -1) {
                 root_log("pq_init_run: proc_read(fd=%d) failed, errno=%d\n",
-                         obp->fdmem.fd, errno);
-                return errno;
+                         obp->fdmem.fd, read_err);
+                return read_err;
             }
 
             /* A buggy or hostile file server may claim more than was asked. */
@@ -205,9 +244,17 @@ static int pq_init_run(void *dst, size_t len, void *d)
                          obp->fdmem.fd);
                 return EIO;
             }
-            got += n;
-            if (n < want)
+            if (n == 0)
                 break;
+            got += n;
+
+            /* Each offset gets its own one-page retries, and a server that
+             * answers again gets larger reads again.
+             */
+            floor_ns = 0;
+            wait_ns = PQ_READ_WAIT_NS;
+            if (piece < PQ_ZERO_PIECE)
+                piece = piece * 2 < PQ_ZERO_PIECE ? piece * 2 : PQ_ZERO_PIECE;
         }
         if (len != got) {
             /* Past the end of the file. U-mode roottask cannot write the kernel
@@ -623,10 +670,9 @@ static int pq_copy(path_object_t *obp,
  *
  * Maps the source read-only, allocates anonymous backing store, copies the
  * contents into it, then swaps the map structures over to the new anonymous
- * object (copy-on-write fault handling). When the caller holds the object and
- * no page of it is freed (ms_unmap), the object's pages stay mapped for the
- * caller to map the copy over, so the range never reads as unmapped.
- * Parameters:
+ * object (copy-on-write fault handling). The copy is mapped over the object's
+ * pages before the old mapping is unmapped, which keeps the entries
+ * (UNMAP_PRIVATIZE), so the range never reads as unmapped. Parameters:
  *   data : the struct data describing the mapping; on success data->mm
  *          is updated to the new anonymous mapping
  * Return value: EOK on success, or an errno on failure.
@@ -657,14 +703,13 @@ static int privatize(struct data *data)
     pid = or->pid; /* ms_unmap below may free mm and its reference */
 
 
-    /* Create a readable mapping. We turn off icache_check so that pq_map()
-     * doesn't bother with any cache flushing, since we're not going to actually
-     * be executing from this storage. It gets turned on at the end of this
-     * function. We also turn of MR_WRITE since we're not actually modifying
-     * these pages We temporarily set PROT_READ to ensure that the mapping is
-     * readable. eg. if the mmap() specified only PROT_WRITE, the pq_map() will
-     * clear the PROT_WRITE to catch the first write, resulting in a crash in
-     * the pq_copy() below because the mapping will have no access permissions.
+    /* Create a readable mapping. icache_check is off so that pq_map() does no
+     * cache flushing, since nothing executes from the object's pages here; the
+     * copy's mapping below turns it on. MR_WRITE is off since these pages are
+     * not modified. PROT_READ is set for the walk so the mapping is readable:
+     * if the mmap() specified only PROT_WRITE, pq_map() would clear PROT_WRITE
+     * to catch the first write, and pq_copy() below would fault on a mapping
+     * with no access permissions.
      */
     data->icache_check = 0;
     data->flags &= ~(unsigned) MR_WRITE;
@@ -732,15 +777,33 @@ static int privatize(struct data *data)
     if (r != EOK)
         goto fail4;
 
-    /* MAPFIELDS: copy field data from 'mm' to 'new' The as owner's pid lives on
-     * or->pid (mm_object_ref); pass it so ms_unmap's proc_lock_owner_mark /
+    /* Map the copy over the object's pages before the old mapping lets them go,
+     * so a thread reading the range meanwhile never finds it unmapped, even
+     * when the unmap below frees the object's pages (the last mapping of an
+     * unlinked object, or typed memory): the entries name the copy by then. The
+     * copy's pages may be recycled and were written by data stores, so an
+     * executable range is synced (fence.i on every hart) before its entries are
+     * published: a thread of this process may be running in it. The caller maps
+     * the copy again, which changes nothing and owes no sync.
+     */
+    if (mm->mmap_flags & PROT_EXEC)
+        (void) kernel_icache_sync_all(adp);
+    data->mm = new;
+    data->va = start;
+    r = memobj_pmem_walk(MPW_SYSRAM, anon, off, data->off_end, pq_map, data);
+
+    /* MAPFIELDS: copy field data from 'mm' to 'new'. The as owner's pid lives
+     * on or->pid (mm_object_ref); pass it so ms_unmap's proc_lock_owner_mark /
      * rwlock checks see the correct root_process_t. The rwlock state is
      * per-root_process_t, so a pid=0 fallback would trip the !WLOCK CRASHCHECK
      * in proc_lock_owner_mark. Neither ms_unmap nor map_add fails; map_create
      * refused a range holding a special mapping, the one kind ms_unmap keeps.
      */
-    r = ms_unmap(pid, adp, &repl_ms, UNMAP_PRIVATIZE | UNMAP_NORLIMIT);
+    if (r == EOK)
+        r = ms_unmap(pid, adp, &repl_ms, UNMAP_PRIVATIZE | UNMAP_NORLIMIT);
     if (r != EOK) {
+        /* The copy's pages are unmapped before they can be freed below. */
+        (void) pte_unmap(adp, start, start + len - 1, anon);
         memref_del(new);
         goto fail4;
     }
@@ -753,7 +816,6 @@ static int privatize(struct data *data)
 
     data->mm = ms.first;
     data->unlock_obp = ANMEM_MULTI_REFS(anon);
-    data->icache_check = 1;
     proc_pgrp_window(PGRP_WINDOW_PRIVATIZE);
     return EOK;
 
@@ -808,7 +870,7 @@ int memory_reference(struct mm_map **mmp,
     int r;
     struct data data;
     uintptr_t valid_end;
-    path_object_t *copied_obp = NULL; /* the object privatize copied from */
+    bool copied = false; /* privatize mapped a copy over the range */
 
     mm = *mmp;
 
@@ -860,12 +922,16 @@ int memory_reference(struct mm_map **mmp,
          * are marked so that touching one is SIGBUS; vm_grow_drain maps them if
          * the object grows to cover them.
          */
-        if (data.off_end >= obp->mem.mm.size) {
+        off64_t limit = obp->mem.mm.size;
+        /* The growing writer holds both locks during destination setup. */
+        if (or->pid == ROOTTASK_PID && obp->hdr.type == OBJECT_MEM_SHARED &&
+                  obp->shmem.write_end)
+            limit = obp->shmem.write_end;
+        if (data.off_end >= limit) {
             uintptr_t past = start;
 
-            if (data.off_start < obp->mem.mm.size) {
-                data.off_end =
-                    (obp->mem.mm.size - 1) | (off64_t) (__PAGESIZE - 1);
+            if (data.off_start < limit) {
+                data.off_end = (limit - 1) | (off64_t) (__PAGESIZE - 1);
                 past += (uintptr_t) (data.off_end + 1 - data.off_start);
             }
             if (past <= end) {
@@ -925,7 +991,7 @@ int memory_reference(struct mm_map **mmp,
                 r = privatize(&data);
                 if (r != EOK)
                     return r;
-                copied_obp = obp;
+                copied = true;
                 if (mm != data.mm) {
                     if (ms) {
                         map_set_update(ms, mm, data.mm);
@@ -964,35 +1030,15 @@ int memory_reference(struct mm_map **mmp,
     data.va = start;
     r = memobj_pmem_walk(MPW_PHYS | MPW_SYSRAM, obp, data.off_start,
                          data.off_end, pq_map, &data);
-    if (copied_obp) {
-        /* The object's pages privatize left mapped may not stay where the walk
-         * did not map the copy: all of the range if it failed, or past where it
-         * stopped.
+    if (copied && r != EOK) {
+        /* privatize mapped the copy over all of the range, and the object it
+         * copied may be gone: a failure leaves none of the copy mapped.
          */
-        uintptr_t last = start + (uintptr_t) (data.off_end - data.off_start);
-        uintptr_t from = (r == EOK) ? data.va : start;
-
-        /* On a failure the copy's own pages before data.va go too: unmap them
-         * as the copy's, and only the rest as the object's.
-         */
-        if (r != EOK && data.va > start && data.va <= last + 1) {
-            (void) pte_unmap(or->adp, start, data.va - 1, obp);
-            from = data.va;
-        }
-        if (from <= last)
-            (void) pte_unmap(or->adp, from, last, copied_obp);
+        (void) pte_unmap(or->adp, start,
+                         start + (uintptr_t) (data.off_end - data.off_start),
+                         obp);
     }
-    if (r != EOK)
-        goto fail1;
 
-    /* A process that can now reach these pages (and store into them, now or
-     * after an mprotect) voids a failed write's undo of a growth
-     * (vm_undo_grow); roottask's own copy mapping does not.
-     */
-    if (or->pid != ROOTTASK_PID)
-        obp->mem.mm.wgen++;
-
-fail1:
     if (data.unlock_obp)
         memobj_unlock(obp);
     return r;

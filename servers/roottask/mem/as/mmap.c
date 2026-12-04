@@ -977,6 +977,12 @@ int as_mmap(pid_t pid,
     }
 
     if (ms_repl.first) {
+        /* Unlike munmap, no split of past-end marks is taken first: a MAP_ELF
+         * tail may have been replaced already (above), and failing here would
+         * leave a hole. An UNMAP that cannot split a mark keeps it whole, so
+         * what remains of the old mapping stays SIGBUS, and the new mapping is
+         * mapped over the rest.
+         */
         r = ms_unmap(pid, adp, &ms_repl, 0);
         if (r != EOK)
             goto fail2;
@@ -1067,6 +1073,16 @@ int as_mmap(pid_t pid,
 
     /* No demand paging: all pages are allocated upfront. */
     preload = size;
+#ifdef CONFIG_DEBUG_INJECT
+    if (pid == ROOTTASK_PID && obp->hdr.type == OBJECT_MEM_SHARED &&
+        obp->shmem.write_end) {
+        proc_pgrp_window(PGRP_WINDOW_WRITE_DEST);
+        if (mem_write_fails(PGRP_WRITE_FAIL_DEST)) {
+            r = ENOMEM;
+            goto fail7;
+        }
+    }
+#endif
     r = setup_mappings(pid, prp, prp_info_valid ? &prp_info : NULL, &ms,
                        (unsigned) flags, preload);
 

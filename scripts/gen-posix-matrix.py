@@ -710,6 +710,19 @@ STUB_OVERRIDES = {
 }
 
 DESIGN_NOTES = {
+    "pwrite": "a growing shared-memory write publishes EOF after its destination "
+    "is mapped and the client bytes have been copied. Failed destination setup "
+    "preserves EOF and the past-end marks in existing mappings",
+    "mprotect": "making a private mapping of a shared object writable copies "
+    "its pages first; copy allocation ENOMEM is reported as EAGAIN. If undo "
+    "cannot split the range out again the new protection stays in place and "
+    "the next mprotect of the range makes the copy again. "
+    "The --cow-privatize-failure test checks the mapping flags after a "
+    "simulated undo isolation failure",
+    "munmap": "unmapping part of a 2 MiB region that lies wholly past the end "
+    "of a shared object needs a page table to keep the rest marked past the "
+    "end; with none to be had munmap fails with ENOMEM (not a POSIX munmap "
+    "error) and the mapping stays as it was",
     "pthread_mutex_consistent": "clears the inconsistent state an EOWNERDEAD "
     "lock left; an unlock without it makes the mutex ENOTRECOVERABLE",
     "pthread_mutexattr_setrobust": "a robust mutex always locks and unlocks "

@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <sys/rtmux-core.h>
 #include <sys/states.h>
+#include <sys/syspage.h>
 
 #include "test.h"
 
@@ -695,6 +696,100 @@ static void test_loan_ends_at_msg_current_zero(void)
     chan_close(k.chid, coid);
 }
 
+#define BUSY_SPIN_PRIO 55
+
+/* A thread that takes another server's request over with msg_current. The
+ * handoff queues the previous server's settle on the caller's hart, and the
+ * msg_current return must run it: the next call, which returns the same way,
+ * already finds the previous server back at its base.
+ */
+struct taker {
+    struct server *from;
+    pthread_t previous;
+    int rc, prio_at_return, reply_rc;
+};
+
+static void *taker_main(void *raw)
+{
+    struct taker *t = raw;
+    char z = 0;
+
+    /* Above the client, so the loan taken over leaves this priority alone. */
+    (void) set_fifo(BUSY_SPIN_PRIO);
+    t->rc = msg_current(t->from->rcvid);
+    t->prio_at_return = prio_of(t->previous, NULL);
+    t->reply_rc = msg_reply(t->from->rcvid, 0, &z, 1);
+    return NULL;
+}
+
+static void test_loan_handoff_settles_at_return(void)
+{
+    static struct server s;
+    struct taker t = {
+        .from = &s, .rc = -1, .prio_at_return = -1, .reply_rc = -1};
+    struct client c = {.prio = 40};
+    pthread_t ts, tt, tc;
+    bool have_server, have_client = false;
+    int coid = -1;
+    char detail[160];
+
+    memset(&s, 0, sizeof s);
+    s.base = 10;
+    if (chan_open(&s.chid, &coid) != 0) {
+        test_fail("prio loan: handoff settle setup", strerror(errno));
+        chan_close(s.chid, coid);
+        return;
+    }
+    c.coid = coid;
+    have_server = spawn(&ts, server_main, &s, "handoff server");
+    if (have_server && wait_flag(&s.ready))
+        have_client = spawn(&tc, client_main, &c, "handoff client");
+    if (have_client && wait_flag(&s.received)) {
+        t.previous = ts;
+        if (spawn(&tt, taker_main, &t, "handoff taker"))
+            (void) pthread_join(tt, NULL);
+    }
+    /* A client no taker answered, and a server still waiting in receive, are
+     * released by the channel destroy. The server may still be reading s.chid.
+     */
+    bool destroyed = t.reply_rc != 0;
+    if (destroyed)
+        (void) channel_destroy(s.chid);
+    if (have_client)
+        (void) pthread_join(tc, NULL);
+    set_flag(&s.go);
+    if (have_server)
+        (void) pthread_join(ts, NULL);
+    snprintf(detail, sizeof detail,
+             "received at %d (want 40), %d right after msg_current (want %d), "
+             "msg_current %d, reply %d",
+             s.prio_recv, t.prio_at_return, s.base, t.rc, t.reply_rc);
+    check(
+        t.rc == 0 && t.reply_rc == 0 && s.prio_recv == c.prio &&
+            t.prio_at_return == s.base,
+        "prio loan: msg_current settles the previous server before it returns",
+        detail);
+    chan_close(destroyed ? -1 : s.chid, coid);
+}
+
+/* Wait for flag without entering the kernel, spinning on the time counter, so
+ * the caller keeps its hart from anything below its priority. Returns false
+ * after five seconds without the flag, a watchdog.
+ */
+static bool busy_wait(atomic_int *flag)
+{
+    uint64_t start, now;
+    uint64_t limit = 5 * SYSPAGE_ENTRY(qtime)->cycles_per_sec;
+
+    __asm__ volatile("rdtime %0" : "=r"(start));
+    do {
+        if (atomic_load_explicit(flag, memory_order_acquire))
+            return true;
+        __asm__ volatile("rdtime %0" : "=r"(now));
+    } while (now - start < limit);
+    return false;
+}
+
 /* Case 9: a server whose msg_current names a rcvid that is no client fails, but
  * it has still given up the client it served before: the loan that client lent
  * ends with the failed call (K29). The server replies to the old rcvid
@@ -982,6 +1077,129 @@ static uint64_t loan_fence_batch(bool fence)
     /* A monotonic interval: never negative. */
     return (uint64_t) ((end.tv_sec - start.tv_sec) * 1000000000LL +
                        end.tv_nsec - start.tv_nsec);
+}
+
+struct busy_spinner {
+    atomic_int start, ready, stop;
+    bool watchdog;
+};
+
+static void *busy_spinner_main(void *raw)
+{
+    struct busy_spinner *spin = raw;
+
+    if (test_pin_mask(1U) == 0 && set_fifo(BUSY_SPIN_PRIO) == 0 &&
+        wait_flag(&spin->start)) {
+        set_flag(&spin->ready);
+        spin->watchdog = !busy_wait(&spin->stop);
+    }
+    return NULL;
+}
+
+/* A client leaves REPLY by timeout while a spinner runs on the boot hart, which
+ * expires the timeout and queues the server there. The injected sample leaves
+ * the preemption sentinel out of the decision for the return of the interrupt
+ * that finds the settle queued as the spinner's frame, as after an interrupt
+ * that woke nothing: that return reaches the dispatcher only through the queued
+ * settle, and without it the server keeps the client's priority while the
+ * spinner runs. The kernel prints the delay from the queue to the settle.
+ */
+void loan_busy_return(void)
+{
+    static struct server s;
+    struct busy_spinner spin = {0};
+    struct client c = {.prio = 40, .reply_timeout_ms = 500};
+    pthread_t spinner, server, client;
+    bool have_spinner = false, have_server = false, have_client = false;
+    bool armed = false, destroyed = false, received = false, done = false;
+    int coid = -1, during = -1;
+    char pid[16], spinner_tid[16], server_tid[16], detail[192];
+    struct sched_param saved;
+    int policy = __sched_get(0, 0, &saved);
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+        test_skip("prio loan: busy return", "needs four harts");
+        return;
+    }
+    if (policy == -1 || set_fifo(OBSERVER_PRIO) == -1) {
+        test_skip("prio loan: busy return",
+                  "cannot run the observer at SCHED_FIFO 62");
+        return;
+    }
+    memset(&s, 0, sizeof s);
+    s.base = 10;
+    if (chan_open(&s.chid, &coid) != 0 || test_pin_mask(4U) != 0) {
+        test_fail("prio loan: busy return setup", strerror(errno));
+        goto out;
+    }
+    have_spinner = spawn(&spinner, busy_spinner_main, &spin, "busy spinner");
+    if (have_spinner)
+        have_server = spawn(&server, server_main, &s, "busy return server");
+    if (!have_server)
+        goto join;
+    if (!wait_flag(&s.ready)) {
+        test_fail("prio loan: busy return setup", "the server did not start");
+        goto join;
+    }
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    snprintf(spinner_tid, sizeof spinner_tid, "%u", (unsigned) spinner);
+    snprintf(server_tid, sizeof server_tid, "%u", (unsigned) server);
+    armed = inject_run4("busy-settle-arm", pid, spinner_tid, server_tid) == 0;
+    if (!armed) {
+        test_skip("prio loan: busy return", "fault injection unavailable");
+        goto join;
+    }
+    set_flag(&spin.start);
+    if (!wait_flag(&spin.ready))
+        goto join;
+    c.coid = coid;
+    /* The client runs on a hart the observer does not spin on. */
+    if (test_pin_mask(8U) != 0)
+        goto join;
+    have_client = spawn(&client, client_main, &c, "busy return client");
+    if (have_client && test_pin_mask(4U) == 0)
+        received = wait_flag(&s.received);
+    if (received)
+        done = busy_wait(&c.done);
+    if (done)
+        during = wait_prio_n(server, s.base, 20);
+join:
+    set_flag(&spin.start);
+    set_flag(&spin.stop);
+    if (have_spinner)
+        (void) pthread_join(spinner, NULL);
+    if (armed)
+        check(inject_run("busy-settle-report", NULL, NULL) == 0,
+              "prio loan: a queued settle sends a busy user return to the "
+              "dispatcher",
+              "no sample, a direct return, or no settle");
+    /* A server still waiting in receive is released by the channel destroy.
+     * It may still be reading s.chid.
+     */
+    destroyed = have_server && !atomic_load(&s.received);
+    if (destroyed)
+        (void) channel_destroy(s.chid);
+    set_flag(&s.go);
+    if (have_server)
+        (void) pthread_join(server, NULL);
+    if (have_client)
+        (void) pthread_join(client, NULL);
+    if (armed) {
+        snprintf(detail, sizeof detail,
+                 "received at %d, %d with the spinner running (want %d), "
+                 "client errno %d, receipt seen %d, client done seen %d, "
+                 "spinner watchdog %d",
+                 s.prio_recv, during, s.base, c.err, received, done,
+                 spin.watchdog);
+        check(!spin.watchdog && c.rc == -1 && c.err == ETIMEDOUT &&
+                  s.prio_recv == c.prio && during == s.base,
+              "prio loan: a REPLY timeout under a busy thread ends the loan",
+              detail);
+    }
+out:
+    chan_close(destroyed ? -1 : s.chid, coid);
+    (void) test_pin_mask(~0U);
+    (void) __sched_set(0, 0, policy, &saved);
 }
 
 int loan_settle_context(void)
@@ -1824,6 +2042,7 @@ void test_prio_loan(void)
     test_reply_depth_bound();
     test_loan_after_client_timeout();
     test_loan_ends_at_msg_current_zero();
+    test_loan_handoff_settles_at_return();
     test_loan_ends_for_blocked_server();
     test_loan_ends_at_failed_msg_current();
     test_pending_loan_after_sender_timeout();

@@ -34,14 +34,19 @@ static int needs_private_copy(const struct mm_map *mm)
  * range makes the copy again (needs_private_copy). A failure here leaves those
  * pages faulting.
  */
-static void private_copy_undo(struct mm_map_head *mh,
+static void private_copy_undo(root_process_t *tmp,
                               uintptr_t start,
                               uintptr_t end,
                               unsigned old_prot)
 {
     struct map_set ms;
     struct mm_map *mm;
-    int split = map_isolate(&ms, mh, start, (end - start) + 1, MI_SPLIT) == EOK;
+    struct mm_map_head *mh = &tmp->map;
+    int split = 0;
+#ifdef CONFIG_DEBUG_INJECT
+    if (!__atomic_exchange_n(&tmp->fail_undo_split, 0, __ATOMIC_RELAXED))
+#endif
+        split = map_isolate(&ms, mh, start, (end - start) + 1, MI_SPLIT) == EOK;
 
     if (!split &&
         map_isolate(&ms, mh, start, (end - start) + 1, MI_NONE) != EOK)
@@ -83,7 +88,7 @@ static void private_copy_undo(struct mm_map_head *mh,
  * coalesce, made by privatize also when it fails, may free another entry of ms,
  * so ms is found again for the request [vaddr, vaddr + len).
  */
-static int private_copy(struct mm_map_head *mh,
+static int private_copy(root_process_t *tmp,
                         struct map_set *ms,
                         struct mm_map **mmp,
                         unsigned old_prot,
@@ -98,10 +103,16 @@ static int private_copy(struct mm_map_head *mh,
 
     memobj_lock(obp);
     r = memory_reference(mmp, start, end, MR_WRITE | MR_TRUNC, ms);
+#ifdef CONFIG_DEBUG_INJECT
+    /* The lock owns the last object reference until the unlock below. */
+    if (r == EOK && obp->hdr.type == OBJECT_MEM_SHARED && obp->hdr.refs == 1 &&
+        !obp->mem.mm.refs && obp->mem.mm.pmem)
+        obp->shmem.private_copy_pid = tmp->pid;
+#endif
     memobj_unlock(obp);
     if (r != EOK)
-        private_copy_undo(mh, start, end, old_prot);
-    if (map_isolate(ms, mh, vaddr, len, MI_NONE) == EOK && ms->first) {
+        private_copy_undo(tmp, start, end, old_prot);
+    if (map_isolate(ms, &tmp->map, vaddr, len, MI_NONE) == EOK && ms->first) {
         ms->flags = MI_SPLIT; /* coalesce the result at the end */
         return r;
     }
@@ -173,7 +184,7 @@ int as_mprotect(pid_t pid,
                      * below is owed here.
                      */
                     deferred = 0;
-                    r = private_copy(&tmp->map, &ms, &mm, old, vaddr, len);
+                    r = private_copy(tmp, &ms, &mm, old, vaddr, len);
 
                     /* No memory for the copy is EAGAIN for mprotect: ENOMEM
                      * would say the range is not mapped.

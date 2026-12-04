@@ -161,6 +161,95 @@ p99-ns: 829700
 histogram-artifact: artifacts/rt/qemu-virt-tracelogger-irq.irq.csv
 ```
 
+On 2026-12-03, two four-hart QEMU boots compared a baseline kernel with a
+candidate that checks for deferred priority work before returning to
+user mode from an IRQ or a fast syscall. Both ran
+`CPUS=4 scripts/qemu-regress.sh --mode tracelogger-irq --keep-logs`.
+Each completed 50 RTC alarms with zero early wakes and zero timeouts.
+The trace decoder paired 49 IRQ claims with IST dispatches in each boot and
+reported one unmatched claim and one unmatched dispatch in each.
+
+| Kernel | Alarm seed | Wake p50 / max (µs) | IRQ claim to IST dispatch p50 / max (µs) |
+| --- | ---: | ---: | ---: |
+| Baseline | 1796282726773555493 | 462.242 / 4,851.142 | 2,935.2 / 22,059.4 |
+| Both return checks | 1796282937421699977 | 384.482 / 8,482.099 | 2,768.4 / 26,311.8 |
+
+Both reported p50s fell and both maxima rose in this pair. With one boot per
+kernel, different alarm sequences and a heavily loaded host, these samples
+leave the effect of the change on IRQ latency unresolved.
+
+Three further four-hart pairs used a common initramfs and identical alarm
+delays within each pair. Each boot completed all 50 alarms and yielded 49
+paired IRQ spans. The baseline ran first in each pair. Times are in ms.
+For the 50 wakes, this table averages the two middle samples. The guest
+wake p50 in the preceding table uses the upper middle sample.
+
+| Seed | Wake median / max, baseline | Wake median / max, candidate | IRQ claim to IST dispatch median / max, baseline | IRQ claim to IST dispatch median / max, candidate |
+| ---: | ---: | ---: | ---: | ---: |
+| 162001 | 0.4262 / 8.8964 | 0.4480 / 7.6255 | 2.7693 / 19.4364 | 2.9397 / 18.4812 |
+| 162002 | 0.4164 / 5.2189 | 0.4663 / 14.3596 | 2.9896 / 95.5607 | 2.9781 / 15.6194 |
+| 162003 | 0.4354 / 10.7833 | 0.4444 / 6.9813 | 2.7617 / 16.2628 | 2.9142 / 30.7001 |
+
+Candidate wake medians rose by 21.8, 49.9 and 8.9 µs, respectively.
+The IRQ-span medians moved in both directions. Fixed run order and shared
+host scheduling (load averages of 97–100 at launch) limit attribution.
+
+A second series ran both orders for each seed on the same images. The table
+gives the candidate median minus the baseline median in µs. Each of the
+12 fresh boots completed 50 alarms and yielded 49 paired IRQ spans. All
+four boots for a given seed used the same 50 requested delays.
+
+| Seed | Wake, baseline first | Wake, candidate first | IRQ span, baseline first | IRQ span, candidate first |
+| ---: | ---: | ---: | ---: | ---: |
+| 162001 | +5.5 | +41.8 | −2,067.4 | +23.2 |
+| 162002 | −9.7 | −36.8 | +19.5 | −22.4 |
+| 162003 | −34.5 | +25.4 | +596.7 | +769.4 |
+
+The wake-median difference changed sign with run order for seed 162003.
+Each seed and order has one pair on a shared host, so the effect of the
+return checks on wake latency remains unresolved.
+
+In a separate four-hart experiment, a passive observer timed each successful
+`MsgCurrent` handoff from queueing the server's priority update to completing
+it. A custom guest selector ran the VFS name-unlink detach and opener checks.
+Each kernel ran ten boots with the same initramfs and 90-second timeout, first
+the baseline, then IRQ-only, then both checks. All three builds configured
+a 1 ms initial scheduling tick.
+
+| Return sites checked | Completed boots | Completed boots with zero handoffs | Handoffs timed | Handoffs over 1 ms | Maximum enqueue to settle (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 10 | 2 | 16 | 1 | 2,422.3 |
+| User IRQ | 8 | 2 | 18 | 2 | 45,819.4 |
+| User IRQ and fast syscall | 8 | 1 | 17 | 0 | 327.5 |
+
+For the one baseline handoff over 1 ms, 2,360.7 µs elapsed before the
+direct IRQ return decision and 61.6 µs from that decision to settlement.
+The two IRQ-only overruns took 45,819.4 and 38,239.1 µs from enqueue to
+settlement. In both cases the observer recorded only a fast syscall return
+on the matching frame before the kernel took the update off the queue.
+
+In completed boots, all 18 IRQ-only handoffs used the fast syscall return.
+All 17 observed handoffs with both checks used syscall dispatch and settled
+within one tick. The observer recorded a pending flag on IRQ return in four
+of 16 baseline handoffs and zero of 35 handoffs on the modified kernels.
+Two boots of each modified kernel timed out before the observer dump.
+Their cause and settle latencies are unknown. A subsequent exploratory
+RTC boot per kernel completed all 50 alarms; these boots used different
+seeds and are excluded from the matched-seed comparison.
+
+On 2026-12-04, `syscall_testing --prio-busy-return` (a debug-inject lane
+stage) timed the other case: a client leaves REPLY by timeout while a FIFO
+thread spins in user mode on the boot hart, and the interrupt that finds the
+server's settle queued returns as that thread's frame. The sampled return is
+decided without the preemption request, so only the pending-settle check can
+send it to the dispatcher. Sixty four-hart multi-threaded TCG boots each took
+the sample, dispatched and settled, 0.9 to 17.8 ms after the queueing (median
+1.8 ms, 7 within the 1 ms tick, host load average 38 to 60). Three
+single-threaded boots with `-icount shift=1,sleep=off`, which changes the
+guest clock model as well as the threading, settled in 6.8, 6.8 and 44.2 µs,
+all within the tick. The pair does not isolate what makes up the
+multi-threaded delays. These are QEMU observations, not a hardware bound.
+
 IRQ wake-latency measurement method (Q26). The two IRQ fixtures, `irq-notify` and
 `irq-latency`, share `tests/userland/rt-latency/rtc-probe.h`. Every attempt programs
 the goldfish-rtc alarm a seeded uniform delay in [1, 10] ms ahead (xorshift64*; the
@@ -682,6 +771,45 @@ reviewed and recorded. The gate is pure static text analysis, so it runs in the
 default make check next to check-lock-rank. Check: make check-preempt-inventory.
 The current tree classifies 141 loops (73 bounded, 9 checkpointed, 59 irqoff).
 
+### Stop-request lock hold
+
+On each of three four-hart QEMU boots, a process issued 32
+`ONE_THREAD_HOLD` / `ONE_THREAD_CONT` pairs to a peer that waited on a
+semaphore for release. Every request succeeded and each peer joined.
+A diagnostic build recorded the existing outermost `irqoff_open` and
+`irqoff_close` timestamp difference for the tagged acquisitions in
+`thread_stop_request`. The tag is inside the interval. The diagnostic
+logged after unlock, which is also where an optional reschedule IPI is
+sent. The probe did not record IPI delivery.
+
+| Boot | 1-tick difference | 2-tick difference |
+| --- | ---: | ---: |
+| 1 | 14 | 18 |
+| 2 | 19 | 13 |
+| 3 | 11 | 21 |
+
+The largest observed difference was two ticks on a 10 MHz guest clock.
+Quantization permits an interval approaching 0.3 µs for that reading.
+Acquisition spin occurs before the opening timestamp. The workload
+did not exercise deliberate contention or measure spin time, so these
+figures do not bound total interrupts-off latency.
+
+A local evidence directory, not in the tree, contains
+the diagnostic diff (`instr.patch`), guest source (`hold.c`), runner
+(`run.py`), binary hashes and serial logs. An initial guest binary exited
+with status 139 before recording a sample. The table uses the three
+subsequent boots of the rebuilt binary (`native-1.log` through `native-3.log`).
+
+```perf-evidence
+claim: all 96 tagged requests produced a timestamp difference of one or two guest ticks
+metric: outermost stop-request lock interval measured by the existing irqoff hooks, excluding acquisition spin
+command: from the evidence directory, python3 run.py rerun.log boots the instrumented image on host CPUs 4–7 and executes stop-hold
+config: fc5ec796 with instr.patch, CONFIG_INSTRUMENTATION=y, guest roottask build bdc3a9d69760-d, CPUS=4 EMU_ICOUNT=1, RV64 single-thread TCG
+baseline: stop_one_thread on fc5ec796 published the request without taking thread_stop_slock
+result: 44 one-tick and 52 two-tick differences, zero failed requests in the three measured boots
+rollback-threshold: no absolute hardware threshold specified for this hold
+```
+
 ### Teardown span against the process table
 
 Two teardown phases used to walk a global table. Destroying a capability-gated
@@ -781,14 +909,88 @@ p99-ns: 2200
 histogram-artifact: build/lkl-logs/rt-check-instr-1.log.rt-budget.md
 ```
 
+### Page-table holds per 2 MiB region
+
+Roottask changes a process's page tables through `__KSYS_PRIV_MANIPULATE`,
+which holds the global `as_slock` with interrupts off. A call used to cover the
+whole range it was given, so a 64 MiB mmap was one hold for the whole walk.
+Roottask now issues one call per 2 MiB region (`PTE_OP_PREEMPT` in
+`servers/roottask/mem/mm-pte.c`) and the kernel refuses a call that crosses one
+(`kernel/ext/manipulate.c`), so one hold covers at most 512 leaf entries. The
+page tables a call needs are counted under the lock, allocated with it dropped,
+and installed under it; the count is a hold of its own (PREALLOC). A change
+that needs a remote flush targets only the harts running the address space.
+
+Under `CONFIG_INSTRUMENTATION` the kernel times every hold by operation and
+`/bin/pte-span` reads the maxima through `RTMUX_TCTL_PTE_SPAN` in the rt-check
+sequence: five rounds of mapping and unmapping 64 MiB of anonymous memory while
+a thread above it sleeps 1 ms at a time and records how late it wakes. The
+probe fails if any call covered more than 2 MiB or a round mapped less than
+64 MiB; `scripts/rt-trace-budget.py --pte-span-log` checks the verdict line
+again before it writes the blocks below. On a kernel without the counters the
+probe prints SKIP.
+
+Measured with rt-check-instr at CPUS=4 on a local host running other guests
+(load average 37 to 43): the longest MAP hold was 39.6 us and the longest
+UNMAP hold 110.6 us over 160 calls each, every call 2 MiB at most. A second
+run under heavier load (load average 47) gave 554.9 us and 61.5 us. The
+waker's lateness, 14.1 ms and 29.6 ms, is more than fifty times the longest
+hold of its run and tracks the host load rather than the holds. The tree before this change
+has no counters, so there is no before figure; its one hold per range grew
+with the range. These are QEMU TCG figures and no `budget-ns` is asserted.
+No PREALLOC hold was recorded: the probe's tables survive from its first
+round, so no call needed a new one.
+
+```rt-budget
+class: pte span, as_slock hold of one MAP call, 64 MiB mmap
+command: scripts/qemu-regress.sh --mode rt-check-instr --timeout 2400 --keep-logs
+config-hash: sha256:9ac375ca5bc53ce8405e903d13f1d5dda726c15e4055006bbf641f38b1c986f5
+target: qemu-system-riscv64 11.0.0 virt, 4 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: eabcea67 plus this change
+samples: 160
+max-ns: 39600
+p99-ns: 39600
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.pte-span.rt-budget.md
+```
+
+```rt-budget
+class: pte span, as_slock hold of one UNMAP call, 64 MiB munmap
+command: scripts/qemu-regress.sh --mode rt-check-instr --timeout 2400 --keep-logs
+config-hash: sha256:9ac375ca5bc53ce8405e903d13f1d5dda726c15e4055006bbf641f38b1c986f5
+target: qemu-system-riscv64 11.0.0 virt, 4 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: eabcea67 plus this change
+samples: 160
+max-ns: 110600
+p99-ns: 110600
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.pte-span.rt-budget.md
+```
+
+```rt-budget
+class: pte span, 1 ms waker lateness over a 64 MiB mmap, munmap
+command: scripts/qemu-regress.sh --mode rt-check-instr --timeout 2400 --keep-logs
+config-hash: sha256:9ac375ca5bc53ce8405e903d13f1d5dda726c15e4055006bbf641f38b1c986f5
+target: qemu-system-riscv64 11.0.0 virt, 4 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: eabcea67 plus this change
+samples: 9437
+max-ns: 14103300
+p99-ns: 14103300
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.pte-span.rt-budget.md
+```
+
 The pending-send lend (`channel_lend_pending`, run when a message send or a
 notification queues with no receiver waiting, and by a priority walk that
 reaches a SEND-blocked thread) walks the channel process's thread vector
 under the process's `vec_slock`, at most 32 slots per hold, until it finds a
 thread that last received on the channel; for that thread it takes the
-channel's lock to raise the loan against the queue head. The two locks are
-never held together. The total work grows with the process's thread count,
-but each lock hold is bounded: a 32-slot scan, or a few loads and stores under
+channel's lock to raise the loan against the current pending priority. The
+two locks are never held together. The total work grows with the process's
+thread count, but each lock hold is bounded: a 32-slot scan, or a few loads and stores under
 the channel lock. As in the measurement method above, the spin to acquire
 either lock, which also runs with interrupts disabled, is not part of that
 bound. The message send used to make this walk with no lock held. Not
@@ -822,12 +1024,15 @@ for it (the `vector_grow`, `vector_add_grow` and `interrupt_attach_commit`
 loops are `peer_dependent` in scripts/preempt-inventory.txt; the other callers
 retry with a backward goto, which that inventory does not scan). The host test
 tests/host/test-kernel-vector.c fails if the allocator is called with the
-vector's lock held. Other allocations under these locks are not covered:
-channel create still takes its channel from the soul pool under the vector's
-lock, and connect attach its connection under both processes' `vec_slock`, and
-an empty pool grows through the allocator there. Not separately measured; it
-shows in the interrupts-off windows measured above as part of whichever lock
-class the vector's lock belongs to.
+vector's lock held. The souls are taken before the locks too: channel create
+takes its channel from the soul pool before `chvec_lock`, and connect attach
+takes its connection (and, for a channel that wants disconnect notices, the
+notice reservation) before both processes' `vec_slock`, dropping the locks and
+starting again when it finds it needs one it lacks. An empty pool therefore
+grows through the allocator with no vector lock held; the `--attach-souls`
+debug-inject stage reports the kspinlock depth at that grow (0) for both pools.
+A soul taken for an attempt that then fails is returned after the locks are
+dropped.
 
 ### Notification REPLACE and IF_UNIQUE walk
 
@@ -2368,6 +2573,68 @@ No measurement block is recorded for this path: the rt-abuse lane is the
 regression check that it adds no deadline misses, and on the loaded reference
 host its maxima moved by more between runs of one tree than between the trees
 with and without the copier.
+
+### Matcher scan with 64 parked receivers and 64 queued senders
+
+The fixture parks 64 notification-only receivers on one channel, 32 with a
+message-info buffer. They cannot accept the 63 ordinary one-byte sends
+queued on that channel. In each of 32 rounds, the controller queues the 64th
+send, triggering one scan, then its 20 ms send timeout removes it. At the measured revision each scan
+walked the receive queue once and the send queue twice. With origin info stored
+in forwarded notifications, both halves of this fixture now share one receiver
+class and require one send-queue walk.
+
+The probe reads the time CSR immediately before `match_pick_locked` and on
+its `MATCH_STOP` return while holding `chp->lock`. After the second read it
+checks both queue lengths, endpoint states, claim flags, connections and
+receiver classes under the lock. It logs the sample after unlocking.
+At 10 MHz the 32 qualified scans had a minimum of 9,200 ns, a nearest-rank
+p50 of 17,500 ns and a p99 and maximum of 19,600 ns. These timings cover a
+single no-pair scan at the stated depths on one QEMU hart. Successful
+deliveries take other paths, and the outer matcher loop is `peer_dependent`.
+
+From the checkpoint root, verify the archived samples and create a disposable
+tree at the measured revision. The original run used xPack riscv-none-elf-gcc
+15.2.0. The patch includes the kernel probe, guest fixture and build wiring.
+The instrumented lane enables `CONFIG_INSTRUMENTATION=y`.
+
+```sh
+evidence="$PWD/tests/rt-budgets"
+python3 "$evidence/matcher-pass.py" "$evidence/matcher-pass-samples.txt"
+work=$(mktemp -d)
+git clone --quiet --no-checkout . "$work"
+cd "$work"
+git checkout --quiet --detach 35ce062938a6432bc83a2264b8adea26978be458
+git apply "$evidence/matcher-pass.patch"
+make defconfig
+CPUS=1 scripts/qemu-regress.sh --mode rt-check-instr --timeout 900 --keep-logs
+```
+
+Verify the saved guest log from the same directory, independently of the lane exit status.
+
+```sh
+python3 "$evidence/matcher-pass.py" build/lkl-logs/rt-check-instr-1.log
+```
+
+The recorded guest completed the matcher fixture, then reported
+`ipc-roundtrip: iov-steps FAIL` later in the same log. On the control kernel
+at the same revision, the identical fixture initramfs also printed
+`matcher-pass: rounds=32 PASS`, but the verifier rejected the log with zero
+qualified samples.
+
+```rt-budget
+class: matcher no-pair scan, 64 notification receivers and 64 buffered senders
+command: CPUS=1 scripts/qemu-regress.sh --mode rt-check-instr --timeout 900 --keep-logs
+config-hash: sha256:e5ed68c8be86530e33198a242ec7f41eddf64b167dea5586da0f192765e084fa
+target: qemu-system-riscv64 11.0.0 virt, 1 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default), OpenSBI v1.7
+kernel-git-sha: 35ce062938a6432bc83a2264b8adea26978be458 plus measurement-only fastmsg instrumentation
+samples: 32
+max-ns: 19600
+p99-ns: 19600
+histogram-artifact: tests/rt-budgets/matcher-pass-samples.txt
+```
 
 ### LKL Path (Non-Realtime)
 
@@ -4686,6 +4953,14 @@ sources grew its bss by 275 pages and its private count to 943, while the
 count beyond the writable segments stayed at 247 on both builds (668 - 421 and
 943 - 696 pages).
 
+`libc.so` is linked with `-z separate-loadable-segments`, which starts its
+writable data and bss on a page boundary (`lib/libc/Makefile`). Packed, they
+started at the offset the preceding sections left in the file, and 19.9 KiB of
+them spanned five or six pages according to that offset: a build whose text and
+read-only data had grown, with the data and bss 8 bytes larger, held 248
+private pages beyond its executable's writable segments instead of 247 or
+fewer, and failed the gate.
+
 ```perf-evidence
 claim: the read-only pages of a process's images are shared with every other process running them instead of copied into each
 metric: memory: text pages a child adds (its read-only PT_LOAD pages whose physical page the parent running the same images lacks, of 8 children x 292), private resident pages of one child (DEVCTL_PROC_PAGEDATA, anonymous mappings), pa.free_bytes drop per child
@@ -4924,3 +5199,316 @@ rollback-threshold: a raw mutex figure at or above the baseline 3640 ns, or a se
 The lock windows these paths keep are in `scripts/preempt-inventory.txt`
 (`kernel/sync/wait.c`); the PI loan update bound, 512 list steps under
 `sync_pi_slock`, is derived in `docs/pi-pc-design.md` "Exit Paths".
+
+### Timer vector scan on thread exit
+
+`syscall_testing --timer-exit-scan` joins 100 workers in each of three
+conditions. The first group exits before the process creates any timers. For
+the other groups the main thread creates 48 timers, retains every fourth
+timer, and arms all 12 for one hour. Workers in the last group rearm one of
+those timers on themselves before exiting. Each group checks that all the
+retained timers are still armed.
+
+The measurement starts after the exiting thread releases the process vector
+lock following the heir election. It ends before the handover injection hook
+and the handler drain. The probe reads guest `rdcycle`, counts visited slots
+and successful holds, and prints after the second counter read. Each held
+timer takes one wheel lock in the scan. On the candidate each non-final exit
+also takes one wheel lock to test its target count.
+
+| Exit condition | Vector extent | Live timers | Slots visited, baseline / candidate | Wheel locks, baseline / candidate | Baseline p99 / max cycles | Candidate p99 / max cycles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Empty | 0 | 0 | 0 / 0 | 0 / 1 | 20 / 20 | 104 / 104 |
+| All target sibling | 59 | 12 | 59 / 0 | 12 / 1 | 12014 / 12014 | 104 / 104 |
+| One targets exiting worker | 59 | 12 | 59 / 59 | 12 / 13 | 12024 / 12024 | 12108 / 12108 |
+
+To repeat the measurement, use disposable trees for baseline `3150b44f` and
+the candidate. From each tree root, pipe the candidate's
+`tests/rt-budgets/timer-exit-probe.py` output to `git apply`, then run
+`make defconfig && make -j`. From the candidate tree run the following command
+once per instrumented kernel with `EMU_KERNEL` set to its absolute
+`build/arch/riscv/rtmux-kernel` path. Use the same candidate initramfs both
+times and save each serial transcript.
+
+```sh
+CPUS=1 EMU_QEMU_OPTS='-icount shift=1,sleep=off -accel tcg,thread=single' scripts/emu.sh
+```
+
+At the guest shell run `syscall_testing --timer-target-lifecycle`, then
+`syscall_testing --timer-exit-scan`. Run the probe script on the host with
+`baseline <log>` or `candidate <log>` to verify the scan shapes and
+report nearest-rank p99 and maximum cycles. In the lifecycle test, the worker
+that disarmed, expired and deleted timers visited 8 slots on baseline and
+0 on candidate. The worker leaving a periodic timer visited 8 slots on both
+and its heir received the next notification.
+
+```perf-evidence
+claim: a non-final thread exit skips the process timer vector when all active timers target a sibling
+metric: guest rdcycle delta for the decision and walk, 100 exits per row, including the probe's slot and hold counts
+command: syscall_testing --timer-exit-scan under the timer-exit-probe.py measurement patch
+config: QEMU 11.0.0 virt, bundled OpenSBI, hart 0 only, single-thread TCG icount shift=1 sleep=off, full profile, debug injection disabled, xPack GCC 15.2.0
+baseline: 3150b44f visited 59 slots, 12014 cycles p99 in the sibling-only case
+result: the candidate visited 0 slots, 104 cycles p99 in the sibling-only case
+rollback-threshold: a sibling-only slot visit or a p99 at or above the baseline with the same fixture and instruction clock invalidates this claim
+```
+
+### Process exit with 16 threads
+
+`teardown-span --teardown-span` holds 15 requests on a surviving parent's
+UNBLOCK channel. The target's main thread and 14 workers each send once. The
+libc listener brings the count to 16. The parent checks the count with
+DEVCTL_PROC_INFO, sends SIGKILL and verifies the reap. The kernel recorded
+16 active threads and 16 occupied slots at entry for every target PID.
+
+| Kernel span | Baseline eabcea67 median | Candidate 5eddd610 median | Change | Investigation threshold |
+| --- | ---: | ---: | ---: | ---: |
+| `exit_destroy_threads(prp, NULL)`, 16 threads, 15 reply waiters | 908.2 µs | 1133.0 µs | +24.75% | >10% |
+
+The scratch probe reads the 10 MHz guest timebase at the process-exit call
+site immediately before and after the function. All 72 targets, including
+warm-ups, completed in one call. Each revision contributes 11 measured exits
+from each of three fresh boots after dropping the first exit per boot. Boot
+medians were 898.9, 908.3 and 945.7 µs on baseline and 1133.1, 1133.0 and
+1133.0 µs on the candidate. This interval excludes spawning, signaling,
+roottask retry delays, serial reporting and parent reap.
+
+Separate attribution builds recorded 15 second-pass stamps per target on
+both revisions. The explicit fallback `intrevent_flush` ran zero times on
+baseline and 15 times on the candidate. Across 14 measured candidate targets
+the sum of its 15 timed calls had median 0.65 µs and range
+0.3–63 µs (100 ns clock resolution). The +24.75% is elapsed virtual time
+for the whole revision comparison. The flush timings alone do not establish
+how much a shared drain would recover. No extra IRQ load or user timers were
+configured.
+
+```perf-evidence
+claim: the 16-thread process-exit median crossed the threshold for investigating drain batching on the measured RV64 guest
+metric: pooled median elapsed guest time in exit_destroy_threads across 33 targets per revision
+command: teardown-span --teardown-span with the disposable call-site probe on eabcea67 and 5eddd610
+config: QEMU 11.0.0 virt, bundled OpenSBI 1.7, 4 harts, 256 MiB, single-thread TCG icount shift=1 sleep=off, RTC clock=vm, common candidate initramfs, xPack GCC 15.2.0, full SMP config, debug injection off
+baseline: 908.2 us at eabcea67
+result: 1133.0 us at 5eddd610 (+24.75%); raw PID-matched logs and replay kept outside the tree
+rollback-threshold: investigate batching if the whole-function median grows by more than 10% under the matched settings
+```
+
+### Cost of retrying the 16-thread exit after batching
+
+A second comparison used ccd0aa8f for both builds. The candidate also
+applied the drain batching patch (SHA-256 prefix `1cd4e1daec70`). Both
+kernels were instrumented to timestamp each exit call and count handler
+drains. Both used the same saved guest image from the measurement launcher's
+`tip/build/initramfs.cpio` (SHA-256
+`d3ec3c74f62e3f8840c6efb15130ff613365a40da1c18b924c2515e679cbddd7`).
+All six boots report roottask build ID `bdc3a9d69760-d` in that image
+and kernel build ID `ccd0aa8f0098-d`. On each of three fresh four-hart boots
+per kernel, the guest ran `teardown-span --teardown-span` 12 times under
+single-thread TCG with instruction counting. Each target had 16 threads
+and 15 reply waiters. Dropping the first exit of each boot left 33
+samples per build. Each row reports a separately pooled median.
+
+| Per-exit measurement | ccd0aa8f | With drain batching |
+| --- | ---: | ---: |
+| First entry to final return | 1,096.3 µs | 1,850.3 µs |
+| Time inside the teardown calls | 1,096.2 µs | 825.5 µs |
+| Time between calls | 0 µs | 1,024.7 µs |
+| Calls / handler drains | 1 / 16 | 2 / 1 |
+
+Every retained candidate exit used one drain. The interval between its
+two calls outweighed the reduction in time inside the calls. The 68.8%
+increase from first entry to final return crosses the 10% investigation
+threshold for that elapsed interval. Time inside the calls fell 24.7%. These
+runs leave open the case of a self-reaper that entered a private drain
+before terminal batching began.
+
+The original launcher, six serial logs and input hashes are in the local
+evidence directory, not in the tree. Each log
+identifies the hart count, timer frequency and the thread and waiter
+counts for all 12 targets. The per-PID records include warmups, marked `retained=0`, and use
+10 MHz clock ticks (0.1 µs per tick). [Exit samples](../tests/rt-budgets/exit-batch-samples.csv)
+
+```perf-evidence
+claim: batching reduced observed handler drains but increased median first-entry-to-final-return time in the matched 16-thread exit workload
+metric: independently pooled medians over 33 retained exits per kernel
+command: teardown-span --teardown-span, 12 targets per boot, 3 boots per kernel
+config: both .config SHA-256 9ac375ca5bc53ce8405e903d13f1d5dda726c15e4055006bbf641f38b1c986f5, debug injection off, RV64 QEMU virt, OpenSBI 1.7, 4 harts, 256 MiB, single-thread TCG icount shift=1 sleep=off, RTC clock=vm, 10 MHz guest timebase
+baseline: instrumented ccd0aa8f, 1096.3 us elapsed, 16 drains
+result: instrumented ccd0aa8f with patch 1cd4e1daec70, 1850.3 us elapsed, one drain; per-PID data in tests/rt-budgets/exit-batch-samples.csv
+rollback-threshold: investigate batching and retry time above 10% median elapsed growth on the matched workload
+```
+
+### When the final thread staged during the retry interval
+
+A follow-up on the same batching candidate timestamped the owner's incomplete
+batch check and the publication of the final staged thread under the thread
+vector lock. Three fresh four-hart boots each ran the same 16-thread workload
+12 times. The first exit per boot was excluded. All 33 retained exits had
+15 of 16 slots staged at the first check. In each case the final thread
+staged itself between the first kernel handler's end timestamp and the
+second handler's entry timestamp. The end timestamp precedes the return
+to roottask. Each exit took two calls and one handler drain.
+
+| Interval | Minimum | Median | Maximum |
+| --- | ---: | ---: | ---: |
+| First handler end to final thread staged | 7.6 µs | 9.9 µs | 25.7 µs |
+| Final thread staged to second handler entry | 998.9 µs | 1,014.8 µs | 1,039.0 µs |
+| First handler end to second handler entry | 1,021.9 µs | 1,024.7 µs | 1,052.3 µs |
+
+Each row summarizes the same 33 exits independently. The second call came
+about a millisecond after the batch was ready. These timestamps locate the
+delay but do not distinguish roottask sleep from scheduling or dispatch.
+The raw serial logs, per-PID records and decoder are in
+a local directory outside the tree.
+
+```perf-evidence
+claim: in the measured 16-thread exits the last thread staged early in the interval between teardown calls
+metric: first handler end to final staging and final staging to second handler entry, guest ticks at 10 MHz
+command: teardown-span --teardown-span, 12 targets per boot, 3 boots
+config: ccd0aa8f with batching patch 1cd4e1daec70 and diagnostic timestamps, four-hart RV64 single-thread TCG, icount shift=1
+baseline: previous paired candidate measurement, median interval between calls 1024.7 us
+result: 33 retained exits, median 9.9 us to final staging and 1014.8 us from staging to retry
+rollback-threshold: investigate any change that increases median elapsed teardown time by more than 10% on the paired workload
+```
+
+### Waking the retry owner when the batch becomes ready
+
+Three instrumented builds based on fc5ec796 ran the 16-thread exit with
+15 reply waiters. The first used the existing teardown. The second batched
+its drains and kept the 1 ms retry sleep. The third also allowed a separate
+readiness notification to wake the first retry. Before each boot, the controller selected the kernel through
+`EMU_KERNEL` and copied the matching roottask archive to
+`tip/build/initramfs.cpio`. Archive hashes were recorded at build time.
+Only `boot/roottask` differed among archive payloads. No archive hash
+was taken at boot. The controller ran the three builds in rotating order,
+consistent with the serial log completion times. Each boot ran 12 exits.
+Excluding the first exit per boot left 33 per build.
+
+| Per-exit measurement | Existing teardown | Batch and sleep | Batch and readiness wake |
+| --- | ---: | ---: | ---: |
+| First handler entry to final handler end, median | 1,096.3 µs | 1,850.3 µs | 881.1 µs |
+| Time inside teardown calls, median | 1,096.2 µs | 825.5 µs | 834.9 µs |
+| Time between calls, median | 0 µs | 1,024.7 µs | 64.5 µs |
+| Calls / cumulative handler drains per retained process | 1 / 16 | 2 / 1 | 2 / 1 |
+
+The readiness wake shortened the pooled elapsed median by 52.4% relative
+to batching with the sleep. The pooled median was 19.6% lower than existing teardown.
+The existing kernel's elapsed median varied across boots (1,096.2,
+1,096.3 and 591.5 µs). The corresponding readiness-wake medians were
+881.1, 895.0 and 881.1 µs. The third round favoured existing teardown.
+The variation among baseline boot medians exceeded the 10% investigation
+threshold. The existing and batch-and-sleep pooled medians match the
+preceding comparison, from fresh measurements. Each timing row is pooled
+independently. The probe counted instrumented handler drains over each
+fresh target process's lifetime.
+These observations cover ordinary exit on the instruction-counted guest.
+They leave the worst-case latency and the private-reaper admission bound open.
+
+The CSV includes the three warmups per build. Time fields are 10 MHz guest
+ticks. Both decoders, the instrumentation script, build-time image hashes and
+nine serial logs are retained in
+a local directory outside the tree. [Per-exit samples](../tests/rt-budgets/exit-ready-samples.csv)
+
+```perf-evidence
+claim: waking the first retry reduced median elapsed handler time in the measured 16-thread exit
+metric: pooled median elapsed guest time from first kernel handler entry to final handler end, 33 retained exits per build
+command: teardown-span --teardown-span, 12 exits on each of 3 boots per build
+config: fc5ec796, .config SHA-256 9ac375ca5bc53ce8405e903d13f1d5dda726c15e4055006bbf641f38b1c986f5, RV64 QEMU virt, 4 harts, 256 MiB, single-thread TCG icount shift=1 sleep=off, RTC clock=vm, OpenSBI 1.7, debug injection off, 10 MHz clock
+baseline: pooled medians of 1096.3 us with existing teardown and 1850.3 us with drain batching patch 1cd4e1daec70 ported to fc5ec796 (SHA-256 prefix d94e7b23226a)
+result: pooled median 881.1 us with readiness patch (SHA-256 prefix 2e91668454dc) on the batching port, one cumulative handler drain per retained process
+rollback-threshold: investigate an increase over 10% in pooled median elapsed time against existing teardown on the matched workload
+```
+
+### Post-removal cleanup of batched exit and the last-thread notice
+
+The revised candidate keeps the process alive through thread cleanup and
+delivery of the last-thread notice. Each target exited with 16 threads and
+15 reply waiters. On each of three boots per build, the first of 12 exits
+warmed up the guest. The medians below pool the other 33 exits per build.
+
+| Four-hart RV64 build | First handler entry to final handler end, median | Median between calls | Calls / counted drains on each retained exit |
+| --- | ---: | ---: | ---: |
+| Historical baseline eabcea67 | 1,204.7 µs | 0 µs | 1 / 1 |
+| Baseline 6f3e802d | 1,096.2 µs | 0 µs | 1 / 16 |
+| 6f3e802d with cleanup and readiness changes | 897.4 µs | 64.6 µs | 2 / 1 |
+
+All builds used the same probe script, configuration, guest fixture and
+initial disk. Each used its own kernel and roottask. The 6f3e802d baseline
+and candidate boots ran in alternating order by round. The historical
+boots ran afterward. Launch logs include the SHA-256 of the selected
+kernel, initramfs and starting disk for each boot. The two serial decoders
+agreed on all 108 exits, including warmups. The baseline boot medians at 6f3e802d ranged
+from 954.2 to 1,096.3 µs. That spread exceeded 10%. Seven of its 33 exits finished
+below the candidate minimum of 664.0 µs, reaching 591.4 µs at the fastest. The candidate median was 897.4 µs
+on each boot. The earlier 908.2 µs eabcea67 measurement timed the inner
+call on an earlier image and probe. This series times the enclosing handler
+and includes every retry. Each build counted explicit drains in exit,
+thread teardown, IRQ reap and IRQ ownership transfer. The measured counts
+apply to these sites and this workload. The private
+reaper admission case and the worst-case latency remain open.
+[Per-exit samples in 10 MHz guest ticks](../tests/rt-budgets/exit-reap-samples.csv)
+
+```perf-evidence
+claim: the revised cleanup candidate completed ordinary teardown with one counted drain per retained process
+metric: pooled median guest time from first handler entry to final handler end and cumulative counted drains
+command: teardown-span --teardown-span, 12 exits on each of 3 boots per build
+config: RV64 QEMU virt, 4 harts, 256 MiB, single-thread TCG icount shift=1 sleep=off, 10 MHz guest clock, OpenSBI 1.7, RTC clock=vm, debug injection off, .config SHA-256 9ac375ca5bc53ce8405e903d13f1d5dda726c15e4055006bbf641f38b1c986f5
+baseline: eabcea67 1204.7 us and one drain, 6f3e802d 1096.2 us and 16 drains
+result: 6f3e802d plus candidate patch with SHA-256 prefix a48ef52dfe16, 897.4 us and one drain on all 33 retained exits
+rollback-threshold: investigate a pooled median increase over 10% against the interleaved 6f3e802d baseline; report the historical eabcea67 comparison separately
+```
+
+A follow-up candidate patch on 10f6c054 keeps the exit batch open until
+every published creator releases its slot. The guard is part of that
+candidate only and is absent from this tree. In nine fresh boots, the same probe
+measured all three kernels in rotating order. Each boot supplied 11 retained
+exits after one warmup. The elapsed median was 883.6 µs with the creator
+guard, 1,096.3 µs on 6f3e802d and 1,204.7 µs on eabcea67. The guard used
+two handler calls and one counted drain for every retained exit. The guard's
+three boot medians were 897.6, 883.6 and 883.6 µs. The first 6f3e802d boot
+was faster at 591.5 µs. These targets had 15 reply waiters. The workload
+did not exercise a newborn stopped during creation. In the candidate such a
+thread can still leave the batch waiting for roottask's timed retry.
+[Creator-guard samples in 10 MHz guest ticks](../tests/rt-budgets/exit-creator-samples.csv)
+
+```perf-evidence
+claim: the published-creator guard completed ordinary teardown with one counted drain on every retained exit
+metric: first handler entry to final handler end and cumulative counted drains, 33 retained exits per kernel
+command: teardown-span --teardown-span, 12 exits per boot, 3 boots per kernel
+config: RV64 QEMU virt, 4 harts, 256 MiB, single-thread TCG icount shift=1 sleep=off, 10 MHz clock
+baseline: 6f3e802d 1096.3 us and 16 drains, historical eabcea67 1204.7 us and one drain
+result: 10f6c054 plus patch with SHA-256 prefix 8dcad59cba17, 883.6 us and one drain on all 33 retained exits
+rollback-threshold: investigate a pooled median increase over 10% against the interleaved 6f3e802d baseline
+```
+
+### Process exit with 16 threads with a drain per dying thread
+
+Each dying thread of a process exit waits out the interrupt handlers on the
+other harts once, so the 16-thread exit counts 16 drains. The tree at
+8273e9af was compared with the one-drain historical baseline eabcea67 on
+the same probe workload: three fresh boots per build in alternating order,
+12 exits per boot, the first excluded. Both kernels were built with the same
+compiler and `.config`, and each used its own roottask on the same starting
+disk.
+
+| Four-hart RV64 build | First handler entry to final handler end, median | Boot medians | Calls / counted drains on each retained exit |
+| --- | ---: | ---: | ---: |
+| Historical baseline eabcea67 | 1,204.7 µs | 1,204.6, 1,204.7, 1,204.7 µs | 1 / 1 |
+| 8273e9af | 1,094.7 µs | 996.1, 1,096.9, 1,094.7 µs | 1 / 16 |
+
+The median was 9.1% below the historical baseline, so the drains were left
+one per thread: sharing one would not recover a regression that the elapsed
+time does not show. A build of 8273e9af with GCC 14.2.0, run the same way,
+had a median of 856.5 µs on every boot; it is not the matched comparison.
+The workload has 15 reply waiters, no user timers and no extra interrupt
+load, and says nothing about the worst case or about a hart held in a long
+handler, which each drain waits out.
+[Per-exit samples in 10 MHz guest ticks](../tests/rt-budgets/exit-current-samples.csv)
+
+```perf-evidence
+claim: with one handler drain per dying thread the 16-thread process exit was not slower than the one-drain historical baseline
+metric: pooled median guest time from first handler entry to final handler end, 33 retained exits per kernel
+command: teardown-span --teardown-span, 12 exits on each of 3 boots per build, with a disposable handler timestamp and drain count probe
+config: RV64 QEMU 11.0.0 virt, 4 harts, 256 MiB, single-thread TCG icount shift=1 sleep=off, 10 MHz guest clock, debug injection off, .config SHA-256 9ac375ca5bc53ce8405e903d13f1d5dda726c15e4055006bbf641f38b1c986f5, xPack GCC 15.2.0
+baseline: eabcea67 1204.7 us and one drain
+result: 8273e9af 1094.7 us and 16 drains (-9.1%)
+rollback-threshold: share one drain per teardown if the pooled median exceeds the matched eabcea67 median by more than 10%
+```

@@ -55,11 +55,12 @@ void msg_request_answered(thread_t *replier,
 /* A notification forwarded over the remote IPC service (remote_ipc_notify)
  * waits in its sending thread (STATE_NET_SEND, then STATE_NET_REPLY) and lends
  * the server that takes it the notification's priority, kept at the head of its
- * buffer, as a local notification lends its own (while queued it is ordered by
- * its sending thread's priority, and lends no more than that): that priority,
- * or 0 for any other client, which lends its own. Read it while the request is
- * still the client's (under the lock that hands it over): once the wait can
- * end, the buffer is the client's next call's.
+ * buffer, as a local notification lends its own. It lends the same priority
+ * while queued, in delivery order by its sending thread's priority.
+ *
+ * Return it, or 0 for any other client, which lends its own. Read it while the
+ * request is still the client's (under the lock that hands it over): once the
+ * wait can end, the buffer is the client's next call's.
  */
 static inline unsigned msg_client_notify_prio(const thread_t *client)
 {

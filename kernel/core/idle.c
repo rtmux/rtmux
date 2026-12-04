@@ -68,17 +68,14 @@ static void *start_kernel_threads(void *dummy)
  * not set up with a user-space exit hook (typically __my_thread_exit from
  * libc).
  *
- * Idle threads are the canonical case: objects.c creates them with a zeroed
- * TLS, never calls pthread_create on their behalf, and consequently __exitfunc
- * stays NULL. Any child thread that later inherits __exitfunc from valid_thp
- * (see thread_specret in lifecycle.c) would inherit NULL too, and when such a
- * child's top-level entry function returns it dereferences ra=0, causing a
- * silent pc=0 fetch fault.
+ * Idle threads (objects.c creates them with a zeroed TLS, never through
+ * pthread_create) and kernel threads (kernel_thread_create, as their return
+ * address) are the cases: a return from their entry function would otherwise
+ * fetch from pc=0 silently.
  *
- * Pointing the idle thread's __exitfunc at this routine turns that silent crash
- * into a diagnostic one: any thread reaching this path is a bug (entry function
- * shouldn't return without going through __my_thread_exit), so we log who got
- * here and halt.
+ * This routine turns that silent crash into a diagnostic one: any thread
+ * reaching this path is a bug (entry function shouldn't return without going
+ * through __my_thread_exit), so we log who got here and halt.
  */
 void __attribute__((noreturn)) kernel_thread_exit_fallback(void *arg)
 {

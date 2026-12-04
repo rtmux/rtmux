@@ -6,6 +6,7 @@
  */
 
 #include <devctl/common.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/elf.h>
@@ -15,6 +16,8 @@
 #include <time.h>
 #include "mm-internal.h"
 #include "vm-fd-cleaner.h"
+#include "process.h"
+#include "root-process.h"
 
 
 /* Functions to handle mmap'ing of generic files. */
@@ -56,9 +59,17 @@ static unsigned fdmem_object_count;
  */
 static unsigned long fdmem_private_maps;
 static unsigned long fdmem_private_map_msgs;
+/* Stats of mapped files asked for so far (fdmem.stat_seq). */
+static uint64_t fdmem_stat_seq;
 static struct vm_fd_cleaner fdmem_cleaner;
 static path_object_t *fdmem_cleaner_object;
 
+
+/* The place of a file's stat among all of them, taken as it is asked for. */
+static uint64_t vm_fd_stat_ticket(void)
+{
+    return __atomic_add_fetch(&fdmem_stat_seq, 1, __ATOMIC_RELAXED);
+}
 
 #define MMAPFD_CLOSE_WAIT 0x80000000
 #define MMAPFD_CLOSELOCK_MASK 0x7fffffff
@@ -311,24 +322,25 @@ static path_object_t *vm_fd_find(const struct _msg_info *info,
  * creates the OBJECT_MEM_FD object; subsequent accesses reuse the existing one,
  * removing it from the zombie list if present.
  *
- * Returns with the object locked and the as write-locked. Parameters:
+ * Called with no address-space lock held.
+ *
+ * Returns with a clone of the object on success, for vm_fd_adopt. Parameters:
  *   ctp     : I/O service context of the requesting client
- *   prp_pid : pid of the requesting process
- *   prp     : requesting process (kernel-side handle)
  *   mmapp   : the client's mmap request
- *   object  : OUT — receives the locked memory object on success
+ *   object  : OUT — receives the cloned memory object on success
  *   sbuf    : OUT — the file's stat, when *statted says it was taken
- *   statted : OUT — 1 if sbuf holds the stat of the object's file, else 0
+ *   statted : OUT — 1 if sbuf holds the stat of the object's file, 0 if its
+ *             server failed it
+ *   seq     : OUT — the ticket of the request that gave sbuf
  *   msgs    : IN/OUT — raised by each message sent to the file's server
  * Return value: 0 on success, or an errno on failure.
  */
 static int mem_map_fd(ioserv_context_t *ctp,
-                      pid_t prp_pid,
-                      process_t *prp,
                       mem_map_t *mmapp,
                       path_object_t **object,
                       struct stat *sbuf,
                       int *statted,
+                      uint64_t *seq,
                       unsigned *msgs)
 {
     int fd, error;
@@ -340,7 +352,6 @@ static int mem_map_fd(ioserv_context_t *ctp,
     int mount_flags = 0;
     int identified;
     int duplicate = 0;
-    int status;
     int private = (mmapp->i.flags & MAP_TYPE) == MAP_PRIVATE;
     struct _io_mmap_reply reply;
 
@@ -389,6 +400,7 @@ static int mem_map_fd(ioserv_context_t *ctp,
         orig_prot &= ~(unsigned) PROT_WRITE;
     }
     ++*msgs;
+    *seq = vm_fd_stat_ticket(); /* for a reply that identifies the file */
     mmap_fd = io_mmap(&info, fd, ctp, mmapp, prot, &reply);
     if (mmap_fd == -1) {
         switch (errno) {
@@ -398,6 +410,7 @@ static int mem_map_fd(ioserv_context_t *ctp,
             if (!(prot & PROT_WRITE)) {
                 /* try again without forcing PROT_WRITE */
                 ++*msgs;
+                *seq = vm_fd_stat_ticket();
                 mmap_fd = io_mmap(&info, fd, ctp, mmapp, prot, &reply);
             }
             break;
@@ -439,6 +452,7 @@ static int mem_map_fd(ioserv_context_t *ctp,
         *statted = 1;
     } else if (fd == mmap_fd && private) {
         ++*msgs;
+        *seq = vm_fd_stat_ticket();
         *statted = fstat(mmap_fd, sbuf) == 0;
         if (*statted && S_ISREG(sbuf->st_mode) && sbuf->st_ino != 0) {
             ++*msgs;
@@ -518,8 +532,8 @@ static int mem_map_fd(ioserv_context_t *ctp,
 
     /* We have to first unlock the fdmem mutex to avoid deadlocks. The
      * object_done path locks "adp" then "fdmem", so we must take them in the
-     * same order here: drop fdmem, then re-acquire the as write lock below
-     * before locking the object.
+     * same order here: drop fdmem, and let the caller re-acquire the as write
+     * lock before it locks the object.
      */
     path_object_clone(obp);
     pthread_mutex_unlock(&fdmem_mutex);
@@ -532,77 +546,216 @@ static int mem_map_fd(ioserv_context_t *ctp,
         (void) close(mmap_fd);
     }
 
-    /* Have to re-obtain as write lock before locking the object to avoid
-     * deadlocks
+    /* The clone keeps the object, and so its fd, from here on. Let go of the
+     * open hold before anything else can wait: the cleaner waits for it, and
+     * once forced keeps every new open back meanwhile.
      */
-    status = proc_wlock_adp(prp_pid);
-    CRASHCHECK(status == -1);
+    atomic_sub(&fdmem_open_lock, 1);
+    MMAPFD_WAKEUP_CLOSER
 
+    /* A stat the exchange did not give is asked for here, while the caller
+     * still holds no lock.
+     */
+    if (!*statted) {
+        ++*msgs;
+        *seq = vm_fd_stat_ticket();
+        *statted = fstat(obp->fdmem.fd, sbuf) == 0;
+    }
+
+    *object = obp;
+    return (0);
+}
+
+/* Lock the object mem_map_fd resolved, after the address-space lock to avoid
+ * deadlocks, in place of its clone.
+ */
+static void vm_fd_adopt(path_object_t *obp)
+{
     memobj_lock(obp);
     path_object_unclone(obp);
+}
 
-    atomic_sub(&fdmem_open_lock, 1);
 
-    /* wake up closers if any */
-    MMAPFD_WAKEUP_CLOSER *object = obp;
+#ifdef CONFIG_DEBUG_INJECT
+/* The process whose file MAP a test watches for as it takes its lock again, in
+ * the low half, and the status that got in the high half: EBUSY until then.
+ */
+static _Atomic uint64_t vm_fd_watch;
+#define VM_FD_WATCH(pid, result) ((uint64_t) (result) << 32 | (uint32_t) (pid))
 
-    return (0);
+int vm_fd_relocked_query(int arg)
+{
+    uint64_t watch;
+
+    if (arg < 0) {
+        atomic_store(&vm_fd_watch, VM_FD_WATCH(0U - (unsigned) arg, EBUSY));
+        return EOK;
+    }
+    watch = atomic_load(&vm_fd_watch);
+    return (uint32_t) watch == (uint32_t) arg ? (int) (watch >> 32) : EINVAL;
+}
+
+static void vm_fd_relock_seen(pid_t pid, int status)
+{
+    uint64_t unseen = VM_FD_WATCH(pid, EBUSY);
+
+    (void) atomic_compare_exchange_strong(&vm_fd_watch, &unseen,
+                                          VM_FD_WATCH(pid, status));
+}
+#else
+#define vm_fd_relock_seen(pid, status) ((void) 0)
+#endif
+
+/* Take the target's address-space write lock again after talking to a file's
+ * server. The request holds nothing that keeps the target meanwhile: it may
+ * have been killed and reaped, and its slot given to a new process, whose lock
+ * is not this request's to take. A peer's MAP (peer) also checks that the
+ * requester may still change the target, and binds its address space again.
+ *
+ * Return value: EOK with the lock held, or without it, target->prp NULL: ESRCH
+ * when the image of exec generation gen is gone, and for a peer's MAP EPERM
+ * when the requester may no longer change it.
+ */
+static int vm_fd_relock(ioserv_context_t *ctp,
+                        struct vm_map_target *target,
+                        uint32_t gen,
+                        bool peer)
+{
+    pid_t pid = target->pid;
+    int status;
+
+    if (peer) {
+        status = vm_peer_map_relock(ctp->info.pid, pid, &target->prp);
+        if (status == EOK && process_bind(pid) != pid) {
+            proc_unlock_adp(pid);
+            status = ESRCH;
+        }
+
+        /* After an exec the image asked for is gone, whatever the exchange
+         * answered and whether or not the requester may change the new one.
+         */
+        if (status != ESRCH && !proc_slot_image_same(pid, gen)) {
+            if (status == EOK)
+                proc_unlock_adp(pid);
+            status = ESRCH;
+        }
+    } else
+        status = proc_wlock_adp_of(pid, gen);
+    vm_fd_relock_seen(pid, status);
+    if (status != EOK) {
+        target->prp = NULL;
+        return status;
+    }
+
+    /* A test can hold the request here, with the lock it has just taken. */
+    proc_pgrp_window(PGRP_WINDOW_FDMEM_RELOCK);
+    return EOK;
+}
+
+/* Take the file's size, identity and sticky mode from sbuf into obp, which the
+ * caller holds locked.
+ */
+static void vm_fd_apply_stat(path_object_t *obp, const struct stat *sbuf)
+{
+    /* obp->mem.ctime is used here for mtime. */
+    if (obp->fdmem.ino && obp->fdmem.ftime &&
+        obp->fdmem.ftime != sbuf->st_mtime) {
+        size_t osize;
+
+        /* for sticky objects the file is changed, reload the content for all
+         * who share it
+         */
+
+        /* FUTURE: Find a more efficient way of doing this (e.g.
+         * msync(MS_INVALIDATE)).
+         */
+        osize = (size_t) obp->mem.mm.size;
+        (void) root_vm_ops.resize(obp, 0);
+        (void) root_vm_ops.resize(obp, osize);
+        obp->fdmem.ftime = sbuf->st_mtime;
+    } else {
+        obp->fdmem.ino = sbuf->st_ino;
+        obp->fdmem.dev = sbuf->st_dev;
+        obp->fdmem.ftime = sbuf->st_mtime;
+    }
+
+    obp->mem.mm.size = sbuf->st_size;
+
+    /* Sticky while the file's mode says so: a file that has lost S_ISVTX is no
+     * longer kept past its last mapping.
+     */
+    if (sbuf->st_mode & S_ISVTX)
+        obp->mem.mm.flags |= MM_FDMEM_STICKY;
+    else
+        obp->mem.mm.flags &= ~(unsigned) MM_FDMEM_STICKY;
 }
 
 
 /* Open the fd-backed memory object for a (non-anonymous) mmap request.
  *
- * Releases the as lock, resolves the object via mem_map_fd, then validates the
- * underlying file (stat, directory check, inode/dev match) and refreshes its
- * size and stale flags. Sticky files whose mtime changed are reloaded.
- * Parameters:
+ * Releases the as lock, and a peer MAP's process lock, resolves the object via
+ * mem_map_fd, then validates the underlying file (stat, directory check,
+ * inode/dev match) and refreshes its size and stale flags. Sticky files whose
+ * mtime changed are reloaded. Parameters:
  *   ctp     : I/O service context of the requesting client
- *   prp_pid : pid of the requesting process
- *   prp     : requesting process (kernel-side handle)
+ *   target  : the process the MAP is made in
  *   mmapp   : the client's mmap request
  *   obpp    : OUT — receives the locked memory object on success
  *   msgs    : IN/OUT — raised by each message sent to the file's server
  * Return value: 0 on success, or an errno on failure.
  */
 static int vm_open_fd_counted(ioserv_context_t *ctp,
-                              pid_t prp_pid,
-                              process_t *prp,
+                              struct vm_map_target *target,
                               mem_map_t *mmapp,
                               path_object_t **obpp,
                               unsigned *msgs)
 {
-    int fd;
     struct stat sbuf;
     int statted = 0;
     int again = 1;
     int ret;
     path_object_t *obp;
     int status;
+    pid_t pid = target->pid;
+    uint32_t gen = root_proc(pid)->exec_gen;
+    bool peer = target->peer_locked;
+    uint64_t seq;
 
     if (mmapp->i.flags & MAP_ANON) {
         return EINVAL;
     }
 
 again:
-    proc_unlock_adp(prp_pid);
-    ret = mem_map_fd(ctp, prp_pid, prp, mmapp, obpp, &sbuf, &statted, msgs);
-    if (ret != EOK) {
-        /* If mem_map_fd failed, we still haven't re-locked the as, so do it
-         * now.
-         */
-        status = proc_wlock_adp(prp_pid);
-        CRASHCHECK(status == -1);
-        return ret;
-    }
+    /* The server may take as long as it likes: hold nothing the target's exit
+     * needs. A peer's MAP also holds its process lock, which a kill takes.
+     */
+    if (peer)
+        (void) process_bind(0);
+    proc_unlock_adp(pid);
+    vm_map_peer_unlock(target);
+    ret = mem_map_fd(ctp, mmapp, obpp, &sbuf, &statted, &seq, msgs);
+
+    status = vm_fd_relock(ctp, target, gen, peer);
+    if (ret != EOK)
+        return status != EOK ? status : ret;
 
     obp = *obpp;
-    /* Successful lookup means that the object has been locked */
+    vm_fd_adopt(obp);
+    if (status != EOK) {
+        memobj_unlock(obp);
+        return status;
+    }
 
-    fd = obp->fdmem.fd;
+    /* While the lock was dropped an exit may have unmapped the address space
+     * and freed the process, or an exec replaced the image: a mapping made now
+     * would outlive the exit's unmap, or land in an image that never asked.
+     */
+    if (!proc_slot_image_same(pid, gen)) {
+        memobj_unlock(obp);
+        return ESRCH;
+    }
 
-    if (!statted)
-        ++*msgs;
-    if ((!statted && fstat(fd, &sbuf)) || S_ISDIR(sbuf.st_mode)) {
+    if (!statted || S_ISDIR(sbuf.st_mode)) {
         memobj_unlock(obp);
         return ENOTSUP;
     }
@@ -617,37 +770,15 @@ again:
         }
         return ENOTSUP;
     }
-    /* obp->mem.ctime is used here for mtime. */
-    if (obp->fdmem.ino && obp->fdmem.ftime &&
-        obp->fdmem.ftime != sbuf.st_mtime) {
-        size_t osize;
 
-        /* for sticky objects the file is changed, reload the content for all
-         * who share it
-         */
-
-        /* FUTURE: Find a more efficient way of doing this (e.g.
-         * msync(MS_INVALIDATE)).
-         */
-        osize = (size_t) obp->mem.mm.size;
-        (void) root_vm_ops.resize(obp, 0);
-        (void) root_vm_ops.resize(obp, osize);
-        obp->fdmem.ftime = sbuf.st_mtime;
-    } else {
-        obp->fdmem.ino = sbuf.st_ino;
-        obp->fdmem.dev = sbuf.st_dev;
-        obp->fdmem.ftime = sbuf.st_mtime;
-    }
-
-    obp->mem.mm.size = sbuf.st_size;
-
-    /* Sticky while the file's mode says so: a file that has lost S_ISVTX is no
-     * longer kept past its last mapping.
+    /* The stat was taken holding no lock, so a MAP of the same object may have
+     * applied one asked for later already, which this older answer must not
+     * undo.
      */
-    if (sbuf.st_mode & S_ISVTX)
-        obp->mem.mm.flags |= MM_FDMEM_STICKY;
-    else
-        obp->mem.mm.flags &= ~(unsigned) MM_FDMEM_STICKY;
+    if (seq > obp->fdmem.stat_seq) {
+        obp->fdmem.stat_seq = seq;
+        vm_fd_apply_stat(obp, &sbuf);
+    }
 
     return 0;
 }
@@ -656,13 +787,12 @@ again:
  * mmapfd.private_* counters once it is resolved or refused.
  */
 int vm_open_fd(ioserv_context_t *ctp,
-               pid_t prp_pid,
-               process_t *prp,
+               struct vm_map_target *target,
                mem_map_t *mmapp,
                path_object_t **obpp)
 {
     unsigned msgs = 0;
-    int ret = vm_open_fd_counted(ctp, prp_pid, prp, mmapp, obpp, &msgs);
+    int ret = vm_open_fd_counted(ctp, target, mmapp, obpp, &msgs);
 
     if ((mmapp->i.flags & MAP_TYPE) == MAP_PRIVATE &&
         !(mmapp->i.flags & MAP_ANON)) {

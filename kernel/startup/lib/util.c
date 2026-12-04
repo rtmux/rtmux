@@ -22,24 +22,28 @@
  */
 paddr_t getsize(char *str, char **dst)
 {
-    paddr_t v;
-
-    v = strtopaddr(str, &str, 0);
+    unsigned shift = 0;
+    paddr_t v = strtopaddr(str, &str, 0);
 
     switch (*str) {
     case 'G':
     case 'g':
-        v *= 1024UL;
-        fallthrough;
+        shift = 30;
+        break;
     case 'M':
     case 'm':
-        v *= 1024UL;
-        fallthrough;
+        shift = 20;
+        break;
     case 'K':
     case 'k':
-        v *= 1024UL;
-        ++str;
+        shift = 10;
         break;
+    }
+    if (shift) {
+        if (v > ((paddr_t) -1 >> shift))
+            crash("size suffix overflows physical address range");
+        v <<= shift;
+        ++str;
     }
     if (dst)
         *dst = str;

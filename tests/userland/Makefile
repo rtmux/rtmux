@@ -13,11 +13,12 @@ SRCS = main.c timers.c sync.c prio-loan.c printf-test.c stdio-exit.c setjmp-test
        notifications.c vfs.c posix-options.c capgate.c debug-lifetime.c trace-negative.c \
        user-ptr-negative.c serial-unblock.c leak.c native-io-boundaries.c \
        qsort-test.c report.c getopt-test.c env-test.c sysconf-test.c malloc-stats-test.c \
-       pte-partial.c pgrp-races.c exec-swap.c exec-signal.c kill-busy.c kill-slow-reap.c exit-unmap.c reply-claim.c xfer-resume.c cap-step.c rcvid-reuse.c remote-ipc.c reply-fault.c shm-past-end.c sticky-reload.c write-undo.c dup-reopen.c loader-exit.c thread-exit.c conn-teardown.c stack-guard.c crash-storm.c rt-abuse.c shared-text.c soak.c yield-steal.c
+       pte-partial.c pgrp-races.c exec-swap.c exec-signal.c kill-busy.c kill-slow-reap.c exit-unmap.c reply-claim.c xfer-resume.c cap-step.c rcvid-reuse.c remote-ipc.c reply-fault.c shm-past-end.c sticky-reload.c write-undo.c dup-reopen.c loader-exit.c thread-exit.c conn-teardown.c stack-guard.c crash-storm.c rt-abuse.c shared-text.c soak.c memcap-contend.c yield-steal.c
 OBJS = $(SRCS:%.c=$(OBJDIR)/%.o)
 # Single-file helper programs built by the rules below, outside the main binary.
 PROBE_OBJS = $(addprefix $(OBJDIR)/, crypttest.o setuid-probe.o preload-probe.o \
-                                     sync-ignore.o slow-server.o no-syschan.o)
+                                     sync-ignore.o slow-server.o no-syschan.o \
+                                     auxv-probe.o)
 PROG = $(BUILD_BASE)/syscall_testing
 CRYPTTEST = $(BUILD_BASE)/crypttest
 
@@ -43,6 +44,8 @@ endif
 SYNC_IGNORE = $(BUILD_BASE)/sync-ignore
 SLOW_SERVER = $(BUILD_BASE)/slow-server
 NO_SYSCHAN = $(BUILD_BASE)/no-syschan
+AUXV_PROBE = $(BUILD_BASE)/auxv-probe
+AUXV_PROBE_STATIC = $(BUILD_BASE)/auxv-probe-static
 
 PROBE = $(BUILD_BASE)/setuid-probe
 PROBE_PLAIN = $(BUILD_BASE)/setuid-probe-plain
@@ -50,7 +53,7 @@ PROBE_SETGID = $(BUILD_BASE)/setgid-probe
 PRELOAD_PROBE = $(BUILD_BASE)/preload-probe.so
 
 all: $(PROG) $(CRYPTTEST) $(PROBE) $(PROBE_PLAIN) $(PROBE_SETGID) $(PRELOAD_PROBE) \
-     $(SYNC_IGNORE) $(SLOW_SERVER) $(NO_SYSCHAN) \
+     $(SYNC_IGNORE) $(SLOW_SERVER) $(NO_SYSCHAN) $(AUXV_PROBE) $(AUXV_PROBE_STATIC) \
      $(RT_LATENCY_TARGETS) \
      $(LOCK_RANK_STRESS_TARGETS) $(NAMESPACE_ROUNDTRIP_TARGETS)
 
@@ -104,6 +107,19 @@ $(NO_SYSCHAN): $(OBJDIR)/no-syschan.o $(LIBC_SO)
 	$(msg) LD $@
 	$(Q)$(LD) -nostdlib -o $@ $(OBJDIR)/no-syschan.o $(LIBC_SO)
 
+# One source, two images: one with the dynamic linker, one with no interpreter.
+$(AUXV_PROBE): $(OBJDIR)/auxv-probe.o $(CRT0_O) $(LIBC_SO)
+	@mkdir -p $(@D)
+	$(msg) LD $@
+	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $(OBJDIR)/auxv-probe.o $(LIBC_SO)
+
+$(AUXV_PROBE_STATIC): $(OBJDIR)/auxv-probe.o $(CRT0_O) $(LIBC_A)
+	@mkdir -p $(@D)
+	$(msg) LD $@
+	$(Q)$(LD) -nostdlib -static -e auxv_probe_static_start -o $@ $(CRT0_O) \
+	    $(OBJDIR)/auxv-probe.o \
+	    --start-group $(LIBC_A) --end-group
+
 # Each entry is a path under $(BUILD_BASE) to a built binary; the install dst in
 # $(INITRAMFS_DIR)/bin/ is just the basename. crypttest is built but not shipped.
 INSTALL_BIN = syscall_testing \
@@ -113,6 +129,8 @@ INSTALL_BIN = syscall_testing \
               sync-ignore \
               slow-server \
               no-syschan \
+              auxv-probe \
+              auxv-probe-static \
               rt-latency/rt-latency \
               rt-latency/timer-jitter \
               rt-latency/pi-inversion-xfail \
@@ -148,6 +166,7 @@ INSTALL_BIN = syscall_testing \
               rt-latency/ipc-contention \
               rt-latency/ist-drain-load \
               rt-latency/teardown-span \
+              rt-latency/pte-span \
               lock-rank-stress/lock-rank-stress \
               namespace-roundtrip/namespace-roundtrip
 

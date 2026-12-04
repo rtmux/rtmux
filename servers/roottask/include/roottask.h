@@ -18,6 +18,7 @@ int proc_thread_pool_reserve_done(void);
 /* support.c */
 process_t *root_proc_lookup(pid_t pid);
 process_t *root_proc_lock(pid_t pid);
+int root_mutex_init_pi_r(pthread_mutex_t *mutex);
 void root_mutex_init_pi(pthread_mutex_t *mutex);
 
 /* Lock the parent of "child_pid" (the kernel's current parent). The parent's
@@ -101,6 +102,17 @@ int hwres_proc_devno(char *name, dev_t *devno, int minor_request, int flags);
 /* proc-read.c */
 #define PROC_READV_MAX 16 /* buffers one proc_readv call fills */
 ssize_t proc_read(int fd, void *buff, ssize_t nbytes, off64_t off);
+ssize_t proc_read_wait(int fd,
+                       void *buff,
+                       size_t nbytes,
+                       off64_t off,
+                       uint64_t wait_ns);
+ssize_t proc_read_wait_ex(int fd,
+                          void *buff,
+                          size_t nbytes,
+                          off64_t off,
+                          uint64_t wait_ns,
+                          bool *local_expired);
 ssize_t proc_readv(int fd,
                    const iov_t *iov,
                    int niov,

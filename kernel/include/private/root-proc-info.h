@@ -105,14 +105,14 @@ typedef struct root_proc_info {
 } root_proc_info_t;
 
 /* rlimit_settable — the resources setrlimit can change (PROC_SET_RLIMIT):
- * RLIMIT_CPU, enforced by the tick, and RLIMIT_DATA / RLIMIT_AS, enforced by
- * roottask at map time. Shared so roottask's ENOSYS and the kernel's check
- * cannot disagree.
+ * RLIMIT_CPU, enforced by the tick, RLIMIT_DATA / RLIMIT_AS, enforced by
+ * roottask at map time, and RLIMIT_NTHR, enforced by the kernel at thread
+ * creation. Shared so roottask's ENOSYS and the kernel's check cannot disagree.
  */
 static inline int rlimit_settable(int resource)
 {
     return resource == RLIMIT_CPU || resource == RLIMIT_DATA ||
-           resource == RLIMIT_AS;
+           resource == RLIMIT_AS || resource == RLIMIT_NTHR;
 }
 
 /* PROC_SET_RLIMIT payload: install the soft (cur) / hard (max) pair of a

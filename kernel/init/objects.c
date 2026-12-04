@@ -108,6 +108,8 @@ void init_objects()
      */
     kspinlock_init(&global_channel_slock, LOCK_CLASS_PROCVEC,
                    "global_channel_slock");
+    kspinlock_init(&vthread_slock, LOCK_CLASS_PROCVEC, "vthread_slock");
+    vector_set_lock(&vthread_vector, &vthread_slock);
     vector_set_lock(&global_channel_vector, &global_channel_slock);
     kspinlock_init(&channel_gate_slock, LOCK_CLASS_CHAN_GATE,
                    "channel_gate_slock");
@@ -250,7 +252,6 @@ void init_objects()
             thp->runcpu = cpu;
             /* default_runmask stays zero so children inherit the parent. */
             thp->runmask = ~(1U << cpu);
-            thp->last_chid = -1;
             thp->policy = SCHED_RR;
             thp->sched_flags = 0;
             thp->dpp = thp->orig_dpp = dpp;
@@ -279,12 +280,9 @@ void init_objects()
             thp->un.lcl.tls->__tid =
                 (int) (thp->tid + 1); /* tid+1 fits in int */
             /* Give idle threads a sentinel __exitfunc. Idle threads themselves
-             * never exit, but they're the first threads in the process:
-             * prp->valid_thp below is set to the last idle thread, and
-             * thread_specret() in lifecycle.c copies __exitfunc from valid_thp
-             * into any child whose TLS didn't get an explicit hook. Without
-             * this, such children inherit NULL and crash silently at pc=0 when
-             * their entry returns.
+             * never exit: a return from one ends in a diagnostic, not a silent
+             * fault at pc=0. A thread created with no exit function takes its
+             * process's thread_exitfunc (thread_specret), not valid_thp's.
              */
             {
                 extern void kernel_thread_exit_fallback(void *arg);

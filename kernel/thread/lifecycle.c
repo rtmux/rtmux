@@ -34,12 +34,11 @@ static void thread_recycle_reset(thread_t *thp)
     memset(thp, 0, __builtin_offsetof(thread_t, real_priority));
     thp->state = STATE_DEAD;
 
-    /* wake_seq survives recycling; keep its claim closed until the new thread
-     * opens its first lockless wait (thread_wake_open), so a late waker of the
-     * old one cannot claim it.
+    /* wake_seq survives recycling; no lockless wait is open until the new
+     * thread opens its first (thread_wake_open), so a late waker of the old one
+     * claims nothing.
      */
-    __atomic_store_n(&thp->wake_claimed, thread_wake_seq(thp),
-                     __ATOMIC_RELAXED);
+    __atomic_store_n(&thp->wake_token, 0, __ATOMIC_RELAXED);
     thp->reserved_word = 0;
     thp->runcpu = 0;
     thp->internal_flags = 0;
@@ -92,11 +91,11 @@ static void thread_recycle_reset(thread_t *thp)
     memset(&thp->debug_connect, 0, sizeof thp->debug_connect);
     thp->debug_join_tid = 0;
     thp->debug_sync_mutex = 0;
-    thp->last_chid = -1;
     thp->status = NULL;
     thp->req_gen = 0;
     thp->rcv_key = 0;
     thp->timeout = NULL;
+    thp->timer_target_count = 0;
     thp->join = NULL;
     thp->start_time = 0;
     thp->fpudata = NULL;
@@ -764,15 +763,20 @@ static int roottask_stack_alloc(thread_t *thp)
         kspinlock_unlock(&roottask_stack_slock);
         return EOK;
     }
+    const size_t requested = thp->un.lcl.stacksize;
+    const size_t configured = roottask_stack_size;
+    const unsigned empty = roottask_stack_cache == NULL;
     kspinlock_unlock(&roottask_stack_slock);
 
     /* The caller turns this into EAGAIN for whatever needed the thread: say so,
      * or a spawn or mmap fails far from its cause.
      */
     KPRINTF_RATELIMITED(
-        "roottask: no pool stack for a new thread (%u active "
-        "threads)\n",
-        (unsigned) thp->process->num_active_threads);
+        "roottask: no pool stack for a new thread (%u active threads) "
+        "requested=%lu configured=%lu empty=%u size_mismatch=%u\n",
+        (unsigned) thp->process->num_active_threads, (unsigned long) requested,
+        (unsigned long) configured, empty,
+        (unsigned) (configured && requested != configured));
     return EAGAIN;
 }
 
@@ -1123,7 +1127,6 @@ int rdecl kernel_thread_create(void (*entry)(void *),
     thread_init_prio(thp, priority);
     thp->dpp = thp->orig_dpp = kernel_threads_prp->default_dpp;
     thp->runmask = thp->default_runmask = runmask;
-    thp->last_chid = -1;
     thp->flags = RTMUX_FLG_THR_NOMULTISIG | RTMUX_FLG_THR_DETACHED;
     thp->start_time = kernel_threads_prp->start_time;
 
@@ -1230,6 +1233,15 @@ static void thread_wait_state_free(thread_t *thp)
     }
 }
 
+/* Release the admission slot on every failure before the thread is counted. */
+static int thread_create_failed(process_t *prp, int error)
+{
+    kspinlock_lock(&prp->vec_slock);
+    prp->pending_thread_creates--;
+    kspinlock_unlock(&prp->vec_slock);
+    return error;
+}
+
 /* Create a new thread.
  *
  * Allocates and initializes a thread_t (address space, priority, scheduler
@@ -1260,14 +1272,25 @@ int rdecl thread_create(thread_t *act,
     int align;
     unsigned inherit, start;
 
+    /* Reserve before allocation or loader setup. Syscall and SIGEV_THREAD
+     * creates both charge the target until rollback or the active count below.
+     */
+    kspinlock_lock(&prp->vec_slock);
+    if ((ulong_t) prp->num_active_threads + prp->pending_thread_creates >=
+        prp->rlimit_vals_soft[RLIMIT_NTHR]) {
+        kspinlock_unlock(&prp->vec_slock);
+        return EAGAIN;
+    }
+    prp->pending_thread_creates++;
+    kspinlock_unlock(&prp->vec_slock);
+
     /* Allocate a thread object. */
     if (!(thp = object_alloc(prp, &thread_souls))) {
-        return EAGAIN;
+        return thread_create_failed(prp, EAGAIN);
     }
     thread_recycle_reset(thp);
     thp->process = prp;
     thp->type = TYPE_THREAD;
-    thp->last_chid = -1;
     thp->syscall = -1;
     thp->client = 0;
     thp->blocked_on_turnstile = NULL;
@@ -1288,7 +1311,7 @@ int rdecl thread_create(thread_t *act,
 
     if (thread_wait_state_alloc(prp, thp) != ENOERROR) {
         object_free(prp, &thread_souls, thp);
-        return EAGAIN;
+        return thread_create_failed(prp, EAGAIN);
     }
 
     /* Determine the new thread's address space. Three cases:
@@ -1325,7 +1348,7 @@ int rdecl thread_create(thread_t *act,
         if (rc != EOK) {
             thread_wait_state_free(thp);
             object_free(prp, &thread_souls, thp);
-            return rc;
+            return thread_create_failed(prp, rc);
         }
         thp->as_prp = prp;
     } else {
@@ -1337,7 +1360,7 @@ int rdecl thread_create(thread_t *act,
         if (status != EOK) {
             thread_wait_state_free(thp);
             object_free(prp, &thread_souls, thp);
-            return status;
+            return thread_create_failed(prp, status);
         }
     }
 
@@ -1403,7 +1426,7 @@ int rdecl thread_create(thread_t *act,
             (void) thread_set_as_prp(thp, NULL);
             thread_wait_state_free(thp);
             object_free(prp, &thread_souls, thp);
-            return EAGAIN;
+            return thread_create_failed(prp, EAGAIN);
         }
         memset(thp->schedinfo.ss_info, 0, sizeof(*thp->schedinfo.ss_info));
         /* Transfer the inherited attributes across, may be reset later */
@@ -1493,7 +1516,8 @@ retry_add:
          * code POSIX gives it for a thread that cannot be made; a creator in
          * another process (roottask) is told the target is gone.
          */
-        return (tid == -2 && act->process != prp) ? ESRCH : EAGAIN;
+        return thread_create_failed(
+            prp, (tid == -2 && act->process != prp) ? ESRCH : EAGAIN);
     }
     thp->tid = (uint32_t) tid; /* always >= 0 after vector_add succeeds */
 
@@ -1531,7 +1555,7 @@ retry_add:
             }
             thread_wait_state_free(thp);
             thread_soul_free(prp, thp);
-            return r;
+            return thread_create_failed(prp, r);
         }
     }
     /* Figure out the default aligment */
@@ -1593,6 +1617,16 @@ retry_add:
      * exit electing an heir under that lock sees both or neither.
      */
     kspinlock_lock(&prp->vec_slock);
+
+    /* The image's default exit function (thread_exitfunc), set past the last
+     * rollback: only one a thread of the process names for its own thread, as a
+     * creator in another process names an address of its own image.
+     */
+    if (kattr && kattr->exitfunc && act->process == prp &&
+        !prp->thread_exitfunc)
+        __atomic_store_n(&prp->thread_exitfunc, kattr->exitfunc,
+                         __ATOMIC_RELEASE);
+    prp->pending_thread_creates--;
     ITF_SET(thp, RTMUX_ITF_COUNTED);
     __atomic_add_fetch(&prp->num_active_threads, 1, __ATOMIC_ACQ_REL);
     kspinlock_unlock(&prp->vec_slock);
@@ -1665,22 +1699,28 @@ void fpu_drop_claims(thread_t *thp)
     }
 }
 
-/* Whether thp2 may take valid_thp or a process timer from the exiting thread
- * dying: a thread of the process other than dying that is either not STATE_DEAD
- * or one thread_create has counted and not yet run (RTMUX_ITF_COUNTED), which
- * can no longer fail to be made. A thread that has run, or that exits, has the
- * mark cleared under vec_slock, so a dead thread seen marked here, under that
- * lock, makes its own hand-over after this one (the rule interrupt_heir_ok
- * applies to an interrupt attachment). Parameters:
- *   thp2  : a published entry of the process's thread vector
+/* Whether thp may take over what the exiting thread dying held for the process:
+ * valid_thp, a process timer (thread_exit_handover) or a process-wide interrupt
+ * attachment (interrupt_heir_locked). thp is a published entry of the process's
+ * thread vector other than dying that is either not STATE_DEAD, so it has been
+ * readied, or one thread_create has counted and not yet readied
+ * (RTMUX_ITF_COUNTED), which is past the create's last rollback; neither can
+ * still fail to be made. A thread that has run, or that exits, has the mark
+ * cleared under vec_slock, and an exiting thread is STATE_DEAD before it takes
+ * that lock for its own hand-overs, so a thread seen eligible here, under that
+ * lock, makes its own hand-overs after this one and passes on what it takes. An
+ * interrupt that reaches a counted thread before it first waits is kept
+ * pending, as for any IST that is not waiting. The caller holds the process's
+ * vec_slock. Parameters:
+ *   thp   : a published entry of the process's thread vector
  *   dying : the exiting thread
- * Return value: true when thp2 may take it.
+ * Return value: true when thp may take it.
  */
-static bool thread_exit_heir_ok(thread_t *thp2, const thread_t *dying)
+bool rdecl thread_heir_ok(const thread_t *thp, const thread_t *dying)
 {
-    return thp2 != dying &&
-           (thread_state_load_acquire(thp2) != STATE_DEAD ||
-            (__atomic_load_n(&thp2->internal_flags, __ATOMIC_ACQUIRE) &
+    return thp != dying &&
+           (__atomic_load_n(&thp->state, __ATOMIC_ACQUIRE) != STATE_DEAD ||
+            (__atomic_load_n(&thp->internal_flags, __ATOMIC_ACQUIRE) &
              RTMUX_ITF_COUNTED));
 }
 
@@ -1694,9 +1734,9 @@ static bool thread_exit_heir_ok(thread_t *thp2, const thread_t *dying)
  * land in the old copy and be lost. And two threads exiting at once each hand
  * valid_thp on here: an exiting thread is STATE_DEAD before it gets here and
  * loses RTMUX_ITF_COUNTED under the lock, so a thread picked under the lock
- * hands valid_thp on again when it exits itself, and the timer walk, which
- * reads valid_thp under the same lock, passes a timer only to a thread whose
- * own walk is still to come.
+ * hands valid_thp on again when it exits itself. After the election, the wheel
+ * lock orders the target-count check against a sibling passing a timer to the
+ * elected heir. The final exit scans even for timers a sibling holds.
  *
  * Atomic decrement: two threads of this process can get here on different harts
  * (destroy_claim serializes per thread, not per process). This is NOT the "last
@@ -1736,7 +1776,7 @@ void rdecl thread_exit_handover(process_t *prp, thread_t *thp)
                 __atomic_store_n(&prp->valid_thp, thp2, __ATOMIC_RELEASE);
                 break;
             } else if ((thp2 = VECP2(thp2, &prp->threads, i)) &&
-                       thread_exit_heir_ok(thp2, thp)) {
+                       thread_heir_ok(thp2, thp)) {
                 thp3 = thp2;
             }
         }
@@ -1757,15 +1797,17 @@ void rdecl thread_exit_handover(process_t *prp, thread_t *thp)
      * another thread may destroy it meanwhile; the last put frees it here then.
      * The timer's own lock is not taken: this can run on a trap's return path.
      */
-    for (i = 0; i < prp->timers.nentries; ++i) {
-        ktimer_t *tip = timer_hold(prp, i);
+    if (!remaining || timer_thread_has_targets(thp)) {
+        for (i = 0; i < prp->timers.nentries; ++i) {
+            ktimer_t *tip = timer_hold(prp, i);
 
-        if (!tip)
-            continue;
-        timer_exit_handover(tip, prp, thp);
-        timer_put(prp, tip);
+            if (!tip)
+                continue;
+            timer_exit_handover(tip, prp, thp);
+            timer_put(prp, tip);
+        }
     }
-    inject_exit_handed_over(prp);
+    inject_exit_handed_over(prp, thp);
 }
 
 /* The last-thread notification: tell roottask that prp has no thread left, so
@@ -2244,26 +2286,29 @@ void rdecl thread_destroy(thread_t *thp)
         }
 
         /* Release any attached interrupts: the process's own list, not the
-         * global interrupt_vector.
+         * global interrupt_vector. The timers are handed over by now; a detach
+         * that released or moved an entry has drained the handlers on every
+         * hart after both, so only one that changed nothing leaves the flush
+         * below, which waits out a timer or interrupt handler still pointing at
+         * this thread, to do.
          */
+        bool drained = false;
+
         if (prp->flags & RTMUX_FLG_PROC_CHECK_INTR) {
             uint64_t t0 = teardown_span_begin();
 
-            (void) interrupt_detach_owned(prp, thp);
+            drained = interrupt_detach_owned(prp, thp);
             teardown_span_end(t0);
         }
-
-        /* timers/interrupts have been detached, so flush the interrupt queues
-         * to get rid of anything pending that's pointing at this thread
-         */
-        intrevent_flush();
+        if (!drained)
+            intrevent_flush();
 
         /* If requested send a death notification to a channel. */
         if (prp->death_chp &&
             (prp->death_chp->flags & RTMUX_FLG_CHF_THREAD_DEATH)) {
             notification_deliver(prp->death_chp, thp->real_priority,
                                  _NOTIFICATION_CODE_THREADDEATH, thp->tid + 1,
-                                 -1, 0);
+                                 -1, 0, NULL);
         }
     }
 
@@ -2761,24 +2806,16 @@ void rdecl thread_specret(thread_t *thp)
         tsp->__flags = attr->flags & (PTHREAD_CSTATE_MASK | PTHREAD_CTYPE_MASK);
     }
     tsp->__arg = thp->args.wa.arg;
-    tsp->__exitfunc = thp->args.wa.exitfunc;
-    if (!tsp->__exitfunc) {
-        /* We don't have thread termination (exitfunc) for this thread. Likely
-         * it was created with SIGEV_THREAD. Use the same one as for the
-         * valid_thp's. This mostly works since all threads created via
-         * pthread_create have the same exit function. Read once: a sibling's
-         * exit may change it meanwhile. It may be this thread, or one that has
-         * not run yet and so has no TLS (thread_exit_heir_ok): nothing to copy
-         * then.
-         */
-        thread_t *donor =
-            __atomic_load_n(&thp->process->valid_thp, __ATOMIC_ACQUIRE);
-        struct _thread_local_storage *dtls =
-            donor && donor != thp ? donor->un.lcl.tls : NULL;
 
-        if (dtls)
-            tsp->__exitfunc = dtls->__exitfunc;
-    }
+    /* A thread created with no exit function (a SIGEV_THREAD thread, or one
+     * made with no attributes) returns to the image's default
+     * (thread_exitfunc), not to a sibling's: that one's TLS may not be set up
+     * yet, or may be being unmapped as the sibling exits.
+     */
+    tsp->__exitfunc = thp->args.wa.exitfunc;
+    if (!tsp->__exitfunc)
+        tsp->__exitfunc =
+            __atomic_load_n(&thp->process->thread_exitfunc, __ATOMIC_ACQUIRE);
 
     tsp->__errptr = &tsp->__errval;
     if (thp->process->pid == ROOTTASK_PID) {
@@ -2856,19 +2893,15 @@ void rdecl thread_specret(thread_t *thp)
 
     /* A thread is born unto a stopped process: make sure it stops too. A
      * continue clears the process flag before it takes the pending stop off
-     * each thread under thread_stop_slock, so look at the flag again under that
-     * lock: a continue that came between the first look and the stop request
-     * would otherwise find no stop to take off, and the thread would stay
-     * stopped for good.
+     * each thread under thread_stop_slock, so thread_stop_request looks at the
+     * flag again under that lock: a continue that came between the first look
+     * and the stop request would otherwise find no stop to take off, and the
+     * thread would stay stopped for good.
      */
     if (thp->process->flags &
-        (RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_STOPPED)) {
-        kspinlock_lock(&thread_stop_slock);
-        if (thp->process->flags &
-            (RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_STOPPED))
-            atomic_or(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED);
-        kspinlock_unlock(&thread_stop_slock);
-    }
+        (RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_STOPPED))
+        thread_stop_request(
+            thp, 0, 0, RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_STOPPED);
     atomic_clr(&thp->flags, RTMUX_FLG_THR_WAAA);
 }
 

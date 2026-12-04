@@ -378,8 +378,32 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
     case _PROC_JOBCTL_DEBUG:
         if (!proc_isaccess(0, &ctp->info))
             return EPERM;
+        if (arg == PGRP_DEBUG_PRIVATIZE_FREES || arg == PGRP_DEBUG_UNDO_SPLIT) {
+            root_process_t *tmp = root_proc(caller);
+            if (tmp->pid != caller)
+                return ESRCH;
+            if (arg == PGRP_DEBUG_PRIVATIZE_FREES)
+                return __atomic_exchange_n(&tmp->privatize_frees, 0,
+                                           __ATOMIC_RELAXED) == (unsigned) arg2
+                           ? EOK
+                           : EBUSY;
+            if (arg2 != 0 && arg2 != 1)
+                return EINVAL;
+            __atomic_store_n(&tmp->fail_undo_split, (unsigned) arg2,
+                             __ATOMIC_RELAXED);
+            return EOK;
+        }
         if ((unsigned) arg == PGRP_DEBUG_EXIT_UNMAP)
             return proc_exit_unmap_fail_arm((pid_t) arg2);
+        if ((unsigned) arg == PGRP_DEBUG_WRITE_FAIL)
+            return mem_write_fail_arm(arg2);
+        if (arg == PGRP_DEBUG_MAP_HOLD || arg == PGRP_DEBUG_MAP_HOLD_EARLY)
+            return vm_map_hold_arm((pid_t) arg2,
+                                   arg == PGRP_DEBUG_MAP_HOLD_EARLY);
+        if (arg == PGRP_DEBUG_MAP_HELD)
+            return vm_map_hold_state((pid_t) arg2);
+        if (arg == PGRP_DEBUG_FDMEM_RELOCKED)
+            return vm_fd_relocked_query(arg2);
         return proc_pgrp_window_arm((unsigned) arg, (unsigned) arg2);
 #endif
 

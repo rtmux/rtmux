@@ -143,8 +143,14 @@ void proc_pgrp_reap(pid_t pid);
 #ifdef CONFIG_DEBUG_INJECT
 void proc_pgrp_window(unsigned where);
 int proc_pgrp_window_arm(unsigned where, unsigned ms);
+int vm_fd_relocked_query(int arg);          /* PGRP_DEBUG_FDMEM_RELOCKED */
+int vm_map_hold_arm(pid_t pid, bool early); /* PGRP_DEBUG_MAP_HOLD(_EARLY) */
+int vm_map_hold_state(pid_t pid);           /* PGRP_DEBUG_MAP_HELD */
 int proc_exit_unmap_fail_arm(pid_t pid);
+int mem_write_fail_arm(int stage);
+bool mem_write_fails(int stage);
 #else
+#define mem_write_fails(stage) false
 #define proc_pgrp_window(where) ((void) 0)
 #endif
 
