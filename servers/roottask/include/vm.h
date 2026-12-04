@@ -27,19 +27,32 @@ void vm_grow_drain(path_object_t *grown);
 int vm_write_reserve(path_object_t *obp, size_t end);
 void vm_write_finish(path_object_t *obp, bool commit);
 
+/* The process a MAP is made in, and what the request holds of it. A file MAP
+ * lets go of the address-space write lock, and a peer's MAP of the process lock
+ * too, while it asks the file's server (vm_open_fd). A relock that fails, the
+ * target gone or a peer's requester no longer allowed to change it, leaves prp
+ * NULL, and the request then holds neither lock.
+ */
+struct vm_map_target {
+    pid_t pid;
+    process_t *prp;
+    bool peer_locked; /* holds the process lock too, for a peer's MAP */
+};
+
+/* vm-init.c */
+int vm_peer_map_relock(pid_t self, pid_t pid, process_t **prpp);
+
 /* vm-map.c */
+void vm_map_peer_unlock(struct vm_map_target *target);
 int vm_find_object(ioserv_context_t *ctp,
-                   pid_t prp_pid,
-                   process_t *prp,
+                   struct vm_map_target *target,
                    int fd,
                    mem_map_t *msg,
                    path_object_t **obpp);
 int vm_map(ioserv_context_t *ctp,
-           pid_t prp_pid,
-           process_t *prp,
+           struct vm_map_target *target,
            mem_map_t *msg,
-           path_object_t **grownp,
-           int *peer_locked);
+           path_object_t **grownp);
 int vm_handle(ioserv_context_t *ctp,
               pid_t prp_pid,
               process_t *prp,
@@ -78,8 +91,7 @@ int vm_debug_info(ioserv_context_t *ctp,
 /* vm-fd.c */
 void vm_fd_init(void);
 int vm_open_fd(ioserv_context_t *ctp,
-               pid_t prp_pid,
-               process_t *prp,
+               struct vm_map_target *target,
                mem_map_t *msg,
                path_object_t **obp);
 int vm_fd_compact(void);
@@ -98,6 +110,9 @@ int vm_fd_setname(path_object_t *obp, char *name);
  */
 int rdecl proc_rlock_adp(pid_t pid);
 int rdecl proc_wlock_adp(pid_t pid);
+int rdecl proc_wlock_adp_of(pid_t pid, uint32_t gen);
+uint32_t rdecl proc_slot_gen(pid_t pid);
+bool rdecl proc_slot_image_same(pid_t pid, uint32_t gen);
 int rdecl proc_trywlock_adp(pid_t pid);
 void rdecl proc_wait_adp(pid_t pid);
 int rdecl proc_unlock_adp(pid_t pid);

@@ -403,9 +403,13 @@ bool kb_process_gone(pid_t pid);
 /* Whether thread 1 of pid becomes REPLY-blocked on coid within 5 s. */
 bool thread_blocks_on(pid_t pid, int coid);
 int kill_file_map_child(void);
+int kill_file_map_shared_child(void);
+int kill_slot_map_child(void);
+int kill_map_exec_held_child(const char *kind);
+int kill_map_exec_probe_child(const char *kind);
 int kill_file_map_exec_child(void);
 int kill_exec_ack_child(void);
-int kill_peer_map_child(const char *pid_arg, bool tell);
+int kill_peer_map_child(const char *pid_arg, const char *how);
 void test_kill_map(void);
 void test_kill_file_read_hold(void);
 char *eh_read_log(void); /* the whole of /sys/log, to free, or NULL */

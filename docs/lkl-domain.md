@@ -347,7 +347,9 @@ walk named the right memory.  `pte-partial` takes two contiguous pages
 with an anonymous `MAP_PHYS` mapping as a physical window fixture, maps the
 frame a physical-address query reported to check it holds the expected bytes,
 and checks that a private ELF mapping of `MAP_PHYS` memory ending mid-page is
-refused.
+refused.  `kill-busy` maps one anonymous contiguous `MAP_PHYS` page, and maps the
+frame of one of its own pages by physical address, as two of the kinds of MAP it
+holds across an exec.
 They are not service publication or LKL device-authority paths.
 
 Scope of the seal: it bounds an *already-authorized* domain from mapping *new*

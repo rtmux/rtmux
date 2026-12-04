@@ -125,6 +125,11 @@ struct mm_object_fd {
     dev_t dev;
     char *name;
 
+    /* The ticket of the stat the size and ftime above come from (vm_open_fd),
+     * in the order the stats were asked for. Under the object lock.
+     */
+    uint64_t stat_seq;
+
     /* The file as private mappings share it (vm-fd.c): the server's channel and
      * the file's status when the object was made. Set once, under fdmem_mutex;
      * share.ino 0 means the object is not shared.

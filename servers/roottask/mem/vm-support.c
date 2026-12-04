@@ -126,6 +126,108 @@ int rdecl proc_wlock_adp(pid_t pid)
 }
 
 
+/* Retag a slot as it is claimed (pid) or released (0): under the mutex of the
+ * address-space locks, so that proc_wlock_adp_of reads the tag and takes the
+ * lock in one step. A claim also raises exec_gen. Parameters:
+ *   tmp : the slot
+ *   pid : its new owner, or 0
+ */
+void rdecl proc_slot_tag(root_process_t *tmp, pid_t pid)
+{
+    int r;
+
+    mm_mutex_lock_checked("proc_slot_tag", pid, tmp);
+    tmp->pid = pid;
+    if (pid)
+        tmp->exec_gen++;
+    r = pthread_mutex_unlock(&mm_mux);
+    CRASHCHECK(r != EOK);
+}
+
+/* Raise pid's exec_gen: its address space is being replaced. Called holding the
+ * address-space write lock; the mutex of the address-space locks is what a
+ * waiter in proc_wlock_adp_of reads it under.
+ */
+void proc_slot_new_image(pid_t pid)
+{
+    root_process_t *tmp = root_proc(pid);
+    int r;
+
+    mm_mutex_lock_checked("proc_slot_new_image", pid, tmp);
+    tmp->exec_gen++;
+    r = pthread_mutex_unlock(&mm_mux);
+    CRASHCHECK(r != EOK);
+}
+
+/* The exec generation of pid's slot, for a request to stamp itself with. */
+uint32_t rdecl proc_slot_gen(pid_t pid)
+{
+    root_process_t *tmp = root_proc(pid);
+    uint32_t gen;
+    int r;
+
+    mm_mutex_lock_checked("proc_slot_gen", pid, tmp);
+    gen = tmp->exec_gen;
+    r = pthread_mutex_unlock(&mm_mux);
+    CRASHCHECK(r != EOK);
+    return gen;
+}
+
+/* Whether pid's slot still holds the process image that had exec generation
+ * gen, and its exit has not begun. The tag is read under the mutex it changes
+ * under (proc_slot_tag), and a slot is cleared only after its tag, so the three
+ * answers describe one owner. Call it holding the address-space write lock,
+ * which keeps an exec from replacing the image and the exit from unmapping it.
+ */
+bool rdecl proc_slot_image_same(pid_t pid, uint32_t gen)
+{
+    root_process_t *tmp = root_proc(pid);
+    bool same;
+    int r;
+
+    mm_mutex_lock_checked("proc_slot_image_same", pid, tmp);
+    same =
+        tmp->pid == pid && tmp->exec_gen == gen && !root_proc_exit_begun(pid);
+    r = pthread_mutex_unlock(&mm_mux);
+    CRASHCHECK(r != EOK);
+    return same;
+}
+
+/* Take the write lock of process pid for a request that holds no lock of it,
+ * and so may find its slot released and given to another process, or its image
+ * replaced, while it waits. The lock state belongs to the slot and outlives its
+ * owners (root_process_clear), so the slot's tag and exec_gen are what say
+ * whose address space the lock covers: the lock is taken only while they, which
+ * change under the same mutex (proc_slot_tag, proc_slot_new_image), are still
+ * pid and gen. Parameters:
+ *   pid : process whose address-space rwlock to acquire
+ *   gen : exec_gen of the image the request is for
+ * Return value: EOK with the lock held, or ESRCH without it.
+ */
+int rdecl proc_wlock_adp_of(pid_t pid, uint32_t gen)
+{
+    root_process_t *tmp = root_proc(pid);
+    int ret = ESRCH;
+    int r;
+
+    mm_mutex_lock_checked("proc_wlock_adp_of", pid, tmp);
+    while (tmp->pid == pid && tmp->exec_gen == gen && tmp->rwlock_lock != 0) {
+        tmp->rwlock_lock |= _PENDING;
+        r = pthread_cond_wait(&mm_cond, &mm_mux);
+        CRASHCHECK(r != EOK);
+        CRASHCHECK((mm_mux.owner & ~RTMUX_SYNC_WAITING) != __tls()->__owner);
+    }
+    if (tmp->pid == pid && tmp->exec_gen == gen) {
+        tmp->rwlock_lock = _WLOCK_BIT;
+        ret = EOK;
+    }
+
+    CRASHCHECK((mm_mux.owner & ~RTMUX_SYNC_WAITING) != __tls()->__owner);
+    r = pthread_mutex_unlock(&mm_mux);
+    CRASHCHECK(r != EOK);
+    return ret;
+}
+
 /* Wait until no request holds a process's address space, without taking it. For
  * a caller that holds no lock of the process and so may find its slot given to
  * another process by the time it would let go of a lock it took. Parameters:

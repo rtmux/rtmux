@@ -71,12 +71,10 @@ enum root_cleanup {
  * path.
  */
 typedef struct root_process_entry {
-    pid_t pid;                  /* full pid; 0 = slot free */
-    pid_t parent_pid;           /* parent at spawn; stale once
-                                 * the kernel reparents the child,
-                                 * so only a fallback for
-                                 * root_proc_lock_parent
-                                 */
+    pid_t pid; /* full pid; 0 = slot free */
+    /* From here to parent_pid the members belong to the slot, not to the
+     * process in it: root_process_clear leaves them.
+     */
     struct proc_mux_lock *lock; /* roottask-side process mux —
                                  * lazily allocated by acquire_lock
                                  * (see servers/roottask/sys/support.c).
@@ -85,6 +83,29 @@ typedef struct root_process_entry {
                                  * roottask-managed and the kernel
                                  * never observes it.
                                  */
+    /* Address-space rwlock state, used to serialize roottask-side ops on a
+     * process's address_t (mmap / munmap / fault / etc.). Used to live in
+     * adp->rwlock and adp->fault_owner, but the kernel never observed them —
+     * purely roottask-managed coordination. A request that took it may outlive
+     * the process, and releasing the slot must not free a lock somebody holds
+     * or waits for.
+     */
+    unsigned rwlock_lock;
+
+    /* Raised as a process claims the slot (proc_slot_tag), and by each exec as
+     * it drops the old image's address space and as it installs the new one,
+     * under the address-space write lock. A request that let go of that lock
+     * can so tell whether the address space it worked on is still there
+     * (proc_slot_image_same), even if a later process has the same pid.
+     */
+    uint32_t exec_gen;
+    unsigned long fault_owner; /* write-lock holder serving a fault */
+
+    pid_t parent_pid; /* parent at spawn; stale once
+                       * the kernel reparents the child,
+                       * so only a fallback for
+                       * root_proc_lock_parent
+                       */
 #ifdef CONFIG_DEBUG_INJECT
     unsigned privatize_frees;
     unsigned fail_undo_split;
@@ -109,15 +130,6 @@ typedef struct root_process_entry {
      * manifest (a system server). kill(-1) skips such processes.
      */
     bool system;
-
-    /* Address-space rwlock state, used to serialize roottask-side ops on a
-     * process's address_t (mmap / munmap / fault / etc.). Used to live in
-     * adp->rwlock and adp->fault_owner, but the kernel never observed them —
-     * purely roottask-managed coordination. Moved here so roottask can
-     * read/write them without dereferencing the kernel-allocated address_t.
-     */
-    unsigned rwlock_lock;
-    unsigned long fault_owner;
 
     /* Address-space content (the user-VA mm_map list, anon backing object,
      * rlimit accounting, temp-map scratch). These fields used to live in struct
@@ -188,13 +200,6 @@ typedef struct root_process_entry {
      * spawned child that has not exec'd stays movable.
      */
     unsigned char execed;
-
-    /* Raised by each exec as it drops the old image's address space and as it
-     * installs the new one, under the address-space write lock, so that a
-     * request that let go of that lock can tell whether the address space it
-     * worked on is still the process's (vm_open_fd).
-     */
-    uint32_t exec_gen;
 
     /* proc_exit_begin_locked has started this process's exit: the status wait()
      * reports is decided and nobody starts a second one; proc_terminate also
@@ -284,6 +289,8 @@ pid_t root_process_pgrp(const root_process_t *p);
 void root_process_init(pid_t pid, pid_t parent_pid); /* claim slot at create */
 void root_process_boot_session(pid_t pid); /* give pid a session it leads */
 void root_process_fini(pid_t pid);         /* release slot at destroy */
+void proc_slot_tag(root_process_t *tmp, pid_t pid); /* vm-support.c */
+void proc_slot_new_image(pid_t pid);                /* vm-support.c */
 void memcap_process_fini(root_process_t *tmp);
 
 /* root_proc_info_t — see kernel/include/private/root-proc-info.h for the shared

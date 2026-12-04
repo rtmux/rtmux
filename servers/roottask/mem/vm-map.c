@@ -68,16 +68,14 @@ static int contained_phys_map_ok(pid_t pid, mem_map_t *msg)
  *
  * Returns the object locked when one is found. Parameters:
  *   ctp     : I/O service context of the requesting client
- *   prp_pid : pid of the requesting process
- *   prp     : requesting process (kernel-side handle)
+ *   target  : the process a MAP is made in (NULL for a query)
  *   fd      : the fd to map
  *   msg     : the client's mmap request (may be NULL for a query)
  *   obpp    : OUT — receives the memory object (possibly NULL)
  * Return value: EOK on success, or an errno on failure.
  */
 int vm_find_object(ioserv_context_t *ctp,
-                   pid_t prp_pid,
-                   process_t *prp,
+                   struct vm_map_target *target,
                    int fd,
                    mem_map_t *msg,
                    path_object_t **obpp)
@@ -141,7 +139,7 @@ int vm_find_object(ioserv_context_t *ctp,
         if (proc_thread_pool_reserve() != 0) {
             return EAGAIN;
         }
-        status = vm_open_fd(ctp, prp_pid, prp, msg, &object);
+        status = vm_open_fd(ctp, target, msg, &object);
         proc_thread_pool_reserve_done();
     } else {
         status = EOK;
@@ -157,18 +155,15 @@ int vm_find_object(ioserv_context_t *ctp,
  * before it unmaps and shuts the process down, and an exec before it drops the
  * old address space. Holding the process lock as well kept a SIGKILL of the
  * target, which needs it to start the exit, waiting for the whole fill, so the
- * fill's exit check (pq_zero) never saw the exit begin. The object is resolved
- * under both: that may drop the address-space lock to ask a file's server
- * (vm_open_fd), and the process lock keeps the target the same process
- * meanwhile. Parameters:
- *   pid    : the target
- *   locked : nonzero while its process lock is held; cleared here
+ * fill's exit check (pq_zero) never saw the exit begin. Asking a file's server
+ * for the object (vm_open_fd) drops it before the exchange and comes back with
+ * the address-space lock alone.
  */
-static void vm_map_peer_unlock(pid_t pid, int *locked)
+void vm_map_peer_unlock(struct vm_map_target *target)
 {
-    if (*locked) {
-        root_proc_unlock(pid);
-        *locked = 0;
+    if (target->peer_locked) {
+        root_proc_unlock(target->pid);
+        target->peer_locked = false;
     }
 }
 
@@ -180,22 +175,19 @@ static void vm_map_peer_unlock(pid_t pid, int *locked)
  * instrumentation is enabled and replies with the resulting address and real
  * size. Parameters:
  *   ctp     : I/O service context of the requesting client
- *   prp_pid : pid of the target process
- *   prp     : target process (kernel-side handle)
+ *   target  : the process the MAP is made in, its address-space lock held;
+ *             a peer's process lock is dropped once the object is resolved,
+ *             or before a file's server is asked for it (vm_map_peer_unlock).
+ *             prp NULL on return: no lock is held (vm_open_fd)
  *   msg     : the mmap request / reply buffer
  *   grownp  : OUT — set to a reference on the object when a growth of it may
  *             still have mappings to make (vm_grow_drain), else left alone
- *   peer_locked : nonzero when the MAP is made by another process (_MEM_PEER)
- *             and the target's process lock is held; dropped and cleared
- *             here once the object is resolved (vm_map_peer_unlock)
  * Return value: a IOSERV_PTR reply on success, or an errno on failure.
  */
 int vm_map(ioserv_context_t *ctp,
-           pid_t prp_pid,
-           process_t *prp,
+           struct vm_map_target *target,
            mem_map_t *msg,
-           path_object_t **grownp,
-           int *peer_locked)
+           path_object_t **grownp)
 {
     void *addr;
     size_t size;
@@ -206,7 +198,7 @@ int vm_map(ioserv_context_t *ctp,
     int handle_backed = 0;
     int created_anon_shared = 0;
     uint32_t handle_flags = 0;
-    pid = prp_pid;
+    pid = target->pid;
 
     switch (msg->i.flags & MAP_TYPE) {
     case 0:
@@ -275,7 +267,7 @@ int vm_map(ioserv_context_t *ctp,
             return EINVAL;
         }
     } else if (!handle_backed) {
-        status = vm_find_object(ctp, prp_pid, prp, msg->i.fd, msg, &object);
+        status = vm_find_object(ctp, target, msg->i.fd, msg, &object);
         if (status != EOK)
             return status;
 
@@ -300,7 +292,7 @@ int vm_map(ioserv_context_t *ctp,
      * it is only stripped below). Inert for every process that never
      * self-restricts.
      */
-    status = contained_phys_map_ok(prp_pid, msg);
+    status = contained_phys_map_ok(pid, msg);
     if (status != EOK) {
         if (object)
             memobj_unlock(object);
@@ -332,8 +324,8 @@ int vm_map(ioserv_context_t *ctp,
         return EAGAIN;
     }
 
-    vm_map_peer_unlock(prp_pid, peer_locked);
-    status = root_vm_ops.mmap(prp_pid, prp, msg->i.addr, msg->i.len,
+    vm_map_peer_unlock(target);
+    status = root_vm_ops.mmap(pid, target->prp, msg->i.addr, msg->i.len,
                               (int) msg->i.prot, (int) msg->i.flags, object,
                               (uint64_t) msg->i.offset, msg->i.align,
                               msg->i.preload, msg->i.fd, &addr, &size);
