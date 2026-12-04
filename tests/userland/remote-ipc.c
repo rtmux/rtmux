@@ -222,6 +222,9 @@ static int ri_vthread_send(int ncoid, int vtid, char byte)
  * local thread blocked on one of its network connections (a notification
  * whose value is the rcvid), reads the payload and answers it.
  * Returns the bytes read, or -1.
+ *
+ * A ChannelDestroy that has to tell the service about a virtual thread's send
+ * is completed by MsgError, not by a reply; left unanswered it never returns.
  */
 static int ri_service_receive(int svc,
                               char *out,
@@ -235,7 +238,8 @@ static int ri_service_receive(int svc,
     if (rc != 0)
         return -1;
     rc = msg_read(n->value.sival_int, out, capacity, 0);
-    (void) msg_reply(n->value.sival_int, 0, NULL, 0);
+    if (msg_reply(n->value.sival_int, 0, NULL, 0) == -1 && errno == EINVAL)
+        (void) msg_error(n->value.sival_int, EOK); /* a ChannelDestroy */
     return rc;
 }
 
@@ -638,7 +642,8 @@ out:
  * with a REPLY timeout of its own to a second server S; the virtual thread's
  * sender V; and how far each round has got.
  */
-#define RI_REARM_TRIES 100
+#define RI_REARM_TRIES 1000 /* rounds that must test the hand-off */
+#define RI_REARM_ATTEMPTS (RI_REARM_TRIES + RI_REARM_TRIES / 10)
 #define RI_REARM_REPLY_NS 8000000000ULL /* R's own REPLY timeout */
 
 struct ri_rearm {
@@ -729,8 +734,9 @@ static void *ri_rearm_sender(void *raw)
     return NULL;
 }
 
-/* At cleanup, R's answer to a virtual thread waits on the service: answer it
- * whenever R gets there, until every thread is joined.
+/* At cleanup, R's answer to a virtual thread waits on the service, and so may
+ * the destroy of R's channel: answer whenever either gets there, until every
+ * thread is joined.
  */
 static void *ri_rearm_drainer(void *raw)
 {
@@ -790,7 +796,8 @@ static void ri_netcon_rearm(int svc, const char *pid)
     if (!have_v)
         goto out;
     snprintf(tid, sizeof tid, "%u", (unsigned) tr);
-    for (tries = 1; tries <= RI_REARM_TRIES; tries++) {
+    for (tries = 1; tries <= RI_REARM_ATTEMPTS && rounds < RI_REARM_TRIES;
+         tries++) {
         bool armed, taken = false, passed = false;
 
         if (!test_thread_blocked(tr, STATE_RECEIVE) ||
@@ -882,27 +889,25 @@ out:
         (void) inject_serve_cmd(&srv, "site-release timeout-start");
         inject_serve_stop(&srv);
     }
-    /* Detaching and destroying end V's send, R's receive and own send and S's
-     * receive; the drainer answers what R waits on the service for.
+    /* Destroying the channels ends R's receive and own send and S's receive;
+     * the drainer answers what R and lch's destroy wait on the service for.
      */
     x.svc = svc;
     atomic_store(&x.drain, 1);
     drainer = pthread_create(&td, NULL, ri_rearm_drainer, &x) == 0;
     if (!drainer) {
-        /* R may wait on the service for good: leave the threads, which end
-         * with the channels, unjoined.
+        /* R, and lch's destroy, may wait on the service for good: leave lch
+         * alone and the threads unjoined, R possibly blocked until exit.
          */
         test_fail("remote_ipc hand-off arm fixture", "no service drainer");
         have_r = have_s = have_v = false;
     }
-    /* The network connection first: a channel destroyed with one still
-     * attached waits on the service for its remote side.
-     */
-    if (x.ncoid != -1)
-        (void) __connect_detach((uint64_t) x.ncoid);
     if (x.l2ch != -1)
         (void) channel_destroy(x.l2ch);
-    if (x.lch != -1)
+    /* Let that answer through: R then receives again, or ends. */
+    if (have_r)
+        (void) test_thread_blocked(tr, STATE_RECEIVE);
+    if (x.lch != -1 && drainer)
         (void) channel_destroy(x.lch);
     if (have_v)
         (void) pthread_join(tv, NULL);
@@ -910,6 +915,12 @@ out:
         (void) pthread_join(ts, NULL);
     if (have_r)
         (void) pthread_join(tr, NULL);
+    /* The network connection last: the service can complete neither lch's
+     * destroy of an unanswered virtual send nor an answer of R's still on its
+     * way once the connection is detached.
+     */
+    if (x.ncoid != -1)
+        (void) __connect_detach((uint64_t) x.ncoid);
     atomic_store(&x.drain, 0);
     if (drainer)
         (void) pthread_join(td, NULL);
@@ -920,13 +931,11 @@ out:
              rounds, RI_REARM_TRIES, slow, misbound, lost,
              atomic_load(&x.r_err), atomic_load(&x.own_err));
     printf("ri_netcon_rearm: %s\n", detail);
-    /* Every round complete or slow, a tenth slow at most, or the last round
-     * the stray arm ended.
+
+    /* Every wanted round complete, slow ones apart, or the last round the stray
+     * arm ended.
      */
-    check(have_v && lost == 0 &&
-              ((rounds + slow == RI_REARM_TRIES &&
-                slow <= RI_REARM_TRIES / 10) ||
-               misbound > 0),
+    check(have_v && lost == 0 && (rounds == RI_REARM_TRIES || misbound > 0),
           "remote_ipc hand-off arm fixture", detail);
     check(misbound == 0 && atomic_load(&x.r_err) != ETIMEDOUT,
           "remote_ipc hand-off arms no receiver timeout", detail);
