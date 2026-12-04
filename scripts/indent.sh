@@ -3,8 +3,8 @@
 #
 # The one definition of the C style: which files it covers, which clang-format
 # applies it, and its two passes, commentflow first (comment reflow, which
-# clang-format never does), then clang-format (layout). 'make indent' and 'make
-# check-indent' both run this, so they cannot disagree.
+# clang-format never does), then clang-format (layout). 'make indent', 'make
+# check-indent' and the pre-commit hook all run this, so they cannot disagree.
 #
 #   indent.sh files            every file in scope, one per line
 #   indent.sh filter           NUL-separated paths on stdin, those in scope out

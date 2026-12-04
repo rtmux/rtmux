@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Reject staged defects that are cheap to find before CI. Everything reads the
+# index, not the working tree, so a partial 'git add -p' is judged on what would
+# be committed:
+#   - whitespace errors and leftover conflict markers (git diff --check)
+#   - non-ASCII file names
+#   - shell and Python scripts that do not parse
+#   - C and C++ that 'make indent' would change (scripts/indent.sh check), judged
+#     with the .clang-format being committed
+
+set -uo pipefail
+export LC_ALL=C
+
+# Installed, $0 is an absolute link; the helpers sit beside the real script.
+self=$0
+[ -L "$self" ] && self=$(readlink "$self")
+here=$(cd -P "$(dirname "$self")" && pwd) || exit 1
+
+cd "$(git rev-parse --show-toplevel)" || exit 1
+git diff --cached --quiet && exit 0
+
+failed=0
+git diff --cached --check || failed=1
+
+names=()
+while IFS= read -r -d '' f; do names+=("$f"); done < <(git diff --cached --name-only -z --diff-filter=ACMRT)
+
+# A name with a control byte would reach the terminal in every message below.
+for f in "${names[@]+"${names[@]}"}"; do
+    if [[ $f == *[^\ -~]* ]]; then
+        echo "pre-commit: a staged file name is not printable ASCII" >&2
+        exit 1
+    fi
+done
+
+c_files=()
+while IFS= read -r -d '' f; do c_files+=("$f"); done < <(
+    [ "${#names[@]}" -eq 0 ] || printf '%s\0' "${names[@]}" | "$here/indent.sh" filter
+)
+scripts=()
+for f in "${names[@]+"${names[@]}"}"; do
+    case "$f" in
+        *.sh | *.py | *.hook | scripts/install-git-hooks) scripts+=("$f") ;;
+    esac
+done
+
+# Bash 3.2 (a stock macOS) treats an empty "${a[@]}" as unbound under set -u.
+[ "${#c_files[@]}" -gt 0 ] || [ "${#scripts[@]}" -gt 0 ] || exit "$failed"
+
+staged=$(mktemp -d) || exit 1
+trap 'rm -rf "$staged"' EXIT
+extract=("${c_files[@]+"${c_files[@]}"}" "${scripts[@]+"${scripts[@]}"}")
+[ "${#c_files[@]}" -eq 0 ] || extract+=(.clang-format)
+if ! printf '%s\0' "${extract[@]}" | git checkout-index --stdin -z -f --prefix="$staged/"; then
+    echo "pre-commit: cannot read the staged content" >&2
+    exit 1
+fi
+
+for f in "${scripts[@]+"${scripts[@]}"}"; do
+    case "$f" in
+        *.py) python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1],"rb").read())' "$staged/$f" 2> /dev/null ;;
+        *) bash -n "$staged/$f" 2> /dev/null ;;
+    esac || {
+        echo "pre-commit: $f does not parse" >&2
+        failed=1
+    }
+done
+
+if [ "${#c_files[@]}" -gt 0 ]; then
+
+    # From inside the extracted index: both tools read the staged .clang-format,
+    # and the drift report names kernel/foo.c, not a temporary path.
+    status=0
+    (cd "$staged" && "$here/indent.sh" check "${c_files[@]}") >&2 || status=$?
+    # Drift (1), a tool that failed (2) or is missing (3): CI rejects all three.
+    if [ "$status" -ne 0 ]; then
+        [ "$status" -ne 1 ] || echo "pre-commit: run 'make indent' and stage the result" >&2
+        failed=1
+    fi
+fi
+
+exit "$failed"

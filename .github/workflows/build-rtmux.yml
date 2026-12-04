@@ -90,7 +90,7 @@ jobs:
       - name: POSIX / ABI / contract gates
         run: |
           make -k -j"$(nproc)" \
-               check-quick \
+               check-quick check-git-hooks \
                check-ci-coverage \
                check-posix-matrix check-posix-matrix-strict-ignore \
                check-posix-matrix-options \

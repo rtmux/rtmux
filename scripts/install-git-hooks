@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Link the Git hooks of this repository into the hooks directory, or unlink
+# them.
+#   install-git-hooks [--quiet]   link each missing hook to scripts/<hook>.hook
+#   install-git-hooks --check     exit 1 unless every hook is ours and runnable
+#   install-git-hooks --uninstall remove the links this script made, no other
+#
+# Absolute links: hooks live in the shared git dir and apply to every worktree,
+# so they point into the main worktree, or into this one when the main worktree
+# does not carry the scripts. 'git rev-parse --git-path hooks' follows
+# core.hooksPath. A hook already there is never replaced.
+
+set -uo pipefail
+
+HOOKS="pre-commit commit-msg pre-push"
+mode=install
+quiet=0
+for arg in "$@"; do
+    case "$arg" in
+        --quiet) quiet=1 ;;
+        --check) mode=check ;;
+        --uninstall) mode=uninstall ;;
+        *)
+            grep '^#   install-git-hooks' "$0" | cut -c3- >&2
+            exit 2
+            ;;
+    esac
+done
+
+# A tarball export has no git dir and nothing to install into.
+git rev-parse --git-dir > /dev/null 2>&1 || exit 0
+
+worktrees=$(git worktree list --porcelain | sed -n 's/^worktree //p')
+root=${worktrees%%$'\n'*}
+here=$(cd -P "$(dirname "$0")" && pwd) || exit 1
+
+# Canonical, with no '..' or symlink left, so the containment test below cannot
+# be talked past (core.hooksPath=../other/hooks). Works without --path-format,
+# which Git before 2.31 does not know. A part that does not exist yet stays as
+# written; a '..' in it makes the path unusable, which canon reports by failing.
+canon()
+{
+    local d=$1 tail=
+    case "$d" in /*) ;; *) d=$PWD/$d ;; esac
+    while [ ! -d "$d" ]; do
+        tail=/${d##*/}$tail
+        d=$(dirname "$d")
+    done
+    case "$tail/" in */../* | */./*) return 1 ;; esac
+    d=$(cd -P "$d" && pwd) || return 1
+    printf '%s%s\n' "$d" "$tail"
+}
+hooks=$(canon "$(git rev-parse --git-path hooks)") || {
+    echo "install-git-hooks: cannot resolve the hooks path ($(git rev-parse --git-path hooks))" >&2
+    exit 1
+}
+common=$(canon "$(git rev-parse --git-common-dir)") || exit 1
+root=$(canon "$root") || exit 1
+
+# The automatic install from 'make' (--quiet) respects 'make uninstall-hooks'
+# and stays inside this repository: a core.hooksPath shared with every other
+# repository is linked only by an explicit 'make hooks'.
+if [ "$mode" = install ] && [ "$quiet" -eq 1 ]; then
+    [ "$(git config --bool rtmux.autoHooks)" != false ] || exit 0
+    case "$hooks/" in
+        "$common"/* | "$root"/*) ;;
+        *)
+            printf '  NOTE    core.hooksPath is %s; make hooks links there\n' "$hooks"
+            exit 0
+            ;;
+    esac
+elif [ "$mode" = install ]; then
+    git config --unset rtmux.autoHooks
+elif [ "$mode" = uninstall ]; then
+    git config rtmux.autoHooks false
+fi
+
+say()
+{
+    [ "$quiet" -eq 1 ] || printf '  %-7s %s\n' "$1" "$2"
+}
+
+# ours <link>: it points at <some worktree>/scripts/<name>.hook.
+ours()
+{
+    [ -L "$1" ] || return 1
+    local link wt
+    link=$(readlink "$1")
+    while IFS= read -r wt; do
+        [ "$link" != "$wt/scripts/${1##*/}.hook" ] || return 0
+    done <<< "$worktrees"
+    return 1
+}
+
+failed=0
+installed=0
+for name in $HOOKS; do
+    target=$hooks/$name
+    source=$root/scripts/$name.hook
+    [ -e "$source" ] || source=$here/$name.hook
+    case "$mode" in
+        uninstall)
+            if ours "$target"; then
+                if rm -f "$target"; then
+                    say RM "$name"
+                else
+                    failed=1
+                fi
+            fi
+            ;;
+        check)
+            # -x follows the link: a dangling one is reported too.
+            if ! ours "$target" || [ ! -x "$target" ]; then
+                say MISSING "$name ($target)"
+                failed=1
+            fi
+            ;;
+        install)
+            if [ -e "$target" ] || [ -L "$target" ]; then
+                ours "$target" || say KEEP "$target is not ours, left alone"
+            elif mkdir -p "$hooks" && ln -s "$source" "$target"; then
+                say HOOK "$name"
+                installed=$((installed + 1))
+            else
+                echo "install-git-hooks: cannot link $target" >&2
+                failed=1
+            fi
+            ;;
+    esac
+done
+
+if [ "$mode" = check ]; then
+    [ "$failed" -ne 0 ] || say OK "Git hooks are in effect"
+    [ "$failed" -eq 0 ] || echo "Run 'make hooks' to install them." >&2
+fi
+if [ "$installed" -gt 0 ]; then
+    [ "$hooks" = "$common/hooks" ] \
+        || printf '  NOTE    core.hooksPath sends hooks to %s\n' "$hooks"
+    [ "$quiet" -eq 0 ] || printf '  HOOKS   installed %d git hook(s); make uninstall-hooks removes them\n' "$installed"
+fi
+exit "$failed"

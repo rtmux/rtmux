@@ -50,7 +50,7 @@ LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 .PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm
 .PHONY: check-rt-abuse check-soak check-soak-checker
 .PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead check-event-contract check-laps
-.PHONY: check-qemu-deps check-lkl-differential-deps check-map-phys-inventory check-rcu-sched driver-gate indent check-indent check-style-deps check-quick
+.PHONY: check-qemu-deps check-lkl-differential-deps check-map-phys-inventory check-rcu-sched driver-gate indent check-indent check-style-deps hooks uninstall-hooks check-git-hooks check-quick
 .PHONY: posix-matrix check-posix-matrix check-posix-matrix-strict-ignore check-posix-matrix-options check-pse51 check-opts-pse51 check-posix-profile-header check-posix-profile-config check-posix-profile-surface posix-profile-boot-probe check-lkl-floor check-lkl-profile lkl-profile-smoke check-syscall-abi check-libc-abi
 
 # Ensure include/arch symlink matches CONFIG_ARCH before anything else
@@ -63,7 +63,9 @@ ifneq ($(ARCH_LINK_ACTUAL),$(ARCH_LINK_TARGET))
 endif
 endif
 
-all: $(AUTOCONF_H) $(VER_FILE) startup initramfs
+# Defined before 'all', which expands it as it is read.
+HOOK_STAMP := $(BUILD_DIR)/.hooks-installed
+all: $(AUTOCONF_H) $(VER_FILE) startup initramfs | $(HOOK_STAMP)
 
 # Verify QEMU is available. OpenSBI ships with QEMU 11+ (and macOS
 # Homebrew packages it that way), so we only check for the QEMU binary
@@ -1151,7 +1153,7 @@ driver-gate:
 	$(Q)scripts/check-driver-import-hygiene.sh
 
 # Style: scripts/indent.sh owns the scope, the clang-format 20 and the two
-# passes (commentflow, then clang-format).
+# passes (commentflow, then clang-format); the pre-commit hook runs it too.
 # Both tools are required. CLANG_FORMAT=<path> names the clang-format.
 export CLANG_FORMAT
 
@@ -1167,8 +1169,24 @@ check-indent:
 	$(Q)scripts/indent.sh check || { [ $$? -ne 1 ] || echo "  FAIL    run 'make indent' to rewrite"; exit 1; }
 	@echo "  PASS    all style checks clean"
 
-# The host gates that need neither a build nor QEMU, about 15 s with -j: run
-# them before a push; the static CI job runs them as one target.
+# Git hooks: HOOK_STAMP (defined above 'all') installs them on the first build;
+# a failed install leaves no stamp and never fails the build.
+$(HOOK_STAMP):
+	@mkdir -p $(@D)
+	@scripts/install-git-hooks --quiet && touch $@ 2> /dev/null || :
+
+hooks:
+	@scripts/install-git-hooks
+
+uninstall-hooks:
+	@scripts/install-git-hooks --uninstall
+
+check-git-hooks:
+	$(msg) CHECK Git hooks
+	$(Q)scripts/test-git-hooks.sh
+
+# The host gates that need neither a build nor QEMU: the pre-push hook runs
+# them before every push, and the static CI job runs them as one target.
 # One prerequisite line each, as for 'check', so check-ci-coverage sees them.
 check-quick: check-indent check-lkl-scripts check-make-target-names check-gap-anchors
 check-quick: check-formal-claims check-gate-cert check-assumptions check-evidence-claims
