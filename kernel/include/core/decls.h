@@ -535,6 +535,10 @@ void inject_mutex_lock_early(process_t *prp);
 void inject_mutex_lock_propagated(process_t *prp);
 void inject_force_ready_stall(thread_t *thp);
 void inject_imto_bounce_stall(thread_t *thp);
+bool inject_deferred_fire_stall(thread_t *thp, uint32_t wait_seq);
+void inject_deferred_fire_done(void);
+void inject_imto_pending_stall(thread_t *sender);
+void inject_note_imto_pending(const thread_t *sender);
 bool inject_block_recheck_stall(thread_t *thp);
 void inject_block_recheck_done(void);
 void inject_timeout_start_stall(const thread_t *thp);
@@ -711,6 +715,21 @@ static inline void inject_force_ready_stall(thread_t *thp)
 static inline void inject_imto_bounce_stall(thread_t *thp)
 {
     (void) thp;
+}
+static inline bool inject_deferred_fire_stall(thread_t *thp, uint32_t wait_seq)
+{
+    (void) thp;
+    (void) wait_seq;
+    return false;
+}
+static inline void inject_deferred_fire_done(void) {}
+static inline void inject_imto_pending_stall(thread_t *sender)
+{
+    (void) sender;
+}
+static inline void inject_note_imto_pending(const thread_t *sender)
+{
+    (void) sender;
 }
 static inline bool inject_block_recheck_stall(thread_t *thp)
 {

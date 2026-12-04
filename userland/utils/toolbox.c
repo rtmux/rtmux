@@ -176,7 +176,9 @@ static const struct toolbox_applet applets[] = {
      "slow-kpage-zero PID US/COUNT | fail-kpage-zero PID [SKIP] | "
      "kpage-zero-failed | "
      "stall-imto-bounce PID TID MS | stall-block-recheck PID TID MS | "
-     "stall-timeout-start PID TID MS | "
+     "stall-timeout-start PID TID MS | stall-deferred-fire PID TID MS | "
+     "deferred-fire-returned | "
+     "stall-imto-pending PID TID MS | "
      "pin PID TID saturate|restore|idle | "
      "fire-ist PID ID | take-race PID TID | take-race-status | "
      "stall-thread-create PID MS | stall-irq-dispatch PID MS | "
@@ -3256,6 +3258,8 @@ static int inject_check_stall_arm(const char *name)
         {"block-recheck", INJECT_OP_STALL_BLOCK_RECHECK, STALL_BLOCK_RECHECK},
         {"timeout-start", INJECT_OP_STALL_TIMEOUT_START, STALL_TIMEOUT_START},
         {"block-release", INJECT_OP_STALL_BLOCK_RELEASE, STALL_BLOCK_RELEASE},
+        {"deferred-fire", INJECT_OP_STALL_DEFERRED_FIRE, STALL_DEFERRED_FIRE},
+        {"imto-pending", INJECT_OP_STALL_IMTO_PENDING, STALL_IMTO_PENDING},
     };
     const struct inject_arm_case *c = NULL;
     const uint64_t pid = INT32_MAX, first_tid = 1234, second_tid = 5678;
@@ -4040,6 +4044,10 @@ static int applet_inject(int argc, char **argv)
             [INJECT_SITE_IRQ_CLAIM_MOVED] = "irq-claim-moved",
             [INJECT_SITE_IRQ_MARK_WAITED] = "irq-mark-waited",
             [INJECT_SITE_NETCON_PASSED] = "netcon-passed",
+            [STALL_DEFERRED_FIRE] = "deferred-fire",
+            [INJECT_SITE_DEFERRED_FIRE_PAST] = "deferred-fire-past",
+            [STALL_IMTO_PENDING] = "imto-pending",
+            [INJECT_SITE_IMTO_PENDING_SEEN] = "imto-pending-seen",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -4166,6 +4174,14 @@ static int applet_inject(int argc, char **argv)
     } else if ((argc == 4 || argc == 5) && !strcmp(argv[1], "stall-block")) {
         return inject_tid_arm(INJECT_OP_STALL_BLOCK, argv[2], argv[3],
                               argc == 5 ? argv[4] : NULL);
+    } else if (argc == 5 && !strcmp(argv[1], "stall-deferred-fire")) {
+        return inject_tid_arm(INJECT_OP_STALL_DEFERRED_FIRE, argv[2], argv[3],
+                              argv[4]);
+    } else if (argc == 2 && !strcmp(argv[1], "deferred-fire-returned")) {
+        rc = inject_call(INJECT_OP_DEFERRED_FIRE_RETURNED, 0, 0);
+    } else if (argc == 5 && !strcmp(argv[1], "stall-imto-pending")) {
+        return inject_tid_arm(INJECT_OP_STALL_IMTO_PENDING, argv[2], argv[3],
+                              argv[4]);
     } else if (argc == 5 && (!strcmp(argv[1], "stall-ready") ||
                              !strcmp(argv[1], "stall-switch") ||
                              !strcmp(argv[1], "stall-timer-fire"))) {

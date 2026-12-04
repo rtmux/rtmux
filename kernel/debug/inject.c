@@ -416,6 +416,8 @@ static struct {
     [STALL_THREAD_COUNTED] = {.pid = -1},
     [STALL_IRQ_MARK] = {.pid = -1},
     [STALL_REMOTE_PIN] = {.pid = -1},
+    [STALL_DEFERRED_FIRE] = {.pid = -1},
+    [STALL_IMTO_PENDING] = {.pid = -1},
     [STALL_ARM] = {.pid = -1},
     [STALL_NETCON_READY] = {.pid = -1},
     [STALL_RUNMASK_MOVE] = {.pid = -1},
@@ -737,6 +739,8 @@ static atomic_uint stall_ready_tid;  /* and the STALL_READY site */
 static atomic_uint stall_switch_tid; /* and the STALL_SWITCH site */
 static atomic_uint stall_timer_tid;  /* and the STALL_TIMER_FIRE site */
 static atomic_uint stall_imto_tid, stall_recheck_tid;
+static atomic_uint stall_deferred_tid; /* and the STALL_DEFERRED_FIRE site */
+static atomic_uint stall_pending_tid;  /* and the STALL_IMTO_PENDING site */
 static atomic_uint stall_snapshot_tid;
 
 /* Stand in for the PLIC handler finding thp as its hart's active thread: set
@@ -2509,6 +2513,85 @@ void inject_timer_fire_stall(thread_t *thp, const uint32_t *wait_seq)
                               memory_order_release);
 }
 
+/* The wait a deferred fire names, and its thread. */
+struct deferred_fire_wait {
+    thread_t *thp;
+    uint32_t seq;
+};
+
+/* DEFERRED_FIRE_RETURNED: the receive the fire names has returned to its caller
+ * since the arm.
+ */
+static atomic_bool deferred_returned;
+
+/* Whether the thread has left that wait and is published in a receive again.
+ * The wake counts the wait before it takes the thread out of it, so only the
+ * caller's word that the receive returned tells a receive seen now from that
+ * one.
+ */
+static bool inject_deferred_fire_past(void *arg)
+{
+    const struct deferred_fire_wait *w = arg;
+
+    return atomic_load_explicit(&deferred_returned, memory_order_acquire) &&
+           thread_wake_seq(w->thp) != w->seq &&
+           __atomic_load_n(&w->thp->state, __ATOMIC_ACQUIRE) == STATE_RECEIVE &&
+           !(__atomic_load_n(&w->thp->internal_flags, __ATOMIC_ACQUIRE) &
+             RTMUX_ITF_WAIT_PENDING);
+}
+
+/* Called by timeout_deferred_fire between its last look at thp's timeout and
+ * the delivery of the captured fire.
+ *
+ * Returns whether it held.
+ */
+bool inject_deferred_fire_stall(thread_t *thp, uint32_t wait_seq)
+{
+    struct deferred_fire_wait w = {.thp = thp, .seq = wait_seq};
+
+    if (thp->tid + 1 !=
+            atomic_load_explicit(&stall_deferred_tid, memory_order_acquire) ||
+        !thp->process)
+        return false;
+    return inject_stall_pred(STALL_DEFERRED_FIRE, thp->process->pid, NULL, NULL,
+                             inject_deferred_fire_past, &w);
+}
+
+/* Called once the held fire has been delivered. */
+void inject_deferred_fire_done(void)
+{
+    atomic_store_explicit(&stall_site[STALL_DEFERRED_FIRE].finished, true,
+                          memory_order_release);
+}
+
+/* The sender a receive last bounced while its WAIT_PENDING bit was set. */
+static const thread_t *_Atomic imto_pending_seen;
+
+void inject_note_imto_pending(const thread_t *sender)
+{
+    atomic_store_explicit(&imto_pending_seen, sender, memory_order_release);
+}
+
+static bool inject_imto_pending_waited(void *arg)
+{
+    return atomic_load_explicit(&imto_pending_seen, memory_order_acquire) ==
+           arg;
+}
+
+/* Called by a send on a local channel between queueing its sender and making it
+ * unready, WAIT_PENDING still set.
+ */
+void inject_imto_pending_stall(thread_t *sender)
+{
+    if (sender->tid + 1 !=
+            atomic_load_explicit(&stall_pending_tid, memory_order_acquire) ||
+        !sender->process)
+        return;
+    atomic_store_explicit(&imto_pending_seen, NULL, memory_order_relaxed);
+    (void) inject_stall_pred(STALL_IMTO_PENDING, sender->process->pid, NULL,
+                             NULL, inject_imto_pending_waited, sender);
+}
+
 /* Called on the hart of thp, still its current thread, before the hart switches
  * away from it. Callers may hold the dispatch lock; thp may be NULL.
  */
@@ -2733,6 +2816,10 @@ static atomic_uint *inject_arm_tid(unsigned site)
         return &stall_send_pick_tid;
     case STALL_IMTO_BOUNCE:
         return &stall_imto_tid;
+    case STALL_DEFERRED_FIRE:
+        return &stall_deferred_tid;
+    case STALL_IMTO_PENDING:
+        return &stall_pending_tid;
     case STALL_BLOCK_RECHECK:
         return &stall_recheck_tid;
     case STALL_INJECT_SNAPSHOT:
@@ -3244,6 +3331,22 @@ void kext_debug_inject(void *data)
         ret = inject_stall_arm_tid(STALL_TIMER_FIRE, arg0, (uint32_t) arg1,
                                    (unsigned) (arg1 >> 32));
         break;
+    case INJECT_OP_STALL_IMTO_PENDING:
+        ret = inject_stall_arm_tid(STALL_IMTO_PENDING, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
+        break;
+    case INJECT_OP_DEFERRED_FIRE_RETURNED:
+        atomic_store_explicit(&deferred_returned, true, memory_order_release);
+        break;
+    case INJECT_OP_STALL_DEFERRED_FIRE:
+        ret = inject_arm_prepare(STALL_DEFERRED_FIRE, arg0, (uint32_t) arg1);
+        if (ret == EOK) {
+            atomic_store_explicit(&deferred_returned, false,
+                                  memory_order_relaxed);
+            inject_arm_commit(STALL_DEFERRED_FIRE, arg0, (uint32_t) arg1,
+                              (unsigned) (arg1 >> 32));
+        }
+        break;
     case INJECT_OP_SYNC_WAKE_CLAIMS:
         ret = atomic_load_explicit(&wake_claims, memory_order_acquire);
         break;
@@ -3332,6 +3435,16 @@ void kext_debug_inject(void *data)
         else if (arg0 == INJECT_SITE_IRQ_MARK_WAITED)
             ret = atomic_load_explicit(&stall_site[STALL_IRQ_MARK].done_seen,
                                        memory_order_acquire);
+        else if (arg0 == INJECT_SITE_DEFERRED_FIRE_PAST)
+            ret =
+                atomic_load_explicit(&stall_site[STALL_DEFERRED_FIRE].finished,
+                                     memory_order_acquire) &&
+                atomic_load_explicit(&stall_site[STALL_DEFERRED_FIRE].done_seen,
+                                     memory_order_acquire);
+        else if (arg0 == INJECT_SITE_IMTO_PENDING_SEEN)
+            ret =
+                atomic_load_explicit(&stall_site[STALL_IMTO_PENDING].done_seen,
+                                     memory_order_acquire);
         else if (arg0 == INJECT_SITE_NETCON_PASSED)
             ret = atomic_load_explicit(&stall_site[STALL_NETCON_READY].finished,
                                        memory_order_acquire);

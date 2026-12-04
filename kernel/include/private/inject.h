@@ -820,6 +820,33 @@ enum {
  */
 #define INJECT_OP_STALL_RUNMASK_MOVE 211
 
+/* STALL_DEFERRED_FIRE(pid, tid << 32 | ms): the next past-deadline timeout of
+ * thread tid (as pthread_t) of pid that block_release() or an IPC or join
+ * transition captured holds that hart in timeout_deferred_fire() after it found
+ * the timeout still armed and before it delivers the fire. The hold ends once
+ * tid has left the wait the fire names and is blocked in a receive again
+ * (judged only once DEFERRED_FIRE_RETURNED has said the first receive
+ * returned), on SITE_RELEASE, or after ms milliseconds.
+ * SITE_STATUS(INJECT_SITE_DEFERRED_FIRE_PAST) reports whether it ended on that
+ * new receive and the fire has since been delivered.
+ */
+#define INJECT_OP_STALL_DEFERRED_FIRE 200
+
+/* STALL_IMTO_PENDING(pid, tid << 32 | ms): the next send of thread tid (as
+ * pthread_t) of pid that queues on a local channel holds its hart with the send
+ * on the queue and the sender's WAIT_PENDING bit still set. The hold ends once
+ * a receive that bounces this sender for its immediate REPLY timeout has found
+ * the bit set and goes on to wait for it, on SITE_RELEASE, or after ms
+ * milliseconds. SITE_STATUS(INJECT_SITE_IMTO_PENDING_SEEN) reports whether it
+ * ended on that bounce.
+ */
+#define INJECT_OP_STALL_IMTO_PENDING 201
+
+/* DEFERRED_FIRE_RETURNED(): the receive named by the fire that
+ * STALL_DEFERRED_FIRE holds has returned to its caller.
+ */
+#define INJECT_OP_DEFERRED_FIRE_RETURNED 206
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -869,6 +896,8 @@ enum inject_site {
     STALL_NETCON_READY,
     STALL_LOAN_MATCH,
     STALL_RUNMASK_MOVE,
+    STALL_DEFERRED_FIRE,
+    STALL_IMTO_PENDING,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -882,7 +911,9 @@ enum inject_site {
     INJECT_SITE_IRQ_CLAIM_MOVED,
     INJECT_SITE_IRQ_MARK_WAITED,
     INJECT_SITE_NETCON_PASSED,
-    INJECT_SITE_LOAN_MATCH_RELEASED
+    INJECT_SITE_LOAN_MATCH_RELEASED,
+    INJECT_SITE_DEFERRED_FIRE_PAST,
+    INJECT_SITE_IMTO_PENDING_SEEN
 };
 
 #define INJECT_SPIN_MAX_MS 10000

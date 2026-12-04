@@ -2979,6 +2979,7 @@ static int sendv_body(thread_t *act,
             channel_send_add_locked(chp, sender);
         }
         kspinlock_unlock(&chp->lock);
+        inject_imto_pending_stall(sender);
 
         /* Now actually take sender off the runnable queue. In the window
          * between pril_add and unready, sender is on send_queue with state
@@ -3649,8 +3650,10 @@ restart_recv:
 
     if (imto_bounce) {
         while ((thp->internal_flags & RTMUX_ITF_WAIT_PENDING) &&
-               thread_wake_seq(thp) == imto_seq)
+               thread_wake_seq(thp) == imto_seq) {
+            inject_note_imto_pending(thp);
             __asm__ volatile("" ::: "memory");
+        }
         cpu_smp_mb();
         inject_imto_bounce_stall(thp);
         (void) force_ready_wait(thp, ETIMEDOUT | _FORCE_LOCAL_TIMEOUT,
