@@ -10,7 +10,7 @@
 #
 # Three jobs:
 # - proxy, nightly on a hosted runner: the soak bounded by laps instead of
-#   time, 8 laps (about 31 minutes), through make check-laps;
+#   time, 8 laps (about 23 minutes), through make check-laps;
 # - soak, weekly or on demand: make check-soak HOURS=24. A GitHub-hosted job
 #   stops at 6 hours, so the day-long run needs a self-hosted runner: the
 #   repository variable SOAK_RUNNER names its label, and a manual run can name
@@ -100,9 +100,12 @@ jobs:
       - run: make defconfig
       - name: Build
         run: make -j"$(nproc)"
-      # The guest runs HOURS plus 15 minutes at most (qemu-regress.sh's soak
-      # timeout); 26 hours of that and the build stay under the step's 1740
-      # minutes, which leaves the job's last hour to the report and the upload.
+      # HOURS are guest hours on QEMU's instruction-count clock: 0.85 host
+      # hours each on a hosted runner, 1.10 on the reference host. 26 of them
+      # at 1.10 (1716 minutes) stay under this step's 1740; the build before it
+      # and the report and the upload after it share the rest of the job's 1800
+      # (qemu-regress.sh's own timeout allows half as long again, so this step's
+      # is the one that holds).
       - name: Soak
         timeout-minutes: 1740
         env:

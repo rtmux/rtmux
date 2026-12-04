@@ -48,13 +48,16 @@
 
 #define SOAK_CTL "/soak-ctl"
 
-/* The soak's QEMU functional threshold, twice the worst case measured
- * (docs/rt-budgets.md, "Periodic task lateness over a soak"): a bound on the
- * emulator under this load, not a real-time claim. The task's period is 1 ms,
- * but nothing here says a wake comes within 1 ms; the lateness line gives the
- * distribution. Not rt-abuse's 20 ms: on one hart under the whole suite, QEMU's
- * whole translation-cache flushes stop the guest for tens of milliseconds a few
- * times a lap.
+/* The soak's QEMU functional threshold, kept at twice the worst case measured
+ * on the host's clock (docs/rt-budgets.md, "Periodic task lateness over a
+ * soak"): a bound on the emulator under this load, not a real-time claim. The
+ * task's period is 1 ms, but nothing here says a wake comes within 1 ms; the
+ * lateness line gives the distribution. qemu-regress.sh now runs the soak on
+ * QEMU's instruction-count clock, where an 8-lap soak's worst wake was 24.6 ms,
+ * since on the host's clock a translation-cache flush or a busy runner stops
+ * the guest for hundreds of milliseconds. The threshold was left where it was;
+ * one hosted run on that clock still woke the task 460 ms late, and its cause
+ * is open (docs/rt-budgets.md).
  */
 #define SOAK_BUDGET_NS 115000000L
 
