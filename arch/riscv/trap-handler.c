@@ -378,10 +378,26 @@ static void interrupt_return(CPU_REGISTERS *interrupted, bool from_user)
     if (from_user) {
         unsigned cpu = get_cpunum();
         thread_t *cur = get_active_thread(cpu);
-        if (!cur || &cur->reg != interrupted ||
-            pcpu_array[cpu].pc_pending_preempt_prio ||
-            (atomic_load_explicit(&cur->async_flags, memory_order_acquire) &
-             (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)))
+        bool same = cur && &cur->reg == interrupted;
+        bool pending = atomic_load_explicit(&prio_defer_pending[cpu],
+                                            memory_order_relaxed);
+        unsigned resched =
+            same ? atomic_load_explicit(&cur->async_flags,
+                                        memory_order_acquire) &
+                       (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)
+                 : 0;
+
+        /* A sampled return is decided without the preemption sentinel, so that
+         * nothing but the queued settle can send it to the dispatcher. The
+         * sentinel stays set for kernel_exit to consume.
+         */
+        bool sampled = same && pending && !resched && inject_busy_gate(cur);
+        bool dispatch = !same ||
+                        (!sampled && pcpu_array[cpu].pc_pending_preempt_prio) ||
+                        pending || resched;
+        if (sampled)
+            inject_busy_return(dispatch);
+        if (dispatch)
             enter_dispatch_exit();
     }
 }
@@ -1293,10 +1309,15 @@ void strap_handler_c(CPU_REGISTERS *regs)
 
         /* A timer fell due on the boot hart during this call: kernel_exit
          * catches the clock up and expires the timers due (clock_catch_up),
-         * and dispatches a thread they woke that outranks this one. U-mode
-         * only, where act->reg is the frame kernel_exit resumes.
+         * and dispatches a thread they woke that outranks this one. A call
+         * such as MsgCurrent can also leave a priority update queued on this
+         * hart. Settle it before returning to U-mode, where act->reg is the
+         * frame kernel_exit resumes.
          */
-        if (!from_smode && clock_catch_up_due(get_cpunum()))
+        if (!from_smode &&
+            (clock_catch_up_due(get_cpunum()) ||
+             atomic_load_explicit(&prio_defer_pending[get_cpunum()],
+                                  memory_order_relaxed)))
             switch_pending = true;
         if (switch_pending) {
             kernel_exit();

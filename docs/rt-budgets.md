@@ -161,6 +161,95 @@ p99-ns: 829700
 histogram-artifact: artifacts/rt/qemu-virt-tracelogger-irq.irq.csv
 ```
 
+On 2026-12-03, two four-hart QEMU boots compared a baseline kernel with a
+candidate that checks for deferred priority work before returning to
+user mode from an IRQ or a fast syscall. Both ran
+`CPUS=4 scripts/qemu-regress.sh --mode tracelogger-irq --keep-logs`.
+Each completed 50 RTC alarms with zero early wakes and zero timeouts.
+The trace decoder paired 49 IRQ claims with IST dispatches in each boot and
+reported one unmatched claim and one unmatched dispatch in each.
+
+| Kernel | Alarm seed | Wake p50 / max (µs) | IRQ claim to IST dispatch p50 / max (µs) |
+| --- | ---: | ---: | ---: |
+| Baseline | 1796282726773555493 | 462.242 / 4,851.142 | 2,935.2 / 22,059.4 |
+| Both return checks | 1796282937421699977 | 384.482 / 8,482.099 | 2,768.4 / 26,311.8 |
+
+Both reported p50s fell and both maxima rose in this pair. With one boot per
+kernel, different alarm sequences and a heavily loaded host, these samples
+leave the effect of the change on IRQ latency unresolved.
+
+Three further four-hart pairs used a common initramfs and identical alarm
+delays within each pair. Each boot completed all 50 alarms and yielded 49
+paired IRQ spans. The baseline ran first in each pair. Times are in ms.
+For the 50 wakes, this table averages the two middle samples. The guest
+wake p50 in the preceding table uses the upper middle sample.
+
+| Seed | Wake median / max, baseline | Wake median / max, candidate | IRQ claim to IST dispatch median / max, baseline | IRQ claim to IST dispatch median / max, candidate |
+| ---: | ---: | ---: | ---: | ---: |
+| 162001 | 0.4262 / 8.8964 | 0.4480 / 7.6255 | 2.7693 / 19.4364 | 2.9397 / 18.4812 |
+| 162002 | 0.4164 / 5.2189 | 0.4663 / 14.3596 | 2.9896 / 95.5607 | 2.9781 / 15.6194 |
+| 162003 | 0.4354 / 10.7833 | 0.4444 / 6.9813 | 2.7617 / 16.2628 | 2.9142 / 30.7001 |
+
+Candidate wake medians rose by 21.8, 49.9 and 8.9 µs, respectively.
+The IRQ-span medians moved in both directions. Fixed run order and shared
+host scheduling (load averages of 97–100 at launch) limit attribution.
+
+A second series ran both orders for each seed on the same images. The table
+gives the candidate median minus the baseline median in µs. Each of the
+12 fresh boots completed 50 alarms and yielded 49 paired IRQ spans. All
+four boots for a given seed used the same 50 requested delays.
+
+| Seed | Wake, baseline first | Wake, candidate first | IRQ span, baseline first | IRQ span, candidate first |
+| ---: | ---: | ---: | ---: | ---: |
+| 162001 | +5.5 | +41.8 | −2,067.4 | +23.2 |
+| 162002 | −9.7 | −36.8 | +19.5 | −22.4 |
+| 162003 | −34.5 | +25.4 | +596.7 | +769.4 |
+
+The wake-median difference changed sign with run order for seed 162003.
+Each seed and order has one pair on a shared host, so the effect of the
+return checks on wake latency remains unresolved.
+
+In a separate four-hart experiment, a passive observer timed each successful
+`MsgCurrent` handoff from queueing the server's priority update to completing
+it. A custom guest selector ran the VFS name-unlink detach and opener checks.
+Each kernel ran ten boots with the same initramfs and 90-second timeout, first
+the baseline, then IRQ-only, then both checks. All three builds configured
+a 1 ms initial scheduling tick.
+
+| Return sites checked | Completed boots | Completed boots with zero handoffs | Handoffs timed | Handoffs over 1 ms | Maximum enqueue to settle (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 10 | 2 | 16 | 1 | 2,422.3 |
+| User IRQ | 8 | 2 | 18 | 2 | 45,819.4 |
+| User IRQ and fast syscall | 8 | 1 | 17 | 0 | 327.5 |
+
+For the one baseline handoff over 1 ms, 2,360.7 µs elapsed before the
+direct IRQ return decision and 61.6 µs from that decision to settlement.
+The two IRQ-only overruns took 45,819.4 and 38,239.1 µs from enqueue to
+settlement. In both cases the observer recorded only a fast syscall return
+on the matching frame before the kernel took the update off the queue.
+
+In completed boots, all 18 IRQ-only handoffs used the fast syscall return.
+All 17 observed handoffs with both checks used syscall dispatch and settled
+within one tick. The observer recorded a pending flag on IRQ return in four
+of 16 baseline handoffs and zero of 35 handoffs on the modified kernels.
+Two boots of each modified kernel timed out before the observer dump.
+Their cause and settle latencies are unknown. A subsequent exploratory
+RTC boot per kernel completed all 50 alarms; these boots used different
+seeds and are excluded from the matched-seed comparison.
+
+On 2026-12-04, `syscall_testing --prio-busy-return` (a debug-inject lane
+stage) timed the other case: a client leaves REPLY by timeout while a FIFO
+thread spins in user mode on the boot hart, and the interrupt that finds the
+server's settle queued returns as that thread's frame. The sampled return is
+decided without the preemption request, so only the pending-settle check can
+send it to the dispatcher. Sixty four-hart multi-threaded TCG boots each took
+the sample, dispatched and settled, 0.9 to 17.8 ms after the queueing (median
+1.8 ms, 7 within the 1 ms tick, host load average 38 to 60). Three
+single-threaded boots with `-icount shift=1,sleep=off`, which changes the
+guest clock model as well as the threading, settled in 6.8, 6.8 and 44.2 µs,
+all within the tick. The pair does not isolate what makes up the
+multi-threaded delays. These are QEMU observations, not a hardware bound.
+
 IRQ wake-latency measurement method (Q26). The two IRQ fixtures, `irq-notify` and
 `irq-latency`, share `tests/userland/rt-latency/rtc-probe.h`. Every attempt programs
 the goldfish-rtc alarm a seeded uniform delay in [1, 10] ms ahead (xorshift64*; the

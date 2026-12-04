@@ -1769,6 +1769,11 @@ int main(int argc, char *argv[])
         runmask_inherit_move();
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--prio-busy-return")) {
+        printf("[loan_busy_return]\n");
+        loan_busy_return();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--prio-loan-context")) {
         printf("[loan_settle_context]\n");
         (void) loan_settle_context();

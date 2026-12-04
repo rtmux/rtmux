@@ -361,6 +361,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A thread created while the call that moved its creator is still finishing
     # on the old hart inherits the new run mask.
     stage suite --runmask-inherit-move
+    # A settle queued under a busy user thread sends that thread's interrupt
+    # return to the dispatcher.
+    stage suite --prio-busy-return
     # The wake-latency probe must report a hart held with interrupts off as a
     # late wake: the detector behind the smp-invariants gate, tested against
     # a real stall.

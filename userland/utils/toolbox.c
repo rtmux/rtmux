@@ -206,7 +206,8 @@ static const struct toolbox_applet applets[] = {
      "prio-settle-thread MIN | prio-settle-idle MIN | prio-settle-departure "
      "MAX | "
      "prio-settle-reset | prio-settle-hold MS | prio-settle-held MIN | "
-     "prio-settle-hold-settles MIN | rcu-stall-waits HART [reset] | "
+     "prio-settle-hold-settles MIN | busy-settle-arm PID SPINNER SERVER | "
+     "busy-settle-report | rcu-stall-waits HART [reset] | "
      "poison-process PID | poison-status | poison-release | "
      "stall-remote-pin PID MS | remote-pin-seen | fail-cred-alloc PID | "
      "soul-grow POOL PID | soul-grow-status"},
@@ -4545,6 +4546,15 @@ static int applet_inject(int argc, char **argv)
                              ? INJECT_OP_STALL_CANCEL
                              : INJECT_OP_STALL_FORCE_READY,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+    } else if (argc == 5 && !strcmp(argv[1], "busy-settle-arm")) {
+        uint64_t pid, spinner, server;
+        if (inject_parse_u64(argv[2], &pid) || !pid ||
+            inject_parse_u64(argv[3], &spinner) || spinner > UINT32_MAX ||
+            inject_parse_u64(argv[4], &server) || server > UINT32_MAX)
+            return 2;
+        rc = inject_call(INJECT_OP_BUSY_SETTLE, pid, spinner << 32 | server);
+    } else if (argc == 2 && !strcmp(argv[1], "busy-settle-report")) {
+        rc = inject_call(INJECT_OP_BUSY_SETTLE, 0, 0);
     } else if (argc == 3 && prio_settle_min_what(argv[1]) >= 0) {
         /* Exit 0 when at least MIN of the counted events happened since the
          * last reset (prio_settle_min_what).

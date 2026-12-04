@@ -143,8 +143,11 @@ enum lock_class {
                             * nothing else.
                             */
     LOCK_CLASS_PRIO_DEFER, /* the lists of servers awaiting a priority
-                            * settle, one per hart: leaf, taken by force_ready
-                            * under any caller lock and holding nothing else.
+                            * settle, one per hart: a leaf, taken by
+                            * force_ready under any caller lock and holding
+                            * nothing else but, with CONFIG_DEBUG_INJECT, the
+                            * busy-return sample's debug lock
+                            * (kernel/debug/inject.c).
                             */
     LOCK_CLASS_MSG_COPY,   /* the kernel copier's job lists (msg_copy_slock,
                             * kernel/ipc/fastmsg.c): a leaf, taken with no lock

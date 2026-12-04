@@ -56,8 +56,9 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_SITE_STATUS || op == INJECT_OP_INTR_SELECT_SEEN ||
            op == INJECT_OP_ALLOC_STATUS || op == INJECT_OP_SCHED_SET_STATUS ||
            op == INJECT_OP_SCHED_SET_DISPLACED || op == INJECT_OP_PTE_PROBE ||
-           op == INJECT_OP_MANIP_PARTIAL || op == INJECT_OP_PRIO_SETTLE_STATS ||
-           op == INJECT_OP_XFER_STATS || op == INJECT_OP_RCU_STALL_WAITS ||
+           op == INJECT_OP_BUSY_SETTLE || op == INJECT_OP_MANIP_PARTIAL ||
+           op == INJECT_OP_PRIO_SETTLE_STATS || op == INJECT_OP_XFER_STATS ||
+           op == INJECT_OP_RCU_STALL_WAITS ||
            op == INJECT_OP_KPAGE_ZERO_STATUS || op == INJECT_OP_ARM_QUERY ||
            op == INJECT_OP_PIN_COUNT || op == INJECT_OP_BLOCK_RELEASE_SENDER ||
            op == INJECT_OP_REMOTE_REACH || op == INJECT_OP_EXIT_OVERLAPS ||
@@ -160,6 +161,120 @@ void inject_note_prio_work(void)
                              memory_order_relaxed))
         atomic_fetch_add_explicit(&prio_departure_work, 1,
                                   memory_order_relaxed);
+}
+
+/* The busy-return sample (BUSY_SETTLE). The boot hart alone advances an armed
+ * sample; the lock, a leaf of the debug class, keeps an arm or a report from
+ * another hart out of a hook in flight.
+ */
+enum { BUSY_OFF, BUSY_ARMED, BUSY_QUEUED, BUSY_GATED, BUSY_RETURNED };
+static struct {
+    unsigned stage;
+    unsigned pid, spinner, server; /* pthread_t values, tid plus one */
+    unsigned preempt;
+    uint64_t queued, settled;
+    bool dispatched;
+} busy;
+static kspinlock_t busy_slock = {
+    .spin.name = "busy_slock",
+    .class_id = LOCK_CLASS_DEBUG,
+    .owner_hart = 0xFF,
+};
+
+static bool busy_is(const thread_t *thp, unsigned tid)
+{
+    return thp->process && (unsigned) thp->process->pid == busy.pid &&
+           thp->tid + 1 == tid;
+}
+
+void inject_busy_queued(const thread_t *srv)
+{
+    if (get_cpunum() != boot_cpunum)
+        return;
+    unsigned long flags = kspinlock_lock_irqsave(&busy_slock);
+    if (busy.stage == BUSY_ARMED && busy_is(srv, busy.server)) {
+        busy.queued = r_time();
+        busy.stage = BUSY_QUEUED;
+    }
+    kspinlock_unlock_irqrestore(&busy_slock, flags);
+}
+
+bool inject_busy_gate(const thread_t *cur)
+{
+    bool take;
+
+    if (get_cpunum() != boot_cpunum)
+        return false;
+    unsigned long flags = kspinlock_lock_irqsave(&busy_slock);
+
+    /* A settle that already ran leaves nothing to sample: what is queued now is
+     * another server's.
+     */
+    take = busy.stage == BUSY_QUEUED && !busy.settled &&
+           busy_is(cur, busy.spinner);
+    if (take) {
+        busy.preempt = pcpu_array[boot_cpunum].pc_pending_preempt_prio;
+        busy.stage = BUSY_GATED;
+    }
+    kspinlock_unlock_irqrestore(&busy_slock, flags);
+    return take;
+}
+
+void inject_busy_return(bool dispatch)
+{
+    unsigned long flags = kspinlock_lock_irqsave(&busy_slock);
+    if (busy.stage == BUSY_GATED) {
+        busy.dispatched = dispatch;
+        busy.stage = BUSY_RETURNED;
+    }
+    kspinlock_unlock_irqrestore(&busy_slock, flags);
+}
+
+void inject_busy_settled(const thread_t *srv)
+{
+    if (get_cpunum() != boot_cpunum)
+        return;
+    unsigned long flags = kspinlock_lock_irqsave(&busy_slock);
+    if (busy.stage >= BUSY_QUEUED && !busy.settled && busy_is(srv, busy.server))
+        busy.settled = r_time();
+    kspinlock_unlock_irqrestore(&busy_slock, flags);
+}
+
+static int busy_settle_op(uint64_t pid, uint64_t tids)
+{
+    unsigned spinner = (unsigned) (tids >> 32), server = (unsigned) tids;
+    unsigned long flags;
+
+    if (pid) {
+        if (pid > INT_MAX || !spinner || !server || spinner == server)
+            return -EINVAL;
+        flags = kspinlock_lock_irqsave(&busy_slock);
+        busy.stage = BUSY_ARMED;
+        busy.pid = (unsigned) pid;
+        busy.spinner = spinner;
+        busy.server = server;
+        busy.preempt = 0;
+        busy.queued = busy.settled = 0;
+        busy.dispatched = false;
+        kspinlock_unlock_irqrestore(&busy_slock, flags);
+        return 0;
+    }
+    flags = kspinlock_lock_irqsave(&busy_slock);
+    bool sampled = busy.stage == BUSY_RETURNED, dispatched = busy.dispatched;
+    unsigned preempt = busy.preempt;
+    uint64_t settled = busy.settled;
+    uint64_t delay = settled ? settled - busy.queued : 0;
+    busy.stage = BUSY_OFF;
+    kspinlock_unlock_irqrestore(&busy_slock, flags);
+
+    uint64_t tick =
+        qtimeptr->cycles_per_sec * qtimeptr->nsec_inc / 1000000000ULL;
+    kprintf(
+        "busy-settle sampled=%u dispatched=%u preempt=%u settled=%u "
+        "delay=%llu tick=%llu\n",
+        sampled, dispatched, preempt, settled != 0, (unsigned long long) delay,
+        (unsigned long long) tick);
+    return sampled && dispatched && settled ? 0 : -ENOENT;
 }
 
 /* The idle hold (PRIO_SETTLE_STATS 4), one word so that a reset and the boot
@@ -3319,6 +3434,9 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_SCHED_SET_DISPLACED:
         ret = atomic_load_explicit(&sched_displaced, memory_order_acquire);
+        break;
+    case INJECT_OP_BUSY_SETTLE:
+        ret = busy_settle_op(arg0, arg1);
         break;
     case INJECT_OP_PRIO_SETTLE_STATS:
         if (arg0 == 2) {

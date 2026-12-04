@@ -482,7 +482,8 @@ static inline void thread_prio_update(thread_t *thp)
  * idles (idle_settle_deferred when it idles), and, on SMP only, also in the
  * idle loop before it sleeps (idle_settle_deferred again). srv need be neither
  * running nor ready: a server blocked on a second server is settled too. Takes
- * one leaf spinlock (LOCK_CLASS_PRIO_DEFER) and no other lock.
+ * one spinlock (LOCK_CLASS_PRIO_DEFER), under which only a CONFIG_DEBUG_INJECT
+ * kernel takes another, a debug-class leaf.
  */
 void rdecl thread_prio_defer_settle(thread_t *srv);
 

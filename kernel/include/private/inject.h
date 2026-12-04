@@ -139,6 +139,17 @@
  */
 #define INJECT_OP_PRIO_SETTLE_STATS 19
 
+/* BUSY_SETTLE(pid, spinner << 32 | server, as pthread_t values) arms one sample
+ * of a deferred priority settle that meets a busy user thread on the boot hart:
+ * the server of that process queued there, and the next interrupt that finds a
+ * settle queued as the spinner's frame, with no reschedule flag set on it,
+ * returns, unless the server was settled before then. That return is decided
+ * without the preemption sentinel, so only the queued settle can send it to the
+ * dispatcher. BUSY_SETTLE(0, 0) disarms, prints the sample and returns EOK when
+ * the return took the dispatch path and the settle ran, ENOENT otherwise.
+ */
+#define INJECT_OP_BUSY_SETTLE 210
+
 /* FIRE_IST(pid, id): deliver one interrupt of interrupt attachment id of
  * process pid to its thread, as the dispatch of its source would, without the
  * mask and claim of a real source: EOK, or ESRCH for no such attachment. A test

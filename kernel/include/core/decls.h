@@ -639,6 +639,10 @@ void inject_note_sched_return(thread_t *act, bool switched);
 void inject_in_departure(int on);
 void inject_note_prio_work(void);
 void inject_note_prio_deferred_run(void);
+void inject_busy_queued(const thread_t *srv);
+bool inject_busy_gate(const thread_t *cur);
+void inject_busy_return(bool dispatch);
+void inject_busy_settled(const thread_t *srv);
 bool inject_idle_hold(unsigned cpu);
 int inject_should_fail_turnstile(process_t *prp); /* debug/inject.c */
 void inject_note_manip_failure(unsigned pages);
@@ -982,6 +986,23 @@ static inline void inject_in_departure(int on)
 }
 static inline void inject_note_prio_work(void) {}
 static inline void inject_note_prio_deferred_run(void) {}
+static inline void inject_busy_queued(const thread_t *srv)
+{
+    (void) srv;
+}
+static inline bool inject_busy_gate(const thread_t *cur)
+{
+    (void) cur;
+    return false;
+}
+static inline void inject_busy_return(bool dispatch)
+{
+    (void) dispatch;
+}
+static inline void inject_busy_settled(const thread_t *srv)
+{
+    (void) srv;
+}
 static inline bool inject_idle_hold(unsigned cpu)
 {
     (void) cpu;

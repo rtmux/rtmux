@@ -66,6 +66,9 @@ ANNOTATIONS = {
     # and the SOUL_GROW_CHECK arm.
     "poison_hold_slock": "LOCK_CLASS_DEBUG",
     "grow_slock": "LOCK_CLASS_DEBUG",
+    # busy_slock (kernel/debug/inject.c) is declared with .class_id =
+    # LOCK_CLASS_DEBUG, a leaf around the busy-return settle sample.
+    "busy_slock": "LOCK_CLASS_DEBUG",
 }
 
 # As ANNOTATIONS, for an acquire target inside one function only: a bare

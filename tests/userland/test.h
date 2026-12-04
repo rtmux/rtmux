@@ -171,6 +171,7 @@ void test_reply_fault(void);
 int test_pin_mask(unsigned mask);
 int condloan_create(pthread_t *tid, int prio, void *(*fn)(void *), void *arg);
 int sched_set_error_after_lowering(void);
+void loan_busy_return(void);
 int loan_settle_context(void);
 void runmask_inherit_move(void);
 int sched_set_error_while_migrating(void);
