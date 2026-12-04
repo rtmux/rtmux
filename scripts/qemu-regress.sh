@@ -3945,6 +3945,8 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  timeout_start_wake_race[[:space:]]*$' \
             '^  PASS  rejected stall arm deferred-fire[[:space:]]*$' \
             '^  PASS  rejected stall arm imto-pending[[:space:]]*$' \
+            '^  PASS  rejected stall arm stop-park[[:space:]]*$' \
+            '^  PASS  rejected stall arm stop-parked[[:space:]]*$' \
             '^  PASS  IMTO bounce waits for a queuing sender[[:space:]]*$' \
             '^  PASS  deferred timeout leaves a later receive alone[[:space:]]*$' \
             '^  PASS  block recheck race fixture[[:space:]]*$' \

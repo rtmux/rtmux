@@ -771,6 +771,45 @@ reviewed and recorded. The gate is pure static text analysis, so it runs in the
 default make check next to check-lock-rank. Check: make check-preempt-inventory.
 The current tree classifies 141 loops (73 bounded, 9 checkpointed, 59 irqoff).
 
+### Stop-request lock hold
+
+On each of three four-hart QEMU boots, a process issued 32
+`ONE_THREAD_HOLD` / `ONE_THREAD_CONT` pairs to a peer that waited on a
+semaphore for release. Every request succeeded and each peer joined.
+A diagnostic build recorded the existing outermost `irqoff_open` and
+`irqoff_close` timestamp difference for the tagged acquisitions in
+`thread_stop_request`. The tag is inside the interval. The diagnostic
+logged after unlock, which is also where an optional reschedule IPI is
+sent. The probe did not record IPI delivery.
+
+| Boot | 1-tick difference | 2-tick difference |
+| --- | ---: | ---: |
+| 1 | 14 | 18 |
+| 2 | 19 | 13 |
+| 3 | 11 | 21 |
+
+The largest observed difference was two ticks on a 10 MHz guest clock.
+Quantization permits an interval approaching 0.3 µs for that reading.
+Acquisition spin occurs before the opening timestamp. The workload
+did not exercise deliberate contention or measure spin time, so these
+figures do not bound total interrupts-off latency.
+
+A local evidence directory, not in the tree, contains
+the diagnostic diff (`instr.patch`), guest source (`hold.c`), runner
+(`run.py`), binary hashes and serial logs. An initial guest binary exited
+with status 139 before recording a sample. The table uses the three
+subsequent boots of the rebuilt binary (`native-1.log` through `native-3.log`).
+
+```perf-evidence
+claim: all 96 tagged requests produced a timestamp difference of one or two guest ticks
+metric: outermost stop-request lock interval measured by the existing irqoff hooks, excluding acquisition spin
+command: from the evidence directory, python3 run.py rerun.log boots the instrumented image on host CPUs 4–7 and executes stop-hold
+config: fc5ec796 with instr.patch, CONFIG_INSTRUMENTATION=y, guest roottask build bdc3a9d69760-d, CPUS=4 EMU_ICOUNT=1, RV64 single-thread TCG
+baseline: stop_one_thread on fc5ec796 published the request without taking thread_stop_slock
+result: 44 one-tick and 52 two-tick differences, zero failed requests in the three measured boots
+rollback-threshold: no absolute hardware threshold specified for this hold
+```
+
 ### Teardown span against the process table
 
 Two teardown phases used to walk a global table. Destroying a capability-gated

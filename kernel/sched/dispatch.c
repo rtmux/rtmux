@@ -2938,6 +2938,55 @@ static bool ready_wait_switch_out(const thread_t *thp)
 }
 #endif
 
+/* The thread each hart is parking for a pending stop (thread_stop_park). */
+static thread_t *stop_parking[CONFIG_PROCESSORS_MAX];
+
+/* Park thp, whose wait is ending, if its pending stop still stands.
+ *
+ * A continue takes the pending stop off and readies thp if it reads as stopped
+ * (thread_stop_clear), so one that came between a look at the stop and the
+ * store of STATE_STOPPED would find neither, and thp would stay stopped with
+ * nothing pending to resume it. This hart names thp in stop_parking before it
+ * looks at the stop again, and until the state is stored; a continue takes the
+ * stop off before it reads stop_parking, and waits there. So either the look
+ * finds the stop gone and thp is not parked, or the continue finds thp stopped
+ * and is the one that readies it. A lock cannot order the two: the wake holds
+ * locks that rank above thread_stop_slock.
+ *
+ * Called with a dispatch lock held, so interrupts are off and the continue
+ * never waits for a preempted hart. Nothing is locked or called out to while
+ * thp is named: the caller traces the stop afterwards.
+ * Returns whether thp was parked.
+ */
+static bool rdecl thread_stop_park(thread_t *thp)
+{
+    unsigned cpu = get_cpunum();
+    bool stop;
+
+    __atomic_store_n(&stop_parking[cpu], thp, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    stop = (__atomic_load_n(&thp->flags, __ATOMIC_RELAXED) &
+            (RTMUX_FLG_THR_TO_BE_STOPPED | RTMUX_FLG_THR_KILLSELF)) ==
+           RTMUX_FLG_THR_TO_BE_STOPPED;
+    if (stop) {
+        inject_stop_park_stall(thp, false);
+        thp->state = STATE_STOPPED;
+        snap_time(&thp->timestamp_last_block, 0);
+        inject_stop_park_stall(thp, true);
+    }
+    __atomic_store_n(&stop_parking[cpu], NULL, __ATOMIC_RELEASE);
+    return stop;
+}
+
+/* Wait until no hart is parking thp, whose pending stop the caller took off. */
+static void rdecl thread_stop_park_wait(const thread_t *thp)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (unsigned cpu = 0; cpu < num_processors; cpu++)
+        while (__atomic_load_n(&stop_parking[cpu], __ATOMIC_ACQUIRE) == thp)
+            inject_note_stop_waited(thp);
+}
+
 /* ready_default takes the per-CPU dispatch lock internally around the
  * dispatch-list mutation; all callers funnel through the same lock.
  *
@@ -3008,14 +3057,13 @@ static void rdecl ready_default(thread_t *thp)
 
     /* Make sure the thread does not have a pending stop */
     if ((thp->flags & RTMUX_FLG_THR_TO_BE_STOPPED) &&
-        !(thp->flags & RTMUX_FLG_THR_KILLSELF)) {
-        thp->state = STATE_STOPPED;
-        snap_time(&thp->timestamp_last_block, 0);
+        !(thp->flags & RTMUX_FLG_THR_KILLSELF) && thread_stop_park(thp)) {
         _TRACE_TH_EMIT_STATE(thp, STOPPED);
         chk_dispatch(0);
         SCHED_UNLOCK_LOCAL();
         return;
     }
+    inject_note_stop_ready(thp);
 
     /* The wakeup is decided: the wait it ends is over (force_ready_wait). A
      * duplicate ready() returned above without touching the count.
@@ -3296,13 +3344,20 @@ static void rdecl block_and_ready_switch(thread_t *thp)
      */
     if ((thp->flags & RTMUX_FLG_THR_TO_BE_STOPPED) &&
         !(thp->flags & RTMUX_FLG_THR_KILLSELF)) {
-        thp->state = STATE_STOPPED;
-        _TRACE_TH_EMIT_STATE(thp, STOPPED);
-        /* block() takes sched_slock — call it before our acquire. */
-        block();
-        chk_dispatch(1);
-        return;
+        bool parked;
+
+        SCHED_LOCK_LOCAL();
+        parked = thread_stop_park(thp);
+        SCHED_UNLOCK_LOCAL();
+        if (parked) {
+            _TRACE_TH_EMIT_STATE(thp, STOPPED);
+            /* block() takes sched_slock — call it before our acquire. */
+            block();
+            chk_dispatch(1);
+            return;
+        }
     }
+    inject_note_stop_ready(thp);
 
     dispatch_owner_ready(thp,
                          __builtin_return_address(0)); /* before the lock */
@@ -4109,6 +4164,25 @@ static void rdecl adjust_priority_default(thread_t *thp,
     SCHED_UNLOCK(outer_dpp);
 }
 
+/* Publish the stop and its flags under the same lock as thread_stop_clear. A
+ * newborn supplies a process mask: a continue that has already cleared those
+ * process flags must also cancel this request. Readers that need a consistent
+ * view of internal_flags and TO_BE_STOPPED must hold this lock.
+ */
+void rdecl thread_stop_request(thread_t *thp,
+                               unsigned flags,
+                               unsigned iflags,
+                               unsigned proc_mask)
+{
+    kspinlock_lock(&thread_stop_slock);
+    if (!proc_mask || (thp->process->flags & proc_mask)) {
+        if (iflags)
+            ITF_SET(thp, iflags);
+        atomic_or(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED | flags);
+    }
+    kspinlock_unlock(&thread_stop_slock);
+}
+
 int rdecl stop_one_thread(process_t *prp,
                           int tid,
                           unsigned flags,
@@ -4116,12 +4190,10 @@ int rdecl stop_one_thread(process_t *prp,
 {
     thread_t *thp, *thp2;
 
-
     if ((tid < prp->threads.nentries) &&
         (thp = VECP2(thp2, &prp->threads, tid))) {
         if ((thp == thp2) || (thp->flags & RTMUX_FLG_THR_WAAA)) {
-            atomic_or(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED | flags);
-            ITF_SET(thp, iflags);
+            thread_stop_request(thp, flags, iflags, 0);
 #if CONFIG_PROCESSORS_MAX > 1
             if (thp->state == STATE_RUNNING &&
                 thp != get_active_thread(get_cpunum())) {
@@ -4209,13 +4281,15 @@ void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags)
 }
 
 /* Take thp's pending stop off and ready it if it is stopped: the continue side
- * of thread_stop_self. Parameters:
+ * of thread_stop_self and of a wake that parks thp (thread_stop_park).
+ * Parameters:
  *   thp : a thread of a process the caller continues
  */
 void rdecl thread_stop_clear(thread_t *thp)
 {
     kspinlock_lock(&thread_stop_slock);
     atomic_clr(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED);
+    thread_stop_park_wait(thp);
     if (thp->state == STATE_STOPPED)
         ready(thp);
     kspinlock_unlock(&thread_stop_slock);

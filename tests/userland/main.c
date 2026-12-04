@@ -1465,6 +1465,8 @@ int main(int argc, char *argv[])
         return debug_lifetime_target_child();
     if (argc == 4 && !strcmp(argv[1], "--debug-lifetime-owner"))
         return debug_lifetime_owner_child(argc, argv);
+    if (argc == 2 && !strcmp(argv[1], "--debug-stop-park"))
+        return debug_stop_park_child();
     if (argc == 2 && !strcmp(argv[1], "--debug-stop-spin"))
         return debug_stop_spin_child();
     if (argc == 2 && !strcmp(argv[1], "--debug-flags-child")) {

@@ -59,6 +59,7 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_BUSY_SETTLE || op == INJECT_OP_MANIP_PARTIAL ||
            op == INJECT_OP_PRIO_SETTLE_STATS || op == INJECT_OP_XFER_STATS ||
            op == INJECT_OP_RCU_STALL_WAITS ||
+           op == INJECT_OP_STOP_PARK_READIES ||
            op == INJECT_OP_KPAGE_ZERO_STATUS || op == INJECT_OP_ARM_QUERY ||
            op == INJECT_OP_PIN_COUNT || op == INJECT_OP_BLOCK_RELEASE_SENDER ||
            op == INJECT_OP_REMOTE_REACH || op == INJECT_OP_EXIT_OVERLAPS ||
@@ -418,6 +419,8 @@ static struct {
     [STALL_REMOTE_PIN] = {.pid = -1},
     [STALL_DEFERRED_FIRE] = {.pid = -1},
     [STALL_IMTO_PENDING] = {.pid = -1},
+    [STALL_STOP_PARK] = {.pid = -1},
+    [STALL_STOP_PARKED] = {.pid = -1},
     [STALL_ARM] = {.pid = -1},
     [STALL_NETCON_READY] = {.pid = -1},
     [STALL_RUNMASK_MOVE] = {.pid = -1},
@@ -741,6 +744,7 @@ static atomic_uint stall_timer_tid;  /* and the STALL_TIMER_FIRE site */
 static atomic_uint stall_imto_tid, stall_recheck_tid;
 static atomic_uint stall_deferred_tid; /* and the STALL_DEFERRED_FIRE site */
 static atomic_uint stall_pending_tid;  /* and the STALL_IMTO_PENDING site */
+static atomic_uint stall_park_tid, stall_parked_tid; /* STALL_STOP_PARK(ED) */
 static atomic_uint stall_snapshot_tid;
 
 /* Stand in for the PLIC handler finding thp as its hart's active thread: set
@@ -2564,6 +2568,87 @@ void inject_deferred_fire_done(void)
                           memory_order_release);
 }
 
+/* For each of STALL_STOP_PARK and STALL_STOP_PARKED: the thread its last arm
+ * named, as pid << 32 | tid, and how often a wake readied that thread from
+ * STATE_STOPPED.
+ */
+static struct stop_park_probe {
+    atomic_ullong target;
+    atomic_uint readies;
+} stop_park_probe[2];
+
+/* The thread a continue last waited for while a hart parked it. A waiting
+ * continue notes it on every pass, so a new arm may clear it under a hold.
+ */
+static const thread_t *_Atomic stop_waited;
+
+static unsigned long long inject_stop_park_key(const thread_t *thp)
+{
+    return thp->process
+               ? (unsigned long long) thp->process->pid << 32 | (thp->tid + 1)
+               : 0;
+}
+
+static bool inject_stop_park_continued(void *arg)
+{
+    return atomic_load_explicit(&stop_waited, memory_order_acquire) == arg;
+}
+
+/* Called by a thread's ready path between its look at a pending stop and the
+ * store of STATE_STOPPED, and again after the store (parked). Ends once a
+ * continue of the thread waits for this hart.
+ */
+void inject_stop_park_stall(thread_t *thp, bool parked)
+{
+    enum inject_site site = parked ? STALL_STOP_PARKED : STALL_STOP_PARK;
+    atomic_uint *tid = parked ? &stall_parked_tid : &stall_park_tid;
+
+    if (thp->tid + 1 != atomic_load_explicit(tid, memory_order_acquire) ||
+        !thp->process)
+        return;
+    (void) inject_stall_pred(site, thp->process->pid, NULL, NULL,
+                             inject_stop_park_continued, thp);
+}
+
+/* Called on each pass of a continue waiting for a hart that parks thp. */
+void inject_note_stop_waited(const thread_t *thp)
+{
+    atomic_store_explicit(&stop_waited, thp, memory_order_release);
+}
+
+/* Called by a wake past its last return that leaves thp off a run queue, so
+ * each count from STATE_STOPPED is one insertion of a stopped thread.
+ */
+void inject_note_stop_ready(const thread_t *thp)
+{
+    if (thp->state != STATE_STOPPED)
+        return;
+    for (int i = 0; i < 2; i++)
+        if (inject_stop_park_key(thp) ==
+            atomic_load_explicit(&stop_park_probe[i].target,
+                                 memory_order_acquire))
+            atomic_fetch_add_explicit(&stop_park_probe[i].readies, 1,
+                                      memory_order_relaxed);
+}
+
+static int inject_stall_stop_park(enum inject_site site,
+                                  uint64_t pid,
+                                  uint64_t arg1)
+{
+    struct stop_park_probe *probe = &stop_park_probe[site == STALL_STOP_PARKED];
+    unsigned tid = (unsigned) (arg1 >> 32);
+    int ret = inject_arm_prepare(site, pid, (uint32_t) arg1);
+
+    if (ret != EOK)
+        return ret;
+    atomic_store_explicit(&stop_waited, NULL, memory_order_relaxed);
+    atomic_store_explicit(&probe->readies, 0, memory_order_relaxed);
+    atomic_store_explicit(&probe->target, pid << 32 | tid,
+                          memory_order_release);
+    inject_arm_commit(site, pid, (uint32_t) arg1, tid);
+    return EOK;
+}
+
 /* The sender a receive last bounced while its WAIT_PENDING bit was set. */
 static const thread_t *_Atomic imto_pending_seen;
 
@@ -2820,6 +2905,10 @@ static atomic_uint *inject_arm_tid(unsigned site)
         return &stall_deferred_tid;
     case STALL_IMTO_PENDING:
         return &stall_pending_tid;
+    case STALL_STOP_PARK:
+        return &stall_park_tid;
+    case STALL_STOP_PARKED:
+        return &stall_parked_tid;
     case STALL_BLOCK_RECHECK:
         return &stall_recheck_tid;
     case STALL_INJECT_SNAPSHOT:
@@ -3331,6 +3420,16 @@ void kext_debug_inject(void *data)
         ret = inject_stall_arm_tid(STALL_TIMER_FIRE, arg0, (uint32_t) arg1,
                                    (unsigned) (arg1 >> 32));
         break;
+    case INJECT_OP_STALL_STOP_PARK:
+        ret = inject_stall_stop_park(STALL_STOP_PARK, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_STOP_PARKED:
+        ret = inject_stall_stop_park(STALL_STOP_PARKED, arg0, arg1);
+        break;
+    case INJECT_OP_STOP_PARK_READIES:
+        ret = (int) atomic_load_explicit(&stop_park_probe[arg0 == 1].readies,
+                                         memory_order_relaxed);
+        break;
     case INJECT_OP_STALL_IMTO_PENDING:
         ret = inject_stall_arm_tid(STALL_IMTO_PENDING, arg0, (uint32_t) arg1,
                                    (unsigned) (arg1 >> 32));
@@ -3441,6 +3540,14 @@ void kext_debug_inject(void *data)
                                      memory_order_acquire) &&
                 atomic_load_explicit(&stall_site[STALL_DEFERRED_FIRE].done_seen,
                                      memory_order_acquire);
+        else if (arg0 == INJECT_SITE_STOP_PARK_WAITED ||
+                 arg0 == INJECT_SITE_STOP_PARKED_WAITED)
+            ret = atomic_load_explicit(
+                &stall_site[arg0 == INJECT_SITE_STOP_PARK_WAITED
+                                ? STALL_STOP_PARK
+                                : STALL_STOP_PARKED]
+                     .done_seen,
+                memory_order_acquire);
         else if (arg0 == INJECT_SITE_IMTO_PENDING_SEEN)
             ret =
                 atomic_load_explicit(&stall_site[STALL_IMTO_PENDING].done_seen,

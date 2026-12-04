@@ -178,7 +178,8 @@ static const struct toolbox_applet applets[] = {
      "stall-imto-bounce PID TID MS | stall-block-recheck PID TID MS | "
      "stall-timeout-start PID TID MS | stall-deferred-fire PID TID MS | "
      "deferred-fire-returned | "
-     "stall-imto-pending PID TID MS | "
+     "stall-imto-pending PID TID MS | stall-stop-park PID TID MS | "
+     "stall-stop-parked PID TID MS | stop-park-readies 0|1 | "
      "pin PID TID saturate|restore|idle | "
      "fire-ist PID ID | take-race PID TID | take-race-status | "
      "stall-thread-create PID MS | stall-irq-dispatch PID MS | "
@@ -3260,6 +3261,8 @@ static int inject_check_stall_arm(const char *name)
         {"block-release", INJECT_OP_STALL_BLOCK_RELEASE, STALL_BLOCK_RELEASE},
         {"deferred-fire", INJECT_OP_STALL_DEFERRED_FIRE, STALL_DEFERRED_FIRE},
         {"imto-pending", INJECT_OP_STALL_IMTO_PENDING, STALL_IMTO_PENDING},
+        {"stop-park", INJECT_OP_STALL_STOP_PARK, STALL_STOP_PARK},
+        {"stop-parked", INJECT_OP_STALL_STOP_PARKED, STALL_STOP_PARKED},
     };
     const struct inject_arm_case *c = NULL;
     const uint64_t pid = INT32_MAX, first_tid = 1234, second_tid = 5678;
@@ -4048,6 +4051,10 @@ static int applet_inject(int argc, char **argv)
             [INJECT_SITE_DEFERRED_FIRE_PAST] = "deferred-fire-past",
             [STALL_IMTO_PENDING] = "imto-pending",
             [INJECT_SITE_IMTO_PENDING_SEEN] = "imto-pending-seen",
+            [STALL_STOP_PARK] = "stop-park",
+            [STALL_STOP_PARKED] = "stop-parked",
+            [INJECT_SITE_STOP_PARK_WAITED] = "stop-park-waited",
+            [INJECT_SITE_STOP_PARKED_WAITED] = "stop-parked-waited",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -4179,6 +4186,17 @@ static int applet_inject(int argc, char **argv)
                               argv[4]);
     } else if (argc == 2 && !strcmp(argv[1], "deferred-fire-returned")) {
         rc = inject_call(INJECT_OP_DEFERRED_FIRE_RETURNED, 0, 0);
+    } else if (argc == 5 && (!strcmp(argv[1], "stall-stop-park") ||
+                             !strcmp(argv[1], "stall-stop-parked"))) {
+        return inject_tid_arm(!strcmp(argv[1], "stall-stop-park")
+                                  ? INJECT_OP_STALL_STOP_PARK
+                                  : INJECT_OP_STALL_STOP_PARKED,
+                              argv[2], argv[3], argv[4]);
+    } else if (argc == 3 && !strcmp(argv[1], "stop-park-readies") &&
+               (!strcmp(argv[2], "0") || !strcmp(argv[2], "1"))) {
+        /* Exit status: the count, capped at 254; 255 for an error. */
+        rc = inject_call(INJECT_OP_STOP_PARK_READIES, !strcmp(argv[2], "1"), 0);
+        return rc < 0 ? 255 : (rc > 254 ? 254 : rc);
     } else if (argc == 5 && !strcmp(argv[1], "stall-imto-pending")) {
         return inject_tid_arm(INJECT_OP_STALL_IMTO_PENDING, argv[2], argv[3],
                               argv[4]);

@@ -2846,7 +2846,7 @@ static void rejected_stall_arms(void)
         "ready",         "switch",        "timer-fire",    "steal",
         "reprio",        "block",         "cap-peek",      "send-pick",
         "imto-bounce",   "block-recheck", "timeout-start", "block-release",
-        "deferred-fire", "imto-pending",
+        "deferred-fire", "imto-pending",  "stop-park",     "stop-parked",
     };
     char name[80];
 

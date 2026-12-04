@@ -47,6 +47,10 @@ int rdecl stop_one_thread(process_t *prp,
                           unsigned flags,
                           unsigned iflags);
 int rdecl cont_one_thread(process_t *prp, int tid, unsigned flags);
+void rdecl thread_stop_request(thread_t *thp,
+                               unsigned flags,
+                               unsigned iflags,
+                               unsigned proc_mask);
 void rdecl thread_stop_self(thread_t *thp);
 void rdecl thread_stop_clear(thread_t *thp);
 void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags);

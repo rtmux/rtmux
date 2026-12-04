@@ -310,6 +310,7 @@ int debug_lifetime_target_child(void);
 int debug_lifetime_owner_child(int argc, char *argv[]);
 int debug_stop_spin_child(void);
 int stop_continue_window(void);
+int debug_stop_park_child(void);
 void test_leak(void);
 extern unsigned killspawn_slow_reap_ms;
 void test_gauges(void);

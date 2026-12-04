@@ -2894,19 +2894,15 @@ void rdecl thread_specret(thread_t *thp)
 
     /* A thread is born unto a stopped process: make sure it stops too. A
      * continue clears the process flag before it takes the pending stop off
-     * each thread under thread_stop_slock, so look at the flag again under that
-     * lock: a continue that came between the first look and the stop request
-     * would otherwise find no stop to take off, and the thread would stay
-     * stopped for good.
+     * each thread under thread_stop_slock, so thread_stop_request looks at the
+     * flag again under that lock: a continue that came between the first look
+     * and the stop request would otherwise find no stop to take off, and the
+     * thread would stay stopped for good.
      */
     if (thp->process->flags &
-        (RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_STOPPED)) {
-        kspinlock_lock(&thread_stop_slock);
-        if (thp->process->flags &
-            (RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_STOPPED))
-            atomic_or(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED);
-        kspinlock_unlock(&thread_stop_slock);
-    }
+        (RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_STOPPED))
+        thread_stop_request(
+            thp, 0, 0, RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_STOPPED);
     atomic_clr(&thp->flags, RTMUX_FLG_THR_WAAA);
 }
 

@@ -34,6 +34,7 @@
 #include <sys/poll.h>
 #include <sys/procfs.h>
 #include <sys/debug.h>
+#include <sys/rtmux-core.h>
 #include <sys/states.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1119,6 +1120,163 @@ static void stop_window_case(bool debugger)
     check(r == STOP_WINDOW_PASS, name, detail);
 }
 
+#define PARK_HOLD_MS "2000"
+#define PARK_RUN_MS 5000 /* longer than the hold */
+
+/* Stop-park fixture: receive on a channel of its own, named to the parent after
+ * the ready byte. Each thing received is answered with a byte on stdout.
+ */
+int debug_stop_park_child(void)
+{
+    union {
+        struct _notification pulse;
+        char data[16];
+    } buf;
+    char byte = TARGET_READY;
+    int chid = channel_create(0);
+
+    if (chid == -1 || write(STDOUT_FILENO, &byte, 1) != 1 ||
+        write(STDOUT_FILENO, &chid, sizeof chid) != sizeof chid)
+        return 1;
+    for (;;) {
+        int rcvid = msg_receive(chid, &buf, sizeof buf, NULL);
+
+        if (rcvid == -1)
+            return 1;
+        if (rcvid > 0)
+            (void) msg_reply(rcvid, 0, NULL, 0);
+        byte = 'R';
+        if (write(STDOUT_FILENO, &byte, 1) != 1)
+            return 1;
+    }
+}
+
+struct park_waker {
+    int coid;
+    bool send; /* a timed send, else a pulse */
+    atomic_int go;
+    int rc, err;
+};
+
+/* Ends the target's receive from hart 2, which then holds its park. */
+static void *park_waker_main(void *raw)
+{
+    struct park_waker *w = raw;
+    uint64_t ns = 20000000000ULL;
+    char req = 'w';
+
+    (void) test_pin_mask(4);
+    while (!atomic_load(&w->go))
+        sleep_ms(1);
+    if (atomic_load(&w->go) < 0)
+        return NULL;
+    if (!w->send)
+        w->rc =
+            msg_send_notification(w->coid, -1, _NOTIFICATION_CODE_MINAVAIL, 1);
+    else {
+        /* A timed send takes block_and_ready() to hand over to the target. */
+        (void) __timer_timeout(CLOCK_MONOTONIC,
+                               RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY, NULL,
+                               &ns, NULL);
+        w->rc = msg_send(w->coid, &req, 1, NULL, 0);
+    }
+    w->err = w->rc == -1 ? errno : 0;
+    return NULL;
+}
+
+/* A wake that parks a stopped thread looks at the stop and stores
+ * STATE_STOPPED. Hold it on either side of that store and send SIGCONT: the
+ * thread must run, readied from the stop exactly once. The wake is a pulse,
+ * which parks in ready(), or a timed send, which parks in block_and_ready().
+ *
+ * Returns true, judging nothing, if retry is allowed and the SIGCONT took
+ * longer than the hold to return, so that it never met the held wake.
+ */
+static bool stop_park_attempt(bool send, bool parked, bool retry)
+{
+    char *argv[] = {"syscall_testing", "--debug-stop-park", NULL};
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    static struct park_waker w;
+    struct child t = {.pid = -1, .in = -1, .out = -1};
+    const char *site = parked ? "stop-parked" : "stop-park";
+    bool serving = false, waking = false, stopped = false, held = false;
+    bool continued = false, waited = false, ran = false, missed = false;
+    int chid = -1, readies = -1;
+    uint64_t sent_at;
+    long cont_ms = -1;
+    pthread_t waker;
+    char byte = 0, name[96], detail[200];
+
+    snprintf(name, sizeof name, "SIGCONT %s a %s parks a stop resumes once",
+             parked ? "after" : "before", send ? "timed send" : "pulse");
+    w = (struct park_waker) {.coid = -1, .send = send, .rc = -2};
+    serving = inject_serve_start(&srv) == 0;
+    if (!serving || !spawn_child(&t, argv) || !read_byte(t.out, &byte, 5000) ||
+        byte != TARGET_READY)
+        goto out;
+    if (!read_full(t.out, &chid, sizeof chid, 5000) ||
+        (w.coid = connect_attach(0, t.pid, chid, RTMUX_SIDE_CHANNEL, 0)) ==
+            -1 ||
+        !test_child_blocked(t.pid, STATE_RECEIVE, 5000))
+        goto out;
+    waking = pthread_create(&waker, NULL, park_waker_main, &w) == 0;
+    if (!waking || kill(t.pid, SIGSTOP) != 0)
+        goto out;
+    int report = wait_report(t.pid, WUNTRACED, STOP_LAND_MS);
+
+    stopped = report != -1 && WIFSTOPPED(report);
+    if (!stopped || inject_serve_cmd(&srv, "stall-%s %d 1 " PARK_HOLD_MS, site,
+                                     (int) t.pid) != 0)
+        goto out;
+    atomic_store(&w.go, 1);
+    held = inject_serve_cmd(&srv, "site-wait %s", site) == 0;
+    if (!held)
+        goto out;
+    sent_at = test_mono_ns();
+    continued = kill(t.pid, SIGCONT) == 0;
+    cont_ms = (long) ((test_mono_ns() - sent_at) / 1000000ULL);
+    ran = continued && read_byte(t.out, &byte, PARK_RUN_MS) && byte == 'R';
+    waited = inject_serve_cmd(&srv, "site-status %s-waited", site) == 0;
+    readies = inject_serve_cmd(&srv, "stop-park-readies %d", parked);
+out:
+    if (serving) {
+        (void) inject_serve_cmd(&srv, "stall-%s 2147483647 1 1", site);
+        (void) inject_serve_cmd(&srv, "site-release %s", site);
+    }
+    if (waking && !atomic_load(&w.go))
+        atomic_store(&w.go, -1);
+    if (t.pid > 0) {
+        (void) kill(t.pid, SIGKILL);
+        (void) reap_child(&t, 10000);
+    }
+    /* The target's end ends a send it never received. */
+    if (waking)
+        (void) pthread_join(waker, NULL);
+    snprintf(detail, sizeof detail,
+             "stopped %d, held %d, continued %d in %ld ms, continue waited %d, "
+             "ran %d, readied %d times; wake rc %d errno %d",
+             stopped, held, continued, cont_ms, waited, ran, readies, w.rc,
+             w.err);
+    missed = retry && held && continued && !waited && ran && readies == 1 &&
+             w.rc == 0 && cont_ms >= atol(PARK_HOLD_MS) / 2;
+    printf("stop_park: %s: %s%s\n", name, detail, missed ? ", retried" : "");
+    if (!missed)
+        check(held && continued && waited && ran && readies == 1 && w.rc == 0,
+              name, detail);
+    if (w.coid != -1)
+        (void) __connect_detach((uint64_t) w.coid);
+    child_close(&t);
+    if (srv.to >= 0)
+        inject_serve_stop(&srv);
+    return missed;
+}
+
+static void stop_park_case(bool send, bool parked)
+{
+    for (int tries = 1; stop_park_attempt(send, parked, tries < 5); tries++)
+        ;
+}
+
 /* --stop-continue-window, a debug-inject stage. */
 int stop_continue_window(void)
 {
@@ -1134,6 +1292,8 @@ int stop_continue_window(void)
     (void) test_pin_mask(1);
     stop_window_case(false);
     stop_window_case(true);
+    for (int i = 0; i < 4; i++)
+        stop_park_case(i & 1, i & 2);
     (void) test_pin_mask(~0U);
     if (old_sigpipe != SIG_ERR)
         (void) signal(SIGPIPE, old_sigpipe);

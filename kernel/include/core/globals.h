@@ -416,8 +416,9 @@ EXT kspinlock_t intr_attach_slock;
  */
 EXT kspinlock_t roottask_stack_slock;
 
-/* Orders a thread taking its own pending stop against a continue of it
- * (thread_stop_self, thread_stop_clear). Rank STOP.
+/* Orders publication of a stop request, the thread taking its own pending stop,
+ * and a continue (thread_stop_request, thread_stop_self, thread_stop_clear).
+ * Rank STOP.
  */
 EXT kspinlock_t thread_stop_slock;
 

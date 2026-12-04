@@ -842,6 +842,23 @@ enum {
  */
 #define INJECT_OP_STALL_IMTO_PENDING 201
 
+/* STALL_STOP_PARK(pid, tid << 32 | ms) and STALL_STOP_PARKED(...): the next
+ * wake that parks thread tid (as pthread_t) of pid for a pending stop holds its
+ * hart, interrupts off and its dispatch lock held, before (PARK) or after
+ * (PARKED) it stores STATE_STOPPED. The hold ends once a continue is waiting
+ * for this hart to finish the park, on SITE_RELEASE, or after ms milliseconds.
+ * SITE_STATUS(INJECT_SITE_STOP_PARK_WAITED or _PARKED_WAITED) reports whether
+ * it ended on that continue. Each arm also restarts STOP_PARK_READIES().
+ */
+#define INJECT_OP_STALL_STOP_PARK 202
+#define INJECT_OP_STALL_STOP_PARKED 203
+
+/* STOP_PARK_READIES(parked): how often the thread last named by STALL_STOP_PARK
+ * (parked 0) or STALL_STOP_PARKED (1) was readied from STATE_STOPPED since that
+ * arm.
+ */
+#define INJECT_OP_STOP_PARK_READIES 204
+
 /* DEFERRED_FIRE_RETURNED(): the receive named by the fire that
  * STALL_DEFERRED_FIRE holds has returned to its caller.
  */
@@ -898,6 +915,8 @@ enum inject_site {
     STALL_RUNMASK_MOVE,
     STALL_DEFERRED_FIRE,
     STALL_IMTO_PENDING,
+    STALL_STOP_PARK,
+    STALL_STOP_PARKED,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -913,7 +932,9 @@ enum inject_site {
     INJECT_SITE_NETCON_PASSED,
     INJECT_SITE_LOAN_MATCH_RELEASED,
     INJECT_SITE_DEFERRED_FIRE_PAST,
-    INJECT_SITE_IMTO_PENDING_SEEN
+    INJECT_SITE_IMTO_PENDING_SEEN,
+    INJECT_SITE_STOP_PARK_WAITED,
+    INJECT_SITE_STOP_PARKED_WAITED
 };
 
 #define INJECT_SPIN_MAX_MS 10000
