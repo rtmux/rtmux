@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Enforce the commit-message rules of CONTRIBUTING.md ("Git Commit Style"), so a
+# message is rejected while it is still cheap to rewrite.
+#
+#   commit-msg.hook <file>   as Git runs it, on the message being edited
+#   commit-msg.hook -        a stored message on standard input (pre-push)
+#
+# A false rejection is the expensive mistake: it teaches --no-verify. Rules that
+# cannot be decided mechanically (mood, "what and why") reject only the forms
+# that are wrong beyond argument. Calibrated against 400 commits of main.
+
+set -uo pipefail
+export LC_ALL=C
+
+file=${1:-}
+if [ -z "$file" ]; then
+    echo "usage: ${0##*/} <message-file>|-" >&2
+    exit 2
+fi
+if [ "$file" = - ]; then
+    # A stored message is what it is: a '#' line in it is content.
+    message=$(cat)
+else
+
+    # The editor's copy still holds Git's comments and, with -v, the diff below
+    # the scissors line; Git strips both only after this hook has run.
+    message=$(sed '/-\{8,\}[[:space:]]*>8[[:space:]]*-\{8,\}/,$d' "$file" | git stripspace --strip-comments)
+fi
+subject=${message%%$'\n'*}
+body=
+[ "$message" = "$subject" ] || body=${message#*$'\n'}
+second=${body%%$'\n'*}
+failed=0
+
+error()
+{
+    printf 'Commit message: %s\n' "$1" >&2
+    failed=1
+}
+
+# Subjects Git composes itself skip the subject rules, not the rest. The merge
+# forms are spelled out: "Merge the free lists" is an ordinary subject.
+generated=0
+case "$subject" in
+    fixup!\ * | squash!\ * | amend!\ * | Revert\ \"* | Reapply\ \"* | \
+        Merge\ branch\ * | Merge\ branches\ * | Merge\ tag\ * | Merge\ commit\ * | \
+        Merge\ pull\ request\ * | Merge\ remote-tracking\ branch\ *) generated=1 ;;
+esac
+
+# An optional lower-case module prefix ("scripts: ") is not counted.
+head=$subject
+if [[ $subject =~ ^[a-z0-9_/-]+:\ (.*)$ ]]; then
+    head=${BASH_REMATCH[1]}
+fi
+first_word=$(tr '[:upper:]' '[:lower:]' <<< "${head%%[[:space:]]*}")
+conventional='^([[:alpha:]]+(\([^)]*\))?!|[[:alpha:]]+\([^)]*\)|feat|fix|chore|refactor|perf|style): '
+opens=${subject//[^(]/}
+
+if [ "$generated" -eq 0 ]; then
+    if [ -z "$head" ]; then
+        error "a descriptive subject is required"
+    elif [ "${#head}" -gt 50 ]; then
+        error "subject exceeds 50 characters (${#head})"
+    elif [[ $head != *[[:space:]]* ]]; then
+        error "subject must contain more than one word"
+    fi
+    case "$head" in
+        [[:space:]]*) error "subject must not start with whitespace" ;;
+        [!A-Z]*) error "subject must start with a capital letter" ;;
+    esac
+    [[ $head != *. ]] || error "subject must not end with a period"
+
+    # Imperative mood: only the past-tense, third-person and gerund forms of
+    # common verbs. An unlisted verb passes, the safe direction to be wrong in.
+    case "$first_word" in
+        added | adds | adding | adjusted | adjusts | adjusting | amended | amends | \
+            amending | avoided | avoids | avoiding | bumped | bumps | bumping | \
+            changed | changes | changing | checked | checks | checking | cleaned | \
+            cleans | cleaning | copied | copies | copying | corrected | corrects | \
+            correcting | created | creates | creating | deleted | deletes | deleting | \
+            disabled | disables | disabling | dropped | drops | dropping | enabled | \
+            enables | enabling | fixed | fixes | fixing | handled | handles | \
+            handling | implemented | implements | implementing | improved | \
+            improves | improving | introduced | introduces | introducing | merged | \
+            merges | merging | moved | moves | moving | refactored | refactors | \
+            refactoring | removed | removes | removing | renamed | renames | \
+            renaming | replaced | replaces | replacing | resolved | resolves | \
+            resolving | reverted | reverts | reverting | tested | tests | testing | \
+            updated | updates | updating | used | uses | using)
+            error "subject must use the imperative mood ('Fix', not 'Fixed' or 'Fixes')"
+            ;;
+    esac
+
+    # A scope in parentheses or a bang is never a module prefix, and these type
+    # words are not module names; "docs:" and "ci:" stay legal prefixes.
+    [[ ! $subject =~ $conventional ]] || error "subject must not use conventional-commit syntax ('feat:', 'fix(x):')"
+    [[ $subject != *\`* ]] || error "subject must not contain backticks"
+    [ "${#opens}" -le 1 ] || error "subject overuses parentheses"
+fi
+
+# Printable ASCII also rules out a tab and a stray control byte.
+[[ $message != *[^\ -~$'\n']* ]] || error "message must be printable ASCII (no em dashes, typographic quotes or tabs)"
+
+[ -z "$second" ] || error "separate the subject from the body with a blank line"
+
+# Rule 6, except where everything past column 72 is one word holding a URL, an
+# indented line (a quoted log or code), or a trailer.
+while IFS= read -r line; do
+    [ "${#line}" -gt 72 ] || continue
+    [[ $line != [[:space:]]* && ! $line =~ ^[A-Za-z-]+:\  ]] || continue
+    lead=${line:0:72}
+    case "${lead##*[[:space:]]}${line:72}" in
+        *[[:space:]]*) ;;
+        *http://?* | *https://?*) continue ;;
+    esac
+    error "body lines must not exceed 72 characters"
+    break
+done <<< "$body"
+
+# Rule 7, in the one form that can be seen: a section announcing the mechanism.
+if grep -qiE '^(how|implementation( (details|notes|steps))?|steps?)[[:space:]]*:' <<< "$body"; then
+    error "body must explain what and why, not how"
+fi
+
+# By machine identity (a bot account, an assistant vendor's address), not by
+# name: a person may well be called Claude.
+if grep -qiE '^co-authored-by:.*(\[bot\]|@anthropic\.com|@openai\.com|copilot)|generated (with|by) .*(claude|copilot|chatgpt|codex|gemini)' <<< "$message"; then
+    error "no machine attribution (assistant Co-authored-by, 'Generated with' footers)"
+fi
+
+exit "$failed"

@@ -1,0 +1,31 @@
+# Top-level EditorConfig file
+root = true
+
+[*]
+end_of_line = lf
+trim_trailing_whitespace = true
+insert_final_newline = true
+
+# C and C++ follow .clang-format (make indent); Python follows them. Assembly
+# is left out: clang-format never touches it and some of it indents with tabs.
+[*.{c,h,cc,cpp,cxx,hh,hpp,hxx,py}]
+indent_style = space
+indent_size = 4
+
+# Shell scripts, including the Git hooks and their installer, which carry no
+# .sh suffix. The shfmt keys apply when shfmt runs without flags; nothing gates
+# on them, so match the script you edit.
+[{*.sh,*.hook,install-git-hooks}]
+indent_style = space
+indent_size = 4
+function_next_line = true
+switch_case_indent = true
+space_redirects = true
+binary_next_line = true
+
+[{Makefile,*.mk,Kconfig*}]
+indent_style = tab
+
+# A trailing double space is a Markdown line break.
+[*.md]
+trim_trailing_whitespace = false

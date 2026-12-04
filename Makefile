@@ -50,7 +50,7 @@ LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 .PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm
 .PHONY: check-rt-abuse check-soak check-soak-checker
 .PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead check-event-contract check-laps
-.PHONY: check-qemu-deps check-lkl-differential-deps check-map-phys-inventory check-rcu-sched driver-gate indent check-indent check-style-deps
+.PHONY: check-qemu-deps check-lkl-differential-deps check-map-phys-inventory check-rcu-sched driver-gate indent check-indent check-style-deps hooks uninstall-hooks check-git-hooks check-quick
 .PHONY: posix-matrix check-posix-matrix check-posix-matrix-strict-ignore check-posix-matrix-options check-pse51 check-opts-pse51 check-posix-profile-header check-posix-profile-config check-posix-profile-surface posix-profile-boot-probe check-lkl-floor check-lkl-profile lkl-profile-smoke check-syscall-abi check-libc-abi
 
 # Ensure include/arch symlink matches CONFIG_ARCH before anything else
@@ -63,7 +63,9 @@ ifneq ($(ARCH_LINK_ACTUAL),$(ARCH_LINK_TARGET))
 endif
 endif
 
-all: $(AUTOCONF_H) $(VER_FILE) startup initramfs
+# Defined before 'all', which expands it as it is read.
+HOOK_STAMP := $(BUILD_DIR)/.hooks-installed
+all: $(AUTOCONF_H) $(VER_FILE) startup initramfs | $(HOOK_STAMP)
 
 # Verify QEMU is available. OpenSBI ships with QEMU 11+ (and macOS
 # Homebrew packages it that way), so we only check for the QEMU binary
@@ -1150,85 +1152,45 @@ driver-gate:
 	$(msg) CHECK driver import hygiene
 	$(Q)scripts/check-driver-import-hygiene.sh
 
-# ---------------------------------------------------------------------
-# Style enforcement: the two-pass pipeline — commentflow first
-# (banner shape, /* ... */ form, multi-line continuation), then
-# clang-format (layout from .clang-format).  `make indent` rewrites in
-# place; `make check-indent` reports drift and exits non-zero so CI can
-# gate on it.  Both walk C/C++ sources under include/, kernel/, lib/,
-# servers/, tools/, and userland/, skipping the cloned
-# tools/kconfig/ checkout.
-# ---------------------------------------------------------------------
-INDENT_DIRS := include kernel lib servers tools userland
-INDENT_FIND := find $(INDENT_DIRS) \
-    \( -path tools/kconfig -o -path '*/build' \) -prune -o \
-    -type f \( -name '*.c' -o -name '*.h' -o -name '*.cc' \
-              -o -name '*.cpp' -o -name '*.cxx' \
-              -o -name '*.hh' -o -name '*.hpp' -o -name '*.hxx' \) \
-    -print
-
-# commentflow (the comment-style pass) is not yet publicly released, so it is
-# optional: environments without it still get the mandatory clang-format pass.
-HAVE_COMMENTFLOW := $(shell command -v commentflow >/dev/null 2>&1 && echo 1)
-
-# clang-format 20 is required. Prefer the versioned executable, then accept an
-# unversioned one only if it reports the required major version. An explicit
-# CLANG_FORMAT override is checked by check-style-deps too.
-CLANG_FORMAT_VERSION_RE := 'clang-format version 20([.]|$$)'
-ifndef CLANG_FORMAT
-CLANG_FORMAT := $(shell for tool in clang-format-20 clang-format; do \
-    command -v "$$tool" >/dev/null 2>&1 || continue; \
-    version=$$("$$tool" --version 2>/dev/null) || continue; \
-    printf '%s\n' "$$version" | grep -Eq $(CLANG_FORMAT_VERSION_RE) || continue; \
-    command -v "$$tool"; break; done)
-endif
+# Style: scripts/indent.sh owns the scope, the clang-format 20 and the two
+# passes (commentflow, then clang-format); the pre-commit hook runs it too.
+# Both tools are required. CLANG_FORMAT=<path> names the clang-format.
+export CLANG_FORMAT
 
 check-style-deps:
-	@test -n "$(CLANG_FORMAT)" && \
-	    version=$$("$(CLANG_FORMAT)" --version 2>/dev/null) && \
-	    printf '%s\n' "$$version" | grep -Eq $(CLANG_FORMAT_VERSION_RE) || \
-	    { echo "Error: clang-format 20 not found (CLANG_FORMAT=$(CLANG_FORMAT))."; \
-	      echo "  Debian/Ubuntu: apt install clang-format-20"; \
-	      echo "  macOS:         brew install llvm@20 (keg-only: set CLANG_FORMAT"; \
-	      echo "                 to its bin/clang-format, see brew --prefix llvm@20)"; \
-	      echo "  Or set CLANG_FORMAT to a clang-format 20 executable."; exit 1; }
-ifneq ($(HAVE_COMMENTFLOW),1)
-	@echo "  Note: commentflow not found; skipping the comment-style pass."
-	@echo "        Install from https://github.com/sysprog21/commentflow."
-endif
+	$(Q)scripts/indent.sh deps
 
-indent: check-style-deps
-ifeq ($(HAVE_COMMENTFLOW),1)
-	$(msg) INDENT  commentflow pass 1/2
-	$(Q)$(INDENT_FIND) | xargs -P 8 -n 50 commentflow
-endif
-	$(msg) INDENT  clang-format pass 1/2
-	$(Q)$(INDENT_FIND) | xargs -P 8 -n 1 "$(CLANG_FORMAT)" -i
-ifeq ($(HAVE_COMMENTFLOW),1)
-	$(msg) INDENT  commentflow pass 2/2
-	$(Q)$(INDENT_FIND) | xargs -P 8 -n 50 commentflow
-	$(msg) INDENT  clang-format pass 2/2
-	$(Q)$(INDENT_FIND) | xargs -P 8 -n 1 "$(CLANG_FORMAT)" -i
-endif
+indent:
+	$(msg) INDENT style
+	$(Q)scripts/indent.sh fix
 
-check-indent: check-style-deps
+check-indent:
 	@echo "  CHECK    style compliance"
-	$(Q)set -e; \
-	    drift=$$(mktemp); trap 'rm -f $$drift' EXIT; \
-	    if [ -n "$(HAVE_COMMENTFLOW)" ]; then \
-	        $(INDENT_FIND) | xargs -P 8 -n 1 sh -c \
-	            'commentflow --check "$$1" >/dev/null 2>&1 || \
-	                 echo "$$1: commentflow drift"' _ >> $$drift; \
-	    fi; \
-	    $(INDENT_FIND) | xargs -P 8 -n 1 sh -c \
-	        '"$$1" --dry-run --Werror "$$2" >/dev/null 2>&1 || \
-	             echo "$$2: clang-format drift"' _ "$(CLANG_FORMAT)" >> $$drift; \
-	    if [ -s $$drift ]; then \
-	        echo "  FAIL    files out of style:"; \
-	        sort -u $$drift | sed 's/^/    /' | head -50; \
-	        n=$$(sort -u $$drift | wc -l | tr -d ' '); \
-	        echo "  ($$n total — run 'make indent' to rewrite)"; \
-	        exit 1; \
-	    else \
-	        echo "  PASS    all style checks clean"; \
-	    fi
+	$(Q)scripts/indent.sh check || { [ $$? -ne 1 ] || echo "  FAIL    run 'make indent' to rewrite"; exit 1; }
+	@echo "  PASS    all style checks clean"
+
+# Git hooks: HOOK_STAMP (defined above 'all') installs them on the first build;
+# a failed install leaves no stamp and never fails the build.
+$(HOOK_STAMP):
+	@mkdir -p $(@D)
+	@scripts/install-git-hooks --quiet && touch $@ 2> /dev/null || :
+
+hooks:
+	@scripts/install-git-hooks
+
+uninstall-hooks:
+	@scripts/install-git-hooks --uninstall
+
+check-git-hooks:
+	$(msg) CHECK Git hooks
+	$(Q)scripts/test-git-hooks.sh
+
+# The host gates that need neither a build nor QEMU: the pre-push hook runs
+# them before every push, and the static CI job runs them as one target.
+# One prerequisite line each, as for 'check', so check-ci-coverage sees them.
+check-quick: check-indent check-lkl-scripts check-make-target-names check-gap-anchors
+check-quick: check-formal-claims check-gate-cert check-assumptions check-evidence-claims
+check-quick: check-memory-safety-inventory check-map-phys-inventory check-crash-signatures
+check-quick: check-lock-rank check-driver-priorities check-prio-writes check-proc-flags
+check-quick: check-irq-contract check-rt-budgets check-syscall-abi check-pse51
+check-quick: check-soak-checker

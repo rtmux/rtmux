@@ -70,11 +70,10 @@ jobs:
       - uses: ./.github/actions/setup-rtmux
         with:
           qemu: 'false'
-      # check-indent skips its comment-reflow pass when commentflow is missing,
-      # which is right on a laptop and wrong here: clang-format leaves a comment
-      # wrapped short as it is, so only commentflow catches one. It ships as a
-      # release binary whose only tag is a rolling "latest", so its version is
-      # not frozen; a republished build shows up as drift in check-indent.
+      # check-indent requires commentflow, which clang-format cannot stand in
+      # for: it leaves a comment wrapped short as it is. It ships as a release
+      # binary whose only tag is a rolling "latest", so its version is not
+      # frozen; a republished build shows up as drift in check-indent.
       - name: Install commentflow
         env:
           GH_TOKEN: ${{ github.token }}
@@ -86,27 +85,25 @@ jobs:
         run: make defconfig
       - name: Build
         run: make -j"$(nproc)"
+      # check-quick is the list the pre-push hook runs; only the gates that need
+      # the build or extra tools are named here besides it.
       - name: POSIX / ABI / contract gates
         run: |
           make -k -j"$(nproc)" \
-               check-ci-coverage check-lkl-scripts check-make-target-names \
-               check-gap-anchors \
+               check-quick check-git-hooks \
+               check-ci-coverage \
                check-posix-matrix check-posix-matrix-strict-ignore \
-               check-posix-matrix-options check-pse51 \
+               check-posix-matrix-options \
                check-posix-profile-header check-posix-profile-config \
                check-posix-profile-surface check-lkl-profile \
-               check-syscall-abi check-libc-abi \
-               check-porting-contract check-kernel-nofp check-formal-claims \
-               check-gate-cert check-rt-budgets check-irq-contract \
-               check-platform-boundary-contracts check-lock-rank \
-               check-preempt-inventory check-assumptions \
-               check-evidence-claims check-memory-safety-inventory \
-               check-map-phys-inventory check-rcu-sched check-cap-v1 \
-               check-trace-export check-event-contract check-soak-checker \
+               check-libc-abi \
+               check-porting-contract check-kernel-nofp \
+               check-platform-boundary-contracts \
+               check-preempt-inventory \
+               check-rcu-sched check-cap-v1 \
+               check-trace-export check-event-contract \
                check-fu740-smoke-scripts check-mkusr driver-gate \
-               check-kcall-layouts check-config-rebuild check-crash-signatures \
-               check-driver-priorities check-prio-writes check-proc-flags \
-               check-indent
+               check-kcall-layouts check-config-rebuild
 
       # Alone, not in the parallel list above: it touches shared headers, and a
       # target compiling at the same moment would see them rebuild.
