@@ -148,6 +148,19 @@ it requires every case to pass and fails on a skip. The testing entry
 points are `tests/userland/syscall_testing` (boot and exec it) and
 `scripts/qemu-regress.sh --mode <mode>`.
 
+To observe shutdown after the syscall suite, run the diagnostic harness
+with periodic dumps enabled.
+
+```bash
+GDB=riscv-none-elf-gdb-py3 QEMU_REGRESS_DUMP_EVERY=60 \
+  scripts/qemu-regress.sh --mode syscall-testing --timeout 900 \
+  --gdb-on-timeout --keep-logs
+```
+
+Init prints the suite verdict before starting shutdown. The harness keeps
+collecting dumps through that interval and uses Python 3 to query QEMU's
+monitor for the shutdown state. The host log records the observation.
+
 QEMU gates take their per-boot limit from `QEMU_BOOT_TIMEOUT`,
 `QEMU_SMP_TIMEOUT`, `QEMU_SYSCALL_TIMEOUT` and the other `*_TIMEOUT` make
 variables, or from fixed `mode:timeout` pairs. On a loaded host, set

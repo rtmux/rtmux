@@ -357,6 +357,7 @@ check-toolbox: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 check-emu-headless:
 	$(Q)scripts/emu-headless-test.sh
 	$(Q)sh tests/hunt-hang/artifacts.sh
+	$(Q)sh tests/qemu-regress/shutdown.sh
 
 # Boot coverage by target, one owner per mode so no gate repeats another's boot:
 #   check              syscall-testing once, syscall-testing-disk, pci-nvme, toolbox
