@@ -3480,19 +3480,21 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     fi
 
     if [ -n "$LAPS" ]; then
-        local lap
+        local lap lap_lines failed
+        # The serial log ends lines with CR LF, and grep -E does not read "\r"
+        # in a pattern as a carriage return: drop the CRs first. Read the log
+        # once: a grep -q that stops early on a pipe leaves tr a broken pipe.
+        lap_lines=$(tr -d '\r' <"$log" | grep -E '^lap=[0-9]+ (PASS|FAIL)$' || true)
         # A multi-stage mode prints one lap=1..N set per stage, so a PASS line
         # for each lap does not mean every stage passed it: no lap may FAIL.
-        if tr -d '\r' <"$log" | grep -Eq '^lap=[0-9]+ FAIL$'; then
-            echo "  FAIL     ${MODE} lap failed: $(tr -d '\r' <"$log" | grep -Em1 '^lap=[0-9]+ FAIL$')"
+        failed=$(grep -m1 ' FAIL$' <<<"$lap_lines" || true)
+        if [ -n "$failed" ]; then
+            echo "  FAIL     ${MODE} lap failed: $failed"
             tail -n 160 "$log"
             return 1
         fi
         for lap in $(seq 1 "$LAPS"); do
-
-            # The serial log ends lines with CR LF, and grep -E does not read
-            # "\r" in a pattern as a carriage return: drop the CRs first.
-            if ! tr -d '\r' <"$log" | grep -Eq "^lap=${lap} PASS\$"; then
+            if ! grep -qx "lap=${lap} PASS" <<<"$lap_lines"; then
                 echo "  FAIL     ${MODE} missing lap line: lap=${lap} PASS"
                 tail -n 160 "$log"
                 return 1
