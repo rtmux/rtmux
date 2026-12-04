@@ -414,6 +414,13 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
             return proc_exit_unmap_fail_arm((pid_t) arg2);
         if ((unsigned) arg == PGRP_DEBUG_WRITE_FAIL)
             return mem_write_fail_arm(arg2);
+        if (arg == PGRP_DEBUG_MAP_HOLD || arg == PGRP_DEBUG_MAP_HOLD_EARLY)
+            return vm_map_hold_arm((pid_t) arg2,
+                                   arg == PGRP_DEBUG_MAP_HOLD_EARLY);
+        if (arg == PGRP_DEBUG_MAP_HELD)
+            return vm_map_hold_state((pid_t) arg2);
+        if (arg == PGRP_DEBUG_FDMEM_RELOCKED)
+            return vm_fd_relocked_query(arg2);
         return proc_pgrp_window_arm((unsigned) arg, (unsigned) arg2);
 #endif
 

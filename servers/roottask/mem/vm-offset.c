@@ -56,8 +56,7 @@ int vm_offset(ioserv_context_t *ctp,
         case OBJECT_MEM_FD:
             if (fd != NOFD) {
                 /* Check if 'fd' is still open and pointing at the object. */
-                if ((vm_find_object(ctp, prp_pid, prp, fd, NULL, &fd_obp) ==
-                     EOK) &&
+                if ((vm_find_object(ctp, NULL, fd, NULL, &fd_obp) == EOK) &&
                     fd_obp) {
                     memobj_unlock(fd_obp);
                     if (fd_obp != obp)

@@ -2889,12 +2889,20 @@ int main(int argc, char *argv[])
         return kill_file_server(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--file-map-child"))
         return kill_file_map_child();
+    if (argc == 2 && !strcmp(argv[1], "--file-map-shared-child"))
+        return kill_file_map_shared_child();
+    if (argc == 3 && !strcmp(argv[1], "--map-exec-held"))
+        return kill_map_exec_held_child(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "--map-exec-probe"))
+        return kill_map_exec_probe_child(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--slot-map-child"))
+        return kill_slot_map_child();
     if (argc == 2 && !strcmp(argv[1], "--file-map-exec-child"))
         return kill_file_map_exec_child();
     if (argc == 2 && !strcmp(argv[1], "--exec-ack-child"))
         return kill_exec_ack_child();
     if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--peer-map-child"))
-        return kill_peer_map_child(argv[2], argc == 4);
+        return kill_peer_map_child(argv[2], argc == 4 ? argv[3] : NULL);
     if (argc == 2 && !strcmp(argv[1], "--file-read-kill")) {
         printf("[kill_during_held_file_read]\n");
         test_kill_file_read_hold();

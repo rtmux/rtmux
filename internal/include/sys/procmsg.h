@@ -619,6 +619,21 @@ enum {
 #define PGRP_WINDOW_MEMCAP 11 /* a memory-handle table op, its mutex held */
 #define PGRP_WINDOW_IO_SIZED 14   /* file I/O sampled EOF, before locking */
 #define PGRP_WINDOW_WRITE_DEST 13 /* destination reserved, before PTE setup */
+#define PGRP_WINDOW_FDMEM_RELOCK 190 /* file MAP: server asked, as relocked */
+/* Not a window: -pid watches for a file MAP made in process pid to try that
+ * relock, and pid then reports it: EBUSY until it has, and the relock's own
+ * result after (success if it took the lock, ESRCH if it was refused).
+ */
+#define PGRP_DEBUG_FDMEM_RELOCKED 191
+/* Not windows: HOLD holds the next MAP or CTRL made in process arg2 between the
+ * stamp of its image and its address-space lock, HOLD_EARLY the next MAP process
+ * arg2 sends for itself before that stamp, until either with arg2 0; HELD
+ * reports that request: ENOENT not yet received, EBUSY held, success once
+ * refused with ESRCH, EEXIST once answered otherwise.
+ */
+#define PGRP_DEBUG_MAP_HOLD 192
+#define PGRP_DEBUG_MAP_HELD 193
+#define PGRP_DEBUG_MAP_HOLD_EARLY 194
 /* Not a window: arg2 names a pid whose exit skips its whole-range unmap, once,
  * as an unmap that failed would; 0 disarms, and -pid succeeds only if the exit
  * of pid took the arm (EBUSY otherwise).

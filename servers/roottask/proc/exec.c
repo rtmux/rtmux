@@ -172,7 +172,7 @@ static int exec_drop_old_address_space(process_t *prp, pid_t pid)
         return EOK;
 
     if (proc_wlock_adp(pid) != -1) {
-        root_proc(pid)->exec_gen++;
+        proc_slot_new_image(pid);
         proc_lock_owner_mark(pid);
         root_vm_ops.munmap(pid, prp, 0, ~(size_t) 0, 0);
         as_mdestroy_pid(pid);
@@ -261,7 +261,7 @@ static int exec_install(struct loader_context *lcp,
     rc = exec_step(EXEC_COMMIT, pid, lrcvid, lcp->ctx.rcvid, shell,
                    lcp->ctx.grant_caps);
     if (rc == EOK) {
-        root_proc(pid)->exec_gen++;
+        proc_slot_new_image(pid);
         exec_adopt_address_space(pid, shell);
 
         /* What the old image told terminal servers about SIGTTIN and SIGTTOU is
