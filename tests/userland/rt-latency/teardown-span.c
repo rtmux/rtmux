@@ -20,18 +20,24 @@
  *
  *   teardown-span [samples] [procs]   (defaults: 31 samples, 512 processes)
  *
- * On a kernel without the counters it prints a SKIP line and exits 0, so the
+ *   teardown-span --teardown-span   (one 16-thread target for an exit probe)
+ *
+ * In the default mode, a kernel without the counters prints a SKIP line and exits 0, so the
  * plain rt-check sequence carries it at no cost.
  */
 
+#include <devctl.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/procfs.h>
 #include <sys/rtmux-core.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -207,6 +213,92 @@ static int spawn_residents(int want)
     return n;
 }
 
+/* Process-exit workload for a kernel-side timing probe. The libc listener
+ * accounts for one thread. The main thread and 14 workers send once each
+ * and stay reply-blocked until the parent initiates teardown.
+ */
+#define EXIT_THREADS 16
+#define EXIT_SENDERS (EXIT_THREADS - 1)
+
+static void *exit_sender(void *arg)
+{
+    char byte = 1;
+
+    (void) msg_send(*(int *) arg, &byte, sizeof byte, NULL, 0);
+    _exit(1);
+}
+
+static int exit_target(int chid)
+{
+    pthread_t worker;
+    int coid = connect_attach(0, getppid(), chid, RTMUX_SIDE_CHANNEL, 0);
+
+    if (coid < 0)
+        return 1;
+    for (int i = 1; i < EXIT_SENDERS; i++)
+        if (pthread_create(&worker, NULL, exit_sender, &coid) != 0)
+            return 1;
+    exit_sender(&coid);
+    return 1;
+}
+
+static int run_exit_target(void)
+{
+    char chid_arg[16], path[40];
+    char *args[] = {"teardown-span", "--exit-target", chid_arg, NULL};
+    int status, fd, count = -1, rc = 1;
+    int chid = channel_create(RTMUX_FLG_CHF_UNBLOCK);
+    procfs_info info = {0};
+    pid_t pid;
+
+    if (chid < 0)
+        return 1;
+    snprintf(chid_arg, sizeof chid_arg, "%d", chid);
+    if (posix_spawn(&pid, "/bin/teardown-span", NULL, NULL, args, NULL) != 0)
+        goto done;
+    /* Each sender makes just one request. Holding its reply on an UNBLOCK
+     * channel keeps it queued through the first thread-destroy pass.
+     */
+    for (int i = 0; i < EXIT_SENDERS; i++) {
+        struct _msg_info sender;
+        uint64_t timeout = 5000000000ULL;
+        char byte;
+
+        if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL,
+                            &timeout, NULL) == -1 ||
+            msg_receive(chid, &byte, sizeof byte, &sender) <= 0 ||
+            sender.pid != pid || byte != 1)
+            goto reap;
+    }
+    snprintf(path, sizeof path, "/proc/%d", (int) pid);
+    fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        if (devctl(fd, DEVCTL_PROC_INFO, &info, sizeof info, NULL) == EOK)
+            count = (int) info.num_threads;
+        close(fd);
+    }
+reap:
+    /* The child may already have exited on a setup failure. */
+    if (kill(pid, SIGKILL) == 0 || errno == ESRCH) {
+        pid_t reaped;
+        do {
+            reaped = waitpid(pid, &status, 0);
+        } while (reaped == -1 && errno == EINTR);
+        if (count == EXIT_THREADS && reaped == pid && WIFSIGNALED(status) &&
+            WTERMSIG(status) == SIGKILL) {
+            printf("teardown-span: exit pid=%d threads=%d reply_waiters=%d\n",
+                   (int) pid, count, EXIT_SENDERS);
+            rc = 0;
+        }
+    }
+done:
+    if (rc != 0)
+        fprintf(stderr, "teardown-span: failed to reap a %d-thread target with %d reply waiters (observed threads=%d)\n",
+                EXIT_THREADS, EXIT_SENDERS, count);
+    (void) channel_destroy(chid);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     struct _teardown_span_stats s;
@@ -214,6 +306,10 @@ int main(int argc, char **argv)
     int base, full, spawned = 0, want, rc = 1;
     uint64_t p50_base, p50_full, ratio;
 
+    if (argc == 3 && !strcmp(argv[1], "--exit-target"))
+        return exit_target(atoi(argv[2]));
+    if (argc == 2 && !strcmp(argv[1], "--teardown-span"))
+        return run_exit_target();
     if (argc == 2 && !strcmp(argv[1], "--idle")) {
         for (;;)
             (void) pause();
