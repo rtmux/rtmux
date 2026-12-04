@@ -1802,23 +1802,17 @@ void inject_remote_pin_window(const process_t *act_prp, const process_t *srv)
         memory_order_release, memory_order_relaxed);
 }
 
-/* FAIL_NEXT_CRED_ALLOC: the pid armed (-1: none) and the process whose
- * credential change is under way (cred_slock serializes them).
- */
+/* FAIL_NEXT_CRED_ALLOC: the pid armed (-1: none). */
 static atomic_int cred_fail_pid = -1;
-static const process_t *cred_target;
 
-void inject_cred_target(const process_t *prp)
-{
-    cred_target = prp;
-}
-
-/* Called by cred_set before it allocates a new credential. */
-bool inject_cred_alloc_fails(void)
+/* Called by cred_set before it makes a new credential for a change made for
+ * process prp.
+ */
+bool inject_cred_alloc_fails(const process_t *prp)
 {
     int pid = atomic_load_explicit(&cred_fail_pid, memory_order_acquire);
 
-    if (pid < 0 || !cred_target || cred_target->pid != pid ||
+    if (pid < 0 || prp->pid != pid ||
         !atomic_compare_exchange_strong_explicit(&cred_fail_pid, &pid, -1,
                                                  memory_order_acq_rel,
                                                  memory_order_relaxed))

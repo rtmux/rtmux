@@ -257,7 +257,22 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
                                  thread_t *thp);
 void rdecl snap_time_wakeup(void);
 void rdecl snap_time(uint64_t *tsp, int incl_tod);
-int rdecl cred_set(credential_t **pcrp, struct _cred_info *cip);
+
+/* What a cred_set trades with its caller, which allocates and frees them
+ * outside cred_slock.
+ */
+struct cred_spare {
+    credential_t *fresh;   /* an unused entry cred_set may take */
+    credential_t *retired; /* an entry whose last link cred_set dropped */
+};
+
+struct cred_spare rdecl cred_spare_alloc(void);
+void rdecl cred_spare_free(struct cred_spare *spare);
+void rdecl cred_drop(const process_t *prp, credential_t **pcrp);
+int rdecl cred_set(const process_t *prp,
+                   credential_t **pcrp,
+                   struct _cred_info *cip,
+                   struct cred_spare *spare);
 void rdecl cred_dirty(process_t *prp);
 
 /* memory object allocator calls

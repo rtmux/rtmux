@@ -99,12 +99,13 @@ void kext_cred_set(void *data)
         return;
     }
 
+    struct cred_spare spare = cred_spare_alloc();
+
     kspinlock_lock(&cred_slock);
     cred_dirty(prp);
-    inject_cred_target(prp);
-    status = cred_set(&prp->cred, kap->cip);
-    inject_cred_target(NULL);
+    status = cred_set(prp, &prp->cred, kap->cip, &spare);
     kspinlock_unlock(&cred_slock);
+    cred_spare_free(&spare);
     process_unpin(prp);
     SETKSTATUS(act, status);
 }

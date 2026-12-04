@@ -891,48 +891,97 @@ static int setid_probe_status(const char *path, const char *preload)
  * the next new credential for it (FAIL_NEXT_CRED_ALLOC) and a setuid to a uid
  * nobody has needs one. A change that dropped the old link before allocating
  * freed the credential the process still named, so its ids and groups read
- * back from freed memory and soul.credential.used fell by one.
+ * back from freed memory and soul.credential.used fell by one. A child of this
+ * process then needs a credential of its own too (its saved gid is the unique
+ * effective one): with that allocation failed, posix_spawn fails with EAGAIN
+ * and leaves no process and no credential. The helper that arms that failure
+ * starts before the gid is taken, so no live process shares such a credential.
  * Return value: TC_EXIT_SKIP without fault injection or root, else 0.
  */
 #define CRED_FAIL_BASE 46000
+
+static void cred_alloc_failure_create(struct inject_serve *helper)
+{
+    static const char *const keys[] = {"soul.credential.used",
+                                       "soul.process.used"};
+    char *argv[] = {"true", NULL};
+    long before[2] = {-1, -1}, after[2] = {-1, -1};
+    int armed, consumed, rc, status = 0;
+    char detail[200];
+    pid_t pid = -1;
+
+    if (kstats_quiet(-1, keys, before, 2) != 0) {
+        test_fail("cred alloc failure fixture", "no kstats");
+        return;
+    }
+    armed = inject_serve_cmd(helper, "fail-cred-alloc %d", (int) getpid());
+    rc = armed == 0 ? posix_spawn(&pid, "/bin/true", NULL, NULL, argv, NULL)
+                    : -1;
+    consumed = inject_serve_cmd(helper, "alloc-status consumed") == 0;
+    if (rc == 0)
+        (void) test_waitpid(pid, &status);
+    if (kstats_quiet(-1, keys, after, 2) != 0)
+        after[0] = after[1] = -1;
+    snprintf(detail, sizeof detail,
+             "armed=%d spawn=%d consumed=%d; %s %ld/%ld, %s %ld/%ld", armed, rc,
+             consumed, keys[0], before[0], after[0], keys[1], before[1],
+             after[1]);
+    check(armed == 0 && rc == EAGAIN && consumed && after[0] == before[0] &&
+              after[1] == before[1],
+          "a process that cannot get its credential is not created", detail);
+}
 
 int cred_alloc_failure(void)
 {
     static const char *const used_key = "soul.credential.used";
     gid_t groups[NGROUPS_MAX], back[NGROUPS_MAX];
-    char pidarg[16], detail[256];
+    struct inject_serve helper;
+    char detail[256];
     long before = -1, after = -1;
     uid_t ruid, euid;
     gid_t rgid, egid;
     int ng, n, rc, err, consumed;
 
-    if (geteuid() != 0 || inject_run("alloc-status", NULL, NULL) != 0)
+    if (geteuid() != 0)
         return TC_EXIT_SKIP;
+    /* One helper for every inject command: a helper process started for one
+     * may still be going, with its credential, when the next count is read.
+     */
+    rc = inject_serve_start(&helper);
+    if (rc == ENOENT) /* no /bin/inject: built without fault injection */
+        return TC_EXIT_SKIP;
+    if (rc != 0) {
+        test_fail("cred alloc failure fixture",
+                  "the inject helper did not start");
+        return 0;
+    }
+    if (inject_serve_cmd(&helper, "alloc-status") != 0) {
+        inject_serve_stop(&helper);
+        return TC_EXIT_SKIP;
+    }
     if (setegid((gid_t) (CRED_FAIL_BASE + getpid() % 1000)) != 0) {
         test_fail("cred alloc failure fixture", strerror(errno));
-        return 0;
+        goto out;
     }
     ruid = getuid();
     euid = geteuid();
     rgid = getgid();
     egid = getegid();
     ng = getgroups(NGROUPS_MAX, groups);
-    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
-    /* Armed first, so its helper process has come and gone before the count
-     * is read; the two readings bracket only the setuid.
-     */
-    if (ng < 0 || inject_run("fail-cred-alloc", pidarg, NULL) != 0 ||
+    /* The two readings bracket only the setuid. */
+    if (ng < 0 ||
+        inject_serve_cmd(&helper, "fail-cred-alloc %d", (int) getpid()) != 0 ||
         kstats_quiet(-1, &used_key, &before, 1) != 0) {
         test_fail("cred alloc failure fixture",
                   "no groups, arm refused or no kstats");
-        return 0;
+        goto out;
     }
     errno = 0;
     rc = setuid((uid_t) (CRED_FAIL_BASE + 1000 + getpid() % 1000));
     err = errno;
     if (kstats_quiet(-1, &used_key, &after, 1) != 0)
         after = -1;
-    consumed = inject_run("alloc-status", "consumed", NULL) == 0;
+    consumed = inject_serve_cmd(&helper, "alloc-status consumed") == 0;
     n = getgroups(NGROUPS_MAX, back);
     snprintf(detail, sizeof detail,
              "setuid rc=%d errno=%d consumed=%d; uid %d/%d gid %d/%d (were "
@@ -949,6 +998,9 @@ int cred_alloc_failure(void)
               memcmp(back, groups, (size_t) ng * sizeof groups[0]) == 0 &&
               after == before,
           "a failed credential change leaves the old credential", detail);
+    cred_alloc_failure_create(&helper);
+out:
+    inject_serve_stop(&helper);
     return 0;
 }
 

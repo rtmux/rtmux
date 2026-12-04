@@ -2972,7 +2972,15 @@ int inject_serve_cmd(struct inject_serve *k, const char *fmt, ...)
     va_end(ap);
     strcat(line, "\n");
     inject_serve_send(k, line);
-    return inject_serve_line(k, line, sizeof line) ? atoi(line) : -1;
+    /* A command may print lines of its own before its status. */
+    while (inject_serve_line(k, line, sizeof line)) {
+        char *end;
+        long status = strtol(line, &end, 10);
+
+        if (end != line && !*end)
+            return (int) status;
+    }
+    return -1;
 }
 
 void inject_serve_stop(struct inject_serve *k)

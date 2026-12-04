@@ -738,9 +738,9 @@ enum {
  */
 #define INJECT_OP_STALL_REMOTE_PIN 131
 
-/* FAIL_NEXT_CRED_ALLOC(pid): the next allocation of a new credential for a
- * credential change of process pid (kext_cred_set) fails once, as if the
- * credential pool could not grow. Credentials are allocated with no owning
+/* FAIL_NEXT_CRED_ALLOC(pid): the next new credential a change made for process
+ * pid needs (its own change, or the create of a child of it) fails once, as if
+ * the credential pool could not grow. Credentials are allocated with no owning
  * process, which FAIL_NEXT_ALLOC passes over. ALLOC_STATUS reports whether it
  * was consumed.
  */

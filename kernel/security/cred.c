@@ -35,13 +35,58 @@ void rdecl cred_dirty(process_t *prp)
     }
 }
 
-/* Point *pcrp at a credential holding cip (NULL: none), sharing an interned one
- * when it matches and dropping the old link. The replacement is found or
- * allocated before the old link goes: on EAGAIN *pcrp still names the
- * credential it had, with its link, so a failed change leaves the process as it
- * was. Under cred_slock (credential_list and the links counts).
+/* The entry a cred_set may need, taken before cred_slock: a pool that has to
+ * grow goes to the heap allocator, which must not run in the lock's
+ * interrupts-off window. fresh is NULL when there is no memory; a cred_set that
+ * finds an interned match needs none.
  */
-int rdecl cred_set(credential_t **pcrp, struct _cred_info *cip)
+struct cred_spare rdecl cred_spare_alloc(void)
+{
+    struct cred_spare spare = {.fresh = object_alloc(0, &credential_souls)};
+
+    return spare;
+}
+
+/* Free, after cred_slock is released (a free can reach the heap allocator too),
+ * a fresh entry cred_set left unused (it found a match, perhaps one made since
+ * the entry was taken, or had nothing to change) and the entry it retired.
+ */
+void rdecl cred_spare_free(struct cred_spare *spare)
+{
+    if (spare->fresh)
+        object_free(0, &credential_souls, spare->fresh);
+    if (spare->retired)
+        object_free(0, &credential_souls, spare->retired);
+}
+
+/* Drop *pcrp's link, if it names a credential. Takes cred_slock. */
+void rdecl cred_drop(const process_t *prp, credential_t **pcrp)
+{
+    struct cred_spare spare = {0};
+
+    if (!*pcrp)
+        return;
+    kspinlock_lock(&cred_slock);
+    (void) cred_set(prp, pcrp, NULL, &spare);
+    kspinlock_unlock(&cred_slock);
+    cred_spare_free(&spare);
+}
+
+/* Point *pcrp at a credential holding cip (NULL: none), sharing an interned one
+ * when it matches and dropping the old link. A new entry is made of
+ * spare->fresh (cred_spare_alloc), which is cleared when taken; an old entry
+ * left without links is unlinked and handed back in spare->retired, for
+ * cred_spare_free. The replacement is found or made before the old link goes:
+ * on EAGAIN, no match and no fresh entry, *pcrp still names the credential it
+ * had, with its link, so a failed change leaves the process as it was. prp is
+ * the process the change is for: the one whose credential changes, or the
+ * creator of a new child. Under cred_slock (credential_list and the links
+ * counts).
+ */
+int rdecl cred_set(const process_t *prp,
+                   credential_t **pcrp,
+                   struct _cred_info *cip,
+                   struct cred_spare *spare)
 {
     credential_t *old = *pcrp;
     credential_t *crp = NULL;
@@ -87,9 +132,10 @@ int rdecl cred_set(credential_t **pcrp, struct _cred_info *cip)
 
         /* No match so we need to create a new entry. */
         if (!crp) {
-            if (inject_cred_alloc_fails() ||
-                !(crp = object_alloc(0, &credential_souls)))
+            if (inject_cred_alloc_fails(prp) || !spare->fresh)
                 return EAGAIN;
+            crp = spare->fresh;
+            spare->fresh = NULL;
             crp->links = 1;
             memcpy(&crp->info, cip, size);
             crp->next = credential_list;
@@ -97,12 +143,12 @@ int rdecl cred_set(credential_t **pcrp, struct _cred_info *cip)
         }
     }
 
-    /* Drop the old link now that the replacement is held, and free the old
+    /* Drop the old link now that the replacement is held, and retire the old
      * entry if nothing uses it any more.
      */
     if (old && --old->links == 0) {
         LINK1_REM(credential_list, old, credential_t);
-        object_free(0, &credential_souls, old);
+        spare->retired = old;
     }
     *pcrp = crp;
     return EOK;

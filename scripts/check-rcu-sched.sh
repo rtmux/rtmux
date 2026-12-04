@@ -1674,6 +1674,7 @@ rcu_wait_callers=$(
         sed 's/:[0-9][0-9]*:/:/'
 )
 rcu_wait_callers_expected='kernel/ext/debug.c:        (void) rcu_sched_synchronize();
+kernel/ext/process.c:        rcu_sched_synchronize();
 kernel/ext/process.c:    rcu_sched_synchronize();
 kernel/ipc/channel.c:        rcu_sched_synchronize();
 kernel/ipc/channel.c:    rcu_sched_synchronize();
@@ -2523,7 +2524,7 @@ if ! awk '
     in_cred && /lookup_pid_rcu\(kap->pid\)/ { saw_lookup = NR }
     in_cred && /process_pin\(prp\)/ { saw_pin = NR }
     in_cred && /rcu_read_unlock\(&process_rcu\);/ { saw_unlock = NR }
-    in_cred && /cred_set\(&prp->cred, kap->cip\)/ { saw_set = NR }
+    in_cred && /cred_set\(prp, &prp->cred, kap->cip, &spare\)/ { saw_set = NR }
     in_cred && /process_unpin\(prp\)/ { saw_unpin = NR }
     in_cred && /lookup_pid\(kap->pid\)/ { saw_plain = NR }
     in_cred && /^}/ { in_cred = 0 }
@@ -2694,7 +2695,14 @@ if ! awk '
     in_create && /process_pin\(parent\)/ { saw_pin = NR }
     in_create && /rcu_read_unlock\(&process_rcu\);/ { saw_unlock = NR }
     in_create && /vm_ops->mcreate\(prp\)/ { saw_mcreate = NR }
-    in_create && /parent->cred->info/ { saw_parent_cred = NR }
+    in_create && /info = parent->cred->info;/ { saw_parent_cred = NR }
+    in_create && /cred_set\(parent, &prp->cred, &info, &spare\)/ { saw_cred = NR }
+    in_create && /vector_add\(&process_vector, prp, 0\)/ { saw_publish = NR }
+    in_create && /process_unpin\(parent\);/ { last_unpin = NR }
+    in_create && /rcu_sched_synchronize\(\);/ {
+        saw_sync = NR
+        unpin_before_sync = last_unpin
+    }
     in_create && /kspinlock_lock\(&parent->vec_slock\);/ { saw_parent_lock = NR }
     in_create && /parent->child = prp;/ { saw_child_link = NR }
     in_create && /process_unpin\(parent\);/ && saw_child_link {
@@ -2706,14 +2714,15 @@ if ! awk '
         exit !(saw_lookup && saw_pin && saw_unlock && saw_mcreate &&
                saw_parent_cred && saw_parent_lock && saw_child_link &&
                saw_success_unpin && saw_lookup < saw_pin &&
-               saw_pin < saw_unlock && saw_unlock < saw_mcreate &&
-               saw_mcreate < saw_parent_cred &&
-               saw_parent_cred < saw_parent_lock &&
+               saw_pin < saw_unlock && saw_unlock < saw_parent_cred &&
+               saw_parent_cred < saw_cred && saw_cred < saw_publish &&
+               saw_publish < saw_mcreate && saw_mcreate < unpin_before_sync &&
+               unpin_before_sync < saw_sync && saw_sync < saw_parent_lock &&
                saw_parent_lock < saw_child_link &&
                saw_child_link < saw_success_unpin && !saw_plain)
     }
 ' kernel/ext/process.c; then
-    echo "RCU-sched: process_create must pin parent after lookup_pid_rcu" >&2
+    echo "RCU-sched: process_create parent pin, credential or grace period order" >&2
     exit 1
 fi
 
