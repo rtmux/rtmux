@@ -76,6 +76,9 @@ static const long _sysconf_table[] = {
     _CONF_VALUE_NUM | _SC_CLOCK_SELECTION, _POSIX_CLOCK_SELECTION,
 #endif
     _CONF_VALUE_NUM | _SC_FSYNC, _POSIX_FSYNC,
+#if defined(_POSIX_JOB_CONTROL) && defined(_SC_JOB_CONTROL)
+    _CONF_VALUE_NUM | _SC_JOB_CONTROL, _POSIX_JOB_CONTROL,
+#endif
 #if defined(_POSIX_MAPPED_FILES) && defined(_SC_MAPPED_FILES)
     _CONF_VALUE_NUM | _SC_MAPPED_FILES, _POSIX_MAPPED_FILES,
 #endif

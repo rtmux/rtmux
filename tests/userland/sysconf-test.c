@@ -132,6 +132,9 @@ static const struct sc_range sc_ranges[] = {
     SC_RANGE(_SC_NGROUPS_MAX, 8, 65536),
     SC_RANGE(_SC_OPEN_MAX, 20, 1L << 20),
     SC_EXACT(_SC_SAVED_IDS, 1),
+#if defined(_POSIX_JOB_CONTROL)
+    SC_EXACT(_SC_JOB_CONTROL, _POSIX_JOB_CONTROL),
+#endif
     SC_RANGE(_SC_NZERO, 20, 64),
     SC_RANGE(_SC_RTSIG_MAX, 8, 64),
     SC_EXACT(_SC_THREAD_STACK_MIN, PTHREAD_STACK_MIN),

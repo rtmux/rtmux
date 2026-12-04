@@ -344,6 +344,7 @@ a measurement, or an explicit downgrade.
 | `_SC_BARRIERS` | `_POSIX_BARRIERS` | verified (tests/userland/posix-options.c) |
 | `_SC_CLOCK_SELECTION` | `_POSIX_CLOCK_SELECTION` | verified (tests/userland/posix-options.c) |
 | `_SC_FSYNC` | `_POSIX_FSYNC` | evidenced (userland/init, userland/utils/toolbox.c, servers/lkl-fsd/main.c) |
+| `_SC_JOB_CONTROL` | `_POSIX_JOB_CONTROL` | needs-verification |
 | `_SC_MAPPED_FILES` | `_POSIX_MAPPED_FILES` | verified (tests/userland/posix-options.c) |
 | `_SC_MEMLOCK` | `_POSIX_MEMLOCK` | verified (tests/userland/posix-options.c) |
 | `_SC_MEMLOCK_RANGE` | `_POSIX_MEMLOCK_RANGE` | verified (tests/userland/posix-options.c) |
