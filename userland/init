@@ -358,6 +358,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # second server must have the server settled in thread context, along the
     # chain, and no priority work run in the departure itself.
     stage suite --prio-loan-context
+    # A thread created while the call that moved its creator is still finishing
+    # on the old hart inherits the new run mask.
+    stage suite --runmask-inherit-move
     # The wake-latency probe must report a hart held with interrupts off as a
     # late wake: the detector behind the smp-invariants gate, tested against
     # a real stall.

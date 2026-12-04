@@ -303,6 +303,7 @@ static struct {
     [STALL_REMOTE_PIN] = {.pid = -1},
     [STALL_ARM] = {.pid = -1},
     [STALL_NETCON_READY] = {.pid = -1},
+    [STALL_RUNMASK_MOVE] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -1433,6 +1434,14 @@ void inject_kpage_zero_slow(const thread_t *act)
 void inject_thread_create_published(const process_t *prp)
 {
     inject_stall_once(STALL_THREAD_CREATE, prp, NULL);
+}
+
+/* Called by set_runmask once it has readied a calling thread of prp it moved
+ * off this hart.
+ */
+void inject_runmask_move_window(const process_t *prp)
+{
+    inject_stall_once(STALL_RUNMASK_MOVE, prp, NULL);
 }
 
 /* Called by timer_settime with the timer off the wheel and its lock held. */
@@ -2840,6 +2849,9 @@ void kext_debug_inject(void *data)
         atomic_store_explicit(&stall_arm_tid, (unsigned) (arg1 >> 32),
                               memory_order_release);
         inject_arm_commit(STALL_ARM, arg0, INJECT_SPIN_MAX_MS, 0);
+        break;
+    case INJECT_OP_STALL_RUNMASK_MOVE:
+        ret = inject_stall_arm(STALL_RUNMASK_MOVE, arg0, arg1);
         break;
     case INJECT_OP_STALL_NETCON_READY:
         ret = inject_stall_arm(STALL_NETCON_READY, arg0, arg1);

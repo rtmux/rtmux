@@ -1764,6 +1764,11 @@ int main(int argc, char *argv[])
         fprintf(stderr, "syscall_testing: no suite named %s\n", argv[2]);
         return EXIT_FAILURE;
     }
+    if (argc == 2 && !strcmp(argv[1], "--runmask-inherit-move")) {
+        printf("[runmask_inherit_move]\n");
+        runmask_inherit_move();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--prio-loan-context")) {
         printf("[loan_settle_context]\n");
         (void) loan_settle_context();

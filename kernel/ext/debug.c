@@ -670,13 +670,10 @@ void kext_thread_ctl(void *data)
     if (err != ENOERROR) {
         if (err != EOK) {
             kcall_err(act, err);
-        } else {
-            /* Non-preemption marker: kcall_op_thread_ctl already mutated the
-             * target thp under the BKL above; this in-kernel-call fence pairs
-             * the SETKSTATUS write into act with that mutation. In a BKL-less
-             * world the lock coverage moves *into* kcall_op_thread_ctl (needs
-             * thp->lock for the target thread mutation); this site becomes
-             * lock-free (act IS this CPU).
+        } else if (thp != act) {
+            /* A caller that targeted itself may have moved to another hart and
+             * be running there; its status was preset at kernel entry. Only
+             * another target leaves it to be set here.
              */
             SETKSTATUS(act, 0);
         }

@@ -802,6 +802,13 @@ enum {
  */
 #define INJECT_OP_STALL_LOAN_MATCH 147
 
+/* STALL_RUNMASK_MOVE(pid, ms): the next thread of process pid that moves itself
+ * off its hart by changing its run mask holds that hart, once it is ready on
+ * the new one, with the call not yet returned there. SITE_RELEASE ends the
+ * hold.
+ */
+#define INJECT_OP_STALL_RUNMASK_MOVE 211
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -850,6 +857,7 @@ enum inject_site {
     STALL_ARM,
     STALL_NETCON_READY,
     STALL_LOAN_MATCH,
+    STALL_RUNMASK_MOVE,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

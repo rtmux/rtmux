@@ -1037,11 +1037,17 @@ int kcall_op_thread_ctl(thread_t *act,
         *uintp = (unsigned) (~op->default_runmask & LEGAL_CPU_BITMASK);
         if (user_slice_copyout(&out_slice, &rm_copy))
             return EFAULT;
+
+        /* The inherit mask is stored before set_runmask(), which can move a
+         * calling thread to another hart: it runs on there, creating threads,
+         * while this call is still returning here. A run mask set_runmask() is
+         * going to refuse changes neither mask.
+         */
+        if (set_inherit && (!set_rmask || (new[0] & LEGAL_CPU_BITMASK) != 0))
+            op->default_runmask = ~inherit[0];
         if (set_rmask != 0 && set_runmask(op, new[0]) != 0) {
             return ENOERROR;
         }
-        if (set_inherit)
-            op->default_runmask = ~inherit[0];
 #endif
         break;
 

@@ -187,7 +187,7 @@ static const struct toolbox_applet applets[] = {
      "stall-timer-settime PID MS | stall-notification-lend PID MS | "
      "stall-loan-match PID CHID | "
      "stall-stop PID MS | stall-send-handoff PID MS | "
-     "stall-netcon-ready PID MS | "
+     "stall-netcon-ready PID MS | stall-runmask-move PID MS | "
      "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "
      "exit-overlaps MIN | stall-thread-counted PID MS | "
      "stall-send-lend PID MS | stall-copier PID MS | "
@@ -4015,6 +4015,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_VECTOR_GROW] = "vector-grow",
             [INJECT_SITE_LOAN_MATCH_RELEASED] = "loan-match-released",
             [STALL_LOAN_MATCH] = "loan-match",
+            [STALL_RUNMASK_MOVE] = "runmask-move",
             [STALL_SEND_LEND] = "send-lend",
             [STALL_COPIER] = "copier",
             [STALL_CHAN_DESTROY] = "chan-destroy",
@@ -4441,6 +4442,9 @@ static int applet_inject(int argc, char **argv)
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "stall-timer-settime")) {
         rc = inject_call(INJECT_OP_STALL_TIMER_SETTIME,
+                         strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-runmask-move")) {
+        rc = inject_call(INJECT_OP_STALL_RUNMASK_MOVE,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "stall-loan-match")) {
         rc = inject_call(INJECT_OP_STALL_LOAN_MATCH, strtoul(argv[2], NULL, 0),

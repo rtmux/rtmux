@@ -4312,6 +4312,7 @@ int rdecl set_runmask(thread_t *thp, unsigned runmask)
                 SCHED_UNLOCK_LOCAL();
             }
             ready(thp);
+            inject_runmask_move_window(thp->process);
         } else if (thp->state == STATE_RUNNING) {
             SENDIPI(thp->runcpu, IPI_RESCHED);
         }

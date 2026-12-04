@@ -3220,22 +3220,127 @@ struct fp_job {
     int pin; /* cpu to pin to, or -1 */
 };
 
-int test_pin_mask(unsigned mask)
+/* Set the calling thread's run and inherit masks from masks[0] and masks[1], a
+ * zero leaving that one alone, and read back in masks what they were.
+ */
+static int runmask_exchange(unsigned masks[2])
 {
     size_t bytes = sizeof(struct _thread_runmask) + 2U * sizeof(unsigned);
     struct _thread_runmask *m = calloc(1U, bytes);
-    unsigned *runmask;
     int rc;
 
     if (!m)
         return -1;
     m->size = 1U;
-    runmask = (unsigned *) (m + 1);
-    runmask[0] = mask; /* run mask */
-    runmask[1] = mask; /* inherit mask: threads created from here follow */
+    memcpy(m + 1, masks, 2U * sizeof(unsigned));
     rc = thread_ctl(RTMUX_TCTL_RUNMASK_GET_AND_SET_INHERIT, m);
+    if (rc == 0)
+        memcpy(masks, m + 1, 2U * sizeof(unsigned));
     free(m);
     return rc;
+}
+
+int test_pin_mask(unsigned mask)
+{
+    /* Threads created from here follow. */
+    unsigned masks[2] = {mask, mask};
+
+    return runmask_exchange(masks);
+}
+
+#define RUNMASK_HOLD_MS 2000
+
+/* Read the new thread's run and inherit masks into the two zeros at raw. */
+static void *runmask_read_main(void *raw)
+{
+    (void) runmask_exchange(raw);
+    return NULL;
+}
+
+/* One self-move from hart 2 to hart 3 with the injection holding hart 2, and a
+ * thread created from there on a stack of attr's, whose masks go to got. held
+ * says the move took the hold, elapsed how long after the move began the
+ * creation returned. Returns false when it could not be run.
+ */
+static bool runmask_move_once(const pthread_attr_t *attr,
+                              unsigned got[2],
+                              bool *held,
+                              long *elapsed)
+{
+    char pid[16], ms[16];
+    struct timespec start, end;
+    pthread_t child;
+    int created = -1, moved;
+
+    got[0] = got[1] = 0;
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    snprintf(ms, sizeof ms, "%d", RUNMASK_HOLD_MS);
+    if (test_pin_mask(4U) != 0 ||
+        inject_run("stall-runmask-move", pid, ms) != 0)
+        return false;
+    /* Arming ran a helper process; the pin below is the next self-move. */
+    (void) clock_gettime(CLOCK_MONOTONIC, &start);
+    moved = test_pin_mask(8U);
+    if (moved == 0)
+        created = pthread_create(&child, attr, runmask_read_main, got);
+    (void) clock_gettime(CLOCK_MONOTONIC, &end);
+    *held = inject_run("site-status", "runmask-move", NULL) == 0;
+    (void) inject_run("site-release", "runmask-move", NULL);
+    /* A hold no move took is left to a pid that does not exist. */
+    if (!*held)
+        (void) inject_run("stall-runmask-move", "2147483647", "1");
+    if (created == 0)
+        (void) pthread_join(child, NULL);
+    *elapsed = (end.tv_sec - start.tv_sec) * 1000L +
+               (end.tv_nsec - start.tv_nsec) / 1000000L;
+    return moved == 0 && created == 0;
+}
+
+/* A thread that moves itself to another hart with a new inherit mask runs there
+ * while the call that moved it is still finishing on the old hart, which the
+ * injection holds: a thread it creates then already inherits the new mask. A
+ * creation can itself wait for the held hart; one that outlasted the hold shows
+ * nothing, so the move is made again.
+ */
+void runmask_inherit_move(void)
+{
+    const char *name =
+        "a thread created during a self-move inherits the new mask";
+    static _Alignas(16) char stack[64 * 1024];
+    unsigned got[2] = {0, 0};
+    bool held = false, ran = false;
+    long elapsed = 0;
+    int tries = 0;
+    pthread_attr_t attr;
+    char detail[160];
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+        test_skip(name, "needs four harts");
+        return;
+    }
+    if (inject_run("stall-runmask-move", "2147483647", "1") != 0) {
+        test_skip(name, "fault injection unavailable");
+        return;
+    }
+    /* A stack of its own: allocating one can wait for the held hart. */
+    if (pthread_attr_init(&attr) != 0 ||
+        pthread_attr_setstack(&attr, stack, sizeof stack) != 0) {
+        test_fail(name, "cannot set up the thread's stack");
+        return;
+    }
+    do {
+        tries++;
+        ran = runmask_move_once(&attr, got, &held, &elapsed);
+    } while (ran && held && got[0] == 8U && got[1] == 8U &&
+             elapsed >= RUNMASK_HOLD_MS && tries < 5);
+    snprintf(detail, sizeof detail,
+             "try %d: ran %d, held %d, created after %ld ms (hold %d), "
+             "run mask %#x, inherit mask %#x (want 0x8)",
+             tries, ran, held, elapsed, RUNMASK_HOLD_MS, got[0], got[1]);
+    check(ran && held && elapsed < RUNMASK_HOLD_MS && got[0] == 8U &&
+              got[1] == 8U,
+          name, detail);
+    (void) test_pin_mask(~0U);
 }
 
 static int fp_pin(int cpu)
