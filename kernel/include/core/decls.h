@@ -580,6 +580,7 @@ bool inject_process_soul_hold(process_t *prp, pid_t pid_was);
 void inject_remote_pin_window(const process_t *act_prp, const process_t *srv);
 void inject_attach_publish_window(const process_t *prp);
 bool inject_cred_alloc_fails(const process_t *prp);
+void inject_keydata_window(const process_t *prp);
 void inject_soul_grow_check(process_t *prp, soul_t *soulp);
 void inject_force_join_window(const thread_t *thp);
 void inject_exit_begin(const process_t *prp);
@@ -898,6 +899,10 @@ static inline void inject_remote_pin_window(const process_t *act_prp,
     (void) srv;
 }
 static inline void inject_attach_publish_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_keydata_window(const process_t *prp)
 {
     (void) prp;
 }

@@ -214,7 +214,7 @@ static const struct toolbox_applet applets[] = {
      "prio-settle-hold-settles MIN | busy-settle-arm PID SPINNER SERVER | "
      "busy-settle-report | rcu-stall-waits HART [reset] | "
      "poison-process PID | poison-status | poison-release | "
-     "stall-remote-pin PID MS | remote-pin-seen | "
+     "stall-remote-pin PID MS | remote-pin-seen | stall-keydata PID MS | "
      "stall-attach-publish PID MS | fail-cred-alloc PID | "
      "soul-grow POOL PID | soul-grow-status"},
     {"kill", applet_kill, "kill [-SIG] PID ..."},
@@ -4037,6 +4037,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_THREAD_COUNTED] = "thread-counted",
             [STALL_IRQ_MARK] = "irq-mark",
             [STALL_REMOTE_PIN] = "remote-pin",
+            [STALL_KEYDATA] = "keydata",
             [STALL_ATTACH_PUBLISH] = "attach-publish",
             [STALL_ARM] = "arm",
             [STALL_NETCON_READY] = "netcon-ready",
@@ -4062,6 +4063,7 @@ static int applet_inject(int argc, char **argv)
             [INJECT_SITE_STOP_PARK_WAITED] = "stop-park-waited",
             [INJECT_SITE_STOP_PARKED_WAITED] = "stop-parked-waited",
             [INJECT_SITE_THREAD_CONT_STOP] = "thread-cont-stop",
+            [INJECT_SITE_KEYDATA_RELEASED] = "keydata-released",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -4734,6 +4736,13 @@ static int applet_inject(int argc, char **argv)
             pid == 0)
             return 2;
         rc = inject_call(INJECT_OP_STALL_ATTACH_PUBLISH, pid, ms);
+    } else if (argc == 4 && !strcmp(argv[1], "stall-keydata")) {
+        uint64_t pid, ms;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms) ||
+            pid == 0)
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_KEYDATA, pid, ms);
     } else if (argc == 3 && !strcmp(argv[1], "fail-cred-alloc")) {
         uint64_t pid;
 

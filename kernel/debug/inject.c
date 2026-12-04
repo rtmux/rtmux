@@ -422,6 +422,7 @@ static struct {
     [STALL_STOP_PARK] = {.pid = -1},
     [STALL_STOP_PARKED] = {.pid = -1},
     [STALL_THREAD_CONT] = {.pid = -1},
+    [STALL_KEYDATA] = {.pid = -1},
     [STALL_ATTACH_PUBLISH] = {.pid = -1},
     [STALL_ARM] = {.pid = -1},
     [STALL_NETCON_READY] = {.pid = -1},
@@ -1806,6 +1807,11 @@ void inject_remote_pin_window(const process_t *act_prp, const process_t *srv)
 void inject_attach_publish_window(const process_t *prp)
 {
     inject_stall_once(STALL_ATTACH_PUBLISH, prp, NULL);
+}
+
+void inject_keydata_window(const process_t *prp)
+{
+    inject_stall_once(STALL_KEYDATA, prp, NULL);
 }
 
 /* FAIL_NEXT_CRED_ALLOC: the pid armed (-1: none). */
@@ -3636,6 +3642,9 @@ void kext_debug_inject(void *data)
             ret = atomic_load_explicit(
                 &stall_site[STALL_LOAN_MATCH].released_seen,
                 memory_order_acquire);
+        else if (arg0 == INJECT_SITE_KEYDATA_RELEASED)
+            ret = atomic_load_explicit(&stall_site[STALL_KEYDATA].released_seen,
+                                       memory_order_acquire);
         else if (arg0 == INJECT_SITE_TURNSTILE)
             ret = atomic_load_explicit(&ts_consumed, memory_order_acquire);
         else if (arg0 == INJECT_SITE_REPLY_DETACHED)
@@ -3933,6 +3942,9 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_STALL_ATTACH_PUBLISH:
         ret = inject_stall_arm(STALL_ATTACH_PUBLISH, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_KEYDATA:
+        ret = inject_stall_arm(STALL_KEYDATA, arg0, arg1);
         break;
     case INJECT_OP_FAIL_NEXT_CRED_ALLOC:
         if (arg0 == 0 || arg0 > INT32_MAX) {

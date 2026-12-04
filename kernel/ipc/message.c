@@ -733,7 +733,35 @@ int kdecl ksys_msg_verify_event(thread_t *act,
  * survives. VERIFY is open to any caller, so this bounds online guessing of the
  * 32-bit wire key to a handful of tries per minted secret instead of an
  * unthrottled 2^32 search.
+ *
+ * Invariant: a secret and the failures counted against it are one 64-bit word,
+ * the secret in the high bits and the count in the low KEYDATA_FAIL_BITS, read
+ * and changed only whole. A failure is charged only while the word still holds
+ * the secret the VERIFY compared against, so neither a re-mint nor a VERIFY of
+ * an earlier secret can spend or reset a later one's budget.
  */
+#define KEYDATA_FAIL_BITS 4
+#define KEYDATA_FAIL_MASK (((uint64_t) 1 << KEYDATA_FAIL_BITS) - 1)
+_Static_assert(KEYDATA_MAX_FAILS <= KEYDATA_FAIL_MASK + 1,
+               "the failure count does not fit beside the secret");
+
+/* Count one wrong key against the secret in word, which a VERIFY read from
+ * *keyp; the last one the budget allows retires it. Nothing is counted once
+ * *keyp holds another secret or none.
+ */
+static void keydata_charge(uint64_t *keyp, uint64_t word)
+{
+    uint64_t secret = word & ~KEYDATA_FAIL_MASK;
+
+    do {
+        uint64_t next =
+            (word & KEYDATA_FAIL_MASK) + 1 >= KEYDATA_MAX_FAILS ? 0 : word + 1;
+
+        if (__atomic_compare_exchange_n(keyp, &word, next, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return;
+    } while ((word & ~KEYDATA_FAIL_MASK) == secret);
+}
 
 /* Generate or verify a message data key (msg_key_data kcall).
  *
@@ -741,18 +769,18 @@ int kdecl ksys_msg_verify_event(thread_t *act,
  * other value fails with EINVAL first, before the capability test, the
  * user-memory accesses and any change to the thread's secret or failure count.
  *
- * CALCULATE requires RTMUX_PRIV_CAP_IPC. It draws a fresh random 64-bit secret
+ * CALCULATE requires RTMUX_PRIV_CAP_IPC. It draws a fresh random 60-bit secret
  * for the destination thread (the caller's seed argument is ignored), stores
  * it, and returns a SipHash tag of the message under it. VERIFY needs no cap:
  * it only compares against the secret of a client thread on one of the caller's
  * own connections, so any server may check a key a privileged minter issued. A
  * thread with no secret (0) never verifies, and a secret is retired after
- * KEYDATA_MAX_FAILS wrong keys, counted atomically. A server connected to the
- * thread can exhaust that budget; this costs only the thread's key
- * (availability, never authenticity) and the minter reissues it. The count is
- * deliberately not per verifier: any bounded per-verifier table can be evicted
- * by a caller that cycles through enough verifier pids, which would also reset
- * its guess budget, so the single counter is the conservative bound.
+ * KEYDATA_MAX_FAILS wrong keys. A server connected to the thread can exhaust
+ * that budget; this costs only the thread's key (availability, never
+ * authenticity) and the minter reissues it. The count is deliberately not per
+ * verifier: any bounded per-verifier table can be evicted by a caller that
+ * cycles through enough verifier pids, which would also reset its guess budget,
+ * so the single counter is the conservative bound.
  *
  * The message bytes are copied into a kernel buffer with a fault-safe copy and
  * only the copy is hashed, so a concurrent unmap cannot fault the kernel.
@@ -766,7 +794,6 @@ int kdecl ksys_msg_keydata(thread_t *act, struct kcall_args_msg_keydata *kap)
     connect_t *cop;
     thread_t *thp;
     uint64_t *keyp;
-    uint32_t *failp;
     iov_t parts[KEYDATA_MAX_PARTS];
     unsigned char buf[KEYDATA_MAX_BYTES];
     size_t total = 0;
@@ -826,40 +853,28 @@ int kdecl ksys_msg_keydata(thread_t *act, struct kcall_args_msg_keydata *kap)
      */
     if (!(cop = lookup_rcvid(NULL, kap->rcvid, &thp)))
         return ENOERROR; /* lookup_rcvid set the error */
-    if (cop->flags & COF_NETCON) {
-        keyp = &cop->un.remote.key;
-        failp = &cop->un.remote.key_fail;
-    } else {
-        keyp = &thp->key;
-        failp = &thp->key_fail;
-    }
+    keyp = (cop->flags & COF_NETCON) ? &cop->un.remote.key : &thp->key;
 
     if (kap->op == RTMUX_KEYDATA_CALCULATE) { /* Calculate key. */
-        uint64_t secret = keydata_draw((uintptr_t) act ^ (uintptr_t) keyp);
+        uint64_t secret = keydata_draw((uintptr_t) act ^ (uintptr_t) keyp) &
+                          ~KEYDATA_FAIL_MASK;
 
-        /* Reset the budget before publishing the new secret so a concurrent
-         * VERIFY of the old one cannot retire the fresh secret.
-         */
-        __atomic_store_n(failp, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(keyp, secret, __ATOMIC_RELEASE);
+        if (!secret) /* 0 means unset */
+            secret = KEYDATA_FAIL_MASK + 1;
+
+        /* One store: the fresh secret starts with no failure counted. */
+        __atomic_store_n(keyp, secret, __ATOMIC_RELAXED);
         newkey = keygen(buf, total, secret);
     } else { /* Verify key */
-        uint64_t secret = __atomic_load_n(keyp, __ATOMIC_ACQUIRE);
+        uint64_t word = __atomic_load_n(keyp, __ATOMIC_RELAXED);
 
-        if (secret != 0 && keygen(buf, total, secret) == kap->key) {
-            newkey = 0;
-        } else {
-            newkey = ~0u;
-
-            /* Too many wrong guesses: retire the secret, but only the one this
-             * VERIFY read, so a racing re-mint is never zeroed.
-             */
-            if (secret != 0 && __atomic_add_fetch(failp, 1, __ATOMIC_RELAXED) >=
-                                   KEYDATA_MAX_FAILS) {
-                uint64_t expect = secret;
-
-                (void) __atomic_compare_exchange_n(
-                    keyp, &expect, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        newkey = ~0u;
+        if (word != 0) {
+            if (keygen(buf, total, word & ~KEYDATA_FAIL_MASK) == kap->key) {
+                newkey = 0;
+            } else {
+                inject_keydata_window(act->process);
+                keydata_charge(keyp, word);
             }
         }
     }

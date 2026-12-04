@@ -449,4 +449,7 @@ int fp_isolation_child(void);
 int cancel_tls_child(void);
 int kill_child(int argc, char **argv);
 
+/* --keydata-cap: the msg_key_data checks that need fault injection. */
+void test_keydata_cap_holder(void);
+
 #endif

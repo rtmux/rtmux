@@ -2062,6 +2062,11 @@ int main(int argc, char *argv[])
             test_skip("cred_alloc_failure", "root and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--keydata-cap")) {
+        printf("[keydata_cap]\n");
+        test_keydata_cap_holder();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--conn-teardown-window")) {
         printf("[conn_teardown_window]\n");
         if (conn_teardown_window() == TC_EXIT_SKIP)

@@ -82,9 +82,10 @@ static uint64_t keydata_pool[2] = {0x9e3779b97f4a7c15ULL,
                                    0xbf58476d1ce4e5b9ULL};
 static uint64_t keydata_ctr;
 
-/* Draw a fresh nonzero 64-bit per-thread secret. Parameters:
+/* Draw a fresh 64-bit value for a per-thread secret; msg_key_data keeps its
+ * high bits. Parameters:
  *   salt : caller-specific bits mixed into the sample
- * Return value: the secret.
+ * Return value: the value.
  */
 uint64_t keydata_draw(uintptr_t salt)
 {
@@ -107,7 +108,7 @@ uint64_t keydata_draw(uintptr_t salt)
     __atomic_store_n(&keydata_pool[0], siphash24(smp, sizeof smp, s1, s0),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&keydata_pool[1], out ^ s0, __ATOMIC_RELAXED);
-    return out ? out : 1;
+    return out;
 }
 
 /* Mix the current cycle count into the pool; called on every keydata kcall so
@@ -119,9 +120,9 @@ void keydata_stir(void)
                        __ATOMIC_RELAXED);
 }
 
-/* Compute the 32-bit wire key for a message under a thread's 64-bit secret. The
- * tag is SipHash-2-4 keyed by (secret, boot-wide pool half), truncated to 32
- * bits and never 0. Parameters:
+/* Compute the 32-bit wire key for a message under a thread's secret. The tag is
+ * SipHash-2-4 keyed by (secret, boot-wide pool half), truncated to 32 bits and
+ * never 0. Parameters:
  *   buf, n : the message bytes (a kernel copy)
  *   secret : the thread's secret
  * Return value: the key.

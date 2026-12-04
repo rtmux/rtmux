@@ -746,6 +746,13 @@ enum {
  */
 #define INJECT_OP_FAIL_NEXT_CRED_ALLOC 132
 
+/* STALL_KEYDATA(pid, ms): the next msg_key_data VERIFY by process pid that
+ * finds a wrong key holds before it charges the failure, so a test can re-mint
+ * the secret in between. SITE_STATUS(INJECT_SITE_KEYDATA_RELEASED) reports
+ * whether the last hold ended on SITE_RELEASE rather than its time.
+ */
+#define INJECT_OP_STALL_KEYDATA 181
+
 /* STALL_ATTACH_PUBLISH(pid, ms): the next connect attach by process pid to a
  * global channel or a remote node that has its new connection's soul holds
  * before it takes the vector locks it publishes under, past the global channel
@@ -944,6 +951,7 @@ enum inject_site {
     STALL_STOP_PARK,
     STALL_STOP_PARKED,
     STALL_THREAD_CONT,
+    STALL_KEYDATA,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -962,7 +970,8 @@ enum inject_site {
     INJECT_SITE_IMTO_PENDING_SEEN,
     INJECT_SITE_STOP_PARK_WAITED,
     INJECT_SITE_STOP_PARKED_WAITED,
-    INJECT_SITE_THREAD_CONT_STOP
+    INJECT_SITE_THREAD_CONT_STOP,
+    INJECT_SITE_KEYDATA_RELEASED
 };
 
 #define INJECT_SPIN_MAX_MS 10000

@@ -561,8 +561,7 @@ typedef struct connect_entry {
             pid_t sid;
             uint32_t flags; /* RTMUX_CI_* */
             uint32_t coid;
-            uint64_t key;      /* msg_key_data secret for its rcvids */
-            uint32_t key_fail; /* failed VERIFYs against key */
+            uint64_t key; /* msg_key_data word for its rcvids */
         } remote;
     } un;
 
@@ -847,8 +846,7 @@ typedef struct thread_entry { /* Also used for vthread_entry */
     uint32_t runmask;
     uint32_t default_runmask;
     char *name;
-    uint64_t key;      /* msg_key_data secret; 0 = unset, never verifies */
-    uint32_t key_fail; /* failed VERIFYs against key since it was minted */
+    uint64_t key; /* msg_key_data word; 0 = unset, never verifies */
     /* Procfs reads a running peer. Copy only public identifiers while the
      * caller still owns the wait object. blocked_on changes type at wake.
      */

@@ -283,6 +283,9 @@ if test "$rtmux_run" = "debug-inject"; then
     stage suite --attach-races
     stage suite --attach-souls
     stage suite --cred-alloc-failure
+    # A wrong message key checked against a secret re-minted under it must not
+    # spend the new secret's budget.
+    stage suite --keydata-cap
     # A process timer must pass to a counted thread still being created when
     # the threads that could take it exit first.
     stage suite --exit-counted-window
