@@ -154,6 +154,7 @@ static const struct toolbox_applet applets[] = {
      "SITE | site-watch-spin SITE | site-watch imto-disarm | disarm-imto | "
      "imto-arm-is PID | "
      "imto-disarmed | check-stall-arm SITE | check-snapshot | alloc-status | "
+     "defer-exit | exit-status PID | "
      "fail-sched-set PID COUNT | sched-set-status | "
      "sched-set-displaced MIN | stall-lock PID MS | "
      "stall-lock-early PID MS | stall-lock-propagated PID MS | "
@@ -3184,6 +3185,7 @@ static int inject_call(unsigned op, uint64_t a0, uint64_t a1)
     if (rc != 0) {
         fprintf(stderr, "inject: call refused: %s\n",
                 strerror((int) (rc < 0 ? -rc : rc)));
+        errno = (int) (rc < 0 ? -rc : rc);
         return -1;
     }
     return args.ret;
@@ -4419,6 +4421,20 @@ static int applet_inject(int argc, char **argv)
             printf("manip-partial=%d\n", rc);
         return rc >= 0 && (unsigned long) rc >= strtoul(argv[2], NULL, 0) ? 0
                                                                           : 3;
+    } else if (argc == 2 && !strcmp(argv[1], "defer-exit")) {
+        struct timespec delay = {.tv_nsec = 20000000L};
+
+        rc = inject_call(INJECT_OP_DEFER_EXIT, 0, 0);
+        if (rc == -1 && errno == ENOTSUP)
+            return 77;
+
+        /* Let the system thread retire and the parent enter waitpid. The kernel
+         * verifies the single-thread precondition before injecting.
+         */
+        (void) nanosleep(&delay, NULL);
+    } else if (argc == 3 && !strcmp(argv[1], "exit-status")) {
+        rc = inject_call(INJECT_OP_EXIT_STATUS, strtoul(argv[2], NULL, 0), 0);
+        return rc == 1 ? 0 : 1;
     } else if ((argc == 2 || argc == 3) && !strcmp(argv[1], "alloc-status")) {
         /* With "consumed", also exit nonzero until an armed injection fired. */
         rc = inject_call(INJECT_OP_ALLOC_STATUS, 0, 0);

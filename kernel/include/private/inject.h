@@ -704,6 +704,13 @@ enum inject_site {
     INJECT_SITE_IRQ_CLAIM_MOVED
 };
 
+/* DEFER_EXIT: retire the caller's siblings and hold its last thread's exit
+ * request across both teardown passes (requires SMP_MSGOPT). EXIT_STATUS(pid):
+ * ret is 1 only if that pid reached the second-pass deferral.
+ */
+#define INJECT_OP_DEFER_EXIT 90
+#define INJECT_OP_EXIT_STATUS 91
+
 #define INJECT_SPIN_MAX_MS 10000
 
 /* Injected interrupts-off spins, for intrevent_flush()'s debug spin watchdog: a
