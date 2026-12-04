@@ -186,6 +186,7 @@ void write_syspage_memory()
     unsigned total_size = lsp.syspage.p->total_size;
 
     memmove(_syspage_ptr, lsp.syspage.p, total_size);
+    close_ram();
 }
 
 /* Copy the (NUL-terminated) kernel command line into the syspage's cmdline

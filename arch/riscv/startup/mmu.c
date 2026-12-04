@@ -15,6 +15,7 @@
 #include <startup-api.h>
 #include <paging.h>
 #include <cpu-inline.h>
+#include <heap-page.h>
 
 paddr_t page_directory;
 uint64_t boot_satp_val;
@@ -99,12 +100,16 @@ static inline int pte_is_leaf(pte_t entry)
 /**
  * \brief Split a superpage leaf (2MB at L1, 1GB at L2) into 512 smaller leaves.
  *
- * Allocates a new page table one level down, fills it with 512 entries that
- * reproduce the same mapping as the original leaf (4KB pages under a megapage,
- * megapages under a gigapage), then replaces the leaf with a pointer to the new
- * table. \a level is the level the leaf sits at.
+ * Fills the page \a new_pt with 512 entries that reproduce the same mapping as
+ * the original leaf (4KB pages under a megapage, megapages under a gigapage),
+ * then replaces the leaf with a pointer to it. \a level is the level the leaf
+ * sits at.
  */
-static void split_leaf(pte_t *table, unsigned idx, pte_t entry, int level)
+static void split_leaf(pte_t *table,
+                       unsigned idx,
+                       pte_t entry,
+                       int level,
+                       paddr_t new_pt)
 {
     paddr_t base_pa = PTE2PA(entry);
     uint64_t step = 1UL << PXSHIFT(level - 1);
@@ -112,8 +117,6 @@ static void split_leaf(pte_t *table, unsigned idx, pte_t entry, int level)
      * software bits above and below the PPN.
      */
     uint64_t flags = entry & ~(PTE_PPN_MASK << 10);
-
-    paddr_t new_pt = calloc_ram(__PAGESIZE, __PAGESIZE);
     pte_t *lower = MAKE_1TO1_PTR(new_pt);
 
     for (unsigned i = 0; i < 512; i++) {
@@ -162,7 +165,8 @@ static void map_page(paddr_t root,
                  * descending would read its PPN as one. Split it into 512
                  * leaves of the next size down, until the one we want fits.
                  */
-                split_leaf(pgtable, idx, entry, level);
+                split_leaf(pgtable, idx, entry, level,
+                           calloc_ram(__PAGESIZE, __PAGESIZE));
                 entry = pgtable[idx];
             }
             /* Descend to next level */
@@ -221,7 +225,8 @@ static void unmap_range(uintptr_t va, size_t len)
                 va += GIGAPAGE_SIZE;
                 continue;
             }
-            split_leaf(l2, PX(2, va), entry, 2);
+            split_leaf(l2, PX(2, va), entry, 2,
+                       calloc_ram(__PAGESIZE, __PAGESIZE));
             entry = l2[PX(2, va)];
         }
         l1 = MAKE_1TO1_PTR(PTE2PA(entry));
@@ -240,7 +245,7 @@ static void unmap_range(uintptr_t va, size_t len)
                 va += MEGAPAGE_SIZE;
                 continue;
             }
-            split_leaf(l1, idx, entry, 1);
+            split_leaf(l1, idx, entry, 1, calloc_ram(__PAGESIZE, __PAGESIZE));
             entry = l1[idx];
         }
         ((pte_t *) MAKE_1TO1_PTR(PTE2PA(entry)))[PX(0, va)] = 0;
@@ -373,8 +378,22 @@ void kernel_guard_page(uintptr_t va)
             return; /* not mapped at all — already a guard */
 
         if (pte_is_leaf(entry)) {
-            split_leaf(pgtable, idx, entry, level);
+            /* kernel_init calls this after write_syspage_memory(), where
+             * calloc_ram crashes: a page from it would stay in the published
+             * sysram and be handed out again. Take it from the kernel heap.
+             */
+            void *table = _scalloc_page();
+
+            if (!table)
+                crash("kernel_guard_page: no page to split %lx\n",
+                      (unsigned long) va);
+            split_leaf(pgtable, idx, entry, level, (paddr_t) VA_TO_PA(table));
             entry = pgtable[idx];
+            /* boot-guard-split requires this line: without a split the mode
+             * proves nothing.
+             */
+            kprintf("kernel_guard_page: split a level-%d leaf at %lx\n", level,
+                    (unsigned long) va);
         }
         pgtable = MAKE_1TO1_PTR(PTE2PA(entry));
     }
