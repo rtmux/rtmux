@@ -589,6 +589,8 @@ static int rdecl thread_fault(thread_t *thp, siginfo_t *info)
         dep->skip_brk = 0;
         debug_attach_brkpts(dep);
         if (!(prp->flags & RTMUX_FLG_PROC_DEBUG_STOPPED)) {
+            /* Pairs with the thaw's fence (kext_debug_process). */
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
             skip = _DEBUG_FLAG_SSTEP;
             cont_threads(prp, 0);
         }

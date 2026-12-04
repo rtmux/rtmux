@@ -1465,6 +1465,12 @@ int main(int argc, char *argv[])
         return debug_lifetime_target_child();
     if (argc == 4 && !strcmp(argv[1], "--debug-lifetime-owner"))
         return debug_lifetime_owner_child(argc, argv);
+    if (argc == 2 && !strcmp(argv[1], "--debug-edge-target"))
+        return debug_edge_child();
+    if (argc == 3 && !strcmp(argv[1], "--debug-klc-gap"))
+        return debug_klc_gap_child(argv[2]);
+    if (argc == 4 && !strcmp(argv[1], "--debug-thaw-stop"))
+        return debug_thaw_stop_child(argv[2], argv[3]);
     if (argc == 2 && !strcmp(argv[1], "--debug-stop-park"))
         return debug_stop_park_child();
     if (argc == 2 && !strcmp(argv[1], "--debug-stop-spin"))
@@ -1941,6 +1947,12 @@ int main(int argc, char *argv[])
         if (timer_fire_stale() == TC_EXIT_SKIP)
             test_skip("timer_fire_stale",
                       "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--debug-edges")) {
+        printf("[debug_edges]\n");
+        if (debug_edges() == TC_EXIT_SKIP)
+            test_skip("debug_edges", "fault injection unavailable");
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--stop-continue-window")) {

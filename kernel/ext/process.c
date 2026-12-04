@@ -41,12 +41,21 @@ int rdecl process_pin(process_t *prp)
 
     count = __atomic_load_n(&prp->pin_count, __ATOMIC_RELAXED);
     for (;;) {
-        if (count == UINT_MAX)
+        if (count >= PROCESS_PIN_LIMIT)
             return EAGAIN;
         if (__atomic_compare_exchange_n(&prp->pin_count, &count, count + 1, 0,
                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
             return EOK;
     }
+}
+
+/* Pin, for a debug detach, a process the caller found under process_rcu. A
+ * detach has a debugger's stop to resolve and may not give up, so the limit
+ * process_pin() keeps does not apply.
+ */
+void rdecl process_pin_reserved(process_t *prp)
+{
+    (void) __atomic_fetch_add(&prp->pin_count, 1, __ATOMIC_ACQUIRE);
 }
 
 void rdecl process_unpin(process_t *prp)

@@ -308,6 +308,9 @@ if test "$rtmux_run" = "debug-inject"; then
     stage suite --held-loan-move
     # A continue that lands while a thread is taking its stop must not be lost.
     stage suite --stop-continue-window
+    # A kill-on-last-close detach must refuse attaches until the kill, and a
+    # detach must resolve its stop with the target's pins all in use.
+    stage suite --debug-edges
     stage suite --sync-kill-handoff
     stage suite --block-request-race
     stage suite --dispatch-window

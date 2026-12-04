@@ -211,7 +211,13 @@ void rdecl thread_destroyall(thread_t *thp);
 void rdecl thread_cancel(thread_t *thp);
 void rdecl thread_block_recheck(thread_t *thp, uint32_t wake_seq);
 void rdecl thread_cancel_posted_refresh(thread_t *act);
+
+/* The pins process_pin() grants. The rest of the count is held back for
+ * process_pin_reserved(), whose callers are far fewer than that headroom.
+ */
+#define PROCESS_PIN_LIMIT ((unsigned) INT_MAX)
 int rdecl process_pin(process_t *prp);
+void rdecl process_pin_reserved(process_t *prp);
 void rdecl process_unpin(process_t *prp);
 int rdecl tthread_pin(thread_t *thp);
 int thread_active_hart(thread_t *thp);

@@ -540,6 +540,8 @@ void inject_deferred_fire_done(void);
 void inject_stop_park_stall(thread_t *thp, bool parked);
 void inject_note_stop_waited(const thread_t *thp);
 void inject_note_stop_ready(const thread_t *thp);
+void inject_thread_cont_stall(thread_t *thp);
+void inject_note_stop_request(const thread_t *thp);
 void inject_imto_pending_stall(thread_t *sender);
 void inject_note_imto_pending(const thread_t *sender);
 bool inject_block_recheck_stall(thread_t *thp);
@@ -736,6 +738,14 @@ static inline void inject_note_stop_waited(const thread_t *thp)
     (void) thp;
 }
 static inline void inject_note_stop_ready(const thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_thread_cont_stall(thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_note_stop_request(const thread_t *thp)
 {
     (void) thp;
 }

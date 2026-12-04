@@ -4174,6 +4174,7 @@ void rdecl thread_stop_request(thread_t *thp,
                                unsigned iflags,
                                unsigned proc_mask)
 {
+    inject_note_stop_request(thp);
     kspinlock_lock(&thread_stop_slock);
     if (!proc_mask || (thp->process->flags & proc_mask)) {
         if (iflags)
@@ -4263,21 +4264,36 @@ void rdecl thread_stop_self(thread_t *thp)
     unready_release(thp, STATE_STOPPED, &thread_stop_slock);
 }
 
+/* thread_stop_clear with thread_stop_slock held. */
+static void rdecl thread_stop_clear_locked(thread_t *thp)
+{
+    atomic_clr(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED);
+    thread_stop_park_wait(thp);
+    if (thp->state == STATE_STOPPED)
+        ready(thp);
+}
+
 /* Continue thp of prp, unless prp is stopped: clear flags (the hold or freeze
  * being released) and, if no freeze or hold is left, take its pending stop off
- * (thread_stop_clear). Parameters:
+ * (thread_stop_clear). The look at the process is made under thread_stop_slock:
+ * a process stop marks the process before it requests the stop of each thread,
+ * so the continue either sees the mark or is followed by the request, and never
+ * takes that request off. Parameters:
  *   prp   : thp's process
  *   thp   : the thread to continue
  *   flags : thread flags the continue releases
  */
 void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags)
 {
-    if (prp->flags & (RTMUX_FLG_PROC_STOPPED | RTMUX_FLG_PROC_DEBUG_STOPPED |
-                      RTMUX_FLG_PROC_COREDUMP))
-        return;
-    atomic_clr(&thp->flags, flags);
-    if (!(thp->flags & (RTMUX_FLG_THR_FROZEN | RTMUX_FLG_THR_THREADS_HOLD)))
-        thread_stop_clear(thp);
+    kspinlock_lock(&thread_stop_slock);
+    if (!(prp->flags & (RTMUX_FLG_PROC_STOPPED | RTMUX_FLG_PROC_DEBUG_STOPPED |
+                        RTMUX_FLG_PROC_COREDUMP))) {
+        inject_thread_cont_stall(thp);
+        atomic_clr(&thp->flags, flags);
+        if (!(thp->flags & (RTMUX_FLG_THR_FROZEN | RTMUX_FLG_THR_THREADS_HOLD)))
+            thread_stop_clear_locked(thp);
+    }
+    kspinlock_unlock(&thread_stop_slock);
 }
 
 /* Take thp's pending stop off and ready it if it is stopped: the continue side
@@ -4288,10 +4304,7 @@ void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags)
 void rdecl thread_stop_clear(thread_t *thp)
 {
     kspinlock_lock(&thread_stop_slock);
-    atomic_clr(&thp->flags, RTMUX_FLG_THR_TO_BE_STOPPED);
-    thread_stop_park_wait(thp);
-    if (thp->state == STATE_STOPPED)
-        ready(thp);
+    thread_stop_clear_locked(thp);
     kspinlock_unlock(&thread_stop_slock);
 }
 

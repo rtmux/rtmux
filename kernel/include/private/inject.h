@@ -859,10 +859,27 @@ enum {
  */
 #define INJECT_OP_STOP_PARK_READIES 204
 
+/* DEBUG_PINS(pid, mode): FILL takes every pin process_pin() grants on pid, and
+ * GIVE returns them; the process cannot be freed in between. One process at a
+ * time: a second FILL gets EBUSY, and one that finds no pin to take EAGAIN.
+ */
+#define INJECT_OP_DEBUG_PINS 205
+#define INJECT_PINS_FILL 0
+#define INJECT_PINS_GIVE 1
+
 /* DEFERRED_FIRE_RETURNED(): the receive named by the fire that
  * STALL_DEFERRED_FIRE holds has returned to its caller.
  */
 #define INJECT_OP_DEFERRED_FIRE_RETURNED 206
+
+/* STALL_THREAD_CONT(pid, tid << 32 | ms): the next continue of thread tid (as
+ * pthread_t) of pid that finds the process not stopped holds its hart there,
+ * thread_stop_slock held and the pending stop not yet taken off, until
+ * SITE_RELEASE or after ms milliseconds.
+ * SITE_STATUS(INJECT_SITE_THREAD_CONT_STOP) reports whether a stop request for
+ * a thread of pid arrived while it held.
+ */
+#define INJECT_OP_STALL_THREAD_CONT 207
 
 enum inject_site {
     STALL_LOCK,
@@ -917,6 +934,7 @@ enum inject_site {
     STALL_IMTO_PENDING,
     STALL_STOP_PARK,
     STALL_STOP_PARKED,
+    STALL_THREAD_CONT,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -934,7 +952,8 @@ enum inject_site {
     INJECT_SITE_DEFERRED_FIRE_PAST,
     INJECT_SITE_IMTO_PENDING_SEEN,
     INJECT_SITE_STOP_PARK_WAITED,
-    INJECT_SITE_STOP_PARKED_WAITED
+    INJECT_SITE_STOP_PARKED_WAITED,
+    INJECT_SITE_THREAD_CONT_STOP
 };
 
 #define INJECT_SPIN_MAX_MS 10000

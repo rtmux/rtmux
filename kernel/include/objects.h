@@ -221,7 +221,8 @@ typedef struct process_entry {
     debug_t *debugger;
 
     /* Debug detaches under way (kext_debug_detach); an attach is refused with
-     * EBUSY while one is. Owner lock: vec_slock.
+     * EBUSY while one is. One that left a kill to its caller stays under way
+     * until the process is gone. Owner lock: vec_slock.
      */
     unsigned debug_detaching;
     struct _process_local_storage *pls;

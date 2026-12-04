@@ -421,6 +421,7 @@ static struct {
     [STALL_IMTO_PENDING] = {.pid = -1},
     [STALL_STOP_PARK] = {.pid = -1},
     [STALL_STOP_PARKED] = {.pid = -1},
+    [STALL_THREAD_CONT] = {.pid = -1},
     [STALL_ARM] = {.pid = -1},
     [STALL_NETCON_READY] = {.pid = -1},
     [STALL_RUNMASK_MOVE] = {.pid = -1},
@@ -745,6 +746,7 @@ static atomic_uint stall_imto_tid, stall_recheck_tid;
 static atomic_uint stall_deferred_tid; /* and the STALL_DEFERRED_FIRE site */
 static atomic_uint stall_pending_tid;  /* and the STALL_IMTO_PENDING site */
 static atomic_uint stall_park_tid, stall_parked_tid; /* STALL_STOP_PARK(ED) */
+static atomic_uint stall_cont_tid; /* and the STALL_THREAD_CONT site */
 static atomic_uint stall_snapshot_tid;
 
 /* Stand in for the PLIC handler finding thp as its hart's active thread: set
@@ -2568,6 +2570,71 @@ void inject_deferred_fire_done(void)
                           memory_order_release);
 }
 
+/* DEBUG_PINS: the process FILL holds pins on, and how many. pins_busy admits
+ * one FILL until its GIVE; pins_pid, nonzero while there are pins to return, is
+ * published after the other two.
+ */
+static atomic_bool pins_busy;
+static atomic_uint pins_pid;
+static process_t *pins_prp;
+static unsigned pins_held;
+
+/* Take every pin process_pin() still grants on prp. Returns how many. */
+static unsigned inject_take_pins(process_t *prp)
+{
+    unsigned count = __atomic_load_n(&prp->pin_count, __ATOMIC_RELAXED);
+
+    while (count < PROCESS_PIN_LIMIT &&
+           !__atomic_compare_exchange_n(&prp->pin_count, &count,
+                                        PROCESS_PIN_LIMIT, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED))
+        ;
+    return count < PROCESS_PIN_LIMIT ? PROCESS_PIN_LIMIT - count : 0;
+}
+
+/* GIVE returns exactly what FILL took, to the process it took it from: those
+ * pins keep it from being freed, though its pid may be gone by then. A FILL
+ * that finds none to take fails, as it would hold nothing.
+ */
+static int inject_debug_pins(uint64_t pid, uint64_t mode)
+{
+    process_t *prp;
+    int ret = ESRCH;
+
+    if (pid > INT32_MAX || mode > INJECT_PINS_GIVE)
+        return EINVAL;
+    if (mode == INJECT_PINS_GIVE) {
+        unsigned filled = (unsigned) pid;
+
+        /* Claimed before the process is touched: until a GIVE has dropped them,
+         * the pins keep it.
+         */
+        if (!filled || !atomic_compare_exchange_strong(&pins_pid, &filled, 0))
+            return ESRCH;
+        prp = pins_prp;
+        (void) __atomic_fetch_sub(&prp->pin_count, pins_held, __ATOMIC_RELEASE);
+        atomic_store_explicit(&pins_busy, false, memory_order_release);
+        return EOK;
+    }
+    if (atomic_exchange(&pins_busy, true))
+        return EBUSY;
+    prp = lookup_pid_rcu((pid_t) pid);
+    if (prp) {
+        pins_held = inject_take_pins(prp);
+        if (pins_held) {
+            pins_prp = prp;
+            atomic_store_explicit(&pins_pid, (unsigned) pid,
+                                  memory_order_release);
+            ret = EOK;
+        } else
+            ret = EAGAIN;
+    }
+    rcu_read_unlock(&process_rcu);
+    if (ret != EOK)
+        atomic_store_explicit(&pins_busy, false, memory_order_release);
+    return ret;
+}
+
 /* For each of STALL_STOP_PARK and STALL_STOP_PARKED: the thread its last arm
  * named, as pid << 32 | tid, and how often a wake readied that thread from
  * STATE_STOPPED.
@@ -2646,6 +2713,55 @@ static int inject_stall_stop_park(enum inject_site site,
     atomic_store_explicit(&probe->target, pid << 32 | tid,
                           memory_order_release);
     inject_arm_commit(site, pid, (uint32_t) arg1, tid);
+    return EOK;
+}
+
+/* The process whose thread's continue STALL_THREAD_CONT holds, and whether a
+ * stop request for any thread of it has arrived since the arm. Any thread: a
+ * process stop requests its threads in turn, and waits at the first for the
+ * lock the held continue has.
+ */
+static const process_t *_Atomic cont_held;
+static atomic_bool cont_stop_seen;
+
+/* The predicate of that hold: it only marks whose continue is held. */
+static bool inject_cont_holding(void *arg)
+{
+    atomic_store_explicit(&cont_held, arg, memory_order_release);
+    return false;
+}
+
+/* Called by a continue that holds thread_stop_slock and has found the process
+ * of thp not stopped, before it takes anything off thp.
+ */
+void inject_thread_cont_stall(thread_t *thp)
+{
+    if (thp->tid + 1 !=
+            atomic_load_explicit(&stall_cont_tid, memory_order_acquire) ||
+        !thp->process)
+        return;
+    if (inject_stall_pred(STALL_THREAD_CONT, thp->process->pid, NULL, NULL,
+                          inject_cont_holding, thp->process))
+        atomic_store_explicit(&cont_held, NULL, memory_order_release);
+}
+
+/* Called by a stop request for thp before it takes thread_stop_slock. */
+void inject_note_stop_request(const thread_t *thp)
+{
+    if (thp->process &&
+        atomic_load_explicit(&cont_held, memory_order_acquire) == thp->process)
+        atomic_store_explicit(&cont_stop_seen, true, memory_order_release);
+}
+
+static int inject_stall_thread_cont(uint64_t pid, uint64_t arg1)
+{
+    int ret = inject_arm_prepare(STALL_THREAD_CONT, pid, (uint32_t) arg1);
+
+    if (ret != EOK)
+        return ret;
+    atomic_store_explicit(&cont_stop_seen, false, memory_order_relaxed);
+    inject_arm_commit(STALL_THREAD_CONT, pid, (uint32_t) arg1,
+                      (unsigned) (arg1 >> 32));
     return EOK;
 }
 
@@ -2909,6 +3025,8 @@ static atomic_uint *inject_arm_tid(unsigned site)
         return &stall_park_tid;
     case STALL_STOP_PARKED:
         return &stall_parked_tid;
+    case STALL_THREAD_CONT:
+        return &stall_cont_tid;
     case STALL_BLOCK_RECHECK:
         return &stall_recheck_tid;
     case STALL_INJECT_SNAPSHOT:
@@ -3420,6 +3538,9 @@ void kext_debug_inject(void *data)
         ret = inject_stall_arm_tid(STALL_TIMER_FIRE, arg0, (uint32_t) arg1,
                                    (unsigned) (arg1 >> 32));
         break;
+    case INJECT_OP_DEBUG_PINS:
+        ret = inject_debug_pins(arg0, arg1);
+        break;
     case INJECT_OP_STALL_STOP_PARK:
         ret = inject_stall_stop_park(STALL_STOP_PARK, arg0, arg1);
         break;
@@ -3436,6 +3557,9 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_DEFERRED_FIRE_RETURNED:
         atomic_store_explicit(&deferred_returned, true, memory_order_release);
+        break;
+    case INJECT_OP_STALL_THREAD_CONT:
+        ret = inject_stall_thread_cont(arg0, arg1);
         break;
     case INJECT_OP_STALL_DEFERRED_FIRE:
         ret = inject_arm_prepare(STALL_DEFERRED_FIRE, arg0, (uint32_t) arg1);
@@ -3540,6 +3664,8 @@ void kext_debug_inject(void *data)
                                      memory_order_acquire) &&
                 atomic_load_explicit(&stall_site[STALL_DEFERRED_FIRE].done_seen,
                                      memory_order_acquire);
+        else if (arg0 == INJECT_SITE_THREAD_CONT_STOP)
+            ret = atomic_load_explicit(&cont_stop_seen, memory_order_acquire);
         else if (arg0 == INJECT_SITE_STOP_PARK_WAITED ||
                  arg0 == INJECT_SITE_STOP_PARKED_WAITED)
             ret = atomic_load_explicit(
