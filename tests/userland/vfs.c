@@ -11938,16 +11938,11 @@ static void test_named_endpoint_destroy_stress(void)
          i++)
         (void) nanosleep(&start_delay, NULL);
 
-    if (__clock_time(CLOCK_MONOTONIC, NULL, &detach_start) == -1)
-        detach_start = 0;
+    int start_rc = __clock_time(CLOCK_MONOTONIC, NULL, &detach_start);
     rc = name_detach(attach, 0);
-    if (__clock_time(CLOCK_MONOTONIC, NULL, &detach_end) == -1)
-        detach_end = detach_start;
+    int end_rc = __clock_time(CLOCK_MONOTONIC, NULL, &detach_end);
     check(rc == EOK, "endpoint revoke detach",
           "owner detach must destroy the named endpoint under client churn");
-    check(detach_start == 0 || detach_end - detach_start < DETACH_BUDGET_NS,
-          "endpoint revoke detach latency",
-          "endpoint detach under sender churn must remain bounded");
     check(
         atomic_load_explicit(&endpoint_probe_args.sends, memory_order_relaxed) >
                 0 &&
@@ -11969,6 +11964,20 @@ static void test_named_endpoint_destroy_stress(void)
     atomic_store_explicit(&endpoint_revoke_args.stop, 1, memory_order_release);
     endpoint_probe_stop(&endpoint_probe_args, probe_client_started,
                         probe_server_started, WAIT_LOOPS);
+    if (start_rc == -1) {
+        test_fail("endpoint revoke detach latency", "start clock read failed");
+    } else if (end_rc == -1) {
+        test_fail("endpoint revoke detach latency", "end clock read failed");
+    } else if (detach_end < detach_start) {
+        test_fail("endpoint revoke detach latency",
+                  "monotonic clock went backward");
+    } else {
+        uint64_t elapsed = detach_end - detach_start;
+        printf("  note  endpoint revoke detach: elapsed_ns=%llu budget_ns=%d\n",
+               (unsigned long long) elapsed, DETACH_BUDGET_NS);
+        check(elapsed < DETACH_BUDGET_NS, "endpoint revoke detach latency",
+              "endpoint detach under sender churn must remain bounded");
+    }
 
     {
         int sends = atomic_load_explicit(&endpoint_revoke_args.sends,
