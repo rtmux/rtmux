@@ -257,13 +257,16 @@ in the series' unit; Trend and Window in units per hour, Lap per lap.
   centre is Value when that is a number or `first` (the first post-warm-up
   sample), so a level whose invariant is a value is held to it, and otherwise
   the median of the post-warm-up samples. The Theil-Sen slope of the
-  post-warm-up samples (the median of the slopes between every pair; it follows
-  the level the series returns to between the suite's transient peaks, not the
-  peaks) is within Trend. So is that of every rolling window: a leak that grows
-  for a while and then stops leaves a whole-run fit flat. The baseline of each
-  lap whose samples all follow the warm-up, its minimum, may rise at most Lap a
-  lap (the Theil-Sen slope over the laps). A fit needs 10 post-warm-up samples,
-  and half the run's samples and time.
+  post-warm-up samples taken while the laps run (the median of the slopes
+  between every pair; it follows the level the series returns to between the
+  suite's transient peaks, not the peaks) is within Trend. So is that of every
+  rolling window of them: a leak that grows for a while and then stops leaves
+  a whole-run fit flat. The fits leave out the first sample, before the
+  workload, and the last, at its exit, which see its memory and threads come
+  and go at once; the band holds them too. The baseline of each lap whose
+  samples all follow the warm-up, its minimum, may rise at most Lap a lap (the
+  Theil-Sen slope over the laps). A fit needs 10 post-warm-up samples taken
+  in the laps, and half the run's samples and time.
 - `counter` never decreases between samples, warm-up included (a reset);
   `progress` rises between every two; `zero` is 0 throughout; `ceiling` stays
   at or under Band throughout.
@@ -284,24 +287,24 @@ failures between the first sample and the last are the sum of the windows'.
 
 | Series | Kind | Warm-up | Value | Band | Trend | Window | Lap | Measured (8 laps, a census a second) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `soul.thread.used` | level | 5 | - | 260 | 36 | 170 | 1 | median 41, max deviation 130; steepest 25-minute window 18.0/h, 10-minute window 83.9/h, lap-minimum slope 0.5 a lap |
-| `thread.live` | level | 5 | - | 260 | 36 | 170 | 1 | as `soul.thread.used` |
+| `soul.thread.used` | level | 5 | - | 260 | 69 | 200 | 1 | median 41, max deviation 130; steepest 25-minute window 18.0/h, 10-minute window 83.9/h, lap-minimum slope 0.5 a lap |
+| `thread.live` | level | 5 | - | 260 | 69 | 200 | 1 | as `soul.thread.used` |
 | `thread.unowned` | level | 5 | 0 | 1 | - | - | - | 0 in every sample; the band is the documented +-1 of a read racing a create or reap |
-| `soul.timer.used` | level | 5 | - | 260 | 36 | 170 | 1 | as `soul.thread.used`, one or two below it: every thread `thread_create` makes holds its timeout timer, so the count follows the live threads (one 8-lap proxy run: 172 threads, 171 timers at its peak) |
-| `timeout.live` | level | 5 | - | 260 | 36 | 170 | 1 | as `soul.timer.used` |
+| `soul.timer.used` | level | 5 | - | 260 | 61 | 200 | 1 | as `soul.thread.used`, one or two below it: every thread `thread_create` makes holds its timeout timer, so the count follows the live threads (one 8-lap proxy run: 172 threads, 171 timers at its peak) |
+| `timeout.live` | level | 5 | - | 260 | 61 | 200 | 1 | as `soul.timer.used` |
 | `timer.unowned` | level | 5 | first | 1 | - | - | - | 1 in every sample but one 2 in the first lap; the band is the documented +-1 |
 | `soul.sync.used` | level | 0 | 0 | 0 | - | - | - | 0 in every sample, warm-up included |
 | `soul.notification.used` | level | 5 | 0 | 10 | - | - | - | 0 but for transients up to 5 |
-| `soul.connect.used` | level | 5 | - | 330 | 21 | 180 | 0.5 | median 14, max deviation 165; 7.5/h, 86.7/h; lap minima flat until the lap 6 leak below, 0.3 a lap with it |
-| `soul.channel.used` | level | 5 | - | 18 | 0 | 18 | 0.5 | median 17, max deviation 9; 0/h, 8.6/h, 0 a lap |
-| `soul.process.used` | level | 5 | - | 130 | 7 | 110 | 0.5 | median 13, max deviation 65; 3.0/h, 51.5/h, 0 a lap |
-| `proc.count` | level | 5 | - | 130 | 8 | 90 | 0.5 | median 12, max deviation 65; 3.8/h, 45.0/h, 0 a lap |
-| `fd.total` | level | 5 | - | 530 | 59 | 630 | 1.4 | median 50, max deviation 261; 15.0/h, 312.1/h, 0.7 a lap |
-| `pa.free_bytes` | level | 5 | - | 80000000 | 53000000 | 150000000 | - | median 188273000, max deviation 38010880; 13884929/h, 71599266/h; per lap see `lapend` |
+| `soul.connect.used` | level | 5 | - | 330 | 24 | 200 | 0.5 | median 14, max deviation 165; 7.5/h, 86.7/h; lap minima flat until the lap 6 leak below, 0.3 a lap with it |
+| `soul.channel.used` | level | 5 | - | 18 | 0 | 24 | 0.5 | median 17, max deviation 9; 0/h, 8.6/h, 0 a lap |
+| `soul.process.used` | level | 5 | - | 130 | 10 | 110 | 0.5 | median 13, max deviation 65; 3.0/h, 51.5/h, 0 a lap |
+| `proc.count` | level | 5 | - | 140 | 9.2 | 90 | 0.5 | median 12, max deviation 65; 3.8/h, 45.0/h, 0 a lap |
+| `fd.total` | level | 5 | - | 530 | 120 | 630 | 2 | median 50, max deviation 261; 15.0/h, 312.1/h, 0.7 a lap |
+| `pa.free_bytes` | level | 5 | - | 160000000 | 77000000 | 290000000 | - | median 186536000, max deviation 76636160 (a census inside a kill-busy 64 MiB MAP); 21029281/h, 101589392/h; per lap see `lapend` |
 | `pa.free_bytes` | lapend | - | - | - | - | - | -150000 | falls 49152 to 53248 bytes a lap (73728 once, in an earlier run) |
 | `heap.bytes_in_use` | lapend | - | - | - | - | - | 180000 | the suite process's own heap, rising 88008 to 88072 bytes a lap |
-| `pa.largest_free_run` | level | 5 | first | 0 | - | - | - | 122646528 in every sample |
-| `kheap.used_bytes` | level | 5 | - | 1200000 | 160000 | 820000 | 7600 | median 6789960, max deviation 571832; 76585/h, 407986/h, 3794 a lap |
+| `pa.largest_free_run` | level | 5 | - | 68000000 | 0 | 0 | - | 122605568 but in a census inside kill-busy's 64 MiB MAP (8 of 1754 samples, one a lap): 67108864 less; slopes 0/h. The band passes that dip and no more; a fragmentation that stays for a rolling window's samples, however small, tilts the fits, which the dips cannot |
+| `kheap.used_bytes` | level | 5 | - | 1400000 | 410000 | 1200000 | 7600 | median 6789960, max deviation 571832; 76585/h, 407986/h, 3794 a lap |
 | `kheap.rt_allocs` | level | 5 | first | 0 | - | - | - | 0 in every sample: the FP save area and the timeout timer come with each thread (before, four 288-byte first-FP-use trap allocations a boot, ctx=trap call=52), and the suite's `--notification-flood`, whose foreign sends grew the notification pool by about 28 souls a lap while its floor was 64, is an allowed exception (before, those counted, ctx=ipc call=20) |
 | `kheap.rt_allocs` | counter | 0 | - | - | - | - | - | |
 | `roottask.heap_used` | level | 5 | - | 1600000 | 0 | - | - | median 524288, max deviation 786432 |
@@ -327,23 +330,57 @@ resampling, the cadence of a real soak. Where the table had a figure from the
 earlier 8-lap measurement (1988 samples, the same method), the larger is kept.
 `scripts/soak-check.py --measure LOG --warmup 5 --window W` prints them. The
 earlier measurement's first run found a leak, not noise: the `sync` suite left
-four joinable threads unjoined each lap.
+four joinable threads unjoined each lap. The `pa.` rows were measured again
+(1754 samples, the same method) once kill-busy's 64 MiB MAP cases joined the
+suite, after a proxy's census landed in one. Since the soak moved to QEMU's
+instruction-count clock (docs/rt-budgets.md), on which a lap takes about 2.5
+minutes of guest time instead of 3.9, the rows were checked against an 8-lap
+soak there (1182 samples, the same method) and, where twice its figure was
+larger, raised to it: the windows of the thread, timer, connect, channel,
+`pa.free_bytes` and `kheap.used_bytes` rows, the bands of `proc.count` and
+`kheap.used_bytes`, and the lap limit of `fd.total`. Its figures for those
+rows (the Measured column keeps the host-clock soak's): steepest 10-minute
+window 96.0/h for the thread and timer rows, 100.0/h for `soul.connect.used`,
+12.0/h for `soul.channel.used`, 141269548/h for `pa.free_bytes` and
+564504/h for `kheap.used_bytes`; max deviation 66 for `proc.count` and 664992
+for `kheap.used_bytes`; lap-minimum slope 1 a lap for `fd.total`.
 
 - **Warm-up.** Every series reaches the level it then returns to by the end of
-  the first lap (3.9 minutes): the timer pool and roottask's arena by the start
-  of the second, the loader contexts after 3.3 minutes (`kheap.rt_allocs` is 0
-  throughout). Five minutes covers the first lap at a census a minute.
+  the first lap (3.9 minutes on the host's clock, about 2.5 on the
+  instruction-count clock): the timer pool and roottask's arena by the start
+  of the second, the loader contexts after 3.3 minutes on the host's clock and
+  2.0 on the instruction-count clock (`kheap.rt_allocs` is 0 throughout). Five minutes covers the first lap at a census a minute on
+  either clock.
 - **Band.** Twice the largest deviation from the post-warm-up median, rounded
   up to two significant figures (the tree's convention for a QEMU functional
   bound, as `RTA_BUDGET_NS`). The deviations are the suite's transient peaks: a
-  case that holds a hundred threads, a process table filled to 77.
+  case that holds a hundred threads, a process table filled to 77, or
+  kill-busy's `kill_during_file_read` and `kill_during_peer_map`, each of which
+  holds a 64 MiB MAP for about 65 ms. A census that lands in one sees
+  `pa.free_bytes` about 77 MB below its median (the MAP, and the case's
+  processes beside it) and `pa.largest_free_run` exactly 64 MiB short. That
+  band is the MAP rounded up, not twice it, which would pass any
+  fragmentation; a constant series' Theil-Sen fits stay 0 through a dip, so
+  Trend and Window 0 still catch one that lasts for a rolling window (a loss
+  that begins in the run's last few minutes can end it unfitted).
 - **Trend.** Twice the steepest Theil-Sen slope over every 25-minute window of
   the post-warm-up samples (62 windows at each offset: the length of the
-  proxy, about 31 minutes, past its warm-up). A day-long fit is far tighter than a
-  25-minute one, so these bounds are loose for it.
+  proxy on the host's clock, about 31 minutes, past its warm-up). On the
+  instruction-count clock the proxy is about 20 minutes of guest time, too
+  short for such a window, and a 15-minute whole-run fit of about 16 samples
+  swings further: twice the steepest whole-run slope at a census a minute,
+  from every one-second offset of both 8-lap soaks, raised the thread, timer,
+  connect, process, `proc.count`, `fd.total`, `pa.free_bytes` and
+  `kheap.used_bytes` rows (the steepest, on the instruction-count clock: 34.3/h
+  for the thread rows, 30.1/h for the timer rows, 12.0/h for
+  `soul.connect.used`, 60.0/h for `fd.total`, 38017053/h for `pa.free_bytes`,
+  200267/h for `kheap.used_bytes`; on the host's clock 5.0/h for
+  `soul.process.used` and 4.6/h for `proc.count`). A day-long fit is far
+  tighter than these, so the bounds are loose for it.
 - **Window.** Ten minutes is the shortest window that holds the fit's 10
-  samples at a census a minute, and spans two laps (3.9 minutes each), so the
-  lap's own cycle averages out. Twice the steepest slope over every such window
+  samples at a census a minute, and spans two laps on the host's clock (3.9
+  minutes each) and about four on the instruction-count clock (about 2.5), so
+  the lap's own cycle averages out. Twice the steepest slope over every such window
   (260 at each offset).
 - **Lap.** Twice the largest Theil-Sen slope of the lap minima at a census a
   minute, from every offset. A series whose lap minima never moved gets half a
@@ -360,7 +397,7 @@ four joinable threads unjoined each lap.
   loader contexts kept for reuse (2252800 bytes) and nine pages. So this is the test process, not
   the system. The lap-end limits catch the system leaking about as much again
   (`pa.free_bytes` falling 150000 bytes a lap; the whole-run trend tolerance
-  allows 53 MB an hour).
+  allows 77 MB an hour).
 - **Loader contexts.** In each of the 8 laps the loader-share window held
   exactly 26 failures, and there were none outside it (`roottask.
   loader_context_failures` counts each one; the rate-limited `spawn: no loader

@@ -1806,11 +1806,14 @@ if [ "$MODE" = "soak" ]; then
     fi
     # The lap in progress at the deadline still runs (about 230 s on one
     # hart), and a lap bound runs that long a lap; 300 s a lap leaves a margin.
+    # The bound is guest time: on the instruction-count clock a guest second
+    # took 0.85 host seconds on a hosted runner and 1.10 on the reference
+    # host, so a time bound gets half as long again.
     if [ "$TIMEOUT_SET" -eq 0 ]; then
         if [ -n "$LAPS" ]; then
             TIMEOUT=$((10#$LAPS * 300 + 300))
         else
-            TIMEOUT=$((SOAK_SECONDS + 900))
+            TIMEOUT=$((SOAK_SECONDS * 3 / 2 + 900))
         fi
     fi
 elif [ -n "$SOAK_HOURS$SOAK_MINUTES" ] || [ "$SOAK_INTERVAL_SET" -eq 1 ]; then
@@ -1836,10 +1839,15 @@ rt-abuse|rt-abuse-instr)
     ;;
 soak)
     # The suite's laps on the harts the nightly laps use (emu.sh's default),
-    # under rt-abuse's critical task: a timing mode, as rt-abuse is.
+    # under rt-abuse's critical task: a timing mode, as rt-abuse is. It runs on
+    # QEMU's instruction-count clock, so a miss is the guest's own: on the
+    # host's clock a translation-cache flush or a busy runner stops the guest
+    # for up to 412 ms (docs/rt-budgets.md). EMU_ICOUNT= turns it off.
     export EMU_TCG_TB_SIZE="${EMU_TCG_TB_SIZE:-256}"
+    export EMU_ICOUNT="${EMU_ICOUNT-1}"
     echo "  NOTE     soak: timing mode, CPUS=${CPUS:-1}," \
-        "TCG translation cache ${EMU_TCG_TB_SIZE} MiB (EMU_TCG_TB_SIZE)"
+        "TCG translation cache ${EMU_TCG_TB_SIZE} MiB (EMU_TCG_TB_SIZE)," \
+        "instruction-count clock ${EMU_ICOUNT:-off} (EMU_ICOUNT)"
     ;;
 esac
 
@@ -3480,19 +3488,21 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     fi
 
     if [ -n "$LAPS" ]; then
-        local lap
+        local lap lap_lines failed
+        # The serial log ends lines with CR LF, and grep -E does not read "\r"
+        # in a pattern as a carriage return: drop the CRs first. Read the log
+        # once: a grep -q that stops early on a pipe leaves tr a broken pipe.
+        lap_lines=$(tr -d '\r' <"$log" | grep -E '^lap=[0-9]+ (PASS|FAIL)$' || true)
         # A multi-stage mode prints one lap=1..N set per stage, so a PASS line
         # for each lap does not mean every stage passed it: no lap may FAIL.
-        if tr -d '\r' <"$log" | grep -Eq '^lap=[0-9]+ FAIL$'; then
-            echo "  FAIL     ${MODE} lap failed: $(tr -d '\r' <"$log" | grep -Em1 '^lap=[0-9]+ FAIL$')"
+        failed=$(grep -m1 ' FAIL$' <<<"$lap_lines" || true)
+        if [ -n "$failed" ]; then
+            echo "  FAIL     ${MODE} lap failed: $failed"
             tail -n 160 "$log"
             return 1
         fi
         for lap in $(seq 1 "$LAPS"); do
-
-            # The serial log ends lines with CR LF, and grep -E does not read
-            # "\r" in a pattern as a carriage return: drop the CRs first.
-            if ! tr -d '\r' <"$log" | grep -Eq "^lap=${lap} PASS\$"; then
+            if ! grep -qx "lap=${lap} PASS" <<<"$lap_lines"; then
                 echo "  FAIL     ${MODE} missing lap line: lap=${lap} PASS"
                 tail -n 160 "$log"
                 return 1

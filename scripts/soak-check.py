@@ -21,9 +21,11 @@ kind, its warm-up in minutes, and the columns its kind reads:
             when Value is "-", the median of the post-warm-up samples (a
             spike, a reset or a level that wanders). The Theil-Sen slope (the
             median of the slopes between every pair) of the post-warm-up
-            samples is within Trend, units an hour (a leak); so is that of every
-            rolling window of WINDOW minutes, within Window (a leak that grows
-            and then stops, which the whole-run fit can pass). Lap: the baseline
+            samples the laps saw (not the first, before the workload, nor the
+            last, at its exit) is within Trend, units an hour (a leak); so is
+            that of every rolling window of WINDOW minutes of them, within
+            Window (a leak that grows and then stops, which the whole-run fit
+            can pass). Lap: the baseline
             of each lap whose samples all follow the warm-up (its minimum, or
             for a negative limit its maximum) may move in the leak's direction
             by at most |Lap| a lap (the Theil-Sen slope over the laps)
@@ -39,8 +41,9 @@ kind, its warm-up in minutes, and the columns its kind reads:
             laps after the first may move in the leak's direction (up for a
             positive limit, down for a negative one) by at most |Lap| a lap
 
-A level fit needs MIN_FIT post-warm-up samples, and half of all samples and
-half the run's time past the warm-up, so a warm-up cannot swallow the run.
+A level fit needs MIN_FIT post-warm-up samples taken in the laps, and half of
+all samples and half the run's time past the warm-up, so a warm-up cannot
+swallow the run.
 Every series is required in every sample: one never sampled fails, and so does
 a negative value anywhere (a census read that failed). Samples must be numbered
 0..N-1, the first at t_ms=0, none more than GAP_FACTOR intervals after the one
@@ -217,6 +220,16 @@ def slope_per_hour(points):
     return statistics.median(slopes) * 3600000.0 if slopes else 0.0
 
 
+def in_laps(sample):
+    """A trend fit, whole-run or rolling, takes only the samples the laps saw:
+    none taken before the first lap began (_lap 0) or after the laps= summary
+    line (None). The first, taken before the workload, and the last, taken as
+    it exited, see its memory and threads come and go at once: a step, which a
+    fit of a census a minute would read as a trend, most of all in a short run
+    or window. The band still holds every sample."""
+    return bool(sample["_lap"])
+
+
 def windows(points, span_ms, step_ms):
     """Every window of span_ms that spans at least span_ms less GAP_FACTOR steps
     (the cadence slips a little each sample) with MIN_FIT points, starting at a
@@ -316,11 +329,13 @@ def check_series(samples, row, settings, interval_ms, problems, report):
         return
     warm_ms = warm_min * 60000
     post = [(t, v) for t, v in vals if t >= warm_ms]
-    if (len(post) < MIN_FIT or 2 * len(post) < len(vals) or
+    # The fits, unlike the band, take only the samples the laps saw.
+    running = [(t, v) for (t, v), s in zip(vals, samples) if t >= warm_ms and in_laps(s)]
+    if (len(running) < MIN_FIT or 2 * len(post) < len(vals) or
             2 * (post[-1][0] - post[0][0]) < vals[-1][0] - vals[0][0]):
         problems.append(f"{series}: {len(post)} of {len(vals)} samples after the "
-                        f"{warm_min:g}-minute warm-up; the fit needs {MIN_FIT} and half "
-                        f"the run's samples and time")
+                        f"{warm_min:g}-minute warm-up, {len(running)} of them in the laps; "
+                        f"the fit needs {MIN_FIT} and half the run's samples and time")
         return
     if row["value"] == "first":
         centre, how = post[0][1], "first"
@@ -335,15 +350,15 @@ def check_series(samples, row, settings, interval_ms, problems, report):
                         f"the {how} {centre:g}, over the band {band:g}")
     line = (f"{series:32s} level    n={len(post)} {how}={centre:g} max_dev={dev:g}/{band:g}")
     if trend is not None:
-        slope = slope_per_hour(post)
+        slope = slope_per_hour(running)
         if abs(slope) > trend:
-            problems.append(f"{series}: fitted trend {slope:+.1f}/h over {len(post)} samples, "
+            problems.append(f"{series}: fitted trend {slope:+.1f}/h over {len(running)} samples, "
                             f"over the tolerance {trend:g}/h")
         line += f" slope={slope:+.1f}/{trend:g} per h"
     if row["window"] is not None:
         span = settings["window_min"] * 60000
         steep, at, nwin = 0.0, None, 0
-        for win in windows(post, span, interval_ms):
+        for win in windows(running, span, interval_ms):
             nwin += 1
             s = slope_per_hour(win[::-(-len(win) // WINDOW_POINTS)])
             if abs(s) > abs(steep):
@@ -586,6 +601,8 @@ def measure(path, doc, window_min, every_s, warmup_min=None):
                 settle = t
         start = settle if warmup_min is None else warmup_min * 60000
         post = [(t, v) for t, v in vals if t >= start]
+        fit = [(s["t_ms"], s[name]) for s in samples
+               if name in s and s["t_ms"] >= start and in_laps(s)]
         med = statistics.median(v for _, v in post)
         dev = max(abs(v - med) for _, v in post)
         slopes, lap_min, lap_max = [], [], []
@@ -594,7 +611,7 @@ def measure(path, doc, window_min, every_s, warmup_min=None):
             sub, subs, nxt = [], [], start + off
             for s in samples:
                 if s["t_ms"] >= nxt and name in s:
-                    if s["t_ms"] >= start:
+                    if s["t_ms"] >= start and in_laps(s):
                         sub.append((s["t_ms"], s[name]))
                     subs.append(s)
                     nxt += step
@@ -605,7 +622,7 @@ def measure(path, doc, window_min, every_s, warmup_min=None):
                     out.append(lap_slope(base))
         print(f"{name:32s} settled_min={settle / 60000:5.1f} median={med:g} max_dev={dev:g} "
               f"min={min(v for _, v in post)} max={max(v for _, v in post)} "
-              f"whole_slope={slope_per_hour(post):+.1f}/h "
+              f"whole_slope={slope_per_hour(fit):+.1f}/h "
               f"max_window_slope={max(slopes, default=float('nan')):.1f}/h "
               f"windows={len(slopes)}")
         print(f"{'':32s} per-lap slope at the cadence: min "

@@ -1389,6 +1389,56 @@ shorter flushes), and on four harts 40.6 ms. On QEMU's instruction-count clock,
 which a flush cannot delay, the worst was 26.7 ms, a dense run of 17 ms wakes in
 the vfs suite: kernel work on one hart that no flush explains, open below.
 
+The soak therefore runs on the instruction-count clock (`EMU_ICOUNT=1`, set by
+`--mode soak`; `EMU_ICOUNT=` turns it off). On the host's clock a hosted CI
+runner stopped the guest for 412 ms twice in one 8-lap proxy, and 74 ms in
+pairs, each time in the vfs suite's `spawn_concurrent 8x100`; 30 rounds of that
+case alone under the critical task woke at most 106 ms late on the reference
+host's clock and 1.18 ms late on the instruction-count clock. A whole 8-lap soak
+there, the census every second: 1 225 861 periods, no miss, worst 24.6 ms,
+p99.9 at most 13.3 ms, in 20.4 minutes of guest time and 22.5 of the host's.
+
+That clock removes the emulator's stalls, not every miss. The first proxy on a
+hosted runner with it (Actions run 47308450688) woke the task 459.96 ms late
+once, 405 periods, about 55 s into lap 7, as the signals suite ended and the
+notifications suite began; every other figure matched the local soak (p99.9 at
+most 14.3 ms). The host cannot stretch guest time on that clock, so the hart
+spent it in the guest, yet lap 7 printed the same cases and paths as lap 6, and
+no thread outranks the task. Its cause is open: it wants a kernel that records
+the longest span the hart could not be preempted (a kernel call, interrupts off
+or an SBI call) and a run that catches it.
+
+```rt-budget
+class: periodic task lateness over a soak, instruction-count clock
+command: scripts/qemu-regress.sh --mode soak --laps 8 --soak-interval 1 (EMU_ICOUNT=1 by default; guest: syscall_testing --soak 0 8 1; periods of 1000000 ns, SCHED_FIFO 60)
+config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+target: qemu-system-riscv64 11.1.4 virt, 1 vCPU, 256M, TCG single-threaded, icount shift=1 sleep=off, tb-size 256 MiB
+platform: qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 26aba14
+samples: 1225861
+max-ns: 24635900
+p99-ns: 9216000
+budget-ns: 115000000
+histogram-artifact: artifacts/rt/qemu-virt-soak-icount.txt
+```
+
+```rt-conditions
+class: periodic task lateness over a soak, instruction-count clock
+board: qemu-system-riscv64 11.1.4 virt, TCG single-threaded on the instruction-count clock (shift 1, sleep off), 256 MiB translation cache, 256M guest
+harts: 1
+load: the full syscall_testing suite in 8 laps beside it, a census every second at SCHED_FIFO 40; the reference host
+duration: 1225861 periods of 1000000 ns (one boot, 8 laps, 20.4 minutes of guest time)
+method: wake minus absolute deadline on CLOCK_MONOTONIC, deadline advanced one period per wake (tests/userland/rt-abuse.c rta_next_period); max over all periods
+instrumentation: none
+max-ns: 24635900
+p99-ns: 9216000
+budget-ns: 115000000
+```
+
+The two blocks below were taken on the host's clock (`EMU_ICOUNT=` reproduces
+them).
+
 Measured on the reference host, 1 vCPU, 256 MiB translation cache: two soaks of
 8 laps (34 minutes each), the census every second. The first, on a suite that
 left four threads unjoined each lap, had a worst wake of 42.07 ms, and from its
@@ -1401,7 +1451,7 @@ as its bound.
 
 ```rt-budget
 class: periodic task lateness over a soak
-command: scripts/qemu-regress.sh --mode soak --laps 8 --soak-interval 1 (guest: syscall_testing --soak 0 8 1; periods of 1000000 ns, SCHED_FIFO 60)
+command: EMU_ICOUNT= scripts/qemu-regress.sh --mode soak --laps 8 --soak-interval 1 (guest: syscall_testing --soak 0 8 1; periods of 1000000 ns, SCHED_FIFO 60)
 config-hash: sha256:3c489b754680525b714b09d2bd77cd40314abc36dbd2879972a5f7e0845def3f
 target: qemu-system-riscv64 8.2.2 virt, 1 vCPU, 256M, TCG, tb-size 256 MiB
 platform: qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET
@@ -1436,7 +1486,7 @@ line (`soak critical: lateness`): p50, p99 and p99.9 as the upper edge of a
 12.5 %-wide bucket, the exact worst wake, and the longest run of consecutive
 wakes each more than a period late, which is how many periods the worst stall
 cost. The checker prints them. The open items are the instruction-count run's
-17 ms spans and a board run.
+17 ms spans, the hosted runner's 460 ms stall above, and a board run.
 
 The census's own perturbation, measured once: three soaks of 8 laps on one
 hart, the same build and the same 256 MiB translation cache (qemu-system-riscv64
@@ -1462,7 +1512,7 @@ cause is open (docs/kstats.md "Soak census tolerances").
 
 ```rt-budget
 class: periodic task lateness over a soak, a census every minute
-command: scripts/qemu-regress.sh --mode soak --laps 8 (guest: syscall_testing --soak 0 8 60; periods of 1000000 ns, SCHED_FIFO 60)
+command: EMU_ICOUNT= scripts/qemu-regress.sh --mode soak --laps 8 (guest: syscall_testing --soak 0 8 60; periods of 1000000 ns, SCHED_FIFO 60)
 config-hash: sha256:3c489b754680525b714b09d2bd77cd40314abc36dbd2879972a5f7e0845def3f
 target: qemu-system-riscv64 11.0.2 virt, 1 vCPU, 256M, TCG, tb-size 256 MiB
 platform: qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET

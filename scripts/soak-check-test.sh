@@ -13,7 +13,9 @@
 # failure outside the vfs cases' window, a window short of its count or a lap
 # without its window; a refused census priority; no lateness line; a census
 # interval too long for a rolling window; FATAL and allocation-failure lines
-# that mention a census; and a soak that did not finish.
+# that mention a census; a lasting loss of a page of the largest free run; a
+# fit left with too few samples in the laps; and a soak that did not finish. A step at the workload's exit, and a
+# kill-busy MAP's 64 MiB dip in the largest free run, pass.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -171,6 +173,67 @@ w0, ramp = x["warm"] * 60000, 240000
 h = 2 * x["window"] * cfg["window_min"] / 60
 s["kheap.used_bytes"] += int(h * min(max(s["t_ms"] - w0, 0), ramp) / ramp)' \
     "kheap.used_bytes: fitted trend"
+# The last sample, taken as the workload exited, sees its memory go at once. A
+# step there, in a window that also holds one transient dip, tilts a fit of a
+# census a minute (CI's pa.free_bytes, 2026-12-04); no fit may read it.
+"${PYTHON:-python3}" - "$root/scripts/soak-check.py" <<'EOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("sc", sys.argv[1])
+sc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sc)
+row = {"series": "x", "kind": "level", "warm": 0, "value": None, "band": 100,
+       "trend": 20, "window": 20, "lap": None}
+samples = [{"sample": i, "t_ms": i * 60000, "x": -60 if i == 13 else (0, -4, 0, -3)[i % 4],
+            "_lap": 1} for i in range(21)]
+samples.append({"sample": 21, "t_ms": 21 * 60000 - 5000, "x": 30, "_lap": None})
+problems = []
+sc.check_series(samples, row, {"window_min": 10}, 60000, problems, [])
+# The whole-run fit of a short run: soul.channel.used of the instruction-count
+# proxy (Actions run 47312507679), its last sample one channel down at the exit;
+# with that sample the fit read -4.6/h against a Trend of 0.
+chan = [16, 18, 21, 17, 17, 20, 18, 19, 17, 17, 18, 17, 19, 17, 17, 17, 17, 17,
+        17, 17, 18, 16]
+samples = [{"sample": i, "t_ms": i * 60000, "x": v,
+            "_lap": 0 if i == 0 else None if i == len(chan) - 1 else 1}
+           for i, v in enumerate(chan)]
+samples[-1]["t_ms"] = 1216000
+row = {"series": "x", "kind": "level", "warm": 5, "value": None, "band": 18,
+       "trend": 0, "window": None, "lap": None}
+sc.check_series(samples, row, {"window_min": 10}, 60000, problems, [])
+if problems:
+    sys.exit("soak-check-test: a step at the workload's exit failed: " + problems[0])
+EOF
+echo "soak-check-test: ok   a step at the workload's exit passes"
+# Ten samples after the warm-up, but two of them outside the laps (the first,
+# before the workload, and the last, at its exit): too few for a fit.
+"${PYTHON:-python3}" - "$root/scripts/soak-check.py" <<'EOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("sc", sys.argv[1])
+sc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sc)
+samples = [{"sample": i, "t_ms": i * 60000, "x": 0,
+            "_lap": 0 if i == 0 else None if i == 9 else 1} for i in range(10)]
+row = {"series": "x", "kind": "level", "warm": 0, "value": None, "band": 1,
+       "trend": 1, "window": None, "lap": None}
+problems = []
+sc.check_series(samples, row, {"window_min": 10}, 60000, problems, [])
+if not any("8 of them in the laps" in p for p in problems):
+    sys.exit("soak-check-test: a fit of 8 lap samples passed: " + str(problems))
+EOF
+echo "soak-check-test: ok   a fit of too few lap samples fails"
+# A page off the largest free run that stays, far inside the band (which
+# passes a kill-busy MAP's 64 MiB dip): the zero-slope fits catch it.
+mutate "a lasting fragmentation" "pa.largest_free_run: " '
+if lap is not None and k >= n // 2: s["pa.largest_free_run"] -= 4096' "over the band"
+# The dip itself, a census inside a kill-busy MAP: the band passes it.
+sed '/^census sample=20 /s/pa\.largest_free_run=[0-9]*/pa.largest_free_run=55537664/' \
+    "$log" >"$tmp/m.log"
+if ! grep -q 'largest_free_run=55537664' "$tmp/m.log" || ! check "$tmp/m.log" >/dev/null 2>"$tmp/err"; then
+    cat "$tmp/err" >&2
+    echo "soak-check-test: a kill-busy MAP's dip failed" >&2
+    exit 1
+fi
+echo "soak-check-test: ok   a kill-busy MAP's dip passes"
 mutate "a per-lap growth" "over the per-lap limit" '
 x = tol["soul.thread.used"]
 grow = int(3 * abs(x["lap"])) * (lap if lap is not None else 9)
