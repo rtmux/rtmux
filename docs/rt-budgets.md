@@ -4953,6 +4953,14 @@ sources grew its bss by 275 pages and its private count to 943, while the
 count beyond the writable segments stayed at 247 on both builds (668 - 421 and
 943 - 696 pages).
 
+`libc.so` is linked with `-z separate-loadable-segments`, which starts its
+writable data and bss on a page boundary (`lib/libc/Makefile`). Packed, they
+started at the offset the preceding sections left in the file, and 19.9 KiB of
+them spanned five or six pages according to that offset: a build whose text and
+read-only data had grown, with the data and bss 8 bytes larger, held 248
+private pages beyond its executable's writable segments instead of 247 or
+fewer, and failed the gate.
+
 ```perf-evidence
 claim: the read-only pages of a process's images are shared with every other process running them instead of copied into each
 metric: memory: text pages a child adds (its read-only PT_LOAD pages whose physical page the parent running the same images lacks, of 8 children x 292), private resident pages of one child (DEVCTL_PROC_PAGEDATA, anonymous mappings), pa.free_bytes drop per child
