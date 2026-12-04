@@ -698,9 +698,14 @@ static connect_t *remote_ipc_send_on(channel_t *service,
         thp->state = STATE_STOPPED;
 
         _TRACE_TH_EMIT_STATE(thp, STOPPED);
-    } else {
-        /* The remote IPC service reply will decrement it. */
-        (void) atomic_add_value(&cop->links, 1);
+    } else if (!connect_link_get(cop)) {
+        /* The remote IPC service reply drops the reference taken here. None can
+         * be added once the client's last drop has run since the caller's
+         * lookup: that drop may free cop as soon as this hart blocks.
+         */
+        atomic_clr((volatile unsigned *) &act->flags, RTMUX_FLG_THR_BUFF_MSG);
+        kcall_err(act, ESRCH);
+        return NULL;
     }
 
     /* this is not a client blocked for server, no onbehalf */

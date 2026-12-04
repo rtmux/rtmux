@@ -566,13 +566,19 @@ typedef struct connect_entry {
         } remote;
     } un;
 
+    /* The link that names this connection while it is on a master's VCONNECT
+     * chain or on a global channel's cons list (LINK2), so it comes off without
+     * a walk under the lock. Set only on those two lists.
+     */
+    connect_t **prev;
+
     /* Per-connection spinlock (LOCK_CLASS_CONNECT). Initialized at
      * ksys_connect_attach time. Covers "flags" (CLOEXEC/NONBLOCK mutations from
-     * ksys_connect_flags) and the "next" chain when adding/removing VCONNECT
-     * siblings. It does NOT cover the "links" refcount, which is atomic (see
-     * the field comment above); do not reintroduce a cop->lock around links.
-     * The kernel-pointer fields process/channel are read under the lock when
-     * they could race with destroy.
+     * ksys_connect_flags) and the "next"/"prev" chain when adding/removing
+     * VCONNECT siblings. It does NOT cover the "links" refcount, which is
+     * atomic (see the field comment above); do not reintroduce a cop->lock
+     * around links. The kernel-pointer fields process/channel are read under
+     * the lock when they could race with destroy.
      *
      * Lock order: chp->lock (LOCK_CLASS_CHANNEL) before cop->lock
      * (LOCK_CLASS_CONNECT).

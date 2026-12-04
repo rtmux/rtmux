@@ -27,6 +27,10 @@
  * - a send for a virtual thread whose receiver, readied, blocks in a timed
  *   send of its own before the hand-off returns: the hand-off must not arm a
  *   timeout of the receiver;
+ * - a ChannelDestroy waiting on the service for a virtual thread's send, which
+ *   the service answers with MsgReply (refused) and then MsgError;
+ * - an rcvid lookup and a ConnectDetach of a network connection to a global
+ *   channel, which has no server process;
  * - all of it again after the service channel is destroyed under the
  *   connections: every call must fail, and none may fault.
  *
@@ -111,7 +115,16 @@ struct ri_call {
     atomic_int send_go; /* claimed forward starts after the send-pick watch */
 };
 
-enum { RI_RECEIVE, RI_READ, RI_REPLY, RI_ERROR, RI_NOTIFY, RI_NOTIFY_TIMED, RI_NOTIFY_PRIO };
+enum {
+    RI_RECEIVE,
+    RI_READ,
+    RI_REPLY,
+    RI_ERROR,
+    RI_NOTIFY,
+    RI_NOTIFY_TIMED,
+    RI_NOTIFY_PRIO,
+    RI_DESTROY
+};
 
 static void *ri_call_run(void *raw)
 {
@@ -142,6 +155,9 @@ static void *ri_call_run(void *raw)
     }
     case RI_NOTIFY_PRIO:
         c->rc = msg_send_notification(c->id, 30, 1, 2);
+        break;
+    case RI_DESTROY:
+        c->rc = channel_destroy(c->id);
         break;
     default:
         c->rc = msg_send_notification(c->id, 10, 1, 2);
@@ -918,6 +934,145 @@ out:
         (void) __connect_detach((uint64_t) x.l2coid);
 }
 
+/* A ChannelDestroy that finds a virtual thread's send on the channel waits on
+ * the service for it, under an rcvid of the network connection. Only MsgError
+ * completes that wait: a MsgReply to it fails with EINVAL and leaves it, and
+ * the connection is freed once the destroy has finished and the client has
+ * detached. The send is destroyed while queued and, in a second round, after a
+ * local server received it.
+ */
+static void ri_destroy_reply(int svc, const char *pid, bool received)
+{
+    static const char *const used_key = "soul.connect.used";
+    /* A caller left waiting is detached and outlives us: one record each. */
+    static struct ri_call srvs[2];
+    static struct ri_call destroys[2];
+    struct ri_call *srv = &srvs[received];
+    struct ri_call *d = &destroys[received];
+    const char *name = received
+                           ? "remote_ipc reply to a destroy of a received send"
+                           : "remote_ipc reply to a destroy of a queued send";
+    const char *freed =
+        received ? "remote_ipc destroy of a received send frees its connection"
+                 : "remote_ipc destroy of a queued send frees its connection";
+    const char *vtid = received ? "9" : "8";
+    struct _notification n;
+    struct _msg_info info;
+    long before = -1, after = -1;
+    int lch = -1, ncoid = -1, sent = -1, status = 0;
+    int rrc = 0, rerr = 0, erc = -1, eerr = 0, early = -1;
+    int settled;
+    pthread_t ts, td;
+    bool held = false, finished = false;
+    char cbuf[16], detail[200];
+
+    if (kstats_quiet(-1, &used_key, &before, 1) != 0)
+        goto fixture;
+    lch = channel_create(0);
+    ncoid = lch == -1 ? -1
+                      : connect_attach(0, getpid(), lch, RTMUX_SIDE_CHANNEL,
+                                       RTMUX_FLG_COF_NETCON);
+    snprintf(cbuf, sizeof cbuf, "%d", ncoid);
+    if (ncoid == -1 || inject_run("net-cred", pid, cbuf) != 0 ||
+        inject_run("net-vthread", pid, vtid) != 0)
+        goto fixture;
+    sent = ri_vthread_send(ncoid, atoi(vtid), 'q');
+    if (sent != 1)
+        goto fixture;
+    if (received && (!ri_call_start(&ts, srv, RI_RECEIVE, lch) ||
+                     !ri_call_end(ts, srv, 5000) || srv->rc <= 0))
+        goto fixture;
+    if (!ri_call_start(&td, d, RI_DESTROY, lch))
+        goto fixture;
+
+    /* Past the detach notices of earlier connections, to the destroy's wait. */
+    for (int i = 0; i < 16 && !held; i++) {
+        test_receive_within(5000000000ULL);
+        if (msg_receive(svc, &n, sizeof n, &info) != 0)
+            break;
+        held = n.code == __KSYS_MSG_ERROR;
+    }
+    if (held) {
+        if (msg_read(n.value.sival_int, &status, sizeof status, 0) !=
+            sizeof status)
+            status = -1;
+        rrc = msg_reply(n.value.sival_int, 0, "x", 1);
+        rerr = rrc == -1 ? errno : 0;
+        early = test_wait_flag(&d->done, 1, 50);
+        erc = msg_error(n.value.sival_int, EOK);
+        eerr = erc == -1 ? errno : 0;
+    }
+    finished = ri_call_end(td, d, 5000);
+    (void) __connect_detach((uint64_t) ncoid);
+    settled = kstats_wait(-1, used_key, before, 0, &after);
+    snprintf(detail, sizeof detail,
+             "held=%d status=%d; reply rc=%d errno=%d, destroy done early=%d; "
+             "error rc=%d errno=%d; destroy done=%d rc=%d errno=%d",
+             held, status, rrc, rerr, early, erc, eerr, finished,
+             finished ? d->rc : -1, finished ? d->err : 0);
+    check(held && status == ESRCH && rrc == -1 && rerr == EINVAL &&
+              early == 0 && erc == 0 && finished && d->rc == 0,
+          name, detail);
+    snprintf(detail, sizeof detail, "%s %ld before, %ld after", used_key,
+             before, after);
+    check(settled == 0 && after == before, freed, detail);
+    return;
+fixture:
+    snprintf(detail, sizeof detail, "send=%d errno=%d", sent, errno);
+    test_fail(name, detail);
+    if (ncoid != -1)
+        (void) __connect_detach((uint64_t) ncoid);
+    /* With the send outstanding the destroy would wait for this thread's own
+     * answer: the channel is left to process exit.
+     */
+    if (lch != -1 && sent != 1)
+        (void) channel_destroy(lch);
+}
+
+/* A network connection of the service to a global channel, which has no
+ * server process: an rcvid naming the connection finds no thread, and its
+ * detach tells the service as any other does.
+ */
+static void ri_global_detach(const char *pid)
+{
+    static const char *const used_key = "soul.connect.used";
+    long before = -1, after = -1;
+    struct _msg_info info;
+    int gch, ncoid, found, find_err, rc, err, settled;
+    char cbuf[16], detail[192];
+
+    if (kstats_quiet(-1, &used_key, &before, 1) != 0) {
+        test_fail("remote_ipc detach from a global channel", "no kstats");
+        return;
+    }
+    gch = channel_create(RTMUX_FLG_CHF_GLOBAL);
+    ncoid = gch == -1 ? -1
+                      : connect_attach(0, getpid(), gch, RTMUX_SIDE_CHANNEL,
+                                       RTMUX_FLG_COF_NETCON);
+    snprintf(cbuf, sizeof cbuf, "%d", ncoid);
+    if (ncoid == -1 || inject_run("net-cred", pid, cbuf) != 0) {
+        test_fail("remote_ipc detach from a global channel", strerror(errno));
+        if (ncoid != -1)
+            (void) __connect_detach((uint64_t) ncoid);
+        if (gch != -1)
+            (void) channel_destroy(gch);
+        return;
+    }
+    found = msg_info(ncoid, &info);
+    find_err = found == -1 ? errno : 0;
+    rc = __connect_detach((uint64_t) ncoid);
+    err = rc == -1 ? errno : 0;
+    (void) channel_destroy(gch);
+    settled = kstats_wait(-1, used_key, before, 0, &after);
+    snprintf(detail, sizeof detail,
+             "lookup rc=%d errno=%d; detach rc=%d errno=%d; %s %ld before, "
+             "%ld after",
+             found, find_err, rc, err, used_key, before, after);
+    check(found == -1 && find_err == ESRCH && rc == 0 && settled == 0 &&
+              after == before,
+          "remote_ipc detach from a global channel", detail);
+}
+
 /* A local client of the remote IPC service, in a process of its own: one
  * send of one byte on a connection to the service channel. Exits 0 once the
  * service replied.
@@ -1353,6 +1508,9 @@ int test_remote_ipc(bool ordinary)
     ri_notify_lent_priority(svc, coid, RI_PARKED);
     ri_notify_lent_priority(svc, coid, RI_BUSY);
     ri_netcon_rearm(svc, pid);
+    ri_destroy_reply(svc, pid, false);
+    ri_destroy_reply(svc, pid, true);
+    ri_global_detach(pid);
 
     /* The service channel goes, under both connections. The registration
      * goes with it, and every call above fails where it used to succeed or

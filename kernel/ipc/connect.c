@@ -289,12 +289,10 @@ int kdecl ksys_connect_attach(thread_t *act,
      *     two PROCVEC-class instances stays unambiguous.
      *   - cop_master->lock (CONNECT) for the VCONNECT chain
      *     insertion.
-     *
-     * Residual: the chp pointer captured here remains pointer-stable only while
-     * it has at least one connection (or the destroy path hasn't begun). A
-     * concurrent ksys_channel_destroy that runs after our lookup but before our
-     * LINK1_BEG into chp->cons can null cop->channel for any existing cop and
-     * free chp — the same RCU-retire window as lookup_rcvid.
+     *   - a global channel's lock (CHANNEL) around the insertion into its cons
+     *     list, with ->destroying tested under it: a destroy that began after
+     *     the lookup either walks the list after the insertion or is seen. The
+     *     RCU-sched section this call is keeps chp allocated meanwhile.
      */
 
     prpc = act->process;
@@ -432,6 +430,10 @@ common:
     newvec =
         (kap->index & RTMUX_SIDE_CHANNEL) ? &prpc->chancons : &prpc->fdcons;
 
+    /* The pass that holds its connection's soul is the one that publishes. */
+    if (spare && (remote || chid_is_global))
+        inject_attach_publish_window(prpc);
+
     /* Per-process vec_slock(s) for the entire vec-touching region: the reuse
      * search, the new-cop publication into prpc, and the server-side vector_add
      * into prps->chancons. Acquired in pointer order so two concurrent
@@ -480,6 +482,14 @@ common:
             vec_slocks_unlock(prpc, prps);
             CONNECT_ATTACH_RETURN(ESRCH);
         }
+    }
+
+    /* A global channel being destroyed takes no further reference, on a new
+     * connection or on one already made.
+     */
+    if (chid_is_global && __atomic_load_n(&chp->destroying, __ATOMIC_ACQUIRE)) {
+        vec_slocks_unlock(prpc, prps);
+        CONNECT_ATTACH_RETURN(ESRCH);
     }
 
     /* The remote IPC service uses this to prevent connection sharing. */
@@ -634,20 +644,17 @@ common:
             /* same connection, different quality of service */
             scoid = cop_master->scoid;
 
-            /* cop_master refcount bump is atomic — same reasoning as the reuse
-             * path above. Chain insertion and cop's VCONNECT flag set need
-             * cop_master->lock to serialize the LINK1_BEG against a concurrent
-             * ksys_connect_detach walking the next chain. cop itself is
-             * published (via vector_add at line 147) but its next/flags writes
-             * here race only against this same chain walk — cop_master's lock
-             * covers the chain write end-to-end.
+            /* The alias's reference on its master, as the reuse path takes a
+             * slot's: none can be added once the master's last drop has run
+             * since the scan, and the next search passes it over.
              */
-            (void) atomic_add_value(&cop_master->links, 1);
-            kspinlock_lock(&cop_master->lock);
-            cop->flags |= COF_VCONNECT;
-            cop->un.lcl.cop = cop_master;
-            LINK1_BEG(cop_master->next, cop, connect_t);
-            kspinlock_unlock(&cop_master->lock);
+            if (!connect_link_get(cop_master)) {
+                vector_rem(newvec, (unsigned) coid);
+                spare = cop;
+                vec_slocks_unlock(prpc, prps);
+                CONNECT_ATTACH_AGAIN();
+            }
+            connect_alias_chain(cop_master, cop);
         } else {
             /* The reservation taken above for the disconnect notice. */
             if (need_resv) {
@@ -678,8 +685,18 @@ common:
             cop->next = NULL;
         }
     } else {
-        /* link the connection to the global channel queue */
-        LINK1_BEG(((global_channel_t *) chp)->cons, cop, connect_t);
+        /* link the connection to the global channel queue; the lock is held
+         * until cop is whole, so the destroy walk never meets half of it
+         */
+        kspinlock_lock(&chp->lock);
+        if (__atomic_load_n(&chp->destroying, __ATOMIC_ACQUIRE)) {
+            kspinlock_unlock(&chp->lock);
+            vector_rem(newvec, (unsigned) coid);
+            spare = cop;
+            vec_slocks_unlock(prpc, prps);
+            CONNECT_ATTACH_RETURN(ESRCH);
+        }
+        LINK2_BEG(((global_channel_t *) chp)->cons, cop, connect_t);
         cop->flags |= RTMUX_FLG_COF_GLOBAL;
     }
 
@@ -707,6 +724,8 @@ common:
         cop->un.lcl.chid = kap->chid;
         cop->un.lcl.coid = (uint32_t) coid;
     }
+    if (chp->flags & RTMUX_FLG_CHF_GLOBAL)
+        kspinlock_unlock(&chp->lock);
 
     if ((uint32_t) kap->flags & RTMUX_FLG_COF_CLOEXEC) {
         vector_flag(newvec, (unsigned) coid, 1);
@@ -768,16 +787,8 @@ int _connect_detach(process_t *prp, int coid_arg)
         if (!(cop->flags & RTMUX_FLG_COF_GLOBAL)) {
             if (connect_links_drop(cop))
                 connect_detach(cop, prp->terming_priority);
-        } else {
-            if (cop->channel &&
-                (((global_channel_t *) cop->channel)->ev_coid == coid_arg))
-                ((global_channel_t *) cop->channel)->ev_prp = NULL;
-            if (connect_links_drop(cop)) {
-                if (cop->channel)
-                    LINK1_REM(((global_channel_t *) cop->channel)->cons, cop,
-                              connect_t);
-                connect_soul_free(cop->process, cop);
-            }
+        } else if (connect_global_drop(cop, coid_arg)) {
+            connect_soul_free(cop->process, cop);
         }
     }
 
@@ -923,10 +934,15 @@ int kdecl ksys_connect_detach(thread_t *act,
 
         /* Connect detach notification for the remote IPC service. */
         channel_t *service = NULL;
+
+        /* A channel destroy clears cop->channel at any moment: read it once. No
+         * checkpoint lies between here and the last use of target.
+         */
+        channel_t *target = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
         kspinlock_lock(&vthread_slock);
         if (act->process == remote_ipc.prp && remote_ipc.chp &&
             !__atomic_load_n(&remote_ipc.chp->destroying, __ATOMIC_ACQUIRE) &&
-            ((cop->channel && cop->channel->process != act->process) ||
+            ((target && target->process != act->process) ||
              cop->scoid != coid)) {
             service = remote_ipc.chp;
             ++service_retire_pins;
@@ -938,10 +954,11 @@ int kdecl ksys_connect_detach(thread_t *act,
          */
         if (service) {
             prio = act->priority;
-            if (cop->channel) {
-                for (i = 0; i < cop->channel->process->threads.nentries; ++i) {
-                    thp = vector_lookup(&cop->channel->process->threads,
-                                        (unsigned) i);
+            /* A global channel has no server process: no reply waiter. */
+            if (target && target->process) {
+                for (i = 0; i < target->process->threads.nentries; ++i) {
+                    thp =
+                        vector_lookup(&target->process->threads, (unsigned) i);
                     if ((thp) && (thp->state == STATE_REPLY) &&
                         (thp->blocked_on == cop)) {
                         if (prio > thp->priority) {
@@ -979,26 +996,14 @@ int kdecl ksys_connect_detach(thread_t *act,
                                         */
             if (connect_client_drop(cop, act->real_priority))
                 connect_soul_free(prp, cop);
-        } else {
-            if (cop->channel &&
-                (((global_channel_t *) cop->channel)->ev_coid == kap->coid)) {
-                /* get rid of any event registered */
-                ((global_channel_t *) cop->channel)->ev_prp = NULL;
-            }
-
-            /* Global channels carry no sends (ksys_msg_sendv: ENOSYS), so
-             * nothing can race this drop and the last one frees the soul, as
-             * the process-exit path (_connect_detach) does. The old test was on
-             * the OLD value being 0, which never held: every closed
+        } else if (connect_global_drop(cop, (int) kap->coid)) {
+            /* Global channels carry no sends (ksys_msg_sendv: ENOSYS), so no
+             * sender's reference outlives the fd's: the last drop frees the
+             * soul, as the process-exit path (_connect_detach) does. The old
+             * test was on the OLD value being 0, which never held: every closed
              * global-channel connection lived until its process exited.
              */
-            if (connect_links_drop(cop)) {
-                if (cop->channel) {
-                    LINK1_REM(((global_channel_t *) cop->channel)->cons, cop,
-                              connect_t);
-                }
-                connect_soul_free(cop->process, cop);
-            }
+            connect_soul_free(cop->process, cop);
         }
     }
 

@@ -2043,6 +2043,13 @@ int main(int argc, char *argv[])
             test_skip("remote_pin", "three harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--attach-races")) {
+        printf("[attach_races]\n");
+        if (attach_races() == TC_EXIT_SKIP)
+            test_skip("attach_races",
+                      "three harts and fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--attach-souls")) {
         printf("[attach_souls]\n");
         if (attach_souls() == TC_EXIT_SKIP)

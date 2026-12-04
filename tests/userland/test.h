@@ -194,6 +194,7 @@ int client_gone(void);
 int client_gone_child(const char *pid_arg, const char *chid_arg,
                       const char *mode);
 int remote_pin_window(void);
+int attach_races(void);
 int remote_pin_service_child(const char *pid_arg, const char *chid_arg);
 int attach_souls(void);
 int cred_alloc_failure(void);

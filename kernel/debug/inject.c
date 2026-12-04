@@ -422,6 +422,7 @@ static struct {
     [STALL_STOP_PARK] = {.pid = -1},
     [STALL_STOP_PARKED] = {.pid = -1},
     [STALL_THREAD_CONT] = {.pid = -1},
+    [STALL_ATTACH_PUBLISH] = {.pid = -1},
     [STALL_ARM] = {.pid = -1},
     [STALL_NETCON_READY] = {.pid = -1},
     [STALL_RUNMASK_MOVE] = {.pid = -1},
@@ -1800,6 +1801,11 @@ void inject_remote_pin_window(const process_t *act_prp, const process_t *srv)
         &remote_pin_seen, &armed,
         armed | (inject_remote_pin_freed((void *) srv) ? 2u : 1u),
         memory_order_release, memory_order_relaxed);
+}
+
+void inject_attach_publish_window(const process_t *prp)
+{
+    inject_stall_once(STALL_ATTACH_PUBLISH, prp, NULL);
 }
 
 /* FAIL_NEXT_CRED_ALLOC: the pid armed (-1: none). */
@@ -3924,6 +3930,9 @@ void kext_debug_inject(void *data)
 
             atomic_store_explicit(&remote_pin_seen, next, memory_order_release);
         }
+        break;
+    case INJECT_OP_STALL_ATTACH_PUBLISH:
+        ret = inject_stall_arm(STALL_ATTACH_PUBLISH, arg0, arg1);
         break;
     case INJECT_OP_FAIL_NEXT_CRED_ALLOC:
         if (arg0 == 0 || arg0 > INT32_MAX) {

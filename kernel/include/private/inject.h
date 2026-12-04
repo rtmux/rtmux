@@ -746,6 +746,14 @@ enum {
  */
 #define INJECT_OP_FAIL_NEXT_CRED_ALLOC 132
 
+/* STALL_ATTACH_PUBLISH(pid, ms): the next connect attach by process pid to a
+ * global channel or a remote node that has its new connection's soul holds
+ * before it takes the vector locks it publishes under, past the global channel
+ * lookup or the read of the remote service, so a test can destroy the channel
+ * in between.
+ */
+#define INJECT_OP_STALL_ATTACH_PUBLISH 180
+
 /* SOUL_GROW_CHECK(kstat_soul_id, pid): the next ordinary object_alloc of that
  * pool charged to that process grows the pool first, as an empty pool does, and
  * records how many kspinlocks its hart held at the grow.
@@ -926,6 +934,7 @@ enum inject_site {
     STALL_THREAD_COUNTED,
     STALL_IRQ_MARK,
     STALL_REMOTE_PIN,
+    STALL_ATTACH_PUBLISH,
     STALL_ARM,
     STALL_NETCON_READY,
     STALL_LOAN_MATCH,

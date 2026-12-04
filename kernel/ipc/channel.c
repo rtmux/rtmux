@@ -431,12 +431,32 @@ static void chancon_release(process_t *prp,
         if (death)
             connect_coid_disconnect(cop, death, prio);
         __atomic_store_n(&cop->channel, NULL, __ATOMIC_RELEASE);
-    } while ((cop = cop->next));
+    } while ((cop = __atomic_load_n(&cop->next, __ATOMIC_ACQUIRE)));
 
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__atomic_load_n(&master->links, __ATOMIC_RELAXED) == 0 &&
         connect_reap_claim(master))
         connect_soul_free(prp, master);
+}
+
+/* Take every connection off a global channel being destroyed and clear its
+ * channel, one under each hold of the channel's lock: a client's last drop
+ * (connect_global_drop) takes the same lock, and may free the connection as
+ * soon as it reads the channel cleared.
+ */
+static void global_chancons_release(global_channel_t *gchp)
+{
+    connect_t *cop;
+
+    do {
+        kspinlock_lock(&gchp->ch.lock);
+        if ((cop = gchp->cons)) {
+            LINK2_REM(cop);
+            cop->next = NULL;
+            __atomic_store_n(&cop->channel, NULL, __ATOMIC_RELEASE);
+        }
+        kspinlock_unlock(&gchp->ch.lock);
+    } while (cop);
 }
 
 /* Both channel teardown interfaces use the same drain. The normal destroyer
@@ -511,7 +531,6 @@ int _channel_destroy(process_t *prp, int chid_arg)
 {
     channel_t *chp;
     uint32_t seq;
-    connect_t *cop;
     thread_t *thp;
     unsigned i;
     unsigned chid = (unsigned) chid_arg;
@@ -654,13 +673,7 @@ send_done:
         for (i = 0; i < prp->chancons.nentries; ++i)
             chancon_release(prp, chp, i, prp->terming_priority);
     } else {
-        cop = ((global_channel_t *) chp)->cons;
-        while (cop) {
-            connect_t *next = cop->next;
-            __atomic_store_n(&cop->channel, NULL, __ATOMIC_RELEASE);
-            cop->next = NULL;
-            cop = next;
-        }
+        global_chancons_release((global_channel_t *) chp);
     }
 
     kspinlock_lock(chvec_lock);
@@ -707,7 +720,6 @@ int kdecl ksys_channel_destroy(thread_t *act,
     process_t *prp;
     uint32_t seq;
     channel_t *chp;
-    connect_t *cop;
     thread_t *thp;
     unsigned i;
     unsigned chid;
@@ -921,13 +933,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
             KSYS_PREEMPT(act, ENOERROR);
         }
     } else {
-        cop = ((global_channel_t *) chp)->cons;
-        while (cop) {
-            connect_t *next = cop->next;
-            __atomic_store_n(&cop->channel, NULL, __ATOMIC_RELEASE);
-            cop->next = NULL;
-            cop = next;
-        }
+        global_chancons_release((global_channel_t *) chp);
     }
 
     /* Final removal of chp from the directory. Re-take chvec_lock for the

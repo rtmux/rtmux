@@ -278,6 +278,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # cannot allocate must leave the old credential.
     stage suite --client-gone
     stage suite --remote-pin
+    # An attach racing its channel's destroy fails, and a virtual connection
+    # gives up its master with its own last detach.
+    stage suite --attach-races
     stage suite --attach-souls
     stage suite --cred-alloc-failure
     # A process timer must pass to a counted thread still being created when

@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -419,35 +420,44 @@ int client_gone(void)
 #define REMOTE_PIN_HART 2
 #define REMOTE_PIN_NODE 1
 
-/* Child for --remote-pin: register as the remote IPC service, then tell the
- * parent with a message it never answers.
+/* Child for --remote-pin and --attach-races: register as the remote IPC
+ * service, then tell the parent with a message. --remote-pin never answers it;
+ * --attach-races does, and the child destroys the service channel and reports
+ * the result in a second message, which is never answered.
  */
 int remote_pin_service_child(const char *pid_arg, const char *chid_arg)
 {
     char pidarg[16], req = 'r', rep = 0;
-    int coid;
+    int coid, svc;
 
     snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
     if (inject_run("grant-cap", pidarg, "ipc") != 0)
         return 2;
-    if (channel_create(RTMUX_FLG_CHF_NET_MSG) == -1)
+    if ((svc = channel_create(RTMUX_FLG_CHF_NET_MSG)) == -1)
         return 3;
     coid = connect_attach(0, (pid_t) atoi(pid_arg), atoi(chid_arg), 0, 0);
     if (coid == -1)
         return 4;
-    (void) msg_send(coid, &req, 1, &rep, 1); /* killed while it waits */
+    if (msg_send(coid, &req, 1, &rep, 1) != 0) /* killed while it waits */
+        return 5;
+    req = channel_destroy(svc) == 0 ? 'd' : 'f';
+    (void) msg_send(coid, &req, 1, &rep, 1);
     return 5;
 }
 
-struct remote_pin_attach {
-    pid_t srv;
+/* An attach for a thread held inside it: attach (nd, pid, chid, index). */
+struct held_attach {
+    uint32_t nd;
+    pid_t pid;
+    int chid;
+    unsigned index;
     int coid, err;
     atomic_int done;
 };
 
-static void *remote_pin_attacher(void *arg)
+static void *held_attacher(void *arg)
 {
-    struct remote_pin_attach *a = arg;
+    struct held_attach *a = arg;
 
     /* Held on its own hart, away from this process's other threads. */
     if (test_pin_mask(1u << REMOTE_PIN_HART) != 0) {
@@ -457,7 +467,7 @@ static void *remote_pin_attacher(void *arg)
         return NULL;
     }
     errno = 0;
-    a->coid = connect_attach(REMOTE_PIN_NODE, a->srv, 1, 0, 0);
+    a->coid = connect_attach(a->nd, a->pid, a->chid, a->index, 0);
     a->err = a->coid == -1 ? errno : 0;
     atomic_store(&a->done, 1);
     return NULL;
@@ -465,7 +475,7 @@ static void *remote_pin_attacher(void *arg)
 
 int remote_pin_window(void)
 {
-    static struct remote_pin_attach a;
+    static struct held_attach a;
     char pidarg[16], chidarg[16], detail[224];
     char *argv[] = {"syscall_testing", "--remote-pin-service", pidarg, chidarg,
                     NULL};
@@ -520,8 +530,8 @@ int remote_pin_window(void)
         goto out;
     }
     have_watch = true;
-    a.srv = pid;
-    if (pthread_create(&t, NULL, remote_pin_attacher, &a) != 0) {
+    a = (struct held_attach) {.nd = REMOTE_PIN_NODE, .pid = pid, .chid = 1};
+    if (pthread_create(&t, NULL, held_attacher, &a) != 0) {
         test_fail("remote pin window fixture", "pthread_create failed");
         goto out;
     }
@@ -583,6 +593,259 @@ out:
     }
     (void) inject_run("poison-release", NULL, NULL);
     (void) channel_destroy(chid);
+    return 0;
+}
+
+/* --attach-races: connect attaches racing a destroy of their channel, and the
+ * release of a virtual connection's hold on its master.
+ *
+ * A CONFIG_DEBUG_INJECT kernel holds an attach to a global channel, and one to
+ * a remote node, after the channel was found and before the locks it publishes
+ * its connection under (STALL_ATTACH_PUBLISH), while the channel is destroyed.
+ * Either destroy gets as far as its grace period, which waits for the held
+ * attach; the attach must then fail and leave no connection.
+ */
+#define ATTACH_RACE_HOLD_MS "1000"
+#define ATTACH_RACE_RELEASE_NS 400000000ULL
+
+/* Another quality of service: the same node as RTMUX_LOCAL_NODE to
+ * RTMUX_NODE_CMP, which compares the low 16 bits.
+ */
+#define ATTACH_RACE_QOS_NODE 0x10000U
+
+static const char *const attach_used_key = "soul.connect.used";
+
+static void attach_global_destroy(void)
+{
+    static const char *const name =
+        "an attach held while its global channel is destroyed fails";
+    static struct held_attach a;
+    struct stall_watch w = {.pid = -1, .events = -1, .release = -1};
+    char pidarg[16], detail[224];
+    long before = -1, after = -1;
+    int gch, held = 0, rc = -1, err = 0, waits, settled;
+    pthread_t t;
+
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    if (kstats_quiet(-1, &attach_used_key, &before, 1) != 0 ||
+        (gch = channel_create(RTMUX_FLG_CHF_GLOBAL)) == -1) {
+        test_fail(name, "no kstats sample or no global channel");
+        return;
+    }
+    a = (struct held_attach) {
+        .pid = getpid(), .chid = gch, .index = RTMUX_SIDE_CHANNEL, .coid = -1};
+    if (inject_rcu_stall_waits_all(true) < 0 ||
+        inject_run("stall-attach-publish", pidarg, ATTACH_RACE_HOLD_MS) != 0 ||
+        stall_watch_start_spin(&w, "attach-publish") != 0 ||
+        pthread_create(&t, NULL, held_attacher, &a) != 0) {
+        test_fail(name, "arm, watch or attacher failed");
+        stall_watch_finish(&w);
+        (void) inject_run("stall-attach-publish", "2147483647",
+                          "1"); /* disarm */
+        (void) channel_destroy(gch);
+        return;
+    }
+
+    /* The destroy returns once the hold has run out: it waits for the held
+     * attach before it frees the channel.
+     */
+    held = stall_watch_go(&w) == 0 && stall_watch_entered(&w);
+    errno = 0;
+    rc = channel_destroy(gch);
+    err = rc == -1 ? errno : 0;
+    (void) pthread_join(t, NULL);
+    stall_watch_finish(&w);
+    waits = inject_rcu_stall_waits_all(false);
+    if (a.coid != -1)
+        (void) __connect_detach((uint64_t) a.coid);
+    settled = kstats_wait(-1, attach_used_key, before, 0, &after);
+    snprintf(detail, sizeof detail,
+             "hold taken %d, destroy rc %d errno %d, grace-period waits that "
+             "found the hold %d, attach coid %d errno %d; %s %ld before, %ld "
+             "after",
+             held, rc, err, waits, a.coid, a.err, attach_used_key, before,
+             after);
+    check(held && rc == 0 && waits > 0 && a.coid == -1 && a.err == ESRCH &&
+              settled == 0 && after == before,
+          name, detail);
+}
+
+static void attach_remote_destroy(void)
+{
+    static const char *const name =
+        "a remote attach held while the service channel is destroyed fails";
+    static struct held_attach a;
+    struct stall_watch w = {.pid = -1, .events = -1, .release = -1};
+    char pidarg[16], chidarg[16], detail[224];
+    char *argv[] = {"syscall_testing", "--remote-pin-service", pidarg, chidarg,
+                    NULL};
+    int chid, rcvid, held = 0, replied = -1, waits, again = -1;
+    char buf = 0, report = 0;
+    struct _msg_info info;
+    pid_t pid = -1;
+    pthread_t t;
+
+    if ((chid = channel_create(0)) == -1) {
+        test_fail(name, strerror(errno));
+        return;
+    }
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    snprintf(chidarg, sizeof chidarg, "%d", chid);
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) !=
+        0) {
+        test_fail(name, "the service did not start");
+        pid = -1;
+        goto out;
+    }
+    test_receive_within(CLIENT_GONE_WAIT_NS);
+    rcvid = msg_receive(chid, &buf, sizeof buf, &info);
+    if (rcvid <= 0 || buf != 'r') {
+        test_fail(name, "the service did not register");
+        goto out;
+    }
+    a = (struct held_attach) {
+        .nd = REMOTE_PIN_NODE, .pid = pid, .chid = 1, .coid = -1};
+    if (inject_rcu_stall_waits_all(true) < 0 ||
+        inject_run("stall-attach-publish", pidarg, ATTACH_RACE_HOLD_MS) != 0 ||
+        stall_watch_start_spin(&w, "attach-publish") != 0 ||
+        pthread_create(&t, NULL, held_attacher, &a) != 0) {
+        test_fail(name, "arm, watch or attacher failed");
+        stall_watch_finish(&w);
+        goto out;
+    }
+    held = stall_watch_go(&w) == 0 && stall_watch_entered(&w);
+
+    /* The service destroys its channel; give the destroy time to unpublish it,
+     * without sleeping on a hart the hold may stop the clock of, then let the
+     * attach go on.
+     */
+    replied = msg_reply(rcvid, 0, NULL, 0);
+    for (uint64_t end = test_mono_ns() + ATTACH_RACE_RELEASE_NS;
+         test_mono_ns() < end;)
+        (void) sched_yield();
+    stall_watch_release(&w);
+    (void) pthread_join(t, NULL);
+    stall_watch_finish(&w);
+    test_receive_within(CLIENT_GONE_WAIT_NS);
+    again = msg_receive(chid, &report, sizeof report, NULL);
+    waits = inject_rcu_stall_waits_all(false);
+    if (a.coid != -1)
+        (void) __connect_detach((uint64_t) a.coid);
+    snprintf(detail, sizeof detail,
+             "hold taken %d, reply %d, destroy report %c, grace-period waits "
+             "that found the hold %d, attach coid %d errno %d",
+             held, replied, again > 0 ? report : '-', waits, a.coid, a.err);
+    check(held && replied == 0 && again > 0 && report == 'd' && waits > 0 &&
+              a.coid == -1 && (a.err == EAGAIN || a.err == EREMOTE),
+          name, detail);
+out:
+    (void) inject_run("stall-attach-publish", "2147483647", "1"); /* disarm */
+    if (pid > 0) {
+        (void) kill(pid, SIGKILL);
+        (void) test_waitpid(pid, NULL);
+    }
+    (void) channel_destroy(chid);
+}
+
+/* An alias (a second quality of service of one connection) gives up its hold on
+ * the master with its own last detach, whichever of the two closes first and
+ * whether or not the channel is still there.
+ */
+enum { ALIAS_FIRST, ALIAS_AFTER_DESTROY, ALIAS_NOTICE, ALIAS_CASES };
+
+static void attach_alias_release(int which)
+{
+    static const char *const names[ALIAS_CASES] = {
+        "closing a virtual connection and then its master frees both",
+        "virtual connections of a destroyed channel are freed as they close",
+        "the last close of a virtual connection tells a disconnect channel"};
+    const char *name = names[which];
+    struct _notification n;
+    struct _msg_info info;
+    long before = -1, after = -1;
+    int chid, m = -1, alias = -1, first = -1, second = -1, rc = 0;
+    int notice = -1, early = 0, settled, made;
+    struct _server_info mi = {0}, ai = {0};
+    long both = -1;
+    char detail[192];
+
+    if (kstats_quiet(-1, &attach_used_key, &before, 1) != 0 ||
+        (chid = channel_create(which == ALIAS_NOTICE ? RTMUX_FLG_CHF_DISCONNECT
+                                                     : 0)) == -1) {
+        test_fail(name, "no kstats sample or no channel");
+        return;
+    }
+    m = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0);
+    alias = connect_attach(ATTACH_RACE_QOS_NODE, getpid(), chid,
+                           RTMUX_SIDE_CHANNEL, 0);
+    if (m == -1 || alias == -1 || alias == m) {
+        test_fail(name, "attach failed or shared the master's slot");
+        goto out;
+    }
+
+    /* Two connections that share one server connection id: the second is a
+     * virtual connection of the first, not another reference to it.
+     */
+    made = kstats_wait(-1, attach_used_key, before + 2, 0, &both) == 0 &&
+           connect_server_info(0, (uint64_t) m, &mi) == m &&
+           connect_server_info(0, (uint64_t) alias, &ai) == alias &&
+           mi.scoid == ai.scoid;
+    if (which == ALIAS_AFTER_DESTROY) {
+        rc = channel_destroy(chid);
+        chid = -1;
+    }
+    first = __connect_detach((uint64_t) (which == ALIAS_FIRST ? alias : m));
+    if (which == ALIAS_NOTICE) {
+        /* The alias still holds the master: no notice yet. */
+        test_receive_within(100000000ULL);
+        early = msg_receive(chid, &n, sizeof n, &info) == 0;
+    }
+    second = __connect_detach((uint64_t) (which == ALIAS_FIRST ? m : alias));
+    m = alias = -1;
+    if (which == ALIAS_NOTICE) {
+        test_receive_within(CLIENT_GONE_WAIT_NS);
+        notice = msg_receive(chid, &n, sizeof n, &info) == 0 &&
+                 n.code == _NOTIFICATION_CODE_DISCONNECT;
+        if (notice == 1)
+            (void) __connect_detach((uint64_t) (unsigned) n.scoid);
+    }
+    if (chid != -1) {
+        rc = channel_destroy(chid);
+        chid = -1;
+    }
+    settled = kstats_wait(-1, attach_used_key, before, 0, &after);
+    snprintf(detail, sizeof detail,
+             "virtual %d (%ld attached), detach %d %d, destroy %d, early "
+             "notice %d, notice %d; %s %ld before, %ld after",
+             made, both, first, second, rc, early, notice, attach_used_key,
+             before, after);
+    check(made && first == 0 && second == 0 && rc == 0 && !early &&
+              (which != ALIAS_NOTICE || notice == 1) && settled == 0 &&
+              after == before,
+          name, detail);
+out:
+    if (alias != -1 && alias != m)
+        (void) __connect_detach((uint64_t) alias);
+    if (m != -1)
+        (void) __connect_detach((uint64_t) m);
+    if (chid != -1)
+        (void) channel_destroy(chid);
+}
+
+int attach_races(void)
+{
+    if (sysconf(_SC_NPROCESSORS_ONLN) <= REMOTE_PIN_HART ||
+        inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    for (int which = 0; which < ALIAS_CASES; which++)
+        attach_alias_release(which);
+    if (test_pin_mask(1u) != 0) {
+        test_fail("attach races fixture", strerror(errno));
+        return 0;
+    }
+    attach_global_destroy();
+    attach_remote_destroy();
+    (void) test_pin_mask(~0U);
     return 0;
 }
 

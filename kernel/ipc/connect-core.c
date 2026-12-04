@@ -7,6 +7,36 @@
 
 #include <core/globals.h>
 
+/* The chain of a master's aliases is changed under the master's lock, in
+ * constant time: the client sets the chain's length, and the lock holds
+ * interrupts off. The destroy of the channel walks the chain without the lock
+ * (chancon_release), so the links it follows are stored atomically. An
+ * unchained alias still leads on (its next is left alone), and its free waits
+ * for the walk.
+ */
+void rdecl connect_alias_chain(connect_t *master, connect_t *cop)
+{
+    kspinlock_lock(&master->lock);
+    cop->flags |= COF_VCONNECT;
+    cop->un.lcl.cop = master;
+    if ((cop->next = master->next))
+        cop->next->prev = &cop->next;
+    cop->prev = &master->next;
+    __atomic_store_n(&master->next, cop, __ATOMIC_RELEASE);
+    kspinlock_unlock(&master->lock);
+}
+
+static void connect_alias_unchain(connect_t *cop)
+{
+    connect_t *master = cop->un.lcl.cop;
+
+    kspinlock_lock(&master->lock);
+    __atomic_store_n(cop->prev, cop->next, __ATOMIC_RELEASE);
+    if (cop->next)
+        cop->next->prev = cop->prev;
+    kspinlock_unlock(&master->lock);
+}
+
 void rdecl connect_detach(connect_t *cop, unsigned prio)
 {
     channel_t *chp;
@@ -76,7 +106,7 @@ void rdecl connect_detach(connect_t *cop, unsigned prio)
             }
         }
     } else {
-        LINK1_REM(cop->un.lcl.cop->next, cop, connect_t);
+        connect_alias_unchain(cop);
         if (connect_links_drop(cop->un.lcl.cop)) {
             connect_detach(cop->un.lcl.cop, prio);
         }
@@ -112,8 +142,11 @@ void rdecl connect_detach(connect_t *cop, unsigned prio)
  *    first;
  * - CHF_DISCONNECT channel: send the disconnect notice; the server's
  *    ConnectDetach of its scoid then frees the soul (links == 0);
- * - anything else (no notice wanted, shared VCONNECT or remote connection):
- *    nothing, as before; channel_destroy / process exit reap it.
+ * - a virtual connection (an alias): it is unchained from its master and gives
+ *    up its reference there, which may be the master's last client reference
+ *    and is dropped by this same function; the alias is the caller's to free;
+ * - anything else (no notice wanted, or a remote connection whose channel
+ *    still exists): nothing, as before; channel_destroy / process exit reap it.
  *    connect_detach's vector_rem on the server's chancons is not safe from a
  *    live client.
  * Every last drop also clears cop->process first: once no client reference is
@@ -137,12 +170,22 @@ int rdecl connect_client_drop(connect_t *cop, unsigned prio)
         return 0;
     }
 
-    if (!(cop->flags & (COF_VCONNECT | COF_NETCON))) {
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
-        if (!chp)
-            reap = connect_reap_claim(cop);
+    if (cop->flags & COF_VCONNECT) {
+        connect_t *master = cop->un.lcl.cop;
+
+        connect_alias_unchain(cop);
+        reap = connect_reap_claim(cop);
+        rcu_read_unlock(&connobj_rcu);
+        /* Outside the read section: the master's free waits for readers. */
+        if (connect_client_drop(master, prio))
+            connect_soul_free(master->process, master);
+        return reap;
     }
+
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
+    if (!chp)
+        reap = connect_reap_claim(cop);
 
     /* No longer associated with the client: lookup_rcvid() must fail by the
      * time the server can see a notice, and once the client's process is gone.
@@ -151,7 +194,7 @@ int rdecl connect_client_drop(connect_t *cop, unsigned prio)
      */
     if (!reap)
         __atomic_store_n(&cop->process, NULL, __ATOMIC_RELEASE);
-    if (chp) { /* only a plain connection's is read */
+    if (chp && !(cop->flags & COF_NETCON)) {
         if ((chp->flags & RTMUX_FLG_CHF_DISCONNECT) &&
             !(chp->flags & RTMUX_FLG_CHF_GLOBAL)) {
             _TRACE_COMM_EMIT_SNOTIFICATION_DIS(cop,
@@ -169,6 +212,37 @@ int rdecl connect_client_drop(connect_t *cop, unsigned prio)
     }
     rcu_read_unlock(&connobj_rcu);
     return reap;
+}
+
+/* Drop a reference to a connection of a global channel, for the slot coid; the
+ * last one takes it off the channel's cons list, and an event registered for
+ * coid goes either way. The channel's lock orders this against another drop and
+ * against the destroy walk, which clears cop->channel as it takes cop off.
+ * Return value: true for the last reference: the caller frees the soul.
+ */
+int rdecl connect_global_drop(connect_t *cop, int coid)
+{
+    channel_t *chp;
+    int last;
+
+    rcu_read_lock(&connobj_rcu);
+    chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
+    if (chp)
+        kspinlock_lock(&chp->lock);
+    last = connect_links_drop(cop);
+    /* Still set under the lock: the destroy walk has not taken cop off. */
+    if (chp && __atomic_load_n(&cop->channel, __ATOMIC_RELAXED) == chp) {
+        global_channel_t *gchp = (global_channel_t *) chp;
+
+        if (gchp->ev_coid == coid)
+            gchp->ev_prp = NULL;
+        if (last)
+            LINK2_REM(cop);
+    }
+    if (chp)
+        kspinlock_unlock(&chp->lock);
+    rcu_read_unlock(&connobj_rcu);
+    return last;
 }
 
 

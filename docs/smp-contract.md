@@ -248,7 +248,9 @@ drops through `connect_client_drop()`.  Because every sender is counted before i
 is visible, the party that sees the last drop is unique: the detaching client, or
 the reply-side drop of the last blocked sender.  A sender that looked the
 connection up before the last fd was closed either wins the race (its reference
-makes the client's drop not the last) or loses it and fails with `EBADF`.  Every
+makes the client's drop not the last) or loses it and fails with `EBADF`.  A
+read, write or event delivery forwarded to the remote IPC service takes its
+reference the same way (`remote_ipc_send`) and fails with `ESRCH` instead.  Every
 client-side last drop clears `cop->process` (a release store) before any notice:
 an fd close, a send that did not block, and the drop of a sender's reference
 when process exit kills it all go through `connect_client_drop()`.  Only a drop
@@ -271,7 +273,14 @@ destroy or process exit.
 The last client drop and the server's channel destroy decide who frees a
 connection of a local (not `RTMUX_FLG_CHF_GLOBAL`) channel with no common lock,
 so each side checks for the other.  Global channels keep their connections on
-the channel's `cons` list instead and are not covered here:
+the channel's `cons` list instead, under the channel's lock: an attach inserts
+with the lock held and tests `destroying` under it (`ESRCH`), the destroy takes
+connections off and clears their channel one per hold, and the last drop
+(`connect_global_drop`) takes a connection off under the same lock before it
+frees it.  The `cons` list and a master's chain of virtual connections (below)
+are linked both ways (`connect_t.prev`), so a drop takes its connection off in
+constant time: clients set both lengths, and each lock holds interrupts off.
+For local channels:
 
 - Channel destroy (`chancon_release`, for `_channel_destroy` and
   `ksys_channel_destroy`) unpublishes the chancons slot under `vec_slock`.  With
@@ -281,18 +290,21 @@ the channel's `cons` list instead and are not covered here:
   full fence and reads `cop->channel`: `connect_client_drop` for an fd close or
   a send that did not block (it drops `links` itself), or `connect_detach`,
   which the reply side calls once its own `connect_links_drop()` was the last.
-  NULL means the destroy has run: it frees.  A failed send in `ksys_msg_sendv`
-  frees too, after closing its lookup window, since nothing else will once it
-  has won the claim.  A channel still set leaves the free to the server: a
-  `CHF_DISCONNECT` channel gets the notice, and the server's `ConnectDetach` of
-  its scoid, or the destroy's re-read, frees it; for any other channel
-  `connect_detach` removes the slot itself (below), and `connect_client_drop`
-  leaves it to the destroy or to process exit.
+  NULL means the destroy has run: it frees, a remote (`COF_NETCON`) connection
+  included.  A failed send in `ksys_msg_sendv` frees too, after closing its
+  lookup window, since nothing else will once it has won the claim.  A channel
+  still set leaves the free to the server: a `CHF_DISCONNECT` channel gets the
+  notice, and the server's `ConnectDetach` of its scoid, or the destroy's
+  re-read, frees it; for any other channel `connect_detach` removes the slot
+  itself (below), and `connect_client_drop` leaves it to the destroy or to
+  process exit, as it does a remote connection, which gets no notice from it.
 - A virtual connection (`COF_VCONNECT`, another quality of service on the same
-  server connection) holds a reference on its master and never takes part
-  itself: the drop that takes the master's `links` to 0 runs the protocol on
-  the master, and the destroy runs it on the master too, after clearing the
-  channel of every connection on the master's chain.
+  server connection) holds a reference on its master, taken only while the
+  master's `links` is not 0 (an attach otherwise searches again), and has no
+  server slot of its own.  Its last drop unchains it under the master's lock,
+  frees it and gives the reference up; the drop that takes the master's `links`
+  to 0 runs the protocol on the master.  The destroy runs it on the master too,
+  after clearing the channel of every connection on the master's chain.
 - The two fences make a store-buffering pair: at least one side sees the other's
   write.  Both can, so both frees go through `connect_reap_claim()`, an atomic
   exchange on `cop->reaped` that exactly one caller wins.
