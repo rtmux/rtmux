@@ -16,6 +16,7 @@
 #include <pthread.h>
 #include <sys/poll.h>
 #include <signal.h>
+#include <stdint.h>
 #include <sched.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -23,6 +24,7 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/path-registry.h>
 #include <sys/procfs.h>
 #include <sys/rtmux-core.h>
 #include <sys/wait.h>
@@ -32,6 +34,8 @@
 #define SERIAL_DEV "/dev/ser1"
 #define SERIAL_BYTE 'x'
 #define SERIAL_ERR_EXIT 100 /* child open()/read() failed */
+#define SERIAL_EIO_EXIT 102 /* its line was taken from under the read */
+#define SERIAL_READER_FD 10 /* what the child reads its line through */
 
 void sleep_ms(long ms)
 {
@@ -77,14 +81,23 @@ int serial_unblock_child(int announce)
 
     if (fd < 0)
         return SERIAL_ERR_EXIT;
+    if (fd != SERIAL_READER_FD) {
+        if (dup2(fd, SERIAL_READER_FD) < 0)
+            return SERIAL_ERR_EXIT;
+        close(fd);
+        fd = SERIAL_READER_FD;
+    }
     if (announce) {
         printf("serial-unblock: PARKED\n");
         fflush(stdout);
     }
+    errno = 0;
     if (read(fd, &c, 1) != 1) {
-        printf("serial-unblock: read failed errno=%d\n", errno);
+        int err = errno;
+
+        printf("serial-unblock: read failed errno=%d\n", err);
         fflush(stdout);
-        return SERIAL_ERR_EXIT + 1;
+        return err == EIO ? SERIAL_EIO_EXIT : SERIAL_ERR_EXIT + 1;
     }
     return (unsigned char) c;
 }
@@ -166,32 +179,53 @@ int tty_reader_parked(pid_t pid, int tty, int coid, long ms)
     return found;
 }
 
-/* A competing getty must give up while the first reader is parked. It gives
- * the line cooked settings before it reads, so raw ones are restored after.
+/* getty does not end over a line it cannot take, whether it cannot open it or
+ * it is no terminal: whoever started it would hand the console to a shell.
  */
-static void test_getty_busy(int fd, const struct termios *raw)
+static void test_getty_keeps_trying(void)
 {
-    char *argv[] = {"getty", SERIAL_DEV, NULL};
+    static const char *const lines[] = {"/dev/null", "/dev/no-such-line"};
+    static const char *const names[] = {
+        "getty goes on trying a line that is no terminal",
+        "getty goes on trying a line it cannot open"};
+    int status = 0, err;
     pid_t pid;
-    int status;
-    int rc = posix_spawn(&pid, "/sbin/getty", NULL, NULL, argv, NULL);
-    if (rc) {
-        test_fail("getty on busy serial line", strerror(rc));
+
+    /* The runner sees to it that each says why. */
+    puts("getty trying begin");
+    fflush(stdout);
+    for (int i = 0; i < 2; i++) {
+        char *argv[] = {"getty", (char *) lines[i], NULL};
+
+        if ((err = posix_spawn(&pid, "/sbin/getty", NULL, NULL, argv, NULL))) {
+            test_fail(names[i], strerror(err));
+            continue;
+        }
+        check(wait_for(pid, &status, 3000) == 0, names[i], "it ended");
+        if (waitpid(pid, &status, WNOHANG) == 0) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+        }
+    }
+    puts("getty trying end");
+    fflush(stdout);
+}
+
+/* Open the line anew in place of *fd, which getty's taking it left dead. */
+static void reopen_line(int *fd)
+{
+    int fresh = open(SERIAL_DEV, O_RDWR | O_NOCTTY);
+
+    if (fresh < 0) {
+        test_fail("reopen the serial line", strerror(errno));
         return;
     }
-    pid_t done = wait_for(pid, &status, 3000);
-    check(done == pid && WIFEXITED(status) && WEXITSTATUS(status) == 1,
-          "getty exits on busy serial line", "expected exit status 1");
-    if (!done) {
-        kill(pid, SIGKILL);
-        waitpid(pid, &status, 0);
-    }
-    check(tcsetattr(fd, TCSANOW, raw) == 0, "getty restore raw serial line",
-          NULL);
+    close(*fd);
+    *fd = fresh;
 }
 
 /* Keep output on the console so the runner can count banners and errors. */
-static void test_getty_hangup(int fd, const struct termios *saved)
+static void test_getty_hangup(int *fd, const struct termios *saved)
 {
     struct termios hung = *saved;
     posix_spawn_file_actions_t fa;
@@ -207,7 +241,7 @@ static void test_getty_hangup(int fd, const struct termios *saved)
     fflush(stdout);
     rc = posix_spawn_file_actions_init(&fa);
     if (!rc) {
-        rc = posix_spawn_file_actions_adddup2(&fa, fd, STDIN_FILENO);
+        rc = posix_spawn_file_actions_adddup2(&fa, *fd, STDIN_FILENO);
         if (!rc)
             rc = posix_spawn(&pid, "/sbin/getty", &fa, NULL, argv, NULL);
         posix_spawn_file_actions_destroy(&fa);
@@ -218,8 +252,11 @@ static void test_getty_hangup(int fd, const struct termios *saved)
         /* getty resets the line before its banner, so it is hung up once getty
          * waits in its read.
          */
-        check(tty_reader_parked(pid, fd, STDIN_FILENO, 5000), "getty reads the line", NULL);
-        rc = tcsetattr(fd, TCSANOW, &hung);
+        check(tty_reader_parked(pid, *fd, STDIN_FILENO, 5000),
+              "getty reads the line", NULL);
+        /* getty took the line, so it is hung up through a new descriptor. */
+        reopen_line(fd);
+        rc = tcsetattr(*fd, TCSANOW, &hung);
         /* Quiet until getty has reported the hangup: both print here. */
         sleep_ms(2250);
         check(rc == 0, "getty set B0", NULL);
@@ -227,7 +264,196 @@ static void test_getty_hangup(int fd, const struct termios *saved)
         waitpid(pid, &status, 0);
     }
     puts("getty B0 end");
-    check(tcsetattr(fd, TCSANOW, saved) == 0, "getty restore serial line", NULL);
+    check(tcsetattr(*fd, TCSANOW, saved) == 0, "getty restore serial line",
+          NULL);
+}
+
+/* getty takes the line from a reader that waits on it, and takes it again when
+ * it is taken from under its prompt. It gives the line cooked settings before
+ * it reads, so raw ones are restored after.
+ */
+static void test_getty_takes_line(int *fd, const struct termios *raw)
+{
+    char *argv[] = {"getty", SERIAL_DEV, NULL};
+    pid_t pid, reader;
+    int status = 0, seen, err;
+    char why[64];
+
+    reader = spawn_reader(0);
+    if (reader <= 0) {
+        test_fail("getty takes the line", "spawn reader");
+        return;
+    }
+    check(tty_reader_parked(reader, *fd, SERIAL_READER_FD, 20000),
+          "getty takes the line: a reader waits", NULL);
+    if ((err = posix_spawn(&pid, "/sbin/getty", NULL, NULL, argv, NULL))) {
+        test_fail("getty takes the line", strerror(err));
+        kill(reader, SIGKILL);
+        waitpid(reader, &status, 0);
+        return;
+    }
+    seen = wait_for(reader, &status, 10000) == reader;
+    snprintf(why, sizeof why, "reaped %d status 0x%x", seen, status);
+    check(seen && WIFEXITED(status) && WEXITSTATUS(status) == SERIAL_EIO_EXIT,
+          "getty takes the line from a waiting reader", why);
+    if (!seen) {
+        kill(reader, SIGKILL);
+        waitpid(reader, &status, 0);
+    }
+    check(tty_reader_parked(pid, *fd, STDIN_FILENO, 5000),
+          "getty waits at its prompt", NULL);
+
+    /* Part of a name, handed over by ^D: getty has it and reads on. The runner
+     * sees to it that no login asks for its password.
+     */
+    puts("getty retake begin");
+    fflush(stdout);
+    serial_inject('r');
+    serial_inject('o');
+    serial_inject(4);
+    sleep_ms(3000);
+    reopen_line(fd);
+    err = tty_revoke(*fd);
+    check(err == 0, "the line is taken from under getty", strerror(err));
+    /* It starts over a second after its read fails, and then stays in the read
+     * of its new prompt.
+     */
+    sleep_ms(3000);
+    seen = tty_reader_parked(pid, *fd, STDIN_FILENO, 10000);
+    sleep_ms(200);
+    check(seen && tty_reader_parked(pid, *fd, STDIN_FILENO, 1) &&
+              waitpid(pid, &status, WNOHANG) == 0,
+          "getty takes the line again and waits at a new prompt", NULL);
+    puts("getty retake end");
+    fflush(stdout);
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
+    reopen_line(fd);
+    check(tcsetattr(*fd, TCSANOW, raw) == 0, "getty restore raw serial line",
+          NULL);
+}
+
+/* Say why once for each time the line is lost to the same cause: a line named
+ * by a link that comes and goes.
+ */
+static void test_getty_says_again(void)
+{
+    static const char link_path[] = "/tmp/getty-line";
+    char *argv[] = {"getty", (char *) link_path, NULL};
+    int status = 0, fd, err;
+    pid_t pid;
+
+    (void) unlink(link_path);
+    /* The runner counts what it says: once before, and once after. */
+    puts("getty again begin");
+    fflush(stdout);
+    if ((err = posix_spawn(&pid, "/sbin/getty", NULL, NULL, argv, NULL))) {
+        test_fail("getty says the cause again", strerror(err));
+        return;
+    }
+    /* Time for getty to find no line there. */
+    sleep_ms(5000);
+    fd = open(SERIAL_DEV, O_RDWR | O_NOCTTY);
+    check(fd >= 0 && namespace_symlink(SERIAL_DEV, link_path) == 0,
+          "getty says again: the line appears", strerror(errno));
+    /* Twice: a wait on the server while the line is set up looks the same. */
+    int has = tty_reader_parked(pid, fd, STDIN_FILENO, 10000);
+
+    sleep_ms(500);
+    check(has && tty_reader_parked(pid, fd, STDIN_FILENO, 10000),
+          "getty says again: getty has the line", NULL);
+    puts("getty again held");
+    fflush(stdout);
+    /* getty's taking the line left the descriptor opened before it dead. */
+    if (fd >= 0)
+        reopen_line(&fd);
+    check(unlink(link_path) == 0 && tty_revoke(fd) == 0,
+          "getty says again: the line goes", strerror(errno));
+    /* And to find it gone again, a second after it lost it. */
+    sleep_ms(6000);
+    puts("getty again end");
+    fflush(stdout);
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
+    if (fd >= 0)
+        close(fd);
+}
+
+/* A getty that keeps losing its line waits longer each time before it takes it
+ * again, as it must when another getty is after the same line.
+ */
+static void test_getty_backs_off(void)
+{
+    char *argv[] = {"getty", SERIAL_DEV, NULL};
+    uint64_t waited[3] = {0};
+    int taken = 0;
+    int status = 0, err, fd = -1;
+    pid_t pid;
+    char why[80];
+
+    puts("getty backoff begin");
+    fflush(stdout);
+    if ((err = posix_spawn(&pid, "/sbin/getty", NULL, NULL, argv, NULL))) {
+        test_fail("getty backs off", strerror(err));
+        return;
+    }
+    /* Its own taking of the line leaves the first descriptors here dead. */
+    sleep_ms(1000);
+    for (int i = 0; i < 3; i++) {
+        struct termios t;
+        uint64_t from;
+        int mine = open(SERIAL_DEV, O_RDWR | O_NOCTTY);
+
+        int parked =
+            mine >= 0 && tty_reader_parked(pid, mine, STDIN_FILENO, 10000);
+
+        if (mine >= 0)
+            close(mine);
+        /* Opened once getty reads: its taking the line leaves earlier opens
+         * dead.
+         */
+        mine = parked ? open(SERIAL_DEV, O_RDWR | O_NOCTTY) : -1;
+        if (mine < 0) {
+            test_fail("getty backs off", "getty is not at its prompt");
+            break;
+        }
+        sleep_ms(200);
+        from = test_mono_ns();
+        err = tty_revoke(mine);
+        close(mine);
+        fd = open(SERIAL_DEV, O_RDWR | O_NOCTTY);
+        if (err || fd < 0) {
+            test_fail("getty backs off", "cannot take the line from getty");
+            break;
+        }
+        /* Dead once getty has taken the line back. */
+        err = 0;
+        for (int n = 0; n < 2000 && !err; n++) {
+            if (tcgetattr(fd, &t) != 0 || tcflush(fd, TCIFLUSH) != 0)
+                err = errno;
+            else
+                sleep_ms(10);
+        }
+        waited[i] = (test_mono_ns() - from) / 1000000;
+        close(fd);
+        if (err != EIO) {
+            test_fail("getty backs off", "getty did not take the line back");
+            break;
+        }
+        taken++;
+    }
+    /* One second, then two, then four. */
+    snprintf(why, sizeof why, "taken back %d times, after %u, %u and %u ms",
+             taken, (unsigned) waited[0], (unsigned) waited[1],
+             (unsigned) waited[2]);
+    check(taken == 3 && waited[0] >= 1000 && waited[1] >= 2000 &&
+              waited[2] >= 4000 &&
+              waited[0] + 1500 <= waited[2] && waited[1] + 1000 <= waited[2],
+          "getty waits longer each time it loses its line", why);
+    puts("getty backoff end");
+    fflush(stdout);
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
 }
 
 static volatile int second_done;
@@ -310,7 +536,15 @@ void test_serial_unblock(void)
     }
 
     test_tty_discipline(fd, serial_inject);
-    test_getty_hangup(fd, &t);
+    test_getty_hangup(&fd, &t);
+    test_getty_takes_line(&fd, &t);
+    test_getty_keeps_trying();
+    test_getty_says_again();
+    test_getty_backs_off();
+    /* getty left the line cooked. */
+    reopen_line(&fd);
+    check(tcsetattr(fd, TCSANOW, &t) == 0, "getty restore raw serial line",
+          NULL);
     test_second_open_survives_close();
 
     a = spawn_reader(1);
@@ -318,7 +552,6 @@ void test_serial_unblock(void)
     if (a <= 0)
         return;
     sleep_ms(500); /* let it reach the driver and park */
-    test_getty_busy(fd, &t);
     check(kill(a, SIGKILL) == 0, "serial_unblock kill parked reader", NULL);
     reaped = waitpid(a, &status, 0);
     snprintf(why, sizeof why, "pid=%d status=0x%x", (int) reaped, status);

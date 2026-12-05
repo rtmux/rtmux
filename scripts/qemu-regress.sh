@@ -3735,8 +3735,20 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         /getty B0 end/ { active = 0 }
         active && /^RTMux\r?$/ { banners++ }
         active && /getty: end of file/ { hangups++ }
-        /getty: Device or resource busy/ { busy++ }
-        END { exit !(banners == 1 && hangups == 1 && busy == 1) }
+        /getty retake begin/ { retake = 1; retakes++ }
+        /getty retake end/ { retake = 0 }
+        retake && /Password:/ { asked++ }
+        /getty trying begin/ { trying = 1 }
+        /getty trying end/ { trying = 0 }
+        trying && /getty: cannot take the line: / { said++ }
+        /getty again begin/ { repeating = 1 }
+        /getty again held/ { held = 1 }
+        /getty again end/ { repeating = 0 }
+        repeating && /getty: cannot take the line: No such file/ {
+            if (held) after++; else before++
+        }
+        END { exit !(banners == 1 && hangups == 1 && retakes == 1 && !asked &&
+                     said == 2 && before == 1 && after == 1) }
     ' "$log"; then
         echo "  FAIL     unexpected getty banner or diagnostic count"
         return 1

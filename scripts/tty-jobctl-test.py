@@ -111,6 +111,15 @@ def login_sessions(q, c):
     c.ok(re.search(rb"crw--w---- +1 +0 +0 ", out) is not None,
          "the console is root's during a root login")
 
+    print("== a login inside a session cannot change who holds the console ==")
+    say(q, "/bin/login rtmuxuser\r")
+    if not c.ok(q.expect(b"Password:", 20), "a nested login asks"):
+        return
+    say(q, "rtmux\r")
+    c.ok(q.expect(b"belongs to another user's session", 20),
+         "it refuses a user who could not read the console")
+    c.ok(q.expect(PROMPT, 10), "and the root shell goes on")
+
     print("== a login that cannot take the terminal ends ==")
     say(q, "syscall_testing --tty-held-login\r")
     if not c.ok(q.expect(b"Password:", 20), "login in its own session asks"):
@@ -121,6 +130,22 @@ def login_sessions(q, c):
     c.ok(q.expect(b"tty-held-login: status 1", 20), "and ends without a shell")
     c.ok(q.expect(PROMPT, 10), "the first shell keeps the console")
 
+    print("== a login waits for a line that is about to be free ==")
+    say(q, "syscall_testing --tty-waiting-login\r")
+    if not c.ok(q.expect(b"Password:", 20), "login asks while another holds"):
+        return
+    say(q, "RTMux\r")
+    if not c.ok(q.expect(b"tty-waiting-login: the line is free", 20),
+                "it is still there when the line is let go"):
+        return
+    time.sleep(2.0)
+    say(q, "echo took-$((6*7))\r")
+    c.ok(q.expect(b"took-42", 20), "its shell reads the console")
+    say(q, "exit\r")
+    c.ok(q.expect(b"tty-waiting-login: status 0", 20), "and ends as it was told")
+    if not c.ok(q.expect(b"login: ", 30), "the first login ends with its line"):
+        return
+    log_in(q, c, b"root", b"RTMux", PROMPT)
 
 
 def fallback_shell(q, c):

@@ -2302,6 +2302,8 @@ int main(int argc, char *argv[])
         return role;
     if (argc == 2 && !strcmp(argv[1], "--pgrp-tty-other"))
         return pgrp_tty_other();
+    if (argc == 2 && !strcmp(argv[1], "--pgrp-tty-leave"))
+        return pgrp_tty_leave();
     if (argc == 2 && !strcmp(argv[1], "--pgrp-debug-access"))
         return pgrp_debug_access();
     if (argc == 2 && !strcmp(argv[1], "--pgrp-races")) {

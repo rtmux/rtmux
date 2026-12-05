@@ -261,6 +261,122 @@ static int session_take_tty(session_t *sep, pid_t ended_leader, bool reserved)
     return err;
 }
 
+/* Reopen what the client's descriptor id, described by info, is open on, asking
+ * its server for ioflag in the client's name. The new descriptor, or an errno
+ * negated.
+ */
+static int tty_openfd(ioserv_context_t *ctp,
+                      const struct _server_info *info,
+                      int id,
+                      unsigned ioflag)
+{
+    io_openfd_t msg;
+    int fd, err;
+
+    fd = connect_attach(info->nd, info->pid, info->chid, 0, 0);
+    if (fd == -1)
+        return -errno;
+    /* send the openfd message (no share flags) */
+    memset(&msg.i, 0, sizeof msg.i);
+    msg.i.type = _IO_OPENFD;
+    msg.i.combine_len = sizeof msg.i;
+    msg.i.ioflag = ioflag;
+    msg.i.xtype = _IO_OPENFD_NONE;
+    msg.i.info = *info;
+    msg.i.info.nd = ctp->info.srcnd;
+    msg.i.info.pid = ctp->info.pid;
+    msg.i.info.coid = id;
+
+    /* ipc-send: roottask-fsio -> romfs,lkl-fsd,dev-nvme,pipe */
+    if (msg_sendnc(fd, &msg.i, sizeof msg.i, 0, 0) == -1) {
+        err = errno;
+        connect_detach_r((uint64_t) fd);
+        return -err;
+    }
+    if (_devctl(fd, DEVCTL_TTY_ISATTY, 0, 0, 0) == -1) {
+        close(fd);
+        return -ENOTTY;
+    }
+    return fd;
+}
+
+/* Probes, each a session asking a server about a terminal before reserving it,
+ * and kept listed until its request is over: the calls that follow go to the
+ * same server. A server that does not answer keeps one worker for a session,
+ * and this many for one user.
+ */
+#define TTY_PROBES_MAX 8
+struct tty_probe {
+    session_t *sep;
+    uid_t uid;
+    struct tty_probe *next;
+};
+static struct tty_probe *tty_probes;
+
+/* probe no longer stands for its session, which may be about to be freed. */
+static void tty_probe_forget(struct tty_probe *probe)
+{
+    pthread_mutex_lock(&tty_bind_mutex);
+    probe->sep = NULL;
+    pthread_mutex_unlock(&tty_bind_mutex);
+}
+
+/* Take probe off the list, if it is on it. */
+static void tty_probe_end(struct tty_probe *probe)
+{
+    struct tty_probe **link;
+
+    pthread_mutex_lock(&tty_bind_mutex);
+    for (link = &tty_probes; *link && *link != probe; link = &(*link)->next)
+        ;
+    if (*link)
+        *link = probe->next;
+    pthread_mutex_unlock(&tty_bind_mutex);
+}
+
+/* Whether the leader of probe->sep may bind the terminal on its descriptor id:
+ * it is one, and open for reading. Asked before the server's terminal is
+ * reserved, which then no request for anything else can hold up, and without
+ * reserving the session, whose own terminal stays free to be taken while a
+ * server is slow. 0 or an errno: EPERM for a session that has a terminal, EBUSY
+ * while it has a probe listed, EAGAIN while its user has TTY_PROBES_MAX. probe
+ * stays listed until tty_probe_end.
+ */
+static int tty_probe(ioserv_context_t *ctp,
+                     struct tty_probe *probe,
+                     const struct _server_info *info,
+                     int id)
+{
+    session_t *sep = probe->sep;
+    struct tty_probe *p;
+    struct _server_info bound;
+    int fd, n = 0, status = EOK;
+
+    pthread_mutex_lock(&tty_bind_mutex);
+    if (!sep->tty_changing && sep->fd != -1 &&
+        connect_server_info(0, (uint64_t) sep->fd, &bound) == sep->fd)
+        status = EPERM;
+    for (p = tty_probes; p && status == EOK; p = p->next) {
+        if (p->sep == sep)
+            status = EBUSY;
+        else if (p->uid == probe->uid && ++n == TTY_PROBES_MAX)
+            status = EAGAIN;
+    }
+    if (status == EOK) {
+        probe->next = tty_probes;
+        tty_probes = probe;
+    }
+    pthread_mutex_unlock(&tty_bind_mutex);
+    if (status != EOK)
+        return status;
+
+    fd = tty_openfd(ctp, info, id, _IO_FLAG_RD | _IO_FLAG_WR);
+    if (fd < 0)
+        return -fd;
+    close(fd);
+    return EOK;
+}
+
 /* Drop one link on a session. The last drop lets go of the terminal, if one is
  * bound, while the session still holds it, so that a session that binds the
  * terminal next is not unbound by this one's message, and frees the session. No
@@ -286,7 +402,8 @@ void proc_session_unref(session_t *sep)
  */
 static int session_tcsetsid(ioserv_context_t *ctp, proc_session_t *msg)
 {
-    io_openfd_t io_openfd;
+    struct _server_info info;
+    struct tty_probe probe = {0};
     session_t *sep;
     pid_t sid, pgid;
     int fd;
@@ -321,7 +438,6 @@ static int session_tcsetsid(ioserv_context_t *ctp, proc_session_t *msg)
         goto unref;
     }
 
-    memset(&io_openfd.i, 0, sizeof io_openfd.i);
     if (msg->i.id == -1) {
         status = tty_claim(sep, 0);
         if (status != EOK)
@@ -338,34 +454,23 @@ static int session_tcsetsid(ioserv_context_t *ctp, proc_session_t *msg)
         goto finish;
     }
 
-    if (connect_server_info(ctp->info.pid, (uint64_t) msg->i.id,
-                            &io_openfd.i.info) != msg->i.id) {
+    if (connect_server_info(ctp->info.pid, (uint64_t) msg->i.id, &info) !=
+        msg->i.id) {
         status = EBADF;
         goto done;
     }
-    status = tty_claim(sep, io_openfd.i.info.pid);
+    probe.sep = sep;
+    probe.uid = cred.cred.euid;
+    status = tty_probe(ctp, &probe, &info, msg->i.id);
     if (status != EOK)
         goto done;
-    fd = connect_attach(io_openfd.i.info.nd, io_openfd.i.info.pid,
-                        io_openfd.i.info.chid, 0, 0);
-    if (fd == -1) {
-        status = errno;
-        goto finish;
-    }
-    /* send the openfd message (no share flags) */
-    io_openfd.i.type = _IO_OPENFD;
-    io_openfd.i.combine_len = sizeof io_openfd.i;
-    io_openfd.i.ioflag = _IO_FLAG_RD | _IO_FLAG_WR;
-    io_openfd.i.sflag = 0;
-    io_openfd.i.xtype = _IO_OPENFD_NONE;
-    io_openfd.i.info.nd = ctp->info.srcnd;
-    io_openfd.i.info.pid = ctp->info.pid;
-    io_openfd.i.info.coid = msg->i.id;
-
-    /* ipc-send: roottask-fsio -> romfs,lkl-fsd,dev-nvme,pipe */
-    if (msg_sendnc(fd, &io_openfd.i, sizeof io_openfd.i, 0, 0) == -1) {
-        status = errno;
-        connect_detach_r((uint64_t) fd);
+    status = tty_claim(sep, info.pid);
+    if (status != EOK)
+        goto done;
+    /* Again, now that nothing else can bind or take the terminal. */
+    fd = tty_openfd(ctp, &info, msg->i.id, _IO_FLAG_RD | _IO_FLAG_WR);
+    if (fd < 0) {
+        status = -fd;
         goto finish;
     }
 
@@ -406,8 +511,15 @@ finish:
 done:
     proc_thread_pool_reserve_done();
 unref:
-    if (sep)
+    if (sep) {
+        /* Dropping the last link may free sep, and may ask the server to let
+         * the terminal go: the user stays charged for that, the session no
+         * longer.
+         */
+        tty_probe_forget(&probe);
         proc_session_unref(sep);
+    }
+    tty_probe_end(&probe);
     return status;
 }
 
@@ -474,20 +586,44 @@ static bool session_leader_ending(session_t *sep)
            (qinfo.flags & (RTMUX_FLG_PROC_TERMING | RTMUX_FLG_PROC_ZOMBIE));
 }
 
+/* Move the terminal behind fd, which no session has bound, to a new generation
+ * all the same: what an earlier binding left open on it, or a release that
+ * failed with nothing left to retry from, ends here. The terminal of server is
+ * reserved meanwhile. Called with tty_bind_mutex held, which it drops, and a
+ * spare worker reserved. Consumes fd. 0 or an errno.
+ */
+static int tty_revoke_unbound(pid_t server, int fd)
+{
+    session_t hold = {
+        .links = 1, .fd = -1, .tty_server = server, .tty_changing = true};
+    int err;
+
+    hold.tty_next = tty_sessions;
+    tty_sessions = &hold;
+    pthread_mutex_unlock(&tty_bind_mutex);
+    err = tty_release(fd, true, true);
+    if (err != 0)
+        close(fd);
+    tty_finish(&hold);
+    return err;
+}
+
 /* TTY_REVOKE: take the terminal on the caller's descriptor id from the session
- * that holds it, if one does, so that a new session can have it. Root only. A
+ * that holds it, if one does, and move it to a new generation, so that a new
+ * session can have it and nothing opened before can read it. Root only. A
  * living session is not signalled: it is the caller's own as often as not
  * (getty under init). One whose leader is ending is hung up as its exit would,
  * since a wait for the leader can return before that exit got here. EBUSY while
- * a binding of that terminal is changing.
+ * a binding of that terminal is changing. EIO for a descriptor that an ended
+ * binding left behind.
  */
 static int session_tty_revoke(ioserv_context_t *ctp, proc_session_t *msg)
 {
     struct _server_info info;
     session_t *sep;
-    uint32_t links;
+    uint32_t links = 0;
     pid_t ended = 0;
-    int status;
+    int fd, status;
 
     if (!proc_isaccess(0, &ctp->info))
         return EPERM;
@@ -497,41 +633,48 @@ static int session_tty_revoke(ioserv_context_t *ctp, proc_session_t *msg)
     if (proc_thread_pool_reserve() != 0)
         return EAGAIN;
 
+    fd = tty_openfd(ctp, &info, msg->i.id, 0);
+    if (fd < 0) {
+        status = -fd;
+        goto done;
+    }
+
     pthread_mutex_lock(&tty_bind_mutex);
     for (sep = tty_sessions; sep && sep->tty_server != info.pid;
          sep = sep->tty_next)
         ;
     if (!sep) {
-        pthread_mutex_unlock(&tty_bind_mutex);
-        proc_thread_pool_reserve_done();
-        return EOK;
+        status = tty_revoke_unbound(info.pid, fd);
+        goto done;
     }
 
     /* A listed session is not freed while the lock is held, but its last link
      * may be gone: then it is letting the terminal go itself.
      */
-    links = __atomic_load_n(&sep->links, __ATOMIC_RELAXED);
-    while (links &&
-           !__atomic_compare_exchange_n(&sep->links, &links, links + 1, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        ;
-    if (!links || sep->tty_changing) {
-        pthread_mutex_unlock(&tty_bind_mutex);
-        if (links)
-            proc_session_unref(sep);
-        proc_thread_pool_reserve_done();
-        return EBUSY;
+    if (!sep->tty_changing) {
+        links = __atomic_load_n(&sep->links, __ATOMIC_RELAXED);
+        while (links && !__atomic_compare_exchange_n(
+                            &sep->links, &links, links + 1, false,
+                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            ;
     }
-    sep->tty_changing = true;
+    if (links)
+        sep->tty_changing = true;
     pthread_mutex_unlock(&tty_bind_mutex);
+    close(fd);
+    if (!links) {
+        status = EBUSY;
+        goto done;
+    }
 
     if (session_leader_ending(sep)) {
         session_set_dead(sep);
         ended = sep->leader;
     }
     status = session_take_tty(sep, ended, true);
-    proc_thread_pool_reserve_done();
     proc_session_unref(sep);
+done:
+    proc_thread_pool_reserve_done();
     return status;
 }
 

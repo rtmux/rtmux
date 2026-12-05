@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/iomsg.h>
 #include <sys/ioserv-tty.h>
 #include <sys/poll.h>
 #include <sys/procfs.h>
@@ -39,6 +40,7 @@
 #define OWNER_UID 1000
 #define OTHER_UID 1001
 #define CONSOLE_DEV "/dev/text"
+#define TTY_USER_REQUESTS 8 /* roottask's TTY_PROBES_MAX */
 
 /* The descriptors the session fixture hands down. */
 enum {
@@ -75,7 +77,7 @@ static int set_owner_errno(int fd)
     return devctl(fd, DEVCTL_TTY_SET_OWNER, &owner, sizeof owner, NULL);
 }
 
-static int revoke(int fd)
+int tty_revoke(int fd)
 {
     proc_session_t msg;
 
@@ -89,6 +91,17 @@ static int revoke(int fd)
 static int become(uid_t uid)
 {
     return setgid((gid_t) uid) != 0 || setuid(uid) != 0 ? -1 : 0;
+}
+
+/* getty run by a user, with the line it is handed as its input. */
+static int user_getty(void)
+{
+    char *argv[] = {"getty", NULL};
+
+    if (dup2(FD_TERMINAL, STDIN_FILENO) < 0 || become(OWNER_UID) != 0)
+        return 2;
+    (void) execv("/sbin/getty", argv);
+    return 3;
 }
 
 static int read_ready(int fd)
@@ -130,7 +143,7 @@ static int stranger(const char *dev, uid_t uid)
         return 11;
     if (set_owner_errno(fd) != EPERM)
         return 12;
-    if (revoke(fd) != EPERM)
+    if (tty_revoke(fd) != EPERM)
         return 13;
     return 0;
 }
@@ -351,6 +364,254 @@ static int rebinder(void)
 {
     report('B', 0, err_of(tcsetsid(FD_TERMINAL, getpid())));
     return 0;
+}
+
+/* A session of another user asking, over and over, for what it cannot have: a
+ * terminal that is none, and one open for writing only. Runs until killed, and
+ * reports the first answer that is not the refusal.
+ */
+static int noise(const char *dev)
+{
+    int none, line, none_err, line_err, told = 0;
+
+    if (become(OTHER_UID) != 0 || (none = open("/dev/null", O_RDWR)) < 0 ||
+        (line = open(dev, O_WRONLY | O_NOCTTY)) < 0)
+        return 1;
+    report('r', 'n', 0);
+    for (;;) {
+        none_err = err_of(tcsetsid(none, getpid()));
+        line_err = err_of(tcsetsid(line, getpid()));
+        if (!told && (none_err != ENOTTY || line_err != EACCES)) {
+            report('n', none_err, line_err);
+            told = 1;
+        }
+    }
+}
+
+/* A session taking the line and letting it go, again and again. */
+static int binder(const char *dev)
+{
+    int fd = open(dev, O_RDWR | O_NOCTTY), failed = 0, err = 0;
+
+    if (fd < 0) {
+        report('b', -1, errno);
+        return 1;
+    }
+    for (int i = 0; i < 300; i++) {
+        if (tcsetsid(fd, getpid()) != 0 || tcsetsid(-1, getpid()) != 0) {
+            failed++;
+            err = errno;
+        }
+    }
+    report('b', failed, err);
+    return 0;
+}
+
+/* A session holding the line until it is told to let it go. */
+static int line_holder(void)
+{
+    char go;
+
+    report('r', 'h', err_of(tcsetsid(FD_TERMINAL, getpid())));
+    (void) !read(FD_LEADER, &go, 1);
+    report('g', 0, err_of(tcsetsid(-1, getpid())));
+    (void) !read(FD_LEADER, &go, 1);
+    return 0;
+}
+
+/* A thread asking for a terminal whose server never answers. */
+static void *ask_nobody(void *p)
+{
+    (void) tcsetsid(*(const int *) p, getpid());
+    return NULL;
+}
+
+/* A session asking about a descriptor of a server that does not answer: this
+ * process. While it has the line it is refused without asking. Without one it
+ * asks, and while that question is out it is not held up itself.
+ */
+static int stuck(void)
+{
+    int chid = channel_create(0), fd, rcvid;
+    char buf[256], go;
+    pthread_t th;
+
+    if (chid < 0 || (fd = connect_attach(0, 0, chid, 0, 0)) < 0)
+        return 1;
+    report('r', 's', err_of(tcsetsid(FD_TERMINAL, getpid())));
+    report('k', 0, err_of(tcsetsid(fd, getpid())));
+    if (tcsetsid(-1, getpid()) != 0 ||
+        pthread_create(&th, NULL, ask_nobody, &fd) != 0)
+        return 2;
+    do
+        rcvid = msg_receive(chid, buf, sizeof buf, NULL);
+    while (rcvid == 0); /* until the question is here */
+    if (rcvid < 0)
+        return 3;
+    report('d', 0, err_of(tcsetsid(-1, getpid())));
+    (void) !read(FD_LEADER, &go, 1);
+    (void) msg_error(rcvid, ENOSYS);
+    (void) pthread_join(th, NULL);
+    (void) channel_destroy(chid);
+    return 0;
+}
+
+/* A server that answers the questions about a descriptor of its own, and stops
+ * when asked to bind it.
+ */
+struct late {
+    int chid, fd;
+    int err; /* of the request */
+    pthread_t th;
+};
+
+/* What a request's thread sends when it is over: no I/O message. */
+#define LATE_OVER 0x7fffu
+
+static void *ask_late(void *p)
+{
+    struct late *l = p;
+    uint16_t over = LATE_OVER;
+
+    l->err = err_of(tcsetsid(l->fd, getpid()));
+    (void) msg_send(l->fd, &over, sizeof over, NULL, 0);
+    return NULL;
+}
+
+/* Serve l until the next question about a descriptor or the binding of it, which
+ * is returned, or until a request is over, when 0 is. When neither comes this process, a role of
+ * its own, ends.
+ */
+static int late_question(struct late *l)
+{
+    static const char none[sizeof(io_devctl_t)];
+    union {
+        uint16_t type;
+        struct _io_devctl devctl;
+        char bytes[256];
+    } m;
+
+    for (;;) {
+        int rcvid;
+
+        test_receive_within(5000000000ULL);
+        rcvid = msg_receive(l->chid, &m, sizeof m, NULL);
+        if (rcvid < 0)
+            _exit(9);
+        if (rcvid == 0)
+            continue;
+        if (m.type == _IO_OPENFD ||
+            (m.type == _IO_DEVCTL &&
+             m.devctl.devctl_cmd == (uint32_t) DEVCTL_TTY_SET_SID))
+            return rcvid;
+        (void) msg_reply(rcvid, 0, none, sizeof none);
+        if (m.type == LATE_OVER)
+            return 0;
+    }
+}
+
+/* Make a request that gets as far as the binding: the check of the descriptor
+ * and the open that follows are answered, and the binding is held, in *held.
+ */
+static int late_hold(struct late *l, int *held)
+{
+    int rcvid;
+
+    if ((l->chid = channel_create(0)) < 0 ||
+        (l->fd = connect_attach(0, 0, l->chid, 0, 0)) < 0 ||
+        pthread_create(&l->th, NULL, ask_late, l) != 0 ||
+        (rcvid = late_question(l)) <= 0 || msg_reply(rcvid, 0, NULL, 0) != 0 ||
+        (rcvid = late_question(l)) <= 0 || msg_reply(rcvid, 0, NULL, 0) != 0 ||
+        (*held = late_question(l)) <= 0)
+        return -1;
+    return 0;
+}
+
+static void late_let_go(struct late *l, int held)
+{
+    (void) msg_error(held, ENOSYS);
+    (void) late_question(l);
+    (void) pthread_join(l->th, NULL);
+}
+
+/* Ask again, as the same session: the errno, with *asked saying whether the
+ * server was asked, which then refuses.
+ */
+static int late_again(struct late *l, int *asked)
+{
+    struct late again = *l;
+    int rcvid;
+
+    if (pthread_create(&again.th, NULL, ask_late, &again) != 0)
+        return -1;
+    rcvid = late_question(&again);
+    *asked = rcvid > 0;
+    if (rcvid > 0)
+        late_let_go(&again, rcvid);
+    else
+        (void) pthread_join(again.th, NULL);
+    return again.err;
+}
+
+/* A session whose server answers the opens of its descriptor and stops at the
+ * binding: it still has that request under way, so another is refused without
+ * the server being asked. 0, or the number of the first check that failed.
+ */
+static int late_server(void)
+{
+    struct late l = {0};
+    int held, asked = 1, err;
+
+    if (late_hold(&l, &held) != 0)
+        return 1;
+    err = late_again(&l, &asked);
+    if (asked || err != EBUSY)
+        return 2;
+    late_let_go(&l, held);
+    if (l.err != ENOSYS)
+        return 3;
+    /* Over, so the next is asked about. */
+    err = late_again(&l, &asked);
+    if (!asked || err != ENOSYS)
+        return 4;
+    (void) channel_destroy(l.chid);
+    return 0;
+}
+
+/* A user's session with a request under way at its server's binding, until it
+ * is told to give up.
+ */
+static int late_holder(void)
+{
+    struct late l = {0};
+    int held;
+    char go;
+
+    if (become(OTHER_UID) != 0 || late_hold(&l, &held) != 0) {
+        report('r', 'w', EIO);
+        return 1;
+    }
+    report('r', 'w', 0);
+    (void) !read(FD_LEADER, &go, 1);
+    late_let_go(&l, held);
+    return 0;
+}
+
+/* One more session of that user: refused without its server being asked, or,
+ * with room, asked about.
+ */
+static int late_one_more(int room)
+{
+    struct late l = {0};
+    int asked = 0, err;
+
+    if (become(OTHER_UID) != 0 || (l.chid = channel_create(0)) < 0 ||
+        (l.fd = connect_attach(0, 0, l.chid, 0, 0)) < 0)
+        return 1;
+    err = late_again(&l, &asked);
+    if (asked != room)
+        return 2;
+    return err != (room ? ENOSYS : EAGAIN) ? 3 : 0;
 }
 
 /* Session member: a background process that outlives its session's leader. Each
@@ -586,6 +847,31 @@ static void left_over_checks(int fd, int left, char go, const char *when)
     check(expect(fd, 'd', &f, 15000), name, NULL);
 }
 
+/* The child ends with status 0 within ten seconds, or is killed. */
+static void check_ends(pid_t pid, const char *name)
+{
+    int status = 0;
+    pid_t got = 0;
+    char why[48];
+
+    if (pid <= 0) {
+        test_fail(name, "it did not start");
+        return;
+    }
+    for (int i = 0; i < 1000 && got == 0; i++) {
+        got = waitpid(pid, &status, WNOHANG);
+        if (got == 0)
+            sleep_ms(10);
+    }
+    if (got == 0) {
+        (void) kill(pid, SIGKILL);
+        (void) waitpid(pid, &status, 0);
+    }
+    snprintf(why, sizeof why, "reaped %d status 0x%x", (int) got, status);
+    check(got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, name,
+          why);
+}
+
 /* The line's owner becomes uid. A wait for a leader can return while its exit
  * is still under way, so the change is waited for.
  */
@@ -670,6 +956,202 @@ out:
         close(fd);
 }
 
+/* A user's getty, which may never take a line, ends instead of trying on. */
+static void check_user_getty(const char *dev)
+{
+    int fd = open(dev, O_RDWR | O_NOCTTY);
+    int status = 0;
+    pid_t pid, got = 0;
+    char why[48];
+
+    pid = fd < 0 ? -1 : spawn_role("--tty-user-getty", NULL, fd, NULL, 0);
+    if (pid < 0) {
+        test_fail("tty_session a user's getty", strerror(errno));
+    } else {
+        for (int i = 0; i < 1000 && got == 0; i++) {
+            got = waitpid(pid, &status, WNOHANG);
+            if (got == 0)
+                sleep_ms(10);
+        }
+        if (got == 0) {
+            (void) kill(pid, SIGKILL);
+            (void) waitpid(pid, &status, 0);
+        }
+        snprintf(why, sizeof why, "reaped %d status 0x%x", (int) got, status);
+        check(got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 1,
+              "tty_session a user's getty ends", why);
+    }
+    if (fd >= 0)
+        close(fd);
+}
+
+/* Root takes a line no session holds: what was open on it before is as dead as
+ * after a logout.
+ */
+static void check_unbound_revoke(const char *dev)
+{
+    int old = open(dev, O_RDWR | O_NOCTTY);
+    int mine = open(dev, O_RDWR | O_NOCTTY);
+    int none = open("/dev/null", O_RDWR);
+    int fresh = -1, err;
+    struct termios t;
+
+    if (old < 0 || mine < 0 || none < 0) {
+        test_fail("tty_session unbound revoke setup", strerror(errno));
+        goto out;
+    }
+    err = tty_revoke(mine);
+    check(err == 0, "tty_session root takes an unbound line", strerror(err));
+    err = err_of(tcflush(old, TCIFLUSH));
+    check(err == EIO, "tty_session what was open on it can no longer control it",
+          strerror(err));
+    fresh = open(dev, O_RDWR | O_NOCTTY);
+    check(fresh >= 0 && tcgetattr(fresh, &t) == 0,
+          "tty_session the line opens anew", strerror(errno));
+    err = tty_revoke(none);
+    check(err == ENOTTY, "tty_session there is no taking what is no terminal",
+          strerror(err));
+out:
+    if (old >= 0)
+        close(old);
+    if (mine >= 0)
+        close(mine);
+    if (none >= 0)
+        close(none);
+    if (fresh >= 0)
+        close(fresh);
+}
+
+/* A slow server asked about does not keep the asking session, or its terminal,
+ * waiting.
+ */
+static void check_stuck_question(const char *dev, const int *rep)
+{
+    struct finding f;
+    int word[2];
+    int fd = open(dev, O_RDWR | O_NOCTTY);
+    pid_t pid;
+
+    nfound = 0;
+    memset(taken, 0, sizeof taken);
+    if (fd < 0 || high_pipe(word) != 0) {
+        test_fail("tty_session stuck question setup", strerror(errno));
+        return;
+    }
+    pid = spawn_role("--tty-stuck", NULL, fd,
+                     (int[]) {rep[1], word[0], word[0]}, POSIX_SPAWN_SETSID);
+    if (pid < 0 || !expect(rep[0], 'r', &f, 10000) || f.err != 0) {
+        test_fail("tty_session stuck question setup", "nobody holds the line");
+    } else {
+        expect_errno(rep[0], 'k', EPERM, EPERM,
+                     "tty_session a session with a line asks about no other");
+        expect_errno(rep[0], 'd', 0, 0,
+                     "tty_session a question out holds its session up in nothing");
+    }
+    (void) !write(word[1], "q", 1);
+    if (pid > 0)
+        check_ends(pid, "tty_session the asking session ends");
+    close(word[0]);
+    close(word[1]);
+    close(fd);
+}
+
+/* Requests that can only fail hold up nobody who may have the line. */
+static void check_refused_requests(const char *dev, const int *rep)
+{
+    pid_t noisy[3];
+    struct finding f;
+    char why[64];
+    int ready = 1;
+
+    nfound = 0;
+    memset(taken, 0, sizeof taken);
+    for (int i = 0; i < 3; i++) {
+        noisy[i] = spawn_role("--tty-noise", dev, -1,
+                              (int[]) {rep[1], rep[0], rep[0]},
+                              POSIX_SPAWN_SETSID);
+        ready &= noisy[i] > 0 && expect_ready(rep[0], 1);
+    }
+    if (!ready) {
+        test_fail("tty_session refused requests", "the fixture did not start");
+    } else {
+        pid_t pid = spawn_role("--tty-binder", dev, -1,
+                               (int[]) {rep[1], rep[0], rep[0]},
+                               POSIX_SPAWN_SETSID);
+
+        if (pid > 0 && expect(rep[0], 'b', &f, 120000)) {
+            snprintf(why, sizeof why, "%d of 300 failed, errno %d", f.value,
+                     f.err);
+            check(f.value == 0,
+                  "tty_session requests that must fail hold nobody up", why);
+            check_exit(pid, "tty_session the binder ends");
+        } else {
+            test_fail("tty_session requests that must fail hold nobody up",
+                      "no answer");
+            if (pid > 0) {
+                (void) kill(pid, SIGKILL);
+                (void) waitpid(pid, NULL, 0);
+            }
+        }
+        if (expect(rep[0], 'n', &f, 500)) {
+            snprintf(why, sizeof why, "errno %d and %d", f.value, f.err);
+            test_fail("tty_session no terminal ENOTTY, write-only EACCES", why);
+        } else {
+            test_ok("tty_session no terminal ENOTTY, write-only EACCES");
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        if (noisy[i] > 0) {
+            (void) kill(noisy[i], SIGKILL);
+            (void) waitpid(noisy[i], NULL, 0);
+        }
+    }
+}
+
+/* As many requests as one user may have under way, each past the check of its
+ * descriptor: they stay counted.
+ */
+static void check_late_servers(const int *rep)
+{
+    pid_t held[TTY_USER_REQUESTS];
+    struct finding f;
+    int word[2], ready = 1, n;
+
+    nfound = 0;
+    memset(taken, 0, sizeof taken);
+    if (high_pipe(word) != 0) {
+        test_fail("tty_session a user's requests setup", strerror(errno));
+        return;
+    }
+    for (n = 0; n < TTY_USER_REQUESTS && ready; n++) {
+        held[n] = spawn_role("--tty-late-holder", NULL, -1,
+                             (int[]) {rep[1], word[0], word[0]},
+                             POSIX_SPAWN_SETSID);
+        ready = held[n] > 0 && expect(rep[0], 'r', &f, 20000) && f.err == 0;
+    }
+    if (ready) {
+        check_ends(spawn_role("--tty-late-one-more", NULL, -1, NULL,
+                              POSIX_SPAWN_SETSID),
+                   "tty_session a user's requests stay counted");
+        check_ends(spawn_role("--tty-late-server", NULL, -1, NULL,
+                              POSIX_SPAWN_SETSID),
+                   "tty_session another user is still asked about");
+    } else
+        test_fail("tty_session a user's requests stay counted",
+                  "the fixture did not start");
+    for (int i = 0; i < n; i++)
+        (void) !write(word[1], "q", 1);
+    for (int i = 0; i < n; i++) {
+        if (held[i] > 0)
+            check_ends(held[i], "tty_session a held request ends");
+    }
+    check_ends(spawn_role("--tty-late-room", NULL, -1, NULL,
+                          POSIX_SPAWN_SETSID),
+               "tty_session a user's requests are given back");
+    close(word[0]);
+    close(word[1]);
+}
+
 /* Two logins of one user on dev, one after the other, with what the first left
  * behind watched across both. inject types a byte on the terminal. The caller's
  * session loses the terminal if it had it.
@@ -691,7 +1173,7 @@ void test_tty_session(const char *dev, void (*inject)(int))
         test_fail("tty_session open", strerror(errno));
         return;
     }
-    err = revoke(fd);
+    err = tty_revoke(fd);
     check(err == 0, "tty_session root takes the line over", strerror(err));
     close(fd);
     expect_owner(dev, 0, "tty_session a line nobody holds is root's");
@@ -759,6 +1241,14 @@ void test_tty_session(const char *dev, void (*inject)(int))
     log_out(second, word2[1], "tty_session second logout");
     expect_owner(dev, 0, "tty_session the line is root's after both");
     check_dropping_reader(dev, rep, inject);
+    check_unbound_revoke(dev);
+    check_user_getty(dev);
+    check_refused_requests(dev, rep);
+    check_stuck_question(dev, rep);
+    check_ends(spawn_role("--tty-late-server", NULL, -1, NULL,
+                          POSIX_SPAWN_SETSID),
+               "tty_session a request under way stays counted");
+    check_late_servers(rep);
 out:
     (void) !write(left[1], "q", 1);
     for (int i = 0; i < 2; i++) {
@@ -777,24 +1267,121 @@ out:
     }
 }
 
+/* Pass on what login writes to out until it has read the password, which it
+ * ends with a newline after its prompt. Returns 0 at end of file.
+ */
+static int pass_until_password(int out)
+{
+    static const char prompt[] = "Password: ";
+    size_t seen = 0;
+    char c;
+
+    while (read(out, &c, 1) == 1) {
+        (void) !write(STDOUT_FILENO, &c, 1);
+        if (seen == sizeof prompt - 1) {
+            if (c == '\n')
+                return 1;
+        } else if (c == prompt[seen]) {
+            seen++;
+        } else {
+            seen = c == prompt[0];
+        }
+    }
+    return 0;
+}
+
+/* Pass on what comes from out until pid ends, and return its wait status. */
+static int pass_until_exit(pid_t pid, int out)
+{
+    struct pollfd p = {.fd = out, .events = POLLIN};
+    int status = -1, ended = 0;
+    char c;
+
+    for (;;) {
+        if (poll(&p, 1, ended ? 0 : 10) == 1 && read(out, &c, 1) == 1)
+            (void) !write(STDOUT_FILENO, &c, 1);
+        else if (ended)
+            return status;
+        else
+            ended = waitpid(pid, &status, WNOHANG) != 0;
+    }
+}
+
+/* login in a session of its own with in as its terminal and, unless err is -1,
+ * err for what it complains and prompts on. Returns its pid, or -1.
+ */
+static pid_t spawn_login(int in, int err)
+{
+    char *argv[] = {"login", "root", NULL};
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t attr;
+    pid_t pid = -1;
+
+    if (posix_spawn_file_actions_init(&fa) != 0 ||
+        posix_spawnattr_init(&attr) != 0 ||
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID) != 0 ||
+        posix_spawn_file_actions_adddup2(&fa, in, STDIN_FILENO) != 0 ||
+        (err != -1 &&
+         posix_spawn_file_actions_adddup2(&fa, err, STDERR_FILENO) != 0) ||
+        posix_spawn(&pid, "/bin/login", &fa, &attr, argv, NULL) != 0)
+        pid = -1;
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+    return pid;
+}
+
 /* From a shell of a login: start a login in a session of its own while the line
  * is this session's. It cannot take the line, so it must end there. The harness
  * types the password.
  */
 static int held_login(void)
 {
-    char *argv[] = {"login", "root", NULL};
-    posix_spawnattr_t attr;
-    int status = 0, err;
-    pid_t pid;
+    pid_t pid = spawn_login(STDIN_FILENO, -1);
+    int status = 0;
 
-    if (posix_spawnattr_init(&attr) != 0 ||
-        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID) != 0)
-        return 2;
-    err = posix_spawn(&pid, "/bin/login", NULL, &attr, argv, NULL);
-    if (err || waitpid(pid, &status, 0) != pid)
+    if (pid < 0 || waitpid(pid, &status, 0) != pid)
         return 2;
     printf("tty-held-login: status %d\n",
+           WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return 0;
+}
+
+/* From a shell of a root login: take the console from that login, have another
+ * session hold it while a login asks for the password, and let go three seconds
+ * after: login must have waited. The harness types the password.
+ */
+static int waiting_login(void)
+{
+    int rep[2], word[2], out[2], fd, status = 0;
+    struct finding f;
+    pid_t holder, pid;
+
+    if (tty_revoke(STDIN_FILENO) != 0 ||
+        (fd = open(CONSOLE_DEV, O_RDWR | O_NOCTTY)) < 0 || high_pipe(rep) != 0 ||
+        high_pipe(word) != 0 || high_pipe(out) != 0)
+        return 2;
+    holder = spawn_role("--tty-holder", NULL, fd,
+                        (int[]) {rep[1], word[0], word[0]}, POSIX_SPAWN_SETSID);
+    if (holder < 0 || read(rep[0], &f, sizeof f) != sizeof f || f.err != 0)
+        return 3;
+    pid = spawn_login(fd, out[1]);
+    close(out[1]);
+    if (pid < 0 || !pass_until_password(out[0]))
+        return 4;
+    sleep_ms(3000); /* it checks the password before it asks for the line */
+    if (waitpid(pid, &status, WNOHANG) != 0) {
+        printf("tty-waiting-login: ended while the line was held\n");
+        return 5;
+    }
+    if (write(word[1], "g", 1) != 1 ||
+        read(rep[0], &f, sizeof f) != sizeof f || f.err != 0)
+        return 6;
+    printf("tty-waiting-login: the line is free\n");
+    fflush(stdout);
+    status = pass_until_exit(pid, out[0]);
+    (void) !write(word[1], "q", 1);
+    (void) waitpid(holder, NULL, 0);
+    printf("tty-waiting-login: status %d\n",
            WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     return 0;
 }
@@ -857,14 +1444,34 @@ int tty_owner_role(int argc, char **argv)
         return hup_catcher();
     if (!strcmp(role, "--tty-leftover"))
         return left_over();
+    if (!strcmp(role, "--tty-user-getty"))
+        return user_getty();
     if (!strcmp(role, "--tty-rebind"))
         return rebinder();
+    if (!strcmp(role, "--tty-noise"))
+        return noise(arg);
+    if (!strcmp(role, "--tty-binder"))
+        return binder(arg);
+    if (!strcmp(role, "--tty-stuck"))
+        return stuck();
+    if (!strcmp(role, "--tty-late-server"))
+        return late_server();
+    if (!strcmp(role, "--tty-late-holder"))
+        return late_holder();
+    if (!strcmp(role, "--tty-late-one-more"))
+        return late_one_more(0);
+    if (!strcmp(role, "--tty-late-room"))
+        return late_one_more(1);
+    if (!strcmp(role, "--tty-holder"))
+        return line_holder();
     if (!strcmp(role, "--tty-login1"))
         return leader(arg, OWNER_UID, 1 | 2 | 8);
     if (!strcmp(role, "--tty-login2"))
         return leader(arg, OWNER_UID, 4);
     if (!strcmp(role, "--tty-held-login"))
         return held_login();
+    if (!strcmp(role, "--tty-waiting-login"))
+        return waiting_login();
     if (!strcmp(role, "--tty-console-left-over"))
         return console_left_over();
     return -1;

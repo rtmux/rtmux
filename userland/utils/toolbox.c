@@ -1026,6 +1026,24 @@ static char *login_argv0(const char *shell)
     return out;
 }
 
+/* Bind (fd) or let go (-1) the terminal of the session login leads, waiting a
+ * few seconds out what passes, as another request for the terminal under way.
+ * 0, or -1 and errno.
+ */
+static int login_tcsetsid(int fd)
+{
+    static const struct timespec nap = {.tv_nsec = 10000000};
+
+    for (int tries = 0;; tries++) {
+        if (tcsetsid(fd, getpid()) == 0)
+            return 0;
+        if ((errno != EPERM && errno != EBUSY && errno != EAGAIN) ||
+            tries == 500)
+            return -1;
+        (void) nanosleep(&nap, NULL);
+    }
+}
+
 static int applet_login(int argc, char **argv)
 {
     char name[LOGIN_NAME_MAX + 1] = "";
@@ -1089,11 +1107,27 @@ static int applet_login(int argc, char **argv)
     if (chdir(pw->pw_dir) != 0)
         chdir("/");
 
+    /* A login inside a session leaves the terminal with that session, and a
+     * user it is not held for could not read it.
+     */
+    {
+        struct stat line;
+
+        if (!handoff && pw->pw_uid != 0 && isatty(STDIN_FILENO) > 0 &&
+            fstat(STDIN_FILENO, &line) == 0 && line.st_uid != pw->pw_uid) {
+            fprintf(stderr,
+                    "login: this terminal belongs to another user's session; "
+                    "log %s in at a login: prompt\n",
+                    pw->pw_name);
+            return 1;
+        }
+    }
+
     /* A terminal the session already has is let go while still root, and taken
      * again below as the user's.
      */
     if (handoff && tcgetsid(STDIN_FILENO) == getpid() &&
-        tcsetsid(-1, getpid()) != 0) {
+        login_tcsetsid(-1) != 0) {
         perror("login: cannot let the terminal go");
         return 1;
     }
@@ -1110,7 +1144,7 @@ static int applet_login(int argc, char **argv)
     /* The terminal's holder is the session leader's user, so it is taken now.
      * Without it the login ends: it never goes on in a session without one.
      */
-    if (handoff && tcsetsid(STDIN_FILENO, getpid()) != 0) {
+    if (handoff && login_tcsetsid(STDIN_FILENO) != 0) {
         perror("login: cannot take the terminal");
         return 1;
     }

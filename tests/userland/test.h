@@ -89,6 +89,8 @@ void test_serial_unblock(void);
 int tty_reader_parked(pid_t pid, int tty, int coid, long ms);
 void test_tty_owner(void);
 void test_tty_session(const char *dev, void (*inject_byte)(int));
+/* Ask roottask to take the terminal on fd: 0 or an errno. */
+int tty_revoke(int fd);
 int tty_owner_role(int argc, char **argv);
 void test_tty_discipline(int fd, void (*inject_byte)(int));
 void test_serial_poll(void);
@@ -291,6 +293,7 @@ pid_t test_hold_spawn(const char *mode, int *hold);
 void test_hold_release(pid_t pid, int hold);
 int pgrp_debug_access(void);
 int pgrp_tty_other(void);
+int pgrp_tty_leave(void);
 int pgrp_exec_hold(void);
 void pgrp_exec_eacces(void);
 void test_exec(void);
