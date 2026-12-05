@@ -512,7 +512,8 @@ static int sysfs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
     struct sysfs_ocb *ocb = handle;
     struct dirent *dp = (struct dirent *) (void *) msg;
     size_t used = 0;
-    size_t max = msg->i.nbytes;
+    size_t max = min((size_t) msg->i.nbytes,
+                     (size_t) (ctp->msg_max_size - (unsigned) ctp->offset));
 
     while (ocb->pos < SYSFS_NENTRIES) {
         const char *name = sysfs_entries[ocb->pos].name;
@@ -520,8 +521,11 @@ static int sysfs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
         size_t reclen = offsetof(struct dirent, d_name) + nlen + 1;
         reclen = lib_align_up_size(reclen, 8);
 
-        if (used + reclen > max)
+        if (used + reclen > max) {
+            if (used == 0)
+                return EINVAL;
             break;
+        }
 
         struct dirent *de = (struct dirent *) ((char *) dp + used);
         de->d_ino = (ino_t) (ocb->pos + 2);
