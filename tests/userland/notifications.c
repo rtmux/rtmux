@@ -2821,6 +2821,11 @@ void test_notifications(void)
  */
 int inject_serve_start(struct inject_serve *k)
 {
+    return inject_serve_start_on(k, 0);
+}
+
+int inject_serve_start_on(struct inject_serve *k, unsigned runmask)
+{
     int in[2], out[2];
     posix_spawn_file_actions_t fa;
     char *argv[] = {"inject", "serve", NULL};
@@ -2842,9 +2847,18 @@ int inject_serve_start(struct inject_serve *k)
         rc = posix_spawn_file_actions_adddup2(&fa, in[0], 0);
         if (!rc)
             rc = posix_spawn_file_actions_adddup2(&fa, out[1], 1);
-        if (!rc)
+        if (!rc && !runmask)
             rc = posix_spawn(&k->pid, "/bin/inject", &fa, NULL, argv, NULL);
         posix_spawn_file_actions_destroy(&fa);
+    }
+    if (!rc && runmask) {
+        /* posix_spawn has no attribute for a run mask. */
+        struct inheritance inherit = {.flags = SPAWN_EXPLICIT_CPU,
+                                      .runmask = runmask};
+        int fd_map[] = {in[0], out[1], STDERR_FILENO};
+
+        k->pid = rtmux_spawn("/bin/inject", 3, fd_map, &inherit, argv, NULL);
+        rc = k->pid == -1 ? errno : 0;
     }
     close(in[0]);
     close(out[1]);

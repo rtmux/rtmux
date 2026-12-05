@@ -343,6 +343,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # A long message with a capability header is copied in steps, and its
     # receiver sees the header the kernel examined.
     stage suite --cap-step
+    # A capability must not be copied past the walk that revokes it in every
+    # process before its object is freed.
+    stage suite --cap-sweep
     # A debug attach with an undefined flag bit is refused after the capability
     # check and before the pid lookup, and leaves no debugger behind.
     stage suite --debug-attach-flags

@@ -136,7 +136,10 @@ Revocation is group-scoped and object-safe. Revoking a root handle revokes the
 handles delegated or transferred from it; independent roots to the same object
 remain independent. Every cap-bearing recycled object must revoke before free,
 and cross-process endpoint or global-channel capabilities must fan out revoke by
-object pointer before the soul can be reused.
+object pointer before the soul can be reused. The fan-out revokes one table at a
+time, so a transfer of a capability naming that object fails `ESTALE` in the cap
+table for as long as the walk runs, and no copy can pass into a table the walk
+has already done.
 
 POSIX fds remain small process-local `int` indexes. They may refer to
 capability-backed connections, but the fd value is not itself a global

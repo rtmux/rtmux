@@ -194,6 +194,7 @@ static const struct toolbox_applet applets[] = {
      "xfer-trace PID | xfer-stats N | "
      "stall-claim-held PID MS | stall-force-claimed PID MS | "
      "stall-cap-peek PID TID | stall-send-pick PID TID | "
+     "stall-cap-sweep PID TID MS | "
      "grant-cap PID ipc|pa|debug|process | net-cred PID COID | "
      "net-vthread PID VTID | remote-reach MASK [reset] | "
      "pte-superpage PID VA | "
@@ -3913,6 +3914,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_THREAD_COUNTED] = "thread-counted",
             [STALL_IRQ_MARK] = "irq-mark",
             [STALL_REMOTE_PIN] = "remote-pin",
+            [STALL_CAP_SWEEP] = "cap-sweep",
             [INJECT_SITE_TURNSTILE] = "turnstile",
             [INJECT_SITE_REPLY_DETACHED] = "reply-detached",
             [INJECT_SITE_SNAPSHOT_RELEASED] = "snapshot-released",
@@ -4035,6 +4037,9 @@ static int applet_inject(int argc, char **argv)
         rc = inject_call(INJECT_OP_CRASH, 0, 0);
     } else if (argc == 4 && !strcmp(argv[1], "stall-cap-peek")) {
         return inject_tid_arm(INJECT_OP_STALL_CAP_PEEK, argv[2], argv[3], NULL);
+    } else if (argc == 5 && !strcmp(argv[1], "stall-cap-sweep")) {
+        return inject_tid_arm(INJECT_OP_STALL_CAP_SWEEP, argv[2], argv[3],
+                              argv[4]);
     } else if (argc == 4 && !strcmp(argv[1], "stall-send-pick")) {
         return inject_tid_arm(INJECT_OP_STALL_SEND_PICK, argv[2], argv[3],
                               NULL);

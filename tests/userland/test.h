@@ -117,6 +117,8 @@ struct inject_serve {
     int to, from;
 };
 int inject_serve_start(struct inject_serve *);
+/* The same helper, confined to the harts of runmask (0: any). */
+int inject_serve_start_on(struct inject_serve *, unsigned runmask);
 void inject_serve_send(struct inject_serve *, const char *line);
 bool inject_serve_line(struct inject_serve *, char *buf, size_t n);
 int inject_serve_cmd(struct inject_serve *, const char *fmt, ...);
@@ -163,6 +165,8 @@ int exit_unmap_child(void);
 int slow_reap_child(void);
 int test_xfer_resume(void);
 int test_cap_step(void);
+int test_cap_sweep(void);
+int cap_sweep_holder(const char *pid_arg, const char *chid_arg);
 int test_rcvid_reuse(void);
 int test_remote_ipc(void);
 void test_reply_fault(void);

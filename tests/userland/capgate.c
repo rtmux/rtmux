@@ -3590,3 +3590,301 @@ void test_capgate(void)
     test_dup_ambient_authority();
     test_procfs_foreign_reopen();
 }
+
+/* A revocation of every capability naming an object walks the capability tables
+ * one at a time, in process order. This process destroys a channel whose one
+ * connection a child holds a capability over, and the walk that frees the
+ * connection is held once it has been through this process's table, which comes
+ * before the child's. The child then sends the capability here: a copy that
+ * landed would be in a table the walk is done with, and would outlive the
+ * connection. The transfer must fail with ESTALE.
+ */
+#define CAPSWEEP_CHILDREN 16
+#define CAPSWEEP_PINDEX 0xfff /* the process table slot in a pid */
+#define CAPSWEEP_HOLD_MS "8000"
+/* The held walk keeps its hart. Nothing else of this test runs there, or it
+ * would wait for the hold to end.
+ */
+#define CAPSWEEP_HELD_MASK 2U
+
+enum capsweep_req_kind {
+    CAPSWEEP_REQ_GIVE = 1,
+    CAPSWEEP_REQ_CAP, /* a native request carrying a capability */
+    CAPSWEEP_REQ_PARK,
+    CAPSWEEP_REQ_RESULT,
+    CAPSWEEP_REQ_STOP,
+};
+
+struct capsweep {
+    int chid, xchid;
+    uint64_t cap;        /* over the connection to xchid */
+    atomic_int parked;   /* children waiting to be told what to do */
+    atomic_int sweeping; /* the walk is held */
+    atomic_int result;   /* the child's errno for its send then, plus one */
+    atomic_int go, done; /* the destroying thread */
+    int rcvids[CAPSWEEP_CHILDREN];
+    uint64_t during; /* the handle a send during the walk delivered */
+    int destroy_rc, destroy_err;
+};
+
+static void *capsweep_server(void *arg)
+{
+    struct capsweep *cs = arg;
+
+    for (;;) {
+        struct gate_req req;
+        struct _io_native_hdr out;
+        int rcvid = msg_receive(cs->chid, &req, sizeof req, NULL);
+        int n;
+
+        if (rcvid == -1)
+            return NULL;
+        if (rcvid == 0)
+            continue;
+        switch (req.kind) {
+        case CAPSWEEP_REQ_GIVE:
+            gate_native_hdr(&out, cs->cap);
+            (void) msg_reply(rcvid, 0, &out, sizeof out);
+            continue;
+        case CAPSWEEP_REQ_CAP:
+            if (atomic_load(&cs->sweeping))
+                cs->during = req.hdr.xfers[0].id;
+            break;
+        case CAPSWEEP_REQ_PARK:
+            n = atomic_load(&cs->parked);
+            if (n < CAPSWEEP_CHILDREN) {
+                cs->rcvids[n] = rcvid;
+                atomic_store(&cs->parked, n + 1);
+                continue;
+            }
+            break;
+        case CAPSWEEP_REQ_RESULT:
+            atomic_store(&cs->result, (int) req.zero + 1);
+            break;
+        case CAPSWEEP_REQ_STOP:
+            (void) msg_reply(rcvid, 0, NULL, 0);
+            return NULL;
+        }
+        (void) msg_reply(rcvid, 0, NULL, 0);
+    }
+}
+
+static int capsweep_call(int coid, uint32_t kind, uint32_t value, uint64_t cap)
+{
+    struct gate_req req;
+
+    memset(&req, 0, sizeof req);
+    if (kind == CAPSWEEP_REQ_CAP)
+        gate_native_hdr(&req.hdr, cap);
+    req.kind = kind;
+    req.zero = value;
+    return msg_send(coid, &req, sizeof req, NULL, 0);
+}
+
+/* syscall_testing --cap-sweep-holder <pid> <chid>: take the capability, show it
+ * transfers, and park. Told to proceed, send it again and report the errno.
+ */
+int cap_sweep_holder(const char *pid_arg, const char *chid_arg)
+{
+    struct _io_native_hdr hdr;
+    struct gate_req req;
+    int coid, rc;
+
+    /* A spawned process does not inherit the parent's mask. */
+    if (test_pin_mask(~CAPSWEEP_HELD_MASK) != 0)
+        return 15;
+    coid = connect_attach(0, (pid_t) strtol(pid_arg, NULL, 0),
+                          (int) strtol(chid_arg, NULL, 0), RTMUX_SIDE_CHANNEL,
+                          0);
+    if (coid == -1)
+        return 10;
+    memset(&req, 0, sizeof req);
+    req.kind = CAPSWEEP_REQ_GIVE;
+    memset(&hdr, 0, sizeof hdr);
+    if (thread_ctl(RTMUX_TCTL_NATIVE_REPLY, (void *) 1) != 0)
+        return 11;
+    rc = msg_send(coid, &req, sizeof req, &hdr, sizeof hdr);
+    (void) thread_ctl(RTMUX_TCTL_NATIVE_REPLY, (void *) 0);
+    if (rc != 0 || hdr.nxfers != 1 || hdr.xfers[0].id == 0)
+        return 12;
+    if (capsweep_call(coid, CAPSWEEP_REQ_CAP, 0, hdr.xfers[0].id) != 0)
+        return 13;
+    rc = capsweep_call(coid, CAPSWEEP_REQ_PARK, 0, 0);
+    if (rc == 1) {
+        rc = capsweep_call(coid, CAPSWEEP_REQ_CAP, 0, hdr.xfers[0].id);
+        rc = rc == 0 ? 0 : errno;
+        if (capsweep_call(coid, CAPSWEEP_REQ_RESULT, (uint32_t) rc, 0) != 0)
+            return 14;
+    }
+    (void) __connect_detach((uint64_t) coid);
+    return 0;
+}
+
+static void *capsweep_destroy(void *arg)
+{
+    struct capsweep *cs = arg;
+
+    if (test_pin_mask(CAPSWEEP_HELD_MASK) == 0 &&
+        test_wait_flag(&cs->go, 1, 10000)) {
+        cs->destroy_rc = channel_destroy(cs->xchid);
+        cs->destroy_err = cs->destroy_rc == -1 ? errno : 0;
+    } else {
+        cs->destroy_rc = -1;
+    }
+    atomic_store(&cs->done, 1);
+    return NULL;
+}
+
+int test_cap_sweep(void)
+{
+    static struct capsweep cs = {.chid = -1, .xchid = -1, .destroy_rc = -1};
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    struct _server_info info;
+    pid_t pids[CAPSWEEP_CHILDREN];
+    pthread_t server, destroyer;
+    bool have_server = false, have_destroyer = false;
+    bool held = false, answered = false;
+    int coid = -1, scoid = -1, spawned = 0, chosen = -1;
+    int walking = 0, result = 0, live = 0, bad = 0;
+    char pid_str[24], chid_str[24], tid_str[24], detail[200];
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3 ||
+        inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    /* The server thread inherits the mask; each child sets its own. */
+    if (test_pin_mask(~CAPSWEEP_HELD_MASK) != 0 ||
+        inject_serve_start_on(&srv, ~CAPSWEEP_HELD_MASK) != 0) {
+        test_fail("capability sweep fixture", "no pin or inject helper");
+        (void) test_pin_mask(~0U);
+        return 0;
+    }
+    cs.chid = channel_create(0);
+    cs.xchid = channel_create(0);
+    coid = cs.xchid == -1 ? -1
+                          : connect_attach(0, getpid(), cs.xchid,
+                                           RTMUX_SIDE_CHANNEL, 0);
+    memset(&info, 0, sizeof info);
+    if (cs.chid == -1 || coid == -1 ||
+        connect_server_info(0, (uint64_t) coid, &info) != coid ||
+        info.endpoint_cap == 0 ||
+        (scoid = connect_attach(0, getpid(), cs.chid, RTMUX_SIDE_CHANNEL,
+                                0)) == -1) {
+        test_fail("capability sweep fixture", strerror(errno));
+        goto out;
+    }
+    cs.cap = info.endpoint_cap;
+    have_server = pthread_create(&server, NULL, capsweep_server, &cs) == 0;
+    if (!have_server) {
+        test_fail("capability sweep fixture", "no server thread");
+        goto out;
+    }
+
+    /* A child whose table the walk reaches after this process's. Freed process
+     * slots are reused, so keep spawning, each child holding its slot.
+     */
+    snprintf(pid_str, sizeof pid_str, "%d", (int) getpid());
+    snprintf(chid_str, sizeof chid_str, "%d", cs.chid);
+    while (chosen < 0 && spawned < CAPSWEEP_CHILDREN) {
+        char *argv[] = {"syscall_testing", "--cap-sweep-holder", pid_str,
+                        chid_str, NULL};
+
+        if (posix_spawn(&pids[spawned], "/bin/syscall_testing", NULL, NULL,
+                        argv, NULL) != EOK)
+            break;
+        spawned++;
+        if (!test_wait_flag(&cs.parked, spawned, 10000))
+            break;
+        if ((pids[spawned - 1] & CAPSWEEP_PINDEX) >
+            (getpid() & CAPSWEEP_PINDEX))
+            chosen = spawned - 1;
+    }
+    if (chosen < 0) {
+        test_fail("capability sweep fixture", "no child after this process");
+        goto out;
+    }
+
+    /* The detach leaves the server side of the connection for the destroy. */
+    if (__connect_detach((uint64_t) coid) != 0) {
+        test_fail("capability sweep fixture", strerror(errno));
+        goto out;
+    }
+    coid = -1;
+    have_destroyer =
+        pthread_create(&destroyer, NULL, capsweep_destroy, &cs) == 0;
+    snprintf(tid_str, sizeof tid_str, "%u", (unsigned) destroyer);
+    if (!have_destroyer || inject_run4("stall-cap-sweep", pid_str, tid_str,
+                                       CAPSWEEP_HOLD_MS) != 0) {
+        test_fail("capability sweep fixture", "arm failed");
+        goto out;
+    }
+    atomic_store(&cs.go, 1);
+    held = inject_serve_cmd(&srv, "site-wait cap-sweep") == 0;
+    if (held) {
+        atomic_store(&cs.sweeping, 1);
+        if (msg_reply(cs.rcvids[chosen], 1, NULL, 0) == 0) {
+            cs.rcvids[chosen] = 0;
+            for (int ms = 0; ms < 5000 && !(result = atomic_load(&cs.result));
+                 ms++)
+                sleep_ms(1);
+            answered = result != 0;
+        }
+        walking = !atomic_load(&cs.done);
+    }
+    (void) inject_serve_cmd(&srv, "site-release cap-sweep");
+    (void) pthread_join(destroyer, NULL);
+    have_destroyer = false;
+    if (cs.destroy_rc == 0)
+        cs.xchid = -1;
+    atomic_store(&cs.sweeping, 0);
+    /* A handle that arrived must have died with the connection. */
+    if (cs.during)
+        live = capsweep_call(scoid, CAPSWEEP_REQ_CAP, 0, cs.during) == 0;
+    snprintf(detail, sizeof detail,
+             "held %d, answered %d with errno %d while walking %d, handle "
+             "%#llx live %d, destroy rc %d errno %d",
+             held, answered, result - 1, walking,
+             (unsigned long long) cs.during, live, cs.destroy_rc,
+             cs.destroy_err);
+    printf("  INFO  capability sweep: %s\n", detail);
+    if (!held || !answered || !walking) {
+        test_fail("capability sweep fixture", detail);
+        goto out;
+    }
+    check(result - 1 == ESTALE && cs.during == 0 && cs.destroy_rc == 0,
+          "a capability copied during a revocation walk is refused", detail);
+out:
+    (void) inject_run4("stall-cap-sweep", "2147483647", "1", "1"); /* disarm */
+    if (have_destroyer) {
+        atomic_store(&cs.go, 1);
+        (void) pthread_join(destroyer, NULL);
+    }
+    for (int i = 0; i < spawned; i++) {
+        int status = 0;
+
+        if (i < atomic_load(&cs.parked) && cs.rcvids[i])
+            (void) msg_reply(cs.rcvids[i], 0, NULL, 0);
+        if (!test_waitpid_ms(pids[i], &status, 10000) || !WIFEXITED(status) ||
+            WEXITSTATUS(status) != 0)
+            bad++;
+    }
+    if (chosen >= 0) {
+        snprintf(detail, sizeof detail, "%d of %d children failed", bad,
+                 spawned);
+        check(bad == 0, "capability sweep children exit cleanly", detail);
+    }
+    if (have_server) {
+        (void) capsweep_call(scoid, CAPSWEEP_REQ_STOP, 0, 0);
+        (void) pthread_join(server, NULL);
+    }
+    inject_serve_stop(&srv);
+    if (coid != -1)
+        (void) __connect_detach((uint64_t) coid);
+    if (scoid != -1)
+        (void) __connect_detach((uint64_t) scoid);
+    if (cs.xchid != -1)
+        (void) channel_destroy(cs.xchid);
+    if (cs.chid != -1)
+        (void) channel_destroy(cs.chid);
+    (void) test_pin_mask(~0U);
+    return 0;
+}

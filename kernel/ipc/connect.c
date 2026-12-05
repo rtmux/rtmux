@@ -30,6 +30,11 @@
  * single-lock walk would. Only the interrupt-off window shrinks, to the O(1)
  * pin.
  *
+ * The tables are revoked one at a time, so a transfer of a cap naming "object"
+ * is refused for the length of the walk (rtmux_cap_sweep_begin): without that a
+ * cap could be copied from a table still to come into one already done. The
+ * walk has no preemption point, so this hart is its sweeper throughout.
+ *
  * A non-EOK process_pin only skips a slot that cannot name a live object: a
  * dying process past pid clear (ESRCH), or a process still being created
  * (published into the vector at kext_process_create before its pid is assigned,
@@ -39,8 +44,11 @@
  */
 void cap_revoke_object_all_tables(const void *object)
 {
+    unsigned sweeper = get_cpunum();
     unsigned i;
 
+    if (rtmux_cap_sweep_begin(sweeper, object) != EOK)
+        crash();
     for (i = 1;; i++) {
         process_t *prp;
 
@@ -57,8 +65,10 @@ void cap_revoke_object_all_tables(const void *object)
         if (prp) {
             (void) rtmux_cap_revoke_object(&prp->endpoint_caps, object);
             process_unpin(prp);
+            inject_cap_sweep_window(prp);
         }
     }
+    rtmux_cap_sweep_end(sweeper);
 }
 
 /* Fan out a connection's endpoint-cap revocation before its soul frees. Guard

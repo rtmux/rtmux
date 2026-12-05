@@ -298,6 +298,7 @@ static struct {
     [STALL_THREAD_COUNTED] = {.pid = -1},
     [STALL_IRQ_MARK] = {.pid = -1},
     [STALL_REMOTE_PIN] = {.pid = -1},
+    [STALL_CAP_SWEEP] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -1051,6 +1052,22 @@ void inject_cap_peek_window(const thread_t *act)
     if (act->tid + 1 ==
         atomic_load_explicit(&stall_cap_peek_tid, memory_order_acquire))
         (void) inject_stall_until(STALL_CAP_PEEK, act->process, NULL, NULL);
+}
+
+/* The pthread_t STALL_CAP_SWEEP waits for. */
+static atomic_uint stall_cap_sweep_tid;
+
+/* Called by cap_revoke_object_all_tables once it has revoked in swept's table:
+ * hold the walk there when that is the walking thread's own.
+ */
+void inject_cap_sweep_window(const process_t *swept)
+{
+    const thread_t *act = get_active_thread(get_cpunum());
+
+    if (act && act->process == swept &&
+        act->tid + 1 ==
+            atomic_load_explicit(&stall_cap_sweep_tid, memory_order_acquire))
+        inject_stall_once(STALL_CAP_SWEEP, swept, NULL);
 }
 
 /* Called by msg_readv with its claim on the client taken: hold it. */
@@ -2403,6 +2420,8 @@ static atomic_uint *inject_arm_tid(unsigned site)
         return &stall_block_tid;
     case STALL_CAP_PEEK:
         return &stall_cap_peek_tid;
+    case STALL_CAP_SWEEP:
+        return &stall_cap_sweep_tid;
     case STALL_SEND_PICK:
         return &stall_send_pick_tid;
     case STALL_IMTO_BOUNCE:
@@ -2875,6 +2894,10 @@ void kext_debug_inject(void *data)
         atomic_store_explicit(&stall_reprio_tid, (unsigned) (arg1 >> 32),
                               memory_order_release);
         ret = inject_stall_arm(STALL_REPRIO, arg0, (uint32_t) arg1);
+        break;
+    case INJECT_OP_STALL_CAP_SWEEP:
+        ret = inject_stall_arm_tid(STALL_CAP_SWEEP, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
         break;
     case INJECT_OP_STALL_BLOCK:
         if (!inject_stall_args_valid(arg0, (uint32_t) arg1)) {

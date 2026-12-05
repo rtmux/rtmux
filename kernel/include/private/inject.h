@@ -156,6 +156,13 @@
  */
 #define INJECT_OP_TAKE_RACE 222
 
+/* STALL_CAP_SWEEP(pid, tid << 32 | ms): the next walk of every capability table
+ * that thread tid (as pthread_t) of process pid makes before it frees an object
+ * holds once it has been through its own process's table, until SITE_RELEASE or
+ * after ms milliseconds: the tables after that one are still to be revoked.
+ */
+#define INJECT_OP_STALL_CAP_SWEEP 223
+
 /* SITE_STATUS(site) returns one after that particular injection was taken.
  * SITE_RELEASE(site) ends the current stall before its watchdog expires.
  */
@@ -798,6 +805,7 @@ enum inject_site {
     STALL_THREAD_COUNTED,
     STALL_IRQ_MARK,
     STALL_REMOTE_PIN,
+    STALL_CAP_SWEEP,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

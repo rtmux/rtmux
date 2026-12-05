@@ -1745,6 +1745,14 @@ int main(int argc, char *argv[])
         test_kcall_flag_table_private(true);
         return finish(1);
     }
+    if (argc == 4 && !strcmp(argv[1], "--cap-sweep-holder"))
+        return cap_sweep_holder(argv[2], argv[3]);
+    if (argc == 2 && !strcmp(argv[1], "--cap-sweep")) {
+        printf("[cap_sweep]\n");
+        if (test_cap_sweep() == TC_EXIT_SKIP)
+            test_skip("cap_sweep", "three harts and fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--cap-step")) {
         printf("[cap_step]\n");
         (void) test_cap_step();
