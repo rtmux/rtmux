@@ -511,6 +511,7 @@ struct readdir_ctx {
     const char *prefix; /* directory prefix filter */
     int prefix_len;
     bool full; /* an entry did not fit: it and the rest go in the next read */
+    int error;
 };
 
 static void readdir_cb(const cpio_file_info_t *info, void *user_data)
@@ -546,6 +547,8 @@ static void readdir_cb(const cpio_file_info_t *info, void *user_data)
     reclen = lib_align_up_size(reclen, 8);
 
     if (ctx->used_bytes + reclen > ctx->max_bytes) {
+        if (ctx->used_bytes == 0)
+            ctx->error = EINVAL;
         ctx->full = true;
         return;
     }
@@ -580,9 +583,12 @@ static int cpiofs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
         .prefix = ocb->prefix_len > 0 ? ocb->prefix : NULL,
         .prefix_len = ocb->prefix_len,
         .full = false,
+        .error = EOK,
     };
 
     cpio_iterate(cpio_base, cpio_size, readdir_cb, &ctx);
+    if (ctx.error != EOK)
+        return ctx.error;
 
     /* Update position for next readdir call */
     ocb->pos = ctx.entry_idx;

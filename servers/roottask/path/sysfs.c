@@ -521,8 +521,11 @@ static int sysfs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
         size_t reclen = offsetof(struct dirent, d_name) + nlen + 1;
         reclen = lib_align_up_size(reclen, 8);
 
-        if (used + reclen > max)
+        if (used + reclen > max) {
+            if (used == 0)
+                return EINVAL;
             break;
+        }
 
         struct dirent *de = (struct dirent *) ((char *) dp + used);
         de->d_ino = (ino_t) (ocb->pos + 2);
