@@ -1417,9 +1417,13 @@ priority cases check one each.
 Open: a libc pool worker still keeps as its base the priority of the client
 whose request grew the pool. Until it exits it serves everyone at no less than
 that, in roottask and in the other pool servers, so a worker based above a
-periodic task delays it for as long as each request runs. Its exit then leaves
-that base as the server's termination priority, which the server's later
-disconnect notices carry until another thread exits. Giving new workers the pool
+periodic task delays it for as long as each request runs.
+
+Open: every thread exit, not only a process's last, overwrites the process's
+termination priority with what the exiting thread would pass to a new thread
+(its client's priority while it serves a request, else its base). A high-based
+pool worker that exits leaves that on the server's later disconnect notices
+until another thread exits. Giving new workers the pool
 starter's scheduling instead lowered roottask's below its usual clients and made
 the suite's thread-count checks fail.
 
@@ -1501,7 +1505,7 @@ line (`soak critical: lateness`): p50, p99 and p99.9 as the upper edge of a
 12.5 %-wide bucket, the exact worst wake, and the longest run of consecutive
 wakes each more than a period late, which is how many periods the worst stall
 cost. The checker prints them. The open items are the instruction-count run's
-17 ms spans, the pool workers' bases above, and a board run.
+17 ms spans, the two priority items above, and a board run.
 
 The census's own perturbation, measured once: three soaks of 8 laps on one
 hart, the same build and the same 256 MiB translation cache (qemu-system-riscv64

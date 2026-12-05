@@ -1585,8 +1585,9 @@ retry_add:
 
     if (prp->num_active_threads == 0) {
         /* The default termination priority is the one the first thread
-         * inherits, the spawner's. Not act->priority, which for a roottask
-         * worker is never below the worker's own base.
+         * inherits, the spawner's. Not act->priority, which includes any loan
+         * the creator holds and, for a roottask worker, is never below the
+         * worker's own base.
          */
         prp->terming_priority = (uint8_t) inherit;
         prp->process_priority = 0; /* Set later on in the specret */
