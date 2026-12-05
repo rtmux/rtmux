@@ -296,7 +296,7 @@ failures between the first sample and the last are the sum of the windows'.
 | `soul.sync.used` | level | 0 | 0 | 0 | - | - | - | 0 in every sample, warm-up included |
 | `soul.notification.used` | level | 5 | 0 | 10 | - | - | - | 0 but for transients up to 5 |
 | `soul.connect.used` | level | 5 | - | 330 | 24 | 200 | 0.5 | median 14, max deviation 165; 7.5/h, 86.7/h; lap minima flat until the lap 6 leak below, 0.3 a lap with it |
-| `soul.channel.used` | level | 5 | - | 18 | 0 | 24 | 0.5 | median 17, max deviation 9; 0/h, 8.6/h, 0 a lap |
+| `soul.channel.used` | level | 5 | - | 18 | 10 | 24 | 0.5 | median 17, max deviation 9; 0/h, 8.6/h, 0 a lap; -5.0/h in a short proxy's whole-run fit |
 | `soul.process.used` | level | 5 | - | 130 | 10 | 110 | 0.5 | median 13, max deviation 65; 3.0/h, 51.5/h, 0 a lap |
 | `proc.count` | level | 5 | - | 140 | 9.2 | 90 | 0.5 | median 12, max deviation 65; 3.8/h, 45.0/h, 0 a lap |
 | `fd.total` | level | 5 | - | 530 | 120 | 630 | 2 | median 50, max deviation 261; 15.0/h, 312.1/h, 0.7 a lap |
@@ -375,8 +375,11 @@ for `kheap.used_bytes`; lap-minimum slope 1 a lap for `fd.total`.
   for the thread rows, 30.1/h for the timer rows, 12.0/h for
   `soul.connect.used`, 60.0/h for `fd.total`, 38017053/h for `pa.free_bytes`,
   200267/h for `kheap.used_bytes`; on the host's clock 5.0/h for
-  `soul.process.used` and 4.6/h for `proc.count`). A day-long fit is far
-  tighter than these, so the bounds are loose for it.
+  `soul.process.used` and 4.6/h for `proc.count`). The channel row's bound
+  is twice the -5.0/h that a count wandering between 16 and 21 fitted in
+  8-lap proxies: it falls as often as it rises. The Lap column still catches a
+  leak of a channel a lap; one under half that passes an 8-lap proxy. A
+  day-long fit is far tighter than these, so the bounds are loose for it.
 - **Window.** Ten minutes is the shortest window that holds the fit's 10
   samples at a census a minute, and spans two laps on the host's clock (3.9
   minutes each) and about four on the instruction-count clock (about 2.5), so
