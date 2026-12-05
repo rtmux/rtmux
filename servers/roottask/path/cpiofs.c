@@ -572,7 +572,7 @@ static int cpiofs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
     struct readdir_ctx ctx = {
         .ctp = ctp,
         .dp = dp,
-        .max_bytes = msg->i.nbytes,
+        .max_bytes = min((size_t) msg->i.nbytes, ioserv_msg_room(ctp)),
         .used_bytes = 0,
         .entry_idx = 0,
         .skip = (int) ocb->pos,

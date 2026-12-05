@@ -512,7 +512,7 @@ static int sysfs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
     struct sysfs_ocb *ocb = handle;
     struct dirent *dp = (struct dirent *) (void *) msg;
     size_t used = 0;
-    size_t max = msg->i.nbytes;
+    size_t max = min((size_t) msg->i.nbytes, ioserv_msg_room(ctp));
 
     while (ocb->pos < SYSFS_NENTRIES) {
         const char *name = sysfs_entries[ocb->pos].name;
