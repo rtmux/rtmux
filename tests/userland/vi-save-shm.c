@@ -372,13 +372,13 @@ static void ext4_busy(void)
     held = open(a, O_RDONLY);
     if (load < 0 || held < 0) {
         test_fail("ext4 busy load", strerror(errno));
-        return;
+        goto out;
     }
     atomic_store(&load_stop, 0);
     atomic_store(&load_syncs, 0);
     if (pthread_create(&t, NULL, ext4_load, &load) != 0) {
         test_fail("ext4 busy", "pthread_create");
-        return;
+        goto out;
     }
     for (int ms = 0; !atomic_load(&load_syncs) && ms < BUSY_START_MS; ms++)
         sleep_ms(1);
@@ -429,8 +429,11 @@ static void ext4_busy(void)
     check(saved == BUSY_SAVES && left_behind("/fs/root") == 0 &&
               guest_holds(doc, "under load\n"),
           "vi saves while lkl-fsd is busy", detail);
-    (void) close(load);
-    (void) close(held);
+out:
+    if (load >= 0)
+        (void) close(load);
+    if (held >= 0)
+        (void) close(held);
     (void) unlink(a);
     (void) unlink(b);
     (void) unlink(doc);

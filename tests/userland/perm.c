@@ -399,6 +399,8 @@ void test_perm(void)
             test_fail("perm raw", "no entry for the boot cpio");
         } else if (perm_become(1001, 0)) {
             perm_raw_names(&entry);
+        } else {
+            test_fail("perm setup", "cannot take on uid 1001");
         }
         if (!perm_restore(0, NULL))
             test_fail("perm setup", "cannot return to root");

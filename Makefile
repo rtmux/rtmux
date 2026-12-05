@@ -45,7 +45,7 @@ LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 .PHONY: check-memory-safety-inventory check-assumptions
 .PHONY: check-boot-manifest check-loader-negative verify
 .PHONY: check-evidence-claims check-fault-recovery check-platform-boundary-contracts
-.PHONY: check-client-info check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
+.PHONY: check-sh-test-ops check-client-info check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
 .PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-gap-anchors check-rt-extra check-irq-modes check-hart-watchdog check-smp-bringup
 .PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm
 .PHONY: check-rt-abuse check-soak check-soak-checker
@@ -575,6 +575,10 @@ check-kcall-layouts: all
 check-make-target-names:
 	$(msg) CHECK "make target naming"
 	$(Q)$(PYTHON) scripts/check-make-target-names.py
+
+check-sh-test-ops:
+	$(msg) CHECK "sh test operators"
+	$(Q)$(PYTHON) scripts/check-sh-test-ops.py
 
 check-client-info:
 	$(msg) CHECK "client info lookups"
@@ -1217,4 +1221,4 @@ check-quick: check-formal-claims check-gate-cert check-assumptions check-evidenc
 check-quick: check-memory-safety-inventory check-map-phys-inventory check-crash-signatures
 check-quick: check-lock-rank check-driver-priorities check-prio-writes check-proc-flags
 check-quick: check-irq-contract check-rt-budgets check-syscall-abi check-pse51
-check-quick: check-soak-checker check-client-info
+check-quick: check-soak-checker check-sh-test-ops check-client-info

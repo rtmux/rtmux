@@ -1499,7 +1499,7 @@ if test "$mount_ok" = "1"; then
         /bin/pipe &
         # A build with the LKL servers also mounts ext4, so that the suite runs
         # its cases for a writable filesystem.
-        if test -f /sbin/lkl-fsd; then
+        if test -e /sbin/lkl-fsd; then
             lkl_start_fsd
         fi
         if suite_at /usr/bin/syscall_testing; then
@@ -1646,7 +1646,7 @@ if test "$mount_ok" = "1"; then
     fi
     /bin/pipe &
     if waitfor /dev/pipe 10; then
-        if test -r /usr/sbin/sysinit/level1.sh; then
+        if test -e /usr/sbin/sysinit/level1.sh; then
             /bin/sh /usr/sbin/sysinit/level1.sh
         else
             echo "Missing /usr/sbin/sysinit/level1.sh, starting getty."
