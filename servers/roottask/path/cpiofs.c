@@ -510,12 +510,16 @@ struct readdir_ctx {
     int skip;           /* entries to skip (for offset) */
     const char *prefix; /* directory prefix filter */
     int prefix_len;
+    bool full; /* an entry did not fit: it and the rest go in the next read */
 };
 
 static void readdir_cb(const cpio_file_info_t *info, void *user_data)
 {
     struct readdir_ctx *ctx = user_data;
     const char *name = info->filename;
+
+    if (ctx->full)
+        return;
 
     /* Filter: only entries under the directory prefix */
     if (ctx->prefix_len > 0) {
@@ -541,8 +545,10 @@ static void readdir_cb(const cpio_file_info_t *info, void *user_data)
     size_t reclen = offsetof(struct dirent, d_name) + strlen(name) + 1;
     reclen = lib_align_up_size(reclen, 8);
 
-    if (ctx->used_bytes + reclen > ctx->max_bytes)
+    if (ctx->used_bytes + reclen > ctx->max_bytes) {
+        ctx->full = true;
         return;
+    }
 
     struct dirent *dp = (struct dirent *) ((char *) ctx->dp + ctx->used_bytes);
     dp->d_ino = cpiofs_inode(info->data);
