@@ -227,8 +227,14 @@ if [[ ! -s "$NVME_IMG" ]]; then
     echo "  $NVME_IMG      ($(fsize "$NVME_IMG") bytes)  — concatenation, padded"
 fi
 refresh_lkl_ext4_partition
+# EMU_NVME_BLKDEBUG=<rules file> puts QEMU's blkdebug driver under the disk,
+# to inject I/O errors.
+NVME_FILE="$NVME_IMG"
+if [[ -n "${EMU_NVME_BLKDEBUG:-}" ]]; then
+    NVME_FILE="blkdebug:$EMU_NVME_BLKDEBUG:$NVME_IMG"
+fi
 add_qemu_opts \
-    -drive "file=$NVME_IMG,if=none,format=raw,id=nvm0" \
+    -drive "file=$NVME_FILE,if=none,format=raw,id=nvm0" \
     -device nvme,drive=nvm0,serial=rtmux-test
 
 # Virtio-net uses QEMU user networking, so LKL net domains get a real routed

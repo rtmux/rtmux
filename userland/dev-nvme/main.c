@@ -2,10 +2,10 @@
  * RTMux is freely redistributable under the Apache License. See the file
  * "LICENSE" for information on usage and redistribution of this file.
  *
- * Read-only driver for QEMU virt + SiFive Unmatched. After PCI attach,
- * controller reset/enable, admin queue, Identify, and I/O queue creation, hand
- * control to the I/O service loop so /dev/nvme0n1 becomes usable by any POSIX
- * client (dd, mount, cat, ...).
+ * Block driver for QEMU virt + SiFive Unmatched. After PCI attach, controller
+ * reset/enable, admin queue, Identify, and I/O queue creation, hand control to
+ * the I/O service loop so /dev/nvme0n1 becomes usable by any POSIX client (dd,
+ * mount, cat, ...).
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -182,6 +182,9 @@ static int bringup(nvme_ctrl_t *c, pci_devhdl_t hdl)
         return -1;
     }
     print_controller(id_ctrl);
+    nvme_note_write_cache(c, id_ctrl);
+    fprintf(stderr, "nvme: volatile write cache %s (VWC=%u)\n",
+            c->vwc ? "present" : "absent", c->vwc);
     free(id_ctrl);
 
     uint32_t *nsids = calloc(1024, sizeof(uint32_t));

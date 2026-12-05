@@ -951,6 +951,12 @@ lkl_start_fsd() {
         waitfor /fs/root 10
 }
 
+# The same server without periodic write-back.
+lkl_start_fsd_deferred() {
+    /sbin/lkl-fsd --serve-ext4 /dev/nvme0n1p1 /fs/root --defer-writeback &&
+        waitfor /fs/root 10
+}
+
 lkl_start_fsd_isolated() {
     /bin/lkl-runmask 0x2 /sbin/lkl-fsd --serve-ext4 /dev/nvme0n1p1 /fs/root &&
         waitfor /fs/root 10
@@ -1058,6 +1064,15 @@ run_lkl_regress() {
         lkl-fsd-tree-isolated) run_lkl_selftest lkl-fsd-tree-isolated 'lkl_start_fsd_isolated && /bin/cat /fs/root/hello.txt && /bin/lkl-measure fs 25 trace && /bin/lkl-measure fs-rt 100 trace split && /bin/timer-jitter 20 60 && /bin/cat /stats' ;;
         lkl-fsd-tree-split) run_lkl_selftest lkl-fsd-tree-split 'lkl_start_fsd && /bin/cat /fs/root/hello.txt && /bin/lkl-measure fs 25 trace && /bin/lkl-measure fs-rt 100 trace split && /bin/timer-jitter 20 60 && /bin/cat /stats' ;;
         lkl-host-selftest) run_lkl_selftest lkl-host-selftest '/sbin/lkl-fsd --host-selftest' ;;
+        # Without periodic write-back the counter must rise over the sync of the
+        # file and over sync(), and stay over each copy before them, the first
+        # also across the default journal commit interval of 5 s. The host reads
+        # the sweep of the closing shutdown out of QEMU's trace: the last copy
+        # is left for it.
+        lkl-fsd-flush) run_lkl_selftest lkl-fsd-flush 'lkl_start_pipe && lkl_start_fsd_deferred && /bin/nvmestat /dev/nvme0n1 && /bin/cp /fs/root/hello.txt /fs/root/flush.txt && /bin/sleep 7 && /bin/nvmestat /dev/nvme0n1 && /bin/sync /fs/root/flush.txt && /bin/nvmestat /dev/nvme0n1 && /bin/cp /fs/root/hello.txt /fs/root/sweep.txt && /bin/nvmestat /dev/nvme0n1 && /bin/sync && /bin/nvmestat /dev/nvme0n1 && /bin/cp /fs/root/hello.txt /fs/root/last.txt && /bin/nvmestat /dev/nvme0n1' ;;
+        # Every FLUSH of the disk after the mount fails here (the host sets that
+        # up).
+        lkl-fsd-flush-fail) run_lkl_selftest lkl-fsd-flush-fail 'lkl_start_pipe && lkl_start_fsd && /bin/cp /fs/root/hello.txt /fs/root/flush.txt && /bin/not /bin/sync /fs/root/flush.txt && /bin/nvmestat /dev/nvme0n1' ;;
         lkl-fsd-tricky) run_lkl_selftest lkl-fsd-tricky 'lkl_start_pipe && lkl_start_fsd && /bin/ls /fs/root && /bin/lkl-fsd-read-test' ;;
         lkl-fsd-restart) run_lkl_selftest lkl-fsd-restart '/bin/lkl-supervisor /fs/root 1 /fs/root/crashme /sbin/lkl-fsd --serve-ext4-crash-on-open /dev/nvme0n1p1 /fs/root' ;;
         lkl-netd-crash) run_lkl_selftest lkl-netd-crash '/bin/not /sbin/lkl-netd --delegate-crash-after-start && /bin/lkl-gate' ;;
@@ -1314,6 +1329,8 @@ if test "$mount_ok" = "1"; then
         exec /bin/sh -i
     fi
     case "$rtmux_run" in
+        # The smoke goes on to the login prompt.
+        pci-nvme-smoke) /bin/nvmestat -f /dev/nvme0n1 ;;
         shutdown-sync) run_shutdown_sync shutdown-sync "" ;;
         shutdown-sync-negative) run_shutdown_sync shutdown-sync-negative nosync ;;
         shutdown-sync-ignore) run_shutdown_sync_ignore ;;

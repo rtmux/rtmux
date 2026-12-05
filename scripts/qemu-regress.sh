@@ -683,6 +683,9 @@ Options:
                     boot-reserve (check a 4 GiB reservation, the only aligned
                     span in a fragmented bank, and oversized -R arguments),
                     lkl-host-selftest, lkl-fsd-crash, lkl-fsd-tree,
+                    lkl-fsd-flush (fsync, sync and shutdown on the LKL ext4
+                    mount each reach the NVMe disk as FLUSH),
+                    lkl-fsd-flush-fail (every FLUSH fails and fsync gets EIO),
                     lkl-fsd-tree-split (pins lkl-measure load to CPU1 and the
                     native RT probe to CPU0), lkl-fsd-tree-isolated (also pins
                     lkl-fsd to CPU1), lkl-fsd-tricky (lkl-fsd reads a
@@ -726,7 +729,8 @@ Options:
                     syscall-testing-disk boots the suite from the /usr romfs
                     block device (a dedicated nvme-tests.img) instead of the cpio.
                     pci-nvme-smoke asserts the PCI/NVMe bring-up diagnostics
-                    (ECAM, BAR0 map, vendor id, GPT, IRQ/MSI vector, mainfs mount).
+                    (ECAM, BAR0 map, vendor id, GPT, IRQ/MSI vector, mainfs mount),
+                    and that one fsync of the disk sends one NVMe FLUSH.
   --timeout SEC     Per-boot timeout in seconds (default: 180; LKL
                     single-server modes: 60; lkl-multi/lkl-multi-crash: 180;
                     lkl-multi --stress: 360). RTMUX_TIMEOUT_SCALE (an integer
@@ -2366,7 +2370,7 @@ case "$MODE" in
         NEEDS_LKL_SERVERS=1
         [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
         ;;
-    lkl-fsd-crash|lkl-fsd-tree|lkl-fsd-tree-split|lkl-fsd-tree-isolated|lkl-fsd-tricky|lkl-fsd-restart|lkl-netd-crash|lkl-netd-direct-denied|lkl-netd-http|lkl-netd-http-split|lkl-netd-http-isolated|lkl-netd-revoke|lkl-netd-restart|lkl-netd-stale|lkl-netd-poll|lkl-netd-poll-spent|lkl-multi|lkl-multi-crash|lkl-multi-stress)
+    lkl-fsd-crash|lkl-fsd-flush|lkl-fsd-flush-fail|lkl-fsd-tree|lkl-fsd-tree-split|lkl-fsd-tree-isolated|lkl-fsd-tricky|lkl-fsd-restart|lkl-netd-crash|lkl-netd-direct-denied|lkl-netd-http|lkl-netd-http-split|lkl-netd-http-isolated|lkl-netd-revoke|lkl-netd-restart|lkl-netd-stale|lkl-netd-poll|lkl-netd-poll-spent|lkl-multi|lkl-multi-crash|lkl-multi-stress)
         BEGIN_MARKER="RTMux ${MODE}: BEGIN"
         PASS_MARKER="RTMux ${MODE}: PASS"
         FAIL_MARKER="RTMux ${MODE}: FAIL"
@@ -2431,7 +2435,7 @@ case "$MODE" in
         PASS_MARKER='^login:'
         PASS_GREP=-E
         FAIL_MARKER='*** /usr unavailable'
-        MODE_ARG=''
+        MODE_ARG="rtmux.run=${MODE}"
         NVME_SMOKE=1
         ;;
     *)
@@ -3266,6 +3270,68 @@ check_hang_inject_dump()
     return 1
 }
 
+# check_nvme_flushes LOG TRACE: dev-nvme sends one FLUSH for each cache it is
+# asked to make durable, which its counter (nvmestat) and QEMU's trace of the
+# controller both show.
+check_nvme_flushes()
+{
+    local log="$1" trace="$2"
+    local seen counts
+
+    seen=$(grep -c 'pci_nvme_flush_ns ' "$trace")
+    if [ "$MODE" = pci-nvme-smoke ]; then
+        # One fsync() of the disk, and nothing else in a boot flushes.
+        require_log_patterns "$log" "write cache flush" \
+            'volatile write cache present' \
+            'nvmestat: vwc=1 flushes=0 errors=0' \
+            'nvmestat: fsync ok' \
+            'nvmestat: vwc=1 flushes=1 errors=0' || return 1
+        if [ "$seen" -ne 1 ]; then
+            echo "  FAIL     ${MODE} QEMU saw ${seen} FLUSH(es), want 1"
+            return 1
+        fi
+        return 0
+    fi
+
+    # lkl-fsd-flush: the guest's counter before and after a copy, after a sync
+    # of that file, after another copy, after a sync() and after a last copy.
+    # The LKL kernel's periodic write-back is off, and the guest waits past its
+    # default journal commit interval after the first copy, so each copy must
+    # leave the counter alone, both syncs must raise it, and QEMU must see more
+    # FLUSH commands than the last reading, from the shutdown. Neither a FLUSH
+    # nor the sweep's sync of a mount may fail or time out.
+    if grep -a -q -e 'nvme: Flush .*returned status' -e 'I/O error' \
+        -e 'sync timeout: ' -e 'sync: budget exhausted' \
+        -e 'sync: .*: error [0-9]' "$log"; then
+        echo "  FAIL     ${MODE} saw a failed or unfinished FLUSH or sync"
+        tail -n 160 "$log"
+        return 1
+    fi
+    read -r -a counts <<<"$(tr -d '\r' <"$log" |
+        sed -nE 's/^nvmestat: vwc=1 flushes=([0-9]+) errors=0$/\1/p' |
+        tr '\n' ' ')"
+    if [ "${#counts[@]}" -ne 6 ] ||
+       [ "${counts[1]}" -ne "${counts[0]}" ] ||
+       [ "${counts[2]}" -le "${counts[1]}" ] ||
+       [ "${counts[3]}" -ne "${counts[2]}" ] ||
+       [ "${counts[4]}" -le "${counts[3]}" ] ||
+       [ "${counts[5]}" -ne "${counts[4]}" ] ||
+       [ "$seen" -le "${counts[5]}" ]; then
+        echo "  FAIL     ${MODE} want a FLUSH from fsync, sync and shutdown only:" \
+             "counter ${counts[*]:-none}, QEMU saw ${seen}"
+        tail -n 160 "$log"
+        return 1
+    fi
+    # The guest passes before it shuts down: the sweep must have run to its end.
+    if ! awk -v pass="$PASS_MARKER" \
+        'index($0, pass) { p = 1 } p && /RT   sync: done/ { d = 1 }
+         END { exit !d }' "$log"; then
+        echo "  FAIL     ${MODE} saw no shutdown sweep after the guest passed"
+        return 1
+    fi
+    echo "  FLUSH    ${MODE}: counter ${counts[*]}, QEMU saw ${seen}"
+}
+
 # run_one INDEX [RESERVED_SIZE [RESERVED_START]]
 run_one()
 {
@@ -3396,7 +3462,24 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     if [ -n "$qmp_opts" ]; then
         steal_opts="${steal_opts:+$steal_opts }${qmp_opts}"
     fi
-    EMU_QEMU_OPTS="$steal_opts" \
+    # The FLUSH commands QEMU's controller saw, one trace line each.
+    local flush_trace=
+    if [ "$MODE" = pci-nvme-smoke ] || [ "$MODE" = lkl-fsd-flush ]; then
+        flush_trace="${log%.log}.nvme-trace"
+        : >"$flush_trace"
+        steal_opts="${steal_opts:+$steal_opts }-trace pci_nvme_flush_ns -D ${flush_trace}"
+    fi
+    local blkdebug=
+    if [ "$MODE" = lkl-fsd-flush-fail ]; then
+        blkdebug="${log%.log}.blkdebug"
+        # The mount takes one FLUSH, which must pass; every later one fails.
+        printf '%s\n' \
+            '[set-state]' 'state = "1"' 'event = "flush_to_disk"' \
+            'new_state = "2"' \
+            '[inject-error]' 'state = "2"' 'event = "flush_to_disk"' \
+            'iotype = "flush"' 'errno = "5"' >"$blkdebug"
+    fi
+    EMU_NVME_BLKDEBUG="$blkdebug" EMU_QEMU_OPTS="$steal_opts" \
         "$TIMEOUT_CMD" "$wrap_timeout" "${cmd[@]}" <"$stdin_src" >"$log" 2>&1 &
     local runner=$!
     local terminal=0 dump_symbols=inline
@@ -3783,6 +3866,17 @@ print(s.getsockname()[1])' 2>/dev/null) ||
                 return 1
             fi
         done
+    fi
+
+    if [ -n "$flush_trace" ]; then
+        check_nvme_flushes "$log" "$flush_trace" || return 1
+    fi
+
+    if [ "$MODE" = "lkl-fsd-flush-fail" ]; then
+        require_log_patterns "$log" "failed FLUSH" \
+            'nvme: Flush nsid=1 returned status ' \
+            'sync: /fs/root/flush[.]txt: Input/output error' \
+            'nvmestat: vwc=1 flushes=[0-9]+ errors=[1-9]' || return 1
     fi
 
     if [ "$MODE" = "lkl-netd-revoke" ]; then
@@ -4282,7 +4376,8 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     # fdt-cpu-status inspects the log in the main loop, which removes it.
     if [ "$KEEP_LOGS" -eq 0 ] && [ "$MODE" != "fdt-cpu-status" ] &&
        { [ "$DIFFERENTIAL" -eq 0 ] || [ "$NET_LOG_DIFF" -eq 0 ]; }; then
-        rm -f "$log" "${log}.steal-trace" "${log}.steal-sched"
+        rm -f "$log" "${log}.steal-trace" "${log}.steal-sched" \
+            "${log%.log}.nvme-trace" "${log%.log}.blkdebug"
     fi
 }
 

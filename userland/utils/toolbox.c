@@ -41,6 +41,7 @@
 
 #include <generated/autoconf.h>
 
+#include "../dev-nvme/nvme-devctl.h"
 #include "toolbox.h"
 
 #define COPY_BUFSZ 4096
@@ -73,6 +74,7 @@ static int applet_less(int argc, char **argv);
 static int applet_more(int argc, char **argv);
 static int applet_mv(int argc, char **argv);
 static int applet_not(int argc, char **argv);
+static int applet_nvmestat(int argc, char **argv);
 static int applet_printenv(int argc, char **argv);
 static int applet_ps(int argc, char **argv);
 static int applet_pwd(int argc, char **argv);
@@ -228,6 +230,7 @@ static const struct toolbox_applet applets[] = {
     {"more", applet_more, "more [FILE ...]"},
     {"mv", applet_mv, "mv SRC DST"},
     {"not", applet_not, "not COMMAND [ARG ...]"},
+    {"nvmestat", applet_nvmestat, "nvmestat [-f] DEVICE"},
     {"printenv", applet_printenv, "printenv [NAME ...]"},
     {"printf", applet_printf, "printf FORMAT [ARG ...]"},
     {"ps", applet_ps, "ps"},
@@ -2860,6 +2863,55 @@ static int applet_sync(int argc, char **argv)
         }
         close(fd);
     }
+    return rc;
+}
+
+static bool nvmestat_print(int fd, const char *dev)
+{
+    struct nvme_cache_stats s;
+    int err = devctl(fd, DEVCTL_NVME_CACHE_STATS, &s, sizeof s, NULL);
+
+    if (err != EOK) {
+        fprintf(stderr, "nvmestat: %s: %s\n", dev, strerror(err));
+        return false;
+    }
+    printf("nvmestat: vwc=%u flushes=%llu errors=%llu\n", s.vwc,
+           (unsigned long long) s.flushes, (unsigned long long) s.flush_errors);
+    fflush(stdout);
+    return true;
+}
+
+/* Print a dev-nvme node's write cache counters; with -f, fsync() it once
+ * between two prints.
+ */
+static int applet_nvmestat(int argc, char **argv)
+{
+    bool flush = argc == 3 && !strcmp(argv[1], "-f");
+    const char *dev;
+    int fd, rc = 1;
+
+    if (argc != 2 + flush) {
+        fprintf(stderr, "usage: nvmestat [-f] DEVICE\n");
+        return 1;
+    }
+    dev = argv[argc - 1];
+    /* ipc-send: utils -> roottask-fsio,dev-nvme */
+    fd = open(dev, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "nvmestat: %s: %s\n", dev, strerror(errno));
+        return 1;
+    }
+    if (!nvmestat_print(fd, dev))
+        goto out;
+    rc = 0;
+    if (flush) {
+        rc = fsync(fd) != 0;
+        printf("nvmestat: fsync %s\n", rc ? strerror(errno) : "ok");
+        if (!nvmestat_print(fd, dev))
+            rc = 1;
+    }
+out:
+    close(fd);
     return rc;
 }
 

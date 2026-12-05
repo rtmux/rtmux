@@ -75,6 +75,7 @@ TOOLBOX_BIN_APPLETS = \
     mount \
     mv \
     not \
+    nvmestat \
     printenv \
     printf \
     ps \

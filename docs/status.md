@@ -31,8 +31,9 @@ backed by generated evidence rather than this page:
 - Path resolution through the full I/O-service protocol, including symlinks at
   the cpio layer.
 - Drivers: interrupt-driven `dev-serial-8250` (QEMU), `dev-serial-sifive`
-  (FU740 native UART), and read-only `dev-nvme` with GPT. Both UART drivers
-  provide canonical-mode line discipline and `tcsetattr`.
+  (FU740 native UART), and `dev-nvme` with GPT. Both UART drivers provide
+  canonical-mode line discipline and `tcsetattr`. `fsync()` on a `dev-nvme`
+  node sends an NVMe FLUSH when the controller has a volatile write cache.
 - Stay-resident I/O services (`dev-serial-8250`, `dev-nvme` call
   `rtmux_detach()` after initialization).
 - `shutdown` powers off; `shutdown -r` reboots.

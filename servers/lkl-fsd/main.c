@@ -103,11 +103,18 @@ static const struct lklfs_text_export lklfs_mounts_export = {
 
 static int lklfs_rw = 1;
 static int crash_on_open; /* test hook: fault on opening a "crashme" path */
+/* --defer-writeback: leave writing the disk to those who sync, as far as the
+ * LKL kernel's timers go: no periodic write-back of dirty pages, a journal
+ * commit timer of an hour, and no background initialization of inode tables.
+ * Short memory or journal space still writes.
+ */
+static int defer_writeback;
 
 static int start_lkl(void)
 {
-    return rtmux_lkl_start_kernel("lkl-fsd", "Linux VFS/ext4 stack",
-                                  RTMUX_LKL_FSD_CMDLINE);
+    return rtmux_lkl_start_kernel(
+        "lkl-fsd", "Linux VFS/ext4 stack",
+        defer_writeback ? RTMUX_LKL_FSD_DEFER_CMDLINE : RTMUX_LKL_FSD_CMDLINE);
 }
 
 static struct lklfs_ocb *ocb_alloc(void)
@@ -1051,7 +1058,10 @@ static int serve_ext4(const char *path, const char *root, int readonly)
         return -1;
     }
     ret = lkl_mount_dev((unsigned int) disk_id, 0, "ext4",
-                        readonly ? LKL_MS_RDONLY : 0, readonly ? "noload" : "",
+                        readonly ? LKL_MS_RDONLY : 0,
+                        readonly          ? "noload"
+                        : defer_writeback ? "commit=3600,noinit_itable"
+                                          : "",
                         lklfs_mount, sizeof(lklfs_mount));
     if (ret < 0) {
         fprintf(stderr, "lkl-fsd: lkl_mount_dev ext4: %s\n",
@@ -1117,6 +1127,12 @@ int main(int argc, char **argv)
         canary_selftest();
 #endif
 
+    /* Comes last, and is taken off before the other arguments are read. */
+    if (argc > 3 && !strcmp(argv[argc - 1], "--defer-writeback")) {
+        defer_writeback = 1;
+        --argc;
+    }
+
     if (argc != 1 && !(argc == 2 && !strcmp(argv[1], "--boot-only")) &&
         !(argc == 2 && !strcmp(argv[1], "--crash-after-start")) &&
         !(argc >= 3 && argc <= 5 &&
@@ -1125,7 +1141,8 @@ int main(int argc, char **argv)
         fprintf(
             stderr,
             "usage: lkl-fsd [--host-selftest|--boot-only|--crash-after-start|"
-            "--serve-ext4[-crash-on-open] image [mountpoint] [-r]]\n");
+            "--serve-ext4[-crash-on-open] image [mountpoint] [-r] "
+            "[--defer-writeback]]\n");
         return EXIT_FAILURE;
     }
 

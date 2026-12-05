@@ -274,6 +274,8 @@ LKL_QEMU_MODES = \
     lkl-host-selftest:60 \
     lkl-fsd-crash:180 \
     lkl-fsd-tree:180 \
+    lkl-fsd-flush:180 \
+    lkl-fsd-flush-fail:180 \
     lkl-netd-crash:180 \
     lkl-netd-revoke:180 \
     lkl-netd-stale:180 \

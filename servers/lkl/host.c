@@ -31,6 +31,7 @@
 
 #include <generated/autoconf.h>
 
+#include "blk-flush.h"
 #include "domain.h"
 #include "virtio.h"
 
@@ -1558,14 +1559,9 @@ static int lkl_netd_blk_request(struct lkl_disk disk, struct lkl_blk_req *req)
     if (flags < 0)
         return LKL_DEV_BLK_STATUS_IOERR;
     if (req->type == LKL_DEV_BLK_TYPE_FLUSH ||
-        req->type == LKL_DEV_BLK_TYPE_FLUSH_OUT) {
-        if ((flags & O_ACCMODE) == O_RDONLY)
-            return LKL_DEV_BLK_STATUS_OK;
-        if (fsync(disk.fd) == 0 || errno == ENOSYS || errno == ENOTSUP ||
-            errno == EOPNOTSUPP)
-            return LKL_DEV_BLK_STATUS_OK;
-        return LKL_DEV_BLK_STATUS_IOERR;
-    }
+        req->type == LKL_DEV_BLK_TYPE_FLUSH_OUT)
+        return lkl_blk_flush(disk.fd, flags) ? LKL_DEV_BLK_STATUS_OK
+                                             : LKL_DEV_BLK_STATUS_IOERR;
     if (req->type != LKL_DEV_BLK_TYPE_READ &&
         req->type != LKL_DEV_BLK_TYPE_WRITE)
         return LKL_DEV_BLK_STATUS_UNSUP;
@@ -1628,6 +1624,14 @@ static int lkl_netd_blk_request(struct lkl_disk disk, struct lkl_blk_req *req)
             left -= (size_t) n;
         }
     }
+
+    /* The LKL library offers no FLUSH and drops one that is sent all the same,
+     * so its kernel takes the disk for write-through and counts on a completed
+     * write being durable. Make it so before completing.
+     */
+    if (req->type == LKL_DEV_BLK_TYPE_WRITE && req->count > 0 &&
+        !lkl_blk_flush(disk.fd, flags))
+        return LKL_DEV_BLK_STATUS_IOERR;
     return LKL_DEV_BLK_STATUS_OK;
 }
 

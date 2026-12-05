@@ -239,3 +239,39 @@ int nvme_cmd_write(nvme_ctrl_t *c,
     }
     return 0;
 }
+
+int nvme_cmd_flush(nvme_ctrl_t *c, uint32_t nsid)
+{
+    nvme_sqe_t cmd;
+    int sf;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opc = NVME_NVM_OP_FLUSH;
+    cmd.nsid = nsid;
+
+    sf = nvme_exec_cmd(c, NVME_IO_QID, &cmd);
+    if (sf < 0)
+        return -1;
+    if (sf != 0) {
+        fprintf(stderr, "nvme: Flush nsid=%u returned status 0x%x\n", nsid,
+                (unsigned) sf);
+        return -1;
+    }
+    return 0;
+}
+
+/* The I/O queue takes one command at a time and a write returns only on its
+ * completion, so every write a client has been answered for is complete when
+ * the FLUSH is submitted.
+ */
+int nvme_sync_cache(nvme_ctrl_t *c, uint32_t nsid)
+{
+    if (!c->vwc)
+        return EOK;
+    c->flushes++;
+    if (nvme_cmd_flush(c, nsid) != 0) {
+        c->flush_errors++;
+        return EIO;
+    }
+    return EOK;
+}

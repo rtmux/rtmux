@@ -217,13 +217,7 @@ int nvme_exec_cmd(nvme_ctrl_t *c, uint32_t qid, nvme_sqe_t *cmd)
     sq[*tail] = *cmd;
     *tail = (*tail + 1u) % qdepth;
 
-    /* Make sure the SQ-entry stores commit BEFORE the doorbell store. Without
-     * this, RISC-V may reorder the regular-memory writes (SQ entry in DRAM)
-     * past the MMIO doorbell write — the controller then sees the doorbell,
-     * reads a stale SQ slot, and silently does nothing. No CQE, no IRQ, IST
-     * never wakes, main hangs in cond_wait.
-     */
-    __asm__ __volatile__("fence w,o" ::: "memory");
+    nvme_doorbell_fence();
     nvme_wr32(c, nvme_sq_dbl(c, qid), *tail);
 
     if (c->ist_ready) {
@@ -243,9 +237,9 @@ int nvme_exec_cmd(nvme_ctrl_t *c, uint32_t qid, nvme_sqe_t *cmd)
         return (int) sf;
     }
 
-    /* Polling fallback — used during bringup before nvme_ist_start(). The rw,rw
-     * fence orders the phase-bit check against the CQE-tail reads (volatile
-     * alone is insufficient on RISC-V).
+    /* Polling fallback, used during bringup before nvme_ist_start(). A fence
+     * orders the phase-bit check against the CQE-tail reads (volatile alone is
+     * insufficient on RISC-V).
      */
     nvme_cqe_t *cq = (qid == 0) ? c->acq : c->iocq;
     uint32_t *head = (qid == 0) ? &c->acq_head : &c->iocq_head;
@@ -256,7 +250,7 @@ int nvme_exec_cmd(nvme_ctrl_t *c, uint32_t qid, nvme_sqe_t *cmd)
         volatile nvme_cqe_t *cqe = &cq[*head];
         uint16_t status = cqe->status;
         if ((status & 1u) == *phase) {
-            __asm__ __volatile__("fence rw,rw" ::: "memory");
+            nvme_completion_fence();
             uint16_t done_cid = cqe->cid;
             uint16_t sf = (uint16_t) (status >> 1);
 

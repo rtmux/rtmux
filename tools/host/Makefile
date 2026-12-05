@@ -45,7 +45,8 @@ PROGS = $(BUILD_BASE)/mkasmoff $(BUILD_BASE)/mkromfs $(BUILD_BASE)/treeromfs \
         $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test \
         $(BUILD_BASE)/heap-arena-test $(BUILD_BASE)/kernel-alloc-test $(BUILD_BASE)/iodir-test \
         $(BUILD_BASE)/request-current-test $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
-        $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test
+        $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test \
+        $(BUILD_BASE)/nvme-flush-test $(BUILD_BASE)/lkl-blk-flush-test
 
 # Each tool compiles and links its sources in one command, so -MMD cannot give a
 # per-tool dependency file (with several sources it writes one named after each
@@ -62,6 +63,25 @@ HOST_HDRS = $(wildcard $(TOPDIR)/include/*.h $(TOPDIR)/include/*/*.h \
                        $(TOPDIR)/tests/userland/outcome.h)
 
 all: $(PROGS)
+
+# dev-nvme's queue code against a software controller, which runs when the
+# driver sleeps.
+NVME_DIR = ../../userland/dev-nvme
+NVME_TEST_SRCS = $(TEST_DIR)/nvme-model.c $(NVME_DIR)/nvme-ctrl.c \
+                 $(NVME_DIR)/nvme-admin.c $(NVME_DIR)/nvme-io.c
+$(BUILD_BASE)/nvme-flush-test: $(TEST_DIR)/test-nvme-flush.c $(NVME_TEST_SRCS) \
+                               $(TEST_DIR)/nvme-model.h $(NVME_DIR)/nvme.h \
+                               $(wildcard $(TEST_DIR)/nvme-shim/*.h $(TEST_DIR)/nvme-shim/*/*.h)
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_GNU_SOURCE -Dnanosleep=nvme_model_nanosleep \
+	    -I$(TEST_DIR)/nvme-shim -I$(NVME_DIR) -idirafter ../../arch/riscv/include \
+	    -o $@ $(TEST_DIR)/test-nvme-flush.c $(NVME_TEST_SRCS) -lpthread
+
+$(BUILD_BASE)/lkl-blk-flush-test: $(TEST_DIR)/test-lkl-blk-flush.c ../../servers/lkl/blk-flush.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_GNU_SOURCE -I../../servers/lkl -o $@ $<
 
 $(BUILD_BASE)/tty-ldisc-test: $(TEST_DIR)/test-tty-ldisc.c ../../lib/libc/ioserv/tty-ldisc.c \
                               ../../internal/include/sys/ioserv-ldisc.h
@@ -533,6 +553,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
             $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
             $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
             $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test \
+            $(BUILD_BASE)/nvme-flush-test $(BUILD_BASE)/lkl-blk-flush-test \
             $(BUILD_BASE)/strftime-test $(BUILD_BASE)/strftime-asan-test \
             $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/libc-algorithms-test \
             $(BUILD_BASE)/tz-test $(BUILD_BASE)/tz-asan-test $(TZ_ZONES)/.stamp \
@@ -589,6 +610,8 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/channel-gate-test
 	$(Q)$(BUILD_BASE)/interrupt-owner-test
 	$(Q)$(BUILD_BASE)/load-stats-test
+	$(Q)$(BUILD_BASE)/nvme-flush-test
+	$(Q)$(BUILD_BASE)/lkl-blk-flush-test
 	$(Q)$(BUILD_BASE)/pci-args-test
 	$(Q)out=$$($(BUILD_BASE)/libc-algorithms-test) || { printf '%s\n' "$$out"; exit 1; }
 	$(Q)$(PYTHON) $(TEST_DIR)/test-capability-namespace-doc.py

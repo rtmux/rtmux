@@ -33,6 +33,8 @@ leak-gate
 least-privilege-manifest
 lkl-contain
 lkl-fsd-crash
+lkl-fsd-flush
+lkl-fsd-flush-fail
 lkl-fsd-restart
 lkl-fsd-tree
 lkl-fsd-tree-isolated

@@ -472,8 +472,10 @@ STUB_OVERRIDES = {
         "marshals _IO_SYNC; a bad fd is EBADF.  Every native filesystem is "
         "RAM-backed (read-only romfs/cpiofs/capfs, mmap-backed shmem), so there "
         "is no slower durable tier to flush and their sync handlers return 0; "
-        "lkl-fsd performs a real sync.  A char device or pipe without a sync "
-        "handler still returns ENOSYS",
+        "lkl-fsd performs a real sync.  A dev-nvme block node sends an NVMe "
+        "FLUSH if the controller has a volatile write cache, and fails with "
+        "EIO if that fails.  A char device or pipe without a sync handler still "
+        "returns ENOSYS",
     ),
     "sync": (
         "implemented",
@@ -481,7 +483,8 @@ STUB_OVERRIDES = {
         "DEVCTL_FS_SYNC (a server that does not know it answers ENOSYS, which "
         "counts as flushed), under one 2 s bound for the whole sweep; sync() "
         "has no failure indication, so a refused or timed-out sweep is silent "
-        "(roottask logs it).  Only lkl-fsd has a durable tier to flush.  "
+        "(roottask logs it).  Of the swept servers only lkl-fsd has a durable "
+        "tier to flush; writes to a raw dev-nvme node need fsync().  "
         "shutdown and reboot run the same sweep before powering off",
     ),
     "fdatasync": (
@@ -489,8 +492,10 @@ STUB_OVERRIDES = {
         "marshals _IO_SYNC; a bad fd is EBADF.  Every native filesystem is "
         "RAM-backed (read-only romfs/cpiofs/capfs, mmap-backed shmem), so there "
         "is no slower durable tier to flush and their sync handlers return 0; "
-        "lkl-fsd performs a real sync.  A char device or pipe without a sync "
-        "handler still returns ENOSYS",
+        "lkl-fsd performs a real sync.  A dev-nvme block node sends an NVMe "
+        "FLUSH if the controller has a volatile write cache, and fails with "
+        "EIO if that fails.  A char device or pipe without a sync handler still "
+        "returns ENOSYS",
     ),
     "openat": (
         "implemented",

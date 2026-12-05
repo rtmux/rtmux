@@ -64,6 +64,7 @@ typedef struct _dispatch dispatch_t;
 #define NVME_ADMIN_OP_IDENTIFY 0x06
 
 /* NVM command-set opcodes. */
+#define NVME_NVM_OP_FLUSH 0x00
 #define NVME_NVM_OP_WRITE 0x01
 #define NVME_NVM_OP_READ 0x02
 
@@ -133,10 +134,15 @@ typedef struct __attribute__((packed)) {
     uint16_t cntlid;
     uint32_t ver;
     uint8_t pad1[172];  /* carries to offset 256 */
-    uint8_t rest[3840]; /* through end of 4 KiB */
+    uint8_t pad2[269];  /* carries to offset 525 */
+    uint8_t vwc;        /* bit 0: a volatile write cache is present */
+    uint8_t rest[3570]; /* through end of 4 KiB */
 } nvme_id_ctrl_t;
 
 _Static_assert(sizeof(nvme_id_ctrl_t) == 4096, "id_ctrl size");
+_Static_assert(offsetof(nvme_id_ctrl_t, vwc) == 525, "id_ctrl vwc");
+
+#define NVME_ID_VWC_PRESENT (1u << 0)
 
 /* Minimal view of Identify Namespace data (spec §5.15.2.2). */
 typedef struct __attribute__((packed)) {
@@ -206,6 +212,13 @@ typedef struct {
     uint32_t iocq_head;
     uint8_t iocq_phase;
 
+    /* Volatile write cache, from Identify Controller, and the FLUSH commands
+     * sent for it and how many of them failed.
+     */
+    uint8_t vwc;
+    uint64_t flushes;
+    uint64_t flush_errors;
+
     /* First active namespace — what /dev/nvme0n1 binds to. */
     uint32_t ns_nsid;
     uint64_t ns_lba_size;   /* bytes per LBA */
@@ -248,6 +261,31 @@ static inline uint32_t nvme_sq_dbl(const nvme_ctrl_t *c, uint32_t qid)
 static inline uint32_t nvme_cq_dbl(const nvme_ctrl_t *c, uint32_t qid)
 {
     return NVME_REG_DBS_BASE + (2u * qid + 1u) * c->doorbell_stride;
+}
+
+/* Order the stores of a submission entry before the doorbell write: without it
+ * RISC-V may let the MMIO store pass them, and the controller reads a stale
+ * slot.
+ */
+static inline void nvme_doorbell_fence(void)
+{
+#ifdef __riscv
+    __asm__ __volatile__("fence w,o" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+/* Order the read of a completion entry's phase bit before the reads of the rest
+ * of it.
+ */
+static inline void nvme_completion_fence(void)
+{
+#ifdef __riscv
+    __asm__ __volatile__("fence rw,rw" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 }
 
 /* MMIO helpers — 32-bit is the basic unit; 64-bit writes are split. */
@@ -305,6 +343,22 @@ int nvme_cmd_write(nvme_ctrl_t *c,
                    uint64_t slba,
                    uint16_t nblocks,
                    void *buf);
+
+/* Take from Identify Controller whether a volatile write cache is present. */
+static inline void nvme_note_write_cache(nvme_ctrl_t *c,
+                                         const nvme_id_ctrl_t *id)
+{
+    c->vwc = id->vwc & NVME_ID_VWC_PRESENT;
+}
+
+int nvme_cmd_flush(nvme_ctrl_t *c, uint32_t nsid);
+
+/* Make every write to <nsid> that has completed durable: one FLUSH if the
+ * controller has a volatile write cache, else nothing.
+ *
+ * Return value: EOK, or EIO if the FLUSH failed.
+ */
+int nvme_sync_cache(nvme_ctrl_t *c, uint32_t nsid);
 
 /* Register /dev/nvme0n1 on the caller-supplied dispatch handle and enter the
  * dispatch loop. The dispatch MUST have been created before any /dev/pci

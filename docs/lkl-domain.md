@@ -933,7 +933,7 @@ recording stubs. These checks do not prove reset ordering or hardware completion
 personality archive) and exposes two entry modes:
 
 - `--boot-only`: start and stop the LKL kernel without mounting media.
-- `--serve-ext4 image mountpoint [-r]`: mount ext4 and serve it through an
+- `--serve-ext4 image mountpoint [-r] [--defer-writeback]`: mount ext4 and serve it through an
   RTMux I/O-service subtree.
 
 The served ext4 path opens the image read-write by default and mounts it `rw`;
@@ -945,6 +945,21 @@ domain remains active in the same QEMU boot.
 RTMux block fd.  A separate Linux block-driver domain would need delegated
 MMIO/IRQ/DMA authority and its own latency, crash, and footprint gates; the
 current ext4 acceptance tests do not claim that path.
+
+The LKL virtio-blk device offers no FLUSH, and the library drops a request
+without data, which a FLUSH is. The LKL kernel therefore takes the disk for
+write-through, and the shared block backend makes it one: it calls `fsync()` on
+the RTMux block fd after each write request, which `dev-nvme` answers with an
+NVMe FLUSH, and completes the request with an I/O error if that fails. A block
+server that cannot sync fails every write, and the first such failure is logged.
+The price is a FLUSH for every write request. QEMU mode `lkl-fsd-flush` serves
+the mount with `--defer-writeback` (no periodic write-back, an hourly journal
+commit timer, no inode table initialization in the background), so that the
+timers write nothing; short memory or journal space still would. It checks that
+a copy onto the mount causes no FLUSH, also after 7 s, that a sync of the file
+and a `sync()` each do, that no FLUSH fails, and that the disk sees more after
+the guest's last reading, with the shutdown sweep run. `lkl-fsd-flush-fail` checks that a
+failed FLUSH is `EIO` to the client.
 
 ### lkl-fsd operation examples
 
