@@ -1584,8 +1584,12 @@ retry_add:
     atomic_or(&thp->flags, RTMUX_FLG_THR_WAAA | RTMUX_FLG_THR_DETACHED);
 
     if (prp->num_active_threads == 0) {
-        /* get a default value for process/termination priority */
-        prp->terming_priority = act->priority;
+        /* The default termination priority is the one the first thread
+         * inherits, the spawner's. Not act->priority, which includes any loan
+         * the creator holds and, for a roottask worker, is never below the
+         * worker's own base.
+         */
+        prp->terming_priority = (uint8_t) inherit;
         prp->process_priority = 0; /* Set later on in the specret */
     }
 
