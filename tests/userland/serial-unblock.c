@@ -137,8 +137,10 @@ static pid_t wait_for(pid_t pid, int *status, long ms)
     return r;
 }
 
-/* A competing getty must give up while the first reader is parked. */
-static void test_getty_busy(void)
+/* A competing getty must give up while the first reader is parked. It gives
+ * the line cooked settings before it reads, so raw ones are restored after.
+ */
+static void test_getty_busy(int fd, const struct termios *raw)
 {
     char *argv[] = {"getty", SERIAL_DEV, NULL};
     pid_t pid;
@@ -155,7 +157,11 @@ static void test_getty_busy(void)
         kill(pid, SIGKILL);
         waitpid(pid, &status, 0);
     }
+    check(tcsetattr(fd, TCSANOW, raw) == 0, "getty restore raw serial line",
+          NULL);
 }
+
+static int tty_reader_parked(pid_t pid, int tty, long ms);
 
 /* Keep output on the console so the runner can count banners and errors. */
 static void test_getty_hangup(int fd, const struct termios *saved)
@@ -166,7 +172,7 @@ static void test_getty_hangup(int fd, const struct termios *saved)
     int status, rc;
     pid_t pid;
 
-    if (cfsetospeed(&hung, B0) != 0 || tcsetattr(fd, TCSANOW, &hung) != 0) {
+    if (cfsetospeed(&hung, B0) != 0) {
         test_fail("getty set B0", strerror(errno));
         return;
     }
@@ -182,6 +188,11 @@ static void test_getty_hangup(int fd, const struct termios *saved)
     if (rc) {
         test_fail("getty hangup spawn", strerror(rc));
     } else {
+        /* getty resets the line before its banner, so it is hung up once getty
+         * waits in its read.
+         */
+        check(tty_reader_parked(pid, fd, 5000), "getty reads the line", NULL);
+        check(tcsetattr(fd, TCSANOW, &hung) == 0, "getty set B0", NULL);
         sleep_ms(2250);
         check(kill(pid, SIGKILL) == 0, "getty waits on hung-up line", NULL);
         waitpid(pid, &status, 0);
@@ -278,7 +289,7 @@ void test_serial_unblock(void)
     if (a <= 0)
         return;
     sleep_ms(500); /* let it reach the driver and park */
-    test_getty_busy();
+    test_getty_busy(fd, &t);
     check(kill(a, SIGKILL) == 0, "serial_unblock kill parked reader", NULL);
     reaped = waitpid(a, &status, 0);
     snprintf(why, sizeof why, "pid=%d status=0x%x", (int) reaped, status);

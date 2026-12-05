@@ -1486,6 +1486,7 @@ typedef struct session_entry {
     pid_t tty_server;
     bool tty_changing;
     bool tty_waiter;
+    bool tty_dead; /* the leader has ended: no terminal is bound any more */
     struct session_entry *tty_next;
 } session_t;
 

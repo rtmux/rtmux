@@ -156,21 +156,7 @@ static int ser_signal_char(int c)
 
 static void serial_termios_init(void)
 {
-    ser_termios.c_iflag = ICRNL | BRKINT;
-    ser_termios.c_oflag = OPOST | ONLCR;
-    ser_termios.c_cflag = CS8 | CREAD | HUPCL;
-    ser_termios.c_ispeed = ser_termios.c_ospeed = B38400;
-    ser_termios.c_lflag = ECHO | ECHOE | ECHOK | ICANON | ISIG;
-    ser_termios.c_cc[VMIN] = 1;
-    ser_termios.c_cc[VEOF] = 0x04;
-    ser_termios.c_cc[VEOL] = 0;
-    ser_termios.c_cc[VERASE] = 0x08;
-    ser_termios.c_cc[VINTR] = 0x03;
-    ser_termios.c_cc[VKILL] = 0x15;
-    ser_termios.c_cc[VQUIT] = 0x1c;
-    ser_termios.c_cc[VSUSP] = 0x1a;
-    ser_termios.c_cc[VSTART] = 0x11;
-    ser_termios.c_cc[VSTOP] = 0x13;
+    ioserv_tty_cooked(&ser_termios);
 }
 
 static int ser_open(ioserv_context_t *ctp,

@@ -80,8 +80,8 @@ The script runs the virt machine with 256 MB RAM, the initramfs as initrd, and
 auto-creates `build/images/nvme.img` (192 MiB, 8 GPT partitions, p8 = `/usr`
 romfs). On a normal boot init mounts /usr, starts the pipe service, then runs
 /usr/sbin/sysinit/level1.sh from the disk. Getty accepts logins on the
-inherited /dev/text console. The accounts are `root`/`RTMux` and
-`rtmuxuser`/`rtmux`.
+/dev/text console it inherits, taking it from init's session. The accounts are
+`root`/`RTMux` and `rtmuxuser`/`rtmux`.
 
 Use `EMU_EXTRA_CMDLINE="-T -R1M,128M" ./scripts/emu.sh` to reserve 1 MiB
 at the highest available 128 MiB boundary; `EMU_EXTRA_CMDLINE` replaces

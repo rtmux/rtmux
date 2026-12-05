@@ -1655,4 +1655,7 @@ fi
 
 echo "Use 'shutdown' to power off."
 echo
+# getty gives each login the console, so open it anew: the old descriptors end
+# with the logins, and this shell takes the console as its terminal again.
+exec </dev/console >/dev/console 2>&1
 exec /bin/sh -i

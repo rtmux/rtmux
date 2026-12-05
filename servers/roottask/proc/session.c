@@ -113,6 +113,10 @@ static int tty_claim(session_t *sep, pid_t server)
             goto out;
     }
     if (server) {
+        if (sep->tty_dead) {
+            rc = ESRCH;
+            goto out;
+        }
         if (sep->fd != -1) {
             struct _server_info info;
             if (connect_server_info(0, (uint64_t) sep->fd, &info) == sep->fd) {
@@ -150,12 +154,33 @@ static void tty_finish(session_t *sep)
     pthread_mutex_unlock(&tty_bind_mutex);
 }
 
+/* Reserve a spare dispatch worker, trying for about a second: letting a
+ * terminal go is not left undone for a shortage that passes. 0, or -1.
+ */
+static int tty_reserve(void)
+{
+    static const struct timespec nap = {.tv_nsec = 1000000};
+
+    for (int tries = 0;; tries++) {
+        if (proc_thread_pool_reserve() == 0)
+            return 0;
+        if (tries == 1000)
+            return -1;
+        (void) nanosleep(&nap, NULL);
+    }
+}
+
+/* Take the terminal behind fd back from its session and close fd: root holds it
+ * again, and no session has it. reserved: the caller holds a spare dispatch
+ * worker; else one is waited for a while here.
+ */
 static void tty_release(int fd, bool reserved)
 {
     pid_t none = 0;
 
-    if (!reserved && proc_thread_pool_reserve() != 0) {
+    if (!reserved && tty_reserve() != 0) {
         /* Neither devctl nor close can self-send without a spare worker. */
+        root_warn("session: no worker to take a terminal back\n");
         (void) connect_detach_r((uint64_t) fd);
         return;
     }
@@ -283,6 +308,141 @@ unref:
     return status;
 }
 
+/* Take the terminal of sep, which the caller has claimed, back from it. With
+ * ended_leader, the pid of the session's leader that has ended, the foreground
+ * group is hung up too (SIGHUP, then SIGCONT for its stopped members).
+ * reserved: as for tty_release. Ends the claim.
+ */
+static void session_take_tty(session_t *sep, pid_t ended_leader, bool reserved)
+{
+    pid_t fg;
+    int fd;
+
+    proc_pgrp_lock();
+    fd = sep->fd;
+    fg = sep->pgrp;
+    sep->fd = -1;
+    proc_pgrp_unlock();
+    if (fd >= 0)
+        tty_release(fd, reserved);
+    tty_finish(sep);
+    if (fd >= 0 && ended_leader)
+        proc_jobctl_hangup(ended_leader, fg);
+}
+
+/* From here on no terminal is bound for sep, whose leader is ending. */
+static void session_set_dead(session_t *sep)
+{
+    pthread_mutex_lock(&tty_bind_mutex);
+    sep->tty_dead = true;
+    pthread_mutex_unlock(&tty_bind_mutex);
+}
+
+/* The leader of sep, process leader, is ending. Its terminal, if it has one, is
+ * taken back. No binding is made for the session from here on, and one under
+ * way is waited out and taken back too. No lock held.
+ */
+static void session_hangup(session_t *sep, pid_t leader)
+{
+    static const struct timespec nap = {.tv_nsec = 1000000};
+    int rc, tries;
+
+    session_set_dead(sep);
+    for (tries = 0; (rc = tty_claim(sep, 0)) != EOK && tries < 5000; tries++)
+        (void) nanosleep(&nap, NULL);
+    if (rc != EOK) {
+        root_warn("session: pid %d: its terminal stays busy (%d)\n",
+                  (int) leader, rc);
+        return;
+    }
+    session_take_tty(sep, leader, false);
+}
+
+/* proc_session_leader_exit — process pid is ending: when it leads a session,
+ * end that session's hold on its terminal. Called without locks, before the
+ * parent is told of the exit.
+ */
+void proc_session_leader_exit(pid_t pid)
+{
+    pid_t sid, pgid;
+    session_t *sep = root_session_link_of(pid, &sid, &pgid);
+
+    if (!sep)
+        return;
+    if (sid == pid && pid != ROOTTASK_PID)
+        session_hangup(sep, pid);
+    proc_session_unref(sep);
+}
+
+/* Whether the leader of sep has begun to exit, or is gone. */
+static bool session_leader_ending(const session_t *sep)
+{
+    root_proc_info_t qinfo;
+
+    return process_query_info(sep->leader, &qinfo) != EOK ||
+           (qinfo.flags & (RTMUX_FLG_PROC_TERMING | RTMUX_FLG_PROC_ZOMBIE));
+}
+
+/* TTY_REVOKE: take the terminal on the caller's descriptor id from the session
+ * that holds it, if one does, so that a new session can have it. Root only. A
+ * living session is not signalled: it is the caller's own as often as not
+ * (getty under init). One whose leader is ending is hung up as its exit would,
+ * since a wait for the leader can return before that exit got here. EBUSY while
+ * a binding of that terminal is changing.
+ */
+static int session_tty_revoke(ioserv_context_t *ctp, proc_session_t *msg)
+{
+    struct _server_info info;
+    session_t *sep;
+    uint32_t links;
+    pid_t ended = 0;
+
+    if (!proc_isaccess(0, &ctp->info))
+        return EPERM;
+    if (connect_server_info(ctp->info.pid, (uint64_t) msg->i.id, &info) !=
+        msg->i.id)
+        return EBADF;
+    if (proc_thread_pool_reserve() != 0)
+        return EAGAIN;
+
+    pthread_mutex_lock(&tty_bind_mutex);
+    for (sep = tty_sessions; sep && sep->tty_server != info.pid;
+         sep = sep->tty_next)
+        ;
+    if (!sep) {
+        pthread_mutex_unlock(&tty_bind_mutex);
+        proc_thread_pool_reserve_done();
+        return EOK;
+    }
+
+    /* A listed session is not freed while the lock is held, but its last link
+     * may be gone: then it is letting the terminal go itself.
+     */
+    links = __atomic_load_n(&sep->links, __ATOMIC_RELAXED);
+    while (links &&
+           !__atomic_compare_exchange_n(&sep->links, &links, links + 1, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        ;
+    if (!links || sep->tty_changing) {
+        pthread_mutex_unlock(&tty_bind_mutex);
+        if (links)
+            proc_session_unref(sep);
+        proc_thread_pool_reserve_done();
+        return EBUSY;
+    }
+    sep->tty_changing = true;
+    pthread_mutex_unlock(&tty_bind_mutex);
+
+    if (session_leader_ending(sep)) {
+        session_set_dead(sep);
+        ended = sep->leader;
+    }
+    session_take_tty(sep, ended, true);
+    proc_thread_pool_reserve_done();
+    proc_session_unref(sep);
+    return EOK;
+}
+
 /* SETPGRP: record group id as the foreground group of the session led by sid,
  * for a terminal server. pgrp_mutex held, so that the group cannot lose its
  * last member to another session between the check and the record.
@@ -337,8 +497,8 @@ static int session_setpgrp(ioserv_context_t *ctp, proc_session_t *msg)
 /* proc_msg_session — handle a _PROC_SESSION message.
  *
  * Dispatches the session events: TCSETSID (assign / drop a controlling
- * terminal), SETSID (create a new session), and SETPGRP (move a process into a
- * process group).
+ * terminal), TTY_REVOKE (take one from its session), SETSID (create a new
+ * session), and SETPGRP (move a process into a process group).
  *
  * Parameters:
  *   ctp : I/O service context (ctp->info.pid = calling process)
@@ -350,6 +510,9 @@ int proc_msg_session(ioserv_context_t *ctp, proc_session_t *msg)
     switch (msg->i.event) {
     case _PROC_SESSION_TCSETSID:
         return session_tcsetsid(ctp, msg);
+
+    case _PROC_SESSION_TTY_REVOKE:
+        return session_tty_revoke(ctp, msg);
 
     case _PROC_SESSION_SETSID: {
         session_t *old = NULL;

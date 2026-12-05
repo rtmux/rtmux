@@ -21,7 +21,9 @@ backed by generated evidence rather than this page:
 
 **Userland and services**
 - Multi-user login: toolbox `getty`/`login` with `crypt(3)` SHA-512 against
-  `/etc/shadow`, uid/gid drop, and the shell from `/etc/passwd`.
+  `/etc/shadow`, uid/gid drop, and the shell from `/etc/passwd`. Each login is
+  a session of its own that holds the terminal until it ends
+  ([architecture.md](architecture.md)).
 - toolbox `sh` with scripts, builtins, redirection, pipelines, and
   `spawn`-based startup; dynamically linked applets (`ls`, `cat`, `ps`, `top`,
   `vi`, `mount`, `dmesg`, `shutdown`, `setconsole`, ...).

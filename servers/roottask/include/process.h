@@ -159,7 +159,10 @@ bool mem_write_fails(int stage);
  */
 void proc_tty_init(void);
 void proc_session_unref(session_t *sep);
+void proc_session_leader_exit(pid_t pid);
+void proc_jobctl_hangup(pid_t sid, pid_t fg);
 session_t *root_session_link_of(pid_t pid, pid_t *sid, pid_t *pgid);
+void root_process_ids(pid_t pid, pid_t *sid, pid_t *pgrp);
 
 /* exit.c */
 int proc_exit(ioserv_context_t *ctp, union proc_msg_union *msg);

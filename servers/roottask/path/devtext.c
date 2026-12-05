@@ -662,23 +662,7 @@ void devtext_init(void)
     /* Priority inheritance: see the comment at text_mutex. */
     root_mutex_init_pi(&text_mutex);
     root_mutex_init_pi(&text_out_mutex);
-    /* Sensible terminal defaults so the shell gets ECHO | ICANON */
-    text_termios.c_iflag = ICRNL | BRKINT;
-    text_termios.c_oflag = OPOST | ONLCR;
-    text_termios.c_cflag = CS8 | CREAD | HUPCL;
-    text_termios.c_ispeed = text_termios.c_ospeed = B38400;
-    text_termios.c_lflag = ECHO | ECHOE | ECHOK | ICANON | ISIG;
-    text_termios.c_cc[VEOF] = 0x04; /* ^D */
-    text_termios.c_cc[VEOL] = 0;
-    text_termios.c_cc[VERASE] = 0x08; /* ^H */
-    text_termios.c_cc[VINTR] = 0x03;  /* ^C */
-    text_termios.c_cc[VKILL] = 0x15;  /* ^U */
-    text_termios.c_cc[VMIN] = 1;
-    text_termios.c_cc[VQUIT] = 0x1c;  /* ^\ */
-    text_termios.c_cc[VSUSP] = 0x1a;  /* ^Z */
-    text_termios.c_cc[VSTART] = 0x11; /* ^Q */
-    text_termios.c_cc[VSTOP] = 0x13;  /* ^S */
-    text_termios.c_cc[VTIME] = 0;
+    ioserv_tty_cooked(&text_termios);
 
     {
         struct _thread_attr attr;

@@ -562,6 +562,14 @@ int proc_terminate(message_context_t *ctp,
 
     root_trace("proc_terminate: pid=%d abnormal cleanup\n", pid);
 
+    /* A session leader takes the session's terminal with it, ahead of the rest
+     * of the cleanup. That takes other processes' locks, so this one's is
+     * dropped; the slot stays the process's while its cleanup is under way.
+     */
+    root_proc_unlock(pid);
+    proc_session_leader_exit(pid);
+    (void) root_proc_lock(pid);
+
     /* An exit the kernel began (a fault, DESTROYALL) is marked here too, before
      * the unmap below waits for the address-space lock: a MAP still zeroing
      * pages for the process then stops (pq_zero) instead of holding it.

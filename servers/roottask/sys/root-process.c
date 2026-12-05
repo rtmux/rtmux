@@ -102,6 +102,21 @@ pid_t root_session_leader(const root_process_t *p)
     return p->session ? p->session->leader : ROOTTASK_PID;
 }
 
+/* Report the session and process group ids of process pid, read together under
+ * slot_lock. Both are left alone for a process that no longer owns its slot.
+ */
+void root_process_ids(pid_t pid, pid_t *sid, pid_t *pgrp)
+{
+    const root_process_t *p = root_proc(pid);
+
+    pthread_mutex_lock(&slot_lock);
+    if (p->pid == pid) {
+        *sid = root_session_leader(p);
+        *pgrp = root_process_pgrp(p);
+    }
+    pthread_mutex_unlock(&slot_lock);
+}
+
 /* Take one link on the session of process pid, and report its session id, in
  * one hold of slot_lock: root_process_fini clears the slot and takes its
  * session away under the same lock, so a parent that is being torn down cannot

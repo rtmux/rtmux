@@ -128,6 +128,18 @@ static int jc_signal_group(pid_t pgrp, pid_t sid, int signo, pid_t sender)
     return n;
 }
 
+/* proc_jobctl_hangup — the session led by sid lost its terminal when its leader
+ * ended: send its foreground group fg SIGHUP, and SIGCONT so that a stopped
+ * member gets to act on it.
+ */
+void proc_jobctl_hangup(pid_t sid, pid_t fg)
+{
+    if (fg <= 0)
+        return;
+    (void) jc_signal_group(fg, sid, SIGHUP, sid);
+    (void) jc_signal_group(fg, sid, SIGCONT, sid);
+}
+
 /* proc_jobctl_query — describe client pid's standing on the terminal that
  * server serves.
  *

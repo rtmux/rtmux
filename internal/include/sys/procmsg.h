@@ -99,6 +99,9 @@ enum {
     _PROC_SESSION_TCSETSID,
     _PROC_SESSION_SETPGRP,
     _PROC_SESSION_VALIDATE_PGRP,
+    /* root: take the terminal on descriptor id from whichever session holds it
+     */
+    _PROC_SESSION_TTY_REVOKE,
 };
 
 struct inheritance {

@@ -244,7 +244,8 @@ static const struct toolbox_applet applets[] = {
     {"sleep", applet_sleep, "sleep SECONDS"},
     {"sort", applet_sort, "sort [-bfnru] [FILE ...]"},
     {"stat", applet_stat, "stat FILE ..."},
-    {"stty", applet_stty, "stty [-a] [isig | -isig | tostop | -tostop ...]"},
+    {"stty", applet_stty,
+     "stty [-a] [[-]isig | [-]tostop | [-]icanon | [-]echo ...]"},
     {"sync", applet_sync, "sync [FILE ...]"},
     {"tail", applet_tail, "tail [-n LINES] [FILE ...]"},
     {"tee", applet_tee, "tee [-a] [FILE ...]"},
@@ -284,6 +285,7 @@ const struct toolbox_applet *toolbox_applets(void)
 struct proc_row {
     pid_t pid;
     pid_t ppid;
+    pid_t sid;
     unsigned pri;
     unsigned threads;
     uint64_t cpu_ns;
@@ -639,6 +641,7 @@ static int read_proc_row(pid_t pid, struct proc_row *row)
 
     row->pid = info.pid;
     row->ppid = info.parent;
+    row->sid = info.sid;
     row->pri = info.priority;
     row->threads = info.num_threads;
     row->cpu_ns = info.utime + info.stime;
@@ -716,11 +719,12 @@ static int cmp_proc_cpu(const void *a, const void *b)
 
 static void print_ps_rows(struct proc_row *rows, size_t count)
 {
-    printf("%5s %5s %3s %3s %-8s %8s %s\n", "PID", "PPID", "PRI", "THR",
-           "STATE", "CPUms", "COMMAND");
+    printf("%5s %5s %5s %3s %3s %-8s %8s %s\n", "PID", "PPID", "SID", "PRI",
+           "THR", "STATE", "CPUms", "COMMAND");
     for (size_t i = 0; i < count; i++) {
-        printf("%5d %5d %3u %3u %-8s %8llu %s\n", (int) rows[i].pid,
-               (int) rows[i].ppid, rows[i].pri, rows[i].threads, rows[i].state,
+        printf("%5d %5d %5d %3u %3u %-8s %8llu %s\n", (int) rows[i].pid,
+               (int) rows[i].ppid, (int) rows[i].sid, rows[i].pri,
+               rows[i].threads, rows[i].state,
                (unsigned long long) (rows[i].cpu_ns / 1000000ULL),
                rows[i].name);
     }
@@ -1034,6 +1038,12 @@ static int applet_login(int argc, char **argv)
     pid_t pid;
     int status;
 
+    /* getty starts login in a session of its own, which takes the terminal for
+     * the user who logs in. A login run inside a session leaves its terminal
+     * alone.
+     */
+    bool handoff = getsid(0) == getpid() && isatty(STDIN_FILENO) > 0;
+
     if (argc > 2) {
         fprintf(stderr, "usage: login [USER]\n");
         return 1;
@@ -1079,12 +1089,29 @@ static int applet_login(int argc, char **argv)
     if (chdir(pw->pw_dir) != 0)
         chdir("/");
 
+    /* A terminal the session already has is let go while still root, and taken
+     * again below as the user's.
+     */
+    if (handoff && tcgetsid(STDIN_FILENO) == getpid() &&
+        tcsetsid(-1, getpid()) != 0) {
+        perror("login: cannot let the terminal go");
+        return 1;
+    }
+
     if (setgid(pw->pw_gid) < 0) {
         perror("setgid");
         return 1;
     }
     if (setuid(pw->pw_uid) < 0) {
         perror("setuid");
+        return 1;
+    }
+
+    /* The terminal's holder is the session leader's user, so it is taken now.
+     * Without it the login ends: it never goes on in a session without one.
+     */
+    if (handoff && tcsetsid(STDIN_FILENO, getpid()) != 0) {
+        perror("login: cannot take the terminal");
         return 1;
     }
 
@@ -3134,8 +3161,9 @@ static void stty_print_cc(const char *name, cc_t c)
 }
 
 /* stty — show or change the terminal on standard input. Only the settings that
- * decide job control are changeable: isig (the INTR/QUIT/SUSP characters raise
- * signals) and tostop (a background write stops with SIGTTOU).
+ * decide job control and typing are changeable: isig (the INTR/QUIT/SUSP
+ * characters raise signals), tostop (a background write stops with SIGTTOU),
+ * icanon (input by lines) and echo.
  */
 static int applet_stty(int argc, char **argv)
 {
@@ -3157,6 +3185,10 @@ static int applet_stty(int argc, char **argv)
             bit = ISIG;
         } else if (!strcmp(name, "tostop")) {
             bit = TOSTOP;
+        } else if (!strcmp(name, "icanon")) {
+            bit = ICANON;
+        } else if (!strcmp(name, "echo")) {
+            bit = ECHO;
         } else {
             fprintf(stderr, "stty: invalid argument '%s'\n", argv[i]);
             return 1;

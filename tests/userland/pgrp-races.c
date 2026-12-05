@@ -387,7 +387,7 @@ int pgrp_tty_child(int race)
     if (tty_server_sid(fd1) != a.sid)
         return TTY_NOTBOUND;
     if (!race)
-        return TTY_OK; /* leave it bound: the last member's reap unbinds it */
+        return TTY_OK; /* leave it bound: the leader's exit unbinds it */
     int hold;
     pid_t probe = test_hold_spawn("--pgrp-tty-other", &hold);
     if (probe < 0)
