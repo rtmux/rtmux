@@ -510,6 +510,7 @@ struct readdir_ctx {
     int skip;           /* entries to skip (for offset) */
     const char *prefix; /* directory prefix filter */
     int prefix_len;
+    bool full; /* an entry did not fit: it and the rest go in the next read */
 };
 
 static void readdir_cb(const cpio_file_info_t *info, void *user_data)
@@ -532,6 +533,9 @@ static void readdir_cb(const cpio_file_info_t *info, void *user_data)
     if (strchr(name, '/'))
         return;
 
+    if (ctx->full)
+        return;
+
     /* Skip entries before the read offset */
     if (ctx->entry_idx < ctx->skip) {
         ctx->entry_idx++;
@@ -541,8 +545,10 @@ static void readdir_cb(const cpio_file_info_t *info, void *user_data)
     size_t reclen = offsetof(struct dirent, d_name) + strlen(name) + 1;
     reclen = lib_align_up_size(reclen, 8);
 
-    if (ctx->used_bytes + reclen > ctx->max_bytes)
+    if (ctx->used_bytes + reclen > ctx->max_bytes) {
+        ctx->full = true;
         return;
+    }
 
     struct dirent *dp = (struct dirent *) ((char *) ctx->dp + ctx->used_bytes);
     dp->d_ino = cpiofs_inode(info->data);
@@ -572,6 +578,7 @@ static int cpiofs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
         .skip = (int) ocb->pos,
         .prefix = ocb->prefix_len > 0 ? ocb->prefix : NULL,
         .prefix_len = ocb->prefix_len,
+        .full = false,
     };
 
     cpio_iterate(cpio_base, cpio_size, readdir_cb, &ctx);
