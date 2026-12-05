@@ -54,7 +54,7 @@ POSIX1_SRCS = sleep.c write.c read.c close.c fstat.c fdatasync.c fsync.c sync.c 
               pipe.c waitpid.c getcwd.c isatty.c creat.c \
               tcgetattr.c tcsetattr.c tcgetpgrp.c tcgetsid.c tcflush.c tcdrain.c \
               tcflow.c tcsendbreak.c termios-speed.c \
-              statvfs.c poll.c select.c resource.c fcntl.c signal.c iodir.c _exit.c exec.c raise.c unlink.c \
+              statvfs.c poll.c select.c resource.c fcntl.c signal.c iodir.c _exit.c exec.c raise.c unlink.c rename.c \
               gettimeofday.c localtime.c tzfile.c time-conv.c strftime.c setjmp.c uname.c
 
 ifeq ($(ARCH),riscv)
@@ -99,7 +99,7 @@ IOSERV_SRCS = open-bind.c handler.c io-handler.c \
               mmap-handler.c status.c \
               notify-handler.c openfd-handler.c \
               unblock-handler.c devino.c data.c \
-              detach-id.c notify-list.c tty-ldisc.c
+              detach-id.c notify-list.c tty-ldisc.c io-perm.c
 
 POSIX1D_SRCS = posix-spawnattr-getpgroup.c \
                posix-spawnattr-getsched.c posix-spawnattr-getsig.c \

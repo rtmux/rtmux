@@ -46,7 +46,8 @@ PROGS = $(BUILD_BASE)/mkasmoff $(BUILD_BASE)/mkromfs $(BUILD_BASE)/treeromfs \
         $(BUILD_BASE)/heap-arena-test $(BUILD_BASE)/kernel-alloc-test $(BUILD_BASE)/iodir-test \
         $(BUILD_BASE)/request-current-test $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
         $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test \
-        $(BUILD_BASE)/nvme-flush-test $(BUILD_BASE)/lkl-blk-flush-test
+        $(BUILD_BASE)/nvme-flush-test $(BUILD_BASE)/lkl-blk-flush-test \
+        $(BUILD_BASE)/io-perm-test $(BUILD_BASE)/vi-save-test
 
 # Each tool compiles and links its sources in one command, so -MMD cannot give a
 # per-tool dependency file (with several sources it writes one named after each
@@ -229,6 +230,17 @@ $(BUILD_BASE)/open-bind-test: $(TEST_DIR)/test-open-bind.c $(IOSERV_DIR)/open-bi
 	$(msg) HOSTCC $(notdir $@)
 	$(Q)$(HOST_CC) -I$(IOSERV_DIR) -I../../lib/libc/internal -I../../include \
 	    -I../../internal/include $(HOST_CFLAGS) -Dcalloc=fail_binding_alloc -o $@ $(filter %.c,$^)
+
+$(BUILD_BASE)/io-perm-test: $(TEST_DIR)/test-io-perm.c $(IOSERV_DIR)/io-perm.c
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) -I../../include -I../../internal/include \
+	    -I../../arch/riscv/include $(HOST_CFLAGS) -o $@ $(filter %.c,$^)
+
+$(BUILD_BASE)/vi-save-test: $(TEST_DIR)/test-vi-save.c ../../userland/utils/vi-save.c ../../userland/utils/vi-save.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -o $@ $<
 
 # libc strftime against the host headers, renamed so the host copy is never
 # called. When the host compiler supports AddressSanitizer a second build runs
@@ -562,7 +574,8 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
             $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test \
             $(BUILD_BASE)/sh-host $(BUILD_BASE)/iodir-test \
             $(BUILD_BASE)/request-current-test $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
-            $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test
+            $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test \
+            $(BUILD_BASE)/io-perm-test $(BUILD_BASE)/vi-save-test
 	$(Q)$<
 	$(Q)$(BUILD_BASE)/iodir-test
 	$(Q)$(BUILD_BASE)/cap-table-test
@@ -587,6 +600,8 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/confstr-test
 	$(Q)$(BUILD_BASE)/rtc-boot-time-test
 	$(Q)$(BUILD_BASE)/open-bind-test
+	$(Q)$(BUILD_BASE)/io-perm-test
+	$(Q)$(BUILD_BASE)/vi-save-test
 	$(Q)$(BUILD_BASE)/outcomes-test >/dev/null
 	$(Q)$(BUILD_BASE)/sv39-lookup-test
 	$(Q)$(BUILD_BASE)/sv39-manip-test

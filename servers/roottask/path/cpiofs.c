@@ -6,7 +6,8 @@
  *
  * Mounts the in-memory CPIO archive (loaded by the kernel from the "ramdisk"
  * asinfo entry) at /. Files are read directly from the archive data in physical
- * memory — no copying needed.
+ * memory, without copying. Opening a file needs search permission on every
+ * directory down to it, and read permission when the open asks to read.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -72,6 +73,9 @@ struct cpiofs_ocb {
     const uint8_t *data; /* pointer into CPIO archive */
     uint32_t size;       /* file size */
     uint32_t mode;       /* file mode */
+    uint32_t uid;        /* file owner */
+    uint32_t gid;        /* file group */
+    bool readable;       /* the open asked to read, and was checked for it */
     off_t pos;           /* current read position */
     char *prefix;        /* directory path for readdir, NULL otherwise */
     int prefix_len;
@@ -164,20 +168,62 @@ static void ocb_free(struct cpiofs_ocb *ocb)
     __atomic_sub_fetch(&ocb_live, 1, __ATOMIC_RELAXED);
 }
 
+static int cpiofs_check_perm(ioserv_context_t *ctp,
+                             const cpio_file_info_t *info,
+                             unsigned want,
+                             unsigned ioflag)
+{
+    if (ioflag & O_REALIDS)
+        want |= IOSERV_PERM_REALIDS;
+    return ioserv_check_perm(ctp, info->mode, (uid_t) info->uid,
+                             (gid_t) info->gid, want);
+}
+
+/* Check search permission on each directory of the prefix of path, from the
+ * top. The walk stops at a component that is missing or not a directory, which
+ * the lookup of the whole path then reports. The root is always searchable.
+ */
+static int cpiofs_search(ioserv_context_t *ctp,
+                         const char *path,
+                         unsigned ioflag)
+{
+    char prefix[CPIOFS_PREFIX_MAX];
+    cpio_file_info_t info;
+
+    for (const char *s = strchr(path, '/'); s; s = strchr(s + 1, '/')) {
+        size_t plen = (size_t) (s - path);
+        int err;
+
+        if (plen + 1 > sizeof(prefix))
+            return ENAMETOOLONG;
+        memcpy(prefix, path, plen);
+        prefix[plen] = '\0';
+        if (!cpio_find_file(cpio_base, cpio_size, prefix, &info) ||
+            !S_ISDIR(info.mode))
+            break;
+        if ((err = cpiofs_check_perm(ctp, &info, S_IXOTH, ioflag)))
+            return err;
+    }
+    return EOK;
+}
+
 /* Connect function: open */
 static int cpiofs_open(ioserv_context_t *ctp,
                        io_open_t *msg,
                        void *extra,
                        void *reserved)
 {
-    const char *path = msg->connect.path;
+    /* Search and lookup see the same name: a raw connect may start with any mix
+     * of "/" and "./".
+     */
+    const char *path = cpio_normalize_name(msg->connect.path);
 
     root_trace("cpiofs_open: path='%s' scoid=0x%x pid=%d coid=%d\n", path,
                ctp->info.scoid, ctp->info.pid, ctp->info.coid);
     cpio_file_info_t info;
 
     /* Root directory open ("/rd/" itself) */
-    if (path[0] == '\0' || (path[0] == '/' && path[1] == '\0')) {
+    if (path[0] == '\0') {
         /* The root exists, so O_CREAT|O_EXCL is EEXIST. */
         if ((msg->connect.ioflag & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL))
             return EEXIST;
@@ -193,6 +239,7 @@ static int cpiofs_open(ioserv_context_t *ctp,
         ocb->data = NULL;
         ocb->size = 0;
         ocb->mode = S_IFDIR | 0555;
+        ocb->readable = msg->connect.ioflag & _IO_FLAG_RD;
         ocb->pos = 0;
         if (ioserv_open_bind(ctp, ocb, 0) == -1) {
             ocb_free(ocb);
@@ -201,9 +248,10 @@ static int cpiofs_open(ioserv_context_t *ctp,
         return EOK;
     }
 
-    /* Strip leading slash if present */
-    if (path[0] == '/')
-        path++;
+    int err = cpiofs_search(ctp, path, msg->connect.ioflag);
+
+    if (err)
+        return err;
 
     if (!cpio_find_file(cpio_base, cpio_size, path, &info)) {
         /* On this read-only filesystem O_CREAT of a not-found leaf is EROFS
@@ -251,9 +299,7 @@ static int cpiofs_open(ioserv_context_t *ctp,
         memcpy(target_buf, info.data, len);
         target_buf[len] = '\0';
 
-        if (target_buf[0] == '/') {
-            target = target_buf + 1;
-        } else {
+        if (target_buf[0] != '/') {
             /* prepend parent dir of "path" */
             const char *slash = strrchr(path, '/');
             if (slash) {
@@ -265,6 +311,9 @@ static int cpiofs_open(ioserv_context_t *ctp,
                 target = resolved;
             }
         }
+        target = cpio_normalize_name(target);
+        if ((err = cpiofs_search(ctp, target, msg->connect.ioflag)))
+            return err;
         if (!cpio_find_file(cpio_base, cpio_size, target, &info))
             return ENOENT;
     }
@@ -294,6 +343,14 @@ static int cpiofs_open(ioserv_context_t *ctp,
     if (msg->connect.ioflag & (_IO_FLAG_WR | O_TRUNC))
         return S_ISDIR(info.mode) ? EISDIR : EROFS;
 
+    /* A final "." is a lookup in the directory it names. */
+    if ((msg->connect.eflag & _IO_CONNECT_EFLAG_DOT) && S_ISDIR(info.mode) &&
+        (err = cpiofs_check_perm(ctp, &info, S_IXOTH, msg->connect.ioflag)))
+        return err;
+    if ((msg->connect.ioflag & _IO_FLAG_RD) &&
+        (err = cpiofs_check_perm(ctp, &info, S_IROTH, msg->connect.ioflag)))
+        return err;
+
     struct cpiofs_ocb *ocb = ocb_alloc();
     if (!ocb)
         return ENOMEM;
@@ -301,6 +358,9 @@ static int cpiofs_open(ioserv_context_t *ctp,
     ocb->data = info.data;
     ocb->size = info.filesize;
     ocb->mode = info.mode;
+    ocb->uid = info.uid;
+    ocb->gid = info.gid;
+    ocb->readable = msg->connect.ioflag & _IO_FLAG_RD;
     ocb->pos = 0;
 
     /* Store the directory prefix so readdir can filter correctly */
@@ -327,6 +387,32 @@ static int cpiofs_open(ioserv_context_t *ctp,
     return EOK;
 }
 
+/* A rename first asks whether the old name is here, then to rename it, which
+ * the read-only filesystem refuses.
+ */
+static int cpiofs_rename(ioserv_context_t *ctp,
+                         io_rename_t *msg,
+                         void *handle,
+                         const char *old)
+{
+    const char *path = cpio_normalize_name(msg->connect.path);
+    cpio_file_info_t info;
+    int err;
+
+    (void) handle;
+    if (old)
+        return EROFS;
+    if (path[0] == '\0')
+        return EOK; /* the root, which the caller refuses as a mount point */
+    if ((err = cpiofs_search(ctp, path, msg->connect.ioflag)))
+        return err;
+    if (!cpio_find_file(cpio_base, cpio_size, path, &info))
+        return ENOENT;
+    if ((msg->connect.eflag & _IO_CONNECT_EFLAG_DIR) && !S_ISDIR(info.mode))
+        return ENOTDIR;
+    return EOK;
+}
+
 /* IO functions: read, stat, lseek, close_ocb, readdir */
 static int cpiofs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle);
 
@@ -339,6 +425,10 @@ static int cpiofs_read(ioserv_context_t *ctp, io_read_t *msg, void *handle)
                  ctp->info.pid, ctp->info.tid);
         return EBADF;
     }
+
+    /* Only an open that asked to read was checked for it. */
+    if (!ocb->readable)
+        return EBADF;
 
     if (S_ISDIR(ocb->mode))
         return cpiofs_readdir(ctp, msg, handle);
@@ -399,6 +489,8 @@ static void cpiofs_fill_stat(const ioserv_context_t *ctp,
 {
     memset(st, 0, sizeof *st);
     st->st_mode = ocb->mode;
+    st->st_uid = (uid_t) ocb->uid;
+    st->st_gid = (gid_t) ocb->gid;
     st->st_size = (off_t) ocb->size;
     st->st_nlink = 1;
     st->st_dev = (ctp->info.srcnd << RTMUX_NODE_BITS) | cpiofs_devno;
@@ -516,23 +608,13 @@ struct readdir_ctx {
 static void readdir_cb(const cpio_file_info_t *info, void *user_data)
 {
     struct readdir_ctx *ctx = user_data;
-    const char *name = info->filename;
+    const char *name =
+        cpio_child_name(info->filename, ctx->prefix, (size_t) ctx->prefix_len);
 
     if (ctx->full)
         return;
 
-    /* Filter: only entries under the directory prefix */
-    if (ctx->prefix_len > 0) {
-        if (strncmp(name, ctx->prefix, (size_t) ctx->prefix_len) != 0 ||
-            name[ctx->prefix_len] != '/')
-            return;
-        name += ctx->prefix_len + 1;
-    }
-
-    /* Skip empty names and subdirectory entries (containing '/') */
-    if (name[0] == '\0')
-        return;
-    if (strchr(name, '/'))
+    if (!name)
         return;
 
     /* Skip entries before the read offset */
@@ -650,6 +732,9 @@ static int cpiofs_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *handle)
                msg->i.info.coid, msg->i.info.pid, msg->i.prot,
                (unsigned long) msg->i.offset);
 
+    if (!oldocb->readable)
+        return EACCES;
+
     /* Create a new OCB for the VM mapping connection. The VM path sends
      * _IO_MMAP on a fresh connect_attach, so bind an OCB to that connection
      * before subsequent proc_read calls look up the file data.
@@ -660,6 +745,9 @@ static int cpiofs_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *handle)
     ocb->data = oldocb->data;
     ocb->size = oldocb->size;
     ocb->mode = oldocb->mode;
+    ocb->uid = oldocb->uid;
+    ocb->gid = oldocb->gid;
+    ocb->readable = true;
     ocb->pos = 0;
     ocb->mapping = true;
     __atomic_add_fetch(&ocb_mappings, 1, __ATOMIC_RELAXED);
@@ -709,6 +797,7 @@ static const ioserv_ops_t cpiofs_io_funcs = {
 static const ioserv_connect_ops_t cpiofs_connect_funcs = {
     .nfuncs = IOSERV_CONNECT_NFUNCS,
     .open = cpiofs_open,
+    .rename = cpiofs_rename,
 };
 
 /* Walk asinfo callback to find the ramdisk's physical range. */

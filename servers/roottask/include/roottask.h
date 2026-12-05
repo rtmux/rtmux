@@ -64,6 +64,10 @@ int devmem_check(const ioserv_ops_t *funcs,
                  void *h,
                  path_object_t **pobp);
 int mem_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra);
+/* mem_open for the open that made the object. */
+int mem_open_made(ioserv_context_t *ctp,
+                  io_open_t *msg,
+                  union path_object *obp);
 int tymem_open(ioserv_context_t *ctp,
                io_open_t *msg,
                void *handle,

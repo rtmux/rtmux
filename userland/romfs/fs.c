@@ -231,7 +231,10 @@ static uint32_t romfs_dirlookup(const struct romfs_dinode *dip,
 
 /* Path resolution: walk from root (or given inode) to final inode */
 
-uint32_t romfs_namei(const char *path)
+int romfs_namei(const char *path,
+                romfs_search_t search,
+                void *arg,
+                uint32_t *inump)
 {
     uint32_t inum = ROMFS_ROOTINO;
     struct romfs_dinode di;
@@ -240,15 +243,11 @@ uint32_t romfs_namei(const char *path)
     while (*path == '/')
         path++;
 
-    /* Empty path = root */
-    if (*path == '\0')
-        return inum;
-
     while (*path) {
         if (romfs_iread(inum, &di) < 0)
-            return 0;
+            return ENOENT;
         if (di.type != ROMFS_T_DIR)
-            return 0;
+            return ENOENT;
 
         /* Extract next path component */
         const char *end = path;
@@ -263,15 +262,22 @@ uint32_t romfs_namei(const char *path)
             continue;
         }
 
+        if (search) {
+            int err = search(&di, arg);
+
+            if (err)
+                return err;
+        }
+
         char name[ROMFS_NAMESIZ];
         if (len >= ROMFS_NAMESIZ)
-            return 0; /* name too long */
+            return ENOENT; /* name too long */
         memcpy(name, path, len);
         name[len] = '\0';
 
         uint32_t next = romfs_dirlookup(&di, name);
         if (next == 0)
-            return 0; /* not found */
+            return ENOENT;
 
         inum = next;
         path = end;
@@ -279,5 +285,6 @@ uint32_t romfs_namei(const char *path)
             path++;
     }
 
-    return inum;
+    *inump = inum;
+    return 0;
 }

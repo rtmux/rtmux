@@ -150,6 +150,24 @@ static int connect_send_open(const struct _connect_ctrl *ctrl,
     return ret;
 }
 
+static int connect_namespace_entry(const struct _io_connect_entry *entry)
+{
+    return entry->pid == PATH_PID && entry->chid == PATH_CHID;
+}
+
+/* Whether a failure at entry may be passed on to a server it covers. */
+static int connect_may_pass(const struct _connect_ctrl *ctrl,
+                            const struct _io_connect_entry *entry)
+{
+    if (!(ctrl->flags & FLAG_NO_COVERED))
+        return 1;
+    if (!connect_namespace_entry(entry))
+        return 0;
+    return !(ctrl->flags & FLAG_TEST_ENTRY) ||
+           (connect_namespace_entry(ctrl->entry) &&
+            entry->handle != ctrl->entry->handle);
+}
+
 static int _connect_io(struct _connect_ctrl const *ctrl,
                        int *fdp,
                        const char *prefix,
@@ -433,6 +451,8 @@ static int _connect_request(struct _connect_ctrl *ctrl,
                         case ENXIO:
                         case ESRCH:
                         case EIO:
+                            if (!connect_may_pass(ctrl, entry))
+                                break;
                             if (save_errno != EOK && save_errno != ENOSYS)
                                 errno = save_errno;
                             continue;

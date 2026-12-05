@@ -40,11 +40,11 @@ struct mem_ocb {
     path_object_t *object;
 };
 
-static int mode_check_access(mode_t mode,
-                             uid_t uid,
-                             gid_t gid,
-                             mode_t check,
-                             const struct _client_info *info)
+int mode_check_access(mode_t mode,
+                      uid_t uid,
+                      gid_t gid,
+                      mode_t check,
+                      const struct _client_info *info)
 {
     mode_t allowed;
 
@@ -792,7 +792,7 @@ static int mem_change_attr(ioserv_context_t *ctp, ioserv_msg_t *msg, void *vocb)
         (!S_ISNAM(obp->mem.pm.mode) && !S_ISREG(obp->mem.pm.mode))) {
         return IOSERV_DEFAULT;
     }
-    ret = connect_client_info(ctp->info.scoid, &info, NGROUPS_MAX);
+    ret = ioserv_client_info(ctp, &info, NGROUPS_MAX);
     if (ret != EOK)
         return ret;
 
@@ -1454,34 +1454,63 @@ int devmem_check_perm(ioserv_context_t *ctp,
     struct _client_info info;
     int ret;
 
-    if ((ret = connect_client_info(ctp->info.scoid, &info, NGROUPS_MAX)) != EOK)
+    if ((ret = ioserv_client_info(ctp, &info, NGROUPS_MAX)) != EOK)
         return ret;
 
     return mode_check_access(mode, uid, gid, check, &info);
 }
 
 
-int mem_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
+int mem_new_owner(ioserv_context_t *ctp,
+                  const io_open_t *msg,
+                  struct path_info *pm)
+{
+    struct _client_info info;
+    int ret = ioserv_client_info(ctp, &info, 0);
+
+    if (ret != EOK)
+        return ret;
+    pm->uid = info.cred.euid;
+    pm->gid = info.cred.egid;
+    pm->mode = ((msg->connect.file_type == _FTYPE_SHMEM) ? S_IFNAM : S_IFREG) |
+               (msg->connect.mode & ~(unsigned) S_IFMT);
+    return EOK;
+}
+
+/* Open handle. made: this open created the object, so it is not held to the
+ * mode it gave it.
+ */
+static int open_object(ioserv_context_t *ctp,
+                       io_open_t *msg,
+                       void *handle,
+                       int made)
 {
     path_object_t *object = handle;
     struct mem_ocb *ocb;
 
     if (object) {
-        /* Only set the ownership the first time around  */
-        if ((msg->connect.ioflag & O_CREAT) && !object->mem.pm.mode) {
-            struct _client_info info;
-            connect_client_info(ctp->info.scoid, &info, 0);
-            object->mem.pm.uid = info.cred.euid;
-            object->mem.pm.gid = info.cred.egid;
-            object->mem.pm.mode =
-                ((msg->connect.file_type == _FTYPE_SHMEM) ? S_IFNAM : S_IFREG) |
-                (msg->connect.mode & ~(unsigned) S_IFMT);
+        /* Only set the ownership the first time around. A shared memory object
+         * has its owner from the attach on.
+         */
+        if (made) {
+            /* Test hook: an open that fails after it made its object, as
+             * ioserv_open_bind() below can.
+             */
+            if (path_debug_hold(msg->connect.path, "rtmux-create-fail-"))
+                return ENOMEM;
+        } else if ((msg->connect.ioflag & O_CREAT) && !object->mem.pm.mode) {
+            int ret = mem_new_owner(ctp, msg, &object->mem.pm);
+
+            if (ret != EOK)
+                return ret;
             /* Only check perms on things which we have set permission on ... */
         } else if (object->mem.pm.mode != 0) {
             mode_t check = 0;
             int ret;
             check |= (msg->connect.ioflag & _IO_FLAG_RD) ? S_IRUSR : 0;
-            check |= (msg->connect.ioflag & _IO_FLAG_WR) ? S_IWUSR : 0;
+            /* O_TRUNC is write intent, as the other filesystems have it. */
+            check |=
+                (msg->connect.ioflag & (_IO_FLAG_WR | O_TRUNC)) ? S_IWUSR : 0;
             ret = 0;
             if (check != 0) {
                 ret = devmem_check_perm(ctp, object->mem.pm.mode,
@@ -1493,7 +1522,10 @@ int mem_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
             }
         }
 
-        if ((msg->connect.ioflag & O_TRUNC) && OBJECT_SIZE(object)) {
+        /* An object just made has nothing to cut, only what another open of it
+         * has put there since.
+         */
+        if (!made && (msg->connect.ioflag & O_TRUNC) && OBJECT_SIZE(object)) {
             int status;
 
             status = root_vm_ops.resize(object, 0);
@@ -1521,6 +1553,17 @@ int mem_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
     }
 
     return EOK;
+}
+
+int mem_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
+{
+    (void) extra;
+    return open_object(ctp, msg, handle, 0);
+}
+
+int mem_open_made(ioserv_context_t *ctp, io_open_t *msg, path_object_t *obp)
+{
+    return open_object(ctp, msg, obp, 1);
 }
 
 

@@ -229,6 +229,7 @@
         ioserv_attach;
         ioserv_binding_funcs;
         ioserv_block;
+        ioserv_check_perm;
         ioserv_context_alloc;
         ioserv_context_free;
         ioserv_detach;
@@ -521,6 +522,8 @@
         readlink;
         readlinkat;
         realloc;
+        rename;
+        renameat;
         rewind;
         rewinddir;
         roottask_console_set;

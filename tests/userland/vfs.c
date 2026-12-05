@@ -698,6 +698,8 @@ static void test_posix_umask_contract(void)
 
     check(prev == 0022, "umask returns previous mask",
           "umask must install the new mask and return the old one");
+    check(test_initial_umask == 0022, "init starts programs with umask 022",
+          "new files must not be writable by group or others by default");
 }
 
 static void test_posix_memlock_contract(void)
@@ -1841,6 +1843,595 @@ static void test_posix_unlinkat_contract(void)
                          "EINVAL");
 
 #undef EXPECT_UNLINKAT_FAIL
+}
+
+static int rename_fails(const char *old, const char *new, int error)
+{
+    errno = 0;
+    return rename(old, new) == -1 && errno == error;
+}
+
+/* The native filesystems are read-only, and none of them can move a name to
+ * another.
+ */
+static void test_posix_rename_read_only(void)
+{
+    struct stat st;
+
+    check(rename_fails("/usr/conf/passwd", "/usr/conf/renamed", EROFS),
+          "rename on romfs is EROFS", strerror(errno));
+    errno = 0;
+    check(renameat(AT_FDCWD, "/usr/conf/passwd", AT_FDCWD, "/usr/renamed") ==
+                  -1 &&
+              errno == EROFS,
+          "renameat across romfs directories is EROFS", strerror(errno));
+    check(rename_fails("/bin/true", "/bin/renamed", EROFS),
+          "rename on cpiofs is EROFS", strerror(errno));
+    check(rename_fails("/etc", "/renamed", EROFS),
+          "rename of a namespace link is EROFS", strerror(errno));
+    check(rename_fails("/usr/conf/passwd", "/bin/renamed", EXDEV),
+          "rename from romfs to cpiofs is EXDEV", strerror(errno));
+    check(rename_fails("/bin/true", "/usr/conf/passwd", EXDEV),
+          "rename from cpiofs over a romfs file is EXDEV", strerror(errno));
+    check(rename_fails("/usr/conf/absent", "/usr/conf/renamed", ENOENT),
+          "rename of a missing name is ENOENT", strerror(errno));
+    check(rename_fails("/bin/true/", "/bin/renamed", ENOTDIR),
+          "rename of a file with a trailing slash is ENOTDIR",
+          strerror(errno));
+    check(rename_fails("/usr/conf/.", "/usr/renamed", EINVAL) &&
+              rename_fails("/usr/conf", "/usr/bin/..", EINVAL),
+          "rename of dot and dot-dot is EINVAL", strerror(errno));
+    check(rename_fails("", "/bin/renamed", ENOENT),
+          "rename of an empty path is ENOENT", strerror(errno));
+    check(stat("/usr/conf/passwd", &st) == 0 && stat("/bin/true", &st) == 0,
+          "refused renames leave the names", strerror(errno));
+}
+
+static int put_text(const char *path, const char *text, mode_t mode)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    int ok;
+
+    if (fd < 0)
+        return 0;
+    ok = write(fd, text, strlen(text)) == (ssize_t) strlen(text) &&
+         fsync(fd) == 0;
+    return close(fd) == 0 && ok;
+}
+
+static int holds_text(const char *path, const char *text)
+{
+    char got[64];
+    int fd = open(path, O_RDONLY);
+    ssize_t n;
+
+    if (fd < 0)
+        return 0;
+    n = read(fd, got, sizeof got);
+    (void) close(fd);
+    return n == (ssize_t) strlen(text) && !memcmp(got, text, (size_t) n);
+}
+
+static int absent(const char *path)
+{
+    errno = 0;
+    return access(path, F_OK) == -1 && errno == ENOENT;
+}
+
+/* Needs lkl-fsd on /fs/root, over an image that holds a directory "dir". */
+/* Shared memory objects are the one thing the namespace itself renames. */
+static long nsd_ms_since(const struct timespec *t0);
+
+struct shm_creator {
+    const char *path;
+    int oflag;
+    int fd, err;
+    long ms; /* how long the open took */
+};
+
+static void *shm_create(void *arg)
+{
+    struct shm_creator *c = arg;
+    struct timespec t0;
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    c->fd = open(c->path, c->oflag, 0600);
+    c->err = c->fd < 0 ? errno : 0;
+    c->ms = nsd_ms_since(&t0);
+    return NULL;
+}
+
+/* Two creators that both found the name absent, which a CONFIG_DEBUG_INJECT
+ * image arranges by holding each of them there.
+ */
+static void shm_create_race(int excl)
+{
+    static const char path[] = "/dev/shmem/rtmux-create-stall-500";
+    struct shm_creator c[2];
+    pthread_t t[2];
+    struct timespec t0;
+    struct stat st[2];
+    int i;
+
+    (void) unlink(path);
+    for (i = 0; i < 2; i++)
+        c[i] = (struct shm_creator) {path, O_RDWR | O_CREAT | excl, -1, 0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (i = 0; i < 2; i++) {
+        if (pthread_create(&t[i], NULL, shm_create, &c[i]) != 0) {
+            test_fail("shm create race", "pthread_create");
+            break;
+        }
+    }
+    while (i > 0)
+        (void) pthread_join(t[--i], NULL);
+    if (nsd_ms_since(&t0) < 400) {
+        test_skip("shm create race", "no create stall in this image");
+    } else if (c[0].ms < 400 || c[1].ms < 400) {
+        /* One that came after the other was done never raced it. */
+        test_fail("shm create race", "the creators did not overlap");
+    } else if (excl) {
+        check((c[0].fd >= 0 && c[1].err == EEXIST) ||
+                  (c[1].fd >= 0 && c[0].err == EEXIST),
+              "one of two exclusive shm creators gets EEXIST",
+              strerror(c[0].err ? c[0].err : c[1].err));
+    } else {
+        check(c[0].fd >= 0 && c[1].fd >= 0 && write(c[0].fd, "one", 3) == 3 &&
+                  fstat(c[1].fd, &st[1]) == 0 && st[1].st_size == 3,
+              "two shm creators of one name share the object",
+              strerror(c[0].err ? c[0].err : c[1].err));
+        errno = 0;
+        check(unlink(path) == 0 && open(path, O_RDONLY) == -1 && errno == ENOENT,
+              "one unlink takes the raced shm name away", strerror(errno));
+    }
+    for (i = 0; i < 2; i++)
+        if (c[i].fd >= 0)
+            (void) close(c[i].fd);
+    (void) unlink(path);
+    (void) unlink(path);
+}
+
+/* Another user who finds an object while the open that made it is still running
+ * meets its owner and mode, and cannot take it over.
+ */
+static void shm_open_creating(void)
+{
+    static const char path[] = "/dev/shmem/rtmux-create-held-600";
+    struct shm_creator c = {path, O_RDWR | O_CREAT, -1, 0, 0};
+    struct timespec t0;
+    struct stat st;
+    pthread_t t;
+    int fd, err;
+
+    (void) unlink(path);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (pthread_create(&t, NULL, shm_create, &c) != 0) {
+        test_fail("open of a shm object being created", "pthread_create");
+        return;
+    }
+    sleep_ms(200);
+    if (seteuid(1000) != 0) {
+        test_fail("open of a shm object being created", "seteuid");
+        (void) pthread_join(t, NULL);
+        if (c.fd >= 0)
+            (void) close(c.fd);
+        (void) unlink(path);
+        return;
+    }
+    errno = 0;
+    fd = open(path, O_RDWR | O_CREAT, 0666);
+    err = errno;
+    check(seteuid(0) == 0, "return to root", strerror(errno));
+    (void) pthread_join(t, NULL);
+    if (nsd_ms_since(&t0) < 400) {
+        test_skip("open of a shm object being created",
+                  "no create hold in this image");
+    } else {
+        check(fd == -1 && err == EACCES,
+              "another user cannot open a shm object being created",
+              strerror(err));
+        check(c.fd >= 0 && stat(path, &st) == 0 && st.st_uid == 0 &&
+                  (st.st_mode & 07777) == 0600,
+              "the shm object being created keeps its creator", strerror(errno));
+    }
+    if (fd >= 0)
+        (void) close(fd);
+    if (c.fd >= 0)
+        (void) close(c.fd);
+    (void) unlink(path);
+}
+
+/* What another open puts into an object while the open that made it is still
+ * running stays, even where that one asked for O_TRUNC.
+ */
+static void shm_trunc_creating(void)
+{
+    static const char path[] = "/dev/shmem/rtmux-create-held-700";
+    struct shm_creator c = {path, O_RDWR | O_CREAT | O_TRUNC, -1, 0, 0};
+    struct timespec t0;
+    pthread_t t;
+    int fd, wrote;
+
+    (void) unlink(path);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (pthread_create(&t, NULL, shm_create, &c) != 0) {
+        test_fail("write to a shm object being created", "pthread_create");
+        return;
+    }
+    sleep_ms(200);
+    fd = open(path, O_RDWR);
+    wrote = fd >= 0 && write(fd, "kept", 4) == 4;
+    (void) pthread_join(t, NULL);
+    if (nsd_ms_since(&t0) < 500)
+        test_skip("write to a shm object being created",
+                  "no create hold in this image");
+    else
+        check(wrote && c.fd >= 0 && holds_text(path, "kept"),
+              "a shm creation with O_TRUNC keeps what was written meanwhile",
+              strerror(errno));
+    if (fd >= 0)
+        (void) close(fd);
+    if (c.fd >= 0)
+        (void) close(c.fd);
+    (void) unlink(path);
+}
+
+/* A read-only open that truncates needs write permission too. */
+static void shm_trunc_perm(void)
+{
+    static const char path[] = "/dev/shmem/rtmux-trunc-perm";
+    int fd, err;
+
+    (void) unlink(path);
+    if (!put_text(path, "keep", 0644)) {
+        test_fail("shm O_TRUNC permission", "setup");
+        (void) unlink(path);
+        return;
+    }
+    if (seteuid(1000) != 0) {
+        test_fail("shm O_TRUNC permission", "seteuid");
+        (void) unlink(path);
+        return;
+    }
+    errno = 0;
+    fd = open(path, O_RDONLY | O_TRUNC);
+    err = errno;
+    check(seteuid(0) == 0, "return to root", strerror(errno));
+    check(fd == -1 && err == EACCES && holds_text(path, "keep"),
+          "O_RDONLY|O_TRUNC of a shm object needs write permission",
+          strerror(err));
+    if (fd >= 0)
+        (void) close(fd);
+    (void) unlink(path);
+}
+
+/* An O_CREAT open whose object is unlinked while it is being looked up makes a
+ * new one, but none for a name that asks for a directory.
+ */
+static void shm_create_after_unlink(int slash)
+{
+    static const char path[] = "/dev/shmem/rtmux-found-stall-500";
+    struct shm_creator c = {
+        slash ? "/dev/shmem/rtmux-found-stall-500/" : path, O_RDWR | O_CREAT,
+        -1, 0, 0};
+    struct stat st;
+    pthread_t t;
+    int fd, gone;
+
+    (void) unlink(path);
+    fd = open(path, O_RDWR | O_CREAT, 0600);
+    if (fd < 0 || pthread_create(&t, NULL, shm_create, &c) != 0) {
+        test_fail("create of a shm object being unlinked", "setup");
+        if (fd >= 0)
+            (void) close(fd);
+        (void) unlink(path);
+        return;
+    }
+    (void) close(fd);
+    sleep_ms(200);
+    gone = unlink(path) == 0;
+    (void) pthread_join(t, NULL);
+    if (c.ms < 400)
+        test_skip("create of a shm object being unlinked",
+                  "no lookup hold in this image");
+    else if (slash)
+        check(gone && c.fd < 0 && absent(path),
+              "an O_CREAT open of an unlinked shm name with a slash makes none",
+              strerror(c.err));
+    else
+        check(gone && c.fd >= 0 && stat(path, &st) == 0,
+              "an O_CREAT open makes the shm object unlinked under it",
+              strerror(c.err));
+    if (c.fd >= 0)
+        (void) close(c.fd);
+    (void) unlink(path);
+}
+
+/* A creator that fails takes its object with it only where no other open of the
+ * object succeeds: an open that got a descriptor keeps its name.
+ */
+static void shm_join_creating(void)
+{
+    static const char path[] = "/dev/shmem/rtmux-create-fail-700";
+    struct shm_creator c = {path, O_RDWR | O_CREAT, -1, 0, 0};
+
+    enum { HOLDS, REFUSED, STATS, EXCL };
+
+    for (int who = HOLDS; who <= EXCL; who++) {
+        struct timespec t0;
+        pthread_t t;
+        struct stat st;
+        int fd = -1, err, rc = -1;
+
+        (void) unlink(path);
+        c.fd = -1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (pthread_create(&t, NULL, shm_create, &c) != 0) {
+            test_fail("open of a failing shm creation", "pthread_create");
+            return;
+        }
+        sleep_ms(200);
+        if (who == REFUSED && seteuid(1000) != 0) {
+            test_fail("open of a failing shm creation", "seteuid");
+            (void) pthread_join(t, NULL);
+            return;
+        }
+        errno = 0;
+        if (who == STATS)
+            rc = stat(path, &st) | access(path, F_OK) |
+                 ((fd = open(path, O_RDONLY)) < 0);
+        else
+            fd = open(path, O_RDWR | O_CREAT | (who == EXCL ? O_EXCL : 0),
+                      0600);
+        err = errno;
+        check(seteuid(0) == 0, "return to root", strerror(errno));
+        (void) pthread_join(t, NULL);
+        if (nsd_ms_since(&t0) < 500) {
+            test_skip("open of a failing shm creation",
+                      "no create failure in this image");
+            who = EXCL;
+        } else if (who == EXCL) {
+            /* Only what the exclusive open leaves behind is shown: the window
+             * in which the creator gives up between the lookup and the join of
+             * the opener is too narrow to arrange from here, so the join
+             * before the refusal is not told from the early refusal.
+             */
+            check(c.fd == -1 && c.err == ENOMEM && fd == -1 && err == EEXIST &&
+                      absent(path),
+                  "a failed shm creation that an exclusive open met leaves no name",
+                  strerror(err));
+        } else if (who == STATS) {
+            check(c.fd == -1 && c.err == ENOMEM && rc == 0 && absent(path),
+                  "a failed shm creation that probes and a reader met leaves no name",
+                  strerror(errno));
+        } else if (who == REFUSED) {
+            check(c.fd == -1 && c.err == ENOMEM && fd == -1 && err == EACCES &&
+                      absent(path),
+                  "a failed shm creation that a refused open met leaves no name",
+                  strerror(err));
+        } else {
+            check(c.fd == -1 && c.err == ENOMEM && fd >= 0 &&
+                      write(fd, "kept", 4) == 4 && holds_text(path, "kept"),
+                  "a shm object another open holds keeps its name",
+                  strerror(errno));
+        }
+        if (fd >= 0)
+            (void) close(fd);
+        if (c.fd >= 0)
+            (void) close(c.fd);
+        (void) unlink(path);
+    }
+}
+
+/* A creator that fails takes its object with it, so the object cannot be
+ * renamed away from under it.
+ */
+static void shm_rename_creating(void)
+{
+    static const char path[] = "/dev/shmem/rtmux-create-fail-800",
+                      moved[] = "/dev/shmem/rtmux-create-moved",
+                      other[] = "/dev/shmem/rtmux-create-other";
+    struct shm_creator c = {path, O_RDWR | O_CREAT, -1, 0, 0};
+    struct timespec t0;
+    pthread_t t;
+    int rc, err, over, over_err;
+
+    (void) unlink(path);
+    (void) unlink(moved);
+    (void) unlink(other);
+    check(put_text(other, "other\n", 0600), "shm rename over fixture",
+          strerror(errno));
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (pthread_create(&t, NULL, shm_create, &c) != 0) {
+        test_fail("rename of a shm object being created", "pthread_create");
+        (void) unlink(other);
+        return;
+    }
+    sleep_ms(200);
+    errno = 0;
+    rc = rename(path, moved);
+    err = errno;
+    errno = 0;
+    over = rename(other, path);
+    over_err = errno;
+    (void) pthread_join(t, NULL);
+    if (nsd_ms_since(&t0) < 600) {
+        test_skip("rename of a shm object being created",
+                  "no create failure in this image");
+        if (c.fd >= 0)
+            (void) close(c.fd);
+    } else {
+        check(c.fd == -1 && c.err == ENOMEM && rc == -1 && err == EBUSY,
+              "rename of a shm object being created is EBUSY", strerror(err));
+        check(over == -1 && over_err == EBUSY && holds_text(other, "other\n"),
+              "rename over a shm object being created is EBUSY",
+              strerror(over_err));
+        check(absent(path) && absent(moved),
+              "the failed shm creation leaves no name", strerror(errno));
+    }
+    (void) unlink(path);
+    (void) unlink(moved);
+    (void) unlink(other);
+}
+
+static void test_posix_rename_shm(void)
+{
+    static const char a[] = "/dev/shmem/rename-a", b[] = "/dev/shmem/rename-b",
+                      in[] = "/dev/shmem/rename-dir/inner";
+    int old_fd;
+    char got[16] = {0};
+
+    (void) unlink(a);
+    (void) unlink(b);
+    check(put_text(a, "new bytes\n", 0666) && put_text(b, "old bytes\n", 0666) &&
+              put_text(in, "inner\n", 0600),
+          "rename shm fixtures", strerror(errno));
+
+    old_fd = open(b, O_RDONLY);
+    check(rename(a, b) == 0 && holds_text(b, "new bytes\n") && absent(a),
+          "rename shm over an existing object", strerror(errno));
+    check(old_fd >= 0 && read(old_fd, got, sizeof got - 1) == 10 &&
+              !strcmp(got, "old bytes\n"),
+          "the replaced shm object stays with its open descriptor",
+          strerror(errno));
+    if (old_fd >= 0)
+        (void) close(old_fd);
+    check(rename(b, b) == 0 && holds_text(b, "new bytes\n"),
+          "rename shm onto itself", strerror(errno));
+    check(rename(b, a) == 0 && holds_text(a, "new bytes\n") && absent(b),
+          "rename shm to a new name", strerror(errno));
+
+    check(rename_fails(b, a, ENOENT), "rename of a missing shm name is ENOENT",
+          strerror(errno));
+    check(rename_fails(a, "/usr/renamed", EXDEV) &&
+              rename_fails(a, "/dev/renamed", EXDEV),
+          "rename out of /dev/shmem is EXDEV", strerror(errno));
+    check(rename_fails("/usr/conf/passwd", b, EXDEV),
+          "rename from romfs into /dev/shmem is EXDEV", strerror(errno));
+    check(rename_fails(a, "/dev/shmem/rename-absent/b", ENOENT),
+          "rename shm into a missing directory is ENOENT", strerror(errno));
+    check(rename_fails(a, "/dev/shmem/rename-dir", EISDIR),
+          "rename shm over a directory is EISDIR", strerror(errno));
+    check(rename_fails(a, "/dev/shmem/rename-b/", ENOTDIR),
+          "rename shm to a directory name is ENOTDIR", strerror(errno));
+    check(rename_fails(a, "/dev/shmem/rename-dir/inner/b", ENOTDIR),
+          "rename shm below an object is ENOTDIR", strerror(errno));
+
+    check(put_text(b, "mine\n", 0666), "rename shm second fixture",
+          strerror(errno));
+    if (seteuid(1000) == 0) {
+        check(rename_fails(a, "/dev/shmem/rename-c", EPERM),
+              "uid 1000 cannot rename another's shm object", strerror(errno));
+        (void) unlink("/dev/shmem/rename-own");
+        check(put_text("/dev/shmem/rename-own", "own\n", 0600) &&
+                  rename_fails("/dev/shmem/rename-own", b, EPERM),
+              "uid 1000 cannot replace another's shm object", strerror(errno));
+        check(rename("/dev/shmem/rename-own", "/dev/shmem/rename-own2") == 0,
+              "uid 1000 renames its own shm object", strerror(errno));
+        (void) unlink("/dev/shmem/rename-own");
+        (void) unlink("/dev/shmem/rename-own2");
+        check(seteuid(0) == 0, "return to root", strerror(errno));
+    } else {
+        test_fail("rename shm permissions", "cannot take on uid 1000");
+    }
+    check(holds_text(a, "new bytes\n") && holds_text(b, "mine\n") &&
+              holds_text(in, "inner\n"),
+          "refused shm renames leave the objects", strerror(errno));
+    (void) unlink(a);
+    (void) unlink(b);
+    (void) unlink(in);
+}
+
+/* A second romfs, mounted inside the ext4 volume at /fs/root/nest, which holds
+ * a file of its own that the mount covers.
+ */
+static void rename_nested_mount(const char *src)
+{
+    char *argv[] = {"romfs", "/dev/nvme0n1p8", "/fs/root/nest", NULL};
+    struct timespec tick = {.tv_nsec = 10 * 1000 * 1000};
+    struct stat st;
+    pid_t pid;
+    int status = -1;
+
+    if (posix_spawn(&pid, "/bin/romfs", NULL, NULL, argv, environ) != 0 ||
+        waitpid(pid, &status, 0) != pid || status != 0) {
+        test_fail("rename nested mount", "cannot mount romfs inside ext4");
+        return;
+    }
+    check(stat("/fs/root/nest/share/README", &st) == 0,
+          "rename nested mount fixture", strerror(errno));
+    check(rename_fails(src, "/fs/root/nest/moved", EXDEV),
+          "rename into a mount inside ext4 is EXDEV", strerror(errno));
+    check(rename_fails("/fs/root/nest/covered", "/fs/root/uncovered", ENOENT),
+          "rename of a name only a mount covers is ENOENT", strerror(errno));
+    (void) kill(pid, SIGKILL);
+    for (int i = 0; i < 500 && stat("/fs/root/nest/share/README", &st) == 0;
+         i++)
+        (void) nanosleep(&tick, NULL);
+    check(stat(src, &st) == 0 && stat("/fs/root/nest/covered", &st) == 0 &&
+              absent("/fs/root/nest/moved") && absent("/fs/root/uncovered"),
+          "refused nested renames leave the names", strerror(errno));
+}
+
+static void test_posix_rename_ext4(void)
+{
+    static const char a[] = "/fs/root/rename-a", b[] = "/fs/root/rename-b",
+                      c[] = "/fs/root/dir/rename-c";
+    struct stat st;
+    mode_t mask;
+    int dfd;
+
+    if (stat("/fs/root/dir", &st) != 0 || !S_ISDIR(st.st_mode)) {
+        test_skip("rename on ext4", "no LKL ext4 mount");
+        return;
+    }
+    (void) unlink(a);
+    check(put_text(a, "default\n", 0666) && stat(a, &st) == 0 &&
+              (st.st_mode & 07777) == 0644,
+          "ext4 creates under the default umask", strerror(errno));
+    (void) unlink(a);
+    mask = umask(0);
+    check(put_text(a, "new bytes\n", 0664) && put_text(b, "old bytes\n", 0600),
+          "rename ext4 fixtures", strerror(errno));
+    (void) umask(mask);
+    check(stat(a, &st) == 0 && (st.st_mode & 07777) == 0664,
+          "ext4 creates with the mode the client asked", strerror(errno));
+
+    check(rename(a, b) == 0, "rename ext4 over an existing file",
+          strerror(errno));
+    check(holds_text(b, "new bytes\n") && absent(a),
+          "rename ext4 target holds the new bytes", strerror(errno));
+    check(rename(b, b) == 0 && holds_text(b, "new bytes\n"),
+          "rename ext4 onto itself", strerror(errno));
+
+    check(rename(b, c) == 0 && holds_text(c, "new bytes\n") && absent(b),
+          "rename ext4 into another directory", strerror(errno));
+    dfd = open("/fs/root/dir", O_RDONLY);
+    check(dfd >= 0 && renameat(dfd, "rename-c", AT_FDCWD, a) == 0 &&
+              holds_text(a, "new bytes\n") && absent(c),
+          "renameat ext4 out of another directory", strerror(errno));
+    check(dfd >= 0 && fsync(dfd) == 0, "fsync of an ext4 directory",
+          strerror(errno));
+    if (dfd >= 0)
+        (void) close(dfd);
+
+    check(rename_fails(a, "/usr/renamed", EXDEV),
+          "rename from ext4 to romfs is EXDEV", strerror(errno));
+    check(rename_fails("/usr/conf/passwd", b, EXDEV),
+          "rename from romfs to ext4 is EXDEV", strerror(errno));
+    check(rename_fails(a, "/fs/root/absent/rename-a", ENOENT),
+          "rename ext4 into a missing directory is ENOENT", strerror(errno));
+    check(rename_fails(a, "/fs/root/dir", EISDIR),
+          "rename ext4 file over a directory is EISDIR", strerror(errno));
+    check(rename_fails(a, "/fs/root/rename-b/", ENOTDIR),
+          "rename ext4 file to a directory name is ENOTDIR", strerror(errno));
+    check(rename_fails("/fs/root", "/fs/root/dir/mount", EBUSY),
+          "rename of the ext4 mount point is EBUSY", strerror(errno));
+    check(holds_text(a, "new bytes\n") && absent(b) &&
+              absent("/usr/renamed"),
+          "refused ext4 renames leave the names", strerror(errno));
+    rename_nested_mount(a);
+    (void) unlink(a);
 }
 
 /* opendir() on a non-directory is ENOTDIR (Futura getdents/readdir wrong-type
@@ -7671,11 +8262,15 @@ static void test_namespace_sandbox_conformance(void)
     if (fd != -1)
         (void) close(fd);
 
-    fd = open("/fs/root", O_RDONLY);
-    check(fd == -1 && errno == ENOENT, "namespace sandbox lkl fs denied",
-          "absent lkl-fsd must not expose /fs/root");
-    if (fd != -1)
-        (void) close(fd);
+    if (stat("/fs/root/dir", &st) == 0) {
+        test_skip("namespace sandbox lkl fs denied", "ext4 is mounted");
+    } else {
+        fd = open("/fs/root", O_RDONLY);
+        check(fd == -1 && errno == ENOENT, "namespace sandbox lkl fs denied",
+              "absent lkl-fsd must not expose /fs/root");
+        if (fd != -1)
+            (void) close(fd);
+    }
 
     fd = open("/bin/true", O_RDONLY);
     check(fd != -1, "namespace sandbox buildbox binary allowed",
@@ -14697,6 +15292,20 @@ void test_vfs(void)
     test_posix_access_and_path_corners();
     test_posix_creat();
     test_posix_unlinkat_contract();
+    test_posix_rename_read_only();
+    test_posix_rename_shm();
+    shm_create_race(0);
+    shm_create_race(O_EXCL);
+    shm_open_creating();
+    shm_trunc_creating();
+    shm_trunc_perm();
+    shm_create_after_unlink(0);
+    shm_create_after_unlink(1);
+    shm_rename_creating();
+    shm_join_creating();
+    test_vi_save_shm();
+    test_posix_rename_ext4();
+    test_vi_save_ext4();
     test_posix_opendir_wrong_type();
     test_posix_open_directory_write_is_eisdir();
     test_posix_open_namespace_directory_write_is_eisdir();

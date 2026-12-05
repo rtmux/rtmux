@@ -138,6 +138,8 @@ POSIX_NAMES = {
     "fcntl",
     "unlink",
     "unlinkat",
+    "rename",
+    "renameat",
     # File-status and directory-stream interfaces (POSIX.1 base).
     "stat",
     "fstat",
@@ -521,6 +523,23 @@ STUB_OVERRIDES = {
         "resolve (AT_EACCESS selects effective ids, the default uses real ids "
         "like access; AT_SYMLINK_NOFOLLOW checks the link itself; libc fd->path "
         "tracking plus _IO_FDINFO for inherited dirfds, regression-tested)",
+    ),
+    "rename": (
+        "partial",
+        "both names must resolve to one filesystem server, else EXDEV. "
+        "lkl-fsd (ext4) renames across directories and over an existing file, "
+        "and the namespace renames shared memory objects within /dev/shmem "
+        "(owner or superuser); the native read-only filesystems and the rest "
+        "of the namespace answer EROFS, and a server without the operation "
+        "ENOSYS. A final `.` or `..` is EINVAL. "
+        "lkl-fsd checks no client permissions; rename moves or replaces a "
+        "symbolic link itself",
+    ),
+    "renameat": (
+        "partial",
+        "joins a relative name with the directory its descriptor was opened "
+        "as (libc fd->path tracking plus _IO_FDINFO for inherited dirfds) and "
+        "behaves as rename",
     ),
     "unlinkat": (
         "partial",
@@ -1382,10 +1401,11 @@ def generate(drift):
         "  memory object).  A write past the end returns `ENOSYS` rather than",
         "  extending the object, so `O_APPEND`-grows-the-file, sparse-hole",
         "  zero-fill, and `ftruncate`-grow are not native semantics.",
-        "- No native directory-mutating API is provided: `mkdir`, `rmdir`, and",
-        "  `rename`/`renameat` are absent, and `unlinkat(AT_REMOVEDIR)` returns",
-        "  `ENOSYS`, so `rmdir`-non-empty and rename-into-own-descendant have no",
-        "  native form (plain `unlink`/`unlinkat` file removal does exist).",
+        "- No native directory-mutating API is provided: `mkdir` and `rmdir` are",
+        "  absent, `unlinkat(AT_REMOVEDIR)` returns `ENOSYS`, and",
+        "  `rename`/`renameat` move only `/dev/shmem` objects natively, so",
+        "  `rmdir`-non-empty and rename-into-own-descendant have no native form",
+        "  (plain `unlink`/`unlinkat` file removal does exist).",
         "  `ftruncate` and `dup3` are also absent,",
         "  and `O_DIRECTORY`/`O_NOFOLLOW` are not defined, so none are advertised.",
         "- `fsync`/`fdatasync` now succeed on native objects: every native",

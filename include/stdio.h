@@ -160,6 +160,8 @@ FILE *fdopen(int, const char *);
 int fileno(FILE *);
 int fseeko(FILE *, off_t, int);
 off_t ftello(FILE *);
+int rename(const char *, const char *);
+int renameat(int, const char *, int, const char *);
 
 /* POSIX thread-safe stdio locking (_POSIX_THREAD_SAFE_FUNCTIONS). flockfile()
  * is recursive: a thread already holding the FILE may re-lock it. The _unlocked

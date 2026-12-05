@@ -100,7 +100,8 @@ an alignment keeps the alignment an earlier one gave.
 A board with no NVMe can carry `/usr` in the initramfs instead.
 `CONFIG_USR_IN_INITRAMFS=y` builds the same tree with `scripts/mkusr.sh` into a
 `CONFIG_USR_ROMFS_SIZE` MiB image and adds it to the archive as `/usr.romfs`,
-which init then mounts unless the kernel command line carries `mainfs=`. The
+which init then mounts unless the kernel command line carries `mainfs=`. Only
+root may read `/usr.romfs`, since it holds the password hashes. The
 build then needs `zic` too. Set the option with `make menuconfig`, or from a
 script; `emu.sh` always passes `mainfs=`, so name the image there:
 

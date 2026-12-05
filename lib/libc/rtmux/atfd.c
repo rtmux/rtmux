@@ -24,8 +24,8 @@
  * _IO_FDINFO if its service can report an absolute path; otherwise the *at
  * wrappers fall back to the EBADF/ENOTDIR/ENOSYS error precedence for it. The
  * tracking is path- not handle-based: a cwd cache miss/stale entry or a
- * directory replaced after the open can misroute a relative *at -- both moot on
- * RTMux's static namespace (no rename on the flat /dev/shmem writable FS).
+ * directory renamed or replaced after the open can misroute a relative *at.
+ * Only a writable server that implements rename (lkl-fsd) can do that.
  */
 
 #include <errno.h>

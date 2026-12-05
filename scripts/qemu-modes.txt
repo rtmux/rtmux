@@ -40,6 +40,7 @@ lkl-fsd-tree
 lkl-fsd-tree-isolated
 lkl-fsd-tree-split
 lkl-fsd-tricky
+lkl-fsd-vi-reset
 lkl-host-selftest
 lkl-iommu-dma-deny    # waived: run by check-lkl-iommu-live (waived: needs QEMU with riscv-iommu-sys; the runner ships 8.2); without it the mode prints UNSUPPORTED and exits 0
 lkl-iommu-domain    # waived: run by check-lkl-iommu-live (waived: needs QEMU with riscv-iommu-sys; the runner ships 8.2); without it the mode prints UNSUPPORTED and exits 0

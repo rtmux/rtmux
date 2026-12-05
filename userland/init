@@ -1074,6 +1074,7 @@ run_lkl_regress() {
         # up).
         lkl-fsd-flush-fail) run_lkl_selftest lkl-fsd-flush-fail 'lkl_start_pipe && lkl_start_fsd && /bin/cp /fs/root/hello.txt /fs/root/flush.txt && /bin/not /bin/sync /fs/root/flush.txt && /bin/nvmestat /dev/nvme0n1' ;;
         lkl-fsd-tricky) run_lkl_selftest lkl-fsd-tricky 'lkl_start_pipe && lkl_start_fsd && /bin/ls /fs/root && /bin/lkl-fsd-read-test' ;;
+        lkl-fsd-vi-reset) run_lkl_selftest lkl-fsd-vi-reset 'lkl_start_pipe && lkl_start_fsd && /bin/vi-save-reset' ;;
         lkl-fsd-restart) run_lkl_selftest lkl-fsd-restart '/bin/lkl-supervisor /fs/root 1 /fs/root/crashme /sbin/lkl-fsd --serve-ext4-crash-on-open /dev/nvme0n1p1 /fs/root' ;;
         lkl-netd-crash) run_lkl_selftest lkl-netd-crash '/bin/not /sbin/lkl-netd --delegate-crash-after-start && /bin/lkl-gate' ;;
         lkl-netd-direct-denied) run_lkl_selftest lkl-netd-direct-denied '/sbin/lkl-netd --boot-only && /bin/lkl-gate' ;;
@@ -1496,6 +1497,11 @@ if test "$mount_ok" = "1"; then
         echo
         echo "RTMux syscall-testing-disk: BEGIN"
         /bin/pipe &
+        # A build with the LKL servers also mounts ext4, so that the suite runs
+        # its cases for a writable filesystem.
+        if test -f /sbin/lkl-fsd; then
+            lkl_start_fsd
+        fi
         if suite_at /usr/bin/syscall_testing; then
             echo "RTMux syscall-testing-disk: PASS"
         else

@@ -5,6 +5,7 @@
  */
 
 #include "toolbox.h"
+#include "vi-save.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -283,6 +284,7 @@ static int vi_load(struct vi *vi)
     size_t len = 0;
     size_t cap = 0;
     int saw_any = 0;
+    int got;
 
     if (vi->path[0] == '\0')
         return vi_insert_line(vi, 0, "", 0);
@@ -297,8 +299,8 @@ static int vi_load(struct vi *vi)
         vi_die(vi->path);
         return -1;
     }
-    while (fgets(chunk, sizeof(chunk), fp)) {
-        size_t part = strlen(chunk);
+    while ((got = vi_read_chunk(fp, chunk, sizeof(chunk))) > 0) {
+        size_t part = (size_t) got;
         int ended = part > 0 && chunk[part - 1] == '\n';
 
         if (ended)
@@ -330,8 +332,12 @@ static int vi_load(struct vi *vi)
             len = 0;
         }
     }
-    if (ferror(fp)) {
-        vi_die(vi->path);
+    if (got < 0 || ferror(fp)) {
+        if (got < 0)
+            fprintf(stderr, "vi: %s: not a text file, it holds a NUL byte\n",
+                    vi->path);
+        else
+            vi_die(vi->path);
         fclose(fp);
         free(line);
         return -1;
@@ -348,41 +354,29 @@ static int vi_load(struct vi *vi)
     return 0;
 }
 
+static void vi_line_at(const void *arg,
+                       size_t index,
+                       const char **data,
+                       size_t *len)
+{
+    const struct vi *vi = arg;
+
+    *data = vi->buf.line[index].data;
+    *len = vi->buf.line[index].len;
+}
+
 static int vi_save(struct vi *vi)
 {
-    FILE *fp;
+    const char *what;
 
     if (vi->path[0] == '\0') {
         vi_status(vi, "No file name");
         return -1;
     }
 
-    /* TODO: switch to a temp + rename() once libc grows a rename() wrapper.
-     * Today this truncates in place; a half-written file replaces the original.
-     * Acceptable until RTMux libc lands rename(). ipc-send: utils ->
-     * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
-     */
-    fp = fopen(vi->path, "w");
-    if (!fp) {
-        snprintf(vi->status, sizeof(vi->status), "%s: %s", vi->path,
-                 strerror(errno));
-        vi->redraw = VI_REDRAW_STATUS;
-        return -1;
-    }
-    for (size_t i = 0; i < vi->buf.count; i++) {
-        if (fwrite(vi->buf.line[i].data, 1, vi->buf.line[i].len, fp) !=
-            vi->buf.line[i].len) {
-            snprintf(vi->status, sizeof(vi->status), "write failed: %s",
-                     strerror(errno));
-            vi->redraw = VI_REDRAW_STATUS;
-            fclose(fp);
-            return -1;
-        }
-        fputc('\n', fp);
-    }
-    if (fclose(fp) != 0) {
-        snprintf(vi->status, sizeof(vi->status), "close failed: %s",
-                 strerror(errno));
+    if (vi_save_file(vi->path, vi->buf.count, vi_line_at, vi, &what) != 0) {
+        snprintf(vi->status, sizeof(vi->status), "%s: %s failed: %s", vi->path,
+                 what, strerror(errno));
         vi->redraw = VI_REDRAW_STATUS;
         return -1;
     }

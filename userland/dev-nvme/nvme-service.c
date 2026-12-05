@@ -166,7 +166,7 @@ static int nvme_open(ioserv_context_t *ctp,
 
     want = msg->connect.ioflag & (_IO_FLAG_RD | _IO_FLAG_WR);
 
-    status = connect_client_info_r(ctp->info.scoid, &info, NGROUPS_MAX);
+    status = ioserv_client_info(ctp, &info, NGROUPS_MAX);
     if (status != EOK)
         return status;
     need = 0;

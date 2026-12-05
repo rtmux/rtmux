@@ -572,11 +572,32 @@ with an in-flight handler is rejected with `EAGAIN` rather than silently extendi
 an unbounded sender queue.  The per-message priority boost cannot shorten the
 in-flight handler, because it only applies once a worker receives a message.
 
-The head-of-line bound is therefore one worst-case in-flight dispatch handler
-plus one receiver that returns `EAGAIN`; additional LKL client load is pushed
-back to the caller.  RTMux still does not bound the active handler to a small
-constant: LKL executes arbitrary Linux kernel code against a real block/packet
-backend, so no fixed WCET is claimed for the LKL client path.
+lkl-fsd makes exceptions to this: as `close()` always has, `unlink()`,
+`rename()`, `readlink()`, `lstat()` and the stat of an open file wait for the
+request in flight. A caller does not expect `EAGAIN` from them, and a file
+replacement refused half way would leave its temporary file behind. While the
+spare receiver waits so, further senders queue in the channel until the request
+in flight and then the waiting one are done. Each of these is a filesystem
+operation that ends when the disk has served it.
+
+No request may wait for another client while it holds the lock, so lkl-fsd opens
+every file with `O_NONBLOCK`. It carries no data through a FIFO in the volume:
+`stat()` reports one, and an open of it for reading or writing is refused with
+`ENOTSUP`. A device node that nothing drives is refused the same way, since an
+`ENXIO` would send libc on to what the mount covers.
+
+For all other requests the head-of-line bound is therefore one worst-case
+in-flight dispatch handler plus one receiver that returns `EAGAIN`; additional
+LKL client load is pushed back to the caller.  A caller that repeats a refused
+request must pause between tries. The repeats, and the worker that refuses them,
+run at the caller's priority, and where that is above the priority of LKL's own
+threads a loop without a pause keeps the request in flight from finishing.
+RTMux still does not bound the active handler to a small constant: LKL executes
+arbitrary Linux kernel code against a real block/packet backend, so no fixed
+WCET is claimed for the LKL client path.
+
+lkl-fsd also enforces no file permissions. That it gives a file an open creates
+to the client's effective user and group is bookkeeping, not access control.
 
 Do not confuse this with the LKL-internal serialization lock (see the ABI
 Appendix "single serialized LKL entry" rule): that lock is released before a
@@ -1080,8 +1101,18 @@ the existing `/dev/text` console with guest `cp`.
 LKL host semaphores check their protected count directly and sleep briefly
 between polls, avoiding a lost pthread-condvar wake during `lkl_start_kernel()`
 startup.
-The I/O service implements open, read, write, readdir, stat, lseek, sync,
-and mount-flag/statvfs devctl by translating RTMux I/O messages to LKL syscalls.
+The I/O service implements open, unlink, rename, readlink, read, write, readdir,
+stat, lseek, sync, and mount-flag/statvfs devctl by translating RTMux I/O
+messages to LKL syscalls.  It creates files with the mode the client sends, which
+already has the client's umask applied, and gives a file an open creates to the
+client's effective user and group.
+`scripts/qemu-regress.sh --mode syscall-testing-disk` runs the conformance suite
+with ext4 mounted, including its rename cases, when `CONFIG_LKL_SERVERS=y` is set
+in the environment or in `.config`, and
+`--mode lkl-fsd-vi-reset` resets the machine through QMP right after `vi` has
+saved a file and again just before the rename of a second save: each time the
+next boot must read one whole version back. A reset is not a power cut: it keeps
+what the host had cached for the emulated disk (see `docs/vfs-contract.md`).
 The QEMU tree smoke mounts at `/fs/root`, matching the direct-server default.
 Every served filesystem also attaches read-only `/ctl`, `/stats`, and `/mounts`
 diagnostic files.

@@ -190,23 +190,38 @@ static int node_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
 /* A node named <tag>MS holds a request on it for MS milliseconds, so a test can
  * have a second operation arrive while the first is in a window that is
  * otherwise a matter of luck: rtmux-open-stall-MS holds each open once it is
- * registered, rtmux-stat-stall-MS each stat of an opened node. Only a
+ * registered, rtmux-stat-stall-MS each stat of an opened node,
+ * rtmux-create-stall-MS a creator that found no shared memory object of the
+ * name, rtmux-create-held-MS one that has attached its object. Only a
  * CONFIG_DEBUG_INJECT image has this.
  */
-static void debug_stall(const node_t *nop, const char *tag)
+static int debug_hold(const char *name, const char *tag)
 {
     size_t len = strlen(tag);
     unsigned long ms;
 
-    if (strncmp(nop->name, tag, len) != 0)
-        return;
-    ms = strtoul(nop->name + len, NULL, 10);
+    if (strncmp(name, tag, len) != 0)
+        return 0;
+    ms = strtoul(name + len, NULL, 10);
     if (ms > 5000)
         ms = 5000;
     (void) nanosleep(
         &(struct timespec) {.tv_nsec = (long) (ms % 1000) * 1000000L,
                             .tv_sec = (time_t) (ms / 1000)},
         NULL);
+    return 1;
+}
+
+static void debug_stall(const node_t *nop, const char *tag)
+{
+    (void) debug_hold(nop->name, tag);
+}
+
+int path_debug_hold(const char *path, const char *tag)
+{
+    const char *slash = strrchr(path, '/');
+
+    return debug_hold(slash ? slash + 1 : path, tag);
 }
 
 /* A node named <tag>* fails each such request on it with err, so a test can
@@ -218,6 +233,13 @@ static int debug_fail(const node_t *nop, const char *tag, int err, int ret)
     return strncmp(nop->name, tag, strlen(tag)) == 0 ? err : ret;
 }
 #else
+int path_debug_hold(const char *path, const char *tag)
+{
+    (void) path;
+    (void) tag;
+    return 0;
+}
+
 #define debug_stall(nop, tag) ((void) 0)
 #define debug_fail(nop, tag, err, ret) (ret)
 #endif
@@ -433,17 +455,42 @@ static int service_error(io_open_t *msg, int action)
     return (ENOENT);
 }
 
+/* The second connect of a rename: give the object named old the name in the
+ * connect path. Only shared memory objects move.
+ */
+static int rename_shmem(ioserv_context_t *ctp, io_open_t *msg, const char *old)
+{
+    struct _client_info info;
+    int err;
+
+    if (!path_shmem_name(old))
+        return EROFS;
+    if (!path_shmem_name(msg->connect.path))
+        return EXDEV;
+    err = ioserv_client_info(ctp, &info, NGROUPS_MAX);
+    if (err != EOK)
+        return err;
+    return path_shmem_rename(old, msg->connect.path,
+                             (msg->connect.eflag & _IO_CONNECT_EFLAG_DIR) != 0,
+                             &info);
+}
+
+#define SHMEM_CREATE_TRIES 8
+
 int path_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
 {
     node_t *nop;
     struct node_ocb *ocb;
     const char *result;
     unsigned long long namespace_version;
-    int retry;
+    int retry, collisions;
+    int vanished;
 
     if (msg->connect.path_len + sizeof(*msg) >= ctp->msg_max_size) {
         return ENAMETOOLONG;
     }
+    if (msg->connect.subtype == _IO_CONNECT_RENAME && extra)
+        return rename_shmem(ctp, msg, extra);
     switch (msg->connect.subtype) {
     case _IO_CONNECT_READLINK:
         namespace_stats_roundtrip(NAMESPACE_RT_READLINK);
@@ -457,6 +504,8 @@ int path_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
     }
 
     retry = 0;
+    collisions = 0;
+    vanished = 0;
 again:
     namespace_version = namespace_version_read();
     nop = path_node_lookup(
@@ -495,6 +544,8 @@ again:
             path_node_detach(nop);
             return EAGAIN;
         }
+        if (msg->connect.subtype != _IO_CONNECT_UNLINK)
+            debug_stall(nop, "rtmux-found-stall-");
         path_node_access(nop);
         o = nop->object;
 
@@ -607,12 +658,40 @@ again:
                     break;
                 }
 
-                if ((msg->connect.ioflag & (O_CREAT | O_EXCL)) ==
-                    (O_CREAT | O_EXCL)) {
-                    return complete_open(oep, EEXIST);
-                }
+                {
+                    /* Only an open that would have made the object itself has a
+                     * say in whether it stays. To any other, a creator that
+                     * fails is one that unlinked. An exclusive one is refused,
+                     * but if the object is abandoned meanwhile the name is free
+                     * to make.
+                     */
+                    int joined = (msg->connect.ioflag & O_CREAT)
+                                     ? path_shmem_join(o)
+                                     : 0;
+                    int status;
 
-                return complete_open(oep, mem_open(ctp, msg, o, extra));
+                    if (joined < 0) {
+                        /* Every open of it failed while this one was on its
+                         * way: look the name up again.
+                         */
+                        (void) complete_open(oep, ENOENT);
+                        vanished = 1;
+                        if (collisions++ == SHMEM_CREATE_TRIES)
+                            return EAGAIN;
+                        retry = 0;
+                        goto again;
+                    }
+                    if ((msg->connect.ioflag & (O_CREAT | O_EXCL)) ==
+                        (O_CREAT | O_EXCL)) {
+                        if (joined)
+                            path_shmem_settle(o, 0);
+                        return complete_open(oep, EEXIST);
+                    }
+                    status = mem_open(ctp, msg, o, extra);
+                    if (joined)
+                        path_shmem_settle(o, status == EOK);
+                    return complete_open(oep, status);
+                }
 
             case OBJECT_NAME:
                 if (result[0] == '\0' &&
@@ -653,6 +732,15 @@ again:
              * it is EINVAL per POSIX rather than ENOSYS.
              */
             return complete_open(oep, nop->child ? EINVAL : ENOSYS);
+
+        case _IO_CONNECT_RENAME:
+            /* This asks whether the old name is here. Of what the namespace
+             * itself holds, only shared memory objects can be renamed.
+             */
+            return complete_open(oep, o && o->hdr.type == OBJECT_MEM_SHARED &&
+                                              path_shmem_name(msg->connect.path)
+                                          ? EOK
+                                          : EROFS);
 
         case _IO_CONNECT_UNLINK:
             if (!o) {
@@ -708,6 +796,19 @@ again:
         if (!o && nop->child_objects == 0) {
             if (open_entry_stale(oep))
                 return complete_open(oep, ESTALE);
+
+            /* The object the lookup found may have left before it was read, by
+             * an unlink or a failed creation: an open that may make one looks
+             * again.
+             */
+            if ((msg->connect.ioflag & O_CREAT) &&
+                namespace_version_read() != namespace_version &&
+                collisions++ < SHMEM_CREATE_TRIES) {
+                (void) complete_open(oep, ENOENT);
+                vanished = 1;
+                retry = 0;
+                goto again;
+            }
             return complete_open(oep, ENOENT);
         }
         if (service_error(msg, PATH_SERVICE_LS) == ENOSYS) {
@@ -754,20 +855,41 @@ again:
         return service_error(msg, PATH_SERVICE_CREAT);
     }
 
+    /* An open sent to an object that has left names no type to make one with:
+     * under /dev/shmem it makes what open() makes of a new name.
+     */
+    if (vanished && msg->connect.file_type == _FTYPE_ANY &&
+        !(msg->connect.eflag & _IO_CONNECT_EFLAG_DIR) &&
+        path_shmem_name(msg->connect.path))
+        msg->connect.file_type = _FTYPE_FILE;
+
     switch (msg->connect.file_type) {
     case _FTYPE_FILE:
     case _FTYPE_SHMEM: {
         path_object_t *obp;
         int status;
         int attach_err;
-        if (!(obp = path_object_attach(ctp->info.pid, 0, msg->connect.path,
-                                       OBJECT_MEM_SHARED, 0, 0, &attach_err))) {
+        struct path_info owner = {0};
+
+        (void) path_debug_hold(msg->connect.path, "rtmux-create-stall-");
+        if ((status = mem_new_owner(ctp, msg, &owner)) != EOK)
+            return status;
+        if (!(obp = path_shmem_attach(ctp->info.pid, msg->connect.path, &owner,
+                                      &attach_err))) {
+            /* Another creator got there first: open what it made, unless the
+             * name had to be new.
+             */
+            if (attach_err == EEXIST && !(msg->connect.ioflag & O_EXCL)) {
+                if (collisions++ == SHMEM_CREATE_TRIES)
+                    return EAGAIN;
+                retry = 0;
+                goto again;
+            }
             return attach_err;
         }
-        status = mem_open(ctp, msg, obp, extra);
-        if (status != EOK) {
-            path_object_detach(obp);
-        }
+        (void) path_debug_hold(msg->connect.path, "rtmux-create-held-");
+        status = mem_open_made(ctp, msg, obp);
+        path_shmem_settle(obp, status == EOK);
         path_object_done(obp);
         return status;
     }
@@ -787,6 +909,14 @@ int path_unlink(ioserv_context_t *ctp,
                 void *extra)
 {
     return path_open(ctp, (io_open_t *) msg, handle, extra);
+}
+
+int path_rename(ioserv_context_t *ctp,
+                io_rename_t *msg,
+                void *handle,
+                const char *old)
+{
+    return path_open(ctp, (io_open_t *) msg, handle, (void *) old);
 }
 
 int path_readlink(ioserv_context_t *ctp,

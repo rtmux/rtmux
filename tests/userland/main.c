@@ -69,6 +69,7 @@ static const struct test_suite test_suites[] = {
     TEST_SUITE_NAMED("trace-negative", trace_negative),
     TEST_SUITE_NAMED("user-ptr-negative", user_ptr_negative),
     TEST_SUITE(vfs),
+    TEST_SUITE(perm),
     TEST_SUITE(exec),
     TEST_SUITE_NAMED("exec-signal", exec_signal),
     TEST_SUITE_NAMED("posix-options", posix_options),
@@ -1547,6 +1548,7 @@ int run_laps(int laps, long seconds)
 }
 
 char **test_initial_envp;
+mode_t test_initial_umask;
 
 static void *debug_stale_worker(void *unused)
 {
@@ -1596,6 +1598,8 @@ int main(int argc, char *argv[])
     size_t i;
 
     test_initial_envp = argv + argc + 1; /* argv is NULL-terminated, envp follows */
+    test_initial_umask = umask(0);
+    (void) umask(test_initial_umask);
 
     if (argc == 4 && !strcmp(argv[1], "--remote-ipc-child"))
         return remote_ipc_child(argv[2], argv[3]);

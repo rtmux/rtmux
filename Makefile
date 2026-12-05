@@ -45,7 +45,7 @@ LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 .PHONY: check-memory-safety-inventory check-assumptions
 .PHONY: check-boot-manifest check-loader-negative verify
 .PHONY: check-evidence-claims check-fault-recovery check-platform-boundary-contracts
-.PHONY: check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
+.PHONY: check-client-info check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
 .PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-gap-anchors check-rt-extra check-irq-modes check-hart-watchdog check-smp-bringup
 .PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm
 .PHONY: check-rt-abuse check-soak check-soak-checker
@@ -195,12 +195,17 @@ qemu: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 initramfs: $(INITRAMFS_CPIO)
 .PHONY: initramfs
 
+# cpiofs enforces the archive's modes and owners, so neither may depend on who
+# built the tree or under which umask: everything is readable but the /usr image
+# with its password hashes, nothing is writable by group or others, and root owns
+# it all but the permission fixtures.
+#
 # Rebuild the CPIO whenever any of its component artifacts changes.
 # The recipe wipes $(INITRAMFS_DIR) up front so renamed / removed
 # binaries don't haunt the next archive, and writes the CPIO via a
 # tempfile so an interrupted run never leaves a half-written archive
 # at the canonical path.
-$(INITRAMFS_CPIO): servers/roottask libc ldso userland userland-tests servers $(INITRAMFS_LKL_DEP) scripts/validate-plt-relocs.py
+$(INITRAMFS_CPIO): servers/roottask libc ldso userland userland-tests servers $(INITRAMFS_LKL_DEP) scripts/validate-plt-relocs.py scripts/cpio-set-owner.py scripts/gen-perm-fixtures.sh
 	$(msg) MKDIR $(INITRAMFS_DIR)/
 	$(Q)rm -rf $(INITRAMFS_DIR)
 	$(Q)mkdir -p $(INITRAMFS_DIR)/boot $(INITRAMFS_DIR)/lib $(INITRAMFS_DIR)/sbin
@@ -238,8 +243,14 @@ endif
 	    --manifest servers/roottask/sys/bootstrap-manifest.c \
 	    --root $(INITRAMFS_DIR) --out $(INITRAMFS_DIR)/boot-manifest.hashes
 	$(msg) CPIO $@
+	$(Q)chmod -R a+rX,go-w $(INITRAMFS_DIR)
+ifeq ($(CONFIG_USR_IN_INITRAMFS),y)
+	$(Q)chmod 600 $(INITRAMFS_DIR)/usr.romfs
+endif
 	$(Q)tmp=$(abspath $@).tmp; trap 'rm -f "$$tmp"' EXIT; \
-	    (cd $(INITRAMFS_DIR) && find . | sort | cpio -H newc -o) > $$tmp 2>/dev/null \
+	    owners=$$(scripts/gen-perm-fixtures.sh $(INITRAMFS_DIR)) \
+	    && (cd $(INITRAMFS_DIR) && find . | sort | cpio -H newc -o) > $$tmp 2>/dev/null \
+	    && $(PYTHON) scripts/cpio-set-owner.py $$tmp $$owners \
 	    && mv $$tmp $@; \
 	    status=$$?; \
 	    trap - EXIT; \
@@ -283,6 +294,7 @@ LKL_QEMU_MODES = \
     lkl-netd-poll-spent:300 \
     lkl-netd-http:300 \
     lkl-fsd-restart:180 \
+    lkl-fsd-vi-reset:300 \
     lkl-fsd-tree-split:180 \
     lkl-fsd-tree-isolated:180 \
     lkl-multi-crash:180 \
@@ -338,6 +350,9 @@ check: $(AUTOCONF_H) $(VER_FILE) startup initramfs
 ifeq ($(CONFIG_LKL_SERVERS),y)
 	@echo "  CHECK    LKL QEMU smoke modes"
 	$(run-lkl-qemu-modes)
+	$(Q)CONFIG_LKL_SERVERS=y LKL_REGRESS_BUILD_DIR="$(OUT)/lkl-regress" \
+    LKL_REGRESS_SKIP_BUILD=1 \
+    scripts/qemu-regress.sh --mode syscall-testing-disk --timeout 900
 endif
 	@echo "  CHECK    boot RTMux + syscall conformance suite"
 	$(Q)./scripts/qemu-regress.sh --mode syscall-testing --timeout $(QEMU_SYSCALL_TIMEOUT)
@@ -560,6 +575,10 @@ check-kcall-layouts: all
 check-make-target-names:
 	$(msg) CHECK "make target naming"
 	$(Q)$(PYTHON) scripts/check-make-target-names.py
+
+check-client-info:
+	$(msg) CHECK "client info lookups"
+	$(Q)$(PYTHON) scripts/check-client-info.py
 
 check-formal: check-assumptions check-evidence-claims check-formal-claims check-capability-law
 check-formal: check-gate-cert
@@ -1198,4 +1217,4 @@ check-quick: check-formal-claims check-gate-cert check-assumptions check-evidenc
 check-quick: check-memory-safety-inventory check-map-phys-inventory check-crash-signatures
 check-quick: check-lock-rank check-driver-priorities check-prio-writes check-proc-flags
 check-quick: check-irq-contract check-rt-budgets check-syscall-abi check-pse51
-check-quick: check-soak-checker
+check-quick: check-soak-checker check-client-info

@@ -228,6 +228,7 @@ ioctl	FUNC	GLOBAL	DEFAULT	-
 ioserv_attach	FUNC	GLOBAL	DEFAULT	-
 ioserv_binding_funcs	FUNC	GLOBAL	DEFAULT	-
 ioserv_block	FUNC	GLOBAL	DEFAULT	-
+ioserv_check_perm	FUNC	GLOBAL	DEFAULT	-
 ioserv_context_alloc	FUNC	GLOBAL	DEFAULT	-
 ioserv_context_free	FUNC	GLOBAL	DEFAULT	-
 ioserv_detach	FUNC	GLOBAL	DEFAULT	-
@@ -520,6 +521,8 @@ readdir_r	FUNC	GLOBAL	DEFAULT	-
 readlink	FUNC	GLOBAL	DEFAULT	-
 readlinkat	FUNC	GLOBAL	DEFAULT	-
 realloc	FUNC	GLOBAL	DEFAULT	-
+rename	FUNC	GLOBAL	DEFAULT	-
+renameat	FUNC	GLOBAL	DEFAULT	-
 rewind	FUNC	GLOBAL	DEFAULT	-
 rewinddir	FUNC	GLOBAL	DEFAULT	-
 roottask_console_set	FUNC	GLOBAL	DEFAULT	-

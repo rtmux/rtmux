@@ -16,6 +16,7 @@
 #endif
 
 #include <sys/dispatch.h>
+#include <sys/rtmux-core.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -75,6 +76,24 @@ int ioserv_msgwritev(ioserv_context_t *ctp,
                          int sparts,
                          int offset);
 int ioserv_devino(int id, dev_t *pdevno, ino_t *pino);
+/* The credentials of the client of ctp, as connect_client_info_r reports them
+ * but with an errno to answer the request with: the kernel returns it negated,
+ * which a handler's return would take for a count of reply parts.
+ */
+static inline int ioserv_client_info(ioserv_context_t *ctp,
+                                     struct _client_info *info,
+                                     int ngroups)
+{
+    return -connect_client_info_r(ctp->info.scoid, info, ngroups);
+}
+
+/* Add to the want of ioserv_check_perm to check the real ids. */
+#define IOSERV_PERM_REALIDS 0x100u
+int ioserv_check_perm(ioserv_context_t *ctp,
+                      mode_t mode,
+                      uid_t uid,
+                      gid_t gid,
+                      unsigned want);
 void *ioserv_ocb(ioserv_context_t *ctp, struct _msg_info *info);
 const ioserv_ops_t *ioserv_binding_funcs(ioserv_context_t *ctp,
                                                  struct _msg_info *info);

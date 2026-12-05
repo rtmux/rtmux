@@ -114,6 +114,15 @@ typedef struct _ioserv_connect_ops {
                    io_notification_t *msg,
                    IOSERV_HANDLE_T *handle,
                    void *reserved);
+    /* old is NULL when the client only asks whether this server holds the name
+     * in the connect path, as one that can be renamed. Otherwise rename old to
+     * the connect path; both are relative to the mount, and old is
+     * NUL-terminated but otherwise unchecked client data.
+     */
+    int (*rename)(ioserv_context_t *ctp,
+                  io_rename_t *msg,
+                  IOSERV_HANDLE_T *handle,
+                  const char *old);
 } ioserv_connect_ops_t;
 #define IOSERV_CONNECT_NFUNCS \
     ((sizeof(ioserv_connect_ops_t) - sizeof(unsigned)) / sizeof(void *))

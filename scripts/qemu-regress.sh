@@ -514,6 +514,24 @@ require_lkl_mode_oracle()
     local log="$1"
 
     case "$MODE" in
+        syscall-testing-disk)
+            # With ext4 mounted the rename cases must have run, not skipped.
+            if [ "$NEEDS_LKL_SERVERS" -eq 1 ]; then
+                require_log_patterns "$log" "ext4 rename cases" \
+                    'PASS  rename ext4 over an existing file' \
+                    'PASS  rename ext4 into another directory' \
+                    'PASS  rename into a mount inside ext4 is EXDEV' \
+                    'PASS  ext4 gives a new file to its creator' \
+                    'PASS  vi gives no new group access on ext4' \
+                    'PASS  lkl-fsd refuses an ext4 FIFO and serves on' \
+                    'PASS  an ext4 FIFO named as a directory is ENOTDIR' \
+                    'PASS  ext4 busy probes overlapped a request of the load' \
+                    'PASS  a busy lkl-fsd refuses no operation on a name' \
+                    'PASS  vi saves while lkl-fsd is busy' \
+                    'PASS  vi saves through an ext4 symlink' \
+                    'PASS  rename from ext4 to romfs is EXDEV'
+            fi
+            ;;
         lkl-netd-http|lkl-netd-http-isolated|lkl-netd-http-split)
             require_lkl_net_oracle "$log"
             ;;
@@ -690,6 +708,9 @@ Options:
                     native RT probe to CPU0), lkl-fsd-tree-isolated (also pins
                     lkl-fsd to CPU1), lkl-fsd-tricky (lkl-fsd reads a
                     host-authored ext4 with hardlinks/sparse/big dir),
+                    lkl-fsd-vi-reset (resets the machine through QMP after vi's
+                    save and again before its rename, and reads the file back
+                    from ext4; needs python3),
                     lkl-netd-crash, lkl-netd-direct-denied, lkl-netd-http,
                     lkl-netd-http-split, lkl-netd-http-isolated, lkl-netd-revoke,
                     lkl-netd-stale, lkl-netd-poll (poll() on lkl-netd data
@@ -727,7 +748,9 @@ Options:
                     flush the ext4 sentinel), or
                     tracelogger-lkl-netd-default (default: syscall-testing)
                     syscall-testing-disk boots the suite from the /usr romfs
-                    block device (a dedicated nvme-tests.img) instead of the cpio.
+                    block device (a dedicated nvme-tests.img) instead of the cpio;
+                    with CONFIG_LKL_SERVERS=y it also mounts ext4 for the rename
+                    cases.
                     pci-nvme-smoke asserts the PCI/NVMe bring-up diagnostics
                     (ECAM, BAR0 map, vendor id, GPT, IRQ/MSI vector, mainfs mount),
                     and that one fsync of the disk sends one NVMe FLUSH.
@@ -1531,6 +1554,13 @@ mode_needs_lkl_ext4_seed()
         shutdown-sync|shutdown-sync-negative|shutdown-sync-ignore)
             return 0
             ;;
+        lkl-fsd-vi-reset)
+            return 0
+            ;;
+        syscall-testing-disk)
+            [ "$NEEDS_LKL_SERVERS" -eq 1 ]
+            return
+            ;;
     esac
     return 1
 }
@@ -1581,6 +1611,10 @@ mode_needs_lkl_fsd_archive()
     case "$MODE" in
         lkl-host-selftest|lkl-fsd-*|lkl-multi|lkl-multi-crash|lkl-multi-stress|tracelogger-lkl-fsd|shutdown-sync|shutdown-sync-negative|shutdown-sync-ignore)
             return 0
+            ;;
+        syscall-testing-disk)
+            [ "$NEEDS_LKL_SERVERS" -eq 1 ]
+            return
             ;;
     esac
     return 1
@@ -2179,6 +2213,13 @@ case "$MODE" in
         FAIL_MARKER="RTMux ${MODE}: FAIL"
         MODE_ARG="rtmux.run=${MODE}"
         DISK_SUITE=1
+        # Built with the LKL servers, as the environment or else .config says,
+        # the suite also gets an ext4 volume.
+        if [ "${CONFIG_LKL_SERVERS:-}" = y ] ||
+           { [ -z "${CONFIG_LKL_SERVERS:-}" ] &&
+             grep -qs '^CONFIG_LKL_SERVERS=y$' "$TOP_DIR/.config"; }; then
+            NEEDS_LKL_SERVERS=1
+        fi
         ;;
     lkl-host-selftest)
         BEGIN_MARKER="RTMux ${MODE}: BEGIN"
@@ -2370,7 +2411,7 @@ case "$MODE" in
         NEEDS_LKL_SERVERS=1
         [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
         ;;
-    lkl-fsd-crash|lkl-fsd-flush|lkl-fsd-flush-fail|lkl-fsd-tree|lkl-fsd-tree-split|lkl-fsd-tree-isolated|lkl-fsd-tricky|lkl-fsd-restart|lkl-netd-crash|lkl-netd-direct-denied|lkl-netd-http|lkl-netd-http-split|lkl-netd-http-isolated|lkl-netd-revoke|lkl-netd-restart|lkl-netd-stale|lkl-netd-poll|lkl-netd-poll-spent|lkl-multi|lkl-multi-crash|lkl-multi-stress)
+    lkl-fsd-crash|lkl-fsd-flush|lkl-fsd-flush-fail|lkl-fsd-tree|lkl-fsd-tree-split|lkl-fsd-tree-isolated|lkl-fsd-tricky|lkl-fsd-restart|lkl-fsd-vi-reset|lkl-netd-crash|lkl-netd-direct-denied|lkl-netd-http|lkl-netd-http-split|lkl-netd-http-isolated|lkl-netd-revoke|lkl-netd-restart|lkl-netd-stale|lkl-netd-poll|lkl-netd-poll-spent|lkl-multi|lkl-multi-crash|lkl-multi-stress)
         BEGIN_MARKER="RTMux ${MODE}: BEGIN"
         PASS_MARKER="RTMux ${MODE}: PASS"
         FAIL_MARKER="RTMux ${MODE}: FAIL"
@@ -2382,6 +2423,7 @@ case "$MODE" in
             # lkl-multi* modes and the *-restart modes (which boot two server
             # generations) keep the 180s default; the stress loop gets longer.
             lkl-multi|lkl-multi-crash|lkl-netd-restart|lkl-fsd-restart) : ;;
+            lkl-fsd-vi-reset) [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=300 ;;
             lkl-multi-stress) [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=360 ;;
             *) [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60 ;;
         esac
@@ -2699,6 +2741,22 @@ if [ "$NEEDS_LKL_SERVERS" -eq 1 ] || [ "$NEEDS_INSTRUMENTATION" -eq 1 ] ||
         rm -rf "$EMU_BUILD_DIR/lkl-ext4-root"
         mkdir -p "$EMU_BUILD_DIR/lkl-ext4-root"
         printf 'hello from lkl-fsd\n' >"$EMU_BUILD_DIR/lkl-ext4-root/hello.txt"
+        # The suite's ext4 cases need what the guest cannot create: a second
+        # directory, one to mount over with a file to cover, and symbolic links
+        # with a relative and an absolute target, and a FIFO.
+        if [ "$MODE" = "syscall-testing-disk" ]; then
+            mkdir "$EMU_BUILD_DIR/lkl-ext4-root/dir" \
+                "$EMU_BUILD_DIR/lkl-ext4-root/nest"
+            echo covered >"$EMU_BUILD_DIR/lkl-ext4-root/nest/covered"
+            echo linked >"$EMU_BUILD_DIR/lkl-ext4-root/dir/linked"
+            ln -s dir/linked "$EMU_BUILD_DIR/lkl-ext4-root/rel-link"
+            ln -s /dev/shmem/vi-link-target \
+                "$EMU_BUILD_DIR/lkl-ext4-root/abs-link"
+            ln -s dir/made "$EMU_BUILD_DIR/lkl-ext4-root/new-link"
+            ln -s "$(printf '%01500d' 0)" \
+                "$EMU_BUILD_DIR/lkl-ext4-root/long-link"
+            mkfifo "$EMU_BUILD_DIR/lkl-ext4-root/fifo"
+        fi
         "$MKFS_EXT4_BIN" -q -F -d "$EMU_BUILD_DIR/lkl-ext4-root" "$LKL_EXT4_IMG"
         rm -f "$NVME_IMG" "$NVME_PRE_IMG" "$NVME_P8_IMG"
     fi
@@ -3255,6 +3313,35 @@ sys.exit(0 if status == "shutdown" else 1)
 PY
 }
 
+# qmp_system_reset SOCKET: reset the machine, as its reset button would.
+qmp_system_reset()
+{
+    python3 - "$1" <<'PY'
+import json
+import socket
+import sys
+
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(10)
+s.connect(sys.argv[1])
+f = s.makefile("rw")
+
+
+def call(name):
+    f.write(json.dumps({"execute": name}) + "\n")
+    f.flush()
+    while True:
+        r = json.loads(f.readline())
+        if "return" in r or "error" in r:
+            return r
+
+
+f.readline()  # greeting
+call("qmp_capabilities")
+sys.exit(0 if "return" in call("system_reset") else 1)
+PY
+}
+
 # check_hang_inject_dump DUMP: the injected hang must have left a complete dump
 # with a register block and a backtrace for every hart the guest has.
 check_hang_inject_dump()
@@ -3366,6 +3453,9 @@ run_one()
     rc=0
     if [ -n "$EMU_BUILD_DIR" ]; then
         cmd=("${QEMU_HEADLESS_ENV[@]}" BUILD_DIR="$EMU_BUILD_DIR")
+        if [ "$DISK_SUITE" -eq 1 ]; then
+            cmd+=(EMU_ROMFS_TESTS=1)
+        fi
         if [ -n "$LKL_EXT4_IMG" ]; then
             cmd+=(LKL_EXT4_IMG="$LKL_EXT4_IMG")
         fi
@@ -3462,6 +3552,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     if [ -n "$qmp_opts" ]; then
         steal_opts="${steal_opts:+$steal_opts }${qmp_opts}"
     fi
+    # lkl-fsd-vi-reset asks for a machine reset with each "reset-now" line.
+    local reset_sock='' resets=0
+    if [ "$MODE" = "lkl-fsd-vi-reset" ]; then
+        reset_sock="$(mktemp -u /tmp/rtmux-reset.XXXXXX)"
+        steal_opts="${steal_opts:+$steal_opts }-qmp unix:${reset_sock},server=on,wait=off"
+    fi
     # The FLUSH commands QEMU's controller saw, one trace line each.
     local flush_trace=
     if [ "$MODE" = pci-nvme-smoke ] || [ "$MODE" = lkl-fsd-flush ]; then
@@ -3521,6 +3617,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             printf "\\x${serial_hex##* }" >&"$serial_fd"
             serial_sent=$((serial_sent + 1))
         done
+        if [ -n "$reset_sock" ] &&
+           [ "$(grep -ac '^.*vi-save-reset: reset-now' "$log")" -gt "$resets" ]; then
+            resets=$((resets + 1))
+            echo "  RESET    ${MODE} system_reset ${resets}"
+            qmp_system_reset "$reset_sock" ||
+                echo "  FAIL     ${MODE}: system_reset was not accepted"
+        fi
         # A guest that shut down under -no-shutdown leaves QEMU stopped. Ask
         # only once the log has stopped growing: a running guest prints. A
         # crash that ended in the shutdown is dumped first; any other shutdown
@@ -3622,6 +3725,14 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     done
     if [ -n "$qmp_sock" ]; then
         rm -f "$qmp_sock"
+    fi
+    if [ -n "$reset_sock" ]; then
+        rm -f "$reset_sock"
+        # A pass without both resets proves nothing.
+        if [ "$resets" -ne 2 ]; then
+            echo "  FAIL     ${MODE}: ${resets} resets, want 2"
+            return 1
+        fi
     fi
     if [ -n "$steal_pid" ]; then
         # The sampler stops by itself when QEMU is gone; the signal is for a
@@ -4533,7 +4644,7 @@ fi
 # absent; the normal dev nvme.img is untouched. Derive the image dir exactly as
 # emu.sh does (from BUILD_DIR) so a non-default OUT=/BUILD_DIR tree is honored.
 if [ "$DISK_SUITE" -eq 1 ]; then
-    disk_img_dir="${BUILD_DIR:-$TOP_DIR/build}/images"
+    disk_img_dir="${EMU_BUILD_DIR:-${BUILD_DIR:-$TOP_DIR/build}}/images"
     echo "  IMAGE    regenerating $disk_img_dir/nvme-tests.img with the suite on /usr"
     rm -f "$disk_img_dir/nvme-tests.img" \
           "$disk_img_dir/nvme-tests-pre.dat" \

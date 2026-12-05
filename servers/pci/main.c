@@ -197,8 +197,10 @@ static int PCI_Open(ioserv_context_t *ctp,
         return ENOSYS;
     want = msg->connect.ioflag & (_IO_FLAG_RD | _IO_FLAG_WR);
     if (want != 0) {
-        if (connect_client_info_r(ctp->info.scoid, &info, 0) != EOK)
-            return errno;
+        int err = ioserv_client_info(ctp, &info, 0);
+
+        if (err != EOK)
+            return err;
         if (info.cred.euid != 0)
             return EACCES;
     }

@@ -215,7 +215,13 @@ enum _io_connect_subtypes {
     _IO_CONNECT_UNLINK,
     _IO_CONNECT_READLINK,
     _IO_CONNECT_LINK,
-    _IO_CONNECT_RSVD_UNBLOCK /* Place holder in jump table */
+    _IO_CONNECT_RSVD_UNBLOCK, /* Place holder in jump table */
+
+    /* Rename. First sent for the old name with no extra data, to find the
+     * server and the name relative to it, then for the new name, to that
+     * server only, with the old relative name as extra data.
+     */
+    _IO_CONNECT_RENAME
 };
 
 /* struct _io_connect extra_type */
@@ -307,6 +313,13 @@ typedef union {
     struct _io_connect_link_reply link_reply;
     struct _io_connect_ftype_reply ftype_reply;
 } io_unlink_t;
+
+
+typedef union {
+    struct _io_connect connect;
+    struct _io_connect_link_reply link_reply;
+    struct _io_connect_ftype_reply ftype_reply;
+} io_rename_t;
 
 
 typedef union {

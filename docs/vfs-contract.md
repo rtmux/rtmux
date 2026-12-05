@@ -19,10 +19,123 @@ fails the read with EIO, and an oversized reply fails with EOVERFLOW.
 
 ## Namespace Policy
 
-Path lookup, mount, permissions, procfs control files, and process-handle files
-belong to servers/roottask/path.  These paths may allocate roottask-owned policy
+Path lookup, mount, permissions of namespace objects, procfs control files, and
+process-handle files belong to servers/roottask/path.  These paths may allocate roottask-owned policy
 objects and consult credentials.  They are the only place that should decide
 which server receives an open or control request.
+
+## File Permissions
+
+A filesystem server checks the mode, owner and group of its own files on every
+open, since it is the only one that sees them. `ioserv_check_perm()` does the
+POSIX file access check against the sender's credentials: one class of bits
+applies (owner, else group including supplementary groups, else others), and the
+superuser passes except for executing a file without any execute bit. `access()`
+checks the real ids.
+
+cpiofs (the initramfs) and romfs (`/usr`) require search permission on each
+directory below their mount point that a lookup walks through, and read
+permission to open a file or directory for reading. `read()` and `mmap()` on a
+descriptor that was not opened for reading fail. cpiofs drops any leading `/`
+and `./` from a name, as its lookup does, before it searches it, so a connect
+sent by hand and a link target are checked under the name that is opened.
+Limits of the rule:
+
+- The mount point of a server, and the directories above it, are not checked by
+  that server.
+- `..` is collapsed lexically before a path reaches the server, so the directory
+  before it is not searched.
+- lkl-fsd enforces no permissions: any client that reaches it may open, rename
+  and remove any file on the volume. It gives a file an open creates to the
+  client's effective user and group, which records who made it and is not
+  access control.
+
+Both images take their modes and owners from the build, not from the builder:
+every entry is owned by root, readable by all and writable only by root, except
+the password hashes on `/usr` (`0600`), the `/usr.romfs` image that holds them
+when the initramfs carries it (`0600`, which the build checks), and the fixtures
+under `share/perm` that the conformance suite uses. A `nvme.img` built before the
+fixtures were added has none; delete `build/images/nvme*` so that `emu.sh`
+builds it again.
+
+The namespace manager starts with umask `022`, and every process inherits the
+mask of its parent, so a file created with mode `0666` on a writable filesystem
+is writable by its owner alone.
+
+## Rename and Safe Replacement
+
+`rename()` and `renameat()` work within one filesystem server. A server only
+sees names relative to its mount, so libc sends `_IO_CONNECT_RENAME` twice: for
+the old name without extra data, which the server holding it answers, giving
+libc that server and the relative name; then for the new name, to that server
+alone, with the relative old name as extra data. A new name that resolves to
+another server is `EXDEV`. Neither step falls back, as `open()` does, to a
+server that a mount covers; only the namespace manager's own entries are passed
+over, so a rename never lands in a covered directory.
+
+lkl-fsd renames within ext4, and the namespace manager renames shared memory
+objects within `/dev/shmem`: only an object's owner or the superuser may move or
+replace it, as with `shm_unlink()`, and a lookup finds the replaced object or
+the new one. An object still being created is `EBUSY`, since it is removed if
+the open that made it and every `O_CREAT` open that found it meanwhile fail; if
+one of them succeeds it stays. Other uses of the name do not count, and a
+descriptor one of them got then refers to an object without a name, as after
+`shm_unlink()`. A name holds one object: of two creators that both found it
+absent, the second opens what the first made, or gets `EEXIST` with `O_EXCL`. A
+new object has its owner and mode from the moment a lookup can find it. The
+read-only filesystems
+and everything else the namespace holds answer `EROFS`, and a server without the
+operation `ENOSYS`. A
+relative `*at` lookup through a directory descriptor whose directory has since
+been renamed still uses the old path.
+
+`vi` never writes over a file. It writes a temporary file in the same
+directory, checks every write, flushes, syncs and closes it, renames it over
+the original and syncs the directory, so a save that fails before the rename
+leaves the old text, and one that is interrupted should leave the old text or
+the new one, as far as the filesystem and the disk keep what was synced. It can
+therefore save only where it may create a file and rename it: on ext4, and on
+`/dev/shmem`, which does not survive a reset and where only the owner of a file
+or the superuser can save it. A reset before the rename can leave the temporary
+file (`.vi-save-<pid>-<n>`) behind.
+
+What has been shown on ext4 under QEMU is narrower than a promise about power
+loss: after a machine reset right after a successful save the new text is
+there, and after one just before the rename the old text is. A reset keeps what
+the host had cached for the emulated disk, so the test does not show that the
+data had left a volatile cache; that the disk is sent FLUSH is checked
+separately (see `docs/lkl-domain.md`), and no power cut or real media have been
+tried.
+
+The saved file is a new file: its owner and group are those of whoever saved
+it, so saving another user's file takes it over, other hard links keep the old
+text, and lkl-fsd drops the set-user-ID, set-group-ID and sticky bits.
+lkl-fsd has no operation to give a file back with. The permission bits of the
+original are kept, with two exceptions. Where the group changes, group and
+others both keep only the access both had before (`0640` becomes `0600`,
+`0664` becomes `0644`), so that no one gains any; the old group may lose
+access. Where the owner changes, neither class keeps more than the old owner
+had, since that user now falls into one of them (`0044` becomes `0000`). A
+set-user-ID bit is dropped where the owner changes, and a set-group-ID bit
+where the group does. `vi` asks for that mode as it creates the file and has no
+`chmod()` to correct it: where a filesystem gives less, the saved file keeps
+less.
+
+lkl-fsd serves one request at a time and refuses most others with `EAGAIN` in
+the meantime (see `docs/lkl-domain.md`). `vi` repeats a refused step for some
+seconds before the save fails; if the removal of the temporary file is refused
+that long, the file stays.
+
+A symbolic link is followed to the file it names. lkl-fsd reports the links
+stored in ext4 to `lstat()` and `readlink()`, but opens them within the volume,
+where an absolute target means something else than it does outside; `vi` refuses
+to save through a link whose two readings differ. A target longer than
+`PATH_MAX` is `ENAMETOOLONG` to `readlink()`. A name reached through a link to a
+directory is resolved within the volume too, so it can land in a directory that
+another mount covers, for `rename()` as for `open()`.
+
+`vi` holds its lines as strings, so it refuses to open a file with a NUL byte in
+it, which a save would otherwise cut at that byte.
 
 ## Namespace Staleness
 
@@ -47,6 +160,7 @@ retryable, not fatal.
 | `fstat` and internal chmod/chown messages | transport or per-connection policy | target I/O service |
 | `stat`, `lstat`, `readlink`, `fstatat` | namespace policy plus target query | servers/roottask/path resolves, target I/O service answers |
 | `mount`, `umount` | namespace policy | servers/roottask/path |
+| `rename`, `renameat` | namespace policy plus target query | servers/roottask/path resolves both names, target I/O service renames |
 | `/proc/<pid>/fd` reopen | namespace policy with handle validation | servers/roottask/procfs, then target I/O service via `_IO_OPENFD` |
 | `openfd()` direct call | per-connection duplication | libc + target I/O service (no namespace lookup) |
 

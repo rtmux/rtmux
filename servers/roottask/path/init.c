@@ -79,6 +79,7 @@ void path_init(void)
     path_connect_ops.unlink = path_unlink;
     path_connect_ops.readlink = path_readlink;
     path_connect_ops.link = path_link;
+    path_connect_ops.rename = path_rename;
 
     /* Put the proc symlink handler on the bottom of the stack (save the id?) */
     link_root_id = ioserv_attach(

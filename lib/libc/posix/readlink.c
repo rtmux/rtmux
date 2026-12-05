@@ -38,6 +38,10 @@ ssize_t readlink(const char *path, char *buf, size_t bufsize)
 
     if (msg.r.path_len == 0)
         msg.r.path_len = (uint16_t) strlen(msg.path);
+    if (msg.r.path_len > PATH_MAX) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
 
     len = (ssize_t) min((size_t) msg.r.path_len, bufsize);
     memcpy(buf, msg.path, (size_t) len);

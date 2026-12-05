@@ -14,6 +14,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include "outcome.h"
 
 struct pshared_region {
@@ -78,6 +79,9 @@ int env_expect_child(const char *assignment);
 void test_signals(void);
 void test_jobctl_stop_continue(void);
 void test_vfs(void);
+void test_perm(void);
+void test_vi_save_shm(void);
+void test_vi_save_ext4(void);
 void test_native_file_io(void);
 void test_native_io_boundaries(void);
 int spawn_echo_child(const char *tag);
@@ -323,6 +327,8 @@ void test_sysconf(void);
  * NULL terminator.
  */
 extern char **test_initial_envp;
+/* The umask the suite was started with. */
+extern mode_t test_initial_umask;
 void test_capgate(void);
 int phys_victim_child(void);
 int phys_nonroot_child(void);

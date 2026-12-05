@@ -68,6 +68,15 @@ struct mm_object {
         mode_t mode; /* Permissions should all live elsewhere */
         uid_t uid;
         gid_t gid;
+
+        /* A shared memory object is being created from its attach until the
+         * open that made it, and every open that found it meanwhile, has ended;
+         * creating counts those. It stays if one of them succeeded and is
+         * abandoned if none did. Under path_mutex.
+         */
+        uint16_t creating;
+        uint8_t kept;
+        uint8_t abandoned;
     } pm;
 
     struct vm_stuff {

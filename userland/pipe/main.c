@@ -173,7 +173,7 @@ static int pipe_client_info(ioserv_context_t *ctp,
 {
     int status;
 
-    status = connect_client_info_r(ctp->info.scoid, info, NGROUPS_MAX);
+    status = ioserv_client_info(ctp, info, NGROUPS_MAX);
     if (status != EOK)
         return status;
     if (ioflag & O_REALIDS) {

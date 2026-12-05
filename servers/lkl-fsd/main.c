@@ -14,6 +14,7 @@ struct lklfs_ocb;
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdalign.h>
@@ -117,8 +118,16 @@ static int start_lkl(void)
         defer_writeback ? RTMUX_LKL_FSD_DEFER_CMDLINE : RTMUX_LKL_FSD_CMDLINE);
 }
 
+/* The two dispatch workers take and give slots before the admission lock, so
+ * the scan for a free slot and the reset of a freed one are serialized here.
+ */
+static pthread_mutex_t lklfs_ocb_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static struct lklfs_ocb *ocb_alloc(void)
 {
+    struct lklfs_ocb *found = NULL;
+
+    pthread_mutex_lock(&lklfs_ocb_lock);
     for (int i = 0; i < LKLFS_MAX_OCB; i++) {
         if (!lklfs_ocbs[i].inuse) {
             pool_canary_check(&lklfs_ocbs[i], "lklfs_ocb", i);
@@ -127,10 +136,12 @@ static struct lklfs_ocb *ocb_alloc(void)
             lklfs_ocbs[i].fd = -1;
             lklfs_ocbs[i].inuse = 1;
             pool_canary_arm(&lklfs_ocbs[i]);
-            return &lklfs_ocbs[i];
+            found = &lklfs_ocbs[i];
+            break;
         }
     }
-    return NULL;
+    pthread_mutex_unlock(&lklfs_ocb_lock);
+    return found;
 }
 
 static void ocb_free(struct lklfs_ocb *ocb)
@@ -138,8 +149,10 @@ static void ocb_free(struct lklfs_ocb *ocb)
     pool_canary_check(ocb, "lklfs_ocb", (int) (ocb - lklfs_ocbs));
     if (ocb->fd >= 0)
         lkl_sys_close((unsigned int) ocb->fd);
+    pthread_mutex_lock(&lklfs_ocb_lock);
     memset(ocb, 0, sizeof(*ocb));
     pool_canary_arm(ocb);
+    pthread_mutex_unlock(&lklfs_ocb_lock);
 }
 
 #ifdef CONFIG_SERVER_POOL_CANARY
@@ -172,6 +185,9 @@ static void canary_selftest(void)
 }
 #endif
 
+/* No open waits. It runs under the admission lock, which an open of a FIFO that
+ * waited for the other end would keep for good, as would a read of it.
+ */
 static int lkl_open_flags(unsigned ioflag)
 {
     int flags;
@@ -190,7 +206,7 @@ static int lkl_open_flags(unsigned ioflag)
         flags |= LKL_O_TRUNC;
     if ((ioflag & O_APPEND) != 0)
         flags |= LKL_O_APPEND;
-    return flags;
+    return flags | LKL_O_NONBLOCK;
 }
 
 /* Overflow-safe base+off; rejects the add instead of invoking signed UB. */
@@ -307,6 +323,103 @@ static void fill_text_export(struct lklfs_ocb *ocb,
     }
 }
 
+/* LKL creates files as root. Give one this server just made to the client, so
+ * that it records who made it. This is not access control: the server checks no
+ * permissions on any request.
+ */
+static int give_to_client(ioserv_context_t *ctp, int fd)
+{
+    struct _client_info info;
+    int err = ioserv_client_info(ctp, &info, 0);
+
+    if (err != EOK)
+        return err;
+    return lkl_errno(lkl_sys_fchownat(fd, "", (lkl_uid_t) info.cred.euid,
+                                      (lkl_gid_t) info.cred.egid,
+                                      LKL_AT_EMPTY_PATH));
+}
+
+/* Open the file a connect names, as it asked, into *out. A file the open has to
+ * create becomes the client's.
+ */
+static int open_for_client(ioserv_context_t *ctp,
+                           const char *path,
+                           const struct _io_connect *connect,
+                           int *out)
+{
+    int flags = lkl_open_flags(connect->ioflag);
+    long fd = -LKL_ENOENT;
+    int created = 0;
+
+    /* Under the admission lock nothing else creates the name in between. */
+    if (!(flags & LKL_O_CREAT))
+        fd = lkl_sys_open(path, flags, 0);
+    else if (!(flags & LKL_O_EXCL))
+        fd = lkl_sys_open(path, flags & ~LKL_O_CREAT, 0);
+    if (fd == -LKL_ENOENT && (flags & LKL_O_CREAT)) {
+        fd = lkl_sys_open(path, flags, (int) (connect->mode & 0777U));
+        created = fd >= 0;
+    }
+    if (fd < 0)
+        return lkl_errno(fd);
+
+    /* The look for an existing file asks without O_CREAT, which would take a
+     * directory.
+     */
+    if (!created && (flags & LKL_O_CREAT)) {
+        struct lkl_stat st;
+        long ret = lkl_sys_fstat((unsigned int) fd, &st);
+
+        if (ret < 0 || LKL_S_ISDIR(st.st_mode)) {
+            (void) lkl_sys_close((unsigned int) fd);
+            return ret < 0 ? lkl_errno(ret) : EISDIR;
+        }
+    }
+    if (created) {
+        int err = give_to_client(ctp, (int) fd);
+
+        if (err != EOK) {
+            (void) lkl_sys_unlink(path);
+            (void) lkl_sys_close((unsigned int) fd);
+            return err;
+        }
+    }
+    *out = (int) fd;
+    return EOK;
+}
+
+/* Whether a connect only asks about a name without following a final link, as
+ * lstat() does.
+ */
+static int asks_name(const struct _io_connect *connect)
+{
+    return S_ISLNK(connect->mode) &&
+           !(connect->ioflag & (_IO_FLAG_RD | _IO_FLAG_WR | O_CREAT));
+}
+
+/* Whether that is about a final symbolic link itself; a trailing slash asks for
+ * what it leads to.
+ */
+static int wants_link(const struct _io_connect *connect)
+{
+    return asks_name(connect) && !(connect->eflag & _IO_CONNECT_EFLAG_DIR);
+}
+
+/* A descriptor for the symbolic link at path, or -1 when it is none. */
+static int open_link(const char *path)
+{
+    struct lkl_stat st;
+    int fd = (int) lkl_sys_open(path, LKL_O_PATH | LKL_O_NOFOLLOW, 0);
+
+    if (fd < 0)
+        return -1;
+    if (lkl_sys_fstat((unsigned int) fd, &st) < 0 || !LKL_S_ISLNK(st.st_mode)) {
+        (void) lkl_sys_close((unsigned int) fd);
+        return -1;
+    }
+    return fd;
+}
+
 static int lklfs_open(ioserv_context_t *ctp,
                       io_open_t *msg,
                       void *handle,
@@ -314,7 +427,6 @@ static int lklfs_open(ioserv_context_t *ctp,
 {
     struct lklfs_ocb *ocb;
     char path[256];
-    long fd;
     int ret;
 
     (void) extra;
@@ -349,7 +461,8 @@ static int lklfs_open(ioserv_context_t *ctp,
      */
     if (crash_on_open && strstr(msg->connect.path, "crashme") != NULL)
         rtmux_lkl_block_crash_after_request(true);
-    ret = rtmux_lkl_admission_lock(ctp, msg, NULL);
+    ret = asks_name(&msg->connect) ? rtmux_lkl_admission_wait(ctp, msg, NULL)
+                                   : rtmux_lkl_admission_lock(ctp, msg, NULL);
     if (ret != EOK) {
         ocb_free(ocb);
         return ret;
@@ -361,26 +474,37 @@ static int lklfs_open(ioserv_context_t *ctp,
         return ENAMETOOLONG;
     }
 
-    fd = lkl_sys_open(path, lkl_open_flags(msg->connect.ioflag),
-                      (int) (msg->connect.mode & 0777U));
-    if (fd < 0) {
+    ocb->fd = wants_link(&msg->connect) ? open_link(path) : -1;
+    if (ocb->fd < 0)
+        ret = open_for_client(ctp, path, &msg->connect, &ocb->fd);
+
+    /* Linux answers ENXIO for a FIFO nobody reads, or a device nothing drives.
+     * libc takes that for a name to look for on what the mount covers, so
+     * answer as for any file whose data does not go through here.
+     */
+    if (ret == ENXIO)
+        ret = (msg->connect.eflag & _IO_CONNECT_EFLAG_DIR) ? ENOTDIR : ENOTSUP;
+    if (ret != EOK) {
         rtmux_lkl_admission_unlock(ctp, msg, NULL);
         ocb_free(ocb);
-        return lkl_errno(fd);
+        return ret;
     }
-    ocb->fd = (int) fd;
     long fstat_ret = lkl_sys_fstat((unsigned int) ocb->fd, &ocb->st);
     if (fstat_ret < 0) {
-        rtmux_lkl_admission_unlock(ctp, msg, NULL);
-        ocb_free(ocb);
-        return lkl_errno(fstat_ret);
+        ret = lkl_errno(fstat_ret);
+        goto refuse;
     }
-    rtmux_lkl_admission_unlock(ctp, msg, NULL);
+    /* No data goes through a FIFO here: reads and writes are by position. */
+    if (LKL_S_ISFIFO(ocb->st.st_mode) &&
+        (msg->connect.ioflag & (_IO_FLAG_RD | _IO_FLAG_WR))) {
+        ret = (msg->connect.eflag & _IO_CONNECT_EFLAG_DIR) ? ENOTDIR : ENOTSUP;
+        goto refuse;
+    }
     ocb->is_dir = LKL_S_ISDIR(ocb->st.st_mode) != 0;
     ocb->ioflag = msg->connect.ioflag;
     if ((msg->connect.eflag & _IO_CONNECT_EFLAG_DIR) && !ocb->is_dir) {
-        ocb_free(ocb);
-        return ENOTDIR;
+        ret = ENOTDIR;
+        goto refuse;
     }
     if (ocb->is_dir) {
         const char *rel = msg->connect.path;
@@ -393,16 +517,22 @@ static int lklfs_open(ioserv_context_t *ctp,
         else
             n = snprintf(ocb->path, sizeof ocb->path, "%s/%s", lklfs_root, rel);
         if (n < 0 || n >= (int) sizeof ocb->path) {
-            ocb_free(ocb);
-            return ENAMETOOLONG;
+            ret = ENAMETOOLONG;
+            goto refuse;
         }
     }
     if (ioserv_open_bind(ctp, ocb, NULL) == -1) {
-        int saved = errno;
-        ocb_free(ocb);
-        return saved;
+        ret = errno;
+        goto refuse;
     }
+    rtmux_lkl_admission_unlock(ctp, msg, NULL);
     return EOK;
+
+refuse:
+    /* ocb_free closes the file, which only the admission lock allows. */
+    ocb_free(ocb);
+    rtmux_lkl_admission_unlock(ctp, msg, NULL);
+    return ret;
 }
 
 static int lklfs_unlink(ioserv_context_t *ctp,
@@ -423,7 +553,7 @@ static int lklfs_unlink(ioserv_context_t *ctp,
         return EISDIR;
     if (!lklfs_rw)
         return EROFS;
-    err = rtmux_lkl_admission_lock(ctp, msg, NULL);
+    err = rtmux_lkl_admission_wait(ctp, msg, NULL);
     if (err != EOK)
         return err;
     if (build_lkl_path(path, sizeof(path), lklfs_mount, msg->connect.path) <
@@ -436,10 +566,111 @@ static int lklfs_unlink(ioserv_context_t *ctp,
     return lkl_errno(ret);
 }
 
+/* The reply is a link reply followed by the target, with path_len the length of
+ * the target.
+ */
+static int lklfs_readlink(ioserv_context_t *ctp,
+                          io_readlink_t *msg,
+                          void *handle,
+                          void *reserved)
+{
+    char path[256];
+    char *target = (char *) (&msg->link_reply + 1);
+    size_t room;
+    long len;
+    int err;
+
+    (void) reserved;
+    if (handle)
+        return EINVAL;
+    if (!rtmux_lkl_connect_path_ok((size_t) ctp->size, &msg->connect))
+        return EINVAL;
+    room = ctp->msg_max_size - (size_t) ctp->offset - sizeof msg->link_reply;
+    /* A client takes no longer target than PATH_MAX; ext4 stores longer. */
+    if (room > PATH_MAX + 1)
+        room = PATH_MAX + 1;
+    err = rtmux_lkl_admission_wait(ctp, msg, NULL);
+    if (err != EOK)
+        return err;
+
+    /* A trailing slash, which arrives as a flag, asks for what the link leads
+     * to, which is no link.
+     */
+    if (build_lkl_path(path, sizeof(path) - 1, lklfs_mount, msg->connect.path) <
+        0) {
+        rtmux_lkl_admission_unlock(ctp, msg, NULL);
+        return ENAMETOOLONG;
+    }
+    if (msg->connect.eflag & _IO_CONNECT_EFLAG_DIR)
+        strcat(path, "/");
+    /* The path is copied out: the reply may overwrite the message. */
+    len = lkl_sys_readlink(path, target, room);
+    rtmux_lkl_admission_unlock(ctp, msg, NULL);
+    if (len < 0)
+        return lkl_errno(len);
+    if ((size_t) len >= room)
+        return ENAMETOOLONG;
+    target[len] = '\0';
+    memset(&msg->link_reply, 0, sizeof msg->link_reply);
+    msg->link_reply.path_len = (uint16_t) len;
+    return IOSERV_PTR(ctp, &msg->link_reply,
+                      sizeof msg->link_reply + (size_t) len + 1);
+}
+
+/* See ioserv_connect_ops_t. With a trailing slash on the name in the connect
+ * path, what is renamed must be a directory.
+ */
+static int lklfs_rename(ioserv_context_t *ctp,
+                        io_rename_t *msg,
+                        void *handle,
+                        const char *old)
+{
+    char from[256], to[256];
+    struct lkl_stat st;
+    long ret;
+    int err;
+
+    if (handle)
+        return EROFS;
+    if (!rtmux_lkl_connect_path_ok((size_t) ctp->size, &msg->connect))
+        return EINVAL;
+    if (old && !lklfs_rw)
+        return EROFS;
+    if (old && (old[0] == '\0' || msg->connect.path[0] == '\0'))
+        return EBUSY; /* the mount point */
+    err = rtmux_lkl_admission_wait(ctp, msg, NULL);
+    if (err != EOK)
+        return err;
+    if (build_lkl_path(to, sizeof(to), lklfs_mount, msg->connect.path) < 0 ||
+        (old && build_lkl_path(from, sizeof(from), lklfs_mount, old) < 0)) {
+        rtmux_lkl_admission_unlock(ctp, msg, NULL);
+        return ENAMETOOLONG;
+    }
+    ret = lkl_sys_lstat(old ? from : to, &st);
+    if (ret >= 0 && (msg->connect.eflag & _IO_CONNECT_EFLAG_DIR) &&
+        !LKL_S_ISDIR(st.st_mode))
+        ret = -LKL_ENOTDIR;
+    if (ret >= 0 && old)
+        ret = lkl_sys_rename(from, to);
+    rtmux_lkl_admission_unlock(ctp, msg, NULL);
+    return lkl_errno(ret);
+}
+
+/* Unlink, rename, readlink, lstat and the stat of an open file wait for the
+ * request in flight, as a close does, instead of failing with EAGAIN: a caller
+ * does not expect that of them, and could be left with half of a replacement.
+ */
 static int lklfs_admission_lock(ioserv_context_t *ctp,
                                 void *msg,
                                 struct lklfs_ocb *ocb)
 {
+    /* The library passes no message here: the one being dispatched, perhaps a
+     * part of a combined one, is in the context.
+     */
+    const void *part = (const char *) ctp->msg + ctp->offset;
+
+    if (*(const uint16_t *) part == _IO_STAT)
+        return rtmux_lkl_admission_wait(ctp, msg, ocb);
     return rtmux_lkl_admission_lock(ctp, msg, ocb);
 }
 
@@ -1017,6 +1248,8 @@ static const ioserv_connect_ops_t lklfs_connect_funcs = {
     .nfuncs = IOSERV_CONNECT_NFUNCS,
     .open = lklfs_open,
     .unlink = lklfs_unlink,
+    .rename = lklfs_rename,
+    .readlink = lklfs_readlink,
 };
 
 static int serve_ext4(const char *path, const char *root, int readonly)
@@ -1085,6 +1318,9 @@ static int serve_ext4(const char *path, const char *root, int readonly)
                 lkl_strerror((int) ret));
         return -1;
     }
+
+    /* The client has applied its umask to the mode it creates with. */
+    (void) lkl_sys_umask(0);
 
     dpp = rtmux_lkl_dispatch_begin("lkl-fsd");
     if (!dpp)
