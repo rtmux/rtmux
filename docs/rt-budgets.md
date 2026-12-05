@@ -1398,15 +1398,30 @@ host's clock and 1.18 ms late on the instruction-count clock. A whole 8-lap soak
 there, the census every second: 1 225 861 periods, no miss, worst 24.6 ms,
 p99.9 at most 13.3 ms, in 20.4 minutes of guest time and 22.5 of the host's.
 
-That clock removes the emulator's stalls, not every miss. The first proxy on a
-hosted runner with it (Actions run 47308450688) woke the task 459.96 ms late
-once, 405 periods, about 55 s into lap 7, as the signals suite ended and the
-notifications suite began; every other figure matched the local soak (p99.9 at
-most 14.3 ms). The host cannot stretch guest time on that clock, so the hart
-spent it in the guest, yet lap 7 printed the same cases and paths as lap 6, and
-no thread outranks the task. Its cause is open: it wants a kernel that records
-the longest span the hart could not be preempted (a kernel call, interrupts off
-or an SBI call) and a run that catches it.
+That clock removes the emulator's stalls, not every miss. Two hosted proxies on
+it (Actions runs 47308450688 and 47519188832) woke the task 459 to 460 ms late
+once each, in lap 7. Local soaks reproduced the stall, 345 to 346 misses, as the
+notifications suite ended and the capgate suite began, and showed its cause: a
+thread running above the task's priority. The prio-loan suite polls at
+SCHED_FIFO 62, and a roottask pool worker created while serving it keeps 62 as
+its base. A process spawned through such a worker took the
+worker's running priority as its termination priority, so the disconnect notice
+of the notifications suite's killed client lent 62 to the suite thread that
+received it, which ran above the task until its next receive. A process's
+termination priority is now the one its first thread inherits from the spawner
+(`kernel/thread/lifecycle.c`), and a thread that exits leaves there what it
+would pass to a new thread, not a notification or PI loan it holds
+(`kernel/sched/thread.c`). The notifications suite's two `disconnect notice`
+priority cases check one each.
+
+Open: a libc pool worker still keeps as its base the priority of the client
+whose request grew the pool. Until it exits it serves everyone at no less than
+that, in roottask and in the other pool servers, so a worker based above a
+periodic task delays it for as long as each request runs. Its exit then leaves
+that base as the server's termination priority, which the server's later
+disconnect notices carry until another thread exits. Giving new workers the pool
+starter's scheduling instead lowered roottask's below its usual clients and made
+the suite's thread-count checks fail.
 
 ```rt-budget
 class: periodic task lateness over a soak, instruction-count clock
@@ -1486,7 +1501,7 @@ line (`soak critical: lateness`): p50, p99 and p99.9 as the upper edge of a
 12.5 %-wide bucket, the exact worst wake, and the longest run of consecutive
 wakes each more than a period late, which is how many periods the worst stall
 cost. The checker prints them. The open items are the instruction-count run's
-17 ms spans, the hosted runner's 460 ms stall above, and a board run.
+17 ms spans, the pool workers' bases above, and a board run.
 
 The census's own perturbation, measured once: three soaks of 8 laps on one
 hart, the same build and the same 256 MiB translation cache (qemu-system-riscv64
