@@ -581,6 +581,8 @@ static int cpiofs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
     };
 
     cpio_iterate(cpio_base, cpio_size, readdir_cb, &ctx);
+    if (ctx.full && ctx.used_bytes == 0)
+        return EINVAL;
 
     /* Update position for next readdir call */
     ocb->pos = ctx.entry_idx;
