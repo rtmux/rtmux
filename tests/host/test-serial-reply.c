@@ -29,11 +29,37 @@ static int notification_coid;
 #define NOTIFICATION_CODE_RX (_NOTIFICATION_CODE_MINAVAIL + 1)
 #include "serial-service.h"
 
-/* Serial timer delivery is exercised by the guest test. */
+/* The caller's scheduling, and what it was while the read timer was created: an
+ * event priority is held to its creator's.
+ */
+static int sched_policy = SCHED_FIFO, sched_priority = RTMUX_PRIO_SERVER;
+static int created_priority, created_event_priority;
+
+int __sched_get(pid_t pid, int tid, struct sched_param *param)
+{
+    (void) pid;
+    (void) tid;
+    param->sched_priority = sched_priority;
+    return sched_policy;
+}
+
+int __sched_set(pid_t pid,
+                int tid,
+                int policy,
+                const struct sched_param *param)
+{
+    (void) pid;
+    (void) tid;
+    sched_policy = policy;
+    sched_priority = param->sched_priority;
+    return 0;
+}
+
 int timer_create(clockid_t id, struct sigevent *event, timer_t *timer)
 {
     (void) id;
-    (void) event;
+    created_priority = sched_priority;
+    created_event_priority = event->sigev_priority;
     *timer = 1;
     return 0;
 }
@@ -261,6 +287,10 @@ static void park_reader(void)
 
 int main(void)
 {
+    assert(ser_create_read_timer() == 0);
+    assert(created_event_priority == RTMUX_PRIO_DEVICE_IST &&
+           created_priority >= created_event_priority);
+    assert(sched_policy == SCHED_FIFO && sched_priority == RTMUX_PRIO_SERVER);
     serial_termios_init();
     ser_termios.c_lflag &= ~(tcflag_t) (ICANON | ECHO);
 

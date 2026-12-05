@@ -53,8 +53,7 @@ static int pending_coid = -1;
 static struct ioserv_ldisc ser_input;
 static struct tty_read_clock pending_clock;
 static unsigned pending_size;
-static timer_t read_timer;
-static int read_timer_created;
+static timer_t read_timer; /* VTIME expiry; see ser_create_read_timer */
 
 /* Armed readiness notifications (_IO_NOTIFY), one list per condition. Like the
  * rings, the lists are only touched by the dispatch thread, which also runs
@@ -202,18 +201,35 @@ static void ser_pump(void)
     }
 }
 
+/* Create the timer that ends a timed read, before the first request is served.
+ * The kernel holds an event's priority to that of the thread that creates it,
+ * and the expiry must arrive at the interrupt thread's priority, so the caller
+ * runs at that priority for the create.
+ *
+ * Returns 0 or an errno.
+ */
+static int ser_create_read_timer(void)
+{
+    struct sched_param own, ist = {.sched_priority = RTMUX_PRIO_DEVICE_IST};
+    struct sigevent ev;
+    int policy, err = 0;
+
+    if ((policy = __sched_get(0, 0, &own)) == -1 ||
+        __sched_set(0, 0, SCHED_RR, &ist) == -1)
+        return errno;
+    SIGEV_NOTIFICATION_INIT(&ev, notification_coid, RTMUX_PRIO_DEVICE_IST,
+                            NOTIFICATION_CODE_RX, 0);
+    if (timer_create(CLOCK_MONOTONIC, &ev, &read_timer) == -1)
+        err = errno;
+    if (__sched_set(0, 0, policy, &own) == -1 && !err)
+        err = errno;
+    return err;
+}
+
 static int ser_arm_read(uint64_t deadline)
 {
     if (!deadline)
         return 0;
-    if (!read_timer_created) {
-        struct sigevent ev;
-        SIGEV_NOTIFICATION_INIT(&ev, notification_coid, RTMUX_PRIO_DEVICE_IST,
-                                NOTIFICATION_CODE_RX, 0);
-        if (timer_create(CLOCK_MONOTONIC, &ev, &read_timer) == -1)
-            return errno;
-        read_timer_created = 1;
-    }
     struct itimerspec spec = {0};
     spec.it_value.tv_sec = (time_t) (deadline / 1000000000);
     spec.it_value.tv_nsec = (long) (deadline % 1000000000);
