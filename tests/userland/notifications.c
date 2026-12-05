@@ -1038,6 +1038,14 @@ static void *disc_exit_on_loan(void *arg)
     return NULL;
 }
 
+/* Exits naming a termination priority above this process's ceiling. */
+static void *disc_exit_above_ceiling(void *arg)
+{
+    (void) arg;
+    (void) __thread_destroy(0, sched_get_priority_max(SCHED_FIFO) + 1, NULL);
+    return NULL;
+}
+
 /* Child: connect to the parent's channel, send it one message, then park
  * until killed.
  */
@@ -1098,6 +1106,25 @@ static pid_t disc_spawn_client(const char *name, char *mode, int chid, struct _m
     }
     (void) msg_reply(rcvid, 0, &buf, 1);
     return pid;
+}
+
+/* client_info_child, after two thread destroys whose priorities must not
+ * become the termination priority: one above the ceiling of a caller without
+ * the scheduling capability, then one naming no thread.
+ */
+int client_destroy_child(const char *pid_arg, const char *chid_arg)
+{
+    pthread_t t;
+
+    /* A caller that may name any priority has no ceiling to be refused at. */
+    if (sched_get_priority_max(SCHED_FIFO) >= UINT8_MAX)
+        return 5;
+    if (pthread_create(&t, NULL, disc_exit_above_ceiling, NULL) != EOK ||
+        pthread_join(t, NULL) != EOK)
+        return 6;
+    if (__thread_destroy(INT16_MAX, DISC_LOAN_PRIO, NULL) != -1 || errno != ESRCH)
+        return 7;
+    return client_info_child(pid_arg, chid_arg);
 }
 
 /* A CHF_DISCONNECT server asks ConnectClientInfo about a scoid whose client was
@@ -2530,6 +2557,8 @@ void test_notifications(void)
                                 "--client-info-child");
     test_disconnect_notice_prio("disconnect notice after a thread exits on a loan",
                                 "--client-loan-child");
+    test_disconnect_notice_prio("disconnect notice after refused thread destroy priorities",
+                                "--client-destroy-child");
     if (disconnect_under_alloc_failure() == TC_EXIT_SKIP)
         test_skip("disconnect_under_alloc_failure", "fault injection unavailable");
 }
