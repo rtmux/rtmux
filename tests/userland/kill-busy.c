@@ -1617,6 +1617,12 @@ static int kb_held_prepare(struct kb_held_map *m, const char *kind)
     } else if (!strcmp(kind, "physical")) {
         void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON,
                        NOFD, 0);
+        char pid[16];
+
+        /* Naming RAM by physical address takes that authority. */
+        (void) snprintf(pid, sizeof pid, "%d", (int) getpid());
+        if (inject_run("grant-cap", pid, "pa") != 0)
+            return 0;
 
         m->flags = MAP_SHARED | MAP_PHYS;
         return p != MAP_FAILED && (*(volatile char *) p = 1) &&

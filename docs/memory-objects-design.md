@@ -56,7 +56,9 @@ do not cover the requested `PROT_*` bits fail before a mapping is installed.
 The current handle mapping path is validated for `/dev/shmem` shared-memory
 objects.  Typed-memory descriptors can mint and revoke handles, but typed-memory
 page allocation remains on the existing fd `mmap()` path until its allocator is
-hardened for handle-backed entry.  Raw `/dev/mem` physical aperture mappings
+hardened for handle-backed entry.  `posix_typed_mem_open()` takes an access
+mode as `open()` does and grants it to mappings of the descriptor; `O_ACCMODE`
+fails with `EINVAL`.  Raw `/dev/mem` physical aperture mappings
 remain fd/privilege gated; the handle model should not become ambient physical
 memory authority until platform/resource metadata can provide an explicit
 allow-list of ranges, cacheability, and DMA rights.

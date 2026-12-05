@@ -22,7 +22,10 @@
 
 enum hwres_command { HWRES_CMD = _HWRES_BASE };
 
-/* Private roottask hardware-resource requests. */
+/* Private roottask hardware-resource requests. CREATE and CLAIM fail with EPERM
+ * when the caller, or the process they are for, is contained: a contained
+ * process neither makes nor receives new hardware resource authority.
+ */
 #define HWRES_REQ_MASK 0xfe00
 enum hwres_request {
     HWRES_REQ_CREATE = (2 << 8),

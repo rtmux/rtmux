@@ -44,16 +44,19 @@ void init_system_private()
 
     /* Record kernel location in the syspage */
     unsigned mem = as_find(AS_NULL_OFF, "cpu_addr_space", NULL);
-    as_add((paddr_t) _start, (paddr_t) _end, AS_ATTR_RAM, "kernel", mem);
+    as_add((paddr_t) _start, (paddr_t) _end - 1, AS_ATTR_RAM, "kernel", mem);
 
-    /* Record FDT location also */
-    as_add((paddr_t) fdt_addr, (paddr_t) fdt_addr + fdt_size, AS_ATTR_ROM,
-           "fdt", mem);
+    /* Record FDT location also. An entry ends with its last byte: one past it
+     * could be the first of a neighbouring entry.
+     */
+    if (fdt_size)
+        as_add((paddr_t) fdt_addr, (paddr_t) fdt_addr + fdt_size - 1,
+               AS_ATTR_ROM, "fdt", mem);
 
     /* Record initramfs location, if necessary */
-    if (initramfs_phys_start)
-        as_add(initramfs_phys_start, initramfs_phys_end, AS_ATTR_ROM, "ramdisk",
-               mem);
+    if (initramfs_phys_start && initramfs_phys_end > initramfs_phys_start)
+        as_add(initramfs_phys_start, initramfs_phys_end - 1, AS_ATTR_ROM,
+               "ramdisk", mem);
 
     /* If the user wanted to reserve some memory, allocate it now. Get it from
      * the top of available memory so that we we use as little of any one-to-one

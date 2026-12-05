@@ -91,6 +91,9 @@ int shmem_devctl(ioserv_context_t *ctp, io_devctl_t *msg, path_object_t *obp)
     struct _client_info info;
     paddr64_t end;
     int r;
+    unsigned saved_flags;
+    off64_t saved_size;
+    unsigned saved_special;
 
     switch ((unsigned) msg->i.devctl_cmd) {
     case DEVCTL_MEM_OBJECT_SET:
@@ -105,7 +108,33 @@ int shmem_devctl(ioserv_context_t *ctp, io_devctl_t *msg, path_object_t *obp)
              */
             r = -1;
         } else {
+            /* An object over physical memory the caller names itself: refuse it
+             * before the object changes.
+             */
+            if ((data->memobj.flags & (SHMCTL_ANON | SHMCTL_PHYS)) ==
+                SHMCTL_PHYS) {
+                uint64_t start = (uint64_t) data->memobj.offset;
+                uint64_t len = (uint64_t) data->memobj.size;
+                int status = contained_phys_map_ok(ctp->info.pid, start, len);
+
+                if (status != EOK)
+                    return status;
+                status = phys_map_allowed(ctp->info.pid, start, len);
+                if (status != EOK)
+                    return status;
+                /* So is one whose range cannot be taken or is not in pages. */
+                end = ROUNDUP(start + len, __PAGESIZE) - 1;
+                if ((len & (root_vm_ops.pagesize - 1)) ||
+                    (start & (root_vm_ops.pagesize - 1)) || end < start ||
+                    end > last_paddr) {
+                    msg->o.ret_val = -1;
+                    return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+                }
+            }
             memobj_lock(obp);
+            saved_flags = obp->mem.mm.flags;
+            saved_size = obp->mem.mm.size;
+            saved_special = obp->shmem.special;
             if ((obp->mem.mm.flags & MM_SHMEM_SPECIAL) || obp->mem.mm.pmem) {
                 r = -1;
             } else if ((obp->mem.mm.flags &
@@ -145,6 +174,12 @@ int shmem_devctl(ioserv_context_t *ctp, io_devctl_t *msg, path_object_t *obp)
                     } else if (root_vm_ops.memobj_phys(
                                    obp, (paddr_t) data->memobj.offset) != EOK) {
                         r = -1;
+                    }
+                    /* A request that failed leaves the object as it was. */
+                    if (r) {
+                        obp->mem.mm.flags = saved_flags;
+                        obp->mem.mm.size = saved_size;
+                        obp->shmem.special = saved_special;
                     }
                 } else {
                     r = -1;

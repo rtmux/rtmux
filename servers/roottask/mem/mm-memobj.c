@@ -409,7 +409,8 @@ static struct pa_quantum *pmem_pq(path_object_t *obp, unsigned numq, void *d)
 {
     struct add_data *data = d;
 
-    CRASHCHECK(data->fake->run > numq);
+    /* A quantum of system RAM is the kernel's, which roottask cannot read. */
+    CRASHCHECK((unsigned) pa_pq_run(data->fake) > numq);
     return data->fake;
 }
 

@@ -1686,6 +1686,12 @@ int main(int argc, char *argv[])
         return client_loan_child(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--long-send-child"))
         return long_send_child(argv[2], argv[3]);
+    if (argc == 2 && !strcmp(argv[1], "--phys-victim"))
+        return phys_victim_child();
+    if (argc == 2 && !strcmp(argv[1], "--phys-nonroot"))
+        return phys_nonroot_child();
+    if (argc == 4 && !strcmp(argv[1], "--phys-holder"))
+        return phys_holder_child(argv[2], argv[3]);
     if (argc == 5 && !strcmp(argv[1], "--notification-clamp"))
         return notification_clamp_child(argv[2], argv[3], argv[4]);
     if (argc == 5 && !strcmp(argv[1], "--notification-flood"))

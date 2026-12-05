@@ -81,7 +81,7 @@ int posix_typed_mem_open(const char *name, int oflag, int tflag)
     char path[PATH_MAX + 1];
     int n;
 
-    if (!name || !*name) {
+    if (!name || !*name || (oflag & O_ACCMODE) == O_ACCMODE) {
         errno = EINVAL;
         return -1;
     }
@@ -93,8 +93,9 @@ int posix_typed_mem_open(const char *name, int oflag, int tflag)
         return -1;
     }
 
+    /* The access mask is what lets the connect carry oflag's access mode. */
     return _connect(0, path, 0, (unsigned) oflag | O_NOCTTY, 0,
-                    _IO_CONNECT_OPEN, 0, 0, _FTYPE_TYMEM,
+                    _IO_CONNECT_OPEN, 0, O_ACCMODE, _FTYPE_TYMEM,
                     _IO_CONNECT_EXTRA_TYMEM, sizeof extra, &extra, 0, 0, 0);
 }
 

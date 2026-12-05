@@ -1735,50 +1735,54 @@ void kext_pa_free(void *data)
 }
 
 
-/* kext_pa_free_info — iterate a block head's free list for roottask.
- *
- * Returns one free run per call, advancing kap->pq / kap->freeq. Uses
- * bh->generation as a "did the free-list change underneath us?" guard so an
- * iteration that crosses a concurrent _pa_free restarts at the head; the
- * generation guard catches iteration loss but does not by itself replace
- * pa_slock. Parameters:
- *   data : struct kcall_args_pa_free_info * (bh, generation, freeq, pq,
- *          run_start, run_end, total, contig)
+/* kext_pa_free_info: one step of a walk over a block's free runs for roottask,
+ * which names the block by its place in blk_head[]: the array, the blocks and
+ * the quanta are all in the kernel heap, which roottask cannot read. A change
+ * to the block's free lists (its generation) starts the walk over, and pa_slock
+ * is held while the one step follows them. Parameters:
+ *   data : struct kcall_args_pa_free_info *
+ * Return value, as the call's status: PA_FREE_INFO_RUN with the next free run,
+ * PA_FREE_INFO_DONE or PA_FREE_INFO_NO_BLOCK.
  */
 void kext_pa_free_info(void *data)
 {
     struct kcall_args_pa_free_info *kap = data;
-    struct block_head *bh = kap->bh;
-    struct pa_quantum *pq;
+    struct kcall_args_pa_free_info ka = *kap;
+    struct block_head *bh;
+    int result = PA_FREE_INFO_NO_BLOCK;
 
-    if (kap->generation != bh->generation) {
-        kap->generation = bh->generation;
-        kap->freeq = 0;
-        kap->pq = bh->free[kap->freeq].next;
-        kap->total = 0;
-        kap->contig = 0;
-    }
-    pq = kap->pq;
-    if (pq == FREE_LIST_END(bh, kap->freeq)) {
-        kap->freeq++;
-        if (kap->freeq >= PA_FREE_QUEUES) {
-            kext_status(NULL, 0);
-        } else {
-            kap->pq = bh->free[kap->freeq].next;
+    kspinlock_lock(&pa_slock);
+    bh = blk_head[ka.blk];
+    if (bh) {
+        if (!ka.pq || ka.generation != bh->generation) {
+            ka.generation = bh->generation;
+            ka.freeq = 0;
+            ka.pq = bh->free[0].next;
+            ka.total = 0;
+            ka.contig = 0;
         }
-    } else {
-        kap->run_start = PQ_TO_PADDR(bh, pq);
-        kap->run_end = kap->run_start + NQUANTUM_TO_LEN(pq->run) - 1;
-        kap->pq = pq->u.flink.next;
-        kext_status(NULL, 1);
+        while (ka.freeq < PA_FREE_QUEUES &&
+               ka.pq == FREE_LIST_END(bh, ka.freeq))
+            if (++ka.freeq < PA_FREE_QUEUES)
+                ka.pq = bh->free[ka.freeq].next;
+        result = PA_FREE_INFO_DONE;
+        if (ka.freeq < PA_FREE_QUEUES) {
+            ka.run_start = PQ_TO_PADDR(bh, ka.pq);
+            ka.run_end = ka.run_start + NQUANTUM_TO_LEN(ka.pq->run) - 1;
+            ka.pq = ka.pq->u.flink.next;
+            result = PA_FREE_INFO_RUN;
+        }
     }
+    kspinlock_unlock(&pa_slock);
+    *kap = ka;
+    kext_status(NULL, result);
 }
 
 
 /* kext_pa_init — runs pa_init() under BKL. Roottask calls this once during
  * early init. The OUT fields hand the post-init values back to roottask so its
  * cached references (last_paddr, restrict_proc, restrict_user,
- * system_heap_vaddr, blk_head) match the kernel-side state.
+ * system_heap_vaddr) match the kernel-side state.
  */
 struct kcall_args_pa_init {
     unsigned colors;
@@ -1786,13 +1790,12 @@ struct kcall_args_pa_init {
     struct pa_restrict *restrict_proc_out;
     struct pa_restrict *restrict_user_out;
     struct vaddr_range system_heap_vaddr_out;
-    struct block_head **blk_head_out;
 };
 
 /* kext_pa_init — run pa_init() on behalf of roottask and hand the post-init
  * allocator state back. See the struct comment above. Parameters:
  *   data : struct kcall_args_pa_init * (colors in; last_paddr,
- *          restrict_proc/_user, system_heap_vaddr, blk_head out)
+ *          restrict_proc/_user, system_heap_vaddr out)
  */
 void kext_pa_init(void *data)
 {
@@ -1802,7 +1805,6 @@ void kext_pa_init(void *data)
     kap->restrict_proc_out = restrict_proc;
     kap->restrict_user_out = restrict_user;
     kap->system_heap_vaddr_out = system_heap_vaddr;
-    kap->blk_head_out = blk_head;
     kext_status(NULL, 0);
 }
 

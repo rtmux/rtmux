@@ -305,6 +305,20 @@ static int mem_read_write(ioserv_context_t *ctp,
         (*pos > MEM_WRITE_END_MAX || nbytes > MEM_WRITE_END_MAX - *pos))
         return EFBIG;
 
+    /* Reading or writing an object over physical memory is naming it. Only a
+     * contained caller has a rule to pass, and nobody else waits here for the
+     * object, which a write that is still making its mappings holds.
+     */
+    if (obp && root_proc(ctp->info.pid)->phys_contained) {
+        int status;
+
+        memobj_lock(obp);
+        status = contained_object_ok(ctp->info.pid, obp);
+        memobj_unlock(obp);
+        if (status != EOK)
+            return status;
+    }
+
     proc = roottask_prp;
     size = obp ? (size_t) OBJECT_SIZE(obp) : UINT_MAX;
     if (!obp) {
@@ -347,6 +361,13 @@ static int mem_read_write(ioserv_context_t *ctp,
         int status, err;
         int flags;
 
+        if (!obp) {
+            status = phys_map_allowed(ctp->info.pid, *pos, nbytes);
+            if (status != EOK) {
+                proc_unlock_adp(ctp->info.pid);
+                return status;
+            }
+        }
         if (obp)
             proc_pgrp_window(PGRP_WINDOW_IO_SIZED);
         if (proc_thread_pool_reserve() != 0) {
@@ -1636,7 +1657,7 @@ int tymem_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
     return EOK;
 
 fail3:
-    vm_tymem_close(ocb->object);
+    (void) object_done(ocb->object);
 
 fail2:
     _sfree(ocb, sizeof(*ocb));
@@ -1679,6 +1700,14 @@ int devmem_check(const ioserv_ops_t *funcs,
 {
     struct mem_ocb *ocb = handle;
 
+    if (funcs != &tymem_io_funcs && funcs != &mem_io_funcs) {
+        /* not "/dev/mem", "/dev/shmem/..." or typed memory */
+        return -1;
+    }
+    /* The /dev/shmem and /dev/tymem directories have no object to map. */
+    if (!ocb) {
+        return ENODEV;
+    }
     if (funcs == &tymem_io_funcs) {
         /* Typed memory */
         if (msg) {
@@ -1695,15 +1724,21 @@ int devmem_check(const ioserv_ops_t *funcs,
             }
             msg->i.flags |= flags;
         }
-    } else if (funcs != &mem_io_funcs) {
-        /* not "/dev/mem" or "/dev/shmem/..." */
-        return -1;
     }
     *pobp = ocb->object;
 
     if (msg) {
         if ((ocb->ioflag & _IO_FLAG_RD) == 0) {
             return EACCES;
+        }
+
+        /* The offset of a /dev/mem mapping is a physical address, which only a
+         * shared mapping can name. Any other kind would be made over anonymous
+         * memory, with that offset taken as one into it.
+         */
+        if (funcs == &mem_io_funcs && !*pobp &&
+            (msg->i.flags & MAP_TYPE) != MAP_SHARED) {
+            return EINVAL;
         }
         if ((msg->i.flags & MAP_TYPE) == MAP_SHARED) {
             if ((ocb->ioflag & _IO_FLAG_WR) == 0) {

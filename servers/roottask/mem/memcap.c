@@ -162,14 +162,6 @@ static int memcap_find_fd_object(ioserv_context_t *ctp,
     probe.i.prot = memcap_prot_from_rights(rights);
 
     status = devmem_check(funcs, &probe, handle, &object);
-    if (status == EACCES && object && object->hdr.type == OBJECT_MEM_TYPED &&
-        (rights & RTMUX_CAP_MEM_MAP_WRITE) == 0) {
-        /* Typed-memory opens in this tree can carry POSIX O_RDONLY as a zero
-         * access mode in the OCB even though the fd is a valid read mapping
-         * authority. Preserve the write-denial path, but allow read-only caps.
-         */
-        status = EOK;
-    }
     if (status == -1)
         status = devzero_check(funcs, &probe, handle, &object);
     if (status == -1)

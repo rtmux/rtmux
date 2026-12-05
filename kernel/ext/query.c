@@ -145,6 +145,11 @@ void kext_proc_query(void *data)
     out->terming_priority = prp->terming_priority;
     out->process_priority = prp->process_priority;
     out->may_set_priv_priority = (prp->priv_caps & RTMUX_PRIV_CAP_SCHED) != 0;
+    out->may_map_phys_ram = (prp->priv_caps & RTMUX_PRIV_CAP_PA) != 0;
+#ifdef CONFIG_INSTRUMENTATION
+    if (prp->priv_caps & RTMUX_PRIV_CAP_TRACE)
+        trace_ring_span(&out->trace_ring_start, &out->trace_ring_end);
+#endif
     out->base_addr = prp->base_addr;
     out->boundary_addr = prp->boundary_addr;
     out->max_cpu_time = prp->max_cpu_time;

@@ -1663,6 +1663,11 @@ int pte_partial_map(void)
     if (inject_run("alloc-status", NULL, NULL) != 0)
         return TC_EXIT_SKIP;
     snprintf(ptp_pid, sizeof ptp_pid, "%d", (int) getpid());
+    /* Some cases map frames of this process by physical address. */
+    if (inject_run("grant-cap", ptp_pid, "pa") != 0) {
+        test_fail("pte_partial_map fixture", "grant-cap refused");
+        return 0;
+    }
     if (zero_helper_start() != 0) {
         test_fail("page zero failure fixture", "cannot start inject helper");
         return 0;

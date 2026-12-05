@@ -30,14 +30,14 @@ struct pte_manip {
 
 /* Drive a PTE manipulation through the kernel.
  *
- * Validates page alignment and issues __KSYS_PRIV_MANIPULATE once per 2 MiB
- * region of the range (PTE_OP_PREEMPT), returning to roottask between them, so
- * interrupts and preemption are taken between regions (retrying a region on
- * EINTR). An UNMAP goes on past a region it cannot finish and returns that
- * error at the end. On return manip->mapped is how far the calls got before the
- * first failure, and tlb_flush_pending carries TLB_FLUSH_LOAD_DEFERRED if any
- * region deferred its flush; the rest of manip->data describes the last region.
- * Parameters:
+ * Checks page alignment (EINVAL, except for an unmap) and issues
+ * __KSYS_PRIV_MANIPULATE once per 2 MiB region of the range (PTE_OP_PREEMPT),
+ * returning to roottask between them, so interrupts and preemption are taken
+ * between regions (retrying a region on EINTR). An UNMAP goes on past a region
+ * it cannot finish and returns that error at the end. On return manip->mapped
+ * is how far the calls got before the first failure, and tlb_flush_pending
+ * carries TLB_FLUSH_LOAD_DEFERRED if any region deferred its flush; the rest of
+ * manip->data describes the last region. Parameters:
  *   manip : the manipulation descriptor (op, range, protection, ...)
  * Return value: EOK on success, else an error code
  */
@@ -50,18 +50,22 @@ static int pte_manipulate(struct pte_manip *manip)
     unsigned deferred = 0;
     int r = EOK, first_err = EOK;
 
-    if (ADDR_OFFSET(first) != 0)
-        crash();
-    if (ADDR_OFFSET(last + 1) != 0)
-        crash();
-    if (map && (ADDR_OFFSET(paddr) != 0))
-        crash();
+    manip->mapped = first;
+    if (ADDR_OFFSET(first) != 0 || ADDR_OFFSET(last + 1) != 0 ||
+        (map && ADDR_OFFSET(paddr) != 0)) {
+        /* An unmap's caller drops its record of the range whatever it is told,
+         * which would leave the pages mapped behind it.
+         */
+        if (manip->data.op & PTE_OP_UNMAP)
+            crash();
+        manip->data.tlb_flush_pending = 0;
+        return EINVAL;
+    }
 
     /* Always go into the kernel: U-mode roottask can't manipulate PTEs
      * directly, so there is no in-kernel direct-call path.
      */
     manip->data.op |= PTE_OP_PREEMPT;
-    manip->mapped = first;
     for (uintptr_t va = first; va <= last && va >= first;) {
         uintptr_t end = va | (PTE_CHUNK - 1);
 

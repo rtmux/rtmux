@@ -7006,6 +7006,62 @@ static void test_memobj_metadata_typed(void)
     (void) close(fd);
 }
 
+/* The errno of mapping a page of fd shared with prot, EOK when it mapped. A
+ * writable mapping is written.
+ */
+static int try_map_typed_fd(int fd, int prot)
+{
+    char *page = mmap(NULL, 4096, prot, MAP_SHARED, fd, 0);
+
+    if (page == MAP_FAILED)
+        return errno;
+    if (prot & PROT_WRITE)
+        page[0] = 1;
+    (void) munmap(page, 4096);
+    return EOK;
+}
+
+/* posix_typed_mem_open grants its access mode to mappings of the descriptor,
+ * as open does.
+ */
+static void test_typed_mem_descriptor_access(void)
+{
+    static const struct {
+        const char *name;
+        int oflag, read, write;
+    } mode[] = {
+        {"typed descriptor opened for reading and writing", O_RDWR, EOK, EOK},
+        {"typed descriptor opened for reading", O_RDONLY, EOK, EACCES},
+        {"typed descriptor opened for writing", O_WRONLY, EACCES, EACCES},
+    };
+    char detail[48];
+    int fd;
+
+    for (size_t i = 0; i < sizeof mode / sizeof mode[0]; i++) {
+        int rd, wr;
+
+        fd = open_typed_mem_sysram_flags(POSIX_TYPED_MEM_ALLOCATE,
+                                         mode[i].oflag);
+        if (fd == -1) {
+            test_fail(mode[i].name, strerror(errno));
+            continue;
+        }
+        rd = try_map_typed_fd(fd, PROT_READ);
+        wr = try_map_typed_fd(fd, PROT_READ | PROT_WRITE);
+        snprintf(detail, sizeof detail, "errno read %d write %d", rd, wr);
+        check(rd == mode[i].read && wr == mode[i].write, mode[i].name, detail);
+        (void) close(fd);
+    }
+
+    errno = 0;
+    fd = open_typed_mem_sysram_flags(POSIX_TYPED_MEM_ALLOCATE, O_ACCMODE);
+    check(fd == -1 && errno == EINVAL,
+          "posix_typed_mem_open refuses an invalid access mode",
+          "expected EINVAL");
+    if (fd != -1)
+        (void) close(fd);
+}
+
 static void test_memobj_handle_backed_shared_mapping(void)
 {
     enum { MAP_LEN = 4096 };
@@ -14705,6 +14761,7 @@ void test_vfs(void)
     test_namespace_uncacheable_bypass();
     test_memobj_metadata_devmem();
     test_memobj_metadata_typed();
+    test_typed_mem_descriptor_access();
     test_memobj_handle_backed_shared_mapping();
     test_memobj_handle_backed_typed_lifecycle();
     test_memobj_readonly_shared_write_denied();

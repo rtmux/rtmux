@@ -386,14 +386,12 @@ int cpu_pte_manipulate(struct mm_pte_manipulate *data)
          * function address down to 1 MiB only holds while this code stays in
          * the first megabyte of the image. section 18.
          */
+        /* The physical address can be one a process named, so this is a
+         * refused request, not a reason to stop the system.
+         */
         if (len && paddr < CPU_V2P((uintptr_t) _end) &&
-            paddr + len > CPU_V2P((uintptr_t) _text_start)) {
-            kprintf(
-                "BUG: cpu_pte_manipulate mapping kernel paddr %lx "
-                "into user va %lx (op=%x prot=%x)\n",
-                (unsigned long) paddr, (unsigned long) start, op, data->prot);
-            crash();
-        }
+            paddr + len > CPU_V2P((uintptr_t) _text_start))
+            return EINVAL;
     }
 
     /* PROT keeps the type MAP gave the page. */

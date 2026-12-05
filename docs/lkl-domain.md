@@ -263,8 +263,7 @@ VirtIO-net MMIO/IRQ/DMA resources before sealing itself with
 `_PROC_PHYS_CONTAIN`.  User `MAP_PHYS`
 reaches roottask (`servers/roottask/mem/vm-map.c`); after
 `_PROC_PHYS_CONTAIN`, roottask checks specific-address maps against the caller's
-claimed `HWRES_MEMORY` / `HWRES_PCI_MEMORY` ranges instead of only checking
-root/access plus the global `last_paddr` ceiling.  This closes the
+claimed `HWRES_MEMORY` / `HWRES_PCI_MEMORY` ranges as well.  This closes the
 post-containment ambient CPU-mapping hole for LKL domains.  It is still not a
 DMA-security boundary for hardware-backed domains; hardware IOMMU or a trusted
 device bounce path remains required before treating a delegated device as
@@ -286,12 +285,46 @@ process consumes it by query, and the target owns the hardware-resource claim
 until it releases the returned handle's range.  An undersized query fails with
 `EMSGSIZE` before consuming any records.
 
+Contained or not, a process names only device space by physical address.  A
+`/dev/mem` mapping is one by physical address only when it is `MAP_SHARED`, and
+any other fails with `EINVAL`.  For
+`MAP_PHYS` without `MAP_ANON`, for a `SHMCTL_PHYS` object, for `/dev/mem`
+mmap, read and write, and for a typed memory mapping that does not allocate (a
+given range, or `POSIX_TYPED_MEM_MAP_ALLOCATABLE`), through a descriptor or a
+memory handle, roottask requires the pages of the range to lie within
+physical addresses and to overlap no RAM bank of the asinfo; anything else,
+root or not, gets `EPERM`.  RAM is excluded rather than device windows listed,
+because the `memory` asinfo entry and hardware resource span the whole physical
+space and not every device window has an entry of its own.  RAM that a
+`--limit-ram` boot leaves out of the asinfo counts as device space.  A holder of
+`RTMUX_PRIV_CAP_PA`, the physical memory authority, may name RAM, and a holder
+of `RTMUX_PRIV_CAP_TRACE` may map the pages of the kernel trace ring while it
+exists.  A mapping of the kernel image into a user address fails with `EINVAL`
+for any caller.
+
+A typed memory allocation from a pool outside system RAM, such as the boot
+ramdisk, hands out the pool's pages as they are, without initializing them.  It
+takes a root caller that may name every range of the pool by the rule above, so
+a pool over RAM takes `RTMUX_PRIV_CAP_PA`.  Only an allocation from system RAM,
+which roottask initializes, is open to any process.
+
 A process sends `_PROC_PHYS_CONTAIN` to roottask once it has mapped all device
 MMIO it needs.  Roottask sets a monotonic per-process `phys_contained` flag
 (under the address-space write lock, so it serializes with in-flight maps).
-While set, `vm-map.c` allows a further specific-address `MAP_PHYS` only when the
-requested physical range is inside one of the caller's claimed `HWRES_MEMORY` or
-`HWRES_PCI_MEMORY` ranges; otherwise it fails with `EPERM`.  The check runs
+While set, roottask allows a further mapping by physical address, `MAP_PHYS`
+or a typed memory mapping that the paragraphs above check, only when the
+requested physical range is inside one of the process's claimed `HWRES_MEMORY`
+or `HWRES_PCI_MEMORY` ranges; otherwise it fails with `EPERM`.  The same holds
+for the memory of a `SHMCTL_PHYS` object: it cannot be created over another
+range, and one made earlier, by anyone, cannot be mapped, through a descriptor
+or a memory handle, read or written.  The rule applies to the process a mapping
+is made in and to the process that asks for it, so a contained process cannot
+map such a range into another.  A child spawned by a contained process is
+contained, and holds none of its parent's claims; so is one spawned while its
+parent is exiting.  A spawn that races a multi-threaded parent's seal sees the
+process either before or after it.  `HWRES_REQ_CREATE` and
+`HWRES_REQ_CLAIM` fail with `EPERM` when either the caller or the process they
+name is contained.  Mappings that exist at the seal stay.  The check runs
 after fd resolution too, so fd-backed `/dev/mem` cannot bypass it after
 `devmem_check()` adds `MAP_PHYS`; raw `/dev/mem` read/write is also refused for
 a contained caller, so roottask cannot map physical memory internally on its
@@ -300,10 +333,14 @@ receives its MMIO claims up front and only needs anonymous DMA afterward.
 `lkl-fsd` has no delegated MMIO window; `lkl-netd` maps only the delegated
 VirtIO-net window.  Both apply the seal before serving any client path.
 
-The regression `scripts/qemu-regress.sh --mode lkl-contain` proves a baseline
-`MAP_PHYS` and `/dev/mem` map succeed, then after contain an anonymous DMA-style
+The regression `scripts/qemu-regress.sh --mode lkl-contain` proves that a device
+window maps by `MAP_PHYS`, `/dev/mem`, `SHMCTL_PHYS` and allocatable typed
+memory, then after contain an anonymous DMA-style
 map and a claimed physical range are still allowed while an unclaimed specific
-range and `/dev/mem` mmap/read paths are refused.  The same booted regression
+range, the typed memory mapping and `/dev/mem` mmap/read paths are refused, as
+are a new or earlier `SHMCTL_PHYS` object over an unclaimed window, claims
+between the contained process and one that is not, a `MAP_PHYS` into the latter,
+and the same attempts by a child of the contained process.  The same booted regression
 exercises typed VirtIO-MMIO handle misuse: malformed boot records with stale
 zero generation or `REVOKED` flags are rejected, duplicate records trigger an
 all-or-nothing delegation failure, undersized queries fail without consuming
@@ -341,15 +378,14 @@ instead of skipping when that support is absent.
 The other userland `MAP_PHYS` allowlist entries are RT latency fixtures that map
 delegated goldfish-rtc MMIO, a kernel trace ring for measurement only, or the
 typed RISC-V IOMMU MMIO plus anonymous command/DDT/page-table pages used by
-`lkl-iommu-probe`, or, in `ipc-roundtrip`, read one frame of the test's own
-message back through the physical address `msg_readiov` reported, to check the
-walk named the right memory.  `pte-partial` takes two contiguous pages
-with an anonymous `MAP_PHYS` mapping as a physical window fixture, maps the
-frame a physical-address query reported to check it holds the expected bytes,
-and checks that a private ELF mapping of `MAP_PHYS` memory ending mid-page is
-refused.  `kill-busy` maps one anonymous contiguous `MAP_PHYS` page, and maps the
-frame of one of its own pages by physical address, as two of the kinds of MAP it
-holds across an exec.
+`lkl-iommu-probe`.  `capgate` maps RAM by physical address to check that it is
+refused.  `pte-partial` takes two contiguous pages with an anonymous `MAP_PHYS`
+mapping as a physical window fixture, maps the frame a physical-address query
+reported to check it holds the expected bytes, and checks that a private ELF
+mapping of `MAP_PHYS` memory ending mid-page is refused.  `kill-busy` maps one
+anonymous contiguous `MAP_PHYS` page, and maps the frame of one of its own pages
+by physical address, as two of the kinds of MAP it holds across an exec.  Both
+take the physical memory authority from the debug injector to name RAM.
 They are not service publication or LKL device-authority paths.
 
 Scope of the seal: it bounds an *already-authorized* domain from mapping *new*
@@ -383,8 +419,8 @@ The containment contract, in dependency order:
    typed ECAM/DBI handles from `/dev/virtio-mmio` before mapping host-bridge
    config/iATU registers, so those maps no longer self-claim from local hwinfo.
    Raw `/dev/mem` mmap/read/write
-   is sealed for contained callers, and contained callers cannot self-mint or
-   self-claim new hwres authority after the seal, while the remaining
+   is sealed for contained callers, and no new hwres authority can be created or
+   claimed after the seal by a contained caller or for one, while the remaining
    boot/loader roottask-internal `MAP_PHYS` exception is statically kept to
    cpiofs's read-only ramdisk helper and loader `MAP_SYSRAM` image ranges.
    pci-server's MSI-X table helper still

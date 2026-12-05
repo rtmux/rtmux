@@ -37,6 +37,7 @@
 /* Core scheduler/thread calls */
 void rdecl block(void);
 void block_interrupt_wait(void);
+void trace_ring_span(uint64_t *first, uint64_t *last);
 void rdecl unready(thread_t *thp, int newstate);
 void __attribute__((noreturn)) rdecl
 unready_release_and_exit(thread_t *thp, int newstate, kspinlock_t *to_release);

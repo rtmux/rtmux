@@ -267,6 +267,19 @@ static unsigned trace_cmd_words(uint32_t opcode, unsigned max)
     return words;
 }
 
+/* The first and last byte of the trace ring, for its owner to map; neither is
+ * written while there is no ring.
+ */
+void trace_ring_span(uint64_t *first, uint64_t *last)
+{
+    interrupt_lock(&trace_masks.state_spin);
+    if (trace_masks.buff_0_ptr && tracebuf_pq) {
+        *first = pa_quantum_to_paddr(tracebuf_pq);
+        *last = *first + (uint64_t) trace_masks.buff_num * _TRACEBUFSIZE - 1;
+    }
+    interrupt_unlock(&trace_masks.state_spin);
+}
+
 /* Copy a caller word payload named by the pointer pair at ptr[0..1] into `out`,
  * then point that pair at `out`. A zero count names no payload and leaves the
  * pair alone (add_trace_buffer reads nothing for it). Parameters:

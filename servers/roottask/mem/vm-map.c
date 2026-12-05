@@ -9,6 +9,7 @@
 #include <sys/trace.h>
 #include <hwres-types.h>
 #include "mm-internal.h"
+#include "pa-pq.h"
 #include "root-process.h"
 
 #define VM_MAP_HWRES_COUNT 16
@@ -40,25 +41,155 @@ static int phys_range_in_hwres(pid_t pid,
     }
 }
 
-static int contained_phys_map_ok(pid_t pid, mem_map_t *msg)
+int contained_phys_map_ok(pid_t pid, paddr64_t start, uint64_t len)
 {
-    paddr64_t start;
     paddr64_t end;
 
-    if (!root_proc(pid)->phys_contained || !(msg->i.flags & MAP_PHYS) ||
-        (msg->i.flags & MAP_ANON))
+    if (!root_proc(pid)->phys_contained)
         return EOK;
 
-    start = (paddr64_t) msg->i.offset;
-    if (msg->i.len == 0 || UINT64_MAX - start < msg->i.len)
+    if (len == 0 || UINT64_MAX - start < len)
         return EINVAL;
-    end = ROUNDUP(start + msg->i.len, __PAGESIZE) - 1;
+    end = ROUNDUP(start + len, __PAGESIZE) - 1;
     if (end < start)
         return EINVAL;
     if (phys_range_in_hwres(pid, start, end, HWRES_MEMORY) ||
         phys_range_in_hwres(pid, start, end, HWRES_PCI_MEMORY))
         return EOK;
     return EPERM;
+}
+
+int contained_object_ok(pid_t pid, const path_object_t *obp)
+{
+    struct pa_quantum *pq;
+    int status = EOK;
+
+    if (!root_proc(pid)->phys_contained || !obp ||
+        obp->hdr.type != OBJECT_MEM_SHARED ||
+        (obp->mem.mm.flags & (SHMCTL_PHYS | SHMCTL_ANON | MM_SHMEM_IFS)) !=
+            SHMCTL_PHYS)
+        return EOK;
+    for (pq = obp->mem.mm.pmem; pq && status == EOK; pq = pa_pq_inuse_next(pq))
+        status = contained_phys_map_ok(pid, pa_quantum_to_paddr(pq),
+                                       NQUANTUM_TO_LEN(pa_pq_run(pq)));
+    return status;
+}
+
+struct phys_span {
+    uint64_t first, last;
+};
+
+/* walk_asinfo callback: stop, with 0, at a RAM entry that overlaps the span. */
+static int span_misses_ram(struct asinfo_entry *as, char *name, void *data)
+{
+    const struct phys_span *span = data;
+
+    (void) name;
+    return as->start > span->last || as->end < span->first;
+}
+
+/* The pages [start, start + len) touches. False when it is empty or its end
+ * does not fit.
+ */
+static bool phys_pages(uint64_t start, uint64_t len, struct phys_span *span)
+{
+    if (len == 0 || len > UINT64_MAX - start ||
+        start + len > UINT64_MAX - (__PAGESIZE - 1))
+        return false;
+    span->first = ROUNDDOWN(start, __PAGESIZE);
+    span->last = ROUNDUP(start + len, __PAGESIZE) - 1;
+    return true;
+}
+
+/* Whether [start, start + len), rounded out to pages, is device space: it lies
+ * within physical addresses and touches no RAM. The asinfo "memory" entry, and
+ * with it the memory hardware resource, spans the whole physical space, and not
+ * every device window has an entry of its own, so RAM is what is excluded.
+ */
+static bool phys_range_is_device(uint64_t start, uint64_t len)
+{
+    struct phys_span span;
+
+    return phys_pages(start, len, &span) && span.last <= last_paddr &&
+           walk_asinfo("ram", span_misses_ram, &span) != 0;
+}
+
+int phys_map_allowed(pid_t pid, uint64_t start, uint64_t len)
+{
+    struct phys_span span;
+    root_proc_info_t info;
+
+    if (phys_range_is_device(start, len))
+        return EOK;
+    if (!phys_pages(start, len, &span) || span.last > last_paddr)
+        return EINVAL;
+
+    /* RAM: the physical memory authority names any of it, and the trace
+     * authority its ring.
+     */
+    if (process_query_info(pid, &info) != EOK)
+        return EPERM;
+    if (info.may_map_phys_ram)
+        return EOK;
+    if (info.trace_ring_end && span.first >= info.trace_ring_start &&
+        span.last <= info.trace_ring_end)
+        return EOK;
+    return EPERM;
+}
+
+/* Whether a MAP in process pid, requested by process requester, may name the
+ * physical range [start, start + len): within what each of them holds if it is
+ * contained, and within the requester's authority.
+ */
+static int named_range_ok(pid_t pid,
+                          pid_t requester,
+                          uint64_t start,
+                          uint64_t len)
+{
+    int status = contained_phys_map_ok(pid, start, len);
+
+    if (status == EOK)
+        status = contained_phys_map_ok(requester, start, len);
+    return status == EOK ? phys_map_allowed(requester, start, len) : status;
+}
+
+/* Which physical addresses a MAP may reach, however it names them. MAP_PHYS
+ * (which a /dev/mem descriptor implies) gives them by offset, and so does typed
+ * memory unless it allocates: a given range and an allocatable mapping take the
+ * pages at the offset as they are. An allocation from a pool outside system RAM
+ * does the same with whatever the pool covers, so the whole pool has to be the
+ * requester's to name; only one from system RAM gets pages that roottask owns
+ * and initializes. MAP_ANON memory names nothing.
+ * Return value: EOK, EINVAL or EPERM.
+ */
+static int map_phys_names_ok(ioserv_context_t *ctp,
+                             pid_t pid,
+                             const path_object_t *object,
+                             const mem_map_t *msg)
+{
+    const struct pa_restrict *rp;
+    uint32_t flags = msg->i.flags;
+    int status = EOK;
+
+    if (!object || object->hdr.type != OBJECT_MEM_TYPED) {
+        if ((flags & (MAP_PHYS | MAP_ANON)) != MAP_PHYS) {
+            status = contained_object_ok(pid, object);
+            return status == EOK ? contained_object_ok(ctp->info.pid, object)
+                                 : status;
+        }
+    } else if (flags & (IMAP_TYMEM_ALLOCATE | IMAP_TYMEM_ALLOCATE_CONTIG)) {
+        if (!(object->mem.mm.flags & MM_MEM_RDB))
+            return EOK;
+        if (!proc_isaccess(0, &ctp->info))
+            return EPERM;
+        for (rp = object->mem.mm.restriction; rp && status == EOK;
+             rp = rp->next)
+            status = named_range_ok(pid, ctp->info.pid, rp->start,
+                                    rp->end - rp->start + 1);
+        return status;
+    }
+    return named_range_ok(pid, ctp->info.pid, (uint64_t) msg->i.offset,
+                          msg->i.len);
 }
 
 /* Find the memory object backing an mmap fd.
@@ -249,8 +380,6 @@ int vm_map(ioserv_context_t *ctp,
             return EINVAL;
         }
     } else if (msg->i.flags & MAP_PHYS) {
-        paddr64_t end;
-
         if (!proc_isaccess(0, &ctp->info)) {
             /* This is the test for MAP_PRIVATE mappings. The test for
              * MAP_PHYS|MAP_SHARED should check permissions on /dev/mem, but
@@ -259,11 +388,6 @@ int vm_map(ioserv_context_t *ctp,
             return EPERM;
         }
         if (msg->i.fd != NOFD) {
-            return EINVAL;
-        }
-        end = ROUNDUP((uint64_t) msg->i.offset + msg->i.len, __PAGESIZE) - 1;
-        if ((end < (uint64_t) msg->i.offset) || (end > last_paddr)) {
-            /* attempt to map beyond end of physical memory. */
             return EINVAL;
         }
     } else if (!handle_backed) {
@@ -281,18 +405,19 @@ int vm_map(ioserv_context_t *ctp,
             *grownp = path_object_clone(object);
     }
 
-    /* DMA/MMIO containment: once an address space has self-restricted
-     * (_PROC_PHYS_CONTAIN), every further specific-address MAP_PHYS is refused.
-     * An LKL domain maps all of its device MMIO up front during hardware
-     * discovery and needs no more afterward, so sealing here confines a
-     * later-compromised domain to the register windows it already holds. This
-     * runs after fd resolution too, so a fd-backed /dev/mem mapping — where
-     * devmem_check adds MAP_PHYS inside vm_find_object above — cannot slip
-     * past. MAP_ANON DMA buffers stay exempt (their MAP_ANON is still set here;
-     * it is only stripped below). Inert for every process that never
-     * self-restricts.
+    /* Which physical addresses the mapping may name, checked after fd and
+     * handle resolution, so that a /dev/mem or typed memory object (whose flags
+     * come from there) cannot slip past.
+     *
+     * DMA/MMIO containment is part of it: once an address space has
+     * self-restricted (_PROC_PHYS_CONTAIN), only the ranges it claimed may be
+     * named by address. An LKL domain maps all of its device MMIO up front
+     * during hardware discovery and needs no more afterward, so this confines a
+     * later-compromised domain to the register windows it already holds.
+     * MAP_ANON DMA buffers stay exempt (their MAP_ANON is still set here; it is
+     * only stripped below).
      */
-    status = contained_phys_map_ok(pid, msg);
+    status = map_phys_names_ok(ctp, pid, object, msg);
     if (status != EOK) {
         if (object)
             memobj_unlock(object);

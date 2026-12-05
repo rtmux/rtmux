@@ -78,13 +78,22 @@ struct kcall_args_pa_free {
     paddr_t resv_size;
 };
 
+/* The results of __KSYS_PRIV_PA_FREE_INFO. */
+#define PA_FREE_INFO_DONE 0     /* the block's walk is over */
+#define PA_FREE_INFO_RUN 1      /* run_start to run_end is free */
+#define PA_FREE_INFO_NO_BLOCK 2 /* there is no block blk */
+
+/* One walk over the free runs of block blk. Zeroed but for blk, it starts a
+ * walk; total and contig are the caller's to accumulate, and are cleared when
+ * the walk starts, or starts over under a new generation.
+ */
 struct kcall_args_pa_free_info {
     paddr_t run_start;
     paddr_t run_end;
     paddr_t total;
     paddr_t contig;
     struct pa_quantum *pq;
-    struct block_head *bh;
+    unsigned blk;
     unsigned generation;
     unsigned freeq;
 };

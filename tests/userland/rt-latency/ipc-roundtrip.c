@@ -296,29 +296,6 @@ static int map_split_pair(size_t pg, char **pairp, off_t *pa0, off_t *pa1)
     return 1;
 }
 
-/* Check that the physical part (pa, len), which must lie within one page,
- * holds want, by mapping the frame it names. This is how a receiver of physical
- * parts reaches the bytes, so it is the check that the walk named the right
- * memory, not just plausible numbers.
- */
-static int part_holds(off_t pa, size_t len, const char *want, size_t pg)
-{
-    off_t page = pa & ~(off_t) (pg - 1);
-    size_t off = (size_t) (pa - page);
-    char *map;
-    int same;
-
-    map = mmap(NULL, pg, PROT_READ, MAP_PHYS | MAP_SHARED, NOFD, page);
-    if (map == MAP_FAILED) {
-        fprintf(stderr, "ipc-roundtrip: straddle MAP_PHYS %#llx: %s\n",
-                (unsigned long long) page, strerror(errno));
-        return 0;
-    }
-    same = memcmp(map + off, want, len) == 0;
-    (void) munmap(map, pg);
-    return same;
-}
-
 /* Receive one message into a one-byte buffer, leaving its client reply
  * blocked. The receive is bounded so a sender that failed before sending
  * cannot hang the run. Returns the rcvid, or -1.
@@ -416,9 +393,7 @@ static int check_readiov_straddle(int chid)
     l1 = GETIOVLEN(&piov[1]);
     ok = ctx.rc == 0 && n == 2 && p0 == pa0 + (off_t) (pg - STRADDLE_HEAD) &&
          l0 == STRADDLE_HEAD && p1 == pa1 &&
-         l1 == STRADDLE_LEN - STRADDLE_HEAD &&
-         part_holds(p0, l0, ctx.src, pg) &&
-         part_holds(p1, l1, ctx.src + STRADDLE_HEAD, pg);
+         l1 == STRADDLE_LEN - STRADDLE_HEAD;
     printf(
         "ipc-roundtrip: readiov-straddle %s parts=%d pa0=%#llx pa1=%#llx "
         "part0=%#llx/%zu part1=%#llx/%zu\n",

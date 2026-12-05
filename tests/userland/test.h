@@ -321,6 +321,9 @@ void test_sysconf(void);
  */
 extern char **test_initial_envp;
 void test_capgate(void);
+int phys_victim_child(void);
+int phys_nonroot_child(void);
+int phys_holder_child(const char *kernel, const char *frame);
 void test_debug_lifetime(void);
 int debug_lifetime_target_child(void);
 int debug_lifetime_owner_child(int argc, char *argv[]);

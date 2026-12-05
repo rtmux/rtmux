@@ -36,7 +36,13 @@ typedef struct root_proc_info {
     uint8_t terming_priority;
     uint8_t process_priority;
     bool may_set_priv_priority;
-    uint8_t pad0;
+    bool may_map_phys_ram; /* holds the physical memory authority */
+
+    /* The kernel trace ring, first and last byte, for a holder of the trace
+     * authority; both 0 without the authority or a ring.
+     */
+    uint64_t trace_ring_start;
+    uint64_t trace_ring_end;
 
     /* Session summary. sess_leader is always the session id: that of the system
      * session, roottask, for a process with no session.
