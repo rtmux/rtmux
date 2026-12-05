@@ -1487,6 +1487,7 @@ typedef struct session_entry {
     bool tty_changing;
     bool tty_waiter;
     bool tty_dead; /* the leader has ended: no terminal is bound any more */
+    uid_t tty_uid; /* the user fd's terminal was given to */
     struct session_entry *tty_next;
 } session_t;
 

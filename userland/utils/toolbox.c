@@ -144,7 +144,7 @@ static const struct toolbox_applet applets[] = {
     {"expr", applet_expr, "expr EXPRESSION"},
     {"false", applet_false, "false"},
     {"find", applet_find, "find [PATH ...]"},
-    {"getty", toolbox_getty_main, "getty [TTY]"},
+    {"getty", toolbox_getty_main, "getty [TTY | -r TTY]"},
     {"grep", applet_grep, "grep [-cilnqv] PATTERN [FILE ...]"},
     {"help", applet_help, "help"},
     {"head", applet_head, "head [-n LINES] [FILE ...]"},

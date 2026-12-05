@@ -138,7 +138,8 @@ static int getty_revoke(void)
         /* ipc-send: utils -> roottask-core */
         if (msg_sendnc(ROOTTASK_COID, &msg.i, sizeof msg.i, 0, 0) == 0)
             return 0;
-        if (errno != EBUSY || tries == 500)
+        /* A binding is changing, or roottask has no worker to spare. */
+        if ((errno != EBUSY && errno != EAGAIN) || tries == 500)
             return -1;
         (void) nanosleep(&nap, NULL);
     }
@@ -185,6 +186,30 @@ static int getty_take_line(const struct getty_line *line)
     return 0;
 }
 
+/* getty -r: make path as clean for whoever opens it next as for a login, taking
+ * it from whatever session still holds it, as a login can once the getty that
+ * started it is gone.
+ */
+static int getty_release(const char *path)
+{
+    struct getty_line line = {.path = path, .fds = 1u << STDIN_FILENO};
+
+    /* ipc-send: utils ->
+     * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
+     */
+    int fd = open(path, O_RDWR | O_NOCTTY);
+
+    if (fd < 0 || dup2(fd, STDIN_FILENO) < 0) {
+        perror(path);
+        return 1;
+    }
+    if (!isatty(STDIN_FILENO)) {
+        fprintf(stderr, "getty: %s: not a terminal\n", path);
+        return 1;
+    }
+    return getty_take_line(&line) == 0 ? 0 : 1;
+}
+
 /* login in a session of its own, which takes the line once it knows its user.
  */
 static int getty_spawn_login(char *name, pid_t *pid)
@@ -209,8 +234,10 @@ int toolbox_getty_main(int argc, char **argv)
     pid_t pid;
     int status, err;
 
+    if (argc == 3 && !strcmp(argv[1], "-r"))
+        return getty_release(argv[2]);
     if (argc > 2) {
-        fprintf(stderr, "usage: getty [TTY]\n");
+        fprintf(stderr, "usage: getty [TTY | -r TTY]\n");
         return 1;
     }
     if (getty_open_line(argc == 2 ? argv[1] : NULL, &line) != 0)

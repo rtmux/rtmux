@@ -11,6 +11,8 @@
 #ifndef _DEVCTL_H_INCLUDED
 #include <devctl.h>
 #endif
+#include <stdint.h>
+#include <sys/types.h>
 
 /* Where possible we want the devctl to match the ioctl exactly */
 #define _CMD_IOCTL_TTY 't'
@@ -89,6 +91,19 @@
  * should not be called directly. Instead use the tcgetsid cover function.
  */
 #define DEVCTL_TTY_GET_SID __DIOF(DEVCTL_CLASS_TTY, 9, pid_t)
+
+/* Desc: This call tells a terminal server who holds the terminal: only that
+ * user and root may read it or change its settings. A nonzero gen moves the
+ * line to that generation, and a descriptor opened under an earlier one can no
+ * longer read or control it. Args: a struct tty_owner. Notes: Only roottask may
+ * make it, when it binds the terminal to a session and when the binding ends.
+ */
+struct tty_owner {
+    uid_t uid;
+    gid_t gid;
+    uint32_t gen; /* 0 keeps the line's generation */
+};
+#define DEVCTL_TTY_SET_OWNER __DIOT(DEVCTL_CLASS_TTY, 10, struct tty_owner)
 
 /* Desc: This call is made to test to see if a file descriptor is associated
  * with a terminal. Args: See the isatty documentation. Notes: This function is

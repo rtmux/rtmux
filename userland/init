@@ -1655,7 +1655,9 @@ fi
 
 echo "Use 'shutdown' to power off."
 echo
+# A login may still hold the console if getty died under it, so take it back.
 # getty gives each login the console, so open it anew: the old descriptors end
 # with the logins, and this shell takes the console as its terminal again.
+/sbin/getty -r /dev/console
 exec </dev/console >/dev/console 2>&1
 exec /bin/sh -i

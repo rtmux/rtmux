@@ -9,6 +9,7 @@
 #include "private.h"
 #include "root-process.h"
 #include <devctl/tty.h>
+#include <stdatomic.h>
 #include <sys/procmsg.h>
 
 /* setsid, with pgrp_mutex held: no group or session changes under it. */
@@ -71,6 +72,11 @@ static int session_setsid(ioserv_context_t *ctp, session_t **old)
 static pthread_mutex_t tty_bind_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t tty_changed = PTHREAD_COND_INITIALIZER;
 static session_t *tty_sessions;
+
+/* The last line generation handed to a terminal server: one for each binding
+ * that ended, never reused, for every terminal.
+ */
+static _Atomic uint32_t tty_generation;
 
 void proc_tty_init(void)
 {
@@ -171,23 +177,88 @@ static int tty_reserve(void)
 }
 
 /* Take the terminal behind fd back from its session and close fd: root holds it
- * again, and no session has it. reserved: the caller holds a spare dispatch
- * worker; else one is waited for a while here.
+ * again, and no session has it. With ended, the line also moves to a new
+ * generation, so that what the session had open on it can no longer read or
+ * control it; only root letting its own terminal go keeps the generation.
+ * reserved: the caller holds a spare dispatch worker; else one is waited for a
+ * while here. 0, or an errno when a server that is still there did not take the
+ * line back: fd is then left open, so that it can be tried again.
  */
-static void tty_release(int fd, bool reserved)
+static int tty_release(int fd, bool reserved, bool ended)
 {
+    struct tty_owner owner = {0};
     pid_t none = 0;
+    int err = 0;
 
-    if (!reserved && tty_reserve() != 0) {
-        /* Neither devctl nor close can self-send without a spare worker. */
-        root_warn("session: no worker to take a terminal back\n");
-        (void) connect_detach_r((uint64_t) fd);
-        return;
+    if (!reserved && tty_reserve() != 0)
+        return EAGAIN; /* neither devctl nor close can send without one */
+    if (ended)
+        owner.gen = atomic_fetch_add(&tty_generation, 1) + 1;
+    /* The holder first: nobody reads the line between the two. */
+    if (_devctl(fd, DEVCTL_TTY_SET_OWNER, &owner, sizeof owner, 0) == -1 &&
+        errno != ESRCH && errno != EBADF)
+        err = errno;
+    if (!err) {
+        (void) _devctl(fd, DEVCTL_TTY_SET_SID, &none, sizeof none, 0);
+        close(fd);
+    } else {
+        root_warn("session: cannot take a terminal back (errno %d)\n", err);
     }
-    (void) _devctl(fd, DEVCTL_TTY_SET_SID, &none, sizeof none, 0);
-    close(fd);
     if (!reserved)
         proc_thread_pool_reserve_done();
+    return err;
+}
+
+/* Put back the terminal fd that could not be taken from sep. */
+static void tty_restore(session_t *sep, int fd)
+{
+    proc_pgrp_lock();
+    sep->fd = fd;
+    proc_pgrp_unlock();
+}
+
+/* From here on no terminal is bound for sep, whose leader is ending. */
+static void session_set_dead(session_t *sep)
+{
+    pthread_mutex_lock(&tty_bind_mutex);
+    sep->tty_dead = true;
+    pthread_mutex_unlock(&tty_bind_mutex);
+}
+
+static bool session_dead(session_t *sep)
+{
+    bool dead;
+
+    pthread_mutex_lock(&tty_bind_mutex);
+    dead = sep->tty_dead;
+    pthread_mutex_unlock(&tty_bind_mutex);
+    return dead;
+}
+
+/* Take the terminal of sep, which the caller has claimed, back from it and move
+ * the line to a new generation. With ended_leader, the pid of the session's
+ * leader that has ended, the foreground group is hung up too (SIGHUP, then
+ * SIGCONT for its stopped members). reserved: the caller holds a spare dispatch
+ * worker; else one is waited for a while. 0, or an errno when the line could
+ * not be taken: the binding then stays, for a later revoke or the session's
+ * last member to take. Ends the claim.
+ */
+static int session_take_tty(session_t *sep, pid_t ended_leader, bool reserved)
+{
+    pid_t fg;
+    int fd, err = EOK;
+
+    proc_pgrp_lock();
+    fd = sep->fd;
+    fg = sep->pgrp;
+    sep->fd = -1;
+    proc_pgrp_unlock();
+    if (fd >= 0 && (err = tty_release(fd, reserved, true)) != 0)
+        tty_restore(sep, fd);
+    tty_finish(sep);
+    if (fd >= 0 && ended_leader)
+        proc_jobctl_hangup(ended_leader, fg);
+    return err;
 }
 
 /* Drop one link on a session. The last drop lets go of the terminal, if one is
@@ -202,7 +273,9 @@ void proc_session_unref(session_t *sep)
     if (sep->fd >= 0) {
         int fd = sep->fd;
         sep->fd = -1;
-        tty_release(fd, false);
+        /* Nothing is left to try again from. */
+        if (tty_release(fd, false, true) != 0)
+            (void) connect_detach_r((uint64_t) fd);
         tty_finish(sep);
     }
     free(sep);
@@ -219,6 +292,7 @@ static int session_tcsetsid(ioserv_context_t *ctp, proc_session_t *msg)
     int fd;
     int status = EOK;
     root_proc_info_t qinfo;
+    struct _client_info cred;
 
     /* Pin the session while the group lock excludes setsid and the slot lock
      * still protects the reference from a departing process.
@@ -238,6 +312,10 @@ static int session_tcsetsid(ioserv_context_t *ctp, proc_session_t *msg)
     proc_pgrp_unlock();
     if (status != EOK)
         goto unref;
+    if (connect_client_info(ctp->info.scoid, &cred, 0) == -1) {
+        status = errno;
+        goto unref;
+    }
     if (proc_thread_pool_reserve() != 0) {
         status = EAGAIN;
         goto unref;
@@ -251,8 +329,12 @@ static int session_tcsetsid(ioserv_context_t *ctp, proc_session_t *msg)
         fd = sep->fd;
         sep->fd = -1;
         proc_pgrp_window(PGRP_WINDOW_DETACH);
-        if (fd >= 0)
-            tty_release(fd, true);
+        if (fd >= 0) {
+            status =
+                tty_release(fd, true, cred.cred.euid != 0 || sep->tty_uid != 0);
+            if (status != EOK)
+                tty_restore(sep, fd);
+        }
         goto finish;
     }
 
@@ -293,11 +375,32 @@ static int session_tcsetsid(ioserv_context_t *ctp, proc_session_t *msg)
         close(fd);
         goto finish;
     }
+    /* The terminal is the leader's user's while the binding lasts. */
+    {
+        struct tty_owner owner = {.uid = cred.cred.euid, .gid = cred.cred.egid};
+
+        if (_devctl(fd, DEVCTL_TTY_SET_OWNER, &owner, sizeof owner, 0) == -1) {
+            status = errno;
+            if (tty_release(fd, true, false) != 0)
+                (void) connect_detach_r((uint64_t) fd);
+            goto finish;
+        }
+    }
     /* The foreground group is what tcsetpgrp records, under pgrp_mutex. */
+    sep->tty_uid = cred.cred.euid;
     proc_pgrp_lock();
     sep->fd = fd;
     sep->pgrp = sep->leader; /* Posix.1 7.1.1.3: the leader's group leads */
     proc_pgrp_unlock();
+
+    /* The leader ended while the server was being asked, and its hangup may
+     * have given up waiting for this binding.
+     */
+    if (session_dead(sep)) {
+        status = ESRCH;
+        session_take_tty(sep, sep->leader, true);
+        goto done;
+    }
 finish:
     tty_finish(sep);
 done:
@@ -308,78 +411,66 @@ unref:
     return status;
 }
 
-/* Take the terminal of sep, which the caller has claimed, back from it. With
- * ended_leader, the pid of the session's leader that has ended, the foreground
- * group is hung up too (SIGHUP, then SIGCONT for its stopped members).
- * reserved: as for tty_release. Ends the claim.
- */
-static void session_take_tty(session_t *sep, pid_t ended_leader, bool reserved)
-{
-    pid_t fg;
-    int fd;
-
-    proc_pgrp_lock();
-    fd = sep->fd;
-    fg = sep->pgrp;
-    sep->fd = -1;
-    proc_pgrp_unlock();
-    if (fd >= 0)
-        tty_release(fd, reserved);
-    tty_finish(sep);
-    if (fd >= 0 && ended_leader)
-        proc_jobctl_hangup(ended_leader, fg);
-}
-
-/* From here on no terminal is bound for sep, whose leader is ending. */
-static void session_set_dead(session_t *sep)
-{
-    pthread_mutex_lock(&tty_bind_mutex);
-    sep->tty_dead = true;
-    pthread_mutex_unlock(&tty_bind_mutex);
-}
-
 /* The leader of sep, process leader, is ending. Its terminal, if it has one, is
  * taken back. No binding is made for the session from here on, and one under
- * way is waited out and taken back too. No lock held.
+ * way is waited out and taken back too, for about ten seconds. No lock held.
  */
 static void session_hangup(session_t *sep, pid_t leader)
 {
     static const struct timespec nap = {.tv_nsec = 1000000};
-    int rc, tries;
+    int rc, waited = 0;
 
     session_set_dead(sep);
-    for (tries = 0; (rc = tty_claim(sep, 0)) != EOK && tries < 5000; tries++)
+
+    /* A claim that times out has itself waited a second. */
+    while ((rc = tty_claim(sep, 0)) != EOK && waited < 10000) {
+        waited += rc == ETIMEDOUT ? 1000 : 1;
         (void) nanosleep(&nap, NULL);
+    }
     if (rc != EOK) {
         root_warn("session: pid %d: its terminal stays busy (%d)\n",
                   (int) leader, rc);
         return;
     }
-    session_take_tty(sep, leader, false);
+    (void) session_take_tty(sep, leader, false);
 }
 
-/* proc_session_leader_exit — process pid is ending: when it leads a session,
- * end that session's hold on its terminal. Called without locks, before the
- * parent is told of the exit.
+/* proc_session_leader_link: a link on the session that process pid leads, or
+ * NULL when it leads none. For proc_session_leader_hangup, which drops it.
  */
-void proc_session_leader_exit(pid_t pid)
+session_t *proc_session_leader_link(pid_t pid)
 {
     pid_t sid, pgid;
     session_t *sep = root_session_link_of(pid, &sid, &pgid);
 
-    if (!sep)
-        return;
-    if (sid == pid && pid != ROOTTASK_PID)
-        session_hangup(sep, pid);
+    if (sep && (sid != pid || pid == ROOTTASK_PID)) {
+        proc_session_unref(sep);
+        sep = NULL;
+    }
+    /* Before the parent can hear of the exit: a revoke then knows it. */
+    if (sep)
+        session_set_dead(sep);
+    return sep;
+}
+
+/* proc_session_leader_hangup: the leader of sep, process pid, has ended: end
+ * the session's hold on its terminal, and drop the link. It sends to the
+ * terminal's server, so it comes after the rest of the leader's cleanup, which
+ * a server that does not answer then holds up no part of. No lock held.
+ */
+void proc_session_leader_hangup(session_t *sep, pid_t pid)
+{
+    session_hangup(sep, pid);
     proc_session_unref(sep);
 }
 
 /* Whether the leader of sep has begun to exit, or is gone. */
-static bool session_leader_ending(const session_t *sep)
+static bool session_leader_ending(session_t *sep)
 {
     root_proc_info_t qinfo;
 
-    return process_query_info(sep->leader, &qinfo) != EOK ||
+    return session_dead(sep) ||
+           process_query_info(sep->leader, &qinfo) != EOK ||
            (qinfo.flags & (RTMUX_FLG_PROC_TERMING | RTMUX_FLG_PROC_ZOMBIE));
 }
 
@@ -396,6 +487,7 @@ static int session_tty_revoke(ioserv_context_t *ctp, proc_session_t *msg)
     session_t *sep;
     uint32_t links;
     pid_t ended = 0;
+    int status;
 
     if (!proc_isaccess(0, &ctp->info))
         return EPERM;
@@ -437,10 +529,10 @@ static int session_tty_revoke(ioserv_context_t *ctp, proc_session_t *msg)
         session_set_dead(sep);
         ended = sep->leader;
     }
-    session_take_tty(sep, ended, true);
+    status = session_take_tty(sep, ended, true);
     proc_thread_pool_reserve_done();
     proc_session_unref(sep);
-    return EOK;
+    return status;
 }
 
 /* SETPGRP: record group id as the foreground group of the session led by sid,

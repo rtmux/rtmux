@@ -137,6 +137,35 @@ static pid_t wait_for(pid_t pid, int *status, long ms)
     return r;
 }
 
+/* Wait, for ms at most, until the first thread of pid is reply blocked on the
+ * server behind tty through its descriptor coid: parked in a read of the line,
+ * so bytes injected from now on reach a reader that already waits for them.
+ */
+int tty_reader_parked(pid_t pid, int tty, int coid, long ms)
+{
+    struct _server_info si;
+    char path[32];
+    int found = 0, fd;
+
+    if (connect_server_info(0, (uint64_t) tty, &si) != tty)
+        return 0;
+    snprintf(path, sizeof path, "/proc/%d", (int) pid);
+    if ((fd = open(path, O_RDONLY)) < 0)
+        return 0;
+    for (; ms > 0 && !found; ms -= 10) {
+        procfs_status st = {.tid = 1};
+
+        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK || st.tid != 1)
+            break;
+        found = st.state == STATE_REPLY && st.blocked.connect.coid == coid &&
+                st.blocked.connect.pid == si.pid && st.blocked.connect.chid == si.chid;
+        if (!found)
+            sleep_ms(10);
+    }
+    close(fd);
+    return found;
+}
+
 /* A competing getty must give up while the first reader is parked. It gives
  * the line cooked settings before it reads, so raw ones are restored after.
  */
@@ -160,8 +189,6 @@ static void test_getty_busy(int fd, const struct termios *raw)
     check(tcsetattr(fd, TCSANOW, raw) == 0, "getty restore raw serial line",
           NULL);
 }
-
-static int tty_reader_parked(pid_t pid, int tty, long ms);
 
 /* Keep output on the console so the runner can count banners and errors. */
 static void test_getty_hangup(int fd, const struct termios *saved)
@@ -191,9 +218,11 @@ static void test_getty_hangup(int fd, const struct termios *saved)
         /* getty resets the line before its banner, so it is hung up once getty
          * waits in its read.
          */
-        check(tty_reader_parked(pid, fd, 5000), "getty reads the line", NULL);
-        check(tcsetattr(fd, TCSANOW, &hung) == 0, "getty set B0", NULL);
+        check(tty_reader_parked(pid, fd, STDIN_FILENO, 5000), "getty reads the line", NULL);
+        rc = tcsetattr(fd, TCSANOW, &hung);
+        /* Quiet until getty has reported the hangup: both print here. */
         sleep_ms(2250);
+        check(rc == 0, "getty set B0", NULL);
         check(kill(pid, SIGKILL) == 0, "getty waits on hung-up line", NULL);
         waitpid(pid, &status, 0);
     }
@@ -345,35 +374,6 @@ static pid_t tty_program(const char *name, int tty, int *output)
     return pid;
 }
 
-/* Wait, for ms at most, until the first thread of pid is reply blocked on the
- * server behind tty through its standard input: parked in a read of the line,
- * so bytes injected from now on reach a reader that already waits for them.
- */
-static int tty_reader_parked(pid_t pid, int tty, long ms)
-{
-    struct _server_info si;
-    char path[32];
-    int found = 0, fd;
-
-    if (connect_server_info(0, (uint64_t) tty, &si) != tty)
-        return 0;
-    snprintf(path, sizeof path, "/proc/%d", (int) pid);
-    if ((fd = open(path, O_RDONLY)) < 0)
-        return 0;
-    for (; ms > 0 && !found; ms -= 10) {
-        procfs_status st = {.tid = 1};
-
-        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK || st.tid != 1)
-            break;
-        found = st.state == STATE_REPLY && st.blocked.connect.coid == STDIN_FILENO &&
-                st.blocked.connect.pid == si.pid && st.blocked.connect.chid == si.chid;
-        if (!found)
-            sleep_ms(10);
-    }
-    close(fd);
-    return found;
-}
-
 /* Read from out into data until it holds want bytes, end of file, or ms pass.
  * Returns the bytes held; *eof is set once read returns 0.
  */
@@ -424,7 +424,7 @@ static void tty_cat(int fd, void (*inject_byte)(int))
         test_fail("spawn terminal cat", strerror(errno));
         return;
     }
-    if (!tty_reader_parked(pid, fd, 5000))
+    if (!tty_reader_parked(pid, fd, STDIN_FILENO, 5000))
         phase = "cat not parked in its first read within 5 s";
     if (!phase) {
         static const char line[] = "abc\004";
@@ -434,7 +434,7 @@ static void tty_cat(int fd, void (*inject_byte)(int))
         if (used != 3 || eof || memcmp(data, "abc", 3))
             phase = "abc^D did not give abc within 10 s";
     }
-    if (!phase && !tty_reader_parked(pid, fd, 5000))
+    if (!phase && !tty_reader_parked(pid, fd, STDIN_FILENO, 5000))
         phase = "cat not parked in its second read within 5 s";
     if (!phase) {
         inject_byte(004);

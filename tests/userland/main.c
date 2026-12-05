@@ -76,6 +76,7 @@ static const struct test_suite test_suites[] = {
     TEST_SUITE(gauges),
     TEST_SUITE_NAMED("kill-busy", kill_busy),
     TEST_SUITE_NAMED("yield-steal", yield_steal),
+    TEST_SUITE_NAMED("tty-owner", tty_owner),
 #undef TEST_SUITE_NAMED
 #undef TEST_SUITE
 };
@@ -2290,6 +2291,9 @@ int main(int argc, char *argv[])
     }
     if (argc == 3 && !strcmp(argv[1], "--sticky-reload-child"))
         return sticky_reload_child(argv[2]);
+    int role = tty_owner_role(argc, argv);
+    if (role >= 0)
+        return role;
     if (argc == 2 && !strcmp(argv[1], "--pgrp-tty-other"))
         return pgrp_tty_other();
     if (argc == 2 && !strcmp(argv[1], "--pgrp-debug-access"))
@@ -2333,6 +2337,7 @@ int main(int argc, char *argv[])
     if (argc == 2 && !strcmp(argv[1], "--console-poll")) {
         printf("=== RTMux Console Poll Test ===\n\n");
         test_console_poll();
+        test_tty_session("/dev/text", console_inject);
         return finish(1);
     }
     if (argc == 2 && !strcmp(argv[1], "--signal-priority")) {
@@ -2345,6 +2350,7 @@ int main(int argc, char *argv[])
         printf("=== RTMux Serial Unblock Test ===\n\n");
         test_serial_unblock();
         test_serial_poll();
+        test_tty_session("/dev/ser1", serial_inject);
         return finish(1);
     }
     if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--spawn-storm")) {

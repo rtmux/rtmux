@@ -8,7 +8,9 @@
  * drives the _IO_NOTIFY handler: readiness is level-sensitive, an arm is woken
  * once by input, a repeated entry asking for nothing keeps it, and a close
  * drops it. The shared notification lists (lib/libc/ioserv/notify-list.c) are
- * linked in.
+ * linked in. Last, who may read or control the line: only roottask names the
+ * holder, a new generation ends the parked read and what older opens could do,
+ * and every control call is checked.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -101,22 +103,55 @@ int msg_info(int rcvid, struct _msg_info *info)
     return 0;
 }
 
+static int error_rcvid = -1;
+static int error_code;
+
 int msg_error(int rcvid, int err)
 {
-    (void) rcvid;
-    (void) err;
+    error_rcvid = rcvid;
+    error_code = err;
+    return 0;
+}
+
+/* Not reached: the one _IO_OPENFD driven here is refused. */
+int ioserv_open_bind(ioserv_context_t *ctp,
+                     IOSERV_OCB_T *ocb,
+                     const ioserv_ops_t *io_ops)
+{
+    (void) ctp;
+    (void) ocb;
+    (void) io_ops;
+    return -1;
+}
+
+static uid_t client_uid; /* the effective uid of whoever sends */
+
+int connect_client_info(int scoid, struct _client_info *info, int ngroups)
+{
+    (void) scoid;
+    (void) ngroups;
+    memset(info, 0, sizeof *info);
+    info->cred.euid = client_uid;
     return 0;
 }
 
 /* The job-control query goes to roottask; no session is bound in this test, so
- * the stub answers like a roottask with nothing to report.
+ * the stub answers like a roottask with nothing to report, or with the error in
+ * jobctl_error.
  */
+static int jobctl_error;
+
 int msg_sendnc(int coid, const void *smsg, size_t sbytes, void *rmsg, size_t rbytes)
 {
     (void) coid;
     (void) smsg;
     (void) sbytes;
-    memset(rmsg, 0, rbytes);
+    if (jobctl_error) {
+        errno = jobctl_error;
+        return -1;
+    }
+    if (rmsg)
+        memset(rmsg, 0, rbytes);
     return 0;
 }
 
@@ -285,6 +320,147 @@ static void park_reader(void)
     pending_coid = 3;
 }
 
+/* One devctl of cmd through ocb from process pid, carrying size bytes of data.
+ */
+static int control(pid_t pid,
+                   void *ocb,
+                   unsigned cmd,
+                   const void *data,
+                   size_t size)
+{
+    static union {
+        io_devctl_t msg;
+        char bytes[256];
+    } u;
+    ioserv_context_t ctp;
+
+    memset(&ctp, 0, sizeof ctp);
+    memset(&u, 0, sizeof u);
+    ctp.rcvid = 30;
+    ctp.info.scoid = 7;
+    ctp.info.coid = 3;
+    ctp.info.pid = pid;
+    ctp.size = (int) (sizeof u.msg + size);
+    u.msg.i.devctl_cmd = cmd;
+    u.msg.i.nbytes = (int32_t) size;
+    memcpy(&u.msg + 1, data, size);
+    return ser_devctl(&ctp, &u.msg, ocb);
+}
+
+static void test_owner(void)
+{
+    void *old = ioserv_tty_ocb(_IO_FLAG_RD | _IO_FLAG_WR, 0);
+    void *now = ioserv_tty_ocb(_IO_FLAG_RD | _IO_FLAG_WR, 2);
+    struct tty_owner user = {.uid = 1000, .gid = 1000};
+    struct tty_owner next = {.uid = 1000, .gid = 1000, .gen = 2};
+    struct termios t = ser_termios;
+    int queue = TCIFLUSH;
+    io_openfd_t openfd;
+    ioserv_context_t ctp;
+    unsigned sat;
+
+    /* Only roottask says who holds the line. */
+    client_uid = 0;
+    assert(control(ROOTTASK_PID + 100, old, DEVCTL_TTY_SET_OWNER, &user,
+                   sizeof user) == EPERM);
+    assert(ser_owner.uid == 0);
+    (void) control(ROOTTASK_PID, old, DEVCTL_TTY_SET_OWNER, &user, sizeof user);
+    assert(ser_owner.uid == 1000);
+
+    /* Another user is refused every control call, the holder none. */
+    client_uid = 1001;
+    assert(control(100, old, DEVCTL_TTY_SET_ATTR, &t, sizeof t) == EPERM);
+    assert(control(100, old, DEVCTL_TTY_SET_ATTR_DRAIN, &t, sizeof t) == EPERM);
+    assert(control(100, old, DEVCTL_TTY_SET_ATTR_FLUSH, &t, sizeof t) == EPERM);
+    assert(control(100, old, DEVCTL_TTY_FLUSH, &queue, sizeof queue) == EPERM);
+    assert(control(100, old, DEVCTL_TTY_FLOW, &queue, sizeof queue) == EPERM);
+    assert(control(100, old, DEVCTL_TTY_SENDBREAK, &queue, sizeof queue) ==
+           EPERM);
+    client_uid = 1000;
+    assert(control(100, old, DEVCTL_TTY_FLUSH, &queue, sizeof queue) != EPERM);
+
+    /* A new generation answers the parked read, drops unread input and wakes the
+     * armed poller; the old open can do nothing more, even for the same user.
+     */
+    serial_flush_input();
+    assert(notify(20, 3, _NOTIFY_ACTION_CONDARM, _NOTIFY_COND_INPUT, &sat) ==
+           EAGAIN);
+    park_reader();
+    client_uid = 1000; /* the parked reader's */
+    pending_ocb = old;
+    error_rcvid = -1;
+    deliver_rcvid = -1;
+    (void) control(ROOTTASK_PID, old, DEVCTL_TTY_SET_OWNER, &next, sizeof next);
+    assert(pending_rcvid == -1 && error_rcvid == 42 && error_code == EIO);
+    assert(deliver_rcvid == 20);
+    assert(control(100, old, DEVCTL_TTY_SET_ATTR, &t, sizeof t) == EIO);
+    assert(control(100, old, DEVCTL_TTY_FLUSH, &queue, sizeof queue) == EIO);
+    assert(control(100, now, DEVCTL_TTY_FLUSH, &queue, sizeof queue) != EIO);
+    /* notify() polls through a generation 0 open: a read of it would be
+     * refused at once, so it is ready.
+     */
+    assert(notify(21, 3, _NOTIFY_ACTION_CONDARM, _NOTIFY_COND_INPUT, &sat) !=
+               EAGAIN &&
+           (sat & _NOTIFY_COND_INPUT));
+
+    /* Nor can it be made new through _IO_OPENFD. */
+    memset(&ctp, 0, sizeof ctp);
+    memset(&openfd, 0, sizeof openfd);
+    openfd.i.ioflag = _IO_FLAG_RD;
+    openfd.i.xtype = _IO_OPENFD_NONE;
+    assert(ser_openfd(&ctp, &openfd, old) == EIO);
+    ctp.info.pid = ROOTTASK_PID; /* binding a session with it */
+    assert(ser_openfd(&ctp, &openfd, old) == EIO);
+
+    /* A parked reader who is no longer permitted is answered on a change of
+     * holder within one generation too.
+     */
+    park_reader();
+    client_uid = 1000; /* the parked reader's */
+    pending_ocb = now;
+    user.uid = 1001;
+    (void) control(ROOTTASK_PID, now, DEVCTL_TTY_SET_OWNER, &user, sizeof user);
+    assert(pending_rcvid == -1 && error_code == EACCES);
+
+    /* A reader that changes user while parked gets nothing typed afterwards. */
+    client_uid = 1001;
+    park_reader();
+    pending_ocb = now;
+    client_uid = 1002;
+    error_code = 0;
+    reply_calls = 0;
+    rx_next = 's';
+    rx_notification_handler(NULL, 0, 0, NULL);
+    assert(pending_rcvid == -1 && error_code == EACCES && reply_calls == 0);
+    assert(ser_input.head != ser_input.tail);
+    serial_flush_input();
+
+    /* A new open for reading from an old one is checked, unless roottask binds
+     * the line with it, which may add writing to a read-only open.
+     */
+    openfd.i.ioflag = _IO_FLAG_RD;
+    memset(&ctp, 0, sizeof ctp);
+    ctp.info.pid = 100;
+    assert(ser_openfd(&ctp, &openfd, now) == EACCES);
+    openfd.i.ioflag = _IO_FLAG_RD | _IO_FLAG_WR;
+    assert(ser_openfd(&ctp, &openfd, ioserv_tty_ocb(_IO_FLAG_RD, 2)) == EACCES);
+    ctp.info.pid = ROOTTASK_PID;
+    client_uid = 0;
+    assert(ser_openfd(&ctp, &openfd, ioserv_tty_ocb(_IO_FLAG_RD, 2)) != EACCES);
+    assert(ser_openfd(&ctp, &openfd, ioserv_tty_ocb(_IO_FLAG_WR, 2)) == EACCES);
+
+    /* A signal key that finds no session yet, as before roottask has finished a
+     * binding, leaves the line claimed for it.
+     */
+    ser_sid = 7;
+    ser_termios.c_lflag |= ISIG;
+    jobctl_error = ESRCH;
+    assert(ser_signal_char(ser_termios.c_cc[VINTR]));
+    assert(ser_sid == 7);
+    jobctl_error = 0;
+    ser_sid = 0;
+}
+
 int main(void)
 {
     assert(ser_create_read_timer() == 0);
@@ -319,6 +495,7 @@ int main(void)
     assert(ser_input.head == ser_input.tail);
 
     test_notify();
+    test_owner();
 
     printf("serial-reply: ok\n");
     return 0;

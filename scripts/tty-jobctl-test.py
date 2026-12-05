@@ -11,6 +11,7 @@ console, and drives the shell with the terminal's control bytes.
     /dev/text, a process it leaves behind can do nothing with the console after
     logout, and the next login finds cooked settings
   - a login that cannot take the terminal ends without a shell
+  - the shell init falls back to when getty ends has the console
 
 Build first, then run:  make -j && python3 scripts/tty-jobctl-test.py
 Exit status is nonzero if any check fails.
@@ -85,9 +86,10 @@ def login_sessions(q, c):
          "login's session (%s) is not getty's (%s)" % (login, getty))
     say(q, "syscall_testing --tty-console-left-over &\r")
     c.ok(q.expect(b"tty-left-over: waiting", 20), "a process is left behind")
-    run(q, "stty -isig -echo")
+    run(q, "stty -isig -echo -icanon")
     mark = q.mark()
-    say(q, "exit\r")
+    # What is typed ahead of the logout must not reach the next login prompt.
+    say(q, "exit\rzzzz")
     c.ok(q.expect(b"login: ", 20), "logout returns to getty again")
     q.pos = mark
     c.ok(q.expect(b"tty-left-over: PASS", 20),
@@ -96,7 +98,9 @@ def login_sessions(q, c):
     # getty has the line back: an empty name draws a new prompt.
     time.sleep(1.0)
     say(q, "\r")
-    if not c.ok(q.expect(b"login: ", 10), "getty still reads the console"):
+    if not c.ok(q.expect(b"login: ", 10) and
+                b"Password" not in q.slice(mark),
+                "getty reads the console, and nothing typed ahead of it"):
         return
     if not log_in(q, c, b"root", b"RTMux", PROMPT):
         return
@@ -117,6 +121,43 @@ def login_sessions(q, c):
     c.ok(q.expect(b"tty-held-login: status 1", 20), "and ends without a shell")
     c.ok(q.expect(PROMPT, 10), "the first shell keeps the console")
 
+
+
+def fallback_shell(q, c):
+    print("== init's fallback shell takes the console again ==")
+    out = run(q, "ps")
+    getty = None
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) >= 8 and fields[-1].endswith(b"getty"):
+            getty = fields[0].decode()
+    if not c.ok(getty is not None, "ps shows getty"):
+        return
+    # getty dies under a login that still holds the console, and that left it
+    # without signal keys.
+    mine = re.search(rb"shell-(\d+)", run(q, "echo shell-$$"))
+    run(q, "stty -isig")
+    say(q, "kill -9 %s\r" % getty)
+    if not c.ok(q.expect(b"Use 'shutdown' to power off.", 30),
+                "init falls back to a shell"):
+        return
+    # The login's shell may answer until init has taken the console from it.
+    theirs = None
+    end = time.time() + 60
+    while mine and time.time() < end:
+        time.sleep(3.0)
+        theirs = re.search(rb"alive-42-(\d+)",
+                           run(q, "echo alive-$((6*7))-$$"))
+        if theirs and theirs.group(1) != mine.group(1):
+            break
+    c.ok(theirs is not None, "a shell reads the console")
+    c.ok(bool(mine and theirs and mine.group(1) != theirs.group(1)),
+         "it is not the login's shell")
+    say(q, "sleep 100\r")
+    time.sleep(1.0)
+    say(q, b"\x03")
+    ok, dt = timed_prompt(q, 10)
+    c.ok(ok, "and has it as its terminal: ^C ends its foreground job")
 
 
 def main():
@@ -169,6 +210,7 @@ def main():
 
         q.prompt = PROMPT
         login_sessions(q, c)
+        fallback_shell(q, c)
     finally:
         if os.environ.get("TTY_DEBUG"):
             print(q.slice(0).decode(errors="replace")[-200000:])

@@ -49,6 +49,34 @@ In noncanonical mode reads use the terminal's VMIN and VTIME settings.
 The serial server arms a timer for a pending read. The polled console
 checks the same monotonic deadline when it samples input.
 
+A terminal has one holder: root, until a session takes it as its controlling
+terminal, and then that session leader's user. The device is mode 0620 and
+owned by the holder. Anybody who can open it for writing may write; only root
+and the holder may open it for reading, by its own name or as `/dev/tty`, read
+it, or change it (`tcsetattr`, `tcflush`, `tcflow`, `tcsendbreak`), and every
+such call is checked, so a descriptor passed on to another user gains nothing.
+A read left waiting is checked again when input arrives, against the credentials
+its process has then. A read open or a read is refused with `EACCES`, a control
+call with `EPERM`.
+
+The binding ends when the session leader exits, when root takes the line away,
+or when the holder detaches it. The line goes back to root, and unless root
+itself let its own terminal go, it moves to a new generation: what was open on
+it before can still be written to, but reads and control calls fail with `EIO`,
+a read left waiting ends that way, and unread input is dropped. When the leader
+exits, the foreground group also gets `SIGHUP` and `SIGCONT`. roottask tells
+the terminal server who holds a line (`DEVCTL_TTY_SET_OWNER`), and the server
+accepts that from roottask alone. The line changes after the rest of an exiting
+leader's cleanup, so a wait for the leader can return first; taking the line
+from such a session, as `getty` does next, hangs it up the same way.
+
+`getty` keeps no controlling terminal. Before each prompt it has roottask take
+the line from whichever session holds it, opens it anew, restores the cooked
+settings and discards typed-ahead input. It starts `login` in a new session,
+and `login` takes the line as the user's once it has dropped to that user; if
+it cannot, it ends without starting a shell. Should `getty` end, `init` takes
+the console back the same way (`getty -r`) before its fallback shell opens it.
+
 **LKL domains.** Optional `lkl-fsd` and `lkl-netd` servers run the Linux Kernel
 Library in user mode to reuse Linux ext4 and TCP/IP. Clients never call LKL
 directly; the kernel stays outside the Linux domain

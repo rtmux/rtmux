@@ -438,7 +438,9 @@ STUB_OVERRIDES = {
         "terminal a DEVCTL_TTY_FLUSH devctl discards pending input for "
         "TCIFLUSH/TCIOFLUSH (roottask /dev/text drains the console, the serial "
         "driver clears its cooked+raw buffers).  TCOFLUSH is a successful no-op "
-        "since terminal output is transmitted synchronously (no queued output)",
+        "since terminal output is transmitted synchronously (no queued output). "
+        "Only root and the terminal's holder may flush (EPERM, or EIO on an "
+        "open from an ended session)",
     ),
     "tcdrain": (
         "implemented",
@@ -456,7 +458,8 @@ STUB_OVERRIDES = {
         "TCION issue DEVCTL_TTY_FLOW and transmit the terminal VSTOP/VSTART "
         "characters; TCOOFF/TCOON issue DEVCTL_TTY_FLOW and succeed as no-ops "
         "on RTMux's synchronous terminals because there is no queued terminal "
-        "output to suspend",
+        "output to suspend.  Only root and the terminal's holder may do either "
+        "(EPERM, or EIO on an open from an ended session)",
     ),
     "tcsendbreak": (
         "implemented",
@@ -465,7 +468,9 @@ STUB_OVERRIDES = {
         "a terminal that is not an async serial line takes no action and "
         "succeeds — the roottask /dev/text SBI console does exactly that; the "
         "8250 UART asserts a real LCR break for an implementation-defined "
-        "interval, while the SiFive UART (no break-control bit) reports ENOSYS",
+        "interval, while the SiFive UART (no break-control bit) reports ENOSYS. "
+        "Only root and the terminal's holder may send one (EPERM, or EIO on an "
+        "open from an ended session)",
     ),
     "fsync": (
         "implemented",

@@ -128,7 +128,7 @@ static int jc_signal_group(pid_t pgrp, pid_t sid, int signo, pid_t sender)
     return n;
 }
 
-/* proc_jobctl_hangup — the session led by sid lost its terminal when its leader
+/* proc_jobctl_hangup: the session led by sid lost its terminal when its leader
  * ended: send its foreground group fg SIGHUP, and SIGCONT so that a stopped
  * member gets to act on it.
  */

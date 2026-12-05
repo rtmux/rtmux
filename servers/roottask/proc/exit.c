@@ -471,6 +471,7 @@ int proc_terminate(message_context_t *ctp,
 {
     pid_t pid = ctp->msg->notification.value.sival_int;
     process_t *prp;
+    session_t *leads;
     int woke = 0;
 
     /* Accept PROC_CODE_TERM from two trusted sources:
@@ -562,14 +563,6 @@ int proc_terminate(message_context_t *ctp,
 
     root_trace("proc_terminate: pid=%d abnormal cleanup\n", pid);
 
-    /* A session leader takes the session's terminal with it, ahead of the rest
-     * of the cleanup. That takes other processes' locks, so this one's is
-     * dropped; the slot stays the process's while its cleanup is under way.
-     */
-    root_proc_unlock(pid);
-    proc_session_leader_exit(pid);
-    (void) root_proc_lock(pid);
-
     /* An exit the kernel began (a fault, DESTROYALL) is marked here too, before
      * the unmap below waits for the address-space lock: a MAP still zeroing
      * pages for the process then stops (pq_zero) instead of holding it.
@@ -658,6 +651,9 @@ int proc_terminate(message_context_t *ctp,
     }
     root_proc_unlock(pid);
 
+    /* Held now, while the slot is surely the process's, for the end. */
+    leads = proc_session_leader_link(pid);
+
     while (process_shutdown(prp, 0) == -1 && errno == EAGAIN)
         ;
 
@@ -731,6 +727,10 @@ int proc_terminate(message_context_t *ctp,
         root_proc_unlock(pid);
     }
     proc_terminate_reap(pid, woke > 0);
+
+    /* A session leader takes the session's terminal with it. */
+    if (leads)
+        proc_session_leader_hangup(leads, pid);
     root_trace("proc_terminate: pid=%d cleanup done\n", pid);
     return 0;
 }
