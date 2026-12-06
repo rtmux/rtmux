@@ -172,17 +172,6 @@ int kdecl ksys_thread_destroy(thread_t *act,
     }
 
 
-    if ((int) kap->priority > 0 && (int) kap->priority <= NUM_PRI - 1) {
-        prp->terming_priority = (uint8_t) kap->priority;
-    } else {
-        /* What the thread would pass to a thread it created: its client's
-         * priority while it serves a request, else its base. Not act->priority:
-         * a notification or PI loan the thread holds would outlive it here, on
-         * every notice the process's teardown sends.
-         */
-        prp->terming_priority = (uint8_t) thread_inherit_prio(act);
-    }
-
     /* Verify the target thread exists. */
     if (kap->tid != -1) {
         inject_exit_begin(prp);
@@ -192,6 +181,22 @@ int kdecl ksys_thread_destroy(thread_t *act,
         if (!thp) {
             kspinlock_unlock(&prp->vec_slock);
             return ESRCH;
+        }
+
+        /* An explicit termination priority is held to SchedSet's privilege
+         * rule, as teardown notices lend it to their receivers; one that is
+         * refused counts as none, so the exit itself never fails. The default
+         * is what the thread would pass to a thread it created: its client's
+         * priority while it serves a request, else its base. Not act->priority:
+         * a notification or PI loan the thread holds would outlive it here, on
+         * every notice the process's teardown sends.
+         */
+        if (kap->priority > 0 && kap->priority < NUM_PRI &&
+            ((prp->priv_caps & RTMUX_PRIV_CAP_SCHED) ||
+             (unsigned) kap->priority < kopt.priv_prio)) {
+            prp->terming_priority = (uint8_t) kap->priority;
+        } else {
+            prp->terming_priority = (uint8_t) thread_inherit_prio(act);
         }
 
         /* A single thread exit may result in the last thread going away in

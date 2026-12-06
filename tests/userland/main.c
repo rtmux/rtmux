@@ -1424,6 +1424,8 @@ int main(int argc, char *argv[])
         return disconnect_child(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--client-info-child"))
         return client_info_child(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "--client-destroy-child"))
+        return client_destroy_child(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--client-loan-child"))
         return client_loan_child(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--long-send-child"))

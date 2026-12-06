@@ -1411,8 +1411,9 @@ received it, which ran above the task until its next receive. A process's
 termination priority is now the one its first thread inherits from the spawner
 (`kernel/thread/lifecycle.c`), and a thread that exits leaves there what it
 would pass to a new thread, not a notification or PI loan it holds
-(`kernel/sched/thread.c`). The notifications suite's two `disconnect notice`
-priority cases check one each.
+(`kernel/sched/thread.c`). The notifications suite's three `disconnect notice`
+priority cases check the spawner's, the loan on exit, and the priorities
+ThreadDestroy refuses to store.
 
 Open: a libc pool worker still keeps as its base the priority of the client
 whose request grew the pool. Until it exits it serves everyone at no less than
