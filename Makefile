@@ -223,6 +223,8 @@ ifeq ($(CONFIG_LKL_SERVERS),y)
 endif
 	$(Q)$(MAKE) -C userland install
 	$(Q)$(MAKE) -C tests/userland install
+	$(msg) BINLIST $(INITRAMFS_DIR)/bin.list
+	$(Q)LC_ALL=C ls -A $(INITRAMFS_DIR)/bin > $(INITRAMFS_DIR)/bin.list
 ifeq ($(CONFIG_USR_IN_INITRAMFS),y)
 	$(msg) MKUSR $(INITRAMFS_DIR)/usr.romfs
 	$(Q)scripts/mkusr.sh -s $(or $(CONFIG_USR_ROMFS_SIZE),1) $(MKROMFS) \

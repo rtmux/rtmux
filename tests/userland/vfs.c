@@ -4293,6 +4293,270 @@ static void test_posix_readdir_r(void)
     (void) closedir(dp);
 }
 
+#define DIRLIST_MAX 256
+
+struct dirlist {
+    int count;
+    int bad_at; /* entries kept before a repeat or overflow, -1 if none */
+    char bad_name[NAME_MAX + 1];
+    char names[DIRLIST_MAX][NAME_MAX + 1];
+};
+
+/* Only the counts are reset: names past count are never read. */
+static void dirlist_reset(struct dirlist *l)
+{
+    l->count = 0;
+    l->bad_at = -1;
+}
+
+/* The first repeat, or a name past DIRLIST_MAX, ends the list. */
+static void dirlist_add(struct dirlist *l, const char *name)
+{
+    bool bad = l->count == DIRLIST_MAX;
+
+    if (l->bad_at >= 0)
+        return;
+    for (int i = 0; !bad && i < l->count; i++)
+        bad = !strcmp(l->names[i], name);
+    if (bad) {
+        l->bad_at = l->count;
+        (void) snprintf(l->bad_name, sizeof l->bad_name, "%s", name);
+        return;
+    }
+    (void) snprintf(l->names[l->count++], NAME_MAX + 1, "%s", name);
+}
+
+static void dirlist_why(const struct dirlist *l, char *buf, size_t size)
+{
+    snprintf(buf, size, "entry %d \"%.40s\" %s", l->bad_at, l->bad_name,
+             l->bad_at == DIRLIST_MAX ? "past the list" : "twice");
+}
+
+/* The first name in a that b lacks, or NULL. */
+static const char *dirlist_missing(const struct dirlist *a,
+                                   const struct dirlist *b)
+{
+    for (int i = 0; i < a->count; i++) {
+        int j = 0;
+
+        while (j < b->count && strcmp(a->names[i], b->names[j]))
+            j++;
+        if (j == b->count)
+            return a->names[i];
+    }
+    return NULL;
+}
+
+static bool dirlist_match(const struct dirlist *want,
+                          const struct dirlist *got,
+                          char *buf,
+                          size_t size)
+{
+    const char *name;
+
+    if (got->bad_at >= 0) {
+        dirlist_why(got, buf, size);
+        return false;
+    }
+    if ((name = dirlist_missing(want, got))) {
+        snprintf(buf, size, "no \"%.40s\"", name);
+        return false;
+    }
+    if ((name = dirlist_missing(got, want))) {
+        snprintf(buf, size, "extra \"%.40s\"", name);
+        return false;
+    }
+    return true;
+}
+
+/* Add each line of the file at path to l. Returns 0, or -1 with errno set. */
+static int dirlist_load(struct dirlist *l, const char *path)
+{
+    static char buf[4096];
+    size_t len = 0;
+    ssize_t n = 0;
+    int fd = open(path, O_RDONLY);
+
+    if (fd == -1)
+        return -1;
+    while (len < sizeof buf &&
+           (n = read(fd, buf + len, sizeof buf - len)) > 0)
+        len += (size_t) n;
+    (void) close(fd);
+    if (n < 0)
+        return -1;
+    if (len == sizeof buf) {
+        errno = EFBIG;
+        return -1;
+    }
+    buf[len] = '\0';
+    for (char *s = buf, *e; *s; s = e + 1) {
+        if (!(e = strchr(s, '\n'))) {
+            errno = EINVAL;
+            return -1;
+        }
+        *e = '\0';
+        dirlist_add(l, s);
+    }
+    return 0;
+}
+
+/* Read path with raw _IO_READ messages of nbytes each, adding every entry to
+ * l. Returns the number of non-empty replies, or -1 with errno set.
+ */
+static int dirlist_read(struct dirlist *l, const char *path, size_t nbytes)
+{
+    static char buf[512] __attribute__((aligned(8)));
+    const size_t hdr = offsetof(struct dirent, d_name);
+    struct _io_read rd = {.type = _IO_READ, .combine_len = sizeof rd};
+    int fd = open(path, O_RDONLY);
+    int replies = 0;
+    ssize_t n;
+
+    if (fd == -1)
+        return -1;
+    rd.nbytes = nbytes < sizeof buf ? nbytes : sizeof buf;
+    while ((n = msg_send(fd, &rd, sizeof rd, buf, rd.nbytes)) > 0) {
+        for (ssize_t off = 0; off < n;) {
+            const struct dirent *d = (const struct dirent *) (buf + off);
+            size_t left = (size_t) (n - off);
+            const char *nul;
+
+            /* The same record checks as readdir in iodir.c. */
+            if (left <= hdr || d->d_reclen <= hdr || d->d_reclen > left ||
+                (d->d_reclen < left &&
+                 d->d_reclen % _Alignof(struct dirent)) ||
+                !(nul = memchr(d->d_name, '\0', d->d_reclen - hdr)) ||
+                (d->d_namelen != nul - d->d_name &&
+                 d->d_namelen != nul - d->d_name + 1)) {
+                n = -1;
+                errno = EIO;
+                break;
+            }
+            dirlist_add(l, d->d_name);
+            off += d->d_reclen;
+        }
+        if (n < 0 || ++replies > 4 * DIRLIST_MAX)
+            break;
+    }
+    if (n != 0) {
+        int err = n < 0 ? errno : ELOOP;
+
+        (void) close(fd);
+        errno = err;
+        return -1;
+    }
+    (void) close(fd);
+    return replies;
+}
+
+/* /bin.list holds the names the build put in /bin. One read in raw 300-byte
+ * replies and eight readdir listings, which cut the entries at other places,
+ * must each hold exactly those names. The eight laps are only a smoke check
+ * for overrunning roottask's receive buffer: that corrupted roottask's heap
+ * and took a few listings to crash it, so they catch it by chance. Catching
+ * every overrun takes calling the handler on the host with a guard after the
+ * buffer.
+ */
+static void test_posix_readdir_bin_intact(void)
+{
+    static const char raw[] = "readdir /bin in 300-byte replies matches list";
+    static const char laps[] = "readdir /bin repeated matches list";
+    static struct dirlist want, got;
+    char detail[128];
+    bool ok;
+    int replies, err;
+
+    dirlist_reset(&want);
+    ok = false;
+    if (dirlist_load(&want, "/bin.list") < 0)
+        snprintf(detail, sizeof detail, "/bin.list: %s", strerror(errno));
+    else if (want.bad_at >= 0)
+        dirlist_why(&want, detail, sizeof detail);
+    else if (want.count == 0)
+        snprintf(detail, sizeof detail, "/bin.list is empty");
+    else
+        ok = true;
+    if (!ok) {
+        test_fail(raw, detail);
+        test_fail(laps, detail);
+        return;
+    }
+
+    dirlist_reset(&got);
+    replies = dirlist_read(&got, "/bin", 300);
+    ok = false;
+    if (replies < 0)
+        snprintf(detail, sizeof detail, "errno %d after %d names", errno,
+                 got.count);
+    else if (replies < 2)
+        snprintf(detail, sizeof detail, "%d replies", replies);
+    else
+        ok = dirlist_match(&want, &got, detail, sizeof detail);
+    check(ok, raw, detail);
+
+    for (int lap = 0; lap < 8; lap++) {
+        DIR *dp = opendir("/bin");
+        struct dirent *d;
+        size_t k;
+
+        if (!dp) {
+            test_fail(laps, strerror(errno));
+            return;
+        }
+        /* NULL also ends a failed readdir; errno tells the two apart, and
+         * dirlist_add may change it, so clear it before each call.
+         */
+        dirlist_reset(&got);
+        err = 0;
+        while (got.bad_at < 0) {
+            errno = 0;
+            d = readdir(dp);
+            if (!d) {
+                err = errno;
+                break;
+            }
+            dirlist_add(&got, d->d_name);
+        }
+        (void) closedir(dp);
+        k = (size_t) snprintf(detail, sizeof detail, "lap %d: ", lap);
+        if (err) {
+            snprintf(detail + k, sizeof detail - k,
+                     "readdir errno %d after %d names", err, got.count);
+            test_fail(laps, detail);
+            return;
+        }
+        if (!dirlist_match(&want, &got, detail + k, sizeof detail - k)) {
+            test_fail(laps, detail);
+            return;
+        }
+    }
+    test_ok(laps);
+}
+
+/* A read with no room for the next entry fails with EINVAL: a zero-byte reply
+ * would read as the end of the directory and drop the rest.
+ */
+static void test_posix_readdir_small_read(void)
+{
+    static const char *const dirs[] = {"/bin", "/sys"};
+
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        static struct dirlist l;
+        char name[64];
+        char detail[64];
+        int replies, err;
+
+        dirlist_reset(&l);
+        replies = dirlist_read(&l, dirs[i], 16);
+        err = replies < 0 ? errno : 0;
+        snprintf(name, sizeof name, "readdir %s with 16 bytes fails EINVAL",
+                 dirs[i]);
+        snprintf(detail, sizeof detail, "%d replies, errno %d", replies, err);
+        check(replies == -1 && err == EINVAL && l.count == 0, name, detail);
+    }
+}
+
 /* rand_r is reentrant (the caller owns the seed): equal seeds give equal
  * sequences, the seed advances, and results stay within [0, RAND_MAX].
  */
@@ -14372,6 +14636,8 @@ void test_vfs(void)
     test_posix_lstat();
     test_posix_rewinddir();
     test_posix_readdir_r();
+    test_posix_readdir_bin_intact();
+    test_posix_readdir_small_read();
     test_posix_rand_r();
     test_posix_isatty();
     test_posix__exit();

@@ -510,6 +510,7 @@ struct readdir_ctx {
     int skip;           /* entries to skip (for offset) */
     const char *prefix; /* directory prefix filter */
     int prefix_len;
+    bool full; /* an entry did not fit: it and the rest go in the next read */
 };
 
 static void readdir_cb(const cpio_file_info_t *info, void *user_data)
@@ -517,13 +518,15 @@ static void readdir_cb(const cpio_file_info_t *info, void *user_data)
     struct readdir_ctx *ctx = user_data;
     const char *name = info->filename;
 
+    if (ctx->full)
+        return;
+
     /* Filter: only entries under the directory prefix */
     if (ctx->prefix_len > 0) {
-        if (strncmp(name, ctx->prefix, (size_t) ctx->prefix_len) != 0)
+        if (strncmp(name, ctx->prefix, (size_t) ctx->prefix_len) != 0 ||
+            name[ctx->prefix_len] != '/')
             return;
-        name += ctx->prefix_len;
-        if (name[0] == '/')
-            name++;
+        name += ctx->prefix_len + 1;
     }
 
     /* Skip empty names and subdirectory entries (containing '/') */
@@ -541,8 +544,10 @@ static void readdir_cb(const cpio_file_info_t *info, void *user_data)
     size_t reclen = offsetof(struct dirent, d_name) + strlen(name) + 1;
     reclen = lib_align_up_size(reclen, 8);
 
-    if (ctx->used_bytes + reclen > ctx->max_bytes)
+    if (ctx->used_bytes + reclen > ctx->max_bytes) {
+        ctx->full = true;
         return;
+    }
 
     struct dirent *dp = (struct dirent *) ((char *) ctx->dp + ctx->used_bytes);
     dp->d_ino = cpiofs_inode(info->data);
@@ -566,7 +571,7 @@ static int cpiofs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
     struct readdir_ctx ctx = {
         .ctp = ctp,
         .dp = dp,
-        .max_bytes = msg->i.nbytes,
+        .max_bytes = min((size_t) msg->i.nbytes, ioserv_msg_room(ctp)),
         .used_bytes = 0,
         .entry_idx = 0,
         .skip = (int) ocb->pos,
@@ -575,6 +580,8 @@ static int cpiofs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
     };
 
     cpio_iterate(cpio_base, cpio_size, readdir_cb, &ctx);
+    if (ctx.full && ctx.used_bytes == 0)
+        return EINVAL;
 
     /* Update position for next readdir call */
     ocb->pos = ctx.entry_idx;

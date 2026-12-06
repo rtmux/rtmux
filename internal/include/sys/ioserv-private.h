@@ -75,6 +75,15 @@ typedef struct _ioserv_context {
     iov_t iov[1];
 } ioserv_context_t;
 
+/* Bytes from msg to the end of the receive buffer: the most a handler can
+ * build in place at msg. Within a combined message msg sits ctp->offset bytes
+ * in, and the I/O handler dispatches only an offset below the received length.
+ */
+static inline size_t ioserv_msg_room(const ioserv_context_t *ctp)
+{
+    return ctp->msg_max_size - (unsigned) ctp->offset;
+}
+
 #ifndef IOSERV_HANDLE_T
 #define IOSERV_HANDLE_T void
 #endif
