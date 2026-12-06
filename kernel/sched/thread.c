@@ -175,7 +175,12 @@ int kdecl ksys_thread_destroy(thread_t *act,
     if ((int) kap->priority > 0 && (int) kap->priority <= NUM_PRI - 1) {
         prp->terming_priority = (uint8_t) kap->priority;
     } else {
-        prp->terming_priority = act->priority;
+        /* What the thread would pass to a thread it created: its client's
+         * priority while it serves a request, else its base. Not act->priority:
+         * a notification or PI loan the thread holds would outlive it here, on
+         * every notice the process's teardown sends.
+         */
+        prp->terming_priority = (uint8_t) thread_inherit_prio(act);
     }
 
     /* Verify the target thread exists. */

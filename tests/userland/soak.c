@@ -55,9 +55,9 @@
  * lateness line gives the distribution. qemu-regress.sh now runs the soak on
  * QEMU's instruction-count clock, where an 8-lap soak's worst wake was 24.6 ms,
  * since on the host's clock a translation-cache flush or a busy runner stops
- * the guest for hundreds of milliseconds. The threshold was left where it was;
- * one hosted run on that clock still woke the task 460 ms late, and its cause
- * is open (docs/rt-budgets.md).
+ * the guest for hundreds of milliseconds. The threshold was left where it was.
+ * A 460 ms wake on that clock came from a priority above the task's; one way a
+ * thread can still run above it is open (docs/rt-budgets.md, "Open:").
  */
 #define SOAK_BUDGET_NS 115000000L
 
