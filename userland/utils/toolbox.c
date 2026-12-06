@@ -154,6 +154,7 @@ static const struct toolbox_applet applets[] = {
      "SITE | site-watch-spin SITE | site-watch imto-disarm | disarm-imto | "
      "imto-arm-is PID | "
      "imto-disarmed | check-stall-arm SITE | check-snapshot | alloc-status | "
+     "defer-exit | exit-status PID | "
      "fail-sched-set PID COUNT | sched-set-status | "
      "sched-set-displaced MIN | stall-lock PID MS | "
      "stall-lock-early PID MS | stall-lock-propagated PID MS | "
@@ -4419,6 +4420,33 @@ static int applet_inject(int argc, char **argv)
             printf("manip-partial=%d\n", rc);
         return rc >= 0 && (unsigned long) rc >= strtoul(argv[2], NULL, 0) ? 0
                                                                           : 3;
+    } else if (argc == 2 && !strcmp(argv[1], "defer-exit")) {
+        struct timespec start, now, delay = {.tv_nsec = 1000000L};
+
+        /* Exit only after the system thread has retired. A timeout is a fixture
+         * failure, distinct from an exit that fails to reach the second pass.
+         */
+        if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
+            return 1;
+        do {
+            rc = inject_call(INJECT_OP_DEFER_EXIT, 0, 0);
+            if (rc == -ENOTSUP)
+                return 77;
+            if (rc < 0)
+                return 1;
+            if (rc == 1)
+                return 0;
+            (void) nanosleep(&delay, NULL);
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+                return 1;
+        } while ((now.tv_sec - start.tv_sec) * 1000L +
+                     (now.tv_nsec - start.tv_nsec) / 1000000L <
+                 5000);
+        fprintf(stderr, "inject: system thread retirement timed out\n");
+        return 78;
+    } else if (argc == 3 && !strcmp(argv[1], "exit-status")) {
+        rc = inject_call(INJECT_OP_EXIT_STATUS, strtoul(argv[2], NULL, 0), 0);
+        return rc == 1 ? 0 : rc == 2 ? 2 : 1;
     } else if ((argc == 2 || argc == 3) && !strcmp(argv[1], "alloc-status")) {
         /* With "consumed", also exit nonzero until an armed injection fired. */
         rc = inject_call(INJECT_OP_ALLOC_STATUS, 0, 0);
