@@ -1003,6 +1003,49 @@ int disconnect_under_alloc_failure(void)
     return 0;
 }
 
+static int set_self_fifo(int prio)
+{
+    struct sched_param sp = {.sched_priority = prio};
+
+    return __sched_set(0, 0, SCHED_FIFO, &sp);
+}
+
+static int cur_prio_of(pthread_t t)
+{
+    struct sched_param sp;
+
+    if (__sched_get(0, (int) t, &sp) == -1)
+        return -1;
+    return sp.sched_curpriority;
+}
+
+#define DISC_CLIENT_PRIO 5
+#define DISC_LOAN_PRIO 40
+
+/* Exits while a notification lends it DISC_LOAN_PRIO, which must not become the
+ * process's termination priority.
+ */
+static void *disc_exit_on_loan(void *arg)
+{
+    struct _notification n;
+    int chid, coid;
+
+    if (test_chan_open(0, &chid, &coid) &&
+        msg_send_notification(coid, DISC_LOAN_PRIO, 1, 0) == EOK &&
+        msg_receive_notification(chid, &n, sizeof n, NULL) == 0 &&
+        cur_prio_of(pthread_self()) == DISC_LOAN_PRIO)
+        *(bool *) arg = true;
+    return NULL;
+}
+
+/* Exits naming a termination priority above this process's ceiling. */
+static void *disc_exit_above_ceiling(void *arg)
+{
+    (void) arg;
+    (void) __thread_destroy(0, sched_get_priority_max(SCHED_FIFO) + 1, NULL);
+    return NULL;
+}
+
 /* Child: connect to the parent's channel, send it one message, then park
  * until killed.
  */
@@ -1019,6 +1062,71 @@ int client_info_child(const char *pid_arg, const char *chid_arg)
         (void) sleep(1000);
 }
 
+/* client_info_child, after one of its threads has exited on a loan. */
+int client_loan_child(const char *pid_arg, const char *chid_arg)
+{
+    pthread_t t;
+    bool lent = false;
+
+    if (pthread_create(&t, NULL, disc_exit_on_loan, &lent) != EOK ||
+        pthread_join(t, NULL) != EOK || !lent)
+        return 4;
+    return client_info_child(pid_arg, chid_arg);
+}
+
+/* Spawn this binary as mode, a child that connects to chid and sends one
+ * message, and reply to it. info describes the message. Returns the child, or
+ * -1 with name failed and the child gone.
+ */
+static pid_t disc_spawn_client(const char *name, char *mode, int chid, struct _msg_info *info)
+{
+    char pidarg[16], chidarg[16], detail[128];
+    char *argv[] = {"syscall_testing", mode, pidarg, chidarg, NULL};
+    char buf = 0;
+    pid_t pid;
+    int rc, rcvid;
+
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    snprintf(chidarg, sizeof chidarg, "%d", chid);
+    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
+    if (rc != 0) {
+        snprintf(detail, sizeof detail, "spawn: %s", strerror(rc));
+        test_fail(name, detail);
+        return -1;
+    }
+    test_receive_within(5000000000ULL);
+    memset(info, 0, sizeof *info);
+    rcvid = msg_receive(chid, &buf, sizeof buf, info);
+    if (rcvid <= 0 || info->pid != pid) {
+        snprintf(detail, sizeof detail, "rcvid=%d errno=%d pid=%d want %d", rcvid, errno,
+                 (int) info->pid, (int) pid);
+        test_fail(name, detail);
+        disc_kill(pid);
+        return -1;
+    }
+    (void) msg_reply(rcvid, 0, &buf, 1);
+    return pid;
+}
+
+/* client_info_child, after two thread destroys whose priorities must not
+ * become the termination priority: one above the ceiling of a caller without
+ * the scheduling capability, then one naming no thread.
+ */
+int client_destroy_child(const char *pid_arg, const char *chid_arg)
+{
+    pthread_t t;
+
+    /* A caller that may name any priority has no ceiling to be refused at. */
+    if (sched_get_priority_max(SCHED_FIFO) >= UINT8_MAX)
+        return 5;
+    if (pthread_create(&t, NULL, disc_exit_above_ceiling, NULL) != EOK ||
+        pthread_join(t, NULL) != EOK)
+        return 6;
+    if (__thread_destroy(INT16_MAX, DISC_LOAN_PRIO, NULL) != -1 || errno != ESRCH)
+        return 7;
+    return client_info_child(pid_arg, chid_arg);
+}
+
 /* A CHF_DISCONNECT server asks ConnectClientInfo about a scoid whose client was
  * killed: after the disconnect notice and before the server detaches the
  * scoid, the connection names no client, and the call fails with ESRCH instead
@@ -1026,14 +1134,11 @@ int client_info_child(const char *pid_arg, const char *chid_arg)
  */
 static void test_client_info_after_disconnect(void)
 {
-    char pidarg[16], chidarg[16], detail[128];
-    char *argv[] = {"syscall_testing", "--client-info-child", pidarg, chidarg,
-                    NULL};
+    char detail[128];
     struct _msg_info info;
     struct _client_info ci;
     struct _notification n;
-    int chid, rcvid, rc, err, rc2, err2, got;
-    char buf = 0;
+    int chid, rc, err, rc2, err2, got;
     pid_t pid;
 
     chid = channel_create(RTMUX_FLG_CHF_DISCONNECT);
@@ -1042,27 +1147,12 @@ static void test_client_info_after_disconnect(void)
                   strerror(errno));
         return;
     }
-    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
-    snprintf(chidarg, sizeof chidarg, "%d", chid);
-    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL);
-    if (rc != 0) {
-        test_fail("client_info_after_disconnect spawn", strerror(rc));
+    pid = disc_spawn_client("client_info_after_disconnect client", "--client-info-child",
+                            chid, &info);
+    if (pid == -1) {
         (void) channel_destroy(chid);
         return;
     }
-
-    test_receive_within(5000000000ULL);
-    memset(&info, 0, sizeof info);
-    rcvid = msg_receive(chid, &buf, sizeof buf, &info);
-    if (rcvid <= 0 || info.pid != pid) {
-        snprintf(detail, sizeof detail, "rcvid=%d errno=%d pid=%d want %d",
-                 rcvid, errno, (int) info.pid, (int) pid);
-        test_fail("client_info_after_disconnect receive", detail);
-        disc_kill(pid);
-        (void) channel_destroy(chid);
-        return;
-    }
-    (void) msg_reply(rcvid, 0, &buf, 1);
 
     memset(&ci, 0, sizeof ci);
     rc = connect_client_info(info.scoid, &ci, 0);
@@ -1076,6 +1166,7 @@ static void test_client_info_after_disconnect(void)
      */
     if (kill(pid, SIGKILL) != 0 || test_waitpid(pid, NULL) != pid) {
         test_fail("client_info_after_disconnect kill", strerror(errno));
+        disc_kill(pid);
         (void) __connect_detach((uint64_t) info.scoid);
         (void) channel_destroy(chid);
         return;
@@ -1104,6 +1195,58 @@ static void test_client_info_after_disconnect(void)
 
     (void) __connect_detach((uint64_t) info.scoid);
     (void) channel_destroy(chid);
+}
+
+/* The priority a killed client's disconnect notice carries is its process's
+ * termination priority. A client spawned below roottask's base inherits the
+ * spawner's, and so must the notice: not the priority of the roottask worker
+ * that spawned it, nor of a loan a thread of the client held as it exited. The
+ * receiver's base is lower still, so the loan the notice makes shows exactly.
+ */
+#define DISC_RECV_PRIO 1
+
+static void test_disconnect_notice_prio(const char *name, char *mode)
+{
+    char detail[128];
+    struct sched_param saved;
+    struct _msg_info info;
+    struct _notification n;
+    int policy = __sched_get(0, 0, &saved);
+    int chid, cur;
+    bool got;
+    pid_t pid;
+
+    chid = channel_create(RTMUX_FLG_CHF_DISCONNECT);
+    if (chid == -1 || policy == -1 || set_self_fifo(DISC_CLIENT_PRIO) != EOK) {
+        test_fail(name, "fixture");
+        goto out;
+    }
+    if ((pid = disc_spawn_client(name, mode, chid, &info)) == -1)
+        goto out;
+    if (kill(pid, SIGKILL) != 0 || test_waitpid(pid, NULL) != pid) {
+        test_fail(name, strerror(errno));
+        disc_kill(pid);
+        goto detach;
+    }
+    if (set_self_fifo(DISC_RECV_PRIO) != EOK) {
+        test_fail(name, "cannot lower the receiver");
+        goto detach;
+    }
+    test_receive_within(5000000000ULL);
+    got = msg_receive_notification(chid, &n, sizeof n, NULL) == 0 &&
+          n.code == _NOTIFICATION_CODE_DISCONNECT;
+    /* A notice's priority is lent to its receiver until its next receive. */
+    cur = cur_prio_of(pthread_self());
+    snprintf(detail, sizeof detail, "notice %d, receiver runs at %d, want %d", got, cur,
+             DISC_CLIENT_PRIO);
+    check(got && cur == DISC_CLIENT_PRIO, name, detail);
+detach:
+    (void) __connect_detach((uint64_t) info.scoid);
+out:
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    if (policy != -1)
+        (void) __sched_set(0, 0, policy, &saved);
 }
 
 /* A global channel has no owning process and takes no receive, so a
@@ -1647,22 +1790,6 @@ struct lend_window {
     uint64_t send_start_ns, send_end_ns;
 };
 
-static int lend_set_fifo(int prio)
-{
-    struct sched_param sp = {.sched_priority = prio};
-
-    return __sched_set(0, 0, SCHED_FIFO, &sp);
-}
-
-static int lend_prio_of(pthread_t t)
-{
-    struct sched_param sp;
-
-    if (__sched_get(0, (int) t, &sp) == -1)
-        return -1;
-    return sp.sched_curpriority;
-}
-
 static void *lend_server(void *arg)
 {
     struct lend_window *w = arg;
@@ -1670,7 +1797,7 @@ static void *lend_server(void *arg)
 
     if (test_pin_mask(LEND_SERVER_MASK) != 0)
         atomic_store(&w->unpinned, 1);
-    (void) lend_set_fifo(LEND_BASE);
+    (void) set_self_fifo(LEND_BASE);
     /* A receive that times out makes this the channel's server thread. */
     test_receive_within(1000000ULL);
     (void) msg_receive_notification(w->chid, &n, sizeof n, NULL);
@@ -1694,7 +1821,7 @@ static void *lend_bystander(void *arg)
 
     if (test_pin_mask(LEND_SERVER_MASK) != 0)
         atomic_store(&w->unpinned, 1);
-    (void) lend_set_fifo(LEND_BASE);
+    (void) set_self_fifo(LEND_BASE);
     test_receive_within(1000000ULL);
     (void) msg_receive_notification(w->chid, &n, sizeof n, NULL);
     atomic_fetch_add(&w->primed, 1);
@@ -1710,7 +1837,7 @@ static void *lend_sender(void *arg)
         atomic_store(&w->unpinned, 1);
         return NULL; /* send_rc stays -1 and no hold is taken */
     }
-    (void) lend_set_fifo(LEND_SENDER_PRIO);
+    (void) set_self_fifo(LEND_SENDER_PRIO);
     w->send_start_ns = mono_ns();
     errno = 0;
     w->send_rc = msg_send_notification(
@@ -1796,7 +1923,7 @@ static int lend_window_try(const char *pidarg, bool replace)
             goto out;
         }
         for (int i = 0; i < 200 && lent != LEND_PRIO; i++) {
-            lent = lend_prio_of(w.bystander);
+            lent = cur_prio_of(w.bystander);
             if (lent != LEND_PRIO)
                 sleep_ms(1);
         }
@@ -1819,7 +1946,7 @@ static int lend_window_try(const char *pidarg, bool replace)
     took = test_wait_flag(&w.took, 1, 3000);
     waiting_ns = took ? lend_seen_receiving(fd, w.server) : 0;
     if (__sched_set(0, (int) w.bystander, SCHED_FIFO, &base) == EOK) {
-        reset = lend_prio_of(w.bystander);
+        reset = cur_prio_of(w.bystander);
         reset_ns = mono_ns();
     }
     (void) pthread_join(sender, NULL);
@@ -1836,7 +1963,7 @@ static int lend_window_try(const char *pidarg, bool replace)
     }
     /* Nothing is queued: the bystander stays at its base. */
     for (int i = 0; i < 200; i++) {
-        stale = lend_prio_of(w.bystander);
+        stale = cur_prio_of(w.bystander);
         if (stale == LEND_BASE)
             break;
         sleep_ms(1);
@@ -1909,7 +2036,7 @@ int notification_lend_window(void)
         inject_run("alloc-status", NULL, NULL) != 0)
         return TC_EXIT_SKIP;
     policy = __sched_get(0, 0, &before);
-    (void) lend_set_fifo(LEND_OBSERVER_PRIO);
+    (void) set_self_fifo(LEND_OBSERVER_PRIO);
     if (test_pin_mask(LEND_OBSERVER_MASK) != 0) {
         test_fail("notification lend window fixture", "the observer could not be pinned");
         r = -1;
@@ -1967,7 +2094,7 @@ static void *handoff_server(void *arg)
 
     if (test_pin_mask(LEND_SERVER_MASK) != 0)
         atomic_store(&w->unpinned, 1);
-    (void) lend_set_fifo(LEND_BASE);
+    (void) set_self_fifo(LEND_BASE);
     if (w->timed)
         test_receive_within(5000000000ULL);
     w->rcvid = msg_receive(w->chid, buf, sizeof buf, NULL);
@@ -1989,7 +2116,7 @@ static void *handoff_client(void *arg)
         atomic_store(&w->returned, 1);
         return NULL; /* send_rc stays -1 and no hold is taken */
     }
-    (void) lend_set_fifo(HANDOFF_CLIENT_PRIO);
+    (void) set_self_fifo(HANDOFF_CLIENT_PRIO);
     /* Bounded, so a send that missed the server (the notification took its
      * receive) fails the fixture instead of hanging the stage.
      */
@@ -2052,7 +2179,7 @@ static void handoff_window_try(const char *pidarg, bool timed)
     notify_rc = msg_send_notification(w.coid, LEND_PRIO, HANDOFF_CODE, 1);
     notify_ns = mono_ns();
     if (test_wait_flag(&w.took, 1, 5000))
-        served_prio = lend_prio_of(server);
+        served_prio = cur_prio_of(server);
     atomic_store(&w.done, 1);
     if (!test_wait_flag(&w.returned, 1, 5000)) {
         test_fail("send handoff window fixture", "the send did not return");
@@ -2126,7 +2253,7 @@ int send_handoff_window(void)
         inject_run("alloc-status", NULL, NULL) != 0)
         return TC_EXIT_SKIP;
     policy = __sched_get(0, 0, &before);
-    (void) lend_set_fifo(LEND_OBSERVER_PRIO);
+    (void) set_self_fifo(LEND_OBSERVER_PRIO);
     if (test_pin_mask(LEND_OBSERVER_MASK) != 0) {
         test_fail("send handoff window fixture", "the observer could not be pinned");
     } else {
@@ -2167,7 +2294,7 @@ static void *send_lend_server(void *arg)
 
     if (test_pin_mask(LEND_SERVER_MASK) != 0)
         atomic_store(&w->unpinned, 1);
-    (void) lend_set_fifo(LEND_BASE);
+    (void) set_self_fifo(LEND_BASE);
     /* A receive that times out makes this a thread serving the channel. */
     test_receive_within(1000000ULL);
     (void) msg_receive_notification(w->chid, &n, sizeof n, NULL);
@@ -2192,7 +2319,7 @@ static void *send_lend_client(void *arg)
         atomic_store(&w->unpinned, 1);
         return NULL; /* send_rc stays -1 and no hold is taken */
     }
-    (void) lend_set_fifo(SEND_LEND_CLIENT_PRIO);
+    (void) set_self_fifo(SEND_LEND_CLIENT_PRIO);
     (void) __timer_timeout(CLOCK_MONOTONIC,
                            RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY, NULL,
                            &bound, NULL);
@@ -2256,7 +2383,7 @@ static int send_lend_try(const char *pidarg)
      */
     took = test_wait_flag(&w.took, 1, 3000);
     if (took && __sched_set(0, (int) w.bystander, SCHED_FIFO, &base) == EOK) {
-        reset = lend_prio_of(w.bystander);
+        reset = cur_prio_of(w.bystander);
         reset_ns = mono_ns();
     }
     /* The take shows the send was queued, so the hold began before it: reply
@@ -2273,7 +2400,7 @@ static int send_lend_try(const char *pidarg)
         goto out;
     }
     for (int i = 0; i < 200; i++) {
-        stale = lend_prio_of(w.bystander);
+        stale = cur_prio_of(w.bystander);
         if (stale == LEND_BASE)
             break;
         sleep_ms(1);
@@ -2328,7 +2455,7 @@ int send_lend_window(void)
         inject_run("alloc-status", NULL, NULL) != 0)
         return TC_EXIT_SKIP;
     policy = __sched_get(0, 0, &before);
-    (void) lend_set_fifo(LEND_OBSERVER_PRIO);
+    (void) set_self_fifo(LEND_OBSERVER_PRIO);
     if (test_pin_mask(LEND_OBSERVER_MASK) != 0) {
         test_fail("send lend window fixture", "the observer could not be pinned");
         r = -1;
@@ -2426,6 +2553,12 @@ void test_notifications(void)
     test_sigevent_foreign_code();
     test_notification_global_channel();
     test_client_info_after_disconnect();
+    test_disconnect_notice_prio("disconnect notice carries the spawner's priority",
+                                "--client-info-child");
+    test_disconnect_notice_prio("disconnect notice after a thread exits on a loan",
+                                "--client-loan-child");
+    test_disconnect_notice_prio("disconnect notice after refused thread destroy priorities",
+                                "--client-destroy-child");
     if (disconnect_under_alloc_failure() == TC_EXIT_SKIP)
         test_skip("disconnect_under_alloc_failure", "fault injection unavailable");
 }
