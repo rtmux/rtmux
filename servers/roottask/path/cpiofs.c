@@ -523,11 +523,10 @@ static void readdir_cb(const cpio_file_info_t *info, void *user_data)
 
     /* Filter: only entries under the directory prefix */
     if (ctx->prefix_len > 0) {
-        if (strncmp(name, ctx->prefix, (size_t) ctx->prefix_len) != 0)
+        if (strncmp(name, ctx->prefix, (size_t) ctx->prefix_len) != 0 ||
+            name[ctx->prefix_len] != '/')
             return;
-        name += ctx->prefix_len;
-        if (name[0] == '/')
-            name++;
+        name += ctx->prefix_len + 1;
     }
 
     /* Skip empty names and subdirectory entries (containing '/') */
