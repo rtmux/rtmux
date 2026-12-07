@@ -1369,16 +1369,16 @@ static int pipe_service_fdinfo(ioserv_context_t *ctp,
     name = (char *) (&msg->o + 1);
     pipe_fdinfo(ocb, &pipe->attr, &msg->o.info);
 
-    /* Bytes available for the name after msg->o. Compute against the actual
-     * message extent and reject a client whose buffer cannot even hold msg->o;
-     * a naive `msg_max_size - offset - sizeof` in size_t underflows on a short
-     * client buffer and, cast to a printf precision, writes the whole name past
-     * the end. snprintf then reserves the NUL, so no off-by-one either.
+    /* Bytes available for the name after msg->o. Reject a request whose room
+     * cannot even hold msg->o: subtracting first would wrap in size_t, and
+     * snprintf would take the wrapped value as its buffer size and write the
+     * name past the end of the receive buffer. snprintf reserves the NUL, so no
+     * off-by-one either.
      */
-    size_t base = (size_t) ctp->offset + sizeof(msg->o);
-    if ((size_t) ctp->msg_max_size <= base)
+    size_t room = ioserv_msg_room(ctp);
+    if (room <= sizeof(msg->o))
         return EMSGSIZE;
-    xlen = (size_t) ctp->msg_max_size - base;
+    xlen = room - sizeof(msg->o);
 
     if (S_ISNAM(pipe->attr.mode))
         snprintf(name, xlen, "%s", Pipes.name);

@@ -142,8 +142,7 @@ static int path_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *vocb)
         return ENOSYS;
     }
 
-    if ((size = (int) (ctp->msg_max_size - (unsigned) ctp->offset -
-                       sizeof msg->o)) < 0) {
+    if ((size = (int) (ioserv_msg_room(ctp) - sizeof msg->o)) < 0) {
         return EMSGSIZE;
     }
     size = min(size, msg->i.path_len);
