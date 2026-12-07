@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdatomic.h>
 #include "as.h"
 
 /* struct pte_manip + the SPLIT/MANIPULATE/MERGE state machine (do_manipulation)
@@ -21,12 +22,6 @@ struct pte_manip {
     uintptr_t mapped;
 };
 
-
-/* The most a single kernel call manipulates: one 2 MiB region, so the time
- * spent with interrupts off under the kernel's as_slock, and the tables it
- * reserves for the walk before taking it, stay bounded.
- */
-#define PTE_CHUNK ((uintptr_t) 2 * 1024 * 1024)
 
 /* Drive a PTE manipulation through the kernel.
  *
@@ -106,6 +101,24 @@ unsigned long pte_rollback_pages(void)
     return __atomic_load_n(&rolled_back_pages, __ATOMIC_RELAXED);
 }
 
+/* Whether stores through a mapping of obp with these flags are tracked: a
+ * shared mapping of a file that is to reach the file (mm_flags_tracked). A
+ * writable one marks the object as one an msync has stores to look for: its
+ * stores do not come through the roottask, as the first store to a page used
+ * to. The mark is its own word, set atomically, as mprotect() comes here with
+ * no lock on the object.
+ */
+static unsigned pte_track(path_object_t *obp, unsigned flags)
+{
+    if (!obp || obp->hdr.type != OBJECT_MEM_FD || !mm_flags_tracked(flags))
+        return 0;
+    if (flags & PROT_WRITE)
+        atomic_store_explicit(&obp->mem.mm.needssync, true,
+                              memory_order_relaxed);
+    return PTE_OP_TRACK;
+}
+
+
 /* Map a virtual address range to physical memory, reporting a load's deferral.
  *
  * On failure, unmaps whatever portion was already mapped. Parameters:
@@ -139,7 +152,7 @@ int pte_map_deferred(unsigned *deferred,
     manip.data.end = end;
     manip.data.prot = (unsigned) flags;
     manip.data.paddr = paddr;
-    manip.data.op = PTE_OP_MAP | extra;
+    manip.data.op = PTE_OP_MAP | extra | pte_track(obp, (unsigned) flags);
     if (obp && ((obp->hdr.type == OBJECT_MEM_SHARED) ||
                 (obp->hdr.type == OBJECT_MEM_TYPED))) {
         /* Keep the special-object flag synchronized for VM callers that pass a
@@ -218,7 +231,7 @@ int pte_prot(unsigned *deferred,
     manip.data.start = start;
     manip.data.end = end;
     manip.data.prot = flags;
-    manip.data.op = PTE_OP_PROT;
+    manip.data.op = PTE_OP_PROT | pte_track(obp, flags);
     switch (obp->hdr.type) {
     case OBJECT_MEM_SHARED:
     case OBJECT_MEM_TYPED:
@@ -235,6 +248,71 @@ int pte_prot(unsigned *deferred,
                         ? manip.data.tlb_flush_pending & TLB_FLUSH_LOAD_DEFERRED
                         : 0;
     return r;
+}
+
+
+/* Whether [start, end] is one call's region of dirty bits: at most 64 pages
+ * within one 2 MiB region, which a single answer covers.
+ */
+static bool pte_window_ok(uintptr_t start, uintptr_t end)
+{
+    return start <= end && (start / PTE_CHUNK) == (end / PTE_CHUNK) &&
+           (end - start) / PGSIZE < PTE_DIRTY_PAGES;
+}
+
+/* One call for the dirty bits of [start, end] of a tracked mapping (at most 64
+ * pages, 256 KiB, within one 2 MiB region): bit n of *dirty is set for the nth
+ * page whose entry had its dirty bit.
+ */
+static int pte_dirty_call(unsigned op,
+                          address_t *adp,
+                          uintptr_t start,
+                          uintptr_t end,
+                          uint64_t *dirty)
+{
+    struct pte_manip manip = {
+        .data = {.adp = adp, .start = start, .end = end, .op = op},
+    };
+    int r;
+
+    *dirty = 0;
+    if (!pte_window_ok(start, end))
+        return EINVAL;
+    r = pte_manipulate(&manip);
+
+    /* A call that fails has either done nothing, and the map is empty, or is a
+     * harvest, which has taken the entries it reports.
+     */
+    *dirty = manip.data.dirty;
+    return r;
+}
+
+/* Collect the stores to a tracked mapping: clear the dirty bits and report
+ * them. The harts' stale translations are gone when this returns, so a store
+ * after it is seen again.
+ */
+int pte_clean(address_t *adp, uintptr_t start, uintptr_t end, uint64_t *dirty)
+{
+    return pte_dirty_call(PTE_OP_CLEAN, adp, start, end, dirty);
+}
+
+/* pte_clean's answer without the clean: the dirty bits stay set and no hart is
+ * asked to flush.
+ */
+int pte_peek(address_t *adp, uintptr_t start, uintptr_t end, uint64_t *dirty)
+{
+    return pte_dirty_call(PTE_OP_PEEK, adp, start, end, dirty);
+}
+
+/* Unmap a range of a tracked mapping, and report the dirty bit each entry had
+ * at the moment it was removed.
+ */
+int pte_unmap_harvest(address_t *adp,
+                      uintptr_t start,
+                      uintptr_t end,
+                      uint64_t *dirty)
+{
+    return pte_dirty_call(PTE_OP_UNMAP | PTE_OP_TRACK, adp, start, end, dirty);
 }
 
 

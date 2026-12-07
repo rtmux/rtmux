@@ -27,15 +27,27 @@
 #define restrict_proc (*kext_restrict_proc_pp)
 #define pgtbl_list (*kext_pgtbl_list_pp)
 
+/* Whether [start, end] is a range a dirty map answers for: at most
+ * PTE_DIRTY_PAGES pages, and one whose end + 1, the limit the walk takes, does
+ * not wrap.
+ */
+static bool pte_dirty_window(uintptr_t start, uintptr_t end)
+{
+    return end >= start && end != UINTPTR_MAX &&
+           (end - start) / PGSIZE < PTE_DIRTY_PAGES;
+}
+
 /* Convert POSIX prot flags to RISC-V PTE bits. */
-static uint64_t prot_to_pte_bits(unsigned prot)
+static uint64_t prot_to_pte_bits(unsigned prot, bool track)
 {
     uint64_t bits = PTE_V | PTE_A;
 
     if (prot & PROT_READ)
         bits |= PTE_R;
     if (prot & PROT_WRITE)
-        bits |= PTE_R | PTE_W | PTE_D;
+        bits |= PTE_R | PTE_W | (track ? 0 : PTE_D);
+    if (track)
+        bits |= PTE_SW_TRK;
     if (prot & PROT_EXEC)
         bits |= PTE_X;
 
@@ -314,6 +326,10 @@ static int pte_mop(unsigned op)
         return PTE_OP_UNMAP;
     if (op & PTE_OP_PROT)
         return PTE_OP_PROT;
+    if (op & PTE_OP_CLEAN)
+        return PTE_OP_CLEAN;
+    if (op & PTE_OP_PEEK)
+        return PTE_OP_PEEK;
     if (op & PTE_OP_PREALLOC)
         return PTE_OP_PREALLOC;
     return -1;
@@ -357,7 +373,10 @@ int cpu_pte_manipulate(struct mm_pte_manipulate *data)
     address_t *adp = data->adp;
     pagetable_t pgdir = adp ? adp->cpu.pgdir : pgtbl_list->pgdir;
     unsigned op = data->op;
-    uint64_t bits = prot_to_pte_bits(data->prot);
+    /* Only a MAP or a PROT call sets data->prot. */
+    uint64_t bits = op & (PTE_OP_MAP | PTE_OP_PROT)
+                        ? prot_to_pte_bits(data->prot, (op & PTE_OP_TRACK) != 0)
+                        : 0;
     uint64_t paddr = 0; /* only a MAP supplies one */
     uintptr_t start = data->start;
     uintptr_t end = data->end;
@@ -372,6 +391,31 @@ int cpu_pte_manipulate(struct mm_pte_manipulate *data)
         return EOK;
     if (mop == PTE_OP_MAP)
         paddr = data->paddr;
+    if ((mop == PTE_OP_CLEAN || mop == PTE_OP_PEEK ||
+         (mop == PTE_OP_UNMAP && (op & PTE_OP_TRACK))) &&
+        !pte_dirty_window(data->start, data->end))
+        return EINVAL;
+    if (mop == PTE_OP_UNMAP && (op & PTE_OP_TRACK)) {
+        /* Each tracked entry leaves with the dirty bit it had at that moment;
+         * the plain unmap below finds the rest of the range, and any table, as
+         * it would.
+         */
+        if (sv39_harvest_pages(pgdir, data->start, data->end + 1, &data->dirty))
+            data->tlb_flush_pending |= SV39_CHANGED_VALID;
+    }
+    if (mop == PTE_OP_PEEK) {
+        sv39_peek_pages(pgdir, data->start, data->end + 1, &data->dirty);
+        data->start = data->end + 1;
+        return EOK;
+    }
+    if (mop == PTE_OP_CLEAN) {
+        /* Bounded by the width of the dirty map. */
+        if (sv39_clean_pages(pgdir, data->start, data->end + 1,
+                             &data->dirty))
+            data->tlb_flush_pending |= SV39_CHANGED_VALID;
+        data->start = data->end + 1;
+        return EOK;
+    }
 
     if (mop == PTE_OP_MAP && (bits & PTE_U) && start < KERNEL_VIRT_BASE) {
         extern char _text_start[], _end[];

@@ -332,13 +332,30 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
             for (size_t i = 0; i < pages; i++) {
                 SV39_POISON_CHECK(&pte[i], pte[i]);
                 if (op == PTE_OP_MAP) {
-                    pte_t old = pte[i];
+                    pte_t old = __atomic_load_n(&pte[i], __ATOMIC_RELAXED);
+                    pte_t new;
 
-                    pte[i] = PA2PTE(*paddrp) | bits;
+                    new = PA2PTE(*paddrp) | bits;
+                    if (!(bits & PTE_SW_TRK)) {
+                        pte[i] = new;
+                    } else {
+                        /* A tracked page mapped again keeps its record. The
+                         * fault handler may set PTE_D meanwhile, so the entry
+                         * is replaced by a compare-and-swap that carries the
+                         * bit as it stands.
+                         */
+                        do {
+                            new = PA2PTE(*paddrp) | bits;
+                            if ((old & PTE_V) && PTE2PA(old) == *paddrp)
+                                new |= old & PTE_D;
+                        } while (!__atomic_compare_exchange_n(
+                            &pte[i], &old, new, 0, __ATOMIC_ACQ_REL,
+                            __ATOMIC_RELAXED));
+                    }
                     *paddrp += PGSIZE;
                     /* The same entry again changes nothing a hart holds. */
                     *changedp |= !(old & PTE_V)  ? SV39_CHANGED_FILLED
-                                 : old != pte[i] ? SV39_CHANGED_VALID
+                                 : old != new ? SV39_CHANGED_VALID
                                                  : 0;
                     continue;
                 } else if (op == PTE_OP_BAD || op == PTE_OP_UNMAP) {
@@ -351,7 +368,20 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
                     if (!(old & PTE_V))
                         continue;
                 } else if (pte[i] & PTE_V) {
-                    pte[i] = (pte[i] & ~PTE_FLAG_BITS) | bits;
+                    /* A tracked entry keeps the dirty bit it has when the new
+                     * value goes in: the fault handler may set it meanwhile.
+                     */
+                    pte_t cur = __atomic_load_n(&pte[i], __ATOMIC_RELAXED);
+
+                    if (bits & PTE_SW_TRK) {
+                        while (!__atomic_compare_exchange_n(
+                            &pte[i], &cur, (cur & ~PTE_FLAG_BITS) | bits |
+                                               (cur & PTE_D),
+                            0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                            ;
+                    } else {
+                        pte[i] = (cur & ~PTE_FLAG_BITS) | bits;
+                    }
                 } else {
                     continue;
                 }
@@ -422,6 +452,95 @@ static inline unsigned sv39_tables_needed(pagetable_t pgdir,
         va = (va | (mib2 - 1)) + 1;
     }
     return n;
+}
+
+/* sv39_track_slot — the level-0 entry for va if it is a tracked page: valid,
+ * user, and marked PTE_SW_TRK, with any of R/W/X (a PROT_NONE page is the same
+ * entry with none, which the hardware faults on and which still holds the dirty
+ * bit its stores left). NULL for a hole, a superpage or anything else.
+ */
+static inline pte_t *sv39_track_slot(pagetable_t pgdir, uintptr_t va, pte_t *ep)
+{
+    const pte_t want = PTE_V | PTE_U | PTE_SW_TRK;
+    pte_t *pte = sv39_walk_slot(pgdir, va, NULL, NULL);
+    pte_t e;
+
+    if (!pte)
+        return NULL;
+    e = *pte;
+    SV39_POISON_CHECK(pte, e);
+    if ((e & want) != want)
+        return NULL;
+    *ep = e;
+    return pte;
+}
+
+/* sv39_peek_pages — as sv39_clean_pages, and leave the entries alone. */
+static inline void sv39_peek_pages(pagetable_t pgdir,
+                                   uintptr_t start,
+                                   uintptr_t end,
+                                   uint64_t *dirtyp)
+{
+    *dirtyp = 0;
+    for (uintptr_t va = start; va < end && va >= start; va += PGSIZE) {
+        pte_t e;
+        pte_t *pte = sv39_track_slot(pgdir, va, &e);
+
+        if (pte && (e & PTE_D))
+            *dirtyp |= 1UL << ((va - start) / PGSIZE);
+    }
+}
+
+/* sv39_clean_pages — clear PTE_D of the tracked leaves of [start, end) and set,
+ * in *dirtyp, bit n for the page start + n * PGSIZE that had it set. The range
+ * is at most 64 pages, the width of the map. Returns 1 if an entry was changed,
+ * so that a hart may hold the old one and needs a flush, else 0.
+ */
+static inline int sv39_clean_pages(pagetable_t pgdir,
+                                   uintptr_t start,
+                                   uintptr_t end,
+                                   uint64_t *dirtyp)
+{
+    int changed = 0;
+
+    *dirtyp = 0;
+    for (uintptr_t va = start; va < end && va >= start; va += PGSIZE) {
+        pte_t e;
+        pte_t *pte = sv39_track_slot(pgdir, va, &e);
+
+        if (!pte || !(e & PTE_D))
+            continue;
+        __atomic_fetch_and(pte, ~PTE_D, __ATOMIC_ACQ_REL);
+        *dirtyp |= 1UL << ((va - start) / PGSIZE);
+        changed = 1;
+    }
+    return changed;
+}
+
+/* sv39_harvest_pages — remove the tracked leaves of [start, end) and set, in
+ * *dirtyp, bit n for the page start + n * PGSIZE whose entry had PTE_D set when
+ * it was taken out. Returns 1 if an entry was removed.
+ */
+static inline int sv39_harvest_pages(pagetable_t pgdir,
+                                     uintptr_t start,
+                                     uintptr_t end,
+                                     uint64_t *dirtyp)
+{
+    int changed = 0;
+
+    *dirtyp = 0;
+    for (uintptr_t va = start; va < end && va >= start; va += PGSIZE) {
+        pte_t e;
+        pte_t *pte = sv39_track_slot(pgdir, va, &e);
+
+        if (!pte)
+            continue;
+        e = __atomic_exchange_n(pte, (pte_t) 0, __ATOMIC_ACQ_REL);
+        if (e & PTE_D)
+            *dirtyp |= 1UL << ((va - start) / PGSIZE);
+        changed = 1;
+    }
+    return changed;
 }
 
 /* sv39_past_end — whether va lies on a page marked PTE_SW_BUS: part of a

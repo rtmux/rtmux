@@ -104,6 +104,12 @@ struct mm_object {
         _Atomic off64_t size; /* committed EOF, sampled by lockless readers */
         unsigned flags;
 
+        /* A writable tracked mapping of the file was made, or a mapping was
+         * given write: an msync has stores to look for. Its own word, set with
+         * no lock held (mprotect), so that no other change of flags loses it.
+         */
+        _Atomic bool needssync;
+
         /* A growth whose existing mappings are not made yet (as/resize.c,
          * MM_MEM_GROW_PENDING): the lowest size it grew from (under the object
          * lock), the next object queued, and the queue entries not drained.

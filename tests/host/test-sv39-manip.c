@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 
 #define PA_TO_VA(pa) ((void *) (uintptr_t) (pa))
 #include <sv39-lookup.h>
@@ -445,6 +446,137 @@ static void check_tables_needed(void)
     CHECK(sv39_tables_needed(root, PTE_OP_MAP, va + PGSIZE, va + 2 * PGSIZE) == 1);
 }
 
+/* Tracked entries: a store is the entry's PTE_D. PROT and a second MAP over
+ * the frame keep the bit; clean takes it from tracked entries only and reports
+ * the pages that had it; harvest takes the entries out and reports the same.
+ */
+static void check_tracked(void)
+{
+    const uint64_t trk = USER_RW & ~PTE_D;
+    pagetable_t root = new_root();
+    uintptr_t va = 0x10000000UL;
+    uint64_t dirty = 1;
+    pte_t *p;
+    struct run r;
+
+    alloc_budget = 8;
+    (void) manip(root, PTE_OP_MAP, va, va + 4 * PGSIZE, 0x80000000UL,
+                 trk | PTE_SW_TRK);
+    /* An untracked neighbour with D set is not reported. */
+    (void) manip(root, PTE_OP_MAP, va + 4 * PGSIZE, va + 5 * PGSIZE,
+                 0x80004000UL, USER_RW);
+    CHECK(sv39_clean_pages(root, va, va + 5 * PGSIZE, &dirty) == 0 && !dirty);
+
+    /* A store (hardware or the fault handler) sets D on pages 1 and 3. */
+    *slot(root, va + PGSIZE) |= PTE_D;
+    *slot(root, va + 3 * PGSIZE) |= PTE_D;
+    r = manip(root, PTE_OP_PROT, va, va + 4 * PGSIZE, 0,
+              trk | PTE_SW_TRK | PTE_U);
+    CHECK(r.err == 0);
+    CHECK(*slot(root, va + PGSIZE) & PTE_D);
+    CHECK(!(*slot(root, va) & PTE_D));
+    r = manip(root, PTE_OP_MAP, va + 3 * PGSIZE, va + 4 * PGSIZE, 0x80003000UL,
+              trk | PTE_SW_TRK);
+    CHECK(*slot(root, va + 3 * PGSIZE) & PTE_D);
+    /* An untracked entry takes the bits it is given. */
+    r = manip(root, PTE_OP_PROT, va + 4 * PGSIZE, va + 5 * PGSIZE, 0, USER_RW);
+    CHECK(*slot(root, va + 4 * PGSIZE) & PTE_D);
+
+    CHECK(sv39_clean_pages(root, va, va + 5 * PGSIZE, &dirty) == 1);
+    CHECK(dirty == ((1UL << 1) | (1UL << 3)));
+    CHECK(!(*slot(root, va + PGSIZE) & PTE_D));
+    CHECK(*slot(root, va + 4 * PGSIZE) & PTE_D); /* untracked: left alone */
+    CHECK(sv39_clean_pages(root, va, va + 5 * PGSIZE, &dirty) == 0 && !dirty);
+
+    /* A PROT_NONE page has no R, W or X but keeps its record. */
+    *slot(root, va + 2 * PGSIZE) &= ~(PTE_R | PTE_W);
+    *slot(root, va + 2 * PGSIZE) |= PTE_D;
+    CHECK(sv39_clean_pages(root, va + 2 * PGSIZE, va + 3 * PGSIZE, &dirty) ==
+              1 &&
+          dirty == 1);
+    *slot(root, va + 2 * PGSIZE) |= PTE_D;
+    CHECK(sv39_harvest_pages(root, va, va + 5 * PGSIZE, &dirty) == 1);
+    CHECK(dirty == (1UL << 2));
+    p = slot(root, va);
+    CHECK(p && !*p && !*slot(root, va + 3 * PGSIZE));
+    CHECK(*slot(root, va + 4 * PGSIZE)); /* untracked: left for unmap */
+    free(root);
+}
+
+/* PTE_OP_PEEK reports what clean would, and changes nothing. */
+static void check_peek(void)
+{
+    const uint64_t trk = USER_RW & ~PTE_D;
+    pagetable_t root = new_root();
+    uintptr_t va = 0x10000000UL;
+    uint64_t dirty = 0;
+
+    alloc_budget = 8;
+    (void) manip(root, PTE_OP_MAP, va, va + 3 * PGSIZE, 0x80000000UL,
+                 trk | PTE_SW_TRK);
+    *slot(root, va + PGSIZE) |= PTE_D;
+    sv39_peek_pages(root, va, va + 3 * PGSIZE, &dirty);
+    CHECK(dirty == 1UL << 1);
+    CHECK(*slot(root, va + PGSIZE) & PTE_D); /* still set */
+    CHECK(sv39_clean_pages(root, va, va + 3 * PGSIZE, &dirty) == 1 &&
+          dirty == 1UL << 1);
+    sv39_peek_pages(root, va, va + 3 * PGSIZE, &dirty);
+    CHECK(dirty == 0);
+}
+
+/* A store on another hart sets PTE_D at any moment: a PROT or a second MAP of
+ * the same frame must carry the bit it finds, not the one it read first.
+ */
+static pte_t *race_slot;
+static int race_set;
+static int race_stop;
+
+static void *race_storer(void *arg)
+{
+    (void) arg;
+    while (!__atomic_load_n(&race_stop, __ATOMIC_ACQUIRE)) {
+        pte_t e = __atomic_load_n(race_slot, __ATOMIC_ACQUIRE);
+
+        if ((e & PTE_V) && !(e & PTE_D) &&
+            __atomic_compare_exchange_n(race_slot, &e, e | PTE_D, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            __atomic_store_n(&race_set, 1, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+
+static void check_tracked_race(void)
+{
+    const uint64_t trk = USER_RW & ~PTE_D;
+    pagetable_t root = new_root();
+    uintptr_t va = 0x10000000UL;
+    pthread_t th;
+    int lost = 0;
+
+    alloc_budget = 8;
+    (void) manip(root, PTE_OP_MAP, va, va + PGSIZE, 0x80000000UL,
+                 trk | PTE_SW_TRK);
+    race_slot = slot(root, va);
+    pthread_create(&th, NULL, race_storer, NULL);
+    for (int i = 0; i < 400000 && !lost; ++i) {
+        if (i & 1)
+            (void) manip(root, PTE_OP_PROT, va, va + PGSIZE, 0,
+                         trk | PTE_SW_TRK | PTE_U);
+        else
+            (void) manip(root, PTE_OP_MAP, va, va + PGSIZE, 0x80000000UL,
+                         trk | PTE_SW_TRK);
+        if (__atomic_load_n(&race_set, __ATOMIC_ACQUIRE)) {
+            if (!(__atomic_load_n(race_slot, __ATOMIC_ACQUIRE) & PTE_D))
+                lost = 1;
+            __atomic_store_n(&race_set, 0, __ATOMIC_RELEASE);
+            __atomic_fetch_and(race_slot, ~(pte_t) PTE_D, __ATOMIC_ACQ_REL);
+        }
+    }
+    __atomic_store_n(&race_stop, 1, __ATOMIC_RELEASE);
+    pthread_join(th, NULL);
+    CHECK(!lost);
+}
+
 int main(void)
 {
     check_map_ok();
@@ -457,6 +589,9 @@ int main(void)
     check_bad_mark();
     check_bad_mark_coarse();
     check_tables_needed();
+    check_tracked();
+    check_peek();
+    check_tracked_race();
     puts("sv39-manip: PASS");
     return 0;
 }

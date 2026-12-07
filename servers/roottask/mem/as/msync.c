@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdatomic.h>
 #include "as.h"
 #include "pa-pq.h"
 #include "root-process.h"
@@ -239,7 +240,8 @@ int as_msync(pid_t pid, process_t *prp, uintptr_t vaddr, size_t len, int flags)
                      !(mm->mmap_flags & MAP_NOSYNCFILE))) {
                     int has_lock = memobj_cond_lock(obp);
                     if ((obp->hdr.type == OBJECT_MEM_FD) &&
-                        ((obp->mem.mm.flags & MM_FDMEM_NEEDSSYNC) ||
+                        (atomic_load_explicit(&obp->mem.mm.needssync,
+                                              memory_order_relaxed) ||
                          (flags & MS_INVALIDATE))) {
                         /* if the caller specified MS_INVALIDATE on a NOSYNCFILE
                          * mapping, skip the MS_SYNC/MS_ASYNC processing

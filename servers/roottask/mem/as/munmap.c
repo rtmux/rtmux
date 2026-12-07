@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdatomic.h>
 #include "as.h"
 #include "pa-pq.h"
 #include "root-process.h"
@@ -197,7 +198,8 @@ int ms_unmap(pid_t pid,
             if ((data.flags & PAQ_FLAG_MODIFIED) &&
                 !(mm->mmap_flags & MAP_NOSYNCFILE) &&
                 (obp->hdr.type == OBJECT_MEM_FD) &&
-                (obp->mem.mm.flags & MM_FDMEM_NEEDSSYNC)) {
+                atomic_load_explicit(&obp->mem.mm.needssync,
+                                     memory_order_relaxed)) {
                 /* RUSH1: What to do if mm_sync() returns non-EOK? */
                 (void) mm_sync(obp, mm, MS_ASYNC);
             }

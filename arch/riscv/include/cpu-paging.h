@@ -45,6 +45,15 @@
  */
 #define PTE_SW_BUS (1UL << 9)
 
+/* Software bit (RSW) on a valid leaf PTE: the page is one of a shared file
+ * mapping whose stores are tracked. Its PTE_D is the record of a store since
+ * the last PTE_OP_CLEAN: a writable page of such a mapping is mapped with PTE_D
+ * clear, the first store takes a store page fault, and the trap handler sets
+ * PTE_D (user_fault_stale). A hart that updates PTE_D itself changes nothing
+ * here. PTE_OP_PROT and a MAP over the same frame keep the PTE_D they find.
+ */
+#define PTE_SW_TRK (1UL << 8)
+
 /* shift a physical address to the right place for a PTE. */
 #define PA2PTE(pa) ((((uint64_t) pa) >> 12) << 10)
 

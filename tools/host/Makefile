@@ -509,7 +509,7 @@ $(BUILD_BASE)/sv39-manip-test: $(TEST_DIR)/test-sv39-manip.c \
                               ../../arch/riscv/include/cpu-paging.h
 	@mkdir -p $(@D)
 	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../arch/riscv/include -iquote ../../internal/include $(HOST_CFLAGS) -o $@ \
+	$(Q)$(HOST_CC) -I../../arch/riscv/include -iquote ../../internal/include $(HOST_CFLAGS) -pthread -o $@ \
 	    $(TEST_DIR)/test-sv39-manip.c
 
 # The freed-table check every walker makes under CONFIG_DEBUG_POISON_FREE.
