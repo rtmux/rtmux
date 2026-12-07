@@ -796,7 +796,7 @@ int _connect_detach(process_t *prp, int coid_arg)
         if (!(cop->flags & RTMUX_FLG_COF_GLOBAL)) {
             if (connect_links_drop(cop))
                 connect_detach(cop, prp->terming_priority);
-        } else if (connect_global_drop(cop, coid_arg)) {
+        } else if (connect_global_drop(cop)) {
             connect_soul_free(cop->process, cop);
         }
     }
@@ -1005,7 +1005,7 @@ int kdecl ksys_connect_detach(thread_t *act,
                                         */
             if (connect_client_drop(cop, act->real_priority))
                 connect_soul_free(prp, cop);
-        } else if (connect_global_drop(cop, (int) kap->coid)) {
+        } else if (connect_global_drop(cop)) {
             /* Global channels carry no sends (ksys_msg_sendv: ENOSYS), so no
              * sender's reference outlives the fd's: the last drop frees the
              * soul, as the process-exit path (_connect_detach) does. The old

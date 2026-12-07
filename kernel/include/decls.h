@@ -244,7 +244,7 @@ void rdecl get_rcvinfo_for(const thread_t *rcv,
                            struct _msg_info *rep);
 void rdecl connect_detach(connect_t *cop, unsigned prio);
 int rdecl connect_client_drop(connect_t *cop, unsigned prio);
-int rdecl connect_global_drop(connect_t *cop, int coid);
+int rdecl connect_global_drop(connect_t *cop);
 void rdecl connect_alias_chain(connect_t *master, connect_t *cop);
 void endpoint_cap_revoke_if_present(connect_t *cop);
 void cap_revoke_object_all_tables(const void *object);
