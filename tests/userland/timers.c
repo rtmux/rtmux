@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <devctl.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -23,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/procfs.h>
 #include <sys/resource.h>
 #include <sys/rtmux-core.h>
 #include <sys/siginfo.h>
@@ -1132,62 +1134,178 @@ static void test_cputime_short_bursts(void)
     check(ok_ctl, "cputime_short_bursts fixed cost billed", detail);
 }
 
-/* Two CPU-bound threads share the hart(s): each thread's own CPU clock summed
- * must equal the process CPU clock delta (less the sleeping main thread's own
- * tiny share), proving a thread's time is charged once to its process and not
- * lost or doubled when the scheduler rotates them. Smoke on SMP.
- */
+/* Independent joinable workers return normally, including on partial setup. */
+struct cputime_sample {
+    uint64_t self;
+    uint64_t before_read;
+};
+
 static void *cputime_spinner(void *arg)
 {
-    uint64_t *out = arg;
-    uint64_t end = clock_ns(CLOCK_MONOTONIC) + 200000000ULL;
+    struct cputime_sample *sample = arg;
+    uint64_t start = clock_ns(CLOCK_MONOTONIC), now;
 
-    while (clock_ns(CLOCK_MONOTONIC) < end)
-        ;
-    *out = clock_ns(CLOCK_THREAD_CPUTIME_ID);
-    return NULL;
+    do {
+        now = clock_ns(CLOCK_MONOTONIC);
+        if (!start || now < start)
+            return NULL;
+    } while (now - start < 200000000ULL);
+    sample->before_read = now;
+    sample->self = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    return sample;
+}
+
+static int cputime_wait_deaths(int chid, const pthread_t tid[2], int count,
+                               unsigned *seen)
+{
+    uint64_t now = clock_ns(CLOCK_MONOTONIC);
+    uint64_t deadline = now + 3000000000ULL;
+
+    while (*seen != (1U << count) - 1) {
+        struct _notification n;
+
+        if (!now)
+            return EIO;
+        if (now >= deadline)
+            return ETIMEDOUT;
+        if (__timer_timeout(CLOCK_MONOTONIC, TIMER_ABSTIME | RTMUX_TIMEOUT_RECEIVE,
+                            NULL, &deadline, NULL) == -1)
+            return errno;
+        if (msg_receive_notification(chid, &n, sizeof n, NULL) == -1) {
+            if (errno != EINTR)
+                return errno;
+        } else if (n.type == _NOTIFICATION_TYPE && n.subtype == _NOTIFICATION_SUBTYPE &&
+                   n.code == _NOTIFICATION_CODE_THREADDEATH && n.scoid == -1) {
+            for (int i = 0; i < count; i++)
+                if (n.value.sival_int == tid[i])
+                    *seen |= 1U << i;
+        }
+        now = clock_ns(CLOCK_MONOTONIC);
+    }
+    return 0;
 }
 
 static void test_cputime_two_threads(void)
 {
-    pthread_t a, b;
-    uint64_t ca = 0, cb = 0, p0, p1, m0, m1, w0, w1, tol, sum, pd;
+    pthread_t tid[2];
+    struct cputime_sample sample[2] = {0};
+    uint64_t cpu[2] = {0}, deaths_observed;
+    uint64_t p0, p1, m0, m1, outer0, outer1, w0, w1, inner, outer, tol, pd;
+    __int128 workers, residual;
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    char detail[200];
+    char path[32], detail[200] = "";
+    int chid = -1, fd, count = 0, rc;
+    unsigned seen = 0;
+
+    snprintf(path, sizeof path, "/proc/%d", (int) getpid());
+    fd = open(path, O_RDONLY);
+    if (fd != -1)
+        chid = channel_create(RTMUX_FLG_CHF_THREAD_DEATH);
+    if (chid == -1) {
+        snprintf(detail, sizeof detail, "fixture fd=%d chid=%d errno=%d", fd, chid, errno);
+        goto invalid;
+    }
+    w0 = clock_ns(CLOCK_MONOTONIC);
+    outer0 = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    p0 = clock_ns(CLOCK_PROCESS_CPUTIME_ID);
+    m0 = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    for (; count < 2; count++) {
+        rc = pthread_create(&tid[count], NULL, cputime_spinner, &sample[count]);
+        if (rc) {
+            snprintf(detail, sizeof detail, "create worker %d rc=%d", count, rc);
+            break;
+        }
+    }
+    rc = cputime_wait_deaths(chid, tid, count, &seen);
+    if (rc) {
+        size_t used = strlen(detail); /* keeps a create failure */
+
+        snprintf(detail + used, sizeof detail - used,
+                 " death notices workers=%d seen=%u rc=%d", count, seen, rc);
+        test_fail("cputime two threads", detail);
+        _exit(EXIT_FAILURE); /* A join could wait on the stuck worker. */
+    }
+    deaths_observed = clock_ns(CLOCK_MONOTONIC);
+    /* Exit handover flags the vector slot. TIDSTATUS can still search it
+     * until join reaps it, but a search can also return the next TID.
+     */
+    for (int i = 0; i < count && !detail[0]; i++) {
+        procfs_status st = {.tid = tid[i]};
+        int ret = -1;
+
+        rc = devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, &ret);
+        if (rc || ret || st.tid != tid[i] || st.state != STATE_DEAD || !st.sutime)
+            snprintf(detail, sizeof detail, "status tid=%d got=%d state=%u sutime=%llu rc=%d ret=%d",
+                     tid[i], st.tid, (unsigned) st.state, (unsigned long long) st.sutime, rc, ret);
+        cpu[i] = st.sutime;
+    }
+    for (int i = 0; i < count; i++) {
+        void *result = NULL;
+
+        rc = pthread_join(tid[i], &result);
+        if (rc) {
+            size_t used = strlen(detail); /* keeps an earlier failure */
+
+            snprintf(detail + used, sizeof detail - used, " join tid=%d rc=%d",
+                     tid[i], rc);
+            test_fail("cputime two threads", detail);
+            _exit(EXIT_FAILURE); /* A worker may still hold its sample pointer. */
+        }
+        if (result != &sample[i] && !detail[0])
+            snprintf(detail, sizeof detail, "join tid=%d rc=%d result=%p", tid[i], rc, result);
+    }
+    m1 = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    p1 = clock_ns(CLOCK_PROCESS_CPUTIME_ID);
+    outer1 = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    w1 = clock_ns(CLOCK_MONOTONIC);
+    if (!detail[0] && (!w0 || !outer0 || !p0 || deaths_observed < w0 || w1 < deaths_observed || p1 <= p0 ||
+                       m0 < outer0 || m1 < m0 || outer1 < m1))
+        snprintf(detail, sizeof detail, "invalid clock samples wall=%llu..%llu main=%llu..%llu proc=%llu..%llu",
+                 (unsigned long long) w0, (unsigned long long) w1,
+                 (unsigned long long) m0, (unsigned long long) m1,
+                 (unsigned long long) p0, (unsigned long long) p1);
+    if (detail[0])
+        goto invalid;
 
     if (ncpu < 1)
         ncpu = 1;
-    p0 = clock_ns(CLOCK_PROCESS_CPUTIME_ID);
-    m0 = clock_ns(CLOCK_THREAD_CPUTIME_ID);
-    w0 = clock_ns(CLOCK_MONOTONIC);
-    if (pthread_create(&a, NULL, cputime_spinner, &ca) != 0 ||
-        pthread_create(&b, NULL, cputime_spinner, &cb) != 0) {
-        test_fail("cputime two threads", "pthread_create failed");
-        return;
-    }
-    pthread_join(a, NULL);
-    pthread_join(b, NULL);
-    w1 = clock_ns(CLOCK_MONOTONIC);
-    m1 = clock_ns(CLOCK_THREAD_CPUTIME_ID);
-    p1 = clock_ns(CLOCK_PROCESS_CPUTIME_ID);
-
-    /* ca/cb are totals since each thread started (cpu clock starts at 0). */
-    sum = ca + cb + (m1 - m0);
+    inner = m1 - m0;
+    outer = outer1 - outer0;
     pd = p1 - p0;
     tol = pd / 100 > 2000000 ? pd / 100 : 2000000;
+    /* Widen before adding. Under-accounting can make the residual negative. */
+    workers = (__int128) cpu[0] + cpu[1];
+    residual = (__int128) pd - workers;
     snprintf(detail, sizeof detail,
-             "a=%llu b=%llu main=%llu proc=%llu wall=%llu ncpu=%ld tol=%llu",
-             (unsigned long long) ca, (unsigned long long) cb,
-             (unsigned long long) (m1 - m0), (unsigned long long) pd,
+             "self=%llu,%llu final=%llu,%llu main=%llu..%llu proc=%llu wall=%llu ncpu=%ld tol=%llu",
+             (unsigned long long) sample[0].self, (unsigned long long) sample[1].self,
+             (unsigned long long) cpu[0], (unsigned long long) cpu[1],
+             (unsigned long long) inner, (unsigned long long) outer, (unsigned long long) pd,
              (unsigned long long) (w1 - w0), ncpu, (unsigned long long) tol);
-
-    /* Thread teardown after the final read is billed to the process only, so
-     * the process may exceed the sum, never fall below it by more than tol.
-     */
-    check(pd + tol >= sum && pd <= sum + tol + 5000000,
+    /* A worker runs on at most one hart between its final self-read and
+     * its death. CPU charged in that tail fits inside the elapsed wall time. */
+    for (int i = 0; i < 2; i++) {
+        __int128 tail = (__int128) cpu[i] - sample[i].self;
+        check(sample[i].self && w0 <= sample[i].before_read &&
+                  sample[i].before_read <= deaths_observed && tail >= -(__int128) tol &&
+                  tail <= (__int128) deaths_observed - sample[i].before_read + tol,
+              i ? "cputime two threads: second worker self clock" :
+                  "cputime two threads: first worker self clock", detail);
+    }
+    check(residual >= (__int128) inner - tol && residual <= (__int128) outer + tol,
           "cputime two threads: sum of thread clocks == process clock", detail);
-    check(ca + cb <= (w1 - w0) * (uint64_t) ncpu + tol && ca > 0 && cb > 0,
+    check(workers <= (__int128) (w1 - w0) * ncpu + tol,
           "cputime two threads: no more CPU than wall x harts", detail);
+    goto cleanup;
+
+invalid:
+    test_fail("cputime two threads", detail);
+
+cleanup:
+    if (chid != -1)
+        channel_destroy(chid);
+    if (fd != -1)
+        close(fd);
 }
 
 /* CLOCK_PROCESS_CPUTIME_ID never goes backwards: not for one thread reading it
@@ -2178,8 +2296,14 @@ struct storm_ctx {
     _Atomic int stop;
     _Atomic int pinned; /* 1 = watchdog pinned, -1 = pin failed */
     int sleeper_cpu, watchdog_cpu;
-    uint64_t elapsed_ns;
-    long backward, failed_calls, stalled_windows, windows;
+    uint64_t elapsed_ns, last_sample_ns;
+    unsigned long eintr_retries;
+    long backward, nanosleep_errors, stalled_windows, windows;
+    int first_errno;
+    int clock_rc, clock_errno;
+    bool sleeper_pin_failed;
+    bool deadline;
+    bool clock_before_start;
     long done; /* calls completed before the loop ended */
     long intr_before, intr_after;
 };
@@ -2241,37 +2365,55 @@ static void *storm_sleeper(void *arg)
 {
     struct storm_ctx *c = arg;
     struct timespec quiet = {.tv_sec = 0, .tv_nsec = STORM_WINDOW_NS};
-    uint64_t t0, last, win_start, win_count;
+    struct timespec sample;
+    uint64_t t0, win_start, win_count;
 
     if (storm_pin((unsigned) c->sleeper_cpu) != 0) {
-        c->failed_calls = -1;
+        c->sleeper_pin_failed = true;
         return NULL;
     }
     (void) nanosleep(&quiet, NULL); /* quiet interval: hart goes tickless */
     c->intr_before = storm_intr(c->sleeper_cpu);
-    t0 = last = win_start = clock_ns(CLOCK_MONOTONIC);
+    if ((c->clock_rc = clock_gettime(CLOCK_MONOTONIC, &sample)) != 0) {
+        c->clock_errno = errno;
+        return NULL;
+    }
+    t0 = c->last_sample_ns = win_start = ts_ns(&sample);
     win_count = atomic_load(&c->counter);
     for (int i = 0; i < STORM_CALLS; i++) {
         struct timespec req = {.tv_sec = 0, .tv_nsec = 1}, rem;
         uint64_t now;
 
         while (nanosleep(&req, &rem) != 0) {
-            if (errno != EINTR) {
-                c->failed_calls++;
+            int err = errno;
+            if (err != EINTR) {
+                if (!c->nanosleep_errors)
+                    c->first_errno = err;
+                c->nanosleep_errors++;
                 break;
             }
+            c->eintr_retries++;
             req = rem;
         }
-        now = clock_ns(CLOCK_MONOTONIC);
         c->done = i + 1;
-        if (now - t0 > STORM_DEADLINE_NS) {
-            c->failed_calls++; /* bounded: a regression must fail, not hang */
+        if ((c->clock_rc = clock_gettime(CLOCK_MONOTONIC, &sample)) != 0) {
+            c->clock_errno = errno;
             break;
         }
-        if (now < last)
+        now = ts_ns(&sample);
+        if (now < c->last_sample_ns)
             c->backward++;
-        last = now;
-        if (c->watchdog_cpu >= 0 && now - win_start >= STORM_WINDOW_NS) {
+        c->last_sample_ns = now;
+        if (now < t0) {
+            c->clock_before_start = true;
+            break;
+        }
+        c->elapsed_ns = now - t0;
+        c->deadline = c->elapsed_ns > STORM_DEADLINE_NS;
+        if (c->deadline)
+            break;
+        if (c->watchdog_cpu >= 0 && now >= win_start &&
+            now - win_start >= STORM_WINDOW_NS) {
             uint64_t cnt = atomic_load(&c->counter);
 
             c->windows++;
@@ -2281,48 +2423,69 @@ static void *storm_sleeper(void *arg)
             win_start = now;
         }
     }
-    c->elapsed_ns = last - t0;
     c->intr_after = storm_intr(c->sleeper_cpu);
     return NULL;
 }
 
 /* A thread that keeps hart 0, the boot hart, busy until told to stop. */
-static atomic_int storm_hog_stop;
+struct storm_hog_ctx {
+    atomic_int pinned; /* 0 = pending, 1 = pinned, -1 = failed */
+    atomic_bool stop;
+};
 
 static void *storm_hog(void *arg)
 {
-    (void) arg;
-    if (storm_pin(0) != 0)
-        return NULL;
-    while (!atomic_load_explicit(&storm_hog_stop, memory_order_relaxed))
-        ;
+    struct storm_hog_ctx *ctx = arg;
+    bool pinned = storm_pin(0) == 0;
+
+    atomic_store(&ctx->pinned, pinned ? 1 : -1);
+    if (pinned)
+        while (!atomic_load_explicit(&ctx->stop, memory_order_relaxed))
+            ;
     return NULL;
 }
 
-/* --nanosleep-1ns-storm-hog: the storm with the boot hart busy, its worst case
- * for the one-tick fallback.
- */
+/* A worker may still access its context if the join fails. */
+static void storm_join(pthread_t worker, const char *label)
+{
+    int rc = pthread_join(worker, NULL);
+
+    if (rc != 0) {
+        test_fail(label, strerror(rc));
+        _exit(EXIT_FAILURE);
+    }
+}
+
+/* Exercise the one-tick fallback with the boot hart busy. */
 void test_nanosleep_1ns_storm_hog(void)
 {
+    struct storm_hog_ctx ctx = {0};
     pthread_t hog;
+    int pinned, rc;
 
-    atomic_store(&storm_hog_stop, 0);
-    if (pthread_create(&hog, NULL, storm_hog, NULL) != 0) {
-        test_fail("nanosleep_1ns_storm with the boot hart busy", "pthread_create failed");
+    rc = pthread_create(&hog, NULL, storm_hog, &ctx);
+    if (rc != 0) {
+        test_fail("nanosleep_1ns_storm with the boot hart busy", strerror(rc));
         return;
     }
-    test_nanosleep_1ns_storm();
-    atomic_store(&storm_hog_stop, 1);
-    (void) pthread_join(hog, NULL);
+    while ((pinned = atomic_load(&ctx.pinned)) == 0)
+        sched_yield();
+    check(pinned == 1, "nanosleep_1ns_storm busy worker pinned to hart 0",
+          "worker affinity setup failed");
+    if (pinned == 1)
+        test_nanosleep_1ns_storm();
+    atomic_store(&ctx.stop, true);
+    storm_join(hog, "nanosleep_1ns_storm busy worker join");
 }
 
 void test_nanosleep_1ns_storm(void)
 {
     static struct storm_ctx c;
     pthread_t wd, sl;
-    char detail[200];
+    char detail[512];
     long harts = sysconf(_SC_NPROCESSORS_ONLN);
     bool watchdog = harts >= 3;
+    int rc;
 
     if (harts < 1) {
         test_fail("nanosleep_1ns_storm fixture", "no online harts");
@@ -2337,40 +2500,56 @@ void test_nanosleep_1ns_storm(void)
     c.intr_before = c.intr_after = -1;
     if (!watchdog) {
         atomic_store(&c.pinned, 1);
-    } else if (pthread_create(&wd, NULL, storm_watchdog, &c) != 0) {
-        test_fail("nanosleep_1ns_storm fixture", strerror(errno));
-        return;
+    } else {
+        rc = pthread_create(&wd, NULL, storm_watchdog, &c);
+        if (rc != 0) {
+            test_fail("nanosleep_1ns_storm watchdog creation", strerror(rc));
+            return;
+        }
     }
     while (!atomic_load(&c.pinned))
         (void) sched_yield();
-    if (pthread_create(&sl, NULL, storm_sleeper, &c) != 0) {
+    rc = pthread_create(&sl, NULL, storm_sleeper, &c);
+    if (rc != 0) {
         atomic_store(&c.stop, 1);
+        test_fail("nanosleep_1ns_storm sleeper creation", strerror(rc));
         if (watchdog)
-            (void) pthread_join(wd, NULL);
-        test_fail("nanosleep_1ns_storm fixture", strerror(errno));
+            storm_join(wd, "nanosleep_1ns_storm watchdog join");
         return;
     }
-    (void) pthread_join(sl, NULL);
+    storm_join(sl, "nanosleep_1ns_storm sleeper join");
     atomic_store(&c.stop, 1);
     if (watchdog)
-        (void) pthread_join(wd, NULL);
+        storm_join(wd, "nanosleep_1ns_storm watchdog join");
+
+    /* Keep the historical failed= aggregate for log readers. */
+    long failed = c.sleeper_pin_failed ? -1L :
+        c.nanosleep_errors + c.deadline + (c.clock_rc != 0) + c.clock_before_start;
+    bool completed = !c.sleeper_pin_failed && !c.nanosleep_errors && !c.clock_rc &&
+                     !c.deadline && !c.backward && !c.clock_before_start &&
+                     c.done == STORM_CALLS;
 
     snprintf(detail, sizeof detail,
              "calls=%ld/%d failed=%ld backward=%ld windows=%ld stalled=%ld "
-             "elapsed_ns=%llu intr_delta=%ld",
-             c.done, STORM_CALLS, c.failed_calls, c.backward, c.windows,
+             "elapsed_ns=%llu intr_delta=%ld deadline=%d nanosleep_errno=%d "
+             "clock_before_start=%d sleeper_pin_failed=%d watchdog_pin_failed=%d clock_errno=%d "
+             "nanosleep_errors=%ld clock_rc=%d last_sample_ns=%llu eintr_retries=%lu",
+             c.done, STORM_CALLS, failed, c.backward, c.windows,
              c.stalled_windows, (unsigned long long) c.elapsed_ns,
              c.intr_before >= 0 && c.intr_after >= 0
                  ? c.intr_after - c.intr_before
-                 : -1L);
+                 : -1L,
+             c.deadline, c.first_errno, c.clock_before_start,
+             c.sleeper_pin_failed, atomic_load(&c.pinned) < 0, c.clock_errno,
+             c.nanosleep_errors, c.clock_rc, (unsigned long long) c.last_sample_ns,
+             c.eintr_retries);
     printf("  nanosleep_1ns_storm: %s\n", detail);
     if (watchdog)
-        check(atomic_load(&c.pinned) == 1 && c.failed_calls == 0 &&
-                  !c.backward && c.windows > 0 && !c.stalled_windows,
+        check(completed && atomic_load(&c.pinned) == 1 && c.windows > 0 && !c.stalled_windows,
               "nanosleep_1ns_storm completes, time monotonic, watchdog advances",
               detail);
     else
-        check(c.failed_calls == 0 && !c.backward,
+        check(completed,
               "nanosleep_1ns_storm completes, time monotonic (no watchdog hart)",
               detail);
 
@@ -2954,4 +3133,110 @@ int timer_destroy_window(void)
         destroy_window_after();
     (void) test_pin_mask(~0U);
     return 0;
+}
+
+/* Each join brackets one worker's exit for the exit-scan cycle probe. */
+struct target_lifecycle {
+    timer_t tid;
+    int chid;
+    bool periodic;
+    bool deleted;
+    const char *step;
+};
+
+static bool target_notification(int chid)
+{
+    struct _notification notice;
+    test_receive_within(2000000000ULL);
+    return msg_receive_notification(chid, &notice, sizeof notice, NULL) == 0 &&
+           notice.code == 46;
+}
+
+static void *timer_target_worker(void *arg)
+{
+    struct target_lifecycle *w = arg;
+    struct itimerspec arm = {.it_value = {.tv_sec = 60}};
+    const struct itimerspec disarm = {0};
+
+    w->step = "pin worker";
+    if (test_pin_mask(1U) != 0)
+        return NULL;
+    if (w->periodic) {
+        arm.it_value.tv_sec = 0;
+        arm.it_value.tv_nsec = arm.it_interval.tv_nsec = 50000000;
+        w->step = "periodic expiry";
+        if (timer_settime(w->tid, 0, &arm, NULL) || !target_notification(w->chid))
+            return NULL;
+    } else {
+        w->step = "cross-thread rearm and disarm";
+        if (timer_settime(w->tid, 0, &arm, NULL) ||
+            timer_settime(w->tid, 0, &disarm, NULL))
+            return NULL;
+        arm.it_value.tv_sec = 0;
+        arm.it_value.tv_nsec = 1;
+        w->step = "past-deadline one-shot";
+        if (timer_settime(w->tid, TIMER_ABSTIME, &arm, NULL) ||
+            !target_notification(w->chid))
+            return NULL;
+        arm.it_value.tv_nsec = 5000000;
+        w->step = "wheel-expired one-shot";
+        if (timer_settime(w->tid, 0, &arm, NULL) || !target_notification(w->chid))
+            return NULL;
+        arm.it_value.tv_sec = 60;
+        w->step = "delete armed timer";
+        if (timer_settime(w->tid, 0, &arm, NULL) || timer_delete(w->tid))
+            return NULL;
+        w->deleted = true;
+    }
+    w->step = NULL;
+    return NULL;
+}
+
+void test_timer_target_lifecycle(void)
+{
+    struct target_lifecycle w = {0};
+    struct itimerspec arm = {.it_value = {.tv_sec = 60}};
+    struct sigevent ev;
+    int coid;
+
+    if (!test_chan_open(0, &w.chid, &coid)) {
+        test_fail("timer target lifecycle channel", strerror(errno));
+        goto close_channel;
+    }
+    SIGEV_NOTIFICATION_INIT(&ev, coid, 10, 46, NULL);
+    for (unsigned phase = 0; phase < 2; ++phase) {
+        pthread_t worker;
+        w.periodic = phase != 0;
+        w.deleted = false;
+        if (timer_create(CLOCK_MONOTONIC, &ev, &w.tid)) {
+            test_fail("timer target lifecycle create", strerror(errno));
+            break;
+        }
+        printf("timer target lifecycle %s begin\n", phase ? "one" : "zero");
+        w.step = "initial arm or create worker";
+        if (timer_settime(w.tid, 0, &arm, NULL) == 0 &&
+            pthread_create(&worker, NULL, timer_target_worker, &w) == 0) {
+            if (pthread_join(worker, NULL) != 0)
+                abort();
+            if (!w.step && w.periodic) {
+                struct itimerspec remaining;
+                if (timer_gettime(w.tid, &remaining) ||
+                    remaining.it_interval.tv_nsec != 50000000 ||
+                    !target_notification(w.chid))
+                    w.step = "periodic timer after hand-over";
+            }
+        }
+        check(!w.step, phase ? "periodic timer survives target exit" :
+                               "disarm, one-shot expiry and delete on new target",
+              w.step ? w.step : "");
+        if (!w.deleted)
+            (void) timer_delete(w.tid);
+        if (w.step)
+            break;
+    }
+    printf("timer target lifecycle end\n");
+    (void) __connect_detach((uint64_t) coid);
+close_channel:
+    if (w.chid != -1)
+        (void) channel_destroy(w.chid);
 }

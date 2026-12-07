@@ -41,12 +41,21 @@ int rdecl process_pin(process_t *prp)
 
     count = __atomic_load_n(&prp->pin_count, __ATOMIC_RELAXED);
     for (;;) {
-        if (count == UINT_MAX)
+        if (count >= PROCESS_PIN_LIMIT)
             return EAGAIN;
         if (__atomic_compare_exchange_n(&prp->pin_count, &count, count + 1, 0,
                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
             return EOK;
     }
+}
+
+/* Pin, for a debug detach, a process the caller found under process_rcu. A
+ * detach has a debugger's stop to resolve and may not give up, so the limit
+ * process_pin() keeps does not apply.
+ */
+void rdecl process_pin_reserved(process_t *prp)
+{
+    (void) __atomic_fetch_add(&prp->pin_count, 1, __ATOMIC_ACQUIRE);
 }
 
 void rdecl process_unpin(process_t *prp)
@@ -124,6 +133,7 @@ static unsigned process_clear_as_bindings(process_t *target)
  */
 static void process_soul_free(process_t *prp)
 {
+    cred_drop(prp, &prp->cred); /* a create that fails after taking it */
     object_free(NULL, &process_souls, prp);
     object_unreserve(&notification_souls);
 }
@@ -211,6 +221,7 @@ void kext_process_create(void *data)
     prp->pin_count = 0;
     prp->exec_thp = NULL;
     prp->exec_shell = -1;
+    prp->thread_exitfunc = NULL;
     prp->as_borrowers = NULL;
     prp->as_borrow_closed = false;
     if (rtmux_cap_table_init(&prp->endpoint_caps, prp->endpoint_cap_slots,
@@ -218,6 +229,25 @@ void kext_process_create(void *data)
         process_soul_free(prp);
         process_unpin(parent);
         kcall_err(act, ENOMEM);
+        return;
+    }
+
+    /* Inherit the parent's credential, before the new process can be looked up.
+     * Without one the create fails.
+     */
+    struct cred_spare spare = cred_spare_alloc();
+
+    kspinlock_lock(&cred_slock);
+    info = parent->cred->info;
+    info.sgid = parent->cred->info.egid;
+    info.suid = 0; /* The loader will set to euid after loading... */
+    status = cred_set(parent, &prp->cred, &info, &spare);
+    kspinlock_unlock(&cred_slock);
+    cred_spare_free(&spare);
+    if (status != EOK) {
+        process_soul_free(prp);
+        process_unpin(parent);
+        kcall_err(act, status);
         return;
     }
 
@@ -254,7 +284,7 @@ retry_pid:
         kcall_err(act, ENOMEM);
         return;
     }
-    gen = pid_unique; /* advanced under this lock by kext_process_destroy */
+    gen = pid_unique; /* advanced under this lock before an index is freed */
     kspinlock_unlock(&process_vector_slock);
 
     prp->boundary_addr = VM_KERN_SPACE_BOUNDARY;
@@ -262,23 +292,33 @@ retry_pid:
     /* Call out to allow VM to initialize the address space. */
     if ((status = vm_ops->mcreate(prp)) != EOK) {
         kspinlock_lock(&process_vector_slock);
+
+        /* As in kext_process_destroy: the next process at this index must not
+         * carry this pid.
+         */
+        pid_unique = (pid_unique + (PID_MASK + 1)) & INT_MAX;
         vector_rem(&process_vector, PINDEX(pid));
         kspinlock_unlock(&process_vector_slock);
+
+        /* The parent's pin goes first: a teardown of the parent spins for it
+         * inside its kernel call, which the grace period below would wait for.
+         */
+        process_unpin(parent);
+
+        /* A lookup by pid may have found it: wait such readers out, as
+         * kext_process_destroy does, before its credential and soul go. One of
+         * them may have minted a capability over it, so revoke those too.
+         */
+        rcu_sched_synchronize();
+        process_wait_unpinned(prp, 0);
+        cap_revoke_object_all_tables(prp);
         vector_free(&prp->threads);
         process_soul_free(prp);
-        process_unpin(parent);
         kcall_err(act, status);
         return;
     }
     mm_load_begin(prp);
 
-    /* Inherit parents information */
-    kspinlock_lock(&cred_slock);
-    info = parent->cred->info;
-    info.sgid = parent->cred->info.egid;
-    info.suid = 0; /* The loader will set to euid after loading... */
-    cred_set(&prp->cred, &info);
-    kspinlock_unlock(&cred_slock);
     prp->seq = 1;
 
     /* inherit setrlimit/getrlimit settings. kext_proc_set_rlimit rewrites the
@@ -597,17 +637,8 @@ void kext_process_destroy(void *data)
             debug_free(dep);
     }
 
-    /* Unlink the credential. cred_set mutates the shared per-euid refcount
-     * (credential_t.links) and, on the last drop, unlinks and frees the entry
-     * from credential_list. That shared state is serialized by cred_slock at
-     * every other cred_set site, so hold it here too; an unlocked drop races a
-     * concurrent locked cred_set on another hart.
-     */
-    if (prp->cred) {
-        kspinlock_lock(&cred_slock);
-        cred_set(&prp->cred, NULL);
-        kspinlock_unlock(&cred_slock);
-    }
+    /* Unlink the credential. */
+    cred_drop(prp, &prp->cred);
 
     /* Session refcount/free moved to roottask: root_process_t.session is
      * decremented
@@ -730,7 +761,8 @@ void kext_process_destroy(void *data)
      * can never open a use-after-free window.
      */
     cap_revoke_object_all_tables(prp);
-    object_free(NULL, &process_souls, prp);
+    if (!inject_process_soul_hold(prp, pid))
+        object_free(NULL, &process_souls, prp);
     object_unreserve(&notification_souls); /* see process_soul_free */
     SETKSTATUS(act, 1);
 }
@@ -811,12 +843,23 @@ void kext_process_startup(void *data)
          *   - prp->vec_slock around the valid_thp election walk
          */
 
+        /* A credential that cannot be allocated fails the start: the child must
+         * not run with the saved ids it was created with.
+         */
+        struct cred_spare spare = cred_spare_alloc();
+
         kspinlock_lock(&cred_slock);
         info = prp->cred->info;
         info.suid = info.euid;
         info.sgid = info.egid;
-        cred_set(&prp->cred, &info);
+        status = cred_set(prp, &prp->cred, &info, &spare);
         kspinlock_unlock(&cred_slock);
+        cred_spare_free(&spare);
+        if (status != EOK) {
+            process_unpin(prp);
+            kcall_err(act, status);
+            return;
+        }
         kspinlock_lock(&prp->vec_slock);
         thp = prp->valid_thp;
 
@@ -1248,12 +1291,15 @@ static void exec_commit(thread_t *act,
      * Allocation failure leaves the caller and shell owning their originals.
      */
     credential_t *new_cred = NULL;
+    struct cred_spare spare = cred_spare_alloc();
+
     kspinlock_lock(&cred_slock);
     info = shell->cred->info;
     info.suid = info.euid;
     info.sgid = info.egid;
-    rc = cred_set(&new_cred, &info);
+    rc = cred_set(prp, &new_cred, &info, &spare);
     kspinlock_unlock(&cred_slock);
+    cred_spare_free(&spare);
     if (rc != EOK) {
         kcall_err(act, ENOMEM);
         return;
@@ -1267,9 +1313,7 @@ static void exec_commit(thread_t *act,
         (prp->flags & (RTMUX_FLG_PROC_TERMING | RTMUX_FLG_PROC_DESTROYALL)) ||
         !shell->initial_ip || !shell->as_borrow_closed) {
         process_child_locks_unlock(prp, shell);
-        kspinlock_lock(&cred_slock);
-        cred_set(&new_cred, NULL);
-        kspinlock_unlock(&cred_slock);
+        cred_drop(prp, &new_cred);
         kcall_err(act, ESRCH);
         return;
     }
@@ -1286,6 +1330,7 @@ static void exec_commit(thread_t *act,
     prp->base_addr = shell->base_addr;
     prp->pls = NULL;
     prp->canstub = NULL;
+    prp->thread_exitfunc = NULL;
     prp->priv_caps = kap->priv_caps;
     prp->valid_thp = cthp;
     process_child_locks_unlock(prp, shell);
@@ -1300,7 +1345,7 @@ static void exec_commit(thread_t *act,
      * interrupt pending on it; the new image attached nothing, so its first
      * interrupt wait must not return for it. Nothing can set it again now.
      */
-    atomic_clr(&cthp->flags, RTMUX_FLG_THR_INTR_PENDING);
+    (void) intr_take_pending(cthp);
 
     /* Only now may another process create a thread here (thread_create refuses
      * while exec_thp is set): one created during the sweep above could have
@@ -1312,9 +1357,10 @@ static void exec_commit(thread_t *act,
 
     kspinlock_lock(&cred_slock);
     cred_dirty(prp);
-    cred_set(&prp->cred, NULL);
+    credential_t *old_cred = prp->cred;
     prp->cred = new_cred;
     kspinlock_unlock(&cred_slock);
+    cred_drop(prp, &old_cred);
 
     thread_as_reopen_borrowers(prp);
     if (thread_set_as_prp(cthp, prp) != EOK)
@@ -1919,7 +1965,7 @@ void kext_signal_deliver(void *arg)
     rcu_read_lock(&connobj_rcu);
     chp = __atomic_load_n(&prp->sys_chp, __ATOMIC_ACQUIRE);
     status = chp ? notification_deliver(chp, prio, _NOTIFICATION_CODE_SIGNAL,
-                                        (uintptr_t) value, 0, 0)
+                                        (uintptr_t) value, 0, 0, NULL)
                  : ENXIO;
     rcu_read_unlock(&connobj_rcu);
     process_unpin(prp);

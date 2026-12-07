@@ -32,7 +32,8 @@
  *   Debugger object lifetime (prp->debugger): readers take no lock. Attach
  *   publishes the object with a compare-and-swap and detach takes it with an
  *   exchange, both under prp->vec_slock with the debug_detaching count, so no
- *   attach lands while a detach call runs. Detach
+ *   attach lands while a detach call runs, nor, after one that leaves a kill
+ *   to its caller, before the process is gone. Detach
  *   frees the object after an RCU-sched grace period, so a reader inside the
  *   kernel (a debug call, a target thread's fault) never sees it freed;
  *   process destroy frees one still attached once the process has no threads
@@ -283,10 +284,27 @@ void kext_debug_process(void *args)
             status = EINVAL;
             break;
         }
-        if (stopped) {
+
+        /* Only for an attached debugger, as a freeze: with a detach under way,
+         * the thaw is the detach's, which resolves the stop as a whole.
+         */
+        if (dep && stopped) {
+            bool frozen = (thp->flags & RTMUX_FLG_THR_FROZEN) != 0;
+
             /* Preempt-disable marker — needs thp->lock for the thp->flags RMW.
              */
             atomic_clr(&thp->flags, RTMUX_FLG_THR_FROZEN);
+
+            /* A debugger run leaves a frozen thread stopped, and with the
+             * process running nothing else continues it once it is thawed. A
+             * run still stepping over a breakpoint holds the other threads
+             * itself, until the step ends. The fence pairs with the one in
+             * thread_fault: either the end of the step finds the freeze gone,
+             * or this finds the step over.
+             */
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (frozen && !dep->skip_brk)
+                thread_cont(prp, thp, 0);
             status = EOK;
         }
         break;
@@ -470,20 +488,16 @@ static void debug_detaching_drop(process_t *prp)
     kspinlock_unlock(&prp->vec_slock);
 }
 
-/* Look up and pin the process pid names, or NULL. A detach that raised
- * debug_detaching and fails to pin again (a live target with a saturated pin
- * count) drops that count here, while process_rcu still keeps prp valid, so the
- * target does not refuse attaches for ever.
+/* Look up and pin the process pid names for a detach, or NULL if there is none.
  */
-static process_t *debug_pin_pid(pid_t pid, bool detaching)
+static process_t *debug_pin_pid(pid_t pid)
 {
     process_t *prp = lookup_pid_rcu(pid);
 
-    if (prp && process_pin(prp) != EOK) {
-        if (detaching)
-            debug_detaching_drop(prp);
+    if (prp && prp->pid != 0)
+        process_pin_reserved(prp);
+    else
         prp = NULL;
-    }
     rcu_read_unlock(&process_rcu);
     return prp;
 }
@@ -544,9 +558,9 @@ void kext_debug_detach(void *args)
     thread_t *act = get_active_thread(get_cpunum());
     unsigned flags = _DEBUG_FLAG_RLC;
     int kill = 0;
-    bool stopped;
+    bool stopped, stepping = false;
 
-    if (!(prp = debug_pin_pid(pid, false))) {
+    if (!(prp = debug_pin_pid(pid))) {
         kcall_err(act, ESRCH);
         return;
     }
@@ -588,8 +602,13 @@ void kext_debug_detach(void *args)
         flags = dep->flags;
         process_unpin(prp);
         (void) rcu_sched_synchronize();
+
+        /* A run from a breakpoint that has not finished its step over it: the
+         * other threads are still held, with the process not marked stopped.
+         */
+        stepping = dep->skip_brk != NULL;
         debug_free(dep);
-        if (!(prp = debug_pin_pid(pid, true))) {
+        if (!(prp = debug_pin_pid(pid))) {
             SETKSTATUS(act, 0);
             return;
         }
@@ -620,12 +639,18 @@ void kext_debug_detach(void *args)
             (flags & (_DEBUG_FLAG_RLC | _DEBUG_FLAG_KLC)) == _DEBUG_FLAG_KLC)
             kill = 1;
         else {
-            if (stopped)
+            if (stopped || stepping)
                 cont_threads(prp, 0);
             debug_detach_thaw(prp);
         }
     }
-    debug_detaching_drop(prp);
+
+    /* A detach that leaves the kill to its caller stays under way until the
+     * process is gone: a debugger attached before the kill landed would hold a
+     * process about to die under it.
+     */
+    if (!kill)
+        debug_detaching_drop(prp);
 out:
     process_unpin(prp);
 
@@ -670,13 +695,10 @@ void kext_thread_ctl(void *data)
     if (err != ENOERROR) {
         if (err != EOK) {
             kcall_err(act, err);
-        } else {
-            /* Non-preemption marker: kcall_op_thread_ctl already mutated the
-             * target thp under the BKL above; this in-kernel-call fence pairs
-             * the SETKSTATUS write into act with that mutation. In a BKL-less
-             * world the lock coverage moves *into* kcall_op_thread_ctl (needs
-             * thp->lock for the target thread mutation); this site becomes
-             * lock-free (act IS this CPU).
+        } else if (thp != act) {
+            /* A caller that targeted itself may have moved to another hart and
+             * be running there; its status was preset at kernel entry. Only
+             * another target leaves it to be set here.
              */
             SETKSTATUS(act, 0);
         }

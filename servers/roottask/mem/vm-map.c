@@ -9,6 +9,7 @@
 #include <sys/trace.h>
 #include <hwres-types.h>
 #include "mm-internal.h"
+#include "pa-pq.h"
 #include "root-process.h"
 
 #define VM_MAP_HWRES_COUNT 16
@@ -40,25 +41,155 @@ static int phys_range_in_hwres(pid_t pid,
     }
 }
 
-static int contained_phys_map_ok(pid_t pid, mem_map_t *msg)
+int contained_phys_map_ok(pid_t pid, paddr64_t start, uint64_t len)
 {
-    paddr64_t start;
     paddr64_t end;
 
-    if (!root_proc(pid)->phys_contained || !(msg->i.flags & MAP_PHYS) ||
-        (msg->i.flags & MAP_ANON))
+    if (!root_proc(pid)->phys_contained)
         return EOK;
 
-    start = (paddr64_t) msg->i.offset;
-    if (msg->i.len == 0 || UINT64_MAX - start < msg->i.len)
+    if (len == 0 || UINT64_MAX - start < len)
         return EINVAL;
-    end = ROUNDUP(start + msg->i.len, __PAGESIZE) - 1;
+    end = ROUNDUP(start + len, __PAGESIZE) - 1;
     if (end < start)
         return EINVAL;
     if (phys_range_in_hwres(pid, start, end, HWRES_MEMORY) ||
         phys_range_in_hwres(pid, start, end, HWRES_PCI_MEMORY))
         return EOK;
     return EPERM;
+}
+
+int contained_object_ok(pid_t pid, const path_object_t *obp)
+{
+    struct pa_quantum *pq;
+    int status = EOK;
+
+    if (!root_proc(pid)->phys_contained || !obp ||
+        obp->hdr.type != OBJECT_MEM_SHARED ||
+        (obp->mem.mm.flags & (SHMCTL_PHYS | SHMCTL_ANON | MM_SHMEM_IFS)) !=
+            SHMCTL_PHYS)
+        return EOK;
+    for (pq = obp->mem.mm.pmem; pq && status == EOK; pq = pa_pq_inuse_next(pq))
+        status = contained_phys_map_ok(pid, pa_quantum_to_paddr(pq),
+                                       NQUANTUM_TO_LEN(pa_pq_run(pq)));
+    return status;
+}
+
+struct phys_span {
+    uint64_t first, last;
+};
+
+/* walk_asinfo callback: stop, with 0, at a RAM entry that overlaps the span. */
+static int span_misses_ram(struct asinfo_entry *as, char *name, void *data)
+{
+    const struct phys_span *span = data;
+
+    (void) name;
+    return as->start > span->last || as->end < span->first;
+}
+
+/* The pages [start, start + len) touches. False when it is empty or its end
+ * does not fit.
+ */
+static bool phys_pages(uint64_t start, uint64_t len, struct phys_span *span)
+{
+    if (len == 0 || len > UINT64_MAX - start ||
+        start + len > UINT64_MAX - (__PAGESIZE - 1))
+        return false;
+    span->first = ROUNDDOWN(start, __PAGESIZE);
+    span->last = ROUNDUP(start + len, __PAGESIZE) - 1;
+    return true;
+}
+
+/* Whether [start, start + len), rounded out to pages, is device space: it lies
+ * within physical addresses and touches no RAM. The asinfo "memory" entry, and
+ * with it the memory hardware resource, spans the whole physical space, and not
+ * every device window has an entry of its own, so RAM is what is excluded.
+ */
+static bool phys_range_is_device(uint64_t start, uint64_t len)
+{
+    struct phys_span span;
+
+    return phys_pages(start, len, &span) && span.last <= last_paddr &&
+           walk_asinfo("ram", span_misses_ram, &span) != 0;
+}
+
+int phys_map_allowed(pid_t pid, uint64_t start, uint64_t len)
+{
+    struct phys_span span;
+    root_proc_info_t info;
+
+    if (phys_range_is_device(start, len))
+        return EOK;
+    if (!phys_pages(start, len, &span) || span.last > last_paddr)
+        return EINVAL;
+
+    /* RAM: the physical memory authority names any of it, and the trace
+     * authority its ring.
+     */
+    if (process_query_info(pid, &info) != EOK)
+        return EPERM;
+    if (info.may_map_phys_ram)
+        return EOK;
+    if (info.trace_ring_end && span.first >= info.trace_ring_start &&
+        span.last <= info.trace_ring_end)
+        return EOK;
+    return EPERM;
+}
+
+/* Whether a MAP in process pid, requested by process requester, may name the
+ * physical range [start, start + len): within what each of them holds if it is
+ * contained, and within the requester's authority.
+ */
+static int named_range_ok(pid_t pid,
+                          pid_t requester,
+                          uint64_t start,
+                          uint64_t len)
+{
+    int status = contained_phys_map_ok(pid, start, len);
+
+    if (status == EOK)
+        status = contained_phys_map_ok(requester, start, len);
+    return status == EOK ? phys_map_allowed(requester, start, len) : status;
+}
+
+/* Which physical addresses a MAP may reach, however it names them. MAP_PHYS
+ * (which a /dev/mem descriptor implies) gives them by offset, and so does typed
+ * memory unless it allocates: a given range and an allocatable mapping take the
+ * pages at the offset as they are. An allocation from a pool outside system RAM
+ * does the same with whatever the pool covers, so the whole pool has to be the
+ * requester's to name; only one from system RAM gets pages that roottask owns
+ * and initializes. MAP_ANON memory names nothing.
+ * Return value: EOK, EINVAL or EPERM.
+ */
+static int map_phys_names_ok(ioserv_context_t *ctp,
+                             pid_t pid,
+                             const path_object_t *object,
+                             const mem_map_t *msg)
+{
+    const struct pa_restrict *rp;
+    uint32_t flags = msg->i.flags;
+    int status = EOK;
+
+    if (!object || object->hdr.type != OBJECT_MEM_TYPED) {
+        if ((flags & (MAP_PHYS | MAP_ANON)) != MAP_PHYS) {
+            status = contained_object_ok(pid, object);
+            return status == EOK ? contained_object_ok(ctp->info.pid, object)
+                                 : status;
+        }
+    } else if (flags & (IMAP_TYMEM_ALLOCATE | IMAP_TYMEM_ALLOCATE_CONTIG)) {
+        if (!(object->mem.mm.flags & MM_MEM_RDB))
+            return EOK;
+        if (!proc_isaccess(0, &ctp->info))
+            return EPERM;
+        for (rp = object->mem.mm.restriction; rp && status == EOK;
+             rp = rp->next)
+            status = named_range_ok(pid, ctp->info.pid, rp->start,
+                                    rp->end - rp->start + 1);
+        return status;
+    }
+    return named_range_ok(pid, ctp->info.pid, (uint64_t) msg->i.offset,
+                          msg->i.len);
 }
 
 /* Find the memory object backing an mmap fd.
@@ -68,16 +199,14 @@ static int contained_phys_map_ok(pid_t pid, mem_map_t *msg)
  *
  * Returns the object locked when one is found. Parameters:
  *   ctp     : I/O service context of the requesting client
- *   prp_pid : pid of the requesting process
- *   prp     : requesting process (kernel-side handle)
+ *   target  : the process a MAP is made in (NULL for a query)
  *   fd      : the fd to map
  *   msg     : the client's mmap request (may be NULL for a query)
  *   obpp    : OUT — receives the memory object (possibly NULL)
  * Return value: EOK on success, or an errno on failure.
  */
 int vm_find_object(ioserv_context_t *ctp,
-                   pid_t prp_pid,
-                   process_t *prp,
+                   struct vm_map_target *target,
                    int fd,
                    mem_map_t *msg,
                    path_object_t **obpp)
@@ -141,7 +270,7 @@ int vm_find_object(ioserv_context_t *ctp,
         if (proc_thread_pool_reserve() != 0) {
             return EAGAIN;
         }
-        status = vm_open_fd(ctp, prp_pid, prp, msg, &object);
+        status = vm_open_fd(ctp, target, msg, &object);
         proc_thread_pool_reserve_done();
     } else {
         status = EOK;
@@ -157,18 +286,15 @@ int vm_find_object(ioserv_context_t *ctp,
  * before it unmaps and shuts the process down, and an exec before it drops the
  * old address space. Holding the process lock as well kept a SIGKILL of the
  * target, which needs it to start the exit, waiting for the whole fill, so the
- * fill's exit check (pq_zero) never saw the exit begin. The object is resolved
- * under both: that may drop the address-space lock to ask a file's server
- * (vm_open_fd), and the process lock keeps the target the same process
- * meanwhile. Parameters:
- *   pid    : the target
- *   locked : nonzero while its process lock is held; cleared here
+ * fill's exit check (pq_zero) never saw the exit begin. Asking a file's server
+ * for the object (vm_open_fd) drops it before the exchange and comes back with
+ * the address-space lock alone.
  */
-static void vm_map_peer_unlock(pid_t pid, int *locked)
+void vm_map_peer_unlock(struct vm_map_target *target)
 {
-    if (*locked) {
-        root_proc_unlock(pid);
-        *locked = 0;
+    if (target->peer_locked) {
+        root_proc_unlock(target->pid);
+        target->peer_locked = false;
     }
 }
 
@@ -180,22 +306,19 @@ static void vm_map_peer_unlock(pid_t pid, int *locked)
  * instrumentation is enabled and replies with the resulting address and real
  * size. Parameters:
  *   ctp     : I/O service context of the requesting client
- *   prp_pid : pid of the target process
- *   prp     : target process (kernel-side handle)
+ *   target  : the process the MAP is made in, its address-space lock held;
+ *             a peer's process lock is dropped once the object is resolved,
+ *             or before a file's server is asked for it (vm_map_peer_unlock).
+ *             prp NULL on return: no lock is held (vm_open_fd)
  *   msg     : the mmap request / reply buffer
  *   grownp  : OUT — set to a reference on the object when a growth of it may
  *             still have mappings to make (vm_grow_drain), else left alone
- *   peer_locked : nonzero when the MAP is made by another process (_MEM_PEER)
- *             and the target's process lock is held; dropped and cleared
- *             here once the object is resolved (vm_map_peer_unlock)
  * Return value: a IOSERV_PTR reply on success, or an errno on failure.
  */
 int vm_map(ioserv_context_t *ctp,
-           pid_t prp_pid,
-           process_t *prp,
+           struct vm_map_target *target,
            mem_map_t *msg,
-           path_object_t **grownp,
-           int *peer_locked)
+           path_object_t **grownp)
 {
     void *addr;
     size_t size;
@@ -206,7 +329,7 @@ int vm_map(ioserv_context_t *ctp,
     int handle_backed = 0;
     int created_anon_shared = 0;
     uint32_t handle_flags = 0;
-    pid = prp_pid;
+    pid = target->pid;
 
     switch (msg->i.flags & MAP_TYPE) {
     case 0:
@@ -257,8 +380,6 @@ int vm_map(ioserv_context_t *ctp,
             return EINVAL;
         }
     } else if (msg->i.flags & MAP_PHYS) {
-        paddr64_t end;
-
         if (!proc_isaccess(0, &ctp->info)) {
             /* This is the test for MAP_PRIVATE mappings. The test for
              * MAP_PHYS|MAP_SHARED should check permissions on /dev/mem, but
@@ -269,13 +390,8 @@ int vm_map(ioserv_context_t *ctp,
         if (msg->i.fd != NOFD) {
             return EINVAL;
         }
-        end = ROUNDUP((uint64_t) msg->i.offset + msg->i.len, __PAGESIZE) - 1;
-        if ((end < (uint64_t) msg->i.offset) || (end > last_paddr)) {
-            /* attempt to map beyond end of physical memory. */
-            return EINVAL;
-        }
     } else if (!handle_backed) {
-        status = vm_find_object(ctp, prp_pid, prp, msg->i.fd, msg, &object);
+        status = vm_find_object(ctp, target, msg->i.fd, msg, &object);
         if (status != EOK)
             return status;
 
@@ -289,21 +405,24 @@ int vm_map(ioserv_context_t *ctp,
             *grownp = path_object_clone(object);
     }
 
-    /* DMA/MMIO containment: once an address space has self-restricted
-     * (_PROC_PHYS_CONTAIN), every further specific-address MAP_PHYS is refused.
-     * An LKL domain maps all of its device MMIO up front during hardware
-     * discovery and needs no more afterward, so sealing here confines a
-     * later-compromised domain to the register windows it already holds. This
-     * runs after fd resolution too, so a fd-backed /dev/mem mapping — where
-     * devmem_check adds MAP_PHYS inside vm_find_object above — cannot slip
-     * past. MAP_ANON DMA buffers stay exempt (their MAP_ANON is still set here;
-     * it is only stripped below). Inert for every process that never
-     * self-restricts.
+    /* Which physical addresses the mapping may name, checked after fd and
+     * handle resolution, so that a /dev/mem or typed memory object (whose flags
+     * come from there) cannot slip past.
+     *
+     * DMA/MMIO containment is part of it: once an address space has
+     * self-restricted (_PROC_PHYS_CONTAIN), only the ranges it claimed may be
+     * named by address. An LKL domain maps all of its device MMIO up front
+     * during hardware discovery and needs no more afterward, so this confines a
+     * later-compromised domain to the register windows it already holds.
+     * MAP_ANON DMA buffers stay exempt (their MAP_ANON is still set here; it is
+     * only stripped below).
      */
-    status = contained_phys_map_ok(prp_pid, msg);
+    status = map_phys_names_ok(ctp, pid, object, msg);
     if (status != EOK) {
         if (object)
             memobj_unlock(object);
+        if (handle_backed)
+            path_object_done(object);
         return status;
     }
 
@@ -324,12 +443,14 @@ int vm_map(ioserv_context_t *ctp,
             memobj_unlock(object);
             if (created_anon_shared)
                 (void) object_done(object);
+            if (handle_backed)
+                path_object_done(object);
         }
         return EAGAIN;
     }
 
-    vm_map_peer_unlock(prp_pid, peer_locked);
-    status = root_vm_ops.mmap(prp_pid, prp, msg->i.addr, msg->i.len,
+    vm_map_peer_unlock(target);
+    status = root_vm_ops.mmap(pid, target->prp, msg->i.addr, msg->i.len,
                               (int) msg->i.prot, (int) msg->i.flags, object,
                               (uint64_t) msg->i.offset, msg->i.align,
                               msg->i.preload, msg->i.fd, &addr, &size);
@@ -377,6 +498,9 @@ int vm_map(ioserv_context_t *ctp,
     if (object) {
         memobj_unlock(object);
     }
+    /* The mapping, if made, holds the object now. */
+    if (handle_backed)
+        path_object_done(object);
 
     if (status) {
         if (created_anon_shared)

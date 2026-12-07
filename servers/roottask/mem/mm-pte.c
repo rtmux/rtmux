@@ -22,38 +22,80 @@ struct pte_manip {
 };
 
 
+/* The most a single kernel call manipulates: one 2 MiB region, so the time
+ * spent with interrupts off under the kernel's as_slock, and the tables it
+ * reserves for the walk before taking it, stay bounded.
+ */
+#define PTE_CHUNK ((uintptr_t) 2 * 1024 * 1024)
+
 /* Drive a PTE manipulation through the kernel.
  *
- * Validates page alignment, primes the manipulation state, and issues the
- * __KSYS_PRIV_MANIPULATE syscall (retrying on EINTR). Parameters:
+ * Checks page alignment (EINVAL, except for an unmap) and issues
+ * __KSYS_PRIV_MANIPULATE once per 2 MiB region of the range (PTE_OP_PREEMPT),
+ * returning to roottask between them, so interrupts and preemption are taken
+ * between regions (retrying a region on EINTR). An UNMAP goes on past a region
+ * it cannot finish and returns that error at the end. On return manip->mapped
+ * is how far the calls got before the first failure, and tlb_flush_pending
+ * carries TLB_FLUSH_LOAD_DEFERRED if any region deferred its flush; the rest of
+ * manip->data describes the last region. Parameters:
  *   manip : the manipulation descriptor (op, range, protection, ...)
  * Return value: EOK on success, else an error code
  */
 static int pte_manipulate(struct pte_manip *manip)
 {
-    int r;
+    uintptr_t first = manip->data.start;
+    uintptr_t last = manip->data.end;
+    bool map = (manip->data.op & PTE_OP_MAP) != 0;
+    paddr_t paddr = map ? manip->data.paddr : 0; /* only a MAP has one */
+    unsigned deferred = 0;
+    int r = EOK, first_err = EOK;
 
-    if (ADDR_OFFSET(manip->data.start) != 0)
-        crash();
-    if (ADDR_OFFSET(manip->data.end + 1) != 0)
-        crash();
-    if ((manip->data.op & PTE_OP_MAP) && (ADDR_OFFSET(manip->data.paddr) != 0))
-        crash();
-
-    manip->state = MSTATE_SPLIT_START;
-    manip->mapped = manip->data.first = manip->data.start;
-    manip->data.split_end = manip->data.end;
-    manip->data.tlb_flush_pending = 0;
+    manip->mapped = first;
+    if (ADDR_OFFSET(first) != 0 || ADDR_OFFSET(last + 1) != 0 ||
+        (map && ADDR_OFFSET(paddr) != 0)) {
+        /* An unmap's caller drops its record of the range whatever it is told,
+         * which would leave the pages mapped behind it.
+         */
+        if (manip->data.op & PTE_OP_UNMAP)
+            crash();
+        manip->data.tlb_flush_pending = 0;
+        return EINVAL;
+    }
 
     /* Always go into the kernel: U-mode roottask can't manipulate PTEs
      * directly, so there is no in-kernel direct-call path.
      */
     manip->data.op |= PTE_OP_PREEMPT;
-    do {
-        r = (int) syscall_priv(__KSYS_PRIV_MANIPULATE, manip);
-    } while (r == EINTR);
+    for (uintptr_t va = first; va <= last && va >= first;) {
+        uintptr_t end = va | (PTE_CHUNK - 1);
 
-    return r;
+        if (end > last)
+            end = last;
+        manip->state = MSTATE_SPLIT_START;
+        manip->data.first = manip->data.start = va;
+        manip->data.end = manip->data.split_end = end;
+        if (map)
+            manip->data.paddr = paddr + (va - first);
+        manip->data.tlb_flush_pending = 0;
+        do {
+            r = (int) syscall_priv(__KSYS_PRIV_MANIPULATE, manip);
+        } while (r == EINTR);
+        deferred |= manip->data.tlb_flush_pending & TLB_FLUSH_LOAD_DEFERRED;
+
+        /* An UNMAP that cannot split a mark keeps it and goes on: the other
+         * regions still lose their entries, as the caller's map records will
+         * say they did.
+         */
+        if (r != EOK && !(manip->data.op & PTE_OP_UNMAP))
+            break;
+        if (r != EOK && first_err == EOK)
+            first_err = r;
+        if (first_err == EOK)
+            manip->mapped = end + 1;
+        va = end + 1;
+    }
+    manip->data.tlb_flush_pending = deferred;
+    return first_err != EOK ? first_err : r;
 }
 
 
@@ -253,12 +295,54 @@ int pte_prealloc(address_t *adp, uintptr_t start, uintptr_t end)
 }
 
 
+/* Take the page tables an unmap of [start, end] would need, before it: a
+ * level-one past-end mark that covers a 2 MiB region only part of which the
+ * unmap clears is split into a table of marks (PTE_OP_SPLITMARK). Only the
+ * regions holding start and end can be covered in part. With no table to be had
+ * this fails with ENOMEM and nothing is changed, so the unmap that would have
+ * dropped the mark is not made. Parameters:
+ *   adp   : address space
+ *   start : range start VA (page aligned)
+ *   end   : range end VA (inclusive)
+ * Return value: EOK on success, else an error code
+ */
+static int pte_split_region(address_t *adp, uintptr_t start, uintptr_t end)
+{
+    struct pte_manip manip = {0};
+
+    manip.data.adp = adp;
+    manip.data.start = start;
+    manip.data.end = end;
+    manip.data.op = PTE_OP_SPLITMARK;
+    return pte_manipulate(&manip);
+}
+
+int pte_split_marks(address_t *adp, uintptr_t start, uintptr_t end)
+{
+    uintptr_t head_end = start | (PTE_CHUNK - 1);
+    uintptr_t tail = end & ~(PTE_CHUNK - 1);
+    int r = EOK;
+
+    if (head_end > end)
+        head_end = end;
+    /* A region the range covers whole holds no mark it covers in part. */
+    if ((start & (PTE_CHUNK - 1)) || ((head_end + 1) & (PTE_CHUNK - 1)))
+        r = pte_split_region(adp, start, head_end);
+    if (r == EOK && tail > start && ((end + 1) & (PTE_CHUNK - 1)))
+        r = pte_split_region(adp, tail, end);
+    return r;
+}
+
+
 /* Mark a virtual address range past the end of the object it maps.
  *
  * The pages get an invalid PTE with the PTE_SW_BUS mark, so an access faults
  * with SIGBUS instead of SIGSEGV (POSIX mmap, for whole pages following the end
  * of an object), until a growth of the object maps them or an unmap clears the
- * mark. Parameters:
+ * mark. On failure the 2 MiB regions done before the one that failed are
+ * unmapped again, marks there before the call included: the range is left
+ * unmapped, as every caller leaves it on failure, so one that does not record
+ * the marks keeps none in it. Parameters:
  *   adp   : address space
  *   start : range start VA (page aligned)
  *   end   : range end VA (inclusive)
@@ -267,6 +351,7 @@ int pte_prealloc(address_t *adp, uintptr_t start, uintptr_t end)
 int pte_bad(address_t *adp, uintptr_t start, uintptr_t end)
 {
     struct pte_manip manip;
+    int r;
 
     manip.data.adp = adp;
     manip.data.start = start;
@@ -275,5 +360,21 @@ int pte_bad(address_t *adp, uintptr_t start, uintptr_t end)
     manip.data.prot = 0;
     manip.data.shmem_flags = 0;
     manip.data.paddr = 0;
-    return pte_manipulate(&manip);
+    r = pte_manipulate(&manip);
+    if (r != EOK && manip.mapped > start) {
+        uintptr_t whole = (start + PTE_CHUNK - 1) & ~(PTE_CHUNK - 1);
+
+        /* The whole regions done need no table to unmap. The first, if done in
+         * part, holds a table of marks unless a whole-region mark was there
+         * already, which the BAD left alone and whose split may fail: it goes
+         * last, and when it cannot be split it stays as it was.
+         */
+        if (manip.mapped > whole)
+            (void) pte_unmap(adp, whole, manip.mapped - 1, NULL);
+        if (whole > start)
+            (void) pte_unmap(adp, start,
+                             (whole < manip.mapped ? whole : manip.mapped) - 1,
+                             NULL);
+    }
+    return r;
 }

@@ -29,10 +29,6 @@
 #include "externs.h"
 #include "pa-priv.h"
 
-/* blk_head is mirrored from kernel-side state, used only by a few roottask-side
- * scanners (vm_info etc.); kext_pa_init writes it.
- */
-struct block_head **blk_head;
 unsigned mm_flags = MM_FLAG_VPS;
 int munmap_flags_default = MM_UNMAP_INIT_REQUIRED;
 
@@ -232,26 +228,36 @@ void pa_free_fake(struct pa_quantum *pq)
 }
 
 
+/* A walk of a block's free runs that allocations and frees keep starting over
+ * is given up after this many times.
+ */
+#define PA_FREE_INFO_RESTARTS 8
+
 /* pa_free_info — iterate the pa free-list and accumulate per- restriction
  * totals. The kernel extension does one freeq step per call; roottask applies
- * the user-supplied restriction filter between calls.
+ * the user-supplied restriction filter between calls. Where free memory changes
+ * too often for a walk to end, the totals are those of the longest walk made.
  */
 void pa_free_info(struct pa_restrict *restriction,
                   paddr_t *totalp,
                   paddr_t *contigp)
 {
     paddr_t total = 0, contig = 0, start, end;
-    struct block_head **bhp;
     struct pa_restrict *rp;
-    struct kcall_args_pa_free_info data;
 
-    bhp = blk_head;
-    for (;;) {
-        data.bh = *bhp++;
-        if (!data.bh)
-            break;
-        data.generation = data.bh->generation - 1; /* force restart */
-        while (syscall_priv(__KSYS_PRIV_PA_FREE_INFO, &data)) {
+    for (unsigned blk = 0;; blk++) {
+        struct kcall_args_pa_free_info data = {.blk = blk};
+        paddr_t most = 0, longest = 0;
+        unsigned generation = 0, restarts = 0;
+        bool walking = false;
+        long rc;
+
+        while ((rc = syscall_priv(__KSYS_PRIV_PA_FREE_INFO, &data)) ==
+               PA_FREE_INFO_RUN) {
+            if (walking && data.generation != generation)
+                restarts++;
+            walking = true;
+            generation = data.generation;
             for (rp = restriction; rp; rp = rp->next) {
                 start = max(data.run_start, rp->start);
                 end = min(data.run_end, rp->end);
@@ -262,7 +268,16 @@ void pa_free_info(struct pa_restrict *restriction,
                         data.contig = sz;
                 }
             }
+            most = max(most, data.total);
+            longest = max(longest, data.contig);
+            if (restarts > PA_FREE_INFO_RESTARTS) {
+                data.total = most;
+                data.contig = longest;
+                break;
+            }
         }
+        if (rc == PA_FREE_INFO_NO_BLOCK)
+            break;
         total += data.total;
         if (data.contig > contig)
             contig = data.contig;
@@ -288,8 +303,7 @@ int pa_sysram_overlap(struct pa_restrict *res)
 
 /* pa_init / pa_start_background — boot-time syscalls. pa_init's OUT params
  * populate the roottask-side cached values (last_paddr, restrict_proc,
- * restrict_user, system_heap_vaddr, blk_head pointer for the few roottask call
- * sites that walk it).
+ * restrict_user, system_heap_vaddr).
  */
 struct kcall_args_pa_init {
     unsigned colors;
@@ -298,7 +312,6 @@ struct kcall_args_pa_init {
     struct pa_restrict *restrict_proc_out;
     struct pa_restrict *restrict_user_out;
     struct vaddr_range system_heap_vaddr_out;
-    struct block_head **blk_head_out;
 };
 
 void pa_init(unsigned colors)
@@ -310,7 +323,6 @@ void pa_init(unsigned colors)
     restrict_proc = data.restrict_proc_out;
     restrict_user = data.restrict_user_out;
     system_heap_vaddr = data.system_heap_vaddr_out;
-    blk_head = data.blk_head_out;
 }
 
 

@@ -208,6 +208,7 @@ ksys_interrupt_attach_event(thread_t *act,
     /* Likewise a notification the delivery could never carry out. */
     if ((status = sigevent_notification_target(&event)) != EOK)
         return status;
+    sigevent_prio_clamp(act, &event);
 
     if ((level = interrupt_kcall_level(act, kap->intr)) == -1)
         return ENOERROR;
@@ -412,14 +413,15 @@ int kdecl ksys_interrupt_wait(thread_t *act,
         return ENOERROR;
     }
 
-    if (act->flags & RTMUX_FLG_THR_INTR_PENDING) {
-        /* Atomic clear — paired with the atomic_or of the trap handler's
-         * INTR_KIND_THREAD wake. Preserves cross-CPU ordering against other
+    unsigned mark = intr_take_pending(act);
+
+    if (mark) {
+        /* Taken by an atomic test-and-clear, paired with the atomic_or of the
+         * trap handler's INTR_KIND_THREAD wake: only the call that clears the
+         * mark returns with it. Preserves cross-CPU ordering against other
          * paths that read-modify-write act->flags (force_ready KILLSELF set,
          * exec KCALL_ERR_SET set, etc.).
          */
-        atomic_clr((volatile unsigned *) &act->flags,
-                   RTMUX_FLG_THR_INTR_PENDING);
         act->timeout_flags = 0;
         CRITICAL_MARK_THREAD(act);
 
@@ -430,6 +432,13 @@ int kdecl ksys_interrupt_wait(thread_t *act,
         if (unmask_requested) {
             interrupt_unmask_for_thread(act);
         }
+
+        /* The return may still pass through kernel_exit (a reschedule the call
+         * left pending), where a kill can land before the thread takes this
+         * interrupt: marked as for a wait that ended on it, and cleared by
+         * whichever return to the caller's code comes first.
+         */
+        intr_note_woken(act, mark & RTMUX_FLG_THR_INTR_PROCESS);
         _TRACE_IST_DISPATCH(NULL, act);
         return EOK;
     }
@@ -460,9 +469,18 @@ int kdecl ksys_interrupt_wait(thread_t *act,
     }
 
     SETKSTATUS(act, 0);
-    thread_wake_open(act); /* one waker may now end this wait */
+    /* one waker may now end this wait */
+    thread_wake_open(act, THREAD_WAIT_INTR);
     act->state = STATE_INTR;
     _TRACE_TH_EMIT_STATE(act, INTR);
+
+    /* A delivery on another hart that saw the IST not waiting marks it pending,
+     * fences and looks at its state again (interrupt_ist_claim): fenced the
+     * same way between the state store and the pending check below, one of the
+     * two sees the other, and the interrupt is not left marked on an IST that
+     * sleeps.
+     */
+    cpu_smp_mb();
 
     /* The final pending-bit check and the switch away must exclude the
      * same-hart PLIC handler throughout.

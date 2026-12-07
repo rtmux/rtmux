@@ -306,7 +306,8 @@ int hwres_handler(message_context_t *mctp,
 
     pid = (msg->i.pid > 0) ? (pid_t) msg->i.pid : ctp->info.pid;
     if ((cmd == HWRES_REQ_CREATE || cmd == HWRES_REQ_CLAIM) &&
-        pid == ctp->info.pid && root_proc(pid)->phys_contained) {
+        (root_proc(ctp->info.pid)->phys_contained ||
+         root_proc(pid)->phys_contained)) {
         return proc_status(ctp, EPERM);
     }
     ctp->status = ret = EOK;

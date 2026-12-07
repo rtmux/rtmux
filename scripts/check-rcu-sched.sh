@@ -23,6 +23,21 @@ need_order arch/riscv/cpu-misc.c \
     'wfi' \
     'idle entry must publish a quiescent state before WFI'
 
+if ! awk '
+    /static inline void sfence_vma\(\)/ { in_fence = 1 }
+    in_fence && /__asm__ volatile\("sfence\.vma zero, zero" ::: "memory"\);/ { ok = 1 }
+    in_fence && /^}/ { in_fence = 0 }
+    END { exit !ok }
+' arch/riscv/include/cpu-inline.h; then
+    echo "RCU-sched: sfence_vma must be a compiler memory barrier" >&2
+    exit 1
+fi
+
+need_order arch/riscv/as.c \
+    'sfence_vma();' \
+    '__atomic_store_n(&get_pcpu()->pc_as_adp, adp,' \
+    'a switch must record the address space it left only after the TLB flush'
+
 need_order arch/riscv/exit.c \
     'if (!(thp->reg.sstatus & SSTATUS_SPP))' \
     'rcu_sched_quiescent();' \
@@ -1607,7 +1622,9 @@ if ! awk '
     in_attach && /RTMUX_NODE_CMP\(kap->nd, RTMUX_LOCAL_NODE\)/ && !saw_remote {
         saw_remote = NR
     }
-    in_attach && /\(prps = remote_ipc.prp\)/ { saw_remote_prp = NR }
+    in_attach && /prps = __atomic_load_n\(&remote_ipc\.prp, __ATOMIC_ACQUIRE\);/ {
+        saw_remote_prp = NR
+    }
     in_attach && /\(chp = remote_ipc.chp\)/ { saw_remote_chp = NR }
     in_attach && /goto common;/ && saw_remote && !saw_remote_goto {
         saw_remote_goto = NR
@@ -1674,6 +1691,7 @@ rcu_wait_callers=$(
         sed 's/:[0-9][0-9]*:/:/'
 )
 rcu_wait_callers_expected='kernel/ext/debug.c:        (void) rcu_sched_synchronize();
+kernel/ext/process.c:        rcu_sched_synchronize();
 kernel/ext/process.c:    rcu_sched_synchronize();
 kernel/ipc/channel.c:        rcu_sched_synchronize();
 kernel/ipc/channel.c:    rcu_sched_synchronize();
@@ -2523,7 +2541,7 @@ if ! awk '
     in_cred && /lookup_pid_rcu\(kap->pid\)/ { saw_lookup = NR }
     in_cred && /process_pin\(prp\)/ { saw_pin = NR }
     in_cred && /rcu_read_unlock\(&process_rcu\);/ { saw_unlock = NR }
-    in_cred && /cred_set\(&prp->cred, kap->cip\)/ { saw_set = NR }
+    in_cred && /cred_set\(prp, &prp->cred, kap->cip, &spare\)/ { saw_set = NR }
     in_cred && /process_unpin\(prp\)/ { saw_unpin = NR }
     in_cred && /lookup_pid\(kap->pid\)/ { saw_plain = NR }
     in_cred && /^}/ { in_cred = 0 }
@@ -2694,11 +2712,25 @@ if ! awk '
     in_create && /process_pin\(parent\)/ { saw_pin = NR }
     in_create && /rcu_read_unlock\(&process_rcu\);/ { saw_unlock = NR }
     in_create && /vm_ops->mcreate\(prp\)/ { saw_mcreate = NR }
-    in_create && /parent->cred->info/ { saw_parent_cred = NR }
+    in_create && /info = parent->cred->info;/ { saw_parent_cred = NR }
+    in_create && /cred_set\(parent, &prp->cred, &info, &spare\)/ { saw_cred = NR }
+    in_create && /vector_add\(&process_vector, prp, 0\)/ { saw_publish = NR }
+    in_create && /process_unpin\(parent\);/ { last_unpin = NR }
+    in_create && /rcu_sched_synchronize\(\);/ {
+        saw_sync = NR
+        unpin_before_sync = last_unpin
+    }
     in_create && /kspinlock_lock\(&parent->vec_slock\);/ { saw_parent_lock = NR }
     in_create && /parent->child = prp;/ { saw_child_link = NR }
     in_create && /process_unpin\(parent\);/ && saw_child_link {
         saw_success_unpin = NR
+    }
+    in_create && /^[[:space:]]*process_wait_unpinned\(prp, 0\);/ { saw_wait = NR }
+    in_create && /^[[:space:]]*cap_revoke_object_all_tables\(prp\);/ {
+        saw_revoke = NR
+    }
+    in_create && saw_revoke && /process_soul_free\(prp\);/ && !freed_revoked {
+        freed_revoked = NR
     }
     in_create && /lookup_pid\(kap->parent_pid\)/ { saw_plain = NR }
     in_create && /^}/ { in_create = 0 }
@@ -2706,14 +2738,18 @@ if ! awk '
         exit !(saw_lookup && saw_pin && saw_unlock && saw_mcreate &&
                saw_parent_cred && saw_parent_lock && saw_child_link &&
                saw_success_unpin && saw_lookup < saw_pin &&
-               saw_pin < saw_unlock && saw_unlock < saw_mcreate &&
-               saw_mcreate < saw_parent_cred &&
-               saw_parent_cred < saw_parent_lock &&
+               saw_pin < saw_unlock && saw_unlock < saw_parent_cred &&
+               saw_parent_cred < saw_cred && saw_cred < saw_publish &&
+               saw_publish < saw_mcreate && saw_mcreate < unpin_before_sync &&
+               unpin_before_sync < saw_sync && saw_sync < saw_parent_lock &&
                saw_parent_lock < saw_child_link &&
-               saw_child_link < saw_success_unpin && !saw_plain)
+               saw_child_link < saw_success_unpin && saw_sync < saw_wait &&
+               saw_wait < saw_revoke && saw_revoke < freed_revoked &&
+               freed_revoked < saw_parent_lock &&
+               !saw_plain)
     }
 ' kernel/ext/process.c; then
-    echo "RCU-sched: process_create must pin parent after lookup_pid_rcu" >&2
+    echo "RCU-sched: process_create parent pin, credential, grace period, pin wait or capability revoke order" >&2
     exit 1
 fi
 
@@ -2803,15 +2839,20 @@ if ! awk '
     in_destroy && /process_child_locks_lock\(prp, proc\);/ { saw_lock = NR }
     in_destroy && /prp->child = child->sibling;/ { saw_unlink = NR }
     in_destroy && /proc->child = child;/ { saw_link = NR }
-    in_destroy && /process_child_locks_unlock\(prp, proc\);/ { saw_unlock = NR }
-    in_destroy && /kspinlock_lock\(&process_vector_slock\);/ && saw_unlock {
+    in_destroy && /process_child_locks_unlock\(prp, proc\);/ && saw_unlink {
+        if (!saw_link) early_unlock = 1
+        saw_unlock = NR
+    }
+    in_destroy && /^    kspinlock_lock\(&process_vector_slock\);/ && saw_unlock {
         saw_after = NR
         in_destroy = 0
     }
+    in_destroy && /^}/ { in_destroy = 0 }
     END {
-        exit !(saw_lock && saw_unlink && saw_link && saw_unlock && saw_after &&
-               saw_lock < saw_unlink && saw_unlink < saw_link &&
-               saw_link < saw_unlock && saw_unlock < saw_after)
+        exit !(!early_unlock && saw_lock && saw_unlink && saw_link &&
+               saw_unlock && saw_after && saw_lock < saw_unlink &&
+               saw_unlink < saw_link && saw_link < saw_unlock &&
+               saw_unlock < saw_after)
     }
 ' kernel/ext/process.c; then
     echo "RCU-sched: process_destroy child retarget must hold both child-list locks" >&2
@@ -2890,13 +2931,13 @@ if ! awk '
 fi
 
 if ! awk '
-    /static process_t \*debug_pin_pid\(pid_t pid, bool detaching\)/ { in_pin = 1 }
+    /static process_t \*debug_pin_pid\(pid_t pid\)/ { in_pin = 1 }
     in_pin && /lookup_pid_rcu\(pid\)/ { saw_lookup = NR }
-    in_pin && /process_pin\(prp\)/ { saw_pin = NR }
+    in_pin && /process_pin_reserved\(prp\)/ { saw_pin = NR }
     in_pin && /rcu_read_unlock\(&process_rcu\);/ { saw_unlock = NR }
     in_pin && /^}/ { in_pin = 0 }
     /void kext_debug_detach\(void \*args\)/ { in_detach = 1 }
-    in_detach && /debug_pin_pid\(pid, (false|true)\)/ {
+    in_detach && /debug_pin_pid\(pid\)/ {
         if (!saw_pin1) saw_pin1 = NR; else saw_pin2 = NR
     }
     in_detach && /__atomic_exchange_n\(&prp->debugger, NULL,/ { saw_clear = NR }

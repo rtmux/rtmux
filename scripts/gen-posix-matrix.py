@@ -138,6 +138,8 @@ POSIX_NAMES = {
     "fcntl",
     "unlink",
     "unlinkat",
+    "rename",
+    "renameat",
     # File-status and directory-stream interfaces (POSIX.1 base).
     "stat",
     "fstat",
@@ -438,7 +440,9 @@ STUB_OVERRIDES = {
         "terminal a DEVCTL_TTY_FLUSH devctl discards pending input for "
         "TCIFLUSH/TCIOFLUSH (roottask /dev/text drains the console, the serial "
         "driver clears its cooked+raw buffers).  TCOFLUSH is a successful no-op "
-        "since terminal output is transmitted synchronously (no queued output)",
+        "since terminal output is transmitted synchronously (no queued output). "
+        "Only root and the terminal's holder may flush (EPERM, or EIO on an "
+        "open from an ended session)",
     ),
     "tcdrain": (
         "implemented",
@@ -456,7 +460,8 @@ STUB_OVERRIDES = {
         "TCION issue DEVCTL_TTY_FLOW and transmit the terminal VSTOP/VSTART "
         "characters; TCOOFF/TCOON issue DEVCTL_TTY_FLOW and succeed as no-ops "
         "on RTMux's synchronous terminals because there is no queued terminal "
-        "output to suspend",
+        "output to suspend.  Only root and the terminal's holder may do either "
+        "(EPERM, or EIO on an open from an ended session)",
     ),
     "tcsendbreak": (
         "implemented",
@@ -465,15 +470,19 @@ STUB_OVERRIDES = {
         "a terminal that is not an async serial line takes no action and "
         "succeeds — the roottask /dev/text SBI console does exactly that; the "
         "8250 UART asserts a real LCR break for an implementation-defined "
-        "interval, while the SiFive UART (no break-control bit) reports ENOSYS",
+        "interval, while the SiFive UART (no break-control bit) reports ENOSYS. "
+        "Only root and the terminal's holder may send one (EPERM, or EIO on an "
+        "open from an ended session)",
     ),
     "fsync": (
         "implemented",
         "marshals _IO_SYNC; a bad fd is EBADF.  Every native filesystem is "
         "RAM-backed (read-only romfs/cpiofs/capfs, mmap-backed shmem), so there "
         "is no slower durable tier to flush and their sync handlers return 0; "
-        "lkl-fsd performs a real sync.  A char device or pipe without a sync "
-        "handler still returns ENOSYS",
+        "lkl-fsd performs a real sync.  A dev-nvme block node sends an NVMe "
+        "FLUSH if the controller has a volatile write cache, and fails with "
+        "EIO if that fails.  A char device or pipe without a sync handler still "
+        "returns ENOSYS",
     ),
     "sync": (
         "implemented",
@@ -481,7 +490,8 @@ STUB_OVERRIDES = {
         "DEVCTL_FS_SYNC (a server that does not know it answers ENOSYS, which "
         "counts as flushed), under one 2 s bound for the whole sweep; sync() "
         "has no failure indication, so a refused or timed-out sweep is silent "
-        "(roottask logs it).  Only lkl-fsd has a durable tier to flush.  "
+        "(roottask logs it).  Of the swept servers only lkl-fsd has a durable "
+        "tier to flush; writes to a raw dev-nvme node need fsync().  "
         "shutdown and reboot run the same sweep before powering off",
     ),
     "fdatasync": (
@@ -489,8 +499,10 @@ STUB_OVERRIDES = {
         "marshals _IO_SYNC; a bad fd is EBADF.  Every native filesystem is "
         "RAM-backed (read-only romfs/cpiofs/capfs, mmap-backed shmem), so there "
         "is no slower durable tier to flush and their sync handlers return 0; "
-        "lkl-fsd performs a real sync.  A char device or pipe without a sync "
-        "handler still returns ENOSYS",
+        "lkl-fsd performs a real sync.  A dev-nvme block node sends an NVMe "
+        "FLUSH if the controller has a volatile write cache, and fails with "
+        "EIO if that fails.  A char device or pipe without a sync handler still "
+        "returns ENOSYS",
     ),
     "openat": (
         "implemented",
@@ -511,6 +523,23 @@ STUB_OVERRIDES = {
         "resolve (AT_EACCESS selects effective ids, the default uses real ids "
         "like access; AT_SYMLINK_NOFOLLOW checks the link itself; libc fd->path "
         "tracking plus _IO_FDINFO for inherited dirfds, regression-tested)",
+    ),
+    "rename": (
+        "partial",
+        "both names must resolve to one filesystem server, else EXDEV. "
+        "lkl-fsd (ext4) renames across directories and over an existing file, "
+        "and the namespace renames shared memory objects within /dev/shmem "
+        "(owner or superuser); the native read-only filesystems and the rest "
+        "of the namespace answer EROFS, and a server without the operation "
+        "ENOSYS. A final `.` or `..` is EINVAL. "
+        "lkl-fsd checks no client permissions; rename moves or replaces a "
+        "symbolic link itself",
+    ),
+    "renameat": (
+        "partial",
+        "joins a relative name with the directory its descriptor was opened "
+        "as (libc fd->path tracking plus _IO_FDINFO for inherited dirfds) and "
+        "behaves as rename",
     ),
     "unlinkat": (
         "partial",
@@ -710,6 +739,19 @@ STUB_OVERRIDES = {
 }
 
 DESIGN_NOTES = {
+    "pwrite": "a growing shared-memory write publishes EOF after its destination "
+    "is mapped and the client bytes have been copied. Failed destination setup "
+    "preserves EOF and the past-end marks in existing mappings",
+    "mprotect": "making a private mapping of a shared object writable copies "
+    "its pages first; copy allocation ENOMEM is reported as EAGAIN. If undo "
+    "cannot split the range out again the new protection stays in place and "
+    "the next mprotect of the range makes the copy again. "
+    "The --cow-privatize-failure test checks the mapping flags after a "
+    "simulated undo isolation failure",
+    "munmap": "unmapping part of a 2 MiB region that lies wholly past the end "
+    "of a shared object needs a page table to keep the rest marked past the "
+    "end; with none to be had munmap fails with ENOMEM (not a POSIX munmap "
+    "error) and the mapping stays as it was",
     "pthread_mutex_consistent": "clears the inconsistent state an EOWNERDEAD "
     "lock left; an unlock without it makes the mutex ENOTRECOVERABLE",
     "pthread_mutexattr_setrobust": "a robust mutex always locks and unlocks "
@@ -1027,6 +1069,10 @@ SYS_CONF_EVIDENCED = {
         ("userland/init", "/bin/sync /fs/root/copy.txt"),
         ("userland/utils/toolbox.c", "fdatasync(fd)"),
         ("servers/lkl-fsd/main.c", "lkl_sys_fsync"),
+    ],
+    "JOB_CONTROL": [
+        ("tests/userland/signals-test.c", "void test_jobctl_stop_continue"),
+        ("tests/userland/sysconf-test.c", "SC_EXACT(_SC_JOB_CONTROL"),
     ],
     "SYNCHRONIZED_IO": [
         ("userland/init", "/bin/sync /fs/root/copy.txt"),
@@ -1355,10 +1401,11 @@ def generate(drift):
         "  memory object).  A write past the end returns `ENOSYS` rather than",
         "  extending the object, so `O_APPEND`-grows-the-file, sparse-hole",
         "  zero-fill, and `ftruncate`-grow are not native semantics.",
-        "- No native directory-mutating API is provided: `mkdir`, `rmdir`, and",
-        "  `rename`/`renameat` are absent, and `unlinkat(AT_REMOVEDIR)` returns",
-        "  `ENOSYS`, so `rmdir`-non-empty and rename-into-own-descendant have no",
-        "  native form (plain `unlink`/`unlinkat` file removal does exist).",
+        "- No native directory-mutating API is provided: `mkdir` and `rmdir` are",
+        "  absent, `unlinkat(AT_REMOVEDIR)` returns `ENOSYS`, and",
+        "  `rename`/`renameat` move only `/dev/shmem` objects natively, so",
+        "  `rmdir`-non-empty and rename-into-own-descendant have no native form",
+        "  (plain `unlink`/`unlinkat` file removal does exist).",
         "  `ftruncate` and `dup3` are also absent,",
         "  and `O_DIRECTORY`/`O_NOFOLLOW` are not defined, so none are advertised.",
         "- `fsync`/`fdatasync` now succeed on native objects: every native",

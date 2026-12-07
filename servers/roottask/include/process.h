@@ -143,8 +143,14 @@ void proc_pgrp_reap(pid_t pid);
 #ifdef CONFIG_DEBUG_INJECT
 void proc_pgrp_window(unsigned where);
 int proc_pgrp_window_arm(unsigned where, unsigned ms);
+int vm_fd_relocked_query(int arg);          /* PGRP_DEBUG_FDMEM_RELOCKED */
+int vm_map_hold_arm(pid_t pid, bool early); /* PGRP_DEBUG_MAP_HOLD(_EARLY) */
+int vm_map_hold_state(pid_t pid);           /* PGRP_DEBUG_MAP_HELD */
 int proc_exit_unmap_fail_arm(pid_t pid);
+int mem_write_fail_arm(int stage);
+bool mem_write_fails(int stage);
 #else
+#define mem_write_fails(stage) false
 #define proc_pgrp_window(where) ((void) 0)
 #endif
 
@@ -153,7 +159,11 @@ int proc_exit_unmap_fail_arm(pid_t pid);
  */
 void proc_tty_init(void);
 void proc_session_unref(session_t *sep);
+session_t *proc_session_leader_link(pid_t pid);
+void proc_session_leader_hangup(session_t *sep, pid_t pid);
+void proc_jobctl_hangup(pid_t sid, pid_t fg);
 session_t *root_session_link_of(pid_t pid, pid_t *sid, pid_t *pgid);
+void root_process_ids(pid_t pid, pid_t *sid, pid_t *pgrp);
 
 /* exit.c */
 int proc_exit(ioserv_context_t *ctp, union proc_msg_union *msg);

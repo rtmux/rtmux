@@ -54,6 +54,8 @@ static size_t put_entry(uint8_t *buf,
     memset(h, '0', sizeof(*h));
     memcpy(h->magic, CPIO_NEWC_MAGIC, 6);
     put_hex8(h->mode, 0100644);
+    put_hex8(h->uid, 1000);
+    put_hex8(h->gid, 4242);
     put_hex8(h->filesize, filesize);
     put_hex8(h->namesize, namesize);
     off += sizeof(*h);
@@ -87,6 +89,7 @@ int main(void)
     assert(cpio_check_valid(buf, off));
     assert(cpio_find_file(buf, off, "file", &info));
     assert(info.filesize == 3 && memcmp(info.data, "abc", 3) == 0);
+    assert(info.mode == 0100644 && info.uid == 1000 && info.gid == 4242);
     cpio_iterate(buf, off, count_cb, &count);
     assert(count == 1);
 
@@ -101,6 +104,18 @@ int main(void)
     (void) put_entry(buf, 0, "huge", sizeof("huge"), NULL, 0x1000);
     off = align4(sizeof(struct newc_hdr) + sizeof("huge"));
     assert(!cpio_find_file(buf, off, "huge", &info));
+
+    /* A listing takes the entries of its directory however they are stored. */
+    assert(!strcmp(cpio_child_name("./dir/file", "dir", 3), "file"));
+    assert(!strcmp(cpio_child_name("/dir/file", "dir/", 4), "file"));
+    assert(!strcmp(cpio_child_name("./file", "", 0), "file"));
+    assert(!cpio_child_name("dirfile", "dir", 3));
+    assert(!cpio_child_name("dir", "dir", 3));
+    assert(!cpio_child_name("dir/sub/file", "dir", 3));
+    assert(!cpio_child_name("./dirfile/x", "dir", 3));
+    assert(!cpio_child_name("dir/x", "di", 2));
+    assert(!cpio_child_name("./dir/", "dir", 3));
+    assert(!cpio_child_name("dir//", "dir/", 4));
 
     puts("cpio-parser-test: ok");
     return 0;

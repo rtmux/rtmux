@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit rt-budget blocks from rt-trace-sched.py measure_summary rows and teardown-span logs."""
+"""Emit rt-budget blocks from rt-trace-sched.py measure_summary rows, teardown-span and pte-span logs."""
 
 import argparse
 import csv
@@ -43,6 +43,30 @@ TEARDOWN_VERDICT_RE = re.compile(
     r"full_p50_ns=(\d+) ratio_x1000=(\d+) limit_x1000=(\d+)\s*$"
 )
 TEARDOWN_RATIO_LIMIT_X1000 = 1200
+
+# pte-span (tests/userland/rt-latency/pte-span.c) prints a verdict line with the
+# longest as_slock hold of its MAP, UNMAP and PREALLOC calls over every round,
+# the most one call covered, and its waker's worst lateness.  A call may cover
+# at most 2 MiB (ksys_manipulate refuses more), and the map phase must have
+# covered the whole 64 MiB of every round, or the sample measured something
+# else.  The probe prints its own PASS line after the verdict; a run without it
+# failed and yields no blocks.
+PTE_VERDICT_PREFIX = "pte-span: rounds="
+PTE_PASS = "pte-span: PASS"
+PTE_VERDICT_RE = re.compile(
+    r"^pte-span: rounds=(\d+) map_calls=(\d+) map_bytes=(\d+) "
+    r"map_max_ns=(\d+) unmap_calls=(\d+) unmap_max_ns=(\d+) "
+    r"prealloc_calls=(\d+) prealloc_max_ns=(\d+) longest_len=(\d+) "
+    r"limit_len=(\d+) wakes=(\d+) wake_late_max_ns=(\d+)\s*$"
+)
+PTE_LIMIT_LEN = 2 << 20
+PTE_SPAN_LEN = 64 << 20
+PTE_CLASSES = {
+    "pte_span_map": "pte span, as_slock hold of one MAP call, 64 MiB mmap",
+    "pte_span_unmap": "pte span, as_slock hold of one UNMAP call, 64 MiB munmap",
+    "pte_span_prealloc": "pte span, as_slock hold of one PREALLOC call",
+    "pte_span_wake": "pte span, 1 ms waker lateness over a 64 MiB mmap, munmap",
+}
 
 RAW_RE = re.compile(
     r"lkl-measure:\s+mode=([A-Za-z0-9_-]+)\s+samples=(\d+)\s+"
@@ -172,6 +196,56 @@ def teardown_rows(path):
         }
 
 
+def pte_span_rows(path):
+    """Yield the budget rows of the last pte-span verdict in a guest log,
+    after checking it: the probe passed, no call over 2 MiB, the whole 64 MiB
+    mapped in every round, and the waker woke.  The probe keeps maxima only,
+    so p99 is the maximum."""
+    verdict = None
+    passed = False
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if verdict is not None and line.rstrip("\r").endswith(PTE_PASS):
+            passed = True
+        at = line.find(PTE_VERDICT_PREFIX)
+        if at < 0:
+            continue
+        m = PTE_VERDICT_RE.match(line[at:].rstrip("\r"))
+        if not m:
+            raise SystemExit(f"rt-trace-budget: {path}: malformed pte-span "
+                             f"verdict: {line[at:]!r}")
+        verdict = [int(v) for v in m.groups()]
+        passed = False
+    if verdict is None:
+        raise SystemExit(f"rt-trace-budget: {path}: no pte-span verdict line")
+    if not passed:
+        raise SystemExit(f"rt-trace-budget: {path}: pte-span printed no "
+                         f"PASS line after its verdict")
+    (rounds, map_calls, map_bytes, map_max, unmap_calls, unmap_max,
+     pre_calls, pre_max, longest, limit, wakes, wake_max) = verdict
+    if limit != PTE_LIMIT_LEN:
+        raise SystemExit(f"rt-trace-budget: {path}: pte-span applied "
+                         f"limit_len={limit}, not {PTE_LIMIT_LEN}")
+    if longest > PTE_LIMIT_LEN:
+        raise SystemExit(f"rt-trace-budget: {path}: a pte-span call covered "
+                         f"{longest} bytes, over {PTE_LIMIT_LEN}")
+    if unmap_calls == 0:
+        raise SystemExit(f"rt-trace-budget: {path}: pte-span measured no UNMAP call")
+    if wakes == 0:
+        raise SystemExit(f"rt-trace-budget: {path}: pte-span measured no wake")
+    if rounds < 1 or map_bytes < rounds * PTE_SPAN_LEN:
+        raise SystemExit(f"rt-trace-budget: {path}: pte-span mapped {map_bytes} "
+                         f"bytes in {rounds} rounds, not 64 MiB each")
+    rows = [("pte_span_map", map_calls, map_max),
+            ("pte_span_unmap", unmap_calls, unmap_max),
+            ("pte_span_prealloc", pre_calls, pre_max),
+            ("pte_span_wake", wakes, wake_max)]
+    for mode, count, peak in rows:
+        if count == 0:
+            continue
+        yield {"mode": mode, "count": str(count), "p99": str(peak),
+               "max": str(peak)}
+
+
 def raw_measure_rows(path):
     if path is None:
         return {}
@@ -215,7 +289,7 @@ OPTION_FOR = {"fs": "platform_fs", "net": "platform_net",
 def row_class(mode):
     """Platform class of one measure row, or None when it is not classified."""
     if (mode == "pi_boost" or mode.startswith("kcall_") or
-            mode.startswith("teardown_span_p")):
+            mode.startswith("teardown_span_p") or mode in PTE_CLASSES):
         return "timer"
     if mode.startswith("lkl_host_"):
         return "host"
@@ -245,6 +319,8 @@ def emit_block(args, path, row):
     mode = row["mode"]
     if mode in CLASS_NAMES:
         cls = CLASS_NAMES[mode]
+    elif mode in PTE_CLASSES:
+        cls = PTE_CLASSES[mode]
     elif mode.startswith("kcall_"):
         # Per-ecall-execution kernel-side cost for one kernel call number; see
         # print_kcalls() in rt-trace-sched.py for the restart-accounting rule.
@@ -298,11 +374,14 @@ def main(argv):
                     help="rt-trace-lkl-host.py CSV for host-op wait-span blocks")
     ap.add_argument("--teardown-log", type=Path,
                     help="guest serial log with teardown-span round lines")
+    ap.add_argument("--pte-span-log", type=Path,
+                    help="guest serial log with a pte-span verdict line")
     ap.add_argument("--allow-empty", action="store_true",
                     help="a run with nothing to measure is not an error")
     args = ap.parse_args(argv)
-    if not args.sched_csv and args.teardown_log is None:
-        ap.error("give a sched CSV or --teardown-log")
+    if (not args.sched_csv and args.teardown_log is None and
+            args.pte_span_log is None):
+        ap.error("give a sched CSV, --teardown-log or --pte-span-log")
     with open(Path(__file__).with_name("platform-field.ere")) as f:
         field_re = re.compile(f.read().strip())
     for cls, dest in OPTION_FOR.items():
@@ -327,6 +406,9 @@ def main(argv):
     if args.teardown_log is not None:
         for row in teardown_rows(args.teardown_log):
             rows.append((args.teardown_log, row))
+    if args.pte_span_log is not None:
+        for row in pte_span_rows(args.pte_span_log):
+            rows.append((args.pte_span_log, row))
     # name every platform field before printing anything, so an unclassified
     # row leaves no half-written output behind
     for _path, row in rows:

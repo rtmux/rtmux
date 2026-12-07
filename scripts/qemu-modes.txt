@@ -9,6 +9,7 @@
 boot
 boot-guard-split
 boot-manifest
+boot-reserve
 crash-inject    # waived: needs a gdb stub and a deliberately crashed guest (--gdb-on-timeout); run on demand, like hang-inject
 crash-inject-shutdown    # waived: as crash-inject, for a guest that crashes and powers off
 crash-storm
@@ -32,11 +33,14 @@ leak-gate
 least-privilege-manifest
 lkl-contain
 lkl-fsd-crash
+lkl-fsd-flush
+lkl-fsd-flush-fail
 lkl-fsd-restart
 lkl-fsd-tree
 lkl-fsd-tree-isolated
 lkl-fsd-tree-split
 lkl-fsd-tricky
+lkl-fsd-vi-reset
 lkl-host-selftest
 lkl-iommu-dma-deny    # waived: run by check-lkl-iommu-live (waived: needs QEMU with riscv-iommu-sys; the runner ships 8.2); without it the mode prints UNSUPPORTED and exits 0
 lkl-iommu-domain    # waived: run by check-lkl-iommu-live (waived: needs QEMU with riscv-iommu-sys; the runner ships 8.2); without it the mode prints UNSUPPORTED and exits 0
@@ -60,8 +64,10 @@ lkl-netd-restart
 lkl-netd-revoke
 lkl-netd-stale
 loader-negative
+loan-privatize    # waived: debug-inject runs the held loan and copy failure checks; pte-partial runs the 1000 fresh copies
 lock-debug
 logger-restart
+long-send-destroy    # waived: reply-claim runs the same channel teardown checks in CI
 monotonic-time
 mutex-uncontended
 mutex-wake

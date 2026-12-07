@@ -148,11 +148,42 @@ static int proc_message_handler(message_context_t *mctp,
         n = roottask_console_msg(ctp, (sys_console_t *) (void *) msg);
         break;
 
-    default:
+    default: {
+        uint16_t subtype = 0;
+
+        if (ctp->info.msglen >= 2 * sizeof(uint16_t)) {
+            subtype = ((const uint16_t *) (const void *) msg)[1];
+            if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF)
+                ENDIAN_SWAP16(&subtype);
+        }
+        proc_reject_note(ctp, msg->type, subtype);
         break;
+    }
     }
 
     return proc_status(ctp, n);
+}
+
+/* Log, rate limited (a client can send these at will), a request the process
+ * service refused with ENOSYS for its type or subtype: such a request from libc
+ * means it arrived garbled, or that a reply went to the wrong request.
+ * Parameters:
+ *   ctp     : context of the request
+ *   type    : its message type
+ *   subtype : its subtype (the second 16-bit field), or 0 when too short
+ */
+void proc_reject_note(const ioserv_context_t *ctp,
+                      unsigned type,
+                      unsigned subtype)
+{
+    static atomic_uint seen;
+    unsigned n = root_warn_due(&seen);
+
+    if (n)
+        root_warn(
+            "proc: unknown request type %#x subtype %#x from pid %d "
+            "rcvid %#x (refusal %u)\n",
+            type, subtype, (int) ctp->info.pid, (unsigned) ctp->rcvid, n);
 }
 
 /* proc_dispatch_init — wire up the process service.

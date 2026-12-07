@@ -40,6 +40,7 @@
 static struct termios ser_termios;
 static pid_t ser_pgrp;
 static pid_t ser_sid; /* leader of the session this is the terminal of, or 0 */
+static struct tty_owner ser_owner; /* who may read from or control the line */
 
 /* The one parked reader. pending_scoid names its client connection, so a
  * disconnect (synthesized _IO_CLOSE) can drop a reader that died while parked;
@@ -49,12 +50,12 @@ static pid_t ser_sid; /* leader of the session this is the terminal of, or 0 */
 static int pending_rcvid = -1;
 static int pending_scoid = -1;
 static int pending_coid = -1;
+static void *pending_ocb; /* the open the parked reader read through */
 
 static struct ioserv_ldisc ser_input;
 static struct tty_read_clock pending_clock;
 static unsigned pending_size;
-static timer_t read_timer;
-static int read_timer_created;
+static timer_t read_timer; /* VTIME expiry; see ser_create_read_timer */
 
 /* Armed readiness notifications (_IO_NOTIFY), one list per condition. Like the
  * rings, the lists are only touched by the dispatch thread, which also runs
@@ -147,31 +148,25 @@ static int ser_signal_char(int c)
     if (!(ser_termios.c_lflag & NOFLSH))
         serial_flush_input();
 
-    /* A session that is gone leaves nobody to signal; stop claiming the
-     * characters so they reach whoever reads next.
+    /* roottask unbinds a session that ends. A failure here may only mean that
+     * it has not finished binding this one, so the claim stays.
      */
-    if (ser_jobctl(_PROC_JOBCTL_SIGFG, ser_sid, sig, NULL) == ESRCH)
-        ser_sid = 0;
+    (void) ser_jobctl(_PROC_JOBCTL_SIGFG, ser_sid, sig, NULL);
     return 1;
 }
 
 static void serial_termios_init(void)
 {
-    ser_termios.c_iflag = ICRNL | BRKINT;
-    ser_termios.c_oflag = OPOST | ONLCR;
-    ser_termios.c_cflag = CS8 | CREAD | HUPCL;
-    ser_termios.c_ispeed = ser_termios.c_ospeed = B38400;
-    ser_termios.c_lflag = ECHO | ECHOE | ECHOK | ICANON | ISIG;
-    ser_termios.c_cc[VMIN] = 1;
-    ser_termios.c_cc[VEOF] = 0x04;
-    ser_termios.c_cc[VEOL] = 0;
-    ser_termios.c_cc[VERASE] = 0x08;
-    ser_termios.c_cc[VINTR] = 0x03;
-    ser_termios.c_cc[VKILL] = 0x15;
-    ser_termios.c_cc[VQUIT] = 0x1c;
-    ser_termios.c_cc[VSUSP] = 0x1a;
-    ser_termios.c_cc[VSTART] = 0x11;
-    ser_termios.c_cc[VSTOP] = 0x13;
+    ioserv_tty_cooked(&ser_termios);
+}
+
+/* 0 when the sender may read from or control the line through ocb, else the
+ * errno to reply: EIO or denied (ioserv_tty_access).
+ */
+static int ser_access(ioserv_context_t *ctp, const void *ocb, int denied)
+{
+    return ioserv_tty_access(&ser_owner, ocb,
+                             ioserv_tty_client_uid(ctp->info.scoid), denied);
 }
 
 static int ser_open(ioserv_context_t *ctp,
@@ -179,10 +174,15 @@ static int ser_open(ioserv_context_t *ctp,
                     void *handle,
                     void *extra)
 {
+    void *ocb = ioserv_tty_ocb(msg->connect.ioflag, ser_owner.gen);
+    int err;
+
     (void) handle;
     (void) extra;
-    if (ioserv_open_bind(ctp, (void *) (uintptr_t) msg->connect.ioflag, 0) ==
-        -1)
+    if ((msg->connect.ioflag & _IO_FLAG_RD) &&
+        (err = ser_access(ctp, ocb, EACCES)) != 0)
+        return err;
+    if (ioserv_open_bind(ctp, ocb, 0) == -1)
         return errno;
     return EOK;
 }
@@ -202,18 +202,35 @@ static void ser_pump(void)
     }
 }
 
+/* Create the timer that ends a timed read, before the first request is served.
+ * The kernel holds an event's priority to that of the thread that creates it,
+ * and the expiry must arrive at the interrupt thread's priority, so the caller
+ * runs at that priority for the create.
+ *
+ * Returns 0 or an errno.
+ */
+static int ser_create_read_timer(void)
+{
+    struct sched_param own, ist = {.sched_priority = RTMUX_PRIO_DEVICE_IST};
+    struct sigevent ev;
+    int policy, err = 0;
+
+    if ((policy = __sched_get(0, 0, &own)) == -1 ||
+        __sched_set(0, 0, SCHED_RR, &ist) == -1)
+        return errno;
+    SIGEV_NOTIFICATION_INIT(&ev, notification_coid, RTMUX_PRIO_DEVICE_IST,
+                            NOTIFICATION_CODE_RX, 0);
+    if (timer_create(CLOCK_MONOTONIC, &ev, &read_timer) == -1)
+        err = errno;
+    if (__sched_set(0, 0, policy, &own) == -1 && !err)
+        err = errno;
+    return err;
+}
+
 static int ser_arm_read(uint64_t deadline)
 {
     if (!deadline)
         return 0;
-    if (!read_timer_created) {
-        struct sigevent ev;
-        SIGEV_NOTIFICATION_INIT(&ev, notification_coid, RTMUX_PRIO_DEVICE_IST,
-                                NOTIFICATION_CODE_RX, 0);
-        if (timer_create(CLOCK_MONOTONIC, &ev, &read_timer) == -1)
-            return errno;
-        read_timer_created = 1;
-    }
     struct itimerspec spec = {0};
     spec.it_value.tv_sec = (time_t) (deadline / 1000000000);
     spec.it_value.tv_nsec = (long) (deadline % 1000000000);
@@ -256,13 +273,31 @@ static int ser_pending_live(void)
     return 1;
 }
 
+/* Answer a parked reader that may no longer take the line's input: its open is
+ * from a binding that has ended, or it is no longer root or the holder, by the
+ * credentials it has now.
+ */
+static void ser_check_pending(void)
+{
+    int err;
+
+    if (!ser_pending_live())
+        return;
+    err = ioserv_tty_access(&ser_owner, pending_ocb,
+                            ioserv_tty_client_uid(pending_scoid), EACCES);
+    if (err)
+        ser_cancel_pending(err);
+}
+
 static int ser_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
 {
-    unsigned ioflag = (unsigned) (uintptr_t) ocb;
+    unsigned ioflag = ioserv_tty_ioflag(ocb);
     int c;
 
     if (!(ioflag & _IO_FLAG_RD))
         return EBADF;
+    if ((c = ser_access(ctp, ocb, EACCES)) != 0)
+        return c;
 
     if (msg->i.xtype & _IO_XFLAG_NONBLOCK)
         ioflag |= O_NONBLOCK;
@@ -314,6 +349,7 @@ static int ser_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
     pending_rcvid = ctp->rcvid;
     pending_scoid = ctp->info.scoid;
     pending_coid = ctp->info.coid;
+    pending_ocb = ocb;
     return IOSERV_NOREPLY;
 }
 
@@ -376,7 +412,9 @@ static int ser_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
     msg->o.st_ino = ser_inode;
     msg->o.st_size = 1;
     msg->o.st_ctime = msg->o.st_mtime = msg->o.st_atime = time(0);
-    msg->o.st_mode = 0666 | S_IFCHR;
+    msg->o.st_mode = 0620 | S_IFCHR;
+    msg->o.st_uid = ser_owner.uid;
+    msg->o.st_gid = ser_owner.gid;
     msg->o.st_nlink = 1;
     return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
 }
@@ -393,6 +431,21 @@ static void serial_flush_input(void)
     ser_input.tail = ser_input.head;
 }
 
+/* roottask gave the line a holder. A parked reader that may no longer take its
+ * input is answered first. A new generation also drops the input the binding
+ * that ended left unread, and wakes the pollers it armed.
+ */
+static void ser_set_owner(const struct tty_owner *set)
+{
+    int moved = ioserv_tty_set_owner(&ser_owner, set);
+
+    ser_check_pending();
+    if (moved) {
+        serial_flush_input();
+        ioserv_tty_wake_all(ser_notify_lists);
+    }
+}
+
 static int ser_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
 {
     union {
@@ -401,9 +454,26 @@ static int ser_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         int flow;
         struct termios tios;
         pid_t pgrp;
+        struct tty_owner owner;
     } *data = (void *) (msg + 1);
     unsigned ioflag = (unsigned) (uintptr_t) ocb;
     size_t nbytes = 0;
+    int err;
+
+    /* What changes the line, or its input, is the holder's. */
+    switch (msg->i.devctl_cmd) {
+    case DEVCTL_TTY_SET_ATTR:
+    case DEVCTL_TTY_SET_ATTR_DRAIN:
+    case DEVCTL_TTY_SET_ATTR_FLUSH:
+    case DEVCTL_TTY_FLUSH:
+    case DEVCTL_TTY_FLOW:
+    case DEVCTL_TTY_SENDBREAK:
+        if ((err = ser_access(ctp, ocb, EPERM)) != 0)
+            return err;
+        break;
+    default:
+        break;
+    }
 
     switch (msg->i.devctl_cmd) {
     case DEVCTL_GET_FLAGS: {
@@ -466,7 +536,6 @@ static int ser_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         break;
     case DEVCTL_TTY_SET_PGRP: {
         pid_t pgrp;
-        int err;
 
         if (msg->i.nbytes < (int32_t) sizeof(pid_t) ||
             (size_t) ctp->size < sizeof(*msg) + sizeof(pid_t))
@@ -493,6 +562,14 @@ static int ser_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
             *(pid_t *) data < 0)
             return EINVAL; /* 0 unbinds the terminal */
         ser_sid = ser_pgrp = *(pid_t *) data;
+        break;
+    case DEVCTL_TTY_SET_OWNER:
+        if (ctp->info.pid != ROOTTASK_PID)
+            return EPERM; /* only roottask says who holds the line */
+        if (msg->i.nbytes < (int32_t) sizeof data->owner ||
+            (size_t) ctp->size < sizeof(*msg) + sizeof data->owner)
+            return EINVAL;
+        ser_set_owner(&data->owner);
         break;
     case DEVCTL_TTY_FLUSH:
         /* nbytes is caller-supplied; reject a short payload (by claim and by
@@ -585,17 +662,25 @@ static void ser_notify_input(void)
  */
 static int ser_notify(ioserv_context_t *ctp, io_notify_t *msg, void *ocb)
 {
-    (void) ocb;
-    return ioserv_notify(
-        ctp, msg, ser_notify_lists,
-        ser_ready(msg->i.flags &
-                  (unsigned) (_NOTIFY_COND_INPUT | _NOTIFY_COND_OUTPUT)),
-        ioserv_tty_hup(&ser_termios), NULL);
+    unsigned want =
+        msg->i.flags & (unsigned) (_NOTIFY_COND_INPUT | _NOTIFY_COND_OUTPUT);
+    unsigned ready = 0;
+
+    /* A read that would be refused returns at once, so it is ready, and such a
+     * poller is not told when input arrives.
+     */
+    if ((want & _NOTIFY_COND_INPUT) && ser_access(ctp, ocb, EACCES) != 0) {
+        want &= ~(unsigned) _NOTIFY_COND_INPUT;
+        ready = _NOTIFY_COND_INPUT;
+    }
+    return ioserv_notify(ctp, msg, ser_notify_lists, ready | ser_ready(want),
+                         ioserv_tty_hup(&ser_termios), NULL);
 }
 
 static void ser_finish_read(void)
 {
     ser_pump();
+    ser_check_pending();
     if (ser_pending_live()) {
         char reply[TTY_QUEUE];
         unsigned consume;
@@ -674,14 +759,31 @@ static int ser_close_dup(ioserv_context_t *ctp, io_close_t *msg, void *ocb)
  */
 static int ser_openfd(ioserv_context_t *ctp, io_openfd_t *msg, void *ocb)
 {
-    uintptr_t source = (uintptr_t) ocb;
-    uintptr_t requested = msg->i.ioflag;
+    unsigned requested = msg->i.ioflag;
+    unsigned have;
 
     if (msg->i.xtype != _IO_OPENFD_NONE)
         return ENOSYS;
-    if ((requested & _IO_FLAG_MASK & ~source) != 0)
+    have = ioserv_tty_ioflag(ocb);
+    if (ctp->info.pid == ROOTTASK_PID)
+        have |= _IO_FLAG_WR; /* binding: anybody may write */
+    if ((requested & _IO_FLAG_MASK & ~have) != 0)
         return EACCES;
-    if (ioserv_open_bind(ctp, (void *) requested, 0) == -1)
+
+    /* An open from a binding that has ended cannot be made new again, nor bind
+     * the line to its session.
+     */
+    if (ioserv_tty_gen(ocb) < ser_owner.gen)
+        return EIO;
+    /* A new open for reading, as through /dev/tty, is checked like any. */
+    if ((requested & _IO_FLAG_RD) && ctp->info.pid != ROOTTASK_PID) {
+        int err = ser_access(ctp, ocb, EACCES);
+
+        if (err)
+            return err;
+    }
+    if (ioserv_open_bind(ctp, ioserv_tty_ocb(requested, ioserv_tty_gen(ocb)),
+                         0) == -1)
         return errno;
     return EOK;
 }

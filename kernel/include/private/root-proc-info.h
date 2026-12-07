@@ -36,7 +36,13 @@ typedef struct root_proc_info {
     uint8_t terming_priority;
     uint8_t process_priority;
     bool may_set_priv_priority;
-    uint8_t pad0;
+    bool may_map_phys_ram; /* holds the physical memory authority */
+
+    /* The kernel trace ring, first and last byte, for a holder of the trace
+     * authority; both 0 without the authority or a ring.
+     */
+    uint64_t trace_ring_start;
+    uint64_t trace_ring_end;
 
     /* Session summary. sess_leader is always the session id: that of the system
      * session, roottask, for a process with no session.
@@ -105,14 +111,14 @@ typedef struct root_proc_info {
 } root_proc_info_t;
 
 /* rlimit_settable — the resources setrlimit can change (PROC_SET_RLIMIT):
- * RLIMIT_CPU, enforced by the tick, and RLIMIT_DATA / RLIMIT_AS, enforced by
- * roottask at map time. Shared so roottask's ENOSYS and the kernel's check
- * cannot disagree.
+ * RLIMIT_CPU, enforced by the tick, RLIMIT_DATA / RLIMIT_AS, enforced by
+ * roottask at map time, and RLIMIT_NTHR, enforced by the kernel at thread
+ * creation. Shared so roottask's ENOSYS and the kernel's check cannot disagree.
  */
 static inline int rlimit_settable(int resource)
 {
     return resource == RLIMIT_CPU || resource == RLIMIT_DATA ||
-           resource == RLIMIT_AS;
+           resource == RLIMIT_AS || resource == RLIMIT_NTHR;
 }
 
 /* PROC_SET_RLIMIT payload: install the soft (cur) / hard (max) pair of a

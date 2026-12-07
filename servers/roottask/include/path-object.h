@@ -8,6 +8,7 @@
 #ifndef PATH_OBJECT_H
 #define PATH_OBJECT_H
 
+#include <generated/autoconf.h>
 #include <path-node.h>
 
 enum {
@@ -67,6 +68,15 @@ struct mm_object {
         mode_t mode; /* Permissions should all live elsewhere */
         uid_t uid;
         gid_t gid;
+
+        /* A shared memory object is being created from its attach until the
+         * open that made it, and every open that found it meanwhile, has ended;
+         * creating counts those. It stays if one of them succeeded and is
+         * abandoned if none did. Under path_mutex.
+         */
+        uint16_t creating;
+        uint8_t kept;
+        uint8_t abandoned;
     } pm;
 
     struct vm_stuff {
@@ -88,7 +98,7 @@ struct mm_object {
          * from?
          */
         struct pa_restrict *restriction;
-        off64_t size;
+        _Atomic off64_t size; /* committed EOF, sampled by lockless readers */
         unsigned flags;
 
         /* A growth whose existing mappings are not made yet (as/resize.c,
@@ -98,13 +108,6 @@ struct mm_object {
         off64_t grow_from;
         union path_object *grow_next;
         unsigned grow_busy; /* queue entries not yet drained, grow_mutex */
-
-        /* Bumped by every vm_grow (every write calls it), every size change and
-         * every mapping a process other than roottask gets, under the object
-         * lock: a failed write undoes its growth only if nothing could have put
-         * bytes in the grown range since (vm_undo_grow).
-         */
-        uint64_t wgen; /* 64 bits: it does not wrap while a write is out */
     } mm;
 };
 
@@ -115,7 +118,11 @@ struct mm_object_anon {
 
 struct mm_object_shared {
     struct mm_object mem;
+    off64_t write_end; /* reserved destination EOF, under the object lock */
     unsigned special;
+#ifdef CONFIG_DEBUG_INJECT
+    pid_t private_copy_pid;
+#endif
     uintptr_t vaddr;
 };
 
@@ -126,6 +133,11 @@ struct mm_object_fd {
     ino_t ino;
     dev_t dev;
     char *name;
+
+    /* The ticket of the stat the size and ftime above come from (vm_open_fd),
+     * in the order the stats were asked for. Under the object lock.
+     */
+    uint64_t stat_seq;
 
     /* The file as private mappings share it (vm-fd.c): the server's channel and
      * the file's status when the object was made. Set once, under fdmem_mutex;

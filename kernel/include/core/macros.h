@@ -454,6 +454,12 @@
 #define SETKSP(thp, v) SETREGSP(&(thp)->reg, v)
 #define SETKIP(thp, v) SETREGIP(&(thp)->reg, v)
 
+static inline unsigned msg_deferred_status(thread_t *thp)
+{
+    return TYPE_MASK(thp->type) == TYPE_VTHREAD ? thp->un.remote.deferred_status
+                                                : (unsigned) KSTATUS(thp);
+}
+
 #ifndef SETKIP_FUNC
 #define SETKIP_FUNC(thp, v) SETKIP(thp, v)
 #endif
@@ -619,11 +625,22 @@ static __inline__ void __attribute__((__unused__)) atomic_boundary()
 #define _FORCE_KILL_SELF (_TOPBIT32 >> 1)
 #define _FORCE_NO_UNBLOCK (_TOPBIT32 >> 2)
 
+/* The wake is a cancel: the call that ends the wait, or that marks the unblock
+ * of a reply wait for its server to end, posts RTMUX_ATF_CANCEL before the
+ * thread can run; any other call posts nothing.
+ */
+#define _FORCE_CANCEL (_TOPBIT32 >> 3)
+#define _FORCE_LOCAL_TIMEOUT (_TOPBIT32 >> 4)
+
+#define _FORCE_RETIRE_VTHREAD (_TOPBIT32 >> 5)
+
 /* If another _FORCE_* flag is added, be sure to add it to _FORCE_BITS below and
  * make sure that dispatch.c is recompiled so that we properly mask all these
  * bits off before passing the errno to kcall_err().
  */
-#define _FORCE_BITS (_FORCE_SET_ERROR | _FORCE_KILL_SELF | _FORCE_NO_UNBLOCK)
+#define _FORCE_BITS                                                            \
+    (_FORCE_SET_ERROR | _FORCE_KILL_SELF | _FORCE_NO_UNBLOCK | _FORCE_CANCEL | \
+     _FORCE_LOCAL_TIMEOUT | _FORCE_RETIRE_VTHREAD)
 
 /* Smallest ticksize allowed (10 us for now) */
 #define RTMUX_TICKSIZE_MIN 10000
@@ -810,12 +827,32 @@ static __inline__ void __attribute__((__unused__)) atomic_boundary()
 /* COUNTED: a CREATING thread that thread_create has counted in
  * num_active_threads. Past that count the create cannot be rolled back, so the
  * thread will be readied: an exiting sibling may hand it valid_thp, a process
- * timer (thread_exit_heir_ok) or a process-wide interrupt attachment
- * (interrupt_heir_ok). Set with the count under vec_slock, cleared under
- * vec_slock when the thread first runs, and again in its exit hand-over for a
- * thread killed before that clear.
+ * timer or a process-wide interrupt attachment (thread_heir_ok). Set with the
+ * count under vec_slock, cleared under vec_slock when the thread first runs,
+ * and again in its exit hand-over for a thread killed before that clear.
  */
 #define RTMUX_ITF_COUNTED 0x4000U
+
+/* INTR_WOKEN: an interrupt_wait of this IST has ended on an interrupt that the
+ * thread has not yet taken to user mode: set when a delivery claims its wait,
+ * when the wait ends on a pending interrupt as it blocks
+ * (block_interrupt_arrived), and when the call takes a pending interrupt at
+ * once; cleared by kernel_exit as the thread resumes in user mode, and by a
+ * kernel call's direct return to its caller. A thread that dies with it set (a
+ * kill that lands before the return) never saw that interrupt, and the
+ * hand-over of its process-wide attachment passes it to the heir
+ * (interrupt_heir_replay).
+ */
+#define RTMUX_ITF_INTR_WOKEN 0x8000U
+#define RTMUX_ITF_LOCAL_EXPIRED 0x10000U
+#define RTMUX_ITF_RESTART_TIMEOUT 0x20000U
+
+/* INTR_WOKEN_PROCESS: with INTR_WOKEN, that interrupt is of a process-wide
+ * attachment. Set and cleared with INTR_WOKEN.
+ */
+#define RTMUX_ITF_INTR_WOKEN_PROCESS 0x40000U
+#define RTMUX_ITF_INTR_WOKEN_ALL \
+    (RTMUX_ITF_INTR_WOKEN | RTMUX_ITF_INTR_WOKEN_PROCESS)
 
 /* internal_flags is a single 32-bit word whose bits are written from MULTIPLE
  * CPUs concurrently. A thread sets/clears its OWN WAIT_PENDING /
@@ -835,6 +872,43 @@ static __inline__ void __attribute__((__unused__)) atomic_boundary()
     atomic_or((volatile unsigned *) &(thp)->internal_flags, (unsigned) (bits))
 #define ITF_CLR(thp, bits) \
     atomic_clr((volatile unsigned *) &(thp)->internal_flags, (unsigned) (bits))
+
+#define RTMUX_FLG_THR_INTR_MARK \
+    (RTMUX_FLG_THR_INTR_PENDING | RTMUX_FLG_THR_INTR_PROCESS)
+
+/* Mark an interrupt pending on the IST thp; process says that it came through a
+ * process-wide attachment. Marks are not counted: the one mark stands for every
+ * interrupt not yet taken, and is process-wide if any of them was.
+ */
+static inline void intr_mark_pending(thread_t *thp, bool process)
+{
+    atomic_or((volatile unsigned *) &thp->flags,
+              RTMUX_FLG_THR_INTR_PENDING |
+                  (process ? RTMUX_FLG_THR_INTR_PROCESS : 0U));
+}
+
+/* Take thp's pending interrupt mark: its bits (RTMUX_FLG_THR_INTR_MARK), or 0
+ * when it had none.
+ */
+static inline unsigned intr_take_pending(thread_t *thp)
+{
+    return __atomic_fetch_and(&thp->flags, ~RTMUX_FLG_THR_INTR_MARK,
+                              __ATOMIC_ACQ_REL) &
+           RTMUX_FLG_THR_INTR_MARK;
+}
+
+/* A wait of thp ended on an interrupt (RTMUX_ITF_INTR_WOKEN). */
+static inline void intr_note_woken(thread_t *thp, bool process)
+{
+    ITF_SET(thp, process ? RTMUX_ITF_INTR_WOKEN_ALL : RTMUX_ITF_INTR_WOKEN);
+}
+
+/* Only the owner of the final send completion may publish its origin. */
+static inline void send_timeout_completed(thread_t *thp)
+{
+    if (thp->timeout_flags & RTMUX_TIMEOUT_NO_UNBLOCK)
+        ITF_SET(thp, RTMUX_ITF_LOCAL_EXPIRED);
+}
 
 /* process_t.flags is written from several paths that hold no common lock: the
  * exit marks it under vec_slock, while the end of a load (kext_process_startup)

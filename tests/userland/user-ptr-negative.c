@@ -99,11 +99,10 @@ static void expect_refused(int rc, const char *name)
  * Returns NULL if the mapping could not be arranged, which callers treat as
  * "skip".
  *
- * The kept page is deliberately never freed. These suites call this a handful
- * of times per boot and the process exits straight after; reclaiming it would
- * invalidate the address the caller is still holding.
+ * The suite uses one pair for the process lifetime. Cases writing the
+ * preceding page run serially. Service threads use only the guard address.
  */
-void *test_unmapped_user_addr(void)
+static void *allocate_guard(void)
 {
     char *p = mmap(NULL, (size_t) 2 * PAGE, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANON, NOFD, 0);
@@ -122,6 +121,20 @@ void *test_unmapped_user_addr(void)
     }
 
     return p + PAGE;
+}
+
+void *test_unmapped_user_addr(void)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static void *guard;
+    void *p;
+
+    pthread_mutex_lock(&lock);
+    if (!guard)
+        guard = allocate_guard();
+    p = guard;
+    pthread_mutex_unlock(&lock);
+    return p;
 }
 
 /* The WR_PROBE_OPT family: kcalls that paired a real WR_VERIFY_PTR with a

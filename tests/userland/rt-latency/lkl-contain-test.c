@@ -18,15 +18,20 @@
  * process. Prints "lkl-contain: PASS" only when every assertion holds.
  */
 
+#include <devctl.h>
+#include <devctl/proc.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <spawn.h>
 #include <unistd.h>
+#include <sys/memmsg.h>
 #include <sys/mman.h>
+#include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
 #include <sys/virtio-mmio-msg.h>
 #include <sys/wait.h>
@@ -36,6 +41,7 @@
 #include <hw/sysinfo.h>
 
 #define CONTAIN_DELEGATE_DEVICE RTMUX_DEVICE_NS16550
+#define CONTAIN_SHMCTL_PHYS 0x2 /* SHMCTL_PHYS: give the object physical memory */
 #define VIRTIO_ID_NET 1U
 
 extern char **environ;
@@ -131,6 +137,260 @@ static int hwres_create_one(hwres_claim_t *claim)
                       offsetof(struct hwres_msg, nbytes), claim,
                       sizeof(*claim), offsetof(hwres_claim_t, name), claim,
                       sizeof(*claim));
+}
+
+/* The errno of claiming the page at base for process pid, EOK when claimed. */
+static int claim_for(pid_t pid, uint64_t base)
+{
+    hwres_claim_t claim = {
+        .length = 4096,
+        .align = 4096,
+        .start = base,
+        .end = base + 4095U,
+        .flags = HWRES_MEMORY | HWRES_FLAG_RANGE,
+        .name = "",
+    };
+    hwres_msg_t request = {
+        .i.type = HWRES_CMD,
+        .i.subtype = HWRES_REQ_CLAIM,
+        .i.pid = (uint32_t) pid,
+        .i.count = 1,
+    };
+
+    return hwres_send(&request, sizeof(request),
+                      offsetof(struct hwres_msg, nbytes), &claim, sizeof(claim),
+                      offsetof(hwres_claim_t, name), &claim, sizeof(claim)) == -1
+               ? errno
+               : EOK;
+}
+
+/* --contain-peer CHID CLAIM MAP: a process that was never contained. It first
+ * tries what the parent will be refused once contained, for itself: claiming
+ * the page at CLAIM, which it releases, and a MAP_PHYS of the page at MAP.
+ * The errnos go to its parent's channel CHID in the first request, which stays
+ * unanswered while the parent works on it. Once answered the peer claims the
+ * page at CLAIM for the parent and sends that errno. The boot this runs in has
+ * no pipes, hence the channel.
+ */
+static int contain_peer(const char *chid_arg,
+                        const char *claim_arg,
+                        const char *map_arg)
+{
+    uint64_t claim = strtoull(claim_arg, NULL, 0);
+    int coid = connect_attach(0, getppid(), atoi(chid_arg), RTMUX_SIDE_CHANNEL,
+                              0);
+    void *p;
+    int rc;
+
+    if (coid == -1)
+        return 1;
+    rc = claim_for(0, claim);
+    if (rc == EOK)
+        rtmux_hwres_release_range(claim, 4096, RTMUX_HWRES_MEMORY);
+    p = mmap(NULL, 4096, PROT_READ | PROT_NOCACHE, MAP_PHYS | MAP_SHARED, NOFD,
+             (off_t) strtoull(map_arg, NULL, 0));
+    rc |= (p == MAP_FAILED ? errno : EOK) << 16;
+    if (p != MAP_FAILED)
+        munmap(p, 4096);
+    if (msg_send(coid, &rc, sizeof rc, NULL, 0) == -1)
+        return 1;
+    rc = claim_for(getppid(), claim);
+    return msg_send(coid, &rc, sizeof rc, NULL, 0) == -1;
+}
+
+/* The value of the next request on chid, within five seconds. Return value: its
+ * rcvid, or -1.
+ */
+static int contain_peer_request(int chid, int *value)
+{
+    uint64_t ns = 5000000000ULL;
+    struct sigevent ev;
+
+    SIGEV_UNBLOCK_INIT(&ev);
+    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, &ev, &ns,
+                        NULL) == -1)
+        return -1;
+    return msg_receive(chid, value, sizeof *value, NULL);
+}
+
+/* Spawn the peer, left waiting for an answer on *chidp with *rcvidp. Its
+ * claim and mapping for itself, which must have worked, are in *controlp.
+ * Return value: its pid, or -1.
+ */
+static pid_t contain_peer_spawn(uint64_t claim,
+                                uint64_t map,
+                                int *chidp,
+                                int *rcvidp,
+                                int *controlp)
+{
+    char chid_arg[16], claim_arg[24], map_arg[24];
+    char *argv[] = {"lkl-contain-test", "--contain-peer", chid_arg, claim_arg,
+                    map_arg,            NULL};
+    pid_t pid;
+
+    if ((*chidp = channel_create(0)) == -1)
+        return -1;
+    snprintf(chid_arg, sizeof chid_arg, "%d", *chidp);
+    snprintf(claim_arg, sizeof claim_arg, "%#llx", (unsigned long long) claim);
+    snprintf(map_arg, sizeof map_arg, "%#llx", (unsigned long long) map);
+    if (posix_spawn(&pid, "/bin/lkl-contain-test", NULL, NULL, argv,
+                    environ) != 0)
+        return -1;
+    *rcvidp = contain_peer_request(*chidp, controlp);
+    return *rcvidp > 0 ? pid : -1;
+}
+
+/* The errno of a MAP_PHYS of the page at base into process pid (_MEM_PEER). */
+static int peer_phys_map(pid_t pid, uint64_t base)
+{
+    struct {
+        struct _mem_peer peer;
+        struct _mem_map map;
+    } msg;
+    struct _mem_map_reply reply;
+
+    memset(&msg, 0, sizeof msg);
+    msg.peer.type = _MEM_PEER;
+    msg.peer.peer_msg_len = sizeof msg.peer;
+    msg.peer.pid = (uint32_t) pid;
+    msg.map.type = _MEM_MAP;
+    msg.map.len = 4096;
+    msg.map.prot = PROT_READ | PROT_NOCACHE;
+    msg.map.flags = MAP_PHYS | MAP_SHARED;
+    msg.map.fd = NOFD;
+    msg.map.offset = (off64_t) base;
+    return msg_send(VM_COID, &msg, sizeof msg, &reply, sizeof reply) == -1
+               ? errno
+               : EOK;
+}
+
+static int try_map(int fd, uint64_t handle, uint64_t off);
+
+static int expect_eperm(const char *what, int rc)
+{
+    if (rc == EPERM)
+        return 0;
+    printf("lkl-contain: FAIL %s: errno=%d (want EPERM)\n", what, rc);
+    return 1;
+}
+
+/* A SHMCTL_PHYS object over the page at base. Return value: EOK or the errno,
+ * with the object's descriptor in *fdp when it is EOK.
+ */
+static int phys_object(uint64_t base, int *fdp)
+{
+    static const char name[] = "/lkl-contain-object";
+    devctl_mem_object obj = {.size = 4096,
+                             .offset = (off64_t) base,
+                             .flags = CONTAIN_SHMCTL_PHYS};
+    int fd, info = 0, rc;
+
+    (void) shm_unlink(name);
+    fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd == -1)
+        return errno;
+    rc = devctl(fd, DEVCTL_MEM_OBJECT_SET, &obj, sizeof obj, &info);
+    if (rc == EOK && info != 0)
+        rc = EINVAL;
+    (void) shm_unlink(name);
+    if (rc != EOK)
+        close(fd);
+    else
+        *fdp = fd;
+    return rc;
+}
+
+/* --contained-child BASE: a child of a contained process is contained too. */
+static int contained_child(const char *base_arg)
+{
+    uint64_t base = strtoull(base_arg, NULL, 0);
+    int fd = open("/dev/mem", O_RDONLY);
+    void *p = mmap(NULL, 4096, PROT_READ | PROT_NOCACHE, MAP_PHYS | MAP_SHARED,
+                   NOFD, (off_t) base);
+    int bad = expect_eperm("child MAP_PHYS", p == MAP_FAILED ? errno : EOK);
+
+    if (fd == -1)
+        return 1;
+    bad |= expect_eperm("child /dev/mem map", try_map(fd, 0, base));
+    bad |= expect_eperm("child claim for itself", claim_for(0, base));
+    close(fd);
+    return bad;
+}
+
+/* What stays sealed around a contained process: its children, claims between
+ * it and a process that is not contained, mappings it makes into one, and
+ * SHMCTL_PHYS objects, made before or after it was contained. base is a device
+ * window it holds no claim on, claimed a range it holds, unclaimed a free one,
+ * object and handle a SHMCTL_PHYS object over base made before containment.
+ */
+static int test_contain_reach(uint64_t base,
+                              uint64_t claimed,
+                              uint64_t unclaimed,
+                              int object,
+                              uint64_t handle,
+                              pid_t peer,
+                              int chid,
+                              int rcvid)
+{
+    char arg[24];
+    char *argv[] = {"lkl-contain-test", "--contained-child", arg, NULL};
+    int bad = 0, fd = -1, status, rc = 255;
+    unsigned char byte;
+    pid_t child;
+
+    rc = phys_object(base, &fd);
+    bad |= expect_eperm("SHMCTL_PHYS object over an unclaimed window", rc);
+    if (rc == EOK)
+        close(fd);
+    rc = phys_object(claimed, &fd);
+    if (rc != EOK) {
+        printf("lkl-contain: FAIL SHMCTL_PHYS object over a claimed range: "
+               "errno=%d\n",
+               rc);
+        bad = 1;
+    } else {
+        rc = try_map(fd, 0, 0);
+        if (rc != EOK) {
+            printf("lkl-contain: FAIL claimed SHMCTL_PHYS map: errno=%d\n", rc);
+            bad = 1;
+        }
+        close(fd);
+    }
+    bad |= expect_eperm("map of an earlier SHMCTL_PHYS object",
+                        try_map(object, 0, 0));
+    bad |= expect_eperm("handle map of an earlier SHMCTL_PHYS object",
+                        try_map(-1, handle, 0));
+    bad |= expect_eperm("read of an earlier SHMCTL_PHYS object",
+                        pread(object, &byte, 1, 0) == -1 ? errno : EOK);
+
+    snprintf(arg, sizeof arg, "%#llx", (unsigned long long) base);
+    if (posix_spawn(&child, "/bin/lkl-contain-test", NULL, NULL, argv,
+                    environ) != 0 ||
+        waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) {
+        puts("lkl-contain: FAIL child of a contained process");
+        bad = 1;
+    }
+
+    bad |= expect_eperm("claim for a process that is not contained",
+                        claim_for(peer, unclaimed));
+    bad |= expect_eperm("MAP_PHYS into a process that is not contained",
+                        peer_phys_map(peer, base));
+    rc = 255;
+    if (msg_reply(rcvid, 0, NULL, 0) != 0 ||
+        (rcvid = contain_peer_request(chid, &rc)) <= 0 ||
+        msg_reply(rcvid, 0, NULL, 0) != 0)
+        rc = 255;
+    bad |= expect_eperm("claim made for a contained process", rc);
+    channel_destroy(chid);
+    if (waitpid(peer, &status, 0) != peer || status != 0) {
+        puts("lkl-contain: FAIL peer exit");
+        bad = 1;
+    }
+    if (!bad)
+        puts("lkl-contain: children, claims, peer maps and SHMCTL_PHYS "
+             "objects sealed");
+    return bad;
 }
 
 static int find_claimable_ranges(uint64_t *claimed,
@@ -585,8 +845,115 @@ static int test_typed_mmio_handles(uint64_t base,
     return 0;
 }
 
+/* The errno of mapping the page at offset off of fd, or of the memory handle
+ * handle when it is not 0, EOK when it mapped.
+ */
+static int try_map(int fd, uint64_t handle, uint64_t off)
+{
+    void *p = handle ? mmap_handle(NULL, 4096, PROT_READ, MAP_SHARED, handle,
+                                   (off_t) off)
+                     : mmap(NULL, 4096, PROT_READ | PROT_NOCACHE, MAP_SHARED,
+                            fd, (off_t) off);
+
+    if (p == MAP_FAILED)
+        return errno;
+    munmap(p, 4096);
+    return EOK;
+}
+
+/* A memory handle of a new allocatable open of all of typed memory, or 0. */
+static uint64_t typed_memory_handle(void)
+{
+    uint64_t handle;
+    int fd = posix_typed_mem_open("/memory", O_RDWR,
+                                  POSIX_TYPED_MEM_MAP_ALLOCATABLE);
+
+    if (fd == -1)
+        return 0;
+    handle = memobj_handle_from_fd(fd, RTMUX_CAP_MEM_MAP_READ);
+    close(fd);
+    return handle;
+}
+
+/* Control for the refusal of RAM: the device window at base still maps through
+ * each other way of naming physical addresses, /dev/mem, a SHMCTL_PHYS object
+ * and allocatable typed memory. *handlep is left a memory handle of typed
+ * memory that nothing has mapped, for the check after containment.
+ */
+static int test_device_window(uint64_t base, uint64_t *handlep)
+{
+    static const char name[] = "/lkl-contain-window";
+    devctl_mem_object obj = {.size = 4096,
+                             .offset = (off64_t) base,
+                             .flags = CONTAIN_SHMCTL_PHYS};
+    int mem, shm, info = -1, rc;
+    uint64_t handle;
+
+    mem = open("/dev/mem", O_RDONLY);
+    rc = mem == -1 ? errno : try_map(mem, 0, base);
+    if (mem != -1)
+        close(mem);
+    if (rc != EOK) {
+        printf("lkl-contain: FAIL device window through /dev/mem: %s\n",
+               strerror(rc));
+        return -1;
+    }
+
+    (void) shm_unlink(name);
+    shm = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    rc = shm == -1 ? errno
+                   : devctl(shm, DEVCTL_MEM_OBJECT_SET, &obj, sizeof obj, &info);
+    if (rc == EOK)
+        rc = info != 0 ? EINVAL : try_map(shm, 0, 0);
+    if (shm != -1)
+        close(shm);
+    (void) shm_unlink(name);
+    if (rc != EOK) {
+        printf("lkl-contain: FAIL device window through SHMCTL_PHYS: %s\n",
+               strerror(rc));
+        return -1;
+    }
+
+    handle = typed_memory_handle();
+    rc = handle == 0 ? errno : try_map(-1, handle, base);
+    if (rc != EOK) {
+        printf("lkl-contain: FAIL device window through typed memory: %s\n",
+               strerror(rc));
+        return -1;
+    }
+    (void) memobj_handle_close(handle);
+
+    /* A handle outlives its descriptor, over whatever is opened after it. */
+    handle = typed_memory_handle();
+    {
+        int other = posix_typed_mem_open("/ramdisk", O_RDWR,
+                                         POSIX_TYPED_MEM_ALLOCATE);
+
+        rc = handle == 0 || other == -1 ? errno : try_map(-1, handle, base);
+        if (other != -1)
+            close(other);
+    }
+    if (handle)
+        (void) memobj_handle_close(handle);
+    if (rc != EOK) {
+        printf("lkl-contain: FAIL typed handle after another open: %s\n",
+               strerror(rc));
+        return -1;
+    }
+    if (!(*handlep = typed_memory_handle())) {
+        puts("lkl-contain: FAIL second typed memory handle");
+        return -1;
+    }
+    puts("lkl-contain: device window maps through /dev/mem, SHMCTL_PHYS and "
+         "typed memory");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    int object = -1, chid = -1, rcvid = -1, peer_control = -1;
+    uint64_t object_handle;
+    pid_t peer;
     uint64_t base;
     uint64_t claimed_base = 0;
     uint64_t delegated_base = 0;
@@ -595,6 +962,7 @@ int main(int argc, char **argv)
     size_t len;
     void *p;
     int memfd;
+    uint64_t typed_handle = 0;
     bool devmem_baseline = false;
     unsigned char byte;
 
@@ -604,6 +972,10 @@ int main(int argc, char **argv)
         return virtio_iommu_metadata();
     if (argc == 2 && !strcmp(argv[1], "--virtio-iommu-domain-preflight"))
         return virtio_iommu_domain_preflight();
+    if (argc == 5 && !strcmp(argv[1], "--contain-peer"))
+        return contain_peer(argv[2], argv[3], argv[4]);
+    if (argc == 3 && !strcmp(argv[1], "--contained-child"))
+        return contained_child(argv[2]);
     memset(&stale_handle, 0, sizeof(stale_handle));
 
     if (find_mmio(&base, &len) != 0) {
@@ -622,6 +994,8 @@ int main(int argc, char **argv)
         return 1;
     }
     munmap(p, len);
+    if (test_device_window(base, &typed_handle) != 0)
+        return 1;
 
     if (find_claimable_ranges(&claimed_base, &delegated_base,
                               &unclaimed_base) != 0) {
@@ -646,6 +1020,24 @@ int main(int argc, char **argv)
         }
     }
 
+    if (phys_object(base, &object) != EOK ||
+        !(object_handle =
+              memobj_handle_from_fd(object, RTMUX_CAP_MEM_MAP_READ)) ||
+        (peer = contain_peer_spawn(unclaimed_base, base, &chid, &rcvid,
+                                   &peer_control)) == -1) {
+        printf("lkl-contain: FAIL fixtures before containment: %s\n",
+               strerror(errno));
+        return 1;
+    }
+
+    /* The refusals below are of containment, not of the requests: an uncontained
+     * process made the same ones for itself.
+     */
+    if (peer_control != 0 || peer_phys_map(peer, base) != EOK) {
+        printf("lkl-contain: FAIL peer's own claim errno=%d, map errno=%d\n",
+               peer_control & 0xffff, peer_control >> 16);
+        return 1;
+    }
     if (rtmux_phys_contain() != EOK) {
         printf("lkl-contain: FAIL rtmux_phys_contain: %s\n", strerror(errno));
         return 1;
@@ -766,6 +1158,23 @@ int main(int argc, char **argv)
     }
     if (memfd >= 0)
         close(memfd);
+
+    /* Typed memory names the address by offset: sealed with the rest. */
+    {
+        int rc = try_map(-1, typed_handle, base);
+
+        if (rc != EPERM) {
+            printf("lkl-contain: FAIL typed memory after contain: errno=%d "
+                   "(want EPERM)\n",
+                   rc);
+            return 1;
+        }
+    }
+    (void) memobj_handle_close(typed_handle);
+
+    if (test_contain_reach(base, claimed_base, unclaimed_base, object,
+                           object_handle, peer, chid, rcvid) != 0)
+        return 1;
 
     printf("lkl-contain: typed MMIO misuse sealed, claimed MAP_PHYS allowed, "
            "unclaimed sealed, /dev/mem mmap(%s), /dev/mem read(%s), "

@@ -44,6 +44,10 @@ int path_unlink(ioserv_context_t *ctp,
                 io_unlink_t *msg,
                 void *handle,
                 void *extra);
+int path_rename(ioserv_context_t *ctp,
+                io_rename_t *msg,
+                void *handle,
+                const char *old);
 int path_readlink(ioserv_context_t *ctp,
                   io_readlink_t *msg,
                   void *handle,
@@ -122,6 +126,47 @@ path_object_t *path_object_attach(pid_t creator_pid,
                                   void *data,
                                   int *errp);
 void path_object_detach(path_object_t *obp);
+
+/* The owner and mode a shared memory object made by this open is to have. */
+struct path_info;
+int mem_new_owner(ioserv_context_t *ctp,
+                  const io_open_t *msg,
+                  struct path_info *pm);
+
+/* Attach a new shared memory object at path, owned as owner says before any
+ * lookup finds it, and marked as being created. NULL with *errp EEXIST where
+ * the name already holds one.
+ */
+path_object_t *path_shmem_attach(pid_t creator_pid,
+                                 const char *path,
+                                 const struct path_info *owner,
+                                 int *errp);
+
+/* An O_CREAT open that found the shared memory object obp joins its creation: 1
+ * where obp is still being created, and the open must then be settled; 0 where
+ * it is settled already; -1 where it was abandoned and its name is free again.
+ */
+int path_shmem_join(path_object_t *obp);
+
+/* One open of an object being created, the one that made it or one that joined,
+ * has succeeded or not. The last one to end removes the object if none did.
+ */
+void path_shmem_settle(path_object_t *obp, int opened);
+
+/* In a CONFIG_DEBUG_INJECT image a last component <tag>MS of path holds the
+ * caller for MS ms; returns whether it matched. Otherwise nothing matches.
+ */
+int path_debug_hold(const char *path, const char *tag);
+int path_shmem_rename(const char *from,
+                      const char *to,
+                      int to_dir,
+                      const struct _client_info *info);
+int path_shmem_name(const char *path);
+int mode_check_access(mode_t mode,
+                      uid_t uid,
+                      gid_t gid,
+                      mode_t check,
+                      const struct _client_info *info);
 size_t path_object_pathname(path_object_t *obp, size_t max, char *dest);
 path_object_t *path_object_clone(path_object_t *);
 void path_object_unclone(path_object_t *);

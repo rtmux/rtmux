@@ -21,7 +21,9 @@ backed by generated evidence rather than this page:
 
 **Userland and services**
 - Multi-user login: toolbox `getty`/`login` with `crypt(3)` SHA-512 against
-  `/etc/shadow`, uid/gid drop, and the shell from `/etc/passwd`.
+  `/etc/shadow`, uid/gid drop, and the shell from `/etc/passwd`. Each login is
+  a session of its own that holds the terminal until it ends
+  ([architecture.md](architecture.md)).
 - toolbox `sh` with scripts, builtins, redirection, pipelines, and
   `spawn`-based startup; dynamically linked applets (`ls`, `cat`, `ps`, `top`,
   `vi`, `mount`, `dmesg`, `shutdown`, `setconsole`, ...).
@@ -31,8 +33,9 @@ backed by generated evidence rather than this page:
 - Path resolution through the full I/O-service protocol, including symlinks at
   the cpio layer.
 - Drivers: interrupt-driven `dev-serial-8250` (QEMU), `dev-serial-sifive`
-  (FU740 native UART), and read-only `dev-nvme` with GPT. Both UART drivers
-  provide canonical-mode line discipline and `tcsetattr`.
+  (FU740 native UART), and `dev-nvme` with GPT. Both UART drivers provide
+  canonical-mode line discipline and `tcsetattr`. `fsync()` on a `dev-nvme`
+  node sends an NVMe FLUSH when the controller has a volatile write cache.
 - Stay-resident I/O services (`dev-serial-8250`, `dev-nvme` call
   `rtmux_detach()` after initialization).
 - `shutdown` powers off; `shutdown -r` reboots.

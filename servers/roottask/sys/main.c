@@ -16,6 +16,7 @@
 #include <pthread.h>
 #include <errno.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <time.h>
 #include "as.h"
 #include "root-process.h"
@@ -210,6 +211,11 @@ int roottask_main(int argc, char **argv)
          */
         root_process_init(ROOTTASK_PID, 0);
         root_process_boot_session(ROOTTASK_PID);
+
+        /* Every process inherits its umask from here: new files are writable by
+         * their owner alone unless a program says otherwise.
+         */
+        root_proc(ROOTTASK_PID)->umask = S_IWGRP | S_IWOTH;
         root_proc_info_t boot_info;
         if (process_query_info(ROOTTASK_PID, &boot_info) == EOK)
             roottask_max_fds =

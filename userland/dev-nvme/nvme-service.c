@@ -32,6 +32,7 @@ typedef struct nvme_ocb nvme_ocb_t;
 #include <devctl/common.h>
 
 #include "nvme.h"
+#include "nvme-devctl.h"
 #include "gpt.h"
 
 struct nvme_region {
@@ -165,7 +166,7 @@ static int nvme_open(ioserv_context_t *ctp,
 
     want = msg->connect.ioflag & (_IO_FLAG_RD | _IO_FLAG_WR);
 
-    status = connect_client_info_r(ctp->info.scoid, &info, NGROUPS_MAX);
+    status = ioserv_client_info(ctp, &info, NGROUPS_MAX);
     if (status != EOK)
         return status;
     need = 0;
@@ -326,6 +327,16 @@ static int nvme_write(ioserv_context_t *ctp, io_write_t *msg, nvme_ocb_t *ocb)
     return EOK;
 }
 
+/* io_sync handler: fsync() and fdatasync() of a node, whatever it was opened
+ * for. The cache is the namespace's, so a partition flushes all of it.
+ */
+static int nvme_sync(ioserv_context_t *ctp, io_sync_t *msg, nvme_ocb_t *ocb)
+{
+    (void) ctp;
+    (void) msg;
+    return nvme_sync_cache(g_ctrl, ocb->region->nsid);
+}
+
 static int nvme_lseek(ioserv_context_t *ctp, io_lseek_t *msg, nvme_ocb_t *ocb)
 {
     nvme_region_t *rg = ocb->region;
@@ -391,6 +402,7 @@ static int nvme_devctl(ioserv_context_t *ctp, io_devctl_t *msg, nvme_ocb_t *ocb)
     union {
         int oflag;
         int mountflag;
+        struct nvme_cache_stats stats;
     } *data = (void *) (msg + 1);
 
     switch ((unsigned) msg->i.devctl_cmd) {
@@ -415,6 +427,13 @@ static int nvme_devctl(ioserv_context_t *ctp, io_devctl_t *msg, nvme_ocb_t *ocb)
         msg->o.ret_val = 0;
         return IOSERV_PTR(ctp, &msg->o,
                           sizeof(msg->o) + sizeof(data->mountflag));
+    case (unsigned) DEVCTL_NVME_CACHE_STATS:
+        memset(&data->stats, 0, sizeof(data->stats));
+        data->stats.vwc = g_ctrl->vwc;
+        data->stats.flushes = g_ctrl->flushes;
+        data->stats.flush_errors = g_ctrl->flush_errors;
+        msg->o.ret_val = 0;
+        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(data->stats));
     default:
         return IOSERV_DEFAULT;
     }
@@ -474,6 +493,7 @@ static const ioserv_ops_t io_funcs = {
     .stat = nvme_stat,
     .devctl = nvme_devctl,
     .lseek = nvme_lseek,
+    .sync = nvme_sync,
 };
 
 /* Allocate a region, initialize its attribute, and register its path with the

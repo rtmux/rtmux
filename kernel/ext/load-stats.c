@@ -125,8 +125,9 @@ bool load_settle_begin(address_t *adp, bool *owed, bool *icache_owed)
 #ifndef LOAD_STATS_HOST_TEST
 void mm_load_stats(struct kstat_tlb *out)
 {
-    extern _Atomic uint64_t tlb_remote_shootdowns; /* arch/riscv/cpu-pte.c */
-    extern _Atomic uint64_t icache_remote_syncs;   /* arch/riscv/cpu-misc.c */
+    extern _Atomic uint64_t tlb_remote_shootdowns;    /* arch/riscv/cpu-pte.c */
+    extern _Atomic uint64_t tlb_remote_extra_targets; /* arch/riscv/cpu-pte.c */
+    extern _Atomic uint64_t icache_remote_syncs; /* arch/riscv/cpu-misc.c */
 
     out->remote_shootdowns =
         atomic_load_explicit(&tlb_remote_shootdowns, memory_order_relaxed);
@@ -144,5 +145,7 @@ void mm_load_stats(struct kstat_tlb *out)
     out->load_icache = atomic_load_explicit(&load_icache, memory_order_relaxed);
     out->load_icache_max =
         atomic_load_explicit(&load_icache_max, memory_order_relaxed);
+    out->remote_extra_targets =
+        atomic_load_explicit(&tlb_remote_extra_targets, memory_order_relaxed);
 }
 #endif

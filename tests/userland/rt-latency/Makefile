@@ -29,6 +29,7 @@ PROGS = $(BUILD_BASE)/rt-latency $(BUILD_BASE)/timer-jitter \
         $(BUILD_BASE)/ipc-contention \
         $(BUILD_BASE)/ist-drain-load \
         $(BUILD_BASE)/teardown-span \
+        $(BUILD_BASE)/pte-span \
         $(BUILD_BASE)/irq-latency \
         $(BUILD_BASE)/gpio-latency
 SRCS = latency.c timer-jitter.c pi-inversion-xfail.c lkl-gate.c lkl-measure.c \
@@ -40,7 +41,7 @@ SRCS = latency.c timer-jitter.c pi-inversion-xfail.c lkl-gate.c lkl-measure.c \
        ipc-priority-donation.c mem-pressure.c irq-notify.c tickless-idle.c \
        monotonic-time.c rr-fairness.c sporadic-budget.c logger-restart.c \
        preempt-latency.c mutex-wake.c mutex-uncontended.c ipc-contention.c \
-       ist-drain-load.c teardown-span.c \
+       ist-drain-load.c teardown-span.c pte-span.c \
        irq-latency.c gpio-latency.c
 OBJS = $(SRCS:%.c=$(OBJDIR)/%.o)
 
@@ -225,6 +226,11 @@ $(BUILD_BASE)/ist-drain-load: $(OBJDIR)/ist-drain-load.o $(CRT0_O) $(LIBC_SO)
 	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $< $(LIBC_SO)
 
 $(BUILD_BASE)/teardown-span: $(OBJDIR)/teardown-span.o $(CRT0_O) $(LIBC_SO)
+	@mkdir -p $(@D)
+	$(msg) LD $@
+	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $< $(LIBC_SO)
+
+$(BUILD_BASE)/pte-span: $(OBJDIR)/pte-span.o $(CRT0_O) $(LIBC_SO)
 	@mkdir -p $(@D)
 	$(msg) LD $@
 	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $< $(LIBC_SO)

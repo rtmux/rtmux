@@ -916,6 +916,53 @@ static void test_typed_object_discrimination(void)
     assert(rtmux_cap_lookup_pin(&table, ep, RIGHTS_READ, &out) == ESTALE);
 }
 
+/* While a walk over many tables revokes an object's caps, no transfer may copy
+ * one of them: not from a table the walk has still to reach into one it has
+ * done. Caps over other objects move as ever.
+ */
+static void test_sweep_refuses_transfer(void)
+{
+    rtmux_cap_slot_t src_slots[4];
+    rtmux_cap_slot_t dst_slots[4];
+    rtmux_cap_table_t src;
+    rtmux_cap_table_t dst;
+    rtmux_cap_transfer_t xfers[2];
+    rtmux_cap_t caps[2], out[2] = {0, 0};
+    rtmux_cap_stats_t stats;
+    int gone, kept;
+
+    rtmux_cap_table_init(&src, src_slots, 4);
+    rtmux_cap_table_init(&dst, dst_slots, 4);
+    assert(rtmux_cap_alloc(&src, &kept, RIGHTS_READ, &caps[0]) == EOK);
+    assert(rtmux_cap_alloc(&src, &gone, RIGHTS_READ, &caps[1]) == EOK);
+    for (int i = 0; i < 2; i++)
+        xfers[i] =
+            (rtmux_cap_transfer_t) {.cap = caps[i], .rights = RIGHTS_READ};
+
+    assert(rtmux_cap_sweep_begin(RTMUX_CAP_SWEEPERS, &gone) == EINVAL);
+    assert(rtmux_cap_sweep_begin(0, NULL) == EINVAL);
+    assert(rtmux_cap_sweep_begin(RTMUX_CAP_SWEEPERS - 1, &gone) == EOK);
+    assert(rtmux_cap_sweep_begin(RTMUX_CAP_SWEEPERS - 1, &kept) == EBUSY);
+
+    /* The walk has been through dst and not yet through src. */
+    assert(rtmux_cap_revoke_object(&dst, &gone) == EOK);
+    assert(rtmux_cap_transfer_to(&src, &dst, &xfers[1], out, 1) == ESTALE);
+    assert(rtmux_cap_transfer_to(&src, &dst, xfers, out, 2) == ESTALE);
+    assert(rtmux_cap_transfer(&src, &xfers[1], out, 1) == ESTALE);
+    assert(out[0] == 0 && !rtmux_cap_has_object(&dst, &gone, RIGHTS_READ));
+    assert(!rtmux_cap_has_object(&dst, &kept, RIGHTS_READ));
+    assert(rtmux_cap_stats(&dst, &stats) == EOK && stats.transfer_count == 0);
+    assert(rtmux_cap_transfer_to(&src, &dst, &xfers[0], out, 1) == EOK);
+
+    assert(rtmux_cap_revoke_object(&src, &gone) == EOK);
+    rtmux_cap_sweep_end(RTMUX_CAP_SWEEPERS - 1);
+
+    /* A new object at the same address starts clean. */
+    assert(rtmux_cap_alloc(&src, &gone, RIGHTS_READ, &caps[1]) == EOK);
+    xfers[1].cap = caps[1];
+    assert(rtmux_cap_transfer_to(&src, &dst, &xfers[1], out, 1) == EOK);
+}
+
 int main(void)
 {
     test_generation_and_stale();
@@ -944,6 +991,7 @@ int main(void)
     test_stats_retired_slots();
     test_has_object();
     test_typed_object_discrimination();
+    test_sweep_refuses_transfer();
     puts("cap-table-test: ok");
     return 0;
 }

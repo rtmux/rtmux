@@ -96,10 +96,11 @@ struct loader_context_base {
     int state;
     struct loader_startup start;
 
-    /* The proc-loader.c line of the LOADER_EXIT that gave the load up, so the
-     * log can say which step failed (see loader_exit).
+    /* The proc-loader.c line of the operation that gave the load up, so the log
+     * can say which step failed (see loader_exit).
      */
     int exit_line;
+    int request_tid; /* original spawner, distinct from the loader tid */
 
     /* Bootstrap capabilities the manifest grants this child, resolved by the
      * loader from the absolute path it opened. Committed at _PROC_SPAWN_DONE.

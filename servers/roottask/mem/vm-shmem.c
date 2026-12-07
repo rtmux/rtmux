@@ -7,6 +7,9 @@
 
 #include <devctl/proc.h>
 #include "mm-internal.h"
+#ifdef CONFIG_DEBUG_INJECT
+#include "root-process.h"
+#endif
 
 
 int shmem_create(path_object_t *obp, void *d)
@@ -58,7 +61,17 @@ int shmem_done(path_object_t *obp)
 {
     if (obp->mem.mm.refs)
         return 0;
-    (void) root_vm_ops.resize(obp, 0);
+    int rc = root_vm_ops.resize(obp, 0);
+#ifdef CONFIG_DEBUG_INJECT
+    if (rc == EOK && obp->hdr.type == OBJECT_MEM_SHARED &&
+        obp->shmem.private_copy_pid && !obp->mem.mm.pmem) {
+        root_process_t *tmp = root_proc(obp->shmem.private_copy_pid);
+        if (tmp->pid == obp->shmem.private_copy_pid)
+            __atomic_fetch_add(&tmp->privatize_frees, 1, __ATOMIC_RELAXED);
+    }
+#else
+    (void) rc;
+#endif
     return 1;
 }
 
@@ -78,14 +91,14 @@ int shmem_devctl(ioserv_context_t *ctp, io_devctl_t *msg, path_object_t *obp)
     struct _client_info info;
     paddr64_t end;
     int r;
+    unsigned saved_flags;
+    off64_t saved_size;
+    unsigned saved_special;
 
     switch ((unsigned) msg->i.devctl_cmd) {
     case DEVCTL_MEM_OBJECT_SET:
         r = 0;
-        if ((obp->mem.mm.flags & MM_SHMEM_SPECIAL) || obp->mem.mm.pmem) {
-            /* The object is already "special" */
-            r = -1;
-        } else if (connect_client_info(ctp->info.scoid, &info, 0) == -1) {
+        if (connect_client_info(ctp->info.scoid, &info, 0) == -1) {
             r = -1;
         } else if (!proc_isaccess(0, &ctp->info) &&
                    ((data->memobj.flags & (SHMCTL_ANON | SHMCTL_PHYS)) ==
@@ -95,10 +108,38 @@ int shmem_devctl(ioserv_context_t *ctp, io_devctl_t *msg, path_object_t *obp)
              */
             r = -1;
         } else {
+            /* An object over physical memory the caller names itself: refuse it
+             * before the object changes.
+             */
+            if ((data->memobj.flags & (SHMCTL_ANON | SHMCTL_PHYS)) ==
+                SHMCTL_PHYS) {
+                uint64_t start = (uint64_t) data->memobj.offset;
+                uint64_t len = (uint64_t) data->memobj.size;
+                int status = contained_phys_map_ok(ctp->info.pid, start, len);
+
+                if (status != EOK)
+                    return status;
+                status = phys_map_allowed(ctp->info.pid, start, len);
+                if (status != EOK)
+                    return status;
+                /* So is one whose range cannot be taken or is not in pages. */
+                end = ROUNDUP(start + len, __PAGESIZE) - 1;
+                if ((len & (root_vm_ops.pagesize - 1)) ||
+                    (start & (root_vm_ops.pagesize - 1)) || end < start ||
+                    end > last_paddr) {
+                    msg->o.ret_val = -1;
+                    return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+                }
+            }
             memobj_lock(obp);
-            if ((obp->mem.mm.flags &
-                 (SHMCTL_PHYS | SHMCTL_GLOBAL | SHMCTL_HAS_SPECIAL)) &&
-                (info.cred.euid != 0)) {
+            saved_flags = obp->mem.mm.flags;
+            saved_size = obp->mem.mm.size;
+            saved_special = obp->shmem.special;
+            if ((obp->mem.mm.flags & MM_SHMEM_SPECIAL) || obp->mem.mm.pmem) {
+                r = -1;
+            } else if ((obp->mem.mm.flags &
+                        (SHMCTL_PHYS | SHMCTL_GLOBAL | SHMCTL_HAS_SPECIAL)) &&
+                       (info.cred.euid != 0)) {
                 r = -1;
             } else {
                 obp->mem.mm.flags |=
@@ -133,6 +174,12 @@ int shmem_devctl(ioserv_context_t *ctp, io_devctl_t *msg, path_object_t *obp)
                     } else if (root_vm_ops.memobj_phys(
                                    obp, (paddr_t) data->memobj.offset) != EOK) {
                         r = -1;
+                    }
+                    /* A request that failed leaves the object as it was. */
+                    if (r) {
+                        obp->mem.mm.flags = saved_flags;
+                        obp->mem.mm.size = saved_size;
+                        obp->shmem.special = saved_special;
                     }
                 } else {
                     r = -1;

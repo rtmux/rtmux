@@ -78,8 +78,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (romfs_init() != 0)
         return 0;
 
-    sink = romfs_namei("/bin/sh");
-    sink = romfs_namei("/etc/passwd");
+    uint32_t found = 0;
+
+    if (romfs_namei("/bin/sh", NULL, NULL, &found) == 0)
+        sink = found;
+    if (romfs_namei("/etc/passwd", NULL, NULL, &found) == 0)
+        sink = found;
 
     for (uint32_t inum = 1; inum < 24; inum++) {
         struct romfs_dinode di;

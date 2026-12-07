@@ -37,14 +37,17 @@ PROGS = $(BUILD_BASE)/mkasmoff $(BUILD_BASE)/mkromfs $(BUILD_BASE)/treeromfs \
         $(BUILD_BASE)/ldso-parse-test $(BUILD_BASE)/ldso-path-test \
         $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
         $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
+        $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
         $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test \
         $(BUILD_BASE)/strftime-test $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/tz-test \
         $(BUILD_BASE)/malloc-stats-test $(BUILD_BASE)/pci-args-test \
         $(BUILD_BASE)/libc-algorithms-test $(BUILD_BASE)/pgrp-table-test $(BUILD_BASE)/process-slot-test \
         $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test \
         $(BUILD_BASE)/heap-arena-test $(BUILD_BASE)/kernel-alloc-test $(BUILD_BASE)/iodir-test \
-        $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
-        $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test
+        $(BUILD_BASE)/request-current-test $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
+        $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test \
+        $(BUILD_BASE)/nvme-flush-test $(BUILD_BASE)/lkl-blk-flush-test \
+        $(BUILD_BASE)/io-perm-test $(BUILD_BASE)/vi-save-test
 
 # Each tool compiles and links its sources in one command, so -MMD cannot give a
 # per-tool dependency file (with several sources it writes one named after each
@@ -61,6 +64,25 @@ HOST_HDRS = $(wildcard $(TOPDIR)/include/*.h $(TOPDIR)/include/*/*.h \
                        $(TOPDIR)/tests/userland/outcome.h)
 
 all: $(PROGS)
+
+# dev-nvme's queue code against a software controller, which runs when the
+# driver sleeps.
+NVME_DIR = ../../userland/dev-nvme
+NVME_TEST_SRCS = $(TEST_DIR)/nvme-model.c $(NVME_DIR)/nvme-ctrl.c \
+                 $(NVME_DIR)/nvme-admin.c $(NVME_DIR)/nvme-io.c
+$(BUILD_BASE)/nvme-flush-test: $(TEST_DIR)/test-nvme-flush.c $(NVME_TEST_SRCS) \
+                               $(TEST_DIR)/nvme-model.h $(NVME_DIR)/nvme.h \
+                               $(wildcard $(TEST_DIR)/nvme-shim/*.h $(TEST_DIR)/nvme-shim/*/*.h)
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_GNU_SOURCE -Dnanosleep=nvme_model_nanosleep \
+	    -I$(TEST_DIR)/nvme-shim -I$(NVME_DIR) -idirafter ../../arch/riscv/include \
+	    -o $@ $(TEST_DIR)/test-nvme-flush.c $(NVME_TEST_SRCS) -lpthread
+
+$(BUILD_BASE)/lkl-blk-flush-test: $(TEST_DIR)/test-lkl-blk-flush.c ../../servers/lkl/blk-flush.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_GNU_SOURCE -I../../servers/lkl -o $@ $<
 
 $(BUILD_BASE)/tty-ldisc-test: $(TEST_DIR)/test-tty-ldisc.c ../../lib/libc/ioserv/tty-ldisc.c \
                               ../../internal/include/sys/ioserv-ldisc.h
@@ -179,6 +201,28 @@ $(BUILD_BASE)/serial-reply-test: $(TEST_DIR)/test-serial-reply.c $(SERIAL_DIR)/s
 	    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -o $@ $(TEST_DIR)/test-serial-reply.c \
 	    $(NOTIFY_LIST)
 
+# libc confstr() against a stubbed roottask whose reply holds a few bytes, so a
+# value needs many continuation requests.
+CONFSTR_SRCS = ../../lib/libc/posix/confstr.c ../../lib/libc/support/_conf-get.c
+$(BUILD_BASE)/confstr-test: $(TEST_DIR)/test-confstr.c $(CONFSTR_SRCS) \
+                            ../../internal/include/sys/sysmsg.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) -I../../include -I../../internal/include $(HOST_CFLAGS) \
+	    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -Wno-stringop-truncation -o $@ \
+	    $(TEST_DIR)/test-confstr.c $(CONFSTR_SRCS)
+
+# The goldfish RTC conversion and the boot time it feeds, for a date past 2106.
+$(BUILD_BASE)/rtc-boot-time-test: $(TEST_DIR)/test-rtc-boot-time.c \
+                                  ../../kernel/include/startup-api.h \
+                                  ../../internal/include/sys/syspage.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) -I../../kernel/include -I../../arch/riscv/include -I../../include \
+	    -I../../internal/include \
+	    $(HOST_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -o $@ \
+	    $(TEST_DIR)/test-rtc-boot-time.c
+
 IOSERV_DIR = ../../lib/libc/ioserv
 $(BUILD_BASE)/open-bind-test: $(TEST_DIR)/test-open-bind.c $(IOSERV_DIR)/open-bind.c \
                              $(IOSERV_DIR)/api.h $(IOSERV_DIR)/internal.h
@@ -186,6 +230,17 @@ $(BUILD_BASE)/open-bind-test: $(TEST_DIR)/test-open-bind.c $(IOSERV_DIR)/open-bi
 	$(msg) HOSTCC $(notdir $@)
 	$(Q)$(HOST_CC) -I$(IOSERV_DIR) -I../../lib/libc/internal -I../../include \
 	    -I../../internal/include $(HOST_CFLAGS) -Dcalloc=fail_binding_alloc -o $@ $(filter %.c,$^)
+
+$(BUILD_BASE)/io-perm-test: $(TEST_DIR)/test-io-perm.c $(IOSERV_DIR)/io-perm.c
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) -I../../include -I../../internal/include \
+	    -I../../arch/riscv/include $(HOST_CFLAGS) -o $@ $(filter %.c,$^)
+
+$(BUILD_BASE)/vi-save-test: $(TEST_DIR)/test-vi-save.c ../../userland/utils/vi-save.c ../../userland/utils/vi-save.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -o $@ $<
 
 # libc strftime against the host headers, renamed so the host copy is never
 # called. When the host compiler supports AddressSanitizer a second build runs
@@ -299,6 +354,12 @@ $(BUILD_BASE)/kernel-vector-test: $(TEST_DIR)/test-kernel-vector.c ../../kernel/
 	@mkdir -p $(@D)
 	$(msg) HOSTCC $(notdir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -std=c11 -o $@ $<
+
+$(BUILD_BASE)/request-current-test: $(TEST_DIR)/test-request-current.c ../../kernel/ipc/request-current.h \
+                                   ../../internal/include/sys/calls.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -std=c11 -idirafter ../../internal/include -o $@ $<
 
 $(BUILD_BASE)/channel-gate-test: $(TEST_DIR)/test-channel-gate.c ../../kernel/ipc/channel-gate.c \
                                  ../../kernel/include/channel-gate.h
@@ -502,7 +563,9 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
             $(BUILD_BASE)/ldso-parse-test $(BUILD_BASE)/ldso-path-test \
             $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
             $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
+            $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
             $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test \
+            $(BUILD_BASE)/nvme-flush-test $(BUILD_BASE)/lkl-blk-flush-test \
             $(BUILD_BASE)/strftime-test $(BUILD_BASE)/strftime-asan-test \
             $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/libc-algorithms-test \
             $(BUILD_BASE)/tz-test $(BUILD_BASE)/tz-asan-test $(TZ_ZONES)/.stamp \
@@ -510,8 +573,9 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
             $(BUILD_BASE)/pgrp-table-test $(BUILD_BASE)/process-slot-test $(BUILD_BASE)/heap-arena-test $(BUILD_BASE)/kernel-alloc-test \
             $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test \
             $(BUILD_BASE)/sh-host $(BUILD_BASE)/iodir-test \
-            $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
-            $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test
+            $(BUILD_BASE)/request-current-test $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
+            $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test \
+            $(BUILD_BASE)/io-perm-test $(BUILD_BASE)/vi-save-test
 	$(Q)$<
 	$(Q)$(BUILD_BASE)/iodir-test
 	$(Q)$(BUILD_BASE)/cap-table-test
@@ -533,7 +597,11 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/sysfs-ocb-test
 	$(Q)$(BUILD_BASE)/vm-fd-cleaner-test
 	$(Q)$(BUILD_BASE)/serial-reply-test
+	$(Q)$(BUILD_BASE)/confstr-test
+	$(Q)$(BUILD_BASE)/rtc-boot-time-test
 	$(Q)$(BUILD_BASE)/open-bind-test
+	$(Q)$(BUILD_BASE)/io-perm-test
+	$(Q)$(BUILD_BASE)/vi-save-test
 	$(Q)$(BUILD_BASE)/outcomes-test >/dev/null
 	$(Q)$(BUILD_BASE)/sv39-lookup-test
 	$(Q)$(BUILD_BASE)/sv39-manip-test
@@ -553,9 +621,12 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/heap-arena-test
 	$(Q)$(BUILD_BASE)/kernel-alloc-test
 	$(Q)$(BUILD_BASE)/kernel-vector-test
+	$(Q)$(BUILD_BASE)/request-current-test
 	$(Q)$(BUILD_BASE)/channel-gate-test
 	$(Q)$(BUILD_BASE)/interrupt-owner-test
 	$(Q)$(BUILD_BASE)/load-stats-test
+	$(Q)$(BUILD_BASE)/nvme-flush-test
+	$(Q)$(BUILD_BASE)/lkl-blk-flush-test
 	$(Q)$(BUILD_BASE)/pci-args-test
 	$(Q)out=$$($(BUILD_BASE)/libc-algorithms-test) || { printf '%s\n' "$$out"; exit 1; }
 	$(Q)$(PYTHON) $(TEST_DIR)/test-capability-namespace-doc.py

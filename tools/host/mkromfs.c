@@ -4,10 +4,12 @@
  *
  * mkromfs — create a romfs filesystem image
  *
- * Usage: mkromfs [-s size_mb] [-n ninodes] image_file [dir_to_populate]
+ * Usage: mkromfs [-s size_mb] [-n ninodes] [-o path:uid:gid]... image_file
+ *                [dir_to_populate]
  *
  * Creates image_file with a romfs filesystem. If dir_to_populate is given,
- * copies its contents into the root directory.
+ * copies its contents into the root directory. Everything is owned by root
+ * except what a -o option names, by its path under dir_to_populate.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -37,6 +39,41 @@
 static int fsfd;
 static struct romfs_super sb;
 static uint8_t zeroes[ROMFS_BSIZE];
+
+/* Ownership overrides (-o), for entries an unprivileged build cannot chown. */
+#define MAX_OWNERS 32
+static struct owner {
+    char *path; /* under the populated directory */
+    uint32_t uid, gid;
+    int used;
+} owners[MAX_OWNERS];
+static int nowners;
+static size_t popdir_len;
+
+static int add_owner(char *spec)
+{
+    char *gid = strrchr(spec, ':');
+    char *uid, *end;
+    struct owner *o;
+
+    if (!gid || nowners == MAX_OWNERS)
+        return -1;
+    *gid++ = '\0';
+    uid = strrchr(spec, ':');
+    if (!uid || uid == spec)
+        return -1;
+    *uid++ = '\0';
+    o = &owners[nowners];
+    o->path = spec;
+    o->uid = (uint32_t) strtoul(uid, &end, 10);
+    if (end == uid || *end)
+        return -1;
+    o->gid = (uint32_t) strtoul(gid, &end, 10);
+    if (end == gid || *end)
+        return -1;
+    nowners++;
+    return 0;
+}
 
 /* Low-level block I/O */
 
@@ -245,6 +282,17 @@ static void add_file(uint32_t parent_inum,
 
     uint32_t inum = ialloc(type, hostmode & 07777);
 
+    for (int i = 0; i < nowners; i++) {
+        if (strcmp(owners[i].path, hostpath + popdir_len + 1))
+            continue;
+        struct romfs_dinode di;
+        rinode(inum, &di);
+        di.uid = owners[i].uid;
+        di.gid = owners[i].gid;
+        winode(inum, &di);
+        owners[i].used = 1;
+    }
+
     /* Add directory entry in parent */
     struct romfs_dirent de;
     memset(&de, 0, sizeof(de));
@@ -337,7 +385,7 @@ int main(int argc, char *argv[])
     uint64_t ninodes = DEFAULT_NINODES;
     int opt;
 
-    while ((opt = getopt(argc, argv, "s:n:")) != -1) {
+    while ((opt = getopt(argc, argv, "s:n:o:")) != -1) {
         switch (opt) {
         case 's':
             size_mb = atoi(optarg);
@@ -345,11 +393,17 @@ int main(int argc, char *argv[])
         case 'n':
             ninodes = (uint64_t) atoi(optarg);
             break;
+        case 'o':
+            if (add_owner(optarg) < 0) {
+                fprintf(stderr, "mkromfs: bad or surplus -o option\n");
+                return 1;
+            }
+            break;
         default:
-            fprintf(
-                stderr,
-                "Usage: %s [-s size_mb] [-n ninodes] image [populate_dir]\n",
-                argv[0]);
+            fprintf(stderr,
+                    "Usage: %s [-s size_mb] [-n ninodes] [-o path:uid:gid]... "
+                    "image [populate_dir]\n",
+                    argv[0]);
             return 1;
         }
     }
@@ -499,8 +553,17 @@ int main(int argc, char *argv[])
     winode(rootino, &di);
 
     /* Populate from host directory if given */
-    if (popdir)
+    if (popdir) {
+        popdir_len = strlen(popdir);
         populate(rootino, popdir);
+    }
+    for (int i = 0; i < nowners; i++) {
+        if (!owners[i].used) {
+            fprintf(stderr, "mkromfs: -o path '%s' not found\n",
+                    owners[i].path);
+            return 1;
+        }
+    }
 
     /* Re-read and re-write superblock (freeblock may have advanced) (bitmap is
      * already up-to-date from bmark calls)

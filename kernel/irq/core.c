@@ -486,21 +486,15 @@ void rdecl interrupt_unlink_locked(interrupt_t *itp)
         LINK1_REM(interrupt_level[itp->level].queue, itp, interrupt_t);
 }
 
-/* Free an attachment that interrupt_unlink_locked() took out.
- *
- * Waits for in-flight interrupt handlers that may still hold the entry, then
- * frees it. Called without intr_attach_slock: the entry is reachable by no one
- * else, and intrevent_flush() briefly enables interrupts. Parameters:
+/* Free an attachment that interrupt_unlink_locked() took out, once an
+ * intrevent_flush() after the unlink has waited out the handlers that could
+ * still hold it. Called without intr_attach_slock: the entry is reachable by no
+ * one else. Parameters:
  *   prp : owning process (used to bill the freed object)
- *   itp : the unlinked attachment
+ *   itp : the unlinked, flushed attachment
  */
-void rdecl interrupt_reap(process_t *prp, interrupt_t *itp)
+void rdecl interrupt_free(process_t *prp, interrupt_t *itp)
 {
-    /* flush out the interrupt queues to make sure there's nothing pending
-     * that's still pointing at the interrupt_t object
-     */
-    intrevent_flush();
-
     /* Release the notification-soul reservation this source took at attach. */
     if (itp->nresv)
         object_unreserve(&notification_souls);
@@ -514,36 +508,25 @@ void rdecl interrupt_reap(process_t *prp, interrupt_t *itp)
     object_free(prp, &interrupt_souls, itp);
 }
 
-/* Report whether a thread of prp can take over a dying thread's attachment.
- *
- * It must be a published entry of prp->threads other than the dying thread, and
- * either not STATE_DEAD or a thread thread_create has counted and not yet
- * readied (RTMUX_ITF_COUNTED). A thread that is not STATE_DEAD has been
- * readied, and a counted one is past the create's last rollback, so neither can
- * still fail to be created; when it exits it releases or passes the attachment
- * in turn. A dying thread is STATE_DEAD (unready) before its own exit walk
- * takes intr_attach_slock and is never COUNTED, so a thread seen eligible here,
- * under that lock, walks every slot after this retarget. An interrupt that
- * reaches a counted thread before it first waits is kept pending, as for any
- * IST that is not waiting. The caller holds intr_attach_slock and
- * prp->vec_slock. Parameters:
- *   thp   : a published entry of prp->threads
- *   dying : the thread giving the attachment up
- * Return value: non-zero when thp may take it.
+/* Free an attachment that interrupt_unlink_locked() took out: wait for
+ * in-flight interrupt handlers that may still hold the entry, then free it.
+ * Called without intr_attach_slock, as intrevent_flush() briefly enables
+ * interrupts. Parameters:
+ *   prp : owning process (used to bill the freed object)
+ *   itp : the unlinked attachment
  */
-static int interrupt_heir_ok(thread_t *thp, thread_t *dying)
+void rdecl interrupt_reap(process_t *prp, interrupt_t *itp)
 {
-    return thp != dying &&
-           (__atomic_load_n(&thp->state, __ATOMIC_ACQUIRE) != STATE_DEAD ||
-            (__atomic_load_n(&thp->internal_flags, __ATOMIC_ACQUIRE) &
-             RTMUX_ITF_COUNTED));
+    intrevent_flush();
+    interrupt_free(prp, itp);
 }
 
 /* Pick the thread a dying thread's RTMUX_INTR_FLAGS_PROCESS attachment passes
- * to: the first thread of prp that interrupt_heir_ok() takes. prp->valid_thp is
- * not used: it can be NULL while threads are starting, or a thread exiting at
- * the same time that has already walked past the slot. The caller holds
- * intr_attach_slock and prp->vec_slock (interrupt_detach_owned). Parameters:
+ * to: the first thread of prp that thread_heir_ok() takes, the rule every exit
+ * hand-over applies. prp->valid_thp is not used: it can be NULL while threads
+ * are starting, or a thread exiting at the same time that has already walked
+ * past the slot. The caller holds intr_attach_slock and prp->vec_slock
+ * (interrupt_detach_owned). Parameters:
  *   prp   : the process
  *   dying : the thread giving the attachment up
  * Return value: the heir, or NULL when no thread can take it.
@@ -554,9 +537,11 @@ thread_t *rdecl interrupt_heir_locked(process_t *prp, thread_t *dying)
         thread_t *thp;
 
         /* VECP2 leaves the tagged slot in thp and returns it untagged. */
-        if ((thp = VECP2(thp, &prp->threads, i)) &&
-            interrupt_heir_ok(thp, dying))
+        if (!(thp = VECP2(thp, &prp->threads, i)) || thp == dying)
+            continue;
+        if (thread_heir_ok(thp, dying))
             return thp;
+        inject_irq_heir_passed(prp);
     }
     return NULL;
 }
@@ -566,37 +551,102 @@ thread_t *rdecl interrupt_heir_locked(process_t *prp, thread_t *dying)
  *
  * A remote force_ready may be ending the wait: the loser keeps the interrupt
  * pending. If the IST has moved on to a new wait meanwhile, claim that one, or
- * it could sleep with the interrupt pending. Parameters:
- *   target : the IST
- *   here   : the thread active on this hart, which is never claimed
+ * it could sleep with the interrupt pending. The mark is followed by a fence
+ * and a second look: an IST on another hart (one an exit handed the attachment
+ * to is not pinned to this one) may have entered its wait after the first look
+ * and checked for the mark before it was set; interrupt_wait fences its state
+ * store before that check, so one of the two sees the other. An IST seen
+ * waiting then has the mark taken back and its wait claimed, unless it took the
+ * mark itself. Parameters:
+ *   target  : the IST
+ *   here    : the thread active on this hart, which is never claimed
+ *   process : the interrupt came through a process-wide attachment, which the
+ *             mark or the claim records for target's exit
  * Return value: true when the wait was claimed; the caller readies target.
  */
-static bool interrupt_ist_claim(thread_t *target, const thread_t *here)
+static bool interrupt_ist_claim(thread_t *target,
+                                const thread_t *here,
+                                bool process)
 {
+    bool marked = false;
+
     for (;;) {
         uint32_t wait_seq = thread_wake_seq(target);
 
-        if (target == here || target->state != STATE_INTR)
-            break;
-        if (thread_wake_claim(target, wait_seq))
+        if (target == here ||
+            __atomic_load_n(&target->state, __ATOMIC_ACQUIRE) != STATE_INTR) {
+            if (marked)
+                return false;
+
+            /* Not for the thread this delivery interrupted: it cannot wait
+             * while the hold keeps its hart.
+             */
+            if (target != here) {
+                inject_irq_mark_stall(target);
+                inject_take_race(target, TAKE_RACE_MARK);
+            }
+            intr_mark_pending(target, process);
+            marked = true;
+            cpu_smp_mb();
+            continue;
+        }
+        if (marked) {
+            unsigned had;
+
+            inject_take_race(target, TAKE_RACE_TAKE_BACK);
+            had = intr_take_pending(target);
+            if (!had)
+                return false; /* the IST took the mark */
+
+            /* The mark's bits say what it holds now: this delivery's, with any
+             * other that joined it, or a later one's alone when the IST took
+             * this delivery's meanwhile.
+             */
+            process = had & RTMUX_FLG_THR_INTR_PROCESS;
+            inject_take_race(target, TAKE_RACE_TOOK_BACK);
+        }
+        marked = false;
+        if (thread_wake_claim_blocked(target, wait_seq, STATE_INTR,
+                                      THREAD_WAIT_INTR)) {
+            intr_note_woken(target, process);
             return true;
-        if (thread_wake_seq(target) == wait_seq)
-            break;
+        }
+        if (thread_wake_seq(target) == wait_seq) {
+            uint32_t seq;
+
+            /* Another waker holds the wait seen, or has ended it and the IST
+             * may be in its next with the same count (the count moves at the
+             * wake, not as a wait opens): mark, fence, and look again only at a
+             * wait open now, which is claimed with the mark taken back. One
+             * still held by its waker (which may be the code this delivery
+             * interrupted) is readied by it, and the IST finds the mark at its
+             * next wait; one the IST opens after the fence sees the mark.
+             */
+            inject_take_race(target, TAKE_RACE_LOST);
+            intr_mark_pending(target, process);
+            marked = true;
+            cpu_smp_mb();
+            seq = thread_wake_seq(target);
+            if (__atomic_load_n(&target->wake_token, __ATOMIC_ACQUIRE) !=
+                thread_wake_token(seq, THREAD_WAIT_INTR))
+                return false;
+        }
     }
-    atomic_or((volatile unsigned *) &target->flags, RTMUX_FLG_THR_INTR_PENDING);
-    return false;
 }
 
 /* Deliver one interrupt to an IST: wake it if it waits in interrupt_wait, or
  * else mark it pending for its next wait (interrupt_ist_claim). Callable from
  * trap context (the PLIC dispatch) and from a kernel call holding no spinlock.
  * Parameters:
- *   target : the IST
- *   here   : the thread active on this hart, which is never woken
+ *   target  : the IST
+ *   here    : the thread active on this hart, which is never woken
+ *   process : the interrupt came through a process-wide attachment
  */
-void rdecl interrupt_ist_wake(thread_t *target, const thread_t *here)
+void rdecl interrupt_ist_wake(thread_t *target,
+                              const thread_t *here,
+                              bool process)
 {
-    if (interrupt_ist_claim(target, here))
+    if (interrupt_ist_claim(target, here, process))
         ready(target);
 }
 
@@ -607,17 +657,23 @@ void rdecl interrupt_ist_wake(thread_t *target, const thread_t *here)
  * them, to heir. A dispatch on another hart that loaded dying as the
  * attachment's thread before the move marks dying pending after it, and the
  * interrupt would be lost with dying: the level stays masked with the claim
- * taken, and heir never wakes. The flush waits out every such dispatch; then a
- * pending interrupt on dying, whether from it or from one dying never waited
- * for, is taken off dying and delivered to the thread that holds moved now (or,
- * if moved is gone, another IST attachment heir still holds). The thread is
- * found, and its wait claimed or the interrupt marked on it, under the locks a
- * further hand-over takes: if that thread is exiting too, its own replay, which
- * follows its hand-over, passes the mark on again. The thread is pinned first,
- * and a claimed one is readied once the locks are dropped. heir is only
- * compared, never read. An id is a reusable vector index, so a detach and an
- * attach that reuse both the soul and the index between the move and this
- * lookup take the interrupt instead. Called with no lock held. Parameters:
+ * taken, and heir never wakes. The caller's flush after the move has waited out
+ * every such dispatch; then a pending interrupt on dying, whether from it or
+ * from one dying never waited for, and one whose wake dying never took to user
+ * mode (RTMUX_ITF_INTR_WOKEN: a kill landed between the wake and the return),
+ * is taken off dying. Only one of a process-wide attachment is passed on: one
+ * of an attachment of dying's own ends with that attachment. Interrupts are not
+ * counted, so a wake not taken and a mark are delivered once, to the thread
+ * that holds moved now (or, if moved is gone, another process-wide IST
+ * attachment heir still holds). The thread is found, and its wait claimed or
+ * the interrupt marked on it, under the locks a further hand-over takes: if
+ * that thread is exiting too, its own replay, which follows its hand-over,
+ * passes the mark on again. The thread is pinned first, and a claimed one is
+ * readied once the locks are dropped. heir is only compared, never read. An id
+ * is a reusable vector index, so a detach and a process-wide attach that reuse
+ * both the soul and the index between the move and this lookup take the
+ * interrupt instead. Called with no lock held, after an intrevent_flush that
+ * followed the move. Parameters:
  *   prp   : the process
  *   dying : the thread the attachments moved from
  *   heir  : the thread they moved to
@@ -630,21 +686,27 @@ void rdecl interrupt_heir_replay(process_t *prp,
                                  interrupt_t *moved,
                                  int id)
 {
+    /* An interrupt dying never took to user mode counts too: its wait was
+     * claimed, or it took a pending one, and it died before the call returned.
+     */
+    unsigned pending = intr_take_pending(dying);
+    unsigned woken = __atomic_fetch_and(
+        &dying->internal_flags, ~RTMUX_ITF_INTR_WOKEN_ALL, __ATOMIC_ACQ_REL);
     interrupt_t *itp, *found = NULL;
     thread_t *to = NULL;
     bool claimed = false;
 
-    intrevent_flush();
-    if (!(__atomic_fetch_and(&dying->flags, ~RTMUX_FLG_THR_INTR_PENDING,
-                             __ATOMIC_ACQ_REL) &
-          RTMUX_FLG_THR_INTR_PENDING))
+    if (!(pending & RTMUX_FLG_THR_INTR_PROCESS) &&
+        !(woken & RTMUX_ITF_INTR_WOKEN_PROCESS))
         return;
+
     kspinlock_lock(&intr_attach_slock);
     kspinlock_lock(&prp->vec_slock);
     for (itp = prp->interrupts; itp; itp = INTR_SOUL(itp)->proc_next) {
         if (itp->kind != INTR_KIND_THREAD || !itp->thread)
             continue;
-        if (itp == moved && itp->id == id) {
+        if (itp == moved && itp->id == id &&
+            (itp->flags & RTMUX_INTR_FLAGS_PROCESS)) {
             found = itp;
             break;
         }
@@ -655,11 +717,11 @@ void rdecl interrupt_heir_replay(process_t *prp,
     if (found) {
         to = found->thread;
         if (tthread_pin(to) == EOK) {
-            claimed = interrupt_ist_claim(to, get_active_thread(get_cpunum()));
+            claimed =
+                interrupt_ist_claim(to, get_active_thread(get_cpunum()), true);
         } else {
             /* A saturated pin count: no wake, only the mark. */
-            atomic_or((volatile unsigned *) &to->flags,
-                      RTMUX_FLG_THR_INTR_PENDING);
+            intr_mark_pending(to, true);
             to = NULL;
         }
     }
@@ -671,6 +733,39 @@ void rdecl interrupt_heir_replay(process_t *prp,
         tthread_unpin(to);
     }
 }
+
+#ifdef CONFIG_DEBUG_INJECT
+/* Deliver an interrupt of attachment id of prp to its IST, as the dispatch of
+ * its source would (INJECT_OP_FIRE_IST). intrevent_flush does not wait for it,
+ * so the IST must be kept from exiting meanwhile. The caller holds prp
+ * (RCU-sched).
+ */
+int interrupt_ist_fire(process_t *prp, int id)
+{
+    interrupt_t *itp;
+    thread_t *to = NULL;
+    bool process = false;
+
+    kspinlock_lock(&intr_attach_slock);
+    kspinlock_lock(&prp->vec_slock);
+    for (itp = prp->interrupts; itp; itp = INTR_SOUL(itp)->proc_next) {
+        if (itp->kind != INTR_KIND_THREAD || !itp->thread || itp->id != id)
+            continue;
+        if (tthread_pin(itp->thread) == EOK) {
+            to = itp->thread;
+            process = itp->flags & RTMUX_INTR_FLAGS_PROCESS;
+        }
+        break;
+    }
+    kspinlock_unlock(&prp->vec_slock);
+    kspinlock_unlock(&intr_attach_slock);
+    if (!to)
+        return ESRCH;
+    interrupt_ist_wake(to, get_active_thread(get_cpunum()), process);
+    tthread_unpin(to);
+    return EOK;
+}
+#endif
 
 /* Snapshot one attachment for _QUERY_INTERRUPT.
  *

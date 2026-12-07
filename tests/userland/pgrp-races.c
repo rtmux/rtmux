@@ -35,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include <devctl.h>
@@ -124,7 +125,7 @@ static pid_t pipe_spawn(const char *mode, int *hold, int *rfd)
 /* Spawn a child that says it is running, then stays until *hold is closed.
  * Returns its pid, or -1.
  */
-static pid_t hold_spawn(const char *mode, int *hold)
+pid_t test_hold_spawn(const char *mode, int *hold)
 {
     int rfd;
     char c;
@@ -142,8 +143,8 @@ static pid_t hold_spawn(const char *mode, int *hold)
     return pid;
 }
 
-/* Let a hold_spawn() child exit and reap it. */
-static void hold_release(pid_t pid, int hold)
+/* Let a test_hold_spawn() child exit and reap it. */
+void test_hold_release(pid_t pid, int hold)
 {
     int st;
 
@@ -171,7 +172,7 @@ void pgrp_exec_eacces(void)
 {
     int h_exec, h_plain, rfd;
     pid_t c = pipe_spawn("--pgrp-exec-hold", &h_exec, &rfd);
-    pid_t p = hold_spawn("--getsid-hold", &h_plain);
+    pid_t p = test_hold_spawn("--getsid-hold", &h_plain);
     bool execd = false;
     char b;
     int rc, err;
@@ -194,8 +195,8 @@ void pgrp_exec_eacces(void)
               "setpgid of a spawned child that has not exec'd",
               "a child that has only been spawned stays movable");
     }
-    hold_release(c, h_exec);
-    hold_release(p, h_plain);
+    test_hold_release(c, h_exec);
+    test_hold_release(p, h_plain);
 }
 
 /* A group is its members until the last is reaped, a zombie included: the
@@ -204,8 +205,8 @@ void pgrp_exec_eacces(void)
 static void pgrp_zombie_member(void)
 {
     int hx, hy;
-    pid_t x = hold_spawn("--getsid-hold", &hx);
-    pid_t y = hold_spawn("--getsid-hold", &hy);
+    pid_t x = test_hold_spawn("--getsid-hold", &hx);
+    pid_t y = test_hold_spawn("--getsid-hold", &hy);
     siginfo_t si;
     int rc;
 
@@ -237,10 +238,10 @@ static void pgrp_zombie_member(void)
     x = (pid_t) -1;
 out:
     if (hx >= 0)
-        hold_release(x, hx);
+        test_hold_release(x, hx);
     else if (x != (pid_t) -1)
         (void) waitpid(x, &(int) {0}, 0);
-    hold_release(y, hy);
+    test_hold_release(y, hy);
 }
 
 struct join_arg {
@@ -266,9 +267,9 @@ static void *join_thread(void *p)
 static void pgrp_join_vs_reap(void)
 {
     int hx, hm, hy;
-    pid_t x = hold_spawn("--getsid-hold", &hx);
-    pid_t m = hold_spawn("--getsid-hold", &hm);
-    pid_t y = hold_spawn("--getsid-hold", &hy);
+    pid_t x = test_hold_spawn("--getsid-hold", &hx);
+    pid_t m = test_hold_spawn("--getsid-hold", &hm);
+    pid_t y = test_hold_spawn("--getsid-hold", &hy);
     struct join_arg a = {0};
     pthread_t th;
     char detail[96];
@@ -280,7 +281,7 @@ static void pgrp_join_vs_reap(void)
     /* Group x: the child it is named for, then m alone once x is gone. */
     check(setpgid(x, x) == 0 && setpgid(m, x) == 0 && getpgid(m) == x,
           "pgrp join race: group of two", "m must join x's group");
-    hold_release(x, hx);
+    test_hold_release(x, hx);
     x = (pid_t) -1;
     a.who = y;
     a.group = getpgid(m);
@@ -293,7 +294,7 @@ static void pgrp_join_vs_reap(void)
         goto out;
     }
     sleep_ms(PGW_MS / 3); /* the join is held in its window by now */
-    hold_release(m, hm);
+    test_hold_release(m, hm);
     m = (pid_t) -1;
     (void) pthread_join(th, NULL);
     snprintf(detail, sizeof detail,
@@ -303,9 +304,9 @@ static void pgrp_join_vs_reap(void)
     check(a.rc == -1 && a.err == EPERM, "setpgid vs the last member's reap",
           detail);
 out:
-    hold_release(x, hx);
-    hold_release(m, hm);
-    hold_release(y, hy);
+    test_hold_release(x, hx);
+    test_hold_release(m, hm);
+    test_hold_release(y, hy);
 }
 
 /* The session leader child of the terminal cases. It binds its session to the
@@ -387,19 +388,19 @@ int pgrp_tty_child(int race)
     if (tty_server_sid(fd1) != a.sid)
         return TTY_NOTBOUND;
     if (!race)
-        return TTY_OK; /* leave it bound: the last member's reap unbinds it */
+        return TTY_OK; /* leave it bound: the leader's exit unbinds it */
     int hold;
-    pid_t probe = hold_spawn("--pgrp-tty-other", &hold);
+    pid_t probe = test_hold_spawn("--pgrp-tty-other", &hold);
     if (probe < 0)
         return TTY_OTHER;
     if (!pgw_arm(PGRP_WINDOW_DETACH, PGW_MS)) {
-        hold_release(probe, hold);
+        test_hold_release(probe, hold);
         return TTY_NOWINDOW;
     }
     a.fd = fd1;
     a.rc = -2;
     if (pthread_create(&th, NULL, detach_thread, &a) != 0) {
-        hold_release(probe, hold);
+        test_hold_release(probe, hold);
         return TTY_DETACH;
     }
     for (int i = 0; i < 100 && !pgw_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_DETACH);
@@ -484,6 +485,91 @@ static void pgrp_tty(void)
                               : "the session leader child failed");
 }
 
+/* A user's session on the serial line which, told to, lets it go: that ends the
+ * binding, and what was open on the line with it.
+ */
+int pgrp_tty_leave(void)
+{
+    pid_t sid = setsid();
+    int fd = open(TTY_PATH, O_RDWR | O_NOCTTY);
+    char b;
+
+    if (sid < 0 || fd < 0 || setuid(1000) != 0 || tcsetsid(fd, sid) != 0)
+        return TTY_NOTERMINAL;
+    if (write(1, "r", 1) != 1 || read(0, &b, 1) != 1)
+        return TTY_DETACH;
+    return tcsetsid(-1, sid) == 0 ? TTY_OK : TTY_DETACH;
+}
+
+#define GETTY_HOLD_MS 4000
+
+/* getty -r asks for the line while a session is letting it go, and so asks
+ * again after the line has moved on.
+ */
+static void pgrp_tty_release_waits(void)
+{
+    char *argv[] = {"getty", "-r", TTY_PATH, NULL};
+    int fd = -1;
+    int hold, st = -1, left = -1, err;
+    struct termios t;
+    pid_t leaver, getty;
+    char why[48];
+
+    /* The session of the case before may still be letting the line go, which
+     * would leave an earlier open of it dead.
+     */
+    for (int i = 0; i < 100; i++) {
+        if (fd >= 0)
+            (void) close(fd);
+        fd = open(TTY_PATH, O_RDWR | O_NOCTTY);
+        if (fd < 0 || tty_server_sid(fd) == 0)
+            break;
+        sleep_ms(20);
+    }
+    if (fd >= 0)
+        (void) close(fd);
+    fd = open(TTY_PATH, O_RDWR | O_NOCTTY);
+    if (fd < 0 || tcgetattr(fd, &t) != 0) {
+        test_fail("getty -r during a release", strerror(errno));
+        return;
+    }
+    t.c_lflag &= ~(tcflag_t) ICANON;
+    check(tcsetattr(fd, TCSANOW, &t) == 0, "getty -r: the line is raw",
+          strerror(errno));
+    (void) close(fd);
+    leaver = test_hold_spawn("--pgrp-tty-leave", &hold);
+    if (leaver < 0 || !pgw_arm(PGRP_WINDOW_DETACH, GETTY_HOLD_MS)) {
+        test_hold_release(leaver, hold);
+        test_fail("getty -r during a release", "the fixture did not start");
+        return;
+    }
+    (void) !write(hold, "g", 1);
+    for (int i = 0; i < 1000 && !pgw_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_DETACH);
+         i++)
+        sleep_ms(1);
+    err = posix_spawn(&getty, "/sbin/getty", NULL, NULL, argv, NULL);
+    if (!err) {
+        /* Long enough for getty to have asked, with the release still held. */
+        sleep_ms(GETTY_HOLD_MS / 4);
+        pid_t early = waitpid(getty, &st, WNOHANG);
+
+        check(early == 0 && pgw_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_DETACH),
+              "getty -r waits for a release under way",
+              "it ended, or the release was over before it could ask");
+        if (early != getty && waitpid(getty, &st, 0) != getty)
+            err = errno;
+    }
+    (void) close(hold);
+    (void) waitpid(leaver, &left, 0);
+    snprintf(why, sizeof why, "spawn %d, status 0x%x and 0x%x", err, st, left);
+    check(!err && st == 0 && left == 0, "getty -r during a release", why);
+    fd = open(TTY_PATH, O_RDWR | O_NOCTTY);
+    check(fd >= 0 && tcgetattr(fd, &t) == 0 && (t.c_lflag & ICANON),
+          "getty -r during a release leaves the line cooked", strerror(errno));
+    if (fd >= 0)
+        (void) close(fd);
+}
+
 int pgrp_debug_access(void)
 {
     if (setuid(1000) != 0)
@@ -504,6 +590,7 @@ int pgrp_races(void)
     pgrp_zombie_member();
     pgrp_join_vs_reap();
     pgrp_tty();
+    pgrp_tty_release_waits();
     pgrp_exec_eacces();
     return 0;
 }

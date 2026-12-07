@@ -128,6 +128,18 @@ static int jc_signal_group(pid_t pgrp, pid_t sid, int signo, pid_t sender)
     return n;
 }
 
+/* proc_jobctl_hangup: the session led by sid lost its terminal when its leader
+ * ended: send its foreground group fg SIGHUP, and SIGCONT so that a stopped
+ * member gets to act on it.
+ */
+void proc_jobctl_hangup(pid_t sid, pid_t fg)
+{
+    if (fg <= 0)
+        return;
+    (void) jc_signal_group(fg, sid, SIGHUP, sid);
+    (void) jc_signal_group(fg, sid, SIGCONT, sid);
+}
+
 /* proc_jobctl_query — describe client pid's standing on the terminal that
  * server serves.
  *
@@ -334,6 +346,36 @@ static int jc_state(pid_t pid, int event, int arg)
     return EOK;
 }
 
+#ifdef CONFIG_DEBUG_INJECT
+/* The two debug requests about counters in the caller's slot. Its process lock
+ * is held across them, and its exit has not begun: the exit's cleanup needs the
+ * lock, so the caller cannot be reaped, and the slot given to another process,
+ * between the look at the tag and the change.
+ */
+static int jc_debug_own_slot(pid_t caller, int arg, int arg2)
+{
+    root_process_t *tmp = root_proc(caller);
+    int rc = EOK;
+
+    if (!root_proc_lock(caller))
+        return ESRCH;
+    if (tmp->exit_begun) {
+        rc = ESRCH;
+    } else if (arg == PGRP_DEBUG_PRIVATIZE_FREES) {
+        if (__atomic_exchange_n(&tmp->privatize_frees, 0, __ATOMIC_RELAXED) !=
+            (unsigned) arg2)
+            rc = EBUSY;
+    } else if (arg2 != 0 && arg2 != 1) {
+        rc = EINVAL;
+    } else {
+        __atomic_store_n(&tmp->fail_undo_split, (unsigned) arg2,
+                         __ATOMIC_RELAXED);
+    }
+    root_proc_unlock(caller);
+    return rc;
+}
+#endif
+
 /* proc_msg_jobctl — handle a _PROC_JOBCTL message; see sys/procmsg.h. */
 int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
 {
@@ -378,8 +420,19 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
     case _PROC_JOBCTL_DEBUG:
         if (!proc_isaccess(0, &ctp->info))
             return EPERM;
+        if (arg == PGRP_DEBUG_PRIVATIZE_FREES || arg == PGRP_DEBUG_UNDO_SPLIT)
+            return jc_debug_own_slot(caller, arg, arg2);
         if ((unsigned) arg == PGRP_DEBUG_EXIT_UNMAP)
             return proc_exit_unmap_fail_arm((pid_t) arg2);
+        if ((unsigned) arg == PGRP_DEBUG_WRITE_FAIL)
+            return mem_write_fail_arm(arg2);
+        if (arg == PGRP_DEBUG_MAP_HOLD || arg == PGRP_DEBUG_MAP_HOLD_EARLY)
+            return vm_map_hold_arm((pid_t) arg2,
+                                   arg == PGRP_DEBUG_MAP_HOLD_EARLY);
+        if (arg == PGRP_DEBUG_MAP_HELD)
+            return vm_map_hold_state((pid_t) arg2);
+        if (arg == PGRP_DEBUG_FDMEM_RELOCKED)
+            return vm_fd_relocked_query(arg2);
         return proc_pgrp_window_arm((unsigned) arg, (unsigned) arg2);
 #endif
 

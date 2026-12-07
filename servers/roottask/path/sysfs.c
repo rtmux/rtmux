@@ -40,6 +40,7 @@
 #include <generated/autoconf.h> /* CONFIG_MAX_BOOTLINE_SIZE */
 #include <rtmux-version.h>
 #include <private/kstats.h>
+#include <private/priv-calls.h>
 #include "mm-internal.h"
 #include "root-process.h"
 #include "pinode.h"
@@ -193,6 +194,7 @@ static size_t synth_kstats(char *buf, size_t cap)
         .timer_n = CONFIG_PROCESSORS_MAX,
     };
     unsigned timer_count;
+    uint64_t reply_refusals;
     struct kstats_out o = {
         .buf = buf,
         .room = cap >= sizeof SYSFS_KSTATS_TRUNCATED
@@ -221,6 +223,11 @@ static size_t synth_kstats(char *buf, size_t cap)
                ks.live_threads, ks.live_timeouts, ks.prio_reply_depth,
                (unsigned long long) ks.prio_reply_overflow,
                (unsigned long long) ks.chan_gate_overflows);
+
+    if (syscall_priv(__KSYS_PRIV_REPLY_STALE_GEN_REFUSALS, &reply_refusals) ==
+        0)
+        kstats_put(&o, "ipc.reply_stale_gen_refusals=%llu\n",
+                   (unsigned long long) reply_refusals);
 
     /* kheap.rt_allocs only from a kernel that counts it, so a reader cannot
      * take a missing profile for a clean run.
@@ -289,7 +296,7 @@ static size_t synth_kstats(char *buf, size_t cap)
                    "tlb.load_windows=%llu\ntlb.load_shootdowns=%llu\n"
                    "tlb.load_shootdowns_max=%u\ntlb.load_icache=%llu\n"
                    "tlb.load_icache_max=%u\ntlb.load_over_half=%llu\n"
-                   "icache.remote_syncs=%llu\n",
+                   "icache.remote_syncs=%llu\ntlb.remote_extra_targets=%llu\n",
                    (unsigned long long) ks.tlb.remote_shootdowns,
                    (unsigned long long) ks.tlb.load_starts,
                    (unsigned long long) ks.tlb.load_windows,
@@ -298,7 +305,8 @@ static size_t synth_kstats(char *buf, size_t cap)
                    (unsigned long long) ks.tlb.load_icache,
                    (unsigned) ks.tlb.load_icache_max,
                    (unsigned long long) ks.tlb.load_over_half,
-                   (unsigned long long) ks.tlb.icache_remote_syncs);
+                   (unsigned long long) ks.tlb.icache_remote_syncs,
+                   (unsigned long long) ks.tlb.remote_extra_targets);
     {
         unsigned long loads, msgs, fds, fd_calls;
         unsigned msgs_max;

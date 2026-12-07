@@ -81,6 +81,29 @@ static const struct _io_connect_entry _connect_proc_entry = {
     PATH_HANDLE,
 };
 
+/* The printf fixture observes only failed attach/send attempts. Keep the loader
+ * independent of the fixture, and preserve errno across the hook.
+ */
+#ifndef LDSO_MINIMAL_CONNECT
+extern void __rtmux_test_connect_error(const int *owner,
+                                       const char *stage,
+                                       unsigned attempt,
+                                       int fd,
+                                       int error) __attribute__((weak));
+
+static void observe_connect_error(const char *stage, unsigned attempt, int fd)
+{
+    if (__rtmux_test_connect_error) {
+        int *owner = &errno;
+        int error = *owner;
+        __rtmux_test_connect_error(owner, stage, attempt, fd, error);
+        *owner = error;
+    }
+}
+#else
+#define observe_connect_error(stage, attempt, fd) ((void) 0)
+#endif
+
 /* Send an open connect on *fdp. A server answers EADDRINUSE, before it runs the
  * open, when it still holds a binding on this id: one from an open this process
  * gave up on (a timeout or a signal) that the server is still running, so its
@@ -101,7 +124,10 @@ static int connect_send_open(const struct _connect_ctrl *ctrl,
     int fd, ret, err;
 
     ret = connect_send(ctrl, *fdp, siov, sparts, riov, 2);
-    if (ret != -1 || errno != EADDRINUSE)
+    if (ret != -1)
+        return ret;
+    observe_connect_error("send", 1, *fdp);
+    if (errno != EADDRINUSE)
         return ret;
     if (msg->subtype != _IO_CONNECT_OPEN &&
         msg->subtype != _IO_CONNECT_COMBINE &&
@@ -110,15 +136,36 @@ static int connect_send_open(const struct _connect_ctrl *ctrl,
     fd = connect_attach(entry->nd, entry->pid, entry->chid,
                         (unsigned) ctrl->base, RTMUX_FLG_COF_CLOEXEC);
     if (fd == -1) {
+        observe_connect_error("attach", 2, fd);
         errno = EBUSY;
         return -1;
     }
     ret = connect_send(ctrl, fd, siov, sparts, riov, 2);
+    if (ret == -1)
+        observe_connect_error("send", 2, fd);
     err = ret == -1 && errno == EADDRINUSE ? EBUSY : errno;
     (void) connect_detach_r((uint64_t) *fdp);
     *fdp = fd;
     errno = err;
     return ret;
+}
+
+static int connect_namespace_entry(const struct _io_connect_entry *entry)
+{
+    return entry->pid == PATH_PID && entry->chid == PATH_CHID;
+}
+
+/* Whether a failure at entry may be passed on to a server it covers. */
+static int connect_may_pass(const struct _connect_ctrl *ctrl,
+                            const struct _io_connect_entry *entry)
+{
+    if (!(ctrl->flags & FLAG_NO_COVERED))
+        return 1;
+    if (!connect_namespace_entry(entry))
+        return 0;
+    return !(ctrl->flags & FLAG_TEST_ENTRY) ||
+           (connect_namespace_entry(ctrl->entry) &&
+            entry->handle != ctrl->entry->handle);
 }
 
 static int _connect_io(struct _connect_ctrl const *ctrl,
@@ -260,8 +307,10 @@ static int _connect_request(struct _connect_ctrl *ctrl,
 
     fd = connect_attach(entry->nd, entry->pid, entry->chid,
                         (unsigned) ctrl->base, RTMUX_FLG_COF_CLOEXEC);
-    if (fd == -1)
+    if (fd == -1) {
+        observe_connect_error("attach", 1, fd);
         return -1;
+    }
 
     msg->handle = entry->handle;
     msg->eflag = reply->eflag;
@@ -402,6 +451,8 @@ static int _connect_request(struct _connect_ctrl *ctrl,
                         case ENXIO:
                         case ESRCH:
                         case EIO:
+                            if (!connect_may_pass(ctrl, entry))
+                                break;
                             if (save_errno != EOK && save_errno != ENOSYS)
                                 errno = save_errno;
                             continue;
@@ -480,7 +531,9 @@ static int _connect_request(struct _connect_ctrl *ctrl,
 
             fd = connect_attach(info->nd, info->pid, info->chid,
                                 (unsigned) ctrl->base, RTMUX_FLG_COF_CLOEXEC);
-            if (fd != -1) {
+            if (fd == -1) {
+                observe_connect_error("redirect-attach", 1, fd);
+            } else {
                 if (reply->path_len) {
                     struct _io_combine *next = (void *) (info + 1);
                     iov_t siov2[2], riov2[2];
@@ -496,6 +549,8 @@ static int _connect_request(struct _connect_ctrl *ctrl,
                     SETIOV(riov2 + 1, buffer, msg->reply_max - sizeof *reply);
                     ctrl->status =
                         connect_send(ctrl, fd, siov2, sparts2, riov2, 2);
+                    if (ctrl->status == -1)
+                        observe_connect_error("redirect-send", 1, fd);
                     if (ctrl->status == -1 ||
                         msg->subtype == _IO_CONNECT_COMBINE_CLOSE) {
                         io_close_t msg2;

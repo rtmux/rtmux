@@ -25,6 +25,26 @@ typedef int (*_ioserv_connect_func_t)(ioserv_context_t *ctp,
                                       void *handle,
                                       void *extra);
 
+/* The extra data of a rename is the old name: none, or a string that ends
+ * within the bytes received.
+ */
+static int rename_extra(const ioserv_context_t *ctp,
+                        const ioserv_msg_t *msg,
+                        void **extra)
+{
+    size_t len = msg->connect.extra_len;
+    size_t off = (size_t) ((const char *) *extra - (const char *) msg);
+    size_t received = ctp->info.msglen < ctp->msg_max_size ? ctp->info.msglen
+                                                           : ctp->msg_max_size;
+
+    if (len == 0) {
+        *extra = NULL;
+        return 1;
+    }
+    return off <= received && len <= received - off &&
+           ((const char *) *extra)[len - 1] == '\0';
+}
+
 int _ioserv_connect_handler(ioserv_context_t *ctp, ioserv_msg_t *msg)
 {
     struct link *link;
@@ -164,6 +184,12 @@ int _ioserv_connect_handler(ioserv_context_t *ctp, ioserv_msg_t *msg)
                                         msg->open.connect.path_len);
 
                 ctp->size = (int) ctp->info.msglen;
+
+                if (msg->connect.subtype == _IO_CONNECT_RENAME &&
+                    !rename_extra(ctp, msg, &extra)) {
+                    _ioserv_link_return(link, 1);
+                    return EBADMSG;
+                }
 
                 pthread_setspecific(_ioserv_thread_key, link);
                 status = func(ctp, msg, link->handle, extra);

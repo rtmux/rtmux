@@ -13,12 +13,17 @@ fail()
     exit 1
 }
 
-# Stand-in mkromfs, called as: mkromfs -s <MiB> <out> <dir>.
+# Stand-in mkromfs, called as: mkromfs -s <MiB> [-o <spec>]... <out> <dir>.
 cat >"$tmp/mkromfs" <<'EOF'
 #!/bin/sh
 echo "$2" >"${0%/*}/mkromfs.log"
-cp -R "$4" "${0%/*}/tree"
-: >"$3"
+shift 2
+while [ "$1" = -o ]; do
+    echo "$2" >>"${0%/*}/owners.log"
+    shift 2
+done
+cp -pR "$2" "${0%/*}/tree"
+: >"$1"
 EOF
 # Stand-in zic, called as: zic -d <dir> <input>.
 cat >"$tmp/zic" <<'EOF'
@@ -60,13 +65,48 @@ export ZIC="$tmp/zic"
 expect_reject 1 "-a onto a directory" -a "$tmp/extra:share"
 expect_reject 1 "-a with a missing src" -a "$tmp/missing:share/extra"
 
-"$root/scripts/mkusr.sh" -s 2 -a "$tmp/extra:conf/passwd" \
-    -a "$tmp/a:b/extra:share/new/colon" "$tmp/mkromfs" "$tmp/out.romfs" ||
+# A restrictive umask and -a source must not reach the image's modes.
+chmod 600 "$tmp/extra"
+(umask 077 && "$root/scripts/mkusr.sh" -s 2 -a "$tmp/extra:conf/passwd" \
+    -a "$tmp/extra:conf/shadow" \
+    -a "$tmp/a:b/extra:share/new/colon" "$tmp/mkromfs" "$tmp/out.romfs") ||
     fail "valid arguments rejected"
 [ "$(cat "$tmp/mkromfs.log")" = 2 ] || fail "mkromfs not run with -s 2"
 cmp "$tmp/extra" "$tmp/tree/conf/passwd" || fail "-a lost to a built-in file"
 cmp "$tmp/a:b/extra" "$tmp/tree/share/new/colon" || fail "src with ':' lost"
 [ -e "$tmp/tree/share/zoneinfo/UTC" ] || fail "no zone files"
+
+# expect_mode <octal> <path in the image>
+expect_mode()
+{
+    [ -n "$(find "$tmp/tree/$2" -prune -perm "$1")" ] ||
+        fail "$2 does not have mode $1"
+}
+expect_mode 755 .
+expect_mode 644 conf/passwd
+expect_mode 600 conf/shadow
+expect_mode 755 conf
+expect_mode 755 sbin/sysinit/level1.sh
+expect_mode 644 share/new/colon
+expect_mode 640 share/perm/group-file
+expect_mode 710 share/perm/group-dir
+expect_mode 700 share/perm/private-dir
+grep -qx 'share/perm/group-file:0:4242' "$tmp/owners.log" ||
+    fail "no owner for the group-only file"
+
+# An initramfs must not carry the /usr image, password hashes and all, where
+# others than root may read it.
+mkdir "$tmp/initramfs"
+: >"$tmp/initramfs/usr.romfs"
+for mode in 600 644 640; do
+    chmod "$mode" "$tmp/initramfs/usr.romfs"
+    (cd "$tmp/initramfs" && find . | cpio -H newc -o) >"$tmp/cpio" 2>/dev/null
+    status=0
+    "${PYTHON:-python3}" "$root/scripts/cpio-set-owner.py" "$tmp/cpio" \
+        >"$tmp/log" 2>&1 || status=$?
+    [ "$((status != 0))" -eq "$((mode != 600))" ] ||
+        fail "usr.romfs of mode $mode: cpio-set-owner status $status"
+done
 
 # Kconfig refuses a size outside its range, and only that.
 set_size()

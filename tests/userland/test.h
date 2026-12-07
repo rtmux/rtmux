@@ -14,6 +14,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include "outcome.h"
 
 struct pshared_region {
@@ -73,9 +74,14 @@ void test_qsort(void);
 void test_getopt(void);
 void test_env(void);
 void test_malloc_stats(void);
+int env_cases_child(int report_fd);
 int env_expect_child(const char *assignment);
 void test_signals(void);
+void test_jobctl_stop_continue(void);
 void test_vfs(void);
+void test_perm(void);
+void test_vi_save_shm(void);
+void test_vi_save_ext4(void);
 void test_native_file_io(void);
 void test_native_io_boundaries(void);
 int spawn_echo_child(const char *tag);
@@ -84,6 +90,12 @@ void test_posix_cap_boundary(void);
 int posix_cap_boundary_child(void);
 void test_notifications(void);
 void test_serial_unblock(void);
+int tty_reader_parked(pid_t pid, int tty, int coid, long ms);
+void test_tty_owner(void);
+void test_tty_session(const char *dev, void (*inject_byte)(int));
+/* Ask roottask to take the terminal on fd: 0 or an errno. */
+int tty_revoke(int fd);
+int tty_owner_role(int argc, char **argv);
 void test_tty_discipline(int fd, void (*inject_byte)(int));
 void test_serial_poll(void);
 void serial_inject(int c);
@@ -94,6 +106,9 @@ void test_device_identity(const char *second_mount);
 void console_inject(int c);
 void sleep_ms(long ms);
 int serial_unblock_child(int announce);
+int notification_clamp_child(const char *mode,
+                             const char *pid_arg,
+                             const char *chid_arg);
 int disconnect_under_alloc_failure(void);
 int thread_create_alloc_failure(void);
 struct stall_watch {
@@ -110,11 +125,14 @@ int stall_watch_entered(struct stall_watch *);
 int inject_run(const char *a1, const char *a2, const char *a3);
 int inject_run4(const char *a1, const char *a2, const char *a3, const char *a4);
 int inject_rcu_stall_waits(int hart, bool reset);
+int inject_rcu_stall_waits_all(bool reset);
 struct inject_serve {
     pid_t pid;
     int to, from;
 };
 int inject_serve_start(struct inject_serve *);
+/* The same helper, confined to the harts of runmask (0: any). */
+int inject_serve_start_on(struct inject_serve *, unsigned runmask);
 void inject_serve_send(struct inject_serve *, const char *line);
 bool inject_serve_line(struct inject_serve *, char *buf, size_t n);
 int inject_serve_cmd(struct inject_serve *, const char *fmt, ...);
@@ -152,6 +170,7 @@ void *test_shm_page(const char *name, int create);
  */
 int test_start_thread(pthread_t *tid, int policy, int prio, void *(*fn)(void *), void *arg);
 int test_reply_claim(void);
+int test_long_send_destroy(void);
 int test_kill_slow_reap(void);
 int test_exit_thread_report(void);
 int test_exit_never_dying(void);
@@ -161,13 +180,17 @@ int exit_unmap_child(void);
 int slow_reap_child(void);
 int test_xfer_resume(void);
 int test_cap_step(void);
+int test_cap_sweep(void);
+int cap_sweep_holder(const char *pid_arg, const char *chid_arg);
 int test_rcvid_reuse(void);
-int test_remote_ipc(void);
+int test_remote_ipc(bool ordinary);
 void test_reply_fault(void);
 int test_pin_mask(unsigned mask);
 int condloan_create(pthread_t *tid, int prio, void *(*fn)(void *), void *arg);
 int sched_set_error_after_lowering(void);
+void loan_busy_return(void);
 int loan_settle_context(void);
+void runmask_inherit_move(void);
 int sched_set_error_while_migrating(void);
 int condvar_reacquire_alloc_failure(void);
 int mutex_waiting_republish(void);
@@ -175,16 +198,33 @@ int mutex_handoff_loan(void);
 int mutex_waiting_withdrawn(void);
 int condvar_interrupt_stale(void);
 int wait_rewait(void);
+int wake_kind_claim(void);
 int timer_fire_stale(void);
 int timer_settime_window(void);
 int timer_destroy_window(void);
+void test_timer_target_lifecycle(void);
 int exit_heir_window(void);
 int exit_heir_child(void);
 int exit_flag_window(void);
 int exit_flag_child(void);
 int conn_teardown_window(void);
+int client_gone(void);
+int client_gone_child(const char *pid_arg, const char *chid_arg,
+                      const char *mode);
+int remote_pin_window(void);
+int attach_races(void);
+int remote_pin_service_child(const char *pid_arg, const char *chid_arg);
+int attach_souls(void);
+int cred_alloc_failure(void);
+void timer_exit_scan(void);
+void test_thread_exit(void);
+int thread_exit_child(void);
 int exit_counted_window(void);
 int exit_counted_child(void);
+int create_window(void);
+int create_window_child(void);
+int exit_func_window(void);
+int exit_func_child(void);
 int sync_kill_handoff(void);
 int block_request_race(void);
 int dispatch_window(void);
@@ -193,6 +233,7 @@ int dup_reopen_child(const char *fdarg);
 int loader_exit_twice(void);
 int loader_exit_child(void);
 int remote_ipc_child(const char *pidarg, const char *chidarg);
+int remote_ipc_server_child(const char *pidarg, const char *chidarg);
 int k65_windows(void);
 int boot_tick_catch_up(void);
 int ns_open_deferral(void);
@@ -201,13 +242,18 @@ int ns_open_detach(void);
 void test_ioserv_lost_reply_binding(void);
 int test_ioserv_lost_reply_unblock(void);
 int pte_partial_map(void);
-int pte_privatize_child(void);
+int pte_privatize_child(const char *mode);
+int pte_split_child(void);
+int pte_bad_child(bool lead);
+void test_tlb_flush(void);
 void test_shm_past_end(void);
 int shm_past_end_child(const char *what);
 void test_sticky_reload(void);
 void test_sticky_open_errors(void);
+int test_write_undo_touch(void);
 int test_write_undo(void);
 int test_sticky_cleaner_window(void);
+void test_memcap_contend(void);
 int sticky_reload_child(const char *what);
 int anon_map_failure(void);
 int cow_privatize_failure(void);
@@ -244,8 +290,14 @@ int kstats_wait(int fd, const char *key, long want, int at_least, long *v);
  */
 const _Atomic uint64_t *soak_census_seq(void);
 int pgrp_races(void);
+/* A syscall_testing child in mode that says it is running, then stays until
+ * *hold is closed (pid, or -1); test_hold_release lets it exit and reaps it.
+ */
+pid_t test_hold_spawn(const char *mode, int *hold);
+void test_hold_release(pid_t pid, int hold);
 int pgrp_debug_access(void);
 int pgrp_tty_other(void);
+int pgrp_tty_leave(void);
 int pgrp_exec_hold(void);
 void pgrp_exec_eacces(void);
 void test_exec(void);
@@ -257,13 +309,17 @@ int disconnect_child(const char *pid_arg, const char *chid_arg);
 int client_info_child(const char *pid_arg, const char *chid_arg);
 int client_loan_child(const char *pid_arg, const char *chid_arg);
 int client_destroy_child(const char *pid_arg, const char *chid_arg);
+int nfds_race_child(bool grow);
 int long_send_child(const char *pid_arg, const char *chid_arg);
 int notification_flood_child(const char *mode, const char *pid_arg,
                               const char *chid_arg);
 int notification_lend_window(void);
 int send_handoff_window(void);
+void fresh_privatizations(void);
+void held_loan_move(void);
 int send_lend_window(void);
 void test_posix_options(void);
+int posix_nthr_limit_child(void);
 void test_sysconf(void);
 
 /* The initial envp, found after main()'s argv rather than through environ,
@@ -271,12 +327,22 @@ void test_sysconf(void);
  * NULL terminator.
  */
 extern char **test_initial_envp;
+/* The umask the suite was started with. */
+extern mode_t test_initial_umask;
 void test_capgate(void);
+int phys_victim_child(void);
+int phys_nonroot_child(void);
+int phys_holder_child(const char *kernel, const char *frame);
 void test_debug_lifetime(void);
 int debug_lifetime_target_child(void);
 int debug_lifetime_owner_child(int argc, char *argv[]);
 int debug_stop_spin_child(void);
 int stop_continue_window(void);
+int debug_stop_park_child(void);
+int debug_edge_child(void);
+int debug_thaw_stop_child(const char *target_arg, const char *tid_arg);
+int debug_klc_gap_child(const char *target_arg);
+int debug_edges(void);
 void test_leak(void);
 extern unsigned killspawn_slow_reap_ms;
 void test_gauges(void);
@@ -351,6 +417,7 @@ void test_spawn_storm(unsigned residents);
 void test_spawn_ocb_storm(unsigned laps);
 void test_kill_busy(void);
 void test_yield_steal(void);
+void test_kill_busy_normal(void);
 void test_exec_signal(void);
 int exec_signal_child(const char *what);
 int exec_signal_chain(const char *count);
@@ -358,12 +425,22 @@ int exec_signal_loop(const char *count);
 int kill_busy_child(void);
 int kill_resolve_child(void);
 int kill_map_child(void);
-int kill_file_server(void);
+int kill_file_server(const char *mode);
 int kb_reap(pid_t pid, int *status, uint64_t limit_ns);
 bool kb_process_gone(pid_t pid);
+/* Whether thread 1 of pid becomes REPLY-blocked on coid within 5 s. */
+bool thread_blocks_on(pid_t pid, int coid);
 int kill_file_map_child(void);
-int kill_peer_map_child(const char *pid_arg);
+int kill_file_map_shared_child(void);
+int kill_slot_map_child(void);
+int kill_map_exec_held_child(const char *kind);
+int kill_map_exec_probe_child(const char *kind);
+int kill_file_map_exec_child(void);
+int kill_exec_ack_child(void);
+int kill_peer_map_child(const char *pid_arg, const char *how);
 void test_kill_map(void);
+void test_kill_file_read_hold(void);
+char *eh_read_log(void); /* the whole of /sys/log, to free, or NULL */
 void test_kill_create(void);
 void test_kill_create_join(void);
 void test_exec_abandon(void);
@@ -398,5 +475,8 @@ void test_sys_log_wrap(void);
 int fp_isolation_child(void);
 int cancel_tls_child(void);
 int kill_child(int argc, char **argv);
+
+/* --keydata-cap: the msg_key_data checks that need fault injection. */
+void test_keydata_cap_holder(void);
 
 #endif

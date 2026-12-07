@@ -31,7 +31,7 @@
  * space (pid 0 unbinds). Switches the active satp so roottask code can run with
  * the target process's page tables. Parameters:
  *   pid : target process pid, or 0 to unbind
- * Return value: EOK on success, errno on failure.
+ * Return value: the pid bound (0 after an unbind), or a negative errno.
  */
 int process_bind(pid_t pid)
 {
@@ -213,6 +213,17 @@ static process_t *process_create_locked(pid_t parent_pid,
         root_process_t *parent_tmp = root_proc(parent_pid);
         root_process_t *child_tmp = root_proc(new_pid);
         child_tmp->umask = parent_tmp->umask;
+
+        /* A parent whose slot no longer holds its pid is exiting and has been
+         * cleared: the child is contained then, not free. The flag itself is
+         * set by the parent's _PROC_PHYS_CONTAIN under its address-space lock,
+         * which this path does not take: a spawn racing the seal of a
+         * multi-threaded parent gets either state, as it would by running a
+         * moment earlier or later.
+         */
+        child_tmp->phys_contained =
+            parent_tmp->pid != parent_pid ||
+            __atomic_load_n(&parent_tmp->phys_contained, __ATOMIC_RELAXED);
     }
 
     /* Kernel mm_mcreate has set up adp + cpu pgdir. Fill in the roottask-half

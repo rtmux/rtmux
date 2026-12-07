@@ -1,5 +1,5 @@
 #
-# Makefile for userland/dev-nvme — NVMe block driver (read-only, v0.24).
+# Makefile for userland/dev-nvme, the NVMe block driver.
 #
 
 include ../../mk/def.mk

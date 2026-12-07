@@ -52,6 +52,50 @@ static void cap_unlock(rtmux_cap_lock_t *lock)
     atomic_store_explicit(&lock->owner, owner + 1u, memory_order_release);
 }
 
+/* The object each sweeper is revoking, NULL when it has no walk under way. */
+static _Atomic(const void *) cap_swept[RTMUX_CAP_SWEEPERS];
+#ifdef KERNEL_INTERNAL
+_Static_assert(sizeof cap_swept / sizeof cap_swept[0] == CONFIG_PROCESSORS_MAX,
+               "a sweeper slot for each hart");
+#endif
+
+static bool cap_object_swept(const void *object)
+{
+    unsigned i;
+
+    for (i = 0; i < RTMUX_CAP_SWEEPERS; i++) {
+        if (atomic_load_explicit(&cap_swept[i], memory_order_relaxed) == object)
+            return true;
+    }
+    return false;
+}
+
+/* A transfer reads cap_swept under both of its table locks. It sees the walk if
+ * the walk has already been through its destination table, whose lock orders
+ * the two; a destination the walk comes to later is revoked with the copy in
+ * it. A destination the walk never visits was published after the walk passed
+ * its place, which the fence below orders before that publication.
+ */
+int rtmux_cap_sweep_begin(unsigned sweeper, const void *object)
+{
+    const void *idle = NULL;
+
+    if (sweeper >= RTMUX_CAP_SWEEPERS || !object)
+        return EINVAL;
+    if (!atomic_compare_exchange_strong_explicit(&cap_swept[sweeper], &idle,
+                                                 object, memory_order_relaxed,
+                                                 memory_order_relaxed))
+        return EBUSY;
+    atomic_thread_fence(memory_order_seq_cst);
+    return EOK;
+}
+
+void rtmux_cap_sweep_end(unsigned sweeper)
+{
+    if (sweeper < RTMUX_CAP_SWEEPERS)
+        atomic_store_explicit(&cap_swept[sweeper], NULL, memory_order_release);
+}
+
 static void cap_lock_pair(rtmux_cap_table_t *a, rtmux_cap_table_t *b)
 {
     if (a == b) {
@@ -771,7 +815,8 @@ int rtmux_cap_transfer_to_ctx(rtmux_cap_table_t *src_table,
         slot = &src_table->slots[index];
         if (slot->state != RTMUX_CAP_LIVE ||
             slot->generation != rtmux_cap_generation(xfers[i].cap) ||
-            (xfers[i].rights & ~slot->rights) != 0) {
+            (xfers[i].rights & ~slot->rights) != 0 ||
+            cap_object_swept(slot->object)) {
             cap_last_denied(src_table, ESTALE);
             cap_unlock_pair(src_table, dst_table);
             return ESTALE;

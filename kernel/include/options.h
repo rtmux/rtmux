@@ -31,7 +31,7 @@ struct kernel_options {
     unsigned long timebase_freq; /* -f <timebase>[,<timer>] */
     unsigned long timer_freq;    /* -f <timebase>,<timer> */
     size_t reserved_size;        /* -R <size>[,<align>] */
-    unsigned reserved_align;     /* -R <size>,<align>   */
+    size_t reserved_align;       /* -R <size>,<align>   */
     unsigned max_cpus;           /* -P <num>            */
     int loglevel;                /* -v (repeatable)     */
 

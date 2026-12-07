@@ -31,6 +31,13 @@
 #define FLAG_ERR_COLLISION 0x0800
 #define FLAG_INTERRUPTIBLE 0x1000 /* open(): a signal may end the send */
 
+/* Do not fall back past a server of the resolved list to one it covers: only
+ * the namespace manager's own entries may be passed over, and with
+ * FLAG_TEST_ENTRY only on the way to another of them, whose own answer is then
+ * final.
+ */
+#define FLAG_NO_COVERED 0x2000
+
 #define PCAST(typ, val) ((typ *) (void *) (val))
 #define FD_BUF_INCREMENT 10
 

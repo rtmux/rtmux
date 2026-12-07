@@ -80,15 +80,28 @@ The script runs the virt machine with 256 MB RAM, the initramfs as initrd, and
 auto-creates `build/images/nvme.img` (192 MiB, 8 GPT partitions, p8 = `/usr`
 romfs). On a normal boot init mounts /usr, starts the pipe service, then runs
 /usr/sbin/sysinit/level1.sh from the disk. Getty accepts logins on the
-inherited /dev/text console. The accounts are `root`/`RTMux` and
-`rtmuxuser`/`rtmux`.
+/dev/text console it inherits, taking it from init's session. The accounts are
+`root`/`RTMux` and `rtmuxuser`/`rtmux`.
+
+Use `EMU_EXTRA_CMDLINE="-T -R1M,128M" ./scripts/emu.sh` to reserve 1 MiB
+at the highest available 128 MiB boundary; `EMU_EXTRA_CMDLINE` replaces
+the default `-T` (auto-trace), so name it to keep it. The startup option
+is `-Rsize[,alignment]`. Both arguments take byte counts or a binary K,
+M or G suffix in either case. A size of zero skips the reservation.
+Otherwise, startup rounds the size up to a whole page. Omitted or zero
+alignment uses page alignment. An explicit nonzero alignment must be a
+power of two. Startup raises a valid sub-page alignment to one page. It
+stops with a diagnostic if suffix scaling overflows or no aligned span
+fits. When `-R` is repeated, the last size applies, and an `-R` without
+an alignment keeps the alignment an earlier one gave.
 
 ## /usr without NVMe
 
 A board with no NVMe can carry `/usr` in the initramfs instead.
 `CONFIG_USR_IN_INITRAMFS=y` builds the same tree with `scripts/mkusr.sh` into a
 `CONFIG_USR_ROMFS_SIZE` MiB image and adds it to the archive as `/usr.romfs`,
-which init then mounts unless the kernel command line carries `mainfs=`. The
+which init then mounts unless the kernel command line carries `mainfs=`. Only
+root may read `/usr.romfs`, since it holds the password hashes. The
 build then needs `zic` too. Set the option with `make menuconfig`, or from a
 script; `emu.sh` always passes `mainfs=`, so name the image there:
 
@@ -135,6 +148,19 @@ runs the focused debug-inject claim and rejected-arm cases on four harts by defa
 it requires every case to pass and fails on a skip. The testing entry
 points are `tests/userland/syscall_testing` (boot and exec it) and
 `scripts/qemu-regress.sh --mode <mode>`.
+
+To observe shutdown after the syscall suite, run the diagnostic harness
+with periodic dumps enabled.
+
+```bash
+GDB=riscv-none-elf-gdb-py3 QEMU_REGRESS_DUMP_EVERY=60 \
+  scripts/qemu-regress.sh --mode syscall-testing --timeout 900 \
+  --gdb-on-timeout --keep-logs
+```
+
+Init prints the suite verdict before starting shutdown. The harness keeps
+collecting dumps through that interval and uses Python 3 to query QEMU's
+monitor for the shutdown state. The host log records the observation.
 
 QEMU gates take their per-boot limit from `QEMU_BOOT_TIMEOUT`,
 `QEMU_SMP_TIMEOUT`, `QEMU_SYSCALL_TIMEOUT` and the other `*_TIMEOUT` make

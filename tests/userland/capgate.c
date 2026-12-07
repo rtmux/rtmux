@@ -16,6 +16,7 @@
 
 #include <errno.h>
 #include <devctl.h>
+#include <devctl/proc.h>
 #include <stddef.h>
 #include <pthread.h>
 #include <sys/poll.h>
@@ -24,18 +25,21 @@
 #include <signal.h>
 #include <semaphore.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/_pthreadtypes.h>
 #include <sys/iomsg.h>
+#include <sys/memmsg.h>
 #include <sys/mman.h>
 #include <sys/procmsg.h>
 #include <sys/procfs.h>
 #include <sys/debug.h>
 #include <sys/rtmux-core.h>
 #include <sys/states.h>
+#include <sys/syspage.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -667,11 +671,13 @@ static void test_keydata_unknown_op(void)
 
 /* The only way a process in the guest comes to hold RTMUX_PRIV_CAP_IPC is the
  * debug fault-injection grant (/bin/inject grant-cap PID ipc, as remote-ipc
- * does): a started process has priv_caps 0 and the manifest hands this cap to no
- * test fixture. The grant is process-wide and permanent, so the cap holder
- * runs in a child of its own and the rest of this suite stays cap-less.
+ * does): a started process has priv_caps 0 and the manifest hands this cap to
+ * no test fixture. The grant is process-wide and permanent, so the cap holder
+ * runs in a child of its own and the rest of this suite stays cap-less. The
+ * client's send outlasts every step, a held VERIFY and its helpers included,
+ * and still ends within CAP_CHILD_REAP_MS.
  */
-#define KEYDATA_WAIT_NS 5000000000ULL
+#define KEYDATA_WAIT_NS 20000000000ULL
 #define CAP_CHILD_REAP_MS 30000
 #define CAP_CHILD_KILL_REAP_MS 5000
 
@@ -719,6 +725,118 @@ static int keydata_child_fail(const char *what, int a, unsigned b)
 {
     printf("keydata cap child: %s (%d/%#x)\n", what, a, b);
     return EXIT_FAILURE;
+}
+
+/* What a wrong key differs from the minted one by. */
+#define KEYDATA_WRONG_BITS 0x5a5a5a5au
+
+/* VERIFY a wrong key one time short of the budget of the secret that minted
+ * key.
+ *
+ * Returns EXIT_SUCCESS, or EXIT_FAILURE after printing the failing call.
+ */
+static int keydata_spend_budget(int rcvid,
+                                uint32_t key,
+                                const void *msg,
+                                size_t len)
+{
+    for (int i = 0; i < KEYDATA_MAX_FAILS - 1; i++) {
+        uint32_t out = 0;
+        int rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY,
+                              key ^ KEYDATA_WRONG_BITS, &out, msg, len);
+
+        if (rc != EOK || out == 0)
+            return keydata_child_fail("wrong key accepted", rc, out);
+    }
+    return EXIT_SUCCESS;
+}
+
+/* Arguments and result of the held VERIFY. */
+struct keydata_stale {
+    int rcvid, rc;
+    uint32_t key, out;
+    const char *rx;
+    size_t len;
+};
+
+/* The hart the held VERIFY spins on, away from the threads that release it. */
+#define KEYDATA_HOLD_HART 2
+
+static bool keydata_can_hold(void)
+{
+    return sysconf(_SC_NPROCESSORS_ONLN) > KEYDATA_HOLD_HART;
+}
+
+static void *keydata_stale_verify(void *arg)
+{
+    struct keydata_stale *v = arg;
+
+    if (test_pin_mask(1u << KEYDATA_HOLD_HART) != 0) {
+        v->rc = -errno;
+        return NULL;
+    }
+    v->rc = keydata_call(v->rcvid, RTMUX_KEYDATA_VERIFY, v->key, &v->out, v->rx,
+                         v->len);
+    return NULL;
+}
+
+/* A VERIFY with a wrong key is held (STALL_KEYDATA) after it compared against
+ * one secret; the secret is re-minted; the VERIFY goes on. The new secret must
+ * still survive one wrong key short of its budget.
+ *
+ * Returns EXIT_SUCCESS, also when there are too few harts for the hold (the
+ * parent reports that as a skip), or EXIT_FAILURE after printing the failing
+ * step.
+ */
+static int keydata_stale_charge(int rcvid,
+                                const char *pidarg,
+                                char *rx,
+                                size_t len)
+{
+    struct keydata_stale v;
+    struct stall_watch w;
+    uint32_t k = 0, out = 0;
+    pthread_t th;
+    int rc, entered, released;
+
+    if (!keydata_can_hold())
+        return EXIT_SUCCESS;
+    if (test_pin_mask(1u) != 0)
+        return keydata_child_fail("pin away from the hold", errno, 0);
+    rc = keydata_call(rcvid, RTMUX_KEYDATA_CALCULATE, 0, &k, rx, len);
+    if (rc != EOK)
+        return keydata_child_fail("CALCULATE before the held VERIFY", rc, 0);
+    if (inject_run("stall-keydata", pidarg, "10000") != 0)
+        return keydata_child_fail("arm of the VERIFY hold", 0, 0);
+    /* Watched with a spin: the hold may be on the hart that expires timers. */
+    if (stall_watch_start_spin(&w, "keydata") != 0)
+        return keydata_child_fail("watcher", 0, 0);
+    v = (struct keydata_stale) {
+        .rcvid = rcvid, .key = k ^ KEYDATA_WRONG_BITS, .rx = rx, .len = len};
+    if (pthread_create(&th, NULL, keydata_stale_verify, &v) != 0) {
+        stall_watch_finish(&w);
+        return keydata_child_fail("verifier thread", 0, 0);
+    }
+    entered = stall_watch_go(&w) == 0 && stall_watch_entered(&w);
+    rc = keydata_call(rcvid, RTMUX_KEYDATA_CALCULATE, 0, &k, rx, len);
+    stall_watch_finish(&w);
+    (void) pthread_join(th, NULL);
+    /* The release after the re-mint ended the hold, not its time. */
+    released = inject_run("site-status", "keydata-released", NULL) == 0;
+    if (!entered || !released || rc != EOK || v.rc != EOK || v.out == 0) {
+        printf(
+            "keydata cap child: held VERIFY (entered %d, released %d, "
+            "re-mint %d, VERIFY %d/%#x)\n",
+            entered, released, rc, v.rc, (unsigned) v.out);
+        return EXIT_FAILURE;
+    }
+    if (keydata_spend_budget(rcvid, k, rx, len) != EXIT_SUCCESS)
+        return EXIT_FAILURE;
+    rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY, k, &out, rx, len);
+    if (rc != EOK || out != 0)
+        return keydata_child_fail("a stale failure spent the new budget", rc,
+                                  out);
+    return EXIT_SUCCESS;
 }
 
 /* Child fixture for test_keydata_cap_holder. Returns EXIT_SUCCESS, TC_EXIT_SKIP
@@ -782,15 +900,8 @@ int capgate_child_keydata(void)
     }
 
     /* Spend all but one of the wrong-key budget. */
-    for (int i = 0; i < KEYDATA_MAX_FAILS - 1; i++) {
-        out = 0;
-        rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY, k1 ^ 0x5a5a5a5au, &out,
-                          rx, sizeof rx);
-        if (rc != EOK || out == 0) {
-            ret = keydata_child_fail("wrong key accepted", rc, out);
-            goto out;
-        }
-    }
+    if (keydata_spend_budget(rcvid, k1, rx, sizeof rx) != EXIT_SUCCESS)
+        goto out;
 
     /* Undefined operations must be refused before anything is touched. If one
      * were treated as CALCULATE, this caller would get EOK with a fresh key
@@ -817,8 +928,8 @@ int capgate_child_keydata(void)
      * retires it, so k1 stops verifying.
      */
     out = 0;
-    rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY, k1 ^ 0x5a5a5a5au, &out, rx,
-                      sizeof rx);
+    rc = keydata_call(rcvid, RTMUX_KEYDATA_VERIFY, k1 ^ KEYDATA_WRONG_BITS,
+                      &out, rx, sizeof rx);
     if (rc != EOK || out == 0) {
         ret = keydata_child_fail("last wrong key accepted", rc, out);
         goto out;
@@ -830,7 +941,7 @@ int capgate_child_keydata(void)
                                  out);
         goto out;
     }
-    ret = EXIT_SUCCESS;
+    ret = keydata_stale_charge(rcvid, pidarg, rx, sizeof rx);
 
 out:
     /* Release the client on every path; its bounded send covers the case
@@ -1365,7 +1476,7 @@ void test_debug_attach_flags(void)
               : "child returned unexpected status");
 }
 
-static void test_keydata_cap_holder(void)
+void test_keydata_cap_holder(void)
 {
     char *argv[] = {"syscall_testing", "--keydata-cap-child", NULL};
     pid_t pid;
@@ -1396,6 +1507,9 @@ static void test_keydata_cap_holder(void)
           "msg_key_data invalid op as an IPC cap holder is refused and "
           "preserves the key, output and failure budget",
           "child reported a failed step above");
+    if (!keydata_can_hold())
+        test_skip("msg_key_data wrong key checked before a re-mint",
+                  "three harts required");
 }
 
 /* A side-channel connect takes the first free side-channel id, so its index
@@ -2174,7 +2288,7 @@ static void *dupsrv_thread(void *arg)
                 SETIOV(&iov, &m, offsetof(struct _io_dup, key));
                 for (int b = 0; b < KEYDATA_MAX_FAILS; b++)
                     (void) msg_key_data_r(rcvid, RTMUX_KEYDATA_VERIFY,
-                                          m.i.key ^ 0x5a5a5a5au, &r2, &iov, 1);
+                                          m.i.key ^ KEYDATA_WRONG_BITS, &r2, &iov, 1);
                 r2 = 0;
                 s->retire_rc = msg_key_data_r(rcvid, RTMUX_KEYDATA_VERIFY,
                                               m.i.key, &r2, &iov, 1);
@@ -3557,8 +3671,588 @@ void test_kcall_flag_table_private(bool require_private)
           "private kcalls reject each undefined flag bit", detail);
 }
 
+/* MAP_PHYS over RAM: uncontained root without the physical memory authority is
+ * refused every way of naming a frame.
+ */
+#define PHYS_SHM_NAME "/rtmux-capgate-phys"
+#define PHYS_SHMCTL_ANON 0x1 /* SHMCTL_ANON: give the object anonymous memory */
+#define PHYS_SHMCTL_PHYS 0x2 /* SHMCTL_PHYS: give the object physical memory */
+
+/* The first asinfo entry called name, or NULL. */
+static const struct asinfo_entry *phys_asinfo(const char *name)
+{
+    const struct asinfo_entry *as = SYSPAGE_ENTRY(asinfo);
+    const char *strings = SYSPAGE_ENTRY(strings)->data;
+
+    for (size_t i = 0; i < SYSPAGE_ENTRY_SIZE(asinfo) / sizeof *as; i++)
+        if (!strcmp(strings + as[i].name, name))
+            return &as[i];
+    return NULL;
+}
+
+/* The first byte of the kernel image, or 0. */
+static uint64_t phys_kernel_image(void)
+{
+    const struct asinfo_entry *as = phys_asinfo("kernel");
+
+    return as ? as->start : 0;
+}
+
+/* The errno of mapping the page at pa with MAP_PHYS, or EOK. */
+static int phys_try_map(uint64_t pa)
+{
+    size_t len = (size_t) getpagesize();
+    void *p = mmap(NULL, len, PROT_READ, MAP_PHYS | MAP_SHARED, NOFD,
+                   (off_t) pa);
+
+    if (p == MAP_FAILED)
+        return errno;
+    (void) munmap(p, len);
+    return EOK;
+}
+
+/* The errno of giving a shared memory object the page at pa, EOK when it was
+ * given, or -1.
+ */
+static int phys_try_shmctl(uint64_t pa)
+{
+    devctl_mem_object obj = {.size = (uint64_t) getpagesize(),
+                             .offset = (off64_t) pa,
+                             .flags = PHYS_SHMCTL_PHYS};
+    int fd, info = 0, rc;
+
+    (void) shm_unlink(PHYS_SHM_NAME);
+    fd = shm_open(PHYS_SHM_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd == -1)
+        return -1;
+    rc = devctl(fd, DEVCTL_MEM_OBJECT_SET, &obj, sizeof obj, &info);
+    if (rc == EOK && info != 0)
+        rc = -1;
+    (void) close(fd);
+    (void) shm_unlink(PHYS_SHM_NAME);
+    return rc;
+}
+
+/* The errno of mapping, and of reading, the page at pa through /dev/mem. */
+static void phys_try_devmem(uint64_t pa, int *map_err, int *read_err)
+{
+    size_t len = (size_t) getpagesize();
+    char c;
+    void *p;
+    int fd = open("/dev/mem", O_RDONLY);
+
+    *map_err = *read_err = -1;
+    if (fd == -1)
+        return;
+    p = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, (off_t) pa);
+    *map_err = p == MAP_FAILED ? errno : EOK;
+    if (p != MAP_FAILED)
+        (void) munmap(p, len);
+    *read_err = pread(fd, &c, 1, (off_t) pa) == -1 ? errno : EOK;
+    (void) close(fd);
+}
+
+/* The errno of mapping the page at offset off of the typed memory pool name,
+ * opened with tflag, EOK when it mapped, -1 when the fixture failed. The
+ * mapping is of the descriptor itself, or with by_handle of a read-only memory
+ * handle of it.
+ */
+static int phys_try_tymem(const char *name,
+                          int tflag,
+                          uint64_t off,
+                          bool by_handle)
+{
+    size_t len = (size_t) getpagesize();
+    uint64_t handle = 0;
+    void *p;
+    int err;
+    int fd = posix_typed_mem_open(name, O_RDONLY, tflag);
+
+    if (fd == -1)
+        return errno == EPERM ? EPERM : -1;
+    if (by_handle) {
+        handle = memobj_handle_from_fd(fd, RTMUX_CAP_MEM_MAP_READ);
+        if (handle == 0) {
+            (void) close(fd);
+            return -1;
+        }
+        p = mmap_handle(NULL, len, PROT_READ, MAP_SHARED, handle, (off_t) off);
+    } else {
+        p = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, (off_t) off);
+    }
+    err = p == MAP_FAILED ? errno : EOK;
+    if (p != MAP_FAILED)
+        (void) munmap(p, len);
+    if (handle)
+        (void) memobj_handle_close(handle);
+    (void) close(fd);
+    return err;
+}
+
+/* Typed memory names physical addresses too, by offset: an allocatable mapping
+ * and a mapping of a given range.
+ */
+static void phys_check_tymem_refused(const char *what, uint64_t pa)
+{
+    char name[96], detail[96];
+
+    for (int by_handle = 0; by_handle < 2; by_handle++) {
+        int allocatable = phys_try_tymem(
+            "/memory", POSIX_TYPED_MEM_MAP_ALLOCATABLE, pa, by_handle);
+        int given = phys_try_tymem("/memory", 0, pa, by_handle);
+
+        snprintf(name, sizeof name, "typed memory %s over %s is refused",
+                 by_handle ? "handle" : "descriptor", what);
+        snprintf(detail, sizeof detail,
+                 "pa %#llx errno allocatable %d given %d",
+                 (unsigned long long) pa, allocatable, given);
+        check(allocatable == EPERM && given == EPERM, name, detail);
+    }
+}
+
+/* The physical address of a page this process has just given back, or 0. */
+static uint64_t phys_free_frame(void)
+{
+    size_t len = (size_t) getpagesize();
+    char *page = mmap(NULL, len, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANON, NOFD, 0);
+    off_t pa = 0;
+
+    if (page == MAP_FAILED)
+        return 0;
+    page[0] = 1;
+    if (mem_offset(page, NOFD, len, &pa, NULL) != 0)
+        pa = 0;
+    (void) munmap(page, len);
+    return (uint64_t) pa;
+}
+
+/* The errno of allocating a page from the typed memory pool name and mapping
+ * it.
+ */
+static int phys_try_tymem_alloc(const char *name)
+{
+    return phys_try_tymem(name, POSIX_TYPED_MEM_ALLOCATE, 0, true);
+}
+
+/* --phys-nonroot: a user who is not root allocates from the system RAM pool,
+ * but not from the pool over the boot ramdisk. Exit status: 0, 2 if the
+ * identity or the system pool failed, 3 if the ramdisk pool was not refused
+ * with EPERM.
+ */
+int phys_nonroot_child(void)
+{
+    int err;
+
+    if (setuid(1000) != 0 || phys_try_tymem_alloc("/sysram") != EOK)
+        return 2;
+    err = phys_try_tymem_alloc("/ramdisk");
+    if (err != EPERM) {
+        printf("  INFO  non-root ramdisk pool allocation: errno %d\n", err);
+        return 3;
+    }
+    return 0;
+}
+
+/* An entry of the kernel image, the FDT or the ramdisk ends with its last byte:
+ * one past it can be the first of system RAM, which would make the pool over
+ * the ramdisk a system RAM pool and put the image among the RAM a process may
+ * be given. So none of the three reaches an entry of system RAM.
+ */
+static void phys_check_entry_extents(void)
+{
+    static const char *const names[] = {"kernel", "fdt", "ramdisk"};
+    const struct asinfo_entry *as = SYSPAGE_ENTRY(asinfo);
+    const char *strings = SYSPAGE_ENTRY(strings)->data;
+    size_t count = SYSPAGE_ENTRY_SIZE(asinfo) / sizeof *as;
+    char what[64], detail[96];
+
+    for (size_t n = 0; n < sizeof names / sizeof *names; n++) {
+        const struct asinfo_entry *entry = phys_asinfo(names[n]);
+        const char *hit = NULL;
+
+        if (!entry) {
+            snprintf(what, sizeof what, "the %s entry exists", names[n]);
+            check(strcmp(names[n], "ramdisk") != 0 &&
+                      strcmp(names[n], "kernel") != 0,
+                  what, "no entry");
+            continue;
+        }
+        for (size_t i = 0; i < count; i++)
+            if (!strcmp(strings + as[i].name, "sysram") &&
+                as[i].start <= entry->end && as[i].end >= entry->start)
+                hit = "sysram";
+        snprintf(what, sizeof what, "the %s entry ends with its last byte",
+                 names[n]);
+        snprintf(detail, sizeof detail, "%#llx-%#llx",
+                 (unsigned long long) entry->start,
+                 (unsigned long long) entry->end);
+        check(entry->end >= entry->start && !hit, what, detail);
+    }
+}
+
+static void phys_check_pools(void)
+{
+    const char *name = "typed memory over a free frame is refused";
+    char *argv[] = {"syscall_testing", "--phys-nonroot", NULL};
+    uint64_t pa = phys_free_frame();
+    char detail[64];
+    int status = -1, err;
+    pid_t pid;
+
+    err = pa ? phys_try_tymem("/memory", 0, pa, false) : -1;
+    snprintf(detail, sizeof detail, "pa %#llx errno %d",
+             (unsigned long long) pa, err);
+    check(err == EPERM, name, detail);
+
+    phys_check_entry_extents();
+    err = phys_try_tymem_alloc("/ramdisk");
+    snprintf(detail, sizeof detail, "errno %d", err);
+    check(err == EPERM, "a typed memory pool over RAM is refused", detail);
+
+    name = "a typed memory pool over RAM is refused to a user";
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) ||
+        !test_waitpid_ms(pid, &status, 20000) || !WIFEXITED(status)) {
+        test_fail(name, "the user's process did not exit");
+    } else {
+        snprintf(detail, sizeof detail, "exit %d", WEXITSTATUS(status));
+        check(WEXITSTATUS(status) == 0, name, detail);
+    }
+}
+
+static void phys_check_refused(const char *what, uint64_t pa)
+{
+    char name[96], detail[96];
+    int map, shm, devmap, devread;
+
+    map = phys_try_map(pa);
+    snprintf(name, sizeof name, "MAP_PHYS over %s is refused", what);
+    snprintf(detail, sizeof detail, "pa %#llx errno %d",
+             (unsigned long long) pa, map);
+    check(map == EPERM, name, detail);
+
+    shm = phys_try_shmctl(pa);
+    snprintf(name, sizeof name, "SHMCTL_PHYS over %s is refused", what);
+    snprintf(detail, sizeof detail, "pa %#llx errno %d",
+             (unsigned long long) pa, shm);
+    check(shm == EPERM, name, detail);
+
+    phys_try_devmem(pa, &devmap, &devread);
+    snprintf(name, sizeof name, "/dev/mem over %s is refused", what);
+    snprintf(detail, sizeof detail, "pa %#llx map errno %d read errno %d",
+             (unsigned long long) pa, devmap, devread);
+    check(devmap == EPERM && devread == EPERM, name, detail);
+
+    phys_check_tymem_refused(what, pa);
+}
+
+/* --phys-victim: write the physical address of a page of this process to
+ * stdout, then keep it until stdin ends.
+ */
+int phys_victim_child(void)
+{
+    size_t len = (size_t) getpagesize();
+    char *page = mmap(NULL, len, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANON, NOFD, 0);
+    off_t pa = 0;
+    char c;
+
+    if (page == MAP_FAILED)
+        return 1;
+    page[0] = 1;
+    if (mem_offset(page, NOFD, len, &pa, NULL) != 0 ||
+        write(STDOUT_FILENO, &pa, sizeof pa) != sizeof pa)
+        return 1;
+    while (read(STDIN_FILENO, &c, 1) == 1)
+        ;
+    return 0;
+}
+
+/* --phys-holder KERNEL FRAME: a holder of the physical memory authority names
+ * RAM, but not the kernel image into its own space. Exit status: 0,
+ * TC_EXIT_SKIP without fault injection, 2 if the grant failed, 3 or 4 for the
+ * image or the frame, 5 for the frame as typed memory.
+ */
+int phys_holder_child(const char *kernel, const char *frame)
+{
+    char pidarg[16];
+
+    if (inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    if (inject_run("grant-cap", pidarg, "pa") != 0)
+        return 2;
+    if (phys_try_map(strtoull(kernel, NULL, 0)) != EINVAL)
+        return 3;
+    if (phys_try_map(strtoull(frame, NULL, 0)) != EOK)
+        return 4;
+    return phys_try_tymem("/memory", POSIX_TYPED_MEM_MAP_ALLOCATABLE,
+                          strtoull(frame, NULL, 0), true) == EOK
+               ? 0
+               : 5;
+}
+
+/* Spawn the victim with its stdin and stdout on pipes.
+ * Return value: its pid, or -1.
+ */
+static pid_t phys_victim_spawn(int *hold, int *report)
+{
+    char *argv[] = {"syscall_testing", "--phys-victim", NULL};
+    posix_spawn_file_actions_t fa;
+    int in[2], out[2];
+    pid_t pid = -1;
+
+    if (pipe(in) != 0)
+        return -1;
+    if (pipe(out) != 0) {
+        (void) close(in[0]);
+        (void) close(in[1]);
+        return -1;
+    }
+    if (posix_spawn_file_actions_init(&fa) == 0) {
+        if (posix_spawn_file_actions_adddup2(&fa, in[0], STDIN_FILENO) ||
+            posix_spawn_file_actions_adddup2(&fa, out[1], STDOUT_FILENO) ||
+            posix_spawn_file_actions_addclose(&fa, in[1]) ||
+            posix_spawn_file_actions_addclose(&fa, out[0]) ||
+            posix_spawn(&pid, "/bin/syscall_testing", &fa, NULL, argv, NULL))
+            pid = -1;
+        (void) posix_spawn_file_actions_destroy(&fa);
+    }
+    (void) close(in[0]);
+    (void) close(out[1]);
+    if (pid == -1) {
+        (void) close(in[1]);
+        (void) close(out[0]);
+        return -1;
+    }
+    *hold = in[1];
+    *report = out[0];
+    return pid;
+}
+
+static void phys_check_holder(uint64_t kernel, uint64_t frame)
+{
+    const char *name = "a physical memory holder cannot map the kernel image";
+    char k[24], f[24], detail[48];
+    char *argv[] = {"syscall_testing", "--phys-holder", k, f, NULL};
+    int status = -1;
+    pid_t pid;
+
+    snprintf(k, sizeof k, "%#llx", (unsigned long long) kernel);
+    snprintf(f, sizeof f, "%#llx", (unsigned long long) frame);
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) ||
+        !test_waitpid_ms(pid, &status, 20000) || !WIFEXITED(status)) {
+        test_fail(name, "the holder did not exit");
+    } else if (WEXITSTATUS(status) == TC_EXIT_SKIP) {
+        test_skip(name, "fault injection unavailable");
+    } else {
+        snprintf(detail, sizeof detail, "exit %d", WEXITSTATUS(status));
+        check(WEXITSTATUS(status) == 0, name, detail);
+    }
+}
+
+/* /dev/mem names physical addresses only in a shared mapping, and any other
+ * kind of it is refused: its offset is not one into the caller's own memory.
+ */
+static void phys_check_devmem_private(void)
+{
+    const char *name = "a private mapping of /dev/mem is refused";
+    size_t len = (size_t) getpagesize();
+    char *page = mmap(NULL, len, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANON, NOFD, 0);
+    int fd = open("/dev/mem", O_RDONLY);
+    char detail[48];
+    void *alias;
+    int err;
+
+    if (page == MAP_FAILED || fd == -1) {
+        test_fail(name, "fixture");
+    } else {
+        page[0] = 0x5a;
+        alias = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd,
+                     (off_t) (uintptr_t) page);
+        err = alias == MAP_FAILED ? errno : EOK;
+        /* A mapping that was made is left in place: unmapping one of the two
+         * names of a frame mapped this way frees it under the other.
+         */
+        snprintf(detail, sizeof detail, "errno %d", err);
+        check(err == EINVAL, name, detail);
+    }
+    if (fd != -1)
+        (void) close(fd);
+    if (page != MAP_FAILED)
+        (void) munmap(page, len);
+}
+
+/* A directory of memory objects is not itself an object: mapping its
+ * descriptor fails.
+ */
+static void phys_check_directory_map(const char *path)
+{
+    size_t len = (size_t) getpagesize();
+    char name[64], detail[48];
+    int fd = open(path, O_RDONLY);
+    uint64_t handle;
+    void *p;
+    int map, given;
+
+    snprintf(name, sizeof name, "a mapping of the %s directory is refused",
+             path);
+    if (fd == -1) {
+        test_fail(name, strerror(errno));
+        return;
+    }
+    p = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
+    map = p == MAP_FAILED ? errno : EOK;
+    if (p != MAP_FAILED)
+        (void) munmap(p, len);
+    handle = memobj_handle_from_fd(fd, RTMUX_CAP_MEM_MAP_READ);
+    given = handle == 0 ? errno : EOK;
+    if (handle)
+        (void) memobj_handle_close(handle);
+    (void) close(fd);
+    snprintf(detail, sizeof detail, "errno map %d handle %d", map, given);
+    check(map == ENODEV && given == ENODEV, name, detail);
+}
+
+/* Takes and gives back a run of pages until told to stop, which changes the
+ * free lists the walk of _MEM_INFO follows.
+ */
+static void *phys_pool_churn(void *arg)
+{
+    volatile int *stop = arg;
+    size_t len = 64 * (size_t) getpagesize();
+
+    while (!*stop) {
+        char *p = mmap(NULL, len, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON, NOFD, 0);
+
+        if (p == MAP_FAILED)
+            continue;
+        for (size_t i = 0; i < len; i += (size_t) getpagesize())
+            p[i] = 1;
+        (void) munmap(p, len);
+    }
+    return NULL;
+}
+
+/* _MEM_INFO of a system RAM typed memory descriptor, as the libc message: the
+ * walk of the free runs ends in every block (the last step of each, and past the
+ * last block) and, with churn, restarts when the free lists change under it.
+ */
+static void phys_check_pool_info(int tflag, const char *name, bool churn)
+{
+    int fd = posix_typed_mem_open("/sysram", O_RDWR, tflag);
+    volatile int stop = 0;
+    pthread_t th;
+    uint64_t bytes = 0;
+    char detail[64];
+    mem_info_t msg;
+    long rc = 0;
+    int calls = churn ? 200 : 1;
+    bool started = false, ok = true;
+
+    if (fd == -1) {
+        test_fail(name, strerror(errno));
+        return;
+    }
+    if (churn && pthread_create(&th, NULL, phys_pool_churn, (void *) &stop) !=
+                     0) {
+        test_fail(name, "no churn thread");
+        (void) close(fd);
+        return;
+    }
+    started = churn;
+    for (int i = 0; i < calls && ok; i++) {
+        memset(&msg, 0, sizeof msg);
+        msg.i.type = _MEM_INFO;
+        msg.i.fd = fd;
+        rc = msg_send(VM_COID, &msg.i, sizeof msg.i, &msg.o, sizeof msg.o);
+        bytes = rc == -1 ? 0 : (uint64_t) msg.o.info.posix_tmi_length;
+        ok = rc != -1 && bytes >= (uint64_t) getpagesize();
+    }
+    if (started) {
+        stop = 1;
+        (void) pthread_join(th, NULL);
+    }
+    snprintf(detail, sizeof detail, "rc %ld errno %d length %#llx", rc,
+             rc == -1 ? errno : 0, (unsigned long long) bytes);
+    check(ok, name, detail);
+    (void) close(fd);
+}
+
+/* A request that gives an object physical memory and is refused leaves the
+ * object as it was: it still takes anonymous memory afterwards.
+ */
+static void phys_check_shmctl_rejected(void)
+{
+    const char *name = "a refused physical memory request leaves the object";
+    devctl_mem_object bad = {.size = (uint64_t) getpagesize(),
+                             .offset = (off64_t) (1ULL << 46),
+                             .flags = PHYS_SHMCTL_PHYS};
+    devctl_mem_object anon = {.size = (uint64_t) getpagesize(),
+                              .flags = PHYS_SHMCTL_ANON};
+    char detail[48];
+    int fd, info = 0, first, second;
+
+    (void) shm_unlink(PHYS_SHM_NAME);
+    fd = shm_open(PHYS_SHM_NAME, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd == -1) {
+        test_fail(name, strerror(errno));
+        return;
+    }
+    first = devctl(fd, DEVCTL_MEM_OBJECT_SET, &bad, sizeof bad, &info);
+    if (first == EOK && info != 0)
+        first = EINVAL;
+    info = 0;
+    second = devctl(fd, DEVCTL_MEM_OBJECT_SET, &anon, sizeof anon, &info);
+    if (second == EOK && info != 0)
+        second = EBUSY;
+    snprintf(detail, sizeof detail, "refused %d, then %d", first, second);
+    check(first != EOK && second == EOK, name, detail);
+    (void) close(fd);
+    (void) shm_unlink(PHYS_SHM_NAME);
+}
+
+static void test_phys_map_ram_refused(void)
+{
+    uint64_t kernel = phys_kernel_image();
+    int hold = -1, report = -1, status = -1;
+    off_t pa = 0;
+    pid_t victim;
+
+    victim = kernel ? phys_victim_spawn(&hold, &report) : -1;
+    if (victim == -1 || read(report, &pa, sizeof pa) != sizeof pa || !pa) {
+        test_fail("physical mapping fixture",
+                  "no kernel entry or frame of another process");
+    } else {
+        phys_check_refused("the kernel image", kernel);
+        phys_check_refused("another process's frame", (uint64_t) pa);
+        phys_check_holder(kernel, (uint64_t) pa);
+        phys_check_pools();
+    }
+    phys_check_devmem_private();
+    phys_check_shmctl_rejected();
+    phys_check_directory_map("/dev/tymem");
+    phys_check_directory_map("/dev/shmem");
+    phys_check_pool_info(POSIX_TYPED_MEM_ALLOCATE,
+                         "_MEM_INFO of a system RAM pool", false);
+    phys_check_pool_info(POSIX_TYPED_MEM_ALLOCATE_CONTIG,
+                         "_MEM_INFO of contiguous system RAM", false);
+    phys_check_pool_info(POSIX_TYPED_MEM_ALLOCATE,
+                         "_MEM_INFO while pages are taken and given back",
+                         true);
+    if (victim != -1) {
+        (void) close(hold);
+        (void) close(report);
+        check(test_waitpid_ms(victim, &status, 20000) && status == 0,
+              "physical mapping victim exits", "it did not");
+    }
+}
+
 void test_capgate(void)
 {
+    test_phys_map_ram_refused();
     test_kcall_flag_table();
     test_notification_unknown_priority_bits();
     test_thread_unknown_attr_flags();
@@ -3589,4 +4283,302 @@ void test_capgate(void)
     test_netcon_refused();
     test_dup_ambient_authority();
     test_procfs_foreign_reopen();
+}
+
+/* A revocation of every capability naming an object walks the capability tables
+ * one at a time, in process order. This process destroys a channel whose one
+ * connection a child holds a capability over, and the walk that frees the
+ * connection is held once it has been through this process's table, which comes
+ * before the child's. The child then sends the capability here: a copy that
+ * landed would be in a table the walk is done with, and would outlive the
+ * connection. The transfer must fail with ESTALE.
+ */
+#define CAPSWEEP_CHILDREN 16
+#define CAPSWEEP_PINDEX 0xfff /* the process table slot in a pid */
+#define CAPSWEEP_HOLD_MS "8000"
+/* The held walk keeps its hart. Nothing else of this test runs there, or it
+ * would wait for the hold to end.
+ */
+#define CAPSWEEP_HELD_MASK 2U
+
+enum capsweep_req_kind {
+    CAPSWEEP_REQ_GIVE = 1,
+    CAPSWEEP_REQ_CAP, /* a native request carrying a capability */
+    CAPSWEEP_REQ_PARK,
+    CAPSWEEP_REQ_RESULT,
+    CAPSWEEP_REQ_STOP,
+};
+
+struct capsweep {
+    int chid, xchid;
+    uint64_t cap;        /* over the connection to xchid */
+    atomic_int parked;   /* children waiting to be told what to do */
+    atomic_int sweeping; /* the walk is held */
+    atomic_int result;   /* the child's errno for its send then, plus one */
+    atomic_int go, done; /* the destroying thread */
+    int rcvids[CAPSWEEP_CHILDREN];
+    uint64_t during; /* the handle a send during the walk delivered */
+    int destroy_rc, destroy_err;
+};
+
+static void *capsweep_server(void *arg)
+{
+    struct capsweep *cs = arg;
+
+    for (;;) {
+        struct gate_req req;
+        struct _io_native_hdr out;
+        int rcvid = msg_receive(cs->chid, &req, sizeof req, NULL);
+        int n;
+
+        if (rcvid == -1)
+            return NULL;
+        if (rcvid == 0)
+            continue;
+        switch (req.kind) {
+        case CAPSWEEP_REQ_GIVE:
+            gate_native_hdr(&out, cs->cap);
+            (void) msg_reply(rcvid, 0, &out, sizeof out);
+            continue;
+        case CAPSWEEP_REQ_CAP:
+            if (atomic_load(&cs->sweeping))
+                cs->during = req.hdr.xfers[0].id;
+            break;
+        case CAPSWEEP_REQ_PARK:
+            n = atomic_load(&cs->parked);
+            if (n < CAPSWEEP_CHILDREN) {
+                cs->rcvids[n] = rcvid;
+                atomic_store(&cs->parked, n + 1);
+                continue;
+            }
+            break;
+        case CAPSWEEP_REQ_RESULT:
+            atomic_store(&cs->result, (int) req.zero + 1);
+            break;
+        case CAPSWEEP_REQ_STOP:
+            (void) msg_reply(rcvid, 0, NULL, 0);
+            return NULL;
+        }
+        (void) msg_reply(rcvid, 0, NULL, 0);
+    }
+}
+
+static int capsweep_call(int coid, uint32_t kind, uint32_t value, uint64_t cap)
+{
+    struct gate_req req;
+
+    memset(&req, 0, sizeof req);
+    if (kind == CAPSWEEP_REQ_CAP)
+        gate_native_hdr(&req.hdr, cap);
+    req.kind = kind;
+    req.zero = value;
+    return msg_send(coid, &req, sizeof req, NULL, 0);
+}
+
+/* syscall_testing --cap-sweep-holder <pid> <chid>: take the capability, show it
+ * transfers, and park. Told to proceed, send it again and report the errno.
+ */
+int cap_sweep_holder(const char *pid_arg, const char *chid_arg)
+{
+    struct _io_native_hdr hdr;
+    struct gate_req req;
+    int coid, rc;
+
+    /* A spawned process does not inherit the parent's mask. */
+    if (test_pin_mask(~CAPSWEEP_HELD_MASK) != 0)
+        return 15;
+    coid = connect_attach(0, (pid_t) strtol(pid_arg, NULL, 0),
+                          (int) strtol(chid_arg, NULL, 0), RTMUX_SIDE_CHANNEL,
+                          0);
+    if (coid == -1)
+        return 10;
+    memset(&req, 0, sizeof req);
+    req.kind = CAPSWEEP_REQ_GIVE;
+    memset(&hdr, 0, sizeof hdr);
+    if (thread_ctl(RTMUX_TCTL_NATIVE_REPLY, (void *) 1) != 0)
+        return 11;
+    rc = msg_send(coid, &req, sizeof req, &hdr, sizeof hdr);
+    (void) thread_ctl(RTMUX_TCTL_NATIVE_REPLY, (void *) 0);
+    if (rc != 0 || hdr.nxfers != 1 || hdr.xfers[0].id == 0)
+        return 12;
+    if (capsweep_call(coid, CAPSWEEP_REQ_CAP, 0, hdr.xfers[0].id) != 0)
+        return 13;
+    rc = capsweep_call(coid, CAPSWEEP_REQ_PARK, 0, 0);
+    if (rc == 1) {
+        rc = capsweep_call(coid, CAPSWEEP_REQ_CAP, 0, hdr.xfers[0].id);
+        rc = rc == 0 ? 0 : errno;
+        if (capsweep_call(coid, CAPSWEEP_REQ_RESULT, (uint32_t) rc, 0) != 0)
+            return 14;
+    }
+    (void) __connect_detach((uint64_t) coid);
+    return 0;
+}
+
+static void *capsweep_destroy(void *arg)
+{
+    struct capsweep *cs = arg;
+
+    if (test_pin_mask(CAPSWEEP_HELD_MASK) == 0 &&
+        test_wait_flag(&cs->go, 1, 10000)) {
+        cs->destroy_rc = channel_destroy(cs->xchid);
+        cs->destroy_err = cs->destroy_rc == -1 ? errno : 0;
+    } else {
+        cs->destroy_rc = -1;
+    }
+    atomic_store(&cs->done, 1);
+    return NULL;
+}
+
+int test_cap_sweep(void)
+{
+    static struct capsweep cs = {.chid = -1, .xchid = -1, .destroy_rc = -1};
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    struct _server_info info;
+    pid_t pids[CAPSWEEP_CHILDREN];
+    pthread_t server, destroyer;
+    bool have_server = false, have_destroyer = false;
+    bool held = false, answered = false;
+    int coid = -1, scoid = -1, spawned = 0, chosen = -1;
+    int walking = 0, result = 0, live = 0, bad = 0;
+    char pid_str[24], chid_str[24], tid_str[24], detail[200];
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3 ||
+        inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    /* The server thread inherits the mask; each child sets its own. */
+    if (test_pin_mask(~CAPSWEEP_HELD_MASK) != 0 ||
+        inject_serve_start_on(&srv, ~CAPSWEEP_HELD_MASK) != 0) {
+        test_fail("capability sweep fixture", "no pin or inject helper");
+        (void) test_pin_mask(~0U);
+        return 0;
+    }
+    cs.chid = channel_create(0);
+    cs.xchid = channel_create(0);
+    coid = cs.xchid == -1 ? -1
+                          : connect_attach(0, getpid(), cs.xchid,
+                                           RTMUX_SIDE_CHANNEL, 0);
+    memset(&info, 0, sizeof info);
+    if (cs.chid == -1 || coid == -1 ||
+        connect_server_info(0, (uint64_t) coid, &info) != coid ||
+        info.endpoint_cap == 0 ||
+        (scoid = connect_attach(0, getpid(), cs.chid, RTMUX_SIDE_CHANNEL,
+                                0)) == -1) {
+        test_fail("capability sweep fixture", strerror(errno));
+        goto out;
+    }
+    cs.cap = info.endpoint_cap;
+    have_server = pthread_create(&server, NULL, capsweep_server, &cs) == 0;
+    if (!have_server) {
+        test_fail("capability sweep fixture", "no server thread");
+        goto out;
+    }
+
+    /* A child whose table the walk reaches after this process's. Freed process
+     * slots are reused, so keep spawning, each child holding its slot.
+     */
+    snprintf(pid_str, sizeof pid_str, "%d", (int) getpid());
+    snprintf(chid_str, sizeof chid_str, "%d", cs.chid);
+    while (chosen < 0 && spawned < CAPSWEEP_CHILDREN) {
+        char *argv[] = {"syscall_testing", "--cap-sweep-holder", pid_str,
+                        chid_str, NULL};
+
+        if (posix_spawn(&pids[spawned], "/bin/syscall_testing", NULL, NULL,
+                        argv, NULL) != EOK)
+            break;
+        spawned++;
+        if (!test_wait_flag(&cs.parked, spawned, 10000))
+            break;
+        if ((pids[spawned - 1] & CAPSWEEP_PINDEX) >
+            (getpid() & CAPSWEEP_PINDEX))
+            chosen = spawned - 1;
+    }
+    if (chosen < 0) {
+        test_fail("capability sweep fixture", "no child after this process");
+        goto out;
+    }
+
+    /* The detach leaves the server side of the connection for the destroy. */
+    if (__connect_detach((uint64_t) coid) != 0) {
+        test_fail("capability sweep fixture", strerror(errno));
+        goto out;
+    }
+    coid = -1;
+    have_destroyer =
+        pthread_create(&destroyer, NULL, capsweep_destroy, &cs) == 0;
+    snprintf(tid_str, sizeof tid_str, "%u", (unsigned) destroyer);
+    if (!have_destroyer || inject_run4("stall-cap-sweep", pid_str, tid_str,
+                                       CAPSWEEP_HOLD_MS) != 0) {
+        test_fail("capability sweep fixture", "arm failed");
+        goto out;
+    }
+    atomic_store(&cs.go, 1);
+    held = inject_serve_cmd(&srv, "site-wait cap-sweep") == 0;
+    if (held) {
+        atomic_store(&cs.sweeping, 1);
+        if (msg_reply(cs.rcvids[chosen], 1, NULL, 0) == 0) {
+            cs.rcvids[chosen] = 0;
+            for (int ms = 0; ms < 5000 && !(result = atomic_load(&cs.result));
+                 ms++)
+                sleep_ms(1);
+            answered = result != 0;
+        }
+        walking = !atomic_load(&cs.done);
+    }
+    (void) inject_serve_cmd(&srv, "site-release cap-sweep");
+    (void) pthread_join(destroyer, NULL);
+    have_destroyer = false;
+    if (cs.destroy_rc == 0)
+        cs.xchid = -1;
+    atomic_store(&cs.sweeping, 0);
+    /* A handle that arrived must have died with the connection. */
+    if (cs.during)
+        live = capsweep_call(scoid, CAPSWEEP_REQ_CAP, 0, cs.during) == 0;
+    snprintf(detail, sizeof detail,
+             "held %d, answered %d with errno %d while walking %d, handle "
+             "%#llx live %d, destroy rc %d errno %d",
+             held, answered, result - 1, walking,
+             (unsigned long long) cs.during, live, cs.destroy_rc,
+             cs.destroy_err);
+    printf("  INFO  capability sweep: %s\n", detail);
+    if (!held || !answered || !walking) {
+        test_fail("capability sweep fixture", detail);
+        goto out;
+    }
+    check(result - 1 == ESTALE && cs.during == 0 && cs.destroy_rc == 0,
+          "a capability copied during a revocation walk is refused", detail);
+out:
+    (void) inject_run4("stall-cap-sweep", "2147483647", "1", "1"); /* disarm */
+    if (have_destroyer) {
+        atomic_store(&cs.go, 1);
+        (void) pthread_join(destroyer, NULL);
+    }
+    for (int i = 0; i < spawned; i++) {
+        int status = 0;
+
+        if (i < atomic_load(&cs.parked) && cs.rcvids[i])
+            (void) msg_reply(cs.rcvids[i], 0, NULL, 0);
+        if (!test_waitpid_ms(pids[i], &status, 10000) || !WIFEXITED(status) ||
+            WEXITSTATUS(status) != 0)
+            bad++;
+    }
+    if (chosen >= 0) {
+        snprintf(detail, sizeof detail, "%d of %d children failed", bad,
+                 spawned);
+        check(bad == 0, "capability sweep children exit cleanly", detail);
+    }
+    if (have_server) {
+        (void) capsweep_call(scoid, CAPSWEEP_REQ_STOP, 0, 0);
+        (void) pthread_join(server, NULL);
+    }
+    inject_serve_stop(&srv);
+    if (coid != -1)
+        (void) __connect_detach((uint64_t) coid);
+    if (scoid != -1)
+        (void) __connect_detach((uint64_t) scoid);
+    if (cs.xchid != -1)
+        (void) channel_destroy(cs.xchid);
+    if (cs.chid != -1)
+        (void) channel_destroy(cs.chid);
+    (void) test_pin_mask(~0U);
+    return 0;
 }

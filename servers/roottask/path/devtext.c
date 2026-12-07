@@ -48,6 +48,7 @@ static dev_t text_devno;
 static struct termios text_termios;
 static pid_t text_pgrp;
 static pid_t text_sid; /* leader of the session this is the terminal of, or 0 */
+static struct tty_owner text_owner; /* who may read or control it */
 
 /* A copy of the terminal state, taken under text_mutex: tcsetattr writes the
  * termios on any thread, so a read of it is made under the same lock. *hangups,
@@ -66,6 +67,19 @@ static struct termios text_attr(unsigned *hangups)
         *hangups = text_hangups;
     pthread_mutex_unlock(&text_mutex);
     return t;
+}
+
+/* 0 when a client of effective uid euid may read from or control the terminal
+ * through ocb, else the errno to reply: EIO or denied (ioserv_tty_access).
+ */
+static int text_access(const void *ocb, uid_t euid, int denied)
+{
+    int err;
+
+    root_mutex_lock(&text_mutex);
+    err = ioserv_tty_access(&text_owner, ocb, euid, denied);
+    pthread_mutex_unlock(&text_mutex);
+    return err;
 }
 
 /* Job control gate for a read (is_write = 0) or a write (is_write = 1) by the
@@ -146,6 +160,7 @@ static void text_pump(void)
 {
     for (;;) {
         int c, sig = 0;
+        pid_t sid;
         char echo[2];
         size_t echo_len = 0;
 
@@ -159,7 +174,8 @@ static void text_pump(void)
             pthread_mutex_unlock(&text_mutex);
             return;
         }
-        if (!text_sid || !(sig = text_signal_char(c))) {
+        sid = text_sid; /* the session the key was typed to */
+        if (!sid || !(sig = text_signal_char(c))) {
             struct tty_echo output;
             ioserv_ldisc_feed(&text_input, &text_termios, (unsigned char) c,
                               &output);
@@ -182,9 +198,11 @@ static void text_pump(void)
         pthread_mutex_unlock(&text_mutex);
         if (echo_len)
             text_console_write(echo, echo_len);
-        if (proc_jobctl_signal_fg(ROOTTASK_PID, text_sid, sig) == ESRCH) {
-            text_sid = 0; /* the session is gone: stop claiming the keys */
-        }
+
+        /* roottask unbinds a session that ends. A failure here may only mean
+         * that it has not finished binding this one, so the claim stays.
+         */
+        (void) proc_jobctl_signal_fg(ROOTTASK_PID, sid, sig);
     }
 }
 
@@ -233,12 +251,17 @@ static void *text_watcher(void *arg)
  */
 static int text_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
 {
-    unsigned ioflag = (unsigned) (uintptr_t) ocb;
+    unsigned ioflag = ioserv_tty_ioflag(ocb);
     unsigned hangups;
+    uid_t euid;
     int c;
 
     if (!(ioflag & _IO_FLAG_RD)) {
         return EBADF;
+    }
+    euid = ioserv_tty_client_uid(ctp->info.scoid);
+    if ((c = text_access(ocb, euid, EACCES)) != 0) {
+        return c;
     }
 
     if (ioflag & O_NONBLOCK) {
@@ -283,7 +306,17 @@ static int text_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
          * file, for a reader that waits too.
          */
         text_pump();
+        euid = ioserv_tty_client_uid(ctp->info.scoid);
         root_mutex_lock(&text_mutex);
+
+        /* The binding may have ended, or the reader changed user, while it
+         * waited. The binding is asked about under the lock that takes the
+         * input, so that the reader takes none of the next one's.
+         */
+        if ((c = ioserv_tty_access(&text_owner, ocb, euid, EACCES)) != 0) {
+            pthread_mutex_unlock(&text_mutex);
+            return c;
+        }
         if (ioserv_tty_hung_up(&text_termios) || text_hangups != hangups) {
             pthread_mutex_unlock(&text_mutex);
             _IO_SET_READ_NBYTES(ctp, 0);
@@ -351,7 +384,7 @@ static int text_write(ioserv_context_t *ctp, io_write_t *msg, void *ocb)
      * below only catches a too-large positive value; a negative nbytes would
      * pass it and then sign-extend through (size_t) into a huge length, walking
      * roottask memory past the message buffer (console info-leak, then a fault
-     * that takes down pid 1). Reject it up front. /dev/text is world-writable.
+     * that takes down pid 1). Reject it up front: writing is not checked.
      */
     if (msg->i.nbytes < 0)
         return EINVAL;
@@ -378,11 +411,32 @@ static int text_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
     msg->o.st_ino = PINO_TEXT;
     msg->o.st_size = 1;
     msg->o.st_ctime = msg->o.st_mtime = msg->o.st_atime = time(0);
-    msg->o.st_mode = 0666 | S_IFCHR;
+    msg->o.st_mode = 0620 | S_IFCHR;
+    root_mutex_lock(&text_mutex);
+    msg->o.st_uid = text_owner.uid;
+    msg->o.st_gid = text_owner.gid;
+    pthread_mutex_unlock(&text_mutex);
     msg->o.st_nlink = 1;
     msg->o.st_dev = (ctp->info.srcnd << RTMUX_NODE_BITS) | path_devno;
     msg->o.st_rdev = (ctp->info.srcnd << RTMUX_NODE_BITS) | text_devno;
     return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+}
+
+/* roottask gave the terminal a holder. A new generation also drops the input
+ * the binding that ended left unread, and wakes the pollers it armed; a read it
+ * left waiting ends when it next looks.
+ */
+static void text_set_owner(const struct tty_owner *set)
+{
+    root_mutex_lock(&text_mutex);
+    if (ioserv_tty_set_owner(&text_owner, set)) {
+        text_input.tail = text_input.head;
+        text_input.editing = 0;
+        while (root_console_getchar() >= 0)
+            ;
+        ioserv_tty_wake_all(text_notify_lists);
+    }
+    pthread_mutex_unlock(&text_mutex);
 }
 
 /* Devctl handler for /dev/text — minimal termios and flag support.
@@ -405,9 +459,30 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         int flow;
         struct termios tios;
         pid_t pgrp;
+        struct tty_owner owner;
     } *data = (void *) (msg + 1);
     unsigned ioflag = (unsigned) (uintptr_t) ocb;
     size_t nbytes = 0;
+    uid_t euid = (uid_t) -1;
+    int err;
+
+    /* What changes the terminal, or its input, is the holder's. The changes
+     * made under text_mutex are checked again there.
+     */
+    switch ((unsigned) msg->i.devctl_cmd) {
+    case DEVCTL_TTY_SET_ATTR:
+    case DEVCTL_TTY_SET_ATTR_DRAIN:
+    case DEVCTL_TTY_SET_ATTR_FLUSH:
+    case DEVCTL_TTY_FLUSH:
+    case DEVCTL_TTY_FLOW:
+    case DEVCTL_TTY_SENDBREAK:
+        euid = ioserv_tty_client_uid(ctp->info.scoid);
+        if ((err = text_access(ocb, euid, EPERM)) != 0)
+            return err;
+        break;
+    default:
+        break;
+    }
 
     switch ((unsigned) msg->i.devctl_cmd) {
     case DEVCTL_GET_FLAGS:
@@ -435,6 +510,10 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         if (msg->i.nbytes < (int32_t) sizeof(struct termios))
             return EINVAL;
         root_mutex_lock(&text_mutex);
+        if ((err = ioserv_tty_access(&text_owner, ocb, euid, EPERM)) != 0) {
+            pthread_mutex_unlock(&text_mutex);
+            return err;
+        }
         int flush = msg->i.devctl_cmd == DEVCTL_TTY_SET_ATTR_FLUSH;
         ioserv_ldisc_set(&text_input, &text_termios,
                          (const struct termios *) data, flush);
@@ -459,7 +538,6 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         break;
 
     case DEVCTL_TTY_SET_PGRP: {
-        int err;
         pid_t pgrp;
 
         if (msg->i.nbytes < (int32_t) sizeof(pid_t))
@@ -484,7 +562,17 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
             return EPERM; /* only roottask binds the terminal */
         if (msg->i.nbytes < (int32_t) sizeof(pid_t) || *(pid_t *) data < 0)
             return EINVAL; /* 0 unbinds the terminal */
+        root_mutex_lock(&text_mutex);
         text_sid = text_pgrp = *(pid_t *) data;
+        pthread_mutex_unlock(&text_mutex);
+        break;
+
+    case DEVCTL_TTY_SET_OWNER:
+        if (ctp->info.pid != ROOTTASK_PID)
+            return EPERM; /* only roottask says who holds it */
+        if (msg->i.nbytes < (int32_t) sizeof data->owner)
+            return EINVAL;
+        text_set_owner(&data->owner);
         break;
 
     case DEVCTL_TTY_FLUSH:
@@ -498,11 +586,15 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
             return EINVAL;
         if (data->qsel == TCIFLUSH || data->qsel == TCIOFLUSH) {
             root_mutex_lock(&text_mutex);
-            text_input.tail = text_input.head;
-            text_input.editing = 0;
-            while (root_console_getchar() >= 0)
-                ;
+            if ((err = ioserv_tty_access(&text_owner, ocb, euid, EPERM)) == 0) {
+                text_input.tail = text_input.head;
+                text_input.editing = 0;
+                while (root_console_getchar() >= 0)
+                    ;
+            }
             pthread_mutex_unlock(&text_mutex);
+            if (err)
+                return err;
         }
         break;
 
@@ -566,15 +658,23 @@ static int text_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
 static int text_notify(ioserv_context_t *ctp, io_notify_t *msg, void *ocb)
 {
     unsigned trig = _NOTIFY_COND_OUTPUT;
+    uid_t euid = ioserv_tty_client_uid(ctp->info.scoid);
+    int refused;
     int ret;
 
-    (void) ocb;
     if (msg->i.flags & (unsigned) _NOTIFY_COND_INPUT)
         text_pump();
     root_mutex_lock(&text_mutex);
+    refused = ioserv_tty_access(&text_owner, ocb, euid, EACCES);
     if (ioserv_tty_hung_up(&text_termios)) /* POLLHUP, never writable */
         trig = 0;
-    else if (text_input.head != text_input.tail)
+    else if (!refused && text_input.head != text_input.tail)
+        trig |= _NOTIFY_COND_INPUT;
+
+    /* A read that would be refused returns at once, so it is ready, and such a
+     * poller is not told when input arrives.
+     */
+    if (refused && (msg->i.flags & (unsigned) _NOTIFY_COND_INPUT))
         trig |= _NOTIFY_COND_INPUT;
     ret = ioserv_notify(ctp, msg, text_notify_lists, trig,
                         ioserv_tty_hup(&text_termios), NULL);
@@ -600,14 +700,36 @@ static int text_close_dup(ioserv_context_t *ctp, io_close_t *msg, void *ocb)
  */
 static int text_openfd(ioserv_context_t *ctp, io_openfd_t *msg, void *ocb)
 {
-    uintptr_t source = (uintptr_t) ocb;
-    uintptr_t requested = msg->i.ioflag;
+    unsigned requested = msg->i.ioflag;
+    unsigned have;
+    uint32_t gen;
 
     if (msg->i.xtype != _IO_OPENFD_NONE)
         return ENOSYS;
-    if ((requested & _IO_FLAG_MASK & ~source) != 0)
+    have = ioserv_tty_ioflag(ocb);
+    if (ctp->info.pid == ROOTTASK_PID)
+        have |= _IO_FLAG_WR; /* binding: anybody may write */
+    if ((requested & _IO_FLAG_MASK & ~have) != 0)
         return EACCES;
-    if (ioserv_open_bind(ctp, (void *) requested, 0) == -1)
+
+    /* An open from a binding that has ended cannot be made new again, nor bind
+     * the terminal to its session.
+     */
+    root_mutex_lock(&text_mutex);
+    gen = text_owner.gen;
+    pthread_mutex_unlock(&text_mutex);
+    if (ioserv_tty_gen(ocb) < gen)
+        return EIO;
+    /* A new open for reading, as through /dev/tty, is checked like any. */
+    if ((requested & _IO_FLAG_RD) && ctp->info.pid != ROOTTASK_PID) {
+        int err =
+            text_access(ocb, ioserv_tty_client_uid(ctp->info.scoid), EACCES);
+
+        if (err)
+            return err;
+    }
+    if (ioserv_open_bind(ctp, ioserv_tty_ocb(requested, ioserv_tty_gen(ocb)),
+                         0) == -1)
         return errno;
     return EOK;
 }
@@ -637,10 +759,22 @@ static int text_open(ioserv_context_t *ctp,
                      void *handle,
                      void *extra)
 {
+    uint32_t gen;
+    void *ocb;
+    int err;
+
     root_trace("text_open: rcvid=0x%x ioflag=0x%x\n", ctp->rcvid,
                msg->connect.ioflag);
-    if (ioserv_open_bind(ctp, (void *) (uintptr_t) msg->connect.ioflag, 0) ==
-        -1) {
+    root_mutex_lock(&text_mutex);
+    gen = text_owner.gen;
+    pthread_mutex_unlock(&text_mutex);
+    ocb = ioserv_tty_ocb(msg->connect.ioflag, gen);
+    if ((msg->connect.ioflag & _IO_FLAG_RD) &&
+        (err = text_access(ocb, ioserv_tty_client_uid(ctp->info.scoid),
+                           EACCES)) != 0) {
+        return err;
+    }
+    if (ioserv_open_bind(ctp, ocb, 0) == -1) {
         root_log("text_open: ioserv_open_bind FAILED errno=%d\n", errno);
         return errno;
     }
@@ -662,23 +796,7 @@ void devtext_init(void)
     /* Priority inheritance: see the comment at text_mutex. */
     root_mutex_init_pi(&text_mutex);
     root_mutex_init_pi(&text_out_mutex);
-    /* Sensible terminal defaults so the shell gets ECHO | ICANON */
-    text_termios.c_iflag = ICRNL | BRKINT;
-    text_termios.c_oflag = OPOST | ONLCR;
-    text_termios.c_cflag = CS8 | CREAD | HUPCL;
-    text_termios.c_ispeed = text_termios.c_ospeed = B38400;
-    text_termios.c_lflag = ECHO | ECHOE | ECHOK | ICANON | ISIG;
-    text_termios.c_cc[VEOF] = 0x04; /* ^D */
-    text_termios.c_cc[VEOL] = 0;
-    text_termios.c_cc[VERASE] = 0x08; /* ^H */
-    text_termios.c_cc[VINTR] = 0x03;  /* ^C */
-    text_termios.c_cc[VKILL] = 0x15;  /* ^U */
-    text_termios.c_cc[VMIN] = 1;
-    text_termios.c_cc[VQUIT] = 0x1c;  /* ^\ */
-    text_termios.c_cc[VSUSP] = 0x1a;  /* ^Z */
-    text_termios.c_cc[VSTART] = 0x11; /* ^Q */
-    text_termios.c_cc[VSTOP] = 0x13;  /* ^S */
-    text_termios.c_cc[VTIME] = 0;
+    ioserv_tty_cooked(&text_termios);
 
     {
         struct _thread_attr attr;

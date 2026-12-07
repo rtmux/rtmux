@@ -35,7 +35,7 @@ static bool notification_matches(const notification_t *pup,
     if (!pup)
         return false;
     unsigned type = TYPE_MASK(pup->type);
-    return (type == TYPE_NOTIFICATION || type == TYPE_VNOTIFICATION) &&
+    return type == TYPE_NOTIFICATION &&
            pup->terminal_signal == terminal_signal &&
            pup->code == (int8_t) code && pup->id == id;
 }
@@ -56,6 +56,7 @@ static bool notification_matches(const notification_t *pup,
  *   code     : notification code
  *   value    : notification value
  *   id       : notification id (the source scoid)
+ *   origin   : receive info for one forwarded operation, which never folds
  *   foreign  : the send is another process's: a new entry is counted, and
  *              refused at the cap
  *   fresh    : set to whether a new entry was queued (false when the send
@@ -63,13 +64,14 @@ static bool notification_matches(const notification_t *pup,
  * Return value: the added/updated notification (the queued duplicate for a
  * dropped send), or NULL on allocation failure or at the cap.
  */
-notification_t *rdecl notification_add(channel_t *chp,
-                                       unsigned priority,
-                                       int code,
-                                       uintptr_t value,
-                                       intptr_t id,
-                                       bool foreign,
-                                       bool *fresh)
+static notification_t *notification_add(channel_t *chp,
+                                        unsigned priority,
+                                        int code,
+                                        uintptr_t value,
+                                        intptr_t id,
+                                        const struct _msg_info *origin,
+                                        bool foreign,
+                                        bool *fresh)
 {
     pril_head_t *queue = &chp->send_queue;
     notification_t *pup;
@@ -98,7 +100,7 @@ notification_t *rdecl notification_add(channel_t *chp,
             }
             pup = pril_next(pup);
         }
-    } else {
+    } else if (!origin) {
         pup = pril_find_insertion(queue, (unsigned) priority);
         if (notification_matches(pup, terminal_signal, code, id) &&
             (pup->value == value) && pup->gen == notification_request(code) &&
@@ -131,7 +133,8 @@ notification_t *rdecl notification_add(channel_t *chp,
     if (foreign)
         ++chp->foreign_notifications;
     /* Initialize it. */
-    if ((unsigned) priority & _NOTIFICATION_PRIO_VTID) {
+    if (origin) {
+        pup->origin = *origin;
         pup->type = TYPE_VNOTIFICATION;
     } else {
         pup->type = TYPE_NOTIFICATION;
@@ -154,7 +157,7 @@ notification_t *rdecl notification_add(channel_t *chp,
      * routine from pril_add() making use of the info and doing the insertion
      * faster. Something for another day....
      */
-    pril_add(queue, pup);
+    channel_send_add_locked(chp, pup);
     *fresh = true;
 
     return pup;
@@ -206,9 +209,9 @@ notification_t *rdecl notification_add_reserved(channel_t *chp,
         if (notification_matches(pup, terminal_signal, code, id) &&
             pup->value == value && pup->gen == notification_request(code)) {
             if (pup->priority != (uint8_t) priority) {
-                pril_rem(queue, pup);
+                channel_send_rem_locked(chp, pup);
                 pup->priority = (uint8_t) priority;
-                pril_add(queue, pup);
+                channel_send_add_locked(chp, pup);
                 *fresh = true;
             }
             if (pup->count < _NOTIFICATION_COUNT_MAX)
@@ -220,10 +223,7 @@ notification_t *rdecl notification_add_reserved(channel_t *chp,
     pup = object_alloc_reserved(chp->process, &notification_souls);
     if (!pup)
         return NULL;
-    if ((unsigned) priority & _NOTIFICATION_PRIO_VTID)
-        pup->type = TYPE_VNOTIFICATION;
-    else
-        pup->type = TYPE_NOTIFICATION;
+    pup->type = TYPE_NOTIFICATION;
     if ((unsigned) priority & _NOTIFICATION_PRIO_BOOST)
         pup->type |= TYPE_FLAG_FIRST;
     pup->terminal_signal = terminal_signal;
@@ -234,11 +234,31 @@ notification_t *rdecl notification_add_reserved(channel_t *chp,
     pup->value = value;
     pup->id = id;
     pup->gen = notification_request(code);
-    pril_add(queue, pup);
+    channel_send_add_locked(chp, pup);
     *fresh = true;
     return pup;
 }
 
+
+/* Stage a parked receive for fault-guarded copyout in its own address space. A
+ * plain notification supplies only its payload. No origin pointer survives the
+ * handoff.
+ */
+void notification_stage(thread_t *rcv,
+                        int code,
+                        uintptr_t value,
+                        intptr_t id,
+                        const struct _msg_info *origin)
+{
+    if (origin && rcv->args.ri.info)
+        rcv->args.ri.origin = *origin;
+    else
+        rcv->args.ri.info = NULL;
+    rcv->args.ri.code = (int8_t) code;
+    rcv->args.ri.value = value;
+    rcv->args.ri.id = id;
+    atomic_or(&rcv->flags, RTMUX_FLG_THR_NOTIFICATION);
+}
 
 /* Deliver a notification to a channel.
  *
@@ -263,7 +283,8 @@ notification_t *rdecl notification_add_reserved(channel_t *chp,
  *   chp         : destination channel
  *   priority    : notification priority (low byte), OR'd with
  * _NOTIFICATION_PRIO_* bits code : notification code value : notification value
- * id : notification id (source side-channel scoid)
+ * id : scalar notification id
+ *   origin : optional forwarding caller snapshot
  *   notification_flags : NOTIFICATION_DELIVER_*_FLAG bits
  * Return value: EOK/EFAULT on delivery to a waiter, EOK when queued, or an
  *               errno: EINVAL (bad priority), ENOSYS (global channel), ESRCH
@@ -275,7 +296,8 @@ int rdecl notification_deliver(channel_t *chp,
                                int code,
                                uintptr_t value,
                                intptr_t id,
-                               unsigned notification_flags)
+                               unsigned notification_flags,
+                               const struct _msg_info *origin)
 {
     /* notification_flags are an or-ing of macros.h: NOTIFICATION_DELIVER_*_FLAG
      */
@@ -339,12 +361,11 @@ int rdecl notification_deliver(channel_t *chp,
             status =
                 xfernotification(thp, thp->args.ri.rmsg, thp->args.ri.rparts,
                                  (uint32_t) code, value, (int32_t) id);
+            if (!status && origin && thp->args.ri.info)
+                status =
+                    xfer_memcpy(thp->args.ri.info, origin, sizeof(*origin));
         } else {
-            thp->args.ri.code = (int8_t) code;
-            thp->args.ri.value = value;
-            thp->args.ri.id = id;
-            atomic_or((volatile unsigned *) &thp->flags,
-                      RTMUX_FLG_THR_NOTIFICATION);
+            notification_stage(thp, code, value, id, origin);
         }
 
         SETKSTATUS(thp, 0);
@@ -389,21 +410,6 @@ int rdecl notification_deliver(channel_t *chp,
                         false);
         thread_prio_settle(thp);
 
-        if ((unsigned) priority & _NOTIFICATION_PRIO_VTID) {
-            atomic_or(&thp->flags, RTMUX_FLG_THR_RCVINFO);
-
-            /* If the caller set the priority to _NOTIFICATION_PRIO_VTID, then
-             * they passed in the sender's thread_t object as an id (this is
-             * done in remote_ipc_send)
-             */
-            thp->args.ri.thp = (thread_t *) id;
-            thp->args.ri.cop = thp->args.ri.thp->blocked_on;
-
-            /* indicate that there is a receiver depending on data in our
-             * thread_t object
-             */
-            ITF_SET(((thread_t *) id), RTMUX_ITF_SPECRET_PENDING);
-        }
         if (notification_flags & NOTIFICATION_DELIVER_CRITICAL_FLAG) {
             CRITICAL_MARK_THREAD(thp);
         }
@@ -439,7 +445,7 @@ int rdecl notification_deliver(channel_t *chp,
         (notification_flags & NOTIFICATION_DELIVER_RESERVED_FLAG)
             ? notification_add_reserved(chp, priority, code, value, id, &fresh)
             : notification_add(
-                  chp, priority, code, value, id,
+                  chp, priority, code, value, id, origin,
                   (notification_flags & NOTIFICATION_DELIVER_FOREIGN_FLAG) != 0,
                   &fresh);
     if (added) {
@@ -453,7 +459,7 @@ int rdecl notification_deliver(channel_t *chp,
          */
         inject_notification_lend_window();
         if (fresh && (chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
-            channel_lend_pending(chp, prio, true, NULL);
+            channel_lend_pending(chp, prio, true);
 
         rcu_read_unlock(&tthread_rcu);
         return EOK;
@@ -472,7 +478,7 @@ void rdecl notification_free(channel_t *chp, notification_t *pup)
 {
     if (pup->foreign)
         --chp->foreign_notifications;
-    pril_rem(&chp->send_queue, pup);
+    channel_send_rem_locked(chp, pup);
     object_free(chp->process, &notification_souls, pup);
 }
 

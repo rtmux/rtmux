@@ -34,8 +34,9 @@ bad=$(
     grep -Ev '^servers/virtio-mmio/main\.c:' |
     grep -Ev '^servers/roottask/(include/root-process\.h|mem/.*|path/cpiofs\.c|path/devmem\.c|proc/detach\.c|proc/kext-wrappers\.c|sys/loader-elf\.c):' |
     grep -Ev '^tests/userland/capgate\.c:' |
+    grep -Ev '^tests/userland/kill-busy\.c:' |
     grep -Ev '^tests/userland/pte-partial\.c:' |
-    grep -Ev '^tests/userland/rt-latency/(ipc-roundtrip|irq-latency|irq-notify|lkl-contain-test|lkl-iommu-probe|preempt-latency|tracelogger)\.c:' |
+    grep -Ev '^tests/userland/rt-latency/(irq-latency|irq-notify|lkl-contain-test|lkl-iommu-probe|preempt-latency|tracelogger)\.c:' |
     grep -Ev '^userland/dev-nvme/main\.c:' |
     grep -Ev '^userland/dev-serial-(8250|sifive)/main\.c:' || true
 )
@@ -88,7 +89,7 @@ if ! awk '
 in_fn {
     if ($0 ~ /if \(!obp\)/ && !raw) raw = NR
     if ($0 ~ /proc_rlock_adp\(ctp->info.pid\)/ && !lock) lock = NR
-    if ($0 ~ /root_proc\(ctp->info.pid\)->phys_contained/ && !seal) seal = NR
+    if ($0 ~ /root_proc\(ctp->info.pid\)->phys_contained/ && lock && !seal) seal = NR
     if ($0 ~ /flags \|= MAP_PHYS/ && !mapflag) mapflag = NR
     if ($0 ~ /root_vm_ops.mmap/ && !mmap) mmap = NR
     opens = gsub(/{/, "{")
@@ -364,11 +365,12 @@ fi
 
 if ! awk '
 /cmd == HWRES_REQ_CREATE \|\| cmd == HWRES_REQ_CLAIM/ && !cmds { cmds = NR }
-/pid == ctp->info.pid && root_proc\(pid\)->phys_contained/ && cmds && !seal { seal = NR }
+/root_proc\(ctp->info.pid\)->phys_contained/ && cmds && !by { by = NR }
+/root_proc\(pid\)->phys_contained/ && by && !seal { seal = NR }
 /return proc_status\(ctp, EPERM\)/ && seal && !deny { deny = NR }
-END { exit !(cmds && seal && deny && cmds < seal && seal < deny) }
+END { exit !(cmds && by && seal && deny && cmds < by && by < seal && seal < deny) }
 ' servers/roottask/sys/hwres-cmd.c; then
-    echo "MAP_PHYS inventory: contained callers must not mint or claim hwres" >&2
+    echo "MAP_PHYS inventory: contained processes must not mint or claim hwres, nor have it claimed for them" >&2
     exit 1
 fi
 

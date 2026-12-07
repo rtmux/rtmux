@@ -322,6 +322,11 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    if (ser_create_read_timer() != 0) {
+        DBGPRINT_LITERAL("dev-serial-8250: read timer create failed\n");
+        return 1;
+    }
+
     /* Register notification handler */
     notification_attach(dpp, 0, NOTIFICATION_CODE_RX, rx_notification_handler,
                         NULL);

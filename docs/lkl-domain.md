@@ -263,8 +263,7 @@ VirtIO-net MMIO/IRQ/DMA resources before sealing itself with
 `_PROC_PHYS_CONTAIN`.  User `MAP_PHYS`
 reaches roottask (`servers/roottask/mem/vm-map.c`); after
 `_PROC_PHYS_CONTAIN`, roottask checks specific-address maps against the caller's
-claimed `HWRES_MEMORY` / `HWRES_PCI_MEMORY` ranges instead of only checking
-root/access plus the global `last_paddr` ceiling.  This closes the
+claimed `HWRES_MEMORY` / `HWRES_PCI_MEMORY` ranges as well.  This closes the
 post-containment ambient CPU-mapping hole for LKL domains.  It is still not a
 DMA-security boundary for hardware-backed domains; hardware IOMMU or a trusted
 device bounce path remains required before treating a delegated device as
@@ -286,12 +285,46 @@ process consumes it by query, and the target owns the hardware-resource claim
 until it releases the returned handle's range.  An undersized query fails with
 `EMSGSIZE` before consuming any records.
 
+Contained or not, a process names only device space by physical address.  A
+`/dev/mem` mapping is one by physical address only when it is `MAP_SHARED`, and
+any other fails with `EINVAL`.  For
+`MAP_PHYS` without `MAP_ANON`, for a `SHMCTL_PHYS` object, for `/dev/mem`
+mmap, read and write, and for a typed memory mapping that does not allocate (a
+given range, or `POSIX_TYPED_MEM_MAP_ALLOCATABLE`), through a descriptor or a
+memory handle, roottask requires the pages of the range to lie within
+physical addresses and to overlap no RAM bank of the asinfo; anything else,
+root or not, gets `EPERM`.  RAM is excluded rather than device windows listed,
+because the `memory` asinfo entry and hardware resource span the whole physical
+space and not every device window has an entry of its own.  RAM that a
+`--limit-ram` boot leaves out of the asinfo counts as device space.  A holder of
+`RTMUX_PRIV_CAP_PA`, the physical memory authority, may name RAM, and a holder
+of `RTMUX_PRIV_CAP_TRACE` may map the pages of the kernel trace ring while it
+exists.  A mapping of the kernel image into a user address fails with `EINVAL`
+for any caller.
+
+A typed memory allocation from a pool outside system RAM, such as the boot
+ramdisk, hands out the pool's pages as they are, without initializing them.  It
+takes a root caller that may name every range of the pool by the rule above, so
+a pool over RAM takes `RTMUX_PRIV_CAP_PA`.  Only an allocation from system RAM,
+which roottask initializes, is open to any process.
+
 A process sends `_PROC_PHYS_CONTAIN` to roottask once it has mapped all device
 MMIO it needs.  Roottask sets a monotonic per-process `phys_contained` flag
 (under the address-space write lock, so it serializes with in-flight maps).
-While set, `vm-map.c` allows a further specific-address `MAP_PHYS` only when the
-requested physical range is inside one of the caller's claimed `HWRES_MEMORY` or
-`HWRES_PCI_MEMORY` ranges; otherwise it fails with `EPERM`.  The check runs
+While set, roottask allows a further mapping by physical address, `MAP_PHYS`
+or a typed memory mapping that the paragraphs above check, only when the
+requested physical range is inside one of the process's claimed `HWRES_MEMORY`
+or `HWRES_PCI_MEMORY` ranges; otherwise it fails with `EPERM`.  The same holds
+for the memory of a `SHMCTL_PHYS` object: it cannot be created over another
+range, and one made earlier, by anyone, cannot be mapped, through a descriptor
+or a memory handle, read or written.  The rule applies to the process a mapping
+is made in and to the process that asks for it, so a contained process cannot
+map such a range into another.  A child spawned by a contained process is
+contained, and holds none of its parent's claims; so is one spawned while its
+parent is exiting.  A spawn that races a multi-threaded parent's seal sees the
+process either before or after it.  `HWRES_REQ_CREATE` and
+`HWRES_REQ_CLAIM` fail with `EPERM` when either the caller or the process they
+name is contained.  Mappings that exist at the seal stay.  The check runs
 after fd resolution too, so fd-backed `/dev/mem` cannot bypass it after
 `devmem_check()` adds `MAP_PHYS`; raw `/dev/mem` read/write is also refused for
 a contained caller, so roottask cannot map physical memory internally on its
@@ -300,10 +333,14 @@ receives its MMIO claims up front and only needs anonymous DMA afterward.
 `lkl-fsd` has no delegated MMIO window; `lkl-netd` maps only the delegated
 VirtIO-net window.  Both apply the seal before serving any client path.
 
-The regression `scripts/qemu-regress.sh --mode lkl-contain` proves a baseline
-`MAP_PHYS` and `/dev/mem` map succeed, then after contain an anonymous DMA-style
+The regression `scripts/qemu-regress.sh --mode lkl-contain` proves that a device
+window maps by `MAP_PHYS`, `/dev/mem`, `SHMCTL_PHYS` and allocatable typed
+memory, then after contain an anonymous DMA-style
 map and a claimed physical range are still allowed while an unclaimed specific
-range and `/dev/mem` mmap/read paths are refused.  The same booted regression
+range, the typed memory mapping and `/dev/mem` mmap/read paths are refused, as
+are a new or earlier `SHMCTL_PHYS` object over an unclaimed window, claims
+between the contained process and one that is not, a `MAP_PHYS` into the latter,
+and the same attempts by a child of the contained process.  The same booted regression
 exercises typed VirtIO-MMIO handle misuse: malformed boot records with stale
 zero generation or `REVOKED` flags are rejected, duplicate records trigger an
 all-or-nothing delegation failure, undersized queries fail without consuming
@@ -341,13 +378,14 @@ instead of skipping when that support is absent.
 The other userland `MAP_PHYS` allowlist entries are RT latency fixtures that map
 delegated goldfish-rtc MMIO, a kernel trace ring for measurement only, or the
 typed RISC-V IOMMU MMIO plus anonymous command/DDT/page-table pages used by
-`lkl-iommu-probe`, or, in `ipc-roundtrip`, read one frame of the test's own
-message back through the physical address `msg_readiov` reported, to check the
-walk named the right memory.  `pte-partial` takes two contiguous pages
-with an anonymous `MAP_PHYS` mapping as a physical window fixture, maps the
-frame a physical-address query reported to check it holds the expected bytes,
-and checks that a private ELF mapping of `MAP_PHYS` memory ending mid-page is
-refused.
+`lkl-iommu-probe`.  `capgate` maps RAM by physical address to check that it is
+refused.  `pte-partial` takes two contiguous pages with an anonymous `MAP_PHYS`
+mapping as a physical window fixture, maps the frame a physical-address query
+reported to check it holds the expected bytes, and checks that a private ELF
+mapping of `MAP_PHYS` memory ending mid-page is refused.  `kill-busy` maps one
+anonymous contiguous `MAP_PHYS` page, and maps the frame of one of its own pages
+by physical address, as two of the kinds of MAP it holds across an exec.  Both
+take the physical memory authority from the debug injector to name RAM.
 They are not service publication or LKL device-authority paths.
 
 Scope of the seal: it bounds an *already-authorized* domain from mapping *new*
@@ -381,8 +419,8 @@ The containment contract, in dependency order:
    typed ECAM/DBI handles from `/dev/virtio-mmio` before mapping host-bridge
    config/iATU registers, so those maps no longer self-claim from local hwinfo.
    Raw `/dev/mem` mmap/read/write
-   is sealed for contained callers, and contained callers cannot self-mint or
-   self-claim new hwres authority after the seal, while the remaining
+   is sealed for contained callers, and no new hwres authority can be created or
+   claimed after the seal by a contained caller or for one, while the remaining
    boot/loader roottask-internal `MAP_PHYS` exception is statically kept to
    cpiofs's read-only ramdisk helper and loader `MAP_SYSRAM` image ranges.
    pci-server's MSI-X table helper still
@@ -534,11 +572,32 @@ with an in-flight handler is rejected with `EAGAIN` rather than silently extendi
 an unbounded sender queue.  The per-message priority boost cannot shorten the
 in-flight handler, because it only applies once a worker receives a message.
 
-The head-of-line bound is therefore one worst-case in-flight dispatch handler
-plus one receiver that returns `EAGAIN`; additional LKL client load is pushed
-back to the caller.  RTMux still does not bound the active handler to a small
-constant: LKL executes arbitrary Linux kernel code against a real block/packet
-backend, so no fixed WCET is claimed for the LKL client path.
+lkl-fsd makes exceptions to this: as `close()` always has, `unlink()`,
+`rename()`, `readlink()`, `lstat()` and the stat of an open file wait for the
+request in flight. A caller does not expect `EAGAIN` from them, and a file
+replacement refused half way would leave its temporary file behind. While the
+spare receiver waits so, further senders queue in the channel until the request
+in flight and then the waiting one are done. Each of these is a filesystem
+operation that ends when the disk has served it.
+
+No request may wait for another client while it holds the lock, so lkl-fsd opens
+every file with `O_NONBLOCK`. It carries no data through a FIFO in the volume:
+`stat()` reports one, and an open of it for reading or writing is refused with
+`ENOTSUP`. A device node that nothing drives is refused the same way, since an
+`ENXIO` would send libc on to what the mount covers.
+
+For all other requests the head-of-line bound is therefore one worst-case
+in-flight dispatch handler plus one receiver that returns `EAGAIN`; additional
+LKL client load is pushed back to the caller.  A caller that repeats a refused
+request must pause between tries. The repeats, and the worker that refuses them,
+run at the caller's priority, and where that is above the priority of LKL's own
+threads a loop without a pause keeps the request in flight from finishing.
+RTMux still does not bound the active handler to a small constant: LKL executes
+arbitrary Linux kernel code against a real block/packet backend, so no fixed
+WCET is claimed for the LKL client path.
+
+lkl-fsd also enforces no file permissions. That it gives a file an open creates
+to the client's effective user and group is bookkeeping, not access control.
 
 Do not confuse this with the LKL-internal serialization lock (see the ABI
 Appendix "single serialized LKL entry" rule): that lock is released before a
@@ -931,7 +990,7 @@ recording stubs. These checks do not prove reset ordering or hardware completion
 personality archive) and exposes two entry modes:
 
 - `--boot-only`: start and stop the LKL kernel without mounting media.
-- `--serve-ext4 image mountpoint [-r]`: mount ext4 and serve it through an
+- `--serve-ext4 image mountpoint [-r] [--defer-writeback]`: mount ext4 and serve it through an
   RTMux I/O-service subtree.
 
 The served ext4 path opens the image read-write by default and mounts it `rw`;
@@ -943,6 +1002,21 @@ domain remains active in the same QEMU boot.
 RTMux block fd.  A separate Linux block-driver domain would need delegated
 MMIO/IRQ/DMA authority and its own latency, crash, and footprint gates; the
 current ext4 acceptance tests do not claim that path.
+
+The LKL virtio-blk device offers no FLUSH, and the library drops a request
+without data, which a FLUSH is. The LKL kernel therefore takes the disk for
+write-through, and the shared block backend makes it one: it calls `fsync()` on
+the RTMux block fd after each write request, which `dev-nvme` answers with an
+NVMe FLUSH, and completes the request with an I/O error if that fails. A block
+server that cannot sync fails every write, and the first such failure is logged.
+The price is a FLUSH for every write request. QEMU mode `lkl-fsd-flush` serves
+the mount with `--defer-writeback` (no periodic write-back, an hourly journal
+commit timer, no inode table initialization in the background), so that the
+timers write nothing; short memory or journal space still would. It checks that
+a copy onto the mount causes no FLUSH, also after 7 s, that a sync of the file
+and a `sync()` each do, that no FLUSH fails, and that the disk sees more after
+the guest's last reading, with the shutdown sweep run. `lkl-fsd-flush-fail` checks that a
+failed FLUSH is `EIO` to the client.
 
 ### lkl-fsd operation examples
 
@@ -1027,8 +1101,18 @@ the existing `/dev/text` console with guest `cp`.
 LKL host semaphores check their protected count directly and sleep briefly
 between polls, avoiding a lost pthread-condvar wake during `lkl_start_kernel()`
 startup.
-The I/O service implements open, read, write, readdir, stat, lseek, sync,
-and mount-flag/statvfs devctl by translating RTMux I/O messages to LKL syscalls.
+The I/O service implements open, unlink, rename, readlink, read, write, readdir,
+stat, lseek, sync, and mount-flag/statvfs devctl by translating RTMux I/O
+messages to LKL syscalls.  It creates files with the mode the client sends, which
+already has the client's umask applied, and gives a file an open creates to the
+client's effective user and group.
+`scripts/qemu-regress.sh --mode syscall-testing-disk` runs the conformance suite
+with ext4 mounted, including its rename cases, when `CONFIG_LKL_SERVERS=y` is set
+in the environment or in `.config`, and
+`--mode lkl-fsd-vi-reset` resets the machine through QMP right after `vi` has
+saved a file and again just before the rename of a second save: each time the
+next boot must read one whole version back. A reset is not a power cut: it keeps
+what the host had cached for the emulated disk (see `docs/vfs-contract.md`).
 The QEMU tree smoke mounts at `/fs/root`, matching the direct-server default.
 Every served filesystem also attaches read-only `/ctl`, `/stats`, and `/mounts`
 diagnostic files.

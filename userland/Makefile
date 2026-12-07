@@ -26,6 +26,7 @@ TOOLBOX = $(USR_BUILD)/toolbox
 TOOLBOX_SRCS = \
     utils/toolbox.c \
     utils/vi.c \
+    utils/vi-save.c \
     utils/sh.c \
     utils/sh-parse.c \
     utils/sh-scan.c \
@@ -75,6 +76,7 @@ TOOLBOX_BIN_APPLETS = \
     mount \
     mv \
     not \
+    nvmestat \
     printenv \
     printf \
     ps \

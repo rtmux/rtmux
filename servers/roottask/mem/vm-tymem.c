@@ -275,6 +275,7 @@ static int multi_restrict_create(const char *name,
                             if (!p) {
                                 kill_restrict(par);
                                 kill_restrict(new);
+                                kill_restrict(try);
                                 return ENOMEM;
                             }
                             p->next = NULL;
@@ -329,7 +330,9 @@ static int multi_restrict_create(const char *name,
 }
 
 
-/* Create a typed-memory object (delegates to the shared-memory path).
+/* Create a typed-memory object (delegates to the shared-memory path), with an
+ * empty range list: the list is the object's own and freed with it, so it must
+ * not start as the shared one of user memory.
  *
  * Parameters:
  *   obp   : object being created
@@ -338,14 +341,18 @@ static int multi_restrict_create(const char *name,
  */
 int tymem_create(path_object_t *obp, void *extra)
 {
-    return shmem_create(obp, extra);
+    int r = shmem_create(obp, extra);
+
+    obp->mem.mm.restriction = NULL;
+    return r;
 }
 
 
 /* Finalize a typed-memory object once it has no more references.
  *
  * Returns without freeing if references remain; otherwise frees the object's
- * name. Parameters:
+ * name and restriction list. Both live as long as the object: a mapping or a
+ * memory handle made from a descriptor outlives its close. Parameters:
  *   obp : typed-memory object
  * Return value: 0 if references remain, 1 if the object may be freed.
  */
@@ -358,8 +365,10 @@ int tymem_done(path_object_t *obp)
      * creation
      */
     if (obp->tymem.name) {
-        _sfree(obp->tymem.name, strlen(obp->tymem.name + 1));
+        _sfree(obp->tymem.name, strlen(obp->tymem.name) + 1);
     }
+    kill_restrict(obp->mem.mm.restriction);
+    obp->mem.mm.restriction = NULL;
 
     return 1;
 }
@@ -419,7 +428,8 @@ fail1:
 }
 
 
-/* Close a typed-memory object, freeing its restriction list and pmem.
+/* Close a descriptor of a typed-memory object, freeing the pmem of an object
+ * nothing maps.
  *
  * Parameters:
  *   obp : typed-memory object to close
@@ -427,7 +437,6 @@ fail1:
 void vm_tymem_close(path_object_t *obp)
 {
     memobj_lock(obp);
-    kill_restrict(obp->mem.mm.restriction);
     (void) shmem_done(obp); /* Free up pmem list if possible */
     memobj_unlock(obp);
 }
@@ -480,10 +489,8 @@ struct pa_quantum *tymem_rdb_alloc(path_object_t *obp,
             }
             if ((r = hwres_proc_interface(&req, 1, HWRES_REQ_CLAIM)) == EOK) {
                 pq = pa_alloc_fake(req.start, size);
-                if (!pq) {
-                    pthread_mutex_unlock(&tymem_lock);
+                if (!pq)
                     goto fail2;
-                }
                 pq->u.inuse.next = NULL;
                 pq->flags |= PAQ_FLAG_RDB;
                 *owner = pq;

@@ -1482,13 +1482,21 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
         ret_val = nbytes = _syspage_ptr->total_size;
         break;
 
-    case DEVCTL_PROC_INFO:
+    case DEVCTL_PROC_INFO: {
+        pid_t sid = 0, pgrp = 0;
+
         if (debug_process_call(RTMUX_DEBUG_PROCESS_INFO, ocb->pid, 0,
                                (union rtmux_debug_data *) &ioctl->info) == -1) {
             return errno;
         }
+
+        /* The session and the group are roottask's, not the kernel's. */
+        root_process_ids(ocb->pid, &sid, &pgrp);
+        ioctl->info.sid = sid;
+        ioctl->info.pgrp = pgrp;
         nbytes = (int) sizeof ioctl->info;
         break;
+    }
 
     case DEVCTL_PROC_FREEZETHREAD:
         if (debug_process_call(RTMUX_DEBUG_FREEZE, ocb->pid, ioctl->tid, 0) ==
@@ -1783,11 +1791,11 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
 
         case DEVCTL_PROC_MAPDEBUG: {
             size_t space;
-            if (proc_rlock_adp(ocb->pid) == -1) {
-                return proc_error(ENXIO, lock_pid);
-            }
             if ((unsigned) msg->i.nbytes <= offsetof(procfs_debuginfo, path)) {
                 return proc_error(EINVAL, lock_pid);
+            }
+            if (proc_rlock_adp(ocb->pid) == -1) {
+                return proc_error(ENXIO, lock_pid);
             }
             space =
                 min(ctp->msg_max_size - sizeof(*msg), (size_t) msg->i.nbytes);

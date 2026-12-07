@@ -133,6 +133,21 @@ ssize_t romfs_readi(const struct romfs_dinode *dip,
                     void *dst,
                     uint64_t off,
                     size_t n);
-uint32_t romfs_namei(const char *path);
+
+/* Whether the caller may search the directory dir: 0, or the errno that ends
+ * the lookup.
+ */
+typedef int (*romfs_search_t)(const struct romfs_dinode *dir, void *arg);
+
+/* Resolve path from the root directory, asking search (when not NULL) before
+ * each directory is looked into.
+ *
+ * Returns 0 with the inode number in *inump, ENOENT when there is no such path,
+ * or the errno search returned.
+ */
+int romfs_namei(const char *path,
+                romfs_search_t search,
+                void *arg,
+                uint32_t *inump);
 
 #endif /* _ROMFS_FS_H */

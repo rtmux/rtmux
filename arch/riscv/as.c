@@ -46,10 +46,12 @@ void as_switch(process_t *actprp, process_t **pactprp)
          * tlb_flush_harts (arch/riscv/cpu-pte.c) after its PTE stores.
          */
         __atomic_store_n(&get_pcpu()->pc_as_next, actprp, __ATOMIC_RELAXED);
+        __atomic_store_n(&get_pcpu()->pc_as_adp_next, adp, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         w_satp(satp);
         sfence_vma();
         *pactprp = actprp;
+        __atomic_store_n(&get_pcpu()->pc_as_adp, adp, __ATOMIC_RELAXED);
 
         /* The message-passing and kernel_exit callers rely on the enable; trace
          * emitters switch address space from inside the trap dispatch.

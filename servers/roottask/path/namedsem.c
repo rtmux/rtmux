@@ -85,7 +85,7 @@ static sem_mount_t Mount;
 
 static int sem_client_info(ioserv_context_t *ctp, struct _client_info *info)
 {
-    return connect_client_info(ctp->info.scoid, info, NGROUPS_MAX);
+    return ioserv_client_info(ctp, info, NGROUPS_MAX);
 }
 
 static int sem_check_access(const sem_attr_t *attr,

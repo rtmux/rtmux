@@ -34,17 +34,17 @@ static dev_t mem_devno, shmem_devno, tymem_devno;
 static int tymem_handle;
 
 struct mem_ocb {
-    uint64_t pos;
+    _Atomic uint64_t pos;
     int ioflag;
     int tflags; /* for typed memory objects */
     path_object_t *object;
 };
 
-static int mode_check_access(mode_t mode,
-                             uid_t uid,
-                             gid_t gid,
-                             mode_t check,
-                             const struct _client_info *info)
+int mode_check_access(mode_t mode,
+                      uid_t uid,
+                      gid_t gid,
+                      mode_t check,
+                      const struct _client_info *info)
 {
     mode_t allowed;
 
@@ -95,6 +95,125 @@ static void mem_flock_release(path_object_t *obj, pid_t pid);
 static void mem_flock_wake(path_object_t *obj);
 static void mem_flock_purge(int scoid, int coid);
 
+#ifdef CONFIG_DEBUG_INJECT
+/* The stage (PGRP_WRITE_FAIL_*) at which the next growing write fails, or 0,
+ * and the stage the last write that took an arm failed at (_PROC_JOBCTL_DEBUG,
+ * PGRP_DEBUG_WRITE_FAIL).
+ */
+static _Atomic int write_fail_armed;
+static _Atomic int write_fail_taken;
+
+int mem_write_fail_arm(int stage)
+{
+    if (stage < -PGRP_WRITE_FAIL_DEST || stage > PGRP_WRITE_FAIL_DEST)
+        return EINVAL;
+    if (stage < 0)
+        return atomic_load(&write_fail_taken) == -stage ? EOK : EBUSY;
+    atomic_store(&write_fail_taken, 0);
+    atomic_store(&write_fail_armed, stage);
+    return EOK;
+}
+
+bool mem_write_fails(int stage)
+{
+    int armed = stage;
+
+    if (!atomic_compare_exchange_strong(&write_fail_armed, &armed, 0))
+        return false;
+    atomic_store(&write_fail_taken, stage);
+    return true;
+}
+#endif
+
+/* A write of nbytes at pos that grows obp: reserve, copy, then publish. The
+ * data is copied from the client into a buffer of roottask's own first, so a
+ * failed client transfer cannot change the object. Reserve backing, map and
+ * copy the destination before publishing the new EOF under the object lock. The
+ * caller holds no lock.
+ *
+ * Returns EOK or an errno.
+ */
+static int mem_write_grow(ioserv_context_t *ctp,
+                          const ioserv_msg_t *msg,
+                          path_object_t *obp,
+                          uint64_t *pos,
+                          struct mem_ocb *append_ocb,
+                          size_t nbytes,
+                          size_t skip,
+                          int combined)
+{
+    uint64_t oldsize;
+    bool reserved = false;
+    size_t mapped = 0;
+    void *addr = NULL;
+    void *buf;
+    int status;
+
+    buf = mem_write_fails(PGRP_WRITE_FAIL_RESERVE) ? NULL : malloc(nbytes);
+    if (!buf)
+        return ENOMEM;
+
+    /* A test can hold a growing write here, reserved and not yet copied. */
+    proc_pgrp_window(PGRP_WINDOW_WRITE_RESERVED);
+    if (combined) {
+        memcpy(buf, (const char *) msg + skip, nbytes);
+        status = (int) nbytes;
+    } else {
+        status = ioserv_msgread(ctp, buf, (int) nbytes, (int) skip);
+    }
+    if (status != -1 && mem_write_fails(PGRP_WRITE_FAIL_COPY)) {
+        status = -1;
+        errno = EFAULT;
+    }
+    if (status == -1 || (size_t) status != nbytes) {
+        status = status == -1 ? errno : EIO;
+        free(buf);
+        return status;
+    }
+
+    if (proc_thread_pool_reserve() != 0) {
+        free(buf);
+        return EAGAIN;
+    }
+    process_bind(ROOTTASK_PID);
+    proc_wlock_adp(ROOTTASK_PID);
+    proc_mux_lock(&obp->mem.mm.mux);
+    oldsize = (uint64_t) obp->mem.mm.size;
+    if (append_ocb)
+        *pos = oldsize;
+    status = EOK;
+    if (*pos > MEM_WRITE_END_MAX || nbytes > MEM_WRITE_END_MAX - *pos) {
+        status = EFBIG;
+    } else if (*pos + nbytes > oldsize) {
+        status = vm_write_reserve(obp, (size_t) (*pos + nbytes));
+        reserved = status == EOK;
+    }
+    if (status == EOK)
+        status = root_vm_ops.mmap(ROOTTASK_PID, roottask_prp, 0, nbytes,
+                                  PROT_READ | PROT_WRITE, MAP_SHARED, obp, *pos,
+                                  0, nbytes, NOFD, &addr, &mapped);
+    if (status == EOK)
+        memcpy(addr, buf, nbytes);
+    if (reserved)
+        vm_write_finish(obp, status == EOK);
+    if (status == EOK && append_ocb)
+        append_ocb->pos = *pos + nbytes;
+    if (status == EOK)
+        (void) root_vm_ops.munmap(ROOTTASK_PID, roottask_prp, (uintptr_t) addr,
+                                  mapped, 0);
+    proc_mux_unlock(&obp->mem.mm.mux);
+    proc_unlock_adp(ROOTTASK_PID);
+    process_bind(0);
+    proc_thread_pool_reserve_done();
+    free(buf);
+
+    /* The clients of the existing mappings see the new pages before the writer
+     * is answered.
+     */
+    vm_grow_drain(obp);
+    return status;
+}
+
 static int mem_read_write(ioserv_context_t *ctp,
                           ioserv_msg_t *msg,
                           struct mem_ocb *ocb)
@@ -108,10 +227,9 @@ static int mem_read_write(ioserv_context_t *ctp,
     size_t skip;
     unsigned xtype;
     int writing = msg->type == _IO_WRITE;
+    bool append = false;
     int combined;
     int client_locked = 0;
-    int grown = 0;
-    struct vm_growth growth;
 
     if (!ocb) {
         nbytes = 0;
@@ -143,9 +261,8 @@ static int mem_read_write(ioserv_context_t *ctp,
     obp = ocb->object;
     switch (xtype & _IO_XTYPE_MASK) {
     case _IO_XTYPE_NONE:
-        offset = writing && (ocb->ioflag & O_APPEND) && obp
-                     ? (uint64_t) OBJECT_SIZE(obp)
-                     : ocb->pos;
+        append = writing && (ocb->ioflag & O_APPEND) && obp;
+        offset = append ? 0 : ocb->pos;
         pos = &offset;
         break;
     case _IO_XTYPE_OFFSET: {
@@ -188,6 +305,20 @@ static int mem_read_write(ioserv_context_t *ctp,
         (*pos > MEM_WRITE_END_MAX || nbytes > MEM_WRITE_END_MAX - *pos))
         return EFBIG;
 
+    /* Reading or writing an object over physical memory is naming it. Only a
+     * contained caller has a rule to pass, and nobody else waits here for the
+     * object, which a write that is still making its mappings holds.
+     */
+    if (obp && root_proc(ctp->info.pid)->phys_contained) {
+        int status;
+
+        memobj_lock(obp);
+        status = contained_object_ok(ctp->info.pid, obp);
+        memobj_unlock(obp);
+        if (status != EOK)
+            return status;
+    }
+
     proc = roottask_prp;
     size = obp ? (size_t) OBJECT_SIZE(obp) : UINT_MAX;
     if (!obp) {
@@ -201,22 +332,22 @@ static int mem_read_write(ioserv_context_t *ctp,
         }
     }
     if (obp && writing) {
-        /* Every write bumps the write generation, a growing one under the same
-         * lock as its growth, so a failed write's undo sees any writer that
-         * came after it.
-         */
-        int status = vm_grow(obp, *pos + nbytes, &growth);
+        if (append || *pos + nbytes > (uint64_t) size) {
+            int status;
 
-        if (status != EOK)
-            return status;
-        grown = growth.to > growth.from;
-        size = (size_t) growth.to;
+        grow:
+            status = mem_write_grow(ctp, msg, obp, pos, append ? ocb : NULL,
+                                    nbytes, skip, combined);
 
-        /* A test can hold a growing write here, before its copy, so that
-         * another write lands in the grown range first.
+            if (status != EOK)
+                return status;
+            goto written;
+        }
+
+        /* Another growth may still be having its mappings made, and the client
+         * is answered next.
          */
-        if (grown)
-            proc_pgrp_window(PGRP_WINDOW_WRITE_GROWN);
+        vm_grow_drain(obp);
     }
     if (*pos > size || nbytes > size - *pos) {
         if (*pos >= size) {
@@ -230,11 +361,18 @@ static int mem_read_write(ioserv_context_t *ctp,
         int status, err;
         int flags;
 
+        if (!obp) {
+            status = phys_map_allowed(ctp->info.pid, *pos, nbytes);
+            if (status != EOK) {
+                proc_unlock_adp(ctp->info.pid);
+                return status;
+            }
+        }
+        if (obp)
+            proc_pgrp_window(PGRP_WINDOW_IO_SIZED);
         if (proc_thread_pool_reserve() != 0) {
             if (client_locked)
                 proc_unlock_adp(ctp->info.pid);
-            if (grown)
-                vm_undo_grow(obp, &growth);
             return EAGAIN;
         }
         process_bind(ROOTTASK_PID);
@@ -243,25 +381,48 @@ static int mem_read_write(ioserv_context_t *ctp,
         flags = MAP_SHARED;
         if (obp) {
             proc_mux_lock(&obp->mem.mm.mux);
+
+            /* A truncate since the size was read makes this write a growing one
+             * after all.
+             */
+            if (writing && *pos + nbytes > (uint64_t) obp->mem.mm.size) {
+                proc_mux_unlock(&obp->mem.mm.mux);
+                proc_unlock_adp(ROOTTASK_PID);
+                process_bind(0);
+                proc_thread_pool_reserve_done();
+                goto grow;
+            }
+            if (!writing) {
+                size = (size_t) obp->mem.mm.size;
+                if (*pos >= size) {
+                    proc_mux_unlock(&obp->mem.mm.mux);
+                    proc_unlock_adp(ROOTTASK_PID);
+                    process_bind(0);
+                    proc_thread_pool_reserve_done();
+                    nbytes = 0;
+                    goto ok;
+                }
+                nbytes = min(nbytes, size - *pos);
+            }
         } else {
             flags |= MAP_PHYS;
         }
         status = root_vm_ops.mmap(ROOTTASK_PID, proc, 0, nbytes,
                                   PROT_READ | PROT_WRITE, flags, obp, *pos, 0,
                                   nbytes, NOFD, &addr, &size);
-        if (obp)
-            proc_mux_unlock(&obp->mem.mm.mux);
-        proc_unlock_adp(ROOTTASK_PID);
         if (status != EOK) {
+            if (obp)
+                proc_mux_unlock(&obp->mem.mm.mux);
+            proc_unlock_adp(ROOTTASK_PID);
             process_bind(0);
             proc_thread_pool_reserve_done();
             if (client_locked)
                 proc_unlock_adp(ctp->info.pid);
-            if (grown)
-                vm_undo_grow(obp, &growth);
             return status;
         }
 
+        if (!obp)
+            proc_unlock_adp(ROOTTASK_PID);
         SETIOV(ctp->iov + 0, addr, nbytes);
 
         if (msg->type == _IO_READ) {
@@ -274,9 +435,12 @@ static int mem_read_write(ioserv_context_t *ctp,
         }
         err = errno;
 
-        proc_wlock_adp(ROOTTASK_PID);
+        if (!obp)
+            proc_wlock_adp(ROOTTASK_PID);
         (void) root_vm_ops.munmap(ROOTTASK_PID, proc, (uintptr_t) addr, size,
                                   0);
+        if (obp)
+            proc_mux_unlock(&obp->mem.mm.mux);
         proc_unlock_adp(ROOTTASK_PID);
 
         if (status == -1 || (writing && (size_t) status != nbytes)) {
@@ -284,24 +448,23 @@ static int mem_read_write(ioserv_context_t *ctp,
             proc_thread_pool_reserve_done();
             if (client_locked)
                 proc_unlock_adp(ctp->info.pid);
-            if (grown)
-                vm_undo_grow(obp, &growth);
             return status == -1 ? err : EIO;
         }
 
         if (!writing)
             nbytes = (size_t) status;
-        *pos += nbytes;
-        if ((xtype & _IO_XTYPE_MASK) == _IO_XTYPE_NONE)
-            ocb->pos = *pos;
-        if (obp && msg->type == _IO_WRITE) {
-            obp->mem.pm.mtime = time(0);
-        }
         process_bind(0);
         proc_thread_pool_reserve_done();
     }
     if (client_locked)
         proc_unlock_adp(ctp->info.pid);
+
+written:
+    *pos += nbytes;
+    if ((xtype & _IO_XTYPE_MASK) == _IO_XTYPE_NONE && !append)
+        ocb->pos = *pos;
+    if (obp && writing)
+        obp->mem.pm.mtime = time(0);
 
 ok:
     _IO_SET_READ_NBYTES(ctp, nbytes);
@@ -591,7 +754,7 @@ static int mem_space(ioserv_context_t *ctp, io_space_t *msg, void *vocb)
             /* vm_resize's rule: a special object keeps its size. */
             if (obj->mem.mm.flags & MM_SHMEM_SPECIAL)
                 return EINVAL;
-            status = vm_grow(obj, end, NULL);
+            status = vm_grow(obj, end);
             if (status != EOK) {
                 return status;
             }
@@ -629,7 +792,7 @@ static int mem_change_attr(ioserv_context_t *ctp, ioserv_msg_t *msg, void *vocb)
         (!S_ISNAM(obp->mem.pm.mode) && !S_ISREG(obp->mem.pm.mode))) {
         return IOSERV_DEFAULT;
     }
-    ret = connect_client_info(ctp->info.scoid, &info, NGROUPS_MAX);
+    ret = ioserv_client_info(ctp, &info, NGROUPS_MAX);
     if (ret != EOK)
         return ret;
 
@@ -1291,34 +1454,63 @@ int devmem_check_perm(ioserv_context_t *ctp,
     struct _client_info info;
     int ret;
 
-    if ((ret = connect_client_info(ctp->info.scoid, &info, NGROUPS_MAX)) != EOK)
+    if ((ret = ioserv_client_info(ctp, &info, NGROUPS_MAX)) != EOK)
         return ret;
 
     return mode_check_access(mode, uid, gid, check, &info);
 }
 
 
-int mem_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
+int mem_new_owner(ioserv_context_t *ctp,
+                  const io_open_t *msg,
+                  struct path_info *pm)
+{
+    struct _client_info info;
+    int ret = ioserv_client_info(ctp, &info, 0);
+
+    if (ret != EOK)
+        return ret;
+    pm->uid = info.cred.euid;
+    pm->gid = info.cred.egid;
+    pm->mode = ((msg->connect.file_type == _FTYPE_SHMEM) ? S_IFNAM : S_IFREG) |
+               (msg->connect.mode & ~(unsigned) S_IFMT);
+    return EOK;
+}
+
+/* Open handle. made: this open created the object, so it is not held to the
+ * mode it gave it.
+ */
+static int open_object(ioserv_context_t *ctp,
+                       io_open_t *msg,
+                       void *handle,
+                       int made)
 {
     path_object_t *object = handle;
     struct mem_ocb *ocb;
 
     if (object) {
-        /* Only set the ownership the first time around  */
-        if ((msg->connect.ioflag & O_CREAT) && !object->mem.pm.mode) {
-            struct _client_info info;
-            connect_client_info(ctp->info.scoid, &info, 0);
-            object->mem.pm.uid = info.cred.euid;
-            object->mem.pm.gid = info.cred.egid;
-            object->mem.pm.mode =
-                ((msg->connect.file_type == _FTYPE_SHMEM) ? S_IFNAM : S_IFREG) |
-                (msg->connect.mode & ~(unsigned) S_IFMT);
+        /* Only set the ownership the first time around. A shared memory object
+         * has its owner from the attach on.
+         */
+        if (made) {
+            /* Test hook: an open that fails after it made its object, as
+             * ioserv_open_bind() below can.
+             */
+            if (path_debug_hold(msg->connect.path, "rtmux-create-fail-"))
+                return ENOMEM;
+        } else if ((msg->connect.ioflag & O_CREAT) && !object->mem.pm.mode) {
+            int ret = mem_new_owner(ctp, msg, &object->mem.pm);
+
+            if (ret != EOK)
+                return ret;
             /* Only check perms on things which we have set permission on ... */
         } else if (object->mem.pm.mode != 0) {
             mode_t check = 0;
             int ret;
             check |= (msg->connect.ioflag & _IO_FLAG_RD) ? S_IRUSR : 0;
-            check |= (msg->connect.ioflag & _IO_FLAG_WR) ? S_IWUSR : 0;
+            /* O_TRUNC is write intent, as the other filesystems have it. */
+            check |=
+                (msg->connect.ioflag & (_IO_FLAG_WR | O_TRUNC)) ? S_IWUSR : 0;
             ret = 0;
             if (check != 0) {
                 ret = devmem_check_perm(ctp, object->mem.pm.mode,
@@ -1330,7 +1522,10 @@ int mem_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
             }
         }
 
-        if ((msg->connect.ioflag & O_TRUNC) && OBJECT_SIZE(object)) {
+        /* An object just made has nothing to cut, only what another open of it
+         * has put there since.
+         */
+        if (!made && (msg->connect.ioflag & O_TRUNC) && OBJECT_SIZE(object)) {
             int status;
 
             status = root_vm_ops.resize(object, 0);
@@ -1358,6 +1553,17 @@ int mem_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
     }
 
     return EOK;
+}
+
+int mem_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
+{
+    (void) extra;
+    return open_object(ctp, msg, handle, 0);
+}
+
+int mem_open_made(ioserv_context_t *ctp, io_open_t *msg, path_object_t *obp)
+{
+    return open_object(ctp, msg, obp, 1);
 }
 
 
@@ -1494,7 +1700,7 @@ int tymem_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
     return EOK;
 
 fail3:
-    vm_tymem_close(ocb->object);
+    (void) object_done(ocb->object);
 
 fail2:
     _sfree(ocb, sizeof(*ocb));
@@ -1537,6 +1743,14 @@ int devmem_check(const ioserv_ops_t *funcs,
 {
     struct mem_ocb *ocb = handle;
 
+    if (funcs != &tymem_io_funcs && funcs != &mem_io_funcs) {
+        /* not "/dev/mem", "/dev/shmem/..." or typed memory */
+        return -1;
+    }
+    /* The /dev/shmem and /dev/tymem directories have no object to map. */
+    if (!ocb) {
+        return ENODEV;
+    }
     if (funcs == &tymem_io_funcs) {
         /* Typed memory */
         if (msg) {
@@ -1553,15 +1767,21 @@ int devmem_check(const ioserv_ops_t *funcs,
             }
             msg->i.flags |= flags;
         }
-    } else if (funcs != &mem_io_funcs) {
-        /* not "/dev/mem" or "/dev/shmem/..." */
-        return -1;
     }
     *pobp = ocb->object;
 
     if (msg) {
         if ((ocb->ioflag & _IO_FLAG_RD) == 0) {
             return EACCES;
+        }
+
+        /* The offset of a /dev/mem mapping is a physical address, which only a
+         * shared mapping can name. Any other kind would be made over anonymous
+         * memory, with that offset taken as one into it.
+         */
+        if (funcs == &mem_io_funcs && !*pobp &&
+            (msg->i.flags & MAP_TYPE) != MAP_SHARED) {
+            return EINVAL;
         }
         if ((msg->i.flags & MAP_TYPE) == MAP_SHARED) {
             if ((ocb->ioflag & _IO_FLAG_WR) == 0) {

@@ -12,6 +12,13 @@
 #include <stdint.h>
 #include <stdatomic.h>
 
+/* The host tools and roottask also build the table, without the kernel
+ * configuration.
+ */
+#ifdef KERNEL_INTERNAL
+#include <generated/autoconf.h>
+#endif
+
 #ifndef EOK
 #define EOK 0
 #endif
@@ -20,6 +27,15 @@
 #define RTMUX_CAP_SLOT_MASK 0xffffffffULL
 #define RTMUX_CAP_GEN_MAX UINT32_MAX
 #define RTMUX_CAP_TRANSFER_MAX 4U
+
+/* Walks over many tables that may revoke one object's caps at once, one per
+ * sweeper (a hart, in the kernel): see rtmux_cap_sweep_begin().
+ */
+#ifdef KERNEL_INTERNAL
+#define RTMUX_CAP_SWEEPERS CONFIG_PROCESSORS_MAX
+#else
+#define RTMUX_CAP_SWEEPERS 8
+#endif
 
 typedef uint64_t rtmux_cap_t;
 
@@ -253,6 +269,18 @@ bool rtmux_cap_has_object_typed(rtmux_cap_table_t *table,
                                 uint32_t rights,
                                 uint8_t obj_type);
 int rtmux_cap_revoke_object(rtmux_cap_table_t *table, const void *object);
+
+/* A revocation of every cap naming object, in table after table, is atomic per
+ * table only: a transfer could copy a cap from a table not yet visited into one
+ * already done. From rtmux_cap_sweep_begin() to rtmux_cap_sweep_end() every
+ * transfer of a cap naming object fails with ESTALE, as if the walk had reached
+ * its source first. Each sweeper runs one walk at a time.
+ *
+ * Return value: EOK; EINVAL for a bad sweeper or no object; EBUSY when the
+ * sweeper has a walk under way.
+ */
+int rtmux_cap_sweep_begin(unsigned sweeper, const void *object);
+void rtmux_cap_sweep_end(unsigned sweeper);
 int rtmux_cap_revoke_object_context(rtmux_cap_table_t *table,
                                     const void *object,
                                     uint64_t context);

@@ -7,6 +7,7 @@
 
 #include <core/globals.h>
 #include "reply-client.h"
+#include "request-current.h"
 #include <unistd.h>
 #include <user-slice.h>
 
@@ -81,9 +82,10 @@ static uint64_t keydata_pool[2] = {0x9e3779b97f4a7c15ULL,
                                    0xbf58476d1ce4e5b9ULL};
 static uint64_t keydata_ctr;
 
-/* Draw a fresh nonzero 64-bit per-thread secret. Parameters:
+/* Draw a fresh 64-bit value for a per-thread secret; msg_key_data keeps its
+ * high bits. Parameters:
  *   salt : caller-specific bits mixed into the sample
- * Return value: the secret.
+ * Return value: the value.
  */
 uint64_t keydata_draw(uintptr_t salt)
 {
@@ -106,7 +108,7 @@ uint64_t keydata_draw(uintptr_t salt)
     __atomic_store_n(&keydata_pool[0], siphash24(smp, sizeof smp, s1, s0),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&keydata_pool[1], out ^ s0, __ATOMIC_RELAXED);
-    return out ? out : 1;
+    return out;
 }
 
 /* Mix the current cycle count into the pool; called on every keydata kcall so
@@ -118,9 +120,9 @@ void keydata_stir(void)
                        __ATOMIC_RELAXED);
 }
 
-/* Compute the 32-bit wire key for a message under a thread's 64-bit secret. The
- * tag is SipHash-2-4 keyed by (secret, boot-wide pool half), truncated to 32
- * bits and never 0. Parameters:
+/* Compute the 32-bit wire key for a message under a thread's secret. The tag is
+ * SipHash-2-4 keyed by (secret, boot-wide pool half), truncated to 32 bits and
+ * never 0. Parameters:
  *   buf, n : the message bytes (a kernel copy)
  *   secret : the thread's secret
  * Return value: the key.
@@ -178,9 +180,23 @@ void rdecl get_rcvinfo_for(const thread_t *rcv,
             rep->flags |= RTMUX_MI_ENDIAN_DIFF;
         }
     } else {
-        rep->srcnd = cop->un.lcl.nd;
+        /* A network connection belongs to the remote IPC service, but a local
+         * thread forwarding an operation on one is in the process of the server
+         * it connects to: the sender is that thread's process. It is on this
+         * node, and the union holds the remote view, where the local node's
+         * place is part of the remote credential pointer.
+         *
+         * Elsewhere the sender thread is in the client's process. Read that
+         * once: a client's last drop clears it at any moment, even while a
+         * sender with no reference of its own (a notification) is here.
+         */
+        bool netcon = (cop->flags & COF_NETCON) != 0;
+        process_t *client =
+            netcon ? NULL : __atomic_load_n(&cop->process, __ATOMIC_ACQUIRE);
+
+        rep->srcnd = netcon ? RTMUX_LOCAL_NODE : cop->un.lcl.nd;
         rep->nd = RTMUX_LOCAL_NODE;
-        rep->pid = cop->process->pid;
+        rep->pid = client ? client->pid : thp->process->pid;
         rep->flags = 0;
     }
     {
@@ -488,29 +504,100 @@ done:
 }
 
 
-/* Take a vthread off the queue of cop's channel, the send queue or the reply
- * queue by its state, under the channel's lock. The channel is read once: a
- * channel destroy clears cop->channel at any moment, after it has drained both
- * queues, so a vthread found without a channel is on neither.
+static pril_t *send_loan_entry(pril_t *p)
+{
+    if (TYPE_MASK(p->type) == TYPE_THREAD || TYPE_MASK(p->type) == TYPE_VTHREAD)
+        return &((thread_t *) p)->send_loan;
+    return &((notification_t *) p)->send_loan;
+}
+
+void rdecl channel_send_add_locked(channel_t *chp, void *entry)
+{
+    pril_t *p = entry;
+
+    pril_add(&chp->send_queue, p);
+    if (channel_tracks_loans(chp)) {
+        pril_t *loan = send_loan_entry(p);
+        unsigned notify = TYPE_MASK(p->type) == TYPE_THREAD
+                              ? msg_client_notify_prio(entry)
+                              : 0;
+
+        loan->priority = notify ? (uint8_t) notify : p->priority;
+        loan->type = notify ? TYPE_FORWARDED_LOAN
+                            : TYPE_SEND_LOAN | (p->type & TYPE_FLAG_FIRST);
+        pril_add(notify ? &chp->forwarded_loans : &chp->ordinary_loans, loan);
+    }
+}
+
+void rdecl channel_send_rem_locked(channel_t *chp, void *entry)
+{
+    if (channel_tracks_loans(chp)) {
+        pril_t *loan = send_loan_entry(entry);
+
+        pril_rem(TYPE_MASK(loan->type) == TYPE_FORWARDED_LOAN
+                     ? &chp->forwarded_loans
+                     : &chp->ordinary_loans,
+                 loan);
+        loan->type = 0;
+    }
+    pril_rem(&chp->send_queue, entry);
+}
+
+/* End a virtual thread's send on cop: take it off the queue it is on and stop
+ * it. A reply, an error and a channel destroy can each try from another hart,
+ * as can force_ready(), so the send is looked at and taken in one hold of its
+ * channel's lock, where force_ready() does the same: one of them ends it and
+ * the others find it gone. queued also ends a send not yet received, as a
+ * destroy does.
+ *
+ * Returns EOK; ESRCH when the send is no longer waiting on cop; or EAGAIN while
+ * another path holds it claimed (MSG_DELIVERY) or has not finished making it
+ * (WAIT_PENDING), both for one kernel entry of that path at most.
  */
-static void remote_ipc_unqueue(connect_t *cop, thread_t *thp)
+static int remote_ipc_end(connect_t *cop, thread_t *thp, bool queued)
 {
     channel_t *chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
 
-    if (!chp)
-        return;
-    inject_remote_reach(REMOTE_SEND_UNQUEUE);
-    kspinlock_lock(&chp->lock);
-    switch (thp->state) {
-    case STATE_SEND:
-    case STATE_NET_SEND:
-        pril_rem(&chp->send_queue, thp);
-        break;
-    default:
-        LINKPRIL_REM(thp);
-        break;
+    if (!chp) {
+        /* No queue and no lock left: taking blocked_on decides, as it does in
+         * force_ready().
+         */
+        void *expected = cop;
+
+        if (!__atomic_compare_exchange_n(&thp->blocked_on, &expected, NULL,
+                                         false, __ATOMIC_ACQ_REL,
+                                         __ATOMIC_ACQUIRE))
+            return ESRCH;
+    } else {
+        kspinlock_lock(&chp->lock);
+        if (thp->blocked_on != cop || (thp->state != STATE_REPLY &&
+                                       !(queued && thp->state == STATE_SEND))) {
+            kspinlock_unlock(&chp->lock);
+            return ESRCH;
+        }
+        if (thp->internal_flags &
+            (RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_WAIT_PENDING)) {
+            kspinlock_unlock(&chp->lock);
+            return EAGAIN;
+        }
+        inject_remote_reach(REMOTE_SEND_UNQUEUE);
+        if (thp->state == STATE_SEND)
+            channel_send_rem_locked(chp, thp);
+        else
+            LINKPRIL_REM(thp);
+        thp->blocked_on = NULL;
     }
-    kspinlock_unlock(&chp->lock);
+    IPC_BLK(thp);
+    if (thp->args.ms.server != 0) {
+        thp->args.ms.server->client = 0;
+        thp->args.ms.server = 0;
+    }
+    thp->state = STATE_STOPPED;
+    if (chp)
+        kspinlock_unlock(&chp->lock);
+    snap_time(&thp->timestamp_last_block, 0);
+    _TRACE_TH_EMIT_STATE(thp, STOPPED);
+    return EOK;
 }
 
 /* Forward a kernel message operation to the remote IPC service.
@@ -529,32 +616,29 @@ static void remote_ipc_unqueue(connect_t *cop, thread_t *thp)
  * Return value: cop for __KSYS_MSG_CURRENT, otherwise NULL (with an errno
  *               set on the active thread on failure).
  */
-connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
-                                 unsigned vtid,
-                                 connect_t *cop,
-                                 thread_t *thp)
+static connect_t *remote_ipc_send_on(channel_t *service,
+                                     kcall_args_t *kap,
+                                     unsigned vtid,
+                                     connect_t *cop,
+                                     thread_t *thp)
 {
     thread_t *act = get_active_thread(get_cpunum());
     int type = (int) KTYPE(act);
     int status;
     unsigned prio;
 
-    if (!remote_ipc.chp) {
+    if (!service) {
         /* The remote IPC service is either dead or never started. For the dead
          * case, repair vthreads.
          */
         if (type == __KSYS_CHANNEL_DESTROY) {
-            if (thp->args.ms.server != 0) {
-                thp->args.ms.server->client = 0;
-                thp->args.ms.server = 0;
-            }
-            remote_ipc_unqueue(cop, thp);
-            thp->state = STATE_STOPPED;
-            snap_time(&thp->timestamp_last_block, 0);
-
-            _TRACE_TH_EMIT_STATE(thp, STOPPED);
+            /* Ended here or by another path, the drain reads the queue again.
+             */
+            (void) remote_ipc_end(cop, thp, true);
+            KCALL_RESTART(act);
+        } else {
+            kcall_err(act, EREMOTE);
         }
-        kcall_err(act, EREMOTE);
         return NULL;
     }
 
@@ -570,6 +654,17 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
         break;
 
     default:
+        /* A hand-off to a waiting receiver readies it before the send names the
+         * connection it is blocked on, so the receiver can answer from another
+         * hart first. Wait for the send to be whole, as a reply to a local
+         * client does.
+         */
+        if (thp->internal_flags & RTMUX_ITF_WAIT_PENDING) {
+            inject_remote_reach(REMOTE_REPLY_AWAIT);
+            while (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
+                __asm__ volatile("" ::: "memory");
+        }
+        cpu_smp_mb();
         if (thp->state != STATE_REPLY || thp->blocked_on != cop) {
             kcall_err(act, ESRCH);
             return NULL;
@@ -577,11 +672,13 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
     }
 
     act->args.ms.rparts = 0;
+    act->args.ms.dstmsglen = 0;
 
     switch (type) {
     case __KSYS_MSG_READV:
         act->args.ms.srcmsglen =
             (uint32_t) xferlen(act, kap->msg_readv.rmsg, kap->msg_readv.rparts);
+        act->args.ms.dstmsglen = act->args.ms.srcmsglen;
         act->args.ms.rmsg = kap->msg_readv.rmsg;
         act->args.ms.rparts = kap->msg_readv.rparts;
         act->args.ms.sparts = 0;
@@ -638,23 +735,44 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
     }
 
     if (type == __KSYS_MSG_REPLYV || type == __KSYS_MSG_ERROR) {
-        inject_remote_reach(REMOTE_SEND_ENDS);
-        if (thp->args.ms.server != 0) {
-            thp->args.ms.server->client = 0;
-            thp->args.ms.server = 0;
-        }
-        remote_ipc_unqueue(cop, thp);
-        thp->state = STATE_STOPPED;
+        bool destroy = (int) KTYPE(act) == __KSYS_CHANNEL_DESTROY;
 
-        _TRACE_TH_EMIT_STATE(thp, STOPPED);
-    } else {
-        /* The remote IPC service reply will decrement it. */
-        (void) atomic_add_value(&cop->links, 1);
+        inject_remote_reach(REMOTE_SEND_ENDS);
+        inject_remote_end_window(act->process);
+        status = remote_ipc_end(cop, thp, destroy);
+        if (status != EOK) {
+            /* A reply that lost the send fails; one that met a claim, and a
+             * destroy either way, comes back to look again.
+             */
+            atomic_clr((volatile unsigned *) &act->flags,
+                       RTMUX_FLG_THR_BUFF_MSG);
+            if (destroy || status == EAGAIN) {
+                KCALL_RESTART(act);
+            } else {
+                kcall_err(act, status);
+            }
+            return NULL;
+        }
+    } else if (!connect_link_get(cop)) {
+        /* The remote IPC service reply drops the reference taken here. None can
+         * be added once the client's last drop has run since the caller's
+         * lookup: that drop may free cop as soon as this hart blocks.
+         */
+        atomic_clr((volatile unsigned *) &act->flags, RTMUX_FLG_THR_BUFF_MSG);
+        kcall_err(act, ESRCH);
+        return NULL;
     }
 
     /* this is not a client blocked for server, no onbehalf */
     act->args.ms.server = 0;
     act->args.ms.coid = vtid;
+
+    /* The operation arguments are complete and still belong to this call. A
+     * NETCON never participates in the manager credential-sequence update.
+     */
+    struct _msg_info origin = {0};
+    get_rcvinfo_for(NULL, act, -1, cop, &origin);
+    uintptr_t value = (act->tid << 16) | (cop->un.remote.coid & 0xffff);
     debug_set_blocked_connect(act, cop,
                               __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE));
     act->state = STATE_REPLY;
@@ -666,26 +784,55 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
     act->blocked_on = cop;
     IPC_BLK(act);
 
-    /* LINKPRIL_BEG on remote_ipc.chp->reply_queue under remote_ipc.chp->lock.
-     * Released before notification_deliver / force_ready (both take SCHED).
+    /* LINKPRIL_BEG on service->reply_queue under service->lock. Released before
+     * notification_deliver / force_ready (both take SCHED).
      */
-    kspinlock_lock(&remote_ipc.chp->lock);
-    LINKPRIL_BEG(remote_ipc.chp->reply_queue, act, thread_t);
-    kspinlock_unlock(&remote_ipc.chp->lock);
+    kspinlock_lock(&service->lock);
+    LINKPRIL_BEG(service->reply_queue, act, thread_t);
+    kspinlock_unlock(&service->lock);
 
-    prio = act->priority;
+    prio = (unsigned) origin.priority;
     if (prio > NUM_PRI - 1)
         prio = NUM_PRI - 1;
-    if ((status = notification_deliver(
-             remote_ipc.chp, prio | _NOTIFICATION_PRIO_VTID, type,
-             (act->tid << 16) | (cop->un.remote.coid & 0xffff), (intptr_t) act,
-             0)) != EOK) {
+#ifdef CONFIG_DEBUG_INJECT
+    /* The service must not hear of a send its sender has not finished. */
+    if (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
+        inject_remote_reach(REMOTE_FORWARD_UNWHOLE);
+#endif
+    status = notification_deliver(service, prio | _NOTIFICATION_PRIO_VTID, type,
+                                  value, (int32_t) (intptr_t) act, 0, &origin);
+    if (status != EOK) {
         force_ready(act, (unsigned) status | _FORCE_SET_ERROR);
     }
 
     return NULL;
 }
 
+
+connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
+                                 unsigned vtid,
+                                 connect_t *cop,
+                                 thread_t *thp)
+{
+    /* A send admitted before close can still enqueue a real reply waiter.
+     * Finish its queue and notification work before the service queue drain.
+     */
+    kspinlock_lock(&vthread_slock);
+    channel_t *service = remote_ipc.chp;
+    if (service && !__atomic_load_n(&service->destroying, __ATOMIC_ACQUIRE))
+        ++service_retire_pins;
+    else
+        service = NULL;
+    kspinlock_unlock(&vthread_slock);
+
+    connect_t *result = remote_ipc_send_on(service, kap, vtid, cop, thp);
+    if (service) {
+        kspinlock_lock(&vthread_slock);
+        --service_retire_pins;
+        kspinlock_unlock(&vthread_slock);
+    }
+    return result;
+}
 
 /* Prime a virtual thread with remote IPC send parameters.
  *
@@ -795,13 +942,13 @@ void rdecl remove_unblock(thread_t *thp, connect_t *cop, int rcvid)
  * received it or its unblock notification, while another thread is at work on
  * the request that took its place.
  *
- * The record is one word, the rcvid in the low 31 bits and the identity above.
- * That is 33 bits of it: a thread that held a record across 2^33 sends, days of
- * all harts doing nothing else, could meet a request with the same word, and
- * would then not be refused. One word is so that the thread's own receive, a
- * sender on another hart delivering to it while it waits, and another thread's
- * reply releasing it each make one atomic store or exchange. 0 is no rcvid: a
- * connection slot is never 0.
+ * The record is one word, the rcvid in the low half and the identity above.
+ * That is 32 bits of it: a thread that held a record across 2^32 sends, over an
+ * hour at a million sends a second, could meet a request with the same word,
+ * and would then not be refused. One word is so that the thread's own receive,
+ * a sender on another hart delivering to it while it waits, and another
+ * thread's reply releasing it each make one atomic store or exchange. 0 is no
+ * rcvid: a connection slot is never 0.
  */
 static uint64_t msg_request_seq;
 
@@ -823,21 +970,6 @@ void msg_request_begin(thread_t *sender)
                      __ATOMIC_RELEASE);
     ITF_CLR(sender, RTMUX_ITF_UNBLOCK_QUEUED);
     atomic_clr(&sender->flags, RTMUX_FLG_THR_UNBLOCK_REQ);
-}
-
-static int msg_request_rcvid(const thread_t *client, const connect_t *cop)
-{
-    return (int) ((client->tid << 16) | cop->scoid);
-}
-
-static uint64_t msg_key(int rcvid, uint64_t gen)
-{
-    return gen << 31 | (uint32_t) rcvid;
-}
-
-static int msg_key_rcvid(uint64_t key)
-{
-    return (int) (key & 0x7fffffffU);
 }
 
 /* server is given client's request, blocked on cop, with its rcvid. */
@@ -898,25 +1030,19 @@ void msg_request_answered(thread_t *replier,
     rcu_read_unlock(&tthread_rcu);
 }
 
-/* Whether the active thread may act on client's request under its rcvid: not
- * when it holds that rcvid for another request and somebody else is serving
- * this one.
- */
-static bool msg_request_current(const thread_t *client, const connect_t *bound)
-{
-    const thread_t *act = get_active_thread(get_cpunum());
-    const thread_t *server;
-    uint64_t key;
-    int rcvid;
+static uint64_t reply_stale_gen_refusals;
 
-    if (TYPE_MASK(client->type) == TYPE_VTHREAD || (bound->flags & COF_NETCON))
-        return true;
-    rcvid = msg_request_rcvid(client, bound);
-    key = __atomic_load_n(&act->rcv_key, __ATOMIC_ACQUIRE);
-    if (msg_key_rcvid(key) != rcvid || key == msg_key(rcvid, client->req_gen))
-        return true;
-    server = __atomic_load_n(&client->args.ms.server, __ATOMIC_ACQUIRE);
-    return !server || server == act;
+void kext_reply_stale_gen_refusals(void *data)
+{
+    thread_t *act = get_active_thread(get_cpunum());
+    uint64_t count =
+        __atomic_load_n(&reply_stale_gen_refusals, __ATOMIC_RELAXED);
+    int err = user_slice_put(act, data, &count, sizeof count);
+
+    if (err)
+        kcall_err(act, err);
+    else
+        SETKSTATUS(act, EOK);
 }
 
 /* Lock the channel that serves the reply-blocked client an rcvid named.
@@ -959,7 +1085,8 @@ connect_t *reply_client_lock(connect_t *received,
     if ((client->state == STATE_REPLY || client->state == STATE_NET_REPLY) &&
         !(client->internal_flags & RTMUX_ITF_SPECRET_PENDING) &&
         (bound = reply_client_connection(client, received)) != NULL &&
-        msg_request_current(client, bound)) {
+        msg_request_current(get_active_thread(get_cpunum()), client, bound,
+                            &reply_stale_gen_refusals)) {
         *chpp = chp;
         return bound;
     }
@@ -1032,7 +1159,7 @@ void msg_claim_release(channel_t *chp, thread_t *peer)
     ITF_CLR(peer, RTMUX_ITF_MSG_DELIVERY);
     if (peer->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) {
         ITF_CLR(peer, RTMUX_ITF_MSG_FORCE_RDY);
-        status = (unsigned) KSTATUS(peer);
+        status = msg_deferred_status(peer);
         if (thread)
             seq = thread_wake_seq(peer);
         wake = true;
@@ -1135,6 +1262,9 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
      * on the send queue.
      */
     ITF_SET(act, RTMUX_ITF_WAIT_PENDING);
+    bool tracked = channel_tracks_loans(chp);
+    if (tracked)
+        thread_send_publish(act, chp);
     act->state = STATE_NET_SEND; /* Must be set before calling block() */
     _TRACE_TH_EMIT_STATE(act, NET_SEND);
     block();
@@ -1166,6 +1296,8 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
          */
         atomic_clr((volatile unsigned *) &act->flags, RTMUX_FLG_THR_BUFF_MSG);
         SETKSTATUS(act, -ESRCH);
+        if (tracked)
+            thread_send_publish(act, NULL);
         cpu_smp_mb();
         ITF_CLR(act, RTMUX_ITF_WAIT_PENDING);
         ready(act);
@@ -1185,8 +1317,10 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
      */
     act->blocked_on = cop;
     IPC_BLK(act);
-    pril_add(&chp->send_queue, act);
+    channel_send_add_locked(chp, act);
     kspinlock_unlock(&chp->lock);
+    if (tracked)
+        thread_send_publish(act, NULL);
     inject_remote_reach(REMOTE_MSG_QUEUED);
     cpu_smp_mb();
     ITF_CLR(act, RTMUX_ITF_WAIT_PENDING);
@@ -1195,7 +1329,7 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
      * serving the channel until they next receive or reply.
      */
     if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
-        channel_lend_pending(chp, prio, true, NULL);
+        channel_lend_pending(chp, prio, true);
 
     /* Hand the send to a parked receiver, if one is free. */
     msg_channel_match(chp);

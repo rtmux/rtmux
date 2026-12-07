@@ -19,7 +19,138 @@
 #include <load-stats.h>
 #include <sv39-lookup.h> /* SV39_CHANGED_* */
 
-unsigned cpu_tlb_flush_as(const process_t *prp); /* arch/riscv/cpu-pte.c */
+/* arch/riscv/cpu-pte.c */
+unsigned cpu_tlb_flush_as(const process_t *prp);
+unsigned cpu_tlb_flush_adp(const void *adp);
+bool cpu_pte_reserve_fill(struct pte_reserve *rs, unsigned want);
+void cpu_pte_reserve_drain(struct pte_reserve *rs);
+void cpu_pte_reserve_use(struct pte_reserve *rs);
+unsigned cpu_pte_tables_needed(const struct mm_pte_manipulate *data);
+
+/* How long each call held as_slock, under CONFIG_INSTRUMENTATION: read and
+ * reset through RTMUX_TCTL_PTE_SPAN. Updated lock-free by any hart, so the op
+ * and length kept with the longest hold may come from another call that raced
+ * it to the maximum.
+ */
+#if defined(CONFIG_INSTRUMENTATION)
+static uint64_t span_count, span_bytes, span_map_bytes, span_longest;
+static uint64_t span_max, span_max_len;
+static uint64_t span_op_count[_PTE_SPAN_KINDS], span_op_max[_PTE_SPAN_KINDS];
+static unsigned span_max_op;
+
+static void span_raise(uint64_t *max, uint64_t v)
+{
+    uint64_t cur = __atomic_load_n(max, __ATOMIC_RELAXED);
+
+    while (v > cur && !__atomic_compare_exchange_n(
+                          max, &cur, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+
+static inline uint64_t pte_span_begin(void)
+{
+    return cpu_clock_ticks();
+}
+
+static unsigned span_kind(unsigned op)
+{
+    return (op & PTE_OP_MAP)        ? _PTE_SPAN_MAP
+           : (op & PTE_OP_UNMAP)    ? _PTE_SPAN_UNMAP
+           : (op & PTE_OP_PREALLOC) ? _PTE_SPAN_PREALLOC
+                                    : _PTE_SPAN_OTHER;
+}
+
+/* One hold of as_slock by a call of op over len bytes: the maxima only. */
+static void pte_span_hold(uint64_t t0, unsigned op, uint64_t len)
+{
+    uint64_t ticks = cpu_clock_ticks() - t0;
+
+    span_raise(&span_op_max[span_kind(op)], ticks);
+    if (ticks > __atomic_load_n(&span_max, __ATOMIC_RELAXED)) {
+        span_raise(&span_max, ticks);
+        __atomic_store_n(&span_max_op, op, __ATOMIC_RELAXED);
+        __atomic_store_n(&span_max_len, len, __ATOMIC_RELAXED);
+    }
+}
+
+/* The last hold of a call, which counts the call. */
+static void pte_span_note(uint64_t t0,
+                          unsigned op,
+                          uintptr_t start,
+                          uintptr_t end)
+{
+    uint64_t len = end >= start ? end - start + 1 : 0;
+
+    pte_span_hold(t0, op, len);
+    __atomic_fetch_add(&span_op_count[span_kind(op)], 1, __ATOMIC_RELAXED);
+    if (op & PTE_OP_MAP)
+        __atomic_fetch_add(&span_map_bytes, len, __ATOMIC_RELAXED);
+    span_raise(&span_longest, len);
+    __atomic_fetch_add(&span_bytes, len, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&span_count, 1, __ATOMIC_RELEASE);
+}
+
+static uint64_t span_take(uint64_t *v, int reset)
+{
+    return reset ? __atomic_exchange_n(v, 0, __ATOMIC_ACQ_REL)
+                 : __atomic_load_n(v, __ATOMIC_ACQUIRE);
+}
+
+int pte_span_snapshot(struct _pte_span_stats *out, int reset)
+{
+    uint64_t cps = qtimeptr->cycles_per_sec ? qtimeptr->cycles_per_sec : 1;
+
+    /* Every hold is recorded under as_slock, so taking it makes the sample one
+     * set: a call's count, bytes and time land in the same one.
+     */
+    kspinlock_lock(&as_slock);
+    out->count = span_take(&span_count, reset);
+    out->bytes = span_take(&span_bytes, reset);
+    out->map_bytes = span_take(&span_map_bytes, reset);
+    out->longest_len = span_take(&span_longest, reset);
+    out->max_ns = cycles_to_ns(span_take(&span_max, reset), cps);
+    out->max_len = span_take(&span_max_len, reset);
+    out->max_op = reset ? __atomic_exchange_n(&span_max_op, 0, __ATOMIC_RELAXED)
+                        : __atomic_load_n(&span_max_op, __ATOMIC_RELAXED);
+    for (unsigned k = 0; k < _PTE_SPAN_KINDS; k++) {
+        out->op_count[k] = span_take(&span_op_count[k], reset);
+        out->op_max_ns[k] =
+            cycles_to_ns(span_take(&span_op_max[k], reset), cps);
+    }
+    kspinlock_unlock(&as_slock);
+    return EOK;
+}
+#else
+static inline uint64_t pte_span_begin(void)
+{
+    return 0;
+}
+
+static inline void pte_span_hold(uint64_t t0, unsigned op, uint64_t len)
+{
+    (void) t0;
+    (void) op;
+    (void) len;
+}
+
+static inline void pte_span_note(uint64_t t0,
+                                 unsigned op,
+                                 uintptr_t start,
+                                 uintptr_t end)
+{
+    (void) t0;
+    (void) op;
+    (void) start;
+    (void) end;
+}
+
+int pte_span_snapshot(struct _pte_span_stats *out, int reset)
+{
+    (void) out;
+    (void) reset;
+    return ENOTSUP;
+}
+#endif
 
 #define MSTATE_SPLIT_START 0
 #define MSTATE_SPLIT_END 1
@@ -144,13 +275,54 @@ void ksys_manipulate(void *data)
     struct pte_manip *manip = data;
     address_t *adp = manip->data.adp;
     const process_t *loading = NULL;
-    unsigned flush_pending;
+    struct pte_reserve rs = {.n = 0};
+    const uintptr_t mib2 = (uintptr_t) sv39_leaf_size(1);
+    unsigned flush_pending, need;
     unsigned sent = 0;
+    const uintptr_t start = manip->data.start;
+    uint64_t t0;
     bool defer = false, joined = false;
+    int r;
 
     manip->data.tlb_flush_pending = 0;
-    kspinlock_lock(&as_slock);
-    int r = do_manipulation(manip);
+
+    /* Roottask hands over at most one 2 MiB region per call and comes back for
+     * the next (PTE_OP_PREEMPT), so a call's interrupts-off span under as_slock
+     * and its table reserve stay bounded.
+     */
+    if (!(manip->data.op & PTE_OP_PREEMPT) ||
+        (manip->data.end >= manip->data.start &&
+         (manip->data.start & ~(mib2 - 1)) !=
+             (manip->data.end & ~(mib2 - 1)))) {
+        SETKSTATUS(get_active_thread(get_cpunum()), EINVAL);
+        return;
+    }
+
+    /* The tables the walk will create are taken here, with no lock held, and
+     * only installed under as_slock. The count is made under the lock; when
+     * another call changed the tables since, take more and count again.
+     */
+    for (;;) {
+        /* Timed from before the lock: it turns interrupts off before it spins,
+         * so the wait for it is off time too.
+         */
+        t0 = pte_span_begin();
+        kspinlock_lock(&as_slock);
+        need = cpu_pte_tables_needed(&manip->data);
+        if (need <= rs.n)
+            break;
+        pte_span_hold(t0, manip->data.op, 0); /* the count's hold */
+        kspinlock_unlock(&as_slock);
+        if (inject_pte_table_fail(adp, manip->data.op) ||
+            !cpu_pte_reserve_fill(&rs, need)) {
+            cpu_pte_reserve_drain(&rs);
+            SETKSTATUS(get_active_thread(get_cpunum()), ENOMEM);
+            return;
+        }
+    }
+    cpu_pte_reserve_use(&rs);
+    r = do_manipulation(manip);
+    cpu_pte_reserve_use(NULL);
     if (r != EOK && (manip->data.op & PTE_OP_MAP))
         inject_note_manip_failure(
             (unsigned) ((manip->mapped - manip->data.first) >> PGSHIFT));
@@ -166,9 +338,28 @@ void ksys_manipulate(void *data)
                 adp->load_icache_owed = 1;
         }
     }
+    pte_span_note(t0, manip->data.op, start, manip->data.end);
     kspinlock_unlock(&as_slock);
-    if (flush_pending)
-        sent = defer ? cpu_tlb_flush_as(loading) : cpu_tlb_flush_complete();
+    cpu_pte_reserve_drain(&rs);
+
+    /* Outside a load, a MAP that only filled empty slots changed nothing a hart
+     * could hold a translation of, and needs only this hart's fence. Any other
+     * change flushes the harts in this address space before the call returns,
+     * so a page it unmapped or replaced may be reused at once: a hart in
+     * another address space holds none of its translations (as_switch). The
+     * kernel's own tables, and a load's changes that cannot wait for its start,
+     * still flush every hart.
+     */
+    if (defer) {
+        sent = cpu_tlb_flush_as(loading);
+    } else if (flush_pending) {
+        if (!adp || loading)
+            sent = cpu_tlb_flush_complete();
+        else if (!(flush_pending & SV39_CHANGED_VALID) && r == EOK)
+            sfence_vma();
+        else
+            sent = cpu_tlb_flush_adp(adp);
+    }
     if (joined)
         load_leave(adp, sent ? 1 : 0, 0);
     manip->data.tlb_flush_pending = defer ? TLB_FLUSH_LOAD_DEFERRED : 0;

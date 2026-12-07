@@ -109,6 +109,12 @@ void cpio_iterate(const uint8_t *data,
         uint32_t mode = parse_hex8(hdr->mode, &ok);
         if (!ok)
             break;
+        uint32_t uid = parse_hex8(hdr->uid, &ok);
+        if (!ok)
+            break;
+        uint32_t gid = parse_hex8(hdr->gid, &ok);
+        if (!ok)
+            break;
 
         off += sizeof(cpio_newc_header_t);
 
@@ -137,6 +143,8 @@ void cpio_iterate(const uint8_t *data,
         file_info.filename[sizeof(file_info.filename) - 1] = '\0';
         file_info.filesize = filesize;
         file_info.mode = mode;
+        file_info.uid = uid;
+        file_info.gid = gid;
         file_info.data = data + off;
 
         if (callback)
@@ -148,14 +156,7 @@ void cpio_iterate(const uint8_t *data,
     }
 }
 
-/* Internal context for cpio_find_file */
-typedef struct {
-    const char *target_name;
-    cpio_file_info_t *result;
-    bool found;
-} cpio_find_ctx_t;
-
-static const char *cpio_normalize_name(const char *name)
+const char *cpio_normalize_name(const char *name)
 {
     /* Strip any interleaved leading "/" and "./" so paths like "/.//foo" and
      * "./foo" both compare equal to "foo". A single pass each would leave a
@@ -171,6 +172,31 @@ static const char *cpio_normalize_name(const char *name)
     }
     return name;
 }
+
+const char *cpio_child_name(const char *entry, const char *dir, size_t len)
+{
+    const char *name = cpio_normalize_name(entry);
+
+    if (len > 0) {
+        if (strncmp(name, dir, len) != 0)
+            return NULL;
+        name += len;
+        if (dir[len - 1] != '/' && *name++ != '/')
+            return NULL;
+    }
+    /* The kernel links this file too, and has no strchr(). */
+    for (const char *p = name; *p; p++)
+        if (*p == '/')
+            return NULL;
+    return *name != '\0' ? name : NULL;
+}
+
+/* Internal context for cpio_find_file */
+typedef struct {
+    const char *target_name;
+    cpio_file_info_t *result;
+    bool found;
+} cpio_find_ctx_t;
 
 static void cpio_find_callback(const cpio_file_info_t *file_info,
                                void *user_data)

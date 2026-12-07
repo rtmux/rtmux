@@ -55,6 +55,32 @@ static int sched_set_noop_status(thread_t *thp,
            thp->priority == thp->real_priority;
 }
 
+unsigned rdecl notify_prio_clamp(const thread_t *act, unsigned prio)
+{
+    if (!(act->process->priv_caps & RTMUX_PRIV_CAP_SCHED))
+        prio = min(prio, (unsigned) act->priority);
+    return prio;
+}
+
+void rdecl sigevent_prio_limit(struct sigevent *evp, unsigned max)
+{
+    if (SIGEV_GET_TYPE(evp) != SIGEV_NOTIFICATION || evp->sigev_priority == -1)
+        return;
+
+    /* A priority of 0 is never delivered, so a ceiling of 0 would turn an event
+     * into one that is silently dropped.
+     */
+    max = max(max, 1U);
+    if (((unsigned) evp->sigev_priority & RTMUX_NOTIFICATION_PRIORITY_MASK) >
+        max)
+        evp->sigev_priority = (short) max;
+}
+
+void rdecl sigevent_prio_clamp(const thread_t *act, struct sigevent *evp)
+{
+    sigevent_prio_limit(evp, notify_prio_clamp(act, NUM_PRI - 1));
+}
+
 /* Sched territory. Live kcalls: 88 (sched_get), 89 (sched_set), 90
  * (sched_yield), 91 (sched_info).
  *
@@ -277,11 +303,20 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
      * change to only one thread as targetted.
      */
     if (!thp) {
-        int delta;
-
-        /* NYI: no range checking being done.... */
-        delta = param.sched_priority - prp->process_priority;
-        prp->process_priority = (uint8_t) (prp->process_priority + delta);
+        /* The priority of an event of priority -1 delivered to this process: a
+         * priority some thread could run at, and in the privileged band only
+         * for a caller that may put one there.
+         */
+        if (param.sched_priority <= 0 || param.sched_priority >= NUM_PRI) {
+            status = EINVAL;
+            goto out;
+        }
+        if (!(act->process->priv_caps & RTMUX_PRIV_CAP_SCHED) &&
+            param.sched_priority >= kopt.priv_prio) {
+            status = EPERM;
+            goto out;
+        }
+        prp->process_priority = (uint8_t) param.sched_priority;
 
         /* @@@ Run the entire thread list adjusting by the delta amount?
          * PROBLEM: sched_thread does more range checking than adjust_priority

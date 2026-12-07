@@ -397,13 +397,52 @@ static void check_bad_mark_coarse(void)
     CHECK(!sv39_past_end(root, gib + MIB2 + PGSIZE) && !*slot(root, gib + MIB2 + PGSIZE));
     CHECK(sv39_past_end(root, gib + MIB2) && sv39_past_end(root, gib + MIB2 + 2 * PGSIZE));
 
-    /* With no table for the split, the whole mark goes rather than the unmap
-     * failing: the region then faults SIGSEGV.
+    /* The split needs one table, and an unmap of a whole marked region none. */
+    CHECK(sv39_tables_needed(root, PTE_OP_UNMAP, gib + 2 * MIB2 + PGSIZE,
+                             gib + 2 * MIB2 + 2 * PGSIZE) == 1);
+    CHECK(sv39_tables_needed(root, PTE_OP_UNMAP, gib + 2 * MIB2,
+                             gib + 3 * MIB2) == 0);
+    CHECK(sv39_tables_needed(root, PTE_OP_PROT, gib + 2 * MIB2 + PGSIZE,
+                             gib + 2 * MIB2 + 2 * PGSIZE) == 0);
+
+    /* With no table for the split, the unmap fails and the mark stays: the
+     * page it named still faults SIGBUS, and nothing was done.
      */
     alloc_budget = 0;
     r = manip(root, PTE_OP_UNMAP, gib + 2 * MIB2 + PGSIZE, gib + 2 * MIB2 + 2 * PGSIZE, 0, 0);
-    CHECK(r.err == 0 && !l1[PX(1, gib + 2 * MIB2)] && !sv39_past_end(root, gib + 2 * MIB2));
+    CHECK(r.err == ENOMEM && r.start == gib + 2 * MIB2 + PGSIZE && !r.changed);
+    CHECK(l1[PX(1, gib + 2 * MIB2)] == PTE_SW_BUS &&
+          sv39_past_end(root, gib + 2 * MIB2 + PGSIZE));
     CHECK(sv39_past_end(root, gib + 3 * MIB2));
+}
+
+/* sv39_tables_needed counts what a creating call allocates: run each op with an
+ * unlimited allocator and compare.
+ */
+static void check_tables_needed(void)
+{
+    pagetable_t root = new_root();
+    uintptr_t gib = (uintptr_t) sv39_leaf_size(2);
+    uintptr_t va = 3 * gib - MIB2 - 2 * PGSIZE; /* across a 1 GiB boundary */
+    unsigned want;
+    int before;
+    struct run r;
+
+    alloc_budget = 1 << 20;
+    want = sv39_tables_needed(root, PTE_OP_PREALLOC, va, va + MIB2 + 4 * PGSIZE);
+    before = allocs;
+    r = manip(root, PTE_OP_PREALLOC, va, va + MIB2 + 4 * PGSIZE, 0, 0);
+    CHECK(r.err == 0 && want == (unsigned) (allocs - before) && want == 5);
+    CHECK(sv39_tables_needed(root, PTE_OP_MAP, va, va + MIB2 + 4 * PGSIZE) == 0);
+
+    /* BAD over a whole empty region marks it at level one. */
+    va = 4 * gib;
+    want = sv39_tables_needed(root, PTE_OP_BAD, va, va + 2 * MIB2);
+    before = allocs;
+    r = manip(root, PTE_OP_BAD, va, va + 2 * MIB2, 0, 0);
+    CHECK(r.err == 0 && want == (unsigned) (allocs - before) && want == 1);
+    CHECK(sv39_tables_needed(root, PTE_OP_BAD, va + PGSIZE, va + 2 * PGSIZE) == 0);
+    CHECK(sv39_tables_needed(root, PTE_OP_MAP, va + PGSIZE, va + 2 * PGSIZE) == 1);
 }
 
 int main(void)
@@ -417,6 +456,7 @@ int main(void)
     check_unmap_prot();
     check_bad_mark();
     check_bad_mark_coarse();
+    check_tables_needed();
     puts("sv39-manip: PASS");
     return 0;
 }

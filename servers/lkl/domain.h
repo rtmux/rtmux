@@ -14,6 +14,9 @@
 #include <lkl_host.h>
 
 #define RTMUX_LKL_FSD_CMDLINE "mem=16M"
+/* lkl-fsd --defer-writeback: no periodic write-back of dirty pages. */
+#define RTMUX_LKL_FSD_DEFER_CMDLINE \
+    RTMUX_LKL_FSD_CMDLINE " sysctl.vm.dirty_writeback_centisecs=0"
 #define RTMUX_LKL_NETD_CMDLINE "mem=16M"
 #define RTMUX_LKL_NETD_STACK_SIZE (768U * 1024U)
 #define RTMUX_LKL_DEFAULT_STACK_SIZE (512U * 1024U)

@@ -80,7 +80,6 @@ cat > "$root/conf/group" <<'EOF'
 root:x:0:
 rtmuxuser:x:1000:
 EOF
-chmod 600 "$root/conf/shadow"
 
 # Last, so that an -a file wins over a built-in one.
 OPTIND=1
@@ -97,4 +96,18 @@ while getopts s:a: opt; do
 done
 shift $((OPTIND - 1))
 
-"$1" -s "$size" "$2" "$root" >/dev/null
+# romfs enforces these modes, so none may depend on the builder's umask or on an
+# -a source: everything is readable and nothing writable by group or others,
+# except the password hashes, for root alone.
+chmod -R a+rX,go-w "$root"
+chmod 600 "$root/conf/shadow"
+
+# The permission fixtures, and the ownership they need.
+owners=$("$top/scripts/gen-perm-fixtures.sh" "$root")
+opts=
+for spec in $owners; do
+    opts="$opts -o $spec"
+done
+
+# $opts is split on purpose: no spec holds a space.
+"$1" -s "$size" $opts "$2" "$root" >/dev/null

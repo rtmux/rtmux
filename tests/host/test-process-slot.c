@@ -22,14 +22,24 @@ typedef struct {
     int fd;
 } session_t;
 typedef struct {
-    pid_t pid, parent_pid;
+    pid_t pid;
     void *lock;
+    unsigned rwlock_lock;
+    unsigned exec_gen;
+    unsigned long fault_owner;
+    pid_t parent_pid;
     char *debug_name;
     session_t *session;
     pid_t pgrp;
 } root_process_t;
 #define root_proc(pid) (&root_process[(pid) % ROOT_PROCESS_MAX])
 #define atomic_add_value(p, n) __atomic_fetch_add(p, n, __ATOMIC_RELAXED)
+static void proc_slot_tag(root_process_t *p, pid_t pid)
+{
+    p->pid = pid;
+    if (pid)
+        p->exec_gen++;
+}
 static unsigned reaps, frees;
 static void proc_pgrp_reap(pid_t pid)
 {
@@ -64,7 +74,12 @@ int main(void)
     root_proc(2)->session = &old;
     root_proc(2)->lock = &old;
     root_proc(2)->debug_name = malloc(8);
+    root_proc(2)->rwlock_lock = 5;
+    root_proc(2)->fault_owner = 6;
+    unsigned gen = root_proc(2)->exec_gen;
     root_process_init(4, 3);
+    assert(root_proc(4)->rwlock_lock == 5 && root_proc(4)->fault_owner == 6);
+    assert(root_proc(4)->exec_gen == gen + 1);
     assert(old.links == 0 && reaps == 1 && frees == 1);
     assert(root_proc(4)->lock == &old && !root_proc(4)->session);
     root_proc(4)->session = &next;

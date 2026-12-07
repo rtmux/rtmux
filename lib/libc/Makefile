@@ -54,7 +54,7 @@ POSIX1_SRCS = sleep.c write.c read.c close.c fstat.c fdatasync.c fsync.c sync.c 
               pipe.c waitpid.c getcwd.c isatty.c creat.c \
               tcgetattr.c tcsetattr.c tcgetpgrp.c tcgetsid.c tcflush.c tcdrain.c \
               tcflow.c tcsendbreak.c termios-speed.c \
-              statvfs.c poll.c select.c resource.c fcntl.c signal.c iodir.c _exit.c exec.c raise.c unlink.c \
+              statvfs.c poll.c select.c resource.c fcntl.c signal.c iodir.c _exit.c exec.c raise.c unlink.c rename.c \
               gettimeofday.c localtime.c tzfile.c time-conv.c strftime.c setjmp.c uname.c
 
 ifeq ($(ARCH),riscv)
@@ -99,7 +99,7 @@ IOSERV_SRCS = open-bind.c handler.c io-handler.c \
               mmap-handler.c status.c \
               notify-handler.c openfd-handler.c \
               unblock-handler.c devino.c data.c \
-              detach-id.c notify-list.c tty-ldisc.c
+              detach-id.c notify-list.c tty-ldisc.c io-perm.c
 
 POSIX1D_SRCS = posix-spawnattr-getpgroup.c \
                posix-spawnattr-getsched.c posix-spawnattr-getsig.c \
@@ -215,11 +215,14 @@ $(LIBC_A): $(ALL_OBJS)
 
 # Shared library (for user-space)
 # libc.map is the export list: a prerequisite, but not a link input ($^).
+# Every PT_LOAD starts on a page of its own. Packed, the writable data and bss
+# start in their first page wherever the sizes of the sections before them leave
+# off, so growth of the text alone can cost every process another private page.
 $(LIBC_SO): $(ALL_OBJS) libc.map
 	@mkdir -p $(@D)
 	$(msg) LD $@
-	$(Q)$(LDSHARED) -nostdlib -Wl,-soname,libc.so -Wl,--version-script=libc.map -o $@ \
-	    $(ALL_OBJS)
+	$(Q)$(LDSHARED) -nostdlib -Wl,-soname,libc.so -Wl,--version-script=libc.map \
+	    -Wl,-z,separate-loadable-segments -o $@ $(ALL_OBJS)
 
 # Pattern rules by source directory
 $(OBJDIR)/%.o: string/%.c | $(OBJDIR)

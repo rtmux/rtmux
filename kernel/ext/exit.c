@@ -228,7 +228,7 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
                         thread_t *srv = thp->args.ms.server;
 
                         if (thp->state == STATE_SEND) {
-                            pril_rem(&chp->send_queue, thp);
+                            channel_send_rem_locked(chp, thp);
                         } else {
                             LINKPRIL_REM(thp);
 
@@ -258,13 +258,18 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
                         stamped_dead = 1;
                         kspinlock_unlock(&chp->lock);
 
-                        /* Unlink-only drop of this dying thread's send/reply
-                         * reference during process exit. No last-drop handling
-                         * by design (not routed through connect_links_drop):
-                         * teardown of the connection itself is owned by
-                         * _connect_detach and channel destroy.
+                        /* Drop this dying thread's send/reply reference as a
+                         * client drop: when a sibling already closed the coid
+                         * it is the last one, which clears the connection's
+                         * client (no reference of this process is left, in an
+                         * exit or an exec) and sends the disconnect notice the
+                         * channel asks for. Teardown of the connection itself
+                         * stays with the server's detach and channel destroy,
+                         * unless the channel is gone and this drop won the free
+                         * (connect_client_drop).
                          */
-                        (void) atomic_sub_value(&cop->links, 1);
+                        if (connect_client_drop(cop, prp->terming_priority))
+                            connect_soul_free(cop->process, cop);
                     } else if (THR_IN_IPC_WAIT(thp) && thp->blocked_on == cop &&
                                thp->prev.pril && cop->channel == chp) {
                         /* Transiently claimed: only MSG_DELIVERY made the
@@ -338,15 +343,15 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
                  * active thread, every attachment of the process goes.
                  */
                 sync_thread_cleanup(thp);
-                if (prp->flags & RTMUX_FLG_PROC_CHECK_INTR) {
-                    /* Only a retarget needs this: it leaves no detach to wait
-                     * for handlers, and thread_destroy skips its flush for a
-                     * STATE_DEAD thread: drain any handler on another hart that
-                     * loaded thp before the retarget, as thread_destroy does.
-                     */
-                    if (interrupt_detach_owned(prp, thp))
-                        intrevent_flush();
-                }
+
+                /* thread_destroy skips its flush for a STATE_DEAD thread: drain
+                 * any timer or interrupt handler on another hart that loaded
+                 * thp before the hand-overs, as thread_destroy does. A detach
+                 * that released or moved an entry has drained them itself.
+                 */
+                if (!(prp->flags & RTMUX_FLG_PROC_CHECK_INTR) ||
+                    !interrupt_detach_owned(prp, thp))
+                    intrevent_flush();
             }
             thread_destroy(thp);
         }
@@ -500,7 +505,17 @@ void kext_proc_destroy_chancons(void *data)
         if (chp->type != kap->type_filter)
             continue;
         if (kap->type_filter == TYPE_CHANNEL) {
-            (void) _channel_destroy(prp, (int) i);
+            int rc = _channel_destroy(prp, (int) i);
+            if (rc == EBUSY) {
+                process_unpin(prp);
+                kcall_err(act, rc);
+                return;
+            }
+            if (rc == EAGAIN) {
+                process_unpin(prp);
+                KCALL_RESTART(act);
+                return;
+            }
         } else {
             (void) _connect_detach(prp, (int) (RTMUX_SIDE_CHANNEL | i));
         }
@@ -583,6 +598,6 @@ void notification_notify_proc_terminated(process_t *parent, process_t *prp)
 
     notification_deliver(
         chp, prp->terming_priority ? prp->terming_priority : 10,
-        _NOTIFICATION_CODE_PROC_TERMINATED, (uintptr_t) prp->pid, -1, 0);
+        _NOTIFICATION_CODE_PROC_TERMINATED, (uintptr_t) prp->pid, -1, 0, NULL);
     rcu_read_unlock(&connobj_rcu);
 }

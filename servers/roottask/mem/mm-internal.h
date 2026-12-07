@@ -150,6 +150,21 @@ extern void rdecl memobj_lock(path_object_t *);
 extern int rdecl memobj_cond_lock(path_object_t *);
 extern void rdecl memobj_unlock(path_object_t *);
 
+/* Whether process pid may name the physical range [start, start + len) in a
+ * mapping: device space, or RAM it holds the authority for.
+ * Return value: EOK, EINVAL for a range outside physical addresses, or EPERM.
+ */
+int phys_map_allowed(pid_t pid, uint64_t start, uint64_t len);
+
+/* Whether process pid, if it is contained (_PROC_PHYS_CONTAIN), holds a claim
+ * on the physical range [start, start + len), and on all the physical memory a
+ * SHMCTL_PHYS object was given by address: obp is that object, its lock held.
+ * Both are EOK for a process that is not contained.
+ * Return value: EOK, EINVAL or EPERM.
+ */
+int contained_phys_map_ok(pid_t pid, paddr64_t start, uint64_t len);
+int contained_object_ok(pid_t pid, const path_object_t *obp);
+
 
 /* path_object_t embeds mm_object so the path service and VM service share one
  * namespace object. Keep the definition in path-object.h until ownership is

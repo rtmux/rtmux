@@ -75,10 +75,18 @@ which is unsupported.
 returns `EINVAL` before copying out the current period or changing it.
 
 `__timer_create` rejects undefined event notify bits and unsupported event types
-before allocating a timer. `SIGEV_FLAG_CRITICAL` remains supported.
+before allocating a timer. A `SIGEV_THREAD` timer returns `EINVAL`, including
+when the process is at its thread limit. `SIGEV_FLAG_CRITICAL` remains supported.
 
 Thread creation rejects attribute flag bits outside `PTHREAD_ATTR_FLAGS_ALL`
-before allocating a thread.
+before allocating a thread. Each successful admission reserves one slot against
+the target process's soft `RLIMIT_NTHR`. With one slot left, concurrent creates
+can admit only one thread. A create at the limit returns `EAGAIN`.
+
+On RISC-V, `msg_deliver_event` with a live same-process receive ID can return
+success for `SIGEV_THREAD` without starting the callback. Its event handler
+requires `INKERNEL_NOW`, which is clear on the syscall path, so delivery returns
+before reaching thread admission.
 
 `channel_create` rejects undefined channel flag bits before allocating a channel.
 
@@ -137,6 +145,14 @@ RESET_OVERRUNS. Timer timeout accepts the defined wait-state bits and
 `RTMUX_KEYDATA_CALCULATE` (1). Any other operation value fails with `EINVAL`
 before the capability check, key stirring, user-memory access, or any change to
 the thread's key or failure count.
+
+The rcvid is resolved as the other rcvid calls resolve it: one whose client is
+gone (a disconnect notice, or the client's last reference dropped) fails with
+`ESRCH`. The secret and its failure count belong to the client thread the rcvid
+names, except on a network (remote IPC) connection, whose rcvids name virtual
+threads: there the call is answered from the connection, with one secret for
+all its rcvids that a CALCULATE on any of them replaces, and nothing is
+forwarded to the remote IPC service.
 
 Behavior change: previously every nonzero operation value was treated as
 CALCULATE. A caller holding `RTMUX_PRIV_CAP_IPC` that passed such a value got a

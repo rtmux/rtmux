@@ -9,7 +9,8 @@
  * /usr") or via /bin/mount, which spawns us as "romfs [-o opts] <device>
  * <mountpoint>".
  *
- * Read-only.
+ * Read-only. Opening a file needs search permission on every directory down to
+ * it, and read permission when the open asks to read.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -104,6 +105,27 @@ static mode_t romfs_mode(const struct romfs_dinode *di)
     return m;
 }
 
+/* The request a permission check is made for. */
+struct fs_caller {
+    ioserv_context_t *ctp;
+    unsigned ioflag; /* of the connect: O_REALIDS picks the real ids */
+};
+
+static int fs_check_perm(const struct fs_caller *who,
+                         const struct romfs_dinode *di,
+                         unsigned want)
+{
+    if (who->ioflag & O_REALIDS)
+        want |= IOSERV_PERM_REALIDS;
+    return ioserv_check_perm(who->ctp, romfs_mode(di), (uid_t) di->uid,
+                             (gid_t) di->gid, want);
+}
+
+static int fs_search(const struct romfs_dinode *dir, void *arg)
+{
+    return fs_check_perm(arg, dir, S_IXOTH);
+}
+
 /* Report the POSIX errno for O_CREAT of a not-found leaf. On this read-only
  * filesystem the create itself is EROFS once the path prefix resolves, but
  * path-resolution errors take precedence: a missing prefix component is ENOENT,
@@ -112,7 +134,7 @@ static mode_t romfs_mode(const struct romfs_dinode *di)
  * is missing (ENOENT) or a non-directory (ENOTDIR); an all-directory prefix
  * means the create fails EROFS.
  */
-static int romfs_create_miss_errno(const char *path)
+static int romfs_create_miss_errno(const char *path, struct fs_caller *who)
 {
     char prefix[PATH_MAX];
 
@@ -129,9 +151,10 @@ static int romfs_create_miss_errno(const char *path)
             return ENAMETOOLONG;
         memcpy(prefix, path, plen);
         prefix[plen] = '\0';
-        pinum = romfs_namei(prefix);
-        if (pinum == 0)
-            return ENOENT;
+        int err = romfs_namei(prefix, fs_search, who, &pinum);
+
+        if (err)
+            return err;
         if (romfs_iread(pinum, &di) < 0)
             return EIO;
         if (di.type != ROMFS_T_DIR)
@@ -151,16 +174,21 @@ static int fs_open(ioserv_context_t *ctp,
     (void) extra;
 
     const char *path = msg->connect.path;
-    uint32_t inum = romfs_namei(path);
-    if (inum == 0) {
+    struct fs_caller who = {.ctp = ctp, .ioflag = msg->connect.ioflag};
+    uint32_t inum;
+    int err = romfs_namei(path, fs_search, &who, &inum);
+
+    if (err == ENOENT) {
         /* Not found: a plain miss is ENOENT; an O_CREAT miss reports the
          * prefix-precedence errno (ENOENT/ENOTDIR for a bad prefix, else EROFS
          * since romfs is read-only).
          */
         if (msg->connect.ioflag & O_CREAT)
-            return romfs_create_miss_errno(path);
+            return romfs_create_miss_errno(path, &who);
         return ENOENT;
     }
+    if (err)
+        return err;
 
     struct romfs_dinode di;
     if (romfs_iread(inum, &di) < 0)
@@ -185,6 +213,14 @@ static int fs_open(ioserv_context_t *ctp,
      */
     if (msg->connect.ioflag & (_IO_FLAG_WR | O_TRUNC))
         return (di.type == ROMFS_T_DIR) ? EISDIR : EROFS;
+
+    /* A final "." is a lookup in the directory it names. */
+    if ((msg->connect.eflag & _IO_CONNECT_EFLAG_DOT) &&
+        di.type == ROMFS_T_DIR && (err = fs_check_perm(&who, &di, S_IXOTH)))
+        return err;
+    if ((msg->connect.ioflag & _IO_FLAG_RD) &&
+        (err = fs_check_perm(&who, &di, S_IROTH)))
+        return err;
 
     struct fs_ocb *ocb = ocb_alloc();
     if (!ocb)
@@ -227,6 +263,10 @@ static int fs_readdir(ioserv_context_t *ctp,
 
 static int fs_read(ioserv_context_t *ctp, io_read_t *msg, struct fs_ocb *ocb)
 {
+    /* Only an open that asked to read was checked for it. */
+    if (!(ocb->ioflag & _IO_FLAG_RD))
+        return EBADF;
+
     if (ocb->di.type == ROMFS_T_DIR)
         return fs_readdir(ctp, msg, ocb);
 
@@ -508,13 +548,15 @@ static int fs_mmap(ioserv_context_t *ctp, io_mmap_t *msg, struct fs_ocb *ocb)
 
     if (!ocb)
         return EBADF;
+    if (!(ocb->ioflag & _IO_FLAG_RD))
+        return EACCES;
     if (ocb->di.type != ROMFS_T_FILE)
         return ENODEV;
     if (mapping_ocbs >= MAX_MAPPING_OCBS || !(map = ocb_alloc()))
         return ENOMEM;
     map->inum = ocb->inum;
     map->di = ocb->di;
-    map->ioflag = O_RDONLY;
+    map->ioflag = _IO_FLAG_RD; /* O_RDONLY as the connect encodes it */
     map->mapping = 1;
     mapping_ocbs++;
     if (ioserv_open_bind(ctp, map, NULL) == -1) {
@@ -589,9 +631,38 @@ static const ioserv_ops_t fs_io_funcs = {
     .sync = fs_sync,
 };
 
+/* A rename first asks whether the old name is here, then to rename it, which
+ * the read-only medium refuses.
+ */
+static int fs_rename(ioserv_context_t *ctp,
+                     io_rename_t *msg,
+                     void *handle,
+                     const char *old)
+{
+    struct fs_caller who = {.ctp = ctp, .ioflag = msg->connect.ioflag};
+    struct romfs_dinode di;
+    uint32_t inum;
+    int err;
+
+    (void) handle;
+    if (old)
+        return EROFS;
+    err = romfs_namei(msg->connect.path, fs_search, &who, &inum);
+    if (err)
+        return err;
+    if (msg->connect.eflag & _IO_CONNECT_EFLAG_DIR) {
+        if (romfs_iread(inum, &di) < 0)
+            return EIO;
+        if (di.type != ROMFS_T_DIR)
+            return ENOTDIR;
+    }
+    return EOK;
+}
+
 static const ioserv_connect_ops_t fs_connect_funcs = {
     .nfuncs = IOSERV_CONNECT_NFUNCS,
     .open = fs_open,
+    .rename = fs_rename,
 };
 
 static void usage(void)

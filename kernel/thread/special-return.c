@@ -139,6 +139,9 @@ void specialret_attr specialret(thread_t *thp)
                                  (uint32_t) thp->args.ri.code,
                                  thp->args.ri.value, (int32_t) thp->args.ri.id);
 
+            if (!status && thp->args.ri.info)
+                status = xfer_memcpy(thp->args.ri.info, &thp->args.ri.origin,
+                                     sizeof(thp->args.ri.origin));
             atomic_clr((volatile unsigned *) &thp->flags,
                        RTMUX_FLG_THR_NOTIFICATION);
             if (status) {
