@@ -486,15 +486,13 @@ struct global_msg_entry {
 
 typedef struct connect_entry connect_t;
 typedef struct channel_gbl_entry {
-    channel_t ch;            /* basic channel_entry */
-    struct sigevent event;   /* the event to be sent for notification */
-    process_t *ev_prp;       /* the process who registers the event */
-    int ev_coid;             /* handle to identify the owner of the event */
-    size_t buffer_size;      /* size of kernel buffer */
-    unsigned max_num_buffer; /* maximum number of buffer allowed */
-    unsigned num_curr_msg;   /* how many msgs in the channel send queue */
-    struct _cred_info cred;  /* credential */
-    void *free;              /* free buffer list */
+    channel_t ch;                  /* basic channel_entry */
+    struct sigevent event;         /* the event to be sent for notification */
+    size_t buffer_size;            /* size of kernel buffer */
+    unsigned max_num_buffer;       /* maximum number of buffer allowed */
+    unsigned num_curr_msg;         /* how many msgs in the channel send queue */
+    struct _cred_info cred;        /* credential */
+    void *free;                    /* free buffer list */
     struct global_msg_entry *tail; /* points to the tail of the queue */
     connect_t *cons; /* connection list for cleanup when channel is destroyed */
     /* Capability gate: 0 for a public channel (connect by chid alone allowed),

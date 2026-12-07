@@ -158,6 +158,7 @@ except gdb.error as e:
 # Every live thread of every process: state, what it is blocked on, flags. All
 # harts idle plus a non-READY thread here names the lost wakeup.
 thread_walk_errors = 0
+VECTOR_MAX = 0xffff - 1  # kernel/include/core/macros.h
 VECTOR_BAD_MAX = 16  # a corrupt nentries must not use up the dump's time
 
 def walk_error(msg):
@@ -227,6 +228,10 @@ def vector_objects(vec, count, what):
     if missing:
         walk_error("%s has no slot array for %d entries" % (what, count))
         return
+    if count > VECTOR_MAX:
+        walk_error("%s claims %d entries, more than the %d a vector holds; "
+                   "walking %d" % (what, count, VECTOR_MAX, VECTOR_MAX))
+        count = VECTOR_MAX
     bad = 0
     slot_type = vec.type.target()
     for start in range(0, count, 128):

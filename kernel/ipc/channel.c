@@ -272,10 +272,8 @@ retry_add:
         global_channel->event.sigev_notify = SIGEV_NONE;
         global_channel->max_num_buffer = kap->maxbuf;
         global_channel->buffer_size = kap->bufsize;
-        if (kap->event) {
+        if (kap->event)
             global_channel->event = event;
-            global_channel->ev_prp = act->process;
-        }
         if (kap->cred) {
             global_channel->cred = cred;
         }

@@ -214,13 +214,13 @@ int rdecl connect_client_drop(connect_t *cop, unsigned prio)
     return reap;
 }
 
-/* Drop a reference to a connection of a global channel, for the slot coid; the
- * last one takes it off the channel's cons list, and an event registered for
- * coid goes either way. The channel's lock orders this against another drop and
- * against the destroy walk, which clears cop->channel as it takes cop off.
+/* Drop a reference to a connection of a global channel; the last one takes it
+ * off the channel's cons list. The channel's lock orders this against another
+ * drop and against the destroy walk, which clears cop->channel as it takes cop
+ * off.
  * Return value: true for the last reference: the caller frees the soul.
  */
-int rdecl connect_global_drop(connect_t *cop, int coid)
+int rdecl connect_global_drop(connect_t *cop)
 {
     channel_t *chp;
     int last;
@@ -231,14 +231,8 @@ int rdecl connect_global_drop(connect_t *cop, int coid)
         kspinlock_lock(&chp->lock);
     last = connect_links_drop(cop);
     /* Still set under the lock: the destroy walk has not taken cop off. */
-    if (chp && __atomic_load_n(&cop->channel, __ATOMIC_RELAXED) == chp) {
-        global_channel_t *gchp = (global_channel_t *) chp;
-
-        if (gchp->ev_coid == coid)
-            gchp->ev_prp = NULL;
-        if (last)
-            LINK2_REM(cop);
-    }
+    if (last && chp && __atomic_load_n(&cop->channel, __ATOMIC_RELAXED) == chp)
+        LINK2_REM(cop);
     if (chp)
         kspinlock_unlock(&chp->lock);
     rcu_read_unlock(&connobj_rcu);

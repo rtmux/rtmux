@@ -428,18 +428,21 @@ AMBIGUOUS = object()
 
 
 def macro_at(aliases, name, invocation, offset):
-    conditional_undef = False
+    shadowed = False  # a conditional undef or function-like macro came later
     for pos, conditional, definition in reversed(aliases.get(name, ())):
         if pos > offset:
             continue
         if conditional and definition is None:
-            conditional_undef = True
+            shadowed = True
             continue
         if definition and definition[0] is not None and not invocation:
             if conditional:
-                continue  # An earlier object macro could still apply.
+                # An earlier object macro could still apply, or not: the
+                # function-like one leaves a bare name alone.
+                shadowed = True
+                continue
             return None
-        if conditional or (conditional_undef and definition is not None):
+        if conditional or (shadowed and definition is not None):
             return AMBIGUOUS
         return definition
     return None
@@ -893,6 +896,14 @@ void by_address(process_t p) {
     vec_slocks_unlock(&p, PROCESS);
     kspinlock_lock(&t_lock);
 }
+#define HELD (&t_lock)
+#if CONFIG_FN
+#define HELD(x) ((x)->lock)
+#endif
+void redefined(void) {
+    kspinlock_lock(&s_lock);
+    kspinlock_lock(HELD);
+}
 """,
     "core/wrappers.c": """#define TAKE kspinlock_lock
 #define GROW vector_grow
@@ -1084,7 +1095,7 @@ def self_test():
              f"'p.vec_slock', already held from {aliases}:25"]
     want_warn += [f"{aliases}:{line}: ambiguous or unsupported lock expression '{expr}'"
                   for line, expr in ((8, "TARGET"), (15, "TARGET"), (20, "PICK(a, b)"),
-                                     (21, "COMPUTED(a)"))]
+                                     (21, "COMPUTED(a)"), (37, "HELD"))]
     pair_sites = [site for site in sites if "vec_slocks_lock takes" in site]
     want_sites = [f"{pair}:{line}: vec_slocks_lock takes LOCK_CLASS_PROCVEC(3) "
                   f"'{proc}->vec_slock' ({func})"

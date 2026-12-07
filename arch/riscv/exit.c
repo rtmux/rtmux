@@ -558,6 +558,22 @@ void __attribute__((noreturn)) kernel_exit(void)
     /* The thread resumes in user mode with no kill left to take: an interrupt
      * the wait it returns from took is the thread's now, and an exit hands
      * nothing on for it (interrupt_heir_replay).
+     *
+     * Only user mode is cleared, because only a user-mode thread can hold the
+     * marker here: a blocking interrupt_wait returns through this function
+     * (ksys_interrupt_wait returns ENOERROR), as can a non-blocking one when
+     * a reschedule is pending, so an S-mode caller would keep it, but no
+     * S-mode thread makes that call in the tree. The only S-mode threads are
+     * the idle threads of the kernel thread process, one per CPU, which call
+     * interrupt_wait never (the boot CPU's idle thread starts the clock
+     * through the in-kernel privileged call, and that attachment is a
+     * handler, which wakes no thread); roottask runs in user mode
+     * (kernel/init/roottask.c), and so does the loader thread of a loading
+     * process (thread_create enters user mode for the loader path). A
+     * process-wide thread attachment is made by a kernel call of a user-mode
+     * thread, and a user-mode caller's saved sstatus has SPP clear. A return
+     * that bypasses this function clears the marker at the direct return of
+     * the trap handler.
      */
     if (!(thp->reg.sstatus & SSTATUS_SPP) &&
         (thp->internal_flags & RTMUX_ITF_INTR_WOKEN))
