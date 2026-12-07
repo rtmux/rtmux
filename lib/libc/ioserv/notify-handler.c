@@ -65,8 +65,7 @@ int _ioserv_notify_handler(ioserv_context_t *ctp, ioserv_msg_t *msg_in)
 
     offset_fd = msg->i.fd_first;
     cando_each =
-        (int) ((ctp->msg_max_size - ((unsigned) ctp->offset + sizeof(msg->i))) /
-               sizeof(struct pollfd));
+        (int) ((ioserv_msg_room(ctp) - sizeof(msg->i)) / sizeof(struct pollfd));
     todo = msg->i.nfds - offset_fd;
 
     cando_upto = cando_each;
