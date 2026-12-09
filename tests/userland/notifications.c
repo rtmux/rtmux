@@ -673,13 +673,28 @@ int test_start_thread(pthread_t *tid, int policy, int prio, void *(*fn)(void *),
 
 int kstats_read(int fd, char *buf, size_t cap)
 {
-    ssize_t n, total = 0;
+    ssize_t n = 0, total = 0;
 
+    if (cap == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    buf[0] = '\0';
     if (lseek(fd, 0, SEEK_SET) != 0)
         return -1;
-    while (total < (ssize_t) cap - 1 && (n = read(fd, buf + total, cap - 1 - (size_t) total)) > 0)
+    while (total < (ssize_t) cap - 1) {
+        n = read(fd, buf + total, cap - 1 - (size_t) total);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
         total += n;
-    buf[total < 0 ? 0 : total] = '\0';
+    }
+    if (n < 0) {
+        buf[0] = '\0';
+        return -1;
+    }
+    buf[total] = '\0';
     return (int) total;
 }
 

@@ -597,6 +597,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/sysfs-ocb-test
 	$(Q)$(BUILD_BASE)/vm-fd-cleaner-test
 	$(Q)HOST_CC="$(HOST_CC)" PYTHON="$(PYTHON)" $(TEST_DIR)/check-fdmem-setname.sh
+	$(Q)HOST_CC="$(HOST_CC)" $(PYTHON) $(TEST_DIR)/check-leak-settle.py
 	$(Q)$(BUILD_BASE)/serial-reply-test
 	$(Q)$(BUILD_BASE)/confstr-test
 	$(Q)$(BUILD_BASE)/rtc-boot-time-test

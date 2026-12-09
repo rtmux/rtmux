@@ -1106,33 +1106,63 @@ static void print_procs(int lap, const char *suite)
 /* Per-suite attribution for --laps: after each suite, print every pool whose
  * settled live count differs from the count after the previous suite ("lap=<n>
  * suite=<name> gauge <pool> <before> -> <after>"). Settled means two samples 50
- * ms apart agree. Lap 1 only records, so a pool that changes only in lap 1
- * (lazy pool growth) stays silent.
+ * ms apart agree on pool names, values and thread.live. Read, format or settle
+ * failures fail the lap and invalidate the baseline. Lap 1 only records, so a
+ * pool value that changes only in lap 1 (lazy pool growth) stays silent.
  */
 void leak_suite_delta(int lap, const char *suite)
 {
     static struct pool_gauge before[KS_POOLS];
     static int before_n;
+    static int have_before;
     static long live_before;
-    long live;
+    long live, live_cur;
     struct __rtmux_mallocstats ms;
     struct pool_gauge cur[KS_POOLS], again[KS_POOLS];
     char snap[KS_BUF];
-    int fd = open("/sys/kstats", O_RDONLY), n = 0;
+    int fd = open("/sys/kstats", O_RDONLY), n = 0, read_rc, settled = 0;
 
-    if (fd < 0)
+    if (fd < 0) {
+        have_before = 0;
+        test_fail("leak settle kstats open", strerror(errno));
         return;
+    }
     for (int tries = 0; tries < 20; tries++) {
-        if (kstats_read(fd, snap, sizeof snap) <= 0)
-            break;
+        read_rc = kstats_read(fd, snap, sizeof snap);
+        if (read_rc <= 0 || (size_t) read_rc >= sizeof snap - 1)
+            goto read_failed;
         n = pools_parse(snap, cur);
+        if (!n || n == KS_POOLS)
+            goto invalid_snapshot;
+        live_cur = kstats_get(snap, "thread.live");
+        if (live_cur < 0)
+            goto invalid_snapshot;
         sleep_ms(50);
-        if (kstats_read(fd, snap, sizeof snap) <= 0)
-            break;
-        if (pools_parse(snap, again) == n && !memcmp(cur, again, sizeof cur[0] * (size_t) n))
-            break;
+        read_rc = kstats_read(fd, snap, sizeof snap);
+        if (read_rc <= 0 || (size_t) read_rc >= sizeof snap - 1)
+            goto read_failed;
+        int again_n = pools_parse(snap, again);
+        live = kstats_get(snap, "thread.live");
+        if (!again_n || again_n == KS_POOLS || live < 0)
+            goto invalid_snapshot;
+        if (again_n == n) {
+            int same = live_cur == live;
+
+            for (int i = 0; same && i < n; i++)
+                same = cur[i].base == again[i].base &&
+                       !strcmp(cur[i].name, again[i].name);
+            if (same) {
+                settled = 1;
+                break;
+            }
+        }
     }
     (void) close(fd);
+    if (!settled) {
+        have_before = 0;
+        test_fail("leak settle kstats", "did not settle after 20 tries");
+        return;
+    }
 
     /* Sample system-wide free physical bytes, roottask's heap and this
      * process's live malloc payload at the same suite boundary. A change
@@ -1147,22 +1177,50 @@ void leak_suite_delta(int lap, const char *suite)
      */
     if (__rtmux_mallocstats(&ms) != 0)
         ms.bytes_in_use = 0;
-    printf("lap=%d suite=%s pa.free_bytes=%ld roottask.heap_used=%ld heap.bytes_in_use=%llu\n",
-           lap, suite, kstats_get(snap, "pa.free_bytes"), kstats_get(snap, "roottask.heap_used"),
-           ms.bytes_in_use);
-    live = kstats_get(snap, "thread.live");
-    if (lap > 1 && live != live_before)
-        printf("lap=%d suite=%s gauge thread.live %ld -> %ld\n", lap, suite, live_before, live);
+    printf(
+        "lap=%d suite=%s pa.free_bytes=%ld roottask.heap_used=%ld "
+        "heap.bytes_in_use=%llu\n",
+        lap, suite, kstats_get(snap, "pa.free_bytes"),
+        kstats_get(snap, "roottask.heap_used"), ms.bytes_in_use);
+    if (have_before) {
+        int same_names = n == before_n;
+
+        for (int i = 0; same_names && i < n; i++)
+            same_names = !strcmp(cur[i].name, before[i].name);
+        if (!same_names) {
+            test_fail("leak settle kstats",
+                      "pool list changed; baseline reset");
+            have_before = 0;
+        }
+    }
+    if (lap > 1 && have_before && live != live_before)
+        printf("lap=%d suite=%s gauge thread.live %ld -> %ld\n", lap, suite,
+               live_before, live);
     live_before = live;
-    for (int i = 0; lap > 1 && i < n && i < before_n; i++)
+    for (int i = 0; lap > 1 && have_before && i < n; i++)
         if (cur[i].base != before[i].base) {
-            printf("lap=%d suite=%s gauge %s %ld -> %ld\n", lap, suite, cur[i].name,
-                   before[i].base, cur[i].base);
-            if (!strcmp(cur[i].name, "soul.process.used") && cur[i].base > before[i].base)
+            printf("lap=%d suite=%s gauge %s %ld -> %ld\n", lap, suite,
+                   cur[i].name, before[i].base, cur[i].base);
+            if (!strcmp(cur[i].name, "soul.process.used") &&
+                cur[i].base > before[i].base)
                 print_procs(lap, suite);
         }
-    memcpy(before, cur, sizeof cur);
+    memcpy(before, cur, sizeof cur[0] * (size_t) n);
     before_n = n;
+    have_before = 1;
+    return;
+
+read_failed:
+    have_before = 0;
+    test_fail("leak settle kstats read", read_rc < 0    ? strerror(errno)
+                                         : read_rc == 0 ? "empty snapshot"
+                                                        : "snapshot truncated");
+    (void) close(fd);
+    return;
+invalid_snapshot:
+    have_before = 0;
+    test_fail("leak settle kstats read", "invalid pool or thread.live gauges");
+    (void) close(fd);
 }
 
 /* soak census */
