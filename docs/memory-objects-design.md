@@ -29,7 +29,7 @@ mode exercises these cases with a shared-object test server. With `MS_SYNC` or
 `MS_ASYNC` it writes back first, so a failure leaves the mappings as they were;
 once that succeeds it unmaps, asks for the size again, writes once more for
 what was stored meanwhile, and drops the pages. If a write of that second
-write-back fails, the range stays unmapped
+write-back fails, or its `fstat()`, the range stays unmapped
 and the unwritten pages stay modified. `MS_INVALIDATE` alone writes nothing and
 drops only unmodified pages. When taking the entries fails, `msync()` returns
 the error, drops no page and counts no store for the entries left in place.
@@ -79,12 +79,15 @@ same page is kept where the page has no non-zero byte, and the store is kept
 where it is not zero, so a store and an append that fall on the same byte
 leave the store, and a store of a zero over an appended byte is lost
 (docs/shared-file-dirty-tracking.md says why the two cannot be told apart). The
-write-back writes nothing past the size it took; when it cannot take one it
-writes up to the size it had, which can extend a file another writer has
-truncated. A truncation, or a write to the file, that lands after the size is
-taken
-is not seen: the page's write overwrites it, as any `write()` under a resident
-page. An external truncation does not turn later accesses through existing
+write-back writes nothing past the size it took. When the file's server gives
+no size (the `fstat()` fails, its answer cannot be taken, or a shrink it
+reports cannot be applied), `msync()` writes nothing and returns the error (a
+failed collection's first): the pages stay modified for a later write-back, and
+a store past the size is discarded with its page only when the size was
+obtained. `munmap()` and exit write up to the size the object had, which can
+extend a file another writer has truncated. A
+truncation, or a write to the file, that lands after the size is taken is not
+seen: the page's write overwrites it, as any `write()` under a resident page. An external truncation does not turn later accesses through existing
 mappings into `SIGBUS`.
 
 A write-back that cannot map a modified page, or whose write fails, goes on with
