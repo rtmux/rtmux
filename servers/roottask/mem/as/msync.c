@@ -12,7 +12,6 @@
 struct sync_data {
     off64_t off;
     struct mm_map *mm;
-    int got;
     unsigned bits;
 };
 
@@ -64,24 +63,28 @@ static int pte_off(struct mm_object_ref * or, struct mm_map *mm, void *d)
 }
 
 
+/* Write one page of the object back to its file: EOK when all of it, or all of
+ * it that lies inside the file, was written, else the errno of the failure
+ * (ENOSPC for a short write). A page wholly past the end of the file has
+ * nothing to write.
+ */
 static int write_page(struct sync_data *data, void *buff)
 {
     path_object_t *obp = data->mm->obj_ref->obp;
     off64_t off = data->off;
     off64_t len;
-    int got;
+    ssize_t got;
 
     len = obp->mem.mm.size - off;
+    if (len <= 0)
+        return EOK;
     if (len > QUANTUM_SIZE)
         len = QUANTUM_SIZE;
 
-    got = (int) pwrite(obp->fdmem.fd, buff, (size_t) len, off);
-
-    if ((got >= 0) && (got != (unsigned) len)) {
-        errno = ENOSPC;
-        got = -1;
-    }
-    return got;
+    got = pwrite(obp->fdmem.fd, buff, (size_t) len, off);
+    if (got == -1)
+        return errno;
+    return got == len ? EOK : ENOSPC;
 }
 
 
@@ -98,8 +101,7 @@ static int do_write(void *dst, size_t len, void *d)
         crash();
 #endif
 
-    data->got = write_page(data, dst);
-    return EOK;
+    return write_page(data, dst);
 }
 
 
@@ -112,7 +114,7 @@ static int pmem_off(path_object_t *obp,
     struct sync_data *data = d;
     struct mm_map *mm;
     uintptr_t vaddr;
-    int got;
+    int r;
     unsigned i;
     unsigned bits;
 
@@ -130,12 +132,13 @@ static int pmem_off(path_object_t *obp,
              * can't guarantee that the page table is properly set up (consider
              * a second process does a msync() for the object followed by a
              * third touching the memory to turn the PAQ_FLAG_MODIFIED back on).
+             * A page that was not written stays modified: the bits are cleared
+             * only below, once the write is known to have completed.
              */
-            (void) pte_temp_map(mm->obj_ref->adp, vaddr, pq, mm, QUANTUM_SIZE,
-                                do_write, data);
-            got = data->got;
-            if (got == -1)
-                return errno;
+            r = pte_temp_map(mm->obj_ref->adp, vaddr, pq, mm, QUANTUM_SIZE,
+                             do_write, data);
+            if (r != EOK)
+                return r;
         }
         pa_pq_and_not_flags(pq, bits);
         ++pq;

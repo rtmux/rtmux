@@ -115,7 +115,8 @@ if test "$rtmux_run" = "pte-partial"; then
     echo "RTMux pte-partial: BEGIN"
     /bin/pipe &
     if waitfor /dev/pipe 10 && /bin/syscall_testing --pte-partial-map &&
-        /bin/syscall_testing --fresh-privatizations; then
+        /bin/syscall_testing --fresh-privatizations &&
+        /bin/syscall_testing --msync-failed-write; then
         echo "RTMux pte-partial: PASS"
     else
         echo "RTMux pte-partial: FAIL"

@@ -83,6 +83,8 @@ struct sr_ctl {
     atomic_int ident_mode; /* 1: honor, 2: ignore, 3: ignore without identity */
     atomic_int mmap_calls;
     atomic_int ident_calls;
+    atomic_int foreign; /* server: answer _IO_MMAP with this connection id, when not 0 */
+    atomic_int cold_version; /* the cold server's byte, when not 0 */
 };
 
 static struct sr_ctl *sr_map_ctl(int create)
@@ -188,7 +190,9 @@ static int sr_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
         n = (size_t) (size - pos);
     if (n > sizeof sr_buf)
         n = sizeof sr_buf;
-    memset(sr_buf, atomic_load(&sr_server_ctl->version), n);
+    int byte = sr_cold_mode ? atomic_load(&sr_server_ctl->cold_version) : 0;
+
+    memset(sr_buf, byte ? byte : atomic_load(&sr_server_ctl->version), n);
     SETIOV(ctp->iov, sr_buf, n);
     _IO_SET_READ_NBYTES(ctp, n);
     return IOSERV_NPARTS(1);
@@ -223,6 +227,12 @@ static int sr_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *ocb)
     }
 
     (void) ocb;
+    if (!sr_cold_mode && atomic_load(&sr_server_ctl->foreign) > 0) {
+        /* Name a connection this server never made, as a hostile server would. */
+        memset(&msg->o, 0, sizeof msg->o);
+        msg->o.coid = atomic_load(&sr_server_ctl->foreign);
+        return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+    }
     if (fresh || sr_mapping_coid == -1) {
         void *map_ocb = calloc(1, sizeof(int));
 
@@ -1005,6 +1015,89 @@ out_ident:
                   "mapping OCBs did not drain while the server was alive");
         (void) kill(server, SIGKILL);
         (void) waitpid(server, NULL, 0);
+    }
+    (void) munmap(ctl, SR_PAGE);
+    (void) shm_unlink(SR_CTL);
+}
+
+/* A server's _IO_MMAP reply names a connection of roottask's. Roottask must take
+ * a name other than the request's own only when an object already holds it and
+ * it leads to that server's channel. Another server holds a file here; the first
+ * server, which has bound nothing, answers with each connection id in turn. A
+ * map that reads the other server's byte got that file through the first
+ * server's name for it. The name that is the request's own connection is the
+ * server's ordinary reply and fails differently here, which the detail records.
+ */
+void test_mmap_reply_foreign_coid(void)
+{
+    enum { COID_MAX = 512 };
+    struct sr_ctl *ctl;
+    pid_t server = -1, cold = -1;
+    void *held = MAP_FAILED;
+    int fd = -1, cold_fd = -1, foreign = 0, refused = 0, mapped = 0;
+    int odd_coid = 0, odd_errno = 0;
+    char detail[96];
+
+    (void) shm_unlink(SR_CTL);
+    ctl = sr_map_ctl(1);
+    if (!ctl) {
+        test_fail("mmap reply foreign id fixture", "shared control allocation failed");
+        return;
+    }
+    atomic_store(&ctl->plain, 1);
+    atomic_store(&ctl->version, 'A');
+    atomic_store(&ctl->cold_version, 'B');
+    server = sr_spawn("server");
+    cold = sr_spawn("cold-server");
+    if (server == -1 || cold == -1 || !test_wait_flag(&ctl->ready, 1, SR_WAIT_MS) ||
+        !test_wait_flag(&ctl->cold_ready, 1, SR_WAIT_MS) ||
+        (fd = open(SR_FILE, O_RDONLY)) == -1 ||
+        (cold_fd = open(SR_COLD_FILE, O_RDONLY)) == -1 ||
+        (held = mmap(NULL, SR_PAGE, PROT_READ, MAP_SHARED, cold_fd, 0)) == MAP_FAILED) {
+        test_fail("mmap reply foreign id fixture", "servers or the held map failed");
+        goto out_foreign;
+    }
+    for (int coid = 1; coid <= COID_MAX && !foreign; coid++) {
+        volatile unsigned char *p;
+
+        atomic_store(&ctl->foreign, coid);
+        errno = 0;
+        p = mmap(NULL, SR_PAGE, PROT_READ, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) {
+            if (errno == EBADF)
+                refused++;
+            else if (!odd_errno) {
+                odd_coid = coid;
+                odd_errno = errno;
+            }
+            continue;
+        }
+        mapped++;
+        foreign = p[0] == 'B';
+        (void) munmap((void *) p, SR_PAGE);
+    }
+    snprintf(detail, sizeof detail, "foreign=%d refused=%d (coid %d errno %d) mapped=%d",
+             foreign, refused, odd_coid, odd_errno, mapped);
+    /* Nearly every id is nobody's: those must fail with EBADF. A few ids belong
+     * to roottask's own objects and fail with another errno.
+     */
+    check(!foreign && refused >= COID_MAX - 8,
+          "mmap refuses a reply naming another server's connection", detail);
+out_foreign:
+    atomic_store(&ctl->foreign, 0);
+    if (held != MAP_FAILED)
+        (void) munmap(held, SR_PAGE);
+    if (cold_fd != -1)
+        (void) close(cold_fd);
+    if (fd != -1)
+        (void) close(fd);
+    if (cold != -1) {
+        (void) kill(cold, SIGKILL);
+        (void) test_waitpid(cold, NULL);
+    }
+    if (server != -1) {
+        (void) kill(server, SIGKILL);
+        (void) test_waitpid(server, NULL);
     }
     (void) munmap(ctl, SR_PAGE);
     (void) shm_unlink(SR_CTL);
