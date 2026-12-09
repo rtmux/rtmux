@@ -112,6 +112,7 @@
 #define KILL_FILE_BYTES (64UL * 1024 * 1024)
 #define KILL_FILE_CHUNK (64 * 1024)
 #define KILL_FILE_CHUNK_MS 2
+#define KILL_FILE_SLOW_FILL 4 /* slow-fill: that many times the pause per chunk */
 #define KILL_FILE_MOUNT "/kill-busy-file"
 #define KILL_FILE_PATH KILL_FILE_MOUNT "/f"
 #define KILL_FILE_WAIT_NS 20000000000ULL /* for the server and its first read */
@@ -619,8 +620,9 @@ static void test_kill_creating(void)
 }
 
 /* --slow-file-server [mmap-hold|mmap-long|stat-hold|stat-order|read-hold|
- * read-timeout]: serve KILL_FILE_PATH, a file of KILL_FILE_BYTES zeros whose
- * reads take KILL_FILE_CHUNK_MS for each KILL_FILE_CHUNK. Writes 'R' on fd 4
+ * read-timeout|slow-fill]: serve KILL_FILE_PATH, a file of KILL_FILE_BYTES
+ * zeros whose reads take KILL_FILE_CHUNK_MS for each KILL_FILE_CHUNK, or
+ * KILL_FILE_SLOW_FILL times that with slow-fill. Writes 'R' on fd 4
  * once it is attached and 'S' when the first read begins. With mmap-hold it
  * writes 'M' when roottask first asks it for a mapping (_IO_MMAP) and answers
  * KILL_FILE_HOLD_MS later, writing 'm' as it does; mmap-long is the same with
@@ -733,7 +735,8 @@ static int kf_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
 
         if (msg_write(ctp->rcvid, kf_zero, (int) c, (int) done) == -1)
             return errno;
-        sleep_ms(KILL_FILE_CHUNK_MS);
+        sleep_ms(KILL_FILE_CHUNK_MS *
+                 (strcmp(kf_mode, "slow-fill") ? 1 : KILL_FILE_SLOW_FILL));
     }
     (void) msg_reply(ctp->rcvid, (int) n, NULL, 0);
     return IOSERV_NOREPLY;
@@ -1131,8 +1134,14 @@ static bool kb_file_gauges_back(long conn0, long obj0, long *conn, long *obj)
 static bool kb_kill_file_map_once(const struct kb_file_case *fc, bool last)
 {
     const char *name = fc->name;
+    /* Two peers set up a second MAP while the first one's fill runs, and on a
+     * loaded host that took as long as the fill did; a slower fill outlasts it.
+     */
     char *server_argv[] = {"syscall_testing", "--slow-file-server",
-                           (char *) fc->server_mode, NULL};
+                           (char *) (fc->server_mode ? fc->server_mode
+                                     : fc->peers == 2 ? "slow-fill"
+                                                      : NULL),
+                           NULL};
     /* The stat case needs the stat that follows the mmap. */
     bool shared = fc->server_mode && !strcmp(fc->server_mode, "stat-hold");
     char *map_argv[] = {"syscall_testing",
