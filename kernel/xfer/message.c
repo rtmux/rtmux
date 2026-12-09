@@ -67,8 +67,9 @@ static int xfer_entry(const iov_t *e,
 }
 
 /* Move data until a vector runs out, or a bounded walk has done its step of
- * work. A fault longjmps to the env xferiov armed. On XFER_YIELD the walk holds
- * the position to resume from and msglen counts the bytes moved.
+ * work. A fault longjmps to the env xferiov armed, leaving in_copy to say
+ * whether it stopped a copy or the read of an entry. On XFER_YIELD the walk
+ * holds the position to resume from and msglen counts the bytes moved.
  */
 static int xferiov_walk(thread_t *sthp, struct xfer_walk *w)
 {
@@ -89,7 +90,11 @@ static int xferiov_walk(thread_t *sthp, struct xfer_walk *w)
         n = min_size(dtot - w->doff, stot - w->soff);
         if (sp)
             n = min_size(n, XFER_STEP_BYTES - sp->bytes);
+        w->in_copy = true;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); /* a fault must find it set */
         xfer_cpy(sthp, dbase + w->doff, sbase + w->soff, n);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        w->in_copy = false;
         w->doff += n;
         w->soff += n;
         if (sp)

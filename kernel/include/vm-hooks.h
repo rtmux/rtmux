@@ -31,53 +31,53 @@ struct fault_info;
  * The kernel half (vm_ops, kernel/mm/core.c) ignores pid where it still has prp
  * in scope. The two halves share the same MMF table shape.
  */
-#define MM_FUNCS(extra)                                                       \
-    MMF(void, init_mem, (int phase), extra)                                   \
-    MMF(void, as, (process_t * prp, process_t * *pactprp), extra)             \
-    MMF(int, fault, (struct fault_info *), extra)                             \
-    MMF(int, map_xfer,                                                        \
-        (process_t * actprp, process_t * prp, iov_t * *piov, int *pparts,     \
-         size_t *poff, iov_t *niov, int *pnparts, unsigned flags),            \
-        extra)                                                                \
-    MMF(int, mcreate, (process_t * prp), extra)                               \
-    MMF(void, mdestroy, (process_t * prp), extra)                             \
-    MMF(int, dup,                                                             \
-        (pid_t pprp_pid, process_t * pprp, pid_t prp_pid, process_t * prp),   \
-        extra)                                                                \
-    MMF(int, mmap,                                                            \
-        (pid_t pid, process_t * prp, uintptr_t addr, size_t len, int prot,    \
-         int flags, path_object_t *obp, uint64_t off, size_t align,           \
-         size_t prealloc, int fd, void **vaddr, size_t *size),                \
-        extra)                                                                \
-    MMF(int, munmap,                                                          \
-        (pid_t pid, process_t * prp, uintptr_t addr, size_t len, int flags),  \
-        extra)                                                                \
-    MMF(int, mprotect,                                                        \
-        (pid_t pid, process_t * prp, uintptr_t addr, size_t len, int prot),   \
-        extra)                                                                \
-    MMF(int, msync,                                                           \
-        (pid_t pid, process_t * prp, uintptr_t addr, size_t len, int flags),  \
-        extra)                                                                \
-    MMF(unsigned, vaddrinfo,                                                  \
-        (pid_t pid, process_t * prp, uintptr_t vaddr, paddr_t *paddrp,        \
-         size_t *lenp, unsigned flags),                                       \
-        extra)                                                                \
-    MMF(path_object_t *, vaddr_to_memobj,                                     \
-        (process_t * prp, void *vaddr, paddr_t *offset, int create), extra)   \
-    MMF(size_t, mapinfo,                                                      \
-        (pid_t pid, process_t * prp, uintptr_t vaddr,                         \
-         struct _procfs_map_info *info, struct _procfs_debug_info *debug,     \
-         size_t, path_object_t **, int *fd, size_t *contigp),                 \
-        extra)                                                                \
-    MMF(int, debuginfo,                                                       \
-        (pid_t pid, process_t * prp, struct _mem_debug_info * info), extra)   \
-    MMF(int, resize, (path_object_t * obp, size_t size), extra)               \
-    MMF(int, memobj_phys, (path_object_t * obp, paddr_t pa), extra)           \
-    MMF(int, validate,                                                        \
-        (pid_t pid, process_t * prp, uintptr_t start, size_t len, int flags), \
-        extra)                                                                \
-    MMF(int, madvise,                                                         \
-        (pid_t pid, process_t * prp, uintptr_t start, size_t len, int flags), \
+#define MM_FUNCS(extra)                                                        \
+    MMF(void, init_mem, (int phase), extra)                                    \
+    MMF(void, as, (process_t * prp, process_t * *pactprp), extra)              \
+    MMF(int, fault, (struct fault_info *), extra)                              \
+    MMF(int, map_xfer,                                                         \
+        (process_t * actprp, process_t * prp, iov_t * *piov, int *pparts,      \
+         size_t *poff, iov_t *niov, iov_t *uva, int *pnparts, unsigned flags), \
+        extra)                                                                 \
+    MMF(int, mcreate, (process_t * prp), extra)                                \
+    MMF(void, mdestroy, (process_t * prp), extra)                              \
+    MMF(int, dup,                                                              \
+        (pid_t pprp_pid, process_t * pprp, pid_t prp_pid, process_t * prp),    \
+        extra)                                                                 \
+    MMF(int, mmap,                                                             \
+        (pid_t pid, process_t * prp, uintptr_t addr, size_t len, int prot,     \
+         int flags, path_object_t *obp, uint64_t off, size_t align,            \
+         size_t prealloc, int fd, void **vaddr, size_t *size),                 \
+        extra)                                                                 \
+    MMF(int, munmap,                                                           \
+        (pid_t pid, process_t * prp, uintptr_t addr, size_t len, int flags),   \
+        extra)                                                                 \
+    MMF(int, mprotect,                                                         \
+        (pid_t pid, process_t * prp, uintptr_t addr, size_t len, int prot),    \
+        extra)                                                                 \
+    MMF(int, msync,                                                            \
+        (pid_t pid, process_t * prp, uintptr_t addr, size_t len, int flags),   \
+        extra)                                                                 \
+    MMF(unsigned, vaddrinfo,                                                   \
+        (pid_t pid, process_t * prp, uintptr_t vaddr, paddr_t *paddrp,         \
+         size_t *lenp, unsigned flags),                                        \
+        extra)                                                                 \
+    MMF(path_object_t *, vaddr_to_memobj,                                      \
+        (process_t * prp, void *vaddr, paddr_t *offset, int create), extra)    \
+    MMF(size_t, mapinfo,                                                       \
+        (pid_t pid, process_t * prp, uintptr_t vaddr,                          \
+         struct _procfs_map_info *info, struct _procfs_debug_info *debug,      \
+         size_t, path_object_t **, int *fd, size_t *contigp),                  \
+        extra)                                                                 \
+    MMF(int, debuginfo,                                                        \
+        (pid_t pid, process_t * prp, struct _mem_debug_info * info), extra)    \
+    MMF(int, resize, (path_object_t * obp, size_t size), extra)                \
+    MMF(int, memobj_phys, (path_object_t * obp, paddr_t pa), extra)            \
+    MMF(int, validate,                                                         \
+        (pid_t pid, process_t * prp, uintptr_t start, size_t len, int flags),  \
+        extra)                                                                 \
+    MMF(int, madvise,                                                          \
+        (pid_t pid, process_t * prp, uintptr_t start, size_t len, int flags),  \
         extra)
 
 #define AS_FUNCS(extra)                                                       \
