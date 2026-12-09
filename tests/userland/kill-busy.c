@@ -917,16 +917,20 @@ static int kb_peer_map(pid_t pid, const struct _mem_map *map)
 
 /* --peer-map-child PID [tell|shared]: map the slow file into process PID's
  * address space (_MEM_PEER), as a debugger or loader would; with tell, write
- * 'P' on fd 4 as the MAP is sent, and with shared, make the MAP shared. Exit 0
- * if the MAP succeeded, 2 if it failed because the target was gone (ESRCH), 1
- * if it failed otherwise, 4 if the file could not be opened or fd 4 written.
+ * 'B' on fd 4 before the file is opened and 'P' as the MAP is sent, and with
+ * shared, make the MAP shared. Exit 0 if the MAP succeeded, 2 if it failed
+ * because the target was gone (ESRCH), 1 if it failed otherwise, 4 if the file
+ * could not be opened or fd 4 written.
  */
 int kill_peer_map_child(const char *pid_arg, const char *how)
 {
     bool tell = how && !strcmp(how, "tell");
     struct _mem_map map;
-    int fd = open(KILL_FILE_PATH, O_RDONLY), status;
+    int fd, status;
 
+    if (tell && write(4, "B", 1) != 1)
+        return 4;
+    fd = open(KILL_FILE_PATH, O_RDONLY);
     if (fd < 0)
         return 4;
     memset(&map, 0, sizeof map);
@@ -1138,7 +1142,7 @@ static bool kb_kill_file_map_once(const struct kb_file_case *fc, bool last)
                         NULL};
     char *idle_argv[] = {"syscall_testing", "--slow-reap-child", NULL};
     char *ack_argv[] = {"syscall_testing", "--exec-ack-child", NULL};
-    char pidarg[16], c, detail[384];
+    char pidarg[16], c, detail[384], steps[128] = "";
     char *peer_argv[] = {"syscall_testing", "--peer-map-child", pidarg,
                          shared ? "shared" : NULL, NULL};
     char *tell_argv[] = {"syscall_testing", "--peer-map-child", pidarg, "tell",
@@ -1202,13 +1206,33 @@ static bool kb_kill_file_map_once(const struct kb_file_case *fc, bool last)
      * roottask, reply-blocked on its memory manager connection (received, not
      * queued; a block on the pipe write is not that), while the MAP waits for
      * the first one. Roottask tries the address-space lock right after it
-     * receives the MAP; the 200 ms below is for that.
+     * receives the MAP; the 200 ms below is for that. Each step is timed, so a
+     * setup that outlasts the first MAP says which step took the time.
      */
-    if (fc->peers == 2 && (!kb_read_byte(mrd, &c, KILL_FILE_WAIT_NS) ||
-                           c != 'P' ||
-                           !thread_blocks_on(mapper[1], (int) VM_COID))) {
-        test_fail(name, "the second MAP was never sent");
-        goto out;
+    if (fc->peers == 2) {
+        uint64_t spawned = test_mono_ns(), started, sent;
+        bool ok, blocked;
+
+        ok = kb_read_byte(mrd, &c, KILL_FILE_WAIT_NS) && c == 'B';
+        started = test_mono_ns();
+        ok = ok && kb_read_byte(mrd, &c, KILL_FILE_WAIT_NS) && c == 'P';
+        sent = test_mono_ns();
+        blocked = ok && thread_blocks_on(mapper[1], (int) VM_COID);
+        (void) snprintf(
+            steps, sizeof steps,
+            "; mapper 2 spawned at %llu, started at %llu, sent at %llu, "
+            "%s at %llu ms",
+            (unsigned long long) ((spawned - t_fill) / 1000000),
+            (unsigned long long) ((started - t_fill) / 1000000),
+            (unsigned long long) ((sent - t_fill) / 1000000),
+            blocked ? "blocked" : "not seen blocked",
+            (unsigned long long) ((test_mono_ns() - t_fill) / 1000000));
+        if (!blocked) {
+            (void) snprintf(detail, sizeof detail,
+                            "the second MAP was never sent%s", steps);
+            test_fail(name, detail);
+            goto out;
+        }
     }
     if (fc->peers < 2 &&
         (!kb_read_byte(rd, &c, KILL_FILE_WAIT_NS) || c != fc->wait_for)) {
@@ -1229,9 +1253,10 @@ static bool kb_kill_file_map_once(const struct kb_file_case *fc, bool last)
             (void) snprintf(
                 detail, sizeof detail,
                 "MAP %d was over before the kill (mapper status "
-                "0x%x), %llu ms after the first read began",
+                "0x%x), %llu ms after the first read began%s",
                 i + 1, mstatus,
-                (unsigned long long) ((test_mono_ns() - t_fill) / 1000000));
+                (unsigned long long) ((test_mono_ns() - t_fill) / 1000000),
+                steps);
             /* Arming did not hold: the fill ended before the kill could be
              * sent, so the kill never met the MAP. That is the fixture's
              * state, not what the kill does, and a fresh try arms it again;
