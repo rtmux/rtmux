@@ -1890,6 +1890,15 @@ static sync_t *robust_word_if_dead(process_t *prp,
     return NULL;
 }
 
+/* The kernel has written the lock word at uva of prp through the direct map: a
+ * page of a tracked shared file mapping takes it as a store, as the fault of a
+ * store through the mapping would have. Caller holds as_slock.
+ */
+static void robust_word_stored(process_t *prp, sync_t *uva, sync_t *ks)
+{
+    mm_range_stored(prp, uva, ks, sizeof(sync_t));
+}
+
 /* Hand on one robust mutex whose holder, dead, is being destroyed; see ROBUST
  * MUTEXES.
  *
@@ -1930,6 +1939,7 @@ static struct robust_hold *robust_hand_on(thread_t *dead,
             mutex_mark_inconsistent(ks);
             *(volatile unsigned long *) &ks->owner =
                 SYNC_OWNER(cand) | mutex_waiting_bit_locked(c, key, ts, cand);
+            robust_word_stored(cand->process, cand->args.mu.mutex, ks);
             head = cand;
         }
         kspinlock_unlock(&as_slock);
@@ -1946,8 +1956,10 @@ static struct robust_hold *robust_hand_on(thread_t *dead,
     if (!head && !ks && rec) {
         kspinlock_lock(&as_slock);
         ks = robust_word_if_dead(dead->process, dead_uva, key, dead_word);
-        if (ks)
+        if (ks) {
             mutex_set_dead(ks);
+            robust_word_stored(dead->process, dead_uva, ks);
+        }
         kspinlock_unlock(&as_slock);
     }
 
@@ -2167,6 +2179,8 @@ static void mutex_owner_died_waiters(thread_t *thp, struct sync_chain *c)
             kspinlock_lock(&as_slock);
             ks = robust_word_locked(w->process, w->args.mu.mutex, key);
             failed = ks && mutex_fail_dead_owner(ks, dead_word);
+            if (failed)
+                robust_word_stored(w->process, w->args.mu.mutex, ks);
             kspinlock_unlock(&as_slock);
             if (failed) {
                 /* w is readied here: leave the walk and start over. */

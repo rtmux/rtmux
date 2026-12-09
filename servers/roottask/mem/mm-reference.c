@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdatomic.h>
 #include "as.h"
 #include "pa-pq.h"
 #include "root-process.h"
@@ -395,6 +396,7 @@ static int pq_map(path_object_t *obp,
     unsigned paq_flag_intersection;
     unsigned mask;
     unsigned map_type;
+    bool file_shared;
     int need_dcache_flush_for_icache;
     unsigned deferred;
 
@@ -402,6 +404,12 @@ static int pq_map(path_object_t *obp,
     or = mm->obj_ref;
     mmap_flags = mm->mmap_flags;
     map_type = mmap_flags & MAP_TYPE;
+
+    /* A reference does not mark the pages of a shared file mapping as modified:
+     * its stores are told by the dirty bit of its entries, and with
+     * MAP_NOSYNCFILE they are not written at all.
+     */
+    file_shared = or->obp->hdr.type == OBJECT_MEM_FD && map_type == MAP_SHARED;
     start = data->va;
     paddr = pa_quantum_to_paddr(pq);
     need_dcache_flush_for_icache = 0;
@@ -449,7 +457,7 @@ static int pq_map(path_object_t *obp,
         r = pte_map(or->adp, start, data->va - 1, (int) mmap_flags, or->obp,
                     paddr, 0);
         if (r == EOK) {
-            if (mmap_flags & PROT_WRITE) {
+            if ((mmap_flags & PROT_WRITE) && !file_shared) {
                 pa_pq_or_flags(pq, PAQ_FLAG_MODIFIED);
             }
             if (!(mmap_flags & PROT_NOCACHE) &&
@@ -489,7 +497,7 @@ static int pq_map(path_object_t *obp,
             for (;;) {
                 unsigned cur_flags = pa_pq_flags(pq);
                 paq_flag_intersection &= cur_flags;
-                if (data->flags & MR_WRITE) {
+                if ((data->flags & MR_WRITE) && !file_shared) {
                     pa_pq_or_flags(pq, PAQ_FLAG_MODIFIED);
                 }
                 if (!(mmap_flags & PROT_EXEC) && data->icache_check &&
@@ -505,7 +513,7 @@ static int pq_map(path_object_t *obp,
                 if (!(pa_pq_flags(pq) & PAQ_FLAG_INITIALIZED))
                     break;
             }
-            if (data->flags & MR_WRITE) {
+            if ((data->flags & MR_WRITE) || file_shared) {
                 mask = ~0U;
             } else if ((paq_flag_intersection & PAQ_FLAG_MODIFIED) &&
                        (map_type == MAP_SHARED)) {
@@ -1005,7 +1013,8 @@ int memory_reference(struct mm_map **mmp,
             }
         } else if (obp->hdr.type == OBJECT_MEM_FD) {
             if (!(mm->mmap_flags & MAP_NOSYNCFILE)) {
-                obp->mem.mm.flags |= MM_FDMEM_NEEDSSYNC;
+                atomic_store_explicit(&obp->mem.mm.needssync, true,
+                                      memory_order_relaxed);
             }
         }
     }

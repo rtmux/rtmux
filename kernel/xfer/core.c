@@ -547,6 +547,7 @@ static int xfermsg_run(thread_t *dthp,
         if (sprp == prp) {
             if (dprp != prp) {
                 iov_t iovlist[XFER_IOV_NUM];
+                iov_t uvalist[XFER_IOV_NUM];
                 iov_t *dst0;
                 size_t doff0;
                 uint32_t msglen0;
@@ -567,9 +568,9 @@ static int xfermsg_run(thread_t *dthp,
                     dst0 = dst;
                     doff0 = doff;
                     msglen0 = sthp->args.ms.msglen;
-                    nbytes =
-                        vm_ops->map_xfer(prp, dprp, (iov_t **) &dst, &dparts,
-                                         &doff, iovlist, &parts, dflags);
+                    nbytes = vm_ops->map_xfer(prp, dprp, (iov_t **) &dst,
+                                              &dparts, &doff, iovlist, uvalist,
+                                              &parts, dflags);
                     if (nbytes <= 0) {
                         if (nbytes == 0) {
                             break;
@@ -588,7 +589,24 @@ static int xfermsg_run(thread_t *dthp,
                     SET_XFER_HANDLER(&xfer_src_handlers);
                     w = (struct xfer_walk) {iovlist, src, parts,  sparts, 0,
                                             soff,    0,   sbound, sp};
-                    if ((status = xferiov(sthp, &w)) != 0) {
+                    status = xferiov(sthp, &w);
+
+                    /* The bytes moved, and after a fault of the copy in the
+                     * source one more: the chunk that stopped lies in one
+                     * entry, which for a tracked page is within that page, and
+                     * may have written some of it without counting any, so its
+                     * page is marked (perhaps with no byte of it written). A
+                     * source entry that cannot be read or is refused wrote
+                     * nothing past the count, and a yield is exact (the count
+                     * is of whole chunks). Pages further on are not marked.
+                     */
+                    if (dflags & MAPADDR_FLAGS_WRITE)
+                        mm_xfer_stored(
+                            dprp, uvalist, iovlist, parts,
+                            (size_t) (sthp->args.ms.msglen - msglen0) +
+                                (status == XFER_SRC_FAULT && w.in_copy ? 1
+                                                                       : 0));
+                    if (status != 0) {
                         if (status == XFER_YIELD) {
                             XFER_PEEK_STOP();
                             return xfer_yield(
@@ -633,7 +651,7 @@ static int xfermsg_run(thread_t *dthp,
                 soff0 = soff;
                 msglen0 = sthp->args.ms.msglen;
                 nbytes = vm_ops->map_xfer(prp, sprp, (iov_t **) &src, &sparts,
-                                          &soff, iovlist, &parts, sflags);
+                                          &soff, iovlist, NULL, &parts, sflags);
 
                 if (nbytes <= 0) {
                     if (nbytes == 0) {

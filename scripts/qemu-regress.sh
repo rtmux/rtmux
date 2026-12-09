@@ -4121,6 +4121,81 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  msync stores a page whose earlier write-back failed[[:space:]]*$' \
             '^  PASS  msync reports a short write-back[[:space:]]*$' \
             '^  PASS  msync stores a page whose short write-back was retried[[:space:]]*$' \
+            '^  PASS  msync keeps a page it could not map[[:space:]]*$' \
+            '^  PASS  msync keeps a page whose write failed[[:space:]]*$' \
+            '^  PASS  msync keeps a page whose write stopped short[[:space:]]*$' \
+            "^  PASS  msync fails when it cannot take a page's store[[:space:]]*\$" \
+            '^  PASS  msync writes nothing past a truncated end[[:space:]]*$' \
+            '^  PASS  msync leaves what a no-sync mapping only references[[:space:]]*$' \
+            "^  PASS  msync writes what a grown file's page holds[[:space:]]*\$" \
+            "^  PASS  msync reads appended bytes of a grown file[[:space:]]*\$" \
+            "^  PASS  msync reads appended bytes after a later mmap[[:space:]]*\$" \
+            "^  PASS  msync reads appended bytes after each growth[[:space:]]*\$" \
+            '^  PASS  msync keeps a store and the bytes appended after it[[:space:]]*$' \
+            '^  PASS  msync takes a large growth a few pages at a time[[:space:]]*$' \
+            "^  PASS  msync drops a store past a shrunk file's end[[:space:]]*\$" \
+            "^  PASS  msync drops a store past the file's end in its last page[[:space:]]*\$" \
+            '^  PASS  munmap removes its entries before it writes[[:space:]]*$' \
+            '^  PASS  msync writes a page a long read filled[[:space:]]*$' \
+            '^  PASS  read into a read-only private mapping fails[[:space:]]*$' \
+            '^  PASS  msync writes the next page a faulted read reached[[:space:]]*$' \
+            '^  PASS  msync writes only the pages a faulted read reached[[:space:]]*$' \
+            "^  PASS  msync skips the page after a reply's refused entry[[:space:]]*\$" \
+            '^  PASS  a faulted read into a read-only mapping writes nothing[[:space:]]*$' \
+            '^  PASS  a process that stores and exits has its stores written[[:space:]]*$' \
+            '^  PASS  a robust mutex word the kernel marks is written[[:space:]]*$' \
+            '^  PASS  a long read into a page already stored to is written[[:space:]]*$' \
+            '^  PASS  a new view works after msync invalidate[[:space:]]*$' \
+            '^  PASS  msync refuses a size it cannot hold[[:space:]]*$' \
+            '^  PASS  msync of a file only read through asks its server nothing[[:space:]]*$' \
+            '^  PASS  munmap of a mapping of a read-only file collects nothing[[:space:]]*$' \
+            '^  PASS  munmap whose collection failed keeps a store made meanwhile[[:space:]]*$' \
+            "^  PASS  a shrunk file's lost page does not hold back a reload[[:space:]]*\$" \
+            '^  PASS  msync keeps bytes appended before the writable mmap[[:space:]]*$' \
+            '^  PASS  msync writes a page again after a shrink and regrowth[[:space:]]*$' \
+            '^  PASS  msync does not return bytes a truncation removed[[:space:]]*$' \
+            '^  PASS  msync writes the pages after one that fails[[:space:]]*$' \
+            '^  PASS  msync takes no bytes a read only claims[[:space:]]*$' \
+            '^  PASS  msync forgets a growth that failed partway[[:space:]]*$' \
+            '^  PASS  msync writes the pages below a growth that failed[[:space:]]*$' \
+            '^  PASS  unmapping a read-only mapping writes nothing[[:space:]]*$' \
+            '^  PASS  msync of a killed process stops between pages[[:space:]]*$' \
+            '^  PASS  msync invalidate keeps a store made meanwhile[[:space:]]*$' \
+            '^  PASS  msync invalidate that fails keeps the mapping[[:space:]]*$' \
+            '^  PASS  msync invalidate alone keeps a store[[:space:]]*$' \
+            '^  PASS  msync invalidate of a PROT_NONE mapping keeps stores[[:space:]]*$' \
+            '^  PASS  msync writes a page a read\(\) filled[[:space:]]*$' \
+            '^  PASS  msync writes only the pages a short read reached[[:space:]]*$' \
+            '^  PASS  read into a read-only shared mapping fails[[:space:]]*$' \
+            '^  PASS  msync invalidate through a reader keeps other stores[[:space:]]*$' \
+            '^  PASS  msync beside an mmap leaves its reload alone[[:space:]]*$' \
+            '^  PASS  msync writes a store made before mprotect took write[[:space:]]*$' \
+            '^  PASS  msync writes a page past the size it last knew[[:space:]]*$' \
+            '^  PASS  msync fails a write that claims more than it was given[[:space:]]*$' \
+            '^  PASS  msync writes a store made after an earlier msync[[:space:]]*$' \
+            '^  PASS  msync writes a store made after mprotect gave write[[:space:]]*$' \
+            '^  PASS  msync writes a store through a mapping made read-only[[:space:]]*$' \
+            '^  PASS  munmap writes a store made after msync[[:space:]]*$' \
+            '^  PASS  a later mmap of a changed file keeps unwritten stores[[:space:]]*$' \
+            '^  PASS  msync keeps a store made past a size it asks[[:space:]]*$' \
+            '^  PASS  msync zeros no store made past a size it asks[[:space:]]*$' \
+            '^  PASS  msync invalidate keeps a store past its first size[[:space:]]*$' \
+            '^  PASS  msync keeps a store past the size it grows to[[:space:]]*$' \
+            '^  PASS  an mmap.s old size erases no store[[:space:]]*$' \
+            '^  PASS  an mmap.s old size erases no collected store[[:space:]]*$' \
+            '^  PASS  msync drops what a truncation left beside a store[[:space:]]*$' \
+            '^  PASS  a later mmap keeps a modified page after a clean one[[:space:]]*$' \
+            '^  PASS  munmap whose collection always fails still unmaps[[:space:]]*$' \
+            '^  PASS  a failed growth keeps stores made meanwhile[[:space:]]*$' \
+            '^  PASS  a growth keeps stores made while it reads[[:space:]]*$' \
+            '^  PASS  a growth whose collection fails keeps a store[[:space:]]*$' \
+            '^  PASS  a failed growth keeps a store past the old size[[:space:]]*$' \
+            '^  PASS  a munmap whose growth fails keeps a store[[:space:]]*$' \
+            '^  PASS  a failed munmap harvest writes no clean page[[:space:]]*$' \
+            '^  PASS  a failed invalidation invents no stores[[:space:]]*$' \
+            '^  PASS  munmap with unreadable dirty bits keeps stores[[:space:]]*$' \
+            '^  PASS  a failed munmap write-back keeps the page modified[[:space:]]*$' \
+            'munmap: pid [0-9]+: write back of 0x[0-9a-f]+-0x[0-9a-f]+ failed: ' \
             '^  PASS  private ELF page holds file bytes then BSS[[:space:]]*$' \
             '^  PASS  private ELF BSS leaves the shared page intact[[:space:]]*$' \
             '^  PASS  ELF mapping past EOF zero failure[[:space:]]*$' \

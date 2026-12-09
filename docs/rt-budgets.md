@@ -946,6 +946,17 @@ page tables a call needs are counted under the lock, allocated with it dropped,
 and installed under it; the count is a hold of its own (PREALLOC). A change
 that needs a remote flush targets only the harts running the address space.
 
+A shared file mapping adds three calls to this: `PTE_OP_CLEAN`, `PTE_OP_PEEK`
+and the unmap with `PTE_OP_TRACK`, which read the dirty bits of at most 64 pages
+per call, cut at 2 MiB boundaries, under the same hold. `PEEK` changes no entry
+and flushes nothing; the other two flush as a `PROT` does. The
+first store to a clean page of such a mapping also takes one store page fault
+on a hart that leaves the dirty bit to software (Svade): the handler sets it
+and returns without a lock (`user_fault_stale` in `arch/riscv/trap-handler.c`).
+A hart that sets the bit itself (Svadu) takes no fault. Under Svade a thread
+that must not take the fault stores to its pages once before its deadline-bound
+work starts, or maps the file without `MAP_SHARED` write access.
+
 Under `CONFIG_INSTRUMENTATION` the kernel times every hold by operation and
 `/bin/pte-span` reads the maxima through `RTMUX_TCTL_PTE_SPAN` in the rt-check
 sequence: five rounds of mapping and unmapping 64 MiB of anonymous memory while

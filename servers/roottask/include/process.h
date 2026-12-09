@@ -150,6 +150,7 @@ int vm_map_hold_state(pid_t pid);           /* PGRP_DEBUG_MAP_HELD */
 int proc_exit_unmap_fail_arm(pid_t pid);
 int mem_write_fail_arm(int stage);
 bool mem_write_fails(int stage);
+int mm_sync_fail_arm(int stage); /* PGRP_DEBUG_MSYNC_FAIL */
 #else
 #define mem_write_fails(stage) false
 #define proc_pgrp_window(where) ((void) 0)

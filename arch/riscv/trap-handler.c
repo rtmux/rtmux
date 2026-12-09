@@ -87,15 +87,19 @@ static int user_fault_past_end(uintptr_t va)
  * it (ksys_manipulate), and Sv39 lets another hart running the address space
  * keep the invalid entry it read before. The walk is the read-only one
  * user_fault_past_end makes; A is set on every user entry and D on every
- * writable one (prot_to_pte_bits), so an entry that allows the access cannot
- * fault again once fenced. An S-mode access counts only with SUM set, the one
- * way the kernel touches user pages (xfer); an S-mode fetch never does.
+ * writable one that is not tracked (prot_to_pte_bits), so an entry that allows
+ * the access cannot fault again once fenced; a tracked one takes its D here. An
+ * S-mode access counts only with SUM set, the one way the kernel touches user
+ * pages (xfer); an S-mode fetch never does.
  */
 static int user_fault_stale(uintptr_t va, uint64_t scause, uint64_t sstatus)
 {
     pagetable_t pgdir =
         (pagetable_t) PA_TO_VA((r_satp() & PTE_PPN_MASK) << PGSHIFT);
     uint64_t need = PTE_V | PTE_U | PTE_A;
+    const uint64_t trk = PTE_V | PTE_U | PTE_A | PTE_R | PTE_W | PTE_SW_TRK;
+    int level;
+    pte_t *pte;
     pte_t e;
 
     if ((sstatus & SSTATUS_SPP) &&
@@ -107,8 +111,26 @@ static int user_fault_stale(uintptr_t va, uint64_t scause, uint64_t sstatus)
         need |= PTE_W | PTE_D;
     else
         need |= PTE_R;
-    if (va >= MAXVA || !sv39_lookup_leaf(pgdir, va, NULL, &e) ||
-        (e & need) != need)
+    if (va >= MAXVA)
+        return 0;
+    pte = sv39_lookup_leaf(pgdir, va, &level, &e);
+    if (!pte)
+        return 0;
+    if (scause == RISCV_EXC_STORE_PAGE_FAULT && level == 0 && (e & trk) == trk &&
+        !(e & PTE_D)) {
+        /* The first store to a tracked page since it was cleaned: record it in
+         * PTE_D and go on. Only an entry that is valid, user, accessed and
+         * writable, and marked tracked, takes it; whoever changed or removed
+         * the entry meanwhile wins, as the compare says.
+         */
+        while ((e & trk) == trk && !(e & PTE_D) &&
+               !__atomic_compare_exchange_n(pte, &e, e | PTE_D, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            ;
+        sfence_vma();
+        return 1;
+    }
+    if ((e & need) != need)
         return 0;
     sfence_vma();
     return 1;

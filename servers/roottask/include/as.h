@@ -142,6 +142,8 @@ struct mm_pte_manipulate {
     unsigned special;
     unsigned shmem_flags;
     unsigned tlb_flush_pending;
+    /* PTE_OP_CLEAN, PEEK and a tracked UNMAP: bit n is the range's page n */
+    uint64_t dirty;
 };
 
 /* Set in tlb_flush_pending on return from __KSYS_PRIV_MANIPULATE when the
@@ -238,6 +240,26 @@ extern int pte_prot(unsigned *deferred,
                     uintptr_t,
                     unsigned,
                     path_object_t *);
+
+/* Whether stores through a mapping of a file with these flags are tracked, by
+ * the dirty bit of its page table entries (PTE_SW_TRK), and are to reach the
+ * file.
+ */
+static inline bool mm_flags_tracked(unsigned mmap_flags)
+{
+    return (mmap_flags & MAP_TYPE) == MAP_SHARED &&
+           !(mmap_flags & MAP_NOSYNCFILE);
+}
+
+/* The most a single kernel call manipulates: one 2 MiB region, so the time
+ * spent with interrupts off under the kernel's as_slock, and the tables it
+ * reserves for the walk before taking it, stay bounded.
+ */
+#define PTE_CHUNK ((uintptr_t) 2 * 1024 * 1024)
+
+extern int pte_clean(address_t *, uintptr_t, uintptr_t, uint64_t *);
+extern int pte_peek(address_t *, uintptr_t, uintptr_t, uint64_t *);
+extern int pte_unmap_harvest(address_t *, uintptr_t, uintptr_t, uint64_t *);
 extern int pte_unmap(address_t *, uintptr_t, uintptr_t, path_object_t *);
 extern int pte_bad(address_t *, uintptr_t, uintptr_t);
 extern int pte_prealloc(address_t *, uintptr_t, uintptr_t);
@@ -300,7 +322,14 @@ extern int ms_unmap(pid_t pid,
                     address_t *adp,
                     struct map_set *ms,
                     unsigned unmap_flags);
-extern int mm_sync(path_object_t *, struct mm_map *, int);
+extern int mm_sync_unmapping(path_object_t *, struct mm_map *);
+extern int mm_unmap_stored(path_object_t *, struct mm_map *);
+extern bool mm_has_unwritten(path_object_t *);
+extern int mm_fd_set_size(path_object_t *,
+                          off64_t size,
+                          uint64_t seq,
+                          pid_t caller);
+extern uint64_t vm_fd_stat_ticket(void);
 
 #define MR_NONE 0x0000
 #define MR_WRITE 0x0001

@@ -5,93 +5,769 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdatomic.h>
+#include <sys/procmsg.h>
+#include <sys/stat.h>
 #include "as.h"
+#include "mm-internal.h"
 #include "pa-pq.h"
+#include "process.h"
 #include "root-process.h"
 
 struct sync_data {
     off64_t off;
     struct mm_map *mm;
-    unsigned bits;
+    pid_t caller; /* of msync(): its exit stops the write-back; else 0 */
+    int error;    /* the first page's that did not reach the file */
+    bool lagging; /* the size is not the file's: stores past it are kept */
 };
 
-static int pte_off(struct mm_object_ref * or, struct mm_map *mm, void *d)
+/* The pages and bytes of the object one window of dirty bits stands for. */
+#define SYNC_WINDOW_PAGES PTE_DIRTY_PAGES
+#define SYNC_WINDOW_BYTES ((off64_t) SYNC_WINDOW_PAGES * QUANTUM_SIZE)
+
+/* The largest size a file is taken to have, wherever one is taken from the
+ * file's server. The margin keeps the sums of offsets and window steps that
+ * follow a size far from the end of off64_t.
+ */
+#define MM_FILE_SIZE_MAX (INT64_MAX - ((off64_t) 1 << 40))
+
+static bool size_ok(off64_t size)
 {
-    struct sync_data *data = d;
-    address_t *adp;
-    unsigned flags;
-    struct mm_map *sync_mm;
-    uint64_t sync_start;
-    uint64_t sync_end;
-    uint64_t start;
-    uint64_t end;
-    uintptr_t start_vaddr;
-    uintptr_t end_vaddr;
+    return size >= 0 && size <= MM_FILE_SIZE_MAX;
+}
 
-    adp = or->adp;
-    flags = mm->mmap_flags;
-    if (flags & data->bits) {
-        sync_mm = data->mm;
+/* The object offset one past the last byte mm maps; false if it does not fit.
+ */
+static bool map_end(const struct mm_map *mm, off64_t *end)
+{
+    return mm->offset >= 0 && mm->end - mm->start < (uintptr_t) INT64_MAX &&
+           !__builtin_add_overflow(mm->offset,
+                                   (off64_t) (mm->end - mm->start) + 1, end);
+}
 
-        /* Ends are inclusive, as are the PTE helpers' end addresses. mm_sync
-         * validated the sync range. Saturation lets an unrelated oversized
-         * alias be intersected without stopping the entire walk.
-         */
-        sync_start = (uint64_t) sync_mm->offset;
-        sync_end = sync_start + (uint64_t) (sync_mm->end - sync_mm->start);
-        start = (uint64_t) mm->offset;
-        if (__builtin_add_overflow(start, (uint64_t) (mm->end - mm->start),
-                                   &end))
-            end = UINT64_MAX;
-        if (start <= sync_end && sync_start <= end) {
-            if (start < sync_start)
-                start = sync_start;
-            if (end > sync_end)
-                end = sync_end;
-            start_vaddr =
-                mm->start + (uintptr_t) (start - (uint64_t) mm->offset);
-            end_vaddr = mm->start + (uintptr_t) (end - (uint64_t) mm->offset);
-            if (data->bits & PROT_READ) {
-                (void) pte_unmap(adp, start_vaddr, end_vaddr, or->obp);
-            } else {
-                (void) pte_prot(NULL, adp, start_vaddr, end_vaddr,
-                                flags & ~data->bits, or->obp);
-            }
+#ifdef CONFIG_DEBUG_INJECT
+/* The failure (PGRP_MSYNC_FAIL_*) the next write-back takes (every one of them
+ * for PGRP_MSYNC_FAIL_COLLECT_ALL and _LOST), or 0, and the one the last
+ * write-back that took an arm took (_PROC_JOBCTL_DEBUG, PGRP_DEBUG_MSYNC_FAIL).
+ */
+static _Atomic int msync_fail_armed;
+static _Atomic int msync_fail_taken;
+
+int mm_sync_fail_arm(int stage)
+{
+    if (stage < -PGRP_MSYNC_FAIL_COLLECT_LOST ||
+        stage > PGRP_MSYNC_FAIL_COLLECT_LOST)
+        return EINVAL;
+    if (stage < 0)
+        return atomic_load(&msync_fail_taken) == -stage ? EOK : EBUSY;
+    atomic_store(&msync_fail_taken, 0);
+    atomic_store(&msync_fail_armed, stage);
+    return EOK;
+}
+
+static bool msync_fails(int stage)
+{
+    int armed = atomic_load(&msync_fail_armed);
+
+    /* Every collection fails until disarmed, and with _LOST so does the look
+     * that the last unmap takes.
+     */
+    if ((stage == PGRP_MSYNC_FAIL_COLLECT &&
+         (armed == PGRP_MSYNC_FAIL_COLLECT_ALL ||
+          armed == PGRP_MSYNC_FAIL_COLLECT_LOST)) ||
+        (stage == PGRP_MSYNC_FAIL_COLLECT_LOST && armed == stage)) {
+        atomic_store(&msync_fail_taken, armed);
+        return true;
+    }
+    if (stage == PGRP_MSYNC_FAIL_COLLECT_LOST)
+        return false;
+    armed = stage;
+    if (!atomic_compare_exchange_strong(&msync_fail_armed, &armed, 0))
+        return false;
+    atomic_store(&msync_fail_taken, stage);
+    return true;
+}
+#else
+#define msync_fails(stage) false
+#endif
+
+
+/* Whether a store can have been made through mm: it is tracked, and was or is
+ * writable. A mapping of a file opened read-only is never writable (but for the
+ * loader's, which may have been), and its entries never have their dirty bit
+ * set: the exit of every process unmaps its program's text and libraries, and
+ * none of that needs a collection.
+ */
+static bool can_store(const struct mm_map *mm)
+{
+    return mm_flags_tracked(mm->mmap_flags) &&
+           (!(mm->extra_flags & EXTRA_FLAG_RDONLY) ||
+            (mm->extra_flags & EXTRA_FLAG_LOADER) ||
+            (mm->mmap_flags & PROT_WRITE));
+}
+
+/* The object offsets mm maps within [lo, hi): false if none. Offsets are page
+ * aligned and hi is exclusive.
+ */
+static bool overlap(const struct mm_map *mm,
+                    off64_t lo,
+                    off64_t hi,
+                    off64_t *from,
+                    off64_t *to)
+{
+    off64_t mlo = mm->offset;
+    off64_t mhi;
+
+    if (!map_end(mm, &mhi))
+        mhi = INT64_MAX;
+    *from = max(lo, mlo);
+    *to = min(hi, mhi);
+    return *from < *to;
+}
+
+
+/* The low n bits, n at most 64. */
+static uint64_t pages_mask(size_t n)
+{
+    return n >= 64 ? ~(uint64_t) 0 : ((uint64_t) 1 << n) - 1;
+}
+
+
+/* What a collection does to the entries it reads. */
+enum collect_mode {
+    COLLECT_CLEAN,   /* clear the dirty bits, leave the mappings */
+    COLLECT_PEEK,    /* only look: leave the dirty bits and flush nothing */
+    COLLECT_HARVEST, /* remove the entries that can have stores */
+    COLLECT_UNMAP,   /* remove every entry of the range */
+    /* the same, ahead of an unmap that cannot be put off: what cannot be taken
+     * is looked up, and nothing is left unknown
+     */
+    COLLECT_UNMAP_LAST,
+};
+
+/* One window of the stores to collect, or of the mappings to unmap and the
+ * stores they had: bit n is the page at object offset base + n pages.
+ */
+struct window {
+    struct mm_map *only; /* the one mapping to take, or NULL for all */
+    off64_t base;
+    off64_t end;
+    uint64_t bits;
+    enum collect_mode mode;
+    int error; /* the first call that failed */
+};
+
+/* The dirty bits of [va, e) of mm, which an unmap that cannot be put off is
+ * about to take with it. Write access goes first, so that no store comes after
+ * the look (a change of protection needs no table). With no look to be had the
+ * bits are lost for good, and every page counts as stored.
+ */
+static uint64_t last_look(struct mm_object_ref * or,
+                          const struct mm_map *mm,
+                          uintptr_t va,
+                          uintptr_t e)
+{
+    unsigned deferred;
+    uint64_t got = 0;
+
+    (void) pte_prot(&deferred, or->adp, va, e - 1,
+                    mm->mmap_flags & ~(unsigned) PROT_WRITE, or->obp);
+    if (msync_fails(PGRP_MSYNC_FAIL_COLLECT_LOST) ||
+        pte_peek(or->adp, va, e - 1, &got) != EOK)
+        return pages_mask((e - va) / PGSIZE);
+    return got;
+}
+
+
+/* memref_walk callback: clear the dirty bits of the window's pages in mm, or
+ * unmap them, and take what the bits were.
+ */
+static int window_mapping(struct mm_object_ref * or, struct mm_map *mm, void *d)
+{
+    struct window *w = d;
+    off64_t from, to;
+    uintptr_t va, vend;
+
+    if (w->only && mm != w->only)
+        return EOK;
+    if (!overlap(mm, w->base, w->end, &from, &to))
+        return EOK;
+    va = mm->start + (uintptr_t) (from - mm->offset);
+    vend = mm->start + (uintptr_t) (to - mm->offset);
+    if (!can_store(mm)) {
+        if (w->mode >= COLLECT_UNMAP) {
+            int r = pte_unmap(or->adp, va, vend - 1, or->obp);
+
+            if (r != EOK && w->error == EOK)
+                w->error = r;
         }
+        return EOK;
+    }
+    while (va < vend) {
+        uintptr_t e = (va | (PTE_CHUNK - 1)) + 1;
+        uint64_t got = 0;
+        int r;
+
+        if (e > vend || e < va)
+            e = vend;
+        r = msync_fails(PGRP_MSYNC_FAIL_COLLECT) ? ENOMEM
+            : w->mode == COLLECT_PEEK ? pte_peek(or->adp, va, e - 1, &got)
+            : w->mode == COLLECT_CLEAN
+                ? pte_clean(or->adp, va, e - 1, &got)
+                : pte_unmap_harvest(or->adp, va, e - 1, &got);
+
+        /* A harvest has taken its entries whether or not it says it is done:
+         * what it found belongs to the pages either way. Entries one left in
+         * place keep their bits for a later step, and are not counted here.
+         */
+        if (r != EOK && w->mode == COLLECT_UNMAP_LAST)
+            got |= last_look(or, mm, va, e);
+        if (r == EOK || w->mode >= COLLECT_HARVEST) {
+            off64_t o = mm->offset + (off64_t) (va - mm->start);
+
+            w->bits |= got << ((o - w->base) / QUANTUM_SIZE);
+        }
+        if (r != EOK && w->error == EOK)
+            w->error = r;
+        va = e;
     }
     return EOK;
 }
 
 
-/* Write one page of the object back to its file: EOK when all of it, or all of
- * it that lies inside the file, was written, else the errno of the failure
- * (ENOSPC for a short write). A page wholly past the end of the file has
- * nothing to write.
+/* Look at the dirty bits of the pages from object offset base, at most a window
+ * of them, in every mapping: w->bits has those stored to, and w->error the
+ * first look that failed.
  */
-static int write_page(struct sync_data *data, void *buff)
+static void peek_window(path_object_t *obp,
+                        struct window *w,
+                        off64_t base,
+                        size_t pages)
+{
+    *w = (struct window) {
+        .base = base,
+        .end = base + (off64_t) pages * QUANTUM_SIZE,
+        .mode = COLLECT_PEEK,
+    };
+    (void) memref_walk(obp, window_mapping, w);
+}
+
+
+/* memobj_pmem_walk callback: the pages whose bit is set were stored to. */
+static int mark_stored(path_object_t *obp,
+                       off64_t off,
+                       struct pa_quantum *pq,
+                       size_t num,
+                       void *d)
+{
+    const struct window *w = d;
+
+    (void) obp;
+    for (size_t i = 0; i < num; ++i, ++pq, off += QUANTUM_SIZE) {
+        off64_t n = (off - w->base) / QUANTUM_SIZE;
+
+        /* A page nothing has filled has no store, whatever a failed collection
+         * counted: writing it would put its leftovers into the file.
+         */
+        if (n >= 0 && n < SYNC_WINDOW_PAGES && (w->bits >> n & 1) &&
+            (pa_pq_flags(pq) & PAQ_FLAG_INITIALIZED))
+            pa_pq_or_flags(pq, PAQ_FLAG_MODIFIED);
+    }
+    return EOK;
+}
+
+
+/* Collect the stores made to the pages of [lo, hi) through every tracked
+ * mapping of obp, or through the mapping only if not NULL, since they were last
+ * collected, into the pages' modified flag. Unmapping the entries as well
+ * (COLLECT_HARVEST, COLLECT_UNMAP) is the same step that reads each entry's
+ * dirty bit, so that no store is lost between the two. Called with obp locked.
+ *
+ * Returns the first error of a call that could not take its mapping's: those
+ * pages may hold a store that is not marked.
+ */
+static int collect(path_object_t *obp,
+                   struct mm_map *only,
+                   off64_t lo,
+                   off64_t hi,
+                   enum collect_mode mode)
+{
+    struct window w;
+    int error = EOK;
+
+    w.only = only;
+    for (w.base = lo; w.base < hi; w.base = w.end) {
+        w.end =
+            hi - w.base > SYNC_WINDOW_BYTES ? w.base + SYNC_WINDOW_BYTES : hi;
+        w.bits = 0;
+        w.mode = mode;
+        w.error = EOK;
+        if (only) /* the one mapping: no walk of every reference of the object
+                   */
+            (void) window_mapping(only->obj_ref, only, &w);
+        else
+            (void) memref_walk(obp, window_mapping, &w);
+        if (w.error != EOK && error == EOK)
+            error = w.error;
+        if (w.bits) {
+            atomic_store_explicit(&obp->mem.mm.needssync, true,
+                                  memory_order_relaxed);
+            /* No size asked before now is taken (size_seq). */
+            obp->fdmem.size_seq = vm_fd_stat_ticket();
+            (void) memobj_pmem_walk(MPW_SYSRAM, obp, w.base, w.end - 1,
+                                    mark_stored, &w);
+        }
+    }
+    return error;
+}
+
+static int find_modified(path_object_t *obp,
+                         off64_t off,
+                         struct pa_quantum *pq,
+                         size_t num,
+                         void *d)
+{
+    (void) obp;
+    (void) off;
+    (void) d;
+    for (size_t i = 0; i < num; ++i, ++pq) {
+        if (pa_pq_flags(pq) & PAQ_FLAG_MODIFIED)
+            return EBUSY;
+    }
+    return EOK;
+}
+
+
+/* memobj_pmem_walk callback: EBUSY for the first cached page that is modified,
+ * or whose mapping holds a store (a dirty bit), or whose look failed (which
+ * leaves it unknown, and counts as a store), for mm_has_unwritten.
+ */
+static int find_unwritten(path_object_t *obp,
+                          off64_t off,
+                          struct pa_quantum *pq,
+                          size_t num,
+                          void *d)
+{
+    (void) d;
+    for (size_t i = 0; i < num;) {
+        struct window w;
+        off64_t base;
+        size_t n = 0;
+
+        if (!(pa_pq_flags(pq + i) & PAQ_FLAG_INITIALIZED)) {
+            ++i;
+            continue;
+        }
+
+        /* The run of initialized pages from here, within one window of the
+         * dirty bits; a modified page anywhere in it is a store.
+         */
+        base = off + (off64_t) i * QUANTUM_SIZE;
+        for (; i + n < num && n < SYNC_WINDOW_PAGES &&
+               (pa_pq_flags(pq + i + n) & PAQ_FLAG_INITIALIZED);
+             ++n) {
+            if (pa_pq_flags(pq + i + n) & PAQ_FLAG_MODIFIED)
+                return EBUSY;
+        }
+        peek_window(obp, &w, base, n);
+        if (w.bits || w.error != EOK)
+            return EBUSY;
+        i += n;
+    }
+    return EOK;
+}
+
+/* Whether the object of a file holds a store its file may not have: a modified
+ * page, or a page that a mapping has stored to since its stores were last
+ * collected. Called with obp locked.
+ *
+ * Only a look: no bit is cleared, so no mapping takes its first-store fault
+ * again and no hart is flushed for a reload that may not happen. It visits the
+ * pages the object holds and no others, whatever the size of the file or of its
+ * mappings: a store lies in a page the object has. A store that lands after the
+ * look and before the reload that follows an answer of no has done its work
+ * (the pages go) is lost with the page it was made to: the entries cannot be
+ * taken in the same step (the mapping's pages stay initialized, and nothing
+ * maps them again), so the window is the time from the look to the end of the
+ * second resize, which unmaps every mapping's entries past the end and frees
+ * the pages, and that is accepted for a file that was changed under its
+ * mappings. A call that fails leaves it unknown, which counts as written.
+ */
+bool mm_has_unwritten(path_object_t *obp)
+{
+    return memobj_pmem_walk(MPW_SYSRAM, obp, 0, INT64_MAX, find_unwritten,
+                            NULL) != EOK;
+}
+
+
+/* How many cached pages a growth of a file reads the new bytes into. */
+#define MM_GROWN_PAGES 16
+/* The most one such read waits for its server. */
+#define MM_GROWN_READ_WAIT_NS (1000ULL * 1000 * 1000)
+
+struct size_change {
+    off64_t lo; /* the bytes [lo, hi) of the object */
+    off64_t hi;
+    pid_t caller;
+    off64_t limit;   /* a step of a growth reads no page from here on */
+    off64_t reached; /* a growth read the pages below this, and no more */
+    char *buf;       /* a page's worth of the file's bytes */
+};
+
+/* memobj_pmem_walk callback: zero what the cached pages hold of [lo, hi), which
+ * the file does not have: the part it lost, or what lies past its end in the
+ * last page, where a store is not part of the file.
+ *
+ * A size drops only stores that were collected before it was asked for: the
+ * growth that put a later one inside the file came before it, so a stat after
+ * the collection sees that growth (a collection that finds a store refuses
+ * every size asked before it, size_seq). A page with a store not collected yet
+ * (a dirty bit, or a look that failed) keeps what it holds: the write-back that
+ * collects and then asks decides. A store that lands between the look and the
+ * zeroing is lost: no wait for a server lies between them. An object no
+ * writable mapping was made of (needssync, set before such an entry is) has no
+ * dirty bit to look for.
+ */
+static int zero_lost(path_object_t *obp,
+                     off64_t off,
+                     struct pa_quantum *pq,
+                     size_t num,
+                     void *d)
+{
+    const struct size_change *c = d;
+    struct window w = {.end = 0}; /* none looked at yet */
+
+    for (size_t i = 0; i < num; ++i, ++pq, off += QUANTUM_SIZE) {
+        off64_t s = max(off, c->lo);
+        off64_t e = min(off + (off64_t) QUANTUM_SIZE, c->hi);
+        int r;
+
+        if (s >= e || !(pa_pq_flags(pq) & PAQ_FLAG_INITIALIZED))
+            continue;
+
+        /* Read for each page: an mprotect, which takes no object lock, can make
+         * the first writable mapping in the middle of a run.
+         */
+        if (atomic_load_explicit(&obp->mem.mm.needssync,
+                                 memory_order_relaxed)) {
+            if (off >= w.end) /* one look for a window of the run */
+                peek_window(obp, &w, off,
+                            min(num - i, (size_t) SYNC_WINDOW_PAGES));
+            if (w.error != EOK ||
+                (w.bits >> ((off - w.base) / QUANTUM_SIZE) & 1))
+                continue;
+        }
+
+        r = kernel_page_zero(pa_quantum_to_paddr(pq) + (paddr_t) (s - off),
+                             (size_t) (e - s));
+        if (r != EOK)
+            return r; /* the page keeps what it holds, and its flag */
+
+        /* A page wholly past the new size has nothing left to write: what it
+         * held was zeroed with it, and the file has no bytes for it.
+         */
+        if (off >= c->lo)
+            pa_pq_and_not_flags(pq, PAQ_FLAG_MODIFIED);
+    }
+    return EOK;
+}
+
+
+/* Zero what the cached pages hold past size, which the object takes, to the end
+ * of the last page of the larger of size and other, the size it had or was
+ * going to take.
+ */
+static int zero_past(path_object_t *obp, off64_t size, off64_t other)
+{
+    off64_t hi = (off64_t) ROUNDUP((uint64_t) max(size, other), QUANTUM_SIZE);
+    struct size_change c = {.lo = size, .hi = hi};
+
+    if (size >= hi)
+        return EOK;
+    return memobj_pmem_walk(MPW_SYSRAM, obp, c.lo, c.hi - 1, zero_lost, &c);
+}
+
+
+/* Read the file's bytes [off, end), at most a page of them, into buf. */
+static int read_file(int fd, char *buf, off64_t off, off64_t end)
+{
+    while (off < end) {
+        size_t want = (size_t) min(end - off, (off64_t) 256);
+        bool expired;
+        ssize_t got;
+        int err;
+
+        if (proc_thread_pool_reserve() != 0)
+            return EAGAIN;
+        /* What a server claims and does not give reads as zeros. */
+        memset(buf, 0, want);
+        got = proc_read_wait_ex(fd, buf, want, off, MM_GROWN_READ_WAIT_NS,
+                                &expired);
+        err = errno;
+        proc_thread_pool_reserve_done();
+        if (got < 0)
+            return err;
+        if (got == 0 || (size_t) got > want)
+            return EIO; /* the file is shorter again, or the server lies */
+        off += got;
+        buf += got;
+    }
+    return EOK;
+}
+
+
+/* Put the len bytes in buf into the page at paddr, from off in it. With merge
+ * the page holds a store: a byte of it that is not zero is not the file's, as
+ * the page was zero there when the file had no such byte, so it stays. A store
+ * of a zero over a byte the file has since been given is the one case this
+ * cannot see.
+ */
+static int fill_page(paddr_t paddr,
+                     off64_t off,
+                     char *buf,
+                     size_t len,
+                     bool merge)
+{
+    char cur[256];
+    char *page =
+        (char *) PA_TO_VA(paddr + (paddr_t) (off & (QUANTUM_SIZE - 1)));
+
+    for (size_t done = 0; done < len;) {
+        size_t n = min(len - done, sizeof cur);
+        int err;
+
+        if (merge) {
+            err = as_memcpy(ROOTTASK_PID, cur, page + done, n,
+                            AS_MEMCPY_TO_TARGET);
+            if (err != EOK)
+                return err;
+            for (size_t k = 0; k < n; ++k)
+                if (cur[k])
+                    buf[done + k] = cur[k];
+        }
+        err = as_memcpy(ROOTTASK_PID, buf + done, page + done, n,
+                        AS_MEMCPY_FROM_TARGET);
+        if (err != EOK)
+            return err;
+        done += n;
+    }
+    return EOK;
+}
+
+
+/* memobj_pmem_walk callback: bring into each cached page what the file now has
+ * in [lo, hi), which it has grown over, and take the size as far. A page takes
+ * the file's bytes only once all of them are here, so that a read that fails
+ * does not fill it. Its stores are looked for after the reads, which may have
+ * waited long: a page that holds one takes the file's bytes only where it holds
+ * zeros (fill_page), so that the store stays and the write-back puts the page
+ * over the file's new bytes. Only a look: the size was asked for before such a
+ * store, which may lie past it in a file that has grown again, so its dirty bit
+ * stays for the next write-back to collect, whatever this one cleans.
+ */
+static int read_grown(path_object_t *obp,
+                      off64_t off,
+                      struct pa_quantum *pq,
+                      size_t num,
+                      void *d)
+{
+    struct size_change *c = d;
+
+    for (size_t i = 0; i < num; ++i, ++pq, off += QUANTUM_SIZE) {
+        off64_t s = max(off, c->lo);
+        off64_t e = min(off + (off64_t) QUANTUM_SIZE, c->hi);
+        struct window w;
+        int r;
+
+        if (s >= e || !(pa_pq_flags(pq) & PAQ_FLAG_INITIALIZED))
+            continue;
+        if (off >= c->limit) {
+            /* A negative value stops the walk and reads as success: another run
+             * of pages would set reached again, past pages never read.
+             */
+            c->reached = off;
+            return -1;
+        }
+        if (c->caller && root_proc_exit_begun(c->caller))
+            return ESRCH;
+        r = read_file(obp->fdmem.fd, c->buf, s, e);
+        if (r != EOK)
+            return r;
+        peek_window(obp, &w, off, 1);
+        if (w.bits)
+            pa_pq_or_flags(pq, PAQ_FLAG_MODIFIED);
+        if (w.error != EOK)
+            return w.error;
+        r = fill_page(pa_quantum_to_paddr(pq), s, c->buf, (size_t) (e - s),
+                      pa_pq_flags(pq) & PAQ_FLAG_MODIFIED);
+        if (r != EOK)
+            return r;
+        obp->mem.mm.size = e;
+    }
+    return EOK;
+}
+
+
+/* Take size, the file's, from the stat with ticket seq, as the size of its
+ * object obp, below which its cached pages hold the file's bytes. A shrink
+ * zeros what the file lost, so that no later write-back returns it, and a page
+ * wholly past the new size no longer holds a store (zero_lost, which keeps the
+ * stores the size may predate). A growth reads the file's new bytes into the
+ * cached pages, in steps of MM_GROWN_PAGES pages that go on until the size is
+ * reached (read_grown). A page that holds a store takes the file's bytes only
+ * where it holds zeros, so what was stored stays. On an error the size is the
+ * end of the last page read, and no page past it has taken bytes of the file.
+ * What the last page holds past the size is zeroed (zero_lost) by every call
+ * that takes one, before any read waits, so also when a growth then fails short
+ * of that page: a store there is not part of the file and is not carried into a
+ * later growth. Called with obp locked, which it holds throughout: a growth
+ * reads each cached page of the new part in pieces of 256 bytes, each waiting
+ * at most MM_GROWN_READ_WAIT_NS for its server and ending the call at the first
+ * that fails. A short answer is asked again for the rest, so a server that
+ * gives a byte at a time, each late, holds the lock for (cached pages) *
+ * QUANTUM_SIZE * MM_GROWN_READ_WAIT_NS at the most, and one that does not
+ * answer for one wait; the stat the call may take after a failed read (fstat)
+ * has no limit of its own, as the one before a write-back (writeback_size) has
+ * none: a server that never answers them holds the lock for as long. caller is
+ * the process whose request this is, if its exit may stop the work, else 0.
+ */
+int mm_fd_set_size(path_object_t *obp, off64_t size, uint64_t seq, pid_t caller)
+{
+    off64_t old = obp->mem.mm.size;
+    struct size_change c = {.caller = caller};
+    bool refetched = false;
+    int r;
+
+    /* A server's answer: the sums of what follows must not wrap. A size that
+     * cannot be taken is no answer to stamp: an older stat's size is not made
+     * stale by it.
+     */
+    if (!size_ok(size))
+        return EOVERFLOW;
+    obp->fdmem.size_seq = seq;
+    if (old < 0) { /* the object's first size */
+        obp->mem.mm.size = size;
+        return EOK;
+    }
+    r = zero_past(obp, size, old);
+    if (r != EOK)
+        return r;
+    if (size <= old) {
+        obp->mem.mm.size = size;
+        return EOK;
+    }
+
+    /* A growth goes on in steps of at most MM_GROWN_PAGES pages. The size
+     * follows the pages read, so that no page a store lies in is left past it
+     * when the call returns without an error.
+     */
+    c.buf = _smalloc(QUANTUM_SIZE);
+    if (!c.buf)
+        return ENOMEM;
+    while (old < size) {
+        off64_t first = old & ~(off64_t) (QUANTUM_SIZE - 1);
+        struct stat sbuf;
+
+        c.lo = old;
+        c.hi = size;
+        c.reached = size;
+        c.limit = min(first + (off64_t) MM_GROWN_PAGES * QUANTUM_SIZE,
+                      (off64_t) ROUNDUP((uint64_t) size, QUANTUM_SIZE));
+        r = memobj_pmem_walk(MPW_SYSRAM, obp, c.lo, c.hi - 1, read_grown, &c);
+        if (r == EOK && c.reached <= old)
+            r = EIO; /* no progress */
+        if (r == EOK) {
+            old = c.reached;
+            obp->mem.mm.size = old;
+            continue;
+        }
+        old = obp->mem.mm.size; /* the pages read before the failure */
+        if (r == EIO && !refetched && fstat(obp->fdmem.fd, &sbuf) == 0 &&
+            sbuf.st_size != size) {
+            /* The file shrank while the steps ran: take the size it has now,
+             * once, and do not report the short read of what it lost.
+             */
+            refetched = true;
+            if (!size_ok(sbuf.st_size)) {
+                r = EOVERFLOW;
+                break;
+            }
+            r = zero_past(obp, sbuf.st_size, size);
+            size = sbuf.st_size;
+            if (r != EOK)
+                break;
+            if (size <= old) {
+                obp->mem.mm.size = size;
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+    _sfree(c.buf, QUANTUM_SIZE);
+    return r;
+}
+
+
+/* The file's size now, which bounds the write-back: a file truncated under a
+ * dirty mapping is not grown again. A truncation that lands between this and a
+ * write is not seen. Asked after the stores to be written are collected, so
+ * that the size is not older than any of them. The object takes the size, and a
+ * stat for a MAP asked before this one no longer changes that; its mtime still
+ * counts.
+ */
+static int writeback_size(path_object_t *obp, pid_t caller)
+{
+    uint64_t seq = vm_fd_stat_ticket();
+    struct stat sbuf;
+
+    if (fstat(obp->fdmem.fd, &sbuf) != 0)
+        return errno;
+    /* asked and applied under the lock */
+    return mm_fd_set_size(obp, sbuf.st_size, seq, caller);
+}
+
+
+/* write_page's answer for a page that lies wholly past the size: nothing was
+ * written.
+ */
+enum { PAST_SIZE = -1 };
+
+/* Write the page at data->off back to the file: EOK once all of it that lies
+ * below the file's size is written, PAST_SIZE if none does, else an errno;
+ * ENOSPC for a short write. A write to the file from elsewhere since the size
+ * was taken is overwritten, as any write() under a resident page is.
+ */
+static int write_page(const struct sync_data *data, const void *buff)
 {
     path_object_t *obp = data->mm->obj_ref->obp;
-    off64_t off = data->off;
-    off64_t len;
+    off64_t len = obp->mem.mm.size - data->off;
+    size_t ask;
     ssize_t got;
 
-    len = obp->mem.mm.size - off;
     if (len <= 0)
-        return EOK;
+        return PAST_SIZE;
     if (len > QUANTUM_SIZE)
         len = QUANTUM_SIZE;
 
-    got = pwrite(obp->fdmem.fd, buff, (size_t) len, off);
-    if (got == -1)
+    if (msync_fails(PGRP_MSYNC_FAIL_WRITE))
+        return EIO;
+    ask = (size_t) len;
+    if (msync_fails(PGRP_MSYNC_FAIL_SHORT))
+        ask /= 2;
+
+    got = pwrite(obp->fdmem.fd, buff, ask, data->off);
+    if (got < 0)
         return errno;
-    return got == len ? EOK : ENOSPC;
+    if (got > (ssize_t) ask)
+        return EIO;
+    return got == (ssize_t) len ? EOK : ENOSPC;
 }
 
 
 static int do_write(void *dst, size_t len, void *d)
 {
-    struct sync_data *data = d;
-
 #ifndef NDEBUG
 
     /* Things need to get more sophisticated if we write out more than a page at
@@ -101,10 +777,14 @@ static int do_write(void *dst, size_t len, void *d)
         crash();
 #endif
 
-    return write_page(data, dst);
+    return write_page(d, dst);
 }
 
 
+/* memobj_pmem_walk callback: write back the modified pages, and count those
+ * that reached the file as unmodified. A page that did not reach the file stays
+ * modified, and the walk goes on, with its error in data->error.
+ */
 static int pmem_off(path_object_t *obp,
                     off64_t off,
                     struct pa_quantum *pq,
@@ -116,70 +796,214 @@ static int pmem_off(path_object_t *obp,
     uintptr_t vaddr;
     int r;
     unsigned i;
-    unsigned bits;
 
-    for (i = 0; i < num; ++i) {
+    for (i = 0; i < num; ++i, ++pq, off += QUANTUM_SIZE) {
         /* FUTURE: Gather up contiguous runs of PAQ_FLAG_MODIFIED FUTURE: and
          * write them out in one go.
          */
-        bits = data->bits;
-        if ((pa_pq_flags(pq) & bits) == PAQ_FLAG_MODIFIED) {
-            mm = data->mm;
-            vaddr = mm->start + (uintptr_t) (off - mm->offset);
-            data->off = off;
+        if (!(pa_pq_flags(pq) & PAQ_FLAG_MODIFIED))
+            continue;
+        if (data->caller && root_proc_exit_begun(data->caller))
+            return ESRCH; /* the exit's unmap writes the rest */
+        mm = data->mm;
+        vaddr = mm->start + (uintptr_t) (off - mm->offset);
+        data->off = off;
 
-            /* We can't use 'vaddr' directly to write out the page because we
-             * can't guarantee that the page table is properly set up (consider
-             * a second process does a msync() for the object followed by a
-             * third touching the memory to turn the PAQ_FLAG_MODIFIED back on).
-             * A page that was not written stays modified: the bits are cleared
-             * only below, once the write is known to have completed.
+        /* We can't use 'vaddr' directly to write out the page because we can't
+         * guarantee that the page table is properly set up (consider a second
+         * process does a msync() for the object followed by a third touching
+         * the memory).
+         */
+        r = msync_fails(PGRP_MSYNC_FAIL_MAP)
+                ? ENOMEM
+                : pte_temp_map(mm->obj_ref->adp, vaddr, pq, mm, QUANTUM_SIZE,
+                               do_write, data);
+        if (r == PAST_SIZE) {
+            /* The file has no bytes there: a store past its end is dropped,
+             * with whatever else the page holds, unless the size is behind and
+             * the next call has it, or the page has a later store (zero_lost).
              */
-            r = pte_temp_map(mm->obj_ref->adp, vaddr, pq, mm, QUANTUM_SIZE,
-                             do_write, data);
-            if (r != EOK)
-                return r;
+            if (!data->lagging) {
+                struct size_change c = {.lo = off, .hi = off + QUANTUM_SIZE};
+
+                r = zero_lost(obp, off, pq, 1, &c);
+                if (r != EOK && data->error == EOK)
+                    data->error = r; /* the page stays modified */
+            }
+            continue;
         }
-        pa_pq_and_not_flags(pq, bits);
-        ++pq;
-        off += QUANTUM_SIZE;
+        if (r != EOK) {
+            if (data->error == EOK)
+                data->error = r;
+            continue;
+        }
+
+        /* A size that lags may have cut this write short, and what the page
+         * holds past it may be a store the file has bytes for: the growth that
+         * reads them in keeps it only in a modified page (read_grown).
+         */
+        if (!data->lagging || off + QUANTUM_SIZE <= obp->mem.mm.size)
+            pa_pq_and_not_flags(pq, PAQ_FLAG_MODIFIED);
+        proc_pgrp_window(PGRP_WINDOW_MSYNC_PAGE);
     }
     return EOK;
 }
 
 
-int mm_sync(path_object_t *obp, struct mm_map *mm, int flags)
+/* memobj_pmem_walk callback: drop the pages that are not modified. */
+static int drop_clean(path_object_t *obp,
+                      off64_t off,
+                      struct pa_quantum *pq,
+                      size_t num,
+                      void *d)
+{
+    (void) obp;
+    (void) off;
+    (void) d;
+    for (size_t i = 0; i < num; ++i, ++pq) {
+        if (!(pa_pq_flags(pq) & PAQ_FLAG_MODIFIED))
+            pa_pq_and_not_flags(pq, PAQ_FLAG_INITIALIZED);
+    }
+    return EOK;
+}
+
+
+/* Write the modified pages of the range of data->mm to the file, once the
+ * stores to them are collected (collect), and have the file keep them with
+ * MS_SYNC in flags. A growth of the file that cannot be read in does not stop
+ * the pages below the size the object has: it comes after their errors.
+ *
+ * Return value: EOK, or the first error.
+ */
+static int write_pages(path_object_t *obp,
+                       struct sync_data *data,
+                       off64_t end,
+                       int flags)
+{
+    int r = memobj_pmem_walk(MPW_SYSRAM, obp, data->mm->offset, end - 1,
+                             pmem_off, data);
+
+    if (r == EOK)
+        r = data->error;
+    if (r == EOK && (flags & MS_SYNC) && fdatasync(obp->fdmem.fd) != 0)
+        r = errno;
+    return r;
+}
+
+
+/* Collect the stores of the range, as mode says, then ask for the file's size,
+ * then write: no store this call collects is newer than the size that decides
+ * how much of its page is written and whether the page stays modified.
+ */
+static int write_back(path_object_t *obp,
+                      struct sync_data *data,
+                      off64_t end,
+                      int flags,
+                      enum collect_mode mode)
+{
+    int collect_err = collect(obp, NULL, data->mm->offset, end, mode);
+    int size_err = writeback_size(obp, data->caller);
+    int r;
+
+    data->error = EOK;
+    data->lagging = size_err != EOK;
+    r = write_pages(obp, data, end, flags);
+
+    if (r != EOK)
+        return r;
+    return collect_err != EOK ? collect_err : size_err;
+}
+
+
+static int sync_mapping(path_object_t *obp,
+                        struct mm_map *mm,
+                        int flags,
+                        pid_t caller)
 {
     struct sync_data data;
+    bool writes = flags & (MS_SYNC | MS_ASYNC);
     off64_t end;
     int r;
 
     data.mm = mm;
-    if (mm->offset < 0 || mm->end - mm->start > INT64_MAX ||
-        __builtin_add_overflow(mm->offset, (off64_t) (mm->end - mm->start),
-                               &end))
+    data.caller = caller;
+    if (!map_end(mm, &end))
         return EOVERFLOW;
-    if (flags & (MS_SYNC | MS_ASYNC)) {
-        data.bits = PROT_WRITE;
-        (void) memref_walk(obp, pte_off, &data);
-        data.bits = PAQ_FLAG_MODIFIED;
-        r = memobj_pmem_walk(MPW_SYSRAM, obp, mm->offset, end, pmem_off, &data);
+
+    if (writes) {
+        r = write_back(obp, &data, end, flags, COLLECT_CLEAN);
         if (r != EOK)
-            return r;
-        if (flags & MS_SYNC) {
-            if (fdatasync(obp->fdmem.fd) != 0) {
-                return errno;
-            }
-        }
+            return r; /* the mappings stay as they are */
     }
-    r = EOK;
-    if (flags & MS_INVALIDATE) {
-        data.bits = PROT_READ | PROT_WRITE | PROT_EXEC;
-        (void) memref_walk(obp, pte_off, &data);
-        data.bits = PAQ_FLAG_INITIALIZED;
-        r = memobj_pmem_walk(MPW_SYSRAM, obp, mm->offset, end, pmem_off, &data);
-    }
-    return r;
+    if (!(flags & MS_INVALIDATE))
+        return EOK;
+
+    /* Unmapped, and the stores they had taken in the same step: none is lost,
+     * and none comes after. What that found is written with a size asked for
+     * after it.
+     */
+    r = writes ? write_back(obp, &data, end, flags, COLLECT_UNMAP)
+               : collect(obp, NULL, mm->offset, end, COLLECT_UNMAP);
+    if (r != EOK)
+        return r;
+    /* A page with a store is kept: it is not the cache that is asked to go. */
+    return memobj_pmem_walk(MPW_SYSRAM, obp, mm->offset, end - 1, drop_clean,
+                            NULL);
+}
+
+
+/* The write-back for munmap of mm, a shared mapping of a file. Its entries go
+ * in the step that takes their stores, before the write-back, which may wait on
+ * the file's server for long: a store of another thread of the process after
+ * that faults, and no store sets a bit that the unmap that follows would
+ * discard.
+ *
+ * When that step fails, the entries it did not reach stay, with their bits: the
+ * write-back that follows (sync_mapping) collects them without removing them
+ * and writes the pages at once. The call then returns the error, and its caller
+ * takes what is left with mm_unmap_stored, which keeps the stores of the time
+ * since in the pages' modified flag, for a later write-back while the object
+ * lives.
+ */
+int mm_sync_unmapping(path_object_t *obp, struct mm_map *mm)
+{
+    off64_t end;
+    int collect_err, r;
+
+    if (!map_end(mm, &end))
+        return EOVERFLOW;
+
+    /* Most mappings that go (a program's text, at every exit) stored nothing:
+     * take this mapping's own stores, which is a call per window of 64 pages,
+     * and go no further, no stat and no walk of the other mappings, when no
+     * page of its range holds one.
+     */
+    if (!can_store(mm) ||
+        !atomic_load_explicit(&obp->mem.mm.needssync, memory_order_relaxed))
+        return EOK;
+    collect_err = collect(obp, mm, mm->offset, end, COLLECT_HARVEST);
+    if (collect_err == EOK &&
+        memobj_pmem_walk(MPW_SYSRAM, obp, mm->offset, end - 1, find_modified,
+                         NULL) != EBUSY)
+        return EOK;
+    r = sync_mapping(obp, mm, MS_ASYNC, 0);
+    return collect_err != EOK ? collect_err : r;
+}
+
+
+/* Remove the entries of mm that are left, after mm_sync_unmapping failed to
+ * take them, and take their stores into the pages' modified flag, so that none
+ * is lost to the unmap; entries that cannot be removed here have their bits
+ * looked up (last_look), as the caller removes them whatever this returns.
+ * Called with obp locked.
+ */
+int mm_unmap_stored(path_object_t *obp, struct mm_map *mm)
+{
+    off64_t end;
+
+    if (!map_end(mm, &end))
+        return EOVERFLOW;
+    return collect(obp, mm, mm->offset, end, COLLECT_UNMAP_LAST);
 }
 
 
@@ -191,6 +1015,7 @@ int as_msync(pid_t pid, process_t *prp, uintptr_t vaddr, size_t len, int flags)
     struct mm_object_ref * or ;
     path_object_t *obp;
     root_process_t *tmp = (pid != 0) ? root_proc(pid) : NULL;
+    int first_err = EOK;
 
     /* MS_SYNC and MS_ASYNC are mutually exclusive */
     if ((flags & (MS_SYNC | MS_ASYNC)) == (MS_SYNC | MS_ASYNC))
@@ -238,8 +1063,9 @@ int as_msync(pid_t pid, process_t *prp, uintptr_t vaddr, size_t len, int flags)
                     ((flags & (MS_SYNC | MS_ASYNC)) &&
                      !(mm->mmap_flags & MAP_NOSYNCFILE))) {
                     int has_lock = memobj_cond_lock(obp);
-                    if ((obp->hdr.type == OBJECT_MEM_FD) &&
-                        ((obp->mem.mm.flags & MM_FDMEM_NEEDSSYNC) ||
+                    if (obp->hdr.type == OBJECT_MEM_FD &&
+                        (atomic_load_explicit(&obp->mem.mm.needssync,
+                                              memory_order_relaxed) ||
                          (flags & MS_INVALIDATE))) {
                         /* if the caller specified MS_INVALIDATE on a NOSYNCFILE
                          * mapping, skip the MS_SYNC/MS_ASYNC processing
@@ -247,12 +1073,13 @@ int as_msync(pid_t pid, process_t *prp, uintptr_t vaddr, size_t len, int flags)
                         int sync_flags = (mm->mmap_flags & MAP_NOSYNCFILE)
                                              ? flags & ~(MS_SYNC | MS_ASYNC)
                                              : flags;
-                        r = mm_sync(obp, mm, sync_flags);
+                        int sr = sync_mapping(obp, mm, sync_flags, pid);
+
+                        if (sr != EOK && first_err == EOK)
+                            first_err = sr;
                     }
                     if (!has_lock)
                         memobj_unlock(obp);
-                    if (r != EOK)
-                        goto fail3;
                 }
             }
         }
@@ -260,6 +1087,8 @@ int as_msync(pid_t pid, process_t *prp, uintptr_t vaddr, size_t len, int flags)
 
 fail3:
     proc_thread_pool_reserve_done();
+    if (r == EOK)
+        r = first_err;
 
 fail2:
     map_coalese(&ms);

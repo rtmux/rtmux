@@ -131,6 +131,8 @@ int ms_unmap(pid_t pid,
     int prp_info_valid = 0;
     int haslock;
     bool has_unmapped = false;
+    bool stores_left; /* the write-back of a mapping failed to take its entries
+                       */
     bool frees_obj_pages;
 
     CRASHCHECK(!adp);
@@ -171,6 +173,7 @@ int ms_unmap(pid_t pid,
         if (or) {
             obp = or->obp;
             haslock = memobj_cond_lock(obp);
+            stores_left = false;
 
             /* FUTURE: If we start turning on MM_MEM_HAS_SYNC FUTURE: in
              * as_vaddr_to_memobj(), we can check FUTURE: it here and avoid the
@@ -194,17 +197,23 @@ int ms_unmap(pid_t pid,
             (void) memobj_pmem_walk_mm(MPW_PHYS | MPW_SYSRAM, mm, clean_pmem,
                                        &data);
 
-            if ((data.flags & PAQ_FLAG_MODIFIED) &&
-                !(mm->mmap_flags & MAP_NOSYNCFILE) &&
-                (obp->hdr.type == OBJECT_MEM_FD) &&
-                (obp->mem.mm.flags & MM_FDMEM_NEEDSSYNC)) {
-                /* RUSH1: What to do if mm_sync() returns non-EOK? */
-                (void) mm_sync(obp, mm, MS_ASYNC);
+            if (mm_flags_tracked(mm->mmap_flags) &&
+                obp->hdr.type == OBJECT_MEM_FD) {
+                int sync_r = mm_sync_unmapping(obp, mm);
+
+                /* The unmap goes on. What was not written stays modified in the
+                 * object, for a later write-back of it while the object lives.
+                 */
+                if (sync_r != EOK) {
+                    stores_left = true;
+                    root_log(
+                        "munmap: pid %d: write back of %#lx-%#lx failed: "
+                        "%s\n",
+                        pid, (unsigned long) mm->start, (unsigned long) mm->end,
+                        strerror(sync_r));
+                }
             }
 
-            /* RUSH3: The mm_sync() call is also going to walk the RUSH3: memory
-             * reference list. Can we combine the two?
-             */
             data.start = mm->offset;
             data.end = mm->offset + (off64_t) (mm->end - mm->start);
             data.check_limit = 100;
@@ -268,7 +277,23 @@ int ms_unmap(pid_t pid,
 
                 if (!keep_ptes && ((data.flags & PAQ_FLAG_INITIALIZED) ||
                                    (obp->mem.mm.flags & MM_MEM_HAS_BAD_PAGE))) {
-                    pte_unmap(adp, mm->start, mm->end, obp);
+                    /* Whatever the collection could not take, the entries go: a
+                     * page the object may free must not stay reachable.
+                     * mm_unmap_stored has looked up the bits of what it could
+                     * not remove.
+                     */
+                    bool plain = !stores_left;
+
+                    if (stores_left && mm_unmap_stored(obp, mm) != EOK) {
+                        root_log(
+                            "munmap: pid %d: entries of %#lx-%#lx "
+                            "left to the plain unmap\n",
+                            pid, (unsigned long) mm->start,
+                            (unsigned long) mm->end);
+                        plain = true;
+                    }
+                    if (plain)
+                        pte_unmap(adp, mm->start, mm->end, obp);
                 }
             }
             memref_del(mm);

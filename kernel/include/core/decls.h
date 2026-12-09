@@ -181,6 +181,15 @@ void init_traps(void);
 void init_objects(void);
 void init_vm_ops(void);
 void mm_init_mem(int phase);
+void mm_xfer_stored(process_t *prp,
+                    const iov_t *uva,
+                    const iov_t *kva,
+                    int n,
+                    size_t bytes);
+void mm_range_stored(process_t *prp,
+                     const void *uva,
+                     const void *kva,
+                     size_t len);
 void init_smp(void);
 kdispatch_t *init_scheduler_default();
 
@@ -302,6 +311,7 @@ struct xfer_walk {
     size_t doff, soff;
     uintptr_t dbound, sbound;
     struct xfer_spent *spent;
+    bool in_copy; /* set while bytes move: a fault then is not an entry's */
 };
 
 int(xferiov)(thread_t *sthp, struct xfer_walk *w);

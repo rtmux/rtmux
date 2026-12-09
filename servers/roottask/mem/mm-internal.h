@@ -195,7 +195,6 @@ int contained_object_ok(pid_t pid, const path_object_t *obp);
 
 /* mmap'd file flags */
 #define MM_FDMEM_STICKY 0x00000001
-#define MM_FDMEM_NEEDSSYNC 0x00000008
 
 /* Anonymous, typed memory flags reuse POSIX_TYPED_MEM_* bits */
 #define MM_ANMEM_TYPED_MASK 0x0000000f

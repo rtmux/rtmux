@@ -20,11 +20,83 @@ The file-backed mapping path also preserves descriptor authority after the
 mapping is established: a read-only shared mapping is tagged read-only, and
 `mprotect()` cannot later add `PROT_WRITE`.
 
-For FD-backed objects, `msync()` applies PTE invalidation or protection changes
-to the intersection of the requested object-offset range and each mapping of
-that object. A shorter alias must not affect the neighboring virtual mapping, and
-a longer alias that contains the requested range must still update that range. The
-`pte-partial` guest mode exercises these cases with a shared-object test server.
+For FD-backed objects, `msync(MS_INVALIDATE)` unmaps the intersection of the
+requested object-offset range and each mapping of that object. A shorter alias
+must not affect the neighboring virtual mapping, and a longer alias that
+contains the requested range must still be unmapped there. A later access to an
+unmapped page is a fault, since nothing maps it again. The `pte-partial` guest
+mode exercises these cases with a shared-object test server. With `MS_SYNC` or
+`MS_ASYNC` it writes back first, so a failure leaves the mappings as they were;
+once that succeeds it unmaps, asks for the size again, writes once more for
+what was stored meanwhile, and drops the pages. If a write of that second
+write-back fails, the range stays unmapped
+and the unwritten pages stay modified. `MS_INVALIDATE` alone writes nothing and
+drops only unmodified pages. When taking the entries fails, `msync()` returns
+the error, drops no page and counts no store for the entries left in place.
+
+A page of a shared file mapping counts as modified when a store to it is
+recorded. The entry of a tracked page carries the dirty bit as that record,
+the first store since the last collection sets it (see
+[shared-file-dirty-tracking.md](shared-file-dirty-tracking.md)), and `msync()`
+collects the bits of every mapping of its range of the object, then writes the
+modified pages, once. `munmap()` and exit first take the bits of the mapping
+that goes; only when its range then holds a modified page do they write it
+back, collecting the other mappings of the range as `msync()` does. The kernel
+sets the bit itself for what it stores in such a page, and after a transfer
+whose source faulted during a copy it marks the page that copy had reached,
+though it may have stored nothing there. A page with no recorded store is not
+written (unless a mapping goes while its dirty bits cannot be read at all),
+so a `write()` to the file under it is not overwritten (a store by
+device DMA is not recorded, and the file reads roottask makes itself are not
+stores), and a
+read-only mapping's `msync()` writes what a writable one stored (its `munmap()`
+takes only the stores made through it).
+`mprotect()` keeps the bit across the change of a shared file mapping's entries
+(a compare-and-swap that carries it), so a store made at any point of the
+change is still seen. A later `mmap()`
+that finds the file's mtime changed, which otherwise reloads the object's
+content, leaves it alone while a page holds a store.
+
+A cached page holds the file's bytes below the size roottask last took and, past
+it, zeros and what mappings have stored there since. A new size, from the
+`fstat()` each write-back makes after it has collected the stores, or from an
+`mmap()`, is taken under the object lock: a shrink zeros what the cached pages
+hold of the lost part (except in a page with an uncollected store: that one is
+left for a later write-back; a size an `mmap()` asked for before a collection
+that found a store is not taken), and a
+growth reads the file's new bytes into the cached pages (in steps of at most
+16 pages under the object lock, which is held through all of them, each read
+of 256 bytes waiting up to a second for the server; a page takes the file's bytes only once all its
+new ones are in, and the size follows it. When the file gives fewer than it
+claimed, one `fstat()` asks for its size again and the growth goes on to a
+changed one; otherwise the call fails with `EIO`, with the size at the end of
+the last page done). What the last page holds past the size is zeroed with each size
+taken, with the same exception. The write-back of `munmap()` and exit has no
+caller to
+stop it, and waits on the file's server as any write to it does. A page with a
+store takes the file's bytes where the page holds zeros: an append to the
+same page is kept where the page has no non-zero byte, and the store is kept
+where it is not zero, so a store and an append that fall on the same byte
+leave the store, and a store of a zero over an appended byte is lost
+(docs/shared-file-dirty-tracking.md says why the two cannot be told apart). The
+write-back writes nothing past the size it took; when it cannot take one it
+writes up to the size it had, which can extend a file another writer has
+truncated. A truncation, or a write to the file, that lands after the size is
+taken
+is not seen: the page's write overwrites it, as any `write()` under a resident
+page. An external truncation does not turn later accesses through existing
+mappings into `SIGBUS`.
+
+A write-back that cannot map a modified page, or whose write fails, goes on with
+the other pages and makes `msync()` fail with the first error (`ENOSPC` for a
+short write); the page stays modified. It stops between pages when the process
+that called `msync()` is exiting. `munmap()` and exit log a failed write-back
+and unmap anyway. The page then stays modified in the file's memory object,
+where a write-back through any mapping of it writes it, a read-only one
+included, over what another writer has put there with `write()` meanwhile. With
+no mapping left, a later `mmap()` that finds the file changed
+leaves it alone. It is lost if the object is discarded first: roottask keeps an
+unmapped file's object only until its cleaner reaps it.
 
 A `MAP_PRIVATE` mapping of a shared or file object maps the object's pages
 read-only until its private copy is made: when `mmap()` maps it writable, when

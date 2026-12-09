@@ -625,6 +625,7 @@ enum {
 #define PGRP_WINDOW_IO_SIZED 14   /* file I/O sampled EOF, before locking */
 #define PGRP_WINDOW_WRITE_DEST 13 /* destination reserved, before PTE setup */
 #define PGRP_WINDOW_FDMEM_RELOCK 190 /* file MAP: server asked, as relocked */
+#define PGRP_WINDOW_MSYNC_PAGE 196   /* a write-back: after a page's write */
 /* Not a window: -pid watches for a file MAP made in process pid to try that
  * relock, and pid then reports it: EBUSY until it has, and the relock's own
  * result after (success if it took the lock, ESRCH if it was refused).
@@ -652,6 +653,19 @@ enum {
 #define PGRP_DEBUG_WRITE_FAIL 12
 #define PGRP_DEBUG_PRIVATIZE_FREES 15 /* compare and clear caller's count */
 #define PGRP_DEBUG_UNDO_SPLIT 16 /* 1: fail next undo isolate, 0: clear */
+/* Not a window: arg2 names the failure (PGRP_MSYNC_FAIL_*) the next write-back
+ * of a modified file page takes, once; 0 disarms, and -failure succeeds only if
+ * a write-back took that arm (EBUSY otherwise).
+ */
+#define PGRP_DEBUG_MSYNC_FAIL 17
+#define PGRP_MSYNC_FAIL_MAP 1   /* the page's temporary mapping, ENOMEM */
+#define PGRP_MSYNC_FAIL_WRITE 2 /* its write, EIO */
+#define PGRP_MSYNC_FAIL_SHORT 3 /* its write stops half way, ENOSPC */
+#define PGRP_MSYNC_FAIL_COLLECT 4 /* taking a mapping's dirty bits, ENOMEM */
+/* the same for every collection until disarmed, not once */
+#define PGRP_MSYNC_FAIL_COLLECT_ALL 5
+/* and for the look at the bits that the last unmap takes after that */
+#define PGRP_MSYNC_FAIL_COLLECT_LOST 6
 #define PGRP_WRITE_FAIL_RESERVE 1 /* its buffer, ENOMEM */
 #define PGRP_WRITE_FAIL_COPY 2    /* its copy from the client, EFAULT */
 #define PGRP_WRITE_FAIL_DEST 3    /* its destination mapping, ENOMEM */

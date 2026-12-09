@@ -357,6 +357,7 @@ extern int mm_map_xfer(process_t *actprp,
                        int *pparts,
                        size_t *poff,
                        iov_t *niov,
+                       iov_t *uva,
                        int *pnparts,
                        unsigned flags);
 extern void proc_threads_destroyed(process_t *prp, struct sigevent *evp);
