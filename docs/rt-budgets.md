@@ -1664,6 +1664,39 @@ until another thread exits. Giving new workers the pool
 starter's scheduling instead lowered roottask's below its usual clients and made
 the suite's thread-count checks fail.
 
+The following inventory summarizes selected, previously recorded deadline
+observations. Clock modes and image identities are unrecorded where indicated.
+An incomplete capture does not establish a responsible kernel path. Gate
+thresholds and original failed verdicts are unchanged. `SOAK_BUDGET_NS` and
+the checker ceiling for `crit.window_ns` are both 115 ms on QEMU; neither is
+a hardware or 1 ms realtime guarantee.
+
+Short hashes in this table name pre-rebase development revisions that are not
+part of the published history.
+
+| Run or evidence | Clock / configuration | Suite and observed lateness | Capture and remaining uncertainty |
+|---|---|---|---|
+| Historical main `0069354` and two ci-flake-sweep failures | Likely wall-clock QEMU: warnings, no icount harness note | 9,352 / 5,153 / 845 misses; suite of the clusters unknown | No comparable suite timestamps; historical capture cannot attribute the clusters. |
+| Earlier ci-flake-sweep pass | Clock mode not recorded here | Zero misses; maximum 41.7822 ms | An earlier pass does not explain the historical failures. |
+| Later eight-lap debug-injection pass | Local debug-injection configuration; clock mode not recorded here | 1,306,994 periods, zero misses; maximum 70.899 ms | Different configuration; one run does not establish three consecutive eight-lap passes. |
+| Hosted run recorded by `069d64c` | icount, per the commit record | About 460 ms late as the signals suite ended | The temporal association does not by itself establish the executing path. |
+| Earlier three timestamped workflow-config proxies | Workflow configuration, timestamped image before `a738d8b`; clock mode not recorded here | Zero misses; maxima 23.997 / 23.855 / 25.211 ms | Three numeric passes on that earlier workload do not explain historical misses or validate the later workload. |
+| Marker guest | Clock mode not recorded here | No late episode | The correlator rejected the capture after 36,020 trace buffers were lost; individual call absence cannot be inferred. |
+| Instrumented one-lap trace | Instrumented guest; clock mode not recorded here | `prio-loan`: 70.120 ms late episode, zero misses | 38,050 trace buffers lost; a missing long-call record neither identifies nor excludes a path. |
+| Selective one-lap trace | Guest configuration and clock mode not recorded here | `prio-loan`: 63.098 ms episode; one returning kcall >=1 ms elsewhere was 5.092 ms | No buffer gaps detected, but individual loss, non-returning calls and shorter calls remain possible; the one-lap soak gate failed for insufficient samples. |
+| One-hart priority sampler | Debug-injection diagnostic; clock and complete image identity not recorded here | `prio-loan`: 62.7923 ms episode; sampled roottask workers at FIFO 62 | Samples are points, not continuous ownership; bounded table later overflowed. |
+| Later priority sampling and loader-name probe | Debug-injection diagnostics; image variant and clock not recorded here | Episodes of 68.5084 and 68.7446 ms; sampled FIFO-62 `/bin/inject` children | Point samples, some suppressed; probe logging may perturb timing. These debug-injection observations do not attribute misses on the workflow configuration. |
+| Debug-injection-off partial lap | Workflow-like diagnostic; clock not recorded here | No late episode; maximum 4.0544 ms; one FIFO-62 roottask worker sampled after `prio-loan` | A point sample does not attribute the hosted misses. |
+| Integrated-draft sparse proxies | Same retained kernel/configuration; minute census; clock mode not recorded here | Zero misses in all three; one failed four resource-trend limits | Two passed fully; earlier initramfs archives were overwritten, so their identity to the later repack cannot be proven. Zero deadline misses do not explain the failed trends; their cause remains unresolved. |
+| Dense diagnostic | One-second census; same recorded kernel/config as sparse runs, complete source identity not retained; repacked initramfs; clock mode not recorded here | 1,024,414 periods, zero misses; maximum 68.2578 ms | Full checker passed; identity to overwritten earlier archives is unproven. Dense observation perturbs the workload; offset replay measures sensitivity, not a failure probability or historical cause. |
+| One-lap anchor, natural-holder and forced-holder diagnostics | Natural and forced runs used one-hart icount; anchor clock not recorded here | Guest workloads reported zero misses; the natural-holder run did not overlap its logged census reads | Anchor analysis was INCONCLUSIVE; the unchanged soak checker failed natural/forced runs for insufficient samples. The forced hold perturbs scheduling; none identifies the earlier failure. |
+| Unforced timestamped runs 1 and 3 | `104f9cc` plus a local patch not included here; same preserved image, one-vCPU TCG, icount shift 1; normal minute census | Both checker passes, zero misses; maxima 24.8253 / 23.7128 ms | No census-read overlap with recorded holder outer windows. The comparison excludes census drain/output; timestamp reads and diagnostic output can perturb scheduling. It does not prove absence of other overlap or identify the old misses; an intervening crashed run reset the consecutive-run count. The local image-hash record is not included here. |
+
+The inventory does not establish whether the run recorded by `069d64c` is
+one of the hosted runs discussed above; the local cause described above is
+not attributed to that inventory row. These observations do not establish
+the three-run acceptance criterion.
+
 ```rt-budget
 class: periodic task lateness over a soak, instruction-count clock
 command: scripts/qemu-regress.sh --mode soak --laps 8 --soak-interval 1 (EMU_ICOUNT=1 by default; guest: syscall_testing --soak 0 8 1; periods of 1000000 ns, SCHED_FIFO 60)

@@ -490,6 +490,48 @@ cases (exec, descriptor and fcntl cases among them). The leak check failed
 that lap and the two after it. No other soak, 8-lap or longer, has shown it.
 Its cause is open.
 
+#### Unresolved sparse-proxy trend failure
+
+A later set of three integrated-draft eight-lap, minute-census proxies used
+the same recorded kernel and configuration (complete source identity was not retained). All had zero deadline misses, but the first
+failed the unchanged checker on four two-sided whole-run trend limits; the
+other two passed. The first run's 13 post-warm-up samples produced:
+
+| Series | Fitted slope / hour | Absolute limit / hour |
+| --- | ---: | ---: |
+| `soul.connect.used` | -25.3 | 24 |
+| `soul.channel.used` | -18.6 | 10 |
+| `soul.process.used` | -12.7 | 10 |
+| `proc.count` | -13.5 | 9.2 |
+
+The cause remains unresolved. A one-second-census eight-lap run on the retained
+source, kernel and configuration passed the full checker. Offline one-minute
+replays at 60 correlated one-second offsets exceeded the respective four
+limits at 13, 1, 24 and 28 offsets in either direction; negative exceedances
+numbered 6, 1, 14 and 15. No single offset exceeded all four limits, so the
+replay did not reproduce the four-way negative failure. These are sensitivity
+observations, not independent trials, full checker verdicts or proof that
+sampling phase caused the first run's failure. The dense observation
+also adds work: its census reads totaled 18.509 s plus 19.700 s nominal drain,
+versus 0.368–0.446 s of reads plus 0.380 s nominal drain per sparse run.
+The dense run used a repacked initramfs. The sparse runs' earlier archives were
+overwritten, so identical content cannot be proved.
+
+A separate one-lap diagnostic deliberately held ten requests and recorded
+system-wide connect/channel/process/proc counts of 13/17/12/11 before the
+hold, 33/28/22/21 during it and 13/17/12/11 afterwards. Its strict anchor
+checker was inconclusive; a separate post-hoc check reported these values.
+The hold and the walks perturb the workload, and the walks are not atomic.
+They demonstrate a possible transient, not the phase or process identities in
+the earlier sparse census.
+The first sparse run's negative trends may reflect sampling of transient
+activity, delayed or persistent resource changes, or differences in
+calibration, clock or workload;
+the retained evidence does not distinguish these explanations. Neither the
+dense pass nor the forced fixture reverses the sparse failure. Keep the existing
+limits and checker verdict; do not interpret this account as a passing gate.
+The logs behind this account are temporary host files, not repository fixtures.
+
 ## `/sys/log` — roottask log ring
 
 Not a gauge file, but it lives beside `/sys/kstats`. `/sys/log` (mode 0400, so
