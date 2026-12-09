@@ -14,6 +14,10 @@ static int callback_count;
 
 static void memobj_lock(path_object_t *obp) { (void)obp; }
 
+/* The extracted lock wrappers account mutex hold time; not under test here. */
+static inline void fdmem_hold_begin(void) {}
+static inline void fdmem_hold_end(void) {}
+
 static void *compete(void *unused)
 {
     int *result = unused;

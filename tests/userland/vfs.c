@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <grp.h>
+#include <generated/autoconf.h>
 #include <limits.h>
 #include <mqueue.h>
 #include <pwd.h>
@@ -1201,6 +1202,79 @@ static void test_fdmem_private_map_msgs(void)
     }
 }
 
+/* The scan observations are enabled only in instrumented roottask builds.
+ * Their maxima are independent boot-lifetime values, not one coherent sample.
+ */
+#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+enum {
+    PC_SAMPLES, PC_STEPS, PC_MAX_STEPS, PC_MAX_VECTOR, PC_MAX_TICKS,
+    PC_FREQUENCY, PC_TICKS, PC_MAX_NODES, PC_VALID, PC_HOLD_SEGMENTS,
+    PC_HOLD_TICKS, PC_HOLD_MAX_TICKS, PC_HOLD_BACKWARDS, PC_HOLD_VALID,
+    PC_KEY_COUNT
+};
+
+static int precheck_stats_sample(int fd, const char *const *keys, long *out)
+{
+    return kstats_sample_valid(fd, keys, out, PC_KEY_COUNT, PC_VALID,
+                               PC_HOLD_VALID);
+}
+#endif
+
+static void test_fdmem_precheck_stats(void)
+{
+#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+    static const char *const keys[] = {"mmapfd.precheck_samples",
+        "mmapfd.precheck_steps", "mmapfd.precheck_max_steps",
+        "mmapfd.precheck_max_vector", "mmapfd.precheck_max_ticks",
+        "mmapfd.precheck_ticks_per_sec", "mmapfd.precheck_ticks",
+        "mmapfd.precheck_max_nodes", "mmapfd.precheck_snapshot_valid",
+        "mmapfd.hold_segments", "mmapfd.hold_ticks", "mmapfd.hold_max_ticks",
+        "mmapfd.hold_clock_backwards", "mmapfd.hold_snapshot_valid"};
+    _Static_assert(sizeof keys / sizeof keys[0] == PC_KEY_COUNT, "precheck key count");
+    long before[PC_KEY_COUNT], after[PC_KEY_COUNT];
+    int statsfd = open("/sys/kstats", O_RDONLY | O_CLOEXEC);
+    int fd = open("/bin/true", O_RDONLY);
+    void *p = MAP_FAILED, *warm = MAP_FAILED;
+
+    if (statsfd < 0 || fd < 0 ||
+        (warm = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0)) == MAP_FAILED ||
+        precheck_stats_sample(statsfd, keys, before) != 0) {
+        test_fail("mmap precheck instrumentation", "open or counter sample failed");
+        goto out_precheck;
+    }
+    p = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED || precheck_stats_sample(statsfd, keys, after) != 0) {
+        test_fail("mmap precheck instrumentation", "mmap or counter sample failed");
+        goto out_precheck;
+    }
+    check(after[PC_SAMPLES] > before[PC_SAMPLES] && after[PC_STEPS] > before[PC_STEPS] &&
+          after[PC_FREQUENCY] > 0 && after[PC_TICKS] >= before[PC_TICKS] &&
+          after[PC_TICKS] >= after[PC_MAX_TICKS] && after[PC_MAX_NODES] > 0,
+          "mmap precheck instrumentation", "missing scan sample or timebase");
+    check(after[PC_HOLD_SEGMENTS] > before[PC_HOLD_SEGMENTS] &&
+          after[PC_HOLD_TICKS] >= before[PC_HOLD_TICKS] && after[PC_HOLD_MAX_TICKS] > 0 &&
+          after[PC_HOLD_TICKS] >= after[PC_HOLD_MAX_TICKS] &&
+          after[PC_HOLD_BACKWARDS] >= before[PC_HOLD_BACKWARDS],
+          "mmap mutex hold instrumentation", "missing or inconsistent hold sample");
+    printf("mmap_precheck: samples=%ld steps=%ld max_steps=%ld max_vector=%ld "
+           "max_ticks=%ld ticks_per_sec=%ld hold_segments=%ld hold_max_ticks=%ld "
+           "hold_clock_backwards=%ld\n", after[PC_SAMPLES], after[PC_STEPS], after[PC_MAX_STEPS],
+           after[PC_MAX_VECTOR], after[PC_MAX_TICKS], after[PC_FREQUENCY],
+           after[PC_HOLD_SEGMENTS], after[PC_HOLD_MAX_TICKS], after[PC_HOLD_BACKWARDS]);
+out_precheck:
+    if (p != MAP_FAILED)
+        (void) munmap(p, 4096);
+    if (warm != MAP_FAILED)
+        (void) munmap(warm, 4096);
+    if (fd >= 0)
+        (void) close(fd);
+    if (statsfd >= 0)
+        (void) close(statsfd);
+#else
+    test_skip("mmap precheck instrumentation", "instrumentation disabled");
+#endif
+}
+
 /* One spawn of /bin/true, and the loader.fds and loader.fd_calls deltas across
  * it. False if the spawn or /sys/kstats failed.
  */
@@ -1264,13 +1338,13 @@ static void test_sys_kstats(void)
         "credential", "limits", "vthread", "debug", "breakpt", "ssinfo",
         "threadname"};
     static const char *const fields[] = {"used", "reserved", "total"};
-    char snap[4096], key[64];
+    char snap[8192], key[64];
     pthread_barrier_t bar;
     pthread_t th;
     long base, during = -1, after = -1, live_base, live_during = -1;
     long tmo_base, tmo_during = -1, timer_base, timer_during = -1;
     long harts = sysconf(_SC_NPROCESSORS_ONLN);
-    int fd, bad = 0, lines = 0, rt_heap;
+    int fd, bad = 0, lines = 0, rt_heap, precheck_fields = 0;
     bool inject_image = access("/bin/inject", F_OK) == 0;
 
     fd = open("/sys/kstats", O_RDONLY);
@@ -1331,6 +1405,28 @@ static void test_sys_kstats(void)
      * profile; the boot itself allocates, so kheap.allocs is never 0.
      */
     rt_heap = kstats_get(snap, "kheap.rt_allocs") >= 0;
+#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+    precheck_fields = 16;
+    if (kstats_get(snap, "mmapfd.object_peak") < 0 ||
+        kstats_get(snap, "mmapfd.zombie_peak") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_snapshot_valid") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_snapshot_valid") > 1 ||
+        kstats_get(snap, "mmapfd.precheck_samples") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_steps") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_ticks") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_max_steps") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_max_vector") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_max_nodes") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_max_ticks") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_ticks_per_sec") <= 0 ||
+        kstats_get(snap, "mmapfd.hold_segments") < 0 ||
+        kstats_get(snap, "mmapfd.hold_ticks") < 0 ||
+        kstats_get(snap, "mmapfd.hold_max_ticks") < 0 ||
+        kstats_get(snap, "mmapfd.hold_clock_backwards") < 0 ||
+        kstats_get(snap, "mmapfd.hold_snapshot_valid") < 0 ||
+        kstats_get(snap, "mmapfd.hold_snapshot_valid") > 1)
+        bad++;
+#endif
     check(bad == 0 && kstats_get(snap, "pa.free_bytes") > 0 &&
               kstats_get(snap, "kheap.allocs") > 0 &&
               kstats_get(snap, "kheap.used_bytes") > 0 &&
@@ -1385,8 +1481,8 @@ static void test_sys_kstats(void)
               kstats_get(snap, "mmapfd.private_map_msgs") >=
                   kstats_get(snap, "mmapfd.private_maps") &&
               lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 47 +
-                              (size_t) rt_heap + (size_t) harts +
-                              (size_t) inject_image),
+                              (size_t) rt_heap + (size_t) precheck_fields +
+                              (size_t) harts + (size_t) inject_image),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");
 
@@ -15335,6 +15431,7 @@ void test_vfs(void)
     test_nvme_raw_perm();
     test_sys_kstats();
     test_fdmem_private_map_msgs();
+    test_fdmem_precheck_stats();
     test_mmap_ident_fallback();
     test_loader_fd_calls();
     test_sys_log_read();

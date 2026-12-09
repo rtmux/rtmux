@@ -77,11 +77,31 @@
     +3 * (sizeof("soul." #name ".reserved=\n") - 1 + 10)
 #define SYSFS_KSTATS_POOLS (0 KSTAT_SOUL_LIST(SYSFS_KSTATS_POOL))
 #define SYSFS_KSTATS_GAUGES 2048
+#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+#define SYSFS_KSTATS_PRECHECK                                                  \
+    (sizeof("mmapfd.precheck_samples=\n") + 20 +                               \
+     sizeof("mmapfd.precheck_steps=\n") + 20 +                                 \
+     sizeof("mmapfd.precheck_ticks=\n") + 20 +                                 \
+     sizeof("mmapfd.precheck_snapshot_valid=\n") + 10 +                        \
+     sizeof("mmapfd.precheck_max_steps=\n") + 10 +                             \
+     sizeof("mmapfd.precheck_max_vector=\n") + 10 +                            \
+     sizeof("mmapfd.precheck_max_nodes=\n") + 10 +                             \
+     sizeof("mmapfd.precheck_max_ticks=\n") + 20 +                             \
+     sizeof("mmapfd.precheck_ticks_per_sec=\n") + 20 +                         \
+     sizeof("mmapfd.hold_segments=\n") + 20 + sizeof("mmapfd.hold_ticks=\n") + \
+     20 + sizeof("mmapfd.hold_max_ticks=\n") + 20 +                            \
+     sizeof("mmapfd.hold_clock_backwards=\n") + 20 +                           \
+     sizeof("mmapfd.hold_snapshot_valid=\n") + 10 +                            \
+     sizeof("mmapfd.object_peak=\n") + 10 + sizeof("mmapfd.zombie_peak=\n") +  \
+     10)
+#else
+#define SYSFS_KSTATS_PRECHECK 0
+#endif
 #define SYSFS_KSTATS_HART 40
 #define SYSFS_KSTATS_TRUNCATED "kstats.truncated=1\n"
-#define SYSFS_KSTATS_BUFSZ                       \
-    (SYSFS_KSTATS_POOLS + SYSFS_KSTATS_GAUGES +  \
-     SYSFS_KSTATS_HART * CONFIG_PROCESSORS_MAX + \
+#define SYSFS_KSTATS_BUFSZ                                              \
+    (SYSFS_KSTATS_POOLS + SYSFS_KSTATS_GAUGES + SYSFS_KSTATS_PRECHECK + \
+     SYSFS_KSTATS_HART * CONFIG_PROCESSORS_MAX +                        \
      sizeof(SYSFS_KSTATS_TRUNCATED))
 
 static dev_t sysfs_devno;
@@ -286,6 +306,38 @@ static size_t synth_kstats(char *buf, size_t cap)
                    vm_fd_stranded_count(), conns, stale, partial ? 1U : 0U,
                    vm_fd_private_map_count(), vm_fd_private_map_msg_count());
     }
+#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+    {
+        struct vm_fd_precheck_stats scan;
+
+        vm_fd_precheck_stats(&scan);
+        kstats_put(
+            &o,
+            "mmapfd.precheck_samples=%llu\n"
+            "mmapfd.precheck_snapshot_valid=%u\n"
+            "mmapfd.precheck_steps=%llu\nmmapfd.precheck_max_steps=%u\n"
+            "mmapfd.precheck_ticks=%llu\n"
+            "mmapfd.precheck_max_vector=%u\nmmapfd.precheck_max_ticks=%llu\n"
+            "mmapfd.precheck_max_nodes=%u\n"
+            "mmapfd.precheck_ticks_per_sec=%llu\n"
+            "mmapfd.hold_segments=%llu\n"
+            "mmapfd.hold_ticks=%llu\n"
+            "mmapfd.hold_max_ticks=%llu\n"
+            "mmapfd.hold_clock_backwards=%llu\n"
+            "mmapfd.hold_snapshot_valid=%u\n"
+            "mmapfd.object_peak=%u\nmmapfd.zombie_peak=%u\n",
+            (unsigned long long) scan.samples, scan.valid,
+            (unsigned long long) scan.steps, scan.max_steps,
+            (unsigned long long) scan.ticks, scan.max_vector,
+            (unsigned long long) scan.max_ticks, scan.max_nodes,
+            (unsigned long long) SYSPAGE_ENTRY(qtime)->cycles_per_sec,
+            (unsigned long long) scan.hold_segments,
+            (unsigned long long) scan.hold_ticks,
+            (unsigned long long) scan.hold_max_ticks,
+            (unsigned long long) scan.hold_clock_backwards, scan.hold_valid,
+            scan.object_peak, scan.zombie_peak);
+    }
+#endif
 
 #ifdef CONFIG_DEBUG_INJECT
     kstats_put(&o, "mmapfd.debug_setname_done=%u\n",

@@ -757,6 +757,22 @@ int kstats_sample(int fd, const char *const *keys, long *out, int n)
     return kstats_sample_keys(fd, keys, out, n, n);
 }
 
+int kstats_sample_valid(int fd, const char *const *keys, long *out, int n,
+                        int valid_a, int valid_b)
+{
+    /* A writer may be preempted while its sequence is odd. Keep the retry
+     * bounded, but allow a loaded guest time to schedule it again.
+     */
+    for (unsigned i = 0; i < 2000; i++) {
+        if (kstats_sample(fd, keys, out, n) != 0)
+            return -1;
+        if (out[valid_a] == 1 && out[valid_b] == 1)
+            return 0;
+        sleep_ms(1);
+    }
+    return -1;
+}
+
 static int kstats_quiet_until(int fd, const char *const *keys, long *out, int n,
                               int required, uint64_t give_up)
 {

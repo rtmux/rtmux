@@ -12,13 +12,21 @@ source = pathlib.Path(sys.argv[1]).read_text()
 start = source.index('int vm_fd_setname(')
 end = source.index('\n}', start) + 2
 function = source[start:end] + '\n'
-fixed = '    pthread_mutex_unlock(&fdmem_mutex);\n    memobj_unlock(obp);'
-old = '    memobj_unlock(obp);\n    pthread_mutex_unlock(&fdmem_mutex);'
+wrappers = ''
+if '    fdmem_unlock();' in function:
+    for name in ('fdmem_lock', 'fdmem_unlock'):
+        wrapper_start = source.index('static inline void ' + name + '(void)')
+        wrapper_end = source.index('\n}', wrapper_start) + 2
+        wrappers += source[wrapper_start:wrapper_end] + '\n'
+unlock = ('    fdmem_unlock();' if '    fdmem_unlock();' in function
+          else '    pthread_mutex_unlock(&fdmem_mutex);')
+fixed = unlock + '\n    memobj_unlock(obp);'
+old = '    memobj_unlock(obp);\n' + unlock
 if function.count(fixed) != 1:
     raise SystemExit('unexpected vm_fd_setname body')
 out = pathlib.Path(sys.argv[2])
-(out / 'fdmem-setname.inc').write_text(function)
-(out / 'mutant.inc').write_text(function.replace(fixed, old))
+(out / 'fdmem-setname.inc').write_text(wrappers + function)
+(out / 'mutant.inc').write_text(wrappers + function.replace(fixed, old))
 PY
 ${HOST_CC:-cc} -std=c11 -Wall -Wextra -Werror -pthread -I"$tmp" \
     "$root/tests/host/test-fdmem-setname.c" -o "$tmp/test"

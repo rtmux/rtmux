@@ -79,6 +79,16 @@ Each kernel object pool `<name>` produces three live-count gauges.
 | `mmapfd.private_maps` | mappings | monotonic: private file mappings roottask resolved or refused (`vm_open_fd`), first or repeated, of any server; one refused before it reaches the server (a stale fd) adds no message |
 | `mmapfd.private_map_msgs` | messages | monotonic: messages those mappings sent the file's server, including `_IO_MMAP` retries, fallback `fstat` and mount-flags devctl, and closes of duplicate bindings. Boot cpio and romfs identify an already-held file without binding a connection, costing one message; if another file from the same server is held, a first map can require an identification request followed by a binding request. `fdmem private map costs one message` checks a repeated map and requires no net change in `soul.connect.used`, and that the first map sent at most two messages (no `fstat` or devctl) |
 | `mmapfd.debug_setname_done` | callbacks | debug-inject builds only: `fdmem_done` calls from a tracked `vm_fd_setname` that took the mutex, counted before it checks whether the object is still referenced; concurrent untracked calls may be omitted |
+| `mmapfd.object_peak`, `mmapfd.zombie_peak` | objects | `CONFIG_INSTRUMENTATION` on RISC-V only: independent boot-lifetime peaks recorded when mapped-file objects are created or enter the zombie list. Object count includes zombies; the two peaks need not have occurred together. These are observed peaks, not capacity bounds |
+| `mmapfd.precheck_samples`, `mmapfd.precheck_steps` | searches, nodes | `CONFIG_INSTRUMENTATION` on RISC-V only: cumulative private-map server-key prechecks and tree nodes examined; excludes the separate file-identity lookup |
+| `mmapfd.precheck_ticks` | ticks | `CONFIG_INSTRUMENTATION` on RISC-V only: cumulative elapsed `rdtime` ticks across private-map prechecks, including preemption |
+| `mmapfd.precheck_snapshot_valid` | flag | `CONFIG_INSTRUMENTATION` on RISC-V only: 1 when the precheck counters form a coherent snapshot; 0 means a concurrent writer prevented one within the bounded read attempts and the precheck counters are zero. The separate `mmapfd.precheck_ticks_per_sec` frequency remains valid |
+| `mmapfd.precheck_max_steps`, `mmapfd.precheck_max_vector` | nodes, slots | `CONFIG_INSTRUMENTATION` on RISC-V only: independent boot-lifetime maxima for nodes examined in one precheck and vector length at precheck entry. Vector length is diagnostic context, not the indexed lookup's work count; these maxima need not describe the same search |
+| `mmapfd.precheck_max_nodes` | nodes | `CONFIG_INSTRUMENTATION` on RISC-V only: greatest number of indexed identified mapping objects observed at precheck entry |
+| `mmapfd.precheck_max_ticks`, `mmapfd.precheck_ticks_per_sec` | ticks, ticks/s | `CONFIG_INSTRUMENTATION` on RISC-V only: maximum elapsed `rdtime` ticks for the private-map server-key precheck while holding `fdmem_mutex`, and the `rdtime` frequency. The sample excludes the file-identity lookup, mutex acquisition, condvar waits, metric stores and unlock; elapsed time includes preemption and is not a hardware worst-case bound |
+| `mmapfd.hold_segments`, `mmapfd.hold_ticks`, `mmapfd.hold_max_ticks` | segments, ticks, ticks | `CONFIG_INSTRUMENTATION` on RISC-V only: count, cumulative elapsed ticks and maximum elapsed ticks for interior `fdmem_mutex`-held segments. A condition wait and the cleaner's unlocked close split segments. Each segment starts after acquisition and ends before the statistics stores and unlock or wait; it includes preemption and excludes mutex acquisition and time blocked in the wait. Preemption in the excluded edge gaps is unmeasured, and the stores lengthen the critical section. Cross-hart clock skew on migration can affect either direction, including positive skew that the backwards counter cannot detect. The frequency is `mmapfd.precheck_ticks_per_sec`. These samples are not complete hold times or hardware worst-case bounds |
+| `mmapfd.hold_clock_backwards` | segments | `CONFIG_INSTRUMENTATION` on RISC-V only: segments whose end `rdtime` was below their start; those segments contribute zero elapsed ticks and invalidate interpreting the maximum as a complete observation |
+| `mmapfd.hold_snapshot_valid` | flag | `CONFIG_INSTRUMENTATION` on RISC-V only: 1 when hold counters form a coherent snapshot; 0 means a concurrent writer prevented one within the bounded attempts and the hold counters are zero |
 | `roottask.connections` | connections | live count: roottask's own connections, fd and side channel, `mmapfd.objects` among them, counted by a walk of its connection vectors for each read. A connection whose channel is gone (its server died) is left out, so this tells a connection roottask keeps to a live server from one another process keeps, not one to a dead server |
 | `roottask.connections_stale` | connections | live count: roottask's own connections whose channel is gone (their server died), from the same walk; such a connection shows in `soul.connect.used` but not in `roottask.connections` |
 | `roottask.connections_partial` | flag | 1 when the walk ran out of endpoint capabilities, else 0: `roottask.connections` is still exact, but `roottask.connections_stale` then counts only the stale connections seen before that |
@@ -103,9 +113,11 @@ the background spawner reports a failure, the parent samples again after joining
 it. The diagnostic shows `unavailable` if either sample is missing. Concurrent
 processes can contribute to the delta.
 
-The `cpiofs.*` and `mmapfd.*` values are read one at a time without a
+The `cpiofs.*` and `mmapfd.*` values are generally read one at a time without a
 lock, so one read is not a consistent snapshot of them: a count may be a moment
-older than the one next to it.
+older than the one next to it. The precheck and hold counters each use their own
+bounded coherent snapshot and validity flag; neither group is atomic with the
+other, and the frequency is read separately.
 
 Pools: `notification`, `sync`, `timer`, `thread`, `connect`, `channel`,
 `process`, `global_channel`, `interrupt`, `syncevent`, `fpu`, `credential`,

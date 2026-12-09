@@ -1601,6 +1601,15 @@ int main(int argc, char *argv[])
     test_initial_umask = umask(0);
     (void) umask(test_initial_umask);
 
+    if (argc == 2 && !strcmp(argv[1], "--fdmem-scan-occupancy")) {
+        test_fdmem_scan_occupancy();
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--fdmem-scan-saturation")) {
+        test_fdmem_scan_saturation();
+        return finish(1);
+    }
+
     if (argc == 4 && !strcmp(argv[1], "--remote-ipc-child"))
         return remote_ipc_child(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--remote-ipc-server"))

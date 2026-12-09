@@ -42,7 +42,7 @@ PROGS = $(BUILD_BASE)/mkasmoff $(BUILD_BASE)/mkromfs $(BUILD_BASE)/treeromfs \
         $(BUILD_BASE)/strftime-test $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/tz-test \
         $(BUILD_BASE)/malloc-stats-test $(BUILD_BASE)/pci-args-test \
         $(BUILD_BASE)/libc-algorithms-test $(BUILD_BASE)/pgrp-table-test $(BUILD_BASE)/process-slot-test \
-        $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test \
+        $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test $(BUILD_BASE)/fdmem-index-test \
         $(BUILD_BASE)/heap-arena-test $(BUILD_BASE)/kernel-alloc-test $(BUILD_BASE)/iodir-test \
         $(BUILD_BASE)/request-current-test $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
         $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test \
@@ -149,6 +149,14 @@ $(BUILD_BASE)/vm-fd-cleaner-test: $(TEST_DIR)/test-vm-fd-cleaner.c \
 	$(msg) HOSTCC $(notdir $@)
 	$(Q)$(HOST_CC) -I../../servers/roottask/mem $(HOST_CFLAGS) -o $@ \
 	    $(TEST_DIR)/test-vm-fd-cleaner.c ../../servers/roottask/mem/vm-fd-cleaner.c
+
+$(BUILD_BASE)/fdmem-index-test: $(TEST_DIR)/test-fdmem-index.c \
+                                ../../servers/roottask/include/fdmem-index.h \
+                                ../../servers/roottask/include/fdmem-key.h \
+                                ../../servers/roottask/include/vector-limit.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) -I../../servers/roottask/include $(HOST_CFLAGS) -o $@ $<
 
 # Outcome accounting (pass/fail/gap/skip) shared with the guest suite.
 $(BUILD_BASE)/outcomes-test: $(TEST_DIR)/test-outcomes.c
@@ -571,7 +579,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
             $(BUILD_BASE)/tz-test $(BUILD_BASE)/tz-asan-test $(TZ_ZONES)/.stamp \
             $(BUILD_BASE)/malloc-stats-test $(BUILD_BASE)/pci-args-test \
             $(BUILD_BASE)/pgrp-table-test $(BUILD_BASE)/process-slot-test $(BUILD_BASE)/heap-arena-test $(BUILD_BASE)/kernel-alloc-test \
-            $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test \
+            $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test $(BUILD_BASE)/fdmem-index-test \
             $(BUILD_BASE)/sh-host $(BUILD_BASE)/iodir-test \
             $(BUILD_BASE)/request-current-test $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
             $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test \
@@ -597,7 +605,10 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/sysfs-ocb-test
 	$(Q)$(BUILD_BASE)/vm-fd-cleaner-test
 	$(Q)HOST_CC="$(HOST_CC)" PYTHON="$(PYTHON)" $(TEST_DIR)/check-fdmem-setname.sh
+	$(Q)HOST_CC="$(HOST_CC)" $(PYTHON) $(TEST_DIR)/check-fdmem-segments.py
 	$(Q)HOST_CC="$(HOST_CC)" $(PYTHON) $(TEST_DIR)/check-leak-settle.py
+	$(Q)$(BUILD_BASE)/fdmem-index-test
+	$(Q)PYTHON="$(PYTHON)" sh $(TEST_DIR)/check-fdmem-index-mutation.sh $(HOST_CC)
 	$(Q)$(BUILD_BASE)/serial-reply-test
 	$(Q)$(BUILD_BASE)/confstr-test
 	$(Q)$(BUILD_BASE)/rtc-boot-time-test

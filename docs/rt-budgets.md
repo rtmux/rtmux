@@ -4927,6 +4927,176 @@ result: 1 message for each map of /bin/true and /usr/conf/passwd in all three bo
 rollback-threshold: either duplicate map sends other than one message or retains a connection
 ```
 
+Those three boots and the reverted-handler control predate the mapping-index
+change described below. On indexed builds based on pre-rebase revision
+`f71ea11` (not part of the published history) with local
+changes, one default-config and one instrumented syscall-testing boot each also reported `maps=1 msgs=1` for both
+files. The focused indexed fixture below checks a duplicate mapping as well.
+
+### Private mapping lookup work
+
+`mem_map_fd` keeps an intrusive AVL index of shareable fd-backed objects under
+`fdmem_mutex`. Its key orders server identity, file identity and mapping fd;
+the server precheck and the exact file-identity lookup both descend this tree.
+Objects stay indexed while on the zombie list and leave before their mapping
+connection is closed. The index allocates no separate nodes, and a static
+assertion keeps the enlarged fd object within `object_header.len`'s 255-byte
+limit. The roottask vector has at most 65,534 slots (`ROOTTASK_VECTOR_MAX`); consequently
+the index has at most that many nodes. A 32-comparison ceiling is the software
+work budget for either search. For AVL height measured in nodes, the minimum
+node count obeys `N(h) = 1 + N(h-1) + N(h-2)`, with `N(0)=0`, `N(1)=1`;
+`N(23)=75024` exceeds the vector limit, so a valid tree is at most 22 nodes
+high. The host invariant test samples balance during insertion and removal and
+checks lookup steps against the more generous 32-step defensive gate with
+65,534 nodes in ascending, descending and shuffled orders; the smaller churn
+test checks every mutation. A separately constructed, minimum-size valid
+height-22 tree has 46,367 nodes and exercises 22-node server and identity
+misses as well as the lowest-fd identity lookup. The production searches are
+bounded by the tree height argument above, rather than by the host full-key
+lookup measurement. The host fixture imports the production vector limit and
+fails its evidence assertion if that limit changes without review; its mutation
+gate checks that a limit-only change is rejected for that reason.
+This is a bound on tree operations, not a bound on total mmap latency, mutex
+wait, descheduling, or the time of a comparison on a particular board.
+
+The [fdmem occupancy contract](fdmem-occupancy-contract.md) defines the object
+count, comparison domains and evidence needed to distinguish a measured peak
+from an attained maximum.
+The [mutex ownership evidence contract](fdmem-ownership-evidence.md) defines
+the coverage and validity needed for complete ownership measurements.
+
+For the current RV64 layout and the default 2 MiB roottask heap, each indexed fd
+object, including a zombie, requests 248 bytes and occupies a 256-byte block
+including its 8-byte header. The build asserts only that this object is at most 255 bytes;
+the exact 248-byte size is not enforced. If the layout, allocation and
+fixed-arena assumptions hold, the heap alone permits at most 8,192 such objects,
+before vector storage or other allocations are counted. Since `N(18)=6764` and
+`N(19)=10945`, the AVL argument above limits each tree search to 18 nodes. This is
+a conservative, configuration-dependent analytical ceiling, not a measured or
+attainable occupancy; changes to the object layout, allocator or heap size need
+the calculation revisited. It does not bound mutex ownership time.
+
+The instrumented QEMU fixture holds 256 distinct mappings on one server and
+probes a cold second server, then frees all but one and probes again after the
+cleaner drains the rest. It also checks duplicate-map messages and identity
+changes. An earlier pre-index diagnostic reported dense and sparse vector
+scans, but its log was not retained in the repository. A candidate log on
+the test host has no recorded run identity. Earlier indexed runs visited 8 and 2
+nodes, but their cold-binding drain wait accepted a nonzero count. They do not
+establish the corrected fixture's sparse result; the corrected `fdmem-scan`
+boot below uses the equality wait, shared comparator, and lowest-fd lookup.
+
+The same fixture builds a separate synthetic 65,534-node index under a
+test-process mutex. An earlier draft measured repeated misses and paired
+`rdtime` reads, but its server probe followed only the right spine and predates
+the shared comparator and lowest-fd lookup changes. The revised deepest-leaf
+probe and its positive controls were rerun below. This synthetic tree, its
+callbacks, heap layout and mutex are not the live roottask mapping cache.
+
+The opt-in `make check-fdmem-scan-max` holds real mappings until a sampled
+largest free heap extent reaches a reserve, checks the cold-server lookup, and
+verifies cleanup. An earlier run reached 2,656 mappings, but the cold-binding
+wait in that draft did not prove the server was cold after draining. A corrected
+run is reported below. Its heap reserve is heuristic and leaves capacity unused;
+it cannot establish maximum attainable occupancy. The elapsed
+precheck measurement excludes mutex acquisition, other work within the lock,
+metric updates and unlock, and includes preemption. Neither a sample nor a
+synthetic tree establishes a hardware worst case; maximum-live-cache complete
+`fdmem_mutex` hold time remains unmeasured.
+
+After those fixture corrections, one instrumented QEMU virt boot with 256 MiB
+RAM and one vCPU passed `fdmem-scan`: the 256-map live dense and one-map sparse
+prechecks visited 8 and 2 nodes, taking 64 and 28 elapsed ticks respectively.
+The separate synthetic 65,534-node tree visited 16 nodes for each deepest-leaf
+server and identity miss. Across 512 repetitions, the cold-server first and
+maximum times were both 450 ticks; the identity first and maximum times were
+both 812 ticks. Paired timer and sink measurements ranged from 0 to 77 ticks.
+The synthetic lookup uses an uncontended test-process mutex, not the
+roottask mutex; repeated keys may be cache-warm and these samples include
+preemption. The timebase was 10 MHz. The run identity recorded base commit
+`f71ea11` and local changes; it did not capture the full build inputs.
+
+A separate later instrumented `fdmem-scan` boot recorded boot-lifetime occupancy
+peaks at object creation and zombie-list insertion. At the dense probe, with
+256 distinct mappings held, the observed boot-wide object peak was 262 and the
+zombie peak was 1. By the sparse probe, the observed boot-wide peaks were 262
+and 207 respectively; they include activity from the rest of the boot. The 11 focused
+checks passed. These independent peaks are workload observations, not a safe
+maximum cache occupancy. The guest log was retained temporarily on the test
+host, is not part of the repository, and may no longer be available. After the
+run, selected source files were hashed. The recorded post-run `vm-fd.c` SHA-256 was
+`ac18e1258b042eb9d135fd10be60284deeadf9d72e0cf8023ae603b6d8581cd2` and
+`sticky-reload.c` SHA-256 was
+`3ea4fc4ac6f60ec0fb4a3f82a151df40c259e30f713321521a5e06b4cb05e26b`.
+These two hashes identify selected files after the run; they were not captured
+from the build that booted and do not establish the complete build inputs.
+`vm-fd.c` was formatted and its container helper was changed after those hashes
+were recorded. A
+kstats read can see a just-incremented gauge before
+its peak update, and these samples do not establish complete mutex hold time.
+
+A single corrected `fdmem-scan-max` boot with the default 2 MiB roottask heap
+held 2,656 live mappings before its 1 MiB soft reserve was crossed, with the
+sampled largest free extent dropping
+from 1 MiB to 768 KiB over eight maps. Dense and drained sparse cold-server
+prechecks visited 11 and 2 nodes in 44 and 15 elapsed ticks respectively; the
+boot-wide precheck maximum was 3,948 ticks at 10 MHz. The corrected equality
+wait confirmed cold-server bindings drained before the sparse probe. These are
+single-run, reserve-limited observations, not the maximum live-cache hold time
+or a hardware worst case. Its run identity recorded base commit `f71ea11` and
+local changes, but not the full build inputs. The hard reserve was 512 KiB. After the roughly
+one-second warm-up reset, this one-vCPU boot logged a cumulative kernel interrupt-off
+maximum of 1,268,200 ns for class 8 (`LOCK_CLASS_CHANNEL`); the report does not
+attribute it to the fill or the measured precheck; it is not a bound on the
+roottask lookup.
+
+The guest logs and run identities were retained temporarily on the test host,
+not in the repository; they may no longer be available. The build inputs were
+not fully recorded, so these observations cannot identify a complete build tree.
+
+Two later QEMU experiments used a TCG memory-callback plugin to observe
+`fdmem_mutex` owner intervals for one cold-server mapping in each fixture.
+At 256 held maps, three observed uncontended intervals had a maximum of 1,441
+ticks and totaled 1,867 ticks; at the reserve-limited 2,656-map fixture, three
+intervals had a maximum of 1,687 ticks and totaled 2,144 ticks. Each observed
+interval runs from an owner-word write from free to owned through the subsequent
+owner-to-free write. Markers bracketed the mapping; the traces do not identify
+which sub-operation each interval belongs to. The guest
+reported a 10 MHz timebase, but these ticks represent instruction-count-driven
+virtual time, not host or hardware elapsed time, and are not directly comparable
+with the measurements above. Separate guest counters, sampled just outside
+the markers, advanced by three segments and 1,528 or 1,805 ticks respectively.
+Each counted segment starts after mutex acquisition and ends before its
+statistics stores and unlock; matching counts do not prove one-to-one
+attribution or complete callback capture.
+
+Both experiments used disposable, test-modified builds on one vCPU with single-instruction
+translation blocks, shift-7 icount and a non-inlined lock wrapper. GDB stopped
+the guest for same-boot address checks and detached before the first measured
+acquire; the plugin remained active during the observed intervals. The reserve
+fixture stopped at its soft reserve, not a demonstrated maximum occupancy for an
+unmodified build, and its
+fill watchdog was increased from 120 to 600 guest seconds for this diagnostic.
+Kernel, initramfs and tool hashes were recorded before and after each run, but
+do not establish complete build inputs; no base commit was recorded in the
+retained manifests. A strengthened post-run checker rechecked both original
+captures successfully; its later hash differs from the original run manifest.
+Guest, plugin, GDB and
+checker logs are temporary artifacts on the test host, not part of this
+repository. These observations cover only the marked uncontended paths. They do
+not establish complete workload ownership, contended or SMP behavior, capture
+of every memory access, or a hardware timing bound.
+
+```perf-evidence
+claim: server-key and file-identity AVL searches visit at most 32 nodes at the 65534-object vector limit
+metric: nodes visited per index lookup
+command: make -C tools/host host-tests; scripts/qemu-regress.sh --mode fdmem-scan --timeout 900 --keep-logs; scripts/qemu-regress.sh --mode fdmem-scan-max --timeout 900 --keep-logs
+config: host invariant and mutation tests at 65534 nodes; QEMU virt 1 vCPU, 256 MB, TCG, CONFIG_INSTRUMENTATION=y, 10 MHz timebase
+baseline: no pre-index measurement log was retained in the repository; a candidate temporary log has no recorded run identity; the source vector bound was 65534 slots, not a measured time
+result: host diagnostic full-key lookups visited at most 19 nodes in measured insertion orders (the production searches are bounded by the AVL height proof); separate guest runs measured 8 and 2 nodes at 256-map dense and sparse prechecks, 11 at the reserve-limited 2656-map dense precheck, and 16 at synthetic deepest-leaf misses; guest logs are not in the repository and build inputs were not fully recorded
+rollback-threshold: any host, synthetic or guest precheck lookup exceeds 32 nodes, or the held duplicate costs more than one server message
+```
+
 ### Spawn TLB shootdowns
 
 Every PTE change roottask makes to a spawn's address space while loading it

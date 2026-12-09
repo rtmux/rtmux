@@ -250,6 +250,8 @@ void test_shm_past_end(void);
 int shm_past_end_child(const char *what);
 void test_sticky_reload(void);
 void test_mmap_ident_fallback(void);
+void test_fdmem_scan_occupancy(void);
+void test_fdmem_scan_saturation(void);
 void test_sticky_open_errors(void);
 int test_write_undo_touch(void);
 int test_write_undo(void);
@@ -273,6 +275,9 @@ void test_loader_context_share(void);
 int kstats_read(int fd, char *buf, size_t cap);
 long kstats_get(const char *snap, const char *key);
 int kstats_sample(int fd, const char *const *keys, long *out, int n);
+/* kstats_sample until both snapshot-valid keys, at those indexes, read 1. */
+int kstats_sample_valid(int fd, const char *const *keys, long *out, int n,
+                        int valid_a, int valid_b);
 long kstats_lookup(const char *key, char *buf, size_t cap);
 long kstats_value(const char *key);
 /* A gauge read outside a soak census (docs/kstats.md, "Soak census"), whose

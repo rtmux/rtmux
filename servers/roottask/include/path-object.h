@@ -28,6 +28,9 @@ enum {
  */
 #define PATH_MAX_OBJECT_LEN UINT8_MAX
 
+#include "fdmem-index.h"
+#include "fdmem-key.h"
+
 typedef union path_object path_object_t;
 
 struct object_header {
@@ -143,16 +146,12 @@ struct mm_object_fd {
      * the file's status when the object was made. Set once, under fdmem_mutex;
      * share.ino 0 means the object is not shared.
      */
-    struct {
-        uint32_t nd;
-        pid_t pid;
-        int32_t chid;
-        dev_t dev;
-        ino_t ino;
-        time_t mtime;
-        off_t size;
-    } share;
+    struct fdmem_key share;
+    struct fdmem_index_node server_index;
 };
+
+_Static_assert(sizeof(struct mm_object_fd) <= PATH_MAX_OBJECT_LEN,
+               "fd-backed path object must fit object_header.len");
 
 struct mm_object_typed {
     struct mm_object_shared shmem;

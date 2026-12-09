@@ -77,6 +77,26 @@ if test "$rtmux_run" = "loan-privatize"; then
     exec /bin/sh -i
 fi
 
+# Dedicated fd-backed mapping index test: it permanently raises this boot's
+# vector high-water mark, so it must not run inside a suite or soak lap.
+if test "$rtmux_run" = "fdmem-scan" || test "$rtmux_run" = "fdmem-scan-max"; then
+    echo "RTMux $rtmux_run: BEGIN"
+    /bin/pipe &
+    if test "$rtmux_run" = "fdmem-scan-max"; then
+        scan_arg=--fdmem-scan-saturation
+    else
+        scan_arg=--fdmem-scan-occupancy
+    fi
+    if waitfor /dev/pipe 10 && /bin/syscall_testing "$scan_arg"; then
+        echo "RTMux $rtmux_run: PASS"
+    else
+        echo "RTMux $rtmux_run: FAIL"
+    fi
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
 # Focused page-table and page-zero fault-injection regressions.
 if test "$rtmux_run" = "pte-partial"; then
     echo "RTMux pte-partial: BEGIN"
