@@ -557,7 +557,7 @@ static void check_tracked_race(void)
     (void) manip(root, PTE_OP_MAP, va, va + PGSIZE, 0x80000000UL,
                  trk | PTE_SW_TRK);
     race_slot = slot(root, va);
-    pthread_create(&th, NULL, race_storer, NULL);
+    CHECK(pthread_create(&th, NULL, race_storer, NULL) == 0);
     for (int i = 0; i < 400000 && !lost; ++i) {
         if (i & 1)
             (void) manip(root, PTE_OP_PROT, va, va + PGSIZE, 0,
