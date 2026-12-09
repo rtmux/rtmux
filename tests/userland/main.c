@@ -1524,9 +1524,17 @@ int run_laps(int laps, long seconds)
         suite_counts = (struct test_counts) {0};
         printf("lap=%d BEGIN\n", lap);
         for (size_t i = 0; i < sizeof test_suites / sizeof test_suites[0]; i++) {
+            printf("lap=%d suite=%s phase=start mono_ns=%llu\n", lap,
+                   test_suites[i].name, (unsigned long long) test_mono_ns());
             printf("%s[%s]\n", i == 0 ? "" : "\n", test_suites[i].name);
             test_suites[i].run();
+            printf("lap=%d suite=%s phase=end mono_ns=%llu\n", lap,
+                   test_suites[i].name, (unsigned long long) test_mono_ns());
+            printf("lap=%d suite=leak-after-%s phase=start mono_ns=%llu\n", lap,
+                   test_suites[i].name, (unsigned long long) test_mono_ns());
             leak_suite_delta(lap, test_suites[i].name);
+            printf("lap=%d suite=leak-after-%s phase=end mono_ns=%llu\n", lap,
+                   test_suites[i].name, (unsigned long long) test_mono_ns());
         }
         lap_failed = suite_counts.failed + leak_lap_check(lap);
         tc_summary(&suite_counts);
@@ -1575,6 +1583,10 @@ static int debug_stale_child(void)
 
 int main(int argc, char *argv[])
 {
+    if (argc == 2 && !strcmp(argv[1], "--loader-fd-baseline"))
+        return loader_fd_baseline();
+    if (argc == 3 && !strcmp(argv[1], "--loader-fd-baseline-probe"))
+        return loader_fd_baseline_probe(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--debug-stale-child"))
         return debug_stale_child();
     if (argc == 2 && !strcmp(argv[1], "--debug-lifetime-target"))
@@ -1601,12 +1613,23 @@ int main(int argc, char *argv[])
     test_initial_umask = umask(0);
     (void) umask(test_initial_umask);
 
+    if (argc == 2 && !strcmp(argv[1], "--fdmem-scan-occupancy")) {
+        test_fdmem_scan_occupancy();
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--fdmem-scan-saturation")) {
+        test_fdmem_scan_saturation();
+        return finish(1);
+    }
+
     if (argc == 4 && !strcmp(argv[1], "--remote-ipc-child"))
         return remote_ipc_child(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--remote-ipc-server"))
         return remote_ipc_server_child(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "--dup-reopen-child"))
         return dup_reopen_child(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--dup-reopen-interferer"))
+        return dup_reopen_interferer();
     if (argc == 2 && !strcmp(argv[1], "--loader-exit-child"))
         return loader_exit_child();
     if (argc == 3 && !strcmp(argv[1], "--pthread-cancel-child"))

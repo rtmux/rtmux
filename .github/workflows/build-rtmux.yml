@@ -103,7 +103,7 @@ jobs:
                check-rcu-sched check-cap-v1 \
                check-trace-export check-event-contract \
                check-fu740-smoke-scripts check-mkusr driver-gate \
-               check-kcall-layouts check-config-rebuild
+               check-kcall-layouts check-fdmem-bound check-config-rebuild
 
       # Alone, not in the parallel list above: it touches shared headers, and a
       # target compiling at the same moment would see them rebuild.
@@ -190,6 +190,14 @@ jobs:
             run: make check-fault-recovery
           - name: loader-negative
             run: make check-loader-negative
+          - name: fdmem-setname-debug
+            run: |
+              sed -i -e '/^CONFIG_DEBUG_INJECT=/d' -e '/^# CONFIG_DEBUG_INJECT is not set$/d' .config
+              printf 'CONFIG_DEBUG_INJECT=y\n' >> .config
+              make oldconfig
+              grep -q '^CONFIG_DEBUG_INJECT=y' .config
+              make -j"$(nproc)"
+              ./scripts/qemu-regress.sh --mode syscall-testing --timeout 900
           - name: boot-manifest
             run: make check-boot-manifest
           - name: toolbox
@@ -224,6 +232,10 @@ jobs:
             run: make check-version-skew
           - name: pte-partial
             run: CPUS=4 ./scripts/qemu-regress.sh --mode pte-partial --timeout 300
+          - name: fdmem-scan
+            run: make check-fdmem-scan
+          - name: loader-fd-baseline
+            run: make check-loader-fd-baseline
           - name: reply-claim
             run: make check-reply-claim
             experimental: true # New timing-sensitive fixtures still need stability runs.

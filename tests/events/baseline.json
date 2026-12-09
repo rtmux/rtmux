@@ -340,7 +340,8 @@
         "after_recovery",
         "misses",
         "max_ns",
-        "window_max_ns"
+        "window_max_ns",
+        "mono_ns"
       ]
     },
     "userland/kernel-alive": {

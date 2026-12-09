@@ -239,9 +239,9 @@ int soak_critical(void)
     }
 
     for (uint64_t i = 0; i < episodes && i < SOAK_EPISODES; i++)
-        printf("soak critical: late episode t_ms=%lld worst_ns=%ld periods=%u\n",
+        printf("soak critical: late episode t_ms=%lld deadline_ns=%llu worst_ns=%ld periods=%u\n",
                ((long long) ep[i].at_ns - (long long) atomic_load(&ctl->t0_ns)) / 1000000LL,
-               ep[i].worst_ns, ep[i].periods);
+               (unsigned long long) ep[i].at_ns, ep[i].worst_ns, ep[i].periods);
     printf("soak critical: episodes=%llu\n", (unsigned long long) episodes);
     rta_histogram_print("soak critical histogram", buckets);
     /* Percentiles as bucket upper edges (12.5 % wide), max exact; the late run
@@ -255,9 +255,10 @@ int soak_critical(void)
            (unsigned long long) atomic_load(&ctl->max_ns), (unsigned long long) run_max,
            run_max ? ((long long) run_at - (long long) atomic_load(&ctl->t0_ns)) / 1000000LL
                    : 0LL);
-    printf("critical-task phase=continuing pid=%d periods=%llu misses=%llu max_ns=%llu\n",
+    printf("critical-task phase=continuing pid=%d periods=%llu misses=%llu max_ns=%llu "
+           "mono_ns=%llu\n",
            (int) getpid(), (unsigned long long) periods, (unsigned long long) misses,
-           (unsigned long long) atomic_load(&ctl->max_ns));
+           (unsigned long long) atomic_load(&ctl->max_ns), (unsigned long long) test_mono_ns());
     (void) fflush(stdout);
     return misses ? EXIT_FAILURE : EXIT_SUCCESS;
 }
@@ -360,6 +361,7 @@ int soak(long seconds, int laps, int interval_s)
 
     t0 = test_mono_ns();
     atomic_store(&ctl->t0_ns, t0);
+    printf("soak: time origin mono_ns=%llu\n", (unsigned long long) t0);
     bad_samples += census(samples++, t0, ctl) != 0;
     snprintf(secs, sizeof secs, "%ld", seconds);
     snprintf(nlaps, sizeof nlaps, "%d", laps);

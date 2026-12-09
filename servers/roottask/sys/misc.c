@@ -31,6 +31,7 @@
  */
 #include <rtmux-version.h>
 #include <sys/rtmux-core.h>
+#include "vector-limit.h"
 
 const char timestamp[] = __DATE__ " " __TIME__;
 const char os_version_string[] = RTMUX_VERSION_STRING;
@@ -282,7 +283,6 @@ void kext_register_mm_helpers(uintptr_t *va_rover_p,
          : (void *) ((uintptr_t) (ptr) & ~(uintptr_t) 3))
 #define VECAND(ptr, bits) ((void *) ((uintptr_t) (bits) & (uintptr_t) (ptr)))
 #define VECOR(ptr, bits) ((void *) ((bits) | (uintptr_t) (ptr)))
-#define VECTOR_MAX (0xffff - 1)
 
 
 /* Look up the object stored at an index, ignoring freelist slots. Parameters:
@@ -338,7 +338,7 @@ int vector_add(vector_t *vec, void *object, unsigned index)
         }
     }
 
-    if (vec->nentries == VECTOR_MAX)
+    if (vec->nentries == ROOTTASK_VECTOR_MAX)
         return -1;
 
     if (index >= vec->nentries)
@@ -348,8 +348,8 @@ int vector_add(vector_t *vec, void *object, unsigned index)
             (unsigned) vec->nentries + ((unsigned) vec->nentries + 4) / 4;
     if (nentries < 8)
         nentries = 8;
-    if (nentries > VECTOR_MAX)
-        nentries = VECTOR_MAX;
+    if (nentries > ROOTTASK_VECTOR_MAX)
+        nentries = ROOTTASK_VECTOR_MAX;
 
     /* Allocate a fresh array (cannot realloc — freelist runs through the array
      * and pointers must be fixed up).

@@ -673,13 +673,28 @@ int test_start_thread(pthread_t *tid, int policy, int prio, void *(*fn)(void *),
 
 int kstats_read(int fd, char *buf, size_t cap)
 {
-    ssize_t n, total = 0;
+    ssize_t n = 0, total = 0;
 
+    if (cap == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    buf[0] = '\0';
     if (lseek(fd, 0, SEEK_SET) != 0)
         return -1;
-    while (total < (ssize_t) cap - 1 && (n = read(fd, buf + total, cap - 1 - (size_t) total)) > 0)
+    while (total < (ssize_t) cap - 1) {
+        n = read(fd, buf + total, cap - 1 - (size_t) total);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
         total += n;
-    buf[total < 0 ? 0 : total] = '\0';
+    }
+    if (n < 0) {
+        buf[0] = '\0';
+        return -1;
+    }
+    buf[total] = '\0';
     return (int) total;
 }
 
@@ -740,6 +755,22 @@ static int kstats_sample_keys(int fd, const char *const *keys, long *out, int n,
 int kstats_sample(int fd, const char *const *keys, long *out, int n)
 {
     return kstats_sample_keys(fd, keys, out, n, n);
+}
+
+int kstats_sample_valid(int fd, const char *const *keys, long *out, int n,
+                        int valid_a, int valid_b)
+{
+    /* A writer may be preempted while its sequence is odd. Keep the retry
+     * bounded, but allow a loaded guest time to schedule it again.
+     */
+    for (unsigned i = 0; i < 2000; i++) {
+        if (kstats_sample(fd, keys, out, n) != 0)
+            return -1;
+        if (out[valid_a] == 1 && out[valid_b] == 1)
+            return 0;
+        sleep_ms(1);
+    }
+    return -1;
 }
 
 static int kstats_quiet_until(int fd, const char *const *keys, long *out, int n,

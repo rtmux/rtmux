@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <grp.h>
+#include <generated/autoconf.h>
 #include <limits.h>
 #include <mqueue.h>
 #include <pwd.h>
@@ -1097,47 +1098,64 @@ static void *kstats_thread_body(void *arg)
  * mmapfd.private_map_msgs deltas across it. False if the map or /sys/kstats
  * failed.
  */
-static bool private_map_delta(int fd, long *maps, long *msgs)
+static bool private_map_delta(int fd, int statsfd, long *maps, long *msgs, long *connects)
 {
     static const char *const keys[] = {"mmapfd.private_maps",
-                                       "mmapfd.private_map_msgs"};
-    long before[2], after[2];
+                                       "mmapfd.private_map_msgs",
+                                       "soul.connect.used"};
+    long before[3], after[3];
     void *p;
 
-    if (kstats_sample(-1, keys, before, 2) != 0)
+    if (kstats_sample(statsfd, keys, before, 3) != 0)
         return false;
     p = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
     if (p == MAP_FAILED)
         return false;
     (void) munmap(p, 4096);
-    if (kstats_sample(-1, keys, after, 2) != 0)
+    if (kstats_sample(statsfd, keys, after, 3) != 0)
         return false;
     *maps = after[0] - before[0];
     *msgs = after[1] - before[1];
+    *connects = after[2] - before[2];
     return true;
 }
 
-/* A private mapping of a file whose server identifies it in the _IO_MMAP reply
- * (the boot cpio and romfs, both read-only) costs that message, plus the close
- * of the server's new connection when another object already holds the file
- * (the usual case for /bin/true, whose text every spawn shares): roottask takes
- * the file's identity and the read-only mount from the reply instead of an
- * fstat and a mount-flags devctl, which cost two more. A map from another
- * process may land in the same window (a spawn maps its image), so a window
- * that counts other than one map is tried again.
+/* Hold a mapping so that a second private map can reuse its object. The boot
+ * cpio and romfs identify the file without binding a new mapping connection.
+ * Retry if another process maps a file or changes the connection count in the
+ * sampling window. The first map may probe and then bind (two messages), but
+ * the bound reply identifies the file too, so no fstat or devctl follows.
  */
 static void test_fdmem_private_map_msgs(void)
 {
+    struct _io_mmap_reply zero_coid = {.coid = 0, .flags = _IO_MMAP_REPLY_IDENT};
+
+    check(!_io_mmap_is_ident_only(_IO_MMAP_IDENT_ONLY, &zero_coid),
+          "mmap bound coid zero is not identify-only", "legacy bound reply was misclassified");
+    zero_coid.flags |= _IO_MMAP_REPLY_IDENT_ONLY;
+    check(_io_mmap_is_ident_only(_IO_MMAP_IDENT_ONLY, &zero_coid),
+          "mmap explicit identify-only reply", "identify-only reply was not recognized");
+    check(!_io_mmap_is_ident_only(0, &zero_coid),
+          "mmap identify-only reply requires a request", "unsolicited reply was accepted");
+    zero_coid.coid = 1;
+    check(!_io_mmap_is_ident_only(_IO_MMAP_IDENT_ONLY, &zero_coid),
+          "mmap identify-only reply requires coid zero", "nonzero coid was accepted");
+    zero_coid.coid = 0;
+    zero_coid.flags = _IO_MMAP_REPLY_IDENT_ONLY;
+    check(!_io_mmap_is_ident_only(_IO_MMAP_IDENT_ONLY, &zero_coid),
+          "mmap identify-only reply requires identity", "missing identity was accepted");
     /* /bin/true comes from the boot cpio; /usr is romfs on the NVMe mainfs
      * unless CONFIG_USR_IN_INITRAMFS puts it in the cpio too.
      */
     static const char *const paths[] = {"/bin/true", "/usr/conf/passwd"};
 
     for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {
-        long maps = 0, msgs = 0;
+        long maps = 0, msgs = 0, connects = 0, first_msgs = 0;
         char what[96];
         bool ok = false;
+        void *warm;
         int fd = open(paths[i], O_RDONLY);
+        int statsfd;
 
         snprintf(what, sizeof what, "fdmem private map costs one message: %s",
                  paths[i]);
@@ -1145,24 +1163,116 @@ static void test_fdmem_private_map_msgs(void)
             test_skip(what, "file not present in this configuration");
             continue;
         }
+        statsfd = open("/sys/kstats", O_RDONLY | O_CLOEXEC);
+        if (statsfd < 0) {
+            (void) close(fd);
+            test_fail(what, "open /sys/kstats failed");
+            continue;
+        }
+        if (private_map_delta(fd, statsfd, &maps, &msgs, &connects)) {
+            printf("fdmem_first_map: %s maps=%ld msgs=%ld\n", paths[i], maps, msgs);
+            if (maps == 1)
+                first_msgs = msgs;
+        }
+        warm = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (warm == MAP_FAILED) {
+            (void) close(statsfd);
+            (void) close(fd);
+            test_fail(what, "warmup mmap failed");
+            continue;
+        }
         for (int tries = 0; tries < 5; tries++) {
-            if (!(ok = private_map_delta(fd, &maps, &msgs)) || maps == 1)
+            if (!(ok = private_map_delta(fd, statsfd, &maps, &msgs, &connects)) ||
+                (maps == 1 && connects == 0))
                 break;
         }
+        (void) munmap(warm, 4096);
+        (void) close(statsfd);
         (void) close(fd);
         if (!ok || maps != 1) {
             test_fail(what, !ok ? "mmap or /sys/kstats failed"
-                                : "another map kept landing in the window");
+                                : "private-map count did not advance by one");
             continue;
         }
-        if (msgs < 1)
-            test_fail(what, "a private map sent no _IO_MMAP");
-        else
-            check(msgs <= 2, what,
-                  "a private map sent an fstat or a devctl after its _IO_MMAP");
+        check(first_msgs <= 2 && msgs == 1 && connects == 0, what,
+              "a first map sent an fstat or devctl, or a duplicate map sent extra "
+              "messages or retained a connection");
         printf("fdmem_private_map: %s maps=%ld msgs=%ld\n", paths[i], maps,
                msgs);
     }
+}
+
+/* The scan observations are enabled only in instrumented roottask builds.
+ * Their maxima are independent boot-lifetime values, not one coherent sample.
+ */
+#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+enum {
+    PC_SAMPLES, PC_STEPS, PC_MAX_STEPS, PC_MAX_VECTOR, PC_MAX_TICKS,
+    PC_FREQUENCY, PC_TICKS, PC_MAX_NODES, PC_VALID, PC_HOLD_SEGMENTS,
+    PC_HOLD_TICKS, PC_HOLD_MAX_TICKS, PC_HOLD_BACKWARDS, PC_HOLD_VALID,
+    PC_KEY_COUNT
+};
+
+static int precheck_stats_sample(int fd, const char *const *keys, long *out)
+{
+    return kstats_sample_valid(fd, keys, out, PC_KEY_COUNT, PC_VALID,
+                               PC_HOLD_VALID);
+}
+#endif
+
+static void test_fdmem_precheck_stats(void)
+{
+#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+    static const char *const keys[] = {"mmapfd.precheck_samples",
+        "mmapfd.precheck_steps", "mmapfd.precheck_max_steps",
+        "mmapfd.precheck_max_vector", "mmapfd.precheck_max_ticks",
+        "mmapfd.precheck_ticks_per_sec", "mmapfd.precheck_ticks",
+        "mmapfd.precheck_max_nodes", "mmapfd.precheck_snapshot_valid",
+        "mmapfd.hold_segments", "mmapfd.hold_ticks", "mmapfd.hold_max_ticks",
+        "mmapfd.hold_clock_backwards", "mmapfd.hold_snapshot_valid"};
+    _Static_assert(sizeof keys / sizeof keys[0] == PC_KEY_COUNT, "precheck key count");
+    long before[PC_KEY_COUNT], after[PC_KEY_COUNT];
+    int statsfd = open("/sys/kstats", O_RDONLY | O_CLOEXEC);
+    int fd = open("/bin/true", O_RDONLY);
+    void *p = MAP_FAILED, *warm = MAP_FAILED;
+
+    if (statsfd < 0 || fd < 0 ||
+        (warm = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0)) == MAP_FAILED ||
+        precheck_stats_sample(statsfd, keys, before) != 0) {
+        test_fail("mmap precheck instrumentation", "open or counter sample failed");
+        goto out_precheck;
+    }
+    p = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED || precheck_stats_sample(statsfd, keys, after) != 0) {
+        test_fail("mmap precheck instrumentation", "mmap or counter sample failed");
+        goto out_precheck;
+    }
+    check(after[PC_SAMPLES] > before[PC_SAMPLES] && after[PC_STEPS] > before[PC_STEPS] &&
+          after[PC_FREQUENCY] > 0 && after[PC_TICKS] >= before[PC_TICKS] &&
+          after[PC_TICKS] >= after[PC_MAX_TICKS] && after[PC_MAX_NODES] > 0,
+          "mmap precheck instrumentation", "missing scan sample or timebase");
+    check(after[PC_HOLD_SEGMENTS] > before[PC_HOLD_SEGMENTS] &&
+          after[PC_HOLD_TICKS] >= before[PC_HOLD_TICKS] && after[PC_HOLD_MAX_TICKS] > 0 &&
+          after[PC_HOLD_TICKS] >= after[PC_HOLD_MAX_TICKS] &&
+          after[PC_HOLD_BACKWARDS] >= before[PC_HOLD_BACKWARDS],
+          "mmap mutex hold instrumentation", "missing or inconsistent hold sample");
+    printf("mmap_precheck: samples=%ld steps=%ld max_steps=%ld max_vector=%ld "
+           "max_ticks=%ld ticks_per_sec=%ld hold_segments=%ld hold_max_ticks=%ld "
+           "hold_clock_backwards=%ld\n", after[PC_SAMPLES], after[PC_STEPS], after[PC_MAX_STEPS],
+           after[PC_MAX_VECTOR], after[PC_MAX_TICKS], after[PC_FREQUENCY],
+           after[PC_HOLD_SEGMENTS], after[PC_HOLD_MAX_TICKS], after[PC_HOLD_BACKWARDS]);
+out_precheck:
+    if (p != MAP_FAILED)
+        (void) munmap(p, 4096);
+    if (warm != MAP_FAILED)
+        (void) munmap(warm, 4096);
+    if (fd >= 0)
+        (void) close(fd);
+    if (statsfd >= 0)
+        (void) close(statsfd);
+#else
+    test_skip("mmap precheck instrumentation", "instrumentation disabled");
+#endif
 }
 
 /* One spawn of /bin/true, and the loader.fds and loader.fd_calls deltas across
@@ -1228,13 +1338,14 @@ static void test_sys_kstats(void)
         "credential", "limits", "vthread", "debug", "breakpt", "ssinfo",
         "threadname"};
     static const char *const fields[] = {"used", "reserved", "total"};
-    char snap[4096], key[64];
+    char snap[8192], key[64];
     pthread_barrier_t bar;
     pthread_t th;
     long base, during = -1, after = -1, live_base, live_during = -1;
     long tmo_base, tmo_during = -1, timer_base, timer_during = -1;
     long harts = sysconf(_SC_NPROCESSORS_ONLN);
-    int fd, bad = 0, lines = 0, rt_heap;
+    int fd, bad = 0, lines = 0, rt_heap, precheck_fields = 0;
+    bool inject_image = access("/bin/inject", F_OK) == 0;
 
     fd = open("/sys/kstats", O_RDONLY);
     if (fd < 0) {
@@ -1294,6 +1405,28 @@ static void test_sys_kstats(void)
      * profile; the boot itself allocates, so kheap.allocs is never 0.
      */
     rt_heap = kstats_get(snap, "kheap.rt_allocs") >= 0;
+#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+    precheck_fields = 16;
+    if (kstats_get(snap, "mmapfd.object_peak") < 0 ||
+        kstats_get(snap, "mmapfd.zombie_peak") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_snapshot_valid") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_snapshot_valid") > 1 ||
+        kstats_get(snap, "mmapfd.precheck_samples") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_steps") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_ticks") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_max_steps") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_max_vector") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_max_nodes") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_max_ticks") < 0 ||
+        kstats_get(snap, "mmapfd.precheck_ticks_per_sec") <= 0 ||
+        kstats_get(snap, "mmapfd.hold_segments") < 0 ||
+        kstats_get(snap, "mmapfd.hold_ticks") < 0 ||
+        kstats_get(snap, "mmapfd.hold_max_ticks") < 0 ||
+        kstats_get(snap, "mmapfd.hold_clock_backwards") < 0 ||
+        kstats_get(snap, "mmapfd.hold_snapshot_valid") < 0 ||
+        kstats_get(snap, "mmapfd.hold_snapshot_valid") > 1)
+        bad++;
+#endif
     check(bad == 0 && kstats_get(snap, "pa.free_bytes") > 0 &&
               kstats_get(snap, "kheap.allocs") > 0 &&
               kstats_get(snap, "kheap.used_bytes") > 0 &&
@@ -1348,9 +1481,25 @@ static void test_sys_kstats(void)
               kstats_get(snap, "mmapfd.private_map_msgs") >=
                   kstats_get(snap, "mmapfd.private_maps") &&
               lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 47 +
-                              (size_t) rt_heap + (size_t) harts),
+                              (size_t) rt_heap + (size_t) precheck_fields +
+                              (size_t) harts + (size_t) inject_image),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");
+
+    if (inject_image) {
+        static const char *const keys[] = {"mmapfd.debug_setname_done"};
+        char *argv[] = {"true", NULL};
+        long before[1], after[1];
+        pid_t pid;
+        int status;
+        bool observed = kstats_sample(-1, keys, before, 1) == 0 &&
+                        posix_spawn(&pid, "/bin/true", NULL, NULL, argv, environ) == 0 &&
+                        test_waitpid(pid, &status) == pid && WIFEXITED(status) &&
+                        WEXITSTATUS(status) == 0 &&
+                        kstats_sample(-1, keys, after, 1) == 0 && after[0] > before[0];
+        check(observed, "fdmem setname reaches last-reference callback",
+              "spawn did not reach the last-reference callback");
+    }
 
     /* Two warm-up reads, then +1 thread while one waits on a barrier. */
     (void) kstats_read(fd, snap, sizeof snap);
@@ -15282,6 +15431,8 @@ void test_vfs(void)
     test_nvme_raw_perm();
     test_sys_kstats();
     test_fdmem_private_map_msgs();
+    test_fdmem_precheck_stats();
+    test_mmap_ident_fallback();
     test_loader_fd_calls();
     test_sys_log_read();
     test_sysfs_open_stress();

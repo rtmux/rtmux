@@ -30,6 +30,7 @@
 #include "externs.h"
 #include "root-process.h"
 #include "root-log.h"
+#include "spawn-fd-policy.h"
 
 static const char default_shell_path[] = "/bin/sh";
 
@@ -334,11 +335,7 @@ static int loader_fd(struct loader_context *lcp)
                 "loader_fd: found fd=%d nd=%d pid=%d chid=%d scoid=0x%x "
                 "flags=0x%x\n",
                 fd, info.nd, info.pid, info.chid, info.scoid, info.flags);
-            if (info.flags & RTMUX_FLG_COF_DEAD) {
-                continue;
-            }
-            if ((info.flags & RTMUX_FLG_COF_CLOEXEC) &&
-                !loader_action_source(lcp, fd)) {
+            if (!spawn_fd_scan_ok(info.flags, loader_action_source(lcp, fd))) {
                 continue;
             }
             if (RTMUX_NODE_CMP(info.nd, RTMUX_LOCAL_NODE) != 0)
@@ -366,7 +363,7 @@ static int loader_fd(struct loader_context *lcp)
             /* A test can hold either window open (CONFIG_DEBUG_INJECT) to close
              * and reopen the parent's fd inside it.
              */
-            proc_pgrp_window(PGRP_WINDOW_LOADER_KEY);
+            proc_pgrp_loader_window(PGRP_WINDOW_LOADER_KEY, lcp->ctx.ppid);
             int site = __LINE__;
             err = loader_dup_key(lcp, parent_fd, fd, &ent);
 
@@ -389,7 +386,7 @@ static int loader_fd(struct loader_context *lcp)
                 msgdup.i.key = ent.key;
                 root_trace("loader_fd: msg_send DUP fd=%d scoid=0x%x coid=%d\n",
                            fd, info.scoid, info.coid);
-                proc_pgrp_window(PGRP_WINDOW_LOADER_DUP);
+                proc_pgrp_loader_window(PGRP_WINDOW_LOADER_DUP, lcp->ctx.ppid);
 
                 /* The server finds the parent's binding when the dup arrives,
                  * and a close and reopen after the key reply can have replaced
@@ -959,8 +956,12 @@ static void loader_debug_fault(const char *path)
     static const char tag[] = "rtmux-loader-fault";
     size_t len = strlen(path);
 
-    if (len >= sizeof tag - 1 && !strcmp(path + len - (sizeof tag - 1), tag))
-        *(volatile int *) (uintptr_t) 16 = 0;
+    if (len >= sizeof tag - 1 && !strcmp(path + len - (sizeof tag - 1), tag)) {
+        /* Read the address at run time: gcc warns about a constant one. */
+        volatile uintptr_t bad = 16;
+
+        *(volatile int *) bad = 0;
+    }
 }
 #else
 #define loader_debug_fault(path) ((void) 0)

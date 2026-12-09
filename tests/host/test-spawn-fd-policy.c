@@ -11,8 +11,11 @@
 #include <stdio.h>
 #include "spawn-fd-policy.h"
 
-#define LISTED(...) \
-    (const int32_t[]) { __VA_ARGS__ }
+#define LISTED(...)   \
+    (const int32_t[]) \
+    {                 \
+        __VA_ARGS__   \
+    }
 
 int main(void)
 {
@@ -36,11 +39,28 @@ int main(void)
     assert(spawn_fd_offer(0, NULL, 0, 3, 3) == SPAWN_OFFER_SCAN);
     assert(spawn_fd_offer(0, NULL, 0, 3, 4) == SPAWN_OFFER_NO);
 
-    /* A scanned fd must be live and not close-on-exec. */
-    assert(spawn_fd_scan_ok(0));
-    assert(!spawn_fd_scan_ok(RTMUX_FLG_COF_CLOEXEC));
-    assert(!spawn_fd_scan_ok(RTMUX_FLG_COF_DEAD));
-    assert(!spawn_fd_scan_ok(RTMUX_FLG_COF_DEAD | RTMUX_FLG_COF_CLOEXEC));
+    /* Only a live fd without CLOEXEC, or an action source, may be scanned. */
+    const struct {
+        uint32_t flags;
+        int source;
+        int expected;
+    } cases[] = {
+        {0, 0, 1},
+        {0, 1, 1},
+        {RTMUX_FLG_COF_CLOEXEC, 0, 0},
+        {RTMUX_FLG_COF_CLOEXEC, 1, 1},
+        {RTMUX_FLG_COF_DEAD, 0, 0},
+        {RTMUX_FLG_COF_DEAD, 1, 0},
+        {RTMUX_FLG_COF_DEAD | RTMUX_FLG_COF_CLOEXEC, 0, 0},
+        {RTMUX_FLG_COF_DEAD | RTMUX_FLG_COF_CLOEXEC, 1, 0},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        assert(spawn_fd_scan_ok(cases[i].flags, cases[i].source) ==
+               cases[i].expected);
+        assert(spawn_fd_scan_ok(cases[i].flags | RTMUX_FLG_COF_NOSHARE,
+                                cases[i].source) == cases[i].expected);
+    }
+    assert(spawn_fd_scan_ok(RTMUX_FLG_COF_CLOEXEC, 2));
 
     /* Request shape and timing. */
     {

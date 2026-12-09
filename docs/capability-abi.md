@@ -370,6 +370,46 @@ Equal uids, a root sender, or a guessed scoid grant nothing.
   a local sender, so nothing remote is admitted. Closed with that reason; a
   remote test needs a second RTMux node, which the QEMU gates do not provide.
 
+### Committed spawn inheritance baseline
+
+A focused positive baseline ran existing test bodies from pre-rebase revision `a7ed1ec`
+(not part of the published history)
+through temporary, uncommitted harness patches. In each of two four-hart
+`CONFIG_DEBUG_INJECT=y` runs, all four listed/scanned `--dup-reopen`
+key/dup-window cases passed (4/4, no skips), and the `--spawn-actions`
+selection passed 55/55 with no skips. That selection includes the existing
+CLOEXEC exclusion case, credentials, RESETIDS lookup and file-action checks.
+A separately booted default-config one-hart guest ran only that 55-check
+selection, passing with no skips; it did not run `--dup-reopen`. The host
+suite (`make -C tools/host -j8 host-tests`) passed in the same checkout. The
+guest harness files were edited during that run, so its result is not tied to
+a single complete checkout state.
+
+The debug harness narrowed init to `--dup-reopen` and `--spawn-actions`;
+the default harness narrowed it to `--spawn-actions`. In both, the
+`test_spawn_actions` wrapper additionally called the existing CLOEXEC exclusion
+test. The patches made no other changes. These were not full debug-inject or
+syscall-testing gates. They did not test a parent reopening a later descriptor
+while an earlier dup is held, and do not establish that inheritance keys are
+requested in a single batch.
+
+The debug run was repeated without rebuilding. The first run had no pre-run
+hash record; its image identity with the repeat rests on the lack of a rebuild
+between them. The kernel/initramfs/config-stamp and harness patch hashes matched
+before and after the repeat. The default image's kernel/initramfs/config and
+harness patch hashes matched before and after its run. The hashes
+below identify temporary artifacts; logs, images and patches are not part of
+the repository and may be removed.
+
+| Evidence | Kernel SHA-256 | Initramfs SHA-256 | Harness patch SHA-256 |
+|---|---|---|---|
+| Focused debug repeat | `3ca5f33ad47acc62e4d1952ee7923703d403b0009c5ef32979f878e1e2e4e4e8` | `470523059b80642cdf51c7c24203161896975624be6724daa5f40ff62b4a75be` | `ab8bff7d8827fc5bcdbd446045c7702ceafacc20959b1241f27eaadefab48fc3` |
+| Focused default | `0a571012104c587d861c45debac97f47b0be59ed742c1f1591bc06004a92b4e2` | `be1c2f840ffa40fae412cfe1dae919334fcafd5175676368fa39af33c334df26` | `9c3352e1d9b058e67400a68331832a0110b5bac4b7dce7d960967b9dc518b78a` |
+
+The debug config-stamp SHA-256 is `b0cc89b29ceec6e3cec1a4a7cf65a4c8113e55935795a222275fc4670af08a1a`;
+the default `.config` SHA-256 is `77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9`.
+This section does not report a `check-loader-fd-baseline` run.
+
 ## Native-Cap Replies
 
 A reply is parsed as a `struct _io_native_hdr` and its capability transfers are

@@ -23,6 +23,8 @@
 /* Functions to handle mmap'ing of generic files. */
 
 static vector_t vm_fd_vector;
+static struct fdmem_index_node *fdmem_server_index;
+static unsigned fdmem_server_nodes;
 static int vm_fd_code;
 static int timerid = -1;
 
@@ -35,6 +37,18 @@ static int timerid = -1;
  * fdmem_close_lock
  */
 static pthread_mutex_t fdmem_mutex = PTHREAD_MUTEX_INITIALIZER;
+#ifdef CONFIG_DEBUG_INJECT
+/* One observed setname at a time. Contending calls simply skip observation. */
+static int fdmem_debug_setname_tid;
+static path_object_t *fdmem_debug_setname_object;
+static unsigned fdmem_debug_setname_done;
+
+unsigned vm_fd_debug_setname_done(void)
+{
+    return __atomic_load_n(&fdmem_debug_setname_done, __ATOMIC_RELAXED);
+}
+#endif
+
 static pthread_cond_t fdmem_condvar = PTHREAD_COND_INITIALIZER;
 static unsigned fdmem_open_lock;
 static unsigned fdmem_close_lock;
@@ -61,8 +75,212 @@ static unsigned long fdmem_private_maps;
 static unsigned long fdmem_private_map_msgs;
 /* Stats of mapped files asked for so far (fdmem.stat_seq). */
 static uint64_t fdmem_stat_seq;
+#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+/* Writers hold fdmem_mutex. Readers attempt a bounded coherent snapshot; maxima
+ * need not describe the same scan. Ticks are elapsed rdtime ticks, including
+ * preemption, not CPU time or a hardware worst-case bound.
+ */
+static struct vm_fd_precheck_stats fdmem_precheck_stats;
+static unsigned fdmem_precheck_seq;
+static unsigned fdmem_hold_seq;
+/* Monotone peaks updated at occupancy changes under fdmem_mutex. */
+static unsigned fdmem_object_peak;
+static unsigned fdmem_zombie_peak;
+
+static void fdmem_record_peak(unsigned *peak, unsigned count)
+{
+    if (count > __atomic_load_n(peak, __ATOMIC_RELAXED))
+        __atomic_store_n(peak, count, __ATOMIC_RELAXED);
+}
+
+/* Only touched while owning fdmem_mutex. A condvar wait closes one segment
+ * before releasing the mutex and opens another after reacquiring it.
+ */
+static uint64_t fdmem_hold_start;
+static int fdmem_hold_active;
+
+static inline uint64_t fdmem_time_ticks(void)
+{
+    uint64_t ticks;
+
+    __asm__ volatile("rdtime %0" : "=r"(ticks)::"memory");
+    return ticks;
+}
+
+static void fdmem_precheck_record(unsigned steps,
+                                  unsigned vector,
+                                  unsigned nodes,
+                                  uint64_t ticks)
+{
+    struct vm_fd_precheck_stats *s = &fdmem_precheck_stats;
+
+    (void) __atomic_add_fetch(&fdmem_precheck_seq, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&s->steps, s->steps + steps, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->ticks, s->ticks + ticks, __ATOMIC_RELAXED);
+    if (steps > s->max_steps)
+        __atomic_store_n(&s->max_steps, steps, __ATOMIC_RELAXED);
+    if (vector > s->max_vector)
+        __atomic_store_n(&s->max_vector, vector, __ATOMIC_RELAXED);
+    if (nodes > s->max_nodes)
+        __atomic_store_n(&s->max_nodes, nodes, __ATOMIC_RELAXED);
+    if (ticks > s->max_ticks)
+        __atomic_store_n(&s->max_ticks, ticks, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->samples, s->samples + 1, __ATOMIC_RELEASE);
+    (void) __atomic_add_fetch(&fdmem_precheck_seq, 1, __ATOMIC_SEQ_CST);
+}
+
+static void fdmem_hold_begin(void)
+{
+    CRASHCHECK(fdmem_hold_active);
+    fdmem_hold_active = 1;
+    fdmem_hold_start = fdmem_time_ticks();
+}
+
+static void fdmem_hold_end(void)
+{
+    struct vm_fd_precheck_stats *s = &fdmem_precheck_stats;
+    uint64_t end = fdmem_time_ticks();
+    uint64_t elapsed;
+
+    CRASHCHECK(!fdmem_hold_active);
+    elapsed = end >= fdmem_hold_start ? end - fdmem_hold_start : 0;
+    (void) __atomic_add_fetch(&fdmem_hold_seq, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&s->hold_segments, s->hold_segments + 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->hold_ticks, s->hold_ticks + elapsed, __ATOMIC_RELAXED);
+    if (elapsed > s->hold_max_ticks)
+        __atomic_store_n(&s->hold_max_ticks, elapsed, __ATOMIC_RELAXED);
+    if (end < fdmem_hold_start)
+        __atomic_store_n(&s->hold_clock_backwards, s->hold_clock_backwards + 1,
+                         __ATOMIC_RELAXED);
+    (void) __atomic_add_fetch(&fdmem_hold_seq, 1, __ATOMIC_SEQ_CST);
+    fdmem_hold_active = 0;
+}
+#else
+#define fdmem_record_peak(peak, count) ((void) (count))
+static inline void fdmem_hold_begin(void) {}
+static inline void fdmem_hold_end(void) {}
+#endif
+
+/* The underlying pthread results were already ignored at these call sites. A
+ * segment excludes acquisition, the wait itself, the statistics stores and the
+ * final unlock; it includes any preemption while the mutex is held.
+ */
+static inline void fdmem_lock(void)
+{
+#ifdef CONFIG_DEBUG_INJECT
+    if (pthread_mutex_lock(&fdmem_mutex) != EOK)
+        crash();
+#else
+    pthread_mutex_lock(&fdmem_mutex);
+#endif
+    fdmem_hold_begin();
+}
+
+static inline void fdmem_unlock(void)
+{
+    fdmem_hold_end();
+    pthread_mutex_unlock(&fdmem_mutex);
+}
+
+static inline void fdmem_wait(void)
+{
+    fdmem_hold_end();
+    pthread_cond_wait(&fdmem_condvar, &fdmem_mutex);
+    fdmem_hold_begin();
+}
 static struct vm_fd_cleaner fdmem_cleaner;
 static path_object_t *fdmem_cleaner_object;
+
+/* Indexed keys stay immutable until removal by the cleaner. All accesses to the
+ * index are protected by fdmem_mutex, including zombie objects.
+ */
+static path_object_t *fdmem_index_object(const struct fdmem_index_node *node)
+{
+    return __containerof(node, path_object_t, fdmem.server_index);
+}
+
+/* The shared host/target comparator uses fixed-width fields. Refuse a build if
+ * an ABI type changes signedness or width rather than silently changing the
+ * previous comparison semantics.
+ */
+_Static_assert(__builtin_types_compatible_p(pid_t, int32_t), "pid_t ordering");
+_Static_assert(__builtin_types_compatible_p(dev_t, uint32_t), "dev_t ordering");
+_Static_assert(__builtin_types_compatible_p(ino_t, uint64_t), "ino_t ordering");
+_Static_assert(__builtin_types_compatible_p(time_t, int64_t),
+               "time_t ordering");
+_Static_assert(__builtin_types_compatible_p(off_t, int64_t), "off_t ordering");
+_Static_assert(__builtin_types_compatible_p(int, int32_t), "fd ordering");
+_Static_assert(
+    __builtin_types_compatible_p(__typeof__(((struct mm_object_fd *) 0)->fd),
+                                 int32_t),
+    "object fd ordering");
+_Static_assert(
+    __builtin_types_compatible_p(__typeof__(((struct stat *) 0)->st_dev),
+                                 uint32_t),
+    "stat device ordering");
+_Static_assert(
+    __builtin_types_compatible_p(__typeof__(((struct stat *) 0)->st_ino),
+                                 uint64_t),
+    "stat inode ordering");
+_Static_assert(
+    __builtin_types_compatible_p(__typeof__(((struct stat *) 0)->st_mtime),
+                                 int64_t),
+    "stat mtime ordering");
+_Static_assert(
+    __builtin_types_compatible_p(__typeof__(((struct stat *) 0)->st_size),
+                                 int64_t),
+    "stat size ordering");
+_Static_assert(
+    __builtin_types_compatible_p(__typeof__(((struct _msg_info *) 0)->nd),
+                                 uint32_t),
+    "message node ordering");
+_Static_assert(
+    __builtin_types_compatible_p(__typeof__(((struct _msg_info *) 0)->pid),
+                                 int32_t),
+    "message pid ordering");
+_Static_assert(
+    __builtin_types_compatible_p(__typeof__(((struct _msg_info *) 0)->chid),
+                                 int32_t),
+    "message channel ordering");
+
+static struct fdmem_key fdmem_key_from_stat(const struct _msg_info *info,
+                                            const struct stat *stat)
+{
+    return (struct fdmem_key) {.nd = info->nd,
+                               .pid = info->pid,
+                               .chid = info->chid,
+                               .dev = stat->st_dev,
+                               .ino = stat->st_ino,
+                               .mtime = stat->st_mtime,
+                               .size = stat->st_size};
+}
+
+static int fdmem_node_compare(const struct fdmem_index_node *a,
+                              const struct fdmem_index_node *b)
+{
+    const path_object_t *left = fdmem_index_object(a);
+    const path_object_t *right = fdmem_index_object(b);
+    return fdmem_key_node_cmp(&left->fdmem.share, left->fdmem.fd,
+                              &right->fdmem.share, right->fdmem.fd);
+}
+
+static int fdmem_server_key_compare(const void *key,
+                                    const struct fdmem_index_node *node)
+{
+    const path_object_t *obp = fdmem_index_object(node);
+
+    return fdmem_key_server_cmp(key, &obp->fdmem.share);
+}
+
+static int fdmem_identity_key_compare(const void *key,
+                                      const struct fdmem_index_node *node)
+{
+    const path_object_t *obp = fdmem_index_object(node);
+
+    return fdmem_key_identity_cmp(key, &obp->fdmem.share);
+}
 
 
 /* The place of a file's stat among all of them, taken as it is asked for. */
@@ -119,7 +337,10 @@ int fdmem_create(path_object_t *obp, void *extra)
             crash();
         return ENOMEM;
     }
-    __atomic_add_fetch(&fdmem_object_count, 1, __ATOMIC_RELAXED);
+    /* OBJECT_MEM_FD is created under fdmem_mutex by mem_map_fd. */
+    unsigned count =
+        __atomic_add_fetch(&fdmem_object_count, 1, __ATOMIC_RELAXED);
+    fdmem_record_peak(&fdmem_object_peak, count);
     return EOK;
 }
 
@@ -139,13 +360,30 @@ int fdmem_done(path_object_t *obp)
     if (obp == fdmem_cleaner_object) {
         if (root_vm_ops.resize(obp, 0) != EOK)
             crash();
+        if (obp->fdmem.share.ino) {
+            int removed = 0;
+
+            fdmem_server_index =
+                fdmem_index_remove(fdmem_server_index, &obp->fdmem.server_index,
+                                   fdmem_node_compare, &removed);
+            if (!removed || !fdmem_server_nodes)
+                crash();
+            fdmem_server_nodes--;
+        }
         vector_rem(&vm_fd_vector, (unsigned) obp->fdmem.fd);
         free(obp->fdmem.name);
         __atomic_sub_fetch(&fdmem_object_count, 1, __ATOMIC_RELAXED);
         return 1;
     }
 
-    pthread_mutex_lock(&fdmem_mutex);
+    fdmem_lock();
+#ifdef CONFIG_DEBUG_INJECT
+    /* Only the slot owner can match its tid and read its own object. */
+    if (__atomic_load_n(&fdmem_debug_setname_tid, __ATOMIC_ACQUIRE) ==
+            (int) pthread_self() &&
+        fdmem_debug_setname_object == obp)
+        __atomic_add_fetch(&fdmem_debug_setname_done, 1, __ATOMIC_RELAXED);
+#endif
 
     /* RUSH3: Should we crash if obp is ever a zombie in this function, RUSH3:
      * rather just if refs is?
@@ -166,7 +404,9 @@ int fdmem_done(path_object_t *obp)
             obp->hdr.next = fdmem_zombies;
             fdmem_zombies = obp;
             ++fdmem_zombie_gen;
-            __atomic_add_fetch(&fdmem_zombie_count, 1, __ATOMIC_RELAXED);
+            unsigned count =
+                __atomic_add_fetch(&fdmem_zombie_count, 1, __ATOMIC_RELAXED);
+            fdmem_record_peak(&fdmem_zombie_peak, count);
             /* Wake a cleaner waiting on opens once, as it turns forced. */
             if (fdmem_zombie_count == MMAPFD_STALES_HIGHWATER + 1)
                 pthread_cond_broadcast(&fdmem_condvar);
@@ -177,7 +417,7 @@ int fdmem_done(path_object_t *obp)
         crash();
     }
 
-    pthread_mutex_unlock(&fdmem_mutex);
+    fdmem_unlock();
 
     return 0;
 }
@@ -209,14 +449,33 @@ size_t fdmem_name(path_object_t *obp, size_t max, char *dest)
  */
 int vm_fd_setname(path_object_t *obp, char *name)
 {
-    pthread_mutex_lock(&fdmem_mutex);
+    fdmem_lock();
     memobj_lock(obp);
 
     free(obp->fdmem.name);
     obp->fdmem.name = strdup(name);
 
+#ifdef CONFIG_DEBUG_INJECT
+    int expected = 0;
+    int tracked = __atomic_compare_exchange_n(
+        &fdmem_debug_setname_tid, &expected, (int) pthread_self(), 0,
+        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (tracked)
+        fdmem_debug_setname_object = obp;
+#endif
+
+    /* Dropping the object reference can call fdmem_done(), which takes
+     * fdmem_mutex. Release it first to avoid an unsuccessful recursive lock
+     * followed by an unlock of this outer acquisition.
+     */
+    fdmem_unlock();
     memobj_unlock(obp);
-    pthread_mutex_unlock(&fdmem_mutex);
+#ifdef CONFIG_DEBUG_INJECT
+    if (tracked) {
+        fdmem_debug_setname_object = NULL;
+        __atomic_store_n(&fdmem_debug_setname_tid, 0, __ATOMIC_RELEASE);
+    }
+#endif
 
     return 0;
 }
@@ -240,14 +499,17 @@ static int io_mmap(struct _msg_info *info,
                    ioserv_context_t *ctp,
                    mem_map_t *mmapp,
                    unsigned prot,
+                   unsigned flags,
                    struct _io_mmap_reply *reply)
 {
     io_mmap_t msg;
 
+    memset(&msg, 0, sizeof msg);
     msg.i.type = _IO_MMAP;
     msg.i.combine_len = sizeof msg.i;
     msg.i.offset = (uint64_t) mmapp->i.offset;
     msg.i.prot = prot;
+    msg.i.flags = flags;
     msg.i.info = *info;
     msg.i.info.nd = ctp->info.nd;
     msg.i.info.pid = ctp->info.pid;
@@ -299,19 +561,13 @@ static void reply_to_stat(const struct _io_mmap_reply *reply, struct stat *sbuf)
 static path_object_t *vm_fd_find(const struct _msg_info *info,
                                  const struct stat *sbuf)
 {
-    for (unsigned i = 0; i < vm_fd_vector.nentries; i++) {
-        path_object_t *obp = vector_lookup(&vm_fd_vector, i);
+    const struct fdmem_key key = fdmem_key_from_stat(info, sbuf);
+    const struct fdmem_index_node *node;
+    unsigned steps;
 
-        if (obp && obp->fdmem.share.ino == sbuf->st_ino &&
-            obp->fdmem.share.dev == sbuf->st_dev &&
-            obp->fdmem.share.chid == info->chid &&
-            obp->fdmem.share.pid == info->pid &&
-            obp->fdmem.share.nd == info->nd &&
-            obp->fdmem.share.mtime == sbuf->st_mtime &&
-            obp->fdmem.share.size == sbuf->st_size)
-            return obp;
-    }
-    return NULL;
+    node = fdmem_index_first(fdmem_server_index, &key,
+                             fdmem_identity_key_compare, &steps);
+    return node ? fdmem_index_object(node) : NULL;
 }
 
 
@@ -352,6 +608,8 @@ static int mem_map_fd(ioserv_context_t *ctp,
     int mount_flags = 0;
     int identified;
     int duplicate = 0;
+    int detach_only = 0;
+    unsigned request_flags = 0;
     int private = (mmapp->i.flags & MAP_TYPE) == MAP_PRIVATE;
     struct _io_mmap_reply reply;
 
@@ -368,13 +626,36 @@ static int mem_map_fd(ioserv_context_t *ctp,
         ctp->info.pid, mmapp->i.fd, info.nd, info.pid, info.chid, info.scoid,
         info.coid);
 
-    pthread_mutex_lock(&fdmem_mutex);
+    fdmem_lock();
     while (fdmem_close_lock) {
-        pthread_cond_wait(&fdmem_condvar, &fdmem_mutex);
+        fdmem_wait();
     }
 
     atomic_add(&fdmem_open_lock, 1);
-    pthread_mutex_unlock(&fdmem_mutex);
+
+    /* Only the server is known before the request. A different, uncached file
+     * on that server pays for the probe and then the binding request.
+     */
+    if (private) {
+#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+        uint64_t start = fdmem_time_ticks();
+        unsigned vector = vm_fd_vector.nentries;
+#endif
+        unsigned steps = 0;
+        const struct fdmem_key server_key = {
+            .nd = info.nd, .pid = info.pid, .chid = info.chid};
+
+        if (fdmem_index_has_key(fdmem_server_index, &server_key,
+                                fdmem_server_key_compare, &steps))
+            request_flags = _IO_MMAP_IDENT_ONLY;
+#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+        uint64_t end = fdmem_time_ticks();
+
+        fdmem_precheck_record(steps, vector, fdmem_server_nodes,
+                              end >= start ? end - start : 0);
+#endif
+    }
+    fdmem_unlock();
 
     /* make a connection to the channel */
     fd = connect_attach(info.nd, info.pid, info.chid, 0, 0);
@@ -399,9 +680,11 @@ static int mem_map_fd(ioserv_context_t *ctp,
     if (private) {
         orig_prot &= ~(unsigned) PROT_WRITE;
     }
+retry_mmap:
+    mount_flags = 0;
     ++*msgs;
     *seq = vm_fd_stat_ticket(); /* for a reply that identifies the file */
-    mmap_fd = io_mmap(&info, fd, ctp, mmapp, prot, &reply);
+    mmap_fd = io_mmap(&info, fd, ctp, mmapp, prot, request_flags, &reply);
     if (mmap_fd == -1) {
         switch (errno) {
         case EACCES:
@@ -411,7 +694,8 @@ static int mem_map_fd(ioserv_context_t *ctp,
                 /* try again without forcing PROT_WRITE */
                 ++*msgs;
                 *seq = vm_fd_stat_ticket();
-                mmap_fd = io_mmap(&info, fd, ctp, mmapp, prot, &reply);
+                mmap_fd =
+                    io_mmap(&info, fd, ctp, mmapp, prot, request_flags, &reply);
             }
             break;
         default:
@@ -423,10 +707,32 @@ static int mem_map_fd(ioserv_context_t *ctp,
     }
 
     if (mmap_fd == -1) {
+        if (request_flags) {
+            request_flags = 0;
+            prot = orig_prot | PROT_WRITE;
+            goto retry_mmap;
+        }
         error = errno;
         __connect_detach((uint64_t) fd);
         atomic_sub(&fdmem_open_lock, 1);
         MMAPFD_WAKEUP_CLOSER return error;
+    }
+
+    if (_io_mmap_is_ident_only(request_flags, &reply)) {
+        *statted = 1;
+        reply_to_stat(&reply, sbuf);
+        mount_flags = (int) reply.mount_flags;
+        identified = S_ISREG(sbuf->st_mode) && sbuf->st_ino != 0 &&
+                     ((unsigned) mount_flags & _MOUNT_READONLY);
+        fdmem_lock();
+        obp = identified ? vm_fd_find(&info, sbuf) : NULL;
+        if (obp) {
+            detach_only = 1;
+            goto object_found;
+        }
+        fdmem_unlock();
+        request_flags = 0;
+        goto retry_mmap;
     }
 
     if (fd != mmap_fd) {
@@ -465,7 +771,7 @@ static int mem_map_fd(ioserv_context_t *ctp,
                  sbuf->st_ino != 0 &&
                  ((unsigned) mount_flags & _MOUNT_READONLY);
 
-    pthread_mutex_lock(&fdmem_mutex);
+    fdmem_lock();
     obp = vector_lookup(&vm_fd_vector, (unsigned) mmap_fd);
     if (!obp && identified && (obp = vm_fd_find(&info, sbuf)) != NULL) {
         duplicate = 1;
@@ -474,30 +780,32 @@ static int mem_map_fd(ioserv_context_t *ctp,
         obp = object_create(OBJECT_MEM_FD, (void *) (uintptr_t) mmap_fd,
                             ctp->info.pid);
         if (obp && identified) {
-            obp->fdmem.share.nd = info.nd;
-            obp->fdmem.share.pid = info.pid;
-            obp->fdmem.share.chid = info.chid;
-            obp->fdmem.share.dev = sbuf->st_dev;
-            obp->fdmem.share.ino = sbuf->st_ino;
-            obp->fdmem.share.mtime = sbuf->st_mtime;
-            obp->fdmem.share.size = sbuf->st_size;
+            int inserted = 0;
+
+            obp->fdmem.share = fdmem_key_from_stat(&info, sbuf);
+            fdmem_server_index =
+                fdmem_index_insert(fdmem_server_index, &obp->fdmem.server_index,
+                                   fdmem_node_compare, &inserted);
+            if (!inserted)
+                crash();
+            fdmem_server_nodes++;
         }
         if (!obp) {
             /* not enough memory */
             if (fd != mmap_fd) {
-                pthread_mutex_unlock(&fdmem_mutex);
+                fdmem_unlock();
                 atomic_sub(&fdmem_open_lock, 1);
                 MMAPFD_WAKEUP_CLOSER return ENOMEM;
             }
 
             while (fdmem_open_lock != 1) {
-                pthread_cond_wait(&fdmem_condvar, &fdmem_mutex);
+                fdmem_wait();
             }
             if ((obp = vector_lookup(&vm_fd_vector, (unsigned) mmap_fd)) ==
                 NULL) {
                 atomic_sub(&fdmem_open_lock, 1);
                 atomic_add(&fdmem_close_lock, 1);
-                pthread_mutex_unlock(&fdmem_mutex);
+                fdmem_unlock();
                 MMAPFD_WAKEUP_CLOSER close(mmap_fd);
                 atomic_sub(&fdmem_close_lock, 1);
                 MMAPFD_WAKEUP_OPENER return ENOMEM;
@@ -505,6 +813,7 @@ static int mem_map_fd(ioserv_context_t *ctp,
         }
     }
 
+object_found:
     if (obp->hdr.next) {
         path_object_t **owner;
         path_object_t *chk;
@@ -536,7 +845,10 @@ static int mem_map_fd(ioserv_context_t *ctp,
      * lock before it locks the object.
      */
     path_object_clone(obp);
-    pthread_mutex_unlock(&fdmem_mutex);
+    fdmem_unlock();
+
+    if (detach_only)
+        __connect_detach((uint64_t) fd);
 
     /* The connection the server bound for this mapping is not needed: close it
      * (the open lock we hold keeps the cleaner off the object meanwhile).
@@ -848,6 +1160,67 @@ unsigned long vm_fd_private_map_msg_count(void)
     return __atomic_load_n(&fdmem_private_map_msgs, __ATOMIC_RELAXED);
 }
 
+void vm_fd_precheck_stats(struct vm_fd_precheck_stats *out)
+{
+    memset(out, 0, sizeof *out);
+#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+    for (unsigned attempt = 0; attempt < 4; attempt++) {
+        unsigned seq = __atomic_load_n(&fdmem_precheck_seq, __ATOMIC_SEQ_CST);
+
+        if (seq & 1U)
+            continue;
+        out->samples =
+            __atomic_load_n(&fdmem_precheck_stats.samples, __ATOMIC_RELAXED);
+        out->steps =
+            __atomic_load_n(&fdmem_precheck_stats.steps, __ATOMIC_RELAXED);
+        out->ticks =
+            __atomic_load_n(&fdmem_precheck_stats.ticks, __ATOMIC_RELAXED);
+        out->max_ticks =
+            __atomic_load_n(&fdmem_precheck_stats.max_ticks, __ATOMIC_RELAXED);
+        out->max_steps =
+            __atomic_load_n(&fdmem_precheck_stats.max_steps, __ATOMIC_RELAXED);
+        out->max_vector =
+            __atomic_load_n(&fdmem_precheck_stats.max_vector, __ATOMIC_RELAXED);
+        out->max_nodes =
+            __atomic_load_n(&fdmem_precheck_stats.max_nodes, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&fdmem_precheck_seq, __ATOMIC_SEQ_CST) == seq) {
+            out->valid = 1;
+            break;
+        }
+    }
+    if (!out->valid)
+        memset(out, 0, sizeof *out);
+    for (unsigned attempt = 0; attempt < 4; attempt++) {
+        unsigned seq = __atomic_load_n(&fdmem_hold_seq, __ATOMIC_SEQ_CST);
+
+        if (seq & 1U)
+            continue;
+        out->hold_segments = __atomic_load_n(
+            &fdmem_precheck_stats.hold_segments, __ATOMIC_RELAXED);
+        out->hold_ticks =
+            __atomic_load_n(&fdmem_precheck_stats.hold_ticks, __ATOMIC_RELAXED);
+        out->hold_max_ticks = __atomic_load_n(
+            &fdmem_precheck_stats.hold_max_ticks, __ATOMIC_RELAXED);
+        out->hold_clock_backwards = __atomic_load_n(
+            &fdmem_precheck_stats.hold_clock_backwards, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&fdmem_hold_seq, __ATOMIC_SEQ_CST) == seq) {
+            out->hold_valid = 1;
+            break;
+        }
+    }
+    out->object_peak = __atomic_load_n(&fdmem_object_peak, __ATOMIC_RELAXED);
+    out->zombie_peak = __atomic_load_n(&fdmem_zombie_peak, __ATOMIC_RELAXED);
+    if (!out->hold_valid) {
+        out->hold_segments = 0;
+        out->hold_ticks = 0;
+        out->hold_max_ticks = 0;
+        out->hold_clock_backwards = 0;
+    }
+#endif
+}
+
 /* Live mapped-file objects, zombies included, for diagnostics; read without the
  * lock, so the value may be a moment old.
  */
@@ -964,7 +1337,7 @@ static unsigned vm_fd_scan(time_t *due)
     unsigned gen;
 
     VM_FD_STAGE(VM_FD_LOCKING);
-    pthread_mutex_lock(&fdmem_mutex);
+    fdmem_lock();
     VM_FD_STAGE(VM_FD_WALKING);
 
     /* Past MMAPFD_STALES_HIGHWATER entries the pass is forced, which makes new
@@ -1012,7 +1385,7 @@ static unsigned vm_fd_scan(time_t *due)
              * when the list passes the highwater mark.
              */
             VM_FD_STAGE(VM_FD_WAITING);
-            pthread_cond_wait(&fdmem_condvar, &fdmem_mutex);
+            fdmem_wait();
             VM_FD_STAGE(VM_FD_WALKING);
         }
         atomic_clr(&fdmem_close_lock, MMAPFD_CLOSE_WAIT);
@@ -1038,9 +1411,9 @@ static unsigned vm_fd_scan(time_t *due)
                  * opens out until the old fd is gone.
                  */
                 atomic_add(&fdmem_close_lock, 1);
-                pthread_mutex_unlock(&fdmem_mutex);
+                fdmem_unlock();
                 close(fd);
-                pthread_mutex_lock(&fdmem_mutex);
+                fdmem_lock();
                 atomic_sub(&fdmem_close_lock, 1);
                 pthread_cond_broadcast(&fdmem_condvar);
                 continue;
@@ -1050,7 +1423,9 @@ static unsigned vm_fd_scan(time_t *due)
              * moment later.
              */
             *owner = obp;
-            __atomic_add_fetch(&fdmem_zombie_count, 1, __ATOMIC_RELAXED);
+            unsigned count =
+                __atomic_add_fetch(&fdmem_zombie_count, 1, __ATOMIC_RELAXED);
+            fdmem_record_peak(&fdmem_zombie_peak, count);
             mtime = currtime;
         }
         if (!have_due || mtime < *due) {
@@ -1060,7 +1435,7 @@ static unsigned vm_fd_scan(time_t *due)
         owner = &(*owner)->hdr.next;
     }
     VM_FD_STAGE(VM_FD_FINISHING);
-    pthread_mutex_unlock(&fdmem_mutex);
+    fdmem_unlock();
 
     /* wake up opener if any */
     MMAPFD_WAKEUP_OPENER

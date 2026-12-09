@@ -44,10 +44,11 @@ static inline int spawn_fd_offer(unsigned nfds,
     return base == parent_fd ? SPAWN_OFFER_SCAN : SPAWN_OFFER_NO;
 }
 
-/* A scanned parent fd is inheritable only while live and not close-on-exec. */
-static inline int spawn_fd_scan_ok(uint32_t conn_flags)
+/* A live close-on-exec fd is also inherited when action_source is nonzero. */
+static inline int spawn_fd_scan_ok(uint32_t conn_flags, int action_source)
 {
-    return (conn_flags & (RTMUX_FLG_COF_DEAD | RTMUX_FLG_COF_CLOEXEC)) == 0;
+    return !(conn_flags & RTMUX_FLG_COF_DEAD) &&
+           (!(conn_flags & RTMUX_FLG_COF_CLOEXEC) || action_source);
 }
 
 /* Is a _PROC_SPAWN_FD request well formed and still timely? One listed fd per

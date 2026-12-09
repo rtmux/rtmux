@@ -608,7 +608,9 @@ enum {
     _PROC_JOBCTL_DEBUG /* CONFIG_DEBUG_INJECT only: arg window, arg2 ms */
 };
 
-/* _PROC_JOBCTL_DEBUG windows (arg): where roottask holds the next operation. */
+/* _PROC_JOBCTL_DEBUG windows (arg): where roottask holds the next operation.
+ * The loader_fd windows hold only a spawn made by the arming process.
+ */
 #define PGRP_WINDOW_ACTIVE 3 /* query whether the specified window is open */
 #define PGRP_WINDOW_NONE 0
 #define PGRP_WINDOW_SETPGID 1 /* setpgid, checked and not yet changed */

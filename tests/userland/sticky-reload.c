@@ -30,6 +30,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <generated/autoconf.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -40,23 +41,31 @@
 #include <sys/iomsg.h>
 #include <sys/ioserv.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
 #include <sys/stat.h>
+#include <sys/syspage.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "test.h"
+#include "../../servers/roottask/include/fdmem-index.h"
+#include "../../servers/roottask/include/fdmem-key.h"
+#include "../../servers/roottask/include/vector-limit.h"
 
 #define SR_PAGE 4096
 #define SR_MOUNT "/k86-sticky"
 #define SR_FILE SR_MOUNT "/file"
+#define SR_COLD_MOUNT "/k86-cold"
+#define SR_COLD_FILE SR_COLD_MOUNT "/file"
 #define SR_CTL "/rtmux-sticky-reload"
 #define SR_WAIT_MS 20000
 
 /* Shared between the parent, the server and the holder. */
 struct sr_ctl {
     atomic_int ready;  /* the server is attached */
+    atomic_int cold_ready;
     atomic_int held;   /* holder: 1 mapped and read, 2 read again */
     atomic_int go;     /* parent: the reload is done */
     atomic_int mtime;  /* what stat reports */
@@ -68,7 +77,12 @@ struct sr_ctl {
     atomic_int statfail; /* stat fails with EIO */
     atomic_int dir;    /* stat reports a directory */
     atomic_int ino;    /* stat reports this inode, when not 0 */
+    atomic_int identity_dev; /* mmap identity device override, when not 0 */
     atomic_int mapocbs; /* bindings roottask's mmaps made, not yet closed */
+    atomic_int cold_mapocbs;
+    atomic_int ident_mode; /* 1: honor, 2: ignore, 3: ignore without identity */
+    atomic_int mmap_calls;
+    atomic_int ident_calls;
 };
 
 static struct sr_ctl *sr_map_ctl(int create)
@@ -97,6 +111,7 @@ static struct sr_ctl *sr_server_ctl;
 static int sr_mapping_coid = -1;
 static unsigned char sr_buf[4 * SR_PAGE];
 static int sr_range_mode;
+static int sr_cold_mode;
 
 /* The size the server gives the file. */
 static size_t sr_size(void)
@@ -132,7 +147,8 @@ static int sr_close_ocb(ioserv_context_t *ctp, void *reserved, void *ocb)
     (void) ctp;
     (void) reserved;
     if (*(int *) ocb)
-        atomic_fetch_sub(&sr_server_ctl->mapocbs, 1);
+        atomic_fetch_sub(sr_cold_mode ? &sr_server_ctl->cold_mapocbs :
+                         &sr_server_ctl->mapocbs, 1);
     free(ocb);
     return EOK;
 }
@@ -185,6 +201,26 @@ static int sr_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
 static int sr_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *ocb)
 {
     int fresh = atomic_load(&sr_server_ctl->fresh);
+    int ident_mode = atomic_load(&sr_server_ctl->ident_mode);
+    int ident_request = !!(msg->i.flags & _IO_MMAP_IDENT_ONLY);
+    struct stat st = {0};
+
+    if (ident_mode) {
+        atomic_fetch_add(&sr_server_ctl->mmap_calls, 1);
+        if (ident_request)
+            atomic_fetch_add(&sr_server_ctl->ident_calls, 1);
+        st.st_ino = (ino_t) atomic_load(&sr_server_ctl->ino);
+        st.st_dev = atomic_load(&sr_server_ctl->identity_dev) ?
+            (dev_t) atomic_load(&sr_server_ctl->identity_dev) : 0x4b86;
+        st.st_mode = S_IFREG | 0644;
+        st.st_size = atomic_load(&sr_server_ctl->size) ?
+            (off_t) atomic_load(&sr_server_ctl->size) : (off_t) sr_size();
+        st.st_mtime = atomic_load(&sr_server_ctl->mtime);
+        if (ident_mode == 1 && ident_request) {
+            _io_mmap_reply_ident_only(&msg->o, &st, _MOUNT_READONLY);
+            return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+        }
+    }
 
     (void) ocb;
     if (fresh || sr_mapping_coid == -1) {
@@ -199,12 +235,15 @@ static int sr_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *ocb)
             return err;
         }
         *(int *) map_ocb = 1;
-        atomic_fetch_add(&sr_server_ctl->mapocbs, 1);
+        atomic_fetch_add(sr_cold_mode ? &sr_server_ctl->cold_mapocbs :
+                         &sr_server_ctl->mapocbs, 1);
         if (!fresh)
             sr_mapping_coid = ctp->info.coid;
     }
     memset(&msg->o, 0, sizeof msg->o);
     msg->o.coid = fresh ? ctp->info.coid : sr_mapping_coid;
+    if (ident_mode && ident_mode != 3)
+        _io_mmap_reply_ident(&msg->o, &st, _MOUNT_READONLY);
     return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
 }
 
@@ -228,10 +267,14 @@ static int sr_server(void)
 
     if (!(sr_server_ctl = sr_map_ctl(0)) || !dpp)
         return 30;
-    if (ioserv_attach(dpp, NULL, SR_MOUNT, _FTYPE_ANY, IOSERV_FLAG_DIR, &sr_connect_ops,
+    if (ioserv_attach(dpp, NULL, sr_cold_mode ? SR_COLD_MOUNT : SR_MOUNT,
+                      _FTYPE_ANY, IOSERV_FLAG_DIR, &sr_connect_ops,
                       &sr_io_ops, NULL) == -1)
         return 31;
-    atomic_store(&sr_server_ctl->ready, 1);
+    if (sr_cold_mode)
+        atomic_store(&sr_server_ctl->cold_ready, 1);
+    else
+        atomic_store(&sr_server_ctl->ready, 1);
     ctp = dispatch_context_alloc(dpp);
     while (ctp && (ctp = dispatch_block(ctp)))
         (void) dispatch_handler(ctp);
@@ -269,6 +312,10 @@ int sticky_reload_child(const char *what)
 {
     if (!strcmp(what, "server"))
         return sr_server();
+    if (!strcmp(what, "cold-server")) {
+        sr_cold_mode = 1;
+        return sr_server();
+    }
     if (!strcmp(what, "range-server")) {
         sr_range_mode = 1;
         return sr_server();
@@ -278,12 +325,689 @@ int sticky_reload_child(const char *what)
     return 40;
 }
 
+static bool sr_wait_count_for(atomic_int *count, int expected, int timeout_ms)
+{
+    for (int i = 0; i < timeout_ms / 20; i++) {
+        if (atomic_load(count) == expected)
+            return true;
+        sleep_ms(20);
+    }
+    return atomic_load(count) == expected;
+}
+
+static bool sr_wait_mapocbs_for(struct sr_ctl *ctl, int expected, int timeout_ms)
+{
+    return sr_wait_count_for(&ctl->mapocbs, expected, timeout_ms);
+}
+
 static pid_t sr_spawn(const char *what)
 {
     char *argv[] = {"syscall_testing", "--sticky-reload-child", (char *) what, NULL};
     pid_t pid;
 
     return posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) == 0 ? pid : -1;
+}
+
+#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+/* A maximum-size synthetic tree exercises the actual AVL primitive without
+ * exhausting roottask's fixed heap. Its 248-byte stride approximates today's
+ * fd-backed object; this fixture cannot assert the target-private object size.
+ * These entries and mutex belong to this process, so timing is not production
+ * mutex WCET. */
+struct scan_max_entry {
+    struct fdmem_index_node node;
+    struct fdmem_key key;
+    int32_t fd;
+    unsigned char pad[180];
+};
+
+_Static_assert(sizeof(struct scan_max_entry) == 248, "synthetic entry stride");
+
+static const struct scan_max_entry *scan_max_owner(const struct fdmem_index_node *node)
+{
+    return __containerof(node, struct scan_max_entry, node);
+}
+
+static int scan_max_prefix(const void *key, const struct fdmem_index_node *node)
+{
+    const struct scan_max_entry *a = key, *b = scan_max_owner(node);
+
+    return fdmem_key_server_cmp(&a->key, &b->key);
+}
+
+static int scan_max_identity(const void *key, const struct fdmem_index_node *node)
+{
+    const struct scan_max_entry *a = key, *b = scan_max_owner(node);
+
+    return fdmem_key_identity_cmp(&a->key, &b->key);
+}
+
+static int scan_max_compare(const struct fdmem_index_node *a, const struct fdmem_index_node *b)
+{
+    const struct scan_max_entry *left = scan_max_owner(a), *right = scan_max_owner(b);
+
+    return fdmem_key_node_cmp(&left->key, left->fd, &right->key, right->fd);
+}
+
+static uint64_t scan_max_ticks(void)
+{
+    uint64_t ticks;
+
+    __asm__ volatile("rdtime %0" : "=r"(ticks) :: "memory");
+    return ticks;
+}
+
+static void test_fdmem_scan_synthetic_max(void)
+{
+    enum { MAX_NODES = ROOTTASK_VECTOR_MAX, REPEATS = 512, STEP_LIMIT = 32 };
+    struct scan_max_entry *entries = calloc(MAX_NODES, sizeof *entries);
+    struct fdmem_index_node *root = NULL;
+    struct scan_max_entry cold = {.key = {.nd = 1}};
+    struct scan_max_entry missing = {0};
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t max_cold = 0, max_identity = 0, min_empty = UINT64_MAX, max_empty = 0;
+    uint64_t first_cold = 0, first_identity = 0, backwards = 0;
+    unsigned cold_steps = 0, identity_steps = 0;
+    volatile unsigned sink = 0;
+    const struct fdmem_index_node *deepest;
+    uint64_t frequency = SYSPAGE_ENTRY(qtime)->cycles_per_sec;
+    int ok = 1;
+    int mutex_rc = 0;
+    const char *mutex_call = NULL;
+    struct fdmem_key low = {.pid = INT32_MIN, .chid = INT32_MIN,
+                            .mtime = INT64_MIN, .size = INT64_MIN};
+    struct fdmem_key high = {.pid = INT32_MAX, .chid = INT32_MAX,
+                             .mtime = INT64_MAX, .size = INT64_MAX};
+
+    ok = fdmem_key_server_cmp(&low, &high) < 0 &&
+         fdmem_key_server_cmp(&high, &low) > 0;
+    low.pid = high.pid = 0;
+    ok &= fdmem_key_server_cmp(&low, &high) < 0 &&
+          fdmem_key_server_cmp(&high, &low) > 0;
+    low.chid = high.chid = 0;
+    ok &= fdmem_key_identity_cmp(&low, &high) < 0 &&
+          fdmem_key_identity_cmp(&high, &low) > 0;
+    low.mtime = high.mtime = 0;
+    ok &= fdmem_key_identity_cmp(&low, &high) < 0 &&
+          fdmem_key_identity_cmp(&high, &low) > 0 &&
+          fdmem_key_node_cmp(&low, INT32_MIN, &low, INT32_MAX) < 0 &&
+          fdmem_key_node_cmp(&low, INT32_MAX, &low, INT32_MIN) > 0;
+    check(ok,
+          "fdmem target comparator preserves signed order",
+          "signed target key comparison failed");
+    low = (struct fdmem_key) {0};
+    high = (struct fdmem_key) {.nd = UINT32_MAX};
+    ok = fdmem_key_server_cmp(&low, &high) < 0 &&
+         fdmem_key_server_cmp(&high, &low) > 0;
+    high.nd = 0;
+    high.dev = UINT32_MAX;
+    ok &= fdmem_key_identity_cmp(&low, &high) < 0 &&
+          fdmem_key_identity_cmp(&high, &low) > 0;
+    high.dev = 0;
+    high.ino = UINT64_MAX;
+    ok &= fdmem_key_identity_cmp(&low, &high) < 0 &&
+          fdmem_key_identity_cmp(&high, &low) > 0;
+    high.ino = 1ULL << 40;
+    ok &= fdmem_key_identity_cmp(&low, &high) < 0 &&
+          fdmem_key_identity_cmp(&high, &low) > 0;
+    check(ok, "fdmem target comparator preserves unsigned order",
+          "unsigned target key comparison failed");
+    ok = 1;
+
+    if (!entries) {
+        test_fail("fdmem synthetic maximum fixture", "allocation failed");
+        return;
+    }
+    for (unsigned i = 0; i < MAX_NODES; i++) {
+        int inserted = 0;
+
+        entries[i].key.nd = 2 * i;
+        entries[i].key.ino = (uint64_t) i + 1;
+        entries[i].fd = (int32_t) i;
+        root = fdmem_index_insert(root, &entries[i].node, scan_max_compare, &inserted);
+        if (!inserted) {
+            ok = 0;
+            break;
+        }
+    }
+    if (!ok || !root || root->height > 22 || !frequency) {
+        test_fail("fdmem synthetic maximum fixture", "insert or AVL height failed");
+        goto max_out;
+    }
+    deepest = root;
+    while (deepest->left || deepest->right) {
+        if (fdmem_index_height(deepest->left) >= fdmem_index_height(deepest->right))
+            deepest = deepest->left;
+        else
+            deepest = deepest->right;
+    }
+    missing = *scan_max_owner(deepest);
+    cold.key.nd = missing.key.nd + 1; /* Distinct server immediately after this leaf. */
+    missing.key.size = 1; /* Same server/dev/ino/mtime; a near miss at the deepest leaf. */
+    {
+        unsigned steps;
+
+        if (fdmem_index_first(root, &entries[0], scan_max_identity, &steps) != &entries[0].node ||
+            fdmem_index_first(root, &entries[MAX_NODES - 1], scan_max_identity, &steps) !=
+                &entries[MAX_NODES - 1].node) {
+            test_fail("fdmem synthetic maximum fixture", "identity hit failed");
+            goto max_out;
+        }
+    }
+    for (unsigned i = 0; i < REPEATS; i++) {
+        uint64_t start, end, delta;
+
+        /* Baseline two reads and a volatile sink operation with the mutex held.
+         * Preemption can affect either maximum, so do not subtract maxima. */
+        if ((mutex_rc = pthread_mutex_lock(&mutex)) != 0) {
+            mutex_call = "lock";
+            break;
+        }
+        start = scan_max_ticks();
+        sink += 0;
+        end = scan_max_ticks();
+        if ((mutex_rc = pthread_mutex_unlock(&mutex)) != 0) {
+            mutex_call = "unlock";
+            break;
+        }
+        if (end < start)
+            backwards++;
+        delta = end >= start ? end - start : 0;
+        if (delta < min_empty)
+            min_empty = delta;
+        if (delta > max_empty)
+            max_empty = delta;
+        if ((mutex_rc = pthread_mutex_lock(&mutex)) != 0) {
+            mutex_call = "lock";
+            break;
+        }
+        start = scan_max_ticks();
+        if (fdmem_index_has_key(root, &cold, scan_max_prefix, &cold_steps))
+            ok = 0;
+        sink += cold_steps;
+        end = scan_max_ticks();
+        if ((mutex_rc = pthread_mutex_unlock(&mutex)) != 0) {
+            mutex_call = "unlock";
+            break;
+        }
+        if (end < start)
+            backwards++;
+        delta = end >= start ? end - start : 0;
+        if (!i)
+            first_cold = delta;
+        if (delta > max_cold)
+            max_cold = delta;
+        if ((mutex_rc = pthread_mutex_lock(&mutex)) != 0) {
+            mutex_call = "lock";
+            break;
+        }
+        start = scan_max_ticks();
+        if (fdmem_index_first(root, &missing, scan_max_identity, &identity_steps))
+            ok = 0;
+        sink += identity_steps;
+        end = scan_max_ticks();
+        if ((mutex_rc = pthread_mutex_unlock(&mutex)) != 0) {
+            mutex_call = "unlock";
+            break;
+        }
+        if (end < start)
+            backwards++;
+        delta = end >= start ? end - start : 0;
+        if (!i)
+            first_identity = delta;
+        if (delta > max_identity)
+            max_identity = delta;
+    }
+    if (mutex_call) {
+        char detail[96];
+
+        snprintf(detail, sizeof detail, "pthread_mutex_%s returned %d", mutex_call, mutex_rc);
+        test_fail("fdmem synthetic maximum fixture", detail);
+        goto max_out;
+    }
+    check(ok && !backwards && cold_steps == root->height && identity_steps == root->height &&
+          cold_steps <= STEP_LIMIT && identity_steps <= STEP_LIMIT,
+          "fdmem synthetic maximum lookup work is bounded", "lookup or step bound failed");
+    printf("fdmem_scan_max: synthetic_nodes=%u node_bytes=%zu cold_steps=%u "
+           "cold_first_ticks=%llu cold_max_ticks=%llu identity_steps=%u "
+           "identity_first_ticks=%llu identity_max_ticks=%llu "
+           "empty_min_ticks=%llu empty_max_ticks=%llu backwards=%llu "
+           "ticks_per_sec=%llu repeats=%u\n",
+           (unsigned) MAX_NODES, sizeof *entries, cold_steps,
+           (unsigned long long) first_cold, (unsigned long long) max_cold, identity_steps,
+           (unsigned long long) first_identity, (unsigned long long) max_identity,
+           (unsigned long long) min_empty, (unsigned long long) max_empty,
+           (unsigned long long) backwards, (unsigned long long) frequency, (unsigned) REPEATS);
+max_out:
+    (void) pthread_mutex_destroy(&mutex);
+    free(entries);
+}
+
+enum {
+    SCAN_SAMPLES, SCAN_STEPS, SCAN_MAX_VECTOR, SCAN_MAX_TICKS, SCAN_FREQUENCY,
+    SCAN_MAPS, SCAN_MESSAGES, SCAN_MAX_NODES, SCAN_HEAP_USED, SCAN_HEAP_LARGEST,
+    SCAN_TICKS, SCAN_VALID, SCAN_HEAP_SIZE, SCAN_HOLD_SEGMENTS, SCAN_HOLD_TICKS,
+    SCAN_HOLD_MAX_TICKS, SCAN_HOLD_BACKWARDS, SCAN_HOLD_VALID, SCAN_OBJECT_PEAK,
+    SCAN_ZOMBIE_PEAK, SCAN_KEY_COUNT
+};
+
+static int fdmem_scan_sample(int fd, const char *const *keys, long *out)
+{
+    return kstats_sample_valid(fd, keys, out, SCAN_KEY_COUNT, SCAN_VALID,
+                               SCAN_HOLD_VALID);
+}
+#endif
+
+/* A separate boot keeps the permanent vector high-water mark out of the suite
+ * and soak. The second server has no mapping object when each probe starts. */
+static void fdmem_scan_occupancy(unsigned target, bool saturation)
+{
+#if defined(CONFIG_INSTRUMENTATION) && defined(__riscv)
+    const int drain_ms = saturation ? 30000 : 5000;
+    /* The vector can grow by a large allocation between samples; keep a
+     * margin above the hard stop for that cliff and the next few maps. */
+    enum { SAMPLE_INTERVAL = 8, HEAP_RESERVE = 1024 * 1024,
+           HEAP_HARD_RESERVE = 512 * 1024, FILL_TIMEOUT_S = 120 };
+    static const char *const keys[] = {"mmapfd.precheck_samples", "mmapfd.precheck_steps",
+        "mmapfd.precheck_max_vector", "mmapfd.precheck_max_ticks",
+        "mmapfd.precheck_ticks_per_sec", "mmapfd.private_maps", "mmapfd.private_map_msgs",
+        "mmapfd.precheck_max_nodes", "roottask.heap_used", "roottask.heap_largest",
+        "mmapfd.precheck_ticks", "mmapfd.precheck_snapshot_valid", "roottask.heap_size",
+        "mmapfd.hold_segments", "mmapfd.hold_ticks", "mmapfd.hold_max_ticks",
+        "mmapfd.hold_clock_backwards", "mmapfd.hold_snapshot_valid",
+        "mmapfd.object_peak", "mmapfd.zombie_peak"};
+    _Static_assert(sizeof keys / sizeof keys[0] == SCAN_KEY_COUNT, "scan key count");
+    struct sr_ctl *ctl;
+    void **maps = calloc(target, sizeof *maps);
+    long before[SCAN_KEY_COUNT], after[SCAN_KEY_COUNT];
+    long heap_start = -1, heap_largest = -1, previous_largest = -1;
+    long crossing_largest = -1;
+    long max_drop = 0;
+    pid_t server = -1, cold = -1;
+    int fd = -1, cold_fd = -1, statsfd = -1;
+    unsigned held = 0, filled = 0;
+    void *probe = MAP_FAILED;
+    char detail[160];
+    const char *stop_reason = "cap";
+    uint64_t deadline = 0;
+    atomic_int wait_probe = ATOMIC_VAR_INIT(1);
+    bool nonzero_rejected = !sr_wait_count_for(&wait_probe, 0, 20);
+
+    atomic_store(&wait_probe, 0);
+    check(nonzero_rejected && sr_wait_count_for(&wait_probe, 0, 20),
+          "fdmem binding drain wait requires equality",
+          "the drain wait accepted a live binding or refused zero");
+
+    if (!maps) {
+        test_fail("fdmem scan occupancy fixture", "mapping table allocation failed");
+        return;
+    }
+
+    (void) shm_unlink(SR_CTL);
+    ctl = sr_map_ctl(1);
+    if (!ctl) {
+        test_fail("fdmem scan occupancy fixture", "control allocation failed");
+        (void) shm_unlink(SR_CTL);
+        free(maps);
+        return;
+    }
+    atomic_store(&ctl->plain, 1);
+    atomic_store(&ctl->fresh, 1);
+    atomic_store(&ctl->ident_mode, 1);
+    server = sr_spawn("server");
+    cold = sr_spawn("cold-server");
+    if (server == -1 || cold == -1 || !test_wait_flag(&ctl->ready, 1, SR_WAIT_MS) ||
+        !test_wait_flag(&ctl->cold_ready, 1, SR_WAIT_MS) ||
+        (fd = open(SR_FILE, O_RDONLY)) < 0 ||
+        (cold_fd = open(SR_COLD_FILE, O_RDONLY)) < 0 ||
+        (statsfd = open("/sys/kstats", O_RDONLY | O_CLOEXEC)) < 0) {
+        test_fail("fdmem scan occupancy fixture", "server or open failed");
+        goto scan_out;
+    }
+    if (fdmem_scan_sample(statsfd, keys, before) != 0) {
+        test_fail("fdmem scan occupancy fixture", "initial heap sample failed");
+        goto scan_out;
+    }
+    heap_start = before[SCAN_HEAP_USED];
+    if (saturation && before[SCAN_HEAP_SIZE] != 2097152) {
+        test_fail("fdmem scan occupancy fixture", "capacity probe requires a 2 MiB roottask heap");
+        goto scan_out;
+    }
+    if (saturation)
+        deadline = test_mono_ns() + (uint64_t) FILL_TIMEOUT_S * 1000000000ULL;
+    for (; held < target; held++) {
+        if (saturation && held % SAMPLE_INTERVAL == 0) {
+            if (fdmem_scan_sample(statsfd, keys, after) != 0) {
+                test_fail("fdmem scan occupancy fixture", "heap sample failed");
+                goto scan_out;
+            }
+            heap_largest = after[SCAN_HEAP_LARGEST];
+            if (previous_largest >= 0 && previous_largest > heap_largest &&
+                previous_largest - heap_largest > max_drop)
+                max_drop = previous_largest - heap_largest;
+            if (heap_largest < HEAP_RESERVE) {
+                stop_reason = "reserve";
+                crossing_largest = heap_largest;
+                break;
+            }
+            previous_largest = heap_largest;
+            if (test_mono_ns() >= deadline) {
+                test_fail("fdmem scan occupancy fixture", "fill deadline expired");
+                goto scan_out;
+            }
+        }
+        atomic_store(&ctl->ino, (int) held + 1000);
+        maps[held] = mmap(NULL, SR_PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (maps[held] == MAP_FAILED) {
+            snprintf(detail, sizeof detail, "held=%u of %u errno=%d", held, target, errno);
+            test_fail("fdmem scan occupancy fixture", detail);
+            goto scan_out;
+        }
+    }
+    if ((!saturation && held != target) || (saturation && held < 256)) {
+        snprintf(detail, sizeof detail, "held=%u target=%u stop=%s", held, target, stop_reason);
+        test_fail("fdmem scan occupancy fixture", detail);
+        goto scan_out;
+    }
+    filled = held;
+    if (saturation) {
+        if (fdmem_scan_sample(statsfd, keys, after) != 0) {
+            test_fail("fdmem scan occupancy fixture", "final heap sample failed");
+            goto scan_out;
+        }
+        heap_largest = after[SCAN_HEAP_LARGEST];
+        printf("fdmem_scan_fill: held=%u stop=%s heap_gauge_start=%ld heap_gauge_end=%ld "
+               "heap_largest=%ld crossing_largest=%ld previous_largest=%ld "
+               "max_drop_per_interval=%ld soft_reserve=%u "
+               "hard_reserve=%u sample_interval=%u\n", held, stop_reason, heap_start,
+               after[SCAN_HEAP_USED], heap_largest, crossing_largest, previous_largest, max_drop,
+               (unsigned) HEAP_RESERVE,
+               (unsigned) HEAP_HARD_RESERVE, (unsigned) SAMPLE_INTERVAL);
+        if (strcmp(stop_reason, "reserve")) {
+            test_fail("fdmem scan occupancy fixture", "map cap reached before reserve");
+            goto scan_out;
+        }
+        if (heap_largest < HEAP_HARD_RESERVE) {
+            test_fail("fdmem scan occupancy fixture", "hard reserve crossed");
+            goto scan_out;
+        }
+    }
+    check(atomic_load(&ctl->mapocbs) == (int) held,
+          "fdmem dense fixture holds distinct mapping objects",
+          "mapping binding count differs from held maps");
+    if (fdmem_scan_sample(statsfd, keys, before) != 0 ||
+        (probe = mmap(NULL, SR_PAGE, PROT_READ, MAP_PRIVATE, fd, 0)) == MAP_FAILED ||
+        fdmem_scan_sample(statsfd, keys, after) != 0) {
+        test_fail("fdmem indexed duplicate fixture", "mmap or counters failed");
+        goto scan_out;
+    }
+    if (saturation && after[SCAN_HEAP_LARGEST] < HEAP_HARD_RESERVE) {
+        test_fail("fdmem indexed duplicate fixture", "hard reserve crossed");
+        goto scan_out;
+    }
+    snprintf(detail, sizeof detail, "maps=%ld msgs=%ld", after[SCAN_MAPS] - before[SCAN_MAPS],
+             after[SCAN_MESSAGES] - before[SCAN_MESSAGES]);
+    check(after[SCAN_MAPS] - before[SCAN_MAPS] == 1 && after[SCAN_MESSAGES] - before[SCAN_MESSAGES] == 1,
+          "fdmem indexed duplicate costs one message", detail);
+    (void) munmap(probe, SR_PAGE);
+    probe = MAP_FAILED;
+    /* Same inode and server with a changed identity component is distinct. */
+    for (int component = 0; component < 3; component++) {
+        static const char *const names[] = {
+            "fdmem indexed changed mtime creates a separate object",
+            "fdmem indexed changed device creates a separate object",
+            "fdmem indexed changed size creates a separate object"};
+
+        if (component == 0)
+            atomic_store(&ctl->mtime, 1);
+        else if (component == 1)
+            atomic_store(&ctl->identity_dev, 0x4b87);
+        else
+            atomic_store(&ctl->size, 2 * SR_PAGE);
+        if (saturation && (fdmem_scan_sample(statsfd, keys, after) != 0 ||
+                           after[SCAN_HEAP_LARGEST] < HEAP_HARD_RESERVE)) {
+            test_fail("fdmem indexed changed identity fixture", "heap reserve lost");
+            goto scan_out;
+        }
+        if (fdmem_scan_sample(statsfd, keys, before) != 0 ||
+            (probe = mmap(NULL, SR_PAGE, PROT_READ, MAP_PRIVATE, fd, 0)) == MAP_FAILED ||
+            fdmem_scan_sample(statsfd, keys, after) != 0) {
+            test_fail("fdmem indexed changed identity fixture", "mmap or counters failed");
+            goto scan_out;
+        }
+        if (saturation && after[SCAN_HEAP_LARGEST] < HEAP_HARD_RESERVE) {
+            test_fail("fdmem indexed changed identity fixture", "hard reserve crossed");
+            goto scan_out;
+        }
+        snprintf(detail, sizeof detail, "maps=%ld msgs=%ld bindings=%d",
+                 after[SCAN_MAPS] - before[SCAN_MAPS],
+                 after[SCAN_MESSAGES] - before[SCAN_MESSAGES], atomic_load(&ctl->mapocbs));
+        check(after[SCAN_MAPS] - before[SCAN_MAPS] == 1 &&
+              after[SCAN_MESSAGES] - before[SCAN_MESSAGES] == 2 &&
+              atomic_load(&ctl->mapocbs) == (int) held + 1, names[component], detail);
+        (void) munmap(probe, SR_PAGE);
+        probe = MAP_FAILED;
+        atomic_store(&ctl->mtime, 0);
+        atomic_store(&ctl->identity_dev, 0);
+        atomic_store(&ctl->size, 0);
+        if (!sr_wait_mapocbs_for(ctl, (int) held, drain_ms)) {
+            test_fail("fdmem indexed changed identity cleanup", "mapping object did not drain");
+            goto scan_out;
+        }
+    }
+    for (int phase = 0; phase < 2; phase++) {
+        int ident_before = atomic_load(&ctl->ident_calls);
+        int calls_before = atomic_load(&ctl->mmap_calls);
+
+        if (saturation && (fdmem_scan_sample(statsfd, keys, after) != 0 ||
+                           after[SCAN_HEAP_LARGEST] < HEAP_HARD_RESERVE)) {
+            test_fail("fdmem cold-server precheck", "heap reserve lost");
+            goto scan_out;
+        }
+        if (fdmem_scan_sample(statsfd, keys, before) != 0 ||
+            (probe = mmap(NULL, SR_PAGE, PROT_READ, MAP_PRIVATE, cold_fd, 0)) == MAP_FAILED ||
+            fdmem_scan_sample(statsfd, keys, after) != 0) {
+            test_fail("fdmem cold-server precheck", "mmap or counters failed");
+            goto scan_out;
+        }
+        if (saturation && after[SCAN_HEAP_LARGEST] < HEAP_HARD_RESERVE) {
+            test_fail("fdmem cold-server precheck", "hard reserve crossed");
+            goto scan_out;
+        }
+        snprintf(detail, sizeof detail, "samples=%ld steps=%ld vector=%ld",
+                 after[SCAN_SAMPLES] - before[SCAN_SAMPLES],
+                 after[SCAN_STEPS] - before[SCAN_STEPS], after[SCAN_MAX_VECTOR]);
+        check(atomic_load(&ctl->ident_calls) == ident_before &&
+              atomic_load(&ctl->mmap_calls) == calls_before + 1 &&
+              after[SCAN_SAMPLES] - before[SCAN_SAMPLES] == 1 &&
+              after[SCAN_STEPS] - before[SCAN_STEPS] <= 32 &&
+              after[SCAN_TICKS] >= before[SCAN_TICKS] &&
+              after[SCAN_TICKS] - before[SCAN_TICKS] <= after[SCAN_MAX_TICKS] &&
+              after[SCAN_HOLD_SEGMENTS] > before[SCAN_HOLD_SEGMENTS] &&
+              after[SCAN_HOLD_TICKS] >= before[SCAN_HOLD_TICKS] &&
+              after[SCAN_HOLD_MAX_TICKS] > 0 &&
+              after[SCAN_HOLD_TICKS] >= after[SCAN_HOLD_MAX_TICKS] &&
+              after[SCAN_HOLD_BACKWARDS] >= before[SCAN_HOLD_BACKWARDS] &&
+              after[SCAN_OBJECT_PEAK] >= (long) filled &&
+              after[SCAN_OBJECT_PEAK] >= before[SCAN_OBJECT_PEAK] &&
+              after[SCAN_ZOMBIE_PEAK] >= before[SCAN_ZOMBIE_PEAK] &&
+              (phase == 0 || after[SCAN_ZOMBIE_PEAK] > 0) &&
+              after[SCAN_MAX_VECTOR] >= (long) filled &&
+              after[SCAN_MAX_NODES] >= (long) filled && after[SCAN_FREQUENCY] > 0,
+              phase ? "fdmem sparse cold-server precheck"
+                    : "fdmem dense cold-server precheck", detail);
+        printf("fdmem_scan: phase=%s held=%u steps=%ld vector_highwater=%ld "
+               "node_highwater=%ld sample_ticks=%ld boot_max_ticks=%ld ticks_per_sec=%ld "
+               "hold_segments=%ld hold_max_ticks=%ld hold_clock_backwards=%ld "
+               "object_peak=%ld zombie_peak=%ld\n",
+               phase ? "sparse" : "dense", held, after[SCAN_STEPS] - before[SCAN_STEPS],
+               after[SCAN_MAX_VECTOR], after[SCAN_MAX_NODES],
+               after[SCAN_TICKS] - before[SCAN_TICKS], after[SCAN_MAX_TICKS],
+               after[SCAN_FREQUENCY],
+               after[SCAN_HOLD_SEGMENTS], after[SCAN_HOLD_MAX_TICKS], after[SCAN_HOLD_BACKWARDS],
+               after[SCAN_OBJECT_PEAK], after[SCAN_ZOMBIE_PEAK]);
+        (void) munmap(probe, SR_PAGE);
+        probe = MAP_FAILED;
+        if (!sr_wait_count_for(&ctl->cold_mapocbs, 0, drain_ms)) {
+            test_fail("fdmem cold-server cleanup", "mapping object did not drain");
+            goto scan_out;
+        }
+        if (phase == 0) {
+            for (unsigned i = 0; i + 1 < held; i++)
+                (void) munmap(maps[i], SR_PAGE);
+            maps[0] = maps[held - 1];
+            held = 1;
+            if (!sr_wait_mapocbs_for(ctl, 1, drain_ms)) {
+                test_fail("fdmem sparse fixture", "mapping objects did not drain");
+                goto scan_out;
+            }
+        }
+    }
+scan_out:
+    if (probe != MAP_FAILED)
+        (void) munmap(probe, SR_PAGE);
+    while (held)
+        (void) munmap(maps[--held], SR_PAGE);
+    if (server != -1 && !sr_wait_mapocbs_for(ctl, 0, drain_ms))
+        test_fail("fdmem scan cleanup", "mapping bindings did not drain");
+    if (cold != -1 && !sr_wait_count_for(&ctl->cold_mapocbs, 0, drain_ms))
+        test_fail("fdmem scan cleanup", "cold mapping bindings did not drain");
+    if (fd >= 0)
+        (void) close(fd);
+    if (cold_fd >= 0)
+        (void) close(cold_fd);
+    if (statsfd >= 0)
+        (void) close(statsfd);
+    if (server != -1) {
+        (void) kill(server, SIGKILL);
+        (void) waitpid(server, NULL, 0);
+    }
+    if (cold != -1) {
+        (void) kill(cold, SIGKILL);
+        (void) waitpid(cold, NULL, 0);
+    }
+    (void) munmap(ctl, SR_PAGE);
+    (void) shm_unlink(SR_CTL);
+    free(maps);
+    if (!saturation)
+        test_fdmem_scan_synthetic_max();
+#else
+    (void) target;
+    (void) saturation;
+    test_skip("fdmem scan occupancy", "instrumentation disabled");
+#endif
+}
+
+void test_fdmem_scan_occupancy(void)
+{
+    fdmem_scan_occupancy(256, false);
+}
+
+void test_fdmem_scan_saturation(void)
+{
+    fdmem_scan_occupancy(6000, true);
+}
+
+/* Exercise both a probe miss and a server which ignores the request flag.
+ * Distinct synthetic inode values make the miss independent of cleaner timing.
+ */
+void test_mmap_ident_fallback(void)
+{
+    struct sr_ctl *ctl;
+    pid_t server = -1;
+    int fd = -1, calls, probes;
+    void *first = MAP_FAILED, *second = MAP_FAILED, *third = MAP_FAILED;
+    void *hit = MAP_FAILED, *legacy = MAP_FAILED;
+    char detail[120];
+
+    (void) shm_unlink(SR_CTL);
+    ctl = sr_map_ctl(1);
+    if (!ctl) {
+        test_fail("mmap identity fallback fixture", "shared control allocation failed");
+        return;
+    }
+    atomic_store(&ctl->plain, 1);
+    atomic_store(&ctl->fresh, 1);
+    atomic_store(&ctl->ident_mode, 1);
+    atomic_store(&ctl->ino, 101);
+    server = sr_spawn("server");
+    if (server == -1 || !test_wait_flag(&ctl->ready, 1, SR_WAIT_MS) ||
+        (fd = open(SR_FILE, O_RDONLY)) == -1 ||
+        (first = mmap(NULL, SR_PAGE, PROT_READ, MAP_PRIVATE, fd, 0)) == MAP_FAILED) {
+        test_fail("mmap identity fallback fixture", "server or initial map failed");
+        goto out_ident;
+    }
+    atomic_store(&ctl->ino, 102);
+    calls = atomic_load(&ctl->mmap_calls);
+    probes = atomic_load(&ctl->ident_calls);
+    second = mmap(NULL, SR_PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+    snprintf(detail, sizeof detail, "calls=%d probes=%d mapocbs=%d",
+             atomic_load(&ctl->mmap_calls) - calls, atomic_load(&ctl->ident_calls) - probes,
+             atomic_load(&ctl->mapocbs));
+    check(second != MAP_FAILED && atomic_load(&ctl->mmap_calls) - calls == 2 &&
+          atomic_load(&ctl->ident_calls) - probes == 1 && atomic_load(&ctl->mapocbs) == 2,
+          "mmap identity probe miss binds the new file", detail);
+    if (second == MAP_FAILED)
+        goto out_ident;
+    calls = atomic_load(&ctl->mmap_calls);
+    probes = atomic_load(&ctl->ident_calls);
+    hit = mmap(NULL, SR_PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+    snprintf(detail, sizeof detail, "calls=%d probes=%d mapocbs=%d",
+             atomic_load(&ctl->mmap_calls) - calls, atomic_load(&ctl->ident_calls) - probes,
+             atomic_load(&ctl->mapocbs));
+    check(hit != MAP_FAILED && atomic_load(&ctl->mmap_calls) - calls == 1 &&
+          atomic_load(&ctl->ident_calls) - probes == 1 && atomic_load(&ctl->mapocbs) == 2,
+          "mmap identity probe reuses an existing object", detail);
+    atomic_store(&ctl->ident_mode, 2);
+    calls = atomic_load(&ctl->mmap_calls);
+    probes = atomic_load(&ctl->ident_calls);
+    third = mmap(NULL, SR_PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (third != MAP_FAILED)
+        (void) sr_wait_mapocbs_for(ctl, 2, 5000);
+    snprintf(detail, sizeof detail, "calls=%d probes=%d mapocbs=%d",
+             atomic_load(&ctl->mmap_calls) - calls, atomic_load(&ctl->ident_calls) - probes,
+             atomic_load(&ctl->mapocbs));
+    check(third != MAP_FAILED && atomic_load(&ctl->mmap_calls) - calls == 1 &&
+          atomic_load(&ctl->ident_calls) - probes == 1 &&
+          atomic_load(&ctl->mapocbs) == 2,
+          "mmap identity request tolerates an ignoring server",
+          detail);
+    /* This legacy server has no mount-flags devctl, so fstat alone cannot
+     * establish that its mapping is shareable. */
+    atomic_store(&ctl->ident_mode, 3);
+    calls = atomic_load(&ctl->mmap_calls);
+    probes = atomic_load(&ctl->ident_calls);
+    legacy = mmap(NULL, SR_PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+    snprintf(detail, sizeof detail, "calls=%d probes=%d mapocbs=%d",
+             atomic_load(&ctl->mmap_calls) - calls, atomic_load(&ctl->ident_calls) - probes,
+             atomic_load(&ctl->mapocbs));
+    check(legacy != MAP_FAILED && atomic_load(&ctl->mmap_calls) - calls == 1 &&
+          atomic_load(&ctl->ident_calls) - probes == 1 && atomic_load(&ctl->mapocbs) == 3,
+          "mmap identity request tolerates a legacy server",
+          detail);
+out_ident:
+    if (legacy != MAP_FAILED)
+        (void) munmap(legacy, SR_PAGE);
+    if (hit != MAP_FAILED)
+        (void) munmap(hit, SR_PAGE);
+    if (third != MAP_FAILED)
+        (void) munmap(third, SR_PAGE);
+    if (second != MAP_FAILED)
+        (void) munmap(second, SR_PAGE);
+    if (first != MAP_FAILED)
+        (void) munmap(first, SR_PAGE);
+    if (fd != -1)
+        (void) close(fd);
+    if (server != -1) {
+        if (first != MAP_FAILED)
+            check(sr_wait_mapocbs_for(ctl, 0, 5000),
+                  "mmap identity fallback releases mapping bindings",
+                  "mapping OCBs did not drain while the server was alive");
+        (void) kill(server, SIGKILL);
+        (void) waitpid(server, NULL, 0);
+    }
+    (void) munmap(ctl, SR_PAGE);
+    (void) shm_unlink(SR_CTL);
 }
 
 /* The range test keeps at least one map alive until stop, so the server's

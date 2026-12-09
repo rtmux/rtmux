@@ -37,6 +37,7 @@ LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 
 .PHONY: all servers lkl-servers initramfs clean distclean qemu host-tests
 .PHONY: check-rt check-rt-instr qemu-regress check-rt-budgets check-cap-namespace
+.PHONY: check-fdmem-bound
 .PHONY: check-emu-headless check-formal check-formal-claims check-gate-cert check-porting-contract check-kernel-nofp check-rcu-litmus check-ipc-litmus
 .PHONY: check-ipc-cbmc check-user-slice check-cap-smt check-srr-pi-smt check-temporal
 .PHONY: check-lifecycle-smt
@@ -47,7 +48,7 @@ LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 .PHONY: check-evidence-claims check-fault-recovery check-platform-boundary-contracts
 .PHONY: check-sh-test-ops check-client-info check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
 .PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-gap-anchors check-rt-extra check-irq-modes check-hart-watchdog check-smp-bringup
-.PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm
+.PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm check-fdmem-scan check-fdmem-scan-max check-loader-fd-baseline
 .PHONY: check-rt-abuse check-soak check-soak-checker
 .PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead check-event-contract check-laps
 .PHONY: check-qemu-deps check-lkl-differential-deps check-map-phys-inventory check-rcu-sched driver-gate indent check-indent check-style-deps hooks uninstall-hooks check-git-hooks check-quick
@@ -343,6 +344,7 @@ check: check-kernel-nofp check-formal-claims check-gate-cert
 check: check-posix-matrix-options check-pse51 check-posix-profile-header
 check: check-posix-profile-config check-posix-profile-surface check-lkl-profile
 check: check-syscall-abi check-libc-abi check-config-rebuild check-kcall-layouts check-make-target-names check-trace-export check-event-contract check-rt-budgets check-irq-contract
+check: check-fdmem-bound
 check: check-platform-boundary-contracts
 check: check-serial-priority check-lock-rank check-driver-priorities check-prio-writes check-proc-flags check-preempt-inventory check-loader-negative check-fu740-smoke-scripts check-mkusr check-crash-signatures
 check: driver-gate $(LKL_CHECK_DEP) check-emu-headless check-rt check-qemu-deps
@@ -565,6 +567,15 @@ check-config-rebuild: $(AUTOCONF_H) $(VER_FILE)
 	$(msg) CHECK "config changes rebuild dependents"
 	$(Q)scripts/check-config-rebuild.sh
 
+# Check the documented RV64 fdmem allocation premises against the built ELF,
+# then exercise the real allocator with bounded successful host allocations.
+check-fdmem-bound: all
+	$(msg) CHECK "fdmem allocation-bound premises"
+	$(Q)$(PYTHON) scripts/check-fdmem-bound.py --self-test
+	$(Q)$(PYTHON) tests/host/check-fdmem-bound.py --cc "$(CC)"
+	$(Q)$(PYTHON) tests/host/check-fdmem-allocation.py
+	$(Q)$(PYTHON) scripts/check-fdmem-bound.py --roottask "$(OUT)/servers/roottask/roottask" --autoconf "$(AUTOCONF_H)"
+
 # The private kernel-call argument structs roottask and the kernel both define
 # must agree; compared in the debug info, so it needs a gdb with Python.
 check-kcall-layouts: all
@@ -740,10 +751,12 @@ check-soak: check-soak-checker check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup
 # The soak verdict's self-test: the captured census passes, and each mutation
 # of it fails with its own reason (a growing series, a plateau leak, per-lap
 # growth, a reset, a /proc failure, a missing sample, a loader-context failure
-# outside its window, ...; scripts/soak-check-test.sh lists them).
+# outside its window, ...; scripts/soak-check-test.sh lists them). Also check
+# the diagnostic trace correlator's clock and incomplete-capture handling.
 check-soak-checker:
 	$(msg) CHECK "soak census checker"
 	$(Q)scripts/soak-check-test.sh
+	$(Q)$(PYTHON) scripts/soak-trace-correlate-test.py
 
 check-event-contract:
 	$(msg) CHECK "console event-line contract"
@@ -967,6 +980,21 @@ check-spawn-storm: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	    $(SPAWN_STORM_ARGS) \
 	    || { echo "  FAILED   spawn-storm (2 harts)"; rc=1; }; \
 	exit $$rc
+
+check-loader-fd-baseline: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+	$(msg) CHECK "loader inherited-fd counter baseline"
+	$(Q)./scripts/qemu-regress.sh --mode loader-fd-baseline --timeout 300
+
+# The blocking lane exercises dense/sparse mapping-index lookups. The opt-in
+# reserve probe deliberately places roottask under memory pressure and is
+# intended for a disposable guest.
+check-fdmem-scan: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+	$(msg) CHECK "fdmem mapping-index scan"
+	$(Q)./scripts/qemu-regress.sh --mode fdmem-scan --timeout 900
+
+check-fdmem-scan-max: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+	$(msg) CHECK "fdmem mapping-index reserve probe"
+	$(Q)./scripts/qemu-regress.sh --mode fdmem-scan-max --timeout 900
 
 # Runs the whole suite three times in one boot after a kill-and-spawn storm: far
 # longer than the other modes. SLOW_REAP=MS runs its negative control instead

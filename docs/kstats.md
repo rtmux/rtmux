@@ -69,7 +69,7 @@ Each kernel object pool `<name>` produces three live-count gauges.
 | `tlb.load_icache_max` | broadcasts | the most `fence.i` broadcasts one load took. A load that writes an image's text into memory for the first time (one at boot) fences once per run of text pages it writes, so this reflects the cold loads since boot, not a steady-state spawn |
 | `tlb.load_over_half` | loads | monotonic: loads whose remote shootdowns were more than half their windows. `spawn-storm` requires it not to rise over the storm |
 | `icache.remote_syncs` | broadcasts | monotonic: `fence.i` broadcasts to other harts (`cpu_icache_sync_all` in `arch/riscv/cpu-misc.c`), from `mprotect` making written pages executable, `msync(MS_INVALIDATE_ICACHE)` and a load's start, which pays the one a load owes instead of one per text segment. The part loads cost is `tlb.load_icache`; the rest is the system's own, a spawned child's dynamic linker among it |
-| `cpiofs.ocbs` | OCBs | live count: open control blocks of the boot cpio service (`servers/roottask/path/cpiofs.c`), one per open file and one per mapped-file object (`servers/roottask/mem/vm-fd.c`): private mappings of one boot file share one object, so the OCB of a later mapping is closed as soon as it is made; returns to baseline once the processes that opened or mapped files are gone and the mapped-file cleaner has retired their mappings. At `CPIOFS_MAX_OCBS` (2048) opens and mappings of boot files fail with `ENOMEM` and roottask logs an `OCB limit reached` line |
+| `cpiofs.ocbs` | OCBs | live count: open control blocks of the boot cpio service (`servers/roottask/path/cpiofs.c`), one per open file and one per mapped-file object (`servers/roottask/mem/vm-fd.c`): private mappings of one boot file share one object, and a duplicate identify-only hit allocates no OCB; returns to baseline once the processes that opened or mapped files are gone and the mapped-file cleaner has retired their mappings. At `CPIOFS_MAX_OCBS` (2048), opens and mappings requiring a new OCB fail with `ENOMEM` and roottask logs an `OCB limit reached` line; a duplicate identify-only hit needs no new OCB |
 | `cpiofs.ocb_mappings` | OCBs | live count: the part of `cpiofs.ocbs` held for mappings rather than client opens |
 | `cpiofs.ocb_peak` | OCBs | monotonic: the most OCBs that have been allocated at once since boot |
 | `mmapfd.zombies` | objects | live count: mapped-file objects whose last mapping is gone and which wait for the mapped-file cleaner (`servers/roottask/mem/vm-fd.c`) to close their file; each holds an open handle of the server behind the file, a cpiofs OCB for a boot file. Past 50 the cleaner's next pass is forced, so while the cleaner keeps up this stays near 50 under a spawn storm and falls to 0 within a second or two after it; a value far above that means the cleaner is not getting to run |
@@ -77,7 +77,18 @@ Each kernel object pool `<name>` produces three live-count gauges.
 | `mmapfd.handoffs` | passes | monotonic: cleaner passes that sent a call on to a pass of their own as they let the cleaner go, instead of leaving the work to the stale timer: they found a request made while they ran (a zombie added after their walk, or a timer or notification call that met the running pass), or their walk stopped early after the list kept changing under it |
 | `mmapfd.stranded` | requests | monotonic: times the cleaner was left with work and no call owed, because a notification could not be sent and the stale timer could not be armed, a pass could not reserve a pool thread and the timer could not be armed for its retry, or the timer could not be armed for the zombies a pass left. The zombies then wait for the next request, which sends; a value above 0 says why zombies outlived their time |
 | `mmapfd.private_maps` | mappings | monotonic: private file mappings roottask resolved or refused (`vm_open_fd`), first or repeated, of any server; one refused before it reaches the server (a stale fd) adds no message |
-| `mmapfd.private_map_msgs` | messages | monotonic: the messages those mappings sent the file's server: each `_IO_MMAP` (a refused write request is retried), and, when the reply did not identify the file, the `fstat` and the mount-flags devctl; and the close of the server's new connection when another object already holds the file. A server that sets `_IO_MMAP_REPLY_IDENT` (the boot cpio, romfs) costs one per map, two with that close; `fdmem private map costs one message` requires at most two |
+| `mmapfd.private_map_msgs` | messages | monotonic: messages those mappings sent the file's server, including `_IO_MMAP` retries, fallback `fstat` and mount-flags devctl, and closes of duplicate bindings. Boot cpio and romfs identify an already-held file without binding a connection, costing one message; if another file from the same server is held, a first map can require an identification request followed by a binding request. `fdmem private map costs one message` checks a repeated map and requires no net change in `soul.connect.used`, and that the first map sent at most two messages (no `fstat` or devctl) |
+| `mmapfd.debug_setname_done` | callbacks | debug-inject builds only: `fdmem_done` calls from a tracked `vm_fd_setname` that took the mutex, counted before it checks whether the object is still referenced; concurrent untracked calls may be omitted |
+| `mmapfd.object_peak`, `mmapfd.zombie_peak` | objects | `CONFIG_INSTRUMENTATION` on RISC-V only: independent boot-lifetime peaks recorded when mapped-file objects are created or enter the zombie list. Object count includes zombies; the two peaks need not have occurred together. These are observed peaks, not capacity bounds |
+| `mmapfd.precheck_samples`, `mmapfd.precheck_steps` | searches, nodes | `CONFIG_INSTRUMENTATION` on RISC-V only: cumulative private-map server-key prechecks and tree nodes examined; excludes the separate file-identity lookup |
+| `mmapfd.precheck_ticks` | ticks | `CONFIG_INSTRUMENTATION` on RISC-V only: cumulative elapsed `rdtime` ticks across private-map prechecks, including preemption |
+| `mmapfd.precheck_snapshot_valid` | flag | `CONFIG_INSTRUMENTATION` on RISC-V only: 1 when the precheck counters form a coherent snapshot; 0 means a concurrent writer prevented one within the bounded read attempts and the precheck counters are zero. The separate `mmapfd.precheck_ticks_per_sec` frequency remains valid |
+| `mmapfd.precheck_max_steps`, `mmapfd.precheck_max_vector` | nodes, slots | `CONFIG_INSTRUMENTATION` on RISC-V only: independent boot-lifetime maxima for nodes examined in one precheck and vector length at precheck entry. Vector length is diagnostic context, not the indexed lookup's work count; these maxima need not describe the same search |
+| `mmapfd.precheck_max_nodes` | nodes | `CONFIG_INSTRUMENTATION` on RISC-V only: greatest number of indexed identified mapping objects observed at precheck entry |
+| `mmapfd.precheck_max_ticks`, `mmapfd.precheck_ticks_per_sec` | ticks, ticks/s | `CONFIG_INSTRUMENTATION` on RISC-V only: maximum elapsed `rdtime` ticks for the private-map server-key precheck while holding `fdmem_mutex`, and the `rdtime` frequency. The sample excludes the file-identity lookup, mutex acquisition, condvar waits, metric stores and unlock; elapsed time includes preemption and is not a hardware worst-case bound |
+| `mmapfd.hold_segments`, `mmapfd.hold_ticks`, `mmapfd.hold_max_ticks` | segments, ticks, ticks | `CONFIG_INSTRUMENTATION` on RISC-V only: count, cumulative elapsed ticks and maximum elapsed ticks for interior `fdmem_mutex`-held segments. A condition wait and the cleaner's unlocked close split segments. Each segment starts after acquisition and ends before the statistics stores and unlock or wait; it includes preemption and excludes mutex acquisition and time blocked in the wait. Preemption in the excluded edge gaps is unmeasured, and the stores lengthen the critical section. Cross-hart clock skew on migration can affect either direction, including positive skew that the backwards counter cannot detect. The frequency is `mmapfd.precheck_ticks_per_sec`. These samples are not complete hold times or hardware worst-case bounds |
+| `mmapfd.hold_clock_backwards` | segments | `CONFIG_INSTRUMENTATION` on RISC-V only: segments whose end `rdtime` was below their start; those segments contribute zero elapsed ticks and invalidate interpreting the maximum as a complete observation |
+| `mmapfd.hold_snapshot_valid` | flag | `CONFIG_INSTRUMENTATION` on RISC-V only: 1 when hold counters form a coherent snapshot; 0 means a concurrent writer prevented one within the bounded attempts and the hold counters are zero |
 | `roottask.connections` | connections | live count: roottask's own connections, fd and side channel, `mmapfd.objects` among them, counted by a walk of its connection vectors for each read. A connection whose channel is gone (its server died) is left out, so this tells a connection roottask keeps to a live server from one another process keeps, not one to a dead server |
 | `roottask.connections_stale` | connections | live count: roottask's own connections whose channel is gone (their server died), from the same walk; such a connection shows in `soul.connect.used` but not in `roottask.connections` |
 | `roottask.connections_partial` | flag | 1 when the walk ran out of endpoint capabilities, else 0: `roottask.connections` is still exact, but `roottask.connections_stale` then counts only the stale connections seen before that |
@@ -102,9 +113,11 @@ the background spawner reports a failure, the parent samples again after joining
 it. The diagnostic shows `unavailable` if either sample is missing. Concurrent
 processes can contribute to the delta.
 
-The `cpiofs.*` and `mmapfd.*` values are read one at a time without a
+The `cpiofs.*` and `mmapfd.*` values are generally read one at a time without a
 lock, so one read is not a consistent snapshot of them: a count may be a moment
-older than the one next to it.
+older than the one next to it. The precheck and hold counters each use their own
+bounded coherent snapshot and validity flag; neither group is atomic with the
+other, and the frequency is read separately.
 
 Pools: `notification`, `sync`, `timer`, `thread`, `connect`, `channel`,
 `process`, `global_channel`, `interrupt`, `syncevent`, `fpu`, `credential`,
@@ -476,6 +489,48 @@ one for good during the vfs suite, between its start and the `native combine`
 cases (exec, descriptor and fcntl cases among them). The leak check failed
 that lap and the two after it. No other soak, 8-lap or longer, has shown it.
 Its cause is open.
+
+#### Unresolved sparse-proxy trend failure
+
+A later set of three integrated-draft eight-lap, minute-census proxies used
+the same recorded kernel and configuration (complete source identity was not retained). All had zero deadline misses, but the first
+failed the unchanged checker on four two-sided whole-run trend limits; the
+other two passed. The first run's 13 post-warm-up samples produced:
+
+| Series | Fitted slope / hour | Absolute limit / hour |
+| --- | ---: | ---: |
+| `soul.connect.used` | -25.3 | 24 |
+| `soul.channel.used` | -18.6 | 10 |
+| `soul.process.used` | -12.7 | 10 |
+| `proc.count` | -13.5 | 9.2 |
+
+The cause remains unresolved. A one-second-census eight-lap run on the retained
+source, kernel and configuration passed the full checker. Offline one-minute
+replays at 60 correlated one-second offsets exceeded the respective four
+limits at 13, 1, 24 and 28 offsets in either direction; negative exceedances
+numbered 6, 1, 14 and 15. No single offset exceeded all four limits, so the
+replay did not reproduce the four-way negative failure. These are sensitivity
+observations, not independent trials, full checker verdicts or proof that
+sampling phase caused the first run's failure. The dense observation
+also adds work: its census reads totaled 18.509 s plus 19.700 s nominal drain,
+versus 0.368–0.446 s of reads plus 0.380 s nominal drain per sparse run.
+The dense run used a repacked initramfs. The sparse runs' earlier archives were
+overwritten, so identical content cannot be proved.
+
+A separate one-lap diagnostic deliberately held ten requests and recorded
+system-wide connect/channel/process/proc counts of 13/17/12/11 before the
+hold, 33/28/22/21 during it and 13/17/12/11 afterwards. Its strict anchor
+checker was inconclusive; a separate post-hoc check reported these values.
+The hold and the walks perturb the workload, and the walks are not atomic.
+They demonstrate a possible transient, not the phase or process identities in
+the earlier sparse census.
+The first sparse run's negative trends may reflect sampling of transient
+activity, delayed or persistent resource changes, or differences in
+calibration, clock or workload;
+the retained evidence does not distinguish these explanations. Neither the
+dense pass nor the forced fixture reverses the sparse failure. Keep the existing
+limits and checker verdict; do not interpret this account as a passing gate.
+The logs behind this account are temporary host files, not repository fixtures.
 
 ## `/sys/log` — roottask log ring
 

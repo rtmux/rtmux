@@ -1550,7 +1550,7 @@ static void test_connect_side_index_bits(void)
             sleep_ms(10);
             now = kstats_value("soul.connect.used");
         }
-        if (now > before) {
+        if (now < 0 || now > before) {
             snprintf(detail, sizeof detail, "connections %ld -> %ld", before,
                      now);
             ok = false;
@@ -1561,7 +1561,7 @@ static void test_connect_side_index_bits(void)
     coid = chid == -1 ? -1
                       : connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL,
                                        RTMUX_FLG_COF_CLOEXEC);
-    check(coid != -1 && (coid & RTMUX_SIDE_CHANNEL),
+    check(coid != -1 && ((unsigned) coid & RTMUX_SIDE_CHANNEL),
           "connect_attach takes a plain side-channel index",
           coid == -1 ? strerror(errno) : "coid lacks the side-channel bit");
     if (coid != -1)

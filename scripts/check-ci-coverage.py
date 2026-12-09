@@ -55,6 +55,7 @@ WAIVERS = {
     "check-lkl-iommu-live": "needs QEMU with riscv-iommu-sys; the Ubuntu 24.04 runner ships 8.2",
     "check-laps": "repeats one suite mode for many laps; laps.yml runs it nightly",
     "check-soak": "runs for hours; soak.yml runs it on a self-hosted runner when one is named",
+    "check-fdmem-scan-max": "opt-in roottask memory-pressure probe for a disposable guest",
 }
 
 # Targets only non-blocking legs run, with the reason the leg cannot gate yet.

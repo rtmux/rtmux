@@ -127,7 +127,7 @@ the sources against it, since the table alone cannot show what it used to hold.
 | `proc_terminate` | task | roottask | pid | `servers/roottask/proc/exit.c`, trace level |
 | `SPAWN_EXEC` | task | roottask | pid, nd | `servers/roottask/proc/spawn.c`, trace level |
 | `fault-event` | recovery | userland | event_id, severity, subject, cause, action, authority_delta | the fault fixtures of `tests/userland/main.c`; vocabulary in `docs/fault-recovery.md` |
-| `critical-task` | scheduler | userland | phase, pid, priority, period_ns, periods, budget_ns, after_recovery, misses, max_ns, window_max_ns | `tests/userland/rt-abuse.c`, the periodic task of `rt-abuse`: `phase=start` before its first period, `phase=continuing` after its last; the same task in `tests/userland/soak.c` for a soak, which runs until told to stop and so prints no `periods` at its start and no `after_recovery` or `window_max_ns` at its end |
+| `critical-task` | scheduler | userland | phase, pid, priority, period_ns, periods, budget_ns, after_recovery, misses, max_ns, window_max_ns, mono_ns | `tests/userland/rt-abuse.c`, the periodic task of `rt-abuse`: `phase=start` before its first period, `phase=continuing` after its last; the same task in `tests/userland/soak.c` for a soak, which runs until told to stop and so prints no `periods` at its start and no `after_recovery` or `window_max_ns` at its end; `mono_ns` is printed only at the soak's end |
 | `kernel-alive` | watchdog | userland | harts, answered, gauges | `tests/userland/rt-abuse.c`, after the abuse: every online hart ran a thread pinned to it, and the kernel object gauges settled |
 
 ## Diagnostics
@@ -188,6 +188,39 @@ change or go with its code.
 | `stale pmem` | diagnostic | roottask | obp, pq, qpos, run | `servers/roottask/mem/mm-memobj.c` |
 | `sync` | diagnostic | roottask | t | `servers/roottask/sys/sync.c` |
 | `text_open` | diagnostic | roottask | errno | `servers/roottask/path/devtext.c` |
+| `soak critical` | diagnostic | userland | t_ms, deadline_ns, worst_ns, periods | `tests/userland/soak.c`, a late episode; `deadline_ns` is the first late wake's scheduled monotonic deadline, not its actual wake time |
+| `soak` | diagnostic | userland | mono_ns | `tests/userland/soak.c`, the census time origin |
+| `lap` | diagnostic | userland | lap, suite, phase, mono_ns | `tests/userland/main.c`, the start and end timestamps of each suite in an all-suite lap; `leak-after-<suite>` brackets the subsequent observer's leak-settle sampling |
+| `tracelogger` | diagnostic | userland | mono_ns, rdtime_before, rdtime_after, slow_ticks | `tests/userland/rt-latency/tracelogger.c`, the manual soak trace clock anchor and stop marker |
+
+The optional `tracelogger 0 0 soak-kcall POLL_NS TICKS` mode is a manual
+diagnostic for an instrumented one-hart guest; `TICKS` is the minimum kernel
+call duration in decimal timebase ticks and `POLL_NS` is a decimal interval.
+Use it as the sole trace controller: the trace
+API does not assign controller ownership. Start it before the soak, and send SIGTERM
+only after the critical task exits. A 20 ms `POLL_NS` was used in the diagnostic;
+it is not a guarantee against loss at another event rate. It selects linear
+buffer mode and clears
+the previous global class selection and kcall PID/TID filter; it does not clear
+registered event handlers or reset the buffer overwrite policy, and cannot
+restore the prior mode or filters. The drain watchdog can exit before trace
+cleanup on a timeout, so use a disposable guest. A setup failure after the
+buffer is allocated and before tracing starts, or a failed STOP, leaves the
+buffer allocated because a controller may still be using it; a clock-anchor
+failure after START attempts cleanup. The
+trace API has no ownership-safe recovery operation; reboot the disposable guest
+after a failed capture.
+Its clock anchor and control-time records
+can be read with
+`scripts/soak-trace-correlate.py` alongside the soak's suite and episode lines.
+The threshold filters records after they enter the kernel ring, so short calls
+still consume ring capacity and tracing perturbs the guest. Kernel drop messages
+are printed only when `kopt.loglevel > 2` and a later buffer emission occurs;
+their absence does not prove there were no drops. A passing report does not
+prove individual events were retained or that unreported calls did not cause a
+delay. The normal soak workflow does not enable this tracer. The correlator
+exits 1 for an incomplete capture it can report, and exits 2 for a malformed
+or ambiguous clock record that prevents correlation.
 
 ## The gate
 

@@ -100,8 +100,29 @@ int vm_open_fd(ioserv_context_t *ctp,
 int vm_fd_compact(void);
 unsigned vm_fd_zombie_count(void);
 unsigned vm_fd_object_count(void);
+#ifdef CONFIG_DEBUG_INJECT
+unsigned vm_fd_debug_setname_done(void);
+#endif
 unsigned long vm_fd_private_map_count(void);
 unsigned long vm_fd_private_map_msg_count(void);
+struct vm_fd_precheck_stats {
+    uint64_t samples;
+    uint64_t steps;
+    uint64_t ticks;
+    uint64_t max_ticks;
+    uint64_t hold_segments;
+    uint64_t hold_ticks;
+    uint64_t hold_max_ticks;
+    uint64_t hold_clock_backwards;
+    unsigned object_peak;
+    unsigned zombie_peak;
+    unsigned hold_valid;
+    unsigned max_steps;
+    unsigned max_vector;
+    unsigned max_nodes;
+    unsigned valid;
+};
+void vm_fd_precheck_stats(struct vm_fd_precheck_stats *out);
 unsigned vm_fd_handoff_count(void);
 unsigned vm_fd_stranded_count(void);
 void vm_fd_describe(char *buf, size_t len);
