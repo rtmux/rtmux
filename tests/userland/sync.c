@@ -6300,6 +6300,147 @@ static void dw_sleep_past(void)
     check(z.rc == 0, what, "clock_nanosleep failed");
 }
 
+/* A sporadic thread blocks while a higher-priority thread is already queued on
+ * its hart. The block is a wait, not a preemption, so the time it has run is
+ * charged and, with a single replenishment slot, it drops to its low priority.
+ * It used to be taken for a preemption and left at its high priority with the
+ * budget it had used never replenished.
+ *
+ * The sleeper is held (STALL_BLOCK) in nanosleep, before it publishes its wait.
+ * The high thread is woken from another hart meanwhile, so it is the one the
+ * hart's switch picks. The sleeper runs, and spends budget, until then: it
+ * spins instead of blocking, which would be an idle-hart block and charge it
+ * for another reason.
+ */
+enum {
+    DWC_HART = DW_RECV_HART,
+    DWC_STALL_MS = 100,
+    DWC_BUDGET_MS = 400,
+    DWC_PERIOD_MS = 2000,
+    DWC_HIGH_PRIO = 40,
+    DWC_SS_PRIO = 30,
+    DWC_LOW_PRIO = 10
+};
+
+static unsigned long long dwc_now_ns(void)
+{
+    struct timespec ts;
+
+    (void) clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long) ts.tv_sec * 1000000000ULL +
+           (unsigned long long) ts.tv_nsec;
+}
+
+struct dw_charge {
+    atomic_int ss_ready, hi_ready, go, entering;
+    atomic_ullong post_ns, hi_ns; /* the post to hi, and when hi ran */
+    sem_t hi_go;
+    int rc, prio_before, prio_after;
+    bool set;
+};
+
+static void *dw_charge_high(void *raw)
+{
+    struct dw_charge *c = raw;
+
+    atomic_store(&c->hi_ready, set_fifo_prio(DWC_HIGH_PRIO) == EOK ? 1 : -1);
+    (void) sem_wait(&c->hi_go);
+    atomic_store(&c->hi_ns, dwc_now_ns());
+    return NULL;
+}
+
+static void *dw_charge_sleeper(void *raw)
+{
+    struct dw_charge *c = raw;
+    struct sched_param sp = {
+        .sched_priority = DWC_SS_PRIO,
+        .ss_low_priority = DWC_LOW_PRIO,
+        .ss_max_repl = 1,
+        .ss_init_budget = {.tv_nsec = DWC_BUDGET_MS * 1000000L},
+        .ss_repl_period = {.tv_sec = DWC_PERIOD_MS / 1000},
+    };
+    struct sched_param got;
+
+    atomic_store(&c->ss_ready, 1);
+    while (!atomic_load(&c->go))
+        dw_spin_ms(1);
+    /* Only now, so that the wait for the stall to be armed is not charged. */
+    c->set = __sched_set(0, 0, SCHED_SPORADIC, &sp) == EOK;
+    c->prio_before = __sched_get(0, 0, &got) != -1 ? got.sched_curpriority : -1;
+    atomic_store(&c->entering, 1);
+    c->rc = nanosleep(&(struct timespec) {.tv_nsec = DW_SLEEP_MS * 1000000L}, NULL);
+    c->prio_after = __sched_get(0, 0, &got) != -1 ? got.sched_curpriority : -1;
+    return NULL;
+}
+
+/* One try: true if the sleeper was held at the block with hi queued. The
+ * stall holds the hart for DWC_STALL_MS from the sleeper's block, and hi is
+ * released a quarter of it later, so hi cannot run for most of the rest: if it
+ * ran at once, the sleeper had not reached the block yet (a delayed hart) and
+ * went idle instead of being replaced, which would test another path.
+ */
+static bool dw_charge_once(struct dw_charge *c)
+{
+    pthread_t hi, ss;
+    bool made = false, armed = false, taken = false;
+
+    *c = (struct dw_charge) {.rc = -1};
+    if (sem_init(&c->hi_go, 0, 0) != 0)
+        return false;
+    (void) test_pin_mask(1U << DWC_HART);
+    if (pthread_create(&hi, NULL, dw_charge_high, c) == EOK) {
+        if (pthread_create(&ss, NULL, dw_charge_sleeper, c) == EOK)
+            made = true;
+        else {
+            (void) sem_post(&c->hi_go);
+            (void) pthread_join(hi, NULL);
+        }
+    }
+    (void) test_pin_mask(1U << DW_SEND_HART);
+    if (made) {
+        while (!atomic_load(&c->ss_ready) || !atomic_load(&c->hi_ready))
+            sleep_ms(1);
+        armed = atomic_load(&c->hi_ready) > 0 &&
+                dw_inject("stall-block", ss, DWC_STALL_MS) == 0;
+        atomic_store(&c->go, 1);
+        while (!atomic_load(&c->entering))
+            sleep_ms(1);
+        sleep_ms(DWC_STALL_MS / 4);
+        atomic_store(&c->post_ns, dwc_now_ns());
+        (void) sem_post(&c->hi_go);
+
+        /* No helper process while the hart is held. */
+        (void) pthread_join(ss, NULL);
+        (void) pthread_join(hi, NULL);
+        taken = armed && inject_run("site-wait", "block", NULL) == 0;
+    }
+    (void) test_pin_mask(~0U);
+    (void) sem_destroy(&c->hi_go);
+    return made && c->set && taken &&
+           atomic_load(&c->hi_ns) - atomic_load(&c->post_ns) >=
+               (unsigned long long) DWC_STALL_MS * 1000000ULL / 2;
+}
+
+static void dw_sleep_charge(void)
+{
+    static struct dw_charge c;
+    const char *what = "sporadic thread that blocks with a higher thread queued";
+    char detail[96];
+    bool held = false;
+
+    for (int attempt = 0; attempt < 2 && !held; attempt++)
+        held = dw_charge_once(&c);
+    if (!held) {
+        test_fail(what, "fixture: sleeper not held at the block with hi queued");
+        return;
+    }
+    snprintf(detail, sizeof detail, "priority %d before, %d after the block",
+             c.prio_before, c.prio_after);
+    check(c.rc == 0 && c.prio_before == DWC_SS_PRIO &&
+              c.prio_after == DWC_LOW_PRIO,
+          what, detail);
+}
+
 struct dw_yield {
     atomic_int ready;
     sem_t go, peer_go, done;
@@ -6698,6 +6839,7 @@ int dispatch_window(void)
     dw_notify_timeout();
     dw_sleep_switch();
     dw_sleep_past();
+    dw_sleep_charge();
     dw_yield_switch();
     dw_yield_clock();
     return 0;

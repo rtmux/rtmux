@@ -2702,6 +2702,14 @@ static void block_interrupt_arrived(thread_t *ist, unsigned mark)
         timeout_stop(ist);
 }
 
+/* A thread still READY or RUNNING when its hart switches away from it (moving
+ * itself off the hart, or readied by a peer) has not waited: it is not charged.
+ */
+static inline bool ss_preempted(const thread_t *thp)
+{
+    return thp->state == STATE_READY || thp->state == STATE_RUNNING;
+}
+
 static void block_current(bool interrupt_wait)
 {
     thread_t *act = get_active_thread(get_cpunum()), *thp = act;
@@ -2769,6 +2777,12 @@ static void block_current(bool interrupt_wait)
         unsigned cpu = get_cpunum();
         /* bill before reporting the quiescent state */
         sched_account_switch(NULL);
+
+        /* A thread still READY or RUNNING (set_runmask moving itself off this
+         * hart) has not waited.
+         */
+        if (!ss_preempted(thp))
+            SS_STOP_RUNNING_LOCKED(thp, false);
         rcu_sched_quiescent();
         set_active_thread(cpu, NULL);
 #if CONFIG_PROCESSORS_MAX > 1
@@ -2801,14 +2815,25 @@ static void block_current(bool interrupt_wait)
         IPC_BLK(thp);
     }
 
+    /* A wait even when the replacement has higher priority. Charge the outgoing
+     * activation while thp is still this hart's current thread, as the idle arm
+     * above does: once mark_running has switched away, a waker on another hart
+     * may ready it and it may run there, and the charge would then be made
+     * against a thread that is running elsewhere. A thread already READY or
+     * RUNNING (readied by a peer before this point) has not waited and is not
+     * charged. Bill the stretch first, to thp itself (the charge reads what has
+     * been consumed, and mark_running bills only after it): mark_running then
+     * bills thp the time since, so none of it goes to nobody.
+     */
+    if (thp != act && IS_SCHED_SS(thp)) {
+        sched_account_switch(thp);
+        if (!ss_preempted(thp))
+            SS_STOP_RUNNING_LOCKED(thp, false);
+    }
+
     mark_running(act);
     if (thp != act)
         block_recheck_arm(thp);
-
-    /* Mark execution and schedule a replenishment if needed */
-    if (thp != act) {
-        SS_STOP_RUNNING_LOCKED(thp, (thp->priority < act->priority));
-    }
 
     chk_dispatch(1);
     SCHED_UNLOCK_LOCAL();
@@ -2874,6 +2899,7 @@ static void rdecl block_release(int newstate, kspinlock_t *to_release)
         unsigned cpu = get_cpunum();
         /* bill before reporting the quiescent state */
         sched_account_switch(NULL);
+        SS_STOP_RUNNING_LOCKED(thp, false);
         rcu_sched_quiescent();
         set_active_thread(cpu, NULL);
 #if CONFIG_PROCESSORS_MAX > 1
@@ -2896,6 +2922,20 @@ static void rdecl block_release(int newstate, kspinlock_t *to_release)
         }
     }
 
+    /* This is a wait even when the replacement has higher priority. Charge the
+     * outgoing activation while thp is still this hart's current thread and
+     * before mark_running reports the quiescent state: after it, a
+     * sched_ss_cleanup() on another hart can finish its grace period and free
+     * thp's schedinfo under the charge. Bill the stretch first (the charge
+     * reads what has been consumed); mark_running then bills only the time
+     * since. The chain lock is held until after the switch, so no peer can wake
+     * thp meanwhile.
+     */
+    if (thp != act && IS_SCHED_SS(thp)) {
+        sched_account_switch(thp);
+        SS_STOP_RUNNING_LOCKED(thp, false);
+    }
+
     mark_running(act);
     if (thp != act)
         block_recheck_arm(thp);
@@ -2913,10 +2953,6 @@ static void rdecl block_release(int newstate, kspinlock_t *to_release)
         thp->blocked_on = NULL;
         IPC_BLK(thp);
     }
-
-    /* Charge this activation before a peer can wake thp and start the next. */
-    if (thp != act)
-        SS_STOP_RUNNING_LOCKED(thp, (thp->priority < act->priority));
 
     /* pc_curthread now points at the new active. Peer wakers observing thp on
      * the chain will see pc_curthread != thp on this CPU. Release the chain
