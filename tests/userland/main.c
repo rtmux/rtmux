@@ -2277,6 +2277,11 @@ int main(int argc, char *argv[])
             test_skip("cow_privatize_failure", "fault injection unavailable");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--msync-failed-write")) {
+        printf("[msync_failed_write]\n");
+        test_msync_failed_write();
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--pte-partial-map")) {
         printf("[pte_partial_map]\n");
         if (pte_partial_map() == TC_EXIT_SKIP)
@@ -2322,6 +2327,8 @@ int main(int argc, char *argv[])
         test_sticky_reload();
         return finish(1);
     }
+    if (argc == 3 && !strcmp(argv[1], "--msync-fail-child"))
+        return msync_fail_child(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--sticky-reload-child"))
         return sticky_reload_child(argv[2]);
     int role = tty_owner_role(argc, argv);

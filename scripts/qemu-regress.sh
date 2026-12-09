@@ -4117,6 +4117,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  msync leaves adjacent mapping intact' \
             '^  PASS  msync invalidates only overlapping aliases' \
             '^  PASS  msync invalidates its full range[[:space:]]*$' \
+            '^  PASS  msync reports a failed write-back and stores nothing[[:space:]]*$' \
+            '^  PASS  msync stores a page whose earlier write-back failed[[:space:]]*$' \
+            '^  PASS  msync reports a short write-back[[:space:]]*$' \
+            '^  PASS  msync stores a page whose short write-back was retried[[:space:]]*$' \
             '^  PASS  private ELF page holds file bytes then BSS[[:space:]]*$' \
             '^  PASS  private ELF BSS leaves the shared page intact[[:space:]]*$' \
             '^  PASS  ELF mapping past EOF zero failure[[:space:]]*$' \
