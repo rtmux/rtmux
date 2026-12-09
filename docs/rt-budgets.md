@@ -4967,8 +4967,16 @@ the coverage and validity needed for complete ownership measurements.
 
 For the current RV64 layout and the default 2 MiB roottask heap, each indexed fd
 object, including a zombie, requests 248 bytes and occupies a 256-byte block
-including its 8-byte header. The build asserts only that this object is at most 255 bytes;
-the exact 248-byte size is not enforced. If the layout, allocation and
+including its 8-byte header. The ordinary build asserts only that this object is
+at most 255 bytes. `make check-fdmem-bound` additionally checks the built RV64
+ELF's object/header sizes, arena size and large-allocation threshold, and runs a
+bounded host allocator/roottask-heap spacing and size-class control using a
+2 MiB host fixture regardless of target configuration. Object or
+header size drift, an arena/configuration mismatch, or a large-allocation
+threshold below the request plus header fails the evidence gate for review.
+Other arena sizes are allowed but are outside the 2 MiB result below. The check
+does not establish the allocation route, attained occupancy or full ownership
+time. If the layout, allocation and
 fixed-arena assumptions hold, the heap alone permits at most 8,192 such objects,
 before vector storage or other allocations are counted. Since `N(18)=6764` and
 `N(19)=10945`, the AVL argument above limits each tree search to 18 nodes. This is

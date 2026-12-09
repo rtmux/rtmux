@@ -37,6 +37,7 @@ LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 
 .PHONY: all servers lkl-servers initramfs clean distclean qemu host-tests
 .PHONY: check-rt check-rt-instr qemu-regress check-rt-budgets check-cap-namespace
+.PHONY: check-fdmem-bound
 .PHONY: check-emu-headless check-formal check-formal-claims check-gate-cert check-porting-contract check-kernel-nofp check-rcu-litmus check-ipc-litmus
 .PHONY: check-ipc-cbmc check-user-slice check-cap-smt check-srr-pi-smt check-temporal
 .PHONY: check-lifecycle-smt
@@ -343,6 +344,7 @@ check: check-kernel-nofp check-formal-claims check-gate-cert
 check: check-posix-matrix-options check-pse51 check-posix-profile-header
 check: check-posix-profile-config check-posix-profile-surface check-lkl-profile
 check: check-syscall-abi check-libc-abi check-config-rebuild check-kcall-layouts check-make-target-names check-trace-export check-event-contract check-rt-budgets check-irq-contract
+check: check-fdmem-bound
 check: check-platform-boundary-contracts
 check: check-serial-priority check-lock-rank check-driver-priorities check-prio-writes check-proc-flags check-preempt-inventory check-loader-negative check-fu740-smoke-scripts check-mkusr check-crash-signatures
 check: driver-gate $(LKL_CHECK_DEP) check-emu-headless check-rt check-qemu-deps
@@ -564,6 +566,15 @@ check-header-deps: all
 check-config-rebuild: $(AUTOCONF_H) $(VER_FILE)
 	$(msg) CHECK "config changes rebuild dependents"
 	$(Q)scripts/check-config-rebuild.sh
+
+# Check the documented RV64 fdmem allocation premises against the built ELF,
+# then exercise the real allocator with bounded successful host allocations.
+check-fdmem-bound: all
+	$(msg) CHECK "fdmem allocation-bound premises"
+	$(Q)$(PYTHON) scripts/check-fdmem-bound.py --self-test
+	$(Q)$(PYTHON) tests/host/check-fdmem-bound.py --cc "$(CC)"
+	$(Q)$(PYTHON) tests/host/check-fdmem-allocation.py
+	$(Q)$(PYTHON) scripts/check-fdmem-bound.py --roottask "$(OUT)/servers/roottask/roottask" --autoconf "$(AUTOCONF_H)"
 
 # The private kernel-call argument structs roottask and the kernel both define
 # must agree; compared in the debug info, so it needs a gdb with Python.

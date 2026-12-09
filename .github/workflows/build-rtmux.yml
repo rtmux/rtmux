@@ -103,7 +103,7 @@ jobs:
                check-rcu-sched check-cap-v1 \
                check-trace-export check-event-contract \
                check-fu740-smoke-scripts check-mkusr driver-gate \
-               check-kcall-layouts check-config-rebuild
+               check-kcall-layouts check-fdmem-bound check-config-rebuild
 
       # Alone, not in the parallel list above: it touches shared headers, and a
       # target compiling at the same moment would see them rebuild.

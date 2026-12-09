@@ -57,8 +57,10 @@ is a global stock maximum.
   allocator and vector assumptions justified. It may not be attainable. The
   65,534 vector slots give at most 22 nodes per AVL path. The ceiling of 8,192
   objects for the default 2 MiB RV64 heap depends on a 248-byte object in a
-  256-byte block; the build enforces only a 255-byte maximum object size.
-  Under these assumptions 18 bounds nodes per search. Neither figure is a
+  256-byte block; the ordinary build enforces only a 255-byte maximum object
+  size. `check-fdmem-bound` checks the documented RV64 sizes and selected
+  allocator premises separately; routing and occupancy still require independent
+  evidence. Under these assumptions 18 bounds nodes per search. Neither figure is a
   measured maximum or a time bound; 32 is the broader regression threshold.
 * An **attained maximum** M(C,W) is a witnessed peak in a fully specified domain
   plus an independently reviewed proof that every state in that same domain
