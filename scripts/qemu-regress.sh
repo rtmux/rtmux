@@ -4189,6 +4189,31 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  send_skips_woken_notification_receiver drain woken[[:space:]]*$' \
             '^  PASS  send_skips_woken_notification_receiver[[:space:]]*$' \
             '^  PASS  send_skips_woken_notification_receiver replied[[:space:]]*$' \
+            '^  PASS  claimed notification interrupt met the claim[[:space:]]*$' \
+            '^  PASS  claimed notification interrupt keeps the delivery[[:space:]]*$' \
+            '^  PASS  claimed notification interrupt leaves the next wait[[:space:]]*$' \
+            '^  PASS  claimed disconnect notice interrupt met the claim[[:space:]]*$' \
+            '^  PASS  claimed disconnect notice interrupt keeps the delivery[[:space:]]*$' \
+            '^  PASS  claimed disconnect notice interrupt leaves the next wait[[:space:]]*$' \
+            '^  PASS  claimed notification cancel met the claim[[:space:]]*$' \
+            '^  PASS  claimed notification cancel keeps the delivery[[:space:]]*$' \
+            '^  PASS  claimed notification cancel is acted on[[:space:]]*$' \
+            '^  PASS  claimed disconnect notice cancel met the claim[[:space:]]*$' \
+            '^  PASS  claimed disconnect notice cancel keeps the delivery[[:space:]]*$' \
+            '^  PASS  claimed disconnect notice cancel is acted on[[:space:]]*$' \
+            '^  PASS  claimed notification kill met the claim[[:space:]]*$' \
+            '^  PASS  claimed notification kill is acted on[[:space:]]*$' \
+            '^  PASS  claimed disconnect notice kill met the claim[[:space:]]*$' \
+            '^  PASS  claimed disconnect notice kill is acted on[[:space:]]*$' \
+            '^  PASS  claimed faulting notification interrupt met the claim[[:space:]]*$' \
+            '^  PASS  claimed faulting notification interrupt keeps the delivery[[:space:]]*$' \
+            '^  PASS  claimed faulting notification interrupt leaves the next wait[[:space:]]*$' \
+            '^  PASS  claimed faulting disconnect notice interrupt met the claim[[:space:]]*$' \
+            '^  PASS  claimed faulting disconnect notice interrupt keeps the delivery[[:space:]]*$' \
+            '^  PASS  claimed faulting disconnect notice interrupt leaves the next wait[[:space:]]*$' \
+            '^  PASS  seen_ready_thread_parks met the receive[[:space:]]*$' \
+            '^  PASS  seen_ready_thread_parks[[:space:]]*$' \
+            '^  PASS  seen_ready_thread_parks receives afterwards[[:space:]]*$' \
             '^  PASS  long_send_destroyed_midway[[:space:]]*$' \
             '^  PASS  long_send_destroyed_midway ended within the hold[[:space:]]*$' \
             '^  PASS  long_send_destroyed_midway destroyed[[:space:]]*$' \
@@ -4415,10 +4440,18 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^revoke-stress: unrelated-ipc samples=' || return 1
     fi
 
+    if [ "$MODE" = "lock-debug" ]; then
+        require_log_patterns "$log" "timed receive faults under lock ranks" \
+            '^lock-rank-stress: timed receive fault from a send ok[[:space:]]*$' \
+            '^lock-rank-stress: timed receive fault from a detach ok[[:space:]]*$' || return 1
+    fi
+
     if [ "$MODE" = "smp-invariants" ]; then
         require_log_patterns_in_order "$log" "SMP invariant smoke" \
             '^lock-rank-stress: AB_workers=' \
             '^lock-rank-stress: malloc threads=4 .* held=0 ok[[:space:]]*$' \
+            '^lock-rank-stress: timed receive fault from a send ok[[:space:]]*$' \
+            '^lock-rank-stress: timed receive fault from a detach ok[[:space:]]*$' \
             '^rcu-lookup-measure: measure-overhead samples=100 ' \
             '^revoke-stress: PASS[[:space:]]*$' \
             '^preempt-latency: (PASS|AUDIT-REQUIRED) ' \

@@ -3331,24 +3331,10 @@ int kdecl ksys_msg_sendnotification(thread_t *act,
             }
 
 
-            SETKSTATUS(thp, 0);
-
-            if (status)
-                kcall_err(thp, EFAULT);
-            else
+            if (!status)
                 msg_notification_received(thp, 0, 0, 0); /* no rcvid in it */
 
-            /* Unlink receive thread from the receive queue and ready it. Queue
-             * mutation under chp->lock
-             */
-            kspinlock_lock(&chp->lock);
-            LINKPRIL_REM(thp);
-            RECEIVER_TAKEN(thp);
-#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
-            atomic_clr((volatile unsigned *) &thp->internal_flags,
-                       RTMUX_ITF_MSG_DELIVERY);
-#endif
-            kspinlock_unlock(&chp->lock);
+            notification_receive_done(chp, thp, status);
 
             notification_lend(thp, chp, prio);
 

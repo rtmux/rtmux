@@ -1674,16 +1674,14 @@ reread_state:
     switch (seen) {
     case STATE_READY:
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
-        if (thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) {
-            /* this means that the chanel has been destroyed, put the thread in
-             * ready queue
-             */
-            if (TYPE_MASK(thp->type) == TYPE_VTHREAD) {
-                thp->state = STATE_STOPPED;
-                snap_time(&thp->timestamp_last_block, 0);
-            } else {
-                ready(thp);
-            }
+        /* A ready thread needs no wake, and one that has blocked since the
+         * state was read must be left on its queue: only a soul is settled.
+         */
+        inject_force_ready_seen_ready(thp);
+        if ((thp->internal_flags & RTMUX_ITF_MSG_FORCE_RDY) &&
+            TYPE_MASK(thp->type) == TYPE_VTHREAD) {
+            thp->state = STATE_STOPPED;
+            snap_time(&thp->timestamp_last_block, 0);
         }
 #endif
         /* fall through */

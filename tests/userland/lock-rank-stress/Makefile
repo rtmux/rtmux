@@ -1,12 +1,14 @@
 #
-# SMP lock-order stress probe, and the allocator lock across backing requests.
+# SMP lock-order stress probe, the allocator lock across backing requests, and
+# timed receives that fault.
 #
 
 include ../../../mk/def.mk
 include ../../../userland/lib/common.mk
 
 PROG = $(BUILD_BASE)/lock-rank-stress
-OBJS = $(OBJDIR)/stress.o $(OBJDIR)/tickets.o $(OBJDIR)/malloc.o
+OBJS = $(OBJDIR)/stress.o $(OBJDIR)/tickets.o $(OBJDIR)/malloc.o \
+       $(OBJDIR)/notify.o
 CPPFLAGS += -I../../../arch/riscv/include
 
 all: $(PROG)
