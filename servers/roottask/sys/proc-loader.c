@@ -956,8 +956,12 @@ static void loader_debug_fault(const char *path)
     static const char tag[] = "rtmux-loader-fault";
     size_t len = strlen(path);
 
-    if (len >= sizeof tag - 1 && !strcmp(path + len - (sizeof tag - 1), tag))
-        *(volatile int *) (uintptr_t) 16 = 0;
+    if (len >= sizeof tag - 1 && !strcmp(path + len - (sizeof tag - 1), tag)) {
+        /* Read the address at run time: gcc warns about a constant one. */
+        volatile uintptr_t bad = 16;
+
+        *(volatile int *) bad = 0;
+    }
 }
 #else
 #define loader_debug_fault(path) ((void) 0)
