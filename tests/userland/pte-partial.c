@@ -3548,8 +3548,36 @@ out:
     msf_stop(&f);
 }
 
+/* The page-table holds of the dirty-page calls, from the kernel's counters
+ * (CONFIG_INSTRUMENTATION only: the control returns ENOTSUP without them). The
+ * msync and munmap cases of the group they follow run the clean, peek and
+ * tracked unmap calls; a tracked unmap counts under the unmap kind. Nothing
+ * here limits a hold, it prints them, and checks that no call covered more
+ * than one 2 MiB region.
+ */
+static void ptp_dirty_span_report(const struct _pte_span_stats *s)
+{
+    printf("  INFO  pte-partial page-table holds: calls=%llu longest_len=%llu "
+           "clean_calls=%llu clean_max_ns=%llu peek_calls=%llu "
+           "peek_max_ns=%llu unmap_calls=%llu unmap_max_ns=%llu\n",
+           (unsigned long long) s->count, (unsigned long long) s->longest_len,
+           (unsigned long long) s->op_count[_PTE_SPAN_CLEAN],
+           (unsigned long long) s->op_max_ns[_PTE_SPAN_CLEAN],
+           (unsigned long long) s->op_count[_PTE_SPAN_PEEK],
+           (unsigned long long) s->op_max_ns[_PTE_SPAN_PEEK],
+           (unsigned long long) s->op_count[_PTE_SPAN_UNMAP],
+           (unsigned long long) s->op_max_ns[_PTE_SPAN_UNMAP]);
+    check(s->count > 0 && s->longest_len <= ((uint64_t) 2 << 20),
+          "no page-table call of the msync group covered more than 2 MiB",
+          s->count ? "a call covered more than one 2 MiB region"
+                   : "the group made no counted page-table call");
+}
+
 static void ptp_msync_failures(void)
 {
+    struct _pte_span_stats span = {.reset = 1};
+    bool counted = thread_ctl(RTMUX_TCTL_PTE_SPAN, &span) != -1;
+
     ptp_msync_failure("map", ENOMEM, "msync keeps a page it could not map");
     ptp_msync_failure("write", EIO, "msync keeps a page whose write failed");
     ptp_msync_failure("short", ENOSPC,
@@ -3647,6 +3675,9 @@ static void ptp_msync_failures(void)
     ptp_mmap_old_size(false, "an mmap's old size erases no store");
     ptp_mmap_old_size(true, "an mmap's old size erases no collected store");
     ptp_truncate_over_pending_store();
+    span.reset = 0;
+    if (counted && thread_ctl(RTMUX_TCTL_PTE_SPAN, &span) != -1)
+        ptp_dirty_span_report(&span);
 }
 
 /* A physical-address query of a page that must be initialized first (here a

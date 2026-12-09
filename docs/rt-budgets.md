@@ -1029,8 +1029,11 @@ Roottask now issues one call per 2 MiB region (`PTE_OP_PREEMPT` in
 `servers/roottask/mem/mm-pte.c`) and the kernel refuses a call that crosses one
 (`kernel/ext/manipulate.c`), so one hold covers at most 512 leaf entries. The
 page tables a call needs are counted under the lock, allocated with it dropped,
-and installed under it; the count is a hold of its own (PREALLOC). A change
-that needs a remote flush targets only the harts running the address space.
+and installed under it. A count that requires allocation has its own timed
+hold, charged to the operation that requested the tables. PREALLOC also has
+a separate operation counter. Outside a load, a successful MAP into empty
+user slots takes a local fence. Changes to valid entries in that address
+space flush the harts running it before the call returns.
 
 A shared file mapping adds three calls to this: `PTE_OP_CLEAN`, `PTE_OP_PEEK`
 and the unmap with `PTE_OP_TRACK`, which read the dirty bits of at most 64 pages
@@ -1043,14 +1046,45 @@ A hart that sets the bit itself (Svadu) takes no fault. Under Svade a thread
 that must not take the fault stores to its pages once before its deadline-bound
 work starts, or maps the file without `MAP_SHARED` write access.
 
-Under `CONFIG_INSTRUMENTATION` the kernel times every hold by operation and
-`/bin/pte-span` reads the maxima through `RTMUX_TCTL_PTE_SPAN` in the rt-check
-sequence: five rounds of mapping and unmapping 64 MiB of anonymous memory while
-a thread above it sleeps 1 ms at a time and records how late it wakes. The
-probe fails if any call covered more than 2 MiB or a round mapped less than
-64 MiB; `scripts/rt-trace-budget.py --pte-span-log` checks the verdict line
-again before it writes the blocks below. On a kernel without the counters the
-probe prints SKIP.
+The system-wide span counts these calls under their own kinds: `PTE_OP_CLEAN`
+and `PTE_OP_PEEK` each have a counter and a longest hold, and a tracked unmap
+counts under the unmap kind and in the range probe's unmap coverage. Each is at
+most 64 pages, so the 2 MiB check covers them too. The 64 MiB probe maps no
+file, so these calls are not part of its wake measurement; the msync cases of
+`/bin/pte-partial` run them, and on an instrumented kernel print their counts
+and longest holds (the `pte-partial page-table holds` line). One four-hart QEMU
+boot on a loaded host, over the msync group (11,846 page-table calls, none over
+2 MiB), counted 169 clean calls with a longest hold of 361.0 microseconds, 142
+peek calls with 131.5 microseconds, and 3,953 unmaps, tracked ones included,
+with 53.2 microseconds. These are TCG figures from one boot and no budget is
+asserted. The snapshots
+(`RTMUX_TCTL_PTE_SPAN` and `RTMUX_TCTL_PTE_RANGE`) take `as_slock` themselves
+and their holds are not recorded either. A call that fails to reserve tables
+notes its failure after it takes the lock again, so a snapshot taken between
+the failure and that note can still see a run as complete. The probe assumes the armed range is touched
+only by the workload under test: a call that completed before the arm, or one
+refused before it reached the lock (a missing `PTE_OP_PREEMPT`, a range across
+a 2 MiB boundary), is not seen and leaves a complete run standing. A call that
+began before the arm and takes the lock after it ends the run of its kind.
+
+In the instrumented rt-check suite, `/bin/pte-span` maps, locks, touches
+and unmaps five distinct 64 MiB ranges. For each round,
+`RTMUX_TCTL_PTE_RANGE` records contiguous MAP and UNMAP coverage in the
+process address space, the largest call, and table-reservation holds.
+The global `RTMUX_TCTL_PTE_SPAN` sample also checks the system-wide 2 MiB
+call limit. A higher-priority FIFO thread sleeps against absolute 1 ms
+deadlines. At least one wake over the rounds must have userspace clock reads
+that fall within the measured MAP span, which shows that the waker ran during
+a mapping; one round alone need not, since a mapping can be over inside one
+period of the waker (a CI run had two of five rounds with none, at a lateness
+of 0.5 ms). These reads do not show that a timer was pending at the
+deadline, since a sleep submitted late returns at once. The queued-timer
+trace below checks that separately. The maximum lateness over intervals
+overlapping the MAP syscall must stay within 30 ms. The guest reports
+SKIP on a kernel without instrumentation. The runner requires the final
+invocation's scoped rounds, totals and PASS. The standalone exporter
+also reads historical combined MAP/UNMAP reports under their original
+classes.
 
 The waker is not pinned, and pinning the probe would not place the holds:
 roottask issues the calls from its own threads. On more than one hart the waker
@@ -1062,12 +1096,50 @@ Measured with rt-check-instr at CPUS=4 on a local host running other guests
 (load average 37 to 43): the longest MAP hold was 39.6 us and the longest
 UNMAP hold 110.6 us over 160 calls each, every call 2 MiB at most. A second
 run under heavier load (load average 47) gave 554.9 us and 61.5 us. The
-waker's lateness, 14.1 ms and 29.6 ms, is more than fifty times the longest
-hold of its run and tracks the host load rather than the holds. The tree before this change
-has no counters, so there is no before figure; its one hold per range grew
-with the range. These are QEMU TCG figures and no `budget-ns` is asserted.
-No PREALLOC hold was recorded: the probe's tables survive from its first
-round, so no call needed a new one.
+waker's maximum lateness was 14.1 ms and 29.6 ms across the combined MAP
+and UNMAP phases. These runs measured different host loads and do not
+isolate the cause of either maximum. The historical blocks below report
+QEMU TCG measurements. The hold timer starts before lock acquisition and
+ends at the accounting sample before unlock, so it includes spin time and
+omits the tail of the critical section. The archived fixture retained only
+maxima. Each historical `p99-ns` field repeats the corresponding maximum
+as an upper bound. PREALLOC recorded zero calls, and the original kernel
+recorded no per-hold measurements.
+
+The acceptance criterion is a maximum wake lateness of 30 ms during the
+entire 64 MiB MAP syscall. A separate diagnostic build traced one round
+on each of three four-hart boots. Each round recorded 32 MAP calls, 32
+UNMAP calls and 32 table-reservation holds, covering at most 2 MiB
+apiece. After the mapping workload, the
+diagnostic also sampled an equal-duration idle control on the same boot.
+The table counts wake intervals from deadline to observation that
+overlapped the indicated measurement window.
+
+| Boot | MAP intervals over 30 ms / observed | MAP maximum (ms) | Idle intervals over 30 ms / observed | Idle maximum (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 1 / 4,201 | 38.9533 | 3 / 3,029 | 98.7332 |
+| 2 | 2 / 3,180 | 79.3664 | 2 / 2,935 | 43.2163 |
+| 3 | 11 / 3,720 | 104.0002 | 3 / 4,246 | 61.4982 |
+
+All three MAP runs exceeded the criterion. On boot 3, 103.7126 ms of
+the worst interval elapsed between the deadline and timer expiry on hart
+0. Across host reads spanning 95.42 ms of that stage, the run-queue wait
+counter of that hart's QEMU thread rose by 76.19 ms. Linux can post at
+dispatch a wait that began earlier, so the delta shows host contention
+without apportioning the guest delay. The idle controls also exceeded
+30 ms on every boot. The quiet-host measurement remains outstanding.
+
+A second diagnostic on revision `10f6c054` recorded software timer
+insertion under the timer-wheel lock and matched each sleep deadline
+to expiry, READY, the user-return boundary and the userspace clock read.
+Three fresh four-hart boots ran one 64 MiB MAP each. Their maximum lateness
+over the whole MAP call was 4.2598, 5.6514 and 2.7295 ms across 764, 879
+and 805 overlapping observations. All three met 30 ms. Within the span
+from first to last MAP chunk, 3, 4 and 4 observations respectively had
+a timer already queued by its deadline and all subsequent stages inside
+the span. Those measurements establish that the FIFO waker ran during
+the mapped workload. They do not locate a wake within a particular lock
+hold. The paired idle maxima were 3.8884, 0.8884 and 2.7816 ms.
 
 ```rt-budget
 class: pte span, as_slock hold of one MAP call, 64 MiB mmap
@@ -1109,6 +1181,41 @@ samples: 9437
 max-ns: 14103300
 p99-ns: 14103300
 histogram-artifact: build/lkl-logs/rt-check-instr-1.log.pte-span.rt-budget.md
+```
+
+The scoped probe in the four-hart rt-check-instr run on `10f6c054`
+with the scoped measurement changes covered 320 MiB over five MAPs.
+The table-reservation samples and whole-MAP wake measurements follow.
+
+```rt-budget
+class: pte span, table reserve count under as_slock
+command: CPUS=4 scripts/qemu-regress.sh --mode rt-check-instr --timeout 2400 --keep-logs
+config-hash: sha256:e5ed68c8be86530e33198a242ec7f41eddf64b167dea5586da0f192765e084fa
+target: QEMU 11.0.0 virt, four harts, 1280 MiB, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 10f6c054 plus scoped PTE measurement
+samples: 160
+max-ns: 107900
+p99-ns: 107900
+p99-method: upper bound from the observed maximum
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log
+```
+
+```rt-budget
+class: pte span, 1 ms FIFO waker lateness during 64 MiB mmap
+command: CPUS=4 scripts/qemu-regress.sh --mode rt-check-instr --timeout 2400 --keep-logs
+config-hash: sha256:e5ed68c8be86530e33198a242ec7f41eddf64b167dea5586da0f192765e084fa
+target: QEMU 11.0.0 virt, four harts, 1280 MiB, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 10f6c054 plus scoped PTE measurement
+samples: 5337
+max-ns: 7077700
+p99-ns: 7077700
+p99-method: upper bound from the observed maximum
+budget-ns: 30000000
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log
 ```
 
 The pending-send lend (`channel_lend_pending`, run when a message send or a

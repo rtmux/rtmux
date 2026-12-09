@@ -353,27 +353,47 @@ if "${PYTHON:-python3}" "$root/scripts/rt-budgets-check.py" "$tmp/over.md" >/dev
 fi
 "${PYTHON:-python3}" "$root/scripts/rt-budgets-check.py" --schema-only "$tmp/over.md"
 
-# pte-span: one block per kind of call it saw, timer-only, p99 the maximum (the
-# probe keeps maxima); a call over 2 MiB, a loosened limit or a map that did
-# not cover 64 MiB a round, no wake, or a run without its PASS line yields no
-# blocks.
-PTE_OK="pte-span: rounds=2 map_calls=64 map_bytes=134217728 map_max_ns=9000 unmap_calls=64 unmap_max_ns=7000 prealloc_calls=0 prealloc_max_ns=0 longest_len=2097152 limit_len=2097152 wakes=300 wake_late_max_ns=40000"
-printf '%s\npte-span: PASS\n' "$PTE_OK" >"$tmp/pte.log"
+# Validate both scoped rounds and their totals. UNMAP wakes cannot satisfy MAP.
+pte_round="start=134217728 map_next=201326592 unmap_next=201326592 map_calls=32 map_max_ns=9000 unmap_calls=32 unmap_max_ns=7000 reserve_holds=32 reserve_max_ns=600 reserve_max_len=2097152 longest_len=2097152 map_deadlines=150 map_wakes_inside=2 map_wake_max_ns=40000 unmap_deadlines=20 unmap_wake_max_ns=60000"
+cat >"$tmp/pte.log" <<EOF
+pte-span: round=0 $pte_round
+pte-span: round=1 $pte_round
+pte-span: system_calls=128 longest_len=2097152 max_op=1 max_len=2097152 max_ns=9000 explicit_prealloc_calls=0 explicit_prealloc_max_ns=0
+pte-span: rounds=2 map_calls=64 map_bytes=134217728 map_max_ns=9000 unmap_calls=64 unmap_max_ns=7000 reserve_holds=64 reserve_max_ns=600 reserve_max_len=2097152 longest_len=2097152 limit_len=2097152 map_deadlines=300 map_wakes_inside=4 map_wake_max_ns=40000 budget_ns=30000000
+pte-span: PASS
+EOF
 # shellcheck disable=SC2086
 "${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" --pte-span-log "$tmp/pte.log" $COMMON \
     >"$tmp/pte.md"
 "${PYTHON:-python3}" "$root/scripts/rt-budgets-check.py" "$tmp/pte.md"
-test "$(grep -c '^```rt-budget$' "$tmp/pte.md")" = 3
+test "$(grep -c '^```rt-budget$' "$tmp/pte.md")" = 4
+grep -q '^budget-ns: 30000000$' "$tmp/pte.md"
 test "$(grep -A11 'class: pte span, as_slock hold of one MAP call, 64 MiB mmap' "$tmp/pte.md" |
         grep -E '^(platform|samples|p99-ns|max-ns): ' | tr '\n' ' ')" = \
     "platform: qemu-only PB-TIMER-RDTIME samples: 64 max-ns: 9000 p99-ns: 9000 "
-for bad in "s/longest_len=2097152/longest_len=2101248/" \
+# Serial whitespace and measured sub-tick holds are valid.
+sed -e 's/map_max_ns=[0-9]*/map_max_ns=0/g' -e 's/reserve_max_ns=[0-9]*/reserve_max_ns=0/g' \
+    "$tmp/pte.log" | awk '{printf "%s  \r\n", $0}' >"$tmp/pte-zero.log"
+# shellcheck disable=SC2086
+"${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" --pte-span-log "$tmp/pte-zero.log" $COMMON \
+    >"$tmp/pte-zero.md"
+"${PYTHON:-python3}" "$root/scripts/rt-budgets-check.py" "$tmp/pte-zero.md"
+for bad in "/system_calls=/d" \
+           "/system_calls=/s/longest_len=2097152/longest_len=4194304/" \
+           "s/longest_len=2097152/longest_len=2101248/" \
            "s/limit_len=2097152/limit_len=4194304/" \
            "s/map_bytes=134217728/map_bytes=134213632/" \
+           "1s/map_next=201326592/map_next=201322496/" \
+           "1s/map_wakes_inside=2/map_wakes_inside=0/" \
+           "s/map_wakes_inside=[0-9]*/map_wakes_inside=0/" \
+           "s/map_wake_max_ns=40000/map_wake_max_ns=30000001/" \
+           "s/budget_ns=30000000/budget_ns=40000000/" \
+           "s/reserve_holds=[0-9]*/reserve_holds=0/" \
+           "s/reserve_max_len=2097152/reserve_max_len=4194304/" \
            "s/unmap_calls=64/unmap_calls=0/" \
-           "s/wakes=300/wakes=0/" \
-           "s/^pte-span: PASS$/pte-span: FAIL a call covered more than 2 MiB/"; do
-    printf '%s\npte-span: PASS\n' "$PTE_OK" | sed "$bad" >"$tmp/pte-bad.log"
+           "1d" \
+           "s/^pte-span: PASS$/pte-span: FAIL/"; do
+    sed "$bad" "$tmp/pte.log" >"$tmp/pte-bad.log"
     # shellcheck disable=SC2086
     if "${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" --pte-span-log "$tmp/pte-bad.log" \
         $COMMON >/dev/null 2>&1; then
@@ -381,5 +401,61 @@ for bad in "s/longest_len=2097152/longest_len=2101248/" \
         exit 1
     fi
 done
+
+# An archived combined wake maximum can be exported, but only scoped MAP
+# samples carry a wake budget for the current rt-check-instr runner.
+legacy="pte-span: rounds=2 map_calls=64 map_bytes=134217728 map_max_ns=9000 unmap_calls=64 unmap_max_ns=7000 prealloc_calls=1 prealloc_max_ns=150 longest_len=2097152 limit_len=2097152 wakes=300 wake_late_max_ns=50000000"
+printf '%s\npte-span: PASS\n' "$legacy" >"$tmp/legacy.log"
+pte_export() {
+    # shellcheck disable=SC2086
+    "${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" --pte-span-log "$@" $COMMON
+}
+pte_export "$tmp/legacy.log" >"$tmp/legacy.md"
+"${PYTHON:-python3}" "$root/scripts/rt-budgets-check.py" "$tmp/legacy.md"
+grep -Fxq 'class: pte span, as_slock hold of one PREALLOC call' "$tmp/legacy.md"
+grep -Fxq 'class: pte span, 1 ms waker lateness over a 64 MiB mmap, munmap' "$tmp/legacy.md"
+if grep -q '^budget-ns:' "$tmp/legacy.md"; then exit 1; fi
+if pte_export "$tmp/legacy.log" --require-scoped-pte >"$tmp/rejected.md" 2>"$tmp/err"; then exit 1; fi
+test ! -s "$tmp/rejected.md"
+grep -q 'cannot satisfy the scoped MAP gate' "$tmp/err"
+for last in 'RTMux rt-check: pte-span' 'pte-span: round=0 truncated' \
+            'pte-span: phase=map round=0' 'pte-span: SKIP counters unavailable' \
+            'pte-span: FAIL round=0' 'pte-span:'; do
+    { cat "$tmp/pte.log"; echo "$last"; } >"$tmp/stale.log"
+    if pte_export "$tmp/stale.log" >"$tmp/rejected.md" 2>"$tmp/err"; then
+        echo "rt-trace-budget-test: accepted a stale PASS before $last" >&2
+        exit 1
+    fi
+    test ! -s "$tmp/rejected.md"
+done
+{ cat "$tmp/legacy.log"; echo 'pte-span: round=0 truncated'; cat "$tmp/pte.log"; } >"$tmp/retry.log"
+pte_export "$tmp/retry.log" >"$tmp/retry.md"
+# Histogram paths identify the two inputs; every other field must agree.
+sed '/^histogram-artifact:/d' "$tmp/retry.md" >"$tmp/retry-fields"
+sed '/^histogram-artifact:/d' "$tmp/pte.md" >"$tmp/pte-fields"
+cmp "$tmp/retry-fields" "$tmp/pte-fields"
+
+# Short standalone captures still export. The standard runner needs five
+# complete, disjoint ranges regardless of what the totals line claims.
+if pte_export "$tmp/pte.log" --require-scoped-pte >"$tmp/rejected.md" 2>"$tmp/err"; then exit 1; fi
+grep -q 'requires five complete MAP rounds' "$tmp/err"
+{
+    for n in 0 1 2 3 4; do
+        start=$((134217728 + n * 67108864))
+        end=$((start + 67108864))
+        echo "pte-span: round=$n $pte_round" |
+            sed "s/start=134217728/start=$start/;s/next=201326592/next=$end/g"
+    done
+    cat <<'EOF'
+pte-span: system_calls=320 longest_len=2097152 max_op=1 max_len=2097152 max_ns=9000 explicit_prealloc_calls=0 explicit_prealloc_max_ns=0
+pte-span: rounds=5 map_calls=160 map_bytes=335544320 map_max_ns=9000 unmap_calls=160 unmap_max_ns=7000 reserve_holds=160 reserve_max_ns=600 reserve_max_len=2097152 longest_len=2097152 limit_len=2097152 map_deadlines=750 map_wakes_inside=10 map_wake_max_ns=40000 budget_ns=30000000
+pte-span: PASS
+EOF
+} >"$tmp/standard.log"
+pte_export "$tmp/standard.log" --require-scoped-pte >"$tmp/standard.md"
+sed '2s/start=201326592/start=134217728/;2s/next=268435456/next=201326592/g' "$tmp/standard.log" >"$tmp/overlap.log"
+if pte_export "$tmp/overlap.log" --require-scoped-pte >"$tmp/rejected.md" 2>"$tmp/err"; then exit 1; fi
+test ! -s "$tmp/rejected.md"
+grep -q 'MAP ranges overlap' "$tmp/err"
 
 echo "rt-trace-budget-test: PASS"

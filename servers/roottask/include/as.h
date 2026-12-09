@@ -9,6 +9,9 @@
 #define _ROOTTASK_AS_H
 
 #include "mm-internal.h"
+#if defined(CONFIG_INSTRUMENTATION)
+#include <sys/rtmux-core.h>
+#endif
 
 /* Address-space data structures */
 
@@ -104,6 +107,9 @@ struct mm_as {
      */
     unsigned load_inflight;
     unsigned load_settling;
+#if defined(CONFIG_INSTRUMENTATION)
+    struct _pte_range_stats pte_range; /* as_slock; durations stored in ticks */
+#endif
 };
 
 

@@ -28,9 +28,9 @@ void cpu_pte_reserve_use(struct pte_reserve *rs);
 unsigned cpu_pte_tables_needed(const struct mm_pte_manipulate *data);
 
 /* How long each call held as_slock, under CONFIG_INSTRUMENTATION: read and
- * reset through RTMUX_TCTL_PTE_SPAN. Updated lock-free by any hart, so the op
- * and length kept with the longest hold may come from another call that raced
- * it to the maximum.
+ * reset through RTMUX_TCTL_PTE_SPAN. The counters are global to every address
+ * space and updated atomically; the snapshot takes as_slock so that one call's
+ * count, bytes and time land together.
  */
 #if defined(CONFIG_INSTRUMENTATION)
 static uint64_t span_count, span_bytes, span_map_bytes, span_longest;
@@ -57,6 +57,8 @@ static unsigned span_kind(unsigned op)
     return (op & PTE_OP_MAP)        ? _PTE_SPAN_MAP
            : (op & PTE_OP_UNMAP)    ? _PTE_SPAN_UNMAP
            : (op & PTE_OP_PREALLOC) ? _PTE_SPAN_PREALLOC
+           : (op & PTE_OP_CLEAN)    ? _PTE_SPAN_CLEAN
+           : (op & PTE_OP_PEEK)     ? _PTE_SPAN_PEEK
                                     : _PTE_SPAN_OTHER;
 }
 
@@ -90,6 +92,107 @@ static void pte_span_note(uint64_t t0,
     __atomic_fetch_add(&span_count, 1, __ATOMIC_RELEASE);
 }
 
+/* Called under as_slock, after the hold's end sample: the system-wide hold
+ * maxima omit this bookkeeping. began is when the call started, before its
+ * first hold; t0 is the start of this hold. Only complete, successful, in-order
+ * calls advance coverage. A gap, overlap or partial call invalidates the
+ * frontier. No page walk or allocation here. The end time is read after the
+ * bookkeeping, so a recorded hold omits only its own maximum update and the
+ * unlock.
+ */
+static void pte_range_note(address_t *adp,
+                           uintptr_t start,
+                           uintptr_t end,
+                           unsigned op,
+                           uint64_t began,
+                           uint64_t t0,
+                           bool reserve,
+                           bool complete)
+{
+    if (!adp || end < start)
+        return;
+    struct _pte_range_stats *s = &adp->pte_range;
+    if (!s->length || end < s->start || start >= s->start + s->length)
+        return;
+
+    /* Began at or before the arm tick (the clock is coarse): leave it out, so
+     * the frontier stops at the gap and a later in-order call cannot revive it.
+     */
+    if (began <= s->arm_tick) {
+        if (op & PTE_OP_MAP)
+            s->map.next = 0;
+        else if (op & PTE_OP_UNMAP)
+            s->unmap.next = 0;
+        return;
+    }
+
+    uint64_t len = end - start + 1;
+    if (len > s->longest_len)
+        s->longest_len = len;
+    if (!(op & (PTE_OP_MAP | PTE_OP_UNMAP)))
+        return;
+    struct _pte_range_op *sample = op & PTE_OP_MAP ? &s->map : &s->unmap;
+    if (start < s->start || end >= s->start + s->length) {
+        sample->next = 0;
+        return;
+    }
+    if (reserve) {
+        if (!(op & PTE_OP_MAP))
+            return;
+        s->reserve_holds++;
+        if (len > s->reserve_max_len)
+            s->reserve_max_len = len;
+        uint64_t ticks = cpu_clock_ticks() - t0;
+        if (ticks > s->reserve_max_ns)
+            s->reserve_max_ns = ticks;
+        return;
+    }
+    if (!complete) {
+        sample->next = 0;
+        return;
+    }
+    if (sample->calls++ == 0)
+        sample->first_tick = t0;
+    if (start == sample->next)
+        sample->next = end + 1;
+    else
+        sample->next = 0; /* sticky gap, overlap or failure */
+    sample->last_tick = cpu_clock_ticks();
+    if (sample->last_tick - t0 > sample->max_ns)
+        sample->max_ns = sample->last_tick - t0;
+}
+
+int pte_range_snapshot(process_t *prp, struct _pte_range_stats *out)
+{
+    if (out->arm && (!out->start || out->start > UINTPTR_MAX || !out->length ||
+                     out->length > UINTPTR_MAX - out->start))
+        return EINVAL;
+    kspinlock_lock(&as_slock);
+    address_t *adp = prp->memory;
+    if (!adp) {
+        kspinlock_unlock(&as_slock);
+        return EINVAL;
+    }
+    if (out->arm) {
+        adp->pte_range = (struct _pte_range_stats) {
+            .start = out->start,
+            .length = out->length,
+            .arm_tick = cpu_clock_ticks(),
+            .map.next = out->start,
+            .unmap.next = out->start,
+        };
+    }
+    *out = adp->pte_range;
+    kspinlock_unlock(&as_slock);
+    uint64_t cps = qtimeptr->cycles_per_sec;
+    if (!cps)
+        return EINVAL;
+    out->map.max_ns = cycles_to_ns(out->map.max_ns, cps);
+    out->unmap.max_ns = cycles_to_ns(out->unmap.max_ns, cps);
+    out->reserve_max_ns = cycles_to_ns(out->reserve_max_ns, cps);
+    return EOK;
+}
+
 static uint64_t span_take(uint64_t *v, int reset)
 {
     return reset ? __atomic_exchange_n(v, 0, __ATOMIC_ACQ_REL)
@@ -121,6 +224,16 @@ int pte_span_snapshot(struct _pte_span_stats *out, int reset)
     return EOK;
 }
 #else
+#define pte_range_note(adp, start, end, op, began, t0, reserve, complete) \
+    ((void) (began))
+
+int pte_range_snapshot(process_t *prp, struct _pte_range_stats *out)
+{
+    (void) prp;
+    (void) out;
+    return ENOTSUP;
+}
+
 static inline uint64_t pte_span_begin(void)
 {
     return 0;
@@ -280,7 +393,7 @@ void ksys_manipulate(void *data)
     unsigned flush_pending, need;
     unsigned sent = 0;
     const uintptr_t start = manip->data.start;
-    uint64_t t0;
+    uint64_t t0, began;
     bool defer = false, joined = false;
     int r;
 
@@ -302,6 +415,7 @@ void ksys_manipulate(void *data)
      * only installed under as_slock. The count is made under the lock; when
      * another call changed the tables since, take more and count again.
      */
+    began = pte_span_begin();
     for (;;) {
         /* Timed from before the lock: it turns interrupts off before it spins,
          * so the wait for it is off time too.
@@ -312,10 +426,22 @@ void ksys_manipulate(void *data)
         if (need <= rs.n)
             break;
         pte_span_hold(t0, manip->data.op, 0); /* the count's hold */
+        pte_range_note(adp, start, manip->data.end, manip->data.op, began, t0,
+                       true, false);
         kspinlock_unlock(&as_slock);
         if (inject_pte_table_fail(adp, manip->data.op) ||
             !cpu_pte_reserve_fill(&rs, need)) {
             cpu_pte_reserve_drain(&rs);
+#if defined(CONFIG_INSTRUMENTATION)
+            /* The call failed: it breaks any contiguous coverage. This hold is
+             * a few stores on the already failing path, instrumentation only,
+             * and is not timed.
+             */
+            kspinlock_lock(&as_slock);
+            pte_range_note(adp, start, manip->data.end, manip->data.op, began,
+                           t0, false, false);
+            kspinlock_unlock(&as_slock);
+#endif
             SETKSTATUS(get_active_thread(get_cpunum()), ENOMEM);
             return;
         }
@@ -339,6 +465,8 @@ void ksys_manipulate(void *data)
         }
     }
     pte_span_note(t0, manip->data.op, start, manip->data.end);
+    pte_range_note(adp, start, manip->data.end, manip->data.op, began, t0,
+                   false, r == EOK && manip->mapped == manip->data.end + 1);
     kspinlock_unlock(&as_slock);
     cpu_pte_reserve_drain(&rs);
 
