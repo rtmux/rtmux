@@ -187,6 +187,15 @@ static const bootstrap_cap_grant_t bootstrap_cap_manifest[] = {
         .priv_caps = RTMUX_PRIV_CAP_IRQ,
         .flags = BOOTSTRAP_GRANT_STEADY_STATE,
     },
+    /* teardown-span attaches threads to PLIC sources no device drives to time
+     * the interrupt release of an exiting thread against a filled vector.
+     */
+    {
+        .server = "teardown-span",
+        .exec_path = "/bin/teardown-span",
+        .priv_caps = RTMUX_PRIV_CAP_IRQ,
+        .flags = BOOTSTRAP_GRANT_STEADY_STATE,
+    },
 };
 
 static int manifest_fail(const char **diag, const char *why, int error)

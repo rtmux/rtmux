@@ -903,11 +903,10 @@ rollback-threshold: a ratio above 1.2 between the boot set and 512 processes on 
 These are QEMU figures and the platform field says so. The interrupt-off budget
 on hardware for this phase is the Unmatched run through
 `scripts/fu740-irqoff-budget.sh`, which boots the same rt-check-instr sequence; it
-has not been run, so no hardware figure or `budget-ns` is asserted here. The
-interrupt-release phase is timed into the same counters but this probe does not
-attach interrupts, so its scaling rests on the list construction, not on a
-measured row. A gated channel handed to more than eight live processes still pays
-the full walk at destroy.
+has not been run, so no hardware figure or `budget-ns` is asserted here. A gated
+channel handed to more than eight live processes still pays the full walk at
+destroy. The interrupt-release phase has its own statistics set and its own
+case in the probe, below.
 
 ```rt-budget
 class: teardown span, gated-channel revoke, 11 processes
@@ -934,6 +933,77 @@ kernel-git-sha: 4fa3f1b plus this change
 samples: 31
 max-ns: 2200
 p99-ns: 2200
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.rt-budget.md
+```
+
+#### Interrupt release against the system's attachments
+
+`RTMUX_TCTL_TEARDOWN_SPAN` keeps one statistics set per phase, chosen by the
+`phase` field of `struct _teardown_span_stats` (`_TEARDOWN_SPAN_GATE_REVOKE`,
+`_TEARDOWN_SPAN_INTR_RELEASE`; an unknown phase is `EINVAL`), so a run of one
+phase no longer moves the other's count, sum, max or last. The interrupt-release
+span is the `interrupt_detach_owned` call of a thread exit in a process that has
+attached an interrupt.
+
+The probe's `interrupt_release_scale` case times a thread that attaches to one
+PLIC source and exits, as a sample, first with the boot set of attachments and
+then with a holder process keeping 256 more live. It takes sources from the
+QEMU `virt` device tree: virtio-mmio sit at 1-8, the UART at 10, the RTC at 11
+and PCIe INTx at 32-35, with `riscv,ndev` 95. Raw sources 36-43 are driven by no
+device and no in-tree user (the other IRQ fixtures use 20), and every attachment
+is `NO_UNMASK`, so none can fire. Eight sources can be shared, so the holder
+takes the full 32 per source (`INTR_LEVEL_ATTACH_MAX`) for 256 attachments; the
+timed thread uses source 44, because a full level admits no further attachment.
+The timed thread's own process holds one entry and the 256 sit on the holder's
+list, so only a release that walks the system's attachments, not its own, gets
+slower. `/bin/teardown-span` holds `RTMUX_PRIV_CAP_IRQ` in the boot manifest for
+this, which also covers its idle residents, being copies of the same image.
+
+A thread exit takes 13 to 30 us here, with outliers past 50 us, well above the gated-channel revoke,
+because the release ends with `intrevent_flush`, which waits for the other
+harts; its samples are therefore spread widely and a round median can move by a
+third between rounds. The gate compares the lowest round median at each fill and
+fails above 2.0 (`IRQ_RATIO_LIMIT_X1000`). The ratio over seven boots with
+`CPUS=4` (QEMU 11.0.2, 1280 MiB, bundled OpenSBI, the 256 held against none) was
+0.904, 0.983, 0.994, 1.021, 1.241, 1.248 and 1.362. As a negative control, a
+test-only walk of all of `interrupt_vector` at the top of
+`interrupt_detach_owned` (removed again) gave 23.6 us at no extra attachments
+against 70.6 us with 256, a ratio of 2.99, and the gate failed. The bound sits
+between the two, about 1.5 times above the highest passing ratio and 1.5 times
+below the failing one; at a limit of 1.2 three of the seven passing boots
+would have failed.
+
+`make check-rt-instr` runs the case with the rest of the probe;
+`scripts/rt-trace-budget.py --teardown-log` judges its verdict line again (the
+fill, the limit, the ratio and the medians against the rows) and
+`scripts/qemu-regress.sh` refuses a log with no such verdict, so the phase
+cannot go unexercised. The lane is experimental like the revoke gate.
+
+```rt-budget
+class: teardown span, interrupt release, 0 system attachments
+command: scripts/qemu-regress.sh --mode rt-check-instr --timeout 900 --keep-logs
+config-hash: sha256:6ad5a5d88554b8af9ca10522ef762e1c0dd4eeca2f552afe5a381f25f80abff9
+target: qemu-system-riscv64 11.0.2 virt, 4 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 6485811a plus this change
+samples: 31
+max-ns: 53600
+p99-ns: 29600
+histogram-artifact: build/lkl-logs/rt-check-instr-1.log.rt-budget.md
+```
+
+```rt-budget
+class: teardown span, interrupt release, 256 system attachments
+command: scripts/qemu-regress.sh --mode rt-check-instr --timeout 900 --keep-logs
+config-hash: sha256:6ad5a5d88554b8af9ca10522ef762e1c0dd4eeca2f552afe5a381f25f80abff9
+target: qemu-system-riscv64 11.0.2 virt, 4 vCPU, 1280M, TCG multi-thread
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: 6485811a plus this change
+samples: 31
+max-ns: 24600
+p99-ns: 21600
 histogram-artifact: build/lkl-logs/rt-check-instr-1.log.rt-budget.md
 ```
 

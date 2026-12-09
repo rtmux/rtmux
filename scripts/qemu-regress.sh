@@ -3086,12 +3086,13 @@ report_spawn_storm_cost()
     return $rc
 }
 
-# report_teardown_span LOG: rt-check-instr's teardown-span verdict line must be
-# there (on an instrumented kernel the probe may not SKIP), and its rounds become
+# report_teardown_span LOG: rt-check-instr's teardown-span verdict lines must be
+# there for both phases, the gated-channel revoke and the interrupt release (on
+# an instrumented kernel the probe may not SKIP), and their rounds become
 # rt-budget blocks in LOG.rt-budget.md through scripts/rt-trace-budget.py.
 report_teardown_span()
 {
-    local log="$1" summary git_sha qemu_version cfg_hash="unknown"
+    local log="$1" summary irq_summary git_sha qemu_version cfg_hash="unknown"
 
     summary=$(tr -d '\r' <"$log" | grep -a '^teardown-span: base_procs=' | tail -n 1)
     if [ -z "$summary" ]; then
@@ -3100,6 +3101,14 @@ report_teardown_span()
         return 1
     fi
     echo "  $summary"
+    irq_summary=$(tr -d '\r' <"$log" |
+        grep -a '^teardown-span: interrupt_release_scale base_attached=' | tail -n 1)
+    if [ -z "$irq_summary" ]; then
+        echo "  FAIL     ${MODE}: teardown-span printed no interrupt release verdict (phase not exercised or died)"
+        tr -d '\r' <"$log" | grep -a '^teardown-span' | tail -n 5
+        return 1
+    fi
+    echo "  $irq_summary"
     if [ -f .config ]; then
         if command -v sha256sum >/dev/null 2>&1; then
             cfg_hash="sha256:$(sha256sum .config | cut -d' ' -f1)"
