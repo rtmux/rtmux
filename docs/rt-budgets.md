@@ -5720,6 +5720,32 @@ provenance block exist.
 | Timer expiry | timer expiry delivery and tickless idle wake | `tests/userland/timers.c` and `--mode tickless-idle` check expiry and idle behavior functionally; the timer-jitter block above is the only measured timer row | experimental | realtime engineer |
 | Fault recovery | user fault, malformed capability, and illegal private call handled without widening authority | `--mode fault-recovery` smoke-tests four fault classes; `--mode rt-abuse` faults and restarts a server under load while a periodic task's lateness stays within its QEMU functional budget (the abuse blocks above); no recovery-latency block yet | experimental | memory owner |
 
+### Sporadic replenishment under concurrency
+
+After its budget-drop phase, the sporadic-budget probe runs six sporadic
+threads on harts 1 to 3 (budget 2 ms, period 10 ms) that burn 1 ms or more
+between blocks, so each exhausts, blocks and is replenished all the time,
+while a churn thread flips their policy and starts and joins short-lived
+sporadic threads for three seconds. A thread seen at its low priority for more
+than one second counts as stuck. Seven four-hart QEMU boots of the final tree
+gave 6,976 to 7,136 worker cycles, 181 to 835 samples at the low priority and
+no stuck thread. With the lock taken out of the replenishment functions the
+kernel crashes in the cleanup check in each of three boots. That check is what
+detects a missing lock: the stuck-thread count alone does not, because the
+churn thread resets a thread's state and can rescue one whose replenishment was
+lost. The hold of
+`ss_repl_slock` is one walk of a list with an entry per sporadic thread; it is
+not timed. Interrupts also stay off through the priority change that follows a
+drop made outside the dispatch lock (a budget found spent at a tick) and the
+one that restores a dropped thread: one `thread_prio_update_dpp`, whose
+priority-inheritance chain walk is bounded by the chain depth and not timed.
+
+A replenishment can run well after its due time on a mostly idle system: in
+one diagnostic boot an entry due at 1,450 ms was applied at 1,696 ms, because
+`sched_ss_adjust` runs only from `resched_default` on a hart that is running a
+thread when a tick finds the entry due. That is how the pass is invoked, which
+the lock does not change.
+
 ## Runtime Footprint Gate
 
 Run `make footprint-report` before landing §7 patches that add resident tables,

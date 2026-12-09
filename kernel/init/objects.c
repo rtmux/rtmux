@@ -136,6 +136,8 @@ void init_objects()
                    "roottask_stack_slock");
     kspinlock_init(&pa_slock, LOCK_CLASS_PA, "pa_slock");
     kspinlock_init(&thread_stop_slock, LOCK_CLASS_STOP, "thread_stop_slock");
+    kspinlock_init(&ss_repl_slock, LOCK_CLASS_SS_REPL, "ss_repl_slock");
+    __atomic_store_n(&ss_replenish_time, SS_REPL_NONE, __ATOMIC_RELAXED);
     prio_defer_init();
     msg_copy_init();
 

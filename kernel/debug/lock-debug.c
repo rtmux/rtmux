@@ -96,6 +96,8 @@ static const char *class_name(uint8_t class_id)
         return "PRIO_DEFER";
     case LOCK_CLASS_MSG_COPY:
         return "MSG_COPY";
+    case LOCK_CLASS_SS_REPL:
+        return "SS_REPL";
     case LOCK_CLASS_DEBUG:
         return "DEBUG";
     default:

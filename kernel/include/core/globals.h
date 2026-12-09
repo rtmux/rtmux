@@ -422,6 +422,13 @@ EXT kspinlock_t roottask_stack_slock;
  */
 EXT kspinlock_t thread_stop_slock;
 
+/* Guards the sporadic replenishment list (ss_replenish_list), the earliest
+ * deadline published in ss_replenish_time, and each sporadic thread's
+ * replenishment entry and transition flags; the parameters that sched_thread
+ * stores are not under it (docs/smp-contract.md). Rank SS_REPL, a leaf.
+ */
+EXT kspinlock_t ss_repl_slock;
+
 /* Interrupt path globals pending_preempt_prio[] now lives at
  * pcpu_array[hart].pc_pending_preempt_prio — the per-CPU preemption-priority
  * sentinel.
@@ -508,8 +515,15 @@ EXT soul_t ssinfo_souls INITSOUL(0, sizeof(sched_info_t), 1, 0, 0);
 EXT soul_t threadname_souls INITSOUL(0, THREAD_NAME_FIXED_SIZE, 1, 0, 0);
 
 
-/* High-bandwidth scheduler variables/func pointers */
+/* The earliest pending sporadic replenishment's time, or SS_REPL_NONE with the
+ * list empty: stored under ss_repl_slock, read without it by the clock handler
+ * and the idle deadline. One word, so a reader never pairs a head with a time
+ * that belongs to another.
+ */
+#define SS_REPL_NONE (~(uint64_t) 0)
 EXT volatile uint64_t ss_replenish_time;
+
+/* High-bandwidth scheduler variables/func pointers */
 EXT int(rdecl *may_thread_run)(thread_t *thp);
 EXT void(rdecl *block_and_ready)(thread_t *thp);
 EXT void(rdecl *ready)(thread_t *thp);

@@ -157,8 +157,9 @@ const struct sigevent *clock_handler(void *dummy, int id)
 
     reschedl = 0;
     /* qtp->nsec already includes what clock_catch_up carried. */
-    if (ss_replenish_list &&
-        ss_replenish_time <= (qtp->nsec + elapsed_nsec - carried)) {
+    uint64_t ss_due = __atomic_load_n(&ss_replenish_time, __ATOMIC_RELAXED);
+    if (ss_due != SS_REPL_NONE &&
+        ss_due <= (qtp->nsec + elapsed_nsec - carried)) {
         reschedl |= RESCHED_SCHEDULE;
     }
 
@@ -500,8 +501,9 @@ uint64_t rdecl clock_next_deadline(systime_t *qtp,
         deadline_min(&best, &who, timer_dl, CLOCK_OWNER_TIMER, cands);
 
         /* Sporadic-server replenishment: head of the replenishment list. */
-        if (ss_replenish_list)
-            deadline_min(&best, &who, ss_replenish_time, CLOCK_OWNER_SS, cands);
+        uint64_t ss_due = __atomic_load_n(&ss_replenish_time, __ATOMIC_RELAXED);
+        if (ss_due != SS_REPL_NONE)
+            deadline_min(&best, &who, ss_due, CLOCK_OWNER_SS, cands);
 
         /* TOD adjustment: while an adjtime is converging it applies
          * tick_nsec_inc once per nsec_inc, so the boot CPU still needs a tick

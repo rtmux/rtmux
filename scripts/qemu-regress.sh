@@ -2573,8 +2573,13 @@ if { [ "$MODE" = "debug-inject" ] || [ "$MODE" = "hang-inject" ] ||
     CPUS=4
     export CPUS
 fi
-if { [ "$MODE" = "rr-fairness" ] || [ "$MODE" = "sporadic-budget" ]; } && [ -z "${CPUS:-}" ]; then
+if [ "$MODE" = "rr-fairness" ] && [ -z "${CPUS:-}" ]; then
     CPUS=2
+    export CPUS
+fi
+# sporadic-budget also runs sporadic threads on harts 1 to 3 at once.
+if [ "$MODE" = "sporadic-budget" ] && [ -z "${CPUS:-}" ]; then
+    CPUS=4
     export CPUS
 fi
 
