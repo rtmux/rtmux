@@ -751,10 +751,12 @@ check-soak: check-soak-checker check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup
 # The soak verdict's self-test: the captured census passes, and each mutation
 # of it fails with its own reason (a growing series, a plateau leak, per-lap
 # growth, a reset, a /proc failure, a missing sample, a loader-context failure
-# outside its window, ...; scripts/soak-check-test.sh lists them).
+# outside its window, ...; scripts/soak-check-test.sh lists them). Also check
+# the diagnostic trace correlator's clock and incomplete-capture handling.
 check-soak-checker:
 	$(msg) CHECK "soak census checker"
 	$(Q)scripts/soak-check-test.sh
+	$(Q)$(PYTHON) scripts/soak-trace-correlate-test.py
 
 check-event-contract:
 	$(msg) CHECK "console event-line contract"

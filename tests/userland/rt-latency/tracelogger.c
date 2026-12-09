@@ -125,6 +125,37 @@ static int trace_add_class(unsigned class)
     return trace_event(cmd);
 }
 
+/* Clear a prior tracer's kcall PID/TID filter for the manual soak capture. */
+static int trace_clear_kcall_filter(void)
+{
+    unsigned cmd[3] = {RTMUX_TRACE_SETCLASSPID, RTMUX_TRACE_KCALLEXIT, 0};
+
+    return trace_event(cmd);
+}
+
+/* Stop before releasing the global ring. The soak diagnostic requires this
+ * process to be the sole trace controller; the API has no owner tracking.
+ */
+static int trace_stop_and_free(void)
+{
+    int failed = 0;
+
+    if (trace_cmd(RTMUX_TRACE_STOP) == -1) {
+        printf("tracelogger: FAIL cleanup stop: %s\n", strerror(errno));
+        puts("tracelogger: trace buffer retained; reboot the disposable guest");
+        return 1; /* never free buffers while stop may have failed */
+    }
+    if (trace_cmd(RTMUX_TRACE_DELALLCLASSES) == -1) {
+        printf("tracelogger: FAIL cleanup classes: %s\n", strerror(errno));
+        failed = 1;
+    }
+    if (trace_cmd(RTMUX_TRACE_DEALLOCBUFFER) == -1) {
+        printf("tracelogger: FAIL cleanup buffers: %s\n", strerror(errno));
+        failed = 1;
+    }
+    return failed;
+}
+
 /* Set by SIGTERM: the workload being traced is done, so end the polling loop
  * early, drain what is left, and print the closing lines.
  */
@@ -146,7 +177,8 @@ static void on_term(int sig)
 static void *term_watchdog(void *arg)
 {
     static const char msg[] =
-        "\ntracelogger: FAIL drain did not finish within the SIGTERM bound\n";
+        "\ntracelogger: FAIL drain did not finish within the SIGTERM bound; "
+        "trace buffer may remain\n";
     struct timespec bound = {.tv_sec = TERM_DRAIN_S, .tv_nsec = 0};
 
     (void) arg;
@@ -178,6 +210,8 @@ static int pin_to_cpu0(void)
 struct drain {
     volatile tracebuf_t *ring;
     int windowed;
+    int slow_kcalls;
+    uint32_t slow_ticks;
     int in_measure;
     unsigned long total_events;
     uint32_t seen_seq[NBUF];
@@ -218,6 +252,14 @@ static void filter_event(struct drain *d, const struct raw_event *raw)
     int print = !d->windowed || trace_is_lkl_measure(raw->header) ||
                 trace_is_pi_boost(raw->header) || d->in_measure;
 
+    if (d->slow_kcalls) {
+        unsigned event = RTMUX_TRACE_GETEVENT(raw->header);
+
+        print = (trace_class(raw->header) == _TRACE_CONTROL_C &&
+                 event == _TRACE_CONTROL_TIME) ||
+                (trace_class(raw->header) == _TRACE_KER_CALL_C &&
+                 event >= _TRACE_MAX_KER_CALL_NUM && raw->data[2] >= d->slow_ticks);
+    }
     if (d->windowed && trace_is_lkl_measure(raw->header)) {
         unsigned event = trace_user_event(raw->header);
 
@@ -289,7 +331,8 @@ static void drain_ring(struct drain *d)
         }
         if (start < n)
             d->total_events += n - start;
-        for (unsigned e = start; e < n && (d->windowed || e < DUMP_EVENTS);
+        for (unsigned e = start;
+             e < n && (d->windowed || d->slow_kcalls || e < DUMP_EVENTS);
              e++) {
             volatile traceevent_t *ev = &tb->data[e];
             struct raw_event raw = {
@@ -328,6 +371,20 @@ static void print_store(struct drain *d, size_t budget, int drain)
     }
 }
 
+/* Report both whole-buffer gaps and records the local print store dropped. */
+static int report_lost(const struct drain *d)
+{
+    unsigned long lost_buffers = 0;
+
+    if (d->fills > 0 && d->max_seq - d->min_seq + 1U > d->fills)
+        lost_buffers = (unsigned long) (d->max_seq - d->min_seq + 1U) - d->fills;
+    if (!lost_buffers && !d->store_lost)
+        return 0;
+    printf("tracelogger: FAIL lost %lu buffers before they were drained, "
+           "%lu records to a full store\n", lost_buffers, d->store_lost);
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     uint64_t paddr = 0;
@@ -336,7 +393,8 @@ int main(int argc, char **argv)
     unsigned long min_events = 32;
     unsigned long max_waits = MAX_WAITS;
     int kcall_only = 0;
-    unsigned long lost_buffers = 0;
+    int capture_error = 0;
+    int stopped;
     struct drain *d;
     struct timespec nap = {.tv_sec = 0,
                            .tv_nsec = 20 * 1000 * 1000}; /* 20 ms */
@@ -367,9 +425,49 @@ int main(int argc, char **argv)
      */
     if (argc > 3 && !strcmp(argv[3], "kcall"))
         kcall_only = 1;
-    if (argc > 4) {
-        unsigned long poll_ns = strtoul(argv[4], NULL, 0);
+    /* A long soak cannot print every traced call without swamping the ring and
+     * the guest console. Keep long call samples and control-time records,
+     * while still checking every drained buffer for loss. Threshold is in the
+     * time CSR's ticks, whose rate is printed at kernel boot. This mode runs
+     * until SIGTERM; invoke as: tracelogger 0 0 soak-kcall POLL_NS TICKS.
+     */
+    if (argc > 3 && !strcmp(argv[3], "soak-kcall")) {
+        char *end;
+        unsigned long ticks;
 
+        if (argc != 6 || strcmp(argv[1], "0") || strcmp(argv[2], "0")) {
+            puts("tracelogger: FAIL soak-kcall requires 0 0 soak-kcall POLL_NS TICKS");
+            return 1;
+        }
+        errno = 0;
+        ticks = strtoul(argv[5], &end, 10);
+        if (argv[5][0] < '0' || argv[5][0] > '9' || errno || *end ||
+            end == argv[5] || !ticks || ticks > UINT32_MAX) {
+            puts("tracelogger: FAIL invalid soak-kcall threshold");
+            return 1;
+        }
+        d->slow_kcalls = 1;
+        d->slow_ticks = (uint32_t) ticks;
+        kcall_only = 1;
+    }
+    if (argc > 3 && strcmp(argv[3], "windowed") && strcmp(argv[3], "kcall") &&
+        strcmp(argv[3], "soak-kcall")) {
+        puts("tracelogger: FAIL unknown capture mode");
+        return 1;
+    }
+    if (argc > 4) {
+        char *end;
+        unsigned long poll_ns;
+
+        if (d->slow_kcalls)
+            errno = 0;
+        poll_ns = strtoul(argv[4], &end, d->slow_kcalls ? 10 : 0);
+        if (d->slow_kcalls && (argv[4][0] < '0' || argv[4][0] > '9' ||
+                               errno || end == argv[4] || *end ||
+                               !poll_ns || poll_ns >= 1000000000UL)) {
+            puts("tracelogger: FAIL invalid soak-kcall polling interval");
+            return 1;
+        }
         if (poll_ns > 0 && poll_ns < 1000000000UL)
             nap.tv_nsec = (long) poll_ns;
     }
@@ -404,11 +502,18 @@ int main(int argc, char **argv)
     alloc_cmd[1] = NBUF;
     *(uint64_t **) &alloc_cmd[2] = &paddr;
     if (trace_event(alloc_cmd) == -1) {
-        printf("tracelogger: FAIL ALLOCBUFFER: %s\n", strerror(errno));
+        int err = errno;
+
+        printf("tracelogger: FAIL ALLOCBUFFER: %s\n", strerror(err));
+        if (d->slow_kcalls && err == EFAULT)
+            puts("tracelogger: trace buffer may be retained; inspect before cleanup");
+        if (d->slow_kcalls && err == EEXIST)
+            puts("tracelogger: existing trace buffer; use a disposable guest");
         return 1;
     }
     if (paddr == 0) {
         puts("tracelogger: FAIL ALLOCBUFFER returned no physical address");
+        puts("tracelogger: trace buffer retained; inspect before cleanup");
         return 1;
     }
 
@@ -418,15 +523,52 @@ int main(int argc, char **argv)
     if (d->ring == MAP_FAILED) {
         printf("tracelogger: FAIL mmap ring @%#lx: %s\n", (unsigned long) paddr,
                strerror(errno));
+        puts("tracelogger: trace buffer retained; inspect before cleanup");
         return 1;
     }
 
-    /* 3. Enable the trace classes and start recording. */
-    if ((kcall_only ? trace_add_class(RTMUX_TRACE_KCALLEXIT)
+    /* 3. Enable the trace classes and start recording. A previous tracer can
+     * leave ring mode selected even after freeing its buffers; the soak
+     * drainer needs linear mode because flushing an active ring is refused.
+     */
+    if (d->slow_kcalls && trace_cmd(RTMUX_TRACE_SETLINEARMODE) == -1) {
+        printf("tracelogger: FAIL select linear mode: %s\n", strerror(errno));
+        /* Another trace controller may have started after ALLOCBUFFER. STOP or
+         * DEALLOCBUFFER here could interrupt it, so leave the global buffer for
+         * an operator to inspect and clean up in this exceptional case.
+         */
+        puts("tracelogger: trace buffer retained; inspect before cleanup");
+        return 1;
+    }
+    if ((d->slow_kcalls && (trace_cmd(RTMUX_TRACE_DELALLCLASSES) == -1 ||
+                            trace_clear_kcall_filter() == -1)) ||
+        (kcall_only ? trace_add_class(RTMUX_TRACE_KCALLEXIT)
                     : trace_cmd(RTMUX_TRACE_ADDALLCLASSES)) == -1 ||
+        (d->slow_kcalls && trace_add_class(RTMUX_TRACE_CONTROL) == -1) ||
         trace_cmd(RTMUX_TRACE_START) == -1) {
         printf("tracelogger: FAIL start tracing: %s\n", strerror(errno));
+        puts("tracelogger: trace buffer retained; inspect before cleanup");
         return 1;
+    }
+
+    if (d->slow_kcalls) {
+        struct timespec mono;
+        uint64_t before, after;
+
+        __asm__ volatile("rdtime %0" : "=r"(before));
+        int rc = clock_gettime(CLOCK_MONOTONIC, &mono);
+        __asm__ volatile("rdtime %0" : "=r"(after));
+        if (rc != 0) {
+            puts("tracelogger: FAIL monotonic clock anchor");
+            (void) trace_stop_and_free();
+            return 1;
+        }
+        printf("tracelogger: anchor mono_ns=%llu rdtime_before=%llu rdtime_after=%llu "
+               "slow_ticks=%u\n",
+               (unsigned long long) mono.tv_sec * 1000000000ULL +
+                   (unsigned long long) mono.tv_nsec,
+               (unsigned long long) before, (unsigned long long) after, d->slow_ticks);
+        (void) fflush(stdout);
     }
 
     /* 4. Drain by polling: force the current buffer out, nap to let the boot
@@ -434,13 +576,19 @@ int main(int argc, char **argv)
      * the capture queued, a bounded amount per poll. The poll count bounds the
      * capture; SIGTERM ends it as soon as the traced workload is done.
      */
-    for (unsigned long w = 0; w < max_waits && !stop_requested &&
-                              (min_events == 0 || d->total_events < min_events);
+    for (unsigned long w = 0;
+         !stop_requested && (d->slow_kcalls ||
+                             (w < max_waits &&
+                              (min_events == 0 || d->total_events < min_events)));
          w++) {
         /* Force any partially-filled buffer out so the self-test does not
          * depend on ~1000 events accumulating to fill a whole 16 KiB buffer.
          */
-        (void) trace_cmd(RTMUX_TRACE_FLUSHBUFFER);
+        if (trace_cmd(RTMUX_TRACE_FLUSHBUFFER) == -1 && d->slow_kcalls) {
+            printf("tracelogger: FAIL flush while capturing: %s\n", strerror(errno));
+            capture_error = 1;
+            break;
+        }
         (void) nanosleep(&nap, NULL);
         drain_ring(d);
         print_store(d, PRINT_BUDGET, 1);
@@ -449,11 +597,62 @@ int main(int argc, char **argv)
     /* Take what the current buffer holds, stop, then print the rest without
      * draining: with tracing off the output adds nothing to the ring.
      */
-    (void) trace_cmd(RTMUX_TRACE_FLUSHBUFFER);
+    if (d->slow_kcalls) {
+        struct timespec mono;
+
+        if (clock_gettime(CLOCK_MONOTONIC, &mono) != 0) {
+            puts("tracelogger: FAIL monotonic stop marker");
+            /* Keep draining and stopping so already captured records and the
+             * final buffer are reported, but never report capture success.
+             */
+            capture_error = 1;
+        } else {
+            printf("tracelogger: capture stopping mono_ns=%llu\n",
+                   (unsigned long long) mono.tv_sec * 1000000000ULL +
+                       (unsigned long long) mono.tv_nsec);
+            (void) fflush(stdout);
+        }
+    }
+    if (trace_cmd(RTMUX_TRACE_FLUSHBUFFER) == -1 && d->slow_kcalls) {
+        printf("tracelogger: FAIL final flush: %s\n", strerror(errno));
+        capture_error = 1;
+    }
     drain_ring(d);
-    (void) trace_cmd(RTMUX_TRACE_STOP);
-    print_store(d, (size_t) -1, 0);
-    (void) trace_cmd(RTMUX_TRACE_DEALLOCBUFFER);
+    stopped = trace_cmd(RTMUX_TRACE_STOP) != -1;
+    if (!stopped && d->slow_kcalls) {
+        printf("tracelogger: FAIL stop tracing: %s\n", strerror(errno));
+        puts("tracelogger: trace buffer retained; inspect before cleanup");
+        print_store(d, PRINT_BUDGET, 0);
+        if (d->store_count)
+            puts("tracelogger: FAIL queued records remain after bounded error report");
+        (void) report_lost(d);
+        return 1;
+    }
+    /* Once stopped, flush and drain the last active buffer as well: calls can
+     * have arrived between the pre-stop flush and STOP. No more trace records
+     * are produced, so release the global ring before the potentially long
+     * console drain; the watchdog can no longer strand it during printing.
+     */
+    if (d->slow_kcalls) {
+        if (trace_cmd(RTMUX_TRACE_FLUSHBUFFER) == -1) {
+            printf("tracelogger: FAIL post-stop flush: %s\n", strerror(errno));
+            capture_error = 1;
+        }
+        drain_ring(d);
+        if (trace_cmd(RTMUX_TRACE_DELALLCLASSES) == -1) {
+            printf("tracelogger: FAIL clear trace classes: %s\n", strerror(errno));
+            capture_error = 1;
+        }
+    }
+    if (!d->slow_kcalls)
+        print_store(d, (size_t) -1, 0);
+    if (trace_cmd(RTMUX_TRACE_DEALLOCBUFFER) == -1 && d->slow_kcalls) {
+        printf("tracelogger: FAIL free trace buffers: %s\n", strerror(errno));
+        capture_error = 1;
+    }
+
+    if (d->slow_kcalls)
+        print_store(d, (size_t) -1, 0);
 
     if (d->total_events == 0) {
         puts("tracelogger: FAIL no events captured");
@@ -466,16 +665,10 @@ int main(int argc, char **argv)
      * built from the log would be missing data without a word.
      */
     printf("tracelogger: captured %lu events\n", d->total_events);
-    if (d->fills > 0 && d->max_seq - d->min_seq + 1U > d->fills)
-        lost_buffers =
-            (unsigned long) (d->max_seq - d->min_seq + 1U) - d->fills;
-    if (lost_buffers || d->store_lost) {
-        printf(
-            "tracelogger: FAIL lost %lu buffers before they were drained, "
-            "%lu records to a full store\n",
-            lost_buffers, d->store_lost);
+    if (report_lost(d) || capture_error)
         return 1;
-    }
+    if (d->slow_kcalls)
+        puts("tracelogger: NOTE individual kernel event loss remains unknown");
     puts("tracelogger: PASS");
     return 0;
 }

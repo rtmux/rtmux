@@ -1524,9 +1524,17 @@ int run_laps(int laps, long seconds)
         suite_counts = (struct test_counts) {0};
         printf("lap=%d BEGIN\n", lap);
         for (size_t i = 0; i < sizeof test_suites / sizeof test_suites[0]; i++) {
+            printf("lap=%d suite=%s phase=start mono_ns=%llu\n", lap,
+                   test_suites[i].name, (unsigned long long) test_mono_ns());
             printf("%s[%s]\n", i == 0 ? "" : "\n", test_suites[i].name);
             test_suites[i].run();
+            printf("lap=%d suite=%s phase=end mono_ns=%llu\n", lap,
+                   test_suites[i].name, (unsigned long long) test_mono_ns());
+            printf("lap=%d suite=leak-after-%s phase=start mono_ns=%llu\n", lap,
+                   test_suites[i].name, (unsigned long long) test_mono_ns());
             leak_suite_delta(lap, test_suites[i].name);
+            printf("lap=%d suite=leak-after-%s phase=end mono_ns=%llu\n", lap,
+                   test_suites[i].name, (unsigned long long) test_mono_ns());
         }
         lap_failed = suite_counts.failed + leak_lap_check(lap);
         tc_summary(&suite_counts);
