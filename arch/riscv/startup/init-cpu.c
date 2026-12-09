@@ -19,6 +19,27 @@
 #include <sbi.h>
 
 extern void __strap_entry(void);
+extern char boot_command_line_orig[];
+
+/* Whether the boot line carries the token rtmux.icount= (the instruction-count
+ * clock of scripts/emu.sh), which is the only boot that lets U-mode read the
+ * retired-instruction counter.
+ */
+static bool cmdline_has_icount(void)
+{
+    static const char key[] = "rtmux.icount=";
+    const char *p = boot_command_line_orig;
+
+    while (*p) {
+        while (*p == ' ')
+            p++;
+        if (!strncmp(p, key, sizeof key - 1))
+            return true;
+        while (*p && *p != ' ')
+            p++;
+    }
+    return false;
+}
 
 /* init_traps - set up the RISC-V trap vector.
  *
@@ -51,13 +72,19 @@ void init_cpu(void)
      * This is what lets a userland probe self-time a sub-tick operation like an
      * IPC round trip, since the software clock (CLOCK_MONOTONIC) only advances
      * per tick. Only bit 1 (TM) is set: the cycle (CY) and instret (IR)
-     * counters stay trapped, keeping the exposed timing side channel as narrow
+     * counters stay trapped (unless the boot line asks for the instruction-count
+     * clock, below), keeping the exposed timing side channel as narrow
      * as the one measured consumer needs (widen deliberately if a
      * cycle-accurate real-board probe ever needs CY). Exposing rdtime is still
      * a deliberate, documented side channel; see docs/rt-budgets.md. Requires
      * M-mode to have delegated it via mcounteren, which OpenSBI does.
      */
-    w_scounteren(0x2);
+    /* The instruction-count clock also lets U-mode read instret (bit 2), so a
+     * probe can count the instructions of one kernel path exactly. Only the
+     * boot hart is set up here, so that mode is a one-hart mode. Ordinary
+     * boots keep instret trapped.
+     */
+    w_scounteren(cmdline_has_icount() ? 0x6 : 0x2);
 }
 
 /* cpu_interrupt_init - generate/initialize interrupt dispatch code.
