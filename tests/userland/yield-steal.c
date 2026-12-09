@@ -13,6 +13,9 @@
  * runs again within a few ticks, not after the hold. Checked with the yielding
  * thread in SCHED_FIFO and in SCHED_RR.
  *
+ * A third case has no yields: hart 0 spins in SCHED_FIFO one priority below the
+ * peer. The hart that displaced the peer must tell hart 0 to take it.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -36,6 +39,7 @@ extern int cpuid(void); /* libc: this thread's hart, from its cpupage */
 
 struct yield_steal {
     int harts;
+    bool lower;               /* hart 0 does not yield, and runs below the peer */
     sem_t go;                 /* posted by the peer to start the hold */
     atomic_int ready;         /* spinners and the peer, pinned and running */
     atomic_int held;          /* the preemptor has started its hold */
@@ -51,8 +55,9 @@ struct spinner_arg {
     int hart;
 };
 
-/* Spins on its hart until the hold is over: on sched_yield on hart 0, without
- * one on the others, which only keeps them from going idle.
+/* Spins on its hart until the hold is over: on sched_yield on hart 0 (not in the
+ * lower-priority case), without one on the others, which only keeps them from
+ * going idle.
  */
 static void *spinner(void *raw)
 {
@@ -64,7 +69,7 @@ static void *spinner(void *raw)
     (void) sched_yield();
     atomic_fetch_add(&s->ready, 1);
     while (!atomic_load(&s->stop)) {
-        if (a->hart == 0) {
+        if (a->hart == 0 && !s->lower) {
             (void) sched_yield();
             atomic_fetch_add(&s->yields, 1);
         }
@@ -139,16 +144,19 @@ static void *preemptor(void *raw)
  * Returns false when it could not be set up as described (the peer was not on
  * hart 1 when the hold began), with nothing reported.
  */
-static bool yield_steal_case(int policy, int harts, int prio, bool last)
+static bool yield_steal_case(int policy, int harts, int prio, bool lower, bool last)
 {
-    struct yield_steal s = {.harts = harts};
+    struct yield_steal s = {.harts = harts, .lower = lower};
     struct spinner_arg spin[MAX_HARTS];
     pthread_t tid[MAX_HARTS + 2];
     int n = 0, rc = 0;
     char name[64], detail[128];
 
-    snprintf(name, sizeof name, "yield takes a peer queued on another hart (%s)",
-             policy == SCHED_FIFO ? "FIFO" : "RR");
+    if (lower)
+        snprintf(name, sizeof name, "a preempted peer is taken by a hart running a lower priority");
+    else
+        snprintf(name, sizeof name, "yield takes a peer queued on another hart (%s)",
+                 policy == SCHED_FIFO ? "FIFO" : "RR");
     atomic_store(&s.before, -1);
     if (sem_init(&s.go, 0, 0) != 0) {
         test_fail(name, "sem_init");
@@ -162,8 +170,8 @@ static bool yield_steal_case(int policy, int harts, int prio, bool last)
         if (h == 1)
             continue;
         spin[h] = (struct spinner_arg){.s = &s, .hart = h};
-        if (!(rc = test_start_thread(&tid[n], h == 0 ? policy : SCHED_FIFO, prio, spinner,
-                                     &spin[h])))
+        if (!(rc = test_start_thread(&tid[n], h == 0 ? policy : SCHED_FIFO,
+                                     h == 0 && lower ? prio - 1 : prio, spinner, &spin[h])))
             n++;
     }
     if (!rc && !(rc = test_start_thread(&tid[n], SCHED_FIFO, prio, peer, &s)))
@@ -226,9 +234,11 @@ void test_yield_steal(void)
         test_fail("yield_steal", "cannot raise this thread's priority");
         return;
     }
-    for (int i = 0; !yield_steal_case(SCHED_FIFO, (int) harts, prio, i == 2); i++)
+    for (int i = 0; !yield_steal_case(SCHED_FIFO, (int) harts, prio, false, i == 2); i++)
         ;
-    for (int i = 0; !yield_steal_case(SCHED_RR, (int) harts, prio, i == 2); i++)
+    for (int i = 0; !yield_steal_case(SCHED_RR, (int) harts, prio, false, i == 2); i++)
+        ;
+    for (int i = 0; !yield_steal_case(SCHED_FIFO, (int) harts, prio, true, i == 2); i++)
         ;
     (void) pthread_setschedparam(pthread_self(), policy, &mine);
 }
