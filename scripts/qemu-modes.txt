@@ -65,6 +65,7 @@ lkl-netd-poll-spent
 lkl-netd-restart
 lkl-netd-revoke
 lkl-netd-stale
+loader-fd-baseline
 loader-negative
 loan-privatize    # waived: debug-inject runs the held loan and copy failure checks; pte-partial runs the 1000 fresh copies
 lock-debug

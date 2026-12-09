@@ -48,7 +48,7 @@ LKL_EXT4_IMG = $(IMAGE_DIR)/lkl-ext4.img
 .PHONY: check-evidence-claims check-fault-recovery check-platform-boundary-contracts
 .PHONY: check-sh-test-ops check-client-info check-fu740-smoke-scripts check-mkusr check-crash-signatures check-make-target-names check-ci-coverage check-lkl-scripts
 .PHONY: check-header-deps check-config-rebuild check-kcall-layouts check-gap-anchors check-rt-extra check-irq-modes check-hart-watchdog check-smp-bringup
-.PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm check-fdmem-scan check-fdmem-scan-max
+.PHONY: check-guest-misc check-trace-modes check-leak-gate check-version-skew check-spawn-storm check-crash-storm check-fdmem-scan check-fdmem-scan-max check-loader-fd-baseline
 .PHONY: check-rt-abuse check-soak check-soak-checker
 .PHONY: footprint-report check-lkl check-lkl-containment check-lkl-iommu-preflight check-lkl-iommu-live check-lkl-qemu check-lkl-differential check-lkl-trace check-trace-export check-trace-overhead check-event-contract check-laps
 .PHONY: check-qemu-deps check-lkl-differential-deps check-map-phys-inventory check-rcu-sched driver-gate indent check-indent check-style-deps hooks uninstall-hooks check-git-hooks check-quick
@@ -978,6 +978,10 @@ check-spawn-storm: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	    $(SPAWN_STORM_ARGS) \
 	    || { echo "  FAILED   spawn-storm (2 harts)"; rc=1; }; \
 	exit $$rc
+
+check-loader-fd-baseline: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+	$(msg) CHECK "loader inherited-fd counter baseline"
+	$(Q)./scripts/qemu-regress.sh --mode loader-fd-baseline --timeout 300
 
 # The blocking lane exercises dense/sparse mapping-index lookups. The opt-in
 # reserve probe deliberately places roottask under memory pressure and is

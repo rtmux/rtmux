@@ -433,7 +433,7 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
             return vm_map_hold_state((pid_t) arg2);
         if (arg == PGRP_DEBUG_FDMEM_RELOCKED)
             return vm_fd_relocked_query(arg2);
-        return proc_pgrp_window_arm((unsigned) arg, (unsigned) arg2);
+        return proc_pgrp_window_arm((unsigned) arg, (unsigned) arg2, caller);
 #endif
 
     default:

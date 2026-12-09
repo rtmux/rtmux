@@ -10,7 +10,7 @@ include ../../userland/lib/common.mk
 
 SRCS = main.c timers.c sync.c prio-loan.c printf-test.c stdio-exit.c setjmp-test.c signals-test.c time-test.c \
        strftime-test.c \
-       notifications.c vfs.c posix-options.c capgate.c debug-lifetime.c trace-negative.c \
+       notifications.c vfs.c loader-fd-baseline.c posix-options.c capgate.c debug-lifetime.c trace-negative.c \
        user-ptr-negative.c serial-unblock.c leak.c native-io-boundaries.c \
        qsort-test.c report.c getopt-test.c env-test.c sysconf-test.c malloc-stats-test.c \
        pte-partial.c pgrp-races.c exec-swap.c exec-signal.c kill-busy.c kill-slow-reap.c exit-unmap.c reply-claim.c xfer-resume.c cap-step.c rcvid-reuse.c remote-ipc.c reply-fault.c shm-past-end.c sticky-reload.c write-undo.c dup-reopen.c loader-exit.c thread-exit.c conn-teardown.c tty-owner.c stack-guard.c crash-storm.c rt-abuse.c shared-text.c soak.c memcap-contend.c yield-steal.c perm.c vi-save-shm.c

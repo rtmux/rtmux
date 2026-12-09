@@ -77,6 +77,19 @@ if test "$rtmux_run" = "loan-privatize"; then
     exec /bin/sh -i
 fi
 
+# A quiet boot isolates the system-wide loader counters around each spawn.
+if test "$rtmux_run" = "loader-fd-baseline"; then
+    echo "RTMux loader-fd-baseline: BEGIN"
+    if /bin/syscall_testing --loader-fd-baseline; then
+        echo "RTMux loader-fd-baseline: PASS"
+    else
+        echo "RTMux loader-fd-baseline: FAIL"
+    fi
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
 # Dedicated fd-backed mapping index test: it permanently raises this boot's
 # vector high-water mark, so it must not run inside a suite or soak lap.
 if test "$rtmux_run" = "fdmem-scan" || test "$rtmux_run" = "fdmem-scan-max"; then

@@ -635,6 +635,7 @@ Options:
                     loan-privatize (held channel loan and fresh private mappings),
                     fdmem-scan (instrumented dense/sparse mapping-index test),
                     fdmem-scan-max (opt-in heap-reserve probe, 2 MiB roottask heap),
+                    loader-fd-baseline (quiet zero-inherited-fd counter test),
                     pte-partial (focused page-table, alias and zero-failure tests),
                     reply-claim (focused message claim and wake tests; CPUS>=4),
                     long-send-destroy (only reply-claim's
@@ -767,8 +768,8 @@ Options:
                     'lap=<n> PASS' lines; a mode that never runs the suite
                     prints none and fails. Not serial-unblock, whose input the
                     host sends once per boot, rt-abuse and rt-abuse-instr,
-                    whose checker judges one run, nor the fdmem-scan modes,
-                    one probe per boot
+                    whose checker judges one run, nor loader-fd-baseline and the
+                    fdmem-scan modes, one probe per boot
   --slow-reap MS     leak-gate: the negative control. Builds the debug-inject
                     kernel and holds one killspawn round's reap for MS ms
                     (101 to 10000; guest rtmux.slow_reap=MS); the gate must
@@ -1819,7 +1820,7 @@ case "$LAPS" in
         fi
         # userland/init runs these once and powers off, with no lap markers.
         case "$MODE" in
-            fdmem-scan | fdmem-scan-max)
+            loader-fd-baseline | fdmem-scan | fdmem-scan-max)
                 echo "qemu-regress: --laps is not valid with $MODE (one probe per boot)" >&2
                 exit 2
                 ;;
@@ -2024,6 +2025,13 @@ case "$MODE" in
             echo "qemu-regress: irq-notify-hold needs CPUS >= 4" >&2
             exit 2
         fi
+        ;;
+    loader-fd-baseline)
+        BEGIN_MARKER="RTMux loader-fd-baseline: BEGIN"
+        PASS_MARKER="RTMux loader-fd-baseline: PASS"
+        FAIL_MARKER="RTMux loader-fd-baseline: FAIL"
+        MODE_ARG="rtmux.run=loader-fd-baseline"
+        [ -n "${CPUS:-}" ] || CPUS=1
         ;;
     fdmem-scan)
         BEGIN_MARKER="RTMux fdmem-scan: BEGIN"

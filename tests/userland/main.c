@@ -1575,6 +1575,10 @@ static int debug_stale_child(void)
 
 int main(int argc, char *argv[])
 {
+    if (argc == 2 && !strcmp(argv[1], "--loader-fd-baseline"))
+        return loader_fd_baseline();
+    if (argc == 3 && !strcmp(argv[1], "--loader-fd-baseline-probe"))
+        return loader_fd_baseline_probe(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--debug-stale-child"))
         return debug_stale_child();
     if (argc == 2 && !strcmp(argv[1], "--debug-lifetime-target"))
@@ -1616,6 +1620,8 @@ int main(int argc, char *argv[])
         return remote_ipc_server_child(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "--dup-reopen-child"))
         return dup_reopen_child(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--dup-reopen-interferer"))
+        return dup_reopen_interferer();
     if (argc == 2 && !strcmp(argv[1], "--loader-exit-child"))
         return loader_exit_child();
     if (argc == 3 && !strcmp(argv[1], "--pthread-cancel-child"))

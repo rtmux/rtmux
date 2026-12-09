@@ -17,6 +17,9 @@
 #include <sys/types.h>
 #include "outcome.h"
 
+int loader_fd_baseline(void);
+int loader_fd_baseline_probe(const char *which);
+
 struct pshared_region {
     pthread_mutex_t mtx;
     pthread_cond_t cv;
@@ -153,7 +156,9 @@ bool test_waitpid_ms(pid_t pid, int *status, int ms);
 long ms_since(const struct timespec *start);
 /* Arm a roottask debug window (_PROC_JOBCTL_DEBUG, CONFIG_DEBUG_INJECT): where
  * is a PGRP_WINDOW_* site, ms how long the next operation there is held; with
- * PGRP_WINDOW_ACTIVE, whether window ms is open now. 1 on success.
+ * PGRP_WINDOW_ACTIVE, whether window ms is open now. 1 on success. The loader_fd
+ * windows (LOADER_KEY, LOADER_DUP) serve only spawns by, and queries from, the
+ * arming process.
  */
 int test_window_arm(unsigned where, unsigned ms);
 /* Send _PROC_JOBCTL_DEBUG (arg, arg2) to roottask: EOK or the errno. */
@@ -230,6 +235,7 @@ int block_request_race(void);
 int dispatch_window(void);
 int dup_reopen(void);
 int dup_reopen_child(const char *fdarg);
+int dup_reopen_interferer(void);
 int loader_exit_twice(void);
 int loader_exit_child(void);
 int remote_ipc_child(const char *pidarg, const char *chidarg);

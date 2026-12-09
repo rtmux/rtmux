@@ -234,6 +234,8 @@ jobs:
             run: CPUS=4 ./scripts/qemu-regress.sh --mode pte-partial --timeout 300
           - name: fdmem-scan
             run: make check-fdmem-scan
+          - name: loader-fd-baseline
+            run: make check-loader-fd-baseline
           - name: reply-claim
             run: make check-reply-claim
             experimental: true # New timing-sensitive fixtures still need stability runs.

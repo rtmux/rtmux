@@ -50,40 +50,69 @@ void proc_pgrp_unlock(void)
 
 #ifdef CONFIG_DEBUG_INJECT
 /* A window a test armed holds the next operation that reaches it for the armed
- * time, once, so that another operation can be started inside it.
+ * time, once, so that another operation can be started inside it. Keep the
+ * arming process, window and duration in one atomic record so a concurrent
+ * re-arm cannot lend a different process's hold to the loader. There is one
+ * armed and one active slot: a test arms the next window only after the last
+ * one closed, or the active probe may miss one of them.
  */
-static atomic_uint pgrp_window_where;
-static atomic_uint pgrp_window_ms;
+static atomic_uint_least64_t pgrp_window_armed;
+static atomic_uint_least64_t pgrp_window_active;
 
-static _Atomic unsigned pgrp_window_active;
-
-int proc_pgrp_window_arm(unsigned where, unsigned ms)
+static uint64_t pgrp_window_record(unsigned where, unsigned ms, pid_t parent)
 {
-    if (where == PGRP_WINDOW_ACTIVE)
-        return ms && atomic_load(&pgrp_window_active) == ms ? EOK : EAGAIN;
+    return ((uint64_t) (uint32_t) parent << 32) | ((uint64_t) ms << 8) | where;
+}
+
+/* A hit on behalf of one process serves only that process; 0 serves any. */
+static int pgrp_window_serves(uint64_t record, pid_t pid)
+{
+    uint32_t subject = (uint32_t) (record >> 32);
+
+    return !subject || subject == (uint32_t) pid;
+}
+
+int proc_pgrp_window_arm(unsigned where, unsigned ms, pid_t caller)
+{
+    if (where == PGRP_WINDOW_ACTIVE) {
+        uint64_t active = atomic_load(&pgrp_window_active);
+
+        return ms && (active & 0xffU) == ms &&
+                       pgrp_window_serves(active, caller)
+                   ? EOK
+                   : EAGAIN;
+    }
     if ((where > PGRP_WINDOW_IO_SIZED && where != PGRP_WINDOW_FDMEM_RELOCK) ||
         where == PGRP_DEBUG_EXIT_UNMAP || where == PGRP_DEBUG_WRITE_FAIL ||
         ms > 5000)
         return EINVAL;
-    atomic_store(&pgrp_window_ms, ms);
-    atomic_store(&pgrp_window_where, where);
+    atomic_store(&pgrp_window_armed, pgrp_window_record(where, ms, caller));
     return EOK;
 }
 
-void proc_pgrp_window(unsigned where)
+void proc_pgrp_loader_window(unsigned where, pid_t parent)
 {
+    uint64_t armed = atomic_load(&pgrp_window_armed);
+    uint64_t active;
     unsigned ms;
 
-    if (atomic_load(&pgrp_window_where) != where ||
-        atomic_exchange(&pgrp_window_where, PGRP_WINDOW_NONE) != where)
+    if ((armed & 0xffU) != where ||
+        (parent && (uint32_t) (armed >> 32) != (uint32_t) parent) ||
+        !atomic_compare_exchange_strong(&pgrp_window_armed, &armed, 0))
         return;
-    ms = atomic_load(&pgrp_window_ms);
-    atomic_store(&pgrp_window_active, where);
+    ms = (unsigned) ((armed >> 8) & 0xffffU);
+    active = pgrp_window_record(where, 0, parent);
+    atomic_store(&pgrp_window_active, active);
     (void) nanosleep(
         &(struct timespec) {.tv_sec = ms / 1000,
                             .tv_nsec = (long) (ms % 1000) * 1000000L},
         NULL);
-    atomic_store(&pgrp_window_active, PGRP_WINDOW_NONE);
+    (void) atomic_compare_exchange_strong(&pgrp_window_active, &active, 0);
+}
+
+void proc_pgrp_window(unsigned where)
+{
+    proc_pgrp_loader_window(where, 0);
 }
 #endif
 

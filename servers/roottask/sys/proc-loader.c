@@ -363,7 +363,7 @@ static int loader_fd(struct loader_context *lcp)
             /* A test can hold either window open (CONFIG_DEBUG_INJECT) to close
              * and reopen the parent's fd inside it.
              */
-            proc_pgrp_window(PGRP_WINDOW_LOADER_KEY);
+            proc_pgrp_loader_window(PGRP_WINDOW_LOADER_KEY, lcp->ctx.ppid);
             int site = __LINE__;
             err = loader_dup_key(lcp, parent_fd, fd, &ent);
 
@@ -386,7 +386,7 @@ static int loader_fd(struct loader_context *lcp)
                 msgdup.i.key = ent.key;
                 root_trace("loader_fd: msg_send DUP fd=%d scoid=0x%x coid=%d\n",
                            fd, info.scoid, info.coid);
-                proc_pgrp_window(PGRP_WINDOW_LOADER_DUP);
+                proc_pgrp_loader_window(PGRP_WINDOW_LOADER_DUP, lcp->ctx.ppid);
 
                 /* The server finds the parent's binding when the dup arrives,
                  * and a close and reopen after the key reply can have replaced
