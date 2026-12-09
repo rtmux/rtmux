@@ -87,7 +87,8 @@ a store past the size is discarded with its page only when the size was
 obtained. `munmap()` and exit write up to the size the object had, which can
 extend a file another writer has truncated. A
 truncation, or a write to the file, that lands after the size is taken is not
-seen: the page's write overwrites it, as any `write()` under a resident page. An external truncation does not turn later accesses through existing
+seen: the page's write overwrites it, as any `write()` under a resident
+page. An external truncation does not turn later accesses through existing
 mappings into `SIGBUS`.
 
 A write-back that cannot map a modified page, or whose write fails, goes on with
@@ -99,7 +100,9 @@ where a write-back through any mapping of it writes it, a read-only one
 included, over what another writer has put there with `write()` meanwhile. With
 no mapping left, a later `mmap()` that finds the file changed
 leaves it alone. It is lost if the object is discarded first: roottask keeps an
-unmapped file's object only until its cleaner reaps it.
+unmapped file's object only until its cleaner reaps it. When it frees an
+object that lost pages this way, the cleaner logs one summary line for the
+object (device, inode, number of pages, first offset), rate-limited.
 
 A `MAP_PRIVATE` mapping of a shared or file object maps the object's pages
 read-only until its private copy is made: when `mmap()` maps it writable, when

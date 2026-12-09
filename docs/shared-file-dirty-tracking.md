@@ -391,7 +391,11 @@ cases a shrink keeps (below). Taking a new size is one function:
   before writing any of it, above). The entries never outlive the call, so no
   page the object may free stays reachable.
 * The cleaner and the object's life: a page that is `MODIFIED` when its object
-  is freed is lost, as before; the cleaner does not write.
+  is freed is lost, as before; the cleaner does not write. If a mapping of the
+  object went with a failed write-back, the cleaner logs how many pages are
+  lost, of which file (its device and inode, and its name when one is known)
+  and from which offset, at most 8 such lines in 10 seconds; the next line says
+  how many were left out.
 
 ## Realtime paths
 

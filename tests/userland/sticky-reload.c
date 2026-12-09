@@ -1564,6 +1564,13 @@ void sticky_range_stat_fail(int err, int after)
     atomic_store(&sr_range_ctl->statfail, err);
 }
 
+/* Change the inode the range server's file reports; call it before an mmap. */
+void sticky_range_ino(int ino)
+{
+    if (sr_range_ctl)
+        atomic_store(&sr_range_ctl->ino, ino);
+}
+
 /* Hold the next stat, after its answer is taken (0 lets it go), and whether
  * one is held.
  */

@@ -4167,6 +4167,8 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  msync writes nothing when a growth loses the size[[:space:]]*$' \
             '^  PASS  munmap writes when the size cannot be asked[[:space:]]*$' \
             '^  PASS  exit writes when the size cannot be asked[[:space:]]*$' \
+            "^  PASS  a discarded object's unwritten page is logged[[:space:]]*\$" \
+            'mmap: discarding 1 unwritten page\(s\) of dev ' \
             "^  PASS  msync writes what a grown file's page holds[[:space:]]*\$" \
             "^  PASS  msync reads appended bytes of a grown file[[:space:]]*\$" \
             "^  PASS  msync reads appended bytes after a later mmap[[:space:]]*\$" \

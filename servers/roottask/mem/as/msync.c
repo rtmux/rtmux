@@ -6,8 +6,10 @@
  */
 
 #include <stdatomic.h>
+#include <stdio.h>
 #include <sys/procmsg.h>
 #include <sys/stat.h>
+#include <time.h>
 #include "as.h"
 #include "mm-internal.h"
 #include "pa-pq.h"
@@ -1029,7 +1031,84 @@ int mm_sync_unmapping(path_object_t *obp, struct mm_map *mm)
                          NULL) != EBUSY)
         return EOK;
     r = sync_mapping(obp, mm, MS_ASYNC, 0);
-    return collect_err != EOK ? collect_err : r;
+    if (collect_err != EOK)
+        r = collect_err;
+    if (r != EOK)
+        obp->mem.mm.flags |= MM_FDMEM_WRITE_FAILED;
+    return r;
+}
+
+
+struct unwritten {
+    size_t pages;
+    off64_t first;
+};
+
+static int count_modified(path_object_t *obp,
+                          off64_t off,
+                          struct pa_quantum *pq,
+                          size_t num,
+                          void *d)
+{
+    struct unwritten *u = d;
+
+    (void) obp;
+    for (size_t i = 0; i < num; ++i, ++pq, off += QUANTUM_SIZE) {
+        if ((pa_pq_flags(pq) & PAQ_FLAG_MODIFIED) && u->pages++ == 0)
+            u->first = off;
+    }
+    return EOK;
+}
+
+
+/* The most such lines in one period. */
+#define DISCARD_LOGS 8
+#define DISCARD_LOG_PERIOD_S 10
+
+/* Say that stores are being lost: the object of a file, one of whose mappings
+ * went with a failed write-back, is about to free pages that are still
+ * modified. Only the cleaner calls this, one object at a time. An object no
+ * write-back failed for costs one test, so a modified page of a MAP_NOSYNCFILE
+ * mapping, which is never to be written, is not reported by itself.
+ */
+void mm_fd_log_discard(path_object_t *obp)
+{
+    static time_t since;
+    static unsigned logged, dropped;
+    struct unwritten u = {0};
+    struct timespec now = {0};
+    char more[48] = "";
+    int has_lock;
+
+    if (!(obp->mem.mm.flags & MM_FDMEM_WRITE_FAILED))
+        return;
+    has_lock = memobj_cond_lock(obp);
+    (void) memobj_pmem_walk(MPW_SYSRAM, obp, 0, INT64_MAX, count_modified, &u);
+    if (!has_lock)
+        memobj_unlock(obp);
+    if (!u.pages)
+        return;
+    (void) clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec - since >= DISCARD_LOG_PERIOD_S) {
+        since = now.tv_sec;
+        logged = 0;
+    }
+    if (logged >= DISCARD_LOGS) {
+        ++dropped;
+        return;
+    }
+    ++logged;
+    if (dropped)
+        snprintf(more, sizeof more, "; %u earlier report(s) not logged",
+                 dropped);
+    dropped = 0;
+    /* The name last: a long one may be cut by the log line's size. */
+    root_log(
+        "mmap: discarding %zu unwritten page(s) of dev %#llx ino %llu from "
+        "offset %#llx%s (%s)\n",
+        u.pages, (unsigned long long) obp->fdmem.dev,
+        (unsigned long long) obp->fdmem.ino, (unsigned long long) u.first, more,
+        obp->fdmem.name ? obp->fdmem.name : "no name");
 }
 
 

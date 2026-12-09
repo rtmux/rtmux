@@ -770,9 +770,9 @@ DESIGN_NOTES = {
     "end; with none to be had munmap fails with ENOMEM (not a POSIX munmap "
     "error) and the mapping stays as it was. A file "
     "mapping whose write-back fails at munmap is logged and unmapped anyway; "
-    "the page stays modified only while the file's memory object lives. When "
-    "asking the file's size fails, munmap writes up to the size known before, "
-    "which can extend a file truncated since",
+    "the page stays modified only while the file's memory object lives, and "
+    "its loss is logged. When asking the file's size fails, munmap writes up "
+    "to the size known before, which can extend a file truncated since",
     "pthread_mutex_consistent": "clears the inconsistent state an EOWNERDEAD "
     "lock left; an unlock without it makes the mutex ENOTRECOVERABLE",
     "pthread_mutexattr_setrobust": "a robust mutex always locks and unlocks "

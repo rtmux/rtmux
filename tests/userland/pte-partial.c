@@ -78,6 +78,7 @@ extern void *sticky_range_read_bad_entry(size_t *size);
 extern void sticky_range_huge(int mode);
 extern int sticky_range_stats(void);
 extern void sticky_range_stat_fail(int err, int after);
+extern void sticky_range_ino(int ino);
 extern void sticky_range_stat_hold(int on);
 extern int sticky_range_stat_held(void);
 
@@ -3490,6 +3491,63 @@ out:
     msf_stop(&f);
 }
 
+/* Whether roottask's log holds want. */
+static bool ptp_log_has(const char *want)
+{
+    char *log = eh_read_log();
+    bool found = log && strstr(log, want);
+
+    free(log);
+    return found;
+}
+
+/* An object freed with a page whose write failed at munmap says so. The log
+ * line is rate limited (eight in ten seconds), and no test before this one
+ * leaves a modified page behind.
+ */
+static void ptp_discard_logged(void)
+{
+    const char *name = "a discarded object's unwritten page is logged";
+    struct msf f = {.map = MAP_FAILED, .fd = -1, .len = MSF_LEN};
+    char why[128] = "setup failed";
+    char want[64];
+    struct timespec now = {0};
+    bool found = false;
+    int ino;
+
+    if (!msf_start_unmapped(&f)) {
+        test_fail(name, why);
+        goto out;
+    }
+    /* An inode of this run's own: the log keeps an earlier run's line. */
+    (void) clock_gettime(CLOCK_MONOTONIC, &now);
+    ino = 0x10000 + (int) (now.tv_nsec & 0xffffff);
+    sticky_range_ino(ino);
+    snprintf(want, sizeof want,
+             "dev 0x4b86 ino %d from offset 0x2000", ino);
+    f.map = mmap(NULL, MSF_LEN, PROT_READ | PROT_WRITE, MAP_SHARED, f.fd, 0);
+    if (f.map == MAP_FAILED) {
+        test_fail(name, why);
+        goto out;
+    }
+    f.map[2 * PTP_PAGE] = 'g';
+    if (inject_run("fail-msync", "write", NULL) != 0 ||
+        munmap(f.map, MSF_LEN) != 0) {
+        test_fail(name, why);
+        goto out;
+    }
+    f.map = MAP_FAILED;
+    /* The cleaner frees an unmapped file's object within seconds. */
+    for (int i = 0; !found && i < 500; ++i) {
+        found = ptp_log_has(want);
+        if (!found)
+            (void) nanosleep(&(struct timespec) {.tv_nsec = 20000000}, NULL);
+    }
+    check(found, name, "no report in /sys/log");
+out:
+    msf_stop(&f);
+}
+
 static void ptp_msync_failures(void)
 {
     ptp_msync_failure("map", ENOMEM, "msync keeps a page it could not map");
@@ -3509,6 +3567,7 @@ static void ptp_msync_failures(void)
     ptp_invalidate_second_stat_fails();
     ptp_msync_growth_stat_fails();
     ptp_munmap_stat_fails();
+    ptp_discard_logged();
     ptp_msync_grown();
     ptp_msync_grown_written(false);
     ptp_msync_grown_written(true);
