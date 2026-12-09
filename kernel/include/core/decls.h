@@ -569,6 +569,7 @@ void inject_cap_peek_window(const thread_t *act);
 void inject_send_pick_window(const thread_t *act);
 void inject_force_ready_claimed(thread_t *thp);
 void inject_notification_claim_window(const thread_t *thp);
+void inject_force_ready_seen_ready(thread_t *thp);
 void inject_unblock_force_window(thread_t *thp);
 void inject_kpage_zero_slow(const thread_t *act);
 bool inject_kpage_zero_fail(const thread_t *act);
@@ -851,6 +852,10 @@ static inline void inject_force_ready_claimed(thread_t *thp)
     (void) thp;
 }
 static inline void inject_notification_claim_window(const thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_force_ready_seen_ready(thread_t *thp)
 {
     (void) thp;
 }

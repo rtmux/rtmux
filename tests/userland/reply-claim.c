@@ -15,6 +15,9 @@
  *   completes the receive: its status must stand, and nothing of the wake may
  *   stay on the thread to end a later wait. A kill or a cancel must still be
  *   acted on.
+ * - A force_ready reads a thread as ready, and the thread is parked in a
+ *   receive with a deferred wake marked on it before the flags are looked at.
+ *   It must stay parked; it used to be made ready while still on the queue.
  * - A send finds only a receiver that waits for notifications, which it may
  *   not claim, and that receiver is woken before the send looks at it again.
  *   The send must queue; it used to take the thread for a receiver it had
@@ -730,6 +733,140 @@ out:
     }
     if (have_tr)
         (void) join_within(tr, NULL);
+    (void) test_pin_mask(~0U);
+}
+
+/* A thread that force_ready() reads as ready (seen_ready_thread_parks). */
+struct seen_ready {
+    int chid;
+    pthread_t tid;
+    atomic_int started, go, hogging, release, received, poked;
+    int rc, err, poke_rc;
+    struct _notification got;
+};
+
+static void *seen_ready_target(void *raw)
+{
+    struct seen_ready *s = raw;
+
+    (void) test_pin_mask(2);
+    atomic_store(&s->started, 1);
+    while (!atomic_load(&s->go))
+        ; /* ready, not waiting, while the hog has the hart */
+    s->rc = msg_receive(s->chid, &s->got, sizeof s->got, NULL);
+    s->err = errno;
+    atomic_store(&s->received, 1);
+    return NULL;
+}
+
+static void *seen_ready_hog(void *raw)
+{
+    struct seen_ready *s = raw;
+    uint64_t end;
+
+    if (test_pin_mask(2) != 0)
+        return NULL;
+    end = test_mono_ns() + (uint64_t) WAIT_MS * 1000000ULL;
+    atomic_store(&s->hogging, 1);
+    while (!atomic_load(&s->release) && test_mono_ns() < end)
+        ;
+    return NULL;
+}
+
+static void *seen_ready_poker(void *raw)
+{
+    struct seen_ready *s = raw;
+    char pid[16], tid[16];
+
+    (void) test_pin_mask(4); /* the stall keeps this hart */
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    snprintf(tid, sizeof tid, "%d", (int) s->tid);
+    s->poke_rc = inject_run4("poke", pid, tid, "unblock");
+    atomic_store(&s->poked, 1);
+    return NULL;
+}
+
+/* force_ready() reads a thread's state without a lock. A thread read as ready
+ * may be waiting again, with a wake deferred to a claim on it, by the time its
+ * flags are looked at: it must be left on its queue.
+ */
+static void seen_ready_thread_parks(const char *pid)
+{
+    static const char name[] = "seen_ready_thread_parks";
+    static struct seen_ready s; /* a peer left behind still uses it */
+    struct stall_watch watch = {.pid = -1};
+    pthread_t th, tp;
+    bool have_t = false, have_h = false, have_p = false;
+    struct sched_param sp;
+    int chid, coid, policy;
+    char detail[96];
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3) {
+        test_skip(name, "needs three harts");
+        return;
+    }
+    if (test_pin_mask(1) != 0 || !test_chan_open(0, &chid, &coid)) {
+        test_fail(name, "pin or channel setup failed");
+        return;
+    }
+    s = (struct seen_ready) {.chid = chid};
+    have_t = pthread_create(&s.tid, NULL, seen_ready_target, &s) == 0;
+    /* The hog runs above the target, which it takes the hart from. */
+    have_h = have_t && test_wait_flag(&s.started, 1, WAIT_MS) &&
+             pthread_getschedparam(pthread_self(), &policy, &sp) == EOK &&
+             test_start_thread(&th, policy, sp.sched_priority + 1,
+                               seen_ready_hog, &s) == EOK;
+    if (!have_h || !test_wait_flag(&s.hogging, 1, WAIT_MS) ||
+        !test_thread_blocked(s.tid, STATE_READY)) {
+        test_fail(name, "the target was not left ready");
+        goto out;
+    }
+    atomic_store(&s.go, 1);
+    if (inject_run("stall-seen-ready", pid, "5000") != 0 ||
+        stall_watch_start(&watch, "seen-ready") != 0) {
+        test_fail(name, "arm failed");
+        goto out;
+    }
+    have_p = pthread_create(&tp, NULL, seen_ready_poker, &s) == 0;
+    if (!have_p || !stall_watch_entered(&watch)) {
+        test_fail(name, "force_ready never reached the injected window");
+        goto out;
+    }
+    atomic_store(&s.release, 1); /* the target runs on to its receive */
+    if (!test_wait_flag(&s.poked, 1, WAIT_MS)) {
+        test_fail(name, "the force_ready did not return");
+        goto out;
+    }
+    stall_watch_finish(&watch);
+    check(s.poke_rc == 0 &&
+              inject_run("site-wait", "seen-ready-parked", NULL) == 0,
+          "seen_ready_thread_parks met the receive",
+          "the target did not park in the window");
+    sleep_ms(100); /* a thread wrongly readied returns now */
+    snprintf(detail, sizeof detail, "returned=%d rc=%d",
+             atomic_load(&s.received), s.rc);
+    check(!atomic_load(&s.received) &&
+              test_thread_blocked(s.tid, STATE_RECEIVE),
+          name, detail);
+    (void) msg_send_notification(coid, -1, _NOTIFICATION_CODE_MINAVAIL, 7);
+    (void) test_wait_flag(&s.received, 1, WAIT_MS);
+    snprintf(detail, sizeof detail, "returned=%d rc=%d code=%d",
+             atomic_load(&s.received), s.rc, s.got.code);
+    check(atomic_load(&s.received) && s.rc == 0 &&
+              s.got.code == _NOTIFICATION_CODE_MINAVAIL,
+          "seen_ready_thread_parks receives afterwards", detail);
+out:
+    atomic_store(&s.go, 1);
+    atomic_store(&s.release, 1);
+    stall_watch_finish(&watch);
+    if (have_p)
+        (void) join_within(tp, NULL);
+    if (have_h)
+        (void) join_within(th, NULL);
+    (void) __connect_detach((uint64_t) coid);
+    (void) channel_destroy(chid);
+    if (have_t)
+        (void) join_within(s.tid, NULL);
     (void) test_pin_mask(~0U);
 }
 
@@ -3157,6 +3294,7 @@ int test_reply_claim(void)
         notification_claim_wake(pid, CLAIM_INTERRUPT, false, hole);
         notification_claim_wake(pid, CLAIM_INTERRUPT, true, hole);
     }
+    seen_ready_thread_parks(pid);
     long_send_behind_claim(pid, LONG_SEND_LOCAL);
     long_send_behind_claim(pid, LONG_SEND_CROSS);
     long_send_behind_claim(pid, LONG_SEND_DESTROY);

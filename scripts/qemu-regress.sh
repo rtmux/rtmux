@@ -4211,6 +4211,9 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  claimed faulting disconnect notice interrupt met the claim[[:space:]]*$' \
             '^  PASS  claimed faulting disconnect notice interrupt keeps the delivery[[:space:]]*$' \
             '^  PASS  claimed faulting disconnect notice interrupt leaves the next wait[[:space:]]*$' \
+            '^  PASS  seen_ready_thread_parks met the receive[[:space:]]*$' \
+            '^  PASS  seen_ready_thread_parks[[:space:]]*$' \
+            '^  PASS  seen_ready_thread_parks receives afterwards[[:space:]]*$' \
             '^  PASS  long_send_destroyed_midway[[:space:]]*$' \
             '^  PASS  long_send_destroyed_midway ended within the hold[[:space:]]*$' \
             '^  PASS  long_send_destroyed_midway destroyed[[:space:]]*$' \

@@ -431,6 +431,7 @@ static struct {
     [STALL_NETCON_READY] = {.pid = -1},
     [STALL_RUNMASK_MOVE] = {.pid = -1},
     [STALL_NOTIFY_CLAIM] = {.pid = -1},
+    [STALL_SEEN_READY] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -578,6 +579,8 @@ static int inject_poke(uint64_t pid, uint64_t arg)
         return ESRCH;
     if (action == INJECT_POKE_STOP)
         unready(thp, STATE_STOPPED);
+    else if (action == INJECT_POKE_UNBLOCK)
+        (void) force_ready(thp, ETIMEDOUT);
     else
         ready(thp);
     tthread_unpin(thp);
@@ -1518,6 +1521,27 @@ void inject_notification_claim_window(const thread_t *thp)
 {
     (void) inject_stall_pred(STALL_NOTIFY_CLAIM, thp->process->pid, NULL, NULL,
                              inject_wake_deferred, (void *) thp);
+}
+
+static bool inject_receive_parked(void *raw)
+{
+    const thread_t *thp = raw;
+
+    return __atomic_load_n(&thp->state, __ATOMIC_ACQUIRE) == STATE_RECEIVE &&
+           !(__atomic_load_n(&thp->internal_flags, __ATOMIC_ACQUIRE) &
+             RTMUX_ITF_WAIT_PENDING);
+}
+
+/* Called by force_ready once it has read thp as ready and before it looks at
+ * thp's flags.
+ */
+void inject_force_ready_seen_ready(thread_t *thp)
+{
+    if (inject_stall_pred(STALL_SEEN_READY, thp->process->pid, NULL, NULL,
+                          inject_receive_parked, thp) &&
+        atomic_load_explicit(&stall_site[STALL_SEEN_READY].done_seen,
+                             memory_order_acquire))
+        ITF_SET(thp, RTMUX_ITF_MSG_FORCE_RDY);
 }
 
 /* Claim the one-shot stall armed at site for prp and spin until thp has one of
@@ -2640,10 +2664,7 @@ static bool inject_deferred_fire_past(void *arg)
     const struct deferred_fire_wait *w = arg;
 
     return atomic_load_explicit(&deferred_returned, memory_order_acquire) &&
-           thread_wake_seq(w->thp) != w->seq &&
-           __atomic_load_n(&w->thp->state, __ATOMIC_ACQUIRE) == STATE_RECEIVE &&
-           !(__atomic_load_n(&w->thp->internal_flags, __ATOMIC_ACQUIRE) &
-             RTMUX_ITF_WAIT_PENDING);
+           thread_wake_seq(w->thp) != w->seq && inject_receive_parked(w->thp);
 }
 
 /* Called by timeout_deferred_fire between its last look at thp's timeout and
@@ -3710,6 +3731,9 @@ void kext_debug_inject(void *data)
     case INJECT_OP_STALL_NOTIFY_CLAIM:
         ret = inject_stall_arm(STALL_NOTIFY_CLAIM, arg0, arg1);
         break;
+    case INJECT_OP_STALL_SEEN_READY:
+        ret = inject_stall_arm(STALL_SEEN_READY, arg0, arg1);
+        break;
     case INJECT_OP_STALL_CLAIM_HELD:
         ret = inject_stall_arm(STALL_CLAIM_HELD, arg0, arg1);
         break;
@@ -3753,6 +3777,9 @@ void kext_debug_inject(void *data)
             ret =
                 atomic_load_explicit(&stall_site[STALL_NOTIFY_CLAIM].done_seen,
                                      memory_order_acquire);
+        else if (arg0 == INJECT_SITE_SEEN_READY_PARKED)
+            ret = atomic_load_explicit(&stall_site[STALL_SEEN_READY].done_seen,
+                                       memory_order_acquire);
         else if (arg0 == INJECT_SITE_LOAN_MATCH_RELEASED)
             ret = atomic_load_explicit(
                 &stall_site[STALL_LOAN_MATCH].released_seen,

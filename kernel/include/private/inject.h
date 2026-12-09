@@ -311,12 +311,14 @@ enum {
 
 /* POKE(pid, tid << 8 | action): act on thread tid (as pthread_t) of pid as a
  * stray waker or a teardown would: INJECT_POKE_READY calls ready() on it,
- * INJECT_POKE_STOP unready()s it into STATE_STOPPED. For tests that hold a
- * scheduler window open and need a second party in it. ret is EOK or ESRCH.
+ * INJECT_POKE_STOP unready()s it into STATE_STOPPED, INJECT_POKE_UNBLOCK calls
+ * force_ready() on it, as a SIGEV_UNBLOCK does. For tests that hold a scheduler
+ * window open and need a second party in it. ret is EOK or ESRCH.
  */
 #define INJECT_OP_POKE 41
 #define INJECT_POKE_READY 0
 #define INJECT_POKE_STOP 1
+#define INJECT_POKE_UNBLOCK 2
 
 /* SCHED_STATS(what): what 0, ret is how many remote dispatch locks a steal scan
  * took on a queue it then found empty, since boot; what 1, how many times
@@ -840,6 +842,15 @@ enum {
  */
 #define INJECT_OP_STALL_NOTIFY_CLAIM 225
 
+/* STALL_SEEN_READY(pid, ms): the next force_ready that reads a thread of
+ * process pid as ready is held before it looks at the thread's flags, until the
+ * thread is parked in a receive, the site is released or ms milliseconds pass.
+ * A parked thread is then given MSG_FORCE_RDY, as a wake deferred to a claim
+ * taken on it in that window would. SITE_STATUS(INJECT_SITE_SEEN_READY_PARKED)
+ * reports whether the thread parked.
+ */
+#define INJECT_OP_STALL_SEEN_READY 226
+
 /* COPIER_HOLD_INFO(0, 0): the last STALL_COPIER hold, for a test to report when
  * its check fails, in one snapshot: INJECT_COPIER_HOLD_NONE if none was taken
  * since the arm, else the milliseconds it lasted (so far, while it is on) times
@@ -989,6 +1000,7 @@ enum inject_site {
     STALL_CAP_SWEEP,
     STALL_REMOTE_END,
     STALL_NOTIFY_CLAIM,
+    STALL_SEEN_READY,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -1009,7 +1021,8 @@ enum inject_site {
     INJECT_SITE_STOP_PARKED_WAITED,
     INJECT_SITE_THREAD_CONT_STOP,
     INJECT_SITE_KEYDATA_RELEASED,
-    INJECT_SITE_NOTIFY_CLAIM_WOKEN
+    INJECT_SITE_NOTIFY_CLAIM_WOKEN,
+    INJECT_SITE_SEEN_READY_PARKED
 };
 
 #define INJECT_SPIN_MAX_MS 10000

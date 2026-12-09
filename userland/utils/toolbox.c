@@ -167,7 +167,7 @@ static const struct toolbox_applet applets[] = {
      "stall-block PID TID [MS] | stall-ready PID TID MS | stall-steal PID TID "
      "MS | "
      "stall-reprio PID TID MS | stall-timer-fire PID TID MS | "
-     "poke PID TID ready|stop | sched-stats | steal-stats [CPUS] | "
+     "poke PID TID ready|stop|unblock | sched-stats | steal-stats [CPUS] | "
      "as-lock-stats | "
      "serve | "
      "hold-exit-destroy PID MS | hold-exit-thread PID TID MS | "
@@ -205,7 +205,7 @@ static const struct toolbox_applet applets[] = {
      "block-release-sender PID TID [repair] | "
      "xfer-trace PID | xfer-stats N | copier-hold-info | "
      "stall-claim-held PID MS | stall-force-claimed PID MS | "
-     "stall-notify-claim PID MS | "
+     "stall-notify-claim PID MS | stall-seen-ready PID MS | "
      "stall-cap-peek PID TID | stall-send-pick PID TID | "
      "stall-cap-sweep PID TID MS | "
      "grant-cap PID ipc|pa|debug|process|sched | net-cred PID COID | "
@@ -4190,6 +4190,8 @@ static int applet_inject(int argc, char **argv)
             [INJECT_SITE_KEYDATA_RELEASED] = "keydata-released",
             [STALL_NOTIFY_CLAIM] = "notify-claim",
             [INJECT_SITE_NOTIFY_CLAIM_WOKEN] = "notify-claim-woken",
+            [STALL_SEEN_READY] = "seen-ready",
+            [INJECT_SITE_SEEN_READY_PARKED] = "seen-ready-parked",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -4363,12 +4365,15 @@ static int applet_inject(int argc, char **argv)
             : !strcmp(argv[1], "stall-switch") ? INJECT_OP_STALL_SWITCH
                                                : INJECT_OP_STALL_TIMER_FIRE,
             argv[2], argv[3], argv[4]);
-    } else if (argc == 4 && !strcmp(argv[1], "stall-notify-claim")) {
+    } else if (argc == 4 && (!strcmp(argv[1], "stall-notify-claim") ||
+                             !strcmp(argv[1], "stall-seen-ready"))) {
         uint64_t pid, ms;
 
         if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms))
             return 2;
-        rc = inject_call(INJECT_OP_STALL_NOTIFY_CLAIM, pid, ms);
+        rc = inject_call(argv[1][6] == 'n' ? INJECT_OP_STALL_NOTIFY_CLAIM
+                                           : INJECT_OP_STALL_SEEN_READY,
+                         pid, ms);
     } else if (argc == 4 && (!strcmp(argv[1], "stall-claim-held") ||
                              !strcmp(argv[1], "stall-force-claimed"))) {
         rc = inject_call(argv[1][6] == 'c' ? INJECT_OP_STALL_CLAIM_HELD
@@ -4387,10 +4392,21 @@ static int applet_inject(int argc, char **argv)
         rc = inject_call(INJECT_OP_SLOW_REAP, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));
     } else if (argc == 5 && !strcmp(argv[1], "poke")) {
-        rc = inject_call(INJECT_OP_POKE, strtoul(argv[2], NULL, 0),
-                         strtoul(argv[3], NULL, 0) << 8 |
-                             (strcmp(argv[4], "stop") ? INJECT_POKE_READY
-                                                      : INJECT_POKE_STOP));
+        static const char *const actions[] = {
+            [INJECT_POKE_READY] = "ready",
+            [INJECT_POKE_STOP] = "stop",
+            [INJECT_POKE_UNBLOCK] = "unblock",
+        };
+        const unsigned nactions = sizeof actions / sizeof actions[0];
+        unsigned action = 0;
+        uint64_t pid, tid;
+
+        while (action < nactions && strcmp(argv[4], actions[action]))
+            action++;
+        if (action == nactions || inject_parse_u64(argv[2], &pid) ||
+            inject_parse_u64(argv[3], &tid) || tid > UINT32_MAX)
+            return 2;
+        rc = inject_call(INJECT_OP_POKE, pid, tid << 8 | action);
     } else if (argc == 2 && !strcmp(argv[1], "sched-stats")) {
         rc = inject_call(INJECT_OP_SCHED_STATS, 0, 0);
         if (rc >= 0)
