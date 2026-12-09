@@ -26,6 +26,7 @@ PROGS = $(BUILD_BASE)/rt-latency $(BUILD_BASE)/timer-jitter \
         $(BUILD_BASE)/preempt-latency \
         $(BUILD_BASE)/mutex-wake \
         $(BUILD_BASE)/mutex-uncontended \
+        $(BUILD_BASE)/icount-gate \
         $(BUILD_BASE)/ipc-contention \
         $(BUILD_BASE)/ist-drain-load \
         $(BUILD_BASE)/teardown-span \
@@ -40,7 +41,7 @@ SRCS = latency.c timer-jitter.c pi-inversion-xfail.c lkl-gate.c lkl-measure.c \
        rcu-lookup-measure.c revoke-stress.c ipc-roundtrip.c \
        ipc-priority-donation.c mem-pressure.c irq-notify.c tickless-idle.c \
        monotonic-time.c rr-fairness.c sporadic-budget.c logger-restart.c \
-       preempt-latency.c mutex-wake.c mutex-uncontended.c ipc-contention.c \
+       preempt-latency.c mutex-wake.c mutex-uncontended.c icount-gate.c ipc-contention.c \
        ist-drain-load.c teardown-span.c pte-span.c \
        irq-latency.c gpio-latency.c
 OBJS = $(SRCS:%.c=$(OBJDIR)/%.o)
@@ -211,6 +212,11 @@ $(BUILD_BASE)/mutex-wake: $(OBJDIR)/mutex-wake.o $(CRT0_O) $(LIBC_SO)
 	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $< $(LIBC_SO)
 
 $(BUILD_BASE)/mutex-uncontended: $(OBJDIR)/mutex-uncontended.o $(CRT0_O) $(LIBC_SO)
+	@mkdir -p $(@D)
+	$(msg) LD $@
+	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $< $(LIBC_SO)
+
+$(BUILD_BASE)/icount-gate: $(OBJDIR)/icount-gate.o $(CRT0_O) $(LIBC_SO)
 	@mkdir -p $(@D)
 	$(msg) LD $@
 	$(Q)$(LD) -nostdlib -o $@ $(CRT0_O) $< $(LIBC_SO)

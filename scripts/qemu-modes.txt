@@ -24,6 +24,7 @@ hang-inject    # waived: needs a gdb stub and a deliberately hung guest (--gdb-o
 hart-watchdog
 hart-watchdog-console
 hart-watchdog-idle
+icount-gate
 interactive-smoke
 ipc-contention
 ipc-priority-donation

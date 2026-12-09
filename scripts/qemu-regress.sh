@@ -662,6 +662,9 @@ Options:
                     tickless-idle (quiet-hart tick drop + one-shot deadline),
                     fault-recovery (fault taxonomy smoke),
                     monotonic-time (continuous clock across a skipped-tick gap),
+                    icount-gate (exact instruction counts of named kernel
+                    paths; CPUS=1 on the instruction-count clock, checked
+                    against docs/rt-budgets.md),
                     pi-inversion-xfail, rcu-lookup-measure, revoke-stress,
                     lock-debug (8-hart FIFO ticket and lock rank checks),
                     smp-invariants (CPUS=8 bounded SMP invariant smoke; it
@@ -1938,6 +1941,19 @@ rt-abuse|rt-abuse-instr)
     echo "  NOTE     ${MODE}: spawn-heavy timing mode, CPUS=${CPUS}," \
         "TCG translation cache ${EMU_TCG_TB_SIZE} MiB (EMU_TCG_TB_SIZE)"
     ;;
+icount-gate)
+    # Instruction counts of named kernel paths: only one hart on the
+    # instruction-count clock gives repeatable counts, so any other setting is
+    # refused here, and the guest refuses it again from its own view.
+    export EMU_ICOUNT="${EMU_ICOUNT-1}"
+    export CPUS="${CPUS:-1}"
+    if [ "$EMU_ICOUNT" != 1 ] || [ "$CPUS" != 1 ]; then
+        echo "qemu-regress: icount-gate needs CPUS=1 and EMU_ICOUNT=1, the" \
+            "instruction-count clock shift its baselines are keyed to, got" \
+            "CPUS=${CPUS} EMU_ICOUNT=${EMU_ICOUNT:-off}" >&2
+        exit 2
+    fi
+    ;;
 soak)
     # The suite's laps on the harts the nightly laps use (emu.sh's default),
     # under rt-abuse's critical task: a timing mode, as rt-abuse is. It runs on
@@ -1996,7 +2012,7 @@ fi
 # anchored suite marker).
 PASS_GREP=-F
 case "$MODE" in
-    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm|crash-storm|rt-abuse|soak)
+    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|icount-gate|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm|crash-storm|rt-abuse|soak)
         BEGIN_MARKER="RTMux ${MODE}: BEGIN"
         PASS_MARKER="RTMux ${MODE}: PASS"
         FAIL_MARKER="RTMux ${MODE}: FAIL"
@@ -4077,6 +4093,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     if [ "$MODE" = "rt-check-instr" ]; then
         report_teardown_span "$log" || return 1
         report_pte_span "$log" || return 1
+    fi
+
+    if [ "$MODE" = "icount-gate" ]; then
+        python3 scripts/icount-gate-check.py "$log" docs/rt-budgets.md || {
+            echo "  FAIL     icount-gate verdict"
+            return 1
+        }
     fi
 
     if [ "$MODE" = "soak" ]; then

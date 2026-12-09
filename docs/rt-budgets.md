@@ -10,22 +10,25 @@ multi-core host that runs these gates with `qemu-system-riscv64` 8.2.2 (virt,
 multi-threaded TCG, up to 8 vCPUs, 256 MB); each block's `target:` field records
 the exact configuration of that run.
 
-| Class | Initial budget | Measurement owner | Platform |
-| --- | --- | --- | --- |
-| Hard IRQ claim/mask/record | measured, absolute FU740-gated | hard-irq claim to ist dispatch block below (tracelogger-irq) | qemu-only PB-TIMER-RDTIME, PB-INTC-PLIC |
-| Interrupt-to-IST dispatch | measured, absolute FU740-gated | hard-irq claim to ist dispatch block below (tracelogger-irq) | qemu-only PB-TIMER-RDTIME, PB-INTC-PLIC |
-| IST drain-before-unmask | measured, TCG-dependent | NVMe IST drain-before-unmask block below (CONFIG_MEASURE_IST_DRAIN) | qemu-only PB-INTC-PLIC, PB-DMA-COHERENT, PB-MMIO-ORDER |
-| High-priority periodic wake jitter | under 250 us on QEMU baseline | cyclictest analogue | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET |
-| Timer expiry error | under 250 us on QEMU baseline | timer-jitter test | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET |
-| Mutex uncontended lock/unlock | measured, TCG-dependent | uncontended mutex lock/unlock blocks below (mutex-uncontended) | qemu-only PB-TIMER-RDTIME |
-| Mutex contended wake | measured, TCG-dependent | contended prio_inherit mutex wake block below (mutex-wake) | qemu-only PB-TIMER-RDTIME |
-| Priority-inheritance boost span | measured, TCG-dependent | prio_inherit boost-to-restore span block below (tracelogger-pi) | qemu-only PB-TIMER-RDTIME |
-| Per-kernel-call kernel-side cost | measured, absolute FU740-gated | per-kernel-call cost blocks below (tracelogger-kcall) | qemu-only PB-TIMER-RDTIME |
-| LKL host-op wait | measured, TCG-dependent | LKL host-op wait-span block below (tracelogger-lkl-fsd/netd) | qemu-only PB-TIMER-RDTIME |
-| Message round trip | under 100 us same CPU, under 250 us cross CPU | send/receive/reply benchmark | qemu-only PB-TIMER-RDTIME |
-| Periodic task lateness under abuse | 20 ms QEMU functional budget, no miss in 10 000 periods; hardware budget open (1 000 000 periods on a named board) | periodic task lateness under abuse blocks below (`make check-rt-abuse`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET |
-| Periodic task lateness over a soak | 115 ms QEMU functional threshold on one hart, no miss over the soak (not a 1 ms real-time claim: the period is 1 ms, the threshold bounds the emulator; the soak reports p50/p99/max and the longest late run) | periodic task lateness over a soak block below (`make check-soak`, `make check-laps LAPS_MODE=soak LAPS=8`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET |
-| LKL request round trip | under 2 ms on QEMU baseline | `lkl-measure` and traced `lkl-fsd`/`lkl-netd` QEMU rows; FU740 rows required before hardware claims | qemu-only PB-TIMER-RDTIME, PB-DMA-COHERENT |
+| Class | Initial budget | Measurement owner | Platform | Gate |
+| --- | --- | --- | --- | --- |
+| Hard IRQ claim/mask/record | measured, absolute FU740-gated | hard-irq claim to ist dispatch block below (tracelogger-irq) | qemu-only PB-TIMER-RDTIME, PB-INTC-PLIC | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
+| Interrupt-to-IST dispatch | measured, absolute FU740-gated | hard-irq claim to ist dispatch block below (tracelogger-irq) | qemu-only PB-TIMER-RDTIME, PB-INTC-PLIC | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
+| IST drain-before-unmask | measured, TCG-dependent | NVMe IST drain-before-unmask block below (CONFIG_MEASURE_IST_DRAIN) | qemu-only PB-INTC-PLIC, PB-DMA-COHERENT, PB-MMIO-ORDER | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
+| High-priority periodic wake jitter | under 250 us on QEMU baseline | cyclictest analogue | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
+| Timer expiry error | under 250 us on QEMU baseline | timer-jitter test | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
+| Mutex uncontended lock/unlock | measured, TCG-dependent | uncontended mutex lock/unlock blocks below (mutex-uncontended) | qemu-only PB-TIMER-RDTIME | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
+| Mutex contended wake | measured, TCG-dependent | contended prio_inherit mutex wake block below (mutex-wake) | qemu-only PB-TIMER-RDTIME | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
+| Priority-inheritance boost span | measured, TCG-dependent | prio_inherit boost-to-restore span block below (tracelogger-pi) | qemu-only PB-TIMER-RDTIME | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
+| Per-kernel-call kernel-side cost | measured, absolute FU740-gated | per-kernel-call cost blocks below (tracelogger-kcall) | qemu-only PB-TIMER-RDTIME | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
+| LKL host-op wait | measured, TCG-dependent | LKL host-op wait-span block below (tracelogger-lkl-fsd/netd) | qemu-only PB-TIMER-RDTIME | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
+| Message round trip | under 100 us same CPU, under 250 us cross CPU | send/receive/reply benchmark | qemu-only PB-TIMER-RDTIME | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
+| Periodic task lateness under abuse | 20 ms QEMU functional budget, no miss in 10 000 periods; hardware budget open (1 000 000 periods on a named board) | periodic task lateness under abuse blocks below (`make check-rt-abuse`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET | observation-only: guest-time lateness under abuse, non-blocking lane |
+| Periodic task lateness over a soak | 115 ms QEMU functional threshold on one hart, no miss over the soak (not a 1 ms real-time claim: the period is 1 ms, the threshold bounds the emulator; the soak reports p50/p99/max and the longest late run) | periodic task lateness over a soak block below (`make check-soak`, `make check-laps LAPS_MODE=soak LAPS=8`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET | observation-only: guest-time soak on the instruction-count clock, whole-run lateness rather than one path's count, nightly |
+| LKL request round trip | under 2 ms on QEMU baseline | `lkl-measure` and traced `lkl-fsd`/`lkl-netd` QEMU rows; FU740 rows required before hardware claims | qemu-only PB-TIMER-RDTIME, PB-DMA-COHERENT | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
+| Null kernel call instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Null kernel call instruction count |
+| Same-priority yield round trip instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Yield round trip instruction count |
+| Direct message round trip instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Direct message round trip instruction count |
 
 ## Measurement Block Format
 
@@ -5280,6 +5283,141 @@ config: qemu-system-riscv64 8.2.2 virt, 1 vCPU, 256 MB, TCG, bundled OpenSBI, co
 baseline: 2336 of 2336 text pages added (100.0%), 292 per child; one child 960 resident pages, 898 private; pa.free_bytes 4211712 bytes (1028 pages) per child (two runs: 4213248 and 4211712)
 result: 0 of 2336 text pages added (0.0%); one child 960 resident pages, 668 private; pa.free_bytes 2762752 bytes (674 pages) per child (two runs, both the same)
 rollback-threshold: 10% of 8 x the text pages added, or more than 247 private pages in one child beyond its executable's writable PT_LOAD pages (leak-gate fails); measured 247 with 421 writable pages (668 private) and with 696 (943 private, text_pages=297, 0 of 2376 added)
+```
+
+## Instruction-Count Gate
+
+Wall-clock rows above depend on the host, so no wall-clock row blocks a change.
+A row that counts the instructions a named kernel path retires does not: on one
+hart under QEMU's instruction-count clock (`EMU_ICOUNT=1`) the same path
+retires the same instructions on every run. `make check-icount-gate` boots
+`tests/userland/rt-latency/icount-gate` in that configuration and fails when a
+count moves.
+
+The boot line carries `rtmux.icount=<shift>`, and only then does the kernel let
+user mode read `instret` (`arch/riscv/startup/init-cpu.c`); an ordinary boot
+keeps that counter trapped. Only the boot hart is set up, so the mode is a
+one-hart mode.
+
+Calibration runs before any row, and the run is rejected when any step fails:
+
+- the boot line asks for the instruction-count clock, and `CPUS` is 1
+  (`scripts/qemu-regress.sh` refuses any other setting, and the guest checks
+  its own hart count and boot line again);
+- an empty bracket (two reads of the counter) costs the same on ten samples;
+- a loop of known length costs exactly its length, 1 + 2n instructions at
+  n = 100 and n = 10000, so the counter is exact and the bracket adds nothing
+  that depends on the loop;
+- a loop of one million instructions advances the time counter by the amount
+  the clock shift predicts, within 5 percent, so a mismatched shift or clock is
+  caught;
+- a null kernel call retires kernel instructions, so the counter covers both
+  user and supervisor mode.
+
+Privilege coverage: user and supervisor mode are counted and checked. Firmware
+(machine mode) is not checked, because user mode has no call that reaches it
+alone; a path that enters firmware is not a gated row. Measured with shift 1:
+the empty bracket costs 1 instruction (2 counter units on QEMU 8.2.2), and a
+one-million-instruction loop
+advances the time counter 40129 ticks (2006486 instructions including timer
+interrupts).
+
+Each row is measured up to forty times. Every sample starts from a fresh clock
+reading (not a tick boundary: the clock has nanosecond resolution), and the
+sample is the counter difference minus the empty bracket. A row is gated when at
+least ten samples give its lowest count. A timer interrupt that lands inside a
+bracket only adds instructions, so a disturbed sample is higher and is
+discarded; extra work on the path raises the lowest count itself and fails the
+baseline. The lowest count is the warm path: work that runs in only some
+samples, with warm-up and state otherwise the same, is not seen, and a row that
+needs that is not gated here. A row with fewer than ten agreeing samples fails
+the run and prints all forty. The counter reads instructions on QEMU 11.0.2 and 2^shift times that
+on QEMU 8.2.2 (the empty bracket costs 1 or 2 at shift 1); calibration finds
+which, accepts only those, and every count is in instructions, the same on both.
+The three rows below are the segments gated so far:
+
+- null kernel call: the `ecall` of slot 0 through trap entry, dispatch and
+  return;
+- same-priority yield round trip: one `sched_yield` of a FIFO thread with a
+  peer of equal priority that yields straight back, so two context switches
+  and the peer's own call and loop step;
+- direct message round trip: `msg_send` to a higher-priority thread of the same
+  process, which receives and replies, so one send, one receive and one reply.
+
+The yield and message brackets span a blocked endpoint, so they count the
+peer's executed instructions between the two reads of the sender; they are
+whole round trips, not the kernel's share alone, and the peer runs the same
+code on every sample. The message row sends 8 bytes, which the kernel carries
+in its short-message buffer: it covers the ordinary transfer path, not the
+matched-long-send path of SMP.
+
+`scripts/icount-gate-check.py` compares each printed row with its block below.
+The count must equal `max-count`: more is extra work, fewer means the baseline
+is stale and must be updated in the same change. The block's `config-hash`
+(sha256 of `.config`), `compiler` and `clock-shift` must be those of the run,
+or the baseline is refused rather than compared. A row the guest prints that
+has no block, or a block whose row is missing, fails.
+
+Every row of the table at the top carries a gate label, either `gated: <class
+of an rt-budget block>` or `observation-only: <why>`;
+`scripts/rt-budgets-check.py` fails a row with neither, and fails a `gated`
+label whose block does not exist or carries no `gate-row`.
+
+```rt-budget
+class: Null kernel call instruction count
+unit: count
+gate-row: null-kcall
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 526
+p99-count: 526
+budget-count: 526
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Yield round trip instruction count
+unit: count
+gate-row: yield-roundtrip
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 2187
+p99-count: 2187
+budget-count: 2187
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Direct message round trip instruction count
+unit: count
+gate-row: ipc-roundtrip
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 6197
+p99-count: 6197
+budget-count: 6197
+histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
 ## Required Tests
