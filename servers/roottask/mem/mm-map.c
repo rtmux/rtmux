@@ -161,6 +161,14 @@ static struct mm_map_internal *rdecl split_one(struct mm_map_head *mh,
     new = map_alloc();
     if (!new)
         return NULL;
+
+    /* A walk of an object's mappings (memref_walk), which holds no address
+     * space, steps under map_mutex: it must see the range whole or restart.
+     * map_mutex is taken before the map head's lock, which is a spin lock held
+     * for list operations only and never across a wait for another lock, and
+     * nothing takes map_mutex with the head's lock held.
+     */
+    pthread_mutex_lock(&map_mutex);
     map_write_lock(mh);
     new->map.next = mm->map.next;
     new->map.offset =
@@ -184,8 +192,9 @@ static struct mm_map_internal *rdecl split_one(struct mm_map_head *mh,
     new->map.reloc = mm->map.reloc;
     /* MAPFIELDS: copy other mm_map fields. */
     mm->map.next = &new->map;
-    map_write_unlock(mh);
     memref_walk_restart(mh);
+    map_write_unlock(mh);
+    pthread_mutex_unlock(&map_mutex);
     return new;
 }
 
@@ -555,16 +564,18 @@ static int rdecl coalese_one(struct mm_map_head *mh, struct mm_map *mm)
     if (mm->extra_flags != next->map.extra_flags)
         return 0;
     /* MAPFIELDS: check other mmap fields for match */
-    memref_del(&next->map);
+    pthread_mutex_lock(&map_mutex); /* as in split_one() */
     map_write_lock(mh);
+    memref_del(&next->map);
     mm->end = next->map.end;
     mm->next = next->map.next;
     mm->last_page_bss = next->map.last_page_bss;
     if (mh->rover == &next->map) {
         mh->rover = mm;
     }
-    map_write_unlock(mh);
     memref_walk_restart(mh);
+    map_write_unlock(mh);
+    pthread_mutex_unlock(&map_mutex);
     map_free(next, next);
     return 1;
 }

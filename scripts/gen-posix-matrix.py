@@ -736,6 +736,17 @@ STUB_OVERRIDES = {
         "supports pid 0/current process; live and stale foreign pids fail closed "
         "with ENOSYS for RTMux's current-thread scheduling model",
     ),
+    "msync": (
+        "partial",
+        "a modified page of a file mapping that cannot be mapped or "
+        "written fails msync with that error (ENOSPC for a short write) and "
+        "stays modified for a later call, while the other pages are written; "
+        "pages past the file's size are not written, but when asking the size "
+        "fails the one taken before is used, which can extend a file truncated "
+        "since. Only pages marked modified are written: the first store to a "
+        "clean page sets its dirty bit, and the kernel sets it for its own "
+        "stores, also for a page a faulted copy may not have reached",
+    ),
 }
 
 DESIGN_NOTES = {
@@ -751,7 +762,9 @@ DESIGN_NOTES = {
     "munmap": "unmapping part of a 2 MiB region that lies wholly past the end "
     "of a shared object needs a page table to keep the rest marked past the "
     "end; with none to be had munmap fails with ENOMEM (not a POSIX munmap "
-    "error) and the mapping stays as it was",
+    "error) and the mapping stays as it was. A file "
+    "mapping whose write-back fails at munmap is logged and unmapped anyway; "
+    "the page stays modified only while the file's memory object lives",
     "pthread_mutex_consistent": "clears the inconsistent state an EOWNERDEAD "
     "lock left; an unlock without it makes the mutex ENOTRECOVERABLE",
     "pthread_mutexattr_setrobust": "a robust mutex always locks and unlocks "

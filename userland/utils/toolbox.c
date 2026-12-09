@@ -29,6 +29,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/procfs.h>
+#include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
 #include <sys/states.h>
 #include <sys/stat.h>
@@ -213,6 +214,8 @@ static const struct toolbox_applet applets[] = {
      "pte-superpage PID VA | "
      "pte-clear-superpage PID VA | pte-probe PID VA | "
      "fail-pte-map PID PAGES | fail-pte-table PID [bad] | "
+     "fail-msync map|write|short|collect|collect-all|collect-lost|off | "
+     "msync-failed map|write|short|collect|collect-all|collect-lost | "
      "manip-partial MIN | "
      "prio-settle-thread MIN | prio-settle-idle MIN | prio-settle-departure "
      "MAX | "
@@ -3315,6 +3318,38 @@ static bool watch_put(char c)
     return n == 1;
 }
 
+/* Arm roottask to fail the next write-back of a modified file page as name says
+ * ("off" disarms), or with query ask whether one took that arm: 0 on success or
+ * if one did, 1 otherwise, 2 for an unknown name. The write-back is roottask's,
+ * so this is its debug request rather than the kernel's.
+ */
+static int inject_msync(const char *name, bool query)
+{
+    static const char *const names[] = {
+        [0] = "off",
+        [PGRP_MSYNC_FAIL_MAP] = "map",
+        [PGRP_MSYNC_FAIL_WRITE] = "write",
+        [PGRP_MSYNC_FAIL_SHORT] = "short",
+        [PGRP_MSYNC_FAIL_COLLECT] = "collect",
+        [PGRP_MSYNC_FAIL_COLLECT_ALL] = "collect-all",
+        [PGRP_MSYNC_FAIL_COLLECT_LOST] = "collect-lost",
+    };
+    struct _proc_jobctl msg;
+
+    for (int i = query; i < (int) (sizeof names / sizeof names[0]); i++) {
+        if (strcmp(name, names[i]))
+            continue;
+        memset(&msg, 0, sizeof msg);
+        msg.type = _PROC_JOBCTL;
+        msg.subtype = _PROC_JOBCTL_DEBUG;
+        msg.arg = PGRP_DEBUG_MSYNC_FAIL;
+        msg.arg2 = query ? -i : i;
+        /* ipc-send: utils -> roottask-core */
+        return msg_sendnc(ROOTTASK_COID, &msg, sizeof msg, NULL, 0) != 0;
+    }
+    return 2;
+}
+
 static int inject_call(unsigned op, uint64_t a0, uint64_t a1)
 {
     struct kcall_args_debug_inject args = {.op = op, .arg0 = a0, .arg1 = a1};
@@ -4859,6 +4894,11 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "fail-pte-map")) {
         rc = inject_call(INJECT_OP_FAIL_PTE_MAP, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));
+    } else if (argc == 3 && (!strcmp(argv[1], "fail-msync") ||
+                             !strcmp(argv[1], "msync-failed"))) {
+        bool query = argv[1][0] == 'm';
+
+        return inject_msync(argv[2], query);
     } else if (argc == 3 && !strcmp(argv[1], "manip-partial")) {
         /* Exit 0 when the last failed MAP had done at least MIN pages. */
         rc = inject_call(INJECT_OP_MANIP_PARTIAL, 0, 0);

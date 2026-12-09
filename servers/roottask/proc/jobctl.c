@@ -426,6 +426,8 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
             return proc_exit_unmap_fail_arm((pid_t) arg2);
         if ((unsigned) arg == PGRP_DEBUG_WRITE_FAIL)
             return mem_write_fail_arm(arg2);
+        if ((unsigned) arg == PGRP_DEBUG_MSYNC_FAIL)
+            return mm_sync_fail_arm(arg2);
         if (arg == PGRP_DEBUG_MAP_HOLD || arg == PGRP_DEBUG_MAP_HOLD_EARLY)
             return vm_map_hold_arm((pid_t) arg2,
                                    arg == PGRP_DEBUG_MAP_HOLD_EARLY);

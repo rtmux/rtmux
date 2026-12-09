@@ -138,15 +138,20 @@ struct mm_object_shared {
 struct mm_object_fd {
     struct mm_object mem;
     int fd;
+    dev_t dev; /* beside fd: the two halves of a word */
     time_t ftime;
     ino_t ino;
-    dev_t dev;
     char *name;
 
-    /* The ticket of the stat the size and ftime above come from (vm_open_fd),
-     * in the order the stats were asked for. Under the object lock.
+    /* The tickets of the stats applied to the object, in the order the stats
+     * were asked for: stat_seq of the last a MAP applied (vm_open_fd). size_seq
+     * is that of the one the size comes from, which a write-back's may be as
+     * well, or the ticket of a later collection that found a store (msync.c): a
+     * size asked before it may predate that store and is not taken. Under the
+     * object lock.
      */
     uint64_t stat_seq;
+    uint64_t size_seq;
 
     /* The file as private mappings share it (vm-fd.c): the server's channel and
      * the file's status when the object was made. Set once, under fdmem_mutex;

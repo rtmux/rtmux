@@ -68,7 +68,9 @@ created with `PTE_D` clear:
   only page the chunk can have reached, as a chunk lies within one entry and
   a tracked entry is a 4 KiB leaf. If the chunk wrote nothing the page is
   marked without a store, and the write-back writes it whole. A yield counts
-  whole chunks and is exact. Entries for kernel addresses count their bytes and mark nothing. The
+  whole chunks and is exact, and so does a fault in reading a source vector
+  entry, or a refused one, which stops between chunks: neither adds the byte.
+  Entries for kernel addresses count their bytes and mark nothing. The
   entry's write permission is not looked at when marking: `mprotect(PROT_READ)`
   between the copy and the mark must not lose the store. Before the copy,
   `mm_map_xfer` fails the transfer (`EFAULT`) when a page of its destination
@@ -110,10 +112,9 @@ created with `PTE_D` clear:
   Nothing else in the kernel stores into a user page through the direct map
   except the transfer, device DMA and physical zeroing (`kernel_page_zero`,
   `pa.c`): the zeroing of a page that is not mapped yet, and roottask's
-  `zero_lost` of live cached pages past a new, shorter size, which leaves the
-  entries' bits as they are; a store before the shrink makes the next
-  collection flag the page, and the write-back drops the flag of a page wholly
-  past the size.
+  `zero_lost` of live cached pages past a new size, which leaves alone every
+  page with a dirty bit set (see below), so the next collection finds the store
+  and the write-back that follows decides what becomes of it.
 * A store by a device (DMA), and roottask's own fill of a page from the file
   through the direct map, are not seen and are not user stores: a driver that
   fills a user page of a tracked mapping by DMA has to mark it itself, and a
@@ -126,8 +127,9 @@ one meaning for a file: a store was seen and has not reached the file.
 ## Collecting
 
 Roottask turns the entries' bits into the pages' flag when it is about to need
-them: before a write-back, before a reload decision, when a mapping goes away,
-and when the object's size changes.
+them: before a write-back and when a mapping goes away. Before a reload and
+when the object's size changes it only looks (`PTE_OP_PEEK`), and leaves the
+bits for the next collection.
 
 `PTE_OP_CLEAN` (arch/riscv/cpu-pte.c, `sv39_clean_pages`) takes at most 64
 pages, which roottask cuts at 2 MiB boundaries as it does every call, clears `PTE_D` in each tracked leaf with an
@@ -165,8 +167,26 @@ unmaps its program's text and libraries at exit.
 What a write-back writes is the pages of its range that are `MODIFIED` after the
 collection, by whichever mapping asked: a store is a store, and a page that a
 read-only mapping's `msync()` finds stored to by a writable one is written
-once, by anyone, and then clean. A page is written to the file's current size
-(`fstat()` at the start of the write-back), never past it. A page that does not
+once, by anyone, and then clean. A write-back collects first, then asks for the
+file's size (`fstat()`), then writes, each page up to that size. The order is
+the rule that keeps stores:
+
+**A size drops, truncates, zeros or cleans a stored page only if it was asked
+for after the store was collected.** A growth that put a store inside the file
+came before the store, so before its collection, and a stat after the
+collection sees it. A store made later has its dirty bit still set, whatever
+this write-back does to the page's flag. The rule is about what a size can
+lose: after a failed stat the old size still writes, and cleans, a page that
+lies wholly below it, as all of that page goes to the file.
+
+If the stat, or a read of the growth it calls for, fails, the write-back still
+writes what lies below the size the object had, and a page that reaches past
+that size stays `MODIFIED`. That size is not the file's: if another writer has
+truncated the file and the stat fails, this write extends the file again, and
+so does each retry until a stat succeeds. A page kept `MODIFIED` for this or
+any other failure is written whole (up to the size) by the next write-back,
+over whatever another writer has put there with `write()` in the meantime,
+below the old size too. A page that does not
 reach the file stays `MODIFIED`, the walk goes on to the pages after it, and
 the first error is returned (`msync()`) or logged (`munmap()` and exit, which
 unmap anyway). The page and its flag outlive the mapping in the object for as
@@ -175,21 +195,58 @@ long as the object lives; any later write-back through any mapping writes it.
 `MS_INVALIDATE` writes the range back (with `MS_SYNC` or `MS_ASYNC`) while the
 mappings are still there, and returns its error with them intact; then unmaps
 every mapping of the range, whatever its protection (a `PROT_NONE` mapping has
-entries too) and in the same step takes the bits of the entries, writes once
-more what that found, and drops the cached pages that are not `MODIFIED`. A
-page with a store is not dropped, however the write ended: nothing a process
-stored is thrown away because someone asked for the cache to go.
+entries too) and in the same step takes the bits of the entries, asks for the
+size again (the stores that step found may be newer than the first answer; one
+more `fstat()` per such call), writes once more what that found, and drops the
+cached pages that are not `MODIFIED`. A
+page with a store that did not reach the file is not dropped: nothing a process
+stored below the end of the file is thrown away because someone asked for the
+cache to go. Stores through a `MAP_NOSYNCFILE` mapping are the exception: they
+are not recorded, so an invalidation or a reload drops them with their page. A
+store past a size the write-back asked for and got is not part of
+the file and goes with its page, as in any write-back (below); after a failed
+question the page stays `MODIFIED`. If the step
+that removes the entries fails, `msync()` returns its error, the entries it did
+not remove stay with their bits, nothing is counted as stored for them, and no
+page is dropped.
 
 ## The file changing under the mappings
 
 Cached pages hold the file's bytes below the size roottask last took
-(`mm.size`), and zeros past it. Taking a new size is one function:
+(`mm.size`) and, past it, zeros but for what was stored there since and the
+cases a shrink keeps (below). Taking a new size is one function:
 
-* A shrink zeros what the cached pages hold past the new size, stored or not,
-  so that no later write-back returns it.
-* A growth first takes the stores of the pages it reads over, then reads the
-  new bytes into the cached pages, up to 16 pages from the one the old end lies
-  in. A page with a store takes the file's bytes only where the page holds
+* A shrink zeros what the cached pages hold past the new size, so that no later
+  write-back returns it. Every size taken, the same one again too, zeros what
+  its last page holds past it, before any read of a growth waits. Both leave a
+  page as it is when the size may be older than a store in it: when an entry of
+  the page has its dirty bit set, or the look fails. A size that an `mmap()`
+  asked for before the last collection that found a store anywhere in the object
+  is not taken at all (`fdmem.size_seq`), so an `mmap()` that races such a
+  collection with no size query of its own after it (an invalidating `msync()`
+  that writes nothing, a failed query) can use the size the object had before.
+  An object no writable mapping was ever made of
+  (`needssync`) has no dirty bit, and is not looked at. A write-back collects
+  such a store and asks again; it then zeros the page, as it does a stored page wholly
+  past the size when it drops the flag. Until then the page keeps the bytes a
+  truncation removed, and if the file grows again before any write-back has
+  collected the page's store, those that are not zero go back into the file
+  with it.
+* A growth reads the new bytes into the cached pages one page at a time: all of
+  a page's new bytes into a buffer of roottask's own, then roottask looks for
+  stores to the page (the bit stays: the size in hand is older than such a
+  store), then the bytes go into the page and the size follows.
+  A page takes none of the file's bytes before all its reads are in, so a read
+  or a look that fails leaves it, and every page after it, not grown, with the
+  size at the end of the last page done. Only the zeroing past the new size
+  (above), which comes before any read, may already have changed the last page
+  of the target. The write-back that asked for
+  the growth still writes what lies below that size; a page that reaches past
+  it is written up to it and stays `MODIFIED`, so that, while the object lives,
+  the growth that does bring in its bytes keeps what was stored past the size
+  (a failed stat is the same case). The look comes after the server's waits, so
+  a store made while they ran is seen. A page with a
+  store takes the file's bytes only where the page holds
   zeros: the entry does not say which bytes were stored, and a byte of a page
   that is not zero is not the file's, as the page was zero past the old end.
   This is a guess by the value of a byte, and its limits are these. A store
@@ -200,31 +257,33 @@ Cached pages hold the file's bytes below the size roottask last took
   and it does not ask the server when the store was made. So a byte another
   writer appended there is overwritten by such a store, if it is not zero, and
   a store of a zero over an appended byte is lost. A store made through an
-  entry that outlives a shrink, to a page past the size, is the same store. The read, merge and write of each 256-byte piece is not atomic against a
-  store by the process: a store that lands in the piece between its merge and
-  its write is lost. The size follows each step of at most 16 pages, and the
-  steps go on until the size is reached; a read that fails stops them with the
-  size where the steps before it got and fails the call that asked (`mmap()`
-  or `msync()`); a read that finds the file shorter takes the file's size once
+  entry that outlives a shrink, to a page past the size, is the same store. The
+  look and the copy into the page are not one step: a store that
+  lands between them, with no wait on the server in between, is lost if the
+  page held no store before, and so is one that lands in a 256-byte piece of a
+  stored page between its merge and its write. The pages are taken in steps of
+  at most 16, which go on until the size is reached; a failure stops them and
+  fails the call that asked (`mmap()` or `msync()`); a read that finds the file shorter takes the file's size once
   more and goes on with that. The steps run under the object's lock, which is
   not dropped between them: each reads at most 16 cached pages in pieces of 256
   bytes, each piece waiting up to one second for its server, and the first that
-  fails ends the call. A hung server therefore holds the lock for one wait in the reads; one
-  that answers every piece late, for as many waits as the growth has cached
-  pages times 16. The stats the size comes from (the one before a write-back
-  and the one after a failed read) have no wait of their own, so a server that
-  never answers them holds the lock for as long. A growth that fails leaves no byte of what it read in the pages past the
-  size the steps before it reached, except in a page that holds a store, which
-  keeps what was merged into it. A growth over many cached pages takes as many steps as it
-  needs (a step that needs no read costs one walk of the mappings, so the walk
-  cost grows as steps times runs of cached pages). The write-back of `munmap()`
+  fails ends the call. A hung server therefore holds the lock for one wait in the reads. A short
+  answer is asked again for the rest, so one that gives a byte at a time, each
+  late, holds it for as many waits as the growth has cached pages times 4096
+  (16 per page if it answers whole). The stats the size comes from (the one before a write-back
+  and the one after a failed read) have no time limit of their own, so a server that
+  never answers them holds the lock for as long. A growth over many cached pages takes as many steps as it
+  needs, and each cached page it reads costs one walk of the object's mappings,
+  to look for that page's stores. The write-back of `munmap()`
   and exit has no caller to stop it (an exit has already begun, and `munmap()`
   is the same call the exit makes, so the process cannot be named to stop it), and its writes
-  to the file's server wait for it as any write does. A shrink zeros the cached
-  pages past the new size and drops their stores, as a store past the end of
-  the file is not part of it. Every size taken, grown, shrunk or the same, also
-  zeros the last page past the size, so that a store there, which is not part of
-  the file, is not carried into the file by a later growth. A size that is
+  to the file's server wait for it as any write does. A shrink drops the stores
+  past the new size that it may (above), as a store past the end of the file is
+  not part of it. Zeroing is not one step with the look before it either: a
+  store that lands between the two, with no wait for a server in between, is
+  lost, and so are the bytes of a kernel transfer that has been copied and not
+  yet marked. Closing that would take write access away from live mappings. A
+  size that is
   negative or too near the top of the range to round up is refused
   (`EOVERFLOW`).
 * Exit takes the mappings' last stores in the unmap step, which removes each
@@ -246,16 +305,18 @@ Cached pages hold the file's bytes below the size roottask last took
   the end and free the pages, and map nothing back) is lost with the page; the
   window is the whole of those resizes, not a few operations, and it is
   accepted for a file that was changed under its mappings.
-* A page wholly past the size the object last took keeps a store made to it: the
-  size may have lagged (the file was already longer) or the file may cover the
-  page later (a second mapping that saw it short took the size, and the entry
-  of a page past a size that shrank is left in place), and the two cannot be
-  told apart. A store past the end of a file that is still short at the next
-  write-back is dropped by it, which takes the size.
+* A page wholly past the size the object last took keeps a store made to it:
+  the size may have lagged (the file was already longer) or the file may cover
+  the page later (a second mapping that saw it short took the size, and the
+  entry of a page past a size that shrank is left in place), and the two cannot
+  be told apart. A write-back of a range that holds the page, which collects
+  the store and then takes the size, drops it if the file is still short.
 * A collection that could not take a mapping's entries (an error from the
   kernel) makes the `msync()` that asked fail. A write-back that returns
-  success has taken the file's size to the end (the growth goes on in steps
-  until it has), so no page with a store lies past the size.
+  success has taken the size its stat gave to the end (the growth goes on in
+  steps until it has, or takes a shorter size the file has got meanwhile), so
+  every store it collected below that size is in the file. A store made after
+  the collection is still to be collected, wherever it lies.
 * A reload on a changed mtime waits while any page holds a store, as before.
 
 ## Everything else that touches the entries
@@ -281,22 +342,26 @@ Cached pages hold the file's bytes below the size roottask last took
   `map_mutex`.
 * A mapping of a file opened read-only is not collected (its entries never have
   the dirty bit: `can_store`). A read-only mapping of a file opened for writing
-  is, as `mprotect()` can give it write later. An `msync()` of an object no
-  writable mapping was ever made of (`needssync`, set when a tracked
-  entry is made or changed with write permission) asks the file's server
-  nothing.
+  is, as `mprotect()` can give it write later. For an object no writable
+  mapping was ever made of (`needssync`, set when a tracked entry is made or
+  changed with write permission), `munmap()` and exit collect nothing, and an
+  `msync()` without `MS_INVALIDATE` asks the file's server nothing (with it
+  and `MS_SYNC` or `MS_ASYNC`, the write-back asks for the size as always).
 * A collection by `munmap()` or exit that fails leaves the entries it did not
-  reach in place. The pages are written from a step that leaves the entries
-  (as `msync()` does), and the unmap that follows takes the entries that are
-  left together with their bits, into the pages' modified flag, so a store made
-  while the pages were written is not dropped; it stays in the object for a
-  later write-back while the object lives. The call logs the error. A window
-  whose entries that unmap cannot take either (no table for a split, say) has
-  all its filled pages marked as stored, since their bits are not known, and then the
-  whole range is unmapped by the plain unmap that goes on after any failure:
-  the entries never outlive the call, whatever the collection did, so no page
-  the object may free stays reachable. The cost of that is writes of pages
-  that had no store, and it takes a collection that fails every time to see it.
+  reach in place, with their bits, and counts nothing for them. The write-back
+  that follows collects them with a step that leaves the entries (as `msync()`
+  does) and writes those pages at once. The unmap after it removes what is left
+  and takes the bits into the pages' flag, so a store made while the pages were
+  written is not dropped: it stays modified for a later write-back while the
+  object lives. The call logs the error. If that unmap cannot take a window's
+  entries either (no table to split a past-end mark with, say), write access is
+  taken away and the bits are looked at without removing anything
+  (`PTE_OP_PEEK`, which needs no table), and the plain unmap follows. Only if
+  even that look fails are the bits lost for good, and every filled page of the
+  window then counts as stored, so a page nobody stored to is written (the
+  other case is the page the kernel marks for a copy that faulted in its source
+  before writing any of it, above). The entries never outlive the call, so no
+  page the object may free stays reachable.
 * The cleaner and the object's life: a page that is `MODIFIED` when its object
   is freed is lost, as before; the cleaner does not write.
 
