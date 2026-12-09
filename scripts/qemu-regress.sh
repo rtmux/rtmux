@@ -3165,7 +3165,6 @@ report_pte_span()
         tr -d '\r' <"$log" | grep -a '^pte-span' | tail -n 5
         return 1
     fi
-    echo "  $summary"
     if [ -f .config ]; then
         if command -v sha256sum >/dev/null 2>&1; then
             cfg_hash="sha256:$(sha256sum .config | cut -d' ' -f1)"
@@ -3177,12 +3176,13 @@ report_pte_span()
         sed -n '1s/^QEMU emulator version //p')
     git_sha=${RTMUX_GIT_SHA:-$(git rev-parse --short HEAD 2>/dev/null || printf unknown)}
     echo "  TRACE    ${log}.pte-span.rt-budget.md"
-    python3 scripts/rt-trace-budget.py --pte-span-log "$log" \
+    python3 scripts/rt-trace-budget.py --pte-span-log "$log" --require-scoped-pte \
         --command "scripts/qemu-regress.sh --mode $MODE --timeout $TIMEOUT_BASE --keep-logs" \
         --config-hash "$cfg_hash" \
         --target "qemu-system-riscv64 ${qemu_version:-unknown} virt, ${CPUS:-1} vCPU, ${EMU_MEM_MB}M, TCG multi-thread" \
         --opensbi "QEMU bundled default (-bios ${BIOS:-default})" \
-        --kernel-git-sha "$git_sha" >"${log}.pte-span.rt-budget.md"
+        --kernel-git-sha "$git_sha" >"${log}.pte-span.rt-budget.md" || return 1
+    echo "  $summary"
 }
 
 # check_hartwatch_reports LOG: neighbour-watchdog verdict. hart-watchdog needs

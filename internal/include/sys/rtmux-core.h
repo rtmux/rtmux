@@ -296,6 +296,8 @@ struct _notification {
  * on a kernel built without CONFIG_INSTRUMENTATION.
  */
 #define RTMUX_TCTL_PTE_SPAN 16
+/* Root-only. Arm or read the calling address space's range probe. */
+#define RTMUX_TCTL_PTE_RANGE 17
 #define RTMUX_TCTL_RESERVED 0x80000000
 
 struct _thread_destroy_stats {
@@ -400,7 +402,9 @@ struct _teardown_span_stats {
 #define _PTE_SPAN_UNMAP 1
 #define _PTE_SPAN_PREALLOC 2
 #define _PTE_SPAN_OTHER 3
-#define _PTE_SPAN_KINDS 4
+#define _PTE_SPAN_CLEAN 4
+#define _PTE_SPAN_PEEK 5
+#define _PTE_SPAN_KINDS 6
 struct _pte_span_stats {
     uint32_t reset;
     uint32_t max_op;
@@ -412,6 +416,29 @@ struct _pte_span_stats {
     uint64_t max_len;
     uint64_t op_count[_PTE_SPAN_KINDS];
     uint64_t op_max_ns[_PTE_SPAN_KINDS];
+};
+
+/* One kind of call (MAP or UNMAP) over the followed range. next is the end
+ * (exclusive) of contiguous successful calls, in address order. max_ns is in
+ * nanoseconds; first_tick/last_tick bracket the successful calls on the rdtime
+ * clock, in ticks.
+ */
+struct _pte_range_op {
+    uint64_t calls, next, max_ns, first_tick, last_tick;
+};
+
+/* arm replaces the sample; start and length are the virtual range to follow.
+ * The reserve counters measure the separate lock hold which found missing
+ * tables (physical allocation takes place after that lock is dropped). A call
+ * that began at or before arm_tick is ignored, and one that failed or left a
+ * gap ends the contiguous run of its kind.
+ */
+struct _pte_range_stats {
+    uint64_t arm, start, length;
+    struct _pte_range_op map, unmap;
+    uint64_t reserve_holds, reserve_max_ns, reserve_max_len;
+    uint64_t longest_len;
+    uint64_t arm_tick; /* set by arm: calls that began at or before it are ignored */
 };
 
 /* Limit on the maximum number of characters for a thread name */
