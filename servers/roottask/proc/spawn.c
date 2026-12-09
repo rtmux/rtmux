@@ -64,7 +64,6 @@ static int spawn_fd_permitted(struct loader_context *lcp,
     const int32_t *list = (const int32_t *) ((const char *) &lcp->msg.spawn.i +
                                              sizeof lcp->msg.spawn.i);
     struct _server_info si;
-    bool live;
 
     switch (spawn_fd_offer(lcp->msg.spawn.i.nfds, list,
                            (uint32_t) lcp->msg.spawn.i.parms.flags, base,
@@ -79,10 +78,9 @@ static int spawn_fd_permitted(struct loader_context *lcp,
         if (connect_server_info(lcp->ctx.ppid, (uint64_t) parent_fd, &si) !=
             parent_fd)
             return EBADF;
-        live = spawn_fd_scan_ok(si.flags) ||
-               (!(si.flags & RTMUX_FLG_COF_DEAD) &&
-                loader_action_source(lcp, parent_fd));
-        return live ? EOK : EBADF;
+        return spawn_fd_scan_ok(si.flags, loader_action_source(lcp, parent_fd))
+                   ? EOK
+                   : EBADF;
     default:
         return EACCES;
     }

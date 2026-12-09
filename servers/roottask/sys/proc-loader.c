@@ -30,6 +30,7 @@
 #include "externs.h"
 #include "root-process.h"
 #include "root-log.h"
+#include "spawn-fd-policy.h"
 
 static const char default_shell_path[] = "/bin/sh";
 
@@ -334,11 +335,7 @@ static int loader_fd(struct loader_context *lcp)
                 "loader_fd: found fd=%d nd=%d pid=%d chid=%d scoid=0x%x "
                 "flags=0x%x\n",
                 fd, info.nd, info.pid, info.chid, info.scoid, info.flags);
-            if (info.flags & RTMUX_FLG_COF_DEAD) {
-                continue;
-            }
-            if ((info.flags & RTMUX_FLG_COF_CLOEXEC) &&
-                !loader_action_source(lcp, fd)) {
+            if (!spawn_fd_scan_ok(info.flags, loader_action_source(lcp, fd))) {
                 continue;
             }
             if (RTMUX_NODE_CMP(info.nd, RTMUX_LOCAL_NODE) != 0)
