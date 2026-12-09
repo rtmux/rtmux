@@ -326,7 +326,7 @@ failures between the first sample and the last are the sum of the windows'.
 | `soul.sync.used` | level | 0 | 0 | 0 | - | - | - | 0 in every sample, warm-up included |
 | `soul.notification.used` | level | 5 | 0 | 10 | - | - | - | 0 but for transients up to 5 |
 | `soul.connect.used` | level | 5 | - | 330 | 24 | 200 | 0.5 | median 14, max deviation 165; 7.5/h, 86.7/h; lap minima flat until the lap 6 leak below, 0.3 a lap with it |
-| `soul.channel.used` | level | 5 | - | 18 | 10 | 24 | 0.5 | median 17, max deviation 9; 0/h, 8.6/h, 0 a lap; -5.0/h in one later proxy's whole-run fit |
+| `soul.channel.used` | level | 5 | - | 18 | 10 | 48 | 0.5 | median 17, max deviation 9; 0/h, 8.6/h, 0 a lap; -5.0/h in one later proxy's whole-run fit |
 | `soul.process.used` | level | 5 | - | 130 | 10 | 110 | 0.5 | median 13, max deviation 65; 3.0/h, 51.5/h, 0 a lap |
 | `proc.count` | level | 5 | - | 140 | 9.2 | 90 | 0.5 | median 12, max deviation 65; 3.8/h, 45.0/h, 0 a lap |
 | `fd.total` | level | 5 | - | 530 | 120 | 630 | 2 | median 50, max deviation 261; 15.0/h, 312.1/h, 0.7 a lap |
@@ -371,7 +371,7 @@ larger, raised to it: the windows of the thread, timer, connect, channel,
 `kheap.used_bytes`, and the lap limit of `fd.total`. Its figures for those
 rows (the Measured column keeps the host-clock soak's): steepest 10-minute
 window 96.0/h for the thread and timer rows, 100.0/h for `soul.connect.used`,
-12.0/h for `soul.channel.used`, 141269548/h for `pa.free_bytes` and
+12.0/h for `soul.channel.used` (a later 8-lap proxy run on a CI runner reached 24.0/h, four channels in one window, with a flat whole-run slope and lap minima, and a local one 15.0/h; the window was set to twice the larger), 141269548/h for `pa.free_bytes` and
 564504/h for `kheap.used_bytes`; max deviation 66 for `proc.count` and 664992
 for `kheap.used_bytes`; lap-minimum slope 1 a lap for `fd.total`.
 
