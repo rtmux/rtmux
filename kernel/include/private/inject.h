@@ -832,6 +832,14 @@ enum {
  */
 #define INJECT_OP_STALL_REMOTE_END 224
 
+/* STALL_NOTIFY_CLAIM(pid, ms): the next notification delivered to a waiting
+ * receiver of process pid is held with the receiver claimed, before it is taken
+ * off its queue, until a wake is deferred to the claim, the site is released or
+ * ms milliseconds pass. SITE_STATUS(INJECT_SITE_NOTIFY_CLAIM_WOKEN) reports
+ * whether a deferred wake ended the hold.
+ */
+#define INJECT_OP_STALL_NOTIFY_CLAIM 225
+
 /* COPIER_HOLD_INFO(0, 0): the last STALL_COPIER hold, for a test to report when
  * its check fails, in one snapshot: INJECT_COPIER_HOLD_NONE if none was taken
  * since the arm, else the milliseconds it lasted (so far, while it is on) times
@@ -980,6 +988,7 @@ enum inject_site {
     STALL_KEYDATA,
     STALL_CAP_SWEEP,
     STALL_REMOTE_END,
+    STALL_NOTIFY_CLAIM,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -999,7 +1008,8 @@ enum inject_site {
     INJECT_SITE_STOP_PARK_WAITED,
     INJECT_SITE_STOP_PARKED_WAITED,
     INJECT_SITE_THREAD_CONT_STOP,
-    INJECT_SITE_KEYDATA_RELEASED
+    INJECT_SITE_KEYDATA_RELEASED,
+    INJECT_SITE_NOTIFY_CLAIM_WOKEN
 };
 
 #define INJECT_SPIN_MAX_MS 10000

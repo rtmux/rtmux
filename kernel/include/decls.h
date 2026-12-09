@@ -349,6 +349,7 @@ int rdecl notification_deliver(channel_t *chp,
                                intptr_t id,
                                unsigned notification_flags,
                                const struct _msg_info *origin);
+void rdecl notification_receive_done(channel_t *chp, thread_t *thp, int status);
 void notification_stage(thread_t *rcv,
                         int code,
                         uintptr_t value,

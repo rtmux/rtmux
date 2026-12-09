@@ -11,6 +11,10 @@
  * - A reply that removes a queued unblock notification and is then preempted
  *   restarts. The restart must give the claim up, or the restarted call finds
  *   its own stale claim and reports the client gone.
+ * - A wake finds a receiver claimed by a notification delivery. The delivery
+ *   completes the receive: its status must stand, and nothing of the wake may
+ *   stay on the thread to end a later wait. A kill or a cancel must still be
+ *   acted on.
  * - A send finds only a receiver that waits for notifications, which it may
  *   not claim, and that receiver is woken before the send looks at it again.
  *   The send must queue; it used to take the thread for a receiver it had
@@ -511,6 +515,221 @@ out_drain:
 out:
     (void) __connect_detach((uint64_t) coid);
     (void) channel_destroy(chid);
+    (void) test_pin_mask(~0U);
+}
+
+/* The wake sent to a receiver while a notification delivery has it claimed. */
+enum claim_wake { CLAIM_INTERRUPT, CLAIM_CANCEL, CLAIM_KILL };
+
+#define KILLED_STATUS ((void *) 0x4b11)
+
+struct claimed {
+    int chid, coid;
+    enum claim_wake wake;
+    bool disconnect; /* the notification is the channel's disconnect notice */
+    void *hole;      /* if set, the unmapped buffer the receive names */
+    atomic_int go, sent, received, done;
+    atomic_int over; /* the case is over and may destroy the channel */
+    int rc, err, send_rc, send_err, detach_rc;
+    struct _notification got;
+};
+
+static void *claimed_receiver(void *raw)
+{
+    struct claimed *c = raw;
+    char req = 'q', rep[REPLY_STATUS]; /* the status is capped to it */
+    int coid;
+
+    if (c->hole) /* the failed copy has a timeout to stop */
+        test_receive_within((uint64_t) WAIT_MS * 1000000ULL);
+    c->rc = msg_receive(c->chid, c->hole ? c->hole : &c->got, sizeof c->got,
+                        NULL);
+    c->err = errno;
+    atomic_store(&c->received, 1);
+    if (c->wake == CLAIM_CANCEL) {
+        pthread_testcancel();
+    } else if (c->wake == CLAIM_INTERRUPT && !atomic_load(&c->over)) {
+        /* A new wait, with a claim of its own on this thread (msg_read). Not
+         * once the case is over: a later channel may get this id.
+         */
+        coid = connect_attach(0, getpid(), c->chid, RTMUX_SIDE_CHANNEL, 0);
+        c->send_rc = msg_send(coid, &req, 1, rep, sizeof rep);
+        c->send_err = errno;
+        (void) __connect_detach((uint64_t) coid);
+    }
+    atomic_store(&c->done, 1);
+    return NULL;
+}
+
+/* Delivers the notification: directly from msg_send_notification, or through
+ * notification_deliver() for the disconnect notice of the detach.
+ */
+static void *claimed_sender(void *raw)
+{
+    struct claimed *c = raw;
+
+    (void) test_pin_mask(2); /* the stall keeps this hart */
+    while (!atomic_load(&c->go))
+        sleep_ms(1);
+    if (c->disconnect)
+        c->detach_rc = __connect_detach((uint64_t) c->coid);
+    else
+        (void) msg_send_notification(c->coid, 10, _NOTIFICATION_CODE_MINAVAIL,
+                                     7);
+    atomic_store(&c->sent, 1);
+    return NULL;
+}
+
+/* The request the interrupted receiver sends next: read it, which claims the
+ * sender and gives the claim up, then answer it.
+ */
+static void claimed_next_wait(struct claimed *c, const char *name)
+{
+    char buf[sizeof(struct _notification)], rep = 0, detail[128];
+    int rcvid, read_rc = -1, reply_rc = -1;
+
+    do { /* past the notice the first connection's end may leave */
+        test_receive_within((uint64_t) WAIT_MS * 1000000ULL);
+        rcvid = msg_receive(c->chid, buf, sizeof buf, NULL);
+    } while (rcvid == 0);
+    if (rcvid > 0) {
+        read_rc = (int) msg_read(rcvid, buf, 1, 0);
+        reply_rc = msg_reply(rcvid, REPLY_STATUS, &rep, 1);
+    }
+    (void) test_wait_flag(&c->done, 1, WAIT_MS);
+    snprintf(detail, sizeof detail,
+             "receive=%d read=%d reply=%d send rc=%d errno=%d", rcvid, read_rc,
+             reply_rc, c->send_rc, c->send_rc == -1 ? c->send_err : 0);
+    check(rcvid > 0 && read_rc == 1 && reply_rc == 0 &&
+              atomic_load(&c->done) && c->send_rc == REPLY_STATUS,
+          name, detail);
+}
+
+/* pthread_join() that gives up after WAIT_MS: a lost wake must fail its case,
+ * not hang the suite.
+ */
+static int join_within(pthread_t t, void **status)
+{
+    uint64_t ns = (uint64_t) WAIT_MS * 1000000ULL;
+
+    (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_JOIN, NULL, &ns,
+                           NULL);
+    return pthread_join(t, status);
+}
+
+static void notification_claim_wake(const char *pid,
+                                    enum claim_wake wake,
+                                    bool disconnect,
+                                    void *hole)
+{
+    static const char *const wakes[] = {"interrupt", "cancel", "kill"};
+    /* One for each case: a peer left behind still uses its own. */
+    static struct claimed cases[2][3][2];
+    struct claimed *c = &cases[hole != NULL][wake][disconnect];
+    struct stall_watch watch = {.pid = -1};
+    pthread_t tr, ts;
+    bool have_tr = false, have_ts = false;
+    void *status = NULL;
+    char name[96], label[128], detail[128];
+    int chid, coid, rc, code;
+
+    snprintf(name, sizeof name, "claimed %s%s %s", hole ? "faulting " : "",
+             disconnect ? "disconnect notice" : "notification", wakes[wake]);
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2) {
+        test_skip(name, "needs two harts");
+        return;
+    }
+    if (test_pin_mask(1) != 0 ||
+        !test_chan_open(disconnect ? RTMUX_FLG_CHF_DISCONNECT : 0, &chid,
+                        &coid)) {
+        test_fail(name, "pin or channel setup failed");
+        return;
+    }
+    *c = (struct claimed) {.chid = chid,
+                           .coid = coid,
+                           .wake = wake,
+                           .disconnect = disconnect,
+                           .hole = hole};
+    code = disconnect ? _NOTIFICATION_CODE_DISCONNECT
+                      : _NOTIFICATION_CODE_MINAVAIL;
+    have_tr = pthread_create(&tr, NULL, claimed_receiver, c) == 0;
+    have_ts = have_tr && pthread_create(&ts, NULL, claimed_sender, c) == 0;
+    if (!have_ts || !test_thread_blocked(tr, STATE_RECEIVE) ||
+        inject_run("stall-notify-claim", pid, "5000") != 0 ||
+        stall_watch_start(&watch, "notify-claim") != 0) {
+        test_fail(name, "thread setup or arm failed");
+        stall_watch_finish(&watch);
+        goto out;
+    }
+    atomic_store(&c->go, 1);
+    if (!stall_watch_entered(&watch)) {
+        stall_watch_finish(&watch);
+        test_fail(name, "the delivery never reached the injected window");
+        goto out;
+    }
+    if (wake == CLAIM_INTERRUPT)
+        rc = thread_ctl_r(RTMUX_TCTL_INTERRUPT, (void *) (uintptr_t) tr);
+    else if (wake == CLAIM_CANCEL)
+        rc = pthread_cancel(tr);
+    else
+        rc = thread_destroy_r((int) tr, -1, KILLED_STATUS);
+    stall_watch_finish(&watch);
+    snprintf(label, sizeof label, "%s met the claim", name);
+    check(rc == EOK && inject_run("site-wait", "notify-claim-woken", NULL) == 0,
+          label, "the wake did not find the receiver claimed");
+    if (!test_wait_flag(&c->sent, 1, WAIT_MS)) {
+        test_fail(name, "the delivery did not return");
+        goto out;
+    }
+    (void) pthread_join(ts, NULL);
+    have_ts = false;
+    if (disconnect && c->detach_rc != 0)
+        test_fail(name, "the detach that delivers the notice failed");
+
+    if (wake != CLAIM_KILL) {
+        snprintf(label, sizeof label, "%s keeps the delivery", name);
+        if (!test_wait_flag(&c->received, 1, WAIT_MS)) {
+            test_fail(label, "the receive did not return");
+            goto out;
+        }
+        snprintf(detail, sizeof detail, "receive=%d errno=%d code=%d", c->rc,
+                 c->rc == -1 ? c->err : 0, c->got.code);
+        check(hole ? c->rc == -1 && c->err == EFAULT
+                   : c->rc == 0 && c->got.code == code,
+              label, detail);
+    }
+    if (wake == CLAIM_INTERRUPT) {
+        snprintf(label, sizeof label, "%s leaves the next wait", name);
+        claimed_next_wait(c, label);
+    } else {
+        void *want = wake == CLAIM_CANCEL ? PTHREAD_CANCELED : KILLED_STATUS;
+
+        rc = join_within(tr, &status);
+        have_tr = rc != EOK;
+        snprintf(label, sizeof label, "%s is acted on", name);
+        snprintf(detail, sizeof detail, "join=%d status=%p ran on=%d", rc,
+                 status, atomic_load(&c->done));
+        check(rc == EOK && status == want && !atomic_load(&c->done) &&
+                  (wake != CLAIM_KILL || !atomic_load(&c->received)),
+              label, detail);
+    }
+out:
+    /* A sender left behind keeps coid and the channel: it still uses the one,
+     * and a destroy would wait for the receiver its delivery has claimed.
+     * Otherwise detach coid, unless the disconnect sender has, and destroy the
+     * channel, which ends a receive that is still waiting.
+     */
+    atomic_store(&c->over, 1);
+    atomic_store(&c->go, 1);
+    if (have_ts)
+        have_ts = join_within(ts, NULL) != EOK;
+    if (!have_ts) {
+        if (!(disconnect && atomic_load(&c->sent)))
+            (void) __connect_detach((uint64_t) coid);
+        (void) channel_destroy(chid);
+    }
+    if (have_tr)
+        (void) join_within(tr, NULL);
     (void) test_pin_mask(~0U);
 }
 
@@ -2926,6 +3145,18 @@ int test_reply_claim(void)
     reply_detached_connection(pid);
     claim_release_keeps_wake(pid);
     send_skips_woken_notification_receiver(pid);
+    for (int wake = CLAIM_INTERRUPT; wake <= CLAIM_KILL; wake++) {
+        notification_claim_wake(pid, (enum claim_wake) wake, false, NULL);
+        notification_claim_wake(pid, (enum claim_wake) wake, true, NULL);
+    }
+    void *hole = test_unmapped_user_addr();
+
+    if (!hole) {
+        test_fail("claimed faulting notification", "no unmapped buffer");
+    } else {
+        notification_claim_wake(pid, CLAIM_INTERRUPT, false, hole);
+        notification_claim_wake(pid, CLAIM_INTERRUPT, true, hole);
+    }
     long_send_behind_claim(pid, LONG_SEND_LOCAL);
     long_send_behind_claim(pid, LONG_SEND_CROSS);
     long_send_behind_claim(pid, LONG_SEND_DESTROY);

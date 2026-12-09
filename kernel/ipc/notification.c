@@ -260,6 +260,36 @@ void notification_stage(thread_t *rcv,
     atomic_or(&rcv->flags, RTMUX_FLG_THR_NOTIFICATION);
 }
 
+/* Ends the receive of thp, which a delivery has claimed on chp's receive queue
+ * and copied or staged to: takes it off the queue and stores its status, EFAULT
+ * if status is set. The caller then lends to it and readies it.
+ *
+ * The MSG_DELIVERY claim stays set across LINKPRIL_REM, so that a force_ready
+ * racing us in its STATE_RECEIVE arm defers. The delivery completes the receive
+ * and so supersedes a wake deferred to the claim: MSG_FORCE_RDY is dropped with
+ * the claim. A deferred kill or cancel stands on its own (KILLSELF, the pending
+ * cancel) and is acted on once thp runs.
+ *
+ * The status is stored after the unlock. Until then a deferred wake may write
+ * its own over it; afterwards none can, as thp has neither flag and names no
+ * channel. kcall_err() also stops the receive timeout, under the timer lock,
+ * which ranks below the channel lock.
+ */
+void rdecl notification_receive_done(channel_t *chp, thread_t *thp, int status)
+{
+    inject_notification_claim_window(thp);
+
+    kspinlock_lock(&chp->lock);
+    LINKPRIL_REM(thp);
+    RECEIVER_TAKEN(thp);
+    ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_MSG_FORCE_RDY);
+    kspinlock_unlock(&chp->lock);
+    if (status)
+        kcall_err(thp, EFAULT);
+    else
+        SETKSTATUS(thp, 0);
+}
+
 /* Deliver a notification to a channel.
  *
  * If a receiver is waiting, transfers the notification data (inline or
@@ -368,11 +398,7 @@ int rdecl notification_deliver(channel_t *chp,
             notification_stage(thp, code, value, id, origin);
         }
 
-        SETKSTATUS(thp, 0);
-
-        if (status) {
-            kcall_err(thp, EFAULT);
-        } else {
+        if (!status) {
             /* What thp holds now is this notification, unless the copy failed
              * and its receive with it. (A copy put off to its special return is
              * taken as made.)
@@ -381,20 +407,7 @@ int rdecl notification_deliver(channel_t *chp,
                                       notification_request(code));
         }
 
-        /* Unlink receive thread from the receive queue and ready it.
-         * MSG_DELIVERY claim was set above; keep it set across LINKPRIL_REM so
-         * that even if force_ready races us in the STATE_RECEIVE branch, it'll
-         * defer via force_ready_msgxfer. Clear immediately after LINKPRIL_REM
-         * completes (thp is off the queue, future peeks won't find it anyway).
-         */
-        kspinlock_lock(&chp->lock);
-        LINKPRIL_REM(thp);
-        RECEIVER_TAKEN(thp);
-#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
-        atomic_clr((volatile unsigned *) &thp->internal_flags,
-                   RTMUX_ITF_MSG_DELIVERY);
-#endif
-        kspinlock_unlock(&chp->lock);
+        notification_receive_done(chp, thp, status);
 
         /* By default the receiver runs with message driven priority: the
          * notification lends prio until thp next receives. A fixed-priority

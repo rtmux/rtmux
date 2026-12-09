@@ -430,6 +430,7 @@ static struct {
     [STALL_ARM] = {.pid = -1},
     [STALL_NETCON_READY] = {.pid = -1},
     [STALL_RUNMASK_MOVE] = {.pid = -1},
+    [STALL_NOTIFY_CLAIM] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -1500,6 +1501,23 @@ void inject_force_ready_claimed(thread_t *thp)
     while ((thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) && r_time() < end)
         __asm__ volatile("" ::: "memory");
     inject_spin_end();
+}
+
+static bool inject_wake_deferred(void *raw)
+{
+    const thread_t *thp = raw;
+
+    return __atomic_load_n(&thp->internal_flags, __ATOMIC_ACQUIRE) &
+           RTMUX_ITF_MSG_FORCE_RDY;
+}
+
+/* Called by a notification delivery that has claimed the waiting receiver thp
+ * and not yet taken it off its queue.
+ */
+void inject_notification_claim_window(const thread_t *thp)
+{
+    (void) inject_stall_pred(STALL_NOTIFY_CLAIM, thp->process->pid, NULL, NULL,
+                             inject_wake_deferred, (void *) thp);
 }
 
 /* Claim the one-shot stall armed at site for prp and spin until thp has one of
@@ -3689,6 +3707,9 @@ void kext_debug_inject(void *data)
         ret = inject_stall_arm_tid(STALL_SEND_PICK, arg0, (uint32_t) arg1,
                                    (unsigned) (arg1 >> 32));
         break;
+    case INJECT_OP_STALL_NOTIFY_CLAIM:
+        ret = inject_stall_arm(STALL_NOTIFY_CLAIM, arg0, arg1);
+        break;
     case INJECT_OP_STALL_CLAIM_HELD:
         ret = inject_stall_arm(STALL_CLAIM_HELD, arg0, arg1);
         break;
@@ -3728,7 +3749,11 @@ void kext_debug_inject(void *data)
         ret = inject_stall_arm(STALL_REPLY_UNBLOCK, arg0, 1);
         break;
     case INJECT_OP_SITE_STATUS:
-        if (arg0 == INJECT_SITE_LOAN_MATCH_RELEASED)
+        if (arg0 == INJECT_SITE_NOTIFY_CLAIM_WOKEN)
+            ret =
+                atomic_load_explicit(&stall_site[STALL_NOTIFY_CLAIM].done_seen,
+                                     memory_order_acquire);
+        else if (arg0 == INJECT_SITE_LOAN_MATCH_RELEASED)
             ret = atomic_load_explicit(
                 &stall_site[STALL_LOAN_MATCH].released_seen,
                 memory_order_acquire);

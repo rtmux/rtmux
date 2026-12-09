@@ -205,6 +205,7 @@ static const struct toolbox_applet applets[] = {
      "block-release-sender PID TID [repair] | "
      "xfer-trace PID | xfer-stats N | copier-hold-info | "
      "stall-claim-held PID MS | stall-force-claimed PID MS | "
+     "stall-notify-claim PID MS | "
      "stall-cap-peek PID TID | stall-send-pick PID TID | "
      "stall-cap-sweep PID TID MS | "
      "grant-cap PID ipc|pa|debug|process|sched | net-cred PID COID | "
@@ -4187,6 +4188,8 @@ static int applet_inject(int argc, char **argv)
             [INJECT_SITE_STOP_PARKED_WAITED] = "stop-parked-waited",
             [INJECT_SITE_THREAD_CONT_STOP] = "thread-cont-stop",
             [INJECT_SITE_KEYDATA_RELEASED] = "keydata-released",
+            [STALL_NOTIFY_CLAIM] = "notify-claim",
+            [INJECT_SITE_NOTIFY_CLAIM_WOKEN] = "notify-claim-woken",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -4360,6 +4363,12 @@ static int applet_inject(int argc, char **argv)
             : !strcmp(argv[1], "stall-switch") ? INJECT_OP_STALL_SWITCH
                                                : INJECT_OP_STALL_TIMER_FIRE,
             argv[2], argv[3], argv[4]);
+    } else if (argc == 4 && !strcmp(argv[1], "stall-notify-claim")) {
+        uint64_t pid, ms;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms))
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_NOTIFY_CLAIM, pid, ms);
     } else if (argc == 4 && (!strcmp(argv[1], "stall-claim-held") ||
                              !strcmp(argv[1], "stall-force-claimed"))) {
         rc = inject_call(argv[1][6] == 'c' ? INJECT_OP_STALL_CLAIM_HELD
