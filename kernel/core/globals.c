@@ -292,51 +292,63 @@ void nonpreempt_report(void)
 #endif
 
 /* Timed teardown phases: the gated-channel cap revoke (channel.c) and the
- * per-process interrupt release (lifecycle.c), the two teardown steps that used
- * to walk a global table. Both run in a kernel-call body, which nothing
- * preempts, so a sample is a non-preemptible span on its hart. Updated
+ * interrupt release at a thread's exit (lifecycle.c), the two teardown steps
+ * that used to walk a global table. Each phase keeps its own statistics, so a
+ * run of one never moves the other's. Both run in a kernel-call body, which
+ * nothing preempts, so a sample is a non-preemptible span on its hart. Updated
  * lock-free by any hart; RTMUX_TCTL_TEARDOWN_SPAN reads them. Without
  * CONFIG_INSTRUMENTATION the begin/end hooks compile away and the query answers
  * ENOTSUP.
  */
 #if defined(CONFIG_INSTRUMENTATION)
-static uint64_t teardown_span_count, teardown_span_sum, teardown_span_max;
-static uint64_t teardown_span_last;
+static struct {
+    uint64_t count, sum, max, last;
+} teardown_span[_TEARDOWN_SPAN_PHASES];
 
 uint64_t teardown_span_begin(void)
 {
     return cpu_clock_ticks();
 }
 
-void teardown_span_end(uint64_t t0)
+void teardown_span_end(unsigned phase, uint64_t t0)
 {
     uint64_t ticks = cpu_clock_ticks() - t0;
-    uint64_t cur = __atomic_load_n(&teardown_span_max, __ATOMIC_RELAXED);
+    uint64_t cur;
 
+    if (phase >= _TEARDOWN_SPAN_PHASES)
+        return;
+    cur = __atomic_load_n(&teardown_span[phase].max, __ATOMIC_RELAXED);
     while (ticks > cur &&
-           !__atomic_compare_exchange_n(&teardown_span_max, &cur, ticks, 0,
-                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+           !__atomic_compare_exchange_n(&teardown_span[phase].max, &cur, ticks,
+                                        0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         ;
-    __atomic_store_n(&teardown_span_last, ticks, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&teardown_span_sum, ticks, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&teardown_span_count, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&teardown_span[phase].last, ticks, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&teardown_span[phase].sum, ticks, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&teardown_span[phase].count, 1, __ATOMIC_RELEASE);
 }
 
 int teardown_span_snapshot(struct _teardown_span_stats *out, int reset)
 {
     uint64_t cps = qtimeptr->cycles_per_sec ? qtimeptr->cycles_per_sec : 1;
     uint64_t count, sum, max, last;
+    unsigned phase = out->phase;
 
+    if (phase >= _TEARDOWN_SPAN_PHASES)
+        return EINVAL;
     if (reset) {
-        count = __atomic_exchange_n(&teardown_span_count, 0, __ATOMIC_ACQUIRE);
-        sum = __atomic_exchange_n(&teardown_span_sum, 0, __ATOMIC_RELAXED);
-        max = __atomic_exchange_n(&teardown_span_max, 0, __ATOMIC_RELAXED);
-        last = __atomic_exchange_n(&teardown_span_last, 0, __ATOMIC_RELAXED);
+        count = __atomic_exchange_n(&teardown_span[phase].count, 0,
+                                    __ATOMIC_ACQUIRE);
+        sum =
+            __atomic_exchange_n(&teardown_span[phase].sum, 0, __ATOMIC_RELAXED);
+        max =
+            __atomic_exchange_n(&teardown_span[phase].max, 0, __ATOMIC_RELAXED);
+        last = __atomic_exchange_n(&teardown_span[phase].last, 0,
+                                   __ATOMIC_RELAXED);
     } else {
-        count = __atomic_load_n(&teardown_span_count, __ATOMIC_ACQUIRE);
-        sum = __atomic_load_n(&teardown_span_sum, __ATOMIC_RELAXED);
-        max = __atomic_load_n(&teardown_span_max, __ATOMIC_RELAXED);
-        last = __atomic_load_n(&teardown_span_last, __ATOMIC_RELAXED);
+        count = __atomic_load_n(&teardown_span[phase].count, __ATOMIC_ACQUIRE);
+        sum = __atomic_load_n(&teardown_span[phase].sum, __ATOMIC_RELAXED);
+        max = __atomic_load_n(&teardown_span[phase].max, __ATOMIC_RELAXED);
+        last = __atomic_load_n(&teardown_span[phase].last, __ATOMIC_RELAXED);
     }
     out->count = count;
     out->sum_ns = cycles_to_ns(sum, cps);

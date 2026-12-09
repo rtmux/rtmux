@@ -172,5 +172,5 @@ void global_channel_revoke_gates(channel_t *chp)
             rcu_read_unlock(&process_rcu);
         }
     }
-    teardown_span_end(t0);
+    teardown_span_end(_TEARDOWN_SPAN_GATE_REVOKE, t0);
 }

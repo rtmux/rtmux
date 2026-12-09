@@ -17,6 +17,7 @@
 #define CHANNEL_GATE_HOST_TEST
 #define VECTOR_MAX (0xffff - 1) /* kernel/include/core/macros.h */
 #define RTMUX_FLG_CHF_GLOBAL 0x1U
+#define _TEARDOWN_SPAN_GATE_REVOKE 0 /* internal/include/sys/rtmux-core.h */
 #define NPROC 32
 
 typedef uint64_t rtmux_cap_t;
@@ -136,8 +137,9 @@ static uint64_t teardown_span_begin(void)
     return 0;
 }
 
-static void teardown_span_end(uint64_t t0)
+static void teardown_span_end(unsigned phase, uint64_t t0)
 {
+    (void) phase;
     (void) t0;
 }
 

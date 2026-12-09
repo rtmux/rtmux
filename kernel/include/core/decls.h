@@ -86,15 +86,16 @@ void global_channel_revoke_gates(channel_t *chp);
 extern uint64_t channel_gate_overflows;
 #if defined(CONFIG_INSTRUMENTATION)
 uint64_t teardown_span_begin(void);
-void teardown_span_end(uint64_t t0);
+void teardown_span_end(unsigned phase, uint64_t t0);
 #else
 static inline uint64_t teardown_span_begin(void)
 {
     return 0;
 }
 
-static inline void teardown_span_end(uint64_t t0)
+static inline void teardown_span_end(unsigned phase, uint64_t t0)
 {
+    (void) phase;
     (void) t0;
 }
 #endif
