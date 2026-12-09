@@ -256,6 +256,7 @@ void test_shm_past_end(void);
 int shm_past_end_child(const char *what);
 void test_sticky_reload(void);
 void test_mmap_ident_fallback(void);
+void test_mmap_reply_foreign_coid(void);
 void test_fdmem_scan_occupancy(void);
 void test_fdmem_scan_saturation(void);
 void test_sticky_open_errors(void);

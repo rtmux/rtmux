@@ -736,8 +736,32 @@ retry_mmap:
     }
 
     if (fd != mmap_fd) {
+        struct _server_info held;
+        int ok;
+
         /* already accessing this file, use the first fd */
         __connect_detach((uint64_t) fd);
+
+        /* The id is only the server's word for it. Take it only when an object
+         * already holds that connection and it leads to this same channel: any
+         * other would hand the caller another server's file. The open hold
+         * keeps the object until this map is done. The kernel call stays out of
+         * the fdmem lock. A server can still name another file of its own,
+         * which is its own contract to keep.
+         */
+        ok = mmap_fd >= 0 &&
+             connect_server_info(0, (uint64_t) mmap_fd, &held) == mmap_fd &&
+             held.nd == info.nd && held.pid == info.pid &&
+             held.chid == info.chid;
+        if (ok) {
+            fdmem_lock();
+            ok = vector_lookup(&vm_fd_vector, (unsigned) mmap_fd) != NULL;
+            fdmem_unlock();
+        }
+        if (!ok) {
+            atomic_sub(&fdmem_open_lock, 1);
+            MMAPFD_WAKEUP_CLOSER return EBADF;
+        }
     }
 
     /* A server that gave this mapping a connection of its own (the boot cpio
