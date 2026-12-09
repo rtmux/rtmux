@@ -1097,47 +1097,64 @@ static void *kstats_thread_body(void *arg)
  * mmapfd.private_map_msgs deltas across it. False if the map or /sys/kstats
  * failed.
  */
-static bool private_map_delta(int fd, long *maps, long *msgs)
+static bool private_map_delta(int fd, int statsfd, long *maps, long *msgs, long *connects)
 {
     static const char *const keys[] = {"mmapfd.private_maps",
-                                       "mmapfd.private_map_msgs"};
-    long before[2], after[2];
+                                       "mmapfd.private_map_msgs",
+                                       "soul.connect.used"};
+    long before[3], after[3];
     void *p;
 
-    if (kstats_sample(-1, keys, before, 2) != 0)
+    if (kstats_sample(statsfd, keys, before, 3) != 0)
         return false;
     p = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
     if (p == MAP_FAILED)
         return false;
     (void) munmap(p, 4096);
-    if (kstats_sample(-1, keys, after, 2) != 0)
+    if (kstats_sample(statsfd, keys, after, 3) != 0)
         return false;
     *maps = after[0] - before[0];
     *msgs = after[1] - before[1];
+    *connects = after[2] - before[2];
     return true;
 }
 
-/* A private mapping of a file whose server identifies it in the _IO_MMAP reply
- * (the boot cpio and romfs, both read-only) costs that message, plus the close
- * of the server's new connection when another object already holds the file
- * (the usual case for /bin/true, whose text every spawn shares): roottask takes
- * the file's identity and the read-only mount from the reply instead of an
- * fstat and a mount-flags devctl, which cost two more. A map from another
- * process may land in the same window (a spawn maps its image), so a window
- * that counts other than one map is tried again.
+/* Hold a mapping so that a second private map can reuse its object. The boot
+ * cpio and romfs identify the file without binding a new mapping connection.
+ * Retry if another process maps a file or changes the connection count in the
+ * sampling window. The first map may probe and then bind (two messages), but
+ * the bound reply identifies the file too, so no fstat or devctl follows.
  */
 static void test_fdmem_private_map_msgs(void)
 {
+    struct _io_mmap_reply zero_coid = {.coid = 0, .flags = _IO_MMAP_REPLY_IDENT};
+
+    check(!_io_mmap_is_ident_only(_IO_MMAP_IDENT_ONLY, &zero_coid),
+          "mmap bound coid zero is not identify-only", "legacy bound reply was misclassified");
+    zero_coid.flags |= _IO_MMAP_REPLY_IDENT_ONLY;
+    check(_io_mmap_is_ident_only(_IO_MMAP_IDENT_ONLY, &zero_coid),
+          "mmap explicit identify-only reply", "identify-only reply was not recognized");
+    check(!_io_mmap_is_ident_only(0, &zero_coid),
+          "mmap identify-only reply requires a request", "unsolicited reply was accepted");
+    zero_coid.coid = 1;
+    check(!_io_mmap_is_ident_only(_IO_MMAP_IDENT_ONLY, &zero_coid),
+          "mmap identify-only reply requires coid zero", "nonzero coid was accepted");
+    zero_coid.coid = 0;
+    zero_coid.flags = _IO_MMAP_REPLY_IDENT_ONLY;
+    check(!_io_mmap_is_ident_only(_IO_MMAP_IDENT_ONLY, &zero_coid),
+          "mmap identify-only reply requires identity", "missing identity was accepted");
     /* /bin/true comes from the boot cpio; /usr is romfs on the NVMe mainfs
      * unless CONFIG_USR_IN_INITRAMFS puts it in the cpio too.
      */
     static const char *const paths[] = {"/bin/true", "/usr/conf/passwd"};
 
     for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {
-        long maps = 0, msgs = 0;
+        long maps = 0, msgs = 0, connects = 0, first_msgs = 0;
         char what[96];
         bool ok = false;
+        void *warm;
         int fd = open(paths[i], O_RDONLY);
+        int statsfd;
 
         snprintf(what, sizeof what, "fdmem private map costs one message: %s",
                  paths[i]);
@@ -1145,21 +1162,40 @@ static void test_fdmem_private_map_msgs(void)
             test_skip(what, "file not present in this configuration");
             continue;
         }
+        statsfd = open("/sys/kstats", O_RDONLY | O_CLOEXEC);
+        if (statsfd < 0) {
+            (void) close(fd);
+            test_fail(what, "open /sys/kstats failed");
+            continue;
+        }
+        if (private_map_delta(fd, statsfd, &maps, &msgs, &connects)) {
+            printf("fdmem_first_map: %s maps=%ld msgs=%ld\n", paths[i], maps, msgs);
+            if (maps == 1)
+                first_msgs = msgs;
+        }
+        warm = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (warm == MAP_FAILED) {
+            (void) close(statsfd);
+            (void) close(fd);
+            test_fail(what, "warmup mmap failed");
+            continue;
+        }
         for (int tries = 0; tries < 5; tries++) {
-            if (!(ok = private_map_delta(fd, &maps, &msgs)) || maps == 1)
+            if (!(ok = private_map_delta(fd, statsfd, &maps, &msgs, &connects)) ||
+                (maps == 1 && connects == 0))
                 break;
         }
+        (void) munmap(warm, 4096);
+        (void) close(statsfd);
         (void) close(fd);
         if (!ok || maps != 1) {
             test_fail(what, !ok ? "mmap or /sys/kstats failed"
-                                : "another map kept landing in the window");
+                                : "private-map count did not advance by one");
             continue;
         }
-        if (msgs < 1)
-            test_fail(what, "a private map sent no _IO_MMAP");
-        else
-            check(msgs <= 2, what,
-                  "a private map sent an fstat or a devctl after its _IO_MMAP");
+        check(first_msgs <= 2 && msgs == 1 && connects == 0, what,
+              "a first map sent an fstat or devctl, or a duplicate map sent extra "
+              "messages or retained a connection");
         printf("fdmem_private_map: %s maps=%ld msgs=%ld\n", paths[i], maps,
                msgs);
     }
@@ -15282,6 +15318,7 @@ void test_vfs(void)
     test_nvme_raw_perm();
     test_sys_kstats();
     test_fdmem_private_map_msgs();
+    test_mmap_ident_fallback();
     test_loader_fd_calls();
     test_sys_log_read();
     test_sysfs_open_stress();

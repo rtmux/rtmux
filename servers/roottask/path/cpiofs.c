@@ -734,6 +734,11 @@ static int cpiofs_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *handle)
 
     if (!oldocb->readable)
         return EACCES;
+    if (msg->i.flags & _IO_MMAP_IDENT_ONLY) {
+        cpiofs_fill_stat(ctp, oldocb, &st);
+        _io_mmap_reply_ident_only(&msg->o, &st, _MOUNT_READONLY);
+        return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+    }
 
     /* Create a new OCB for the VM mapping connection. The VM path sends
      * _IO_MMAP on a fresh connect_attach, so bind an OCB to that connection

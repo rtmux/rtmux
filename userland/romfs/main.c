@@ -552,6 +552,11 @@ static int fs_mmap(ioserv_context_t *ctp, io_mmap_t *msg, struct fs_ocb *ocb)
         return EACCES;
     if (ocb->di.type != ROMFS_T_FILE)
         return ENODEV;
+    if (msg->i.flags & _IO_MMAP_IDENT_ONLY) {
+        fs_fill_stat(ocb, &st);
+        _io_mmap_reply_ident_only(&msg->o, &st, _MOUNT_READONLY);
+        return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+    }
     if (mapping_ocbs >= MAX_MAPPING_OCBS || !(map = ocb_alloc()))
         return ENOMEM;
     map->inum = ocb->inum;

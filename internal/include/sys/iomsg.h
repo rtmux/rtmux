@@ -644,8 +644,15 @@ struct _io_mmap {
     uint32_t prot;
     uint64_t offset;
     struct _msg_info info;
-    uint32_t zero[6];
+    uint32_t flags; /* _IO_MMAP_IDENT_ONLY; senders must zero unused bits */
+    uint32_t zero[5];
 };
+
+/* The server must apply the same access and mapping validation as for a bind.
+ * On success it may return identity without a binding, marking the reply with
+ * _IO_MMAP_REPLY_IDENT_ONLY; an older server may ignore this request bit.
+ */
+#define _IO_MMAP_IDENT_ONLY 0x00000001U
 
 struct _io_mmap_reply {
     uint32_t zero;
@@ -670,6 +677,18 @@ struct _io_mmap_reply {
 
 /* _io_mmap_reply.flags */
 #define _IO_MMAP_REPLY_IDENT 0x00000001U /* mode..mount_flags are set */
+#define _IO_MMAP_REPLY_IDENT_ONLY 0x00000002U /* no mapping connection was bound */
+
+/* A bound connection can itself be numbered zero. The explicit reply bit is
+ * therefore required even when both the request and the identity are present.
+ */
+static inline int _io_mmap_is_ident_only(unsigned request_flags,
+                                         const struct _io_mmap_reply *reply)
+{
+    return (request_flags & _IO_MMAP_IDENT_ONLY) && reply->coid == 0 &&
+           (reply->flags & (_IO_MMAP_REPLY_IDENT | _IO_MMAP_REPLY_IDENT_ONLY)) ==
+               (_IO_MMAP_REPLY_IDENT | _IO_MMAP_REPLY_IDENT_ONLY);
+}
 
 /* The first 24 bytes are all a server that predates the identity sends. */
 _Static_assert(__builtin_offsetof(struct _io_mmap_reply, mode) == 24,
@@ -693,6 +712,16 @@ static inline void _io_mmap_reply_ident(struct _io_mmap_reply *reply,
     reply->size = (int64_t) st->st_size;
     reply->mtime = (int64_t) st->st_mtime;
     reply->mount_flags = mount_flags;
+}
+
+/* The whole reply to _IO_MMAP_IDENT_ONLY: the identity and no mapping. */
+static inline void _io_mmap_reply_ident_only(struct _io_mmap_reply *reply,
+                                             const struct stat *st,
+                                             unsigned mount_flags)
+{
+    __builtin_memset(reply, 0, sizeof *reply);
+    _io_mmap_reply_ident(reply, st, mount_flags);
+    reply->flags |= _IO_MMAP_REPLY_IDENT_ONLY;
 }
 
 typedef union {

@@ -40,6 +40,7 @@
 #include <sys/iomsg.h>
 #include <sys/ioserv.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
 #include <sys/stat.h>
@@ -69,6 +70,9 @@ struct sr_ctl {
     atomic_int dir;    /* stat reports a directory */
     atomic_int ino;    /* stat reports this inode, when not 0 */
     atomic_int mapocbs; /* bindings roottask's mmaps made, not yet closed */
+    atomic_int ident_mode; /* 1: honor, 2: ignore, 3: ignore without identity */
+    atomic_int mmap_calls;
+    atomic_int ident_calls;
 };
 
 static struct sr_ctl *sr_map_ctl(int create)
@@ -185,6 +189,24 @@ static int sr_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
 static int sr_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *ocb)
 {
     int fresh = atomic_load(&sr_server_ctl->fresh);
+    int ident_mode = atomic_load(&sr_server_ctl->ident_mode);
+    int ident_request = !!(msg->i.flags & _IO_MMAP_IDENT_ONLY);
+    struct stat st = {0};
+
+    if (ident_mode) {
+        atomic_fetch_add(&sr_server_ctl->mmap_calls, 1);
+        if (ident_request)
+            atomic_fetch_add(&sr_server_ctl->ident_calls, 1);
+        st.st_ino = (ino_t) atomic_load(&sr_server_ctl->ino);
+        st.st_dev = 0x4b86;
+        st.st_mode = S_IFREG | 0644;
+        st.st_size = (off_t) sr_size();
+        st.st_mtime = atomic_load(&sr_server_ctl->mtime);
+        if (ident_mode == 1 && ident_request) {
+            _io_mmap_reply_ident_only(&msg->o, &st, _MOUNT_READONLY);
+            return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+        }
+    }
 
     (void) ocb;
     if (fresh || sr_mapping_coid == -1) {
@@ -205,6 +227,8 @@ static int sr_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *ocb)
     }
     memset(&msg->o, 0, sizeof msg->o);
     msg->o.coid = fresh ? ctp->info.coid : sr_mapping_coid;
+    if (ident_mode && ident_mode != 3)
+        _io_mmap_reply_ident(&msg->o, &st, _MOUNT_READONLY);
     return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
 }
 
@@ -278,12 +302,124 @@ int sticky_reload_child(const char *what)
     return 40;
 }
 
+static bool sr_wait_mapocbs(struct sr_ctl *ctl, int expected)
+{
+    for (int i = 0; i < 250; i++) {
+        if (atomic_load(&ctl->mapocbs) == expected)
+            return true;
+        sleep_ms(20);
+    }
+    return atomic_load(&ctl->mapocbs) == expected;
+}
+
 static pid_t sr_spawn(const char *what)
 {
     char *argv[] = {"syscall_testing", "--sticky-reload-child", (char *) what, NULL};
     pid_t pid;
 
     return posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) == 0 ? pid : -1;
+}
+
+/* Exercise both a probe miss and a server which ignores the request flag.
+ * Distinct synthetic inode values make the miss independent of cleaner timing.
+ */
+void test_mmap_ident_fallback(void)
+{
+    struct sr_ctl *ctl;
+    pid_t server = -1;
+    int fd = -1, calls, probes;
+    void *first = MAP_FAILED, *second = MAP_FAILED, *third = MAP_FAILED;
+    void *hit = MAP_FAILED, *legacy = MAP_FAILED;
+    char detail[120];
+
+    (void) shm_unlink(SR_CTL);
+    ctl = sr_map_ctl(1);
+    if (!ctl) {
+        test_fail("mmap identity fallback fixture", "shared control allocation failed");
+        return;
+    }
+    atomic_store(&ctl->plain, 1);
+    atomic_store(&ctl->fresh, 1);
+    atomic_store(&ctl->ident_mode, 1);
+    atomic_store(&ctl->ino, 101);
+    server = sr_spawn("server");
+    if (server == -1 || !test_wait_flag(&ctl->ready, 1, SR_WAIT_MS) ||
+        (fd = open(SR_FILE, O_RDONLY)) == -1 ||
+        (first = mmap(NULL, SR_PAGE, PROT_READ, MAP_PRIVATE, fd, 0)) == MAP_FAILED) {
+        test_fail("mmap identity fallback fixture", "server or initial map failed");
+        goto out_ident;
+    }
+    atomic_store(&ctl->ino, 102);
+    calls = atomic_load(&ctl->mmap_calls);
+    probes = atomic_load(&ctl->ident_calls);
+    second = mmap(NULL, SR_PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+    snprintf(detail, sizeof detail, "calls=%d probes=%d mapocbs=%d",
+             atomic_load(&ctl->mmap_calls) - calls, atomic_load(&ctl->ident_calls) - probes,
+             atomic_load(&ctl->mapocbs));
+    check(second != MAP_FAILED && atomic_load(&ctl->mmap_calls) - calls == 2 &&
+          atomic_load(&ctl->ident_calls) - probes == 1 && atomic_load(&ctl->mapocbs) == 2,
+          "mmap identity probe miss binds the new file", detail);
+    if (second == MAP_FAILED)
+        goto out_ident;
+    calls = atomic_load(&ctl->mmap_calls);
+    probes = atomic_load(&ctl->ident_calls);
+    hit = mmap(NULL, SR_PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+    snprintf(detail, sizeof detail, "calls=%d probes=%d mapocbs=%d",
+             atomic_load(&ctl->mmap_calls) - calls, atomic_load(&ctl->ident_calls) - probes,
+             atomic_load(&ctl->mapocbs));
+    check(hit != MAP_FAILED && atomic_load(&ctl->mmap_calls) - calls == 1 &&
+          atomic_load(&ctl->ident_calls) - probes == 1 && atomic_load(&ctl->mapocbs) == 2,
+          "mmap identity probe reuses an existing object", detail);
+    atomic_store(&ctl->ident_mode, 2);
+    calls = atomic_load(&ctl->mmap_calls);
+    probes = atomic_load(&ctl->ident_calls);
+    third = mmap(NULL, SR_PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (third != MAP_FAILED)
+        (void) sr_wait_mapocbs(ctl, 2);
+    snprintf(detail, sizeof detail, "calls=%d probes=%d mapocbs=%d",
+             atomic_load(&ctl->mmap_calls) - calls, atomic_load(&ctl->ident_calls) - probes,
+             atomic_load(&ctl->mapocbs));
+    check(third != MAP_FAILED && atomic_load(&ctl->mmap_calls) - calls == 1 &&
+          atomic_load(&ctl->ident_calls) - probes == 1 &&
+          atomic_load(&ctl->mapocbs) == 2,
+          "mmap identity request tolerates an ignoring server",
+          detail);
+    /* This legacy server has no mount-flags devctl, so fstat alone cannot
+     * establish that its mapping is shareable. */
+    atomic_store(&ctl->ident_mode, 3);
+    calls = atomic_load(&ctl->mmap_calls);
+    probes = atomic_load(&ctl->ident_calls);
+    legacy = mmap(NULL, SR_PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+    snprintf(detail, sizeof detail, "calls=%d probes=%d mapocbs=%d",
+             atomic_load(&ctl->mmap_calls) - calls, atomic_load(&ctl->ident_calls) - probes,
+             atomic_load(&ctl->mapocbs));
+    check(legacy != MAP_FAILED && atomic_load(&ctl->mmap_calls) - calls == 1 &&
+          atomic_load(&ctl->ident_calls) - probes == 1 && atomic_load(&ctl->mapocbs) == 3,
+          "mmap identity request tolerates a legacy server",
+          detail);
+out_ident:
+    if (legacy != MAP_FAILED)
+        (void) munmap(legacy, SR_PAGE);
+    if (hit != MAP_FAILED)
+        (void) munmap(hit, SR_PAGE);
+    if (third != MAP_FAILED)
+        (void) munmap(third, SR_PAGE);
+    if (second != MAP_FAILED)
+        (void) munmap(second, SR_PAGE);
+    if (first != MAP_FAILED)
+        (void) munmap(first, SR_PAGE);
+    if (fd != -1)
+        (void) close(fd);
+    if (server != -1) {
+        if (first != MAP_FAILED)
+            check(sr_wait_mapocbs(ctl, 0),
+                  "mmap identity fallback releases mapping bindings",
+                  "mapping OCBs did not drain while the server was alive");
+        (void) kill(server, SIGKILL);
+        (void) waitpid(server, NULL, 0);
+    }
+    (void) munmap(ctl, SR_PAGE);
+    (void) shm_unlink(SR_CTL);
 }
 
 /* The range test keeps at least one map alive until stop, so the server's

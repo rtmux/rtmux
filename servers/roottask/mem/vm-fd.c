@@ -240,14 +240,17 @@ static int io_mmap(struct _msg_info *info,
                    ioserv_context_t *ctp,
                    mem_map_t *mmapp,
                    unsigned prot,
+                   unsigned flags,
                    struct _io_mmap_reply *reply)
 {
     io_mmap_t msg;
 
+    memset(&msg, 0, sizeof msg);
     msg.i.type = _IO_MMAP;
     msg.i.combine_len = sizeof msg.i;
     msg.i.offset = (uint64_t) mmapp->i.offset;
     msg.i.prot = prot;
+    msg.i.flags = flags;
     msg.i.info = *info;
     msg.i.info.nd = ctp->info.nd;
     msg.i.info.pid = ctp->info.pid;
@@ -352,6 +355,8 @@ static int mem_map_fd(ioserv_context_t *ctp,
     int mount_flags = 0;
     int identified;
     int duplicate = 0;
+    int detach_only = 0;
+    unsigned request_flags = 0;
     int private = (mmapp->i.flags & MAP_TYPE) == MAP_PRIVATE;
     struct _io_mmap_reply reply;
 
@@ -374,6 +379,23 @@ static int mem_map_fd(ioserv_context_t *ctp,
     }
 
     atomic_add(&fdmem_open_lock, 1);
+
+    /* Only the server is known before the request. A different, uncached file
+     * on that server pays for the probe and then the binding request.
+     */
+    if (private) {
+        for (unsigned i = 0; i < vm_fd_vector.nentries; i++) {
+            path_object_t *candidate = vector_lookup(&vm_fd_vector, i);
+
+            if (candidate && candidate->fdmem.share.ino &&
+                candidate->fdmem.share.nd == info.nd &&
+                candidate->fdmem.share.pid == info.pid &&
+                candidate->fdmem.share.chid == info.chid) {
+                request_flags = _IO_MMAP_IDENT_ONLY;
+                break;
+            }
+        }
+    }
     pthread_mutex_unlock(&fdmem_mutex);
 
     /* make a connection to the channel */
@@ -399,9 +421,11 @@ static int mem_map_fd(ioserv_context_t *ctp,
     if (private) {
         orig_prot &= ~(unsigned) PROT_WRITE;
     }
+retry_mmap:
+    mount_flags = 0;
     ++*msgs;
     *seq = vm_fd_stat_ticket(); /* for a reply that identifies the file */
-    mmap_fd = io_mmap(&info, fd, ctp, mmapp, prot, &reply);
+    mmap_fd = io_mmap(&info, fd, ctp, mmapp, prot, request_flags, &reply);
     if (mmap_fd == -1) {
         switch (errno) {
         case EACCES:
@@ -411,7 +435,8 @@ static int mem_map_fd(ioserv_context_t *ctp,
                 /* try again without forcing PROT_WRITE */
                 ++*msgs;
                 *seq = vm_fd_stat_ticket();
-                mmap_fd = io_mmap(&info, fd, ctp, mmapp, prot, &reply);
+                mmap_fd =
+                    io_mmap(&info, fd, ctp, mmapp, prot, request_flags, &reply);
             }
             break;
         default:
@@ -423,10 +448,32 @@ static int mem_map_fd(ioserv_context_t *ctp,
     }
 
     if (mmap_fd == -1) {
+        if (request_flags) {
+            request_flags = 0;
+            prot = orig_prot | PROT_WRITE;
+            goto retry_mmap;
+        }
         error = errno;
         __connect_detach((uint64_t) fd);
         atomic_sub(&fdmem_open_lock, 1);
         MMAPFD_WAKEUP_CLOSER return error;
+    }
+
+    if (_io_mmap_is_ident_only(request_flags, &reply)) {
+        *statted = 1;
+        reply_to_stat(&reply, sbuf);
+        mount_flags = (int) reply.mount_flags;
+        identified = S_ISREG(sbuf->st_mode) && sbuf->st_ino != 0 &&
+                     ((unsigned) mount_flags & _MOUNT_READONLY);
+        pthread_mutex_lock(&fdmem_mutex);
+        obp = identified ? vm_fd_find(&info, sbuf) : NULL;
+        if (obp) {
+            detach_only = 1;
+            goto object_found;
+        }
+        pthread_mutex_unlock(&fdmem_mutex);
+        request_flags = 0;
+        goto retry_mmap;
     }
 
     if (fd != mmap_fd) {
@@ -505,6 +552,7 @@ static int mem_map_fd(ioserv_context_t *ctp,
         }
     }
 
+object_found:
     if (obp->hdr.next) {
         path_object_t **owner;
         path_object_t *chk;
@@ -537,6 +585,9 @@ static int mem_map_fd(ioserv_context_t *ctp,
      */
     path_object_clone(obp);
     pthread_mutex_unlock(&fdmem_mutex);
+
+    if (detach_only)
+        __connect_detach((uint64_t) fd);
 
     /* The connection the server bound for this mapping is not needed: close it
      * (the open lock we hold keeps the cleaner off the object meanwhile).

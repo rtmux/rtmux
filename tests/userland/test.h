@@ -249,6 +249,7 @@ void test_tlb_flush(void);
 void test_shm_past_end(void);
 int shm_past_end_child(const char *what);
 void test_sticky_reload(void);
+void test_mmap_ident_fallback(void);
 void test_sticky_open_errors(void);
 int test_write_undo_touch(void);
 int test_write_undo(void);

@@ -4878,11 +4878,25 @@ server's new connection, when another object already holds the file (as every
 spawn's shared text finds). A server that identifies the file in its `_IO_MMAP`
 reply (`_IO_MMAP_REPLY_IDENT`, with mode, dev, ino, size, mtime and the mount
 flags) saves the `fstat` and the devctl; the boot cpio and
-romfs do, so a private map of either costs one message, two with the close. A
+romfs do. For a file already held, these servers also answer an identify-only
+request without binding a new connection, so a duplicate private map costs one
+message. The probe is chosen by server channel, before the file's identity is
+known, so a cold file on an already-seen server costs an identification
+request followed by a binding request. The request uses a formerly reserved
+word for `_IO_MMAP_IDENT_ONLY`. A server that honors it sets both identity and
+`_IO_MMAP_REPLY_IDENT_ONLY` in the reply and binds no connection; the explicit
+reply bit distinguishes that case from a bound connection numbered zero. A
+server that ignores the flag can still return a binding, which the mapper
+closes if it identifies a duplicate. A server that omits identity keeps the
+existing `fstat` and mount-flags fallback. A
 server that leaves `_IO_MMAP_REPLY_IDENT` clear (the sticky-reload test server
 in `tests/userland/sticky-reload.c`) keeps the old path; `lkl-fsd` has
 no mmap handler. The `mmapfd.private_maps` and `mmapfd.private_map_msgs` keys of
 `/sys/kstats` count them.
+
+The following is the earlier identity-reply measurement; it predates the
+identify-only request and its threshold is historical, superseded by the
+duplicate-map threshold below.
 
 ```perf-evidence
 claim: a private file mapping from the boot cpio or romfs costs 2 fewer messages: 1 instead of 3, or 2 instead of 4 with the duplicate connection's close
@@ -4892,6 +4906,25 @@ config: qemu-system-riscv64 virt, 4 vCPU, 256 MB, TCG, bundled OpenSBI, configs/
 baseline: 3 messages per map (4 with the close) with the servers not setting _IO_MMAP_REPLY_IDENT (_IO_MMAP, fstat, mount-flags devctl)
 result: 1 message per map, 2 with the close, for both files
 rollback-threshold: a private map of either file taking more than 2 messages (fdmem private map costs one message fails)
+```
+
+The identify-only request reduces the duplicate case by one more message. In
+three fresh syscall-testing boots, both `/bin/true` and `/usr/conf/passwd`
+reported one message for a private map while a mapping of the same file was
+held. In one boot with the cpiofs and romfs identify-only handlers reverted,
+both reported two messages and their tests failed. The synthetic server also checks a probe
+miss, an identify-only hit, and servers that ignore the flag with and without an
+identity reply. A miss on a different file at the same server costs two requests
+rather than the earlier one; the fixture checks that count.
+
+```perf-evidence
+claim: a duplicate private file mapping from boot cpio or romfs costs one server message
+metric: mmapfd.private_map_msgs delta per duplicate private map (one mmapfd.private_maps increment)
+command: scripts/qemu-regress.sh --mode syscall-testing --timeout 900 --repeat 3 --keep-logs (fdmem_private_map: lines)
+config: qemu-system-riscv64 virt, 1 vCPU, 256 MB, TCG, bundled OpenSBI, non-default .config with SMP and CONFIG_DEBUG_INJECT enabled; a one-page PROT_READ MAP_PRIVATE map while a mapping of the same file is held
+baseline: 2 messages per duplicate map with cpiofs and romfs identify-only handlers reverted (_IO_MMAP and duplicate close)
+result: 1 message for each map of /bin/true and /usr/conf/passwd in all three boots
+rollback-threshold: either duplicate map sends other than one message or retains a connection
 ```
 
 ### Spawn TLB shootdowns
@@ -4974,7 +5007,7 @@ Now the loader maps every read-only PT_LOAD the file covers whole from the
 file, privately (`image_map_text` in `servers/roottask/sys/loader-elf.c`). A
 private mapping of a file on a read-only file system finds the object that
 already holds the file, by server channel, device, inode, size and
-modification time, and closes the connection the server made for it
+modification time, and closes any duplicate connection the server made for it
 (`vm_fd_find`); a read-only private mapping reserves no copy, which
 `privatize()` allocates if an `mprotect` makes the mapping writable. That
 `mprotect` used to set the write bit on the shared pages; it now gives the
