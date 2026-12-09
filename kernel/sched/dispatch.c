@@ -215,17 +215,33 @@ static int dpp_owner_cpu(const kdispatch_t *dpp)
     return -1;
 }
 
+static int rdecl select_cpu(thread_t *thp);
+
 /* This hart has just switched away from old. A waker that could not wait for
  * that switch (ready_wait_switch_out) may have queued old elsewhere already,
  * and the pickers passed it over while it was current here: kick a hart that
  * can take it now. The hart it was queued on took its IPI while old was still
  * current here and passed it over, so it is told again; an idle hart may also
- * steal it.
+ * steal it. Old on this hart's own queue goes to the hart running the lowest
+ * priority below it.
  */
 static inline void switched_away(thread_t *old)
 {
-    if (!old || old->state != STATE_READY || old->dpp == LOCAL_DPP)
+    if (!old || old->state != STATE_READY)
         return;
+    if (old->dpp == LOCAL_DPP) {
+        /* Queued on this hart, which now runs something else: a hart running a
+         * lower priority than old, where old may run, is told to steal it, as a
+         * boost does. The pick is a racy peek, as the boost path's is, and
+         * names no one when no hart qualifies.
+         */
+        int best = select_cpu(old);
+
+        if (best >= 0 && (unsigned) best != get_cpunum() &&
+            cpu_online((unsigned) best))
+            SENDIPI((unsigned) best, IPI_RESCHED);
+        return;
+    }
     int owner = dpp_owner_cpu(old->dpp);
 
     if (owner >= 0 && (unsigned) owner != get_cpunum())

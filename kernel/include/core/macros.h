@@ -194,9 +194,10 @@
  * that hart's next scan: the hart an enqueue wakes sees its hints. Another hart
  * may read older ones and pass over the thread; that is the race the empty peek
  * already accepts, closed by the woken hart or the next scan. An enqueue that
- * wakes nobody (a hart queueing the thread it displaces on its own queue, which
- * switched_away does not kick) leaves the thread to an idle hart's next wakeup,
- * as it did before the hints.
+ * wakes nobody leaves the thread to an idle hart's next wakeup, as it did
+ * before the hints. A hart queueing the thread it displaces on its own queue
+ * tells, through switched_away, the hart running the lowest priority below it,
+ * when there is one.
  */
 #define DISPATCH_HINT_HARTS(dpp) \
     __atomic_load_n(&(dpp)->steal_harts, __ATOMIC_RELAXED)
