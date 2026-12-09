@@ -371,8 +371,11 @@ ends the old wait is therefore made before the chain lock is released, and in
 `block_current` before `mark_running`: made after, it erased the new send's
 connection and left a sender on `send_queue` that no receive can take (the
 receive's NULL `blocked_on` rollback restarts on it for good) and no unblock can
-end.  (The sporadic-server accounting `block_release` still does after the
-unlock is a separate open question.)  The `block release` cases of
+end.  (The sporadic-server accounting is made before the switch in both: in
+`block_release` before it drops the chain lock, so no peer can ready the thread
+first, and in `block_current` while the thread is still this hart's current
+thread, where a thread a peer has already readied is not charged.)  The
+`block release` cases of
 `tests/userland/reply-claim.c` (mode `reply-claim`) hold the blocking hart in
 that window (`INJECT_OP_STALL_BLOCK_RELEASE`) until the woken thread is queued
 and then check its `blocked_on` (`INJECT_OP_BLOCK_RELEASE_SENDER`).  With
