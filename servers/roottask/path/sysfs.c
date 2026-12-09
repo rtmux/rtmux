@@ -287,6 +287,11 @@ static size_t synth_kstats(char *buf, size_t cap)
                    vm_fd_private_map_count(), vm_fd_private_map_msg_count());
     }
 
+#ifdef CONFIG_DEBUG_INJECT
+    kstats_put(&o, "mmapfd.debug_setname_done=%u\n",
+               vm_fd_debug_setname_done());
+#endif
+
     /* The TLB and I-cache counters come from the same kernel call as the pools:
      * left out, not shown as zeros, when it failed (soul.error says so).
      */

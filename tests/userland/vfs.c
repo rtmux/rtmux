@@ -1271,6 +1271,7 @@ static void test_sys_kstats(void)
     long tmo_base, tmo_during = -1, timer_base, timer_during = -1;
     long harts = sysconf(_SC_NPROCESSORS_ONLN);
     int fd, bad = 0, lines = 0, rt_heap;
+    bool inject_image = access("/bin/inject", F_OK) == 0;
 
     fd = open("/sys/kstats", O_RDONLY);
     if (fd < 0) {
@@ -1384,9 +1385,25 @@ static void test_sys_kstats(void)
               kstats_get(snap, "mmapfd.private_map_msgs") >=
                   kstats_get(snap, "mmapfd.private_maps") &&
               lines == (int) (3 * (sizeof pools / sizeof pools[0]) + 47 +
-                              (size_t) rt_heap + (size_t) harts),
+                              (size_t) rt_heap + (size_t) harts +
+                              (size_t) inject_image),
           "sys_kstats_format documented keys appear exactly once",
           "a documented key is missing, duplicated, or extra");
+
+    if (inject_image) {
+        static const char *const keys[] = {"mmapfd.debug_setname_done"};
+        char *argv[] = {"true", NULL};
+        long before[1], after[1];
+        pid_t pid;
+        int status;
+        bool observed = kstats_sample(-1, keys, before, 1) == 0 &&
+                        posix_spawn(&pid, "/bin/true", NULL, NULL, argv, environ) == 0 &&
+                        test_waitpid(pid, &status) == pid && WIFEXITED(status) &&
+                        WEXITSTATUS(status) == 0 &&
+                        kstats_sample(-1, keys, after, 1) == 0 && after[0] > before[0];
+        check(observed, "fdmem setname reaches last-reference callback",
+              "spawn did not reach the last-reference callback");
+    }
 
     /* Two warm-up reads, then +1 thread while one waits on a barrier. */
     (void) kstats_read(fd, snap, sizeof snap);

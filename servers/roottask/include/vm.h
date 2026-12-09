@@ -100,6 +100,9 @@ int vm_open_fd(ioserv_context_t *ctp,
 int vm_fd_compact(void);
 unsigned vm_fd_zombie_count(void);
 unsigned vm_fd_object_count(void);
+#ifdef CONFIG_DEBUG_INJECT
+unsigned vm_fd_debug_setname_done(void);
+#endif
 unsigned long vm_fd_private_map_count(void);
 unsigned long vm_fd_private_map_msg_count(void);
 unsigned vm_fd_handoff_count(void);

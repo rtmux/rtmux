@@ -35,6 +35,18 @@ static int timerid = -1;
  * fdmem_close_lock
  */
 static pthread_mutex_t fdmem_mutex = PTHREAD_MUTEX_INITIALIZER;
+#ifdef CONFIG_DEBUG_INJECT
+/* One observed setname at a time. Contending calls simply skip observation. */
+static int fdmem_debug_setname_tid;
+static path_object_t *fdmem_debug_setname_object;
+static unsigned fdmem_debug_setname_done;
+
+unsigned vm_fd_debug_setname_done(void)
+{
+    return __atomic_load_n(&fdmem_debug_setname_done, __ATOMIC_RELAXED);
+}
+#endif
+
 static pthread_cond_t fdmem_condvar = PTHREAD_COND_INITIALIZER;
 static unsigned fdmem_open_lock;
 static unsigned fdmem_close_lock;
@@ -145,7 +157,17 @@ int fdmem_done(path_object_t *obp)
         return 1;
     }
 
+#ifdef CONFIG_DEBUG_INJECT
+    if (pthread_mutex_lock(&fdmem_mutex) != EOK)
+        crash();
+    /* Only the slot owner can match its tid and read its own object. */
+    if (__atomic_load_n(&fdmem_debug_setname_tid, __ATOMIC_ACQUIRE) ==
+            (int) pthread_self() &&
+        fdmem_debug_setname_object == obp)
+        __atomic_add_fetch(&fdmem_debug_setname_done, 1, __ATOMIC_RELAXED);
+#else
     pthread_mutex_lock(&fdmem_mutex);
+#endif
 
     /* RUSH3: Should we crash if obp is ever a zombie in this function, RUSH3:
      * rather just if refs is?
@@ -215,8 +237,27 @@ int vm_fd_setname(path_object_t *obp, char *name)
     free(obp->fdmem.name);
     obp->fdmem.name = strdup(name);
 
-    memobj_unlock(obp);
+#ifdef CONFIG_DEBUG_INJECT
+    int expected = 0;
+    int tracked = __atomic_compare_exchange_n(
+        &fdmem_debug_setname_tid, &expected, (int) pthread_self(), 0,
+        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (tracked)
+        fdmem_debug_setname_object = obp;
+#endif
+
+    /* Dropping the object reference can call fdmem_done(), which takes
+     * fdmem_mutex. Release it first to avoid an unsuccessful recursive lock
+     * followed by an unlock of this outer acquisition.
+     */
     pthread_mutex_unlock(&fdmem_mutex);
+    memobj_unlock(obp);
+#ifdef CONFIG_DEBUG_INJECT
+    if (tracked) {
+        fdmem_debug_setname_object = NULL;
+        __atomic_store_n(&fdmem_debug_setname_tid, 0, __ATOMIC_RELEASE);
+    }
+#endif
 
     return 0;
 }

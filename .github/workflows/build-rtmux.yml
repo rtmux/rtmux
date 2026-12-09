@@ -190,6 +190,14 @@ jobs:
             run: make check-fault-recovery
           - name: loader-negative
             run: make check-loader-negative
+          - name: fdmem-setname-debug
+            run: |
+              sed -i -e '/^CONFIG_DEBUG_INJECT=/d' -e '/^# CONFIG_DEBUG_INJECT is not set$/d' .config
+              printf 'CONFIG_DEBUG_INJECT=y\n' >> .config
+              make oldconfig
+              grep -q '^CONFIG_DEBUG_INJECT=y' .config
+              make -j"$(nproc)"
+              ./scripts/qemu-regress.sh --mode syscall-testing --timeout 900
           - name: boot-manifest
             run: make check-boot-manifest
           - name: toolbox
