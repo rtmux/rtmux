@@ -626,17 +626,23 @@ typedef struct _ss_replenish {
  * uint64_t init_budget; //Initial budget for the thread (nsec) };
  */
 
+/* sched_info_t.xition: a change of the thread's priority that is made after
+ * ss_repl_slock is released is still to be applied.
+ */
+#define SS_XITION_DROPPING 0x01 /* lowering to the low priority */
+#define SS_XITION_BOOSTING 0x02 /* restoring the priority it dropped from */
+
 /* This information must be maintained per thread */
 typedef struct _ss_schedinfo {
     uint8_t low_priority;
     uint8_t org_priority; /* 0 if not dropped, pre-drop priority otherwise */
     uint8_t sched_locked; /* set while the caller holds the dispatch lock */
-    uint8_t reserved;
-    uint16_t max_repl;        /* Maximum number of replenishments */
-    uint16_t repl_count;      /* Number of replenishments performed */
-    uint64_t repl_period;     /* Period of the replenishments (nsec) */
-    uint64_t init_budget;     /* Initial budget for the thread (nsec) */
-    uint64_t curr_budget;     /* Current budget for the thread (nsec) */
+    uint8_t xition;       /* SS_XITION_* (ss_repl_slock) */
+    uint16_t max_repl;    /* Maximum number of replenishments */
+    uint16_t repl_count;  /* Number of replenishments performed */
+    uint64_t repl_period; /* Period of the replenishments (nsec) */
+    uint64_t init_budget; /* Initial budget for the thread (nsec) */
+    uint64_t curr_budget; /* Current budget for the thread (nsec) */
     uint64_t activation_time; /* When this thread was "activated" */
     uint64_t consumed;        /* Amount consumed on this run */
     struct _ss_replenish replenishment;
