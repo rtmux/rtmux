@@ -176,17 +176,41 @@ for after the store was collected.** A growth that put a store inside the file
 came before the store, so before its collection, and a stat after the
 collection sees it. A store made later has its dirty bit still set, whatever
 this write-back does to the page's flag. The rule is about what a size can
-lose: after a failed stat the old size still writes, and cleans, a page that
-lies wholly below it, as all of that page goes to the file.
+lose: after a failed stat an unmap's write-back (below) still writes, and
+cleans, a page that lies wholly below the old size, as all of that page goes to
+the file.
 
-If the stat, or a read of the growth it calls for, fails, the write-back still
-writes what lies below the size the object had, and a page that reaches past
-that size stays `MODIFIED`. That size is not the file's: if another writer has
-truncated the file and the stat fails, this write extends the file again, and
-so does each retry until a stat succeeds. A page kept `MODIFIED` for this or
-any other failure is written whole (up to the size) by the next write-back,
-over whatever another writer has put there with `write()` in the meantime,
-below the old size too. A page that does not
+A stat fails here when the server answers it with an error (`EIO`, or `EINTR`
+from a server that was interrupted) or with a size that cannot be taken
+(`EOVERFLOW`). The one that follows a short read in a growth, to learn whether
+the file shrank, counts the same. `msync()` then writes nothing of that
+mapping, drops no page and returns the stat's error (a failed collection's
+first); the pages stay `MODIFIED` for a later call. After a first stat that
+failed no size has been taken, so nothing is zeroed either, and the stamp the
+collection left (`size_seq`) stays, so a size asked for before the collection
+is still refused. A second stat comes
+after the first answer was applied: what the last page of that size holds past
+it has been zeroed, as with every size taken. The size the
+object had is not the file's: another writer may have truncated the file, and a
+write up to that size would extend it again. `msync()` has a caller to tell, who
+can retry. A range of several mappings is one write-back each, so a later one
+whose own stat succeeds is still written.
+
+`munmap()` and exit have no later chance to count on, so they write what lies
+below the size the object had, and a page that reaches past that size stays
+`MODIFIED`. This write does extend a truncated file again. A shrink that
+cannot be applied (the zeroing past the new size fails) counts as a failed
+query for `msync()` too, as the size the object keeps is then above the
+file's. The pages the zeroing had reached before it failed have lost what they
+held past the new end, unless an entry of the page has its dirty bit set, as in
+a shrink that succeeds; the others are untouched. When the stat succeeds and a
+read of the growth it calls for fails, `msync()` too writes up to the size the
+object has, which is then below the file's, unless the follow-up query finds
+that the file shrank meanwhile: the object then takes the size the file has.
+
+A page kept `MODIFIED` for these or any other failure is written whole (up to
+the size) by the next write-back, over whatever another writer has put there
+with `write()` in the meantime, below the old size too. A page that does not
 reach the file stays `MODIFIED`, the walk goes on to the pages after it, and
 the first error is returned (`msync()`) or logged (`munmap()` and exit, which
 unmap anyway). The page and its flag outlive the mapping in the object for as
@@ -198,7 +222,10 @@ every mapping of the range, whatever its protection (a `PROT_NONE` mapping has
 entries too) and in the same step takes the bits of the entries, asks for the
 size again (the stores that step found may be newer than the first answer; one
 more `fstat()` per such call), writes once more what that found, and drops the
-cached pages that are not `MODIFIED`. A
+cached pages that are not `MODIFIED`. If the
+first stat fails nothing is written and the mappings stay; if the second does,
+the entries are gone already, as when a write of the second write-back fails,
+and nothing more is written and no page is dropped. A
 page with a store that did not reach the file is not dropped: nothing a process
 stored below the end of the file is thrown away because someone asked for the
 cache to go. Stores through a `MAP_NOSYNCFILE` mapping are the exception: they
@@ -244,7 +271,8 @@ cases a shrink keeps (below). Taking a new size is one function:
   the growth still writes what lies below that size; a page that reaches past
   it is written up to it and stays `MODIFIED`, so that, while the object lives,
   the growth that does bring in its bytes keeps what was stored past the size
-  (a failed stat is the same case). The look comes after the server's waits, so
+  (an unmap's failed stat is the same case; an `msync()` with no stat writes
+  nothing, above). The look comes after the server's waits, so
   a store made while they ran is seen. A page with a
   store takes the file's bytes only where the page holds
   zeros: the entry does not say which bytes were stored, and a byte of a page
@@ -363,7 +391,11 @@ cases a shrink keeps (below). Taking a new size is one function:
   before writing any of it, above). The entries never outlive the call, so no
   page the object may free stays reachable.
 * The cleaner and the object's life: a page that is `MODIFIED` when its object
-  is freed is lost, as before; the cleaner does not write.
+  is freed is lost, as before; the cleaner does not write. If a mapping of the
+  object went with a failed write-back, the cleaner logs how many pages are
+  lost, of which file (its device and inode, and its name when one is known)
+  and from which offset, at most 8 such lines in 10 seconds; the next line says
+  how many were left out.
 
 ## Realtime paths
 

@@ -741,11 +741,17 @@ STUB_OVERRIDES = {
         "a modified page of a file mapping that cannot be mapped or "
         "written fails msync with that error (ENOSPC for a short write) and "
         "stays modified for a later call, while the other pages are written; "
-        "pages past the file's size are not written, but when asking the size "
-        "fails the one taken before is used, which can extend a file truncated "
-        "since. Only pages marked modified are written: the first store to a "
-        "clean page sets its dirty bit, and the kernel sets it for its own "
-        "stores, also for a page a faulted copy may not have reached",
+        "pages past the file's size are not written, and a store past it is "
+        "dropped with its page only when the size was obtained. When asking "
+        "the size fails, or the answer cannot be taken as a size (EOVERFLOW), "
+        "msync writes nothing, the pages stay modified for a later call, and "
+        "it returns the error (a failed collection's error first if both "
+        "fail). The part of a page that lies in the file is written whole, so "
+        "a write() another process made to it since the object last read it "
+        "is overwritten. Only pages marked modified are "
+        "written: the first store to a clean page sets its dirty bit, and the "
+        "kernel sets it for its own stores, also for a page a faulted copy may "
+        "not have reached",
     ),
 }
 
@@ -764,7 +770,9 @@ DESIGN_NOTES = {
     "end; with none to be had munmap fails with ENOMEM (not a POSIX munmap "
     "error) and the mapping stays as it was. A file "
     "mapping whose write-back fails at munmap is logged and unmapped anyway; "
-    "the page stays modified only while the file's memory object lives",
+    "the page stays modified only while the file's memory object lives, and "
+    "its loss is logged. When asking the file's size fails, munmap writes up "
+    "to the size known before, which can extend a file truncated since",
     "pthread_mutex_consistent": "clears the inconsistent state an EOWNERDEAD "
     "lock left; an unlock without it makes the mutex ENOTRECOVERABLE",
     "pthread_mutexattr_setrobust": "a robust mutex always locks and unlocks "

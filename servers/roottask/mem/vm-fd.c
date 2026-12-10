@@ -359,6 +359,7 @@ int fdmem_create(path_object_t *obp, void *extra)
 int fdmem_done(path_object_t *obp)
 {
     if (obp == fdmem_cleaner_object) {
+        mm_fd_log_discard(obp);
         if (root_vm_ops.resize(obp, 0) != EOK)
             crash();
         if (obp->fdmem.share.ino) {

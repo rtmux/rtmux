@@ -76,7 +76,8 @@ struct sr_ctl {
     atomic_int plain;  /* stat reports the file without S_ISVTX */
     atomic_int size;   /* range server: the file size, when not 0 */
     atomic_int fresh;  /* each roottask mmap gets a mapping (an object) of its own */
-    atomic_int statfail; /* stat fails with EIO */
+    atomic_int statfail; /* the errno stat fails with, or 0 */
+    atomic_int stat_pass; /* stats still answered before it does */
     atomic_int dir;    /* stat reports a directory */
     atomic_int ino;    /* stat reports this inode, when not 0 */
     atomic_int identity_dev; /* mmap identity device override, when not 0 */
@@ -178,10 +179,11 @@ static int sr_close_ocb(ioserv_context_t *ctp, void *reserved, void *ocb)
 static int sr_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
 {
     int ino = atomic_load(&sr_server_ctl->ino);
+    int fail = atomic_load(&sr_server_ctl->statfail);
 
     (void) ocb;
-    if (atomic_load(&sr_server_ctl->statfail))
-        return EIO;
+    if (fail && atomic_fetch_sub(&sr_server_ctl->stat_pass, 1) <= 0)
+        return fail;
     memset(&msg->o, 0, sizeof msg->o);
     msg->o.st_ino = ino ? (ino_t) ino : 7;
     msg->o.st_dev = 0x4b86;
@@ -591,6 +593,18 @@ static int sr_child_exit_store(void)
     return 0;
 }
 
+/* The same with the file's server failing every stat from here on, so that the
+ * exit's write-back has no size.
+ */
+static int sr_child_exit_nostat(void)
+{
+    int rc = sr_child_exit_store();
+
+    if (rc == 0)
+        atomic_store(&sr_child_ctl->statfail, EIO);
+    return rc;
+}
+
 /* munmap whose collection fails for good (every collection does, until
  * disarmed): the entries still go, so that the pages are not reachable, and
  * the stores still reach the file by a later write-back through another
@@ -706,6 +720,8 @@ int sticky_reload_child(const char *what)
         return sr_child_invalidate_fails();
     if (!strcmp(what, "exit-store"))
         return sr_child_exit_store();
+    if (!strcmp(what, "exit-nostat"))
+        return sr_child_exit_nostat();
     if (!strcmp(what, "munmap-persist"))
         return sr_child_munmap_persist("collect-all");
     if (!strcmp(what, "munmap-lost"))
@@ -1536,6 +1552,25 @@ int sticky_range_stats(void)
     return sr_range_ctl ? atomic_load(&sr_range_ctl->stats) : -1;
 }
 
+/* Answer after more stats and fail the ones from then on with err; 0 for none
+ * to fail.
+ */
+void sticky_range_stat_fail(int err, int after)
+{
+    if (!sr_range_ctl)
+        return;
+    atomic_store(&sr_range_ctl->statfail, 0);
+    atomic_store(&sr_range_ctl->stat_pass, after);
+    atomic_store(&sr_range_ctl->statfail, err);
+}
+
+/* Change the inode the range server's file reports; call it before an mmap. */
+void sticky_range_ino(int ino)
+{
+    if (sr_range_ctl)
+        atomic_store(&sr_range_ctl->ino, ino);
+}
+
 /* Hold the next stat, after its answer is taken (0 lets it go), and whether
  * one is held.
  */
@@ -2227,7 +2262,7 @@ void test_sticky_open_errors(void)
     root0 = kstats_value("roottask.connections");
 
     /* A new object for each mmap, refused before anything maps it. */
-    atomic_store(&ctl->statfail, 1);
+    atomic_store(&ctl->statfail, EIO);
     sr_check_refused("sticky open errors refuses a file whose stat fails");
     atomic_store(&ctl->statfail, 0);
     atomic_store(&ctl->dir, 1);

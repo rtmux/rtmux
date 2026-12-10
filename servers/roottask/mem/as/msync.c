@@ -6,8 +6,10 @@
  */
 
 #include <stdatomic.h>
+#include <stdio.h>
 #include <sys/procmsg.h>
 #include <sys/stat.h>
+#include <time.h>
 #include "as.h"
 #include "mm-internal.h"
 #include "pa-pq.h"
@@ -631,8 +633,15 @@ static int read_grown(path_object_t *obp,
  * has no limit of its own, as the one before a write-back (writeback_size) has
  * none: a server that never answers them holds the lock for as long. caller is
  * the process whose request this is, if its exit may stop the work, else 0.
+ * When the file's size is not known (that second stat gives none) or cannot be
+ * applied (a shrink whose zeroing fails), the size the object keeps may be
+ * above the file's, and unsized gets the error.
  */
-int mm_fd_set_size(path_object_t *obp, off64_t size, uint64_t seq, pid_t caller)
+static int take_size(path_object_t *obp,
+                     off64_t size,
+                     uint64_t seq,
+                     pid_t caller,
+                     int *unsized)
 {
     off64_t old = obp->mem.mm.size;
     struct size_change c = {.caller = caller};
@@ -643,16 +652,22 @@ int mm_fd_set_size(path_object_t *obp, off64_t size, uint64_t seq, pid_t caller)
      * cannot be taken is no answer to stamp: an older stat's size is not made
      * stale by it.
      */
-    if (!size_ok(size))
+    if (!size_ok(size)) {
+        *unsized = EOVERFLOW;
         return EOVERFLOW;
+    }
     obp->fdmem.size_seq = seq;
     if (old < 0) { /* the object's first size */
         obp->mem.mm.size = size;
         return EOK;
     }
     r = zero_past(obp, size, old);
-    if (r != EOK)
+    if (r != EOK) {
+        /* A shrink that cannot be applied leaves a size above the file's. */
+        if (size < old)
+            *unsized = r;
         return r;
+    }
     if (size <= old) {
         obp->mem.mm.size = size;
         return EOK;
@@ -683,20 +698,28 @@ int mm_fd_set_size(path_object_t *obp, off64_t size, uint64_t seq, pid_t caller)
             continue;
         }
         old = obp->mem.mm.size; /* the pages read before the failure */
-        if (r == EIO && !refetched && fstat(obp->fdmem.fd, &sbuf) == 0 &&
-            sbuf.st_size != size) {
+        if (r != EIO || refetched)
+            break;
+        if (fstat(obp->fdmem.fd, &sbuf) != 0) {
+            *unsized = errno;
+            break;
+        }
+        if (sbuf.st_size != size) {
             /* The file shrank while the steps ran: take the size it has now,
              * once, and do not report the short read of what it lost.
              */
             refetched = true;
             if (!size_ok(sbuf.st_size)) {
-                r = EOVERFLOW;
+                *unsized = r = EOVERFLOW;
                 break;
             }
             r = zero_past(obp, sbuf.st_size, size);
             size = sbuf.st_size;
-            if (r != EOK)
+            if (r != EOK) {
+                if (size < old)
+                    *unsized = r;
                 break;
+            }
             if (size <= old) {
                 obp->mem.mm.size = size;
                 break;
@@ -710,22 +733,37 @@ int mm_fd_set_size(path_object_t *obp, off64_t size, uint64_t seq, pid_t caller)
 }
 
 
+/* take_size for an mmap(), which has no write-back to hold back. */
+int mm_fd_set_size(path_object_t *obp, off64_t size, uint64_t seq, pid_t caller)
+{
+    int unsized = EOK;
+
+    return take_size(obp, size, seq, caller, &unsized);
+}
+
+
 /* The file's size now, which bounds the write-back: a file truncated under a
  * dirty mapping is not grown again. A truncation that lands between this and a
  * write is not seen. Asked after the stores to be written are collected, so
  * that the size is not older than any of them. The object takes the size, and a
  * stat for a MAP asked before this one no longer changes that; its mtime still
- * counts.
+ * counts. When the file's server gave no size that can be taken (a failed
+ * fstat(), or a size mm_fd_set_size refuses), here or in the growth, unsized
+ * gets that error, which is also what is returned.
  */
-static int writeback_size(path_object_t *obp, pid_t caller)
+static int writeback_size(path_object_t *obp, pid_t caller, int *unsized)
 {
     uint64_t seq = vm_fd_stat_ticket();
     struct stat sbuf;
+    int r;
 
-    if (fstat(obp->fdmem.fd, &sbuf) != 0)
-        return errno;
+    if (fstat(obp->fdmem.fd, &sbuf) != 0) {
+        *unsized = errno;
+        return *unsized;
+    }
     /* asked and applied under the lock */
-    return mm_fd_set_size(obp, sbuf.st_size, seq, caller);
+    r = take_size(obp, sbuf.st_size, seq, caller, unsized);
+    return *unsized != EOK ? *unsized : r;
 }
 
 
@@ -893,7 +931,10 @@ static int write_pages(path_object_t *obp,
 
 /* Collect the stores of the range, as mode says, then ask for the file's size,
  * then write: no store this call collects is newer than the size that decides
- * how much of its page is written and whether the page stays modified.
+ * how much of its page is written and whether the page stays modified. With no
+ * size from the file's server, msync() writes nothing, so that it does not grow
+ * a file that may have been truncated: the pages stay modified. munmap() and
+ * exit write up to the size the object has, as there may be no later chance.
  */
 static int write_back(path_object_t *obp,
                       struct sync_data *data,
@@ -902,9 +943,12 @@ static int write_back(path_object_t *obp,
                       enum collect_mode mode)
 {
     int collect_err = collect(obp, NULL, data->mm->offset, end, mode);
-    int size_err = writeback_size(obp, data->caller);
+    int unsized = EOK;
+    int size_err = writeback_size(obp, data->caller, &unsized);
     int r;
 
+    if (unsized != EOK && data->caller)
+        return collect_err != EOK ? collect_err : size_err;
     data->error = EOK;
     data->lagging = size_err != EOK;
     r = write_pages(obp, data, end, flags);
@@ -987,7 +1031,84 @@ int mm_sync_unmapping(path_object_t *obp, struct mm_map *mm)
                          NULL) != EBUSY)
         return EOK;
     r = sync_mapping(obp, mm, MS_ASYNC, 0);
-    return collect_err != EOK ? collect_err : r;
+    if (collect_err != EOK)
+        r = collect_err;
+    if (r != EOK)
+        obp->mem.mm.flags |= MM_FDMEM_WRITE_FAILED;
+    return r;
+}
+
+
+struct unwritten {
+    size_t pages;
+    off64_t first;
+};
+
+static int count_modified(path_object_t *obp,
+                          off64_t off,
+                          struct pa_quantum *pq,
+                          size_t num,
+                          void *d)
+{
+    struct unwritten *u = d;
+
+    (void) obp;
+    for (size_t i = 0; i < num; ++i, ++pq, off += QUANTUM_SIZE) {
+        if ((pa_pq_flags(pq) & PAQ_FLAG_MODIFIED) && u->pages++ == 0)
+            u->first = off;
+    }
+    return EOK;
+}
+
+
+/* The most such lines in one period. */
+#define DISCARD_LOGS 8
+#define DISCARD_LOG_PERIOD_S 10
+
+/* Say that stores are being lost: the object of a file, one of whose mappings
+ * went with a failed write-back, is about to free pages that are still
+ * modified. Only the cleaner calls this, one object at a time. An object no
+ * write-back failed for costs one test, so a modified page of a MAP_NOSYNCFILE
+ * mapping, which is never to be written, is not reported by itself.
+ */
+void mm_fd_log_discard(path_object_t *obp)
+{
+    static time_t since;
+    static unsigned logged, dropped;
+    struct unwritten u = {0};
+    struct timespec now = {0};
+    char more[48] = "";
+    int has_lock;
+
+    if (!(obp->mem.mm.flags & MM_FDMEM_WRITE_FAILED))
+        return;
+    has_lock = memobj_cond_lock(obp);
+    (void) memobj_pmem_walk(MPW_SYSRAM, obp, 0, INT64_MAX, count_modified, &u);
+    if (!has_lock)
+        memobj_unlock(obp);
+    if (!u.pages)
+        return;
+    (void) clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec - since >= DISCARD_LOG_PERIOD_S) {
+        since = now.tv_sec;
+        logged = 0;
+    }
+    if (logged >= DISCARD_LOGS) {
+        ++dropped;
+        return;
+    }
+    ++logged;
+    if (dropped)
+        snprintf(more, sizeof more, "; %u earlier report(s) not logged",
+                 dropped);
+    dropped = 0;
+    /* The name last: a long one may be cut by the log line's size. */
+    root_log(
+        "mmap: discarding %zu unwritten page(s) of dev %#llx ino %llu from "
+        "offset %#llx%s (%s)\n",
+        u.pages, (unsigned long long) obp->fdmem.dev,
+        (unsigned long long) obp->fdmem.ino, (unsigned long long) u.first, more,
+        obp->fdmem.name ? obp->fdmem.name : "no name");
 }
 
 

@@ -325,6 +325,7 @@ extern int ms_unmap(pid_t pid,
 extern int mm_sync_unmapping(path_object_t *, struct mm_map *);
 extern int mm_unmap_stored(path_object_t *, struct mm_map *);
 extern bool mm_has_unwritten(path_object_t *);
+extern void mm_fd_log_discard(path_object_t *);
 extern int mm_fd_set_size(path_object_t *,
                           off64_t size,
                           uint64_t seq,
