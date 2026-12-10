@@ -181,6 +181,13 @@ static int irqoff_max_class[CONFIG_PROCESSORS_MAX];
 static uint64_t irqoff_count[CONFIG_PROCESSORS_MAX];
 static uint32_t irqoff_hist[CONFIG_PROCESSORS_MAX][IRQOFF_BUCKETS];
 
+/* The same window statistics kept per lock class, so the report can name the
+ * class that owns the p99 and not only the one that owns the single maximum.
+ */
+static uint64_t irqoff_cls_max[CONFIG_PROCESSORS_MAX][LOCK_CLASS_NR];
+static uint32_t irqoff_cls_hist[CONFIG_PROCESSORS_MAX][LOCK_CLASS_NR]
+                               [IRQOFF_BUCKETS];
+
 /* Called from kspinlock_lock on the outermost acquire (SIE just went off). */
 void irqoff_open(int class)
 {
@@ -219,10 +226,29 @@ void irqoff_close(void)
         b = IRQOFF_BUCKETS - 1;
     irqoff_hist[cpu][b]++;
     irqoff_count[cpu]++;
+    if ((unsigned) irqoff_class[cpu] < LOCK_CLASS_NR) {
+        irqoff_cls_hist[cpu][irqoff_class[cpu]][b]++;
+        if (cyc > irqoff_cls_max[cpu][irqoff_class[cpu]])
+            irqoff_cls_max[cpu][irqoff_class[cpu]] = cyc;
+    }
     if (cyc > irqoff_max_cyc[cpu]) {
         irqoff_max_cyc[cpu] = cyc;
         irqoff_max_class[cpu] = irqoff_class[cpu];
     }
+}
+
+/* Index of the first bucket whose cumulative count reaches 99% of n. */
+static unsigned irqoff_p99_bucket(const uint32_t *hist, uint64_t n)
+{
+    uint64_t target = n - n / 100, acc = 0;
+    unsigned i;
+
+    for (i = 0; i < IRQOFF_BUCKETS; i++) {
+        acc += hist[i];
+        if (acc >= target)
+            return i;
+    }
+    return 0;
 }
 
 /* Print the per-CPU interrupt-disabled window stats: sample count, worst window
@@ -235,6 +261,8 @@ void nonpreempt_report(void)
     uint64_t cps = qtimeptr->cycles_per_sec;
     unsigned cpu;
     static int warmed;
+    static unsigned report_seq;
+    unsigned p99_class = 0;
 
     /* Discard everything accumulated before the first report (roughly the first
      * second of boot, so early-init lock windows do not skew the steady-state
@@ -256,6 +284,11 @@ void nonpreempt_report(void)
             irqoff_count[cpu] = 0;
             for (i = 0; i < IRQOFF_BUCKETS; i++)
                 irqoff_hist[cpu][i] = 0;
+            for (unsigned c = 0; c < LOCK_CLASS_NR; c++) {
+                irqoff_cls_max[cpu][c] = 0;
+                for (i = 0; i < IRQOFF_BUCKETS; i++)
+                    irqoff_cls_hist[cpu][c][i] = 0;
+            }
         }
         return;
     }
@@ -264,30 +297,80 @@ void nonpreempt_report(void)
         cps = 1;
     for (cpu = 0; cpu < num_processors; cpu++) {
         uint64_t count = irqoff_count[cpu];
-        uint64_t max_ns, p99_target, acc = 0, p99_cyc = 0, p99_ns;
+        uint64_t max_ns, p99_cyc, p99_ns;
         unsigned i;
 
         if (!count)
             continue;
         max_ns = cycles_to_ns(irqoff_max_cyc[cpu], cps);
 
-        /* Coarse (log2 bucket) 99th percentile: first bucket whose cumulative
-         * count reaches 99% reports its lower edge 2^i as the cycle count.
+        /* Coarse (log2 bucket) 99th percentile: the first bucket whose
+         * cumulative count reaches 99% reports its lower edge 2^i.
          */
-        p99_target = count - count / 100;
-        for (i = 0; i < IRQOFF_BUCKETS; i++) {
-            acc += irqoff_hist[cpu][i];
-            if (acc >= p99_target) {
-                p99_cyc = (uint64_t) 1 << i;
-                break;
+        p99_cyc = (uint64_t) 1 << irqoff_p99_bucket(irqoff_hist[cpu], count);
+        p99_ns = cycles_to_ns(p99_cyc, cps);
+
+        /* Per class: its own count, max and p99 bucket. The p99 owner is the
+         * class with the highest p99 bucket (ties: the larger max). The console
+         * lines are few on purpose: they are printed with interrupts off, and a
+         * burst of them is itself a latency window. Every eighth report one
+         * hart, in turn, prints its three highest classes.
+         */
+        {
+            unsigned c, k, own = 0, own_b = 0;
+            int have = 0;
+            uint64_t own_max = 0, cn[LOCK_CLASS_NR];
+            unsigned cb[LOCK_CLASS_NR];
+            int dump =
+                !(report_seq & 7) && cpu == (report_seq >> 3) % num_processors;
+
+            for (c = 0; c < LOCK_CLASS_NR; c++) {
+                uint64_t n = 0, cmax = irqoff_cls_max[cpu][c];
+
+                for (i = 0; i < IRQOFF_BUCKETS; i++)
+                    n += irqoff_cls_hist[cpu][c][i];
+                cn[c] = n;
+                cb[c] = n ? irqoff_p99_bucket(irqoff_cls_hist[cpu][c], n) : 0;
+                if (n && (!have || cb[c] > own_b ||
+                          (cb[c] == own_b && cmax > own_max))) {
+                    have = 1;
+                    own = c;
+                    own_b = cb[c];
+                    own_max = cmax;
+                }
+            }
+            p99_class = own;
+            for (k = 0; dump && k < 3; k++) {
+                unsigned best = LOCK_CLASS_NR;
+
+                for (c = 0; c < LOCK_CLASS_NR; c++) {
+                    if (!cn[c])
+                        continue;
+                    if (best == LOCK_CLASS_NR || cb[c] > cb[best] ||
+                        (cb[c] == cb[best] &&
+                         irqoff_cls_max[cpu][c] > irqoff_cls_max[cpu][best]))
+                        best = c;
+                }
+                if (best == LOCK_CLASS_NR)
+                    break;
+                kprintf(
+                    "irqclass: cpu=%u class=%u n=%llu cmax_ns=%llu "
+                    "cp99_ns=%llu\n",
+                    cpu, best, (unsigned long long) cn[best],
+                    (unsigned long long) cycles_to_ns(irqoff_cls_max[cpu][best],
+                                                      cps),
+                    (unsigned long long) cycles_to_ns((uint64_t) 1 << cb[best],
+                                                      cps));
+                cn[best] = 0;
             }
         }
-        p99_ns = cycles_to_ns(p99_cyc, cps);
         kprintf(
-            "irqoff: cpu=%u count=%llu max_ns=%llu max_class=%d p99_ns=%llu\n",
+            "irqoff: cpu=%u count=%llu max_ns=%llu max_class=%d p99_ns=%llu "
+            "p99_class=%u\n",
             cpu, (unsigned long long) count, (unsigned long long) max_ns,
-            irqoff_max_class[cpu], (unsigned long long) p99_ns);
+            irqoff_max_class[cpu], (unsigned long long) p99_ns, p99_class);
     }
+    report_seq++;
 }
 #endif
 

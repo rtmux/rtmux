@@ -738,6 +738,17 @@ serial log.
 `make check-fu740-smoke-scripts` also checks the irqoff parser with a synthetic
 MEMPART row; it is a script-regression gate, not an absolute hardware budget.
 
+Attribution check: every eighth report one hart, in turn, also prints `irqclass:` lines
+for its three highest lock classes (spans, class maximum, class p99 bucket; more lines
+would themselves delay the critical task, since each is printed with interrupts off), and `irqoff:`
+carries `p99_class`, the class with the highest p99. One `check-rt-instr` run on four harts under QEMU (one run, so
+an observation; the maxima include host descheduling) gave, per hart, MEMPART a p99 of
+12.8 us and a maximum of 0.53 to 0.66 ms, never the maximum owner. The highest p99
+belonged to SOUL (the object freelists; 51 to 205 us) and TURNSTILE (26 to 51 us); the
+maxima to INTREVENT (up to 38 ms on hart 0, a host stall), PROCVEC, CHANNEL and THREAD.
+The paragraph above, that MEMPART owns the worst window, did not reproduce on this
+configuration; repeat before building on either reading.
+
 Closing the worst owner: the free-list walk is deliberately not split to drop and
 reacquire alloc_slock mid-walk. The walk builds the interior prev, pp, and fit
 pointers that the later insertion and coalesce steps consume; dropping the lock

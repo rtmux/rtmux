@@ -164,13 +164,33 @@
         ]
       }
     },
-    "kernel/irqoff": {
+    "kernel/irqclass": {
       "category": "scheduler",
       "fields": [
         "cpu",
+        "class",
+        "n",
+        "cmax_ns",
+        "cp99_ns"
+      ],
+      "variants": {
+        "irqclass:": [
+          "class",
+          "cmax_ns",
+          "cp99_ns",
+          "cpu",
+          "n"
+        ]
+      }
+    },
+    "kernel/irqoff": {
+      "category": "scheduler",
+      "fields": [
         "count",
-        "max_ns",
+        "cpu",
         "max_class",
+        "max_ns",
+        "p99_class",
         "p99_ns"
       ],
       "variants": {
@@ -179,6 +199,7 @@
           "cpu",
           "max_class",
           "max_ns",
+          "p99_class",
           "p99_ns"
         ]
       }
@@ -317,17 +338,6 @@
         ]
       }
     },
-    "userland/fault-event": {
-      "category": "recovery",
-      "fields": [
-        "event_id",
-        "severity",
-        "subject",
-        "cause",
-        "action",
-        "authority_delta"
-      ]
-    },
     "userland/critical-task": {
       "category": "scheduler",
       "fields": [
@@ -342,6 +352,17 @@
         "max_ns",
         "window_max_ns",
         "mono_ns"
+      ]
+    },
+    "userland/fault-event": {
+      "category": "recovery",
+      "fields": [
+        "event_id",
+        "severity",
+        "subject",
+        "cause",
+        "action",
+        "authority_delta"
       ]
     },
     "userland/kernel-alive": {
