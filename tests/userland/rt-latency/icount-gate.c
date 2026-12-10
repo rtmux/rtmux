@@ -15,17 +15,19 @@
  * empty bracket, which every row subtracts.
  *
  * The rows are named kernel paths: a null kernel call, a same-priority yield
- * round trip (two context switches) and a direct message round trip (send,
- * receive and reply between two threads). Each is measured up to forty times,
- * and a row is reported only when at least ten samples give its lowest count.
- * A timer interrupt that lands in a bracket only adds instructions, so such a
- * sample is higher and is discarded; extra work on the path raises the lowest
- * count itself and fails the baseline. The lowest count is the warm path:
- * work that runs in only some samples, with warm-up and state otherwise the
- * same, is not seen, and a row that needs that is not gated here. The IPC and
- * yield brackets span a blocked endpoint, so they include the peer's executed
- * segment; the report names that. The counter reads instructions on QEMU 11 and 2^shift times that
- * on QEMU 8.2; calibration finds which and reports every count in instructions.
+ * round trip (two context switches), a direct message round trip (send,
+ * receive and reply between two threads), the same with a server below the
+ * client (priority donation) and a notification sent and taken off again. Each
+ * is measured up to forty times, and a row is reported only when at least ten
+ * samples give its lowest count. A timer interrupt that lands in a bracket only
+ * adds instructions, so such a sample is higher and is discarded; extra work on
+ * the path raises the lowest count itself and fails the baseline. The lowest
+ * count is the warm path: work that runs in only some samples, with warm-up and
+ * state otherwise the same, is not seen, and a row that needs that is not gated
+ * here. The IPC and yield brackets span a blocked endpoint, so they include the
+ * peer's executed segment; the report names that. The counter reads
+ * instructions on QEMU 11 and 2^shift times that on QEMU 8.2; calibration finds
+ * which and reports every count in instructions.
  *
  * Output lines, parsed by scripts/qemu-regress.sh:
  *   icount-gate: calibration key value
@@ -326,10 +328,9 @@ static volatile int ipc_stop;
 
 static void *ipc_server(void *arg)
 {
-    struct sched_param sp = {.sched_priority = SERVER_PRIO};
+    struct sched_param sp = {.sched_priority = (int) (intptr_t) arg};
     char buf[16];
 
-    (void) arg;
     (void) __sched_set(0, 0, SCHED_FIFO, &sp);
     for (;;) {
         struct _msg_info info;
@@ -343,23 +344,67 @@ static void *ipc_server(void *arg)
     }
 }
 
-static int row_ipc(uint64_t *out)
+static int row_ipc(uint64_t *out, int server_prio, const char *name)
 {
     pthread_t tid;
     char sbuf[8] = "icount", rbuf[8];
     int coid, rc;
 
+    ipc_stop = 0;
     ipc_chid = channel_create(0);
     if (ipc_chid == -1)
         return -2;
     coid = connect_attach((uint32_t) 0, 0, ipc_chid, RTMUX_SIDE_CHANNEL, 0);
-    if (coid == -1 || pthread_create(&tid, NULL, ipc_server, NULL) != EOK)
+    if (coid == -1 ||
+        pthread_create(&tid, NULL, ipc_server, (void *) (intptr_t) server_prio) != EOK)
         return -2;
-    rc = MEASURE_ROW("ipc round trip", (void) msg_send(coid, sbuf, 8, rbuf, 8),
+    if (server_prio < PROBE_PRIO) {
+        /* A server below this thread only runs once this one blocks: let it
+         * lower its priority and reach its receive before the first send.
+         */
+        struct timespec ts = {0, 5000000};
+
+        (void) nanosleep(&ts, NULL);
+    }
+    rc = MEASURE_ROW(name, (void) msg_send(coid, sbuf, 8, rbuf, 8),
                      out);
+    if (server_prio < PROBE_PRIO) {
+        /* Stopping a server below the client hangs the client after the
+         * server's reply, so it is left blocked in its receive; the channel
+         * and connection live until the probe exits.
+         */
+        return rc;
+    }
     ipc_stop = 1;
     (void) msg_send(coid, sbuf, 8, rbuf, 8);
     pthread_join(tid, NULL);
+    (void) __connect_detach((uint64_t) coid);
+    (void) channel_destroy(ipc_chid);
+    return rc;
+}
+
+/* ---- notification row: send to a channel and take it off again ---- */
+
+static int row_notification(uint64_t *out)
+{
+    struct _notification n;
+    int chid = channel_create(0), coid, rc;
+
+    if (chid == -1)
+        return -2;
+    coid = connect_attach((uint32_t) 0, 0, chid, RTMUX_SIDE_CHANNEL, 0);
+    if (coid == -1)
+        return -2;
+    /* Once, outside the bracket: a take that fails would measure the failure. */
+    if (msg_send_notification(coid, 5, 10, 100) == -1 ||
+        msg_receive_notification(chid, &n, sizeof n, NULL) == -1)
+        return -2;
+    rc = MEASURE_ROW("notification round trip",
+                     ((void) msg_send_notification(coid, 5, 10, 100),
+                      (void) msg_receive_notification(chid, &n, sizeof n, NULL)),
+                     out);
+    (void) __connect_detach((uint64_t) coid);
+    (void) channel_destroy(chid);
     return rc;
 }
 
@@ -426,9 +471,26 @@ int main(void)
     else
         fails++;
 
-    rc = row_ipc(&n);
+    rc = row_ipc(&n, SERVER_PRIO, "ipc round trip");
     if (rc == 0)
         printf("icount-gate: row ipc-roundtrip count %llu samples %d "
+               "identical\n",
+               (unsigned long long) n, SAMPLES);
+    else
+        fails++;
+
+    /* A server below the client takes the client's priority for the call. */
+    rc = row_ipc(&n, PROBE_PRIO - 1, "ipc donate round trip");
+    if (rc == 0)
+        printf("icount-gate: row ipc-donate-roundtrip count %llu samples %d "
+               "identical\n",
+               (unsigned long long) n, SAMPLES);
+    else
+        fails++;
+
+    rc = row_notification(&n);
+    if (rc == 0)
+        printf("icount-gate: row notification-roundtrip count %llu samples %d "
                "identical\n",
                (unsigned long long) n, SAMPLES);
     else
