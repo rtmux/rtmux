@@ -662,6 +662,9 @@ Options:
                     tickless-idle (quiet-hart tick drop + one-shot deadline),
                     fault-recovery (fault taxonomy smoke),
                     monotonic-time (continuous clock across a skipped-tick gap),
+                    icount-gate (exact instruction counts of named kernel
+                    paths; CPUS=1 on the instruction-count clock, checked
+                    against docs/rt-budgets.md),
                     pi-inversion-xfail, rcu-lookup-measure, revoke-stress,
                     lock-debug (8-hart FIFO ticket and lock rank checks),
                     smp-invariants (CPUS=8 bounded SMP invariant smoke; it
@@ -1938,6 +1941,19 @@ rt-abuse|rt-abuse-instr)
     echo "  NOTE     ${MODE}: spawn-heavy timing mode, CPUS=${CPUS}," \
         "TCG translation cache ${EMU_TCG_TB_SIZE} MiB (EMU_TCG_TB_SIZE)"
     ;;
+icount-gate)
+    # Instruction counts of named kernel paths: only one hart on the
+    # instruction-count clock gives repeatable counts, so any other setting is
+    # refused here, and the guest refuses it again from its own view.
+    export EMU_ICOUNT="${EMU_ICOUNT-1}"
+    export CPUS="${CPUS:-1}"
+    if [ "$EMU_ICOUNT" != 1 ] || [ "$CPUS" != 1 ]; then
+        echo "qemu-regress: icount-gate needs CPUS=1 and EMU_ICOUNT=1, the" \
+            "instruction-count clock shift its baselines are keyed to, got" \
+            "CPUS=${CPUS} EMU_ICOUNT=${EMU_ICOUNT:-off}" >&2
+        exit 2
+    fi
+    ;;
 soak)
     # The suite's laps on the harts the nightly laps use (emu.sh's default),
     # under rt-abuse's critical task: a timing mode, as rt-abuse is. It runs on
@@ -1996,7 +2012,7 @@ fi
 # anchored suite marker).
 PASS_GREP=-F
 case "$MODE" in
-    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm|crash-storm|rt-abuse|soak)
+    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|icount-gate|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm|crash-storm|rt-abuse|soak)
         BEGIN_MARKER="RTMux ${MODE}: BEGIN"
         PASS_MARKER="RTMux ${MODE}: PASS"
         FAIL_MARKER="RTMux ${MODE}: FAIL"
@@ -3070,12 +3086,13 @@ report_spawn_storm_cost()
     return $rc
 }
 
-# report_teardown_span LOG: rt-check-instr's teardown-span verdict line must be
-# there (on an instrumented kernel the probe may not SKIP), and its rounds become
+# report_teardown_span LOG: rt-check-instr's teardown-span verdict lines must be
+# there for both phases, the gated-channel revoke and the interrupt release (on
+# an instrumented kernel the probe may not SKIP), and their rounds become
 # rt-budget blocks in LOG.rt-budget.md through scripts/rt-trace-budget.py.
 report_teardown_span()
 {
-    local log="$1" summary git_sha qemu_version cfg_hash="unknown"
+    local log="$1" summary irq_summary git_sha qemu_version cfg_hash="unknown"
 
     summary=$(tr -d '\r' <"$log" | grep -a '^teardown-span: base_procs=' | tail -n 1)
     if [ -z "$summary" ]; then
@@ -3084,6 +3101,14 @@ report_teardown_span()
         return 1
     fi
     echo "  $summary"
+    irq_summary=$(tr -d '\r' <"$log" |
+        grep -a '^teardown-span: interrupt_release_scale base_attached=' | tail -n 1)
+    if [ -z "$irq_summary" ]; then
+        echo "  FAIL     ${MODE}: teardown-span printed no interrupt release verdict (phase not exercised or died)"
+        tr -d '\r' <"$log" | grep -a '^teardown-span' | tail -n 5
+        return 1
+    fi
+    echo "  $irq_summary"
     if [ -f .config ]; then
         if command -v sha256sum >/dev/null 2>&1; then
             cfg_hash="sha256:$(sha256sum .config | cut -d' ' -f1)"
@@ -4077,6 +4102,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     if [ "$MODE" = "rt-check-instr" ]; then
         report_teardown_span "$log" || return 1
         report_pte_span "$log" || return 1
+    fi
+
+    if [ "$MODE" = "icount-gate" ]; then
+        python3 scripts/icount-gate-check.py "$log" docs/rt-budgets.md || {
+            echo "  FAIL     icount-gate verdict"
+            return 1
+        }
     fi
 
     if [ "$MODE" = "soak" ]; then

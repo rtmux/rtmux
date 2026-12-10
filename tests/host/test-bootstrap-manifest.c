@@ -132,7 +132,8 @@ int main(void)
                                        "/sbin/pci-server 2\n"
                                        "/sbin/lkl-netd 3\n"
                                        "/bin/tracelogger 4\n"
-                                       "/sbin/logger 5\n";
+                                       "/sbin/logger 5\n"
+                                       "/bin/teardown-span 6\n";
     assert(bootstrap_cap_manifest_parse_hashes_test(
                test_hashes, sizeof(test_hashes) - 1) == EOK);
 
@@ -157,6 +158,9 @@ int main(void)
     EXPECT_GRANT_FOR(lkl_net_irq, "/sbin/lkl-netd", 3, EOK, RTMUX_PRIV_CAP_IRQ);
     EXPECT_GRANT_FOR(trace, "/bin/tracelogger", 4, EOK, RTMUX_PRIV_CAP_TRACE);
     EXPECT_GRANT_FOR(logger, "/sbin/logger", 5, EOK, 0);
+    EXPECT_GRANT_FOR(teardown_irq, "/bin/teardown-span", 6, EOK,
+                     RTMUX_PRIV_CAP_IRQ);
+    EXPECT_GRANT_FOR(teardown_stale, "/bin/teardown-span", 9, ESTALE, 0);
     /* A manifest path with no loaded hash fails closed, not silently granted. */
     EXPECT_GRANT_FOR(no_loaded_hash, "/bin/dev-serial-8250", 7, ESTALE, 0);
     EXPECT_GRANT_FOR(bare_basename, "dev-nvme", 0, EOK, 0);

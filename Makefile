@@ -861,6 +861,17 @@ check-rt: check-rcu-sched check-rt-budgets check-qemu-deps $(AUTOCONF_H) $(VER_F
 # run leaves the teardown rt-budget blocks next to its log. The sequence runs
 # minutes of timing windows, so a slower host raises the timeout.
 QEMU_RT_INSTR_TIMEOUT ?= 900
+# Exact instruction counts of named kernel paths on one hart under the
+# instruction-count clock (docs/rt-budgets.md, Instruction-Count Gate). Needs the
+# default configuration the baselines are keyed to. The second step feeds the
+# checker a log with one count moved and must see it fail.
+check-icount-gate: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
+	$(msg) CHECK "instruction counts of kernel paths"
+	$(Q)scripts/qemu-regress.sh --mode icount-gate --timeout $(QEMU_BOOT_TIMEOUT) \
+	    --keep-logs
+	$(Q)$(PYTHON) scripts/icount-gate-selftest.py
+.PHONY: check-icount-gate
+
 check-rt-instr: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	$(msg) CHECK "instrumented realtime probes"
 	$(Q)scripts/qemu-regress.sh --mode rt-check-instr --timeout $(QEMU_RT_INSTR_TIMEOUT) \
@@ -1150,6 +1161,18 @@ check-rt-budgets:
 	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
 	    'duplicate rt-budget class `periodic task lateness at rest`' \
 	    tests/rt-budgets/bad-duplicate-class.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'has neither a `gated:` nor an `observation-only:` label' \
+	    tests/rt-budgets/bad-row-no-gate-label.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'which is no rt-budget block with a `gate-row`' \
+	    tests/rt-budgets/bad-gated-no-block.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'which is no rt-budget block with a `gate-row`' \
+	    tests/rt-budgets/bad-gated-empty-row.md
+	$(Q)$(PYTHON) scripts/rt-budgets-check.py --expect-fail --expect-error \
+	    'has neither a `gated:` nor an `observation-only:` label' \
+	    tests/rt-budgets/bad-row-tight-header.md
 
 check-irq-contract:
 	$(msg) CHECK IRQ contract review coverage

@@ -170,6 +170,7 @@ INSTALL_BIN = syscall_testing \
               rt-latency/preempt-latency \
               rt-latency/mutex-wake \
               rt-latency/mutex-uncontended \
+              rt-latency/icount-gate \
               rt-latency/ipc-contention \
               rt-latency/ist-drain-load \
               rt-latency/teardown-span \

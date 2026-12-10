@@ -73,7 +73,8 @@ printf 'measure_summary,mode,count,min_ns,p50_ns,p99_ns,max_ns\nmeasure_summary,
 "${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" "$tmp/kcall.csv" $COMMON >"$tmp/kcall.md"
 grep -q '^platform: qemu-only PB-TIMER-RDTIME$' "$tmp/kcall.md"
 
-# teardown-span rounds: one block per process count, from the round with the
+# teardown-span rounds: one block per process count of the gated-channel revoke
+# and per attachment count of the interrupt release, from the round with the
 # lowest median (the one the probe gates on), timer-only like the kcall rows.
 cat >"$tmp/teardown.log" <<'LOG'
 teardown-span: procs=8 round=0 samples=31 min_ns=2200 p50_ns=2400 p99_ns=2600 max_ns=4100
@@ -81,17 +82,29 @@ teardown-span: procs=8 round=1 samples=31 min_ns=2200 p50_ns=2300 p99_ns=2500 ma
 teardown-span: procs=512 round=0 samples=31 min_ns=2500 p50_ns=2500 p99_ns=2900 max_ns=4700
 teardown-span: procs=512 round=1 samples=31 min_ns=2500 p50_ns=2600 p99_ns=2700 max_ns=5700
 teardown-span: base_procs=8 base_p50_ns=2300 full_procs=512 full_p50_ns=2500 ratio_x1000=1086 limit_x1000=1200
+teardown-span: PASS
+teardown-span: interrupt_release attached=0 round=0 samples=31 min_ns=3100 p50_ns=3400 p99_ns=3900 max_ns=6100
+teardown-span: interrupt_release attached=0 round=1 samples=31 min_ns=3100 p50_ns=3300 p99_ns=3800 max_ns=5200
+teardown-span: interrupt_release attached=256 round=0 samples=31 min_ns=3200 p50_ns=3500 p99_ns=4100 max_ns=6900
+teardown-span: interrupt_release attached=256 round=1 samples=31 min_ns=3200 p50_ns=3600 p99_ns=4000 max_ns=7400
+teardown-span: interrupt_release_scale base_attached=0 base_p50_ns=3300 full_attached=256 full_p50_ns=3500 sources=8 per_source=32 ratio_x1000=1060 limit_x1000=2000
+teardown-span: interrupt_release_scale PASS
 LOG
 # shellcheck disable=SC2086
 "${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" --teardown-log "$tmp/teardown.log" $COMMON \
     >"$tmp/teardown.md"
 "${PYTHON:-python3}" "$root/scripts/rt-budgets-check.py" "$tmp/teardown.md"
-test "$(grep -c '^```rt-budget$' "$tmp/teardown.md")" = 2
+test "$(grep -c '^```rt-budget$' "$tmp/teardown.md")" = 4
 test "$(grep -A11 'class: teardown span, gated-channel revoke, 8 processes' "$tmp/teardown.md" |
         grep -E '^(platform|p99-ns|max-ns): ' | tr '\n' ' ')" = \
     "platform: qemu-only PB-TIMER-RDTIME max-ns: 3900 p99-ns: 2500 "
 grep -q '^class: teardown span, gated-channel revoke, 512 processes$' "$tmp/teardown.md"
 grep -q '^max-ns: 4700$' "$tmp/teardown.md"
+test "$(grep -A11 'class: teardown span, interrupt release, 0 system attachments' "$tmp/teardown.md" |
+        grep -E '^(platform|p99-ns|max-ns|samples): ' | tr '\n' ' ')" = \
+    "platform: qemu-only PB-TIMER-RDTIME samples: 31 max-ns: 5200 p99-ns: 3800 "
+grep -q '^class: teardown span, interrupt release, 256 system attachments$' "$tmp/teardown.md"
+grep -q '^max-ns: 6900$' "$tmp/teardown.md"
 # A log holding an earlier run before the last one: only the last run's rows
 # back its verdict and become blocks, so the earlier run's lower median at 8
 # processes must not leak into them.
@@ -99,7 +112,10 @@ grep -q '^max-ns: 4700$' "$tmp/teardown.md"
     printf '%s\n' \
         "teardown-span: procs=8 round=0 samples=31 min_ns=1000 p50_ns=1100 p99_ns=1200 max_ns=1300" \
         "teardown-span: procs=512 round=0 samples=31 min_ns=1100 p50_ns=1200 p99_ns=1300 max_ns=1400" \
-        "teardown-span: base_procs=8 base_p50_ns=1100 full_procs=512 full_p50_ns=1200 ratio_x1000=1090 limit_x1000=1200"
+        "teardown-span: base_procs=8 base_p50_ns=1100 full_procs=512 full_p50_ns=1200 ratio_x1000=1090 limit_x1000=1200" \
+        "teardown-span: interrupt_release attached=0 round=0 samples=31 min_ns=1000 p50_ns=1100 p99_ns=1200 max_ns=1300" \
+        "teardown-span: interrupt_release attached=256 round=0 samples=31 min_ns=1100 p50_ns=1200 p99_ns=1300 max_ns=1400" \
+        "teardown-span: interrupt_release_scale base_attached=0 base_p50_ns=1100 full_attached=256 full_p50_ns=1200 sources=8 per_source=32 ratio_x1000=1090 limit_x1000=2000"
     cat "$tmp/teardown.log"
 } >"$tmp/teardown-two.log"
 # shellcheck disable=SC2086
@@ -169,6 +185,56 @@ expect_teardown_refused "with an inconsistent row" \
     "teardown-span: procs=512 round=2 samples=31 min_ns=2500 p50_ns=2900 p99_ns=2600 max_ns=5700"
 expect_teardown_refused "with a malformed row" "malformed teardown-span round line" "$F512" \
     "$GOOD" "teardown-span: procs=512 round=2 samples=31 p50_ns=2500"
+
+# The interrupt-release run is judged as the gated-channel run is, and a log
+# without it yields no blocks even when the revoke run is sound.
+#
+# expect_irq_refused WHY MSG ROWS: the good gated-channel run above, then ROWS
+# ('|'-separated lines).
+G="$B8|$F512|$GOOD"
+IB0="teardown-span: interrupt_release attached=0 round=0 samples=31 min_ns=3100 p50_ns=3400 p99_ns=3900 max_ns=6100|teardown-span: interrupt_release attached=0 round=1 samples=31 min_ns=3100 p50_ns=3300 p99_ns=3800 max_ns=5200"
+IF256="teardown-span: interrupt_release attached=256 round=0 samples=31 min_ns=3200 p50_ns=3500 p99_ns=4100 max_ns=6900"
+IF9000="teardown-span: interrupt_release attached=256 round=0 samples=31 min_ns=8900 p50_ns=9000 p99_ns=9100 max_ns=9200"
+IGOOD="teardown-span: interrupt_release_scale base_attached=0 base_p50_ns=3300 full_attached=256 full_p50_ns=3500 sources=8 per_source=32 ratio_x1000=1060 limit_x1000=2000"
+expect_irq_refused()
+{
+    why=$1 msg=$2 rows=$3
+    printf '%s|%s' "$G" "$rows" | tr '|' '\n' | grep -v '^$' >"$tmp/teardown-bad.log" || :
+    # shellcheck disable=SC2086
+    if "${PYTHON:-python3}" "$root/scripts/rt-trace-budget.py" --teardown-log \
+        "$tmp/teardown-bad.log" $COMMON >"$tmp/out" 2>"$tmp/err"; then
+        echo "rt-trace-budget-test: interrupt release $why was accepted" >&2
+        exit 1
+    fi
+    if [ -s "$tmp/out" ] || ! grep -qF -- "$msg" "$tmp/err"; then
+        cat "$tmp/err" >&2
+        echo "rt-trace-budget-test: interrupt release $why: partial output or no '$msg'" >&2
+        exit 1
+    fi
+}
+expect_irq_refused "absent" "no interrupt_release_scale verdict line" ""
+expect_irq_refused "without rows" "base_attached=0 has no round rows" "$IGOOD"
+expect_irq_refused "with a loosened limit" "applied limit_x1000=3000, not 2000" \
+    "$IB0|$IF9000|teardown-span: interrupt_release_scale base_attached=0 base_p50_ns=3300 full_attached=256 full_p50_ns=9000 sources=8 per_source=32 ratio_x1000=2727 limit_x1000=3000"
+expect_irq_refused "over the limit" "ratio_x1000=2727 over the limit 2000" \
+    "$IB0|$IF9000|teardown-span: interrupt_release_scale base_attached=0 base_p50_ns=3300 full_attached=256 full_p50_ns=9000 sources=8 per_source=32 ratio_x1000=2727 limit_x1000=2000"
+expect_irq_refused "with a misreported ratio" "ratio_x1000=1000 does not follow" \
+    "$IB0|$IF256|teardown-span: interrupt_release_scale base_attached=0 base_p50_ns=3300 full_attached=256 full_p50_ns=3500 sources=8 per_source=32 ratio_x1000=1000 limit_x1000=2000"
+expect_irq_refused "with a base median the rows do not give" \
+    "base_p50_ns=3400 is not the lowest round median 3300 at attached=0" \
+    "$IB0|$IF256|teardown-span: interrupt_release_scale base_attached=0 base_p50_ns=3400 full_attached=256 full_p50_ns=3500 sources=8 per_source=32 ratio_x1000=1029 limit_x1000=2000"
+expect_irq_refused "with a thinner fill" "fill base_attached=0 full_attached=128" \
+    "$IB0|teardown-span: interrupt_release attached=128 round=0 samples=31 min_ns=3200 p50_ns=3500 p99_ns=4100 max_ns=6900|teardown-span: interrupt_release_scale base_attached=0 base_p50_ns=3300 full_attached=128 full_p50_ns=3500 sources=4 per_source=32 ratio_x1000=1060 limit_x1000=2000"
+expect_irq_refused "with a base that is not empty" "fill base_attached=8" \
+    "teardown-span: interrupt_release attached=8 round=0 samples=31 min_ns=3100 p50_ns=3300 p99_ns=3800 max_ns=5200|$IF256|teardown-span: interrupt_release_scale base_attached=8 base_p50_ns=3300 full_attached=256 full_p50_ns=3500 sources=8 per_source=32 ratio_x1000=1060 limit_x1000=2000"
+expect_irq_refused "with rows the verdict does not name" \
+    "round rows at attached=64 are not in the verdict" \
+    "$IB0|$IF256|teardown-span: interrupt_release attached=64 round=0 samples=31 min_ns=3200 p50_ns=3500 p99_ns=4100 max_ns=6900|$IGOOD"
+expect_irq_refused "with an inconsistent row" \
+    "inconsistent interrupt_release round at attached=256" \
+    "$IB0|$IF256|teardown-span: interrupt_release attached=256 round=1 samples=31 min_ns=3200 p50_ns=4200 p99_ns=4000 max_ns=6900|$IGOOD"
+expect_irq_refused "with a malformed row" "malformed interrupt_release round line" \
+    "$IB0|$IF256|teardown-span: interrupt_release attached=256 round=1 samples=31 p50_ns=3500|$IGOOD"
 # neither a sched CSV nor a teardown log is a usage error
 # shellcheck disable=SC2086
 expect_refused_early()

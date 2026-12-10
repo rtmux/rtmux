@@ -234,6 +234,9 @@ jobs:
             run: CPUS=4 ./scripts/qemu-regress.sh --mode pte-partial --timeout 300
           - name: fdmem-scan
             run: make check-fdmem-scan
+          # Exact instruction counts on one hart, so no timing tolerance applies.
+          - name: icount-gate
+            run: make check-icount-gate
           - name: loader-fd-baseline
             run: make check-loader-fd-baseline
           - name: reply-claim

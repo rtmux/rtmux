@@ -682,6 +682,17 @@ if test "$rtmux_run" = "mutex-uncontended"; then
     exec /bin/sh -i
 fi
 
+# Instruction counts of named kernel paths on the one-hart instruction-count
+# clock: a calibration, then rows that must repeat exactly.
+if test "$rtmux_run" = "icount-gate"; then
+    echo "RTMux icount-gate: BEGIN"
+    /bin/icount-gate
+    report_rc icount-gate $?
+    shutdown -h
+    sleep 1
+    exec /bin/sh -i
+fi
+
 # High-priority IPC round trip under a low-priority backlog: prove the priority-
 # ordered receive queue keeps the high-priority client bounded under contention.
 if test "$rtmux_run" = "ipc-contention"; then

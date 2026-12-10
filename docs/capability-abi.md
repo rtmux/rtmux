@@ -241,7 +241,7 @@ or cross-object variants must use a held capability or fail closed.
 | `__KSYS_THREAD_CTL` | process-local thread | Controls only caller-process threads. `RTMUX_TCTL_INTERRUPT` (data = 1-based tid) breaks a sibling's interruptible blocked call with `EINTR`; same-process only, `EAGAIN` unless the target waits in SEND, REPLY, RECEIVE, CONDVAR, SEM, NANOSLEEP or JOIN (never a mutex wait), `ESRCH` for an unknown tid. |
 | `__KSYS_THREAD_SPARE1` | closed slot | Reserved; returns `ENOSYS` and grants no authority. |
 | `__KSYS_THREAD_SPARE2` | closed slot | Reserved; returns `ENOSYS` and grants no authority. |
-| `__KSYS_INTERRUPT_ATTACH_THREAD` | interrupt capability class | Requires IRQ private capability class. |
+| `__KSYS_INTERRUPT_ATTACH_THREAD` | interrupt capability class | Requires IRQ private capability class. The holders are the device servers and the realtime fixtures in `docs/boot-manifest.md`; `/bin/teardown-span` holds it to attach threads to PLIC sources no device drives, so the interrupt-release phase of a thread exit is timed against a filled vector. |
 | `__KSYS_INTERRUPT_ATTACH_EVENT` | interrupt capability class | Requires IRQ private capability class. |
 | `__KSYS_INTERRUPT_DETACH` | held interrupt id | Detaches only caller-held interrupt state. |
 | `__KSYS_INTERRUPT_WAIT` | held interrupt id | Waits only on caller-held interrupt state. |

@@ -281,10 +281,11 @@ struct _notification {
  */
 #define RTMUX_TCTL_INTERRUPT 14
 
-/* data = struct _teardown_span_stats *. Root only. Snapshot the kernel's timed
- * teardown phases (the gated-channel cap revoke and the per-process interrupt
- * release), zeroing them when reset is nonzero. ENOTSUP on a kernel built
- * without CONFIG_INSTRUMENTATION, which keeps no such counters.
+/* data = struct _teardown_span_stats *. Root only. Snapshot one of the kernel's
+ * timed teardown phases (the gated-channel cap revoke or the interrupt release
+ * at a thread's exit, selected by phase), zeroing it when reset is nonzero.
+ * ENOTSUP on a kernel built without CONFIG_INSTRUMENTATION, which keeps no such
+ * counters; with it, EINVAL for an unknown phase.
  */
 #define RTMUX_TCTL_TEARDOWN_SPAN 15
 
@@ -371,13 +372,17 @@ struct _thread_destroy_stats {
     uint64_t join_object_free_ns;
 };
 
-/* The timed teardown phases, one total over both: each run of either phase adds
- * one sample (count) to the same sum, max and last. Times are in ns of the time
- * CSR.
+/* The timed teardown phases, one statistics set each: a run of a phase adds one
+ * sample (count) to the sum, max and last of that phase only. phase (in) names
+ * the set to read; a value at or above _TEARDOWN_SPAN_PHASES is EINVAL. Times
+ * are in ns of the time CSR.
  */
+#define _TEARDOWN_SPAN_GATE_REVOKE 0  /* gated-channel capability revoke */
+#define _TEARDOWN_SPAN_INTR_RELEASE 1 /* interrupt release at a thread's exit */
+#define _TEARDOWN_SPAN_PHASES 2
 struct _teardown_span_stats {
     uint32_t reset;
-    uint32_t reserved;
+    uint32_t phase;
     uint64_t count;
     uint64_t sum_ns;
     uint64_t max_ns;

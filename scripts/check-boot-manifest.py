@@ -143,6 +143,21 @@ def main() -> int:
     for server in manifest_servers:
         if server not in doc_rows:
             errors.append(f"docs/boot-manifest.md: missing row {server}")
+
+    # Fixtures whose probe fails without the IRQ grant: teardown-span attaches
+    # threads to unused PLIC sources to time the interrupt release.
+    for server, path in (("teardown-span", "/bin/teardown-span"),):
+        block = re.search(
+            r'\{[^{}]*\.server\s*=\s*"%s"[^{}]*\}' % re.escape(server),
+            manifest_text,
+        )
+        if not block:
+            errors.append(f"bootstrap-manifest.c: missing {server} grant")
+            continue
+        if f'.exec_path = "{path}"' not in block.group(0):
+            errors.append(f"bootstrap-manifest.c: {server} not keyed on {path}")
+        if "RTMUX_PRIV_CAP_IRQ" not in block.group(0):
+            errors.append(f"bootstrap-manifest.c: {server} lacks RTMUX_PRIV_CAP_IRQ")
     for token in ("boot-manifest.hashes", "generated"):
         require(errors, "docs/boot-manifest.md", doc_text, token)
 

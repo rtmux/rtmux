@@ -86,6 +86,48 @@ def parse_block(text, start_line):
     return data
 
 
+def check_gate_labels(path, text, classes):
+    """Every row of the `| Class |` summary table says whether it gates.
+
+    The last cell is `gated: <class>`, naming an rt-budget block with a
+    `gate-row` (a count the instruction-count gate compares exactly), or
+    `observation-only: <why>`. A row with neither is a number nobody has decided
+    whether to enforce. Returns 1 on any error. A file without that table is
+    not checked.
+    """
+    rc = 0
+    lines = text.splitlines()
+    head = next((i for i, ln in enumerate(lines)
+                 if re.match(r"\|\s*Class\s*\|", ln)), None)
+    if head is None:
+        return 0
+    cols = [c.strip() for c in lines[head].strip().strip("|").split("|")]
+    if cols[-1] != "Gate":
+        print(f"{path}: line {head + 1}: the summary table needs a final `Gate` "
+              "column", file=sys.stderr)
+        return 1
+    for i in range(head + 2, len(lines)):
+        if not lines[i].lstrip().startswith("|"):
+            break
+        cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+        name = cells[0]
+        label = cells[-1] if len(cells) == len(cols) else ""
+        if label.startswith("observation-only:") and label[17:].strip():
+            continue
+        m = re.fullmatch(r"gated: (.+)", label)
+        if not m:
+            print(f"{path}: line {i + 1}: row `{name}` has neither a `gated:` nor "
+                  "an `observation-only:` label", file=sys.stderr)
+            rc = 1
+        elif (not classes.get(m.group(1), {}).get("gate-row") or
+              classes[m.group(1)].get("unit") != "count"):
+            print(f"{path}: line {i + 1}: row `{name}` is gated on `{m.group(1)}`, "
+                  "which is no rt-budget block with a `gate-row` and `unit: count`",
+                  file=sys.stderr)
+            rc = 1
+    return rc
+
+
 def main(argv):
     schema_only = False
     expect_fail = False
@@ -204,6 +246,7 @@ def main(argv):
             rc = 1
             continue
         classes[cls] = measured
+    rc |= check_gate_labels(path, text, classes)
     for block in re.finditer(r"^```rt-conditions\n(.*?)^```", text, re.M | re.S):
         start_line = text[:block.start(1)].count("\n") + 1
         try:

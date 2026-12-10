@@ -2302,7 +2302,7 @@ void rdecl thread_destroy(thread_t *thp)
             uint64_t t0 = teardown_span_begin();
 
             drained = interrupt_detach_owned(prp, thp);
-            teardown_span_end(t0);
+            teardown_span_end(_TEARDOWN_SPAN_INTR_RELEASE, t0);
         }
         if (!drained)
             intrevent_flush();

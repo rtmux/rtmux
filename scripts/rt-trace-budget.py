@@ -44,6 +44,27 @@ TEARDOWN_VERDICT_RE = re.compile(
 )
 TEARDOWN_RATIO_LIMIT_X1000 = 1200
 
+# The interrupt-release case of the same probe (interrupt_release_scale) prints
+# its own rounds and verdict: the release span of an exiting thread holding one
+# attachment, with no extra attachments in the system and with the holder's
+# sources * per_source live.  The verdict repeats the probe's own limit
+# (IRQ_RATIO_LIMIT_X1000 in teardown-span.c, docs/rt-budgets.md) and its fill,
+# so a probe that loosened either yields no evidence.
+IRQ_ROUND_PREFIX = "teardown-span: interrupt_release attached="
+IRQ_RE = re.compile(
+    r"^teardown-span: interrupt_release attached=(\d+) round=\d+ "
+    r"samples=(\d+) min_ns=(\d+) p50_ns=(\d+) p99_ns=(\d+) max_ns=(\d+)\s*$"
+)
+IRQ_VERDICT_PREFIX = "teardown-span: interrupt_release_scale base_attached="
+IRQ_VERDICT_RE = re.compile(
+    r"^teardown-span: interrupt_release_scale base_attached=(\d+) "
+    r"base_p50_ns=(\d+) full_attached=(\d+) full_p50_ns=(\d+) "
+    r"sources=(\d+) per_source=(\d+) ratio_x1000=(\d+) limit_x1000=(\d+)\s*$"
+)
+IRQ_RATIO_LIMIT_X1000 = 2000
+IRQ_SOURCES = 8
+IRQ_PER_SOURCE = 32
+
 # pte-span (tests/userland/rt-latency/pte-span.c) prints a verdict line with the
 # longest as_slock hold of its MAP, UNMAP and PREALLOC calls over every round,
 # the most one call covered, and its waker's worst lateness.  A call may cover
@@ -111,16 +132,19 @@ def lkl_host_rows(path):
             }
 
 
-def teardown_run(path):
-    """Parse the last teardown-span run in a guest log and check it.
+def span_evidence(path, what, round_what, key, round_prefix, round_re,
+                  verdict_prefix, verdict_re):
+    """Parse the last run of one teardown-span probe in a guest log.
 
     A run is the round lines up to and including its verdict line; rounds
     after the last verdict belong to no verdict and are ignored, as are those
     of earlier runs.  The probe gates on the lowest round median at each of its
-    two process counts, so the rows are those rounds, and the verdict has to
-    name exactly those counts and those medians: a verdict the rows do not
-    back, or rows the verdict does not account for, yields no evidence.
-    Returns {procs: (samples, p50, p99, max)}; SystemExit on any mismatch.
+    two fills, so the rows are those rounds, and the verdict has to name
+    exactly those fills and those medians (its first four fields): a verdict
+    the rows do not back, or rows the verdict does not account for, yields no
+    evidence.  `what` names the probe, `round_what` its round lines and `key`
+    the fill column.  Returns (the verdict's fields, {fill: (samples, p50, p99,
+    max)}); SystemExit on any mismatch.
     """
     text = path.read_text(encoding="utf-8", errors="replace").replace("\r", "")
     rounds = []
@@ -131,44 +155,55 @@ def teardown_run(path):
         if at < 0:
             continue
         line = line[at:]
-        if line.startswith(TEARDOWN_VERDICT_PREFIX):
-            match = TEARDOWN_VERDICT_RE.match(line)
+        if line.startswith(verdict_prefix):
+            match = verdict_re.match(line)
             if not match:
-                raise SystemExit(f"rt-trace-budget: {path}: malformed teardown-span "
+                raise SystemExit(f"rt-trace-budget: {path}: malformed {what} "
                                  f"verdict line: {line}")
             verdict = (tuple(int(g) for g in match.groups()), rounds)
             rounds = []
-        elif line.startswith(TEARDOWN_ROUND_PREFIX):
-            match = TEARDOWN_RE.match(line)
+        elif line.startswith(round_prefix):
+            match = round_re.match(line)
             if not match:
-                raise SystemExit(f"rt-trace-budget: {path}: malformed teardown-span "
-                                 f"round line: {line}")
+                raise SystemExit(f"rt-trace-budget: {path}: malformed "
+                                 f"{round_what} line: {line}")
             rounds.append(tuple(int(g) for g in match.groups()))
     if verdict is None:
-        raise SystemExit(f"rt-trace-budget: {path}: no teardown-span verdict line")
-    (base, base_p50, full, full_p50, ratio, limit), rounds = verdict
+        raise SystemExit(f"rt-trace-budget: {path}: no {what} verdict line")
+    fields, rounds = verdict
+    base, base_p50, full, full_p50 = fields[:4]
 
     best = {}
-    for procs, count, low, p50, p99, peak in rounds:
+    for fill, count, low, p50, p99, peak in rounds:
         if count == 0 or not low <= p50 <= p99 <= peak:
-            raise SystemExit(f"rt-trace-budget: {path}: inconsistent teardown-span "
-                             f"round at procs={procs}: samples={count} min_ns={low} "
+            raise SystemExit(f"rt-trace-budget: {path}: inconsistent {round_what} "
+                             f"at {key}={fill}: samples={count} min_ns={low} "
                              f"p50_ns={p50} p99_ns={p99} max_ns={peak}")
-        if procs not in best or p50 < best[procs][1]:
-            best[procs] = (count, p50, p99, peak)
-    for name, procs, p50 in (("base", base, base_p50), ("full", full, full_p50)):
-        if procs not in best:
-            raise SystemExit(f"rt-trace-budget: {path}: teardown-span verdict "
-                             f"{name}_procs={procs} has no round rows")
-        if best[procs][1] != p50:
-            raise SystemExit(f"rt-trace-budget: {path}: teardown-span verdict "
+        if fill not in best or p50 < best[fill][1]:
+            best[fill] = (count, p50, p99, peak)
+    for name, fill, p50 in (("base", base, base_p50), ("full", full, full_p50)):
+        if fill not in best:
+            raise SystemExit(f"rt-trace-budget: {path}: {what} verdict "
+                             f"{name}_{key}={fill} has no round rows")
+        if best[fill][1] != p50:
+            raise SystemExit(f"rt-trace-budget: {path}: {what} verdict "
                              f"{name}_p50_ns={p50} is not the lowest round median "
-                             f"{best[procs][1]} at procs={procs}")
+                             f"{best[fill][1]} at {key}={fill}")
     extra = sorted(set(best) - {base, full})
     if extra:
-        raise SystemExit(f"rt-trace-budget: {path}: teardown-span round rows at procs="
-                         f"{','.join(str(p) for p in extra)} are not in the verdict")
+        raise SystemExit(f"rt-trace-budget: {path}: {round_what} rows at {key}="
+                         f"{','.join(str(f) for f in extra)} are not in the verdict")
+    return fields, best
 
+
+def teardown_run(path):
+    """Parse the last teardown-span run in a guest log and check it.
+
+    Returns {procs: (samples, p50, p99, max)}; SystemExit on any mismatch.
+    """
+    (base, base_p50, full, full_p50, ratio, limit), best = span_evidence(
+        path, "teardown-span", "teardown-span round", "procs", TEARDOWN_ROUND_PREFIX,
+        TEARDOWN_RE, TEARDOWN_VERDICT_PREFIX, TEARDOWN_VERDICT_RE)
     if limit != TEARDOWN_RATIO_LIMIT_X1000:
         raise SystemExit(f"rt-trace-budget: {path}: teardown-span applied limit_x1000="
                          f"{limit}, not {TEARDOWN_RATIO_LIMIT_X1000}")
@@ -182,14 +217,60 @@ def teardown_run(path):
     return best
 
 
+def irq_release_run(path):
+    """Parse the last interrupt_release_scale run in a guest log and check it,
+    as teardown_run does the gated-channel run.
+
+    The verdict also has to report the probe's fill (every source at the
+    per-level limit) and limit, and give a ratio the medians back that is
+    within the limit.
+    Returns {attached: (samples, p50, p99, max)}; SystemExit on any mismatch.
+    """
+    (base, base_p50, full, full_p50, sources, per_source, ratio,
+     limit), best = span_evidence(
+        path, "interrupt_release_scale", "interrupt_release round", "attached",
+        IRQ_ROUND_PREFIX, IRQ_RE, IRQ_VERDICT_PREFIX, IRQ_VERDICT_RE)
+    if (sources, per_source) != (IRQ_SOURCES, IRQ_PER_SOURCE) or \
+            base != 0 or full != sources * per_source:
+        raise SystemExit(f"rt-trace-budget: {path}: interrupt_release_scale fill "
+                         f"base_attached={base} full_attached={full} "
+                         f"sources={sources} per_source={per_source}, not "
+                         f"0 and {IRQ_SOURCES * IRQ_PER_SOURCE} over "
+                         f"{IRQ_SOURCES} x {IRQ_PER_SOURCE}")
+    if limit != IRQ_RATIO_LIMIT_X1000:
+        raise SystemExit(f"rt-trace-budget: {path}: interrupt_release_scale "
+                         f"applied limit_x1000={limit}, not "
+                         f"{IRQ_RATIO_LIMIT_X1000}")
+    if base_p50 == 0 or ratio != full_p50 * 1000 // base_p50:
+        raise SystemExit(f"rt-trace-budget: {path}: interrupt_release_scale "
+                         f"ratio_x1000={ratio} does not follow from {full_p50} ns "
+                         f"with {full} attachments over {base_p50} ns with {base}")
+    if ratio > IRQ_RATIO_LIMIT_X1000:
+        raise SystemExit(f"rt-trace-budget: {path}: interrupt_release_scale "
+                         f"ratio_x1000={ratio} over the limit "
+                         f"{IRQ_RATIO_LIMIT_X1000}")
+    return best
+
+
 def teardown_rows(path):
-    """Yield one budget row per process count of the teardown-span log's
-    checked run: mode teardown_span_p<count>, from its lowest-median round."""
+    """Yield one budget row per fill of the teardown-span log's checked runs:
+    mode teardown_span_p<count> per process count of the gated-channel revoke,
+    and teardown_irq_a<count> per attachment count of the interrupt release,
+    each from its lowest-median round.  Both runs must be present and pass."""
     best = teardown_run(path)
     for procs in sorted(best):
         count, _p50, p99, peak = best[procs]
         yield {
             "mode": f"teardown_span_p{procs}",
+            "count": str(count),
+            "p99": str(p99),
+            "max": str(peak),
+        }
+    best = irq_release_run(path)
+    for attached in sorted(best):
+        count, _p50, p99, peak = best[attached]
+        yield {
+            "mode": f"teardown_irq_a{attached}",
             "count": str(count),
             "p99": str(p99),
             "max": str(peak),
@@ -289,7 +370,8 @@ OPTION_FOR = {"fs": "platform_fs", "net": "platform_net",
 def row_class(mode):
     """Platform class of one measure row, or None when it is not classified."""
     if (mode == "pi_boost" or mode.startswith("kcall_") or
-            mode.startswith("teardown_span_p") or mode in PTE_CLASSES):
+            mode.startswith("teardown_span_p") or
+            mode.startswith("teardown_irq_a") or mode in PTE_CLASSES):
         return "timer"
     if mode.startswith("lkl_host_"):
         return "host"
@@ -332,6 +414,11 @@ def emit_block(args, path, row):
         # cap revoke, a non-preemptible kernel-call span.
         cls = (f"teardown span, gated-channel revoke, "
                f"{mode[len('teardown_span_p'):]} processes")
+    elif mode.startswith("teardown_irq_a"):
+        # The interrupt release of an exiting thread holding one attachment,
+        # with this many more live in the system: a non-preemptible span too.
+        cls = (f"teardown span, interrupt release, "
+               f"{mode[len('teardown_irq_a'):]} system attachments")
     else:
         cls = f"LKL {mode} traced measurement"
     print("```rt-budget")
@@ -373,7 +460,7 @@ def main(argv):
     ap.add_argument("--lkl-host", type=Path,
                     help="rt-trace-lkl-host.py CSV for host-op wait-span blocks")
     ap.add_argument("--teardown-log", type=Path,
-                    help="guest serial log with teardown-span round lines")
+                    help="guest serial log with teardown-span round lines and both verdicts")
     ap.add_argument("--pte-span-log", type=Path,
                     help="guest serial log with a pte-span verdict line")
     ap.add_argument("--allow-empty", action="store_true",
