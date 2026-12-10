@@ -296,7 +296,9 @@ int rt_abuse_critical(void)
     ok = misses == 0 && win_periods > 0 && after >= RTA_PERIODS / 2;
     free(late);
     free(sorted);
-    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+    if (ok)
+        return EXIT_SUCCESS;
+    return misses && win_periods > 0 && after >= RTA_PERIODS / 2 ? 2 : EXIT_FAILURE;
 }
 
 /* --- the faulting server -------------------------------------------------- */
@@ -1123,7 +1125,8 @@ int rt_abuse(void)
            off ? "off" : "settled");
     fflush(stdout);
 
-    ok = status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && scenario == 0 &&
+    ok = status != -1 && WIFEXITED(status) &&
+         (WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 2) && scenario == 0 &&
          idle_hogs == 0 && crash_n > 0 && load.crash_wrong == 0 && nvme_n > 0 &&
          atomic_load(&load.nvme_bad) == 0 && console_n > 0 && atomic_load(&load.fill_done) &&
          atomic_load(&load.fill_bytes) > 0 &&
@@ -1132,6 +1135,10 @@ int rt_abuse(void)
          fill_to < snap_to && snap_to < RTA_PERIODS && sc.gen1_signal == SIGSEGV && sc.logged &&
          sc.logger_before > 0 && sc.logger_before == sc.logger_after && answered == harts && !off &&
          heap1 == heap0;
+
+    if (ok && WEXITSTATUS(status) == 2)
+        printf("rt-abuse: deadline-only failure\n");
+    ok = ok && WEXITSTATUS(status) == 0;
 
 out:
     /* Nothing of the run outlives it, one that could not start included. */

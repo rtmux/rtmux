@@ -9,6 +9,8 @@ side, where the difference is visible: Linux accounts each thread's time
 spent runnable but not running in /proc/<pid>/task/<tid>/schedstat.
 
 sample  polls schedstat of every thread of one QEMU process until it exits.
+window  compares one whole run's worst lateness with the run-queue wait a
+        QEMU thread accumulated in it (rt-abuse, which has no per-wake beacons).
 audit   reads the guest's over-bound samples from the serial log, places each
         on the host clock, and compares it with the proven run-queue wait of
         the QEMU threads inside the sample's window.
@@ -127,6 +129,9 @@ def cmd_sample(args):
     # polls to start (AUDIT_SETTLE_MS in preempt-latency.c).
     held = collections.deque(maxlen=8)
     recording = False
+    if args.always:
+        period = args.period_ms / 1000.0
+        recording = True
     with open(args.out, "w") as out:
         out.write(f"# pid {pid}\n")
         while not stopping:
@@ -453,6 +458,60 @@ def cmd_audit(args):
     return 0
 
 
+def load_waits(path):
+    """Return {tid: (first, last)} run-queue wait in ns from a sample file."""
+    first, last = {}, {}
+    with open(path) as f:
+        for line in f:
+            if line.startswith("#"):
+                continue
+            for field in line.split()[2:]:
+                tid, _, wait = field.partition(":")
+                if not wait.isdigit():
+                    continue
+                first.setdefault(tid, int(wait))
+                last[tid] = int(wait)
+    return {tid: (first[tid], last[tid]) for tid in first}
+
+
+def cmd_window(args):
+    """Is the worst lateness of a whole run explained by host run-queue wait?
+
+    A wake LATE ns late needs some QEMU thread (the hart that runs the waiter
+    or fires its timer, or the main loop) to have waited for a host CPU about
+    that long. The guest's worst lateness is therefore compared with the
+    largest wait any one thread accumulated over the run; the sum over wakes
+    is not used, since a stall makes every following period late by the
+    backlog it left. A guest that was itself running (an in-guest hog, a
+    kernel bug) is not waiting: the wait stays small, the lateness is real,
+    exit 1. A wait of at least FACTOR times the lateness leaves the run too
+    loaded to judge: exit 3. Coarser than audit, which places each wake: it
+    cannot excuse a miss the host had no time to cause, but a quiet host that
+    waited a few tens of ms in all can excuse a short one, so the bound is
+    only as good as FACTOR. The sampled wait counts from the start of QEMU, boot
+    included, so a loaded host during boot can also excuse a miss.
+    """
+    if args.late_ns <= args.budget_ns:
+        print("vcpu-steal: window: nothing over the budget, nothing to explain")
+        return 0
+    try:
+        waits = load_waits(args.sched)
+    except OSError as exc:
+        print(f"vcpu-steal: FAIL window: no host data: {exc}")
+        return 1
+    worst = max((b - a for a, b in waits.values()), default=0)
+    print(
+        f"vcpu-steal: window: worst wake {args.late_ns} ns late (budget "
+        f"{args.budget_ns} ns), worst thread waited {worst} ns of {len(waits)} "
+        f"QEMU threads (needs {args.factor}x)"
+    )
+    if worst >= args.factor * args.late_ns:
+        print("vcpu-steal: INVALID the host's wait explains the lateness")
+        return 3
+    print("vcpu-steal: FAIL the host's wait does not explain the lateness")
+    return 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -464,7 +523,18 @@ def main():
                              "recording starts with its first line")
     sample.add_argument("--wait", type=float, default=120.0,
                         help="seconds to wait for the process to appear")
+    sample.add_argument("--always", action="store_true",
+                        help="record from the start, not from the trace's first line")
     sample.set_defaults(func=cmd_sample)
+    window = sub.add_parser(
+        "window", help="judge a whole run's lateness against run-queue wait"
+    )
+    window.add_argument("--sched", required=True, help="output of sample --always")
+    window.add_argument("--late-ns", type=int, required=True,
+                        help="the guest's worst lateness")
+    window.add_argument("--budget-ns", type=int, required=True)
+    window.add_argument("--factor", type=int, default=2)
+    window.set_defaults(func=cmd_window)
     audit = sub.add_parser(
         "audit", help="audit the over-bound samples of a guest log on stdin"
     )

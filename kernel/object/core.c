@@ -298,17 +298,17 @@ static void object_free_track_heap_common(process_t *prp,
         ptr = SAVED_PTR(ptr);
     }
 
-    /* Serialize accounting, the heap return, and the freelist push under
-     * soul_slock. _sfree / crit_sfree take alloc_slock (MEMPART), nested
-     * correctly under soul_slock; the heap-free path never re-enters the soul
-     * allocator, so there is no soul_slock recursion. irqsave to match the
-     * alloc path (frees can also run from trap context).
+    /* Serialize accounting and the freelist push under soul_slock. crit_sfree
+     * takes alloc_slock (MEMPART), nested correctly under soul_slock; the
+     * heap-free path never re-enters the soul allocator, so there is no
+     * soul_slock recursion. irqsave to match the alloc path (frees can also run
+     * from trap context).
      *
-     * One global lock across every soul type is the simplest correct fix. Its
-     * ceiling is that a heap-returning free holds soul_slock across the _sfree
-     * heap scan, lengthening the shared critical section; if that shows up in
-     * realtime latency budgets, split into per-type soul locks or push to the
-     * freelist before returning surplus souls to the heap out of band.
+     * One global lock across every soul type is the simplest correct fix. A
+     * surplus soul is returned to the heap after the lock is released, so the
+     * heap scan is not part of this span; a critical-reserve block
+     * (crit_sfree), and a surplus soul freed by a caller that had interrupts
+     * off, still return under it.
      */
     iflags = kspinlock_lock_irqsave(&soul_slock);
 
@@ -346,10 +346,20 @@ static void object_free_track_heap_common(process_t *prp,
 #endif
         /* Do we have too many souls on this list? */
         if ((soulp->total > soulp->newmin)) {
-            /* Yes. Free the soul back to the system. */
-            _sfree(ptr, soulp->size + soulp->align);
+            /* Yes. Free the soul back to the system, counted out of the pool
+             * here and handed to the heap once soul_slock is released: the
+             * heap's free-list walk is the unbounded part, and it must not run
+             * inside this interrupt-off span. The block is on no list, so
+             * nothing can reach it meanwhile. A caller that had interrupts off
+             * (a trap) keeps the return under the lock: the heap's plain lock
+             * would switch them on at its outermost release.
+             */
             --soulp->total;
+            if (!iflags)
+                _sfree(ptr, soulp->size + soulp->align);
             kspinlock_unlock_irqrestore(&soul_slock, iflags);
+            if (iflags)
+                _sfree(ptr, soulp->size + soulp->align);
             if (heap_returned)
                 *heap_returned = true;
             return;

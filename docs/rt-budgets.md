@@ -29,6 +29,8 @@ the exact configuration of that run.
 | Null kernel call instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Null kernel call instruction count |
 | Same-priority yield round trip instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Yield round trip instruction count |
 | Direct message round trip instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Direct message round trip instruction count |
+| Direct message round trip, server below the client, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Direct message round trip, server below the client, instruction count |
+| Notification send and receive instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Notification send and receive instruction count |
 
 ## Measurement Block Format
 
@@ -737,6 +739,17 @@ append `irqoff-board: ... FU740 ...` and `irqoff-timer: ...` metadata to the
 serial log.
 `make check-fu740-smoke-scripts` also checks the irqoff parser with a synthetic
 MEMPART row; it is a script-regression gate, not an absolute hardware budget.
+
+Attribution check: every eighth report one hart, in turn, also prints `irqclass:` lines
+for its three highest lock classes (spans, class maximum, class p99 bucket; more lines
+would themselves delay the critical task, since each is printed with interrupts off), and `irqoff:`
+carries `p99_class`, the class with the highest p99. One `check-rt-instr` run on four harts under QEMU (one run, so
+an observation; the maxima include host descheduling) gave, per hart, MEMPART a p99 of
+12.8 us and a maximum of 0.53 to 0.66 ms, never the maximum owner. The highest p99
+belonged to SOUL (the object freelists; 51 to 205 us) and TURNSTILE (26 to 51 us); the
+maxima to INTREVENT (up to 38 ms on hart 0, a host stall), PROCVEC, CHANNEL and THREAD.
+The paragraph above, that MEMPART owns the worst window, did not reproduce on this
+configuration; repeat before building on either reading.
 
 Closing the worst owner: the free-list walk is deliberately not split to drop and
 reacquire alloc_slock mid-walk. The walk builds the interior prev, pp, and fit
@@ -1605,7 +1618,17 @@ priority 30 until it is refused with ENOMEM, held 100 ms and released; the
 fill is over once `pa.free_bytes` is back within 8 MiB of its level before
 the fill, which must take at most 1 s.
 `scripts/rt-abuse-check.py` holds the ordered events, the miss count and the
-load and counter figures. QEMU runs with a 256 MiB TCG translation cache
+load and counter figures. The budget needs uncontended vCPUs: on a host that
+starves the guest (QEMU pinned to two cores beside four busy loops averaged
+118 ms late) the miss is the host's. When the guest reports a lateness over
+the budget, `qemu-regress.sh` compares the worst lateness (`max_ns`) with the
+largest run-queue wait any one QEMU thread accumulated over the run
+(`scripts/vcpu-steal.py window`); wait of at least twice the lateness makes the
+run invalid (exit 3, not counted, repeated by `--repeat`), anything less leaves
+the failure. The sum of the lateness over periods is not used: a stall makes
+every following period late by its backlog. This is
+coarser than the per-wake audit of `preempt-latency`: it cannot place a wake,
+only say whether the host had the time to cause the misses. QEMU runs with a 256 MiB TCG translation cache
 (`EMU_TCG_TB_SIZE`), since the storm keeps spawning fresh images.
 
 Measured on the reference host, 4 vCPU, five plain boots and three
@@ -5487,6 +5510,44 @@ samples: 10
 max-count: 6197
 p99-count: 6197
 budget-count: 6197
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Direct message round trip, server below the client, instruction count
+unit: count
+gate-row: ipc-donate-roundtrip
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 7743
+p99-count: 7743
+budget-count: 7743
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Notification send and receive instruction count
+unit: count
+gate-row: notification-roundtrip
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 2880
+p99-count: 2880
+budget-count: 2880
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

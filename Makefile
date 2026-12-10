@@ -762,6 +762,7 @@ check-event-contract:
 	$(msg) CHECK "console event-line contract"
 	$(Q)scripts/rtmux-events-test.sh
 	$(Q)scripts/rt-abuse-check-test.sh
+	$(Q)scripts/vcpu-steal-window-test.sh
 
 check-trace-export:
 	$(msg) CHECK trace exporters

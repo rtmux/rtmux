@@ -407,6 +407,13 @@ mode_runs_wake_probe()
     [ "$MODE" = "smp-invariants" ] || [ "$MODE" = "preempt-latency" ]
 }
 
+# Whether this mode runs rt-abuse's periodic critical task, which is audited
+# against host scheduling over the whole run (no per-wake beacons).
+mode_runs_rt_abuse()
+{
+    [ "$MODE" = "rt-abuse" ] || [ "$MODE" = "rt-abuse-instr" ]
+}
+
 # Whether this run can have its late wakes audited against host scheduling
 # (scripts/vcpu-steal.py): the modes that run the wake-latency probe, on a host
 # that accounts run-queue wait per thread, with a QEMU that can timestamp the
@@ -414,7 +421,7 @@ mode_runs_wake_probe()
 # needs none: its clock does not see the host.
 steal_audit_available()
 {
-    mode_runs_wake_probe || return 1
+    mode_runs_wake_probe || mode_runs_rt_abuse || return 1
     [ "${QEMU_REGRESS_STEAL_AUDIT:-1}" != 0 ] || return 1
     [ -z "${EMU_ICOUNT:-}" ] || return 1
     [ -r /proc/self/schedstat ] || return 1
@@ -469,6 +476,24 @@ check_preempt_latency()
     esac
     echo "  FAIL     ${MODE} has wakes over the bound that host scheduling does not explain"
     return 1
+}
+
+# rt_abuse_host_audit LOG: the critical task missed deadlines. 0 when the QEMU
+# threads' run-queue wait over the run explains the worst of them (an invalid
+# run), else 1.
+# A log without the guest's summary line, or a sample file the sampler did not
+# write, is not explained.
+rt_abuse_host_audit()
+{
+    local log="$1" line late budget
+
+    line=$(tr -d '\r' <"$log" | grep -a '^rt-abuse: policy=' | tail -n 1)
+    late=$(sed -n 's/.* max_ns=\([0-9][0-9]*\) .*/\1/p' <<<"$line")
+    budget=$(sed -n 's/.* budget_ns=\([0-9][0-9]*\) .*/\1/p' <<<"$line")
+    [ -n "$late" ] && [ -n "$budget" ] && [ -s "${log}.steal-sched" ] || return 1
+    python3 "$TOP_DIR/scripts/vcpu-steal.py" window --sched "${log}.steal-sched" \
+            --late-ns "$late" --budget-ns "$budget" | sed 's/^/  STEAL    /'
+    [ "${PIPESTATUS[0]}" -eq "$RC_INVALID_RUN" ]
 }
 
 require_lkl_net_oracle()
@@ -3604,14 +3629,16 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         exec {serial_fd}<>"$serial_fifo"
         stdin_src="$serial_fifo"
     fi
-    local steal_audit=0 steal_pid= steal_opts="${EMU_QEMU_OPTS:-}"
+    local steal_audit=0 steal_pid= steal_opts="${EMU_QEMU_OPTS:-}" sample_opts=()
     if steal_audit_available "$log"; then
         steal_audit=1
-        cmd+=("rtmux.host_audit=1")
+        mode_runs_wake_probe && cmd+=("rtmux.host_audit=1")
         : >"${log}.steal-trace"
         steal_opts="${steal_opts:+$steal_opts }-trace goldfish_rtc_write -msg timestamp=on -D ${log}.steal-trace"
+        mode_runs_rt_abuse && sample_opts=(--always --period-ms 10)
         python3 "$TOP_DIR/scripts/vcpu-steal.py" sample \
-            --trace "${log}.steal-trace" --out "${log}.steal-sched" &
+            --trace "${log}.steal-trace" --out "${log}.steal-sched" \
+            ${sample_opts[@]+"${sample_opts[@]}"} &
         steal_pid=$!
     fi
     if [ -n "$qmp_opts" ]; then
@@ -3872,6 +3899,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     fi
 
     if grep -Fq "$FAIL_MARKER" "$log"; then
+        if [ "$steal_audit" -eq 1 ] && mode_runs_rt_abuse &&
+           tr -d '\r' <"$log" | grep -qx 'rt-abuse: deadline-only failure' &&
+           python3 "$TOP_DIR/scripts/rt-abuse-check.py" --deadline-only "$log" &&
+           rt_abuse_host_audit "$log"; then
+            echo "  INVALID  ${MODE} run ${idx}: host scheduling explains the late wakes; not counted"
+            return "$RC_INVALID_RUN"
+        fi
         echo "  FAIL     ${MODE} reported guest failure"
 
         # The tail can scroll the failing test out of view; name it first. Some

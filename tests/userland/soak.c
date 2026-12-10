@@ -31,6 +31,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <spawn.h>
@@ -76,6 +77,7 @@ enum {
 struct soak_ctl {
     atomic_int stop;
     _Atomic uint64_t census_seq; /* odd while a census sample is held (census()) */
+    _Atomic int owner_pid;       /* the supervisor; 0 until it has set it */
     _Atomic uint64_t periods;
     _Atomic uint64_t misses;
     _Atomic uint64_t max_ns;    /* the worst wake since the start */
@@ -147,16 +149,93 @@ static struct soak_ctl *soak_ctl_map(int create)
     return test_shm_page(SOAK_CTL, create);
 }
 
+static struct soak_ctl *census_ctl;
+static int census_tried;
+static pthread_mutex_t census_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* A page whose supervisor is gone leaves census_seq odd for good. It is
+ * stale when its owner is recorded and no longer exists; an owner not yet
+ * recorded (the page was just made) counts as live.
+ */
+static int census_page_stale(const struct soak_ctl *ctl)
+{
+    int owner = atomic_load(&ctl->owner_pid);
+
+    return owner > 0 && kill((pid_t) owner, 0) != 0 && errno == ESRCH;
+}
+
+/* Readers can retain a sequence pointer, so retired mappings stay mapped. */
+void soak_census_reset(void)
+{
+    (void) pthread_mutex_lock(&census_lock);
+    census_ctl = NULL;
+    census_tried = 0;
+    (void) pthread_mutex_unlock(&census_lock);
+}
+
+/* Called with census_lock held. */
+static int census_stale_locked(void)
+{
+    struct soak_ctl *cur;
+
+    if (!census_ctl || !census_page_stale(census_ctl))
+        return 0;
+    /* Unlink by name only if the name still holds a page whose owner is gone:
+     * a newer soak may have replaced the one this process mapped.
+     */
+    cur = soak_ctl_map(0);
+    if (cur) {
+        if (census_page_stale(cur))
+            (void) shm_unlink(SOAK_CTL);
+        (void) munmap(cur, __PAGESIZE);
+    }
+    census_ctl = NULL;
+    census_tried = 1; /* absent until a reset says to look again */
+    return 1;
+}
+
+int soak_census_stale(const _Atomic uint64_t *seq)
+{
+    int stale;
+
+    (void) pthread_mutex_lock(&census_lock);
+    stale = !census_ctl || seq != &census_ctl->census_seq || census_stale_locked();
+    (void) pthread_mutex_unlock(&census_lock);
+    return stale;
+}
+
 const _Atomic uint64_t *soak_census_seq(void)
 {
-    static struct soak_ctl *ctl;
-    static int tried;
+    const _Atomic uint64_t *seq;
 
-    if (!tried) {
-        tried = 1;
-        ctl = soak_ctl_map(0);
+    (void) pthread_mutex_lock(&census_lock);
+    if (!census_tried) {
+        census_tried = 1;
+        census_ctl = soak_ctl_map(0);
     }
-    return ctl ? &ctl->census_seq : NULL;
+    if (census_ctl)
+        (void) census_stale_locked();
+    seq = census_ctl ? &census_ctl->census_seq : NULL;
+    (void) pthread_mutex_unlock(&census_lock);
+    return seq;
+}
+
+/* Test fixture: make = 1 leaves a census page owned by this process with the
+ * sequence odd, as a supervisor killed mid-sample would; make = 0 removes it.
+ */
+int soak_census_fixture(int make)
+{
+    struct soak_ctl *ctl;
+
+    soak_census_reset();
+    if (!make)
+        return shm_unlink(SOAK_CTL);
+    if (!(ctl = soak_ctl_map(1)))
+        return -1;
+    atomic_store(&ctl->owner_pid, (int) getpid());
+    atomic_store(&ctl->census_seq, 1);
+    (void) munmap(ctl, __PAGESIZE);
+    return 0;
 }
 
 static void raise_max(_Atomic uint64_t *slot, uint64_t v)
@@ -346,6 +425,7 @@ int soak(long seconds, int laps, int interval_s)
         (void) shm_unlink(SOAK_CTL);
         return EXIT_FAILURE;
     }
+    atomic_store(&ctl->owner_pid, (int) getpid());
     if (!(critical = spawn_self(crit_argv))) {
         printf("soak: cannot start the critical task\n");
         goto out;

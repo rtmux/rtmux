@@ -304,6 +304,15 @@ int kstats_wait(int fd, const char *key, long want, int at_least, long *v);
  * advanced by two each sample. NULL when no soak runs beside this process.
  */
 const _Atomic uint64_t *soak_census_seq(void);
+/* The census page's supervisor is gone, or seq is no longer the mapped page:
+ * the census is treated as absent (1), else 0; a page whose owner is gone is
+ * unlinked. soak_census_reset drops the cached mapping.
+ * soak_census_fixture(1) leaves a page owned by the caller with the sequence
+ * odd, (0) removes it: for the stale-page case in notifications.c.
+ */
+int soak_census_stale(const _Atomic uint64_t *seq);
+void soak_census_reset(void);
+int soak_census_fixture(int make);
 int pgrp_races(void);
 /* A syscall_testing child in mode that says it is running, then stays until
  * *hold is closed (pid, or -1); test_hold_release lets it exit and reaps it.
