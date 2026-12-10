@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """rt-abuse-check: the verdict on an rt-abuse console log.
 
-  rt-abuse-check.py LOG
+  rt-abuse-check.py [--deadline-only] LOG
+
+--deadline-only judges a log whose only failure is missed deadlines (the guest's
+"deadline-only failure" line, a FAIL verdict): the lateness bounds are not
+enforced, every other contract is. qemu-regress.sh then asks the host audit.
 
 The guest (tests/userland/rt-abuse.c) reports what it saw; this holds the
 contract on its own, so a guest that relaxed a bound still fails:
@@ -121,7 +125,7 @@ def check_story(recs):
     return [dict(r.get("fields", [])) for r in seen]
 
 
-def check(log):
+def check(log, deadline_only=False):
     recs = events(log)
     story = check_story(recs)
     lines = [r["raw"].rstrip("\r\n") for r in recs]
@@ -137,10 +141,15 @@ def check(log):
     min_ns = num(s, "min_ns", "summary")
     need(0 <= min_ns <= p99 <= max_ns and 0 <= win_max <= max_ns,
          "the lateness figures are not ordered 0 <= min <= p99 <= max, window <= max")
-    need(num(s, "misses", "summary") == 0, f"{s['misses']} deadlines missed")
-    need(max_ns <= BUDGET_NS, f"max lateness {max_ns} ns over the {BUDGET_NS} ns budget")
+    misses = num(s, "misses", "summary")
+    if deadline_only:
+        need(misses > 0 and max_ns > BUDGET_NS, "no deadline miss to audit")
+    else:
+        need(misses == 0, f"{misses} deadlines missed")
+        need(max_ns <= BUDGET_NS, f"max lateness {max_ns} ns over the {BUDGET_NS} ns budget")
     need(num(s, "window_periods", "summary") > 0, "no period fell inside the fault and restart")
-    need(win_max <= BUDGET_NS, f"lateness {win_max} ns in the fault window over the budget")
+    if not deadline_only:
+        need(win_max <= BUDGET_NS, f"lateness {win_max} ns in the fault window over the budget")
     need(num(s, "after_recovery", "summary") >= PERIODS // 2,
          "under half of the run came after the recovery")
     start, cont, alive = story[0], story[6], story[7]
@@ -198,20 +207,23 @@ def check(log):
          "a hart did not answer after the abuse")
     cpus = os.environ.get("CPUS")
     need(not cpus or int(cpus) == harts, f"{harts} harts online, CPUS={cpus}")
-    need(lines.count("RTMux rt-abuse verdict: PASS") == 1, "no guest PASS verdict")
+    verdict = "FAIL" if deadline_only else "PASS"
+    if deadline_only:
+        need("rt-abuse: deadline-only failure" in lines, "no guest deadline-only failure line")
+    need(lines.count(f"RTMux rt-abuse verdict: {verdict}") == 1, f"no guest {verdict} verdict")
 
     print(f"rt-abuse-check: ok ({PERIODS} periods of {PERIOD_NS} ns on {harts} harts, "
           f"max {max_ns} ns, p99 {p99} ns, fault window max {win_max} ns, budget {BUDGET_NS} ns, "
-          f"0 misses; {ld['crash_children']} crash children, {ld['fill_bytes']} bytes filled, "
+          f"{misses} misses; {ld['crash_children']} crash children, {ld['fill_bytes']} bytes filled, "
           f"TCG cache {os.environ.get('EMU_TCG_TB_SIZE', 'default')} MiB)")
 
 
 def main(argv):
-    if len(argv) != 2:
+    if len(argv) not in (2, 3) or (len(argv) == 3 and argv[1] != "--deadline-only"):
         print(__doc__.strip().splitlines()[2], file=sys.stderr)
         return 2
     try:
-        check(argv[1])
+        check(argv[-1], deadline_only=len(argv) == 3)
     except Fail as exc:
         print(f"rt-abuse-check: {exc}", file=sys.stderr)
         return 1

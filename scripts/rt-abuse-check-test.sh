@@ -17,6 +17,29 @@ check() { "${PYTHON:-python3}" "$root/scripts/rt-abuse-check.py" "$1"; }
 
 check "$log" >/dev/null || { echo "rt-abuse-check-test: the captured log fails" >&2; exit 1; }
 
+# An audited late wake still has to satisfy every other log contract.
+sed -e '/^rt-abuse: policy=/s/ max_ns=[0-9]* / max_ns=30000000 /' \
+    -e '/^rt-abuse: policy=/s/ misses=0 / misses=1 /' \
+    -e '/^critical-task phase=continuing /s/ max_ns=[0-9]* / max_ns=30000000 /' \
+    -e '/^critical-task phase=continuing /s/ misses=0 / misses=1 /' \
+    -e 's/^RTMux rt-abuse verdict: PASS/RTMux rt-abuse verdict: FAIL/' \
+    "$log" >"$tmp/late.log"
+awk '/^RTMux rt-abuse verdict: FAIL/ {print "rt-abuse: deadline-only failure"} {print}' "$tmp/late.log" \
+    >"$tmp/late.marked" && mv "$tmp/late.marked" "$tmp/late.log"
+"${PYTHON:-python3}" "$root/scripts/rt-abuse-check.py" --deadline-only "$tmp/late.log" >/dev/null
+sed '/^rt-abuse load: /s/ idle_hogs=0 / idle_hogs=1 /' "$tmp/late.log" >"$tmp/both.log"
+if "${PYTHON:-python3}" "$root/scripts/rt-abuse-check.py" --deadline-only "$tmp/both.log" \
+    > /dev/null 2>"$tmp/err" || ! grep -qF "a hog did not run" "$tmp/err"; then
+    echo "rt-abuse-check-test: deadline audit hid an independent failure" >&2
+    exit 1
+fi
+sed '/^rt-abuse: deadline-only failure/d' "$tmp/late.log" >"$tmp/nomark.log"
+if "${PYTHON:-python3}" "$root/scripts/rt-abuse-check.py" --deadline-only "$tmp/nomark.log" \
+    > /dev/null 2>&1; then
+    echo "rt-abuse-check-test: deadline audit accepted a log without the guest's marker" >&2
+    exit 1
+fi
+
 # The checker judges one run, so qemu-regress.sh refuses laps of these modes
 # before it boots anything.
 for mode in rt-abuse rt-abuse-instr; do

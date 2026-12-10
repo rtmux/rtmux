@@ -1605,7 +1605,17 @@ priority 30 until it is refused with ENOMEM, held 100 ms and released; the
 fill is over once `pa.free_bytes` is back within 8 MiB of its level before
 the fill, which must take at most 1 s.
 `scripts/rt-abuse-check.py` holds the ordered events, the miss count and the
-load and counter figures. QEMU runs with a 256 MiB TCG translation cache
+load and counter figures. The budget needs uncontended vCPUs: on a host that
+starves the guest (QEMU pinned to two cores beside four busy loops averaged
+118 ms late) the miss is the host's. When the guest reports a lateness over
+the budget, `qemu-regress.sh` compares the worst lateness (`max_ns`) with the
+largest run-queue wait any one QEMU thread accumulated over the run
+(`scripts/vcpu-steal.py window`); wait of at least twice the lateness makes the
+run invalid (exit 3, not counted, repeated by `--repeat`), anything less leaves
+the failure. The sum of the lateness over periods is not used: a stall makes
+every following period late by its backlog. This is
+coarser than the per-wake audit of `preempt-latency`: it cannot place a wake,
+only say whether the host had the time to cause the misses. QEMU runs with a 256 MiB TCG translation cache
 (`EMU_TCG_TB_SIZE`), since the storm keeps spawning fresh images.
 
 Measured on the reference host, 4 vCPU, five plain boots and three
