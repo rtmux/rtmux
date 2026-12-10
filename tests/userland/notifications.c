@@ -783,6 +783,8 @@ static int kstats_quiet_until(int fd, const char *const *keys, long *out, int n,
         return kstats_sample_keys(fd, keys, out, n, required);
     for (;;) {
         s0 = atomic_load(seq);
+        if ((s0 & 1) && soak_census_stale(seq))
+            return kstats_sample_keys(fd, keys, out, n, required);
         if (!(s0 & 1)) {
             if (kstats_sample_keys(fd, keys, out, n, required) != 0)
                 return -1;
@@ -3515,6 +3517,47 @@ restore:
     (void) channel_destroy(chid);
 }
 
+/* A census page left odd by a supervisor that died mid-sample must not stall
+ * every gauge read: kstats_quiet treats it as absent at once, while a page
+ * with a live owner still waits. Skipped when a real soak is running.
+ */
+static void test_kstats_stale_census(void)
+{
+    static const char *const key = "soul.process.used";
+    char *argv[] = {"syscall_testing", "--soak-stale-census", NULL};
+    long v = 0;
+    uint64_t t0;
+    pid_t pid;
+    int st, rc;
+
+    if (soak_census_seq()) {
+        test_skip("a stale census page is treated as absent", "a soak is running");
+        return;
+    }
+    /* A live owner (this process): the read waits out its give-up time. */
+    check(soak_census_fixture(1) == 0, "stale census fixture (live owner)", strerror(errno));
+    t0 = test_mono_ns();
+    rc = kstats_quiet_until(-1, &key, &v, 1, 1, t0 + 200ULL * 1000000ULL);
+    check(rc == -1 && test_mono_ns() - t0 >= 150ULL * 1000000ULL,
+          "a census page with a live owner still waits", "returned early or succeeded");
+    (void) soak_census_fixture(0);
+
+    /* A dead owner: the page is dropped and the read returns at once. */
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, test_initial_envp) != EOK ||
+        test_waitpid(pid, &st) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        test_fail("stale census fixture (dead owner)", "helper failed");
+        return;
+    }
+    soak_census_reset();
+    t0 = test_mono_ns();
+    rc = kstats_quiet(-1, &key, &v, 1);
+    check(rc == 0 && test_mono_ns() - t0 < 100ULL * 1000000ULL,
+          "a census page with a dead owner reads at once", "slow or failed");
+    check(soak_census_seq() == NULL && shm_open("/soak-ctl", O_RDWR, 0) < 0,
+          "a stale census page is unlinked", "page still present");
+    soak_census_reset();
+}
+
 void test_notifications(void)
 {
     struct sched_param before;
@@ -3597,6 +3640,7 @@ void test_notifications(void)
               "notification scheduling restore", "could not restore policy");
     (void) __connect_detach((uint64_t) coid);
     (void) channel_destroy(chid);
+    test_kstats_stale_census();
 
     test_notification_if_unique();
     test_connection_send_revoke();

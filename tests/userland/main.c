@@ -2647,6 +2647,8 @@ int main(int argc, char *argv[])
         return rt_abuse_critical();
     if (argc == 2 && !strcmp(argv[1], "--soak-critical"))
         return soak_critical();
+    if (argc == 2 && !strcmp(argv[1], "--soak-stale-census"))
+        return soak_census_fixture(1) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     if (argc == 5 && !strcmp(argv[1], "--rt-abuse-server"))
         return rt_abuse_server(argv[2], argv[3], argv[4]);
     if (argc == 2 && (!strcmp(argv[1], "--fault-mprotect-ro") ||
