@@ -18,6 +18,7 @@ runs:
         path: |
           build/**/*.log
           build/lkl-logs/*.dump
+          build/lkl-logs/*.steal-sched
           /tmp/rtmux-*
           ${{ inputs.extra }}
         if-no-files-found: ignore
