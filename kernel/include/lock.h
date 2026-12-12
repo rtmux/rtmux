@@ -157,6 +157,16 @@ enum lock_class {
                             * CONFIG_DEBUG_INJECT, the copier hold fixture's
                             * debug lock (kernel/debug/inject.c).
                             */
+    LOCK_CLASS_SS_REPL,    /* the sporadic replenishment list and the
+                            * replenishment state of each sporadic thread
+                            * (ss_repl_slock, kernel/sched/dispatch.c): a
+                            * leaf, taken with no lock held or under this
+                            * hart's dispatch lock and a sync chain lock (a
+                            * blocking sporadic thread's charge), and holding
+                            * nothing else: every walk is bounded by the
+                            * number of sporadic threads and no priority
+                            * change is made under it.
+                            */
     LOCK_CLASS_DEBUG,      /* debugger interlock */
 
     LOCK_CLASS_NR /* must stay last */

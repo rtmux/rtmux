@@ -16,18 +16,24 @@
  * both accumulate work; if the sporadic thread never dropped it would run at
  * high priority forever and the competitor would starve.
  *
+ * A second phase follows. It runs sporadic threads on several harts that
+ * exhaust, block and are replenished at once while their policy is changed and
+ * threads of the policy come and go, and requires that none stays dropped.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <sys/rtmux-core.h>
 
 #define WORK_MS 600
@@ -141,7 +147,7 @@ static int sleep_ms(unsigned ms)
     return 0;
 }
 
-int main(void)
+static int phase_share(void)
 {
     volatile uint64_t ss = 0, comp = 0;
     pthread_t ws, wc;
@@ -212,4 +218,236 @@ int main(void)
         "sporadic-budget: PASS budget drop and replenishment share the "
         "hart\n");
     return EXIT_SUCCESS;
+}
+
+static uint64_t now_ns(void)
+{
+    struct timespec t;
+
+    (void) clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t) t.tv_sec * 1000000000ULL + (uint64_t) t.tv_nsec;
+}
+
+static void burn_ns(uint64_t ns)
+{
+    uint64_t end = now_ns() + ns;
+
+    while (now_ns() < end)
+        ;
+}
+
+static int self_priority(void)
+{
+    struct sched_param sp;
+
+    if (__sched_get(0, 0, &sp) == -1)
+        return -1;
+    return sp.sched_curpriority;
+}
+
+/* Leave the policy before exiting. A sporadic thread that exits does its
+ * cleanup, which waits out a grace period, inside the destroy that a joiner
+ * spinning in its kernel call is waiting for; leaving it here does the same
+ * wait in a call of its own.
+ */
+static void leave_sporadic(void)
+{
+    struct sched_param fifo = {.sched_priority = SS_HI_PRIO};
+
+    (void) __sched_set(0, 0, SCHED_FIFO, &fifo);
+}
+
+static int become_sporadic(unsigned budget_ms, unsigned period_ms, unsigned cpu)
+{
+    struct sched_param sp = {
+        .sched_priority = SS_HI_PRIO,
+        .ss_low_priority = SS_LO_PRIO,
+        .ss_max_repl = 64,
+        .ss_init_budget = {.tv_sec = 0, .tv_nsec = budget_ms * 1000000L},
+        .ss_repl_period = {.tv_sec = 0, .tv_nsec = period_ms * 1000000L},
+    };
+
+    if (__sched_set(0, 0, SCHED_SPORADIC, &sp) == -1)
+        return -1;
+    if (pin_to_cpu(cpu) != 0) {
+        leave_sporadic();
+        return -1;
+    }
+    return 0;
+}
+
+/* Sporadic threads on several harts whose budget is a fraction of what they
+ * burn between blocks, so each one exhausts, blocks and is replenished all the
+ * time, while a churn thread flips their policy and starts and ends sporadic
+ * threads. A replenishment list entry lost to a race leaves a thread dropped
+ * for good; a corrupted list crashes the kernel.
+ */
+#define STRESS_WORKERS 6
+#define STRESS_BUDGET_MS 2
+#define STRESS_PERIOD_MS 10
+#define STRESS_RUN_MS 3000
+#define STRESS_STUCK_NS (1000ULL * 1000000ULL)
+#define STRESS_MIN_CPUS 4
+
+static atomic_int stress_stop;
+static atomic_int stress_ready;
+static atomic_uint stress_stuck;
+static atomic_uint stress_lows;
+static atomic_uint stress_cycles;
+static sem_t stress_sem[STRESS_WORKERS];
+static pthread_t stress_tid[STRESS_WORKERS];
+
+static void *stress_worker(void *arg)
+{
+    unsigned id = (unsigned) (uintptr_t) arg;
+    uint64_t low_since = 0;
+
+    if (become_sporadic(STRESS_BUDGET_MS, STRESS_PERIOD_MS,
+                        1U + id % (STRESS_MIN_CPUS - 1U)) == -1) {
+        atomic_store(&stress_stop, 1);
+        return NULL;
+    }
+    atomic_fetch_add(&stress_ready, 1);
+    while (!atomic_load(&stress_stop)) {
+        while (sem_wait(&stress_sem[id]) == -1 && errno == EINTR)
+            ;
+        burn_ns(1000000ULL + 150000ULL * id);
+        int prio = self_priority();
+        uint64_t t = now_ns();
+        if (prio == SS_LO_PRIO) {
+            if (!low_since)
+                low_since = t;
+            else if (t - low_since > STRESS_STUCK_NS) {
+                atomic_fetch_add(&stress_stuck, 1U);
+                low_since = t;
+            }
+            atomic_fetch_add(&stress_lows, 1U);
+        } else {
+            low_since = 0;
+        }
+        atomic_fetch_add(&stress_cycles, 1U);
+    }
+    leave_sporadic();
+    return NULL;
+}
+
+static void *stress_short(void *unused)
+{
+    (void) unused;
+    if (become_sporadic(1, 5, 1U + (unsigned) (now_ns() & 1U)) == 0) {
+        burn_ns(300000ULL);
+        leave_sporadic();
+    }
+    return NULL;
+}
+
+static void *stress_churn(void *unused)
+{
+    struct sched_param fifo = {.sched_priority = SS_HI_PRIO};
+    struct sched_param ss = {
+        .sched_priority = SS_HI_PRIO,
+        .ss_low_priority = SS_LO_PRIO,
+        .ss_max_repl = 64,
+        .ss_init_budget = {.tv_sec = 0, .tv_nsec = STRESS_BUDGET_MS * 1000000L},
+        .ss_repl_period = {.tv_sec = 0,
+                           .tv_nsec = STRESS_PERIOD_MS * 1000000L},
+    };
+    unsigned n = 0;
+
+    (void) unused;
+    while (!atomic_load(&stress_stop)) {
+        unsigned id = n++ % STRESS_WORKERS;
+        pthread_t t;
+
+        (void) __sched_set(0, stress_tid[id], SCHED_FIFO, &fifo);
+        (void) __sched_set(0, stress_tid[id], SCHED_SPORADIC, &ss);
+        if (pthread_create(&t, NULL, stress_short, NULL) == EOK)
+            (void) thread_join(t, NULL);
+    }
+    return NULL;
+}
+
+/* Stop the first n workers: release each from its wait and join it. */
+static void stress_stop_workers(pthread_t *workers, unsigned n)
+{
+    atomic_store(&stress_stop, 1);
+    for (unsigned i = 0; i < n; i++) {
+        (void) sem_post(&stress_sem[i]);
+        (void) thread_join(workers[i], NULL);
+    }
+}
+
+static int phase_stress(void)
+{
+    pthread_t churn, workers[STRESS_WORKERS];
+    struct timespec gap = {.tv_sec = 0, .tv_nsec = 1000000L};
+    uint64_t start;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < STRESS_MIN_CPUS) {
+        printf("sporadic-budget: stress SKIP needs %d harts\n",
+               STRESS_MIN_CPUS);
+        return EXIT_SUCCESS;
+    }
+    for (unsigned i = 0; i < STRESS_WORKERS; i++)
+        if (sem_init(&stress_sem[i], 0, 0) == -1)
+            return EXIT_FAILURE;
+    for (unsigned i = 0; i < STRESS_WORKERS; i++) {
+        if (pthread_create(&workers[i], NULL, stress_worker,
+                           (void *) (uintptr_t) i) != EOK) {
+            printf("sporadic-budget: FAIL stress worker create\n");
+            stress_stop_workers(workers, i);
+            return EXIT_FAILURE;
+        }
+        stress_tid[i] = workers[i];
+    }
+    for (int waited = 0; atomic_load(&stress_ready) < STRESS_WORKERS &&
+                         !atomic_load(&stress_stop) && waited < 4000;
+         waited += 5)
+        (void) sleep_ms(5);
+    if (atomic_load(&stress_ready) < STRESS_WORKERS) {
+        printf("sporadic-budget: FAIL stress workers not ready\n");
+        stress_stop_workers(workers, STRESS_WORKERS);
+        return EXIT_FAILURE;
+    }
+    if (pthread_create(&churn, NULL, stress_churn, NULL) != EOK) {
+        printf("sporadic-budget: FAIL stress churn create\n");
+        stress_stop_workers(workers, STRESS_WORKERS);
+        return EXIT_FAILURE;
+    }
+    start = now_ns();
+    while (now_ns() - start < STRESS_RUN_MS * 1000000ULL) {
+        for (unsigned i = 0; i < STRESS_WORKERS; i++) {
+            int pending = 0;
+
+            /* One outstanding wake per worker, so that it blocks for each. */
+            if (sem_getvalue(&stress_sem[i], &pending) == 0 && pending == 0)
+                (void) sem_post(&stress_sem[i]);
+        }
+        (void) nanosleep(&gap, NULL);
+    }
+    atomic_store(&stress_stop, 1);
+    (void) thread_join(churn, NULL);
+    stress_stop_workers(workers, STRESS_WORKERS);
+    printf("sporadic-budget: stress cycles=%u lows=%u stuck=%u\n",
+           atomic_load(&stress_cycles), atomic_load(&stress_lows),
+           atomic_load(&stress_stuck));
+    if (atomic_load(&stress_cycles) == 0 || atomic_load(&stress_lows) == 0) {
+        printf("sporadic-budget: FAIL stress never exhausted a budget\n");
+        return EXIT_FAILURE;
+    }
+    if (atomic_load(&stress_stuck)) {
+        printf("sporadic-budget: FAIL a dropped thread was never replenished\n");
+        return EXIT_FAILURE;
+    }
+    printf("sporadic-budget: stress PASS replenishments survive concurrency\n");
+    return EXIT_SUCCESS;
+}
+
+int main(void)
+{
+    int rc = phase_share();
+
+    if (rc == EXIT_SUCCESS)
+        rc = phase_stress();
+    return rc;
 }

@@ -1028,6 +1028,12 @@ void xfer_handler_check_exit(void);
 
 /* Sporadic scheduling */
 
+/* sched_ss_update's drop argument: 0 no drop, SS_DROP_BLOCK a block that has
+ * reached the replenishment limit, SS_DROP_EXPIRY the budget found spent.
+ */
+#define SS_DROP_BLOCK 1
+#define SS_DROP_EXPIRY 2
+
 #define IS_SCHED_SS(thp) ((thp)->policy == SCHED_SPORADIC)
 
 /* Note the running time for this thread. This may cause a call to adjust
@@ -1072,7 +1078,8 @@ void xfer_handler_check_exit(void);
     if (IS_SCHED_SS((thp)) && (thp)->schedinfo.ss_info->curr_budget == 0 && \
         (thp)->schedinfo.ss_info->org_priority == 0) {                      \
         sched_ss_update((thp), (thp)->schedinfo.ss_info,                    \
-                        &((thp)->schedinfo.ss_info->replenishment), 1);     \
+                        &((thp)->schedinfo.ss_info->replenishment),         \
+                        SS_DROP_EXPIRY);                                    \
     }
 
 /* External-scheduler identification Assigned to core/globals.h: scheduler_type
