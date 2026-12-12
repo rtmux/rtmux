@@ -1628,8 +1628,25 @@ run invalid (exit 3, not counted, repeated by `--repeat`), anything less leaves
 the failure. The sum of the lateness over periods is not used: a stall makes
 every following period late by its backlog. This is
 coarser than the per-wake audit of `preempt-latency`: it cannot place a wake,
-only say whether the host had the time to cause the misses. QEMU runs with a 256 MiB TCG translation cache
+only say whether the host had the time to cause the misses. It counts wait from the start of QEMU,
+boot included. When the `rt-abuse` CI leg fails, the workflow keeps the run's logs, invalid
+ones included, and the sample files (`*.steal-sched`) as the `runtime-logs-rt-abuse` artifact for
+14 days, so `vcpu-steal.py window` can be re-run on them by hand. QEMU runs with a 256 MiB TCG translation cache
 (`EMU_TCG_TB_SIZE`), since the storm keeps spawning fresh images.
+
+Per-class irq-off p99 on 2 harts, ten `rt-check-instr` runs each, before and after the `object_free` change that returns surplus souls to the heap after dropping `soul_slock`. Values are the mean of the `irqclass:` p99 samples and the largest class maximum seen, both in microseconds. Class 13 (SOUL) fell from 526 samples at 147 us to 2 samples at 51 us; two samples cannot support a p99, so the 51 us figure is not evidence of improvement and needs a longer repeat. Class 6 is the largest outlier either way (worst span 8.0 ms before, 20.4 ms after, in one ten-run set), so it is not attributed to this change but needs a longer repeat before it is called noise.
+
+| class | before: samples, p99 / max (us) | after: samples, p99 / max (us) |
+|---|---|---|
+| 13 | 526, 147.0 / 1202 | 2, 51.2 / 78 |
+| 6 | 437, 55.1 / 7960 | 429, 61.0 / 20382 |
+| 2 | 568, 45.6 / 1456 | 489, 43.2 / 657 |
+| 5 | 250, 44.4 / 953 | 346, 42.1 / 907 |
+| 15 | 66, 34.9 / 486 | 85, 37.0 / 256 |
+
+Only the five classes with the highest mean p99 are listed. A class is reported only when it was among the three highest of its hart in a sampled report, so a missing class or a low sample count means it was rarely on top, not that it had no irq-off spans.
+
+The 1-hart repeat did not finish (the run timed out after its first log), so it is not recorded.
 
 Measured on the reference host, 4 vCPU, five plain boots and three
 instrumented ones, host load average 3.9 to 5.5 on 64 cores. Plain: worst
