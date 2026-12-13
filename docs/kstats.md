@@ -289,7 +289,14 @@ in the series' unit; Trend and Window in units per hour, Lap per lap.
   the median of the post-warm-up samples. The Theil-Sen slope of the
   post-warm-up samples taken while the laps run (the median of the slopes
   between every pair; it follows the level the series returns to between the
-  suite's transient peaks, not the peaks) is within Trend. So is that of every
+  suite's transient peaks, not the peaks) is within Trend; for a series that has a
+  per-lap minimum limit, the whole-run fit takes the lap minima (one point per
+  lap, at the time it was taken) instead of every sample, once three laps follow
+  the warm-up (with fewer, every sample is fitted, as for other series; `--measure`
+  prints both as `whole_slope` and `floor_slope`), since bursts that fall
+  late in a run can lift a sample fit past Trend while the level they return to
+  stays flat (a scheduled run failed `proc.count` +10.5/h that way with every lap
+  minimum unchanged). So is that of every
   rolling window of them: a leak that grows for a while and then stops leaves
   a whole-run fit flat. The fits leave out the first sample, before the
   workload, and the last, at its exit, which see its memory and threads come
