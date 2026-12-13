@@ -67,6 +67,7 @@ int kcall_op_thread_ctl(thread_t *act,
 void rdecl thread_destroy_stats_snapshot(struct _thread_destroy_stats *out,
                                          int reset);
 int teardown_span_snapshot(struct _teardown_span_stats *out, int reset);
+int pte_range_snapshot(process_t *prp, struct _pte_range_stats *out);
 int pte_span_snapshot(struct _pte_span_stats *out, int reset);
 
 /* Clock cycles to ns at cps cycles a second without forming cyc * 1e9, which

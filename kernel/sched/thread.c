@@ -1238,6 +1238,23 @@ int kcall_op_thread_ctl(thread_t *act,
         break;
     }
 
+    case RTMUX_TCTL_PTE_RANGE: {
+        struct _pte_range_stats pss;
+
+        if (act->process->cred->info.euid != 0)
+            return EPERM;
+        if (user_slice_init(act, kap->data, sizeof pss, sizeof pss,
+                            USER_SLICE_WR, &in_slice) ||
+            user_slice_copyin(&pss, &in_slice))
+            return EFAULT;
+        r = pte_range_snapshot(act->process, &pss);
+        if (r != EOK)
+            return r;
+        if (user_slice_copyout(&in_slice, &pss))
+            return EFAULT;
+        break;
+    }
+
     case RTMUX_TCTL_PERFCOUNT:
     default:
         return EINVAL;

@@ -379,6 +379,7 @@ int rdecl sched_thread(thread_t *thp, int policy, struct sched_param *param);
 void rdecl timeout_start(thread_t *thp);
 void rdecl timeout_start_deferred(thread_t *thp);
 void rdecl timeout_deferred_fire(void);
+void timer_kick_boot_clock(void);
 extern atomic_int clock_boot_missed; /* time/clock-core.c */
 void rdecl clock_catch_up(void);
 

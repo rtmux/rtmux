@@ -19,6 +19,7 @@ CLASS_NAMES = {
 }
 
 BUDGET_NS = {
+    "pte_span_wake": 30000000,
     "fs": 2000000,
     "fs-rt": 2000000,
     "net": 2000000,
@@ -65,28 +66,32 @@ IRQ_RATIO_LIMIT_X1000 = 2000
 IRQ_SOURCES = 8
 IRQ_PER_SOURCE = 32
 
-# pte-span (tests/userland/rt-latency/pte-span.c) prints a verdict line with the
-# longest as_slock hold of its MAP, UNMAP and PREALLOC calls over every round,
-# the most one call covered, and its waker's worst lateness.  A call may cover
-# at most 2 MiB (ksys_manipulate refuses more), and the map phase must have
-# covered the whole 64 MiB of every round, or the sample measured something
-# else.  The probe prints its own PASS line after the verdict; a run without it
-# failed and yields no blocks.
-PTE_VERDICT_PREFIX = "pte-span: rounds="
-PTE_PASS = "pte-span: PASS"
-PTE_VERDICT_RE = re.compile(
-    r"^pte-span: rounds=(\d+) map_calls=(\d+) map_bytes=(\d+) "
-    r"map_max_ns=(\d+) unmap_calls=(\d+) unmap_max_ns=(\d+) "
-    r"prealloc_calls=(\d+) prealloc_max_ns=(\d+) longest_len=(\d+) "
-    r"limit_len=(\d+) wakes=(\d+) wake_late_max_ns=(\d+)\s*$"
-)
+# Fields printed by the scoped pte-span probe. Require the individual rounds
+# as well as the verdict so a surplus in one round cannot hide a missing wake
+# or short range in another.
+PTE_ROUND_FIELDS = (
+    "round start map_next unmap_next map_calls map_max_ns unmap_calls "
+    "unmap_max_ns reserve_holds reserve_max_ns reserve_max_len longest_len "
+    "map_deadlines map_wakes_inside map_wake_max_ns unmap_deadlines unmap_wake_max_ns"
+).split()
+PTE_SYSTEM_FIELDS = (
+    "system_calls longest_len max_op max_len max_ns explicit_prealloc_calls "
+    "explicit_prealloc_max_ns"
+).split()
+PTE_TOTAL_FIELDS = (
+    "rounds map_calls map_bytes map_max_ns unmap_calls unmap_max_ns reserve_holds "
+    "reserve_max_ns reserve_max_len longest_len limit_len map_deadlines "
+    "map_wakes_inside map_wake_max_ns budget_ns"
+).split()
 PTE_LIMIT_LEN = 2 << 20
 PTE_SPAN_LEN = 64 << 20
 PTE_CLASSES = {
     "pte_span_map": "pte span, as_slock hold of one MAP call, 64 MiB mmap",
     "pte_span_unmap": "pte span, as_slock hold of one UNMAP call, 64 MiB munmap",
+    "pte_span_reserve": "pte span, table reserve count under as_slock",
     "pte_span_prealloc": "pte span, as_slock hold of one PREALLOC call",
-    "pte_span_wake": "pte span, 1 ms waker lateness over a 64 MiB mmap, munmap",
+    "pte_span_combined_wake": "pte span, 1 ms waker lateness over a 64 MiB mmap, munmap",
+    "pte_span_wake": "pte span, 1 ms FIFO waker lateness during 64 MiB mmap",
 }
 
 RAW_RE = re.compile(
@@ -277,54 +282,115 @@ def teardown_rows(path):
         }
 
 
-def pte_span_rows(path):
-    """Yield the budget rows of the last pte-span verdict in a guest log,
-    after checking it: the probe passed, no call over 2 MiB, the whole 64 MiB
-    mapped in every round, and the waker woke.  The probe keeps maxima only,
-    so p99 is the maximum."""
-    verdict = None
-    passed = False
+def maxima_rows(sample, classes):
+    """Rows of a probe that records maxima only: the p99 column repeats max."""
+    for mode, count, peak in classes:
+        if sample[count]:
+            yield {"mode": mode, "count": str(sample[count]),
+                   "p99": str(sample[peak]), "max": str(sample[peak])}
+
+
+def pte_span_rows(path, require_scoped=False):
+    def fail(reason):
+        raise SystemExit(f"rt-trace-budget: {path}: pte-span {reason}")
+
+    def fields(line, names):
+        pattern = " ".join(name + r"=(\d+)" for name in names)
+        match = re.fullmatch(pattern, line)
+        if not match:
+            fail(f"malformed row: {line!r}")
+        return dict(zip(names, map(int, match.groups())))
+
+    # A later invocation owns the verdict even if it stops before its first
+    # round. The stage banner also appears when init launches an old probe.
+    records = []
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if verdict is not None and line.rstrip("\r").endswith(PTE_PASS):
-            passed = True
-        at = line.find(PTE_VERDICT_PREFIX)
-        if at < 0:
+        if line.rstrip().endswith(("RTMux rt-check: BEGIN", "RTMux rt-check: pte-span")):
+            records.clear()
             continue
-        m = PTE_VERDICT_RE.match(line[at:].rstrip("\r"))
-        if not m:
-            raise SystemExit(f"rt-trace-budget: {path}: malformed pte-span "
-                             f"verdict: {line[at:]!r}")
-        verdict = [int(v) for v in m.groups()]
-        passed = False
-    if verdict is None:
-        raise SystemExit(f"rt-trace-budget: {path}: no pte-span verdict line")
-    if not passed:
-        raise SystemExit(f"rt-trace-budget: {path}: pte-span printed no "
-                         f"PASS line after its verdict")
-    (rounds, map_calls, map_bytes, map_max, unmap_calls, unmap_max,
-     pre_calls, pre_max, longest, limit, wakes, wake_max) = verdict
-    if limit != PTE_LIMIT_LEN:
-        raise SystemExit(f"rt-trace-budget: {path}: pte-span applied "
-                         f"limit_len={limit}, not {PTE_LIMIT_LEN}")
-    if longest > PTE_LIMIT_LEN:
-        raise SystemExit(f"rt-trace-budget: {path}: a pte-span call covered "
-                         f"{longest} bytes, over {PTE_LIMIT_LEN}")
-    if unmap_calls == 0:
-        raise SystemExit(f"rt-trace-budget: {path}: pte-span measured no UNMAP call")
-    if wakes == 0:
-        raise SystemExit(f"rt-trace-budget: {path}: pte-span measured no wake")
-    if rounds < 1 or map_bytes < rounds * PTE_SPAN_LEN:
-        raise SystemExit(f"rt-trace-budget: {path}: pte-span mapped {map_bytes} "
-                         f"bytes in {rounds} rounds, not 64 MiB each")
-    rows = [("pte_span_map", map_calls, map_max),
-            ("pte_span_unmap", unmap_calls, unmap_max),
-            ("pte_span_prealloc", pre_calls, pre_max),
-            ("pte_span_wake", wakes, wake_max)]
-    for mode, count, peak in rows:
-        if count == 0:
-            continue
-        yield {"mode": mode, "count": str(count), "p99": str(peak),
-               "max": str(peak)}
+        _, marker, row = line.partition("pte-span:")
+        if marker:
+            row = row.strip()
+            if (row.startswith(("round=0 ", "phase=map round=0 ")) or
+                    (records and records[-1] == "PASS")):
+                records.clear()
+            records.append(row)
+    if len(records) < 2 or records[-1] != "PASS" or not records[-2].startswith("rounds="):
+        fail("missing final verdict or PASS")
+
+    summary = records[-2]
+    if " prealloc_calls=" in summary:
+        if require_scoped:
+            fail("combined MAP/UNMAP wake measurement cannot satisfy the scoped MAP gate")
+        legacy = fields(summary, ("rounds map_calls map_bytes map_max_ns unmap_calls "
+                                  "unmap_max_ns prealloc_calls prealloc_max_ns longest_len "
+                                  "limit_len wakes wake_late_max_ns").split())
+        if any(not row.startswith("phase=") for row in records[:-2]):
+            fail("mixed scoped and legacy PTE records")
+        if (legacy["limit_len"] != PTE_LIMIT_LEN or legacy["longest_len"] > PTE_LIMIT_LEN
+                or not legacy["rounds"] or not legacy["unmap_calls"] or not legacy["wakes"]
+                or legacy["map_bytes"] < legacy["rounds"] * PTE_SPAN_LEN):
+            fail("invalid legacy coverage, chunk limit or wake count")
+        yield from maxima_rows(legacy, (
+            ("pte_span_map", "map_calls", "map_max_ns"),
+            ("pte_span_unmap", "unmap_calls", "unmap_max_ns"),
+            ("pte_span_prealloc", "prealloc_calls", "prealloc_max_ns"),
+            ("pte_span_combined_wake", "wakes", "wake_late_max_ns")))
+        return
+
+    if len(records) < 4:
+        fail("missing scoped rounds or system-wide sample")
+    rounds = [fields(row, PTE_ROUND_FIELDS) for row in records[:-3]]
+    system = fields(records[-3], PTE_SYSTEM_FIELDS)
+    total = fields(summary, PTE_TOTAL_FIELDS)
+    if total["rounds"] != len(rounds):
+        fail("inconsistent round count")
+
+    if require_scoped:
+        if len(rounds) != 5:
+            fail("rt-check-instr requires five complete MAP rounds")
+        starts = sorted(r["start"] for r in rounds)
+        if any(right < left + PTE_SPAN_LEN for left, right in zip(starts, starts[1:])):
+            fail("rt-check-instr MAP ranges overlap")
+
+    if (not 0 < system["longest_len"] <= PTE_LIMIT_LEN
+            or system["max_len"] > PTE_LIMIT_LEN
+            or system["system_calls"] < total["map_calls"] + total["unmap_calls"]
+            or system["longest_len"] < total["longest_len"]):
+        fail("missing or inconsistent system-wide sample")
+
+    budget = BUDGET_NS["pte_span_wake"]
+    for index, r in enumerate(rounds):
+        end = r["start"] + PTE_SPAN_LEN
+        if (r["round"] != index or r["map_next"] != end or r["unmap_next"] != end
+                or not 0 < r["longest_len"] <= PTE_LIMIT_LEN
+                or r["map_calls"] * r["longest_len"] < PTE_SPAN_LEN
+                or r["unmap_calls"] * r["longest_len"] < PTE_SPAN_LEN
+                or not 0 <= r["map_wakes_inside"] <= r["map_deadlines"]
+                or r["map_wake_max_ns"] > budget
+                or r["reserve_max_len"] > r["longest_len"]
+                or bool(r["reserve_holds"]) != bool(r["reserve_max_len"])
+                or (not r["reserve_holds"] and r["reserve_max_ns"])):
+            fail(f"invalid coverage, hold or wake in round {index}")
+
+    sums = ("map_calls", "unmap_calls", "reserve_holds", "map_deadlines",
+            "map_wakes_inside")
+    peaks = ("map_max_ns", "unmap_max_ns", "reserve_max_ns", "reserve_max_len",
+             "longest_len", "map_wake_max_ns")
+    expected = {k: sum(r[k] for r in rounds) for k in sums}
+    expected.update({k: max(r[k] for r in rounds) for k in peaks})
+    expected.update(rounds=len(rounds), limit_len=PTE_LIMIT_LEN,
+                    map_bytes=len(rounds) * PTE_SPAN_LEN, budget_ns=budget)
+    if total != expected or not total["reserve_holds"]:
+        fail("inconsistent totals, limits or missing timed table reserve")
+    if not total["map_wakes_inside"]:
+        fail("no wake fell inside a mapping")
+
+    yield from maxima_rows(total, (
+        ("pte_span_map", "map_calls", "map_max_ns"),
+        ("pte_span_unmap", "unmap_calls", "unmap_max_ns"),
+        ("pte_span_reserve", "reserve_holds", "reserve_max_ns"),
+        ("pte_span_wake", "map_deadlines", "map_wake_max_ns")))
 
 
 def raw_measure_rows(path):
@@ -434,6 +500,8 @@ def emit_block(args, path, row):
     print(f"samples: {row['count']}")
     print(f"max-ns: {row['max']}")
     print(f"p99-ns: {row['p99']}")
+    if mode in PTE_CLASSES:
+        print("p99-method: upper bound from the observed maximum")
     if mode in BUDGET_NS:
         print(f"budget-ns: {BUDGET_NS[mode]}")
     print(f"histogram-artifact: {path}")
@@ -463,9 +531,13 @@ def main(argv):
                     help="guest serial log with teardown-span round lines and both verdicts")
     ap.add_argument("--pte-span-log", type=Path,
                     help="guest serial log with a pte-span verdict line")
+    ap.add_argument("--require-scoped-pte", action="store_true",
+                    help="enforce the five distinct scoped MAP ranges of rt-check-instr")
     ap.add_argument("--allow-empty", action="store_true",
                     help="a run with nothing to measure is not an error")
     args = ap.parse_args(argv)
+    if args.require_scoped_pte and args.pte_span_log is None:
+        ap.error("--require-scoped-pte needs --pte-span-log")
     if (not args.sched_csv and args.teardown_log is None and
             args.pte_span_log is None):
         ap.error("give a sched CSV, --teardown-log or --pte-span-log")
@@ -494,7 +566,7 @@ def main(argv):
         for row in teardown_rows(args.teardown_log):
             rows.append((args.teardown_log, row))
     if args.pte_span_log is not None:
-        for row in pte_span_rows(args.pte_span_log):
+        for row in pte_span_rows(args.pte_span_log, args.require_scoped_pte):
             rows.append((args.pte_span_log, row))
     # name every platform field before printing anything, so an unclassified
     # row leaves no half-written output behind
