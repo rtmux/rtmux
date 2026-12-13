@@ -244,8 +244,14 @@ sender that is blocked on, or about to publish itself on, the connection.  It
 reaches 0 exactly once.  `ksys_msg_sendv` takes its reference with
 `connect_link_get()` (a compare-and-swap that fails on 0) right after the lookup
 and before the sender is linked on any queue; a send that does not block drops it
-again.  `ksys_connect_detach` unpublishes the fd slot under `vec_slock` and then
-drops through `connect_client_drop()`.  Because every sender is counted before it
+again.  `ksys_connect_detach` hides the fd slot under `vec_slock`
+(`vector_hide`: no lookup finds it, and no attach is given its coid), wakes the
+threads blocked on the coid with a checkpoint after each, and only then frees
+the slot and drops through `connect_client_drop()`.  The slot belongs to the
+detaching thread meanwhile (`thread_t.detach_cop`): a call restarted at a
+checkpoint goes on with it, another detach of the coid fails with `EINVAL`, and
+a thread killed or cancelled first finishes the detach on its way out of the
+call (`connect_detach_complete`).  Because every sender is counted before it
 is visible, the party that sees the last drop is unique: the detaching client, or
 the reply-side drop of the last blocked sender.  A sender that looked the
 connection up before the last fd was closed either wins the race (its reference

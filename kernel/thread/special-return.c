@@ -11,6 +11,19 @@
 /* Isolate the lowest set bit (two's complement; C17 mandates this) */
 #define GET_BOTTOM_BIT(v) (((v) & ((v) - 1)) ^ (v))
 
+/* Finish the ConnectDetach that a kill or a cancel of thp takes it out of,
+ * between two passes. The threads that wakes can displace thp: it then takes
+ * the kill or cancel, still set, when it next runs.
+ * Return value: whether thp is still this hart's active thread.
+ */
+static bool detach_settled(thread_t *thp)
+{
+    if (!thp->detach_cop)
+        return true;
+    connect_detach_complete(thp);
+    return thp == get_active_thread(get_cpunum());
+}
+
 /* Run a thread's pending special-return actions.
  *
  * Drains the thread's RTMUX_FLG_THR_SPECRET_MASK flags one bit at a time,
@@ -249,6 +262,8 @@ void specialret_attr specialret(thread_t *thp)
         }
 
         case RTMUX_FLG_THR_CANCELSELF:
+            if (!detach_settled(thp))
+                break;
             atomic_or((volatile unsigned *) &thp->flags,
                       RTMUX_FLG_THR_KCALL_ERR_SET);
             SETKIP_FUNC(thp, thp->process->canstub);
@@ -263,6 +278,8 @@ void specialret_attr specialret(thread_t *thp)
          * ESRCH. A kill that must not leave a zombie sets DETACHED itself.
          */
         case RTMUX_FLG_THR_KILLSELF:
+            if (!detach_settled(thp))
+                break;
             atomic_clr((volatile unsigned *) &thp->flags,
                        RTMUX_FLG_THR_KILLSELF);
             thread_destroy(thp);

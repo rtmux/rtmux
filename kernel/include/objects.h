@@ -970,6 +970,19 @@ typedef struct thread_entry { /* Also used for vthread_entry */
     uint8_t held_ceiling_floor;
     bool held_ceiling_saturated;
 
+    /* A ConnectDetach of this thread between a KCALL_RESTART and the call made
+     * again: the connection, the id it was given, the coid whose slot it has
+     * hidden (vector_hide) and alone may free, and the thread and virtual
+     * thread its wakes go on from. detach_cop is NULL when there is none. A
+     * thread killed or cancelled first finishes the detach
+     * (connect_detach_complete).
+     */
+    connect_t *detach_cop;
+    uint64_t detach_handle;
+    uint32_t detach_coid;
+    uint16_t detach_tid;
+    uint16_t detach_vtid;
+
     /* Priority loans (docs/pi-pc-design.md "Base and Effective Priority").
      * real_priority is the thread's own base; these carry what other threads
      * lend it, and the effective priority (thp->priority) is the maximum of all

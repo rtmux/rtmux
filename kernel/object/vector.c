@@ -26,6 +26,9 @@ static void vector_check_locked(const vector_t *vec, const char *op)
 #define CHECK_VEC_LOCKED(v) ((void) 0)
 #endif
 
+/* Whether a slot is on the free list; both bits set is a hidden one. */
+#define VEC_IS_FREE(slot) (((uintptr_t) (slot) & 3) == 1)
+
 #if defined(CONFIG_DEBUG_VECTOR) && !defined(NDEBUG)
 static void check_vec(vector_t *vec)
 {
@@ -35,7 +38,7 @@ static void check_vec(vector_t *vec)
 
     for (i = nfree = nused = 0; i < vec->nentries; ++i) {
         n = (uintptr_t) VEC(vec, i);
-        if (n & 1) {
+        if (VEC_IS_FREE(n)) {
             ++nfree;
             /* Must be in free list */
             for (ptr = vec->free; VECAND(ptr, ~3UL);
@@ -198,11 +201,14 @@ static void vector_retire(void **slots, unsigned nentries)
  * use it to indicate close on exec. A caller may pass object with that flag
  * already set, so the slot is never visible to vector_lookup without it.
  *
- * vector_add, vector_rem and vector_flag of one vector must be serialized by
- * one lock (the vector's, see vector_set_lock); lookups need not take it. A
- * grow copies the slot array and then publishes the copy, so a slot or flag a
- * mutator without that lock stores into the old array between the two is lost:
- * the copy, which every later lookup reads, never has it.
+ * Both bits set hide a used slot (vector_hide): every lookup takes it for empty
+ * and it is on no free list, so its index stays taken until vector_rem.
+ *
+ * vector_add, vector_rem, vector_flag and vector_hide of one vector must be
+ * serialized by one lock (the vector's, see vector_set_lock); lookups need not
+ * take it. A grow copies the slot array and then publishes the copy, so a slot
+ * or flag a mutator without that lock stores into the old array between the two
+ * is lost: the copy, which every later lookup reads, never has it.
  *
  * vector_add never allocates: it runs under that lock, a kspinlock that keeps
  * interrupts off, and the heap allocator's walk and a heap grow would add to
@@ -411,7 +417,7 @@ void *rdecl vector_rem(vector_t *vec, unsigned index)
 
     CHECK_VEC_LOCKED(vec);
     /* Verify index is range and that the entry is not already free. */
-    if (index >= vec->nentries || VECAND(ptr = VEC(vec, index), 1)) {
+    if (index >= vec->nentries || VEC_IS_FREE(ptr = VEC(vec, index))) {
         return NULL;
     }
 
@@ -423,7 +429,7 @@ void *rdecl vector_rem(vector_t *vec, unsigned index)
         vecp = &vec->free;
     } else {
         /* Scan backwards for the insertion point (this cannot fail)! */
-        while (VECAND(*vecp, 1) == 0) {
+        while (!VEC_IS_FREE(*vecp)) {
             --vecp;
         }
     }
@@ -454,6 +460,19 @@ int rdecl vector_flag(vector_t *vec, unsigned index, int flag)
     VEC(vec, index) = flag ? VECOR(ptr, 2) : VECAND(ptr, ~2);
 
     return 0;
+}
+
+
+/* Hide a used slot from every lookup while its index stays taken: vector_add
+ * gives it to nobody, and only vector_rem frees it. For an owner that is not
+ * done with the index when it takes the object out of sight. Under the vector's
+ * lock.
+ */
+void rdecl vector_hide(vector_t *vec, unsigned index)
+{
+    CHECK_VEC_LOCKED(vec);
+    if (index < vec->nentries && !VECAND(VEC(vec, index), 1))
+        VEC(vec, index) = VECOR(VEC(vec, index), 3);
 }
 
 

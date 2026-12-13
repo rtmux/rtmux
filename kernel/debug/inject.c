@@ -433,6 +433,9 @@ static struct {
     [STALL_NOTIFY_CLAIM] = {.pid = -1},
     [STALL_SEEN_READY] = {.pid = -1},
     [STALL_EVENT_COPIED] = {.pid = -1},
+    [STALL_DETACH] = {.pid = -1},
+    [STALL_DETACH_PREEMPT] = {.pid = -1},
+    [STALL_DETACH_WOKE] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -1930,6 +1933,19 @@ void inject_event_copied_window(const process_t *prp)
 {
     if (inject_stall_until(STALL_EVENT_COPIED, prp, NULL, NULL))
         sfence_vma();
+}
+
+/* Called by a connect detach of prp that has claimed its slot, and after each
+ * thread it wakes. The preempt sites leave a preemption pending, which the
+ * detach's next checkpoint takes.
+ */
+void inject_detach_window(const process_t *prp, bool woke)
+{
+    if (!woke)
+        inject_stall_once(STALL_DETACH, prp, NULL);
+    if (inject_stall_until(woke ? STALL_DETACH_WOKE : STALL_DETACH_PREEMPT, prp,
+                           NULL, NULL))
+        pcpu_array[get_cpunum()].pc_pending_preempt_prio = UINT8_MAX;
 }
 
 void inject_keydata_window(const process_t *prp)
@@ -4099,6 +4115,15 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_STALL_EVENT_COPIED:
         ret = inject_stall_arm(STALL_EVENT_COPIED, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_DETACH:
+        ret = inject_stall_arm(STALL_DETACH, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_DETACH_PREEMPT:
+        ret = inject_stall_arm(STALL_DETACH_PREEMPT, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_DETACH_WOKE:
+        ret = inject_stall_arm(STALL_DETACH_WOKE, arg0, arg1);
         break;
     case INJECT_OP_STALL_KEYDATA:
         ret = inject_stall_arm(STALL_KEYDATA, arg0, arg1);

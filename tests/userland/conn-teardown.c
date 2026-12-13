@@ -24,11 +24,14 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/calls.h>
 #include <sys/mman.h>
 #include <sys/rtmux-core.h>
 #include <sys/siginfo.h>
 
 #include "test.h"
+
+static const char *const used_key = "soul.connect.used";
 
 /* --conn-teardown-window: a connection whose client detaches while its channel
  * is being destroyed is freed.
@@ -70,7 +73,6 @@ static void *conn_teardown_destroy(void *arg)
 
 int conn_teardown_window(void)
 {
-    static const char *const used_key = "soul.connect.used";
     struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
     struct conn_teardown t = {.chid = -1, .rc = -1};
     char pidarg[16], detail[192];
@@ -329,6 +331,496 @@ out:
         (void) __connect_detach((uint64_t) coid);
     if (chid != -1)
         (void) channel_destroy(chid);
+    (void) test_pin_mask(~0U);
+    return 0;
+}
+
+/* --detach-window: a ConnectDetach that is preempted while it wakes the threads
+ * blocked on its coid finishes its own work, and only that.
+ *
+ * The call takes the coid out of sight, wakes those threads by coid with a
+ * checkpoint after each, then drops its reference. A CONFIG_DEBUG_INJECT kernel
+ * holds it after the first step (STALL_DETACH), and restarts it there as well
+ * (STALL_DETACH_PREEMPT). When the first step freed the coid, the call made
+ * again found no connection and returned EINVAL with its reference leaked, or
+ * detached the connection a sibling had attached under that coid meanwhile; and
+ * without a restart it woke the threads blocked on that one with EBADF.
+ * Return value: TC_EXIT_SKIP without two harts and fault injection, else 0.
+ */
+#define DETACH_WINDOW_HOLD_MS 8000
+#define DETACH_WINDOW_WAIT_NS 5000000000ULL
+
+struct detach_send {
+    int coid;
+    int rc, err;
+    atomic_int done;
+};
+
+struct detach_call {
+    int coid;
+    int rc, err;
+    atomic_int unpinned;
+    struct detach_send *sender; /* waited for by detach_cancelled */
+    bool sender_woken;
+};
+
+/* Cancellation cleanup: the detach ended its sends before the cancel. */
+static void detach_cancelled(void *arg)
+{
+    struct detach_call *c = arg;
+
+    if (c->sender)
+        c->sender_woken = test_wait_flag(&c->sender->done, 1, 1000);
+}
+
+static void *detach_caller(void *arg)
+{
+    struct detach_call *c = arg;
+    int old;
+
+    if (test_pin_mask(CONN_TEARDOWN_HELD_MASK) != 0)
+        atomic_store(&c->unpinned, 1);
+    errno = 0;
+    pthread_cleanup_push(detach_cancelled, c);
+    (void) pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, &old);
+    c->rc = __connect_detach((uint64_t) c->coid);
+    (void) pthread_setcanceltype(old, NULL);
+    pthread_cleanup_pop(0);
+    c->err = c->rc == -1 ? errno : 0;
+    return NULL;
+}
+
+static void *detach_sender(void *arg)
+{
+    struct detach_send *s = arg;
+    char req = 's', rep = 0;
+
+    errno = 0;
+    s->rc = (int) msg_send(s->coid, &req, 1, &rep, 1);
+    s->err = s->rc == -1 ? errno : 0;
+    atomic_store(&s->done, 1);
+    return NULL;
+}
+
+/* One detach, held at site. With attach, this thread attaches a second
+ * connection inside the hold and a thread of ours blocks sending on it; else
+ * that thread blocks on the detached one beforehand, and gets EBADF.
+ */
+static void detach_window_case(struct inject_serve *srv,
+                               const char *site,
+                               const char *how,
+                               bool attach)
+{
+    struct detach_call c = {.coid = -1, .rc = -2};
+    struct detach_send s = {.coid = -1, .rc = -2};
+    struct _server_info si;
+    char name[128], detail[320];
+    struct timespec armed;
+    long before = -1, after = -1;
+    int chid = -1, coid2 = -1, again = -2, again_err = 0, kept = -2, rcvid = -1;
+    bool held = false, inside = false, blocked = false, sender = false;
+    bool undisturbed = false, settled;
+    pthread_t ct, st;
+    char m;
+
+    snprintf(name, sizeof name, "connect_detach %s %s", how,
+             attach ? "leaves a sibling's new connection alone"
+                    : "completes and frees its connection");
+    if (kstats_quiet(-1, &used_key, &before, 1) != 0 ||
+        !test_chan_open(0, &chid, &c.coid)) {
+        test_fail(name, "no kstats sample or no channel");
+        goto out;
+    }
+    if (!attach) {
+        s.coid = c.coid;
+        sender = pthread_create(&st, NULL, detach_sender, &s) == 0;
+        blocked = sender && test_thread_blocked(st, STATE_SEND);
+    }
+    (void) clock_gettime(CLOCK_MONOTONIC, &armed);
+    if (inject_serve_cmd(srv, "stall-%s %d %d", site, (int) getpid(),
+                         DETACH_WINDOW_HOLD_MS) != 0 ||
+        pthread_create(&ct, NULL, detach_caller, &c) != 0) {
+        test_fail(name, "arm or pthread_create failed");
+        goto out;
+    }
+    held = inject_serve_cmd(srv, "site-wait %s", site) == 0;
+    if (held) {
+        /* The coid is gone for everyone else from here on. */
+        errno = 0;
+        again = __connect_detach((uint64_t) c.coid);
+        again_err = again == -1 ? errno : 0;
+        if (attach) {
+            coid2 = connect_attach(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0);
+            s.coid = coid2;
+            sender = coid2 != -1 &&
+                     pthread_create(&st, NULL, detach_sender, &s) == 0;
+            blocked = sender && test_thread_blocked(st, STATE_SEND);
+        }
+    }
+    inside = ms_since(&armed) < DETACH_WINDOW_HOLD_MS;
+    (void) inject_serve_cmd(srv, "site-release %s", site);
+    (void) pthread_join(ct, NULL);
+
+    if (attach && sender) {
+        /* Still there, and still carrying the sender's message. */
+        undisturbed = !atomic_load(&s.done);
+        kept = connect_server_info(0, (uint64_t) coid2, &si);
+        test_receive_within(DETACH_WINDOW_WAIT_NS);
+        rcvid = msg_receive(chid, &m, sizeof m, NULL);
+        if (rcvid > 0)
+            (void) msg_reply(rcvid, 0, &m, 1);
+    }
+    if (attach && coid2 != -1 && kept == coid2)
+        (void) __connect_detach((uint64_t) coid2);
+    /* Wakes a sender the detach left blocked, and leaves only a connection
+     * whose reference was lost.
+     */
+    if (!attach && sender)
+        (void) test_wait_flag(&s.done, 1, 1000);
+    (void) channel_destroy(chid);
+    chid = -1;
+    if (sender)
+        (void) pthread_join(st, NULL);
+    sender = false;
+    settled = kstats_wait(-1, used_key, before, 0, &after) == 0;
+    snprintf(detail, sizeof detail,
+             "hold taken %d, pinned %d, inside %d; coid %#x rc=%d errno=%d, "
+             "second detach rc=%d errno=%d; sender on %#x blocked %d "
+             "undisturbed %d rc=%d errno=%d; %s %ld before %ld after",
+             held, !atomic_load(&c.unpinned), inside, (unsigned) c.coid, c.rc,
+             c.err, again, again_err, (unsigned) s.coid, blocked, undisturbed,
+             s.rc, s.err, used_key, before, after);
+    printf("  INFO  detach window: %s\n", detail);
+    check(held && inside && blocked && !atomic_load(&c.unpinned) && c.rc == 0 &&
+              again == -1 && again_err == EINVAL && settled &&
+              after == before &&
+              (attach ? undisturbed && coid2 != c.coid && kept == coid2 &&
+                            s.rc == 0
+                      : s.rc == -1 && s.err == EBADF),
+          name, detail);
+out:
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    if (sender)
+        (void) pthread_join(st, NULL);
+}
+
+/* A thread killed, or cancelled, inside a detach finishes it: its sibling
+ * blocked on the coid gets EBADF (before the cancel's cleanup runs), and the
+ * connection is freed.
+ */
+static void detach_window_killed(struct inject_serve *srv, bool cancel)
+{
+    const char *const name = cancel
+        ? "a thread cancelled in connect_detach finishes it first"
+        : "a thread killed in connect_detach finishes it";
+    void *const want = cancel ? PTHREAD_CANCELED : (void *) 42;
+    struct detach_call c = {.coid = -1, .rc = -2};
+    struct detach_send s = {.coid = -1, .rc = -2};
+    struct timespec armed;
+    char detail[256];
+    long before = -1, after = -1;
+    int chid = -1, killed = -1;
+    bool held, inside, blocked, settled;
+    void *status = NULL;
+    pthread_t ct, st;
+
+    if (kstats_quiet(-1, &used_key, &before, 1) != 0 ||
+        !test_chan_open(0, &chid, &c.coid)) {
+        test_fail(name, "no kstats sample or no channel");
+        goto out;
+    }
+    s.coid = c.coid;
+    c.sender = &s;
+    if (pthread_create(&st, NULL, detach_sender, &s) != 0) {
+        test_fail(name, "pthread_create failed");
+        goto out;
+    }
+    blocked = test_thread_blocked(st, STATE_SEND);
+    (void) clock_gettime(CLOCK_MONOTONIC, &armed);
+    if (inject_serve_cmd(srv, "stall-detach-preempt %d %d", (int) getpid(),
+                         DETACH_WINDOW_HOLD_MS) != 0 ||
+        pthread_create(&ct, NULL, detach_caller, &c) != 0) {
+        test_fail(name, "arm or pthread_create failed");
+        (void) channel_destroy(chid);
+        chid = -1;
+        (void) pthread_join(st, NULL);
+        goto out;
+    }
+    held = inject_serve_cmd(srv, "site-wait detach-preempt") == 0;
+    if (held)
+        killed = cancel ? pthread_cancel(ct)
+                        : __thread_destroy((int) ct, 0, (void *) 42);
+    inside = ms_since(&armed) < DETACH_WINDOW_HOLD_MS;
+    (void) inject_serve_cmd(srv, "site-release detach-preempt");
+    (void) pthread_join(ct, &status);
+    (void) test_wait_flag(&s.done, 1, 1000);
+    (void) channel_destroy(chid);
+    chid = -1;
+    (void) pthread_join(st, NULL);
+    settled = kstats_wait(-1, used_key, before, 0, &after) == 0;
+    snprintf(detail, sizeof detail,
+             "hold taken %d, pinned %d, %s rc=%d inside %d, exit status %ld; "
+             "sender blocked %d woken for the cleanup %d rc=%d errno=%d; %s %ld before %ld after",
+             held, !atomic_load(&c.unpinned), cancel ? "cancel" : "kill",
+             killed, inside,
+             (long) (intptr_t) status, blocked, c.sender_woken, s.rc, s.err, used_key,
+             before, after);
+    printf("  INFO  detach window: %s\n", detail);
+    check(held && killed == 0 && inside && !atomic_load(&c.unpinned) &&
+              status == want && c.sender_woken == cancel && c.rc == -2 && blocked && s.rc == -1 &&
+              s.err == EBADF && settled && after == before,
+          name, detail);
+out:
+    if (chid != -1)
+        (void) channel_destroy(chid);
+}
+
+/* A preemption part of the way through the wakes (STALL_DETACH_WOKE). Senders
+ * of a higher priority than the detaching thread wait on the coid, on its hart.
+ * The call restarts once it has woken the first, which runs then: an attach it
+ * makes is not given the coid. The wakes go on after it and reach the others.
+ */
+#define DETACH_SENDERS 3
+#define DETACH_SENDER_PRIO 20
+
+struct detach_probe {
+    struct detach_send send;
+    int chid;
+    int coid; /* of the attach made as soon as the send ended */
+    atomic_int unpinned;
+};
+
+static void *detach_probe_sender(void *arg)
+{
+    struct detach_probe *p = arg;
+
+    if (test_pin_mask(CONN_TEARDOWN_HELD_MASK) != 0)
+        atomic_store(&p->unpinned, 1);
+    (void) detach_sender(&p->send);
+    p->coid = connect_attach(0, getpid(), p->chid, RTMUX_SIDE_CHANNEL, 0);
+    if (p->coid != -1)
+        (void) __connect_detach((uint64_t) p->coid);
+    return NULL;
+}
+
+static void detach_window_midway(struct inject_serve *srv)
+{
+    static const char *const name =
+        "connect_detach restarted midway ends every send";
+    struct detach_probe p[DETACH_SENDERS];
+    struct detach_call c = {.coid = -1, .rc = -2};
+    pthread_t st[DETACH_SENDERS], ct;
+    long before = -1, after = -1;
+    int chid = -1, started = 0, blocked = 0, woken = 0, during = 0;
+    char detail[224];
+    bool settled, pinned = true;
+
+    if (kstats_quiet(-1, &used_key, &before, 1) != 0 ||
+        !test_chan_open(0, &chid, &c.coid)) {
+        test_fail(name, "no kstats sample or no channel");
+        goto out;
+    }
+    for (; started < DETACH_SENDERS; started++) {
+        p[started] = (struct detach_probe) {.send = {.coid = c.coid, .rc = -2},
+                                            .chid = chid,
+                                            .coid = -1};
+        if (test_start_thread(&st[started], SCHED_FIFO, DETACH_SENDER_PRIO,
+                              detach_probe_sender, &p[started]) != 0)
+            break;
+        blocked += test_thread_blocked(st[started], STATE_SEND) != 0;
+    }
+    if (inject_serve_cmd(srv, "stall-detach-woke %d 1", (int) getpid()) == 0 &&
+        pthread_create(&ct, NULL, detach_caller, &c) == 0)
+        (void) pthread_join(ct, NULL);
+    for (int i = 0; i < started; i++)
+        woken += test_wait_flag(&p[i].send.done, 1, 1000) &&
+                 p[i].send.rc == -1 && p[i].send.err == EBADF;
+out:
+    /* Wakes the senders a detach that lost its way left blocked. */
+    if (chid != -1)
+        (void) channel_destroy(chid);
+    for (int i = 0; i < started; i++) {
+        (void) pthread_join(st[i], NULL);
+        pinned = pinned && !atomic_load(&p[i].unpinned);
+        during += p[i].coid != -1 && p[i].coid != c.coid;
+    }
+    if (chid == -1)
+        return;
+    settled = kstats_wait(-1, used_key, before, 0, &after) == 0;
+    snprintf(detail, sizeof detail,
+             "%d senders, %d blocked, pinned %d; detach rc=%d errno=%d, %d "
+             "ended with EBADF, %d of them inside the detach; %s %ld before "
+             "%ld after",
+             started, blocked, pinned && !atomic_load(&c.unpinned), c.rc, c.err,
+             woken, during, used_key, before, after);
+    printf("  INFO  detach window: %s\n", detail);
+    check(started == DETACH_SENDERS && blocked == started && pinned &&
+              !atomic_load(&c.unpinned) && c.rc == 0 && woken == started &&
+              during >= 1 && settled && after == before,
+          name, detail);
+}
+
+/* A thread whose code is changed between two passes of its ConnectDetach goes
+ * on to a send instead of making the call again. Killed while that send is
+ * reply-blocked on a CHF_UNBLOCK channel, which the kill does not end, it never
+ * returns to finish the detach: the exit has to, or the process is freed with a
+ * descriptor still counted, which is a kernel crash.
+ *
+ * The child's thread makes the call from a page of its own, and the child
+ * replaces the ecall there once the coid is hidden. Messages on b: 'r' ready
+ * for the hold, 'p' patched, then 'd' from the thread (never answered), or 'n'
+ * if its call was made again after all.
+ */
+static struct detach_divert {
+    int a, b;
+    long (*call)(long, long, long, long, long, long, long, long);
+} divert;
+
+static void *detach_divert_thread(void *arg)
+{
+    char rep = 0, req;
+    long r;
+
+    (void) arg;
+    if (test_pin_mask(CONN_TEARDOWN_HELD_MASK) != 0)
+        _exit(20);
+    r = divert.call(divert.a, 0, 0, 0, 0, 0, 0, __KSYS_CONNECT_DETACH);
+    req = r == divert.a ? 'd' : 'n';
+    (void) msg_send(divert.b, &req, 1, &rep, 1); /* killed while it waits */
+    return NULL;
+}
+
+int detach_divert_child(const char *pid_arg, const char *chid_arg)
+{
+    static const uint32_t code[] = {0x00000073, 0x00008067}; /* ecall; ret */
+    pid_t srv = (pid_t) atoi(pid_arg);
+    int chid = atoi(chid_arg);
+    size_t len = (size_t) sysconf(_SC_PAGESIZE);
+    char req = 'r', rep = 0;
+    struct _server_info si;
+    uint32_t *page;
+    pthread_t t;
+
+    if (test_pin_mask(~CONN_TEARDOWN_HELD_MASK) != 0)
+        return 2;
+    page = mmap(NULL, len, PROT_READ | PROT_WRITE | PROT_EXEC,
+                MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (page == MAP_FAILED)
+        return 3;
+    memcpy(page, code, sizeof code);
+    __asm__ volatile("fence.i");
+    divert.call = (long (*)(long, long, long, long, long, long, long,
+                            long)) (uintptr_t) page;
+    divert.b = connect_attach(0, srv, chid, 0, RTMUX_FLG_COF_NOSHARE);
+    divert.a = connect_attach(0, srv, chid, 0, RTMUX_FLG_COF_NOSHARE);
+    if (divert.a == -1 || divert.b == -1 || divert.a < divert.b)
+        return 4;
+    if (msg_send(divert.b, &req, 1, &rep, 1) != 0 ||
+        pthread_create(&t, NULL, detach_divert_thread, NULL) != 0)
+        return 5;
+    for (int i = 0;
+         connect_server_info(0, (uint64_t) divert.a, &si) == divert.a; i++) {
+        if (i == 5000)
+            return 6;
+        sleep_ms(1);
+    }
+    __atomic_store_n(page, 0x00000013, __ATOMIC_SEQ_CST); /* nop */
+    __asm__ volatile("fence.i");
+    req = 'p';
+    if (msg_send(divert.b, &req, 1, &rep, 1) != 0)
+        return 7;
+    for (;;)
+        (void) pause();
+}
+
+static void detach_window_diverted(struct inject_serve *srv)
+{
+    const char *const name =
+        "a thread taken out of connect_detach and killed has it finished";
+    char pidarg[16], chidarg[16], detail[224];
+    char *argv[] = {"syscall_testing", "--detach-divert-child", pidarg, chidarg,
+                    NULL};
+    long before = -1, after = -1;
+    int chid = -1, status = -1, rcvid;
+    bool held = false, diverted = false, reaped = false, settled;
+    pid_t pid = -1;
+    char m = 0;
+
+    if (kstats_quiet(-1, &used_key, &before, 1) != 0 ||
+        (chid = channel_create(RTMUX_FLG_CHF_UNBLOCK)) == -1) {
+        test_fail(name, "no kstats sample or no channel");
+        return;
+    }
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    snprintf(chidarg, sizeof chidarg, "%d", chid);
+    if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) !=
+        0) {
+        test_fail(name, "posix_spawn failed");
+        pid = -1;
+        goto out;
+    }
+    while (!diverted) {
+        test_receive_within(DETACH_WINDOW_WAIT_NS);
+        rcvid = msg_receive(chid, &m, sizeof m, NULL);
+        if (rcvid <= 0 || m == 'n')
+            break;
+        if (m == 'r' && inject_serve_cmd(srv, "stall-detach-preempt %d %d",
+                                         (int) pid, DETACH_WINDOW_HOLD_MS) != 0)
+            break;
+        if (m == 'p') {
+            held = inject_serve_cmd(srv, "site-wait detach-preempt") == 0;
+            (void) inject_serve_cmd(srv, "site-release detach-preempt");
+        }
+        diverted = m == 'd'; /* left reply-blocked */
+        if (!diverted)
+            (void) msg_reply(rcvid, 0, &m, 1);
+    }
+out:
+    if (pid > 0) {
+        (void) kill(pid, SIGKILL);
+        reaped = test_waitpid(pid, &status) == pid;
+    }
+    (void) channel_destroy(chid);
+    settled = kstats_wait(-1, used_key, before, 0, &after) == 0;
+    snprintf(detail, sizeof detail,
+             "hold taken %d, diverted %d (last message %d), child reaped %d "
+             "status %#x; %s %ld before %ld after",
+             held, diverted, m, reaped, (unsigned) status, used_key, before,
+             after);
+    printf("  INFO  detach window: %s\n", detail);
+    check(held && diverted && reaped && settled && after == before, name,
+          detail);
+}
+
+int detach_window(void)
+{
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2 ||
+        inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    if (inject_serve_start(&srv) != 0) {
+        test_fail("detach window fixture", "the inject helper did not start");
+        return 0;
+    }
+    if (test_pin_mask(~CONN_TEARDOWN_HELD_MASK) != 0) {
+        test_fail("detach window fixture", "this thread could not be pinned");
+        goto out;
+    }
+    detach_window_case(&srv, "detach-preempt", "restarted", false);
+    detach_window_case(&srv, "detach-preempt", "restarted", true);
+    detach_window_case(&srv, "detach", "held", false);
+    detach_window_case(&srv, "detach", "held", true);
+    detach_window_midway(&srv);
+    detach_window_killed(&srv, false);
+    detach_window_killed(&srv, true);
+    detach_window_diverted(&srv);
+out:
+    inject_serve_stop(&srv);
+    (void) inject_run("stall-detach", "2147483647", "1"); /* disarm */
+    (void) inject_run("stall-detach-preempt", "2147483647", "1");
+    (void) inject_run("stall-detach-woke", "2147483647", "1");
     (void) test_pin_mask(~0U);
     return 0;
 }
@@ -780,7 +1272,6 @@ out:
  */
 #define ATTACH_RACE_QOS_NODE 0x10000U
 
-static const char *const attach_used_key = "soul.connect.used";
 
 static void attach_global_destroy(void)
 {
@@ -794,7 +1285,7 @@ static void attach_global_destroy(void)
     pthread_t t;
 
     snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
-    if (kstats_quiet(-1, &attach_used_key, &before, 1) != 0 ||
+    if (kstats_quiet(-1, &used_key, &before, 1) != 0 ||
         (gch = channel_create(RTMUX_FLG_CHF_GLOBAL)) == -1) {
         test_fail(name, "no kstats sample or no global channel");
         return;
@@ -825,12 +1316,12 @@ static void attach_global_destroy(void)
     waits = inject_rcu_stall_waits_all(false);
     if (a.coid != -1)
         (void) __connect_detach((uint64_t) a.coid);
-    settled = kstats_wait(-1, attach_used_key, before, 0, &after);
+    settled = kstats_wait(-1, used_key, before, 0, &after);
     snprintf(detail, sizeof detail,
              "hold taken %d, destroy rc %d errno %d, grace-period waits that "
              "found the hold %d, attach coid %d errno %d; %s %ld before, %ld "
              "after",
-             held, rc, err, waits, a.coid, a.err, attach_used_key, before,
+             held, rc, err, waits, a.coid, a.err, used_key, before,
              after);
     check(held && rc == 0 && waits > 0 && a.coid == -1 && a.err == ESRCH &&
               settled == 0 && after == before,
@@ -936,7 +1427,7 @@ static void attach_alias_release(int which)
     long both = -1;
     char detail[192];
 
-    if (kstats_quiet(-1, &attach_used_key, &before, 1) != 0 ||
+    if (kstats_quiet(-1, &used_key, &before, 1) != 0 ||
         (chid = channel_create(which == ALIAS_NOTICE ? RTMUX_FLG_CHF_DISCONNECT
                                                      : 0)) == -1) {
         test_fail(name, "no kstats sample or no channel");
@@ -953,7 +1444,7 @@ static void attach_alias_release(int which)
     /* Two connections that share one server connection id: the second is a
      * virtual connection of the first, not another reference to it.
      */
-    made = kstats_wait(-1, attach_used_key, before + 2, 0, &both) == 0 &&
+    made = kstats_wait(-1, used_key, before + 2, 0, &both) == 0 &&
            connect_server_info(0, (uint64_t) m, &mi) == m &&
            connect_server_info(0, (uint64_t) alias, &ai) == alias &&
            mi.scoid == ai.scoid;
@@ -980,11 +1471,11 @@ static void attach_alias_release(int which)
         rc = channel_destroy(chid);
         chid = -1;
     }
-    settled = kstats_wait(-1, attach_used_key, before, 0, &after);
+    settled = kstats_wait(-1, used_key, before, 0, &after);
     snprintf(detail, sizeof detail,
              "virtual %d (%ld attached), detach %d %d, destroy %d, early "
              "notice %d, notice %d; %s %ld before, %ld after",
-             made, both, first, second, rc, early, notice, attach_used_key,
+             made, both, first, second, rc, early, notice, used_key,
              before, after);
     check(made && first == 0 && second == 0 && rc == 0 && !early &&
               (which != ALIAS_NOTICE || notice == 1) && settled == 0 &&

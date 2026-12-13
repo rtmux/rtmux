@@ -948,6 +948,17 @@ enum {
  */
 #define INJECT_OP_STALL_EVENT_COPIED 255
 
+/* STALL_DETACH(pid, ms): the next connect detach by a thread of process pid
+ * holds once it has claimed its slot and before it wakes the threads blocked on
+ * the coid, so a sibling can attach meanwhile. STALL_DETACH_PREEMPT(pid, ms)
+ * holds there too, and STALL_DETACH_WOKE(pid, ms) after the first thread woken;
+ * both then leave a preemption pending, so the next checkpoint restarts the
+ * call.
+ */
+#define INJECT_OP_STALL_DETACH 256
+#define INJECT_OP_STALL_DETACH_PREEMPT 257
+#define INJECT_OP_STALL_DETACH_WOKE 258
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -1009,6 +1020,9 @@ enum inject_site {
     STALL_NOTIFY_CLAIM,
     STALL_SEEN_READY,
     STALL_EVENT_COPIED,
+    STALL_DETACH,
+    STALL_DETACH_PREEMPT,
+    STALL_DETACH_WOKE,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

@@ -225,6 +225,8 @@ static const struct toolbox_applet applets[] = {
      "poison-process PID | poison-status | poison-release | "
      "stall-remote-pin PID MS | remote-pin-seen | stall-keydata PID MS | "
      "stall-attach-publish PID MS | stall-event-copied PID MS | "
+     "stall-detach PID MS | stall-detach-preempt PID MS | "
+     "stall-detach-woke PID MS | "
      "fail-cred-alloc PID | "
      "soul-grow POOL PID | soul-grow-status"},
     {"kill", applet_kill, "kill [-SIG] PID ..."},
@@ -4200,6 +4202,9 @@ static int applet_inject(int argc, char **argv)
             [STALL_REMOTE_END] = "remote-end",
             [STALL_ATTACH_PUBLISH] = "attach-publish",
             [STALL_EVENT_COPIED] = "event-copied",
+            [STALL_DETACH] = "detach",
+            [STALL_DETACH_PREEMPT] = "detach-preempt",
+            [STALL_DETACH_WOKE] = "detach-woke",
             [STALL_ARM] = "arm",
             [STALL_NETCON_READY] = "netcon-ready",
             [INJECT_SITE_TURNSTILE] = "turnstile",
@@ -4956,6 +4961,19 @@ static int applet_inject(int argc, char **argv)
             pid == 0)
             return 2;
         rc = inject_call(INJECT_OP_STALL_EVENT_COPIED, pid, ms);
+    } else if (argc == 4 && !strncmp(argv[1], "stall-detach", 12)) {
+        const char *at = argv[1] + 12;
+        uint64_t pid, ms;
+
+        if ((*at && strcmp(at, "-preempt") && strcmp(at, "-woke")) ||
+            inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms) ||
+            pid == 0)
+            return 2;
+        rc =
+            inject_call(!*at                   ? INJECT_OP_STALL_DETACH
+                        : !strcmp(at, "-woke") ? INJECT_OP_STALL_DETACH_WOKE
+                                               : INJECT_OP_STALL_DETACH_PREEMPT,
+                        pid, ms);
     } else if (argc == 4 && !strcmp(argv[1], "stall-keydata")) {
         uint64_t pid, ms;
 

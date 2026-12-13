@@ -5611,6 +5611,8 @@ needs that is not gated here. A row with fewer than ten agreeing samples fails
 the run and prints all forty. The counter reads instructions on QEMU 11.0.2 and 2^shift times that
 on QEMU 8.2.2 (the empty bracket costs 1 or 2 at shift 1); calibration finds
 which, accepts only those, and every count is in instructions, the same on both.
+A row whose `target` names 11.0.0 alone was recorded there and not counted again on
+the other two.
 The rows below are the segments gated so far:
 
 - null kernel call: the `ecall` of slot 0 through trap entry, dispatch and
@@ -5777,14 +5779,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 2671
-p99-count: 2671
-budget-count: 2671
+max-count: 2672
+p99-count: 2672
+budget-count: 2672
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5796,14 +5798,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 10323
-p99-count: 10323
-budget-count: 10323
+max-count: 10458
+p99-count: 10458
+budget-count: 10458
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

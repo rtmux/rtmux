@@ -1441,63 +1441,67 @@ if ! awk '
 fi
 
 if ! awk '
-    /int kdecl ksys_connect_detach\(thread_t \*act,/ {
-        in_detach = 1
+    /^static void detach_revoke\(process_t \*prp,/ { in_revoke = 1 }
+    in_revoke && /rtmux_cap_generation\(\(rtmux_cap_t\) handle\) != 0/ {
+        saw_cap_branch = NR
     }
+    in_revoke && /rtmux_cap_revoke\(&prp->endpoint_caps, \(rtmux_cap_t\) handle,/ {
+        saw_revoke_handle = NR
+    }
+    in_revoke && /else/ && saw_revoke_handle { saw_revoke_else = NR }
+    in_revoke && /endpoint_cap_revoke_coid\(cop, coid\);/ {
+        saw_revoke_context = NR
+    }
+    in_revoke && /^}/ { in_revoke = 0 }
+    /int kdecl ksys_connect_detach\(thread_t \*act,/ { in_detach = 1 }
     in_detach && /handle = kap->coid;/ { saw_handle = NR }
+    in_detach && /act->detach_handle == handle/ { saw_resume = NR }
     in_detach && /rcu_read_lock\(&connobj_rcu\);/ { saw_conn_lock = NR }
     in_detach && /endpoint_cap_pin_context\(prp, handle,/ { saw_cap = NR }
-    in_detach && /kspinlock_lock\(&prp->vec_slock\);/ && !saw_vec_lock {
-        saw_vec_lock = NR
-    }
+    in_detach && /kspinlock_lock\(&prp->vec_slock\);/ { saw_vec_lock = NR }
     in_detach && /vector_lookup2\(vec, coid\)/ { saw_vec = NR }
     in_detach && /cop->type != TYPE_CONNECTION/ { saw_type = NR }
     in_detach && /cap_cop.*cap_cop != cop/ { saw_cap_check = NR }
-    in_detach && /vector_rem\(vec, \(unsigned\) coid\);/ && saw_cap_check &&
-        !saw_vec_rem {
-        saw_vec_rem = NR
-    }
-    in_detach && /kspinlock_unlock\(&prp->vec_slock\);/ && saw_vec_rem &&
-        !saw_vec_unlock {
+    in_detach && /vector_rem\(vec, \(unsigned\) coid\);/ { saw_vec_rem = NR }
+    in_detach && /vector_hide\(vec, coid\);/ { saw_hide = NR }
+    in_detach && /act->detach_cop = cop;/ { saw_own = NR }
+    in_detach && /kspinlock_unlock\(&prp->vec_slock\);/ && saw_own {
         saw_vec_unlock = NR
     }
     in_detach && /rtmux_cap_unpin\(&prp->endpoint_caps, \(rtmux_cap_t\) handle\)/ {
         saw_unpin = NR
     }
-    in_detach && /rcu_read_unlock\(&connobj_rcu\);/ && saw_unpin {
-        saw_conn_unlock = NR
-    }
-    in_detach && /if \(cap_pinned\)/ {
-        saw_cap_pinned_branch = NR
-    }
-    in_detach && /rtmux_cap_revoke\(&prp->endpoint_caps, \(rtmux_cap_t\) handle,/ {
-        saw_revoke_handle = NR
-    }
-    in_detach && /else/ && saw_revoke_handle && !saw_revoke_else {
-        saw_revoke_else = NR
-    }
-    in_detach && /endpoint_cap_revoke_coid\(cop, kap->coid\);/ {
-        saw_revoke_context = NR
-    }
+    in_detach && /rcu_read_unlock\(&connobj_rcu\);/ { saw_conn_unlock = NR }
+    in_detach && /return detach_run\(act, true\);/ { saw_start = NR }
     in_detach && /^}/ { in_detach = 0 }
+    /^static int detach_run\(thread_t \*act, bool step\)$/ { in_run = 1 }
+    in_run && /KSYS_PREEMPT\(act, ENOERROR\);/ { saw_preempt = NR }
+    in_run && /detach_revoke\(prp, cop, act->detach_handle, coid_context\);/ {
+        saw_revoke = NR
+    }
+    in_run && /detach_finish\(act\);/ { saw_finish = NR }
+    in_run && /^}/ { in_run = 0 }
     END {
-        exit !(saw_handle && saw_conn_lock && saw_cap && saw_vec_lock &&
-               saw_vec && saw_type && saw_cap_check && saw_vec_rem &&
-               saw_vec_unlock && saw_unpin && saw_conn_unlock &&
-               saw_cap_pinned_branch && saw_revoke_handle &&
-               saw_revoke_else && saw_revoke_context &&
-               saw_handle < saw_conn_lock && saw_conn_lock < saw_cap &&
-               saw_cap < saw_vec_lock && saw_vec_lock < saw_vec &&
-               saw_vec <= saw_type && saw_type < saw_cap_check &&
-               saw_cap_check < saw_vec_rem && saw_vec_rem < saw_vec_unlock &&
-               saw_vec_unlock < saw_unpin && saw_unpin < saw_conn_unlock &&
-               saw_conn_unlock < saw_cap_pinned_branch &&
-               saw_cap_pinned_branch < saw_revoke_handle &&
+        exit !(saw_cap_branch && saw_revoke_handle && saw_revoke_else &&
+               saw_revoke_context && saw_handle && saw_resume &&
+               saw_conn_lock && saw_cap && saw_vec_lock && saw_vec &&
+               saw_type && saw_cap_check && saw_vec_rem && saw_hide &&
+               saw_own && saw_vec_unlock && saw_unpin && saw_conn_unlock &&
+               saw_start && saw_preempt && saw_revoke && saw_finish &&
+               saw_cap_branch < saw_revoke_handle &&
                saw_revoke_handle < saw_revoke_else &&
-               saw_revoke_else < saw_revoke_context)
+               saw_revoke_else < saw_revoke_context &&
+               saw_handle < saw_resume && saw_resume < saw_conn_lock &&
+               saw_conn_lock < saw_cap && saw_cap < saw_vec_lock &&
+               saw_vec_lock < saw_vec && saw_vec <= saw_type &&
+               saw_type < saw_cap_check && saw_cap_check < saw_vec_rem &&
+               saw_vec_rem < saw_hide && saw_hide < saw_own &&
+               saw_own < saw_vec_unlock && saw_vec_unlock < saw_unpin &&
+               saw_unpin < saw_conn_unlock && saw_conn_unlock < saw_start &&
+               saw_preempt < saw_revoke && saw_revoke < saw_finish)
     }
 ' kernel/ipc/connect.c; then
-    echo "RCU-sched: connect_detach must keep generated endpoint cap/object pinned through vector validation" >&2
+    echo "RCU-sched: connect_detach must keep generated endpoint cap/object pinned through vector validation, and free a hidden slot only after its last checkpoint" >&2
     exit 1
 fi
 

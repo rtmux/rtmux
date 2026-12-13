@@ -406,7 +406,8 @@ STUB_OVERRIDES = {
         "(dup2(fd, fd) of an open fd returns fd; an open newfd whose limit "
         "lookup fails gets that lookup's error), and newfd is left "
         "untouched.  dup2 closes newfd and then duplicates onto it, so an "
-        "open in another thread that takes newfd in between makes dup2 fail "
+        "open in another thread that takes newfd in between, or a close of "
+        "newfd that another thread has not finished, makes dup2 fail "
         "EBUSY (as Linux does, though POSIX lists no EBUSY) instead of "
         "returning another descriptor; the replacement is not yet atomic",
     ),

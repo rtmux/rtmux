@@ -218,6 +218,8 @@ int exit_flag_window(void);
 int exit_flag_child(void);
 int conn_teardown_window(void);
 int event_window(void);
+int detach_window(void);
+int detach_divert_child(const char *pid_arg, const char *chid_arg);
 int client_gone(void);
 int client_gone_child(const char *pid_arg, const char *chid_arg,
                       const char *mode);

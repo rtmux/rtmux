@@ -81,6 +81,7 @@ static void thread_recycle_reset(thread_t *thp)
     thp->restart = NULL;
     thp->scan[0].vector = thp->scan[1].vector = NULL;
     thp->xfer_resume = 0;
+    thp->detach_cop = NULL;
     thp->xfer_deadline = 0;
     thp->xcur.armed = false;
     memset(&thp->args.wa, 0, sizeof(thp->args.wa));
@@ -2020,6 +2021,14 @@ void rdecl thread_destroy(thread_t *thp)
      */
     int self_reap = (thp == get_active_thread(get_cpunum()));
 
+    /* A ConnectDetach thp began and will not be back for: its KILLSELF special
+     * return finishes it first, and comes back here.
+     */
+    if (self_reap && thp->detach_cop) {
+        atomic_or(&thp->flags, (RTMUX_FLG_THR_KILLSELF | RTMUX_FLG_THR_ONLYME));
+        return;
+    }
+
     THR_EV(thp);
 
     /* Destroy-claim — see banner on thread_t::destroy_claim in objects.h.
@@ -2942,6 +2951,12 @@ void rdecl thread_cancel(thread_t *thp)
         /* The thread is running on another processor in an SMP system. */
         atomic_or(&thp->flags, RTMUX_FLG_THR_CANCELSELF);
         SENDIPI(thp->runcpu, IPI_RESCHED);
+        return;
+    }
+
+    /* Preempted in a ConnectDetach, which the cancel must let finish. */
+    if (thp->detach_cop) {
+        atomic_or(&thp->flags, RTMUX_FLG_THR_CANCELSELF);
         return;
     }
 
