@@ -264,6 +264,7 @@ void test_fdmem_scan_saturation(void);
 void test_sticky_open_errors(void);
 int test_write_undo_touch(void);
 int test_write_undo(void);
+void test_shared_offset(void);
 int test_sticky_cleaner_window(void);
 void test_memcap_contend(void);
 int sticky_reload_child(const char *what);

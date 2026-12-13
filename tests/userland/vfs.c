@@ -15529,6 +15529,7 @@ void test_vfs(void)
     test_posix_msync_contract();
     test_memobj_stale_mapping_faults_after_munmap();
     test_shm_past_end();
+    test_shared_offset();
     test_sticky_reload();
     test_sticky_open_errors();
     test_ioserv_reply_status_taxonomy();

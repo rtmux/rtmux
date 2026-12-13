@@ -12,6 +12,13 @@ whether a descriptor is physical, typed, privilege-gated, resource-database
 backed, and what cacheability policy the object advertises.  This keeps policy
 on the file object before the mapping path consumes the descriptor.
 
+A `read()`, `write()` or `lseek()` on one of these descriptors and the change it
+makes to the file offset are one step.  Transfers at the offset of one open file
+description run one after the other, so two threads that share a descriptor get
+consecutive ranges; the offset moves by the bytes a transfer moved, and a failed
+one leaves it.  An `O_APPEND` write orders with them when it commits, at the end
+of the object.  `pread()` and `pwrite()` neither wait for the offset nor move it.
+
 For now `/dev/mem` reports a privileged physical aperture over the known
 physical address space.  The next tightening step is to replace that single
 range with an allow-list from platform/resource metadata.

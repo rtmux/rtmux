@@ -19,6 +19,11 @@
  * growing write at its reserve and at its copy, and the size must not move; a
  * last write grows the object, and the earlier mapping must reach the new page.
  * Without the window the case is skipped.
+ *
+ * test_shared_offset: the offset of an open file description and the transfer
+ * at it are one step. Two threads that write through one descriptor land on
+ * consecutive ranges, 100 times over. The same windows hold a first operation
+ * inside its transfer while a second one starts on the descriptor.
  */
 
 #include <devctl.h>
@@ -47,7 +52,6 @@
 struct wu_writer {
     int fd;
     void *buf;
-    int append;
     int reading;
     ssize_t rc;
     int err;
@@ -62,11 +66,40 @@ static void *wu_grow(void *raw)
 
     if (w->reading)
         w->rc = pread(w->fd, w->buf, 2 * WU_PAGE, WU_PAGE);
-    else if (w->append)
-        w->rc = write(w->fd, w->buf, 1);
     else
         w->rc = pwrite(w->fd, w->buf, 2 * WU_PAGE, WU_PAGE);
     w->err = errno;
+    return NULL;
+}
+
+/* One operation on a shared descriptor: op is 'w' write, 'r' read or 's' lseek
+ * to n. It starts at gate, if there is one.
+ */
+struct wu_op {
+    int fd;
+    char op;
+    char *buf;
+    size_t n;
+    ssize_t rc;
+    int err;
+    pthread_barrier_t *gate;
+    atomic_int done;
+};
+
+static void *wu_run(void *raw)
+{
+    struct wu_op *o = raw;
+
+    if (o->gate)
+        (void) pthread_barrier_wait(o->gate);
+    if (o->op == 'w')
+        o->rc = write(o->fd, o->buf, o->n);
+    else if (o->op == 'r')
+        o->rc = read(o->fd, o->buf, o->n);
+    else
+        o->rc = (ssize_t) lseek(o->fd, (off_t) o->n, SEEK_SET);
+    o->err = errno;
+    atomic_store(&o->done, 1);
     return NULL;
 }
 
@@ -236,7 +269,7 @@ static void wu_configure(char *src)
 static void wu_append(int fd)
 {
     int app = shm_open(WU_NAME, O_WRONLY | O_APPEND, 0);
-    struct wu_writer w = {.fd = app, .buf = "B", .append = 1};
+    struct wu_op w = {.fd = app, .op = 'w', .buf = "B", .n = 1};
     pthread_t th;
     char bytes[2];
     off_t end = lseek(fd, 0, SEEK_END);
@@ -244,7 +277,7 @@ static void wu_append(int fd)
     ssize_t wrote = -1;
 
     if (app >= 0 && test_window_arm(PGRP_WINDOW_WRITE_RESERVED, WU_HOLD_MS) &&
-        pthread_create(&th, NULL, wu_grow, &w) == 0) {
+        pthread_create(&th, NULL, wu_run, &w) == 0) {
         held = wu_held(PGRP_WINDOW_WRITE_RESERVED);
         wrote = write(app, "A", 1);
         (void) pthread_join(th, NULL);
@@ -284,6 +317,157 @@ static void wu_truncate(int fd, char *buf, int reading)
               "write_undo write regrows after truncate",
               "expected a complete growing write");
     (void) test_window_arm(PGRP_WINDOW_NONE, 0);
+}
+
+/* Hold first at window and start second behind it. unmap, if not NULL, is the
+ * page first copies from, dropped so that its copy fails. 1 if first was held
+ * and second, though started, had not finished while first still was.
+ */
+static int wu_pair(unsigned window,
+                   struct wu_op *first,
+                   struct wu_op *second,
+                   void *unmap)
+{
+    pthread_t a, b;
+    int waited = 0;
+
+    if (!test_window_arm(window, WU_HOLD_MS) ||
+        pthread_create(&a, NULL, wu_run, first) != 0)
+        return 0;
+    if (wu_held(window) && pthread_create(&b, NULL, wu_run, second) == 0) {
+        sleep_ms(100);
+        waited = !atomic_load(&second->done) &&
+                 test_window_arm(PGRP_WINDOW_ACTIVE, window);
+        if (unmap)
+            (void) munmap(unmap, WU_PAGE);
+        (void) pthread_join(b, NULL);
+    }
+    (void) pthread_join(a, NULL);
+    (void) test_window_arm(PGRP_WINDOW_NONE, 0);
+    return waited;
+}
+
+/* The windowed cases of test_shared_offset, on the three-page object of fd. */
+static void wu_offset_windows(int fd)
+{
+    static char x[WU_PAGE], y[WU_PAGE], got[2 * WU_PAGE];
+    const off_t size = 3 * WU_PAGE;
+    char detail[160];
+    int waited;
+
+    memset(x, 'X', sizeof x);
+    memset(y, 'Y', sizeof y);
+
+    (void) lseek(fd, 0, SEEK_SET);
+    waited = wu_pair(PGRP_WINDOW_IO_SIZED,
+                     &(struct wu_op) {.fd = fd, .op = 'w', .buf = x, .n = WU_PAGE},
+                     &(struct wu_op) {.fd = fd, .op = 'w', .buf = y, .n = WU_PAGE},
+                     NULL);
+    (void) pread(fd, got, sizeof got, 0);
+    snprintf(detail, sizeof detail, "waited %d, offset %lld, pages '%c' '%c'", waited,
+             (long long) lseek(fd, 0, SEEK_CUR), got[0], got[WU_PAGE]);
+    check(waited && lseek(fd, 0, SEEK_CUR) == 2 * WU_PAGE &&
+              memcmp(got, x, WU_PAGE) == 0 &&
+              memcmp(got + WU_PAGE, y, WU_PAGE) == 0,
+          "shared_offset a write waits for the one before it", detail);
+
+    struct wu_op r1 = {.fd = fd, .op = 'r', .buf = got, .n = WU_PAGE};
+    struct wu_op r2 = {.fd = fd, .op = 'r', .buf = got + WU_PAGE, .n = WU_PAGE};
+
+    (void) lseek(fd, size - WU_PAGE - 100, SEEK_SET);
+    waited = wu_pair(PGRP_WINDOW_IO_SIZED, &r1, &r2, NULL);
+    snprintf(detail, sizeof detail, "waited %d, read %zd and %zd, offset %lld", waited, r1.rc, r2.rc,
+             (long long) lseek(fd, 0, SEEK_CUR));
+    check(waited && r1.rc == WU_PAGE && r2.rc == 100 && lseek(fd, 0, SEEK_CUR) == size,
+          "shared_offset a short read takes what the first left", detail);
+
+    struct wu_op seek = {.fd = fd, .op = 's', .n = 7};
+
+    (void) lseek(fd, 0, SEEK_SET);
+    r1.rc = 0;
+    atomic_store(&r1.done, 0);
+    waited = wu_pair(PGRP_WINDOW_IO_SIZED, &r1, &seek, NULL);
+    snprintf(detail, sizeof detail, "waited %d, read %zd, offset %lld", waited, r1.rc,
+             (long long) lseek(fd, 0, SEEK_CUR));
+    check(waited && r1.rc == WU_PAGE && lseek(fd, 0, SEEK_CUR) == 7,
+          "shared_offset an lseek is not lost under a read", detail);
+
+    /* An append through the same description commits after the held read. */
+    int app = shm_open(WU_NAME, O_RDWR | O_APPEND, 0);
+    struct wu_op ra = {.fd = app, .op = 'r', .buf = got, .n = WU_PAGE};
+    struct wu_op wa = {.fd = app, .op = 'w', .buf = y, .n = 1};
+
+    waited = app >= 0 && wu_pair(PGRP_WINDOW_IO_SIZED, &ra, &wa, NULL);
+    snprintf(detail, sizeof detail, "waited %d, read %zd, wrote %zd, offset %lld", waited, ra.rc,
+             wa.rc, (long long) lseek(app, 0, SEEK_CUR));
+    check(waited && ra.rc == WU_PAGE && wa.rc == 1 && lseek(app, 0, SEEK_CUR) == size + 1,
+          "shared_offset an append's offset is not lost under a read", detail);
+    if (app >= 0)
+        (void) close(app);
+
+    /* A write that fails leaves the offset to the one that waited for it. */
+    char *gone = mmap(NULL, WU_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, NOFD, 0);
+    struct wu_op w1 = {.fd = fd, .op = 'w', .buf = gone, .n = WU_PAGE};
+    struct wu_op w2 = {.fd = fd, .op = 'w', .buf = x, .n = WU_PAGE};
+
+    if (gone != MAP_FAILED) {
+        memset(gone, 'G', WU_PAGE);
+        (void) lseek(fd, size, SEEK_SET);
+        waited = wu_pair(PGRP_WINDOW_WRITE_RESERVED, &w1, &w2, gone);
+    } else {
+        waited = 0;
+    }
+    (void) pread(fd, got, WU_PAGE, size);
+    snprintf(detail, sizeof detail, "waited %d, writes %zd errno %d and %zd, offset %lld, page '%c'",
+             waited, w1.rc, w1.err, w2.rc, (long long) lseek(fd, 0, SEEK_CUR), got[0]);
+    check(waited && w1.rc == -1 && w1.err == EFAULT && w2.rc == WU_PAGE &&
+              lseek(fd, 0, SEEK_CUR) == size + WU_PAGE && memcmp(got, x, WU_PAGE) == 0,
+          "shared_offset a failed write leaves no gap", detail);
+}
+
+void test_shared_offset(void)
+{
+    static char x[WU_PAGE], y[WU_PAGE], got[2 * WU_PAGE];
+    const char *name = "/rtmux-shared-offset";
+    flock_t empty = {.l_whence = SEEK_SET};
+    pthread_barrier_t gate;
+    char detail[128];
+    int good = 0;
+    int fd;
+
+    memset(x, 'X', sizeof x);
+    memset(y, 'Y', sizeof y);
+    (void) shm_unlink(name);
+    fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+
+    (void) pthread_barrier_init(&gate, NULL, 2);
+
+    /* Even rounds write over a two-page object, odd ones grow an empty one. */
+    for (int i = 0; i < 100 && fd >= 0; i++) {
+        struct wu_op a = {.fd = fd, .op = 'w', .buf = x, .n = WU_PAGE, .gate = &gate};
+        struct wu_op b = {.fd = fd, .op = 'w', .buf = y, .n = WU_PAGE, .gate = &gate};
+        pthread_t th;
+
+        memset(got, 0, sizeof got);
+        if (fcntl(fd, F_FREESP, &empty) == -1 ||
+            (i % 2 == 0 && pwrite(fd, got, sizeof got, 0) != (ssize_t) sizeof got) ||
+            lseek(fd, 0, SEEK_SET) != 0 || pthread_create(&th, NULL, wu_run, &a) != 0)
+            break;
+        (void) wu_run(&b);
+        (void) pthread_join(th, NULL);
+        if (pread(fd, got, sizeof got, 0) != (ssize_t) sizeof got)
+            continue;
+        const int x_first = got[0] == 'X';
+        good += a.rc == WU_PAGE && b.rc == WU_PAGE && lseek(fd, 0, SEEK_CUR) == 2 * WU_PAGE &&
+                memcmp(got, x_first ? x : y, WU_PAGE) == 0 &&
+                memcmp(got + WU_PAGE, x_first ? y : x, WU_PAGE) == 0;
+    }
+    snprintf(detail, sizeof detail, "%d of 100 rounds wrote two ranges", good);
+    check(good == 100, "shared_offset two writers get consecutive ranges", detail);
+    (void) pthread_barrier_destroy(&gate);
+    if (fd >= 0)
+        (void) close(fd);
+    (void) shm_unlink(name);
 }
 
 int test_write_undo(void)
@@ -361,6 +545,11 @@ int test_write_undo(void)
     wu_append(fd);
     wu_truncate(fd, src, 0);
     wu_truncate(fd, src, 1);
+    if (wu_size(fd) == WU_PAGE + 1 &&
+        pwrite(fd, src, 2 * WU_PAGE, WU_PAGE) == 2 * WU_PAGE)
+        wu_offset_windows(fd);
+    else
+        test_fail("shared_offset fixture", "three-page object");
     if (view != MAP_FAILED)
         (void) munmap(view, 3 * WU_PAGE);
     (void) close(fd);

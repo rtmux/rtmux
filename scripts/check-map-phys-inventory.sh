@@ -86,7 +86,7 @@ END { exit !(map && cache && clear && unmap && map < cache && cache < clear && c
 fi
 
 if ! awk '
-/^static int mem_read_write\(/ { in_fn = 1; depth = 0; opened = 0 }
+/^static int mem_transfer\(/ { in_fn = 1; depth = 0; opened = 0 }
 in_fn {
     if ($0 ~ /if \(!obp\)/ && !raw) raw = NR
     if ($0 ~ /proc_rlock_adp\(ctp->info.pid\)/ && !lock) lock = NR
