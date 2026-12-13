@@ -263,6 +263,17 @@ def lap_baselines(samples, series, use_max, warm_ms):
     return out
 
 
+def lap_floor_points(samples, series, warm_ms):
+    """[(t_ms, v)] one per lap whose samples all follow the warm-up: the lap's
+    lowest value and when it was taken. The level a spiky series returns to."""
+    by_lap = {}
+    for s in samples:
+        if s["_lap"] and series in s:
+            by_lap.setdefault(s["_lap"], []).append((s["t_ms"], s[series]))
+    return [min(pts, key=lambda p: p[1]) for _, pts in sorted(by_lap.items())
+            if pts[0][0] >= warm_ms]
+
+
 def lap_slope(base):
     """The Theil-Sen slope of [(lap, v)], units a lap."""
     slopes = [(v1 - v0) / (l1 - l0)
@@ -350,9 +361,17 @@ def check_series(samples, row, settings, interval_ms, problems, report):
                         f"the {how} {centre:g}, over the band {band:g}")
     line = (f"{series:32s} level    n={len(post)} {how}={centre:g} max_dev={dev:g}/{band:g}")
     if trend is not None:
-        slope = slope_per_hour(running)
+        # A series with a per-lap minimum check is spiky by design (the suite
+        # spawns bursts that a late sample can catch): a whole-run fit through
+        # every sample then reads where the bursts fell, so it follows the
+        # lap floors, the level the series returns to. Other series fit all.
+        floors = (lap_floor_points(samples, series, warm_ms)
+                  if row["lap"] is not None and row["lap"] >= 0 else [])
+        fit = floors if len(floors) >= 3 else running
+        slope = slope_per_hour(fit)
         if abs(slope) > trend:
-            problems.append(f"{series}: fitted trend {slope:+.1f}/h over {len(running)} samples, "
+            what = "lap floors" if fit is floors else "samples"
+            problems.append(f"{series}: fitted trend {slope:+.1f}/h over {len(fit)} {what}, "
                             f"over the tolerance {trend:g}/h")
         line += f" slope={slope:+.1f}/{trend:g} per h"
     if row["window"] is not None:
@@ -603,6 +622,7 @@ def measure(path, doc, window_min, every_s, warmup_min=None):
         post = [(t, v) for t, v in vals if t >= start]
         fit = [(s["t_ms"], s[name]) for s in samples
                if name in s and s["t_ms"] >= start and in_laps(s)]
+        floors = lap_floor_points(samples, name, start)
         med = statistics.median(v for _, v in post)
         dev = max(abs(v - med) for _, v in post)
         slopes, lap_min, lap_max = [], [], []
@@ -623,6 +643,7 @@ def measure(path, doc, window_min, every_s, warmup_min=None):
         print(f"{name:32s} settled_min={settle / 60000:5.1f} median={med:g} max_dev={dev:g} "
               f"min={min(v for _, v in post)} max={max(v for _, v in post)} "
               f"whole_slope={slope_per_hour(fit):+.1f}/h "
+              f"floor_slope={slope_per_hour(floors) if len(floors) >= 3 else float('nan'):+.1f}/h "
               f"max_window_slope={max(slopes, default=float('nan')):.1f}/h "
               f"windows={len(slopes)}")
         print(f"{'':32s} per-lap slope at the cadence: min "
