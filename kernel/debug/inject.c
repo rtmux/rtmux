@@ -432,6 +432,7 @@ static struct {
     [STALL_RUNMASK_MOVE] = {.pid = -1},
     [STALL_NOTIFY_CLAIM] = {.pid = -1},
     [STALL_SEEN_READY] = {.pid = -1},
+    [STALL_EVENT_COPIED] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -1918,6 +1919,17 @@ void inject_remote_pin_window(const process_t *act_prp, const process_t *srv)
 void inject_attach_publish_window(const process_t *prp)
 {
     inject_stall_once(STALL_ATTACH_PUBLISH, prp, NULL);
+}
+
+/* Called by msg_deliver_event and msg_verify_event of prp once they have copied
+ * the event. An unmap of its page meanwhile waits for this hart's flush, which
+ * the hold keeps off, so flush here as a TLB eviction could: the old
+ * translation would otherwise hide a second read of the page.
+ */
+void inject_event_copied_window(const process_t *prp)
+{
+    if (inject_stall_until(STALL_EVENT_COPIED, prp, NULL, NULL))
+        sfence_vma();
 }
 
 void inject_keydata_window(const process_t *prp)
@@ -4084,6 +4096,9 @@ void kext_debug_inject(void *data)
         break;
     case INJECT_OP_STALL_ATTACH_PUBLISH:
         ret = inject_stall_arm(STALL_ATTACH_PUBLISH, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_EVENT_COPIED:
+        ret = inject_stall_arm(STALL_EVENT_COPIED, arg0, arg1);
         break;
     case INJECT_OP_STALL_KEYDATA:
         ret = inject_stall_arm(STALL_KEYDATA, arg0, arg1);

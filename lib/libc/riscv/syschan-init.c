@@ -192,9 +192,8 @@ void __rtmux_syschan_init(void)
     attr.flags = PTHREAD_CREATE_DETACHED;
 
     /* The first thread this image makes for itself: its exit function becomes
-     * the one the kernel gives a thread created with none (a SIGEV_THREAD
-     * thread, or __thread_create with no attributes), so such a thread
-     * returning ends in pthread_exit.
+     * the one the kernel gives a thread created with none (__thread_create with
+     * no attributes), so such a thread returning ends in pthread_exit.
      */
     attr.exitfunc = __my_thread_exit;
 

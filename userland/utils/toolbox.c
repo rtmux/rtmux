@@ -224,7 +224,8 @@ static const struct toolbox_applet applets[] = {
      "busy-settle-report | rcu-stall-waits HART [reset] | "
      "poison-process PID | poison-status | poison-release | "
      "stall-remote-pin PID MS | remote-pin-seen | stall-keydata PID MS | "
-     "stall-attach-publish PID MS | fail-cred-alloc PID | "
+     "stall-attach-publish PID MS | stall-event-copied PID MS | "
+     "fail-cred-alloc PID | "
      "soul-grow POOL PID | soul-grow-status"},
     {"kill", applet_kill, "kill [-SIG] PID ..."},
     {"login", applet_login, "login [USER]"},
@@ -4198,6 +4199,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_CAP_SWEEP] = "cap-sweep",
             [STALL_REMOTE_END] = "remote-end",
             [STALL_ATTACH_PUBLISH] = "attach-publish",
+            [STALL_EVENT_COPIED] = "event-copied",
             [STALL_ARM] = "arm",
             [STALL_NETCON_READY] = "netcon-ready",
             [INJECT_SITE_TURNSTILE] = "turnstile",
@@ -4947,6 +4949,13 @@ static int applet_inject(int argc, char **argv)
             pid == 0)
             return 2;
         rc = inject_call(INJECT_OP_STALL_ATTACH_PUBLISH, pid, ms);
+    } else if (argc == 4 && !strcmp(argv[1], "stall-event-copied")) {
+        uint64_t pid, ms;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms) ||
+            pid == 0)
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_EVENT_COPIED, pid, ms);
     } else if (argc == 4 && !strcmp(argv[1], "stall-keydata")) {
         uint64_t pid, ms;
 

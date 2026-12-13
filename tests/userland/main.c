@@ -2190,6 +2190,12 @@ int main(int argc, char *argv[])
             test_skip("conn_teardown_window", "two harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--event-window")) {
+        printf("[event_window]\n");
+        if (event_window() == TC_EXIT_SKIP)
+            test_skip("event_window", "three harts and fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--timer-exit-scan")) {
         timer_exit_scan();
         return finish(1);

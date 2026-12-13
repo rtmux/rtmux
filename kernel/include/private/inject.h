@@ -941,6 +941,13 @@ enum {
  */
 #define INJECT_OP_STALL_THREAD_CONT 207
 
+/* STALL_EVENT_COPIED(pid, ms): the next msg_deliver_event or msg_verify_event
+ * by a thread of process pid holds once it has copied the caller's event,
+ * before it looks up the rcvid, so a sibling can change or unmap the event
+ * meanwhile. The hold ends with a flush of its hart's TLB.
+ */
+#define INJECT_OP_STALL_EVENT_COPIED 255
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -1001,6 +1008,7 @@ enum inject_site {
     STALL_REMOTE_END,
     STALL_NOTIFY_CLAIM,
     STALL_SEEN_READY,
+    STALL_EVENT_COPIED,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

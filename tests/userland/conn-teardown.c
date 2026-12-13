@@ -24,7 +24,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/rtmux-core.h>
+#include <sys/siginfo.h>
 
 #include "test.h"
 
@@ -162,6 +164,171 @@ out:
         (void) __connect_detach((uint64_t) coid);
     if (t.chid != -1)
         (void) channel_destroy(t.chid);
+    (void) test_pin_mask(~0U);
+    return 0;
+}
+
+/* --event-window: msg_deliver_event and msg_verify_event use the event they
+ * copied on entry.
+ *
+ * Each call names an rcvid of a live client with no thread at its index. Only
+ * the event's type then says whether the client's first thread stands in for it
+ * (SIGEV_UNBLOCK names one thread and gets ESRCH). A CONFIG_DEBUG_INJECT kernel
+ * holds the call once it has copied the event (STALL_EVENT_COPIED), and this
+ * thread changes the event inside the hold or has a second thread unmap it: a
+ * kernel that read the type again took the changed one, or faulted on the
+ * unmapped page. The unmap takes the page's table entry out at once but returns
+ * only when the held hart has flushed its TLB, after the hold, so the entry is
+ * what is waited for (/bin/inject pte-probe).
+ * Return value: TC_EXIT_SKIP without three harts and fault injection, else 0.
+ */
+#define EVENT_WINDOW_HOLD_MS 8000
+#define EVENT_WINDOW_NO_THREAD 0x7000 /* an index past any thread of ours */
+
+struct event_call {
+    const struct sigevent *ev;
+    int rcvid;
+    bool deliver;
+    int rc, err;
+    atomic_int unpinned;
+};
+
+static void *event_caller(void *arg)
+{
+    struct event_call *c = arg;
+
+    if (test_pin_mask(CONN_TEARDOWN_HELD_MASK) != 0)
+        atomic_store(&c->unpinned, 1);
+    errno = 0;
+    c->rc = c->deliver ? msg_deliver_event(c->rcvid, c->ev)
+                       : msg_verify_event(c->rcvid, c->ev);
+    c->err = c->rc == -1 ? errno : 0;
+    return NULL;
+}
+
+struct event_page {
+    void *va;
+    size_t len;
+    int rc;
+};
+
+static void *event_unmapper(void *arg)
+{
+    struct event_page *p = arg;
+
+    p->rc = munmap(p->va, p->len);
+    return NULL;
+}
+
+/* Wait for pid's page table to have no entry for va, until the hold runs out. */
+static bool event_page_gone(struct inject_serve *srv,
+                            const void *va,
+                            const struct timespec *armed)
+{
+    while (ms_since(armed) < EVENT_WINDOW_HOLD_MS) {
+        if (inject_serve_cmd(srv, "pte-probe %d %#lx", (int) getpid(),
+                             (unsigned long) (uintptr_t) va) == 0)
+            return true;
+        (void) sched_yield();
+    }
+    return false;
+}
+
+static void event_window_case(struct inject_serve *srv,
+                              int rcvid,
+                              bool deliver,
+                              bool unmap)
+{
+    struct event_call c = {.rcvid = rcvid, .deliver = deliver, .rc = -2};
+    size_t len = (size_t) sysconf(_SC_PAGESIZE);
+    char name[112], detail[160];
+    struct timespec armed;
+    struct sigevent *ev;
+    bool held, done = false, inside;
+    struct event_page page = {.len = len, .rc = -1};
+    bool unmapping = false;
+    pthread_t t, u;
+
+    snprintf(name, sizeof name, "%s uses the event it copied (%s)",
+             deliver ? "msg_deliver_event" : "msg_verify_event",
+             unmap ? "unmapped since" : "changed since");
+    ev = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (ev == MAP_FAILED) {
+        test_fail(name, "mmap failed");
+        return;
+    }
+    ev->sigev_notify = unmap ? SIGEV_UNBLOCK : SIGEV_NONE;
+    c.ev = ev;
+    (void) clock_gettime(CLOCK_MONOTONIC, &armed);
+    if (inject_serve_cmd(srv, "stall-event-copied %d %d", (int) getpid(),
+                         EVENT_WINDOW_HOLD_MS) != 0 ||
+        pthread_create(&t, NULL, event_caller, &c) != 0) {
+        test_fail(name, "arm or pthread_create failed");
+        (void) munmap(ev, len);
+        return;
+    }
+    held = inject_serve_cmd(srv, "site-wait event-copied") == 0;
+    if (held) {
+        if (unmap) {
+            page.va = ev;
+            unmapping = pthread_create(&u, NULL, event_unmapper, &page) == 0;
+            done = unmapping && event_page_gone(srv, ev, &armed);
+        } else {
+            ev->sigev_notify = SIGEV_UNBLOCK;
+            done = true;
+        }
+    }
+    /* Still inside the hold, or the event changed too late to matter. */
+    inside = ms_since(&armed) < EVENT_WINDOW_HOLD_MS;
+    (void) inject_serve_cmd(srv, "site-release event-copied");
+    (void) pthread_join(t, NULL);
+    if (unmapping)
+        (void) pthread_join(u, NULL);
+    snprintf(detail, sizeof detail,
+             "hold taken %d, pinned %d, event %s %d inside the hold %d; rc=%d "
+             "errno=%d",
+             held, !atomic_load(&c.unpinned), unmap ? "unmapped" : "changed",
+             done, inside, c.rc, c.err);
+    printf("  INFO  event window: %s\n", detail);
+    check(held && done && inside && !atomic_load(&c.unpinned) &&
+              (unmap ? c.rc == -1 && c.err == ESRCH : c.rc == 0),
+          name, detail);
+    if (page.rc != 0)
+        (void) munmap(ev, len);
+}
+
+int event_window(void)
+{
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    struct _server_info si = {0};
+    int chid = -1, coid = -1, rcvid;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 3 ||
+        inject_run("alloc-status", NULL, NULL) != 0)
+        return TC_EXIT_SKIP;
+    if (inject_serve_start(&srv) != 0) {
+        test_fail("event window fixture", "the inject helper did not start");
+        return 0;
+    }
+    if (test_pin_mask(~CONN_TEARDOWN_HELD_MASK) != 0 ||
+        !test_chan_open(0, &chid, &coid) ||
+        connect_server_info(0, (uint64_t) coid, &si) != coid) {
+        test_fail("event window fixture", strerror(errno));
+        goto out;
+    }
+    rcvid = EVENT_WINDOW_NO_THREAD << 16 |
+            (int) ((unsigned) si.scoid & ~RTMUX_SIDE_CHANNEL);
+    for (int deliver = 0; deliver < 2; deliver++)
+        event_window_case(&srv, rcvid, deliver != 0, false);
+    for (int deliver = 0; deliver < 2; deliver++)
+        event_window_case(&srv, rcvid, deliver != 0, true);
+out:
+    inject_serve_stop(&srv);
+    (void) inject_run("stall-event-copied", "2147483647", "1"); /* disarm */
+    if (coid != -1)
+        (void) __connect_detach((uint64_t) coid);
+    if (chid != -1)
+        (void) channel_destroy(chid);
     (void) test_pin_mask(~0U);
     return 0;
 }

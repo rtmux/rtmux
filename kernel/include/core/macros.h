@@ -1153,7 +1153,6 @@ void xfer_handler_check_exit(void);
 
 /* Flag options for lifecycle.c::thread_create() */
 #define THREAD_CREATE_BLOCK_FLAG 0x00000001
-#define THREAD_CREATE_CRITICAL_FLAG 0x00000002
 
 /* Inline time snapshot */
 

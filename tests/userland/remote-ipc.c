@@ -133,6 +133,7 @@ struct ri_call {
 enum {
     RI_RECEIVE,
     RI_READ,
+    RI_DELIVER, /* ri_event */
     RI_REPLY,
     RI_ERROR,
     RI_NOTIFY,
@@ -142,6 +143,8 @@ enum {
     RI_DESTROY_PINNED, /* on the hand-off test's hart for the destroy */
     RI_SERVE_PINNED    /* there too: receive one send and reply to it */
 };
+
+static struct sigevent ri_event;
 
 static void *ri_call_run(void *raw)
 {
@@ -155,6 +158,9 @@ static void *ri_call_run(void *raw)
         break;
     case RI_READ:
         c->rc = msg_read(c->id, c->buf, sizeof c->buf, 0);
+        break;
+    case RI_DELIVER:
+        c->rc = msg_deliver_event(c->id, &ri_event);
         break;
     case RI_REPLY:
         c->rc = msg_reply(c->id, 0, ok, sizeof ok);
@@ -479,6 +485,59 @@ static const char *const ri_sites[] = {
     "msg_info: a virtual thread's receive info",
 };
 
+/* An event delivered to virtual thread rcvid goes to the service as the caller
+ * gave it: the caller's copy changes while the call is held, once the kernel
+ * has copied it and before it forwards it (STALL_EVENT_COPIED).
+ */
+static void ri_deliver_event(int svc, int rcvid, const char *pid)
+{
+    static const char *const name =
+        "remote_ipc forwards the event that was copied";
+    static struct ri_call deliver;
+    struct inject_serve serve = {.pid = -1, .to = -1, .from = -1};
+    struct _notification n = {0};
+    struct _msg_info info;
+    struct sigevent got;
+    struct timespec armed;
+    bool held, inside, ended;
+    char detail[160];
+    pthread_t t;
+    int count;
+
+    memset(&ri_event, 0, sizeof ri_event);
+    memset(&got, 0, sizeof got);
+    SIGEV_NOTIFICATION_INIT(&ri_event, 1, 10, 1, 1111);
+    if (inject_serve_start(&serve) != 0) {
+        test_fail(name, "the inject helper did not start");
+        return;
+    }
+    (void) clock_gettime(CLOCK_MONOTONIC, &armed);
+    if (inject_serve_cmd(&serve, "stall-event-copied %s 5000", pid) != 0 ||
+        !ri_call_start(&t, &deliver, RI_DELIVER, rcvid)) {
+        test_fail(name, "arm or pthread_create failed");
+        inject_serve_stop(&serve);
+        (void) inject_run("stall-event-copied", "2147483647", "1");
+        return;
+    }
+    held = inject_serve_cmd(&serve, "site-wait event-copied") == 0;
+    ri_event.sigev_value.sival_int = 2222;
+    inside = ms_since(&armed) < 5000;
+    (void) inject_serve_cmd(&serve, "site-release event-copied");
+    count = ri_service_receive(svc, (char *) &got, sizeof got, &n, &info);
+    ended = ri_call_end(t, &deliver, 5000);
+    inject_serve_stop(&serve);
+    snprintf(detail, sizeof detail,
+             "hold taken %d, changed inside it %d, service code=%d read=%d "
+             "value=%d; deliver %s rc=%d errno=%d",
+             held, inside, n.code, count, got.sigev_value.sival_int,
+             ended ? "returned" : "did not return", ended ? deliver.rc : 0,
+             ended ? deliver.err : 0);
+    check(held && inside && n.code == __KSYS_MSG_DELIVER_EVENT &&
+              count == (int) sizeof got && got.sigev_value.sival_int == 1111 &&
+              ended && deliver.rc == 0,
+          name, detail);
+}
+
 /* The paths a remote client's requests take, all in this process: svc is the
  * service channel, coid a plain connection to it. A second channel stands
  * for a local server; the service's network connection to it carries
@@ -601,6 +660,9 @@ static void ri_vthread_paths(int svc, int coid, const char *pid, bool ordinary)
                   memcmp(read.buf, "ok", 2) == 0,
               "remote_ipc forwarded read destination capacity", detail);
     }
+
+    if (!ordinary && rcv5 > 0)
+        ri_deliver_event(svc, rcv5, pid);
 
     /* The local server's reply and error go to the service, which reads the
      * reply's bytes and answers each.

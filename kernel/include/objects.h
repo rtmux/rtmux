@@ -832,7 +832,6 @@ typedef struct thread_entry { /* Also used for vthread_entry */
             const struct _thread_attr *attr;
             void (*exitfunc)(void *status);
             const struct _thread_attr *real_attr;
-            int not_sigev_thread;
 
             /* The creator lent its priority for the wait in thread_create;
              * thread_specret ends the loan once it has woken the creator.

@@ -109,7 +109,6 @@ int kdecl ksys_thread_create(thread_t *act,
         goto out;
     }
 
-    event.sigev_notify_attributes = NULL;
     event.sigev_notify_function = kap->func;
     event.sigev_value.sival_ptr = kap->arg;
 
