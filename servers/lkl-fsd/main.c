@@ -585,6 +585,8 @@ static int lklfs_readlink(ioserv_context_t *ctp,
         return EINVAL;
     if (!rtmux_lkl_connect_path_ok((size_t) ctp->size, &msg->connect))
         return EINVAL;
+    if (ioserv_msg_room(ctp) <= sizeof msg->link_reply)
+        return EMSGSIZE;
     room = ioserv_msg_room(ctp) - sizeof msg->link_reply;
     /* A client takes no longer target than PATH_MAX; ext4 stores longer. */
     if (room > PATH_MAX + 1)

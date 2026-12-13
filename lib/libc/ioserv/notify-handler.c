@@ -54,6 +54,8 @@ int _ioserv_notify_handler(ioserv_context_t *ctp, ioserv_msg_t *msg_in)
     offset_last = 0;
 
     msg = &msg_in->notify;
+    if (ioserv_msg_room(ctp) < sizeof(msg->i))
+        return EMSGSIZE;
     if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF)
         ENDIAN_SWAPNOTIFY(&msg->i);
 
@@ -67,6 +69,8 @@ int _ioserv_notify_handler(ioserv_context_t *ctp, ioserv_msg_t *msg_in)
     cando_each =
         (int) ((ioserv_msg_room(ctp) - sizeof(msg->i)) / sizeof(struct pollfd));
     todo = msg->i.nfds - offset_fd;
+    if (!cando_each && todo > 0)
+        return EMSGSIZE;
 
     cando_upto = cando_each;
     offset_cur = offset_fd;

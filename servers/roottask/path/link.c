@@ -133,7 +133,7 @@ static int path_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *vocb)
 {
     path_object_t *obp = (path_object_t *) vocb;
     char *path;
-    int size;
+    size_t size;
     size_t pathmax;
     int len;
     node_t *node, *prev;
@@ -142,11 +142,14 @@ static int path_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *vocb)
         return ENOSYS;
     }
 
-    if ((size = (int) (ioserv_msg_room(ctp) - sizeof msg->o)) < 0) {
+    if (msg->i.path_len < 0) {
+        return EINVAL;
+    }
+    if (ioserv_msg_room(ctp) < sizeof msg->o) {
         return EMSGSIZE;
     }
-    size = min(size, msg->i.path_len);
-    pathmax = (unsigned) size;
+    size = min(ioserv_msg_room(ctp) - sizeof msg->o, (size_t) msg->i.path_len);
+    pathmax = size;
 
     memset(&msg->o, 0x00, sizeof msg->o);
     path = (char *) (&msg->o + 1);
@@ -181,7 +184,7 @@ static int path_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *vocb)
     }
 
     _IO_SET_FDINFO_LEN(ctp, len);
-    return IOSERV_PTR(ctp, &msg->o, sizeof msg->o + (unsigned) min(size, len));
+    return IOSERV_PTR(ctp, &msg->o, sizeof msg->o + min(size, (size_t) len));
 }
 
 static const ioserv_ops_t link_io_funcs = {
