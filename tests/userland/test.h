@@ -161,6 +161,10 @@ long ms_since(const struct timespec *start);
  * arming process.
  */
 int test_window_arm(unsigned where, unsigned ms);
+/* Whether roottask reached window where, armed with test_window_arm, within
+ * tries looks 5 ms apart.
+ */
+bool test_window_held(unsigned where, int tries);
 /* Send _PROC_JOBCTL_DEBUG (arg, arg2) to roottask: EOK or the errno. */
 int test_jobctl_debug(unsigned arg, int arg2);
 void test_receive_within(uint64_t ns);
@@ -266,6 +270,7 @@ void test_sticky_open_errors(void);
 int test_write_undo_touch(void);
 int test_write_undo(void);
 void test_shared_offset(void);
+void test_failed_shared_map(void);
 int test_sticky_cleaner_window(void);
 void test_memcap_contend(void);
 int sticky_reload_child(const char *what);

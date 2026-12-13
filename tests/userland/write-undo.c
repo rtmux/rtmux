@@ -24,6 +24,10 @@
  * at it are one step. Two threads that write through one descriptor land on
  * consecutive ranges, 100 times over. The same windows hold a first operation
  * inside its transfer while a second one starts on the descriptor.
+ *
+ * test_failed_shared_map: a shared anonymous mapping that cannot be made frees
+ * the object made for it once. Only a CONFIG_DEBUG_INJECT roottask tells: it
+ * marks a freed object and stops when one is released again.
  */
 
 #include <devctl.h>
@@ -105,12 +109,7 @@ static void *wu_run(void *raw)
 
 static int wu_held(unsigned where)
 {
-    for (int i = 0; i < 200; i++) {
-        if (test_window_arm(PGRP_WINDOW_ACTIVE, where))
-            return 1;
-        sleep_ms(5);
-    }
-    return 0;
+    return test_window_held(where, 200);
 }
 
 static long long wu_size(int fd)
@@ -330,20 +329,25 @@ static int wu_pair(unsigned window,
 {
     pthread_t a, b;
     int waited = 0;
+    bool started;
 
-    if (!test_window_arm(window, WU_HOLD_MS) ||
-        pthread_create(&a, NULL, wu_run, first) != 0)
-        return 0;
-    if (wu_held(window) && pthread_create(&b, NULL, wu_run, second) == 0) {
+    started = test_window_arm(window, WU_HOLD_MS) &&
+              pthread_create(&a, NULL, wu_run, first) == 0;
+    if (started && wu_held(window) &&
+        pthread_create(&b, NULL, wu_run, second) == 0) {
         sleep_ms(100);
         waited = !atomic_load(&second->done) &&
                  test_window_arm(PGRP_WINDOW_ACTIVE, window);
         if (unmap)
             (void) munmap(unmap, WU_PAGE);
+        unmap = NULL;
         (void) pthread_join(b, NULL);
     }
-    (void) pthread_join(a, NULL);
+    if (started)
+        (void) pthread_join(a, NULL);
     (void) test_window_arm(PGRP_WINDOW_NONE, 0);
+    if (unmap) /* the pair did not run: the page goes all the same */
+        (void) munmap(unmap, WU_PAGE);
     return waited;
 }
 
@@ -423,6 +427,36 @@ static void wu_offset_windows(int fd)
     check(waited && w1.rc == -1 && w1.err == EFAULT && w2.rc == WU_PAGE &&
               lseek(fd, 0, SEEK_CUR) == size + WU_PAGE && memcmp(got, x, WU_PAGE) == 0,
           "shared_offset a failed write leaves no gap", detail);
+}
+
+void test_failed_shared_map(void)
+{
+    const int rw = PROT_READ | PROT_WRITE, flags = MAP_SHARED | MAP_ANON;
+    void *outside = (void *) 0x3000000000UL; /* past the user address space */
+    char detail[128];
+    int err = 0, good = 0;
+
+    for (int i = 0; i < 64; i++) {
+        char *a, *b;
+
+        errno = 0;
+        if (mmap(outside, WU_PAGE, rw, flags | MAP_FIXED, NOFD, 0) != MAP_FAILED)
+            break;
+        err = errno;
+        a = mmap(NULL, WU_PAGE, rw, flags, NOFD, 0);
+        b = mmap(NULL, WU_PAGE, rw, flags, NOFD, 0);
+        if (a != MAP_FAILED && b != MAP_FAILED) {
+            *(volatile char *) a = 'a';
+            *(volatile char *) b = 'b';
+            good += err == EINVAL && *(volatile char *) a == 'a';
+        }
+        if (a != MAP_FAILED)
+            (void) munmap(a, WU_PAGE);
+        if (b != MAP_FAILED)
+            (void) munmap(b, WU_PAGE);
+    }
+    snprintf(detail, sizeof detail, "%d of 64 rounds, errno %d", good, err);
+    check(good == 64, "failed_shared_map frees its object once", detail);
 }
 
 void test_shared_offset(void)

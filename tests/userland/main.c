@@ -2313,6 +2313,7 @@ int main(int argc, char *argv[])
         return test_write_undo_touch();
     if (argc == 2 && !strcmp(argv[1], "--write-undo")) {
         printf("[write_undo]\n");
+        test_failed_shared_map();
         if (test_write_undo() == TC_EXIT_SKIP)
             test_skip("write_undo", "no write window in this roottask");
         return finish(1);

@@ -373,6 +373,7 @@ if test "$rtmux_run" = "debug-inject"; then
     stage suite --pte-partial-map
     # A write that would grow its object and fails must leave the published
     # size alone, held before its copy or failed at its reserve or its copy.
+    # First, shared mappings that fail: each object is released once.
     stage suite --write-undo
     # A request that reaches the mapped-file cleaner after its pass walked
     # the list must get a pass of its own, not wait for the stale timer.
