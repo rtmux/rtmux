@@ -2,7 +2,8 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Exercise the real libc allocator over the real roottask heap with bounded,
- * successful 248-byte allocations. This is a host behavior control; the RV64
+ * successful 248-byte allocations, the largest request that fits the 256-byte
+ * allocator block an fd object uses. This is a host behavior control; the RV64
  * ELF layout is checked separately and this is not an occupancy measurement.
  */
 #include <stdint.h>

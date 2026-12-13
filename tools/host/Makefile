@@ -38,7 +38,7 @@ PROGS = $(BUILD_BASE)/mkasmoff $(BUILD_BASE)/mkromfs $(BUILD_BASE)/treeromfs \
         $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
         $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
         $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
-        $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test \
+        $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test $(BUILD_BASE)/page-merge-test \
         $(BUILD_BASE)/strftime-test $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/tz-test \
         $(BUILD_BASE)/malloc-stats-test $(BUILD_BASE)/pci-args-test \
         $(BUILD_BASE)/libc-algorithms-test $(BUILD_BASE)/pgrp-table-test $(BUILD_BASE)/process-slot-test \
@@ -526,6 +526,14 @@ $(BUILD_BASE)/sv39-poison-test: $(TEST_DIR)/test-sv39-poison.c \
 	$(Q)$(HOST_CC) -I../../arch/riscv/include -iquote ../../internal/include $(HOST_CFLAGS) -o $@ \
 	    $(TEST_DIR)/test-sv39-poison.c
 
+# New bytes merged into a page that is being stored to (kext_kpage_merge).
+$(BUILD_BASE)/page-merge-test: $(TEST_DIR)/test-page-merge.c \
+                              ../../kernel/include/page-merge.h
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) $(HOST_CPPFLAGS) $(HOST_CFLAGS) -pthread -o $@ \
+	    $(TEST_DIR)/test-page-merge.c
+
 $(BUILD_BASE)/ldso-hash-test: $(TEST_DIR)/test-ldso-hash.c ../../lib/ldso/hash.c \
                               ../../lib/ldso/hash.h
 	@mkdir -p $(@D)
@@ -576,7 +584,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
             $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
             $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
             $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
-            $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test \
+            $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test $(BUILD_BASE)/page-merge-test \
             $(BUILD_BASE)/nvme-flush-test $(BUILD_BASE)/lkl-blk-flush-test \
             $(BUILD_BASE)/strftime-test $(BUILD_BASE)/strftime-asan-test \
             $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/libc-algorithms-test \
@@ -623,6 +631,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/sv39-lookup-test
 	$(Q)$(BUILD_BASE)/sv39-manip-test
 	$(Q)$(BUILD_BASE)/sv39-poison-test
+	$(Q)$(BUILD_BASE)/page-merge-test
 	$(Q)$(BUILD_BASE)/strftime-test
 	$(Q)$(BUILD_BASE)/strftime-asan-test
 	$(Q)$(BUILD_BASE)/sh-scan-test

@@ -179,6 +179,9 @@ int as_mprotect(pid_t pid,
             mm->mmap_flags =
                 (mm->mmap_flags & ~(unsigned) PROT_MASK) | (unsigned) prot;
             if (old != prot || needs_private_copy(mm)) {
+                /* Asked now: a private copy may free the object. */
+                bool file = obp->hdr.type == OBJECT_MEM_FD;
+
                 if (needs_private_copy(mm)) {
                     /* No pte_prot to report a load deferral: the icache sync
                      * below is owed here.
@@ -211,6 +214,14 @@ int as_mprotect(pid_t pid,
                     }
                 }
                 if ((old & PROT_WRITE) && (prot & PROT_EXEC)) {
+                    cache_flags |= MS_INVALIDATE_ICACHE;
+                }
+
+                /* A reload of a changed file writes into its pages in place and
+                 * syncs only while a mapping can be executed (refresh in
+                 * msync.c): one that becomes executable later does it here.
+                 */
+                if (file && !(old & PROT_EXEC) && (prot & PROT_EXEC)) {
                     cache_flags |= MS_INVALIDATE_ICACHE;
                 }
 

@@ -83,7 +83,7 @@ int proc_pgrp_window_arm(unsigned where, unsigned ms, pid_t caller)
                    : EAGAIN;
     }
     if ((where > PGRP_WINDOW_IO_SIZED && where != PGRP_WINDOW_FDMEM_RELOCK &&
-         where != PGRP_WINDOW_MSYNC_PAGE) ||
+         where != PGRP_WINDOW_MSYNC_PAGE && where != PGRP_WINDOW_MSYNC_MERGE) ||
         where == PGRP_DEBUG_EXIT_UNMAP || where == PGRP_DEBUG_WRITE_FAIL ||
         ms > 5000)
         return EINVAL;

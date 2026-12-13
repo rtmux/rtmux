@@ -353,6 +353,7 @@ int proc_exec_swap(ioserv_context_t *ctp, struct loader_context *lcp)
         lcp->ctx.rcvid = -1;
         exec_kill_process(pid);
         exec_retire_shell(shell);
+        vm_grow_drain(NULL);
         return IOSERV_NOREPLY;
     }
 
@@ -363,5 +364,10 @@ int proc_exec_swap(ioserv_context_t *ctp, struct loader_context *lcp)
     lcp->ctx.rcvid = -1;
     exec_retire_shell(shell);
     msg_error(crcvid, EOK);
+
+    /* The old image's unmap may have found a file grown that others map. The
+     * new image does not wait for their pages.
+     */
+    vm_grow_drain(NULL);
     return IOSERV_NOREPLY;
 }

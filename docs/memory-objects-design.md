@@ -61,24 +61,26 @@ takes only the stores made through it).
 `mprotect()` keeps the bit across the change of a shared file mapping's entries
 (a compare-and-swap that carries it), so a store made at any point of the
 change is still seen. A later `mmap()`
-that finds the file's mtime changed, which otherwise reloads the object's
-content, leaves it alone while a page holds a store.
+that finds the file's mtime changed reads the file again into the cached pages,
+in place under their mappings, and passes over a page that holds a store.
 
 A cached page holds the file's bytes below the size roottask last took and, past
 it, zeros and what mappings have stored there since. A new size, from the
 `fstat()` each write-back makes after it has collected the stores, or from an
-`mmap()`, is taken under the object lock: a shrink zeros what the cached pages
-hold of the lost part (except in a page with an uncollected store: that one is
-left for a later write-back; a size an `mmap()` asked for before a collection
-that found a store is not taken), and a
+`mmap()`, is asked for and taken under the object lock (an `mmap()` that
+learned another size before it had the lock asks again): a shrink zeros what the cached pages
+hold of the lost part, stores included, and a
 growth reads the file's new bytes into the cached pages (in steps of at most
 16 pages under the object lock, which is held through all of them, each read
-of 256 bytes waiting up to a second for the server; a page takes the file's bytes only once all its
+of 256 bytes waiting up to a second for the server, and each page, like each
+`fstat()` for the size, up to 5 seconds in all before the call fails with
+`ETIMEDOUT`; a page takes the file's bytes only once all its
 new ones are in, and the size follows it. When the file gives fewer than it
 claimed, one `fstat()` asks for its size again and the growth goes on to a
 changed one; otherwise the call fails with `EIO`, with the size at the end of
 the last page done). What the last page holds past the size is zeroed with each size
-taken, with the same exception. The write-back of `munmap()` and exit has no
+taken, except in a page with an uncollected store, which is left for a later
+write-back. The write-back of `munmap()` and exit has no
 caller to
 stop it, and waits on the file's server as any write to it does. A page with a
 store takes the file's bytes where the page holds zeros: an append to the
@@ -87,7 +89,7 @@ where it is not zero, so a store and an append that fall on the same byte
 leave the store, and a store of a zero over an appended byte is lost
 (docs/shared-file-dirty-tracking.md says why the two cannot be told apart). The
 write-back writes nothing past the size it took. When the file's server gives
-no size (the `fstat()` fails, its answer cannot be taken, or a shrink it
+no size (the `fstat()` fails or is not answered in time, its answer cannot be taken, or a shrink it
 reports cannot be applied), `msync()` writes nothing and returns the error (a
 failed collection's first): the pages stay modified for a later write-back, and
 a store past the size is discarded with its page only when the size was
@@ -96,7 +98,9 @@ extend a file another writer has truncated. A
 truncation, or a write to the file, that lands after the size is taken is not
 seen: the page's write overwrites it, as any `write()` under a resident
 page. An external truncation does not turn later accesses through existing
-mappings into `SIGBUS`.
+mappings into `SIGBUS`. A page that was past the end of the file when it was
+mapped is `SIGBUS` until one of these calls finds that the file has grown over
+it, and is then mapped in every mapping of the file.
 
 A write-back that cannot map a modified page, or whose write fails, goes on with
 the other pages and makes `msync()` fail with the first error (`ENOSPC` for a
@@ -106,7 +110,7 @@ and unmap anyway. The page then stays modified in the file's memory object,
 where a write-back through any mapping of it writes it, a read-only one
 included, over what another writer has put there with `write()` meanwhile. With
 no mapping left, a later `mmap()` that finds the file changed
-leaves it alone. It is lost if the object is discarded first: roottask keeps an
+drops the other pages and leaves this one alone. It is lost if the object is discarded first: roottask keeps an
 unmapped file's object only until its cleaner reaps it. When it frees an
 object that lost pages this way, the cleaner logs one summary line for the
 object (device, inode, number of pages, first offset), rate-limited.

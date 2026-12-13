@@ -25,6 +25,7 @@ the exact configuration of that run.
 | Message round trip | under 100 us same CPU, under 250 us cross CPU | send/receive/reply benchmark | qemu-only PB-TIMER-RDTIME | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
 | Periodic task lateness under abuse | 20 ms QEMU functional budget, no miss in 10 000 periods; hardware budget open (1 000 000 periods on a named board) | periodic task lateness under abuse blocks below (`make check-rt-abuse`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET | observation-only: guest-time lateness under abuse, non-blocking lane |
 | Periodic task lateness over a soak | 115 ms QEMU functional threshold on one hart, no miss over the soak (not a 1 ms real-time claim: the period is 1 ms, the threshold bounds the emulator; the soak reports p50/p99/max and the longest late run) | periodic task lateness over a soak block below (`make check-soak`, `make check-laps LAPS_MODE=soak LAPS=8`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET | observation-only: guest-time soak on the instruction-count clock, whole-run lateness rather than one path's count, nightly |
+| Merge into a live cached page (`KPAGE_MERGE`) | one 4 KiB page per call; a pending preemption waits for at most one piece of 256 bytes (64 compare-and-swaps), and interrupts are off around one attempt of one compare-and-swap at a time; a thread that stores to the same word without a pause can make them fail, and roottask gives up after 1000 calls in a row that changed nothing (a growth fails with `EAGAIN`, a zeroing leaves the rest of the page) | bound by construction (`kernel/ext/as-memcpy.c`, `scripts/preempt-inventory.txt`); no time sample in any lane: the interrupts-off counter of `rt-check-instr` times spin-lock holds and the trap and idle-exit windows that open it themselves, and the call is in neither | qemu-only PB-TIMER-RDTIME | observation-only: a bound by construction, not a time |
 | LKL request round trip | under 2 ms on QEMU baseline | `lkl-measure` and traced `lkl-fsd`/`lkl-netd` QEMU rows; FU740 rows required before hardware claims | qemu-only PB-TIMER-RDTIME, PB-DMA-COHERENT | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
 | Null kernel call instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Null kernel call instruction count |
 | Same-priority yield round trip instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Yield round trip instruction count |
@@ -5290,7 +5291,7 @@ The [mutex ownership evidence contract](fdmem-ownership-evidence.md) defines
 the coverage and validity needed for complete ownership measurements.
 
 For the current RV64 layout and the default 2 MiB roottask heap, each indexed fd
-object, including a zombie, requests 248 bytes and occupies a 256-byte block
+object, including a zombie, requests 240 bytes and occupies a 256-byte block
 including its 8-byte header. The ordinary build asserts only that this object is
 at most 255 bytes. `make check-fdmem-bound` additionally checks the built RV64
 ELF's object/header sizes, arena size and large-allocation threshold, and runs a
@@ -5608,11 +5609,11 @@ discarded; extra work on the path raises the lowest count itself and fails the
 baseline. The lowest count is the warm path: work that runs in only some
 samples, with warm-up and state otherwise the same, is not seen, and a row that
 needs that is not gated here. A row with fewer than ten agreeing samples fails
-the run and prints all forty. The counter reads instructions on QEMU 11.0.2 and 2^shift times that
+the run and prints all forty. The counter reads instructions on QEMU 11.0 and 2^shift times that
 on QEMU 8.2.2 (the empty bracket costs 1 or 2 at shift 1); calibration finds
 which, accepts only those, and every count is in instructions, the same on both.
-A row whose `target` names 11.0.0 alone was recorded there and not counted again on
-the other two.
+A row whose `target` names 11.0.0 was recorded there, and CI checks it on
+8.2.2.
 The rows below are the segments gated so far:
 
 - null kernel call: the `ecall` of slot 0 through trap entry, dispatch and

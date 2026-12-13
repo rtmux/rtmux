@@ -371,9 +371,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # must an unlink that lands between a request's open and its stat, nor a
     # detach that frees the object an open is working on.
     stage suite --ns-open-deferral
-    # A MAP that meets a superpage half way must report its progress, so the
-    # pages it already mapped are unmapped, and must leave no page behind.
-    stage suite --pte-partial-map
+    # --pte-partial-map is not run here: the pte-partial mode runs it on a
+    # kernel with the same fault injection and four harts, and running it
+    # here too took this mode past its time limit.
     # A write that would grow its object and fails must leave the published
     # size alone, held before its copy or failed at its reserve or its copy.
     # First, shared mappings that fail: each object is released once.

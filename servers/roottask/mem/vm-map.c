@@ -394,10 +394,10 @@ int vm_map(ioserv_context_t *ctp,
         if (status != EOK)
             return status;
 
-        /* A growth of the object, such as the sticky-file reload in vm_open_fd,
-         * counts in grow_busy until its mappings are made, which needs the
-         * object lock still held here. Hand it to the caller to wait for once
-         * its locks are dropped.
+        /* A growth of the object, such as a file found to have grown, counts in
+         * grow_busy until its mappings are made, which needs the object lock
+         * still held here. Hand it to the caller to wait for once its locks are
+         * dropped.
          */
         if (object &&
             __atomic_load_n(&object->mem.mm.grow_busy, __ATOMIC_ACQUIRE))

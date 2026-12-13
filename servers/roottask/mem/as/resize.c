@@ -36,16 +36,67 @@ static int span_vaddrs(const struct mm_map *mm,
 }
 
 
+/* Map [start, end], pages of a shared file mapping, one region of a page table
+ * at a time, so that no failure has entries of an earlier region to take back,
+ * which a process may have stored through. In a region that cannot be mapped
+ * whole the pages go one by one: a page the file's server does not give stays
+ * marked, and the others do not stay with it. The first page that takes too
+ * long (or the end of the process) ends it, as the server would hold up every
+ * other one as long, and so do GROWN_BAD_RUN pages in a row that fail: a server
+ * that answers every read with an error would be asked for each page of the
+ * growth, with the locks held.
+ *
+ * Return value: ETIMEDOUT if the server is not to be asked again, else EOK.
+ */
+#define GROWN_BAD_RUN 16
+static int map_file_pages(struct mm_map **mmp,
+                          uintptr_t start,
+                          uintptr_t end,
+                          unsigned flags)
+{
+    uintptr_t last;
+    unsigned bad = 0; /* the pages in a row that failed, up to here */
+
+    for (uintptr_t va = ADDR_PAGE(start); va <= end; va = last + 1) {
+        last = min(end, va | (PTE_CHUNK - 1));
+        if (memory_reference(mmp, va, last, flags, NULL) == EOK) {
+            bad = 0;
+            continue;
+        }
+        for (; va <= last; va += __PAGESIZE) {
+            int r = memory_reference(mmp, va, va, flags, NULL);
+
+            if (r == ESRCH)
+                return EOK;
+            if (r == ETIMEDOUT)
+                return r;
+            bad = r == EOK ? 0 : bad + 1;
+            if (bad == GROWN_BAD_RUN)
+                return ETIMEDOUT;
+        }
+    }
+    return EOK;
+}
+
+
 /* Map the pages of process pid's mappings of obp in span, with pid's address
  * space and the object locked, as mmap's setup_mappings does: a writable
  * MAP_PRIVATE mapping is privatized here, which changes pid's map list. Pages
  * past the object's current end (it may have shrunk again since the growth) are
- * marked instead (MR_TRUNC). A failure leaves the rest of a range marked, so
- * touching it is SIGBUS.
+ * marked instead (MR_TRUNC). What cannot be mapped stays marked, so touching it
+ * is SIGBUS: the whole range, or pages of it (map_file_pages).
+ *
+ * *slow is set once the server of a mapped file has taken too long for a page,
+ * or has failed a run of them (map_file_pages). From then on only the pages the
+ * object holds already are mapped, and a writable MAP_PRIVATE mapping, which
+ * needs all of its range, stays marked: each mapping would else wait as long
+ * again, with the locks held and the caller's client (or the parent of a
+ * process that exits) waiting for all.
  */
 static void map_grown_in(pid_t pid,
                          path_object_t *obp,
-                         const struct resize_span *grown)
+                         const struct resize_span *grown,
+                         bool *slow)
 {
     root_process_t *tmp = root_proc(pid);
     struct resize_span span = *grown;
@@ -60,6 +111,7 @@ static void map_grown_in(pid_t pid,
         uintptr_t start;
         uintptr_t end;
         unsigned flags;
+        int r;
 
         if (!mm->obj_ref || mm->obj_ref->obp != obp ||
             mm->obj_ref->adp != tmp->adp ||
@@ -68,9 +120,23 @@ static void map_grown_in(pid_t pid,
             continue;
         }
         flags = (mm->mmap_flags & PROT_WRITE) ? MR_WRITE | MR_TRUNC : MR_TRUNC;
+        if (*slow) {
+            if ((flags & MR_WRITE) &&
+                (mm->mmap_flags & MAP_TYPE) == MAP_PRIVATE) {
+                mm = mm->next;
+                continue;
+            }
+            flags |= MR_NOINIT;
+        }
 
         /* memory_reference() may replace mm; carry on after what it left. */
-        (void) memory_reference(&mm, start, end, flags, NULL);
+        if (obp->hdr.type == OBJECT_MEM_FD &&
+            (mm->mmap_flags & MAP_TYPE) == MAP_SHARED)
+            r = map_file_pages(&mm, start, end, flags);
+        else
+            r = memory_reference(&mm, start, end, flags, NULL);
+        if (r == ETIMEDOUT)
+            *slow = true;
         mm = mm->next;
     }
     memobj_unlock(obp);
@@ -82,18 +148,28 @@ static void map_grown_in(pid_t pid,
  * mappings once the caller holds no lock. Each queue entry holds a clone of the
  * object, which the drain drops, and counts in mm.grow_busy until its mappings
  * are made, so that the thread that grew an object can wait for them whichever
- * thread makes them. grow_mutex guards the queue and grow_busy, and is held
- * only to change or wait on them, with no other lock taken under it.
+ * thread makes them. grow_mutex guards the queue, grow_busy and grow_tid, and
+ * is held only to change or wait on them, with no other lock taken under it.
+ *
+ * Any thread takes the growth of a shared memory object, but that of a file
+ * only the thread that queued it (grow_tid) or one whose client waits for that
+ * object (grow_take). A write-back queues it with the object lock held and then
+ * waits for the file's server without a limit, and the mapping itself reads
+ * from that server: any other request that took it would wait for both, and if
+ * it is the server's own (an mmap() for its heap), neither would ever end.
  */
 static pthread_mutex_t grow_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t grow_done = PTHREAD_COND_INITIALIZER;
 static path_object_t *grow_queue;
+/* The growths queued or being mapped, of all objects. */
+static _Atomic unsigned grow_total;
 
 /* Record that obp grew from oldsize bytes (page aligned) and needs its existing
- * mappings made over the new pages. Called by as_resize with the object locked;
- * only an object some mapping marked past its end needs it.
+ * mappings made over the new pages. Called with the object locked, by as_resize
+ * and for a mapped file that has grown (take_size); only an object some mapping
+ * marked past its end needs it.
  */
-static void grow_pending(path_object_t *obp, uint64_t oldsize)
+void grow_pending(path_object_t *obp, uint64_t oldsize)
 {
     if (!(obp->mem.mm.flags & MM_MEM_HAS_BAD_PAGE) || !obp->mem.mm.refs)
         return;
@@ -106,7 +182,9 @@ static void grow_pending(path_object_t *obp, uint64_t oldsize)
     (void) path_object_clone(obp);
     pthread_mutex_lock(&grow_mutex);
     obp->mem.mm.grow_next = grow_queue;
+    obp->mem.mm.grow_tid = (int) pthread_self();
     __atomic_add_fetch(&obp->mem.mm.grow_busy, 1, __ATOMIC_RELAXED);
+    atomic_fetch_add(&grow_total, 1);
     __atomic_store_n(&grow_queue, obp, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&grow_mutex);
 }
@@ -136,6 +214,7 @@ static pid_t next_mapper(path_object_t *obp, pid_t after)
 static void map_grown(path_object_t *obp)
 {
     struct resize_span grown;
+    bool slow = false;
     pid_t pid = 0;
 
     memobj_lock(obp);
@@ -144,16 +223,36 @@ static void map_grown(path_object_t *obp)
     grown.hi = (uint64_t) ROUNDUP(obp->mem.mm.size, __PAGESIZE);
     while (grown.lo < grown.hi && (pid = next_mapper(obp, pid))) {
         memobj_unlock(obp);
-        map_grown_in(pid, obp, &grown);
+        map_grown_in(pid, obp, &grown, &slow);
         memobj_lock(obp);
     }
     memobj_unlock(obp);
 }
 
-/* vm_grow_drain — make the mappings of every pending growth (see grow_pending).
- * When grown is not NULL, also wait until grown has no growth left whose
- * mappings another drain is still making, so the caller that grew it can answer
- * its client knowing every mapping reaches the new pages. The caller holds no
+/* Take the first queued growth this thread may map out of the queue, or NULL:
+ * one of a shared memory object, one this thread queued, or one of grown. The
+ * caller holds grow_mutex.
+ */
+static path_object_t *grow_take(const path_object_t *grown)
+{
+    path_object_t **owner = &grow_queue;
+    path_object_t *obp;
+
+    for (; (obp = *owner); owner = &obp->mem.mm.grow_next) {
+        if (obp->hdr.type != OBJECT_MEM_FD || obp == grown ||
+            obp->mem.mm.grow_tid == (int) pthread_self()) {
+            __atomic_store_n(owner, obp->mem.mm.grow_next, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+    return obp;
+}
+
+/* vm_grow_drain — make the mappings of the pending growths (see grow_pending),
+ * but for those of files that other threads have queued and are to make. When
+ * grown is not NULL, also wait until grown has no growth left whose mappings
+ * another drain is still making, so the caller that grew it can answer its
+ * client knowing every mapping reaches the new pages. The caller holds no
  * object or address-space lock; every path that resizes with such a lock held
  * drains once it has dropped them, and keeps a reference on grown.
  */
@@ -168,7 +267,7 @@ void vm_grow_drain(path_object_t *grown)
         return;
     pthread_mutex_lock(&grow_mutex);
     for (;;) {
-        path_object_t *obp = grow_queue;
+        path_object_t *obp = grow_take(grown);
 
         if (!obp) {
             if (!grown || !grown->mem.mm.grow_busy)
@@ -176,18 +275,53 @@ void vm_grow_drain(path_object_t *grown)
             pthread_cond_wait(&grow_done, &grow_mutex);
             continue;
         }
-        __atomic_store_n(&grow_queue, obp->mem.mm.grow_next, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&grow_mutex);
         map_grown(obp);
         pthread_mutex_lock(&grow_mutex);
         if (__atomic_sub_fetch(&obp->mem.mm.grow_busy, 1, __ATOMIC_RELEASE) ==
             0)
             pthread_cond_broadcast(&grow_done);
+        atomic_fetch_sub(&grow_total, 1);
         pthread_mutex_unlock(&grow_mutex);
         path_object_done(obp);
         pthread_mutex_lock(&grow_mutex);
     }
     pthread_mutex_unlock(&grow_mutex);
+}
+
+
+/* vm_grow_drain_range — wait until the files mapped in [vaddr, vaddr + len) of
+ * process pid have no growth left whose mappings are still being made, so that
+ * an msync() which found one answers knowing the new pages are there, whichever
+ * thread maps them. Called with no lock held; a process whose image is no
+ * longer generation gen has nobody to answer.
+ */
+void vm_grow_drain_range(pid_t pid, uint32_t gen, uintptr_t vaddr, size_t len)
+{
+    uintptr_t last = vaddr + len - 1;
+
+    while (atomic_load(&grow_total) && vaddr <= last) {
+        path_object_t *grown = NULL;
+        struct mm_map *mm;
+
+        if (proc_wlock_adp_of(pid, gen) != EOK)
+            return;
+        for (mm = root_proc(pid)->map.head; mm && mm->start <= last;
+             mm = mm->next) {
+            if (mm->end >= vaddr && mm->obj_ref &&
+                __atomic_load_n(&mm->obj_ref->obp->mem.mm.grow_busy,
+                                __ATOMIC_ACQUIRE)) {
+                grown = path_object_clone(mm->obj_ref->obp);
+                vaddr = mm->end + 1;
+                break;
+            }
+        }
+        proc_unlock_adp(pid);
+        if (!grown)
+            return;
+        vm_grow_drain(grown);
+        path_object_done(grown);
+    }
 }
 
 

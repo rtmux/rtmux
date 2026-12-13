@@ -127,6 +127,11 @@ static int user_fault_stale(uintptr_t va, uint64_t scause, uint64_t sstatus)
                !__atomic_compare_exchange_n(pte, &e, e | PTE_D, 0,
                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             ;
+        /* PTE_D comes before the store it records, for a hart that reads the
+         * bytes and then the entry (roottask's snapshot_page): neither the
+         * release above nor the flush below orders the two.
+         */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         sfence_vma();
         return 1;
     }

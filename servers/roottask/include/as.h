@@ -329,13 +329,14 @@ extern int ms_unmap(pid_t pid,
                     struct map_set *ms,
                     unsigned unmap_flags);
 extern int mm_sync_unmapping(path_object_t *, struct mm_map *);
+extern void grow_pending(path_object_t *, uint64_t);
 extern int mm_unmap_stored(path_object_t *, struct mm_map *);
-extern bool mm_has_unwritten(path_object_t *);
 extern void mm_fd_log_discard(path_object_t *);
-extern int mm_fd_set_size(path_object_t *,
-                          off64_t size,
-                          uint64_t seq,
-                          pid_t caller);
+struct stat;
+extern int mm_fd_take_stat(path_object_t *,
+                           struct stat *,
+                           uint64_t *seq,
+                           pid_t caller);
 extern uint64_t vm_fd_stat_ticket(void);
 
 #define MR_NONE 0x0000

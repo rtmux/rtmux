@@ -56,7 +56,7 @@ is a global stock maximum.
   explicitly defined configuration/state domain, with allocation sizes,
   allocator and vector assumptions justified. It may not be attainable. The
   65,534 vector slots give at most 22 nodes per AVL path. The ceiling of 8,192
-  objects for the default 2 MiB RV64 heap depends on a 248-byte object in a
+  objects for the default 2 MiB RV64 heap depends on a 240-byte object in a
   256-byte block; the ordinary build enforces only a 255-byte maximum object
   size. `check-fdmem-bound` checks the documented RV64 sizes and selected
   allocator premises separately; routing and occupancy still require independent
