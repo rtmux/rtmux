@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <assert.h>
+#include <pthread.h>
 #include <string.h>
 
 #include "nvme-model.h"
 
 static struct nvme_model *model;
+static pthread_mutex_t model_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint32_t reg32(uint32_t off)
 {
@@ -71,6 +73,11 @@ static void run_queue(unsigned qid)
 {
     uint32_t tail = reg32(NVME_REG_DBS_BASE + 2u * qid * 4u);
 
+    if (model->hang) {
+        if (model->q[qid].sq && model->q[qid].sq_head != tail)
+            model->held = 1;
+        return;
+    }
     while (model->q[qid].sq && model->q[qid].sq_head != tail) {
         const nvme_sqe_t *cmd = &model->q[qid].sq[model->q[qid].sq_head];
         nvme_cqe_t *cqe = &model->q[qid].cq[model->q[qid].cq_tail];
@@ -82,7 +89,7 @@ static void run_queue(unsigned qid)
         status = qid == 0 ? admin_command(cmd) : io_command(cmd);
         model->q[qid].sq_head =
             (model->q[qid].sq_head + 1) % model->q[qid].depth;
-        cqe->cid = cmd->cid;
+        cqe->cid = (uint16_t) (cmd->cid + (model->wrong_cid ? 1 : 0));
         cqe->sq_id = (uint16_t) qid;
         cqe->sq_head = (uint16_t) model->q[qid].sq_head;
         cqe->status = (uint16_t) ((status << 1) | model->q[qid].phase);
@@ -93,15 +100,13 @@ static void run_queue(unsigned qid)
     }
 }
 
-int nvme_model_nanosleep(const struct timespec *req, struct timespec *rem)
+static void run(void)
 {
-    uint32_t enabled = reg32(NVME_REG_CC) & NVME_CC_EN;
+    int enabled = (reg32(NVME_REG_CC) & NVME_CC_EN) || model->deaf;
 
-    (void) req;
-    (void) rem;
     set_reg32(NVME_REG_CSTS, enabled ? NVME_CSTS_RDY : 0);
     if (!enabled)
-        return 0;
+        return;
     if (!model->q[0].sq) {
         start_queue(0, (reg32(NVME_REG_AQA) & 0xfff) + 1);
         model->q[0].sq = host_ptr(reg32(NVME_REG_ASQ) |
@@ -111,6 +116,20 @@ int nvme_model_nanosleep(const struct timespec *req, struct timespec *rem)
     }
     run_queue(0);
     run_queue(1);
+}
+
+void nvme_model_run(void)
+{
+    pthread_mutex_lock(&model_lock);
+    run();
+    pthread_mutex_unlock(&model_lock);
+}
+
+int nvme_model_nanosleep(const struct timespec *req, struct timespec *rem)
+{
+    (void) req;
+    (void) rem;
+    nvme_model_run();
     return 0;
 }
 
@@ -124,4 +143,5 @@ void nvme_model_attach(struct nvme_model *m, nvme_ctrl_t *c)
     c->bar0 = m->bar0;
     c->bar0_size = sizeof m->bar0;
     c->doorbell_stride = 4;
+    c->cmd_timeout_ms = NVME_CMD_TIMEOUT_MS;
 }

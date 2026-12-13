@@ -9,10 +9,6 @@
  * recent CQE into the matching gate and signals. MSI-X will split admin onto
  * vector 0 and I/O onto vector 1; gate[] bookkeeping stays the same.
  *
- * A full hardware fence is required after the phase-bit check: on RISC-V, plain
- * loads of the CQE tail fields are NOT ordered with the phase-bit read even
- * with volatile, and __atomic_thread_fence isn't enough either.
- *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -98,55 +94,13 @@ static void nvme_ist_drain_measure(uint64_t start, uint64_t end)
 }
 #endif
 
-/* Drain one CQ. If a new completion is present, advance the head, ring the CQ
- * doorbell, latch (status, cid) into the matching gate and signal.
- *
- * Returns the number of CQEs consumed (0 or 1 in the
- * one-outstanding-command-per-queue model).
- */
-static unsigned drain_cq(nvme_ctrl_t *c,
-                         uint32_t qid,
-                         nvme_cqe_t *cq,
-                         uint32_t *head,
-                         uint8_t *phase,
-                         uint32_t qdepth)
-{
-    volatile nvme_cqe_t *cqe = &cq[*head];
-    uint16_t status = cqe->status;
-    if ((status & 1u) != *phase)
-        return 0;
-
-    /* Full hardware fence between the phase-bit check and the CQE-tail /
-     * payload reads.
-     */
-    nvme_completion_fence();
-
-    uint16_t done_cid = cqe->cid;
-    uint16_t sf = (uint16_t) (status >> 1);
-
-    *head = (*head + 1u) % qdepth;
-    if (*head == 0)
-        *phase ^= 1u;
-    nvme_wr32(c, nvme_cq_dbl(c, qid), *head);
-
-    unsigned gi = qid == 0 ? 0u : 1u;
-    pthread_mutex_lock(&c->gate[gi].mtx);
-    c->gate[gi].status = (uint16_t) (sf & 0x7FFFu);
-    c->gate[gi].cid = done_cid;
-    c->gate[gi].done = 1;
-    pthread_cond_signal(&c->gate[gi].cv);
-    pthread_mutex_unlock(&c->gate[gi].mtx);
-
-    return 1;
-}
-
 /* Interrupt service thread.
  *
  * Attaches to the controller's INTx vector, then loops: wait for the interrupt,
  * drain both CQs until quiet, unmask. See docs/irq-contract.md for the hard-IRQ
  * versus IST split this follows. Parameters:
  *   arg : controller instance (nvme_ctrl_t *)
- * Return value: NULL (only reached on attach failure).
+ * Return value: NULL, on attach failure or once the controller has failed.
  */
 static void *ist_thread(void *arg)
 {
@@ -184,11 +138,17 @@ static void *ist_thread(void *arg)
          */
         unsigned drained;
         do {
-            drained = drain_cq(c, 0, c->acq, &c->acq_head, &c->acq_phase,
-                               NVME_ADMIN_QDEPTH);
-            drained += drain_cq(c, NVME_IO_QID, c->iocq, &c->iocq_head,
-                                &c->iocq_phase, NVME_IO_QDEPTH);
+            drained = nvme_drain_cq(c, 0);
+            drained += nvme_drain_cq(c, NVME_IO_QID);
         } while (drained > 0);
+
+        /* A failed controller is not acknowledged any more, so a level it keeps
+         * raised would come straight back. Leave the line to its other users.
+         */
+        if (atomic_load(&c->failed)) {
+            (void) interrupt_detach(c->iid);
+            return NULL;
+        }
         __interrupt_unmask((int) c->vector, c->iid);
 #ifdef CONFIG_MEASURE_IST_DRAIN
         if (drain_timed &&
@@ -210,13 +170,9 @@ int nvme_ist_start(nvme_ctrl_t *c)
 {
     enum { NVME_IST_ATTACHING = -2 };
 
-    for (unsigned i = 0; i < 2; i++) {
-        if (pthread_mutex_init(&c->gate[i].mtx, NULL) != 0 ||
-            pthread_cond_init(&c->gate[i].cv, NULL) != 0) {
-            fprintf(stderr, "dev-nvme: gate[%u] init failed\n", i);
-            return -1;
-        }
-        c->gate[i].done = 0;
+    if (nvme_gate_init(c) != 0) {
+        fprintf(stderr, "dev-nvme: gate init failed\n");
+        return -1;
     }
     c->iid = NVME_IST_ATTACHING;
     {

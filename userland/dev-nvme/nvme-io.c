@@ -101,7 +101,6 @@ int nvme_create_io_queues(nvme_ctrl_t *c)
     sf = nvme_exec_cmd(c, 0, &cmd);
     if (sf != 0) {
         fprintf(stderr, "nvme: Create IO CQ failed, sf=0x%x\n", (unsigned) sf);
-        nvme_teardown_io_queues(c);
         return -1;
     }
 
@@ -118,7 +117,6 @@ int nvme_create_io_queues(nvme_ctrl_t *c)
     sf = nvme_exec_cmd(c, 0, &cmd);
     if (sf != 0) {
         fprintf(stderr, "nvme: Create IO SQ failed, sf=0x%x\n", (unsigned) sf);
-        nvme_teardown_io_queues(c);
         return -1;
     }
 
@@ -133,30 +131,10 @@ int nvme_create_io_queues(nvme_ctrl_t *c)
      */
     if (mprotect(c->iocq, 4096, PROT_READ | PROT_NOCACHE) == -1) {
         fprintf(stderr, "nvme: mprotect IOCQ read-only: %s\n", strerror(errno));
-        nvme_teardown_io_queues(c);
         return -1;
     }
 
     return 0;
-}
-
-/* Release the I/O queue host-side DMA pages.
- *
- * Parameters:
- *   c : controller instance
- */
-void nvme_teardown_io_queues(nvme_ctrl_t *c)
-{
-    /* NVMe Delete-IO-SQ / Delete-IO-CQ are the proper cleanup, but on process
-     * exit the controller will also be reset by the next driver to attach, so
-     * skipping them is safe. Just release the host-side DMA pages.
-     */
-    if (c->iosq && c->iosq != MAP_FAILED)
-        munmap(c->iosq, 4096);
-    if (c->iocq && c->iocq != MAP_FAILED)
-        munmap(c->iocq, 4096);
-    c->iosq = NULL;
-    c->iocq = NULL;
 }
 
 /* Issue a single NVM Read into a page-aligned single-page buffer.
