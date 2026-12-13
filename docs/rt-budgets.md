@@ -31,6 +31,8 @@ the exact configuration of that run.
 | Direct message round trip instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Direct message round trip instruction count |
 | Direct message round trip, server below the client, instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Direct message round trip, server below the client, instruction count |
 | Notification send and receive instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Notification send and receive instruction count |
+| Semaphore wait and post between two threads instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Semaphore wait and post between two threads instruction count |
+| Channel create and destroy instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Channel create and destroy instruction count |
 
 ## Measurement Block Format
 
@@ -1092,6 +1094,20 @@ can run on another hart than the one in a hold, so the lateness is a figure for
 the whole guest and bounds nothing about the delay on the holding hart. The
 per-hold maxima are the measurement of that.
 
+TLB maintenance after a call is already as narrow as correctness allows
+(`kext_pte_manipulate`, `kernel/ext/manipulate.c`). It runs after `as_slock`
+is released. A MAP that only filled empty slots (no `SV39_CHANGED_VALID`) needs
+this hart's `sfence.vma` and no IPI; any change that removes or replaces a
+translation flushes only the harts whose `satp` holds the address space
+(`cpu_tlb_flush_adp`), since a hart in another address space holds none of its
+entries (`as_switch` flushes). An UNMAP or a MAP over a valid entry cannot skip
+that flush even when it frees no page, because a stale entry would still map the
+old frame. A change to an address space being loaded defers the flush to the
+start of the process only where `load_flush_deferrable` accepts it (a MAP
+that fills empty slots, or a protection change); an UNMAP, a MAP over a valid
+entry or a refused call still flushes every hart at once. So there is no broader flush left
+to narrow, and the hold bound of 2 MiB per call is the remaining lever.
+
 Measured with rt-check-instr at CPUS=4 on a local host running other guests
 (load average 37 to 43): the longest MAP hold was 39.6 us and the longest
 UNMAP hold 110.6 us over 160 calls each, every call 2 MiB at most. A second
@@ -1763,6 +1779,16 @@ Longer repeat at commit `15d3df5d` with the default `.config` (`make defconfig`)
 | 13 SOUL | 1, insufficient samples / 71 | 9, insufficient samples / 142 |
 
 INTREVENT's largest span per run is 3.4 to 4.9 ms at one hart and 5.2 to 6.3 ms at two harts, with one 11.1 ms run in twenty. The 20.4 ms seen once in the earlier ten runs did not recur in thirty, but the maxima include host descheduling and no per-run host evidence was kept, so its cause stays unresolved: it is not shown to come from the `object_free` change, which does not touch that class, and it is not shown to be noise either. A later repeat should keep `vcpu-steal.py` samples. The PR #74 measurement (ten 4-hart `check-rt-instr` runs, not repeated here) had MEMPART p99 rise from 12.8 to 25.6 us and its worst span from 0.74 to 2.4 ms while SOUL p99 fell from 51 to 6.4 us. That is consistent with the soul return moving its heap walk from SOUL to MEMPART, but total irq-off time per run was not measured before and after, so "moved, with no net gain shown" is an expectation, not a proven conservation. Only the interrupt-enabled path moved: a caller that already has interrupts off (trap context) still returns the soul under `soul_slock`, so that walk stays attributed to SOUL. The heap walk is accepted provisionally at a 2.5 ms worst span (the 2.4 ms 4-hart figure above plus margin) for the interrupt-enabled path, until a gate or a 4-hart rerun shows otherwise.
+
+A 4-hart and a 2-hart repeat of ten `rt-check-instr` runs each at commit `726a4265` with the default `.config` (one stream at a time) gave, as mean of the `irqclass:` p99 samples and the largest class maximum in microseconds:
+
+| class | 4 harts: samples, p99 / max | 2 harts: samples, p99 / max |
+|---|---|---|
+| 2 TURNSTILE | 464, 40.2 / 935 | 548, 38.8 / 857 |
+| 14 MEMPART | 400, 42.3 / 1314 | 506, 38.9 / 1314 |
+| 6 INTREVENT | 554, 35.8 / 9253 | 456, 44.2 / 7393 |
+
+The per-run TURNSTILE maximum is 0.36 to 0.94 ms at four harts and 0.15 to 0.86 ms at two, below MEMPART's 1.3 ms and INTREVENT's, so TURNSTILE is not a hot span and needs no change. MEMPART's four-hart worst span of 1.3 ms is under the provisional 2.5 ms budget above (the earlier 2.4 ms four-hart figure was a different set of runs). INTREVENT reached 9.3 and 7.4 ms, the same order as the 8.0 ms before the `object_free` change. `rt-check-instr` takes no host steal samples, so its cause is still unresolved; a repeat that does (`scripts/vcpu-steal.py sample`) is the way to tell it from host descheduling. One of the twenty runs failed the `teardown-span` ratio gate at 1.206 against 1.2 (base median 2.9 us, full table 3.5 us, the other nineteen between 0.91 and 1.04).
 
 The first 1-hart attempt timed out only because it ran in parallel with another stream; run alone it passes.
 
@@ -5562,7 +5588,7 @@ needs that is not gated here. A row with fewer than ten agreeing samples fails
 the run and prints all forty. The counter reads instructions on QEMU 11.0.2 and 2^shift times that
 on QEMU 8.2.2 (the empty bracket costs 1 or 2 at shift 1); calibration finds
 which, accepts only those, and every count is in instructions, the same on both.
-The three rows below are the segments gated so far:
+The rows below are the segments gated so far:
 
 - null kernel call: the `ecall` of slot 0 through trap entry, dispatch and
   return;
@@ -5571,6 +5597,13 @@ The three rows below are the segments gated so far:
   and the peer's own call and loop step;
 - direct message round trip: `msg_send` to a higher-priority thread of the same
   process, which receives and replies, so one send, one receive and one reply.
+- priority-donating and notification round trips: the same send with a server below
+  the client, and a notification sent and taken off again;
+- semaphore round trip: `sem_post` to a same-priority peer and `sem_wait` for its
+  post, so a sync wait on a chain, a wake and two context switches;
+- channel create and destroy: one object created and freed. Its allocation comes
+  from the freelist, so it does not reach the surplus heap return that
+  `object_free` makes after dropping `soul_slock`; that branch is not gated.
 
 The yield and message brackets span a blocked endpoint, so they count the
 peer's executed instructions between the two reads of the sender; they are
@@ -5683,6 +5716,44 @@ samples: 10
 max-count: 2880
 p99-count: 2880
 budget-count: 2880
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Semaphore wait and post between two threads instruction count
+unit: count
+gate-row: sync-roundtrip
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 5363
+p99-count: 5363
+budget-count: 5363
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Channel create and destroy instruction count
+unit: count
+gate-row: channel-create-destroy
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 2671
+p99-count: 2671
+budget-count: 2671
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

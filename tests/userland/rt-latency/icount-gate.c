@@ -39,6 +39,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -438,6 +439,67 @@ static int row_yield(uint64_t *out)
     return rc;
 }
 
+/* ---- sync row: two same-priority threads pass a semaphore token ---- */
+
+static sem_t sem_ping, sem_pong;
+static volatile int sem_stop;
+
+static void *sem_peer(void *arg)
+{
+    struct sched_param sp = {.sched_priority = PROBE_PRIO};
+
+    (void) arg;
+    (void) __sched_set(0, 0, SCHED_FIFO, &sp);
+    for (;;) {
+        (void) sem_wait(&sem_ping);
+        if (sem_stop)
+            break;
+        (void) sem_post(&sem_pong);
+    }
+    return NULL;
+}
+
+/* One sample: post the peer's semaphore (it becomes ready, same priority, so
+ * no preemption), wait on ours (this thread blocks on a sync chain, the peer
+ * runs, posts and blocks again). It covers a sync wait, a wake and two
+ * switches on one hart.
+ */
+static int row_sync(uint64_t *out)
+{
+    pthread_t tid;
+    int rc;
+
+    if (sem_init(&sem_ping, 0, 0) == -1 || sem_init(&sem_pong, 0, 0) == -1)
+        return -2;
+    if (pthread_create(&tid, NULL, sem_peer, NULL) != EOK)
+        return -2;
+    sched_yield();
+    rc = MEASURE_ROW("sync wait and wake round trip",
+                     ((void) sem_post(&sem_ping), (void) sem_wait(&sem_pong)),
+                     out);
+    sem_stop = 1;
+    (void) sem_post(&sem_ping);
+    pthread_join(tid, NULL);
+    (void) sem_destroy(&sem_ping);
+    (void) sem_destroy(&sem_pong);
+    return rc;
+}
+
+/* ---- object row: create and free a kernel object ---- */
+
+static int row_object(uint64_t *out)
+{
+    int chid = channel_create(0);
+
+    if (chid == -1)
+        return -2;
+    (void) channel_destroy(chid);
+    return MEASURE_ROW("channel create and destroy",
+                       ((void) (chid = channel_create(0)),
+                        (void) channel_destroy(chid)),
+                       out);
+}
+
 int main(void)
 {
     struct sched_param sp = {.sched_priority = PROBE_PRIO};
@@ -491,6 +553,22 @@ int main(void)
     rc = row_notification(&n);
     if (rc == 0)
         printf("icount-gate: row notification-roundtrip count %llu samples %d "
+               "identical\n",
+               (unsigned long long) n, SAMPLES);
+    else
+        fails++;
+
+    rc = row_sync(&n);
+    if (rc == 0)
+        printf("icount-gate: row sync-roundtrip count %llu samples %d "
+               "identical\n",
+               (unsigned long long) n, SAMPLES);
+    else
+        fails++;
+
+    rc = row_object(&n);
+    if (rc == 0)
+        printf("icount-gate: row channel-create-destroy count %llu samples %d "
                "identical\n",
                (unsigned long long) n, SAMPLES);
     else
