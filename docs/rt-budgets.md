@@ -1753,7 +1753,18 @@ Per-class irq-off p99 on 2 harts, ten `rt-check-instr` runs each, before and aft
 
 Only the five classes with the highest mean p99 are listed. A class is reported only when it was among the three highest of its hart in a sampled report, so a missing class or a low sample count means it was rarely on top, not that it had no irq-off spans.
 
-The 1-hart repeat did not finish (the run timed out after its first log), so it is not recorded.
+Longer repeat at commit `15d3df5d` with the default `.config` (`make defconfig`), run one stream at a time on a 64-thread host with no other load from this work: ten 1-hart and twenty 2-hart `rt-check-instr` runs, all passing. Mean of the `irqclass:` p99 samples and the largest class maximum, in microseconds, for the three classes with the most samples plus SOUL for comparison.
+
+| class | 1 hart: samples, p99 / max | 2 harts: samples, p99 / max |
+|---|---|---|
+| 6 INTREVENT | 615, 29.7 / 4872 | 849, 44.8 / 11086 |
+| 14 MEMPART | 555, 60.4 / 1460 | 991, 33.7 / 1348 |
+| 2 TURNSTILE | - | 1017, 37.9 / 799 |
+| 13 SOUL | 1, insufficient samples / 71 | 9, insufficient samples / 142 |
+
+INTREVENT's largest span per run is 3.4 to 4.9 ms at one hart and 5.2 to 6.3 ms at two harts, with one 11.1 ms run in twenty. The 20.4 ms seen once in the earlier ten runs did not recur in thirty, but the maxima include host descheduling and no per-run host evidence was kept, so its cause stays unresolved: it is not shown to come from the `object_free` change, which does not touch that class, and it is not shown to be noise either. A later repeat should keep `vcpu-steal.py` samples. The PR #74 measurement (ten 4-hart `check-rt-instr` runs, not repeated here) had MEMPART p99 rise from 12.8 to 25.6 us and its worst span from 0.74 to 2.4 ms while SOUL p99 fell from 51 to 6.4 us. That is consistent with the soul return moving its heap walk from SOUL to MEMPART, but total irq-off time per run was not measured before and after, so "moved, with no net gain shown" is an expectation, not a proven conservation. Only the interrupt-enabled path moved: a caller that already has interrupts off (trap context) still returns the soul under `soul_slock`, so that walk stays attributed to SOUL. The heap walk is accepted provisionally at a 2.5 ms worst span (the 2.4 ms 4-hart figure above plus margin) for the interrupt-enabled path, until a gate or a 4-hart rerun shows otherwise.
+
+The first 1-hart attempt timed out only because it ran in parallel with another stream; run alone it passes.
 
 Measured on the reference host, 4 vCPU, five plain boots and three
 instrumented ones, host load average 3.9 to 5.5 on 64 cores. Plain: worst
