@@ -381,6 +381,7 @@ static thread_t *rdecl select_thread_default(int cpu, int prio)
          * thread with the dispatch lock (and the interrupt mask) let go.
          */
         inject_switch_stall(get_active_thread((unsigned) cpu));
+        inject_switch_unblock((unsigned) cpu);
 
         for (int idx = 0; idx < (int) num_processors; idx++) {
             unsigned other = (unsigned) idx;
@@ -831,6 +832,32 @@ static void ss_repl_unlink(sched_replenish_t **pssrepl)
                          __ATOMIC_RELAXED);
 }
 
+/* Bring thp, which has just blocked, to the priority a drop left it. The caller
+ * holds the dispatch lock (see SS_STOP_RUNNING_LOCKED), under which the PI lock
+ * cannot be taken, so the priority is stored here: it holds before thp can be
+ * woken.
+ *
+ * The store only ever lowers it. A raise (a restore on another hart that has
+ * overtaken this drop, a loan) belongs to the one that made it, whose own
+ * recomputation also re-sorts the queues thp waits in. That one stores its
+ * input, fences and then skips a priority that is already right, as ours is
+ * until the store. So the inputs are read once more behind a fence: either it
+ * sees the store, or its input is seen here and the thread is queued for a
+ * recomputation at this hart's kernel exit. One look is enough for both, and
+ * nothing here waits for the base to come to rest.
+ */
+static void ss_drop_locked(thread_t *thp)
+{
+    unsigned target = thread_effective_prio(thp);
+
+    inject_ss_drop_window(thp);
+    if (target < thp->priority)
+        store_dispatch_priority(thp, target);
+    cpu_smp_mb();
+    if (thread_effective_prio(thp) != thp->priority)
+        thread_prio_defer_settle(thp);
+}
+
 /**
  * This code is used to update the replenishment object(s) adding them to the
  * list if need be. Due to the way that execution is currently measured (via
@@ -850,37 +877,27 @@ static void ss_repl_unlink(sched_replenish_t **pssrepl)
 void rdecl sched_ss_update(thread_t *thp,
                            sched_info_t *ssinfo,
                            sched_replenish_t *ssrepl,
-                           int drop)
+                           bool expired)
 {
     sched_replenish_t **pssrepl;
     unsigned long sie, irq;
-    bool earlier = false;
+    bool earlier = false, drop, locked;
 
-    /* The list, its published time, the entry and the drop decision are one
-     * state: ss_repl_slock covers them, and the priority change that follows a
-     * drop is made after it is released (see the lock's rank). Interrupts stay
-     * off from here to the end, as in sched_ss_adjust: a drop that was
-     * preempted before it cleared SS_XITION_DROPPING could keep that entry from
-     * ever being restored.
+    /* The list, its published time, the entry, the drop decision and the base
+     * priority a drop leaves are one state: ss_repl_slock covers them. The
+     * thread is brought to the new base after it is released (see the lock's
+     * rank), by a step that reads the base afresh, so one that a restore or a
+     * parameter change on another hart has overtaken applies theirs. Interrupts
+     * stay off until the clock has been told, below.
      */
     irq = interrupt_save();
-    get_pcpu()->pc_kspin_depth++;
     sie = kspinlock_lock_irqsave(&ss_repl_slock);
 
-    /* We don't do replenishments in low priority mode, nor while the priority
-     * is being restored: the thread already runs at it, but is not yet back in
-     * the high mode.
-     */
-    if (ssinfo->org_priority != 0 || (ssinfo->xition & SS_XITION_BOOSTING)) {
-        /* A thread that blocks while its priority is being restored goes
-         * uncharged, and is not dropped, for that span: one priority change on
-         * the restoring hart with interrupts off, against a budget just
-         * refilled. Waiting for it could deadlock on the dispatch lock held
-         * here.
-         */
+    /* We don't do replenishments in low priority mode */
+    if (ssinfo->org_priority != 0) {
         kspinlock_unlock_irqrestore(&ss_repl_slock, sie);
-        get_pcpu()->pc_kspin_depth--;
         interrupt_restore(irq);
+        inject_note_ss_charge(thp);
         return;
     }
 
@@ -911,57 +928,47 @@ void rdecl sched_ss_update(thread_t *thp,
 
     CRASHCHECK(ssrepl->amount == 0);
 
-    /* The caller decided on the drop before it took the lock: a replenishment
-     * on another hart may have refilled the budget and reset the count since.
-     * Only a drop that still holds goes ahead: an expiry needs the budget still
-     * spent, a block the count at the limit (counted above) or the budget
-     * spent.
+    /* Decided here, under the lock: a replenishment on another hart may have
+     * refilled the budget and reset the count since the caller looked, or a
+     * parameter change moved the limit. An expiry needs the budget still spent,
+     * a block the count, with this one, at the limit.
      */
-    if (drop == SS_DROP_EXPIRY && ssinfo->curr_budget != 0)
-        drop = 0;
-    else if (drop && ssinfo->curr_budget != 0 &&
-             (unsigned) ssinfo->repl_count < ssinfo->max_repl)
-        drop = 0;
-
+    drop = expired ? ssinfo->curr_budget == 0
+                   : ssinfo->repl_count >= ssinfo->max_repl;
     if (drop) {
         /* Guarantee no more ss operations: org_priority != 0 is what stops
-         * them, and dropping keeps sched_ss_adjust from restoring the priority
-         * before the drop below has been made.
+         * them. The drop lowers the base only: a loan (PI waiter, ceiling,
+         * message) above the low priority keeps holding the thread up. One
+         * whose own priority is below the low one keeps it.
          */
         ssinfo->org_priority = (uint8_t) thread_base_prio(thp);
-        ssinfo->xition |= SS_XITION_DROPPING;
+        thread_set_base_prio(thp, min((unsigned) ssinfo->org_priority,
+                                      (unsigned) ssinfo->low_priority));
     }
+    locked = ssinfo->sched_locked;
     kspinlock_unlock_irqrestore(&ss_repl_slock, sie);
 
     /* The boot hart sets the idle timer from the earliest due time: tell it
-     * when this one came before the one it may have slept on.
+     * when this one came before the one it may have slept on. With interrupts
+     * off: on the boot hart this programs the timer, and a clock IPI taken
+     * between its look at the deadlines and the program would have the earlier
+     * one it brings overwritten.
      */
     if (earlier)
         timer_kick_boot_clock();
-
-    if (drop) {
-        unsigned target;
-
-        /* The drop lowers the base only: a loan (PI waiter, ceiling, message)
-         * above the low priority keeps holding the thread up.
-         */
-        thread_set_base_prio(thp, ssinfo->low_priority);
-        if (ssinfo->sched_locked) {
-            /* thp is already blocked, and the caller holds the dispatch lock
-             * (see SS_STOP_RUNNING_LOCKED): store it; the next loan or base
-             * change on thp reapplies it under sync_pi_slock.
-             */
-            target = thread_effective_prio(thp);
-            store_dispatch_priority(thp, target);
-        } else {
-            (void) thread_prio_update_dpp(thp, thp->dpp, 0); /* CHECKME */
-        }
-        sie = kspinlock_lock_irqsave(&ss_repl_slock);
-        ssinfo->xition &= (uint8_t) ~SS_XITION_DROPPING;
-        kspinlock_unlock_irqrestore(&ss_repl_slock, sie);
-    }
-    get_pcpu()->pc_kspin_depth--;
     interrupt_restore(irq);
+
+    inject_note_ss_charge(thp);
+
+    /* ssinfo is not read from here on. */
+    if (!drop)
+        return;
+    if (locked) {
+        ss_drop_locked(thp);
+        return;
+    }
+    inject_ss_drop_window(thp);
+    (void) thread_prio_update_dpp(thp, thp->dpp, 0); /* CHECKME */
 }
 
 /**
@@ -970,15 +977,15 @@ void rdecl sched_ss_update(thread_t *thp,
  * actually re-schedule. This function returns 0 if we have not made any
  * adjustments to the priority.
  *
- * One entry is taken per hold of ss_repl_slock. The budget and the entry are
- * reset under it; restoring a dropped priority takes other locks, so it is made
- * after it is released, with ticker_using raised on the thread so that
- * sched_ss_cleanup() waits for it (WAIT_FOR_CLOCK_DONE) before freeing the
- * thread's schedinfo. An entry whose thread is being dropped, or has stopped
- * being sporadic, stays in the list: the first is handled on a later call, the
- * second is removed by sched_ss_cleanup().
+ * One entry is taken per hold of ss_repl_slock. The budget, the entry and the
+ * base priority of a dropped thread are put back under it; bringing the thread
+ * to that base takes other locks, so it is done after it is released, with
+ * ticker_using raised on the thread so that a thread_destroy() waits for it
+ * (WAIT_FOR_CLOCK_DONE in sched_ss_cleanup). An entry whose thread has stopped
+ * being sporadic stays in the list, for sched_ss_cleanup() to remove.
+ * Interrupts are restored between entries.
  */
-int rdecl sched_ss_adjust()
+int rdecl sched_ss_adjust(void)
 {
     int adjusted = 0;
 
@@ -989,10 +996,10 @@ int rdecl sched_ss_adjust()
 
         for (;;) {
             thread_t *thp = NULL;
-            sched_info_t *ssinfo = NULL;
+            sched_info_t *ssinfo;
             sched_replenish_t *ssrepl, **pssrepl;
             unsigned long sie, irq;
-            uint8_t restore = 0;
+            bool restore = false;
 
             /* Nothing due: do not take the lock (every resched and tick comes
              * here while any replenishment is pending). The pass below checks
@@ -1015,8 +1022,7 @@ int rdecl sched_ss_adjust()
             while ((ssrepl = *pssrepl) && ssrepl->repl_time <= bound) {
                 thp = ssrepl->thp;
                 CRASHCHECK(!thp);
-                if (!IS_SCHED_SS(thp) ||
-                    (thp->schedinfo.ss_info->xition & SS_XITION_DROPPING)) {
+                if (!IS_SCHED_SS(thp)) {
                     pssrepl = &ssrepl->next;
                     thp = NULL;
                     continue;
@@ -1036,19 +1042,20 @@ int rdecl sched_ss_adjust()
                 ssinfo->repl_count = 0;
 
                 /* If the priority has been reduced, boost back to original. The
-                 * thread is accounted as in the high mode from here on, but
-                 * sched_ss_update leaves it alone until the priority is
-                 * restored.
+                 * thread is accounted as in the high mode from here on, and may
+                 * be charged and dropped again before it is brought to it.
                  */
                 if (ssinfo->org_priority != 0) {
                     ssinfo->activation_time = bound;
                     ssinfo->consumed = 0;
-                    restore = ssinfo->org_priority;
+                    thread_set_base_prio(thp, ssinfo->org_priority);
                     ssinfo->org_priority = 0;
-                    ssinfo->xition |= SS_XITION_BOOSTING;
+                    restore = true;
                     __atomic_fetch_add(&thp->ticker_using, 1u,
                                        __ATOMIC_RELAXED);
                 }
+
+                inject_note_ss_replenish(thp, ssrepl->repl_time);
 
                 /* Clear the "first replenishment" indicator */
                 ssrepl->amount = ssrepl->repl_time = 0;
@@ -1056,23 +1063,16 @@ int rdecl sched_ss_adjust()
             }
             kspinlock_unlock_irqrestore(&ss_repl_slock, sie);
 
-            if (!thp || !restore) {
-                get_pcpu()->pc_kspin_depth--;
-                interrupt_restore(irq);
-                if (!thp)
-                    break;
-                continue;
+            if (restore) {
+                inject_ss_restore_window(thp);
+                (void) thread_prio_update_dpp(thp, thp->dpp, 0); /* CHECKME */
+                __atomic_fetch_sub(&thp->ticker_using, 1u, __ATOMIC_RELEASE);
+                adjusted++;
             }
-
-            thread_set_base_prio(thp, restore);
-            (void) thread_prio_update_dpp(thp, thp->dpp, 0); /* CHECKME */
-            sie = kspinlock_lock_irqsave(&ss_repl_slock);
-            ssinfo->xition &= (uint8_t) ~SS_XITION_BOOSTING;
-            kspinlock_unlock_irqrestore(&ss_repl_slock, sie);
-            __atomic_fetch_sub(&thp->ticker_using, 1u, __ATOMIC_RELEASE);
             get_pcpu()->pc_kspin_depth--;
             interrupt_restore(irq);
-            adjusted++;
+            if (!thp)
+                break;
         }
     }
 
@@ -1198,18 +1198,24 @@ void rdecl sched_ss_cleanup(thread_t *thp)
  * This assumes that the state of the thread which was running has already been
  * set. If the state is READY then we have been pre-empted and nothing has to
  * occur.
+ *
+ * The caller found the policy SPORADIC, which sched_thread on another hart may
+ * change at any point from there on: it is not asserted here or in
+ * sched_ss_queue. The schedinfo stays until this hart reports a quiescent state
+ * (sched_ss_cleanup), which takes off whatever entry the charge leaves.
  */
 void rdecl sched_ss_block(thread_t *thp, int preempted)
 {
-    CRASHCHECK(thp->policy != SCHED_SPORADIC);
-    if (thp->schedinfo.ss_info->org_priority != 0) {
+    /* TODO: Do the execution snapshot here and check for expiry Only run this
+     * code if we are being blocked (not pre-empted). Looked at before the
+     * schedinfo: a preempted thread's hart may have reported its quiescent
+     * state (mark_running) already.
+     */
+    if (preempted) {
         return;
     }
 
-    /* TODO: Do the execution snapshot here and check for expiry Only run this
-     * code if we are being blocked (not pre-empted)
-     */
-    if (preempted) {
+    if (thp->schedinfo.ss_info->org_priority != 0) {
         return;
     }
 
@@ -1225,14 +1231,11 @@ void rdecl sched_ss_block(thread_t *thp, int preempted)
         return;
     }
 
-    /* This will increment the replenishment count. The rule is that we stay
-     * high if we are strictly lower than the replenishment count. This accounts
-     * for the +1
+    /* This increments the replenishment count, and drops thp if that takes it
+     * to the limit.
      */
     sched_ss_update(thp, thp->schedinfo.ss_info,
-                    &thp->schedinfo.ss_info->replenishment,
-                    ((thp->schedinfo.ss_info->repl_count + 1) >=
-                     thp->schedinfo.ss_info->max_repl));
+                    &thp->schedinfo.ss_info->replenishment, false);
 }
 
 /* Start a new sporadic activation for thp, unless it runs boosted. */
@@ -1255,20 +1258,45 @@ static void sched_ss_activate(thread_t *thp)
  */
 void rdecl sched_ss_queue(thread_t *thp)
 {
-    CRASHCHECK(thp->policy != SCHED_SPORADIC);
-
     switch (thp->state) {
     case STATE_RUNNING: /* Time already snapped for these guys */
     case STATE_READY:
         break;
 
     default:
+        /* Readied by an interrupt on its own hart, which was about to switch
+         * away from it: it has not left the processor. That hart finds it READY
+         * and does not charge the block (ss_preempted), so what it has consumed
+         * stays in the activation it was consumed in, which goes on, and is
+         * given back a period after the start of that one. A block charged
+         * before the hart could be interrupted has started the next activation
+         * itself (block_and_ready_switch).
+         */
+        if (thp == get_active_thread(get_cpunum()))
+            break;
         sched_ss_activate(thp);
         break;
     }
 }
 
 /*** End of Sporadic scheduler attributes ***/
+
+/* Give a thread the priority prio: at once, or, to a sporadic one that is
+ * dropped, with the next replenishment; it stays dropped until then. Called
+ * with ss_repl_slock held, under which a thread turns sporadic, and which keeps
+ * the base and org_priority of one mind against a drop and a restore; the
+ * caller applies the base once it is released.
+ */
+static void ss_set_base(thread_t *thp, unsigned prio)
+{
+    sched_info_t *ssinfo = IS_SCHED_SS(thp) ? thp->schedinfo.ss_info : NULL;
+
+    if (ssinfo && ssinfo->org_priority != 0) {
+        ssinfo->org_priority = (uint8_t) prio;
+        prio = min(prio, (unsigned) ssinfo->low_priority);
+    }
+    thread_set_base_prio(thp, prio);
+}
 
 /**
  * This function is called from thread_specret() and ksys_sched_set()
@@ -1280,6 +1308,7 @@ int rdecl sched_thread(thread_t *thp, int policy, struct sched_param *param)
     kdispatch_t *dpp;
     int verify;
     struct _ss_schedinfo *ss_info;
+    unsigned long sie;
 
     switch (policy) {
     case RTMUX_SCHED_ADJTOHEAD:
@@ -1316,10 +1345,6 @@ int rdecl sched_thread(thread_t *thp, int policy, struct sched_param *param)
             new_prio >= kopt.priv_prio) {
             return EPERM;
         }
-        if (thp->policy == SCHED_SPORADIC &&
-            thp->schedinfo.ss_info->org_priority != 0) {
-            thp->schedinfo.ss_info->org_priority = (uint8_t) new_prio;
-        }
 
         /* SchedSet sets the base and ends a notification loan. A loan above it
          * (a PI waiter, a ceiling, a request being served, a send still queued)
@@ -1327,7 +1352,13 @@ int rdecl sched_thread(thread_t *thp, int policy, struct sched_param *param)
          */
         old_prio = thp->priority;
         thread_end_notification_loan(thp);
-        thread_set_base_prio(thp, new_prio);
+
+        /* The policy too is read under the lock: another caller may be making
+         * thp sporadic.
+         */
+        sie = kspinlock_lock_irqsave(&ss_repl_slock);
+        ss_set_base(thp, new_prio);
+        kspinlock_unlock_irqrestore(&ss_repl_slock, sie);
         (void) thread_prio_update_dpp(thp, thp->dpp, 0);
 
         /* If we lowered priority, ensure we will be head of priority list */
@@ -1398,39 +1429,35 @@ int rdecl sched_thread(thread_t *thp, int policy, struct sched_param *param)
             thp->schedinfo.ss_info = ss_info;
         }
 
+        /* One state with the base priority and the drop (ss_repl_slock), which
+         * a block, a tick or a replenishment on another hart may be changing.
+         */
+        uint64_t budget = timespec2nsec(&param->ss_init_budget);
+        uint64_t period = timespec2nsec(&param->ss_repl_period);
+
+        ss_info = thp->schedinfo.ss_info;
+        sie = kspinlock_lock_irqsave(&ss_repl_slock);
+
         /* Thread creation and newcomers to the policy need this info snapped */
         if (thp->flags & RTMUX_FLG_THR_WAAA || thp->policy != SCHED_SPORADIC) {
-            snap_time(&thp->schedinfo.ss_info->activation_time, 0);
-            thp->schedinfo.ss_info->curr_budget =
-                timespec2nsec(&param->ss_init_budget);
+            snap_time(&ss_info->activation_time, 0);
+            ss_info->curr_budget = budget;
         }
 
-        /* If there is a change in the attributes, we must make the change and
-         * let the ramifications flow through to the other components that deal
-         * with the SS alg.
+        /* A change in the attributes is made here and its ramifications flow
+         * through to the other components that deal with the SS alg.
          */
-        if (thp->schedinfo.ss_info->low_priority == param->ss_low_priority &&
-            thp->schedinfo.ss_info->max_repl == param->ss_max_repl &&
-            thp->schedinfo.ss_info->repl_period ==
-                timespec2nsec(&param->ss_repl_period) &&
-            thp->schedinfo.ss_info->init_budget ==
-                timespec2nsec(&param->ss_init_budget)) {
-            /* No change, don't do anything */
-        } else {
-            thp->schedinfo.ss_info->low_priority =
-                (uint8_t) param->ss_low_priority;
-            thp->schedinfo.ss_info->max_repl = (uint16_t) param->ss_max_repl;
-            thp->schedinfo.ss_info->repl_period =
-                timespec2nsec(&param->ss_repl_period);
-            thp->schedinfo.ss_info->init_budget =
-                timespec2nsec(&param->ss_init_budget);
+        ss_info->low_priority = (uint8_t) param->ss_low_priority;
+        ss_info->max_repl = (uint16_t) param->ss_max_repl;
+        ss_info->repl_period = period;
+        ss_info->init_budget = budget;
 
-            /* If dropped, then adjust to the low priority, save hi priority */
-            if (thp->schedinfo.ss_info->org_priority != 0) {
-                thp->schedinfo.ss_info->org_priority = (uint8_t) new_prio;
-                new_prio = (unsigned) param->ss_low_priority;
-            }
-        }
+        /* If dropped, then adjust to the low priority, save hi priority */
+        ss_set_base(thp, new_prio);
+
+        /* In the same hold: once the policy shows, a block may drop thp. */
+        thp->policy = SCHED_SPORADIC;
+        kspinlock_unlock_irqrestore(&ss_repl_slock, sie);
     } else {
         if (thp->policy == SCHED_SPORADIC) {
             thp->policy =
@@ -1438,17 +1465,17 @@ int rdecl sched_thread(thread_t *thp, int policy, struct sched_param *param)
             sched_ss_cleanup(thp);
         }
         RR_RESET_TICK(thp);
+
+        /* Change policy and priority after fiddling with attributes */
+        thp->policy = (uint8_t) policy;
+        thread_set_base_prio(thp, new_prio);
     }
 
-    /* Change policy and priority after fiddling with attributes */
-    thp->policy = (uint8_t) policy;
-
-    /* The base, and the end of a notification loan; any other loan above it
-     * holds until it ends. An unchanged priority still sends the caller to the
-     * tail of its level, as adjust_priority() did for an equal priority.
+    /* The end of a notification loan; any other loan above the base holds until
+     * it ends. An unchanged priority still sends the caller to the tail of its
+     * level, as adjust_priority() did for an equal priority.
      */
     thread_end_notification_loan(thp);
-    thread_set_base_prio(thp, new_prio);
     if (!thread_prio_update_dpp(thp, thp->dpp, 0) &&
         thp == get_active_thread(get_cpunum()))
         yield();
@@ -2786,7 +2813,7 @@ static void block_current(bool interrupt_wait)
          * hart) has not waited.
          */
         if (!ss_preempted(thp))
-            SS_STOP_RUNNING_LOCKED(thp, false);
+            SS_STOP_RUNNING_LOCKED(thp);
         rcu_sched_quiescent();
         set_active_thread(cpu, NULL);
 #if CONFIG_PROCESSORS_MAX > 1
@@ -2832,7 +2859,7 @@ static void block_current(bool interrupt_wait)
     if (thp != act && IS_SCHED_SS(thp)) {
         sched_account_switch(thp);
         if (!ss_preempted(thp))
-            SS_STOP_RUNNING_LOCKED(thp, false);
+            SS_STOP_RUNNING_LOCKED(thp);
     }
 
     mark_running(act);
@@ -2903,7 +2930,7 @@ static void rdecl block_release(int newstate, kspinlock_t *to_release)
         unsigned cpu = get_cpunum();
         /* bill before reporting the quiescent state */
         sched_account_switch(NULL);
-        SS_STOP_RUNNING_LOCKED(thp, false);
+        SS_STOP_RUNNING_LOCKED(thp);
         rcu_sched_quiescent();
         set_active_thread(cpu, NULL);
 #if CONFIG_PROCESSORS_MAX > 1
@@ -2937,7 +2964,7 @@ static void rdecl block_release(int newstate, kspinlock_t *to_release)
      */
     if (thp != act && IS_SCHED_SS(thp)) {
         sched_account_switch(thp);
-        SS_STOP_RUNNING_LOCKED(thp, false);
+        SS_STOP_RUNNING_LOCKED(thp);
     }
 
     mark_running(act);
@@ -3588,9 +3615,19 @@ static void rdecl block_and_ready_switch(thread_t *thp)
 
     /* We are blocking the active thread (externally) so stop the running Mark
      * the activation time for this new thread
+     *
+     * act is charged here, before FIND_HIGHEST below can let the lock go and an
+     * interrupt ready it while it is still current. sched_ss_queue leaves its
+     * activation alone then, so the next one starts with the charge: the old
+     * one, charged a second time, would give the budget back too early. Bill
+     * the stretch first, as at the other charges: the charge reads what has
+     * been consumed, and mark_running bills only after it.
      */
-    SS_STOP_RUNNING_LOCKED(
-        act, ((act->state == STATE_READY) || (act->state == STATE_RUNNING)));
+    if (IS_SCHED_SS(act) && !ss_preempted(act)) {
+        sched_account_switch(act);
+        SS_STOP_RUNNING_LOCKED(act);
+        sched_ss_activate(act);
+    }
     SS_MARK_ACTIVATION(thp);
 
 #if CONFIG_PROCESSORS_MAX > 1

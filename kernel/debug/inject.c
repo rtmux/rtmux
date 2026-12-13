@@ -67,7 +67,7 @@ static inline bool inject_op_is_status(unsigned op)
            op == INJECT_OP_POISON_PROCESS || op == INJECT_OP_STALL_REMOTE_PIN ||
            op == INJECT_OP_SOUL_GROW_CHECK ||
            op == INJECT_OP_COPIER_HOLD_INFO || op == INJECT_OP_WAKE_CLAIM ||
-           op == INJECT_OP_TAKE_RACE;
+           op == INJECT_OP_TAKE_RACE || op == INJECT_OP_SS_STATS;
 }
 
 atomic_ullong inject_spin_state;
@@ -437,6 +437,8 @@ static struct {
     [STALL_DETACH_PREEMPT] = {.pid = -1},
     [STALL_DETACH_WOKE] = {.pid = -1},
     [STALL_NOTIFY_STATUS] = {.pid = -1},
+    [STALL_SS_DROP] = {.pid = -1},
+    [STALL_SS_RESTORE] = {.pid = -1},
     [STALL_REPRIO_LOCK] = {.pid = -1},
     [STALL_READY_LINK] = {.pid = -1},
 };
@@ -1271,6 +1273,14 @@ void inject_sync_waker_stall(thread_t *thp)
     inject_stall_once(STALL_SYNC_WAKER, thp->process, thp);
 }
 
+/* Hold thp at site if it is the thread the site waits for. */
+static void inject_stall_tid(enum inject_site site, thread_t *thp)
+{
+    if (thp->tid + 1 ==
+        atomic_load_explicit(inject_arm_tid(site), memory_order_acquire))
+        inject_stall_once(site, thp->process, NULL);
+}
+
 /* Called by a thread about to publish a blocked state, after the pending checks
  * of its kernel call. Callers may hold a sync chain lock. Called by a hart that
  * has taken thp off another hart's run queue, between the two dispatch locks.
@@ -1278,9 +1288,7 @@ void inject_sync_waker_stall(thread_t *thp)
  */
 void inject_steal_stall(thread_t *thp)
 {
-    if (thp->tid + 1 ==
-        atomic_load_explicit(&stall_steal_tid, memory_order_acquire))
-        inject_stall_once(STALL_STEAL, thp->process, NULL);
+    inject_stall_tid(STALL_STEAL, thp);
 }
 
 /* Called by adjust_priority with a READY thp requeued at its new priority and
@@ -1288,17 +1296,7 @@ void inject_steal_stall(thread_t *thp)
  */
 void inject_reprio_stall(thread_t *thp)
 {
-    if (thp->tid + 1 ==
-        atomic_load_explicit(&stall_reprio_tid, memory_order_acquire))
-        inject_stall_once(STALL_REPRIO, thp->process, NULL);
-}
-
-/* Hold thp at site if it is the thread the site waits for. */
-static void inject_stall_tid(enum inject_site site, thread_t *thp)
-{
-    if (thp->tid + 1 ==
-        atomic_load_explicit(inject_arm_tid(site), memory_order_acquire))
-        inject_stall_once(site, thp->process, NULL);
+    inject_stall_tid(STALL_REPRIO, thp);
 }
 
 /* Called with the queue of thp looked up and not locked. */
@@ -1316,9 +1314,7 @@ void inject_ready_link_stall(thread_t *thp)
 
 void inject_block_stall(thread_t *thp)
 {
-    if (thp->tid + 1 ==
-        atomic_load_explicit(&stall_block_tid, memory_order_acquire))
-        inject_stall_once(STALL_BLOCK, thp->process, NULL);
+    inject_stall_tid(STALL_BLOCK, thp);
 }
 
 /* Called by a reply, an error or a follow-up copy after the rcvid lookup,
@@ -1576,6 +1572,93 @@ static bool inject_receive_parked(void *raw)
 void inject_notification_status_window(const thread_t *thp)
 {
     inject_stall_once(STALL_NOTIFY_STATUS, thp->process, NULL);
+}
+
+/* A thread as one word, its process above its tid; 0 without a process. */
+static unsigned long long inject_thread_key(const thread_t *thp)
+{
+    return thp->process
+               ? (unsigned long long) thp->process->pid << 32 | (thp->tid + 1)
+               : 0;
+}
+
+/* The thread whose sporadic steps are counted (inject_thread_key), 0 for none.
+ */
+static atomic_ullong ss_watched;
+static atomic_uint ss_counter[INJECT_SS_IDLE + 1];
+
+static bool inject_ss_watched(const thread_t *thp)
+{
+    return atomic_load_explicit(&ss_watched, memory_order_acquire) ==
+           inject_thread_key(thp);
+}
+
+/* Called with the replenishment lock held, the budget of thp just refilled, due
+ * at due.
+ */
+void inject_note_ss_replenish(const thread_t *thp, uint64_t due)
+{
+    uint64_t now;
+    unsigned late;
+
+    if (!inject_ss_watched(thp))
+        return;
+    snap_time(&now, 0);
+    late = now > due ? (unsigned) ((now - due) / 1000000U) : 0;
+    if (late > atomic_load_explicit(&ss_counter[INJECT_SS_LATE_MS],
+                                    memory_order_relaxed))
+        atomic_store_explicit(&ss_counter[INJECT_SS_LATE_MS], late,
+                              memory_order_relaxed);
+    if (!get_active_thread(get_cpunum()) ||
+        get_active_thread(get_cpunum()) == get_pcpu()->pc_idle_thp)
+        atomic_fetch_add_explicit(&ss_counter[INJECT_SS_IDLE], 1,
+                                  memory_order_relaxed);
+    atomic_fetch_add_explicit(&ss_counter[INJECT_SS_REPLENISHED], 1,
+                              memory_order_release);
+}
+
+/* A block or an expiry of thp has been charged, or found not to be. */
+void inject_note_ss_charge(const thread_t *thp)
+{
+    if (inject_ss_watched(thp))
+        atomic_fetch_add_explicit(&ss_counter[INJECT_SS_CHARGES], 1,
+                                  memory_order_release);
+}
+
+struct inject_ss_wait {
+    unsigned counter, from;
+};
+
+static bool inject_ss_counted(void *raw)
+{
+    const struct inject_ss_wait *w = raw;
+
+    return atomic_load_explicit(&ss_counter[w->counter],
+                                memory_order_acquire) != w->from;
+}
+
+static void inject_ss_window(const thread_t *thp,
+                             enum inject_site site,
+                             unsigned counter)
+{
+    struct inject_ss_wait w = {.counter = counter};
+
+    if (!inject_ss_watched(thp))
+        return;
+    w.from = atomic_load_explicit(&ss_counter[counter], memory_order_acquire);
+    (void) inject_stall_pred(site, thp->process->pid, NULL, NULL,
+                             inject_ss_counted, &w);
+}
+
+void inject_ss_drop_window(const thread_t *thp)
+{
+    inject_ss_window(thp, STALL_SS_DROP, INJECT_SS_REPLENISHED);
+}
+
+void inject_ss_restore_window(const thread_t *thp)
+{
+    if (thp != get_active_thread(get_cpunum()))
+        inject_ss_window(thp, STALL_SS_RESTORE, INJECT_SS_CHARGES);
 }
 
 /* INJECT_SEEN_READY_*, and the harts in the window, whose hold goes by it: it
@@ -2875,13 +2958,6 @@ static struct stop_park_probe {
  */
 static const thread_t *_Atomic stop_waited;
 
-static unsigned long long inject_stop_park_key(const thread_t *thp)
-{
-    return thp->process
-               ? (unsigned long long) thp->process->pid << 32 | (thp->tid + 1)
-               : 0;
-}
-
 static bool inject_stop_park_continued(void *arg)
 {
     return atomic_load_explicit(&stop_waited, memory_order_acquire) == arg;
@@ -2917,7 +2993,7 @@ void inject_note_stop_ready(const thread_t *thp)
     if (thp->state != STATE_STOPPED)
         return;
     for (int i = 0; i < 2; i++)
-        if (inject_stop_park_key(thp) ==
+        if (inject_thread_key(thp) ==
             atomic_load_explicit(&stop_park_probe[i].target,
                                  memory_order_acquire))
             atomic_fetch_add_explicit(&stop_park_probe[i].readies, 1,
@@ -3027,6 +3103,29 @@ void inject_switch_stall(thread_t *thp)
     if (thp && thp->tid + 1 == atomic_load_explicit(&stall_switch_tid,
                                                     memory_order_acquire))
         inject_stall_once(STALL_SWITCH, thp->process, NULL);
+}
+
+/* SWITCH_UNBLOCK: the pid and tid armed, 0 when taken. */
+static _Atomic uint64_t switch_unblock;
+
+/* Called where inject_switch_stall is while the hart looks for a thread to
+ * steal, with the dispatch lock dropped.
+ */
+void inject_switch_unblock(unsigned cpu)
+{
+    thread_t *thp = get_active_thread(cpu);
+    uint64_t key = atomic_load_explicit(&switch_unblock, memory_order_acquire);
+    unsigned long irq;
+
+    if (!key || !thp || inject_thread_key(thp) != key ||
+        thp->state == STATE_RUNNING || thp->state == STATE_READY ||
+        !atomic_compare_exchange_strong(&switch_unblock, &key, 0))
+        return;
+    irq = interrupt_save();
+    get_pcpu()->pc_kspin_depth++;
+    (void) force_ready(thp, EINTR);
+    get_pcpu()->pc_kspin_depth--;
+    interrupt_restore(irq);
 }
 
 /* Called from object_alloc before it touches the free list. Ordinary allocation
@@ -3869,6 +3968,43 @@ void kext_debug_inject(void *data)
     case INJECT_OP_STALL_NOTIFY_STATUS:
         ret = inject_stall_arm(STALL_NOTIFY_STATUS, arg0, arg1);
         break;
+    case INJECT_OP_SS_WATCH:
+        if (arg0 > INT32_MAX || arg1 > UINT32_MAX) {
+            ret = EINVAL;
+            break;
+        }
+        atomic_store_explicit(&ss_watched, 0, memory_order_release);
+        for (unsigned i = 0; i <= INJECT_SS_IDLE; i++)
+            atomic_store_explicit(&ss_counter[i], 0, memory_order_relaxed);
+        if (arg1)
+            atomic_store_explicit(&ss_watched, arg0 << 32 | arg1,
+                                  memory_order_release);
+        ret = EOK;
+        break;
+    case INJECT_OP_SWITCH_UNBLOCK:
+        if (arg0 > INT32_MAX || arg1 > UINT32_MAX || !arg0 != !arg1) {
+            ret = EINVAL;
+            break;
+        }
+        if (!arg0) {
+            ret = atomic_load(&switch_unblock) ? EAGAIN : EOK;
+            break;
+        }
+        atomic_store(&switch_unblock, arg0 << 32 | arg1);
+        ret = EOK;
+        break;
+    case INJECT_OP_SS_STATS:
+        ret = arg0 <= INJECT_SS_IDLE
+                  ? (int) atomic_load_explicit(&ss_counter[arg0],
+                                               memory_order_acquire)
+                  : -EINVAL;
+        break;
+    case INJECT_OP_STALL_SS_DROP:
+        ret = inject_stall_arm(STALL_SS_DROP, arg0, arg1);
+        break;
+    case INJECT_OP_STALL_SS_RESTORE:
+        ret = inject_stall_arm(STALL_SS_RESTORE, arg0, arg1);
+        break;
     case INJECT_OP_STALL_CLAIM_HELD:
         ret = inject_stall_arm(STALL_CLAIM_HELD, arg0, arg1);
         break;
@@ -3916,6 +4052,12 @@ void kext_debug_inject(void *data)
             ret = atomic_load_explicit(
                 &stall_site[STALL_NOTIFY_STATUS].released_seen,
                 memory_order_acquire);
+        else if (arg0 == INJECT_SITE_SS_DROP_DONE)
+            ret = atomic_load_explicit(&stall_site[STALL_SS_DROP].done_seen,
+                                       memory_order_acquire);
+        else if (arg0 == INJECT_SITE_SS_RESTORE_DONE)
+            ret = atomic_load_explicit(&stall_site[STALL_SS_RESTORE].done_seen,
+                                       memory_order_acquire);
         else if (arg0 == INJECT_SITE_SEEN_READY_DONE)
             ret = atomic_load_explicit(&stall_site[STALL_SEEN_READY].done_seen,
                                        memory_order_acquire);

@@ -5859,26 +5859,29 @@ provenance block exist.
 After its budget-drop phase, the sporadic-budget probe runs six sporadic
 threads on harts 1 to 3 (budget 2 ms, period 10 ms) that burn 1 ms or more
 between blocks, so each exhausts, blocks and is replenished all the time,
-while a churn thread flips their policy and starts and joins short-lived
-sporadic threads for three seconds. A thread seen at its low priority for more
-than one second counts as stuck. Seven four-hart QEMU boots of the final tree
-gave 6,976 to 7,136 worker cycles, 181 to 835 samples at the low priority and
-no stuck thread. With the lock taken out of the replenishment functions the
-kernel crashes in the cleanup check in each of three boots. That check is what
-detects a missing lock: the stuck-thread count alone does not, because the
-churn thread resets a thread's state and can rescue one whose replenishment was
-lost. The hold of
-`ss_repl_slock` is one walk of a list with an entry per sporadic thread; it is
-not timed. Interrupts also stay off through the priority change that follows a
-drop made outside the dispatch lock (a budget found spent at a tick) and the
-one that restores a dropped thread: one `thread_prio_update_dpp`, whose
-priority-inheritance chain walk is bounded by the chain depth and not timed.
+while a churn thread flips the policy of two more such threads and starts and
+joins short-lived sporadic threads for three seconds. One of the six seen at its
+low priority for more than one second counts as stuck; the two others do not
+count, since setting a thread's policy puts a lost replenishment right.
+With the lock taken out of the replenishment functions the kernel crashes in the
+cleanup check in each of three boots. The hold of `ss_repl_slock` is one walk of
+a list with an entry per sporadic thread; it is not timed. Interrupts also stay
+off through the priority change that restores a dropped thread: one
+`thread_prio_update_dpp`, whose priority-inheritance chain walk is bounded by
+the chain depth.
 
-A replenishment can run well after its due time on a mostly idle system: in
-one diagnostic boot an entry due at 1,450 ms was applied at 1,696 ms, because
-`sched_ss_adjust` runs only from `resched_default` on a hart that is running a
-thread when a tick finds the entry due. That is how the pass is invoked, which
-the lock does not change.
+Measured in this mode on four harts under QEMU on a loaded host (10 MHz
+timebase, so 0.1 us steps, in power-of-two buckets; a maximum includes time the
+host took the vCPU away): a drop that a tick finds due used to keep interrupts
+off from the look at the budget to the end of its priority change, for less than
+51 to 102 us in the median and for at most 1.7 ms in the median boot. The charge
+and the priority change are now two sections with interrupts on between them.
+The first, the hold of `ss_repl_slock`, takes less than 3 to 6 us in the median
+and at most 0.4 ms in the median boot (timed before the kick of the boot hart's
+clock was put back in it). The second, the hold of `sync_pi_slock` over the
+change, was not timed by itself. A restore is unchanged: less than 26 to 51 us in the median
+and 1.6 to 1.8 ms at most in the median boot.
+
 A priority change reads the thread's queue again once it has that queue's lock
 and tries again if a wakeup or a steal moved the thread (`thread_lock_dispatch`).
 A try is one dispatch lock and follows a wakeup or steal of that thread made
@@ -5887,6 +5890,12 @@ meanwhile. A caller with interrupts off keeps them off over the tries. In 60
 boots of this mode with the change held before the lock for 200 us and each
 wakeup before its link for 2 ms, four changes tried again, once each.
 
+On an idle system no hart runs the resched that makes a due replenishment, so
+the boot hart, whose idle timer is armed for the earliest due time, makes it in
+its idle loop on SMP, with interrupts on between two of them. A pass makes every
+due one, at most one per sporadic thread, and a timer that comes due meanwhile
+waits for its end. Without that an entry waited for the next thread to run: one
+due at 1,450 ms was applied at 1,696 ms in a diagnostic boot.
 
 ## Runtime Footprint Gate
 

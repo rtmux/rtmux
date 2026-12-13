@@ -444,8 +444,8 @@ EXT kspinlock_t thread_stop_slock;
 
 /* Guards the sporadic replenishment list (ss_replenish_list), the earliest
  * deadline published in ss_replenish_time, and each sporadic thread's
- * replenishment entry and transition flags; the parameters that sched_thread
- * stores are not under it (docs/smp-contract.md). Rank SS_REPL, a leaf.
+ * replenishment entry, parameters and org_priority, with its base priority
+ * (docs/smp-contract.md). Rank SS_REPL, a leaf.
  */
 EXT kspinlock_t ss_repl_slock;
 

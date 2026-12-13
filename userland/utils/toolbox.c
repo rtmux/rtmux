@@ -208,6 +208,9 @@ static const struct toolbox_applet applets[] = {
      "xfer-trace PID | xfer-stats N | copier-hold-info | "
      "stall-claim-held PID MS | stall-force-claimed PID MS | "
      "stall-notify-claim PID MS | stall-notify-status PID MS | "
+     "stall-ss-drop PID MS | stall-ss-restore PID MS | "
+     "ss-watch PID TID | switch-unblock PID TID | switch-unblock-taken | "
+     "ss-stats N | "
      "stall-seen-ready PID MS [parked|copy|now|dead] | "
      "stall-cap-peek PID TID | stall-send-pick PID TID | "
      "stall-cap-sweep PID TID MS | "
@@ -4242,6 +4245,10 @@ static int applet_inject(int argc, char **argv)
             [INJECT_SITE_SEEN_READY_DONE] = "seen-ready-done",
             [STALL_NOTIFY_STATUS] = "notify-status",
             [INJECT_SITE_NOTIFY_STATUS_RELEASED] = "notify-status-released",
+            [STALL_SS_DROP] = "ss-drop",
+            [INJECT_SITE_SS_DROP_DONE] = "ss-drop-done",
+            [STALL_SS_RESTORE] = "ss-restore",
+            [INJECT_SITE_SS_RESTORE_DONE] = "ss-restore-done",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -4368,6 +4375,8 @@ static int applet_inject(int argc, char **argv)
                                   ? INJECT_OP_STALL_STEAL
                                   : INJECT_OP_STALL_REPRIO,
                               argv[2], argv[3], argv[4]);
+    } else if (argc == 2 && !strcmp(argv[1], "switch-unblock-taken")) {
+        rc = inject_call(INJECT_OP_SWITCH_UNBLOCK, 0, 0);
     } else if (argc == 5 && !strcmp(argv[1], "stall-reprio-lock")) {
         return inject_tid_arm(INJECT_OP_STALL_REPRIO_LOCK, argv[2], argv[3],
                               argv[4]);
@@ -4422,15 +4431,27 @@ static int applet_inject(int argc, char **argv)
                                                : INJECT_OP_STALL_TIMER_FIRE,
             argv[2], argv[3], argv[4]);
     } else if (argc == 4 && (!strcmp(argv[1], "stall-notify-claim") ||
-                             !strcmp(argv[1], "stall-notify-status"))) {
-        uint64_t pid, ms;
+                             !strcmp(argv[1], "stall-notify-status") ||
+                             !strcmp(argv[1], "ss-watch") ||
+                             !strcmp(argv[1], "switch-unblock") ||
+                             !strcmp(argv[1], "stall-ss-drop") ||
+                             !strcmp(argv[1], "stall-ss-restore"))) {
+        /* A pid, and a time in ms or, for ss-watch and switch-unblock, a tid.
+         */
+        uint64_t pid, arg;
 
-        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms))
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &arg))
             return 2;
-        rc = inject_call(!strcmp(argv[1], "stall-notify-claim")
-                             ? INJECT_OP_STALL_NOTIFY_CLAIM
-                             : INJECT_OP_STALL_NOTIFY_STATUS,
-                         pid, ms);
+        rc = inject_call(
+            !strcmp(argv[1], "stall-notify-claim")
+                ? INJECT_OP_STALL_NOTIFY_CLAIM
+            : !strcmp(argv[1], "stall-notify-status")
+                ? INJECT_OP_STALL_NOTIFY_STATUS
+            : !strcmp(argv[1], "ss-watch")       ? INJECT_OP_SS_WATCH
+            : !strcmp(argv[1], "switch-unblock") ? INJECT_OP_SWITCH_UNBLOCK
+            : !strcmp(argv[1], "stall-ss-drop")  ? INJECT_OP_STALL_SS_DROP
+                                                 : INJECT_OP_STALL_SS_RESTORE,
+            pid, arg);
     } else if ((argc == 4 || argc == 5) &&
                !strcmp(argv[1], "stall-seen-ready")) {
         static const char *const untils[] = {
@@ -4533,11 +4554,14 @@ static int applet_inject(int argc, char **argv)
         return 0;
     } else if (argc == 3 && !strcmp(argv[1], "xfer-trace")) {
         rc = inject_call(INJECT_OP_XFER_TRACE, strtoul(argv[2], NULL, 0), 0);
-    } else if (argc == 3 && !strcmp(argv[1], "xfer-stats")) {
+    } else if (argc == 3 && (!strcmp(argv[1], "ss-stats") ||
+                             !strcmp(argv[1], "xfer-stats"))) {
         /* Exit status: the counter, capped at 200 (it is a small number). */
-        rc = inject_call(INJECT_OP_XFER_STATS, strtoul(argv[2], NULL, 0), 0);
+        rc = inject_call(!strcmp(argv[1], "ss-stats") ? INJECT_OP_SS_STATS
+                                                      : INJECT_OP_XFER_STATS,
+                         strtoul(argv[2], NULL, 0), 0);
         if (rc >= 0)
-            printf("xfer-stats[%s]=%d\n", argv[2], rc);
+            printf("%s[%s]=%d\n", argv[1], argv[2], rc);
         return rc < 0 ? 255 : (rc > 200 ? 200 : rc);
     } else if (argc == 2 && !strcmp(argv[1], "copier-hold-info")) {
         static const char *const how[INJECT_COPIER_HOLD_HOWS] = {

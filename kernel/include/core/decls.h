@@ -634,10 +634,15 @@ bool inject_note_rcu_wait(unsigned cpu);
 void inject_intr_before_switch(thread_t *thp);
 void inject_intr_after_select(thread_t *thp, const thread_t *chosen);
 void inject_block_stall(thread_t *thp);
+void inject_note_ss_replenish(const thread_t *thp, uint64_t due);
+void inject_note_ss_charge(const thread_t *thp);
+void inject_ss_drop_window(const thread_t *thp);
+void inject_ss_restore_window(const thread_t *thp);
 void inject_steal_stall(thread_t *thp);
 void inject_reprio_stall(thread_t *thp);
 void inject_reprio_lock_stall(thread_t *thp);
 void inject_ready_link_stall(thread_t *thp);
+void inject_switch_unblock(unsigned cpu);
 extern atomic_uint inject_empty_steal_locks;
 extern atomic_uint inject_as_slock_takes;
 #define inject_note_as_slock() \
@@ -706,6 +711,23 @@ static inline void inject_intr_after_select(thread_t *thp,
     (void) thp;
     (void) chosen;
 }
+static inline void inject_note_ss_replenish(const thread_t *thp, uint64_t due)
+{
+    (void) thp;
+    (void) due;
+}
+static inline void inject_note_ss_charge(const thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_ss_drop_window(const thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_ss_restore_window(const thread_t *thp)
+{
+    (void) thp;
+}
 static inline void inject_block_stall(thread_t *thp)
 {
     (void) thp;
@@ -725,6 +747,10 @@ static inline void inject_reprio_lock_stall(thread_t *thp)
 static inline void inject_ready_link_stall(thread_t *thp)
 {
     (void) thp;
+}
+static inline void inject_switch_unblock(unsigned cpu)
+{
+    (void) cpu;
 }
 #define inject_note_empty_steal_lock(dpp) ((void) 0)
 #define inject_note_futile_steal_lock(scan, src) ((void) 0)

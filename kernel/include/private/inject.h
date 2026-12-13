@@ -868,6 +868,33 @@ enum {
  */
 #define INJECT_OP_STALL_NOTIFY_STATUS 240
 
+/* SS_WATCH(pid, tid): count the sporadic steps of one thread (its tid as a
+ * pthread_t) from here on, and have the two stalls below act on it; tid 0
+ * counts nothing. SS_STATS(which) reads a count.
+ */
+#define INJECT_OP_SS_WATCH 241
+#define INJECT_OP_SS_STATS 242
+#define INJECT_SS_REPLENISHED 0U /* replenishments made */
+#define INJECT_SS_LATE_MS 1U     /* the latest of them after its due time */
+#define INJECT_SS_CHARGES 2U     /* blocks and expiries looked at */
+#define INJECT_SS_IDLE 3U        /* (the last) those of a hart with no thread */
+
+/* STALL_SS_DROP(pid, ms): the next drop of the watched thread to its low
+ * priority is held once it is decided and before the thread is brought to it,
+ * until the thread's budget has been replenished, the site is released or ms
+ * milliseconds pass. SITE_STATUS(INJECT_SITE_SS_DROP_DONE) reports whether it
+ * was replenished.
+ */
+#define INJECT_OP_STALL_SS_DROP 243
+
+/* STALL_SS_RESTORE(pid, ms): the next replenishment that gives the watched
+ * thread its priority back, made on a hart that does not run it, is held before
+ * the thread is brought to it, until a block or an expiry of the thread has
+ * been looked at, the site is released or ms milliseconds pass.
+ * SITE_STATUS(INJECT_SITE_SS_RESTORE_DONE) reports whether one was.
+ */
+#define INJECT_OP_STALL_SS_RESTORE 244
+
 /* STALL_REPRIO_LOCK(pid, tid << 32 | ms): the next priority change of thread
  * tid (as pthread_t) of pid holds the changing hart for ms milliseconds between
  * its look at the queue the thread is on and the lock of that queue: a wakeup
@@ -881,6 +908,14 @@ enum {
  * with the lock of that queue held.
  */
 #define INJECT_OP_STALL_READY_LINK 246
+
+/* SWITCH_UNBLOCK(pid, tid): ends the next wait of thread tid (as pthread_t) of
+ * pid in the window of STALL_SWITCH where its hart looks at the others for a
+ * thread to steal, on that hart and with interrupts off, as an interrupt taken
+ * there would (force_ready). With pid 0 ret is 0 if the last one armed was
+ * taken, else EAGAIN.
+ */
+#define INJECT_OP_SWITCH_UNBLOCK 247
 
 /* COPIER_HOLD_INFO(0, 0): the last STALL_COPIER hold, for a test to report when
  * its check fails, in one snapshot: INJECT_COPIER_HOLD_NONE if none was taken
@@ -1055,6 +1090,8 @@ enum inject_site {
     STALL_DETACH_PREEMPT,
     STALL_DETACH_WOKE,
     STALL_NOTIFY_STATUS,
+    STALL_SS_DROP,
+    STALL_SS_RESTORE,
     STALL_REPRIO_LOCK,
     STALL_READY_LINK,
     STALL_SITES,
@@ -1079,7 +1116,9 @@ enum inject_site {
     INJECT_SITE_KEYDATA_RELEASED,
     INJECT_SITE_NOTIFY_CLAIM_WOKEN,
     INJECT_SITE_SEEN_READY_DONE,
-    INJECT_SITE_NOTIFY_STATUS_RELEASED
+    INJECT_SITE_NOTIFY_STATUS_RELEASED,
+    INJECT_SITE_SS_DROP_DONE,
+    INJECT_SITE_SS_RESTORE_DONE
 };
 
 #define INJECT_SPIN_MAX_MS 10000

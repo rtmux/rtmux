@@ -371,7 +371,7 @@ int rdecl sched_ss_adjust(void);
 void rdecl sched_ss_update(thread_t *thp,
                            sched_info_t *ssinfo,
                            sched_replenish_t *ssrepl,
-                           int drop);
+                           bool expired);
 void rdecl sched_ss_block(thread_t *thp, int preempted);
 void rdecl sched_ss_queue(thread_t *thp);
 

@@ -1028,12 +1028,6 @@ void xfer_handler_check_exit(void);
 
 /* Sporadic scheduling */
 
-/* sched_ss_update's drop argument: 0 no drop, SS_DROP_BLOCK a block that has
- * reached the replenishment limit, SS_DROP_EXPIRY the budget found spent.
- */
-#define SS_DROP_BLOCK 1
-#define SS_DROP_EXPIRY 2
-
 #define IS_SCHED_SS(thp) ((thp)->policy == SCHED_SPORADIC)
 
 /* Note the running time for this thread. This may cause a call to adjust
@@ -1049,13 +1043,14 @@ void xfer_handler_check_exit(void);
 /* The same, for a caller that already holds the dispatch lock and has just
  * blocked thp. adjust_priority takes that lock itself and must not be entered
  * with it held, so a budget-exhausted drop is applied directly: thp is off
- * every ready queue, and only its priority field needs to change.
+ * every ready queue. ss_drop_locked only lowers its priority, and a raise made
+ * meanwhile is settled later (thread_prio_defer_settle).
  */
-#define SS_STOP_RUNNING_LOCKED(thp, preempted)          \
+#define SS_STOP_RUNNING_LOCKED(thp)                     \
     do {                                                \
         if (IS_SCHED_SS((thp))) {                       \
             (thp)->schedinfo.ss_info->sched_locked = 1; \
-            sched_ss_block((thp), (preempted));         \
+            sched_ss_block((thp), 0);                   \
             (thp)->schedinfo.ss_info->sched_locked = 0; \
         }                                               \
     } while (0)
@@ -1078,8 +1073,7 @@ void xfer_handler_check_exit(void);
     if (IS_SCHED_SS((thp)) && (thp)->schedinfo.ss_info->curr_budget == 0 && \
         (thp)->schedinfo.ss_info->org_priority == 0) {                      \
         sched_ss_update((thp), (thp)->schedinfo.ss_info,                    \
-                        &((thp)->schedinfo.ss_info->replenishment),         \
-                        SS_DROP_EXPIRY);                                    \
+                        &((thp)->schedinfo.ss_info->replenishment), true);  \
     }
 
 /* External-scheduler identification Assigned to core/globals.h: scheduler_type

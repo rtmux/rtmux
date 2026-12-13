@@ -278,11 +278,15 @@ static int become_sporadic(unsigned budget_ms, unsigned period_ms, unsigned cpu)
 
 /* Sporadic threads on several harts whose budget is a fraction of what they
  * burn between blocks, so each one exhausts, blocks and is replenished all the
- * time, while a churn thread flips their policy and starts and ends sporadic
- * threads. A replenishment list entry lost to a race leaves a thread dropped
- * for good; a corrupted list crashes the kernel.
+ * time, while a churn thread flips the policy of some of them and starts and
+ * ends sporadic threads. A replenishment list entry lost to a race leaves a
+ * thread dropped for good; a corrupted list crashes the kernel. Only threads
+ * whose policy the churn leaves alone are watched for the first: setting it
+ * anew would put a lost replenishment right.
  */
-#define STRESS_WORKERS 6
+#define STRESS_WATCHED 6
+#define STRESS_FLIPPED 2
+#define STRESS_WORKERS (STRESS_WATCHED + STRESS_FLIPPED)
 #define STRESS_BUDGET_MS 2
 #define STRESS_PERIOD_MS 10
 #define STRESS_RUN_MS 3000
@@ -317,11 +321,12 @@ static void *stress_worker(void *arg)
         if (prio == SS_LO_PRIO) {
             if (!low_since)
                 low_since = t;
-            else if (t - low_since > STRESS_STUCK_NS) {
+            else if (id < STRESS_WATCHED && t - low_since > STRESS_STUCK_NS) {
                 atomic_fetch_add(&stress_stuck, 1U);
                 low_since = t;
             }
-            atomic_fetch_add(&stress_lows, 1U);
+            if (id < STRESS_WATCHED)
+                atomic_fetch_add(&stress_lows, 1U);
         } else {
             low_since = 0;
         }
@@ -356,7 +361,7 @@ static void *stress_churn(void *unused)
 
     (void) unused;
     while (!atomic_load(&stress_stop)) {
-        unsigned id = n++ % STRESS_WORKERS;
+        unsigned id = STRESS_WATCHED + n++ % STRESS_FLIPPED;
         pthread_t t;
 
         (void) __sched_set(0, stress_tid[id], SCHED_FIFO, &fifo);
