@@ -136,6 +136,7 @@ void _ioserv_handler(ioserv_context_t *ctp)
                 if (((unsigned) msg->notify.i.flags & _NOTIFY_COND_EXTEN) &&
                     (msg->notify.i.action &
                      _NOTIFY_ACTION_POLL)) { /* POLL or POLLARM */
+                    ctp->offset = 0;
                     n = _ioserv_notify_handler(ctp, msg);
                     break;
                 }
