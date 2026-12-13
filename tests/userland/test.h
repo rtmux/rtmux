@@ -127,6 +127,8 @@ void stall_watch_finish(struct stall_watch *);
 int stall_watch_entered(struct stall_watch *);
 int inject_run(const char *a1, const char *a2, const char *a3);
 int inject_run4(const char *a1, const char *a2, const char *a3, const char *a4);
+/* One counter of INJECT_OP_XFER_STATS; -1 if it could not be read. */
+int inject_xfer_stat(unsigned counter);
 int inject_rcu_stall_waits(int hart, bool reset);
 int inject_rcu_stall_waits_all(bool reset);
 struct inject_serve {

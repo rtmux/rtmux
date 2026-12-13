@@ -5703,14 +5703,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6194
-p99-count: 6194
-budget-count: 6194
+max-count: 6196
+p99-count: 6196
+budget-count: 6196
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5722,14 +5722,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 7742
-p99-count: 7742
-budget-count: 7742
+max-count: 7784
+p99-count: 7784
+budget-count: 7784
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5760,14 +5760,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 5363
-p99-count: 5363
-budget-count: 5363
+max-count: 5367
+p99-count: 5367
+budget-count: 5367
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5879,6 +5879,14 @@ one diagnostic boot an entry due at 1,450 ms was applied at 1,696 ms, because
 `sched_ss_adjust` runs only from `resched_default` on a hart that is running a
 thread when a tick finds the entry due. That is how the pass is invoked, which
 the lock does not change.
+A priority change reads the thread's queue again once it has that queue's lock
+and tries again if a wakeup or a steal moved the thread (`thread_lock_dispatch`).
+A try is one dispatch lock and follows a wakeup or steal of that thread made
+since the last one, so their number is bounded by how often other harts can move it
+meanwhile. A caller with interrupts off keeps them off over the tries. In 60
+boots of this mode with the change held before the lock for 200 us and each
+wakeup before its link for 2 ms, four changes tried again, once each.
+
 
 ## Runtime Footprint Gate
 

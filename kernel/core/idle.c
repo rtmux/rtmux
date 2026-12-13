@@ -228,9 +228,8 @@ thread_t *idle_pick_thread(unsigned cpu)
                         continue;
                     }
                     /* Migrate ownership to this CPU's instance. */
-                    thp->dpp = pcpu_array[cpu].pc_dispatch;
-                    thp->state = STATE_RUNNING;
                     thp->runcpu = cpu;
+                    thread_publish_stolen(thp, pcpu_array[cpu].pc_dispatch);
                     kspinlock_unlock_irqrestore(&dpp->lock, sie);
                     return thp;
                 }

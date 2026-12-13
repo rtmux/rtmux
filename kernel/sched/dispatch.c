@@ -418,15 +418,14 @@ static thread_t *rdecl select_thread_default(int cpu, int prio)
                         settled = false;
                         continue;
                     }
-                    thp->dpp = pcpu_array[cpu].pc_dispatch;
 
                     /* Off the queue, so no longer READY, before the lock drops:
                      * the local lock is taken only after it, and an unready()
                      * in between would unlink thp a second time. The caller
                      * makes it current (idle_pick_thread does the same).
                      */
-                    thp->state = STATE_RUNNING;
                     thp->runcpu = (unsigned) cpu;
+                    thread_publish_stolen(thp, pcpu_array[cpu].pc_dispatch);
                     SCHED_UNLOCK(odpp);
                     inject_steal_stall(thp);
                     SCHED_LOCK(pcpu_array[cpu].pc_dispatch);
@@ -1109,6 +1108,17 @@ static int ss_repl_remove(thread_t *thp)
     return found;
 }
 
+/* Wait for a grace period in a policy change. Its kernel call starts with
+ * interrupts off, and only a plain lock pair turns them on. They have to be on
+ * here: a hart that is waited for may itself wait, in a TLB shootdown, for this
+ * one to take its interrupt.
+ */
+static void sched_wait_readers(void)
+{
+    interrupt_enable_unnested();
+    rcu_sched_synchronize();
+}
+
 /**
  * This function will go through and clean-up after all of the SCHED_SPORADIC
  * pieces which might be floating around the system.
@@ -1156,11 +1166,12 @@ void rdecl sched_ss_cleanup(thread_t *thp)
      *
      * Legal here because every caller (sched_thread, thread_specret,
      * thread_destroy) is lock-free — rcu_sched_synchronize() crashes if a
-     * kspinlock is held. Cost: a sched_setscheduler() leaving SCHED_SPORADIC
-     * now blocks one grace period; it is a rare, non-realtime transition, but
-     * worth an RT-budget row if that path ever gets latency-sensitive.
+     * kspinlock is held — and sched_wait_readers turns interrupts on. Cost: a
+     * sched_setscheduler() leaving SCHED_SPORADIC now blocks one grace period;
+     * it is a rare, non-realtime transition, but worth an RT-budget row if that
+     * path ever gets latency-sensitive.
      */
-    rcu_sched_synchronize();
+    sched_wait_readers();
 
     /* No reader that saw the policy as sporadic is left: nothing can add the
      * entry again, so this unlink is the last.
@@ -1376,11 +1387,11 @@ int rdecl sched_thread(thread_t *thp, int policy, struct sched_param *param)
              * it publishes that store globally and waits every hart's in-flight
              * tick out (quiescing on interrupt return), so no tick observes the
              * stale RR policy once we write ss_info. Legal for the same reason
-             * as in sched_ss_cleanup() — this path is lock-free.
+             * as in sched_ss_cleanup().
              */
             thp->policy = SCHED_FIFO;
 
-            rcu_sched_synchronize();
+            sched_wait_readers();
 
             memset(ss_info, 0, sizeof(*thp->schedinfo.ss_info));
             ss_info->replenishment.thp = thp;
@@ -1840,13 +1851,16 @@ reread_state:
             snap_time(&thp->timestamp_last_block, 0);
         }
 #endif
+
         /* fall through */
     case STATE_RUNNING:
-        thp->restart = NULL; /* Abort any restart on a message pass */
-        /* Fall Through */
-
     case STATE_DEAD:
     case STATE_STOPPED:
+        /* thp->restart is left alone: a thread read as ready or running may
+         * have blocked in a transfer since, and the link is what its copy goes
+         * on by. One left by a transfer given up resumes nothing: a copy goes
+         * on only from the cursor of the call that made it (xfer_begin_call).
+         */
         goto success;
     case STATE_WAITPAGE:
     case STATE_STACK:
@@ -2067,16 +2081,6 @@ reread_state:
                 thread_prio_defer_settle(srv);
             inject_in_departure(0);
             thp->args.ms.server = NULL;
-        }
-        if (thp->restart) {
-            if ((thp->restart->flags &
-                 (RTMUX_FLG_THR_RCVINFO | RTMUX_FLG_THR_SHORT_MSG)) != 0) {
-                KCALL_RESTART(thp->restart);
-                atomic_clr(&thp->restart->flags,
-                           (RTMUX_FLG_THR_RCVINFO | RTMUX_FLG_THR_SHORT_MSG));
-                ITF_CLR(thp, RTMUX_ITF_SPECRET_PENDING);
-                thp->restart = NULL;
-            }
         }
 
         /* Clear the thread's stale back-reference before the last-link drop can
@@ -2652,7 +2656,7 @@ static void dispatch_requeue_head(thread_t *thp)
     if (thp->state != STATE_RUNNING && thp->state != STATE_READY)
         return;
     thp->dpp = dpp;
-    thp->state = STATE_READY;
+    thread_publish_ready(thp);
     DISPATCH_LINK_BEG(dpp, thp->priority, thp);
     DISPATCH_SET(dpp, thp);
 }
@@ -3058,7 +3062,8 @@ static void ready_on_hart(thread_t *thp,
 
     SCHED_LOCK(target_dpp);
     thp->dpp = target_dpp;
-    thp->state = STATE_READY;
+    thread_publish_ready(thp);
+    inject_ready_link_stall(thp);
     _TRACE_TH_EMIT_STATE(thp, READY);
     ready_enqueue_client(target_dpp, thp, prio, was_sendvnc);
     DISPATCH_SET(target_dpp, thp);
@@ -3304,10 +3309,10 @@ static void rdecl ready_default(thread_t *thp)
         }
 #endif
         /* No active thread on this CPU; its idle path can pick thp up. */
-        thp->state = STATE_READY;
+        dpp = pcpu_array[get_cpunum()].pc_dispatch;
+        thp->dpp = dpp;
+        thread_publish_ready(thp);
         _TRACE_TH_EMIT_STATE(thp, READY);
-        thp->dpp = pcpu_array[get_cpunum()].pc_dispatch;
-        dpp = thp->dpp;
         DISPATCH_LINK_END(dpp, prio, thp);
         DISPATCH_SET(dpp, thp);
 #if CONFIG_PROCESSORS_MAX > 1
@@ -3350,7 +3355,7 @@ static void rdecl ready_default(thread_t *thp)
              * Typically the server will block right after making the client
              * ready and then the client will run.
              */
-            thp->state = STATE_READY;
+            thread_publish_ready(thp);
             _TRACE_TH_EMIT_STATE(thp, READY);
             ready_enqueue_client(dpp, thp, prio, was_sendvnc);
             DISPATCH_SET(dpp, thp);
@@ -3445,7 +3450,7 @@ static void rdecl ready_default(thread_t *thp)
                 goto enqueue_done;
             }
         }
-        thp->state = STATE_READY;
+        thread_publish_ready(thp);
 
         /* If new thread is lower or equal prio, it goes at end of it's ready
          * queue, unless it was blocked due to a msg_sendvnc call (see the above
@@ -3632,7 +3637,7 @@ static void rdecl block_and_ready_switch(thread_t *thp)
     if (ipi_cpu >= 0)
         SENDIPI((unsigned) ipi_cpu, IPI_RESCHED);
 #endif
-    thp->state = STATE_READY;
+    thread_publish_ready(thp);
     _TRACE_TH_EMIT_STATE(thp, READY);
     FIND_HIGHEST(act);
     if (!act) {
@@ -4085,6 +4090,49 @@ static void reprio_tell_hart(int cpu, thread_t *act, unsigned prio)
 }
 #endif
 
+/* Lock the dispatch instance thp is on and read its state there. A thread read
+ * READY is linked on that queue and stays so until the lock is released: every
+ * hart that takes a thread off a queue holds that queue's lock. (Not the last
+ * resort of idle_pick_thread: it takes a READY kernel thread that it found on
+ * no queue under the lock of the idle hart alone.)
+ *
+ * thp->dpp names the lock, but a hart that readies thp or steals it changes dpp
+ * and state under the lock of another queue, so both are read again here:
+ *
+ *   ready:  holds the new queue's lock; stores dpp, then READY (release)
+ *   steal:  holds the old queue's lock; stores RUNNING, then dpp (release)
+ *   here:   holds dpp's lock; loads state, dpp and state, each with acquire
+ *
+ * (A preempted thread turns READY under the lock of the queue its dpp has named
+ * since it became current.)
+ *
+ * READY read together with an unchanged dpp is therefore the thread's place on
+ * this queue. A ready elsewhere that the first load sees shows its dpp to the
+ * second, unless thp has since been stolen to this hart's queue, off every list
+ * until its thief takes this lock; then the second load of state sees RUNNING,
+ * or a state given to it under this lock, which is held here.
+ *
+ * Each retry follows a store of dpp or of the state made since the last look,
+ * by a wakeup, a steal or thp itself as it begins to wait: between two of them
+ * thp runs or waits, and nothing repeats them while nothing schedules thp. A
+ * caller that holds another spinlock or has interrupts off keeps them off over
+ * all the tries.
+ */
+static kdispatch_t *thread_lock_dispatch(thread_t *thp, unsigned *state)
+{
+    for (;;) {
+        kdispatch_t *dpp = thp->dpp;
+
+        inject_reprio_lock_stall(thp);
+        SCHED_LOCK(dpp);
+        *state = __atomic_load_n(&thp->state, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&thp->dpp, __ATOMIC_ACQUIRE) == dpp &&
+            __atomic_load_n(&thp->state, __ATOMIC_ACQUIRE) == *state)
+            return dpp;
+        SCHED_UNLOCK(dpp);
+    }
+}
+
 /* adjust_priority_default takes sched_slock around its dispatch-list mutations.
  * It does not hold it across yield(), which context-switches. Callers MUST NOT
  * hold sched_slock on entry.
@@ -4096,7 +4144,7 @@ static void rdecl adjust_priority_default(thread_t *thp,
 {
     thread_t *act = get_active_thread(get_cpunum());
     kdispatch_t *dpp;
-    kdispatch_t *outer_dpp;
+    unsigned state;
 
     chk_dispatch(1);
     chk_thread(thp);
@@ -4109,14 +4157,10 @@ static void rdecl adjust_priority_default(thread_t *thp,
     }
 
     /* Lock the dispatch instance thp is on (may be a remote hart's
-     * percpu_dispatch[]): the body may LINK3_REM/BEG/END on thp's queue. The
-     * value snapshotted here is the lock released at the function tail.
+     * percpu_dispatch[]): the body may LINK3_REM/BEG/END on thp's queue.
      */
-    outer_dpp = thp->dpp;
-    SCHED_LOCK(outer_dpp);
-
-    dpp = thp->dpp;
-    switch (thp->state) {
+    dpp = thread_lock_dispatch(thp, &state);
+    switch (state) {
     case STATE_READY:
 #ifndef NDEBUG
         /* CRASHCHECK(thp == act), naming the thread. crash_halt writes to the
@@ -4367,7 +4411,7 @@ static void rdecl adjust_priority_default(thread_t *thp,
         thp->priority = (uint8_t) prio;
     }
     chk_dispatch(1);
-    SCHED_UNLOCK(outer_dpp);
+    SCHED_UNLOCK(dpp);
 }
 
 /* Publish the stop and its flags under the same lock as thread_stop_clear. A

@@ -81,6 +81,7 @@ static bool receive_blocked(pthread_t tid)
     return found;
 }
 
+/* 0, 1 if the case failed, or -1 if it also left its receiver behind. */
 static int faulting_delivery(bool detach, void *hole)
 {
     /* Static: a receiver left behind still uses its own. */
@@ -89,7 +90,7 @@ static int faulting_delivery(bool detach, void *hole)
     /* Past the receive timeout, which ends a receive that is still queued. */
     uint64_t join_ns = 2 * TIMEOUT_NS;
     struct faulting *f = &cases[detach];
-    int coid = -1, blocked, joined, ret = 1;
+    int coid = -1, blocked, joined = EOK, ret = 1;
     pthread_t t;
 
     f->hole = hole;
@@ -111,13 +112,18 @@ static int faulting_delivery(bool detach, void *hole)
         (void) msg_send_notification(coid, -1, _NOTIFICATION_CODE_MINAVAIL, 0);
 
     /* A receiver taken off the queue and never readied has no timeout left. */
-    (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_JOIN, NULL, &join_ns,
-                           NULL);
-    joined = pthread_join(t, NULL);
+    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_JOIN, NULL, &join_ns,
+                        NULL) == -1)
+        joined = errno; /* a join without it may never end */
+    if (joined == EOK)
+        joined = pthread_join(t, NULL);
     if (joined != EOK) {
+        /* The receiver may still run: it keeps the channel and its buffer. */
         fprintf(stderr, "lock-rank-stress: fault from a %s: join=%d\n", by,
                 joined);
-    } else if (blocked && f->rc == -1 && f->err == EFAULT) {
+        return -1;
+    }
+    if (blocked && f->rc == -1 && f->err == EFAULT) {
         printf("lock-rank-stress: timed receive fault from a %s ok\n", by);
         ret = 0;
     } else {
@@ -135,14 +141,15 @@ int notify_fault_stress(void)
 {
     size_t len = sizeof(struct _notification);
     void *hole = mmap(NULL, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, NOFD, 0);
-    int failed;
+    int sent, detached;
 
     if (hole == MAP_FAILED) {
         fprintf(stderr, "lock-rank-stress: no unmapped buffer\n");
         return 1;
     }
-    failed = faulting_delivery(false, hole);
-    failed |= faulting_delivery(true, hole);
-    (void) munmap(hole, len);
-    return failed;
+    sent = faulting_delivery(false, hole);
+    detached = faulting_delivery(true, hole);
+    if (sent >= 0 && detached >= 0)
+        (void) munmap(hole, len);
+    return sent != 0 || detached != 0;
 }

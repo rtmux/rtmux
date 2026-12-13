@@ -92,6 +92,10 @@ Writers:
 
 - Unpublish the pointer first.
 - Do not hold a `kspinlock_t` across `rcu_sched_synchronize()`.
+- Call `rcu_sched_synchronize()` with interrupts on.  A hart it waits for may be
+  in a TLB shootdown, which waits for this hart to take an interrupt.  A kernel
+  call starts with them off until its first plain lock pair: a path that takes
+  none turns them on itself (`sched_wait_readers`).
 - Do not call `rcu_sched_synchronize()` from a hard-RT deadline path.  RCU readers are
   wait-free compiler barriers, but grace-period waits spin until peer harts leave
   their current kernel call or publish a quiescent state.
@@ -752,6 +756,17 @@ Linux-kernel convention (snake_case, `_t` suffix).  Scheduler code mutates
 dispatch lists under the target dispatch lock.  Cross-CPU steals and
 remote wakeups must lock the target dispatch and use a stable ordering when
 more than one dispatch lock is needed.
+
+`thp->dpp` names the queue a READY thread is on, but a wakeup that queues the
+thread for another hart, and a steal, change it under the lock of one queue only.
+A hart that reads `dpp` without a dispatch lock therefore reads it again, with
+the state, once it has the lock (`thread_lock_dispatch`, used by a priority
+change).  The wakeup stores `dpp` before it publishes READY
+(`thread_publish_ready`), and the steal publishes RUNNING before the new `dpp`
+(`thread_publish_stolen`), so READY with an unchanged `dpp` means the thread is
+linked on the queue locked.  A priority change that took the thread off its old
+queue in that window wrote through NULL links.  The case `priority change while a
+wakeup moves the thread` of `tests/userland/sync.c` holds both sides there.
 
 | RTMux state/policy | Linux-familiar analogue | Notes |
 | --- | --- | --- |

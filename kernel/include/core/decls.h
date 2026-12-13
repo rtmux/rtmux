@@ -582,6 +582,7 @@ void inject_cap_peek_window(const thread_t *act);
 void inject_send_pick_window(const thread_t *act);
 void inject_force_ready_claimed(thread_t *thp);
 void inject_notification_claim_window(const thread_t *thp);
+void inject_notification_status_window(const thread_t *thp);
 void inject_force_ready_seen_ready(thread_t *thp);
 void inject_unblock_force_window(thread_t *thp);
 void inject_kpage_zero_slow(const thread_t *act);
@@ -635,6 +636,8 @@ void inject_intr_after_select(thread_t *thp, const thread_t *chosen);
 void inject_block_stall(thread_t *thp);
 void inject_steal_stall(thread_t *thp);
 void inject_reprio_stall(thread_t *thp);
+void inject_reprio_lock_stall(thread_t *thp);
+void inject_ready_link_stall(thread_t *thp);
 extern atomic_uint inject_empty_steal_locks;
 extern atomic_uint inject_as_slock_takes;
 #define inject_note_as_slock() \
@@ -712,6 +715,14 @@ static inline void inject_steal_stall(thread_t *thp)
     (void) thp;
 }
 static inline void inject_reprio_stall(thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_reprio_lock_stall(thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_ready_link_stall(thread_t *thp)
 {
     (void) thp;
 }
@@ -867,6 +878,10 @@ static inline void inject_force_ready_claimed(thread_t *thp)
     (void) thp;
 }
 static inline void inject_notification_claim_window(const thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_notification_status_window(const thread_t *thp)
 {
     (void) thp;
 }

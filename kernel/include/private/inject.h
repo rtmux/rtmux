@@ -842,14 +842,45 @@ enum {
  */
 #define INJECT_OP_STALL_NOTIFY_CLAIM 225
 
-/* STALL_SEEN_READY(pid, ms): the next force_ready that reads a thread of
- * process pid as ready is held before it looks at the thread's flags, until the
- * thread is parked in a receive, the site is released or ms milliseconds pass.
- * A parked thread is then given MSG_FORCE_RDY, as a wake deferred to a claim
- * taken on it in that window would. SITE_STATUS(INJECT_SITE_SEEN_READY_PARKED)
- * reports whether the thread parked.
+/* STALL_SEEN_READY(pid, ms | until << 32): the next force_ready that reads a
+ * thread of process pid as ready is held before it looks at the thread's flags,
+ * until the thread has got as far as until names, the site is released or ms
+ * milliseconds pass: INJECT_SEEN_READY_PARKED, waiting in a receive;
+ * INJECT_SEEN_READY_COPY, waiting in a transfer whose copy has begun;
+ * INJECT_SEEN_READY_NOW, no further; INJECT_SEEN_READY_DEAD, reaped. A thread
+ * that did is then given MSG_FORCE_RDY, as a wake deferred to a claim taken on
+ * it in that window would, except for a copy, whose claim is real.
+ * SITE_STATUS(INJECT_SITE_SEEN_READY_DONE) reports whether the thread did.
+ * EBUSY, with the site disarmed, while an earlier hold is still on.
  */
 #define INJECT_OP_STALL_SEEN_READY 226
+#define INJECT_SEEN_READY_PARKED 0U
+#define INJECT_SEEN_READY_COPY 1U
+#define INJECT_SEEN_READY_NOW 2U
+#define INJECT_SEEN_READY_DEAD 3U
+
+/* STALL_NOTIFY_STATUS(pid, ms): the next notification delivered to a waiting
+ * receiver of process pid is held once the receiver is off its queue and no
+ * longer claimed, before its status is stored and it is readied, until the site
+ * is released or ms milliseconds pass.
+ * SITE_STATUS(INJECT_SITE_NOTIFY_STATUS_RELEASED) reports whether a release
+ * ended the hold.
+ */
+#define INJECT_OP_STALL_NOTIFY_STATUS 240
+
+/* STALL_REPRIO_LOCK(pid, tid << 32 | ms): the next priority change of thread
+ * tid (as pthread_t) of pid holds the changing hart for ms milliseconds between
+ * its look at the queue the thread is on and the lock of that queue: a wakeup
+ * or a steal meanwhile moves the thread to another one.
+ */
+#define INJECT_OP_STALL_REPRIO_LOCK 245
+
+/* STALL_READY_LINK(pid, tid << 32 | ms): the next wakeup of thread tid (as
+ * pthread_t) of pid that queues it for another hart holds the waking hart for
+ * ms milliseconds once the thread reads READY and before it is on the queue,
+ * with the lock of that queue held.
+ */
+#define INJECT_OP_STALL_READY_LINK 246
 
 /* COPIER_HOLD_INFO(0, 0): the last STALL_COPIER hold, for a test to report when
  * its check fails, in one snapshot: INJECT_COPIER_HOLD_NONE if none was taken
@@ -1023,6 +1054,9 @@ enum inject_site {
     STALL_DETACH,
     STALL_DETACH_PREEMPT,
     STALL_DETACH_WOKE,
+    STALL_NOTIFY_STATUS,
+    STALL_REPRIO_LOCK,
+    STALL_READY_LINK,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -1044,7 +1078,8 @@ enum inject_site {
     INJECT_SITE_THREAD_CONT_STOP,
     INJECT_SITE_KEYDATA_RELEASED,
     INJECT_SITE_NOTIFY_CLAIM_WOKEN,
-    INJECT_SITE_SEEN_READY_PARKED
+    INJECT_SITE_SEEN_READY_DONE,
+    INJECT_SITE_NOTIFY_STATUS_RELEASED
 };
 
 #define INJECT_SPIN_MAX_MS 10000

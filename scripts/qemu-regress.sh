@@ -4471,9 +4471,41 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  claimed faulting disconnect notice interrupt met the claim[[:space:]]*$' \
             '^  PASS  claimed faulting disconnect notice interrupt keeps the delivery[[:space:]]*$' \
             '^  PASS  claimed faulting disconnect notice interrupt leaves the next wait[[:space:]]*$' \
-            '^  PASS  seen_ready_thread_parks met the receive[[:space:]]*$' \
+            '^  PASS  unqueued notification interrupt met the window[[:space:]]*$' \
+            '^  PASS  unqueued notification interrupt keeps the delivery[[:space:]]*$' \
+            '^  PASS  unqueued notification interrupt leaves the next wait[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice interrupt met the window[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice interrupt keeps the delivery[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice interrupt leaves the next wait[[:space:]]*$' \
+            '^  PASS  unqueued notification cancel met the window[[:space:]]*$' \
+            '^  PASS  unqueued notification cancel keeps the delivery[[:space:]]*$' \
+            '^  PASS  unqueued notification cancel is acted on[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice cancel met the window[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice cancel keeps the delivery[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice cancel is acted on[[:space:]]*$' \
+            '^  PASS  unqueued notification kill met the window[[:space:]]*$' \
+            '^  PASS  unqueued notification kill is acted on[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice kill met the window[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice kill is acted on[[:space:]]*$' \
+            '^  PASS  unqueued faulting notification interrupt met the window[[:space:]]*$' \
+            '^  PASS  unqueued faulting notification interrupt keeps the delivery[[:space:]]*$' \
+            '^  PASS  unqueued faulting notification interrupt leaves the next wait[[:space:]]*$' \
+            '^  PASS  unqueued faulting disconnect notice interrupt met the window[[:space:]]*$' \
+            '^  PASS  unqueued faulting disconnect notice interrupt keeps the delivery[[:space:]]*$' \
+            '^  PASS  unqueued faulting disconnect notice interrupt leaves the next wait[[:space:]]*$' \
+            '^  PASS  seen_ready_thread_parks window met[[:space:]]*$' \
             '^  PASS  seen_ready_thread_parks[[:space:]]*$' \
             '^  PASS  seen_ready_thread_parks receives afterwards[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_timeout window met[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_timeout[[:space:]]*$' \
+            '^  PASS  seen_ready_thread_reaped window met[[:space:]]*$' \
+            '^  PASS  seen_ready_thread_reaped[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_copy send window met[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_copy send[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_copy receive window met[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_copy receive[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_copy reply window met[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_copy reply[[:space:]]*$' \
             '^  PASS  long_send_destroyed_midway[[:space:]]*$' \
             '^  PASS  long_send_destroyed_midway ended within the hold[[:space:]]*$' \
             '^  PASS  long_send_destroyed_midway destroyed[[:space:]]*$' \

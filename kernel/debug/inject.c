@@ -367,8 +367,8 @@ static struct {
     atomic_int pid;
     atomic_uint ms;
     atomic_bool taken, release;
-    atomic_bool released_seen; /* the last hold ended on release */
-    atomic_bool done_seen;     /* the last hold ended on its done() */
+    atomic_bool released_seen; /* released by the end of the last hold */
+    atomic_bool done_seen;     /* its done() held by then */
     atomic_bool finished;      /* the held caller has acted since the arm */
     atomic_int holding;        /* pid + 1 of the process held now, or 0 */
     atomic_bool arming;        /* an arm is writing the site's state */
@@ -436,6 +436,9 @@ static struct {
     [STALL_DETACH] = {.pid = -1},
     [STALL_DETACH_PREEMPT] = {.pid = -1},
     [STALL_DETACH_WOKE] = {.pid = -1},
+    [STALL_NOTIFY_STATUS] = {.pid = -1},
+    [STALL_REPRIO_LOCK] = {.pid = -1},
+    [STALL_READY_LINK] = {.pid = -1},
 };
 
 static _Atomic(thread_t *) stalled_waiter;
@@ -445,10 +448,12 @@ static atomic_int intr_after_select_pid;
 static atomic_int intr_select_seen;
 static atomic_uint
     stall_block_tid; /* pthread_t the STALL_BLOCK site waits for */
-static atomic_uint stall_steal_tid;   /* and the STALL_STEAL site */
-static atomic_uint stall_reprio_tid;  /* and the STALL_REPRIO site */
-atomic_uint inject_empty_steal_locks; /* SCHED_STATS 0 */
-atomic_uint inject_as_slock_takes;    /* SCHED_STATS 1 */
+static atomic_uint stall_steal_tid;       /* and the STALL_STEAL site */
+static atomic_uint stall_reprio_tid;      /* and the STALL_REPRIO site */
+static atomic_uint stall_reprio_lock_tid; /* and the STALL_REPRIO_LOCK site */
+static atomic_uint stall_ready_link_tid;  /* and the STALL_READY_LINK site */
+atomic_uint inject_empty_steal_locks;     /* SCHED_STATS 0 */
+atomic_uint inject_as_slock_takes;        /* SCHED_STATS 1 */
 /* SCHED_STATS 2, 3 */
 atomic_uint inject_futile_steal_locks[INJECT_STEAL_SCANS]
                                      [CONFIG_PROCESSORS_MAX];
@@ -918,11 +923,19 @@ static bool inject_stall_pred(enum inject_site site,
     for (;;) {
         release_seen = atomic_load_explicit(&stall_site[site].release,
                                             memory_order_acquire);
-        if (release_seen ||
+
+        /* After the release is read and whatever it says: what done() waits for
+         * may have come about just before a release this hart was late to see.
+         */
+        done_seen = done && done(arg);
+        if (release_seen || done_seen ||
             (watch && !__atomic_load_n(watch, __ATOMIC_ACQUIRE)) ||
-            (done_seen = done && done(arg)) || r_time() >= end)
+            r_time() >= end)
             break;
     }
+    if (!release_seen) /* by now: it may have come since the last look */
+        release_seen = atomic_load_explicit(&stall_site[site].release,
+                                            memory_order_acquire);
     atomic_store_explicit(&stall_site[site].released_seen, release_seen,
                           memory_order_release);
     atomic_store_explicit(&stall_site[site].done_seen, done_seen,
@@ -1280,6 +1293,27 @@ void inject_reprio_stall(thread_t *thp)
         inject_stall_once(STALL_REPRIO, thp->process, NULL);
 }
 
+/* Hold thp at site if it is the thread the site waits for. */
+static void inject_stall_tid(enum inject_site site, thread_t *thp)
+{
+    if (thp->tid + 1 ==
+        atomic_load_explicit(inject_arm_tid(site), memory_order_acquire))
+        inject_stall_once(site, thp->process, NULL);
+}
+
+/* Called with the queue of thp looked up and not locked. */
+void inject_reprio_lock_stall(thread_t *thp)
+{
+    inject_stall_tid(STALL_REPRIO_LOCK, thp);
+}
+
+/* Called by ready() with thp READY, not yet linked on the queue it has locked.
+ */
+void inject_ready_link_stall(thread_t *thp)
+{
+    inject_stall_tid(STALL_READY_LINK, thp);
+}
+
 void inject_block_stall(thread_t *thp)
 {
     if (thp->tid + 1 ==
@@ -1536,16 +1570,59 @@ static bool inject_receive_parked(void *raw)
              RTMUX_ITF_WAIT_PENDING);
 }
 
+/* Called by a notification delivery that has taken the receiver thp off its
+ * queue and dropped its claim, before the status is stored.
+ */
+void inject_notification_status_window(const thread_t *thp)
+{
+    inject_stall_once(STALL_NOTIFY_STATUS, thp->process, NULL);
+}
+
+/* INJECT_SEEN_READY_*, and the harts in the window, whose hold goes by it: it
+ * is not armed anew meanwhile.
+ */
+static atomic_uint seen_ready_until;
+static atomic_uint seen_ready_harts;
+
+static bool inject_seen_ready_done(void *raw)
+{
+    const thread_t *thp = raw;
+    unsigned state = __atomic_load_n(&thp->state, __ATOMIC_ACQUIRE);
+
+    switch (atomic_load_explicit(&seen_ready_until, memory_order_relaxed)) {
+    case INJECT_SEEN_READY_PARKED:
+        return inject_receive_parked(raw);
+    case INJECT_SEEN_READY_COPY:
+        return state != STATE_READY && state != STATE_RUNNING &&
+               __atomic_load_n(&thp->restart, __ATOMIC_ACQUIRE);
+    case INJECT_SEEN_READY_DEAD:
+        return state == STATE_DEAD;
+    default:
+        return true;
+    }
+}
+
 /* Called by force_ready once it has read thp as ready and before it looks at
  * thp's flags.
  */
 void inject_force_ready_seen_ready(thread_t *thp)
 {
+    if (atomic_load_explicit(&stall_site[STALL_SEEN_READY].pid,
+                             memory_order_relaxed) != thp->process->pid)
+        return;
+
+    /* Counted before the arm is claimed: one that finds the site disarmed and
+     * no hart here has no hold to disturb.
+     */
+    atomic_fetch_add(&seen_ready_harts, 1);
     if (inject_stall_pred(STALL_SEEN_READY, thp->process->pid, NULL, NULL,
-                          inject_receive_parked, thp) &&
+                          inject_seen_ready_done, thp) &&
         atomic_load_explicit(&stall_site[STALL_SEEN_READY].done_seen,
-                             memory_order_acquire))
+                             memory_order_acquire) &&
+        atomic_load_explicit(&seen_ready_until, memory_order_relaxed) !=
+            INJECT_SEEN_READY_COPY)
         ITF_SET(thp, RTMUX_ITF_MSG_FORCE_RDY);
+    atomic_fetch_sub(&seen_ready_harts, 1);
 }
 
 /* Claim the one-shot stall armed at site for prp and spin until thp has one of
@@ -3158,6 +3235,10 @@ static atomic_uint *inject_arm_tid(unsigned site)
         return &stall_steal_tid;
     case STALL_REPRIO:
         return &stall_reprio_tid;
+    case STALL_REPRIO_LOCK:
+        return &stall_reprio_lock_tid;
+    case STALL_READY_LINK:
+        return &stall_ready_link_tid;
     case STALL_BLOCK:
         return &stall_block_tid;
     case STALL_CAP_PEEK:
@@ -3679,6 +3760,14 @@ void kext_debug_inject(void *data)
         ret = inject_stall_arm_tid(STALL_REPRIO, arg0, (uint32_t) arg1,
                                    (unsigned) (arg1 >> 32));
         break;
+    case INJECT_OP_STALL_REPRIO_LOCK:
+        ret = inject_stall_arm_tid(STALL_REPRIO_LOCK, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
+        break;
+    case INJECT_OP_STALL_READY_LINK:
+        ret = inject_stall_arm_tid(STALL_READY_LINK, arg0, (uint32_t) arg1,
+                                   (unsigned) (arg1 >> 32));
+        break;
     case INJECT_OP_STALL_CAP_SWEEP:
         ret = inject_stall_arm_tid(STALL_CAP_SWEEP, arg0, (uint32_t) arg1,
                                    (unsigned) (arg1 >> 32));
@@ -3760,7 +3849,25 @@ void kext_debug_inject(void *data)
         ret = inject_stall_arm(STALL_NOTIFY_CLAIM, arg0, arg1);
         break;
     case INJECT_OP_STALL_SEEN_READY:
-        ret = inject_stall_arm(STALL_SEEN_READY, arg0, arg1);
+        if (arg1 >> 32 > INJECT_SEEN_READY_DEAD) {
+            ret = EINVAL;
+            break;
+        }
+        ret = inject_arm_prepare(STALL_SEEN_READY, arg0, (uint32_t) arg1);
+        if (ret != EOK)
+            break;
+        atomic_thread_fence(memory_order_seq_cst);
+        if (atomic_load(&seen_ready_harts)) {
+            inject_arm_abort(STALL_SEEN_READY);
+            ret = EBUSY;
+            break;
+        }
+        atomic_store_explicit(&seen_ready_until, (unsigned) (arg1 >> 32),
+                              memory_order_relaxed);
+        inject_arm_commit(STALL_SEEN_READY, arg0, (uint32_t) arg1, 0);
+        break;
+    case INJECT_OP_STALL_NOTIFY_STATUS:
+        ret = inject_stall_arm(STALL_NOTIFY_STATUS, arg0, arg1);
         break;
     case INJECT_OP_STALL_CLAIM_HELD:
         ret = inject_stall_arm(STALL_CLAIM_HELD, arg0, arg1);
@@ -3805,7 +3912,11 @@ void kext_debug_inject(void *data)
             ret =
                 atomic_load_explicit(&stall_site[STALL_NOTIFY_CLAIM].done_seen,
                                      memory_order_acquire);
-        else if (arg0 == INJECT_SITE_SEEN_READY_PARKED)
+        else if (arg0 == INJECT_SITE_NOTIFY_STATUS_RELEASED)
+            ret = atomic_load_explicit(
+                &stall_site[STALL_NOTIFY_STATUS].released_seen,
+                memory_order_acquire);
+        else if (arg0 == INJECT_SITE_SEEN_READY_DONE)
             ret = atomic_load_explicit(&stall_site[STALL_SEEN_READY].done_seen,
                                        memory_order_acquire);
         else if (arg0 == INJECT_SITE_LOAN_MATCH_RELEASED)

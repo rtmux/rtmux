@@ -284,6 +284,7 @@ void rdecl notification_receive_done(channel_t *chp, thread_t *thp, int status)
     RECEIVER_TAKEN(thp);
     ITF_CLR(thp, RTMUX_ITF_MSG_DELIVERY | RTMUX_ITF_MSG_FORCE_RDY);
     kspinlock_unlock(&chp->lock);
+    inject_notification_status_window(thp);
     if (status)
         kcall_err(thp, EFAULT);
     else

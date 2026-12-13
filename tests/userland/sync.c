@@ -6331,6 +6331,21 @@ static unsigned long long dwc_now_ns(void)
            (unsigned long long) ts.tv_nsec;
 }
 
+/* Make the caller sporadic; budget and period in ms. */
+static int ssw_sporadic(int prio, int low, int max_repl, long budget, long period)
+{
+    struct sched_param sp = {
+        .sched_priority = prio,
+        .ss_low_priority = low,
+        .ss_max_repl = max_repl,
+        .ss_init_budget = {.tv_nsec = budget * 1000000L},
+        .ss_repl_period = {.tv_sec = period / 1000,
+                           .tv_nsec = period % 1000 * 1000000L},
+    };
+
+    return __sched_set(0, 0, SCHED_SPORADIC, &sp);
+}
+
 struct dw_charge {
     atomic_int ss_ready, hi_ready, go, entering;
     atomic_ullong post_ns, hi_ns; /* the post to hi, and when hi ran */
@@ -6497,6 +6512,89 @@ static void *dw_yielder(void *raw)
         (void) sem_wait(&y->done);
     }
     return NULL;
+}
+
+/* A thread that leaves the sporadic policy waits for a grace period, and so for
+ * a hart in a TLB shootdown, which waits for the thread's hart to flush: that
+ * hart has to take the interrupt while it waits.
+ */
+enum { DWS_RUN_MS = 1500, DWS_WAIT_MS = 10000 };
+
+struct dw_shootdown {
+    atomic_int stop, flips, flushes, ended;
+    bool failed;
+};
+
+static void *dws_flipper(void *raw)
+{
+    struct dw_shootdown *d = raw;
+
+    while (!atomic_load(&d->stop)) {
+        if (ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 1, 300, 1000) == -1 ||
+            set_fifo_prio(DWC_LOW_PRIO) != EOK)
+            d->failed = true;
+        atomic_fetch_add(&d->flips, 1);
+    }
+    atomic_fetch_add(&d->ended, 1);
+    return NULL;
+}
+
+static void *dws_flusher(void *raw)
+{
+    struct dw_shootdown *d = raw;
+    size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    char *p = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+
+    if (p == MAP_FAILED)
+        d->failed = true;
+    while (p != MAP_FAILED && !atomic_load(&d->stop)) {
+        *(volatile char *) p = 1;
+        if (mprotect(p, page, PROT_READ) != 0 ||
+            mprotect(p, page, PROT_READ | PROT_WRITE) != 0)
+            d->failed = true;
+        atomic_fetch_add(&d->flushes, 1);
+    }
+    if (p != MAP_FAILED)
+        (void) munmap(p, page);
+    atomic_fetch_add(&d->ended, 1);
+    return NULL;
+}
+
+static void dw_policy_shootdown(void)
+{
+    static const char what[] = "policy change against a TLB shootdown";
+    static struct dw_shootdown d;
+    pthread_t flip, flush;
+    char detail[96];
+    unsigned long long from;
+
+    (void) test_pin_mask(1U << DWC_HART);
+    if (pthread_create(&flip, NULL, dws_flipper, &d) != EOK) {
+        (void) test_pin_mask(~0U);
+        test_fail(what, "fixture: no thread");
+        return;
+    }
+    (void) test_pin_mask(~(1U << DWC_HART) & ~(1U << DW_SEND_HART));
+    if (pthread_create(&flush, NULL, dws_flusher, &d) != EOK)
+        d.failed = true;
+    (void) test_pin_mask(1U << DW_SEND_HART);
+    from = dwc_now_ns();
+    while (dwc_now_ns() - from < DWS_RUN_MS * 1000000ULL)
+        dw_spin_ms(1);
+    atomic_store(&d.stop, 1);
+
+    /* Without a system call: one that needs a stuck hart would not return. */
+    while (atomic_load(&d.ended) != 2 &&
+           dwc_now_ns() - from < (DWS_RUN_MS + DWS_WAIT_MS) * 1000000ULL)
+        ;
+    snprintf(detail, sizeof detail, "%d policy changes, %d shootdowns, %d of 2 ended",
+             atomic_load(&d.flips), atomic_load(&d.flushes), atomic_load(&d.ended));
+    check(atomic_load(&d.ended) == 2 && !d.failed, what, detail);
+    if (atomic_load(&d.ended) == 2) {
+        (void) pthread_join(flip, NULL);
+        (void) pthread_join(flush, NULL);
+    }
+    (void) test_pin_mask(~0U);
 }
 
 static void dw_yield_switch(void)
@@ -6840,6 +6938,7 @@ int dispatch_window(void)
     dw_sleep_switch();
     dw_sleep_past();
     dw_sleep_charge();
+    dw_policy_shootdown();
     dw_yield_switch();
     dw_yield_clock();
     return 0;
@@ -7125,6 +7224,101 @@ out:
     (void) sem_destroy(&u.sem);
 }
 
+/* A wakeup that moves the thread to another hart's queue while a priority change
+ * is between its look at the old queue and the lock of that one. The change is
+ * held there (STALL_REPRIO_LOCK), the wakeup starts meanwhile and is held with
+ * the thread READY and not yet on the new queue (STALL_READY_LINK), and the
+ * change goes on first. It has to wait for the lock of the new queue: under the
+ * old one it took the thread off a list it was not on, and the kernel stopped.
+ * The thread waits on hart 2. The wakeup is made from hart 0, where it may not
+ * run, so it is queued for the lowest hart it may run on, 1; the change is made
+ * from hart 3.
+ */
+enum { KQ_LOOK_MS = 300, KQ_LINK_MS = 600 };
+
+struct kw_queue {
+    struct kw_rr t;
+    unsigned long long done_ns;
+    int rc;
+};
+
+static void *kw_queue_target(void *raw)
+{
+    (void) kw_pin(1U << 2, 1U << 2);
+    (void) kw_pin((1U << 1) | (1U << 2), (1U << 1) | (1U << 2));
+    return kw_rr_target(raw);
+}
+
+static void *kw_queue_change(void *raw)
+{
+    struct kw_queue *q = raw;
+
+    (void) kw_pin(1U << 3, 1U << 3);
+    q->rc = pthread_setschedprio(q->t.tid, KW_LOW + 1);
+    q->done_ns = dwc_now_ns();
+    return NULL;
+}
+
+/* One try: true if the two holds overlapped as the case wants. *ran says T ran
+ * after the wakeup; false leaves it for the caller to report, not joined.
+ */
+static bool kw_queue_once(struct inject_serve *k, struct kw_queue *q, bool *ran)
+{
+    unsigned long long posted, linked;
+    pthread_t change;
+    bool held = false, changing = false;
+    int pid = (int) getpid();
+
+    *q = (struct kw_queue) {.rc = -1};
+    *ran = true;
+    if (sem_init(&q->t.sem, 0, 0))
+        return false;
+    if (test_start_thread(&q->t.tid, SCHED_FIFO, KW_LOW, kw_queue_target, &q->t) != EOK) {
+        (void) sem_destroy(&q->t.sem);
+        return false;
+    }
+    if (wait_thread_state(q->t.tid, STATE_SEM) &&
+        inject_serve_cmd(k, "stall-reprio-lock %d %d %d", pid, (int) q->t.tid,
+                         KQ_LOOK_MS) == 0 &&
+        inject_serve_cmd(k, "stall-ready-link %d %d %d", pid, (int) q->t.tid,
+                         KQ_LINK_MS) == 0 &&
+        pthread_create(&change, NULL, kw_queue_change, q) == EOK) {
+        changing = true;
+        held = inject_serve_cmd(k, "site-wait reprio-lock") == 0;
+    }
+    posted = dwc_now_ns();
+    (void) sem_post(&q->t.sem); /* returns once the thread is on its queue */
+    linked = dwc_now_ns();
+    if (changing)
+        (void) pthread_join(change, NULL);
+    held = held && inject_serve_cmd(k, "site-status ready-link") == 0;
+    *ran = test_wait_flag(&q->t.ran, 1, 2000);
+    if (*ran) {
+        (void) pthread_join(q->t.tid, NULL);
+        (void) sem_destroy(&q->t.sem);
+    }
+
+    /* The change, whose hold had begun before the wakeup, came back only after
+     * the wakeup's: it met it.
+     */
+    return held && linked - posted >= KQ_LINK_MS * 1000000ULL &&
+           q->done_ns >= posted + KQ_LINK_MS * 1000000ULL;
+}
+
+static void kw_reprio_requeue(struct inject_serve *k)
+{
+    static struct kw_queue q;
+    const char *what = "priority change while a wakeup moves the thread";
+    bool met = false, ran = true;
+
+    for (int i = 0; i < 3 && !met && ran; i++)
+        met = kw_queue_once(k, &q, &ran);
+    check(ran, what, "the thread did not run after its wakeup");
+    if (ran)
+        check(met && q.rc == 0, what,
+              met ? "the change was refused" : "fixture: the two holds did not meet");
+}
+
 /* A steal held between its two dispatch locks (STALL_STEAL), and a stop in
  * that window: the stealer must not run a thread stopped in transit.
  */
@@ -7408,6 +7602,7 @@ int k65_windows(void)
     kw_futile_steal(&k, false);
     kw_futile_steal(&k, true);
     kw_ready_reprio(&k);
+    kw_reprio_requeue(&k);
     kw_as_lock_free(&k);
     kw_reprio_stop(&k);
     kw_steal(&k, true);

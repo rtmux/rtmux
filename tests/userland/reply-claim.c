@@ -14,10 +14,14 @@
  * - A wake finds a receiver claimed by a notification delivery. The delivery
  *   completes the receive: its status must stand, and nothing of the wake may
  *   stay on the thread to end a later wait. A kill or a cancel must still be
- *   acted on.
+ *   acted on. The same holds for a wake that comes once the receiver is off
+ *   its queue and unclaimed, with the delivery yet to ready it.
  * - A force_ready reads a thread as ready, and the thread is parked in a
  *   receive with a deferred wake marked on it before the flags are looked at.
  *   It must stay parked; it used to be made ready while still on the queue.
+ *   The same call must not stop a timeout the thread armed for its next wait,
+ *   begin again the copy of a transfer the thread has blocked in meanwhile, or
+ *   queue the thread once it was killed and reaped.
  * - A send finds only a receiver that waits for notifications, which it may
  *   not claim, and that receiver is woken before the send looks at it again.
  *   The send must queue; it used to take the thread for a receiver it had
@@ -609,26 +613,42 @@ static void claimed_next_wait(struct claimed *c, const char *name)
 }
 
 /* pthread_join() that gives up after WAIT_MS: a lost wake must fail its case,
- * not hang the suite.
+ * not hang the suite. Any error leaves the thread unjoined, perhaps running.
  */
 static int join_within(pthread_t t, void **status)
 {
     uint64_t ns = (uint64_t) WAIT_MS * 1000000ULL;
 
-    (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_JOIN, NULL, &ns,
-                           NULL);
+    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_JOIN, NULL, &ns, NULL) ==
+        -1)
+        return errno;
     return pthread_join(t, status);
 }
 
+/* The delivery is held with the receiver claimed or, if taken, once it is off
+ * its queue with the claim dropped and its status not yet stored. A wake that
+ * comes then has nothing to end: the thread is the delivery's to ready.
+ */
 static void notification_claim_wake(const char *pid,
                                     enum claim_wake wake,
                                     bool disconnect,
-                                    void *hole)
+                                    void *hole,
+                                    bool taken)
 {
     static const char *const wakes[] = {"interrupt", "cancel", "kill"};
+    static const struct claim_window {
+        const char *name, *arm, *site, *met, *noun, *why;
+    } windows[] = {
+        {"claimed", "stall-notify-claim", "notify-claim", "notify-claim-woken",
+         "claim", "the wake did not find the receiver claimed"},
+        {"unqueued", "stall-notify-status", "notify-status",
+         "notify-status-released", "window",
+         "the wake did not come within the hold"},
+    };
     /* One for each case: a peer left behind still uses its own. */
-    static struct claimed cases[2][3][2];
-    struct claimed *c = &cases[hole != NULL][wake][disconnect];
+    static struct claimed cases[2][2][3][2];
+    struct claimed *c = &cases[taken][hole != NULL][wake][disconnect];
+    const struct claim_window *win = &windows[taken];
     struct stall_watch watch = {.pid = -1};
     pthread_t tr, ts;
     bool have_tr = false, have_ts = false;
@@ -636,7 +656,8 @@ static void notification_claim_wake(const char *pid,
     char name[96], label[128], detail[128];
     int chid, coid, rc, code;
 
-    snprintf(name, sizeof name, "claimed %s%s %s", hole ? "faulting " : "",
+    snprintf(name, sizeof name, "%s %s%s %s", win->name,
+             hole ? "faulting " : "",
              disconnect ? "disconnect notice" : "notification", wakes[wake]);
     if (sysconf(_SC_NPROCESSORS_ONLN) < 2) {
         test_skip(name, "needs two harts");
@@ -658,8 +679,8 @@ static void notification_claim_wake(const char *pid,
     have_tr = pthread_create(&tr, NULL, claimed_receiver, c) == 0;
     have_ts = have_tr && pthread_create(&ts, NULL, claimed_sender, c) == 0;
     if (!have_ts || !test_thread_blocked(tr, STATE_RECEIVE) ||
-        inject_run("stall-notify-claim", pid, "5000") != 0 ||
-        stall_watch_start(&watch, "notify-claim") != 0) {
+        inject_run(win->arm, pid, "5000") != 0 ||
+        stall_watch_start(&watch, win->site) != 0) {
         test_fail(name, "thread setup or arm failed");
         stall_watch_finish(&watch);
         goto out;
@@ -677,15 +698,18 @@ static void notification_claim_wake(const char *pid,
     else
         rc = thread_destroy_r((int) tr, -1, KILLED_STATUS);
     stall_watch_finish(&watch);
-    snprintf(label, sizeof label, "%s met the claim", name);
-    check(rc == EOK && inject_run("site-wait", "notify-claim-woken", NULL) == 0,
-          label, "the wake did not find the receiver claimed");
+    snprintf(label, sizeof label, "%s met the %s", name, win->noun);
+    check(rc == EOK && inject_run("site-wait", win->met, NULL) == 0, label,
+          win->why);
     if (!test_wait_flag(&c->sent, 1, WAIT_MS)) {
         test_fail(name, "the delivery did not return");
         goto out;
     }
-    (void) pthread_join(ts, NULL);
-    have_ts = false;
+    have_ts = join_within(ts, NULL) != EOK;
+    if (have_ts) {
+        test_fail(name, "the thread that delivered did not end");
+        goto out;
+    }
     if (disconnect && c->detach_rc != 0)
         test_fail(name, "the detach that delivers the notice failed");
 
@@ -720,42 +744,95 @@ out:
     /* A sender left behind keeps coid and the channel: it still uses the one,
      * and a destroy would wait for the receiver its delivery has claimed.
      * Otherwise detach coid, unless the disconnect sender has, and destroy the
-     * channel, which ends a receive that is still waiting.
+     * channel. A receiver uses its id too, so it is joined first; only one seen
+     * waiting on the channel needs the destroy, to end that wait.
      */
     atomic_store(&c->over, 1);
     atomic_store(&c->go, 1);
     if (have_ts)
         have_ts = join_within(ts, NULL) != EOK;
-    if (!have_ts) {
-        if (!(disconnect && atomic_load(&c->sent)))
-            (void) __connect_detach((uint64_t) coid);
+    if (!have_ts && !(disconnect && atomic_load(&c->sent)))
+        (void) __connect_detach((uint64_t) coid);
+    if (have_tr)
+        have_tr = join_within(tr, NULL) != EOK;
+    if (!have_ts &&
+        (!have_tr ||
+         (atomic_load(&c->received) ? test_thread_blocked(tr, STATE_SEND) ||
+                                          test_thread_blocked(tr, STATE_REPLY)
+                                    : test_thread_blocked(tr, STATE_RECEIVE))))
         (void) channel_destroy(chid);
-    }
     if (have_tr)
         (void) join_within(tr, NULL);
     (void) test_pin_mask(~0U);
 }
 
-/* A thread that force_ready() reads as ready (seen_ready_thread_parks). */
+/* What a thread that force_ready() has read as ready does next. */
+enum seen_ready_wait {
+    SEEN_RECEIVE, /* waits in a receive */
+    SEEN_TIMED,   /* waits in a receive, with a timeout armed before */
+    SEEN_KILLED,  /* nothing: it is killed */
+    SEEN_SEND,    /* waits for a long send to be received */
+    SEEN_LONG,    /* waits in a receive that a long send fills */
+    SEEN_REPLY,   /* waits for a long reply */
+    SEEN_WAITS
+};
+
+#define SEEN_BYTES (4 * 1024 * 1024) /* the copy takes many steps */
+#define SEEN_STACK (64 * 1024)
+#define SEEN_TIMEOUT_MS 300
+
 struct seen_ready {
-    int chid;
-    pthread_t tid;
-    atomic_int started, go, hogging, release, received, poked;
-    int rc, err, poke_rc;
+    enum seen_ready_wait wait;
+    int chid, coid;
+    pthread_t tid, hog;
+    bool have_tid, have_hog, poking;
+    atomic_int started, go, hogging, returned;
+    atomic_int over; /* the case is over and may destroy the channel */
+    int rc, err;
+    unsigned char *buf; /* the target's side of a long copy */
+    unsigned char *stack; /* the target's */
     struct _notification got;
 };
+
+/* The helpers of the seen_ready cases, started before any hart is held: ending
+ * a process takes a grace period, which spins until the hold is over on a hart
+ * a case needs. The call the hold is in is poke's, so it has a hart of its own.
+ */
+static struct inject_serve seen_ready_poke, seen_ready_ctl;
 
 static void *seen_ready_target(void *raw)
 {
     struct seen_ready *s = raw;
+    char byte = 0;
 
     (void) test_pin_mask(2);
+    if (s->wait == SEEN_TIMED)
+        test_receive_within(SEEN_TIMEOUT_MS * 1000000ULL);
     atomic_store(&s->started, 1);
     while (!atomic_load(&s->go))
         ; /* ready, not waiting, while the hog has the hart */
-    s->rc = msg_receive(s->chid, &s->got, sizeof s->got, NULL);
+    if (atomic_load(&s->over))
+        return NULL; /* a later channel may get the ids */
+    switch (s->wait) {
+    case SEEN_SEND:
+        s->rc = msg_send(s->coid, s->buf, SEEN_BYTES, &byte, 1);
+        break;
+    case SEEN_LONG:
+        s->rc = msg_receive(s->chid, s->buf, SEEN_BYTES, NULL);
+        if (s->rc > 0)
+            (void) msg_reply(s->rc, 0, NULL, 0);
+        break;
+    case SEEN_REPLY:
+        s->rc = msg_send(s->coid, &byte, 1, s->buf, SEEN_BYTES);
+        break;
+    case SEEN_KILLED: /* not reached */
+        break;
+    default:
+        s->rc = msg_receive(s->chid, &s->got, sizeof s->got, NULL);
+        break;
+    }
     s->err = errno;
-    atomic_store(&s->received, 1);
+    atomic_store(&s->returned, 1);
     return NULL;
 }
 
@@ -768,22 +845,151 @@ static void *seen_ready_hog(void *raw)
         return NULL;
     end = test_mono_ns() + (uint64_t) WAIT_MS * 1000000ULL;
     atomic_store(&s->hogging, 1);
-    while (!atomic_load(&s->release) && test_mono_ns() < end)
+    while (!atomic_load(&s->go) && test_mono_ns() < end)
         ;
+
+    /* Its exit would unmap its stack, and wait for the held hart with the
+     * target's.
+     */
+    while (!atomic_load(&s->over))
+        sleep_ms(1);
     return NULL;
 }
 
-static void *seen_ready_poker(void *raw)
+/* Leave a target ready and not running, and a force_ready() of it held once it
+ * has read that, until the target has got as far as until says (the injection's
+ * name for it). The target does not go on before go is set. False, with
+ * the failure reported, if any of it did not come about; seen_ready_end() is
+ * due in either case, unless *sp is NULL.
+ */
+static bool seen_ready_begin(const char *name,
+                             const char *pid,
+                             enum seen_ready_wait wait,
+                             const char *until,
+                             unsigned char *buf,
+                             struct seen_ready **sp)
 {
-    struct seen_ready *s = raw;
-    char pid[16], tid[16];
+    /* One for each case: a peer left behind still uses its own. */
+    static struct seen_ready cases[SEEN_WAITS];
+    struct seen_ready *s = &cases[wait];
+    struct sched_param param;
+    pthread_attr_t attr;
+    char line[64];
+    int policy;
 
-    (void) test_pin_mask(4); /* the stall keeps this hart */
-    snprintf(pid, sizeof pid, "%d", (int) getpid());
-    snprintf(tid, sizeof tid, "%d", (int) s->tid);
-    s->poke_rc = inject_run4("poke", pid, tid, "unblock");
-    atomic_store(&s->poked, 1);
-    return NULL;
+    *sp = NULL;
+    *s = (struct seen_ready) {.wait = wait, .buf = buf};
+    if (test_pin_mask(1) != 0 || !test_chan_open(0, &s->chid, &s->coid)) {
+        test_fail(name, "pin or channel setup failed");
+        return false;
+    }
+    *sp = s;
+    /* A stack of the kernel's would be unmapped as the target is reaped, which
+     * waits for the held hart. Written now, as no page may be mapped then.
+     */
+    s->stack = mmap(NULL, SEEN_STACK, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (s->stack == MAP_FAILED) {
+        s->stack = NULL;
+    } else if (pthread_attr_init(&attr) == 0) {
+        memset(s->stack, 0, SEEN_STACK);
+        s->have_tid =
+            pthread_attr_setstack(&attr, s->stack, SEEN_STACK) == 0 &&
+            pthread_create(&s->tid, &attr, seen_ready_target, s) == 0;
+        (void) pthread_attr_destroy(&attr);
+    }
+    /* The hog runs above the target, which it takes the hart from. */
+    s->have_hog = s->have_tid && test_wait_flag(&s->started, 1, WAIT_MS) &&
+                  pthread_getschedparam(pthread_self(), &policy, &param) ==
+                      EOK &&
+                  test_start_thread(&s->hog, policy, param.sched_priority + 1,
+                                    seen_ready_hog, s) == EOK;
+    if (!s->have_hog || !test_wait_flag(&s->hogging, 1, WAIT_MS) ||
+        !test_thread_blocked(s->tid, STATE_READY)) {
+        test_fail(name, "the target was not left ready");
+        return false;
+    }
+    if (inject_serve_cmd(&seen_ready_ctl, "stall-seen-ready %s 5000 %s", pid,
+                         until) != 0) {
+        test_fail(name, "arm failed");
+        return false;
+    }
+    snprintf(line, sizeof line, "poke %s %u unblock\n", pid, (unsigned) s->tid);
+    inject_serve_send(&seen_ready_poke, line);
+    s->poking = true;
+    if (inject_serve_cmd(&seen_ready_ctl, "site-wait seen-ready") != 0) {
+        test_fail(name, "force_ready never reached the injected window");
+        return false;
+    }
+    return true;
+}
+
+/* Whether the target has got to its wait (a send nothing has received yet, or a
+ * receive).
+ */
+static bool seen_ready_waits(struct seen_ready *s)
+{
+    return test_thread_blocked(
+        s->tid, s->wait == SEEN_SEND || s->wait == SEEN_REPLY ? STATE_SEND
+                                                              : STATE_RECEIVE);
+}
+
+/* The status of the poke that makes the force_ready() call, which returns once
+ * the hold is over; -1 if it has been read before.
+ */
+static int seen_ready_poked(struct seen_ready *s)
+{
+    char line[64];
+
+    if (!s->poking)
+        return -1;
+    s->poking = false;
+    return inject_serve_line(&seen_ready_poke, line, sizeof line) ? atoi(line)
+                                                                  : -1;
+}
+
+/* Whether the force_ready() went on because the target got where it was to. */
+static bool seen_ready_met(struct seen_ready *s, const char *name)
+{
+    char label[96], detail[96];
+    int poke_rc = seen_ready_poked(s);
+    bool met = inject_serve_cmd(&seen_ready_ctl, "site-status seen-ready-done") ==
+               0;
+
+    snprintf(label, sizeof label, "%s window met", name);
+    snprintf(detail, sizeof detail, "the target got there=%d, poke=%d", met,
+             poke_rc);
+    met = met && poke_rc == 0;
+    check(met, label, detail);
+    return met;
+}
+
+static void seen_ready_end(struct seen_ready *s)
+{
+    if (!s)
+        return;
+    atomic_store(&s->over, 1);
+    atomic_store(&s->go, 1);
+    (void) seen_ready_poked(s);
+    if (s->have_hog)
+        (void) join_within(s->hog, NULL);
+
+    /* Both ids stay while the target may still use them. The destroy comes
+     * first only for one seen waiting, whose wait it ends.
+     */
+    if (s->have_tid && !atomic_load(&s->returned) && s->wait != SEEN_KILLED &&
+        seen_ready_waits(s)) {
+        (void) channel_destroy(s->chid);
+        s->chid = -1;
+    }
+    if (!s->have_tid || join_within(s->tid, NULL) == EOK) {
+        if (s->chid != -1)
+            (void) channel_destroy(s->chid);
+        (void) __connect_detach((uint64_t) s->coid);
+        if (s->stack)
+            (void) munmap(s->stack, SEEN_STACK);
+    }
+    (void) test_pin_mask(~0U);
 }
 
 /* force_ready() reads a thread's state without a lock. A thread read as ready
@@ -793,81 +999,194 @@ static void *seen_ready_poker(void *raw)
 static void seen_ready_thread_parks(const char *pid)
 {
     static const char name[] = "seen_ready_thread_parks";
-    static struct seen_ready s; /* a peer left behind still uses it */
-    struct stall_watch watch = {.pid = -1};
-    pthread_t th, tp;
-    bool have_t = false, have_h = false, have_p = false;
-    struct sched_param sp;
-    int chid, coid, policy;
+    struct seen_ready *s;
     char detail[96];
 
-    if (sysconf(_SC_NPROCESSORS_ONLN) < 3) {
-        test_skip(name, "needs three harts");
-        return;
-    }
-    if (test_pin_mask(1) != 0 || !test_chan_open(0, &chid, &coid)) {
-        test_fail(name, "pin or channel setup failed");
-        return;
-    }
-    s = (struct seen_ready) {.chid = chid};
-    have_t = pthread_create(&s.tid, NULL, seen_ready_target, &s) == 0;
-    /* The hog runs above the target, which it takes the hart from. */
-    have_h = have_t && test_wait_flag(&s.started, 1, WAIT_MS) &&
-             pthread_getschedparam(pthread_self(), &policy, &sp) == EOK &&
-             test_start_thread(&th, policy, sp.sched_priority + 1,
-                               seen_ready_hog, &s) == EOK;
-    if (!have_h || !test_wait_flag(&s.hogging, 1, WAIT_MS) ||
-        !test_thread_blocked(s.tid, STATE_READY)) {
-        test_fail(name, "the target was not left ready");
+    if (!seen_ready_begin(name, pid, SEEN_RECEIVE, "parked", NULL, &s))
         goto out;
-    }
-    atomic_store(&s.go, 1);
-    if (inject_run("stall-seen-ready", pid, "5000") != 0 ||
-        stall_watch_start(&watch, "seen-ready") != 0) {
-        test_fail(name, "arm failed");
+    atomic_store(&s->go, 1); /* the target runs on to its receive */
+    if (!seen_ready_met(s, name))
         goto out;
-    }
-    have_p = pthread_create(&tp, NULL, seen_ready_poker, &s) == 0;
-    if (!have_p || !stall_watch_entered(&watch)) {
-        test_fail(name, "force_ready never reached the injected window");
-        goto out;
-    }
-    atomic_store(&s.release, 1); /* the target runs on to its receive */
-    if (!test_wait_flag(&s.poked, 1, WAIT_MS)) {
-        test_fail(name, "the force_ready did not return");
-        goto out;
-    }
-    stall_watch_finish(&watch);
-    check(s.poke_rc == 0 &&
-              inject_run("site-wait", "seen-ready-parked", NULL) == 0,
-          "seen_ready_thread_parks met the receive",
-          "the target did not park in the window");
     sleep_ms(100); /* a thread wrongly readied returns now */
     snprintf(detail, sizeof detail, "returned=%d rc=%d",
-             atomic_load(&s.received), s.rc);
-    check(!atomic_load(&s.received) &&
-              test_thread_blocked(s.tid, STATE_RECEIVE),
+             atomic_load(&s->returned), s->rc);
+    check(!atomic_load(&s->returned) &&
+              test_thread_blocked(s->tid, STATE_RECEIVE),
           name, detail);
-    (void) msg_send_notification(coid, -1, _NOTIFICATION_CODE_MINAVAIL, 7);
-    (void) test_wait_flag(&s.received, 1, WAIT_MS);
+    (void) msg_send_notification(s->coid, -1, _NOTIFICATION_CODE_MINAVAIL, 7);
+    (void) test_wait_flag(&s->returned, 1, WAIT_MS);
     snprintf(detail, sizeof detail, "returned=%d rc=%d code=%d",
-             atomic_load(&s.received), s.rc, s.got.code);
-    check(atomic_load(&s.received) && s.rc == 0 &&
-              s.got.code == _NOTIFICATION_CODE_MINAVAIL,
+             atomic_load(&s->returned), s->rc, s->got.code);
+    check(atomic_load(&s->returned) && s->rc == 0 &&
+              s->got.code == _NOTIFICATION_CODE_MINAVAIL,
           "seen_ready_thread_parks receives afterwards", detail);
 out:
-    atomic_store(&s.go, 1);
-    atomic_store(&s.release, 1);
-    stall_watch_finish(&watch);
-    if (have_p)
-        (void) join_within(tp, NULL);
-    if (have_h)
-        (void) join_within(th, NULL);
-    (void) __connect_detach((uint64_t) coid);
-    (void) channel_destroy(chid);
-    if (have_t)
-        (void) join_within(s.tid, NULL);
-    (void) test_pin_mask(~0U);
+    seen_ready_end(s);
+}
+
+/* A thread armed a timeout for its receive and was preempted before it. A wake
+ * that finds it ready must leave the timeout armed.
+ */
+static void seen_ready_keeps_timeout(const char *pid)
+{
+    static const char name[] = "seen_ready_keeps_timeout";
+    struct seen_ready *s;
+    char detail[96];
+
+    if (!seen_ready_begin(name, pid, SEEN_TIMED, "now", NULL, &s) ||
+        !seen_ready_met(s, name))
+        goto out;
+    atomic_store(&s->go, 1);
+    (void) test_wait_flag(&s->returned, 1, WAIT_MS);
+    snprintf(detail, sizeof detail, "returned=%d rc=%d errno=%d",
+             atomic_load(&s->returned), s->rc, s->err);
+    check(atomic_load(&s->returned) && s->rc == -1 && s->err == ETIMEDOUT, name,
+          detail);
+out:
+    seen_ready_end(s);
+}
+
+/* A thread read as ready is killed, runs and reaps itself before its flags are
+ * looked at. It must not be queued again: it would run on, reaped, in user
+ * mode, and take a fault there that the kernel stops at.
+ */
+static void seen_ready_thread_reaped(const char *pid)
+{
+    static const char name[] = "seen_ready_thread_reaped";
+    struct seen_ready *s;
+    void *status = NULL;
+    char detail[96];
+    int rc;
+
+    if (!seen_ready_begin(name, pid, SEEN_KILLED, "dead", NULL, &s))
+        goto out;
+    rc = thread_destroy_r((int) s->tid, -1, KILLED_STATUS);
+    if (rc != EOK) {
+        test_fail(name, "the kill failed");
+        goto out;
+    }
+    atomic_store(&s->go, 1);
+    if (!seen_ready_met(s, name))
+        goto out;
+    sleep_ms(100); /* a thread wrongly queued runs on now */
+    rc = join_within(s->tid, &status);
+    s->have_tid = rc != EOK;
+    snprintf(detail, sizeof detail, "join=%d status=%p ran on=%d", rc, status,
+             atomic_load(&s->returned));
+    check(rc == EOK && status == KILLED_STATUS && !atomic_load(&s->returned),
+          name, detail);
+out:
+    seen_ready_end(s);
+}
+
+/* A thread read as ready has blocked in a transfer whose copy has begun by the
+ * time force_ready() goes on. The copy must go on from where it is.
+ */
+static void seen_ready_keeps_copy(const char *pid, enum seen_ready_wait wait)
+{
+    static const char *const names[SEEN_WAITS] = {
+        [SEEN_SEND] = "seen_ready_keeps_copy send",
+        [SEEN_LONG] = "seen_ready_keeps_copy receive",
+        [SEEN_REPLY] = "seen_ready_keeps_copy reply",
+    };
+    const char *name = names[wait];
+    struct seen_ready *s = NULL;
+    unsigned char *theirs, *ours;
+    int rcvid = 0, rc = -1, starts, yields;
+    bool same;
+    char detail[128], byte = 0;
+
+    theirs = mmap(NULL, 2 * (size_t) SEEN_BYTES, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (theirs == MAP_FAILED) {
+        test_fail(name, "could not map the buffers");
+        return;
+    }
+    ours = theirs + SEEN_BYTES;
+
+    /* Both sides are written before the hold: mapping a page during it may wait
+     * for the held hart.
+     */
+    memset(theirs, 0, 2 * (size_t) SEEN_BYTES);
+    for (size_t i = 0; i < SEEN_BYTES; i++)
+        (wait == SEEN_SEND ? theirs : ours)[i] =
+            (unsigned char) (i * 13 + (i >> 12) + 5);
+    if (!seen_ready_begin(name, pid, wait, "copy", theirs, &s))
+        goto out;
+    if (inject_serve_cmd(&seen_ready_ctl, "xfer-trace %s", pid) != 0) {
+        test_fail(name, "inject refused to count");
+        goto out;
+    }
+    atomic_store(&s->go, 1);
+    if (!seen_ready_waits(s)) { /* then this thread does the copy */
+        test_fail(name, "the target did not come to its wait");
+        goto out;
+    }
+    test_receive_within((uint64_t) WAIT_MS * 1000000ULL);
+    if (wait == SEEN_SEND) {
+        rcvid = msg_receive(s->chid, ours, SEEN_BYTES, NULL);
+        if (rcvid > 0)
+            rc = msg_reply(rcvid, 0, &byte, 1);
+    } else if (wait == SEEN_REPLY) {
+        rcvid = msg_receive(s->chid, &byte, 1, NULL);
+        if (rcvid > 0)
+            rc = msg_reply(rcvid, 0, ours, SEEN_BYTES);
+    } else {
+        uint64_t ns = (uint64_t) WAIT_MS * 1000000ULL;
+
+        (void) __timer_timeout(CLOCK_MONOTONIC,
+                               RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY, NULL,
+                               &ns, NULL);
+        rc = msg_send(s->coid, ours, SEEN_BYTES, &byte, 1);
+    }
+    if (!seen_ready_met(s, name))
+        goto out;
+    starts = inject_serve_cmd(&seen_ready_ctl, "xfer-stats %u",
+                              INJECT_XFER_STARTS);
+    yields = inject_serve_cmd(&seen_ready_ctl, "xfer-stats %u",
+                              INJECT_XFER_YIELDS);
+    if (!test_wait_flag(&s->returned, 1, WAIT_MS)) {
+        test_fail(name, "the target's call did not return");
+        goto out;
+    }
+    same = memcmp(theirs, ours, SEEN_BYTES) == 0;
+    snprintf(detail, sizeof detail,
+             "rcvid=%d rc=%d target rc=%d starts=%d yields=%d same=%d", rcvid,
+             rc, s->rc, starts, yields, same);
+    printf("%s: %s\n", name, detail);
+    check(rc == 0 && s->rc != -1 && same && yields >= 1 && yields <= 200 &&
+              starts == 1,
+          name, detail);
+out:
+    seen_ready_end(s);
+    if (!s || !s->have_tid || atomic_load(&s->returned))
+        (void) munmap(theirs, 2 * (size_t) SEEN_BYTES);
+}
+
+static void seen_ready_cases(const char *pid)
+{
+    int poke = -1, ctl = -1;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) {
+        test_skip("seen_ready", "needs four harts");
+        return;
+    }
+    poke = inject_serve_start_on(&seen_ready_poke, 1U << 2);
+    ctl = inject_serve_start_on(&seen_ready_ctl, 1U << 3);
+    if (poke != 0 || ctl != 0) {
+        test_fail("seen_ready", "the inject helpers did not start");
+        goto out;
+    }
+    seen_ready_thread_parks(pid);
+    seen_ready_keeps_timeout(pid);
+    seen_ready_thread_reaped(pid);
+    for (int by = SEEN_SEND; by <= SEEN_REPLY; by++)
+        seen_ready_keeps_copy(pid, (enum seen_ready_wait) by);
+out:
+    if (poke == 0)
+        inject_serve_stop(&seen_ready_poke);
+    if (ctl == 0)
+        inject_serve_stop(&seen_ready_ctl);
 }
 
 /* A long send queued behind a claim (long_send_behind_claim). */
@@ -879,20 +1198,6 @@ out:
  * held job up.
  */
 #define COPIER_HOLD_MS "10000"
-
-/* Calls in which the kernel's msg copier took up a job of this process's
- * sender (one per step), since the last xfer-trace; -1 if they could not be
- * read. Capped at 200.
- */
-static int xr_copier_steps(void)
-{
-    char arg[8];
-    int n;
-
-    snprintf(arg, sizeof arg, "%u", (unsigned) INJECT_XFER_COPIER);
-    n = inject_run("xfer-stats", arg, NULL);
-    return n == 255 ? -1 : n;
-}
 
 struct long_send {
     int chid, coid;
@@ -1301,7 +1606,7 @@ static void long_send_behind_claim(const char *pid, enum long_send_case which)
          * more when the hold ended, to find the destroy and give itself up
          * only then. (xfer-trace zeroed the count before the job.)
          */
-        later_steps = xr_copier_steps();
+        later_steps = inject_xfer_stat(INJECT_XFER_COPIER);
         snprintf(detail, sizeof detail,
                  "copier took the job up %d times; from the claim's release the "
                  "hold was seen at %ld ms, the destroy returned at %ld ms and "
@@ -1321,7 +1626,7 @@ static void long_send_behind_claim(const char *pid, enum long_send_case which)
     if (!test_wait_flag(&l->done[0], 1, cross ? 4 * WAIT_MS : WAIT_MS)) {
         bool sent = atomic_load(&l->done[2]);
 
-        steps = xr_copier_steps();
+        steps = inject_xfer_stat(INJECT_XFER_COPIER);
         snprintf(detail, sizeof detail,
                  "the long send stayed queued beside the parked receiver "
                  "(copier steps %d, send %s rc %d err %d)",
@@ -1330,7 +1635,7 @@ static void long_send_behind_claim(const char *pid, enum long_send_case which)
         test_fail(name, detail);
         goto out;
     }
-    steps = xr_copier_steps();
+    steps = inject_xfer_stat(INJECT_XFER_COPIER);
     snprintf(detail, sizeof detail,
              "receive rc=%d errno=%d msglen=%u srcmsglen=%u, copier steps=%d",
              l->rc[0], l->err[0], (unsigned) l->info.msglen,
@@ -3203,7 +3508,7 @@ static void rejected_stall_arms(void)
         "reprio",        "block",         "cap-peek",      "send-pick",
         "imto-bounce",   "block-recheck", "timeout-start", "block-release",
         "deferred-fire", "imto-pending",  "stop-park",     "stop-parked",
-        "thread-cont",
+        "thread-cont",   "reprio-lock",   "ready-link",
     };
     char name[80];
 
@@ -3282,19 +3587,23 @@ int test_reply_claim(void)
     reply_detached_connection(pid);
     claim_release_keeps_wake(pid);
     send_skips_woken_notification_receiver(pid);
-    for (int wake = CLAIM_INTERRUPT; wake <= CLAIM_KILL; wake++) {
-        notification_claim_wake(pid, (enum claim_wake) wake, false, NULL);
-        notification_claim_wake(pid, (enum claim_wake) wake, true, NULL);
-    }
     void *hole = test_unmapped_user_addr();
 
-    if (!hole) {
+    if (!hole)
         test_fail("claimed faulting notification", "no unmapped buffer");
-    } else {
-        notification_claim_wake(pid, CLAIM_INTERRUPT, false, hole);
-        notification_claim_wake(pid, CLAIM_INTERRUPT, true, hole);
+    for (int taken = 0; taken <= 1; taken++) {
+        for (int wake = CLAIM_INTERRUPT; wake <= CLAIM_KILL; wake++) {
+            notification_claim_wake(pid, (enum claim_wake) wake, false, NULL,
+                                    taken);
+            notification_claim_wake(pid, (enum claim_wake) wake, true, NULL,
+                                    taken);
+        }
+        if (hole) {
+            notification_claim_wake(pid, CLAIM_INTERRUPT, false, hole, taken);
+            notification_claim_wake(pid, CLAIM_INTERRUPT, true, hole, taken);
+        }
     }
-    seen_ready_thread_parks(pid);
+    seen_ready_cases(pid);
     long_send_behind_claim(pid, LONG_SEND_LOCAL);
     long_send_behind_claim(pid, LONG_SEND_CROSS);
     long_send_behind_claim(pid, LONG_SEND_DESTROY);
