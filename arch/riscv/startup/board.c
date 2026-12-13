@@ -1071,6 +1071,9 @@ void board_init(void)
     hart_ids[0] = (unsigned) _boot_a0;
     num_cpus_detected = 1;
     parse_fdt(&fdt_size);
+    /* A ramdisk range given with one end only, or backwards, is no ramdisk. */
+    if (initramfs_phys_end <= initramfs_phys_start)
+        initramfs_phys_start = initramfs_phys_end = 0;
     fdt_handle_end_node_cb = NULL;
     reserve_fdt_memreserve(fdt);
 
@@ -1117,9 +1120,15 @@ void board_init(void)
         kprintf("Compatible: %s\n", board_compatible);
     LOGF_D("FDT size: %d bytes\n", fdt_size);
 
-    if (initramfs_phys_start && initramfs_phys_end)
+    /* hardware_init() takes the ramdisk out of the RAM list, but the first
+     * allocations come before that.
+     */
+    if (initramfs_phys_start) {
         LOGF_D("Initramfs archive (initramfs) at %p - %p\n",
                initramfs_phys_start, initramfs_phys_end);
+        avoid_ram(initramfs_phys_start,
+                  initramfs_phys_end - initramfs_phys_start);
+    }
 
     /* Claim RAM used by the FDT */
     avoid_ram((paddr_t) fdt_addr, fdt_size);

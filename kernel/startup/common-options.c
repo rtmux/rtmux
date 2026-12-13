@@ -51,6 +51,24 @@ static void get_freq(unsigned long *fp)
         ++optarg;
 }
 
+/* One number of an -R option. It must start with a digit and be followed by
+ * next or the end of the string; anything else, such as "1.5G" or an empty
+ * field, stops startup, where it would have reserved almost nothing. Leaves
+ * *arg past it.
+ */
+static paddr_t reserve_number(char **arg, char next)
+{
+    char *start = *arg;
+    paddr_t v = getsize(start, arg);
+
+    if (*start < '0' || *start > '9' || (**arg && **arg != next))
+        crash(
+            "-R%s: expected size[,alignment], each a number with an optional "
+            "K, M or G (a leading 0 is octal, 0x hexadecimal)\n",
+            optarg);
+    return v;
+}
+
 void handle_common_option(int opt)
 {
     unsigned long num;
@@ -81,10 +99,10 @@ void handle_common_option(int opt)
             add_typed_string(_CS_HOSTNAME, optarg);
             break;
         case 'R':
-            kopt.reserved_size = getsize(optarg, &cp);
-            if (*cp == ',') {
-                kopt.reserved_align = getsize(cp + 1, &cp);
-            }
+            cp = optarg;
+            kopt.reserved_size = reserve_number(&cp, ',');
+            if (*cp++ == ',')
+                kopt.reserved_align = reserve_number(&cp, '\0');
             break;
         case 'P':
             num = strtoul(optarg, &optarg, 10);
