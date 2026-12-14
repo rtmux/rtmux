@@ -2645,6 +2645,8 @@ int main(int argc, char *argv[])
         return rt_abuse(0);
     if (argc == 3 && !strcmp(argv[1], "--rt-abuse") && !strcmp(argv[2], "--host-audit"))
         return rt_abuse(1);
+    if (argc == 2 && !strcmp(argv[1], "--rt-abuse-hog"))
+        return rt_abuse_hog();
     if (argc == 2 && !strcmp(argv[1], "--rt-abuse-critical"))
         return rt_abuse_critical();
     if (argc == 2 && !strcmp(argv[1], "--soak-critical"))

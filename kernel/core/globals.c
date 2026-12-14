@@ -237,6 +237,22 @@ void irqoff_close(void)
     }
 }
 
+/* Closes the open window now and leaves none open; returns its class, or -1
+ * when none was open, for irqoff_open to restore. The once-a-second report
+ * prints from inside the timer trap, which is itself one window (INTREVENT);
+ * without this the console output, several milliseconds on hart 0, was counted
+ * as that window's span.
+ */
+int irqoff_suspend(void)
+{
+    unsigned cpu = get_cpunum();
+    int class = irqoff_start[cpu] ? irqoff_class[cpu] : -1;
+
+    irqoff_close();
+    irqoff_start[cpu] = 0;
+    return class;
+}
+
 /* Index of the first bucket whose cumulative count reaches 99% of n. */
 static unsigned irqoff_p99_bucket(const uint32_t *hist, uint64_t n)
 {

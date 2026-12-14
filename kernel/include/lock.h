@@ -227,6 +227,7 @@ static inline void kspinlock_init(kspinlock_t *l,
  */
 void irqoff_open(int class);
 void irqoff_close(void);
+int irqoff_suspend(void);
 #endif
 
 static inline void kspinlock_lock(kspinlock_t *l)

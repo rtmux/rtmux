@@ -500,6 +500,31 @@ static int row_object(uint64_t *out)
                        out);
 }
 
+/* ---- connection row: a channel's connection from attach to destroy ---- */
+
+/* One channel per sample. A client's last detach from a channel made without
+ * the disconnect notice leaves the server's side of the connection published
+ * until the channel is destroyed, so repeated attach and detach on one channel
+ * adds a slot (and its scan) every time and no count repeats. The destroy
+ * reaps it, so this sample covers the whole lifecycle; its cost above the
+ * channel row is the connection's.
+ */
+static int row_connect(uint64_t *out)
+{
+    int chid = channel_create(0), coid;
+
+    if (chid == -1)
+        return -2;
+    (void) channel_destroy(chid);
+    return MEASURE_ROW("connection attach, detach and reap",
+                       ((void) (chid = channel_create(0)),
+                        (void) (coid = connect_attach((uint32_t) 0, 0, chid,
+                                                      RTMUX_SIDE_CHANNEL, 0)),
+                        (void) __connect_detach((uint64_t) coid),
+                        (void) channel_destroy(chid)),
+                       out);
+}
+
 int main(void)
 {
     struct sched_param sp = {.sched_priority = PROBE_PRIO};
@@ -569,6 +594,14 @@ int main(void)
     rc = row_object(&n);
     if (rc == 0)
         printf("icount-gate: row channel-create-destroy count %llu samples %d "
+               "identical\n",
+               (unsigned long long) n, SAMPLES);
+    else
+        fails++;
+
+    rc = row_connect(&n);
+    if (rc == 0)
+        printf("icount-gate: row connection-lifecycle count %llu samples %d "
                "identical\n",
                (unsigned long long) n, SAMPLES);
     else

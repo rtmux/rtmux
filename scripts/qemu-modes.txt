@@ -89,6 +89,7 @@ roottask-wait-watch
 rr-fairness
 rt-abuse
 rt-abuse-instr
+rt-abuse-hog
 rt-check
 rt-check-instr
 serial-unblock

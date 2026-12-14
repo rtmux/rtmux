@@ -33,6 +33,7 @@ the exact configuration of that run.
 | Notification send and receive instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Notification send and receive instruction count |
 | Semaphore wait and post between two threads instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Semaphore wait and post between two threads instruction count |
 | Channel create and destroy instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Channel create and destroy instruction count |
+| Connection attach, detach and reap instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Connection attach, detach and reap instruction count |
 
 ## Measurement Block Format
 
@@ -1773,6 +1774,8 @@ audit can be re-run on them by hand; the whole-run `window` counts wait from the
 start of QEMU, boot included. QEMU runs with a 256 MiB TCG translation cache
 (`EMU_TCG_TB_SIZE`), since the storm keeps spawning fresh images.
 
+`rt-abuse-hog` (`make check-rt-abuse`, `qemu-regress.sh --mode rt-abuse-hog`) is the audit's own negative control. The guest runs the critical task with beacons, then one SCHED_FIFO 62 hog per hart for 150 ms (62 is below the supervisor at 63 and above the task at 60; 63 is the highest user priority), so the task cannot run and its wakes are late for a reason the host does not share. The mode passes only when `vcpu-steal.py audit` refuses to excuse them (exit 1); on a quiet host that was 139 wakes, each with no wait in its window. A pass or an undecided answer means the host's own waits cover the wakes, and the run is INVALID, not a pass: nothing can be concluded about the audit on a host that stalled QEMU at the same moment. Without the host audit (no run-queue accounting, or a QEMU without the `goldfish_rtc_write` trace event) the mode fails instead of skipping, since it would prove nothing.
+
 Per-class irq-off p99 on 2 harts, ten `rt-check-instr` runs each, before and after the `object_free` change that returns surplus souls to the heap after dropping `soul_slock`. Values are the mean of the `irqclass:` p99 samples and the largest class maximum seen, both in microseconds. Class 13 (SOUL) fell from 526 samples at 147 us to 2 samples at 51 us; two samples cannot support a p99, so the 51 us figure is not evidence of improvement and needs a longer repeat. Class 6 is the largest outlier either way (worst span 8.0 ms before, 20.4 ms after, in one ten-run set), so it is not attributed to this change but needs a longer repeat before it is called noise.
 
 | class | before: samples, p99 / max (us) | after: samples, p99 / max (us) |
@@ -1807,6 +1810,8 @@ A 4-hart and a 2-hart repeat of ten `rt-check-instr` runs each at commit `726a42
 The per-run TURNSTILE maximum is 0.36 to 0.94 ms at four harts and 0.15 to 0.86 ms at two, below MEMPART's 1.3 ms and INTREVENT's, so TURNSTILE is not a hot span and needs no change. MEMPART's four-hart worst span of 1.3 ms is under the provisional 2.5 ms budget above (the earlier 2.4 ms four-hart figure was a different set of runs). INTREVENT reached 9.3 and 7.4 ms, the same order as the 8.0 ms before the `object_free` change. A later repeat with host steal samples (next paragraph) shows it is not host descheduling. One of the twenty runs failed the `teardown-span` ratio gate at 1.206 against 1.2 (base median 2.9 us, full table 3.5 us, the other nineteen between 0.91 and 1.04).
 
 Host attribution for INTREVENT. `QEMU_REGRESS_STEAL_SAMPLE=1 scripts/qemu-regress.sh --mode rt-check-instr` samples every QEMU thread's run-queue wait every 4 ms. Twenty runs (ten at four harts, ten at two) put INTREVENT's largest span on hart 0 every time: 7.3 to 9.9 ms at four harts and 5.4 to 6.3 ms at two, with a 26 ms, a 632 ms, a 838 ms and a 1.04 s outlier in four runs. The largest per-sample host wait in each run was 3 ms or less, and 0.1 to 0.7 ms in most, so the spans are not QEMU threads waiting for a host core (a wait of that size cannot cover a 7 to 10 ms span, nor the outliers). Other harts stay at or below 2 ms. The cause is therefore something hart 0 does under that lock or a TCG stall the run-queue counters cannot see; it is unresolved and stays open.
+
+The cause was the measurement. The INTREVENT window is the whole timer trap on a hart (`irqoff_open` at trap entry), and the once-a-second report (`nonpreempt_report`, `process_shutdown_report`, the `[deadline]` line, one `irqoff:` line per hart and up to three `irqclass:` lines every eighth report) runs inside it on hart 0, the boot hart. Its console output, several milliseconds in QEMU and longer when the host stalls the console, was counted as that window's span; the span grew with the hart count because each hart adds a line, which fits 5 to 6 ms at two harts and 7 to 10 ms at four. The report now closes the window first (`irqoff_suspend`), so its own printing is not measured. Two four-hart `rt-check-instr` runs afterwards put INTREVENT's largest span at 1.4 to 1.5 ms, and the worst span of any class at 1.5 and 3.0 ms. The console output still delays hart 0's interrupts by that time once a second on an instrumented kernel; a plain kernel prints none of it.
 
 The first 1-hart attempt timed out only because it ran in parallel with another stream; run alone it passes.
 
@@ -5622,6 +5627,14 @@ The rows below are the segments gated so far:
 - channel create and destroy: one object created and freed. Its allocation comes
   from the freelist, so it does not reach the surplus heap return that
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
+- connection lifecycle: a channel created, one connection attached and detached, the
+  channel destroyed, one sample each. A last client detach from a channel made without
+  the disconnect notice leaves the server's side of the connection published until
+  the channel is destroyed, so a loop of attach and detach on one channel adds a slot
+  and a longer scan every time (the count rose by 12 per cycle, and the attach failed
+  with `EAGAIN` after 12928 cycles); no count repeats there. The destroy reaps the
+  connection, so this row repeats and covers the whole lifecycle. Its count above the
+  channel row is the connection's share.
 
 The yield and message brackets span a blocked endpoint, so they count the
 peer's executed instructions between the two reads of the sender; they are
@@ -5772,6 +5785,25 @@ samples: 10
 max-count: 2671
 p99-count: 2671
 budget-count: 2671
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Connection attach, detach and reap instruction count
+unit: count
+gate-row: connection-lifecycle
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 10323
+p99-count: 10323
+budget-count: 10323
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

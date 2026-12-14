@@ -1483,6 +1483,18 @@ if test "$mount_ok" = "1"; then
         sleep 1
         exec /bin/sh -i
     fi
+    if test "$rtmux_run" = "rt-abuse-hog"; then
+        echo
+        echo "RTMux rt-abuse-hog: BEGIN"
+        if suite --rt-abuse-hog; then
+            echo "RTMux rt-abuse-hog: PASS"
+        else
+            echo "RTMux rt-abuse-hog: FAIL"
+        fi
+        shutdown -h
+        sleep 1
+        exec /bin/sh -i
+    fi
     if test "$rtmux_run" = "spawn-storm"; then
         echo
         echo "RTMux spawn-storm: BEGIN"

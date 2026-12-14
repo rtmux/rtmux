@@ -408,10 +408,10 @@ mode_runs_wake_probe()
 }
 
 # Whether this mode runs rt-abuse's periodic critical task, which is audited
-# against host scheduling over the whole run (no per-wake beacons).
+# against host scheduling (per wake when it wrote beacons, else over the run).
 mode_runs_rt_abuse()
 {
-    [ "$MODE" = "rt-abuse" ] || [ "$MODE" = "rt-abuse-instr" ]
+    [ "$MODE" = "rt-abuse" ] || [ "$MODE" = "rt-abuse-instr" ] || [ "$MODE" = "rt-abuse-hog" ]
 }
 
 # Whether this run only records the host's run-queue wait (no verdict), to read
@@ -521,6 +521,41 @@ rt_abuse_host_audit()
     python3 "$TOP_DIR/scripts/vcpu-steal.py" window --sched "${log}.steal-sched" \
             --late-ns "$late" --budget-ns "$budget" | sed 's/^/  STEAL    /'
     [ "${PIPESTATUS[0]}" -eq "$RC_INVALID_RUN" ]
+}
+
+# rt_abuse_hog_check LOG AUDITED: the critical task was starved by hogs the
+# guest ran above it, so every late wake has a cause the host did not share. The
+# audit must say so (exit 1): a pass or an undecided answer on a host that did
+# not stall QEMU would mean it excuses real starvation. Returns 0 when it
+# refuses to excuse them, RC_INVALID_RUN when the host's own waits cover the
+# wakes (a loaded host: nothing can be concluded), and 1 otherwise.
+rt_abuse_hog_check()
+{
+    local log="$1" audited="$2" rc out
+
+    if [ "$audited" -ne 1 ]; then
+        echo "  FAIL     ${MODE} needs the host audit (host run-queue accounting and a QEMU with the goldfish_rtc_write trace event)"
+        return 1
+    fi
+    if ! tr -d '\r' <"$log" | grep -aq '^rt-abuse-wake: AUDIT-REQUIRED '; then
+        echo "  FAIL     ${MODE} left no wakes to the host audit"
+        return 1
+    fi
+    out=$(tr -d '\r' <"$log" |
+        python3 "$TOP_DIR/scripts/vcpu-steal.py" audit --expect-samples \
+            --trace "${log}.steal-trace" --sched "${log}.steal-sched" 2>&1)
+    rc=$?
+    sed 's/^/  STEAL    /' <<<"$out" | tail -n 12
+    case "$rc" in
+    1)
+        # Exit 1 is also what unusable samples give: only the audit's own
+        # verdict on the wakes counts as a refusal to excuse them.
+        grep -q '^vcpu-steal: FAIL [0-9][0-9]* samples over the bound' <<<"$out" && return 0
+        return 1
+        ;;
+    0 | "$RC_INVALID_RUN") return "$RC_INVALID_RUN" ;;
+    esac
+    return 1
 }
 
 require_lkl_net_oracle()
@@ -673,7 +708,9 @@ Options:
                     storm, NVMe, console and filesystem-fill load and a
                     server-fault containment scenario; CPUS=4 by default;
                     scripts/rt-abuse-check.py), rt-abuse-instr (the same with
-                    CONFIG_INSTRUMENTATION=y),
+                    CONFIG_INSTRUMENTATION=y), rt-abuse-hog (the critical
+                    task starved by FIFO 62 hogs on every hart: the host audit
+                    must not excuse its late wakes; needs the host audit),
                     soak (the full suite in laps under rt-abuse's periodic task,
                     with a resource census every minute, for --hours or
                     --minutes, or for --laps laps; scripts/soak-check.py),
@@ -822,7 +859,7 @@ Options:
                     times in one boot (guest rtmux.laps=N) and require N
                     'lap=<n> PASS' lines; a mode that never runs the suite
                     prints none and fails. Not serial-unblock, whose input the
-                    host sends once per boot, rt-abuse and rt-abuse-instr,
+                    host sends once per boot, the rt-abuse modes,
                     whose checker judges one run, nor loader-fd-baseline and the
                     fdmem-scan modes, one probe per boot
   --slow-reap MS     leak-gate: the negative control. Builds the debug-inject
@@ -1869,7 +1906,7 @@ case "$LAPS" in
         fi
         # rt-abuse-check.py judges one run: one policy line and one event
         # story, which a second lap would repeat.
-        if [ "$MODE" = "rt-abuse" ] || [ "$MODE" = "rt-abuse-instr" ]; then
+        if mode_runs_rt_abuse; then
             echo "qemu-regress: --laps is not valid with $MODE (its checker judges one run)" >&2
             exit 2
         fi
@@ -1987,7 +2024,7 @@ case "$MODE" in
 crash-storm)
     export EMU_TCG_TB_SIZE="${EMU_TCG_TB_SIZE:-256}"
     ;;
-rt-abuse|rt-abuse-instr)
+rt-abuse|rt-abuse-instr|rt-abuse-hog)
     export EMU_TCG_TB_SIZE="${EMU_TCG_TB_SIZE:-256}"
     export CPUS="${CPUS:-4}"
     echo "  NOTE     ${MODE}: spawn-heavy timing mode, CPUS=${CPUS}," \
@@ -2064,7 +2101,7 @@ fi
 # anchored suite marker).
 PASS_GREP=-F
 case "$MODE" in
-    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|icount-gate|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm|crash-storm|rt-abuse|soak)
+    syscall-testing|posix-cap-boundary|least-privilege-manifest|boot-manifest|loader-negative|rt-check|pi-inversion-xfail|rcu-lookup-measure|revoke-stress|smp-invariants|interactive-smoke|ipc-roundtrip|ipc-priority-donation|irq-notify|irq-notify-suppress|gpio-latency|fault-recovery|monotonic-time|rr-fairness|sporadic-budget|logger-restart|preempt-latency|mutex-wake|mutex-uncontended|icount-gate|ipc-contention|serial-unblock|shutdown-sync-wedge|leak-gate|spawn-storm|crash-storm|rt-abuse|rt-abuse-hog|soak)
         BEGIN_MARKER="RTMux ${MODE}: BEGIN"
         PASS_MARKER="RTMux ${MODE}: PASS"
         FAIL_MARKER="RTMux ${MODE}: FAIL"
@@ -4523,6 +4560,14 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         ;;
     rt-abuse|rt-abuse-instr)
         check_rt_heap "$log" rt-abuse || return 1
+        ;;
+    rt-abuse-hog)
+        rt_abuse_hog_check "$log" "$steal_audit" && rc=0 || rc=$?
+        if [ "$rc" -eq "$RC_INVALID_RUN" ]; then
+            echo "  INVALID  ${MODE} run ${idx}: the host's own waits cover the starved wakes; not counted"
+            return "$RC_INVALID_RUN"
+        fi
+        [ "$rc" -eq 0 ] || return 1
         ;;
     esac
 

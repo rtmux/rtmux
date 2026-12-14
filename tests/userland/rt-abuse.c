@@ -112,6 +112,7 @@ struct rta_ctl {
     atomic_int critical_done;
     _Atomic uint64_t win_start_ns, win_end_ns; /* the fault and the restart */
     atomic_int host_audit; /* the host timestamps the beacons (--host-audit) */
+    atomic_int misses;     /* periods the critical task woke over the bound */
 };
 
 /* The upper edges of the lateness histogram (rta_histogram_add); the last slot
@@ -370,6 +371,8 @@ int rt_abuse_critical(void)
     memcpy(sorted, late, RTA_PERIODS * sizeof *late);
     qsort(sorted, RTA_PERIODS, sizeof *sorted, cmp_long);
     p99 = sorted[((size_t) RTA_PERIODS - 1) * 99 / 100];
+
+    atomic_store(&ctl->misses, misses);
 
     /* Every miss is kept for the host audit, or none is left to it. */
     if (beacons && over_n > 0 && !over_dropped) {
@@ -1052,6 +1055,88 @@ static void stop_load(struct rta_load *l, pthread_t *tid, int n)
     } else {
         (void) pthread_join(tid[n - 1], NULL);
     }
+}
+
+/* --- the audit's own fixture ---------------------------------------------- */
+
+/* A hog above the critical task, one per hart, for RTA_HOG_STARVE_MS: the task
+ * cannot run on any hart, so its wakes are late for a reason the guest knows
+ * and the host does not share. The host audit must not excuse them on a host
+ * that did not stall QEMU (qemu-regress.sh, rt_abuse_hog_check).
+ */
+enum { RTA_STARVE_PRIO = 62, RTA_STARVE_SUPERVISOR_PRIO = 63, RTA_STARVE_MS = 150,
+       RTA_STARVE_MAX = 16, RTA_STARVE_DONE_MS = 30000 };
+
+static atomic_int rta_starve_stop;
+
+static void *rta_starve_main(void *arg)
+{
+    (void) arg;
+    while (!atomic_load_explicit(&rta_starve_stop, memory_order_relaxed))
+        ;
+    return NULL;
+}
+
+int rt_abuse_hog(void)
+{
+    char *cargv[] = {"syscall_testing", "--rt-abuse-critical", NULL};
+    struct rta_child crit = {.pid = -1, .status = -1};
+    pthread_t tid[RTA_STARVE_MAX];
+    struct rta_ctl *ctl;
+    long harts = sysconf(_SC_NPROCESSORS_ONLN);
+    int n = 0, misses = 0, ok = 0;
+
+    printf("=== RTMux rt-abuse-hog ===\n");
+    if (harts < 1)
+        harts = 1;
+    if (harts > RTA_STARVE_MAX)
+        harts = RTA_STARVE_MAX;
+    ctl = rta_ctl_map(1);
+    if (!ctl || set_self(SCHED_FIFO, RTA_STARVE_SUPERVISOR_PRIO) != EOK) {
+        printf("rt-abuse-hog: setup: %s\n", strerror(errno));
+        goto out;
+    }
+    atomic_store(&ctl->host_audit, 1);
+    atomic_store(&rta_starve_stop, 0);
+    if (posix_spawn(&crit.pid, "/bin/syscall_testing", NULL, NULL, cargv, NULL) != EOK) {
+        crit.pid = -1;
+        printf("rt-abuse-hog: cannot start the critical task\n");
+        goto out;
+    }
+    /* Well inside the run, with periods left to see it recover. */
+    if (wait_periods(ctl, RTA_PERIODS / 4, &crit) != 0) {
+        printf("rt-abuse-hog: the critical task ended early\n");
+        goto out;
+    }
+    for (; n < harts; n++) {
+        if (test_start_thread(&tid[n], SCHED_FIFO, RTA_STARVE_PRIO, rta_starve_main, NULL) !=
+            EOK) {
+            printf("rt-abuse-hog: hog %d: cannot start\n", n);
+            break;
+        }
+    }
+    sleep_ms(RTA_STARVE_MS);
+    atomic_store(&rta_starve_stop, 1);
+    for (int i = 0; i < n; i++)
+        (void) pthread_join(tid[i], NULL);
+    for (int ms = 0; ms < RTA_STARVE_DONE_MS && !child_gone(&crit); ms += 10)
+        sleep_ms(10);
+    misses = atomic_load(&ctl->misses);
+    /* The task is judged by the host: it must have missed, and finished. */
+    ok = n == harts && crit.gone && WIFEXITED(crit.status) && WEXITSTATUS(crit.status) != 0 &&
+         misses > 0 && misses < RTA_LATE_MAX;
+    printf("rt-abuse-hog: critical missed %d of %d wakes under %d FIFO %d hogs for %d ms\n",
+           misses, RTA_PERIODS, n, RTA_STARVE_PRIO, RTA_STARVE_MS);
+out:
+    if (crit.pid > 0 && !crit.gone) {
+        (void) kill(crit.pid, SIGKILL);
+        (void) test_waitpid(crit.pid, &(int) {0});
+    }
+    if (ctl)
+        (void) munmap(ctl, __PAGESIZE);
+    (void) shm_unlink(RTA_CTL);
+    printf("RTMux rt-abuse-hog verdict: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 int rt_abuse(int host_audit)
