@@ -1117,7 +1117,7 @@ check-libc-abi: libc ldso
 	$(msg) CHECK "libc.so export surface"
 	$(Q)$(PYTHON) scripts/check-libc-abi.py --self-test
 	$(Q)$(PYTHON) scripts/check-libc-abi.py --readelf "$(READELF)" --so "$(LIBC_SO)"
-	$(Q)$(PYTHON) scripts/check-public-prototypes.py --cc "$(CC)" --libc "$(LIBC_SO)" --ldso "$(LDSO_SO)"
+	$(Q)$(PYTHON) scripts/check-public-prototypes.py --cc "$(CC)" --arch "$(ARCH)" --libc "$(LIBC_SO)" --ldso "$(LDSO_SO)"
 	$(Q)$(PYTHON) scripts/check-sysconf-names.py
 
 check-rt-budgets:
