@@ -446,7 +446,8 @@ steal_audit_available()
             STEAL_TRACE_EVENT=yes
         fi
     fi
-    [ "$STEAL_TRACE_EVENT" = yes ]
+    # A sample-only run needs the trace file only to find QEMU, not the event.
+    mode_samples_steal || [ "$STEAL_TRACE_EVENT" = yes ]
 }
 STEAL_TRACE_EVENT=
 
@@ -501,13 +502,13 @@ rt_abuse_host_audit()
 {
     local log="$1" line late budget rc
 
-    if [ -s "${log}.steal-sched" ] && [ -s "${log}.steal-trace" ] &&
-       tr -d '\r' <"$log" | grep -aq '^rt-abuse-wake: AUDIT-REQUIRED '; then
+    if tr -d '\r' <"$log" | grep -aq '^rt-abuse-wake: AUDIT-REQUIRED '; then
         tr -d '\r' <"$log" |
             python3 "$TOP_DIR/scripts/vcpu-steal.py" audit --expect-samples \
                 --trace "${log}.steal-trace" --sched "${log}.steal-sched" |
             sed 's/^/  STEAL    /'
         rc="${PIPESTATUS[1]}"
+        # Missing samples or trace make the audit itself fail, never fall back.
         # A pass here means every miss lay in host wait on the wake path: the
         # run is still not a pass of the critical task.
         [ "$rc" -eq 0 ] || [ "$rc" -eq "$RC_INVALID_RUN" ]
@@ -3665,7 +3666,9 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         steal_audit=1
         { mode_runs_wake_probe || mode_runs_rt_abuse; } && cmd+=("rtmux.host_audit=1")
         : >"${log}.steal-trace"
-        steal_opts="${steal_opts:+$steal_opts }-trace goldfish_rtc_write -msg timestamp=on -D ${log}.steal-trace"
+        [ "$STEAL_TRACE_EVENT" = yes ] &&
+            steal_opts="${steal_opts:+$steal_opts }-trace goldfish_rtc_write -msg timestamp=on"
+        steal_opts="${steal_opts:+$steal_opts }-D ${log}.steal-trace"
         mode_runs_rt_abuse && sample_opts=(--always --period-ms 10 --fast-ms 1)
         mode_samples_steal && sample_opts=(--always --period-ms 4)
         python3 "$TOP_DIR/scripts/vcpu-steal.py" sample \

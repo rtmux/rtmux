@@ -53,6 +53,7 @@ SPDX-License-Identifier: Apache-2.0
 
 import argparse
 import calendar
+import math
 import collections
 import os
 import re
@@ -111,6 +112,14 @@ def find_qemu(token, wait_s, stopping):
                 return int(entry)
         time.sleep(0.05)
     return None
+
+
+def positive_ms(text):
+    """argparse type: a finite period above zero."""
+    value = float(text)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("must be a finite number above zero")
+    return value
 
 
 def cmd_sample(args):
@@ -529,7 +538,7 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
     sample = sub.add_parser("sample", help="poll a QEMU process's schedstat")
     sample.add_argument("--out", required=True)
-    sample.add_argument("--period-ms", type=float, default=1.0)
+    sample.add_argument("--period-ms", type=positive_ms, default=1.0)
     sample.add_argument("--trace", required=True,
                         help="the trace log QEMU was started with (-D); "
                              "recording starts with its first line")
@@ -537,7 +546,7 @@ def main():
                         help="seconds to wait for the process to appear")
     sample.add_argument("--always", action="store_true",
                         help="record from the start, not from the trace's first line")
-    sample.add_argument("--fast-ms", type=float, default=None,
+    sample.add_argument("--fast-ms", type=positive_ms, default=None,
                         help="with --always, poll this often once the trace has "
                              "a line: a wait shorter than the poll period "
                              "cannot be placed")
