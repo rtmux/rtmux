@@ -33,6 +33,7 @@ the exact configuration of that run.
 | Notification send and receive instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Notification send and receive instruction count |
 | Semaphore wait and post between two threads instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Semaphore wait and post between two threads instruction count |
 | Channel create and destroy instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Channel create and destroy instruction count |
+| Connection attach, detach and reap instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Connection attach, detach and reap instruction count |
 
 ## Measurement Block Format
 
@@ -5626,6 +5627,14 @@ The rows below are the segments gated so far:
 - channel create and destroy: one object created and freed. Its allocation comes
   from the freelist, so it does not reach the surplus heap return that
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
+- connection lifecycle: a channel created, one connection attached and detached, the
+  channel destroyed, one sample each. A last client detach from a channel made without
+  the disconnect notice leaves the server's side of the connection published until
+  the channel is destroyed, so a loop of attach and detach on one channel adds a slot
+  and a longer scan every time (the count rose by 12 per cycle, and the attach failed
+  with `EAGAIN` after 12928 cycles); no count repeats there. The destroy reaps the
+  connection, so this row repeats and covers the whole lifecycle. Its count above the
+  channel row is the connection's share.
 
 The yield and message brackets span a blocked endpoint, so they count the
 peer's executed instructions between the two reads of the sender; they are
@@ -5776,6 +5785,25 @@ samples: 10
 max-count: 2671
 p99-count: 2671
 budget-count: 2671
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Connection attach, detach and reap instruction count
+unit: count
+gate-row: connection-lifecycle
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 10323
+p99-count: 10323
+budget-count: 10323
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
