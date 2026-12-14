@@ -205,7 +205,8 @@ $(BUILD_BASE)/pci-args-test: $(TEST_DIR)/test-pci-args.c ../../servers/pci/args.
 SERIAL_DIR = ../../userland/dev-serial-common
 NOTIFY_LIST = ../../lib/libc/ioserv/notify-list.c ../../lib/libc/ioserv/tty-ldisc.c
 $(BUILD_BASE)/serial-reply-test: $(TEST_DIR)/test-serial-reply.c $(SERIAL_DIR)/serial-service.h \
-                                 $(NOTIFY_LIST)
+                                 $(NOTIFY_LIST) ../../internal/include/sys/ioserv-tty.h \
+                                 ../../internal/include/sys/ioserv-ldisc.h ../../include/termios.h
 	@mkdir -p $(@D)
 	$(msg) HOSTCC $(notdir $@)
 	$(Q)$(HOST_CC) -I$(SERIAL_DIR) -I../../include -I../../internal/include $(HOST_CFLAGS) \
