@@ -59,7 +59,7 @@ static bool smp_inject_at(unsigned cpu, unsigned target, const char *opt)
 }
 
 /* smp_inject — true if opt is set and cpu is the last CPU, the one the injected
- * bring-up faults hit.
+ * faults hit.
  */
 bool smp_inject(unsigned cpu, const char *opt)
 {

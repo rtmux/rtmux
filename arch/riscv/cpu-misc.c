@@ -534,6 +534,42 @@ static bool idle_claim(unsigned cpu, thread_t *thp)
     return ours;
 }
 
+#ifdef CONFIG_DEBUG_INJECT
+/* Write an S-level IMSIC register through siselect (0x150) and sireg (0x151),
+ * numbered for assemblers without Ssaia.
+ */
+static void inject_imsic_write(unsigned long reg, unsigned long val)
+{
+    __asm__ volatile("csrw 0x150, %0\n\tcsrw 0x151, %1" ::"r"(reg), "r"(val)
+                     : "memory");
+}
+
+/* "rtmux.inject=seip-no-plic" (no-plic-seip regress mode): on a machine with
+ * no PLIC, leave SIE.SEIE set and an external interrupt pending, as a stray
+ * SEIE with a live source would, so the trap handler reaches plic_claim(),
+ * which must crash. The interrupt is raised on this hart's S-level IMSIC
+ * interrupt file: delivery on (eidelivery, 0x70), no threshold (eithreshold,
+ * 0x72), identity 1 enabled (eie0, 0xc0) and pending (eip0, 0x80). This needs
+ * Ssaia, which QEMU virt has with aia=aplic-imsic. The CPU it arms is printed
+ * first, for the mode to match against the crash.
+ */
+static void inject_seip_no_plic(unsigned cpu)
+{
+    kprintf("seip-no-plic: arming cpu %u\n", cpu);
+    if (plic_base)
+        crash("cpu %u: seip-no-plic needs a machine with no PLIC", cpu);
+    inject_imsic_write(0x70, 1);
+    inject_imsic_write(0x72, 0);
+    inject_imsic_write(0xc0, 1UL << 1);
+    inject_imsic_write(0x80, 1UL << 1);
+    if (!(r_sip() & SIE_SEIE)) /* sip.SEIP, the same bit */
+        crash("cpu %u: seip-no-plic left SEIP clear", cpu);
+    w_sie(r_sie() | SIE_SEIE);
+    interrupt_enable();
+    cpu_halt();
+}
+#endif
+
 /* cpu_idle — per-CPU idle loop (all CPUs are treated equally). Timer interrupts
  * are enabled so clock_handler runs on all CPUs.
  */
@@ -595,6 +631,10 @@ void cpu_idle(unsigned cpu)
     w_sie(r_sie() | SIE_SSIE | (kopt.disable_timer ? 0 : SIE_STIE));
     if (!plic_base && (r_sie() & SIE_SEIE))
         crash("cpu %u: SIE.SEIE set without a PLIC", cpu);
+#ifdef CONFIG_DEBUG_INJECT
+    if (smp_inject(cpu, "rtmux.inject=seip-no-plic"))
+        inject_seip_no_plic(cpu);
+#endif
 
     for (;;) {
         /* SIE stays off in this loop except across the wfi window below (see

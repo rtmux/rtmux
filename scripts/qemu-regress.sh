@@ -755,6 +755,9 @@ Options:
                     no-plic (QEMU virt with aia=aplic-imsic, which has no PLIC;
                     the kernel must say so and start init, and dev-nvme's
                     interrupt attach must fail with EINVAL),
+                    no-plic-seip (CONFIG_DEBUG_INJECT=y; no-plic with SIE.SEIE
+                    set and an IMSIC interrupt pending on the last CPU: the
+                    external interrupt must crash in plic_claim()),
                     interactive-smoke, boot,
                     boot-reserve (check a 4 GiB reservation, the only aligned
                     span in a fragmented bank, and oversized -R arguments),
@@ -2440,6 +2443,24 @@ case "$MODE" in
         export CPUS
         [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
         ;;
+    no-plic-seip)
+
+        # As no-plic, but a debug-inject kernel sets SIE.SEIE on the last CPU
+        # and makes an interrupt pending on its hart's S-level IMSIC interrupt
+        # file, so the hart takes an external interrupt with no PLIC to claim
+        # it from. plic_claim() must crash with its own message rather than
+        # return 0, which would take the trap again for ever, or fault on the
+        # PLIC registers it does not have.
+        BEGIN_MARKER='Boot command line:'
+        PASS_MARKER='=== END CRASH DUMP ==='
+        FAIL_MARKER='[ Welcome to RTMux ]'
+        MODE_ARG="rtmux.inject=seip-no-plic"
+        NEEDS_DEBUG_INJECT=1
+        append_qemu_machine_opt aia=aplic-imsic
+        [ -n "${CPUS:-}" ] || CPUS=2
+        export CPUS
+        [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
+        ;;
     lkl-iommu-sys-probe)
         BEGIN_MARKER="RTMux ${MODE}: BEGIN"
         PASS_MARKER="RTMux ${MODE}: PASS"
@@ -2661,9 +2682,10 @@ apply_timeout_scale
 
 BAD_RE="$RTMUX_BAD_RE"
 
-# smp-ap-crash-early and startup-crash crash on purpose and check the dump
-# themselves.
-if [ "$MODE" = "smp-ap-crash-early" ] || [ "$MODE" = "startup-crash" ]; then
+# smp-ap-crash-early, startup-crash and no-plic-seip crash on purpose and check
+# the dump themselves.
+if [ "$MODE" = "smp-ap-crash-early" ] || [ "$MODE" = "startup-crash" ] ||
+   [ "$MODE" = "no-plic-seip" ]; then
     BAD_RE="$RTMUX_FATAL_RE|$RTMUX_SETUP_RE"
 fi
 
@@ -4504,6 +4526,17 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     if [ "$MODE" = "boot-guard-split" ]; then
         require_log_patterns "$log" "guard page split" \
             'kernel_guard_page: split a level-1 leaf at ffffffc[0-9a-f]+' || return 1
+    fi
+
+    if [ "$MODE" = "no-plic-seip" ]; then
+        # The inject prints the CPU it arms; the crash must name that CPU.
+        seip_cpu=$(sed -n 's/.*seip-no-plic: arming cpu \([0-9]*\).*/\1/p' \
+            "$log" | head -n 1)
+        require_log_patterns "$log" "plic_claim() crash without a PLIC" \
+            'plic_init: no PLIC in the device tree, external interrupts disabled' \
+            'seip-no-plic: arming cpu [0-9]+' \
+            "CRASH: .*plic\\.c:[0-9]+ .*plic_claim: external interrupt on cpu ${seip_cpu:-none} with no PLIC" \
+            '=== END CRASH DUMP ===' || return 1
     fi
 
     if [ "$MODE" = "startup-crash" ]; then
