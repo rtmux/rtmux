@@ -969,9 +969,10 @@ RT_ABUSE_LOG_DIR = $(or $(QEMU_REGRESS_LOG_DIR),build/lkl-logs)
 check-rt-abuse: check-qemu-deps $(AUTOCONF_H) $(VER_FILE) startup initramfs
 	$(msg) CHECK "realtime lateness under abuse"
 	$(Q)scripts/rt-abuse-check-test.sh
-	$(Q)rm -f '$(RT_ABUSE_LOG_DIR)'/rt-abuse-[0-9]*.log '$(RT_ABUSE_LOG_DIR)'/rt-abuse-instr-[0-9]*.log
+	$(Q)rm -f '$(RT_ABUSE_LOG_DIR)'/rt-abuse-[0-9]*.log '$(RT_ABUSE_LOG_DIR)'/rt-abuse-instr-[0-9]*.log '$(RT_ABUSE_LOG_DIR)'/rt-abuse-hog-[0-9]*.log
 	$(Q)scripts/qemu-regress.sh --mode rt-abuse --timeout $(RT_ABUSE_TIMEOUT) --keep-logs
 	$(Q)scripts/qemu-regress.sh --mode rt-abuse-instr --timeout $(RT_ABUSE_TIMEOUT) --keep-logs
+	$(Q)scripts/qemu-regress.sh --mode rt-abuse-hog --timeout $(RT_ABUSE_TIMEOUT) --keep-logs
 	$(Q)test -n "$(RT_ABUSE_BUDGET_NS)" || { echo "no BUDGET_NS in scripts/rt-abuse-check.py" >&2; exit 1; }
 	$(Q)! grep -aq 'irqoff: ' '$(RT_ABUSE_LOG_DIR)/rt-abuse-1.log' || \
 	    { echo "check-rt-abuse: the baseline kernel is instrumented" >&2; exit 1; }

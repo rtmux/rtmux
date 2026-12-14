@@ -389,6 +389,7 @@ int crash_storm(int iterations);
 #define CRASH_UNREAPED (-3) /* crash_storm_child: waitpid failed */
 int crash_storm_child(int i, int *status_out, int *err_out);
 int rt_abuse(int host_audit);
+int rt_abuse_hog(void);
 int rt_abuse_critical(void);
 int rt_abuse_server(const char *pid_arg, const char *chid_arg, const char *gen_arg);
 void leak_suite_delta(int lap, const char *suite);
