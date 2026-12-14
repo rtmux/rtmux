@@ -134,6 +134,13 @@ static void smp_slot_open(unsigned cpu)
     __atomic_store_n(&smp_slot[cpu], SMP_SLOT_OPEN, __ATOMIC_RELEASE);
 }
 
+/* Start an already configured logical CPU at a physical entry address. */
+long cpu_start_hart(unsigned cpu, uintptr_t start)
+{
+    extern unsigned hart_ids[];
+    return sbi_hart_start(hart_ids[cpu], start, cpu);
+}
+
 /* Start cpu's hart at physical address start via SBI HSM, passing cpu as the
  * opaque word _smpstart reads in a1. A hart that fails to start has its slot
  * abandoned at once.
