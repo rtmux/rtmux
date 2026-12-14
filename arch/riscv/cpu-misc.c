@@ -594,7 +594,7 @@ void cpu_idle(unsigned cpu)
              * kernel_exit settles before dispatching.
              */
 #if CONFIG_PROCESSORS_MAX > 1
-            if (__atomic_load_n(&prio_defer_pending[cpu], __ATOMIC_RELAXED)) {
+            if (atomic_load_explicit(&prio_defer_pending[cpu], memory_order_relaxed)) {
                 (void) inject_idle_hold(cpu); /* may begin one now */
                 in_kcall_inc();
                 in_kcall_phase(IN_KCALL_PHASE_DISPATCH);
@@ -825,7 +825,7 @@ static void arch_timer_program_next(struct qtime_entry *qtp, int idle)
             delta_ns = next - now;
         if (next != ~(uint64_t) 0 && next <= now && in_kernel_context() &&
             qtp->timer_scale == -9)
-            __atomic_store_n(&clock_boot_missed, 1, __ATOMIC_RELEASE);
+            atomic_store_explicit(&clock_boot_missed, 1, memory_order_release);
         if (timer_backlog && delta_ns > TIMER_BACKLOG_DELTA_NS)
             delta_ns = TIMER_BACKLOG_DELTA_NS;
     }

@@ -105,7 +105,8 @@ static void map_grown_in(pid_t pid,
     (void) proc_wlock_adp(pid);
     proc_lock_owner_mark(pid);
     memobj_lock(obp);
-    span.hi = min(span.hi, (uint64_t) ROUNDUP(obp->mem.mm.size, __PAGESIZE));
+    span.hi = min(span.hi, (uint64_t) ROUNDUP(atomic_load(&obp->mem.mm.size),
+                                              __PAGESIZE));
     mm = tmp->map.head;
     while (mm) {
         uintptr_t start;
@@ -220,7 +221,7 @@ static void map_grown(path_object_t *obp)
     memobj_lock(obp);
     obp->mem.mm.flags &= ~(unsigned) MM_MEM_GROW_PENDING;
     grown.lo = (uint64_t) obp->mem.mm.grow_from;
-    grown.hi = (uint64_t) ROUNDUP(obp->mem.mm.size, __PAGESIZE);
+    grown.hi = (uint64_t) ROUNDUP(atomic_load(&obp->mem.mm.size), __PAGESIZE);
     while (grown.lo < grown.hi && (pid = next_mapper(obp, pid))) {
         memobj_unlock(obp);
         map_grown_in(pid, obp, &grown, &slow);
@@ -469,8 +470,9 @@ int vm_write_reserve(path_object_t *obp, size_t end)
 
     if (obp->hdr.type != OBJECT_MEM_SHARED)
         return EINVAL;
-    r = reserve_pages(obp, (uint64_t) ROUNDUP(obp->mem.mm.size, __PAGESIZE),
-                      ROUNDUP(end, __PAGESIZE));
+    r = reserve_pages(
+        obp, (uint64_t) ROUNDUP(atomic_load(&obp->mem.mm.size), __PAGESIZE),
+        ROUNDUP(end, __PAGESIZE));
     if (r == EOK)
         obp->shmem.write_end = (off64_t) end;
     return r;
@@ -479,7 +481,7 @@ int vm_write_reserve(path_object_t *obp, size_t end)
 void vm_write_finish(path_object_t *obp, bool commit)
 {
     off64_t end = obp->shmem.write_end;
-    off64_t first = ROUNDUP(obp->mem.mm.size, __PAGESIZE);
+    off64_t first = ROUNDUP(atomic_load(&obp->mem.mm.size), __PAGESIZE);
 
     obp->shmem.write_end = 0;
     if (commit) {
@@ -517,7 +519,7 @@ int as_resize(path_object_t *obp, size_t size)
             goto fail2;
     }
 
-    oldsize = (uint64_t) ROUNDUP(obp->mem.mm.size, __PAGESIZE);
+    oldsize = (uint64_t) ROUNDUP(atomic_load(&obp->mem.mm.size), __PAGESIZE);
     newsize = ROUNDUP(size, __PAGESIZE);
 
     if (newsize > oldsize) {

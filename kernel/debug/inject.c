@@ -295,7 +295,7 @@ bool inject_idle_hold(unsigned cpu)
             &idle_hold, &v, 0, memory_order_relaxed, memory_order_relaxed);
         return false;
     }
-    if (!__atomic_load_n(&prio_defer_pending[cpu], __ATOMIC_RELAXED))
+    if (!atomic_load_explicit(&prio_defer_pending[cpu], memory_order_relaxed))
         return false;
     now = r_time();
     end = now + (v & ~IDLE_HOLD_ARMED) * (qtimeptr->cycles_per_sec / 1000);
