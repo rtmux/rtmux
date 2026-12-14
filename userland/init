@@ -28,6 +28,7 @@ rtmux_soak_seconds=0
 rtmux_soak_interval=60
 rtmux_slow_reap=
 preempt_latency_args=
+rt_abuse_args=
 if read cmdline < /sys/cmdline; then
     for arg in $cmdline; do
         case "$arg" in
@@ -41,7 +42,7 @@ if read cmdline < /sys/cmdline; then
             rtmux.slow_reap=*) rtmux_slow_reap=${arg#rtmux.slow_reap=} ;;
             # The host audits late wakes against its own scheduling
             # (scripts/vcpu-steal.py).
-            rtmux.host_audit=1) preempt_latency_args=--host-audit ;;
+            rtmux.host_audit=1) preempt_latency_args=--host-audit rt_abuse_args=--host-audit ;;
         esac
     done
 fi
@@ -1473,7 +1474,7 @@ if test "$mount_ok" = "1"; then
     if test "$rtmux_run" = "rt-abuse"; then
         echo
         echo "RTMux rt-abuse: BEGIN"
-        if suite --rt-abuse; then
+        if suite --rt-abuse $rt_abuse_args; then
             echo "RTMux rt-abuse: PASS"
         else
             echo "RTMux rt-abuse: FAIL"

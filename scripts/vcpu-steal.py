@@ -10,7 +10,7 @@ spent runnable but not running in /proc/<pid>/task/<tid>/schedstat.
 
 sample  polls schedstat of every thread of one QEMU process until it exits.
 window  compares one whole run's worst lateness with the run-queue wait a
-        QEMU thread accumulated in it (rt-abuse, which has no per-wake beacons).
+        QEMU thread accumulated in it (rt-abuse without per-wake beacons).
 audit   reads the guest's over-bound samples from the serial log, places each
         on the host clock, and compares it with the proven run-queue wait of
         the QEMU threads inside the sample's window.
@@ -53,6 +53,7 @@ SPDX-License-Identifier: Apache-2.0
 
 import argparse
 import calendar
+import math
 import collections
 import os
 import re
@@ -73,18 +74,21 @@ BEACON_RE = re.compile(
 # QEMU names its vCPU threads after the hart.
 BOOT_HART_RE = re.compile(r"^Boot HART ID\s*:\s*(\d+)\s*$", re.M)
 HART_CPU_RE = re.compile(r"cpu_start_others: hart (\d+) \(cpu (\d+)\) started")
+# The wake-latency probe's lines, and rt-abuse's critical task, which writes the
+# same ones under its own prefix and names no hart (fire_cpu=-1).
+PREFIX = r"(?:preempt-latency|rt-abuse-wake)"
 OVER_RE = re.compile(
-    r"^preempt-latency: (\S+) over-bound i=(\d+) late_ns=(\d+) "
-    r"wake_ticks=(\d+)-(\d+) fire_cpu=(\d+) target_cpu=(\d+) "
+    rf"^{PREFIX}: (\S+) over-bound i=(\d+) late_ns=(\d+) "
+    r"wake_ticks=(\d+)-(\d+) fire_cpu=(-?\d+) target_cpu=(-?\d+) "
     r"main_loop=([01])\s*$",
     re.M,
 )
 UNAUDITED_RE = re.compile(
-    r"^preempt-latency: (\S+) UNAUDITED (\d+) of (\d+) wakes over the (\d+) ns "
+    rf"^{PREFIX}: (\S+) UNAUDITED (\d+) of (\d+) wakes over the (\d+) ns "
     r"bound ",
     re.M,
 )
-REQUIRED_RE = re.compile(r"^preempt-latency: AUDIT-REQUIRED (\d+) wakes ", re.M)
+REQUIRED_RE = re.compile(rf"^{PREFIX}: AUDIT-REQUIRED (\d+) wakes ", re.M)
 # The probe writes these two values to the beacon register before its first
 # beacon (BEACON_START_0 and _1 in preempt-latency.c).
 BEACON_START = (0x52544D58, 0x42434E53)
@@ -108,6 +112,14 @@ def find_qemu(token, wait_s, stopping):
                 return int(entry)
         time.sleep(0.05)
     return None
+
+
+def positive_ms(text):
+    """argparse type: a finite period above zero."""
+    value = float(text)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("must be a finite number above zero")
+    return value
 
 
 def cmd_sample(args):
@@ -161,6 +173,12 @@ def cmd_sample(args):
                         out.write(f"# thread {tid} {name}\n")
             # On every slow poll, not every scan: wakes measured before the
             # fast polls start have no wait proven for them.
+            if args.always and args.fast_ms and period != args.fast_ms / 1000.0:
+                try:
+                    if os.path.getsize(args.trace) > 0:
+                        period = args.fast_ms / 1000.0
+                except OSError:
+                    pass
             if not recording:
                 try:
                     recording = os.path.getsize(args.trace) > 0
@@ -399,9 +417,12 @@ def cmd_audit(args):
         after = first + ((ticks_after - first) & 0xFFFFFFFF)
         start = offset_max + cycles_to_ns(after + 1, rate) - late
         end = offset_min + cycles_to_ns(before, rate)
-        mapped = fire in harts and target in harts
+        # fire < 0: the waiter is not pinned and no hart is named, so no
+        # thread's wait is on the path: only another thread's wait can cover
+        # the excess, which leaves the run too loaded to judge.
+        mapped = fire < 0 or (fire in harts and target in harts)
         path = set()
-        if mapped:
+        if mapped and fire >= 0:
             path = {f"CPU{harts[fire]}/TCG", f"CPU{harts[target]}/TCG"}
         if main:
             path.add("main")
@@ -517,7 +538,7 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
     sample = sub.add_parser("sample", help="poll a QEMU process's schedstat")
     sample.add_argument("--out", required=True)
-    sample.add_argument("--period-ms", type=float, default=1.0)
+    sample.add_argument("--period-ms", type=positive_ms, default=1.0)
     sample.add_argument("--trace", required=True,
                         help="the trace log QEMU was started with (-D); "
                              "recording starts with its first line")
@@ -525,6 +546,10 @@ def main():
                         help="seconds to wait for the process to appear")
     sample.add_argument("--always", action="store_true",
                         help="record from the start, not from the trace's first line")
+    sample.add_argument("--fast-ms", type=positive_ms, default=None,
+                        help="with --always, poll this often once the trace has "
+                             "a line: a wait shorter than the poll period "
+                             "cannot be placed")
     sample.set_defaults(func=cmd_sample)
     window = sub.add_parser(
         "window", help="judge a whole run's lateness against run-queue wait"

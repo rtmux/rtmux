@@ -375,7 +375,7 @@ domain/fault/revoke enforcement modes.  Those live only in the non-portable
 `make check-lkl-iommu-live` gate, which requires a QEMU host whose MMIO
 `virtio_mmio@...` nodes carry the system-IOMMU `iommus` binding and then fails
 instead of skipping when that support is absent.
-The other userland `MAP_PHYS` allowlist entries are RT latency fixtures that map
+The other userland `MAP_PHYS` allowlist entries are RT latency fixtures (and `rt-abuse` under `--host-audit`, whose critical task writes beacons) that map
 delegated goldfish-rtc MMIO, a kernel trace ring for measurement only, or the
 typed RISC-V IOMMU MMIO plus anonymous command/DDT/page-table pages used by
 `lkl-iommu-probe`.  `capgate` maps RAM by physical address to check that it is
