@@ -853,7 +853,7 @@ static void arch_timer_program_next(struct qtime_entry *qtp, int idle)
             delta_ns = next - now;
         if (next != ~(uint64_t) 0 && next <= now && in_kernel_context() &&
             qtp->timer_scale == -9)
-            __atomic_store_n(&clock_boot_missed, 1, __ATOMIC_RELEASE);
+            atomic_store_explicit(&clock_boot_missed, 1, memory_order_release);
         else if (next != ~(uint64_t) 0 && next <= now && qtp->timer_scale == -9 &&
                  delta_ns > TIMER_BACKLOG_DELTA_NS)
             delta_ns = TIMER_BACKLOG_DELTA_NS;
