@@ -1744,17 +1744,33 @@ the fill, which must take at most 1 s.
 load and counter figures. The budget needs uncontended vCPUs: on a host that
 starves the guest (QEMU pinned to two cores beside four busy loops averaged
 118 ms late) the miss is the host's. When the guest reports a lateness over
-the budget, `qemu-regress.sh` compares the worst lateness (`max_ns`) with the
-largest run-queue wait any one QEMU thread accumulated over the run
-(`scripts/vcpu-steal.py window`); wait of at least twice the lateness makes the
-run invalid (exit 3, not counted, repeated by `--repeat`), anything less leaves
-the failure. The sum of the lateness over periods is not used: a stall makes
-every following period late by its backlog. This is
-coarser than the per-wake audit of `preempt-latency`: it cannot place a wake,
-only say whether the host had the time to cause the misses. It counts wait from the start of QEMU,
-boot included. When the `rt-abuse` CI leg fails, the workflow keeps the run's logs, invalid
-ones included, and the sample files (`*.steal-sched`) as the `runtime-logs-rt-abuse` artifact for
-14 days, so `vcpu-steal.py window` can be re-run on them by hand. QEMU runs with a 256 MiB TCG translation cache
+the budget, `qemu-regress.sh` asks whether the host's run-queue wait explains
+it. With `--host-audit` (set by the harness) the critical task writes the low
+32 bits of `rdtime` to the goldfish-rtc `CLEAR_ALARM` register twice every
+eighth period, which QEMU stamps with host time (`-trace goldfish_rtc_write`),
+and prints each miss (up to 512) as an `rt-abuse-wake: critical over-bound` line
+with the ticks around its clock read. `scripts/vcpu-steal.py audit` places each
+miss on the host clock and counts the run-queue wait of the QEMU threads inside
+that wake's own window (the sampler polls every 10 ms, every millisecond once
+the beacons start, since a wait shorter than the poll period cannot be proven).
+The critical task is not pinned, so no hart is named for a wake: a miss that
+some thread's wait covers, over the budget, makes the run invalid (exit 3, not
+counted, repeated by `--repeat`), and one that no wait covers leaves the failure.
+With no RTC delegated, or more than 512 misses, it falls back to comparing
+the worst lateness (`max_ns`) with the largest wait any one QEMU thread
+accumulated over the whole run (`scripts/vcpu-steal.py window`; wait of at least
+twice the lateness is invalid), which is coarser: it cannot place a wake, and a
+quiet host's few tens of ms of wait over the run can excuse a miss. The sum of
+the lateness over periods is not used: a stall makes every following period late
+by its backlog, so the misses of one stall are consecutive and each is audited.
+Measured with QEMU pinned to three cores beside two busy loops: with the 10 ms
+poll alone every miss of a run was a failure (waits shorter than the poll cannot
+be proven), with the 1 ms poll the same run was invalid (23 undecided misses,
+the host's wait covering 8 to 21 ms of each). The beacons are two device writes
+every eighth period, after the wake is measured. The sample files are kept as
+the `runtime-logs-rt-abuse` artifact for 14 days when the leg fails, so the
+audit can be re-run on them by hand; the whole-run `window` counts wait from the
+start of QEMU, boot included. QEMU runs with a 256 MiB TCG translation cache
 (`EMU_TCG_TB_SIZE`), since the storm keeps spawning fresh images.
 
 Per-class irq-off p99 on 2 harts, ten `rt-check-instr` runs each, before and after the `object_free` change that returns surplus souls to the heap after dropping `soul_slock`. Values are the mean of the `irqclass:` p99 samples and the largest class maximum seen, both in microseconds. Class 13 (SOUL) fell from 526 samples at 147 us to 2 samples at 51 us; two samples cannot support a p99, so the 51 us figure is not evidence of improvement and needs a longer repeat. Class 6 is the largest outlier either way (worst span 8.0 ms before, 20.4 ms after, in one ten-run set), so it is not attributed to this change but needs a longer repeat before it is called noise.
@@ -1788,7 +1804,9 @@ A 4-hart and a 2-hart repeat of ten `rt-check-instr` runs each at commit `726a42
 | 14 MEMPART | 400, 42.3 / 1314 | 506, 38.9 / 1314 |
 | 6 INTREVENT | 554, 35.8 / 9253 | 456, 44.2 / 7393 |
 
-The per-run TURNSTILE maximum is 0.36 to 0.94 ms at four harts and 0.15 to 0.86 ms at two, below MEMPART's 1.3 ms and INTREVENT's, so TURNSTILE is not a hot span and needs no change. MEMPART's four-hart worst span of 1.3 ms is under the provisional 2.5 ms budget above (the earlier 2.4 ms four-hart figure was a different set of runs). INTREVENT reached 9.3 and 7.4 ms, the same order as the 8.0 ms before the `object_free` change. `rt-check-instr` takes no host steal samples, so its cause is still unresolved; a repeat that does (`scripts/vcpu-steal.py sample`) is the way to tell it from host descheduling. One of the twenty runs failed the `teardown-span` ratio gate at 1.206 against 1.2 (base median 2.9 us, full table 3.5 us, the other nineteen between 0.91 and 1.04).
+The per-run TURNSTILE maximum is 0.36 to 0.94 ms at four harts and 0.15 to 0.86 ms at two, below MEMPART's 1.3 ms and INTREVENT's, so TURNSTILE is not a hot span and needs no change. MEMPART's four-hart worst span of 1.3 ms is under the provisional 2.5 ms budget above (the earlier 2.4 ms four-hart figure was a different set of runs). INTREVENT reached 9.3 and 7.4 ms, the same order as the 8.0 ms before the `object_free` change. A later repeat with host steal samples (next paragraph) shows it is not host descheduling. One of the twenty runs failed the `teardown-span` ratio gate at 1.206 against 1.2 (base median 2.9 us, full table 3.5 us, the other nineteen between 0.91 and 1.04).
+
+Host attribution for INTREVENT. `QEMU_REGRESS_STEAL_SAMPLE=1 scripts/qemu-regress.sh --mode rt-check-instr` samples every QEMU thread's run-queue wait every 4 ms. Twenty runs (ten at four harts, ten at two) put INTREVENT's largest span on hart 0 every time: 7.3 to 9.9 ms at four harts and 5.4 to 6.3 ms at two, with a 26 ms, a 632 ms, a 838 ms and a 1.04 s outlier in four runs. The largest per-sample host wait in each run was 3 ms or less, and 0.1 to 0.7 ms in most, so the spans are not QEMU threads waiting for a host core (a wait of that size cannot cover a 7 to 10 ms span, nor the outliers). Other harts stay at or below 2 ms. The cause is therefore something hart 0 does under that lock or a TCG stall the run-queue counters cannot see; it is unresolved and stays open.
 
 The first 1-hart attempt timed out only because it ran in parallel with another stream; run alone it passes.
 

@@ -57,8 +57,10 @@
 #include <sys/priority-bands.h>
 #include <sys/rtmux-core.h>
 #include <sys/slog.h>
+#include <sys/virtio-mmio-msg.h>
 #include <sys/wait.h>
 
+#include "rt-latency/rtc-probe.h"
 #include "test.h"
 
 /* The QEMU functional budget, twice the worst case measured (docs/rt-budgets.md). */
@@ -109,6 +111,7 @@ struct rta_ctl {
     atomic_int periods_done;
     atomic_int critical_done;
     _Atomic uint64_t win_start_ns, win_end_ns; /* the fault and the restart */
+    atomic_int host_audit; /* the host timestamps the beacons (--host-audit) */
 };
 
 /* The upper edges of the lateness histogram (rta_histogram_add); the last slot
@@ -205,7 +208,19 @@ static void nap_ns(uint64_t ns)
     (void) nanosleep(&ts, NULL);
 }
 
-long rta_next_period(uint64_t *deadline)
+static uint64_t rta_ticks(void)
+{
+    uint64_t t;
+
+    __asm__ volatile("rdtime %0" : "=r"(t));
+    return t;
+}
+
+/* rta_next_period, also giving rdtime just before and just after the clock
+ * read that ended the measurement (NULL when not wanted): the wake was
+ * measured somewhere between the two.
+ */
+static long rta_next_period_ticks(uint64_t *deadline, uint64_t *before, uint64_t *after)
 {
     uint64_t now;
 
@@ -213,8 +228,65 @@ long rta_next_period(uint64_t *deadline)
     now = test_mono_ns();
     if (now < *deadline)
         nap_ns(*deadline - now);
+    if (before)
+        *before = rta_ticks();
     now = test_mono_ns();
+    if (after)
+        *after = rta_ticks();
     return now > *deadline ? (long) (now - *deadline) : 0;
+}
+
+long rta_next_period(uint64_t *deadline)
+{
+    return rta_next_period_ticks(deadline, NULL, NULL);
+}
+
+/* Host audit of late wakes. The critical task writes the low 32 bits of rdtime
+ * to the goldfish-rtc CLEAR_ALARM register, twice, every RTA_BEACON_EVERY
+ * periods, which QEMU can trace with a host timestamp; scripts/vcpu-steal.py
+ * places each wake that missed its deadline on the host clock with them and
+ * compares it with the run-queue wait of the QEMU threads inside its own
+ * window (see the file comment of preempt-latency.c, whose beacons these are).
+ * The critical task is not pinned, so no hart is named for a wake.
+ */
+#define RTA_BEACON_START_0 0x52544d58U
+#define RTA_BEACON_START_1 0x42434e53U
+#define RTA_AUDIT_SETTLE_MS 250
+enum { RTA_BEACON_EVERY = 8, RTA_LATE_MAX = 512 };
+
+struct rta_late {
+    int idx;
+    long late_ns;
+    uint64_t ticks_before, ticks_after;
+};
+
+/* Take the goldfish-rtc and put the host's start marker and a first beacon on
+ * it. Returns 0 with the beacons armed, -1 when the device is not delegated or
+ * cannot be mapped (the run is then judged without per-wake host data).
+ */
+static int rta_beacon_open(struct rtc_probe *rtc)
+{
+    struct rtmux_resource_handle h;
+    void *regs;
+
+    if (rtmux_delegate_device(RTMUX_DEVICE_GOLDFISH_RTC, 0x1000, RTMUX_DELEGATE_ANY_BASE, &h) !=
+        EOK)
+        return -1;
+    regs = mmap(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE, MAP_PHYS | MAP_SHARED, NOFD,
+                (off_t) (unsigned long) h.base);
+    if (regs == MAP_FAILED)
+        return -1;
+    rtc->base = regs;
+    rtc_reset(rtc);
+    rtc_wr(rtc, RTC_CLEAR_ALARM, RTA_BEACON_START_0);
+    rtc_wr(rtc, RTC_CLEAR_ALARM, RTA_BEACON_START_1);
+    return 0;
+}
+
+static void rta_beacon(const struct rtc_probe *rtc)
+{
+    rtc_wr(rtc, RTC_CLEAR_ALARM, (uint32_t) rta_ticks());
+    rtc_wr(rtc, RTC_CLEAR_ALARM, (uint32_t) rta_ticks());
 }
 
 /* A period whose wake [deadline, deadline + late] overlaps the window counts
@@ -228,6 +300,9 @@ int rt_abuse_critical(void)
     int64_t total = 0;
     int misses = 0, win_periods = 0, after = 0, ok;
     uint64_t start, deadline, ws, we;
+    struct rtc_probe rtc = {0};
+    struct rta_late over[RTA_LATE_MAX];
+    int over_n = 0, over_dropped = 0, beacons = 0;
 
     late = calloc(RTA_PERIODS, sizeof *late);
     sorted = calloc(RTA_PERIODS, sizeof *sorted);
@@ -244,11 +319,28 @@ int rt_abuse_critical(void)
            (int) getpid(), RTA_CRIT_PRIO, rta_period_ns, RTA_PERIODS, RTA_BUDGET_NS);
     fflush(stdout);
 
+    if (atomic_load(&ctl->host_audit) && rta_beacon_open(&rtc) == 0) {
+        beacons = 1;
+        rta_beacon(&rtc);
+        /* The host polls QEMU's threads slowly until it sees the marker. */
+        sleep_ms(RTA_AUDIT_SETTLE_MS);
+        rta_beacon(&rtc);
+    }
     start = test_mono_ns();
     deadline = start;
     atomic_store(&ctl->start_ns, start);
     for (int i = 0; i < RTA_PERIODS; i++) {
-        late[i] = rta_next_period(&deadline);
+        uint64_t tb = 0, ta = 0;
+
+        late[i] = rta_next_period_ticks(&deadline, &tb, &ta);
+        if (late[i] > RTA_BUDGET_NS) {
+            if (over_n < RTA_LATE_MAX)
+                over[over_n++] = (struct rta_late) {i, late[i], tb, ta};
+            else
+                over_dropped++;
+        }
+        if (beacons && i % RTA_BEACON_EVERY == 0)
+            rta_beacon(&rtc);
         atomic_store(&ctl->periods_done, i + 1);
     }
     atomic_store(&ctl->critical_done, 1);
@@ -279,6 +371,18 @@ int rt_abuse_critical(void)
     qsort(sorted, RTA_PERIODS, sizeof *sorted, cmp_long);
     p99 = sorted[((size_t) RTA_PERIODS - 1) * 99 / 100];
 
+    /* Every miss is kept for the host audit, or none is left to it. */
+    if (beacons && over_n > 0 && !over_dropped) {
+        for (int k = 0; k < over_n; k++)
+            printf("rt-abuse-wake: critical over-bound i=%d late_ns=%ld wake_ticks=%llu-%llu "
+                   "fire_cpu=-1 target_cpu=-1 main_loop=1\n",
+                   over[k].idx, over[k].late_ns, (unsigned long long) over[k].ticks_before,
+                   (unsigned long long) over[k].ticks_after);
+        printf("rt-abuse-wake: critical UNAUDITED %d of %d wakes over the %ld ns bound "
+               "left to the host audit\n",
+               over_n, RTA_PERIODS, (long) RTA_BUDGET_NS);
+        printf("rt-abuse-wake: AUDIT-REQUIRED %d wakes left to the host audit\n", over_n);
+    }
     printf("rt-abuse: policy=SCHED_FIFO priority=%d iterations=%d period_ns=%ld "
            "min_ns=%ld avg_ns=%ld max_ns=%ld p99_ns=%ld budget_ns=%ld misses=%d "
            "window_periods=%d window_max_ns=%ld after_recovery=%d\n",
@@ -950,7 +1054,7 @@ static void stop_load(struct rta_load *l, pthread_t *tid, int n)
     }
 }
 
-int rt_abuse(void)
+int rt_abuse(int host_audit)
 {
     static struct rta_load load = {.crash_lock = PTHREAD_MUTEX_INITIALIZER};
     struct rta_hog hogs[RTA_HOGS];
@@ -983,6 +1087,8 @@ int rt_abuse(void)
     fd = open("/sys/kstats", O_RDONLY);
     heap0 = kstats_value("kheap.rt_allocs");
     ctl = rta_ctl_map(1);
+    if (ctl)
+        atomic_store(&ctl->host_audit, host_audit);
     if (fd < 0 || leak_gauges_sample(fd, base) != 0 || heap0 < 0 || !ctl) {
         printf("rt-abuse: setup: %s\n", strerror(errno));
         goto out;

@@ -36,6 +36,7 @@ bad=$(
     grep -Ev '^tests/userland/capgate\.c:' |
     grep -Ev '^tests/userland/kill-busy\.c:' |
     grep -Ev '^tests/userland/pte-partial\.c:' |
+    grep -Ev '^tests/userland/rt-abuse\.c:' |
     grep -Ev '^tests/userland/rt-latency/(irq-latency|irq-notify|lkl-contain-test|lkl-iommu-probe|preempt-latency|tracelogger)\.c:' |
     grep -Ev '^userland/dev-nvme/main\.c:' |
     grep -Ev '^userland/dev-serial-(8250|sifive)/main\.c:' || true

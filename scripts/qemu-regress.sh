@@ -414,6 +414,15 @@ mode_runs_rt_abuse()
     [ "$MODE" = "rt-abuse" ] || [ "$MODE" = "rt-abuse-instr" ]
 }
 
+# Whether this run only records the host's run-queue wait (no verdict), to read
+# its long irq-off spans against afterwards: rt-check and rt-check-instr with
+# QEMU_REGRESS_STEAL_SAMPLE=1 (a few MB of samples a run, polled every 4 ms).
+mode_samples_steal()
+{
+    [ "${QEMU_REGRESS_STEAL_SAMPLE:-0}" = 1 ] &&
+        { [ "$MODE" = "rt-check" ] || [ "$MODE" = "rt-check-instr" ]; }
+}
+
 # Whether this run can have its late wakes audited against host scheduling
 # (scripts/vcpu-steal.py): the modes that run the wake-latency probe, on a host
 # that accounts run-queue wait per thread, with a QEMU that can timestamp the
@@ -421,7 +430,7 @@ mode_runs_rt_abuse()
 # needs none: its clock does not see the host.
 steal_audit_available()
 {
-    mode_runs_wake_probe || mode_runs_rt_abuse || return 1
+    mode_runs_wake_probe || mode_runs_rt_abuse || mode_samples_steal || return 1
     [ "${QEMU_REGRESS_STEAL_AUDIT:-1}" != 0 ] || return 1
     [ -z "${EMU_ICOUNT:-}" ] || return 1
     [ -r /proc/self/schedstat ] || return 1
@@ -478,15 +487,32 @@ check_preempt_latency()
     return 1
 }
 
-# rt_abuse_host_audit LOG: the critical task missed deadlines. 0 when the QEMU
-# threads' run-queue wait over the run explains the worst of them (an invalid
-# run), else 1.
+# rt_abuse_host_audit LOG: the critical task missed deadlines. 0 when the host's
+# run-queue wait explains them (an invalid run), else 1. When the critical task
+# wrote its beacons and left every miss to the audit (rt-abuse-wake lines), each
+# miss is placed on the host clock and compared with the wait inside its own
+# window (vcpu-steal.py audit; a wait that covers it makes the run invalid, none
+# makes it a failure). Without them, the worst lateness is compared with the
+# largest wait any thread accumulated over the whole run (vcpu-steal.py window),
+# which is coarser: a quiet host's few tens of ms of wait can excuse a miss.
 # A log without the guest's summary line, or a sample file the sampler did not
 # write, is not explained.
 rt_abuse_host_audit()
 {
-    local log="$1" line late budget
+    local log="$1" line late budget rc
 
+    if [ -s "${log}.steal-sched" ] && [ -s "${log}.steal-trace" ] &&
+       tr -d '\r' <"$log" | grep -aq '^rt-abuse-wake: AUDIT-REQUIRED '; then
+        tr -d '\r' <"$log" |
+            python3 "$TOP_DIR/scripts/vcpu-steal.py" audit --expect-samples \
+                --trace "${log}.steal-trace" --sched "${log}.steal-sched" |
+            sed 's/^/  STEAL    /'
+        rc="${PIPESTATUS[1]}"
+        # A pass here means every miss lay in host wait on the wake path: the
+        # run is still not a pass of the critical task.
+        [ "$rc" -eq 0 ] || [ "$rc" -eq "$RC_INVALID_RUN" ]
+        return
+    fi
     line=$(tr -d '\r' <"$log" | grep -a '^rt-abuse: policy=' | tail -n 1)
     late=$(sed -n 's/.* max_ns=\([0-9][0-9]*\) .*/\1/p' <<<"$line")
     budget=$(sed -n 's/.* budget_ns=\([0-9][0-9]*\) .*/\1/p' <<<"$line")
@@ -3637,10 +3663,11 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     local steal_audit=0 steal_pid= steal_opts="${EMU_QEMU_OPTS:-}" sample_opts=()
     if steal_audit_available "$log"; then
         steal_audit=1
-        mode_runs_wake_probe && cmd+=("rtmux.host_audit=1")
+        { mode_runs_wake_probe || mode_runs_rt_abuse; } && cmd+=("rtmux.host_audit=1")
         : >"${log}.steal-trace"
         steal_opts="${steal_opts:+$steal_opts }-trace goldfish_rtc_write -msg timestamp=on -D ${log}.steal-trace"
-        mode_runs_rt_abuse && sample_opts=(--always --period-ms 10)
+        mode_runs_rt_abuse && sample_opts=(--always --period-ms 10 --fast-ms 1)
+        mode_samples_steal && sample_opts=(--always --period-ms 4)
         python3 "$TOP_DIR/scripts/vcpu-steal.py" sample \
             --trace "${log}.steal-trace" --out "${log}.steal-sched" \
             ${sample_opts[@]+"${sample_opts[@]}"} &
