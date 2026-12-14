@@ -372,13 +372,17 @@ const struct sigevent *clock_handler(void *dummy, int id)
 
 #if defined(CONFIG_INSTRUMENTATION)
         /* Dump the interrupt-disabled window stats every 1 s. Reached only
-         * outside a kcall (clock_handler bailed above on in_kernel_context), so
-         * kprintf here is not nested inside a measured lock window. section 18.
+         * outside a kcall (clock_handler bailed above on in_kernel_context),
+         * but still inside the timer trap's own window: that window is closed
+         * while the lines print, so the console time is not measured as an
+         * irq-off span, and opened again for the rest of the trap. section 18.
          */
         {
             static uint64_t irqoff_last_report;
             if (qtp->nsec - irqoff_last_report >= 1000000000ULL) {
                 irqoff_last_report = qtp->nsec;
+                int irqoff_class = irqoff_suspend();
+
                 nonpreempt_report();
                 process_shutdown_report();
 
@@ -425,6 +429,9 @@ const struct sigevent *clock_handler(void *dummy, int id)
                             (unsigned long) (cur - stimer_last[i]));
                     stimer_last[i] = cur;
                 }
+                /* The rest of the trap is measured again. */
+                if (irqoff_class >= 0)
+                    irqoff_open(irqoff_class);
             }
         }
 #endif
