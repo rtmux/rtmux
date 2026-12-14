@@ -84,11 +84,14 @@ $(BUILD_BASE)/lkl-blk-flush-test: $(TEST_DIR)/test-lkl-blk-flush.c ../../servers
 	$(msg) HOSTCC $(notdir $@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_GNU_SOURCE -I../../servers/lkl -o $@ $<
 
+# Built against the tree's <termios.h> (the host's has no VERASE2), like
+# serial-reply-test.
 $(BUILD_BASE)/tty-ldisc-test: $(TEST_DIR)/test-tty-ldisc.c ../../lib/libc/ioserv/tty-ldisc.c \
-                              ../../internal/include/sys/ioserv-ldisc.h
+                              ../../internal/include/sys/ioserv-ldisc.h ../../include/termios.h
 	@mkdir -p $(@D)
 	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -idirafter ../../internal/include -o $@ $(filter %.c,$^)
+	$(Q)$(HOST_CC) -I../../include -I../../internal/include $(HOST_CFLAGS) \
+	    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -o $@ $(filter %.c,$^)
 
 $(BUILD_BASE)/spawn-search-test: $(TEST_DIR)/test-spawn-search.c ../../lib/libc/spawn/posix-spawnp.c \
                                 ../../internal/include/exec-path.h ../../lib/libc/internal/exec-path-default.h

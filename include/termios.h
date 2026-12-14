@@ -83,6 +83,7 @@ struct termios {
 #define VKILL 3
 #define VEOF 4
 #define VEOL 5
+#define VERASE2 7 /* a second erase character, an extension (IEXTEN) */
 #define VSTART 8
 #define VSTOP 9
 #define VSUSP 10
