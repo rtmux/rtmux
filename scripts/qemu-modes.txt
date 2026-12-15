@@ -76,6 +76,7 @@ monotonic-time
 mutex-uncontended
 mutex-wake
 no-plic
+no-plic-seip
 opts-pse51
 pci-nvme-smoke
 pi-inversion-xfail

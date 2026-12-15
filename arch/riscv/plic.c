@@ -68,10 +68,11 @@ void plic_init(void)
 
     /* No PLIC in the device tree (e.g. SpacemiT K3, which has APLIC + IMSIC),
      * or CONFIG_RISCV_PLIC off: leave external interrupts off. plic_inithart()
-     * then clears SIE.SEIE on every hart, so plic_claim() and
-     * plic_complete() are never reached, and init_intrinfo() registers no PLIC
-     * vectors, so an interrupt attach, mask or unmask fails with EINVAL and the
-     * mask/unmask callbacks are never called.
+     * then clears SIE.SEIE on every hart, so no external interrupt is taken; if
+     * one is (SEIE set by mistake), plic_claim() crashes before it touches a
+     * PLIC register, and plic_complete() is not reached. init_intrinfo()
+     * registers no PLIC vectors, so an interrupt attach, mask or unmask fails
+     * with EINVAL and the mask/unmask callbacks are never called.
      */
     if (!plic_base) {
 #ifdef CONFIG_RISCV_PLIC
@@ -119,10 +120,18 @@ void plic_inithart(void)
 /* plic_claim — claim the highest-priority pending interrupt.
  *
  * Returns the IRQ number (1-127), or 0 if no interrupt is pending.
+ *
+ * Without a PLIC there is nothing to claim, and SEIP stays set until whatever
+ * raised it is cleared, so returning 0 would take the same trap again for ever:
+ * crash instead. plic_complete() is only called with a claimed irq, so it needs
+ * no check of its own.
  */
 int plic_claim(void)
 {
     unsigned hart = get_cpunum();
+
+    if (!plic_base)
+        crash("plic_claim: external interrupt on cpu %u with no PLIC", hart);
     return (int) *PLIC_REG(PLIC_OFF_SCLAIM(hart));
 }
 
