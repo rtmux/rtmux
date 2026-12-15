@@ -172,6 +172,18 @@ int tty_reader_parked(pid_t pid, int tty, int coid, long ms)
             break;
         found = st.state == STATE_REPLY && st.blocked.connect.coid == coid &&
                 st.blocked.connect.pid == si.pid && st.blocked.connect.chid == si.chid;
+        if (found) {
+            /* getty also waits on this fd while setting up the line. Let
+             * the driver answer another request and check that the reader
+             * has not run in between.
+             */
+            struct termios t;
+            uint64_t runtime = st.sutime;
+
+            found = tcgetattr(tty, &t) == 0 &&
+                    devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) == EOK &&
+                    st.tid == 1 && st.state == STATE_REPLY && st.sutime == runtime;
+        }
         if (!found)
             sleep_ms(10);
     }
