@@ -1412,10 +1412,14 @@ static void detach_job_stopped_case(void)
     bool ok = false;
     int fd = -1, quiet = -1;
 
+    /* Let the system thread handle SIGSTOP before the debugger stops it. */
     if (!edge_spawn(&t, &worker) || (fd = attach(t.pid)) < 0 ||
-        !debugger_stop(fd) || kill(t.pid, SIGSTOP) != 0)
+        kill(t.pid, SIGSTOP) != 0)
         goto out;
-    sleep_ms(100);
+    int report = wait_report(t.pid, WUNTRACED, STOP_LAND_MS);
+
+    if (report == -1 || !WIFSTOPPED(report) || !debugger_stop(fd))
+        goto out;
     (void) close(fd);
     fd = -1;
     if (write(t.in, &command, 1) != 1)

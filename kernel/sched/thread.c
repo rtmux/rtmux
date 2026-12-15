@@ -694,6 +694,8 @@ int kcall_op_thread_ctl(thread_t *act,
 
     case RTMUX_TCTL_THREADS_HOLD:
         stop_threads(op->process, RTMUX_FLG_THR_THREADS_HOLD, 0);
+        if (act == op)
+            ITF_SET(op, RTMUX_ITF_HOLD_OWNER);
         atomic_clr(&op->flags,
                    (RTMUX_FLG_THR_TO_BE_STOPPED | RTMUX_FLG_THR_THREADS_HOLD));
         break;

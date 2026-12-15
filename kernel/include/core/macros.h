@@ -668,6 +668,9 @@ static __inline__ void __attribute__((__unused__)) atomic_boundary()
 #define RTMUX_ITF_INTR_WOKEN_ALL \
     (RTMUX_ITF_INTR_WOKEN | RTMUX_ITF_INTR_WOKEN_PROCESS)
 
+/* The thread that held its peers must be able to take SIGCONT. */
+#define RTMUX_ITF_HOLD_OWNER 0x80000U
+
 /* internal_flags bits are written from several harts at once (a thread's own
  * WAIT_PENDING beside a sender's MSG_DELIVERY), so a plain read-modify-write
  * loses updates: every write goes through these atomics. Plain reads are fine.
