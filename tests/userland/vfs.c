@@ -9921,57 +9921,56 @@ static unsigned log_mark_serial(void)
     return atomic_fetch_add(&serial, 1);
 }
 
-/* The ring overwrote the reader's window before the count finished. */
-#define SYS_LOG_WRAPPED (-2)
-
-/* Count the lines of /sys/log after the last line that holds `mark` that
- * hold `what`. Returns -1 if the log cannot be read or the mark is not in it.
- * A heavy test can fill the ring while this reads it: the read then fails with
- * EOVERFLOW, and the lines between the reader and what the ring holds now are
- * gone, so no exact count exists. That returns SYS_LOG_WRAPPED, with the
- * matching lines already seen after the mark in *seen: enough for a caller to
- * fail on lines it did see, never to pass on lines it could not.
+/* Count lines after this run's mark in the window fixed at open. Read back
+ * from the end so overwriting older, unrelated lines cannot spoil the count.
+ * A missing mark or an incomplete read fails the check.
  */
-static int sys_log_count_after(const char *mark, const char *what, int *seen)
+static int sys_log_count_after(const char *mark, const char *what)
 {
-    static char line[512], chunk[4096]; /* the most one /sys/log read gives */
-    size_t used = 0;
+    char *buf = NULL, *line = NULL, *next;
+    size_t chunk = 4096; /* the most one /sys/log read gives */
     int fd = open("/sys/log", O_RDONLY), count = -1;
-    ssize_t n;
+    off_t pos;
 
     if (fd < 0) {
         printf("sys_log_count_after: open: errno %d\n", errno);
         return -1;
     }
-    while ((n = read(fd, chunk, sizeof chunk)) > 0) {
-        for (ssize_t i = 0; i < n; i++) {
-            if (chunk[i] != '\n') {
-                if (used < sizeof line - 1)
-                    line[used++] = chunk[i];
-                continue;
-            }
-            line[used] = '\0';
-            used = 0;
-            if (strstr(line, mark))
-                count = 0;
-            else if (count >= 0 && strstr(line, what))
-                count++;
+    pos = lseek(fd, 0, SEEK_END);
+    if (pos < 0 || !(buf = malloc((size_t) pos + 1)))
+        goto out;
+    buf[pos] = '\0';
+    while (pos > 0) {
+        size_t n = (size_t) pos < chunk ? (size_t) pos : chunk;
+        off_t start = pos - (off_t) n;
+        ssize_t got = pread(fd, buf + start, n, start);
+
+        /* The mark may still be in the surviving part of this chunk. */
+        if (got < 0 && errno == EOVERFLOW && n > 1) {
+            chunk = n / 2;
+            continue;
         }
+        if (got != (ssize_t) n || memchr(buf + start, 0, n))
+            goto out;
+        pos = start;
+        line = strstr(buf + pos, mark);
+        if (line)
+            break;
     }
-    if (n < 0 && errno == EOVERFLOW) {
-        printf("sys_log_count_after: the log ring wrapped (errno %d) after %d "
-               "lines\n",
-               errno, count < 0 ? 0 : count);
-        *seen = count < 0 ? 0 : count;
-        (void) close(fd);
-        return SYS_LOG_WRAPPED;
+    if (!line || !(line = strchr(line, '\n')))
+        goto out;
+    count = 0;
+    for (line++; (next = strchr(line, '\n')); line = next + 1) {
+        *next = '\0';
+        if (strstr(line, what))
+            count++;
     }
-    if (n < 0)
-        printf("sys_log_count_after: read: errno %d\n", errno);
-    else if (count < 0)
-        printf("sys_log_count_after: no line holds \"%s\"\n", mark);
+out:
+    if (count < 0)
+        printf("sys_log_count_after: cannot count lines after \"%s\"\n", mark);
+    free(buf);
     (void) close(fd);
-    return n < 0 ? -1 : count;
+    return count;
 }
 
 /* A raw spawn request with no arguments gets as far as the loader, which
@@ -9989,7 +9988,7 @@ void test_spawn_loader_einval_log(void)
         char data[16];
     } raw = {.i = {.type = _PROC_SPAWN, .subtype = _PROC_SPAWN_START}};
     char detail[64];
-    int bad = 0, lines, seen = 0;
+    int bad = 0, lines;
 
     raw.i.pathlen = sizeof path;
     memcpy(raw.data, path, sizeof path);
@@ -10009,14 +10008,7 @@ void test_spawn_loader_einval_log(void)
             bad++;
     snprintf(detail, sizeof detail, "%d of 64 were not EINVAL", bad);
     check(bad == 0, "a spawn with no arguments is EINVAL", detail);
-    lines = sys_log_count_after(mark, "proc-loader.c", &seen);
-    if (lines == SYS_LOG_WRAPPED && seen <= 9) {
-        test_skip("the loader's EINVAL log is rate limited",
-                  "the log ring wrapped before the count finished");
-        return;
-    }
-    if (lines == SYS_LOG_WRAPPED)
-        lines = seen; /* already over the limit */
+    lines = sys_log_count_after(mark, "proc-loader.c");
     /* The first one is logged: none at all would mean the count missed it. */
     snprintf(detail, sizeof detail, "%d log lines for 64 requests", lines);
     check(lines >= 1 && lines <= 9,
@@ -11228,7 +11220,7 @@ static void spawn_concurrent_arg_max(bool held)
     posix_spawn_file_actions_t fa;
     char *buf = malloc(len);
     long before, after;
-    int started = 0, failed = 0, first_rc = 0, nomem, seen = 0, rc;
+    int started = 0, failed = 0, first_rc = 0, nomem, rc;
 
     if (!buf || posix_spawn_file_actions_init(&fa)) {
         test_fail("spawn concurrent ARG_MAX fixture", "no memory");
@@ -11274,21 +11266,14 @@ static void spawn_concurrent_arg_max(bool held)
         failed += job[i].failed;
     }
     after = kstats_value("roottask.loader_context_bytes");
-    nomem = sys_log_count_after(mark, "nomem:", &seen);
+    nomem = sys_log_count_after(mark, "nomem:");
     snprintf(detail, sizeof detail, "%d of %d failed, first errno %d", failed,
              SPAWN_ARGMAX_THREADS * SPAWN_ARGMAX_ROUNDS, first_rc);
     check(failed == 0, "16 concurrent spawns with ARG_MAX arguments succeed",
           detail);
-    if (nomem == SYS_LOG_WRAPPED && seen == 0) {
-        test_skip("concurrent ARG_MAX spawns leave no nomem line",
-                  "the log ring wrapped before the count finished");
-    } else {
-        if (nomem == SYS_LOG_WRAPPED)
-            nomem = seen; /* a line seen before the wrap still counts */
-        snprintf(detail, sizeof detail, "%d nomem lines", nomem);
-        check(nomem == 0, "concurrent ARG_MAX spawns leave no nomem line",
-              detail);
-    }
+    snprintf(detail, sizeof detail, "%d nomem lines", nomem);
+    check(nomem == 0, "concurrent ARG_MAX spawns leave no nomem line",
+          detail);
     snprintf(detail, sizeof detail, "loader contexts grew %ld to %ld bytes",
              before, after);
     check(before >= 0 && after >= before &&
