@@ -105,6 +105,10 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
     if (prp && prp->pid == ROOTTASK_PID) {
         return;
     }
+#ifdef CONFIG_DEBUG_INJECT
+    if (!keep)
+        inject_exit_hold(prp);
+#endif
     /* First pass: destroy what we can */
     for (tid = 0; tid < prp->threads.nentries; ++tid) {
         if ((thp = exit_pass_thread(prp, tid, keep, &creating))) {
@@ -230,6 +234,9 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
                             __asm__ volatile("" ::: "memory");
                         cpu_smp_mb();
                         if (thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) {
+#ifdef CONFIG_DEBUG_INJECT
+                            inject_exit_take(thp, chp);
+#endif
                             kcall_err(act, EAGAIN);
                             return;
                         }

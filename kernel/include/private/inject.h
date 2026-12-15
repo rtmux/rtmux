@@ -855,6 +855,15 @@ enum inject_site {
     INJECT_SITE_SS_RESTORE_DONE
 };
 
+/* DEFER_EXIT: retire the caller's siblings and return the active thread count
+ * (requires SMP_MSGOPT, otherwise -ENOTSUP). At 1, arm a hold of its exit
+ * request across both teardown passes. EXIT_STATUS(pid): 1 if that pid reached
+ * the second-pass deferral, 2 if a hold precondition failed, 0 if neither was
+ * seen.
+ */
+#define INJECT_OP_DEFER_EXIT 90
+#define INJECT_OP_EXIT_STATUS 91
+
 #define INJECT_SPIN_MAX_MS 10000
 
 /* Injected interrupts-off spins, so intrevent_flush()'s spin watchdog does not
