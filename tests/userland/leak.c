@@ -803,8 +803,8 @@ static pid_t waitpid_bounded(pid_t pid, int *status)
     pid_t got;
     int saved;
 
-    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL, &ns,
-                        NULL) == -1)
+    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY,
+                        NULL, &ns, NULL) == -1)
         return -1;
     got = waitpid(pid, status, 0);
     saved = errno;
