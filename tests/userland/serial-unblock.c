@@ -150,6 +150,12 @@ static pid_t wait_for(pid_t pid, int *status, long ms)
     return r;
 }
 
+static int tty_reply(const procfs_status *st, int coid, const struct _server_info *si)
+{
+    return st->state == STATE_REPLY && st->blocked.connect.coid == coid &&
+           st->blocked.connect.pid == si->pid && st->blocked.connect.chid == si->chid;
+}
+
 /* Wait, for ms at most, until the first thread of pid is reply blocked on the
  * server behind tty through its descriptor coid: parked in a read of the line,
  * so bytes injected from now on reach a reader that already waits for them.
@@ -170,8 +176,7 @@ int tty_reader_parked(pid_t pid, int tty, int coid, long ms)
 
         if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK || st.tid != 1)
             break;
-        found = st.state == STATE_REPLY && st.blocked.connect.coid == coid &&
-                st.blocked.connect.pid == si.pid && st.blocked.connect.chid == si.chid;
+        found = tty_reply(&st, coid, &si);
         if (found) {
             /* getty also waits on this fd while setting up the line. Let
              * the driver answer another request and check that the reader
@@ -182,7 +187,7 @@ int tty_reader_parked(pid_t pid, int tty, int coid, long ms)
 
             found = tcgetattr(tty, &t) == 0 &&
                     devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) == EOK &&
-                    st.tid == 1 && st.state == STATE_REPLY && st.sutime == runtime;
+                    st.tid == 1 && tty_reply(&st, coid, &si) && st.sutime == runtime;
         }
         if (!found)
             sleep_ms(10);
