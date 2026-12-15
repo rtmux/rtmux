@@ -88,6 +88,8 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(RUNNER.serial_bytes(data, 10), b'')
         with self.assertRaises(RuntimeError):
             RUNNER.serial_bytes(data + b'getty retake end\r\n', 10)
+        with self.assertRaises(RuntimeError):
+            RUNNER.serial_bytes(data + b'getty retake end\r\nserial-inject: 12 04\r\n', 10)
 
     def test_no_quarantine_remains(self):
         forbidden = COVERAGE.conformance()['forbidden']

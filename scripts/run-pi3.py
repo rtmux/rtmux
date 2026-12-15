@@ -85,10 +85,12 @@ def serial_bytes(output, sent):
     # getty echoes on the same UART. Wait for its ^D request before sending
     # the name, or the echo can split the next serial-inject line.
     retake = output.find(b'getty retake begin')
-    if retake >= 0 and not re.search(rb'serial-inject: \d+ 04\r?\n', output[retake:]):
-        if b'getty retake end' in output[retake:]:
-            raise RuntimeError('Missing getty ^D request')
-        return b''
+    if retake >= 0:
+        group, end, _ = output[retake:].partition(b'getty retake end')
+        if not re.search(rb'serial-inject: \d+ 04\r?\n', group):
+            if end:
+                raise RuntimeError('Missing getty ^D request')
+            return b''
     return bytes(data)
 
 
