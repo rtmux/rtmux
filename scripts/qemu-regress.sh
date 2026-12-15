@@ -51,6 +51,7 @@ NEEDS_INSTRUMENTATION=0
 NEEDS_DEBUG_INJECT=0
 NEEDS_STALL_DETECTOR=0
 NEEDS_SYSLOG_SMALL=0
+NEEDS_MACHINE_K3=0
 EMU_BUILD_DIR=
 LKL_EXT4_IMG=
 IMAGE_DIR=
@@ -75,6 +76,9 @@ FDT_CPU_DTB=
 FDT_CPU_DTS=
 FDT_RESV_DTB=
 FDT_RESV_DTS=
+FDT_INITRD_DTB=
+FDT_INITRD_DTS=
+K3_CONFIG_TMP=
 FDT_CPU_SEEN=
 FDT_CPU_BASE_OPTS=
 
@@ -84,7 +88,9 @@ cleanup()
         "${poll_pid:-}" 2>/dev/null || true
     rm -f "${IOMMU_METADATA_DTB:-}" "${IOMMU_METADATA_DTS:-}" \
         "${IOMMU_METADATA_ERR:-}" "${FDT_CPU_DTB:-}" "${FDT_CPU_DTS:-}" \
-        "${FDT_RESV_DTB:-}" "${FDT_RESV_DTS:-}"
+        "${FDT_RESV_DTB:-}" "${FDT_RESV_DTS:-}" "${FDT_INITRD_DTB:-}" \
+        "${FDT_INITRD_DTS:-}" "${K3_CONFIG_TMP:-}" \
+        "${K3_CONFIG_TMP:+$K3_CONFIG_TMP.old}"
     if [ "$RESTORE_CONFIG" -eq 1 ]; then
         if [ "$HAD_CONFIG" -eq 1 ]; then
             cp "$CONFIG_SAVE" .config
@@ -795,6 +801,10 @@ Options:
                     no-plic-seip (CONFIG_DEBUG_INJECT=y; no-plic with SIE.SEIE
                     set and an IMSIC interrupt pending on the last CPU: the
                     external interrupt must crash in plic_claim()),
+                    no-plic-k3 (a MACHINE_SPACEMIT_K3 kernel with the K3
+                    addresses on plain virt with 8 GiB and the initramfs
+                    above 4 GiB; the kernel must ignore virt's PLIC and boot
+                    as in no-plic),
                     interactive-smoke, boot,
                     boot-reserve (check a 4 GiB reservation, the only aligned
                     span in a fragmented bank, and oversized -R arguments),
@@ -1425,9 +1435,10 @@ fixture_unsupported()
     exit 0
 }
 
-# build_patched_dtb DTB DTS PATCH_FN [ARGS...]: dump QEMU's DTB for CPUS harts,
-# decompile it, run PATCH_FN IN_DTS OUT_DTS ARGS..., and compile OUT_DTS into
-# DTB. Leaves the mode as unsupported without dtc; fails if any step does.
+# build_patched_dtb DTB DTS PATCH_FN [ARGS...]: dump QEMU's DTB for CPUS harts
+# and FDT_DUMP_MEM_MB (default 256) MiB of RAM, decompile it, run PATCH_FN
+# IN_DTS OUT_DTS ARGS..., and compile OUT_DTS into DTB. Leaves the mode as
+# unsupported without dtc; fails if any step does.
 build_patched_dtb()
 {
     local dtb="$1" dts="$2" patch="$3" rc=0
@@ -1437,7 +1448,8 @@ build_patched_dtb()
         fixture_unsupported "dtc is required to build the DTB fixture"
 
     "${QEMU_HEADLESS_ENV[@]}" "${QEMU:-qemu-system-riscv64}" \
-        -machine "virt,graphics=off,dumpdtb=$dtb.raw" -m 256M -smp "${CPUS:-1}" \
+        -machine "virt,graphics=off,dumpdtb=$dtb.raw" \
+        -m "${FDT_DUMP_MEM_MB:-256}M" -smp "${CPUS:-1}" \
         -nographic -serial none -monitor none -S >/dev/null 2>&1 &&
         dtc -I dtb -O dts "$dtb.raw" >"$dts.raw" 2>/dev/null &&
         "$patch" "$dts.raw" "$dts" "$@" &&
@@ -1528,6 +1540,55 @@ setup_fdt_resv_or_skip()
     build_patched_dtb "$FDT_RESV_DTB" "$FDT_RESV_DTS" patch_fdt_resv_dts ||
         fixture_unsupported "cannot build reserved-memory DTB fixture"
     export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-dtb $FDT_RESV_DTB"
+}
+
+# patch_fdt_initrd_dts IN OUT START END: add linux,initrd-start and
+# linux,initrd-end to /chosen, each as two cells (START and END are
+# "<hi> <lo>").
+patch_fdt_initrd_dts()
+{
+    awk -v s="$3" -v e="$4" '
+        { print }
+        /^\tchosen \{$/ && !done {
+            printf "\t\tlinux,initrd-start = <%s>;\n", s
+            printf "\t\tlinux,initrd-end = <%s>;\n", e
+            done = 1
+        }
+        END { exit !done }
+    ' "$1" >"$2"
+}
+
+# fdt_cells64 PA: PA as the two cells of a 64-bit FDT value.
+fdt_cells64()
+{
+    printf '0x%x 0x%08x' $(($1 >> 32)) $(($1 & 0xffffffff))
+}
+
+# setup_fdt_initrd_high: load the initramfs at FDT_INITRD_PA, above
+# 4 GiB, and boot a DTB whose /chosen names it with 64-bit cells (see
+# EMU_INITRD_ADDR in scripts/emu.sh). Runs after the build, which sets the size.
+# The mode boots with 8 GiB because 4 GiB overflows the 1536-byte startup
+# syspage (INIT_SYSPAGE_SIZE in arch/riscv/startup/entry.c).
+FDT_INITRD_PA=0x200000000
+setup_fdt_initrd_high()
+{
+    local size
+
+    size=$(wc -c <"$EMU_BUILD_DIR/initramfs.cpio") || {
+        echo "qemu-regress: ${MODE}: no initramfs to place above 4 GiB" >&2
+        exit 2
+    }
+    FDT_INITRD_DTB="$(mktemp /tmp/rtmux-fdt-initrd-dtb.XXXXXX)"
+    FDT_INITRD_DTS="$(mktemp /tmp/rtmux-fdt-initrd-dts.XXXXXX)"
+    FDT_DUMP_MEM_MB=$EMU_MEM_MB build_patched_dtb \
+        "$FDT_INITRD_DTB" "$FDT_INITRD_DTS" patch_fdt_initrd_dts \
+        "$(fdt_cells64 $FDT_INITRD_PA)" \
+        "$(fdt_cells64 $((FDT_INITRD_PA + size)))" || {
+        echo "qemu-regress: ${MODE}: cannot build the high initramfs DTB fixture" >&2
+        exit 2
+    }
+    export EMU_INITRD_ADDR=$FDT_INITRD_PA
+    export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-dtb $FDT_INITRD_DTB"
 }
 
 # check_fdt_resv LOG: both reg pairs of the no-map child, the plain and the
@@ -2498,6 +2559,26 @@ case "$MODE" in
         export CPUS
         [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
         ;;
+    no-plic-k3)
+
+        # The K3 machine on plain virt: a MACHINE_SPACEMIT_K3 kernel with the
+        # K3 defaults (linked at 0x102200000) must ignore virt's PLIC and boot
+        # as in no-plic. 8 GiB of RAM covers the load address, and the
+        # initramfs goes above 4 GiB, as U-Boot puts it on the board.
+        BEGIN_MARKER='Boot command line:'
+        PASS_MARKER='*** /usr unavailable'
+        FAIL_MARKER='dev-nvme: using interrupt mode'
+        MODE_ARG=''
+        # Without dtc the DTB fixture cannot be built; say so before the K3
+        # rebuild of the shared build directory.
+        command -v dtc >/dev/null 2>&1 ||
+            fixture_unsupported "dtc is required to build the DTB fixture"
+        NEEDS_MACHINE_K3=1
+        export EMU_MEM_MB=8192
+        [ -n "${CPUS:-}" ] || CPUS=2
+        export CPUS
+        [ "$TIMEOUT_SET" -eq 0 ] && TIMEOUT=60
+        ;;
     lkl-iommu-sys-probe)
         BEGIN_MARKER="RTMux ${MODE}: BEGIN"
         PASS_MARKER="RTMux ${MODE}: PASS"
@@ -2726,9 +2807,9 @@ if [ "$MODE" = "smp-ap-crash-early" ] || [ "$MODE" = "startup-crash" ] ||
     BAD_RE="$RTMUX_FATAL_RE|$RTMUX_SETUP_RE"
 fi
 
-# no-plic expects /usr to be unavailable; a crash or an unresolved symbol still
-# fails it.
-if [ "$MODE" = "no-plic" ]; then
+# no-plic and no-plic-k3 expect /usr to be unavailable; a crash or an
+# unresolved symbol still fails them.
+if [ "$MODE" = "no-plic" ] || [ "$MODE" = "no-plic-k3" ]; then
     BAD_RE="$RTMUX_CRASH_RE|$RTMUX_SYMBOL_RE"
 fi
 
@@ -2738,7 +2819,7 @@ fi
 
 if [ "$NEEDS_LKL_SERVERS" -eq 1 ] || [ "$NEEDS_INSTRUMENTATION" -eq 1 ] ||
    [ "$NEEDS_DEBUG_INJECT" -eq 1 ] || [ "$NEEDS_STALL_DETECTOR" -eq 1 ] ||
-   [ "$NEEDS_SYSLOG_SMALL" -eq 1 ]; then
+   [ "$NEEDS_SYSLOG_SMALL" -eq 1 ] || [ "$NEEDS_MACHINE_K3" -eq 1 ]; then
     EMU_BUILD_DIR="${LKL_REGRESS_BUILD_DIR:-$TOP_DIR/build/lkl-regress}"
     IMAGE_DIR="$EMU_BUILD_DIR/images"
     NVME_IMG="$IMAGE_DIR/nvme.img"
@@ -2868,6 +2949,46 @@ if [ "$NEEDS_LKL_SERVERS" -eq 1 ] || [ "$NEEDS_INSTRUMENTATION" -eq 1 ] ||
         rm -f .config.bak
     fi
 
+    if [ "$NEEDS_MACHINE_K3" -eq 1 ]; then
+        if [ "$RESTORE_CONFIG" -eq 0 ]; then
+            CONFIG_SAVE="$(mktemp /tmp/rtmux-config.XXXXXX)"
+            cp .config "$CONFIG_SAVE"
+            RESTORE_CONFIG=1
+        fi
+
+        # Drop the machine and the three addresses, even from a K3 .config
+        # that sets its own, and have Kconfig write the K3 defaults back:
+        # arch/riscv/Makefile links at the CONFIG_KERNEL_LOAD_PA of .config,
+        # not of autoconf.h. Kconfig rewrites a scratch copy, since
+        # olddefconfig.py saves the file it replaces as <file>.old and the
+        # developer's .config.old must stay.
+        K3_CONFIG_TMP="$(mktemp /tmp/rtmux-k3-config.XXXXXX)"
+        sed -e '/^CONFIG_MACHINE_/d' -e '/^# CONFIG_MACHINE_.* is not set$/d' \
+            -e '/^CONFIG_KERNEL_LOAD_PA=/d' -e '/^CONFIG_RAM_PA_START=/d' \
+            -e '/^CONFIG_RAM_PA_END=/d' .config >"$K3_CONFIG_TMP"
+        printf '\nCONFIG_MACHINE_SPACEMIT_K3=y\n' >>"$K3_CONFIG_TMP"
+        # Kconfiglib is fetched on first use (mk/kconfig.mk).
+        if ! "${MAKE:-make}" tools/kconfig/menuconfig.py >/dev/null ||
+           ! KCONFIG_CONFIG="$K3_CONFIG_TMP" srctree="$TOP_DIR" \
+               python3 tools/kconfig/olddefconfig.py Kconfig >/dev/null; then
+            echo "qemu-regress: ${MODE}: cannot write the K3 configuration" >&2
+            exit 2
+        fi
+        # The mode tests these defaults, and a wrong RAM bound still boots on
+        # virt, so check all three before installing the configuration.
+        for want in CONFIG_KERNEL_LOAD_PA=0x102200000 \
+                    CONFIG_RAM_PA_START=0x100000000 \
+                    CONFIG_RAM_PA_END=0x500000000; do
+            grep -qx "$want" "$K3_CONFIG_TMP" || {
+                echo "qemu-regress: ${MODE}: $want missing from the K3 configuration" >&2
+                exit 2
+            }
+        done
+        cat "$K3_CONFIG_TMP" >.config
+        rm -f "$K3_CONFIG_TMP" "$K3_CONFIG_TMP.old"
+        K3_CONFIG_TMP=
+    fi
+
     # Force regeneration: the sed edits above can leave .config no newer than a
     # stale autoconf.h, and make would then skip the rule.
     rm -f "$AUTOCONF_H"
@@ -2970,6 +3091,10 @@ if [ "$NEEDS_LKL_SERVERS" -eq 1 ] || [ "$NEEDS_INSTRUMENTATION" -eq 1 ] ||
         fi
     fi
     set +e
+fi
+
+if [ "$MODE" = "no-plic-k3" ]; then
+    setup_fdt_initrd_high
 fi
 
 postprocess_trace_log()
@@ -4551,7 +4676,12 @@ print(s.getsockname()[1])' 2>/dev/null) ||
         ;;
     esac
 
-    if [ "$MODE" = "no-plic" ]; then
+    if [ "$MODE" = "no-plic-k3" ]; then
+        require_log_patterns "$log" "K3 machine boot" \
+            'Domain0 Next Address +: 0x0*102200000[[:space:]]*$' \
+            'plic_init: the configured machine has no PLIC, external interrupts disabled' || return 1
+    fi
+    if [ "$MODE" = "no-plic" ] || [ "$MODE" = "no-plic-k3" ]; then
         require_log_patterns "$log" "PLIC-less boot" \
             'init_intrinfo: timer\(base=[0-9]+,n=1\), no PLIC' \
             'plic_init: (no PLIC in the device tree|the configured machine has no PLIC), external interrupts disabled' \
