@@ -98,12 +98,34 @@ static int exit_with_unreplied_ipc(void)
     return 1;
 }
 
+static int fault_signal(char *mode)
+{
+    char *args[] = {"/bin/pi3-runtime-test", mode, NULL};
+    pid_t pid;
+    int status;
+
+    if (posix_spawn(&pid, args[0], NULL, NULL, args, environ) ||
+        waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status))
+        return 0;
+    return WTERMSIG(status);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--fault")) {
         *(volatile unsigned long *) 0x1000 = 42;
         return 99;
     }
+    if (argc == 2 && !strcmp(argv[1], "--readonly")) {
+        *(volatile unsigned *)(uintptr_t) main = 0;
+        return 99;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--unaligned")) {
+        __asm__ volatile("br %0" : : "r" ((uintptr_t) main + 1));
+        return 99;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--break"))
+        __builtin_trap();
     if (argc == 4 && !strcmp(argv[1], "--exit-blocked")) {
         int coid = connect_attach(0, atoi(argv[2]), atoi(argv[3]),
                                    RTMUX_SIDE_CHANNEL, 0);
@@ -175,14 +197,10 @@ int main(int argc, char **argv)
     }
     CHECK("process-exit-unreplied-ipc", exit_with_unreplied_ipc());
 
-    pid_t fault_pid;
-    int fault_status = 0;
-    char *fault_args[] = {"/bin/pi3-runtime-test", "--fault", NULL};
-    rc =
-        posix_spawn(&fault_pid, fault_args[0], NULL, NULL, fault_args, environ);
-    CHECK("user-fault-isolation",
-          rc == 0 && waitpid(fault_pid, &fault_status, 0) == fault_pid &&
-              WIFSIGNALED(fault_status) && WTERMSIG(fault_status) == SIGSEGV);
+    CHECK("user-fault-isolation", fault_signal("--fault") == SIGSEGV);
+    CHECK("read-only-text", fault_signal("--readonly") == SIGSEGV);
+    CHECK("unaligned-pc", fault_signal("--unaligned") == SIGBUS);
+    CHECK("breakpoint", fault_signal("--break") == SIGTRAP);
 
     int packet[16] = {_SLOG_INFO | _SLOG_TEXTBIT, 0, 0};
     const char text[] = "Pi3 native runtime verified";
