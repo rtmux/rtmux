@@ -73,11 +73,6 @@ def validate_output(name, output, actual, expected=(), status=0, forbidden=(),
 
 def serial_bytes(output, sent):
     """Consume the shared serial-unblock test's numbered input requests once."""
-    # getty echoes on the same UART. Wait for its ^D request before sending
-    # the name, or the echo can split the next serial-inject line.
-    retake = output.find(b'getty retake begin')
-    if retake >= 0 and not re.search(rb'serial-inject: \d+ 04\r?\n', output[retake:]):
-        output = output[:retake]
     data = bytearray()
     for seq, value in re.findall(rb'serial-inject: (\d+) ([0-9a-f]{2})\r?\n', output):
         seq = int(seq)
@@ -87,6 +82,13 @@ def serial_bytes(output, sent):
             raise RuntimeError('Missing serial input sequence number')
         data.append(int(value, 16))
         sent += 1
+    # getty echoes on the same UART. Wait for its ^D request before sending
+    # the name, or the echo can split the next serial-inject line.
+    retake = output.find(b'getty retake begin')
+    if retake >= 0 and not re.search(rb'serial-inject: \d+ 04\r?\n', output[retake:]):
+        if b'getty retake end' in output[retake:]:
+            raise RuntimeError('Missing getty ^D request')
+        return b''
     return bytes(data)
 
 
