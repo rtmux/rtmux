@@ -8,7 +8,6 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,7 +25,7 @@ def main():
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     config = ROOT / '.config'
-    saved = config.read_bytes() if config.exists() else None
+    saved = config.read_bytes() if not args.run_only and config.exists() else None
     report = {'status': 'FAIL', 'profiles': {}, 'linux_domains': False}
     make = os.environ.get('MAKE', 'make')
 
@@ -72,14 +71,12 @@ def main():
         return 1
     finally:
         try:
-            if saved is not None:
-                with tempfile.NamedTemporaryFile(prefix='rtmux-pi3-config-') as original:
-                    original.write(saved)
-                    original.flush()
-                    run([make, 'defconfig', f'DEFCONFIG={original.name}'], out / 'restore.log')
-            else:
-                config.unlink(missing_ok=True)
-        except (OSError, subprocess.CalledProcessError) as exc:
+            if not args.run_only:
+                if saved is not None:
+                    config.write_bytes(saved)
+                else:
+                    config.unlink(missing_ok=True)
+        except OSError as exc:
             report['status'] = 'FAIL'
             report['restore_error'] = str(exc)
             raise
