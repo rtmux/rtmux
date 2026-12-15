@@ -72,6 +72,16 @@ class CoverageTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             RUNNER.serial_bytes(b'serial-inject: 1 78\n', 0)
 
+    def test_getty_echo_waits_for_the_whole_request(self):
+        data = (b'getty retake begin\r\nserial-inject: 10 72\r\n'
+                b'serial-inject: 11 6f\r\nserial-inject: 12 04\r\n')
+        for end in range(len(data)):
+            self.assertEqual(RUNNER.serial_bytes(data[:end], 10), b'')
+        self.assertEqual(RUNNER.serial_bytes(data, 10), b'ro\x04')
+        self.assertEqual(RUNNER.serial_bytes(data + b'ro', 13), b'')
+        with self.assertRaises(RuntimeError):
+            RUNNER.serial_bytes(data.replace(b'serial-inject: 11 6f\r\n', b''), 10)
+
     def test_no_quarantine_remains(self):
         forbidden = COVERAGE.conformance()['forbidden']
         data = b'  PASS  one\n=== Results: 1 tests, 1 passed, 0 failed, 0 gap, 0 skipped ===\n'
