@@ -429,15 +429,50 @@ void aarch64_exception(CPU_REGISTERS *r, unsigned irq)
         KPRINTF_RATELIMITED(
             "AArch64 user fault pid=%d tid=%u pc=%lx far=%lx esr=%lx\n",
             act->process->pid, act->tid, r->pc, far, esr);
-        int sig = (ec == 0x20 || ec == 0x24) ? SIGSEGV : SIGILL;
-        if (sig == SIGSEGV && far < MAXVA &&
-            pte_walk_past_end(PA_TO_VA(cpu_page_table_root()), far))
+        unsigned fsc = esr & 0x3f;
+        int sig, code, fault;
+
+        switch (ec) {
+        case 0x20: /* Instruction abort from EL0 */
+        case 0x24: /* Data abort from EL0 */
+            if (fsc == 0x21) {
+                sig = SIGBUS;
+                code = BUS_ADRALN;
+                fault = FLTACCESS;
+            } else if (fsc >= 0x04 && fsc <= 0x07 && far < MAXVA &&
+                       pte_walk_past_end(PA_TO_VA(cpu_page_table_root()), far)) {
+                sig = SIGBUS;
+                code = BUS_ADRERR;
+                fault = FLTPAGE;
+            } else {
+                sig = SIGSEGV;
+                code = fsc >= 0x0c && fsc <= 0x0f ? SEGV_ACCERR : SEGV_MAPERR;
+                fault = FLTPAGE;
+            }
+            break;
+        case 0x22: /* PC alignment */
+        case 0x26: /* SP alignment */
             sig = SIGBUS;
+            code = BUS_ADRALN;
+            fault = FLTACCESS;
+            far = ec == 0x22 ? r->pc : r->gpr[31];
+            break;
+        case 0x3c: /* BRK */
+            sig = SIGTRAP;
+            code = TRAP_BRKPT;
+            fault = FLTBPT;
+            far = r->pc;
+            break;
+        default:
+            sig = SIGILL;
+            code = ILL_ILLOPC;
+            fault = FLTILL;
+            far = r->pc;
+            break;
+        }
         in_kcall_inc();
         in_kcall_phase(IN_KCALL_PHASE_FAULT);
-        usr_fault(sig | ((sig == SIGBUS ? BUS_ADRERR : SEGV_MAPERR) << 8) |
-                      (FLTPAGE << 16),
-                  act, far);
+        usr_fault(sig | (code << 8) | (fault << 16), act, far);
         kernel_exit();
     }
     kprintf(
