@@ -32,16 +32,17 @@ static inline void ioserv_tty_cooked(struct termios *t)
     t->c_oflag = OPOST | ONLCR;
     t->c_cflag = CS8 | CREAD | HUPCL;
     t->c_ispeed = t->c_ospeed = B38400;
-    t->c_lflag = ECHO | ECHOE | ECHOK | ICANON | ISIG;
+    t->c_lflag = ECHO | ECHOE | ECHOK | ICANON | ISIG | IEXTEN;
     t->c_cc[VMIN] = 1;
-    t->c_cc[VEOF] = 0x04;   /* ^D */
-    t->c_cc[VERASE] = 0x08; /* ^H */
-    t->c_cc[VINTR] = 0x03;  /* ^C */
-    t->c_cc[VKILL] = 0x15;  /* ^U */
-    t->c_cc[VQUIT] = 0x1c;  /* ^\ */
-    t->c_cc[VSUSP] = 0x1a;  /* ^Z */
-    t->c_cc[VSTART] = 0x11; /* ^Q */
-    t->c_cc[VSTOP] = 0x13;  /* ^S */
+    t->c_cc[VEOF] = 0x04;    /* ^D */
+    t->c_cc[VERASE] = 0x7f;  /* DEL, what Backspace sends on most terminals */
+    t->c_cc[VERASE2] = 0x08; /* ^H, what it sends on others */
+    t->c_cc[VINTR] = 0x03;   /* ^C */
+    t->c_cc[VKILL] = 0x15;   /* ^U */
+    t->c_cc[VQUIT] = 0x1c;   /* ^\ */
+    t->c_cc[VSUSP] = 0x1a;   /* ^Z */
+    t->c_cc[VSTART] = 0x11;  /* ^Q */
+    t->c_cc[VSTOP] = 0x13;   /* ^S */
 }
 
 /* Who holds a line: root until roottask binds it to a session, then that

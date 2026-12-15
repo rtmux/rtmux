@@ -703,7 +703,6 @@ void test_tty_discipline(int fd, void (*inject_byte)(int))
     t = saved;
     t.c_lflag |= ICANON | ECHOE;
     t.c_lflag &= ~(tcflag_t) ECHO;
-    t.c_cc[VERASE] = 8;
     t.c_cc[VEOF] = 4;
     if (tcsetattr(fd, TCSAFLUSH, &t) < 0) {
         test_fail("tty canonical setup", strerror(errno));
@@ -711,13 +710,14 @@ void test_tty_discipline(int fd, void (*inject_byte)(int))
     }
     tty_cat(fd, inject_byte);
 
-    static const char edit[] = "ab\bc\n";
+    /* The line's own erase characters: Backspace sends DEL or ^H. */
+    static const char edit[] = "ab\177c\bd\n";
     for (size_t i = 0; i < sizeof edit - 1; i++)
         inject_byte(edit[i]);
     struct pollfd pfd = {.fd = fd, .events = POLLIN};
     check(poll(&pfd, 1, 4000) == 1 && read(fd, data, sizeof data) == 3 &&
-              !memcmp(data, "ac\n", 3),
-          "canonical erase keeps ac", "expected ac and newline");
+              !memcmp(data, "ad\n", 3),
+          "canonical erase takes DEL and ^H", "expected ad and newline");
 
     pid_t pid = tty_program("/bin/vi", fd, &out);
     if (pid > 0) {

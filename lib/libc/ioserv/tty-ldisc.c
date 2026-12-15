@@ -65,14 +65,18 @@ void ioserv_ldisc_feed(struct ioserv_ldisc *ld,
     *echo = (struct tty_echo) {0};
     if (c == '\r' && (t->c_iflag & ICRNL))
         c = '\n';
-    if (canon && c && (c == t->c_cc[VERASE] || c == t->c_cc[VKILL])) {
-        unsigned erase = c == t->c_cc[VKILL] ? ld->editing : !!ld->editing;
+    int erase2 = (t->c_lflag & IEXTEN) && c == t->c_cc[VERASE2];
+    if (canon && c && (c == t->c_cc[VERASE] || erase2 || c == t->c_cc[VKILL])) {
+        int kill = c == t->c_cc[VKILL];
+        unsigned erase = kill ? ld->editing : !!ld->editing;
         ld->editing -= erase;
         if ((t->c_lflag & ECHO) && erase) {
             if (t->c_lflag & ECHOE)
                 *echo = (struct tty_echo) {"\b \b", 3, erase};
-            else if (c == t->c_cc[VKILL] && (t->c_lflag & ECHOK))
+            else if (kill && (t->c_lflag & ECHOK))
                 *echo = (struct tty_echo) {"\r\n", 2, 1};
+            else if (!kill && c == 0x7f)
+                *echo = (struct tty_echo) {"\b", 1, 1};
             else
                 *echo = (struct tty_echo) {{(char) c}, 1, 1};
         }

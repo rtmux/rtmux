@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <string.h>
 #include <sys/ioserv-ldisc.h>
+#include <unistd.h>
 
 int main(void)
 {
@@ -159,4 +160,78 @@ int main(void)
     ioserv_ldisc_set(&ld, &et, &rt, 0);
     assert(ioserv_ldisc_read(&ld, &rt, &clock, 0, 1, bytes, sizeof bytes, &used) ==
            -EAGAIN);
+
+    /* With IEXTEN, VERASE2 erases like VERASE, so Backspace works whether it
+     * sends DEL or ^H. */
+    struct termios bt = {.c_lflag = ICANON | ECHO | ECHOE | IEXTEN};
+    bt.c_cc[VERASE] = 0x7f;
+    bt.c_cc[VERASE2] = 0x08;
+    ld = (struct ioserv_ldisc) {0};
+    for (const char *p = "ab\177c\bd\n"; *p; p++) {
+        ioserv_ldisc_feed(&ld, &bt, (unsigned char) *p, &echo);
+        if (*p == 0x7f || *p == 0x08)
+            assert(echo.repeat == 1 && echo.len == 3 &&
+                   !memcmp(echo.bytes, "\b \b", 3));
+    }
+    assert(ioserv_ldisc_read(&ld, &bt, &clock, 0, 0, bytes, sizeof bytes, &used) == 3 &&
+           !memcmp(bytes, "ad\n", 3));
+    ld.tail += used;
+
+    /* Without ECHOE an erase echoes itself, but DEL echoes a bare \b. */
+    bt.c_lflag &= ~(tcflag_t) ECHOE;
+    ioserv_ldisc_feed(&ld, &bt, 'x', &echo);
+    ioserv_ldisc_feed(&ld, &bt, 0x7f, &echo);
+    assert(echo.repeat == 1 && echo.len == 1 && echo.bytes[0] == '\b');
+    ioserv_ldisc_feed(&ld, &bt, 'x', &echo);
+    ioserv_ldisc_feed(&ld, &bt, 0x08, &echo);
+    assert(echo.repeat == 1 && echo.len == 1 && echo.bytes[0] == '\b');
+
+    /* The slots come from c_cc: with VERASE = '#' and VERASE2 disabled, DEL
+     * and ^H are data, and a NUL byte matches no disabled slot. */
+    bt.c_cc[VERASE] = '#';
+    bt.c_cc[VERASE2] = _POSIX_VDISABLE;
+    for (const char *p = "a\177\bc#d"; *p; p++) {
+        ioserv_ldisc_feed(&ld, &bt, (unsigned char) *p, &echo);
+        if (*p == '#')
+            assert(echo.repeat == 1 && echo.len == 1 && echo.bytes[0] == '#');
+    }
+    ioserv_ldisc_feed(&ld, &bt, 0, &echo);
+    ioserv_ldisc_feed(&ld, &bt, '\n', &echo);
+    assert(ioserv_ldisc_read(&ld, &bt, &clock, 0, 0, bytes, sizeof bytes, &used) == 6 &&
+           !memcmp(bytes, "a\177\bd\0\n", 6));
+    ld.tail += used;
+
+    /* VERASE2 is an extension: with VERASE disabled, ^H erases under IEXTEN
+     * and is data without it. */
+    bt.c_cc[VERASE] = _POSIX_VDISABLE;
+    bt.c_cc[VERASE2] = 0x08;
+    for (const char *p = "a\bb\n"; *p; p++)
+        ioserv_ldisc_feed(&ld, &bt, (unsigned char) *p, &echo);
+    assert(ioserv_ldisc_read(&ld, &bt, &clock, 0, 0, bytes, sizeof bytes, &used) == 2 &&
+           !memcmp(bytes, "b\n", 2));
+    ld.tail += used;
+    bt.c_lflag &= ~(tcflag_t) IEXTEN;
+    for (const char *p = "a\bb\n"; *p; p++)
+        ioserv_ldisc_feed(&ld, &bt, (unsigned char) *p, &echo);
+    assert(ioserv_ldisc_read(&ld, &bt, &clock, 0, 0, bytes, sizeof bytes, &used) == 4 &&
+           !memcmp(bytes, "a\bb\n", 4));
+
+    /* Kill echoes as before: one "\b \b" per byte with ECHOE, a newline with
+     * only ECHOK, else the kill character. */
+    struct termios kt = {.c_lflag = ICANON | ECHO | ECHOE};
+    kt.c_cc[VKILL] = 0x15;
+    ld = (struct ioserv_ldisc) {0};
+    ioserv_ldisc_feed(&ld, &kt, 'a', &echo);
+    ioserv_ldisc_feed(&ld, &kt, 'b', &echo);
+    ioserv_ldisc_feed(&ld, &kt, 0x15, &echo);
+    assert(echo.repeat == 2 && echo.len == 3 && !memcmp(echo.bytes, "\b \b", 3));
+    kt.c_lflag = ICANON | ECHO | ECHOK;
+    ioserv_ldisc_feed(&ld, &kt, 'a', &echo);
+    ioserv_ldisc_feed(&ld, &kt, 0x15, &echo);
+    assert(echo.repeat == 1 && echo.len == 2 && !memcmp(echo.bytes, "\r\n", 2));
+    kt.c_lflag = ICANON | ECHO;
+    ioserv_ldisc_feed(&ld, &kt, 'a', &echo);
+    ioserv_ldisc_feed(&ld, &kt, 0x15, &echo);
+    assert(echo.repeat == 1 && echo.len == 1 && echo.bytes[0] == 0x15);
+    assert(!ld.editing);
 }
