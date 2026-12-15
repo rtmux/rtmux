@@ -381,6 +381,7 @@ int debug_edges(void);
 void test_leak(void);
 extern unsigned killspawn_slow_reap_ms;
 void test_gauges(void);
+void test_exit_unblock(void);
 void test_detach_race_laps(int laps);
 int killspawn_child(const char *fd_arg);
 void test_shared_text(void);
