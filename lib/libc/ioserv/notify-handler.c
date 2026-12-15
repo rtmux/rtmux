@@ -58,6 +58,8 @@ int _ioserv_notify_handler(ioserv_context_t *ctp, ioserv_msg_t *msg_in)
         return EMSGSIZE;
     if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF)
         ENDIAN_SWAPNOTIFY(&msg->i);
+    if (msg->i.fd_first < 0 || msg->i.nfds < msg->i.fd_first)
+        return EINVAL;
 
     combine_len = msg->i.combine_len;
     action = msg->i.action;
