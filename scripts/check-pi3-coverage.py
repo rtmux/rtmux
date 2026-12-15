@@ -147,7 +147,7 @@ def main():
                 commands = probes
             else:
                 commands = [conformance()]
-                if i == 1 and not args.suite_only:
+                if i == min(1, args.repeat - 1) and not args.suite_only:
                     disk = conformance('/usr/bin/syscall_testing')
                     disk['name'] = 'syscall-conformance-from-block-filesystem'
                     commands.append(disk)
