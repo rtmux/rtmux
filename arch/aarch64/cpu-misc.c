@@ -580,6 +580,30 @@ void cpu_idle(unsigned cpu)
                 vm_ops->as(roottask_prp, &pcpu_array[cpu].pc_as_prp);
             }
 
+            /* A sporadic replenishment is due and no hart has run the resched
+             * that applies it: one that idles runs none. This hart's timer was
+             * armed for it (clock_next_deadline), so apply it here, as the
+             * settle below is made, and arm the timer for the next one. Once a
+             * pass: an entry the call leaves, of a thread on its way out of the
+             * policy, is not waited for. Interrupts are on between two
+             * entries, as in the timer drain above. Not on a single hart, for
+             * the reason given at the settle below.
+             */
+#if CONFIG_PROCESSORS_MAX > 1
+            uint64_t ss_due =
+                __atomic_load_n(&ss_replenish_time, __ATOMIC_RELAXED);
+
+            if (cpu == boot_cpunum && ss_due != SS_REPL_NONE &&
+                ss_due <= arch_timer_now_ns(qtimeptr)) {
+                in_kcall_inc();
+                in_kcall_phase(IN_KCALL_PHASE_DISPATCH);
+                interrupt_enable();
+                (void) sched_ss_adjust();
+                interrupt_disable();
+                in_kcall_dec();
+            }
+#endif
+
             /* Arm a periodic tick before sleeping. The idle STIMER path in
              * trap-handler.c does not re-arm the timer, so without this an idle
              * hart's timer would fire only once (from its last dispatch) and
