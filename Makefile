@@ -1331,18 +1331,27 @@ check-quick: check-lock-rank check-driver-priorities check-prio-writes check-pro
 check-quick: check-irq-contract check-rt-budgets check-syscall-abi check-pse51
 check-quick: check-soak-checker check-sh-test-ops check-client-info
 
-# Native RTMux kernel + roottask + dynamically linked userland on QEMU Pi 3B.
+# Native RTMux kernel + roottask + dynamically linked userland on AArch64 QEMU.
 .PHONY: pi3 qemu-pi3 check-pi3 check-pi3-coverage check-pi3-profiles
-pi3:
-ifeq ($(ARCH),aarch64)
+.PHONY: arm64-virt qemu-arm64-virt check-arm64-virt
+ifeq ($(CONFIG_ARM64_VIRT),y)
+AARCH64_BOARD := arm64-virt
+else ifeq ($(ARCH),aarch64)
+AARCH64_BOARD := pi3
+endif
+
+pi3 arm64-virt:
+	$(if $(filter $@,$(AARCH64_BOARD)),,$(error Select the $@ defconfig first))
 	$(Q)$(MAKE) all
 	$(Q)cp .config $(OUT)/build.config
-else
-	$(error Run make defconfig DEFCONFIG=configs/pi3_defconfig first)
-endif
+
 qemu-pi3: pi3
+qemu-arm64-virt: arm64-virt
+qemu-pi3 qemu-arm64-virt:
 	$(Q)python3 scripts/run-pi3.py --out "$(OUT)"
 check-pi3: pi3
+check-arm64-virt: arm64-virt
+check-pi3 check-arm64-virt:
 	$(Q)python3 scripts/run-pi3.py --check --out "$(OUT)"
 check-pi3-coverage: pi3
 	$(Q)python3 tests/arch/aarch64/test-coverage-runner.py

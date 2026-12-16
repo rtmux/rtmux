@@ -2,6 +2,7 @@
 #include <startup.h>
 #include <startup-api.h>
 #include <paging.h>
+#include <aarch64-board.h>
 #include <cpu-inline.h>
 paddr_t page_directory;
 extern uint64_t boot_lower[], boot_upper[];
@@ -27,14 +28,21 @@ uintptr_t aarch64_map(uintptr_t va, paddr_t pa, size_t size, unsigned flags)
     else if (flags != AARCH64_MAP_SYSPAGE_RO)
         f |= PTE_W;
     for (size_t n = 0; n < size; n += 4096)
-        *startup_walk(boot_lower, va + n) =
+        *startup_walk((pagetable_t) (uintptr_t) page_directory, va + n) =
             PA2PTE(pa + n) | aarch64_page_attrs(f);
     cpu_tlb_flush();
     return va;
 }
 void init_mmu(void)
 {
-    page_directory = STARTUP_V2P(boot_lower);
+    /* On virt the bootstrap identity map occupies the same slot as the
+     * user syspage. Keep it out of the template copied into new processes.
+     */
+    if (PX(2, ARM64_RAM_BASE) == PX(2, RTMUX_SYSPAGE_UADDR))
+        page_directory = calloc_ram(4096, 4096);
+    else
+        page_directory = STARTUP_V2P(boot_lower);
+    pagetable_t root = (void *) (uintptr_t) page_directory;
     set_syspage_section(&lsp.cpu.pgdir,
                         sizeof(paddr_t) * lsp.syspage.p->num_cpu);
     for (unsigned c = 0; c < lsp.syspage.p->num_cpu; c++)
@@ -46,20 +54,22 @@ void init_mmu(void)
     for (unsigned i = 256; i < 512; i++) {
         if (!upper[i])
             upper[i] = calloc_ram(4096, 4096) | 3 | (1UL << 61) | (1UL << 60);
-        boot_lower[i] = upper[i];
+        root[i] = upper[i];
     }
     /* Replace bootstrap RAM blocks with pages for the linked image. */
     extern char _text_start[], _text_end[], _rodata_start[], _rodata_end[];
+    unsigned slot = PX(2, (uintptr_t) _text_start);
     paddr_t ram_pa = calloc_ram(4096, 4096);
     pagetable_t ram = (void *) (uintptr_t) ram_pa;
-    memcpy(ram, (void *) (uintptr_t) PTE2PA(upper[256]), 4096);
+    memcpy(ram, (void *) (uintptr_t) PTE2PA(upper[slot]), 4096);
     /* The direct map is writable data. Only linked text is executable. */
-    for (unsigned i = 0; i < 480; i++)
-        ram[i] |= 1UL << 53;
-    upper[256] = ram_pa | 3 | (1UL << 61) | (1UL << 60);
-    boot_lower[256] = upper[256];
+    for (unsigned i = 0; i < 512; i++)
+        if (ram[i] & PTE_V)
+            ram[i] |= 1UL << 53;
+    upper[slot] = ram_pa | 3 | (1UL << 61) | (1UL << 60);
+    root[slot] = upper[slot];
     paddr_t image_end = STARTUP_V2P(_end);
-    for (paddr_t base = 0; base < image_end; base += 0x200000) {
+    for (paddr_t base = ARM64_RAM_BASE; base < image_end; base += 0x200000) {
         paddr_t pt = calloc_ram(4096, 4096);
         pagetable_t leaf = (void *) (uintptr_t) pt;
         for (unsigned j = 0; j < 512; j++) {
@@ -72,7 +82,7 @@ void init_mmu(void)
                 f = PTE_R;
             leaf[j] = pa | aarch64_page_attrs(f);
         }
-        ram[base >> 21] = pt | 3;
+        ram[PX(1, base)] = pt | 3;
     }
     extern uint64_t aarch64_kernel_ttbr1;
     aarch64_kernel_ttbr1 = upper_pa;

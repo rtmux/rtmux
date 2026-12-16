@@ -2,6 +2,10 @@
 #include <startup.h>
 #include <startup-api.h>
 #include <paging.h>
+#include <aarch64-board.h>
+#ifdef CONFIG_ARM64_VIRT
+#include <gicv2.h>
+#endif
 #include <arch/pcpu.h>
 #include <runtime.h>
 #include <cpu-inline.h>
@@ -10,11 +14,17 @@ unsigned paddr_bits;
 bool secure_system;
 uint64_t _boot_a0;
 unsigned hart_ids[CONFIG_PROCESSORS_MAX];
-paddr_t ram_phys_start,
-    ram_phys_end = (paddr_t) CONFIG_PI3_RAM_SIZE_MB * 1024 * 1024;
-paddr_t uart_base = 0x3f201000;
-paddr_t initramfs_phys_start = 0x08000000;
-paddr_t initramfs_phys_end = 0x08000000 + PI3_INITRAMFS_SIZE;
+paddr_t ram_phys_start = ARM64_RAM_BASE;
+paddr_t ram_phys_end = ARM64_RAM_BASE + ARM64_RAM_SIZE;
+paddr_t uart_base = ARM64_UART;
+#ifdef CONFIG_ARM64_VIRT
+/* QEMU places the device tree halfway through this machine's RAM. */
+_Static_assert(ARM64_INITRAMFS + AARCH64_INITRAMFS_SIZE <=
+                   ARM64_RAM_BASE + ARM64_RAM_SIZE / 2,
+               "initramfs overlaps QEMU device tree");
+#endif
+paddr_t initramfs_phys_start = ARM64_INITRAMFS;
+paddr_t initramfs_phys_end = ARM64_INITRAMFS + AARCH64_INITRAMFS_SIZE;
 void *fdt_addr;
 size_t fdt_size;
 char boot_command_line[CONFIG_MAX_BOOTLINE_SIZE] = "rtmux";
@@ -30,11 +40,11 @@ size_t __stackavail(void)
 {
     return (size_t) -1;
 }
-static volatile uint32_t *uart = (void *) (KERNEL_VIRT_BASE + 0x3f201000);
-void pi3_console_putc(int c)
+static volatile uint32_t *uart = (void *) (KERNEL_VIRT_BASE + ARM64_UART);
+static void pl011_putc(int c)
 {
     if (c == '\n')
-        pi3_console_putc('\r');
+        pl011_putc('\r');
     while (uart[0x18 / 4] & (1u << 5))
         __asm__ volatile("yield");
     uart[0] = (unsigned char) c;
@@ -51,7 +61,7 @@ void cpu_console_write(const char *s, unsigned long n)
     while (__atomic_exchange_n(&console_write_lock, 1, __ATOMIC_ACQUIRE))
         __asm__ volatile("yield" ::: "memory");
     while (n--)
-        pi3_console_putc(*s++);
+        pl011_putc(*s++);
     __atomic_store_n(&console_write_lock, 0, __ATOMIC_RELEASE);
     cpu_irq_restore(flags);
 }
@@ -91,11 +101,11 @@ void startup_memory_unmap(void *p)
 }
 void init_raminfo(void)
 {
-    add_ram(0x1000, (paddr_t) CONFIG_PI3_RAM_SIZE_MB * 1024 * 1024 - 0x1000);
+    add_ram(ARM64_RAM_BASE + 0x1000, ARM64_RAM_SIZE - 0x1000);
 }
 void init_asinfo(unsigned mem)
 {
-    as_add(0x3f000000, 0x400fffff, AS_ATTR_DEV, "io", mem);
+    as_add(ARM64_IO_BASE, ARM64_IO_END - 1, AS_ATTR_DEV, "io", mem);
 }
 void init_clocks(void)
 {
@@ -120,12 +130,14 @@ void init_hwinfo(void)
 {
     unsigned bus = hwibus_add(HWI_ITEM_BUS_INTERNAL, 0);
     unsigned dev = hwidev_add("pl011", 0, bus);
-    hwitag_add_location(dev, 0x3f201000, 0x1000, 0, HWI_ADDRSPACE_MEMORY);
-    hwitag_add_irq(dev, 57);
+    hwitag_add_location(dev, ARM64_UART, 0x1000, 0, HWI_ADDRSPACE_MEMORY);
+    hwitag_add_irq(dev, ARM64_UART_IRQ);
+#ifndef CONFIG_ARM64_VIRT
     dev = hwidev_add("bcm2835-system-timer", 0, bus);
     hwitag_add_location(dev, 0x3f003000, 0x1000, 0, HWI_ADDRSPACE_MEMORY);
     hwitag_add_irq(dev,
                    3); /* compare 3; architectural timer handles scheduling */
+#endif
 }
 void init_qtime(void)
 {
@@ -135,7 +147,7 @@ void init_qtime(void)
     q->cycles_per_sec = kopt.timebase_freq;
     q->timer_rate = 1000000000UL / kopt.timebase_freq;
     q->timer_scale = -9;
-    q->intr = 5;
+    q->intr = ARM64_TIMER_IRQ;
     q->epoch = 1970;
     kprintf("init_qtime: cycles_per_sec=%lu timer_rate=%lu intr=%u\n",
             (unsigned long) q->cycles_per_sec, (unsigned long) q->timer_rate,
@@ -148,9 +160,13 @@ void init_traps(void)
 }
 void init_cpu(void)
 {
+#ifdef CONFIG_ARM64_VIRT
+    gic_init_cpu();
+#else
     unsigned cpu = get_cpunum();
     *(volatile uint32_t *) (KERNEL_VIRT_BASE + 0x40000040 + 4 * cpu) = 8;
     *(volatile uint32_t *) (KERNEL_VIRT_BASE + 0x40000050 + 4 * cpu) = 1;
+#endif
 }
 void cpu_interrupt_init(unsigned n)
 {
@@ -189,7 +205,7 @@ void startup_entry(paddr_t args)
     cpu_set_kernel_tp(&pcpu_array[0]);
     pcpu_array[0].pc_cpu = 0;
     init_traps();
-    kprintf("\nRTMux AArch64 Raspberry Pi 3B\n");
+    kprintf("\nRTMux " ARCH_MACHINE_STRING "\n");
     paddr_bits = 32;
     _argc = 1;
     _argv = boot_argv;
@@ -197,7 +213,7 @@ void startup_entry(paddr_t args)
     init_syspage_memory(ws_alloc(0x600), 0x600);
     read_boot_cmdline(args);
     set_syspage_cmdline(boot_command_line_orig);
-    set_syspage_board("qemu,raspi3b");
+    set_syspage_board(ARM64_BOARD);
     extern int hardware_init(int, char **, char **);
     hardware_init(1, boot_argv, NULL);
     boot_layout_check();

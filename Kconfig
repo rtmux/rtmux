@@ -6,7 +6,7 @@ choice
 config ARCH_RISCV
     bool "RISC-V RV64"
 config ARCH_AARCH64
-    bool "AArch64 Raspberry Pi 3B"
+    bool "AArch64"
 endchoice
 
 config SMP
