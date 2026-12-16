@@ -757,6 +757,16 @@ STUB_OVERRIDES = {
     ),
 }
 
+# An exit publishes its status before its unmap writes the child's MAP_SHARED
+# stores back (docs/shared-file-dirty-tracking.md, "Exit status and write-back").
+EXIT_BEFORE_WRITEBACK = (
+    "a call made while a child is exiting can return its status before the "
+    "exit has written back the child's stores through a tracked MAP_SHARED "
+    "file mapping; a parent already waiting is answered after that write-back, "
+    "whose failures are only logged. A child that needs its stores in the file "
+    "first calls msync(MS_SYNC) on the range and checks that it succeeded"
+)
+
 DESIGN_NOTES = {
     "pwrite": "a growing shared-memory write publishes EOF after its destination "
     "is mapped and the client bytes have been copied. Failed destination setup "
@@ -799,7 +809,10 @@ DESIGN_NOTES = {
     "signal() installs without SA_RESTART, so a caught signal interrupts a "
     "blocked call with EINTR",
     "sigprocmask": "signal masks retained for POSIX signal APIs",
-    "waitpid": "returns -1/EINTR for a caught signal (signals-test.c eintr_waitpid)",
+    "waitpid": "returns -1/EINTR for a caught signal (signals-test.c eintr_waitpid); "
+    + EXIT_BEFORE_WRITEBACK,
+    "wait": EXIT_BEFORE_WRITEBACK,
+    "waitid": EXIT_BEFORE_WRITEBACK,
     "pthread_cond_timedwait": "a caught signal is a spurious wakeup returning 0, never EINTR",
     "pthread_cond_wait": "a caught signal is a spurious wakeup returning 0, never EINTR (signals-test.c eintr_cond_wait)",
     "sem_timedwait": "returns -1/EINTR for a caught signal on unnamed semaphores",

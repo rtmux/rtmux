@@ -472,6 +472,23 @@ every `MAP` and `PROT`. `munmap()` and exit of a writable tracked mapping take
 one such call per 64 pages (1 GiB is 4096 of them, under the object's lock);
 an object that no writable mapping was ever made of is skipped whole.
 
+## Exit status and write-back
+
+An exit publishes the process's status at its start, before the unmap writes
+back what the process stored through its tracked shared file mappings (not
+`MAP_NOSYNCFILE` ones; `ProcessExitMark` in `servers/roottask/proc/exit.c`).
+So a `wait()`, `waitpid()` or `waitid()` that the parent calls while the child
+is between the two can return the status before those stores are in the file.
+A parent that was already blocked in the wait is answered only once the exit's
+write-back is over, when the exit wakes its waiters; a write that failed there
+is logged and not retried (above), so even then a store may be missing. Holding
+every wait until the write-back would let a file server that does not answer
+hold the parent too, since the writes have no time limit; the window is kept
+and documented instead. A child whose parent must find its stores in the file
+calls `msync(MS_SYNC)` on the range before it exits and checks that it
+succeeded: it then has written what the child stored before the call, up to the
+file's size.
+
 ## Not done, and why
 
 * A byte-accurate merge of a grown file into a page with stores in it, and
