@@ -806,8 +806,7 @@ static int sem_dir_service_read(ioserv_context_t *ctp,
     pthread_mutex_lock(&SemaphoreMutex);
     error = list_sem(
         ctp, OCB2SEM(ocb), &ocb->offset, (struct dirent *) msg,
-        min_uint((unsigned) msg->i.nbytes,
-                 (unsigned) (ctp->msg_max_size - (unsigned) ctp->offset)),
+        min_uint((unsigned) msg->i.nbytes, (unsigned) ioserv_msg_room(ctp)),
         xtra, &nbytes);
     pthread_mutex_unlock(&SemaphoreMutex);
     ocb->attr->atime = time(NULL);

@@ -46,8 +46,11 @@ static int zero_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
         return EBADF;
     }
     /* Find size and start of msg buffer */
-    size = (ctp->msg_max_size - (unsigned) ctp->offset) -
-           (unsigned) sizeof(msg->i);
+    if (ioserv_msg_room(ctp) < sizeof(msg->i))
+        return EMSGSIZE;
+    size = (unsigned) (ioserv_msg_room(ctp) - sizeof(msg->i));
+    if (!size && msg->i.nbytes)
+        return EMSGSIZE;
     buff = (char *) (&msg->i + 1);
 
     /* Start writing zeros to client */
