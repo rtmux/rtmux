@@ -188,6 +188,41 @@ static bool user_fault_stale(uintptr_t va, unsigned ec, uint64_t esr)
     return true;
 }
 
+static void peripheral_interrupt(unsigned vector)
+{
+    int level = get_interrupt_level(NULL, vector);
+    if (level < 0)
+        return;
+    intr_level_t *ilp = &interrupt_level[level];
+
+    /* A level remains masked until its owner clears the device and
+     * explicitly unmasks it.
+     */
+    intr_context_mark(get_cpunum(), get_pcpu()->pc_intr_depth, level, NULL);
+    interrupt_t *head =
+        interrupt_mask_claim((unsigned) level, (int) (vector - 32));
+    CRASHCHECK(intr_get());
+    for (interrupt_t *itp = head; itp; itp = itp->next) {
+        itp->fire_count++;
+        _TRACE_IRQ_CLAIM(ilp, itp);
+        CRASHCHECK(intr_get());
+        if (itp->kind == INTR_KIND_THREAD && itp->thread) {
+            thread_t *target = itp->thread;
+            intr_context_mark(get_cpunum(), get_pcpu()->pc_intr_depth, level,
+                              target);
+            inject_irq_target_stall(itp, target);
+            interrupt_ist_wake(target, get_active_thread(get_cpunum()),
+                               itp->flags & RTMUX_INTR_FLAGS_PROCESS);
+            intr_context_mark(get_cpunum(), get_pcpu()->pc_intr_depth, level,
+                              NULL);
+        } else if (itp->kind == INTR_KIND_EVENT) {
+            sigevent_deliver_inline(&itp->event, itp->thread, itp->nresv);
+        }
+        if (itp->thread)
+            inject_irq_dispatch_stall(itp->thread->process);
+    }
+}
+
 static void peripheral_interrupts(void)
 {
     volatile uint32_t *ic = (void *) (KERNEL_VIRT_BASE + 0x3f00b200);
@@ -197,39 +232,7 @@ static void peripheral_interrupts(void)
             unsigned bit = (unsigned) __builtin_ctz(pending[bank]);
             pending[bank] &= pending[bank] - 1;
             unsigned vector = 32 + bank * 32 + bit;
-            int level = get_interrupt_level(NULL, vector);
-            if (level < 0)
-                continue;
-            intr_level_t *ilp = &interrupt_level[level];
-
-            /* A level remains masked until its owner clears the device and
-             * explicitly unmasks it; BCM2835 has no PLIC claim/complete.
-             */
-            intr_context_mark(get_cpunum(), get_pcpu()->pc_intr_depth, level,
-                              NULL);
-            interrupt_t *head =
-                interrupt_mask_claim((unsigned) level, (int) (bank * 32 + bit));
-            CRASHCHECK(intr_get());
-            for (interrupt_t *itp = head; itp; itp = itp->next) {
-                itp->fire_count++;
-                _TRACE_IRQ_CLAIM(ilp, itp);
-                CRASHCHECK(intr_get());
-                if (itp->kind == INTR_KIND_THREAD && itp->thread) {
-                    thread_t *target = itp->thread;
-                    intr_context_mark(get_cpunum(), get_pcpu()->pc_intr_depth,
-                                      level, target);
-                    inject_irq_target_stall(itp, target);
-                    interrupt_ist_wake(target, get_active_thread(get_cpunum()),
-                                       itp->flags & RTMUX_INTR_FLAGS_PROCESS);
-                    intr_context_mark(get_cpunum(), get_pcpu()->pc_intr_depth,
-                                      level, NULL);
-                } else if (itp->kind == INTR_KIND_EVENT) {
-                    sigevent_deliver_inline(&itp->event, itp->thread,
-                                            itp->nresv);
-                }
-                if (itp->thread)
-                    inject_irq_dispatch_stall(itp->thread->process);
-            }
+            peripheral_interrupt(vector);
         }
     }
 }
