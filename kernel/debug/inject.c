@@ -2204,7 +2204,7 @@ INJECT_PRP_HOOK(inject_attach_publish_window,
 void inject_event_copied_window(const process_t *prp)
 {
     if (inject_stall_until(STALL_EVENT_COPIED, prp, NULL, NULL))
-        sfence_vma();
+        cpu_tlb_flush();
 }
 
 /* Connect detach claimed its slot, and after each thread it wakes. Preempt
