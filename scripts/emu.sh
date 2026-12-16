@@ -273,8 +273,20 @@ fi
 
 # For SMP controls, also look for: smp_dispatch_enabled
 
-# If the initramfs file exists, use it
-[[ -e $INITRD ]] && add_qemu_opts -initrd "$INITRD"
+# If the initramfs file exists, use it. EMU_INITRD_ADDR=<pa> loads it there with
+# QEMU's generic loader instead of -initrd, for a -dtb in EMU_QEMU_OPTS whose
+# /chosen names it: QEMU 8.2's -initrd writes linux,initrd-start and -end as
+# 32-bit cells, which cannot name an initramfs above 4 GiB. QEMU 9.1 writes
+# 64-bit values (commit 039003995047), so this can go once CI runs 9.1 or later.
+if [[ -n "${EMU_INITRD_ADDR:-}" ]]; then
+    if [[ ! -s $INITRD ]]; then
+        echo "EMU_INITRD_ADDR is set but $INITRD is missing or empty" >&2
+        exit 1
+    fi
+    add_qemu_opts -device "loader,file=${INITRD//,/,,},addr=$EMU_INITRD_ADDR,force-raw=on"
+elif [[ -e $INITRD ]]; then
+    add_qemu_opts -initrd "$INITRD"
+fi
 
 # A guest test whose bound only an instruction-count clock can resolve reads
 # rtmux.icount= from /sys/cmdline (see EMU_ICOUNT below).

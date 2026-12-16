@@ -222,8 +222,10 @@ jobs:
           # crash storm's heartbeat-gap bound and the two-tree version-skew build.
           - name: irq-modes
             run: make check-irq-modes
+            packages: device-tree-compiler # the DTB fixture modes need dtc
           - name: smp-bringup
             run: make check-smp-bringup
+            packages: device-tree-compiler # smp-sparse-harts needs dtc
           - name: spawn-storm-200
             run: CPUS=4 ./scripts/qemu-regress.sh --mode spawn-storm --procs 200 --timeout 900
           - name: crash-storm
@@ -261,6 +263,7 @@ jobs:
             experimental: true
           - name: guest-misc
             run: make check-guest-misc
+            packages: device-tree-compiler # boot-reserve's aligned case needs dtc
             experimental: true
           - name: hart-watchdog
             run: make check-hart-watchdog
@@ -287,6 +290,7 @@ jobs:
       - uses: ./.github/actions/setup-rtmux
         with:
           formal: ${{ matrix.formal || 'false' }}
+          packages: ${{ matrix.packages || '' }}
       - run: make defconfig
       - name: ${{ matrix.name }}
         run: ${{ matrix.run }}
