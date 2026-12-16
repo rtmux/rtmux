@@ -1333,7 +1333,7 @@ check-quick: check-soak-checker check-sh-test-ops check-client-info
 
 # Native RTMux kernel + roottask + dynamically linked userland on AArch64 QEMU.
 .PHONY: pi3 qemu-pi3 check-pi3 check-pi3-coverage check-pi3-profiles
-.PHONY: arm64-virt qemu-arm64-virt check-arm64-virt
+.PHONY: arm64-virt qemu-arm64-virt check-arm64-virt check-arm64-virt-coverage
 ifeq ($(CONFIG_ARM64_VIRT),y)
 AARCH64_BOARD := arm64-virt
 else ifeq ($(ARCH),aarch64)
@@ -1353,6 +1353,8 @@ check-pi3: pi3
 check-arm64-virt: arm64-virt
 check-pi3 check-arm64-virt:
 	$(Q)python3 scripts/run-pi3.py --check --out "$(OUT)"
+check-arm64-virt-coverage: arm64-virt
+	$(Q)python3 scripts/check-pi3-coverage.py --out "$(OUT)" --virt
 check-pi3-coverage: pi3
 	$(Q)python3 tests/arch/aarch64/test-coverage-runner.py
 	$(Q)python3 scripts/check-pi3-coverage.py --out "$(OUT)" $(ARGS)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the shared native RISC-V regression contracts on QEMU Raspberry Pi 3B."""
+"""Run the shared native RISC-V regression contracts on AArch64 QEMU."""
 import argparse
 import hashlib
 import importlib.util
@@ -16,6 +16,8 @@ spec.loader.exec_module(runner)
 SUITES = ('timers', 'sync', 'printf', 'setjmp', 'signals', 'notifications',
           'capgate', 'trace-negative', 'user-ptr-negative', 'vfs',
           'posix-options', 'gauges')
+COVERAGE_CONFIG = {b'CONFIG_ARCH_AARCH64=y', b'CONFIG_PROCESSORS_MAX=4',
+                   b'CONFIG_INSTRUMENTATION=y', b'CONFIG_DEBUG_INJECT=y'}
 TRACE_PROBES = ('trace-ring', 'syscall-trace', 'irq-trace-latency')
 
 def probe(name, line, *expected, timeout=180, allow_skips=False):
@@ -89,11 +91,25 @@ def native_probes():
         probe('shell-after-pressure', 'echo coverage_shell_alive', '\ncoverage_shell_alive\r\n'),
     ]
 
+def check_virt(out, qemu):
+    # virt has a PL011 SPI but no BCM2835 compare timer. Drive a real
+    # peripheral IRQ through the serial driver on a separate MTTCG boot.
+    evidence = out / 'arm64-virt-coverage'
+    native = runner.command(out, qemu, icount='')
+    runner.check(native, evidence / 'serial', 30, [serial_probe()])
+    shift = os.environ.get('EMU_ICOUNT') or '1'
+    suite = runner.command(out, qemu, icount=shift)
+    cmdline = probe('icount', '/bin/cat /sys/cmdline', f'rtmux.icount={shift}')
+    runner.check(suite, evidence / 'suite', 30, [cmdline, conformance()])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, default=Path('build'))
     parser.add_argument('--qemu', default=os.environ.get('QEMU_AARCH64', 'qemu-system-aarch64'))
-    parser.add_argument('--repeat', type=int, default=3)
+    parser.add_argument('--virt', action='store_true',
+                        help='Check PL011 interrupts and syscall conformance on QEMU virt')
+    parser.add_argument('--repeat', type=int)
     parser.add_argument('--suite-only', action='store_true',
                         help='Run conformance only, for the POSIX profile matrix')
     parser.add_argument('--probes-only', action='store_true',
@@ -101,11 +117,22 @@ def main():
     parser.add_argument('--syslog-wrap', action='store_true',
                         help='Run the shared 4 KiB log-ring wrap/overflow fixture')
     args = parser.parse_args()
+    out = args.out.resolve()
+    if args.virt:
+        if args.repeat is not None or args.probes_only or args.suite_only or args.syslog_wrap:
+            parser.error('--virt runs the serial and conformance checks together')
+        config = (out / 'build.config').read_bytes().splitlines()
+        if (not COVERAGE_CONFIG.issubset(config) or b'CONFIG_LKL_SERVERS=y' in config
+                or b'CONFIG_ARM64_VIRT=y' not in config):
+            parser.error('Build with configs/arm64_virt_coverage_defconfig')
+        check_virt(out, args.qemu)
+        return 0
+    if args.repeat is None:
+        args.repeat = 3
     if args.repeat < 1:
         parser.error('--repeat must be positive')
     if sum((args.suite_only, args.probes_only, args.syslog_wrap)) > 1:
         parser.error('--suite-only, --probes-only and --syslog-wrap are mutually exclusive')
-    out = args.out.resolve()
     evidence = out / 'pi3-coverage'
     evidence.mkdir(parents=True, exist_ok=True)
     report = {'status': 'FAIL', 'scope': 'native RTMux on QEMU raspi3b',
@@ -119,9 +146,8 @@ def main():
               'upstream_quarantines': []}
     try:
         config = (out / 'build.config').read_bytes()
-        required = (b'CONFIG_ARCH_AARCH64=y', b'CONFIG_PROCESSORS_MAX=4',
-                    b'CONFIG_INSTRUMENTATION=y', b'CONFIG_DEBUG_INJECT=y')
-        if any(line not in config.splitlines() for line in required) or b'CONFIG_LKL_SERVERS=y' in config:
+        if (not COVERAGE_CONFIG.issubset(config.splitlines()) or b'CONFIG_LKL_SERVERS=y' in config
+                or b'CONFIG_ARM64_VIRT=y' in config.splitlines()):
             raise RuntimeError('Build with configs/pi3_coverage_defconfig; coverage requires IRQ tracing and fault injection, without Linux domains')
         if args.syslog_wrap and b'CONFIG_ROOTTASK_SYSLOG_SIZE=4096' not in config.splitlines():
             raise RuntimeError('--syslog-wrap requires CONFIG_ROOTTASK_SYSLOG_SIZE=4096')
