@@ -596,7 +596,8 @@ static int timed_send_child(pid_t server, int chid)
 
     if (c < 0)
         return EXIT_FAILURE;
-    (void) __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL, &ns, NULL);
+    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_REPLY, NULL, &ns, NULL) == -1)
+        return EXIT_FAILURE;
     (void) msg_send(c, out, sizeof out, in, sizeof in);
     return EXIT_SUCCESS;
 }
@@ -977,10 +978,11 @@ static void test_timed_send_kill(int fd, int unblock)
         waited += KS_POLL_MS;
     }
     check(atomic_load(&held) != 0, "timed-send child reached the server", "no message arrived");
-    if (pid > 0)
-        (void) kill(pid, SIGKILL);
-    check(pid > 0 && waitpid_bounded(pid, &status) == pid, "timed-send child reaped",
-          "child was not reaped after SIGKILL");
+    if (pid > 0 && kill(pid, SIGKILL) != 0)
+        test_fail("timed-send kill", strerror(errno));
+    check(pid > 0 && waitpid_bounded(pid, &status) == pid &&
+              WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+          "timed-send child reaped", "child was not reaped as SIGKILLed");
     atomic_store(&sv.stop, 1);
     if (!atomic_load(&held)) {
         (void) channel_destroy(chid);
