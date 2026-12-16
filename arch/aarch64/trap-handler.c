@@ -437,9 +437,23 @@ void aarch64_exception(CPU_REGISTERS *r, unsigned irq)
         }
         kernel_exit();
     }
-    if ((ec == 0x20 || ec == 0x21 || ec == 0x24 || ec == 0x25) &&
-        user_fault_stale(far, ec, esr))
+    unsigned fsc = esr & 0x3f;
+    bool past_end = false;
+    if (user && (ec == 0x20 || ec == 0x24)) {
+        /* Break-before-make clears a live PTE under as_slock. Wait for the
+         * replacement before deciding to signal an EL0 fault. An EL1 copy
+         * fault can already hold a kernel lock and must not take this path.
+         */
+        unsigned long flags = kspinlock_lock_irqsave(&as_slock);
+        bool retry = user_fault_stale(far, ec, esr);
+        if (!retry && fsc >= 0x04 && fsc <= 0x07 && far < MAXVA)
+            past_end = pte_walk_past_end(PA_TO_VA(cpu_page_table_root()), far);
+        kspinlock_unlock_irqrestore(&as_slock, flags);
+        if (retry)
+            return;
+    } else if (ec == 0x25 && user_fault_stale(far, ec, esr)) {
         return;
+    }
     if (!user && (ec == 0x25 || ec == 0x21) && far < KERNEL_VIRT_BASE) {
         const struct fault_handlers *fh = pcpu_array[cpu].pc_xfer_handlers;
         if (fh && fh->fault)
@@ -449,7 +463,6 @@ void aarch64_exception(CPU_REGISTERS *r, unsigned irq)
         KPRINTF_RATELIMITED(
             "AArch64 user fault pid=%d tid=%u pc=%lx far=%lx esr=%lx\n",
             act->process->pid, act->tid, r->pc, far, esr);
-        unsigned fsc = esr & 0x3f;
         int sig, code, fault;
 
         switch (ec) {
@@ -459,8 +472,7 @@ void aarch64_exception(CPU_REGISTERS *r, unsigned irq)
                 sig = SIGBUS;
                 code = BUS_ADRALN;
                 fault = FLTACCESS;
-            } else if (fsc >= 0x04 && fsc <= 0x07 && far < MAXVA &&
-                       pte_walk_past_end(PA_TO_VA(cpu_page_table_root()), far)) {
+            } else if (past_end) {
                 sig = SIGBUS;
                 code = BUS_ADRERR;
                 fault = FLTPAGE;
