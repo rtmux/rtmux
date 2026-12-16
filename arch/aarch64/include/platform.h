@@ -9,7 +9,14 @@
 #endif
 #define _FILE_OFFSET_BITS 64
 #define _PADDR_BITS 64
+#ifdef KERNEL_INTERNAL
+#include <generated/autoconf.h>
+#endif
+#ifdef CONFIG_ARM64_VIRT
+#define ARCH_MACHINE_STRING "AArch64 QEMU virt"
+#else
 #define ARCH_MACHINE_STRING "AArch64 Raspberry Pi 3B"
+#endif
 #define __JMPBUFSIZE 48
 typedef unsigned long __jmpbufalign;
 int cpuid(void);

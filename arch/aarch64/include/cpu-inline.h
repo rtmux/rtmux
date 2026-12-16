@@ -3,6 +3,9 @@
 #define RTMUX_AARCH64_CPU_INLINE_H
 #include <stdint.h>
 #include <sys/spinlock.h>
+#ifdef KERNEL_INTERNAL
+#include <arch/aarch64-board.h>
+#endif
 static inline void __cpu_membarrier(void)
 {
     __asm__ volatile("dmb ish" ::: "memory");
@@ -86,13 +89,16 @@ static inline void cpu_icache_sync(void)
 {
     __asm__ volatile("dsb ish; ic ialluis; dsb ish; isb" ::: "memory");
 }
+#ifdef KERNEL_INTERNAL
 static inline void chk_kernel_sp(uintptr_t sp, const char *site)
 {
-    if (sp < 0xffffffc000080000UL || sp >= 0xffffffc03c000000UL) {
+    uintptr_t base = CONFIG_PAGE_OFFSET + ARM64_RAM_BASE;
+    if (sp < base + 0x80000 || sp >= base + ARM64_RAM_SIZE) {
         extern void crash_halt(const char *, ...) __attribute__((noreturn));
         crash_halt("invalid kernel SP %lx at %s", sp, site);
     }
 }
+#endif
 static inline void intrspin_acquire(struct intrspin *s)
 {
     while (__atomic_exchange_n(&s->value, 1, __ATOMIC_ACQUIRE))

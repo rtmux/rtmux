@@ -2,6 +2,10 @@
 #include <core/globals.h>
 #include <stdatomic.h>
 #include <options.h>
+#include <aarch64-board.h>
+#ifdef CONFIG_ARM64_VIRT
+#include <gicv2.h>
+#endif
 extern _Atomic int timer_drain_busy;
 extern void aarch64_restore(CPU_REGISTERS *, uintptr_t)
     __attribute__((noreturn));
@@ -50,10 +54,23 @@ uint64_t smp_start_tick[PROCESSORS_MAX];
 
 long cpu_start_hart(unsigned cpu, uintptr_t start)
 {
+#ifdef CONFIG_ARM64_VIRT
+    /* PSCI CPU_ON takes an MPIDR and the physical secondary entry. */
+    register uint64_t x0 __asm__("x0") = 0xc4000003;
+    register uint64_t x1 __asm__("x1") = cpu;
+    register uint64_t x2 __asm__("x2") = start;
+    register uint64_t x3 __asm__("x3") = 0;
+    __asm__ volatile("dsb sy; hvc #0"
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+                     :
+                     : "memory", "cc");
+    return (long) x0;
+#else
     volatile uint64_t *release = (void *) (KERNEL_VIRT_BASE + 0xd8 + cpu * 8);
     *release = start;
     __asm__ volatile("dc cvac,%0; dsb sy; sev" ::"r"(release) : "memory");
     return 0;
+#endif
 }
 
 unsigned cpu_start_others(uintptr_t start)
@@ -77,10 +94,14 @@ unsigned cpu_start_others(uintptr_t start)
     }
     return 0;
 }
-static void pi3_send_ipi(unsigned cpu)
+static void aarch64_send_ipi(unsigned cpu)
 {
     __asm__ volatile("dsb ishst" ::: "memory");
+#ifdef CONFIG_ARM64_VIRT
+    GICD(GICD_SGIR) = (1U << (16 + cpu)) | GIC_IPI;
+#else
     *(volatile uint32_t *) (KERNEL_VIRT_BASE + 0x40000080 + cpu * 16) = 1;
+#endif
 }
 
 void send_ipi(unsigned cpu, int cmd)
@@ -99,14 +120,14 @@ void send_ipi(unsigned cpu, int cmd)
         get_pcpu()->pc_ipi_defer |= 1ULL << cpu;
         return;
     }
-    pi3_send_ipi(cpu);
+    aarch64_send_ipi(cpu);
 }
 
 void send_ipi_deferred(uint64_t cpus)
 {
     for (unsigned cpu = 0; cpus; cpu++, cpus >>= 1)
         if (cpus & 1)
-            pi3_send_ipi(cpu);
+            aarch64_send_ipi(cpu);
 }
 
 _Atomic uint64_t icache_remote_syncs;
@@ -172,10 +193,7 @@ void cpu_intr_attach(interrupt_t *itp, thread_t *thp)
 {
     (void) thp;
 
-    /* BCM2836 has one route for the entire BCM2835 peripheral controller. Keep
-     * every peripheral IST on CPU0, rather than silently moving other devices
-     * when a new driver attaches on a different CPU.
-     */
+    /* Both boards route peripheral interrupts to CPU0. */
     if (interrupt_level[itp->level].info->vector_base == 32)
         itp->owner_hart = 0;
 }
@@ -184,7 +202,7 @@ int aarch64_console_irq_owned(void)
 {
     if (!interrupt_level)
         return 0;
-    int level = get_interrupt_level(NULL, 32 + 57);
+    int level = get_interrupt_level(NULL, 32 + ARM64_UART_IRQ);
 
     /* Only test the head for presence, without dereferencing it. Detachment
      * releases console input back to the boot console after the last owner.
