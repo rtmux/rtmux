@@ -1164,13 +1164,13 @@ void leak_suite_delta(int lap, const char *suite)
         return;
     }
 
-    /* Sample system-wide free physical bytes, roottask's heap and this
-     * process's live malloc payload at the same suite boundary. A change
-     * in free physical bytes identifies the interval but leaves ownership
-     * unknown. In the focused RV64 run, retained setenv strings accounted
-     * for 464 bytes per warmed lap (time 248, strftime 112, getopt 24,
-     * VFS 80). One full-suite lap retained another 8 bytes during VFS,
-     * making 472 bytes the largest step observed after lap 3.
+    /* Sample system-wide free physical bytes, roottask's heap, the kernel
+     * heap and this process's live malloc payload at the same suite
+     * boundary. A change in free physical bytes identifies the interval but
+     * leaves ownership unknown. In the focused RV64 run, retained setenv
+     * strings accounted for 464 bytes per warmed lap (time 248, strftime
+     * 112, getopt 24, VFS 80). One full-suite lap retained another 8 bytes
+     * during VFS, making 472 bytes the largest step observed after lap 3.
      * Live malloc growth from the end of lap 3 to the end of lap 10 is
      * allowed up to 4 KiB. See docs/kstats.md for measurements and
      * attribution.
@@ -1179,9 +1179,10 @@ void leak_suite_delta(int lap, const char *suite)
         ms.bytes_in_use = 0;
     printf(
         "lap=%d suite=%s pa.free_bytes=%ld roottask.heap_used=%ld "
-        "heap.bytes_in_use=%llu\n",
+        "heap.bytes_in_use=%llu kheap.used_bytes=%ld\n",
         lap, suite, kstats_get(snap, "pa.free_bytes"),
-        kstats_get(snap, "roottask.heap_used"), ms.bytes_in_use);
+        kstats_get(snap, "roottask.heap_used"), ms.bytes_in_use,
+        kstats_get(snap, "kheap.used_bytes"));
     if (have_before) {
         int same_names = n == before_n;
 
