@@ -2,6 +2,10 @@
 #include <core/globals.h>
 #include <stdatomic.h>
 #include <options.h>
+#include <aarch64-board.h>
+#ifdef CONFIG_ARM64_VIRT
+#include <gicv2.h>
+#endif
 #include <pte-walk.h>
 #include <page-refresh.h>
 #include <rt-heap.h>
@@ -243,6 +247,7 @@ static void peripheral_interrupt(unsigned vector)
     }
 }
 
+#ifndef CONFIG_ARM64_VIRT
 static void peripheral_interrupts(void)
 {
     volatile uint32_t *ic = (void *) (KERNEL_VIRT_BASE + 0x3f00b200);
@@ -256,6 +261,7 @@ static void peripheral_interrupts(void)
         }
     }
 }
+#endif
 
 void aarch64_exception(CPU_REGISTERS *r, unsigned irq)
 {
@@ -282,6 +288,11 @@ void aarch64_exception(CPU_REGISTERS *r, unsigned irq)
 #if defined(CONFIG_INSTRUMENTATION)
         irqoff_open(LOCK_CLASS_INTREVENT);
 #endif
+#ifdef CONFIG_ARM64_VIRT
+        uint32_t ack = GICC(GICC_IAR);
+        unsigned id = ack & 0x3ff;
+        bool timer = id == ARM64_TIMER_IRQ;
+#else
         uint32_t source =
             *(volatile uint32_t *) (KERNEL_VIRT_BASE + 0x40000060 + cpu * 4);
         if (source & 16) {
@@ -289,6 +300,8 @@ void aarch64_exception(CPU_REGISTERS *r, unsigned irq)
                 ~0U;
             __asm__ volatile("dsb sy" ::: "memory");
         }
+        bool timer = source & 8;
+#endif
         unsigned cmds = atomic_exchange_explicit(&pcpu_array[cpu].pc_ipicmds, 0,
                                                  memory_order_acquire);
         if (cmds)
@@ -339,7 +352,7 @@ void aarch64_exception(CPU_REGISTERS *r, unsigned irq)
                                          RTMUX_ATF_SMP_RESCHED,
                                          memory_order_release);
         }
-        if (source & 8) {
+        if (timer) {
             extern _Atomic uint64_t stimer_intr_count[];
             atomic_fetch_add_explicit(&stimer_intr_count[cpu], 1,
                                       memory_order_relaxed);
@@ -359,10 +372,22 @@ void aarch64_exception(CPU_REGISTERS *r, unsigned irq)
                 }
             }
         }
+#ifdef CONFIG_ARM64_VIRT
+        if (id >= GIC_SPI_BASE && id < GIC_SPURIOUS) {
+            interrupt_disable();
+            peripheral_interrupt(id);
+        }
+        /* Complete the full token, including the sender of an SGI. */
+        if (id < GIC_SPURIOUS) {
+            __asm__ volatile("dsb sy" ::: "memory");
+            GICC(GICC_EOIR) = ack;
+        }
+#else
         if (source & (1U << 8)) {
             interrupt_disable();
             peripheral_interrupts();
         }
+#endif
         CRASHCHECK(intr_get());
 #if defined(CONFIG_INSTRUMENTATION)
         irqoff_close();

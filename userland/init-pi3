@@ -1,5 +1,5 @@
 #!/bin/sh
-# Standalone Pi 3 boot: CPIO root, native RTMux services and PL011 /dev/text.
+# Standalone AArch64 boot: CPIO root, native RTMux services and PL011 /dev/text.
 PATH=/bin:/sbin
 export PATH
 /sbin/logger
@@ -14,7 +14,11 @@ waitfor /dev/pipe 5
 RTMUX_TEST_BLOCK_WHOLE=/dev/ram0
 RTMUX_TEST_BLOCK_PART=/dev/ram1
 export RTMUX_TEST_BLOCK_WHOLE RTMUX_TEST_BLOCK_PART
-echo "RTMux Pi 3: native services ready"
+read board < /sys/board
+case "$board" in
+    qemu,virt) echo "RTMux virt: native services ready" ;;
+    *) echo "RTMux Pi 3: native services ready" ;;
+esac
 # Keep init as the parent so a logged-out shell can be restarted.
 while true; do
     /bin/sh -i

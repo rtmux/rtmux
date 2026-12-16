@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot native RTMux on QEMU raspi3b, optionally verify the real serial shell."""
+"""Boot native RTMux on QEMU raspi3b or virt, optionally verify the real serial shell."""
 import argparse
 import json
 import hashlib
@@ -12,15 +12,25 @@ import sys
 import time
 
 
+def is_virt(out):
+    return 'CONFIG_ARM64_VIRT=y' in (out / 'build.config').read_text().splitlines()
+
+
 def command(out, qemu, icount=None):
     kernel = out / 'arch/aarch64/rtmux-kernel.bin'
     archive = out / 'initramfs.cpio'
     for path in (kernel, archive):
         if not path.is_file():
-            raise RuntimeError(f'Missing {path}; build with make pi3 first')
-    cmd = [qemu, '-M', 'raspi3b', '-display', 'none', '-monitor', 'none',
-            '-serial', 'stdio', '-kernel', str(kernel),
-            '-device', f'loader,file={archive},addr=0x08000000']
+            raise RuntimeError(f'Missing {path}; build the AArch64 image first')
+    if is_virt(out):
+        machine = ['virt,gic-version=2', '-cpu', 'cortex-a53', '-smp', '4', '-m', '256M']
+        address = '0x44000000'
+    else:
+        machine = ['raspi3b']
+        address = '0x08000000'
+    cmd = [qemu, '-M', *machine, '-display', 'none', '-monitor', 'none',
+           '-serial', 'stdio', '-kernel', str(kernel),
+           '-device', f'loader,file={archive},addr={address}']
     shift = os.environ.get('EMU_ICOUNT') if icount is None else icount
     if shift:
         if not re.fullmatch(r'[0-9]+', shift) or int(shift) > 10:
@@ -97,6 +107,9 @@ def serial_bytes(output, sent):
 def check(cmd, out, timeout, commands=None, failure_hook=None):
     out.mkdir(parents=True, exist_ok=True)
     log = bytearray()
+    machine = cmd[cmd.index('-M') + 1].split(',')[0]
+    board = f'qemu,{machine}'
+    ready = b'RTMux virt: native services ready' if machine == 'virt' else b'RTMux Pi 3: native services ready'
     results = []
     report = {'command': cmd, 'checks': results, 'status': 'FAIL'}
     kernel = Path(cmd[cmd.index('-kernel') + 1])
@@ -175,8 +188,7 @@ def check(cmd, out, timeout, commands=None, failure_hook=None):
 
     try:
         receive(rb'\n# ')
-        for marker in (b'RTMux User-Mode Roottask starting', b'4 harts online',
-                       b'RTMux Pi 3: native services ready'):
+        for marker in (b'RTMux User-Mode Roottask starting', b'4 harts online', ready):
             if marker not in log:
                 raise RuntimeError(f'Missing boot milestone {marker!r}')
         results.append({'name': 'kernel-roottask-shell-four-cpus', 'status': 'PASS'})
@@ -190,7 +202,7 @@ def check(cmd, out, timeout, commands=None, failure_hook=None):
             report['status'] = 'PASS'
             return report
         step('root-filesystem', '/bin/ls /', ('boot', 'lib', 'sbin', 'proc'))
-        step('board', '/bin/cat /sys/board', ('qemu,raspi3b',))
+        step('board', '/bin/cat /sys/board', (board,))
         step('processes', '/bin/ps', ('logger', 'pipe', 'sh'))
         step('pipeline', 'echo native_pipe_ok | /bin/cat', ('\nnative_pipe_ok\r\n',))
         step('timer', 'sleep 1')
@@ -199,7 +211,7 @@ def check(cmd, out, timeout, commands=None, failure_hook=None):
         step('shell-status', 'false', status=1)
         step('shell-still-alive', 'echo native_shell_verified', ('\nnative_shell_verified\r\n',))
         report['status'] = 'PASS'
-        print(f'Pi3 native RTMux: PASS ({len(results)} checks)', flush=True)
+        print(f'{board} native RTMux: PASS ({len(results)} checks)', flush=True)
     except (RuntimeError, OSError) as exc:
         report['error'] = str(exc)
         if failure_hook is not None:
@@ -232,11 +244,12 @@ def main():
     try:
         cmd = command(args.out.resolve(), args.qemu)
         if args.check or args.command:
-            check(cmd, args.out / 'pi3-check', args.timeout, args.command)
+            name = 'arm64-virt-check' if is_virt(args.out) else 'pi3-check'
+            check(cmd, args.out / name, args.timeout, args.command)
             return 0
         return subprocess.call(cmd)
     except (RuntimeError, OSError) as exc:
-        print(f'Pi3: FAIL: {exc}', file=sys.stderr)
+        print(f'AArch64: FAIL: {exc}', file=sys.stderr)
         return 1
 
 

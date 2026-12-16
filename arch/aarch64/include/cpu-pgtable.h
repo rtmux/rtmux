@@ -15,6 +15,7 @@
 #define _AARCH64_CPU_PGTABLE_H
 
 #include <paging.h>
+#include <aarch64-board.h>
 
 /* Allocate a fresh root page table (zeroed 4KB page) */
 pagetable_t cpu_pgdir_create(void);
@@ -31,12 +32,13 @@ void cpu_pgtable_page_release(void *va, unsigned kind);
 /* RAM is normal memory; peripheral mappings use the Device attribute. */
 static inline int cpu_pte_attr(paddr_t pa, paddr_t len, uint64_t *attr)
 {
-    if (len && pa < 0x3f000000UL && len <= 0x3f000000UL - pa) {
+    paddr_t offset = pa - ARM64_RAM_BASE;
+    if (len && offset < ARM64_RAM_SIZE && len <= ARM64_RAM_SIZE - offset) {
         *attr = 1UL << 2;
         return 0;
     }
-    if (len && pa >= 0x3f000000UL && pa < 0x40100000UL &&
-        len <= 0x40100000UL - pa) {
+    if (len && pa >= ARM64_IO_BASE && pa < ARM64_IO_END &&
+        len <= ARM64_IO_END - pa) {
         *attr = 0;
         return 0;
     }
