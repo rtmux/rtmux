@@ -266,10 +266,11 @@ budget), `crit.episodes` (runs of wakes over half the budget) and
 what the sample cost.
 
 Beside the census the log carries, from the workload, `lap=N suite=S
-pa.free_bytes=.. roottask.heap_used=.. heap.bytes_in_use=..` after each suite
-and `lap=N heap bytes_in_use=B bytes_peak=P morecore=M` at each lap's end (the
-suite process's own allocator, `<sys/mallocstats.h>`), and the `loader-share window begin|end
-failures=N` lines around the vfs cases that make spawns fail for want of a
+pa.free_bytes=.. roottask.heap_used=.. heap.bytes_in_use=..
+kheap.used_bytes=..` after each suite (the last locates the suite whose kernel
+heap changed) and `lap=N heap bytes_in_use=B bytes_peak=P morecore=M` at each
+lap's end (the suite process's own allocator, `<sys/mallocstats.h>`), and the
+`loader-share window begin|end failures=N` lines around the vfs cases that make spawns fail for want of a
 loader context on purpose; and, from the critical task when it stops, `soak
 critical: lateness p50_ns=.. p99_ns=.. p999_ns=.. max_ns=.. late_run_periods=..
 late_run_t_ms=..`: the percentiles as the upper edge of a 12.5 %-wide bucket,
@@ -341,7 +342,7 @@ failures between the first sample and the last are the sum of the windows'.
 | `pa.free_bytes` | lapend | - | - | - | - | - | -150000 | falls 49152 to 53248 bytes a lap (73728 once, in an earlier run) |
 | `heap.bytes_in_use` | lapend | - | - | - | - | - | 180000 | the suite process's own heap, rising 88008 to 88072 bytes a lap |
 | `pa.largest_free_run` | level | 5 | - | 68000000 | 0 | 0 | - | 122605568 but in a census inside kill-busy's 64 MiB MAP (8 of 1754 samples, one a lap): 67108864 less; slopes 0/h. The band passes that dip and no more; a fragmentation that stays for a rolling window's samples, however small, tilts the fits, which the dips cannot |
-| `kheap.used_bytes` | level | 5 | - | 1400000 | 410000 | 1200000 | 7600 | median 6789960, max deviation 571832; 76585/h, 407986/h, 3794 a lap |
+| `kheap.used_bytes` | level | 5 | - | 1400000 | 410000 | 1200000 | 19000 | median 6789960, max deviation 571832; 76585/h, 407986/h, 3794 a lap at first; later 8-lap proxies read 5400 to 9500 a lap (see Lap, under the tolerance rules) |
 | `kheap.rt_allocs` | level | 5 | first | 0 | - | - | - | 0 in every sample: the FP save area and the timeout timer come with each thread (before, four 288-byte first-FP-use trap allocations a boot, ctx=trap call=52), and the suite's `--notification-flood`, whose foreign sends grew the notification pool by about 28 souls a lap while its floor was 64, is an allowed exception (before, those counted, ctx=ipc call=20) |
 | `kheap.rt_allocs` | counter | 0 | - | - | - | - | - | |
 | `roottask.heap_used` | level | 5 | - | 1600000 | 0 | - | - | median 524288, max deviation 786432 |
@@ -427,6 +428,17 @@ for `kheap.used_bytes`; lap-minimum slope 1 a lap for `fd.total`.
 - **Lap.** Twice the largest Theil-Sen slope of the lap minima at a census a
   minute, from every offset. A series whose lap minima never moved gets half a
   unit a lap, the resolution of a count: one leaked object in two laps.
+  The kernel heap's lap floor is the exception that sets the rule: an 8-lap
+  proxy fits six floors on the tail of a slow rise, so the fit read 3794 a
+  lap at first and 5400 to 9500 a lap in later runs (the suite grew), and the
+  floors scatter by 10 KB or more (the suite-boundary values by 20 to 90 KB),
+  which six points cannot average out. A 16-lap run on the same build, floors
+  6.90 to 6.94 MB, was flat from lap 8 on (+699 a lap over the whole run), so
+  the rise levelled off there; what holds the bytes is not attributed. The
+  limit is twice the largest proxy reading. It is a loose check at that
+  cadence: a steady 10 KB a lap passes the proxy, and a sustained leak is
+  bounded by the series' band (a ramp from the median of about 58000 a hour
+  reaches the band's edge in 24 hours) and its 410000 a hour trend tolerance.
 - **Lap ends.** The table uses twice the largest lap-to-lap step in the
   historical soak measurements, rounded up to two significant figures. In a later
   50-lap four-hart measurement (build 1, listed under Development Builds in docs/rt-budgets.md), the environment tests alone kept
