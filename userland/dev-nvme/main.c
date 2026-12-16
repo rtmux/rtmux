@@ -231,6 +231,27 @@ static int bringup(nvme_ctrl_t *c, pci_devhdl_t hdl)
     return 0;
 }
 
+/* Leave after a failure before serving began. The pages the controller was
+ * given go back to the system with this process, so stop it first, and while it
+ * may still use them stay, detached and serving nothing. A path may be
+ * published by then, so the channel goes first: an open of it fails, where it
+ * would wait for good.
+ */
+static int give_up(pci_devhdl_t hdl, dispatch_t *dpp)
+{
+    if (nvme_stop(&ctrl) != 0) {
+        fprintf(stderr,
+                "dev-nvme: keeping the memory of a controller that "
+                "does not stop\n");
+        (void) dispatch_destroy(dpp);
+        (void) rtmux_detach(EXIT_FAILURE);
+        for (;;)
+            (void) pause();
+    }
+    pci_device_detach(hdl);
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     pci_bdf_t bdf;
@@ -241,6 +262,7 @@ int main(int argc, char **argv)
     (void) argc;
     (void) argv;
     memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.cmd_timeout_ms = NVME_CMD_TIMEOUT_MS;
     setvbuf(stderr, NULL, _IONBF, 0);
 
     /* dispatch_create() and the I/O service setup call must run BEFORE any
@@ -309,17 +331,13 @@ int main(int argc, char **argv)
     }
 
     if (bringup(&ctrl, hdl) != 0) {
-        nvme_teardown_io_queues(&ctrl);
-        nvme_teardown_admin_queues(&ctrl);
-        if (ctrl.bar0 && ctrl.bar0 != MAP_FAILED)
-            munmap((void *) ctrl.bar0, ctrl.bar0_size);
-        pci_device_detach(hdl);
-        return 1;
+        return give_up(hdl, dpp);
     }
 
     /* Hand off to the I/O service — never returns unless something fatal. The
      * service publishes GPT-derived paths using the polling command path first,
      * then starts the IST before servicing client reads.
      */
-    return nvme_ioserv_run(&ctrl, dpp);
+    (void) nvme_ioserv_run(&ctrl, dpp);
+    return give_up(hdl, dpp);
 }

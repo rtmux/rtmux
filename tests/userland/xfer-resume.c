@@ -39,7 +39,7 @@
 #define XR_WAIT_MS 10000
 
 /* One counter of INJECT_OP_XFER_STATS; -1 if it could not be read. */
-static int xr_stat(unsigned counter)
+int inject_xfer_stat(unsigned counter)
 {
     char arg[8];
     int n;
@@ -113,10 +113,10 @@ int test_xfer_resume(void)
     t0 = xr_now_us();
     rcvid = msg_receive(chid, xr_in, XR_BYTES, NULL);
     us = xr_now_us() - t0;
-    starts = xr_stat(INJECT_XFER_STARTS);
-    yields = xr_stat(INJECT_XFER_YIELDS);
-    peeks = xr_stat(INJECT_XFER_PEEKS);
-    budgets = xr_stat(INJECT_XFER_BUDGETS);
+    starts = inject_xfer_stat(INJECT_XFER_STARTS);
+    yields = inject_xfer_stat(INJECT_XFER_YIELDS);
+    peeks = inject_xfer_stat(INJECT_XFER_PEEKS);
+    budgets = inject_xfer_stat(INJECT_XFER_BUDGETS);
     snprintf(detail, sizeof detail,
              "rcvid=%d starts=%d yields=%d by-budget=%d peeks=%d", rcvid,
              starts, yields, budgets, peeks);
@@ -138,8 +138,8 @@ int test_xfer_resume(void)
         return 0;
     }
     us = xr_now_us() - t0;
-    yields = xr_stat(INJECT_XFER_YIELDS);
-    budgets = xr_stat(INJECT_XFER_BUDGETS);
+    yields = inject_xfer_stat(INJECT_XFER_YIELDS);
+    budgets = inject_xfer_stat(INJECT_XFER_BUDGETS);
     if (!test_wait_flag(&snd.done, 1, XR_WAIT_MS)) {
         test_fail("xfer_resume reply", "the sender stayed blocked");
         return 0;

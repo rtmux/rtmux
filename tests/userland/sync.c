@@ -6123,6 +6123,15 @@ static int dw_inject(const char *op, pthread_t tid, int ms)
     return WEXITSTATUS(st);
 }
 
+/* ss-watch on tid, without an argument for a duration. */
+static int dw_inject_watch(const char *pid, pthread_t tid)
+{
+    char t[16];
+
+    snprintf(t, sizeof t, "%d", (int) tid);
+    return inject_run("ss-watch", pid, t);
+}
+
 static void dw_spin_ms(long ms)
 {
     struct timespec t0, t1;
@@ -6300,9 +6309,11 @@ static void dw_sleep_past(void)
     check(z.rc == 0, what, "clock_nanosleep failed");
 }
 
-/* A sporadic thread blocks while a higher-priority thread is already queued on
- * its hart. The block is a wait, not a preemption, so the time it has run is
- * charged and, with a single replenishment slot, it drops to its low priority.
+/* A sporadic thread blocks, with or without a higher-priority thread already
+ * queued on its hart, in a sleep or in a semaphore wait: four of the
+ * five places where a block stops charging it (dw_send_charge has the fifth). With one queued, the block is a wait, not a
+ * preemption, so the time it has run is charged and, with a single replenishment
+ * slot, it drops to its low priority.
  * It used to be taken for a preemption and left at its high priority with the
  * budget it had used never replenished.
  *
@@ -6310,11 +6321,12 @@ static void dw_sleep_past(void)
  * The high thread is woken from another hart meanwhile, so it is the one the
  * hart's switch picks. The sleeper runs, and spends budget, until then: it
  * spins instead of blocking, which would be an idle-hart block and charge it
- * for another reason.
+ * for another reason. Without one, the hart goes idle.
  */
 enum {
     DWC_HART = DW_RECV_HART,
     DWC_STALL_MS = 100,
+    DWC_SLEEP_MS = 200, /* ends well after the stall: see dw_charge_sleeper */
     DWC_BUDGET_MS = 400,
     DWC_PERIOD_MS = 2000,
     DWC_HIGH_PRIO = 40,
@@ -6324,11 +6336,30 @@ enum {
 
 static unsigned long long dwc_now_ns(void)
 {
-    struct timespec ts;
+    return test_mono_ns();
+}
 
-    (void) clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (unsigned long long) ts.tv_sec * 1000000000ULL +
-           (unsigned long long) ts.tv_nsec;
+/* Make the caller sporadic; budget and period in ms. */
+static int ssw_sporadic(int prio, int low, int max_repl, long budget, long period)
+{
+    struct sched_param sp = {
+        .sched_priority = prio,
+        .ss_low_priority = low,
+        .ss_max_repl = max_repl,
+        .ss_init_budget = {.tv_nsec = budget * 1000000L},
+        .ss_repl_period = {.tv_sec = period / 1000,
+                           .tv_nsec = period % 1000 * 1000000L},
+    };
+
+    return __sched_set(0, 0, SCHED_SPORADIC, &sp);
+}
+
+/* The priority this thread runs at, -1 on failure. */
+static int ssw_prio(void)
+{
+    struct sched_param got;
+
+    return __sched_get(0, 0, &got) != -1 ? got.sched_curpriority : -1;
 }
 
 struct dw_charge {
@@ -6337,6 +6368,7 @@ struct dw_charge {
     sem_t hi_go;
     int rc, prio_before, prio_after;
     bool set;
+    bool sem;    /* it blocks in a semaphore wait, not in a sleep */
 };
 
 static void *dw_charge_high(void *raw)
@@ -6352,39 +6384,49 @@ static void *dw_charge_high(void *raw)
 static void *dw_charge_sleeper(void *raw)
 {
     struct dw_charge *c = raw;
-    struct sched_param sp = {
-        .sched_priority = DWC_SS_PRIO,
-        .ss_low_priority = DWC_LOW_PRIO,
-        .ss_max_repl = 1,
-        .ss_init_budget = {.tv_nsec = DWC_BUDGET_MS * 1000000L},
-        .ss_repl_period = {.tv_sec = DWC_PERIOD_MS / 1000},
-    };
-    struct sched_param got;
 
     atomic_store(&c->ss_ready, 1);
     while (!atomic_load(&c->go))
         dw_spin_ms(1);
     /* Only now, so that the wait for the stall to be armed is not charged. */
-    c->set = __sched_set(0, 0, SCHED_SPORADIC, &sp) == EOK;
-    c->prio_before = __sched_get(0, 0, &got) != -1 ? got.sched_curpriority : -1;
+    c->set = ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 1, DWC_BUDGET_MS,
+                          DWC_PERIOD_MS) == EOK;
+    c->prio_before = ssw_prio();
     atomic_store(&c->entering, 1);
-    c->rc = nanosleep(&(struct timespec) {.tv_nsec = DW_SLEEP_MS * 1000000L}, NULL);
-    c->prio_after = __sched_get(0, 0, &got) != -1 ? got.sched_curpriority : -1;
+
+    /* Longer than the stall. A wait already over when the stall ends is woken
+     * by the boot hart while this one is about to switch away, and a thread
+     * readied before that switch is not charged (docs/smp-contract.md).
+     */
+    if (c->sem) {
+        sem_t never;
+        struct timespec until;
+
+        (void) sem_init(&never, 0, 0);
+        (void) clock_gettime(CLOCK_REALTIME, &until);
+        cvr_ts_add_ms(&until, DWC_SLEEP_MS);
+        c->rc = sem_timedwait(&never, &until) == -1 && errno == ETIMEDOUT ? 0 : -1;
+        (void) sem_destroy(&never);
+    } else {
+        c->rc =
+            nanosleep(&(struct timespec) {.tv_nsec = DWC_SLEEP_MS * 1000000L}, NULL);
+    }
+    c->prio_after = ssw_prio();
     return NULL;
 }
 
-/* One try: true if the sleeper was held at the block with hi queued. The
- * stall holds the hart for DWC_STALL_MS from the sleeper's block, and hi is
- * released a quarter of it later, so hi cannot run for most of the rest: if it
- * ran at once, the sleeper had not reached the block yet (a delayed hart) and
- * went idle instead of being replaced, which would test another path.
+/* One try: true if the sleeper was held at the block, with hi queued if it was
+ * to be. The stall holds the hart for DWC_STALL_MS from the sleeper's block, and
+ * hi is released a quarter of it later, so hi cannot run for most of the rest:
+ * if it ran at once, the sleeper had not reached the block yet (a delayed hart)
+ * and went idle instead of being replaced, which would test another path.
  */
-static bool dw_charge_once(struct dw_charge *c)
+static bool dw_charge_once(struct dw_charge *c, bool queued, bool sem)
 {
     pthread_t hi, ss;
     bool made = false, armed = false, taken = false;
 
-    *c = (struct dw_charge) {.rc = -1};
+    *c = (struct dw_charge) {.rc = -1, .sem = sem};
     if (sem_init(&c->hi_go, 0, 0) != 0)
         return false;
     (void) test_pin_mask(1U << DWC_HART);
@@ -6407,31 +6449,38 @@ static bool dw_charge_once(struct dw_charge *c)
             sleep_ms(1);
         sleep_ms(DWC_STALL_MS / 4);
         atomic_store(&c->post_ns, dwc_now_ns());
-        (void) sem_post(&c->hi_go);
+        if (queued)
+            (void) sem_post(&c->hi_go);
 
         /* No helper process while the hart is held. */
         (void) pthread_join(ss, NULL);
+        if (!queued)
+            (void) sem_post(&c->hi_go);
         (void) pthread_join(hi, NULL);
         taken = armed && inject_run("site-wait", "block", NULL) == 0;
     }
     (void) test_pin_mask(~0U);
     (void) sem_destroy(&c->hi_go);
     return made && c->set && taken &&
-           atomic_load(&c->hi_ns) - atomic_load(&c->post_ns) >=
-               (unsigned long long) DWC_STALL_MS * 1000000ULL / 2;
+           (!queued || atomic_load(&c->hi_ns) - atomic_load(&c->post_ns) >=
+                           (unsigned long long) DWC_STALL_MS * 1000000ULL / 2);
 }
 
-static void dw_sleep_charge(void)
+static void dw_sleep_charge(bool queued, bool sem)
 {
     static struct dw_charge c;
-    const char *what = "sporadic thread that blocks with a higher thread queued";
+    const char *what =
+        sem ? queued ? "sporadic thread that waits with a higher thread queued"
+                     : "sporadic thread that waits on a hart left idle"
+        : queued ? "sporadic thread that blocks with a higher thread queued"
+                 : "sporadic thread that blocks on a hart left idle";
     char detail[96];
     bool held = false;
 
     for (int attempt = 0; attempt < 2 && !held; attempt++)
-        held = dw_charge_once(&c);
+        held = dw_charge_once(&c, queued, sem);
     if (!held) {
-        test_fail(what, "fixture: sleeper not held at the block with hi queued");
+        test_fail(what, "fixture: sleeper not held at the block");
         return;
     }
     snprintf(detail, sizeof detail, "priority %d before, %d after the block",
@@ -6439,6 +6488,446 @@ static void dw_sleep_charge(void)
     check(c.rc == 0 && c.prio_before == DWC_SS_PRIO &&
               c.prio_after == DWC_LOW_PRIO,
           what, detail);
+}
+
+/* A sporadic thread that sends to a server waiting in its receive switches to it
+ * in one step, which is a block too. The send comes right after the policy is
+ * set, with no tick between as a rule, so what the thread ran has to be billed
+ * before the charge, or there is nothing to charge.
+ */
+struct dw_charge_send {
+    atomic_int receiving;
+    int chid, coid, rc, prio_before, prio_after;
+};
+
+static void *dw_charge_server(void *raw)
+{
+    struct dw_charge_send *c = raw;
+    char buf[8];
+    int rcvid;
+
+    (void) set_fifo_prio(DWC_HIGH_PRIO);
+    atomic_store(&c->receiving, 1);
+    rcvid = msg_receive(c->chid, buf, sizeof buf, NULL);
+    if (rcvid > 0)
+        (void) msg_reply(rcvid, 0, buf, sizeof buf);
+    return NULL;
+}
+
+static void *dw_charge_sender(void *raw)
+{
+    struct dw_charge_send *c = raw;
+    char out[8] = "ping", in[8];
+
+    if (ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 1, DWC_BUDGET_MS,
+                     DWC_PERIOD_MS) != EOK)
+        return NULL;
+    c->prio_before = ssw_prio();
+    c->rc = msg_send(c->coid, out, sizeof out, in, sizeof in);
+    c->prio_after = ssw_prio();
+    return NULL;
+}
+
+static void dw_send_charge(void)
+{
+    static const char what[] = "sporadic thread that sends to a waiting server";
+    struct dw_charge_send c = {.rc = -1, .prio_before = -1, .prio_after = -1};
+    pthread_t server, sender;
+    char detail[96];
+    bool served;
+
+    c.chid = channel_create(0);
+    c.coid = c.chid < 0 ? -1 : connect_attach(0, getpid(), c.chid, 0, 0);
+    if (c.coid < 0) {
+        test_fail(what, "fixture: no channel");
+        return;
+    }
+    (void) test_pin_mask(1U << DWC_HART);
+    served = pthread_create(&server, NULL, dw_charge_server, &c) == EOK;
+    if (served) {
+        while (!atomic_load(&c.receiving))
+            sleep_ms(1);
+        sleep_ms(DW_SLEEP_MS); /* and into its receive */
+        if (pthread_create(&sender, NULL, dw_charge_sender, &c) == EOK)
+            (void) pthread_join(sender, NULL);
+    }
+    (void) test_pin_mask(~0U);
+    (void) channel_destroy(c.chid); /* ends a receive no send came to */
+    if (served)
+        (void) pthread_join(server, NULL);
+    (void) __connect_detach((uint64_t) c.coid);
+    snprintf(detail, sizeof detail, "priority %d before, %d after the send",
+             c.prio_before, c.prio_after);
+    check(c.rc == 0 && c.prio_before == DWC_SS_PRIO &&
+              c.prio_after == DWC_LOW_PRIO,
+          what, detail);
+}
+
+/* Sporadic threads whose drop or replenishment meets another step on them. The
+ * thread runs on DWC_HART; the harts above it are kept busy, so that their ticks
+ * make the replenishments.
+ */
+enum ss_step {
+    SS_DROP_BY_EXPIRY, /* replenished while its drop at expiry is held */
+    SS_DROP_BY_BLOCK,  /* the same, its drop by a block */
+    SS_RESTORE_BLOCK,  /* blocks while its replenishment is held */
+    SS_IDLE            /* replenished with every hart idle */
+};
+
+enum { SSW_TRIES = 6, SSW_LATE_MS = 100 };
+
+struct ss_window {
+    enum ss_step step;
+    atomic_int ready, go, stop;
+    sem_t end;
+    int prio; /* after the step, -1 if it never came to it */
+};
+
+static void *ssw_thread(void *raw)
+{
+    struct ss_window *w = raw;
+    unsigned long long start, last, now;
+
+    atomic_store(&w->ready, 1);
+    while (!atomic_load(&w->go))
+        sleep_ms(1);
+    switch (w->step) {
+    case SS_DROP_BY_EXPIRY:
+        /* The hold shows as a gap once the budget can be spent; one before is
+         * the host's. It is charged to the budget given back meanwhile, which
+         * has to outlast it. A drop that came late is held for too short a gap
+         * to tell from the host's. The thread does not run while it is held, and
+         * a hold that counts ends by about 500 ms (the period and SSW_LATE_MS),
+         * before the budget given back is spent: with no long gap until then,
+         * the priority is read there.
+         */
+        start = dwc_now_ns();
+        if (ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 8, 300, 400) == -1)
+            return NULL;
+        for (int ms = 0; ms < 1000; ms++) {
+            last = dwc_now_ns();
+            dw_spin_ms(1);
+            now = dwc_now_ns();
+            if (last - start > 290000000ULL && now - last > 50000000ULL) {
+                w->prio = ssw_prio();
+                return NULL;
+            }
+            if (now - start > 500000000ULL) {
+                w->prio = ssw_prio();
+                return NULL;
+            }
+        }
+        return NULL;
+    case SS_DROP_BY_BLOCK:
+        if (ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 1, 300, 400) == -1)
+            return NULL;
+
+        /* Not a sleep: its expiry, on the boot hart, would wait for the dispatch
+         * lock held here, and that hart makes the replenishment.
+         */
+        (void) sem_wait(&w->end);
+        w->prio = ssw_prio();
+        return NULL;
+    case SS_RESTORE_BLOCK:
+        /* Dropped by the first block, replenished a period after it began to
+         * run, and held there when it blocks again.
+         */
+        last = dwc_now_ns();
+        if (ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 1, 300, 1000) == -1)
+            return NULL;
+        sleep_ms(DW_SLEEP_MS);
+        while (dwc_now_ns() - last < 1100000000ULL)
+            ;
+        sleep_ms(DW_SLEEP_MS);
+        w->prio = ssw_prio();
+        return NULL;
+    case SS_IDLE:
+        if (ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 1, 300, 500) == -1)
+            return NULL;
+        sleep_ms(DW_SLEEP_MS);
+        w->prio = ssw_prio();
+        (void) sem_wait(&w->end);
+        return NULL;
+    }
+    return NULL;
+}
+
+static void *ssw_spinner(void *raw)
+{
+    struct ss_window *w = raw;
+
+    while (!atomic_load(&w->stop))
+        ;
+    return NULL;
+}
+
+static int ssw_stat(const char *which)
+{
+    return inject_run("ss-stats", which, NULL);
+}
+
+/* One try at w's step: true if it was met as the step wants. taken says the hold
+ * was made, late how many milliseconds after its time the replenishment was.
+ */
+static bool ssw_once(struct ss_window *w, enum ss_step step, bool *taken, int *late)
+{
+    const char *site = step == SS_RESTORE_BLOCK ? "ss-restore" : "ss-drop";
+    const char *done =
+        step == SS_RESTORE_BLOCK ? "ss-restore-done" : "ss-drop-done";
+    pthread_t th, spin[2];
+    char pid[16], cmd[24];
+    int spinning = 0;
+    bool made, armed, met = false;
+
+    *taken = false;
+    *late = -1;
+    *w = (struct ss_window) {.step = step, .prio = -1};
+    if (sem_init(&w->end, 0, 0) != 0)
+        return false;
+    snprintf(pid, sizeof pid, "%d", (int) getpid());
+    snprintf(cmd, sizeof cmd, "stall-%s", site);
+    (void) test_pin_mask(1U << DWC_HART);
+    made = pthread_create(&th, NULL, ssw_thread, w) == EOK;
+    for (int hart = 0; step != SS_IDLE && spinning < 2 && hart < 4; hart++) {
+        if (hart == DWC_HART || hart == DW_SEND_HART)
+            continue;
+        (void) test_pin_mask(1U << hart);
+        if (pthread_create(&spin[spinning], NULL, ssw_spinner, w) != EOK)
+            break;
+        spinning++;
+    }
+    (void) test_pin_mask(1U << DW_SEND_HART);
+    if (made) {
+        while (!atomic_load(&w->ready))
+            sleep_ms(1);
+        armed = dw_inject_watch(pid, th) == 0 &&
+                (step == SS_IDLE || inject_run(cmd, pid, "2000") == 0);
+        atomic_store(&w->go, 1);
+
+        /* No helper process while a hart is held. */
+        if (step == SS_IDLE) {
+            sleep_ms(1000);
+            *taken = armed && ssw_stat("0") == 1;
+
+            /* By the idle loop, not by a thread that happened to run. */
+            met = *taken && ssw_stat("3") == 1;
+        } else if (step == SS_DROP_BY_BLOCK) {
+            sleep_ms(700); /* past the replenishment */
+        }
+        (void) sem_post(&w->end);
+        (void) pthread_join(th, NULL);
+        atomic_store(&w->stop, 1);
+        if (armed && step != SS_IDLE) {
+            *taken = inject_run("site-status", site, NULL) == 0;
+            met = inject_run("site-status", done, NULL) == 0;
+        }
+        *late = ssw_stat("1");
+        (void) inject_run("ss-watch", pid, "0");
+    }
+    atomic_store(&w->stop, 1);
+    for (int i = 0; i < spinning; i++)
+        (void) pthread_join(spin[i], NULL);
+    (void) test_pin_mask(~0U);
+    (void) sem_destroy(&w->end);
+    return met;
+}
+
+static void dw_sporadic_window(enum ss_step step)
+{
+    static const struct {
+        const char *what;
+        int prio;
+    } cases[] = {
+        [SS_DROP_BY_EXPIRY] = {"sporadic thread replenished while it drops at expiry",
+                               DWC_SS_PRIO},
+        [SS_DROP_BY_BLOCK] = {"sporadic thread replenished while it drops at a block",
+                              DWC_SS_PRIO},
+        [SS_RESTORE_BLOCK] = {"sporadic thread that blocks while it is replenished",
+                              DWC_LOW_PRIO},
+        [SS_IDLE] = {"sporadic thread replenished on an idle system", DWC_LOW_PRIO},
+    };
+    static struct ss_window w;
+    char detail[96];
+    bool met = false, taken = false;
+    int late = -1;
+
+    /* A replenishment made by the thread's own hart takes no hold, and one on a
+     * hart the host has put aside is late: try again. A kernel that cannot meet
+     * the step fails every try.
+     */
+    for (int i = 0; i < SSW_TRIES && !met; i++) {
+        met = ssw_once(&w, step, &taken, &late);
+        met = met && late < SSW_LATE_MS;
+    }
+    if (!taken) {
+        test_fail(cases[step].what, "fixture: the step was never reached");
+        return;
+    }
+    snprintf(detail, sizeof detail, "met=%d priority=%d late=%d ms", met, w.prio, late);
+    check(met && w.prio == cases[step].prio, cases[step].what, detail);
+}
+
+/* A sporadic thread whose sleep is ended by an interrupt on its own hart before
+ * that hart has switched away from it has not blocked: it is not charged, and
+ * its activation goes on. So the sleep that follows drops it until a period
+ * after it first ran, not a period after the first sleep ended. The kernel ends
+ * the first sleep itself, where the interrupt would be taken (SWITCH_UNBLOCK).
+ */
+enum { SSU_PERIOD_MS = 1000, SSU_RUN_MS = 400, SSU_LATE_MS = 200 };
+
+struct ss_unswitched {
+    atomic_int ready, go;
+    int after, back_ms; /* after the first sleep; when it was high again */
+    int slept_ms;       /* the first sleep, which is ended early */
+};
+
+static void *ss_unswitched_thread(void *raw)
+{
+    struct ss_unswitched *u = raw;
+    unsigned long long start, sleep_at;
+
+    /* Not by its creator, which would be preempted there by this thread. */
+    (void) test_pin_mask(1U);
+    start = dwc_now_ns();
+    if (ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 1, 900, SSU_PERIOD_MS) == -1) {
+        atomic_store(&u->ready, -1);
+        return NULL;
+    }
+
+    atomic_store(&u->ready, 1);
+    while (!atomic_load(&u->go) || dwc_now_ns() - start < SSU_RUN_MS * 1000000ULL)
+        ;
+    sleep_at = dwc_now_ns();
+    sleep_ms(DWC_SLEEP_MS);
+    u->slept_ms = (int) ((dwc_now_ns() - sleep_at) / 1000000);
+    u->after = ssw_prio();
+    dw_spin_ms(1);
+    sleep_ms(DW_SLEEP_MS);
+    while (ssw_prio() != DWC_SS_PRIO && dwc_now_ns() - start < 3000000000ULL)
+        dw_spin_ms(1);
+    u->back_ms = (int) ((dwc_now_ns() - start) / 1000000);
+    return NULL;
+}
+
+static void dw_sporadic_unswitched(void)
+{
+    static const char what[] = "sporadic thread whose sleep ends before the switch";
+    struct ss_unswitched u;
+    struct inject_serve k;
+    char detail[96];
+    pthread_t th;
+    bool ok = false, taken = false;
+
+    /* A helper kept off the thread's hart, where it would not get to run. */
+    if (inject_serve_start_on(&k, 1U << DW_SEND_HART) != 0) {
+        test_fail(what, "fixture: no helper");
+        return;
+    }
+
+    /* A host that puts a hart aside makes a try late: try again. A kernel that
+     * marks a new activation fails each.
+     */
+    (void) test_pin_mask(1U << DW_SEND_HART);
+    for (int i = 0; i < SSW_TRIES && !ok; i++) {
+        u = (struct ss_unswitched) {.after = -1, .back_ms = -1};
+        if (pthread_create(&th, NULL, ss_unswitched_thread, &u) != EOK)
+            break;
+        while (!atomic_load(&u.ready))
+            sleep_ms(1);
+        taken = inject_serve_cmd(&k, "switch-unblock %d %d", (int) getpid(),
+                                 (int) th) == 0;
+        atomic_store(&u.go, 1);
+        (void) pthread_join(th, NULL);
+        taken = taken && inject_serve_cmd(&k, "switch-unblock-taken") == 0;
+        ok = taken && u.after == DWC_SS_PRIO &&
+             u.back_ms >= SSU_PERIOD_MS - 10 &&
+             u.back_ms < SSU_PERIOD_MS + SSU_LATE_MS;
+    }
+    inject_serve_stop(&k);
+    (void) test_pin_mask(~0U);
+    if (!taken) {
+        test_fail(what, "fixture: the sleep was not ended at the switch");
+        return;
+    }
+    snprintf(detail, sizeof detail,
+             "priority %d after a sleep of %d ms, high again at %d ms", u.after,
+             u.slept_ms, u.back_ms);
+    check(ok, what, detail);
+}
+
+/* A dropped sporadic thread whose priority or parameters are set stays dropped
+ * and takes the new priority with its next replenishment.
+ */
+struct ss_set {
+    /* 0: the priority alone, 1: the same parameters, 2: new ones, 3: a priority
+     * below the low one, before the drop
+     */
+    int how;
+    int dropped, after, later;
+};
+
+static void *ss_set_thread(void *raw)
+{
+    struct ss_set *s = raw;
+    unsigned long long start = dwc_now_ns();
+    struct sched_param prio = {.sched_priority = DWC_SS_PRIO - 5};
+
+    if (ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 1, 300, 1000) == -1)
+        return NULL;
+    if (s->how == 3) {
+        prio.sched_priority = DWC_LOW_PRIO - 5;
+        (void) __sched_set(0, 0, RTMUX_SCHED_SETPRIO, &prio);
+        sleep_ms(DW_SLEEP_MS);
+        s->dropped = s->after = s->later = ssw_prio();
+        return NULL;
+    }
+    sleep_ms(DW_SLEEP_MS);
+    s->dropped = ssw_prio();
+    if ((s->how == 0   ? __sched_set(0, 0, RTMUX_SCHED_SETPRIO, &prio)
+         : s->how == 1 ? ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 1, 300, 1000)
+                       : ssw_sporadic(DWC_SS_PRIO - 5, DWC_LOW_PRIO + 2, 1, 300,
+                                      1000)) == -1)
+        return NULL;
+    s->after = ssw_prio();
+
+    /* Without blocking, which would drop it again. */
+    do {
+        dw_spin_ms(5);
+        s->later = ssw_prio();
+    } while (s->later == s->after && dwc_now_ns() - start < 3000000000ULL);
+    return NULL;
+}
+
+static void dw_sporadic_set(int how)
+{
+    static const struct {
+        const char *what;
+        int dropped, after, later;
+    } cases[] = {
+        {"priority set on a dropped sporadic thread", DWC_LOW_PRIO, DWC_LOW_PRIO,
+         DWC_SS_PRIO - 5},
+        {"the same parameters set on a dropped sporadic thread", DWC_LOW_PRIO,
+         DWC_LOW_PRIO, DWC_SS_PRIO},
+        {"new parameters set on a dropped sporadic thread", DWC_LOW_PRIO,
+         DWC_LOW_PRIO + 2, DWC_SS_PRIO - 5},
+        {"sporadic thread below its low priority when it drops", DWC_LOW_PRIO - 5,
+         DWC_LOW_PRIO - 5, DWC_LOW_PRIO - 5},
+    };
+    struct ss_set s = {.how = how, .dropped = -1, .after = -1, .later = -1};
+    char detail[96];
+    pthread_t th;
+
+    (void) test_pin_mask(1U << DWC_HART);
+    if (pthread_create(&th, NULL, ss_set_thread, &s) == EOK) {
+        (void) test_pin_mask(1U << DW_SEND_HART);
+        (void) pthread_join(th, NULL);
+    }
+    (void) test_pin_mask(~0U);
+    snprintf(detail, sizeof detail, "priority %d dropped, %d set, %d replenished",
+             s.dropped, s.after, s.later);
+    check(s.dropped == cases[how].dropped && s.after == cases[how].after &&
+              s.later == cases[how].later,
+          cases[how].what, detail);
 }
 
 struct dw_yield {
@@ -6497,6 +6986,94 @@ static void *dw_yielder(void *raw)
         (void) sem_wait(&y->done);
     }
     return NULL;
+}
+
+/* A thread that leaves the sporadic policy waits for a grace period, and so for
+ * a hart in a TLB shootdown, which waits for the thread's hart to flush: that
+ * hart has to take the interrupt while it waits.
+ */
+enum { DWS_RUN_MS = 1500, DWS_WAIT_MS = 10000 };
+
+struct dw_shootdown {
+    atomic_int stop, flips, flushes, ended;
+    bool failed;
+};
+
+static void *dws_flipper(void *raw)
+{
+    struct dw_shootdown *d = raw;
+
+    while (!atomic_load(&d->stop)) {
+        if (ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 1, 300, 1000) == -1 ||
+            set_fifo_prio(DWC_LOW_PRIO) != EOK)
+            d->failed = true;
+        atomic_fetch_add(&d->flips, 1);
+    }
+    atomic_fetch_add(&d->ended, 1);
+    return NULL;
+}
+
+static void *dws_flusher(void *raw)
+{
+    struct dw_shootdown *d = raw;
+    size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    char *p = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+
+    if (p == MAP_FAILED)
+        d->failed = true;
+    while (p != MAP_FAILED && !atomic_load(&d->stop)) {
+        *(volatile char *) p = 1;
+        if (mprotect(p, page, PROT_READ) != 0 ||
+            mprotect(p, page, PROT_READ | PROT_WRITE) != 0)
+            d->failed = true;
+        atomic_fetch_add(&d->flushes, 1);
+    }
+    if (p != MAP_FAILED)
+        (void) munmap(p, page);
+    atomic_fetch_add(&d->ended, 1);
+    return NULL;
+}
+
+static void dw_policy_shootdown(void)
+{
+    static const char what[] = "policy change against a TLB shootdown";
+    static struct dw_shootdown d;
+    pthread_t flip, flush;
+    char detail[96];
+    unsigned long long from;
+
+    (void) test_pin_mask(1U << DWC_HART);
+    if (pthread_create(&flip, NULL, dws_flipper, &d) != EOK) {
+        (void) test_pin_mask(~0U);
+        test_fail(what, "fixture: no thread");
+        return;
+    }
+    (void) test_pin_mask(~(1U << DWC_HART) & ~(1U << DW_SEND_HART));
+    if (pthread_create(&flush, NULL, dws_flusher, &d) != EOK) {
+        atomic_store(&d.stop, 1);
+        (void) pthread_join(flip, NULL);
+        (void) test_pin_mask(~0U);
+        test_fail(what, "fixture: no thread");
+        return;
+    }
+    (void) test_pin_mask(1U << DW_SEND_HART);
+    from = dwc_now_ns();
+    while (dwc_now_ns() - from < DWS_RUN_MS * 1000000ULL)
+        dw_spin_ms(1);
+    atomic_store(&d.stop, 1);
+
+    /* Without a system call: one that needs a stuck hart would not return. */
+    while (atomic_load(&d.ended) != 2 &&
+           dwc_now_ns() - from < (DWS_RUN_MS + DWS_WAIT_MS) * 1000000ULL)
+        ;
+    snprintf(detail, sizeof detail, "%d policy changes, %d shootdowns, %d of 2 ended",
+             atomic_load(&d.flips), atomic_load(&d.flushes), atomic_load(&d.ended));
+    check(atomic_load(&d.ended) == 2 && !d.failed, what, detail);
+    if (atomic_load(&d.ended) == 2) {
+        (void) pthread_join(flip, NULL);
+        (void) pthread_join(flush, NULL);
+    }
+    (void) test_pin_mask(~0U);
 }
 
 static void dw_yield_switch(void)
@@ -6839,7 +7416,17 @@ int dispatch_window(void)
     dw_notify_timeout();
     dw_sleep_switch();
     dw_sleep_past();
-    dw_sleep_charge();
+    for (int i = 0; i < 4; i++)
+        dw_sleep_charge(i & 1, i & 2);
+    dw_send_charge();
+    for (int how = 0; how < 4; how++)
+        dw_sporadic_set(how);
+    dw_sporadic_unswitched();
+    dw_sporadic_window(SS_DROP_BY_EXPIRY);
+    dw_sporadic_window(SS_DROP_BY_BLOCK);
+    dw_sporadic_window(SS_RESTORE_BLOCK);
+    dw_sporadic_window(SS_IDLE);
+    dw_policy_shootdown();
     dw_yield_switch();
     dw_yield_clock();
     return 0;
@@ -7125,6 +7712,101 @@ out:
     (void) sem_destroy(&u.sem);
 }
 
+/* A wakeup that moves the thread to another hart's queue while a priority change
+ * is between its look at the old queue and the lock of that one. The change is
+ * held there (STALL_REPRIO_LOCK), the wakeup starts meanwhile and is held with
+ * the thread READY and not yet on the new queue (STALL_READY_LINK), and the
+ * change goes on first. It has to wait for the lock of the new queue: under the
+ * old one it took the thread off a list it was not on, and the kernel stopped.
+ * The thread waits on hart 2. The wakeup is made from hart 0, where it may not
+ * run, so it is queued for the lowest hart it may run on, 1; the change is made
+ * from hart 3.
+ */
+enum { KQ_LOOK_MS = 300, KQ_LINK_MS = 600 };
+
+struct kw_queue {
+    struct kw_rr t;
+    unsigned long long done_ns;
+    int rc;
+};
+
+static void *kw_queue_target(void *raw)
+{
+    (void) kw_pin(1U << 2, 1U << 2);
+    (void) kw_pin((1U << 1) | (1U << 2), (1U << 1) | (1U << 2));
+    return kw_rr_target(raw);
+}
+
+static void *kw_queue_change(void *raw)
+{
+    struct kw_queue *q = raw;
+
+    (void) kw_pin(1U << 3, 1U << 3);
+    q->rc = pthread_setschedprio(q->t.tid, KW_LOW + 1);
+    q->done_ns = dwc_now_ns();
+    return NULL;
+}
+
+/* One try: true if the two holds overlapped as the case wants. *ran says T ran
+ * after the wakeup; false leaves it for the caller to report, not joined.
+ */
+static bool kw_queue_once(struct inject_serve *k, struct kw_queue *q, bool *ran)
+{
+    unsigned long long posted, linked;
+    pthread_t change;
+    bool held = false, changing = false;
+    int pid = (int) getpid();
+
+    *q = (struct kw_queue) {.rc = -1};
+    *ran = true;
+    if (sem_init(&q->t.sem, 0, 0))
+        return false;
+    if (test_start_thread(&q->t.tid, SCHED_FIFO, KW_LOW, kw_queue_target, &q->t) != EOK) {
+        (void) sem_destroy(&q->t.sem);
+        return false;
+    }
+    if (wait_thread_state(q->t.tid, STATE_SEM) &&
+        inject_serve_cmd(k, "stall-reprio-lock %d %d %d", pid, (int) q->t.tid,
+                         KQ_LOOK_MS) == 0 &&
+        inject_serve_cmd(k, "stall-ready-link %d %d %d", pid, (int) q->t.tid,
+                         KQ_LINK_MS) == 0 &&
+        pthread_create(&change, NULL, kw_queue_change, q) == EOK) {
+        changing = true;
+        held = inject_serve_cmd(k, "site-wait reprio-lock") == 0;
+    }
+    posted = dwc_now_ns();
+    (void) sem_post(&q->t.sem); /* returns once the thread is on its queue */
+    linked = dwc_now_ns();
+    if (changing)
+        (void) pthread_join(change, NULL);
+    held = held && inject_serve_cmd(k, "site-status ready-link") == 0;
+    *ran = test_wait_flag(&q->t.ran, 1, 2000);
+    if (*ran) {
+        (void) pthread_join(q->t.tid, NULL);
+        (void) sem_destroy(&q->t.sem);
+    }
+
+    /* The change, whose hold had begun before the wakeup, came back only after
+     * the wakeup's: it met it.
+     */
+    return held && linked - posted >= KQ_LINK_MS * 1000000ULL &&
+           q->done_ns >= posted + KQ_LINK_MS * 1000000ULL;
+}
+
+static void kw_reprio_requeue(struct inject_serve *k)
+{
+    static struct kw_queue q;
+    const char *what = "priority change while a wakeup moves the thread";
+    bool met = false, ran = true;
+
+    for (int i = 0; i < 3 && !met && ran; i++)
+        met = kw_queue_once(k, &q, &ran);
+    check(ran, what, "the thread did not run after its wakeup");
+    if (ran)
+        check(met && q.rc == 0, what,
+              met ? "the change was refused" : "fixture: the two holds did not meet");
+}
+
 /* A steal held between its two dispatch locks (STALL_STEAL), and a stop in
  * that window: the stealer must not run a thread stopped in transit.
  */
@@ -7408,6 +8090,7 @@ int k65_windows(void)
     kw_futile_steal(&k, false);
     kw_futile_steal(&k, true);
     kw_ready_reprio(&k);
+    kw_reprio_requeue(&k);
     kw_as_lock_free(&k);
     kw_reprio_stop(&k);
     kw_steal(&k, true);

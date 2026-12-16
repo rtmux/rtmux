@@ -12,6 +12,7 @@
  */
 
 #include <startup.h>
+#include <minmax.h>
 #include <startup-api.h>
 #include <asm/boot-stack.h>
 
@@ -125,49 +126,13 @@ static int add_mem(paddr_t start, paddr_t size)
     return 0;
 }
 
-/**
- * \brief TODO
- * \param[in] as "Avoid block" start address
- * \param[in] ae "Avoid block" end address
- */
-static int fix_size(paddr64_t *sp, paddr64_t *ep, paddr_t as, paddr_t ae)
+/* The first avoid entry that meets [start, end), or NULL. */
+static const struct avoid_entry *find_avoid(paddr_t start, paddr_t end)
 {
-    paddr64_t s = *sp;
-    paddr64_t e = *ep;
-
-    /* LOGF_D("%s: s=%p, e=%p, as=%p, ae=%p\n", __func__, s, e, as, ae); */
-
-    if ((s >= ae) || (e <= as)) {
-        /* Candidate mem has no overlap with the avoid range. All is good. */
-        return 1;
-    }
-    if (s >= as) {
-        /* candidate mem start within avoid range */
-        if (e <= ae) {
-            /* Candidate mem wholly contained in avoid range. All is lost. */
-            return 0;
-        }
-        /* Restrict mem start to be after the end of the avoid range */
-        *sp = ae;
-    } else if (e < ae) {
-        /* end of candidate mem is within avoid range Restrict the mem end to be
-         * the start of the avoid range (should be -1?)
-         */
-        *ep = as;
-    } else if ((as - s) > (e - ae)) {
-        /* avoid range is in the middle of the candidate mem and the larger
-         * piece is at the beginning Restrict the mem end to be the start of the
-         * avoid range (should be -1?)
-         */
-        *ep = as;
-    } else {
-        /* avoid range is in the middle of the candidate mem and the larger
-         * piece is at the end Restrict the mem start to be after the end of the
-         * avoid range
-         */
-        *sp = ae;
-    }
-    return 1;
+    for (const struct avoid_entry *a = avoid_list; a->end != 0; ++a)
+        if (a->start < a->end && a->start < end && a->end > start)
+            return a;
+    return NULL;
 }
 
 /* Both size and align are page multiples. Search downwards so an avoid range
@@ -184,13 +149,8 @@ static paddr_t find_top_ram_aligned(paddr_t size, paddr_t align)
             if (start < r->addr)
                 break;
 
-            struct avoid_entry *a;
-            for (a = avoid_list; a->end != 0; ++a) {
-                if (a->start < a->end && a->start < start + size &&
-                    a->end > start)
-                    break;
-            }
-            if (a->end == 0) {
+            const struct avoid_entry *a = find_avoid(start, start + size);
+            if (!a) {
                 /* RAM banks are sorted by increasing address. */
                 top = start;
                 break;
@@ -202,103 +162,36 @@ static paddr_t find_top_ram_aligned(paddr_t size, paddr_t align)
     return top;
 }
 
-/**
- * \brief Find free memory block in a given range.
+/* Find size free bytes at a multiple of align, a power of two or 0, below
+ * MAX_PADDR: the lowest that fit, so that no avoid range can hide a piece of a
+ * bank it splits.
  *
- * \param[in] color TODO
+ * Returns the address, or NULL_PADDR if there are none.
  */
-static paddr_t find_ram_in_range(paddr_t range_start,
-                                 paddr_t range_end,
-                                 size_t size,
-                                 unsigned align,
-                                 unsigned color,
-                                 unsigned mask)
+static paddr_t find_ram(size_t size, unsigned align)
 {
-    struct ram_entry *ram = ram_list;
-    struct ram_entry *r;
-    paddr64_t s;
-    paddr64_t e;
-    paddr_t addr;
-    struct avoid_entry *a;
+    for (const struct ram_entry *r = ram_list; r->size != 0; ++r) {
+        const paddr_t end = min(r->addr + r->size, (paddr_t) MAX_PADDR);
+        paddr_t addr = r->addr;
 
-    /* LOGF_D("%s: searching from %p to %p of block %x\n", __func__,
-     * range_start, range_end, size);
-     */
+        while (addr < end) {
+            const struct avoid_entry *a;
 
-    for (r = ram; r->size != 0; r++) {
-        int avoided = 0;
-        s = r->addr;
-        e = s + r->size;
-
-        /* LOGF_D("%s: Candidate s:%#llx e:%#llx size:%#llx rqsize:%x\n",
-         * __func__, s, e, r->size, size);
-         */
-        for (a = avoid_list; a->end != 0; ++a) {
-            if (!fix_size(&s, &e, a->start, a->end)) {
-                avoided = 1;
+            addr = ROUND(addr, align ? align : 1);
+            if (addr >= end || size > end - addr)
                 break;
+            a = find_avoid(addr, addr + size);
+            if (!a) {
+                if (!addr)
+                    crash("%s: address is NULL\n", __func__);
+                return addr;
             }
-        }
-        if (avoided) {
-            /* No point in continuing to check this one */
-            continue;
-        }
-
-        addr = ROUND(s, align);
-
-        if ((addr & mask) != color) {
-            unsigned incr;
-
-            incr = ((mask - 1) | mask) + 1;
-            addr = ((addr + incr) & ~mask) | color;
-        }
-
-        if (range_start) {
-            if (addr < range_start) {
-                addr = range_start;
-            }
-        }
-        if (range_end) {
-            if (e > range_end) {
-                e = range_end;
-            }
-        }
-
-        if (addr >= e) {
-            /* Adjusted out of contention by alignment or ranges */
-            continue;
-        }
-
-        /* LOGF_D("%s: Adjusted addr: %#llx e:%#llx size:%#llx\n", __func__,
-         * addr, e, e-addr);
-         */
-        if (size <= (e - addr)) {
-            /* This one is big enough */
-            if (!addr)
-                crash("%s: address is NULL\n", __func__);
-            return addr;
+            addr = a->end;
         }
     }
+    LOGF_W("%s: no room for size %#lx (align=%#x)\n", __func__,
+           (unsigned long) size, align);
     return NULL_PADDR;
-}
-
-/**
- * \brief Find a free block of a given size.
- */
-static paddr_t find_ram(size_t size,
-                        unsigned align,
-                        unsigned color,
-                        unsigned mask)
-{
-    paddr_t result;
-
-    /* We need to restrict this to MAX_PADDR */
-    result = find_ram_in_range(0, MAX_PADDR, size, align, color, mask);
-    if (result == NULL_PADDR)
-        LOGF_W("%s: NULL_PADDR when requesting size %#x (align=%#x)\n",
-               __func__, size, align);
-
-    return result;
 }
 
 /**
@@ -323,7 +216,7 @@ paddr_t alloc_ram(paddr_t addr, paddr_t size, unsigned align)
               (paddr64_t) addr, (paddr64_t) size);
 
     if (addr == NULL_PADDR) {
-        addr = find_ram(size, align, 0, 0);
+        addr = find_ram(size, align);
         if (addr == NULL_PADDR) {
             LOGF_T("NULL_PADDR\n");
             return NULL_PADDR;
@@ -458,7 +351,7 @@ void add_ram(paddr_t start, uint64_t size)
 
     /* Get more space for the temporary system page we're building. */
     if (temp_syspage == NULL_PADDR) {
-        temp_syspage = find_ram(TEMP_SYSPAGE_SIZE, __PAGESIZE, 0, 0);
+        temp_syspage = find_ram(TEMP_SYSPAGE_SIZE, __PAGESIZE);
         if (temp_syspage != NULL_PADDR) {
             avoid_ram(temp_syspage, TEMP_SYSPAGE_SIZE);
             reloc_syspage_memory(MAKE_1TO1_PTR(temp_syspage),
@@ -599,18 +492,16 @@ void *ws_alloc(size_t size)
          */
         paddr = ws_early_next;
         ws_early_next += size;
-        for (struct avoid_entry *a = avoid_list; a->end != 0; ++a) {
-            if (a->start < ws_early_next && a->end > paddr)
-                crash(
-                    "%s: boot workspace [%lx..%lx) runs into reserved "
-                    "[%lx..%lx)\n",
-                    __func__, (unsigned long) paddr,
-                    (unsigned long) ws_early_next, (unsigned long) a->start,
-                    (unsigned long) a->end);
-        }
+        const struct avoid_entry *a = find_avoid(paddr, ws_early_next);
+        if (a)
+            crash(
+                "%s: boot workspace [%lx..%lx) runs into reserved "
+                "[%lx..%lx)\n",
+                __func__, (unsigned long) paddr, (unsigned long) ws_early_next,
+                (unsigned long) a->start, (unsigned long) a->end);
     } else {
         /* We've been told where memory is */
-        paddr = find_ram(size, sizeof(uint64_t), 0, 0);
+        paddr = find_ram(size, sizeof(uint64_t));
         if (paddr == NULL_PADDR) {
             return NULL;
         }

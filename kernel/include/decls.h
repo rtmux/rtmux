@@ -90,6 +90,7 @@ int rdecl vector_add_grow(vector_t *vec,
                           kspinlock_t *lock);
 void *rdecl vector_rem(vector_t *vec, unsigned index);
 int rdecl vector_flag(vector_t *vec, unsigned index, int flag);
+void rdecl vector_hide(vector_t *vec, unsigned index);
 void rdecl vector_free(vector_t *vec);
 #ifdef CONFIG_LOCK_DEBUG
 #define vector_set_lock(vec, lk) ((vec)->lock = (lk))
@@ -370,7 +371,7 @@ int rdecl sched_ss_adjust(void);
 void rdecl sched_ss_update(thread_t *thp,
                            sched_info_t *ssinfo,
                            sched_replenish_t *ssrepl,
-                           int drop);
+                           bool expired);
 void rdecl sched_ss_block(thread_t *thp, int preempted);
 void rdecl sched_ss_queue(thread_t *thp);
 

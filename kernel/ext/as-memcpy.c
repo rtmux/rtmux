@@ -37,6 +37,34 @@
 
 #include <core/globals.h>
 
+/* The compare-and-swap of page-merge.h: one LR/SC pair that is not tried again
+ * here. GCC's __atomic_compare_exchange_n loops on a failed SC even when asked
+ * for the weak form, for as long as another hart stores beside the word.
+ * Interrupts are off around the pair: a store made on the same hart does not
+ * have to break an LR reservation, and neither does the sret that returns to
+ * the thread that makes it.
+ */
+static inline int page_merge_cas(uint64_t *word, uint64_t *cur, uint64_t want)
+{
+    unsigned long sie = interrupt_save();
+    unsigned long failed = 1;
+    uint64_t seen;
+
+    __asm__ volatile(
+        "   lr.d %0, (%2)\n"
+        "   bne %0, %3, 1f\n"
+        "   sc.d %1, %4, (%2)\n"
+        "1:"
+        : "=&r"(seen), "+&r"(failed)
+        : "r"(word), "r"(*cur), "r"(want)
+        : "memory");
+    interrupt_restore(sie);
+    *cur = seen;
+    return !failed;
+}
+#define PAGE_MERGE_CAS page_merge_cas
+#include "page-merge.h"
+
 /* Public ABI for the kcall_args and direction enum. */
 struct kcall_args_as_memcpy {
     pid_t target_pid;
@@ -225,5 +253,84 @@ void kext_kpage_zero(void *data)
             (int64_t) (r_time() - deadline) >= 0)
             break;
     }
+    SETKSTATUS(act, EOK);
+}
+
+
+/* kext_kpage_merge — change bytes of a page that user mappings may be storing
+ * to at the same time (page-merge.h): each of the "len" bytes at physical
+ * address "paddr" that still equals its byte in "base" becomes the one in
+ * "new", and one that does not is a store and stays. "base" or "new" may be
+ * NULL, for zeros; otherwise they are roottask's own buffers.
+ *
+ * Used by roottask (servers/roottask/mem/as/msync.c) to bring a file's bytes
+ * into a cached page, or to zero what the file lost, where it cannot take the
+ * mappings' write access away first.
+ *
+ * The range lies within one 4 KiB page of one sysram block; as for
+ * kext_kpage_zero, who owns the page is not checked. It is merged KMERGE_PIECE
+ * bytes at a time, each piece with at most KMERGE_TRIES compare-and-swaps, the
+ * ones that another hart's store makes fail included. After a piece that ran
+ * out of them, or with a preemption pending, the call returns with paddr, base,
+ * new and len at the part not yet merged, and the caller calls again until len
+ * is 0.
+ */
+struct kcall_args_kpage_merge {
+    paddr_t paddr;
+    const uint8_t *base;
+    const uint8_t *new;
+    size_t len;
+};
+
+#define KMERGE_PIECE 256u
+#define KMERGE_TRIES (2 * KMERGE_PIECE / 8)
+
+void kext_kpage_merge(void *data)
+{
+    struct kcall_args_kpage_merge *kap = data;
+    struct kcall_args_kpage_merge a = *kap;
+    thread_t *act = get_active_thread(get_cpunum());
+    uint8_t base[KMERGE_PIECE], new[KMERGE_PIECE];
+
+    if (a.len == 0) {
+        SETKSTATUS(act, EOK);
+        return;
+    }
+    if (a.len > __PAGESIZE - (a.paddr & (__PAGESIZE - 1)) ||
+        !pa_sysram_contains(a.paddr, a.len) ||
+        (uintptr_t) a.base >= KERNEL_VIRT_BASE - __PAGESIZE ||
+        (uintptr_t) a.new >= KERNEL_VIRT_BASE - __PAGESIZE) {
+        SETKSTATUS(act, EINVAL);
+        return;
+    }
+    /* A merge with zeros is a zeroing, which a test can make fail. */
+    if (!a.new && inject_kpage_zero_fail(act)) {
+        SETKSTATUS(act, EIO);
+        return;
+    }
+
+    for (;;) {
+        size_t n = a.len < KMERGE_PIECE ? a.len : KMERGE_PIECE;
+        size_t done;
+
+        if ((a.base && xfer_memcpy(base, a.base, n)) ||
+            (a.new && xfer_memcpy(new, a.new, n))) {
+            *kap = a; /* the pieces before this one are merged */
+            SETKSTATUS(act, EFAULT);
+            return;
+        }
+        done = page_merge((void *) ((uintptr_t) a.paddr + KERNEL_VIRT_BASE),
+                          a.base ? base : NULL, a.new ? new : NULL, n,
+                          KMERGE_TRIES);
+        a.paddr += done;
+        a.base = a.base ? a.base + done : NULL;
+        a.new = a.new ? a.new + done : NULL;
+        a.len -= done;
+        if (!a.len || done < n || NEED_PREEMPT(act) ||
+            (atomic_load_explicit(&act->async_flags, memory_order_relaxed) &
+             (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)))
+            break;
+    }
+    *kap = a;
     SETKSTATUS(act, EOK);
 }

@@ -158,6 +158,67 @@ static int nthr_timer_at_limit(void)
     return 249;
 }
 
+/* A client for nthr_event_at_limit: send to the connection at arg and wait. */
+static void *nthr_event_client(void *arg)
+{
+    char c = 0;
+
+    (void) msg_send(*(int *) arg, &c, 1, &c, 1);
+    return NULL;
+}
+
+/* A SIGEV_THREAD event cannot start its callback, so neither delivering nor
+ * verifying one for a process with no thread slot left may report success.
+ * 0 if both fail with EINVAL, 247 if one does not, 254 when setup failed.
+ */
+static int nthr_event_at_limit(int own)
+{
+    struct rlimit rl;
+    struct sigevent ev = {0};
+    pthread_t client, extra;
+    char c = 0;
+    int chid, coid, rcvid, ret = 254;
+
+    SIGEV_THREAD_INIT(&ev, nthr_timer_notify, NULL, NULL);
+    if (getrlimit(RLIMIT_NTHR, &rl) != 0)
+        return 254;
+    rl.rlim_cur = (rlim_t) own + 1;
+    if (setrlimit(RLIMIT_NTHR, &rl) != 0 || !test_chan_open(0, &chid, &coid))
+        return 254;
+    if (pthread_create(&client, NULL, nthr_event_client, &coid) == 0) {
+        test_receive_within(5000000000ULL);
+        rcvid = msg_receive(chid, &c, 1, NULL);
+        if (rcvid > 0 && pthread_create(&extra, NULL, opt_thread_noop, NULL) == EAGAIN) {
+            int delivered, verified, self, err[3];
+
+            errno = 0;
+            delivered = msg_deliver_event(rcvid, &ev);
+            err[0] = errno;
+            errno = 0;
+            verified = msg_verify_event(rcvid, &ev);
+            err[1] = errno;
+            errno = 0;
+            self = msg_verify_event(0, &ev);
+            err[2] = errno;
+            ret = delivered == -1 && err[0] == EINVAL && verified == -1 && err[1] == EINVAL &&
+                          self == -1 && err[2] == EINVAL
+                      ? 0
+                      : 247;
+            if (ret)
+                fprintf(stderr, "SIGEV_THREAD deliver %d (%d), verify %d (%d) and %d (%d)\n",
+                        delivered, err[0], verified, err[1], self, err[2]);
+        }
+        if (rcvid > 0)
+            (void) msg_reply(rcvid, 0, &c, 1);
+        else
+            (void) channel_destroy(chid);
+        (void) pthread_join(client, NULL);
+    }
+    (void) __connect_detach((uint64_t) coid);
+    (void) channel_destroy(chid);
+    return ret;
+}
+
 /* posix_nthr_limit_child: lower this process's RLIMIT_NTHR soft limit to
  * NTHR_LIMIT and create held threads until pthread_create refuses one. The
  * process may run threads of its own besides main, so it counts them first:
@@ -169,8 +230,9 @@ static int nthr_timer_at_limit(void)
  * refused with EAGAIN, 252 when the raised limit let none in, 253 when a limit
  * of zero, below the one running thread, was not refused with EINVAL, 254 when
  * setup failed and 255 when no create was refused. The final-slot race returns
- * 250 for the wrong admission results, 249 for the wrong timer result and
- * 248 if the process fails to return to its baseline before a race.
+ * 250 for the wrong admission results, 249 for the wrong timer result, 248 if
+ * the process fails to return to its baseline before a race and 247 for the
+ * wrong event delivery result.
  */
 int posix_nthr_limit_child(void)
 {
@@ -222,6 +284,9 @@ int posix_nthr_limit_child(void)
     sem_destroy(&hold);
     if (ret)
         return ret;
+    ret = nthr_wait_baseline(own) ? nthr_event_at_limit(own) : 248;
+    if (ret)
+        return ret;
     rl.rlim_cur = (rlim_t) own + 2;
     if (setrlimit(RLIMIT_NTHR, &rl) != 0)
         return 254;
@@ -266,7 +331,8 @@ void test_posix_options(void)
             pid_t got = test_waitpid(pid, &status);
 
             snprintf(detail, sizeof detail,
-                     "child status %#x (248 retirement, 249 SIGEV_THREAD timer, 250 last-slot race)",
+                     "child status %#x (247 SIGEV_THREAD delivery, 248 retirement, 249 SIGEV_THREAD "
+                     "timer, 250 last-slot race)",
                      status);
             check(got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
                   "pthread_create past RLIMIT_NTHR is EAGAIN", detail);

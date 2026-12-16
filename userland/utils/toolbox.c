@@ -167,7 +167,8 @@ static const struct toolbox_applet applets[] = {
      "| "
      "stall-block PID TID [MS] | stall-ready PID TID MS | stall-steal PID TID "
      "MS | "
-     "stall-reprio PID TID MS | stall-timer-fire PID TID MS | "
+     "stall-reprio PID TID MS | stall-reprio-lock PID TID MS | "
+     "stall-ready-link PID TID MS | stall-timer-fire PID TID MS | "
      "poke PID TID ready|stop|unblock | sched-stats | steal-stats [CPUS] | "
      "as-lock-stats | "
      "serve | "
@@ -206,7 +207,11 @@ static const struct toolbox_applet applets[] = {
      "block-release-sender PID TID [repair] | "
      "xfer-trace PID | xfer-stats N | copier-hold-info | "
      "stall-claim-held PID MS | stall-force-claimed PID MS | "
-     "stall-notify-claim PID MS | stall-seen-ready PID MS | "
+     "stall-notify-claim PID MS | stall-notify-status PID MS | "
+     "stall-ss-drop PID MS | stall-ss-restore PID MS | "
+     "ss-watch PID TID | switch-unblock PID TID | switch-unblock-taken | "
+     "ss-stats N | "
+     "stall-seen-ready PID MS [parked|copy|now|dead] | "
      "stall-cap-peek PID TID | stall-send-pick PID TID | "
      "stall-cap-sweep PID TID MS | "
      "grant-cap PID ipc|pa|debug|process|sched | net-cred PID COID | "
@@ -224,7 +229,10 @@ static const struct toolbox_applet applets[] = {
      "busy-settle-report | rcu-stall-waits HART [reset] | "
      "poison-process PID | poison-status | poison-release | "
      "stall-remote-pin PID MS | remote-pin-seen | stall-keydata PID MS | "
-     "stall-attach-publish PID MS | fail-cred-alloc PID | "
+     "stall-attach-publish PID MS | stall-event-copied PID MS | "
+     "stall-detach PID MS | stall-detach-preempt PID MS | "
+     "stall-detach-woke PID MS | "
+     "fail-cred-alloc PID | "
      "soul-grow POOL PID | soul-grow-status"},
     {"kill", applet_kill, "kill [-SIG] PID ..."},
     {"login", applet_login, "login [USER]"},
@@ -3412,6 +3420,8 @@ static int inject_check_stall_arm(const char *name)
         {"timer-fire", INJECT_OP_STALL_TIMER_FIRE, STALL_TIMER_FIRE},
         {"steal", INJECT_OP_STALL_STEAL, STALL_STEAL},
         {"reprio", INJECT_OP_STALL_REPRIO, STALL_REPRIO},
+        {"reprio-lock", INJECT_OP_STALL_REPRIO_LOCK, STALL_REPRIO_LOCK},
+        {"ready-link", INJECT_OP_STALL_READY_LINK, STALL_READY_LINK},
         {"block", INJECT_OP_STALL_BLOCK, STALL_BLOCK},
         {"cap-peek", INJECT_OP_STALL_CAP_PEEK, STALL_CAP_PEEK},
         {"send-pick", INJECT_OP_STALL_SEND_PICK, STALL_SEND_PICK},
@@ -4164,6 +4174,8 @@ static int applet_inject(int argc, char **argv)
             [STALL_STEAL] = "steal",
             [STALL_CANCEL] = "cancel",
             [STALL_REPRIO] = "reprio",
+            [STALL_REPRIO_LOCK] = "reprio-lock",
+            [STALL_READY_LINK] = "ready-link",
             [STALL_UNBLOCK_FORCE] = "unblock-force",
             [STALL_UNBLOCK_REPLY] = "unblock-reply",
             [STALL_KPAGE_ZERO] = "kpage-zero",
@@ -4198,6 +4210,10 @@ static int applet_inject(int argc, char **argv)
             [STALL_CAP_SWEEP] = "cap-sweep",
             [STALL_REMOTE_END] = "remote-end",
             [STALL_ATTACH_PUBLISH] = "attach-publish",
+            [STALL_EVENT_COPIED] = "event-copied",
+            [STALL_DETACH] = "detach",
+            [STALL_DETACH_PREEMPT] = "detach-preempt",
+            [STALL_DETACH_WOKE] = "detach-woke",
             [STALL_ARM] = "arm",
             [STALL_NETCON_READY] = "netcon-ready",
             [INJECT_SITE_TURNSTILE] = "turnstile",
@@ -4226,7 +4242,13 @@ static int applet_inject(int argc, char **argv)
             [STALL_NOTIFY_CLAIM] = "notify-claim",
             [INJECT_SITE_NOTIFY_CLAIM_WOKEN] = "notify-claim-woken",
             [STALL_SEEN_READY] = "seen-ready",
-            [INJECT_SITE_SEEN_READY_PARKED] = "seen-ready-parked",
+            [INJECT_SITE_SEEN_READY_DONE] = "seen-ready-done",
+            [STALL_NOTIFY_STATUS] = "notify-status",
+            [INJECT_SITE_NOTIFY_STATUS_RELEASED] = "notify-status-released",
+            [STALL_SS_DROP] = "ss-drop",
+            [INJECT_SITE_SS_DROP_DONE] = "ss-drop-done",
+            [STALL_SS_RESTORE] = "ss-restore",
+            [INJECT_SITE_SS_RESTORE_DONE] = "ss-restore-done",
         };
         bool disarm_watch =
             !strcmp(argv[1], "site-watch") && !strcmp(argv[2], "imto-disarm");
@@ -4353,6 +4375,14 @@ static int applet_inject(int argc, char **argv)
                                   ? INJECT_OP_STALL_STEAL
                                   : INJECT_OP_STALL_REPRIO,
                               argv[2], argv[3], argv[4]);
+    } else if (argc == 2 && !strcmp(argv[1], "switch-unblock-taken")) {
+        rc = inject_call(INJECT_OP_SWITCH_UNBLOCK, 0, 0);
+    } else if (argc == 5 && !strcmp(argv[1], "stall-reprio-lock")) {
+        return inject_tid_arm(INJECT_OP_STALL_REPRIO_LOCK, argv[2], argv[3],
+                              argv[4]);
+    } else if (argc == 5 && !strcmp(argv[1], "stall-ready-link")) {
+        return inject_tid_arm(INJECT_OP_STALL_READY_LINK, argv[2], argv[3],
+                              argv[4]);
     } else if ((argc == 4 || argc == 5) && !strcmp(argv[1], "stall-block")) {
         return inject_tid_arm(INJECT_OP_STALL_BLOCK, argv[2], argv[3],
                               argc == 5 ? argv[4] : NULL);
@@ -4401,14 +4431,45 @@ static int applet_inject(int argc, char **argv)
                                                : INJECT_OP_STALL_TIMER_FIRE,
             argv[2], argv[3], argv[4]);
     } else if (argc == 4 && (!strcmp(argv[1], "stall-notify-claim") ||
-                             !strcmp(argv[1], "stall-seen-ready"))) {
-        uint64_t pid, ms;
+                             !strcmp(argv[1], "stall-notify-status") ||
+                             !strcmp(argv[1], "ss-watch") ||
+                             !strcmp(argv[1], "switch-unblock") ||
+                             !strcmp(argv[1], "stall-ss-drop") ||
+                             !strcmp(argv[1], "stall-ss-restore"))) {
+        /* A pid, and a time in ms or, for ss-watch and switch-unblock, a tid.
+         */
+        uint64_t pid, arg;
 
-        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms))
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &arg))
             return 2;
-        rc = inject_call(argv[1][6] == 'n' ? INJECT_OP_STALL_NOTIFY_CLAIM
-                                           : INJECT_OP_STALL_SEEN_READY,
-                         pid, ms);
+        rc = inject_call(
+            !strcmp(argv[1], "stall-notify-claim")
+                ? INJECT_OP_STALL_NOTIFY_CLAIM
+            : !strcmp(argv[1], "stall-notify-status")
+                ? INJECT_OP_STALL_NOTIFY_STATUS
+            : !strcmp(argv[1], "ss-watch")       ? INJECT_OP_SS_WATCH
+            : !strcmp(argv[1], "switch-unblock") ? INJECT_OP_SWITCH_UNBLOCK
+            : !strcmp(argv[1], "stall-ss-drop")  ? INJECT_OP_STALL_SS_DROP
+                                                 : INJECT_OP_STALL_SS_RESTORE,
+            pid, arg);
+    } else if ((argc == 4 || argc == 5) &&
+               !strcmp(argv[1], "stall-seen-ready")) {
+        static const char *const untils[] = {
+            [INJECT_SEEN_READY_PARKED] = "parked",
+            [INJECT_SEEN_READY_COPY] = "copy",
+            [INJECT_SEEN_READY_NOW] = "now",
+            [INJECT_SEEN_READY_DEAD] = "dead",
+        };
+        uint64_t pid, ms, until = INJECT_SEEN_READY_PARKED;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms) ||
+            ms > UINT32_MAX)
+            return 2;
+        if (argc == 5)
+            while (strcmp(argv[4], untils[until]) != 0)
+                if (++until == sizeof untils / sizeof untils[0])
+                    return 2;
+        rc = inject_call(INJECT_OP_STALL_SEEN_READY, pid, ms | until << 32);
     } else if (argc == 4 && (!strcmp(argv[1], "stall-claim-held") ||
                              !strcmp(argv[1], "stall-force-claimed"))) {
         rc = inject_call(argv[1][6] == 'c' ? INJECT_OP_STALL_CLAIM_HELD
@@ -4493,11 +4554,14 @@ static int applet_inject(int argc, char **argv)
         return 0;
     } else if (argc == 3 && !strcmp(argv[1], "xfer-trace")) {
         rc = inject_call(INJECT_OP_XFER_TRACE, strtoul(argv[2], NULL, 0), 0);
-    } else if (argc == 3 && !strcmp(argv[1], "xfer-stats")) {
+    } else if (argc == 3 && (!strcmp(argv[1], "ss-stats") ||
+                             !strcmp(argv[1], "xfer-stats"))) {
         /* Exit status: the counter, capped at 200 (it is a small number). */
-        rc = inject_call(INJECT_OP_XFER_STATS, strtoul(argv[2], NULL, 0), 0);
+        rc = inject_call(!strcmp(argv[1], "ss-stats") ? INJECT_OP_SS_STATS
+                                                      : INJECT_OP_XFER_STATS,
+                         strtoul(argv[2], NULL, 0), 0);
         if (rc >= 0)
-            printf("xfer-stats[%s]=%d\n", argv[2], rc);
+            printf("%s[%s]=%d\n", argv[1], argv[2], rc);
         return rc < 0 ? 255 : (rc > 200 ? 200 : rc);
     } else if (argc == 2 && !strcmp(argv[1], "copier-hold-info")) {
         static const char *const how[INJECT_COPIER_HOLD_HOWS] = {
@@ -4947,6 +5011,26 @@ static int applet_inject(int argc, char **argv)
             pid == 0)
             return 2;
         rc = inject_call(INJECT_OP_STALL_ATTACH_PUBLISH, pid, ms);
+    } else if (argc == 4 && !strcmp(argv[1], "stall-event-copied")) {
+        uint64_t pid, ms;
+
+        if (inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms) ||
+            pid == 0)
+            return 2;
+        rc = inject_call(INJECT_OP_STALL_EVENT_COPIED, pid, ms);
+    } else if (argc == 4 && !strncmp(argv[1], "stall-detach", 12)) {
+        const char *at = argv[1] + 12;
+        uint64_t pid, ms;
+
+        if ((*at && strcmp(at, "-preempt") && strcmp(at, "-woke")) ||
+            inject_parse_u64(argv[2], &pid) || inject_parse_u64(argv[3], &ms) ||
+            pid == 0)
+            return 2;
+        rc =
+            inject_call(!*at                   ? INJECT_OP_STALL_DETACH
+                        : !strcmp(at, "-woke") ? INJECT_OP_STALL_DETACH_WOKE
+                                               : INJECT_OP_STALL_DETACH_PREEMPT,
+                        pid, ms);
     } else if (argc == 4 && !strcmp(argv[1], "stall-keydata")) {
         uint64_t pid, ms;
 

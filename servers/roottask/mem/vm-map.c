@@ -327,7 +327,6 @@ int vm_map(ioserv_context_t *ctp,
     size_t pg_offset;
     pid_t pid;
     int handle_backed = 0;
-    int created_anon_shared = 0;
     uint32_t handle_flags = 0;
     pid = target->pid;
 
@@ -395,10 +394,10 @@ int vm_map(ioserv_context_t *ctp,
         if (status != EOK)
             return status;
 
-        /* A growth of the object, such as the sticky-file reload in vm_open_fd,
-         * counts in grow_busy until its mappings are made, which needs the
-         * object lock still held here. Hand it to the caller to wait for once
-         * its locks are dropped.
+        /* A growth of the object, such as a file found to have grown, counts in
+         * grow_busy until its mappings are made, which needs the object lock
+         * still held here. Hand it to the caller to wait for once its locks are
+         * dropped.
          */
         if (object &&
             __atomic_load_n(&object->mem.mm.grow_busy, __ATOMIC_ACQUIRE))
@@ -433,7 +432,6 @@ int vm_map(ioserv_context_t *ctp,
         if (!object) {
             return ENOMEM;
         }
-        created_anon_shared = 1;
         msg->i.flags &= ~(uint32_t) (MAP_ANON | MAP_PHYS);
         memobj_lock(object);
     }
@@ -441,8 +439,6 @@ int vm_map(ioserv_context_t *ctp,
     if (proc_thread_pool_reserve() != 0) {
         if (object) {
             memobj_unlock(object);
-            if (created_anon_shared)
-                (void) object_done(object);
             if (handle_backed)
                 path_object_done(object);
         }
@@ -495,18 +491,16 @@ int vm_map(ioserv_context_t *ctp,
 
     proc_thread_pool_reserve_done();
 
-    if (object) {
+    /* The mapping, if made, holds the object now. If not, this frees one
+     * created above: the lock was its only reference.
+     */
+    if (object)
         memobj_unlock(object);
-    }
-    /* The mapping, if made, holds the object now. */
     if (handle_backed)
         path_object_done(object);
 
-    if (status) {
-        if (created_anon_shared)
-            (void) object_done(object);
+    if (status)
         return status;
-    }
 
     msg->o.addr = (uintptr_t) addr;
     pg_offset = (uintptr_t) addr % root_vm_ops.pagesize;

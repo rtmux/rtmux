@@ -33,7 +33,13 @@ static int mem_handle;
 static dev_t mem_devno, shmem_devno, tymem_devno;
 static int tymem_handle;
 
+/* pos_lock orders the operations that move the offset: a read or write at the
+ * offset holds it from reading pos to storing it, an appending write around its
+ * commit, and lseek around its change. It is taken before any address-space or
+ * object lock. Other readers of pos take one snapshot without it.
+ */
 struct mem_ocb {
+    pthread_mutex_t pos_lock;
     _Atomic uint64_t pos;
     int ioflag;
     int tflags; /* for typed memory objects */
@@ -125,11 +131,53 @@ bool mem_write_fails(int stage)
 }
 #endif
 
+static struct mem_ocb *mem_ocb_alloc(void)
+{
+    struct mem_ocb *ocb = _scalloc(sizeof *ocb);
+
+    if (ocb && root_mutex_init_pi_r(&ocb->pos_lock) != EOK) {
+        _sfree(ocb, sizeof *ocb);
+        return NULL;
+    }
+    return ocb;
+}
+
+static void mem_ocb_free(struct mem_ocb *ocb)
+{
+    (void) pthread_mutex_destroy(&ocb->pos_lock);
+    _sfree(ocb, sizeof *ocb);
+}
+
+/* Take the offset lock of ocb. The holder may be copying from a client whose
+ * pages another worker has to fault in, so a worker that must wait reserves a
+ * spare one first, as the waits for the address-space locks do.
+ *
+ * Returns EOK, or EAGAIN without the lock when no worker can be reserved.
+ */
+static int mem_pos_lock(struct mem_ocb *ocb)
+{
+    int status = pthread_mutex_trylock(&ocb->pos_lock);
+
+    if (status != EBUSY)
+        return status;
+    if (proc_thread_pool_reserve() != 0)
+        return EAGAIN;
+    status = pthread_mutex_lock(&ocb->pos_lock);
+    proc_thread_pool_reserve_done();
+    return status;
+}
+
+static void mem_pos_unlock(struct mem_ocb *ocb)
+{
+    (void) pthread_mutex_unlock(&ocb->pos_lock);
+}
+
 /* A write of nbytes at pos that grows obp: reserve, copy, then publish. The
  * data is copied from the client into a buffer of roottask's own first, so a
  * failed client transfer cannot change the object. Reserve backing, map and
  * copy the destination before publishing the new EOF under the object lock. The
- * caller holds no lock.
+ * caller holds no lock but, for a write at the offset, that of the offset. An
+ * appending write (append_ocb) takes the latter here once its data is staged.
  *
  * Returns EOK or an errno.
  */
@@ -171,7 +219,16 @@ static int mem_write_grow(ioserv_context_t *ctp,
         return status;
     }
 
+    if (append_ocb) {
+        status = mem_pos_lock(append_ocb);
+        if (status != EOK) {
+            free(buf);
+            return status;
+        }
+    }
     if (proc_thread_pool_reserve() != 0) {
+        if (append_ocb)
+            mem_pos_unlock(append_ocb);
         free(buf);
         return EAGAIN;
     }
@@ -205,6 +262,8 @@ static int mem_write_grow(ioserv_context_t *ctp,
     proc_unlock_adp(ROOTTASK_PID);
     process_bind(0);
     proc_thread_pool_reserve_done();
+    if (append_ocb)
+        mem_pos_unlock(append_ocb);
     free(buf);
 
     /* The clients of the existing mappings see the new pages before the writer
@@ -214,93 +273,29 @@ static int mem_write_grow(ioserv_context_t *ctp,
     return status;
 }
 
-static int mem_read_write(ioserv_context_t *ctp,
-                          ioserv_msg_t *msg,
-                          struct mem_ocb *ocb)
+/* Move *moved bytes between the client and the object of ocb, or physical
+ * memory, at *pos. An appending write goes to the end of the object, and grows
+ * it, instead. skip is the length of the message header.
+ *
+ * Returns EOK with *moved the count transferred, which a read can make smaller,
+ * and *pos past it; or an errno with *pos of no use.
+ */
+static int mem_transfer(ioserv_context_t *ctp,
+                        ioserv_msg_t *msg,
+                        struct mem_ocb *ocb,
+                        uint64_t *pos,
+                        size_t *moved,
+                        size_t skip,
+                        bool append)
 {
     void *addr;
-    size_t nbytes, size;
+    size_t nbytes = *moved, size;
     process_t *proc;
-    path_object_t *obp;
-    uint64_t *pos;
-    uint64_t offset;
-    size_t skip;
-    unsigned xtype;
+    path_object_t *obp = ocb->object;
     int writing = msg->type == _IO_WRITE;
-    bool append = false;
-    int combined;
+    int combined = (msg->combine.combine_len & _IO_COMBINE_FLAG) != 0;
     int client_locked = 0;
 
-    if (!ocb) {
-        nbytes = 0;
-        goto ok;
-    }
-    if (!(ocb->ioflag &
-          ((msg->type == _IO_READ) ? _IO_FLAG_RD : _IO_FLAG_WR))) {
-        return EBADF;
-    }
-    skip = writing ? sizeof(msg->write.i) : sizeof(msg->read.i);
-    if (ctp->size < 0 || (size_t) ctp->size < skip ||
-        (uintptr_t) msg % (writing ? _Alignof(struct _io_write)
-                                   : _Alignof(struct _io_read)) !=
-            0)
-        return EBADMSG;
-    combined = (msg->combine.combine_len & _IO_COMBINE_FLAG) != 0;
-    if (writing) {
-        if (msg->write.i.nbytes < 0)
-            return EINVAL;
-        nbytes = (size_t) msg->write.i.nbytes;
-        xtype = msg->write.i.xtype;
-    } else {
-        nbytes = msg->read.i.nbytes;
-        xtype = msg->read.i.xtype;
-    }
-    if (nbytes > INT32_MAX)
-        return EINVAL;
-
-    obp = ocb->object;
-    switch (xtype & _IO_XTYPE_MASK) {
-    case _IO_XTYPE_NONE:
-        append = writing && (ocb->ioflag & O_APPEND) && obp;
-        offset = append ? 0 : ocb->pos;
-        pos = &offset;
-        break;
-    case _IO_XTYPE_OFFSET: {
-        off64_t requested_offset;
-
-        skip = writing ? sizeof(io_pwrite_t) : sizeof(io_pread_t);
-        if ((size_t) ctp->size < skip ||
-            (uintptr_t) msg %
-                    (writing ? _Alignof(io_pwrite_t) : _Alignof(io_pread_t)) !=
-                0)
-            return EBADMSG;
-        requested_offset = writing ? ((io_pwrite_t *) msg)->offset.offset
-                                   : ((io_pread_t *) msg)->offset.offset;
-        if (requested_offset < 0)
-            return EINVAL;
-        offset = (uint64_t) requested_offset;
-        pos = &offset;
-        break;
-    }
-    default: /* this really shouldn't happen, but just in case */
-        return ENOSYS;
-    }
-
-    if (writing &&
-        (ctp->offset < 0 || (size_t) ctp->offset > ctp->info.srcmsglen ||
-         skip > ctp->info.srcmsglen - (size_t) ctp->offset ||
-         nbytes > ctp->info.srcmsglen - (size_t) ctp->offset - skip))
-        return EBADMSG;
-    if (combined) {
-        size_t frame_size =
-            (unsigned) msg->combine.combine_len & ~(unsigned) _IO_COMBINE_FLAG;
-
-        if (frame_size > (size_t) ctp->size || skip > frame_size ||
-            (writing && nbytes > frame_size - skip))
-            return EBADMSG;
-    }
-    if (nbytes == 0)
-        goto ok;
     if (writing &&
         (*pos > MEM_WRITE_END_MAX || nbytes > MEM_WRITE_END_MAX - *pos))
         return EFBIG;
@@ -400,7 +395,7 @@ static int mem_read_write(ioserv_context_t *ctp,
                     process_bind(0);
                     proc_thread_pool_reserve_done();
                     nbytes = 0;
-                    goto ok;
+                    goto done;
                 }
                 nbytes = min(nbytes, size - *pos);
             }
@@ -461,10 +456,108 @@ static int mem_read_write(ioserv_context_t *ctp,
 
 written:
     *pos += nbytes;
-    if ((xtype & _IO_XTYPE_MASK) == _IO_XTYPE_NONE && !append)
-        ocb->pos = *pos;
     if (obp && writing)
         obp->mem.pm.mtime = time(0);
+
+done:
+    *moved = nbytes;
+    return EOK;
+}
+
+static int mem_read_write(ioserv_context_t *ctp,
+                          ioserv_msg_t *msg,
+                          struct mem_ocb *ocb)
+{
+    size_t nbytes;
+    uint64_t offset = 0;
+    size_t skip;
+    unsigned xtype;
+    int writing = msg->type == _IO_WRITE;
+    bool append = false;
+    bool at_offset = false; /* reads and moves the offset of ocb */
+    int status;
+
+    if (!ocb) {
+        nbytes = 0;
+        goto ok;
+    }
+    if (!(ocb->ioflag &
+          ((msg->type == _IO_READ) ? _IO_FLAG_RD : _IO_FLAG_WR))) {
+        return EBADF;
+    }
+    skip = writing ? sizeof(msg->write.i) : sizeof(msg->read.i);
+    if (ctp->size < 0 || (size_t) ctp->size < skip ||
+        (uintptr_t) msg % (writing ? _Alignof(struct _io_write)
+                                   : _Alignof(struct _io_read)) !=
+            0)
+        return EBADMSG;
+    if (writing) {
+        if (msg->write.i.nbytes < 0)
+            return EINVAL;
+        nbytes = (size_t) msg->write.i.nbytes;
+        xtype = msg->write.i.xtype;
+    } else {
+        nbytes = msg->read.i.nbytes;
+        xtype = msg->read.i.xtype;
+    }
+    if (nbytes > INT32_MAX)
+        return EINVAL;
+
+    switch (xtype & _IO_XTYPE_MASK) {
+    case _IO_XTYPE_NONE:
+        append = writing && (ocb->ioflag & O_APPEND) && ocb->object;
+        at_offset = !append;
+        break;
+    case _IO_XTYPE_OFFSET: {
+        off64_t requested_offset;
+
+        skip = writing ? sizeof(io_pwrite_t) : sizeof(io_pread_t);
+        if ((size_t) ctp->size < skip ||
+            (uintptr_t) msg %
+                    (writing ? _Alignof(io_pwrite_t) : _Alignof(io_pread_t)) !=
+                0)
+            return EBADMSG;
+        requested_offset = writing ? ((io_pwrite_t *) msg)->offset.offset
+                                   : ((io_pread_t *) msg)->offset.offset;
+        if (requested_offset < 0)
+            return EINVAL;
+        offset = (uint64_t) requested_offset;
+        break;
+    }
+    default: /* this really shouldn't happen, but just in case */
+        return ENOSYS;
+    }
+
+    if (writing &&
+        (ctp->offset < 0 || (size_t) ctp->offset > ctp->info.srcmsglen ||
+         skip > ctp->info.srcmsglen - (size_t) ctp->offset ||
+         nbytes > ctp->info.srcmsglen - (size_t) ctp->offset - skip))
+        return EBADMSG;
+    if (msg->combine.combine_len & _IO_COMBINE_FLAG) {
+        size_t frame_size =
+            (unsigned) msg->combine.combine_len & ~(unsigned) _IO_COMBINE_FLAG;
+
+        if (frame_size > (size_t) ctp->size || skip > frame_size ||
+            (writing && nbytes > frame_size - skip))
+            return EBADMSG;
+    }
+    if (nbytes == 0)
+        goto ok;
+
+    if (at_offset) {
+        status = mem_pos_lock(ocb);
+        if (status != EOK)
+            return status;
+        offset = ocb->pos;
+    }
+    status = mem_transfer(ctp, msg, ocb, &offset, &nbytes, skip, append);
+    if (at_offset) {
+        if (status == EOK)
+            ocb->pos = offset;
+        mem_pos_unlock(ocb);
+    }
+    if (status != EOK)
+        return status;
 
 ok:
     _IO_SET_READ_NBYTES(ctp, nbytes);
@@ -510,7 +603,7 @@ static int mem_close_ocb(ioserv_context_t *ctp, void *reserved, void *vocb)
             }
             path_object_done(obp);
         }
-        _sfree(ocb, sizeof *ocb);
+        mem_ocb_free(ocb);
     }
     return EOK;
 }
@@ -521,10 +614,14 @@ static int mem_lseek(ioserv_context_t *ctp, io_lseek_t *msg, void *vocb)
     struct mem_ocb *ocb = vocb;
     uint64_t pos;
     uint64_t size;
+    int status;
 
     if (!ocb) {
         return EOK;
     }
+    status = mem_pos_lock(ocb);
+    if (status != EOK)
+        return status;
     pos = (uint64_t) msg->i.offset;
     switch (msg->i.whence) {
     case SEEK_SET:
@@ -537,13 +634,15 @@ static int mem_lseek(ioserv_context_t *ctp, io_lseek_t *msg, void *vocb)
         pos = size + pos;
         break;
     default:
+        mem_pos_unlock(ocb);
         return EINVAL;
     }
     ocb->pos = pos;
+    mem_pos_unlock(ocb);
     if (msg->i.combine_len & _IO_COMBINE_FLAG) {
         return EOK;
     }
-    msg->o = ocb->pos;
+    msg->o = pos;
     return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
 }
 
@@ -915,15 +1014,17 @@ static int mem_flock_range(const struct mem_ocb *ocb,
                            off_t *pe)
 {
     off_t base, start, end;
+    uint64_t pos;
 
     switch (fl->l_whence) {
     case SEEK_SET:
         base = 0;
         break;
     case SEEK_CUR:
-        if (ocb->pos > (uint64_t) MEM_FLOCK_END_MAX)
+        pos = ocb->pos;
+        if (pos > (uint64_t) MEM_FLOCK_END_MAX)
             return EOVERFLOW;
-        base = (off_t) ocb->pos;
+        base = (off_t) pos;
         break;
     case SEEK_END:
         if ((size_t) OBJECT_SIZE(obp) > (size_t) MEM_FLOCK_END_MAX)
@@ -1537,7 +1638,7 @@ static int open_object(ioserv_context_t *ctp,
                !proc_isaccess(0, &ctp->info)) {
         return EPERM;
     }
-    if (!(ocb = _scalloc(sizeof *ocb))) {
+    if (!(ocb = mem_ocb_alloc())) {
         return ENOMEM;
     }
 
@@ -1546,10 +1647,13 @@ static int open_object(ioserv_context_t *ctp,
 
     ctp->id = mem_handle;
     if (ioserv_open_bind(ctp, ocb, &mem_io_funcs) == -1) {
+        int status = errno;
+
         if (object) {
             path_object_done(object);
         }
-        return errno;
+        mem_ocb_free(ocb);
+        return status;
     }
 
     return EOK;
@@ -1628,6 +1732,7 @@ int tymem_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
     struct mem_ocb *ocb;
     unsigned tflags;
     unsigned count;
+    int status;
 
     if (msg->connect.path_len + sizeof(*msg) >= ctp->msg_max_size) {
         return ENAMETOOLONG;
@@ -1676,37 +1781,36 @@ int tymem_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra)
         }
     }
 
-    ocb = _scalloc(sizeof *ocb);
-    if (!ocb) {
-        errno = ENOMEM;
-        goto fail1;
-    }
+    ocb = mem_ocb_alloc();
+    if (!ocb)
+        return ENOMEM;
 
     ocb->tflags = (int) tflags;
     ocb->ioflag = (int) msg->connect.ioflag;
 
-    errno = vm_tymem_open(msg->connect.path, ocb->tflags, &ocb->object,
-                          ctp->info.pid);
-    if (errno != EOK)
+    status = vm_tymem_open(msg->connect.path, ocb->tflags, &ocb->object,
+                           ctp->info.pid);
+    if (status != EOK)
         goto fail2;
 
     /* RUSH1: need permission checking on path */
 
     ctp->id = mem_handle;
-    if (ioserv_open_bind(ctp, ocb, &tymem_io_funcs) == -1)
+    if (ioserv_open_bind(ctp, ocb, &tymem_io_funcs) == -1) {
+        status = errno;
         goto fail3;
+    }
 
     path_object_clone(ocb->object);
     return EOK;
 
+    /* The cleanup may change errno. */
 fail3:
     (void) object_done(ocb->object);
 
 fail2:
-    _sfree(ocb, sizeof(*ocb));
-
-fail1:
-    return errno;
+    mem_ocb_free(ocb);
+    return status;
 }
 
 

@@ -9,19 +9,17 @@
  *
  * Roottask keeps the memory object of a mapped file whose mode has S_ISVTX
  * (a sticky file), and when a later mmap finds the file's mtime changed it
- * reloads the content for everyone sharing it: vm_open_fd resizes the object
- * to 0 and back. It does so holding the mapping process's address-space lock
- * and the object lock, so the growth cannot map the pages of the other
- * mappings there; vm_grow_drain does it once the locks are dropped. Before
- * that, the shrink left every page of an existing mapping marked past the end,
- * and its next access was SIGBUS.
+ * reloads the content for everyone sharing it: it reads the file again into
+ * the object's pages, in place, so that a process that loads from its mapping
+ * all the while reads the old bytes or the new ones and never faults.
  *
  * No file system in the test image has sticky files with a changing mtime, so
  * a child serves one (--sticky-server): every read returns the current
  * version byte, and stat reports the current mtime. A holder child maps the
  * file and reads version 'A'; the parent bumps the version to 'B' and the
- * mtime, maps the file itself (the reload), and the holder reads its page
- * again through the mapping it already had. It must see 'B' and not fault.
+ * mtime and maps the file itself (the reload), then does so many times more,
+ * while the holder loads from its page through the mapping it already had. The
+ * holder must not fault, and must see 'B' in the end.
  * Last, the file loses S_ISVTX and is mapped once more, so roottask does not
  * keep the object (and its connection to the dead server) for the sticky
  * timeout after the test, where the leak gauges would count it.
@@ -62,6 +60,7 @@
 #define SR_COLD_MOUNT "/k86-cold"
 #define SR_COLD_FILE SR_COLD_MOUNT "/file"
 #define SR_CTL "/rtmux-sticky-reload"
+#define SR_RELOADS 40 /* even: the last content is 'B' */
 #define SR_WAIT_MS 20000
 
 /* Shared between the parent, the server and the holder. */
@@ -101,9 +100,16 @@ struct sr_ctl {
     atomic_int bad_entry; /* range server: reads answer through vector */
     iov_t vector[2];      /* that vector, which the reply itself overwrites */
     atomic_int huge;  /* stat reports a size of INT64_MAX (1) or -1 (2), or 0 */
+    atomic_int pages; /* stat reports a size of this many pages when not 0 */
     atomic_int stats; /* stats taken */
-    atomic_int stat_hold; /* the next stat waits for 0, its answer taken */
+    atomic_int reads; /* reads asked for */
+    atomic_int stat_hold; /* ms the next stat waits for 0, its answer taken */
+    atomic_int stat_skip; /* stats answered at once before that one */
     atomic_int stat_held; /* a stat is waiting for that */
+    atomic_int trickle_ms; /* a read gives one byte, this late, when not 0 */
+    atomic_int trickle_from; /* the offset such reads start at, or above */
+    atomic_int write_maps; /* a write maps and unmaps memory of its own */
+    atomic_int pace_ms; /* a read gives 1 KiB at most, so late for each */
 };
 
 static struct sr_ctl *sr_map_ctl(int create)
@@ -176,6 +182,17 @@ static int sr_close_ocb(ioserv_context_t *ctp, void *reserved, void *ocb)
     return EOK;
 }
 
+/* Be late with an answer by ms milliseconds, or until the test clears on. By
+ * the clock: short sleeps that each take longer would add up.
+ */
+static void sr_late(atomic_int *on, int ms)
+{
+    uint64_t until = test_mono_ns() + (uint64_t) ms * 1000000;
+
+    while (atomic_load(on) && test_mono_ns() < until)
+        sleep_ms(10);
+}
+
 static int sr_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
 {
     int ino = atomic_load(&sr_server_ctl->ino);
@@ -195,15 +212,26 @@ static int sr_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
         msg->o.st_size = INT64_MAX;
     else if (atomic_load(&sr_server_ctl->huge) == 2)
         msg->o.st_size = -1;
+    else if (atomic_load(&sr_server_ctl->pages))
+        msg->o.st_size = atomic_load(&sr_server_ctl->pages) * (off_t) SR_PAGE;
     atomic_fetch_add(&sr_server_ctl->stats, 1);
     msg->o.st_mtime = atomic_load(&sr_server_ctl->mtime);
     /* The answer above is what the file was; it arrives when let go. */
     if (atomic_load(&sr_server_ctl->stat_hold) &&
+        atomic_fetch_sub(&sr_server_ctl->stat_skip, 1) <= 0 &&
         !atomic_exchange(&sr_server_ctl->stat_held, 1)) {
-        for (int i = 0; i < 200 && atomic_load(&sr_server_ctl->stat_hold); ++i)
-            (void) nanosleep(&(struct timespec) {.tv_nsec = 10000000}, NULL);
+        sr_late(&sr_server_ctl->stat_hold,
+                atomic_load(&sr_server_ctl->stat_hold));
     }
     return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+}
+
+/* Of the n bytes at pos, those before the offset in from. */
+static size_t sr_until(atomic_int *from, uint64_t pos, size_t n)
+{
+    uint64_t at = (uint64_t) atomic_load(from);
+
+    return pos < at && n > at - pos ? (size_t) (at - pos) : n;
 }
 
 static int sr_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
@@ -217,6 +245,7 @@ static int sr_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
         pos = (uint64_t) ((struct _xtype_offset *) (&msg->i + 1))->offset;
     else if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE)
         return ENOSYS;
+    atomic_fetch_add(&sr_server_ctl->reads, 1);
     /* Not for as long as the reader waits for its answer (a second). */
     if (atomic_load(&sr_server_ctl->read_hold) &&
         pos >= (uint64_t) atomic_load(&sr_server_ctl->read_hold)) {
@@ -231,8 +260,25 @@ static int sr_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
         n = 0;
     else if (n > size - pos)
         n = (size_t) (size - pos);
+    /* A read that reaches where reads fail or fall short stops there, so that
+     * the next one is the first to.
+     */
+    n = sr_until(&sr_server_ctl->read_fail, pos, n);
+    n = sr_until(&sr_server_ctl->short_from, pos, n);
+    n = sr_until(&sr_server_ctl->trickle_from, pos, n);
     if (n > sizeof sr_buf)
         n = sizeof sr_buf;
+    if (atomic_load(&sr_server_ctl->trickle_ms) && n && pos >= (uint64_t) atomic_load(&sr_server_ctl->trickle_from)) {
+        n = 1;
+        sr_late(&sr_server_ctl->trickle_ms,
+                atomic_load(&sr_server_ctl->trickle_ms));
+    }
+    int pace = atomic_load(&sr_server_ctl->pace_ms);
+
+    if (pace && n) {
+        n = n < 1024 ? n : 1024;
+        sr_late(&sr_server_ctl->pace_ms, (int) (n * (size_t) pace / 1024));
+    }
     if (atomic_load(&sr_server_ctl->stored)) {
         /* The buffer is the file: what was read last or written since. */
         SETIOV(ctp->iov, sr_buf + (pos < sizeof sr_buf ? pos : 0), n);
@@ -311,6 +357,14 @@ static int sr_write(ioserv_context_t *ctp, io_write_t *msg, void *ocb)
     pos = (uint64_t) xoff->offset;
     if (pos > sizeof sr_buf || n > sizeof sr_buf - pos)
         return EFBIG;
+    if (atomic_load(&sr_server_ctl->write_maps)) {
+        void *own = mmap(NULL, SR_PAGE, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+        if (own == MAP_FAILED)
+            return EIO;
+        (void) munmap(own, SR_PAGE);
+    }
     if (ioserv_msgread(ctp, sr_buf + pos, (int) n,
                        sizeof msg->i + sizeof *xoff) != (int) n)
         return EIO;
@@ -451,8 +505,20 @@ static int sr_hold(void)
     if (p[0] != 'A' || p[SR_PAGE - 1] != 'A')
         return 23;
     atomic_store(&ctl->held, 1);
-    if (!test_wait_flag(&ctl->go, 1, SR_WAIT_MS))
-        return 24;
+    /* Load all the while: no reload takes the page away. */
+    for (int ms = 0; !atomic_load(&ctl->go); ms += 10) {
+        uint64_t start;
+
+        if (ms >= SR_WAIT_MS)
+            return 24;
+        start = test_mono_ns();
+        while (test_mono_ns() - start < 10000000) {
+            unsigned char c = p[0];
+
+            if (c < 'A' || c > 'B')
+                return 25;
+        }
+    }
     atomic_store(&ctl->seen, p[SR_PAGE - 1]); /* a fault here is the failure */
     atomic_store(&ctl->held, 2);
     return 0;
@@ -596,6 +662,61 @@ static int sr_child_exit_store(void)
 /* The same with the file's server failing every stat from here on, so that the
  * exit's write-back has no size.
  */
+/* Store to the third page and exit, at the parent's word: the file has grown
+ * over that page again since the mapping was made.
+ */
+static int sr_child_exit_late(void)
+{
+    int rc = sr_child_start(PROT_READ | PROT_WRITE);
+
+    if (rc)
+        return rc;
+    atomic_store(&sr_child_ctl->held, 1);
+    if (!test_wait_flag(&sr_child_ctl->go, 1, SR_WAIT_MS))
+        return 52;
+    sr_child_map[2 * SR_PAGE + 9] = 's';
+    return 0;
+}
+
+/* Store and exit, at the parent's word, after the file has grown: the exit's
+ * write-back is what notices that.
+ */
+static int sr_child_exit_grown(void)
+{
+    int rc = sr_child_start(PROT_READ | PROT_WRITE);
+
+    if (rc)
+        return rc;
+    sr_child_map[0] = 'x'; /* the one page the file has */
+    atomic_store(&sr_child_ctl->held, 1);
+    return test_wait_flag(&sr_child_ctl->go, 1, SR_WAIT_MS) ? 0 : 52;
+}
+
+/* The same with an exec in place of the exit: the old image's unmap is what
+ * notices the growth, and the new image stays until the parent has looked.
+ */
+static int sr_child_exec_grown(void)
+{
+    char *argv[] = {"syscall_testing", "--sticky-reload-child", "exec-done",
+                    NULL};
+    int rc = sr_child_exit_grown();
+
+    if (rc)
+        return rc;
+    atomic_store(&sr_child_ctl->go, 0);
+    (void) execv("/bin/syscall_testing", argv);
+    return 53;
+}
+
+static int sr_child_exec_done(void)
+{
+    sr_child_ctl = sr_map_ctl(0);
+    if (!sr_child_ctl)
+        return 54;
+    atomic_store(&sr_child_ctl->held, 2);
+    return test_wait_flag(&sr_child_ctl->go, 1, SR_WAIT_MS) ? 0 : 55;
+}
+
 static int sr_child_exit_nostat(void)
 {
     int rc = sr_child_exit_store();
@@ -720,6 +841,14 @@ int sticky_reload_child(const char *what)
         return sr_child_invalidate_fails();
     if (!strcmp(what, "exit-store"))
         return sr_child_exit_store();
+    if (!strcmp(what, "exit-late"))
+        return sr_child_exit_late();
+    if (!strcmp(what, "exit-grown"))
+        return sr_child_exit_grown();
+    if (!strcmp(what, "exec-grown"))
+        return sr_child_exec_grown();
+    if (!strcmp(what, "exec-done"))
+        return sr_child_exec_done();
     if (!strcmp(what, "exit-nostat"))
         return sr_child_exit_nostat();
     if (!strcmp(what, "munmap-persist"))
@@ -1546,6 +1675,21 @@ void sticky_range_huge(int mode)
         atomic_store(&sr_range_ctl->huge, mode);
 }
 
+/* Have the server report a size of this many pages, more than it has bytes for;
+ * 0 for its own.
+ */
+void sticky_range_pages(int pages)
+{
+    if (sr_range_ctl)
+        atomic_store(&sr_range_ctl->pages, pages);
+}
+
+/* The reads the server was asked for. */
+int sticky_range_reads(void)
+{
+    return sr_range_ctl ? atomic_load(&sr_range_ctl->reads) : -1;
+}
+
 /* The stats the server has answered. */
 int sticky_range_stats(void)
 {
@@ -1571,16 +1715,18 @@ void sticky_range_ino(int ino)
         atomic_store(&sr_range_ctl->ino, ino);
 }
 
-/* Hold the next stat, after its answer is taken (0 lets it go), and whether
- * one is held.
+/* Hold one stat, the next after skip others, once its answer is taken, for at
+ * most ms (0 lets it go), and whether one is held.
  */
-void sticky_range_stat_hold(int on)
+void sticky_range_stat_hold(int ms, int skip)
 {
     if (!sr_range_ctl)
         return;
-    if (on)
+    if (ms) {
+        atomic_store(&sr_range_ctl->stat_skip, skip);
         atomic_store(&sr_range_ctl->stat_held, 0);
-    atomic_store(&sr_range_ctl->stat_hold, on);
+    }
+    atomic_store(&sr_range_ctl->stat_hold, ms);
 }
 
 int sticky_range_stat_held(void)
@@ -1609,6 +1755,38 @@ void sticky_range_read_hold(int from)
 int sticky_range_read_held(void)
 {
     return sr_range_ctl ? atomic_load(&sr_range_ctl->read_held) : 0;
+}
+
+/* Have each read from an offset on give one byte, ms late; 0 for none. */
+void sticky_range_read_trickle(int ms, int from)
+{
+    if (!sr_range_ctl)
+        return;
+    atomic_store(&sr_range_ctl->trickle_from, from);
+    atomic_store(&sr_range_ctl->trickle_ms, ms);
+}
+
+/* Have each read give 1 KiB at most, ms late for a whole one: slow, and steady
+ * whatever the size of the reads. 0 ends it.
+ */
+void sticky_range_read_pace(int ms)
+{
+    if (sr_range_ctl)
+        atomic_store(&sr_range_ctl->pace_ms, ms);
+}
+
+/* Have the server map and unmap memory of its own for each write it serves. */
+void sticky_range_write_maps(bool on)
+{
+    if (sr_range_ctl)
+        atomic_store(&sr_range_ctl->write_maps, on);
+}
+
+/* Whether the child runs the image it has put in its place. */
+bool sticky_range_child_execed(void)
+{
+    return sr_range_ctl &&
+           test_wait_flag(&sr_range_ctl->held, 2, SR_WAIT_MS) != 0;
 }
 
 void sticky_range_read_fail(int from)
@@ -1952,6 +2130,25 @@ void test_sticky_reload(void)
         }
         check(((volatile unsigned char *) p)[0] == 'B', "sticky reload new mapping sees the reload",
               "a mapping made after the file changed must read the new content");
+        (void) munmap(p, SR_PAGE);
+    }
+
+    /* And again, many times, under the holder's loads. */
+    for (int i = 0; i < SR_RELOADS; ++i) {
+        void *p = MAP_FAILED;
+
+        atomic_store(&ctl->version, i & 1 ? 'B' : 'A');
+        atomic_store(&ctl->mtime, 1002 + i);
+        fd = open(SR_FILE, O_RDONLY);
+        if (fd != -1) {
+            p = mmap(NULL, SR_PAGE, PROT_READ, MAP_SHARED, fd, 0);
+            (void) close(fd);
+        }
+        if (p == MAP_FAILED) {
+            snprintf(detail, sizeof detail, "reload %d: errno %d", i, errno);
+            test_fail("sticky reload remap", detail);
+            goto out;
+        }
         (void) munmap(p, SR_PAGE);
     }
 

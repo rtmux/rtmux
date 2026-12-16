@@ -61,7 +61,8 @@ static int nvme_identify(nvme_ctrl_t *c,
                          void *out,
                          size_t out_len)
 {
-    if (ident_buf_init() != 0)
+    /* The command that failed the controller may still write the buffer. */
+    if (atomic_load(&c->failed) || ident_buf_init() != 0)
         return -1;
     memset(ident_buf, 0, NVME_IDENT_BUF_SIZE);
 

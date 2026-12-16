@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <arch/plic-vector.h>
 
 /* Forward declaration — including <sys/dispatch.h> would pull in a lot of extra
@@ -76,6 +77,7 @@ typedef struct _dispatch dispatch_t;
 /* I/O queue depth and the fixed queue ID we use (one pair only). */
 #define NVME_IO_QDEPTH 64
 #define NVME_IO_QID 1u
+_Static_assert(NVME_IO_QID == 1, "gate[] and the queues are indexed by qid");
 
 /* Generic Identify buffer size (NVMe spec: always 4 KiB). */
 #define NVME_IDENT_BUF_SIZE 4096
@@ -240,9 +242,25 @@ typedef struct {
     pthread_t ist_tid;
     volatile int ist_ready;
 
+    /* How long one command may take; nvme_exec_cmd() gives up after it. */
+    uint32_t cmd_timeout_ms;
+
+    /* Set for good once a command was given up: the controller may still use
+     * that command's slot and buffer, so no command is sent and no doorbell
+     * rung again.
+     */
+    atomic_int failed;
+
+    /* The controller was enabled, and has not confirmed a reset since: it may
+     * read or write any memory it was given. Such memory must be kept, the
+     * process with it.
+     */
+    int live;
+
     /* Per-queue completion gate. Submitter clears done, rings the SQ doorbell,
-     * pthread_cond_wait()s. IST drains the CQ, copies status/cid, sets done,
-     * signals. One outstanding command per queue is all we issue today.
+     * pthread_cond_timedwait()s. nvme_drain_cq(), called by the IST, copies
+     * status/cid, sets done, signals. mtx also guards the CQ head and phase.
+     * One outstanding command per queue is all we issue today.
      */
     struct {
         pthread_mutex_t mtx;
@@ -313,20 +331,43 @@ static inline void nvme_wr64(const nvme_ctrl_t *c, uint32_t off, uint64_t v)
 int nvme_reset(nvme_ctrl_t *c);
 int nvme_enable(nvme_ctrl_t *c);
 int nvme_setup_admin_queues(nvme_ctrl_t *c);
-void nvme_teardown_admin_queues(nvme_ctrl_t *c);
 
-/* Submit one SQE on queue <qid> (0 = admin) and poll its CQ for the matching
+/* Time limit of one command: comfortably above NVMe 1.4's worst-case
+ * administrative timings, and fine for the short synchronous I/O we issue.
+ */
+#define NVME_CMD_TIMEOUT_MS 30000u
+
+/* Submit one SQE on queue <qid> (0 = admin) and wait for the matching
  * completion. Assigns cmd->cid; returns the 15-bit Status Field (0 on success)
- * or -1 on timeout / malformed reply.
+ * or -1 once the controller has failed (c->failed): cmd_timeout_ms passed, or
+ * the reply was malformed. The -1 comes at most max(1, CAP.TO) x 500 ms after
+ * that limit, the time a reset may take. One thread submits for the whole
+ * controller.
  */
 int nvme_exec_cmd(nvme_ctrl_t *c, uint32_t qid, nvme_sqe_t *cmd);
+
+/* Set up the per-queue completion gates. Returns 0, or -1 on failure. */
+int nvme_gate_init(nvme_ctrl_t *c);
+
+/* Take the completion at the head of queue <qid>, if there is one, and signal
+ * its gate.
+ *
+ * Returns the number of entries taken, 0 or 1.
+ */
+unsigned nvme_drain_cq(nvme_ctrl_t *c, uint32_t qid);
+
+/* Stop the controller, for good: silence its interrupt and reset it.
+ *
+ * Returns 0, or -1 if it does not confirm the reset and so may still use our
+ * memory.
+ */
+int nvme_stop(nvme_ctrl_t *c);
 
 int nvme_identify_controller(nvme_ctrl_t *c, nvme_id_ctrl_t *out);
 int nvme_identify_active_ns_list(nvme_ctrl_t *c, uint32_t *nsids /* [1024] */);
 int nvme_identify_namespace(nvme_ctrl_t *c, uint32_t nsid, nvme_id_ns_t *out);
 
 int nvme_create_io_queues(nvme_ctrl_t *c);
-void nvme_teardown_io_queues(nvme_ctrl_t *c);
 
 /* Read <nblocks> LBAs starting at <slba> from <nsid> into <buf>. <buf> must be
  * page-aligned; caller passes a single-page MAP_ANON region so PRP2 stays zero.

@@ -117,6 +117,8 @@ ssize_t proc_read_wait_ex(int fd,
                           off64_t off,
                           uint64_t wait_ns,
                           bool *local_expired);
+struct stat;
+int proc_fstat_wait(int fd, struct stat *sbuf, uint64_t wait_ns);
 ssize_t proc_readv(int fd,
                    const iov_t *iov,
                    int niov,

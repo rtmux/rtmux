@@ -306,6 +306,12 @@ static int nvme_write(ioserv_context_t *ctp, io_write_t *msg, nvme_ocb_t *ocb)
     if (rc != EOK)
         return rc;
 
+    /* A write that was given up may still be read from the bounce page, and
+     * must not find the data of a later one there.
+     */
+    if (atomic_load(&g_ctrl->failed))
+        return EIO;
+
     /* Read-modify-write when the payload does not cover whole LBAs. */
     if (head_skip != 0 || nbytes != (size_t) (nlba * g_ctrl->ns_lba_size)) {
         if (nvme_cmd_read(g_ctrl, rg->nsid, first_lba, (uint16_t) nlba,
@@ -660,6 +666,9 @@ int nvme_ioserv_run(nvme_ctrl_t *c, dispatch_t *dpp)
                 "dev-nvme: no usable GPT (rc=%d) — raw /dev/nvme0n1 only\n",
                 rc);
     }
+
+    if (atomic_load(&c->failed))
+        return -1;
 
     fprintf(stderr,
             "dev-nvme: ready (%u path(s), first NS %lu MiB %lu B/LBA)\n",

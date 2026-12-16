@@ -23,6 +23,9 @@ extern const struct object_funcs mem_funcs;
 int vm_grow(path_object_t *obp, size_t size);
 void vm_grow_drain(path_object_t *grown);
 
+/* The same for what a range of a process maps (as/resize.c). */
+void vm_grow_drain_range(pid_t pid, uint32_t gen, uintptr_t vaddr, size_t len);
+
 /* Growing write, under the object lock throughout. */
 int vm_write_reserve(path_object_t *obp, size_t end);
 void vm_write_finish(path_object_t *obp, bool commit);

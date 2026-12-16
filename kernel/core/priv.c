@@ -103,6 +103,7 @@ extern void kext_trace(void *);
 
 extern void kext_as_memcpy(void *);
 extern void kext_kpage_zero(void *);
+extern void kext_kpage_merge(void *);
 extern void kext_icache_sync_all(void *);
 extern void kext_register_pool_stack(void *);
 extern void kext_query_object_done(void *);

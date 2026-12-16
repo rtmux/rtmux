@@ -308,6 +308,12 @@ if test "$rtmux_run" = "debug-inject"; then
     # A connection whose client detaches while its channel is destroyed must
     # be freed.
     stage suite --conn-teardown-window
+    # An event changed or unmapped once the kernel has copied it must not be
+    # read again.
+    stage suite --event-window
+    # A detach preempted while it wakes the threads blocked on its coid must
+    # finish, and leave a connection attached meanwhile alone.
+    stage suite --detach-window
     # A connection whose client closed it, or whose last sender died, must
     # name no client once the client's process is freed; a remote attach must
     # keep the service process it pins; a new connection's and channel's soul
@@ -365,11 +371,12 @@ if test "$rtmux_run" = "debug-inject"; then
     # must an unlink that lands between a request's open and its stat, nor a
     # detach that frees the object an open is working on.
     stage suite --ns-open-deferral
-    # A MAP that meets a superpage half way must report its progress, so the
-    # pages it already mapped are unmapped, and must leave no page behind.
-    stage suite --pte-partial-map
+    # --pte-partial-map is not run here: the pte-partial mode runs it on a
+    # kernel with the same fault injection and four harts, and running it
+    # here too took this mode past its time limit.
     # A write that would grow its object and fails must leave the published
     # size alone, held before its copy or failed at its reserve or its copy.
+    # First, shared mappings that fail: each object is released once.
     stage suite --write-undo
     # A request that reaches the mapped-file cleaner after its pass walked
     # the list must get a pass of its own, not wait for the stale timer.

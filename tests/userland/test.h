@@ -127,6 +127,8 @@ void stall_watch_finish(struct stall_watch *);
 int stall_watch_entered(struct stall_watch *);
 int inject_run(const char *a1, const char *a2, const char *a3);
 int inject_run4(const char *a1, const char *a2, const char *a3, const char *a4);
+/* One counter of INJECT_OP_XFER_STATS; -1 if it could not be read. */
+int inject_xfer_stat(unsigned counter);
 int inject_rcu_stall_waits(int hart, bool reset);
 int inject_rcu_stall_waits_all(bool reset);
 struct inject_serve {
@@ -161,6 +163,10 @@ long ms_since(const struct timespec *start);
  * arming process.
  */
 int test_window_arm(unsigned where, unsigned ms);
+/* Whether roottask reached window where, armed with test_window_arm, within
+ * tries looks 5 ms apart.
+ */
+bool test_window_held(unsigned where, int tries);
 /* Send _PROC_JOBCTL_DEBUG (arg, arg2) to roottask: EOK or the errno. */
 int test_jobctl_debug(unsigned arg, int arg2);
 void test_receive_within(uint64_t ns);
@@ -213,6 +219,9 @@ int exit_heir_child(void);
 int exit_flag_window(void);
 int exit_flag_child(void);
 int conn_teardown_window(void);
+int event_window(void);
+int detach_window(void);
+int detach_divert_child(const char *pid_arg, const char *chid_arg);
 int client_gone(void);
 int client_gone_child(const char *pid_arg, const char *chid_arg,
                       const char *mode);
@@ -264,6 +273,8 @@ void test_fdmem_scan_saturation(void);
 void test_sticky_open_errors(void);
 int test_write_undo_touch(void);
 int test_write_undo(void);
+void test_shared_offset(void);
+void test_failed_shared_map(void);
 int test_sticky_cleaner_window(void);
 void test_memcap_contend(void);
 int sticky_reload_child(const char *what);

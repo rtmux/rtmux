@@ -644,6 +644,7 @@ int kdecl ksys_msg_deliver_event(thread_t *act,
 
     if (user_slice_get(act, &event, kap->event, sizeof(event)))
         return EFAULT;
+    inject_event_copied_window(act->process);
 
     /* The body's only kernel-shared intent is "which heap should a notification
      * allocation tap"; expressed via the per-CPU soul_alloc_override slot below
@@ -653,7 +654,11 @@ int kdecl ksys_msg_deliver_event(thread_t *act,
      * are self-acquired on its sub-paths.
      */
 
-    /* Make sure connection is valid and extract destination thread. */
+    /* Make sure connection is valid and extract destination thread. The lookup
+     * (and a forward to the remote IPC service) reads the event: it gets the
+     * copy made above, for the caller's own can change or go meanwhile.
+     */
+    kap->event = &event;
     if ((cop = lookup_rcvid((kcall_args_t *) (void *) kap, kap->rcvid, &thp)) ==
         NULL) {
         return ENOERROR;
@@ -715,13 +720,17 @@ int kdecl ksys_msg_verify_event(thread_t *act,
      */
     if (user_slice_get(act, &event, kap->event, sizeof(event)))
         return EFAULT;
+    inject_event_copied_window(act->process);
 
     /* Pure verifier. sigevent_exe(deliver=0) is read-only — no notification
      * allocation, no force_ready, no kernel state mutation. Nothing to slock
      * against.
      */
 
-    /* Use calling thread, or extract destination thread if rcvid given. */
+    /* Use calling thread, or extract destination thread if rcvid given. The
+     * lookup reads the copied event, as in ksys_msg_deliver_event.
+     */
+    kap->event = &event;
     thp = act;
     if (kap->rcvid &&
         !lookup_rcvid((kcall_args_t *) (void *) kap, kap->rcvid, &thp)) {

@@ -797,7 +797,8 @@ Options:
                     external interrupt must crash in plic_claim()),
                     interactive-smoke, boot,
                     boot-reserve (check a 4 GiB reservation, the only aligned
-                    span in a fragmented bank, and oversized -R arguments),
+                    span in a fragmented bank, a bank whose larger pieces are
+                    taken, and oversized or malformed -R arguments),
                     lkl-host-selftest, lkl-fsd-crash, lkl-fsd-tree,
                     lkl-fsd-flush (fsync, sync and shutdown on the LKL ext4
                     mount each reach the NVMe disk as FLUSH),
@@ -1610,6 +1611,16 @@ patch_boot_reserve_dts()
     sed '/^\/dts-v1\/;/a\
 /memreserve/ 0x8a800000 0x1000;\
 /memreserve/ 0x87fff000 0x1000;' "$1" >"$2"
+}
+
+# Split the bank so that the larger piece at each step is the one a later range
+# covers. What is left above 0x84000000 is too small for the boot heap, which
+# fits only below it. The last range also covers the ramdisk.
+patch_boot_split_dts()
+{
+    sed '/^\/dts-v1\/;/a\
+/memreserve/ 0x84000000 0x1000;\
+/memreserve/ 0x84400000 0xba00000;' "$1" >"$2"
 }
 
 # check_boot_reserve LOG SIZE [START] matches a reserved asinfo entry.
@@ -4460,9 +4471,41 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  claimed faulting disconnect notice interrupt met the claim[[:space:]]*$' \
             '^  PASS  claimed faulting disconnect notice interrupt keeps the delivery[[:space:]]*$' \
             '^  PASS  claimed faulting disconnect notice interrupt leaves the next wait[[:space:]]*$' \
-            '^  PASS  seen_ready_thread_parks met the receive[[:space:]]*$' \
+            '^  PASS  unqueued notification interrupt met the window[[:space:]]*$' \
+            '^  PASS  unqueued notification interrupt keeps the delivery[[:space:]]*$' \
+            '^  PASS  unqueued notification interrupt leaves the next wait[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice interrupt met the window[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice interrupt keeps the delivery[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice interrupt leaves the next wait[[:space:]]*$' \
+            '^  PASS  unqueued notification cancel met the window[[:space:]]*$' \
+            '^  PASS  unqueued notification cancel keeps the delivery[[:space:]]*$' \
+            '^  PASS  unqueued notification cancel is acted on[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice cancel met the window[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice cancel keeps the delivery[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice cancel is acted on[[:space:]]*$' \
+            '^  PASS  unqueued notification kill met the window[[:space:]]*$' \
+            '^  PASS  unqueued notification kill is acted on[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice kill met the window[[:space:]]*$' \
+            '^  PASS  unqueued disconnect notice kill is acted on[[:space:]]*$' \
+            '^  PASS  unqueued faulting notification interrupt met the window[[:space:]]*$' \
+            '^  PASS  unqueued faulting notification interrupt keeps the delivery[[:space:]]*$' \
+            '^  PASS  unqueued faulting notification interrupt leaves the next wait[[:space:]]*$' \
+            '^  PASS  unqueued faulting disconnect notice interrupt met the window[[:space:]]*$' \
+            '^  PASS  unqueued faulting disconnect notice interrupt keeps the delivery[[:space:]]*$' \
+            '^  PASS  unqueued faulting disconnect notice interrupt leaves the next wait[[:space:]]*$' \
+            '^  PASS  seen_ready_thread_parks window met[[:space:]]*$' \
             '^  PASS  seen_ready_thread_parks[[:space:]]*$' \
             '^  PASS  seen_ready_thread_parks receives afterwards[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_timeout window met[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_timeout[[:space:]]*$' \
+            '^  PASS  seen_ready_thread_reaped window met[[:space:]]*$' \
+            '^  PASS  seen_ready_thread_reaped[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_copy send window met[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_copy send[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_copy receive window met[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_copy receive[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_copy reply window met[[:space:]]*$' \
+            '^  PASS  seen_ready_keeps_copy reply[[:space:]]*$' \
             '^  PASS  long_send_destroyed_midway[[:space:]]*$' \
             '^  PASS  long_send_destroyed_midway ended within the hold[[:space:]]*$' \
             '^  PASS  long_send_destroyed_midway destroyed[[:space:]]*$' \
@@ -4543,6 +4586,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
 
     if [ "$#" -gt 1 ]; then
         check_boot_reserve "$log" "${@:2}" || return 1
+    fi
+
+    # Here rather than in the caller: a passing log is removed below.
+    if [ "$MODE" = "boot-reserve" ] && [[ $idx == *-split ]]; then
+        require_log_patterns "$log" "split RAM bank fixture" \
+            'fdt: reserved /memreserve/ \[84000000\.\.84001000\)' \
+            'fdt: reserved /memreserve/ \[84400000\.\.8fe00000\)' || return 1
     fi
 
     case "$MODE" in
@@ -5013,15 +5063,21 @@ while [ "$i" -le "$REPEAT" ]; do
     if [ "$MODE" = "boot-reserve" ]; then
         run_one "$i" $((1 << 32)) || exit 1
 
-        for reserve_arg in -R512M -R17179869184G -R4K,17179869184G; do
+        for reserve_arg in -R512M -R17179869184G -R4K,17179869184G \
+            -R1.5G -R08M -R4K,1.5M -RM; do
             (
                 export EMU_MEM_MB=256 EMU_EXTRA_CMDLINE="$reserve_arg"
                 IDLES_AT_LOGIN=0
                 BAD_RE="$RTMUX_FATAL_RE|$RTMUX_SETUP_RE"
                 BEGIN_MARKER="size suffix overflows physical address range"
-                if [ "$reserve_arg" = "-R512M" ]; then
-                    BEGIN_MARKER="reserve_ram: -R asks for 20000000 bytes, more than"
-                fi
+                case "$reserve_arg" in
+                    -R512M)
+                        BEGIN_MARKER="reserve_ram: -R asks for 20000000 bytes, more than"
+                        ;;
+                    -R1.5G | -R08M | -R4K,1.5M | -RM)
+                        BEGIN_MARKER="${reserve_arg#-}: expected size[,alignment]"
+                        ;;
+                esac
                 PASS_MARKER="=== END CRASH DUMP ==="
                 PASS_GREP=-F
                 FAIL_MARKER="Startup complete, entering kernel"
@@ -5033,14 +5089,23 @@ while [ "$i" -le "$REPEAT" ]; do
         if [ -z "$FDT_RESV_DTB" ]; then
             FDT_RESV_DTB="$(mktemp /tmp/rtmux-boot-reserve.XXXXXX)"
             FDT_RESV_DTS="$(mktemp /tmp/rtmux-boot-reserve.XXXXXX)"
-            build_patched_dtb "$FDT_RESV_DTB" "$FDT_RESV_DTS" patch_boot_reserve_dts ||
-                fixture_unsupported "cannot build aligned reservation fixture"
         fi
+        # Every run: the split bank below reuses the files.
+        build_patched_dtb "$FDT_RESV_DTB" "$FDT_RESV_DTS" patch_boot_reserve_dts ||
+            fixture_unsupported "cannot build aligned reservation fixture"
         (
             export EMU_MEM_MB=256
             export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-dtb $FDT_RESV_DTB"
             export EMU_EXTRA_CMDLINE="-T -vvv -Sasinfo -Sstrings -R1048575,128M"
             run_one "$i-aligned" $((1 << 20)) 0x88000000
+        ) || exit 1
+        (
+            build_patched_dtb "$FDT_RESV_DTB" "$FDT_RESV_DTS" patch_boot_split_dts ||
+                fixture_unsupported "cannot build split bank fixture"
+            export EMU_MEM_MB=256
+            export EMU_QEMU_OPTS="${EMU_QEMU_OPTS:+$EMU_QEMU_OPTS }-dtb $FDT_RESV_DTB"
+            export EMU_EXTRA_CMDLINE="-T"
+            run_one "$i-split"
         ) || exit 1
         i=$((i + 1))
         continue

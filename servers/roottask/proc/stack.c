@@ -64,5 +64,10 @@ int proc_stack(message_context_t *ctp, int code, unsigned flags, void *handle)
     }
 
     (void) stack_cont(pid, tid, status, &attr);
+
+    /* The range may hold a file the process mapped over its stack, and that
+     * unmap may have found the file grown: only this thread makes its mappings.
+     */
+    vm_grow_drain(NULL);
     return 0;
 }

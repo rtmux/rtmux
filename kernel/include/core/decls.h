@@ -26,6 +26,7 @@ int kdecl ksys_connect_detach(thread_t *act,
                               struct kcall_args_connect_detach *kap);
 int kdecl ksys_connect_client_info(thread_t *act,
                                    struct kcall_args_connect_client_info *kap);
+void connect_detach_complete(thread_t *thp);
 int kdecl ksys_connect_server_info(thread_t *act,
                                    struct kcall_args_connect_server_info *kap);
 int kdecl ksys_connect_flags(thread_t *act,
@@ -581,6 +582,7 @@ void inject_cap_peek_window(const thread_t *act);
 void inject_send_pick_window(const thread_t *act);
 void inject_force_ready_claimed(thread_t *thp);
 void inject_notification_claim_window(const thread_t *thp);
+void inject_notification_status_window(const thread_t *thp);
 void inject_force_ready_seen_ready(thread_t *thp);
 void inject_unblock_force_window(thread_t *thp);
 void inject_kpage_zero_slow(const thread_t *act);
@@ -596,6 +598,8 @@ void inject_chan_destroy_window(const process_t *prp);
 bool inject_process_soul_hold(process_t *prp, pid_t pid_was);
 void inject_remote_pin_window(const process_t *act_prp, const process_t *srv);
 void inject_attach_publish_window(const process_t *prp);
+void inject_event_copied_window(const process_t *prp);
+void inject_detach_window(const process_t *prp, bool woke);
 bool inject_cred_alloc_fails(const process_t *prp);
 void inject_keydata_window(const process_t *prp);
 void inject_soul_grow_check(process_t *prp, soul_t *soulp);
@@ -630,8 +634,15 @@ bool inject_note_rcu_wait(unsigned cpu);
 void inject_intr_before_switch(thread_t *thp);
 void inject_intr_after_select(thread_t *thp, const thread_t *chosen);
 void inject_block_stall(thread_t *thp);
+void inject_note_ss_replenish(const thread_t *thp, uint64_t due);
+void inject_note_ss_charge(const thread_t *thp);
+void inject_ss_drop_window(const thread_t *thp);
+void inject_ss_restore_window(const thread_t *thp);
 void inject_steal_stall(thread_t *thp);
 void inject_reprio_stall(thread_t *thp);
+void inject_reprio_lock_stall(thread_t *thp);
+void inject_ready_link_stall(thread_t *thp);
+void inject_switch_unblock(unsigned cpu);
 extern atomic_uint inject_empty_steal_locks;
 extern atomic_uint inject_as_slock_takes;
 #define inject_note_as_slock() \
@@ -700,6 +711,23 @@ static inline void inject_intr_after_select(thread_t *thp,
     (void) thp;
     (void) chosen;
 }
+static inline void inject_note_ss_replenish(const thread_t *thp, uint64_t due)
+{
+    (void) thp;
+    (void) due;
+}
+static inline void inject_note_ss_charge(const thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_ss_drop_window(const thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_ss_restore_window(const thread_t *thp)
+{
+    (void) thp;
+}
 static inline void inject_block_stall(thread_t *thp)
 {
     (void) thp;
@@ -711,6 +739,18 @@ static inline void inject_steal_stall(thread_t *thp)
 static inline void inject_reprio_stall(thread_t *thp)
 {
     (void) thp;
+}
+static inline void inject_reprio_lock_stall(thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_ready_link_stall(thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_switch_unblock(unsigned cpu)
+{
+    (void) cpu;
 }
 #define inject_note_empty_steal_lock(dpp) ((void) 0)
 #define inject_note_futile_steal_lock(scan, src) ((void) 0)
@@ -867,6 +907,10 @@ static inline void inject_notification_claim_window(const thread_t *thp)
 {
     (void) thp;
 }
+static inline void inject_notification_status_window(const thread_t *thp)
+{
+    (void) thp;
+}
 static inline void inject_force_ready_seen_ready(thread_t *thp)
 {
     (void) thp;
@@ -924,6 +968,15 @@ static inline void inject_remote_pin_window(const process_t *act_prp,
 {
     (void) act_prp;
     (void) srv;
+}
+static inline void inject_event_copied_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_detach_window(const process_t *prp, bool woke)
+{
+    (void) prp;
+    (void) woke;
 }
 static inline void inject_attach_publish_window(const process_t *prp)
 {

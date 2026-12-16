@@ -731,6 +731,12 @@ int proc_terminate(message_context_t *ctp,
     /* A session leader takes the session's terminal with it. */
     if (leads)
         proc_session_leader_hangup(leads, pid);
+
+    /* The unmap's write-back may have found a file grown that others map. Their
+     * address-space locks, or the file's server, can keep this waiting, which
+     * nobody who waits for the process is to wait for.
+     */
+    vm_grow_drain(NULL);
     root_trace("proc_terminate: pid=%d cleanup done\n", pid);
     return 0;
 }

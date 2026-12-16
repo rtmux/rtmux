@@ -176,12 +176,9 @@ int rdecl sigevent_notification_target(const struct sigevent *evp)
  *   - SIGEV_UNBLOCK → ready() or force_ready(ETIMEDOUT).
  *   - SIGEV_NOTIFICATION → notification_deliver() (channel_slock).
  *   - SIGEV_NONE  → no-op (or timer_pending() for the idle thread).
- *   - SIGEV_THREAD → sigevent_exe checks INKERNEL_NOW and returns -1
- *     when called from trap context (skipping thread_create), so it is
- *     dropped here.  This is fine because SIGEV_THREAD is rejected at
- *     registration (__interrupt_attach_event and ksys_timer_* return EINVAL),
- *     so it cannot reach trap context via these producers.
- *   - SIGEV_SIGNAL* — already EINVAL (no-signal rule in RTMux).
+ *   - SIGEV_THREAD, SIGEV_SIGNAL* — EINVAL; both are also rejected at
+ *     registration (__interrupt_attach_event and ksys_timer_*), so they cannot
+ *     reach trap context via these producers.
  *
  * Invariants the caller must honour:
  *   1. INKERNEL_NOW is NOT set in trap context.  notification_deliver
@@ -347,9 +344,9 @@ void intrevent_flush(void)
 
 /* sigevent_exe — execute a sigevent against a target thread.
  *
- * Dispatches on sigev_notify kind (SIGEV_NONE / SIGEV_THREAD /
- * SIGEV_NOTIFICATION / SIGEV_UNBLOCK; signal kinds and SIGEV_INTR are rejected:
- * an interrupt thread is woken by interrupt_attach_thread's inline wake in the
+ * Dispatches on sigev_notify kind (SIGEV_NONE / SIGEV_NOTIFICATION /
+ * SIGEV_UNBLOCK; SIGEV_THREAD, signal kinds and SIGEV_INTR are rejected: an
+ * interrupt thread is woken by interrupt_attach_thread's inline wake in the
  * trap handler, and nothing sends it SIGEV_INTR as an event), either delivering
  * the event or just validating it. May be called directly from an interrupt
  * handler. Parameters:
@@ -408,27 +405,12 @@ int rdecl sigevent_exe_limit(const struct sigevent *evp,
     case SIGEV_SIGNAL_THREAD:
     case SIGEV_SIGNAL:
         /* Signal events removed — use SIGEV_NOTIFICATION instead */
-        return EINVAL;
-
     case SIGEV_THREAD:
-        if (thp->process->flags & RTMUX_FLG_PROC_DESTROYALL) {
-            return EBUSY;
-        }
-        if (!(get_inkernel() & INKERNEL_NOW)) {
-            /* If we're being invoked by an interrupt handler, we must queue the
-             * event - thread_create() might need to allocate memory.
-             */
-            return -1;
-        }
-        if (!deliver ||
-            (status = thread_create(thp, thp->process, evp,
-                                    evp->sigev_notify & SIGEV_FLAG_CRITICAL
-                                        ? THREAD_CREATE_CRITICAL_FLAG
-                                        : 0,
-                                    NULL)) == ENOERROR) {
-            status = EOK;
-        }
-        return status;
+        /* Delivery may run in trap context, or inside a connobj_rcu read
+         * section when the target is not the caller, and thread_create may
+         * wait: no delivery creates a thread.
+         */
+        return EINVAL;
 
     case SIGEV_NOTIFICATION: {
         vector_t *vec;

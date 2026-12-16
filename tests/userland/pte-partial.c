@@ -65,6 +65,11 @@ extern void sticky_range_store(void);
 extern void sticky_range_written(int *writes, int *end);
 extern void sticky_range_claim(int extra);
 extern void sticky_range_mtime(int mtime);
+extern void sticky_range_read_pace(int ms);
+extern void sticky_range_write_maps(bool on);
+extern bool sticky_range_child_execed(void);
+extern void sticky_range_pages(int pages);
+extern int sticky_range_reads(void);
 extern pid_t sticky_range_child(const char *what);
 extern bool sticky_range_child_ready(void);
 extern void sticky_range_child_go(void);
@@ -73,13 +78,14 @@ extern void sticky_range_read_short(int bytes, int from);
 extern void sticky_range_read_fail(int from);
 extern void sticky_range_read_hold(int from);
 extern int sticky_range_read_held(void);
+extern void sticky_range_read_trickle(int ms, int from);
 extern void sticky_range_read_fault(int bytes);
 extern void *sticky_range_read_bad_entry(size_t *size);
 extern void sticky_range_huge(int mode);
 extern int sticky_range_stats(void);
 extern void sticky_range_stat_fail(int err, int after);
 extern void sticky_range_ino(int ino);
-extern void sticky_range_stat_hold(int on);
+extern void sticky_range_stat_hold(int ms, int skip);
 extern int sticky_range_stat_held(void);
 
 static char ptp_pid[24];
@@ -1044,6 +1050,17 @@ static void *msf_sync_thread(void *arg)
     return NULL;
 }
 
+/* Wait until the file's server holds a read. */
+static bool msf_read_held(void)
+{
+    for (int i = 0; i < 1000; ++i) {
+        if (sticky_range_read_held())
+            return true;
+        sleep_ms(5);
+    }
+    return false;
+}
+
 /* Stores made while a growth waits for the file's server reach the file,
  * whether the read it waits for succeeds or fails. A read that fails leaves the
  * pages read before it with the file's bytes, and the others as they were.
@@ -1064,11 +1081,7 @@ static void ptp_store_during_growth(bool fails, const char *name)
     m.map = f.map;
     sticky_range_read_hold(2 * PTP_PAGE); /* the third page waits */
     started = pthread_create(&t, NULL, msf_sync_thread, &m) == 0;
-    for (int i = 0; started && !held && i < 500; ++i) {
-        held = sticky_range_read_held();
-        if (!held)
-            (void) nanosleep(&(struct timespec) {.tv_nsec = 10000000}, NULL);
-    }
+    held = started && msf_read_held();
     if (held) {
         f.map[PTP_PAGE + 200] = 's';
         f.map[2 * PTP_PAGE + 5] = 't';
@@ -2922,6 +2935,7 @@ out:
 
 struct msf_mapper {
     int fd;
+    int err; /* of the read-only one */
     void *map;
 };
 
@@ -2998,6 +3012,333 @@ out:
     msf_stop(&f);
 }
 
+/* Wait until roottask is in the window that was armed. */
+static bool msf_window_held(unsigned where)
+{
+    return test_window_held(where, 1000);
+}
+
+/* A store that lands after roottask has looked for the page's stores, and
+ * before it puts in the page what a new size asks for: the file's bytes where
+ * the file grew (with a store in the page already, or none), zeros past its end
+ * where an earlier store was just taken. The store stays, the bytes around it
+ * change, and it is in the file once the file has that byte. In a page that
+ * holds a store, one of zero over that store stays as well.
+ */
+enum merge_case { MERGE_GROWN, MERGE_GROWN_STORED, MERGE_PAST_END };
+
+/* How long the window stays open for the store; a check follows that it was
+ * still open then.
+ */
+#define MERGE_HOLD_MS 4000
+
+static void ptp_store_beside_merge(enum merge_case how, const char *name)
+{
+    struct msf f;
+    struct msf_sync m = {.rc = -2};
+    void *other = MAP_FAILED;
+    char why[128] = "setup failed";
+    char around = how == MERGE_PAST_END ? 0 : 'x';
+    pthread_t t;
+    bool held = false, inside = false, ok;
+
+    if (how == MERGE_PAST_END ? !msf_start(&f) : !msf_start_growing(&f, &other)) {
+        test_fail(name, why);
+        goto out;
+    }
+    if (how == MERGE_PAST_END) {
+        sticky_range_size(100);
+        if (msync(f.map, PTP_PAGE, MS_SYNC) != 0) { /* the object takes 100 */
+            test_fail(name, why);
+            goto out;
+        }
+    }
+    if (how != MERGE_GROWN)
+        f.map[300] = f.map[301] = 'p';
+    m.map = f.map;
+    if (!test_window_arm(PGRP_WINDOW_MSYNC_MERGE, MERGE_HOLD_MS) ||
+        pthread_create(&t, NULL, msf_sync_thread, &m) != 0) {
+        test_fail(name, why);
+        goto out;
+    }
+    held = msf_window_held(PGRP_WINDOW_MSYNC_MERGE);
+    if (held) {
+        f.map[200] = 's';
+        if (how == MERGE_GROWN_STORED)
+            f.map[300] = 0; /* over a store, not over the file's byte */
+        inside = test_window_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_MSYNC_MERGE);
+    }
+    (void) pthread_join(t, NULL);
+    snprintf(why, sizeof why, "held %d to %d, msync %d, the page reads %d %d %d",
+             held, inside, m.rc, f.map[199], f.map[200], f.map[201]);
+    ok = inside && m.rc == 0 && f.map[199] == around && f.map[200] == 's' &&
+         f.map[201] == around &&
+         (how == MERGE_GROWN ||
+          (f.map[300] == 0 &&
+           f.map[301] == (how == MERGE_GROWN_STORED ? 'p' : 0)));
+    sticky_range_size(3 * PTP_PAGE);
+    ok = ok && msf_sync_gives(&f, f.map, 4 * PTP_PAGE, 0, 200, 's', why,
+                              sizeof why);
+    check(ok, name, why);
+out:
+    (void) test_window_arm(PGRP_WINDOW_NONE, 0);
+    if (other != MAP_FAILED)
+        (void) munmap(other, PTP_PAGE);
+    msf_stop(&f);
+}
+
+/* A store past the end of the file whose zeroing fails, after the write-back
+ * has collected it: msync says so, and the page stays modified, so the store is
+ * written once the file has grown over it.
+ */
+static void ptp_past_page_zero_fails(void)
+{
+    const char *name = "msync keeps a page past the end it could not zero";
+    struct msf f;
+    char why[128] = "setup failed", arm[64];
+    int rc, err;
+    bool taken;
+
+    if (!msf_start(&f)) {
+        test_fail(name, why);
+        goto out;
+    }
+    sticky_range_size(100);
+    if (msync(f.map, MSF_LEN, MS_SYNC) != 0) { /* the object takes 100 */
+        test_fail(name, why);
+        goto out;
+    }
+    f.map[PTP_PAGE + 5] = 's';
+    snprintf(arm, sizeof arm, "fail-kpage-zero %s", ptp_pid);
+    if (zero_helper_cmd(arm) != 0) {
+        test_fail(name, "injection refused");
+        goto out;
+    }
+    errno = 0;
+    rc = msync(f.map, MSF_LEN, MS_SYNC);
+    err = errno;
+    taken = zero_helper_cmd("kpage-zero-failed") == 0;
+    (void) zero_helper_cmd("fail-kpage-zero 0");
+    snprintf(why, sizeof why, "msync %d errno %d, zero failure taken %d", rc,
+             err, taken);
+    if (rc != -1 || err != EIO || !taken) {
+        test_fail(name, why);
+        goto out;
+    }
+    sticky_range_size(2 * PTP_PAGE);
+    check(msf_sync_gives(&f, f.map, MSF_LEN, 0, PTP_PAGE + 5, 's', why,
+                         sizeof why) &&
+              msf_file_is(&f, PTP_PAGE + 6, 1, 'A'),
+          name, why);
+out:
+    (void) zero_helper_cmd("fail-kpage-zero 0");
+    msf_stop(&f);
+}
+
+/* Pages a mapping was made over before the file had them: once the file has
+ * grown, and an msync(), an mmap(), an exit or an exec has asked for its size, every
+ * mapping reads the new bytes there, a shared one can store to them, and the
+ * store reaches the file. The page table is asked first, as a load of a page
+ * still marked past the end is SIGBUS.
+ */
+enum grown_by { GROWN_MSYNC, GROWN_MMAP, GROWN_EXIT, GROWN_EXEC };
+
+static void ptp_grown_pages_usable(enum grown_by how, const char *name)
+{
+    static unsigned char bytes[2 * PTP_PAGE];
+    struct msf f;
+    volatile unsigned char *ro = MAP_FAILED, *priv = MAP_FAILED;
+    volatile unsigned char *more = MAP_FAILED;
+    char why[128] = "setup failed";
+    int status = 0, before = -1, after[3] = {-1, -1, -1};
+    pid_t pid = -1;
+    bool ok;
+
+    if (!msf_start_short(&f, PTP_PAGE, MSF_LEN))
+        goto done;
+    ro = mmap(NULL, MSF_LEN, PROT_READ, MAP_SHARED, f.fd, 0);
+    priv = mmap(NULL, MSF_LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE, f.fd, 0);
+    if (ro == MAP_FAILED || priv == MAP_FAILED)
+        goto done;
+    if (how >= GROWN_EXIT) {
+        pid = sticky_range_child(how == GROWN_EXIT ? "exit-grown"
+                                                   : "exec-grown");
+        if (pid == -1 || !sticky_range_child_ready())
+            goto done;
+    }
+    before = ptp_mapped((uintptr_t) f.map + PTP_PAGE);
+    memset(bytes, 'g', sizeof bytes);
+    sticky_range_size(3 * PTP_PAGE);
+    ok = pwrite(f.fd, bytes, sizeof bytes, PTP_PAGE) == (ssize_t) sizeof bytes;
+    if (how == GROWN_EXIT) {
+        sticky_range_child_go();
+        ok = ok && test_waitpid(pid, &status) == pid && status == 0;
+        pid = -1;
+    } else if (how == GROWN_EXEC) {
+        sticky_range_child_go();
+        ok = ok && sticky_range_child_execed();
+    } else if (how == GROWN_MMAP) {
+        more = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, f.fd, 0);
+        ok = ok && more != MAP_FAILED;
+    } else {
+        f.map[0] = 'm';
+        ok = ok && msync(f.map, PTP_PAGE, MS_SYNC) == 0;
+    }
+    /* An exit and an exec do not wait for the pages of the others. */
+    for (int i = 0; how >= GROWN_EXIT && ok && i < 500 &&
+                    (ptp_mapped((uintptr_t) f.map + PTP_PAGE) != 1 ||
+                     ptp_mapped((uintptr_t) ro + 2 * PTP_PAGE) != 1 ||
+                     ptp_mapped((uintptr_t) priv + PTP_PAGE) != 1);
+         ++i)
+        sleep_ms(10);
+    after[0] = ptp_mapped((uintptr_t) f.map + PTP_PAGE);
+    after[1] = ptp_mapped((uintptr_t) ro + 2 * PTP_PAGE);
+    after[2] = ptp_mapped((uintptr_t) priv + PTP_PAGE);
+    snprintf(why, sizeof why, "asked %d, mapped before %d, after %d %d %d", ok,
+             before, after[0], after[1], after[2]);
+    ok = ok && before == 0 && after[0] == 1 && after[1] == 1 && after[2] == 1;
+    if (ok) {
+        snprintf(why, sizeof why, "the pages read %d %d %d", f.map[PTP_PAGE],
+                 ro[3 * PTP_PAGE - 1], priv[PTP_PAGE]);
+        ok = f.map[PTP_PAGE] == 'g' && ro[3 * PTP_PAGE - 1] == 'g' &&
+             priv[PTP_PAGE] == 'g';
+    }
+    if (ok) {
+        f.map[2 * PTP_PAGE + 7] = 'w';
+        priv[2 * PTP_PAGE + 8] = 'p';
+        ok = msf_sync_gives(&f, f.map, MSF_LEN, 0, 2 * PTP_PAGE + 7, 'w', why,
+                            sizeof why) &&
+             msf_file_is(&f, 2 * PTP_PAGE + 8, 1, 'g') &&
+             ro[2 * PTP_PAGE + 7] == 'w' &&
+             /* what the file still has not got stays out of reach */
+             ptp_mapped((uintptr_t) f.map + 3 * PTP_PAGE) == 0;
+    }
+    check(ok, name, why);
+    goto out;
+done:
+    test_fail(name, why);
+out:
+    if (pid != -1) {
+        (void) kill(pid, SIGKILL);
+        (void) test_waitpid(pid, &status);
+    }
+    if (ro != MAP_FAILED)
+        (void) munmap((void *) ro, MSF_LEN);
+    if (priv != MAP_FAILED)
+        (void) munmap((void *) priv, MSF_LEN);
+    if (more != MAP_FAILED)
+        (void) munmap((void *) more, PTP_PAGE);
+    msf_stop(&f);
+}
+
+/* The growth of a file whose server cannot give one of the new pages: the pages
+ * it gives are mapped, and the one it does not give stays out of reach.
+ */
+static void ptp_grown_page_unread(void)
+{
+    const char *name = "a grown page that cannot be read keeps no other back";
+    struct msf f;
+    char why[128] = "setup failed";
+    int rc, next, bad;
+
+    if (!msf_start_short(&f, PTP_PAGE, MSF_LEN)) {
+        test_fail(name, why);
+        goto out;
+    }
+    sticky_range_size(3 * PTP_PAGE);
+    sticky_range_read_fail(2 * PTP_PAGE);
+    f.map[0] = 'm';
+    rc = msync(f.map, PTP_PAGE, MS_SYNC);
+    sticky_range_read_fail(0);
+    next = ptp_mapped((uintptr_t) f.map + PTP_PAGE);
+    bad = ptp_mapped((uintptr_t) f.map + 2 * PTP_PAGE);
+    snprintf(why, sizeof why, "msync %d, mapped %d and %d", rc, next, bad);
+    check(rc == 0 && next == 1 && bad == 0 && f.map[PTP_PAGE] == 0, name, why);
+out:
+    sticky_range_read_fail(0);
+    msf_stop(&f);
+}
+
+/* A file grows by many pages under several mappings, and its server fails the
+ * read of each: it is not asked for every page of every mapping.
+ */
+static void ptp_grown_pages_unread(void)
+{
+    enum { PAGES = 64, VIEWS = 3 };
+
+    const char *name = "a growth asks a server that fails for few pages";
+    void *view[VIEWS];
+    struct msf f;
+    char why[128] = "setup failed";
+    int rc, reads, mapped = 0;
+    bool ok;
+
+    for (int i = 0; i < VIEWS; ++i)
+        view[i] = MAP_FAILED;
+    ok = msf_start_short(&f, PTP_PAGE, PAGES * PTP_PAGE);
+    for (int i = 0; i < VIEWS && ok; ++i) {
+        view[i] = mmap(NULL, PAGES * PTP_PAGE, PROT_READ, MAP_SHARED, f.fd, 0);
+        ok = view[i] != MAP_FAILED;
+    }
+    if (!ok) {
+        test_fail(name, why);
+        goto out;
+    }
+    sticky_range_pages(PAGES);
+    sticky_range_read_fail(PTP_PAGE);
+    reads = sticky_range_reads();
+    f.map[0] = 'm';
+    rc = msync(f.map, PTP_PAGE, MS_SYNC);
+    reads = sticky_range_reads() - reads;
+    for (int i = 0; i < PAGES; ++i)
+        mapped += ptp_mapped((uintptr_t) f.map + (size_t) i * PTP_PAGE) == 1;
+    snprintf(why, sizeof why, "msync %d, %d reads for 4 mappings, %d mapped",
+             rc, reads, mapped);
+    check(rc == 0 && reads > 0 && reads < PAGES && mapped == 1, name, why);
+out:
+    sticky_range_read_fail(0);
+    sticky_range_pages(0);
+    for (int i = 0; i < VIEWS; ++i) {
+        if (view[i] != MAP_FAILED)
+            (void) munmap(view[i], PAGES * PTP_PAGE);
+    }
+    msf_stop(&f);
+}
+
+/* A writable mapping that lies past the end of the file as a whole: nothing of
+ * it is stored to, and an msync() of it finds the growth all the same.
+ */
+static void ptp_grown_under_empty(void)
+{
+    const char *name = "msync finds a growth under a mapping with no page";
+    static const char zeros[2 * PTP_PAGE];
+    struct msf f;
+    char why[128] = "setup failed";
+    int rc, before, after;
+
+    if (!msf_start_unmapped(&f) ||
+        pwrite(f.fd, zeros, sizeof zeros, 0) != sizeof zeros)
+        goto fail;
+    sticky_range_size(PTP_PAGE);
+    f.len = PTP_PAGE;
+    f.map = mmap(NULL, f.len, PROT_READ | PROT_WRITE, MAP_SHARED, f.fd,
+                 PTP_PAGE);
+    if (f.map == MAP_FAILED)
+        goto fail;
+    before = ptp_mapped((uintptr_t) f.map);
+    sticky_range_size(2 * PTP_PAGE);
+    rc = msync(f.map, f.len, MS_SYNC);
+    after = ptp_mapped((uintptr_t) f.map);
+    snprintf(why, sizeof why, "msync %d, mapped %d, then %d", rc, before,
+             after);
+    check(rc == 0 && before == 0 && after == 1, name, why);
+    goto out;
+fail:
+    test_fail(name, why);
+out:
+    msf_stop(&f);
+}
+
 /* Wait until the file's server holds a stat. */
 static bool msf_stat_held(void)
 {
@@ -3036,14 +3377,14 @@ static void ptp_msync_store_during_stat(size_t len,
     }
     f.map[1] = 'b';
     m.map = f.map;
-    sticky_range_stat_hold(1);
+    sticky_range_stat_hold(2000, 0);
     started = pthread_create(&t, NULL, msf_sync_thread, &m) == 0;
     held = started && msf_stat_held();
     if (held) {
         sticky_range_size(len);
         f.map[off] = 's';
     }
-    sticky_range_stat_hold(0);
+    sticky_range_stat_hold(0, 0);
     if (started)
         (void) pthread_join(t, NULL);
     snprintf(why, sizeof why, "held %d, msync %d, the mapping reads %d", held,
@@ -3056,7 +3397,7 @@ static void ptp_msync_store_during_stat(size_t len,
     }
     check(ok, name, why);
 out:
-    sticky_range_stat_hold(0);
+    sticky_range_stat_hold(0, 0);
     msf_stop(&f);
 }
 
@@ -3129,11 +3470,7 @@ static void ptp_store_past_growth_target(void)
     m.map = f.map;
     sticky_range_read_hold(100);
     started = pthread_create(&t, NULL, msf_sync_thread, &m) == 0;
-    for (int i = 0; started && !held && i < 500; ++i) {
-        held = sticky_range_read_held();
-        if (!held)
-            (void) nanosleep(&(struct timespec) {.tv_nsec = 10000000}, NULL);
-    }
+    held = started && msf_read_held();
     if (held) {
         /* The size first, so that the read let go finds the file longer. */
         sticky_range_size(PTP_PAGE);
@@ -3173,7 +3510,7 @@ static void ptp_mmap_old_size(bool invalidate, const char *name)
     }
     sticky_range_size(100);
     m.fd = f.fd;
-    sticky_range_stat_hold(1);
+    sticky_range_stat_hold(2000, 0);
     started = pthread_create(&t, NULL, msf_map_rw, &m) == 0;
     held = started && msf_stat_held();
     if (held) {
@@ -3181,7 +3518,7 @@ static void ptp_mmap_old_size(bool invalidate, const char *name)
         f.map[PTP_PAGE + 5] = 's';
         ok = !invalidate || msync(f.map, MSF_LEN, MS_INVALIDATE) == 0;
     }
-    sticky_range_stat_hold(0);
+    sticky_range_stat_hold(0, 0);
     if (started)
         (void) pthread_join(t, NULL);
     snprintf(why, sizeof why, "held %d, invalidate %d, mmap %d", held, ok,
@@ -3191,7 +3528,7 @@ static void ptp_mmap_old_size(bool invalidate, const char *name)
                         sizeof why);
     check(ok, name, why);
 out:
-    sticky_range_stat_hold(0);
+    sticky_range_stat_hold(0, 0);
     if (m.map != MAP_FAILED)
         (void) munmap(m.map, MSF_LEN);
     if (keep != MAP_FAILED)
@@ -3199,10 +3536,54 @@ out:
     msf_stop(&f);
 }
 
+/* A truncation that an mmap notices takes a store made before it, though no
+ * write-back has taken that yet: once another writer has grown the file again
+ * over the same bytes, the next write-back leaves that writer's there.
+ */
+static void ptp_truncate_then_regrow(void)
+{
+    const char *name = "a truncated store does not return over a regrown file";
+    static unsigned char bytes[PTP_PAGE];
+    struct msf f;
+    void *other = MAP_FAILED;
+    char why[128] = "setup failed";
+    bool ok;
+
+    if (!msf_start(&f)) {
+        test_fail(name, why);
+        goto out;
+    }
+    f.map[PTP_PAGE + 5] = 's';
+    f.map[200] = 's';
+    sticky_range_size(100);
+    other = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, f.fd, 0);
+    ok = other != MAP_FAILED;
+    snprintf(why, sizeof why, "after the truncation the pages read %d and %d",
+             f.map[PTP_PAGE + 5], f.map[200]);
+    ok = ok && f.map[PTP_PAGE + 5] == 0 && f.map[200] == 0;
+    memset(bytes, 'W', sizeof bytes);
+    sticky_range_size(MSF_LEN);
+    ok = ok && pwrite(f.fd, bytes, PTP_PAGE - 100, 100) ==
+                   (ssize_t) (PTP_PAGE - 100) &&
+         pwrite(f.fd, bytes, PTP_PAGE, PTP_PAGE) == (ssize_t) PTP_PAGE &&
+         msf_sync_gives(&f, f.map, MSF_LEN, 0, PTP_PAGE + 5, 'W', why,
+                        sizeof why) &&
+         msf_sync_gives(&f, f.map, MSF_LEN, 0, 200, 'W', why, sizeof why);
+    if (ok) {
+        snprintf(why, sizeof why, "the pages read %d and %d",
+                 f.map[PTP_PAGE + 5], f.map[200]);
+        ok = f.map[PTP_PAGE + 5] == 'W' && f.map[200] == 'W';
+    }
+    check(ok, name, why);
+out:
+    if (other != MAP_FAILED)
+        (void) munmap(other, PTP_PAGE);
+    msf_stop(&f);
+}
+
 /* A truncation that an mmap notices while a page past it holds a store not yet
- * taken: the page keeps what it holds until a write-back has taken the store,
- * which drops it with the rest of the page, so that a later growth and store do
- * not put the truncated bytes back.
+ * taken drops the store with the rest of the page, so that a later growth and
+ * store do not put the truncated bytes back.
  */
 static void ptp_truncate_over_pending_store(void)
 {
@@ -3573,6 +3954,605 @@ static void ptp_dirty_span_report(const struct _pte_span_stats *s)
                    : "the group made no counted page-table call");
 }
 
+/* A server that does not answer in time: SLOW_STAT holds the size query,
+ * SLOW_READ gives the bytes of a growth one at a time, each 300 ms late, and
+ * SLOW_RESTAT does the first after a read that came up short. msync, or for
+ * SLOW_MMAP an mmap that finds the growth, gives up after 5 seconds with
+ * ETIMEDOUT, while the server goes on like that until the test lets it go after
+ * SLOW_GIVES_UP_MS, and a call that is not over by then has waited for it. The
+ * growth keeps the page read before the server fell behind and nothing of the
+ * next, and goes on once it answers. SLOW_LATE_RESTAT has the reads of both
+ * pages come late, the second's then fail, and the size query after them take 3
+ * seconds: that is more than 5 seconds in all, but each step is in time, so
+ * msync waits for the answer and reports the read (EIO). SLOW_UNMAP_STAT and
+ * SLOW_UNMAP_READ are the stat and the reads for a munmap, which gives up on
+ * them as soon and writes the store in the page that it has. The write has no
+ * limit, so after a held size query it waits until the server's one thread is
+ * let go: that munmap gave up on the query shows in the write, which ends at the
+ * size known before. With late reads it shows in munmap being over before the
+ * server is let go.
+ */
+enum slow_mode {
+    SLOW_STAT,
+    SLOW_RESTAT,
+    SLOW_LATE_RESTAT,
+    SLOW_READ,
+    SLOW_MMAP,
+    SLOW_UNMAP_STAT,
+    SLOW_UNMAP_READ
+};
+
+#define SLOW_GIVES_UP_MS 12000
+#define SLOW_HOLD_MS 30000
+
+struct slow_call {
+    const struct msf *f;
+    enum slow_mode mode;
+    int err;
+    long ms;
+    atomic_int done;
+};
+
+static void *slow_call_thread(void *arg)
+{
+    struct slow_call *c = arg;
+    uint64_t start = test_mono_ns();
+    void *p = NULL;
+    int rc;
+
+    errno = 0;
+    if (c->mode == SLOW_MMAP) {
+        p = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, c->f->fd, 0);
+        rc = p == MAP_FAILED ? -1 : 0;
+    } else if (c->mode >= SLOW_UNMAP_STAT) {
+        rc = munmap(c->f->map, c->f->len);
+    } else {
+        rc = msync(c->f->map, 4 * PTP_PAGE, MS_SYNC);
+    }
+    c->err = rc == 0 ? 0 : errno;
+    c->ms = (long) ((test_mono_ns() - start) / 1000000);
+    if (c->mode == SLOW_MMAP && rc == 0)
+        (void) munmap(p, PTP_PAGE);
+    atomic_store(&c->done, 1);
+    return NULL;
+}
+
+static void slow_server_release(void)
+{
+    sticky_range_stat_hold(0, 0);
+    sticky_range_read_trickle(0, 0);
+    sticky_range_read_pace(0);
+    sticky_range_read_hold(0);
+    sticky_range_read_fail(0);
+}
+
+static void ptp_slow_server(enum slow_mode mode, const char *name)
+{
+    struct msf f;
+    struct slow_call c = {.f = &f, .mode = mode, .err = -1};
+    void *other = MAP_FAILED;
+    bool unmaps = mode >= SLOW_UNMAP_STAT;
+    bool reads = mode == SLOW_READ || mode == SLOW_MMAP ||
+                 mode == SLOW_UNMAP_READ;
+    bool late = mode == SLOW_LATE_RESTAT;
+    char why[160] = "setup failed";
+    pthread_t t;
+    int writes, end, want_end;
+    bool ok, over;
+
+    if (!msf_start_growing(&f, &other)) {
+        test_fail(name, why);
+        goto out;
+    }
+    f.map[10] = 's';
+    sticky_range_store(); /* count from here */
+    if (reads)
+        sticky_range_read_trickle(300, PTP_PAGE);
+    if (mode == SLOW_RESTAT)
+        sticky_range_read_fail(PTP_PAGE);
+    if (late) {
+        /* 2 seconds a page, less the last KiB of the second */
+        sticky_range_read_pace(500);
+        sticky_range_read_fail(2 * PTP_PAGE - 1024);
+    }
+    if (!reads) /* the first size query, or the one after the failed read */
+        sticky_range_stat_hold(late ? 3000 : SLOW_HOLD_MS,
+                               mode == SLOW_RESTAT || late);
+    if (pthread_create(&t, NULL, slow_call_thread, &c) != 0) {
+        test_fail(name, why);
+        goto out;
+    }
+    over = test_wait_flag(&c.done, 1, late ? SLOW_HOLD_MS : SLOW_GIVES_UP_MS);
+    slow_server_release();
+    (void) pthread_join(t, NULL);
+    sticky_range_written(&writes, &end);
+    if (unmaps) {
+        f.map = MAP_FAILED;
+        /* The size known before, or the end of the one page read. */
+        want_end = mode == SLOW_UNMAP_STAT ? 100 : (int) PTP_PAGE;
+        snprintf(why, sizeof why,
+                 "errno %d after %ld ms, %d writes to %d (want %d)", c.err,
+                 c.ms, writes, end, want_end);
+        check(c.err == 0 && (over || mode == SLOW_UNMAP_STAT) &&
+                  writes == 1 && end == want_end &&
+                  msf_file_is(&f, 10, 1, 's'),
+              name, why);
+        goto out;
+    }
+    snprintf(why, sizeof why,
+             "errno %d after %ld ms, %d writes, the pages read %d and %d",
+             c.err, c.ms, writes, f.map[1000], f.map[PTP_PAGE + 5]);
+    ok = over && c.err == (late ? EIO : ETIMEDOUT) &&
+         f.map[1000] == (mode == SLOW_STAT ? 0 : 'x') &&
+         f.map[PTP_PAGE + 5] == 0 &&
+         /* With a size from the server, the store in the page read is written. */
+         (reads || writes == (late ? 1 : 0));
+    ok = ok && msf_sync_gives(&f, f.map, 4 * PTP_PAGE, 0, 10, 's', why,
+                              sizeof why);
+    if (ok && f.map[PTP_PAGE + 5] != 'x') {
+        snprintf(why, sizeof why, "the growth did not go on: %d",
+                 f.map[PTP_PAGE + 5]);
+        ok = false;
+    }
+    check(ok, name, why);
+out:
+    slow_server_release();
+    if (other != MAP_FAILED)
+        (void) munmap(other, PTP_PAGE);
+    msf_stop(&f);
+}
+
+/* A file server that needs memory while it serves the write-back that found its
+ * file grown: its mmap() is answered, though the growth still waits for that
+ * write-back to end, and so the msync() comes back.
+ */
+static void ptp_grown_server_maps(void)
+{
+    const char *name = "a file server can map memory during a write-back";
+    struct msf f;
+    struct slow_call c = {.f = &f, .mode = SLOW_STAT, .err = -1};
+    char why[128] = "setup failed";
+    pthread_t t;
+    bool over;
+
+    if (!msf_start_short(&f, PTP_PAGE, MSF_LEN)) {
+        test_fail(name, why);
+        goto out;
+    }
+    sticky_range_size(3 * PTP_PAGE);
+    sticky_range_write_maps(true);
+    f.map[0] = 'm';
+    if (pthread_create(&t, NULL, slow_call_thread, &c) != 0) {
+        test_fail(name, why);
+        goto out;
+    }
+    over = test_wait_flag(&c.done, 1, SLOW_GIVES_UP_MS);
+    if (!over)
+        sticky_range_stop(); /* nothing else ends it */
+    (void) pthread_join(t, NULL);
+    snprintf(why, sizeof why, "msync errno %d after %ld ms", c.err, c.ms);
+    check(over && c.err == 0 && ptp_mapped((uintptr_t) f.map + PTP_PAGE) == 1,
+          name, why);
+out:
+    msf_stop(&f);
+}
+
+/* A server that stops answering reads as the pages of a growth are mapped: the
+ * call waits for it once, and not again for each mapping of the file.
+ */
+static void ptp_grown_server_stuck(void)
+{
+    const char *name = "a growth waits once for a server that is stuck";
+    enum { MAPS = 8 }; /* a wait of some seconds each, if each one waits */
+    struct msf f;
+    struct slow_call c = {.f = &f, .mode = SLOW_STAT, .err = -1};
+    void *maps[MAPS];
+    char why[128] = "setup failed";
+    pthread_t t;
+    bool over, ok = true;
+
+    for (int i = 0; i < MAPS; ++i)
+        maps[i] = MAP_FAILED;
+    ok = msf_start_short(&f, PTP_PAGE, MSF_LEN);
+    for (int i = 0; ok && i < MAPS; ++i) {
+        maps[i] = mmap(NULL, MSF_LEN, PROT_READ, MAP_SHARED, f.fd, 0);
+        ok = maps[i] != MAP_FAILED;
+    }
+    sticky_range_size(3 * PTP_PAGE);
+    sticky_range_read_hold(PTP_PAGE);
+    if (ok)
+        f.map[0] = 'm';
+    if (!ok || pthread_create(&t, NULL, slow_call_thread, &c) != 0) {
+        test_fail(name, why);
+        goto out;
+    }
+    over = test_wait_flag(&c.done, 1, SLOW_HOLD_MS);
+    slow_server_release();
+    (void) pthread_join(t, NULL);
+    snprintf(why, sizeof why, "msync errno %d after %ld ms", c.err, c.ms);
+    check(over && c.err == 0, name, why);
+out:
+    slow_server_release();
+    for (int i = 0; i < MAPS; ++i) {
+        if (maps[i] != MAP_FAILED)
+            (void) munmap(maps[i], MSF_LEN);
+    }
+    msf_stop(&f);
+}
+
+/* Another writer grows the file under the mapping's cached pages, and its
+ * server gives each page in good time but the whole growth only after more than
+ * the 5 seconds that one page may take. Every call that takes the size waits
+ * for all of it: an msync() and an mmap() succeed, and a munmap() and an exit,
+ * which no later call completes, write the store in the last page.
+ */
+enum slow_growth { GROWTH_MSYNC, GROWTH_MMAP, GROWTH_MUNMAP, GROWTH_EXIT };
+
+static void ptp_slow_growth(enum slow_growth by, const char *name)
+{
+    bool by_exit = by == GROWTH_EXIT;
+    static unsigned char bytes[3 * PTP_PAGE];
+    struct msf f;
+    void *other = MAP_FAILED;
+    char why[160] = "setup failed";
+    pid_t pid = -1;
+    uint64_t start;
+    int rc, status = 0, before, writes, end;
+    long ms;
+    bool file;
+
+    if (!msf_start_short(&f, 4 * PTP_PAGE, 4 * PTP_PAGE))
+        goto fail;
+    if (by_exit) {
+        pid = sticky_range_child("exit-late");
+        if (pid == -1 || !sticky_range_child_ready())
+            goto fail;
+    }
+    /* The object takes 100 bytes, with its four pages cached. */
+    sticky_range_size(100);
+    other = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, f.fd, 0);
+    if (other == MAP_FAILED || munmap(other, PTP_PAGE) != 0)
+        goto fail;
+    memset(bytes, 'x', sizeof bytes);
+    sticky_range_size(3 * PTP_PAGE);
+    if (pwrite(f.fd, bytes, 3 * PTP_PAGE - 100, 100) !=
+        (ssize_t) (3 * PTP_PAGE - 100))
+        goto fail;
+
+    /* No mapping but the one that goes: a page it leaves behind is lost. */
+    if (by_exit) {
+        rc = munmap(f.map, f.len);
+        f.map = MAP_FAILED;
+        if (rc != 0)
+            goto fail;
+    } else {
+        f.map[2 * PTP_PAGE + 9] = 's';
+    }
+    sticky_range_read_pace(500); /* a page in 2 seconds */
+    start = test_mono_ns();
+    if (by_exit) {
+        sticky_range_written(&before, &end);
+        sticky_range_child_go();
+        rc = test_waitpid(pid, &status) == pid ? status : -1;
+        pid = -1;
+        /* The exit unmaps after the parent may have reaped the child. */
+        writes = before;
+        for (int i = 0; rc == 0 && writes == before && i < 3000; ++i) {
+            (void) nanosleep(&(struct timespec) {.tv_nsec = 10000000}, NULL);
+            sticky_range_written(&writes, &end);
+        }
+    } else if (by == GROWTH_MUNMAP) {
+        rc = munmap(f.map, f.len);
+        f.map = MAP_FAILED;
+    } else if (by == GROWTH_MMAP) {
+        other = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, f.fd, 0);
+        rc = other == MAP_FAILED ? errno : 0;
+    } else {
+        rc = msync(f.map, f.len, MS_SYNC) == 0 ? 0 : errno;
+    }
+    ms = (long) ((test_mono_ns() - start) / 1000000);
+    slow_server_release();
+    if (by == GROWTH_MMAP && other != MAP_FAILED &&
+        (munmap(other, PTP_PAGE) != 0 || msync(f.map, f.len, MS_SYNC) != 0))
+        rc = errno;
+    file = msf_file_is(&f, 2 * PTP_PAGE + 9, 1, 's') &&
+           msf_file_is(&f, 100, PTP_PAGE - 100, 'x') &&
+           msf_file_is(&f, PTP_PAGE, PTP_PAGE, 'x') &&
+           msf_file_is(&f, 2 * PTP_PAGE, 9, 'x') &&
+           msf_file_is(&f, 2 * PTP_PAGE + 10, PTP_PAGE - 10, 'x');
+    snprintf(why, sizeof why,
+             "result %d after %ld ms, the file has the %s bytes", rc, ms,
+             file ? "right" : "wrong");
+    check(rc == 0 && ms > 5000 && file, name, why);
+    goto out;
+fail:
+    test_fail(name, why);
+out:
+    slow_server_release();
+    if (pid != -1) {
+        (void) kill(pid, SIGKILL);
+        (void) test_waitpid(pid, &status);
+    }
+    msf_stop(&f);
+}
+
+static void *msf_map_ro(void *arg)
+{
+    struct msf_mapper *m = arg;
+
+    m->map = mmap(NULL, MSF_LEN, PROT_READ, MAP_SHARED, m->fd, 0);
+    m->err = m->map == MAP_FAILED ? errno : 0;
+    return NULL;
+}
+
+/* Whether the first byte of page n of the mapping can be read, and is c. */
+static bool msf_page_reads(const struct msf *f, unsigned n, int c)
+{
+    return ptp_mapped((uintptr_t) f->map + n * PTP_PAGE) == 1 &&
+           f->map[n * PTP_PAGE] == c;
+}
+
+/* Change the first bytes of the file's first two pages to c. */
+static bool msf_file_change(const struct msf *f, int c)
+{
+    unsigned char bytes[256];
+
+    memset(bytes, c, sizeof bytes);
+    return pwrite(f->fd, bytes, sizeof bytes, 0) == (ssize_t) sizeof bytes &&
+           pwrite(f->fd, bytes, sizeof bytes, PTP_PAGE) ==
+               (ssize_t) sizeof bytes;
+}
+
+/* One mmap() of the file, undone at once: 0 or its errno. */
+static int msf_remap(const struct msf *f)
+{
+    void *p = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, f->fd, 0);
+
+    if (p == MAP_FAILED)
+        return errno;
+    (void) munmap(p, PTP_PAGE);
+    return 0;
+}
+
+/* A store that a truncation took does not count any more, once an mmap has
+ * taken the short size: the file then grows, another mmap reads the new bytes
+ * over the page, and a later write by somebody else is not written over with
+ * them. With fails the store cannot be taken from the mapping at first: that
+ * mmap fails, and the next takes the short size.
+ */
+static void ptp_truncated_store_forgotten(bool fails, const char *name)
+{
+    static unsigned char bytes[PTP_PAGE];
+    struct msf f;
+    char why[128] = "setup failed";
+    bool ok;
+
+    if (!msf_start(&f)) {
+        test_fail(name, why);
+        goto out;
+    }
+    f.map[PTP_PAGE + 5] = 's';
+    sticky_range_size(100);
+    ok = true;
+    if (fails)
+        ok = inject_run("fail-msync", "collect", NULL) == 0 &&
+             msf_remap(&f) == ENOMEM;
+    if (!ok)
+        snprintf(why, sizeof why, "the mmap did not fail");
+    else
+        snprintf(why, sizeof why, "the page does not read as the file");
+    ok = ok && msf_remap(&f) == 0;
+    memset(bytes, 'W', sizeof bytes);
+    sticky_range_size(MSF_LEN);
+    ok = ok &&
+         pwrite(f.fd, bytes, PTP_PAGE, PTP_PAGE) == (ssize_t) PTP_PAGE &&
+         msf_remap(&f) == 0 && msf_page_reads(&f, 1, 'W') &&
+         pwrite(f.fd, "X", 1, PTP_PAGE + 5) == 1 &&
+         msf_sync_gives(&f, f.map, MSF_LEN, 0, PTP_PAGE + 5, 'X', why,
+                        sizeof why);
+    check(ok, name, why);
+out:
+    msf_stop(&f);
+}
+
+/* A file that changed is read again page by page: a page with a store keeps it,
+ * the others get the file's bytes, and as one was passed over the next mmap()
+ * reads the file again, though its time is still the same.
+ */
+static void ptp_reload_by_page(void)
+{
+    const char *name = "a reload passes over the stored page only";
+    struct msf f;
+    char why[128] = "setup failed";
+    bool ok;
+
+    if (!msf_start(&f)) {
+        test_fail(name, why);
+        goto out;
+    }
+    f.map[0] = 'k';
+    ok = msf_file_change(&f, 'N');
+    sticky_range_mtime(2000);
+    ok = ok && msf_remap(&f) == 0 && msf_page_reads(&f, 1, 'N') &&
+         f.map[0] == 'k';
+    snprintf(why, sizeof why, "the stored page reads %d", f.map[0]);
+    if (ok) {
+        ok = msf_file_change(&f, 'M') && msf_remap(&f) == 0 &&
+             msf_page_reads(&f, 1, 'M') && f.map[0] == 'k';
+        snprintf(why, sizeof why, "the next mmap did not read the file again");
+    }
+    ok = ok && msf_sync_gives(&f, f.map, MSF_LEN, 0, 0, 'k', why, sizeof why);
+    if (ok) {
+        /* Nothing is stored now: the reload is done, and once. */
+        ok = msf_remap(&f) == 0 && msf_file_change(&f, 'L') &&
+             msf_remap(&f) == 0 && msf_page_reads(&f, 1, 'M');
+        snprintf(why, sizeof why, "the same file was read twice");
+    }
+    check(ok, name, why);
+out:
+    msf_stop(&f);
+}
+
+/* A reload does not ask for the bytes of a page it passes over: that the server
+ * cannot give them does not fail the mmap().
+ */
+static void ptp_reload_stored_unread(void)
+{
+    const char *name = "a reload does not read a stored page";
+    struct msf f;
+    char why[128] = "setup failed";
+    int err;
+    bool ok;
+
+    if (!msf_start(&f) || !msf_file_change(&f, 'N')) {
+        test_fail(name, why);
+        goto out;
+    }
+    f.map[3 * PTP_PAGE] = 'k';
+    sticky_range_read_fail(3 * PTP_PAGE);
+    sticky_range_mtime(2000);
+    err = msf_remap(&f);
+    sticky_range_read_fail(0);
+    snprintf(why, sizeof why, "mmap errno %d, the pages read %d and %d", err,
+             f.map[PTP_PAGE], f.map[3 * PTP_PAGE]);
+    ok = err == 0 && msf_page_reads(&f, 1, 'N') &&
+         msf_page_reads(&f, 3, 'k');
+    check(ok, name, why);
+out:
+    sticky_range_read_fail(0);
+    msf_stop(&f);
+}
+
+/* A reload whose read fails, or whose server takes too long, fails the mmap()
+ * and takes no page away from the mappings; the next mmap() completes it.
+ */
+static void ptp_reload_fails(bool slow, const char *name)
+{
+    struct msf f;
+    char why[128] = "setup failed";
+    uint64_t t0, ms;
+    int err;
+    bool ok;
+
+    if (!msf_start(&f)) {
+        test_fail(name, why);
+        goto out;
+    }
+    ok = msf_file_change(&f, 'N');
+    if (slow)
+        sticky_range_read_trickle(100, PTP_PAGE + 1);
+    else
+        sticky_range_read_fail(PTP_PAGE + 1);
+    sticky_range_mtime(2000);
+    t0 = test_mono_ns();
+    err = msf_remap(&f);
+    ms = (test_mono_ns() - t0) / 1000000;
+    slow_server_release();
+    snprintf(why, sizeof why, "mmap errno %d after %d ms", err, (int) ms);
+    ok = ok && err == (slow ? ETIMEDOUT : EIO) && ms < SLOW_GIVES_UP_MS;
+    if (ok) {
+        snprintf(why, sizeof why, "a page is gone or half read");
+        ok = msf_page_reads(&f, 0, 'N') &&
+             ptp_mapped((uintptr_t) f.map + PTP_PAGE) == 1 &&
+             f.map[PTP_PAGE] != 'N';
+    }
+    if (ok) {
+        snprintf(why, sizeof why, "the next mmap did not complete the reload");
+        ok = msf_remap(&f) == 0 && msf_page_reads(&f, 1, 'N');
+    }
+    check(ok, name, why);
+out:
+    slow_server_release();
+    msf_stop(&f);
+}
+
+/* A store made while a reload changes its page: after the look at the page's
+ * stores and before the file's bytes go in. The store stays and reaches the
+ * file, with the new bytes around it.
+ */
+static void ptp_store_beside_reload(void)
+{
+    const char *name = "a reload keeps a store made as it changes the page";
+    struct msf f;
+    struct msf_mapper m = {.map = MAP_FAILED};
+    char why[128] = "setup failed";
+    pthread_t t;
+    bool held, ok;
+
+    if (!msf_start(&f) || !msf_file_change(&f, 'N')) {
+        test_fail(name, why);
+        goto out;
+    }
+    m.fd = f.fd;
+    sticky_range_mtime(2000);
+    if (!test_window_arm(PGRP_WINDOW_MSYNC_MERGE, MERGE_HOLD_MS) ||
+        pthread_create(&t, NULL, msf_map_ro, &m) != 0) {
+        test_fail(name, why);
+        goto out;
+    }
+    held = msf_window_held(PGRP_WINDOW_MSYNC_MERGE);
+    ok = held && ptp_mapped((uintptr_t) f.map) == 1;
+    if (ok) {
+        f.map[20] = 's';
+        ok = test_window_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_MSYNC_MERGE);
+    }
+    (void) pthread_join(t, NULL);
+    ok = ok && m.map != MAP_FAILED && msf_page_reads(&f, 0, 'N') &&
+         f.map[20] == 's' && f.map[21] == 'N' && msf_page_reads(&f, 1, 'N');
+    snprintf(why, sizeof why, "held %d, mmap %d, the store or new bytes lost",
+             held, m.map != MAP_FAILED);
+    ok = ok && msf_sync_gives(&f, f.map, MSF_LEN, 0, 20, 's', why, sizeof why) &&
+         msf_file_is(&f, 21, 1, 'N');
+    check(ok, name, why);
+out:
+    (void) test_window_arm(PGRP_WINDOW_NONE, 0);
+    if (m.map != MAP_FAILED)
+        (void) munmap(m.map, MSF_LEN);
+    msf_stop(&f);
+}
+
+/* A file that is cut short while a reload reads it: the mmap() that found the
+ * change does not fail for that, and no mapping loses a page it can still read.
+ */
+static void ptp_reload_cut_short(void)
+{
+    const char *name = "a reload of a file that is cut short succeeds";
+    struct msf f;
+    struct msf_mapper m = {.map = MAP_FAILED};
+    char why[128] = "setup failed";
+    pthread_t t;
+    bool held, inside = false, ok;
+
+    if (!msf_start(&f) || !msf_file_change(&f, 'N')) {
+        test_fail(name, why);
+        goto out;
+    }
+    m.fd = f.fd;
+    sticky_range_mtime(2000);
+    if (!test_window_arm(PGRP_WINDOW_MSYNC_MERGE, MERGE_HOLD_MS) ||
+        pthread_create(&t, NULL, msf_map_ro, &m) != 0) {
+        test_fail(name, why);
+        goto out;
+    }
+    held = msf_window_held(PGRP_WINDOW_MSYNC_MERGE);
+    if (held) { /* the first page is read, the second is not */
+        sticky_range_size(PTP_PAGE);
+        inside = test_window_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_MSYNC_MERGE);
+    }
+    (void) pthread_join(t, NULL);
+    snprintf(why, sizeof why, "held %d to %d, mmap errno %d", held, inside,
+             m.err);
+    ok = inside && m.map != MAP_FAILED && msf_page_reads(&f, 0, 'N');
+    check(ok, name, why);
+out:
+    (void) test_window_arm(PGRP_WINDOW_NONE, 0);
+    if (m.map != MAP_FAILED)
+        (void) munmap(m.map, MSF_LEN);
+    msf_stop(&f);
+}
+
+
+
 static void ptp_msync_failures(void)
 {
     struct _pte_span_stats span = {.reset = 1};
@@ -3591,10 +4571,50 @@ static void ptp_msync_failures(void)
                          "msync writes nothing when the size query is "
                          "interrupted");
     ptp_msync_shrink_fails();
+    ptp_past_page_zero_fails();
+    ptp_reload_by_page();
+    ptp_reload_stored_unread();
+    ptp_reload_fails(false, "a reload whose read fails keeps the mappings");
+    ptp_reload_fails(true, "a reload gives up on a server that is too slow");
+    ptp_store_beside_reload();
+    ptp_reload_cut_short();
+    ptp_grown_pages_usable(GROWN_MSYNC,
+                           "msync maps the pages a file has grown by");
+    ptp_grown_pages_usable(GROWN_MMAP,
+                           "mmap maps the pages a file has grown by");
+    ptp_grown_pages_usable(GROWN_EXIT,
+                           "an exit maps the pages a file has grown by");
+    ptp_grown_page_unread();
+    ptp_grown_pages_unread();
+    ptp_grown_pages_usable(GROWN_EXEC,
+                           "an exec maps the pages a file has grown by");
+    ptp_grown_under_empty();
+    ptp_grown_server_maps();
+    ptp_grown_server_stuck();
+    ptp_store_beside_merge(MERGE_GROWN,
+                           "a growth keeps a store made as it fills the page");
+    ptp_store_beside_merge(MERGE_GROWN_STORED,
+                           "a growth keeps a later store in a stored page");
+    ptp_store_beside_merge(MERGE_PAST_END,
+                           "msync keeps a store made as it zeroes past the end");
     ptp_invalidate_stat_fails();
     ptp_invalidate_second_stat_fails();
     ptp_msync_growth_stat_fails();
     ptp_munmap_stat_fails();
+    ptp_slow_server(SLOW_STAT, "msync gives up on a size query nobody answers");
+    ptp_slow_server(SLOW_RESTAT, "msync gives up on a growth's second size query");
+    ptp_slow_server(SLOW_LATE_RESTAT,
+                    "msync gives a growth's second size query its own time");
+    ptp_slow_server(SLOW_READ, "msync gives up on a growth read byte by byte");
+    ptp_slow_server(SLOW_MMAP, "mmap gives up on a growth read byte by byte");
+    ptp_slow_server(SLOW_UNMAP_STAT,
+                    "munmap gives up on a size query nobody answers");
+    ptp_slow_server(SLOW_UNMAP_READ,
+                    "munmap gives up on a growth read byte by byte");
+    ptp_slow_growth(GROWTH_MSYNC, "msync waits for a growth that goes on");
+    ptp_slow_growth(GROWTH_MMAP, "mmap waits for a growth that goes on");
+    ptp_slow_growth(GROWTH_MUNMAP, "munmap writes a store behind a slow growth");
+    ptp_slow_growth(GROWTH_EXIT, "an exit writes a store behind a slow growth");
     ptp_discard_logged();
     ptp_msync_grown();
     ptp_msync_grown_written(false);
@@ -3675,6 +4695,11 @@ static void ptp_msync_failures(void)
     ptp_mmap_old_size(false, "an mmap's old size erases no store");
     ptp_mmap_old_size(true, "an mmap's old size erases no collected store");
     ptp_truncate_over_pending_store();
+    ptp_truncate_then_regrow();
+    ptp_truncated_store_forgotten(
+        false, "a truncated store writes nothing over a later write");
+    ptp_truncated_store_forgotten(
+        true, "a shrink that cannot take a store is taken again");
     span.reset = 0;
     if (counted && thread_ctl(RTMUX_TCTL_PTE_SPAN, &span) != -1)
         ptp_dirty_span_report(&span);

@@ -842,14 +842,80 @@ enum {
  */
 #define INJECT_OP_STALL_NOTIFY_CLAIM 225
 
-/* STALL_SEEN_READY(pid, ms): the next force_ready that reads a thread of
- * process pid as ready is held before it looks at the thread's flags, until the
- * thread is parked in a receive, the site is released or ms milliseconds pass.
- * A parked thread is then given MSG_FORCE_RDY, as a wake deferred to a claim
- * taken on it in that window would. SITE_STATUS(INJECT_SITE_SEEN_READY_PARKED)
- * reports whether the thread parked.
+/* STALL_SEEN_READY(pid, ms | until << 32): the next force_ready that reads a
+ * thread of process pid as ready is held before it looks at the thread's flags,
+ * until the thread has got as far as until names, the site is released or ms
+ * milliseconds pass: INJECT_SEEN_READY_PARKED, waiting in a receive;
+ * INJECT_SEEN_READY_COPY, waiting in a transfer whose copy has begun;
+ * INJECT_SEEN_READY_NOW, no further; INJECT_SEEN_READY_DEAD, reaped. A thread
+ * that did is then given MSG_FORCE_RDY, as a wake deferred to a claim taken on
+ * it in that window would, except for a copy, whose claim is real.
+ * SITE_STATUS(INJECT_SITE_SEEN_READY_DONE) reports whether the thread did.
+ * EBUSY, with the site disarmed, while an earlier hold is still on.
  */
 #define INJECT_OP_STALL_SEEN_READY 226
+#define INJECT_SEEN_READY_PARKED 0U
+#define INJECT_SEEN_READY_COPY 1U
+#define INJECT_SEEN_READY_NOW 2U
+#define INJECT_SEEN_READY_DEAD 3U
+
+/* STALL_NOTIFY_STATUS(pid, ms): the next notification delivered to a waiting
+ * receiver of process pid is held once the receiver is off its queue and no
+ * longer claimed, before its status is stored and it is readied, until the site
+ * is released or ms milliseconds pass.
+ * SITE_STATUS(INJECT_SITE_NOTIFY_STATUS_RELEASED) reports whether a release
+ * ended the hold.
+ */
+#define INJECT_OP_STALL_NOTIFY_STATUS 240
+
+/* SS_WATCH(pid, tid): count the sporadic steps of one thread (its tid as a
+ * pthread_t) from here on, and have the two stalls below act on it; tid 0
+ * counts nothing. SS_STATS(which) reads a count.
+ */
+#define INJECT_OP_SS_WATCH 241
+#define INJECT_OP_SS_STATS 242
+#define INJECT_SS_REPLENISHED 0U /* replenishments made */
+#define INJECT_SS_LATE_MS 1U     /* the latest of them after its due time */
+#define INJECT_SS_CHARGES 2U     /* blocks and expiries looked at */
+#define INJECT_SS_IDLE 3U        /* (the last) those of a hart with no thread */
+
+/* STALL_SS_DROP(pid, ms): the next drop of the watched thread to its low
+ * priority is held once it is decided and before the thread is brought to it,
+ * until the thread's budget has been replenished, the site is released or ms
+ * milliseconds pass. SITE_STATUS(INJECT_SITE_SS_DROP_DONE) reports whether it
+ * was replenished.
+ */
+#define INJECT_OP_STALL_SS_DROP 243
+
+/* STALL_SS_RESTORE(pid, ms): the next replenishment that gives the watched
+ * thread its priority back, made on a hart that does not run it, is held before
+ * the thread is brought to it, until a block or an expiry of the thread has
+ * been looked at, the site is released or ms milliseconds pass.
+ * SITE_STATUS(INJECT_SITE_SS_RESTORE_DONE) reports whether one was.
+ */
+#define INJECT_OP_STALL_SS_RESTORE 244
+
+/* STALL_REPRIO_LOCK(pid, tid << 32 | ms): the next priority change of thread
+ * tid (as pthread_t) of pid holds the changing hart for ms milliseconds between
+ * its look at the queue the thread is on and the lock of that queue: a wakeup
+ * or a steal meanwhile moves the thread to another one.
+ */
+#define INJECT_OP_STALL_REPRIO_LOCK 245
+
+/* STALL_READY_LINK(pid, tid << 32 | ms): the next wakeup of thread tid (as
+ * pthread_t) of pid that queues it for another hart holds the waking hart for
+ * ms milliseconds once the thread reads READY and before it is on the queue,
+ * with the lock of that queue held.
+ */
+#define INJECT_OP_STALL_READY_LINK 246
+
+/* SWITCH_UNBLOCK(pid, tid): ends the next wait of thread tid (as pthread_t) of
+ * pid in the window of STALL_SWITCH where its hart looks at the others for a
+ * thread to steal, on that hart and with interrupts off, as an interrupt taken
+ * there would (force_ready). With pid 0 ret is 0 if the last one armed was
+ * taken, else EAGAIN.
+ */
+#define INJECT_OP_SWITCH_UNBLOCK 247
 
 /* COPIER_HOLD_INFO(0, 0): the last STALL_COPIER hold, for a test to report when
  * its check fails, in one snapshot: INJECT_COPIER_HOLD_NONE if none was taken
@@ -941,6 +1007,24 @@ enum {
  */
 #define INJECT_OP_STALL_THREAD_CONT 207
 
+/* STALL_EVENT_COPIED(pid, ms): the next msg_deliver_event or msg_verify_event
+ * by a thread of process pid holds once it has copied the caller's event,
+ * before it looks up the rcvid, so a sibling can change or unmap the event
+ * meanwhile. The hold ends with a flush of its hart's TLB.
+ */
+#define INJECT_OP_STALL_EVENT_COPIED 255
+
+/* STALL_DETACH(pid, ms): the next connect detach by a thread of process pid
+ * holds once it has claimed its slot and before it wakes the threads blocked on
+ * the coid, so a sibling can attach meanwhile. STALL_DETACH_PREEMPT(pid, ms)
+ * holds there too, and STALL_DETACH_WOKE(pid, ms) after the first thread woken;
+ * both then leave a preemption pending, so the next checkpoint restarts the
+ * call.
+ */
+#define INJECT_OP_STALL_DETACH 256
+#define INJECT_OP_STALL_DETACH_PREEMPT 257
+#define INJECT_OP_STALL_DETACH_WOKE 258
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -1001,6 +1085,15 @@ enum inject_site {
     STALL_REMOTE_END,
     STALL_NOTIFY_CLAIM,
     STALL_SEEN_READY,
+    STALL_EVENT_COPIED,
+    STALL_DETACH,
+    STALL_DETACH_PREEMPT,
+    STALL_DETACH_WOKE,
+    STALL_NOTIFY_STATUS,
+    STALL_SS_DROP,
+    STALL_SS_RESTORE,
+    STALL_REPRIO_LOCK,
+    STALL_READY_LINK,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -1022,7 +1115,10 @@ enum inject_site {
     INJECT_SITE_THREAD_CONT_STOP,
     INJECT_SITE_KEYDATA_RELEASED,
     INJECT_SITE_NOTIFY_CLAIM_WOKEN,
-    INJECT_SITE_SEEN_READY_PARKED
+    INJECT_SITE_SEEN_READY_DONE,
+    INJECT_SITE_NOTIFY_STATUS_RELEASED,
+    INJECT_SITE_SS_DROP_DONE,
+    INJECT_SITE_SS_RESTORE_DONE
 };
 
 #define INJECT_SPIN_MAX_MS 10000

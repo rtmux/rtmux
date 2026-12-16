@@ -990,49 +990,24 @@ static int vm_fd_relock(ioserv_context_t *ctp,
     return EOK;
 }
 
-/* Take the file's size, identity and sticky mode from sbuf, the answer to the
- * stat with ticket seq, into obp, which the caller holds locked, for a MAP of
- * process pid. The size is left alone if it comes from a later stat.
+/* Take the file's size, identity, content and sticky mode from sbuf, a stat of
+ * it with ticket seq, which this may renew (mm_fd_take_stat), into obp, which
+ * the caller holds locked, for a MAP of process pid. Only a stat taken whole
+ * makes the older ones stale: after one that failed, a MAP that asked before it
+ * still has to bring the object to the size its process saw.
  *
- * Return value: EOK, or the errno that kept the object from its new size.
+ * Return value: EOK, or the errno that kept the object from its new size or
+ * content.
  */
 static int vm_fd_apply_stat(path_object_t *obp,
-                            const struct stat *sbuf,
+                            struct stat *sbuf,
                             uint64_t seq,
                             pid_t pid)
 {
-    int r = EOK;
-    /* obp->mem.ctime is used here for mtime. */
-    if (obp->fdmem.ino && obp->fdmem.ftime &&
-        obp->fdmem.ftime != sbuf->st_mtime) {
-        size_t osize;
+    int r = mm_fd_take_stat(obp, sbuf, &seq, pid);
 
-        /* for sticky objects the file is changed, reload the content for all
-         * who share it
-         */
-
-        /* FUTURE: Find a more efficient way of doing this (e.g.
-         * msync(MS_INVALIDATE)).
-         */
-
-        /* A reload would throw away what a mapping stored and the file may not
-         * have, so it waits: the old mtime stays, and a later mmap that finds
-         * the object clean makes it.
-         */
-        if (!mm_has_unwritten(obp)) {
-            osize = (size_t) obp->mem.mm.size;
-            (void) root_vm_ops.resize(obp, 0);
-            (void) root_vm_ops.resize(obp, osize);
-            obp->fdmem.ftime = sbuf->st_mtime;
-        }
-    } else {
-        obp->fdmem.ino = sbuf->st_ino;
-        obp->fdmem.dev = sbuf->st_dev;
-        obp->fdmem.ftime = sbuf->st_mtime;
-    }
-
-    if (seq > obp->fdmem.size_seq)
-        r = mm_fd_set_size(obp, sbuf->st_size, seq, pid);
+    if (r == EOK)
+        obp->fdmem.stat_seq = seq;
 
     /* Sticky while the file's mode says so: a file that has lost S_ISVTX is no
      * longer kept past its last mapping.
@@ -1130,7 +1105,6 @@ again:
      * undo.
      */
     if (seq > obp->fdmem.stat_seq) {
-        obp->fdmem.stat_seq = seq;
         ret = vm_fd_apply_stat(obp, &sbuf, seq, pid);
         if (ret != EOK) {
             memobj_unlock(obp);

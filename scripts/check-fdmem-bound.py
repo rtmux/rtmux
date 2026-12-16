@@ -45,8 +45,8 @@ def parse_gdb(output):
 
 def validate(values, heap_config):
     obj, header, arena, threshold = values
-    if obj != 248:
-        raise EvidenceError(f'fd object size {obj}, expected 248; review bound')
+    if obj != 240:
+        raise EvidenceError(f'fd object size {obj}, expected 240; review bound')
     if header != 8:
         raise EvidenceError(f'allocator header {header}, expected 8; review bound')
     if not arena or arena != heap_config:
@@ -56,13 +56,13 @@ def validate(values, heap_config):
 
 
 def self_test():
-    valid = (248, 8, 2097152, 32768)
+    valid = (240, 8, 2097152, 32768)
     validate(valid, 2097152)
-    validate((248, 8, 4194304, 256), 4194304)
-    for values, config in [((249, 8, 2097152, 32768), 2097152),
-                           ((248, 16, 2097152, 32768), 2097152),
-                           ((248, 8, 4194304, 32768), 2097152),
-                           ((248, 8, 2097152, 255), 2097152)]:
+    validate((240, 8, 4194304, 256), 4194304)
+    for values, config in [((241, 8, 2097152, 32768), 2097152),
+                           ((240, 16, 2097152, 32768), 2097152),
+                           ((240, 8, 4194304, 32768), 2097152),
+                           ((240, 8, 2097152, 247), 2097152)]:
         try:
             validate(values, config)
         except EvidenceError:
@@ -70,7 +70,7 @@ def self_test():
         raise EvidenceError(f'self-test accepted changed premise {values}')
     if config_heap('#define CONFIG_ROOTTASK_HEAP_SIZE 2097152\n') != 2097152:
         raise EvidenceError('self-test parsed the wrong heap size')
-    if parse_gdb('FDMEM_BOUND 248 8 2097152 32768\n') != valid:
+    if parse_gdb('FDMEM_BOUND 240 8 2097152 32768\n') != valid:
         raise EvidenceError('self-test parsed the wrong GDB values')
     for text in ('', '#define CONFIG_ROOTTASK_HEAP_SIZE 1\n' * 2):
         try:
@@ -78,8 +78,8 @@ def self_test():
         except EvidenceError:
             continue
         raise EvidenceError('self-test accepted missing or ambiguous config')
-    for text in ('', 'FDMEM_BOUND 248 8 2097152\n',
-                 'FDMEM_BOUND 248 8 2097152 32768\n' * 2):
+    for text in ('', 'FDMEM_BOUND 240 8 2097152\n',
+                 'FDMEM_BOUND 240 8 2097152 32768\n' * 2):
         try:
             parse_gdb(text)
         except EvidenceError:

@@ -947,6 +947,16 @@ int memory_reference(struct mm_map **mmp,
                 if (r != EOK)
                     return r;
                 obp->mem.mm.flags |= MM_MEM_HAS_BAD_PAGE;
+
+                /* A writable mapping with no page of the file yet makes no
+                 * entry that would say so (pte_track), and its msync() is to
+                 * ask for the size all the same.
+                 */
+                if (obp->hdr.type == OBJECT_MEM_FD &&
+                    mm_flags_tracked(mm->mmap_flags) &&
+                    (mm->mmap_flags & PROT_WRITE))
+                    atomic_store_explicit(&obp->mem.mm.needssync, true,
+                                          memory_order_relaxed);
             }
             if (past == start)
                 return EOK;

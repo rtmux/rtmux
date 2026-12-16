@@ -284,6 +284,8 @@ static int vm_handler(message_context_t *mctp,
     uint32_t gen = 0;
     struct _msg_info info;
     unsigned held = 0;
+    uintptr_t sync_addr = 0;
+    size_t sync_len = 0;
 
     prp_pid = ctp->info.pid;
     if (!(prp = root_proc_lookup(prp_pid))) {
@@ -432,8 +434,13 @@ peer_restart:
              * (vm_open_fd) ends without it.
              */
             adp_locked = target.prp != NULL;
-        } else
+        } else {
+            if (msg->ctrl.i.subtype == _MEM_CTRL_SYNC) {
+                sync_addr = (uintptr_t) msg->ctrl.i.addr;
+                sync_len = (size_t) msg->ctrl.i.len;
+            }
             status = vm_ctrl(prp_pid, prp, &msg->ctrl);
+        }
         break;
 
     case _MEM_INFO:
@@ -505,14 +512,19 @@ peer_restart:
         root_proc_unlock(prp_pid);
     }
 
-    /* A resize under the locks just dropped (the sticky-file reload in
-     * vm_open_fd) leaves the mappings of its new pages to be made now. vm_map
-     * hands back the object it grew, so the reply also waits for a growth of it
-     * whose mappings another drain is still making.
+    /* A resize under the locks just dropped (a shared memory object that grew,
+     * or a file found to have grown) leaves the mappings of its new pages to be
+     * made now. vm_map hands back the object it grew, so the reply also waits
+     * for a growth of it whose mappings another drain is still making, as that
+     * of an msync() that succeeds does for the objects of its range. One that
+     * fails has nothing to tell of them, and may come from the server of a file
+     * whose write-back waits for that server.
      */
     vm_grow_drain(grown);
     if (grown)
         path_object_done(grown);
+    if (sync_len && status == EOK)
+        vm_grow_drain_range(prp_pid, gen, sync_addr, sync_len);
 
     vm_map_hold_answered(held, status);
     return proc_status(ctp, status);

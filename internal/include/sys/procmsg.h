@@ -626,6 +626,7 @@ enum {
 #define PGRP_WINDOW_WRITE_DEST 13 /* destination reserved, before PTE setup */
 #define PGRP_WINDOW_FDMEM_RELOCK 190 /* file MAP: server asked, as relocked */
 #define PGRP_WINDOW_MSYNC_PAGE 196   /* a write-back: after a page's write */
+#define PGRP_WINDOW_MSYNC_MERGE 230  /* a new size: page looked at, not changed */
 /* Not a window: -pid watches for a file MAP made in process pid to try that
  * relock, and pid then reports it: EBUSY until it has, and the relock's own
  * result after (success if it took the lock, ESRCH if it was refused).

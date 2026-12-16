@@ -363,9 +363,11 @@ Bounds and policies:
   stores it; a walk that finds a newer generation leaves it.
 - Not followed: the condvar wait leg, which holds a chain lock, recomputes the
   two owners it touches without walking on; the sporadic drop of a thread
-  already blocked under the dispatch lock (`SS_STOP_RUNNING_LOCKED`) stores
-  its effective priority directly, and the next loan or base change reapplies
-  it (the other sporadic drop and the replenishment go through
+  already blocked under the dispatch lock (`SS_STOP_RUNNING_LOCKED`) lowers
+  its base priority (`thread_set_base_prio`) and stores its effective
+  priority (`thread_t.priority`) directly, without walking on, and queues the thread for the
+  settle at kernel exit if its effective priority has moved meanwhile (the
+  other sporadic drop and the replenishment go through
   `thread_prio_update_dpp`); a SEND-blocked sender's lower priority does not
   lower `pend_loan`, which is reset at the next receive or reply.
 - Known window, unchanged from before: a contender bound to a turnstile but not

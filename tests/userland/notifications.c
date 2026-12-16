@@ -580,6 +580,16 @@ int test_window_arm(unsigned where, unsigned ms)
     return test_jobctl_debug(where, (int) ms) == EOK;
 }
 
+bool test_window_held(unsigned where, int tries)
+{
+    for (int i = 0; i < tries; i++) {
+        if (test_window_arm(PGRP_WINDOW_ACTIVE, where))
+            return true;
+        sleep_ms(5);
+    }
+    return false;
+}
+
 /* Wait, for ms milliseconds at most, until *flag is at least want. Returns
  * nonzero when it is.
  */

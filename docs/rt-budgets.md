@@ -25,6 +25,7 @@ the exact configuration of that run.
 | Message round trip | under 100 us same CPU, under 250 us cross CPU | send/receive/reply benchmark | qemu-only PB-TIMER-RDTIME | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
 | Periodic task lateness under abuse | 20 ms QEMU functional budget, no miss in 10 000 periods; hardware budget open (1 000 000 periods on a named board) | periodic task lateness under abuse blocks below (`make check-rt-abuse`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET | observation-only: guest-time lateness under abuse, non-blocking lane |
 | Periodic task lateness over a soak | 115 ms QEMU functional threshold on one hart, no miss over the soak (not a 1 ms real-time claim: the period is 1 ms, the threshold bounds the emulator; the soak reports p50/p99/max and the longest late run) | periodic task lateness over a soak block below (`make check-soak`, `make check-laps LAPS_MODE=soak LAPS=8`) | qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET | observation-only: guest-time soak on the instruction-count clock, whole-run lateness rather than one path's count, nightly |
+| Merge into a live cached page (`KPAGE_MERGE`) | one 4 KiB page per call; a pending preemption waits for at most one piece of 256 bytes (64 compare-and-swaps), and interrupts are off around one attempt of one compare-and-swap at a time; a thread that stores to the same word without a pause can make them fail, and roottask gives up after 1000 calls in a row that changed nothing (a growth fails with `EAGAIN`, a zeroing leaves the rest of the page) | bound by construction (`kernel/ext/as-memcpy.c`, `scripts/preempt-inventory.txt`); no time sample in any lane: the interrupts-off counter of `rt-check-instr` times spin-lock holds and the trap and idle-exit windows that open it themselves, and the call is in neither | qemu-only PB-TIMER-RDTIME | observation-only: a bound by construction, not a time |
 | LKL request round trip | under 2 ms on QEMU baseline | `lkl-measure` and traced `lkl-fsd`/`lkl-netd` QEMU rows; FU740 rows required before hardware claims | qemu-only PB-TIMER-RDTIME, PB-DMA-COHERENT | observation-only: wall-clock rdtime on shared QEMU TCG, non-blocking lane |
 | Null kernel call instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Null kernel call instruction count |
 | Same-priority yield round trip instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Yield round trip instruction count |
@@ -5290,7 +5291,7 @@ The [mutex ownership evidence contract](fdmem-ownership-evidence.md) defines
 the coverage and validity needed for complete ownership measurements.
 
 For the current RV64 layout and the default 2 MiB roottask heap, each indexed fd
-object, including a zombie, requests 248 bytes and occupies a 256-byte block
+object, including a zombie, requests 240 bytes and occupies a 256-byte block
 including its 8-byte header. The ordinary build asserts only that this object is
 at most 255 bytes. `make check-fdmem-bound` additionally checks the built RV64
 ELF's object/header sizes, arena size and large-allocation threshold, and runs a
@@ -5608,9 +5609,11 @@ discarded; extra work on the path raises the lowest count itself and fails the
 baseline. The lowest count is the warm path: work that runs in only some
 samples, with warm-up and state otherwise the same, is not seen, and a row that
 needs that is not gated here. A row with fewer than ten agreeing samples fails
-the run and prints all forty. The counter reads instructions on QEMU 11.0.2 and 2^shift times that
+the run and prints all forty. The counter reads instructions on QEMU 11.0 and 2^shift times that
 on QEMU 8.2.2 (the empty bracket costs 1 or 2 at shift 1); calibration finds
 which, accepts only those, and every count is in instructions, the same on both.
+A row whose `target` names 11.0.0 was recorded there, and CI checks it on
+8.2.2.
 The rows below are the segments gated so far:
 
 - null kernel call: the `ecall` of slot 0 through trap entry, dispatch and
@@ -5701,14 +5704,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6194
-p99-count: 6194
-budget-count: 6194
+max-count: 6196
+p99-count: 6196
+budget-count: 6196
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5720,14 +5723,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 7742
-p99-count: 7742
-budget-count: 7742
+max-count: 7784
+p99-count: 7784
+budget-count: 7784
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5758,14 +5761,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 5363
-p99-count: 5363
-budget-count: 5363
+max-count: 5367
+p99-count: 5367
+budget-count: 5367
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5777,14 +5780,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 2671
-p99-count: 2671
-budget-count: 2671
+max-count: 2672
+p99-count: 2672
+budget-count: 2672
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5796,14 +5799,14 @@ command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-l
 config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
-target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
 platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 10323
-p99-count: 10323
-budget-count: 10323
+max-count: 10458
+p99-count: 10458
+budget-count: 10458
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5857,26 +5860,43 @@ provenance block exist.
 After its budget-drop phase, the sporadic-budget probe runs six sporadic
 threads on harts 1 to 3 (budget 2 ms, period 10 ms) that burn 1 ms or more
 between blocks, so each exhausts, blocks and is replenished all the time,
-while a churn thread flips their policy and starts and joins short-lived
-sporadic threads for three seconds. A thread seen at its low priority for more
-than one second counts as stuck. Seven four-hart QEMU boots of the final tree
-gave 6,976 to 7,136 worker cycles, 181 to 835 samples at the low priority and
-no stuck thread. With the lock taken out of the replenishment functions the
-kernel crashes in the cleanup check in each of three boots. That check is what
-detects a missing lock: the stuck-thread count alone does not, because the
-churn thread resets a thread's state and can rescue one whose replenishment was
-lost. The hold of
-`ss_repl_slock` is one walk of a list with an entry per sporadic thread; it is
-not timed. Interrupts also stay off through the priority change that follows a
-drop made outside the dispatch lock (a budget found spent at a tick) and the
-one that restores a dropped thread: one `thread_prio_update_dpp`, whose
-priority-inheritance chain walk is bounded by the chain depth and not timed.
+while a churn thread flips the policy of two more such threads and starts and
+joins short-lived sporadic threads for three seconds. One of the six seen at its
+low priority for more than one second counts as stuck; the two others do not
+count, since setting a thread's policy puts a lost replenishment right.
+With the lock taken out of the replenishment functions the kernel crashes in the
+cleanup check in each of three boots. The hold of `ss_repl_slock` is one walk of
+a list with an entry per sporadic thread; it is not timed. Interrupts also stay
+off through the priority change that restores a dropped thread: one
+`thread_prio_update_dpp`, whose priority-inheritance chain walk is bounded by
+the chain depth.
 
-A replenishment can run well after its due time on a mostly idle system: in
-one diagnostic boot an entry due at 1,450 ms was applied at 1,696 ms, because
-`sched_ss_adjust` runs only from `resched_default` on a hart that is running a
-thread when a tick finds the entry due. That is how the pass is invoked, which
-the lock does not change.
+Measured in this mode on four harts under QEMU on a loaded host (10 MHz
+timebase, so 0.1 us steps, in power-of-two buckets; a maximum includes time the
+host took the vCPU away): a drop that a tick finds due used to keep interrupts
+off from the look at the budget to the end of its priority change, for less than
+51 to 102 us in the median and for at most 1.7 ms in the median boot. The charge
+and the priority change are now two sections with interrupts on between them.
+The first, the hold of `ss_repl_slock`, takes less than 3 to 6 us in the median
+and at most 0.4 ms in the median boot (timed before the kick of the boot hart's
+clock was put back in it). The second, the hold of `sync_pi_slock` over the
+change, was not timed by itself. A restore is unchanged: less than 26 to 51 us in the median
+and 1.6 to 1.8 ms at most in the median boot.
+
+A priority change reads the thread's queue again once it has that queue's lock
+and tries again if a wakeup or a steal moved the thread (`thread_lock_dispatch`).
+A try is one dispatch lock and follows a wakeup or steal of that thread made
+since the last one, so their number is bounded by how often other harts can move it
+meanwhile. A caller with interrupts off keeps them off over the tries. In 60
+boots of this mode with the change held before the lock for 200 us and each
+wakeup before its link for 2 ms, four changes tried again, once each.
+
+On an idle system no hart runs the resched that makes a due replenishment, so
+the boot hart, whose idle timer is armed for the earliest due time, makes it in
+its idle loop on SMP, with interrupts on between two of them. A pass makes every
+due one, at most one per sporadic thread, and a timer that comes due meanwhile
+waits for its end. Without that an entry waited for the next thread to run: one
+due at 1,450 ms was applied at 1,696 ms in a diagnostic boot.
 
 ## Runtime Footprint Gate
 

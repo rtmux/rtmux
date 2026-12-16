@@ -1703,6 +1703,8 @@ int main(int argc, char *argv[])
         return nfds_race_child(!strcmp(argv[2], "grow"));
     if (argc == 5 && !strcmp(argv[1], "--client-gone-child"))
         return client_gone_child(argv[2], argv[3], argv[4]);
+    if (argc == 4 && !strcmp(argv[1], "--detach-divert-child"))
+        return detach_divert_child(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--remote-pin-service"))
         return remote_pin_service_child(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--client-info-child"))
@@ -2190,6 +2192,18 @@ int main(int argc, char *argv[])
             test_skip("conn_teardown_window", "two harts and fault injection required");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--event-window")) {
+        printf("[event_window]\n");
+        if (event_window() == TC_EXIT_SKIP)
+            test_skip("event_window", "three harts and fault injection required");
+        return finish(1);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--detach-window")) {
+        printf("[detach_window]\n");
+        if (detach_window() == TC_EXIT_SKIP)
+            test_skip("detach_window", "two harts and fault injection required");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--timer-exit-scan")) {
         timer_exit_scan();
         return finish(1);
@@ -2307,6 +2321,7 @@ int main(int argc, char *argv[])
         return test_write_undo_touch();
     if (argc == 2 && !strcmp(argv[1], "--write-undo")) {
         printf("[write_undo]\n");
+        test_failed_shared_map();
         if (test_write_undo() == TC_EXIT_SKIP)
             test_skip("write_undo", "no write window in this roottask");
         return finish(1);

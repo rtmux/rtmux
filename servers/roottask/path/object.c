@@ -654,6 +654,10 @@ int object_done(path_object_t *obp)
 {
     int r = 0;
 
+#ifdef CONFIG_DEBUG_INJECT
+    /* Released again after its free (object_quarantine). */
+    CRASHCHECK(obp->hdr.type == OBJECT_POISONED);
+#endif
     if (obp->hdr.refs == 0) {
         atomic_or(&obp->hdr.refs, OBJECT_DONE_INPROGRESS);
         r = obj_info[obp->hdr.type].done(obp);

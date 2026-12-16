@@ -497,6 +497,56 @@ int kernel_page_zero(paddr_t paddr, size_t len)
     return EOK;
 }
 
+/* kernel_page_merge — change bytes of a physical page that mappings may be
+ * storing to, without losing a store. Wraps __KSYS_PRIV_KPAGE_MERGE, calling it
+ * until the whole range is merged: a call may stop early, and leaves the
+ * arguments at the rest. Parameters:
+ *   paddr : physical address of the first byte; the range is in one page
+ *   base  : what the caller takes the bytes for, or NULL for zeros: a byte that
+ *           holds anything else is a store, and stays
+ *   new   : what the others become, or NULL for zeros
+ *   len   : number of bytes
+ *   merged: set to the bytes merged, from the first: len on success, and fewer
+ *           on failure; or NULL
+ * Return value: EOK on success; errno on failure, which comes before the first
+ *               byte is changed unless base or new cannot be read, or EAGAIN:
+ *               a thread that stores to one word all the while kept it from
+ *               changing for KMERGE_STALLS calls in a row. The part before that
+ *               word is merged then, and the rest can be merged later.
+ */
+#define KMERGE_STALLS 1000u
+
+struct kcall_args_kpage_merge {
+    paddr_t paddr;
+    const uint8_t *base;
+    const uint8_t *new;
+    size_t len;
+};
+
+int kernel_page_merge(paddr_t paddr,
+                      const void *base,
+                      const void *new,
+                      size_t len,
+                      size_t *merged)
+{
+    struct kcall_args_kpage_merge data = {
+        .paddr = paddr, .base = base, .new = new, .len = len};
+    unsigned stalls = 0;
+    int rc = EOK;
+
+    while (data.len && rc == EOK) {
+        size_t left = data.len;
+
+        rc = (int) syscall_priv(__KSYS_PRIV_KPAGE_MERGE, &data);
+        stalls = data.len < left ? 0 : stalls + 1;
+        if (rc == EOK && stalls == KMERGE_STALLS)
+            rc = EAGAIN;
+    }
+    if (merged)
+        *merged = len - data.len;
+    return rc;
+}
+
 /* kernel_icache_sync_all — broadcast fence.i to every hart (slot
  * __KSYS_PRIV_ICACHE_SYNC). Call after writing a program's text into
  * freshly-allocated pages so the hart that later executes it does not fetch a

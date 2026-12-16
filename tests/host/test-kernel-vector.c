@@ -217,6 +217,55 @@ static void test_grow_outside_lock(void)
     vector_free(&raced);
 }
 
+/* A hidden slot reads empty to every lookup and keeps its index: an add takes
+ * the next one, a grow carries it over, a neighbour's removal does not take it
+ * for a free-list link, and only vector_rem frees it, with its object.
+ */
+static void test_hide(void)
+{
+    vector_t v = {0};
+    void **old;
+
+    for (int i = 0; i < 6; i++)
+        assert(add(&v, &objects[i], 0) == i);
+    kspinlock_lock(&vec_lock);
+    assert(vector_flag(&v, 2, 1) == 0); /* a flagged slot hides too */
+    vector_hide(&v, 2);
+    vector_hide(&v, 4);
+    vector_hide(&v, 7);      /* free: stays free */
+    vector_hide(&v, 0x7fff); /* out of range */
+    kspinlock_unlock(&vec_lock);
+    assert(v.nfree == 2);
+    for (unsigned i = 2; i <= 4; i += 2)
+        assert(!vector_lookup(&v, i) && !vector_lookup2(&v, i));
+
+    /* Slot 5's free-list place is found across hidden slot 4, slot 3's too. */
+    kspinlock_lock(&vec_lock);
+    assert(vector_rem(&v, 3) == &objects[3]);
+    assert(vector_rem(&v, 5) == &objects[5]);
+    kspinlock_unlock(&vec_lock);
+    assert(v.nfree == 4);
+
+    /* Adds, and a grow, go round the hidden slots. */
+    assert(add(&v, &objects[10], 0) == 3);
+    assert(add(&v, &objects[11], 0) == 5);
+    assert(add(&v, &objects[12], 0) == 6);
+    assert(add(&v, &objects[13], 0) == 7);
+    old = v.vector;
+    assert(add(&v, &objects[14], 0) == 8 && v.vector != old);
+    assert(!vector_lookup2(&v, 2) && !vector_lookup2(&v, 4));
+
+    kspinlock_lock(&vec_lock);
+    assert(vector_rem(&v, 4) == &objects[4]);
+    assert(vector_rem(&v, 2) == &objects[2]);
+    assert(!vector_rem(&v, 2)); /* free now */
+    kspinlock_unlock(&vec_lock);
+    assert(add(&v, &objects[15], 0) == 2 && add(&v, &objects[16], 0) == 4);
+    assert(vector_lookup(&v, 2) == &objects[15]);
+    grace_period_end();
+    vector_free(&v);
+}
+
 int main(void)
 {
     vector_t vec = {0};
@@ -305,6 +354,7 @@ int main(void)
     vector_free(&vec);
     assert(last_freed_size == VECTOR_ARRAY_BYTES(old_n));
     assert(allocs == frees);
+    test_hide();
     test_grow_outside_lock();
     grace_period_end();
     assert(allocs == frees);

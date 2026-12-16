@@ -327,6 +327,26 @@ static inline void sched_unlock(kspinlock_t *l)
         send_ipi_deferred(defer);
 }
 
+/* The two steps that move a thread to another queue without the lock of the one
+ * its dpp named. The order is for a priority change on a third hart, which
+ * takes the lock dpp names and then reads both again (thread_lock_dispatch).
+ *
+ * thp->dpp names the queue thp is about to be linked on, whose lock is held.
+ */
+static inline void thread_publish_ready(thread_t *thp)
+{
+    __atomic_store_n(&thp->state, STATE_READY, __ATOMIC_RELEASE);
+}
+
+/* thp has been taken off its old queue, whose lock is held, for the hart of
+ * dpp.
+ */
+static inline void thread_publish_stolen(thread_t *thp, kdispatch_t *dpp)
+{
+    thp->state = STATE_RUNNING;
+    __atomic_store_n(&thp->dpp, dpp, __ATOMIC_RELEASE);
+}
+
 /* Whether thp is still the current thread of a hart other than cpu. A thread is
  * current on one hart at a time: the pickers leave such a thread queued until
  * that hart has switched away from it (dispatch_unlink_ready,
@@ -424,8 +444,8 @@ EXT kspinlock_t thread_stop_slock;
 
 /* Guards the sporadic replenishment list (ss_replenish_list), the earliest
  * deadline published in ss_replenish_time, and each sporadic thread's
- * replenishment entry and transition flags; the parameters that sched_thread
- * stores are not under it (docs/smp-contract.md). Rank SS_REPL, a leaf.
+ * replenishment entry, parameters and org_priority, with its base priority
+ * (docs/smp-contract.md). Rank SS_REPL, a leaf.
  */
 EXT kspinlock_t ss_repl_slock;
 

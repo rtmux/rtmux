@@ -406,7 +406,8 @@ STUB_OVERRIDES = {
         "(dup2(fd, fd) of an open fd returns fd; an open newfd whose limit "
         "lookup fails gets that lookup's error), and newfd is left "
         "untouched.  dup2 closes newfd and then duplicates onto it, so an "
-        "open in another thread that takes newfd in between makes dup2 fail "
+        "open in another thread that takes newfd in between, or a close of "
+        "newfd that another thread has not finished, makes dup2 fail "
         "EBUSY (as Linux does, though POSIX lists no EBUSY) instead of "
         "returning another descriptor; the replacement is not yet atomic",
     ),
@@ -743,7 +744,8 @@ STUB_OVERRIDES = {
         "stays modified for a later call, while the other pages are written; "
         "pages past the file's size are not written, and a store past it is "
         "dropped with its page only when the size was obtained. When asking "
-        "the size fails, or the answer cannot be taken as a size (EOVERFLOW), "
+        "the size fails or is not answered within 5 seconds (ETIMEDOUT), or the "
+        "answer cannot be taken as a size (EOVERFLOW), "
         "msync writes nothing, the pages stay modified for a later call, and "
         "it returns the error (a failed collection's error first if both "
         "fail). The part of a page that lies in the file is written whole, so "

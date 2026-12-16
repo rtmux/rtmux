@@ -81,6 +81,7 @@ static void thread_recycle_reset(thread_t *thp)
     thp->restart = NULL;
     thp->scan[0].vector = thp->scan[1].vector = NULL;
     thp->xfer_resume = 0;
+    thp->detach_cop = NULL;
     thp->xfer_deadline = 0;
     thp->xcur.armed = false;
     memset(&thp->args.wa, 0, sizeof(thp->args.wa));
@@ -1247,17 +1248,14 @@ static int thread_create_failed(process_t *prp, int error)
  * Allocates and initializes a thread_t (address space, priority, scheduler
  * partition, runmask, stack flag), adds it to the process thread vector, and
  * arms the WAAA special-return path so thread_specret() can validate the
- * attributes (a kernel copy, or a user pointer for SIGEV_THREAD) once it can
- * fault. Optionally blocks the parent until the create is confirmed.
- * Parameters:
+ * attributes once it can fault. Optionally blocks the parent until the create
+ * is confirmed. Parameters:
  *   act                 : the creating (active) thread
  *   prp                 : process the new thread belongs to
- *   evp                 : sigevent carrying the entry point and attributes
- *   kattr               : kernel copy of the caller's attributes, validated in
- *                         the caller's context; NULL to read evp's user pointer
- *                         in thread_specret (SIGEV_THREAD only: the pointer is
- *                         valid in prp, never use it cross-process)
- *   thread_create_flags : THREAD_CREATE_*_FLAG bits (block, critical event)
+ *   evp                 : sigevent carrying the entry point and argument
+ *   kattr               : kernel copy of the caller's attributes, or NULL for
+ *                         the defaults
+ *   thread_create_flags : THREAD_CREATE_*_FLAG bits (block)
  * Return value: ENOERROR on success, or an errno on failure.
  */
 int rdecl thread_create(thread_t *act,
@@ -1272,8 +1270,8 @@ int rdecl thread_create(thread_t *act,
     int align;
     unsigned inherit, start;
 
-    /* Reserve before allocation or loader setup. Syscall and SIGEV_THREAD
-     * creates both charge the target until rollback or the active count below.
+    /* Reserve before allocation or loader setup. A create charges the target
+     * until rollback or the active count below.
      */
     kspinlock_lock(&prp->vec_slock);
     if ((ulong_t) prp->num_active_threads + prp->pending_thread_creates >=
@@ -1406,13 +1404,7 @@ int rdecl thread_create(thread_t *act,
         thp->orig_dpp = prp->default_dpp;
     }
 
-    /* set child to start running critical if triggered by critical
-     * sigev_thread. Child's critical state will last only up until it goes
-     * received blocked.
-     */
     thp->sched_flags = 0;
-    if (thread_create_flags & THREAD_CREATE_CRITICAL_FLAG)
-        CRITICAL_MARK_THREAD(thp);
 
     /* Inherit parent runmask */
     thp->runmask = thp->default_runmask = act->default_runmask;
@@ -1588,14 +1580,11 @@ retry_add:
     atomic_or(&thp->flags, (act->flags & RTMUX_FLG_THR_IOPRIV));
 
     /* Stash some stuff for use in the WAAA special return code */
-    thp->args.wa.not_sigev_thread =
-        (thread_create_flags & THREAD_CREATE_BLOCK_FLAG) != 0;
     thp->args.wa.creation_loan = start != inherit;
+    thp->args.wa.attr = NULL;
     if (kattr) {
         thp->args.wa.kattr = *kattr;
         thp->args.wa.attr = &thp->args.wa.kattr;
-    } else {
-        thp->args.wa.attr = evp->sigev_notify_attributes;
     }
     thp->args.wa.real_attr = thp->args.wa.attr;
     SETKIP_FUNC(thp, evp->sigev_notify_function);
@@ -2031,6 +2020,14 @@ void rdecl thread_destroy(thread_t *thp)
      * wait rather than bail for the self path.
      */
     int self_reap = (thp == get_active_thread(get_cpunum()));
+
+    /* A ConnectDetach thp began and will not be back for: its KILLSELF special
+     * return finishes it first, and comes back here.
+     */
+    if (self_reap && thp->detach_cop) {
+        atomic_or(&thp->flags, (RTMUX_FLG_THR_KILLSELF | RTMUX_FLG_THR_ONLYME));
+        return;
+    }
 
     THR_EV(thp);
 
@@ -2811,10 +2808,10 @@ void rdecl thread_specret(thread_t *thp)
     }
     tsp->__arg = thp->args.wa.arg;
 
-    /* A thread created with no exit function (a SIGEV_THREAD thread, or one
-     * made with no attributes) returns to the image's default
-     * (thread_exitfunc), not to a sibling's: that one's TLS may not be set up
-     * yet, or may be being unmapped as the sibling exits.
+    /* A thread created with no exit function (one made with no attributes)
+     * returns to the image's default (thread_exitfunc), not to a sibling's:
+     * that one's TLS may not be set up yet, or may be being unmapped as the
+     * sibling exits.
      */
     tsp->__exitfunc = thp->args.wa.exitfunc;
     if (!tsp->__exitfunc)
@@ -2954,6 +2951,12 @@ void rdecl thread_cancel(thread_t *thp)
         /* The thread is running on another processor in an SMP system. */
         atomic_or(&thp->flags, RTMUX_FLG_THR_CANCELSELF);
         SENDIPI(thp->runcpu, IPI_RESCHED);
+        return;
+    }
+
+    /* Preempted in a ConnectDetach, which the cancel must let finish. */
+    if (thp->detach_cop) {
+        atomic_or(&thp->flags, RTMUX_FLG_THR_CANCELSELF);
         return;
     }
 

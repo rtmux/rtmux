@@ -328,6 +328,15 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
              * CV_WAIT REENTRY when it next calls cv_wait on that syp.
              */
             if (stamped_dead) {
+                /* Stamped dead while a ConnectDetach of it is unfinished (its
+                 * code changed between two passes), it never returns to the
+                 * special return that would finish the detach, so finish it
+                 * here: the process cannot be freed with the descriptor still
+                 * counted.
+                 */
+                if (thp->detach_cop)
+                    connect_detach_complete(thp);
+
                 /* thread_destroy only reaps a STATE_DEAD thread, so make its
                  * exit hand-over here: it leaves the active count and lookups,
                  * and valid_thp and its timers pass to a thread that stays (the

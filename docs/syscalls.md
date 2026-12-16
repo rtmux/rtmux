@@ -83,10 +83,12 @@ before allocating a thread. Each successful admission reserves one slot against
 the target process's soft `RLIMIT_NTHR`. With one slot left, concurrent creates
 can admit only one thread. A create at the limit returns `EAGAIN`.
 
-On RISC-V, `msg_deliver_event` with a live same-process receive ID can return
-success for `SIGEV_THREAD` without starting the callback. Its event handler
-requires `INKERNEL_NOW`, which is clear on the syscall path, so delivery returns
-before reaching thread admission.
+For a valid rcvid of a local client, `msg_deliver_event` and
+`msg_verify_event` return `EINVAL` for a `SIGEV_THREAD` event, including when
+the receiving process is at its thread limit; an rcvid that the lookup refuses
+fails there first. On a network (remote IPC) connection `msg_verify_event`
+returns `EREMOTE` and `msg_deliver_event` forwards the event to the remote
+service. No kernel event starts a thread.
 
 `channel_create` rejects undefined channel flag bits before allocating a channel.
 

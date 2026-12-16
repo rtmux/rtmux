@@ -8,9 +8,37 @@
 #include <errno.h>
 #include <limits.h>
 #include <sys/iomsg.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include "externs.h"
+
+/* Have the next send of this thread wait at most wait_ns, which is not 0, for
+ * its server, to receive the request and to answer it. Past it the send fails
+ * with ETIMEDOUT, and the server's late answer finds the request gone
+ * (RTMUX_TIMEOUT_NO_UNBLOCK: the server is not waited for to let it go).
+ */
+static int server_wait_arm(uint64_t wait_ns)
+{
+    return __timer_timeout(
+        CLOCK_MONOTONIC,
+        RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY | RTMUX_TIMEOUT_NO_UNBLOCK,
+        NULL, &wait_ns, NULL);
+}
+
+/* After such a send failed: one refused before it blocked leaves the timer
+ * armed.
+ *
+ * Return value: the flags of __timer_timeout, or -1. Keeps errno.
+ */
+static int server_wait_disarm(void)
+{
+    int err = errno;
+    int flags = __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+
+    errno = err;
+    return flags;
+}
 
 /* Read file bytes at an absolute offset into a list of buffers.
  *
@@ -25,11 +53,9 @@
  *   niov : number of entries in iov
  *   off  : absolute file offset of the first byte of iov[0]
  *   nmsg : if not NULL, incremented once per message sent
- *   wait_ns : if not 0, the most the message may wait for the server, to be
- *          received and to be answered (RTMUX_TIMEOUT_NO_UNBLOCK: the server
- *          is not waited for to let it go); past it the read fails with
- *          ETIMEDOUT, and the server's late answer finds the request gone.
- *          Only one message is sent: a short reply is returned as it is.
+ *   wait_ns : if not 0, the most the message may wait for the server
+ *          (server_wait_arm); past it the read fails with ETIMEDOUT. Only one
+ *          message is sent: a short reply is returned as it is.
  * Return value: the number of bytes read, or -1 with errno set on failure.
  */
 static ssize_t proc_readv_wait(int fd,
@@ -89,21 +115,16 @@ static ssize_t proc_readv_wait(int fd,
         msg.offset.offset = off + (off64_t) received;
         if (nmsg)
             (*nmsg)++;
-        if (wait_ns &&
-            __timer_timeout(CLOCK_MONOTONIC,
-                            RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY |
-                                RTMUX_TIMEOUT_NO_UNBLOCK,
-                            NULL, &wait_ns, NULL) == -1)
+        if (wait_ns && server_wait_arm(wait_ns) == -1)
             return -1;
         /* ipc-send: roottask-fsio -> romfs,lkl-fsd,dev-nvme,pipe */
         got = msg_sendv(fd, &siov, 1, riov + first, niov - first);
         if (got == -1) {
             int err = errno;
 
-            /* A send refused before it blocked leaves the timer armed. */
             if (wait_ns) {
-                int flags =
-                    __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+                int flags = server_wait_disarm();
+
                 if (local_expired && flags >= 0)
                     *local_expired = (flags & RTMUX_TIMEOUT_LOCAL_EXPIRED) != 0;
             }
@@ -172,6 +193,20 @@ ssize_t proc_read_wait_ex(int fd,
 
     SETIOV(&iov, buff, nbytes);
     return proc_readv_wait(fd, &iov, 1, off, NULL, wait_ns, local_expired);
+}
+
+/* fstat() that waits at most wait_ns, which is not 0, for the server
+ * (server_wait_arm).
+ */
+int proc_fstat_wait(int fd, struct stat *sbuf, uint64_t wait_ns)
+{
+    if (server_wait_arm(wait_ns) == -1)
+        return -1;
+    if (fstat(fd, sbuf) != 0) {
+        (void) server_wait_disarm();
+        return -1;
+    }
+    return 0;
 }
 
 /* Read bytes from a file descriptor at an absolute offset: proc_readv with one

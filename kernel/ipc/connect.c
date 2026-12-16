@@ -804,6 +804,63 @@ int _connect_detach(process_t *prp, int coid_arg)
     return EOK;
 }
 
+/* Take the slot act's ConnectDetach hid out of its vector, and drop its
+ * reference: the last drop sends the disconnect notice (connect_client_drop)
+ * or, when the channel is already gone, frees the soul. In-flight sends hold
+ * their own references (ksys_msg_sendv).
+ */
+static void detach_finish(thread_t *act)
+{
+    process_t *prp = act->process;
+    connect_t *cop = act->detach_cop;
+    unsigned coid = act->detach_coid;
+
+    kspinlock_lock(&prp->vec_slock);
+    vector_rem((coid & RTMUX_SIDE_CHANNEL) ? &prp->chancons : &prp->fdcons,
+               coid & ~RTMUX_SIDE_CHANNEL);
+    process_nfds_dec_locked(prp);
+    act->detach_cop = NULL;
+    kspinlock_unlock(&prp->vec_slock);
+
+    if (!(cop->flags & RTMUX_FLG_COF_GLOBAL)) {
+        if (connect_client_drop(cop, act->real_priority))
+            connect_soul_free(prp, cop);
+    } else if (connect_global_drop(cop)) {
+        /* Global channels carry no sends (ksys_msg_sendv: ENOSYS), so no
+         * sender's reference outlives the fd's: the last drop frees the soul,
+         * as the process-exit path (_connect_detach) does.
+         */
+        connect_soul_free(cop->process, cop);
+    }
+}
+
+/* Revoke the capability a connection of prp was detached by, or every one
+ * naming its coid when that was a plain coid.
+ */
+static void detach_revoke(process_t *prp,
+                          connect_t *cop,
+                          uint64_t handle,
+                          uint64_t coid)
+{
+    if (rtmux_cap_generation((rtmux_cap_t) handle) != 0)
+        (void) rtmux_cap_revoke(&prp->endpoint_caps, (rtmux_cap_t) handle,
+                                NULL);
+    else
+        endpoint_cap_revoke_coid(cop, coid);
+}
+
+static int detach_run(thread_t *act, bool step);
+
+/* Detach a connection id of the calling process (connect_detach kcall).
+ *
+ * A server's connection is freed here. A client's slot is hidden and the rest
+ * left to detach_run, which a restarted call goes straight back to. Parameters:
+ *   act : the calling (active) thread
+ *   kap : kcall args (coid or endpoint capability)
+ * Return value: ENOERROR on success, EINVAL for an id that names no connection
+ * (one another thread is detaching included) or a server connection with
+ * clients left.
+ */
 int kdecl ksys_connect_detach(thread_t *act,
                               struct kcall_args_connect_detach *kap)
 {
@@ -813,14 +870,20 @@ int kdecl ksys_connect_detach(thread_t *act,
     channel_t *chp;
     vector_t *vec;
     uint64_t coid_context;
-    uint64_t handle;
+    uint64_t handle = kap->coid;
     unsigned coid;
     int cap_pinned = 0;
     int r;
 
+    if (act->detach_cop) {
+        /* Made again after a checkpoint, whatever has become of the handle. */
+        if (act->detach_handle == handle)
+            return detach_run(act, true);
+        /* Not this call's: a debugger took act out of that one. */
+        (void) detach_run(act, false);
+    }
 
     /* Make sure the connection is valid. */
-    handle = kap->coid;
     rcu_read_lock(&connobj_rcu);
     r = endpoint_cap_pin_context(prp, handle, &coid_context, &cap_cop,
                                  &cap_pinned);
@@ -828,20 +891,24 @@ int kdecl ksys_connect_detach(thread_t *act,
         rcu_read_unlock(&connobj_rcu);
         return EINVAL;
     }
-    kap->coid = coid_context;
     vec = (coid_context & RTMUX_SIDE_CHANNEL) ? &prp->chancons : &prp->fdcons;
     coid = (unsigned) coid_context & ~RTMUX_SIDE_CHANNEL;
 
-    /* Validate and remove under the same vec_slock window so only one detach
-     * can claim this slot. Once vector_rem() succeeds, later detach/lookup
-     * users cannot find this client-side reference.
+    /* Validate and claim under the same vec_slock window so only one detach can
+     * claim this slot: later detach/lookup users cannot find this reference. A
+     * client's slot is hidden rather than removed. The wakes below go by coid
+     * and can restart this call, so the coid may not name a sibling's new
+     * connection before they are done (detach_finish removes the slot). A
+     * server's slot has no client reference left, so nobody is blocked on it
+     * and it is removed at once.
      */
     kspinlock_lock(&prp->vec_slock);
     if (!(cop = vector_lookup2(vec, coid)) || cop->type != TYPE_CONNECTION ||
         (cap_cop && cap_cop != cop) ||
         ((chp = cop->channel) && chp->process == prp &&
          !(cop->flags & RTMUX_FLG_COF_GLOBAL) &&
-         kap->coid == (cop->scoid | RTMUX_SIDE_CHANNEL) && cop->links != 0)) {
+         coid_context == (cop->scoid | RTMUX_SIDE_CHANNEL) &&
+         cop->links != 0)) {
         kspinlock_unlock(&prp->vec_slock);
         if (cap_pinned)
             (void) rtmux_cap_unpin(&prp->endpoint_caps, (rtmux_cap_t) handle);
@@ -851,15 +918,43 @@ int kdecl ksys_connect_detach(thread_t *act,
     bool server_side = vec == &prp->chancons && chp && chp->process == prp &&
                        !(cop->flags & RTMUX_FLG_COF_GLOBAL) &&
                        coid == cop->scoid;
-    vector_rem(vec, (unsigned) coid);
-    if (!server_side)
-        process_nfds_dec_locked(prp);
+    if (server_side) {
+        vector_rem(vec, (unsigned) coid);
+    } else {
+        vector_hide(vec, coid);
+        act->detach_handle = handle;
+        act->detach_coid = (uint32_t) coid_context;
+        act->detach_tid = act->detach_vtid = 0;
+        act->detach_cop = cop;
+    }
     kspinlock_unlock(&prp->vec_slock);
     if (cap_pinned)
         (void) rtmux_cap_unpin(&prp->endpoint_caps, (rtmux_cap_t) handle);
     rcu_read_unlock(&connobj_rcu);
 
+    if (server_side) {
+        detach_revoke(prp, cop, handle, coid_context);
+        /* Unpublished from prp's vec above; just recycle it. */
+        connect_soul_free(prp, cop);
+        SETKSTATUS(act, 0);
+        return ENOERROR;
+    }
+    return detach_run(act, true);
+}
 
+/* Wake the threads blocked on the coid act has hidden, then free its slot and
+ * reference. With step there is a checkpoint at each thread looked at; the call
+ * made again goes on from there.
+ */
+static int detach_run(thread_t *act, bool step)
+{
+    process_t *prp = act->process;
+    connect_t *cop = act->detach_cop;
+    uint64_t coid_context = act->detach_coid;
+    unsigned coid = act->detach_coid & ~RTMUX_SIDE_CHANNEL;
+
+    if (step)
+        inject_detach_window(prp, false);
 
     /* unblock any other threads that are blocked on the same connection with
      * EBADF we don't need to check for scoid because scoid can not be in
@@ -869,9 +964,14 @@ int kdecl ksys_connect_detach(thread_t *act,
     if (prp->num_active_threads > 1) {
         int tid;
 
-        for (tid = 0; tid < prp->threads.nentries; tid++) {
+        for (tid = act->detach_tid; tid < prp->threads.nentries; tid++) {
             thread_t *thp;
             connect_t *bcop;
+
+            act->detach_tid = (uint16_t) tid;
+            if (step) {
+                KSYS_PREEMPT(act, ENOERROR);
+            }
 
             /* Snapshot thp->blocked_on once and NULL-guard the dereferences
              * below. thp can transition out of STATE_SEND/REPLY/RECEIVE between
@@ -882,24 +982,25 @@ int kdecl ksys_connect_detach(thread_t *act,
              * path).
              */
             if (!(thp = vector_lookup(&prp->threads, (unsigned) tid))) {
-                KSYS_PREEMPT(act, ENOERROR);
                 continue;
             }
             bcop = thp->blocked_on;
             if (!bcop) {
-                KSYS_PREEMPT(act, ENOERROR);
                 continue;
             }
-            if (((thp->args.ms.coid == kap->coid) &&
+            if (((thp->args.ms.coid == coid_context) &&
                  (thp->state == STATE_SEND || (thp->state == STATE_REPLY &&
                                                !(bcop->flags & COF_NETCON)))) ||
-                (thp->state == STATE_RECEIVE && thp->args.ri.id == kap->coid &&
+                (thp->state == STATE_RECEIVE &&
+                 thp->args.ri.id == coid_context &&
                  bcop->type == TYPE_CONNECTION &&
                  (bcop->flags & RTMUX_FLG_COF_GLOBAL))) {
                 force_ready(thp, EBADF);
+                if (step)
+                    inject_detach_window(prp, true);
             }
-            KSYS_PREEMPT(act, ENOERROR);
         }
+        act->detach_tid = UINT16_MAX; /* past every thread */
     }
     if (cop->flags & COF_NETCON) {
         int i;
@@ -908,10 +1009,13 @@ int kdecl ksys_connect_detach(thread_t *act,
 
         unsigned limit =
             __atomic_load_n(&vthread_vector.nentries, __ATOMIC_ACQUIRE);
-        for (i = 0; (unsigned) i < limit; ++i) {
+        for (i = act->detach_vtid; (unsigned) i < limit; ++i) {
             vthread_t *vthp;
 
-            KSYS_PREEMPT(act, ENOERROR);
+            act->detach_vtid = (uint16_t) i;
+            if (step) {
+                KSYS_PREEMPT(act, ENOERROR);
+            }
             kspinlock_lock(&vthread_slock);
             if (remote_ipc.prp != act->process || !remote_ipc.chp ||
                 __atomic_load_n(&remote_ipc.chp->destroying,
@@ -920,7 +1024,7 @@ int kdecl ksys_connect_detach(thread_t *act,
                 break; /* The destroying service owns its remaining slots. */
             }
             vthp = vector_lookup(&vthread_vector, (unsigned) i);
-            if (vthp && vthp->args.ms.coid == kap->coid &&
+            if (vthp && vthp->args.ms.coid == coid_context &&
                 (vthp->state == STATE_SEND || vthp->state == STATE_REPLY)) {
                 connect_t *blocked = vthp->blocked_on;
                 if (blocked == cop ||
@@ -978,50 +1082,29 @@ int kdecl ksys_connect_detach(thread_t *act,
                 }
             }
             notification_deliver(service, prio, _NOTIFICATION_CODE_NET_DETACH,
-                                 kap->coid, 0, 0, NULL);
+                                 coid_context, 0, 0, NULL);
             kspinlock_lock(&vthread_slock);
             --service_retire_pins;
             kspinlock_unlock(&vthread_slock);
         }
     }
 
-    if (cap_pinned)
-        (void) rtmux_cap_revoke(&prp->endpoint_caps, (rtmux_cap_t) handle,
-                                NULL);
-    else
-        endpoint_cap_revoke_coid(cop, kap->coid);
-
-    if (cop->links == 0) {
-        /* Server connect, unpublished from prp's vec above; just recycle it. */
-        connect_soul_free(prp, cop);
-    } else {
-        /* Drop the fd's reference; the last drop sends the disconnect notice
-         * (connect_client_drop) or, when the channel is already gone, frees the
-         * soul. In-flight sends hold their own references (ksys_msg_sendv).
-         */
-        if (!(cop->flags &
-              RTMUX_FLG_COF_GLOBAL)) { /* no scoid and disconnect notification
-                                        for global channel connections
-                                        */
-            if (connect_client_drop(cop, act->real_priority))
-                connect_soul_free(prp, cop);
-        } else if (connect_global_drop(cop)) {
-            /* Global channels carry no sends (ksys_msg_sendv: ENOSYS), so no
-             * sender's reference outlives the fd's: the last drop frees the
-             * soul, as the process-exit path (_connect_detach) does. The old
-             * test was on the OLD value being 0, which never held: every closed
-             * global-channel connection lived until its process exited.
-             */
-            connect_soul_free(cop->process, cop);
-        }
-    }
+    detach_revoke(prp, cop, act->detach_handle, coid_context);
+    detach_finish(act);
 
     SETKSTATUS(act, 0);
 
     return ENOERROR;
 }
 
-
+/* Finish the detach thp has begun and will not be back for, without a
+ * checkpoint. Called with no lock held, by thp itself or by an exit or exec
+ * that has stamped it dead (exit_destroy_threads).
+ */
+void connect_detach_complete(thread_t *thp)
+{
+    (void) detach_run(thp, false);
+}
 
 /* Report information about the next server connection (connect_server_info
  * kcall).
