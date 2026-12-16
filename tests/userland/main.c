@@ -2333,6 +2333,12 @@ int main(int argc, char *argv[])
             test_skip("write_undo", "no write window in this roottask");
         return finish(1);
     }
+    if (argc == 2 && !strcmp(argv[1], "--file-offset")) {
+        printf("[file_offset]\n");
+        if (test_file_offset() == TC_EXIT_SKIP)
+            test_skip("file_offset", "no file offset window in this roottask");
+        return finish(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--sticky-cleaner-window")) {
         printf("[sticky_cleaner_window]\n");
         if (test_sticky_cleaner_window() == TC_EXIT_SKIP)

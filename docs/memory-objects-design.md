@@ -18,6 +18,24 @@ description run one after the other, so two threads that share a descriptor get
 consecutive ranges; the offset moves by the bytes a transfer moved, and a failed
 one leaves it.  An `O_APPEND` write orders with them when it commits, at the end
 of the object.  `pread()` and `pwrite()` neither wait for the offset nor move it.
+roottask's read-only file servers, the boot archive at `/`, `/sys` and `/cap`,
+do the same for `read()`, `lseek()` and directory reads, and their `pread()`
+leaves the offset alone; a `pread()` of one of their directories fails with
+`EISDIR`, as a directory has no offset but its cursor.  A directory read of
+the boot archive goes on from where the last one stopped in the archive, from
+its start only after a seek back, and holds the description for 64 archive
+entries at most at a time, the entries it gives taken in one hold.  A read of a `/sys` entry made at open or streamed
+(`/sys/kstats`, `/sys/log`) holds the description until its bytes are copied
+to the reader, so a read or a seek to the start behind it cannot change them,
+and the offset moves by the bytes copied.  The other reads of these servers
+move it by what they send: when their reply cannot be copied into the reader's
+buffer, `read()` fails and the offset has moved all the same.  A copy to the
+reader may need another worker of roottask for the reader's pages, so a call
+that has to wait for the offset of `/dev/mem` or of such a `/sys` entry takes
+a spare worker first and fails with `EAGAIN` when none is left.  On the boot
+archive, `/sys` and `/cap`, a seek whose offset cannot be represented fails
+with `EOVERFLOW`, and one to a negative offset or with an unknown `whence` with
+`EINVAL`; neither moves the offset.
 
 For now `/dev/mem` reports a privileged physical aperture over the known
 physical address space.  The next tightening step is to replace that single

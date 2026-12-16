@@ -4,7 +4,7 @@
  *
  * Reply builders shared by the servers' I/O handlers: directory entries for a
  * readdir reply and the _IO_FDINFO reply, both built in place in the receive
- * buffer.
+ * buffer, and the positions an _IO_READ reads at and an _IO_LSEEK moves to.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -15,12 +15,14 @@
 #include <align.h>
 #include <dirent.h>
 #include <errno.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/iomsg.h>
 #include <sys/ioserv.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 /* Append one directory entry for name (namelen bytes, no NUL needed) to the
  * readdir reply at buf, which holds max bytes of which *used are taken. The
@@ -87,6 +89,88 @@ static inline int ioserv_fdinfo_reply(ioserv_context_t *ctp,
     memcpy(&msg->o + 1, path, copy);
     _IO_SET_FDINFO_LEN(ctp, (int) len);
     return IOSERV_PTR(ctp, &msg->o, sizeof msg->o + copy);
+}
+
+/* Where the _IO_READ in msg reads: at the offset of the open file description
+ * (_IO_XTYPE_NONE), *at_offset set, or at the offset that rides after the
+ * header (_IO_XTYPE_OFFSET), into *pos. A short message must not supply stale
+ * receive-buffer bytes as the position.
+ *
+ * Returns EOK; EBADMSG when the offset was not received, EINVAL for a negative
+ * one, ENOSYS for any other xtype.
+ */
+static inline int ioserv_read_at(const ioserv_context_t *ctp,
+                                 const io_read_t *msg,
+                                 bool *at_offset,
+                                 off_t *pos)
+{
+    const struct _xtype_offset *xoff;
+
+    switch (msg->i.xtype & _IO_XTYPE_MASK) {
+    case _IO_XTYPE_NONE:
+        *at_offset = true;
+        return EOK;
+    case _IO_XTYPE_OFFSET:
+        xoff = (const void *) (&msg->i + 1);
+        if ((size_t) ctp->size < sizeof msg->i + sizeof *xoff)
+            return EBADMSG;
+        if (xoff->offset < 0)
+            return EINVAL;
+        *at_offset = false;
+        *pos = (off_t) xoff->offset;
+        return EOK;
+    default:
+        return ENOSYS;
+    }
+}
+
+/* The offset the _IO_LSEEK in msg moves an open file description at cur, of a
+ * file of size bytes, to: into *pos. The client's offset is added in off_t,
+ * where overflow is undefined and a wrapped sum could pass the negative check.
+ *
+ * Returns EOK; EOVERFLOW when the sum does not fit, EINVAL for an unknown
+ * whence or a negative offset, *pos untouched.
+ */
+static inline int ioserv_seek_pos(const io_lseek_t *msg,
+                                  off_t cur,
+                                  off_t size,
+                                  off_t *pos)
+{
+    off_t newpos;
+
+    switch (msg->i.whence) {
+    case SEEK_SET:
+        newpos = (off_t) msg->i.offset;
+        break;
+    case SEEK_CUR:
+        if (__builtin_add_overflow(cur, (off_t) msg->i.offset, &newpos))
+            return EOVERFLOW;
+        break;
+    case SEEK_END:
+        if (__builtin_add_overflow(size, (off_t) msg->i.offset, &newpos))
+            return EOVERFLOW;
+        break;
+    default:
+        return EINVAL;
+    }
+    if (newpos < 0)
+        return EINVAL;
+    *pos = newpos;
+    return EOK;
+}
+
+/* Reply to an _IO_LSEEK in msg that moved the offset to pos: with it, or,
+ * within a combined message (lseek and then read), with nothing, as the next
+ * message replies.
+ */
+static inline int ioserv_seek_reply(ioserv_context_t *ctp,
+                                    io_lseek_t *msg,
+                                    off_t pos)
+{
+    if (msg->i.combine_len & _IO_COMBINE_FLAG)
+        return EOK;
+    msg->o = (uint64_t) pos;
+    return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
 }
 
 #endif

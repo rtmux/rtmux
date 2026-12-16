@@ -81,78 +81,89 @@ int cpio_check_valid(const uint8_t *data, size_t size)
     return 1;
 }
 
+int cpio_next(const uint8_t *data,
+              size_t size,
+              size_t *offp,
+              cpio_file_info_t *info)
+{
+    size_t off = *offp;
+    size_t next;
+
+    if (off >= size || sizeof(cpio_newc_header_t) > size - off)
+        return 0;
+
+    const cpio_newc_header_t *hdr =
+        (const cpio_newc_header_t *) (const void *) (data + off);
+
+    if (memcmp(hdr->magic, CPIO_NEWC_MAGIC, 6) != 0)
+        return 0;
+
+    int ok;
+    uint32_t namesize = parse_hex8(hdr->namesize, &ok);
+    if (!ok || namesize == 0)
+        return 0;
+    uint32_t filesize = parse_hex8(hdr->filesize, &ok);
+    if (!ok)
+        return 0;
+    uint32_t mode = parse_hex8(hdr->mode, &ok);
+    if (!ok)
+        return 0;
+    uint32_t uid = parse_hex8(hdr->uid, &ok);
+    if (!ok)
+        return 0;
+    uint32_t gid = parse_hex8(hdr->gid, &ok);
+    if (!ok)
+        return 0;
+
+    off += sizeof(cpio_newc_header_t);
+
+    if ((size_t) namesize > size - off)
+        return 0;
+
+    const char *filename = (const char *) (const void *) (data + off);
+    if (filename[namesize - 1] != '\0' ||
+        namesize > sizeof(((cpio_file_info_t *) 0)->filename))
+        return 0;
+
+    off += namesize;
+    if (align_4(off, &off) || off > size)
+        return 0;
+
+    /* End of archive marker */
+    if (namesize == sizeof("TRAILER!!!") &&
+        memcmp(filename, "TRAILER!!!", sizeof("TRAILER!!!")) == 0)
+        return 0;
+
+    if ((size_t) filesize > size - off)
+        return 0;
+
+    strncpy(info->filename, filename, sizeof(info->filename) - 1);
+    info->filename[sizeof(info->filename) - 1] = '\0';
+    info->filesize = filesize;
+    info->mode = mode;
+    info->uid = uid;
+    info->gid = gid;
+    info->data = data + off;
+
+    /* The entry is good; one whose padding runs past the end is the last. */
+    if (add_overflows_size(off, filesize, &next) || align_4(next, &off) ||
+        off > size)
+        off = size;
+    *offp = off;
+    return 1;
+}
+
 void cpio_iterate(const uint8_t *data,
                   size_t size,
                   cpio_callback_t callback,
                   void *user_data)
 {
+    cpio_file_info_t file_info;
     size_t off = 0;
 
-    while (off < size) {
-        size_t next;
-        if (sizeof(cpio_newc_header_t) > size - off)
-            break;
-
-        const cpio_newc_header_t *hdr =
-            (const cpio_newc_header_t *) (const void *) (data + off);
-
-        if (memcmp(hdr->magic, CPIO_NEWC_MAGIC, 6) != 0)
-            break;
-
-        int ok;
-        uint32_t namesize = parse_hex8(hdr->namesize, &ok);
-        if (!ok || namesize == 0)
-            break;
-        uint32_t filesize = parse_hex8(hdr->filesize, &ok);
-        if (!ok)
-            break;
-        uint32_t mode = parse_hex8(hdr->mode, &ok);
-        if (!ok)
-            break;
-        uint32_t uid = parse_hex8(hdr->uid, &ok);
-        if (!ok)
-            break;
-        uint32_t gid = parse_hex8(hdr->gid, &ok);
-        if (!ok)
-            break;
-
-        off += sizeof(cpio_newc_header_t);
-
-        if ((size_t) namesize > size - off)
-            break;
-
-        const char *filename = (const char *) (const void *) (data + off);
-        if (filename[namesize - 1] != '\0' ||
-            namesize > sizeof(((cpio_file_info_t *) 0)->filename))
-            break;
-
-        off += namesize;
-        if (align_4(off, &off) || off > size)
-            break;
-
-        /* End of archive marker */
-        if (namesize == sizeof("TRAILER!!!") &&
-            memcmp(filename, "TRAILER!!!", sizeof("TRAILER!!!")) == 0)
-            break;
-
-        if ((size_t) filesize > size - off)
-            break;
-
-        cpio_file_info_t file_info;
-        strncpy(file_info.filename, filename, sizeof(file_info.filename) - 1);
-        file_info.filename[sizeof(file_info.filename) - 1] = '\0';
-        file_info.filesize = filesize;
-        file_info.mode = mode;
-        file_info.uid = uid;
-        file_info.gid = gid;
-        file_info.data = data + off;
-
+    while (cpio_next(data, size, &off, &file_info)) {
         if (callback)
             callback(&file_info, user_data);
-
-        if (add_overflows_size(off, filesize, &next) || align_4(next, &off) ||
-            off > size)
-            break;
     }
 }
 

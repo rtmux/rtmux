@@ -46,6 +46,16 @@ void cpio_iterate(const uint8_t *data,
                   cpio_callback_t callback,
                   void *user_data);
 
+/**
+ * Parse the entry at *off: 1 with info filled and *off at the entry after it
+ * (size after the last), 0 at the end of the archive or at an entry that cannot
+ * be parsed, *off left alone. cpio_iterate walks the archive this way from 0.
+ */
+int cpio_next(const uint8_t *data,
+              size_t size,
+              size_t *off,
+              cpio_file_info_t *info);
+
 /* name without its leading "/" and "./", as cpio_find_file compares names. A
  * caller that walks the prefixes of a path must walk this one.
  */

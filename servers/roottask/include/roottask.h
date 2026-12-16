@@ -20,6 +20,7 @@ process_t *root_proc_lookup(pid_t pid);
 process_t *root_proc_lock(pid_t pid);
 int root_mutex_init_pi_r(pthread_mutex_t *mutex);
 void root_mutex_init_pi(pthread_mutex_t *mutex);
+int root_mutex_lock_spare(pthread_mutex_t *mutex);
 
 /* Lock the parent of "child_pid" (the kernel's current parent). The parent's
  * pid is written through "parent_pid_out" if non-NULL — callers need it for the

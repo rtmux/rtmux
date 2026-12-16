@@ -12,13 +12,18 @@
 #define SYSFS_OCB_H
 
 #include <stddef.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <sys/types.h>
 #include <sys/pool-canary.h>
 
 /* Per-open state. mode + (data, size) is enough — readdir uses pos. Dynamic
  * entries (synthesized on each open) own a malloc'd buffer in dyn_buf which
- * sysfs_close_ocb frees; static entries leave it NULL.
+ * sysfs_close_ocb frees; static entries leave it NULL. pos_lock, which
+ * sysfs_open sets up, is held from reading pos to storing it, and over any use
+ * of dyn_buf until its bytes are copied to the client. Once open returns, pos
+ * and size, which a seek to the start remakes with the snapshot, are read and
+ * stored only under it.
  */
 struct sysfs_ocb {
     POOL_CANARY_HEAD
@@ -30,6 +35,7 @@ struct sysfs_ocb {
     off_t pos;
     int idx;
     char *dyn_buf;
+    pthread_mutex_t pos_lock;
     POOL_CANARY_TAIL
 };
 

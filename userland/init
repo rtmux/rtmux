@@ -381,6 +381,9 @@ if test "$rtmux_run" = "debug-inject"; then
     # size alone, held before its copy or failed at its reserve or its copy.
     # First, shared mappings that fail: each object is released once.
     stage suite --write-undo
+    # A read at the offset of /, /sys or /cap, held after it read the offset:
+    # a second read, a seek or a directory read on the descriptor waits for it.
+    stage suite --file-offset
     # A request that reaches the mapped-file cleaner after its pass walked
     # the list must get a pass of its own, not wait for the stale timer.
     stage suite --sticky-cleaner-window

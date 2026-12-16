@@ -150,22 +150,13 @@ static void mem_ocb_free(struct mem_ocb *ocb)
 }
 
 /* Take the offset lock of ocb. The holder may be copying from a client whose
- * pages another worker has to fault in, so a worker that must wait reserves a
- * spare one first, as the waits for the address-space locks do.
+ * pages another worker has to fault in (root_mutex_lock_spare).
  *
  * Returns EOK, or EAGAIN without the lock when no worker can be reserved.
  */
 static int mem_pos_lock(struct mem_ocb *ocb)
 {
-    int status = pthread_mutex_trylock(&ocb->pos_lock);
-
-    if (status != EBUSY)
-        return status;
-    if (proc_thread_pool_reserve() != 0)
-        return EAGAIN;
-    status = pthread_mutex_lock(&ocb->pos_lock);
-    proc_thread_pool_reserve_done();
-    return status;
+    return root_mutex_lock_spare(&ocb->pos_lock);
 }
 
 static void mem_pos_unlock(struct mem_ocb *ocb)

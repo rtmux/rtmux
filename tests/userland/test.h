@@ -280,6 +280,7 @@ void test_sticky_open_errors(void);
 int test_write_undo_touch(void);
 int test_write_undo(void);
 void test_shared_offset(void);
+int test_file_offset(void);
 void test_failed_shared_map(void);
 int test_sticky_cleaner_window(void);
 void test_memcap_contend(void);

@@ -25,6 +25,7 @@
 #include <cap-table.h>
 #include "externs.h"
 #include <ioserv-reply.h>
+#include "root-mutex.h"
 
 #define CAPFS_MAX_OCBS 8
 #define CAPFS_SELF_BUFSZ 1024
@@ -37,9 +38,13 @@ extern int ProcessEndpointCap(pid_t pid,
                               rtmux_cap_t *cap,
                               uint32_t *rights);
 
+/* The snapshot in data is made at open and does not change after: pos_lock,
+ * which capfs_open sets up, is held only from reading pos to storing it.
+ */
 struct capfs_ocb {
     POOL_CANARY_HEAD
     uint32_t mode;
+    pthread_mutex_t pos_lock;
     off_t pos;
     char data[CAPFS_SELF_BUFSZ];
     size_t size;
@@ -222,6 +227,10 @@ static int capfs_open(ioserv_context_t *ctp,
     ocb = capfs_ocb_alloc();
     if (!ocb)
         return ENOMEM;
+    if (root_mutex_init_pi_r(&ocb->pos_lock) != EOK) {
+        capfs_ocb_free(ocb);
+        return ENOMEM;
+    }
 
     if (kind == 1) {
         ocb->mode = S_IFDIR | 0555;
@@ -232,8 +241,11 @@ static int capfs_open(ioserv_context_t *ctp,
     }
 
     if (ioserv_open_bind(ctp, ocb, 0) == -1) {
+        int err = errno;
+
+        (void) pthread_mutex_destroy(&ocb->pos_lock);
         capfs_ocb_free(ocb);
-        return errno;
+        return err;
     }
     return EOK;
 }
@@ -243,49 +255,95 @@ static int capfs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
     struct capfs_ocb *ocb = handle;
     size_t used = 0;
 
+    root_mutex_lock(&ocb->pos_lock);
     if (ocb->pos != 0 ||
         ioserv_dirent_add(msg, min(msg->i.nbytes, ioserv_msg_room(ctp)), &used,
                           2 /* self */, 0, "self", sizeof("self") - 1) < 0) {
+        pthread_mutex_unlock(&ocb->pos_lock);
         _IO_SET_READ_NBYTES(ctp, 0);
         return EOK;
     }
+    proc_pgrp_loader_window(PGRP_WINDOW_FILE_POS, ctp->info.pid);
     ocb->pos = 1;
+    pthread_mutex_unlock(&ocb->pos_lock);
     _IO_SET_READ_NBYTES(ctp, used);
     SETIOV(ctp->iov, msg, used);
     return IOSERV_NPARTS(1);
 }
 
+/* A read at the offset of the open file description, or, for pread, at an
+ * offset of its own that leaves the description's alone.
+ */
 static int capfs_read(ioserv_context_t *ctp, io_read_t *msg, void *handle)
 {
     struct capfs_ocb *ocb = handle;
-    size_t nbytes;
+    bool at_offset = false; /* reads and moves the offset of ocb */
+    size_t nbytes = 0;
+    off_t pos = 0;
+    int status;
 
     if (!ocb)
         return EBADF;
+
+    /* A directory has only its cursor: a pread fails, and neither reads from
+     * the cursor nor moves it.
+     */
     if (S_ISDIR(ocb->mode))
-        return capfs_readdir(ctp, msg, handle);
-    if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE)
-        return ENOSYS;
-    if (ocb->pos >= (off_t) ocb->size) {
-        _IO_SET_READ_NBYTES(ctp, 0);
-        return EOK;
+        return (msg->i.xtype & _IO_XTYPE_MASK) == _IO_XTYPE_NONE
+                   ? capfs_readdir(ctp, msg, handle)
+                   : EISDIR;
+    status = ioserv_read_at(ctp, msg, &at_offset, &pos);
+    if (status != EOK)
+        return status;
+
+    if (at_offset) {
+        root_mutex_lock(&ocb->pos_lock);
+        pos = ocb->pos;
+    }
+    if (pos < (off_t) ocb->size)
+        nbytes = min((size_t) msg->i.nbytes, ocb->size - (size_t) pos);
+    if (at_offset) {
+        proc_pgrp_loader_window(PGRP_WINDOW_FILE_POS, ctp->info.pid);
+        ocb->pos = pos + (off_t) nbytes;
+        pthread_mutex_unlock(&ocb->pos_lock);
     }
 
-    nbytes = ocb->size - (size_t) ocb->pos;
-    if (nbytes > msg->i.nbytes)
-        nbytes = msg->i.nbytes;
-    SETIOV(ctp->iov, ocb->data + ocb->pos, nbytes);
-    ocb->pos += (off_t) nbytes;
     _IO_SET_READ_NBYTES(ctp, nbytes);
+    if (nbytes == 0)
+        return EOK;
+    SETIOV(ctp->iov, ocb->data + pos, nbytes);
     return IOSERV_NPARTS(1);
+}
+
+static int capfs_lseek(ioserv_context_t *ctp, io_lseek_t *msg, void *handle)
+{
+    struct capfs_ocb *ocb = handle;
+    off_t newpos = 0;
+    int err;
+
+    if (!ocb)
+        return EBADF;
+
+    root_mutex_lock(&ocb->pos_lock);
+    err = ioserv_seek_pos(msg, ocb->pos, (off_t) ocb->size, &newpos);
+    if (err == EOK)
+        ocb->pos = newpos;
+    pthread_mutex_unlock(&ocb->pos_lock);
+    if (err != EOK)
+        return err;
+    return ioserv_seek_reply(ctp, msg, newpos);
 }
 
 static int capfs_close_ocb(ioserv_context_t *ctp, void *reserved, void *handle)
 {
     (void) ctp;
     (void) reserved;
-    if (handle)
-        capfs_ocb_free(handle);
+    if (handle) {
+        struct capfs_ocb *ocb = handle;
+
+        (void) pthread_mutex_destroy(&ocb->pos_lock);
+        capfs_ocb_free(ocb);
+    }
     return EOK;
 }
 
@@ -392,11 +450,15 @@ static int capfs_sync(ioserv_context_t *ctp, io_sync_t *msg, void *ocb)
 static int capfs_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *handle)
 {
     struct capfs_ocb *ocb = handle;
+    off_t pos;
 
     if (!ocb)
         return EBADF;
 
-    return ioserv_fdinfo_reply(ctp, msg, ocb->mode, (uint64_t) ocb->pos,
+    root_mutex_lock(&ocb->pos_lock); /* a read or a seek may be moving it */
+    pos = ocb->pos;
+    pthread_mutex_unlock(&ocb->pos_lock);
+    return ioserv_fdinfo_reply(ctp, msg, ocb->mode, (uint64_t) pos,
                                (uint64_t) ocb->size,
                                S_ISDIR(ocb->mode) ? "/cap" : "/cap/self");
 }
@@ -405,6 +467,7 @@ static const ioserv_ops_t capfs_io_funcs = {
     .nfuncs = IOSERV_IO_NFUNCS,
     .read = capfs_read,
     .close_ocb = capfs_close_ocb,
+    .lseek = capfs_lseek,
     .stat = capfs_stat,
     .devctl = capfs_devctl,
     .fdinfo = capfs_fdinfo,

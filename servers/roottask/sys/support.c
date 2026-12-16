@@ -252,6 +252,26 @@ int root_mutex_init_pi_r(pthread_mutex_t *mutex)
     return status;
 }
 
+/* Take mutex, a lock whose holder may copy to or from its client, and so may
+ * need another worker of the pool to fault in a page of that client. A worker
+ * that must wait for it reserves a spare one first, as the waits for the
+ * address-space locks do.
+ *
+ * Returns EOK, or EAGAIN without the lock when no worker can be reserved.
+ */
+int root_mutex_lock_spare(pthread_mutex_t *mutex)
+{
+    int status = pthread_mutex_trylock(mutex);
+
+    if (status != EBUSY)
+        return status;
+    if (proc_thread_pool_reserve() != 0)
+        return EAGAIN;
+    status = pthread_mutex_lock(mutex);
+    proc_thread_pool_reserve_done();
+    return status;
+}
+
 /* As root_mutex_init_pi_r, at boot, before the mutex is first used, where a
  * failure is fatal.
  */
