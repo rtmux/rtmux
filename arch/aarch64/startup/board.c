@@ -5,6 +5,7 @@
 #include <aarch64-board.h>
 #ifdef CONFIG_ARM64_VIRT
 #include <gicv2.h>
+#include <sys/fdt.h>
 #endif
 #include <arch/pcpu.h>
 #include <runtime.h>
@@ -171,6 +172,65 @@ void cpu_interrupt_init(unsigned n)
 {
     (void) n;
 }
+#ifdef CONFIG_ARM64_VIRT
+/* QEMU passes the device tree in x0. Copy /chosen/bootargs before the
+ * startup allocator reuses the memory holding the tree.
+ */
+static void read_boot_cmdline(paddr_t args)
+{
+    const struct fdt_header *fdt = (void *) (KERNEL_VIRT_BASE + args);
+    if (args < ARM64_RAM_BASE || args > ram_phys_end - sizeof(*fdt) ||
+        ENDIAN_RET32(fdt->magic) != FDT_MAGIC)
+        return;
+
+    size_t size = ENDIAN_RET32(fdt->totalsize);
+    size_t pos = ENDIAN_RET32(fdt->off_dt_struct);
+    size_t strings = ENDIAN_RET32(fdt->off_dt_strings);
+    size_t len = ENDIAN_RET32(fdt->size_dt_struct);
+    size_t names = ENDIAN_RET32(fdt->size_dt_strings);
+    if (size > ram_phys_end - args || pos > size || len > size - pos ||
+        strings > size || names > size - strings)
+        return;
+
+    const char *dt = (const char *) fdt;
+    size_t end = pos + len;
+    unsigned depth = 0;
+    bool chosen = false;
+    while (pos + 4 <= end) {
+        unsigned tag = ENDIAN_RET32(*(const uint32_t *) (dt + pos));
+        pos += 4;
+        if (tag == FDT_BEGIN_NODE) {
+            if (++depth == 2)
+                chosen = end - pos >= sizeof("chosen") &&
+                         !memcmp(dt + pos, "chosen", sizeof("chosen"));
+            while (pos < end && dt[pos])
+                pos++;
+            pos++;
+        } else if (tag == FDT_END_NODE) {
+            if (!depth)
+                return;
+            depth--;
+        } else if (tag == FDT_PROP && end - pos >= 8) {
+            size_t n = ENDIAN_RET32(*(const uint32_t *) (dt + pos));
+            size_t off = ENDIAN_RET32(*(const uint32_t *) (dt + pos + 4));
+            pos += 8;
+            if (n > end - pos)
+                return;
+            if (chosen && depth == 2 && off + sizeof("bootargs") <= names &&
+                !memcmp(dt + strings + off, "bootargs", sizeof("bootargs"))) {
+                if (n && n <= sizeof(boot_command_line_orig) &&
+                    !dt[pos + n - 1])
+                    memcpy(boot_command_line_orig, dt + pos, n);
+                return;
+            }
+            pos += n;
+        } else if (tag != FDT_NOP) {
+            return;
+        }
+        pos = (pos + 3) & ~3UL;
+    }
+}
+#else
 /* QEMU's direct boot passes its bounded ATAG list at physical 0x100. */
 static void read_boot_cmdline(paddr_t args)
 {
@@ -196,6 +256,7 @@ static void read_boot_cmdline(paddr_t args)
         tag += tag[0];
     }
 }
+#endif
 
 void startup_entry(paddr_t args)
 {
