@@ -902,10 +902,15 @@ TRACE_MODES = tracelogger tracelogger-irq tracelogger-kcall tracelogger-pi
 
 # run-qemu-modes MODES TIMEOUT: boot every mode, then fail if any did, so one broken
 # mode does not hide how many of the group are broken.
+# debug-inject runs every stall and teardown stage of the suite in one boot:
+# 12 to 14 minutes on a quiet four-hart host, so it has a limit of its own.
+QEMU_DEBUG_INJECT_TIMEOUT ?= 1500
+
 define run-qemu-modes
 	$(Q)rc=0; for m in $(1); do \
 	    echo "  QEMU     $$m"; \
-	    ./scripts/qemu-regress.sh --mode $$m --timeout $(2) || { echo "  FAILED   $$m"; rc=1; }; \
+	    t=$(2); [ "$$m" != debug-inject ] || t=$(QEMU_DEBUG_INJECT_TIMEOUT); \
+	    ./scripts/qemu-regress.sh --mode $$m --timeout $$t || { echo "  FAILED   $$m"; rc=1; }; \
 	done; exit $$rc
 endef
 
