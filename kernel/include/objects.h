@@ -25,6 +25,7 @@
  * include sits under the same gate.
  */
 #include "lock.h" /* kspinlock_t for per-object lock fields */
+#include "rcu.h"  /* struct rcu_head for connect_t */
 #include <cap-table.h>
 #endif
 #include <posix-types.h>
@@ -217,7 +218,20 @@ typedef struct process_entry {
     address_t *memory;
     uintptr_t boundary_addr;
     vector_t chancons; /* Channels and non-fd connect vector. */
-    vector_t fdcons;   /* Fd connection vector. */
+
+    /* Counts the last client drops of connections in chancons whose channel
+     * asked for no disconnect notice. connect_reclaim_dead scans for them until
+     * a pass over every slot, begun after the latest it knew of (reclaim_pass),
+     * has found no more to take: it then records that count in reclaim_idle.
+     * reclaim_at, reclaim_cover, reclaim_pass and reclaim_idle are under
+     * vec_slock (reclaim_idle is also read without it).
+     */
+    unsigned reclaim_gen;
+    unsigned reclaim_idle;
+    unsigned reclaim_pass;
+    unsigned reclaim_at;
+    unsigned reclaim_cover;
+    vector_t fdcons; /* Fd connection vector. */
     debug_t *debugger;
 
     /* Debug detaches under way (kext_debug_detach); an attach is refused with
@@ -581,6 +595,11 @@ typedef struct connect_entry {
      * (LOCK_CLASS_CONNECT).
      */
     kspinlock_t lock;
+
+    /* A reaped connection whose grace period outlasted connect_reclaim_dead's
+     * wait: the record rcu_sched_defer queues for a later one.
+     */
+    struct rcu_head rcu;
 } connect_t;
 
 #endif /* KERNEL_INTERNAL — close channel_t / connect_t / global_channel_t \

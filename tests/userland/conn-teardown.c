@@ -1576,8 +1576,13 @@ static void attach_souls_pool(const char *pool, bool is_channel, int chid)
         kst |= kstats_quiet(kfd, &keyp, &after, 1);
         st = inject_run("alloc-status", "consumed", NULL);
         again = attach_souls_new(is_channel, chid);
+        /* The failed attach may have reaped the probe's connection, which no
+         * notice left for the next attach to the server (connect_reclaim_dead),
+         * or some it deferred earlier: the count may fall, never rise.
+         */
         ok = rc == 0 && id == -1 && err == (is_channel ? EAGAIN : ENFILE) &&
-             st == 0 && kst == 0 && before == after && probe != -1 &&
+             st == 0 && kst == 0 && after <= before &&
+             before - after <= (is_channel ? 0 : 8) && probe != -1 &&
              again == probe;
         if (ok || rc != 0 || id != -1 || st != 0)
             break;
@@ -1587,7 +1592,7 @@ static void attach_souls_pool(const char *pool, bool is_channel, int chid)
              "%ld after (read %d), next id %d then %d",
              rc, id, err, st == 0, key, before, after, kst == 0, probe, again);
     snprintf(name, sizeof name,
-             "%s alloc failure leaves the slots and count unchanged", pool);
+             "%s alloc failure leaves the slots and count from growing", pool);
     check(ok, name, detail);
     if (kfd >= 0)
         (void) close(kfd);

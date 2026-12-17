@@ -222,6 +222,20 @@ static inline int connect_reap_claim(connect_t *cop)
     return __atomic_exchange_n(&cop->reaped, 1, __ATOMIC_ACQ_REL) == 0;
 }
 
+/* connect_reclaimable - whether the last client drop of cop, on channel chp,
+ * leaves a connection that connect_reclaim_dead reaps: a local connection of a
+ * local channel that asked for no disconnect notice, so that nobody else
+ * detaches it before the channel is destroyed. A remote or aliased connection,
+ * and one a notice or a global channel covers, is not.
+ */
+static inline bool connect_reclaimable(const connect_t *cop,
+                                       const channel_t *chp)
+{
+    return !(cop->flags & (COF_NETCON | COF_VCONNECT)) &&
+           RTMUX_NODE_CMP(cop->un.lcl.nd, RTMUX_LOCAL_NODE) == 0 &&
+           !(chp->flags & (RTMUX_FLG_CHF_DISCONNECT | RTMUX_FLG_CHF_GLOBAL));
+}
+
 /* connect_link_get - take a sender's reference on a connection found by lookup.
  *
  * links counts client references only (the fd slots plus one per sender blocked

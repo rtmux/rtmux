@@ -661,6 +661,28 @@ static int detach_exit_child(void)
     return EXIT_SUCCESS;
 }
 
+/* ATTACH_CHURN attaches and detaches of one connection each, against a
+ * channel in another process that asked for no disconnect notice.
+ */
+#define ATTACH_CHURN 16384
+
+static int attach_churn_child(pid_t server, int chid)
+{
+    for (int i = 0; i < ATTACH_CHURN; i++) {
+        int coid = connect_attach(0, server, chid, 0, RTMUX_FLG_COF_NOSHARE);
+
+        if (coid == -1) {
+            printf("attach churn: attach %d failed: %s\n", i, strerror(errno));
+            return EXIT_FAILURE;
+        }
+        if (__connect_detach((uint64_t) coid) != 0) {
+            printf("attach churn: detach %d failed: %s\n", i, strerror(errno));
+            return EXIT_FAILURE;
+        }
+    }
+    return EXIT_SUCCESS;
+}
+
 int gauge_child(int argc, char **argv)
 {
     pid_t server = argc > 3 ? (pid_t) atoi(argv[2]) : 0;
@@ -672,6 +694,8 @@ int gauge_child(int argc, char **argv)
     }
     if (!strcmp(argv[1], "--gauge-detach-race"))
         return detach_race_child(server, chid);
+    if (!strcmp(argv[1], "--gauge-attach-churn"))
+        return attach_churn_child(server, chid);
     if (!strcmp(argv[1], "--gauge-timed-send"))
         return timed_send_child(server, chid);
     if (!strcmp(argv[1], "--gauge-orphan-send"))
@@ -800,6 +824,39 @@ static void test_detach_race(int fd)
         gauge_check(fd, names[k], "soul.channel.used", channel0);
         gauge_check(fd, names[k], "soul.process.used", process0);
     }
+}
+
+/* A client in another process attaches and detaches ATTACH_CHURN times against
+ * a channel that asked for no disconnect notice, and the server never detaches
+ * a scoid (it is told of none). Each last detach used to leave the server's
+ * side published until the channel was destroyed: one chancons slot and one
+ * connect soul each, so the count grew with every cycle and the attach failed
+ * (EAGAIN) after about 12900. The gauge is read before the destroy, which
+ * would reap them. Now the next attach reaps the last one's predecessors, so
+ * a few connections are left (the last, and those awaiting a grace period).
+ */
+static void test_attach_churn(int fd)
+{
+    long connect0 = gauge_stable(fd, "soul.connect.used"), now;
+    int chid = channel_create(0);
+    char detail[64];
+    pid_t pid;
+
+    if (chid < 0) {
+        test_fail("attach churn channel_create", strerror(errno));
+        return;
+    }
+    pid = gauge_spawn("--gauge-attach-churn", chid);
+    check(reaped_clean(pid), "attach churn: the client's attaches all succeed",
+          "an attach or detach failed, or the client was not reaped");
+    /* The last client's connection waits for the next attach to its server, and
+     * a few reaped ones for the grace period their free waits for.
+     */
+    now = gauge_settle(fd, "soul.connect.used", connect0);
+    snprintf(detail, sizeof detail, "base=%ld now=%ld", connect0, now);
+    check(connect0 >= 0 && now >= connect0 && now - connect0 <= 8,
+          "attach churn on a plain channel leaves a few connections", detail);
+    (void) channel_destroy(chid);
 }
 
 /* A process killed while its thread waits in a timed MsgSend (reply timeout
@@ -965,6 +1022,7 @@ void test_gauges(void)
     test_reap_races(fd);
     test_timed_send_kill(fd);
     test_detach_race(fd);
+    test_attach_churn(fd);
     (void) close(fd);
 }
 
