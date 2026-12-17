@@ -56,23 +56,21 @@ void init_mmu(void)
             upper[i] = calloc_ram(4096, 4096) | 3 | (1UL << 61) | (1UL << 60);
         root[i] = upper[i];
     }
-    /* Replace bootstrap RAM blocks with pages for the linked image. */
+    /* The heap can place a kernel stack anywhere in RAM. Map RAM with
+     * pages before switching TTBR1 so a guard never splits a live block.
+     */
     extern char _text_start[], _text_end[], _rodata_start[], _rodata_end[];
     unsigned slot = PX(2, (uintptr_t) _text_start);
     paddr_t ram_pa = calloc_ram(4096, 4096);
     pagetable_t ram = (void *) (uintptr_t) ram_pa;
     memcpy(ram, (void *) (uintptr_t) PTE2PA(upper[slot]), 4096);
-    /* The direct map is writable data. Only linked text is executable. */
-    for (unsigned i = 0; i < 512; i++)
-        if (ram[i] & PTE_V)
-            ram[i] |= 1UL << 53;
     upper[slot] = ram_pa | 3 | (1UL << 61) | (1UL << 60);
     root[slot] = upper[slot];
-    paddr_t image_end = STARTUP_V2P(_end);
-    for (paddr_t base = ARM64_RAM_BASE; base < image_end; base += 0x200000) {
+    paddr_t end = ARM64_RAM_BASE + ARM64_RAM_SIZE;
+    for (paddr_t base = ARM64_RAM_BASE; base < end; base += 0x200000) {
         paddr_t pt = calloc_ram(4096, 4096);
         pagetable_t leaf = (void *) (uintptr_t) pt;
-        for (unsigned j = 0; j < 512; j++) {
+        for (unsigned j = 0; j < 512 && base + j * 4096 < end; j++) {
             paddr_t pa = base + j * 4096;
             unsigned f = PTE_R | PTE_W;
             if (pa >= STARTUP_V2P(_text_start) && pa < STARTUP_V2P(_text_end))
