@@ -35,6 +35,7 @@ struct fs_ocb;
 #include <sys/ioserv.h>
 #include <sys/rtmux-core.h>
 #include <devctl/common.h>
+#include <io-oflag.h>
 
 #include "fs.h"
 #include "bio.h"
@@ -281,6 +282,13 @@ static int fs_read(ioserv_context_t *ctp, io_read_t *msg, struct fs_ocb *ocb)
         break;
     case _IO_XTYPE_OFFSET: {
         struct _xtype_offset *xoff = (void *) (&msg->i + 1);
+
+        /* As dev-nvme: the offset rides past the header, and a pread() at a
+         * negative offset is EINVAL.
+         */
+        if ((size_t) ctp->size < sizeof(msg->i) + sizeof(*xoff) ||
+            xoff->offset < 0)
+            return EINVAL;
         readpos = (off_t) xoff->offset;
         break;
     }
@@ -325,11 +333,18 @@ static int fs_readdir(ioserv_context_t *ctp, io_read_t *msg, struct fs_ocb *ocb)
         max_bytes = ctp->msg_max_size;
 
     /* ocb->pos counts directory entries already returned */
-    int skip = (int) ocb->pos;
-    int idx = 0;
+    uint64_t skip = (uint64_t) ocb->pos;
+    uint64_t idx = 0;
+    uint64_t scan = ocb->di.size;
     struct romfs_dirent de;
 
-    for (uint64_t off = 0; off < ocb->di.size; off += sizeof(de)) {
+    /* Bound the walk as romfs_dirlookup() does, so a corrupt directory size
+     * cannot drive an endless scan of sparse-zero entries.
+     */
+    if (scan > ROMFS_MAX_DIR_BYTES)
+        scan = ROMFS_MAX_DIR_BYTES;
+
+    for (uint64_t off = 0; off < scan; off += sizeof(de)) {
         ssize_t n = romfs_readi(&ocb->di, &de, off, sizeof(de));
         if (n != sizeof(de))
             break;
@@ -365,7 +380,7 @@ static int fs_readdir(ioserv_context_t *ctp, io_read_t *msg, struct fs_ocb *ocb)
         idx++;
     }
 
-    ocb->pos = idx;
+    ocb->pos = (off_t) idx;
 
     _IO_SET_READ_NBYTES(ctp, used);
     if (used > 0) {
@@ -483,10 +498,7 @@ static int fs_devctl(ioserv_context_t *ctp,
     if (msg->i.devctl_cmd == DEVCTL_GET_FLAGS) {
         if (!ocb)
             return EINVAL;
-        unsigned acc = ocb->ioflag & (unsigned) O_ACCMODE;
-        data->oflag = (int) (ocb->ioflag & ~(unsigned) O_ACCMODE);
-        if (acc != 0)
-            data->oflag |= (int) ((acc - 1) & (unsigned) O_ACCMODE);
+        data->oflag = io_oflag(ocb->ioflag, ~0u);
         memset(&msg->o, 0, sizeof(msg->o));
         msg->o.ret_val = EOK;
         msg->o.nbytes = sizeof(data->oflag);

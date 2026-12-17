@@ -34,6 +34,7 @@
 #include <devctl/tty.h>
 
 #define DBGPRINT_LITERAL(s) dbgprint((s), sizeof(s) - 1)
+#define SERIAL_NAME "dev-serial-8250"
 
 /* 16550a register offsets */
 #define RHR 0 /* Receive Holding Register */
@@ -62,10 +63,8 @@
 
 /* Driver state */
 static volatile uint8_t *uart_base;
-static int uart_irq;    /* raw PLIC IRQ number */
-static int uart_vector; /* PLIC_VECTOR_BASE + uart_irq */
+static int uart_vector; /* PLIC_VECTOR_BASE + the UART's IRQ */
 
-static dispatch_t *dpp;
 static int notification_coid; /* connection for IST → main notifications */
 
 /* UART register access */
@@ -131,58 +130,6 @@ static int uart_drain_rx(void)
     return drained;
 }
 
-/* IST (Interrupt Service Thread) */
-static void *ist_thread(void *arg)
-{
-    int iid;
-    (void) arg;
-    struct sched_param sp = {.sched_priority = RTMUX_PRIO_DEVICE_IST};
-    if (__sched_set(0, 0, SCHED_RR, &sp) == -1) {
-        DBGPRINT_LITERAL("serial: cannot set interrupt thread priority\n");
-        return NULL;
-    }
-
-
-    /* The IST needs I/O privilege for interrupt_attach_thread/interrupt_wait.
-     */
-    if (thread_ctl(RTMUX_TCTL_IO, 0) == -1) {
-        DBGPRINT_LITERAL("dev-serial-8250: thread_ctl IO failed\n");
-        return NULL;
-    }
-
-    /* Attach to the UART interrupt */
-    iid = interrupt_attach_thread(uart_vector, 0);
-    if (iid == -1) {
-        DBGPRINT_LITERAL("dev-serial-8250: interrupt_attach_thread failed\n");
-        return NULL;
-    }
-
-    /* Drain once before first unmask; UART state and notification channel are
-     * initialized before the interrupt source can fire.
-     */
-    if (uart_drain_rx())
-        msg_send_notification(notification_coid, RTMUX_PRIO_DEVICE_IST,
-                              NOTIFICATION_CODE_RX, 0);
-    __interrupt_unmask(uart_vector, iid);
-
-    for (;;) {
-        /* Block until UART interrupt fires */
-        interrupt_wait(0, NULL);
-
-        /* Drain UART RX FIFO into circular buffer */
-        (void) uart_drain_rx();
-
-        /* Notify main thread that data is available */
-        msg_send_notification(notification_coid, RTMUX_PRIO_DEVICE_IST,
-                              NOTIFICATION_CODE_RX, 0);
-
-        /* Re-enable the interrupt */
-        __interrupt_unmask(uart_vector, iid);
-    }
-
-    return NULL;
-}
-
 /* TX helpers */
 static inline void tx_byte(uint8_t c)
 {
@@ -225,6 +172,7 @@ static int tx_break(void)
 }
 
 #include "../dev-serial-common/serial-service.h"
+#include "../dev-serial-common/serial-driver.h"
 
 static int serial_delegate_mmio(unsigned long *phys_addr, int *irq)
 {
@@ -246,14 +194,18 @@ int main(int argc, char *argv[])
     int irq = -1;
     unsigned baud = 38400;
     int opt;
-    pthread_t ist_tid;
     int manual = 0;
 
     /* Command-line overrides */
     while ((opt = getopt(argc, argv, "b:p:i:")) != -1) {
         switch (opt) {
         case 'b':
+            /* The divisor is 115200 / baud: 0 or a faster rate has none. */
             baud = (unsigned) strtoul(optarg, NULL, 0);
+            if (baud == 0 || baud > 115200) {
+                DBGPRINT_LITERAL("dev-serial-8250: invalid baud rate\n");
+                return 1;
+            }
             break;
         case 'p':
             phys_addr = strtoul(optarg, NULL, 0);
@@ -283,7 +235,6 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    uart_irq = irq;
     uart_vector = PLIC_VECTOR_BASE + irq;
 
     /* Map UART MMIO registers */
@@ -298,59 +249,5 @@ int main(int argc, char *argv[])
     /* Initialize UART hardware */
     uart_hw_init(baud);
 
-    serial_termios_init();
-
-    /* Create dispatch */
-    dpp = dispatch_create();
-    if (!dpp) {
-        DBGPRINT_LITERAL("dev-serial-8250: dispatch_create failed\n");
-        return 1;
-    }
-
-    /* Attach I/O service at /dev/ser1 */
-    int ser_id = ioserv_attach(dpp, NULL, "/dev/ser1", _FTYPE_ANY, 0,
-                               &ser_connect_funcs, &ser_io_funcs, NULL);
-    if (ser_id == -1 || ioserv_devino(ser_id, &ser_devno, &ser_inode) == -1) {
-        DBGPRINT_LITERAL("dev-serial-8250: ioserv_attach failed\n");
-        return 1;
-    }
-
-    /* Create the side-channel connection used by the IST notification. */
-    notification_coid = message_connect(dpp, MSG_FLAG_SIDE_CHANNEL);
-    if (notification_coid == -1) {
-        DBGPRINT_LITERAL("dev-serial-8250: message_connect failed\n");
-        return 1;
-    }
-
-    if (ser_create_read_timer() != 0) {
-        DBGPRINT_LITERAL("dev-serial-8250: read timer create failed\n");
-        return 1;
-    }
-
-    /* Register notification handler */
-    notification_attach(dpp, 0, NOTIFICATION_CODE_RX, rx_notification_handler,
-                        NULL);
-
-    /* Spawn IST thread */
-    if (pthread_create(&ist_tid, NULL, ist_thread, NULL) != 0) {
-        DBGPRINT_LITERAL("dev-serial-8250: pthread_create failed\n");
-        return 1;
-    }
-
-    /* Detach from parent after initialization is complete. */
-    rtmux_detach(EXIT_SUCCESS);
-
-    /* Enter dispatch loop */
-    dispatch_context_t *dctp = dispatch_context_alloc(dpp);
-    if (!dctp) {
-        DBGPRINT_LITERAL("dev-serial-8250: dispatch_context_alloc failed\n");
-        return 1;
-    }
-    for (;;) {
-        dctp = dispatch_block(dctp);
-        if (dctp)
-            dispatch_handler(dctp);
-    }
-
-    return 0; /* not reached */
+    return serial_serve();
 }

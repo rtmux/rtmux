@@ -85,6 +85,16 @@ static void decode_name(const uint8_t *utf16le, char *utf8)
     utf8[36] = '\0';
 }
 
+/* Whether the raw partition entry is populated: a non-zero type GUID. */
+static int entry_used(const uint8_t *raw)
+{
+    for (unsigned b = 0; b < 16; b++) {
+        if (raw[b])
+            return 1;
+    }
+    return 0;
+}
+
 /* Parse and validate the protective MBR at LBA 0. Spec: exactly one partition
  * of type 0xEE spanning (almost) the whole disk; the other three entries
  * zeroed. A plain MBR or a hybrid GPT (which has non-EE entries alongside the
@@ -223,14 +233,7 @@ int gpt_parse(gpt_read_fn_t read_fn,
     /* Count populated entries (non-zero type GUID). */
     unsigned count = 0;
     for (unsigned i = 0; i < hdr.num_entries; i++) {
-        const uint8_t *raw = entries_buf + (size_t) i * hdr.entry_size;
-        int used = 0;
-        for (unsigned b = 0; b < 16; b++)
-            if (raw[b]) {
-                used = 1;
-                break;
-            }
-        if (used)
+        if (entry_used(entries_buf + (size_t) i * hdr.entry_size))
             count++;
     }
 
@@ -245,14 +248,8 @@ int gpt_parse(gpt_read_fn_t read_fn,
         for (unsigned i = 0; i < hdr.num_entries; i++) {
             const uint8_t *raw = entries_buf + (size_t) i * hdr.entry_size;
             struct gpt_entry_raw e;
-            int used = 0;
 
-            for (unsigned b = 0; b < 16; b++)
-                if (raw[b]) {
-                    used = 1;
-                    break;
-                }
-            if (!used)
+            if (!entry_used(raw))
                 continue;
 
             memcpy(&e, raw, sizeof(e));

@@ -113,42 +113,17 @@ int nvme_reset(nvme_ctrl_t *c)
  */
 int nvme_setup_admin_queues(nvme_ctrl_t *c)
 {
-    off_t pa;
-
     /* Each queue gets a full 4 KiB page even though 64 × 16 = 1 KiB would be
-     * enough for the CQ. MAP_ANON on a single page is guaranteed physically
-     * contiguous under RTMux's no-lazy-alloc policy, and a page is the natural
-     * unit to hand to the controller via ASQ/ACQ.
+     * enough for the CQ: a page is the natural unit to hand to the controller
+     * via ASQ/ACQ. Both start zeroed: CQ entries' Phase Tag starts at 0, so the
+     * first completion (written as phase=1) is distinguishable.
      */
-    c->asq = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_NOCACHE,
-                  MAP_ANON | MAP_SHARED, NOFD, 0);
-    if (c->asq == MAP_FAILED) {
-        fprintf(stderr, "nvme: mmap ASQ: %s\n", strerror(errno));
+    c->asq = nvme_dma_page(&c->asq_phys, "ASQ");
+    if (!c->asq)
         return -1;
-    }
-    if (mem_offset(c->asq, NOFD, 4096, &pa, NULL) == -1) {
-        fprintf(stderr, "nvme: mem_offset ASQ: %s\n", strerror(errno));
+    c->acq = nvme_dma_page(&c->acq_phys, "ACQ");
+    if (!c->acq)
         return -1;
-    }
-    c->asq_phys = (uint64_t) pa;
-
-    c->acq = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_NOCACHE,
-                  MAP_ANON | MAP_SHARED, NOFD, 0);
-    if (c->acq == MAP_FAILED) {
-        fprintf(stderr, "nvme: mmap ACQ: %s\n", strerror(errno));
-        return -1;
-    }
-    if (mem_offset(c->acq, NOFD, 4096, &pa, NULL) == -1) {
-        fprintf(stderr, "nvme: mem_offset ACQ: %s\n", strerror(errno));
-        return -1;
-    }
-    c->acq_phys = (uint64_t) pa;
-
-    /* Zero both queues — CQ entries' Phase Tag starts at 0, so the first
-     * completion (written as phase=1) is distinguishable.
-     */
-    memset(c->asq, 0, 4096);
-    memset(c->acq, 0, 4096);
 
     c->asq_tail = 0;
     c->acq_head = 0;

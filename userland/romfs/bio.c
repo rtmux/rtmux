@@ -54,7 +54,10 @@ static int dev_read(uint64_t blockno, uint8_t *buf)
     size_t remain = ROMFS_BSIZE;
     uint8_t *p = buf;
     while (remain > 0) {
-        ssize_t n = read(blkfd, p, SECTOR_SIZE);
+        /* Never ask for more than is left of the block: after a partial sector
+         * the remainder is no longer a multiple of SECTOR_SIZE.
+         */
+        ssize_t n = read(blkfd, p, remain < SECTOR_SIZE ? remain : SECTOR_SIZE);
         if (n <= 0)
             return -1;
         p += n;

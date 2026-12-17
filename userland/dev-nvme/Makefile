@@ -3,17 +3,9 @@
 #
 
 include ../../mk/def.mk
+include ../lib/common.mk
 
-INCDIR     = ../../include
-ARCHINCDIR = ../../arch/$(ARCH)/include
-LIBCDIR    = ../../lib/libc
-LIBC_INTERNALDIR = $(LIBCDIR)/internal
-
-PCIDIR     = ../../servers/pci/include
-
-CPPFLAGS += -I$(PCIDIR) -I$(INCDIR) -I$(ARCHINCDIR) -I$(LIBCDIR) \
-            -I$(LIBC_INTERNALDIR) -include $(LIBCDIR)/rtmux-libc-local.h
-CFLAGS   += -std=gnu17 -g
+CPPFLAGS += -I$(RTMUX_TOPDIR)/servers/pci/include
 ifeq ($(CONFIG_MEASURE_IST_DRAIN),y)
 CFLAGS   += -DCONFIG_MEASURE_IST_DRAIN=1
 endif
