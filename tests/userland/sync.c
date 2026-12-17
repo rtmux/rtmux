@@ -3565,6 +3565,207 @@ static void test_mutex_timeout_not_left_armed(void)
     timeout_seeded_waits();
 }
 
+/* pthread_once with many first callers: the routine runs once, and every caller
+ * returns. Destroying the once mutex while callers were still queued on it
+ * stranded the second of them, since the kernel wakes no waiter when it marks a
+ * mutex destroyed. The routine waits until two other callers are queued on the
+ * once mutex, so the case holds that state every round.
+ */
+
+#define ONCE_CALLERS 8
+#define ONCE_ROUNDS 10
+
+static pthread_once_t once_ctl[ONCE_ROUNDS];
+static atomic_int once_runs[ONCE_ROUNDS];
+static atomic_int once_returned;
+static atomic_int once_round;
+static atomic_int once_created;
+static atomic_int once_started;
+static atomic_int once_queued_short;
+static pthread_t once_tids[ONCE_CALLERS];
+static int once_payload[ONCE_ROUNDS];
+
+static void once_slow_init(void)
+{
+    int k = atomic_load(&once_round), queued = 0;
+
+    atomic_fetch_add(&once_runs[k], 1);
+    while (!atomic_load(&once_started))
+        sleep_ms(1);
+
+    char path[32];
+    uint64_t end = test_mono_ns() + 3000000000ull;
+    int fd;
+
+    snprintf(path, sizeof(path), "/proc/%d", (int) getpid());
+    fd = open(path, O_RDONLY);
+    while (fd >= 0 && test_mono_ns() < end) {
+        queued = 0;
+        for (int i = 0; i < atomic_load(&once_created); i++)
+            if (!pthread_equal(once_tids[i], pthread_self()) &&
+                thread_state_now(fd, once_tids[i]) == STATE_MUTEX)
+                queued++;
+        if (queued >= 2)
+            break;
+        sleep_ms(2);
+    }
+    if (fd >= 0)
+        close(fd);
+    if (queued < 2)
+        atomic_store(&once_queued_short, 1);
+    once_payload[k] = 42;
+}
+
+static void *once_caller(void *raw)
+{
+    int k = (int) (intptr_t) raw;
+
+    if (pthread_once(&once_ctl[k], once_slow_init) == EOK &&
+        once_payload[k] == 42)
+        atomic_fetch_add(&once_returned, 1);
+    return NULL;
+}
+
+static atomic_int once_cancel_entered;
+static atomic_int once_cancel_abort;
+static atomic_int once_after_runs;
+static atomic_int once_after_done;
+static pthread_once_t once_cancel_ctl = PTHREAD_ONCE_INIT;
+
+static void once_cancelled_init(void)
+{
+    atomic_store(&once_cancel_entered, 1);
+    while (!atomic_load(&once_cancel_abort))
+        sleep_ms(10); /* nanosleep is a cancellation point */
+}
+
+static void once_after_init(void)
+{
+    atomic_fetch_add(&once_after_runs, 1);
+}
+
+static void *once_cancel_caller(void *raw)
+{
+    (void) raw;
+    (void) pthread_once(&once_cancel_ctl, once_cancelled_init);
+    return NULL;
+}
+
+/* The calls after the cancel run here, so a wedged control cannot hang the
+ * suite.
+ */
+static void *once_after_caller(void *raw)
+{
+    (void) raw;
+    if (pthread_once(&once_cancel_ctl, once_after_init) == EOK &&
+        pthread_once(&once_cancel_ctl, once_after_init) == EOK)
+        atomic_store(&once_after_done, 1);
+    return NULL;
+}
+
+/* Set while a run may have left callers behind on these fixtures. */
+static bool once_fixture_in_use;
+
+static void test_pthread_once_concurrent(void)
+{
+    int bad_runs = 0, missing = 0;
+    void *res = NULL;
+    pthread_t t;
+
+    /* The suite can run more than once in a process: start from fresh state,
+     * unless an earlier run left callers on it.
+     */
+    if (once_fixture_in_use) {
+        test_fail("pthread_once prerequisite",
+                  "an earlier run left callers on the fixture");
+        return;
+    }
+    once_fixture_in_use = true;
+    atomic_store(&once_queued_short, 0);
+    for (int k = 0; k < ONCE_ROUNDS && !missing; k++) {
+        int created = 0;
+
+        once_ctl[k] = (pthread_once_t) PTHREAD_ONCE_INIT;
+        atomic_store(&once_runs[k], 0);
+        once_payload[k] = 0;
+        atomic_store(&once_round, k);
+        atomic_store(&once_returned, 0);
+        atomic_store(&once_started, 0);
+        for (int i = 0; i < ONCE_CALLERS; i++)
+            if (pthread_create(&once_tids[created], NULL, once_caller,
+                               (void *) (intptr_t) k) == EOK)
+                created++;
+        atomic_store(&once_created, created);
+        atomic_store(&once_started, 1);
+        if (created != ONCE_CALLERS)
+            bad_runs++;
+
+        /* A stranded caller never returns: wait a bounded time, then leave it
+         * blocked (its once control is static) rather than join it.
+         */
+        uint64_t end = test_mono_ns() + 10000000000ull;
+
+        int returned;
+
+        while ((returned = atomic_load(&once_returned)) < created &&
+               test_mono_ns() < end)
+            sleep_ms(5);
+        if (returned < created) {
+            missing += created - returned;
+            for (int i = 0; i < created; i++)
+                (void) pthread_detach(once_tids[i]);
+            break;
+        }
+        for (int i = 0; i < created; i++)
+            if (!reap_or_leave(once_tids[i], NULL))
+                missing++;
+        if (atomic_load(&once_runs[k]) != 1)
+            bad_runs++;
+    }
+    check(missing == 0, "pthread_once returns to every concurrent caller",
+          "a caller stayed blocked on the destroyed once mutex");
+    check(bad_runs == 0 && !atomic_load(&once_queued_short),
+          "pthread_once runs the routine once with callers queued",
+          "the routine ran other than once, or fewer than two callers queued");
+
+    /* A cancelled routine counts as never called: a later caller runs one. */
+    atomic_store(&once_cancel_entered, 0);
+    atomic_store(&once_cancel_abort, 0);
+    atomic_store(&once_after_runs, 0);
+    atomic_store(&once_after_done, 0);
+    once_cancel_ctl = (pthread_once_t) PTHREAD_ONCE_INIT;
+    if (pthread_create(&t, NULL, once_cancel_caller, NULL) != EOK) {
+        test_fail("pthread_once cancel prerequisite", "thread create failed");
+        once_fixture_in_use = missing != 0;
+        return;
+    }
+    if (!flag_wait(&once_cancel_entered, 3000) || pthread_cancel(t) != EOK) {
+        test_fail("pthread_once cancel prerequisite", "routine never ran");
+        atomic_store(&once_cancel_abort, 1);
+        once_fixture_in_use = !reap_or_leave(t, NULL) || missing != 0;
+        return;
+    }
+    if (!reap_or_leave(t, &res)) { /* the routine sleeps: cancelled there */
+        test_fail("pthread_once cancel prerequisite", "cancel not acted on");
+        atomic_store(&once_cancel_abort, 1);
+        return;
+    }
+    if (pthread_create(&t, NULL, once_after_caller, NULL) != EOK) {
+        test_fail("pthread_once cancel prerequisite", "thread create failed");
+        once_fixture_in_use = missing != 0;
+        return;
+    }
+    bool ok = flag_wait(&once_after_done, 3000);
+
+    bool reaped = reap_or_leave(t, NULL);
+
+    check(reaped && ok && res == PTHREAD_CANCELED &&
+              atomic_load(&once_after_runs) == 1,
+          "pthread_once after a cancelled routine runs a new one once",
+          "the cancelled routine did not count as never called");
+    once_fixture_in_use = !reaped || missing != 0;
+}
+
 /* Re-create at the same address (exercises sync_hash path) */
 
 static void test_create_destroy_recreate(void)
@@ -5213,6 +5414,7 @@ void test_sync(void)
     test_pthread_rwlock();
     test_pthread_rwlock_nested_read();
     test_mutex_timeout_not_left_armed();
+    test_pthread_once_concurrent();
 
     test_create_destroy_recreate();
     test_malloc_fifo_mixed_prio();
