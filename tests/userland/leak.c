@@ -881,8 +881,7 @@ static void test_deferred_exit(int fd)
         }
     }
 out:
-    gauge_check(fd, "exit after deferred second pass", "soul.process.used",
-                process0);
+    gauge_check(fd, "deferred _PROC_EXIT", "soul.process.used", process0);
 }
 
 /* A multi-thread client detaches and re-attaches a coid while its siblings
