@@ -96,7 +96,21 @@ service. No kernel event starts a thread.
 
 `__timer_timeout` rejects undefined event notify bits, and event types timer
 expiry cannot deliver (any but `SIGEV_NONE`, `SIGEV_NOTIFICATION` and
-`SIGEV_UNBLOCK`), before changing the current thread timeout.
+`SIGEV_UNBLOCK`), before changing the current thread timeout. Except for a
+nanosleep, which returns the sleep's result, it returns the thread's previous
+timeout flags, which a new timeout replaces (a disarm can also report
+`RTMUX_TIMEOUT_LOCAL_EXPIRED`, for roottask), so a caller treats only a negative
+return as an error. A call with flags 0 disarms and leaves nothing armed. A call
+with flags and no time expires at once: some paths (IPC, join and interrupt
+waits) return before blocking in a state the flags name, and a wait that blocks
+in such a state (a mutex lock, for one) starts the thread's timer with a
+deadline of now, never the one left from the thread's previous timed wait, so
+the timer expires as soon as the wait starts it and, with the default
+`SIGEV_UNBLOCK` event, wakes the thread. A reply wait forwarded to the remote
+IPC service is the exception: the expiry can come before the wait is published,
+and the thread then waits for the reply. The kernel ends the timeout when the
+wait it bounds ends; a call that returns without blocking can leave it armed, so
+libc disarms after a lock or wait that can succeed or fail at once.
 
 `connect_flags` rejects undefined bits in its mask and value before modifying
 the connection. Its defined bits are CLOEXEC and REVOKE_SEND.

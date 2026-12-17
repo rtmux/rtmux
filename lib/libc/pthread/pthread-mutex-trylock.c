@@ -11,6 +11,27 @@
 #include "cpucfg.h"
 #include "pthread-ulock-debug.h"
 
+/* Take the kernel path with a timeout that expires at once: a contended lock
+ * queues and is woken with ETIMEDOUT straight away, reported as busy. The
+ * kernel ends the timeout only when the call blocks: a lock taken at once, or
+ * refused before blocking, leaves it armed, and it would then fire on this
+ * thread's next blocking mutex lock, which must not fail with ETIMEDOUT. So it
+ * is cleared here unless the call timed out.
+ */
+static int mutex_lock_immediate(pthread_mutex_t *mutex)
+{
+    int ret;
+
+    /* Without the timeout the lock below could block: report busy instead. */
+    if (__timer_timeout_r(CLOCK_REALTIME, RTMUX_TIMEOUT_MUTEX, NULL, NULL,
+                          NULL) < 0)
+        return EBUSY;
+    ret = __rtmux_pthread_ret(sync_mutex_lock_r((sync_t *) mutex));
+    if (ret != ETIMEDOUT)
+        (void) __timer_timeout_r(CLOCK_REALTIME, 0, NULL, NULL, NULL);
+    return ret;
+}
+
 int(pthread_mutex_trylock)(pthread_mutex_t *mutex)
 {
     const void *__attribute__((__unused__)) __pc = __builtin_return_address(0);
@@ -24,8 +45,7 @@ int(pthread_mutex_trylock)(pthread_mutex_t *mutex)
          * PRIO_PROTECT depth sits in the low 16 bits, clear of the ceiling),
          * else report busy without blocking, matching the plain trylock path.
          * Otherwise take the kernel path (ceiling check and boost, or the
-         * robust holder record) with an immediate timeout so a contended
-         * trylock never blocks.
+         * robust holder record) with an immediate timeout.
          */
         if ((mutex->owner & ~RTMUX_SYNC_WAITING) == id) {
             if ((mutex->count & RTMUX_SYNC_NONRECURSIVE) != 0)
@@ -36,9 +56,7 @@ int(pthread_mutex_trylock)(pthread_mutex_t *mutex)
             __ulock_debug_acquire(mutex, __pc);
             return EOK;
         }
-        (void) __timer_timeout_r(CLOCK_REALTIME, RTMUX_TIMEOUT_MUTEX, NULL,
-                                 NULL, NULL);
-        ret = __rtmux_pthread_ret(sync_mutex_lock_r((sync_t *) mutex));
+        ret = mutex_lock_immediate(mutex);
         if (ret != EOK && ret != EOWNERDEAD)
             return (ret == ETIMEDOUT) ? EBUSY : ret;
         ++mutex->count;
@@ -62,11 +80,9 @@ int(pthread_mutex_trylock)(pthread_mutex_t *mutex)
             return EOK;
         }
     }
-    /* Static intialized. Do an immediate tineout so no threads block. */
+    /* Statically initialized: the kernel creates the mutex. */
     if (owner == RTMUX_SYNC_INITIALIZER) {
-        (void) __timer_timeout_r(CLOCK_REALTIME, RTMUX_TIMEOUT_MUTEX, NULL,
-                                 NULL, NULL);
-        ret = __rtmux_pthread_ret(sync_mutex_lock_r((sync_t *) mutex));
+        ret = mutex_lock_immediate(mutex);
         if (ret != EOK) {
             return (ret == ETIMEDOUT) ? EBUSY : ret;
         }

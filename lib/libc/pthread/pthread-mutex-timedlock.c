@@ -33,10 +33,20 @@ int pthread_mutex_timedlock(pthread_mutex_t *mutex,
         return EINVAL;
 
     timeout = timespec2nsec(abs_timeout);
+
+    /* A positive return is the previous timeout state, which the arm replaced:
+     * only a negative one is an error.
+     */
     ret = __timer_timeout_r(CLOCK_REALTIME, TIMER_ABSTIME | RTMUX_TIMEOUT_MUTEX,
                             NULL, &timeout, NULL);
-    if ((ret = __rtmux_pthread_ret(ret)) != EOK)
-        return ret;
+    if (ret < 0)
+        return -ret;
 
-    return pthread_mutex_lock(mutex);
+    /* The lock can be taken in user space, or by the kernel without blocking,
+     * and neither ends the armed timeout: clear it, or it would fire on this
+     * thread's next blocking mutex lock.
+     */
+    ret = pthread_mutex_lock(mutex);
+    (void) __timer_timeout_r(CLOCK_REALTIME, 0, NULL, NULL, NULL);
+    return ret;
 }

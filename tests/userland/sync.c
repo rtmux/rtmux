@@ -3125,6 +3125,446 @@ static void test_pthread_rwlock_nested_read(void)
           "expected EOK");
 }
 
+/* The state a thread of this process is in now, or -1. */
+static int thread_state_now(int fd, pthread_t tid)
+{
+    procfs_status st = {.tid = tid};
+
+    if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof(st), NULL) != EOK ||
+        st.tid != tid)
+        return -1;
+    return st.state;
+}
+
+/* Wait for a specific thread state. TIDSTATUS may report the next thread
+ * when this slot has gone away, so also compare the returned TID. */
+static bool wait_thread_state_until(pthread_t tid,
+                                    int state,
+                                    const atomic_int *done)
+{
+    char path[32];
+    snprintf(path, sizeof(path), "/proc/%d", (int) getpid());
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return false;
+    bool found = false;
+    for (int i = 0; i < 300 && (!done || !atomic_load(done)); i++) {
+        int now = thread_state_now(fd, tid);
+
+        if (now < 0)
+            break;
+        if (now == state) {
+            found = !done || !atomic_load(done);
+            break;
+        }
+        sleep_ms(10);
+    }
+    close(fd);
+    return found;
+}
+
+bool wait_thread_state(pthread_t tid, int state)
+{
+    return wait_thread_state_until(tid, state, NULL);
+}
+
+/* A mutex timeout armed for a lock that did not block must not outlive it: the
+ * kernel ends the timeout only when the call blocks, so a lock taken at once
+ * left it armed, and the thread's next blocking mutex lock failed with
+ * ETIMEDOUT. mutex_timeout_left disarms the thread's timeout and reports
+ * whether one was still armed.
+ */
+
+static bool mutex_timeout_left(void)
+{
+    return __timer_timeout_r(CLOCK_REALTIME, 0, NULL, NULL, NULL) > 0;
+}
+
+/* Arm a 30 s mutex timeout, as an earlier timed wait would leave it. */
+static bool mutex_timeout_seed(void)
+{
+    uint64_t far = 30000000000ull;
+
+    return __timer_timeout_r(CLOCK_MONOTONIC, RTMUX_TIMEOUT_MUTEX, NULL, &far,
+                             NULL) >= 0;
+}
+
+static bool flag_wait_until(atomic_int *flag, uint64_t end)
+{
+    while (!atomic_load(flag) && test_mono_ns() < end)
+        sleep_ms(1);
+    return atomic_load(flag) != 0;
+}
+
+static bool flag_wait(atomic_int *flag, long ms)
+{
+    return flag_wait_until(flag, test_mono_ns() + (uint64_t) ms * 1000000ull);
+}
+
+struct timeout_holder_args {
+    pthread_mutex_t *mutex;
+    pthread_t waiter;
+    pthread_mutex_t *release_after_arm;
+    atomic_int ready;
+    atomic_int failed;
+    atomic_int release;
+    atomic_int released;
+    atomic_int done;
+    bool queued;
+};
+
+static struct timeout_holder_args tmo_r;
+static atomic_int timedlock_hook_enabled;
+
+/* Interpose libc's weak raw wrapper in this test executable. Forward to the
+ * same syscall through its errno-setting twin and preserve the raw ABI.
+ */
+int __timer_timeout_r(clockid_t clockid,
+                      int flags,
+                      const struct sigevent *event,
+                      const uint64_t *ntime,
+                      uint64_t *otime)
+{
+    int saved_errno = errno;
+    int rc = __timer_timeout(clockid, flags, event, ntime, otime);
+
+    if (rc < 0)
+        rc = -errno;
+    errno = saved_errno;
+
+    if (rc >= 0 && clockid == CLOCK_REALTIME &&
+        flags == (TIMER_ABSTIME | RTMUX_TIMEOUT_MUTEX) &&
+        atomic_load(&timedlock_hook_enabled) &&
+        pthread_equal(pthread_self(), tmo_r.waiter)) {
+        uint64_t end = test_mono_ns() + 3000000000ull;
+
+        atomic_store(&tmo_r.release, 1);
+        /* nanosleep would replace the timeout we just armed. */
+        while (!atomic_load(&tmo_r.released) && test_mono_ns() < end)
+            (void) __sched_yield();
+        if (!atomic_load(&tmo_r.released))
+            atomic_store(&tmo_r.failed, 1);
+    }
+    return rc;
+}
+
+/* Hold the follow-up mutex until the waiter queues, and keep it held for
+ * another 50 ms. For the race, hold both mutexes until timedlock arms.
+ */
+static void *timeout_holder_once(void *raw)
+{
+    struct timeout_holder_args *a = raw;
+
+    if (pthread_mutex_lock(a->mutex) != EOK) {
+        atomic_store(&a->failed, 1);
+        atomic_store(&a->ready, 1);
+        return NULL;
+    }
+    if (a->release_after_arm &&
+        pthread_mutex_lock(a->release_after_arm) != EOK) {
+        atomic_store(&a->failed, 1);
+        atomic_store(&a->ready, 1);
+        (void) pthread_mutex_unlock(a->mutex);
+        return NULL;
+    }
+    atomic_store(&a->ready, 1);
+    if (a->release_after_arm) {
+        if (!flag_wait(&a->release, 3000))
+            atomic_store(&a->failed, 1);
+        if (pthread_mutex_unlock(a->release_after_arm) == EOK)
+            atomic_store(&a->released, 1);
+        else
+            atomic_store(&a->failed, 1);
+    }
+    if (a->waiter) {
+        a->queued = wait_thread_state_until(a->waiter, STATE_MUTEX, &a->done);
+        if (a->queued)
+            sleep_ms(50);
+    } else {
+        while (!atomic_load(&a->release))
+            sleep_ms(1);
+    }
+    (void) pthread_mutex_unlock(a->mutex);
+    return NULL;
+}
+
+/* Start a holder of mutex and wait until it holds it. */
+static bool timeout_holder_start(pthread_t *tid, struct timeout_holder_args *a)
+{
+    if (pthread_create(tid, NULL, timeout_holder_once, a) != EOK)
+        return false;
+    if (!flag_wait(&a->ready, 3000) || atomic_load(&a->failed)) {
+        atomic_store(&a->release, 1);
+        (void) pthread_detach(*tid);
+        return false;
+    }
+    return true;
+}
+
+/* The same leak and a stale previous state, deterministically: with a timeout
+ * already armed, a timedlock refused at once (relock of an error-checking
+ * mutex) and a condition wait whose deadline has passed must report their own
+ * result and leave nothing armed.
+ */
+static void timeout_seeded_waits(void)
+{
+    pthread_mutex_t ec;
+    pthread_mutexattr_t attr;
+    pthread_cond_t cv;
+    struct timespec abs, past = {.tv_sec = 0, .tv_nsec = 0};
+    int rc;
+
+    if (pthread_mutexattr_init(&attr) != EOK ||
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK) != EOK ||
+        pthread_mutex_init(&ec, &attr) != EOK ||
+        pthread_cond_init(&cv, NULL) != EOK) {
+        test_fail("seeded timeout prerequisite", "init failed");
+        return;
+    }
+    (void) pthread_mutexattr_destroy(&attr);
+    if (pthread_mutex_lock(&ec) != EOK) {
+        test_fail("seeded timeout prerequisite", "lock failed");
+        return;
+    }
+    clock_gettime(CLOCK_REALTIME, &abs);
+    abs.tv_sec += 5;
+    bool seeded = mutex_timeout_seed();
+    bool left;
+
+    rc = pthread_mutex_timedlock(&ec, &abs);
+    left = mutex_timeout_left();
+    check(seeded && rc == EDEADLK && !left,
+          "timedlock refused at once leaves no timeout armed",
+          !seeded         ? "seeding the timeout failed"
+          : rc == EDEADLK ? "the refused lock left its timeout armed"
+                          : "it did not report EDEADLK");
+
+    seeded = mutex_timeout_seed();
+    rc = pthread_cond_timedwait(&cv, &ec, &past);
+    left = mutex_timeout_left();
+    check(seeded && rc == ETIMEDOUT && !left,
+          "cond_timedwait over an armed timeout reports its own timeout",
+          !seeded           ? "seeding the timeout failed"
+          : rc == ETIMEDOUT ? "a timeout was left armed"
+                            : "the previous timeout state came back as an "
+                              "error");
+    (void) pthread_mutex_unlock(&ec);
+    (void) pthread_cond_destroy(&cv);
+    (void) pthread_mutex_destroy(&ec);
+}
+
+/* The fixtures outlive a case that gives up on a worker, so they are static. */
+static pthread_mutex_t tmo_held;
+static pthread_mutex_t tmo_pp;
+static pthread_mutex_t tmo_race;
+static bool tmo_fixture_in_use;
+static struct timeout_holder_args tmo_a, tmo_b, tmo_c;
+static atomic_int tmo_try_done;
+static uint64_t tmo_try_finished_ns;
+static int tmo_try_rc;
+static bool tmo_try_seeded;
+static int tmo_try_left;
+
+/* Join a thread once it is dead; leave any other running. */
+static bool reap_or_leave(pthread_t t, void **res)
+{
+    if (wait_thread_state(t, STATE_DEAD))
+        return pthread_join(t, res) == EOK;
+    (void) pthread_detach(t);
+    return false;
+}
+
+static void *timeout_contended_trylock(void *unused)
+{
+    (void) unused;
+    /* The seed stays armed: the trylock's own arm must replace its deadline. */
+    tmo_try_seeded = mutex_timeout_seed();
+    if (tmo_try_seeded) {
+        tmo_try_rc = pthread_mutex_trylock(&tmo_pp);
+        if (tmo_try_rc == EOK)
+            (void) pthread_mutex_unlock(&tmo_pp);
+        tmo_try_left =
+            __timer_timeout_r(CLOCK_REALTIME, 0, NULL, NULL, NULL);
+    }
+    tmo_try_finished_ns = test_mono_ns();
+    atomic_store(&tmo_try_done, 1);
+    return NULL;
+}
+
+/* No timeout operations may intervene between the tested lock and this one. */
+static int timeout_followup_lock(void)
+{
+    int rc = pthread_mutex_lock(&tmo_held);
+
+    if (rc == EOK)
+        (void) pthread_mutex_unlock(&tmo_held);
+    (void) mutex_timeout_left();
+    return rc;
+}
+
+static bool timeout_check_trylock(pthread_mutex_t *mutex,
+                                  struct timeout_holder_args *holder,
+                                  const char *name)
+{
+    pthread_t tid;
+
+    *holder = (struct timeout_holder_args) {.mutex = &tmo_held,
+                                            .waiter = pthread_self()};
+    if (!timeout_holder_start(&tid, holder)) {
+        test_fail(name, "holder start failed");
+        return false;
+    }
+
+    int rc = pthread_mutex_trylock(mutex);
+    int lock_rc = rc;
+
+    if (rc == EOK) {
+        (void) pthread_mutex_unlock(mutex);
+        lock_rc = timeout_followup_lock();
+    } else {
+        (void) mutex_timeout_left();
+    }
+
+    atomic_store(&holder->done, 1);
+    bool reaped = reap_or_leave(tid, NULL);
+
+    check(rc == EOK && lock_rc == EOK && reaped && holder->queued, name,
+          rc != EOK              ? "trylock failed"
+          : lock_rc == ETIMEDOUT ? "the trylock timeout fired on the next lock"
+          : lock_rc != EOK       ? "the next lock failed"
+          : !reaped              ? "holder still running"
+                                 : "the next lock did not queue");
+    return reaped;
+}
+
+static void test_mutex_timeout_not_left_armed(void)
+{
+    pthread_mutex_t lazy = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutexattr_t attr;
+    pthread_t tid, worker;
+    int rc;
+
+    if (tmo_fixture_in_use) {
+        test_fail("mutex timeout prerequisite",
+                  "previous lap left the fixture in use");
+        return;
+    }
+    tmo_fixture_in_use = true;
+    if (pthread_mutex_init(&tmo_held, NULL) != EOK) {
+        test_fail("mutex timeout prerequisite", "mutex init failed");
+        return;
+    }
+
+    /* A disarm leaves nothing armed: the next arm reports no previous state. */
+    (void) mutex_timeout_left();
+    rc = __timer_timeout_r(CLOCK_REALTIME, RTMUX_TIMEOUT_MUTEX, NULL, NULL,
+                           NULL);
+    check(rc == 0, "a disarmed timeout reports no previous state",
+          "the arm after a disarm returned a leftover flag");
+    (void) mutex_timeout_left();
+
+    if (!timeout_check_trylock(&lazy, &tmo_a,
+                               "mutex lock after a lazy-mutex trylock waits"))
+        return;
+    (void) pthread_mutex_destroy(&lazy);
+
+    if (pthread_mutexattr_init(&attr) != EOK ||
+        pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_PROTECT) != EOK ||
+        pthread_mutexattr_setprioceiling(
+            &attr, sched_get_priority_max(SCHED_FIFO)) != EOK ||
+        pthread_mutex_init(&tmo_pp, &attr) != EOK) {
+        test_fail("PRIO_PROTECT trylock prerequisite", "mutex init failed");
+        return;
+    }
+    (void) pthread_mutexattr_destroy(&attr);
+    if (!timeout_check_trylock(&tmo_pp, &tmo_c,
+                               "mutex lock after a PRIO_PROTECT trylock waits"))
+        return;
+
+    /* Leave a 30 s deadline in the worker's timeout timer. The holder must stay
+     * locked until trylock returns EBUSY or the runner's deadline passes.
+     */
+    tmo_b = (struct timeout_holder_args){.mutex = &tmo_pp};
+    atomic_store(&tmo_try_done, 0);
+    tmo_try_rc = -1;
+    tmo_try_left = -1;
+    if (!timeout_holder_start(&tid, &tmo_b)) {
+        test_fail("PRIO_PROTECT trylock prerequisite", "holder start failed");
+        return;
+    }
+    uint64_t end = test_mono_ns() + 3000000000ull;
+    bool created =
+        pthread_create(&worker, NULL, timeout_contended_trylock, NULL) == EOK;
+    bool done = created && flag_wait_until(&tmo_try_done, end) &&
+                tmo_try_finished_ns < end;
+
+    atomic_store(&tmo_b.release, 1);
+    check(done && tmo_try_seeded && tmo_try_rc == EBUSY && tmo_try_left == 0,
+          "a contended PRIO_PROTECT trylock returns at once",
+          !created          ? "worker start failed"
+          : !done           ? "trylock exceeded the 3 s deadline"
+          : !tmo_try_seeded         ? "seeding the deadline failed"
+          : tmo_try_rc != EBUSY ? "trylock did not report EBUSY"
+          : tmo_try_left < 0    ? "reading the timeout back failed"
+                                : "trylock left its timeout armed");
+    bool holder_reaped = reap_or_leave(tid, NULL);
+    bool worker_reaped = !created || reap_or_leave(worker, NULL);
+
+    if (!holder_reaped || !worker_reaped) {
+        test_fail("PRIO_PROTECT trylock thread exit", "thread still running");
+        return;
+    }
+    (void) pthread_mutex_destroy(&tmo_pp);
+
+    /* The first mutex becomes free only after timedlock arms its timeout. An
+     * expired deadline lets the stale timeout fail the next lock at once.
+     */
+    if (pthread_mutex_init(&tmo_race, NULL) != EOK) {
+        test_fail("timedlock race prerequisite", "mutex init failed");
+        return;
+    }
+    tmo_r = (struct timeout_holder_args) {.mutex = &tmo_held,
+                                          .waiter = pthread_self(),
+                                          .release_after_arm = &tmo_race};
+    if (!timeout_holder_start(&tid, &tmo_r)) {
+        test_fail("timedlock race prerequisite", "holder start failed");
+        return;
+    }
+
+    const struct timespec past = {0};
+    atomic_store(&timedlock_hook_enabled, 1);
+    rc = pthread_mutex_timedlock(&tmo_race, &past);
+    atomic_store(&timedlock_hook_enabled, 0);
+    bool won = atomic_load(&tmo_r.released) && !atomic_load(&tmo_r.failed);
+    int lock_rc = rc;
+
+    if (rc == EOK) {
+        (void) pthread_mutex_unlock(&tmo_race);
+        if (won)
+            lock_rc = timeout_followup_lock();
+    }
+    (void) mutex_timeout_left();
+    atomic_store(&tmo_r.done, 1);
+    atomic_store(&tmo_r.release, 1);
+    bool reaped = reap_or_leave(tid, NULL);
+
+    check(won && rc == EOK && lock_rc == EOK && reaped && tmo_r.queued,
+          "mutex lock after timedlock wins the release race waits",
+          !won        ? "holder did not release from the arm hook"
+          : rc != EOK ? "timedlock failed"
+          : lock_rc == ETIMEDOUT
+              ? "the timedlock timeout fired on the next lock"
+          : lock_rc != EOK ? "the next lock failed"
+          : !reaped        ? "holder still running"
+                           : "the next lock did not queue");
+    if (!reaped)
+        return;
+    (void) pthread_mutex_destroy(&tmo_race);
+    (void) pthread_mutex_destroy(&tmo_held);
+    tmo_fixture_in_use = false;
+    timeout_seeded_waits();
+}
+
 /* Re-create at the same address (exercises sync_hash path) */
 
 static void test_create_destroy_recreate(void)
@@ -4772,6 +5212,7 @@ void test_sync(void)
     test_pthread_barrier();
     test_pthread_rwlock();
     test_pthread_rwlock_nested_read();
+    test_mutex_timeout_not_left_armed();
 
     test_create_destroy_recreate();
     test_malloc_fifo_mixed_prio();
@@ -4805,31 +5246,6 @@ struct cbb_ctx {
 static void *cbb_target(void *arg)
 {
     return arg;
-}
-
-/* Wait for a specific thread state. TIDSTATUS may report the next thread
- * when this slot has gone away, so also compare the returned TID. */
-bool wait_thread_state(pthread_t tid, int state)
-{
-    char path[32];
-    snprintf(path, sizeof(path), "/proc/%d", (int) getpid());
-    int fd = open(path, O_RDONLY);
-    if (fd < 0)
-        return false;
-    bool found = false;
-    for (int i = 0; i < 300; i++) {
-        procfs_status st = {.tid = tid};
-        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof(st), NULL) != EOK ||
-            st.tid != tid)
-            break;
-        if (st.state == state) {
-            found = true;
-            break;
-        }
-        sleep_ms(10);
-    }
-    close(fd);
-    return found;
 }
 
 struct cond_cycle {
