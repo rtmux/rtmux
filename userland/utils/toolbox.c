@@ -5170,7 +5170,11 @@ static int applet_inject(int argc, char **argv)
         fprintf(stderr, "inject: system thread retirement timed out\n");
         return 78;
     } else if (argc == 3 && !strcmp(argv[1], "exit-status")) {
-        rc = inject_call(INJECT_OP_EXIT_STATUS, strtoul(argv[2], NULL, 0), 0);
+        uint64_t pid;
+
+        if (inject_parse_u64(argv[2], &pid) || !pid || pid > INT32_MAX)
+            return 3;
+        rc = inject_call(INJECT_OP_EXIT_STATUS, pid, 0);
         if (rc < 0)
             return 3;
         return rc == 1 ? 0 : rc == 2 ? 2 : 1;
