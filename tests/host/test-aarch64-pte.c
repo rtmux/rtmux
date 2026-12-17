@@ -118,6 +118,16 @@ static void permissions(void)
     CHECK(dirty == 1);
     change(root, PTE_OP_PROT, va, tracked);
     CHECK((*p & PTE_D) && !(*p & (1UL << 7)));
+    /* Changing the memory type breaks the mapping before installing it. */
+    at = va;
+    pa = 0x20000000;
+    syncs = 0;
+    CHECK(map(root, PTE_OP_MAP, &at, va + PGSIZE, &pa, tracked & ~(7UL << 2),
+              &changed) == 0);
+    CHECK(syncs == 1 && (*p & PTE_D) && !(*p & (1UL << 7)));
+    at = va;
+    pa = 0x20000000;
+    CHECK(map(root, PTE_OP_MAP, &at, va + PGSIZE, &pa, tracked, &changed) == 0);
     CHECK(pte_walk_clean_pages(root, va, va + PGSIZE, &dirty));
     CHECK(dirty == 1 && !(*p & PTE_D) && (*p & (1UL << 7)));
     CHECK(!pte_walk_clean_pages(root, va, va + PGSIZE, &dirty));
