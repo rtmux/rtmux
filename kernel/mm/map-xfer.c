@@ -345,11 +345,10 @@ static void xfer_stored_locked(process_t *prp,
         for (va = first; va <= last; va += PGSIZE) {
             pte_t e;
             pte_t *pte = pte_walk_track_slot(pgdir, va, &e);
-            const pte_t want = PTE_V | PTE_SW_TRK;
 
             if (pte && pte_refresh_marked(e) && PTE2PA(e) == pa + (va - first))
                 e = page_refresh_break(pte, PTE_W | PTE_D);
-            while (pte && (e & want) == want && (cpu_pte_prot(e) & PTE_U) &&
+            while (pte && (e & PTE_SW_TRK) && pte_walk_is_user_page(e) &&
                    PTE2PA(e) == pa + (va - first) && !(e & PTE_D) &&
                    !__atomic_compare_exchange_n(pte, &e, e | PTE_D, 0,
                                                 __ATOMIC_ACQ_REL,
@@ -366,7 +365,7 @@ static void xfer_stored_locked(process_t *prp,
  * Only the first bytes bytes count: an unreached page written back would
  * clobber another writer. It runs after the copy, or a collection clearing the
  * bit before the copy would leave data in a clean-looking page. The entry is
- * changed only while still valid and tracked (whatever its write permission).
+ * changed only while still a tracked user page, even after PROT_NONE.
  *
  * With no tracked page (nearly every transfer) it takes no lock or fence.
  * Otherwise it runs under as_slock, which mm_mdestroy takes before freeing the

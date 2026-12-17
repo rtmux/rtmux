@@ -21,4 +21,9 @@
 #define PTE_WALK_POISON_CHECK SV39_POISON_CHECK
 #define PTE_CHANGED_VALID SV39_CHANGED_VALID
 #define PTE_CHANGED_FILLED SV39_CHANGED_FILLED
+
+static inline int pte_walk_is_user_page(pte_t e)
+{
+    return (e & (PTE_V | PTE_U)) == (PTE_V | PTE_U);
+}
 #endif

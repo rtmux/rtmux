@@ -489,6 +489,12 @@ static inline unsigned pte_walk_tables_needed(pagetable_t pgdir,
     return n;
 }
 
+/* PROT_NONE clears PTE_V but keeps the page and its EL0 access bit. */
+static inline int pte_walk_is_user_page(pte_t e)
+{
+    return (e & (PTE_V | PTE_SW_NONE)) && (e & (1UL << 6));
+}
+
 /* pte_walk_track_slot — a tracked level-zero entry, including PROT_NONE.
  * PROT_NONE clears validity but keeps the physical address and dirty record.
  */
