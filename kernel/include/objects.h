@@ -241,6 +241,12 @@ typedef struct process_entry {
     struct kdebug_entry kdebug;
     thread_t *valid_thp;
 
+    /* THREADS_HOLD replaces the owner and THREADS_CONT clears it. Only the
+     * owner may resume on debugger detach to take SIGCONT during a job stop.
+     * Protected by thread_stop_slock.
+     */
+    thread_t *hold_owner;
+
     /* The exit function a thread created with none returns to: the first one a
      * thread of this image created for itself named (libc's pthread exit
      * trampoline, given with its system thread), a code address of the image

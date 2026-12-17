@@ -3641,12 +3641,13 @@ void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags, bool all)
     /* Only a debugger release (flags == 0) lets the thread that held its peers
      * run during a job stop to take SIGCONT.
      */
-    if (flags || !(thp->internal_flags & RTMUX_ITF_HOLD_OWNER))
+    if (flags || thp != prp->hold_owner)
         stops |= RTMUX_FLG_PROC_STOPPED;
     if (!(prp->flags & stops)) {
         inject_thread_cont_stall(thp);
-        if (all && (flags & RTMUX_FLG_THR_THREADS_HOLD))
-            ITF_CLR(thp, RTMUX_ITF_HOLD_OWNER);
+        if (all && (flags & RTMUX_FLG_THR_THREADS_HOLD) &&
+            thp == prp->hold_owner)
+            prp->hold_owner = NULL;
         atomic_clr(&thp->flags, flags);
 
         /* A debugger stop can interrupt THREADS_CONT. Drop the hold, but leave
