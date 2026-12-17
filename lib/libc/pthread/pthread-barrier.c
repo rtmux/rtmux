@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <string.h>
+#include "cancel-hold.h"
 
 int pthread_barrierattr_init(pthread_barrierattr_t *attr)
 {
@@ -104,6 +105,7 @@ int pthread_barrier_destroy(pthread_barrier_t *barrier)
 int pthread_barrier_wait(pthread_barrier_t *barrier)
 {
     unsigned long gen;
+    unsigned held;
     int ret;
 
     if (!barrier)
@@ -119,10 +121,15 @@ int pthread_barrier_wait(pthread_barrier_t *barrier)
         return PTHREAD_BARRIER_SERIAL_THREAD;
     }
 
+    /* pthread_barrier_wait is not a cancellation point: a cancel acted on in
+     * the condition wait would leave the arrival counted and the lock held.
+     */
     gen = barrier->generation;
+    held = __cancel_hold();
     do {
         ret = pthread_cond_wait(&barrier->cond, &barrier->lock);
     } while (ret == EOK && gen == barrier->generation);
     pthread_mutex_unlock(&barrier->lock);
+    __cancel_restore(held);
     return ret;
 }

@@ -20,6 +20,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <string.h>
+#include "cancel-hold.h"
 
 int pthread_rwlockattr_init(pthread_rwlockattr_t *attr)
 {
@@ -133,12 +134,15 @@ static int reader_must_wait(const pthread_rwlock_t *rwlock)
 }
 
 /* Shared read/write acquisition. A NULL abstime blocks indefinitely; a non-NULL
- * one bounds the wait and surfaces ETIMEDOUT.
+ * one bounds the wait and surfaces ETIMEDOUT. None of these calls is a
+ * cancellation point, so the condition waits inside run with cancellation held
+ * (cancel-hold.h).
  */
 
 static int rwlock_rdlock(pthread_rwlock_t *rwlock,
                          const struct timespec *abstime)
 {
+    unsigned held;
     int ret;
 
     if (!rwlock)
@@ -146,27 +150,28 @@ static int rwlock_rdlock(pthread_rwlock_t *rwlock,
     if ((ret = pthread_mutex_lock(&rwlock->lock)) != EOK)
         return ret;
 
+    held = reader_must_wait(rwlock) ? __cancel_hold() : 1;
     while (reader_must_wait(rwlock)) {
         ret = abstime ? pthread_cond_timedwait(&rwlock->readers, &rwlock->lock,
                                                abstime)
                       : pthread_cond_wait(&rwlock->readers, &rwlock->lock);
-        if (ret != EOK) {
-            pthread_mutex_unlock(&rwlock->lock);
-            return ret;
-        }
+        if (ret != EOK)
+            goto out;
     }
-    if (rwlock->active == INT_MAX) { /* POSIX: max read locks exceeded */
-        pthread_mutex_unlock(&rwlock->lock);
-        return EAGAIN;
-    }
-    rwlock->active++;
+    if (rwlock->active == INT_MAX) /* POSIX: max read locks exceeded */
+        ret = EAGAIN;
+    else
+        rwlock->active++;
+out:
     pthread_mutex_unlock(&rwlock->lock);
-    return EOK;
+    __cancel_restore(held);
+    return ret;
 }
 
 static int rwlock_wrlock(pthread_rwlock_t *rwlock,
                          const struct timespec *abstime)
 {
+    unsigned held;
     int ret;
 
     if (!rwlock)
@@ -175,6 +180,7 @@ static int rwlock_wrlock(pthread_rwlock_t *rwlock,
         return ret;
 
     rwlock->waiting_writers++;
+    held = rwlock->active != 0 ? __cancel_hold() : 1;
     while (rwlock->active != 0) {
         ret = abstime ? pthread_cond_timedwait(&rwlock->writers, &rwlock->lock,
                                                abstime)
@@ -188,14 +194,15 @@ static int rwlock_wrlock(pthread_rwlock_t *rwlock,
              * state and sleeps.
              */
             rwlock_wake_next(rwlock);
-            pthread_mutex_unlock(&rwlock->lock);
-            return ret;
+            goto out;
         }
     }
     rwlock->waiting_writers--;
     rwlock->active = -1;
+out:
     pthread_mutex_unlock(&rwlock->lock);
-    return EOK;
+    __cancel_restore(held);
+    return ret;
 }
 
 int pthread_rwlock_rdlock(pthread_rwlock_t *rwlock)

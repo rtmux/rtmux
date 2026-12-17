@@ -3766,6 +3766,183 @@ static void test_pthread_once_concurrent(void)
     once_fixture_in_use = !reaped || missing != 0;
 }
 
+/* rwlock and barrier waits are not cancellation points. A cancel acted on in
+ * their internal condition wait ended the thread holding the object's internal
+ * mutex with its waiter count raised, so every later call blocked. Here the
+ * cancel must wait: the waiter returns from the call and is cancelled at its
+ * next cancellation point. Every call that could wedge runs in a helper thread
+ * that the case waits for a bounded time.
+ */
+
+static pthread_rwlock_t rwc_lock;
+static pthread_barrier_t rwc_barrier;
+static atomic_int rwc_wr_rc;
+static atomic_int rwc_wr_done;
+static atomic_int rwc_rd_held;
+static atomic_int rwc_rd_go;
+static atomic_int rwc_after_ok;
+static atomic_int rwc_bar_rc[3];
+static atomic_int rwc_bar_done[3];
+
+static void *rwc_writer(void *raw)
+{
+    (void) raw;
+    int rc = pthread_rwlock_wrlock(&rwc_lock);
+
+    atomic_store(&rwc_wr_rc, rc);
+    if (rc == EOK)
+        (void) pthread_rwlock_unlock(&rwc_lock);
+    atomic_store(&rwc_wr_done, 1);
+    pthread_testcancel();
+    return NULL;
+}
+
+/* Hold a read lock until told to drop it, wait for the writer to finish, then
+ * lock, unlock and destroy the rwlock.
+ */
+static void *rwc_reader(void *raw)
+{
+    struct timespec abs;
+
+    (void) raw;
+    if (pthread_rwlock_rdlock(&rwc_lock) != EOK)
+        return NULL;
+    atomic_store(&rwc_rd_held, 1);
+    while (!atomic_load(&rwc_rd_go))
+        sleep_ms(1);
+    if (pthread_rwlock_unlock(&rwc_lock) != EOK)
+        return NULL;
+    if (!flag_wait(&rwc_wr_done, 3000))
+        return NULL;
+    clock_gettime(CLOCK_REALTIME, &abs);
+    abs.tv_sec += 1;
+    if (pthread_rwlock_timedrdlock(&rwc_lock, &abs) == EOK &&
+        pthread_rwlock_unlock(&rwc_lock) == EOK &&
+        pthread_rwlock_timedwrlock(&rwc_lock, &abs) == EOK &&
+        pthread_rwlock_unlock(&rwc_lock) == EOK &&
+        pthread_rwlock_destroy(&rwc_lock) == EOK)
+        atomic_store(&rwc_after_ok, 1);
+    return NULL;
+}
+
+static void *rwc_bar_waiter(void *raw)
+{
+    int i = (int) (intptr_t) raw;
+
+    atomic_store(&rwc_bar_rc[i], pthread_barrier_wait(&rwc_barrier));
+    atomic_store(&rwc_bar_done[i], 1);
+    pthread_testcancel();
+    return NULL;
+}
+
+static bool barrier_rc_ok(int rc)
+{
+    return rc == EOK || rc == PTHREAD_BARRIER_SERIAL_THREAD;
+}
+
+/* Set while a run may have left helpers on these fixtures. */
+static bool rwc_fixture_in_use;
+
+static void test_rwlock_barrier_cancelled_waiter(void)
+{
+    pthread_t w, rd, b[3];
+    void *res = NULL;
+    bool ok, reaped;
+
+    if (rwc_fixture_in_use) {
+        test_fail("rwlock cancel prerequisite",
+                  "an earlier run left helpers on the fixture");
+        return;
+    }
+    rwc_fixture_in_use = true;
+
+    atomic_store(&rwc_wr_rc, -1);
+    atomic_store(&rwc_wr_done, 0);
+    atomic_store(&rwc_rd_held, 0);
+    atomic_store(&rwc_rd_go, 0);
+    atomic_store(&rwc_after_ok, 0);
+    if (pthread_rwlock_init(&rwc_lock, NULL) != EOK ||
+        pthread_create(&rd, NULL, rwc_reader, NULL) != EOK) {
+        test_fail("rwlock cancel prerequisite", "init or create");
+        return;
+    }
+    if (!flag_wait(&rwc_rd_held, 3000) ||
+        pthread_create(&w, NULL, rwc_writer, NULL) != EOK) {
+        test_fail("rwlock cancel prerequisite", "reader or writer start");
+        atomic_store(&rwc_wr_done, 1);
+        atomic_store(&rwc_rd_go, 1);
+        return;
+    }
+    if (!wait_thread_state(w, STATE_CONDVAR) || pthread_cancel(w) != EOK) {
+        test_fail("rwlock cancel prerequisite", "writer never waited");
+        atomic_store(&rwc_rd_go, 1);
+        return;
+    }
+    sleep_ms(20);
+    atomic_store(&rwc_rd_go, 1);
+    ok = flag_wait(&rwc_after_ok, 3000);
+    reaped = reap_or_leave(w, &res);
+    check(atomic_load(&rwc_wr_done) && atomic_load(&rwc_wr_rc) == EOK &&
+              res == PTHREAD_CANCELED,
+          "a cancelled rwlock writer returns from wrlock first",
+          "the cancel was acted on inside pthread_rwlock_wrlock");
+    check(ok, "rwlock usable after a cancelled waiter",
+          "rdlock, wrlock, unlock or destroy failed or hung");
+    if (!reap_or_leave(rd, NULL) || !reaped) {
+        test_fail("rwlock cancel helper exit", "a helper is still running");
+        return;
+    }
+
+    /* A 3-party barrier: one of two waiters is cancelled, the third arrival
+     * still completes it, and once all three have returned it is destroyed.
+     */
+    for (int i = 0; i < 3; i++) {
+        atomic_store(&rwc_bar_rc[i], -1);
+        atomic_store(&rwc_bar_done[i], 0);
+    }
+    if (pthread_barrier_init(&rwc_barrier, NULL, 3) != EOK ||
+        pthread_create(&b[0], NULL, rwc_bar_waiter, (void *) 0) != EOK ||
+        pthread_create(&b[1], NULL, rwc_bar_waiter, (void *) 1) != EOK) {
+        test_fail("barrier cancel prerequisite", "init or create");
+        return;
+    }
+    if (!wait_thread_state(b[0], STATE_CONDVAR) ||
+        !wait_thread_state(b[1], STATE_CONDVAR) || pthread_cancel(b[0]) != EOK) {
+        test_fail("barrier cancel prerequisite", "waiters never waited");
+        return;
+    }
+    sleep_ms(20);
+    if (pthread_create(&b[2], NULL, rwc_bar_waiter, (void *) 2) != EOK) {
+        test_fail("barrier cancel prerequisite", "thread create failed");
+        return;
+    }
+    ok = flag_wait(&rwc_bar_done[0], 3000) &&
+         flag_wait(&rwc_bar_done[1], 3000) &&
+         flag_wait(&rwc_bar_done[2], 3000);
+    void *bres = NULL;
+
+    reaped = true;
+    for (int i = 0; i < 3; i++)
+        reaped = reap_or_leave(b[i], i == 0 ? &bres : NULL) && reaped;
+    check(ok && bres == PTHREAD_CANCELED &&
+              barrier_rc_ok(atomic_load(&rwc_bar_rc[0])) &&
+              barrier_rc_ok(atomic_load(&rwc_bar_rc[1])) &&
+              barrier_rc_ok(atomic_load(&rwc_bar_rc[2])),
+          "a barrier completes past a cancelled waiter",
+          "the cancel was acted on inside pthread_barrier_wait");
+    if (!reaped) {
+        test_fail("barrier cancel helper exit", "a waiter is still running");
+        return;
+    }
+    if (ok) {
+        bool destroyed = pthread_barrier_destroy(&rwc_barrier) == EOK;
+
+        check(destroyed, "barrier destroy after a cancelled waiter",
+              "expected EOK");
+        rwc_fixture_in_use = !destroyed;
+    }
+}
+
 /* Re-create at the same address (exercises sync_hash path) */
 
 static void test_create_destroy_recreate(void)
@@ -5415,6 +5592,7 @@ void test_sync(void)
     test_pthread_rwlock_nested_read();
     test_mutex_timeout_not_left_armed();
     test_pthread_once_concurrent();
+    test_rwlock_barrier_cancelled_waiter();
 
     test_create_destroy_recreate();
     test_malloc_fifo_mixed_prio();
