@@ -48,6 +48,14 @@ dispatch_context_t *dispatch_context_alloc(dispatch_t *dpp)
             return NULL;
         }
 
+        /* The attached interfaces each sized a context for their own part and
+         * message counts; one with the most parts and another with the largest
+         * message would leave the message short of msg_max_size. Size for both
+         * maxima.
+         */
+        dpp->context_size =
+            max(dpp->context_size,
+                _dispatch_context_size(dpp->nparts_max, dpp->msg_max_size));
         if (!(ctp = calloc(1, _DPP(dpp)->context_size))) {
             errno = ENOMEM;
             return NULL;
@@ -81,6 +89,7 @@ int _dispatch_attach(dispatch_t *dpp, void *ctrl, unsigned attach_type)
     void **ctrlptr = NULL;
     unsigned new_context_size = 0;
     unsigned new_msg_size = 0;
+    unsigned new_nparts = 0;
 
     /* Check validity of type and make sure it is compatible with other attached
      * types.
@@ -115,12 +124,14 @@ int _dispatch_attach(dispatch_t *dpp, void *ctrl, unsigned attach_type)
         ctrlptr = (void **) &dpp->ioserv_ctrl;
         new_context_size = ((_ioserv_control *) ctrl)->context_size;
         new_msg_size = ((_ioserv_control *) ctrl)->msg_max_size;
+        new_nparts = ((_ioserv_control *) ctrl)->nparts_max;
         break;
 
     case DISPATCH_MESSAGE:
         ctrlptr = (void **) &dpp->message_ctrl;
         new_context_size = ((_message_control *) ctrl)->context_size;
         new_msg_size = ((_message_control *) ctrl)->msg_max_size;
+        new_nparts = ((_message_control *) ctrl)->nparts_max;
         break;
 
     default:
@@ -147,8 +158,7 @@ int _dispatch_attach(dispatch_t *dpp, void *ctrl, unsigned attach_type)
     *ctrlptr = ctrl;
     dpp->context_size = max(dpp->context_size, new_context_size);
     dpp->msg_max_size = max(dpp->msg_max_size, new_msg_size);
-    dpp->nparts_max =
-        max(dpp->nparts_max, ((_ioserv_control *) ctrl)->nparts_max);
+    dpp->nparts_max = max(dpp->nparts_max, new_nparts);
     return 0;
 }
 
@@ -264,26 +274,25 @@ int dispatch_destroy(dispatch_t *dpp)
         free(dpp->message_ctrl);
     }
 
-    /* Just be sure we don't do this again. */
-    memset(dpp, 0, sizeof(dpp));
-
     free(dpp);
     return 0;
 }
 
 int _dispatch_set_contextsize(dispatch_t *dpp, unsigned attach_type)
 {
-    unsigned new_size = 0, new_msg_size = 0;
+    unsigned new_size = 0, new_msg_size = 0, new_nparts = 0;
 
     switch (attach_type) {
     case DISPATCH_IOSERV:
         new_size = _DPP(dpp)->ioserv_ctrl->context_size;
         new_msg_size = _DPP(dpp)->ioserv_ctrl->msg_max_size;
+        new_nparts = _DPP(dpp)->ioserv_ctrl->nparts_max;
         break;
 
     case DISPATCH_MESSAGE:
         new_size = _DPP(dpp)->message_ctrl->context_size;
         new_msg_size = _DPP(dpp)->message_ctrl->msg_max_size;
+        new_nparts = _DPP(dpp)->message_ctrl->nparts_max;
         break;
     default:
         return -1;
@@ -296,6 +305,7 @@ int _dispatch_set_contextsize(dispatch_t *dpp, unsigned attach_type)
         /* @@@ Could have channel flags for the chid?! */
         _DPP(dpp)->context_size = max(_DPP(dpp)->context_size, new_size);
         _DPP(dpp)->msg_max_size = max(_DPP(dpp)->msg_max_size, new_msg_size);
+        _DPP(dpp)->nparts_max = max(_DPP(dpp)->nparts_max, new_nparts);
     }
 
     return 0;

@@ -10,7 +10,9 @@
 #ifndef _STDIO_LOCAL_H
 #define _STDIO_LOCAL_H
 
+#include <limits.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <sys/cdefs.h>
 #include <string.h>
 #include <stdlib.h>
@@ -34,6 +36,16 @@ extern void __sfp_release(FILE *) __hidden;
 extern void _cleanup(void) __hidden;
 extern void __smakebuf(FILE *) __hidden;
 extern unsigned __swhatbuf(FILE *, size_t *, int *) __hidden;
+
+/* st_blksize as the int a FILE keeps, or 0 when it is unusable: none, or too
+ * large for the buffer size and seek alignment it feeds.
+ */
+static inline int __sblksize(const struct stat *st)
+{
+    return st->st_blksize > 0 && st->st_blksize <= INT_MAX
+               ? (int) st->st_blksize
+               : 0;
+}
 
 /* _fwalk modes: wait for every stream, wait only for a held line-buffered
  * stream in write mode (input requested), or only for a held write-mode one
@@ -70,7 +82,6 @@ extern _Atomic int __sdidinit __hidden;
 #define __SOPT 0x0400 /* do fseek() optimization */
 #define __SNPT 0x0800 /* do not do fseek() optimization */
 #define __SOFF 0x1000 /* set iff _offset is in fact correct */
-#define __SALC 0x4000 /* allocate string space dynamically */
 #define __SIGN 0x8000 /* ignore this file in _fwalk */
 
 /* Helper for clearing flags without sign-conversion warnings */
@@ -103,9 +114,6 @@ extern _Atomic int __sdidinit __hidden;
     {                \
         ._file = -1, \
     }
-
-/* No-op orientation (no wide-char support) */
-#define ORIENT(fp, o) ((void) 0)
 
 /* Per-FILE recursive locking (see flockfile.c). */
 void __flockfile(FILE *fp);

@@ -152,6 +152,14 @@ void *__crt_aligned_alloc_offset(size_t align, size_t size, size_t offset)
     if (align < FIRST_BUCKET_SIZE)
         align = FIRST_BUCKET_SIZE;
     offset &= align - 1;
+
+    /* size and align come from object headers such as a TLS segment's, and
+     * lib_align_up() needs a power of two.
+     */
+    if ((align & (align - 1)) || size > SIZE_MAX - align ||
+        size + align > SIZE_MAX - offset ||
+        size + align + offset > SIZE_MAX - sizeof(union overhead))
+        return (NULL);
     mem = __crt_malloc(size + align + offset + sizeof(union overhead));
     if (!mem)
         return (NULL);
@@ -180,11 +188,14 @@ static void morecore(int bucket)
         amt = sz;
         nblks = 1;
     }
-    if (amt > pagepool_end - pagepool_start)
-        if (morepages(amt / pagesz + NPOOLPAGES) == 0 &&
-            /* Retry with min required size */
-            morepages(amt / pagesz) == 0)
-            return;
+
+    /* On failure retry with the minimum size. morepages() keeps the old pool's
+     * offset into its page, so one extra page is needed to cover it.
+     */
+    if (amt > pagepool_end - pagepool_start &&
+        morepages(amt / pagesz + NPOOLPAGES) == 0 &&
+        morepages(amt / pagesz + 1) == 0)
+        return;
     op = (union overhead *) pagepool_start;
     pagepool_start += amt;
 
@@ -227,21 +238,15 @@ void *__crt_realloc(void *cp, size_t nbytes)
     op = cp2op(cp);
     if (op->ov_magic != MAGIC)
         return (NULL); /* Double-free or bad argument */
+    /* morecore() carves every bucket into blocks of exactly its size, so the
+     * usable bytes are the block size less the header, whatever the bucket.
+     */
     i = op->ov_index;
-    onb = (size_t) 1 << (i + 3);
-    if (onb < pagesz)
-        onb -= sizeof(*op);
-    else
-        onb += pagesz - sizeof(*op);
+    onb = ((size_t) 1 << (i + 3)) - sizeof(*op);
     /* avoid the copy if same size block */
     prev_sz = 0;
-    if (i != 0) {
-        prev_sz = (size_t) 1 << (i + 2);
-        if (prev_sz < pagesz)
-            prev_sz -= sizeof(*op);
-        else
-            prev_sz += pagesz - sizeof(*op);
-    }
+    if (i != 0)
+        prev_sz = ((size_t) 1 << (i + 2)) - sizeof(*op);
     if (nbytes <= onb && nbytes > prev_sz)
         return (cp);
     if (!(res = __crt_malloc(nbytes)))

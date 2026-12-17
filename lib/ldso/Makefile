@@ -34,7 +34,7 @@ DYNLINK_SRCS = dynlink.c hash.c map-object.c parse.c path.c printf.c \
             lock.c malloc.c debug.c xmalloc.c
 
 # RTMux adaptation sources
-RTMUX_SRCS = fd.c vm.c process.c signal.c rtmux-ldso-stubs.c
+RTMUX_SRCS = fd.c vm.c process.c rtmux-ldso-stubs.c
 
 # RISC-V arch sources
 ARCH_SRCS = $(ARCH)/reloc.c
@@ -48,15 +48,13 @@ ARCH_ASM  = $(ARCH)/start.S
 LIBC_STRING_SRCS = memcpy.c memmove.c memset.c memcmp.c memchr.c \
     strcmp.c strcpy.c strncpy.c strcat.c strlen.c strncmp.c strdup.c \
     strchr.c strrchr.c strstr.c strlcpy.c strlcat.c \
-    strspn.c strcspn.c strpbrk.c strtok.c
-LIBC_STDLIB_SRCS = strtol.c strtoul.c
-LIBC_RTMUX_SRCS = sigfillset.c posix-id.c
+    strspn.c strtok.c
+LIBC_RTMUX_SRCS = posix-id.c
 LIBC_MMAN_SRCS = mmap.c
-# ldso redirects sigprocmask / sigaction calls via libc.h to
-# rtmux_ldso_* in signal.c, so the libc implementations of these
-# functions (which now reach into the signal table in signal-state.c)
-# are not needed here and would introduce unresolved PLT entries that
-# break self-contained relocation.
+# ldso makes no sigprocmask / sigaction calls, so the libc implementations
+# (which reach into the signal table in signal-state.c) are not linked here;
+# they would introduce unresolved PLT entries that break self-contained
+# relocation.
 LIBC_SUPPORT_SRCS = _vopen.c _connect.c _connect-entry.c _connect-ctrl.c
 LIBC_USER_SRCS = syscalls.c
 
@@ -66,7 +64,6 @@ ARCH_OBJS = $(addprefix $(OBJDIR)/, $(notdir $(ARCH_SRCS:.c=.o)))
 ASM_OBJS  = $(addprefix $(OBJDIR)/, $(notdir $(ARCH_ASM:.S=.o)))
 LIBC_OBJS = $(addprefix $(OBJDIR)/lc_, \
     $(notdir $(LIBC_STRING_SRCS:.c=.o)) \
-    $(notdir $(LIBC_STDLIB_SRCS:.c=.o)) \
     $(notdir $(LIBC_RTMUX_SRCS:.c=.o)) \
     $(notdir $(LIBC_MMAN_SRCS:.c=.o)) \
     $(notdir $(LIBC_SUPPORT_SRCS:.c=.o)) \

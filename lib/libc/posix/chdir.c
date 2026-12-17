@@ -117,16 +117,19 @@ int __chdir_resolve(const char *path, char *out, size_t outsz)
         }
     } else {
         gid_t *grouplist;
-        int glsize;
+        int glsize, ngroups;
 
-        glsize = getgroups(0, NULL) + 1;
-        if (!(grouplist = alloca((size_t) glsize * sizeof(gid_t)))) {
-            errno = ENOMEM;
+        if ((ngroups = getgroups(0, NULL)) == -1)
             return -1;
-        }
+        glsize = ngroups + 1;
+        grouplist = alloca((size_t) glsize * sizeof(gid_t));
 
+        /* The effective group, then the supplementary groups; a list that
+         * changed size since it was counted leaves the effective group alone.
+         */
         grouplist[0] = getegid();
-        glsize = getgroups(glsize - 1, &grouplist[1]) + 1;
+        ngroups = getgroups(glsize - 1, &grouplist[1]);
+        glsize = (ngroups < 0 || ngroups >= glsize ? 0 : ngroups) + 1;
         while (--glsize >= 0) {
             if (r.st_gid == grouplist[glsize]) {
                 break;

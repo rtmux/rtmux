@@ -36,8 +36,6 @@ size_t fwrite(const void *__restrict buf,
     uio.uio_iovcnt = 1;
     uio.uio_resid = n;
 
-    ORIENT(fp, -1);
-
     FLOCKFILE(fp);
     ret = __sfvwrite(fp, &uio) != 0 ? (n - uio.uio_resid) / size : count;
     FUNLOCKFILE(fp);

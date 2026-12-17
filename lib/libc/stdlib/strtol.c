@@ -20,8 +20,8 @@ long strtol(const char *__restrict nptr, char **__restrict endptr, int base)
     int neg, any;
 
     /* Skip white space and pick up leading +/- sign if any. If base is 0, allow
-     * 0x for hex and 0 for octal, else assume decimal; if base is already 16,
-     * allow 0x.
+     * 0b for binary, 0x for hex, and 0 for octal, else assume decimal; if base
+     * is already 2, allow 0b; if base is already 16, allow 0x.
      */
     s = nptr;
     do {
@@ -60,11 +60,12 @@ long strtol(const char *__restrict nptr, char **__restrict endptr, int base)
      * greater than this value, if followed by a legal input character, is too
      * big. One that is equal to this value may be valid or not; the limit
      * between valid and invalid numbers is then based on the last digit. For
-     * instance, if the range for longs is [-2147483648..2147483647] and the
-     * input base is 10, cutoff will be set to 214748364 and cutlim to either 7
-     * (neg==0) or 8 (neg==1), meaning that if we have accumulated a value >
-     * 214748364, or equal but the next digit is > 7 (or 8), the number is too
-     * big, and we will return a range error.
+     * instance, if the range for longs is
+     * [-9223372036854775808..9223372036854775807] and the input base is 10,
+     * cutoff will be set to 922337203685477580 and cutlim to either 7 (neg==0)
+     * or 8 (neg==1), meaning that if we have accumulated a value >
+     * 922337203685477580, or equal but the next digit is > 7 (or 8), the number
+     * is too big, and we will return a range error.
      *
      * Set 'any' if any "digits' consumed; make it negative to indicate
      * overflow.

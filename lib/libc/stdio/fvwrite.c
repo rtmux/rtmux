@@ -3,12 +3,9 @@
  *
  * Copyright (c) 1990, 1993
  * The Regents of the University of California. All rights reserved.
- *
- * Adapted for RTMux: removed reallocf (use realloc).
  */
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include "local.h"
 #include "fvwrite.h"
@@ -59,17 +56,6 @@ int __sfvwrite(FILE *fp, struct __suio *uio)
     } else if ((fp->_flags & __SLBF) == 0) {
         do {
             GETIOV(;);
-            if ((fp->_flags & (__SALC | __SSTR)) == (__SALC | __SSTR) &&
-                fp->_w < (int) len) {
-                size_t blen = (size_t) (fp->_p - fp->_bf._base);
-                size_t newsize = blen + len + 128;
-                fp->_w = (int) (len + 128);
-                fp->_bf._size = (int) newsize;
-                fp->_bf._base = realloc(fp->_bf._base, newsize + 1);
-                if (!fp->_bf._base)
-                    goto err;
-                fp->_p = fp->_bf._base + blen;
-            }
             w = fp->_w;
             if (fp->_flags & __SSTR) {
                 if ((int) len < w)

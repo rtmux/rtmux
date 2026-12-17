@@ -96,13 +96,10 @@ int _conf_get(const long *list, int name, long *value, char *str)
                         size_t len = strlen(ptr) + 1;
                         size_t buflen;
 
-                        /* PR 12898
-                         *
-                         * Sanity Check the value, since we're about to pass it
-                         * unchecked from min() to strncpy(). Proc calls this
-                         * function from it's static lib, and a super large
-                         * unsigned number, will become negative for a signed
-                         * long. Thus min will return large negative number.
+                        /* *value is a signed long that a caller may have filled
+                         * from a huge unsigned size; treat a negative one as an
+                         * empty buffer rather than let it reach strncpy() as a
+                         * huge length.
                          */
                         buflen = (*value > 0) ? (size_t) *value : 0;
                         strncpy(str, ptr, min_size(buflen, len));

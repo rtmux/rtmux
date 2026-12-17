@@ -60,14 +60,33 @@ int message_attach(
                                 max_size(MSG_MAX_SIZE, sizeof(ioserv_msg_t)));
 
         ctrl->context_size =
-            (unsigned) (sizeof(message_context_t) +
-                        ctrl->nparts_max *
-                            sizeof(((ioserv_context_t *) 0)->iov[0]) +
-                        ctrl->msg_max_size);
+            _dispatch_context_size(ctrl->nparts_max, ctrl->msg_max_size);
 
         if (_dispatch_attach(dpp, ctrl, DISPATCH_MESSAGE) == -1) {
             pthread_mutex_destroy(&ctrl->mutex);
             free(ctrl);
+            return -1;
+        }
+    } else if (attr) {
+        /* A later attach may ask for more parts or a larger message than the
+         * first one sized the contexts for: grow them, which is refused once a
+         * context has been allocated at the old size.
+         */
+        unsigned nparts, msg_size, context_size;
+
+        ctrl = _DPP(dpp)->message_ctrl;
+        nparts = ctrl->nparts_max;
+        msg_size = ctrl->msg_max_size;
+        context_size = ctrl->context_size;
+        ctrl->nparts_max = max_uint(attr->nparts_max, nparts);
+        ctrl->msg_max_size = max_uint(attr->msg_max_size, msg_size);
+        ctrl->context_size =
+            _dispatch_context_size(ctrl->nparts_max, ctrl->msg_max_size);
+        if (_dispatch_set_contextsize(dpp, DISPATCH_MESSAGE) == -1) {
+            ctrl->nparts_max = nparts;
+            ctrl->msg_max_size = msg_size;
+            ctrl->context_size = context_size;
+            errno = EINVAL;
             return -1;
         }
     }
@@ -171,6 +190,29 @@ int message_attach(
     pthread_mutex_unlock(&ctrl->mutex);
 
     return rc;
+}
+
+/* Drop every entry message_attach() registered for func, undoing a setup that
+ * failed part way.
+ */
+void _message_detach_func(
+    dispatch_t *dpp,
+    int (*func)(message_context_t *ctp, int code, unsigned flags, void *handle))
+{
+    _message_control *ctrl = _DPP(dpp)->message_ctrl;
+    message_vec_t *vec;
+
+    if (!ctrl)
+        return;
+    pthread_mutex_lock(&ctrl->mutex);
+    vec = ctrl->message_vec;
+    for (unsigned i = 0; i < ctrl->num_elements; i++) {
+        if ((vec[i].flags & _VEC_VALID) && vec[i].func == func) {
+            vec[i].flags = 0;
+            ctrl->num_entries--;
+        }
+    }
+    pthread_mutex_unlock(&ctrl->mutex);
 }
 
 int notification_attach(

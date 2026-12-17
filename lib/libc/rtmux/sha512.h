@@ -18,7 +18,6 @@
 
 #define SHA512_BLOCK_LENGTH 128
 #define SHA512_DIGEST_LENGTH 64
-#define SHA512_DIGEST_STRING_LENGTH (SHA512_DIGEST_LENGTH * 2 + 1)
 
 typedef struct SHA512Context {
     uint64_t state[8];

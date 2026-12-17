@@ -17,3 +17,6 @@ int fgetc(FILE *fp)
     FUNLOCKFILE(fp);
     return r;
 }
+
+/* getc() is not a macro here, so it is fgetc() itself. */
+int getc(FILE *fp) __attribute__((alias("fgetc")));

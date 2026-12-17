@@ -39,7 +39,10 @@ FILE *fdopen(int fd, const char *mode)
     if (oflags & O_APPEND)
         fp->_flags2 |= __S2OAP;
 
-    if (flags & __SWR)
+    /* Opened for appending on a descriptor without O_APPEND: have _swrite seek
+     * to the end before each write.
+     */
+    if ((oflags & O_APPEND) && !(fdflags & O_APPEND))
         fp->_flags |= __SAPP;
 
     fp->_file = (short) fd;

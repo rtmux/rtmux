@@ -42,8 +42,6 @@ size_t __fread(void *__restrict buf,
     if ((resid = count * size) == 0)
         return 0;
 
-    ORIENT(fp, -1);
-
     p = buf;
     total = resid;
     while (resid > 0) {

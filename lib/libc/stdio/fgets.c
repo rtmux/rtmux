@@ -19,8 +19,6 @@ char *fgets(char *__restrict buf, int n, FILE *__restrict fp)
     if (n <= 0)
         return NULL;
 
-    ORIENT(fp, -1);
-
     FLOCKFILE(fp);
     s = buf;
     remain = (size_t) (n - 1);

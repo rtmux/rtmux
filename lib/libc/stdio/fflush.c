@@ -53,9 +53,6 @@ int __sflush(FILE *fp)
     for (; n > 0; n -= t, p += t) {
         t = _swrite(fp, (char *) p, n);
         if (t <= 0) {
-            /* Reset _p even on error */
-            if (t < 0 && __sseek(fp, (fpos_t) 0, SEEK_CUR) >= 0)
-                ;
             fp->_flags |= __SERR;
             return EOF;
         }

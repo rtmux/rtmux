@@ -27,8 +27,6 @@ int __srefill(FILE *fp)
     if (!__sdidinit)
         __sdidinit = 1;
 
-    ORIENT(fp, -1);
-
     fp->_r = 0;
 
     if (fp->_flags & __SEOF)

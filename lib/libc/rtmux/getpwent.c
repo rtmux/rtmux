@@ -4,7 +4,8 @@
  *
  * /etc/passwd parser.
  *
- * Implements: setpwent, getpwent, endpwent, getpwnam, getpwuid
+ * Implements: setpwent, getpwent, endpwent, getpwnam, getpwuid, getpwnam_r,
+ * getpwuid_r
  *
  * Format (POSIX, one record per line): name:passwd:uid:gid:gecos:home:shell
  *
@@ -20,31 +21,14 @@
 #include <string.h>
 #include <errno.h>
 
+#include "dbfile.h"
+
 #define PASSWD_PATH "/etc/passwd"
 #define PASSWD_LINEMAX 512
 
 static FILE *pw_fp;
 static struct passwd pw_entry;
 static char pw_line[PASSWD_LINEMAX];
-
-/* Split "s" at the next ':' (or NUL).
- *
- * Returns the start of the field; sets *s to point past the separator (or to
- * the trailing NUL). Replaces ':' with '\0' in place.
- */
-static char *next_field(char **sp)
-{
-    char *start = *sp;
-    char *p = start;
-
-    while (*p && *p != ':')
-        p++;
-    if (*p == ':') {
-        *p++ = '\0';
-    }
-    *sp = p;
-    return start;
-}
 
 void setpwent(void)
 {
@@ -64,62 +48,38 @@ void endpwent(void)
     }
 }
 
+/* Split one record in place into pw.
+ *
+ * Returns 0 for a record to skip: a name is the only required field.
+ */
+static int pw_parse(char *line, struct passwd *pw)
+{
+    pw->pw_name = _db_next_field(&line);
+    pw->pw_passwd = _db_next_field(&line);
+    pw->pw_uid = (uid_t) strtoul(_db_next_field(&line), NULL, 10);
+    pw->pw_gid = (gid_t) strtoul(_db_next_field(&line), NULL, 10);
+    pw->pw_gecos = _db_next_field(&line);
+    pw->pw_dir = _db_next_field(&line);
+    pw->pw_shell = _db_next_field(&line);
+
+    /* Fields not populated from /etc/passwd. */
+    pw->pw_age = NULL;
+    pw->pw_comment = NULL;
+    return pw->pw_name[0] != '\0';
+}
+
 struct passwd *getpwent(void)
 {
-    char *p, *line, *eol;
-
     if (!pw_fp) {
         setpwent();
         if (!pw_fp)
             return NULL;
     }
 
-    for (;;) {
-        if (!fgets(pw_line, sizeof(pw_line), pw_fp))
-            return NULL;
-
-        /* Strip trailing newline (and any \r before it) */
-        eol = pw_line + strlen(pw_line);
-        while (eol > pw_line && (eol[-1] == '\n' || eol[-1] == '\r'))
-            *--eol = '\0';
-
-        /* Skip blank lines and comments */
-        if (pw_line[0] == '\0' || pw_line[0] == '#')
-            continue;
-
-        /* If the line didn't fit in our buffer (no terminator before EOF and no
-         * \n stripped), refuse — partial fields would be worse than a missing
-         * entry.
-         */
-        if (eol == pw_line + sizeof(pw_line) - 1) {
-            errno = ERANGE;
-            return NULL;
-        }
-
-        line = pw_line;
-        pw_entry.pw_name = next_field(&line);
-        pw_entry.pw_passwd = next_field(&line);
-
-        p = next_field(&line);
-        pw_entry.pw_uid = (uid_t) strtoul(p, NULL, 10);
-
-        p = next_field(&line);
-        pw_entry.pw_gid = (gid_t) strtoul(p, NULL, 10);
-
-        pw_entry.pw_gecos = next_field(&line);
-        pw_entry.pw_dir = next_field(&line);
-        pw_entry.pw_shell = next_field(&line);
-
-        /* Fields not populated from /etc/passwd. */
-        pw_entry.pw_age = NULL;
-        pw_entry.pw_comment = NULL;
-
-        /* A name is the only required field — empty -> skip */
-        if (pw_entry.pw_name[0] == '\0')
-            continue;
-
-        return &pw_entry;
-    }
+    while (_db_read_record(pw_fp, pw_line, sizeof pw_line))
+        if (pw_parse(pw_line, &pw_entry))
+            return &pw_entry;
+    return NULL;
 }
 
 struct passwd *getpwnam(const char *name)
@@ -208,36 +168,10 @@ static int pw_lookup_r(const char *name,
     if (!fp)
         return (errno == ENOENT) ? 0 : errno;
 
-    while (fgets(line, sizeof line, fp)) {
+    while (_db_read_record(fp, line, sizeof line)) {
         struct passwd tmp;
-        char *cur = line, *p, *eol;
 
-        eol = line + strlen(line);
-        while (eol > line && (eol[-1] == '\n' || eol[-1] == '\r'))
-            *--eol = '\0';
-        if (eol == line + sizeof line - 1) {
-            /* Record longer than the scan buffer: drain the rest of the
-             * physical line so its tail is not parsed as a second record.
-             */
-            int c;
-            while ((c = fgetc(fp)) != '\n' && c != EOF)
-                ;
-            continue;
-        }
-        if (line[0] == '\0' || line[0] == '#')
-            continue;
-
-        tmp.pw_name = next_field(&cur);
-        tmp.pw_passwd = next_field(&cur);
-        p = next_field(&cur);
-        tmp.pw_uid = (uid_t) strtoul(p, NULL, 10);
-        p = next_field(&cur);
-        tmp.pw_gid = (gid_t) strtoul(p, NULL, 10);
-        tmp.pw_gecos = next_field(&cur);
-        tmp.pw_dir = next_field(&cur);
-        tmp.pw_shell = next_field(&cur);
-
-        if (tmp.pw_name[0] == '\0')
+        if (!pw_parse(line, &tmp))
             continue;
         if (by_name ? !strcmp(tmp.pw_name, name) : tmp.pw_uid == uid) {
             int rc = pw_pack(&tmp, pwd, buf, buflen);

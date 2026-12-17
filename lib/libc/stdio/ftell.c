@@ -19,18 +19,6 @@
 #define OFF_MAX LONG_MAX
 #endif
 
-long ftell(FILE *fp)
-{
-    off_t rv;
-
-    rv = ftello(fp);
-    if (rv > LONG_MAX) {
-        errno = EOVERFLOW;
-        return -1;
-    }
-    return rv;
-}
-
 off_t ftello(FILE *fp)
 {
     fpos_t rv;
@@ -47,6 +35,10 @@ off_t ftello(FILE *fp)
     }
     return rv;
 }
+
+/* off_t is long, so every position ftello() reports fits ftell(). */
+_Static_assert(sizeof(off_t) == sizeof(long), "LP64 only");
+long ftell(FILE *fp) __attribute__((alias("ftello")));
 
 int _ftello(FILE *fp, fpos_t *offset)
 {

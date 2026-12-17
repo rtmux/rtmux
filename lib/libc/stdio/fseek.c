@@ -23,10 +23,15 @@
 
 #define POS_ERR (-(fpos_t) 1)
 
+/* off_t is long, so fseek() and fseeko() share one range: fseek() is fseeko()
+ * and no position fits one but not the other.
+ */
+_Static_assert(sizeof(off_t) == sizeof(long), "LP64 only");
+
 /* Seek the given file to the given offset. "Whence' must be one of the three
  * SEEK_* macros.
  */
-static int _fseeko(FILE *fp, off_t offset, int whence, int ltest)
+static int _fseeko(FILE *fp, off_t offset, int whence)
 {
     fpos_t (*seekfn)(void *, fpos_t, int);
     fpos_t target, curoff, ret;
@@ -57,10 +62,6 @@ static int _fseeko(FILE *fp, off_t offset, int whence, int ltest)
         offset += curoff;
         if (offset < 0) {
             errno = EINVAL;
-            return -1;
-        }
-        if (ltest && offset > LONG_MAX) {
-            errno = EOVERFLOW;
             return -1;
         }
         whence = SEEK_SET;
@@ -94,11 +95,11 @@ static int _fseeko(FILE *fp, off_t offset, int whence, int ltest)
         goto dumb;
     if ((fp->_flags & __SOPT) == 0) {
         if (seekfn != __sseek || fp->_file < 0 || fstat(fp->_file, &st) ||
-            (st.st_mode & S_IFMT) != S_IFREG) {
+            (st.st_mode & S_IFMT) != S_IFREG ||
+            !(fp->_blksize = __sblksize(&st))) {
             fp->_flags |= __SNPT;
             goto dumb;
         }
-        fp->_blksize = (int) st.st_blksize;
         fp->_flags |= __SOPT;
     }
 
@@ -117,10 +118,6 @@ static int _fseeko(FILE *fp, off_t offset, int whence, int ltest)
         target = st.st_size + offset;
         if ((off_t) target < 0) {
             errno = EINVAL;
-            return -1;
-        }
-        if (ltest && (off_t) target > LONG_MAX) {
-            errno = EOVERFLOW;
             return -1;
         }
     }
@@ -186,11 +183,6 @@ static int _fseeko(FILE *fp, off_t offset, int whence, int ltest)
 dumb:
     if (__sflush(fp) || (ret = _sseek(fp, (fpos_t) offset, whence)) == POS_ERR)
         return -1;
-    if (ltest && ret > LONG_MAX) {
-        fp->_flags |= __SERR;
-        errno = EOVERFLOW;
-        return -1;
-    }
     /* success: clear EOF indicator and discard ungetc() data */
     if (HASUB(fp))
         FREEUB(fp);
@@ -198,22 +190,6 @@ dumb:
     fp->_r = 0;
     fp->_flags &= (unsigned short) ~__SEOF;
     return 0;
-}
-
-int fseek(FILE *fp, long offset, int whence)
-{
-    int ret;
-    int serrno = errno;
-
-    if (!__sdidinit)
-        __sdidinit = 1;
-
-    FLOCKFILE(fp);
-    ret = _fseeko(fp, (off_t) offset, whence, 1);
-    FUNLOCKFILE(fp);
-    if (ret == 0)
-        errno = serrno;
-    return ret;
 }
 
 int fseeko(FILE *fp, off_t offset, int whence)
@@ -225,12 +201,14 @@ int fseeko(FILE *fp, off_t offset, int whence)
         __sdidinit = 1;
 
     FLOCKFILE(fp);
-    ret = _fseeko(fp, offset, whence, 0);
+    ret = _fseeko(fp, offset, whence);
     FUNLOCKFILE(fp);
     if (ret == 0)
         errno = serrno;
     return ret;
 }
+
+int fseek(FILE *fp, long offset, int whence) __attribute__((alias("fseeko")));
 
 void rewind(FILE *fp)
 {
@@ -238,7 +216,7 @@ void rewind(FILE *fp)
     if (!__sdidinit)
         __sdidinit = 1;
     FLOCKFILE(fp);
-    int rc = _fseeko(fp, 0, SEEK_SET, 0);
+    int rc = _fseeko(fp, 0, SEEK_SET);
     fp->_flags &= (unsigned short) ~__SERR;
     FUNLOCKFILE(fp);
     if (rc == 0)

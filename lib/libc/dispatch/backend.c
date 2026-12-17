@@ -27,6 +27,27 @@
     (sizeof(struct _io_connect_link_reply) + \
      sizeof(struct _io_connect_entry) * SYMLOOP_MAX + PATH_MAX + 1)
 
+/* Route the I/O message range and the I/O service notifications to the handler.
+ */
+static int ioserv_route_messages(dispatch_t *dpp)
+{
+    message_attr_t msg_attr = {.flags = MSG_FLAG_TYPE_IOSERV};
+
+    if (message_attach(dpp, &msg_attr, _IO_BASE, _IO_MAX, _ioserv_msg_handler,
+                       NULL) == -1)
+        return -1;
+    msg_attr.flags |= MSG_FLAG_TYPE_NOTIFICATION;
+    if (message_attach(dpp, &msg_attr, _NOTIFICATION_CODE_DISCONNECT,
+                       _NOTIFICATION_CODE_DISCONNECT, _ioserv_msg_handler,
+                       NULL) == -1)
+        return -1;
+    if (message_attach(dpp, &msg_attr, _NOTIFICATION_CODE_UNBLOCK,
+                       _NOTIFICATION_CODE_UNBLOCK, _ioserv_msg_handler,
+                       NULL) == -1)
+        return -1;
+    return 0;
+}
+
 int ioserv_backend_attach(dispatch_t *dpp,
                           ioserv_attr_t *attr,
                           const char *path,
@@ -45,8 +66,6 @@ int ioserv_backend_attach(dispatch_t *dpp,
     }
 
     if (!_DPP(dpp)->ioserv_ctrl) {
-        message_attr_t msg_attr;
-
         if (!(ctrl = malloc(sizeof *ctrl))) {
             errno = ENOMEM;
             return -1;
@@ -55,47 +74,35 @@ int ioserv_backend_attach(dispatch_t *dpp,
 
         if ((rc = pthread_mutex_init(&ctrl->mutex, 0)) != EOK) {
             free(ctrl);
-            ;
             errno = rc;
             return -1;
         }
 
-        memset(&msg_attr, 0, sizeof msg_attr);
-        msg_attr.flags = MSG_FLAG_TYPE_IOSERV;
-
         ctrl->nparts_max = max_uint(attr->nparts_max, 1u);
         ctrl->msg_max_size = (unsigned) max_size(
             attr->msg_max_size, max_size(MSG_MAX_SIZE, sizeof(ioserv_msg_t)));
-
         ctrl->context_size =
-            (unsigned) (sizeof(ioserv_context_t) +
-                        ctrl->nparts_max *
-                            sizeof(((ioserv_context_t *) 0)->iov[0]) +
-                        ctrl->msg_max_size);
+            _dispatch_context_size(ctrl->nparts_max, ctrl->msg_max_size);
 
         if (_dispatch_attach(dpp, ctrl, DISPATCH_IOSERV) == -1) {
             pthread_mutex_destroy(&ctrl->mutex);
             free(ctrl);
             return -1;
         }
-        /* Attach message type as well */
-        if (message_attach(dpp, &msg_attr, _IO_BASE, _IO_MAX,
-                           _ioserv_msg_handler, NULL) == -1) {
-            return -1;
-        }
 
-        msg_attr.flags |= MSG_FLAG_TYPE_NOTIFICATION;
+        /* A failure undoes the routes and the control block, so that a later
+         * attach sets them up again rather than find the service half routed.
+         * What _dispatch_attach() set on dpp (block type, channel, context
+         * sizes) stays: a later attach finds it and reuses it.
+         */
+        if (ioserv_route_messages(dpp) == -1) {
+            int err = errno;
 
-        /* Attach I/O service notification types. */
-        if (message_attach(dpp, &msg_attr, _NOTIFICATION_CODE_DISCONNECT,
-                           _NOTIFICATION_CODE_DISCONNECT, _ioserv_msg_handler,
-                           NULL) == -1) {
-            return -1;
-        }
-
-        if (message_attach(dpp, &msg_attr, _NOTIFICATION_CODE_UNBLOCK,
-                           _NOTIFICATION_CODE_UNBLOCK, _ioserv_msg_handler,
-                           NULL) == -1) {
+            _message_detach_func(dpp, _ioserv_msg_handler);
+            dpp->ioserv_ctrl = NULL;
+            pthread_mutex_destroy(&ctrl->mutex);
+            free(ctrl);
+            errno = err;
             return -1;
         }
 
@@ -110,10 +117,7 @@ int ioserv_backend_attach(dispatch_t *dpp,
             max_size(attr->msg_max_size,
                      max_size(MSG_MAX_SIZE, sizeof(ioserv_msg_t))));
 
-        newcsize =
-            (unsigned) (sizeof(ioserv_context_t) +
-                        newiov * sizeof(((ioserv_context_t *) 0)->iov[0]) +
-                        newsize);
+        newcsize = _dispatch_context_size(newiov, newsize);
 
         if ((dpp->flags & _DISPATCH_CONTEXT_ALLOCED) &&
             (newcsize > ctrl->context_size || newsize > ctrl->msg_max_size)) {
@@ -152,10 +156,14 @@ int ioserv_backend_attach(dispatch_t *dpp,
         if ((linkl->link_id = namespace_link(
                  path, 0, 0, _DPP(dpp)->chid, (unsigned) linkl->id, file_type,
                  flags & (unsigned) IOSERV_FLAG_MASK)) == -1) {
+            int err = errno;
+
             if (linkl->flags & _IOSERV_LINK_OTHERFUNC) {
+                ctrl->other_func = NULL;
                 dpp->other_func = NULL;
             }
             _ioserv_link_free(linkl->id, IOSERV_DETACH_ALL);
+            errno = err;
             return -1;
         }
         linkl->flags &= ~(unsigned) _IOSERV_LINK_HALFOPEN;

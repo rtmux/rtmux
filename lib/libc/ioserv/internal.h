@@ -126,6 +126,7 @@ extern __hidden _ioserv_func_t _ioserv_io_func(const ioserv_ops_t *funcs,
 extern __hidden int _ioserv_io_handler(ioserv_context_t *ctp,
                                        ioserv_msg_t *msg,
                                        struct binding *binding);
+extern __hidden int _ioserv_msg_fits(const ioserv_msg_t *msg, size_t room);
 extern __hidden struct link *_ioserv_link_alloc(void);
 extern __hidden int _ioserv_link_free(int id, unsigned flags);
 

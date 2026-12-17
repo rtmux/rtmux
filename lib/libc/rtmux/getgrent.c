@@ -4,13 +4,14 @@
  *
  * /etc/group parser.
  *
- * Implements: setgrent, getgrent, endgrent, getgrnam, getgrgid
+ * Implements: setgrent, getgrent, endgrent, getgrnam, getgrgid, getgrnam_r,
+ * getgrgid_r
  *
  * Format (POSIX, one record per line): name:passwd:gid:user1,user2,...
  *
  * The members list is split in place; gr_mem points into a static pointer array
- * that gets rebuilt on every call. Same trade-offs as getpwent: not
- * thread-safe; reentrant variants TBD.
+ * that gets rebuilt on every call. Same trade-offs as getpwent: the
+ * non-reentrant calls are not thread-safe; the _r variants are.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -22,6 +23,8 @@
 #include <errno.h>
 #include <stdint.h>
 
+#include "dbfile.h"
+
 #define GROUP_PATH "/etc/group"
 #define GROUP_LINEMAX 512
 #define GROUP_MAXMEMBERS 64 /* members per group */
@@ -30,19 +33,6 @@ static FILE *gr_fp;
 static struct group gr_entry;
 static char gr_line[GROUP_LINEMAX];
 static char *gr_members[GROUP_MAXMEMBERS + 1]; /* +1 for NULL terminator */
-
-static char *next_field(char **sp)
-{
-    char *start = *sp;
-    char *p = start;
-
-    while (*p && *p != ':')
-        p++;
-    if (*p == ':')
-        *p++ = '\0';
-    *sp = p;
-    return start;
-}
 
 void setgrent(void)
 {
@@ -62,10 +52,46 @@ void endgrent(void)
     }
 }
 
+/* Split the name, password and gid fields of the record at *cur in place into
+ * gr, leaving *cur at the member list.
+ *
+ * Returns 0 for a record to skip: a name is the only required field.
+ */
+static int gr_parse(char **cur, struct group *gr)
+{
+    gr->gr_name = _db_next_field(cur);
+    gr->gr_passwd = _db_next_field(cur);
+    gr->gr_gid = (gid_t) strtoul(_db_next_field(cur), NULL, 10);
+    return gr->gr_name[0] != '\0';
+}
+
+/* Split the comma-separated member list in place into mem[*nmem]. ERANGE when
+ * it holds more than GROUP_MAXMEMBERS names.
+ */
+static int gr_members_split(char *members, char **mem, size_t *nmem)
+{
+    char *q;
+
+    *nmem = 0;
+    if (!*members)
+        return 0;
+    mem[(*nmem)++] = members;
+    for (q = members; *q; q++) {
+        if (*q != ',')
+            continue;
+        *q = '\0';
+        if (*nmem >= GROUP_MAXMEMBERS)
+            return ERANGE;
+        mem[(*nmem)++] = q + 1;
+    }
+    return 0;
+}
+
 struct group *getgrent(void)
 {
-    char *p, *line, *eol, *members;
+    char *line;
     size_t nmem;
+    int err;
 
     if (!gr_fp) {
         setgrent();
@@ -73,56 +99,20 @@ struct group *getgrent(void)
             return NULL;
     }
 
-    for (;;) {
-        if (!fgets(gr_line, sizeof(gr_line), gr_fp))
-            return NULL;
-
-        eol = gr_line + strlen(gr_line);
-        while (eol > gr_line && (eol[-1] == '\n' || eol[-1] == '\r'))
-            *--eol = '\0';
-
-        if (gr_line[0] == '\0' || gr_line[0] == '#')
-            continue;
-
-        if (eol == gr_line + sizeof(gr_line) - 1) {
-            errno = ERANGE;
-            return NULL;
-        }
-
+    while (_db_read_record(gr_fp, gr_line, sizeof gr_line)) {
         line = gr_line;
-        gr_entry.gr_name = next_field(&line);
-        gr_entry.gr_passwd = next_field(&line);
-
-        p = next_field(&line);
-        gr_entry.gr_gid = (gid_t) strtoul(p, NULL, 10);
-
-        /* Members: comma-separated.  Split in place. */
-        members = next_field(&line);
-        nmem = 0;
-        if (*members) {
-            char *m = members;
-            char *q;
-
-            gr_members[nmem++] = m;
-            for (q = m; *q; q++) {
-                if (*q == ',') {
-                    *q = '\0';
-                    if (nmem >= GROUP_MAXMEMBERS) {
-                        errno = ERANGE;
-                        return NULL;
-                    }
-                    gr_members[nmem++] = q + 1;
-                }
-            }
+        if (!gr_parse(&line, &gr_entry))
+            continue;
+        if ((err =
+                 gr_members_split(_db_next_field(&line), gr_members, &nmem))) {
+            errno = err;
+            return NULL;
         }
         gr_members[nmem] = NULL;
         gr_entry.gr_mem = gr_members;
-
-        if (gr_entry.gr_name[0] == '\0')
-            continue;
-
         return &gr_entry;
     }
+    return NULL;
 }
 
 struct group *getgrnam(const char *name)
@@ -222,54 +212,20 @@ static int gr_lookup_r(const char *name,
     if (!fp)
         return (errno == ENOENT) ? 0 : errno;
 
-    while (fgets(line, sizeof line, fp)) {
+    while (_db_read_record(fp, line, sizeof line)) {
         struct group tmp;
-        char *cur = line, *p, *eol, *members;
-        size_t nmem = 0;
+        char *cur = line;
+        size_t nmem;
+        int rc;
 
-        eol = line + strlen(line);
-        while (eol > line && (eol[-1] == '\n' || eol[-1] == '\r'))
-            *--eol = '\0';
-        if (eol == line + sizeof line - 1) {
-            /* Record longer than the scan buffer: drain the rest of the
-             * physical line so its tail is not parsed as a second record.
-             */
-            int c;
-            while ((c = fgetc(fp)) != '\n' && c != EOF)
-                ;
-            continue;
-        }
-        if (line[0] == '\0' || line[0] == '#')
-            continue;
-
-        tmp.gr_name = next_field(&cur);
-        tmp.gr_passwd = next_field(&cur);
-        p = next_field(&cur);
-        tmp.gr_gid = (gid_t) strtoul(p, NULL, 10);
-
-        if (tmp.gr_name[0] == '\0')
+        if (!gr_parse(&cur, &tmp))
             continue;
         if (by_name ? strcmp(tmp.gr_name, name) != 0 : tmp.gr_gid != gid)
             continue;
 
-        members = next_field(&cur);
-        if (*members) {
-            char *m = members, *q;
-
-            mem[nmem++] = m;
-            for (q = m; *q; q++) {
-                if (*q == ',') {
-                    *q = '\0';
-                    if (nmem >= GROUP_MAXMEMBERS) {
-                        fclose(fp);
-                        return ERANGE; /* too many members to represent */
-                    }
-                    mem[nmem++] = q + 1;
-                }
-            }
-        }
-
-        int rc = gr_pack(&tmp, mem, nmem, grp, buf, buflen);
+        rc = gr_members_split(_db_next_field(&cur), mem, &nmem);
+        if (rc == 0)
+            rc = gr_pack(&tmp, mem, nmem, grp, buf, buflen);
         fclose(fp);
         if (rc == 0)
             *result = grp;

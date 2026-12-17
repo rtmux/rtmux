@@ -50,6 +50,7 @@ int thread_pool_start(void *tp)
 {
     thread_pool_t *pool = tp;
     struct _pool_properties *props;
+    int rc;
 
     /* normalize values to be reasonably sane */
     thread_pool_attr_normalize(&pool->pool_attr);
@@ -60,11 +61,15 @@ int thread_pool_start(void *tp)
     props->newthreads++;
     if (pool->flags & POOL_FLAG_RESERVE)
         props->reserved_threads++;
-    if (pthread_create(0, pool->pool_attr.attr, _thread_pool_context_thread,
-                       pool) != EOK) {
+    rc = pthread_create(0, pool->pool_attr.attr, _thread_pool_context_thread,
+                        pool);
+    if (rc != EOK) {
         /* we do not need to lock here, since we are alone now */
         pool->created--;
         props->newthreads--;
+        if (pool->flags & POOL_FLAG_RESERVE)
+            props->reserved_threads--;
+        errno = rc; /* pthread_create() reports, rather than sets, errno */
         return -1;
     }
 

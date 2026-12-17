@@ -24,8 +24,6 @@ int __swbuf(int c, FILE *fp)
     }
     c = (unsigned char) c;
 
-    ORIENT(fp, -1);
-
     n = (int) (fp->_p - fp->_bf._base);
     if (n >= fp->_bf._size) {
         if (__fflush(fp) != 0)

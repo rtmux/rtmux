@@ -6,7 +6,6 @@
  */
 
 #include <stdlib.h>
-#include <minmax.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <string.h>
@@ -26,8 +25,9 @@ ssize_t readlink(const char *path, char *buf, size_t bufsize)
         struct _io_connect_link_reply r;
         char path[PATH_MAX + 1];
     } msg;
+    const char *nul;
+    size_t room, len;
     int fd;
-    ssize_t len;
 
     if ((fd = _connect(RTMUX_SIDE_CHANNEL, path, S_IFLNK, O_NOCTTY, 0,
                        _IO_CONNECT_READLINK, 0, 0, 0, 0, 0, 0, sizeof msg, &msg,
@@ -36,20 +36,30 @@ ssize_t readlink(const char *path, char *buf, size_t bufsize)
     }
     __connect_detach((uint64_t) fd);
 
-    if (msg.r.path_len == 0)
-        msg.r.path_len = (uint16_t) strlen(msg.path);
-    if (msg.r.path_len > PATH_MAX) {
+    /* path_len is the service's count of target bytes: some count a terminating
+     * NUL and some do not, and zero means it sent a string alone. The target is
+     * the bytes before any NUL in that count, which readlink() returns without
+     * a NUL of its own. The scan stays within the reply buffer whatever the
+     * service claims.
+     */
+    room = msg.r.path_len ? msg.r.path_len : sizeof msg.path;
+    if (room > sizeof msg.path) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    nul = memchr(msg.path, '\0', room);
+    len = nul ? (size_t) (nul - msg.path) : room;
+    if (len > PATH_MAX) {
         errno = ENAMETOOLONG;
         return -1;
     }
 
-    len = (ssize_t) min((size_t) msg.r.path_len, bufsize);
-    memcpy(buf, msg.path, (size_t) len);
-
-    if (msg.r.path_len < bufsize)
-        buf[msg.r.path_len] = '\0';
-
-    return len;
+    if (len > bufsize)
+        len = bufsize;
+    memcpy(buf, msg.path, len);
+    if (len < bufsize)
+        buf[len] = '\0';
+    return (ssize_t) len;
 }
 
 ssize_t readlinkat(int dirfd, const char *path, char *buf, size_t bufsize)

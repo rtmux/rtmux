@@ -57,13 +57,12 @@ unsigned __swhatbuf(FILE *fp, size_t *bufsize, int *couldbetty)
     }
 
     *couldbetty = (st.st_mode & S_IFMT) == S_IFCHR;
-    if (st.st_blksize <= 0) {
+    if (!(fp->_blksize = __sblksize(&st))) {
         *bufsize = BUFSIZ;
         return __SNPT;
     }
 
-    *bufsize = st.st_blksize;
-    fp->_blksize = (int) st.st_blksize;
+    *bufsize = (size_t) fp->_blksize;
     return ((st.st_mode & S_IFMT) == S_IFREG && fp->_seek == __sseek ? __SOPT
                                                                      : __SNPT);
 }
