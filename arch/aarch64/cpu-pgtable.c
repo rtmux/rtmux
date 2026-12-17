@@ -176,25 +176,15 @@ void kernel_guard_page(uintptr_t va)
 {
     uint64_t root;
     __asm__ volatile("mrs %0,ttbr1_el1" : "=r"(root));
-    pagetable_t table = PHYS_TO_PTR(root & 0x0000fffffffff000UL);
-    for (int level = 2; level > 0; level--) {
-        pte_t *p = &table[PX(level, va)];
-        if (cpu_pte_leaf(*p, level)) {
-            if (level != 1)
-                crash("unexpected kernel block size");
-            pagetable_t leaf = _scalloc_page();
-            if (!leaf)
-                crash("guard page allocation");
-            pte_t old = *p;
-            for (unsigned j = 0; j < 512; j++)
-                leaf[j] = (PTE2PA(old) + j * 4096) |
-                          (old & ~0x0000fffffffff000UL) | 2;
-            *p = 0;
-            cpu_tlb_flush();
-            *p = PTR_TO_PHYS(leaf) | 3;
-        }
-        table = PHYS_TO_PTR(PTE2PA(*p));
+    pagetable_t table = PHYS_TO_PTR(PTE2PA(root));
+    int err;
+    pte_t *slot = pte_walk_walk_slot(table, va, NULL, &err);
+
+    if (!slot) {
+        if (err == ENOENT)
+            return; /* Already unmapped. */
+        crash("unexpected kernel block");
     }
-    table[PX(0, va)] = 0;
+    *slot = 0;
     cpu_tlb_flush();
 }
