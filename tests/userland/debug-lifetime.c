@@ -916,6 +916,7 @@ static int wait_report(pid_t pid, int options, int ms)
 struct stop_request {
     int fd;
     atomic_int go;
+    atomic_bool released;
 };
 
 static void *stop_requester(void *raw)
@@ -925,8 +926,13 @@ static void *stop_requester(void *raw)
 
     while (!atomic_load(&r->go))
         sleep_ms(1);
-    if (atomic_load(&r->go) > 0)
-        (void) devctl(r->fd, DEVCTL_PROC_STOP, &st, sizeof st, NULL);
+    if (atomic_load(&r->go) > 0) {
+        int rc = devctl(r->fd, DEVCTL_PROC_STOP, &st, sizeof st, NULL);
+
+        if (atomic_exchange(&r->released, true))
+            (void) close(r->fd);
+        return (void *) (intptr_t) rc;
+    }
     return NULL;
 }
 
@@ -1413,7 +1419,9 @@ static void detach_job_stopped_case(void)
 {
     const char *name = "detach from a job-control stopped target";
     struct child t = {.pid = -1, .in = -1, .out = -1};
-    pthread_t worker;
+    static struct stop_request req;
+    pthread_t worker, requester;
+    void *result;
     char byte = 0, command = 'C';
     char detail[128] = "fixture failed";
     bool ok = false;
@@ -1431,7 +1439,24 @@ static void detach_job_stopped_case(void)
     /* Let the system thread handle SIGSTOP before the debugger stops it. */
     int report = wait_report(t.pid, WUNTRACED, STOP_LAND_MS);
 
-    if (report == -1 || !WIFSTOPPED(report) || !debugger_stop(fd))
+    if (report == -1 || !WIFSTOPPED(report))
+        goto out;
+    req = (struct stop_request) {.fd = fd, .go = 1};
+    if (pthread_create(&requester, NULL, stop_requester, &req) != 0)
+        goto out;
+    uint64_t ns = (uint64_t) STOP_LAND_MS * 1000000;
+
+    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_JOIN, NULL, &ns, NULL) ==
+            -1 ||
+        pthread_join(requester, &result) != 0) {
+        /* The requester may still need fd. The last user closes it. */
+        if (!atomic_exchange(&req.released, true))
+            fd = -1;
+        (void) pthread_detach(requester);
+        snprintf(detail, sizeof detail, "debugger stop did not finish");
+        goto out;
+    }
+    if ((intptr_t) result != EOK)
         goto out;
     unsigned long before = atomic_load(laps);
 
@@ -1449,9 +1474,9 @@ static void detach_job_stopped_case(void)
              "quiet %d, worker laps %lu, answer after SIGCONT %d", quiet,
              moved, byte);
 out:
+    child_close(&t);
     if (fd >= 0)
         (void) close(fd);
-    child_close(&t);
     if (laps)
         (void) munmap(laps, __PAGESIZE);
     (void) shm_unlink(path);
