@@ -3634,7 +3634,7 @@ static void rdecl thread_stop_clear_locked(thread_t *thp)
  */
 void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags)
 {
-    unsigned stops = RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_COREDUMP;
+    unsigned stops = RTMUX_FLG_PROC_COREDUMP;
 
     kspinlock_lock(&thread_stop_slock);
 
@@ -3648,7 +3648,12 @@ void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags)
         if (flags & RTMUX_FLG_THR_THREADS_HOLD)
             ITF_CLR(thp, RTMUX_ITF_HOLD_OWNER);
         atomic_clr(&thp->flags, flags);
-        if (!(thp->flags & (RTMUX_FLG_THR_FROZEN | RTMUX_FLG_THR_THREADS_HOLD)))
+
+        /* A debugger stop can interrupt THREADS_CONT. Drop the hold, but leave
+         * the stop for the debugger to release.
+         */
+        if (!(prp->flags & RTMUX_FLG_PROC_DEBUG_STOPPED) &&
+            !(thp->flags & (RTMUX_FLG_THR_FROZEN | RTMUX_FLG_THR_THREADS_HOLD)))
             thread_stop_clear_locked(thp);
     }
     kspinlock_unlock(&thread_stop_slock);
