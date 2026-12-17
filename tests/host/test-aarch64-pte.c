@@ -95,6 +95,8 @@ static void permissions(void)
     uint64_t pa = 0x20000000, dirty;
     pte_t rw = aarch64_page_attrs(PTE_R | PTE_W | PTE_U);
     pte_t tracked = rw | PTE_SW_TRK | PTE_SW_WRITE | (1UL << 7);
+    pte_t none =
+        (aarch64_page_attrs(PTE_U) & ~PTE_V) | PTE_SW_NONE | PTE_SW_TRK;
     int changed = 0, level = -1;
     pte_t e, *p;
 
@@ -104,12 +106,13 @@ static void permissions(void)
     CHECK(changed == PTE_CHANGED_FILLED);
     p = pte_walk_lookup_leaf(root, va, &level, &e);
     CHECK(p && level == 0 && PTE2PA(e) == 0x20000000);
+    CHECK(pte_walk_is_user_page(e));
     CHECK((cpu_pte_prot(e) & (PTE_R | PTE_W | PTE_U)) ==
           (PTE_R | PTE_W | PTE_U));
     CHECK(!(cpu_pte_prot(e) & PTE_X));
     /* The first-store fault records the store and allows subsequent writes. */
     *p = (*p | PTE_D) & ~(1UL << 7);
-    change(root, PTE_OP_PROT, va, (tracked & ~PTE_V));
+    change(root, PTE_OP_PROT, va, none);
     CHECK(!pte_walk_lookup_leaf(root, va, NULL, NULL));
     pte_walk_peek_pages(root, va, va + PGSIZE, &dirty);
     CHECK(dirty == 1);
@@ -119,6 +122,12 @@ static void permissions(void)
     CHECK(dirty == 1 && !(*p & PTE_D) && (*p & (1UL << 7)));
     CHECK(!pte_walk_clean_pages(root, va, va + PGSIZE, &dirty));
     CHECK(dirty == 0);
+    /* A direct-map store may still need marking after mprotect(PROT_NONE). */
+    change(root, PTE_OP_PROT, va, none);
+    CHECK(pte_walk_track_slot(root, va, &e) == p);
+    CHECK(pte_walk_is_user_page(e));
+    CHECK(!pte_walk_is_user_page(e & ~PTE_SW_NONE));
+    CHECK(!pte_walk_is_user_page(e & ~(1UL << 6)));
     /* An untracked read-only mapping must not acquire logical write access. */
     change(root, PTE_OP_PROT, va, aarch64_page_attrs(PTE_R | PTE_U));
     CHECK(!(cpu_pte_prot(*p) & PTE_W));
