@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/poll.h>
 #include <sys/procfs.h>
 #include <sys/debug.h>
@@ -94,13 +95,14 @@ static void *edge_worker(void *raw)
  * second thread advances ('1' or '0'), 'H' and 'U' hold and continue it with
  * thread_ctl ('1' on success). A stopped fixture does not answer.
  */
-int debug_edge_child(void)
+int debug_edge_child(const char *name)
 {
-    static atomic_ulong laps;
+    static atomic_ulong local;
+    atomic_ulong *laps = name ? test_shm_page(name, 0) : &local;
     pthread_t worker;
     char byte = TARGET_READY, tid;
 
-    if (pthread_create(&worker, NULL, edge_worker, &laps) != 0)
+    if (!laps || pthread_create(&worker, NULL, edge_worker, laps) != 0)
         return 1;
     tid = (char) worker;
     if (write(STDOUT_FILENO, &byte, 1) != 1 ||
@@ -108,10 +110,10 @@ int debug_edge_child(void)
         return 1;
     while (read(STDIN_FILENO, &byte, 1) == 1) {
         if (byte == 'C') {
-            unsigned long from = atomic_load(&laps);
+            unsigned long from = atomic_load(laps);
 
             sleep_ms(50);
-            byte = atomic_load(&laps) != from ? '1' : '0';
+            byte = atomic_load(laps) != from ? '1' : '0';
         } else
             byte = thread_ctl(byte == 'H' ? RTMUX_TCTL_ONE_THREAD_HOLD
                                           : RTMUX_TCTL_ONE_THREAD_CONT,
@@ -1373,9 +1375,9 @@ static char edge_ask(const struct child *c, char command, int ms)
     return byte;
 }
 
-static bool edge_spawn(struct child *c, pthread_t *worker)
+static bool edge_spawn_laps(struct child *c, pthread_t *worker, char *name)
 {
-    char *argv[] = {"syscall_testing", "--debug-edge-target", NULL};
+    char *argv[] = {"syscall_testing", "--debug-edge-target", name, NULL};
     char byte = 0, tid = 0;
 
     if (!spawn_child(c, argv) || !read_byte(c->out, &byte, 5000) ||
@@ -1383,6 +1385,11 @@ static bool edge_spawn(struct child *c, pthread_t *worker)
         return false;
     *worker = (pthread_t) (unsigned char) tid;
     return edge_ask(c, 'C', 5000) == '1';
+}
+
+static bool edge_spawn(struct child *c, pthread_t *worker)
+{
+    return edge_spawn_laps(c, worker, NULL);
 }
 
 static bool debugger_stop(int fd)
@@ -1411,30 +1418,44 @@ static void detach_job_stopped_case(void)
     char detail[128] = "fixture failed";
     bool ok = false;
     int fd = -1, quiet = -1;
+    char path[48];
 
+    snprintf(path, sizeof path, "/debug-laps-%d", (int) getpid());
+    atomic_ulong *laps = test_shm_page(path, 1);
+
+    if (!laps)
+        goto out;
+    atomic_init(laps, 0);
     /* Let the system thread handle SIGSTOP before the debugger stops it. */
-    if (!edge_spawn(&t, &worker) || (fd = attach(t.pid)) < 0 ||
-        kill(t.pid, SIGSTOP) != 0)
+    if (!edge_spawn_laps(&t, &worker, path) || !atomic_load(laps) ||
+        (fd = attach(t.pid)) < 0 || kill(t.pid, SIGSTOP) != 0)
         goto out;
     int report = wait_report(t.pid, WUNTRACED, STOP_LAND_MS);
 
     if (report == -1 || !WIFSTOPPED(report) || !debugger_stop(fd))
         goto out;
+    unsigned long before = atomic_load(laps);
+
     (void) close(fd);
     fd = -1;
     if (write(t.in, &command, 1) != 1)
         goto out;
     quiet = !read_byte(t.out, &byte, EDGE_QUIET_MS);
+    unsigned long moved = atomic_load(laps) - before;
+
     if (kill(t.pid, SIGCONT) != 0)
         goto out;
-    ok = quiet && read_byte(t.out, &byte, 5000) && byte == '1';
+    ok = read_byte(t.out, &byte, 5000) && byte == '1' && quiet && !moved;
     snprintf(detail, sizeof detail,
-             "stopped after the detach %d, answer after SIGCONT %d", quiet,
-             byte);
+             "quiet %d, worker laps %lu, answer after SIGCONT %d", quiet,
+             moved, byte);
 out:
     if (fd >= 0)
         (void) close(fd);
     child_close(&t);
+    if (laps)
+        (void) munmap(laps, __PAGESIZE);
+    (void) shm_unlink(path);
     check(ok, name, detail);
 }
 
