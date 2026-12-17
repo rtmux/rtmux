@@ -803,19 +803,8 @@ static int reaped_clean(pid_t pid)
 
 static pid_t waitpid_bounded(pid_t pid, int *status)
 {
-    uint64_t ns = (uint64_t) ACK_TIMEOUT_MS * 1000000;
-    pid_t got;
-    int saved;
-
-    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_SEND | RTMUX_TIMEOUT_REPLY,
-                        NULL, &ns, NULL) == -1)
-        return -1;
-    got = waitpid(pid, status, 0);
-    saved = errno;
-    if (__timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL) == -1)
-        test_fail("waitpid fixture", "could not clear timeout");
-    errno = saved;
-    return got;
+    errno = ETIMEDOUT;
+    return test_waitpid_ms(pid, status, ACK_TIMEOUT_MS) ? pid : -1;
 }
 
 /* A bounded wait failed. Reap the helper before checking the process count. */
