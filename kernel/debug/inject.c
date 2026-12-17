@@ -72,15 +72,18 @@ static inline bool inject_op_is_status(unsigned op)
 
 atomic_ullong inject_spin_state;
 
-static atomic_int exit_pid;
+static atomic_int exit_pid; /* 0 idle, positive pid armed, -1 busy */
 static atomic_int exit_deferred_pid;
 static thread_t *_Atomic exit_held;
 
 /* Hold the exiting main thread as a transfer would. Both real teardown passes
  * must leave it on roottask's reply queue. Release the claim when the second
  * pass defers, delivering the wake the first pass left to the claimer. No real
- * transfer is performed. The claim keeps the thread alive across teardown
- * retries; exit_held keeps its owner until a later pass takes it.
+ * transfer is performed.
+ *
+ * This is the one exception to reply_client_claim's one-entry bound. Other
+ * claimers restart until the second pass calls inject_exit_take. If it never
+ * does, the claim stays held and defer-exit returns -EBUSY until reboot.
  */
 void inject_exit_hold(process_t *prp)
 {
@@ -90,7 +93,7 @@ void inject_exit_hold(process_t *prp)
     channel_t *chp;
     int held = 0;
 
-    if (!atomic_compare_exchange_strong(&exit_pid, &pid, 0))
+    if (!atomic_compare_exchange_strong(&exit_pid, &pid, -1))
         return;
     kspinlock_lock(&prp->vec_slock);
     thp = vector_lookup2(&prp->threads, 0);
@@ -121,6 +124,7 @@ void inject_exit_hold(process_t *prp)
         return;
 missed:
     atomic_store(&exit_deferred_pid, -pid);
+    atomic_store(&exit_pid, 0);
 }
 
 void inject_exit_take(thread_t *thp, channel_t *chp)
@@ -136,6 +140,7 @@ void inject_exit_take(thread_t *thp, channel_t *chp)
         atomic_store(&exit_deferred_pid, thp->process->pid);
     kspinlock_unlock(&chp->lock);
     msg_claim_release(chp, thp);
+    atomic_store(&exit_pid, 0);
 }
 
 /* How long an injected SchedSet failure holds the caller (us), other harts
@@ -3791,12 +3796,15 @@ void kext_debug_inject(void *data)
         ret = (int) __atomic_load_n(&act->process->num_active_threads,
                                     __ATOMIC_ACQUIRE);
         if (ret == 1) {
-            if (atomic_load(&exit_held)) {
+            int idle = 0;
+
+            if (atomic_load(&exit_held) ||
+                !atomic_compare_exchange_strong(&exit_pid, &idle,
+                                                act->process->pid)) {
                 ret = -EBUSY;
                 break;
             }
             atomic_store(&exit_deferred_pid, 0);
-            atomic_store(&exit_pid, act->process->pid);
         }
 #else
         ret = -ENOTSUP;

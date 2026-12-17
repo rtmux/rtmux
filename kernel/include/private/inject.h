@@ -855,11 +855,12 @@ enum inject_site {
     INJECT_SITE_SS_RESTORE_DONE
 };
 
-/* DEFER_EXIT: retire the caller's siblings and return the active thread count
- * (requires SMP_MSGOPT, otherwise -ENOTSUP). At 1, arm a hold of its exit
- * request across both teardown passes. EXIT_STATUS(pid): 1 if that pid reached
- * the second-pass deferral, 2 if a hold precondition failed, 0 if neither was
- * seen.
+/* DEFER_EXIT: retire the caller's siblings and return the active thread count,
+ * or 0 while a sibling is still being created (retry). At 1, arm a hold of its
+ * exit request across both teardown passes. -EBUSY while an earlier request is
+ * armed or held, -ENOTSUP without SMP_MSGOPT. EXIT_STATUS(pid): 1 if that pid
+ * reached the second-pass deferral, 2 if a hold precondition failed, 0 if
+ * neither was seen.
  */
 #define INJECT_OP_DEFER_EXIT 90
 #define INJECT_OP_EXIT_STATUS 91
