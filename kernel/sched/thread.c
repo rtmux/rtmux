@@ -695,7 +695,8 @@ int kcall_op_thread_ctl(thread_t *act,
     case RTMUX_TCTL_THREADS_HOLD:
         stop_threads(op->process, RTMUX_FLG_THR_THREADS_HOLD, 0);
         kspinlock_lock(&thread_stop_slock);
-        op->process->hold_owner = act == op ? op : NULL;
+        if (act == op)
+            op->process->hold_owner = op;
         atomic_clr(&op->flags,
                    (RTMUX_FLG_THR_TO_BE_STOPPED | RTMUX_FLG_THR_THREADS_HOLD));
         kspinlock_unlock(&thread_stop_slock);

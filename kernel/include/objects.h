@@ -241,7 +241,7 @@ typedef struct process_entry {
     struct kdebug_entry kdebug;
     thread_t *valid_thp;
 
-    /* THREADS_HOLD replaces the owner and THREADS_CONT clears it. Only the
+    /* A self THREADS_HOLD sets the owner and THREADS_CONT clears it. Only the
      * owner may resume on debugger detach to take SIGCONT during a job stop.
      * Protected by thread_stop_slock.
      */
