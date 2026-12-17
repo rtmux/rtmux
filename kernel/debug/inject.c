@@ -3791,6 +3791,10 @@ void kext_debug_inject(void *data)
         ret = (int) __atomic_load_n(&act->process->num_active_threads,
                                     __ATOMIC_ACQUIRE);
         if (ret == 1) {
+            if (atomic_load(&exit_held)) {
+                ret = -EBUSY;
+                break;
+            }
             atomic_store(&exit_deferred_pid, 0);
             atomic_store(&exit_pid, act->process->pid);
         }
