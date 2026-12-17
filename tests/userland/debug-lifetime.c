@@ -1425,11 +1425,10 @@ static void detach_job_stopped_case(void)
 
     if (!laps)
         goto out;
-    atomic_init(laps, 0);
-    /* Let the system thread handle SIGSTOP before the debugger stops it. */
     if (!edge_spawn_laps(&t, &worker, path) || !atomic_load(laps) ||
         (fd = attach(t.pid)) < 0 || kill(t.pid, SIGSTOP) != 0)
         goto out;
+    /* Let the system thread handle SIGSTOP before the debugger stops it. */
     int report = wait_report(t.pid, WUNTRACED, STOP_LAND_MS);
 
     if (report == -1 || !WIFSTOPPED(report) || !debugger_stop(fd))
