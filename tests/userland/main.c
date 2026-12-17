@@ -1593,8 +1593,8 @@ int main(int argc, char *argv[])
         return debug_lifetime_target_child();
     if (argc == 4 && !strcmp(argv[1], "--debug-lifetime-owner"))
         return debug_lifetime_owner_child(argc, argv);
-    if (argc == 2 && !strcmp(argv[1], "--debug-edge-target"))
-        return debug_edge_child();
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--debug-edge-target"))
+        return debug_edge_child(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--debug-klc-gap"))
         return debug_klc_gap_child(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "--debug-thaw-stop"))

@@ -245,7 +245,7 @@ void kext_debug_process(void *args)
              */
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             if (frozen && !dep->skip_brk)
-                thread_cont(prp, thp, 0);
+                thread_cont(prp, thp, 0, false);
             status = EOK;
         }
         break;
@@ -442,7 +442,7 @@ static void debug_detach_thaw(process_t *prp)
         kspinlock_unlock(&prp->vec_slock);
         if (!pinned)
             continue;
-        thread_cont(prp, thp, 0);
+        thread_cont(prp, thp, 0, false);
         tthread_unpin(thp);
     }
 }

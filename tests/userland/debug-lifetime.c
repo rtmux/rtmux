@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/poll.h>
 #include <sys/procfs.h>
 #include <sys/debug.h>
@@ -94,13 +95,14 @@ static void *edge_worker(void *raw)
  * second thread advances ('1' or '0'), 'H' and 'U' hold and continue it with
  * thread_ctl ('1' on success). A stopped fixture does not answer.
  */
-int debug_edge_child(void)
+int debug_edge_child(const char *name)
 {
-    static atomic_ulong laps;
+    static atomic_ulong local;
+    atomic_ulong *laps = name ? test_shm_page(name, 0) : &local;
     pthread_t worker;
     char byte = TARGET_READY, tid;
 
-    if (pthread_create(&worker, NULL, edge_worker, &laps) != 0)
+    if (!laps || pthread_create(&worker, NULL, edge_worker, laps) != 0)
         return 1;
     tid = (char) worker;
     if (write(STDOUT_FILENO, &byte, 1) != 1 ||
@@ -108,10 +110,10 @@ int debug_edge_child(void)
         return 1;
     while (read(STDIN_FILENO, &byte, 1) == 1) {
         if (byte == 'C') {
-            unsigned long from = atomic_load(&laps);
+            unsigned long from = atomic_load(laps);
 
             sleep_ms(50);
-            byte = atomic_load(&laps) != from ? '1' : '0';
+            byte = atomic_load(laps) != from ? '1' : '0';
         } else
             byte = thread_ctl(byte == 'H' ? RTMUX_TCTL_ONE_THREAD_HOLD
                                           : RTMUX_TCTL_ONE_THREAD_CONT,
@@ -914,6 +916,7 @@ static int wait_report(pid_t pid, int options, int ms)
 struct stop_request {
     int fd;
     atomic_int go;
+    atomic_bool released;
 };
 
 static void *stop_requester(void *raw)
@@ -923,8 +926,13 @@ static void *stop_requester(void *raw)
 
     while (!atomic_load(&r->go))
         sleep_ms(1);
-    if (atomic_load(&r->go) > 0)
-        (void) devctl(r->fd, DEVCTL_PROC_STOP, &st, sizeof st, NULL);
+    if (atomic_load(&r->go) > 0) {
+        int rc = devctl(r->fd, DEVCTL_PROC_STOP, &st, sizeof st, NULL);
+
+        if (atomic_exchange(&r->released, true))
+            (void) close(r->fd);
+        return (void *) (intptr_t) rc;
+    }
     return NULL;
 }
 
@@ -1373,9 +1381,9 @@ static char edge_ask(const struct child *c, char command, int ms)
     return byte;
 }
 
-static bool edge_spawn(struct child *c, pthread_t *worker)
+static bool edge_spawn_laps(struct child *c, pthread_t *worker, char *name)
 {
-    char *argv[] = {"syscall_testing", "--debug-edge-target", NULL};
+    char *argv[] = {"syscall_testing", "--debug-edge-target", name, NULL};
     char byte = 0, tid = 0;
 
     if (!spawn_child(c, argv) || !read_byte(c->out, &byte, 5000) ||
@@ -1383,6 +1391,11 @@ static bool edge_spawn(struct child *c, pthread_t *worker)
         return false;
     *worker = (pthread_t) (unsigned char) tid;
     return edge_ask(c, 'C', 5000) == '1';
+}
+
+static bool edge_spawn(struct child *c, pthread_t *worker)
+{
+    return edge_spawn_laps(c, worker, NULL);
 }
 
 static bool debugger_stop(int fd)
@@ -1399,38 +1412,88 @@ static bool debugger_run(int fd)
     return devctl(fd, DEVCTL_PROC_RUN, &run, sizeof run, NULL) == EOK;
 }
 
-/* A debugger that stopped a target leaves while a job-control stop is also on
- * it: the target stays stopped for SIGCONT, which then resumes every thread.
- */
-static void detach_job_stopped_case(void)
+static bool wait_job_stop(pid_t pid)
 {
-    const char *name = "detach from a job-control stopped target";
+    int report = wait_report(pid, WUNTRACED, STOP_LAND_MS);
+
+    return report != -1 && WIFSTOPPED(report);
+}
+
+/* SIGSTOP can arrive before the debugger stops the target or while it is
+ * stopped. In the latter case the system thread takes it only after detach.
+ */
+static void detach_job_stopped_case(bool job_first)
+{
+    const char *name = job_first ? "detach from a job-control stopped target"
+                                 : "detach with SIGSTOP pending";
     struct child t = {.pid = -1, .in = -1, .out = -1};
-    pthread_t worker;
+    /* A timed-out requester can outlive its case. */
+    static struct stop_request requests[2];
+    struct stop_request *req = &requests[job_first];
+    pthread_t worker, requester;
+    void *result;
     char byte = 0, command = 'C';
     char detail[128] = "fixture failed";
     bool ok = false;
     int fd = -1, quiet = -1;
+    char path[48];
 
-    if (!edge_spawn(&t, &worker) || (fd = attach(t.pid)) < 0 ||
-        !debugger_stop(fd) || kill(t.pid, SIGSTOP) != 0)
+    snprintf(path, sizeof path, "/debug-laps-%d", (int) getpid());
+    atomic_ulong *laps = test_shm_page(path, 1);
+
+    if (!laps)
         goto out;
-    sleep_ms(100);
+    if (!edge_spawn_laps(&t, &worker, path) || !atomic_load(laps) ||
+        (fd = attach(t.pid)) < 0)
+        goto out;
+    if (job_first && (kill(t.pid, SIGSTOP) != 0 || !wait_job_stop(t.pid)))
+        goto out;
+    *req = (struct stop_request) {.fd = fd, .go = 1};
+    if (pthread_create(&requester, NULL, stop_requester, req) != 0)
+        goto out;
+    uint64_t ns = (uint64_t) STOP_LAND_MS * 1000000;
+
+    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_JOIN, NULL, &ns, NULL) ==
+            -1 ||
+        pthread_join(requester, &result) != 0) {
+        /* The requester may still need fd. The last user closes it. */
+        if (!atomic_exchange(&req->released, true))
+            fd = -1;
+        (void) pthread_detach(requester);
+        snprintf(detail, sizeof detail, "debugger stop did not finish");
+        goto out;
+    }
+    if ((intptr_t) result != EOK)
+        goto out;
+    if (!job_first && kill(t.pid, SIGSTOP) != 0)
+        goto out;
+    unsigned long before = atomic_load(laps);
+
     (void) close(fd);
     fd = -1;
+    if (!job_first) {
+        if (!wait_job_stop(t.pid))
+            goto out;
+        before = atomic_load(laps);
+    }
     if (write(t.in, &command, 1) != 1)
         goto out;
     quiet = !read_byte(t.out, &byte, EDGE_QUIET_MS);
+    unsigned long moved = atomic_load(laps) - before;
+
     if (kill(t.pid, SIGCONT) != 0)
         goto out;
-    ok = quiet && read_byte(t.out, &byte, 5000) && byte == '1';
+    ok = read_byte(t.out, &byte, 5000) && byte == '1' && quiet && !moved;
     snprintf(detail, sizeof detail,
-             "stopped after the detach %d, answer after SIGCONT %d", quiet,
-             byte);
+             "quiet %d, worker laps %lu, answer after SIGCONT %d", quiet,
+             moved, byte);
 out:
+    child_close(&t);
     if (fd >= 0)
         (void) close(fd);
-    child_close(&t);
+    if (laps)
+        (void) munmap(laps, __PAGESIZE);
+    (void) shm_unlink(path);
     check(ok, name, detail);
 }
 
@@ -1874,7 +1937,8 @@ void test_debug_lifetime(void)
     second_debugger_case();
     no_close_flag_case();
     freeze_without_debugger_case();
-    detach_job_stopped_case();
+    detach_job_stopped_case(true);
+    detach_job_stopped_case(false);
     thaw_after_run_case();
     detach_step_over_case();
     thaw_held_thread_case();

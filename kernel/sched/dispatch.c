@@ -3581,14 +3581,14 @@ void rdecl stop_threads(process_t *prp, unsigned flags, unsigned iflags)
     }
 }
 
-int rdecl cont_one_thread(process_t *prp, int tid, unsigned flags)
+int rdecl cont_one_thread(process_t *prp, int tid, unsigned flags, bool all)
 {
     thread_t *thp, *thp2;
 
     if ((tid < prp->threads.nentries) &&
         (thp = VECP2(thp2, &prp->threads, tid))) {
         if ((thp == thp2) || (thp->flags & RTMUX_FLG_THR_WAAA)) {
-            thread_cont(prp, thp, flags);
+            thread_cont(prp, thp, flags, all);
             return 1;
         }
     }
@@ -3627,19 +3627,34 @@ static void rdecl thread_stop_clear_locked(thread_t *thp)
         ready(thp);
 }
 
-/* Continue thp unless prp is stopped: clear flags (the hold or freeze being
+/* Continue thp if the process allows it: clear flags (the hold or freeze being
  * released) and, with none left, take its pending stop off. prp is read under
  * thread_stop_slock: a process stop marks prp before requesting each thread's
  * stop, so a continue never takes such a request off.
  */
-void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags)
+void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags, bool all)
 {
+    unsigned stops = RTMUX_FLG_PROC_COREDUMP;
+
     kspinlock_lock(&thread_stop_slock);
-    if (!(prp->flags & (RTMUX_FLG_PROC_STOPPED | RTMUX_FLG_PROC_DEBUG_STOPPED |
-                        RTMUX_FLG_PROC_COREDUMP))) {
+
+    /* Only a debugger release (flags == 0) lets the thread that held its peers
+     * run during a job stop to take SIGCONT.
+     */
+    if (flags || thp != prp->hold_owner)
+        stops |= RTMUX_FLG_PROC_STOPPED;
+    if (!(prp->flags & stops)) {
         inject_thread_cont_stall(thp);
+        if (all && (flags & RTMUX_FLG_THR_THREADS_HOLD) &&
+            thp == prp->hold_owner)
+            prp->hold_owner = NULL;
         atomic_clr(&thp->flags, flags);
-        if (!(thp->flags & (RTMUX_FLG_THR_FROZEN | RTMUX_FLG_THR_THREADS_HOLD)))
+
+        /* A debugger stop can interrupt THREADS_CONT. Drop the hold, but leave
+         * the stop for the debugger to release.
+         */
+        if (!(prp->flags & RTMUX_FLG_PROC_DEBUG_STOPPED) &&
+            !(thp->flags & (RTMUX_FLG_THR_FROZEN | RTMUX_FLG_THR_THREADS_HOLD)))
             thread_stop_clear_locked(thp);
     }
     kspinlock_unlock(&thread_stop_slock);
@@ -3660,7 +3675,7 @@ void rdecl cont_threads(process_t *prp, unsigned flags)
     int tid;
 
     for (tid = 0; tid < prp->threads.nentries; ++tid) {
-        cont_one_thread(prp, tid, flags);
+        cont_one_thread(prp, tid, flags, true);
     }
 }
 

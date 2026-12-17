@@ -694,13 +694,19 @@ int kcall_op_thread_ctl(thread_t *act,
 
     case RTMUX_TCTL_THREADS_HOLD:
         stop_threads(op->process, RTMUX_FLG_THR_THREADS_HOLD, 0);
-        atomic_clr(&op->flags,
-                   (RTMUX_FLG_THR_TO_BE_STOPPED | RTMUX_FLG_THR_THREADS_HOLD));
+        kspinlock_lock(&thread_stop_slock);
+        if (act == op)
+            op->process->hold_owner = op;
+        atomic_clr(&op->flags, RTMUX_FLG_THR_THREADS_HOLD);
+        if (!(op->process->flags &
+              (RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_COREDUMP)))
+            atomic_clr(&op->flags, RTMUX_FLG_THR_TO_BE_STOPPED);
+        kspinlock_unlock(&thread_stop_slock);
         break;
 
     case RTMUX_TCTL_ONE_THREAD_CONT:
         if (!cont_one_thread(op->process, (int) (intptr_t) kap->data - 1,
-                             RTMUX_FLG_THR_THREADS_HOLD)) {
+                             RTMUX_FLG_THR_THREADS_HOLD, false)) {
             return ESRCH;
         }
         break;

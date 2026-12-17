@@ -374,7 +374,7 @@ int debug_lifetime_owner_child(int argc, char *argv[]);
 int debug_stop_spin_child(void);
 int stop_continue_window(void);
 int debug_stop_park_child(void);
-int debug_edge_child(void);
+int debug_edge_child(const char *name);
 int debug_thaw_stop_child(const char *target_arg, const char *tid_arg);
 int debug_klc_gap_child(const char *target_arg);
 int debug_edges(void);

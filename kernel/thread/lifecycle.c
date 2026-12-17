@@ -1811,6 +1811,12 @@ void rdecl thread_destroy(thread_t *thp)
         thp->timeout = NULL;
     }
 
+    /* A later thread may reuse this address. */
+    kspinlock_lock(&thread_stop_slock);
+    if (prp->hold_owner == thp)
+        prp->hold_owner = NULL;
+    kspinlock_unlock(&thread_stop_slock);
+
     /* Remove from the thread vector under vec_slock (see thread_create). */
     {
         unsigned __tid = thp->tid;
