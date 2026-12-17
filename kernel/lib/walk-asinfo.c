@@ -29,24 +29,19 @@ int walk_asinfo(const char *name,
     char *str = SYSPAGE_ENTRY(strings)->data;
     struct asinfo_entry *as = SYSPAGE_ENTRY(asinfo);
     char *curr;
-    unsigned num;
+    unsigned num = (unsigned) (_syspage_ptr->asinfo.entry_size / sizeof(*as));
 
-    num = _syspage_ptr->asinfo.entry_size / sizeof(*as);
     LOGF_D("walk_asinfo: name=%s num=%u str=%p as=%p\n", name ? name : "(null)",
            num, str, as);
-    for (;;) {
-        if (num == 0)
-            return 1;
+    for (unsigned i = 0; i < num; i++, as++) {
         curr = &str[as->name];
-        LOGF_D("  as[%u]: start=%lx end=%lx name=%s\n",
-               _syspage_ptr->asinfo.entry_size / sizeof(*as) - num,
+        LOGF_D("  as[%u]: start=%lx end=%lx name=%s\n", i,
                (unsigned long) as->start, (unsigned long) as->end, curr);
         if (!name || !strcmp(curr, name)) {
             LOGF_D("  -> calling func %lx\n", (unsigned long) func);
             if (!func(as, curr, data))
                 return 0;
         }
-        ++as;
-        --num;
     }
+    return 1;
 }

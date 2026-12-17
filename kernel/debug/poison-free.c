@@ -8,29 +8,17 @@
 /*
  * Freed-memory poisoning (CONFIG_DEBUG_POISON_FREE).
  *
- * A page-table page that cpu_pgdir_free gives up, and a thread soul that
- * object_free gives up, is filled with POISON_FREE_BYTE and held in a FIFO
- * quarantine instead of going back to its allocator. It stays in the kernel's
- * direct map, so a late use of it does not land on another owner's data:
+ * Page-table pages freed by cpu_pgdir_free and thread souls freed by
+ * object_free are filled with POISON_FREE_BYTE and held in a FIFO quarantine
+ * instead of going back to their allocator:
+ *   - a pointer loaded from a poisoned soul is non-canonical, so it faults;
+ *   - a software walk reading a poisoned PTE crashes in sv39_poison_hit; a
+ *     hardware walk sees reserved bits set and page-faults;
+ *   - a store into a held object is found when it leaves the quarantine.
  *
- *   - a pointer loaded from a poisoned thread soul is 0x6b6b6b6b6b6b6b6b, a
- *     non-canonical Sv39 address, so the fault report names the poison;
- *   - a software page-table walk that reads a poisoned entry crashes in
- *     sv39_poison_hit, naming the entry (SV39_POISON_CHECK in sv39-lookup.h);
- *     a hardware walk finds a leaf with reserved bits set and page-faults;
- *   - a store into a quarantined page or soul is found when it leaves the
- *     quarantine: the bytes are checked before the memory is freed for real,
- *     and a changed byte crashes, naming the object and the offset.
- *
- * Limits. The quarantine holds the last POISON_PAGES page-table pages and the
- * last POISON_SOULS thread souls; an older one goes back to its allocator and
- * can be handed out again, after which a stale use reads its new owner's data
- * and is not caught. A store is only found when the page or soul leaves the
- * quarantine, not when it happens, and one that writes the poison byte itself
- * is missed. A root page keeps its kernel half (L2 entries 256..511) so a hart
- * still on that satp can take traps: only the user half is poisoned and
- * checked. Other kernel objects and the address_t (poisoned in mm_mdestroy, but
- * freed at once) are not held.
+ * Limits: only the last POISON_PAGES / POISON_SOULS are held; a store is found
+ * late, and one writing the poison byte is missed. A root keeps its kernel half
+ * (L2 256..511) so a hart still on that satp can take traps.
  */
 
 #include <core/globals.h>
@@ -44,9 +32,8 @@
 _Static_assert(PTE_POISON == 0x0101010101010101UL * POISON_FREE_BYTE,
                "PTE_POISON must be POISON_FREE_BYTE in every byte");
 
-/* The kernel heap is a fixed pregrow (8 MiB by default), and a heap page-table
- * page costs two pages of it (_scalloc_page alignment slack), so the holds stay
- * well under it: a deeper hold starved thread and process creation.
+/* A heap page-table page costs two pages of the fixed pregrow heap, so the
+ * holds stay well under it: a deeper hold starves thread and process creation.
  */
 #define POISON_PAGES 256
 #define POISON_SOULS 128
@@ -56,10 +43,7 @@ struct poison_page {
     uint8_t kind;
 };
 
-/* The page-table quarantine: a ring of the last POISON_PAGES pages retired,
- * guarded by poison_slock, a leaf: the evicted page is checked and freed after
- * it is dropped.
- */
+/* poison_slock is a leaf: the evicted page is checked and freed after it. */
 static kspinlock_t poison_slock = {
     .spin.name = "poison_slock",
     .class_id = LOCK_CLASS_DEBUG,
@@ -75,9 +59,7 @@ static struct {
 } soul_ring[POISON_SOULS];
 static unsigned soul_next;
 
-/* Offset of the first byte in [p, p + len) that is not POISON_FREE_BYTE, or len
- * when all are.
- */
+/* Offset of the first non-poison byte in [p, p + len), or len. */
 size_t poison_free_find(const void *p, size_t len)
 {
     const uint64_t *w = p;
@@ -120,11 +102,8 @@ static void page_check(const struct poison_page *pp)
             (unsigned long) ((const uint64_t *) pp->va)[off / 8]);
 }
 
-/* Retire a page-table page: poison it and hold it, freeing the oldest held page
- * once the ring is full. kind says which allocator it came from and whether it
- * is a root (POISON_PGTABLE_*). Parameters:
- *   va   : the page, through the direct map
- *   kind : POISON_PGTABLE_ROOT, _HEAP (both _scalloc_page) or _PA (pa_alloc)
+/* Poison and hold a page-table page, freeing the oldest once the ring is full.
+ * kind: POISON_PGTABLE_ROOT, _HEAP (both _scalloc_page) or _PA (pa_alloc).
  */
 void poison_free_pgtable(void *va, unsigned kind)
 {
@@ -143,14 +122,9 @@ void poison_free_pgtable(void *va, unsigned kind)
     }
 }
 
-/* Retire a thread soul with soul_slock held: poison it and hold it; the oldest
- * held soul is checked and returned to the heap (_sfree, which also takes back
- * a critical-pool block). The caller has already counted the soul out of the
- * list (used and total), as for a heap return.
- *
- * Returns whether a held soul went back to the heap. Parameters:
- *   ptr  : the soul's unaligned base
- *   size : its size, alignment slack included
+/* Poison and hold a thread soul (soul_slock held; already counted out of the
+ * list); returns whether the oldest held soul was checked and _sfree'd. ptr is
+ * the unaligned base, size includes alignment slack.
  */
 bool poison_free_soul(void *ptr, size_t size)
 {
@@ -217,13 +191,12 @@ static pagetable_t table_of(pte_t e)
     return (e & PTE_V) && !sv39_is_leaf(e) ? PHYS_TO_PTR(PTE2PA(e)) : NULL;
 }
 
-/* Check the option on the real paths once, when the first address space is made
- * (pa is up by then): build a page table whose level-zero tables come from both
- * allocators (cpu_map_pages takes the heap, cpu_pte_manipulate takes pa), free
- * it with cpu_pgdir_free, and free a thread soul with object_free. Each freed
- * page and the soul must be poisoned and held, the allocators must not hand
- * them out again, and a byte changed in a held page must be found.
+/* Self-test on the real paths, once, at the first address space: free a page
+ * table with level-zero tables from both allocators (cpu_map_pages takes the
+ * heap, cpu_pte_manipulate takes pa) and a thread soul; each must be poisoned,
+ * held, not handed out again, and a store into it must be found.
  */
+
 void poison_free_selftest(void)
 {
     static int done;

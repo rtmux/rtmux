@@ -5,23 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * \brief Typed strings support.
- *
- * \license Apache 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
- */
-
 #include <startup.h>
 #include <startup-api.h>
 
-/**
- * \brief Find a typed string in typed_strings section of the syspage.
- *
- * \param[in] type_index string type
- * \return The offset from the beginning of the types_strings section (if
- *         found),
- *            -1 if no such string is present.
- */
+/* Offset of the type_index string in typed_strings, or -1. */
 int find_typed_string(int type_index)
 {
     char *p = lsp.typed_strings.p->data;
@@ -41,12 +28,7 @@ int find_typed_string(int type_index)
     }
 }
 
-/**
- * \brief Find the string in the typed_strings section of the system page
- *        indicated by the type type_index and remove it.
- * \return The offset where the removed string was,
- *         or -1 if no such string was present.
- */
+/* Remove the type_index string; 1 if it was present, else 0. */
 int del_typed_string(int type_index)
 {
     char *p = lsp.typed_strings.p->data;
@@ -69,10 +51,7 @@ int del_typed_string(int type_index)
     return 1;
 }
 
-/**
- * \brief Add the typed string specified by name (of type type_index) into the
- *        typed string literal pool in the system page and return the index.
- */
+/* Set the type_index string to name; returns its offset. */
 unsigned add_typed_string(int type_index, const char *name)
 {
     char *p = lsp.typed_strings.p->data;
@@ -95,18 +74,13 @@ unsigned add_typed_string(int type_index, const char *name)
     return i;
 }
 
-/**
- * \brief Add the string specified by name into the string literal pool in
- *        the system page and return the index.
- */
+/* Add name to the syspage string pool; returns its offset. */
 unsigned add_string(const char *name)
 {
     char *p = lsp.strings.p->data;
     char *str;
     size_t len;
     unsigned i, spare;
-
-    /* LOGF_T("%s (%s)\n", __func__, name); */
 
     i = 0;
     for (;;) {

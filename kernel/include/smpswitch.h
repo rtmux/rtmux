@@ -25,29 +25,17 @@ extern unsigned num_processors;
 #if defined(WANT_SMP_MACROS)
 
 #define SENDIPI(cpu, cmd) send_ipi(cpu, cmd)
-#define SMP_FLUSH_TLB()     \
-    if (num_processors > 1) \
-    smp_flush_tlb()
 #define SMP_SPINVAR(class, var) class intrspin_t var
 #define INTR_LOCK(s) interrupt_lock(s)
-
-/* the following ensure we don't enable interrupts during kernel initialization
- */
 #define INTR_UNLOCK(s) interrupt_unlock(s)
-#define MEM_BARRIER_RD() __cpu_membarrier()
 #define MEM_BARRIER_WR() __cpu_membarrier()
 #define MEM_BARRIER_RW() __cpu_membarrier()
 
 #else /* Single-CPU */
 #define SENDIPI(cpu, cmd)
-#define SMP_FLUSH_TLB()
 #define SMP_SPINVAR(class, var)
 #define INTR_LOCK(s) interrupt_disable()
-
-/* the following ensure we don't enable interrupts during kernel initialization
- */
 #define INTR_UNLOCK(s) interrupt_enable()
-#define MEM_BARRIER_RD()
 #define MEM_BARRIER_WR()
 #define MEM_BARRIER_RW()
 #endif
@@ -62,26 +50,17 @@ _Static_assert(CONFIG_PROCESSORS_MAX <= 64,
                "LEGAL_CPU_BITMASK holds at most 64 logical CPUs");
 #define LEGAL_CPU_BITMASK legal_cpu_bitmask
 
-/* online_cpu_mask — the logical CPUs that have joined and are running: the boot
- * CPU from kernel init, an AP when it publishes pc_alive (cpu_idle), and never
- * a hart that failed to start or arrived late. The bit is set just before
- * pc_alive, so whoever waits for pc_alive finds it set. Every loop that signals
- * other CPUs or waits for one tests cpu_online(). Scheduler queue scans do not:
- * idle_pick_thread() and select_thread_default() visit every CPU's queue so a
- * thread queued on an AP that was dropped or has not joined is still taken.
- * LEGAL_CPU_BITMASK differs only in still holding an AP that has not joined
- * yet, which the scheduler may queue a thread for. send_ipi() refuses a CPU
- * outside LEGAL_CPU_BITMASK and counts the attempt in pc_ipi_refused.
+/* online_cpu_mask — CPUs that joined and run; an AP's bit is set just before it
+ * publishes pc_alive. Loops that signal or wait for CPUs test cpu_online();
+ * scheduler queue scans visit every CPU so threads queued on an absent AP are
+ * still taken. send_ipi() refuses a CPU outside LEGAL_CPU_BITMASK.
  */
 extern uint64_t online_cpu_mask;
 
 #ifndef CPU_ONLINE_DEFINED /* this header has no include guard */
 #define CPU_ONLINE_DEFINED
 
-/* The mask once, for a loop over the CPUs: test each CPU against the copy with
- * cpu_in_mask() instead of an acquire load per CPU. A CPU that joins during the
- * loop is missed by it, as it would be by a test just before the join.
- */
+/* One acquire load for a loop over CPUs (test with cpu_in_mask()) */
 static inline uint64_t cpu_online_snapshot(void)
 {
     return __atomic_load_n(&online_cpu_mask, __ATOMIC_ACQUIRE);
@@ -111,4 +90,3 @@ static inline int cpu_online(unsigned cpu)
 #define IPI_CLOCK_LOAD 0x00000200
 #define IPI_DEBUG_SPIN 0x00000800 /* CONFIG_DEBUG_INJECT: busy-wait irq-off */
 #define IPI_CRASH 0x00000400 /* sibling crash — quiesce + join rendezvous */
-#define IPI_CPU_SPECIFIC 0xffff0000

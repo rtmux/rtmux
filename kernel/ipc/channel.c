@@ -10,15 +10,7 @@
 
 static bool service_registering; /* protected by vthread_slock */
 
-/* Create a channel (channel_create kcall).
- *
- * Allocates a channel_t (regular, async, or global), publishes it into the
- * owning process's channel vector (or the global directory), and records it as
- * the process's death channel when requested. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args (flags, async maxbuf/bufsize, optional event/cred)
- * Return value: ENOERROR on success (chid in KSTATUS); an errno on failure.
- */
+/* channel_create kcall: chid in KSTATUS. */
 int kdecl ksys_channel_create(thread_t *act,
                               struct kcall_args_channel_create *kap)
 {
@@ -38,29 +30,19 @@ int kdecl ksys_channel_create(thread_t *act,
     if (kap->flags & ~RTMUX_FLG_CHF_ALL)
         return EINVAL;
 
-    /* Per-process vec_slock guards the chvec publication and the death_chp
-     * write; per-channel chp->lock initialized before publish, then held for
-     * the post-publish field writes that other CPUs can see via vector_lookup.
-     * alloc_slock self-acquired by object_alloc.
+    /* chvec_lock guards the publication and the death_chp write; chp->lock is
+     * initialized before publish and held for the post-publish field writes.
      */
-
     prp = act->process;
     want_death_chp = (kap->flags & (RTMUX_FLG_CHF_THREAD_DEATH |
                                     RTMUX_FLG_CHF_COID_DISCONNECT)) != 0;
 
-    /* Pre-flight unlocked check on death_chp — purely an early-out to avoid the
-     * alloc. The authoritative re-check happens under prp->vec_slock below.
-     * Without that re-check, two concurrent channel-create calls could both
-     * pass here and race the death_chp write.
-     */
+    /* Unlocked early-out only; re-checked under vec_slock below. */
     if (want_death_chp && prp->death_chp) {
         return EBUSY;
     }
 
-    /* A capability gate only applies to a global channel: the gate protects
-     * connect-by-chid, which is the global path. Reject the flag elsewhere so
-     * the invariant "required_cap lives on a global_channel_t" always holds.
-     */
+    /* Invariant: required_cap lives only on a global_channel_t. */
     if ((kap->flags & RTMUX_FLG_CHF_CAP_GATED) &&
         !(kap->flags & RTMUX_FLG_CHF_GLOBAL)) {
         return EINVAL;
@@ -71,21 +53,9 @@ int kdecl ksys_channel_create(thread_t *act,
         souls = &global_channel_souls;
         chvec = &global_channel_vector;
 
-        /* Range-check as well as probe, then take a kernel copy here rather
-         * than reading the caller's memory again further down. The probe alone
-         * only asks "is this accessible", which a mapped supervisor address
-         * answers yes to, and both structures end up inside the channel object
-         * the creator can read back: that made a kernel address an unbounded
-         * disclosure rather than merely an unchecked read.
-         *
-         * The copy is not redundant with the probe. The publish path below
-         * allocates a soul, takes the chvec lock, publishes through vector_add,
-         * takes chp->lock and may mint a capability, all before it needs these
-         * bytes; reading user memory at that point meant a sibling thread could
-         * unmap the page and fault S-mode with two spinlocks held and no
-         * handler armed, wedging every hart waiting on them. Copying while
-         * nothing is held also closes the check-to-use window, so the bytes
-         * stored are the bytes validated.
+        /* Copy in now, with nothing held: the range check keeps a supervisor
+         * address from being disclosed through the channel object, and a user
+         * read under the spinlocks below could fault S-mode with no handler.
          */
         if (kap->event) {
             if (user_slice_get(act, &event, kap->event, sizeof(event)))
@@ -99,15 +69,8 @@ int kdecl ksys_channel_create(thread_t *act,
             if (!kap->cap_out)
                 return EINVAL;
 
-            /* Range-check AND probe here, before anything is allocated. The
-             * probe used to live next to the writeback at the end of the
-             * function; once it could return EFAULT rather than fault, failing
-             * there meant the channel was already published in
-             * global_channel_vector and the gating cap already minted, with
-             * neither id ever reported to the caller. A loop of
-             * channel_create(GLOBAL|CAP_GATED) with an unmapped cap_out would
-             * then drain the channel souls and the endpoint cap table. Nothing
-             * is held or allocated at this point, so an EFAULT here is free.
+            /* Validate before allocating: an EFAULT after publish would leak
+             * the channel and the cap, so a loop could drain both pools.
              */
             if (user_slice_init(act, kap->cap_out, sizeof(*kap->cap_out),
                                 sizeof(*kap->cap_out), USER_SLICE_WR,
@@ -119,23 +82,16 @@ int kdecl ksys_channel_create(thread_t *act,
         chvec = &prp->chancons;
     }
 
-    /* Take the appropriate vector lock for the chvec mutations below:
-     * prp->vec_slock for the per-process case, global_channel_slock for the
-     * global path. Both are LOCK_CLASS_PROCVEC, distinct instances; only one is
-     * ever held in this kcall. A full chvec is grown with the lock dropped
-     * (vector_grow) and everything below made again.
+    /* Both candidates are LOCK_CLASS_PROCVEC; only one is held here. A full
+     * chvec is grown with the lock dropped and the add retried.
      */
     chvec_lock = prp ? &prp->vec_slock : &global_channel_slock;
 
-    /* Allocate a channel entry before the lock: a pool that has to grow goes to
-     * the heap allocator, which must not run in the lock's interrupts-off
-     * window. Kept across a grow's retry; every failure frees it into the pool
-     * it came from.
+    /* Before the lock: a growing pool calls the heap allocator, which must not
+     * run with interrupts off. Kept across a grow's retry.
      */
     if (!(chp = object_alloc(prp, souls))) {
-        /* Another create may hold the soul for the death channel this one asks
-         * for: report that, as the check under the lock would.
-         */
+        /* Another create may hold the death channel's soul. */
         return want_death_chp && prp &&
                        __atomic_load_n(&prp->death_chp, __ATOMIC_ACQUIRE)
                    ? EBUSY
@@ -144,23 +100,14 @@ int kdecl ksys_channel_create(thread_t *act,
 retry_add:
     kspinlock_lock(chvec_lock);
 
-    /* Re-check death_chp under vec_slock (per-process case only — death_chp is
-     * per-process state) — closes the TOCTOU between the pre-flight unlocked
-     * check above and the write at the bottom. Without this, two concurrent
-     * THREAD_DEATH channel creates on the same prp would both pass the
-     * pre-flight, both alloc, both write death_chp, silently dropping the
-     * loser's chp.
-     */
+    /* Authoritative death_chp check: closes the TOCTOU with the early-out. */
     if (want_death_chp && prp && prp->death_chp) {
         kspinlock_unlock(chvec_lock);
         object_free(prp, souls, chp);
         return EBUSY;
     }
 
-    /* Per-channel lock — initialized before any field write so that a
-     * concurrent observer that obtains chp via vector_add (below) sees a usable
-     * lock. See struct comment in objects.h for ordering rules.
-     */
+    /* Initialized before vector_add publishes chp (see objects.h). */
     kspinlock_init(&chp->lock, LOCK_CLASS_CHANNEL, "channel_t.lock");
 
     chp->type = TYPE_CHANNEL;
@@ -177,15 +124,9 @@ retry_add:
             crash();
     }
 
-    /* Check if this is the remote IPC service message channel. Don't do this
-     * until we know the channel's fully created, so we (mostly) don't have to
-     * worry about remote_ipc.* fields not getting cleared on an error.
-     */
     if (kap->flags & RTMUX_FLG_CHF_NET_MSG) {
-        /* Registering the remote-IPC service channel is an IPC-namespace
-         * authority, gated by RTMUX_PRIV_CAP_IPC rather than the root
-         * credential; a loading child holds every cap transiently, so exclude
-         * that window.
+        /* IPC-namespace authority; a loading child holds every cap transiently,
+         * so exclude that window.
          */
         if ((act->process->flags & RTMUX_FLG_PROC_LOADING) ||
             !(act->process->priv_caps & RTMUX_PRIV_CAP_IPC)) {
@@ -201,7 +142,6 @@ retry_add:
             return EAGAIN;
         }
     }
-    /* Add the channel to the channels vector. */
     chid = vector_add(chvec, chp, 1);
     if (chid == -1) {
         if (kap->flags & RTMUX_FLG_CHF_NET_MSG)
@@ -219,11 +159,7 @@ retry_add:
         kspinlock_unlock(&vthread_slock);
     }
 
-    /* vector_add has now published "chp" — other CPUs can find it via
-     * vector_lookup. Subsequent writes to per-channel state must be serialized
-     * against any concurrent observer, so take chp->lock for the post-publish
-     * mutations.
-     */
+    /* chp is published: serialize post-publish writes against observers. */
     kspinlock_lock(&chp->lock);
 
     if (kap->flags &
@@ -236,17 +172,12 @@ retry_add:
     if (kap->flags & RTMUX_FLG_CHF_GLOBAL) {
         global_channel_t *global_channel = (global_channel_t *) chp;
 
-        /* Public by default; the gated branch overwrites this. object_free
-         * already zeroes recycled souls, but stating it keeps the public
-         * invariant local.
-         */
+        /* Public by default; the gated branch overwrites this. */
         global_channel->required_cap = 0;
         if (kap->flags & RTMUX_FLG_CHF_CAP_GATED) {
-            /* Mint the gating cap over this channel in the creator's endpoint
-             * table before publishing the global chid. The creator delegates it
-             * to authorized clients via IPC cap transfer; connect admits a
-             * client only if it holds a live cap over the channel object. Mint
-             * while chid is still the raw vector index so unwind is clean.
+            /* Mint while chid is still the raw vector index so the unwind is
+             * clean. The creator delegates it by IPC cap transfer; connect
+             * admits only holders of a live cap over the channel.
              */
             if (rtmux_cap_alloc_context(
                     &act->process->endpoint_caps, chp,
@@ -292,20 +223,8 @@ retry_add:
     }
     kspinlock_unlock(chvec_lock);
 
-    /* Hand the minted gating cap id back to the creator outside the locks.
-     *
-     * Two checks, not one, because they defend different things. The entry
-     * probe rejects a bad cap_out before anything is allocated, so the
-     * deliberate attack -- create in a loop with an unmapped cap_out -- cannot
-     * drain the channel souls or the cap table. This write is still fault-safe
-     * because the entry probe is far away now: a sibling thread can unmap the
-     * page during channel creation, and a raw store would take an unrecoverable
-     * S-mode fault with no handler armed.
-     *
-     * Residual on that race: the channel is published and the caller sees
-     * EFAULT, so the chid is orphaned. That needs the caller to unmap its own
-     * output pointer mid-call, which is self-inflicted and not loopable, since
-     * the deliberate case never gets this far.
+    /* Still fault-safe: a sibling may unmap cap_out mid-call. That orphans the
+     * chid, but is self-inflicted and not loopable (the entry check stops it).
      */
     if (kap->flags & RTMUX_FLG_CHF_CAP_GATED) {
         if (user_slice_copyout(&cap_slice, &gate_cap) != 0)
@@ -316,20 +235,15 @@ retry_add:
     return ENOERROR;
 }
 
-/* The destroy drains below must NOT abort a transfer that another hart has
- * claimed with RTMUX_ITF_MSG_DELIVERY. force_ready() returns 0 for such a
- * thread and records the abort in RTMUX_ITF_MSG_FORCE_RDY; the claimer (the
- * replier, sender or receiver holding the claim) then unlinks the thread and
- * completes or readies it itself. The drains re-read the queue head and retry
- * until the claimer has taken the thread off the queue.
+/* The destroy drains must NOT abort a transfer another hart claimed with
+ * RTMUX_ITF_MSG_DELIVERY: force_ready() returns 0, records the abort in
+ * RTMUX_ITF_MSG_FORCE_RDY, and the claimer unlinks the thread itself. The
+ * drains re-read the queue head until it has.
  */
 
 
-/* force_ready() returned 0: another hart holds a MSG_DELIVERY claim on thp and
- * will take it off the queue itself. Wait for the claim to drop with plain
- * loads, so the retry does not re-lock the channel (a test-and-set lock the
- * claimer needs for its tail) or re-IPI the claimer on every pass. The wait is
- * bounded; the caller re-reads the queue head either way. thp is protected by
+/* Bounded wait with plain loads, so a retry neither re-locks the channel (the
+ * claimer needs it for its tail) nor re-IPIs the claimer. thp is protected by
  * the caller's tthread_rcu section.
  */
 static void drain_wait_claim(thread_t *thp)
@@ -339,24 +253,19 @@ static void drain_wait_claim(thread_t *thp)
         __asm__ volatile("" ::: "memory");
 }
 
-/* One drain step: end the wait of thp that the caller saw at a queue head
- * (force_ready_wait on the count it read there: a thread that has left that
- * wait since, and maybe begun another on another channel, is left alone) and,
- * if the abort was deferred to a claimer, wait (bounded) for the claim to drop.
- * A claim held by a queued job of the msg copier has no kernel call running to
- * drop it: that job is given up here instead (msg_copy_cancel_claimed), which
- * ends thp's wait with the deferred status. ->destroying is stored before the
- * drains, so a job published or requeued after this gives itself up. The caller
- * must keep thp valid with a tthread_rcu section and re-reads the queue head
- * afterwards. The wait of thp, read under chp->lock with thp at a queue head:
- * the wait a drain step ends. A vthread soul has no wake count (0, unused).
- */
+/* The wait of thp at a queue head, read under chp->lock. A vthread has none. */
 static uint32_t drain_seq(const thread_t *thp)
 {
     return thp && TYPE_MASK(thp->type) == TYPE_THREAD ? thread_wake_seq(thp)
                                                       : 0;
 }
 
+/* End the wait of thp the caller saw at a queue head (force_ready_wait on seq
+ * leaves alone a thread that has moved on to another wait), then wait for a
+ * deferring claimer. A claim held by a queued msg-copier job has no kcall to
+ * drop it, so msg_copy_cancel_claimed gives the job up; ->destroying is stored
+ * before the drains, so a later job gives itself up. Caller holds tthread_rcu.
+ */
 static void drain_force(thread_t *thp,
                         channel_t *chp,
                         unsigned err,
@@ -370,11 +279,9 @@ static void drain_force(thread_t *thp,
         drain_wait_claim(thp);
 }
 
-/* Let the matches at work on chp finish before it is freed (match_pins). Each
- * pinned it under the lock before ->destroying was set, and each finds that
- * flag on its next pass and stops. One may itself be waiting for a grace
- * period, for which this hart has to pass a quiescent state: a synchronize
- * waits with the hart counted as quiescent, so the wait is made of those.
+/* Wait out matches pinned before ->destroying was set; each stops on its next
+ * pass. One may itself await a grace period, so wait by synchronizing (this
+ * hart counts as quiescent) rather than spinning.
  */
 static void channel_wait_matches(channel_t *chp)
 {
@@ -382,17 +289,11 @@ static void channel_wait_matches(channel_t *chp)
         rcu_sched_synchronize();
 }
 
-/* Unpublish the server connection in chancons slot i if it belongs to chp, and
- * free it or leave it to its client.
- *
- * With no client reference left it is freed here. Otherwise every connection of
- * its chain loses its channel, and the client's last drop frees it once it
- * reads that. The drop may instead have come between the links test and the
- * stores, have read the channel still set and left the free to the server: the
- * fence and re-read catch that, and connect_reap_claim settles which of the two
- * frees (docs/smp-contract.md, "Who frees a server connection"). No checkpoint
- * lies between the slot read and the last access to cop, so a free by the
- * client waits for this hart before the memory is reused.
+/* Unpublish chancons slot i if it is chp's; free it, or clear the channel of
+ * its whole chain and leave it to the client's last drop. A drop racing the
+ * links test is caught by the fence and re-read, and connect_reap_claim picks
+ * the freer (docs/smp-contract.md, "Who frees a server connection"). No
+ * checkpoint lies between the slot read and the last access to cop.
  */
 static void chancon_release(process_t *prp,
                             channel_t *chp,
@@ -437,10 +338,8 @@ static void chancon_release(process_t *prp,
         connect_soul_free(prp, master);
 }
 
-/* Take every connection off a global channel being destroyed and clear its
- * channel, one under each hold of the channel's lock: a client's last drop
- * (connect_global_drop) takes the same lock, and may free the connection as
- * soon as it reads the channel cleared.
+/* One connection per hold of chp->lock, which connect_global_drop also takes;
+ * it may free cop as soon as it reads the channel cleared.
  */
 static void global_chancons_release(global_channel_t *gchp)
 {
@@ -457,9 +356,8 @@ static void global_chancons_release(global_channel_t *gchp)
     } while (cop);
 }
 
-/* Both channel teardown interfaces use the same drain. The normal destroyer
- * resumes by thread identity. Bulk teardown runs after exec has removed the
- * siblings or exit has reaped the last thread, and resumes abandoned slots.
+/* Shared by both destroy paths. The kcall destroyer resumes by thread identity;
+ * bulk teardown (after exec or exit) resumes abandoned slots.
  */
 static int drain_service_vthreads(channel_t *chp, thread_t *act)
 {
@@ -474,9 +372,7 @@ static int drain_service_vthreads(channel_t *chp, thread_t *act)
     for (unsigned i = 0; i < limit; ++i) {
         vthread_t *vthp;
 
-        /* The channel drain owns each flagged slot. Flagging hides the sender
-         * from detach and IPC while reserving its exact slot.
-         */
+        /* Flagging hides the sender from detach and IPC, keeping its slot. */
         kspinlock_lock(&vthread_slock);
         vthp = vector_lookup2(&vthread_vector, i);
         if (vthp)
@@ -507,8 +403,8 @@ static int drain_service_vthreads(channel_t *chp, thread_t *act)
     return EOK;
 }
 
-/* Real NETCON reply waiters resolve their queue through the service identity.
- * Both destroy paths drain them before releasing that identity.
+/* NETCON reply waiters resolve their queue through the service identity, so
+ * both destroy paths drain them first.
  */
 static void deregister_service(channel_t *chp)
 {
@@ -521,10 +417,7 @@ static void deregister_service(channel_t *chp)
     kspinlock_unlock(&vthread_slock);
 }
 
-/* _channel_destroy — internal variant with explicit process pointer. Used by
- * process teardown to destroy channels belonging to a dying process. 'act' is
- * still needed for KSYS_PREEMPT.
- */
+/* Internal variant for process teardown: no act, no KSYS_PREEMPT. */
 int _channel_destroy(process_t *prp, int chid_arg)
 {
     channel_t *chp;
@@ -553,8 +446,7 @@ int _channel_destroy(process_t *prp, int chid_arg)
         thread_t *act = get_active_thread(get_cpunum());
         if (chp->destroyer && chp->destroyer != act) {
             /* A dying service may have left a flagged channel between kcall
-             * attempts. Its threads are protected by prp->vec_slock. Exec keeps
-             * only the caller blocked on the exec request.
+             * attempts. Exec keeps only the caller blocked on the exec request.
              */
             if (chvec != &prp->chancons || chp->bulk_destroy ||
                 (prp->threads.nentries != prp->threads.nfree &&
@@ -581,17 +473,10 @@ int _channel_destroy(process_t *prp, int chid_arg)
     if (chp == prp->sys_chp)
         prp->sys_chp = NULL;
 
-    /* Drain the three channel queues under chp->lock. Lock-rank SCHED <
-     * CHANNEL: drop chp->lock around force_ready (which self-locks on
-     * chp->lock).
-     *
-     * Lifetime: each queued thp pointer is read here and then used after
-     * chp->lock is dropped (for force_ready). A concurrent thread_destroy on
-     * another hart may LINKPRIL_REM the same thp and object_free it in that
-     * window. thread_destroy already rcu_sched_synchronize() before
-     * object_free; each iteration therefore opens its own tthread_rcu read
-     * section around the head read and the force_ready, so thp stays valid
-     * while it is used and a retry loop never holds up a grace period.
+    /* Drain the queues, dropping chp->lock around force_ready (it self-locks
+     * chp->lock). A concurrent thread_destroy may free thp once the lock is
+     * dropped, after a grace period: each iteration's own tthread_rcu section
+     * keeps thp valid and never holds a grace period across retries.
      */
     for (;;) {
         rcu_read_lock(&tthread_rcu);
@@ -622,10 +507,7 @@ int _channel_destroy(process_t *prp, int chid_arg)
     }
 send_done:
 
-    /* Read the queue head under chp->lock to serialize against a concurrent
-     * ksys_msg_receivev's LINKPRIL_BEG on chp->receive_queue. Drop the lock
-     * around force_ready (sched_slock < CHANNEL rank).
-     */
+    /* Head read under chp->lock, against ksys_msg_receivev's LINKPRIL_BEG. */
     for (;;) {
         rcu_read_lock(&tthread_rcu);
         kspinlock_lock(&chp->lock);
@@ -637,11 +519,7 @@ send_done:
             break;
         }
 
-        /* Defensive guard: a freed (0x6d-poisoned) thread can be left dangling
-         * on receive_queue by a missing unlink-before-free; force_ready'ing it
-         * would crash with "force_ready BAD TYPE". Mirror the reply_queue drain
-         * below, which breaks on a non-thread head.
-         */
+        /* Defensive: a dangling poisoned thread would crash force_ready. */
         if (TYPE_MASK(thp->type) != TYPE_THREAD) {
             rcu_read_unlock(&tthread_rcu);
             break;
@@ -686,15 +564,10 @@ send_done:
     else
         souls = &channel_souls;
 
-    /* Revoke the gating caps before the soul can be reused (chp is already
-     * unpublished, so no new connect can find it).
+    /* chp is unpublished: revoke gating caps and drain connobj_rcu readers
+     * before the soul is reused.
      */
     global_channel_revoke_gates(chp);
-
-    /* RCU drain. chp is now invisible to new lookups (vector_rem
-     * + earlier vector_flag); wait for any in-flight connobj_rcu reader holding
-     * a stale chp pointer to exit before recycling.
-     */
     rcu_sched_synchronize();
     channel_wait_matches(chp);
     object_free(prp, souls, chp);
@@ -702,16 +575,7 @@ send_done:
     return EOK;
 }
 
-/* Destroy a channel and unblock everything queued on it (channel_destroy
- * kcall).
- *
- * Marks the channel unavailable in its directory, drains the send / receive /
- * reply queues (waking blocked threads with ESRCH), NULLs out server
- * connections' channel pointers, and frees the channel. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args; kap->chid is the channel to destroy
- * Return value: EOK on success; EINVAL if the chid is not a live channel.
- */
+/* channel_destroy kcall: wakes every queued thread with ESRCH. Restartable. */
 int kdecl ksys_channel_destroy(thread_t *act,
                                struct kcall_args_channel_destroy *kap)
 {
@@ -725,12 +589,6 @@ int kdecl ksys_channel_destroy(thread_t *act,
     vector_t *chvec;
     kspinlock_t *chvec_lock;
 
-    /* Vector exclusion goes through prp->vec_slock (per-process chancons) or
-     * global_channel_slock (global global_channel_vector); same
-     * LOCK_CLASS_PROCVEC, distinct instances. Channel-queue mutations under
-     * chp->lock.
-     */
-
     prp = act->process;
 
     chid = (unsigned) kap->chid;
@@ -742,29 +600,17 @@ int kdecl ksys_channel_destroy(thread_t *act,
         chvec_lock = &global_channel_slock;
     }
 
-    /* vector_lookup2 + vector_flag(chvec, chid, 1) must be atomic w.r.t. a
-     * concurrent connect_attach searching for chp via chvec — if attach finds
-     * chp before our flag mark and we then destroy chp under it, attach would
-     * crash on a freed channel. Both paths now covered by chvec_lock.
-     */
+    /* Lookup and flag are atomic under chvec_lock against connect_attach. */
     kspinlock_lock(chvec_lock);
-
-    /* Make sure the channel is valid. Allow lookup of already-flagged channel
-     * on restarted system calls.
-     */
     chp = vector_lookup2(chvec, chid);
     if (!chp || chp->type != TYPE_CHANNEL) {
         kspinlock_unlock(chvec_lock);
         return EINVAL;
     }
 
-    /* vector_lookup2 returns the channel whether or not it is already flagged
-     * for destruction: the destroy flag is bit 1 (vector_flag sets bit value
-     * 2), while lookup2 only suppresses freed bit-0 slots. Read the raw slot to
-     * distinguish a fresh destroy from one already in progress — only the
-     * thread that began it, now re-running via KCALL_RESTART, may resume; a
-     * concurrent ChannelDestroy on the same chid must not also enter teardown
-     * and drain the shared queues underneath it.
+    /* vector_lookup2 also returns flagged (bit 1) slots. Only the destroyer
+     * that set the flag may resume via KCALL_RESTART; a concurrent destroy of
+     * the same chid must not drain the queues underneath it.
      */
     if (((uintptr_t) VEC(chvec, chid) & 2) != 0) {
         if (chp->destroyer != act) {
@@ -775,7 +621,6 @@ int kdecl ksys_channel_destroy(thread_t *act,
         chp->destroyer = act; /* claim on the first, unflagged pass */
     }
 
-    /* Mark channel as unavailable. */
     vector_flag(chvec, chid, 1);
     kspinlock_unlock(chvec_lock);
     kspinlock_lock(&chp->lock);
@@ -785,7 +630,6 @@ int kdecl ksys_channel_destroy(thread_t *act,
         KCALL_RESTART(act);
         return ENOERROR;
     }
-    /* Check for destruction of the death channel. */
     if (chp == prp->death_chp) {
         prp->death_chp = NULL;
     }
@@ -793,11 +637,8 @@ int kdecl ksys_channel_destroy(thread_t *act,
         prp->sys_chp = NULL;
     }
 
-    /* Drain the three channel queues under chp->lock. Lock dropped around
-     * force_ready / remote_ipc_send (both self-lock chp->lock). Unblock all
-     * threads send blocked on the channel We have to do this before we NULL the
-     * cop->channel pointers below so that force_ready can find the appropriate
-     * PRIL_HEAD structure.
+    /* Lock dropped around force_ready / remote_ipc_send (both self-lock it).
+     * Before clearing cop->channel, which force_ready needs to find the queue.
      */
     kspinlock_lock(&chp->lock);
     while ((thp = pril_first(&chp->send_queue))) {
@@ -807,9 +648,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
             notification_free(chp, (notification_t *) thp);
             break;
         case TYPE_VTHREAD: {
-            /* Named under the lock: once it is dropped, another path can end
-             * the send and clear blocked_on.
-             */
+            /* Read under the lock: another path may clear blocked_on after. */
             connect_t *qcop = thp->blocked_on;
 
             kspinlock_unlock(&chp->lock);
@@ -819,9 +658,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
             return ENOERROR;
         }
         case TYPE_THREAD:
-            /* thp is still queued under chp->lock, so it is valid; open the RCU
-             * section before dropping the lock (see _channel_destroy).
-             */
+            /* Open the RCU section before dropping the lock. */
             rcu_read_lock(&tthread_rcu);
             seq = drain_seq(thp);
             kspinlock_unlock(&chp->lock);
@@ -838,15 +675,9 @@ int kdecl ksys_channel_destroy(thread_t *act,
     }
     kspinlock_unlock(&chp->lock);
 
-    /* Unblock all threads receive blocked on the channel receive_queue head
-     * read under chp->lock to serialize against a concurrent
-     * ksys_msg_receivev's LINKPRIL_BEG.
-     */
     for (;;) {
-        /* Per-iteration tthread_rcu section so a concurrent thread_destroy
-         * can't object_free this thp between our head-read and force_ready (see
-         * _channel_destroy). Exit BEFORE KSYS_PREEMPT (which may return), so
-         * the section never leaks.
+        /* As in _channel_destroy; leave the section before KSYS_PREEMPT, which
+         * may return.
          */
         rcu_read_lock(&tthread_rcu);
         kspinlock_lock(&chp->lock);
@@ -865,15 +696,10 @@ int kdecl ksys_channel_destroy(thread_t *act,
     }
 
     if (!(chp->flags & RTMUX_FLG_CHF_GLOBAL)) {
-        /* Unblock all threads reply blocked on the channel reply_queue head
-         * read under chp->lock.
-         */
         for (;;) {
             connect_t *vcop = NULL;
 
-            /* Per-iteration tthread_rcu section (see the receive loop above).
-             * Exit before every return / KSYS_PREEMPT.
-             */
+            /* As above: leave the section before any return / KSYS_PREEMPT. */
             rcu_read_lock(&tthread_rcu);
             kspinlock_lock(&chp->lock);
             thp = chp->reply_queue;
@@ -906,10 +732,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
                 rcu_read_unlock(&tthread_rcu);
                 return ENOERROR;
             case TYPE_THREAD:
-                /* Disable unblock notification since we don't want to add more
-                 * stuff to this channel that we're in the process of
-                 * destroying...
-                 */
+                /* No unblock pulse onto a channel being destroyed. */
                 drain_force(thp, chp,
                             ESRCH | _FORCE_SET_ERROR | _FORCE_NO_UNBLOCK, seq);
                 break;
@@ -920,7 +743,6 @@ int kdecl ksys_channel_destroy(thread_t *act,
             KSYS_PREEMPT(act, ENOERROR);
         }
     } else {
-        /* release all packages/send requests */
         if (chp->flags & RTMUX_FLG_CHF_GLOBAL) {
             struct global_msg_entry *global_msg;
             global_channel_t *global_channel = (global_channel_t *) chp;
@@ -930,10 +752,7 @@ int kdecl ksys_channel_destroy(thread_t *act,
                        global_channel->buffer_size + sizeof(*global_msg));
             }
 
-            /* global_msg list is the chp->reply_queue field cast to a different
-             * type; same head pointer. Wrap the head-pop in chp->lock for
-             * consistency with the regular reply_queue case above.
-             */
+            /* Global messages are queued on reply_queue. */
             kspinlock_lock(&chp->lock);
             while (
                 (global_msg = (struct global_msg_entry *) chp->reply_queue)) {
@@ -947,7 +766,6 @@ int kdecl ksys_channel_destroy(thread_t *act,
         }
     }
 
-    /* Find all server connections and mark their channels as NULL. */
     if (!(chp->flags & RTMUX_FLG_CHF_GLOBAL)) {
         for (i = 0; i < prp->chancons.nentries; ++i) {
             chancon_release(prp, chp, i, act->priority);
@@ -957,10 +775,6 @@ int kdecl ksys_channel_destroy(thread_t *act,
         global_chancons_release((global_channel_t *) chp);
     }
 
-    /* Final removal of chp from the directory. Re-take chvec_lock for the
-     * vector_rem; since we already vector_flag'd at the top, this is the second
-     * half of the publish/unpublish atomic pair.
-     */
     kspinlock_lock(chvec_lock);
     deregister_service(chp);
     chp = vector_rem(chvec, chid);
@@ -974,18 +788,10 @@ int kdecl ksys_channel_destroy(thread_t *act,
     else
         souls = &channel_souls;
 
-    /* Revoke the gating caps before the soul can be reused (chp is already
-     * unpublished, so no new connect can find it).
-     */
+    /* As in _channel_destroy. */
     global_channel_revoke_gates(chp);
-
-    /* RCU drain — chp is now invisible (vector_rem + earlier vector_flag). Wait
-     * for any in-flight connobj_rcu reader still holding chp before recycling
-     * its memory.
-     */
     rcu_sched_synchronize();
     channel_wait_matches(chp);
-    /* Release the channel entry. */
     object_free(prp, souls, chp);
 
     return EOK;

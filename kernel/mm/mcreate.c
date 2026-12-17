@@ -4,40 +4,14 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * mm_mcreate / mm_mdestroy — kernel-resident process as (un)setup invoked from
- * kext_process via vm_ops->mcreate / vm_ops->mdestroy.
- *
- * Replaces calls into as_mcreate / as_mdestroy in roottask text (unfetchable
- * from S-mode after the U-mode-roottask flip).
- *
- * What we provide:
- *   - allocate a fresh root pgdir via cpu_pgdir_create (which copies
- *     kernel L2 entries from the boot pgdir so kernel mappings are
- *     reachable when this satp is active);
- *   - allocate a address_t and link it to the process_t;
- *   - on destroy, reverse: unlink, free pgdir, free address_t.
- *
- * What we deliberately omit (handled by roottask when it owns the full mm_map
- * list of a process):
- *   - mm_map list initialization (roottask's as tracks ranges
- *     for user mmap; the kernel has no business in that bookkeeping);
- *   - rwlock init (kernel only inspects pgdir; roottask locks for
- *     its own I/O service operations);
- *   - rlimit fields (zeroed by _scalloc; roottask fills these in
- *     when it spawns processes via the loader).
+ * vm_ops->mcreate / mdestroy: a process's pgdir (kernel L2 entries copied in)
+ * and address_t. The mm_map list, rwlock and rlimits belong to roottask.
  */
 
 #include <core/globals.h>
 #include <cpu-pgtable.h>
 #include "as.h" /* address_t = struct mm_as */
 
-/* Set up a fresh address space for a process.
- *
- * Allocates a root pgdir (with kernel L2 entries copied in), allocates a
- * address_t, and links it to the process. Parameters:
- *   prp : the process to set up
- * Return value: EOK on success, EINVAL/ENOMEM on failure
- */
 int mm_mcreate(process_t *prp)
 {
     pagetable_t pgdir;
@@ -73,14 +47,8 @@ int mm_mcreate(process_t *prp)
     return EOK;
 }
 
-/* Tear down a process address space created by mm_mcreate.
- *
- * Unlinks the address_t from the process under as_slock, then frees the pgdir
- * and the address_t. A page-table walker that reads prp->memory under as_slock
- * (ext_vaddrinfo) either sees NULL or finishes before the unlink, so the free
- * never runs under its walk. The free itself runs unlocked: it takes the
- * physical allocator's lock and broadcasts a TLB flush. Parameters:
- *   prp : the process to tear down
+/* Tear down mm_mcreate's address space. The free runs unlocked: it takes the
+ * physical allocator's lock and broadcasts a TLB flush.
  */
 void mm_mdestroy(process_t *prp)
 {
@@ -90,14 +58,11 @@ void mm_mdestroy(process_t *prp)
     if (!prp)
         return;
 
-    /* Take the address space and its tables away under as_slock, the lock
-     * ksys_manipulate holds across its walk: a manipulation of this address
-     * space already running finishes before they are freed, and one that starts
-     * before adp itself is freed finds no tables (ESRCH) instead of freed ones.
-     * prp->memory goes under the same lock, so only one caller claims adp, and
-     * a kernel reader that finds adp through prp under as_slock (inject_pte)
-     * sees both or neither. Roottask must still not hand the kernel this adp
-     * once process_shutdown has returned.
+    /* Unlink under as_slock, which ksys_manipulate and ext_vaddrinfo hold
+     * across their walks: a running one finishes first, a later one finds no
+     * tables (ESRCH). Only one caller claims adp, and a reader through prp
+     * (inject_pte) sees both or neither. Roottask must not hand the kernel this
+     * adp once process_shutdown has returned.
      */
     kspinlock_lock(&as_slock);
     if ((adp = prp->memory)) {

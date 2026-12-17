@@ -14,13 +14,8 @@
 #include <asm/image.h>
 #include <asm/boot-stack.h>
 
-/* Supervisor interrupt enable register */
 #define CSR_SIE		0x104
-
-/* Supervisor trap handler base address */
 #define CSR_STVEC	0x105
-
-/* Supervisor interrupt pending register */
 #define CSR_SIP		0x144
 
 	.text
@@ -33,9 +28,7 @@ _start:
 
 	j _head_start
 
-	/*
-	 * Image header
-	 */
+	/* Image header */
 	.word 0			/* reserved */
 	.balign 8
 
@@ -57,13 +50,11 @@ _head_start:
 	amoadd.w a3, a2, (a3)
 	bnez	a3, _start_hang
 
-	/* Save a0 and a1 */
 	la	a3, _boot_a0
 	sd	a0, 0(a3)
 	la	a3, _boot_a1
 	sd	a1, 0(a3)
 
-	/* Zero-out BSS */
 	la	a4, _bss_start
 	la	a5, _bss_end
 _bss_zero:
@@ -72,11 +63,9 @@ _bss_zero:
 	blt	a4, a5, _bss_zero
 
 _start_warm:
-	/* Disable and clear all interrupts */
 	csrw	CSR_SIE, zero
 	csrw	CSR_SIP, zero
 
-	/* Setup exception vectors */
 	la	a3, _start_hang
 	csrw	CSR_STVEC, a3
 
@@ -93,14 +82,12 @@ _stack_fill:
 	add	a2, a2, __SIZEOF_POINTER__
 	blt	a2, sp, _stack_fill
 
-	/* Jump to startup_entry() */
 	la	a3, _boot_a0
 	ld	a0, 0(a3)
 	la	a3, _boot_a1
 	ld	a1, 0(a3)
 	call	startup_entry
 
-	/* We don't expect to reach here hence just hang */
 	j	_start_hang
 
 	.text

@@ -29,16 +29,6 @@ typedef struct {
     } data;
 } trace_state_t;
 
-typedef struct ehandler_data {
-    int (*handler)(event_data_t *);
-    event_data_t *area;
-    thread_t *thp;
-    process_t *process;
-    struct ehandler_data **location;
-    struct cpu_intrsave cpu;
-} ehandler_data_t;
-
-/* Prototype of event emitting function */
 int em_event(tracebuf_t *);
 
 
@@ -58,17 +48,10 @@ int em_event(tracebuf_t *);
 
 #define _TRACEDATANUM (2)
 
-/* Size of the kernel-formatted name/string buffers (process and thread names);
- * independent of TRACE_USRSTR_MAX, which caps caller-supplied payloads.
- */
+/* Kernel-formatted name buffers, and the cap on a caller payload's copy. */
 #define _TRACE_MAX_STR_SIZE (128)
-
-/* Byte cap on the kernel copy of a caller trace payload (user string with its
- * terminator, or word payload); see ksys_trace_event.
- */
 #define TRACE_USRSTR_MAX 256
 #define _TRACE_MAX_SMP_CPU_NUM (64)
-#define _TRACE_MAX_EV_HANDLER_NUM (128)
 
 #define _TRACE_ENTER_CALL (0x00000001U << 0)
 #define _TRACE_EXIT_CALL (0x00000001U << 1)
@@ -81,23 +64,12 @@ int em_event(tracebuf_t *);
 #define _TRACE_ENTER_COMM (0x00000001U << 0)
 #define _TRACE_COMM_ARG_WIDE (0x00000001U << 1)
 
-/* Trace-arg packing macros.
- *
- * The kernel trace wire format reserves 32-bit slots for argument values. On
- * LP64 a native pointer does not fit in such a slot — trace consumers see the
- * low 32 bits only. This is accepted debt: trace arguments are identifiers /
- * codes / short offsets, not native pointers to be dereferenced on the consumer
- * side.
- *
- * Use these at pack/unpack sites instead of bare casts so the truncation is (a)
- * greppable, (b) explicitly acknowledged, and (c) doesn't trigger
- * -W{int,pointer}-to-{pointer,int}-cast at every call site. Strictly for the
- * trace-format boundary; do not use to launder arbitrary int/pointer casts
- * elsewhere.
+/* Trace-format argument slots are 32 bits, so consumers see a pointer's low 32
+ * bits only (trace arguments are ids, not pointers to dereference). Use these
+ * instead of bare casts at the trace boundary only, keeping the truncation
+ * greppable and warning-free.
  */
-#define TRACE_PACK_PTR(type, v) ((type) (uintptr_t) (v))
 #define TRACE_PACK_INT(p) ((uintptr_t) (p))
-#define TRACE_PTR_LOW32(p) ((uint32_t) (uintptr_t) (p))
 
 #define _TRACE_THREAD_ARG_WIDE (0x80000000U)
 
@@ -106,10 +78,6 @@ int em_event(tracebuf_t *);
 
 #define _TRACE_ENTER_USER (0x00000001U << 0)
 
-#define _TRACE_SEC(a) ((uint32_t) (((uint64_t) (a)) / ((uint64_t) 1000000000)))
-#define _TRACE_NSEC(a) ((uint32_t) (((uint64_t) (a)) % ((uint64_t) 1000000000)))
-#define _TRACE_GET_LOCK() (get_inkernel() & INKERNEL_LOCK)
-#define _TRACE_CHK_UNLOCK(l) (!l && get_inkernel() & INKERNEL_LOCK)
 
 #define _TRACE_INT_LEV(l)                                                \
     ((uint32_t) ((TRACE_PACK_INT(l) - TRACE_PACK_INT(interrupt_level)) / \
@@ -120,24 +88,12 @@ int em_event(tracebuf_t *);
 
 #if defined(CONFIG_INSTRUMENTATION)
 
-#if !defined(NDEBUG)
-#define _TRACE_PRINTF(code, x, ...)                                  \
-    add_trace_string(_TRACE_MAKE_CODE(get_cpunum(), _TRACE_STRUCT_S, \
-                                      _TRACE_USER_C, (code)),        \
-                     (x), __VA_ARGS__)
-#endif
-
 /* enter/exit states/arguments control macros */
 #define _TRACE_GETSYSCALL(c) ((c) & 0xff)
 #define _TRACE_NOARGS(thp) (thp)->syscall |= (0x1 << 10)
-#define _TRACE_GETARGSFLAG(thp) (!((thp)->syscall & (0x1 << 10)))
 #define _TRACE_COMM_IPC_EXIT (0x4000)
-#define _TRACE_COMM_CALL_EXIT (0x8000)
 
-/* Dereference-and-truncate: if p is non-NULL, return low 32 bits of p->m.
- * Returns uint32_t to match trace-format arg slots; same accepted truncation as
- * TRACE_PTR_LOW32 when the field is itself a pointer.
- */
+/* Low 32 bits of p->m, or 0 for a NULL p. */
 #define _TRACE_DER_PTR(p, m) ((p) ? (uint32_t) (uintptr_t) (p)->m : 0u)
 
 #define _TRACE_PIDTID(a, p, t)                                           \
@@ -149,12 +105,7 @@ int em_event(tracebuf_t *);
 #define _TRACE_VTHPTID(a, n) _TRACE_PIDTID(a, vthread_pid[n], vthread_tid[n])
 #define _TRACE_IPCPTID(a, e) _TRACE_PIDTID(a, comm_pid[e], comm_tid[e])
 
-/* Control/process/thread state macro definitions */
-
-
-/* For some macros, the argument can be either a thread or vthread. Do the right
- * thing.
- */
+/* t may be a thread or a vthread. */
 #define _TRACE_TH_EMIT_STATE(t, s)                     \
     if (TYPE_MASK(t->type) == TYPE_VTHREAD) {          \
         if (trace_masks.vth_mask & RTMUX_TRACE_VTH##s) \
@@ -200,9 +151,6 @@ int em_event(tracebuf_t *);
 #define _TRACE_PR_EMIT_CREATE_NAME(p)                      \
     if (trace_masks.pr_mask & RTMUX_TRACE_PROCCREATE_NAME) \
         pr_em_create_name(p);
-#define _TRACE_PR_EMIT_DESTROY_NAME(p)                      \
-    if (trace_masks.pr_mask & RTMUX_TRACE_PROCDESTROY_NAME) \
-        pr_em_destroy_name(p);
 #define _TRACE_EMIT_CONTROL_TIME(m, l)                      \
     if (trace_masks.control_mask & RTMUX_TRACE_CONTROLTIME) \
         time_em(m, l);
@@ -238,10 +186,6 @@ int em_event(tracebuf_t *);
     _TRACE_COMM_EMIT_SNOTIFICATION_EV(NULL, p, s, \
                                       RTMUX_TRACE_COMM_SNOTIFICATION_QUN)
 #define _TRACE_COMM_IPC_RET(a) (a->syscall |= _TRACE_COMM_IPC_EXIT)
-#define _TRACE_DESTROY_EH(p) destroy_eh(p)
-#define _TRACE_COMM_EMIT_SIGNAL(t, s)                                       \
-    if (trace_masks.comm_mask[RTMUX_TRACE_COMM_SIGNAL] & _TRACE_ENTER_COMM) \
-    comm_em_signal(t, s)
 
 #define _TRACE_SYS_EMIT_ADDRESS(thp, vaddr)                \
     if (trace_masks.system_mask[RTMUX_TRACE_SYS_ADDRESS] & \
@@ -256,52 +200,29 @@ int em_event(tracebuf_t *);
 #define _TRACE_IRQ_CLAIM(lp, itp) trace_emit_irq_claim((lp), (itp))
 #define _TRACE_IST_DISPATCH(itp, thp) trace_emit_ist_dispatch((itp), (thp))
 
-/* Per-kernel-call cost hooks: bracket the kcall handler in the trap dispatcher
- * and emit the elapsed time as the payload of one exit event, so the trace
- * ring's own lock and buffer write stay outside the measured window. The span
- * uses cpu_clock_ticks(), not clock_cycles(), because the consumer converts it
- * with qtimeptr->cycles_per_sec, which describes the time CSR.
+/* Per-kcall cost: the dispatcher brackets the handler and emits the span in one
+ * exit event, keeping the ring's lock outside the window. The span is in
+ * cpu_clock_ticks() (time CSR), which qtimeptr->cycles_per_sec converts.
  *
- * Three parts, so the mask is read once and the only work inside the measured
- * span is the span itself:
- *
- * _TRACE_KCALL_ARMED is the single load of the per-call mask, which keeps a
- * build that merely has CONFIG_INSTRUMENTATION compiled in down to one array
- * load when kcall tracing was never enabled. The caller has already rejected
- * num >= __KSYS_BAD, which is below _TRACE_MAX_KER_CALL_NUM, so the index is in
- * range.
- *
- * _TRACE_KCALL_PACK snapshots pid and tid BEFORE the clock starts: the
- * self-reap kcalls (__thread_destroy and __thread_destroyall on the calling
- * thread) free the thread_t and still return normally, so the exit hook must
- * not dereference the thread afterwards, and doing the packing ahead of
- * _TRACE_KCALL_TICKS keeps it out of the duration the block reports.
- *
- * _TRACE_KCALL_TICKS is taken last, so the span is the handler and nothing
- * else.
+ * _TRACE_KCALL_ARMED is the one mask load (num < __KSYS_BAD is already checked,
+ * so it is in range). pid and tid are taken before the clock starts, because a
+ * self-reap kcall frees the thread_t and still returns. _TRACE_KCALL_TICKS
+ * comes last, so the span is the handler alone.
  */
 #define _TRACE_KCALL_ARMED(num) \
     (trace_masks.ksys_call_masks[num] & _TRACE_EXIT_CALL)
 
-/* Full-width pid and tid+1, snapshotted separately rather than pre-packed.
- *
- * They must stay full width because the RTMUX_TRACE_SETCLASSPID / SETEVENTPID
- * filters store a whole pid_t: pid_unique advances by PID_MASK + 1 and is
- * masked with INT_MAX, so a live pid routinely exceeds 16 bits (65556
- * observed). The predecessor _TRACE_CHK_PTID compared the full value, and
- * packing before the comparison would make every filtered event miss.
- * trace_emit_kcall packs them into the single d1 slot only after filtering.
+/* Full-width pid and tid+1: the SETCLASSPID / SETEVENTPID filters compare a
+ * whole pid_t (live pids exceed 16 bits), so trace_emit_kcall packs them into
+ * d1 only after filtering.
  */
 #define _TRACE_KCALL_PID(thp) \
     (((thp) && (thp)->process) ? (uint32_t) (thp)->process->pid : 0U)
 #define _TRACE_KCALL_TID(thp) (((thp)) ? (uint32_t) (thp)->tid + 1U : 0U)
 #define _TRACE_KCALL_TICKS(armed) ((armed) ? cpu_clock_ticks() : 0ULL)
 
-/* A nonzero t0 means the mask was set when the call started, so the exit hook
- * does not re-read it: a call already running when another hart turned kcall
- * tracing on is skipped rather than reported as the whole uptime. Tracing
- * turned off mid-call is handled inside add_trace_event(), which bails on
- * main_flags == 0.
+/* A nonzero t0 means the mask was set at entry, so a call running when tracing
+ * was turned on is skipped; add_trace_event() handles tracing turned off.
  */
 #define _TRACE_KCALL_EMIT(pid, tid, num, t0)                                 \
     do {                                                                     \
@@ -319,8 +240,6 @@ int em_event(tracebuf_t *);
 #define _TRACE_PR_EMIT_CREATE(p)
 #define _TRACE_PR_EMIT_CREATE_NAME(p)
 #define _TRACE_PR_EMIT_DESTROY(p, id)
-#define _TRACE_PR_EMIT_DESTROY_NAME(p)
-#define _TRACE_DESTROY_EH(p)
 #define _TRACE_EMIT_CONTROL_TIME(m, l)
 #define _TRACE_COMM_EMIT_SMSG(a, c, i)
 #define _TRACE_COMM_EMIT_SNOTIFICATION(a, c, s, p)
@@ -329,7 +248,6 @@ int em_event(tracebuf_t *);
 #define _TRACE_COMM_EMIT_SNOTIFICATION_DEA(c, s, p)
 #define _TRACE_COMM_EMIT_SNOTIFICATION_UN(c, s, p)
 #define _TRACE_COMM_EMIT_SNOTIFICATION_QUN(s, p)
-#define _TRACE_COMM_EMIT_SIGNAL(t, s)
 #define _TRACE_COMM_EMIT_REPLY(a, c, i)
 #define _TRACE_COMM_EMIT_ERROR(a, c, i)
 #define _TRACE_COMM_IPC_RET(a)

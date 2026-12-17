@@ -6,37 +6,21 @@
  */
 
 /*
- * hartwatch.c — per-hart neighbour watchdog (CONFIG_STALL_DETECTOR).
+ * Per-hart neighbour watchdog (CONFIG_STALL_DETECTOR).
  *
- * The heartbeat stall detector (stall-detector.c) keys on the boot hart's clock
- * and goes blind if that hart wedges. Here every hart instead watches the next
- * online entry of hart_ids[] (the monitor hart is not in that list): each
- * supervisor timer interrupt a hart takes bumps its pc_timer_progress, and the
- * watcher names a neighbour whose counter has not moved for
- * HARTWATCH_TIMEOUT_SEC of rdtime. An idle hart still wakes at least every
- * IDLE_MAX_SLEEP_NS (50 ms), so no idle exemption exists: a silent hart is
- * either spinning with interrupts off or dead.
+ * The heartbeat stall detector goes blind if the boot hart wedges. Here every
+ * hart watches the next online hart: each timer interrupt bumps its
+ * pc_timer_progress, and the watcher names a neighbour whose counter has not
+ * moved for HARTWATCH_TIMEOUT_SEC. An idle hart still wakes every
+ * IDLE_MAX_SLEEP_NS, so a silent hart is spinning with interrupts off or dead.
  *
  * Shared-state invariant:
- *   - pc_timer_progress: single writer (the owner hart, relaxed fetch_add in
- *     the timer trap), any reader (relaxed load; "did it move" needs no order).
- *   - hw_seen/hw_stamp/hw_latched[t]: written by the watcher of hart t, which
- *     is one hart at a time. If the topology changes and two watchers briefly
- *     overlap, the latch is claimed with an atomic exchange, so at most one of
- *     them reports; the other fields are idempotent.
- *   - Nothing here takes a lock or waits on another hart. The report goes out
- *     through kprintf_emergency(): the console lock gets a bounded number of
- *     tries, after which the line is written to the console without it (the
- *     stalled hart may be the lock's owner for good), so the report is never
- *     lost or delayed and no hart's hold on the lock is ever cleared.
- *
- * Each hart polls at most every HARTWATCH_POLL_MS (per-hart deadline, touched
- * only by that hart).
- *
- * One report is emitted per silent episode; the latch re-arms when the hart's
- * counter moves again.
- *
- * License: Apache-2.0
+ *   - pc_timer_progress: single writer (owner hart), relaxed readers.
+ *   - hw_seen/hw_stamp/hw_latched[t]: written by t's watcher; if two watchers
+ *     briefly overlap the latch is an atomic exchange, so one reports.
+ *   - Nothing takes a lock or waits on another hart: kprintf_emergency() gives
+ *     up on the console lock after bounded tries (the stalled hart may own it).
+ * One report per silent episode; the latch re-arms when the counter moves.
  */
 
 #include <core/globals.h>
@@ -47,22 +31,15 @@
 /* Silence that names a hart, in seconds of rdtime. */
 #define HARTWATCH_TIMEOUT_SEC 2U
 
-/* Each hart re-checks its neighbour at most this often (milliseconds of
- * rdtime). A busy hart takes a timer interrupt every tick (1 kHz at the default
- * CONFIG_TIMER_HZ), and the watch needs nothing like that resolution: the rate
- * limit keeps the common case to one rdtime read and a compare, which is what
- * holds the preempt-latency cost of the option down.
+/* Poll period: keeps the common timer tick to one rdtime read and a compare,
+ * which bounds the preempt-latency cost of the option.
  */
 #define HARTWATCH_POLL_MS 50U
 
-/* Console-lock acquisition attempts before the report is written without the
- * lock (and before a parked line is left for later).
- */
+/* Console-lock tries before the report is written without the lock. */
 #define HARTWATCH_LOCK_RETRIES 20000U
 
-/* Per-watcher poll deadline, one cache line per hart; each entry is touched
- * only by its own hart, so there is no sharing.
- */
+/* Per-watcher poll deadline, one cache line per hart, touched only by it. */
 static struct {
     uint64_t next;
 } __attribute__((aligned(64))) hw_poll[CONFIG_PROCESSORS_MAX];
@@ -72,14 +49,8 @@ static _Atomic unsigned long hw_seen[CONFIG_PROCESSORS_MAX]; /* progress seen */
 static _Atomic uint64_t hw_stamp[CONFIG_PROCESSORS_MAX]; /* rdtime of that */
 static atomic_bool hw_latched[CONFIG_PROCESSORS_MAX];    /* reported */
 
-/* hartwatch_report — name a silent hart. Parameters:
- *   target : hart ID that stopped taking timer interrupts.
- *   stamp  : rdtime at which its progress counter last moved.
- *   now    : current rdtime.
- * Runs in timer-trap context. The target's active thread is read inside an
- * RCU-sched read section: this hart is in interrupt context and so cannot pass
- * a quiescent state, which keeps the thread and its process from being freed
- * under us.
+/* Name a silent hart. The target's active thread is read inside an RCU-sched
+ * section, which keeps the thread and its process from being freed under us.
  */
 static void hartwatch_report(unsigned target, uint64_t stamp, uint64_t now)
 {
@@ -107,11 +78,7 @@ static void hartwatch_report(unsigned target, uint64_t stamp, uint64_t now)
         (unsigned long) (stamp * 1000 / cps), pid, tid);
 }
 
-/* hartwatch_tick — check this hart's neighbour. Called from every hart's
- * supervisor-timer trap (arch/riscv/trap-handler.c), SIE off, before the
- * in-kernel short-circuit. Lock-free; the report is the only slow step and runs
- * once per silent episode.
- */
+/* Check this hart's neighbour; from every hart's timer trap, SIE off. */
 void hartwatch_tick(void)
 {
     unsigned n = num_processors;
@@ -127,9 +94,7 @@ void hartwatch_tick(void)
     hw_poll[self].next =
         now + qtimeptr->cycles_per_sec / 1000 * HARTWATCH_POLL_MS;
 
-    /* A report parked behind a busy console lock goes out as soon as the lock
-     * is free, not only on this hart's next unrelated print.
-     */
+    /* Flush a report parked behind a busy console lock. */
     kprintf_flush_parked(HARTWATCH_LOCK_RETRIES);
     uint64_t online = cpu_online_snapshot();
     if (n < 2 || !cpu_in_mask(online, self))

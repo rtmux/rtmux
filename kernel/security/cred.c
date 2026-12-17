@@ -13,7 +13,7 @@ void rdecl cred_dirty(process_t *prp)
         vector_t *vec;
         int i;
 
-        /* Don't allow the prp sequence number to be zero.. */
+        /* Never zero: a zero connection seq marks dirty credentials. */
         ++prp->seq;
         for (vec = &prp->fdcons;;) {
             for (i = 0; i < vec->nentries; ++i) {
@@ -22,7 +22,6 @@ void rdecl cred_dirty(process_t *prp)
                 if ((cop = VECP2(cop, vec, i))) {
                     if (cop->type == TYPE_CONNECTION && cop->process == prp &&
                         (cop->flags & COF_NETCON) == 0) {
-                        /* Seq connection to zero indicate DIRTY credentials */
                         cop->un.lcl.seq = 0;
                     }
                 }
@@ -35,10 +34,9 @@ void rdecl cred_dirty(process_t *prp)
     }
 }
 
-/* The entry a cred_set may need, taken before cred_slock: a pool that has to
- * grow goes to the heap allocator, which must not run in the lock's
- * interrupts-off window. fresh is NULL when there is no memory; a cred_set that
- * finds an interned match needs none.
+/* The entry a cred_set may need, taken before cred_slock: a growing pool
+ * reaches the heap allocator, which must not run interrupts-off. fresh is NULL
+ * when there is no memory.
  */
 struct cred_spare rdecl cred_spare_alloc(void)
 {
@@ -47,9 +45,8 @@ struct cred_spare rdecl cred_spare_alloc(void)
     return spare;
 }
 
-/* Free, after cred_slock is released (a free can reach the heap allocator too),
- * a fresh entry cred_set left unused (it found a match, perhaps one made since
- * the entry was taken, or had nothing to change) and the entry it retired.
+/* Free, after cred_slock is released, the fresh entry cred_set left unused and
+ * the entry it retired.
  */
 void rdecl cred_spare_free(struct cred_spare *spare)
 {
@@ -72,16 +69,11 @@ void rdecl cred_drop(const process_t *prp, credential_t **pcrp)
     cred_spare_free(&spare);
 }
 
-/* Point *pcrp at a credential holding cip (NULL: none), sharing an interned one
- * when it matches and dropping the old link. A new entry is made of
- * spare->fresh (cred_spare_alloc), which is cleared when taken; an old entry
- * left without links is unlinked and handed back in spare->retired, for
- * cred_spare_free. The replacement is found or made before the old link goes:
- * on EAGAIN, no match and no fresh entry, *pcrp still names the credential it
- * had, with its link, so a failed change leaves the process as it was. prp is
- * the process the change is for: the one whose credential changes, or the
- * creator of a new child. Under cred_slock (credential_list and the links
- * counts).
+/* Point *pcrp at a credential holding cip (NULL: none), sharing an interned
+ * match, else using spare->fresh; an old entry left without links goes to
+ * spare->retired. The replacement is held before the old link drops, so EAGAIN
+ * (no match, no fresh entry) leaves *pcrp as it was. prp is the process the
+ * change is for (or a new child's creator). Under cred_slock.
  */
 int rdecl cred_set(const process_t *prp,
                    credential_t **pcrp,
@@ -95,9 +87,7 @@ int rdecl cred_set(const process_t *prp,
 
     size = 0;
     if (cip) {
-        /* Work on one copy: cip can be roottask memory, and a second read of
-         * ngroups after the clamp could size the copy below past grouplist.
-         */
+        /* One copy: cip can be roottask memory, so ngroups is read once. */
         info = *cip;
         if (info.ngroups > NUM_ELTS(info.grouplist))
             info.ngroups = NUM_ELTS(info.grouplist);
@@ -112,14 +102,12 @@ int rdecl cred_set(const process_t *prp,
             crash();
 #endif
 
-        /* If there was no change ignore the request. */
         if (cip && memcmp(&old->info, cip, size) == 0) {
             return EOK;
         }
     }
 
     if (cip) {
-        /* Try and find an existing match and link to it first. */
         for (crp = credential_list; crp; crp = crp->next) {
             if (crp->info.ruid == cip->ruid &&
                 memcmp(&crp->info, cip, size) == 0) {
@@ -128,7 +116,6 @@ int rdecl cred_set(const process_t *prp,
             }
         }
 
-        /* No match so we need to create a new entry. */
         if (!crp) {
             if (inject_cred_alloc_fails(prp) || !spare->fresh)
                 return EAGAIN;
@@ -141,9 +128,6 @@ int rdecl cred_set(const process_t *prp,
         }
     }
 
-    /* Drop the old link now that the replacement is held, and retire the old
-     * entry if nothing uses it any more.
-     */
     if (old && --old->links == 0) {
         LINK1_REM(credential_list, old, credential_t);
         spare->retired = old;

@@ -39,8 +39,6 @@ void rdecl block(void);
 void block_interrupt_wait(void);
 void trace_ring_span(uint64_t *first, uint64_t *last);
 void rdecl unready(thread_t *thp, int newstate);
-void __attribute__((noreturn)) rdecl
-unready_release_and_exit(thread_t *thp, int newstate, kspinlock_t *to_release);
 void rdecl stop_threads(process_t *prp, unsigned flags, unsigned iflags);
 void rdecl cont_threads(process_t *prp, unsigned flags);
 int rdecl stop_one_thread(process_t *prp,
@@ -77,7 +75,6 @@ void rdecl object_free_track_heap_detail(process_t *prp,
                                          bool *heap_returned,
                                          uint64_t *cache_clear_cycles,
                                          uint64_t *cache_link_cycles);
-unsigned rdecl object_register_data(soul_t *soulp, size_t size);
 #define object_to_data(o, c) ((void *) ((char *) (o) + (c)))
 #define object_from_data(o, c) ((void *) ((char *) (o) - (c)))
 void *rdecl vector_lookup(vector_t *vec, unsigned id);
@@ -195,12 +192,6 @@ int rdecl thread_create(thread_t *act,
                         const struct sigevent *evp,
                         unsigned thread_create_flags,
                         const struct _thread_attr *kattr);
-int rdecl kernel_thread_create(void (*entry)(void *),
-                               void *arg,
-                               unsigned priority,
-                               unsigned runmask,
-                               thread_t **out);
-int rdecl kernel_thread_checkpoint(CPU_REGISTERS *regs);
 void rdecl thread_destroy(thread_t *thp);
 
 /* Finish reaps whose grace periods have passed. A poll temporarily takes the
@@ -309,8 +300,6 @@ void *_sreallocfunc(void *data,
                     enum heap_choice heap);
 void _sfree(void *data, size_t size);
 void kheap_held_adjust(size_t size, int sign);
-int purger_register(int (*purge)(size_t), unsigned prio);
-int purger_invoke(size_t amount);
 
 process_t *rdecl lookup_pid(pid_t pid);
 process_t *rdecl
@@ -326,10 +315,6 @@ connect_t *rdecl lookup_rcvid(kcall_args_t *kap, int rcvid, thread_t **thpp);
  */
 void rdecl lookup_rcvid_release(void);
 limits_t *rdecl lookup_limits(uid_t uid);
-ksync_t *rdecl sync_create(process_t *bill_prp, sync_t *sync, unsigned flags);
-int rdecl sync_destroy(process_t *prp, sync_t *sync);
-ksync_t *rdecl sync_lookup(sync_t *sync, unsigned create);
-void rdecl sync_wakeup(ksync_t *syp, int all);
 bool rdecl sync_chain_force_ready(thread_t *thp, const uint32_t *wake_seq);
 
 notification_t *rdecl notification_add_reserved(channel_t *chp,
@@ -483,7 +468,6 @@ int rdecl debug_break_list(process_t *pid, debug_breaklist_t *dbp);
 void rdecl debug_free(debug_t *dep);
 
 void rdecl send_ipi(unsigned cpu, int cmd);
-void rdecl smp_flush_tlb(void);
 bool cpu_icache_sync_all(void);
 
 struct asinfo_entry;

@@ -28,9 +28,7 @@
 #define RTMUX_CAP_GEN_MAX UINT32_MAX
 #define RTMUX_CAP_TRANSFER_MAX 4U
 
-/* Walks over many tables that may revoke one object's caps at once, one per
- * sweeper (a hart, in the kernel): see rtmux_cap_sweep_begin().
- */
+/* Concurrent revocation sweeps, one per hart (rtmux_cap_sweep_begin). */
 #ifdef KERNEL_INTERNAL
 #define RTMUX_CAP_SWEEPERS CONFIG_PROCESSORS_MAX
 #else
@@ -46,12 +44,9 @@ enum rtmux_cap_state {
     RTMUX_CAP_DEAD,
 };
 
-/* Object class a capability names. ENDPOINT is 0 so a zero-initialized or
- * recycled slot keeps today's endpoint meaning, and every current caller stays
- * ENDPOINT. PROCESS and THREAD exist for the typed per-object direction; they
- * become live only once a table holds more than one class, at which point a
- * type-discriminating lookup keeps a process cap from being resolved through
- * the endpoint path when both name the same object pointer.
+/* Object class a capability names. ENDPOINT is 0, so a zeroed slot is an
+ * endpoint; typed lookups keep a cap of one class from resolving as another
+ * that names the same pointer.
  */
 enum rtmux_cap_obj_type {
     RTMUX_CAP_TYPE_ENDPOINT = 0,
@@ -85,17 +80,10 @@ typedef struct rtmux_cap_table {
     uint32_t nslots;
     bool group_wrapped; /* next_group has wrapped: ids may alias a live group */
     uint64_t next_group; /* monotonic group-id source; 0 means unassigned */
-    /* Per-table FIFO ticket lock, deliberately outside the kspinlock_t LOCK
-     * framework so this table stays self-contained and embeddable. It is
-     * therefore NOT covered by CONFIG_LOCK_DEBUG cycle detection. Invariant
-     * that keeps it deadlock-free: a cap_lock() is always a LEAF acquire — no
-     * kspinlock_t or other cap_lock may be taken while one is held (transfer's
-     * cap_lock_pair takes two cap_locks, but always in pointer order, which is
-     * the only nesting permitted). Callers take their kspinlock_t (e.g.
-     * process_vector_slock) FIRST, then the cap_lock. Cap ops run in thread
-     * context only. Keeping interrupts enabled lets device interrupts run
-     * during bulk capability operations. A preempted ticket holder can delay
-     * waiters.
+    /* FIFO ticket lock outside the kspinlock_t framework (not seen by
+     * CONFIG_LOCK_DEBUG). Always a LEAF: callers take any kspinlock_t first,
+     * and the only nesting is cap_lock_pair's two locks in pointer order.
+     * Thread context only, interrupts left enabled.
      */
     rtmux_cap_lock_t lock;
     uint64_t alloc_count;
@@ -124,23 +112,15 @@ typedef struct rtmux_cap_stats {
     int last_denied;
 } rtmux_cap_stats_t;
 
-/* Deliberately uncontracted, unlike the two decoders below. Nothing in the
- * proof set calls it, and an ACSL contract on a function that is not proved is
- * an axiom every goal above it would rest on. A shift-or postcondition here
- * also does not discharge: the provers handle the arithmetic form and not the
- * bitwise one. Contract it when a proof needs it, and prove it in the same
- * change.
+/* Deliberately uncontracted: an unproved ACSL contract is an axiom. Contract
+ * and prove it together when a proof needs it.
  */
 static inline rtmux_cap_t rtmux_cap_make(uint32_t generation, uint32_t slot)
 {
     return ((uint64_t) generation << RTMUX_CAP_GEN_SHIFT) | slot;
 }
 
-/* The two decoders carry ACSL contracts for Frama-C/WP. Without them WP treats
- * each call as assigning \everything and loses the caller's own preconditions
- * across it, so the contracts in kernel/cap/table.c cannot be discharged. See
- * formal/framac/.
- */
+/* ACSL contracts for Frama-C/WP, needed by kernel/cap/table.c's proofs. */
 /*@ assigns \nothing;
     ensures \result == (uint32_t) (cap & RTMUX_CAP_SLOT_MASK);
  */
@@ -170,11 +150,8 @@ int rtmux_cap_alloc_context(rtmux_cap_table_t *table,
                             uint32_t rights,
                             rtmux_cap_t *out);
 
-/* Allocate a capability of an explicit object class. The plain alloc entry
- * points above are ENDPOINT; this one is how the typed per-object direction
- * mints a PROCESS or THREAD cap. rtmux_cap_lookup_pin(_context) accepts only
- * ENDPOINT, so a non-endpoint cap must be resolved through
- * rtmux_cap_lookup_pin_typed with the matching type.
+/* Allocate a cap of obj_type (the plain allocs make ENDPOINT); resolve it with
+ * rtmux_cap_lookup_pin_typed.
  */
 int rtmux_cap_alloc_typed(rtmux_cap_table_t *table,
                           void *object,
@@ -197,9 +174,8 @@ int rtmux_cap_lookup_pin_context(rtmux_cap_table_t *table,
                                  void **object,
                                  uint64_t *context);
 
-/* Pin a capability only if its object class matches obj_type. The plain lookup
- * entry points above demand ENDPOINT; this one resolves a PROCESS or THREAD cap
- * and rejects a type mismatch with ESTALE before the rights check.
+/* Pin a cap only of obj_type (the plain lookups demand ENDPOINT); a mismatch is
+ * ESTALE, checked before the rights.
  */
 int rtmux_cap_lookup_pin_typed(rtmux_cap_table_t *table,
                                rtmux_cap_t cap,
@@ -208,17 +184,15 @@ int rtmux_cap_lookup_pin_typed(rtmux_cap_table_t *table,
                                void **object,
                                uint64_t *context);
 
-/* Drops one pin.
+/* Drop one pin.
  *
- * Returns the underlying object iff this was the final pin on a revoked slot
- * (caller then owns its destruction); NULL otherwise.
+ * Returns the object iff this was the last pin on a revoked slot (the caller
+ * then destroys it), else NULL.
  */
 void *rtmux_cap_unpin(rtmux_cap_table_t *table, rtmux_cap_t cap);
 
-/* Revokes the cap. Blocks new lookups immediately; if no pins are outstanding
- * the object is returned via *dead (may be NULL if the caller doesn't need it),
- * otherwise the final rtmux_cap_unpin() returns it. The object thus comes back
- * for destruction exactly once.
+/* Revoke the cap, blocking new lookups. The object comes back for destruction
+ * exactly once: via *dead (may be NULL) if unpinned, else from the last unpin.
  */
 int rtmux_cap_revoke(rtmux_cap_table_t *table, rtmux_cap_t cap, void **dead);
 int rtmux_cap_abort(rtmux_cap_table_t *table, rtmux_cap_t cap);
@@ -236,10 +210,8 @@ int rtmux_cap_transfer_to(rtmux_cap_table_t *src_table,
                           rtmux_cap_t *out,
                           size_t nxfers);
 
-/* rtmux_cap_transfer_to that also reports, on success, each transferred cap's
- * object pointer and context in objects[i] and contexts[i] (either may be
- * NULL), read under the table locks the transfer already holds: a caller that
- * acts on the kind of cap it moved needs no second lookup of it.
+/* rtmux_cap_transfer_to that also reports each moved cap's object and context
+ * (either array may be NULL), read under the transfer's table locks.
  */
 int rtmux_cap_transfer_to_ctx(rtmux_cap_table_t *src_table,
                               rtmux_cap_table_t *dst_table,
@@ -249,20 +221,16 @@ int rtmux_cap_transfer_to_ctx(rtmux_cap_table_t *src_table,
                               const void **objects,
                               uint64_t *contexts);
 
-/* Bounded scan for a live capability naming "object" that carries at least the
- * requested rights. Unlike rtmux_cap_lookup_pin this matches on the object
- * pointer, not the (table-local) cap id, so it works across process tables: an
- * IPC-transferred cap names the same object under a new receiver-local id. Does
- * not pin. Connect-time authority check only, off the message hot path.
+/* Bounded scan for a live cap naming object with at least rights; matches the
+ * object, not the table-local id, so it works across tables. Does not pin.
+ * Connect-time check only, off the message hot path.
  */
 bool rtmux_cap_has_object(rtmux_cap_table_t *table,
                           const void *object,
                           uint32_t rights);
 
-/* Same bounded scan, but also requires the cap's object class to be obj_type.
- * Use this when the object pointer alone is not a safe discriminator, i.e. a
- * security-sensitive gate that must not admit a cap of another class that
- * happens to name the same address.
+/* The same, also requiring obj_type, for gates where the pointer alone is not a
+ * safe discriminator.
  */
 bool rtmux_cap_has_object_typed(rtmux_cap_table_t *table,
                                 const void *object,
@@ -274,10 +242,8 @@ int rtmux_cap_revoke_object(rtmux_cap_table_t *table, const void *object);
  * table only: a transfer could copy a cap from a table not yet visited into one
  * already done. From rtmux_cap_sweep_begin() to rtmux_cap_sweep_end() every
  * transfer of a cap naming object fails with ESTALE, as if the walk had reached
- * its source first. Each sweeper runs one walk at a time.
- *
- * Return value: EOK; EINVAL for a bad sweeper or no object; EBUSY when the
- * sweeper has a walk under way.
+ * its source first. Each sweeper runs one walk at a time: EBUSY if one is under
+ * way, EINVAL for a bad sweeper or no object.
  */
 int rtmux_cap_sweep_begin(unsigned sweeper, const void *object);
 void rtmux_cap_sweep_end(unsigned sweeper);

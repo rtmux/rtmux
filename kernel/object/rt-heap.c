@@ -33,10 +33,8 @@ static struct rt_heap_rec {
     _Atomic uint8_t state;
 } rt_heap_recs[RT_HEAP_RECS];
 
-/* The realtime class of a kernel call number or in-kernel phase (pc_syscall).
- * Object creation and teardown calls (channels, connections, threads, timers,
- * interrupt attach), the sync calls and the privileged roottask calls are not
- * realtime paths here; docs/kstats.md says why.
+/* Realtime class of a kernel call or in-kernel phase (pc_syscall); which calls
+ * are excluded and why is in docs/kstats.md.
  */
 static uint8_t rt_heap_call_ctx(int call)
 {
@@ -74,10 +72,8 @@ void rt_heap_note(size_t size, const void *site)
     int call = __atomic_load_n(&pcpu_array[cpu].pc_syscall, __ATOMIC_RELAXED);
     uint64_t n;
 
-    /* A mark wins: a trap handler's own, or an allowed exception's, which is
-     * not counted. Otherwise a kernel call or in-kernel phase in progress on
-     * this hart names the path. Outside both (a kernel thread, or the idle
-     * loop) the allocation is not on a realtime path.
+    /* A mark (trap handler or uncounted allowed exception) wins, then the call
+     * or phase in progress; otherwise not a realtime path.
      */
     if (ctx == RT_HEAP_CTX_EXEMPT)
         return;

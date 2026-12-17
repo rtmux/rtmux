@@ -18,40 +18,46 @@
         return EINVAL;     \
     }
 
-/* Timer territory. Live kcalls: 70-75 (alarm = ENOSYS).
- *
- * Shared state:
- *   - prp->timers (per-process vector_t) — vector_add, vector_rem and every
- *     lookup run under prp->vec_slock.
- *   - tip->refs — lifetime: a lookup takes a reference under vec_slock
- *     (timer_hold) and drops it with timer_put, so a destroy on another hart
- *     cannot free a timer a settime or info is using; the last put frees it.
- *   - tip->{flags, itime, thread, event} — per-ktimer_t; tip->lock
- *     (LOCK_CLASS_TIMER) initialized in timer_alloc. Settime and info take
- *     it; destroy only marks the timer destroyed, so it never waits for a
- *     settime inside it. The expiry and destroy's retirement write flags and
- *     itime under timer_wheel_slock alone, so settime and info read those
- *     inside tip->lock under the wheel lock too (timer_deactivate_remaining,
- *     timer_snapshot). vec_slock (PROCVEC) ranks after the timer lock, so the
- *     two are never nested. A destroyed timer is never put back on the wheel
- *     (timer_retire).
- *   - Active-timer wheel — managed by timer_activate/deactivate
- *     internals; self-locking via the timer subsystem.
+/* Shared state:
+ *   - prp->timers: every add, remove and lookup runs under prp->vec_slock.
+ *   - tip->refs: a lookup takes a reference under vec_slock (timer_hold) and
+ *     drops it with timer_put, so a destroy on another hart cannot free a
+ *     timer a settime or info is using; the last put frees it.
+ *   - tip->{flags, itime, thread, event}: guarded by tip->lock, taken by
+ *     settime and info. Destroy only marks the timer destroyed, so it never
+ *     waits for a settime. The expiry and timer_retire write flags and itime
+ *     under timer_wheel_slock alone, so settime and info read them under the
+ *     wheel lock too. vec_slock (PROCVEC) ranks after the timer lock; the two
+ *     never nest. A destroyed timer never goes back on the wheel.
  */
 
-/* Whether a timer found in prp->timers is being destroyed and so counts as
- * gone: its destroy retires it before it takes it out of the vector.
+/* A timer being destroyed counts as gone: its destroy retires it before it
+ * takes it out of the vector.
  */
 static inline bool timer_gone(const ktimer_t *tip)
 {
     return __atomic_load_n(&tip->destroyed, __ATOMIC_ACQUIRE) != 0;
 }
 
-/* Take a reference to a timer just looked up in prp->timers, under its
- * vec_slock.
- *
- * Return value: tip, or NULL when it is NULL or being destroyed.
+/* Arm tip's first expiry: absolute nsec (TOD-based unless CLOCK_MONOTONIC), or
+ * nsec from now, exact with no tick roundup.
  */
+static inline void timer_set_expiry(ktimer_t *tip, uint64_t nsec, bool abs)
+{
+    tip->flags &= (uint8_t) ~RTMUX_TI_TOD_BASED;
+    if (abs) {
+        tip->flags |= RTMUX_TI_ABSOLUTE;
+        tip->itime.nsec = nsec;
+        if (tip->clockid != CLOCK_MONOTONIC)
+            tip->flags |= RTMUX_TI_TOD_BASED;
+    } else {
+        tip->flags &= (uint8_t) ~(RTMUX_TI_ABSOLUTE | RTMUX_TI_TOD_BASED);
+        SNAP_TIME_INLINE(tip->itime.nsec, 0);
+        tip->itime.nsec += nsec;
+    }
+}
+
+/* Reference a timer just looked up under vec_slock; NULL if gone. */
 static ktimer_t *timer_ref_locked(ktimer_t *tip)
 {
     if (!tip || timer_gone(tip))
@@ -60,11 +66,8 @@ static ktimer_t *timer_ref_locked(ktimer_t *tip)
     return tip;
 }
 
-/* Look up timer id of prp and take a reference to it. Parameters:
- *   prp : owning process
- *   id  : index in prp->timers
- * Return value: the timer, to be released with timer_put, or NULL (also for
- *               one being destroyed).
+/* Look up and reference timer id of prp (release with timer_put); NULL if
+ * absent or being destroyed.
  */
 ktimer_t *rdecl timer_hold(process_t *prp, unsigned id)
 {
@@ -76,10 +79,8 @@ ktimer_t *rdecl timer_hold(process_t *prp, unsigned id)
     return tip;
 }
 
-/* Drop a reference timer_hold or the timers vector held. The last one frees the
- * timer, which its destroy retired first, so it is off the wheel for good. The
- * last put runs timer_free, so a caller holds no spinlock and is outside any
- * RCU read section: the kernel calls here and thread_destroy's timer walk.
+/* Drop a reference. The last one runs timer_free, so a caller holds no spinlock
+ * and is outside any RCU read section.
  */
 void rdecl timer_put(process_t *prp, ktimer_t *tip)
 {
@@ -87,11 +88,9 @@ void rdecl timer_put(process_t *prp, ktimer_t *tip)
         timer_free(prp, tip);
 }
 
-/* Destroy timer id of prp. It is retired (no later expiry fires it, and a
- * settime holding it leaves it off the wheel) before it leaves prp->timers, so
- * a thread-exit walk that no longer finds it cannot leave it firing at the
- * exiting thread. Then the vector's reference is dropped; a settime or info
- * still holding the timer keeps it until its own timer_put.
+/* Destroy timer id of prp. It is retired before it leaves prp->timers, so a
+ * thread-exit walk that no longer finds it cannot leave it firing at the
+ * exiting thread. A settime or info still holding it keeps it until its put.
  */
 static int timer_remove(process_t *prp, unsigned id)
 {
@@ -134,49 +133,37 @@ int kdecl ksys_timer_create(thread_t *act, struct kcall_args_timer_create *kap)
 
     prp = act->process;
 
-    /* Allocate a timer entry. */
     if (!(tip = timer_alloc(prp))) {
         return EAGAIN;
     }
 
     tip->clockid = (uint8_t) kap->id;
-    {
-        tip->event = ev;
+    tip->event = ev;
+    if (SIGEV_GET_TYPE(&tip->event) == SIGEV_NOTIFICATION) {
+        int status = sigevent_notification_target(&tip->event);
 
-        if (SIGEV_GET_TYPE(&tip->event) == SIGEV_NOTIFICATION) {
-            int status = sigevent_notification_target(&tip->event);
+        /* Another process's channel takes only user-range codes. */
+        if (status == EOK && sigevent_register_check(&tip->event) != EOK)
+            status = EINVAL;
 
-            if (status != EOK) {
-                timer_free(prp, tip);
-                return status;
-            }
-
-            /* Another process's channel takes only user-range codes. */
-            if (sigevent_register_check(&tip->event) != EOK) {
-                timer_free(prp, tip);
-                return EINVAL;
-            }
-
-            /* Reserve one notification soul so timer-expiry delivery from the
-             * fire path is allocation-free (§15). Fail the create rather than
-             * risk a dropped wakeup under memory pressure later.
-             */
-            if (!object_reserve(&notification_souls)) {
-                timer_free(prp, tip);
-                return EAGAIN;
-            }
-            tip->nresv = 1;
+        /* Reserve a notification soul so expiry delivery is allocation-free
+         * (§15): fail now rather than drop a wakeup later.
+         */
+        if (status == EOK && !object_reserve(&notification_souls))
+            status = EAGAIN;
+        if (status != EOK) {
+            timer_free(prp, tip);
+            return status;
         }
+        tip->nresv = 1;
     }
 
     tip->flags &= (uint8_t) ~RTMUX_TI_ACTIVE;
     tip->flags |= RTMUX_TI_TARGET_PROCESS;
 
-    /* Add the timer to the process's timers vector. The timer id goes in the
-     * top 16 bits of the notify type before a lookup can see it: it is used in
-     * intrevent_drain() to adjust overruns; interevent_exe() only looks at the
-     * lower 16 bits. A full vector is grown with the lock dropped (vector_grow)
-     * and the add made again.
+    /* The timer id goes in the top 16 bits of the notify type before a lookup
+     * can see it (intrevent_drain() uses it for overruns). A full vector is
+     * grown with the lock dropped and the add retried.
      */
 retry_add:
     kspinlock_lock(&prp->vec_slock);
@@ -194,10 +181,7 @@ retry_add:
     return ENOERROR;
 }
 
-
-/* _timer_destroy — internal variant with explicit process pointer, for
- * kext_timer_destroy.
- */
+/* For kext_timer_destroy. */
 int _timer_destroy(process_t *prp, int id)
 {
     return timer_remove(prp, (unsigned) id);
@@ -209,7 +193,6 @@ int kdecl ksys_timer_destroy(thread_t *act,
 {
     return timer_remove(act->process, (unsigned) kap->id);
 }
-
 
 /* #72 __timer_settime. The reference timer_hold takes keeps tip alive across a
  * destroy on another hart; tip->lock serializes settime calls on tip.
@@ -227,8 +210,6 @@ int kdecl ksys_timer_settime(thread_t *act,
     left.nsec = 0;
     left.interval_nsec = 0;
 
-
-    /* Make sure timer is valid. */
     if ((tip = timer_hold(act->process, (unsigned) kap->id)) == NULL) {
         return EINVAL;
     }
@@ -240,20 +221,14 @@ int kdecl ksys_timer_settime(thread_t *act,
         return EFAULT;
     }
 
-    /* The timer's own lock makes the read of the time left, the deactivation
-     * and the rearm one step against another settime of the same timer from
-     * another thread, which would otherwise activate it while it is queued.
-     * Taken before timer_wheel_slock, which timer_deactivate and the activation
-     * take inside it (the order ktimer_t.lock documents); user memory is read
-     * before it and written after it, as the lock disables interrupts.
+    /* tip->lock makes read-left, deactivate and rearm one step against a
+     * concurrent settime of the same timer. It nests outside timer_wheel_slock;
+     * user memory is touched only outside it, as it disables interrupts.
      */
     kspinlock_lock(&tip->lock);
 
-    /* If the timer is active we must unlink it from the list of active timers.
-     * To let the user know if a real event was queued, we adjust the time left.
-     * If nsec is zero, we guarantee the event was queued. The time left is read
-     * in the same wheel-lock hold, as an expiry rearms the timer under that
-     * lock alone.
+    /* A zero time left means the event was queued, so an active timer reports
+     * at least 1.
      */
     if (!timer_deactivate_remaining(tip, kap->oitime ? &left : NULL)) {
         left.nsec = 0;
@@ -269,33 +244,14 @@ int kdecl ksys_timer_settime(thread_t *act,
         return EINVAL;
     }
 
-    /* Check for timer disable (nsec == 0). */
+    /* nsec == 0 disables the timer. */
     if (in.nsec != 0) {
-        tip->flags &= (uint8_t) ~RTMUX_TI_TOD_BASED;
-        if (kap->flags & TIMER_ABSTIME) {
-            tip->flags |= RTMUX_TI_ABSOLUTE;
-            tip->itime.nsec = in.nsec;
-            if (tip->clockid != CLOCK_MONOTONIC) {
-                tip->flags |= RTMUX_TI_TOD_BASED;
-            }
-        } else {
-            tip->flags &= (uint8_t) ~(RTMUX_TI_ABSOLUTE | RTMUX_TI_TOD_BASED);
-            SNAP_TIME_INLINE(tip->itime.nsec, 0);
-
-            /* Exact relative deadline — no tick roundup; the rearm path fires
-             * at the earlier of the next periodic tick and the earliest active
-             * timer.
-             */
-            tip->itime.nsec += in.nsec;
-        }
-
-        /* Save interval of the timer (repeat rate). This may be zero. */
+        timer_set_expiry(tip, in.nsec, (kap->flags & TIMER_ABSTIME) != 0);
         tip->itime.interval_nsec = in.interval_nsec;
         tip->flags &= (uint8_t) ~RTMUX_TI_EXPIRED;
 
         /* Releases tip->lock before a past-deadline fire is delivered. A
-         * destroy that retired the timer since the check above leaves it
-         * unarmed: report it gone, as the check would have.
+         * destroy since the check above leaves it unarmed: report it gone.
          */
         if (!timer_activate_unlock(tip, act)) {
             timer_put(act->process, tip);
@@ -312,8 +268,7 @@ int kdecl ksys_timer_settime(thread_t *act,
     return EOK;
 }
 
-
-/* #73 timer_info — read tip fields, optionally clear overruns. */
+/* #73 timer_info: read tip fields, optionally clear overruns. */
 int kdecl ksys_timer_info(thread_t *act, struct kcall_args_timer_info *kap)
 {
     ktimer_t *tip = NULL;
@@ -339,15 +294,10 @@ int kdecl ksys_timer_info(thread_t *act, struct kcall_args_timer_info *kap)
         goto out_unlock;
     }
 
-    /* Make sure timer is valid, and hold it against a destroy on another hart
-     * (see timer_hold).
-     */
     id = (unsigned) kap->id;
     kspinlock_lock(&prp->vec_slock);
     if (kap->flags & RTMUX_TIMER_SEARCH) {
-        /* A timer being destroyed is skipped, as if already gone; the check and
-         * the reference are one step, as a destroy can mark it meanwhile.
-         */
+        /* Skip timers being destroyed; check and reference in one step. */
         ktimer_t *found;
 
         tip = NULL;
@@ -370,15 +320,9 @@ int kdecl ksys_timer_info(thread_t *act, struct kcall_args_timer_info *kap)
             goto out_unlock;
         }
 
-        /* xfer_probe directly, not WR_PROBE_INT: the macro's embedded return
-         * would skip out_unlock, and this runs inside the RCU read section
-         * opened above. The bounds failure two lines up already goes there.
-         *
-         * Probe the whole struct, not just otime: the write below stores all of
-         * *inp, so probing one member left the rest of the extent unchecked.
-         * The store itself is fault-safe (see out_unlock) because it sits far
-         * from this probe (the caller can unmap the page in between), so this
-         * probe is the early reject for the deliberate case, not the guarantee.
+        /* Not WR_PROBE_INT: its embedded return would skip out_unlock and leak
+         * the RCU read section. The probe is only an early reject; the
+         * fault-safe copy below is the guarantee.
          */
         if (xfer_probe(inp, sizeof(*inp) / sizeof(int), 1) != 0) {
             status = EFAULT;
@@ -392,9 +336,6 @@ int kdecl ksys_timer_info(thread_t *act, struct kcall_args_timer_info *kap)
             0xffff; /* Turn off timer id in top 16 bits */
         info.notify = info.event.sigev_notify;
 
-        /* The expiry and a destroy write the flags and times under the wheel
-         * lock alone, so they are read under it.
-         */
         timer_snapshot(tip, &info.flags, &info.itime, &info.otime);
 
         /* A reset claims the count with an exchange, so concurrent resets each
@@ -415,15 +356,10 @@ int kdecl ksys_timer_info(thread_t *act, struct kcall_args_timer_info *kap)
         info.clockid = tip->clockid;
         kspinlock_unlock(&tip->lock);
 
-        /* Copy out while tip is held, so a reset whose copy faults gives its
-         * claim back to the same timer.
-         *
-         * Fault-safe, not `*inp = info`: the probe above cannot promise the
-         * page survives to the store, and this kcall arms no fault handler, so
-         * a raw store was an unrecoverable S-mode fault. xfer_memcpy does not
-         * block, so it is safe inside the read section; it recovers into its
-         * own setjmp and returns, which is why it can sit here rather than
-         * after the unlock.
+        /* Copy out while tip is held, so a faulting reset gives its claim back
+         * to the same timer. Fault-safe, not a raw store: this kcall arms no
+         * fault handler. xfer_memcpy does not block, so it is safe in the read
+         * section.
          */
         if (xfer_memcpy(inp, &info, sizeof(info)) != 0) {
             if (reset)
@@ -447,12 +383,9 @@ out_unlock:
     return ENOERROR;
 }
 
-
-/* #75 __timer_timeout — set per-thread timeout for upcoming syscall blocking;
- * if NANOSLEEP requested, block here.
- *
- * Per-thread state mutated: act->{timeout_flags, timeout, args.to.timeptr,
- * state}. All single-writer-by-CPU since act IS the running thread on this CPU.
+/* #75 __timer_timeout: set act's timeout for its next blocking call; a
+ * NANOSLEEP request blocks here. act is this CPU's running thread, the sole
+ * writer of the fields it changes.
  */
 int kdecl ksys_timer_timeout(thread_t *act,
                              struct kcall_args_timer_timeout *kap)
@@ -485,16 +418,12 @@ int kdecl ksys_timer_timeout(thread_t *act,
     if (kap->event)
         sigevent_prio_clamp(act, &ev);
 
-    /* Validate only: the pointer is kept in act->args.to.timeptr and written
-     * back at special-return through xfer_memcpy
-     * (kernel/thread/special-return.c)
-     */
+    /* Validate only: special-return writes it back through xfer_memcpy. */
     if ((kap->timeout_flags & (1 << STATE_NANOSLEEP)) && kap->otime &&
         user_slice_init(act, kap->otime, sizeof(*kap->otime),
                         sizeof(*kap->otime), USER_SLICE_WR, &otime_slice))
         return EFAULT;
 
-    /* Return prev flags and load new flags. */
     unsigned previous = act->timeout_flags;
     if (act->internal_flags & RTMUX_ITF_LOCAL_EXPIRED) {
         if (!kap->timeout_flags)
@@ -513,9 +442,9 @@ int kdecl ksys_timer_timeout(thread_t *act,
         (!kap->ntime || timer_past(id, (int) kap->timeout_flags, &ntime)))
         act->timeout_flags |= RTMUX_FLG_TIMEOUT_IMMEDIATE;
 
-    /* Reuse the thread's timeout timer, which thread_create allocated. Clearing
-     * the timeout keeps it for the next timed wait, so no wait grows the timer
-     * pool; only a thread made at boot gets one here, on its first timed wait.
+    /* Reuse the timeout timer thread_create allocated, so no wait grows the
+     * pool; only a boot-made thread allocates one here, on its first timed
+     * wait.
      */
     tip = act->timeout;
     if (tip && (tip->flags & RTMUX_TI_ACTIVE))
@@ -558,22 +487,20 @@ int kdecl ksys_timer_timeout(thread_t *act,
             tip->flags |= RTMUX_TI_ABSOLUTE;
     }
 
-    /* Must remember address to save time left if a signal hits us. */
+    /* Remember where to save the time left if a signal hits. */
     if (act->timeout_flags & (1 << STATE_NANOSLEEP)) {
         if (PENDCAN(tls_flags_load(act))) {
             SETKIP_FUNC(act, act->process->canstub);
             return ENOERROR;
         }
 
-        act->args.to.timeptr = kap->otime; /* Save return time ptr. */
+        act->args.to.timeptr = kap->otime;
         SETKSTATUS(act, 0);
         inject_block_stall(act);
         thread_wake_open(act, THREAD_WAIT_SLEEP); /* one waker may end it now */
         act->state = STATE_NANOSLEEP;
         _TRACE_TH_EMIT_STATE(act, NANOSLEEP);
-        /* block() is sched_slock-internal; drop preempt fence first. */
         block();
-        return ENOERROR;
     }
     return ENOERROR;
 }

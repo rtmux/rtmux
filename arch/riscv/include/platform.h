@@ -5,11 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * \file riscv/platform.h
- *
- * \note Platform definitions for RISC-V.
- */
+/* Platform definitions for RISC-V. */
 
 #ifndef _RISCV_PLATFORM_H
 #define _RISCV_PLATFORM_H
@@ -24,6 +20,5 @@ int cpuid(void);
 
 #define ARCH_MACHINE_STRING "RISC-V virt"
 
-#define packedstruct struct __attribute__((packed))
 
 #endif

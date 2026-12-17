@@ -10,79 +10,15 @@
 
 #include <core/globals.h>
 
-/* The per-hart "currently active thread" pointer lives in
- * pcpu_array[hart].pc_curthread (offset 0 of struct pcpu).
- * get_active_thread/set_active_thread are the accessor pair; cross-hart
- * self-access goes through get_curthread() (one instruction: "ld reg, 0(tp)").
- */
-
-/* Per-CPU "currently inside a kernel call" depth counter.
- *
- * Set to 1 by __kcall_dispatch right before release_kernel() for a BKL-lifted
- * handler, and cleared after the post-handler acquire_kernel(). Used by
- * in_kernel_context() so that the timer trap handler keeps taking the minimal
- * "rearm only" path during the BKL-released window of a lifted kcall — running
- * the full clock-handler chain there leaks BSS-global addresses through C
- * caller-saved registers into the active thread's reg save area.
- *
- * Always-zero outside the BKL-released kcall window, so it costs nothing for
- * ordinary (BKL-held) kernel work.
+/* Per-CPU kernel-call depth. in_kernel_context() reads it so the timer trap
+ * takes the rearm-only path inside a kcall: running the full clock handlers
+ * there leaks BSS-global addresses through caller-saved registers into the
+ * active thread's save area.
  */
 DEFINE_PER_CPU(unsigned, in_kcall);
 
-/* Per-CPU "currently inside specialret()" flag, in
- * pcpu_array[hart].pc_in_specret.
- *
- * Two CPUs can each have their own thread in specialret simultaneously, so the
- * flag is per-CPU to give each fault handler / xfer-fault path the correct view
- * of "is THIS CPU in specialret right now?". Set to 1 on entry to specialret,
- * back to 0 on exit. Not a nesting counter: the long-standing assertion that
- * specialret is non-reentrant (special-return.c) is preserved.
- */
-
-/* Per-CPU object-allocator override, in
- * pcpu_array[hart].pc_soul_alloc_override. See lock.h for semantics. Default 0
- * (= SOUL_OVERRIDE_NONE) so existing callers see the soul's flags unchanged.
- */
-
-/* Per-CPU "pending preemption priority", in
- * pcpu_array[hart].pc_pending_preempt_prio. Written by
- * sigevent_deliver_inline() in trap context when an IRQ-side wake makes a
- * thread runnable that is higher priority than the kernel extension currently
- * mid-execution on this hart. Read by NEED_PREEMPT (macros.h) from long-running
- * kernel extension loops (xfer, ext/misc, ext/debug, timer batch) to decide
- * whether to KCALL_RESTART and yield to dispatch.
- *
- * Reset to 0 in kernel_exit once dispatch has selected the next active thread —
- * the "pending preemption" is satisfied by the dispatch.
- *
- * Single-writer-per-cpu (the trap on hart X writes prio[X]; no cross-CPU
- * writes), so no atomic needed — plain uint8 store.
- */
-
-/* Per-CPU "last interrupted PC", in pcpu_array[hart].pc_last_kernel_pc.
- * strap_handler_c updates this on every S-mode trap entry, using the trap-frame
- * PC (sepc). When a hart is spinning inside the kernel and a timer interrupt
- * fires, the saved PC IS the kernel-mode spinning location — exactly what the
- * monitor needs to identify which kernel extension is stuck. For U-mode traps
- * the value is the U-mode entry PC (less useful but harmless).
- */
-
-/* Per-CPU "last scause" + IPI receive counter, in
- * pcpu_array[hart].pc_{last_scause,ipi_handler_count}. Updated at trap entry.
- * Lets the monitor confirm whether a remote hart is taking IPI traps (cause=1 =
- * supervisor software int) — and how many times it has run ipi_handler.
- */
-
-/* Per-CPU aggregated control structure.
- *
- * One slot per logical CPU. Allocated as BSS — zero-init is the correct initial
- * state for every field (pc_curthread starts as the idle thread, pc_cpu is
- * stamped by bootstrap).
- *
- * Defined here so it lands adjacent to the other per-CPU storage and stays
- * inside the .data/.bss layout that monitor.c and other tools walk. Declared in
- * <arch/pcpu.h>.
+/* Per-CPU control block (declared in <arch/pcpu.h>). BSS zero-init is the
+ * correct initial state of every field; bootstrap stamps pc_cpu.
  */
 struct pcpu pcpu_array[PROCESSORS_MAX];
 
@@ -92,26 +28,13 @@ unsigned long potn_inf_loop_marks;
 const char *potn_inf_loop_site;
 #endif
 
-/* in_kcall accessors. Wrapping the per-CPU counter behind a function boundary
- * serves two goals:
- *
- *   1. Self-cpu invariant: in_kcall is incremented/decremented only
- *      by the owning hart.  The accessors take no "cpu" argument; they
- *      call get_cpunum() internally.  Cross-CPU writes are impossible
- *      at the source.
- *
- *   2. RCU-sched ordering: inc publishes a non-zero depth before later
- *      kcall reads; the final dec publishes zero only after earlier
- *      kcall reads are complete. rcu_sched_wait() acquire-loads this
- *      counter when treating zero as a quiescent state.
- *
- *   3. Underflow detection: a stray dec on a slot that was already 0
- *      crashes immediately with caller PC, instead of producing a
- *      cascading CRASHCHECK far away in some kernel extension.
- *
- * The raw "in_kcall[]" array remains exported for cross-hart observers such as
- * RCU-sched and the monitor thread. Self-hart code MUST go through the
- * accessors.
+/* in_kcall accessors; self-hart code MUST use them (the raw array is for
+ * cross-hart observers such as RCU-sched and the monitor).
+ *   - Only the owning hart writes its slot: no cpu argument.
+ *   - RCU-sched ordering: inc publishes a non-zero depth before later kcall
+ *     reads; the final dec publishes zero only after earlier kcall reads
+ *     complete. rcu_sched_wait() acquire-loads zero as a quiescent state.
+ *   - A dec on a zero slot crashes at once with the caller PC.
  */
 void in_kcall_inc(void)
 {
@@ -155,23 +78,12 @@ unsigned in_kcall_get_self(void)
 
 #if defined(CONFIG_INSTRUMENTATION)
 
-/* Kernel interrupt-disabled (non-preemptible) window instrumentation (section
- * 18). A kspinlock disables SIE while held, so the span from the outermost
- * kspinlock_lock (pc_kspin_depth 0 to 1) to the matching outermost unlock (1 to
- * 0) is one interrupt-disabled window. Unlike an in_kcall span, this cannot
- * cross a context switch: a thread never blocks or is preempted while holding a
- * spinlock, so each window is one continuous stretch of execution. These
- * per-CPU lock-free counters record window durations in cycles, tagged with the
- * class of the outermost lock; nonpreempt_report() converts to nanoseconds and
- * prints the max plus a log2 histogram that a p99 is read from. Compiled only
- * under CONFIG_INSTRUMENTATION; production builds carry none of this.
- *
- * Scope of this slice: the window is the lock-HELD duration, opened after the
- * acquire, so the acquisition spin (interrupt_lock disables SIE before
- * spinning) is excluded; under the low contention of the measured workload that
- * spin is near zero, so held time approximates the full IRQ-off window. Raw
- * interrupt_disable() / INTR_LOCK spans that do not go through a kspinlock
- * (clock_slock, intr_slock) are likewise not covered.
+/* Interrupt-disabled window instrumentation (section 18). A kspinlock disables
+ * SIE while held, so outermost lock to outermost unlock is one IRQ-off window;
+ * a thread never blocks holding a spinlock, so a window cannot span a context
+ * switch. Per-CPU lock-free counters record durations in cycles, tagged with
+ * the outermost lock class. Only the held span is measured (the acquire spin is
+ * excluded), and raw interrupt_disable()/INTR_LOCK spans are not covered.
  */
 #define IRQOFF_BUCKETS 40
 static uint64_t irqoff_start[CONFIG_PROCESSORS_MAX];
@@ -181,9 +93,7 @@ static int irqoff_max_class[CONFIG_PROCESSORS_MAX];
 static uint64_t irqoff_count[CONFIG_PROCESSORS_MAX];
 static uint32_t irqoff_hist[CONFIG_PROCESSORS_MAX][IRQOFF_BUCKETS];
 
-/* The same window statistics kept per lock class, so the report can name the
- * class that owns the p99 and not only the one that owns the single maximum.
- */
+/* Per class too, so the report can name the class that owns the p99. */
 static uint64_t irqoff_cls_max[CONFIG_PROCESSORS_MAX][LOCK_CLASS_NR];
 static uint32_t irqoff_cls_hist[CONFIG_PROCESSORS_MAX][LOCK_CLASS_NR]
                                [IRQOFF_BUCKETS];
@@ -197,9 +107,7 @@ void irqoff_open(int class)
     irqoff_start[cpu] = cpu_clock_ticks();
 }
 
-/* Called from kspinlock_unlock on the outermost release (before SIE is
- * re-enabled), closing the window opened by irqoff_open.
- */
+/* Called from kspinlock_unlock on the outermost release, before SIE is on. */
 void irqoff_close(void)
 {
     unsigned cpu = get_cpunum();
@@ -237,11 +145,9 @@ void irqoff_close(void)
     }
 }
 
-/* Closes the open window now and leaves none open; returns its class, or -1
- * when none was open, for irqoff_open to restore. The once-a-second report
- * prints from inside the timer trap, which is itself one window (INTREVENT);
- * without this the console output, several milliseconds on hart 0, was counted
- * as that window's span.
+/* Close the open window and leave none open; return its class (or -1) for
+ * irqoff_open to restore. Keeps the report's own console output, printed inside
+ * the timer trap window, out of the statistics.
  */
 int irqoff_suspend(void)
 {
@@ -267,10 +173,8 @@ static unsigned irqoff_p99_bucket(const uint32_t *hist, uint64_t n)
     return 0;
 }
 
-/* Print the per-CPU interrupt-disabled window stats: sample count, worst window
- * (max, in ns, with the lock class that owned it), and a log2-bucketed p99.
- * Called throttled from clock_handler on the boot CPU, outside any lock. Reads
- * other harts' slots cross-hart (plain loads), stats-racy by design.
+/* Print per-CPU IRQ-off stats. Called throttled from clock_handler on the boot
+ * CPU; reads other harts' slots with plain loads, stats-racy by design.
  */
 void nonpreempt_report(void)
 {
@@ -280,20 +184,16 @@ void nonpreempt_report(void)
     static unsigned report_seq;
     unsigned p99_class = 0;
 
-    /* Discard everything accumulated before the first report (roughly the first
-     * second of boot, so early-init lock windows do not skew the steady-state
-     * budget).
+    /* Discard the first second of boot so early-init windows do not skew the
+     * steady-state budget.
      */
     if (!warmed) {
         warmed = 1;
 
-        /* Zeroes every slot of the statistics arrays; it visits no CPU. */
         for (cpu = 0; cpu < CONFIG_PROCESSORS_MAX; cpu++) {
             unsigned i;
 
-            /* Clear start too: a window opened before this reset and closed
-             * after it would otherwise be counted once against a stale start.
-             */
+            /* Clear start too, or a window straddling the reset is counted. */
             irqoff_start[cpu] = 0;
             irqoff_max_cyc[cpu] = 0;
             irqoff_max_class[cpu] = 0;
@@ -320,17 +220,13 @@ void nonpreempt_report(void)
             continue;
         max_ns = cycles_to_ns(irqoff_max_cyc[cpu], cps);
 
-        /* Coarse (log2 bucket) 99th percentile: the first bucket whose
-         * cumulative count reaches 99% reports its lower edge 2^i.
-         */
+        /* p99 is the lower edge 2^i of its log2 bucket. */
         p99_cyc = (uint64_t) 1 << irqoff_p99_bucket(irqoff_hist[cpu], count);
         p99_ns = cycles_to_ns(p99_cyc, cps);
 
-        /* Per class: its own count, max and p99 bucket. The p99 owner is the
-         * class with the highest p99 bucket (ties: the larger max). The console
-         * lines are few on purpose: they are printed with interrupts off, and a
-         * burst of them is itself a latency window. Every eighth report one
-         * hart, in turn, prints its three highest classes.
+        /* The p99 owner is the class with the highest p99 bucket (ties: larger
+         * max). Lines are printed with interrupts off, so keep them few: every
+         * eighth report one hart in turn prints its top three classes.
          */
         {
             unsigned c, k, own = 0, own_b = 0;
@@ -390,14 +286,10 @@ void nonpreempt_report(void)
 }
 #endif
 
-/* Timed teardown phases: the gated-channel cap revoke (channel.c) and the
- * interrupt release at a thread's exit (lifecycle.c), the two teardown steps
- * that used to walk a global table. Each phase keeps its own statistics, so a
- * run of one never moves the other's. Both run in a kernel-call body, which
- * nothing preempts, so a sample is a non-preemptible span on its hart. Updated
- * lock-free by any hart; RTMUX_TCTL_TEARDOWN_SPAN reads them. Without
- * CONFIG_INSTRUMENTATION the begin/end hooks compile away and the query answers
- * ENOTSUP.
+/* Timed teardown phases (gated-channel cap revoke, interrupt release at thread
+ * exit), each with its own statistics. Both run in a non-preemptible kcall
+ * body. Updated lock-free by any hart; read by RTMUX_TCTL_TEARDOWN_SPAN, which
+ * answers ENOTSUP without CONFIG_INSTRUMENTATION.
  */
 #if defined(CONFIG_INSTRUMENTATION)
 static struct {
@@ -464,20 +356,11 @@ int teardown_span_snapshot(struct _teardown_span_stats *out, int reset)
 }
 #endif
 
-/* Return the thread currently active on the given hart. Parameters:
- *   cpu : hart ID to query.
- * Return value: the hart's current thread (may be NULL).
- */
 thread_t *get_active_thread(unsigned cpu)
 {
     return pcpu_array[cpu].pc_curthread;
 }
 
-/* Return the thread currently active on the given hart, crashing if it is NULL.
- * Parameters:
- *   cpu : hart ID to query.
- * Return value: the hart's current thread (never NULL).
- */
 thread_t *get_active_thread_chk(unsigned cpu)
 {
     thread_t *thp = pcpu_array[cpu].pc_curthread;
@@ -488,12 +371,8 @@ thread_t *get_active_thread_chk(unsigned cpu)
     return thp;
 }
 
-/* Set the thread currently active on the given hart.
- *
- * Crashes if thp is a non-NULL but obviously bogus (sub-kernel-VA) pointer,
- * which catches a corrupted thread pointer at the store site. Parameters:
- *   cpu : hart ID to update.
- *   thp : the thread to record as active (NULL is permitted).
+/* Crashes on a non-NULL thp below the kernel VA base: catch a corrupted thread
+ * pointer at the store site.
  */
 void set_active_thread(unsigned cpu, thread_t *thp)
 {
@@ -502,9 +381,7 @@ void set_active_thread(unsigned cpu, thread_t *thp)
         crash();
     }
 
-    /* The tripwire claims thp before it is published and gives the old thread
-     * back after (no code without CONFIG_DEBUG_DISPATCH_OWNER).
-     */
+    /* Tripwire (CONFIG_DEBUG_DISPATCH_OWNER): claim thp before publishing. */
     thread_t *old = pcpu_array[cpu].pc_curthread;
 
     dispatch_owner_claim(cpu, old, thp, __builtin_return_address(0));

@@ -30,11 +30,7 @@
         v2 = SIP_ROTL(v2, 32);    \
     } while (0)
 
-/* SipHash-2-4 over a byte buffer under the 128-bit key (k0, k1). Parameters:
- *   p, n   : the bytes
- *   k0, k1 : key halves
- * Return value: the 64-bit tag.
- */
+/* SipHash-2-4 over p[0..n) under the 128-bit key (k0, k1). */
 static uint64_t siphash24(const unsigned char *p,
                           size_t n,
                           uint64_t k0,
@@ -82,11 +78,7 @@ static uint64_t keydata_pool[2] = {0x9e3779b97f4a7c15ULL,
                                    0xbf58476d1ce4e5b9ULL};
 static uint64_t keydata_ctr;
 
-/* Draw a fresh 64-bit value for a per-thread secret; msg_key_data keeps its
- * high bits. Parameters:
- *   salt : caller-specific bits mixed into the sample
- * Return value: the value.
- */
+/* Draw a fresh 64-bit value for a per-thread secret, salted by the caller. */
 uint64_t keydata_draw(uintptr_t salt)
 {
     unsigned char smp[40];
@@ -120,13 +112,7 @@ void keydata_stir(void)
                        __ATOMIC_RELAXED);
 }
 
-/* Compute the 32-bit wire key for a message under a thread's secret. The tag is
- * SipHash-2-4 keyed by (secret, boot-wide pool half), truncated to 32 bits and
- * never 0. Parameters:
- *   buf, n : the message bytes (a kernel copy)
- *   secret : the thread's secret
- * Return value: the key.
- */
+/* The 32-bit wire key (never 0) of a kernel copy of a message under secret. */
 uint32_t rdecl keygen(const unsigned char *buf, size_t n, uint64_t secret)
 {
     uint32_t k = (uint32_t) siphash24(buf, n, secret, 0x726d75782d6b6579ULL);
@@ -135,16 +121,7 @@ uint32_t rdecl keygen(const unsigned char *buf, size_t n, uint64_t secret)
 }
 
 
-/* Fill a _msg_info structure describing a received message.
- *
- * Reports source/destination node, pid, channel/connection ids, message lengths
- * and priority, distinguishing local from remote IPC (vthread) connections, and
- * flags pending unblock or remote credential changes. Parameters:
- *   thp : the sending thread (or vthread)
- *   tid : caller-supplied tid, or -1 to use thp->tid
- *   cop : the connection the message came in on
- *   rep : destination _msg_info structure
- */
+/* Fill *rep for a message thp sent on cop; tid -1 means thp->tid. */
 void rdecl get_rcvinfo(thread_t *thp,
                        int tid,
                        connect_t *cop,
@@ -153,8 +130,8 @@ void rdecl get_rcvinfo(thread_t *thp,
     get_rcvinfo_for(get_active_thread(get_cpunum()), thp, tid, cop, rep);
 }
 
-/* get_rcvinfo for the receiving thread rcv, named by the caller: a match on a
- * third hart fills the info of a receiver that is not the thread running it.
+/* get_rcvinfo for receiver rcv: a match on a third hart fills the info of a
+ * receiver that is not the thread running it.
  */
 void rdecl get_rcvinfo_for(const thread_t *rcv,
                            thread_t *thp,
@@ -176,19 +153,13 @@ void rdecl get_rcvinfo_for(const thread_t *rcv,
         rep->nd = cop->un.remote.nd;
         rep->pid = cop->un.remote.pid;
         if ((rep->flags = (cop->un.remote.flags & RTMUX_MI_ENDIAN_BIG))) {
-            /* Remote is big-endian, we are little-endian */
             rep->flags |= RTMUX_MI_ENDIAN_DIFF;
         }
     } else {
-        /* A network connection belongs to the remote IPC service, but a local
-         * thread forwarding an operation on one is in the process of the server
-         * it connects to: the sender is that thread's process. It is on this
-         * node, and the union holds the remote view, where the local node's
-         * place is part of the remote credential pointer.
-         *
-         * Elsewhere the sender thread is in the client's process. Read that
-         * once: a client's last drop clears it at any moment, even while a
-         * sender with no reference of its own (a notification) is here.
+        /* A local thread forwarding on a network connection is in the server's
+         * process and on this node (the union holds the remote view). Otherwise
+         * the client's process is read once: its last drop clears it at any
+         * moment, even under a sender with no reference of its own.
          */
         bool netcon = (cop->flags & COF_NETCON) != 0;
         process_t *client =
@@ -223,23 +194,18 @@ void rdecl get_rcvinfo_for(const thread_t *rcv,
     }
     rep->tid = tid + 1;
 
-    /* Is there an unblock pending on the thread? */
     if (thp->flags & RTMUX_FLG_THR_UNBLOCK_REQ) {
         rep->flags |= RTMUX_MI_UNBLOCK_REQ;
     }
 
-    /* In the case of Net doing an info request we let him know if the process
-     * credentials have changed.
-     */
+    /* Tell the network manager when the process credentials have changed. */
     if (TYPE_MASK(thp->type) == TYPE_THREAD) {
         prp = thp->process;
 
         channel_t *rchp = __atomic_load_n(&remote_ipc.chp, __ATOMIC_ACQUIRE);
 
-        /* remote_ipc is cleared by a destroy of that channel: read it once, and
-         * take the network manager's process from that channel rather than from
-         * remote_ipc.prp, a separate store a reader on another hart can see out
-         * of step with it.
+        /* Read once (a destroy clears it), and take the manager's process from
+         * the channel, not the separately stored remote_ipc.prp.
          */
         if (rcv && rchp && rcv->process == rchp->process &&
             rep->chid == rchp->chid && (cop->flags & COF_NETCON) == 0) {
@@ -261,42 +227,31 @@ void rdecl get_rcvinfo_for(const thread_t *rcv,
 
 
 
-/* Steps one viov_to_piov call may take once it has produced a part: one per
- * leaf translation and one per iov entry read. The walk runs with interrupts
- * on, but the scheduler cannot preempt a kernel call, and a timer expiry that
- * readies a higher-priority thread is deferred until the call returns. This
- * caps the non-preemptible span of one msg_readiov call at about 512 KiB of 4
- * KiB pages, whatever the message length or the caller's output capacity.
+/* Steps one viov_to_piov call may take once it has produced a part (one per
+ * leaf translation and per iov entry read): the non-preemptible span bound in
+ * docs/assumptions.md.
  */
 #define VIOV_STEP_MAX 128
 
-/* Decide whether the walk stops before its next step: once it has a part to
- * return, after VIOV_STEP_MAX steps or on NEED_PREEMPT. The step that makes the
- * first part is free, so every call that gets past the offset makes progress.
- * The entries the offset skips are charged by viov_skip_stop instead.
+/* Once a part exists, stop after VIOV_STEP_MAX steps or on NEED_PREEMPT. The
+ * step that makes the first part is free, so every call past the offset makes
+ * progress.
  */
 static inline int viov_stop(thread_t *act, int nparts, unsigned *steps)
 {
     return nparts && (++*steps > VIOV_STEP_MAX || NEED_PREEMPT(act));
 }
 
-/* Decide whether the skip of one more entry must wait for the next call. Every
- * skipped entry costs a step, so a call spends at most VIOV_STEP_MAX on the
- * entries before the offset, however many there are. NEED_PREEMPT is not
- * consulted: the caller could not use an early stop, since the walk has no part
- * to return and the cursor alone carries the progress.
+/* Each entry the offset skips costs a step. NEED_PREEMPT is not consulted: with
+ * no part to return, only the cursor carries the progress.
  */
 static inline int viov_skip_stop(unsigned *steps)
 {
     return ++*steps > VIOV_STEP_MAX;
 }
 
-/* Read and check the caller's cursor. It is user input, so it must describe a
- * position the walk could have stopped at: spare zero, entry within the part
- * count, start not past the offset (the walk only moves forward), and start
- * zero when entry is zero. Anything else is rejected, not clamped. A NULL curp
- * means the start of the iov.
- * Return value: 0, -EFAULT if the cursor could not be read, or -EINVAL.
+/* Read the user cursor; it must name a position the walk could have stopped at,
+ * or is rejected (not clamped). NULL means the start. 0, -EFAULT or -EINVAL.
  */
 static int viov_cursor_load(thread_t *act,
                             const struct _iov_cursor *curp,
@@ -321,9 +276,8 @@ static int viov_cursor_load(thread_t *act,
     return 0;
 }
 
-/* Write the caller's cursor back: entry holds the next unread byte, and start
- * bytes of the iov precede it. A NULL curp writes nothing.
- * Return value: nonzero if the store faulted.
+/* Store the cursor (entry holds the next unread byte, start bytes precede it);
+ * nonzero on a fault.
  */
 static int viov_cursor_store(thread_t *act,
                              struct _iov_cursor *curp,
@@ -335,9 +289,6 @@ static int viov_cursor_store(thread_t *act,
     return curp && user_slice_put(act, curp, &c, sizeof(c));
 }
 
-/* Store a finished physical part as entry i of the validated output slice.
- * Return value: 0, or nonzero if the store faulted.
- */
 static inline int piov_store(const struct user_slice *out,
                              int i,
                              const iov_t *part)
@@ -345,37 +296,17 @@ static inline int piov_store(const struct user_slice *out,
     return xfer_memcpy((iov_t *) out->base + i, part, sizeof(*part));
 }
 
-/* Convert a virtual iov to a physical iov for a process.
+/* Convert a virtual iov (past voffset; negative vparts is one flat buffer) of
+ * prp into at most pparts coalesced physical parts at piop. viop and piop are
+ * user memory of act, checked once and then touched only by fault-recovering
+ * copies. The walk can stop early (viov_stop), so the parts may cover only a
+ * prefix; the caller continues at voffset plus the bytes they cover. A cursor
+ * (curp, updated on any result but -EFAULT) lets a continuation resume its
+ * skip, so the skips of a whole message add up to one pass over its entries.
  *
- * Walks the virtual iov (after skipping voffset bytes), translating it one leaf
- * mapping at a time and coalescing physically-contiguous runs into as few
- * physical parts as possible. The iov entries and the output array are user
- * memory in act's address space: each range is checked once and then accessed
- * only through fault-recovering copies. Only the buffers the entries describe
- * are translated in prp. The walk can stop early (see viov_stop), so the parts
- * may cover only a prefix of the iov even with output room to spare; the caller
- * continues at voffset plus the bytes the parts cover.
- *
- * Entries before voffset cost one step each (viov_skip_stop). A cursor lets a
- * continuation start at the entry where the previous call stopped, so the skips
- * of a whole message add up to one pass over its entries. Parameters:
- *   act     : the calling thread, whose address space holds viop and piop
- *   prp     : process whose address space the described buffers belong to
- *   piop    : destination physical iov array (user memory, pparts entries)
- *   pparts  : capacity of piop, at least 1
- *   viop    : source virtual iov array (user memory), or, when vparts is
- *             negative, the base of one flat buffer of -vparts bytes
- *   vparts  : number of virtual iov entries, or a negated flat length
- *   voffset : bytes to skip at the start of the virtual iov
- *   curp    : user memory holding a struct _iov_cursor, or NULL. Read before
- *             the walk and updated after it, whatever the result but -EFAULT.
- * Return value: number of physical iov parts produced, 0 only when no bytes
- *               remain past voffset, -EINTR if the skip spent its budget
- *               before a part (cursor advanced; call again), -E2BIG if it did
- *               with no cursor to advance, -EINVAL for a cursor that does not
- *               fit the iov and offset, or -EFAULT if an iov entry could
- *               not be read, names memory outside prp's user range, or a
- *               physical part could not be written.
+ * Returns the part count (0 only when nothing remains past voffset), -EINTR if
+ * the skip spent its budget before a part (call again), -E2BIG for that with no
+ * cursor, -EINVAL for a bad cursor, or -EFAULT.
  */
 int viov_to_piov(thread_t *act,
                  process_t *prp,
@@ -423,10 +354,8 @@ int viov_to_piov(thread_t *act,
         if (ents && xfer_memcpy(&part, &ents[i], sizeof(part)))
             return -EFAULT;
 
-        /* Skip entries the offset consumes, then start inside the next. Only a
-         * walk with no part yet is skipping; after the first part voffset is 0
-         * and a zero-length entry is just a step viov_stop charged. A skip that
-         * spends the budget leaves entry i for the next call.
+        /* Only a walk with no part yet is skipping; after the first part a
+         * zero-length entry is just a step viov_stop charged.
          */
         if (voffset >= GETIOVLEN(&part)) {
             if (!nparts && viov_skip_stop(&steps)) {
@@ -440,9 +369,8 @@ int viov_to_piov(thread_t *act,
             continue;
         }
 
-        /* The client can rewrite its iov after the send checked it, and a
-         * kernel VA would translate to a kernel physical address, so recheck
-         * that the entry lies in the client's user range.
+        /* The client can rewrite its iov after the send checked it: recheck it
+         * lies in the client's user range.
          */
         if (prp &&
             user_slice_check((uintptr_t) GETIOVBASE(&part), GETIOVLEN(&part),
@@ -459,10 +387,8 @@ int viov_to_piov(thread_t *act,
             if (viov_stop(act, nparts, &steps))
                 goto done;
 
-            /* Translate vaddr and bound the step by the bytes left in the leaf
-             * that maps it, so a chunk never runs past the end of its frame
-             * into whatever frame happens to follow it physically. An unmapped
-             * address advances to the next page boundary.
+            /* Bound the step by the leaf that maps vaddr, so a chunk never runs
+             * into the physically next frame. Unmapped: to the page boundary.
              */
             if (vm_ops->vaddrinfo(pid, prp, vaddr, &paddr, &leaf, VI_NORMAL) ==
                 PROT_NONE) {
@@ -482,10 +408,7 @@ int viov_to_piov(thread_t *act,
                 continue;
             }
 
-            /* Not contiguous with cur: emit cur and start a new part. The last
-             * part the caller has room for ends the walk, so the work is
-             * bounded by the output capacity and later entries are never read.
-             */
+            /* Emit cur; the last part there is room for ends the walk. */
             if (nparts && piov_store(&out, nparts - 1, &cur))
                 return -EFAULT;
             SETIOV(&cur, (uintptr_t) paddr, n);
@@ -543,25 +466,19 @@ void rdecl channel_send_rem_locked(channel_t *chp, void *entry)
     pril_rem(&chp->send_queue, entry);
 }
 
-/* End a virtual thread's send on cop: take it off the queue it is on and stop
- * it. A reply, an error and a channel destroy can each try from another hart,
- * as can force_ready(), so the send is looked at and taken in one hold of its
- * channel's lock, where force_ready() does the same: one of them ends it and
- * the others find it gone. queued also ends a send not yet received, as a
- * destroy does.
- *
- * Returns EOK; ESRCH when the send is no longer waiting on cop; or EAGAIN while
- * another path holds it claimed (MSG_DELIVERY) or has not finished making it
- * (WAIT_PENDING), both for one kernel entry of that path at most.
+/* End a virtual thread's send on cop: unqueue and stop it. A reply, an error, a
+ * channel destroy and force_ready() can race from other harts, so the send is
+ * checked and taken in one hold of the channel lock. queued also ends a send
+ * not yet received. EOK; ESRCH when it is no longer waiting on cop; EAGAIN
+ * while another path holds MSG_DELIVERY or WAIT_PENDING (one kernel entry at
+ * most).
  */
 static int remote_ipc_end(connect_t *cop, thread_t *thp, bool queued)
 {
     channel_t *chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
 
     if (!chp) {
-        /* No queue and no lock left: taking blocked_on decides, as it does in
-         * force_ready().
-         */
+        /* No queue and no lock left: taking blocked_on decides. */
         void *expected = cop;
 
         if (!__atomic_compare_exchange_n(&thp->blocked_on, &expected, NULL,
@@ -600,21 +517,11 @@ static int remote_ipc_end(connect_t *cop, thread_t *thp, bool queued)
     return EOK;
 }
 
-/* Forward a kernel message operation to the remote IPC service.
+/* Forward the active thread's message operation on vthread thp to the remote
+ * IPC service and reply-block it there; the service does the transfer. With no
+ * service, a channel destroy repairs the vthread.
  *
- * Packages the active thread's msg_read/Write/Reply/Error/DeliverEvent request
- * for the remote side and reply-blocks the active thread on the remote IPC
- * service channel, which performs the actual data transfer. Repairs vthread
- * queue state when that channel is gone (channel destroy).
- *
- * The server ends up reply-blocked on the remote IPC thread, which will
- * msgread/msgwrite the data in/out. Parameters:
- *   kap  : kernel-call arguments for the originating syscall
- *   vtid : virtual thread id on the remote node
- *   cop  : the remote IPC connection
- *   thp  : the target thread (server/vthread)
- * Return value: cop for __KSYS_MSG_CURRENT, otherwise NULL (with an errno
- *               set on the active thread on failure).
+ * Returns cop for __KSYS_MSG_CURRENT, otherwise NULL (errno set on failure).
  */
 static connect_t *remote_ipc_send_on(channel_t *service,
                                      kcall_args_t *kap,
@@ -628,12 +535,8 @@ static connect_t *remote_ipc_send_on(channel_t *service,
     unsigned prio;
 
     if (!service) {
-        /* The remote IPC service is either dead or never started. For the dead
-         * case, repair vthreads.
-         */
         if (type == __KSYS_CHANNEL_DESTROY) {
-            /* Ended here or by another path, the drain reads the queue again.
-             */
+            /* Ended here or elsewhere, the drain reads the queue again. */
             (void) remote_ipc_end(cop, thp, true);
             KCALL_RESTART(act);
         } else {
@@ -650,14 +553,12 @@ static connect_t *remote_ipc_send_on(channel_t *service,
 
     case __KSYS_MSG_DELIVER_EVENT:
     case __KSYS_CHANNEL_DESTROY:
-        /* These are the only two that don't need a reply blocked connection */
+        /* The only two that need no reply-blocked connection. */
         break;
 
     default:
-        /* A hand-off to a waiting receiver readies it before the send names the
-         * connection it is blocked on, so the receiver can answer from another
-         * hart first. Wait for the send to be whole, as a reply to a local
-         * client does.
+        /* A receiver can answer before the send names its connection: wait for
+         * the send to be whole, as a local reply does.
          */
         if (thp->internal_flags & RTMUX_ITF_WAIT_PENDING) {
             inject_remote_reach(REMOTE_REPLY_AWAIT);
@@ -741,8 +642,7 @@ static connect_t *remote_ipc_send_on(channel_t *service,
         inject_remote_end_window(act->process);
         status = remote_ipc_end(cop, thp, destroy);
         if (status != EOK) {
-            /* A reply that lost the send fails; one that met a claim, and a
-             * destroy either way, comes back to look again.
+            /* A reply that lost the send fails; a claim or a destroy retries.
              */
             atomic_clr((volatile unsigned *) &act->flags,
                        RTMUX_FLG_THR_BUFF_MSG);
@@ -754,22 +654,18 @@ static connect_t *remote_ipc_send_on(channel_t *service,
             return NULL;
         }
     } else if (!connect_link_get(cop)) {
-        /* The remote IPC service reply drops the reference taken here. None can
-         * be added once the client's last drop has run since the caller's
-         * lookup: that drop may free cop as soon as this hart blocks.
+        /* The service's reply drops this link. None can be added after the
+         * client's last drop: it may free cop as soon as this hart blocks.
          */
         atomic_clr((volatile unsigned *) &act->flags, RTMUX_FLG_THR_BUFF_MSG);
         kcall_err(act, ESRCH);
         return NULL;
     }
 
-    /* this is not a client blocked for server, no onbehalf */
     act->args.ms.server = 0;
     act->args.ms.coid = vtid;
 
-    /* The operation arguments are complete and still belong to this call. A
-     * NETCON never participates in the manager credential-sequence update.
-     */
+    /* A NETCON never takes part in the credential-sequence update. */
     struct _msg_info origin = {0};
     get_rcvinfo_for(NULL, act, -1, cop, &origin);
     uintptr_t value = (act->tid << 16) | (cop->un.remote.coid & 0xffff);
@@ -784,9 +680,7 @@ static connect_t *remote_ipc_send_on(channel_t *service,
     act->blocked_on = cop;
     IPC_BLK(act);
 
-    /* LINKPRIL_BEG on service->reply_queue under service->lock. Released before
-     * notification_deliver / force_ready (both take SCHED).
-     */
+    /* Released before notification_deliver / force_ready (both take SCHED). */
     kspinlock_lock(&service->lock);
     LINKPRIL_BEG(service->reply_queue, act, thread_t);
     kspinlock_unlock(&service->lock);
@@ -814,8 +708,8 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
                                  connect_t *cop,
                                  thread_t *thp)
 {
-    /* A send admitted before close can still enqueue a real reply waiter.
-     * Finish its queue and notification work before the service queue drain.
+    /* The pin keeps the service's retire drain waiting for this send's queue
+     * and notification work.
      */
     kspinlock_lock(&vthread_slock);
     channel_t *service = remote_ipc.chp;
@@ -834,14 +728,7 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
     return result;
 }
 
-/* Prime a virtual thread with remote IPC send parameters.
- *
- * Looks up the vthread by id and stamps the connection id, priority, key data
- * and source node from the incoming _vtid_info. Parameters:
- *   vtid : virtual thread id
- *   vtp  : remote-supplied send parameters
- * Return value: the matching vthread_t.
- */
+/* Stamp vthread vtid with the remote send parameters; NULL if there is none. */
 vthread_t *rdecl remote_ipc_vthread(unsigned vtid, struct _vtid_info *vtp)
 {
     vthread_t *thp;
@@ -849,9 +736,6 @@ vthread_t *rdecl remote_ipc_vthread(unsigned vtid, struct _vtid_info *vtp)
 
     thp = vector_lookup(&vthread_vector, vtid);
 
-    /* Fail closed on an out-of-range/empty vtid instead of dereferencing NULL:
-     * the guard must stay live in release builds too (the caller checks NULL).
-     */
     if (!thp || thp->un.remote.vtid != vtid)
         return NULL;
 
@@ -860,32 +744,23 @@ vthread_t *rdecl remote_ipc_vthread(unsigned vtid, struct _vtid_info *vtp)
     if (prio > NUM_PRI - 1)
         prio = NUM_PRI - 1;
     thp->priority = (uint8_t) prio;
-    thp->key = (uint32_t) vtp->keydata; /* opaque key from remote */
+    thp->key = (uint32_t) vtp->keydata;
     thp->un.remote.srcnd = vtp->srcnd;
 
     return thp;
 }
 
 
-/* Remove a queued unblock notification for a thread from a channel.
- *
- * Walks the connection's channel send_queue under the per-channel lock and
- * frees any _NOTIFICATION_CODE_UNBLOCK notification matching rcvid, then clears
- * the thread's UNBLOCK_QUEUED flag. No SCHED primitive runs inside the loop
- * (object_free on notification_souls only), so no drop-and-reacquire is needed.
- * Lock-rank: SCHED < CHANNEL.
- *
- * Callers MUST NOT hold channel_slock on entry. Parameters:
- *   thp   : thread whose UNBLOCK_QUEUED flag is cleared
- *   cop   : connection whose channel queue is scanned
- *   rcvid : rcvid identifying the unblock notification to remove
+/* Free the queued unblock notifications for rcvid on cop's channel and clear
+ * thp's UNBLOCK_QUEUED. No SCHED primitive runs in the walk. Callers MUST NOT
+ * hold chp->lock on entry.
  */
 void rdecl remove_unblock(thread_t *thp, connect_t *cop, int rcvid)
 {
     notification_t *pup, *pup2;
 
-    /* Read once, as remote_ipc_unqueue does: a channel destroy clears it at any
-     * moment. The caller's lookup_rcvid read section keeps chp alive.
+    /* Read once (a destroy clears it); the caller's lookup_rcvid read section
+     * keeps chp alive.
      */
     channel_t *chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
 
@@ -899,7 +774,6 @@ void rdecl remove_unblock(thread_t *thp, connect_t *cop, int rcvid)
         if ((TYPE_MASK(pup->type) == TYPE_NOTIFICATION) &&
             (pup->code == _NOTIFICATION_CODE_UNBLOCK) &&
             (pup->value == rcvid)) {
-            /* channel_slock above serializes the queue walk + pril_rem. */
             notification_free(chp, pup);
         }
     }
@@ -909,57 +783,35 @@ void rdecl remove_unblock(thread_t *thp, connect_t *cop, int rcvid)
                RTMUX_ITF_UNBLOCK_QUEUED);
 }
 
-/* Request identity.
- *
- * An rcvid is the client's thread number and the slot of its connection in the
- * server's table. Both are reused, by the client's next request at once, so a
- * server thread that acts late on an rcvid (a reply for a client that was
- * killed meanwhile, an unblock notification handled after the request was
- * answered) would reach whatever request is blocked under the same number by
- * then. No bit of the rcvid is free to tell them apart, so the identity is kept
- * beside it:
+/* Request identity (summary in reply-client.h).
  *
  * - every send takes a new identity (req_gen);
- * - a server thread's receive records the rcvid it returned together with the
- *   identity of the request behind it (rcv_key). An unblock notification
- *   carries the identity of the request it was made for and is recorded the
- *   same way; any other notification leaves the thread holding no rcvid.
+ * - a server thread's receive records the rcvid it returned with the identity
+ *   of the request behind it (rcv_key); an unblock notification records the
+ *   request it was made for, any other notification clears the record, and
  *   MsgCurrent records the request it adopts;
- * - a reply, error, read, write or info call by a thread on the rcvid it
- *   holds, for a request other than the one blocked under it now, is refused
- *   while another thread is serving that request (reply_client_lock).
+ * - a reply, error, read, write or info call on the held rcvid for another
+ *   request is refused while another thread serves that request
+ *   (reply_client_lock).
  *
- * A thread is held to its own last receive and to nothing else; one that was
- * handed an rcvid by another thread is not checked. And the refusal has to
- * leave room for servers that park a request and answer it from whichever
- * thread comes by: the kernel cannot tell a thread acting late on the request
- * it once received from one that was handed the next request under the same
- * rcvid. So a thread whose request was answered by another thread is taken to
- * have handed it on and is released from its record, and a stale holder is
- * refused only while the present request still has a server of its own (the
- * client's server link, which that server's next receive clears). What stays
- * refused is what the bug was: the late use of an rcvid, by the thread that
- * received it or its unblock notification, while another thread is at work on
- * the request that took its place.
+ * Only a thread's own last receive is checked. Servers that park a request and
+ * answer it from any thread must keep working, so a thread whose request
+ * another thread answered is released from its record, and a stale holder is
+ * refused only while the present request has a server of its own (the client's
+ * server link, cleared by that server's next receive).
  *
- * The record is one word, the rcvid in the low half and the identity above.
- * That is 32 bits of it: a thread that held a record across 2^32 sends, over an
- * hour at a million sends a second, could meet a request with the same word,
- * and would then not be refused. One word is so that the thread's own receive,
- * a sender on another hart delivering to it while it waits, and another
- * thread's reply releasing it each make one atomic store or exchange. 0 is no
- * rcvid: a connection slot is never 0.
+ * The record is one word (rcvid low, 32 bits of identity high) so each update
+ * is one atomic store or exchange; a holder across 2^32 sends could alias and
+ * not be refused. 0 is no rcvid: a connection slot is never 0.
  */
 static uint64_t msg_request_seq;
 
-/* One counter for all harts: an identity must differ from every other one a
- * server can still hold, whichever thread object or hart it came from.
+/* One counter for all harts, so an identity differs from every one a server can
+ * still hold.
  *
- * The unblock state of the last request goes with it. Only a reply or an error
- * removes a queued unblock notification and its mark; a request that ends any
- * other way (a channel destroy drain, a ConnectDetach, a server that is
- * terminating) leaves them set, and a mark left set makes force_ready send no
- * notification for the next request. A force_ready still at work on the last
+ * The last request's unblock state is cleared too: a request that ended other
+ * than by reply or error leaves its mark set, which would make force_ready send
+ * no notification for the next one. A force_ready still at work on the last
  * request checks the identity under the channel lock before it marks, so the
  * new identity is published first.
  */
@@ -972,7 +824,6 @@ void msg_request_begin(thread_t *sender)
     atomic_clr(&sender->flags, RTMUX_FLG_THR_UNBLOCK_REQ);
 }
 
-/* server is given client's request, blocked on cop, with its rcvid. */
 void msg_request_received(thread_t *server,
                           const thread_t *client,
                           const connect_t *cop)
@@ -984,9 +835,6 @@ void msg_request_received(thread_t *server,
                      __ATOMIC_RELEASE);
 }
 
-/* server is given a notification. An unblock notification names rcvid and was
- * made for the request gen; any other one names no request.
- */
 void msg_notification_received(thread_t *server,
                                int code,
                                int rcvid,
@@ -998,10 +846,8 @@ void msg_notification_received(thread_t *server,
         __ATOMIC_RELEASE);
 }
 
-/* replier has answered client's request (a reply or an error), with client
- * claimed. What replier held of it is spent. If another thread is down as its
- * server, that one handed it on: release it too, if this request is still what
- * it holds.
+/* replier answered client's request (client claimed): release replier's record
+ * of it, and that of another thread down as its server, which handed it on.
  */
 void msg_request_answered(thread_t *replier,
                           const thread_t *client,
@@ -1045,27 +891,21 @@ void kext_reply_stale_gen_refusals(void *data)
         SETKSTATUS(act, EOK);
 }
 
-/* Lock the channel that serves the reply-blocked client an rcvid named.
+/* Lock the channel serving the reply-blocked client an rcvid named.
  *
- * Returns the connection the client is blocked on, with *chpp locked, or NULL
- * with nothing locked when the rcvid no longer names such a client (ESRCH).
+ * Returns the connection the client is blocked on with *chpp locked, or NULL
+ * with nothing locked (ESRCH).
  *
- * The rcvid lookup keeps received and client allocated, and its RCU-sched
- * section (open until the kcall leaves the kernel) keeps a channel that was
- * read from received->channel allocated: ksys_channel_destroy clears that field
- * before its rcu_sched_synchronize() and object_free(). It does not keep the
- * connection attached: a destroy on another hart drains the reply queue,
- * unpublishes the connection and clears the field at any moment, so the field
- * is read once and a NULL fails the call. A client found here in STATE_REPLY
- * and blocked on the connection is on chp's reply queue, since the sender links
- * itself under chp->lock and the destroy drain unlinks it under the same lock
- * before it detaches the connection. That holds for a client blocked on a
- * virtual connection of received as well: it is attached to the channel of its
- * master (ksys_connect_attach) and detached with it.
+ * The rcvid lookup's RCU-sched section keeps a channel read from
+ * received->channel allocated (ksys_channel_destroy clears the field before its
+ * rcu_sched_synchronize()), but not attached, so the field is read once and a
+ * NULL fails. A client found in STATE_REPLY blocked on the connection (or on a
+ * virtual connection of it) is on chp's reply queue: the sender links itself
+ * and the destroy drain unlinks it under chp->lock.
  *
  * A sender stores STATE_REPLY, its queue link and blocked_on in separate steps
- * bracketed by WAIT_PENDING, and its receiver can run and use the rcvid on
- * another hart before the last one, so wait the bracket out first.
+ * bracketed by WAIT_PENDING, and its receiver can use the rcvid before the last
+ * one, so wait the bracket out first.
  */
 connect_t *reply_client_lock(connect_t *received,
                              thread_t *client,
@@ -1094,12 +934,10 @@ connect_t *reply_client_lock(connect_t *received,
     return NULL;
 }
 
-/* Take the MSG_DELIVERY claim on a client found by reply_client_lock(), with
- * the channel lock still held. A client some other path has claimed is not
- * taken: the bit has one owner, and setting it twice lets the first release
- * expose the second owner's copy. The bit is set in every configuration, so
- * that it excludes the claimers from each other even where force_ready does not
- * read it (no CONFIG_SMP_MSGOPT).
+/* Take MSG_DELIVERY on a client from reply_client_lock(), lock held. The bit
+ * has one owner: setting it twice lets the first release expose the second
+ * owner's copy. It is set in every configuration, even where force_ready does
+ * not read it (no CONFIG_SMP_MSGOPT), to exclude the claimers from each other.
  */
 bool reply_client_claim_locked(thread_t *client)
 {
@@ -1109,19 +947,12 @@ bool reply_client_claim_locked(thread_t *client)
     return true;
 }
 
-/* Claim the reply-blocked client an rcvid named, for a reply, an error or a
- * follow-up copy: reply_client_lock(), the claim, and the unlock. While the
- * claim is held force_ready defers to the claimer and the channel cannot finish
- * its destroy drain, so *chpp and *copp stay usable until msg_claim_release()
- * or the caller's own unlink.
- *
- * Returns EOK with *copp the connection the client is blocked on; ESRCH when
- * the rcvid no longer names a reply-blocked client; or EAGAIN when the client
- * is there but another thread's reply, error or follow-up copy holds it. That
- * claim lasts no longer than one kernel entry of its holder, and failing the
- * call would lose a reply that is still deliverable, so act's call has been
- * restarted (KCALL_RESTART) to find the client free, or gone, on a later entry:
- * the caller only returns.
+/* reply_client_lock(), the claim, and the unlock. While the claim is held
+ * force_ready defers to the claimer and the channel cannot finish its destroy
+ * drain, so *chpp and *copp stay usable until msg_claim_release() or the
+ * caller's unlink. EOK; ESRCH; or EAGAIN when another path holds the claim (for
+ * at most one kernel entry): act's call is then already restarted, since
+ * failing it would lose a deliverable reply.
  */
 int reply_client_claim(thread_t *act,
                        connect_t **copp,
@@ -1143,10 +974,8 @@ int reply_client_claim(thread_t *act,
     return EOK;
 }
 
-/* Give up a MSG_DELIVERY claim on a peer without completing the exchange, and
- * deliver a wake that force_ready deferred to the claimer meanwhile.
- * force_ready takes the scheduler lock, which ranks below the channel lock, so
- * it runs after the unlock.
+/* Give up a MSG_DELIVERY claim without completing the exchange, and deliver a
+ * wake force_ready deferred to the claimer, after the unlock (SCHED < CHANNEL).
  */
 void msg_claim_release(channel_t *chp, thread_t *peer)
 {
@@ -1166,9 +995,8 @@ void msg_claim_release(channel_t *chp, thread_t *peer)
     }
     kspinlock_unlock(&chp->lock);
 
-    /* Once the claim is down another thread can answer the peer, and the peer
-     * go on to another wait before the wake below: name the wait it was
-     * deferred from (a vthread soul has no wake count).
+    /* The peer can be answered and enter another wait before the wake below:
+     * name the wait it was deferred from (a vthread has no wake count).
      */
     if (wake && thread)
         (void) force_ready_wait(peer, status, seq);
@@ -1176,9 +1004,8 @@ void msg_claim_release(channel_t *chp, thread_t *peer)
         force_ready(peer, status);
 }
 
-/* A receiving server can disown its previous client as that client times out or
- * is taken over by another server. Read the link inside the lifetime guard and
- * clear only a reverse link that still names this server.
+/* The client can time out or be taken over meanwhile: read the link inside the
+ * lifetime guard and clear only a reverse link that still names srv.
  */
 bool rdecl thread_disown_client(thread_t *srv)
 {
@@ -1198,35 +1025,21 @@ bool rdecl thread_disown_client(thread_t *srv)
     return ended;
 }
 
-/* Send a buffered remote IPC message from the remote IPC thread to a local
- * channel.
- *
- * The send is queued on the channel and matched with a parked receiver there
- * (msg_channel_match), which copies the buffered message into the receiver and
- * reply-blocks this thread (STATE_NET_REPLY) as a receive that found it queued
- * would; with no receiver free it waits on the queue, lending its priority to
- * the server's threads. Handing the message to a receiver found here instead,
- * for the receiver's special return to copy from this thread's buffer, left the
- * buffer and the connection to a copy that a wake of this thread could not stop
- * once begun. Parameters:
- *   act  : the active remote IPC thread carrying the buffered message
- *   cop  : the connection to the local channel
- *   prio : message-driven priority
- * Return value: ENOERROR on success, or an errno (EBADF/ENXIO/ESRCH).
+/* Send the remote IPC thread's buffered message to a local channel: always
+ * queued, then matched with a parked receiver (msg_channel_match), so no copy
+ * that a wake of act could not stop runs from act's buffer. ENOERROR, or
+ * EBADF/EINVAL/ENXIO/ESRCH.
  */
 int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
 {
     channel_t *chp;
 
-    /* Get dst channel. */
     if (!(chp = cop->channel)) {
         return EBADF;
     }
 
-    /* A network connection is the remote IPC service's own way in to a local
-     * channel, not a way for it to send itself a notification: its reply wait
-     * would be on its own channel's reply queue, which the match does not
-     * arrange (match_sender_kind_locked).
+    /* Its reply wait would be on the service's own reply queue, which the match
+     * does not arrange (match_sender_kind_locked).
      */
     if (cop->flags & COF_NETCON)
         return EINVAL;
@@ -1239,11 +1052,9 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
         return ENXIO;
     }
 
-    /* block() below reports a quiescent state for this hart, after which the
-     * kernel call's read section no longer keeps chp or cop allocated: pin the
-     * channel first (a destroy waits for its pins), or fail as a destroy under
-     * way would, and take the send's link on the connection, which the queue
-     * holds from then on and the reply drops.
+    /* block() reports a quiescent state, ending the read section that keeps chp
+     * and cop allocated: pin the channel (a destroy waits for pins) and take
+     * the send's link on cop, which the queue holds and the reply drops.
      */
     if (!connect_link_get(cop))
         return EBADF;
@@ -1257,9 +1068,8 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
     kspinlock_unlock(&chp->lock);
     atomic_or((volatile unsigned *) &act->flags, RTMUX_FLG_THR_BUFF_MSG);
 
-    /* WAIT_PENDING covers the step from the send state to the queue: a forced
-     * wake that sees STATE_NET_SEND spins on it before it looks for the sender
-     * on the send queue.
+    /* WAIT_PENDING covers the step from the send state to the queue for a
+     * forced wake that sees STATE_NET_SEND.
      */
     ITF_SET(act, RTMUX_ITF_WAIT_PENDING);
     bool tracked = channel_tracks_loans(chp);
@@ -1269,30 +1079,18 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
     _TRACE_TH_EMIT_STATE(act, NET_SEND);
     block();
 
-    /* pril_add on chp->send_queue under chp->lock. Recheck ->destroying in the
-     * same window, mirroring the send-block guard in ksys_msg_sendv: a
-     * concurrent channel_destroy sets ->destroying under chp->lock before it
-     * drains send_queue, so if we see it clear our entry is guaranteed visible
-     * to that drain; if we see it set, the drain may already have passed and
-     * queueing now would strand this sender forever (no receiver ever arrives
-     * on a dead channel, and unlike a reply-blocked sender nothing wakes it via
-     * rcvid). block() already took act off the run queue but it is not yet on
-     * send_queue, so simply re-ready it.
+    /* Recheck ->destroying under chp->lock, as ksys_msg_sendv does: a destroy
+     * sets it under this lock before it drains send_queue, so a clear flag
+     * means the drain will see our entry, and a set one that queueing would
+     * strand the sender forever. act is off the run queue but not queued:
+     * re-ready it.
      */
     kspinlock_lock(&chp->lock);
     if (chp->destroying || cop->channel != chp) {
         kspinlock_unlock(&chp->lock);
 
-        /* Abandon the buffered send. Clear RTMUX_FLG_THR_BUFF_MSG (set
-         * unconditionally above) so the re-readied thread is not mistaken for
-         * one still carrying send data.
-         *
-         * block() already reselected the active thread away from act, so on the
-         * trap-return path act->state != STATE_RUNNING and the handler skips
-         * writing our ESRCH into act's status register. Deliver it explicitly,
-         * exactly as force_ready does for a drained sender: SETKSTATUS(thp,
-         * -err). Without this, act would resume with the entry-zeroed status
-         * and read a spurious success from a send to a destroyed channel.
+        /* After block() the trap return skips writing act's status, so store
+         * the ESRCH explicitly, as force_ready does for a drained sender.
          */
         atomic_clr((volatile unsigned *) &act->flags, RTMUX_FLG_THR_BUFF_MSG);
         SETKSTATUS(act, -ESRCH);
@@ -1303,9 +1101,7 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
         ready(act);
         channel_match_unpin(chp);
 
-        /* The link taken above was never handed to the queue. Freed here when
-         * it was the last, now that this hart waits for nothing it holds.
-         */
+        /* The link was never handed to the queue. */
         if (connect_client_drop(cop, prio))
             connect_soul_free(cop->process, cop);
         return ESRCH;
@@ -1325,28 +1121,19 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
     cpu_smp_mb();
     ITF_CLR(act, RTMUX_ITF_WAIT_PENDING);
 
-    /* To prevent priority inversion, lend the pending send to the threads
-     * serving the channel until they next receive or reply.
+    /* Lend the pending send to the serving threads until they next receive or
+     * reply.
      */
     if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
         channel_lend_pending(chp, prio, true);
 
-    /* Hand the send to a parked receiver, if one is free. */
     msg_channel_match(chp);
     channel_match_unpin(chp);
 
     return ENOERROR;
 }
 
-/* Build a notification in the active thread's message buffer and send it over a
- * remote IPC connection. Parameters:
- *   act   : the active remote IPC thread
- *   cop   : the remote IPC connection
- *   coid  : connection id to record in the buffered message
- *   prio  : notification priority (must be 1..NUM_PRI-1)
- *   code  : notification code
- *   value : notification value
- * Return value: result of remote_ipc_msg, or EINVAL on bad priority.
+/* Build a notification in act's message buffer and send it via remote_ipc_msg.
  */
 int rdecl remote_ipc_notify(thread_t *act,
                             connect_t *cop,

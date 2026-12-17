@@ -8,36 +8,17 @@
 #include <core/globals.h>
 #include <cpu-inline.h> /* chk_kernel_sp() */
 
-/* VM and proc-hook backing storage.
- *
- * The kernel owns this table. All function-pointer slots point at
- * kernel-resident "mm_*" symbols (kernel/mm/), because roottask runs in U-mode
- * (PTE_U=1) and an S-mode fetch from its text is illegal regardless of SUM.
- * Roottask keeps its own LOCAL vm_ops_t struct (servers/roottask/sys/, not
- * visible to the kernel) for its own internal use; that's independent of
- * vm_ops.
+/* Every slot points at a kernel-resident symbol: roottask text is PTE_U and an
+ * S-mode fetch from it is illegal regardless of SUM. Roottask's own vm_ops_t is
+ * a separate, private struct.
  */
 static vm_ops_t vm_ops_storage;
 static proc_hooks_t proc_hooks_storage;
 vm_ops_t *vm_ops = &vm_ops_storage;
 proc_hooks_t *proc_hooks = &proc_hooks_storage;
 
-/* Pre-grow a soul's object pool to its configured minimum. Parameters:
- *   sp : the soul whose backing object pool to grow.
- */
-static void init_soul(soul_t *sp)
-{
-    (void) object_grow(sp);
-}
-
-
-/* Build the kernel's core object set at boot.
- *
- * Links all query vectors, pre-allocates the minimum number of each object soul
- * (processes, threads, channels, connects, etc.), creates the hash tables and
- * global spinlocks, allocates the kernel-threads process container, sets up the
- * kernel stacks (with guard pages), initializes the scheduler, and creates one
- * idle thread per CPU.
+/* Build the boot object set: query vectors, soul pools, global locks, the
+ * kernel-threads process, guarded kernel stacks, scheduler and idle threads.
  */
 void init_objects()
 {
@@ -48,7 +29,6 @@ void init_objects()
     uintptr_t ksys_sp;
     kdispatch_t *dpp;
 
-    /* Link all vectors off the query vector. */
     {
         /* Each at the slot its query type names (nano_query). */
         static vector_t *const queried[] = {
@@ -62,49 +42,30 @@ void init_objects()
         }
     }
 
-    /* soul_slock serializes every soul freelist pop/push and its accounting. It
-     * must be live before the first init_soul below (object_grow links new
-     * souls under it), and it nests SOUL -> MEMPART when growing/shrinking, so
-     * it is initialized after heap_init has already set up alloc_slock. Still
-     * single-CPU here, so this init is uncontended.
+    /* soul_slock guards every soul freelist; live before the first object_grow.
+     * It nests SOUL -> MEMPART, after heap_init's alloc_slock.
      */
     kspinlock_init(&soul_slock, LOCK_CLASS_SOUL, "soul_slock");
 
-    /* Create all the objects. */
-    init_soul(&process_souls);        /* Allocate the min number of processes */
-    init_soul(&thread_souls);         /* Allocate the min number of threads */
-    init_soul(&channel_souls);        /* Allocate the min number of channels */
-    init_soul(&global_channel_souls); /* Allocate global channel souls */
-    init_soul(&connect_souls);        /* Allocate the min number of connects */
-    init_soul(
-        &notification_souls);     /* Allocate the min number of notifications */
-    init_soul(&sync_souls);       /* Allocate the min number of syncs */
-    init_soul(&syncevent_souls);  /* Allocate the min number of syncevents */
-    init_soul(&interrupt_souls);  /* Allocate the min number of interrupts */
-    init_soul(&timer_souls);      /* Allocate the min number of timers */
-    init_soul(&credential_souls); /* Allocate the min number of credentials */
-    init_soul(&ssinfo_souls);     /* Allocate the min number of ss schedinfos */
-    init_soul(
-        &threadname_souls); /* Allocate the min number of thread name souls */
+    {
+        /* Pre-grow each soul pool to its configured minimum. */
+        static soul_t *const boot_souls[] = {
+            &process_souls,        &thread_souls,     &channel_souls,
+            &global_channel_souls, &connect_souls,    &notification_souls,
+            &sync_souls,           &syncevent_souls,  &interrupt_souls,
+            &timer_souls,          &credential_souls, &ssinfo_souls,
+            &threadname_souls,
+        };
 
-    /* Create all hash tables */
-    sync_hash.table = _scalloc((sync_hash.mask + 1) * sizeof(ksync_t *));
-    kspinlock_init(&sync_slock, LOCK_CLASS_SYNC, "sync_slock");
+        for (i = 0; i < NUM_ELTS(boot_souls); i++)
+            (void) object_grow(boot_souls[i]);
+    }
 
-    /* Initialize the chain-keyed sync wait queue table. See kernel/sync/wait.c
-     * for the design.
-     */
     extern void sync_init(void);
     sync_init();
 
-    /* Each per-CPU dispatch instance carries its own scheduler lock,
-     * initialized inside init_scheduler_default(). The send/receive/reply
-     * queues are guarded by the per-channel channel_t.lock (chp->lock),
-     * initialized at channel-create time in channel.c. global_channel_slock —
-     * global-channel directory lock. Plays the same role for
-     * global_channel_vector that prp->vec_slock plays for prp->chancons. Same
-     * class as PROCVEC, distinct instance (lock_debug allows same-class
-     * distinct-instance acquires).
+    /* global_channel_slock is to global_channel_vector what prp->vec_slock is
+     * to prp->chancons: same PROCVEC class, distinct instance.
      */
     kspinlock_init(&global_channel_slock, LOCK_CLASS_PROCVEC,
                    "global_channel_slock");
@@ -114,12 +75,8 @@ void init_objects()
     kspinlock_init(&channel_gate_slock, LOCK_CLASS_CHAN_GATE,
                    "channel_gate_slock");
 
-    /* as_slock — serializes ksys_manipulate. Without it, concurrent
-     * ksys_manipulate on overlapping as_regions corrupts the PTE state machine
-     * (see manipulate.c::do_manipulation).
-     */
+    /* as_slock serializes ksys_manipulate on overlapping regions. */
     kspinlock_init(&as_slock, LOCK_CLASS_MEMPART, "as_slock");
-    /* Locks for the BKL-less kernel extensions in kernel/ext/. */
     kspinlock_init(&process_vector_slock, LOCK_CLASS_PROCVEC,
                    "process_vector_slock");
     kspinlock_init(&cred_slock, LOCK_CLASS_PROCESS, "cred_slock");
@@ -128,10 +85,6 @@ void init_objects()
     kspinlock_init(&intr_attach_slock, LOCK_CLASS_INTREVENT,
                    "intr_attach_slock");
 
-    /* roottask_stack_cache free-list lock — guards the push/pop/drain race
-     * between kext_register_pool_stack, roottask_stack_alloc,
-     * roottask_stack_free, roottask_stack_purge.
-     */
     kspinlock_init(&roottask_stack_slock, LOCK_CLASS_MEMPART,
                    "roottask_stack_slock");
     kspinlock_init(&pa_slock, LOCK_CLASS_PA, "pa_slock");
@@ -141,22 +94,12 @@ void init_objects()
     prio_defer_init();
     msg_copy_init();
 
-    /* alloc_slock is initialized at the top of heap_init() — must be ready
-     * before the very first _scalloc, which happens earlier in boot than
-     * init_objects().
-     */
-
-    /* Allocate the process table mapping vector. Reserves first slot. */
     if (vector_grow(&process_vector, process_souls.min, NULL) != 0)
         crash(); /* the adds below of slots 0 and 1 cannot grow it */
 
-    /* Create a process container for all the kernel threads. */
+    /* The kernel-threads process; vec_slock as in kext_process_create. */
     prp = object_alloc(NULL, &process_souls);
 
-    /* Per-process vector lock — must be initialized before any of the
-     * vector_add calls below. Mirror of the kext_process_create init for the
-     * runtime case.
-     */
     kspinlock_init(&prp->vec_slock, LOCK_CLASS_PROCVEC, "process_t.vec_slock");
     vector_set_lock(&prp->threads, &prp->vec_slock);
     vector_set_lock(&prp->chancons, &prp->vec_slock);
@@ -170,23 +113,19 @@ void init_objects()
                0); /* Stuff slot 0 so any attempt to use faults */
     kernel_threads_prp = prp;
     prp->pid = vector_add(&process_vector, prp, 1);
-    /* "pgrp" lives in root_process_t now; nothing kernel-side owns it. */
 
     prp->cred = credential_list = object_alloc(NULL, &credential_souls);
     prp->cred->next = NULL;
     prp->cred->links = 1;
     prp->seq = 1;
 
-    /* init the getrlimit/setrlimit stuff */
     for (i = 0; i < RLIM_NLIMITS; i++) {
         prp->rlimit_vals_soft[i] = prp->rlimit_vals_hard[i] = RLIM_INFINITY;
     }
 
-    /* override the max file descriptor entry */
     prp->rlimit_vals_soft[RLIMIT_NOFILE] =
         prp->rlimit_vals_hard[RLIMIT_NOFILE] = kopt.max_fds;
 
-    /* Boot processes are not bounded by an RLIMIT_CPU. */
     prp->max_cpu_time = RLIM_INFINITY;
 
     prp->start_time = qtimeptr->nsec_tod_adjust;
@@ -199,15 +138,8 @@ void init_objects()
     prp->priv_caps = RTMUX_PRIV_CAP_ALL;
     prp->num_active_threads = num_processors;
     prp->boundary_addr = VM_KERN_SPACE_BOUNDARY;
-    /* Signal ignore/queue masks removed — signal subsystem eliminated */
 
-    /* Alloc space for all the kernel stacks, with a 4KB guard page below each
-     * stack. The guard page PTE is invalidated so any access triggers a page
-     * fault (immediate stack overflow detection).
-     *
-     * Layout per CPU (stack grows down):
-     *   [guard 4KB] [usable stack KSYS_STACK_NBYTES]
-     */
+    /* Per CPU: [unmapped guard page][KSYS_STACK_NBYTES stack], growing down. */
     ksys_stack_size = (KSYS_STACK_NBYTES + __PAGESIZE) * num_processors;
     run_ker_stack_bot = (uintptr_t) _scalloc_pgalign(ksys_stack_size);
     if (!run_ker_stack_bot)
@@ -215,7 +147,6 @@ void init_objects()
     run_ker_stack_top = run_ker_stack_bot + ksys_stack_size;
     ksys_sp = STACK_INIT(run_ker_stack_bot, ksys_stack_size);
 
-    /* Initialize scheduler and default dispatch queue */
     dpp = init_scheduler();
     prp->default_dpp = dpp;
 
@@ -228,9 +159,8 @@ void init_objects()
     /* Only the boot CPU is running; an AP joins in cpu_idle(). */
     online_cpu_mask = 1ULL << boot_cpunum;
 
-    /* Create idle threads — one per logical CPU. Every per-CPU array
-     * (actives[], ksys_stack[], cpupageptr[], ...) is indexed by logical CPU;
-     * hart_ids[cpu] gives the hart ID SBI needs.
+    /* One idle thread per logical CPU (per-CPU arrays are indexed by logical
+     * CPU; hart_ids[cpu] maps to the SBI hart ID).
      */
     {
         i = 0;
@@ -260,13 +190,7 @@ void init_objects()
             thp->type = TYPE_THREAD;
             thp->flags = RTMUX_FLG_THR_NOMULTISIG | RTMUX_FLG_THR_WAAA;
 
-            /* Idle priority is 0 — the reserved "only run when nothing else is
-             * ready" slot. This is the fixed-priority runqueue floor and the
-             * IDLE sentinel used by chk_dispatch below.
-             *
-             * User __thread_create enforces priority > 0 (lifecycle.c), so no
-             * user thread can compete with idle at this priority.
-             */
+            /* Priority 0 is reserved for idle: user threads need > 0. */
             thread_init_prio(thp, 0);
             thp->start_time = prp->start_time;
             thp->un.lcl.stackaddr = (void *) _smalloc(sizeof(startup_stack));
@@ -279,13 +203,8 @@ void init_objects()
             thp->un.lcl.tls->__errptr = &thp->un.lcl.tls->__errval;
             thp->un.lcl.tls->__flags = PTHREAD_CANCEL_DISABLE;
             thp->un.lcl.tls->__pid = 1; /* kernel process */
-            thp->un.lcl.tls->__tid =
-                (int) (thp->tid + 1); /* tid+1 fits in int */
-            /* Give idle threads a sentinel __exitfunc. Idle threads themselves
-             * never exit: a return from one ends in a diagnostic, not a silent
-             * fault at pc=0. A thread created with no exit function takes its
-             * process's thread_exitfunc (thread_specret), not valid_thp's.
-             */
+            thp->un.lcl.tls->__tid = (int) (thp->tid + 1);
+            /* Idle never exits; a return from one ends in a diagnostic. */
             {
                 extern void kernel_thread_exit_fallback(void *arg);
                 thp->un.lcl.tls->__exitfunc = kernel_thread_exit_fallback;
@@ -310,7 +229,6 @@ void init_objects()
                         STACK_INITIAL_CALL_CONVENTION_USAGE);
             chk_kernel_sp((uintptr_t) ksys_stack[cpu], "init:ksys_stack[cpu]");
             STACK_ALLOC(dummy, ksys_sp, ksys_sp, KSYS_STACK_NBYTES);
-            /* Guard page: skip 4KB and invalidate its PTE */
             ksys_sp -= __PAGESIZE;
             {
                 extern void kernel_guard_page(uintptr_t va);
@@ -321,14 +239,6 @@ void init_objects()
     prp->valid_thp = thp;
 }
 
-/* init_vm_ops — wire the kernel-resident vm_ops table.
- *
- * After the U-mode-roottask flip the kernel cannot legally call into as_*
- * (roottask text, PTE_U=1, S-mode fetch forbidden). Every vm_ops->FOO call from
- * kernel S-mode therefore lands in a kernel-resident mm_* symbol. roottask
- * keeps its own private "vm_ops" struct for its own internal use; that's not
- * what kernel vm_ops points at.
- */
 extern int mm_mmap(pid_t,
                    process_t *,
                    uintptr_t,
@@ -376,10 +286,6 @@ void init_vm_ops(void)
     vm_ops->as = as_switch;
     vm_ops->map_xfer = mm_map_xfer;
 
-    /* roottask text is PTE_U=1 and the kernel cannot fetch from it in S-mode.
-     * The single proc hook the kernel-side termination path needs is
-     * proc_threads_destroyed; wire it to the kernel-resident substitute in
-     * process.c. See lifecycle.c:719-724 for the call site.
-     */
+    /* The one proc hook the kernel termination path needs. */
     proc_hooks->proc_threads_destroyed = proc_threads_destroyed;
 }

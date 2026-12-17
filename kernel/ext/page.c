@@ -17,14 +17,8 @@ struct kcall_args_page_wait_info {
     uintptr_t vaddr;
 };
 
-/* Retrieve a page-fault-waiting thread's saved fault info.
- *
- * Decodes the (process-index, tid) pair from the sync-owner value, and if the
- * matching thread is in STATE_WAITPAGE, copies out its faulting vaddr, pid,
- * tid, flags, and as pid. Sets vaddr to ~0 if no such thread is found.
- * Parameters:
- *   data : pointer to a struct kcall_args_page_wait_info (in: value/vaddr;
- *          out: ppid, ptid, as_pidp, pflags, vaddr)
+/* Copy out the fault info of the STATE_WAITPAGE thread that the sync-owner
+ * value names; vaddr is ~0 if there is none.
  */
 static void page_wait_info(void *data)
 {
@@ -59,19 +53,12 @@ static void page_wait_info(void *data)
     }
 }
 
-/* Fill a debug_thread_t with a thread's page-wait blocking details.
- *
- * Builds the sync-owner value from the thread's stashed fault info and runs
- * page_wait_info to populate the dtp->blocked.waitpage fields (pid, flags,
- * vaddr) for the debugger. Parameters:
- *   thp : the page-fault-waiting thread to describe
- *   dtp : debug_thread_t whose blocked.waitpage union is filled in
- */
+/* Fill dtp->blocked.waitpage for a page-fault-waiting thread. */
 void waitpage_status_get(thread_t *thp, debug_thread_t *dtp)
 {
     struct kcall_args_page_wait_info ka;
-    pid_t aspid; /* place holder */
-    int tid;     /* place holder */
+    pid_t aspid;
+    int tid;
 
     ka.value =
         SYNC_OWNER_BITS((unsigned) (uintptr_t) thp->prev.thread, thp->tid);
@@ -80,7 +67,7 @@ void waitpage_status_get(thread_t *thp, debug_thread_t *dtp)
     ka.as_pidp = &aspid;
     ka.pflags = &dtp->blocked.waitpage.flags;
 
-    dtp->blocked.waitpage.pid = 0; /* Initialize */
+    dtp->blocked.waitpage.pid = 0;
     page_wait_info(&ka);
 
     dtp->blocked.waitpage.vaddr = ka.vaddr;

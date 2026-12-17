@@ -5,31 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * \brief Hardware item routines.
- *
- * \license Apache 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
- */
+/* Hardware item (hwinfo) routines. */
 
 #include <startup.h>
 #include <startup-api.h>
 
 static void *hwi_alloc_tag(const char *name, unsigned size, unsigned align);
-static void *hwi_alloc_item(const char *name,
-                            unsigned size,
-                            unsigned align,
-                            const char *itemname,
-                            unsigned owner);
-
-void hwi_default()
-{
-    hwi_tag *tag;
-
-    tag = hwi_alloc_item(HWI_TAG_INFO(group), HWI_ITEM_ROOT_HW, HWI_NULL_OFF);
-
-    hwi_alloc_item(HWI_TAG_INFO(bus), HWI_ITEM_BUS_UNKNOWN,
-                   (unsigned) hwi_tag2off(tag));
-}
 
 char *__hwi_find_string(unsigned off)
 {
@@ -48,12 +29,8 @@ static unsigned last_item = 0;
 
 static void align_tag(unsigned align)
 {
-    unsigned grow;
-
-    grow = (unsigned) (ROUND(offset, align) - offset);
-    if (grow != 0) {
+    if (ROUND(offset, align) != offset)
         hwi_alloc_tag(HWI_TAG_INFO(pad));
-    }
 }
 
 static void *hwi_alloc_tag(const char *name, unsigned size, unsigned align)
@@ -83,9 +60,7 @@ static void *hwi_alloc_item(const char *name,
     hwi_tag *tag;
     unsigned saved_in;
 
-    /* Do add_string() up front so that the tag pointer doesn't move due to
-     * shifting section sizes.
-     */
+    /* add_string() first: it can move the hwinfo section under tag. */
     saved_in = add_string(itemname);
     align_tag(align);
     last_item = offset;
@@ -101,17 +76,22 @@ static void *hwi_alloc_item(const char *name,
     return tag;
 }
 
-/* Convenience functions for adding buses, devices, and tags. */
+void hwi_default()
+{
+    hwi_tag *tag =
+        hwi_alloc_item(HWI_TAG_INFO(group), HWI_ITEM_ROOT_HW, HWI_NULL_OFF);
 
+    hwi_alloc_item(HWI_TAG_INFO(bus), HWI_ITEM_BUS_UNKNOWN,
+                   (unsigned) hwi_tag2off(tag));
+}
+
+/* hwi_alloc_item() never returns NULL: a full syspage crashes instead. */
 unsigned hwibus_add(const char *bus_name, unsigned parent_hwi_off)
 {
-    hwi_tag *tag;
-
     if (parent_hwi_off == HWI_NULL_OFF)
         return HWI_NULL_OFF;
-
-    tag = hwi_alloc_item(HWI_TAG_INFO(bus), bus_name, parent_hwi_off);
-    return tag ? (unsigned) hwi_tag2off(tag) : HWI_NULL_OFF;
+    return (unsigned) hwi_tag2off(
+        hwi_alloc_item(HWI_TAG_INFO(bus), bus_name, parent_hwi_off));
 }
 
 unsigned hwidev_add(const char *device_name, unsigned pnp, unsigned bus_hwi_off)
@@ -120,13 +100,9 @@ unsigned hwidev_add(const char *device_name, unsigned pnp, unsigned bus_hwi_off)
 
     if (bus_hwi_off == HWI_NULL_OFF)
         return HWI_NULL_OFF;
-
     tag = hwi_alloc_item(HWI_TAG_INFO(device), device_name, bus_hwi_off);
-    if (tag) {
-        tag->device.pnpid = pnp;
-        return (unsigned) hwi_tag2off(tag);
-    }
-    return HWI_NULL_OFF;
+    tag->device.pnpid = pnp;
+    return (unsigned) hwi_tag2off(tag);
 }
 
 void hwitag_add_location(unsigned hwi_off,
@@ -154,34 +130,21 @@ void hwitag_add_irq(unsigned hwi_off, unsigned vector)
     tag->irq.vector = vector;
 }
 
-/**
- * \brief Attach an "optstr" tag carrying a free-form string.
- *
- * Used to publish FDT compatible strings and other option text that doesn't fit
- * the structured tag schema.
- */
+/* Free-form string tag, e.g. an FDT compatible string. */
 void hwitag_add_optstr(unsigned hwi_off, const char *string)
 {
     hwi_tag *tag;
     unsigned str_off;
     (void) hwi_off;
 
-    /* Reserve string first so the tag pointer can't move mid-allocation. */
+    /* add_string() first: it can move the hwinfo section under tag. */
     str_off = add_string(string);
     tag = hwi_alloc_tag(HWI_TAG_INFO(optstr));
     tag->optstr.string = str_off;
 }
 
-/**
- * \brief Attach a PCI address window tag to the last opened item.
- *
- * One tag is expected per entry of the PCIe host bridge "ranges" property.
- *
- * \param hwi_off offset of the owning hwi item (kept for API symmetry)
- * \param pci_addr bus-side base of the window
- * \param cpu_addr CPU-side physical base of the window
- * \param size window length in bytes
- * \param flags HWI_PCI_WINDOW_* bits (IO / MEM / PREFETCH)
+/* One PCI window tag per PCIe host bridge "ranges" entry, on the last item;
+ * flags are HWI_PCI_WINDOW_* bits.
  */
 void hwitag_add_pci_window(unsigned hwi_off,
                            uint64_t pci_addr,

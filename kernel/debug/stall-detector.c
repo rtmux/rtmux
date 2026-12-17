@@ -6,42 +6,17 @@
  */
 
 /*
- * stall-detector.c — kernel-side watchdog that fires when the scheduler stops
- * making forward progress. Dumps per-CPU active threads and every
- * process/thread state, so a silent deadlock can be localized to a specific
- * pid/tid/blocked-on pair.
+ * Scheduler-progress watchdog (CONFIG_STALL_DETECTOR). Roottask's heartbeat
+ * thread bumps heartbeat_seq, which it can do only if it is dispatched; this
+ * runs from every hart's timer IRQ, before the in_kernel_context() bailout, and
+ * dumps every thread's state once if the counter stays still for
+ * HEARTBEAT_STALL_NSEC after the first beat. Detection keys on the counter,
+ * never on console output. The polling path is lock-free; one CPU wins the
+ * "fired" CAS and runs stall_dump().
  *
- * Progress is measured directly, not inferred from console output. Roottask's
- * heartbeat thread bumps heartbeat_seq on a fixed interval, and it can only do
- * so if the scheduler dispatches it. This watchdog runs from the timer IRQ —
- * independent of the scheduler — so when dispatch wedges and heartbeat_seq
- * stops advancing, the watchdog sees it and dumps. Detecting a stall and
- * printing one are deliberately decoupled: the detector keys on the heartbeat
- * counter, never on kprintf output.
- *
- * Arming: the watch stays disabled until the first heartbeat is seen,
- *          so early boot — before roottask starts beating — never trips.
- * Firing: once armed, if heartbeat_seq does not advance for
- *          HEARTBEAT_STALL_NSEC of wall-clock time, fire the dump once.
- *
- * Runs from every CPU's clock_handler, before the in_kernel_context() bailout,
- * so the watchdog still fires even when the current CPU is stuck in a kernel
- * critical section.
- *
- * stall_detector_tick() is LOCK-FREE: a volatile read of heartbeat_seq and an
- * atomic CAS on the once-per-wedge "fired" flag. No spinlock is acquired in the
- * polling path. Exactly one CPU wins the dump (CAS on "fired") and runs
- * stall_dump() — the only place a kprintf burst (and its kprintf_slock)
- * happens, gated to fire at most once per wedge.
- *
- * Roottask wait scan: a roottask pool thread that sends to a wedged user server
- * (lkl-fsd, a slow mount) does not stop the heartbeat thread, so the check
- * above never fires. Once per STALL_SCAN_NSEC the boot hart's tick therefore
- * walks pid 1's thread vector and prints one "liveness:" line for every thread
- * that has been blocked on another party longer than STALL_WAIT_TIMEOUT_NSEC;
- * see stall_scan_roottask_waiters().
- *
- * License: Apache-2.0
+ * A roottask thread waiting on a wedged server does not stop the heartbeat, so
+ * the boot hart also scans pid 1's threads each STALL_SCAN_NSEC and prints a
+ * "liveness:" line for each blocked on another party too long.
  */
 
 #include <core/globals.h>
@@ -49,53 +24,26 @@
 
 #ifdef CONFIG_STALL_DETECTOR
 
-/* Fire after the heartbeat has been silent this long, measured in WALL-CLOCK
- * time (not clock ticks). The roottask heartbeat interval is 5 s, so 15 s = ~3
- * missed beats — a real wedge, with margin for benign scheduling jitter.
- *
- * Why wall-clock, not a tick count: stall_detector_tick() runs from EVERY
- * hart's clock_handler, so a single per-tick counter was bumped by all N
- * ticking harts at once and reached a "15 s" tick threshold in 15 s / N —
- * firing spuriously between two healthy 5 s-apart beats on SMP (e.g. ~1.9 s at
- * N=8). qtimeptr->nsec is a monotonic since-boot nanosecond counter advanced by
- * the boot CPU ALONE (clock-core.c), so it tracks real elapsed time regardless
- * of how many harts tick.
- *
- * Caveat: if the boot CPU itself wedges, qtimeptr->nsec freezes and this
- * watchdog goes blind — that catastrophic case needs a separate mechanism. The
- * common wedge (a non-boot hart, including the one running the heartbeat
- * thread, stuck) keeps nsec advancing and is still caught from any hart.
+/* About three missed 5 s beats. Measured in wall-clock time (qtimeptr->nsec,
+ * advanced by the boot CPU alone), not ticks: every hart ticks, so a tick count
+ * would fire N times early. If the boot CPU wedges, nsec freezes and this goes
+ * blind; hartwatch covers that case.
  */
 #define HEARTBEAT_STALL_NSEC (15ULL * 1000000000ULL)
 
-/* A roottask thread blocked on another party (send, reply, mutex, condvar,
- * semaphore, join) this long is named. The roottask heartbeat period is 5 s and
- * a healthy server answers a roottask request in milliseconds, so 5 s is a
- * wedge, not jitter.
- */
+/* A roottask thread blocked on another party this long is named. */
 #define STALL_WAIT_TIMEOUT_NSEC (5ULL * 1000000000ULL)
 
-/* Period of the roottask wait scan. A named thread is reported between
- * STALL_WAIT_TIMEOUT_NSEC and STALL_WAIT_TIMEOUT_NSEC + STALL_SCAN_NSEC after
- * it blocked.
- */
+/* Period of the roottask wait scan. */
 #define STALL_SCAN_NSEC (1ULL * 1000000000ULL)
 
-/* Most waiters one scan records and prints. Records live on the timer-trap
- * stack; a thread past the cap stays unlatched and is named by the next scan.
- */
+/* Records per scan (on the trap stack); the rest are named by the next scan. */
 #define STALL_WAIT_MAX 8U
 
-/* Console-lock attempts before a "liveness:" line is parked in the hart's crash
- * buffer, same bounded print as the neighbour watchdog.
- */
+/* Console-lock attempts before a "liveness:" line is parked. */
 #define STALL_WAIT_LOCK_RETRIES 20000U
 
-/* Heartbeat liveness counter, bumped by kext_heartbeat (roottask's heartbeat
- * thread). It advances only when the scheduler dispatches that thread, so a
- * stale value is a direct, kprintf-independent signal that forward progress has
- * stopped.
- */
+/* Bumped by kext_heartbeat from roottask's heartbeat thread. */
 extern volatile unsigned heartbeat_seq;
 
 static unsigned prev_hb_seq;  /* last heartbeat_seq we observed       */
@@ -103,54 +51,22 @@ static int hb_seen;           /* set once the heartbeat first beats   */
 static uint64_t last_hb_nsec; /* qtimeptr->nsec when it last advanced */
 static atomic_int fired;      /* dump claimed (one CPU wins)        */
 
-/* Map a thread state value to its short display name. Parameters:
- *   s : thread state.
- * Return value: a static name string ("???" for unknown states).
- */
 static const char *state_name(unsigned s)
 {
-    switch (s) {
-    case STATE_DEAD:
-        return "DEAD";
-    case STATE_RUNNING:
-        return "RUN";
-    case STATE_READY:
-        return "RDY";
-    case STATE_STOPPED:
-        return "STOP";
-    case STATE_SEND:
-        return "SEND";
-    case STATE_RECEIVE:
-        return "RECV";
-    case STATE_REPLY:
-        return "REPLY";
-    case STATE_STACK:
-        return "STACK";
-    case STATE_WAITTHREAD:
-        return "WAITTHR";
-    case STATE_WAITPAGE:
-        return "WAITPG";
-    case STATE_SIGSUSPEND:
-        return "SIGSUSP";
-    case STATE_SIGWAITINFO:
-        return "SIGWAIT";
-    case STATE_NANOSLEEP:
-        return "NSLEEP";
-    case STATE_MUTEX:
-        return "MUTEX";
-    case STATE_CONDVAR:
-        return "CONDVAR";
-    case STATE_JOIN:
-        return "JOIN";
-    case STATE_INTR:
-        return "INTR";
-    case STATE_SEM:
-        return "SEM";
-    case STATE_WAITCTX:
-        return "WAITCTX";
-    default:
-        return "???";
-    }
+    static const char *const names[STATE_MAX] = {
+        [STATE_DEAD] = "DEAD",          [STATE_RUNNING] = "RUN",
+        [STATE_READY] = "RDY",          [STATE_STOPPED] = "STOP",
+        [STATE_SEND] = "SEND",          [STATE_RECEIVE] = "RECV",
+        [STATE_REPLY] = "REPLY",        [STATE_STACK] = "STACK",
+        [STATE_WAITTHREAD] = "WAITTHR", [STATE_WAITPAGE] = "WAITPG",
+        [STATE_SIGSUSPEND] = "SIGSUSP", [STATE_SIGWAITINFO] = "SIGWAIT",
+        [STATE_NANOSLEEP] = "NSLEEP",   [STATE_MUTEX] = "MUTEX",
+        [STATE_CONDVAR] = "CONDVAR",    [STATE_JOIN] = "JOIN",
+        [STATE_INTR] = "INTR",          [STATE_SEM] = "SEM",
+        [STATE_WAITCTX] = "WAITCTX",
+    };
+
+    return s < STATE_MAX && names[s] ? names[s] : "???";
 }
 
 /* One waiter copied out of the thread under the RCU read sections. */
@@ -174,30 +90,19 @@ static int waits_on_party(unsigned s)
            s == STATE_CONDVAR || s == STATE_SEM || s == STATE_JOIN;
 }
 
-/* Name roottask threads blocked on another party for more than
- * STALL_WAIT_TIMEOUT_NSEC. Called from the boot hart's timer tick: interrupt
- * context, lock-free, one hart only.
+/* Name roottask threads blocked on another party too long. Boot hart's timer
+ * tick only, lock-free.
  *
- * Concurrency rule. The scan holds tthread_rcu and process_rcu read sections
- * (RCU-sched: the hart cannot pass a quiescent state inside the trap) so pid
- * 1's process_t and its thread_t objects are not freed under it, and
- * connobj_rcu for the connect_t/channel_t reached through blocked_on. No lock
- * is taken: vec_slock may be held by the code this tick interrupted. The thread
- * vector is read lock-free in the order vector_add() publishes it (new array
- * first, nentries after, old array never reused for a larger count), so
- * nentries is read before the array pointer and no index past the array is
- * formed. The old array of a growing vector is freed at once, not after a grace
- * period (vector_add), so a scan that straddles a growth of pid 1's thread
- * vector may read the freed copy; the heap stays mapped and the copy holds the
- * same thread pointers, the same assumption the timer-wheel IRQ code makes
- * about vectors. Fields the owner updates without a lock (state,
- * timestamp_last_block) are re-read before blocked_on is typed and again after
- * the copy, and a thread that woke or re-blocked meanwhile is skipped until the
- * next scan. stall_reported_ts is written only here. Output goes out after the
- * read sections, through kprintf_bounded(). The period is kept in
- * arch_timer_now_ns() time, the same clock stall_next_deadline() hands the idle
- * timer, so the boot hart wakes for each scan even when it would otherwise
- * sleep until the heartbeat deadline.
+ * Concurrency rule. tthread_rcu, process_rcu and connobj_rcu read sections keep
+ * pid 1, its threads and the connect_t/channel_t behind blocked_on alive. No
+ * lock is taken (the interrupted code may hold vec_slock): the vector is read
+ * in vector_add()'s publish order, nentries before the array pointer. A growing
+ * vector frees its old array at once, so a straddling scan may read the freed
+ * copy; the heap stays mapped and holds the same pointers. state and
+ * timestamp_last_block are re-read before blocked_on is typed and after the
+ * copy; a thread that moved on is skipped. stall_reported_ts is written only
+ * here. The period uses arch_timer_now_ns(), the clock stall_next_deadline()
+ * hands the idle timer.
  */
 static void stall_scan_roottask_waiters(void)
 {
@@ -235,14 +140,8 @@ static void stall_scan_roottask_waiters(void)
                 ts == thp->stall_reported_ts)
                 continue;
 
-            /* A thread that is still its hart's current thread has published
-             * its wait but not switched away yet. The switch stamps
-             * timestamp_last_block (sched_account_switch) before it moves the
-             * hart off the thread, so until then the stamp is the previous
-             * block's. Once the thread is off its hart, the re-read of the
-             * stamp below sees the new one and skips the thread. This hart
-             * counts too: the scan runs in its tick, which can interrupt that
-             * window here as well.
+            /* Still its hart's current thread: the stamp is the previous
+             * block's until the switch (sched_account_switch) restamps it.
              */
             {
                 unsigned cpu = __atomic_load_n(&thp->runcpu, __ATOMIC_RELAXED);
@@ -259,10 +158,8 @@ static void stall_scan_roottask_waiters(void)
             w->chid = -1;
             w->obj = thp->blocked_on;
 
-            /* blocked_on is only a connect_t while the thread is in SEND or
-             * REPLY, and the owner changes both without a lock. Confirm the
-             * wait is still the one read before the pointer is typed, and again
-             * after; a thread that moved on is skipped until the next scan.
+            /* blocked_on is a connect_t only in SEND/REPLY, and both change
+             * without a lock: confirm the wait before typing it and after.
              */
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (thp->state != state || thp->timestamp_last_block != ts)
@@ -300,11 +197,7 @@ static void stall_scan_roottask_waiters(void)
     }
 }
 
-/* Print the full stall diagnostic: the inkernel state word, each CPU's active
- * thread, and every process/thread's state, so a wedge can be pinned to a
- * specific pid/tid/blocked-on. Fired at most once per wedge (see
- * stall_detector_tick).
- */
+/* Print inkernel, each CPU's active thread, and every thread's state. */
 static void stall_dump(void)
 {
     unsigned cpu;
@@ -313,11 +206,8 @@ static void stall_dump(void)
     extern atomic_uint kprintf_slock;
     unsigned ik = inkernel;
 
-    /* Force-release the kprintf spinlock. If some other CPU is stuck holding it
-     * (a plausible explanation for a wedge that also stops the heartbeat is
-     * someone wedged mid-print), our own kprintf below would spin forever
-     * waiting for it — exactly the symptom we're trying to investigate. Release
-     * first, print second.
+    /* Force-release the kprintf lock: a CPU wedged mid-print would otherwise
+     * hang the dump itself.
      */
     atomic_store_explicit(&kprintf_slock, 0, memory_order_release);
 
@@ -349,9 +239,7 @@ static void stall_dump(void)
             thp->flags, thp->syscall, (unsigned long) thp->reg.pc,
             (unsigned long) thp->reg.gpr[1], /* x1 = ra */
             (unsigned long) thp->reg.gpr[2], /* x2 = sp */
-            thp->blocked_on,
-            /* debug_name moved to root_proc(pid)->debug_name (roottask) */
-            "?");
+            thp->blocked_on, "?");
     }
 
     kprintf("-- All processes & threads --\n");
@@ -362,9 +250,8 @@ static void stall_dump(void)
         if (!VECP(prp, &process_vector, pidx))
             continue;
 
-        kprintf(" pid=%d name=%s flags=%x nthreads=%u\n", prp->pid,
-                /* debug_name moved to root_proc(pid)->debug_name (roottask) */
-                "?", prp->flags, prp->threads.nentries);
+        kprintf(" pid=%d name=%s flags=%x nthreads=%u\n", prp->pid, "?",
+                prp->flags, prp->threads.nentries);
 
         for (tid = 0; tid < prp->threads.nentries; tid++) {
             thread_t *thp;
@@ -380,26 +267,15 @@ static void stall_dump(void)
     kprintf("!!! END STALL DUMP !!!\n");
 }
 
-/* Absolute monotonic-ns deadline the idle timer must not sleep past on the boot
- * hart: the next roottask wait scan, at most STALL_SCAN_NSEC away. Every wake
- * also runs the heartbeat check below, which is why the old heartbeat deadline
- * (15 s out) no longer needs to be offered separately. Read-only; see
- * clock_next_deadline().
+/* Deadline the boot hart's idle timer must not sleep past: the next wait scan.
+ * Every wake also runs the heartbeat check.
  */
 uint64_t stall_next_deadline(void)
 {
     return next_scan_nsec;
 }
 
-/* Called from any CPU's clock_handler, before the in_kernel_context() bailout,
- * so it fires even if the boot CPU is stuck inside the kernel. Only one CPU
- * performs the dump (winner of the atomic "fired" flag).
- *
- * The heartbeat advancing means the scheduler is still dispatching roottask's
- * heartbeat thread; once we have seen it beat at least once we watch for it
- * going stale. There is no benign reason for that thread to stop being
- * dispatched for HEARTBEAT_STALL_NSEC.
- */
+/* From any CPU's clock_handler, before the in_kernel_context() bailout. */
 void stall_detector_tick(void)
 {
     unsigned hb;
@@ -426,7 +302,6 @@ void stall_detector_tick(void)
     if (now - last_hb_nsec < HEARTBEAT_STALL_NSEC)
         return;
 
-    /* Claim the dump: only one CPU wins the CAS and runs stall_dump(). */
     int expected = 0;
     if (atomic_compare_exchange_strong_explicit(
             &fired, &expected, 1, memory_order_acq_rel, memory_order_acquire))

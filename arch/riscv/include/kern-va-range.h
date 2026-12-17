@@ -5,15 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/* Direct-map VA window that a kernel stack must lie in. Usable from C and
- * assembly, so no integer suffixes.
- *
- *   low  = KERNEL_VIRT_BASE + CONFIG_RAM_PA_START
- *   high = KERNEL_VIRT_BASE + CONFIG_RAM_PA_END
- *
- * The defaults (0x80000000, 0x100000000) give the historical
- * 0xffffffc080000000..0xffffffc100000000.
- */
+/* Direct-map VA window a kernel stack must lie in; unsuffixed for assembly. */
 #ifndef _RISCV_KERN_VA_RANGE_H
 #define _RISCV_KERN_VA_RANGE_H
 

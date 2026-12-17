@@ -27,8 +27,6 @@
 
 /* SBI v0.1 convenience wrappers (a7=extension, a0-a2=args) */
 #define SBI_ECALL_0(__num) SBI_ECALL(__num, 0, 0, 0)
-#define SBI_ECALL_1(__num, __a0) SBI_ECALL(__num, __a0, 0, 0)
-#define SBI_ECALL_2(__num, __a0, __a1) SBI_ECALL(__num, __a0, __a1, 0)
 
 /* SBI v0.2+ ecall: a7=extension ID, a6=function ID, a0/a1=args.
  * Returns sbiret.error in a0, sbiret.value in a1.
@@ -46,10 +44,7 @@
         a0;                                                            \
     })
 
-/* SBI v0.2+ ecall with three input args (a0/a1/a2 + a6 fid + a7 ext). Used by
- * SBI_EXT_DBCN_CONSOLE_WRITE which takes (num_bytes, addr_lo, addr_hi). On RV64
- * the address fits in a1 alone and a2 is 0.
- */
+/* Three-argument v0.2+ ecall, for DBCN_CONSOLE_WRITE (a2 = 0 on RV64). */
 #define SBI_ECALL_V2_3(__ext, __fid, __a0, __a1, __a2)                 \
     ({                                                                 \
         register unsigned long a0 asm("a0") = (unsigned long) (__a0);  \
@@ -82,13 +77,8 @@ static inline long sbi_send_ipi(unsigned long hart_mask,
                                hart_mask_base);
 }
 
-/* SBI RFENCE — remote instruction-cache fence (fence.i) on the harts selected
- * by (hart_mask, hart_mask_base). RISC-V does NOT keep the I-cache coherent
- * with data stores: after writing instructions (e.g. loading a program's text)
- * every hart that will *execute* them must run fence.i. The loading hart does a
- * local cpu_icache_sync(); this call makes OpenSBI run fence.i on the other
- * harts so a freshly-loaded program is safe to run wherever the scheduler
- * dispatches it.
+/* SBI RFENCE — fence.i on other harts: the I-cache is not coherent with
+ * stores, so freshly loaded text needs it on every hart that may run it.
  */
 static inline long sbi_remote_fence_i(unsigned long hart_mask,
                                       unsigned long hart_mask_base)
@@ -116,28 +106,14 @@ static inline long sbi_hart_start(unsigned long hartid,
     return (long) a0;
 }
 
-/* Console I/O via the SBI Debug Console (DBCN) extension — SBI v2.0+.
- *
- * RTMux requires OpenSBI v1.6 or later; DBCN is mandatory. See
- * sbi-ecall-interface.h for the rationale (atomic per-call writes eliminate the
- * byte-level interleaving the SBI v0.1 putchar loop produces under SMP).
- *
- * Buffer arguments to sbi_dbcn_write must be in the kernel direct-map RAM
- * region: PA = VA - KERNEL_VIRT_BASE. All static strings, BSS, and per-CPU
- * kernel stacks satisfy that.
+/* Console I/O via SBI DBCN (mandatory; see sbi-ecall-interface.h). A buffer
+ * must be in the direct map or, before the MMU is on, physical.
  */
 #include <cpu-paging.h> /* KERNEL_VIRT_BASE */
 
 static inline long sbi_dbcn_write(const void *buf, unsigned long len)
 {
-    /* OpenSBI needs the buffer's PHYSICAL address. In the kernel direct-map era
-     * (post-MMU-enable) every kernel VA is at KERNEL_VIRT_BASE + PA, so PA = VA
-     * - KERNEL_VIRT_BASE. Before MMU is enabled (very early startup), code runs
-     * at raw physical addresses (~0x80000000+), and "buf" is already the
-     * physical address — pass it straight through. Distinguish by the high bit
-     * of the kernel VA region: if buf >= KERNEL_VIRT_BASE we're in the direct
-     * map and need to translate; otherwise it is already physical.
-     */
+    /* OpenSBI needs the physical address. */
     unsigned long va = (unsigned long) buf;
     unsigned long pa = (va >= (unsigned long) KERNEL_VIRT_BASE)
                            ? (va - (unsigned long) KERNEL_VIRT_BASE)
@@ -146,9 +122,6 @@ static inline long sbi_dbcn_write(const void *buf, unsigned long len)
                                  pa, 0);
 }
 
-/* Emit one character to the SBI debug console. Parameters:
- *   c : character to write (low 8 bits used)
- */
 static inline void sbi_ecall_console_putc(int c)
 {
     SBI_ECALL_V2(SBI_EXT_DBCN, SBI_EXT_DBCN_CONSOLE_WRITE_BYTE,
@@ -158,9 +131,6 @@ static inline void sbi_ecall_console_putc(int c)
 #define sbi_ecall_console_getc() \
     ((int) SBI_ECALL_0(SBI_EXT_0_1_CONSOLE_GETCHAR))
 
-/* Emit a NUL-terminated string to the SBI debug console. Parameters:
- *   str : string to write (NULL is a no-op)
- */
 static inline void sbi_ecall_console_puts(const char *str)
 {
     if (str == 0)

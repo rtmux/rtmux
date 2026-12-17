@@ -4,12 +4,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * PTE-manipulation state machine + the PRIV entry that drives it.
- *
- * Roottask calls __KSYS_PRIV_MANIPULATE; the dispatcher hands the kcall_args
- * blob to do_manipulation, which steps through SPLIT_START / SPLIT_END /
- * MANIPULATE / MERGE invoking the cpu_pte_* helpers in arch/riscv/cpu-pte.c
- * directly. No cross-binary callbacks remain.
+ * PTE manipulation for roottask (__KSYS_PRIV_MANIPULATE).
  */
 
 #include <core/globals.h>
@@ -19,7 +14,6 @@
 #include <load-stats.h>
 #include <sv39-lookup.h> /* SV39_CHANGED_* */
 
-/* arch/riscv/cpu-pte.c */
 unsigned cpu_tlb_flush_as(const process_t *prp);
 unsigned cpu_tlb_flush_adp(const void *adp);
 bool cpu_pte_reserve_fill(struct pte_reserve *rs, unsigned want);
@@ -27,10 +21,9 @@ void cpu_pte_reserve_drain(struct pte_reserve *rs);
 void cpu_pte_reserve_use(struct pte_reserve *rs);
 unsigned cpu_pte_tables_needed(const struct mm_pte_manipulate *data);
 
-/* How long each call held as_slock, under CONFIG_INSTRUMENTATION: read and
- * reset through RTMUX_TCTL_PTE_SPAN. The counters are global to every address
- * space and updated atomically; the snapshot takes as_slock so that one call's
- * count, bytes and time land together.
+/* How long each call held as_slock (RTMUX_TCTL_PTE_SPAN). Global counters,
+ * updated atomically; the snapshot takes as_slock so one call's count, bytes
+ * and time land together.
  */
 #if defined(CONFIG_INSTRUMENTATION)
 static uint64_t span_count, span_bytes, span_map_bytes, span_longest;
@@ -92,13 +85,10 @@ static void pte_span_note(uint64_t t0,
     __atomic_fetch_add(&span_count, 1, __ATOMIC_RELEASE);
 }
 
-/* Called under as_slock, after the hold's end sample: the system-wide hold
- * maxima omit this bookkeeping. began is when the call started, before its
- * first hold; t0 is the start of this hold. Only complete, successful, in-order
- * calls advance coverage. A gap, overlap or partial call invalidates the
- * frontier. No page walk or allocation here. The end time is read after the
- * bookkeeping, so a recorded hold omits only its own maximum update and the
- * unlock.
+/* Called under as_slock, after the hold's end sample. began is when the call
+ * started, t0 this hold's start. Only complete, successful, in-order calls
+ * advance coverage; a gap, overlap or partial call invalidates the frontier. No
+ * page walk or allocation here.
  */
 static void pte_range_note(address_t *adp,
                            uintptr_t start,
@@ -203,9 +193,6 @@ int pte_span_snapshot(struct _pte_span_stats *out, int reset)
 {
     uint64_t cps = qtimeptr->cycles_per_sec ? qtimeptr->cycles_per_sec : 1;
 
-    /* Every hold is recorded under as_slock, so taking it makes the sample one
-     * set: a call's count, bytes and time land in the same one.
-     */
     kspinlock_lock(&as_slock);
     out->count = span_take(&span_count, reset);
     out->bytes = span_take(&span_bytes, reset);
@@ -265,100 +252,28 @@ int pte_span_snapshot(struct _pte_span_stats *out, int reset)
 }
 #endif
 
-#define MSTATE_SPLIT_START 0
-#define MSTATE_SPLIT_END 1
-#define MSTATE_MANIPULATE 2
-#define MSTATE_MERGE 3
-
+/* Roottask's blob (mem/mm-pte.c); state is unused: one page size only. */
 struct pte_manip {
     struct mm_pte_manipulate data;
     unsigned state;
     uintptr_t mapped;
 };
 
-
-/* Drive the PTE-manipulation state machine over one address space.
- *
- * On systems with variable page sizes (and MM_FLAG_VPS set) it walks the
- * SPLIT_START / SPLIT_END / MANIPULATE / MERGE states, splitting large pages at
- * the edges of the range, applying the operation, then re-merging as allowed by
- * the op flags. Otherwise it just calls cpu_pte_manipulate once. The reached
- * extent is recorded in manip->mapped. Parameters:
- *   manip : in/out manipulation state (range, op, paddr, prot, current state)
- * Return value: EOK on success, otherwise an errno from the cpu_pte_* helpers.
- */
+/* Apply the manipulation and record the reached extent in manip->mapped. */
 static int do_manipulation(struct pte_manip *manip)
 {
-    int r;
+    int r = cpu_pte_manipulate(&manip->data);
 
-    if (CPU_SYSTEM_HAVE_MULTIPLE_PAGESIZES != VPS_NONE) {
-        if (mm_flags & MM_FLAG_VPS) {
-            r = EOK;
-            switch (manip->state) {
-            case MSTATE_SPLIT_START:
-                if (!(manip->data.op & PTE_OP_PREALLOC)) {
-                    r = cpu_pte_split(manip->data.start, &manip->data);
-                    if (r != EOK)
-                        return r;
-                    manip->data.start = manip->data.first;
-                }
-                manip->state = MSTATE_SPLIT_END;
-                /* fall through */
-            case MSTATE_SPLIT_END:
-                if (!(manip->data.op & PTE_OP_PREALLOC)) {
-                    r = cpu_pte_split(ADDR_PAGE(manip->data.end + 1),
-                                      &manip->data);
-                    if (r != EOK)
-                        return r;
-                    manip->data.start = manip->data.first;
-                }
-                manip->state = MSTATE_MANIPULATE;
-                /* fall through */
-            case MSTATE_MANIPULATE:
-                r = cpu_pte_manipulate(&manip->data);
-                manip->mapped = manip->data.start;
-                if (r != EOK)
-                    return r;
-                manip->data.start = manip->data.first;
-                manip->state = MSTATE_MERGE;
-                /* fall through */
-            case MSTATE_MERGE:
-                if (manip->data.op &
-                    (PTE_OP_MAP | PTE_OP_PROT | PTE_OP_FORCEMERGE)) {
-                    r = cpu_pte_merge(&manip->data);
-                } else if (manip->data.split_end > manip->data.end) {
-                    manip->data.start = manip->data.end + 1;
-                    r = cpu_pte_merge(&manip->data);
-                    manip->data.start = manip->data.first;
-                }
-                break;
-            default:
-                crash();
-                break;
-            }
-            return r;
-        }
-    }
-
-    r = cpu_pte_manipulate(&manip->data);
     manip->mapped = manip->data.start;
     return r;
 }
 
-
 /* Whether a PTE change to an address space being loaded may leave the other
- * harts' flush to the start (mm_load_settle). The loader is the only thread
- * there, and a hart that is not running in the address space has no translation
- * of it (as_switch flushes the whole TLB), so flushing the harts that are
- * (cpu_tlb_flush_as) covers every translation a thread could use until the
- * start. That is not enough where a page is freed after the call: an UNMAP,
- * BAD, or a MAP over a valid entry flushes every hart now, and so does a
- * refused call, whatever it left behind. A hart switching into the address
- * space meanwhile, the loader's or a kernel copy's, is covered too (pc_as_next
- * in as_switch). Parameters:
- *   op      : the manipulation's PTE_OP_* bits
- *   changed : the SV39_CHANGED_* bits of the PTEs it wrote
- *   r       : its status
+ * harts' flush to the start (mm_load_settle). The loader is its only thread and
+ * a hart not running in it has no translation of it (as_switch flushes the
+ * whole TLB; pc_as_next covers one switching in), so cpu_tlb_flush_as suffices
+ * until the start. Not where a page is freed after the call: an UNMAP, BAD, a
+ * MAP over a valid entry, or a refused call flushes every hart now.
  */
 static bool load_flush_deferrable(unsigned op, unsigned changed, int r)
 {
@@ -369,19 +284,12 @@ static bool load_flush_deferrable(unsigned op, unsigned changed, int r)
     return (op & PTE_OP_PROT) != 0;
 }
 
-/* Run the PTE-manipulation state machine for a PRIV call (kernel extension
- * body).
+/* Run a PTE manipulation for roottask.
  *
- * Invokes do_manipulation on the supplied kcall_args blob and returns its
- * status. do_manipulation walks the VPS / split / manipulate / merge state
- * machine on a single address_t (data->adp), and multi-step PTE manipulation
- * must be atomic from any other CPU's view of the same as, otherwise the PTE
- * state machine can be corrupted into NULL+offset stores in cpu_pte_*. The
- * global as_slock (LOCK_CLASS_MEMPART) is the minimum sufficient guard; a
- * per-as lock would be finer. The same lock would be needed in
- * cpu_pte_manipulate / cpu_pte_split / cpu_pte_merge if they ever became
- * reachable from paths that don't go through ksys_manipulate. Parameters:
- *   data : pointer to a struct pte_manip (manipulation state blob)
+ * A manipulation must be atomic to every other CPU's view of the same as, or
+ * the walk can be corrupted into NULL+offset stores in cpu_pte_*: the global
+ * as_slock (LOCK_CLASS_MEMPART) guards it, and would be needed in
+ * cpu_pte_manipulate if it were ever reached another way.
  */
 void ksys_manipulate(void *data)
 {
@@ -399,9 +307,8 @@ void ksys_manipulate(void *data)
 
     manip->data.tlb_flush_pending = 0;
 
-    /* Roottask hands over at most one 2 MiB region per call and comes back for
-     * the next (PTE_OP_PREEMPT), so a call's interrupts-off span under as_slock
-     * and its table reserve stay bounded.
+    /* At most one 2 MiB region per call (PTE_OP_PREEMPT) bounds the
+     * interrupts-off span under as_slock and the table reserve.
      */
     if (!(manip->data.op & PTE_OP_PREEMPT) ||
         (manip->data.end >= manip->data.start &&
@@ -411,15 +318,12 @@ void ksys_manipulate(void *data)
         return;
     }
 
-    /* The tables the walk will create are taken here, with no lock held, and
-     * only installed under as_slock. The count is made under the lock; when
-     * another call changed the tables since, take more and count again.
+    /* Tables are allocated unlocked and installed under as_slock; the count is
+     * made under it, and repeated if another call changed the tables.
      */
     began = pte_span_begin();
     for (;;) {
-        /* Timed from before the lock: it turns interrupts off before it spins,
-         * so the wait for it is off time too.
-         */
+        /* Timed from before the lock: its spin is interrupts-off too. */
         t0 = pte_span_begin();
         kspinlock_lock(&as_slock);
         need = cpu_pte_tables_needed(&manip->data);
@@ -433,10 +337,7 @@ void ksys_manipulate(void *data)
             !cpu_pte_reserve_fill(&rs, need)) {
             cpu_pte_reserve_drain(&rs);
 #if defined(CONFIG_INSTRUMENTATION)
-            /* The call failed: it breaks any contiguous coverage. This hold is
-             * a few stores on the already failing path, instrumentation only,
-             * and is not timed.
-             */
+            /* A failure breaks contiguous coverage (untimed hold). */
             kspinlock_lock(&as_slock);
             pte_range_note(adp, start, manip->data.end, manip->data.op, began,
                            t0, false, false);
@@ -470,13 +371,11 @@ void ksys_manipulate(void *data)
     kspinlock_unlock(&as_slock);
     cpu_pte_reserve_drain(&rs);
 
-    /* Outside a load, a MAP that only filled empty slots changed nothing a hart
-     * could hold a translation of, and needs only this hart's fence. Any other
-     * change flushes the harts in this address space before the call returns,
-     * so a page it unmapped or replaced may be reused at once: a hart in
-     * another address space holds none of its translations (as_switch). The
-     * kernel's own tables, and a load's changes that cannot wait for its start,
-     * still flush every hart.
+    /* Outside a load, a MAP that only filled empty slots needs only this hart's
+     * fence. Any other change flushes the harts in this address space before
+     * returning, so a page it freed may be reused at once (a hart in another
+     * one holds no translation of it). The kernel's own tables, and a load's
+     * changes that cannot wait for its start, flush every hart.
      */
     if (defer) {
         sent = cpu_tlb_flush_as(loading);
@@ -494,19 +393,10 @@ void ksys_manipulate(void *data)
     SETKSTATUS(get_active_thread(get_cpunum()), r);
 }
 
-/* kext_icache_sync_all — broadcast an I-cache fence (fence.i) to every hart on
- * roottask's behalf. Slot __KSYS_PRIV_ICACHE_SYNC.
- *
- * RISC-V does not keep the I-cache coherent with data stores, and it has no
- * user-mode fence.i for cross-hart scope. After roottask's loader writes a
- * program's text into freshly-allocated (recycled) pages, the hart that ends up
- * executing it must have fence.i'd those physical pages — otherwise it fetches
- * the previous tenant's stale instructions. Roottask runs U-mode and cannot
- * issue fence.i / SBI itself, so it routes the sync through this kernel
- * extension. Parameters:
- *   data : points to the address space whose pages were written, or to NULL;
- *          a broadcast for one still being loaded counts toward that load
- *          (tlb.load_icache)
+/* Broadcast fence.i to every hart for roottask, whose loader wrote program text
+ * into recycled pages: RISC-V has no cross-hart user-mode fence.i. *data names
+ * the address space written, or NULL; a broadcast for one being loaded counts
+ * toward that load (tlb.load_icache).
  */
 void kext_icache_sync_all(void *data)
 {
@@ -526,13 +416,10 @@ void mm_load_begin(process_t *prp)
         prp->memory->load_prp = prp;
 }
 
-/* End the load of a process about to start its first thread
- * (kext_process_startup, and the exec image swap): pay the TLB flush and the
- * fence.i the load's PTE changes left owed, on every hart. Its window,
- * shootdown and fence.i counts are folded into the load totals by whichever of
- * this settle and the broadcasts still in flight for the load finishes last
- * (kernel/ext/load-stats.c). Parameters:
- *   prp : the process; its address space is the one the loader filled
+/* End the load of a process about to start its first thread: pay the TLB flush
+ * and fence.i its PTE changes left owed, on every hart. The last of this settle
+ * and the load's in-flight broadcasts folds the counts into the load totals
+ * (load-stats.c).
  */
 void mm_load_settle(process_t *prp)
 {

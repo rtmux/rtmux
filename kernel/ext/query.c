@@ -6,19 +6,19 @@
  */
 
 #include <core/globals.h>
+#include "ext-pid.h"
 #include <private/root-proc-info.h>
 #include <private/kstats.h>
 #include <rt-heap.h>
 #include <private/priv-calls.h>
 #include <sys/mman.h>
-#include <sys/wait.h> /* WEXITED / WUNTRACED / WCONTINUED ... */
+#include <sys/wait.h>
 #include "mm-xboundary.h"
-#include "as.h" /* struct mm_pte_manipulate, PTE_OP_MAP */
+#include "as.h"
 #include <load-stats.h>
 #include <string.h>
 
 extern int cpu_pte_manipulate(struct mm_pte_manipulate *data);
-
 
 struct kcall_args_query_object {
     unsigned type;
@@ -33,17 +33,11 @@ struct kcall_args_query_object {
 
 #define MAX_RESTARTS 10
 
-/* Look up a kernel object for a query_object call (kernel extension body).
- *
- * Runs nano_query for the requested object type/index and returns the resulting
- * object pointer. When the result is a process_t from a process vector query,
- * it is marked "querying" so process_destroy_call won't free it while a reader
- * inspects its fields. process_rcu spans the nano_query call and the "querying"
- * write so the obj pointer's lifetime covers the mutation; nano_query takes its
- * own per-vector slocks (vec_slock etc.) internally. A buffer too small for an
- * interrupt snapshot fails the call with ERANGE. Parameters:
- *   data : pointer to a struct kcall_args_query_object (query selectors +
- * buffer)
+/* Run nano_query for a query_object call. A process_t from a process vector
+ * query is marked "querying" so process_destroy_call won't free it while a
+ * reader inspects it; process_rcu spans nano_query and that write so obj stays
+ * live across the mutation. A buffer too small for an interrupt snapshot fails
+ * with ERANGE.
  */
 void kext_query_object(void *data)
 {
@@ -53,23 +47,13 @@ void kext_query_object(void *data)
     int err = EOK;
 
     if (++kap->restarts > MAX_RESTARTS) {
-        /* The interrupt rate is high enough that we're not able to complete the
-         * nano_query without restarting. Lock the kernel so we can get the job
-         * done. Increases latency, but at least we'll complete the operation
-         * This branch is the explicit "force completion" fallback: it
-         * deliberately holds the heavy lock to bound retry loops even once
-         * fine-grained locking lands.
-         */
+        /* Force-completion fallback slot for a query restarted too often. */
     }
     rcu_read_lock(&process_rcu);
     obj = nano_query(kap->type, kap->index1, kap->subtype, kap->index2,
                      (unsigned *) kap->next, kap->objbuf, kap->objsize, &err);
     if (obj && (kap->type == _QUERY_PROCESS) &&
         (kap->subtype == _QUERY_PROCESS_VECTOR)) {
-        /* We got a process_t pointer back. We have to mark it as having a query
-         * in-process so that the process_destroy_call() code doesn't free the
-         * memory for it while some other thread is looking at the fields.
-         */
         ((process_t *) obj)->querying = true;
     }
     rcu_read_unlock(&process_rcu);
@@ -81,17 +65,7 @@ void kext_query_object(void *data)
     SETKSTATUS(act, obj);
 }
 
-/* query_object wrapper: servers/roottask/proc/kext-wrappers.c */
-
-
-/* kext_query_object_done — clear process_t.querying for the given pid.
- *
- * Counterpart to the "prp->querying = true" set above. Roottask used to clear
- * this from U-mode by dereferencing the kernel-allocated process_t directly;
- * with the kernel heap PTE_U=0 that no longer works, so the clear is now a tiny
- * PRIV kernel extension. The arg is just the pid (passed as void* to fit the
- * syscall_priv signature).
- */
+/* Clear process_t.querying set by kext_query_object; data is the pid. */
 void kext_query_object_done(void *data)
 {
     pid_t pid = (pid_t) (uintptr_t) data;
@@ -99,21 +73,14 @@ void kext_query_object_done(void *data)
 
     if (prp)
         prp->querying = false;
-    rcu_read_unlock(&process_rcu);
-    /* No KSTATUS — caller's query_object_done is void. */
+    rcu_read_unlock(&process_rcu); /* no KSTATUS: the caller is void */
 }
 
-/* kext_proc_query — copy a snapshot of the kernel-half process_t fields
- * roottask wants to read into a U-mode buffer. See
- * kernel/include/private/root-proc-info.h for the snapshot layout.
- *
- * Post-BKL this snapshot is a field-by-field lockless read (except the rlimit
- * arrays, copied under vec_slock), so fields being mutated by the target on
- * another CPU (e.g. fault_siginfo while that process is taking a fatal fault,
- * num_active_threads during teardown) may be observed torn. That is acceptable:
- * every field here is plain advisory data with no embedded pointer the reader
- * dereferences, so a torn value is at worst stale, never unsafe. Writing into
- * the U-mode buffer is fine: the trap saved sstatus has SUM=1 for calls.
+/* Snapshot the kernel-half process_t fields into roottask's buffer (layout in
+ * private/root-proc-info.h). The read is lockless except for the rlimit arrays,
+ * so a field the target mutates concurrently may be torn; every field is
+ * advisory data the reader never dereferences, so torn means stale, never
+ * unsafe.
  */
 void kext_proc_query(void *data)
 {
@@ -162,11 +129,9 @@ void kext_proc_query(void *data)
     out->lcp = prp->lcp;
     out->ocb_list = prp->ocb_list;
     out->siginfo = prp->fault_siginfo;
-    /* Per-process rlimit snapshots for proc_resource handlers and the RLIMIT_AS
-     * / RLIMIT_DATA checks at map time. kext_proc_set_rlimit rewrites a
-     * soft/hard pair under vec_slock, so copy under it too and a concurrent
-     * setrlimit is seen either before or after, never half done. Copy to the
-     * stack first: no user-buffer store with the spinlock held.
+    /* kext_proc_set_rlimit rewrites a soft/hard pair under vec_slock, so copy
+     * under it too; stage on the stack so no user-buffer store is made with the
+     * spinlock held.
      */
     {
         unsigned long soft[RLIM_NLIMITS], hard[RLIM_NLIMITS];
@@ -178,12 +143,6 @@ void kext_proc_query(void *data)
         memcpy(out->rlimit_vals_soft, soft, sizeof soft);
         memcpy(out->rlimit_vals_hard, hard, sizeof hard);
     }
-
-    /* pgrp / siginfo / session* live in root_process_t (roottask side); the
-     * U-mode caller of process_query_info fills those slots from
-     * "root_proc(pid)->X" after this kernel extension returns. See
-     * servers/roottask/proc/kext-wrappers.c::process_query_info.
-     */
 
     if (prp->cred) {
         out->cred = prp->cred->info;
@@ -212,10 +171,9 @@ void kext_proc_cap_stats(void *data)
     SETKSTATUS(act, kap->ret);
 }
 
-/* kext_soul_stats — copy one record per object pool to roottask.
- *
- * Counts are read under soul_slock so each record is internally consistent.
- * *count_out is always set; ERANGE (and no copy) if the buffer is too small.
+/* Copy one record per object pool to roottask, read under soul_slock so each
+ * record is consistent. *count_out is always set; ERANGE (and no copy) if the
+ * buffer is too small.
  */
 void kext_soul_stats(void *data)
 {
@@ -231,19 +189,11 @@ void kext_soul_stats(void *data)
     unsigned long iflags;
     int ret = EOK;
 
-    /* Threads that live in some process's thread vector. A server's dispatch
-     * pool (roottask: low water 3, high water 10; the pipe server: 2 and 4)
-     * adds a thread when requests overlap and sheds one only past its
-     * high-water mark, so soul.thread.used legitimately rises by a few and
-     * stays. What a leak test wants is the souls NOT reachable from any live
-     * process: a thread that left its vector (thread_destroy's vector_rem) but
-     * whose soul was never freed, or whose process went away first. Each vector
-     * is read under its vec_slock, the lock vector_add/vector_rem in
-     * thread_create/ thread_destroy hold, so nentries/nfree are consistent; the
-     * RCU-sched section keeps every process_t alive while walked (the pattern
-     * of lookup_pid_rcu). The sum is not atomic with the pool count below, so a
-     * thread being created or reaped concurrently shows up as a +-1 that
-     * settles; callers compare against a baseline.
+    /* Threads reachable from a live process's thread vector, so a leak test can
+     * tell souls no process holds from dispatch-pool growth. Each vector is
+     * read under its vec_slock (held by vector_add/vector_rem) and the
+     * RCU-sched section keeps every process_t alive. The sum is not atomic with
+     * the pool counts, so a concurrent create or reap shows as a +-1.
      */
     kap->live_threads = 0;
     kap->live_timeouts = 0;
@@ -257,11 +207,7 @@ void kext_soul_stats(void *data)
         kap->live_threads +=
             (unsigned) (prp->threads.nentries - prp->threads.nfree);
 
-        /* A thread's timeout timer is allocated with the thread (or, for a
-         * thread made at boot, on its first timed wait) and freed with it.
-         * Counting them lets a leak test subtract that bounded, per-thread part
-         * from soul.timer.used.
-         */
+        /* Per-thread timeout timers, the bounded part of soul.timer.used. */
         for (unsigned t = 0; t < prp->threads.nentries; t++) {
             thread_t *thp = vector_lookup2(&prp->threads, t);
 
@@ -297,10 +243,8 @@ void kext_soul_stats(void *data)
         }
     }
 
-    /* Per-hart STIMER interrupt counts. Each hart bumps only its own slot with
-     * a relaxed add (arch/riscv/trap-handler.c), so a relaxed load here is
-     * race-free; the values are monotonic and not a cross-hart snapshot.
-     * timer_count is always set; the copy is clipped to the caller's capacity.
+    /* Per-hart STIMER counts: each hart bumps only its own slot, so relaxed
+     * loads suffice; monotonic, not a cross-hart snapshot.
      */
     kap->timer_count = num_processors;
     kap->prio_reply_overflow =
@@ -390,26 +334,16 @@ out_unlock:
 /* Mint a process capability over the target pid into the caller's
  * endpoint_caps.
  *
- * The caller must hold RTMUX_PRIV_CAP_PROCESS (checked by the priv dispatcher).
- * That gate is held only by the fully-trusted process managers (coresrv and
- * roottask), which already wield ambient authority over the whole process tree,
- * so minting a cap over an arbitrary pid grants no authority they do not
- * already have. This is a deliberate trust assumption on the current bootstrap
- * manifest: before RTMUX_PRIV_CAP_PROCESS is ever delegated to a less-trusted
- * server, this mint must first be restricted to the caller's creator/parent
- * subtree.
+ * RTMUX_PRIV_CAP_PROCESS is held only by the fully-trusted process managers,
+ * which already have ambient authority over every pid. Before that cap is ever
+ * delegated to a less-trusted server, this mint must be restricted to the
+ * caller's subtree.
  *
- * The cap names the target process_t. process teardown revokes every cap naming
- * a dying process (cap_revoke_object_all_tables, kext_process_destroy) before
- * the soul is freed, so the raw pointer this cap stores never resolves to a
- * recycled soul. The cap context carries the target pid as a defense-in-depth
- * staleness tag; the cap generation remains the authority tag.
- *
- * Consumer obligation: object-wide revoke marks a pinned slot REVOKING but does
- * not wait for the pin to drop, so any code that resolves one of these caps via
- * rtmux_cap_lookup_pin_typed must promote the returned process_t to process_pin
- * before dereferencing it and dropping the cap pin, or teardown could free the
- * process out from under it.
+ * Teardown revokes every cap naming a dying process before its soul is freed,
+ * so the stored pointer never resolves to a recycled soul; the pid context is a
+ * defense-in-depth staleness tag. Object-wide revoke does not wait for pins, so
+ * a resolver via rtmux_cap_lookup_pin_typed must process_pin the result before
+ * dropping the cap pin.
  */
 void kext_proc_cap_mint(void *data)
 {
@@ -419,7 +353,6 @@ void kext_proc_cap_mint(void *data)
     rtmux_cap_t cap = 0;
     int status;
 
-    /* No handle unless the mint succeeds (cap is 0 unless ret is EOK). */
     kap->cap = 0;
 
     if (!prp) {
@@ -449,11 +382,8 @@ void kext_proc_cap_mint(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* kext_channel_has_receivers — look up the channel at (pid, chid) and answer
- * whether any thread is currently blocked in msg_receive on it. Args struct:
- * (pid_t pid, int chid, int *out_has_receivers).
- *
- * Returns EOK if the channel exists, ESRCH otherwise.
+/* Report whether any thread is blocked in msg_receive on channel (pid, chid);
+ * ESRCH if there is no such channel.
  */
 struct kcall_args_chan_has_recv {
     pid_t pid;
@@ -497,12 +427,8 @@ void kext_channel_has_receivers(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* kext_proc_register_syschan — register a process's system notification
- * channel. Looks up prp->chancons[chid], verifies it is a TYPE_CHANNEL, and
- * stores the resulting channel_t* in prp->sys_chp. Used by system-channel.c to
- * record the channel that the kernel will deliver process-control notifications
- * (PROC_CODE_TERM, etc.) to. Lifted into a kernel extension because U-mode
- * roottask cannot dereference the kernel-allocated process_t (heap PTE_U=0).
+/* Record channel chid as the process's system notification channel, where the
+ * kernel delivers process-control notifications.
  */
 struct kcall_args_proc_register_syschan {
     pid_t pid;
@@ -516,11 +442,8 @@ void kext_proc_register_syschan(void *data)
     process_t *prp;
     channel_t *chp;
 
-    if (!(prp = lookup_pid_rcu(kap->pid))) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
+    if (!(prp = kext_lookup_pid(act, kap->pid)))
         return;
-    }
     rcu_read_lock(&connobj_rcu);
     kspinlock_lock(&prp->vec_slock);
     chp = vector_lookup2(&prp->chancons, (unsigned) kap->chid);
@@ -538,17 +461,11 @@ void kext_proc_register_syschan(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* kext_proc_syschan_detach — take a process's system channel out of use and
- * hand back the signals nobody received from it.
- *
- * For exec, which ends the old image's threads and then its channels: a signal
- * that was queued for the old image's system thread and never received belongs
- * to the new image. Clears prp->sys_chp, so that later deliveries find no
- * channel (kext_signal_deliver answers ENXIO and roottask keeps the signal),
- * and unlinks every queued signal notification, reporting them as a set. The
- * channel itself is left for the caller to destroy. One instance per signal
- * survives, and one sender, that of the last one in the queue, as in every
- * other pending set here.
+/* Take a process's system channel out of use and hand back the signals nobody
+ * received from it: on exec, a signal queued for the old image belongs to the
+ * new one. With sys_chp cleared, later deliveries get ENXIO and roottask keeps
+ * the signal. The channel is left for the caller to destroy. One instance per
+ * signal survives, with the sender of the last one queued.
  */
 struct kcall_args_proc_syschan_detach {
     pid_t pid;
@@ -566,11 +483,8 @@ void kext_proc_syschan_detach(void *data)
 
     kap->sender = 0;
     kap->sigs = 0;
-    if (!(prp = lookup_pid_rcu(kap->pid))) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
+    if (!(prp = kext_lookup_pid(act, kap->pid)))
         return;
-    }
     rcu_read_lock(&connobj_rcu);
     kspinlock_lock(&prp->vec_slock);
     chp = prp->sys_chp;
@@ -599,11 +513,8 @@ void kext_proc_syschan_detach(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* kext_proc_list_children — fill an array of pid_t with the children of
- * "parent_pid" (head-of-list at parent->child, walked via ->sibling). Used by
- * proc_wait to enumerate children without dereferencing the kernel-allocated
- * process_t pointers; pid_t carries the generation (lookup_pid catches stale
- * references on the next per-child kernel extension).
+/* Fill out_pids with parent_pid's children. A pid carries its generation, so a
+ * stale one fails the caller's next per-child lookup.
  */
 struct kcall_args_proc_list_children {
     pid_t parent_pid;
@@ -616,15 +527,12 @@ void kext_proc_list_children(void *data)
 {
     struct kcall_args_proc_list_children *kap = data;
     thread_t *act = get_active_thread(get_cpunum());
-    process_t *parent = lookup_pid_rcu(kap->parent_pid);
+    process_t *parent = kext_lookup_pid(act, kap->parent_pid);
     process_t *child;
     size_t count = 0;
 
-    if (!parent) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
+    if (!parent)
         return;
-    }
     kspinlock_lock(&parent->vec_slock);
     for (child = parent->child; child && count < kap->max_pids;
          child = child->sibling) {
@@ -636,23 +544,16 @@ void kext_proc_list_children(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* kext_proc_wait_finalize — apply the terminal write side-effects of
- * proc_wait_check kernel-side. Reads / clears prp->flags, mirrors cpu times
- * into the parent, and tells the caller whether to send the PROC_CODE_TERM
- * notification. All match-specific bookkeeping that used to live inline in
- * roottask happens here.
+/* Apply proc_wait_check's side effects: update prp->flags, add the child's cpu
+ * times to the parent, and say whether to send PROC_CODE_TERM.
  */
 struct kcall_args_proc_wait_finalize {
     pid_t child_pid;
     pid_t parent_pid;
     int match;     /* in: WEXITED / WUNTRACED / RTMUX_WTRAPPED / WCONTINUED */
     int ret_match; /* out: possibly downgraded to WNOWAIT */
-    int send_term_notification; /* out: 1 if caller should notify roottask
-                                   for term
-                                   */
-    unsigned terming_priority;  /* out: notification priority for the term
-                                   notification
-                                   */
+    int send_term_notification; /* out: 1 if caller should notify term */
+    unsigned terming_priority;  /* out: priority of that notification */
 };
 
 void kext_proc_wait_finalize(void *data)
@@ -702,11 +603,7 @@ void kext_proc_wait_finalize(void *data)
             kap->ret_match = WNOWAIT;
         }
         break;
-    case WUNTRACED:
-        /* siginfo lives in root_process_t; the WUNTRACED clear of si_signo is
-         * roottask's job now. proc_wait_check sets
-         * root_proc(pid)->siginfo.si_signo = 0 directly.
-         */
+    case WUNTRACED: /* roottask clears si_signo itself */
         break;
     case WCONTINUED:
         PROC_FLG_CLR(prp, RTMUX_FLG_PROC_CONTINUED);
@@ -722,12 +619,8 @@ void kext_proc_wait_finalize(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* kext_proc_nozombie_mark — set RTMUX_FLG_PROC_WAITINFO +
- * RTMUX_FLG_PROC_NOZOMBIE on a process. Used by proc_nozombie's inlined prp->
- * writes; lifted into a kernel extension because the heap is PTE_U=0. The
- * siginfo (SIGCHLD/CLD_EXITED) is stamped roottask-side via
- * root_proc(pid)->siginfo before this kernel extension is invoked. Field names
- * avoid si_*: those are macros from <sys/siginfo.h>.
+/* Set WAITINFO | NOZOMBIE on a process. Roottask stamps siginfo itself; the
+ * field names avoid si_*, which <sys/siginfo.h> defines as macros.
  */
 struct kcall_args_proc_nozombie_mark {
     pid_t pid;
@@ -741,18 +634,11 @@ void kext_proc_nozombie_mark(void *data)
 {
     struct kcall_args_proc_nozombie_mark *kap = data;
     thread_t *act = get_active_thread(get_cpunum());
-    process_t *prp = lookup_pid_rcu(kap->pid);
+    process_t *prp = kext_lookup_pid(act, kap->pid);
 
-    if (!prp) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
+    if (!prp)
         return;
-    }
 
-    /* siginfo moved to root_process_t; the caller stamps si_* fields directly
-     * via root_proc(pid)->siginfo before invoking this kernel extension. The
-     * kernel extension only flips the kernel-half flag bits.
-     */
     (void) kap->signo;
     (void) kap->code;
     (void) kap->si_proc_pid;
@@ -765,9 +651,8 @@ void kext_proc_nozombie_mark(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* kext_proc_exit_mark — stamp prp at the start of process exit.
- * Sets TERMING | DESTROYALL | WAITINFO, fills siginfo (SIGCHLD/...),
- * and clamps boundary_addr to VM_KERN_SPACE_BOUNDARY.
+/* Stamp prp at the start of process exit: TERMING | DESTROYALL | WAITINFO,
+ * boundary_addr clamped to VM_KERN_SPACE_BOUNDARY.
  */
 struct kcall_args_proc_exit_mark {
     pid_t pid;
@@ -778,20 +663,13 @@ void kext_proc_exit_mark(void *data)
 {
     struct kcall_args_proc_exit_mark *kap = data;
     thread_t *act = get_active_thread(get_cpunum());
-    process_t *prp = lookup_pid_rcu(kap->pid);
+    process_t *prp = kext_lookup_pid(act, kap->pid);
 
-    if (!prp) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
+    if (!prp)
         return;
-    }
     kspinlock_lock(&prp->vec_slock);
     PROC_FLG_SET(prp, RTMUX_FLG_PROC_TERMING | RTMUX_FLG_PROC_DESTROYALL);
     prp->boundary_addr = VM_KERN_SPACE_BOUNDARY;
-
-    /* siginfo moved to root_process_t; caller stamps it via
-     * root_proc(pid)->siginfo before invoking this kernel extension.
-     */
     (void) kap->exit_status;
     PROC_FLG_SET(prp, RTMUX_FLG_PROC_WAITINFO);
     kspinlock_unlock(&prp->vec_slock);
@@ -799,29 +677,21 @@ void kext_proc_exit_mark(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* kext_proc_clear_lcp — set prp->lcp = NULL. Called from loader_exit when a
- * spawn dies during loading.
- */
+/* Called from loader_exit when a spawn dies during loading. */
 void kext_proc_clear_lcp(void *data)
 {
     pid_t pid = (pid_t) (uintptr_t) data;
     thread_t *act = get_active_thread(get_cpunum());
-    process_t *prp = lookup_pid_rcu(pid);
+    process_t *prp = kext_lookup_pid(act, pid);
 
-    if (!prp) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
+    if (!prp)
         return;
-    }
     prp->lcp = NULL;
     rcu_read_unlock(&process_rcu);
     SETKSTATUS(act, EOK);
 }
 
-/* kext_proc_index_to_pid — look up process_vector[index] and copy out prp->pid
- * (full pid with generation). Used by roottask code iterating process_vector
- * via query_object.
- */
+/* Return the full pid (with generation) at process_vector[index]. */
 struct kcall_args_proc_index_to_pid {
     unsigned index;
     pid_t pid_out;
@@ -840,10 +710,6 @@ void kext_proc_index_to_pid(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* kext_proc_set_ocb_list — set prp->ocb_list = head. Caller-side paired with
- * process_query_info (which surfaces ocb_list in the snapshot) — roottask
- * procfs.c reads through qinfo, writes via this kernel extension.
- */
 struct kcall_args_proc_set_ocb_list {
     pid_t pid;
     void *head;
@@ -853,13 +719,10 @@ void kext_proc_set_ocb_list(void *data)
 {
     struct kcall_args_proc_set_ocb_list *kap = data;
     thread_t *act = get_active_thread(get_cpunum());
-    process_t *prp = lookup_pid_rcu(kap->pid);
+    process_t *prp = kext_lookup_pid(act, kap->pid);
 
-    if (!prp) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
+    if (!prp)
         return;
-    }
     kspinlock_lock(&prp->vec_slock);
     prp->ocb_list = kap->head;
     kspinlock_unlock(&prp->vec_slock);
@@ -867,30 +730,19 @@ void kext_proc_set_ocb_list(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* kext_proc_clear_pls — set prp->pls = NULL. Called from the process-exit
- * cleanup path before tearing down the address space.
- */
 void kext_proc_clear_pls(void *data)
 {
     pid_t pid = (pid_t) (uintptr_t) data;
     thread_t *act = get_active_thread(get_cpunum());
-    process_t *prp = lookup_pid_rcu(pid);
+    process_t *prp = kext_lookup_pid(act, pid);
 
-    if (!prp) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
+    if (!prp)
         return;
-    }
     prp->pls = NULL;
     rcu_read_unlock(&process_rcu);
     SETKSTATUS(act, EOK);
 }
 
-/* kext_proc_exit_finalize — final-stage exit fixups on prp. Clears TERMING,
- * PRIV, and roottask-privileged capability classes. Guardian and debug_name are
- * roottask-side now (root_process_t); their cleanup happens in
- * root_process_fini.
- */
 struct kcall_args_proc_exit_finalize {
     pid_t pid;
 };
@@ -899,13 +751,10 @@ void kext_proc_exit_finalize(void *data)
 {
     struct kcall_args_proc_exit_finalize *kap = data;
     thread_t *act = get_active_thread(get_cpunum());
-    process_t *prp = lookup_pid_rcu(kap->pid);
+    process_t *prp = kext_lookup_pid(act, kap->pid);
 
-    if (!prp) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
+    if (!prp)
         return;
-    }
     kspinlock_lock(&prp->vec_slock);
     PROC_FLG_CLR(prp, RTMUX_FLG_PROC_TERMING);
     prp->priv_caps = 0;
@@ -914,13 +763,9 @@ void kext_proc_exit_finalize(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* kext_proc_flags_op — generic prp->flags update (clear-mask first, then
- * set-mask). Lifts inline "prp->flags |= X" / "prp->flags &= ~Y" out of
- * roottask; heap is PTE_U=0. Callers don't need a separate kernel extension per
- * flag-pattern. Any bit outside RTMUX_PRIV_PROC_FLAGS_SET or
- * RTMUX_PRIV_PROC_FLAGS_CLEAR fails with EINVAL before the pid is looked up.
+/* Update prp->flags, clear mask first. A bit outside the PRIV set/clear masks
+ * fails with EINVAL before the pid is looked up.
  */
-
 struct kcall_args_proc_flags_op {
     pid_t pid;
     uint32_t flags_set;
@@ -945,12 +790,9 @@ void kext_proc_flags_op(void *data)
         kcall_err(act, EINVAL);
         return;
     }
-    prp = lookup_pid_rcu(kap->pid);
-    if (!prp) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
+    prp = kext_lookup_pid(act, kap->pid);
+    if (!prp)
         return;
-    }
     kspinlock_lock(&prp->vec_slock);
     PROC_FLG_CLR(prp, clear);
     PROC_FLG_SET(prp, set);
@@ -960,11 +802,9 @@ void kext_proc_flags_op(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* process_system_time — prp's system time, given its running_time as run.
- *
- * Once RLIMIT_CPU has fired, the user time resched_default recorded then is
- * final: whatever the process is billed after it is the kernel's work for the
- * kill, read as system time (docs/rt-budgets.md, "RLIMIT_CPU stop").
+/* prp's system time, given its running_time as run. Once RLIMIT_CPU has fired,
+ * the user time recorded then is final: anything billed after is the kernel's
+ * work for the kill (docs/rt-budgets.md, "RLIMIT_CPU stop").
  */
 uint64_t process_system_time(const process_t *prp, uint64_t run)
 {
@@ -981,19 +821,9 @@ uint64_t process_system_time(const process_t *prp, uint64_t run)
     return sys;
 }
 
-/* kext_proc_set_rlimit — record a settable rlimit (RLIMIT_CPU, RLIMIT_DATA or
- * RLIMIT_AS) for a process. Heap is PTE_U=0, so roottask (which validated the
- * soft/hard pair) hands it here. For RLIMIT_CPU the soft limit is seconds;
- * max_cpu_time (what the tick and resched_default enforce against the process's
- * billed running_time) is nanoseconds, RLIM_INFINITY staying infinite and 0
- * meaning "kill at the next tick" (1 ns), since 0 in max_cpu_time means no
- * limit. max_cpu_time is read locklessly by every hart's tick, so it is stored
- * atomically; the soft/hard arrays are under vec_slock. RLIMIT_DATA and
- * RLIMIT_AS are bytes, enforced by roottask at map time from a
- * process_query_info snapshot. rlimit_cpu_to_ns — RLIMIT_CPU seconds to the
- * nanosecond max_cpu_time the tick enforces. RLIM_INFINITY (or a value that
- * would overflow) stays infinite; 0 becomes 1 ns because max_cpu_time == 0
- * means "no limit".
+/* RLIMIT_CPU seconds to the max_cpu_time nanoseconds the tick enforces.
+ * RLIM_INFINITY (or an overflowing value) stays infinite; 0 becomes 1 ns, since
+ * max_cpu_time == 0 means no limit.
  */
 uint64_t rlimit_cpu_to_ns(uint64_t secs)
 {
@@ -1002,6 +832,9 @@ uint64_t rlimit_cpu_to_ns(uint64_t secs)
     return secs ? secs * 1000000000ULL : 1;
 }
 
+/* Record a settable rlimit. max_cpu_time is read locklessly by every hart's
+ * tick, so it is stored atomically; the soft/hard arrays are under vec_slock.
+ */
 void kext_proc_set_rlimit(void *data)
 {
     struct kcall_args_proc_set_rlimit *kap = data;
@@ -1017,12 +850,9 @@ void kext_proc_set_rlimit(void *data)
         kcall_err(act, EINVAL);
         return;
     }
-    prp = lookup_pid_rcu(kap->pid);
-    if (!prp) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
+    prp = kext_lookup_pid(act, kap->pid);
+    if (!prp)
         return;
-    }
     kspinlock_lock(&prp->vec_slock);
 
     /* Validate against the stored hard limit under the lock that guards it: a
@@ -1048,16 +878,12 @@ void kext_proc_set_rlimit(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* root_phys_map_va — shared high-water-mark for the bootstrap mmap helpers
- * (roottask_mmap_phys_user, roottask_mmap_anon_user). Sits 16 MiB above
- * RTMUX_ROOTTASK_UADDR_BASE so it can't collide with roottask's text / data /
- * libc-arena heap (those all live below 0xc100_0000). Each helper bumps the
- * mark by its rounded-up size — bootstrap-only, mappings live forever, no
- * fragmentation to worry about.
+/* High-water mark for the bootstrap mmap helpers, above roottask's text, data
+ * and heap (all below 0xc100_0000). Bootstrap mappings live forever, so a bump
+ * allocator suffices.
  */
 static uintptr_t root_phys_map_va = 0xc1000000UL;
 
-/* pa allocator + restrictions live kernel-side (kernel/ext/pa.c). */
 extern struct pa_quantum *pa_alloc(paddr_t size,
                                    paddr_t align,
                                    unsigned color,
@@ -1069,14 +895,10 @@ extern void pa_free(struct pa_quantum *paq, size_t num, paddr_t resv_size);
 extern paddr_t pa_quantum_to_paddr(struct pa_quantum *pq);
 extern struct pa_restrict *restrict_user;
 
-/* root_map_all — map [va_lo, va_hi] of adp to paddr.. with prot, all or
- * nothing: a MAP that stops part of the way (a page table could not be had) has
- * the pages it did unmapped again, so a failure leaves no PTE of the range
- * behind. Called with as_slock held; the caller completes the TLB flush after
- * dropping it when *flushp is set.
- *
- * Returns cpu_pte_manipulate's error. The UNMAP walks only tables the MAP just
- * used, and allocates none.
+/* Map [va_lo, va_hi] of adp to paddr, all or nothing: a partial MAP is unmapped
+ * again (the UNMAP walks only tables the MAP used and allocates none). Called
+ * with as_slock held; the caller completes the TLB flush after dropping it when
+ * *flushp is set.
  */
 static int root_map_all(address_t *adp,
                         uintptr_t va_lo,
@@ -1115,15 +937,13 @@ static int root_map_all(address_t *adp,
     return r;
 }
 
-/* kext_root_mmap_phys_user — install PTEs in roottask's pgdir mapping
- * "paddr..paddr+size-1" to "vaddr..vaddr+size-1" with the given prot. Bypasses
- * as_mmap and the libc-mmap message round-trip that self-deadlocks for roottask
- * bootstrap paths. See the slot comment in internal/include/sys/calls.h.
+/* Map paddr into roottask's address space directly, bypassing the libc mmap
+ * round trip that self-deadlocks on roottask bootstrap paths.
  */
 struct kcall_args_root_mmap_phys_user {
     paddr_t paddr;
     size_t size;
-    int prot;        /* PROT_READ etc. — pte_manipulate decodes */
+    int prot;
     uintptr_t vaddr; /* in/out: 0 = let kernel pick; else fixed */
     int ret;
 };
@@ -1156,20 +976,13 @@ void kext_root_mmap_phys_user(void *data)
         return;
     }
 
-    /* as_slock serializes the high-water bump AND the PTE state machine against
-     * any other CPU touching roottask's as. The bump is read-modify-write on a
-     * shared global, and cpu_pte_manipulate's VPS/split/merge walk on a single
-     * adp must be atomic from another CPU's view (the same reason
-     * ksys_manipulate holds this lock — see kernel/ext/manipulate.c). Both
-     * helpers here bypass ksys_manipulate, so they must take it themselves.
+    /* as_slock serializes the high-water bump and the PTE walk on roottask's
+     * as, as ksys_manipulate does; these helpers bypass it, so take it here.
      */
     kspinlock_lock(&as_slock);
 
     va_lo = (kap->vaddr != 0) ? kap->vaddr : root_phys_map_va;
 
-    /* End of range must not wrap and must stay below the roottask user-VA
-     * ceiling.
-     */
     if (va_lo + size_rounded < va_lo ||
         va_lo + size_rounded > RTMUX_ROOTTASK_UADDR_END) {
         kspinlock_unlock(&as_slock);
@@ -1179,12 +992,8 @@ void kext_root_mmap_phys_user(void *data)
     }
     va_hi = va_lo + size_rounded - 1;
 
-    /* Use cpu_pte_manipulate (pure kernel-text) directly rather than the
-     * kext_pte_map indirection — kext_pte_map → pte_map (roottask text,
-     * PTE_U=1) cannot be FETCHED from S-mode; SUM only relaxes load/ store,
-     * never instruction fetch. cpu_pte_manipulate is the same function that
-     * pte_manipulate eventually calls anyway, just without the roottask-text
-     * hop.
+    /* cpu_pte_manipulate directly: pte_map is roottask text, which S-mode
+     * cannot fetch (SUM relaxes only loads and stores).
      */
     {
         unsigned flush_pending;
@@ -1192,7 +1001,7 @@ void kext_root_mmap_phys_user(void *data)
         r = root_map_all(adp, va_lo, va_hi, kap->paddr, kap->prot,
                          &flush_pending);
         if (r == EOK && kap->vaddr == 0)
-            root_phys_map_va = va_hi + 1; /* bump for the next caller */
+            root_phys_map_va = va_hi + 1;
         kspinlock_unlock(&as_slock);
         if (flush_pending)
             cpu_tlb_flush_complete();
@@ -1208,15 +1017,9 @@ void kext_root_mmap_phys_user(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* kext_root_mmap_anon_user — sister of roottask_mmap_phys_user. Allocates
- * "size" bytes of fresh physical memory via pa_alloc, then maps it into
- * roottask's user VA at the next high-water slot with the given prot.
- *
- * Used by message_start's prealloc_pool_stacks() loop, which has the same
- * chicken-and-egg as cpiofs_init: libc mmap(MAP_ANON) goes msg_sendnc →
- * VM_COID, which deadlocks roottask against itself before thread_pool_start has
- * spawned any receivers. This kernel extension does pa_alloc +
- * cpu_pte_manipulate in one BKL-held sweep.
+/* Allocate fresh memory and map it at roottask's next high-water slot. Used
+ * before roottask has receivers, when libc mmap(MAP_ANON) would message
+ * roottask itself and deadlock.
  */
 struct kcall_args_root_mmap_anon_user {
     size_t size;
@@ -1249,7 +1052,6 @@ void kext_root_mmap_anon_user(void *data)
         return;
     }
 
-    /* pa_alloc operates on whole quanta — round up. */
     size_aligned = ROUNDUP(kap->size, QUANTUM_SIZE);
     if (size_aligned < kap->size) { /* ROUNDUP wrapped */
         kap->ret = EINVAL;
@@ -1257,12 +1059,7 @@ void kext_root_mmap_anon_user(void *data)
         return;
     }
 
-    /* "restrict_user" is the global restriction list pa.c builds at bringup for
-     * non-system memory. Asking for contiguous keeps the mapping single-quantum
-     * where possible (4–8 KiB stacks fit in one quantum) — simpler PTE install
-     * path. pa_alloc takes pa_slock internally; do it BEFORE as_slock so the
-     * two locks never nest.
-     */
+    /* pa_alloc takes pa_slock; call it before as_slock so they never nest. */
     pq = pa_alloc((paddr_t) size_aligned, 0, PAQ_COLOUR_NONE, PAA_FLAG_CONTIG,
                   NULL, restrict_user, 0);
     if (!pq) {
@@ -1272,19 +1069,12 @@ void kext_root_mmap_anon_user(void *data)
     }
     paddr = pa_quantum_to_paddr(pq);
 
-    /* as_slock: serialize the high-water bump + PTE walk (see the sister helper
-     * kext_root_mmap_phys_user for the rationale).
-     */
     kspinlock_lock(&as_slock);
 
     va_lo = root_phys_map_va;
     if (va_lo + size_aligned < va_lo ||
         va_lo + size_aligned > RTMUX_ROOTTASK_UADDR_END) {
         kspinlock_unlock(&as_slock);
-
-        /* Nothing is mapped yet. Roottask asks again for each spawn that needs
-         * a new loader context, so keeping pq would leak it each time.
-         */
         pa_free(pq, LEN_TO_NQUANTUM(size_aligned), 0);
         kap->ret = EINVAL;
         SETKSTATUS(act, EINVAL);
@@ -1292,9 +1082,8 @@ void kext_root_mmap_anon_user(void *data)
     }
     va_hi = va_lo + size_aligned - 1;
 
-    /* All or nothing: roottask asks again for the next loader context it needs,
-     * at the same address, so a run kept after a partial MAP would leak each
-     * time.
+    /* All or nothing: roottask retries at the same address, so a run kept after
+     * a partial MAP would leak each time.
      */
     r = root_map_all(adp, va_lo, va_hi, paddr, kap->prot, &flush_pending);
     if (r == EOK)
@@ -1303,7 +1092,6 @@ void kext_root_mmap_anon_user(void *data)
     if (flush_pending)
         cpu_tlb_flush_complete();
     if (r != EOK) {
-        /* Nothing of the run is mapped any more, and no TLB holds it. */
         pa_free(pq, LEN_TO_NQUANTUM(size_aligned), 0);
         kap->ret = r;
         SETKSTATUS(act, r);
@@ -1313,6 +1101,3 @@ void kext_root_mmap_anon_user(void *data)
     kap->ret = EOK;
     SETKSTATUS(act, EOK);
 }
-
-
-/* query_object_done wrapper: servers/roottask/proc/kext-wrappers.c */

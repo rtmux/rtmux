@@ -11,109 +11,35 @@
 
 #define XFER_IOV_NUM 32 /* Number of iov's to copy at a time */
 
-/* The xfer longjmp target is per-hart, reached via SET_XFER_ENV/GET_XFER_ENV
- * (macros.h). A shared global would let a fault on one hart longjmp into
- * another hart's stale xfer frame.
+/* Per-hart longjmp target (SET_XFER_ENV/GET_XFER_ENV): a shared one would let a
+ * fault on one hart longjmp into another hart's stale frame.
  */
 jmp_buf *xfer_env[CONFIG_PROCESSORS_MAX];
 
-/* This routine is called when the kernel wants to preempt a thread in the
- * middle of a message pass. The current position should be saved so when we
- * restart, it the message pass can continue where it left off. The restart must
- * verify that it is the origional threads to allow the restart to occur. On
- * entry:
- *   thp
- *      thread to preempt (May not be active)
- *
- *   thp->restart
- *      thread that was the source of the message pass
- *
- *   thp->restart->args.ms.msglen
- *      Number of bytes that have been sucessfully transfered
- *
- * On Exit:
- *   thp->restart->args.ms.msglen
- *      Updated using regs to more accurate number (if possible)
+/* Preemption mid-transfer: msglen stays as the last completed step recorded it;
+ * the restarted call resumes from there.
  */
 void xfer_restart(thread_t *thp, CPU_REGISTERS *regs)
 {
-    if ((thp = thp->restart)) {
-        thp->args.ms.msglen += xferiov_pos(regs);
-    }
+    (void) thp;
+    (void) regs;
     kernel_exit();
 }
 
-/* Restart point for a preempted async message transfer.
- *
- * Advances the recorded transfer position by the bytes moved so far, then exits
- * the kernel to resume. Parameters:
- *   thp  : thread whose async transfer was preempted
- *   regs : register context (used to recover the transfer position)
- */
 void xfer_async_restart(thread_t *thp, CPU_REGISTERS *regs)
 {
-    thp->args.ms.msglen += xferiov_pos(regs);
+    (void) thp;
+    (void) regs;
     kernel_exit();
 }
 
-/* This is the main message passing function.
- *
- * This function will map other processes address spaces as necessary to allow
- * the lower level xferiov() to transfer the data. It also converts negative
- * parts into a single iov, so the xferiov() doesn't have to worry about this.
- *
- * vm_ops->as() may be called to change the current address space for more
- * efficent transfers. The caller must be aware that when this function returns,
- * the address space may have been changed.
- *
- * vm_ops->map_xfer() will be called to map addresses. The first time it is
- * called, lo and hi will be zero. Each time it is called after that, it must be
- * called with the same prp and as_prp, and the previous lo and hi mappings to
- * allow VM to perform cleanup if necessary before mapping the new translation.
- * Before this function exits and if a non-zero translation from an
- * vm_ops->map_xfer() was returned, a zero sized call vm_ops->map_xfer() will be
- * called to let VM clean up.
- *
- * On entry:
- *   dthp
- *      Destination thread
- *
- *   dthp->args.ms.sparts
- *      If negative, if msg is a pointer to a buffer, else pointer to iov_t.
- *
- *   dthp->args.ms.smsg
- *      iov_t if sparts is positive, buffer if sparts is negative
- *
- *   doff
- *      Number of bytes to skip in destination before starting xfer
- *
- *   sthp
- *      Source thread
- *
- *   sthp->args.ms.sparts
- *      If negative, if msg is a pointer to a buffer, else pointer to iov_t.
- *
- *   sthp->args.ms.smsg
- *      iov_t if sparts is positive, buffer if sparts is negative
- *
- *   soff
- *      Number of bytes to skip in source before starting xfer
- *
- * On Exit (return == 0) success:
- *   sthp->args.ms.msglen
- *      Number of bytes accually transfered
- *
- * On Exit (return != 0) Failed:
- *      XFER_SRC_FAULT   Fault in source side
- *      XFER_DST_FAULT   Fault in destination side
- *
- * On Exit (preempted) restarted:
- *   dthp->restart
- *      Destination thread, has pointer to source thread
- *      so it can verify the message pass can continue.
- *
- *   sthp->args.ms.msglen
- *      Number of bytes that have been sucessfully transfered
+/* The message pass core (xfermsg_run below). It maps the other address space as
+ * needed for xferiov() and turns a negative parts count (a flat buffer) into a
+ * one-entry iov. vm_ops->as() may switch the current address space, so it may
+ * differ on return. On success sthp->args.ms.msglen is the bytes moved; a
+ * failure is XFER_SRC_FAULT or XFER_DST_FAULT. sthp->restart and dthp->restart
+ * both name sthp while a pass is in progress, so a restart can check it
+ * continues the same pass.
  */
 
 #define XFER_FAULTRET(fault)                      \
@@ -124,23 +50,20 @@ void xfer_async_restart(thread_t *thp, CPU_REGISTERS *regs)
 /* xfer_skip() went past every entry of the vector. */
 #define XFER_SKIP_ALL (-1)
 
-/* Start a stepped transfer's count of work in this kernel entry. The clock is
- * not read yet: it costs a trap to the SBI on some targets, and most transfers
- * are over before their first piece of work is.
+/* The clock is not read yet: it can cost an SBI trap, and most transfers end
+ * before their first piece of work does.
  */
 void xfer_step_begin(struct xfer_spent *sp)
 {
     sp->ents = sp->bytes = sp->unclocked_ents = sp->unclocked_bytes = 0;
 }
 
-/* A stepped transfer has finished a piece of work (XFER_STEP_*). Whether it is
- * to save where it stands and restart its call: another thread is to have this
- * hart, or the kernel entry has used its budget. Neither is looked at per
- * entry: a restart costs the prelude of the call again, and the clock costs a
- * read, so it is consulted less often still (XFER_CLOCK_ENTRIES). The budget is
- * the kernel entry's, shared by the scans and the copy it makes
- * (act->xfer_deadline, cleared at every entry), and runs from the end of its
- * first piece, so an entry works for two pieces and XFER_BUDGET_US at most.
+/* After a piece of work (XFER_STEP_*): true when the transfer should save its
+ * cursor and restart, because another thread wants the hart or the kernel
+ * entry's budget is used. The clock is read only every XFER_CLOCK_ENTRIES. The
+ * budget (act->xfer_deadline, cleared at every entry) is shared by the entry's
+ * scans and copy and runs from the end of its first piece, so an entry works
+ * two pieces plus XFER_BUDGET_US at most.
  */
 bool xfer_piece_done(struct xfer_spent *sp)
 {
@@ -151,10 +74,8 @@ bool xfer_piece_done(struct xfer_spent *sp)
     sp->unclocked_bytes += sp->bytes;
     sp->ents = sp->bytes = 0;
 
-    /* NEED_PREEMPT sees a wake made on this hart. One made on another hart
-     * arrives as a reschedule IPI, which marks the running thread and is acted
-     * on at the next kernel exit, as the end of a timeslice is: take that exit
-     * now.
+    /* NEED_PREEMPT sees a wake made on this hart; a remote wake (reschedule
+     * IPI) or timeslice end only marks async_flags for the next kernel exit.
      */
     if (NEED_PREEMPT(act) ||
         (atomic_load_explicit(&act->async_flags, memory_order_relaxed) &
@@ -176,14 +97,12 @@ bool xfer_piece_done(struct xfer_spent *sp)
     return true;
 }
 
-/* Called at every kernel call entry. What a stepped transfer saved on the
- * thread (the checked prefix of an iov array, the cursor of a copy) is for the
- * restart of the call that saved it: KCALL_RESTART leaves that call's number
- * and the caller's stack pointer on the thread, and this entry is that restart
- * only if it finds both. Any other entry drops the lot, so a call that was
- * abandoned (it failed, was cancelled, or a signal handler ran first, whose own
- * calls come from a deeper frame) leaves nothing a later call that happens to
- * look the same could resume from.
+/* Called at every kernel call entry. State a stepped transfer saved (checked
+ * iov prefix, copy cursor) belongs to the restart of the call that saved it,
+ * recognised by the call number and stack pointer KCALL_RESTART left. Any other
+ * entry drops it, so an abandoned call (failed, cancelled, or a signal handler
+ * ran first from a deeper frame) leaves nothing a look-alike call could resume
+ * from.
  */
 void xfer_begin_call(thread_t *act, unsigned num)
 {
@@ -200,13 +119,10 @@ void xfer_begin_call(thread_t *act, unsigned num)
     act->xcur.armed = false;
 }
 
-/* Step *iovp forward over the *offp bytes still to be skipped, an entry at a
- * time, leaving *offp the offset into the entry it stops at. A bounded transfer
- * (sp set) stops with XFER_YIELD when its step is over, the position left in
- * place. Each entry's length is read once, under the fault handlers the caller
- * armed, so another thread cannot change it between the test and the
- * subtraction.
- *
+/* Step *iovp over the *offp bytes to skip, leaving *offp the offset into the
+ * entry it stops at. With sp set it returns XFER_YIELD, position kept, when the
+ * step is over. Each length is read once, under the caller's fault handlers, so
+ * another thread cannot change it between test and subtraction.
  * Returns 0, XFER_SKIP_ALL, XFER_YIELD or a fault.
  */
 static int xfer_skip(iov_t **iovp,
@@ -247,13 +163,11 @@ static int xfer_skip(iov_t **iovp,
     return ret;
 }
 
-/* Save where a bounded transfer stands and arrange for the kernel call to run
- * again. It does not exit: xfermsg_run returns XFER_RESTART through the call,
- * which gives up the peer it claimed under the channel lock and returns to the
- * trap handler, which closes the rcvid lookup window and leaves the kernel.
- * Each side is the entry index into its vector and the offset to move forward
- * from there, so the restart resumes in place instead of skipping msglen bytes
- * again.
+/* Save the cursor (entry index and offset per side, so the restart resumes in
+ * place rather than re-skipping msglen bytes) and arrange for the call to run
+ * again. No exit here: XFER_RESTART returns through the call, which releases
+ * the peer it claimed under the channel lock, and the trap handler closes the
+ * rcvid lookup window on the way out.
  */
 static int xfer_yield(thread_t *act,
                       thread_t *dthp,
@@ -277,11 +191,10 @@ static int xfer_yield(thread_t *act,
     return XFER_RESTART;
 }
 
-/* The restart point of every loop of a stepped transfer: the end of its step
- * (budget used, or a preemption request) saves the cursor and restarts. It does
- * not stop here before it has moved anything in this kernel entry: a preemption
- * pending at every entry would otherwise restart it for ever from the same
- * cursor. A peek does not stop here at all. It names the locals of xfermsg_run.
+/* Restart point of every loop of a stepped transfer (uses xfermsg_run's
+ * locals). Nothing stops here before this entry has moved something, or a
+ * preemption pending at every entry would restart it for ever from the same
+ * cursor. A peek never stops here.
  */
 #define XFER_CHECKPOINT(src, soff, dst, doff)                                \
     do {                                                                     \
@@ -292,9 +205,7 @@ static int xfer_yield(thread_t *act,
         }                                                                    \
     } while (0)
 
-/* map_xfer stopped at its cap over a skip or a run of empty entries, with the
- * position updated: a piece of work, after which the step may be over.
- */
+/* map_xfer stopped at its cap over a skip or empty entries: a piece of work. */
 #define XFER_MAP_CHECKPOINT(src, soff, dst, doff)                            \
     do {                                                                     \
         if (mode == XFER_ATOMIC) {                                           \
@@ -308,9 +219,7 @@ static int xfer_yield(thread_t *act,
         }                                                                    \
     } while (0)
 
-/* A peek that reached its limit on entries stops for good: it has no cursor and
- * does not restart.
- */
+/* A peek at its entry limit stops for good: it has no cursor. */
 #define XFER_PEEK_STOP()           \
     do {                           \
         if (mode == XFER_ATOMIC) { \
@@ -319,7 +228,6 @@ static int xfer_yield(thread_t *act,
         }                          \
     } while (0)
 
-/* Skip the bytes still to be skipped at the start of one vector. */
 #define XFER_SKIP_SIDE(iov, parts, off)                                      \
     do {                                                                     \
         status = xfer_skip(&(iov), &(parts), &(off), sp);                    \
@@ -337,10 +245,7 @@ static int xfer_yield(thread_t *act,
         }                                                                    \
     } while (0)
 
-/* The boundary a vector's entries must lie inside: that of the process the
- * vector belongs to, or 0 where entries are not checked (roottask, a kernel
- * buffer).
- */
+/* 0: entries not checked (roottask, a kernel buffer). */
 static uintptr_t xfer_bound(unsigned flags, process_t *prp)
 {
     if (flags & (MAPADDR_FLAGS_SYSPRP | MAPADDR_FLAGS_IOVKERNEL))
@@ -348,8 +253,7 @@ static uintptr_t xfer_bound(unsigned flags, process_t *prp)
     return prp->boundary_addr;
 }
 
-/* A bounded transfer reads the entries of a vector in this address space
- * itself, so the array must lie inside the boundary too (bound 0: not checked).
+/* A bounded transfer reads the iov array itself, so it must lie in bound too.
  */
 static bool xfer_array_in_bound(const iov_t *iov,
                                 unsigned parts,
@@ -363,10 +267,8 @@ static bool xfer_array_in_bound(const iov_t *iov,
     return base <= last && WITHIN_BOUNDARY(base, last, bound);
 }
 
-/* How a transfer gives the hart up: XFER_STEPPED saves a cursor and returns
- * XFER_RESTART when its step is over; XFER_ATOMIC runs to its end or to its
- * limit on entries (XFER_YIELD), for a copy of a few bytes whose caller has
- * state to put back when it returns.
+/* XFER_STEPPED saves a cursor and returns XFER_RESTART when its step is over;
+ * XFER_ATOMIC runs to its end or its entry limit (XFER_YIELD).
  */
 enum xfer_mode { XFER_STEPPED, XFER_ATOMIC };
 
@@ -394,9 +296,8 @@ static int xfermsg_run(thread_t *dthp,
     if (bounded)
         xfer_step_begin(&spent);
 
-    /* If restarted, and threads match, continue where we left off. A bounded
-     * transfer continues only from its own cursor, for the same vectors and
-     * offsets: a call that finds some other cursor, or none, starts over.
+    /* Continue a restarted pass only for the same threads, and a bounded one
+     * only from its own cursor for the same vectors and offsets.
      */
     fresh = dthp->restart != sthp || sthp->restart != sthp ||
             sthp->args.ms.dthp != dthp;
@@ -425,19 +326,15 @@ static int xfermsg_run(thread_t *dthp,
             act->xcur.doff0 = doff;
         }
 
-        /* CAREFUL! The above operations have to happen before dthp->restart
-         * gets updated here. The compiler can rearrange code, and if it
-         * rearranges the assignment to dthp->restart so that it comes before
-         * the above, a preemption at a bad time can lead to failure in the
-         * xfer. We need to keep the compiler from rearranging things here,
-         * hence we use atomic_order().
+        /* The stores above must precede the restart links, or a preemption in
+         * between resumes a half-initialised pass; atomic_order() stops the
+         * compiler reordering them.
          */
         atomic_order(sthp->restart = dthp->restart = sthp);
     } else if (bounded) {
         resume = true;
     }
 
-    /* Special case for 1 part source messages. */
     if ((sparts = (int) sthp->args.ms.sparts) == 0) {
         return 0;
     }
@@ -460,7 +357,6 @@ static int xfermsg_run(thread_t *dthp,
     }
     sprp = sthp->as_prp;
 
-    /* Same special case for 1 part dst messages */
     if ((dparts = dthp->args.ms.rparts) == 0) {
         return 0;
     }
@@ -507,14 +403,9 @@ static int xfermsg_run(thread_t *dthp,
 
     prp = pcpu_array[get_cpunum()].pc_as_prp;
 
-    /* Server/loader threads are in pid 1 (roottask) and use process_bind to set
-     * as_prp when they need cross-as access. In RTMux, threads can run directly
-     * in child processes (e.g. loader_load via thread_create_r), so as_prp is
-     * NULL even though the thread's process differs from the currently loaded
-     * address space.
-     *
-     * Detect this and set sprp/dprp to the thread's process so the cross-as
-     * transfer logic kicks in.
+    /* A thread can run directly in a child process (loader_load via
+     * thread_create_r) with as_prp NULL; use its process so the cross-as path
+     * still applies.
      */
     if (!sprp && sthp->process != prp) {
         sprp = sthp->process;
@@ -523,8 +414,7 @@ static int xfermsg_run(thread_t *dthp,
         dprp = dthp->process;
     }
 
-    /* A bounded transfer checks each entry of the vectors it reads in this
-     * address space against that vector's process, at the time it copies. The
+    /* Entries read in this address space are checked as they are copied; the
      * other side of a cross-as transfer is checked by map_xfer.
      */
     sbound = xfer_bound(sflags, sprp ? sprp : sthp->process);
@@ -536,13 +426,7 @@ static int xfermsg_run(thread_t *dthp,
         return XFER_DST_FAULT;
     }
 
-    /* Find the translation or change address spaces as necessary. */
-    /* dst_as src_as as <=> as
-     *    1            2       !(1|2)      1 could not happen (for pipe case,
-     * prepare the as in read_writev) 1 NULL !1 1 1 2 2 2(NC)* ++ 1 1 1 1(NC) 1
-     * 2 1 1(NC)* 1 NULL 1 1(NC) NULL NULL any same(NC) NULL 2 2 2(NC) NULL 2 !2
-     * 2
-     */
+    /* Map the side not in the current address space, or switch to it. */
     if (dprp) {
         if (sprp == prp) {
             if (dprp != prp) {
@@ -555,7 +439,6 @@ static int xfermsg_run(thread_t *dthp,
                 int nbytes;
                 struct xfer_walk w;
 
-                /* Check for a src offset and skip over it. */
                 if (soff) {
                     SET_XFER_HANDLER(&xfer_src_handlers);
                     XFER_SKIP_SIDE(src, sparts, soff);
@@ -591,14 +474,11 @@ static int xfermsg_run(thread_t *dthp,
                                             soff,    0,   sbound, sp};
                     status = xferiov(sthp, &w);
 
-                    /* The bytes moved, and after a fault of the copy in the
-                     * source one more: the chunk that stopped lies in one
-                     * entry, which for a tracked page is within that page, and
-                     * may have written some of it without counting any, so its
-                     * page is marked (perhaps with no byte of it written). A
-                     * source entry that cannot be read or is refused wrote
-                     * nothing past the count, and a yield is exact (the count
-                     * is of whole chunks). Pages further on are not marked.
+                    /* Mark the pages written: the bytes counted, plus one after
+                     * a source fault mid-copy, whose chunk (within one tracked
+                     * page) may have written some uncounted bytes. An
+                     * unreadable or refused entry wrote nothing past the count,
+                     * and a yield is exact (whole chunks).
                      */
                     if (dflags & MAPADDR_FLAGS_WRITE)
                         mm_xfer_stored(
@@ -636,7 +516,6 @@ static int xfermsg_run(thread_t *dthp,
             int nbytes;
             struct xfer_walk w;
 
-            /* Check for a dst offset and skip over it. */
             if (doff) {
                 SET_XFER_HANDLER(&xfer_dst_handlers);
                 XFER_SKIP_SIDE(dst, dparts, doff);
@@ -706,15 +585,12 @@ static int xfermsg_run(thread_t *dthp,
     }
 
 
-    /* Check for a dst offset and skip over it. */
     if (doff) {
         SET_XFER_HANDLER(&xfer_dst_handlers);
         XFER_SKIP_SIDE(dst, dparts, doff);
     }
 
     SET_XFER_HANDLER(&xfer_src_handlers);
-
-    /* Check for a src offset and skip over it. */
     if (soff) {
         XFER_SKIP_SIDE(src, sparts, soff);
     }
@@ -735,30 +611,24 @@ static int xfermsg_run(thread_t *dthp,
     return status;
 }
 
-/* xfermsg for the head of a message, a few bytes to or from a kernel buffer: it
- * runs to its end whatever is pending, since its caller borrows the restart
- * links and the byte count of the transfer proper and must put them back. So
- * that it stays short it steps over max_entries vector entries at most and
- * returns XFER_YIELD, with the bytes moved so far counted, when the vector is
- * sparser than that.
+/* A few bytes to or from a kernel buffer, run to the end whatever is pending:
+ * the caller borrows the restart links and byte count of the transfer proper
+ * and must put them back. Over max_entries entries it returns XFER_YIELD with
+ * the bytes so far counted.
  */
 int xfermsg_peek(thread_t *dthp, thread_t *sthp, unsigned max_entries)
 {
     return xfermsg_run(dthp, sthp, 0, 0, XFER_ATOMIC, max_entries);
 }
 
-/* xfermsg in steps: each kernel entry works for XFER_BUDGET_US at most (and
- * less when a higher-priority thread wants the hart), then saves where it
- * stands and restarts the call. The vector entries it uses are read once and
- * checked as it copies.
+/* xfermsg in steps of at most XFER_BUDGET_US per kernel entry (less when a
+ * higher-priority thread wants the hart), restarting the call between steps.
  */
 int xfermsg_bounded(thread_t *dthp, thread_t *sthp, size_t doff, size_t soff)
 {
     int status = xfermsg_run(dthp, sthp, doff, soff, XFER_STEPPED, 0);
 
-    /* A cursor is for the restart of a call that yielded, not for a later call
-     * that happens to look the same.
-     */
+    /* A cursor serves only the restart of the call that yielded. */
     if (status != XFER_RESTART) {
         thread_t *act = get_active_thread(get_cpunum());
 

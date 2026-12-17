@@ -6,15 +6,9 @@
  */
 
 /*
- * Kernel resource gauges exported to roottask for /sys/kstats.
- *
- * The SOUL_STATS private call copies one fixed-width record per object pool.
- * Records carry aggregate counts only: no object ids and no pointers, so the
- * call is not an enumerate-global-object path. Pools are identified by this
- * list, not by soul_t.type, because many pools share type 0 and two share
- * LIMITS_CHANNEL. Append new pools at the end; roottask prints the names.
- *
- * Gated by RTMUX_PRIV_CAP_SYSTEM. See docs/kstats.md for the exported keys.
+ * /sys/kstats gauges (docs/kstats.md). SOUL_STATS (RTMUX_PRIV_CAP_SYSTEM)
+ * copies one aggregate record per pool, no ids or pointers. Pools are named by
+ * this list, not soul_t.type (types are shared); append only.
  */
 #ifndef _PRIVATE_KSTATS_H
 #define _PRIVATE_KSTATS_H
@@ -49,9 +43,7 @@ enum kstat_soul_id {
         KSTAT_SOUL_COUNT
 };
 
-/* Version 1 record. Tagged so later items can add per-CPU or interrupt records
- * without breaking readers.
- */
+/* Record kind tag, so other record kinds can be added later. */
 #define KSTAT_REC_SOUL 1
 
 struct kstat_soul_rec {
@@ -79,9 +71,7 @@ struct kstat_tlb {
     uint64_t load_starts;         /* loaded processes that started */
     uint64_t load_windows;        /* their PTE changes that needed a flush */
     uint64_t load_shootdowns;     /* their remote shootdowns */
-    uint64_t load_over_half;      /* loads with more shootdowns than
-                                   * half their windows
-                                   */
+    uint64_t load_over_half;      /* loads with shootdowns > windows / 2 */
     uint64_t icache_remote_syncs; /* fence.i broadcasts to other harts */
     uint64_t load_icache;         /* those sent for loads, start included */
     uint32_t load_shootdowns_max; /* the most one load took */
@@ -98,15 +88,11 @@ struct kcall_args_soul_stats {
     uint64_t *timer_intr; /* caller buffer: STIMER interrupts taken, per hart */
     unsigned timer_n;     /* capacity of timer_intr in entries */
     unsigned timer_count; /* out: online harts (set even if timer_n is short) */
-    uint64_t prio_reply_overflow; /* out: priority walks that stopped at
-                                   * CONFIG_PRIO_REPLY_DEPTH
-                                   */
+    uint64_t prio_reply_overflow; /* out: walks cut at the depth below */
     unsigned prio_reply_depth;    /* out: CONFIG_PRIO_REPLY_DEPTH */
     struct kstat_heap heap;       /* out: kernel heap allocation counts */
     struct kstat_tlb tlb;         /* out: TLB shootdown counters */
-    uint64_t chan_gate_overflows; /* out: gated-channel holder records that
-                                   * overflowed (channel_gate_overflows)
-                                   */
+    uint64_t chan_gate_overflows; /* out: channel_gate_overflows */
     int ret;
 };
 

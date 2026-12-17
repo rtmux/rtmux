@@ -5,16 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/*
- * check.c General function to check an iov range to make sure it is inside the
- * process boundary.
- */
-/** ***********************************************************************
- *************************************************************************
- *
- * This file may be overridden in a CPU specific directory with code optimized
- * for the particular machine.
- */
+/* check.c - check that an iov range lies inside the process boundary */
 
 #include <core/globals.h>
 #include <unistd.h>
@@ -23,14 +14,7 @@
  * kernel/xfer/check.c arch/riscv/include/runtime.h framac-min-goals: 14
  */
 
-/* Return from transfer with a error code stating the side that had the fault
- * (src or dest).
- *
- * Note: the fault handlers defined here cover this module, core.c,
- * 	message.c and copy.c.
- * If those modules are not optimized together in a specific platform, special
- * care need to be taken on fault handlers.
- */
+/* Fault handlers for all of kernel/xfer: unwind with the faulting side. */
 
 static void xfer_dst_fault(thread_t *thp, CPU_REGISTERS *regs, unsigned flags)
 {
@@ -59,16 +43,9 @@ const struct fault_handlers xfer_async_handlers = {
     .restart = xfer_async_restart,
 };
 
-/* The postcondition is the property this function exists to provide: a zero
- * return means every non-empty range in the vector lies inside the caller's
- * boundary, so the transfer paths that follow may dereference it. Stated over
- * all of iov rather than "the loop finished", because the second is what the
- * code does and the first is what the callers rely on.
- *
- * A zero-length entry is exempt by design: base + 0 - 1 underflows to base - 1,
- * so the "base > last" arm catches it and the code then chooses to let it pass.
- * Saying so in the contract keeps that deliberate hole visible rather than
- * buried in pointer arithmetic.
+/* A zero return means every non-empty range lies inside the boundary, which is
+ * what callers rely on. A zero-length entry is exempt by design (base - 1 trips
+ * "base > last", then is let through); the contract says so.
  */
 /*@ requires iov_len == 0 || \valid_read(iov + (0 .. iov_len - 1));
     ensures \result == 0 ==>
@@ -91,10 +68,7 @@ int(xfer_memchk)(uintptr_t bound, const iov_t *iov, size_t iov_len)
         return status;
     }
 
-    /* The invariant is written over \at(..., Pre) rather than over C locals
-     * holding the original iov and count. Locals for the sole use of a
-     * specification are dead code to every compiler, and this tree builds
-     * warning-clean.
+    /* Over \at(..., Pre): spec-only locals would be unused-variable warnings.
      */
     /*@ loop invariant 0 <= iov_len <= \at(iov_len, Pre);
         loop invariant iov == \at(iov, Pre) + (\at(iov_len, Pre) - iov_len);
@@ -123,24 +97,19 @@ int(xfer_memchk)(uintptr_t bound, const iov_t *iov, size_t iov_len)
     return 0;
 }
 
-/* Total and check the caller's own iov array before a transfer uses it: the
- * array and every entry that is not empty must lie inside the caller's
- * boundary, the array is no longer than XFER_IOV_LIMIT, and the lengths add up
- * without wrapping. An empty array totals 0; a flat buffer (parts < 0) has no
- * entries to read and is not for this function.
+/* Check and total the caller's iov array: array and non-empty entries inside
+ * the boundary, at most XFER_IOV_LIMIT entries, no wrapping total. Not for a
+ * flat buffer (parts < 0).
  *
- * A kernel entry spends at most its step on it (xfer_piece_done), then restarts
- * the call. The prefix done so far is kept in act->scan[slot] (an XFER_SCAN_*
- * slot), keyed by the array and its length, so the restart goes on where this
- * entry stopped, and a call that restarts later for another reason (its copy
- * yielded) does not walk the array again. The entries are read under a fault
- * handler; another thread can rewrite the array afterwards, so the transfer
- * still checks each entry it uses.
+ * Each kernel entry spends at most its step (xfer_piece_done), then restarts
+ * the call; the checked prefix is kept in act->scan[slot] keyed by array and
+ * length, so neither that restart nor a later one (its copy yielded) walks it
+ * again. Another thread can rewrite the array afterwards, so the transfer still
+ * checks each entry it uses.
  *
- * Returns EOK with the total in *bytes, EFAULT, EOVERFLOW for a total that
- * wraps (not looked for when bytes is NULL: the caller wants the check only),
- * or XFER_CALL_RESTART when the call was restarted: the caller undoes what it
- * holds and returns ENOERROR.
+ * Returns EOK with the total in *bytes, EFAULT, EOVERFLOW (only with bytes
+ * set), or XFER_CALL_RESTART: the caller undoes what it holds and returns
+ * ENOERROR.
  */
 int xfer_iov_sum(thread_t *act,
                  const iov_t *iov,
@@ -174,12 +143,9 @@ int xfer_iov_sum(thread_t *act,
         *scan =
             (struct xfer_iov_scan) {.vector = iov, .parts = (uint32_t) parts};
 
-    /* A piece at a time: xfer_memchk() checks its entries against the boundary
-     * (it is the function the fuzz and Frama-C harnesses cover, and returns
-     * through its own fault env), then the lengths are added up under the env
-     * armed here. The two passes read an entry twice; the total is for the
-     * caller's accounting only, and the transfer checks every entry it uses
-     * again.
+    /* xfer_memchk() (covered by the fuzz and Frama-C harnesses) checks each
+     * piece, then the lengths are summed under the env armed here. The double
+     * read is harmless: the total is for accounting only.
      */
     xfer_step_begin(&spent);
     SET_XFER_HANDLER(&xfer_src_handlers);

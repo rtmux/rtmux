@@ -130,17 +130,13 @@ static void cap_last_denied(rtmux_cap_table_t *table, int error)
     table->last_denied = error;
 }
 
-/* A slot still bound to its object: either freely usable or pending the final
- * unpin of a revocation. Both group scans below key off this.
- */
+/* Still bound to its object: LIVE, or REVOKING until the final unpin. */
 static inline bool cap_slot_active(const rtmux_cap_slot_t *slot)
 {
     return slot->state == RTMUX_CAP_LIVE || slot->state == RTMUX_CAP_REVOKING;
 }
 
-/* Unbind a slot from its object. The generation stands, so every handle that
- * named it goes stale rather than becoming someone else's cap.
- */
+/* The generation stands, so old handles go stale, never alias a new cap. */
 static inline void cap_slot_kill(rtmux_cap_slot_t *slot)
 {
     slot->object = NULL;
@@ -149,11 +145,8 @@ static inline void cap_slot_kill(rtmux_cap_slot_t *slot)
     slot->state = RTMUX_CAP_DEAD;
 }
 
-/* Index of the first reusable slot at or after "from", or 0 when the table has
- * no room left (slot 0 is reserved, so it doubles as the failure value).
- *
- * The one place a saturated slot is taken out of circulation for alloc and
- * delegate, so those operations agree on what "retired" means.
+/* First reusable slot at or after "from", or 0 (reserved) if none. The one
+ * place alloc and delegate retire saturated slots.
  */
 static uint32_t cap_slot_take(rtmux_cap_table_t *table, uint32_t from)
 {
@@ -166,9 +159,7 @@ static uint32_t cap_slot_take(rtmux_cap_table_t *table, uint32_t from)
             (slot->state != RTMUX_CAP_FREE && slot->state != RTMUX_CAP_DEAD))
             continue;
 
-        /* Saturated: it can never mint a fresh handle again, so stop rescanning
-         * it on every future allocation.
-         */
+        /* Saturated: can never mint a fresh handle */
         if (slot->generation == RTMUX_CAP_GEN_MAX) {
             slot->retired = true;
             continue;
@@ -194,9 +185,8 @@ static uint32_t cap_slot_find(rtmux_cap_table_t *table, uint32_t from)
     return 0;
 }
 
-/* Bind a slot taken by cap_slot_take to an object and return the handle naming
- * it. The generation bump cannot wrap into the reserved 0 generation, because
- * cap_slot_take never hands back a saturated slot.
+/* The generation bump cannot wrap to the reserved 0: saturated slots are never
+ * taken.
  */
 static rtmux_cap_t cap_slot_fill(rtmux_cap_slot_t *slot,
                                  uint32_t index,
@@ -241,12 +231,9 @@ int rtmux_cap_table_init(rtmux_cap_table_t *table,
     return EOK;
 }
 
-/* Group identity, not object identity, defines a revocation domain. Two
- * independent rtmux_cap_alloc() calls for the same object pointer get distinct
- * groups, so revoking one never touches the other. Delegation copies the root's
- * group, so an attenuated handle dies with its root.
- *
- * A bounded scan, not a free list. At most nslots-1 groups can be live.
+/* The group, not the object, is the revocation domain: two allocs of one object
+ * get distinct groups, and delegation copies the root's. Bounded scan; at most
+ * nslots-1 groups are live.
  */
 static bool cap_group_live(rtmux_cap_table_t *table, uint64_t group)
 {
@@ -261,10 +248,8 @@ static bool cap_group_live(rtmux_cap_table_t *table, uint64_t group)
     return false;
 }
 
-/* Ids are minted monotonically, so a freshly incremented id has never been
- * handed out and cannot alias a live group — that is the O(1) path taken by
- * every real execution. Only once the 64-bit counter has wrapped can a
- * candidate collide, and only then does the bounded rescan earn its keep.
+/* Monotonic ids cannot alias a live group until the 64-bit counter wraps; only
+ * then is the rescan needed.
  */
 static int cap_next_group(rtmux_cap_table_t *table, uint64_t *group)
 {
@@ -284,13 +269,9 @@ static int cap_next_group(rtmux_cap_table_t *table, uint64_t *group)
     return ENOSPC;
 }
 
-/* Retire a revocation group. Slots with no outstanding pin die on the spot and
- * become reusable; a pinned slot sits in REVOKING, blocking new lookups while
- * its holder keeps a valid object, until the final rtmux_cap_unpin() retires it
- * too.
- *
- * Returns true when nothing in the group was pinned, i.e. the caller now owns
- * the object and must destroy it.
+/* Unpinned slots die now; pinned ones go REVOKING (no new lookups, holders keep
+ * a valid object) until the final rtmux_cap_unpin(). True when nothing was
+ * pinned: the caller now owns the object and must destroy it.
  */
 static bool cap_group_retire(rtmux_cap_table_t *table, uint64_t group)
 {
@@ -347,16 +328,8 @@ int rtmux_cap_alloc_context(rtmux_cap_table_t *table,
                             uint32_t rights,
                             rtmux_cap_t *out)
 {
-    int ret;
-
-    if (!table || !table->slots || !out || !object || rights == 0)
-        return EINVAL;
-
-    cap_lock(&table->lock);
-    ret = cap_alloc_new_locked(table, object, context, rights,
-                               RTMUX_CAP_TYPE_ENDPOINT, out);
-    cap_unlock(&table->lock);
-    return ret;
+    return rtmux_cap_alloc_typed(table, object, context, rights,
+                                 RTMUX_CAP_TYPE_ENDPOINT, out);
 }
 
 int rtmux_cap_alloc_typed(rtmux_cap_table_t *table,
@@ -409,11 +382,8 @@ int rtmux_cap_get_or_alloc_context(rtmux_cap_table_t *table,
     return ret;
 }
 
-/* What a successful lookup guarantees, in the order the body establishes it.
- * The separation requirement is not decorative: it is what lets WP carry the
- * pre-state slot facts across cap_lock's write to table->lock. Every kernel
- * caller satisfies it, because process_entry holds the table and the slot array
- * as sibling members with disjoint byte ranges.
+/* \separated lets WP carry the pre-state slot facts across cap_lock's write;
+ * process_entry holds table and slots as disjoint sibling members.
  */
 /*@ requires table == \null || \valid(table);
     requires table == \null || table->slots == \null ||
@@ -467,10 +437,8 @@ static int cap_lookup_pin_typed(rtmux_cap_table_t *table,
     slot = &table->slots[index];
     cap_lock(&table->lock);
 
-    /* A lookup with no rights requested passes the (rights & ~slot->rights)
-     * mask trivially and would hand back the object unguarded. Reject it. The
-     * object class must match too, before the rights check: a cap of a
-     * different class over the same object pointer is not this object.
+    /* rights 0 would pass the mask trivially. A cap of another class over the
+     * same pointer is not this object.
      */
     if (rights == 0) {
         error = EINVAL;
@@ -479,9 +447,7 @@ static int cap_lookup_pin_typed(rtmux_cap_table_t *table,
                slot->obj_type != obj_type || (rights & ~slot->rights) != 0) {
         error = ESTALE;
     } else if (slot->pin_count == UINT32_MAX) {
-        /* Live and valid, but the pin count is saturated — the handle isn't
-         * stale, the caller just can't take another reference right now.
-         */
+        /* valid handle, saturated pin count */
         error = EOVERFLOW;
     } else {
         slot->pin_count++;
@@ -497,12 +463,9 @@ static int cap_lookup_pin_typed(rtmux_cap_table_t *table,
     return error;
 }
 
-/* One layer up from cap_lookup_pin_typed, and the layer is the whole point:
- * these carry the same table and slot-array preconditions because a contract
- * creates an obligation at every call site, so a wrapper cannot stay silent
- * once its callee speaks. The postconditions are deliberately weaker than the
- * callee's: a caller of the public API needs to know that success resolved a
- * live, in-range slot of the class it asked for, not how the slot was found.
+/* Public wrappers repeat the callee's preconditions (a contract binds every
+ * call site) with weaker postconditions: success means a live, in-range slot of
+ * the requested class.
  */
 /*@ requires table == \null || \valid(table);
     requires table == \null || table->slots == \null ||
@@ -535,13 +498,7 @@ int rtmux_cap_lookup_pin(rtmux_cap_table_t *table,
                                 object, NULL);
 }
 
-/* One layer up from cap_lookup_pin_typed, and the layer is the whole point:
- * these carry the same table and slot-array preconditions because a contract
- * creates an obligation at every call site, so a wrapper cannot stay silent
- * once its callee speaks. The postconditions are deliberately weaker than the
- * callee's: a caller of the public API needs to know that success resolved a
- * live, in-range slot of the class it asked for, not how the slot was found.
- */
+/* As for rtmux_cap_lookup_pin. */
 /*@ requires table == \null || \valid(table);
     requires table == \null || table->slots == \null ||
              \valid(table->slots + (0 .. table->nslots - 1));
@@ -575,10 +532,7 @@ int rtmux_cap_lookup_pin_context(rtmux_cap_table_t *table,
                                 object, context);
 }
 
-/* The typed entry point, so the class comes from the caller rather than being
- * fixed at ENDPOINT. The first postcondition is the one that matters: an
- * out-of-range class is rejected outright, before any table access.
- */
+/* An out-of-range class is rejected before any table access. */
 /*@ requires table == \null || \valid(table);
     requires table == \null || table->slots == \null ||
              \valid(table->slots + (0 .. table->nslots - 1));
@@ -631,9 +585,8 @@ void *rtmux_cap_unpin(rtmux_cap_table_t *table, rtmux_cap_t cap)
         void *object = slot->object;
         uint64_t group = slot->group;
 
-        /* Only the pin that drops this slot to zero can finish the revocation:
-         * while it still holds pins, every other slot in the group is already
-         * DEAD or REVOKING, so the group scan has nothing to do.
+        /* Only the last pin finishes a revocation; before it the rest of the
+         * group is already DEAD or REVOKING.
          */
         if (--slot->pin_count == 0 && object &&
             slot->state == RTMUX_CAP_REVOKING && cap_group_retire(table, group))
@@ -643,36 +596,44 @@ void *rtmux_cap_unpin(rtmux_cap_table_t *table, rtmux_cap_t cap)
     return dead;
 }
 
-int rtmux_cap_revoke(rtmux_cap_table_t *table, rtmux_cap_t cap, void **dead)
+/* Lock table and return the live slot cap names, or NULL for a stale cap
+ * (counted, with the table unlocked again).
+ */
+static rtmux_cap_slot_t *cap_revoke_lock(rtmux_cap_table_t *table,
+                                         rtmux_cap_t cap)
 {
     uint32_t index = rtmux_cap_slot(cap);
     rtmux_cap_slot_t *slot;
-    void *object;
 
-    /* The object is handed back exactly once for destruction: here if no pins
-     * are outstanding, otherwise from the final rtmux_cap_unpin(). Either way
-     * dead is non-NULL exactly once across the cap's revoke + unpins.
-     */
-    if (dead)
-        *dead = NULL;
     if (!table || !table->slots || index == 0 || index >= table->nslots ||
         rtmux_cap_generation(cap) == 0)
-        return ESTALE;
+        return NULL;
 
     slot = &table->slots[index];
     cap_lock(&table->lock);
-    if (slot->state != RTMUX_CAP_LIVE ||
-        slot->generation != rtmux_cap_generation(cap)) {
-        table->revoke_stale_count++;
-        cap_last_denied(table, ESTALE);
-        cap_unlock(&table->lock);
-        return ESTALE;
-    }
+    if (slot->state == RTMUX_CAP_LIVE &&
+        slot->generation == rtmux_cap_generation(cap))
+        return slot;
+    table->revoke_stale_count++;
+    cap_last_denied(table, ESTALE);
+    cap_unlock(&table->lock);
+    return NULL;
+}
 
-    /* Block new lookups immediately, but keep object/rights live on any pinned
-     * slot until its last pin drops (see rtmux_cap_unpin) so pinned holders
-     * never touch a NULL'd or freed object.
+int rtmux_cap_revoke(rtmux_cap_table_t *table, rtmux_cap_t cap, void **dead)
+{
+    rtmux_cap_slot_t *slot;
+    void *object;
+
+    /* The object is handed back for destruction exactly once: here if unpinned,
+     * else from the final rtmux_cap_unpin().
      */
+    if (dead)
+        *dead = NULL;
+    slot = cap_revoke_lock(table, cap);
+    if (!slot)
+        return ESTALE;
+
     object = slot->object;
     if (cap_group_retire(table, slot->group) && dead)
         *dead = object;
@@ -683,22 +644,10 @@ int rtmux_cap_revoke(rtmux_cap_table_t *table, rtmux_cap_t cap, void **dead)
 
 int rtmux_cap_abort(rtmux_cap_table_t *table, rtmux_cap_t cap)
 {
-    uint32_t index = rtmux_cap_slot(cap);
-    rtmux_cap_slot_t *slot;
+    rtmux_cap_slot_t *slot = cap_revoke_lock(table, cap);
 
-    if (!table || !table->slots || index == 0 || index >= table->nslots ||
-        rtmux_cap_generation(cap) == 0)
+    if (!slot)
         return ESTALE;
-
-    cap_lock(&table->lock);
-    slot = &table->slots[index];
-    if (slot->state != RTMUX_CAP_LIVE ||
-        slot->generation != rtmux_cap_generation(cap)) {
-        table->revoke_stale_count++;
-        cap_last_denied(table, ESTALE);
-        cap_unlock(&table->lock);
-        return ESTALE;
-    }
 
     if (slot->pin_count != 0) {
         cap_last_denied(table, EBUSY);
@@ -742,9 +691,7 @@ int rtmux_cap_delegate(rtmux_cap_table_t *table,
         return ENOSPC;
     }
 
-    /* The delegated handle joins its root's revocation group, so revoking the
-     * root kills the attenuated copy with it.
-     */
+    /* joins the root's revocation group */
     *out = cap_slot_fill(&table->slots[i], i, slot->group, slot->object,
                          slot->context, rights, slot->obj_type);
     table->delegate_count++;
@@ -823,45 +770,26 @@ int rtmux_cap_transfer_to_ctx(rtmux_cap_table_t *src_table,
         }
     }
 
-    /* Reserve a destination slot and mint a group for every transfer before
-     * mutating anything. Both failures live here, so the commit loop below
-     * cannot fail and a rejected transfer leaves the destination table and
-     * out[] untouched. One walk of the destination table serves all transfers:
-     * next_free only ever moves forward, and nothing frees slots while both
-     * locks are held.
-     *
-     * Same-table delegation shares the root's revocation group so an attenuated
-     * handle dies with its root. A cross-table transfer must mint a fresh
-     * group: group ids are per-table and sequential, so copying the source id
-     * collides with an unrelated dst group and lets a dst group-revoke wrongly
-     * kill the transferred cap.
+    /* Reserve every slot and group before mutating anything, so the commit loop
+     * cannot fail and a rejection leaves dst and out[] untouched. One forward
+     * walk serves all transfers: nothing frees slots under both locks.
+     * Same-table transfer shares the root's group; cross-table must mint one,
+     * since group ids are per-table and a copied id would alias a dst group.
      */
     next_free = 1;
     for (i = 0; i < nxfers; i++) {
         dst_index[i] = cap_slot_find(dst_table, next_free);
-        if (!dst_index[i]) {
-            cap_last_denied(dst_table, ENOSPC);
-            dst_table->next_group = saved_next_group;
-            dst_table->group_wrapped = saved_group_wrapped;
-            cap_unlock_pair(src_table, dst_table);
-            return ENOSPC;
-        }
+        if (!dst_index[i])
+            goto nospc;
         next_free = dst_index[i] + 1;
 
-        if (dst_table == src_table) {
+        if (dst_table == src_table)
             groups[i] = src_table->slots[rtmux_cap_slot(xfers[i].cap)].group;
-        } else if (cap_next_group(dst_table, &groups[i]) != EOK) {
-            cap_last_denied(dst_table, ENOSPC);
-            dst_table->next_group = saved_next_group;
-            dst_table->group_wrapped = saved_group_wrapped;
-            cap_unlock_pair(src_table, dst_table);
-            return ENOSPC;
-        }
+        else if (cap_next_group(dst_table, &groups[i]) != EOK)
+            goto nospc;
     }
 
-    /* The scan above was deliberately read-only. Retire only the saturated
-     * slots it passed once every reservation has succeeded.
-     */
+    /* Now retire the saturated slots the read-only scan passed */
     for (j = 1; j < next_free; j++) {
         rtmux_cap_slot_t *slot = &dst_table->slots[j];
 
@@ -886,6 +814,13 @@ int rtmux_cap_transfer_to_ctx(rtmux_cap_table_t *src_table,
         dst_table->transfer_count += nxfers;
     cap_unlock_pair(src_table, dst_table);
     return EOK;
+
+nospc:
+    cap_last_denied(dst_table, ENOSPC);
+    dst_table->next_group = saved_next_group;
+    dst_table->group_wrapped = saved_group_wrapped;
+    cap_unlock_pair(src_table, dst_table);
+    return ENOSPC;
 }
 
 static bool cap_has_object_scan(rtmux_cap_table_t *table,
@@ -951,9 +886,7 @@ int rtmux_cap_revoke_object_context(rtmux_cap_table_t *table,
 
         if (slot->object == object && slot->state == RTMUX_CAP_LIVE &&
             (context == UINT64_MAX || slot->context == context)) {
-            /* No object handback on this path: the caller named the object, so
-             * it already owns it.
-             */
+            /* no handback: the caller named, so owns, the object */
             (void) cap_group_retire(table, slot->group);
             revoked++;
         }

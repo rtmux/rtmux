@@ -8,11 +8,9 @@
 #include <core/globals.h>
 #include <sys/procmsg.h>
 
-/* Pool-thread stack free list. Heads a singly-linked list using the first 8
- * bytes of each cached stack page as the link. Populated by the
- * __KSYS_PRIV_REGISTER_POOL_STACK kernel extension (called from roottask's
- * message_start after as_mmap'ing each stack into its own user VA), consumed by
- * roottask_stack_alloc on the WAAA path of any new thread of pid 1 (roottask).
+/* Roottask pool-thread stack free list, linked through the first word of each
+ * cached stack page. Filled by __KSYS_PRIV_REGISTER_POOL_STACK, drained by
+ * roottask_stack_alloc.
  */
 void **roottask_stack_cache;
 size_t roottask_stack_size;
@@ -21,13 +19,6 @@ size_t roottask_stack_size;
 static kspinlock_t thread_as_slock;
 static int roottask_stack_purge(size_t amount);
 extern void proc_threads_destroyed(process_t *prp, struct sigevent *evp);
-extern void kernel_thread_exit_fallback(void *arg);
-
-static inline void thread_cpu_relax(void)
-{
-    /* RISC-V Zihintpause PAUSE encoding, kept raw for older assemblers. */
-    __asm__ volatile(".word 0x0100000f" ::: "memory");
-}
 
 static void thread_recycle_reset(thread_t *thp)
 {
@@ -62,9 +53,8 @@ static void thread_recycle_reset(thread_t *thp)
     thp->un.lcl.stacksize = 0;
     thp->client = NULL;
 
-    /* Past real_priority, so the memset above misses them, and a thread soul is
-     * not cleared on free: a stale link would stop a later departure from
-     * queueing this server, or send the cancel down a list it is not on.
+    /* Past real_priority, which the memset misses, and souls are not cleared on
+     * free: a stale link would misqueue a later departure or cancel.
      */
     thp->prio_defer_next = NULL;
     thp->prio_defer_cpu = 0;
@@ -117,13 +107,6 @@ static void thread_recycle_reset(thread_t *thp)
     thp->held_ceiling_saturated = false;
     thread_init_prio(thp, 0);
     thp->stall_reported_ts = 0;
-}
-
-static void thread_join_wait_ready(thread_t *thp)
-{
-    while (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
-        thread_cpu_relax();
-    cpu_smp_mb();
 }
 
 static volatile unsigned long thread_destroy_calls;
@@ -196,283 +179,103 @@ static volatile unsigned thread_destroy_stats_enabled;
 
 static uint64_t thread_destroy_cycles_to_ns(uint64_t cycles_delta);
 
+/* out->o from thread_destroy_v: exchanged with zero on a reset, else read. */
+#define TD_TAKE(o, v, mo)                                               \
+    (out->o = reset ? __atomic_exchange_n(&thread_destroy_##v, 0, (mo)) \
+                    : __atomic_load_n(&thread_destroy_##v, (mo)))
+#define TD_SNAP(f) TD_TAKE(f, f, __ATOMIC_RELAXED)
+
 void rdecl thread_destroy_stats_snapshot(struct _thread_destroy_stats *out,
                                          int reset)
 {
-    /* The joiner-woken shares are taken before the totals they are part of,
-     * with acquire against thread_destroy_stats_add's release: a share seen
-     * here then has its total add seen too, so no snapshot holds a share larger
+    /* Take the joiner-woken shares before their totals, with acquire against
+     * thread_destroy_stats_add's release, so no snapshot shows a share larger
      * than its total.
      */
-    if (reset) {
+    if (reset)
         __atomic_store_n(&thread_destroy_stats_enabled, 0, __ATOMIC_RELEASE);
-        out->join_rcu_wait_ns = __atomic_exchange_n(
-            &thread_destroy_join_rcu_wait_ns, 0, __ATOMIC_ACQUIRE);
-        out->join_pin_wait_ns = __atomic_exchange_n(
-            &thread_destroy_join_pin_wait_ns, 0, __ATOMIC_ACQUIRE);
-        out->join_active_scan_ns = __atomic_exchange_n(
-            &thread_destroy_join_active_scan_ns, 0, __ATOMIC_ACQUIRE);
-        out->join_object_free_ns = __atomic_exchange_n(
-            &thread_destroy_join_object_free_ns, 0, __ATOMIC_ACQUIRE);
-        out->rcu_wait_ns = __atomic_exchange_n(&thread_destroy_rcu_wait_ns, 0,
-                                               __ATOMIC_RELAXED);
-        out->rcu_enroll_ns = __atomic_exchange_n(&thread_destroy_rcu_enroll_ns,
-                                                 0, __ATOMIC_RELAXED);
-        out->rcu_scan_ns = __atomic_exchange_n(&thread_destroy_rcu_scan_ns, 0,
-                                               __ATOMIC_RELAXED);
-        out->rcu_post_scan_ns = __atomic_exchange_n(
-            &thread_destroy_rcu_post_scan_ns, 0, __ATOMIC_RELAXED);
-        out->pin_wait_ns = __atomic_exchange_n(&thread_destroy_pin_wait_ns, 0,
-                                               __ATOMIC_RELAXED);
-        out->active_scan_ns = __atomic_exchange_n(
-            &thread_destroy_active_scan_ns, 0, __ATOMIC_RELAXED);
-        out->object_free_ns = __atomic_exchange_n(
-            &thread_destroy_object_free_ns, 0, __ATOMIC_RELAXED);
-        out->object_free_heap = __atomic_exchange_n(
-            &thread_destroy_object_free_heap, 0, __ATOMIC_RELAXED);
-        out->object_free_cache = __atomic_exchange_n(
-            &thread_destroy_object_free_cache, 0, __ATOMIC_RELAXED);
-        out->object_free_heap_ns = __atomic_exchange_n(
-            &thread_destroy_object_free_heap_ns, 0, __ATOMIC_RELAXED);
-        out->object_free_cache_ns = __atomic_exchange_n(
-            &thread_destroy_object_free_cache_ns, 0, __ATOMIC_RELAXED);
-        out->object_free_cache_clear_ns = __atomic_exchange_n(
-            &thread_destroy_object_free_cache_clear_ns, 0, __ATOMIC_RELAXED);
-        out->object_free_cache_link_ns = __atomic_exchange_n(
-            &thread_destroy_object_free_cache_link_ns, 0, __ATOMIC_RELAXED);
-        out->pin_waited = __atomic_exchange_n(&thread_destroy_pin_waited, 0,
-                                              __ATOMIC_RELAXED);
-        out->pin_skipped = __atomic_exchange_n(&thread_destroy_pin_skipped, 0,
-                                               __ATOMIC_RELAXED);
-        out->rcu_waited = __atomic_exchange_n(&thread_destroy_rcu_waited, 0,
-                                              __ATOMIC_RELAXED);
-        out->rcu_skipped = __atomic_exchange_n(&thread_destroy_rcu_skipped, 0,
-                                               __ATOMIC_RELAXED);
-        out->rcu_waited_ns = __atomic_exchange_n(&thread_destroy_rcu_waited_ns,
-                                                 0, __ATOMIC_RELAXED);
-        out->rcu_skipped_ns = __atomic_exchange_n(
-            &thread_destroy_rcu_skipped_ns, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_peer_sum = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_peer_sum, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_peer_max = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_peer_max, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_thread = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_thread, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_msg = __atomic_exchange_n(&thread_destroy_rcu_busy_msg, 0,
-                                                __ATOMIC_RELAXED);
-        out->rcu_busy_sys = __atomic_exchange_n(&thread_destroy_rcu_busy_sys, 0,
-                                                __ATOMIC_RELAXED);
-        out->rcu_busy_channel = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_channel, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_connect = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_connect, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_interrupt = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_interrupt, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_sync = __atomic_exchange_n(&thread_destroy_rcu_busy_sync,
-                                                 0, __ATOMIC_RELAXED);
-        out->rcu_busy_sched = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_sched, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_time = __atomic_exchange_n(&thread_destroy_rcu_busy_time,
-                                                 0, __ATOMIC_RELAXED);
-        out->rcu_busy_idle = __atomic_exchange_n(&thread_destroy_rcu_busy_idle,
-                                                 0, __ATOMIC_RELAXED);
-        out->rcu_busy_dispatch = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_dispatch, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_timer = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_timer, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_fault = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_fault, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_priv = __atomic_exchange_n(&thread_destroy_rcu_busy_priv,
-                                                 0, __ATOMIC_RELAXED);
-        out->rcu_busy_heartbeat = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_heartbeat, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_system = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_priv_system, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_vm = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_priv_vm, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_ipc = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_priv_ipc, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_process = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_priv_process, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_thread = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_priv_thread, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_pa = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_priv_pa, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_pa_alloc = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_priv_pa_alloc, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_pa_free = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_priv_pa_free, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_pa_zero = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_priv_pa_zero, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_pa_info = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_priv_pa_info, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_pa_xlat = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_priv_pa_xlat, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_pa_pq = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_priv_pa_pq, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_unstamped = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_unstamped, 0, __ATOMIC_RELAXED);
-        out->rcu_busy_other = __atomic_exchange_n(
-            &thread_destroy_rcu_busy_other, 0, __ATOMIC_RELAXED);
-        out->destroy_claim_active = __atomic_exchange_n(
-            &thread_destroy_claim_active, 0, __ATOMIC_RELAXED);
-        out->destroy_claim_reserved = __atomic_exchange_n(
-            &thread_destroy_claim_reserved, 0, __ATOMIC_RELAXED);
-        out->destroy_join_wake =
-            __atomic_exchange_n(&thread_destroy_join_wake, 0, __ATOMIC_RELAXED);
-        out->destroy_join_wake_ns = __atomic_exchange_n(
-            &thread_destroy_join_wake_ns, 0, __ATOMIC_RELAXED);
-        out->destroy_join_post_ready = __atomic_exchange_n(
-            &thread_destroy_join_post_ready, 0, __ATOMIC_RELAXED);
-        out->destroy_join_post_ready_ns = __atomic_exchange_n(
-            &thread_destroy_join_post_ready_ns, 0, __ATOMIC_RELAXED);
-        out->destroy_post_vector_ns = __atomic_exchange_n(
-            &thread_destroy_post_vector_ns, 0, __ATOMIC_RELAXED);
-        out->destroy_post_cpu_ns = __atomic_exchange_n(
-            &thread_destroy_post_cpu_ns, 0, __ATOMIC_RELAXED);
-        out->destroy_post_name_ns = __atomic_exchange_n(
-            &thread_destroy_post_name_ns, 0, __ATOMIC_RELAXED);
-        out->destroy_post_notify_ns = __atomic_exchange_n(
-            &thread_destroy_post_notify_ns, 0, __ATOMIC_RELAXED);
+    TD_TAKE(join_rcu_wait_ns, join_rcu_wait_ns, __ATOMIC_ACQUIRE);
+    TD_TAKE(join_pin_wait_ns, join_pin_wait_ns, __ATOMIC_ACQUIRE);
+    TD_TAKE(join_active_scan_ns, join_active_scan_ns, __ATOMIC_ACQUIRE);
+    TD_TAKE(join_object_free_ns, join_object_free_ns, __ATOMIC_ACQUIRE);
+    if (!reset)
+        out->calls = __atomic_load_n(&thread_destroy_calls, __ATOMIC_ACQUIRE);
+    TD_SNAP(rcu_wait_ns);
+    TD_SNAP(rcu_enroll_ns);
+    TD_SNAP(rcu_scan_ns);
+    TD_SNAP(rcu_post_scan_ns);
+    TD_SNAP(pin_wait_ns);
+    TD_SNAP(active_scan_ns);
+    TD_SNAP(object_free_ns);
+    TD_SNAP(object_free_heap);
+    TD_SNAP(object_free_cache);
+    TD_SNAP(object_free_heap_ns);
+    TD_SNAP(object_free_cache_ns);
+    TD_SNAP(object_free_cache_clear_ns);
+    TD_SNAP(object_free_cache_link_ns);
+    TD_SNAP(pin_waited);
+    TD_SNAP(pin_skipped);
+    TD_SNAP(rcu_waited);
+    TD_SNAP(rcu_skipped);
+    TD_SNAP(rcu_waited_ns);
+    TD_SNAP(rcu_skipped_ns);
+    TD_SNAP(rcu_busy_peer_sum);
+    TD_SNAP(rcu_busy_peer_max);
+    TD_SNAP(rcu_busy_thread);
+    TD_SNAP(rcu_busy_msg);
+    TD_SNAP(rcu_busy_sys);
+    TD_SNAP(rcu_busy_channel);
+    TD_SNAP(rcu_busy_connect);
+    TD_SNAP(rcu_busy_interrupt);
+    TD_SNAP(rcu_busy_sync);
+    TD_SNAP(rcu_busy_sched);
+    TD_SNAP(rcu_busy_time);
+    TD_SNAP(rcu_busy_idle);
+    TD_SNAP(rcu_busy_dispatch);
+    TD_SNAP(rcu_busy_timer);
+    TD_SNAP(rcu_busy_fault);
+    TD_SNAP(rcu_busy_priv);
+    TD_SNAP(rcu_busy_heartbeat);
+    TD_SNAP(rcu_busy_priv_system);
+    TD_SNAP(rcu_busy_priv_vm);
+    TD_SNAP(rcu_busy_priv_ipc);
+    TD_SNAP(rcu_busy_priv_process);
+    TD_SNAP(rcu_busy_priv_thread);
+    TD_SNAP(rcu_busy_priv_pa);
+    TD_SNAP(rcu_busy_priv_pa_alloc);
+    TD_SNAP(rcu_busy_priv_pa_free);
+    TD_SNAP(rcu_busy_priv_pa_zero);
+    TD_SNAP(rcu_busy_priv_pa_info);
+    TD_SNAP(rcu_busy_priv_pa_xlat);
+    TD_SNAP(rcu_busy_priv_pa_pq);
+    TD_SNAP(rcu_busy_unstamped);
+    TD_SNAP(rcu_busy_other);
+    TD_TAKE(destroy_claim_active, claim_active, __ATOMIC_RELAXED);
+    TD_TAKE(destroy_claim_reserved, claim_reserved, __ATOMIC_RELAXED);
+    TD_TAKE(destroy_join_wake, join_wake, __ATOMIC_RELAXED);
+    TD_TAKE(destroy_join_wake_ns, join_wake_ns, __ATOMIC_RELAXED);
+    TD_TAKE(destroy_join_post_ready, join_post_ready, __ATOMIC_RELAXED);
+    TD_TAKE(destroy_join_post_ready_ns, join_post_ready_ns, __ATOMIC_RELAXED);
+    TD_TAKE(destroy_post_vector_ns, post_vector_ns, __ATOMIC_RELAXED);
+    TD_TAKE(destroy_post_cpu_ns, post_cpu_ns, __ATOMIC_RELAXED);
+    TD_TAKE(destroy_post_name_ns, post_name_ns, __ATOMIC_RELAXED);
+    TD_TAKE(destroy_post_notify_ns, post_notify_ns, __ATOMIC_RELAXED);
+    if (reset) {
         out->calls =
             __atomic_exchange_n(&thread_destroy_calls, 0, __ATOMIC_ACQUIRE);
         if (reset == 1)
             __atomic_store_n(&thread_destroy_stats_enabled, 1,
                              __ATOMIC_RELEASE);
-    } else {
-        out->join_rcu_wait_ns =
-            __atomic_load_n(&thread_destroy_join_rcu_wait_ns, __ATOMIC_ACQUIRE);
-        out->join_pin_wait_ns =
-            __atomic_load_n(&thread_destroy_join_pin_wait_ns, __ATOMIC_ACQUIRE);
-        out->join_active_scan_ns = __atomic_load_n(
-            &thread_destroy_join_active_scan_ns, __ATOMIC_ACQUIRE);
-        out->join_object_free_ns = __atomic_load_n(
-            &thread_destroy_join_object_free_ns, __ATOMIC_ACQUIRE);
-        out->calls = __atomic_load_n(&thread_destroy_calls, __ATOMIC_ACQUIRE);
-        out->rcu_wait_ns =
-            __atomic_load_n(&thread_destroy_rcu_wait_ns, __ATOMIC_RELAXED);
-        out->rcu_enroll_ns =
-            __atomic_load_n(&thread_destroy_rcu_enroll_ns, __ATOMIC_RELAXED);
-        out->rcu_scan_ns =
-            __atomic_load_n(&thread_destroy_rcu_scan_ns, __ATOMIC_RELAXED);
-        out->rcu_post_scan_ns =
-            __atomic_load_n(&thread_destroy_rcu_post_scan_ns, __ATOMIC_RELAXED);
-        out->pin_wait_ns =
-            __atomic_load_n(&thread_destroy_pin_wait_ns, __ATOMIC_RELAXED);
-        out->active_scan_ns =
-            __atomic_load_n(&thread_destroy_active_scan_ns, __ATOMIC_RELAXED);
-        out->object_free_ns =
-            __atomic_load_n(&thread_destroy_object_free_ns, __ATOMIC_RELAXED);
-        out->object_free_heap =
-            __atomic_load_n(&thread_destroy_object_free_heap, __ATOMIC_RELAXED);
-        out->object_free_cache = __atomic_load_n(
-            &thread_destroy_object_free_cache, __ATOMIC_RELAXED);
-        out->object_free_heap_ns = __atomic_load_n(
-            &thread_destroy_object_free_heap_ns, __ATOMIC_RELAXED);
-        out->object_free_cache_ns = __atomic_load_n(
-            &thread_destroy_object_free_cache_ns, __ATOMIC_RELAXED);
-        out->object_free_cache_clear_ns = __atomic_load_n(
-            &thread_destroy_object_free_cache_clear_ns, __ATOMIC_RELAXED);
-        out->object_free_cache_link_ns = __atomic_load_n(
-            &thread_destroy_object_free_cache_link_ns, __ATOMIC_RELAXED);
-        out->pin_waited =
-            __atomic_load_n(&thread_destroy_pin_waited, __ATOMIC_RELAXED);
-        out->pin_skipped =
-            __atomic_load_n(&thread_destroy_pin_skipped, __ATOMIC_RELAXED);
-        out->rcu_waited =
-            __atomic_load_n(&thread_destroy_rcu_waited, __ATOMIC_RELAXED);
-        out->rcu_skipped =
-            __atomic_load_n(&thread_destroy_rcu_skipped, __ATOMIC_RELAXED);
-        out->rcu_waited_ns =
-            __atomic_load_n(&thread_destroy_rcu_waited_ns, __ATOMIC_RELAXED);
-        out->rcu_skipped_ns =
-            __atomic_load_n(&thread_destroy_rcu_skipped_ns, __ATOMIC_RELAXED);
-        out->rcu_busy_peer_sum = __atomic_load_n(
-            &thread_destroy_rcu_busy_peer_sum, __ATOMIC_RELAXED);
-        out->rcu_busy_peer_max = __atomic_load_n(
-            &thread_destroy_rcu_busy_peer_max, __ATOMIC_RELAXED);
-        out->rcu_busy_thread =
-            __atomic_load_n(&thread_destroy_rcu_busy_thread, __ATOMIC_RELAXED);
-        out->rcu_busy_msg =
-            __atomic_load_n(&thread_destroy_rcu_busy_msg, __ATOMIC_RELAXED);
-        out->rcu_busy_sys =
-            __atomic_load_n(&thread_destroy_rcu_busy_sys, __ATOMIC_RELAXED);
-        out->rcu_busy_channel =
-            __atomic_load_n(&thread_destroy_rcu_busy_channel, __ATOMIC_RELAXED);
-        out->rcu_busy_connect =
-            __atomic_load_n(&thread_destroy_rcu_busy_connect, __ATOMIC_RELAXED);
-        out->rcu_busy_interrupt = __atomic_load_n(
-            &thread_destroy_rcu_busy_interrupt, __ATOMIC_RELAXED);
-        out->rcu_busy_sync =
-            __atomic_load_n(&thread_destroy_rcu_busy_sync, __ATOMIC_RELAXED);
-        out->rcu_busy_sched =
-            __atomic_load_n(&thread_destroy_rcu_busy_sched, __ATOMIC_RELAXED);
-        out->rcu_busy_time =
-            __atomic_load_n(&thread_destroy_rcu_busy_time, __ATOMIC_RELAXED);
-        out->rcu_busy_idle =
-            __atomic_load_n(&thread_destroy_rcu_busy_idle, __ATOMIC_RELAXED);
-        out->rcu_busy_dispatch = __atomic_load_n(
-            &thread_destroy_rcu_busy_dispatch, __ATOMIC_RELAXED);
-        out->rcu_busy_timer =
-            __atomic_load_n(&thread_destroy_rcu_busy_timer, __ATOMIC_RELAXED);
-        out->rcu_busy_fault =
-            __atomic_load_n(&thread_destroy_rcu_busy_fault, __ATOMIC_RELAXED);
-        out->rcu_busy_priv =
-            __atomic_load_n(&thread_destroy_rcu_busy_priv, __ATOMIC_RELAXED);
-        out->rcu_busy_heartbeat = __atomic_load_n(
-            &thread_destroy_rcu_busy_heartbeat, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_system = __atomic_load_n(
-            &thread_destroy_rcu_busy_priv_system, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_vm =
-            __atomic_load_n(&thread_destroy_rcu_busy_priv_vm, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_ipc = __atomic_load_n(
-            &thread_destroy_rcu_busy_priv_ipc, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_process = __atomic_load_n(
-            &thread_destroy_rcu_busy_priv_process, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_thread = __atomic_load_n(
-            &thread_destroy_rcu_busy_priv_thread, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_pa =
-            __atomic_load_n(&thread_destroy_rcu_busy_priv_pa, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_pa_alloc = __atomic_load_n(
-            &thread_destroy_rcu_busy_priv_pa_alloc, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_pa_free = __atomic_load_n(
-            &thread_destroy_rcu_busy_priv_pa_free, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_pa_zero = __atomic_load_n(
-            &thread_destroy_rcu_busy_priv_pa_zero, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_pa_info = __atomic_load_n(
-            &thread_destroy_rcu_busy_priv_pa_info, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_pa_xlat = __atomic_load_n(
-            &thread_destroy_rcu_busy_priv_pa_xlat, __ATOMIC_RELAXED);
-        out->rcu_busy_priv_pa_pq = __atomic_load_n(
-            &thread_destroy_rcu_busy_priv_pa_pq, __ATOMIC_RELAXED);
-        out->rcu_busy_unstamped = __atomic_load_n(
-            &thread_destroy_rcu_busy_unstamped, __ATOMIC_RELAXED);
-        out->rcu_busy_other =
-            __atomic_load_n(&thread_destroy_rcu_busy_other, __ATOMIC_RELAXED);
-        out->destroy_claim_active =
-            __atomic_load_n(&thread_destroy_claim_active, __ATOMIC_RELAXED);
-        out->destroy_claim_reserved =
-            __atomic_load_n(&thread_destroy_claim_reserved, __ATOMIC_RELAXED);
-        out->destroy_join_wake =
-            __atomic_load_n(&thread_destroy_join_wake, __ATOMIC_RELAXED);
-        out->destroy_join_wake_ns =
-            __atomic_load_n(&thread_destroy_join_wake_ns, __ATOMIC_RELAXED);
-        out->destroy_join_post_ready =
-            __atomic_load_n(&thread_destroy_join_post_ready, __ATOMIC_RELAXED);
-        out->destroy_join_post_ready_ns = __atomic_load_n(
-            &thread_destroy_join_post_ready_ns, __ATOMIC_RELAXED);
-        out->destroy_post_vector_ns =
-            __atomic_load_n(&thread_destroy_post_vector_ns, __ATOMIC_RELAXED);
-        out->destroy_post_cpu_ns =
-            __atomic_load_n(&thread_destroy_post_cpu_ns, __ATOMIC_RELAXED);
-        out->destroy_post_name_ns =
-            __atomic_load_n(&thread_destroy_post_name_ns, __ATOMIC_RELAXED);
-        out->destroy_post_notify_ns =
-            __atomic_load_n(&thread_destroy_post_notify_ns, __ATOMIC_RELAXED);
     }
     out->reset = 0;
     out->reserved = 0;
 }
+#undef TD_SNAP
+#undef TD_TAKE
+
+#define TD_ADD(v, n)                                             \
+    __atomic_fetch_add(&thread_destroy_##v, (unsigned long) (n), \
+                       __ATOMIC_RELAXED)
 
 static void thread_destroy_stats_add(uint64_t rcu_wait_ns,
                                      uint64_t pin_wait_ns,
@@ -498,35 +301,19 @@ static void thread_destroy_stats_add(uint64_t rcu_wait_ns,
 
     if (!__atomic_load_n(&thread_destroy_stats_enabled, __ATOMIC_ACQUIRE))
         return;
-    __atomic_fetch_add(&thread_destroy_rcu_wait_ns, (unsigned long) rcu_wait_ns,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(
-        &thread_destroy_rcu_enroll_ns,
-        (unsigned long) thread_destroy_cycles_to_ns(busy->enroll_cycles),
-        __ATOMIC_RELAXED);
-    __atomic_fetch_add(
-        &thread_destroy_rcu_scan_ns,
-        (unsigned long) thread_destroy_cycles_to_ns(busy->scan_cycles),
-        __ATOMIC_RELAXED);
-    __atomic_fetch_add(
-        &thread_destroy_rcu_post_scan_ns,
-        (unsigned long) thread_destroy_cycles_to_ns(busy->post_scan_cycles),
-        __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_pin_wait_ns, (unsigned long) pin_wait_ns,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_active_scan_ns,
-                       (unsigned long) active_scan_ns, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_object_free_ns,
-                       (unsigned long) object_free_ns, __ATOMIC_RELAXED);
+    TD_ADD(rcu_wait_ns, rcu_wait_ns);
+    TD_ADD(rcu_enroll_ns, thread_destroy_cycles_to_ns(busy->enroll_cycles));
+    TD_ADD(rcu_scan_ns, thread_destroy_cycles_to_ns(busy->scan_cycles));
+    TD_ADD(rcu_post_scan_ns,
+           thread_destroy_cycles_to_ns(busy->post_scan_cycles));
+    TD_ADD(pin_wait_ns, pin_wait_ns);
+    TD_ADD(active_scan_ns, active_scan_ns);
+    TD_ADD(object_free_ns, object_free_ns);
     __atomic_fetch_add(object_free_heap ? &thread_destroy_object_free_heap_ns
                                         : &thread_destroy_object_free_cache_ns,
                        (unsigned long) object_free_ns, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_object_free_cache_clear_ns,
-                       (unsigned long) object_free_cache_clear_ns,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_object_free_cache_link_ns,
-                       (unsigned long) object_free_cache_link_ns,
-                       __ATOMIC_RELAXED);
+    TD_ADD(object_free_cache_clear_ns, object_free_cache_clear_ns);
+    TD_ADD(object_free_cache_link_ns, object_free_cache_link_ns);
     __atomic_fetch_add(object_free_heap ? &thread_destroy_object_free_heap
                                         : &thread_destroy_object_free_cache,
                        1, __ATOMIC_RELAXED);
@@ -539,85 +326,48 @@ static void thread_destroy_stats_add(uint64_t rcu_wait_ns,
     __atomic_fetch_add(rcu_waited ? &thread_destroy_rcu_waited_ns
                                   : &thread_destroy_rcu_skipped_ns,
                        (unsigned long) rcu_wait_ns, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_peer_sum, rcu_busy_peers,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_thread, busy->thread,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_msg, busy->msg,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_sys, busy->sys,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_channel, busy->channel,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_connect, busy->connect,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_interrupt, busy->interrupt,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_sync, busy->sync,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_sched, busy->sched,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_time, busy->time,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_idle, busy->idle,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_dispatch, busy->dispatch,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_timer, busy->timer,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_fault, busy->fault,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_priv, busy->priv,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_heartbeat, busy->heartbeat,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_priv_system, busy->priv_system,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_priv_vm, busy->priv_vm,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_priv_ipc, busy->priv_ipc,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_priv_process,
-                       busy->priv_process, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_priv_thread, busy->priv_thread,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_priv_pa, busy->priv_pa,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_priv_pa_alloc,
-                       busy->priv_pa_alloc, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_priv_pa_free,
-                       busy->priv_pa_free, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_priv_pa_zero,
-                       busy->priv_pa_zero, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_priv_pa_info,
-                       busy->priv_pa_info, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_priv_pa_xlat,
-                       busy->priv_pa_xlat, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_priv_pa_pq, busy->priv_pa_pq,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_unstamped, busy->unstamped,
-                       __ATOMIC_RELAXED);
-    __atomic_fetch_add(&thread_destroy_rcu_busy_other, busy->other,
-                       __ATOMIC_RELAXED);
+    TD_ADD(rcu_busy_peer_sum, rcu_busy_peers);
+    TD_ADD(rcu_busy_thread, busy->thread);
+    TD_ADD(rcu_busy_msg, busy->msg);
+    TD_ADD(rcu_busy_sys, busy->sys);
+    TD_ADD(rcu_busy_channel, busy->channel);
+    TD_ADD(rcu_busy_connect, busy->connect);
+    TD_ADD(rcu_busy_interrupt, busy->interrupt);
+    TD_ADD(rcu_busy_sync, busy->sync);
+    TD_ADD(rcu_busy_sched, busy->sched);
+    TD_ADD(rcu_busy_time, busy->time);
+    TD_ADD(rcu_busy_idle, busy->idle);
+    TD_ADD(rcu_busy_dispatch, busy->dispatch);
+    TD_ADD(rcu_busy_timer, busy->timer);
+    TD_ADD(rcu_busy_fault, busy->fault);
+    TD_ADD(rcu_busy_priv, busy->priv);
+    TD_ADD(rcu_busy_heartbeat, busy->heartbeat);
+    TD_ADD(rcu_busy_priv_system, busy->priv_system);
+    TD_ADD(rcu_busy_priv_vm, busy->priv_vm);
+    TD_ADD(rcu_busy_priv_ipc, busy->priv_ipc);
+    TD_ADD(rcu_busy_priv_process, busy->priv_process);
+    TD_ADD(rcu_busy_priv_thread, busy->priv_thread);
+    TD_ADD(rcu_busy_priv_pa, busy->priv_pa);
+    TD_ADD(rcu_busy_priv_pa_alloc, busy->priv_pa_alloc);
+    TD_ADD(rcu_busy_priv_pa_free, busy->priv_pa_free);
+    TD_ADD(rcu_busy_priv_pa_zero, busy->priv_pa_zero);
+    TD_ADD(rcu_busy_priv_pa_info, busy->priv_pa_info);
+    TD_ADD(rcu_busy_priv_pa_xlat, busy->priv_pa_xlat);
+    TD_ADD(rcu_busy_priv_pa_pq, busy->priv_pa_pq);
+    TD_ADD(rcu_busy_unstamped, busy->unstamped);
+    TD_ADD(rcu_busy_other, busy->other);
     __atomic_fetch_add(destroy_claim_reserved ? &thread_destroy_claim_reserved
                                               : &thread_destroy_claim_active,
                        1, __ATOMIC_RELAXED);
     if (join_woke) {
-        __atomic_fetch_add(&thread_destroy_join_wake, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&thread_destroy_join_wake_ns, join_wake_ns,
-                           __ATOMIC_RELAXED);
-        __atomic_fetch_add(&thread_destroy_join_post_ready, 1,
-                           __ATOMIC_RELAXED);
-        __atomic_fetch_add(&thread_destroy_join_post_ready_ns,
-                           join_post_ready_ns, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&thread_destroy_post_vector_ns, post_vector_ns,
-                           __ATOMIC_RELAXED);
-        __atomic_fetch_add(&thread_destroy_post_cpu_ns, post_cpu_ns,
-                           __ATOMIC_RELAXED);
-        __atomic_fetch_add(&thread_destroy_post_name_ns, post_name_ns,
-                           __ATOMIC_RELAXED);
-        __atomic_fetch_add(&thread_destroy_post_notify_ns, post_notify_ns,
-                           __ATOMIC_RELAXED);
+        TD_ADD(join_wake, 1);
+        TD_ADD(join_wake_ns, join_wake_ns);
+        TD_ADD(join_post_ready, 1);
+        TD_ADD(join_post_ready_ns, join_post_ready_ns);
+        TD_ADD(post_vector_ns, post_vector_ns);
+        TD_ADD(post_cpu_ns, post_cpu_ns);
+        TD_ADD(post_name_ns, post_name_ns);
+        TD_ADD(post_notify_ns, post_notify_ns);
         /* Release: the totals above are added before a share is seen. */
         __atomic_fetch_add(&thread_destroy_join_rcu_wait_ns,
                            (unsigned long) rcu_wait_ns, __ATOMIC_RELEASE);
@@ -637,6 +387,7 @@ static void thread_destroy_stats_add(uint64_t rcu_wait_ns,
     }
     __atomic_fetch_add(&thread_destroy_calls, 1, __ATOMIC_RELEASE);
 }
+#undef TD_ADD
 
 static uint64_t thread_destroy_cycles_to_ns(uint64_t cycles_delta)
 {
@@ -684,26 +435,18 @@ static void thread_destroy_wait_inactive(thread_t *thp, process_t *prp)
             crash();
         }
         SENDIPI((unsigned) active_hart, IPI_RESCHED);
-        thread_cpu_relax();
+        cpu_relax();
     }
 }
 
-/* Revoke every capability naming this dying thread before its soul recycles,
- * mirroring the process and connection soul-free paths (see
- * cap_revoke_object_all_tables). The caller holds no spinlock here; the scan
- * itself takes process_vector_slock and each cap-table lock, and it does not
- * dereference thp, so the revoke is safe to run before object_free regardless
- * of thp's run state. It finds nothing until a THREAD cap is first minted; it
- * exists so that mint can never open a use-after-free window. The
- * rcu_sched_synchronize already on the reap paths dwarfs this bounded scan.
+/* Revoke every capability naming the dying thread before its soul recycles, as
+ * the process and connection soul-free paths do. The caller holds no spinlock;
+ * the scan takes process_vector_slock and each cap-table lock and does not
+ * dereference thp. Nothing matches until a THREAD cap is minted.
  *
- * Revoke marks a pinned cap slot REVOKING but leaves slot->object live until
- * its last unpin, so this fan-out alone does not protect a cap consumer that is
- * mid-dereference. The matching invariant for any future THREAD-cap lookup: it
- * must promote the resolved thread_t to a real object pin (tthread_pin) before
- * dropping its cap pin, so a concurrent reap here cannot recycle a thread_t the
- * consumer still holds. No THREAD cap is minted today, so nothing relies on it
- * yet, but a minter must land that promotion together with its lookup.
+ * Revoke leaves a pinned slot's object live until its last unpin, so a future
+ * THREAD-cap lookup must promote the thread_t to a tthread_pin before dropping
+ * its cap pin, or a concurrent reap here can recycle it under the consumer.
  */
 static void thread_soul_free(process_t *prp, thread_t *thp)
 {
@@ -713,9 +456,8 @@ static void thread_soul_free(process_t *prp, thread_t *thp)
     object_free(prp, &thread_souls, thp);
 }
 
-/* The hart that has thp as its current thread, or -1. Also used by the exit
- * paths to tell a parked stopped thread from one that set STATE_STOPPED and is
- * still running toward block().
+/* The hart that has thp as its current thread, or -1. The exit paths use it to
+ * tell a parked stopped thread from one still running toward block().
  */
 int thread_active_hart(thread_t *thp)
 {
@@ -737,26 +479,14 @@ static uint8_t thread_state_load_acquire(thread_t *thp)
     return __atomic_load_n(&thp->state, __ATOMIC_ACQUIRE);
 }
 
-/* roottask_stack_alloc — pop a pre-cached user-VA stack for the new roottask
- * pool thread.
- *
- * The cache is populated by roottask itself in message_start() via the
- * __KSYS_PRIV_REGISTER_POOL_STACK kernel extension (one push per as_mmap'd
- * stack page). This is a kernel-internal function that runs from thread_specret
- * on the WAAA path of pid=1 threads only; non-roottask threads take the
- * SIGEV_NOTIFICATION path to roottask's proc_stack handler instead.
- *
- * If the cache is empty or the size doesn't match, fail with EAGAIN — the
- * previous fallback to vm_ops->mmap landed on the kernel heap (HEAP_KER), which
- * after the PTE_U=0 revert can no longer be used as a U-mode thread stack.
+/* Pop a pre-cached user-VA stack for a new roottask pool thread (WAAA path of
+ * pid 1 only; other processes ask roottask's proc_stack handler). An empty
+ * cache or a size mismatch fails with EAGAIN: the kernel heap is PTE_U=0 and
+ * cannot back a U-mode stack.
  */
 static int roottask_stack_alloc(thread_t *thp)
 {
-    /* Pop from the free list under roottask_stack_slock. Without the lock, two
-     * concurrent allocs on different CPUs could both read the same head and
-     * both pop it, double-handing one stack to two threads. See core/globals.h
-     * for the lock declaration.
-     */
+    /* Under the lock, or two harts can pop the same head. */
     kspinlock_lock(&roottask_stack_slock);
     if (roottask_stack_cache && thp->un.lcl.stacksize == roottask_stack_size) {
         thp->un.lcl.stackaddr = roottask_stack_cache;
@@ -781,14 +511,7 @@ static int roottask_stack_alloc(thread_t *thp)
     return EAGAIN;
 }
 
-
-/* Return a roottask pool thread's stack to the cache.
- *
- * Pushes the stack page onto the free list rather than unmapping it (a
- * self-destroying thread is still running on it), recording the stack size on
- * first use. Parameters:
- *   thp : thread whose stack is being released
- */
+/* Return a roottask pool thread's stack to the cache. */
 static void roottask_stack_free(thread_t *thp)
 {
     void **stk;
@@ -798,43 +521,24 @@ static void roottask_stack_free(thread_t *thp)
 
     stk = thp->un.lcl.stackaddr;
 
-    /* Guard against NULL stackaddr. A pool thread's thread_t.un is a union —
-     * its "lcl.stackaddr" slot is reused for IPC-receive bookkeeping (un.ms,
-     * un.rcv) once the thread is past startup. If the thread is destroyed while
-     * blocked mid-receive, stackaddr can read back as NULL even though
-     * ALLOCED_STACK is set. Skipping the cache push for a NULL stack is correct
-     * — there is nothing to free into the cache; we just lose a slot.
+    /* un.lcl.stackaddr shares a union with IPC-receive state, so a pool thread
+     * destroyed mid-receive can read NULL here; nothing to cache then.
      */
     if (!stk)
         return;
 
-    /* The probe checks the page is mapped+writable, but an unaligned stk would
-     * still trap on the *stk store below (misaligned S-mode store), faulting
-     * inside the kernel. A roottask thread can supply any stackaddr via
-     * pthread_attr_setstack, so reject what we cannot store to.
+    /* A roottask thread can set any stackaddr (pthread_attr_setstack): an
+     * unaligned one would trap on the *stk store below, in S-mode.
      */
     if (((uintptr_t) stk & (sizeof(*stk) - 1)) != 0)
         return;
     if (!WR_PROBE_PTR(thp, stk, sizeof(*stk)))
         return;
 
-    /* Always cache roottask stacks on the free list — never munmap them.
-     *
-     * In the pinned-thread model (no kernel_exit), a self-destroying thread
-     * (tid=0) is still running on this very stack when thread_destroy() calls
-     * us. If we mm_munmap() it, _sfree() → _sreallocfunc() will memset(0x6d)
-     * the block (debug poison), corrupting our own live stack frames and
-     * crashing.
-     *
-     * Caching is always safe: the memory stays mapped and can be reused. The
-     * "leak" is bounded by max_threads * stack_size (< 100 KB).
-     *
-     * Also: thread_create() allocates stacks via _scalloc(), not
-     * roottask_stack_alloc(), so roottask_stack_size may never be set. We set
-     * it here on first free so future allocs can reuse cached stacks. Push onto
-     * the free list under roottask_stack_slock. Without the lock, a concurrent
-     * push on another CPU can orphan a stack (both readers see the same head,
-     * both writes overwrite each other).
+    /* Cache, never munmap: a self-destroying thread is still running on this
+     * stack, and freeing it would poison its live frames. The cost is bounded
+     * by max_threads * stack_size. thread_create allocates through _scalloc, so
+     * roottask_stack_size is learned here on the first free.
      */
     kspinlock_lock(&roottask_stack_slock);
     if (roottask_stack_size == 0)
@@ -845,11 +549,7 @@ static void roottask_stack_free(thread_t *thp)
     kspinlock_unlock(&roottask_stack_slock);
 }
 
-
-
-/* Kext entry that purges the cached roottask stacks. Parameters:
- *   p : the purge amount, passed through to roottask_stack_purge
- */
+/* Kext entry that purges the cached roottask stacks. */
 void kext_stack_purge(void *p)
 {
     int r;
@@ -859,30 +559,23 @@ void kext_stack_purge(void *p)
     SETKSTATUS(get_active_thread(get_cpunum()), r);
 }
 
-
-/* Reclaim cached roottask stacks under memory pressure.
+/* Reclaim the cached roottask stacks; from user context, forward to roottask
+ * via __KSYS_PRIV_STACK_PURGE.
  *
- * From user context, forwards to roottask via __KSYS_PRIV_STACK_PURGE; in
- * kernel context, detaches the whole free list under the slock then unmaps each
- * stack with the lock dropped. Parameters:
- *   amount : caller-requested purge amount (currently the whole list)
- * Return value: non-zero if anything was reclaimed, 0 otherwise.
+ * Returns non-zero if anything was reclaimed.
  */
 static int roottask_stack_purge(size_t amount)
 {
     void **stk;
 
-    if (!in_kernel_context()) {
+    if (!in_kernel_context())
         return (int) syscall_priv(__KSYS_PRIV_STACK_PURGE, (void *) amount);
-    }
 
     if (!roottask_stack_cache)
         return 0;
 
-    /* The drain loop must be atomic with respect to push/pop on other CPUs.
-     * Detach the entire list under the slock (single store), then walk and
-     * munmap unlocked — munmap can take other heap locks and we must not hold
-     * roottask_stack_slock across vm_ops->munmap (lock-rank inversion risk).
+    /* Detach the list under the slock, then munmap unlocked: munmap takes other
+     * heap locks that must not nest under roottask_stack_slock.
      */
     kspinlock_lock(&roottask_stack_slock);
     stk = roottask_stack_cache;
@@ -897,32 +590,26 @@ static int roottask_stack_purge(size_t amount)
     return 1;
 }
 
-
-/* Promote a thread_t pointer that is already protected by tthread_rcu (or by a
- * stronger subsystem lock) into an explicit lifetime pin. The pin does not
- * discover objects on its own; callers must first obtain thp through a valid
- * lookup/protection path.
+/* Promote a thp already protected by tthread_rcu (or a stronger lock) to a
+ * lifetime pin. The pin does not find objects itself.
  */
 int rdecl tthread_pin(thread_t *thp)
 {
     unsigned count;
 
-    if (!thp || TYPE_MASK(thp->type) != TYPE_THREAD) {
+    if (!thp || TYPE_MASK(thp->type) != TYPE_THREAD)
         return ESRCH;
-    }
 
     count = __atomic_load_n(&thp->pin_count, __ATOMIC_RELAXED);
     for (;;) {
-        if (count == UINT_MAX) {
+        if (count == UINT_MAX)
             return EAGAIN;
-        }
         if (__atomic_compare_exchange_n(&thp->pin_count, &count, count + 1, 0,
                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
             return EOK;
         }
     }
 }
-
 
 void rdecl tthread_unpin(thread_t *thp)
 {
@@ -933,7 +620,6 @@ void rdecl tthread_unpin(thread_t *thp)
         crash();
     }
 }
-
 
 static bool tthread_wait_unpinned(thread_t *thp)
 {
@@ -990,20 +676,18 @@ static void thread_as_unbind(thread_t *thp)
     __atomic_store_n(&thp->as_prp, NULL, __ATOMIC_RELEASE);
 }
 
-/* Set the address space thp runs in. A borrow of another process's address
- * space pins that process and links thp on its as_borrowers list, so teardown
- * finds every borrower without scanning the system.
+/* Set the address space thp runs in. Borrowing another process's address space
+ * pins that process and links thp on its as_borrowers list, so teardown finds
+ * every borrower without a system scan.
  *
- * Returns ESRCH if prp's teardown has already released its borrowers: mdestroy
- * is next, and a borrow now would outlive it.
+ * Returns ESRCH once prp's teardown has released its borrowers (mdestroy is
+ * next).
  *
- * Setting thp's own process when it is already set changes nothing and needs no
- * lock (every return of a roottask thread to user mode makes this call). Only
- * thp itself makes thp's as_prp a borrow (and thread_create, before thp first
- * runs), and the other writers only clear it: thread_as_release_borrowers
- * clears a borrower of another process, which thp is not while as_prp is its
- * own, and thread_clear_as_prp_if clears it for thp's own process's teardown,
- * which may as well come right after this call as right before it.
+ * Re-setting thp's own process needs no lock (every roottask return to user
+ * mode makes this call): only thp itself (or thread_create, before thp runs)
+ * makes as_prp a borrow, and the other writers only clear it, for a borrow of
+ * another process or for thp's own process's teardown, which may as well come
+ * just after this call as just before it.
  */
 int rdecl thread_set_as_prp(thread_t *thp, process_t *prp)
 {
@@ -1044,16 +728,13 @@ void rdecl thread_clear_as_prp_if(thread_t *thp, process_t *prp)
     kspinlock_unlock(&thread_as_slock);
 }
 
-/* Refuse new borrows of prp's address space and release every thread that still
- * borrows it, for kext_process_shutdown before mdestroy.
+/* Refuse new borrows of prp's address space and release every current borrower,
+ * for kext_process_shutdown before mdestroy. O(borrowers of prp):
+ * thread_as_slock is dropped between borrowers, as the list only shrinks once
+ * as_borrow_closed is set, and a borrower that switches away or exits meanwhile
+ * unlinks itself under the same lock.
  *
- * Costs O(borrowers of prp), not O(threads in the system). thread_as_slock is
- * dropped between borrowers, so each interrupts-off window covers one unlink:
- * once as_borrow_closed is set the list only shrinks, and a borrower that
- * switches away or exits on another hart meanwhile unlinks itself under the
- * same lock.
- *
- * Returns how many borrowers it released.
+ * Returns how many it released.
  */
 unsigned rdecl thread_as_release_borrowers(process_t *prp)
 {
@@ -1072,10 +753,8 @@ unsigned rdecl thread_as_release_borrowers(process_t *prp)
     return released;
 }
 
-/* Accept borrows of prp's address space again, for an exec that has given the
- * process a new one: kext_process_shutdown closed the list for the old address
- * space, which is gone, and the process itself lives on. The list is empty from
- * the close until here, so nothing needs releasing.
+/* Accept borrows again after an exec gave prp a new address space. The list has
+ * stayed empty since kext_process_shutdown closed it.
  */
 void rdecl thread_as_reopen_borrowers(process_t *prp)
 {
@@ -1086,102 +765,19 @@ void rdecl thread_as_reopen_borrowers(process_t *prp)
     kspinlock_unlock(&thread_as_slock);
 }
 
-
-/* Initialize the thread subsystem at boot. */
 void rdecl thread_init(void)
 {
     kspinlock_init(&thread_as_slock, LOCK_CLASS_THREAD, "thread_as_slock");
 
-    /* Do not register roottask_stack_purge as a global memory-pressure purger:
-     * the cache stores roottask user-VA stack pages, and a purger can run while
-     * some other process address space is active. Walking the free-list link
-     * through that user VA can fault in S-mode.
-     *
-     * Keeping the cache is bounded by max_threads * stack_size (< 100 KiB) and
-     * avoids unmapping a self-destroying roottask pool thread's live stack.
+    /* roottask_stack_purge is not a global memory-pressure purger: a purger can
+     * run under another process's address space, and walking the free list
+     * through roottask user VA would fault in S-mode.
      */
-}
-
-int rdecl kernel_thread_create(void (*entry)(void *),
-                               void *arg,
-                               unsigned priority,
-                               unsigned runmask,
-                               thread_t **out)
-{
-    thread_t *thp;
-    uintptr_t stack_top;
-    int tid;
-
-    if (!entry || !kernel_threads_prp || priority == 0 || priority >= NUM_PRI)
-        return EINVAL;
-
-    thp = object_alloc(NULL, &thread_souls);
-    if (!thp)
-        return EAGAIN;
-    thread_recycle_reset(thp);
-
-    thp->process = kernel_threads_prp;
-    thp->as_prp = NULL;
-    thp->type = TYPE_THREAD;
-    thp->state = STATE_DEAD;
-    thp->policy = SCHED_RR;
-    thread_init_prio(thp, priority);
-    thp->dpp = thp->orig_dpp = kernel_threads_prp->default_dpp;
-    thp->runmask = thp->default_runmask = runmask;
-    thp->flags = RTMUX_FLG_THR_NOMULTISIG | RTMUX_FLG_THR_DETACHED;
-    thp->start_time = kernel_threads_prp->start_time;
-
-    thp->un.lcl.stacksize = KSYS_STACK_NBYTES;
-    thp->un.lcl.stackaddr = _scalloc(thp->un.lcl.stacksize);
-    thp->un.lcl.tls = _scalloc(sizeof(*thp->un.lcl.tls));
-    if (!thp->un.lcl.stackaddr || !thp->un.lcl.tls) {
-        if (thp->un.lcl.stackaddr)
-            _sfree(thp->un.lcl.stackaddr, thp->un.lcl.stacksize);
-        if (thp->un.lcl.tls)
-            _sfree(thp->un.lcl.tls, sizeof(*thp->un.lcl.tls));
-        object_free(NULL, &thread_souls, thp);
-        return EAGAIN;
-    }
-
-    thp->un.lcl.tls->__errptr = &thp->un.lcl.tls->__errval;
-    thp->un.lcl.tls->__flags = PTHREAD_CANCEL_DISABLE;
-    thp->un.lcl.tls->__pid = kernel_threads_prp->pid;
-
-    tid = vector_add_grow(&kernel_threads_prp->threads, thp, 0,
-                          &kernel_threads_prp->vec_slock);
-    if (tid == -1) {
-        _sfree(thp->un.lcl.stackaddr, thp->un.lcl.stacksize);
-        _sfree(thp->un.lcl.tls, sizeof(*thp->un.lcl.tls));
-        object_free(NULL, &thread_souls, thp);
-        return EAGAIN;
-    }
-    thp->tid = (uint32_t) tid;
-    __atomic_add_fetch(&kernel_threads_prp->num_active_threads, 1,
-                       __ATOMIC_ACQ_REL);
-    thp->un.lcl.tls->__tid = tid + 1;
-    thp->un.lcl.tls->__owner =
-        (unsigned) ((thp->un.lcl.tls->__pid << 16) | thp->un.lcl.tls->__tid) &
-        ~RTMUX_SYNC_WAITING;
-
-    cpu_thread_init(NULL, thp, kopt.align_fault);
-    stack_top =
-        STACK_INIT((uintptr_t) thp->un.lcl.stackaddr, thp->un.lcl.stacksize);
-    SETKSP(thp, stack_top);
-    SETKIP_FUNC(thp, entry);
-    CPU_REG_ARG(&thp->reg, 0) = (uintptr_t) arg;
-    CPU_REG_RA(&thp->reg) = (uintptr_t) kernel_thread_exit_fallback;
-
-    ready(thp);
-    if (out)
-        *out = thp;
-    return EOK;
 }
 
 static void thread_wait_state_free(thread_t *thp);
 
-/* With no owner to match, an injected allocation failure is asked for here, for
- * prp, the process the thread is made in.
- */
+/* Injected allocation failure, keyed on prp since the souls have no owner. */
 static bool thread_wait_state_fail(process_t *prp, soul_t *soulp)
 {
 #ifdef CONFIG_DEBUG_INJECT
@@ -1193,15 +789,12 @@ static bool thread_wait_state_fail(process_t *prp, soul_t *soulp)
 #endif
 }
 
-/* A thread's timeout timer and FP save area, allocated when it is made so that
- * neither its first timed wait nor its first FP instruction grows a pool on a
- * realtime path. Both stay with the thread until its teardown frees them; the
- * timeout kcall and the first-FP-use trap allocate only for a thread made at
- * boot, which does not come through thread_create. Neither is charged to the
- * process's limits (NULL owner, at every allocation and free): the timer is not
- * one of its timers (LIMITS_TIMER), and fpu_souls has no limit type of its own.
+/* Allocate a thread's timeout timer and FP save area at creation, so neither
+ * its first timed wait nor its first FP use grows a pool on a realtime path;
+ * only threads made at boot allocate them lazily. Both live until teardown and
+ * are not charged to the process (NULL owner throughout).
  *
- * Return value: ENOERROR, or EAGAIN with nothing held.
+ * Returns ENOERROR, or EAGAIN with nothing held.
  */
 static int thread_wait_state_alloc(process_t *prp, thread_t *thp)
 {
@@ -1209,9 +802,8 @@ static int thread_wait_state_alloc(process_t *prp, thread_t *thp)
         !(thp->timeout = timer_alloc(NULL)))
         return EAGAIN;
 
-    /* object_alloc hands a soul back zeroed, so the thread reads zeros before
-     * its first FP write. No hart owns the registers yet: ownership is
-     * pc_active_fpu, set on first use.
+    /* A zeroed soul reads as zeros before the first FP write; no hart owns the
+     * registers until first use sets pc_active_fpu.
      */
     if (thread_wait_state_fail(prp, &fpu_souls) ||
         !(thp->fpudata = object_alloc(NULL, &fpu_souls))) {
@@ -1243,20 +835,10 @@ static int thread_create_failed(process_t *prp, int error)
     return error;
 }
 
-/* Create a new thread.
- *
- * Allocates and initializes a thread_t (address space, priority, scheduler
- * partition, runmask, stack flag), adds it to the process thread vector, and
- * arms the WAAA special-return path so thread_specret() can validate the
- * attributes once it can fault. Optionally blocks the parent until the create
- * is confirmed. Parameters:
- *   act                 : the creating (active) thread
- *   prp                 : process the new thread belongs to
- *   evp                 : sigevent carrying the entry point and argument
- *   kattr               : kernel copy of the caller's attributes, or NULL for
- *                         the defaults
- *   thread_create_flags : THREAD_CREATE_*_FLAG bits (block)
- * Return value: ENOERROR on success, or an errno on failure.
+/* Create a thread: set up a thread_t, add it to the process thread vector, and
+ * arm the WAAA special return so thread_specret validates the attributes where
+ * it can fault. kattr is the kernel copy of the caller's attributes, or NULL.
+ * With THREAD_CREATE_BLOCK_FLAG the creator blocks until the thread first runs.
  */
 int rdecl thread_create(thread_t *act,
                         process_t *prp,
@@ -1264,15 +846,12 @@ int rdecl thread_create(thread_t *act,
                         unsigned thread_create_flags,
                         const struct _thread_attr *kattr)
 {
-    /* thread_create_flags are an or-ing of macros.h : THREAD_CREATE_*_FLAG */
     thread_t *thp;
     int tid;
     int align;
     unsigned inherit, start;
 
-    /* Reserve before allocation or loader setup. A create charges the target
-     * until rollback or the active count below.
-     */
+    /* Reserve an RLIMIT_NTHR slot until rollback or the count below. */
     kspinlock_lock(&prp->vec_slock);
     if ((ulong_t) prp->num_active_threads + prp->pending_thread_creates >=
         prp->rlimit_vals_soft[RLIMIT_NTHR]) {
@@ -1282,10 +861,8 @@ int rdecl thread_create(thread_t *act,
     prp->pending_thread_creates++;
     kspinlock_unlock(&prp->vec_slock);
 
-    /* Allocate a thread object. */
-    if (!(thp = object_alloc(prp, &thread_souls))) {
+    if (!(thp = object_alloc(prp, &thread_souls)))
         return thread_create_failed(prp, EAGAIN);
-    }
     thread_recycle_reset(thp);
     thp->process = prp;
     thp->type = TYPE_THREAD;
@@ -1305,41 +882,24 @@ int rdecl thread_create(thread_t *act,
     thp->destroy_claim = 0; /* see banner in objects.h */
     thp->pin_count = 0;
     snap_time(&thp->start_time, 1);
-    /* no need to init thp->timestamp_since_block since we start READY */
 
     if (thread_wait_state_alloc(prp, thp) != ENOERROR) {
         object_free(prp, &thread_souls, thp);
         return thread_create_failed(prp, EAGAIN);
     }
 
-    /* Determine the new thread's address space. Three cases:
-     *   (a) sibling thread (act->process == prp): inherit caller's
-     *       as.  Common case for pthread_create within a process.
-     *   (b) cross-process create into a non-LOADING target: target
-     *       has its own ELF image fully mapped at its low VA; new
-     *       thread runs in target's pgdir.  (Rare in practice;
-     *       mostly only the special cases below trigger cross-
-     *       process creates.)
-     *   (c) cross-process create into a PROC_LOADING target: this is the
-     *       roottask spawn-loader path.  The loader function lives in
-     *       ROOTTASK's text at low VA; the child's pgdir doesn't map
-     *       roottask text there yet, so run the loader thread in CALLER's
-     *       pgdir (roottask) until kext_process_startup promotes it to the
-     *       child's first user thread and switches satp to the child's pgdir.
+    /* Address space: a sibling inherits the creator's; a cross-process create
+     * runs in the target's, except into a PROC_LOADING target (the roottask
+     * spawn loader), whose loader runs roottask text until kext_process_startup
+     * promotes it to the child's first user thread.
      */
     int loader_path = (prp != act->process) &&
                       (prp->flags & RTMUX_FLG_PROC_LOADING) && (act->as_prp);
     if (loader_path) {
-        /* The loader thread runs in the CHILD's pgdir from the start. The
-         * child's pgdir is freshly created by mm_mcreate (kernel L2
-         * + L2[1] syspage); install a view of ROOTTASK's image at L2[3] so the
-         * loader can execute roottask text and reach roottask globals while
-         * also touching the child's mmap'd PT_LOAD buffers — all in one pgdir,
-         * no EFAULT on proc_read.
-         *
-         * kext_process_startup tears down the L2[3] view before the satp-switch
-         * into the child's first U-mode thread, so the user binary runs fully
-         * isolated from roottask.
+        /* The loader runs in the child's pgdir with a view of roottask's image
+         * at L2[3], so it can run roottask text and touch the child's PT_LOAD
+         * buffers in one pgdir. kext_process_startup removes the view before
+         * the child's first U-mode thread runs.
          */
         extern int mm_roottask_view_install(process_t *);
         int rc = mm_roottask_view_install(prp);
@@ -1362,17 +922,13 @@ int rdecl thread_create(thread_t *act,
         }
     }
 
-    /* The new thread inherits its creator's base, or the client's priority when
-     * the creator serves a request. A creator that blocks until the new thread
-     * first runs lends it its own running priority until then. Without the
-     * loan, a creator running above its base (on a notification's or a PI
-     * waiter's loan) would wait on a thread at the base, which on a hart busy
-     * at the creator's priority does not run: roottask's mapped-file cleaner,
-     * run by a notification on a worker of base 1, waited a whole spawn storm
-     * for the spare worker it reserved. The priority is lent, as a notification
-     * lends its own, so the base stays the inherited one for a SchedSet or a
-     * sporadic drop to work on; thread_specret ends the loan once it has woken
-     * the creator.
+    /* Inherit the creator's base, or the client's priority when it serves a
+     * request. A creator that blocks until the thread first runs lends it its
+     * running priority until then: a creator running on a loan would otherwise
+     * wait on a thread at the base, which a hart busy at the creator's priority
+     * does not run. It is a loan, so the base stays the inherited one for
+     * SchedSet or a sporadic drop; thread_specret ends it once it has woken the
+     * creator.
      */
     inherit = thread_inherit_prio(act);
     start = inherit;
@@ -1386,15 +942,9 @@ int rdecl thread_create(thread_t *act,
     }
     thp->policy = act->policy;
 
-    /* Inherit scheduler partition.
-     *
-     * If the creating thread(act) and child thread(thp) are in the same
-     * process, the child inherits both the dynamic partition (->dpp) and the
-     * home partition(->orig_dpp) from the creating thread.
-     *
-     * Otherwise, roottask is creating a thread for another process, so set both
-     * dynamic and home partitions of the child to the default partition of the
-     * parent's process.
+    /* Scheduler partition: a sibling inherits the creator's dynamic and home
+     * partitions; a thread roottask makes for another process gets that
+     * process's default partition for both.
      */
     if (prp == act->process) {
         thp->dpp = act->dpp;
@@ -1406,13 +956,8 @@ int rdecl thread_create(thread_t *act,
 
     thp->sched_flags = 0;
 
-    /* Inherit parent runmask */
     thp->runmask = thp->default_runmask = act->default_runmask;
 
-    /* Add a new schedinfo.ss_info object for every thread we create, even if it
-     * isn't needed (delete later). We are temporarily inheriting the priority,
-     * so it only makes sense.
-     */
     if (IS_SCHED_SS(thp)) {
         if (!(thp->schedinfo.ss_info = object_alloc(prp, &ssinfo_souls))) {
             (void) thread_set_as_prp(thp, NULL);
@@ -1431,10 +976,8 @@ int rdecl thread_create(thread_t *act,
             act->schedinfo.ss_info->low_priority;
         thp->schedinfo.ss_info->replenishment.thp = thp;
 
-        /* Ensure that we have enough information set-up to allow us to run with
-         * a valid sporadic configuration (ie non-zero execution budget, snapped
-         * activation time) Leaving the other fields (repl_count, consumed) as 0
-         * is fine
+        /* A valid sporadic configuration needs a non-zero budget and a snapped
+         * activation time; repl_count and consumed may stay 0.
          */
         snap_time(&thp->schedinfo.ss_info->activation_time, 0);
         thp->schedinfo.ss_info->curr_budget =
@@ -1443,34 +986,26 @@ int rdecl thread_create(thread_t *act,
         RR_RESET_TICK(thp);
     }
 
-    /* Add the object to the process thread vector.
-     *
-     * vector_add/vector_rem mutate prp->threads' intrusive free list —
-     * concurrent callers across CPUs corrupt it (check_vec catches this at
-     * vector.c:35). Per-process vec_slock serializes this region. The same lock
-     * is taken by the matching vector_rem in thread_destroy below, and by the
-     * iteration walks in kext_process_shutdown / *_destroyall. A full vector is
-     * grown with the lock dropped (vector_grow) and the add made again.
+    /* vec_slock serializes every vector_add/vector_rem on prp->threads (the
+     * vector_rem in thread_destroy, the walks in kext_process_shutdown and
+     * *_destroyall). A full vector is grown with the lock dropped and the add
+     * retried.
      */
 retry_add:
     kspinlock_lock(&prp->vec_slock);
 
-    /* A process whose exit has begun gets no new thread: the exit's destroy
-     * pass may have walked the vector already, and a thread added after it
-     * would start, and run, in an address space the exit then frees. The exit
-     * marks the process under this lock, so a thread added before the mark is
-     * seen by the pass.
+    /* No new thread once exit has begun: the exit's destroy pass may already
+     * have walked the vector, and a later thread would run in an address space
+     * the exit frees. The exit marks the process under this lock.
      *
-     * An exec under way refuses the same way: EXEC_BEGIN marks the process
-     * (exec_thp) under this lock and then destroys every other thread, and the
-     * commit needs the caller to be the only thread left. The mark is cleared
-     * under this lock when the new image is committed, when the exec is given
-     * up in its begin step, or when the caller dies; the exec caller itself is
-     * held in roottask's reply until then and creates nothing.
+     * An exec under way refuses too: EXEC_BEGIN sets exec_thp under this lock
+     * and destroys every other thread, and the commit needs the caller alone.
+     * The mark is cleared under this lock at commit, on a begin-step failure,
+     * or when the caller dies; the caller creates nothing meanwhile.
      *
-     * A thread that is added is CREATING until it is readied below:
-     * thread_destroy only flags it to kill itself once it runs, and an exit's
-     * destroy pass leaves it alone and asks to be made again.
+     * An added thread stays CREATING until readied below: thread_destroy only
+     * flags it to kill itself once it runs, and an exit's destroy pass leaves
+     * it and asks to be made again.
      */
     if ((prp->flags & (RTMUX_FLG_PROC_TERMING | RTMUX_FLG_PROC_DESTROYALL)) ||
         prp->exec_thp) {
@@ -1478,11 +1013,9 @@ retry_add:
     } else {
         ITF_SET(thp, RTMUX_ITF_CREATING);
 
-        /* Published with lookups invalid: the slot is stored with its flag
-         * already set, so a lockless vector_lookup on another hart never
-         * resolves the thread before it is set up and readied. Under vec_slock,
-         * as a mark set beside the lock can be lost to a grow that copies the
-         * slot array.
+        /* Publish with lookups already invalid, so a lockless vector_lookup
+         * never resolves the thread before it is readied. Under vec_slock: a
+         * mark set outside it can be lost to a grow that copies the slot array.
          */
         tid = vector_add(&prp->threads, VECOR(thp, 2), 0);
     }
@@ -1493,9 +1026,7 @@ retry_add:
     if (tid == -1 && vector_grow(&prp->threads, 0, &prp->vec_slock) == 0)
         goto retry_add;
     if (tid < 0) {
-        /* Never published, so no reader can hold the sporadic state: free it
-         * here, or a refused or failed create leaks it.
-         */
+        /* Never published, so free the sporadic state here or it leaks. */
         if (IS_SCHED_SS(thp) && thp->schedinfo.ss_info) {
             object_free(prp, &ssinfo_souls, thp->schedinfo.ss_info);
             thp->schedinfo.ss_info = NULL;
@@ -1504,34 +1035,25 @@ retry_add:
         thread_wait_state_free(thp);
         object_free(prp, &thread_souls, thp);
 
-        /* pthread_create in a process whose exit has begun gets EAGAIN, the
-         * code POSIX gives it for a thread that cannot be made; a creator in
-         * another process (roottask) is told the target is gone.
+        /* EAGAIN as POSIX gives pthread_create in an exiting process; a creator
+         * in another process (roottask) is told the target is gone.
          */
         return thread_create_failed(
             prp, (tid == -2 && act->process != prp) ? ESRCH : EAGAIN);
     }
     thp->tid = (uint32_t) tid; /* always >= 0 after vector_add succeeds */
 
-    /* From here the thread is published but has not run yet; debug-inject can
-     * hold this window open for a kill to land in (STALL_THREAD_CREATE).
-     */
+    /* Published, not yet run: STALL_THREAD_CREATE can hold this window. */
     inject_thread_create_published(prp);
 
-
-    /* Give the vendor extension a chance to take first dibs */
     if (kcall_op_thread_create_hook) {
         int r = kcall_op_thread_create_hook(act, prp, evp, thread_create_flags,
                                             thp);
         if (r != EOK) {
-            /* Unlike the rollback paths above, thp is already published in
-             * prp->threads (vector_add above), so it is a live target: remove
-             * the slot under vec_slock before freeing, or a later tid lookup
-             * would resolve to the recycled soul. The thread never ran, so no
-             * hart holds it active, but a concurrent reader may have looked it
-             * up before the vector_rem: drain in-flight readers and wait out
-             * any pin before thread_soul_free (revoke then free), the same
-             * lifetime barrier the true reaps use minus the active-hart wait.
+            /* thp is already published, so unlike the rollbacks above remove
+             * its slot under vec_slock, then drain readers that looked it up
+             * and wait out pins before thread_soul_free. It never ran, so no
+             * active-hart wait is needed.
              */
             kspinlock_lock(&prp->vec_slock);
             (void) vector_rem(&prp->threads, (unsigned) tid);
@@ -1550,7 +1072,6 @@ retry_add:
             return thread_create_failed(prp, r);
         }
     }
-    /* Figure out the default aligment */
     if (prp != act->process) {
         align = kopt.align_fault;
     } else if (act->flags & RTMUX_FLG_THR_ALIGN_FAULT) {
@@ -1560,18 +1081,12 @@ retry_add:
     }
     cpu_thread_init(act, thp, align);
 
-    /* U-mode entry decision. cpu_thread_init() defaults to S-mode (SPP=1);
-     * clear SPP for user processes so sret drops to U-mode.
-     *
-     * The gate is PROC_LOADING, not PROC_RING0: roottask threads (which keep
-     * PROC_RING0 for syscall_priv capability) still run in U-mode. A
-     * still-loading process's threads stay S-mode unless they take the loader
-     * path — that loader runs in the CALLER's pgdir (roottask, low VA, PTE_U=1)
-     * so it MUST be U-mode, since an S-mode fetch from a PTE_U=1 page is
-     * illegal regardless of SUM. kext_process_startup later re-applies
-     * cpu_thread_enter_umode on the same thread with the child's entry-point
-     * PC; subsequent pthread_create'd threads of a loaded process fall through
-     * here too.
+    /* cpu_thread_init defaults to S-mode; clear SPP for U-mode entry. The gate
+     * is PROC_LOADING, not PROC_RING0: roottask threads run in U-mode too. A
+     * loading process's threads stay S-mode except the loader, which runs
+     * roottask's PTE_U=1 text and so must be U-mode (an S-mode fetch from a
+     * PTE_U page is illegal regardless of SUM). kext_process_startup re-applies
+     * cpu_thread_enter_umode with the child's entry point.
      */
     if (!(prp->flags & RTMUX_FLG_PROC_LOADING) || loader_path) {
         cpu_thread_enter_umode(thp);
@@ -1590,17 +1105,14 @@ retry_add:
     SETKIP_FUNC(thp, evp->sigev_notify_function);
     thp->args.wa.arg = evp->sigev_value.sival_ptr;
 
-    /* We cannot initalize the thread private data at this time because we may
-     * not have addressability to it. We set a flag which will initalize it when
-     * it runs for the first time (its birth cry).
+    /* Thread-private data may not be addressable yet: WAAA sets it up when the
+     * thread first runs.
      */
     atomic_or(&thp->flags, RTMUX_FLG_THR_WAAA | RTMUX_FLG_THR_DETACHED);
 
     if (prp->num_active_threads == 0) {
-        /* The default termination priority is the one the first thread
-         * inherits, the spawner's. Not act->priority, which includes any loan
-         * the creator holds and, for a roottask worker, is never below the
-         * worker's own base.
+        /* Default termination priority: the inherited one (the spawner's), not
+         * act->priority, which includes any loan the creator holds.
          */
         prp->terming_priority = (uint8_t) inherit;
         prp->process_priority = 0; /* Set later on in the specret */
@@ -1611,9 +1123,8 @@ retry_add:
      */
     kspinlock_lock(&prp->vec_slock);
 
-    /* The image's default exit function (thread_exitfunc), set past the last
-     * rollback: only one a thread of the process names for its own thread, as a
-     * creator in another process names an address of its own image.
+    /* The image's default exit function, set past the last rollback and only by
+     * a thread of the process (another creator names its own image).
      */
     if (kattr && kattr->exitfunc && act->process == prp &&
         !prp->thread_exitfunc)
@@ -1627,28 +1138,24 @@ retry_add:
 
     _TRACE_TH_EMIT_CREATE(thp);
 
-    /* Pinned until the CREATING mark is off. Once readied the thread may run,
-     * exit and be reaped on another hart before this call goes on, and this
-     * hart may already have reported the quiescent state that reap waits for
-     * (block_and_ready can switch); the reap waits for the pin too.
+    /* Pinned until CREATING is off: once readied the thread may be reaped on
+     * another hart after this hart has reported the quiescent state that reap
+     * waits for (block_and_ready can switch); the reap waits for the pin too.
      */
     if (tthread_pin(thp) != EOK)
         crash();
     if (thread_create_flags & THREAD_CREATE_BLOCK_FLAG) {
-        /* If the parent needs to know if the create succeeded, we block it. Set
-         * join and blocked_on BEFORE block_and_ready — on single CPU,
-         * block_and_ready immediately switches to thp, which checks thp->join
-         * during WAAA to wake the parent.
+        /* Set join and blocked_on before block_and_ready, which may switch to
+         * thp at once; its WAAA reads thp->join to wake the creator.
          */
         act->blocked_on = thp;
         SETKSTATUS(act, tid + 1);
         thp->join = act;
         act->debug_join_tid = (pthread_t) (thp->tid + 1);
 
-        /* Released: a force_ready that reads the wait (a kill) reads blocked_on
-         * after it, behind a fence, and must find this create's thread there.
-         * Seen without it, the creator was readied with no claim on the link,
-         * and then again by the new thread as it started: queued twice.
+        /* Released: a kill's force_ready reads blocked_on after the wait,
+         * behind a fence, and must find this thread there, or the creator is
+         * readied by both it and the new thread: queued twice.
          */
         __atomic_store_n(&act->state, STATE_WAITTHREAD, __ATOMIC_RELEASE);
         _TRACE_TH_EMIT_STATE(act, WAITTHREAD);
@@ -1658,9 +1165,8 @@ retry_add:
     }
 
     /* An exit that found no heir before this thread was counted cleared
-     * valid_thp; elect this one now it is readied. The pin keeps it, and a
-     * thread exiting is STATE_DEAD before it takes vec_slock, so one seen live
-     * here hands valid_thp on again when it exits.
+     * valid_thp: elect this one. An exiting thread is STATE_DEAD before it
+     * takes vec_slock, so one seen live here hands valid_thp on when it exits.
      */
     kspinlock_lock(&prp->vec_slock);
     if (!prp->valid_thp && thread_state_load_acquire(thp) != STATE_DEAD)
@@ -1674,9 +1180,9 @@ retry_add:
     return ENOERROR;
 }
 
-/* Drop every hart's claim on thp's live FP registers (arch/riscv/exit.c lets
- * only the recorded owner resume with FP on). A compare-exchange per hart, so a
- * hart that has since loaded another thread's registers is never clobbered.
+/* Drop every hart's claim on thp's live FP registers (only the recorded owner
+ * resumes with FP on), by compare-exchange so a hart that has since loaded
+ * another thread's registers is never clobbered.
  */
 void fpu_drop_claims(thread_t *thp)
 {
@@ -1693,21 +1199,14 @@ void fpu_drop_claims(thread_t *thp)
 }
 
 /* Whether thp may take over what the exiting thread dying held for the process:
- * valid_thp, a process timer (thread_exit_handover) or a process-wide interrupt
- * attachment (interrupt_heir_locked). thp is a published entry of the process's
- * thread vector other than dying that is either not STATE_DEAD, so it has been
- * readied, or one thread_create has counted and not yet readied
- * (RTMUX_ITF_COUNTED), which is past the create's last rollback; neither can
- * still fail to be made. A thread that has run, or that exits, has the mark
- * cleared under vec_slock, and an exiting thread is STATE_DEAD before it takes
- * that lock for its own hand-overs, so a thread seen eligible here, under that
- * lock, makes its own hand-overs after this one and passes on what it takes. An
- * interrupt that reaches a counted thread before it first waits is kept
- * pending, as for any IST that is not waiting. The caller holds the process's
- * vec_slock. Parameters:
- *   thp   : a published entry of the process's thread vector
- *   dying : the exiting thread
- * Return value: true when thp may take it.
+ * valid_thp, a process timer or a process-wide interrupt attachment. thp is a
+ * published thread other than dying that is either not STATE_DEAD (readied) or
+ * COUNTED and not yet readied, past the create's last rollback; neither can
+ * fail to be made. A thread that runs or exits loses COUNTED under vec_slock,
+ * and an exiting thread is STATE_DEAD before it takes that lock for its own
+ * hand-overs, so an heir seen here passes on what it takes. An interrupt
+ * reaching a counted thread before it first waits stays pending. Caller holds
+ * vec_slock.
  */
 bool rdecl thread_heir_ok(const thread_t *thp, const thread_t *dying)
 {
@@ -1717,26 +1216,20 @@ bool rdecl thread_heir_ok(const thread_t *thp, const thread_t *dying)
              RTMUX_ITF_COUNTED));
 }
 
-/* Take an exiting thread out of lookups and out of its process's active count,
- * and hand on what it held for the process: valid_thp and its timers.
- * thread_destroy runs it for a thread it tears down, and an exit's second pass
- * for each thread it stamps dead, which thread_destroy then only reaps.
+/* Take an exiting (STATE_DEAD) thread out of lookups and its process's active
+ * count, and hand on valid_thp and its timers. thread_destroy runs it for a
+ * thread it tears down, and an exit's second pass for each thread it stamps.
  *
- * The slot mark and the valid_thp election are made under vec_slock. A grow of
- * the vector copies the slot array under it, so a flag set beside the lock can
- * land in the old copy and be lost. And two threads exiting at once each hand
- * valid_thp on here: an exiting thread is STATE_DEAD before it gets here and
- * loses RTMUX_ITF_COUNTED under the lock, so a thread picked under the lock
- * hands valid_thp on again when it exits itself. After the election, the wheel
- * lock orders the target-count check against a sibling passing a timer to the
- * elected heir. The final exit scans even for timers a sibling holds.
+ * The slot mark and the valid_thp election are made under vec_slock: a vector
+ * grow copies the slot array under it, so a flag set outside can be lost. Two
+ * threads exiting at once each hand valid_thp on here; each is STATE_DEAD and
+ * loses COUNTED under the lock first, so an heir picked here hands it on again
+ * when it exits. The wheel lock then orders the target-count check against a
+ * sibling passing a timer to the heir. The final exit scans even for timers a
+ * sibling holds.
  *
- * Atomic decrement: two threads of this process can get here on different harts
- * (destroy_claim serializes per thread, not per process). This is NOT the "last
- * thread out" signal; that is the empty-thread-vector check at thread_destroy's
- * vector_rem, which every reap passes through. Parameters:
- *   prp : the thread's process
- *   thp : the exiting thread, STATE_DEAD
+ * The decrement is atomic as two threads of prp can exit on different harts. It
+ * is not the last-thread-out signal; see thread_destroy's vector_rem.
  */
 void rdecl thread_exit_handover(process_t *prp, thread_t *thp)
 {
@@ -1803,19 +1296,13 @@ void rdecl thread_exit_handover(process_t *prp, thread_t *thp)
     inject_exit_handed_over(prp, thp);
 }
 
-/* The last-thread notification: tell roottask that prp has no thread left, so
- * that it frees the process's resources and answers its parent's wait. This is
- * the sole trigger for that cleanup, for a normal exit and an abnormal death
- * alike: proc_exit only marks TERMING and steers the threads to self-reap, and
- * the single cleanup path in proc_terminate then frees channels, timers, fds,
- * memory and the soul and notifies the parent, by causality once every thread
- * is gone.
+/* Tell roottask that prp has no thread left, so proc_terminate frees the
+ * process and answers its parent's wait. This is the only trigger for that
+ * cleanup, for exit and abnormal death alike (proc_exit only marks TERMING).
  *
- * It goes straight into roottask's process channel
- * (sigevent_notification_roottask_reserved), not through sigevent_proc, which
- * resolves ROOTTASK_COID through kernel_threads_prp->chancons[0] and fails. The
- * notice draws on the soul the process has held since it was created
- * (kext_process_create), so it cannot fail for want of one.
+ * Sent straight to roottask's process channel: sigevent_proc resolves
+ * ROOTTASK_COID through kernel_threads_prp->chancons[0] and fails. It uses the
+ * soul reserved at kext_process_create, so it cannot fail for want of one.
  */
 static void thread_notify_last_out(process_t *prp)
 {
@@ -1828,9 +1315,7 @@ static void thread_notify_last_out(process_t *prp)
         ev.sigev_code, (unsigned) ev.sigev_priority,
         (uintptr_t) ev.sigev_value.sival_int);
 
-    /* Losing this leaves the process with no threads and nobody to free it, and
-     * its parent's wait unanswered: say so.
-     */
+    /* Say so: nobody frees the process now, and its parent waits for ever. */
     if (nrc != EOK)
         kprintf(
             "thread_destroy: pid %d: last-thread notification failed (%d)\n",
@@ -1844,9 +1329,8 @@ static void thread_reap_done(process_t *prp)
 {
     bool notify = false;
 
-    /* Serialize the zero-count decision with vector removal and enrollment.
-     * Otherwise a new last reap can set reap_last_out after this reap drops the
-     * count to zero but before it reads the flag, causing an early notice.
+    /* Under vec_slock, or a new last reap can set reap_last_out between this
+     * reap's decrement to zero and its read of the flag: an early notice.
      */
     kspinlock_lock(&prp->vec_slock);
     if (--prp->reap_inflight == 0 && prp->reap_last_out) {
@@ -1858,10 +1342,9 @@ static void thread_reap_done(process_t *prp)
         thread_notify_last_out(prp);
 }
 
-/* The rest of a reap once its grace period has passed: no kernel reader that
- * found thp before it left the thread vector is left. Wait out its pins and any
- * hart that still names it current (the self-reaping hart until its kernel_exit
- * moves on), then free it.
+/* The rest of a reap once its grace period has passed, so no kernel reader that
+ * found thp in the thread vector is left. Wait out its pins and any hart that
+ * still names it current (a self-reaping hart until kernel_exit), then free.
  */
 static void thread_reap_finish(process_t *prp, thread_t *thp)
 {
@@ -1872,16 +1355,13 @@ static void thread_reap_finish(process_t *prp, thread_t *thp)
     thread_reap_done(prp);
 }
 
-/* How long thread_destroy waits for its grace period before it leaves the rest
- * of the reap to thread_reap_poll. A hart outside any kernel call is quiescent
- * at once, so a grace period that takes longer means one held in a long kernel
- * call.
+/* How long thread_destroy waits for its grace period before deferring the rest
+ * to thread_reap_poll; a longer one means a hart held in a long kernel call.
  */
 #define THREAD_REAP_WAIT_NS 1000000ULL
 
-/* Reaps whose grace period outlasted thread_destroy's wait, newest first. A
- * push races only another push or the poll's take, which takes the list whole,
- * so no lock is needed.
+/* Reaps whose grace period outlasted thread_destroy's wait, newest first.
+ * Lock-free: a push races only another push or the poll's whole-list take.
  */
 thread_t *thread_reap_list;
 
@@ -1907,11 +1387,10 @@ static void thread_reap_queue(thread_t *thp, const struct rcu_sched_grace *gp)
     thread_reap_push(thp, thp);
 }
 
-/* Do not spin in an idle poll with interrupts masked. Once the grace period has
- * passed no new lookup can acquire a pin; an existing pin or active hart can
- * instead be checked on the next poll. A priority settle queued for thp is
- * withdrawn first: one that ran later could pin thp after this check, and
- * thread_reap_finish would then wait for that pin.
+/* Never spin in an idle poll with interrupts masked: past the grace period no
+ * new lookup can pin thp, so a pin or active hart is checked again next poll. A
+ * queued priority settle is withdrawn first, as one run later could pin thp
+ * after this check and thread_reap_finish would wait for that pin.
  */
 static bool thread_reap_ready(thread_t *thp)
 {
@@ -1933,9 +1412,8 @@ static bool thread_reap_ready(thread_t *thp)
     return !active;
 }
 
-/* Reaps one poll finishes at most. The idle loop polls with interrupts masked,
- * and a long grace period can leave many reaps ready at once: the rest wait for
- * the next poll, here or at another hart's kernel_exit.
+/* Reaps one poll finishes at most, as the idle loop polls with interrupts
+ * masked; the rest wait for the next poll, here or at a hart's kernel_exit.
  */
 #define THREAD_REAP_BATCH 8
 
@@ -1970,17 +1448,18 @@ void thread_reap_poll(void)
         thread_reap_push(keep, keep_last);
 }
 
-/* Destroy a thread.
- *
- * Atomically claims the thread, defers destruction of a victim still running a
- * kcall on another hart, then tears it down: removes it from the run queues,
- * releases its FPU/timer/stack/interrupt/mutex resources, retargets valid_thp,
- * wakes any joiner, RCU-drains and frees the soul, and notifications roottask
- * if it was the process's last active thread.
- *
- * By design this is called by a thread in the same process as the one being
- * destroyed — possibly the thread destroying itself. Parameters:
- *   thp : thread to destroy
+/* Drop every hart's claim on thp's FP area and free it. */
+static void thread_fpu_free(thread_t *thp)
+{
+    FPU_REGISTERS *fpudata = FPUDATA_PTR(thp->fpudata);
+
+    fpu_drop_claims(thp);
+    atomic_order(thp->fpudata = NULL);
+    object_free(NULL, &fpu_souls, fpudata);
+}
+
+/* Destroy a thread. Called by a thread of the same process, possibly thp
+ * itself. A thread that cannot be freed on this hart is steered to self-reap.
  */
 void rdecl thread_destroy(thread_t *thp)
 {
@@ -2010,14 +1489,10 @@ void rdecl thread_destroy(thread_t *thp)
     bool stats_have = false;
     struct rcu_sched_busy stats_busy;
 
-    /* Is this a self-reap? thp is this hart's active thread, here via its own
-     * KILLSELF specret. A self-reap is the UNIQUE freer of thp (the quiescence
-     * gate below guarantees no remote hart ever frees a thread that is some
-     * hart's active) AND it is running NOW — so it must be NON-ABORTABLE: it
-     * cannot bail back to U-mode, or the thread resumes user execution at
-     * whatever pc it had (pc=0 for a not-yet-started main thread → the rc12
-     * ip=0 FAULT). Compute it before the claim so the claim acquisition can
-     * wait rather than bail for the self path.
+    /* A self-reap (thp is this hart's active thread, via its KILLSELF specret)
+     * is thp's only freer and is running now, so it must not bail back to
+     * U-mode: the thread would resume at its old pc (0 for a main thread not
+     * yet started). Known before the claim, so a self-reap waits for it.
      */
     int self_reap = (thp == get_active_thread(get_cpunum()));
 
@@ -2031,18 +1506,11 @@ void rdecl thread_destroy(thread_t *thp)
 
     THR_EV(thp);
 
-    /* Destroy-claim — see banner on thread_t::destroy_claim in objects.h.
-     * Atomically claim destruction of this thread.
-     *
-     * A REQUEST caller (remote/blocked path) that loses the CAS bails: the
-     * current holder is already steering thp toward its self-reap.
-     *
-     * A SELF-REAP must NOT bail. A losing CAS here means a remote
-     * thread_destroy holds the claim transiently while it sets KILLSELF and
-     * sends an IPI/force_ready (the quiescence gate's steer branch) — it will
-     * release shortly and it will NOT free us (only we can, from our own hart).
-     * So wait for the claim and proceed; aborting would send this running
-     * thread back to U-mode undescheduled.
+    /* Destroy claim (see thread_t::destroy_claim in objects.h). A request
+     * caller that loses the CAS bails: the holder is already steering thp to
+     * its self-reap. A self-reap waits instead: the holder is a remote destroy
+     * setting KILLSELF and kicking thp, which releases shortly and never frees
+     * a thread active on another hart.
      */
     {
         unsigned reserved = THREAD_DESTROY_CLAIM_RESERVED_BASE + get_cpunum();
@@ -2065,7 +1533,7 @@ void rdecl thread_destroy(thread_t *thp)
                     crash();
                 }
                 expected = 0;
-                thread_cpu_relax();
+                cpu_relax();
             }
         }
     }
@@ -2074,35 +1542,26 @@ void rdecl thread_destroy(thread_t *thp)
     if (stats_enabled)
         destroy_entry_cycles = cpu_clock_ticks();
 
-    /* Quiescence gate (rc12 — pure self-reap model). The teardown below, and in
-     * particular the object_free at the end, may run ONLY when thp is
-     * quiescable on THIS hart:
+    /* Quiescence gate. The teardown, and the object_free at its end, may run
+     * only when thp is quiescable on this hart:
      *
-     *   - it is this hart's active thread (a self-reap): unready->block
-     *     below moves pc_curthread off it before the free, and a runqueue
-     *     entry is removed by exactly one LINK3_REM under one dpp->lock, so
-     *     no other hart can simultaneously own it; OR
-     *   - it is an already-quiesced STATE_DEAD zombie: off every dispatch
-     *     queue, named by no hart's pc_curthread (it ran this same path on
-     *     its own hart when it exited, stopping at the zombie gate below).
+     *   - it is this hart's active thread (a self-reap): unready->block moves
+     *     pc_curthread off it before the free, and one LINK3_REM under one
+     *     dpp->lock removes any runqueue entry; or
+     *   - it is a STATE_DEAD zombie, already off every queue and named by no
+     *     hart's pc_curthread.
      *
-     * For ANY other thp — running on a remote hart, ready, or blocked — we must
-     * NOT free it here. A remote select_thread could install it as pc_curthread
-     * between our checks and the free; that is the freed-active use-after-free.
-     * Instead flag KILLSELF so it self-destructs on its own hart when it next
-     * runs, steer it toward being dispatched, release the claim, and return.
-     * This single rule replaces the old G1 (remote pc_curthread + in_kcall>0)
-     * and G2 (STATE_RUNNING && !local) deferrals, both of which read
-     * pc_curthread/state UNLOCKED and so could not close the TOCTOU.
+     * Any other thp (running remotely, ready or blocked) must not be freed
+     * here: a remote select_thread could make it pc_curthread before the free.
+     * Flag KILLSELF, steer it to be dispatched, release the claim and return;
+     * it self-destructs on its own hart.
      */
     {
         unsigned self = get_cpunum();
 
-        /* A thread thread_create has added but not yet readied (CREATING) is
-         * STATE_DEAD without being a zombie, and its creator is still setting
-         * it up: leave it to kill itself once it runs, like a blocked thread.
-         * Read before the state: the creator readies the thread before it
-         * clears the mark, so a clear mark is followed by a readied state.
+        /* A CREATING thread is STATE_DEAD but no zombie, and its creator is
+         * still setting it up: leave it to kill itself once it runs. Read
+         * before the state: the creator readies it before clearing the mark.
          */
         bool creating = !self_reap && (__atomic_load_n(&thp->internal_flags,
                                                        __ATOMIC_ACQUIRE) &
@@ -2121,7 +1580,7 @@ void rdecl thread_destroy(thread_t *thp)
                 crash();
             }
             SENDIPI((unsigned) active_hart, IPI_RESCHED);
-            thread_cpu_relax();
+            cpu_relax();
             active_hart = thread_active_hart(thp);
             active_remote = active_hart >= 0 && active_hart != (int) self;
             state = thread_state_load_acquire(thp);
@@ -2132,10 +1591,9 @@ void rdecl thread_destroy(thread_t *thp)
             atomic_or(&thp->flags,
                       (RTMUX_FLG_THR_KILLSELF | RTMUX_FLG_THR_ONLYME));
 
-            /* Look again now that KILLSELF is published. A thread seen running
-             * above may have blocked since, and an IPI does not wake it. One
-             * still running here finds the flag itself: at its return to user
-             * mode, or in thread_block_recheck if it blocks first.
+            /* Look again now KILLSELF is published: a thread seen running may
+             * have blocked since, and an IPI does not wake it. One still
+             * running finds the flag itself (user return or block recheck).
              */
             cpu_smp_mb();
             active_hart = thread_active_hart(thp);
@@ -2145,11 +1603,9 @@ void rdecl thread_destroy(thread_t *thp)
             } else if (state == STATE_RUNNING) {
                 SENDIPI(thp->runcpu, IPI_RESCHED);
             } else if (state != STATE_DEAD) {
-                /* Blocked or ready: get it onto a run queue so it is dispatched
-                 * and self-reaps. force_ready returns 0 for states another
-                 * mechanism will ready (WAITPAGE/STACK, REPLY/SEND mid-xfer) —
-                 * that is fine: the pager / xfer completion readies it, and the
-                 * KILLSELF flag makes it self-reap then.
+                /* Blocked or ready: queue it so it runs and self-reaps. A 0
+                 * from force_ready (WAITPAGE/STACK, REPLY/SEND mid-xfer) is
+                 * fine: whatever readies it later finds KILLSELF.
                  */
                 force_ready(thp, _FORCE_KILL_SELF);
             }
@@ -2162,11 +1618,9 @@ void rdecl thread_destroy(thread_t *thp)
     if (thread_state_load_acquire(thp) != STATE_DEAD) {
         /* Remove thread from any queues. */
         if (!force_ready(thp, _FORCE_KILL_SELF)) {
-            /* Couldn't kill this thread right now, do it later. A self-reap
-             * came here from its KILLSELF special return, which cleared the
-             * flag: set it again, or the thread goes back to user mode alive,
-             * in a process whose exit may already have freed its address space,
-             * and runs (or faults) there for ever.
+            /* Retry later. A self-reap came from its KILLSELF specret, which
+             * cleared the flag: set it again, or the thread returns to user
+             * mode alive in a process whose address space may be gone.
              */
             if (self_reap)
                 atomic_or(&thp->flags,
@@ -2177,12 +1631,9 @@ void rdecl thread_destroy(thread_t *thp)
 
         /* Remove any fpu buffer before the thread becomes dead */
         if (thp->fpudata) {
-            FPU_REGISTERS *fpudata = FPUDATA_PTR(thp->fpudata);
-
             if (FPUDATA_INUSE(thp->fpudata)) {
                 if (FPUDATA_CPU(thp->fpudata) != get_cpunum()) {
-                    /* Context still in use on another CPU; need to flush it out
-                     */
+                    /* Live on another CPU: flush it out first. */
                     atomic_or(&thp->flags,
                               (RTMUX_FLG_THR_KILLSELF | RTMUX_FLG_THR_ONLYME));
                     SENDIPI(FPUDATA_CPU(thp->fpudata), IPI_CONTEXT_SAVE);
@@ -2191,9 +1642,7 @@ void rdecl thread_destroy(thread_t *thp)
                 }
             }
 
-            fpu_drop_claims(thp);
-            atomic_order(thp->fpudata = NULL);
-            object_free(NULL, &fpu_souls, fpudata);
+            thread_fpu_free(thp);
         }
 
         if (thp->flags & RTMUX_FLG_THR_RCVINFO) {
@@ -2209,25 +1658,17 @@ void rdecl thread_destroy(thread_t *thp)
             thp->timeout = NULL;
         }
 
-
-        /* Now remove thread from the ready queue. Call unready() instead of
-         * block() the thread may not be active.
-         */
+        /* unready, not block: thp may not be active. */
         unready(thp, STATE_DEAD);
 
-
-        /* The thread is definitely no longer in actives[]. */
-
-        /* Give the vendor extension a chance to take first dibs */
         if (kcall_op_thread_destroy_hook) {
             kcall_op_thread_destroy_hook(thp);
         }
 
         sync_thread_cleanup(thp);
 
-        /* clear client field */
+        /* Clear the client's link back to this server. */
         if (thp->client != 0) {
-            /* need to clear client's server field */
             thp->client->args.ms.server = 0;
             thp->client = 0;
         }
@@ -2236,19 +1677,15 @@ void rdecl thread_destroy(thread_t *thp)
         if (thp->flags & RTMUX_FLG_THR_ALLOCED_STACK) {
             if (prp->flags &
                 (RTMUX_FLG_PROC_TERMING | RTMUX_FLG_PROC_DESTROYALL)) {
-                /* Process teardown unmaps the whole address space after the
-                 * last thread is gone. Do not park exiting threads in
-                 * STATE_STACK waiting for per-thread stack munmap, or the
-                 * last-thread notification can be lost and the parent waitpid()
-                 * stays blocked.
+                /* Teardown unmaps the whole address space; parking in
+                 * STATE_STACK for a per-thread munmap can lose the last-thread
+                 * notification and leave the parent's waitpid blocked.
                  */
                 atomic_clr(&thp->flags, RTMUX_FLG_THR_ALLOCED_STACK);
             } else if (prp->pid != ROOTTASK_PID &&
                        proc_hooks->proc_stack_code) {
                 if (thp->state != STATE_STACK) {
-                    /* Must do modification of user address spaces at process
-                     * time
-                     */
+                    /* User address spaces are changed at process time. */
                     thp->state = STATE_STACK;
 
                     _TRACE_TH_EMIT_STATE(thp, STACK);
@@ -2257,18 +1694,11 @@ void rdecl thread_destroy(thread_t *thp)
                     atomic_clr(&thp->flags, (RTMUX_FLG_THR_TO_BE_STOPPED |
                                              RTMUX_FLG_THR_WAAA));
 
-                    /* Direct notification — see banner of
-                     * sigevent_notification_roottask() in kernel/ipc/event.c.
-                     * The sigevent_proc → ROOTTASK_COID route goes through the
-                     * unwired kernel_threads_prp->chancons[0] and returns
-                     * ESRCH.
-                     */
+                    /* See sigevent_notification_roottask() (ipc/event.c). */
                     if (sigevent_notification_roottask(
                             proc_hooks->proc_stack_code, thp->priority,
                             (uintptr_t) SYNC_OWNER(thp))) {
-                        /* Very bad; we are out of notifications... This means
-                         * there's absolutely no memory left in the system.
-                         */
+                        /* Out of notifications: no memory left at all. */
                         CRASHCHECK(1);
                     }
                 }
@@ -2286,12 +1716,10 @@ void rdecl thread_destroy(thread_t *thp)
             sched_ss_cleanup(thp);
         }
 
-        /* Release any attached interrupts: the process's own list, not the
-         * global interrupt_vector. The timers are handed over by now; a detach
-         * that released or moved an entry has drained the handlers on every
-         * hart after both, so only one that changed nothing leaves the flush
-         * below, which waits out a timer or interrupt handler still pointing at
-         * this thread, to do.
+        /* Release attached interrupts (the process's own list). With the timers
+         * handed over, a detach that released or moved an entry has drained
+         * handlers on every hart; otherwise flush to wait out a timer or
+         * interrupt handler still pointing at this thread.
          */
         bool drained = false;
 
@@ -2323,15 +1751,13 @@ void rdecl thread_destroy(thread_t *thp)
         (prp->threads.nentries - 1 != prp->threads.nfree)) {
         kspinlock_unlock(&prp->vec_slock);
 
-        /* Release the destroy claim: the thread is now a zombie, and the
-         * eventual pthread_join (or process exit) will re-enter thread_destroy
-         * to finish the teardown. The next entry must be able to acquire.
+        /* Now a zombie: release the claim so the pthread_join (or process exit)
+         * that re-enters thread_destroy can take it.
          */
         __atomic_store_n(&thp->destroy_claim, 0, __ATOMIC_RELEASE);
         return;
     }
     kspinlock_unlock(&prp->vec_slock);
-
 
     /* Wakeup any thread waiting to join on me. */
     if (jthp) {
@@ -2369,26 +1795,15 @@ void rdecl thread_destroy(thread_t *thp)
         tthread_unpin(jthp);
     }
 
-    /* A thread that exited on its own was already STATE_DEAD when it reached
-     * the cleanup above, so its FP save area can still be here. The thread is
-     * no longer running anywhere, so drop every hart's claim on its live
-     * registers (a compare-exchange: never clobber a hart that has since loaded
-     * another thread) and free the area.
+    /* A thread that exited on its own skipped the cleanup above (already
+     * STATE_DEAD), so its FP area may remain: drop the claims and free it.
      */
-    if (thp->fpudata) {
-        FPU_REGISTERS *fpudata = FPUDATA_PTR(thp->fpudata);
+    if (thp->fpudata)
+        thread_fpu_free(thp);
 
-        fpu_drop_claims(thp);
-        atomic_order(thp->fpudata = NULL);
-        object_free(NULL, &fpu_souls, fpudata);
-    }
-
-    /* Likewise its timeout timer. A thread already STATE_DEAD here (process
-     * exit stamps REPLY/SEND-blocked threads dead without force_ready) skipped
-     * the free in the body above, so every exiting process that had ever slept
-     * leaked one timer. That reply-blocked thread may still have its reply
-     * timeout armed (RTMUX_FLG_TIMEOUT_ACTIVE): timeout_stop() deactivates it,
-     * as force_ready would have, because timer_free() requires an idle timer.
+    /* Likewise the timeout timer: process exit stamps REPLY/SEND-blocked
+     * threads dead without force_ready, and the reply timeout may still be
+     * armed. timer_free needs an idle timer, so timeout_stop first.
      */
     if (thp->timeout) {
         timeout_stop(thp);
@@ -2396,38 +1811,29 @@ void rdecl thread_destroy(thread_t *thp)
         thp->timeout = NULL;
     }
 
-    /* Remove thread from process thread vector. vec_slock — see the paired
-     * vector_add in thread_create.
-     */
+    /* Remove from the thread vector under vec_slock (see thread_create). */
     {
         unsigned __tid = thp->tid;
         uint64_t t0 = stats_enabled && join_woke ? cpu_clock_ticks() : 0;
         uint64_t t1;
         kspinlock_lock(&prp->vec_slock);
 
-        /* The exec this thread called is over with it: drop its mark, which
-         * would otherwise refuse every new thread of the process for good.
-         */
+        /* Drop this thread's exec mark, or no thread of prp is made again. */
         if (prp->exec_thp == thp)
             prp->exec_thp = NULL;
         thp = vector_rem(&prp->threads, __tid);
 
-        /* "Last thread out": the thread vector is now empty. This is the single
-         * robust trigger for the proc_threads_destroyed notification (fired
-         * below) — EVERY reap path reaches this vector_rem exactly once (the
-         * normal body reap AND the pass-2 STATE_DEAD reap in
-         * kext_exit_destroy_threads), whereas num_active_threads drops in
-         * thread_exit_handover, which pass 2 runs before this reap and for
-         * threads that are not reaped here yet, so it cannot name the last
-         * reaper. Captured under vec_slock, so exactly one reaper sees the
-         * empty vector and fires once.
+        /* Last thread out: the vector is now empty. Every reap reaches this
+         * vector_rem exactly once (the body reap and the pass-2 STATE_DEAD reap
+         * in kext_exit_destroy_threads), whereas num_active_threads drops in
+         * thread_exit_handover, which pass 2 runs early, so it cannot name the
+         * last reaper. Read under vec_slock, so exactly one reaper sees it.
          */
         last_active = (prp->threads.nentries == prp->threads.nfree);
 
-        /* Counted before the lock drops, so the reap that empties the vector
-         * finds every earlier one that has not freed its thread yet; its mark
-         * is set while it is itself counted, so no reap sees the count reach 0
-         * before the mark is there.
+        /* Counted before the lock drops, so the emptying reap finds every
+         * earlier one still freeing; it sets its mark while counted, so no reap
+         * sees the count reach 0 before the mark is there.
          */
         prp->reap_inflight++;
         if (last_active)
@@ -2470,12 +1876,9 @@ void rdecl thread_destroy(thread_t *thp)
     }
 
     /* RCU drain. At this point thp has been removed from prp->threads
-     * (vector_rem above) so no NEW reader can find it. But a concurrent
-     * BKL-less kcall on another CPU may still hold a thp pointer from a
-     * vector_lookup performed BEFORE our vector_rem. Wait here for every
-     * in-flight tthread_rcu read section to exit before recycling the memory;
-     * this closes the lookup_rcvid → thp deref UAF that surfaced as the
-     * 0x6d6d... poison load in ksys_msg_readv.
+     * (vector_rem above), so no new reader can find it, but a kcall on another
+     * hart may still hold thp from an earlier lookup. Wait out every in-flight
+     * tthread_rcu read section before recycling the memory.
      */
     if (stats_enabled) {
         stats_destroy_t0 = cpu_clock_ticks();
@@ -2484,16 +1887,11 @@ void rdecl thread_destroy(thread_t *thp)
         thread_prio_defer_cancel(thp);
         stats_pin_waited = tthread_wait_unpinned(thp);
 
-        /* Freed-active gate. The RCU drain above covers in-flight kernel
-         * readers, but a hart that has thp as its pc_curthread and is running
-         * it in U-mode is NOT an RCU reader — the drain does not see it. If any
-         * OTHER hart still calls thp its active thread, freeing now is the
-         * freed-active use-after-free: that hart's next trap would dispatch a
-         * kcall on a recycled "act".
-         *
-         * Self is expected and safe: a KILLSELF self-destruct is still its own
-         * hart's pc_curthread until kernel_exit dispatches the next thread.
-         * Release thread object back to the free queue.
+        /* Freed-active gate. A hart running thp in U-mode as its pc_curthread
+         * is not an RCU reader, so the drain misses it; freeing while another
+         * hart names thp active lets its next trap dispatch a kcall on a
+         * recycled act. This hart is fine: a KILLSELF self-destruct stays its
+         * pc_curthread until kernel_exit picks the next thread.
          */
         stats_destroy_t2 = cpu_clock_ticks();
         thread_destroy_wait_inactive(thp, prp);
@@ -2502,9 +1900,8 @@ void rdecl thread_destroy(thread_t *thp)
             __atomic_load_n(&thp->destroy_claim, __ATOMIC_RELAXED) >=
             THREAD_DESTROY_CLAIM_RESERVED_BASE;
 
-        /* Same revoke-before-free invariant as thread_soul_free; the
-         * instrumented path frees through object_free_track_heap_detail, so it
-         * cannot share that helper.
+        /* Revoke before free as in thread_soul_free, which this path cannot
+         * share as it frees through object_free_track_heap_detail.
          */
         THR_EV(thp);
         sync_chains_assert_not_queued(thp, "freed");
@@ -2517,12 +1914,10 @@ void rdecl thread_destroy(thread_t *thp)
     } else {
         struct rcu_sched_grace gp;
 
-        /* A grace period that outlasts the wait (a hart held in a long kernel
-         * call) finishes in thread_reap_poll instead, rather than hold this
-         * hart, and on the boot hart every timer, for as long. Idle harts poll
-         * deferred reaps on their bounded idle timer. With timers disabled
-         * there may be no further interrupt anywhere, so do not defer: wait
-         * here and finish without relying on a future poll.
+        /* A grace period outlasting the wait (a hart in a long kernel call)
+         * finishes in thread_reap_poll rather than hold this hart, and on the
+         * boot hart every timer. Idle harts poll on their bounded idle timer.
+         * With timers disabled no later poll may come, so wait here.
          */
         if (kopt.disable_timer) {
             rcu_sched_synchronize();
@@ -2534,9 +1929,7 @@ void rdecl thread_destroy(thread_t *thp)
         return;
     }
 
-    /* The instrumented reap waits its grace period out, so that the stats
-     * measure the whole of it; it ends like thread_reap_finish.
-     */
+    /* The instrumented reap waits out its whole grace period for the stats. */
     {
         uint64_t t0 = stats_enabled && join_woke ? cpu_clock_ticks() : 0;
 
@@ -2566,23 +1959,20 @@ void rdecl thread_destroy(thread_t *thp)
             &stats_busy);
 }
 
-/* Fault handler for a fault while touching a new thread's stack.
- *
- * Fails the thread creation (ENOMEM/EINVAL) and self-kills the thread.
- * Parameters:
- *   thp   : thread whose stack faulted
- *   reg   : register context at the fault
- *   flags : fault flags (unused)
+/* Fail a thread's creation with err, which its creator's __thread_create
+ * returns, and have the thread kill itself.
  */
+static void thread_create_abort(thread_t *thp, int err)
+{
+    thp->status = (void *) (uintptr_t) err;
+    atomic_or(&thp->flags, RTMUX_FLG_THR_KILLSELF | RTMUX_FLG_THR_ONLYME);
+}
+
+/* A fault touching a new thread's stack: fail the create, kill the thread. */
 static void threadstack_fault(thread_t *thp, CPU_REGISTERS *reg, unsigned flags)
 {
-    /* This will cause the parent thread to return from __thread_create with an
-     * ENOMEM or EINVAL error.
-     */
-    thp->status = (thp->flags & RTMUX_FLG_THR_ALLOCED_STACK)
-                      ? (void *) (uintptr_t) ENOMEM
-                      : (void *) (uintptr_t) EINVAL;
-    atomic_or(&thp->flags, (RTMUX_FLG_THR_KILLSELF | RTMUX_FLG_THR_ONLYME));
+    thread_create_abort(
+        thp, (thp->flags & RTMUX_FLG_THR_ALLOCED_STACK) ? ENOMEM : EINVAL);
 
     /* Leave the special-return context, as xfer_preempt does: with the per-CPU
      * flag still set, the specialret that reaps this KILLSELF would hit its
@@ -2596,15 +1986,10 @@ static void threadstack_fault(thread_t *thp, CPU_REGISTERS *reg, unsigned flags)
 static const struct fault_handlers threadstack_fault_handlers = {
     threadstack_fault, 0};
 
-/* Complete thread creation in a context where user memory is accessible and
- * faults are recoverable.
- *
- * Validates the user thread attributes, allocates or arranges the stack (via
- * the roottask proc_stack notification for non-roottask processes), initializes
- * the thread-local storage block, applies the scheduling policy, and releases
- * the blocked parent. Bad user pointers fault into threadstack_fault, which
- * fails the create. Parameters:
- *   thp : the new thread being brought up (its WAAA args carry the request)
+/* Finish creating a thread where user memory is accessible and faults are
+ * recoverable: validate the attributes, set up the stack (through roottask's
+ * proc_stack notification outside roottask) and TLS, apply the policy, and
+ * release the creator. A bad user pointer faults into threadstack_fault.
  */
 void rdecl thread_specret(thread_t *thp)
 {
@@ -2617,15 +2002,9 @@ void rdecl thread_specret(thread_t *thp)
 
     thp->status = (void *) (uintptr_t) EFAULT;
     if ((attr = thp->args.wa.attr)) {
-        /* RD_VERIFY_PTR(act, attr, sizeof(*attr)); RD_PROBE_INT(act, attr,
-         * sizeof(*attr) / sizeof(int));
-         */
-
-        /* Check for attributes which we do not support. If there is a stack
-         * addr there must be a stack size. If there is a stack size it must be
-         * at lease PTHREAD_STACK_MIN. If EXPLICIT sched, make sure policy and
-         * priority are valid.
-         *                    add validation of the sporadic server attributes
+        /* Reject unsupported attributes: a stack address or size needs a size
+         * of at least PTHREAD_STACK_MIN, and an explicit policy must be valid.
+         * Sporadic server attributes are not validated yet.
          */
         if (attr->flags & PTHREAD_SCOPE_PROCESS) {
             verify = ENOTSUP;
@@ -2640,12 +2019,8 @@ void rdecl thread_specret(thread_t *thp)
         }
 
         if (verify != EOK) {
-            /* The flags update is atomic_or for cross-CPU safety. */
-            thp->status = (void *) (uintptr_t) verify;
-            atomic_or((volatile unsigned *) &thp->flags,
-                      RTMUX_FLG_THR_KILLSELF | RTMUX_FLG_THR_ONLYME);
+            thread_create_abort(thp, verify);
             return;
-            /* RUSH3: this comes out in loader_exit() but EINTR overridden */
         }
     }
 
@@ -2655,87 +2030,57 @@ void rdecl thread_specret(thread_t *thp)
         unsigned prealloc = 0;
 
         if (attr) {
-            /* Get the user requested values. */
             thp->un.lcl.stackaddr = attr->stackaddr;
             thp->un.lcl.stacksize = attr->stacksize;
             if (attr->stackaddr && !WR_PROBE_PTR(thp, thp->un.lcl.stackaddr,
                                                  thp->un.lcl.stacksize)) {
-                thp->status = (void *) (uintptr_t) EINVAL;
-                atomic_or((volatile unsigned *) &thp->flags,
-                          RTMUX_FLG_THR_KILLSELF | RTMUX_FLG_THR_ONLYME);
+                thread_create_abort(thp, EINVAL);
                 return;
             }
             guardsize = attr->guardsize;
             prealloc = attr->prealloc;
         }
-        if (thp->un.lcl.stacksize == 0) {
-            if (__cpu_flags & CPU_FLAG_MMU) {
-                thp->un.lcl.stacksize = DEF_VIRTUAL_THREAD_STACKSIZE;
-            } else {
-                thp->un.lcl.stacksize = DEF_PHYSICAL_THREAD_STACKSIZE;
-            }
-        }
+        if (thp->un.lcl.stacksize == 0)
+            thp->un.lcl.stacksize = (__cpu_flags & CPU_FLAG_MMU)
+                                        ? DEF_VIRTUAL_THREAD_STACKSIZE
+                                        : DEF_PHYSICAL_THREAD_STACKSIZE;
         if (!thp->un.lcl.stackaddr) {
             if (thp->process->pid != ROOTTASK_PID &&
                 proc_hooks->proc_stack_code) {
                 unspecret_kernel();
 
                 if (thp->state != STATE_STACK) {
-                    /* Must do modification of user address spaces at process
-                     * time
-                     */
+                    /* User address spaces are changed at process time. */
                     CRASHCHECK(thp != get_active_thread(get_cpunum()));
 
-                    /* Order matters on SMP. Roottask's notification handler
-                     * (proc_stack → kext_stack_wait_info) requires
-                     *   thp->state == STATE_STACK
-                     * to find the waiter, and reads guardsize/flags/prealloc
-                     * out of thp->prev.thread / thp->next.thread / thp->status.
-                     *
-                     * The notification send may schedule a higher-priority pool
-                     * thread on another CPU (or this one) which races into
-                     * stack_wait_info before we've parked thp. If the lookup
-                     * misses, the thread sits in STATE_RUNNING with no stack
-                     * and a later kernel_exit dispatches on a garbage SP.
-                     *
-                     * So park thp + stash params FIRST, then send the
-                     * notification. The destroy-side branch does the same.
+                    /* Park thp and stash the parameters before the notice:
+                     * roottask's kext_stack_wait_info finds the waiter only in
+                     * STATE_STACK and reads guardsize/flags/prealloc from
+                     * thp->prev.thread, thp->next.thread and thp->status. A
+                     * pool thread it wakes can get there first, and a miss
+                     * leaves thp running on a garbage SP.
                      */
                     unready(thp, STATE_STACK);
                     thp->prev.thread = (void *) guardsize;
                     thp->next.thread = NULL;
                     thp->status = (void *) (uintptr_t) prealloc;
 
-                    /* Direct notification to roottask's process channel. The
-                     * sigevent_proc(SIGEV_NOTIFICATION coid=ROOTTASK_COID)
-                     * route goes through sigevent_exe's connection lookup in
-                     * the dangling "kernel_threads_prp->chancons[0]". See the
-                     * helper's banner in kernel/ipc/event.c.
-                     */
+                    /* See sigevent_notification_roottask() (ipc/event.c). */
                     if (sigevent_notification_roottask(
                             proc_hooks->proc_stack_code, thp->priority,
                             (uintptr_t) SYNC_OWNER(thp))) {
-                        /* Notification failed (notification pool exhausted).
-                         * Roll back: restore RUNNING state and arrange for
-                         * self-kill.
-                         */
+                        /* Notification pool exhausted: undo, and kill self. */
                         thp->state = STATE_RUNNING;
-                        thp->status = (void *) (uintptr_t) EAGAIN;
-                        atomic_or(&thp->flags, (RTMUX_FLG_THR_KILLSELF |
-                                                RTMUX_FLG_THR_ONLYME));
+                        thread_create_abort(thp, EAGAIN);
                         return;
                     }
                 }
                 return;
             }
 
-            /* guardsize: roottask_stack_alloc now passes __PAGESIZE to as_mmap
-             * as boff, creating a proper guard page
-             */
+            /* guardsize: roottask maps its pool stacks with a guard page. */
             if (roottask_stack_alloc(thp) != EOK) {
-                thp->status = (void *) (uintptr_t) EAGAIN;
-                atomic_or(&thp->flags,
-                          (RTMUX_FLG_THR_KILLSELF | RTMUX_FLG_THR_ONLYME));
+                thread_create_abort(thp, EAGAIN);
                 return;
             }
             atomic_or(&thp->flags, RTMUX_FLG_THR_ALLOCED_STACK);
@@ -2743,12 +2088,9 @@ void rdecl thread_specret(thread_t *thp)
         }
     }
 
-    /* Inherit or assign a scheduling policy and params. */
     if (attr) {
         thp->args.wa.exitfunc = attr->exitfunc;
     }
-
-    /* Clear detach state if there is a parent */
 
     /* Get the *real* attribute structure pointer - we may have NULL'd out
      * thp->args.wa.attr and then been preempted
@@ -2758,12 +2100,10 @@ void rdecl thread_specret(thread_t *thp)
         atomic_clr(&thp->flags, RTMUX_FLG_THR_DETACHED);
     }
 
-    /* Make thread lookups valid, and end the COUNTED window in the same
-     * vec_slock section the interrupt heir pick reads it in: a thread that has
-     * run can exit, and an exiting thread must not look like a counted one.
-     * Under vec_slock also because a vector_add grow copies the slot array and
-     * then publishes the copy: a clear stored into the old array between the
-     * two was lost, and the thread stayed invisible to lookup_rcvid for good.
+    /* Make lookups valid and end the COUNTED window in one vec_slock section,
+     * which the interrupt heir pick reads it under: a thread that has run can
+     * exit and must not look counted. The lock also keeps a vector_add grow
+     * from losing the clear in a stale copy of the slot array.
      */
     kspinlock_lock(&thp->process->vec_slock);
     (void) vector_flag(&thp->process->threads, thp->tid, 0);
@@ -2771,9 +2111,8 @@ void rdecl thread_specret(thread_t *thp)
     kspinlock_unlock(&thp->process->vec_slock);
     thp->args.wa.attr = 0;
 
-    if (get_active_thread(get_cpunum()) != thp) {
+    if (get_active_thread(get_cpunum()) != thp)
         return;
-    }
 
     /* Load the necessary registers for the thread to start execution. */
     stack_top =
@@ -2789,18 +2128,15 @@ void rdecl thread_specret(thread_t *thp)
 
     tsp = thp->un.lcl.tls;
     {
-        /* Preserve __reserved2[0] (cpupage pointer used by get_cpunum()) across
-         * the memset. For the idle thread, tsp == tp — the active kernel TLS.
-         * Zeroing it destroys the cpupage pointer.
+        /* Keep __reserved2[0], the cpupage pointer get_cpunum() reads; for the
+         * idle thread tsp is the live kernel TLS.
          */
         void *saved_cpupage = tsp->__reserved2[0];
         memset(tsp, 0, sizeof(*tsp));
         tsp->__reserved2[0] = saved_cpupage;
     }
 
-    /* Set the inital calling convention usage section to zero - will help any
-     * stack traceback code to determine when it has hit the top of the stack.
-     */
+    /* A zeroed call-convention area marks the stack top for tracebacks. */
     memset(init_cc, 0, STACK_INITIAL_CALL_CONVENTION_USAGE);
 
     if (attr) {
@@ -2808,10 +2144,8 @@ void rdecl thread_specret(thread_t *thp)
     }
     tsp->__arg = thp->args.wa.arg;
 
-    /* A thread created with no exit function (one made with no attributes)
-     * returns to the image's default (thread_exitfunc), not to a sibling's:
-     * that one's TLS may not be set up yet, or may be being unmapped as the
-     * sibling exits.
+    /* With no exit function, return to the image's default (thread_exitfunc),
+     * not a sibling's, whose TLS may be unset or being unmapped.
      */
     tsp->__exitfunc = thp->args.wa.exitfunc;
     if (!tsp->__exitfunc)
@@ -2835,15 +2169,10 @@ void rdecl thread_specret(thread_t *thp)
 
     cpu_thread_waaa(thp);
 
-    /* Let the parent continue. The tid was stuffed during thread_create().
-     * Clear thp->join before the ready: the parent can run on another hart at
-     * once, and a pthread_join it makes while the field still names it fails
-     * with EBUSY.
-     *
-     * The link is taken under vec_slock, as a force_ready of the waiting parent
-     * (a kill) takes it: whoever takes it readies the parent, and only that
-     * one. Both used to: the parent was queued twice, ran and died, and its
-     * stale queue entry dispatched it again while it was being freed.
+    /* Let the creator continue. Clear thp->join before the ready, or a
+     * pthread_join it makes at once on another hart fails with EBUSY. Take the
+     * link under vec_slock, as a kill's force_ready of the waiting creator
+     * does, so exactly one of them readies it (twice would queue it twice).
      */
     {
         process_t *prp = thp->process;
@@ -2859,31 +2188,19 @@ void rdecl thread_specret(thread_t *thp)
             ready(parent);
     }
 
-    /* Don't change priority until parent thread freed to run again
-     * - we might get a priority inversion otherwise.
-     */
-    if ((attr) && (attr->flags & PTHREAD_EXPLICIT_SCHED)) {
-        if (sched_thread(thp, attr->policy,
-                         (struct sched_param *) &attr->sched_param) != EOK) {
-            /* We should have some error handling if sched_thread() fails ...
-             * thp->status = (void *)EAGAIN; atomic_or(&thp->flags,
-             * (RTMUX_FLG_THR_KILLSELF | RTMUX_FLG_THR_ONLYME)); return;
-             */
-        }
-    }
+    /* Change priority only once the creator runs, to avoid an inversion. */
+    if (attr && (attr->flags & PTHREAD_EXPLICIT_SCHED))
+        (void) sched_thread(thp, attr->policy,
+                            (struct sched_param *) &attr->sched_param);
 
-    /* The creator is running again: end the loan it made for the wait
-     * (thread_create), after an explicit policy has set the new base, so the
-     * thread never drops below both. A SchedSet since the create ended the loan
-     * already, and the base it set stays.
+    /* The creator runs again: end its creation loan, after any explicit policy
+     * has set the new base. A SchedSet since the create has already ended it.
      */
     if (thp->args.wa.creation_loan) {
         thp->args.wa.creation_loan = 0;
         thread_end_notification_loan(thp);
 
-        /* A loan ending under the running thread: lower it and let kernel exit
-         * reschedule, never displace it from this stack here.
-         */
+        /* Lower it and let kernel exit reschedule; never switch away here. */
         thread_prio_update(thp);
     }
 
@@ -2892,12 +2209,10 @@ void rdecl thread_specret(thread_t *thp)
         thp->process->process_priority = thp->priority;
     }
 
-    /* A thread is born unto a stopped process: make sure it stops too. A
-     * continue clears the process flag before it takes the pending stop off
-     * each thread under thread_stop_slock, so thread_stop_request looks at the
-     * flag again under that lock: a continue that came between the first look
-     * and the stop request would otherwise find no stop to take off, and the
-     * thread would stay stopped for good.
+    /* A thread born into a stopped process stops too. thread_stop_request
+     * rechecks the flag under thread_stop_slock, since a continue clears it
+     * before taking pending stops off each thread under that lock; a stop
+     * requested after that pass would never be taken off.
      */
     if (thp->process->flags &
         (RTMUX_FLG_PROC_DEBUG_STOPPED | RTMUX_FLG_PROC_STOPPED))
@@ -2906,14 +2221,10 @@ void rdecl thread_specret(thread_t *thp)
     atomic_clr(&thp->flags, RTMUX_FLG_THR_WAAA);
 }
 
-/* Mark every thread of a process for self-destruction.
- *
- * Flags each thread DETACHED | KILLSELF (clearing stop/stack flags) and sets
- * RTMUX_FLG_PROC_DESTROYALL on the process. The caller holds prp->vec_slock:
- * vector_add can swap and free the slot buffer under an unlocked walk, and a
- * joiner tests DETACHED and reserves a zombie under the same lock, so one that
- * comes after this walk is refused. Parameters:
- *   thp : any thread of the process to destroy
+/* Mark every thread of thp's process DETACHED | KILLSELF and set
+ * RTMUX_FLG_PROC_DESTROYALL. The caller holds prp->vec_slock: vector_add can
+ * swap the slot buffer under an unlocked walk, and a joiner tests DETACHED and
+ * reserves a zombie under the same lock, so one after this walk is refused.
  */
 void rdecl thread_destroyall(thread_t *thp)
 {
@@ -2937,13 +2248,9 @@ void rdecl thread_destroyall(thread_t *thp)
     PROC_FLG_SET(prp, RTMUX_FLG_PROC_DESTROYALL);
 }
 
-
-/* Cancel a thread.
- *
- * If the thread runs on another CPU it is flagged for self-cancellation and
- * kicked; otherwise it is redirected to its process cancellation stub (deferred
- * via CANCELSELF when mid message-delivery). Parameters:
- *   thp : thread to cancel
+/* Cancel a thread: one running on another CPU is flagged CANCELSELF and kicked;
+ * otherwise it is sent to the process cancellation stub, or deferred via
+ * CANCELSELF while mid message delivery.
  */
 void rdecl thread_cancel(thread_t *thp)
 {
@@ -2963,12 +2270,9 @@ void rdecl thread_cancel(thread_t *thp)
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
     if (thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) {
         atomic_or(&thp->flags, RTMUX_FLG_THR_CANCELSELF);
-    } else {
-        atomic_or(&thp->flags, RTMUX_FLG_THR_KCALL_ERR_SET);
-        SETKIP_FUNC(thp, thp->process->canstub);
+        return;
     }
-#else
+#endif
     atomic_or(&thp->flags, RTMUX_FLG_THR_KCALL_ERR_SET);
     SETKIP_FUNC(thp, thp->process->canstub);
-#endif
 }

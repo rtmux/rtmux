@@ -8,12 +8,6 @@
 #include <core/globals.h>
 #include <user-slice.h>
 
-/* Convert a nanosecond count into a struct timespec.
- *
- * Parameters:
- *   ts   : destination timespec
- *   nsec : nanoseconds to convert
- */
 void nsec2timespec(struct timespec *ts, uint64_t nsec)
 {
     ts->tv_sec = (time_t) (nsec / (uint64_t) 1000000000);
@@ -81,30 +75,13 @@ void rdecl sigevent_prio_clamp(const thread_t *act, struct sigevent *evp)
     sigevent_prio_limit(evp, notify_prio_clamp(act, NUM_PRI - 1));
 }
 
-/* Sched territory. Live kcalls: 88 (sched_get), 89 (sched_set), 90
- * (sched_yield), 91 (sched_info).
- *
- * Shared state:
- *   - prp->threads vector_lookup (residual: vec_slock not held —
- *     thread/connect lookup pattern).
- *   - thp->{policy, priority, real_priority, schedinfo.*} — read-only
- *     in sched_get; written via adjust_priority / sched_thread under
- *     sched_slock.
- *   - prp->process_priority — written in sched_set (no slock;
- *     residual).
- *   - act->state via yield() — sched_slock-internal.
- *
- * process_t RCU coverage: scheduler kcalls are process-local.
+/* The sched kcalls are process-local. prp->threads lookups run under the thread
+ * RCU read section without vec_slock; thp's policy and priorities are written
+ * under sched_slock (sched_thread), and prp->process_priority is written in
+ * sched_set without a lock.
  */
 
-/* Get a thread's scheduling policy and parameters (sched_get kcall).
- *
- * Fills kap->param with the target thread's current/base priority and, for
- * SCHED_SPORADIC, its sporadic parameters. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args (target pid/tid, param buffer)
- * Return value: ENOERROR on success (policy in KSTATUS); ESRCH if absent.
- */
+/* sched_get kcall: the policy goes in KSTATUS. */
 int kdecl ksys_sched_get(thread_t *act, struct kcall_args_sched_get *kap)
 {
     process_t *prp;
@@ -119,16 +96,11 @@ int kdecl ksys_sched_get(thread_t *act, struct kcall_args_sched_get *kap)
                         USER_SLICE_WR, &param_slice))
         return EFAULT;
 
-    if (kap->pid == 0 || kap->pid == act->process->pid) {
-        prp = act->process;
-    } else {
-        prp = lookup_pid_rcu(kap->pid);
-        rcu_sched_read_unlock();
-    }
-    if (prp != act->process)
+    /* Only the caller's own process: any other pid is refused unlooked. */
+    if (kap->pid != 0 && kap->pid != act->process->pid)
         return EPERM;
+    prp = act->process;
 
-    /* Verify the target thread exists. */
     if (kap->tid == (int32_t) (act->tid + 1) && prp == act->process) {
         thp = act;
     } else if (kap->tid) {
@@ -151,14 +123,10 @@ int kdecl ksys_sched_get(thread_t *act, struct kcall_args_sched_get *kap)
         param.sched_curpriority = thp->priority;
         param.sched_priority = thp->real_priority;
 
-        /* thp may be a same-process sibling running on another hart (the caller
-         * passed its tid), so a concurrent sched_ss_cleanup() there could free
-         * ss_info and flip policy mid-read. Bracket with the ticker_using
-         * reader count that WAIT_FOR_CLOCK_DONE() waits on, and snapshot policy
-         * inside the bracket so the returned policy stays consistent with the
-         * params filled here — reading policy outside could report SPORADIC
-         * while the params come back zeroed. Load ss_info once and NULL-check
-         * it. The atomic add/sub tolerates a timer tick nesting when thp ==
+        /* A sibling on another hart may run sched_ss_cleanup() and free ss_info
+         * mid-read: bracket with the ticker_using count that
+         * WAIT_FOR_CLOCK_DONE() waits on, and read policy inside the bracket so
+         * it agrees with the params. Atomic, as a tick may nest when thp ==
          * act.
          */
         __atomic_fetch_add(&thp->ticker_using, 1u, __ATOMIC_RELAXED);
@@ -168,9 +136,7 @@ int kdecl ksys_sched_get(thread_t *act, struct kcall_args_sched_get *kap)
             sched_info_t *ss = thp->schedinfo.ss_info;
             if (ss) {
                 if (ss->org_priority) {
-                    /* Running at low priority - return the original
-                     * sched_priority
-                     */
+                    /* Dropped: report the original priority. */
                     param.sched_priority = ss->org_priority;
                 }
                 param.ss_low_priority = ss->low_priority;
@@ -194,16 +160,8 @@ int kdecl ksys_sched_get(thread_t *act, struct kcall_args_sched_get *kap)
     return ENOERROR;
 }
 
-
-/* Set a thread's (or process's) scheduling policy and parameters (__sched_set
- * kcall).
- *
- * With a specific tid, applies the policy/param change to that thread via
- * sched_thread; with tid == -1, makes a process-wide priority adjustment.
- * Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args (target pid/tid, policy, param)
- * Return value: EOK on success; an errno on failure.
+/* __sched_set kcall: one thread's policy and parameters, or with tid -1 the
+ * process priority.
  */
 int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
 {
@@ -220,16 +178,11 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
      */
     unsigned old_prio = thread_base_prio(act);
 
-    if (kap->pid == 0 || kap->pid == act->process->pid) {
-        prp = act->process;
-    } else {
-        prp = lookup_pid_rcu(kap->pid);
-        rcu_sched_read_unlock();
-    }
-    if (prp != act->process)
+    /* Only the caller's own process: any other pid is refused unlooked. */
+    if (kap->pid != 0 && kap->pid != act->process->pid)
         return EPERM;
+    prp = act->process;
 
-    /* Verify the target thread exists, or find one for verification. */
     if (kap->tid != -1) {
         if (kap->tid == (int32_t) (act->tid + 1) && prp == act->process) {
             thp = act;
@@ -242,9 +195,8 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
         } else {
             thp = act;
         }
-        if (!thp) {
+        if (!thp)
             return ESRCH;
-        }
     } else {
         if (kap->policy != RTMUX_SCHED_NOCHANGE)
             return EINVAL;
@@ -257,16 +209,14 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
         memset(&param, 0, sizeof(param));
         break;
     case SCHED_SPORADIC:
-        if (!kap->param) {
+        if (!kap->param)
             return EINVAL;
-        }
         if (user_slice_get(act, &param, kap->param, sizeof(param)))
             return EFAULT;
         break;
     default:
-        if (!kap->param) {
+        if (!kap->param)
             return EINVAL;
-        }
         memset(&param, 0, sizeof(param));
         if (user_slice_get(act, &param.sched_priority,
                            &kap->param->sched_priority,
@@ -299,9 +249,6 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
         }
     }
 
-    /* Either make a process wide priority adjustment or apply the parameter
-     * change to only one thread as targetted.
-     */
     if (!thp) {
         /* The priority of an event of priority -1 delivered to this process: a
          * priority some thread could run at, and in the privileged band only
@@ -317,17 +264,9 @@ int kdecl ksys_sched_set(thread_t *act, struct kcall_args_sched_set *kap)
             goto out;
         }
         prp->process_priority = (uint8_t) param.sched_priority;
-
-        /* @@@ Run the entire thread list adjusting by the delta amount?
-         * PROBLEM: sched_thread does more range checking than adjust_priority
-         * does. for(tid = 0 ; tid < prp->threads.nentries ; ++tid) { if(thp =
-         * VECP(thp, &prp->threads, tid)) { thread_set_base_prio(thp,
-         * thread_base_prio(thp) + delta); thread_prio_update(thp); } }
-         */
     } else if (sched_set_noop_status(thp, kap->policy, &param, &status)) {
-        if (status != EOK) {
+        if (status != EOK)
             goto out;
-        }
     } else {
         /* See RTMUX_ITF_DEFER_DISPLACE: a change to the caller's own priority
          * must not switch it out inside this kcall.
@@ -368,45 +307,30 @@ out:
     return status;
 }
 
-/* Report the priority range and interval for a scheduling policy (sched_info
- * kcall).
- *
- * Fills kap->info with min/max/privileged priorities (per the caller's
- * privilege) and, for round-robin policies, the timeslice interval. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args (optional pid, policy, info buffer)
- * Return value: EOK on success; an errno on failure.
+/* sched_info kcall: the priority range for the caller and, for round-robin
+ * policies, the timeslice.
  */
 int kdecl ksys_sched_info(thread_t *act, struct kcall_args_sched_info *kap)
 {
-    process_t *prp;
     struct _sched_info si, *sip = &si;
     struct user_slice info_slice;
 
-    if (kap->pid == 0 || kap->pid == act->process->pid) {
-        prp = act->process;
-    } else {
-        prp = lookup_pid_rcu(kap->pid);
-        rcu_sched_read_unlock();
-    }
-    if (prp != act->process)
+    /* Only the caller's own process: any other pid is refused unlooked. */
+    if (kap->pid != 0 && kap->pid != act->process->pid)
         return EPERM;
 
     if (user_slice_init(act, kap->info, sizeof(si), sizeof(si), USER_SLICE_WR,
                         &info_slice))
         return EFAULT;
 
-    /* Set min to 1 and max to number of priorities */
     memset(sip, 0x00, sizeof *sip);
-    if (act->process->priv_caps & RTMUX_PRIV_CAP_SCHED) {
+    if (act->process->priv_caps & RTMUX_PRIV_CAP_SCHED)
         sip->priority_max = NUM_PRI - 1;
-    } else {
+    else
         sip->priority_max = (int) (kopt.priv_prio - 1);
-    }
     sip->priority_min = 1; /* Only idle allowed at prio 0 */
     sip->priority_priv = (int) (kopt.priv_prio - 1);
 
-    /* Verify the policy */
     switch (kap->policy) {
     case SCHED_RR:
     case SCHED_OTHER:
@@ -422,12 +346,8 @@ int kdecl ksys_sched_info(thread_t *act, struct kcall_args_sched_info *kap)
     return user_slice_copyout(&info_slice, sip) ? EFAULT : EOK;
 }
 
-
 int kdecl ksys_sched_yield(thread_t *act, struct kcall_args_null *kap)
 {
-    /* #90 __sched_yield. yield() is sched_slock-internal; preempt fence covers
-     * the function body.
-     */
     (void) kap;
     SETKSTATUS(act, EOK);
     yield();

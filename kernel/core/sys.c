@@ -19,15 +19,7 @@ int kdecl ksys_bad(thread_t *act, struct kcall_args_null *kap)
     return ENOSYS;
 }
 
-/* Read a cpupage / syspage value (SysCpupageGet kcall, slot 7).
- *
- * Pure read of static globals (privateptr, cpupageptr[]) and per-CPU cpupage
- * entries. No shared mutable kernel state; the preempt fence around the
- * SETKSTATUS write is sufficient. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args; kap->index selects the value
- * Return value: ENOERROR on success (value in KSTATUS); EINVAL on bad index.
- */
+/* SysCpupageGet (slot 7): reads only boot-time globals and this CPU's page. */
 int kdecl ksys_sys_cpupage_get(thread_t *act,
                                struct kcall_args_sys_cpupage_get *kap)
 {
@@ -48,25 +40,9 @@ int kdecl ksys_sys_cpupage_get(thread_t *act,
     return ENOERROR;
 }
 
-/* Set the process-local-storage pointer (SysCpupageSet kcall, slot 8).
- *
- * Mutates act->process->pls and clears pcpu_array[get_cpunum()].pc_active_prp
- * so the next kernel_exit reloads PLS. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args; kap->index must be CPUPAGE_PLS, kap->value the PLS
- * Return value: EOK on success; EINVAL if kap->index is not CPUPAGE_PLS.
- *
- * Per-process scalar fields:
- *   - act->process->pls — single-pointer atomic store; multiple
- *     threads in the same process racing to set their own PLS is
- *     last-writer-wins by design (POSIX TLS semantics).
- *   - act->process->debugger — read-only here; lifetime managed
- *     by the debug subsystem.
- *
- * Per-CPU:
- *   - pcpu_array[cpu].pc_active_prp — single-writer-by-CPU.
- *
- * No cross-CPU contention; the in-kernel-call preemption fence suffices.
+/* SysCpupageSet (slot 8): set the PLS pointer (last writer wins among the
+ * process's threads) and clear this CPU's pc_active_prp so kernel_exit reloads
+ * it.
  */
 int kdecl ksys_sys_cpupage_set(thread_t *act,
                                struct kcall_args_sys_cpupage_set *kap)
@@ -79,7 +55,6 @@ int kdecl ksys_sys_cpupage_set(thread_t *act,
 
     act->process->pls = (void *) kap->value;
 
-    /* Force a reload of PLS */
     prp = pcpu_array[get_cpunum()].pc_active_prp;
     if (prp && debug_detach_brkpts) {
         /* One load: a detach on another hart can clear the pointer between two,
@@ -91,11 +66,6 @@ int kdecl ksys_sys_cpupage_set(thread_t *act,
             debug_detach_brkpts(dep);
     }
 
-    /* RUSH3: If we instead assign "kernel_threads_prp", we can probably remove
-     * RUSH3: NULL pointer tests in the entry.S files when they check RUSH3: to
-     * see if they have to remove breakpoints from the old RUSH3: process in the
-     * ksys_exit code.
-     */
     pcpu_array[get_cpunum()].pc_active_prp = 0;
 
     return EOK;

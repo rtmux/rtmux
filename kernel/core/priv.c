@@ -4,32 +4,15 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * ksys_priv — kcall slot 2 (__KSYS_PRIV) dispatch.
- *
- * Replaces the historical "ring 0" mechanism, where kcall_args.func was a
- * kernel-VA function pointer supplied by the caller. The new shape:
- *
- *   - libc weak stub  syscall_priv(int id, void *arg)  issues
- *     ECALL with a7 = __KSYS_PRIV, a0 = id, a1 = arg.
- *   - Kernel hits ksys_call_table[__KSYS_PRIV] = ksys_priv (this
- *     function), which range-checks "id" against __KSYS_PRIV_NR, gates on the
- *     per-op process_t.priv_caps bit, and calls the handler at
- *     priv_table[id].
- *
- * Function pointers no longer cross the kernel/roottask boundary. Sub-IDs are
- * fixed enum constants in <private/priv-calls.h>. The dispatch table is the
- * whitelist; out-of-range IDs and non-privileged callers get ENOSYS / EPERM
- * with no execution.
+ * ksys_priv: kcall slot 2 (__KSYS_PRIV). syscall_priv(id, arg) passes a fixed
+ * sub-ID from <private/priv-calls.h>; priv_table is the whitelist, gated per op
+ * on process_t.priv_caps. No function pointer crosses the boundary.
  */
 
 #include <core/globals.h>
 
-/* Forward declarations of every privileged handler in the sub-namespace.
- *
- * Each handler has the historical kext_*-style signature "void f(void *data)".
- * It uses SETKSTATUS(act, ...) on the active thread to communicate its return
- * value; the dispatcher itself always returns ENOERROR so the kcall framework
- * leaves whatever the handler set in act->reg.gpr[a0] alone.
+/* Handlers report through SETKSTATUS on the active thread; the dispatcher
+ * returns ENOERROR so the kcall framework leaves that status alone.
  */
 extern void do_shutdown(void *);
 
@@ -151,7 +134,6 @@ static const uint64_t priv_caps[__KSYS_PRIV_NR] = {
 #undef PRIV_CAP_ROW
 };
 
-/* Catch enum/table drift at compile time. */
 _Static_assert(sizeof(priv_table) / sizeof(priv_table[0]) == __KSYS_PRIV_NR,
                "priv_table size disagrees with __KSYS_PRIV_NR");
 _Static_assert(sizeof(priv_caps) / sizeof(priv_caps[0]) == __KSYS_PRIV_NR,
@@ -159,10 +141,8 @@ _Static_assert(sizeof(priv_caps) / sizeof(priv_caps[0]) == __KSYS_PRIV_NR,
 
 int priv_check(process_t *prp, unsigned id)
 {
-    /* A caller holding no privilege at all (priv_caps == 0) is denied uniformly
-     * with EPERM before the table is consulted, so it can't tell implemented
-     * sub-IDs (EPERM) from unbound ones (ENOSYS). Only roottask, which actually
-     * holds caps, sees the finer-grained ENOSYS.
+    /* An unprivileged caller gets EPERM before the table is consulted, so it
+     * cannot tell implemented sub-IDs from unbound ones (ENOSYS).
      */
     if (!prp || prp->priv_caps == 0)
         return EPERM;
@@ -184,16 +164,6 @@ int priv_dispatch(process_t *prp, unsigned id, void *arg)
     return EOK;
 }
 
-/* Privileged roottask kcall dispatcher — slot 2 of ksys_call_table.
- *
- * Range-checks the sub-ID, gates on the per-op capability class, and invokes
- * the handler at priv_table[id]. The handler communicates its return value via
- * SETKSTATUS on the active thread. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args; kap->id selects the handler, kap->arg is its data
- * Return value: ENOERROR on dispatch; EPERM if not privileged; ENOSYS
- *               for an out-of-range or unbound sub-ID.
- */
 int kdecl ksys_priv(thread_t *act, struct kcall_args_priv *kap)
 {
     int err;
@@ -205,12 +175,7 @@ int kdecl ksys_priv(thread_t *act, struct kcall_args_priv *kap)
     return ENOERROR;
 }
 
-/* ksys_nop — slot 0. Used for async_flags processing in the SMP kernel.
- * Parameters:
- *   act : the calling (active) thread (unused)
- *   kap : unused
- * Return value: ENOERROR.
- */
+/* Slot 0: a no-op whose kernel exit processes async_flags. */
 int kdecl ksys_nop(thread_t *act, struct kcall_args_null *kap)
 {
     (void) act;

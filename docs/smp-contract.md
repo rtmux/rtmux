@@ -142,32 +142,12 @@ Hard-RT use:
   `get_active_thread(get_cpunum())` was already NULL.  The required contract is
   therefore a kernel-worker bootstrap/dispatch contract, not only a queue
   wakeup contract.
-- `kernel_thread_create()` is the allowed bootstrap for future S-mode utility
-  workers.  It creates a kernel-process thread, keeps `RTMUX_FLG_THR_WAAA`
-  clear, initializes an S-mode saved context, and queues through `ready()` so
-  the existing scheduler/idle path installs `pc_curthread` before entry.
-  Reaper prototypes must use this constructor plus `unready_release_and_exit()`
-  for worker sleep before moving any RCU-protected reclamation tail.
-- The first constructor-backed post-ready reclaim worker was rejected: CPUS=8
-  `rcu-lookup-measure` reached the benchmark marker, then crashed in lifecycle
-  teardown.  A future handoff needs a proof of exclusive ownership of the
-  flagged `prp->threads[tid]` slot after `ready(joiner)` before a worker calls
-  `vector_rem()`.
-- A narrower worker that left `vector_rem()` inline and deferred only the
-  post-removal RCU/free tail was also rejected: the worker itself trapped at
-  `sepc=0` in the lifecycle benchmark.  Treat `kernel_thread_create()` as a
-  construction primitive, not proof that repeated S-mode worker sleep/resume is
-  safe for reclamation work.
-- Until a cooperative S-mode continuation primitive saves the current worker
-  `pc`, `sp`, and preserved registers into `thp->reg` before `kernel_exit()`,
-  `kernel_thread_create()` must remain unused by live worker call sites.  The
-  reason is architectural: U-mode traps refresh `thp->reg`, but S-mode traps
-  return from a stack frame and leave the saved thread context stale.
-- `kernel_thread_checkpoint(CPU_REGISTERS *)` is that primitive.  A worker that
-  will block through `kernel_exit()` must call it at the handoff point and treat
-  return value `0` as the pre-dispatch path and return value `1` as the resumed
-  path.  The measured thread-reclaim worker uses this shape before
-  `unready_release_and_exit()`.
+- The S-mode worker scaffolding these trials used (`kernel_thread_create()`,
+  `unready_release_and_exit()` and the `kernel_thread_checkpoint()`
+  continuation save) had no live caller and was removed.  A future worker
+  needs all three again: a constructor that queues through `ready()`, a sleep
+  that enters `kernel_exit()` at once, and a save of the S-mode continuation
+  into `thp->reg` (S-mode traps return from a stack frame and leave it stale).
 - The first live worker is intentionally narrow: it runs only after the exiting
   thread has woken its joiner, removed itself from `prp->threads`, and completed
   CPU/name cleanup.  It owns only the RCU grace period, thread-pin drain,
@@ -565,7 +545,7 @@ the sequential resource and authority safety the litmus cannot: `ipc-pool-pairin
 model-checks the soul freelist alloc/free pairing that backs the IPC message
 pools (no double hand-out, no double free, freelist integrity, no leak), and
 `ipc-cap-authority` model-checks the `cop != object` check/use recheck in
-`inline_lookup_connect` (only the capability-authorized connect_t is ever used;
+`connect_lookup_in` (only the capability-authorized connect_t is ever used;
 a slot reused by a concurrent revoke cannot be reached through a stale
 capability).  Each harness also builds under `-DPLANT_BUG` and must fail, so the
 green result cannot come from vacuous assertions.
@@ -861,7 +841,7 @@ config change that alters codegen is a review event, not an automatic pass.
 Coverage boundary, stated plainly: the gate freezes the two standalone callee
 bodies, the shared authority validator and the object lookup, because those are
 where every mistrainable magnitude (bounds) compare on the send authority path
-lives.  The caller-side glue in inline_lookup_connect (kernel/ipc/fastmsg.c) is
+lives.  The caller-side glue in connect_lookup_in (kernel/include/core/globals.h) is
 static inline with no standalone symbol, so its branches (the generation
 discriminator that picks the cap path over the legacy coid path, the
 side-channel-vs-fd vector select, and the cop != object recheck after the

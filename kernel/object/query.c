@@ -14,10 +14,7 @@ static const unsigned vec_offset[] = {
     offsetof(process_t, timers),
 };
 
-/* The size of an object a query of type and subtype finds: as many bytes as a
- * copy of it may take. A channel with more state past its channel_t gives only
- * the channel_t.
- */
+/* Bytes a copy of the queried object may take (a channel: its channel_t). */
 static size_t query_object_size(unsigned type, int subtype)
 {
     switch (type) {
@@ -28,9 +25,8 @@ static size_t query_object_size(unsigned type, int subtype)
         case _QUERY_PROCESS_VECTOR:
             return sizeof(process_t);
         case _QUERY_PROCESS_CHANCONS:
-            /* Channels and server connections: no lock orders this read against
-             * the publication of a slot, so its type may not be set yet. Take
-             * the smaller.
+            /* No lock orders this against slot publication, so the type may not
+             * be set yet: take the smaller.
              */
             return sizeof(connect_t) < sizeof(channel_t) ? sizeof(connect_t)
                                                          : sizeof(channel_t);
@@ -53,11 +49,10 @@ static size_t query_object_size(unsigned type, int subtype)
 }
 
 
-/* Find a kernel object for query_object, and copy it into objbuf if one is
- * given, at most objsize bytes and never more than the object has. An interrupt
- * attachment is copied as a whole snapshot (struct interrupt_query_entry): for
- * a buffer smaller than that, *err is set to ERANGE and NULL returned, so the
- * caller tells it from the end of the list.
+/* Find an object for query_object and copy at most min(objsize, its size) into
+ * objbuf. An interrupt attachment is a whole struct interrupt_query_entry or
+ * nothing: a smaller buffer gets *err = ERANGE and NULL, so the caller can tell
+ * it from the end of the list.
  */
 void *nano_query(unsigned type,
                  unsigned index1,
@@ -94,10 +89,7 @@ void *nano_query(unsigned type,
                        subtype <= _QUERY_PROCESS_TIMERS &&
                        (obj = prp = vector_search(vecp, PINDEX(index1), 0)) &&
                        (prp->pid == index1) && (index1 != 0)) {
-                /* subtype indexes vec_offset[]; reject any value (e.g. the
-                 * slot-less _QUERY_PROCESS_SYNCS, or an out-of-range one) that
-                 * would read past the 4-entry table.
-                 */
+                /* subtype indexes the 4-entry vec_offset[] */
                 obj = vector_search(
                     (vector_t
                          *) ((uintptr_t) prp +
@@ -116,10 +108,7 @@ void *nano_query(unsigned type,
             if (obj && next)
                 *next = found;
 
-            /* The snapshot is in the layout procfs reads; its event is zeroed
-             * when the attachment has none. A buffer too small for it gets
-             * nothing, rather than a write past its end, and an error.
-             */
+            /* procfs layout; event zeroed when the attachment has none */
             if (obj && objbuf) {
                 if (objsize < sizeof(snap)) {
                     *err = ERANGE;

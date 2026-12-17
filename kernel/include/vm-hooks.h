@@ -19,17 +19,9 @@ struct _procfs_debug_info;
 struct _mem_debug_info;
 struct fault_info;
 
-/* Signature note on "pid_t pid" first arg:
- *
- * After the heap-PTE_U=0 / U-mode-roottask flip, the roottask half of this
- * table (struct vm_ops_t "vm_ops") cannot dereference the kernel- allocated
- * process_t pointer — heap is PTE_U=0, U-mode loads fault. For functions called
- * from roottask context, pid is the canonical handle: root_proc(pid) gets you
- * the roottask-half state (map list, rlimit, anon, …), and root_proc(pid)->adp
- * gets you the kernel-half pointer to pass into pte_* kernel extensions.
- *
- * The kernel half (vm_ops, kernel/mm/core.c) ignores pid where it still has prp
- * in scope. The two halves share the same MMF table shape.
+/* The roottask half of these tables cannot dereference process_t (PTE_U=0
+ * heap), so its handle is pid (root_proc(pid)); the kernel half ignores pid
+ * where it has prp. Both share the MMF table shape.
  */
 #define MM_FUNCS(extra)                                                        \
     MMF(void, init_mem, (int phase), extra)                                    \
@@ -132,7 +124,6 @@ typedef struct vm_ops_entry {
 } vm_ops_t;
 
 #define MMF_PROTO(r, f, p, e) extern r e##_##f p;
-#define MMF_DEFN(r, f, p, e) e##_##f,
 
 /* Process lifecycle callbacks */
 typedef struct proc_hooks_entry {

@@ -3,107 +3,36 @@
  * "LICENSE" for information on usage and redistribution of this file.
  *
  * Synchronization-primitive kernel calls (slots 78..87 in
- * internal/include/sys/calls.h): SYNC_CREATE, SYNC_DESTROY, SYNC_MUTEX_LOCK,
- * SYNC_MUTEX_UNLOCK, SYNC_CONDVAR_WAIT, SYNC_CONDVAR_SIGNAL, SYNC_SEM_POST,
- * SYNC_SEM_WAIT, SYNC_CTL, SYNC_MUTEX_REVIVE.
+ * internal/include/sys/calls.h), modeled on FreeBSD's kern_umtx.c: waiters
+ * queue on a fixed hash of per-chain spinlocks keyed by the user sync_t's
+ * physical address; there is no per-primitive kernel object and no WAIT_PENDING
+ * bridge bit (busy-spinning on it deadlocked cv_wait against cv_signal across
+ * three CPUs).
  *
- * An alternative design — a per-sync "ksync_t" object, with every distinct user
- * "sync_t" getting a heap-allocated kernel object registered in a global
- * "sync_hash" and a priority-ordered wait list ("pril_head_t") embedded in it —
- * was rejected. In that scheme wakers walk "syp->waiting" and cross-CPU
- * synchronization between cv_wait and cv_signal relies on a
- * "RTMUX_ITF_WAIT_PENDING" bridge bit and busy-spinning walkers.
+ * - The chain lock is held across the user lock-word re-check AND the
+ *   wait-queue insert, which closes the cv_wait release-and-block gap: a
+ *   cv_signal must take the same chain lock to observe waiters.
+ * - cv_wait releases its mutex through the mutex_unlock primitive; there is
+ *   no nested sync_wakeup inside the cv_wait body.
+ * - Queue linkage reuses thread_t's next/prev slots, free in STATE_MUTEX /
+ *   STATE_CONDVAR / STATE_SEM (send/reply use them only in STATE_SEND /
+ *   STATE_REPLY). thp->blocked_on stays NULL for sync waits; mutex
+ *   contenders publish blocked_on_turnstile for PI. thp->sync_wait_key holds
+ *   the exact key, so wakers skip unrelated keys colliding in one chain.
+ * - PRIO_INHERIT contention creates a per-key turnstile and applies bounded
+ *   PI; PRIO_PROTECT and robust mutexes also take the kernel path (ceiling
+ *   checks; holder records for EOWNERDEAD). sync_ctl and sync_mutex_revive
+ *   are stubs.
  *
- * The WAIT_PENDING bridge is unsafe under the BKL-less design: the cv_wait body
- * sets WAIT_PENDING, then unlocks the bound mutex, which internally
- * sync_wakeup's that mutex's wait list — and that nested sync_wakeup can
- * busy-spin on yet ANOTHER waiter's WAIT_PENDING. A concurrent cv_signal on a
- * third CPU, spinning on cv_wait's own WAIT_PENDING, completes a triangular
- * wait → system-wide deadlock.
+ * Locking: the chain lock is LOCK_CLASS_TURNSTILE, below SCHED, so
+ * unready_release/block_release take SCHED while the chain lock is held and
+ * drop it once pc_curthread is updated (see the turnstile-block step in
+ * ksys_sync_mutex_lock). Two-chain operations lock in address order.
  *
- * This implementation draws on FreeBSD's "kern/kern_umtx.c" — a design proven
- * on millions of SMP systems over twenty years. The borrowed ideas, in plain
- * terms:
- *
- * 1. Per-key wait queue, hash-indexed by user sync_t address. No heap object
- * per primitive: just a fixed-size table of "chains" and the user "sync_t"'s
- * memory itself for the lock word.
- *
- * 2. Per-chain spinlock instead of one global sync_slock. Lock contention
- * scales with the hash table size, not workload size.
- *
- * 3. Chain lock held across the userspace lock-word read AND the wait-queue
- * insert. That single critical section closes the POSIX cv_wait atomicity gap
- * (release-the-mutex-and-block) WITHOUT a bridge flag — concurrent cv_signal
- * must take the same chain lock to observe waiters, so it sees the waiter
- * cleanly inserted.
- *
- * 4. NO recursive sync_wakeup inside the cv_wait body. cv_wait releases the
- * bound mutex via the same kernel primitive used by mutex_unlock kcall, and the
- * mutex's wait queue is woken naturally — no nested critical-section walking.
- *
- * 5. thread_t's existing "next.thread" / "prev.thread" doubly-linked slots
- * (PRIL_ENTRY_FIELDS, see objects.h:154) carry the chain queue linkage. These
- * slots are unused while a thread is in STATE_MUTEX / STATE_CONDVAR / STATE_SEM
- * (the channel send/reply uses overlap on STATE_SEND / STATE_REPLY — disjoint).
- * Mutex contenders additionally publish blocked_on_turnstile so PI propagation
- * does not have to reuse blocked_on.
- *
- * Implementation status:
- *
- * * IMPLEMENTED: mutex_lock, mutex_unlock, cv_wait, cv_signal/broadcast,
- * sem_wait, sem_post, sync_create, sync_destroy. Wakes are priority ordered per
- * key. PRIO_INHERIT mutex contention creates a per-key turnstile, copies the
- * observed owner identity into kernel state, and applies bounded priority
- * inheritance. PRIO_PROTECT mutexes enter through the kernel path for ceiling
- * validation and boost/deboost. Robust mutexes enter it too, so that the kernel
- * records their holder and reports EOWNERDEAD when it dies (ROBUST MUTEXES
- * below).
- *
- * * STUBBED (return ENOERROR / EINVAL as appropriate; safe but functionally
- * incomplete): sync_ctl, sync_mutex_revive (mutex ownership-revival without a
- * record of the holder; refused for robust mutexes).
- *
- * * SPECIAL-RETURN SHIM: sync_mutex_lock is still exported for special-return.c
- * (ACQUIRE_MUTEX handling) — it calls into the chain-based implementation.
- *
- * * The "ksync_t" struct (objects.h) is no longer instantiated.
- * "thp->blocked_on" stays NULL for all sync waits so force-ready paths skip
- * ksync_t hold-list surgery. "thp->sync_wait_key" records the exact user sync_t
- * key while a thread is chain-queued. Wakers filter by that key, so unrelated
- * primitives that collide in the same hash chain do not share wait queues.
- *
- * Locking discipline:
- *
- * - Per-chain kspinlock, rank LOCK_CLASS_TURNSTILE — BELOW SCHED in rank order
- * so that unready_release/block_release can take SCHED while the chain lock is
- * still held, then drop the chain lock at the precise moment pc_curthread has
- * been updated. This avoids the dispatch-double-entry hazard (see the block
- * comment in ksys_sync_mutex_lock's turnstile-block step).
- * - Chain lock is held briefly across queue mutations and adjacent atomic ops
- * on the user lock word. Scheduler handoff helpers may take SCHED while
- * releasing the chain lock.
- * - Two-chain operations (cv_wait: cv chain + mutex chain) acquire in address
- * order to avoid ABBA.
- *
- * Waker → waiter handshake:
- *
- * Waiter (cv_wait, mutex_lock slow path, sem_wait): chain_lock(C); atomic
- * re-check of sync state (POSIX double-check); enqueue self; mark thp->state =
- * STATE_*; chain_unlock(C); unready(thp, STATE_*); -- dispatcher picks new
- * active
- *
- * Waker (cv_signal, mutex_unlock, sem_post): chain_lock(C); atomic update of
- * sync state (clear owner / inc count); dequeue head waiter (if any); mark
- * waiter->state = STATE_READY; chain_unlock(C); ready(waiter);
- *
- * Critical invariant: state transition (RUNNING → STATE_*) and queue insert
- * happen under the chain lock. A concurrent waker that sees the waiter on the
- * queue is guaranteed to see state != RUNNING, so ready_default's INVARIANT-2
- * (state != RUNNING at ready time) holds without a WAIT_PENDING bridge. The
- * waiter calls unready AFTER releasing the chain lock — unready() reads state,
- * which has already been transitioned, and proceeds to block() with no extra
- * synchronization needed.
+ * Invariant: the RUNNING -> STATE_* transition and the queue insert happen
+ * under the chain lock, so a waker that finds a waiter queued sees state !=
+ * RUNNING (ready_default's INVARIANT-2). The waiter calls unready after
+ * dropping the chain lock.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -143,26 +72,15 @@ struct turnstile_entry {
     thread_t *bound; /* waiters bound but not yet queued, chain lock */
 };
 
-/* Physical address of a user VA in the current process (arch/riscv/cpu-pte.c).
- */
 extern int cpu_uvaddr_to_paddr(uintptr_t vaddr, paddr_t *pa);
 
-/* Resolve the wait-queue key for a user sync object: its physical address, so
- * the same physical lock word rendezvouses across every process that maps it
- * (and two processes' private syncs at the same virtual address get distinct
- * keys). The key is opaque — only hashed and compared, never dereferenced.
+/* The wait-queue key is the lock word's physical address, so a shared word
+ * rendezvouses across processes. Runs in the caller's address space and before
+ * any chain lock: as_slock covers only the page-table walk (vs munmap) and
+ * never nests under LOCK_CLASS_TURNSTILE.
  *
- * Must run in the calling user thread's address space (a sync kcall) and BEFORE
- * the chain lock (the walk can fault; nothing may hold LOCK_CLASS_ TURNSTILE).
- * sync_probe() has already faulted the lock word in. as_slock is held only
- * across the page-table walk so a concurrent munmap cannot free a page-table
- * page under it; it is released before any chain lock, so it never nests under
- * LOCK_CLASS_TURNSTILE.
- *
- * Returns 0 with *key set, or -1 if the address no longer resolves (the mapping
- * vanished mid-operation — buggy user code); callers error the op (EFAULT)
- * rather than fall back to a virtual-address key, which could split a sync's
- * waiters across two keys.
+ * Returns -1 if the mapping vanished; callers fail with EFAULT rather than fall
+ * back to a virtual key, which could split one sync's waiters across two keys.
  */
 static int sync_resolve_key(sync_t *sync, sync_key_t *key)
 {
@@ -178,10 +96,8 @@ static int sync_resolve_key(sync_t *sync, sync_key_t *key)
     return 0;
 }
 
-/* Hash a wait-queue key into a chain index. The bottom 4 bits of a sync key are
- * always zero (a sync_t is 16 B aligned by ABI, and shared keys are page+16 B
- * aligned), so the hash shifts them out. A small bit-spread defeats trivial
- * stride patterns from arrays of mutexes.
+/* The low 4 key bits are zero (sync_t is 16 B aligned); the spread defeats
+ * strides from arrays of mutexes.
  */
 static inline unsigned sync_chain_idx(sync_key_t key)
 {
@@ -191,18 +107,16 @@ static inline unsigned sync_chain_idx(sync_key_t key)
     return (unsigned) (a & SYNC_CHAIN_MASK);
 }
 
-/* Return the chain that owns the wait queue for "key". */
 static inline struct sync_chain *sync_chain_of(sync_key_t key)
 {
     return &sync_chains[sync_chain_idx(key)];
 }
 
-/* Lock two sync chains in canonical address order.
+/* Lock two chains in address order.
  *
- * Returns non-zero when both keys hash to the same chain, in which case the
- * single underlying kspinlock was acquired once. CONFIG_LOCK_DEBUG consumes the
- * explicit allowance below to reject ad hoc TURNSTILE same-class nesting
- * outside this helper.
+ * Returns non-zero when they are the same chain (locked once). The lock_debug
+ * allowance makes CONFIG_LOCK_DEBUG reject TURNSTILE same-class nesting
+ * anywhere else.
  */
 static int sync_lock_two(struct sync_chain *a, struct sync_chain *b)
 {
@@ -222,9 +136,6 @@ static int sync_lock_two(struct sync_chain *a, struct sync_chain *b)
     return 0;
 }
 
-/* Initialize the chain hash table. Called once at boot from kernel_init(): sets
- * up every chain's spinlock and empties its queue.
- */
 void rdecl sync_init(void)
 {
     kspinlock_init(&sync_pi_slock, LOCK_CLASS_TURNSTILE_OWNER, "sync_pi_slock");
@@ -306,17 +217,11 @@ static void sync_pi_loan_set_locked(turnstile_t *ts, unsigned priority)
         pril_add(&ts->owner->owned_turnstiles, &ts->owner_loan);
 }
 
-/* The owner word carries only the low 15 pid bits (pid << 16, bit 31 is the
- * waiting flag), but pids are generation-tagged and exceed 0x7fff after eight
- * process exits. Compare only the bits the word can hold, or every owner whose
- * pid is that large looks ownerless and PI/deadlock detection silently stops.
- *
- * The truncation makes the word ambiguous across eight pid generations of one
- * process slot, and the tid check does not bound that (every process has a tid
- * 0). It only matters for a word left behind in shared memory by an owner that
- * died without releasing, and the effect is limited to a misplaced PI boost;
- * the full pid cannot be recovered from the 32-bit owner word without widening
- * it.
+/* The owner word holds only the low 15 pid bits (bit 31 is the waiting flag),
+ * but generation-tagged pids exceed 0x7fff, so compare only those bits or large
+ * pids look ownerless and PI/deadlock detection stops. The truncation is
+ * ambiguous across pid generations of one slot; that only misplaces a PI boost
+ * for a word left in shared memory by a dead owner.
  */
 static thread_t *sync_lookup_owner_pin(unsigned long owner_word)
 {
@@ -347,14 +252,12 @@ static thread_t *sync_lookup_owner_pin(unsigned long owner_word)
     return thp;
 }
 
-/* Caller holds sync_pi_slock. Refresh owner->pi_loan, the priority its PI
- * waiters and PRIO_PROTECT ceilings lend it: the highest waiter on any
- * turnstile it owns, its held ceiling floor, and `floor` (a waiter bound to one
- * of its turnstiles but not yet queued there).
+/* Caller holds sync_pi_slock. Refresh owner->pi_loan from its highest owned
+ * turnstile waiter, held ceiling floor, and `floor` (a bound, not yet queued
+ * waiter).
  *
- * Returns the effective priority, max(base, loans). Recompute is therefore
- * idempotent: it never deboosts a thread below a ceiling it still holds or a
- * message it still serves.
+ * Returns max(base, loans), so recompute is idempotent and never deboosts below
+ * a held ceiling or a message being served.
  */
 static unsigned sync_pi_target_locked(thread_t *owner, unsigned floor)
 {
@@ -407,25 +310,16 @@ void rdecl thread_send_publish(thread_t *thp, channel_t *chp)
     }
 }
 
-/* Bring thp->priority to thread_effective_prio(thp).
+/* Bring thp->priority to thread_effective_prio(thp); returns if it changed.
  *
- * The inputs (base and loans) are stored by other harts without a common lock,
- * so the read-and-adjust is serialized under sync_pi_slock, and every input
- * writer calls this after its store. The last of them to take the lock then
- * reads every store made before it and leaves the matching value; an earlier
- * one cannot overwrite it afterwards. The unlocked comparison only skips the
- * lock when nothing is to be done; a writer that skips it stored before the
- * comparison, so the holder of the lock, re-reading after its own adjust, sees
- * that store. The IPC fast path stores thp->priority directly into a thread on
- * no queue and then calls this (thread_prio_settle).
+ * Input writers (base, loans) store without a common lock and then call this;
+ * the read-and-adjust is serialized under sync_pi_slock, so the last caller
+ * sees every earlier store. A writer skipping the lock on the unlocked peek
+ * stored before it, so the lock holder's re-read after adjusting sees it.
  *
- * adjust_priority takes the dispatch and, for a SEND or sync waiter, channel or
- * sync locks, all ranked above sync_pi_slock. The re-sort on the waiter's sync
- * chain needs a chain lock, ranked below, so it runs after the unlock; it reads
- * the priority under the chain lock and so files the thread by the latest
- * value.
- *
- * Returns whether the priority changed.
+ * adjust_priority's dispatch/channel/sync locks rank above sync_pi_slock; the
+ * sync-chain re-sort needs a chain lock, ranked below, so it runs after the
+ * unlock and reads the priority under the chain lock.
  */
 static bool prio_apply(thread_t *thp,
                        kdispatch_t *dpp,
@@ -450,9 +344,8 @@ static bool prio_apply(thread_t *thp,
         cpu_smp_mb();
     }
 
-    /* A PI contender can still be running in the unlocked propagation window.
-     * Its turnstile already includes its effective priority. Copy the immutable
-     * key while the binding is protected by the PI lock.
+    /* A PI contender may still be running; copy the immutable key while the PI
+     * lock protects the binding.
      */
     sync_key_t key = 0;
     if (changed && thp->blocked_on_turnstile)
@@ -481,22 +374,15 @@ struct prio_ipc_hop {
     unsigned pending; /* SEND: the pending loan on chp */
 };
 
-/* Find the IPC hop for cur, which waits on no turnstile, under the lock of the
- * channel it waits on.
+/* Find the IPC hop for cur (on no turnstile); false when there is none.
  *
- * Returns false when there is none.
- *
- * The client's blocked_on names its connection in STATE_SEND and STATE_REPLY,
- * and both states leave the channel's queue only under chp->lock, so with the
- * lock held and the state and blocked_on rechecked, args.ms is the live union
- * member (every other state reuses it) and args.ms.server is either NULL or a
- * server that has not finished tearing down: a server's teardown clears its
- * client's link before draining RCU, and this kcall is an RCU-sched reader. The
- * server must still name cur as its client. Its loan generation is read before
- * that check: a receive sets the new client before it bumps the generation, so
- * a generation read before the check is never newer than the client it saw.
- * WAIT_PENDING (a send or receive still moving cur between queues) is not
- * waited out; the transition it guards lends to the new server itself.
+ * STATE_SEND/REPLY are left only under chp->lock, so with it held and state and
+ * blocked_on rechecked, args.ms is the live union member and args.ms.server is
+ * NULL or not yet torn down (teardown clears the link before draining RCU; this
+ * kcall is an RCU-sched reader). The loan generation is read before the client
+ * check: a receive sets the client before bumping it, so the generation is
+ * never newer than the client seen. WAIT_PENDING is not waited out; that
+ * transition lends to the new server itself.
  */
 static bool prio_ipc_hop_find(thread_t *cur, struct prio_ipc_hop *hop)
 {
@@ -542,17 +428,12 @@ static bool prio_ipc_hop_find(thread_t *cur, struct prio_ipc_hop *hop)
     return found;
 }
 
-/* Slots scanned per hold of vec_slock in channel_next_server. */
 #define CHANNEL_SCAN_BATCH 32
 
-/* The next thread of prp, from slot *ip on, that last received on chid, or NULL
- * at the end of the vector; *ip is left past it. The vector is read under
- * vec_slock, as vector_add regrows it under that lock. The thread returned
- * stays valid after the lock is dropped because the caller is still in its
- * kernel call, an RCU-sched read section, and thread_destroy waits for a grace
- * period before it frees a thread. A hold scans at most CHANNEL_SCAN_BATCH
- * slots, so the interrupts-off window stays fixed; the caller's raise checks
- * the channel again.
+/* Next thread of prp from slot *ip that last received on chid, or NULL at the
+ * end. The result outlives vec_slock because the caller's kcall is an RCU-sched
+ * reader and thread_destroy waits a grace period. CHANNEL_SCAN_BATCH bounds the
+ * interrupts-off window per hold; the caller's raise rechecks the channel.
  */
 static thread_t *channel_next_server(process_t *prp, int32_t chid, unsigned *ip)
 {
@@ -593,12 +474,9 @@ void rdecl channel_lend_pending(channel_t *chp, unsigned pending, bool walk)
 
         inject_loan_match_window(chp);
 
-        /* The send may have been received since it was queued, and the receive
-         * reset the loan under chp->lock. Raise under that lock too, and only
-         * as far as the queue still asks, so a loan for what is gone is never
-         * lent. The raise checks the channel in the same word, so a thread that
-         * received on another channel meanwhile is not raised. One thread at a
-         * time keeps the interrupts-off span short.
+        /* A receive resets the loan under chp->lock, so raise under it and only
+         * as far as the queue still asks. The raise checks the channel in the
+         * same word, skipping a thread that moved to another channel.
          */
         kspinlock_lock(&chp->lock);
         queued = channel_pending_loan_locked(chp);
@@ -619,29 +497,17 @@ static turnstile_t *sync_thread_blocked_ts_ref(thread_t *thp);
 static void sync_turnstile_unref_deferred(turnstile_t *ts);
 static thread_t *sync_turnstile_owner_pin(turnstile_t *ts);
 
-/* Carry a priority change along the wait-for chain.
+/* Carry a priority change along the wait-for chain, starting at turnstile `ts`
+ * that `waiter` binds to, or at pinned thread `cur` (the caller's reference or
+ * pin is consumed). A turnstile boosts its owner and continues from what the
+ * owner waits on; a REPLY-blocked thread re-lends its request loan to its
+ * server and continues there unless a newer loan replaced it; a SEND-blocked
+ * thread raises its channel's servers' pending loan and stops.
  *
- * The walk starts either at the turnstile `ts` that `waiter` is binding to (the
- * caller passes a reference it gives up), or at the pinned thread `cur` whose
- * priority just changed (the caller gives up the pin). Each step goes one of
- * three ways:
- *
- *   - a turnstile: boost its owner to max(its own target, waiter->priority)
- *     and continue with the turnstile the owner waits on, if any;
- *   - a REPLY-blocked thread: lend its priority to the server serving it (the
- *     request loan that server took at receive) and continue from that
- *     server, unless a newer loan replaced that one (the server no longer
- *     waits on behalf of this chain, so the walk ends);
- *   - a SEND-blocked thread: raise the pending loan of the threads serving
- *     its channel; the walk ends there.
- *
- * Every step continues even when nothing changes, so a cycle back to `waiter`
- * is still found. Bounds: SYNC_PI_MAX_DEPTH turnstiles, with a revisit or that
- * cap returning EDEADLK (a deadlock the contender must hear about), and
- * CONFIG_PRIO_REPLY_DEPTH IPC hops, past which the walk stops, leaves the
- * remaining threads as they were, and counts prio_reply_depth_overflow. An IPC
- * hop that reaches `waiter` is a cycle too and returns EDEADLK. No spinlock is
- * held from one step to the next.
+ * Steps continue even when nothing changes, so a cycle back to `waiter` is
+ * found. A revisit, SYNC_PI_MAX_DEPTH turnstiles, or an IPC hop reaching
+ * `waiter` returns EDEADLK; past CONFIG_PRIO_REPLY_DEPTH IPC hops the walk
+ * stops and counts prio_reply_depth_overflow. No spinlock is held across steps.
  */
 static int prio_chain_walk(thread_t *waiter, turnstile_t *ts, thread_t *cur)
 {
@@ -706,9 +572,7 @@ static int prio_chain_walk(thread_t *waiter, turnstile_t *ts, thread_t *cur)
             break;
         }
         if (hop.chp) {
-            /* channel_t outlives this kcall's RCU-sched section; its process
-             * threads are walked unpinned, as the send path does.
-             */
+            /* channel_t outlives this kcall's RCU-sched section. */
             channel_lend_pending(hop.chp, hop.pending, false);
             tthread_unpin(cur);
             break;
@@ -720,14 +584,11 @@ static int prio_chain_walk(thread_t *waiter, turnstile_t *ts, thread_t *cur)
             break;
         }
 
-        /* Lend cur's current priority as the request loan srv took from it. A
-         * failed swap with the same generation is another walk for the same
-         * client getting there first: retry with cur's priority as it is now,
-         * so the later change is the one that stays. A different generation
-         * means srv took a newer client or replied since; that loan is then the
-         * one to keep, and srv no longer waits for cur's request, so the walk
-         * ends: going on would lend `floor` to the owners downstream of a
-         * server that no longer serves this chain.
+        /* Re-lend cur's priority as srv's request loan. A failed swap with the
+         * same generation lost to another walk for this client: retry with the
+         * current priority. A new generation means srv moved on; keep its loan
+         * and stop, or `floor` would leak to owners downstream of a server that
+         * no longer serves this chain.
          */
         lent = false;
         for (;;) {
@@ -766,10 +627,8 @@ static int prio_chain_walk(thread_t *waiter, turnstile_t *ts, thread_t *cur)
     return result;
 }
 
-/* Follow a priority change of thp along whatever it is blocked in: the PI
- * turnstile it waits on, or the channel it is SEND- or REPLY-blocked on. The
- * unlocked peeks only skip a thread blocked in none of them; the walk
- * revalidates under its own locks.
+/* Follow thp's priority change into its PI turnstile or SEND/REPLY channel. The
+ * unlocked peeks only filter; the walk revalidates under its locks.
  */
 static void prio_chain_from(thread_t *thp)
 {
@@ -815,10 +674,9 @@ static void sync_pi_recompute_owner_held(thread_t *owner,
     (void) sync_pi_target_locked(owner, 0);
     kspinlock_unlock(&sync_pi_slock);
 
-    /* Under a held chain lock (the condvar wait leg) the owners recomputed are
-     * the caller and the thread it hands the mutex to; neither is IPC-blocked
-     * or queued on a foreign chain, so there is no chain to follow, and
-     * following one would nest chain locks out of order.
+    /* With a chain lock held (condvar wait leg) the owner is the caller or the
+     * mutex handoff target, neither IPC-blocked nor on a foreign chain; walking
+     * would nest chain locks out of order.
      */
     if (prio_apply(owner, owner->dpp, 1, held) && !held)
         prio_chain_from(owner);
@@ -829,10 +687,8 @@ static void sync_pi_recompute_owner(thread_t *owner)
     sync_pi_recompute_owner_held(owner, NULL);
 }
 
-/* After a failed contended lock: the walk may have lent the contender's
- * priority further down the chain than the owner, and the owner's own priority
- * need not have changed, so walk the chain again unconditionally to take the
- * contender's floor back out.
+/* After a failed contended lock the contender's floor may sit beyond the owner
+ * even if the owner's priority is unchanged, so always re-walk the chain.
  */
 static void sync_pi_recompute_chain(thread_t *owner)
 {
@@ -902,9 +758,8 @@ static void sync_turnstile_record_owner(turnstile_t *ts, unsigned long owner)
 
     owner &= ~RTMUX_SYNC_WAITING;
 
-    /* If we already track this exact owner word but lost the thread pointer,
-     * the tid/pid may have been recycled onto a different thread. Don't re-pin
-     * and boost a stranger — bail and leave the turnstile ownerless.
+    /* Same owner word but the thread pointer was lost: the tid may have been
+     * recycled, so leave the turnstile ownerless rather than boost a stranger.
      */
     kspinlock_lock(&sync_pi_slock);
     stale_owner = !ts->owner && ts->owner_word == owner && ts->owner_tid >= 0;
@@ -951,11 +806,8 @@ static void sync_turnstile_update_max_locked(struct sync_chain *c,
     kspinlock_unlock(&sync_pi_slock);
 }
 
-/* Caller holds the chain lock. A PI lock binds to the turnstile, lends its
- * priority with the chain lock dropped, and only then queues. Until it queues
- * it is on the bound list, which the turnstile maximum counts: a recompute in
- * that window (a handoff, another waiter leaving) must not take the loan back
- * from the owner.
+/* Caller holds the chain lock. A PI locker binds, lends with the chain lock
+ * dropped, then queues; the bound list keeps its loan counted in that window.
  */
 static void sync_turnstile_bind_waiter(turnstile_t *ts, thread_t *thp)
 {
@@ -969,9 +821,7 @@ static void sync_turnstile_bind_waiter(turnstile_t *ts, thread_t *thp)
     kspinlock_unlock(&sync_pi_slock);
 }
 
-/* Caller holds the chain lock. Take thp off ts's bound list; a queued waiter is
- * not on it, so a miss is normal.
- */
+/* Chain lock held. A miss is normal: queued waiters are unbound. */
 static void sync_turnstile_bound_remove_locked(turnstile_t *ts, thread_t *thp)
 {
     for (thread_t **pp = &ts->bound; *pp; pp = &(*pp)->ts_bound_next) {
@@ -985,14 +835,10 @@ static void sync_turnstile_bound_remove_locked(turnstile_t *ts, thread_t *thp)
 
 /* Caller holds c->lock, the chain thp is queued on or bound to.
  *
- * thp->blocked_on_turnstile is written only under that chain lock (the bind
- * above and the clear here; a turnstile hashes to the chain of the key its
- * waiters queue under), so it cannot change while the lock is held and a NULL
- * read needs no other lock. That keeps the global PI lock off every wake,
- * timeout and signal of a waiter that inherits nothing: a semaphore, a
- * condition variable, a mutex without PRIO_INHERIT. The clear itself stays
- * under sync_pi_slock, which is what lets sync_thread_blocked_ts_ref() read the
- * pointer and take its reference without the chain lock.
+ * thp->blocked_on_turnstile is written only under that chain lock, so a NULL
+ * read needs no other lock: non-PI waits never touch the global PI lock. The
+ * clear stays under sync_pi_slock so sync_thread_blocked_ts_ref() can read and
+ * reference it without the chain lock.
  */
 static void sync_turnstile_unbind_waiter_locked(struct sync_chain *c,
                                                 thread_t *thp)
@@ -1060,11 +906,8 @@ static int sync_pi_propagate(thread_t *waiter, turnstile_t *start_ts)
 }
 
 #ifdef CONFIG_DEBUG_INJECT
-/* Debug builds: crash if thp is still linked on any sync wait chain. A thread
- * that leaves STATE_MUTEX, STATE_CONDVAR or STATE_SEM, or is freed, while still
- * on a chain leaves the chain head or a neighbour pointing into memory the next
- * user of its next/prev links reuses: later wakers then ready threads that wait
- * on nothing. what names the caller's check.
+/* Debug builds: crash if thp, leaving a sync wait state or being freed, is
+ * still linked on a chain (its next/prev links would be reused under it).
  */
 void sync_chains_assert_not_queued(const thread_t *thp, const char *what)
 {
@@ -1072,14 +915,10 @@ void sync_chains_assert_not_queued(const thread_t *thp, const char *what)
         struct sync_chain *c = &sync_chains[i];
         unsigned steps = 0;
 
-        /* No chain lock: callers may hold one, and thp is not being enqueued
-         * while it is readied or freed, so a racing walk cannot invent a hit.
-         */
+        /* No chain lock: callers may hold one; thp cannot be enqueued now. */
         for (thread_t *cur = c->head; cur && steps < 4096;
              cur = cur->next.thread, steps++) {
-            /* A waiter's wake unlinks it and clears prev; a link left behind
-             * keeps it, which tells a real leak from a racing walk.
-             */
+            /* A wake clears prev; a non-NULL prev marks a real leak. */
             if (cur != thp || !thp->prev.thread)
                 continue;
             kprintf(
@@ -1104,9 +943,8 @@ void sync_chains_assert_readied(const thread_t *thp)
 
 #endif
 
-/* Wait queue primitives (LINK2 on thread_t next.thread/prev.thread). */
+/* Wait queues on thread_t next/prev; all callers hold the chain lock. */
 
-/* Caller holds chain lock. */
 static void sync_enqueue(struct sync_chain *c, sync_key_t key, thread_t *thp)
 {
     thread_t *cur = c->head;
@@ -1115,21 +953,13 @@ static void sync_enqueue(struct sync_chain *c, sync_key_t key, thread_t *thp)
     thp->blocked_on = NULL;
     IPC_BLK(thp);
 
-    /* The physical chain list may contain unrelated sync keys. Preserve FIFO
-     * order across equal priorities for this key, but insert before the first
-     * lower-priority waiter for the same key. Wakers scan by key, so unrelated
-     * colliding keys remain isolated.
+    /* Insert before the first lower-priority waiter of the same key (FIFO among
+     * equals); other keys sharing the chain are skipped by wakers.
      *
-     * Containment: thp must not already be on this chain — re-inserting it
-     * below would splice the list into a cycle (re-inserting the current head
-     * makes its next point at itself), after which every chain walk spins
-     * forever, wedging the kernel with no fault. prev.thread can NOT be used as
-     * an "already queued" flag: it aliases pril/notification pointers via
-     * PRIL_ENTRY_FIELDS, so a stale value is not proof of membership and
-     * unlinking on it faults. So fold a duplicate check into this same walk and
-     * splice thp out with valid chain pointers when found. This is a safety net
-     * for a latent double-enqueue (a wakeup path leaving thp queued), not the
-     * root fix — the leaking caller still needs to be found.
+     * Safety net for a double enqueue, which would splice the chain into a
+     * cycle that every walk then spins on: drop an existing copy of thp during
+     * this walk. prev.thread is no membership flag; it aliases pril pointers
+     * via PRIL_ENTRY_FIELDS.
      */
     while (cur) {
         if (cur == thp) {
@@ -1199,7 +1029,6 @@ static void sync_chain_requeue_waiter_locked(thread_t *thp,
         kspinlock_unlock(&c->lock);
 }
 
-/* Caller holds chain lock. */
 static void sync_dequeue(struct sync_chain *c, thread_t *thp)
 {
     if (!thp->prev.thread)
@@ -1209,7 +1038,6 @@ static void sync_dequeue(struct sync_chain *c, thread_t *thp)
     sync_turnstile_unbind_waiter_locked(c, thp);
 }
 
-/* Caller holds chain lock. */
 static int sync_has_waiter(struct sync_chain *c, sync_key_t key)
 {
     for (thread_t *cur = c->head; cur; cur = cur->next.thread) {
@@ -1219,22 +1047,16 @@ static int sync_has_waiter(struct sync_chain *c, sync_key_t key)
     return 0;
 }
 
-/* Caller holds chain lock. The WAITING bit the lock word of the mutex at key is
- * owed: RTMUX_SYNC_WAITING when a thread other than `except` waits for it, else
- * 0. A waiter counts from the moment it binds to the turnstile, not only once
- * it is queued: a PI lock drops the chain lock between the two, and a word
- * rewritten in that window from the queued waiters alone would strand it. ts is
- * the mutex's turnstile (NULL for a non-PI mutex); `except` is a queued waiter
- * about to be dequeued, which still counts in ts->contenders.
+/* The WAITING bit owed to the mutex word at key: set when a thread other than
+ * `except` (a queued waiter about to leave) waits. A PI waiter counts from its
+ * bind, not its queueing, or a word rewritten between the two would strand it.
+ * ts is the mutex's turnstile, NULL for a non-PI mutex.
  */
 static unsigned long mutex_waiting_bit_locked(struct sync_chain *c,
                                               sync_key_t key,
                                               const turnstile_t *ts,
                                               const thread_t *except)
 {
-    /* A PI waiter is counted from its bind to its dequeue, so the turnstile
-     * alone answers for the queued ones too.
-     */
     if (ts)
         return ts->contenders > (except ? 1U : 0U) ? RTMUX_SYNC_WAITING : 0;
     for (thread_t *cur = c->head; cur; cur = cur->next.thread) {
@@ -1244,8 +1066,6 @@ static unsigned long mutex_waiting_bit_locked(struct sync_chain *c,
     return 0;
 }
 
-/* Caller holds chain lock. Pop and return the highest-priority waiter for key.
- */
 static thread_t *sync_dequeue_head(struct sync_chain *c, sync_key_t key)
 {
     thread_t *best = NULL;
@@ -1261,13 +1081,10 @@ static thread_t *sync_dequeue_head(struct sync_chain *c, sync_key_t key)
     return best;
 }
 
-/* Claim the wait under its owning lock. A zero key means the waker already owns
- * the transition to READY. The key lives outside the kcall argument union and
- * cannot be overwritten by a subsequent message. A woken waiter that waits on
- * the same object again has the same key, so a caller that names one wait
- * passes its wake count (force_ready_wait): the wait is that one only if the
- * count is unchanged under the chain lock, as a waker dequeues under it before
- * ready() counts the wakeup. NULL claims any wait.
+/* Claim the wait under its chain lock; a zero key means a waker owns the
+ * transition to READY. A re-wait on the same object has the same key, so a
+ * caller naming one wait passes its wake count (force_ready_wait), checked
+ * under the chain lock (wakers dequeue before ready() counts). NULL claims any.
  */
 bool rdecl sync_chain_force_ready(thread_t *thp, const uint32_t *wake_seq)
 {
@@ -1288,10 +1105,7 @@ bool rdecl sync_chain_force_ready(thread_t *thp, const uint32_t *wake_seq)
         return false;
     }
 
-    /* Stable under the chain lock; see sync_turnstile_unbind_waiter_locked(). A
-     * waiter bound to no turnstile lends nothing and has no owner to recompute,
-     * so it leaves without touching the PI lock.
-     */
+    /* Stable under the chain lock (sync_turnstile_unbind_waiter_locked). */
     ts = thp->blocked_on_turnstile;
     owner = ts ? sync_turnstile_owner_pin(ts) : NULL;
     sync_dequeue(c, thp);
@@ -1305,27 +1119,17 @@ bool rdecl sync_chain_force_ready(thread_t *thp, const uint32_t *wake_seq)
     return true;
 }
 
-/* User sync_t probing and validation. */
-
-/* Whether the sync_t at va crosses a page boundary: its two words then lie
- * behind two mappings, and it has no single physical alias.
- */
+/* A straddling sync_t has two mappings and no single physical alias. */
 static inline bool sync_straddles_page(uintptr_t va)
 {
     return (va & (__PAGESIZE - 1)) > __PAGESIZE - sizeof(sync_t);
 }
 
-/* Validate the user pointer and fault-in the sync_t.
- *
- * Returns 0 on success, non-zero error code on failure (caller should kcall_err
- * the thread and return ENOERROR).
- */
+/* Validate the user pointer and fault in the sync_t; returns 0 or an errno. */
 static int sync_probe(thread_t *act, sync_t *sync)
 {
-    /* amoor.w never succeeds on a misaligned address and the S-mode trap is not
-     * recoverable through the xfer handler, so reject it up front. The mutex
-     * paths go on to use count and owner as whole longs (lr.d, sc.d), so the
-     * object must be aligned for sync_t, not just for the probe.
+    /* A misaligned amoor.w traps unrecoverably in S-mode, and the mutex paths
+     * use lr.d/sc.d on whole longs, so require sync_t alignment.
      */
     if (!sync || ((uintptr_t) sync & (_Alignof(sync_t) - 1)) ||
         !WITHIN_BOUNDARY((uintptr_t) sync, (uintptr_t) (sync + 1),
@@ -1336,12 +1140,7 @@ static int sync_probe(thread_t *act, sync_t *sync)
     if (xfer_atomic_or_user((volatile unsigned *) &sync->count, 0))
         return EFAULT;
 
-    /* count and owner are two aligned words, so they share a page, its mapping
-     * and its access rights unless the object straddles a page boundary: the
-     * write probe of count then answers for owner too. Only a straddling
-     * object, which the alignment check above still admits, needs the second
-     * probe.
-     */
+    /* Unless it straddles a page, owner shares count's page and rights. */
     if (sync_straddles_page((uintptr_t) sync) &&
         xfer_atomic_or_user((volatile unsigned *) &sync->owner, 0))
         return EFAULT;
@@ -1350,8 +1149,8 @@ static int sync_probe(thread_t *act, sync_t *sync)
 
 /* MUTEX */
 
-/* mutex_try_acquire() results. The positive ones mean the caller now owns the
- * mutex; the negative ones map to an errno through mutex_try_errno().
+/* mutex_try_acquire() results: positive means owned; negative maps through
+ * mutex_try_errno().
  */
 #define MUTEX_TAKEN 1          /* acquired */
 #define MUTEX_TAKEN_DEAD 2     /* acquired a robust mutex whose owner died */
@@ -1381,10 +1180,6 @@ static int mutex_robust(const sync_t *sync)
     return (sync->count & RTMUX_SYNC_ROBUST) != 0;
 }
 
-/* Try to acquire the mutex atomically.
- *
- * Returns one of the MUTEX_* results above.
- */
 static int mutex_try_acquire(thread_t *act, sync_t *sync)
 {
     unsigned long want = SYNC_OWNER(act);
@@ -1397,10 +1192,8 @@ static int mutex_try_acquire(thread_t *act, sync_t *sync)
         return MUTEX_BUSY; /* race lost, fall through to slow path */
     }
 
-    /* NOTRECOVERABLE ends any mutex whose owner is gone for good (see ROBUST
-     * MUTEXES and OWNER DEATH below). DEAD, the word that lets the next locker
-     * take the mutex, exists only on robust mutexes; on any other it reads as
-     * an owner.
+    /* DEAD (take with EOWNERDEAD) exists only on robust mutexes; on any other
+     * it reads as an owner. See ROBUST MUTEXES below.
      */
     if (owner == RTMUX_SYNC_NOTRECOVERABLE)
         return MUTEX_UNRECOVERED;
@@ -1446,10 +1239,8 @@ static int mutex_pi_enabled(sync_t *sync)
     return (sync->count & RTMUX_SYNC_PRIOINHERIT) != 0;
 }
 
-/* The PRIO_PROTECT ceiling lives in its own bits (RTMUX_SYNC_CEIL_MASK),
- * disjoint from the recursion depth, so it reads back identically whether the
- * mutex is free or held at any depth — no held-depth correction, and no window
- * against libc's user-space depth adjust.
+/* The ceiling bits are disjoint from the depth, so they read the same at any
+ * depth with no window against libc's user-space depth adjust.
  */
 static unsigned mutex_prio_ceiling(sync_t *sync)
 {
@@ -1469,10 +1260,8 @@ static int mutex_prio_ceiling_check(thread_t *act, sync_t *sync)
     return EOK;
 }
 
-/* Record that `t` now holds a PRIO_PROTECT mutex of the given ceiling. Caller
- * must NOT hold sync_pi_slock. Stores the ceiling in the held-set (up to
- * HELD_CEILING_MAX); beyond that it latches saturation and only tracks the
- * running max, which the pop path keeps conservatively until the set drains.
+/* Caller must NOT hold sync_pi_slock. Past HELD_CEILING_MAX entries saturation
+ * latches and only the running max is kept until the set drains.
  */
 static void sync_ceiling_push(thread_t *t, unsigned ceiling)
 {
@@ -1487,12 +1276,9 @@ static void sync_ceiling_push(thread_t *t, unsigned ceiling)
     kspinlock_unlock(&sync_pi_slock);
 }
 
-/* Drop one held PRIO_PROTECT mutex of the given ceiling from `t`, then
- * recompute the effective ceiling floor as the max of what remains — so an
- * out-of-order release lowers the boost to the next-highest held ceiling rather
- * than pinning it at the historical max. Caller must NOT hold sync_pi_slock.
- * While saturated the exact set is unknown, so the floor is held until the
- * count reaches zero and the tracking resets.
+/* Drop one held ceiling and recompute the floor from what remains, so an
+ * out-of-order release lowers the boost. Caller must NOT hold sync_pi_slock.
+ * While saturated the floor is held until the count drains.
  */
 static void sync_ceiling_pop(thread_t *t, unsigned ceiling)
 {
@@ -1511,9 +1297,6 @@ static void sync_ceiling_pop(thread_t *t, unsigned ceiling)
         return;
     }
 
-    /* Exact path: swap-remove one entry equal to `ceiling`, then rescan the max
-     * of the (small, bounded) remaining set.
-     */
     unsigned n = t->held_ceiling_n;
     bool found = false;
     for (unsigned i = 0; i < n; i++) {
@@ -1525,12 +1308,9 @@ static void sync_ceiling_pop(thread_t *t, unsigned ceiling)
     }
     t->held_ceiling_n = --n;
 
-    /* `ceiling` not present means the tracked set no longer matches reality —
-     * e.g. pthread_mutex_setprioceiling() changed a held mutex's ceiling in
-     * user space between the boost (pushed the old value) and this unboost
-     * (pops the new one). Recomputing the max would risk dropping a still-held
-     * higher ceiling, so stay conservative: keep the current floor and latch
-     * saturation until the set fully drains (never under-protect).
+    /* Not found: user space changed a held mutex's ceiling (setprioceiling)
+     * between push and pop. Never under-protect: keep the floor and latch
+     * saturation until the set drains.
      */
     if (!found) {
         if (n == 0) {
@@ -1552,12 +1332,8 @@ static void sync_ceiling_pop(thread_t *t, unsigned ceiling)
     kspinlock_unlock(&sync_pi_slock);
 }
 
-/* Apply/lift the priority-ceiling boost on acquire/release. Both fold the
- * ceiling into the thread's effective-priority floor (sync_pi_target_locked)
- * and then recompute, so the boost composes with PI inheritance and with other
- * held ceilings instead of clobbering them. The recompute is the only place
- * priority is set, which is why these never lower a thread that PI or a higher
- * ceiling still holds up.
+/* Ceiling boost/unboost go through the held set and the recompute, so they
+ * compose with PI and other held ceilings instead of clobbering them.
  */
 static void mutex_prio_ceiling_boost(thread_t *act, sync_t *sync)
 {
@@ -1581,28 +1357,19 @@ static void mutex_prio_ceiling_unboost(thread_t *act, sync_t *sync)
 
 /* ROBUST MUTEXES
  *
- * A robust mutex (RTMUX_SYNC_ROBUST in count) never takes the user-space fast
- * path: every acquire and every final release runs here, so the kernel knows
- * the holder and keeps a robust_hold for each mutex on the holder's robust_held
- * list. When the holder dies, robust_owner_died() hands each such mutex to its
- * highest-priority waiter, which returns from its lock with EOWNERDEAD and the
- * mutex held. With no waiter it stores RTMUX_SYNC_DEAD, and the next lock takes
- * the mutex with EOWNERDEAD instead. Either way the dead owner's depth is
- * dropped and count gains RTMUX_SYNC_INCONSISTENT, which
- * pthread_mutex_consistent() clears. A release that still finds it set stores
- * RTMUX_SYNC_NOTRECOVERABLE and fails every waiter, and every later lock, with
- * ENOTRECOVERABLE. Those states live in the lock word, so no record outlives
- * the hold it describes.
+ * Robust mutexes skip the user-space fast path, so every acquire and final
+ * release runs here and the holder keeps a robust_hold per mutex. On the
+ * holder's death robust_owner_died() hands each to its highest-priority waiter
+ * (EOWNERDEAD, mutex held), or with no waiter stores RTMUX_SYNC_DEAD for the
+ * next locker. Either way the depth drops and RTMUX_SYNC_INCONSISTENT is set
+ * until pthread_mutex_consistent(); a release still finding it stores
+ * NOTRECOVERABLE and fails all waiters and later lockers.
  *
- * A dying thread is torn down from whatever context destroys it, not from its
- * own address space, so the lock word is reached through the kernel direct map
- * at its physical key. The key is trusted only while a live mapping still leads
- * to it: the new owner's (its own address, left in args.mu.mutex while it
- * waits) or, with no waiter, the dead owner's (rec->uva). The walk and the
- * stores run under as_slock, which every page-table change takes, so the page
- * cannot be unmapped and reused under the store. If neither mapping holds, the
- * mutex is left as it is (the word keeps naming the dead owner). Most robust
- * mutexes one thread may hold at once; one more lock is EAGAIN.
+ * Teardown runs outside the dead thread's address space, so the word is reached
+ * through the direct map at its physical key, trusted only while a live mapping
+ * still leads there (the new owner's args.mu.mutex, else rec->uva), checked and
+ * stored under as_slock. Otherwise the mutex is left as is. ROBUST_HELD_MAX
+ * bounds the holds per thread; one more lock is EAGAIN.
  */
 #define ROBUST_HELD_MAX 64u
 
@@ -1612,7 +1379,6 @@ struct robust_hold {
     sync_t *uva;    /* the holder's virtual address of it */
 };
 
-/* A new zeroed turnstile, or NULL when out of memory (or injected). */
 static turnstile_t *sync_ts_alloc(thread_t *act)
 {
 #ifdef CONFIG_DEBUG_INJECT
@@ -1622,10 +1388,8 @@ static turnstile_t *sync_ts_alloc(thread_t *act)
     return _scalloc(sizeof(turnstile_t));
 }
 
-/* The thread's idle turnstile, or a new one: a contended PI lock needs one, and
- * a condvar wait reserves it (see ts_spare in objects.h) so the reacquire on
- * wake cannot fail on an allocation. Zeroed either way. NULL when out of
- * memory.
+/* The thread's zeroed spare turnstile (see ts_spare in objects.h), or a new
+ * one; NULL when out of memory.
  */
 static turnstile_t *sync_ts_take(thread_t *act)
 {
@@ -1638,9 +1402,7 @@ static turnstile_t *sync_ts_take(thread_t *act)
     return sync_ts_alloc(act);
 }
 
-/* Give back a turnstile that was never queued anywhere: keep it as the spare,
- * or free it.
- */
+/* Return a never-queued turnstile to the spare slot, or free it. */
 static void sync_ts_put(thread_t *act, turnstile_t *ts)
 {
     if (!ts)
@@ -1651,9 +1413,6 @@ static void sync_ts_put(thread_t *act, turnstile_t *ts)
         _sfree(ts, sizeof(*ts));
 }
 
-/* Get a record for a robust lock of sync: the caller's spare, or a new one.
- * Returns EOK with *recp set, or an errno.
- */
 static int robust_rec_get(thread_t *act,
                           sync_t *sync,
                           struct robust_hold **recp)
@@ -1675,10 +1434,8 @@ static int robust_rec_get(thread_t *act,
     return EOK;
 }
 
-/* Keep an unused record in act's spare slot.
- *
- * Returns it if the slot is taken, for the caller to free (after dropping any
- * chain lock). Only act itself calls this, so the slot needs no lock.
+/* Stash rec in act's spare slot (only act touches it, so no lock); returns rec
+ * for the caller to free outside any chain lock if the slot is taken.
  */
 static struct robust_hold *robust_rec_stash(thread_t *act,
                                             struct robust_hold *rec)
@@ -1689,7 +1446,6 @@ static struct robust_hold *robust_rec_stash(thread_t *act,
     return NULL;
 }
 
-/* Give an unused record back to act's spare slot, or free it. */
 static void robust_rec_put(thread_t *act, struct robust_hold *rec)
 {
     rec = robust_rec_stash(act, rec);
@@ -1697,12 +1453,9 @@ static void robust_rec_put(thread_t *act, struct robust_hold *rec)
         _sfree(rec, sizeof(*rec));
 }
 
-/* File rec on thp's list; uva is thp's address of the mutex. Fails, leaving rec
- * alone, if thp is being destroyed: its list is closed, and nothing filed on it
- * would be handed on. A caller that hands a mutex to a waiter files the record
- * first, under the mutex's chain lock, and must then pick another waiter or
- * leave the mutex dead; the dying thread's own robust_hand_on takes that same
- * chain lock, so it sees the mutex in its final state.
+/* File rec on thp's list; fails if thp is being destroyed (its list is closed).
+ * A hand-off files first under the mutex's chain lock, which the dying thread's
+ * robust_hand_on also takes, so it sees the final state.
  */
 static bool robust_attach(thread_t *thp, struct robust_hold *rec, sync_t *uva)
 {
@@ -1720,10 +1473,7 @@ static bool robust_attach(thread_t *thp, struct robust_hold *rec, sync_t *uva)
     return ok;
 }
 
-/* Take thp's record for key off its list.
- *
- * Returns it, or NULL if thp holds no robust mutex at key.
- */
+/* Take thp's record for key off its list, or NULL. */
 static struct robust_hold *robust_detach(thread_t *thp, sync_key_t key)
 {
     struct robust_hold **pp;
@@ -1742,11 +1492,8 @@ static struct robust_hold *robust_detach(thread_t *thp, sync_key_t key)
     return rec;
 }
 
-/* Start the release of robust mutex `sync` by act, which keeps key's record in
- * *recp: only the holder the kernel recorded may release it, else EPERM.
- * *unrecoverable says the mutex is still inconsistent, so the release makes it
- * unrecoverable instead of passing it on; the record is then already given
- * back.
+/* Only the recorded holder may release (else EPERM). *unrecoverable means it is
+ * still inconsistent, so the release fails it instead; *recp is then gone.
  */
 static int robust_release_begin(thread_t *act,
                                 sync_t *sync,
@@ -1765,7 +1512,6 @@ static int robust_release_begin(thread_t *act,
     return EOK;
 }
 
-/* A mutex made unrecoverable has no depth and no state bit left. */
 static void mutex_clear_count(sync_t *sync)
 {
     unsigned long count = (unsigned long) sync->count;
@@ -1774,18 +1520,13 @@ static void mutex_clear_count(sync_t *sync)
                                     RTMUX_SYNC_INCONSISTENT));
 }
 
-/* Store RTMUX_SYNC_NOTRECOVERABLE in the lock word and clear the state bit and
- * depth. New lockers see the word and fail at once.
- */
 static void mutex_store_unrecoverable(sync_t *sync)
 {
     mutex_clear_count(sync);
     *(volatile unsigned long *) &sync->owner = RTMUX_SYNC_NOTRECOVERABLE;
 }
 
-/* Caller holds c->lock: fail every waiter of key with ENOTRECOVERABLE. Once the
- * lock word is NOTRECOVERABLE the queue only drains.
- */
+/* c->lock held; the word is NOTRECOVERABLE: the queue only drains. */
 static void mutex_fail_waiters_locked(struct sync_chain *c, sync_key_t key)
 {
     thread_t *thp;
@@ -1796,9 +1537,6 @@ static void mutex_fail_waiters_locked(struct sync_chain *c, sync_key_t key)
     }
 }
 
-/* Caller holds c->lock; the word of key is already NOTRECOVERABLE. Fail its
- * waiters and drop its idle turnstile.
- */
 static void mutex_fail_all_locked(struct sync_chain *c, sync_key_t key)
 {
     turnstile_t *ts;
@@ -1831,12 +1569,8 @@ static void mutex_make_unrecoverable(thread_t *act,
         mutex_prio_ceiling_unboost(act, sync);
 }
 
-/* Caller holds c->lock. Hand robust mutex `key` to the highest-priority waiter
- * that can own it: dequeue it and file rec on it. A waiter whose thread is
- * being destroyed is skipped and left queued for its own teardown to remove.
- *
- * Returns NULL if no waiter took it; the releaser then frees the mutex, as it
- * would with no waiter at all.
+/* Caller holds c->lock. Hand the mutex to the first waiter that can own it
+ * (dying ones stay queued for their teardown); NULL means free it instead.
  */
 static thread_t *robust_pick_owner(struct sync_chain *c,
                                    sync_key_t key,
@@ -1853,17 +1587,14 @@ static thread_t *robust_pick_owner(struct sync_chain *c,
     return NULL;
 }
 
-/* Caller holds as_slock. The kernel alias of the sync_t that prp maps at uva,
- * if that mapping is writable and still leads to key; else NULL.
+/* Caller holds as_slock. Kernel alias of prp's sync_t at uva if the mapping is
+ * writable and still leads to key, else NULL.
  */
 static sync_t *robust_word_locked(process_t *prp, sync_t *uva, sync_key_t key)
 {
     uintptr_t va = (uintptr_t) uva;
     paddr_t pa;
 
-    /* sync_probe() admits a sync_t aligned for its words only, so one can
-     * straddle a page.
-     */
     if (!prp || !uva || sync_straddles_page(va))
         return NULL;
     if (!(vm_ops->vaddrinfo(prp->pid, prp, va, &pa, NULL, VI_NORMAL) &
@@ -1873,9 +1604,8 @@ static sync_t *robust_word_locked(process_t *prp, sync_t *uva, sync_key_t key)
     return (sync_t *) CPU_P2V(pa);
 }
 
-/* Caller holds as_slock. The kernel alias of the lock word at uva, if it is
- * still a robust mutex owned by dead_word. The record can outlive a
- * pthread_mutex_destroy, after which the page may hold anything.
+/* As robust_word_locked, if still a robust mutex owned by dead_word: the record
+ * can outlive pthread_mutex_destroy, after which the page may hold anything.
  */
 static sync_t *robust_word_if_dead(process_t *prp,
                                    sync_t *uva,
@@ -1890,22 +1620,17 @@ static sync_t *robust_word_if_dead(process_t *prp,
     return NULL;
 }
 
-/* The kernel has written the lock word at uva of prp through the direct map: a
- * page of a tracked shared file mapping takes it as a store, as the fault of a
- * store through the mapping would have. Caller holds as_slock.
+/* Caller holds as_slock. Account a direct-map store to a tracked shared file
+ * page as a store through the mapping would have been.
  */
 static void robust_word_stored(process_t *prp, sync_t *uva, sync_t *ks)
 {
     mm_range_stored(prp, uva, ks, sizeof(sync_t));
 }
 
-/* Hand on one robust mutex whose holder, dead, is being destroyed; see ROBUST
- * MUTEXES.
+/* Hand on one robust mutex of a dead holder (ROBUST MUTEXES).
  *
- * Returns rec if it is no longer needed, NULL if it went to the new owner. The
- * lock word must still name the dead thread and still be a robust mutex: the
- * record can outlive a pthread_mutex_destroy, after which the page may hold
- * anything.
+ * Returns rec if no longer needed, NULL if it went to the new owner.
  */
 static struct robust_hold *robust_hand_on(thread_t *dead,
                                           struct robust_hold *rec)
@@ -1922,9 +1647,8 @@ static struct robust_hold *robust_hand_on(thread_t *dead,
     kspinlock_lock(&c->lock);
     ts = sync_turnstile_find_locked(c, key);
 
-    /* The first waiter that is not itself dying takes the mutex. The record
-     * goes on its list before the lock word changes, so that its own death
-     * cannot find the word without the record.
+    /* The record is filed before the word changes, so the new owner's own death
+     * cannot find the word without it.
      */
     for (thread_t *cand = c->head; cand && !head; cand = cand->next.thread) {
         if (sync_queued_key(cand) != key ||
@@ -1950,9 +1674,7 @@ static struct robust_hold *robust_hand_on(thread_t *dead,
         }
     }
 
-    /* No waiter to take it (or only dying ones): leave it dead, for the next
-     * locker to take with EOWNERDEAD.
-     */
+    /* No live waiter: leave it DEAD for the next locker. */
     if (!head && !ks && rec) {
         kspinlock_lock(&as_slock);
         ks = robust_word_if_dead(dead->process, dead_uva, key, dead_word);
@@ -1964,9 +1686,7 @@ static struct robust_hold *robust_hand_on(thread_t *dead,
     }
 
     if (!ks || !head) {
-        /* Mutex handed on to no one: a PI turnstile left without contenders is
-         * freed (sync_thread_cleanup clears the dead owner otherwise).
-         */
+        /* Free an idle PI turnstile (else sync_thread_cleanup clears it). */
         if (ks && ts) {
             sync_turnstile_set_owner_thread_locked(ts, NULL, 0, 0);
             sync_turnstile_free_idle_locked(c, ts);
@@ -1975,10 +1695,7 @@ static struct robust_hold *robust_hand_on(thread_t *dead,
         return rec;
     }
 
-    /* The new owner takes the turnstile, and with it the PI loan of the waiters
-     * still queued (sync_dequeue refreshed its maximum), the way an unlock
-     * hands it on.
-     */
+    /* The new owner takes the turnstile and its loan, as an unlock would. */
     sync_dequeue(c, head);
     if (ts)
         sync_turnstile_set_owner_thread_locked(ts, head, SYNC_OWNER(head), 0);
@@ -1992,17 +1709,13 @@ static struct robust_hold *robust_hand_on(thread_t *dead,
     return NULL;
 }
 
-/* thp is being destroyed: hand on every robust mutex it holds, and free its
- * records. Nothing else adds to a dead thread's list.
- */
+/* Hand on every robust mutex of a thread being destroyed. */
 static void robust_owner_died(thread_t *thp)
 {
     struct robust_hold *rec;
     struct robust_hold *next;
 
-    /* Registration is closed. Wait for any earlier attach to publish its record
-     * under the same lock, then take the complete list.
-     */
+    /* Registration is closed; the lock orders any earlier attach. */
     kspinlock_lock(&sync_pi_slock);
     rec = thp->robust_held;
     thp->robust_held = NULL;
@@ -2018,52 +1731,30 @@ static void robust_owner_died(thread_t *thp)
 
 /* OWNER DEATH
  *
- * The kernel keeps no record of who holds a mutex that is not robust, so its
- * owner's death passes unseen: the lock word goes on naming a thread that will
- * never unlock it, and every waiter would sleep for ever. Two checks close
- * that, both run under the mutex's chain lock against a thread already stamped
- * STATE_DEAD, which is set before sync_thread_cleanup runs:
+ * A non-robust mutex has no holder record, so a dead owner would strand its
+ * waiters. Two checks under the chain lock, against a thread stamped STATE_DEAD
+ * before sync_thread_cleanup, close that: exit closes registration and scans
+ * waiters if any owner state was registered; a locker publishes WAITING, then
+ * registers the owner, treating a closed thread as dead. Whichever runs second
+ * sees the other, and the mutex becomes NOTRECOVERABLE. Shared mutexes are
+ * reached through the waiter's mapping; robust ones are left to their hand-off.
  *
- * - exit closes registration and scans waiters if any owner state was
- * registered;
- * - a locker publishes WAITING, then registers the owner under the chain
- *   lock. A thread already closed for exit is treated as a dead owner.
- *
- * Whichever comes second sees the other's effect, so a waiter is never missed.
- * The mutex is then left RTMUX_SYNC_NOTRECOVERABLE and its waiters, and every
- * later locker, fail with ENOTRECOVERABLE. A process-shared mutex is reached
- * the same way as a robust one, through the waiter's own mapping. A robust
- * mutex is left to its own hand-off (ROBUST MUTEXES), whose failure the scan
- * above still covers.
- *
- * An owner that dies after clearing its id in the user-space release but before
- * the kernel hand-off leaves only the waiting bit: its waiters are not found.
- * Closing that window takes a kernel record of the hold, which a non-robust
- * mutex deliberately does not have.
- *
- * The owner id in the lock word is truncated (RTMUX_SYNC_OWNER_PID_MASK), so a
- * dead owner's id that a live thread has since taken over reads as alive, and
- * later lockers wait as they would for that thread: that is the limit of an
- * owner id this narrow, and no worse than before this check.
+ * Limits: an owner dying between its user-space release and the kernel hand-off
+ * leaves only the waiting bit, unseen; a truncated owner id reused by a live
+ * thread reads as alive.
  */
 
-/* The special lock words (INITIALIZER, DESTROYED, the sem/cond/spin tags, DEAD,
- * NOTRECOVERABLE) all have 0xffffff in bits 8..31: they name no owner and carry
- * no waiting bit.
+/* Special words (INITIALIZER, DESTROYED, type tags, DEAD, NOTRECOVERABLE) have
+ * 0xffffff in bits 8..31: no owner, no waiting bit.
  */
 static bool mutex_word_special(unsigned long word)
 {
     return (word >> 8) == (RTMUX_SYNC_DEAD >> 8);
 }
 
-/* Caller holds the chain lock. Take back the WAITING bit a contended lock
- * published when no waiter is left to need it: none queued, none bound to the
- * turnstile. Cleared in place, since a load and store of the whole word could
- * write back an owner that unlocked, or locked, in user space in between. A
- * special word (the owner died meanwhile) has no waiting bit and must not lose
- * or gain one.
- *
- * Returns whether no waiter remains.
+/* Caller holds the chain lock. Clear WAITING when no waiter (queued or bound)
+ * remains; returns whether none does. Cleared atomically in place so a
+ * concurrent user-space owner change survives; special words are left alone.
  */
 static bool mutex_waiting_withdraw_locked(struct sync_chain *c,
                                           sync_key_t key,
@@ -2078,9 +1769,8 @@ static bool mutex_waiting_withdraw_locked(struct sync_chain *c,
     return true;
 }
 
-/* Whether the owner named by sync's lock word is gone: dead, or no longer
- * findable. Caller holds the chain lock. On true, *owner is the owner id the
- * word named, without the waiting bit.
+/* Caller holds the chain lock. Whether the word's owner is dead or unfindable;
+ * *owner is the owner id without the waiting bit.
  */
 static bool mutex_owner_gone(sync_t *sync, unsigned long *owner)
 {
@@ -2088,7 +1778,6 @@ static bool mutex_owner_gone(sync_t *sync, unsigned long *owner)
     thread_t *thp;
     bool gone;
 
-    /* The special words (FREE, DESTROYED, ...) name no owner. */
     if (mutex_word_special(word) || (word & RTMUX_SYNC_OWNER_MASK) == 0)
         return false;
     thp = sync_lookup_owner_pin(word);
@@ -2100,13 +1789,9 @@ static bool mutex_owner_gone(sync_t *sync, unsigned long *owner)
     return gone;
 }
 
-/* Make sync unrecoverable if its lock word still names owner, which is gone.
- * The word is changed by compare-and-swap, because the user-space release is
- * not serialized by the chain lock: the owner we looked up can have released
- * the mutex, and another thread taken it, since the lookup. Waiting is the only
- * bit a locker may add meanwhile.
- *
- * Returns whether the mutex was made unrecoverable.
+/* Make sync unrecoverable if its word still names the gone owner. CAS, since a
+ * user-space release/acquire is not serialized by the chain lock; WAITING is
+ * the only bit a locker may add meanwhile.
  */
 static bool mutex_fail_dead_owner(sync_t *sync, unsigned long owner)
 {
@@ -2125,9 +1810,8 @@ static bool mutex_fail_dead_owner(sync_t *sync, unsigned long owner)
     return false;
 }
 
-/* mutex_try_acquire() for a caller that holds c->lock and is about to queue: a
- * mutex that is busy because its owner is gone is made unrecoverable instead. A
- * robust mutex is left to its owner's death hand-off.
+/* mutex_try_acquire() under c->lock before queueing: busy because the owner is
+ * gone makes a non-robust mutex unrecoverable.
  */
 static int mutex_try_acquire_locked(thread_t *act,
                                     sync_t *sync,
@@ -2141,9 +1825,8 @@ static int mutex_try_acquire_locked(thread_t *act,
         if (rc != MUTEX_BUSY)
             return rc;
 
-        /* Once WAITING is visible, a user unlock must enter this chain before
-         * handing the mutex to a new owner. Register the owner only after
-         * publication, including after the PI walk relocks.
+        /* Once WAITING is visible a user unlock must enter this chain, so
+         * register the owner only after publishing it (OWNER DEATH).
          */
         inject_mutex_lock_early(act->process);
         atomic_or_64((volatile unsigned long *) &sync->owner,
@@ -2154,14 +1837,11 @@ static int mutex_try_acquire_locked(thread_t *act,
             mutex_fail_all_locked(c, key);
             return MUTEX_UNRECOVERED;
         }
-        /* The word changed under us: look at it again. */
     }
 }
 
-/* Caller holds c->lock. thp, being destroyed, may hold mutexes that waiters on
- * this chain are blocked on: fail those mutexes. Each waiter reaches the lock
- * word through its own mapping. A mutex already failed is no longer named by
- * the dead owner, so a repeat attempt on the same word is a cheap no-op.
+/* Caller holds c->lock. Fail the mutexes dying thp holds that waiters on this
+ * chain block on, each reached through the waiter's own mapping.
  */
 static void mutex_owner_died_waiters(thread_t *thp, struct sync_chain *c)
 {
@@ -2224,13 +1904,8 @@ void rdecl sync_thread_cleanup(thread_t *thp)
     }
 }
 
-/* Finish a lock attempt that ended with a result other than MUTEX_BUSY.
- *
- * A failure is reported as its errno. A mutex taken from a dead owner is marked
- * inconsistent and reports EOWNERDEAD; the libc wrapper then counts the new
- * hold as usual. A robust mutex gets the caller's record unless this was a
- * recursive acquire, which already has one. Last, the ceiling boost, which a
- * recursive acquire also already has (the final unlock pops it once).
+/* Finish a non-BUSY lock attempt. A recursive acquire already has its robust
+ * record and ceiling boost (the final unlock pops it once).
  */
 static void mutex_lock_done(thread_t *act,
                             sync_t *sync,
@@ -2253,10 +1928,8 @@ static void mutex_lock_done(thread_t *act,
         mutex_prio_ceiling_boost(act, sync);
 }
 
-/* The body of ksys_sync_mutex_lock, after the probe. A robust mutex comes with
- * a record (*recp) for the caller to keep if it acquires the mutex; whatever is
- * left in *recp afterwards is the caller's to release, except on the blocking
- * path, which parks it first (see below).
+/* ksys_sync_mutex_lock after the probe. Whatever is left in *recp afterwards is
+ * the caller's to release; the blocking path stashes it first.
  */
 static void mutex_lock_body(thread_t *act,
                             sync_t *sync,
@@ -2270,11 +1943,8 @@ static void mutex_lock_body(thread_t *act,
     int pi_enabled;
     int rc;
 
-    /* An explicit lock by a thread above the ceiling is refused. A condition
-     * wait gave its mutex up to wait and must hold it again when it returns,
-     * also when the waiter's priority was raised past the ceiling meanwhile:
-     * pthread_cond_wait has no error for that, and the caller would go on to
-     * unlock a mutex it does not own.
+    /* A condvar reacquire skips the ceiling check: pthread_cond_wait has no
+     * error for it, and the caller would then unlock a mutex it does not own.
      */
     rc = (act->flags & RTMUX_FLG_THR_ACQUIRE_MUTEX)
              ? EOK
@@ -2284,16 +1954,12 @@ static void mutex_lock_body(thread_t *act,
         return;
     }
 
-    /* Uncontested fast path */
     rc = mutex_try_acquire(act, sync);
     if (rc != MUTEX_BUSY) {
         mutex_lock_done(act, sync, recp, rc);
         return;
     }
 
-    /* Contested: resolve the physical key (before any chain lock), then queue
-     * ourselves under the chain lock and block.
-     */
     sync_key_t key;
     if (sync_resolve_key(sync, &key) != 0) {
         kcall_err(act, EFAULT);
@@ -2303,9 +1969,6 @@ static void mutex_lock_body(thread_t *act,
 retry_contended:
     kspinlock_lock(&c->lock);
 
-    /* Double-check: the holder may have released between the fast-path read and
-     * the chain-lock acquire. Try once more under the lock.
-     */
     rc = mutex_try_acquire_locked(act, sync, c, key);
     if (rc != MUTEX_BUSY) {
         kspinlock_unlock(&c->lock);
@@ -2323,9 +1986,8 @@ retry_contended:
                 kspinlock_unlock(&c->lock);
                 allocated_ts = sync_ts_take(act);
                 if (!allocated_ts) {
-                    /* The bit published above is ours to take back: the holder
-                     * may have released in user space since, leaving a free
-                     * word that every trylock would read as busy.
+                    /* Take back the published WAITING, or a since-freed word
+                     * reads busy to every trylock.
                      */
                     kspinlock_lock(&c->lock);
                     (void) mutex_waiting_withdraw_locked(
@@ -2355,10 +2017,8 @@ retry_contended:
         inject_mutex_lock_propagated(act->process);
         kspinlock_lock(&c->lock);
 
-        /* An explicit lock can report a PI cycle. A condition wait has already
-         * given up its mutex and must regain it before returning. Stop
-         * propagation at the same bound, but keep this waiter queued: a timeout
-         * or release elsewhere in the chain can break the cycle.
+        /* A condvar reacquire must regain its mutex, so it stays queued on a PI
+         * cycle; a timeout or release elsewhere can break the cycle.
          */
         if (rc == EDEADLK && (act->flags & RTMUX_FLG_THR_ACQUIRE_MUTEX))
             rc = EOK;
@@ -2403,11 +2063,9 @@ retry_contended:
             return;
         }
 
-        /* The owner may have changed in the window: a release in user space
-         * with nobody queued frees the mutex, and another thread can take it
-         * before this one relocks. The walk above lent to the old owner, so
-         * take the new owner's loan from the turnstile maximum, which counts
-         * this waiter while it is bound.
+        /* The owner may have changed while unlocked (user-space release and
+         * retake); the walk lent to the old one, so the new owner's loan comes
+         * from the turnstile maximum, which counts this bound waiter.
          */
         unsigned long now = *(volatile unsigned long *) &sync->owner;
 
@@ -2417,9 +2075,7 @@ retry_contended:
         sync_turnstile_bound_remove_locked(ts, act);
     }
 
-    /* Handoff can make this waiter the owner of a mutex with other waiters.
-     * Register it now. Keep its own mutex address for robust handoff.
-     */
+    /* A handoff may make act an owner with waiters; register it now. */
     (void) sync_track_owner(act);
     act->debug_sync_mutex = (uintptr_t) sync;
     act->args.mu.mutex = sync;
@@ -2427,32 +2083,17 @@ retry_contended:
     if (pi_enabled)
         sync_turnstile_update_max_locked(c, ts);
 
-    /* Lost-wakeup guard (futex re-check). The holder releases the mutex
-     * entirely in user space: pthread_mutex_unlock clears the owner-id bits of
-     * the lock word (keeping RTMUX_SYNC_WAITING; see __mutex_release_owner in
-     * cpucfg.h) and only enters ksys_sync_mutex_unlock when that release
-     * observed RTMUX_SYNC_WAITING. The chain lock does NOT serialize that
-     * user-side release. So between the under-lock mutex_try_acquire above and
-     * the atomic_or that sets WAITING (the first, or the PI republish), the
-     * holder can release: its clear returns an owner word WITHOUT the waiting
-     * bit, so it skips the wake — and a waiter that blocked at that moment
-     * would sleep forever on a mutex whose owner slot is already free
-     * (0x80000000: free + WAITING, which mutex_try_acquire treats as "not
-     * free", so every later locker piles up behind the first one too).
-     *
-     * Re-read owner under the chain lock now that WAITING is published. If the
-     * owner slot is free, the release landed in the window: take the mutex here
-     * instead of blocking. Preserve WAITING iff other waiters remain queued
-     * behind this one.
+    /* Lost-wakeup guard (futex re-check). The user-space release (see
+     * __mutex_release_owner in cpucfg.h) is not serialized by the chain lock
+     * and enters the kernel only if it saw WAITING; a release before WAITING
+     * was published skips the wake and would strand this waiter on a free slot.
+     * Re-read under the chain lock: if free, take the mutex here, keeping
+     * WAITING iff other waiters remain.
      */
     unsigned long ow = *(volatile unsigned long *) &sync->owner;
     if ((ow & RTMUX_SYNC_OWNER_MASK) == RTMUX_SYNC_MUTEX_FREE) {
-        /* This waiter takes the mutex without ever blocking, so it bypasses the
-         * scheduler wake barrier that the normal handoff path rides on. The
-         * releaser published its unlock with a fence-then-store (see
-         * __mutex_release_owner in cpucfg.h); pair it with an acquire fence
-         * here so this thread observes everything the previous holder wrote
-         * under the mutex before it touches the protected data.
+        /* No block means no scheduler wake barrier: pair the releaser's
+         * fence-then-store (__mutex_release_owner) with an acquire fence.
          */
         cpu_smp_mb();
         thread_t *old_owner = pi_enabled ? sync_turnstile_owner_pin(ts) : NULL;
@@ -2480,56 +2121,35 @@ retry_contended:
         return;
     }
 
-    /* A robust waiter gets the mutex with the releaser's record, so its own
-     * goes to the spare slot or is freed. Do it now: once unready_release()
-     * drops the chain lock, act may already own the mutex and be running on
-     * another hart, and the caller must find nothing left to release.
+    /* A robust waiter receives the releaser's record; stash its own now, since
+     * after unready_release() act may own the mutex and run on another hart.
      */
     free_rec = robust_rec_stash(act, *recp);
     *recp = NULL;
 
-    /* Turnstile-style block. The chain lock is held here. unready_release()
-     * stamps STATE_MUTEX, calls block_release() which picks a new active for
-     * this CPU, updates pc_curthread, AND THEN drops c->lock. After that
-     * release, a peer waker holding the chain (mutex_unlock) sees act on the
-     * queue but pc_curthread != act on this CPU — ready_default's
-     * dispatch-double-entry tripwire passes.
+    /* unready_release() stamps STATE_MUTEX, switches pc_curthread, and only
+     * then drops c->lock, so a waker never sees act queued while it is still
+     * pc_curthread (ready_default's dispatch-double-entry tripwire).
      */
     extern void unready_release(thread_t *, int, kspinlock_t *);
     unready_release(act, STATE_MUTEX, &c->lock);
 
-    /* The replacement owner can itself be bound on a different chain. Refresh
-     * its effective priority only after dropping this chain lock.
-     */
+    /* changed_owner may be bound on another chain: refresh it unlocked. */
     if (changed_owner) {
         sync_pi_recompute_owner(changed_owner);
         tthread_unpin(changed_owner);
     }
 
-    /* act may own the mutex and run on another hart by now, so its spare slot
-     * is off limits: free the idle turnstile outright.
-     */
+    /* act's spare slot is off limits now: free outright. */
     if (free_ts)
         _sfree(free_ts, sizeof(*free_ts));
     if (free_rec)
         _sfree(free_rec, sizeof(*free_rec));
-
-    /* On wake, the unlocker has already transferred ownership to act by setting
-     * sync->owner = SYNC_OWNER(act) AND removing act from the queue. No further
-     * work needed here.
-     */
+    /* On wake the unlocker has already made act the owner and dequeued it. */
 }
 
-/* Acquire a user mutex (kcall slot SYNC_MUTEX_LOCK).
- *
- * Tries the uncontested fast path first; on contention, queues the caller on
- * the mutex's chain and blocks turnstile-style. A lost-wakeup re-check handles
- * the holder releasing in user space between the fast-path read and the WAITING
- * publish. A robust mutex first gets a holder record ready, so that taking the
- * mutex never fails on an allocation. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args; kap->sync is the user sync_t to lock
- * Return value: ENOERROR (any error is reported to the caller via kcall_err).
+/* SYNC_MUTEX_LOCK. A robust mutex gets its holder record first, so taking the
+ * mutex never fails on an allocation. Errors go through kcall_err.
  */
 int kdecl ksys_sync_mutex_lock(thread_t *act,
                                struct kcall_args_sync_mutex_lock *kap)
@@ -2550,15 +2170,8 @@ int kdecl ksys_sync_mutex_lock(thread_t *act,
     return ENOERROR;
 }
 
-/* Release a user mutex and wake the next waiter (kcall slot SYNC_MUTEX_UNLOCK).
- *
- * The user-side pthread_mutex_unlock has normally already cleared the owner
- * word and only entered the kernel because waiters were present; this kcall
- * dequeues and wakes the head waiter, handing ownership to it. The cv_wait body
- * also calls in directly, in which case ownership is released here. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args; kap->sync is the user sync_t to unlock
- * Return value: ENOERROR (any error is reported to the caller via kcall_err).
+/* SYNC_MUTEX_UNLOCK: hand the mutex to the head waiter. Errors go through
+ * kcall_err.
  */
 int kdecl ksys_sync_mutex_unlock(thread_t *act,
                                  struct kcall_args_sync_mutex_unlock *kap)
@@ -2572,26 +2185,12 @@ int kdecl ksys_sync_mutex_unlock(thread_t *act,
         return ENOERROR;
     }
 
-    /* User/kernel protocol contract for the sync_t lock word (sync_t lives in
-     * user shared memory; the kernel touches it via the same VA the user does):
-     *
-     *   User-side pthread_mutex_unlock has already
-     *     (a) verified ownership in user code,
-     *     (b) decremented sync->count,
-     *     (c) atomically cleared the owner-id bits of sync->owner, KEEPING
-     *         RTMUX_SYNC_WAITING (a plain xchg to 0 would open a two-owner race
-     *         with a fast-path locker; see __mutex_release_owner in cpucfg.h),
-     *   and entered this kcall only because that release observed
-     *   RTMUX_SYNC_WAITING — i.e. there are kernel-side waiters to wake.
-     *
-     * Therefore on the normal path, sync->owner here is the release sentinel
-     * (RTMUX_SYNC_WAITING with no owner id), unless a waiter already
-     * self-served in the futex re-check window above and left its own id in the
-     * word. The kernel's job is to dequeue and wake the next waiter under the
-     * chain lock. Ownership is re-read under that lock below rather than from a
-     * racy pre-lock snapshot: it is the release sentinel, or -- on the cv_wait
-     * body's direct release, which bypasses the user-side sequence -- still the
-     * caller's own id, or already a self-served waiter's id.
+    /* User space has verified ownership, decremented count, and cleared the
+     * owner id KEEPING WAITING (a plain xchg to 0 races a fast-path locker; see
+     * __mutex_release_owner), entering only because it saw WAITING. Under the
+     * chain lock the word is then the release sentinel, the caller's own id
+     * (cv_wait's direct release), or a waiter that self-served in the futex
+     * re-check window.
      */
     unsigned long want = SYNC_OWNER(act);
     struct robust_hold *rec = NULL;
@@ -2602,9 +2201,6 @@ int kdecl ksys_sync_mutex_unlock(thread_t *act,
         return ENOERROR;
     }
 
-    /* A robust mutex is released only by the holder the kernel recorded, and
-     * one still inconsistent becomes unrecoverable (see ROBUST MUTEXES).
-     */
     if (mutex_robust(sync)) {
         bool unrecoverable;
 
@@ -2627,15 +2223,9 @@ int kdecl ksys_sync_mutex_unlock(thread_t *act,
     int ceiling_enabled =
         (((unsigned long) sync->count & RTMUX_SYNC_PRIOCEILING) != 0);
 
-    /* Re-read the lock word under the chain lock. If it now names a real owner
-     * that is not the releaser, a waiter already claimed the mutex through the
-     * futex re-check window in ksys_sync_mutex_lock and -- if it left waiters
-     * queued behind it -- now owns the duty of waking them on its own unlock.
-     * The releaser has already surrendered ownership, so dequeuing and handing
-     * off again here would grant the mutex to a second owner. Drop the
-     * turnstile pin and return. (Unreachable for PRIO_PROTECT mutexes: their
-     * unlock keeps owner == self until this kcall, so no waiter can self-serve
-     * ahead of it.)
+    /* Another real owner self-served through the futex re-check and now owns
+     * the wake duty; handing off again would create a second owner.
+     * (Unreachable for PRIO_PROTECT: their unlock keeps owner == self here.)
      */
     unsigned long cur = *(volatile unsigned long *) &sync->owner;
     unsigned long cur_owner = cur & RTMUX_SYNC_OWNER_MASK;
@@ -2648,10 +2238,8 @@ int kdecl ksys_sync_mutex_unlock(thread_t *act,
         return ENOERROR;
     }
 
-    /* Single owner transition under the chain lock. On the self-owned path,
-     * folding the release into the handoff prevents observers from seeing a
-     * transient free owner slot. A robust mutex files its record on the new
-     * owner before the lock word names it; see robust_attach.
+    /* One owner transition under the chain lock, with no transient free slot. A
+     * robust record is filed before the word names the new owner.
      */
     thread_t *next =
         rec ? robust_pick_owner(c, key, rec) : sync_dequeue_head(c, key);
@@ -2665,11 +2253,8 @@ int kdecl ksys_sync_mutex_unlock(thread_t *act,
         kspinlock_unlock(&c->lock);
         sync_pi_recompute_owner(old_owner);
 
-        /* PRIO_PROTECT and PRIO_INHERIT are mutually exclusive. For a ceiling
-         * mutex, drop the releaser's ceiling and raise the new owner to its
-         * ceiling; mutex_prio_ceiling_boost already recomputes `next`, so do
-         * not follow it with a PI recompute that would undo the ceiling. For PI
-         * (or plain) mutexes, recompute the new owner from its turnstiles.
+        /* PRIO_PROTECT excludes PRIO_INHERIT; the ceiling boost already
+         * recomputes `next`, and a PI recompute after it would undo it.
          */
         if (ceiling_enabled) {
             mutex_prio_ceiling_unboost(act, sync);
@@ -2686,17 +2271,10 @@ int kdecl ksys_sync_mutex_unlock(thread_t *act,
             sync_turnstile_free_idle_locked(c, ts);
         }
 
-        /* No waiter remains. The lock word is the release sentinel, a bare 0,
-         * or (cv_wait direct release) the releaser itself -- the early return
-         * above already peeled off any real other owner. Clear the sentinel (or
-         * the releaser's id) to free; leaving the sentinel set would strand
-         * every future locker (mutex_try_acquire treats 0x80000000 as
-         * not-free). But do NOT rewrite a word that is already bare 0: a
-         * concurrent fast-path CAS(0 -> self) -- which never takes this chain
-         * lock -- may have just acquired the mutex (e.g. after a waiter cleared
-         * WAITING on a PI-propagation failure), and a redundant store of 0
-         * would clobber that new owner. When the sentinel or a real id is
-         * present, no fast-path CAS can have won, so the store is safe.
+        /* No waiter: free the sentinel or the releaser's id (a stuck sentinel
+         * strands every locker). Never rewrite a bare 0: a fast-path CAS(0 ->
+         * self), which skips the chain lock, may have just won. With the
+         * sentinel or an id present no CAS can have won.
          */
         if (cur != RTMUX_SYNC_MUTEX_FREE)
             *(volatile unsigned long *) &sync->owner = RTMUX_SYNC_MUTEX_FREE;
@@ -2711,7 +2289,7 @@ int kdecl ksys_sync_mutex_unlock(thread_t *act,
     return ENOERROR;
 }
 
-/* special-return.c calls these symbols directly during ACQUIRE_MUTEX. */
+/* special-return.c calls this during ACQUIRE_MUTEX. */
 void sync_mutex_lock(thread_t *act, sync_t *sync, int flags)
 {
     (void) flags;
@@ -2721,11 +2299,9 @@ void sync_mutex_lock(thread_t *act, sync_t *sync, int flags)
 
 /* CONDITION VARIABLE */
 
-/* The reacquire on a condvar wake runs where nothing can be reported but the
- * lock's own result, so every allocation it may need is made before the mutex
- * is released, while an EAGAIN can still reach the caller with the mutex held:
- * an idle turnstile for a PI mutex, a holder record for a robust one. False
- * when out of memory.
+/* The wake-side reacquire can report only the lock's result, so its allocations
+ * (PI turnstile, robust record) are made before the mutex is released, while
+ * EAGAIN can still reach the caller with it held.
  */
 static bool condvar_reserve_reacquire(thread_t *act, sync_t *mutex)
 {
@@ -2742,16 +2318,9 @@ static bool condvar_reserve_reacquire(thread_t *act, sync_t *mutex)
     return true;
 }
 
-/* Wait on a condition variable, releasing the bound mutex atomically (kcall
- * slot SYNC_CONDVAR_WAIT).
- *
- * Holds the CV chain lock across both the cv-queue insert and the bound-mutex
- * release so a concurrent cv_signal cannot slip between them. On wake, the
- * ACQUIRE_MUTEX flag causes specialret to re-acquire the bound mutex before
- * returning to user mode. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args; kap->sync is the cv, kap->mutex the bound mutex
- * Return value: ENOERROR (any error is reported to the caller via kcall_err).
+/* SYNC_CONDVAR_WAIT. The CV chain lock spans the cv-queue insert and the mutex
+ * release so a cv_signal cannot slip between; on wake ACQUIRE_MUTEX makes
+ * specialret reacquire the mutex. Errors go through kcall_err.
  */
 int kdecl ksys_sync_condvar_wait(thread_t *act,
                                  struct kcall_args_sync_condvar_wait *kap)
@@ -2771,7 +2340,6 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
         return ENOERROR;
     }
 
-    /* Caller must hold the bound mutex.  Verify ownership. */
     unsigned long want = SYNC_OWNER(act);
     if ((*(volatile unsigned long *) &mutex->owner & RTMUX_SYNC_OWNER_MASK) !=
         want) {
@@ -2779,20 +2347,10 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
         return ENOERROR;
     }
 
-    /* POSIX atomicity requirement: release the mutex and register on the cv
-     * queue atomically w.r.t. cv_signal.
-     *
-     * We hold BOTH the cv chain lock and the mutex chain lock across the
-     * release-and-enqueue. Any concurrent cv_signal must take cv_c's lock to
-     * see the new waiter; any concurrent mutex_lock fast-path failure goes
-     * through mutex_c's lock to enqueue. Holding both locks closes both races
-     * atomically.
-     *
-     * The two chains may collide (sync_chain_of hashes by user address, 128
-     * buckets, ~1/128 collision for arbitrary pointers) or sort in arbitrary
-     * order. Address-order acquisition prevents ABBA against peer cv_wait
-     * callers; the same-chain case takes the single lock once because the
-     * underlying kspinlock_t is NOT recursive.
+    /* Both the cv and mutex chain locks span the release-and-enqueue, closing
+     * the race against cv_signal (cv_c) and contended mutex_lock (mutex_c).
+     * sync_lock_two orders them and takes a shared chain once (kspinlock_t is
+     * not recursive).
      */
     sync_key_t cv_key, mutex_key;
     if (sync_resolve_key(cv, &cv_key) != 0 ||
@@ -2804,19 +2362,14 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
     struct sync_chain *mutex_c = sync_chain_of(mutex_key);
 
     if (!condvar_reserve_reacquire(act, mutex)) {
-        /* Not blocking: drop a timed wait's armed timeout, or the thread's next
-         * condition wait would start with it.
-         */
+        /* Not blocking: drop an armed timeout before the next wait sees it. */
         act->timeout_flags = 0;
         kcall_err(act, EAGAIN);
         return ENOERROR;
     }
 
-    /* A robust bound mutex is released here the way ksys_sync_mutex_unlock
-     * releases one: only by its recorded holder, and an inconsistent one
-     * becomes unrecoverable. The wait still goes through its release and
-     * reacquire; the reacquire is what fails, with ENOTRECOVERABLE, and the
-     * caller then holds no mutex.
+    /* A robust mutex is released as in ksys_sync_mutex_unlock; an inconsistent
+     * one still waits, and the reacquire fails with ENOTRECOVERABLE.
      */
     struct robust_hold *mutex_rec = NULL;
     bool mutex_unrecoverable = false;
@@ -2832,23 +2385,9 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
 
     int same_chain = sync_lock_two(cv_c, mutex_c);
 
-    /* Set ACQUIRE_MUTEX so specialret re-locks the bound mutex on wake.
-     * args.mu.mutex carries the mutex pointer.
-     *
-     * Save the held recursion depth in args.mu.incr so specialret can restore
-     * mutex->count on wake (mutex->count += incr). Zero only the depth for the
-     * duration of the wait, KEEPING the type flags (NONRECURSIVE / NOERRORCHECK
-     * / PRIONONE / PRIOINHERIT): the mutex is handed off to the next waiter
-     * while act blocks, and that new owner must still see the mutex's real
-     * type. Clearing all of count made count==0 look like a recursive,
-     * no-errorcheck, PRIO_NONE mutex, so an ERRORCHECK/NORMAL re-lock by the
-     * handoff owner silently bumped the count instead of returning EDEADLK, and
-     * the dropped PRIOINHERIT bit skipped PI boosting. The restore stays
-     * correct because count(flags) + incr(depth) == the original flags|depth. A
-     * PRIO_PROTECT mutex keeps its depth in the low 16 bits (the ceiling sits
-     * above them), so it must save the full depth too — a PRIO_PROTECT +
-     * RECURSIVE mutex can be held at depth > 1, and clearing only one level
-     * would hand the mutex off with a stale nonzero depth.
+    /* ACQUIRE_MUTEX makes specialret relock args.mu.mutex on wake and add back
+     * args.mu.incr, the saved depth. Only the full depth is cleared; the type
+     * flags stay, because the handoff owner must see the real mutex type.
      */
     atomic_or(&act->flags, RTMUX_FLG_THR_ACQUIRE_MUTEX);
     act->debug_sync_mutex = (uintptr_t) mutex;
@@ -2862,18 +2401,14 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
 
     sync_enqueue(cv_c, cv_key, act);
 
-    /* Mutex release-handoff, inlined under both chain locks rather than
-     * recursing through ksys_sync_mutex_unlock() (which would attempt to
-     * acquire mutex_c again). Mirrors its keyed dequeue + atomic owner write.
-     * Always self-owned: ownership was verified at entry and mutex_c has not
-     * been dropped since.
+    /* ksys_sync_mutex_unlock's handoff, inlined because mutex_c is held. The
+     * mutex is self-owned: verified at entry, and mutex_c held since.
      */
     turnstile_t *mutex_ts = sync_turnstile_find_locked(mutex_c, mutex_key);
     thread_t *old_mutex_owner = sync_turnstile_owner_pin(mutex_ts);
 
-    /* An inconsistent mutex becomes unrecoverable here, under both chain locks
-     * and after act is on the cv queue, so that no signal can slip between the
-     * release and the wait; the drain leaves no waiter to hand it to.
+    /* Fail an inconsistent mutex only once act is on the cv queue, so no signal
+     * slips between release and wait.
      */
     if (mutex_unrecoverable) {
         mutex_store_unrecoverable(mutex);
@@ -2892,8 +2427,6 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
                                                    new_owner, 0);
         mutex_rec = NULL;
     } else {
-        /* An unrecoverable mutex keeps its word; the reacquire on wake fails.
-         */
         if (!mutex_unrecoverable)
             *(volatile unsigned long *) &mutex->owner = RTMUX_SYNC_MUTEX_FREE;
         if (bound_mutex_pi && mutex_ts) {
@@ -2902,17 +2435,14 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
         }
     }
 
-    /* Drop the mutex chain iff it's a distinct lock instance. cv_c stays held;
-     * unready_release drops it at the pc_curthread-update point.
-     */
+    /* cv_c stays held until unready_release. */
     if (!same_chain)
         kspinlock_unlock(&mutex_c->lock);
 
     sync_pi_recompute_owner_held(old_mutex_owner, cv_c);
 
-    /* The recomputes below run under cv_c (dropped later by unready_release).
-     * mutex_next/act are not queued on a foreign chain here, so their requeue
-     * stays within cv_c and takes no out-of-order lock.
+    /* mutex_next and act are on no foreign chain, so recomputing under cv_c
+     * takes no out-of-order lock.
      */
     if (mutex_next) {
         if (bound_mutex_ceiling)
@@ -2920,9 +2450,7 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
         sync_pi_recompute_owner_held(mutex_next, cv_c);
     }
 
-    /* act is releasing the bound mutex to block on the cv: drop its ceiling
-     * contribution. specialret re-acquires (and re-boosts) it on wake.
-     */
+    /* specialret re-boosts on the reacquire. */
     if (bound_mutex_ceiling) {
         sync_ceiling_pop(act, mutex_prio_ceiling(mutex));
         sync_pi_recompute_owner_held(act, cv_c);
@@ -2934,28 +2462,14 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
     if (mutex_next)
         ready(mutex_next);
 
-    /* Turnstile-style block. unready_release stamps STATE_CONDVAR, dispatches
-     * to a new active, and drops cv_c->lock at the precise moment pc_curthread
-     * is updated. See block_release() in dispatch.c for the invariant.
-     */
+    /* Drops cv_c->lock once pc_curthread is updated (block_release()). */
     extern void unready_release(thread_t *, int, kspinlock_t *);
     unready_release(act, STATE_CONDVAR, &cv_c->lock);
-
-    /* On wake the ACQUIRE_MUTEX flag + args.mu.mutex causes specialret to
-     * re-acquire "mutex" before returning to user mode.
-     */
     return ENOERROR;
 }
 
-/* Wake one or all waiters on a condition variable (kcall slot
- * SYNC_CONDVAR_SIGNAL).
- *
- * Moves the chosen waiters off the cv queue under the chain lock, then readies
- * them after dropping the lock. Woken threads become mutex waiters via
- * specialret's ACQUIRE_MUTEX handling. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args; kap->sync is the cv, kap->all selects broadcast
- * Return value: ENOERROR (any error is reported to the caller via kcall_err).
+/* SYNC_CONDVAR_SIGNAL: dequeue one (or kap->all) waiters under the chain lock
+ * and ready them after dropping it; they then reacquire via ACQUIRE_MUTEX.
  */
 int kdecl ksys_sync_condvar_signal(thread_t *act,
                                    struct kcall_args_sync_condvar_signal *kap)
@@ -2978,29 +2492,20 @@ int kdecl ksys_sync_condvar_signal(thread_t *act,
     struct sync_chain *c = sync_chain_of(key);
     kspinlock_lock(&c->lock);
 
-    /* Move waiters off the queue. Walk to a local list, then ready them after
-     * dropping the chain lock — ready() takes its own sched lock and may take
-     * time.
-     */
     thread_t *to_wake = NULL;
     do {
         thread_t *next = sync_dequeue_head(c, key);
         if (!next)
             break;
 
-        /* Push onto local stack list via next.thread (next.thread is now NULL
-         * after sync_dequeue, safe to repurpose).
-         */
+        /* next.thread is free after sync_dequeue. */
         next->next.thread = to_wake;
         to_wake = next;
     } while (all);
 
     kspinlock_unlock(&c->lock);
 
-    /* Wake each. Each becomes a mutex waiter via specialret's ACQUIRE_MUTEX
-     * handling. Leave state == STATE_CONDVAR; ready_default transitions it
-     * itself (INVARIANT-3 forbids STATE_READY at entry).
-     */
+    /* Leave STATE_CONDVAR: ready_default's INVARIANT-3 forbids STATE_READY. */
     while (to_wake) {
         thread_t *thp = to_wake;
         to_wake = thp->next.thread;
@@ -3012,15 +2517,7 @@ int kdecl ksys_sync_condvar_signal(thread_t *act,
 
 /* SEMAPHORE */
 
-/* Wait on (decrement) a semaphore (kcall slot SYNC_SEM_WAIT).
- *
- * Decrements the count atomically when positive; otherwise queues the caller on
- * the semaphore's chain and blocks (or returns EAGAIN when kap->try requests a
- * non-blocking try-wait). Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args; kap->sync is the semaphore, kap->try the try-flag
- * Return value: ENOERROR (any error is reported to the caller via kcall_err).
- */
+/* SYNC_SEM_WAIT: decrement if positive, else block (EAGAIN for kap->try). */
 int kdecl ksys_sync_sem_wait(thread_t *act,
                              struct kcall_args_sync_sem_wait *kap)
 {
@@ -3034,7 +2531,6 @@ int kdecl ksys_sync_sem_wait(thread_t *act,
         return ENOERROR;
     }
 
-    /* Decrement count atomically if positive — fast path. */
     long c;
     do {
         c = *(volatile long *) &sem->count;
@@ -3051,7 +2547,6 @@ int kdecl ksys_sync_sem_wait(thread_t *act,
         return ENOERROR;
     }
 
-    /* Slow path: enqueue, mark, block. */
     sync_key_t key;
     if (sync_resolve_key(sem, &key) != 0) {
         kcall_err(act, EFAULT);
@@ -3060,9 +2555,7 @@ int kdecl ksys_sync_sem_wait(thread_t *act,
     struct sync_chain *ch = sync_chain_of(key);
     kspinlock_lock(&ch->lock);
 
-    /* Re-check under the chain lock — a sem_post may have made count positive
-     * between the fast-path probe and the chain acquire.
-     */
+    /* Re-check under the chain lock against a racing sem_post. */
     do {
         c = *(volatile long *) &sem->count;
         if (c <= 0)
@@ -3077,20 +2570,12 @@ int kdecl ksys_sync_sem_wait(thread_t *act,
 
     sync_enqueue(ch, key, act);
 
-    /* Turnstile-style block.  Releases ch->lock at the dispatch swap. */
     extern void unready_release(thread_t *, int, kspinlock_t *);
     unready_release(act, STATE_SEM, &ch->lock);
     return ENOERROR;
 }
 
-/* Post to (increment) a semaphore (kcall slot SYNC_SEM_POST).
- *
- * If a waiter is queued, hands the post directly to it (count stays unchanged);
- * otherwise increments the count. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args; kap->sync is the semaphore
- * Return value: ENOERROR (any error is reported to the caller via kcall_err).
- */
+/* SYNC_SEM_POST: hand the post to a queued waiter, else increment. */
 int kdecl ksys_sync_sem_post(thread_t *act,
                              struct kcall_args_sync_sem_post *kap)
 {
@@ -3114,34 +2599,20 @@ int kdecl ksys_sync_sem_post(thread_t *act,
 
     thread_t *next = sync_dequeue_head(c, key);
     if (next) {
-        /* Hand off the post directly — caller's count stays at 0; waker
-         * decrements on the waiter's behalf by not bumping. Leave state ==
-         * STATE_SEM; ready_default transitions it.
-         */
+        /* Count stays put; ready_default moves it out of STATE_SEM. */
         kspinlock_unlock(&c->lock);
         inject_sync_waker_stall(next);
         ready(next);
     } else {
-        /* The wait fast path decrements without this lock, so the post must be
-         * one atomic add, not a load and a store.
-         */
+        /* Atomic add: the wait fast path decrements without this lock. */
         (void) __atomic_fetch_add(&sem->count, 1, __ATOMIC_SEQ_CST);
         kspinlock_unlock(&c->lock);
     }
     return ENOERROR;
 }
 
-/* sync_create / sync_destroy / sync_ctl / sync_mutex_revive */
-
-/* Initialize a user synchronization primitive (kcall slot SYNC_CREATE).
- *
- * Stamps the sync type into the user lock word so later operations can validate
- * the kind. No per-sync kernel object is allocated — the chains are static and
- * the user's sync_t storage is the lock word. Validates clock id (cond) and
- * protocol (mutex) from attr. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args; kap->sync, kap->attr, kap->type
- * Return value: ENOERROR (any error is reported to the caller via kcall_err).
+/* SYNC_CREATE: stamp the type into the user lock word after validating attr
+ * (clock id for a cond, protocol for a mutex). No kernel object is allocated.
  */
 int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
 {
@@ -3197,11 +2668,6 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
         return ENOERROR;
     }
 
-    /* Initialize the user lock word. The hash-chain design has no per-sync
-     * kernel object to allocate — the user's sync_t storage IS the lock word,
-     * and chains are static. This kcall is now largely bookkeeping: stamp the
-     * sync type into owner/count so later ops can validate the kind.
-     */
     switch (type) {
     case RTMUX_SYNC_COND: {
         int clockid = attr ? attr->clockid : CLOCK_REALTIME;
@@ -3220,7 +2686,7 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
     }
     case RTMUX_SYNC_SEM:
         sync->owner = RTMUX_SYNC_SEM;
-        /* sync->count was set by the caller to the initial value */
+        /* the caller set count to the initial value */
         break;
     case RTMUX_SYNC_MUTEX_FREE:
         sync->count = RTMUX_SYNC_PRIONONE;
@@ -3235,10 +2701,8 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
                 protocol = PTHREAD_PRIO_NONE;
             }
 
-            /* A process-shared mutex takes only PRIO_NONE: inheritance and
-             * protection would boost owners across processes, which is not
-             * supported. libc refuses it in pthread_mutex_init too; this covers
-             * a direct sync_type_create.
+            /* Cross-process boosting is unsupported, so a shared mutex takes
+             * only PRIO_NONE (libc refuses it too; this covers direct calls).
              */
             if ((attr->flags & PTHREAD_PROCESSSHARED_MASK) &&
                 protocol != PTHREAD_PRIO_NONE) {
@@ -3247,20 +2711,12 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
             }
             switch (protocol) {
             case PTHREAD_PRIO_INHERIT:
-                /* Explicit pthread mutex attributes opt into the turnstile
-                 * path. Zero-filled attrs are normalized to PRIO_NONE above
-                 * because PTHREAD_PRIO_INHERIT is encoded as zero.
-                 */
                 sync->count = RTMUX_SYNC_PRIOINHERIT;
                 break;
             case PTHREAD_PRIO_NONE:
                 sync->count = RTMUX_SYNC_PRIONONE;
                 break;
             case PTHREAD_PRIO_PROTECT:
-                /* The ceiling occupies bits 16-23, so it must fit in 8 bits
-                 * (priorities are 1-255); the disjoint low 16 bits carry the
-                 * recursion depth.
-                 */
                 if (attr->prioceiling <= 0 ||
                     (unsigned long) attr->prioceiling >
                         (RTMUX_SYNC_CEIL_MASK >> RTMUX_SYNC_CEIL_SHIFT)) {
@@ -3268,11 +2724,7 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
                     return ENOERROR;
                 }
 
-                /* Seed the ceiling (depth 0) and default to non-recursive;
-                 * pthread_mutex_init() clears NONRECURSIVE for a RECURSIVE
-                 * type, so a PRIO_PROTECT mutex now honors its type like any
-                 * other.
-                 */
+                /* pthread_mutex_init() clears NONRECURSIVE for RECURSIVE. */
                 sync->count = RTMUX_SYNC_NONRECURSIVE | RTMUX_SYNC_PRIOCEILING |
                               ((unsigned long) attr->prioceiling
                                << RTMUX_SYNC_CEIL_SHIFT);
@@ -3291,13 +2743,8 @@ int kdecl ksys_sync_create(thread_t *act, struct kcall_args_sync_create *kap)
     return ENOERROR;
 }
 
-/* Mark a user synchronization primitive as destroyed (kcall slot SYNC_DESTROY).
- *
- * Stamps RTMUX_SYNC_DESTROYED into the lock word; a well-behaved program drains
- * its waiters before calling this, so the queue is not walked here. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args; kap->sync is the primitive to destroy
- * Return value: ENOERROR (any error is reported to the caller via kcall_err).
+/* SYNC_DESTROY: stamp DESTROYED (later ops fail EINVAL). Waiters are not woken;
+ * a well-behaved program drains them first.
  */
 int kdecl ksys_sync_destroy(thread_t *act, struct kcall_args_sync_destroy *kap)
 {
@@ -3310,19 +2757,12 @@ int kdecl ksys_sync_destroy(thread_t *act, struct kcall_args_sync_destroy *kap)
         return ENOERROR;
     }
 
-    /* Mark as destroyed. Any thread waiting on this primitive will see
-     * RTMUX_SYNC_DESTROYED on its next operation and return EINVAL. The kcall
-     * does NOT walk the queue to wake waiters — a well-behaved program drains
-     * its waiters before destroy.
-     */
     sync->owner = RTMUX_SYNC_DESTROYED;
     sync->count = 0;
     {
         sync_key_t key;
 
-        /* Best-effort turnstile cleanup: if the key no longer resolves, the
-         * object's page is already gone, so there is nothing to free.
-         */
+        /* An unresolvable key means the page is gone: nothing to free. */
         if (sync_resolve_key(sync, &key) == 0) {
             struct sync_chain *c = sync_chain_of(key);
             turnstile_t *ts;
@@ -3336,29 +2776,16 @@ int kdecl ksys_sync_destroy(thread_t *act, struct kcall_args_sync_destroy *kap)
     return ENOERROR;
 }
 
-/* Synchronization control operations (kcall slot SYNC_CTL).
- *
- * Priority-ceiling get/set is not yet implemented; reports ENOSYS. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args (unused)
- * Return value: ENOERROR (ENOSYS is reported to the caller via kcall_err).
- */
+/* SYNC_CTL: ceiling get/set is unimplemented (ENOSYS). */
 int kdecl ksys_sync_ctl(thread_t *act, struct kcall_args_sync_ctl *kap)
 {
-    /* TODO: SYNC_CTL_SETCEILING, SYNC_CTL_GETCEILING etc. For now return ENOSYS
-     * so callers know it's unimplemented.
-     */
     (void) kap;
     kcall_err(act, ENOSYS);
     return ENOERROR;
 }
 
-/* Revive an orphaned (robust) mutex (kcall slot SYNC_MUTEX_REVIVE).
- *
- * The caller takes ownership of a mutex whose previous owner died. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args; kap->sync is the mutex to revive
- * Return value: ENOERROR (any error is reported to the caller via kcall_err).
+/* SYNC_MUTEX_REVIVE: take an orphaned mutex with no holder record. A robust
+ * mutex must use the lock path instead (EOWNERDEAD; see ROBUST MUTEXES).
  */
 int kdecl ksys_sync_mutex_revive(thread_t *act,
                                  struct kcall_args_sync_mutex_revive *kap)
@@ -3372,10 +2799,6 @@ int kdecl ksys_sync_mutex_revive(thread_t *act,
         return ENOERROR;
     }
 
-    /* Mutex-revive: caller takes ownership of a mutex without any record of it.
-     * A robust mutex must be taken through the lock path instead, which records
-     * the holder and reports EOWNERDEAD (see ROBUST MUTEXES).
-     */
     if (mutex_robust(sync)) {
         kcall_err(act, EINVAL);
         return ENOERROR;
@@ -3383,10 +2806,7 @@ int kdecl ksys_sync_mutex_revive(thread_t *act,
     if (sync->owner == RTMUX_SYNC_DEAD ||
         sync->owner == RTMUX_SYNC_MUTEX_FREE ||
         sync->owner == RTMUX_SYNC_INITIALIZER) {
-        /* The word may already have waiters (a stale DEAD word reads as an
-         * owner to a locker, which queues): register the new owner, so that its
-         * death finds them.
-         */
+        /* A stale DEAD word may have queued waiters: register the owner. */
         (void) sync_track_owner(act);
         sync->owner = SYNC_OWNER(act);
         sync->count = 0;

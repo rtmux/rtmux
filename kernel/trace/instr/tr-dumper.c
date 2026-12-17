@@ -2,21 +2,9 @@
  * RTMux is freely redistributable under the Apache License. See the file
  * "LICENSE" for information on usage and redistribution of this file.
  *
- * tr-dumper.c — kernel-side dumper for the tracelogger ring buffer.
- *
- * Called from the S-mode trap handler right before the CPU halts on an
- * unrecoverable exception, so the console log of a crash automatically ends
- * with the last ~hundred trace events. No user-space tracelogger daemon is
- * needed to see the sequence of kernel activity that led up to the fault.
- *
- * The dump walks the ring of trace buffers starting at trace_masks.buff_0_ptr.
- * Each event is 4 x uint32_t: header[31:30] = struct (S/CB/CC/CE),
- * header[29:24] = CPU, header[13:10] = class, header[9:0] = event code within
- * class.
- *
- * If CONFIG_INSTRUMENTATION is not enabled, or no buffer was ever allocated (no
- * tracelogger started), tr_dump_to_console() prints a one-line "not available"
- * message and returns.
+ * Crash-path dump of the trace ring, so a fatal trap's console log ends with
+ * the last trace events. Event header: [31:30] struct, [29:24] CPU, [13:10]
+ * class, [9:0] event code.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -56,23 +44,20 @@ static const char *struct_name(unsigned s)
 {
     switch (s) {
     case 0:
-        return "S "; /* simple          */
+        return "S ";
     case 1:
-        return "CB"; /* combined begin  */
+        return "CB";
     case 2:
-        return "CC"; /* combined cont.  */
+        return "CC";
     case 3:
-        return "CE"; /* combined end    */
+        return "CE";
     default:
         return "??";
     }
 }
 
-/* Cap the per-buffer dump to the most-recent TR_DUMP_TAIL events. The crash
- * path's per-CPU buffer is 4 KiB; each trace line is ~80 bytes, so ~50 events ×
- * 4 buffers fits inside. Without the cap the dump prints from the oldest event
- * forward and silently truncates once the buffer fills — exactly when we lose
- * the events that actually caused the crash.
+/* Dump only each buffer's newest events: the crash path's 4 KiB console buffer
+ * would otherwise truncate away the events that led to the crash.
  */
 #define TR_DUMP_TAIL 50
 
@@ -84,7 +69,6 @@ static void dump_buffer(const tracebuf_t *b)
     if (n > _TRACELEMENTS)
         n = _TRACELEMENTS;
 
-    /* Keep the tail: events [start..n-1] are the most recent. */
     uint32_t start = (n > TR_DUMP_TAIL) ? (n - TR_DUMP_TAIL) : 0;
 
     kprintf("--- buffer seq=%u num=%u tail=%u..%u ---\n",
@@ -105,15 +89,8 @@ static void dump_buffer(const tracebuf_t *b)
     }
 }
 
-/* tr_dump_to_console — print every non-empty trace buffer to the kernel
- * console. Safe to call from a crashing trap handler: only reads trace_masks
- * fields, does not take any spin lock. tr_autostart — allocate trace buffers
- * from the kernel heap and arm tracing. Called from kernel_init() when
- * kopt.auto_trace is set by the '-T' command-line option. Equivalent to a
- * user-space tracelogger issuing RTMUX_TRACE_ALLOCBUFFER +
- * RTMUX_TRACE_STARTNOSTATE before any other syscall, except the buffer is a
- * kernel-heap allocation and nothing ever reads it out (the only consumer is
- * the crash-path tr_dump_to_console()).
+/* '-T': arm tracing at boot into a kernel-heap ring whose only reader is
+ * tr_dump_to_console().
  */
 #define TR_AUTOSTART_N_BUFS 4 /* 4 * 16 KiB = 64 KiB */
 
@@ -153,10 +130,7 @@ void tr_autostart(void)
     trace_masks.skip_buff = 0;
     privateptr->tracebuf = bufs;
 
-    /* Enable every class mask so we capture everything of interest. This is
-     * blunt — a real tracelogger would set selective masks — but for crash-dump
-     * purposes we want as much context as possible.
-     */
+    /* Blunt, but a crash dump wants as much context as possible. */
     trace_masks.main_flags = 1;
     {
         unsigned k;
@@ -175,6 +149,7 @@ void tr_autostart(void)
             (unsigned) _TRACELEMENTS, (void *) bufs);
 }
 
+/* Takes no lock: safe from a crashing trap handler. */
 void tr_dump_to_console(void)
 {
     tracebuf_t *b0 = (tracebuf_t *) trace_masks.buff_0_ptr;
@@ -200,14 +175,8 @@ void tr_dump_to_console(void)
 
 #else /* !CONFIG_INSTRUMENTATION */
 
-void tr_autostart(void)
-{
-    /* Tracing not compiled in — nothing to do. */
-}
+void tr_autostart(void) {}
 
-void tr_dump_to_console(void)
-{
-    /* Tracing not compiled in — nothing to do. */
-}
+void tr_dump_to_console(void) {}
 
 #endif
