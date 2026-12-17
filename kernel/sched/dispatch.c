@@ -3581,14 +3581,14 @@ void rdecl stop_threads(process_t *prp, unsigned flags, unsigned iflags)
     }
 }
 
-int rdecl cont_one_thread(process_t *prp, int tid, unsigned flags)
+int rdecl cont_one_thread(process_t *prp, int tid, unsigned flags, bool all)
 {
     thread_t *thp, *thp2;
 
     if ((tid < prp->threads.nentries) &&
         (thp = VECP2(thp2, &prp->threads, tid))) {
         if ((thp == thp2) || (thp->flags & RTMUX_FLG_THR_WAAA)) {
-            thread_cont(prp, thp, flags);
+            thread_cont(prp, thp, flags, all);
             return 1;
         }
     }
@@ -3632,7 +3632,7 @@ static void rdecl thread_stop_clear_locked(thread_t *thp)
  * thread_stop_slock: a process stop marks prp before requesting each thread's
  * stop, so a continue never takes such a request off.
  */
-void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags)
+void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags, bool all)
 {
     unsigned stops = RTMUX_FLG_PROC_COREDUMP;
 
@@ -3645,7 +3645,7 @@ void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags)
         stops |= RTMUX_FLG_PROC_STOPPED;
     if (!(prp->flags & stops)) {
         inject_thread_cont_stall(thp);
-        if (flags & RTMUX_FLG_THR_THREADS_HOLD)
+        if (all && (flags & RTMUX_FLG_THR_THREADS_HOLD))
             ITF_CLR(thp, RTMUX_ITF_HOLD_OWNER);
         atomic_clr(&thp->flags, flags);
 
@@ -3674,7 +3674,7 @@ void rdecl cont_threads(process_t *prp, unsigned flags)
     int tid;
 
     for (tid = 0; tid < prp->threads.nentries; ++tid) {
-        cont_one_thread(prp, tid, flags);
+        cont_one_thread(prp, tid, flags, true);
     }
 }
 

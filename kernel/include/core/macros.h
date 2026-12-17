@@ -668,7 +668,10 @@ static __inline__ void __attribute__((__unused__)) atomic_boundary()
 #define RTMUX_ITF_INTR_WOKEN_ALL \
     (RTMUX_ITF_INTR_WOKEN | RTMUX_ITF_INTR_WOKEN_PROCESS)
 
-/* The thread that held its peers must be able to take SIGCONT. */
+/* Set on a thread that held its peers with RTMUX_TCTL_THREADS_HOLD (libc's
+ * system thread on a job stop) and cleared when THREADS_CONT releases them: a
+ * debugger release continues it during the job stop so it can take SIGCONT.
+ */
 #define RTMUX_ITF_HOLD_OWNER 0x80000U
 
 /* internal_flags bits are written from several harts at once (a thread's own

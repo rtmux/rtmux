@@ -45,14 +45,14 @@ int rdecl stop_one_thread(process_t *prp,
                           int tid,
                           unsigned flags,
                           unsigned iflags);
-int rdecl cont_one_thread(process_t *prp, int tid, unsigned flags);
+int rdecl cont_one_thread(process_t *prp, int tid, unsigned flags, bool all);
 void rdecl thread_stop_request(thread_t *thp,
                                unsigned flags,
                                unsigned iflags,
                                unsigned proc_mask);
 void rdecl thread_stop_self(thread_t *thp);
 void rdecl thread_stop_clear(thread_t *thp);
-void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags);
+void rdecl thread_cont(process_t *prp, thread_t *thp, unsigned flags, bool all);
 int rdecl set_runmask(thread_t *thp, unsigned runmask);
 void rdecl dispatch_hint_runmask(thread_t *thp, bool kick);
 void *rdecl object_alloc(process_t *prp, soul_t *soulp);

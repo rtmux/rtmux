@@ -702,7 +702,7 @@ int kcall_op_thread_ctl(thread_t *act,
 
     case RTMUX_TCTL_ONE_THREAD_CONT:
         if (!cont_one_thread(op->process, (int) (intptr_t) kap->data - 1,
-                             RTMUX_FLG_THR_THREADS_HOLD)) {
+                             RTMUX_FLG_THR_THREADS_HOLD, false)) {
             return ESRCH;
         }
         break;
