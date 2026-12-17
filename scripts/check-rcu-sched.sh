@@ -1103,7 +1103,7 @@ if ! awk '
     /void kext_cred_get\(void \*data\)/ { in_get = 1 }
     in_get && /lookup_pid_rcu\(kap->pid\)/ { saw_rcu = NR }
     in_get && /kspinlock_lock\(&cred_slock\);/ { saw_lock = NR }
-    in_get && /\*kap->cip = prp->cred->info;/ { saw_snapshot = NR }
+    in_get && /info = prp->cred->info;/ { saw_snapshot = NR }
     in_get && /kspinlock_unlock\(&cred_slock\);/ { saw_unlock_lock = NR }
     in_get && /rcu_read_unlock\(&process_rcu\);/ && !saw_snapshot {
         saw_early_unlock = NR

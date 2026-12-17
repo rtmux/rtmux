@@ -95,17 +95,15 @@ int rdecl cred_set(const process_t *prp,
 
     size = 0;
     if (cip) {
-        /* Check to see if the number of groups passed is more than we were
-         * compiled for.
+        /* Work on one copy: cip can be roottask memory, and a second read of
+         * ngroups after the clamp could size the copy below past grouplist.
          */
-        if (cip->ngroups > NUM_ELTS(cip->grouplist)) {
-            /* Only remember the number of groups set a compile time. */
-            info = *cip;
-            info.ngroups = NUM_ELTS(cip->grouplist);
-            cip = &info;
-        }
+        info = *cip;
+        if (info.ngroups > NUM_ELTS(info.grouplist))
+            info.ngroups = NUM_ELTS(info.grouplist);
+        cip = &info;
         size = (unsigned) (offsetof(struct _cred_info, grouplist) +
-                           (cip->ngroups * sizeof(cip->grouplist[0])));
+                           (info.ngroups * sizeof(info.grouplist[0])));
     }
 
     if (old) {

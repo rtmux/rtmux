@@ -49,6 +49,7 @@ struct kcall_args_cred_get {
 void kext_cred_get(void *data)
 {
     struct kcall_args_cred_get *kap = data;
+    struct _cred_info info;
     process_t *prp;
 
     if (!(prp = lookup_pid_rcu(kap->pid))) {
@@ -57,9 +58,10 @@ void kext_cred_get(void *data)
         return;
     }
     kspinlock_lock(&cred_slock);
-    *kap->cip = prp->cred->info;
+    info = prp->cred->info;
     kspinlock_unlock(&cred_slock);
     rcu_read_unlock(&process_rcu);
+    *kap->cip = info; /* roottask memory: no store under the lock */
 
     SETKSTATUS(get_active_thread(get_cpunum()), 0);
 }

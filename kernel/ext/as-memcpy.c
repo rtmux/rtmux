@@ -212,20 +212,20 @@ struct kcall_args_kpage_zero {
 void kext_kpage_zero(void *data)
 {
     struct kcall_args_kpage_zero *kap = data;
+    struct kcall_args_kpage_zero a = *kap; /* roottask memory: read once */
     thread_t *act = get_active_thread(get_cpunum());
 
-    if (kap->len == 0) {
+    if (a.len == 0) {
         SETKSTATUS(act, EOK);
         return;
     }
-    if (kap->len > MEG(16) ||
-        kap->paddr + kap->len < kap->paddr) { /* overflow */
+    if (a.len > MEG(16) || a.paddr + a.len < a.paddr) { /* overflow */
         SETKSTATUS(act, EINVAL);
         return;
     }
 
     /* Refuse anything not entirely in one sysram block. */
-    if (!pa_sysram_contains(kap->paddr, kap->len)) {
+    if (!pa_sysram_contains(a.paddr, a.len)) {
         SETKSTATUS(act, EINVAL);
         return;
     }
@@ -238,21 +238,22 @@ void kext_kpage_zero(void *data)
     uint64_t deadline = r_time() + (uint64_t) XFER_BUDGET_US *
                                        (qtimeptr->cycles_per_sec / 1000000U);
     for (;;) {
-        size_t n = kap->len < KZERO_PIECE ? kap->len : KZERO_PIECE;
+        size_t n = a.len < KZERO_PIECE ? a.len : KZERO_PIECE;
 
         /* Debug-inject counts its delay in pages, so it runs for each one; the
          * delay is spent from this call's budget like the zeroing is.
          */
         inject_kpage_zero_slow(act);
-        memset((void *) ((uintptr_t) kap->paddr + KERNEL_VIRT_BASE), 0, n);
-        kap->paddr += n;
-        kap->len -= n;
-        if (!kap->len || NEED_PREEMPT(act) ||
+        memset((void *) ((uintptr_t) a.paddr + KERNEL_VIRT_BASE), 0, n);
+        a.paddr += n;
+        a.len -= n;
+        if (!a.len || NEED_PREEMPT(act) ||
             (atomic_load_explicit(&act->async_flags, memory_order_relaxed) &
              (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)) ||
             (int64_t) (r_time() - deadline) >= 0)
             break;
     }
+    *kap = a;
     SETKSTATUS(act, EOK);
 }
 

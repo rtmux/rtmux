@@ -59,6 +59,7 @@ struct sysram_list {
  * __KSYS_PRIV_PA_GET_SIZES.
  */
 struct block_head **blk_head;
+static unsigned blk_count; /* entries of blk_head[] before its NULL */
 static paddr_t sysram_end;
 paddr_t mem_free_size;
 memsize_t mem_reserved_size;
@@ -464,6 +465,7 @@ void pa_init(unsigned colors)
         blk_head[i] = blk++;
     } while (++i < sl->count);
     blk_head[i] = NULL;
+    blk_count = i;
     CRASHCHECK(((uint8_t *) &blk_head[i] - (uint8_t *) early_start) >
                early_size);
 
@@ -1752,7 +1754,7 @@ void kext_pa_free_info(void *data)
     int result = PA_FREE_INFO_NO_BLOCK;
 
     kspinlock_lock(&pa_slock);
-    bh = blk_head[ka.blk];
+    bh = ka.blk < blk_count ? blk_head[ka.blk] : NULL; /* roottask's index */
     if (bh) {
         if (!ka.pq || ka.generation != bh->generation) {
             ka.generation = bh->generation;
