@@ -293,9 +293,9 @@ static int text_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
     }
 
     /* At most the receive buffer, so it fits an unsigned. */
-    unsigned size =
-        (unsigned) (msg->i.nbytes < ctp->msg_max_size ? msg->i.nbytes
-                                                      : ctp->msg_max_size);
+    unsigned size = (unsigned) (msg->i.nbytes < ioserv_msg_room(ctp)
+                                    ? msg->i.nbytes
+                                    : ioserv_msg_room(ctp));
     struct tty_read_clock clock = {0};
     (void) text_attr(&hangups);
     for (;;) {
@@ -388,9 +388,15 @@ static int text_write(ioserv_context_t *ctp, io_write_t *msg, void *ocb)
      */
     if (msg->i.nbytes < 0)
         return EINVAL;
-    if (msg->i.nbytes > (int32_t) (ctp->msg_max_size - sizeof msg->i)) {
-        msg->i.nbytes = (int32_t) (ctp->msg_max_size - sizeof msg->i);
-    }
+
+    /* Print only what this message carried: a larger nbytes would echo the
+     * stale tail of an earlier client's message from the receive buffer.
+     */
+    size_t carried = (size_t) ctp->size > sizeof msg->i
+                         ? (size_t) ctp->size - sizeof msg->i
+                         : 0;
+    if ((size_t) msg->i.nbytes > carried)
+        msg->i.nbytes = (int32_t) carried;
     text_console_write((char *) (&msg->i) + sizeof msg->i,
                        (size_t) msg->i.nbytes);
     _IO_SET_WRITE_NBYTES(ctp, msg->i.nbytes);

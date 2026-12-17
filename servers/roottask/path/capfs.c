@@ -24,6 +24,7 @@
 #include <devctl/common.h>
 #include <cap-table.h>
 #include "externs.h"
+#include <ioserv-reply.h>
 
 #define CAPFS_MAX_OCBS 8
 #define CAPFS_SELF_BUFSZ 1024
@@ -240,24 +241,17 @@ static int capfs_open(ioserv_context_t *ctp,
 static int capfs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
 {
     struct capfs_ocb *ocb = handle;
-    struct dirent *de = (struct dirent *) (void *) msg;
-    size_t nlen = sizeof("self") - 1;
-    size_t reclen =
-        lib_align_up_size(offsetof(struct dirent, d_name) + nlen + 1, 8);
+    size_t used = 0;
 
-    if (ocb->pos != 0 || msg->i.nbytes < reclen) {
+    if (ocb->pos != 0 ||
+        ioserv_dirent_add(msg, min(msg->i.nbytes, ioserv_msg_room(ctp)), &used,
+                          2 /* self */, 0, "self", sizeof("self") - 1) < 0) {
         _IO_SET_READ_NBYTES(ctp, 0);
         return EOK;
     }
-
-    memset(de, 0, reclen);
-    de->d_ino = 2; /* self */
-    de->d_reclen = (uint16_t) reclen;
-    de->d_namelen = (uint16_t) nlen;
-    memcpy(de->d_name, "self", nlen + 1);
     ocb->pos = 1;
-    _IO_SET_READ_NBYTES(ctp, reclen);
-    SETIOV(ctp->iov, de, reclen);
+    _IO_SET_READ_NBYTES(ctp, used);
+    SETIOV(ctp->iov, msg, used);
     return IOSERV_NPARTS(1);
 }
 
@@ -398,25 +392,13 @@ static int capfs_sync(ioserv_context_t *ctp, io_sync_t *msg, void *ocb)
 static int capfs_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *handle)
 {
     struct capfs_ocb *ocb = handle;
-    char *path = (char *) (&msg->o + 1);
-    int len;
-    size_t cap;
 
-    (void) ctp;
     if (!ocb)
         return EBADF;
 
-    cap = (size_t) msg->i.path_len;
-    memset(&msg->o, 0, sizeof msg->o);
-    msg->o.info.mode = ocb->mode;
-    msg->o.info.offset = (uint64_t) ocb->pos;
-    msg->o.info.size = (uint64_t) ocb->size;
-    len = snprintf(path, cap, S_ISDIR(ocb->mode) ? "/cap" : "/cap/self");
-    if (len < 0)
-        return EINVAL;
-    _IO_SET_FDINFO_LEN(ctp, len + 1);
-    return IOSERV_PTR(ctp, &msg->o,
-                      sizeof msg->o + (unsigned) min(cap, (size_t) len + 1));
+    return ioserv_fdinfo_reply(ctp, msg, ocb->mode, (uint64_t) ocb->pos,
+                               (uint64_t) ocb->size,
+                               S_ISDIR(ocb->mode) ? "/cap" : "/cap/self");
 }
 
 static const ioserv_ops_t capfs_io_funcs = {

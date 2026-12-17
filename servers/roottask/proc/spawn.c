@@ -491,15 +491,20 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
          */
         {
             const char *name = msg->spawn_debug.i.name;
-            root_process_t *tmp = root_proc(ctp->info.pid);
-            char *dup = strdup(name);
+            const size_t off = offsetof(struct _proc_spawn_debug, name);
+            char *dup = NULL;
 
-            if (dup) {
-                free(tmp->debug_name); /* tolerates NULL on first spawn */
-                tmp->debug_name = dup;
-            }
+            /* name is the client's flexible tail: copy it only when it is
+             * NUL-terminated within the bytes received, as vm_debug_info checks
+             * its path.
+             */
+            if (ctp->info.msglen > off &&
+                memchr(name, '\0', ctp->info.msglen - off))
+                dup = strdup(name);
+            if (dup)
+                root_proc_name_set(root_proc(ctp->info.pid), dup);
 
-            /* strdup failure is non-fatal: /proc name readers fall back to
+            /* A missing name is non-fatal: /proc name readers fall back to
              * "(n/a)" for this process; the spawn itself proceeds.
              */
         }

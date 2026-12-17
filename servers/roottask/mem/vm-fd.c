@@ -451,11 +451,19 @@ size_t fdmem_name(path_object_t *obp, size_t max, char *dest)
  */
 int vm_fd_setname(path_object_t *obp, char *name)
 {
+    /* Copy first: a failed copy keeps the old name instead of clearing it. */
+    char *copy = strdup(name);
+    char *old;
+
+    if (!copy)
+        return ENOMEM;
+
     fdmem_lock();
     memobj_lock(obp);
 
-    free(obp->fdmem.name);
-    obp->fdmem.name = strdup(name);
+    old = obp->fdmem.name;
+    obp->fdmem.name = copy;
+    free(old);
 
 #ifdef CONFIG_DEBUG_INJECT
     int expected = 0;

@@ -143,8 +143,8 @@ rsrc_node_t *rsrc_node_locate(const char *name, int create)
             node->priority = level;
             node->sibling = parent->child;
             parent->child = node;
-        } else {
-            errno = (!node && create) ? ENOMEM : EINVAL;
+        } else if (!node) {
+            errno = create ? ENOMEM : EINVAL;
         }
 
         start = end;

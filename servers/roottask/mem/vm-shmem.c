@@ -175,14 +175,18 @@ int shmem_devctl(ioserv_context_t *ctp, io_devctl_t *msg, path_object_t *obp)
                                    obp, (paddr_t) data->memobj.offset) != EOK) {
                         r = -1;
                     }
-                    /* A request that failed leaves the object as it was. */
-                    if (r) {
-                        obp->mem.mm.flags = saved_flags;
+                    if (r)
                         obp->mem.mm.size = saved_size;
-                        obp->shmem.special = saved_special;
-                    }
                 } else {
                     r = -1;
+                }
+
+                /* A request that failed leaves the object as it was: not marked
+                 * special, so a later SET is not refused for it.
+                 */
+                if (r) {
+                    obp->mem.mm.flags = saved_flags;
+                    obp->shmem.special = saved_special;
                 }
             }
             memobj_unlock(obp);

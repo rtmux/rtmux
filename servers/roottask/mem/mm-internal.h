@@ -114,6 +114,14 @@ struct pa_quantum *pa_alloc(paddr_t size,
                             unsigned *status,
                             struct pa_restrict *restriction,
                             paddr_t resv_size);
+struct pa_quantum *pa_alloc_with_qflags(paddr_t size,
+                                        paddr_t align,
+                                        unsigned color,
+                                        unsigned flags,
+                                        unsigned *status,
+                                        struct pa_restrict *restriction,
+                                        paddr_t resv_size,
+                                        unsigned quantum_flags_or);
 int pa_alloc_given(struct pa_quantum *, size_t, unsigned *);
 void pa_free(struct pa_quantum *paq, size_t num, paddr_t resv_size);
 void pa_free_list(struct pa_quantum *paq, paddr_t resv_size);

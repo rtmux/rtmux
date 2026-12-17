@@ -461,8 +461,12 @@ int map_create(struct map_set *ms,
             mm = repl->first;
             if (mm) {
                 for (;;) {
-                    if (mm->extra_flags & EXTRA_FLAG_SPECIAL)
-                        return EINVAL;
+                    if (mm->extra_flags & EXTRA_FLAG_SPECIAL) {
+                        /* Undo the split above and free the new entry. */
+                        (void) map_coalese(repl);
+                        r = EINVAL;
+                        goto fail1;
+                    }
                     if (mm == repl->last)
                         break;
                     mm = mm->next;

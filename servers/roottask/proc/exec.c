@@ -226,9 +226,7 @@ static void exec_adopt_address_space(pid_t pid, pid_t shell)
     memref_walk_restart(&src->map);
 
     /* The path the image was loaded from names the process from now on. */
-    free(dst->debug_name);
-    dst->debug_name = src->debug_name;
-    src->debug_name = NULL;
+    root_proc_name_move(dst, src);
 }
 
 /* exec's last step for a process that survived to it.
@@ -316,6 +314,7 @@ int proc_exec_swap(ioserv_context_t *ctp, struct loader_context *lcp)
      * that comes meanwhile sees the process before or after the swap.
      */
     if (!(prp = root_proc_lock(pid))) {
+        lcp->ctx.rcvid = -1;
         exec_retire_shell(shell);
         return IOSERV_NOREPLY;
     }

@@ -27,8 +27,11 @@ int roottask_command(ioserv_context_t *ctp, sys_cmd_t *msg)
     if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF) {
         ENDIAN_SWAP16(&msg->i.cmd);
     }
-    /* Older senders stop after the cmd field. */
-    nosync = ctp->size >= (int) sizeof msg->i &&
+
+    /* Older senders stop after the cmd field. ctp->size is not set on this path
+     * (see the log mark below); info.msglen is the bytes received.
+     */
+    nosync = ctp->info.msglen >= sizeof msg->i &&
              (msg->i.flags & _SYS_CMD_FLAG_NOSYNC);
     switch (msg->i.cmd) {
     case _SYS_CMD_REBOOT:

@@ -45,9 +45,20 @@ static int zero_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
     if (!(ioflag & _IO_FLAG_RD)) {
         return EBADF;
     }
+
+    /* The zeros go after the header; a sub-message too close to the end of the
+     * buffer to hold one would make the room below wrap.
+     */
+    if (ioserv_msg_room(ctp) <= sizeof(msg->i))
+        return EBADMSG;
+
+    /* The reply status is an int: a larger count would read back negative, and
+     * the loop below counts in unsigned.
+     */
+    if (msg->i.nbytes > INT_MAX)
+        msg->i.nbytes = INT_MAX;
     /* Find size and start of msg buffer */
-    size = (ctp->msg_max_size - (unsigned) ctp->offset) -
-           (unsigned) sizeof(msg->i);
+    size = (unsigned) (ioserv_msg_room(ctp) - sizeof(msg->i));
     buff = (char *) (&msg->i + 1);
 
     /* Start writing zeros to client */

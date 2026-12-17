@@ -142,26 +142,24 @@ static int path_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *vocb)
         return ENOSYS;
     }
 
-    if ((size = (int) (ctp->msg_max_size - (unsigned) ctp->offset -
-                       sizeof msg->o)) < 0) {
+    if (ioserv_msg_room(ctp) < sizeof msg->o)
         return EMSGSIZE;
-    }
-    size = min(size, msg->i.path_len);
-    pathmax = (unsigned) size;
+
+    /* path_len is a signed client field: a negative one would unbound the path
+     * copy and the reply length below.
+     */
+    if (msg->i.path_len < 0)
+        return EINVAL;
+    size = (int) min(ioserv_msg_room(ctp) - sizeof msg->o,
+                     (size_t) msg->i.path_len);
+    pathmax = (size_t) size;
 
     memset(&msg->o, 0x00, sizeof msg->o);
     path = (char *) (&msg->o + 1);
 
     len = 1;
-    if (pathmax) {
+    if (pathmax)
         *path = '\0';
-        if ((size_t) len < pathmax) {
-            pathmax -= (size_t) (len - 1);
-            path += len - 1;
-        } else {
-            pathmax = 0;
-        }
-    }
 
     prev = 0;
     do {
@@ -391,13 +389,8 @@ int path_node_fullpath(node_t *node, char *path, int pathmax)
     char *endp;
     node_t *n, *prev, *parent;
 
-    len = 0;
-    p = path + len;
+    p = path;
     endp = path + pathmax;
-
-    if ((len > 0) && (p <= endp) && (p[-1] == '/')) {
-        --p;
-    }
 
     prev = 0;
     do {

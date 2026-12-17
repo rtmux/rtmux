@@ -240,7 +240,8 @@ typedef struct root_process_entry {
      * U-mode roottask); the kernel-side diagnostic readers in shutdown.c /
      * event.c / stall-detector.c gracefully degrade to "?" without it.
      *
-     * Lifecycle: strdup'd at spawn time, free'd in root_process_fini.
+     * Lifecycle: strdup'd at spawn time, free'd in root_process_fini. Only
+     * touched through the root_proc_name_* helpers below, under their lock.
      */
     char *debug_name;
 } root_process_t;
@@ -290,6 +291,21 @@ void root_process_fini(pid_t pid);         /* release slot at destroy */
 void proc_slot_tag(root_process_t *tmp, pid_t pid); /* vm-support.c */
 void proc_slot_new_image(pid_t pid);                /* vm-support.c */
 void memcap_process_fini(root_process_t *tmp);
+
+/* debug_name access. Spawn, exec and slot release replace or free the name
+ * while /proc readers run on other threads, so every access goes through these
+ * under one lock; readers get a private copy.
+ *   root_proc_name_set  : install <name> (owned from now on, may be NULL) and
+ *                         free the old one
+ *   root_proc_name_move : hand src's name to dst, freeing dst's old one
+ *   root_proc_name_dup  : a malloc'd copy, or NULL when unnamed or out of
+ * memory root_proc_name_copy : copy into buf (truncating to size); false if
+ * unnamed
+ */
+void root_proc_name_set(root_process_t *tmp, char *name);
+void root_proc_name_move(root_process_t *dst, root_process_t *src);
+char *root_proc_name_dup(pid_t pid);
+bool root_proc_name_copy(pid_t pid, char *buf, size_t size);
 
 /* root_proc_info_t — see kernel/include/private/root-proc-info.h for the shared
  * struct layout. Populated by process_query_info (a PRIV kernel extension that

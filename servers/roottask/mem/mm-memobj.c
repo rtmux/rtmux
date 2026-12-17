@@ -571,12 +571,14 @@ int memobj_pmem_walk_mm(
  */
 int memobj_offset_check(path_object_t *obp, off64_t off, uint64_t len)
 {
-    off64_t end;
+    const uint64_t limit = (uint64_t) UINT32_MAX << QUANTUM_BITS;
 
-    end = off + (off64_t) len;
-    if (end < off)
-        return ENXIO;
-    if (end > ((off64_t) ((uint32_t) ~0) << QUANTUM_BITS))
+    (void) obp;
+
+    /* Unsigned compares: off is a client offset, so a negative one or a sum
+     * past INT64_MAX (signed overflow) must not slip under the limit.
+     */
+    if (off < 0 || len > limit || (uint64_t) off > limit - len)
         return ENXIO;
     return EOK;
 }

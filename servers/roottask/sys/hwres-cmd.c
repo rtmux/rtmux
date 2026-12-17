@@ -199,9 +199,18 @@ static int do_attach(hwres_claim_t *request,
             request[bestindx].flags |= HWRES_FLAG_RANGE;
             ret = _hwres_remove(&request[bestindx], pid, NULL);
 
+            /* Every member reports the range claimed, but keeps its own
+             * HWRES_FLAG_LIST: the rollback below detaches one entry per group,
+             * the one without it, so copying best's bit would detach the claim
+             * never (best was mid-list) or once per member (best was last).
+             */
             while (ret == EOK && startindx <= indx) {
-                memcpy(&request[startindx++], &request[bestindx],
-                       sizeof(*request));
+                hwres_claim_t *dst = &request[startindx++];
+                unsigned list = dst->flags & HWRES_FLAG_LIST;
+
+                if (dst != &request[bestindx])
+                    memcpy(dst, &request[bestindx], sizeof(*request));
+                dst->flags = (dst->flags & ~(unsigned) HWRES_FLAG_LIST) | list;
             }
         }
     }
@@ -232,6 +241,7 @@ int hwres_handler(message_context_t *mctp,
     hwres_range_t *alloc = (hwres_range_t *) ((char *) msg + sizeof(*msg));
     hwres_claim_t *request = (hwres_claim_t *) alloc;
     char *rsrcname;
+    char *name_copy = NULL;
     uint64_t record_bytes = 0;
     iov_t reply_iov[2];
     int ret;
@@ -289,6 +299,14 @@ int hwres_handler(message_context_t *mctp,
                                           (char *) msg + ctp->info.msglen);
         if (!rsrcname) {
             rsrcname = hwres_id2name(msg->i.subtype);
+        } else {
+            /* The name sits where the query writes its records (alloc starts
+             * right after the header), so the second, counting query of
+             * HWRES_REQ_QUERY would read records as the name. Work on a copy.
+             */
+            if (!(name_copy = strdup(rsrcname)))
+                return proc_status(ctp, ENOMEM);
+            rsrcname = name_copy;
         }
 
         /* Limit msg->i.count to our ctp buffer size. */
@@ -308,6 +326,7 @@ int hwres_handler(message_context_t *mctp,
     if ((cmd == HWRES_REQ_CREATE || cmd == HWRES_REQ_CLAIM) &&
         (root_proc(ctp->info.pid)->phys_contained ||
          root_proc(pid)->phys_contained)) {
+        free(name_copy);
         return proc_status(ctp, EPERM);
     }
     ctp->status = ret = EOK;
@@ -397,6 +416,7 @@ int hwres_handler(message_context_t *mctp,
     ctp->status = ret;
 
     pthread_mutex_unlock(&g_rsrc_mutex);
+    free(name_copy);
 
     return proc_status(ctp, ret);
 }

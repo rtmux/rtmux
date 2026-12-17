@@ -46,6 +46,7 @@
 #include "pinode.h"
 #include "root-log.h"
 #include "sysfs-ocb.h"
+#include <ioserv-reply.h>
 
 /* Buffer sizes derived from the actual constraints they bound. A hardcoded
  * literal here would silently truncate /sys/cmdline if a future Kconfig change
@@ -548,27 +549,17 @@ static int sysfs_open(ioserv_context_t *ctp,
 static int sysfs_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *handle)
 {
     struct sysfs_ocb *ocb = handle;
-    char *path = (char *) (&msg->o + 1);
-    int len;
-    size_t cap;
+    char path[64];
 
     if (!ocb)
         return EBADF;
 
-    cap = (size_t) msg->i.path_len;
-    memset(&msg->o, 0, sizeof msg->o);
-    msg->o.info.mode = ocb->mode;
-    msg->o.info.offset = (uint64_t) ocb->pos;
-    msg->o.info.size = (uint64_t) ocb->size;
     if (ocb->idx < 0)
-        len = snprintf(path, cap, "/sys");
+        snprintf(path, sizeof path, "/sys");
     else
-        len = snprintf(path, cap, "/sys/%s", sysfs_entries[ocb->idx].name);
-    if (len < 0)
-        return EINVAL;
-    _IO_SET_FDINFO_LEN(ctp, len + 1);
-    return IOSERV_PTR(ctp, &msg->o,
-                      sizeof msg->o + (unsigned) min(cap, (size_t) len + 1));
+        snprintf(path, sizeof path, "/sys/%s", sysfs_entries[ocb->idx].name);
+    return ioserv_fdinfo_reply(ctp, msg, ocb->mode, (uint64_t) ocb->pos,
+                               (uint64_t) ocb->size, path);
 }
 
 /* IO functions */
@@ -581,23 +572,13 @@ static int sysfs_readdir(ioserv_context_t *ctp, io_read_t *msg, void *handle)
 
     while (ocb->pos < SYSFS_NENTRIES) {
         const char *name = sysfs_entries[ocb->pos].name;
-        size_t nlen = strlen(name);
-        size_t reclen = offsetof(struct dirent, d_name) + nlen + 1;
-        reclen = lib_align_up_size(reclen, 8);
 
-        if (used + reclen > max) {
+        if (ioserv_dirent_add(dp, max, &used, (ino_t) (ocb->pos + 2), 0, name,
+                              strlen(name)) < 0) {
             if (used == 0)
                 return EINVAL;
             break;
         }
-
-        struct dirent *de = (struct dirent *) ((char *) dp + used);
-        de->d_ino = (ino_t) (ocb->pos + 2);
-        de->d_reclen = (uint16_t) reclen;
-        de->d_namelen = (uint16_t) nlen;
-        memcpy(de->d_name, name, nlen + 1);
-
-        used += reclen;
         ocb->pos++;
     }
 
@@ -626,6 +607,10 @@ static int sysfs_read(ioserv_context_t *ctp, io_read_t *msg, void *handle)
         break;
     case _IO_XTYPE_OFFSET: {
         struct _xtype_offset *xoff = (void *) (&msg->i + 1);
+
+        /* As in cpiofs: the offset must have been received. */
+        if ((size_t) ctp->size < sizeof msg->i + sizeof *xoff)
+            return EBADMSG;
         if (xoff->offset < 0)
             return EINVAL;
         ocb->pos = xoff->offset;
@@ -694,11 +679,15 @@ static int sysfs_lseek(ioserv_context_t *ctp, io_lseek_t *msg, void *handle)
     case SEEK_SET:
         newpos = (off_t) msg->i.offset;
         break;
+    /* As in cpiofs: a wrapped sum could pass the negative check below. */
     case SEEK_CUR:
-        newpos = ocb->pos + (off_t) msg->i.offset;
+        if (__builtin_add_overflow(ocb->pos, (off_t) msg->i.offset, &newpos))
+            return EOVERFLOW;
         break;
     case SEEK_END:
-        newpos = (off_t) ocb->size + (off_t) msg->i.offset;
+        if (__builtin_add_overflow((off_t) ocb->size, (off_t) msg->i.offset,
+                                   &newpos))
+            return EOVERFLOW;
         break;
     default:
         return EINVAL;

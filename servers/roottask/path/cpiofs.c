@@ -31,6 +31,7 @@
 #include <devctl/common.h>
 #include "externs.h"
 #include "pinode.h"
+#include <ioserv-reply.h>
 
 /* CPIO archive location (filled in by cpiofs_init) */
 static const uint8_t *cpio_base;
@@ -443,6 +444,12 @@ static int cpiofs_read(ioserv_context_t *ctp, io_read_t *msg, void *handle)
         break;
     case _IO_XTYPE_OFFSET: {
         struct _xtype_offset *xoff = (void *) (&msg->i + 1);
+
+        /* The offset rides after the header: a short message must not supply
+         * stale receive-buffer bytes as the position.
+         */
+        if ((size_t) ctp->size < sizeof msg->i + sizeof *xoff)
+            return EBADMSG;
         readpos = (off_t) xoff->offset;
         offset_read = 1;
         break;
@@ -515,9 +522,7 @@ static int cpiofs_stat(ioserv_context_t *ctp, io_stat_t *msg, void *handle)
 static int cpiofs_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *handle)
 {
     struct cpiofs_ocb *ocb = handle;
-    char *path = (char *) (&msg->o + 1);
-    int len;
-    size_t cap;
+    char path[CPIOFS_PREFIX_MAX + 1];
 
     if (!ocb) {
         root_log("cpiofs: NULL OCB in %s (pid=%d tid=%d)\n", __func__,
@@ -527,20 +532,11 @@ static int cpiofs_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *handle)
     if (!S_ISDIR(ocb->mode))
         return ENOSYS;
 
-    cap = (size_t) msg->i.path_len;
-    memset(&msg->o, 0, sizeof msg->o);
-    msg->o.info.mode = ocb->mode;
-    msg->o.info.offset = (uint64_t) ocb->pos;
-    msg->o.info.size = (uint64_t) ocb->size;
-    if (ocb->prefix_len == 0)
-        len = snprintf(path, cap, "/");
-    else
-        len = snprintf(path, cap, "/%s", ocb->prefix);
-    if (len < 0)
+    if (snprintf(path, sizeof path, "/%s", ocb->prefix_len ? ocb->prefix : "") <
+        0)
         return EINVAL;
-    _IO_SET_FDINFO_LEN(ctp, len + 1);
-    return IOSERV_PTR(ctp, &msg->o,
-                      sizeof msg->o + (unsigned) min(cap, (size_t) len + 1));
+    return ioserv_fdinfo_reply(ctp, msg, ocb->mode, (uint64_t) ocb->pos,
+                               (uint64_t) ocb->size, path);
 }
 
 static int cpiofs_lseek(ioserv_context_t *ctp, io_lseek_t *msg, void *handle)
@@ -558,11 +554,18 @@ static int cpiofs_lseek(ioserv_context_t *ctp, io_lseek_t *msg, void *handle)
     case SEEK_SET:
         newpos = (off_t) msg->i.offset;
         break;
+
+    /* The client's offset is added in off_t: overflow is undefined, and a
+     * wrapped sum could pass the negative check below.
+     */
     case SEEK_CUR:
-        newpos = ocb->pos + (off_t) msg->i.offset;
+        if (__builtin_add_overflow(ocb->pos, (off_t) msg->i.offset, &newpos))
+            return EOVERFLOW;
         break;
     case SEEK_END:
-        newpos = (off_t) ocb->size + (off_t) msg->i.offset;
+        if (__builtin_add_overflow((off_t) ocb->size, (off_t) msg->i.offset,
+                                   &newpos))
+            return EOVERFLOW;
         break;
     default:
         return EINVAL;
@@ -623,21 +626,12 @@ static void readdir_cb(const cpio_file_info_t *info, void *user_data)
         return;
     }
 
-    size_t reclen = offsetof(struct dirent, d_name) + strlen(name) + 1;
-    reclen = lib_align_up_size(reclen, 8);
-
-    if (ctx->used_bytes + reclen > ctx->max_bytes) {
+    if (ioserv_dirent_add(ctx->dp, ctx->max_bytes, &ctx->used_bytes,
+                          cpiofs_inode(info->data), 0, name,
+                          strlen(name)) < 0) {
         ctx->full = true;
         return;
     }
-
-    struct dirent *dp = (struct dirent *) ((char *) ctx->dp + ctx->used_bytes);
-    dp->d_ino = cpiofs_inode(info->data);
-    dp->d_reclen = (uint16_t) reclen;
-    dp->d_namelen = (uint16_t) strlen(name);
-    memcpy(dp->d_name, name, strlen(name) + 1);
-
-    ctx->used_bytes += reclen;
     ctx->entry_idx++;
 }
 

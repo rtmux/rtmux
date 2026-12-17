@@ -30,8 +30,20 @@
 
 #include "procfs.h"
 #include "mm-internal.h"
+#include <ioserv-reply.h>
 
 static dev_t procfs_devno;
+
+/* Room a read reply built in place at msg has once <reserve> bytes are held
+ * back for the record being written; 0 when the room past msg (smaller inside a
+ * combined message) cannot fit even that.
+ */
+static size_t procfs_room(const ioserv_context_t *ctp, size_t reserve)
+{
+    size_t room = ioserv_msg_room(ctp);
+
+    return room > reserve ? room - reserve : 0;
+}
 
 static bool procfs_track_pid_ocb(unsigned flags)
 {
@@ -301,9 +313,9 @@ static int procfs_path_read(ioserv_context_t *ctp,
         INT_STRLEN_MAXIMUM(pid_t) + 4 * INT_STRLEN_MAXIMUM(uint32_t) + 5;
     nbytes = (unsigned) min(
         msg->i.nbytes,
-        ctp->msg_max_size -
-            lib_align_up_size(offsetof(struct dirent, d_name) + max_npc_size,
-                              8));
+        procfs_room(ctp,
+                    lib_align_up_size(
+                        offsetof(struct dirent, d_name) + max_npc_size, 8)));
     d = (struct dirent *) (void *) msg;
     amount = 0;
     obj = NULL;
@@ -408,6 +420,11 @@ static int procfs_read(ioserv_context_t *ctp, io_read_t *msg, void *vocb)
         pos = &ocb->offset;
         break;
     case _IO_XTYPE_OFFSET:
+        /* The offset rides after the header: a short message must not supply
+         * stale receive-buffer bytes as the position.
+         */
+        if ((size_t) ctp->size < sizeof msg->i + sizeof(struct _xtype_offset))
+            return EBADMSG;
         *(pos = &offset) =
             (uintptr_t) ((struct _xtype_offset *) (msg + 1))->offset;
         break;
@@ -467,8 +484,8 @@ static int procfs_read(ioserv_context_t *ctp, io_read_t *msg, void *vocb)
         copylen = statelen - (size_t) *pos;
         if (copylen > (size_t) msg->i.nbytes)
             copylen = (size_t) msg->i.nbytes;
-        if (copylen > ctp->msg_max_size)
-            copylen = ctp->msg_max_size;
+        if (copylen > ioserv_msg_room(ctp))
+            copylen = ioserv_msg_room(ctp);
         memcpy(msg, state + *pos, copylen);
         *pos += copylen;
         _IO_SET_READ_NBYTES(ctp, (unsigned) copylen);
@@ -556,19 +573,19 @@ static int procfs_read(ioserv_context_t *ctp, io_read_t *msg, void *vocb)
              * root_proc(ocb->pid)->debug_name (roottask heap). Toolbox applets
              * and "cat /proc/N/name" reach the same data here.
              */
-            root_process_t *tmp_n;
+            char *dup;
             const char *name;
             size_t namelen, copylen;
 
             if (!(ocb->ioflag & _IO_FLAG_RD))
                 return EBADF;
-            tmp_n = root_proc(ocb->pid);
-            name = tmp_n->debug_name;
-            if (!name)
-                name = "";
+            /* A private copy: exec or exit may free the name meanwhile. */
+            dup = root_proc_name_dup(ocb->pid);
+            name = dup ? dup : "";
             namelen = strlen(name);
             /* "<path>\n" — single-line read, EOF at pos == namelen+1. */
             if ((size_t) *pos >= namelen + 1) {
+                free(dup);
                 _IO_SET_READ_NBYTES(ctp, 0);
                 return IOSERV_PTR(ctp, NULL, 0);
             }
@@ -577,8 +594,8 @@ static int procfs_read(ioserv_context_t *ctp, io_read_t *msg, void *vocb)
                 size_t left = (namelen + 1) - (size_t) *pos;
                 size_t want = (size_t) msg->i.nbytes;
                 copylen = (left < want) ? left : want;
-                if (copylen > ctp->msg_max_size)
-                    copylen = ctp->msg_max_size;
+                if (copylen > ioserv_msg_room(ctp))
+                    copylen = ioserv_msg_room(ctp);
                 if ((size_t) *pos < namelen) {
                     size_t n = namelen - (size_t) *pos;
                     if (n > copylen)
@@ -590,6 +607,7 @@ static int procfs_read(ioserv_context_t *ctp, io_read_t *msg, void *vocb)
                     /* exactly at the trailing newline */
                     buf[0] = '\n';
                 }
+                free(dup);
                 *pos += copylen;
                 _IO_SET_READ_NBYTES(ctp, (unsigned) copylen);
                 return IOSERV_PTR(ctp, msg, (unsigned) copylen);
@@ -639,7 +657,8 @@ static int procfs_read(ioserv_context_t *ctp, io_read_t *msg, void *vocb)
                 ptr = (void *) *pos;
                 mappedsize = root_vm_ops.mapinfo(ocb->pid, prp, *pos, &mi, NULL,
                                                  0, NULL, NULL, NULL);
-                copysize = min(desiredsize, min(mappedsize, ctp->msg_max_size));
+                copysize =
+                    min(desiredsize, min(mappedsize, ioserv_msg_room(ctp)));
                 if ((copysize != 0) &&
                     (mappedsize == SIZE_MAX || !(mi.flags & PROT_READ))) {
                     process_bind(0);
@@ -718,10 +737,11 @@ static int procfs_read(ioserv_context_t *ctp, io_read_t *msg, void *vocb)
     }
 
     /* Case #3 We are reading from the root directory */
-    size = min(msg->i.nbytes, (size_t) (ctp->msg_max_size -
-                                        ((offsetof(struct dirent, d_name) +
-                                          INT_STRLEN_MAXIMUM(pid_t) + 1 + 7) &
-                                         ~7UL)));
+    size = min(
+        msg->i.nbytes,
+        procfs_room(ctp, lib_align_up_size(offsetof(struct dirent, d_name) +
+                                               INT_STRLEN_MAXIMUM(pid_t) + 1,
+                                           8)));
     d = (struct dirent *) (void *) msg;
     nbytes = 0;
 
@@ -806,6 +826,8 @@ static int procfs_write(ioserv_context_t *ctp, io_write_t *msg, void *vocb)
         skip = (int) sizeof(io_write_t);
         break;
     case _IO_XTYPE_OFFSET:
+        if ((size_t) ctp->size < sizeof msg->i + sizeof(struct _xtype_offset))
+            return EBADMSG;
         *(pos = &offset) =
             (uintptr_t) ((struct _xtype_offset *) (msg + 1))->offset;
         skip = (int) (sizeof(io_write_t) + sizeof(struct _xtype_offset));
@@ -1045,12 +1067,12 @@ static int procfs_stat(ioserv_context_t *ctp, io_stat_t *msg, void *vocb)
 
     /* /proc/<pid>/name — regular file holding the executable path. */
     if (ocb->pid && (ocb->flags & PROCFS_FLAG_NAME)) {
-        root_process_t *tmp_n = root_proc(ocb->pid);
-        const char *name = tmp_n->debug_name;
+        char *name = root_proc_name_dup(ocb->pid);
 
         memset(&msg->o, 0x00, sizeof msg->o);
         msg->o.st_ino = PID_TO_INO(ocb->pid, PROCFS_FLAG_NAME);
         msg->o.st_size = name ? (off_t) (strlen(name) + 1) : 0;
+        free(name);
         msg->o.st_mode = (unsigned) S_IFREG | (0444U & ~roottask_procfs_umask);
         msg->o.st_nlink = 1;
         {
@@ -1402,6 +1424,15 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
     int ret_val = 0;
     int combine = msg->i.combine_len & _IO_COMBINE_FLAG;
 
+    /* Replies are built in place at msg. Inside a combined message msg sits
+     * ctp->offset bytes into the receive buffer, so size them by the room left
+     * past msg rather than by the whole buffer.
+     */
+    const size_t room = ioserv_msg_room(ctp);
+
+    if (room < sizeof *msg)
+        return EINVAL;
+
     switch (msg->i.devctl_cmd) {
     case DEVCTL_GET_FLAGS:
     case DEVCTL_SET_FLAGS:
@@ -1587,11 +1618,8 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
         break;
 
     case DEVCTL_PROC_GETGREG:
-#ifndef NDEBUG
-        if (sizeof *msg + sizeof(CPU_REGISTERS) > ctp->msg_max_size) {
-            crash();
-        }
-#endif
+        if (sizeof *msg + sizeof(CPU_REGISTERS) > room)
+            return EOVERFLOW;
         if ((ret_val = procfs_regset_read(ocb, prp, REGSET_GPREGS, &ioctl->greg,
                                           &nbytes)) != EOK) {
             return ret_val;
@@ -1600,11 +1628,8 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
         break;
 
     case DEVCTL_PROC_SETGREG:
-#ifndef NDEBUG
-        if (sizeof *msg + sizeof(CPU_REGISTERS) > ctp->msg_max_size) {
-            crash();
-        }
-#endif
+        if (sizeof *msg + sizeof(CPU_REGISTERS) > room)
+            return EOVERFLOW;
         if ((ret_val = procfs_regset_write(ocb, prp, REGSET_GPREGS,
                                            &ioctl->greg, &nbytes)) != EOK) {
             return ret_val;
@@ -1613,11 +1638,8 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
         break;
 
     case DEVCTL_PROC_GETFPREG:
-#ifndef NDEBUG
-        if (sizeof *msg + sizeof(FPU_REGISTERS) > ctp->msg_max_size) {
-            crash();
-        }
-#endif
+        if (sizeof *msg + sizeof(FPU_REGISTERS) > room)
+            return EOVERFLOW;
         if ((ret_val = procfs_regset_read(ocb, prp, REGSET_FPREGS,
                                           &ioctl->fpreg, &nbytes)) != EOK) {
             return ret_val;
@@ -1626,11 +1648,8 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
         break;
 
     case DEVCTL_PROC_SETFPREG:
-#ifndef NDEBUG
-        if (sizeof *msg + sizeof(FPU_REGISTERS) > ctp->msg_max_size) {
-            crash();
-        }
-#endif
+        if (sizeof *msg + sizeof(FPU_REGISTERS) > room)
+            return EOVERFLOW;
         if ((ret_val = procfs_regset_write(ocb, prp, REGSET_FPREGS,
                                            &ioctl->fpreg, &nbytes)) != EOK) {
             return ret_val;
@@ -1639,11 +1658,8 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
         break;
 
     case DEVCTL_PROC_GETALTREG:
-#ifndef NDEBUG
-        if (sizeof *msg + sizeof(ALT_REGISTERS) > ctp->msg_max_size) {
-            crash();
-        }
-#endif
+        if (sizeof *msg + sizeof(ALT_REGISTERS) > room)
+            return EOVERFLOW;
         if ((ret_val = procfs_regset_read(ocb, prp, REGSET_ALTREGS,
                                           &ioctl->altreg, &nbytes)) != EOK) {
             return ret_val;
@@ -1652,11 +1668,8 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
         break;
 
     case DEVCTL_PROC_SETALTREG:
-#ifndef NDEBUG
-        if (sizeof *msg + sizeof(ALT_REGISTERS) > ctp->msg_max_size) {
-            crash();
-        }
-#endif
+        if (sizeof *msg + sizeof(ALT_REGISTERS) > room)
+            return EOVERFLOW;
         if ((ret_val = procfs_regset_write(ocb, prp, REGSET_ALTREGS,
                                            &ioctl->altreg, &nbytes)) != EOK) {
             return ret_val;
@@ -1678,8 +1691,8 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
              * bytes) due to the way the Kext call is made.
              */
 
-            if ((unsigned) msg->i.nbytes > ctp->msg_max_size) {
-                nbytes = (int) ctp->msg_max_size;
+            if ((unsigned) msg->i.nbytes > room) {
+                nbytes = (int) room;
             } else {
                 nbytes = msg->i.nbytes;
             }
@@ -1692,8 +1705,10 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
                 size_t lenadj =
                     (size_t) ((char *) tn - (char *) msg) + sizeof(*tn);
 
-                if ((size_t) tn->name_buf_len > (ctp->msg_max_size - lenadj)) {
-                    tn->name_buf_len = (int) (ctp->msg_max_size - lenadj);
+                if (lenadj > room)
+                    return proc_error(EINVAL, lock_pid);
+                if ((size_t) tn->name_buf_len > (room - lenadj)) {
+                    tn->name_buf_len = (int) (room - lenadj);
                 }
 
                 if (tn->new_name_len >= 0 && !(ocb->ioflag & _IO_FLAG_WR)) {
@@ -1762,26 +1777,34 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
              */
             {
                 root_proc_info_t qinfo_md;
-                root_process_t *tmp_md = root_proc(ocb->pid);
                 size_t space;
-                const char *name = tmp_md->debug_name;
+                char *name;
 
                 if (process_query_info(ocb->pid, &qinfo_md) != EOK) {
                     return proc_error(ESRCH, lock_pid);
                 }
                 ioctl->mapdebug.vaddr = qinfo_md.base_addr;
-                if (!name) {
+                /* A private copy: exec may free the name meanwhile. */
+                if (!(name = root_proc_name_dup(ocb->pid))) {
                     return proc_error(ENXIO, lock_pid);
                 }
                 if ((unsigned) msg->i.nbytes <=
                     offsetof(procfs_debuginfo, path)) {
+                    free(name);
                     return proc_error(EINVAL, lock_pid);
                 }
-                space = min(ctp->msg_max_size - sizeof(*msg),
-                            (size_t) msg->i.nbytes);
-                CRASHCHECK(space < offsetof(procfs_debuginfo, path));
+                space = min(room - sizeof(*msg), (size_t) msg->i.nbytes);
+
+                /* Within a combined message the room past msg may not hold the
+                 * record header: refuse rather than wrap the path size.
+                 */
+                if (space <= offsetof(procfs_debuginfo, path)) {
+                    free(name);
+                    return proc_error(EOVERFLOW, lock_pid);
+                }
                 STRLCPY(ioctl->mapdebug.path, name,
                         space - offsetof(procfs_debuginfo, path));
+                free(name);
                 msg->o.ret_val = 0;
                 SETIOV(ctp->iov + 0, &msg->o,
                        sizeof msg->o + offsetof(procfs_debuginfo, path) +
@@ -1794,12 +1817,14 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
             if ((unsigned) msg->i.nbytes <= offsetof(procfs_debuginfo, path)) {
                 return proc_error(EINVAL, lock_pid);
             }
+            space = min(room - sizeof(*msg), (size_t) msg->i.nbytes);
+            /* As for MAPDEBUG_BASE: the record header must fit the room. */
+            if (space <= offsetof(procfs_debuginfo, path)) {
+                return proc_error(EOVERFLOW, lock_pid);
+            }
             if (proc_rlock_adp(ocb->pid) == -1) {
                 return proc_error(ENXIO, lock_pid);
             }
-            space =
-                min(ctp->msg_max_size - sizeof(*msg), (size_t) msg->i.nbytes);
-            CRASHCHECK(space < offsetof(procfs_debuginfo, path));
             if (root_vm_ops.mapinfo(ocb->pid, prp, ioctl->mapdebug.vaddr, NULL,
                                     &ioctl->mapdebug,
                                     space - offsetof(procfs_debuginfo, path),
@@ -1833,7 +1858,7 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
             do {
                 p = &ioctl->mapinfo;
                 nbytes = 0;
-                num = (int) ((ctp->msg_max_size - sizeof *msg) / sizeof *p);
+                num = (int) ((room - sizeof *msg) / sizeof *p);
                 while (num-- && (size = root_vm_ops.mapinfo(
                                      ocb->pid, prp, vaddr, p, NULL, 0, NULL,
                                      NULL, NULL))) {
@@ -1875,7 +1900,7 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
             do {
                 p = &ioctl->irq;
                 nbytes = 0;
-                num = (int) ((ctp->msg_max_size - sizeof *msg) / sizeof *p);
+                num = (int) ((room - sizeof *msg) / sizeof *p);
                 errno = EOK;
                 while (num &&
                        (entryp = query_object(_QUERY_INTERRUPT, id, 0, 0, &id,
@@ -1926,7 +1951,7 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
             do {
                 p = &ioctl->timer;
                 nbytes = 0;
-                num = (int) ((ctp->msg_max_size - sizeof *msg) / sizeof *p);
+                num = (int) ((room - sizeof *msg) / sizeof *p);
                 while (num-- && ((id = __timer_info(ocb->pid, (timer_t) id,
                                                     RTMUX_TIMER_SEARCH,
                                                     &p->info)) != -1)) {
@@ -2029,10 +2054,9 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
                 breaklist.offset = offset;
                 breaklist.breakpoints = &ioctl->brk;
 
-                if (ctp->msg_max_size - sizeof(*msg) < (unsigned) nbytes) {
-                    breaklist.count =
-                        (int) ((ctp->msg_max_size - sizeof(*msg)) /
-                               sizeof(*breaklist.breakpoints));
+                if (room - sizeof(*msg) < (unsigned) nbytes) {
+                    breaklist.count = (int) ((room - sizeof(*msg)) /
+                                             sizeof(*breaklist.breakpoints));
                 } else {
                     breaklist.count =
                         nbytes / (int) sizeof(*breaklist.breakpoints);
@@ -2115,33 +2139,20 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
 static int procfs_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *vocb)
 {
     struct procfs_ocb *ocb = vocb;
-    char *path = (char *) (&msg->o + 1);
-    int len;
-    size_t cap;
+    char path[32];
 
-    (void) ctp;
     if (!ocb)
         return EBADF;
 
-    cap = (size_t) msg->i.path_len;
-    memset(&msg->o, 0, sizeof msg->o);
-    if (ocb->flags & PROCFS_FLAG_PROC) {
-        msg->o.info.mode = S_IFDIR | 0555;
-        len = snprintf(path, cap, "/proc");
-    } else if (ocb->pid && (ocb->flags & PROCFS_FLAG_FD)) {
-        msg->o.info.mode = S_IFDIR | 0555;
-        len = snprintf(path, cap, "/proc/%d/fd", (int) ocb->pid);
-    } else if (ocb->pid && !(ocb->flags & PROCFS_FLAG_MASK)) {
-        msg->o.info.mode = S_IFDIR | 0555;
-        len = snprintf(path, cap, "/proc/%d", (int) ocb->pid);
-    } else {
+    if (ocb->flags & PROCFS_FLAG_PROC)
+        snprintf(path, sizeof path, "/proc");
+    else if (ocb->pid && (ocb->flags & PROCFS_FLAG_FD))
+        snprintf(path, sizeof path, "/proc/%d/fd", (int) ocb->pid);
+    else if (ocb->pid && !(ocb->flags & PROCFS_FLAG_MASK))
+        snprintf(path, sizeof path, "/proc/%d", (int) ocb->pid);
+    else
         return ENOSYS;
-    }
-    if (len < 0)
-        return EINVAL;
-    _IO_SET_FDINFO_LEN(ctp, len + 1);
-    return IOSERV_PTR(ctp, &msg->o,
-                      sizeof msg->o + (unsigned) min(cap, (size_t) len + 1));
+    return ioserv_fdinfo_reply(ctp, msg, S_IFDIR | 0555, 0, 0, path);
 }
 
 static const ioserv_ops_t procfs_io_funcs = {
