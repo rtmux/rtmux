@@ -966,7 +966,7 @@ static void test_timed_send_kill(int fd, int unblock)
     pthread_t th;
     long timer0, process0;
     pid_t pid;
-    int status, waited = 0;
+    int status, reaped, waited = 0;
 
     if (sv.chid < 0) {
         test_fail("timed-send channel_create", strerror(errno));
@@ -988,8 +988,8 @@ static void test_timed_send_kill(int fd, int unblock)
     check(atomic_load(&held) != 0, "timed-send child reached the server", "no message arrived");
     if (pid > 0 && kill(pid, SIGKILL) != 0)
         test_fail("timed-send kill", strerror(errno));
-    check(pid > 0 && waitpid_bounded(pid, &status) == pid &&
-              WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+    reaped = pid > 0 && waitpid_bounded(pid, &status) == pid;
+    check(reaped && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
           "timed-send child reaped", "child was not reaped as SIGKILLed");
     atomic_store(&sv.stop, 1);
     if (!atomic_load(&held)) {
@@ -1006,6 +1006,8 @@ static void test_timed_send_kill(int fd, int unblock)
     }
     if (chid != -1)
         (void) channel_destroy(chid);
+    if (!reaped)
+        return;
     gauge_check(fd, "SIGKILL in a timed MsgSend", "soul.timer.used", timer0);
     gauge_check(fd, "SIGKILL in a timed MsgSend", "soul.process.used", process0);
 }
