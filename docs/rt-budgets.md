@@ -1993,7 +1993,7 @@ the three-run acceptance criterion.
 ```rt-budget
 class: periodic task lateness over a soak, instruction-count clock
 command: scripts/qemu-regress.sh --mode soak --laps 8 --soak-interval 1 (EMU_ICOUNT=1 by default; guest: syscall_testing --soak 0 8 1; periods of 1000000 ns, SCHED_FIFO 60)
-config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
 target: qemu-system-riscv64 11.1.4 virt, 1 vCPU, 256M, TCG single-threaded, icount shift=1 sleep=off, tb-size 256 MiB
 platform: qemu-only PB-TIMER-RDTIME, PB-TIMER-SBI-SET
 opensbi: QEMU bundled default (-bios default)
@@ -4541,6 +4541,8 @@ reference-host build/static gates, but CPUS=8 QEMU again failed before the bench
 marker because the worker entered on CPU 7 with
 `get_active_thread(get_cpunum()) == NULL`.  This pins the remaining prerequisite
 on kernel-worker bootstrap/dispatch binding, not on the reclaim queue.
+(The helpers named below, `unready_release_and_exit()`, `kernel_thread_create()`
+and `kernel_thread_checkpoint()`, were later removed: no live worker used them.)
 The immediate sleep-side fix is now explicit: S-mode workers must not call the
 kcall-path `unready_release()` and keep executing after it changes
 `pc_curthread`.  `unready_release_and_exit()` performs the same release handoff,
@@ -5627,7 +5629,11 @@ The rows below are the segments gated so far:
 - priority-donating and notification round trips: the same send with a server below
   the client, and a notification sent and taken off again;
 - semaphore round trip: `sem_post` to a same-priority peer and `sem_wait` for its
-  post, so a sync wait on a chain, a wake and two context switches;
+  post, so a sync wait on a chain, a wake and two context switches. Sync chains
+  are keyed by physical address, so a semaphore that shares its chain with an
+  unrelated waiter pays a longer walk depending on page placement alone; the row
+  measures four adjacent semaphore pairs and keeps the lowest settled count.
+  The walk past an unrelated waiter on a shared chain is therefore not gated;
 - channel create and destroy: one object created and freed. Its allocation comes
   from the freelist, so it does not reach the surplus heap return that
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
@@ -5667,7 +5673,7 @@ class: Null kernel call instruction count
 unit: count
 gate-row: null-kcall
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5686,7 +5692,7 @@ class: Yield round trip instruction count
 unit: count
 gate-row: yield-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5705,7 +5711,7 @@ class: Direct message round trip instruction count
 unit: count
 gate-row: ipc-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5724,7 +5730,7 @@ class: Direct message round trip, server below the client, instruction count
 unit: count
 gate-row: ipc-donate-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5732,9 +5738,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 7784
-p99-count: 7784
-budget-count: 7784
+max-count: 7780
+p99-count: 7780
+budget-count: 7780
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5743,7 +5749,7 @@ class: Notification send and receive instruction count
 unit: count
 gate-row: notification-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (8.2.2 and 11.0.2, same counts) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5751,9 +5757,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 2880
-p99-count: 2880
-budget-count: 2880
+max-count: 2875
+p99-count: 2875
+budget-count: 2875
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5762,7 +5768,7 @@ class: Semaphore wait and post between two threads instruction count
 unit: count
 gate-row: sync-roundtrip
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5770,9 +5776,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 5419
-p99-count: 5419
-budget-count: 5419
+max-count: 5415
+p99-count: 5415
+budget-count: 5415
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5781,7 +5787,7 @@ class: Channel create and destroy instruction count
 unit: count
 gate-row: channel-create-destroy
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5800,7 +5806,7 @@ class: Connection attach, detach and reap instruction count
 unit: count
 gate-row: connection-lifecycle
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
@@ -5819,7 +5825,7 @@ class: Connection attach and detach on one channel instruction count
 unit: count
 gate-row: connection-reuse
 command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
-config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+config-hash: sha256:e24c18d8787f0843298e38832a3744beaac12842614ac39a64bca0cce5bccfdb
 compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
 clock-shift: 1
 target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
