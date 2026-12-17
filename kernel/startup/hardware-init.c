@@ -25,8 +25,11 @@ static void prescan_long_opts(int *argc, char **argv)
 
     for (src = 1, dst = 1; src < *argc; src++) {
         if (!strncmp(argv[src], "--limit-ram=", 12)) {
-            char *end;
-            kopt.ram_limit = getsize(argv[src] + 12, &end);
+            char *arg = argv[src] + 12, *end = arg;
+
+            /* A number with nothing after it, as -R takes. */
+            kopt.ram_limit =
+                getsize_strict(&end, '\0', "--limit-ram=", arg, "a size,");
         } else if (!strcmp(argv[src], "--disable-timer")) {
             kopt.disable_timer = true;
         } else {

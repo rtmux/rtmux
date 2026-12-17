@@ -50,15 +50,7 @@ static void get_freq(unsigned long *fp)
  */
 static paddr_t reserve_number(char **arg, char next)
 {
-    char *start = *arg;
-    paddr_t v = getsize(start, arg);
-
-    if (*start < '0' || *start > '9' || (**arg && **arg != next))
-        crash(
-            "-R%s: expected size[,alignment], each a number with an optional "
-            "K, M or G (a leading 0 is octal, 0x hexadecimal)\n",
-            optarg);
-    return v;
+    return getsize_strict(arg, next, "-R", optarg, "size[,alignment], each");
 }
 
 void handle_common_option(int opt)

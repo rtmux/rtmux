@@ -63,6 +63,10 @@ void set_syspage_board(const char *);
 void set_syspage_build_info(const char *release, const char *build_id);
 
 paddr_t strtopaddr(const char *nptr, char **endptr, int base);
+paddr_t strtopaddr_checked(const char *nptr,
+                           char **endptr,
+                           int base,
+                           bool *overflow);
 
 /* FDT routines */
 void parse_fdt(size_t *fdt_size);
@@ -74,6 +78,7 @@ void boot_layout_check(void);
 void add_sysram(void);
 void avoid_ram(paddr_t, size_t size);
 void add_ram(paddr_t start, uint64_t size);
+void add_ram_unused(paddr_t start, uint64_t size);
 paddr_t alloc_ram(paddr_t addr, paddr_t size, unsigned align);
 paddr_t calloc_ram(size_t size, unsigned align);
 void close_ram(void);
@@ -86,6 +91,11 @@ int getopt(int argc, char *const argv[], const char *opts);
 int cpu_handle_common_option(int opt);
 void handle_common_option(int opt);
 paddr_t getsize(char *, char **);
+paddr_t getsize_strict(char **str,
+                       char next,
+                       const char *opt,
+                       const char *shown,
+                       const char *form);
 
 void print_syspage(void);
 

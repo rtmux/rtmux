@@ -1713,6 +1713,28 @@ check_boot_reserve()
     return 1
 }
 
+# check_limit_ram LOG START END matches a 'ram' asinfo entry [START..END]
+# (hexadecimal, without 0x): the RAM a --limit-ram boot leaves out.
+check_limit_ram()
+{
+    local off line
+
+    off="$(grep -aoE "\[[0-9]+\]'ram'" "$1" | head -n 1 | tr -dc '0-9')"
+    if [ -z "$off" ]; then
+        echo "  FAIL     ${MODE} the strings section has no 'ram'"
+        return 1
+    fi
+    while read -r line; do
+        [[ $line =~ \)\ 0*([0-9a-f]+)-0*([0-9a-f]+)\  ]] || continue
+        (( 0x${BASH_REMATCH[1]} == 0x$2 && 0x${BASH_REMATCH[2]} == 0x$3 )) || continue
+        echo "  PASS     ${MODE} RAM left out by --limit-ram is ram [$2..$3]"
+        return 0
+    done < <(grep -aE "\) [0-9a-f]+-[0-9a-f]+ o:.* n:${off}[[:space:]]*\$" "$1" | tr -d '\r')
+    echo "  FAIL     ${MODE} no ram asinfo entry [$2..$3] (name offset ${off})"
+    grep -aE '\) [0-9a-f]+-[0-9a-f]+ o:' "$1" | tail -n 40
+    return 1
+}
+
 mode_needs_lkl_ext4_seed()
 {
     case "$MODE" in
@@ -4717,6 +4739,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
     if [ "$#" -gt 1 ]; then
         check_boot_reserve "$log" "${@:2}" || return 1
     fi
+    if [ -n "${LIMIT_RAM_MB:-}" ]; then
+        # The machine's RAM starts at 0x80000000; the limit keeps its first
+        # LIMIT_RAM_MB MiB and leaves out the rest of EMU_MEM_MB.
+        check_limit_ram "$log" \
+            "$(printf '%x' $((0x80000000 + LIMIT_RAM_MB * 1048576)))" \
+            "$(printf '%x' $((0x80000000 + EMU_MEM_MB * 1048576 - 1)))" || return 1
+    fi
 
     # Here rather than in the caller: a passing log is removed below.
     if [ "$MODE" = "boot-reserve" ] && [[ $idx == *-split ]]; then
@@ -5199,7 +5228,8 @@ while [ "$i" -le "$REPEAT" ]; do
         run_one "$i" $((1 << 32)) || exit 1
 
         for reserve_arg in -R512M -R17179869184G -R4K,17179869184G \
-            -R1.5G -R08M -R4K,1.5M -RM; do
+            -R1.5G -R08M -R4K,1.5M -RM --limit-ram=1.5G --limit-ram=M \
+            --limit-ram=18446744073709551616; do
             (
                 export EMU_MEM_MB=256 EMU_EXTRA_CMDLINE="$reserve_arg"
                 IDLES_AT_LOGIN=0
@@ -5212,6 +5242,14 @@ while [ "$i" -le "$REPEAT" ]; do
                     -R1.5G | -R08M | -R4K,1.5M | -RM)
                         BEGIN_MARKER="${reserve_arg#-}: expected size[,alignment]"
                         ;;
+                    --limit-ram=18446744073709551616)
+                        BEGIN_MARKER="size overflows physical address range"
+                        ;;
+                    --limit-ram=*)
+                        # Without its dashes, which grep would take for an
+                        # option.
+                        BEGIN_MARKER="${reserve_arg#--}: expected a size"
+                        ;;
                 esac
                 PASS_MARKER="=== END CRASH DUMP ==="
                 PASS_GREP=-F
@@ -5219,6 +5257,16 @@ while [ "$i" -le "$REPEAT" ]; do
                 run_one "$i$reserve_arg"
             ) || exit 1
         done
+
+        # RAM that --limit-ram leaves out is still RAM in the asinfo, so that a
+        # physical mapping of it is not taken for device space: 512 MiB from
+        # 0x80000000 limited to 384 MiB must list [98000000..9fffffff] as ram.
+        (
+            export EMU_MEM_MB=512
+            LIMIT_RAM_MB=384
+            export EMU_EXTRA_CMDLINE="-T -vvv -Sasinfo -Sstrings --limit-ram=${LIMIT_RAM_MB}M"
+            run_one "$i-limit-ram"
+        ) || exit 1
 
         # Last: without dtc this leaves the mode, after the cases above ran.
         if [ -z "$FDT_RESV_DTB" ]; then
