@@ -505,8 +505,12 @@ int kdecl ksys_timer_timeout(thread_t *act,
     act->timeout_flags = kap->timeout_flags &
                          (RTMUX_FLG_TIMEOUT_MASK | RTMUX_TIMEOUT_NO_UNBLOCK);
 
-    /* If no ntime is provided they don't want to block at all. */
-    if (!kap->ntime || timer_past(id, (int) kap->timeout_flags, &ntime))
+    /* A call with no flags disarms and leaves nothing armed, or the next arm
+     * would report the flag as its previous state. With flags and no ntime the
+     * caller does not want to block at all.
+     */
+    if (kap->timeout_flags &&
+        (!kap->ntime || timer_past(id, (int) kap->timeout_flags, &ntime)))
         act->timeout_flags |= RTMUX_FLG_TIMEOUT_IMMEDIATE;
 
     /* Reuse the thread's timeout timer, which thread_create allocated. Clearing
@@ -531,21 +535,27 @@ int kdecl ksys_timer_timeout(thread_t *act,
         tip->event = ev;
     }
     tip->itime.interval_nsec = 0;
-    if (kap->ntime) {
-        tip->flags &= (uint8_t) ~RTMUX_TI_TOD_BASED;
-        if (kap->timeout_flags & (uint32_t) TIMER_ABSTIME) {
-            tip->flags |= RTMUX_TI_ABSOLUTE;
-            tip->itime.nsec = ntime;
-            if (tip->clockid != CLOCK_MONOTONIC)
-                tip->flags |= RTMUX_TI_TOD_BASED;
-        } else {
-            tip->flags &= (uint8_t) ~(RTMUX_TI_ABSOLUTE | RTMUX_TI_TOD_BASED);
-            SNAP_TIME_INLINE(tip->itime.nsec, 0);
-
-            /* Exact relative deadline (see __timer_create) — no tick roundup.
-             */
+    tip->flags &= (uint8_t) ~RTMUX_TI_TOD_BASED;
+    if (kap->ntime && (kap->timeout_flags & (uint32_t) TIMER_ABSTIME)) {
+        tip->flags |= RTMUX_TI_ABSOLUTE;
+        tip->itime.nsec = ntime;
+        if (tip->clockid != CLOCK_MONOTONIC)
+            tip->flags |= RTMUX_TI_TOD_BASED;
+    } else {
+        /* Exact relative deadline (see __timer_create), no tick roundup. With
+         * no time it is now: some paths test the immediate flag for the
+         * matching wait before they block (IPC, join, interrupt waits), and a
+         * wait that blocks in a matching state starts this timer, which must
+         * not keep the deadline of the thread's previous timed wait. That
+         * deadline is made absolute on the monotonic clock, so the start sees
+         * it past and fires at once instead of at the next wheel walk.
+         */
+        tip->flags &= (uint8_t) ~RTMUX_TI_ABSOLUTE;
+        SNAP_TIME_INLINE(tip->itime.nsec, 0);
+        if (kap->ntime)
             tip->itime.nsec += ntime;
-        }
+        else
+            tip->flags |= RTMUX_TI_ABSOLUTE;
     }
 
     /* Must remember address to save time left if a signal hits us. */

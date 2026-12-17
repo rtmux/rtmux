@@ -36,8 +36,12 @@ int pthread_cond_timedwait(pthread_cond_t *cond,
                                 ? CLOCK_REALTIME
                                 : (clockid_t) cond->count,
                             TIMER_ABSTIME | RTMUX_TIMEOUT_CONDVAR, 0, &t, 0);
-    if ((ret = __rtmux_pthread_ret(ret)) != EOK) {
-        return ret;
+
+    /* A positive return is the previous timeout state, which the arm replaced:
+     * only a negative one is an error.
+     */
+    if (ret < 0) {
+        return -ret;
     }
 
     __libc_wait_enter(&w);
@@ -46,6 +50,9 @@ int pthread_cond_timedwait(pthread_cond_t *cond,
     __libc_wait_exit(&w);
     if (ret == EINTR) {
         ret = EOK;
+    } else if (ret != EOK && ret != ETIMEDOUT) {
+        /* Some errors return before the wait blocks, with the timeout armed. */
+        (void) __timer_timeout_r(CLOCK_REALTIME, 0, NULL, NULL, NULL);
     }
     return ret;
 }
