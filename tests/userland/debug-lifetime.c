@@ -1412,14 +1412,24 @@ static bool debugger_run(int fd)
     return devctl(fd, DEVCTL_PROC_RUN, &run, sizeof run, NULL) == EOK;
 }
 
-/* A debugger that stopped a target leaves while a job-control stop is also on
- * it: the target stays stopped for SIGCONT, which then resumes every thread.
- */
-static void detach_job_stopped_case(void)
+static bool wait_job_stop(pid_t pid)
 {
-    const char *name = "detach from a job-control stopped target";
+    int report = wait_report(pid, WUNTRACED, STOP_LAND_MS);
+
+    return report != -1 && WIFSTOPPED(report);
+}
+
+/* SIGSTOP can arrive before the debugger stops the target or while it is
+ * stopped. In the latter case the system thread takes it only after detach.
+ */
+static void detach_job_stopped_case(bool job_first)
+{
+    const char *name = job_first ? "detach from a job-control stopped target"
+                                 : "detach with SIGSTOP pending";
     struct child t = {.pid = -1, .in = -1, .out = -1};
-    static struct stop_request req;
+    /* A timed-out requester can outlive its case. */
+    static struct stop_request requests[2];
+    struct stop_request *req = &requests[job_first];
     pthread_t worker, requester;
     void *result;
     char byte = 0, command = 'C';
@@ -1434,15 +1444,12 @@ static void detach_job_stopped_case(void)
     if (!laps)
         goto out;
     if (!edge_spawn_laps(&t, &worker, path) || !atomic_load(laps) ||
-        (fd = attach(t.pid)) < 0 || kill(t.pid, SIGSTOP) != 0)
+        (fd = attach(t.pid)) < 0)
         goto out;
-    /* Let the system thread handle SIGSTOP before the debugger stops it. */
-    int report = wait_report(t.pid, WUNTRACED, STOP_LAND_MS);
-
-    if (report == -1 || !WIFSTOPPED(report))
+    if (job_first && (kill(t.pid, SIGSTOP) != 0 || !wait_job_stop(t.pid)))
         goto out;
-    req = (struct stop_request) {.fd = fd, .go = 1};
-    if (pthread_create(&requester, NULL, stop_requester, &req) != 0)
+    *req = (struct stop_request) {.fd = fd, .go = 1};
+    if (pthread_create(&requester, NULL, stop_requester, req) != 0)
         goto out;
     uint64_t ns = (uint64_t) STOP_LAND_MS * 1000000;
 
@@ -1450,7 +1457,7 @@ static void detach_job_stopped_case(void)
             -1 ||
         pthread_join(requester, &result) != 0) {
         /* The requester may still need fd. The last user closes it. */
-        if (!atomic_exchange(&req.released, true))
+        if (!atomic_exchange(&req->released, true))
             fd = -1;
         (void) pthread_detach(requester);
         snprintf(detail, sizeof detail, "debugger stop did not finish");
@@ -1458,10 +1465,17 @@ static void detach_job_stopped_case(void)
     }
     if ((intptr_t) result != EOK)
         goto out;
+    if (!job_first && kill(t.pid, SIGSTOP) != 0)
+        goto out;
     unsigned long before = atomic_load(laps);
 
     (void) close(fd);
     fd = -1;
+    if (!job_first) {
+        if (!wait_job_stop(t.pid))
+            goto out;
+        before = atomic_load(laps);
+    }
     if (write(t.in, &command, 1) != 1)
         goto out;
     quiet = !read_byte(t.out, &byte, EDGE_QUIET_MS);
@@ -1923,7 +1937,8 @@ void test_debug_lifetime(void)
     second_debugger_case();
     no_close_flag_case();
     freeze_without_debugger_case();
-    detach_job_stopped_case();
+    detach_job_stopped_case(true);
+    detach_job_stopped_case(false);
     thaw_after_run_case();
     detach_step_over_case();
     thaw_held_thread_case();
