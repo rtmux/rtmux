@@ -14,6 +14,13 @@
 #include <private/inject.h>
 #endif
 _Static_assert(sizeof(CPU_REGISTERS) == 816, "AArch64 assembly frame size");
+_Static_assert(offsetof(CPU_REGISTERS, pc) == 256 &&
+                   offsetof(CPU_REGISTERS, pstate) == 264 &&
+                   offsetof(CPU_REGISTERS, tls) == 272 &&
+                   offsetof(CPU_REGISTERS, q) == 288 &&
+                   offsetof(CPU_REGISTERS, fpsr) == 800 &&
+                   offsetof(CPU_REGISTERS, fpcr) == 808,
+               "AArch64 assembly frame offsets");
 int priv_call_phase(unsigned id)
 {
     if (id == __KSYS_PRIV_HEARTBEAT)
