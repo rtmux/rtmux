@@ -39,10 +39,6 @@
           "cpu",
           "thp"
         ],
-        "FATAL: __thread_destroy(-1) called by": [
-          "pid",
-          "tid"
-        ],
         "FATAL: cpu_idle picked thread process=NULL": [
           "cpu",
           "tid"

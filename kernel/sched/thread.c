@@ -134,7 +134,8 @@ out:
  * — process exit goes through the _PROC_EXIT message. Parameters:
  *   act : the calling (active) thread
  *   kap : kcall args (tid, exit status, terminating priority)
- * Return value: EOK / ENOERROR on success; ESRCH if the tid is absent.
+ * Return value: EOK / ENOERROR on success; ESRCH if the tid is absent; EINVAL
+ * for tid -1.
  */
 int kdecl ksys_thread_destroy(thread_t *act,
                               struct kcall_args_thread_destroy *kap)
@@ -150,13 +151,11 @@ int kdecl ksys_thread_destroy(thread_t *act,
      */
 
     /* __thread_destroy(-1) is no longer valid. Process exit goes through
-     * _PROC_EXIT message to proc service. Catch any stale callers.
+     * _PROC_EXIT message to proc service. The tid is user input, so a stale or
+     * hostile caller gets an error, never a halt.
      */
     if (kap->tid == -1) {
-        kprintf("FATAL: __thread_destroy(-1) called by pid=%d tid=%d\n",
-                prp->pid, act->tid);
-        crash_halt(
-            "__thread_destroy(-1) is invalid — use _exit() / _PROC_EXIT");
+        return EINVAL;
     }
 
 

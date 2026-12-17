@@ -440,6 +440,10 @@ int _hwres_pid_mark(pid_t pid)
 
     if (!(pidrsrc = tmp->hwres_state)) {
         pidrsrc = tmp->hwres_state = _scalloc(sizeof(*pidrsrc));
+        if (!pidrsrc) {
+            root_proc_unlock(pid);
+            return -1;
+        }
     }
 
     pidrsrc->haversrc = 1;

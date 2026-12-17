@@ -197,9 +197,12 @@ int _sleepon_wait(sleepon_t *l, const volatile void *addr, uint64_t nsec)
                 return ENOMEM;
             }
 
-            if (((ret = pthread_condattr_init(&attr)) != EOK) ||
-                (ret = (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) !=
-                        EOK)) ||
+            if ((ret = pthread_condattr_init(&attr)) != EOK) {
+                free(p);
+                return ret;
+            }
+            if (((ret = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC)) !=
+                 EOK) ||
                 ((ret = pthread_cond_init(&p->cond, &attr)) != EOK)) {
                 (void) pthread_condattr_destroy(&attr);
                 free(p);
