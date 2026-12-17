@@ -8,8 +8,51 @@
  */
 
 #include <stdbool.h>
+#include <string.h>
 
 #include "globals.h"
+
+/* Slot of dev in the OCB device list: its own slot when already recorded, else
+ * the first free one, else -1 when the list is full.
+ */
+static int dev_list_slot(const pci_dev_list_t *list, const pci_device_t *dev)
+{
+    int i, free_slot = -1;
+
+    for (i = 0; i < NUM_DEVICES; i++) {
+        if (list->dev_list[i] == dev)
+            return i;
+        if (!list->dev_list[i] && free_slot < 0)
+            free_slot = i;
+    }
+    return free_slot;
+}
+
+/* Record dev in the OCB list; the caller checked dev_list_slot() first. */
+static void dev_list_add(pci_dev_list_t *list, pci_device_t *dev)
+{
+    int i = dev_list_slot(list, dev);
+
+    if (i >= 0 && !list->dev_list[i]) {
+        list->dev_list[i] = dev;
+        list->num_devices++;
+    }
+}
+
+/* Refuse an attach that cannot be undone cleanly: the per-device lock count is
+ * a uint8_t and would wrap to "unlocked", and an attach the OCB cannot record
+ * would never be released on close.
+ */
+static int attach_check_room(const pci_dev_list_t *list,
+                             const pci_device_t *dev,
+                             bool record)
+{
+    if (dev->LockFlg == UINT8_MAX)
+        return EBUSY;
+    if (record && dev_list_slot(list, dev) < 0)
+        return ENOSPC;
+    return EOK;
+}
 
 /* get config of logical device */
 
@@ -60,20 +103,13 @@ pci_device_t *PCI_attach_device(void *handle,
             *local_errno = EINVAL;
             return NULL;
         }
+        if ((*local_errno = attach_check_room(list, dev_ptr, true)) != EOK)
+            return NULL;
         fill_config(ConfigBuffer, dev_ptr);
         fill_base(ConfigBuffer, dev_ptr);
         dev_ptr->LockFlg++; /* set device as locked */
         list->lockflg++;
-        for (i = 0; i < NUM_DEVICES; i++) {
-            if (list->dev_list[i] == dev_ptr) {
-                break;
-            }
-            if (!list->dev_list[i]) {
-                list->dev_list[i] = dev_ptr;
-                list->num_devices++;
-                break;
-            }
-        }
+        dev_list_add(list, dev_ptr);
         return dev_ptr;
     } else {
         (void) idx;
@@ -103,9 +139,12 @@ pci_device_t *PCI_attach_device(void *handle,
             }
         }
     }
+    if (*local_errno == EOK)
+        *local_errno = attach_check_room(list, dev_ptr, !show_pci);
     if (*local_errno != EOK) {
         if (verbose > 2)
-            pci_slogf(_SLOGC_PCI, _SLOG_ERROR, "%s: Busy", __FUNCTION__);
+            pci_slogf(_SLOGC_PCI, _SLOG_ERROR, "%s: %s", __FUNCTION__,
+                      strerror(*local_errno));
         return NULL;
     }
 
@@ -261,20 +300,7 @@ pci_device_t *PCI_attach_device(void *handle,
             dev_ptr->LockFlg++; /* set device as locked */
             list->lockflg++;
         }
-        if (!list->num_devices) {
-            list->dev_list[0] = dev_ptr;
-        } else {
-            for (i = 0; i < NUM_DEVICES; i++) {
-                if (list->dev_list[i] == dev_ptr) {
-                    break;
-                }
-                if (!list->dev_list[i]) {
-                    list->dev_list[i] = dev_ptr;
-                    break;
-                }
-            }
-        }
-        list->num_devices++;
+        dev_list_add(list, dev_ptr);
     } else {                /* I really don't think this is necessary! */
         dev_ptr->LockFlg++; /* set device as locked */
         list->lockflg++;

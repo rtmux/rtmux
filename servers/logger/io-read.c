@@ -107,7 +107,7 @@ int io_read(ioserv_context_t *ctp, io_read_t *msg, struct slog_ocb *ocb)
     return IOSERV_NOREPLY;
 }
 
-/* PR26878 Waiting requests are inserted in priority order. */
+/* Waiting requests are inserted in priority order. */
 static int wait_add(struct slogdev *trp, int rcvid, int priority)
 {
     struct waiting *new_wap;

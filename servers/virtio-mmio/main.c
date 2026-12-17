@@ -67,9 +67,14 @@ static int virtio_open(ioserv_context_t *ctp,
         if (info.cred.euid != 0)
             return EACCES;
     }
-    ocb = calloc(1, 1);
+
+    /* The ocb records the access granted: virtio_io_msg refuses one with
+     * neither read nor write, which skipped the euid check above.
+     */
+    ocb = malloc(sizeof(unsigned));
     if (!ocb)
         return ENFILE;
+    *(unsigned *) ocb = want;
     if (ioserv_open_bind(ctp, ocb, &io_funcs) == -1) {
         int rc = errno;
 
@@ -249,9 +254,10 @@ static int virtio_io_msg(ioserv_context_t *ctp, io_msg_t *msg, void *ocb)
     unsigned claimed = 0;
     int rc;
 
-    (void) ocb;
     if (msg->i.protocol != _IOMSG_VIRTIO_MMIO)
         return ENOSYS;
+    if (*(const unsigned *) ocb == 0)
+        return EBADF;
     if (msg->i.combine_len < sizeof(*req))
         return EMSGSIZE;
 

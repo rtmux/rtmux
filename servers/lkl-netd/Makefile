@@ -16,6 +16,8 @@ all: $(PROG)
 
 include ../../mk/lkl-server.mk
 
+CPPFLAGS += -I../include
+
 # After lkl-server.mk: it defines LKL_SERVER_OBJS, which OBJS expands.
 $(eval $(call dep-include,$(OBJS)))
 

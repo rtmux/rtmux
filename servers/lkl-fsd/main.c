@@ -39,6 +39,7 @@ struct lklfs_ocb;
 #include "domain.h"
 #include "pathbuild.h"
 #include "server.h"
+#include <ioserv-reply.h>
 
 #define LKLFS_MAX_OCB 64
 #define LKLFS_DIRENT_BUFSZ 4096
@@ -585,7 +586,7 @@ static int lklfs_readlink(ioserv_context_t *ctp,
         return EINVAL;
     if (!rtmux_lkl_connect_path_ok((size_t) ctp->size, &msg->connect))
         return EINVAL;
-    room = ctp->msg_max_size - (size_t) ctp->offset - sizeof msg->link_reply;
+    room = ioserv_msg_room(ctp) - sizeof msg->link_reply;
     /* A client takes no longer target than PATH_MAX; ext4 stores longer. */
     if (room > PATH_MAX + 1)
         room = PATH_MAX + 1;
@@ -752,15 +753,13 @@ static int lklfs_readdir(ioserv_context_t *ctp,
     struct dirent *dp = (struct dirent *) (void *) msg;
     size_t used = 0;
 
-    if (msg->i.nbytes < 0)
-        return EINVAL;
-    max_bytes = (size_t) msg->i.nbytes;
+    max_bytes = msg->i.nbytes;
 
     /* Client controls nbytes; the reply is built into the shared receive
      * buffer, so cap it to the buffer capacity to avoid an overrun.
      */
-    if (max_bytes > ctp->msg_max_size)
-        max_bytes = ctp->msg_max_size;
+    if (max_bytes > ioserv_msg_room(ctp))
+        max_bytes = ioserv_msg_room(ctp);
 
     while (used < max_bytes) {
         if (ocb->dirbuf_pos >= ocb->dirbuf_len) {
@@ -797,26 +796,13 @@ static int lklfs_readdir(ioserv_context_t *ctp,
 
         if (!nul) /* name not NUL-terminated within record */
             return EIO;
-        size_t namelen = (size_t) (nul - ld->d_name);
-        size_t reclen = offsetof(struct dirent, d_name) + namelen + 1;
-
-        reclen = lib_align_up_size(reclen, 8);
-        if (used + reclen > max_bytes) {
+        if (ioserv_dirent_add(dp, max_bytes, &used, (ino_t) ld->d_ino,
+                              (off_t) ld->d_off, ld->d_name,
+                              (size_t) (nul - ld->d_name)) < 0) {
             if (used == 0)
                 return EINVAL;
             break;
         }
-
-        struct dirent *ep = (struct dirent *) ((char *) dp + used);
-        memset(ep, 0, reclen);
-        ep->d_ino = (ino_t) ld->d_ino;
-        ep->d_offset = (off_t) ld->d_off;
-        ep->d_reclen = (uint16_t) reclen;
-        ep->d_namelen = (uint16_t) namelen;
-        memcpy(ep->d_name, ld->d_name, namelen);
-        ep->d_name[namelen] = '\0';
-
-        used += reclen;
         ocb->dirbuf_pos += ld->d_reclen;
     }
 
@@ -844,15 +830,13 @@ static int lklfs_read(ioserv_context_t *ctp,
      */
     if ((ocb->ioflag & _IO_FLAG_RD) == 0)
         return EBADF;
-    if (msg->i.nbytes < 0)
-        return EINVAL;
-    nbytes = (size_t) msg->i.nbytes;
+    nbytes = msg->i.nbytes;
 
     /* The read lands in the shared receive buffer; cap the client-controlled
      * size to its capacity before any copy/lkl_sys_read.
      */
-    if (nbytes > ctp->msg_max_size)
-        nbytes = ctp->msg_max_size;
+    if (nbytes > ioserv_msg_room(ctp))
+        nbytes = ioserv_msg_room(ctp);
     off_t readpos = ocb->pos;
     long ret;
 
@@ -1139,8 +1123,8 @@ static int lklfs_msg(ioserv_context_t *ctp,
         nbytes = (size_t) ocb->st.st_size - (size_t) rd->offset;
         if (nbytes > rd->nbytes)
             nbytes = rd->nbytes;
-        if (nbytes > ctp->msg_max_size)
-            nbytes = ctp->msg_max_size;
+        if (nbytes > ioserv_msg_room(ctp))
+            nbytes = ioserv_msg_room(ctp);
 
         char *buf = (char *) (void *) msg;
         ret = lkl_sys_pread64((unsigned int) ocb->fd, buf, nbytes,
@@ -1203,30 +1187,13 @@ static int lklfs_fdinfo(ioserv_context_t *ctp,
                         io_fdinfo_t *msg,
                         struct lklfs_ocb *ocb)
 {
-    char *path = (char *) (&msg->o + 1);
-    size_t cap;
-    size_t len;
-
-    (void) ctp;
     if (!ocb)
         return EINVAL;
     if (ocb->kind != LKLFS_OCB_LKL || !ocb->is_dir)
         return ENOSYS;
-
-    cap = (size_t) msg->i.path_len;
-    len = strlen(ocb->path) + 1;
-    memset(&msg->o, 0, sizeof msg->o);
-    msg->o.info.mode = (uint32_t) ocb->st.st_mode;
-    msg->o.info.offset = (uint64_t) ocb->pos;
-    msg->o.info.size = (uint64_t) ocb->st.st_size;
-    if (cap > 0) {
-        size_t copy = cap < len ? cap : len;
-
-        memcpy(path, ocb->path, copy);
-    }
-    _IO_SET_FDINFO_LEN(ctp, len);
-    return IOSERV_PTR(ctp, &msg->o,
-                      sizeof msg->o + (unsigned) (cap < len ? cap : len));
+    return ioserv_fdinfo_reply(ctp, msg, (uint32_t) ocb->st.st_mode,
+                               (uint64_t) ocb->pos, (uint64_t) ocb->st.st_size,
+                               ocb->path);
 }
 
 static const ioserv_ops_t lklfs_io_funcs = {
@@ -1307,7 +1274,7 @@ static int serve_ext4(const char *path, const char *root, int readonly)
     if (rootfd < 0) {
         fprintf(stderr, "lkl-fsd: open mounted root: %s\n",
                 lkl_strerror((int) rootfd));
-        return -1;
+        goto fail_mounted;
     }
     ret = lkl_sys_getdents64((unsigned int) rootfd,
                              (struct lkl_linux_dirent64 *) (void *) dirbuf,
@@ -1316,7 +1283,7 @@ static int serve_ext4(const char *path, const char *root, int readonly)
     if (ret < 0) {
         fprintf(stderr, "lkl-fsd: read mounted root: %s\n",
                 lkl_strerror((int) ret));
-        return -1;
+        goto fail_mounted;
     }
 
     /* The client has applied its umask to the mode it creates with. */
@@ -1324,14 +1291,14 @@ static int serve_ext4(const char *path, const char *root, int readonly)
 
     dpp = rtmux_lkl_dispatch_begin("lkl-fsd");
     if (!dpp)
-        return -1;
+        goto fail_mounted;
     ino_t root_ino;
     int id = ioserv_attach(dpp, NULL, lklfs_root, _FTYPE_ANY, IOSERV_FLAG_DIR,
                            &lklfs_connect_funcs, &lklfs_io_funcs, NULL);
     if (id == -1 || ioserv_devino(id, &lklfs_devno, &root_ino) == -1) {
         fprintf(stderr, "lkl-fsd: attach %s: %s\n", lklfs_root,
                 strerror(errno));
-        return -1;
+        goto fail_mounted;
     }
     if (ioserv_attach(dpp, NULL, "/ctl", _FTYPE_ANY, 0, &lklfs_connect_funcs,
                       &lklfs_io_funcs, (void *) &lklfs_ctl_export) == -1 ||
@@ -1340,10 +1307,17 @@ static int serve_ext4(const char *path, const char *root, int readonly)
         ioserv_attach(dpp, NULL, "/mounts", _FTYPE_ANY, 0, &lklfs_connect_funcs,
                       &lklfs_io_funcs, (void *) &lklfs_mounts_export) == -1) {
         fprintf(stderr, "lkl-fsd: attach control files: %s\n", strerror(errno));
-        return -1;
+        goto fail_mounted;
     }
     fprintf(stderr, "lkl-fsd: serving %s at %s\n", path, lklfs_root);
     return rtmux_lkl_dispatch_serve(dpp, "lkl-fsd");
+
+    /* Nothing was served yet: unmount, so a writable image is left clean. */
+fail_mounted:
+    (void) lkl_umount_dev((unsigned int) disk_id, 0, 0, 1000);
+    lkl_disk_remove(disk);
+    close(fd);
+    return -1;
 }
 
 int main(int argc, char **argv)

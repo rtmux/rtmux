@@ -99,7 +99,11 @@ void *logger(void *dummy)
                 } else {
                     size_t nbytes = (size_t) cnt * sizeof(int);
                     write(wfd, evp, nbytes);
-                    size -= nbytes;
+
+                    /* Saturate: the file rotates only when size reaches 0, and
+                     * events seldom fill it to the exact byte.
+                     */
+                    size = nbytes >= size ? 0 : size - nbytes;
                 }
             }
         } else

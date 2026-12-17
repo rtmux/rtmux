@@ -583,6 +583,9 @@ static int setup_msix(uint8_t bus,
         pci_slogf(_SLOGC_PCI, _SLOG_INFO, "%s msix_addr %p - basereg 0x%llx",
                   __FUNCTION__, m_tab, PCI_MEM_ADDR(BaseReg->Address));
     }
+    /* Program no more vectors than the table has entries. */
+    if (num_irq > tab_size)
+        num_irq = tab_size;
     for (i = 0; i < num_irq * 2; i += 2, m_tab++) {
         m_tab->msg_addr_low = MSI_REG_ADDR;
         m_tab->msg_addr_hi = 0;
@@ -630,8 +633,13 @@ int get_an_irq(pci_device_t *dev_ptr,
                 dev_ptr->msi_req_cnt = (uint8_t) max_msi;
         }
         if ((dev_ptr->PciType & PCI_TYPE_MSIX) && (flags & PCI_USE_MSIX)) {
+            /* The table holds up to 2048 entries: cap before the uint8_t store,
+             * or a 256-entry table would read as none.
+             */
+            int tab_size = (dev_ptr->mess_ctrl & PCI_MSIX_TAB_SIZE) + 1;
+
             dev_ptr->msix_req_cnt =
-                (uint8_t) ((dev_ptr->mess_ctrl & PCI_MSIX_TAB_SIZE) + 1);
+                (uint8_t) (tab_size > SERV_MAX_IRQS ? SERV_MAX_IRQS : tab_size);
         }
         if (flags & PCI_USE_MSIX) {
             if (dev_ptr->msix_req_cnt) {

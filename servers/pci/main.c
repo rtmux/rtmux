@@ -313,6 +313,13 @@ static int pci_io_msg(ioserv_context_t *ctp,
     if (msg->i.protocol != _IOMSG_PCI)
         return ENOSYS;
 
+    /* The open checks euid only when it asks for read or write access, and an
+     * open with neither (O_ACCMODE, or a stat-style connect) gets an ocb too:
+     * such a descriptor must not drive the PCI protocol.
+     */
+    if (!(ocb->ioflag & (_IO_FLAG_RD | _IO_FLAG_WR)))
+        return EBADF;
+
     (void) msg_info(ctp->rcvid, &ctp->info);
     client_pid = ctp->info.pid;
 
