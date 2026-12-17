@@ -45,6 +45,7 @@ struct netd_ocb;
 #include "domain.h"
 #include "server.h"
 #include "virtio.h"
+#include <ioserv-reply.h>
 
 #define NETD_SLOTS 4
 
@@ -72,6 +73,7 @@ enum netd_kind {
 struct netd_ocb {
     enum netd_kind kind;
     int slot;
+    pid_t owner; /* data OCBs: the slot owner when this was opened */
     unsigned ioflag;
     char text[1024];
     size_t len;
@@ -395,7 +397,7 @@ static int socket_connect(int type,
     fd = lkl_sys_socket(LKL_AF_INET, type, 0);
     if (fd < 0) {
         slot_store(slots, NULL, slot, -1, 0);
-        return EIO;
+        return lkl_errno(fd);
     }
     if (type == LKL_SOCK_DGRAM) {
         ret = lkl_sys_setsockopt((int) fd, LKL_SOL_SOCKET, LKL_SO_RCVTIMEO,
@@ -451,6 +453,14 @@ static int udp_connect(unsigned a,
     return socket_connect(LKL_SOCK_DGRAM, udp_fd, slot, a, b, c, d, port);
 }
 
+/* Whether p is at the end of a control line: only a line ending may follow. */
+static int at_line_end(const char *p)
+{
+    while (*p == '\n' || *p == '\r')
+        p++;
+    return *p == '\0';
+}
+
 static int parse_connect(const char *cmd, unsigned out[5])
 {
     const char *p = cmd;
@@ -475,11 +485,8 @@ static int parse_connect(const char *cmd, unsigned out[5])
             if (*end != ' ')
                 return -1;
             p = end + 1;
-        } else {
-            while (*end == '\n' || *end == '\r')
-                end++;
-            if (*end != '\0')
-                return -1;
+        } else if (!at_line_end(end)) {
+            return -1;
         }
     }
     return 0;
@@ -516,11 +523,8 @@ static int parse_nameserver(const char *cmd, unsigned out[5])
             if (*end != ' ')
                 return -1;
             p = end + 1;
-        } else {
-            while (*end == '\n' || *end == '\r')
-                end++;
-            if (*end != '\0')
-                return -1;
+        } else if (!at_line_end(end)) {
+            return -1;
         }
     }
     return 0;
@@ -560,9 +564,7 @@ static int parse_ping_line(const char *cmd, unsigned out[4], unsigned *timeout)
         *timeout = (unsigned) v;
         p = end;
     }
-    while (*p == '\n' || *p == '\r')
-        p++;
-    return *p == '\0' ? 0 : -1;
+    return at_line_end(p) ? 0 : -1;
 }
 
 static int icmp_ping(unsigned a,
@@ -680,31 +682,18 @@ static int netd_readdir(ioserv_context_t *ctp,
     size_t max_bytes;
     size_t used = 0;
 
-    if (msg->i.nbytes < 0)
-        return EINVAL;
-    max_bytes = (size_t) msg->i.nbytes;
-    if (max_bytes > ctp->msg_max_size)
-        max_bytes = ctp->msg_max_size;
+    max_bytes = msg->i.nbytes;
+    if (max_bytes > ioserv_msg_room(ctp))
+        max_bytes = ioserv_msg_room(ctp);
     while (ocb->pos < (off_t) (sizeof(names) / sizeof(names[0]))) {
         const char *name = names[ocb->pos];
-        size_t namelen = strlen(name);
-        size_t reclen = offsetof(struct dirent, d_name) + namelen + 1;
-        struct dirent *ep;
 
-        reclen = lib_align_up_size(reclen, 8);
-        if (used + reclen > max_bytes) {
+        if (ioserv_dirent_add(dp, max_bytes, &used, (ino_t) (ocb->pos + 1),
+                              ocb->pos + 1, name, strlen(name)) < 0) {
             if (used == 0)
                 return EINVAL;
             break;
         }
-        ep = (struct dirent *) ((char *) dp + used);
-        memset(ep, 0, reclen);
-        ep->d_ino = (ino_t) (ocb->pos + 1);
-        ep->d_offset = ocb->pos + 1;
-        ep->d_reclen = (uint16_t) reclen;
-        ep->d_namelen = (uint16_t) namelen;
-        memcpy(ep->d_name, name, namelen + 1);
-        used += reclen;
         ocb->pos++;
     }
     _IO_SET_READ_NBYTES(ctp, used);
@@ -786,6 +775,7 @@ static int netd_open(ioserv_context_t *ctp,
         }
         ocb->kind = NETD_TCP_DATA;
         ocb->slot = slot;
+        ocb->owner = ctp->info.pid;
     } else if (!strcmp(msg->connect.path, "udp/clone")) {
         if (!(msg->connect.ioflag & _IO_FLAG_RD)) {
             free(ocb);
@@ -824,6 +814,7 @@ static int netd_open(ioserv_context_t *ctp,
         }
         ocb->kind = NETD_UDP_DATA;
         ocb->slot = slot;
+        ocb->owner = ctp->info.pid;
     } else if (!strcmp(msg->connect.path, "ipifc")) {
         if ((msg->connect.ioflag & _IO_FLAG_WR) != 0) {
             free(ocb);
@@ -910,18 +901,16 @@ static int netd_read(ioserv_context_t *ctp,
     char *buf = (char *) (void *) msg;
     size_t nbytes;
 
-    if (msg->i.nbytes < 0)
-        return EINVAL;
     if (!(ocb->ioflag & _IO_FLAG_RD))
         return EBADF;
-    nbytes = (size_t) msg->i.nbytes;
+    nbytes = msg->i.nbytes;
     if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE)
         return ENOSYS;
     if (ocb->kind == NETD_DIR)
         return netd_readdir(ctp, msg, ocb);
     /* buf aliases the receive message; never read past it. */
-    if (nbytes > ctp->msg_max_size)
-        nbytes = ctp->msg_max_size;
+    if (nbytes > ioserv_msg_room(ctp))
+        nbytes = ioserv_msg_room(ctp);
     if (ocb->kind == NETD_TCP_DATA || ocb->kind == NETD_UDP_DATA) {
         long ret;
         int *slots = ocb->kind == NETD_TCP_DATA ? tcp_fd : udp_fd;
@@ -1017,7 +1006,7 @@ static int netd_write(ioserv_context_t *ctp,
 
             if (ret != EOK)
                 return ret;
-        } else if (strncmp(cmd, "close", 5) == 0) {
+        } else if (strncmp(cmd, "close", 5) == 0 && at_line_end(cmd + 5)) {
             if (ocb->kind == NETD_TCP_CTL)
                 slot_close(tcp_fd, tcp_owner, ocb->slot);
             else
@@ -1379,9 +1368,13 @@ static int netd_close(ioserv_context_t *ctp,
     (void) ctp;
     (void) reserved;
     rtmux_lkl_admission_wait(ctp, NULL, ocb);
-    if (ocb->kind == NETD_TCP_DATA)
+
+    /* Only while the slot is still this opener's: after a ctl "close", or the
+     * dead-owner sweep, the slot may serve another process by now.
+     */
+    if (ocb->kind == NETD_TCP_DATA && tcp_owner[ocb->slot] == ocb->owner)
         slot_close(tcp_fd, tcp_owner, ocb->slot);
-    else if (ocb->kind == NETD_UDP_DATA)
+    else if (ocb->kind == NETD_UDP_DATA && udp_owner[ocb->slot] == ocb->owner)
         slot_close(udp_fd, udp_owner, ocb->slot);
     free(ocb);
     rtmux_lkl_admission_unlock(ctp, NULL, ocb);
@@ -1392,21 +1385,9 @@ static int netd_fdinfo(ioserv_context_t *ctp,
                        io_fdinfo_t *msg,
                        struct netd_ocb *ocb)
 {
-    char *path = (char *) (&msg->o + 1);
-    size_t cap = (size_t) msg->i.path_len;
-    size_t len;
-
-    (void) ctp;
     if (ocb->kind != NETD_DIR)
         return ENOSYS;
-    len = strlen(ocb->path) + 1;
-    memset(&msg->o, 0, sizeof msg->o);
-    msg->o.info.mode = S_IFDIR | 0555;
-    if (cap > 0)
-        memcpy(path, ocb->path, cap < len ? cap : len);
-    _IO_SET_FDINFO_LEN(ctp, len);
-    return IOSERV_PTR(ctp, &msg->o,
-                      sizeof msg->o + (unsigned) (cap < len ? cap : len));
+    return ioserv_fdinfo_reply(ctp, msg, S_IFDIR | 0555, 0, 0, ocb->path);
 }
 
 static int netd_admission_lock(ioserv_context_t *ctp,
@@ -1529,7 +1510,12 @@ static int delegate_virtio_mmio_device(pid_t pid,
                 (int) pid, strerror(errno));
         return -1;
     }
-    if (msg.rep_hdr.reply_count == 0) {
+
+    /* The count indexes handles[] below; reject one past it, as the query in
+     * lkl/virtio.c does.
+     */
+    if (msg.rep_hdr.reply_count == 0 ||
+        msg.rep_hdr.reply_count > VIRTIO_MMIO_CAND_MAX) {
         errno = ENODEV;
         fprintf(stderr, "lkl-netd: no %s device to delegate\n", label);
         return -1;

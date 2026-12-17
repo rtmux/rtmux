@@ -6,6 +6,7 @@
  */
 
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/sched-ops.h>
@@ -26,7 +27,10 @@ int pthread_attr_getguardsize(const pthread_attr_t *attr, size_t *guardsize)
 
 int pthread_attr_setguardsize(pthread_attr_t *attr, size_t guardsize)
 {
-    if (!attr)
+    /* The attribute stores the size in an unsigned; refuse what it cannot hold
+     * rather than truncate it.
+     */
+    if (!attr || guardsize > UINT_MAX)
         return EINVAL;
 
     attr->guardsize = (unsigned) guardsize;

@@ -5,92 +5,42 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/*
- * kprintf.c — Unified kernel printf (startup + kernel, single binary)
- *
- * Full kvsnprintf formatter with width, alignment, and LP64 support. Output
- * goes through a pluggable print_char function pointer, set early by board init
- * (set_print_char).
- *
- * License: Apache 2.0
- */
+/* kprintf.c - kernel printf, shared by startup and the kernel */
 
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <bitops.h>
 #include <core/globals.h>
 #include <cpu-inline.h>
-#include <sbi.h> /* sbi_dbcn_write — atomic console output */
+#include <sbi.h>
 
-/* Output character function pointer. Set by set_print_char() during board init
- * (before any kprintf call).
- */
-static void dummy_print_char(int c)
-{
-    (void) c;
-}
-static void (*print_char)(int) = dummy_print_char;
-
-/* Spinlock for serializing kprintf output across CPUs. Zero-initialized, so
- * harmless before SMP is active.
- */
 atomic_uint kprintf_slock;
-static int at_bol = 1; /* at beginning of line — print [cpu] prefix */
+static int at_bol = 1; /* at beginning of line: print [cpu] prefix */
 int cpunum_ready; /* set after cpu_set_cpunum; suppresses prefix before that */
 
 #ifdef CONFIG_STALL_DETECTOR
-
-/* Forward-progress sequence counter. Bumped under kprintf_slock on every output
- * call, so an observer (the stall detector in clock_handler) can detect "no
- * output for N ticks" == likely kernel stall.
+/* Bumped under kprintf_slock on every output, so the stall detector in
+ * clock_handler can see "no output for N ticks".
  */
 volatile unsigned long kprintf_seq;
 #endif
 
-/* Disable interrupts BEFORE acquiring the spinlock to prevent priority
- * inversion: if a thread holds kprintf_slock and gets preempted, any other
- * thread (or the same CPU's interrupt handler) spinning on the lock would
- * deadlock on uniprocessor.
+/* Interrupts go off BEFORE the spinlock is taken: a holder preempted by an
+ * interrupt handler that also prints would otherwise deadlock.
  *
- * Per-CPU saved sstatus so SMP kprintf calls don't clobber each other.
- *
- * Re-entrancy on the same CPU: a synchronous trap (page fault, etc.) INSIDE a
- * kprintf body re-enters strap_handler_c, whose diagnostic paths themselves
- * call kprintf. Without the per-CPU in_kprintf counter below, the inner
- * kprintf_lock() would spin forever on the lock the outer call already holds —
- * a self-deadlock. The counter lets the outermost call own the lock, lets
- * nested calls fall through to the same con_write path, and only releases the
- * lock and restores interrupts when the outermost call returns. Output from
- * nested calls is interleaved with the outer's output — that is better than
- * deadlock and lets the inner-fault diagnostic finish printing.
+ * A trap inside a kprintf body re-enters kprintf from the trap diagnostics. The
+ * per-CPU in_kprintf depth lets nested calls run under the outer call's hold
+ * instead of self-deadlocking; only the outermost call releases the lock and
+ * restores the sstatus it saved. Nested output interleaves with the outer.
  */
 static unsigned long kprintf_saved_sstatus[CONFIG_PROCESSORS_MAX];
 static unsigned in_kprintf[CONFIG_PROCESSORS_MAX];
 
-/* Per-CPU crash buffer + rendezvous (fixes torn crash dumps).
- *
- * When this CPU enters "crash mode" via kprintf_crash_mode_on(), every
- * subsequent kprintf()/kprintf_raw() on this CPU appends into its own
- * page-aligned BSS buffer instead of going through the global kprintf lock +
- * console. No contention, no re-entry, no interleaving with other CPUs that
- * might be crashing in parallel.
- *
- * crash_rendezvous() is called once the diagnostic dump is complete. It joins
- * the rendezvous (atomic counter), waits briefly for siblings to finish their
- * own dumps, then exactly one CPU wins a printer slot and walks every CPU's
- * buffer in CPU-id order, emitting them via the already-lock-free con_write
- * path. Every other CPU just halts.
- *
- * Why a per-CPU buffer instead of fixing the kprintf lock contention: the
- * failure modes we've actually seen aren't "lock contention slows things down"
- * but "two crashing CPUs each emit a 2 KiB diagnostic which interleaves
- * character-by-character on the console, producing unreadable output." The
- * rendezvous turns this into a clean per-CPU group dump where each CPU's story
- * is contiguous.
- *
- * Buffer is one page per CPU = CONFIG_PROCESSORS_MAX × 4 KiB BSS. Page-aligned
- * so the array start sits at a page boundary; with row size == 4096 every
- * per-CPU row is page-aligned too.
+/* Per-CPU crash buffer + rendezvous. In crash mode every kprintf on this CPU
+ * appends to its own row instead of taking the lock, so CPUs crashing together
+ * cannot interleave character by character. crash_rendezvous() then lets one
+ * CPU print every row in CPU-id order through the lock-free con_write.
+ * Page-aligned, so with a 4096-byte row each row is page-aligned too.
  */
 #define CRASH_BUF_SIZE 4096
 static char crash_buf[CONFIG_PROCESSORS_MAX][CRASH_BUF_SIZE]
@@ -114,20 +64,17 @@ static atomic_uint crash_printer_picked;
 static inline void kprintf_lock(void)
 {
     unsigned long s = r_sstatus();
-    w_sstatus(s & ~SSTATUS_SIE); /* disable interrupts (idempotent if nested) */
+    w_sstatus(s & ~SSTATUS_SIE);
 
     unsigned cpu = get_cpunum();
     if (in_kprintf[cpu]++ == 0) {
-        /* Outermost call on this CPU — spin to acquire the global lock. */
         while (
             atomic_exchange_explicit(&kprintf_slock, 1, memory_order_acquire))
             __asm__ volatile("" ::: "memory");
         kprintf_saved_sstatus[cpu] = s;
     }
 
-    /* Nested call (in_kprintf was non-zero) — outer holds the lock, fall
-     * through. Do NOT touch kprintf_saved_sstatus: the outer already saved the
-     * pre-disable state we'll need at outer-exit.
+    /* Nested: the outer call holds the lock and saved the sstatus to restore.
      */
 }
 
@@ -135,31 +82,14 @@ static inline void kprintf_unlock(void)
 {
     unsigned cpu = get_cpunum();
     if (--in_kprintf[cpu] == 0) {
-        /* Outermost call ending — release the lock and restore interrupts. */
         unsigned long s = kprintf_saved_sstatus[cpu];
         atomic_store_explicit(&kprintf_slock, 0, memory_order_release);
         if (s & SSTATUS_SIE)
             w_sstatus(r_sstatus() | SSTATUS_SIE);
     }
-    /* Nested unlock — outer still owns the lock; do nothing. */
 }
 
-/* kprintf_force_release — emergency reset of the per-CPU and global kprintf
- * bookkeeping. Used by the S-mode crash dump path in trap-handler.c when we
- * need to print from a CPU that may have been mid-way through a kprintf call
- * when it died. Resets the in_kprintf nesting counter to zero AND clears the
- * global slock. Subsequent kprintf calls on this CPU will see in_kprintf==0
- * (outermost) and try to acquire the slock fresh. Output may interleave with
- * other CPUs that grab the slock after our release — acceptable cost for making
- * the crash dump always print.
- */
-void kprintf_force_release(void)
-{
-    in_kprintf[get_cpunum()] = 0;
-    atomic_store_explicit(&kprintf_slock, 0, memory_order_release);
-}
-
-/* cpu_tag — the console prefix character for a CPU: 0-9, a-z, A-Z, then '?'. */
+/* The console prefix character for a CPU: 0-9, a-z, A-Z, then '?'. */
 static char cpu_tag(unsigned cpu)
 {
     if (cpu <= 9)
@@ -171,9 +101,7 @@ static char cpu_tag(unsigned cpu)
     return '?';
 }
 
-/* Print [cpu] prefix if we're at the beginning of a line. Must be called while
- * holding kprintf_slock.
- */
+/* Caller holds kprintf_slock (emit_prefix and update_bol). */
 static void emit_prefix(void)
 {
     if (at_bol) {
@@ -191,33 +119,14 @@ static void emit_prefix(void)
     }
 }
 
-/* Update at_bol by scanning the last character of the output. Must be called
- * while holding kprintf_slock.
- */
 static void update_bol(const char *buf, size_t len)
 {
     if (len > 0)
         at_bol = (buf[len - 1] == '\n');
 }
 
-/* Install the per-character output function. Parameters:
- *   prt : function called with each output character.
- */
-void set_print_char(void (*prt)(int))
-{
-    print_char = prt;
-}
-
-/* Low-level display: output text via SBI DBCN write (one ECALL per buffer,
- * atomic from the guest's perspective — no byte-level interleaving even when
- * called concurrently with sbi_ecall_console_* from sibling harts).
- *
- * No \r insertion — the SBI console (OpenSBI) already converts \n to \r\n.
- * Adding \r here produces double carriage returns.
- *
- * The print_char function pointer (set via set_print_char) is no longer the
- * canonical output path — DBCN replaces it. print_char is retained for callers
- * that explicitly want a per-character API (none in-tree today).
+/* One SBI DBCN write per buffer, so harts cannot interleave within it. No \r
+ * insertion: OpenSBI already turns \n into \r\n.
  */
 void con_write(const char *text, size_t len)
 {
@@ -225,51 +134,15 @@ void con_write(const char *text, size_t len)
         sbi_dbcn_write(text, (unsigned long) len);
 }
 
-/* Write a NUL-terminated string to the console. Parameters:
- *   text : string to write.
- */
-void con_puts(const char *text)
-{
-    con_write(text, strlen(text));
-}
-
-/* Read one character from the console.
- * Return value: the character read.
- */
 int con_getchar(void)
 {
     return cpu_console_getc();
 }
 
-/* Display text on the console; if len is 0 the string length is used.
- * Parameters:
- *   text : text to display.
- *   len  : byte count, or 0 to use strlen(text).
- */
-void dbug_display(const char *text, size_t len)
-{
-    if (len == 0)
-        len = strlen(text);
-    con_write(text, len);
-}
 
-
-/* kvsnprintf — full-featured kernel vsnprintf.
- *
- * Supported format specifiers:
- *   %d, %ld     — signed decimal (int / long)
- *   %u, %lu     — unsigned decimal (unsigned / unsigned long)
- *   %x, %lx, %X — hex (unsigned / unsigned long)
- *   %p          — pointer (16 hex digits, zero-padded)
- *   %P          — physical address (paddr_t)
- *   %s          — string (NULL → "(NULL)")
- *   %c          — character
- *   %o          — octal
- *   %b          — binary
- *   %%          — literal %
- *
- * Flags: '-' (left-align), '0' (zero-fill), '*' (dynamic width) Width: numeric
- * (e.g. %16x, %2d)
+/* Kernel vsnprintf: %d %u %x %X %o %b (l for long), %p (16 zero-padded hex
+ * digits), %P (paddr_t), %s (NULL prints "(NULL)"), %c, %%; flags '-', '0', '*'
+ * and a numeric width.
  */
 size_t kvsnprintf(char *buf, size_t buflen, const char *fmt, va_list ap)
 {
@@ -306,9 +179,7 @@ size_t kvsnprintf(char *buf, size_t buflen, const char *fmt, va_list ap)
                         if (li < 0) {
                             leadchr = '-';
 
-                            /* Negate after the conversion, not before: -li is
-                             * undefined for LONG_MIN, and unsigned negation is
-                             * defined and yields the same magnitude.
+                            /* Negate unsigned: -li is undefined for LONG_MIN.
                              */
                             value = -(unsigned long) li;
                         } else {
@@ -318,10 +189,6 @@ size_t kvsnprintf(char *buf, size_t buflen, const char *fmt, va_list ap)
                         int i = va_arg(ap, int);
                         if (i < 0) {
                             leadchr = '-';
-
-                            /* Same as the long case above: -i is undefined for
-                             * INT_MIN.
-                             */
                             value = -(unsigned) i;
                         } else {
                             value = (unsigned) i;
@@ -330,7 +197,10 @@ size_t kvsnprintf(char *buf, size_t buflen, const char *fmt, va_list ap)
                     break;
 
                 case 'u':
-                    radix = 10;
+                case 'o':
+                case 'X':
+                case 'x':
+                    radix = *fmt == 'u' ? 10 : *fmt == 'o' ? 8 : 16;
                     value = longflag ? va_arg(ap, unsigned long)
                                      : va_arg(ap, unsigned);
                     break;
@@ -338,12 +208,6 @@ size_t kvsnprintf(char *buf, size_t buflen, const char *fmt, va_list ap)
                 case 'b':
                     radix = 2;
                     value = va_arg(ap, unsigned);
-                    break;
-
-                case 'o':
-                    radix = 8;
-                    value = longflag ? va_arg(ap, unsigned long)
-                                     : va_arg(ap, unsigned);
                     break;
 
                 case 'P':
@@ -356,13 +220,6 @@ size_t kvsnprintf(char *buf, size_t buflen, const char *fmt, va_list ap)
                     fill = '0';
                     radix = 16;
                     value = (uintptr_t) va_arg(ap, void *);
-                    break;
-
-                case 'X':
-                case 'x':
-                    radix = 16;
-                    value = longflag ? va_arg(ap, unsigned long)
-                                     : va_arg(ap, unsigned);
                     break;
 
                 case 'c':
@@ -419,10 +276,7 @@ size_t kvsnprintf(char *buf, size_t buflen, const char *fmt, va_list ap)
                     str = &temp[sizeof temp - 1];
                     *str-- = '\0';
 
-                    /* The enclosing "if (radix)" is what makes the divisions
-                     * below safe, and a prover does not carry that across the
-                     * loop boundary on its own.
-                     */
+                    /* Restates the enclosing "if (radix)" for the prover. */
                     /*@ loop invariant radix != 0; */
                     do {
                         c = value % radix + '0';
@@ -476,38 +330,7 @@ size_t kvsnprintf(char *buf, size_t buflen, const char *fmt, va_list ap)
 }
 
 
-/* kvsnprintf_unsigned — minimal "unsigned to decimal ASCII" helper. Used only
- * by the crash-dump printer (crash_rendezvous), which must not depend on the
- * full kvsnprintf formatter at the most fragile moment — a stray IRQ waking a
- * wfi-halted sibling could otherwise race against the formatter's internal
- * state.
- *
- * Returns bytes written (NOT including a NUL — the caller passes the length to
- * con_write).
- */
-static size_t kvsnprintf_unsigned(char *buf, size_t buflen, unsigned val)
-{
-    char tmp[12];
-    int ti = 0;
-    if (val == 0) {
-        if (buflen >= 1)
-            buf[0] = '0';
-        return 1;
-    }
-    while (val && ti < (int) sizeof tmp) {
-        tmp[ti++] = (char) ('0' + (val % 10));
-        val /= 10;
-    }
-    size_t out = 0;
-    while (ti > 0 && out < buflen)
-        buf[out++] = tmp[--ti];
-    return out;
-}
-
-/* crash_buf_append — copy "n" bytes into this CPU's crash buffer. Caller is in
- * crash mode (no lock); appends are bounded by remaining space; overflow bytes
- * are dropped (not wrapped). No interleaving: each CPU writes only its own row.
- */
+/* Append to this CPU's own row without a lock; overflow is dropped. */
 static void crash_buf_append(unsigned cpu, const char *src, size_t n)
 {
     unsigned u = crash_buf_used[cpu];
@@ -520,10 +343,8 @@ static void crash_buf_append(unsigned cpu, const char *src, size_t n)
     crash_buf_used[cpu] = u + copy;
 }
 
-/* kprintf_flush_deferred — write out text kprintf_bounded() parked in this
- * CPU's crash buffer while the console lock was busy, and empty the buffer.
- * Caller holds the kprintf lock and is not in crash mode, so the row is private
- * to this CPU.
+/* Write out and empty what kprintf_bounded() parked in this CPU's crash row.
+ * Caller holds the kprintf lock and is not in crash mode.
  */
 static void kprintf_flush_deferred(unsigned cpu)
 {
@@ -537,13 +358,13 @@ static void kprintf_flush_deferred(unsigned cpu)
     crash_buf_used[cpu] = 0;
 }
 
-/* kprintf_emit_locked — console write for one formatted line, then release the
- * kprintf lock. Caller holds it (kprintf_lock or kprintf_trylock_bounded).
+/* Write one line, then release the kprintf lock the caller holds. A raw buffer
+ * (ksys_dbgprint) gets the prefix even when it starts with a newline.
  */
-static void kprintf_emit_locked(const char *buffer, size_t len)
+static void kprintf_emit_locked(const char *buffer, size_t len, bool raw)
 {
     kprintf_flush_deferred(get_cpunum());
-    if (buffer[0] != '\n')
+    if (raw || buffer[0] != '\n')
         emit_prefix();
     con_write(buffer, len);
     update_bol(buffer, len);
@@ -553,14 +374,7 @@ static void kprintf_emit_locked(const char *buffer, size_t len)
     kprintf_unlock();
 }
 
-/* kprintf_emit — send one formatted line to the console.
- *
- * In crash mode (per-CPU) the line goes to this CPU's staging buffer instead:
- * no global lock, no console, and the rendezvous printer dumps every CPU's
- * buffer in order, so output cannot interleave. Otherwise it is written under
- * the kprintf lock with a [cpu] line prefix.
- */
-static void kprintf_emit(const char *buffer, size_t len)
+static void kprintf_emit(const char *buffer, size_t len, bool raw)
 {
     unsigned cpu = get_cpunum();
 
@@ -569,15 +383,9 @@ static void kprintf_emit(const char *buffer, size_t len)
         return;
     }
     kprintf_lock();
-    kprintf_emit_locked(buffer, len);
+    kprintf_emit_locked(buffer, len, raw);
 }
 
-/* Formatted kernel output to the console.
- *
- * Formats into a fixed buffer and hands it to kprintf_emit. Parameters:
- *   fmt : printf-style format string, followed by its arguments.
- * Return value: number of characters formatted.
- */
 int kprintf(const char *fmt, ...)
 {
     char buffer[256];
@@ -588,30 +396,20 @@ int kprintf(const char *fmt, ...)
     len = kvsnprintf(buffer, sizeof buffer, fmt, ap);
     va_end(ap);
 
-    kprintf_emit(buffer, len);
+    kprintf_emit(buffer, len, false);
     return (int) len;
 }
 
-/* kprintf_rl_admit — decide whether a rate-limited report prints; see
- * KPRINTF_RATELIMITED in log.h.
+/* Decide whether a rate-limited report prints; see KPRINTF_RATELIMITED in
+ * log.h. The first KPRINTF_RL_BURST events print; after that only every
+ * KPRINTF_RL_INTERVAL-th, and at most one a second per site.
  *
- * The first KPRINTF_RL_BURST events print. After that an event prints only when
- * it is a multiple of KPRINTF_RL_INTERVAL past the burst and no line from this
- * site printed in the last second. A site that fires N times in a boot thus
- * prints at most KPRINTF_RL_BURST + N / KPRINTF_RL_INTERVAL lines, and once
- * past the burst no more than one a second however hard it is driven.
- *
- * No lock: the count is one relaxed fetch-add, and the once-a-second slot is
- * claimed with a compare-exchange, so of two harts racing for it one prints and
- * the other drops. The second is between admissions, not console writes: a
- * writer delayed for longer than that can land next to the following one, and
- * its suppressed count then reads 0. Before the timebase is known (early
- * startup) only the count applies. Parameters:
- *   rl   : the call site's state, zero-initialized.
- *   seen : out, this event's number at the site, counted from 1; may be NULL.
- *   last : out, the number of the previous printed event (0 if none); may be
- *          NULL.
- * Return value: true when the caller should print.
+ * No lock: the count is a relaxed fetch-add and the once-a-second slot a
+ * compare-exchange, so of two racing harts one prints. The second is between
+ * admissions, not console writes, so a delayed writer can land next to the
+ * following one with a suppressed count of 0. Before the timebase is known only
+ * the count applies. *seen gets this event's number (from 1), *last the
+ * previous printed one (0 if none); either may be NULL.
  */
 bool kprintf_rl_admit(struct kprintf_ratelimit *rl,
                       unsigned long *seen,
@@ -647,22 +445,16 @@ bool kprintf_rl_admit(struct kprintf_ratelimit *rl,
     return true;
 }
 
-/* kprintf_rl_print — print an event kprintf_rl_admit admitted.
- *
- * The last burst line says further reports are rate-limited; each later line
- * carries the number dropped since the previous one and the running total.
- * Parameters:
- *   seen, last : as kprintf_rl_admit returned them.
- *   fmt        : printf-style format string, followed by its arguments.
+/* Print an admitted event. The last burst line says further reports are
+ * rate-limited; each later line carries the count dropped since the previous
+ * one and the running total.
  */
 void kprintf_rl_print(unsigned long seen,
                       unsigned long last,
                       const char *fmt,
                       ...)
 {
-    /* Room kept for the appended note: 64 characters fit it even with both
-     * counts at 20 digits.
-     */
+    /* Fits the note even with both counts at 20 digits. */
     enum { NOTE_ROOM = 64 };
     char buffer[256]; /* kprintf's size: no deeper trap-stack use */
     va_list ap;
@@ -681,17 +473,13 @@ void kprintf_rl_print(unsigned long seen,
         len += (size_t) ksnprintf(buffer + len, NOTE_ROOM,
                                   " (%lu suppressed, %lu total)\n",
                                   seen > last ? seen - last - 1 : 0, seen);
-    kprintf_emit(buffer, len);
+    kprintf_emit(buffer, len, false);
 }
 
 #ifdef CONFIG_STALL_DETECTOR
-/* kprintf_trylock_bounded — kprintf_lock() that gives up after "spins" failed
- * attempts instead of waiting for ever.
- *
- * Returns true with the lock held (the caller must release it through
- * kprintf_unlock), false with the lock NOT held and the interrupt state
- * restored. It never clears or steals another hart's hold on kprintf_slock
- * (contrast stall_dump()).
+/* kprintf_lock() that gives up after "spins" failed attempts. True: lock held,
+ * release with kprintf_unlock. False: not held, interrupt state restored. It
+ * never steals another hart's hold (contrast stall_dump()).
  */
 static bool kprintf_trylock_bounded(unsigned spins)
 {
@@ -717,9 +505,19 @@ static bool kprintf_trylock_bounded(unsigned spins)
     return true;
 }
 
-/* kprintf_flush_parked — write out a line parked by kprintf_bounded() if the
- * console lock is free now, without waiting for another kprintf on this CPU.
- * Same context rules as kprintf_bounded(). Costs a load when nothing is parked.
+/* Emit under the kprintf lock if it is won in "spins" attempts; false if not
+ * (or in crash mode) and nothing was written.
+ */
+static bool kprintf_try_emit(unsigned spins, const char *buffer, size_t len)
+{
+    if (crash_mode_active[get_cpunum()] || !kprintf_trylock_bounded(spins))
+        return false;
+    kprintf_emit_locked(buffer, len, false);
+    return true;
+}
+
+/* Write out a line kprintf_bounded() parked, if the lock is free now. Same
+ * context rules as kprintf_bounded(); a load when nothing is parked.
  */
 void kprintf_flush_parked(unsigned spins)
 {
@@ -732,16 +530,11 @@ void kprintf_flush_parked(unsigned spins)
     kprintf_unlock();
 }
 
-/* kprintf_bounded — kprintf() that cannot block behind a wedged console owner.
- * If the kprintf lock is not won within "spins" attempts, the formatted line is
- * parked in this CPU's crash buffer and written out under the lock by this
- * CPU's next kprintf()/kprintf_raw()/kprintf_bounded() (bounded by
- * CRASH_BUF_SIZE; overflow is dropped). The caller runs with interrupts
- * disabled (timer-trap context), so nothing on this CPU can touch the buffer
- * meanwhile. Parameters:
- *   spins : lock acquisition attempts before parking the line.
- *   fmt   : printf-style format string, followed by its arguments.
- * Return value: number of characters formatted.
+/* kprintf() that cannot block behind a wedged console owner: if the lock is not
+ * won in "spins" attempts the line is parked in this CPU's crash row (overflow
+ * dropped) and written by this CPU's next locked print. The caller runs with
+ * interrupts off (timer-trap context), so nothing else on this CPU touches the
+ * row meanwhile.
  */
 int kprintf_bounded(unsigned spins, const char *fmt, ...)
 {
@@ -754,25 +547,16 @@ int kprintf_bounded(unsigned spins, const char *fmt, ...)
     len = kvsnprintf(buffer, sizeof buffer, fmt, ap);
     va_end(ap);
 
-    if (crash_mode_active[cpu] || !kprintf_trylock_bounded(spins))
+    if (!kprintf_try_emit(spins, buffer, len))
         crash_buf_append(cpu, buffer, len);
-    else
-        kprintf_emit_locked(buffer, len);
     return (int) len;
 }
 
-/* kprintf_emergency — kprintf_bounded() for a line that must reach the console
- * even if the lock owner never lets go (a hart wedged mid-print). With the lock
- * won in "spins" attempts it is an ordinary locked print. Otherwise the line
- * goes straight to the console in one SBI write, with a leading newline so it
- * does not continue the owner's half-written line and a "[cpu] " prefix,
- * without the lock, the parked buffer, or any shared console state (at_bol is
- * the lock owner's to update, so it is left alone): it can interleave with, but
- * not corrupt, what the owner prints, and does not allocate. Same context rules
- * as kprintf_bounded(). Parameters:
- *   spins : lock acquisition attempts before the lock-free write.
- *   fmt   : printf-style format string, followed by its arguments.
- * Return value: number of characters formatted.
+/* kprintf_bounded() for a line that must get out even if the lock owner is
+ * wedged mid-print. Failing the lock, the line goes out in one lock-free SBI
+ * write with a leading newline and "[cpu] " prefix, touching no shared console
+ * state (at_bol is the owner's): it can interleave with, not corrupt, the
+ * owner's output. Same context rules as kprintf_bounded().
  */
 int kprintf_emergency(unsigned spins, const char *fmt, ...)
 {
@@ -786,10 +570,8 @@ int kprintf_emergency(unsigned spins, const char *fmt, ...)
     len = kvsnprintf(buffer, sizeof buffer, fmt, ap);
     va_end(ap);
 
-    if (!crash_mode_active[cpu] && kprintf_trylock_bounded(spins)) {
-        kprintf_emit_locked(buffer, len);
+    if (kprintf_try_emit(spins, buffer, len))
         return (int) len;
-    }
     out[n++] = '\n';
     if (cpunum_ready && num_processors > 1) {
         out[n++] = '[';
@@ -806,12 +588,9 @@ int kprintf_emergency(unsigned spins, const char *fmt, ...)
 #endif /* CONFIG_STALL_DETECTOR */
 
 #ifdef CONFIG_DEBUG_INJECT
-/* kprintf_inject_hold — hold the console lock for "ms" milliseconds with
- * interrupts off, then release it: the stalled-lock-owner fixture for
- * kprintf_emergency(). Runs in the IPI_DEBUG_SPIN handler (trap context, SIE
- * already off). The two "inject: console lock" lines bracket the hold, so a
- * host check can tell a report printed during it from one parked until after
- * it. A debug injection only; other harts that print meanwhile wait.
+/* Stalled-lock-owner fixture for kprintf_emergency(): hold the console lock
+ * "ms" milliseconds from the IPI_DEBUG_SPIN handler. The two "inject: console
+ * lock" lines bracket the hold for the host check.
  */
 void kprintf_inject_hold(unsigned ms)
 {
@@ -826,33 +605,13 @@ void kprintf_inject_hold(unsigned ms)
 }
 #endif /* CONFIG_DEBUG_INJECT */
 
-/* kprintf_raw — output a pre-formatted buffer under kprintf's lock. Used by
- * ksys_dbgprint to avoid format-string parsing overhead.
- */
+/* Output a pre-formatted buffer (ksys_dbgprint). */
 void kprintf_raw(const char *buf, size_t len)
 {
-    unsigned cpu = get_cpunum();
-    if (crash_mode_active[cpu]) {
-        crash_buf_append(cpu, buf, len);
-        return;
-    }
-
-    kprintf_lock();
-    kprintf_flush_deferred(cpu);
-    emit_prefix();
-    con_write(buf, len);
-    update_bol(buf, len);
-#ifdef CONFIG_STALL_DETECTOR
-    kprintf_seq++;
-#endif
-    kprintf_unlock();
+    kprintf_emit(buf, len, true);
 }
 
-/* Format into a caller-supplied buffer (1000-byte cap). Parameters:
- *   buffer : destination buffer.
- *   fmt    : printf-style format string, followed by its arguments.
- * Return value: number of characters written.
- */
+/* Capped at 1000 bytes. */
 int ksprintf(char *buffer, const char *fmt, ...)
 {
     va_list ap;
@@ -864,12 +623,6 @@ int ksprintf(char *buffer, const char *fmt, ...)
     return len;
 }
 
-/* Format into a caller-supplied buffer with an explicit size bound. Parameters:
- *   buffer : destination buffer.
- *   len    : buffer size in bytes.
- *   fmt    : printf-style format string, followed by its arguments.
- * Return value: number of characters written.
- */
 int ksnprintf(char *buffer, size_t len, const char *fmt, ...)
 {
     va_list ap;
@@ -882,9 +635,7 @@ int ksnprintf(char *buffer, size_t len, const char *fmt, ...)
 }
 
 
-/* crash_mark_entered — set this CPU's crash mode flag and record it in
- * crash_entered_mask, before it signals a sibling or joins the rendezvous.
- */
+/* Called before this CPU signals a sibling or joins the rendezvous. */
 static void crash_mark_entered(unsigned cpu)
 {
     __atomic_store_n(&crash_mode_active[cpu], 1, __ATOMIC_RELEASE);
@@ -892,14 +643,8 @@ static void crash_mark_entered(unsigned cpu)
                              memory_order_release);
 }
 
-/* crash_enter_self — set THIS CPU's crash-mode flag and broadcast IPI_CRASH to
- * every sibling. Internal helper used by both crash_recursive_check
- * (no-recursive path) and kprintf_crash_mode_on (entry from crash_halt).
- * Atomic-flag-then-broadcast in one place closes the race window where a
- * sibling could see this CPU's flag as 0 between the recursive check and the
- * broadcast.
- *
- * Idempotent: re-entry just returns without re-broadcasting.
+/* Set this CPU's crash flag, then broadcast IPI_CRASH. Flag before broadcast,
+ * so no sibling sees the flag still 0 after the IPI. Idempotent.
  */
 static void crash_enter_self(void)
 {
@@ -929,34 +674,17 @@ static void crash_enter_self(void)
                                                 memory_order_acquire))
         set = mine;
 
-    /* Broadcast quiesce IPI to every sibling. Each peer's IPI handler calls
-     * crash_quiesce_self(), which appends a brief snapshot to its own per-CPU
-     * buffer and joins the rendezvous — the printer then dumps every CPU's
-     * buffer in CPU-id order.
-     */
+    /* Each peer runs crash_quiesce_self() from its IPI handler. */
     for (unsigned cpu = 0; cpu < num_processors; cpu++) {
         if (cpu != me && cpu_in_mask(set, cpu))
             send_ipi(cpu, IPI_CRASH);
     }
 }
 
-/* crash_recursive_check — re-entry guard for the S-mode crash dump.
- *
- * Call once at the very top of any large diagnostic block — BEFORE the
- * diagnostic torrent of kprintfs and BEFORE kprintf_crash_mode_on.
- *
- * Two paths:
- *   - Recursive trap: this CPU's crash-mode flag is already set →
- *     append a one-line marker (the inner trap's scause/sepc/stval —
- *     enough to identify it) and dive straight into crash_rendezvous,
- *     so the outer's accumulated diagnostic still gets dumped by the
- *     rendezvous printer with the marker tucked in.  Never returns.
- *
- *   - First entry on this CPU: set the flag + broadcast IPI_CRASH to
- *     every sibling RIGHT NOW (closing the race window where a peer
- *     could see flag=0 between this check and a later set).  Then
- *     return to the caller, which proceeds with the diagnostic.  The
- *     subsequent kprintf_crash_mode_on() call is a no-op.
+/* Re-entry guard, called at the top of a crash diagnostic block. A recursive
+ * trap appends a one-line marker and joins the rendezvous, so the outer dump
+ * still prints (never returns). A first entry enters crash mode now and
+ * returns; the later kprintf_crash_mode_on() is then a no-op.
  */
 void crash_recursive_check(unsigned long scause,
                            unsigned long sepc,
@@ -973,35 +701,17 @@ void crash_recursive_check(unsigned long scause,
     crash_enter_self();
 }
 
-/* kprintf_crash_mode_on — flip THIS CPU into per-CPU buffered mode AND
- * broadcast IPI_CRASH to every sibling. Idempotent — re-entry returns without
- * re-broadcasting. Without the broadcast, sibling CPUs keep running user
- * threads, hit related broken state, fault, and can trip a thread_destroy →
- * intrevent_flush self-deadlock.
+/* The broadcast matters: siblings left running hit the same broken state and
+ * can trip a thread_destroy -> intrevent_flush self-deadlock.
  */
 void kprintf_crash_mode_on(void)
 {
     crash_enter_self();
 }
 
-/* crash_quiesce_self — IPI_CRASH handler entry point.
- *
- * Called from the riscv ipi_handler when a sibling CPU is crashing and
- * broadcast IPI_CRASH to us. We:
- *   1. Note we've been quiesced (set our per-CPU crash_mode flag —
- *      kprintfs from now on go to our per-CPU buffer, not the
- *      console).  Skip the IPI re-broadcast that
- *      kprintf_crash_mode_on() would otherwise do (set the flag
- *      directly).
- *   2. Snapshot a brief identity line into our buffer: where we
- *      were when the IPI hit (sepc), and what thread was current.
- *   3. Join the rendezvous and halt.  The printer (whichever CPU
- *      wins the cmpxchg in crash_rendezvous) dumps every per-CPU
- *      buffer in order.
- *
- * If we are ourselves already in a crash dump (e.g. two CPUs crashed
- * near-simultaneously and IPI'd each other), just join the rendezvous directly
- * — our buffer already has our own dump.
+/* IPI_CRASH handler: enter crash mode without re-broadcasting, record where
+ * this CPU was and what ran, then join the rendezvous. A CPU already crashing
+ * itself joins directly; its row holds its own dump.
  */
 void crash_quiesce_self(void)
 {
@@ -1013,24 +723,18 @@ void crash_quiesce_self(void)
     }
     crash_mark_entered(cpu);
 
-    /* Brief identity snapshot. sepc CSR still holds the PC at IPI entry — we
-     * haven't touched it. The active thread, if any, was the dispatched thread
-     * on this CPU.
-     */
-    {
-        unsigned long pc = (unsigned long) r_sepc();
-        kprintf("\n*** cpu %u quiesced by sibling crash IPI ***\n", cpu);
-        kprintf("  sepc at IPI = 0x%lx\n", pc);
+    /* sepc still holds the PC at IPI entry. */
+    unsigned long pc = (unsigned long) r_sepc();
+    kprintf("\n*** cpu %u quiesced by sibling crash IPI ***\n", cpu);
+    kprintf("  sepc at IPI = 0x%lx\n", pc);
 
-        thread_t *act = get_active_thread(cpu);
-        if (act) {
-            kprintf("  current thread: tid=%d pid=%d state=%d flags=0x%x\n",
-                    (int) act->tid, act->process ? (int) act->process->pid : -1,
-                    (int) act->state, (unsigned) act->flags);
-        } else {
-            kprintf("  current thread: <none>\n");
-        }
-    }
+    thread_t *act = get_active_thread(cpu);
+    if (act)
+        kprintf("  current thread: tid=%d pid=%d state=%d flags=0x%x\n",
+                (int) act->tid, act->process ? (int) act->process->pid : -1,
+                (int) act->state, (unsigned) act->flags);
+    else
+        kprintf("  current thread: <none>\n");
 
     crash_rendezvous();
     /* NOTREACHED */
@@ -1051,19 +755,22 @@ static uint64_t crash_participants(void)
            atomic_load_explicit(&crash_entered_mask, memory_order_acquire);
 }
 
-/* con_write() and crash_buf_append() for a string literal (literals only): the
- * compiler counts the length, so editing the string cannot leave it wrong.
- */
+/* String literals only. */
 #define CON_PUTS(s) con_write((s), sizeof(s) - 1)
 #define CRASH_BUF_PUTS(cpu, s) crash_buf_append((cpu), (s), sizeof(s) - 1)
 
-/* Write a decimal number to the console. */
+/* Decimal without the full formatter. */
 static void crash_put_uint(unsigned v)
 {
-    char dec[16];
-    int dlen = (int) kvsnprintf_unsigned(dec, sizeof dec, v);
+    char dec[10]; /* UINT_MAX has 10 digits */
+    size_t i = sizeof dec;
 
-    con_write(dec, (size_t) dlen);
+    for (; i > 0; v /= 10) {
+        dec[--i] = (char) ('0' + v % 10);
+        if (v < 10)
+            break;
+    }
+    con_write(dec + i, sizeof dec - i);
 }
 
 /* How long a crashing CPU waits for the other participants, and the iteration
@@ -1072,56 +779,28 @@ static void crash_put_uint(unsigned v)
 #define CRASH_RENDEZVOUS_MS 1000
 #define CRASH_RENDEZVOUS_MAX_SPINS 500000000UL
 
-/* crash_rendezvous — join the SMP crash rendezvous, then halt.
- *
- * Called once this CPU has finished accumulating its diagnostic into its
- * per-CPU crash_buf. Protocol:
- *
- *   1. set this CPU's bit in crash_arrived_mask — announce arrival.
- *   2. Spin so siblings still finishing their dumps catch up (bounded by
- *      this hart's time counter and an iteration cap, with no dependency
- *      on the timer subsystem, which itself may be broken at crash time).
- *   3. cmpxchg(crash_printer_picked, 0 -> 1).  Whoever wins is the
- *      printer; the rest just halt.  Their bytes still get printed —
- *      the printer walks every CPU's buffer.
- *   4. Printer: emit a header, then for each CPU with a non-empty
- *      buffer emit "--- cpu N (M bytes) ---" + the bytes.  Output
- *      goes through con_write (lock-free), so the rendezvous
- *      serialization is the only thing keeping the channel single-
- *      writer — which is exactly what we want.
- *   5. cpu_halt — never returns.
- *
- * Failure-tolerance:
- *   - A CPU that never arrives: the arrival count never reaches
- *     crash_participants(), but the bounded spin still expires; this CPU
- *     then becomes the printer of the buffers that are filled.
- *     Diagnostic still prints.
- *   - Every participant arrives: the spin exits early; first CPU to win
- *     the printer cmpxchg dumps for everyone.
- *   - One CPU is wedged and never reaches the rendezvous: its buffer
- *     is empty (used == 0) and the printer skips it.  The other CPUs'
- *     dumps still print.
+/* Join the crash rendezvous and halt. Announce arrival, wait (bounded by this
+ * hart's own counter and an iteration cap, not the timer subsystem, which may
+ * be broken) for the other participants, then the winner of
+ * crash_printer_picked prints every non-empty row through con_write; the
+ * rendezvous alone keeps the console single-writer. A CPU that never arrives
+ * only costs the wait; its empty row is skipped.
  */
 void crash_rendezvous(void)
 {
     uint64_t set, arrived;
 
-    /* Every caller has already marked this CPU entered (crash_enter_self,
-     * crash_quiesce_self or kprintf_crash_mode_on), so the participant set
+    /* Every caller has already marked this CPU entered, so the participant set
      * below includes it.
      */
     atomic_fetch_or_explicit(&crash_arrived_mask, 1ULL << get_cpunum(),
                              memory_order_acq_rel);
 
-    /* Bounded spin — long enough that any sibling crashing in the same window
-     * will reach this rendezvous. A lone crasher is its whole participant set
-     * and does not wait at all. The bound is CRASH_RENDEZVOUS_MS of this hart's
-     * own time counter and at least 50M iterations: an iteration count alone is
-     * tens of milliseconds, which a sibling whose virtual CPU the host has
-     * descheduled can miss, and its dump is then printed as absent. The hard
-     * iteration cap ends the wait when the counter does not advance. When the
-     * clock rate is not known yet the time bound is zero, and the wait is the
-     * 50M iterations alone.
+    /* A lone crasher does not wait. Otherwise at least 50M iterations and
+     * CRASH_RENDEZVOUS_MS of this hart's counter: iterations alone are tens of
+     * milliseconds, which a sibling on a descheduled host vCPU can miss. The
+     * iteration cap ends the wait if the counter does not advance; with the
+     * clock rate unknown the time bound is zero.
      */
     uint64_t cps = qtimeptr ? qtimeptr->cycles_per_sec : 0;
     uint64_t wait = cps / 1000 * CRASH_RENDEZVOUS_MS;
@@ -1142,13 +821,7 @@ void crash_rendezvous(void)
 
     if (atomic_exchange_explicit(&crash_printer_picked, 1,
                                  memory_order_acquire) == 0) {
-        /* Emit the per-CPU header pieces character-by-character via print_char
-         * (which is what con_write does) — but compose the header inline rather
-         * than via ksnprintf, so a stray IRQ on another (supposedly halted) CPU
-         * that wakes from its wfi and touches the console can't race against a
-         * single ksnprintf sprintf-then-write sequence. Each con_write call
-         * emits a short fixed string atomically from this CPU's perspective.
-         */
+        /* Headers are composed from fixed pieces, not ksnprintf. */
         CON_PUTS("\r\n=== CRASH DUMP ===\r\n");
 
         /* Walk every row, not num_processors: that is still 0 while startup
@@ -1160,7 +833,6 @@ void crash_rendezvous(void)
             if (u == 0)
                 continue;
 
-            /* "--- cpu N (M bytes) ---\r\n" composed inline */
             CON_PUTS("\r\n--- cpu ");
             crash_put_uint(cpu);
             CON_PUTS(" (");
@@ -1169,7 +841,6 @@ void crash_rendezvous(void)
 
             con_write(crash_buf[cpu], u);
         }
-        /* How many CPUs this wait was for, and how many had arrived */
         CON_PUTS("\r\ncrash rendezvous: ");
         crash_put_uint(popcount64(arrived & set));
         CON_PUTS(" arrived, ");
@@ -1180,20 +851,11 @@ void crash_rendezvous(void)
     cpu_halt();
 }
 
-/* Print a final diagnostic message and halt the system.
- *
- * Enters per-CPU crash mode, appends the formatted message and the tracelogger
- * ring dump to this CPU's crash buffer, then joins the SMP crash rendezvous
- * (which dumps every CPU's buffer and halts). Never returns. Parameters:
- *   fmt : printf-style format string (may be NULL), then its arguments.
+/* Append the message (fmt may be NULL) and the trace ring to this CPU's crash
+ * row, then join the rendezvous. Never returns.
  */
 void crash_halt(const char *fmt, ...)
 {
-    /* Enter crash mode: subsequent kprintf calls on this CPU append to the
-     * per-CPU staging buffer instead of going to the console. Idempotent — the
-     * trap-handler diagnostic block may already have flipped us into crash mode
-     * before reaching here.
-     */
     kprintf_crash_mode_on();
 
     if (fmt) {
@@ -1209,10 +871,8 @@ void crash_halt(const char *fmt, ...)
         CRASH_BUF_PUTS(get_cpunum(), "CRASH (no message)\r\n");
     }
 
-    /* Dump the tracelogger ring buffer. Mirrors the trap-handler crash path —
-     * without this, direct crash() calls from kernel invariant checks
-     * (pril_validate, etc.) lose the recent trace context that's critical for
-     * diagnosing SMP races.
+    /* As the trap-handler crash path does, so invariant-check crashes keep the
+     * recent trace context.
      */
     {
         extern void tr_dump_to_console(void);

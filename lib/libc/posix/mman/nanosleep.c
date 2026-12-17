@@ -21,17 +21,19 @@ int nanosleep(const struct timespec *rqtp, struct timespec *rmtp)
         errno = EINVAL;
         return -1;
     }
-    t = (uint64_t) rqtp->tv_sec * 1000000000ULL + (uint64_t) rqtp->tv_nsec;
+    t = __rtmux_timespec2nsec(rqtp);
     __libc_wait_enter(&w);
     r = __timer_timeout_r(CLOCK_REALTIME, RTMUX_TIMEOUT_NANOSLEEP, NULL, &t,
                           rmtp ? &otime : NULL);
     __libc_wait_exit(&w);
     if (r != EOK) {
         r = r < 0 ? -r : r;
-        if (rmtp) {
-            rmtp->tv_sec = (time_t) (otime / 1000000000ULL);
-            rmtp->tv_nsec = (long) (otime % 1000000000ULL);
-        }
+
+        /* Only an interrupted sleep has a remainder: a failure before the wait
+         * leaves otime unwritten.
+         */
+        if (rmtp && r == EINTR)
+            __rtmux_nsec2timespec(rmtp, otime);
         errno = r;
         return -1;
     }
@@ -52,15 +54,18 @@ int clock_nanosleep(clockid_t clock_id,
         rqtp->tv_sec < 0)
         return EINVAL;
 
-    timeout = timespec2nsec(rqtp);
+    timeout = __rtmux_timespec2nsec(rqtp);
     __libc_wait_enter(&w);
     ret = __timer_timeout_r(clock_id, flags | RTMUX_TIMEOUT_NANOSLEEP, NULL,
                             &timeout, rmtp ? &remaining : NULL);
     __libc_wait_exit(&w);
     if (ret == EOK)
         return 0;
+    ret = ret < 0 ? -ret : ret;
 
-    if (rmtp && !(flags & TIMER_ABSTIME))
+    /* As for nanosleep(): only an interrupted relative sleep has a remainder.
+     */
+    if (rmtp && ret == EINTR && !(flags & TIMER_ABSTIME))
         __rtmux_nsec2timespec(rmtp, remaining);
-    return ret < 0 ? -ret : ret;
+    return ret;
 }

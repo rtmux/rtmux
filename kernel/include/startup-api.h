@@ -23,20 +23,7 @@
 /* This function is called at the start of startup_entry() */
 void board_init(void);
 
-/* If set_print_char() is called early, many interesting early messages will be
- * seen on the console.
- */
-void set_print_char(void (*)(int));
-
-void select_debug(const struct debug_device *dev, unsigned size);
-void arch_init_debug(void);
-
-/* These are board specific routines that need to be implemented. There may be
- * more syspage sections that need to be implemented for a particular CPU. Check
- * the appropriate cpu-startup.h. There may be default implementations of these
- * routines in the startup library that* will work for a particular board, or
- * set of boards.
- */
+/* Board-specific routines (see cpu-startup.h for CPU-specific sections) */
 void init_raminfo(void);
 void init_intrinfo(void);
 void init_clocks(void);
@@ -80,9 +67,6 @@ paddr_t strtopaddr(const char *nptr, char **endptr, int base);
 /* FDT routines */
 void parse_fdt(size_t *fdt_size);
 
-struct qtime_entry *alloc_qtime(void);
-struct tm *_gmtime(const time_t *timer, struct tm *tmbuf);
-
 /* Memory management */
 void *ws_alloc(size_t);
 paddr_t boot_in_use_end(void);
@@ -117,8 +101,6 @@ int find_typed_string(int type_index);
 int del_typed_string(int type_index);
 unsigned add_typed_string(int type_index, const char *name);
 unsigned add_string(const char *name);
-
-struct intrinfo_entry *add_interrupt(const struct startup_intrinfo *);
 
 #define HWI_TAG_INFO(type) \
     HWI_TAG_NAME_##type, sizeof(struct hwi_##type), HWI_TAG_ALIGN_##type
@@ -168,11 +150,6 @@ unsigned as_find_containing(unsigned off,
 
 extern struct local_syspage lsp;
 
-static inline ptrdiff_t as_info2off(const struct asinfo_entry *as)
-{
-    return as - lsp.asinfo.p;
-}
-
 static inline struct asinfo_entry *as_off2info(unsigned off)
 {
     return (struct asinfo_entry *) ((uintptr_t) lsp.asinfo.p + off);
@@ -205,12 +182,9 @@ extern const uint8_t _start[], _end[];
 extern void *fdt_addr;
 extern size_t fdt_size;
 
-/* FDT /reserved-memory ranges marked no-map (set by board.c). They are kept out
- * of the allocator like every reservation, and init_mmu() also leaves them out
- * of the kernel's RAM mappings. More than FDT_NOMAP_MAX is a boot crash, not a
- * silent mapping. Each one also takes an avoid_ram() entry, and every
- * reservation shares that list (MAX_AVOID_LIST_SIZE in kernel/startup/ram.c),
- * so a tree with many other reservations can hit that limit first.
+/* FDT no-map /reserved-memory ranges (board.c), also left out of the kernel's
+ * RAM mappings. More than FDT_NOMAP_MAX crashes boot; each also takes an
+ * avoid_ram() entry (MAX_AVOID_LIST_SIZE, shared by every reservation).
  */
 #define FDT_NOMAP_MAX 64
 
@@ -230,9 +204,7 @@ extern void (*fdt_handle_property_cb)(const char *,
                                       void *,
                                       const unsigned);
 
-/* PCIe controller info captured from FDT. Populated by board.c, consumed by
- * init-asinfo.c.
- */
+/* PCIe controller info from FDT (board.c, for init-asinfo.c) */
 #define MAX_PCI_WINDOWS 8
 
 struct pci_fdt_window {
@@ -249,11 +221,8 @@ struct pci_fdt_info {
     unsigned num_windows;
     struct pci_fdt_window windows[MAX_PCI_WINDOWS];
     uint32_t irq_base; /* PLIC IRQ for INTA */
-    /* DesignWare PCIe controller-specific (FU740 / Unmatched). dbi_base is the
-     * DBI register window (contains iATU + MSI controller regs); msi_irq is the
-     * PLIC IRQ the MSI controller asserts when any vector fires. Both zero when
-     * the platform doesn't expose a DW controller (e.g. QEMU virt's generic
-     * ECAM).
+    /* DesignWare controller only (FU740), else zero: DBI window (iATU + MSI
+     * regs) and the MSI aggregate IRQ.
      */
     paddr_t dbi_base;
     size_t dbi_size;

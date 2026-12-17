@@ -13,9 +13,10 @@
  * See servers/roottask/include/root-process.h for the rationale.
  */
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
-#include <stdlib.h> /* free() — for tmp->debug_name on fini */
+#include <stdlib.h> /* free() — for tmp->debug_name */
 #include "externs.h"
 #include "root-process.h"
 
@@ -33,6 +34,64 @@ root_process_t root_process[ROOT_PROCESS_MAX];
  * init and leaves a live process whose roottask tag is 0.
  */
 static pthread_mutex_t slot_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Guards every root_process[].debug_name pointer; a leaf lock (nothing else is
+ * taken while it is held).
+ */
+static pthread_mutex_t name_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void root_proc_name_set(root_process_t *tmp, char *name)
+{
+    char *old;
+
+    pthread_mutex_lock(&name_lock);
+    old = tmp->debug_name;
+    tmp->debug_name = name;
+    pthread_mutex_unlock(&name_lock);
+    free(old);
+}
+
+void root_proc_name_move(root_process_t *dst, root_process_t *src)
+{
+    char *old;
+
+    pthread_mutex_lock(&name_lock);
+    old = dst->debug_name;
+    dst->debug_name = src->debug_name;
+    src->debug_name = NULL;
+    pthread_mutex_unlock(&name_lock);
+    free(old);
+}
+
+char *root_proc_name_dup(pid_t pid)
+{
+    root_process_t *tmp = root_proc(pid);
+    char *copy = NULL;
+
+    pthread_mutex_lock(&name_lock);
+    if (tmp->debug_name)
+        copy = strdup(tmp->debug_name);
+    pthread_mutex_unlock(&name_lock);
+    return copy;
+}
+
+bool root_proc_name_copy(pid_t pid, char *buf, size_t size)
+{
+    root_process_t *tmp = root_proc(pid);
+    bool named;
+
+    pthread_mutex_lock(&name_lock);
+    named = tmp->debug_name != NULL;
+    if (named && size > 0) {
+        const char *nul = memchr(tmp->debug_name, '\0', size - 1);
+        size_t n = nul ? (size_t) (nul - tmp->debug_name) : size - 1;
+
+        memcpy(buf, tmp->debug_name, n);
+        buf[n] = '\0';
+    }
+    pthread_mutex_unlock(&name_lock);
+    return named;
+}
 
 /* Zero a slot whose tag the caller has already cleared (proc_slot_tag, the one
  * way the tag changes), from parent_pid on: what lies before it is the tag and
@@ -52,7 +111,7 @@ static void root_process_clear(root_process_t *tmp)
 static session_t *root_process_release(root_process_t *tmp)
 {
     session_t *sep = tmp->session;
-    free(tmp->debug_name);
+    root_proc_name_set(tmp, NULL);
     proc_pgrp_reap(tmp->pid);
     memcap_process_fini(tmp);
     proc_slot_tag(tmp, 0);

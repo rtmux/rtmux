@@ -676,64 +676,72 @@ int pci_free_resource(struct BaseRegister *BaseReg,
     return PCI_SUCCESS;
 }
 
-/* Request an IRQ from the I/O service. Step through list for cnt items until an
- * IRQ can be allocated.
+/* Request an IRQ from the I/O service. The cnt candidates are claimed in
+ * batches of up to IRQ_CLAIM_BATCH; each batch is one HWRES_FLAG_LIST group, so
+ * the resource manager picks one IRQ from it. When a later batch fails, the
+ * IRQs the earlier batches claimed are released again.
  */
+
+#define IRQ_CLAIM_BATCH 16
+
+static void release_irq_batches(hwres_claim_t *rreq, int claimed)
+{
+    for (int i = 0; i < claimed; i += IRQ_CLAIM_BATCH) {
+        hwres_claim_t one = rreq[i];
+
+        one.flags &= ~(unsigned) HWRES_FLAG_LIST;
+        (void) hwres_release(&one, 1);
+    }
+}
 
 uint32_t pci_alloc_irq(uint32_t *list, int cnt, uint8_t bus, int msi)
 {
-    hwres_claim_t *rreq, *req1, *req2;
-    int i, j;
+    hwres_claim_t *rreq, *req;
+    int done, i, j;
     uint32_t irq;
 
     DEBUGFUNC();
-    if (!cnt)
+    (void) bus;
+    if (cnt <= 0)
         return 0;
 
     if (!(rreq = calloc((size_t) cnt, sizeof(hwres_claim_t)))) {
         return 0;
     }
-    j = (cnt > 16) ? 16 : cnt;
-    req1 = req2 = rreq;
-    while (1) {
-        for (i = 0; i < j; i++, req1++) {
-            req1->length = 1;
-            req1->start = *list;
-            req1->end = *list;
-            req1->flags = HWRES_IRQ | HWRES_FLAG_RANGE |
-                          (cnt == 1 ? HWRES_FLAG_SHARE : 0);
-            if (j && i < j - 1)
-                req1->flags |= HWRES_FLAG_LIST;
+    for (done = 0; done < cnt; done += j) {
+        j = (cnt - done > IRQ_CLAIM_BATCH) ? IRQ_CLAIM_BATCH : cnt - done;
+        req = &rreq[done];
+        for (i = 0; i < j; i++) {
+            req[i].length = 1;
+            req[i].start = *list;
+            req[i].end = *list;
+            req[i].flags = HWRES_IRQ | HWRES_FLAG_RANGE |
+                           (cnt == 1 ? HWRES_FLAG_SHARE : 0);
+            if (i < j - 1)
+                req[i].flags |= HWRES_FLAG_LIST;
             list += (msi > 0) ? 2 : 1;
         }
 
-        if (hwres_claim(req2, (unsigned) j) != -1) {
-            if (verbose > 2)
-                pci_slogf(_SLOGC_PCI, _SLOG_INFO,
-                          "Alloc IRQ 0x%llx - Flags 0x%x", req2->start,
-                          req2->flags);
-            if (cnt > 16) {
-                cnt -= 16;
-                req2 += j;
-                j = cnt;
-                continue;
+        if (hwres_claim(req, (unsigned) j) == -1) {
+            if (verbose > 2) {
+                pci_slogf(_SLOGC_PCI, _SLOG_ERROR,
+                          "%s: IRQ Failed Start 0x%llx - End 0x%llx - "
+                          "Flags 0x%x",
+                          __FUNCTION__, req->start, req->end, req->flags);
+                pci_slogf(_SLOGC_PCI, _SLOG_ERROR, "%s: %s", __FUNCTION__,
+                          strerror(errno));
             }
-            irq = (uint32_t) rreq->start;
+            release_irq_batches(rreq, done);
             free(rreq);
-            return irq;
-        } else
-            break;
+            return 0;
+        }
+        if (verbose > 2)
+            pci_slogf(_SLOGC_PCI, _SLOG_INFO, "Alloc IRQ 0x%llx - Flags 0x%x",
+                      req->start, req->flags);
     }
-
-    if (verbose > 2) {
-        pci_slogf(_SLOGC_PCI, _SLOG_ERROR,
-                  "%s: IRQ Failed Start 0x%llx - End 0x%llx - Flags 0x%x",
-                  __FUNCTION__, req2->start, req2->end, req2->flags);
-        pci_slogf(_SLOGC_PCI, _SLOG_ERROR, "%s: %s", __FUNCTION__,
-                  strerror(errno));
-    }
+    irq = (uint32_t) rreq->start;
     free(rreq);
-    return 0;
+    return irq;
 }
 
 /* Return an IRQ to the I/O service. */

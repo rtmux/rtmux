@@ -29,9 +29,7 @@ int reply_client_claim(thread_t *act,
                        channel_t **chpp);
 void msg_claim_release(channel_t *chp, thread_t *peer);
 
-/* Send and receive claims (fastmsg.c): give one up with a rematch, and match
- * after publishing an endpoint on a channel queue.
- */
+/* Send and receive claims (fastmsg.c). */
 void msg_claim_abandon(channel_t *chp, thread_t *peer);
 void msg_channel_match(channel_t *chp);
 
@@ -52,15 +50,11 @@ void msg_request_answered(thread_t *replier,
                           const thread_t *client,
                           const connect_t *cop);
 
-/* A notification forwarded over the remote IPC service (remote_ipc_notify)
- * waits in its sending thread (STATE_NET_SEND, then STATE_NET_REPLY) and lends
- * the server that takes it the notification's priority, kept at the head of its
- * buffer, as a local notification lends its own. It lends the same priority
- * while queued, in delivery order by its sending thread's priority.
- *
- * Return it, or 0 for any other client, which lends its own. Read it while the
- * request is still the client's (under the lock that hands it over): once the
- * wait can end, the buffer is the client's next call's.
+/* A notification forwarded by remote_ipc_notify waits in its sending thread
+ * (STATE_NET_SEND, then STATE_NET_REPLY) and lends the priority kept at the
+ * head of its buffer; return it, or 0 for any other client, which lends its
+ * own. Read it under the lock that hands the request over: once the wait can
+ * end, the buffer belongs to the client's next call.
  */
 static inline unsigned msg_client_notify_prio(const thread_t *client)
 {
@@ -74,10 +68,9 @@ static inline unsigned msg_client_notify_prio(const thread_t *client)
 }
 
 /* Called after publishing the new client and dropping the channel/connection
- * lock. Each caller applies the critical-thread policy for its receive path.
- * notify_prio is msg_client_notify_prio(client), read under that lock; any
- * other client's priority is read here, after the publication, so a REPLY
- * propagation that raced it fails against the generation this lend starts.
+ * lock. A non-notification client's priority is read here, after publication,
+ * so a REPLY propagation that raced it fails against the generation this lend
+ * starts.
  */
 static inline void reply_client_priority(thread_t *server,
                                          thread_t *client,

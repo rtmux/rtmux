@@ -390,7 +390,6 @@ int vm_tymem_open(const char *name,
                   pid_t creator_pid)
 {
     path_object_t *obp;
-    size_t name_len;
     int r;
     memclass_attr_t dummy_attr;
 
@@ -405,12 +404,9 @@ int vm_tymem_open(const char *name,
     if (!obp)
         goto fail1;
 
-    name_len = strlen(name) + 1;
-    obp->tymem.name = _smalloc(name_len);
-    if (!obp->tymem.name) {
+    obp->tymem.name = strdup(name);
+    if (!obp->tymem.name)
         goto fail2;
-    }
-    memcpy(obp->tymem.name, name, name_len);
     r = multi_restrict_create(name, obp, &dummy_attr);
     if (r != EOK)
         goto fail2;

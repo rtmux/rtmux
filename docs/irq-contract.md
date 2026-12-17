@@ -66,8 +66,8 @@ Audited drivers:
 | Driver | State initialized before source can fire | First unmask rule | Shared queue rule |
 | --- | --- | --- | --- |
 | `userland/dev-nvme/nvme-ist.c` | Admin/I/O CQ rings, per-queue gates, controller vector, and IST attach sentinel are initialized in `nvme_ist_start()` before client service switches to interrupt mode. | No initial unmask; the IST waits, drains both CQs until quiet, then unmasks. | One outstanding command at a time; submitter and IST synchronize with each gate mutex/condvar, which also guards the CQ head and phase. A submitter whose wait times out looks at the CQ once itself; once the controller has failed the IST takes no more completions, and detaches if it wakes again. |
-| `userland/dev-serial-8250/main.c` | UART MMIO, RX buffer, I/O-service dispatch, side-channel connection, and notification handler are ready before the IST starts. | IST drains RX once after attach and before first unmask. | IST-only RX producer, dispatch-thread consumer through `serial-rxbuf`; notification wakes the consumer. |
-| `userland/dev-serial-sifive/main.c` | UART MMIO, RX buffer, I/O-service dispatch, side-channel connection, and notification handler are ready before the IST starts. | IST drains RX once after attach and before first unmask. | IST-only RX producer, dispatch-thread consumer through `serial-rxbuf`; notification wakes the consumer. |
+| `userland/dev-serial-8250/main.c` | UART MMIO, RX buffer, I/O-service dispatch, side-channel connection, and notification handler are ready before the IST starts. | The shared IST (`serial_ist()` in `userland/dev-serial-common/serial-driver.h`) drains RX once after attach and before first unmask. | IST-only RX producer, dispatch-thread consumer through `serial-rxbuf`; notification wakes the consumer. |
+| `userland/dev-serial-sifive/main.c` | UART MMIO, RX buffer, I/O-service dispatch, side-channel connection, and notification handler are ready before the IST starts. | The shared IST (`serial_ist()` in `userland/dev-serial-common/serial-driver.h`) drains RX once after attach and before first unmask. | IST-only RX producer, dispatch-thread consumer through `serial-rxbuf`; notification wakes the consumer. |
 | `servers/pci/dwmsi.c` | DBI mapping, target PA, MSI address registers, status clear, mask, and enable registers are programmed before the demux IST starts. | No initial unmask; the demux IST waits, drains/acks all pending MSI bits, then unmasks. | Single demux IST owns MSI status drain; vector allocation bitmap is protected by `dwmsi_mtx`. |
 | `servers/lkl/virtio.c` | Virtio MMIO mapping, IRQ vector, netdev lock/condvar, and LKL netdev state exist before the IST reports `irq_ready`. | `interrupt_wait(...UNMASK...)` arms the source; after wake the IST ACKs virtio interrupt status before broadcasting waiters. | Netdev state is protected by `rtnd->lock`; LKL consumers wake through the condition variable. |
 
@@ -77,8 +77,9 @@ Canonical examples:
 
 - `userland/dev-nvme/nvme-ist.c`: attach, raise priority, wait, drain
   completion queues, unmask.
-- `userland/dev-serial-8250/main.c` and `userland/dev-serial-sifive/main.c`: serial
-  ISTs drain UART status and unmask.
+- `userland/dev-serial-common/serial-driver.h`: the serial IST shared by
+  `dev-serial-8250` and `dev-serial-sifive` drains UART status (each driver's
+  `uart_drain_rx()`) and unmasks.
 - `servers/pci/dwmsi.c`: MSI demultiplexing in user space.
 
 ## Notification/Event Tradeoff

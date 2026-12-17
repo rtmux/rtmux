@@ -25,8 +25,6 @@ int puts(const char *s)
     uio.uio_iovcnt = 2;
     uio.uio_resid = c + 1;
 
-    ORIENT(stdout, -1);
-
     FLOCKFILE(stdout);
     retval = __sfvwrite(stdout, &uio);
     FUNLOCKFILE(stdout);

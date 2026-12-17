@@ -7,7 +7,7 @@
  * CBMC harness for the section 13 refinement rung: the capability check/use
  * TOCTOU guard on the IPC fast path.
  *
- * inline_lookup_connect (kernel/ipc/fastmsg.c:349-358) resolves an endpoint
+ * connect_lookup_in (kernel/include/core/globals.h) resolves an endpoint
  * capability to a connect_t like this: pin the capability, which yields the
  * object the capability authorizes; re-read the fd/chancon vector slot the cap
  * names under vec_slock; and if that slot no longer holds the authorized object

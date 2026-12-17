@@ -210,15 +210,18 @@ static inline uint32_t __bswap32(uint32_t x)
 #endif
 
 #ifndef RTLD_NEXT
-#define RTLD_NEXT ((void *) -3)
+#define RTLD_NEXT ((void *) -1)
 #endif
 
 #ifndef RTLD_NODELETE
 #define RTLD_NODELETE 0x1000
 #endif
 
+/* Private dlopen() mode bit; must stay clear of every <dlfcn.h> mode bit
+ * (RTLD_LOCAL is 0x0200 there).
+ */
 #ifndef RTLD_TRACE
-#define RTLD_TRACE 0x0200
+#define RTLD_TRACE 0x2000
 #endif
 
 #ifndef RTLD_DEEPBIND

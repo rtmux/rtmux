@@ -13,12 +13,10 @@ void rdecl kcall_err(thread_t *thp, int err)
         return;
     }
 
-    /* Last error wins. The last error winning is used when the condvar code
-     * calls the mutex code so the condvar code can override the error.
-     */
+    /* Last error wins, so condvar code can override the mutex code's error. */
     SETKSTATUS(thp, -err);
 
-    /* Check for multiple errors in one kernel call. */
+    /* Only the first error of a kernel call skips ahead. */
     if (err != EOK && (thp->flags & RTMUX_FLG_THR_KCALL_ERR_SET) == 0) {
         atomic_or((volatile unsigned *) &thp->flags,
                   RTMUX_FLG_THR_KCALL_ERR_SET);
@@ -29,31 +27,6 @@ void rdecl kcall_err(thread_t *thp, int err)
 }
 
 
-bool rdecl cred_is_root(thread_t *thp)
-{
-    if (thp->process->cred->info.euid == 0) {
-        return true;
-    }
-
-    kcall_err(thp, EPERM);
-    return false;
-}
-
-
-bool rdecl cred_may_access(thread_t *srcthp, process_t *dstprp)
-{
-    credential_t *src = srcthp->process->cred;
-    credential_t *dst = dstprp->cred;
-
-    if (src->info.euid == 0 || src->info.ruid == dst->info.ruid ||
-        src->info.ruid == dst->info.suid || src->info.euid == dst->info.ruid ||
-        src->info.euid == dst->info.suid) {
-        return true;
-    }
-
-    kcall_err(srcthp, EPERM);
-    return false;
-}
 
 int rdecl ksched_ok(thread_t *thp, int policy, const struct sched_param *param)
 {
@@ -81,99 +54,10 @@ int rdecl ksched_ok(thread_t *thp, int policy, const struct sched_param *param)
     return EOK;
 }
 
-int kcall_attach(unsigned callnum, ksys_call_t *func)
-{
-    if (callnum >= __KSYS_BAD)
-        return -1;
-
-    ksys_call_table[callnum] = func;
-
-    return 0;
-}
-
-/* Routines to free any unrequired memory when the physical allocator can't
- * satisfy an allocation
- */
-
-struct purger {
-    struct purger *next;
-    unsigned prio;
-    int (*purger)(size_t);
-};
-static struct purger *purge_list;
-SMP_SPINVAR(static, purge_slock);
-
-int purger_invoke(size_t amount)
-{
-    struct purger *purge;
-
-    purge = purge_list;
-    for (;;) {
-        if (!purge)
-            return 0;
-        if (purge->purger(amount))
-            return 1;
-        purge = purge->next;
-    }
-}
-
-
-int purger_register(int (*purger)(size_t), unsigned prio)
-{
-    struct purger *new;
-    struct purger **owner;
-    struct purger *chk;
-
-    /* Something to note. If we ever start allowing unregistering purgers (why,
-     * I don't know, but play along), there's going to be a problem freeing the
-     * struct purger entries. This function might be called from either the
-     * kernel or proc service, so the _smalloc might come from either heap. The
-     * _sfree path has to free it from the matching heap. back to the right
-     * place. My take: do a _Ring0() call and always allocate from the kernel
-     * heap. It'd also let you get rid of the INTR_[UN]LOCK below when inserting
-     * into the list.
-     */
-    new = _smalloc(sizeof(*new));
-    if (!new)
-        return ENOMEM;
-    new->prio = prio;
-    new->purger = purger;
-    owner = &purge_list;
-    for (;;) {
-        chk = *owner;
-        if (!chk)
-            break;
-        if (chk->prio > prio)
-            break;
-        owner = &chk->next;
-    }
-    if (pcpu_array[boot_cpunum].pc_alive) {
-        INTR_LOCK(&purge_slock);
-    }
-    new->next = *owner;
-    *owner = new;
-    if (pcpu_array[boot_cpunum].pc_alive) {
-        INTR_UNLOCK(&purge_slock);
-    }
-    return EOK;
-}
-
-
-/* The pril (PRIority List) data structure is a modified doubly linked list. The
- * next pointers are the usual. The prev pointer field is as per usual *except*
- * for the first element on the list of a particular priority (known as a HEAD
- * entry). In that case, what's normally the prev field instead points at the
- * last element on the list of the same priority (the TAIL entry). In this
- * particular implementation, HEAD entries are marked with FLAG_HEAD in the
- * 'type' field, though we could actually store the information in the bottom
- * bit of the 'prev' field if we didn't have another field to put it in. TAIL
- * entries have FLAG_TAIL set in the the 'type' field - we don't really need
- * that bit since a TAIL entry is one with no next entry or a next entry at a
- * different priority, but it simplifies the code in pril_rem() to maintain the
- * information as a bit. In the diagram below, the number in the center of the
- * boxes is the priority of the entry, the lines at the top are the next field
- * and the prev field are the bottom lines. The "H" and "T" on top of the boxes
- * indicate the HEAD and TAIL flags.
+/* pril (PRIority List): a doubly linked list in decreasing priority order,
+ * except that the first entry of each priority (FLAG_HEAD) has its prev point
+ * at the last entry of that priority (FLAG_TAIL) instead. FLAG_TAIL is
+ * redundant but simplifies pril_rem(). Top lines are next, bottom lines prev:
  *
  *    H                   T      H T      H          T
  * ### ---> ### ---> ### ---> ### ---> ### ---> ###
@@ -185,17 +69,10 @@ int purger_register(int (*purger)(size_t), unsigned prio)
 
 #define FLAG_TAIL (TYPE_FLAG_FIRST << 1)
 #define FLAG_HEAD (TYPE_FLAG_FIRST << 2)
-#define FLAG_UPDATER (TYPE_FLAG_FIRST << 3)
 
-/* The notification and signal queues have the ability to say that they want
- * something inserted at the front, no matter what their priority is :-(. We
- * handle that by setting the TYPE_FLAG_FIRST and treating that as an extra
- * priority bit
- */
+/* TYPE_FLAG_FIRST is an extra priority bit for front-of-queue inserts. */
 #define PRIL_PRIORITY(p) \
     ((p)->priority + (((p)->type & TYPE_FLAG_FIRST) ? NUM_PRI : 0))
-
-static struct pril_update *update_list;
 
 #if defined(CONFIG_DEBUG_PRIL)
 static void pril_dump(const char *why, pril_head_t *ph, pril_t *bad)
@@ -219,9 +96,6 @@ static void pril_dump(const char *why, pril_head_t *ph, pril_t *bad)
         kprintf("    [%d] %p %s type=0x%x prio=%u next=%p prev=%p", i, p, tn,
                 p->type, p->priority, p->next.pril, p->prev.pril);
         if (tmask == 0) {
-            /* Best-effort: if type tag is 0 but it *claims* to be a thread,
-             * pid/tid are at stable offsets.
-             */
             thread_t *thp = (thread_t *) p;
             kprintf(" tid=%u pid=%u state=%u", thp->tid + 1,
                     thp->process ? thp->process->pid : 0, thp->state);
@@ -282,9 +156,6 @@ void pril_validate(pril_head_t *ph, pril_t *present, pril_t *not_present)
         owner = &p->next.pril;
     }
 
-    /* There was either no verification entry to check, or it was on the list if
-     * !present.
-     */
     if (present) {
         pril_dump("expected-present entry is missing", ph, present);
         crash();
@@ -310,14 +181,6 @@ void *rdecl pril_next(void *p)
 }
 #endif
 
-
-void *rdecl pril_next_prio(void *d)
-{
-    pril_t *p = d;
-
-    CRASHCHECK(!(p->type & FLAG_HEAD));
-    return p->prev.prio_tail->next.pril;
-}
 
 
 void *rdecl pril_find_insertion(pril_head_t *ph, unsigned priority)
@@ -375,7 +238,6 @@ void rdecl pril_add(pril_head_t *ph, void *d)
         owner = &tail->next.pril;
     }
 
-    /* add to current level */
     head->prev.prio_tail = new;
     new->next.pril = tail->next.pril;
     new->type = (new->type &(uint8_t) ~FLAG_HEAD) | FLAG_TAIL;
@@ -386,7 +248,6 @@ void rdecl pril_add(pril_head_t *ph, void *d)
     return;
 
 new_level:
-    /* create new level */
     new->next.pril = head;
     new->type |= FLAG_HEAD | FLAG_TAIL;
     new->prev.prio_tail = new;
@@ -443,84 +304,4 @@ void rdecl pril_rem(pril_head_t *ph, void *d)
         *owner = next;
     }
     pril_validate(ph, NULL, p);
-    if (f & FLAG_UPDATER) {
-        struct pril_update *upp;
-
-        /* We're deleting an entry that somebody is using - update to the next
-         * one
-         */
-        for (upp = update_list; upp; upp = upp->next) {
-            if (upp->pril == p) {
-                upp->pril = next;
-                next->type |= FLAG_UPDATER;
-            }
-        }
-    }
-}
-
-
-void rdecl pril_update_register(pril_head_t *ph, struct pril_update *upp)
-{
-    struct pril_update *prev;
-    struct pril_update *chk;
-    pril_t *pril;
-
-    pril = upp->pril;
-    prev = NULL;
-    chk = update_list;
-    for (;;) {
-        if (!chk)
-            break;
-
-        /* We're keeping the list sorted so that we can keep all updaters
-         * working on the same pril together. That way it's easier for the
-         * pril_update_unregister routine to know when to turn off FLAG_UPDATER.
-         */
-        if ((uintptr_t) chk->pril >= (uintptr_t) pril)
-            break;
-        prev = chk;
-        chk = chk->next;
-    }
-    upp->next = chk;
-    upp->prev = prev;
-    if (chk) {
-        chk->prev = upp;
-    }
-    if (prev) {
-        prev->next = upp;
-    } else {
-        update_list = upp;
-    }
-    if (pril) {
-        pril->type |= FLAG_UPDATER;
-    }
-}
-
-
-void rdecl pril_update_unregister(pril_head_t *ph, struct pril_update *upp)
-{
-    struct pril_update *next;
-    struct pril_update *prev;
-    pril_t *pril;
-    int more_updaters = 0;
-
-    pril = upp->pril;
-    next = upp->next;
-    prev = upp->prev;
-
-    if (next) {
-        next->prev = prev;
-        if (next->pril == pril)
-            more_updaters = 1;
-    }
-    if (prev) {
-        prev->next = next;
-        if (prev->pril == pril)
-            more_updaters = 1;
-    } else {
-        update_list = next;
-    }
-    if (pril && !more_updaters) {
-        pril->type &= (uint8_t) ~FLAG_UPDATER;
-    }
 }

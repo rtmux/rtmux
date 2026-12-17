@@ -21,11 +21,7 @@
 
 #include "nvme.h"
 
-/* Allocate one 4 KiB DMA-visible page and return its VA / PA. A page is enough
- * for either NVME_IO_QDEPTH × 64 B SQ entries or NVME_IO_QDEPTH × 16 B CQ
- * entries.
- */
-static void *alloc_queue_page(uint64_t *phys_out, const char *what)
+void *nvme_dma_page(uint64_t *phys_out, const char *what)
 {
     void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_NOCACHE,
                    MAP_ANON | MAP_SHARED, NOFD, 0);
@@ -34,7 +30,7 @@ static void *alloc_queue_page(uint64_t *phys_out, const char *what)
         return NULL;
     }
 
-    /* A DMA ring must sit at a page boundary so its whole extent is one PRP
+    /* A DMA page must sit at a page boundary so its whole extent is one PRP
      * entry and one contiguous physical page. mmap already guarantees page
      * alignment; check it so a broken VM surfaces here rather than as silent
      * controller corruption.
@@ -51,7 +47,8 @@ static void *alloc_queue_page(uint64_t *phys_out, const char *what)
         return NULL;
     }
     memset(p, 0, 4096);
-    *phys_out = (uint64_t) pa;
+    if (phys_out)
+        *phys_out = (uint64_t) pa;
     return p;
 }
 
@@ -65,11 +62,13 @@ static void *alloc_queue_page(uint64_t *phys_out, const char *what)
  */
 int nvme_create_io_queues(nvme_ctrl_t *c)
 {
-    /* Allocate host-side rings first. */
-    c->iocq = alloc_queue_page(&c->iocq_phys, "IOCQ");
+    /* Allocate host-side rings first. A page holds NVME_IO_QDEPTH 64-byte SQ or
+     * 16-byte CQ entries.
+     */
+    c->iocq = nvme_dma_page(&c->iocq_phys, "IOCQ");
     if (!c->iocq)
         return -1;
-    c->iosq = alloc_queue_page(&c->iosq_phys, "IOSQ");
+    c->iosq = nvme_dma_page(&c->iosq_phys, "IOSQ");
     if (!c->iosq) {
         munmap(c->iocq, 4096);
         c->iocq = NULL;
@@ -137,51 +136,70 @@ int nvme_create_io_queues(nvme_ctrl_t *c)
     return 0;
 }
 
-/* Issue a single NVM Read into a page-aligned single-page buffer.
+/* Execute an NVM command on the I/O queue, naming it what in a diagnostic.
  *
- * Parameters:
- *   c       : controller instance
- *   nsid    : namespace id
- *   slba    : starting logical block address
- *   nblocks : number of logical blocks to read
- *   buf     : page-aligned destination (single PRP page)
- * Return value: 0 on success, -1 on submission failure or non-zero
- *   completion status.
+ * Returns 0 on success, -1 on submission failure or a non-zero completion
+ * status.
  */
+static int nvme_io_cmd(nvme_ctrl_t *c, nvme_sqe_t *cmd, const char *what)
+{
+    int sf = nvme_exec_cmd(c, NVME_IO_QID, cmd);
+
+    if (sf < 0)
+        return -1;
+    if (sf != 0 && cmd->opc == NVME_NVM_OP_FLUSH) {
+        /* scripts/qemu-regress.sh matches this line. */
+        fprintf(stderr, "nvme: %s nsid=%u returned status 0x%x\n", what,
+                cmd->nsid, (unsigned) sf);
+        return -1;
+    }
+    if (sf != 0) {
+        fprintf(stderr, "nvme: %s nsid=%u slba=%lu returned status 0x%x\n",
+                what, cmd->nsid,
+                (unsigned long) ((uint64_t) cmd->cdw11 << 32 | cmd->cdw10),
+                (unsigned) sf);
+        return -1;
+    }
+    return 0;
+}
+
+/* Read or write nblocks LBAs from slba through buf, a page-aligned single-page
+ * region: PRP1 covers the whole transfer and PRP2 stays zero, which caps
+ * nblocks x LBA-size at 4 KiB.
+ */
+static int nvme_cmd_rw(nvme_ctrl_t *c,
+                       uint8_t opc,
+                       uint32_t nsid,
+                       uint64_t slba,
+                       uint16_t nblocks,
+                       void *buf)
+{
+    const char *what = opc == NVME_NVM_OP_READ ? "Read" : "Write";
+    nvme_sqe_t cmd;
+    off_t pa;
+
+    if (mem_offset(buf, NOFD, 4096, &pa, NULL) == -1) {
+        fprintf(stderr, "nvme: mem_offset %s buf: %s\n", what, strerror(errno));
+        return -1;
+    }
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opc = opc;
+    cmd.nsid = nsid;
+    cmd.prp1 = (uint64_t) pa;
+    cmd.cdw10 = (uint32_t) (slba & 0xFFFFFFFFu);
+    cmd.cdw11 = (uint32_t) (slba >> 32);
+    cmd.cdw12 = (uint32_t) (nblocks - 1u); /* NLB is 0-based */
+    return nvme_io_cmd(c, &cmd, what);
+}
+
 int nvme_cmd_read(nvme_ctrl_t *c,
                   uint32_t nsid,
                   uint64_t slba,
                   uint16_t nblocks,
                   void *buf)
 {
-    /* Caller guarantees <buf> is a page-aligned single-page region. That means
-     * PRP1 covers the whole transfer and PRP2 stays zero, which in turn caps
-     * nblocks × LBA-size at 4 KiB.
-     */
-    off_t pa;
-    if (mem_offset(buf, NOFD, 4096, &pa, NULL) == -1) {
-        fprintf(stderr, "nvme: mem_offset read buf: %s\n", strerror(errno));
-        return -1;
-    }
-
-    nvme_sqe_t cmd;
-    memset(&cmd, 0, sizeof(cmd));
-    cmd.opc = NVME_NVM_OP_READ;
-    cmd.nsid = nsid;
-    cmd.prp1 = (uint64_t) pa;
-    cmd.cdw10 = (uint32_t) (slba & 0xFFFFFFFFu);
-    cmd.cdw11 = (uint32_t) (slba >> 32);
-    cmd.cdw12 = (uint32_t) (nblocks - 1u); /* NLB is 0-based */
-
-    int sf = nvme_exec_cmd(c, NVME_IO_QID, &cmd);
-    if (sf < 0)
-        return -1;
-    if (sf != 0) {
-        fprintf(stderr, "nvme: Read nsid=%u slba=%lu returned status 0x%x\n",
-                nsid, (unsigned long) slba, (unsigned) sf);
-        return -1;
-    }
-    return 0;
+    return nvme_cmd_rw(c, NVME_NVM_OP_READ, nsid, slba, nblocks, buf);
 }
 
 int nvme_cmd_write(nvme_ctrl_t *c,
@@ -190,52 +208,17 @@ int nvme_cmd_write(nvme_ctrl_t *c,
                    uint16_t nblocks,
                    void *buf)
 {
-    off_t pa;
-    nvme_sqe_t cmd;
-    int sf;
-
-    if (mem_offset(buf, NOFD, 4096, &pa, NULL) == -1) {
-        fprintf(stderr, "nvme: mem_offset write buf: %s\n", strerror(errno));
-        return -1;
-    }
-
-    memset(&cmd, 0, sizeof(cmd));
-    cmd.opc = NVME_NVM_OP_WRITE;
-    cmd.nsid = nsid;
-    cmd.prp1 = (uint64_t) pa;
-    cmd.cdw10 = (uint32_t) (slba & 0xFFFFFFFFu);
-    cmd.cdw11 = (uint32_t) (slba >> 32);
-    cmd.cdw12 = (uint32_t) (nblocks - 1u);
-
-    sf = nvme_exec_cmd(c, NVME_IO_QID, &cmd);
-    if (sf < 0)
-        return -1;
-    if (sf != 0) {
-        fprintf(stderr, "nvme: Write nsid=%u slba=%lu returned status 0x%x\n",
-                nsid, (unsigned long) slba, (unsigned) sf);
-        return -1;
-    }
-    return 0;
+    return nvme_cmd_rw(c, NVME_NVM_OP_WRITE, nsid, slba, nblocks, buf);
 }
 
-int nvme_cmd_flush(nvme_ctrl_t *c, uint32_t nsid)
+static int nvme_cmd_flush(nvme_ctrl_t *c, uint32_t nsid)
 {
     nvme_sqe_t cmd;
-    int sf;
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.opc = NVME_NVM_OP_FLUSH;
     cmd.nsid = nsid;
-
-    sf = nvme_exec_cmd(c, NVME_IO_QID, &cmd);
-    if (sf < 0)
-        return -1;
-    if (sf != 0) {
-        fprintf(stderr, "nvme: Flush nsid=%u returned status 0x%x\n", nsid,
-                (unsigned) sf);
-        return -1;
-    }
-    return 0;
+    return nvme_io_cmd(c, &cmd, "Flush");
 }
 
 /* The I/O queue takes one command at a time and a write returns only on its

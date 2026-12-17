@@ -8,40 +8,23 @@
 /*
  * Dispatch-owner tripwire (CONFIG_DEBUG_DISPATCH_OWNER).
  *
- * A thread is current on at most one hart. Two harts that both resume it share
- * its saved registers, and since kernel_exit stamps the thread's trap_aux with
- * the hart's kernel stack and pcpu pointer, the first hart's next trap then
- * runs on the second hart's stack: the failure shows up much later, as a stack
- * or register corruption with no trace of the dispatch that caused it.
+ * A thread is current on at most one hart. Two harts resuming it share its
+ * saved registers and trap_aux, so the corruption surfaces much later with no
+ * trace of the dispatch that caused it. Every pc_curthread store goes through
+ * set_active_thread: the hart claims the incoming thread by CAS of
+ * dbg_owner.oncpu from 0 to 1 + cpu and releases the outgoing one the same way;
+ * a failed claim crashes on the spot naming both harts.
  *
- * Every pc_curthread store goes through set_active_thread on the hart that owns
- * the slot. Before the store the hart claims the incoming thread with a
- * compare-and-swap of dbg_owner.oncpu from 0 to 1 + its number; after the store
- * it gives the outgoing one back the same way. A hart that makes a thread
- * current while another still has it fails the claim and crashes on the spot,
- * naming both harts, the thread's wait state, and its last dispatch and last
- * wakeup with their call sites; with CONFIG_DEBUG_INJECT it adds the thread's
- * lifecycle trace.
- *
- * ready_default also reports a thread queued by another hart while it is still
- * current there, rate limited and without stopping: the pickers hold such a
- * thread back until its hart switches away (thread_current_elsewhere), so it is
- * a late dispatch, not a double one, but it means that a waker beat the switch
- * by more than ready() waits for.
- *
- * Only real threads carry the fields (a vthread soul is shorter), and a hart's
- * idle thread is current only on that hart, so neither needs an exemption
- * beyond the type test.
+ * ready_default also reports (rate limited) a thread queued while current on
+ * another hart: the pickers hold it back (thread_current_elsewhere), so it is a
+ * late dispatch, not a double one. Only real threads carry the fields.
  */
 
 #include <core/globals.h>
 
 #ifdef CONFIG_DEBUG_DISPATCH_OWNER
 
-/* The caller of mark_running on each hart, recorded just before its
- * set_active_thread, so the report names the dispatch path and not mark_running
- * itself. Owner hart only.
- */
+/* Caller of mark_running per hart, so the report names the dispatch path. */
 static void *run_site[CONFIG_PROCESSORS_MAX];
 
 static inline bool owner_tracked(const thread_t *thp)

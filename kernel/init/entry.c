@@ -9,17 +9,9 @@
 #include <sys/storage.h>
 #include <paging.h>
 
-
 static char *local_envv[16];
 
-/* Initialize kernel state derived from the syspage.
- *
- * Clamps the CPU count, captures CPU flags and the system-private pointer,
- * converts the kernel cpupage to high VA and wires per-CPU cpupage/pcpu state,
- * logs the harts a -P limit leaves without a logical CPU, optionally reserves
- * the last hart for the monitoring kthread, and records the
- * kcall/qtime/intrinfo pointers.
- */
+/* Initialize kernel state derived from the syspage. */
 static void syspage_init()
 {
     unsigned i;
@@ -38,9 +30,7 @@ static void syspage_init()
         kdextra = kdcall->extra;
     }
 
-    /* kern_cpupageptr was set by startup as a PA (identity-mapped). Convert to
-     * high VA so it's dereferenceable in kernel context.
-     */
+    /* Startup recorded kern_cpupageptr as a PA. */
     _cpupage_ptr = cpupage =
         (struct cpupage_entry *) ((uintptr_t) privateptr->kern_cpupageptr +
                                   KERNEL_VIRT_BASE);
@@ -49,9 +39,8 @@ static void syspage_init()
         extern unsigned hart_ids[];
         extern unsigned board_smp_num_cpu(void);
 
-        /* board.c put the boot hart at hart_ids[0], so it is logical CPU 0
-         * (startup_entry already pointed its tp at pcpu_array[0]). With -P N,
-         * the harts past N-1 get no logical CPU and are never started.
+        /* board.c put the boot hart at hart_ids[0], so it is logical CPU 0.
+         * With -P N the harts past N-1 are never started.
          */
         boot_cpunum = 0;
         for (unsigned k = num_processors; k < board_smp_num_cpu(); k++)
@@ -60,10 +49,8 @@ static void syspage_init()
 
 #ifdef CONFIG_MONITORING_KTHREAD
 
-        /* Capture the last hart for the monitoring kthread. Set the sentinel
-         * before decrementing num_processors so the rest of the kernel never
-         * sees the captured hart. All per-CPU init below iterates
-         * [0..num_processors-1) and naturally skips it.
+        /* Reserve the last hart for the monitoring kthread; the rest of the
+         * kernel never sees it.
          */
         if (num_processors >= 2) {
             monitor_hart_id = hart_ids[num_processors - 1];
@@ -78,18 +65,13 @@ static void syspage_init()
             cpupage =
                 (void *) ((uint8_t *) cpupage + privateptr->cpupage_spacing);
 
-            /* Stamp each slot before its AP starts: _smpstart points tp at
-             * pcpu_array[cpu], so get_cpunum() = "lw PC_CPU(tp)" returns the
-             * logical CPU at once. Slot 0 was stamped in startup_entry; the
-             * rewrite is harmless.
-             */
+            /* Stamp before the AP starts: get_cpunum() reads PC_CPU(tp). */
             pcpu_array[i].pc_cpu = i;
         }
     }
 
-    /* kcallptr must be a user-accessible address: cpu_force_thread_destroyall
-     * sets a U-mode thread's PC here so that sret executes the ecall. Points to
-     * the dedicated kcall trampoline page (R+X, separate from syspage).
+    /* User-accessible kcall trampoline: cpu_force_thread_destroyall points a
+     * U-mode thread's PC here so that sret executes the ecall.
      */
     kcallptr = (void *) RTMUX_KCALL_UADDR;
 
@@ -101,15 +83,9 @@ static void syspage_init()
     cpu_syspage_init();
 }
 
-/* kernel_entry — called by startup_entry() after syspage is built and MMU has
- * been switched to high VA. Converts the syspage PA to its high-VA address,
- * then calls kernel_init() to initialize all kernel subsystems.
- */
+/* Called by startup_entry() once on the high VA; sysp is a PA. */
 void kernel_entry(struct syspage_entry *sysp)
 {
-    /* Startup passes the syspage as a PA (it was built before VA switch).
-     * Convert to high VA so SYSPAGE_ENTRY() pointer arithmetic works.
-     */
     _syspage_ptr =
         (struct syspage_entry *) ((uintptr_t) sysp + KERNEL_VIRT_BASE);
 
@@ -117,57 +93,9 @@ void kernel_entry(struct syspage_entry *sysp)
 
     set_inkernel_init(INKERNEL_NOW | INKERNEL_LOCK);
 
-    local_envv[0] = 0;
-
-    /* allow override of the tick multiplier. */
     if (qtimeptr->rr_interval_mul != 0) {
         rr_interval_mul = qtimeptr->rr_interval_mul;
     }
 
     kernel_init(_argc, _argv, local_envv);
-}
-
-/* Kernel-side process exit — panics if ever reached.
- *
- * Kernel-internal threads run forever or terminate via the destroy-thread kcall
- * path from user space, so this should never be called; if it is, there is no
- * S-mode mechanism to tear down a thread. Parameters:
- *   status : would-be exit status (reported in the panic message).
- */
-void __exit(int status)
-{
-    /* Kernel-internal threads (idle, loaders, IST hooks) are not expected to
-     * call __exit: they either run forever or terminate via the destroy-thread
-     * kcall path from user space. If something here does fall through, panic —
-     * there is no S-mode kernel mechanism to tear down a thread now that the
-     * calls.c emulation is gone.
-     */
-    crash_halt("kernel __exit called (status=%d) — no S-mode teardown path",
-               status);
-}
-
-/* libc _exit() alias — forwards to __exit() and spins forever. Parameters:
- *   status : exit status, passed through to __exit().
- */
-void _exit(int status)
-{
-    __exit(status);
-#ifdef __GNUC__
-    for (;;) {
-        /* nothing to do */
-    }
-#endif
-}
-
-/* C library exit() alias — forwards to _exit() and spins forever. Parameters:
- *   status : exit status, passed through to _exit().
- */
-void exit(int status)
-{
-    _exit(status);
-#ifdef __GNUC__
-    for (;;) {
-        /* nothing to do */
-    }
-#endif
 }

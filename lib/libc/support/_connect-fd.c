@@ -47,6 +47,10 @@ int _connect_fd(int base,
         if (!*fd_len) {
             ctrl.fds_len = FD_BUF_INCREMENT;
             ctrl.fds = malloc(ctrl.fds_len * sizeof(*ctrl.fds));
+            if (!ctrl.fds) {
+                errno = ENOMEM;
+                return -1;
+            }
             ctrl.flags |= FLAG_MALLOC_FDS;
         } else if (*fd_len) {
             ctrl.fds = *(int **) fd_array;

@@ -63,8 +63,7 @@
 /* Kernel-call dispatch function signature. The second argument is a pointer to
  * a per-call kcall_args_* struct; each entry casts it to its own struct type
  * internally. MK_KSYSTABLE casts each handler back to this type so
- * ksys_call_table[] is well-typed under C23 strict prototypes. Declared here
- * (before decls.h) because kcall_attach uses it in its declaration.
+ * ksys_call_table[] is well-typed under C23 strict prototypes.
  */
 typedef int kdecl ksys_call_t(thread_t *act, void *kap);
 
@@ -236,6 +235,74 @@ static inline bool connect_reclaimable(const connect_t *cop,
            !(chp->flags & (RTMUX_FLG_CHF_DISCONNECT | RTMUX_FLG_CHF_GLOBAL));
 }
 
+/* thread_join_wait_ready - wait out a concurrent unready of thp (its hart
+ * clears RTMUX_ITF_WAIT_PENDING when done), then order later reads after it.
+ */
+static inline void thread_join_wait_ready(thread_t *thp)
+{
+    while (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
+        cpu_relax(); /* its memory clobber reloads the flags */
+    cpu_smp_mb();
+}
+
+/* connect_lookup_in - the connection coid names in prp, or NULL.
+ *
+ * A capability coid is resolved through prp's endpoint table (pinned around the
+ * slot read); a plain coid selects fdcons or, with RTMUX_SIDE_CHANNEL,
+ * chancons. context, when given, receives the capability's context (the plain
+ * coid otherwise). The slot is read under vec_slock: a grow no longer needs it
+ * (the old array is retired after a grace period), but connect_attach publishes
+ * a connection before it fills it in and frees it at once if the attach then
+ * fails, all under vec_slock, so a locked read sees the slot empty or holding a
+ * finished connection.
+ */
+static inline connect_t *connect_lookup_in(process_t *prp,
+                                           uint64_t coid,
+                                           uint64_t *context)
+{
+    vector_t *vec;
+    connect_t *cop = NULL;
+    void *ptr;
+
+    if (context)
+        *context = coid;
+    if (rtmux_cap_generation((rtmux_cap_t) coid) != 0) {
+        void *object = NULL;
+        uint64_t cap_context = coid;
+
+        if (rtmux_cap_lookup_pin_context(
+                &prp->endpoint_caps, (rtmux_cap_t) coid,
+                RTMUX_CAP_ENDPOINT_SEND, &object, &cap_context) != EOK)
+            return NULL;
+        vec =
+            (cap_context & RTMUX_SIDE_CHANNEL) ? &prp->chancons : &prp->fdcons;
+        kspinlock_lock(&prp->vec_slock);
+        cop = vector_lookup2(vec, (unsigned) cap_context & ~RTMUX_SIDE_CHANNEL);
+        if (cop != object)
+            cop = NULL;
+        kspinlock_unlock(&prp->vec_slock);
+        (void) rtmux_cap_unpin(&prp->endpoint_caps, (rtmux_cap_t) coid);
+        if (context)
+            *context = cap_context;
+        return cop;
+    }
+
+    if (coid & RTMUX_SIDE_CHANNEL) {
+        coid &= ~RTMUX_SIDE_CHANNEL;
+        vec = &prp->chancons;
+    } else {
+        vec = &prp->fdcons;
+    }
+    kspinlock_lock(&prp->vec_slock);
+    /* Unsigned 64-bit compare: a negative or oversized coid misses. */
+    if (coid < vec->nentries &&
+        VECAND(ptr = VEC(vec, (unsigned) coid), 1) == 0) {
+        cop = VECAND(ptr, ~3);
+    }
+    kspinlock_unlock(&prp->vec_slock);
+    return cop;
+}
+
 /* connect_link_get - take a sender's reference on a connection found by lookup.
  *
  * links counts client references only (the fd slots plus one per sender blocked
@@ -402,14 +469,12 @@ EXT uintptr_t ksys_stack[PROCESSORS_MAX];
  */
 extern vm_ops_t *vm_ops;
 EXT void(rdecl *mark_running)(thread_t *act);
-/* actives_pcr[] now lives at pcpu_array[hart].pc_active_pcr */
-EXT hash_t sync_hash INIT1(0x3ff); /* Must be a mask */
-EXT kspinlock_t sync_slock;        /* protects sync_hash + ksync_t chain */
-/* The dispatch ready queues are per-CPU: each pcpu_array[hart].pc_dispatch
- * instance carries its own kspinlock_t lock field, initialized in
- * init_scheduler_default(). Same-CPU dispatch ops take LOCAL_DPP->lock
- * (macros.h macro); cross-CPU ops take the target dpp's lock with
- * single-lock-held-at-a-time discipline.
+
+/* actives_pcr[] now lives at pcpu_array[hart].pc_active_pcr The dispatch ready
+ * queues are per-CPU: each pcpu_array[hart].pc_dispatch instance carries its
+ * own kspinlock_t lock field, initialized in init_scheduler_default(). Same-CPU
+ * dispatch ops take LOCAL_DPP->lock (macros.h macro); cross-CPU ops take the
+ * target dpp's lock with single-lock-held-at-a-time discipline.
  */
 EXT kspinlock_t alloc_slock; /* protects kernel heap free lists */
 EXT kspinlock_t soul_slock;  /* protects soul_t freelists + accounting */
@@ -474,7 +539,6 @@ EXT struct _thread_local_storage intr_tls INIT3(0, 0, &intr_tls.__errval);
 
 
 /* Clock timer */
-EXT char overrun;
 EXT interrupt_t *clock_isr;
 #if defined(CONFIG_COUNT_CYCLES)
 EXT uint64_t cycles;
@@ -493,7 +557,6 @@ EXT int(rdecl *kcall_op_thread_create_hook)(thread_t *act,
                                             thread_t *thp);
 EXT void(rdecl *kcall_op_thread_destroy_hook)(thread_t *thp);
 EXT void(rdecl *kcall_op_clock_handler_hook)(thread_t *act);
-extern unsigned arch_timer_value(struct qtime_entry *);
 
 EXT int(rdecl *kcall_op_thread_ctl_hook)(thread_t *act,
                                          thread_t *op,
@@ -618,25 +681,6 @@ EXT struct trace_masks {
     uint32_t ksys_call_masks[_TRACE_MAX_KER_CALL_NUM];
     uint32_t user_mask[_TRACE_MAX_USER_NUM];
 
-    /* emitting handle function process pointers and their argument areas */
-    ehandler_data_t *control_time_ehd_p;
-    ehandler_data_t *pr_create_ehd_p;
-    ehandler_data_t *pr_destroy_ehd_p;
-    ehandler_data_t *pr_create_name_ehd_p;
-    ehandler_data_t *pr_destroy_name_ehd_p;
-    ehandler_data_t *th_name_ehd_p; /* Part of the process class */
-
-    ehandler_data_t *thread_ehd_p[_TRACE_MAX_TH_STATE_NUM];
-    ehandler_data_t *vthread_ehd_p[_TRACE_MAX_TH_STATE_NUM];
-    ehandler_data_t *int_enter_ehd_p[_TRACE_MAX_INT_NUM];
-    ehandler_data_t *int_exit_ehd_p[_TRACE_MAX_INT_NUM];
-    ehandler_data_t *int_handler_enter_ehd_p[_TRACE_MAX_INT_NUM];
-    ehandler_data_t *int_handler_exit_ehd_p[_TRACE_MAX_INT_NUM];
-    ehandler_data_t *ksys_call_enter_ehd_p[_TRACE_MAX_KER_CALL_NUM];
-    ehandler_data_t *ksys_call_exit_ehd_p[_TRACE_MAX_KER_CALL_NUM];
-    ehandler_data_t *system_ehd_p[_TRACE_MAX_SYSTEM_NUM];
-    ehandler_data_t *comm_ehd_p[_TRACE_MAX_COMM_NUM];
-
     uint32_t ksys_call_pid[_TRACE_MAX_KER_CALL_NUM];
     uint32_t ksys_call_tid[_TRACE_MAX_KER_CALL_NUM];
     uint32_t thread_pid[_TRACE_MAX_TH_STATE_NUM];
@@ -648,27 +692,6 @@ EXT struct trace_masks {
     uint32_t comm_pid[_TRACE_MAX_COMM_NUM];
     uint32_t comm_tid[_TRACE_MAX_COMM_NUM];
 
-    /* class emitting (global) handle function process pointers and their
-     * argument areas
-     */
-    ehandler_data_t *class_control_ehd_p;
-    ehandler_data_t *class_ker_call_enter_ehd_p;
-    ehandler_data_t *class_ker_call_exit_ehd_p;
-    ehandler_data_t *class_int_enter_ehd_p;
-    ehandler_data_t *class_int_exit_ehd_p;
-    ehandler_data_t *class_int_handler_enter_ehd_p;
-    ehandler_data_t *class_int_handler_exit_ehd_p;
-    ehandler_data_t *class_process_ehd_p;
-    ehandler_data_t *class_thread_ehd_p;
-    ehandler_data_t *class_vthread_ehd_p;
-    ehandler_data_t *class_system_ehd_p;
-    ehandler_data_t *class_comm_ehd_p;
-
-    /* Event handlers storage and synchronization */
-    ehandler_data_t eh_storage[_TRACE_MAX_EV_HANDLER_NUM];
-    uint32_t eh_num;
-    struct intrspin eh_spin;
-
     /* State management */
     struct intrspin state_spin;
     void *buff_0_ptr;
@@ -677,14 +700,7 @@ EXT struct trace_masks {
     uint32_t skip_buff;
     uint32_t max_events;
 } trace_masks;
-EXT uint32_t trace_force_flush;
-
-/* global masks */
-EXT uint32_t int_enter_enable_mask;
-EXT uint32_t int_exit_enable_mask;
 
 #endif /* KERNEL_DEFN */
-
-#include <arch/defs.h>
 
 #endif /* _CORE_GLOBALS_H */

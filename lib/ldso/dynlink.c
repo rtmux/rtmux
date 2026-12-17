@@ -83,6 +83,10 @@ static inline int fstatfs(int fd, struct statfs *s)
 #include "malloc.h"
 #include "libc.h"
 
+_Static_assert(((RTLD_NOLOAD | RTLD_NODELETE | RTLD_TRACE | RTLD_DEEPBIND) &
+                (RTLD_MODEMASK | RTLD_GLOBAL | RTLD_LOCAL)) == 0,
+               "private dlopen() mode bits overlap <dlfcn.h>");
+
 /* Types. */
 typedef void (*func_ptr_type)(void);
 typedef void *(*path_enum_proc)(const char *path, size_t len, void *arg);
@@ -1579,7 +1583,13 @@ static bool obj_resolve_origin(Obj_Entry *obj)
     if (obj->origin_path)
         return (true);
     obj->origin_path = xmalloc(PATH_MAX);
-    return (ldso_dirname_abs(obj->path, obj->origin_path) != -1);
+    if (ldso_dirname_abs(obj->path, obj->origin_path) == -1) {
+        /* Do not let a later call take the partial result as resolved. */
+        free(obj->origin_path);
+        obj->origin_path = NULL;
+        return (false);
+    }
+    return (true);
 }
 
 static bool digest_dynamic2(Obj_Entry *obj,

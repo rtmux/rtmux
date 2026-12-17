@@ -6,21 +6,16 @@
  */
 
 /*
- * Per-load TLB and fence.i accounting: the tlb.load_* keys of /sys/kstats.
+ * Per-load TLB and fence.i accounting (the tlb.load_* kstats).
  *
- * While roottask loads a program, the remote TLB shootdowns and fence.i
- * broadcasts sent for its address space count toward that load, and the load's
- * settle (mm_load_settle, at its first thread's start) folds them into the
- * totals and the per-load maxima. A broadcast decides it belongs to the load
- * before it is sent and is counted after it returns, so a settle can run in
- * between. Every in-load broadcast and the settle itself are therefore
- * participants of the load (adp->load_inflight, under as_slock): the settle
- * ends the load, so no later broadcast joins it, and whichever participant
- * leaves last folds the counts, which are then complete. Nobody waits for
- * anyone.
+ * Shootdowns and fence.i broadcasts for an address space being loaded count
+ * toward the load, folded into the totals at its settle (mm_load_settle). A
+ * broadcast joins before it is sent and is counted after, so a settle can run
+ * in between: every in-load broadcast and the settle are participants
+ * (adp->load_inflight, under as_slock), the settle ends the load, and the last
+ * participant to leave folds the complete counts. Nobody waits.
  *
- * Built into the kernel and, with LOAD_STATS_HOST_TEST, into the host test
- * tests/host/test-load-stats.c, which supplies the kernel interfaces used here.
+ * Also built into tests/host/test-load-stats.c (LOAD_STATS_HOST_TEST).
  */
 
 #ifndef LOAD_STATS_HOST_TEST
@@ -31,10 +26,6 @@
 #include <load-stats.h>
 #endif
 
-/* Loads finished (a loaded process started), the TLB windows, remote shootdowns
- * and fence.i broadcasts of their address spaces while loading, and the most
- * shootdowns and fence.i broadcasts one load took.
- */
 static _Atomic uint64_t load_starts;
 static _Atomic uint64_t load_windows;
 static _Atomic uint64_t load_shootdowns;
@@ -43,7 +34,6 @@ static _Atomic unsigned load_shootdowns_max;
 static _Atomic unsigned load_icache_max;
 static _Atomic uint64_t load_over_half;
 
-/* Raise *maxp to v if v is larger. */
 static void load_max_raise(_Atomic unsigned *maxp, unsigned v)
 {
     unsigned max = atomic_load_explicit(maxp, memory_order_relaxed);

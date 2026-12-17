@@ -9,9 +9,6 @@
 #include <core/globals.h>
 #endif
 
-/* A vector whose mutators share a lock (vector_set_lock) is checked to be
- * mutated only by the hart that holds it.
- */
 #if defined(CONFIG_LOCK_DEBUG) && !defined(KERNEL_VECTOR_HOST_TEST)
 static void vector_check_locked(const vector_t *vec, const char *op)
 {
@@ -40,7 +37,6 @@ static void check_vec(vector_t *vec)
         n = (uintptr_t) VEC(vec, i);
         if (VEC_IS_FREE(n)) {
             ++nfree;
-            /* Must be in free list */
             for (ptr = vec->free; VECAND(ptr, ~3UL);
                  ptr = *(void **) VECAND(ptr, ~3UL)) {
                 if (VECAND(ptr, ~3UL) == VECAND(n, ~3UL)) {
@@ -54,7 +50,6 @@ static void check_vec(vector_t *vec)
             ++nfree;
         } else {
             ++nused;
-            /* Must NOT be in free list */
             for (ptr = vec->free; VECAND(ptr, ~3UL);
                  ptr = *(void **) VECAND(ptr, ~3UL)) {
                 if (VECAND(ptr, ~3UL) == VECAND(n, ~3UL)) {
@@ -88,14 +83,11 @@ static void check_vec(vector_t *vec)
 #define CHECK_VEC(v)
 #endif
 
-/* A grow replaces the slot array (vector_add) while lookups that take no lock
- * run on other harts: lookup_rcvid, lookup_pid_rcu, the owner lookup of a
- * contended mutex. Such a lookup reads the size with acquire before the array,
- * and a grow publishes the array before the size, so a size that includes the
- * new slots comes with the array that has them; an older size with either array
- * names only slots both hold. The slot is a dependent load of the array pointer
- * and needs no fence of its own. The array read stays allocated for the rest of
- * the caller's RCU-sched read section (vector_retire).
+/* Lock-free lookups (lookup_rcvid, lookup_pid_rcu, mutex owner) race a grow.
+ * The size is read with acquire before the array, and a grow publishes the
+ * array before the size, so any size read names only slots the array read
+ * holds. The slot is a dependent load and needs no fence; the array stays
+ * allocated for the caller's RCU-sched read section (vector_retire).
  */
 void *rdecl vector_lookup(vector_t *vec, unsigned id)
 {
@@ -110,9 +102,7 @@ void *rdecl vector_lookup(vector_t *vec, unsigned id)
 }
 
 
-/* As vector_lookup, but a slot with the flag bit set still counts (its object
- * is returned with the bit masked). Safe without the vector's lock the same
- * way.
+/* As vector_lookup, but a flagged slot counts (returned with the bit masked).
  */
 void *rdecl vector_lookup2(vector_t *vec, unsigned id)
 {
@@ -149,16 +139,10 @@ void *rdecl vector_search(vector_t *vec, unsigned id, unsigned *found)
 }
 
 
-/* A slot array a grow replaced waits out an RCU-sched grace period before it is
- * freed: a lookup that takes no lock may still be reading it. Freed at once,
- * the array went back to the heap under such a lookup, which then found a live
- * thread or connection missing. A reply whose rcvid lookup missed so was lost
- * (ESRCH to the server, its client left reply-blocked for good), and a
- * contended mutex whose owner lookup missed was failed as having a dead owner.
- *
- * Every slot array is allocated with room for this record after its last slot,
- * where no reader looks (a lookup never indexes past nentries), so retiring an
- * array needs no memory and cannot fail.
+/* A replaced slot array waits out an RCU-sched grace period: a lock-free lookup
+ * may still read it, and a premature free makes it miss live objects (lost
+ * replies, mutexes failed for a dead owner). Each array has room for this
+ * trailer past its last slot, where no lookup reads, so retiring cannot fail.
  */
 struct vector_trailer {
     struct rcu_head rcu;
@@ -178,9 +162,6 @@ static void vector_array_free(struct rcu_head *head)
     _sfree(slots, VECTOR_ARRAY_BYTES(tr->nentries));
 }
 
-/* Free the nentries-slot array a grow just replaced once every lookup that
- * could still be reading it is done (rcu_sched_defer).
- */
 static void vector_retire(void **slots, unsigned nentries)
 {
     struct vector_trailer *tr = (struct vector_trailer *) &slots[nentries];
@@ -190,30 +171,18 @@ static void vector_retire(void **slots, unsigned nentries)
 }
 
 
-/* The bottom bit of a pointer in the vector table vec->vector[n] is used as
- * follows:
+/* Slot bit 0 set: on the free list through the vector (vec->free). Bit 1 is the
+ * caller's flag (unjoined dead thread, close-on-exec connection) and may be set
+ * in object already, so vector_lookup never sees the slot without it. Both set:
+ * hidden (vector_hide), on no free list, index taken until vector_rem.
  *
- * 0 - A regular pointer (this assumes all pointers are 4 byte aligned) 1 - On
- * the free list which runs through the vector (vec->free)
+ * vector_add, vector_rem, vector_flag and vector_hide of one vector must hold
+ * its lock (vector_set_lock); lookups need not. A store into the old array
+ * between a grow's copy and its publication would be lost.
  *
- * The next bit may be used as a flag for various purposes. Thread vectors use
- * it to indicate a destroyed thread which has not been joined while connections
- * use it to indicate close on exec. A caller may pass object with that flag
- * already set, so the slot is never visible to vector_lookup without it.
- *
- * Both bits set hide a used slot (vector_hide): every lookup takes it for empty
- * and it is on no free list, so its index stays taken until vector_rem.
- *
- * vector_add, vector_rem, vector_flag and vector_hide of one vector must be
- * serialized by one lock (the vector's, see vector_set_lock); lookups need not
- * take it. A grow copies the slot array and then publishes the copy, so a slot
- * or flag a mutator without that lock stores into the old array between the two
- * is lost: the copy, which every later lookup reads, never has it.
- *
- * vector_add never allocates: it runs under that lock, a kspinlock that keeps
- * interrupts off, and the heap allocator's walk and a heap grow would add to
- * that window. With no free slot at or above index it returns -1, and the
- * caller drops the lock, calls vector_grow and retries.
+ * vector_add never allocates (the lock keeps interrupts off): with no free slot
+ * at or above index it returns -1, and the caller drops the lock, calls
+ * vector_grow and retries.
  */
 int rdecl vector_add(vector_t *vec, void *object, unsigned index)
 {
@@ -224,7 +193,6 @@ int rdecl vector_add(vector_t *vec, void *object, unsigned index)
     if (VECAND(object, 1)) {
         crash();
     }
-    /* Look for a free spot starting at index. */
     for (prev = &vec->free; (cur = VECAND(*prev, ~3)); prev = cur) {
         unsigned i = (unsigned) (cur - &vec->vector[0]);
 
@@ -240,7 +208,7 @@ int rdecl vector_add(vector_t *vec, void *object, unsigned index)
 }
 
 
-/* Whether vec has a free slot at or above index. Under the vector's lock. */
+/* Under the vector's lock */
 static int vector_has_room(const vector_t *vec, unsigned index)
 {
     void **cur;
@@ -255,9 +223,6 @@ static int vector_has_room(const vector_t *vec, unsigned index)
 }
 
 
-/* The size a grow of an nentries-slot vector that needs a free slot at or above
- * index takes.
- */
 static unsigned vector_grow_size(unsigned nentries, unsigned index)
 {
     unsigned n;
@@ -267,9 +232,7 @@ static unsigned vector_grow_size(unsigned nentries, unsigned index)
         n = index + 1; /* Grow to what was asked. */
     }
 
-    /* Always start out with a vector capable of handling at least 8 entries to
-     * avoid memory fragmentation
-     */
+    /* at least 8, against fragmentation */
     if (n < 8) {
         n = 8;
     }
@@ -280,10 +243,7 @@ static unsigned vector_grow_size(unsigned nentries, unsigned index)
 }
 
 
-/* Switch vec to ptr, an empty nentries-slot array: copy the slots into it, fix
- * up the free list that runs through them, publish it and link the new slots.
- * Under the vector's lock; allocates nothing.
- */
+/* Switch vec to the empty nentries-slot array ptr. Under the vector's lock. */
 static void vector_install(vector_t *vec, void **ptr, unsigned nentries)
 {
     void **optr = vec->vector, **prev, **cur;
@@ -292,18 +252,12 @@ static void vector_install(vector_t *vec, void **ptr, unsigned nentries)
 
     CHECK_VEC_LOCKED(vec);
 
-    /* Note: since we need to fix up the entries, we cannot simply realloc a
-     * bigger vector as this leave the vectors inconsistent (think timers firing
-     * from the clock handler) See PR 24407. The old array, if any, outlives
-     * this call (vector_retire).
-     */
+    /* Not realloc: lock-free readers must always see a consistent array */
     if (optr)
         memcpy(ptr, optr, vec->nentries * sizeof(void *));
     inject_vector_grow_window(vec);
 
-    /* Since we always allocate a new vector, we must fixup the freelist since
-     * it runs through it.
-     */
+    /* Rebase the free list, which runs through the array */
     adjust = (char *) ptr - (char *) optr;
 
 #ifndef NDEBUG
@@ -315,40 +269,29 @@ static void vector_install(vector_t *vec, void **ptr, unsigned nentries)
         *(intptr_t *) prev += adjust;
     }
 
-    /* Publish the filled array; a lookup that took the old one keeps reading it
-     * until the grace period frees it, and finds every slot it had.
-     */
     __atomic_store_n(&vec->vector, ptr, __ATOMIC_RELEASE);
     if (optr)
         vector_retire(optr, vec->nentries);
 
-    /* Link all the new slots in the extended vector. Bottom bit indicates it is
-     * on the free list.
-     */
     *prev = VECOR(cur = &vec->vector[vec->nentries], 1);
     for (inc = nentries - vec->nentries; --inc; ++cur) {
         *cur = VECOR(cur + 1, 1);
     }
     *cur = VECOR(NULL, 1);
 
-    /* Update the vector info for the new size and possible location. */
     vec->nfree += (uint16_t) (nentries - vec->nentries);
     __atomic_store_n(&vec->nentries, (uint16_t) nentries, __ATOMIC_RELEASE);
     CHECK_VEC(vec);
 }
 
 
-/* Give vec a free slot at or above index, for a vector_add that found none.
+/* Give vec a free slot at or above index. Called without lock (vec's mutation
+ * lock, or NULL if the caller owns vec outright); the array is allocated before
+ * lock is taken and installed under it, and re-sized if another hart grew vec
+ * meanwhile.
  *
- * Called without lock, the lock every mutation of vec takes, or with lock NULL
- * by a caller that has vec to itself (boot, a process no other hart can reach).
- * The larger array is allocated before lock is taken and switched to under it,
- * so the allocator never runs with lock held. Should another hart have grown
- * vec in between, the array is freed after lock is dropped and the size worked
- * out again. A vector_add after this returns may still find no room, if another
- * hart took the slot first; the caller then grows again.
- * Return value: 0 when vec had a free slot at or above index under lock, -1
- * when it has none and cannot grow (no memory, or VECTOR_MAX slots).
+ * Returns 0 if there was room under lock, -1 if none and no growth possible. A
+ * later vector_add may still lose the slot to another hart.
  */
 int rdecl vector_grow(vector_t *vec, unsigned index, kspinlock_t *lock)
 {
@@ -362,9 +305,7 @@ int rdecl vector_grow(vector_t *vec, unsigned index, kspinlock_t *lock)
         have = __atomic_load_n(&vec->nentries, __ATOMIC_ACQUIRE);
         nentries = vector_grow_size(have, index);
 
-        /* NULL at VECTOR_MAX slots or with no memory: the add can still go
-         * ahead if a slot was freed meanwhile.
-         */
+        /* NULL is fine if a slot was freed meanwhile */
         ptr = nentries > have ? _scalloc(VECTOR_ARRAY_BYTES(nentries)) : NULL;
         if (lock)
             kspinlock_lock(lock);
@@ -389,10 +330,7 @@ int rdecl vector_grow(vector_t *vec, unsigned index, kspinlock_t *lock)
 }
 
 
-/* vector_add under lock (NULL: as for vector_grow), growing vec outside lock
- * while it has no room, for a caller with nothing else to check under lock.
- * Return value: as vector_add; -1 once vector_grow fails.
- */
+/* vector_add under lock, growing outside it while there is no room. */
 int rdecl vector_add_grow(vector_t *vec,
                           void *object,
                           unsigned index,
@@ -416,7 +354,6 @@ void *rdecl vector_rem(vector_t *vec, unsigned index)
     void *ptr, **vecp;
 
     CHECK_VEC_LOCKED(vec);
-    /* Verify index is range and that the entry is not already free. */
     if (index >= vec->nentries || VEC_IS_FREE(ptr = VEC(vec, index))) {
         return NULL;
     }
@@ -425,10 +362,9 @@ void *rdecl vector_rem(vector_t *vec, unsigned index)
 
     vecp = &VEC(vec, (int) index - 1);
     if (!VECAND(vec->free, ~3) || vecp < (void **) VECAND(vec->free, ~3)) {
-        /* Simple case is returning to the start of the list. */
         vecp = &vec->free;
     } else {
-        /* Scan backwards for the insertion point (this cannot fail)! */
+        /* cannot fail: a free slot precedes vecp */
         while (!VEC_IS_FREE(*vecp)) {
             --vecp;
         }
@@ -443,11 +379,7 @@ void *rdecl vector_rem(vector_t *vec, unsigned index)
 }
 
 
-/* Set (flag 1) or clear (0) the flag bit of a used slot. It is a store into the
- * array like those of vector_add and vector_rem, so it is made under the
- * vector's lock too: a grow that copied the array before it would lose it (see
- * vector_add).
- */
+/* Under the vector's lock, like every array store (see vector_add). */
 int rdecl vector_flag(vector_t *vec, unsigned index, int flag)
 {
     void *ptr;
@@ -463,10 +395,8 @@ int rdecl vector_flag(vector_t *vec, unsigned index, int flag)
 }
 
 
-/* Hide a used slot from every lookup while its index stays taken: vector_add
- * gives it to nobody, and only vector_rem frees it. For an owner that is not
- * done with the index when it takes the object out of sight. Under the vector's
- * lock.
+/* Hide a used slot from lookups, keeping its index until vector_rem. Under the
+ * vector's lock.
  */
 void rdecl vector_hide(vector_t *vec, unsigned index)
 {

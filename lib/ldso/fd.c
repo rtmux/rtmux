@@ -132,29 +132,3 @@ int rtmux_ldso_openat(int dirfd, const char *path, int flags, ...)
     errno = ENOSYS;
     return -1;
 }
-
-int rtmux_ldso_fstatat(int dirfd, const char *path, struct stat *sb, int flags)
-{
-    (void) flags;
-    if (dirfd == AT_FDCWD) {
-        int fd = rtmux_ldso_open(path, O_RDONLY | O_CLOEXEC);
-        if (fd == -1)
-            return -1;
-        int ret = rtmux_ldso_fstat(fd, sb);
-        rtmux_ldso_close(fd);
-        return ret;
-    }
-    errno = ENOSYS;
-    return -1;
-}
-
-int rtmux_ldso_getcwd(char *buf, size_t size)
-{
-    if (size < 2) {
-        errno = ERANGE;
-        return -1;
-    }
-    buf[0] = '/';
-    buf[1] = '\0';
-    return 0;
-}

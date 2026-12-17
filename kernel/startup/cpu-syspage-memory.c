@@ -5,11 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * \brief Initialize architecture-specific parts of syspage.
- *
- * \license Apache 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
- */
+/* Architecture-specific parts of the syspage. */
 
 #include <startup.h>
 #include <startup-api.h>
@@ -20,12 +16,7 @@ void cpu_init_syspage_memory()
     set_syspage_section(&lsp.cpu.riscv_cpu, sizeof(*lsp.cpu.riscv_cpu.p));
 }
 
-/**
- * \brief Allocate CPU syspage memory.
- * \param[out] cpupagep Variable to store CPU page address
- * \param[out] syspagep Variable to store syspage address
- * \param[in] spsize Syspage size
- */
+/* Allocate and map the syspage, cpupages and kcall trampoline. */
 struct syspage_entry *cpu_alloc_syspage_memory(paddr_t *cpupagep,
                                                paddr_t *syspagep,
                                                unsigned spsize)
@@ -41,26 +32,15 @@ struct syspage_entry *cpu_alloc_syspage_memory(paddr_t *cpupagep,
     sp->_cpu._field.entry_size = (uint16_t) lsp.cpu._cpu##_##_field.size; \
     sp->_cpu._field.entry_off = (uint16_t) SP_OFFSET(_cpu##_##_field)
 
-    /* We assume that SMP processor has physical cache. We allocate the cpupages
-     * in contiguous memory so that the kernel's copy_page_ptr[] pointers point
-     * at virtually contiguous mappings into the physical pages. The user
-     * _cpupage_ptr is a different virtual address where the same virtual
-     * address on each CPU maps the different physical address for that CPU's
-     * cpupage.
-     */
+    /* Cpupages are contiguous after the syspage, one page apart. */
     spacing = __PAGESIZE;
     spsize = ROUND(spsize, __PAGESIZE);
     cpsize = sp->num_cpu * spacing;
 
-    /* Allocate the system page (and cpupage entries) and save it away. The
-     * system page must be 4K aligned in a virtual system
-     */
     size = spsize + cpsize;
 
-    /* Syspage size vs the U-mode window reserved before the cpupage VA. If
-     * spsize exceeds (RTMUX_CPUPAGE_UADDR - RTMUX_SYSPAGE_UADDR), the user-side
-     * cpupage/kcall mappings clobber the middle of the syspage (real-hardware
-     * syspages are far bigger than QEMU's).
+    /* A syspage larger than its U-mode window would be clobbered by the user
+     * cpupage/kcall mappings.
      */
     LOGF_D(
         "syspage: size=%u bytes (%u pages), cpupage=%u, total=%u; "
@@ -76,31 +56,24 @@ struct syspage_entry *cpu_alloc_syspage_memory(paddr_t *cpupagep,
 
     private = lsp.system_private.p;
 
-    /* Map syspage+cpupage as kernel RW (identity-mapped). */
     private->kern_syspageptr =
         TOPTR(riscv_map(~(uintptr_t) 0, sp_phys, size, RISCV_MAP_SYSPAGE));
     private->kern_cpupageptr =
         TOPTR((char *) private->kern_syspageptr + spsize);
 
-    /* Map syspage read-only at a fixed user VA. VPN[2]=1 (0x40000000+) is
-     * copied from the boot page table into every new process page table by
-     * cpu_vmm_mcreate(), so no per-process setup is needed.
+    /* User RO at a fixed VA; cpu_vmm_mcreate() copies this L2 slot into every
+     * process page table.
      */
     riscv_map(RTMUX_SYSPAGE_UADDR, sp_phys, spsize, RISCV_MAP_SYSPAGE_RO);
     private->user_syspageptr = TOPTR(RTMUX_SYSPAGE_UADDR);
 
-    /* Map CPU 0 cpupage read-only at a fixed user VA. Only CPU 0's cpupage is
-     * mapped here; per-CPU remapping (same VA, different PA per hart) will be
-     * wired in later when needed.
-     */
+    /* Only CPU 0's cpupage is mapped for user mode. */
     riscv_map(RTMUX_CPUPAGE_UADDR, sp_phys + spsize, spacing,
               RISCV_MAP_SYSPAGE_RO);
     private->user_cpupageptr = TOPTR(RTMUX_CPUPAGE_UADDR);
 
-    /* Allocate and map a single page for the kcall trampoline. Contains just
-     * ecall + ebreak — used by cpu_force_thread_destroyall and similar to force
-     * a thread back into the kernel. Mapped R+X (no write) so the syspage
-     * itself can be pure R/O.
+    /* kcall trampoline (ecall; ebreak), R+X, used to force a thread back into
+     * the kernel (cpu_force_thread_destroyall).
      */
     paddr_t tramp_pa = calloc_ram(__PAGESIZE, __PAGESIZE);
     if (tramp_pa == NULL_PADDR)
@@ -115,11 +88,6 @@ struct syspage_entry *cpu_alloc_syspage_memory(paddr_t *cpupagep,
         "user_cpupage=%p\n",
         private->kern_syspageptr, private->kern_cpupageptr,
         private->user_syspageptr, private->user_cpupageptr);
-
-    /* Map the page directory pages so the vm_ops can keep all the cpus' page
-     * table mappings consistent. NYI: the vm_ops will need to know the page
-     * directory location for SMP page table synchronization.
-     */
 
     private->cpupage_spacing = spacing;
 

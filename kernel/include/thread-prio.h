@@ -8,24 +8,12 @@
 /*
  * Base and effective thread priority.
  *
- * A thread has a base priority (thread_t.real_priority) that only its own
- * scheduling parameters change: SchedSet, and the sporadic server's drop to its
- * low priority and return. Other threads lend it priority:
- *
- *   - pi_loan:   the highest waiter on a PI mutex it owns, or the ceiling of a
- *                PRIO_PROTECT mutex it holds (kernel/sync/wait.c);
- *   - msg_loan:  the client whose request it is serving, or the notification
- *                it received last (kernel/ipc), or, until a new thread first
- *                runs, the priority of a creator waiting on it
- *                (kernel/thread/lifecycle.c);
- *   - pend_loan: the highest send or notification still queued on the channel
- *                it serves (kernel/ipc).
- *
- * The scheduler runs it at the effective priority, the maximum of the four,
- * cached in thread_t.priority. Nothing else writes these fields;
- * scripts/check-prio-writes.sh fails `make check` on any write outside this
- * header and kernel/sync/wait.c. See docs/pi-pc-design.md "Base and Effective
- * Priority".
+ * The base priority (thread_t.real_priority) changes only by SchedSet and the
+ * sporadic drop and return; pi_loan, msg_loan and pend_loan are what other
+ * threads lend (see the thread_t field comments), and thread_t.priority caches
+ * the maximum of the four. Nothing outside this header and kernel/sync/wait.c
+ * writes them (scripts/check-prio-writes.sh). See docs/pi-pc-design.md "Base
+ * and Effective Priority".
  *
  * msg_loan packs the priority (bits 0-7), a request flag (bit 8: lent by a
  * client in REPLY, as opposed to a notification) and a generation (bits 9-63)
@@ -82,27 +70,22 @@ static inline uint64_t thread_pend_word(const thread_t *thp)
     return __atomic_load_n(&thp->pend_loan, __ATOMIC_ACQUIRE);
 }
 
-/* The channel thp last received on, or -1. */
+/* The channel thp last received on (-1 if none), and its queued loan. */
 static inline int32_t thread_last_chid(const thread_t *thp)
 {
     return pend_loan_chid(thread_pend_word(thp));
 }
-
-/* The loan of the sends still queued on that channel. */
 static inline unsigned thread_pend_prio(const thread_t *thp)
 {
     return pend_loan_prio(thread_pend_word(thp));
 }
 
-/* The base priority: the thread's own scheduling parameter. */
 static inline unsigned thread_base_prio(const thread_t *thp)
 {
     return thp->real_priority;
 }
 
-/* The largest priority lent to thp. A vthread (remote IPC proxy) is shorter
- * than thread_t and carries no loans.
- */
+/* The largest priority lent to thp; a vthread carries no loans. */
 static inline unsigned thread_loan_prio(const thread_t *thp)
 {
     unsigned loan, v;
@@ -126,13 +109,9 @@ static inline unsigned thread_effective_prio(const thread_t *thp)
     return base > loan ? base : loan;
 }
 
-/* The base a thread created by thp starts with: the priority thp runs its own
- * work at. A server serving a request creates threads on its client's behalf
- * (roottask starting a spawned process's first thread), so that is the client's
- * priority, as POSIX inheritance from the spawner requires; otherwise it is
- * thp's base. PI and pending-send loans are never inherited, though a creator
- * that waits for the new thread lends it its running priority until it first
- * runs (thread_create).
+/* The base a thread created by thp starts with: its client's priority while thp
+ * serves a request (POSIX inheritance from the spawner), else thp's base. PI
+ * and pending-send loans are never inherited.
  */
 static inline unsigned thread_inherit_prio(const thread_t *thp)
 {
@@ -146,9 +125,7 @@ static inline unsigned thread_inherit_prio(const thread_t *thp)
     return thp->real_priority;
 }
 
-/* Set the base priority only. The caller then applies the new effective
- * priority (thread_prio_update).
- */
+/* The caller then applies the new effective priority (thread_prio_update). */
 static inline void thread_set_base_prio(thread_t *thp, unsigned prio)
 {
     __atomic_store_n(&thp->real_priority, (uint8_t) prio, __ATOMIC_RELEASE);
@@ -166,10 +143,7 @@ static inline void thread_init_prio(thread_t *thp, unsigned prio)
     thp->pi_loan = 0;
 }
 
-/* Initialise a virtual thread's priority: base and effective prio. A vthread
- * ends at SIZEOF_VTHREAD, before the loan words, so thread_init_prio would
- * write past it.
- */
+/* A vthread ends at SIZEOF_VTHREAD, before the loan words. */
 static inline void vthread_init_prio(thread_t *vthp, unsigned prio)
 {
     vthp->real_priority = (uint8_t) prio;
@@ -202,11 +176,8 @@ static inline void thread_lend_msg(thread_t *thp, unsigned prio, bool request)
                                           __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
 
-/* End a notification loan: a SchedSet replaces the priority a received
- * notification lent, as it replaced the priority the receive wrote into the
- * base before loans were separate. A request loan stays, since its client still
- * waits on thp, and so does a PI or ceiling loan. The caller then applies the
- * new effective priority.
+/* End a notification loan (a SchedSet replaces it). A request, PI or ceiling
+ * loan stays. The caller then applies the new effective priority.
  */
 static inline void thread_end_notification_loan(thread_t *thp)
 {
@@ -229,10 +200,8 @@ static inline uint64_t thread_msg_loan_word(const thread_t *thp)
     return __atomic_load_n(&thp->msg_loan, __ATOMIC_ACQUIRE);
 }
 
-/* Change the priority of the request loan seen as `seen`, only if no newer loan
- * replaced it.
- *
- * Returns whether it did.
+/* Change the priority of the request loan `seen` unless a newer one replaced
+ * it; returns whether it did.
  */
 static inline bool thread_relend_msg(thread_t *thp,
                                      uint64_t seen,
@@ -246,12 +215,9 @@ static inline bool thread_relend_msg(thread_t *thp,
                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 
-/* End the request loan of the generation seen in `seen`, unless a newer loan
- * replaced it: a new generation with no priority. A REPLY propagation changing
- * only the priority meanwhile does not stop it.
- *
- * Returns whether it ended the loan. The caller then applies the new effective
- * priority (thread_prio_update, thread_prio_settle).
+/* End the request loan of generation `seen` unless a newer loan replaced it (a
+ * priority-only change does not stop it); returns whether it did. The caller
+ * then applies the new effective priority.
  */
 static inline bool thread_end_msg_loan(thread_t *thp, uint64_t seen)
 {
@@ -266,28 +232,22 @@ static inline bool thread_end_msg_loan(thread_t *thp, uint64_t seen)
                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED))
             return true;
 
-        /* `seen` is now the current word: retry only if just the priority
-         * changed.
-         */
+        /* Retry only if just the priority changed. */
         if ((seen & ~MSG_LOAN_PRIO_MASK) != want)
             return false;
     }
 }
 
-/* End the request loan of a server that has no client left. A receive that made
- * a client its client installs the loan after it published the link, so a
- * client that left in between found no loan to end; the loan then stays until
- * this runs. The caller applies the new effective priority.
+/* End the request loan of a server with no client left: a receive installs the
+ * loan after publishing the client link, so a client that left in between found
+ * none to end.
  *
- * The fence pairs with the one in thread_client_departed: the departing side
- * stores the client link and then loads the loan, this side stores the loan and
- * then loads the link, so with both fences at least one of them sees the
- * other's store and a loan installed after the client left is ended by one of
- * them. The generation alone cannot replace that: a notification lend or a
- * REPLY propagation also bumps it, so a loan install that failed on a
- * generation change could not tell a departed client from a busy server.
+ * Returns whether it ended one.
  *
- * Returns whether it ended a loan.
+ * The fence pairs with thread_client_departed's: one side stores the link then
+ * loads the loan, the other stores the loan then loads the link, so one of them
+ * ends a loan installed after the client left. The generation cannot do this,
+ * since notification lends and REPLY propagation also bump it.
  */
 static inline bool thread_end_orphan_loan(thread_t *srv)
 {
@@ -300,16 +260,12 @@ static inline bool thread_end_orphan_loan(thread_t *srv)
     return thread_end_msg_loan(srv, now);
 }
 
-/* The one way a server stops serving `client`: take the client link, then end
- * the loan the client lent. It serves every departure: a timeout, signal or
- * channel destroy of the client (force_ready), the server naming another client
- * or none (MsgCurrent), and a receive that finds its client already gone. It
- * takes only atomics, so it is safe in timer and event context.
+/* The one way a server stops serving `client` (every departure): take the
+ * client link, then end its loan. Atomics only, so safe in timer and event
+ * context.
  *
- * Returns whether the loan ended, and so whether the server's priority must be
- * reapplied. A caller in thread context with no lock held does so with
- * thread_prio_update; one that may not (force_ready) calls
- * thread_prio_defer_settle.
+ * Returns whether the priority must be reapplied (thread_prio_update, or
+ * thread_prio_defer_settle where that is not allowed).
  */
 static inline bool thread_client_departed(thread_t *srv, thread_t *client)
 {
@@ -317,9 +273,8 @@ static inline bool thread_client_departed(thread_t *srv, thread_t *client)
     uint64_t seen;
     bool ended;
 
-    /* Read the loan before the client link, as the REPLY walk does: a receive
-     * sets the new client before it bumps the generation. A vthread carries no
-     * loan.
+    /* Read the loan before the client link: a receive sets the new client
+     * before it bumps the generation.
      */
     seen = TYPE_MASK(srv->type) == TYPE_THREAD ? thread_msg_loan_word(srv) : 0;
     if (!__atomic_compare_exchange_n(&srv->client, &expect, NULL, false,
@@ -331,16 +286,13 @@ static inline bool thread_client_departed(thread_t *srv, thread_t *client)
     return ended;
 }
 
-/* Whether thp's message loan came from a client (it ends when the server has no
- * client left) rather than a notification (it ends at the next receive).
- */
+/* Whether thp's message loan came from a client rather than a notification. */
 static inline bool thread_msg_loan_is_request(const thread_t *thp)
 {
     return (thread_msg_loan_word(thp) & MSG_LOAN_REQUEST) != 0;
 }
 
-/* thp starts a receive on chid. A new channel replaces the old one and ends the
- * loan lent for it; the same channel keeps its loan.
+/* thp starts a receive on chid: a new channel ends the old one's loan.
  *
  * Returns whether a loan ended, so the caller settles thp's priority.
  */
@@ -356,9 +308,8 @@ static inline bool thread_serve_channel(thread_t *thp, int32_t chid)
     return false;
 }
 
-/* Set the pending-send loan of the channel thp serves while that channel is
- * still chid: the head of its queue, read under its lock. A thread that
- * received on another channel since keeps the loan of that one.
+/* Set the pending-send loan (the queue head, read under its lock) while thp
+ * still serves chid.
  */
 static inline void thread_set_pend_loan_on(thread_t *thp,
                                            int32_t chid,
@@ -376,16 +327,13 @@ static inline void thread_set_pend_loan_on(thread_t *thp,
         ;
 }
 
-/* Set the pending-send loan of the channel thp last received on. */
 static inline void thread_set_pend_loan(thread_t *thp, unsigned prio)
 {
     thread_set_pend_loan_on(thp, thread_last_chid(thp), prio);
 }
 
-/* Raise the pending-send loan to at least prio (a send was queued on chid),
- * only while chid is still the channel thp serves.
- *
- * Returns whether it rose.
+/* Raise the pending-send loan to at least prio while thp still serves chid;
+ * returns whether it rose.
  */
 static inline bool thread_raise_pend_loan(thread_t *thp,
                                           int32_t chid,
@@ -435,34 +383,25 @@ static inline unsigned channel_pending_loan_locked(channel_t *chp)
 }
 
 /* Raise the pending-send loan to `pending` on every thread of chp's process
- * that last received on chp (a send or notification was queued there) and
- * reapply; with `walk`, also carry the change along what each is blocked in.
- * The raise is made under chp->lock and goes no higher than the pending loan
- * then, so a send received before the raise lends nothing. Each thread keeps
- * its own partition. The thread vector is read at most 32 slots per hold of the
- * process's vec_slock. The caller holds no spinlock. Defined in
- * kernel/sync/wait.c.
+ * that last received on chp and reapply; with `walk`, also along what each is
+ * blocked in. The raise is capped under chp->lock by the pending loan then.
+ * Reads at most 32 thread slots per vec_slock hold. The caller holds no
+ * spinlock.
  */
 void rdecl channel_lend_pending(channel_t *chp, unsigned pending, bool walk);
 
-/* Set thp's pending-send loan again from the queue of the channel it last
- * received on, or to nothing when that channel is gone. A loan is otherwise
- * reset only by thp's own next receive or reply, so a thread that received once
- * and moved on keeps the priority of a send another thread has long since
- * taken. The caller holds no spinlock and then applies the new effective
- * priority. Defined in kernel/ipc/fastmsg.c.
+/* Reset thp's pending-send loan from its last channel's queue (nothing if the
+ * channel is gone), so a stale loan does not outlive its send. The caller holds
+ * no spinlock and then applies the new effective priority.
  */
 void rdecl thread_pend_loan_resettle(thread_t *thp);
 
-/* Bring thp->priority to thread_effective_prio(thp) through adjust_priority,
- * then carry the change along the chain thp is blocked in: a PI mutex it waits
- * on, the server it is REPLY-blocked on, or the servers of the channel it is
- * SEND-blocked on, up to CONFIG_PRIO_REPLY_DEPTH IPC hops. The caller holds no
+/* Bring thp->priority to thread_effective_prio(thp), then carry the change
+ * along the chain thp is blocked in (PI mutex, REPLY server, SEND channel
+ * servers) up to CONFIG_PRIO_REPLY_DEPTH IPC hops. The caller holds no
  * spinlock.
  *
- * Returns whether thp->priority changed. adjust_priority() ignores its
- * partition argument, so dpp is passed through for its callers' sake only.
- * Defined in kernel/sync/wait.c.
+ * Returns whether thp->priority changed.
  */
 bool rdecl thread_prio_update_dpp(thread_t *thp,
                                   kdispatch_t *dpp,
@@ -473,43 +412,28 @@ static inline void thread_prio_update(thread_t *thp)
     (void) thread_prio_update_dpp(thp, thp->dpp, 1);
 }
 
-/* A client left server srv and its loan ended (thread_client_departed) in a
- * context that may not take the PI lock or walk a wait chain (force_ready runs
- * from timer and event delivery under caller locks): queue srv on this hart's
- * list of servers whose priority is stale, unless a hart's list already holds
- * it. The hart holding srv settles it, following the chain srv is blocked in as
- * the REPLY propagation does, at its next kernel exit, before it resumes or
- * idles (idle_settle_deferred when it idles), and, on SMP only, also in the
- * idle loop before it sleeps (idle_settle_deferred again). srv need be neither
- * running nor ready: a server blocked on a second server is settled too. Takes
- * one spinlock (LOCK_CLASS_PRIO_DEFER), under which only a CONFIG_DEBUG_INJECT
- * kernel takes another, a debug-class leaf.
+/* Queue srv, whose loan ended where no PI lock or chain walk is allowed
+ * (force_ready), on this hart's stale-priority list unless already queued. The
+ * hart settles it, chain included, at its next kernel exit or in the idle loop
+ * (idle_settle_deferred). Takes only LOCK_CLASS_PRIO_DEFER.
  */
 void rdecl thread_prio_defer_settle(thread_t *srv);
 
-/* Settle the servers queued on this hart, in thread context with no spinlock
- * held. Reapplies thread_effective_prio, so a settle another path did meanwhile
- * makes it a no-op.
- */
+/* Settle this hart's queued servers; thread context, no spinlock held. */
 void rdecl thread_prio_run_deferred(void);
 
-/* Take thp off its hart's queue before it is freed, after the RCU drain that
- * ends every departure still able to queue it and before the pin wait that ends
- * a settle already running on it.
- */
+/* Dequeue thp before it is freed: after the RCU drain, before the pin wait. */
 void rdecl thread_prio_defer_cancel(thread_t *thp);
 
 /* Servers queued on each hart, for the kernel exit's cheap test. */
 extern _Atomic unsigned prio_defer_pending[CONFIG_PROCESSORS_MAX];
 
-/* Recheck after storing thp->priority directly on the IPC fast path, where thp
- * was on no queue: reapply if a concurrent loan change raced the store.
+/* After the IPC fast path stores thp->priority directly: reapply if a
+ * concurrent loan change raced the store.
  */
 void rdecl thread_prio_settle(thread_t *thp);
 
-/* REPLY-propagation overflows: walks that stopped at CONFIG_PRIO_REPLY_DEPTH.
- * Exported in /sys/kstats as prio.reply_depth_overflow.
- */
+/* REPLY walks that stopped at CONFIG_PRIO_REPLY_DEPTH (/sys/kstats). */
 extern _Atomic uint64_t prio_reply_depth_overflow;
 
 #endif /* KERNEL_INTERNAL */

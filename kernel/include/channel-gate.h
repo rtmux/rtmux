@@ -14,24 +14,16 @@
 
 #include <stdint.h>
 
-/* Distinct holder pids a gated global channel records before its destroy falls
- * back to revoking in every process table (global_channel_t.gate_holders). The
- * gated channels in the tree have their creator and one or two clients as
- * holders; eight covers a server with a handful of delegated clients for 32
- * bytes in each global_channel_t. Past it destroy is still correct, only a walk
- * of every table, and /sys/kstats channel.gate_overflows counts each record
- * that overflowed.
+/* Holder pids a gated global channel records before destroy falls back to
+ * revoking in every process table (still correct, only slower; counted in
+ * /sys/kstats channel.gate_overflows).
  */
 #define GLOBAL_CHANNEL_GATE_HOLDERS 8
 
-/* Context of a gating cap minted over a global channel: the tag bit plus the
- * channel's global_channel_vector index, which fits the chid field (VECTOR_MAX,
- * asserted in kernel/ipc/channel-gate.c). A transfer recognizes a gating cap by
- * it and finds the channel in O(1) by the index, then checks the vector still
- * holds that object before touching it. The shape is bit 63 set and bits 16 to
- * 62 clear. An endpoint cap over a connection has a coid context, a 32-bit
- * value sign-extended at worst, and never has it: with bit 63 set, bits 32 to
- * 62 are set too.
+/* Gating-cap context: bit 63 set, bits 16..62 clear, the low bits the
+ * global_channel_vector index (checked against the vector before use). A coid
+ * context is a sign-extended 32-bit value, so with bit 63 set its bits 32..62
+ * are set too and it never matches.
  */
 #define RTMUX_CAP_CONTEXT_CHANNEL_GATE (1ULL << 63)
 #define RTMUX_CAP_CONTEXT_CHANNEL_GATE_CHID 0xffffULL

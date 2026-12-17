@@ -5,24 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/** ***********************************************************************
- *************************************************************************
- *
- * This file may be overridden in a CPU specific directory with code optimized
- * for the particular machine.
- */
-
 #include <unistd.h>
 #include <core/globals.h>
 
 #define XFER_CHUNKSIZE 4096
-
-unsigned(xferiov_pos)(CPU_REGISTERS *regs)
-{
-    /*  uintptr_t           *ip = (uintptr_t *)REGIP(regs); */
-
-    return 0;
-}
 
 static void xfer_cpy(thread_t *thp, char *dst, char *src, size_t nbytes)
 {
@@ -36,10 +22,9 @@ static void xfer_cpy(thread_t *thp, char *dst, char *src, size_t nbytes)
     } while (nbytes -= size);
 }
 
-/* Read the entry at e once, into a snapshot, so the base and the length that
- * are checked and used are the pair that was read: another thread sharing the
- * vector can rewrite an entry at any time. The entry must lie inside bound (0:
- * no check) and its offset off must not pass its end.
+/* Snapshot the entry once, so the checked base and length are the pair used
+ * even if another thread rewrites it. It must lie inside bound (0: no check)
+ * with off not past its end.
  *
  * Returns 0 or fault.
  */
@@ -66,10 +51,9 @@ static int xfer_entry(const iov_t *e,
     return 0;
 }
 
-/* Move data until a vector runs out, or a bounded walk has done its step of
- * work. A fault longjmps to the env xferiov armed, leaving in_copy to say
- * whether it stopped a copy or the read of an entry. On XFER_YIELD the walk
- * holds the position to resume from and msglen counts the bytes moved.
+/* Move data until a vector runs out or a bounded walk's step is done. On a
+ * fault in_copy says whether a copy or an entry read stopped; on XFER_YIELD w
+ * holds the resume position and msglen the bytes moved.
  */
 static int xferiov_walk(thread_t *sthp, struct xfer_walk *w)
 {
@@ -128,9 +112,8 @@ static int xferiov_walk(thread_t *sthp, struct xfer_walk *w)
     }
 }
 
-/* Copy between two iov vectors from the position in w. The caller has armed the
- * fault handlers for the user side; the fault env is armed here, around the
- * whole walk, so a fault in an entry load or in the copy returns its status.
+/* Copy between two iov vectors from w. The caller arms the fault handlers; the
+ * env armed here turns a fault anywhere in the walk into its status.
  */
 int(xferiov)(thread_t *sthp, struct xfer_walk *w)
 {

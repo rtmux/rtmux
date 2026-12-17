@@ -6,6 +6,7 @@
  */
 
 #include <core/globals.h>
+#include "ext-pid.h"
 #include <sys/memmsg.h>
 
 struct kcall_args_stack_cont {
@@ -15,15 +16,9 @@ struct kcall_args_stack_cont {
     struct _thread_attr *attr;
 };
 
-/* Resume a thread waiting for a stack to be allocated (PRIV kernel extension
- * body).
- *
- * Looks up the target (pid, tid) in STATE_STACK and either fails it with an
- * errno (marking it for self-kill) or records the allocated stack address /
- * size before readying it. prp->vec_slock guards the lookup and the thp field
- * mutations; ready() takes its own sched_slock, so this lock is dropped before
- * calling it (avoiding a PROCVEC-over-SCHED rank inversion). Parameters:
- *   data : pointer to a struct kcall_args_stack_cont (pid, tid, err, attr)
+/* Resume a thread in STATE_STACK with its allocated stack, or fail it with
+ * kap->err (self-kill). prp->vec_slock guards the lookup and the thp writes; it
+ * is dropped before ready(), whose sched_slock ranks below PROCVEC.
  */
 void kext_stack_cont(void *data)
 {
@@ -32,11 +27,8 @@ void kext_stack_cont(void *data)
     thread_t *act = get_active_thread(get_cpunum()), *thp;
     int status;
 
-    if (!(prp = lookup_pid_rcu(kap->pid))) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
+    if (!(prp = kext_lookup_pid(act, kap->pid)))
         return;
-    }
     rcu_read_lock(&tthread_rcu);
     kspinlock_lock(&prp->vec_slock);
     if ((thp = vector_lookup2(&prp->threads, (unsigned) (kap->tid - 1))) ==
@@ -57,9 +49,7 @@ void kext_stack_cont(void *data)
         return;
     }
 
-    /* A thread of a process whose exit has begun does not start: its address
-     * space goes with the exit. It dies instead.
-     */
+    /* A thread of an exiting process dies instead of starting. */
     if (kap->err ||
         (prp->flags & (RTMUX_FLG_PROC_TERMING | RTMUX_FLG_PROC_DESTROYALL))) {
         thp->status = (void *) (intptr_t) (kap->err ? kap->err : ESRCH);
@@ -83,8 +73,6 @@ void kext_stack_cont(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* stack_cont wrapper: servers/roottask/proc/kext-wrappers.c */
-
 struct kcall_args_stack_wait_info {
     union sigval value;
     pid_t *ppid;
@@ -92,14 +80,9 @@ struct kcall_args_stack_wait_info {
     struct _thread_attr *attr;
 };
 
-/* Retrieve a stack-waiting thread's saved attributes (kernel extension body).
- *
- * Decodes the (process-index, tid) pair from the sync value, and if the
- * matching thread is in STATE_STACK, copies out its stack address / size and
- * thread-attr flags. process_rcu covers the process_vector read and the field
- * reads on thp; prp->vec_slock covers the inner thp lookup. Parameters:
- *   data : pointer to a struct kcall_args_stack_wait_info (in: value;
- *          out: ppid, ptid, attr)
+/* Copy out the saved attributes of the STATE_STACK thread that the sync value's
+ * (process index, tid) names. process_rcu covers the process_vector read and
+ * prp; vec_slock covers the thp lookup and reads.
  */
 void kext_stack_wait_info(void *data)
 {
@@ -141,5 +124,3 @@ void kext_stack_wait_info(void *data)
     rcu_read_unlock(&process_rcu);
     SETKSTATUS(get_active_thread(get_cpunum()), ret);
 }
-
-/* stack_wait_info wrapper: servers/roottask/proc/kext-wrappers.c */

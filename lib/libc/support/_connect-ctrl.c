@@ -69,11 +69,6 @@ static int connect_send(const struct _connect_ctrl *ctrl,
 #define max(a, b) (((a) > (b)) ? (a) : (b))
 #endif
 
-#define CTRL_ALLOC(flag, len) \
-    (((flag) & FLAG_STACK_ALLOC) ? alloca((len)) : malloc((len)))
-#define CTRL_FREE(flag, data) \
-    (((flag) & FLAG_STACK_ALLOC) ? ((void) 0) : free((data)))
-
 static const struct _io_connect_entry _connect_proc_entry = {
     RTMUX_LOCAL_NODE,
     PATH_PID,
@@ -362,7 +357,6 @@ static int _connect_request(struct _connect_ctrl *ctrl,
 
         if (reply->nentries) {
             char *save;
-            const struct _io_connect_entry *save_entry;
             void *buff;
             unsigned path_len;
             uint16_t cnt, num;
@@ -376,7 +370,7 @@ static int _connect_request(struct _connect_ctrl *ctrl,
             if (path_skip > 1 && path[path_skip - 1] == '/')
                 path_skip--;
 
-            save = CTRL_ALLOC(ctrl->flags, path_len + path_skip);
+            save = alloca(path_len + path_skip);
             if (!save) {
                 errno = ENOMEM;
                 return -1;
@@ -384,21 +378,11 @@ static int _connect_request(struct _connect_ctrl *ctrl,
             memcpy(save, path, path_skip);
             memcpy(save + path_skip, buff, path_len);
 
-            if (ctrl->flags & FLAG_REUSE_BUFFER) {
-                msg->reply_max -= (uint16_t) (num * sizeof *entry);
-                entry = buffer;
-                save_entry = NULL;
-            } else {
-                save_entry = entry =
-                    CTRL_ALLOC(ctrl->flags, num * sizeof(*entry));
-                if (!save_entry) {
-                    CTRL_FREE(ctrl->flags, save);
-                    errno = ENOMEM;
-                    return -1;
-                }
-                memcpy((void *) entry, buffer, num * sizeof(*entry));
-                buff = buffer;
-            }
+            /* The entries stay at the head of the reply buffer, out of reach of
+             * the replies to the requests below.
+             */
+            msg->reply_max -= (uint16_t) (num * sizeof *entry);
+            entry = buffer;
 
             msg->entry_max--;
             for (; cnt > 0; entry++, cnt--) {
@@ -462,12 +446,7 @@ static int _connect_request(struct _connect_ctrl *ctrl,
                 }
             }
             msg->entry_max++;
-
-            if (ctrl->flags & FLAG_REUSE_BUFFER)
-                msg->reply_max += (uint16_t) (num * sizeof *entry);
-            else
-                CTRL_FREE(ctrl->flags, (void *) save_entry);
-            CTRL_FREE(ctrl->flags, save);
+            msg->reply_max += (uint16_t) (num * sizeof *entry);
 
         } else {
             /* Symlink — new path to traverse */
@@ -661,7 +640,7 @@ int _connect_ctrl(struct _connect_ctrl *ctrl,
         struct _io_connect_link_reply reply;
         char filler[MIN_FILLER_SIZE];
     } *buffer;
-    int oflag, freebuffer;
+    int oflag;
 
     ctrl->chroot_len = 0;
 
@@ -686,19 +665,14 @@ onemoretime:
     ctrl->response_len = (int) response_len;
     ctrl->response = response;
 
-    ctrl->flags |= FLAG_STACK_ALLOC;
-    ctrl->flags |= FLAG_REUSE_BUFFER;
-
     if (ctrl->fds || (ctrl->flags & FLAG_MALLOC_FDS) ||
         response_len < sizeof(*buffer)) {
-        freebuffer = 1;
-        buffer = CTRL_ALLOC(ctrl->flags, max(response_len, sizeof(*buffer)));
+        buffer = alloca(max(response_len, sizeof(*buffer)));
         if (!buffer) {
             errno = ENOMEM;
             return -1;
         }
     } else {
-        freebuffer = 0;
         buffer = response;
     }
     ctrl->reply = (void *) buffer;
@@ -748,13 +722,8 @@ onemoretime:
                (errno == ENOSYS || errno == ENOENT) &&
                (int) msg->file_type != save_ftype &&
                msg->file_type != (unsigned) _FTYPE_MATCHED) {
-        if (freebuffer)
-            CTRL_FREE(ctrl->flags, buffer);
         save_ftype = (int) msg->file_type;
         goto onemoretime;
     }
-
-    if (freebuffer)
-        CTRL_FREE(ctrl->flags, buffer);
     return fd;
 }

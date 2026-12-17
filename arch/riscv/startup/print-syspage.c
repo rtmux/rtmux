@@ -5,12 +5,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * \brief Print the system page.
- *
- * \license Apache 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
- */
-
 #include "print-syspage.h"
 
 static void print_typed_strings(void)
@@ -34,7 +28,6 @@ static void print_typed_strings(void)
         i = (i + (sizeof(uint32_t) - 1)) & ~(sizeof(uint32_t) - 1);
     }
 }
-
 
 static void print_strings(void)
 {
@@ -60,7 +53,6 @@ static void print_strings(void)
     kprintf("\n");
 }
 
-
 static void print_system_private(void)
 {
     struct system_private_entry *private =
@@ -76,12 +68,10 @@ static void print_system_private(void)
             private->cpupage_spacing);
 }
 
-
 static char *get_string(unsigned off)
 {
     return &_SYSPAGE_ENTRY(PSP_SYSPAGE, strings)->data[off];
 }
-
 
 #if !defined(CONFIG_PSP_STARTUP)
 static void asinfo_string_name(struct asinfo_entry *curr)
@@ -115,7 +105,6 @@ static void asinfo_string_name(struct asinfo_entry *curr)
 }
 #endif
 
-
 static void print_asinfo(void)
 {
     struct asinfo_entry *as = _SYSPAGE_ENTRY(PSP_SYSPAGE, asinfo);
@@ -141,14 +130,12 @@ static void print_asinfo(void)
     }
 }
 
-
 static void print_hwinfo(void)
 {
     hwi_tag *tag = (hwi_tag *) _SYSPAGE_ENTRY(PSP_SYSPAGE, hwinfo);
     void *base;
     void *next;
     char *name;
-
 
     while (tag->prefix.size != 0) {
         next = (hwi_tag *) ((uint32_t *) tag +
@@ -180,7 +167,6 @@ static void print_hwinfo(void)
         tag = next;
     }
 }
-
 
 static void print_qtime(void)
 {
@@ -236,7 +222,6 @@ static void print_cacheattr(void)
                 PSP_NATIVE_ENDIAN32(cache[i].next));
     }
 }
-
 
 static void print_intrgen(char *name, struct __intrgen_data *gen)
 {
@@ -333,9 +318,7 @@ static struct debug_syspage_section sp_section[] = {
     PRT_SYSPAGE_RTN(intrinfo),       PRT_SYSPAGE_RTN(smp),
     PRT_SYSPAGE_RTN(pminfo),         PRT_SYSPAGE_RTN(build_info),
 
-/* This second include of print_sysp.h will cause the CPU_PRT_SYSPAGE_RTN
- * definitions for the various routines to be added.
- */
+/* The second include adds the CPU_PRT_SYSPAGE_RTN routines. */
 #include "print-syspage.h"
 };
 
@@ -356,25 +339,33 @@ void print_syspage_enable(const char *name)
     for (i = 0; i < NUM_ELTS(sp_section); ++i) {
         if (!strcmp(sp_section[i].name, name)) {
             sp_section[i].flags =
-                (unsigned short) (sp_section[i].flags & off_mask);
-            sp_section[i].flags =
-                (unsigned short) (sp_section[i].flags | on_bit);
+                (unsigned short) ((sp_section[i].flags & off_mask) | on_bit);
         }
         if (on_bit & EXPLICIT_ENABLE) {
-            /* If we have an explict enable, we mark all the sections as
-             * implicitly disabled so that we don't print them out unless we end
-             * up with an explict enablement of the entry
-             */
+            /* An explicit enable implicitly disables every other section. */
             sp_section[i].flags |= IMPLICIT_DISABLE;
         }
     }
 }
 
+/* Whether section i is printed: on this type of system page and not disabled
+ * (an explicit enable overrides the implicit disable).
+ */
+static bool sp_section_on(unsigned i)
+{
+    unsigned flags = sp_section[i].flags;
+    unsigned type = (flags >> SYSPAGE_TYPE_SHIFT) & SYSPAGE_TYPE_MASK;
+
+    if (flags & EXPLICIT_ENABLE)
+        flags &= ~(unsigned) IMPLICIT_DISABLE;
+    if (type != 0 && type != (unsigned) (PSP_NATIVE_ENDIAN16(PSP_SYSPAGE->type) + 1))
+        flags |= EXPLICIT_DISABLE;
+    return !(flags & (EXPLICIT_DISABLE | IMPLICIT_DISABLE));
+}
+
 void print_syspage_sections(void)
 {
     unsigned i;
-    unsigned flags;
-    unsigned type;
 
     kprintf("Header size=0x%x, Total Size=0x%x, #Cpu=%d, Type=%d\n",
             PSP_NATIVE_ENDIAN16(PSP_SYSPAGE->size),
@@ -384,45 +375,20 @@ void print_syspage_sections(void)
 
 #if !defined(CONFIG_PSP_STARTUP)
     if (syspage_cross_endian) {
-        /* need to swap the various section's entry_off/entry_size fields ahead
-         * of time since some sections depend on other sections ( for example
-         * asinfo and hwinfo are printing data from the strings section
-         */
+        /* Swap every section first: asinfo and hwinfo print from strings. */
         for (i = 0; i < NUM_ELTS(sp_section); ++i) {
-            flags = sp_section[i].flags;
-            if (flags & EXPLICIT_ENABLE) {
-                flags &= ~(unsigned) IMPLICIT_DISABLE;
-            }
-            type = (flags >> SYSPAGE_TYPE_SHIFT) & SYSPAGE_TYPE_MASK;
-            if (!((type == 0) ||
-                  (type == (PSP_NATIVE_ENDIAN16(PSP_SYSPAGE->type) + 1)))) {
-                /* Not a section on this system page */
-                flags |= EXPLICIT_DISABLE;
-            }
-            if (!(flags & (EXPLICIT_DISABLE | IMPLICIT_DISABLE))) {
-                if (sp_section[i].flags & INFO_SECTION) {
-                    syspage_entry_info *info =
-                        (void *) ((uint8_t *) PSP_SYSPAGE + sp_section[i].loc);
-                    ENDIAN_SWAP16(&info->entry_off);
-                    ENDIAN_SWAP16(&info->entry_size);
-                }
+            if (sp_section_on(i) && (sp_section[i].flags & INFO_SECTION)) {
+                syspage_entry_info *info =
+                    (void *) ((uint8_t *) PSP_SYSPAGE + sp_section[i].loc);
+                ENDIAN_SWAP16(&info->entry_off);
+                ENDIAN_SWAP16(&info->entry_size);
             }
         }
     }
 #endif
 
     for (i = 0; i < NUM_ELTS(sp_section); ++i) {
-        flags = sp_section[i].flags;
-        if (flags & EXPLICIT_ENABLE) {
-            flags &= ~(unsigned) IMPLICIT_DISABLE;
-        }
-        type = (flags >> SYSPAGE_TYPE_SHIFT) & SYSPAGE_TYPE_MASK;
-        if (!((type == 0) ||
-              (type == (PSP_NATIVE_ENDIAN16(PSP_SYSPAGE->type) + 1)))) {
-            /* Not a section on this system page */
-            flags |= EXPLICIT_DISABLE;
-        }
-        if (!(flags & (EXPLICIT_DISABLE | IMPLICIT_DISABLE))) {
+        if (sp_section_on(i)) {
             kprintf("Section:%s ", sp_section[i].name);
             if (sp_section[i].flags & INFO_SECTION) {
                 syspage_entry_info *info;

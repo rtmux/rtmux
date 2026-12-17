@@ -9,34 +9,21 @@
 #include <core/globals.h>
 #include "reply-client.h"
 #include <user-slice.h>
-/* #define   MSG_XFER_CHUNK_SIZE     1024 */
 
 
 static int msg_current_take(thread_t *act, struct kcall_args_msg_current *kap);
 
-/* Establish the calling thread as the server for a given rcvid (msg_current
- * kcall).
- *
- * Binds act as the server of the reply-blocked client thread named by
- * kap->rcvid, disowning any prior client, and propagates the client's priority
- * to act (priority inheritance) unless the channel is fixed-priority.
- * Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args; kap->rcvid identifies the client thread
- * Return value: EOK on success; ESRCH if the rcvid no longer names a
- *               reply-blocked client. Either way the loan of the prior client
- *               has ended.
+/* msg_current: make act the server of the reply-blocked client kap->rcvid and
+ * inherit its priority unless the channel is fixed-priority. EOK or ESRCH;
+ * either way the prior client's loan has ended.
  */
 int kdecl ksys_msg_current(thread_t *act, struct kcall_args_msg_current *kap)
 {
     bool ended;
     int r;
 
-    /* Disown act's prior client, if any, and end the loan it lent, whatever
-     * this call then does: a call that fails must not leave act running at the
-     * priority of a client it no longer serves. The prior client briefly
-     * observes server=0 with act->client cleared; eventually consistent for its
-     * own ksys_msg_current.
+    /* End the prior client's loan whatever this call then does: a failed call
+     * must not leave act at the priority of a client it no longer serves.
      */
     ended = thread_disown_client(act);
     if (ended)
@@ -44,10 +31,9 @@ int kdecl ksys_msg_current(thread_t *act, struct kcall_args_msg_current *kap)
 
     r = kap->rcvid == 0 ? EOK : msg_current_take(act, kap);
 
-    /* A new client's loan, once taken, replaced the ended one and was applied
-     * by msg_current_take; with none, or on an error return, apply the end.
-     * Applying can switch act out, and the trap path writes a returned status
-     * only while act still runs, so publish the status first.
+    /* With no new loan (none, or an error), apply the end. That can switch act
+     * out, and the trap path writes a returned status only while act still
+     * runs, so publish the status first.
      */
     if (ended && (kap->rcvid == 0 || r != EOK)) {
         if (r != ENOERROR) {
@@ -62,11 +48,14 @@ int kdecl ksys_msg_current(thread_t *act, struct kcall_args_msg_current *kap)
     return r;
 }
 
-/* Make the client named by kap->rcvid act's current one and lend its priority.
- *
- * Returns EOK on success, ESRCH if the rcvid no longer names a reply-blocked
- * client, or ENOERROR when lookup_rcvid already set the error.
- */
+/* thp is reply-blocked with its receive complete, specialret() included. */
+static bool msg_current_ready(const thread_t *thp)
+{
+    return (thp->state == STATE_REPLY || thp->state == STATE_NET_REPLY) &&
+           !(thp->internal_flags & RTMUX_ITF_SPECRET_PENDING);
+}
+
+/* Returns EOK, ESRCH, or ENOERROR when lookup_rcvid already set the error. */
 static int msg_current_take(thread_t *act, struct kcall_args_msg_current *kap)
 {
     connect_t *cop;
@@ -76,57 +65,21 @@ static int msg_current_take(thread_t *act, struct kcall_args_msg_current *kap)
     kdispatch_t *new_dpp = NULL;
     unsigned notify_prio = 0;
 
-    /* lookup_rcvid runs unlocked: the chancons/threads vec_lookups share the
-     * helper-level vec_slock race surface common to every IPC kcall.
-     */
-    if ((cop = lookup_rcvid((kcall_args_t *) (void *) kap, kap->rcvid, &thp)) ==
-        NULL) {
+    cop = lookup_rcvid((kcall_args_t *) (void *) kap, kap->rcvid, &thp);
+    if (!cop)
         return ENOERROR;
-    }
 
-    /* Make sure thread is replied blocked on a channel owned by this process.
-     */
-    if (thp->state != STATE_REPLY && thp->state != STATE_NET_REPLY) {
+    if (!msg_current_ready(thp) || !(cop = reply_client_connection(thp, cop)))
         return ESRCH;
-    }
 
-    /* Verify that the message has been fully received, and that the receiving
-     * thread has completed any specialret() processing that needs to be done.
-     */
-    if (thp->internal_flags & RTMUX_ITF_SPECRET_PENDING) {
-        return ESRCH;
-    }
-
-    cop = reply_client_connection(thp, cop);
-    if (!cop) {
-        return ESRCH;
-    }
-
-    /* Take cop->lock (LOCK_CLASS_CONNECT) on the *final* cop — i.e.
-     * thp->blocked_on after the VCONNECT swap. Re-verify the state predicates
-     * under the lock (drop-and-recheck): a concurrent ksys_msg_replyv /
-     * ksys_msg_error / force_ready on another CPU may have moved thp out of
-     * STATE_REPLY between the unlocked checks above and the locked section.
-     */
-    kspinlock_lock(&cop->lock);
-    if (thp->state != STATE_REPLY && thp->state != STATE_NET_REPLY) {
-        kspinlock_unlock(&cop->lock);
-        return ESRCH;
-    }
-    if (thp->internal_flags & RTMUX_ITF_SPECRET_PENDING) {
-        kspinlock_unlock(&cop->lock);
-        return ESRCH;
-    }
-    if (thp->blocked_on != cop) {
-        kspinlock_unlock(&cop->lock);
-        return ESRCH;
-    }
-
-    /* A channel destroy clears cop->channel under neither lock; the rcvid
+    /* Lock the final cop (after the VCONNECT swap) and recheck: a concurrent
+     * reply, error or force_ready may have moved thp out of STATE_REPLY. A
+     * channel destroy clears cop->channel under neither lock; the rcvid
      * lookup's RCU-sched section keeps a channel read here allocated.
      */
-    chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
-    if (!chp) {
+    kspinlock_lock(&cop->lock);
+    if (!msg_current_ready(thp) || thp->blocked_on != cop ||
+        !(chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE))) {
         kspinlock_unlock(&cop->lock);
         return ESRCH;
     }
@@ -140,15 +93,10 @@ static int msg_current_take(thread_t *act, struct kcall_args_msg_current *kap)
     thp->args.ms.server = act;
     act->client = thp;
 
-    /* act says the request under this rcvid is its to answer, whatever it
-     * received the rcvid for before.
-     */
     msg_request_received(act, thp, cop);
 
-    /* Snapshot the PI inputs while holding cop->lock; cop->lock must be dropped
-     * before adjust_priority() because adjust_priority acquires sched_slock
-     * (SCHED), and SCHED < CONNECT — the rank rule forbids holding cop->lock
-     * while taking sched_slock.
+    /* Snapshot the PI inputs under cop->lock; the lend below takes sched_slock,
+     * and SCHED < CONNECT forbids holding cop->lock then.
      */
     if ((chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0) {
         do_pi = 1;
@@ -164,19 +112,13 @@ static int msg_current_take(thread_t *act, struct kcall_args_msg_current *kap)
 
     /* The loan update can displace act before the dispatcher writes status. */
     SETKSTATUS(act, EOK);
-    /* PI propagation — outside cop->lock to honor SCHED-vs-CONNECT rank. */
     if (do_pi) {
-        /* act now serves thp, which lends its priority until act replies. Read
-         * thp's priority after act->client = thp is published, not snapshotted
-         * under cop->lock: a REPLY propagation that raced the snapshot fails
-         * its swap against the generation this lend starts, so a stale value
-         * here would stay.
-         */
+        /* thp's priority is read after publication (reply_client_priority). */
         CRITICAL_INHERIT(act, thp);
         reply_client_priority(act, thp, notify_prio, new_dpp);
     } else {
-        /* A fixed-priority channel lends nothing. Drop the loan an earlier
-         * client left, or a REPLY propagation from thp would relend it.
+        /* Drop an earlier client's loan, or a REPLY propagation would relend
+         * it.
          */
         reply_client_priority(act, NULL, 0, NULL);
     }
@@ -184,25 +126,10 @@ static int msg_current_take(thread_t *act, struct kcall_args_msg_current *kap)
     return EOK;
 }
 
-/* A msg_readv or msg_writev that is over drops the restart link of its copy.
- * The checked vector and the cursor need no dropping here: they do not outlive
- * the next kernel entry that is not a restart (xfer_begin_call).
- */
-static void msg_resume_drop(thread_t *act)
-{
-    act->restart = NULL;
-}
-
-/* Check the caller's own iov (the destination of msg_readv, the source of
- * msg_writev) against the process boundary, before the client is claimed.
- *
- * It runs first, ahead of lookup_rcvid(), so that there is nothing to undo when
- * the check restarts the call, and so that every later path, the remote one
- * included, sees a vector that is in range and no longer than XFER_IOV_LIMIT. A
- * negative count is one flat buffer, which has no entries to read; the entries
- * of an array are read by xfer_iov_sum(), a step per kernel entry.
- *
- * Returns 0, EFAULT, or XFER_CALL_RESTART when the call was restarted.
+/* Check the caller's own iov against the process boundary. It runs ahead of
+ * lookup_rcvid() so a restart has nothing to undo and every later path, the
+ * remote one included, sees an in-range vector no longer than XFER_IOV_LIMIT.
+ * Returns 0, EFAULT, or XFER_CALL_RESTART.
  */
 static int msg_iov_check(thread_t *act, const iov_t *iov, int parts)
 {
@@ -218,17 +145,27 @@ static int msg_iov_check(thread_t *act, const iov_t *iov, int parts)
     return xfer_iov_sum(act, iov, parts, XFER_SCAN_ARRAY, NULL);
 }
 
-/* Read a (partially received) message from a client into the server's iov
- * (msg_readv kcall).
- *
- * Transfers up to the requested length from the reply-blocked client thread
- * named by kap->rcvid into the server's buffers, claiming the client via
- * MSG_DELIVERY so a concurrent reply/error cannot overwrite the source
- * mid-read. Parameters:
- *   act : the calling (active) thread (the server)
- *   kap : kcall args (rcvid, destination iov rmsg/rparts, offset)
- * Return value: ENOERROR (transferred length or error reported via
- * KSTATUS/kcall_err).
+/* End a msg_readv or msg_writev copy: give up the claimed client, then report
+ * len or EFAULT. Out of step, the restarted call claims the client again.
+ */
+static int msg_xfer_done(thread_t *act,
+                         channel_t *chp,
+                         thread_t *thp,
+                         int xferstat,
+                         unsigned len)
+{
+    msg_claim_release(chp, thp);
+    if (xferstat == XFER_RESTART)
+        return XFER_CALL_RESTART;
+    if (xferstat)
+        kcall_err(act, EFAULT);
+    else
+        SETKSTATUS(act, len);
+    return ENOERROR;
+}
+
+/* msg_readv: copy from the reply-blocked client kap->rcvid, claimed with
+ * MSG_DELIVERY so a concurrent reply or error cannot overwrite the source.
  */
 static int msg_readv_body(thread_t *act, struct kcall_args_msg_readv *kap)
 {
@@ -242,20 +179,14 @@ static int msg_readv_body(thread_t *act, struct kcall_args_msg_readv *kap)
     if (status)
         return status;
 
-    if ((cop = lookup_rcvid((kcall_args_t *) (void *) kap, kap->rcvid, &thp)) ==
-        NULL) {
+    cop = lookup_rcvid((kcall_args_t *) (void *) kap, kap->rcvid, &thp);
+    if (!cop)
         return ENOERROR;
-    }
 
     act->args.ms.rmsg = kap->rmsg;
     act->args.ms.rparts = kap->rparts;
 
-    /* Claim the client under its channel's lock, against ksys_msg_replyv,
-     * ksys_msg_error and force_ready. ESRCH if it is no longer reply-blocked on
-     * this connection or the connection was detached; a claim another path
-     * holds (a reply, an error, another follow-up copy) is waited out by
-     * restarting the call.
-     */
+    /* A claim another path holds is waited out by restarting the call. */
     status = reply_client_claim(act, &cop, thp, &chp);
     if (status)
         return status == EAGAIN ? XFER_CALL_RESTART : status;
@@ -269,10 +200,9 @@ static int msg_readv_body(thread_t *act, struct kcall_args_msg_readv *kap)
 
         slen = thp->args.msbuff.msglen;
         if (kap->offset < slen && act->args.ms.rparts > 1) {
-            /* A destination of many entries is walked a step at a time, so a
-             * vector of empty ones does not hold the kernel to its end; the
-             * cursor is the entry reached and the bytes placed, for the same
-             * client, vector and offset.
+            /* Walk a many-entry destination a step at a time; the cursor holds
+             * the entry reached and bytes placed for this client, vector and
+             * offset.
              */
             unsigned idx = 0;
             size_t copied = 0;
@@ -313,17 +243,13 @@ static int msg_readv_body(thread_t *act, struct kcall_args_msg_readv *kap)
             if (dlen < slen)
                 slen = dlen;
         } else {
-            /* No data to transfer */
             xferstat = 0;
             slen = 0;
         }
     } else {
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
 
-        /* Per-act in-flight markers. These are single-writer-by-CPU on "act"
-         * and don't need slock; the cross-CPU claim on thp is held via
-         * MSG_DELIVERY above.
-         */
+        /* Per-act in-flight markers, written only by act's hart. */
         *(volatile void **) &(act->blocked_on) = thp;
         ITF_SET(act, RTMUX_ITF_MSG_DELIVERY);
 #endif
@@ -336,37 +262,12 @@ static int msg_readv_body(thread_t *act, struct kcall_args_msg_readv *kap)
 #endif
     }
 
-    msg_claim_release(chp, thp);
-
-    /* The copy used up its step and arranged for the call to run again; the
-     * client is given up above, so another thread can reply to it, and is
-     * claimed again by the restarted call.
-     */
-    if (xferstat == XFER_RESTART)
-        return XFER_CALL_RESTART;
-
-    if (xferstat) {
-        kcall_err(act, (xferstat & XFER_SRC_FAULT) ? EFAULT : EFAULT);
-    } else {
-        SETKSTATUS(act, slen);
-    }
-
-    act->restart = NULL;
-    return ENOERROR;
+    return msg_xfer_done(act, chp, thp, xferstat, slen);
 }
 
 
 
-/* Write into a client's reply buffer from the server's iov (msg_writev kcall).
- *
- * Transfers from the server's send iov into the reply-blocked client thread
- * named by kap->rcvid, claiming the client via MSG_DELIVERY so a concurrent
- * reply cannot overwrite the client's reply iov mid-write. Parameters:
- *   act : the calling (active) thread (the server)
- *   kap : kcall args (rcvid, source iov smsg/sparts, offset)
- * Return value: ENOERROR (transferred length or error reported via
- * KSTATUS/kcall_err).
- */
+/* msg_writev: copy into the reply buffer of the claimed client kap->rcvid. */
 static int msg_writev_body(thread_t *act, struct kcall_args_msg_writev *kap)
 {
     connect_t *cop;
@@ -378,15 +279,11 @@ static int msg_writev_body(thread_t *act, struct kcall_args_msg_writev *kap)
     if (status)
         return status;
 
-    if ((cop = lookup_rcvid((kcall_args_t *) (void *) kap, kap->rcvid, &thp)) ==
-        NULL) {
+    cop = lookup_rcvid((kcall_args_t *) (void *) kap, kap->rcvid, &thp);
+    if (!cop)
         return ENOERROR;
-    }
 
-    /* Claim the client as ksys_msg_readv does. thp->args.ri.{rmsg,rparts}, the
-     * destination below, stay as they are while thp is reply-blocked and
-     * claimed; a reply would overwrite them.
-     */
+    /* The claim keeps a reply from overwriting thp->args.ri.{rmsg,rparts}. */
     status = reply_client_claim(act, &cop, thp, &chp);
     if (status)
         return status == EAGAIN ? XFER_CALL_RESTART : status;
@@ -405,97 +302,60 @@ static int msg_writev_body(thread_t *act, struct kcall_args_msg_writev *kap)
     IPC_BLK(act);
 #endif
 
-    msg_claim_release(chp, thp);
-
-    /* The copy used up its step and arranged for the call to run again; the
-     * client is given up above, so another thread can reply to it, and is
-     * claimed again by the restarted call.
-     */
-    if (xferstat == XFER_RESTART)
-        return XFER_CALL_RESTART;
-
-    if (xferstat) {
-        kcall_err(act, (xferstat & XFER_SRC_FAULT) ? EFAULT : EFAULT);
-    } else {
-        SETKSTATUS(act, act->args.ms.msglen);
-    }
-
-    act->restart = 0;
-    return ENOERROR;
+    return msg_xfer_done(act, chp, thp, xferstat, act->args.ms.msglen);
 }
 
 
 
-/* msg_readv and msg_writev: the iov check first, then the transfer. A call that
- * returns here is over, so the check's saved state (it holds the vector as
- * checked, for a restart of the copy) is dropped on every path but a restart,
- * whether the check's or the copy's, which both return XFER_CALL_RESTART.
- * ENOERROR is a finished call (its status already stored), not a restart.
+/* A call that returns anything but XFER_CALL_RESTART is over and drops its
+ * copy's restart link (ENOERROR is a finished call with its status stored); the
+ * checked vector and cursor die at the next non-restart entry
+ * (xfer_begin_call).
  */
-int kdecl ksys_msg_readv(thread_t *act, struct kcall_args_msg_readv *kap)
+static int msg_xfer_call_end(thread_t *act, int rc)
 {
-    int rc = msg_readv_body(act, kap);
-
     if (rc == XFER_CALL_RESTART)
         return ENOERROR;
-    msg_resume_drop(act);
+    act->restart = NULL;
     return rc;
+}
+
+int kdecl ksys_msg_readv(thread_t *act, struct kcall_args_msg_readv *kap)
+{
+    return msg_xfer_call_end(act, msg_readv_body(act, kap));
 }
 
 int kdecl ksys_msg_writev(thread_t *act, struct kcall_args_msg_writev *kap)
 {
-    int rc = msg_writev_body(act, kap);
-
-    if (rc == XFER_CALL_RESTART)
-        return ENOERROR;
-    msg_resume_drop(act);
-    return rc;
+    return msg_xfer_call_end(act, msg_writev_body(act, kap));
 }
 
-/* Read a message into the server's iov, mapping the client's iov directly
- * (msg_readiov kcall).
- *
- * Like msg_readv, but the source is described as the client's send (or reply)
- * iov and is mapped part-by-part via viov_to_piov. The client is claimed via
- * MSG_DELIVERY for the duration of the walk. The walk is capped per call (see
- * VIOV_STEP_MAX), entries skipped by the offset included, so the parts may
- * cover only a prefix of the message; the caller continues at the offset they
- * reach, with the cursor the call updated. Parameters:
- *   act : the calling (active) thread (the server)
- *   kap : kcall args (rcvid, destination iov, offset, REPLY/SEND flag, cursor)
- * Return value: ENOERROR (part count reported via KSTATUS); EINVAL for a
- *               undefined flags, a nonpositive part count or a short send
- *               the kernel buffered;
- *               ENOTSUP for a client iov array in another process; EINTR if
- *               the skip spent its budget before a part (call again); E2BIG
- *               if it did with no cursor; EFAULT if an iov entry cannot be
- *               read or the result cannot be written.
+/* msg_readiov: describe the claimed client's send (or reply) iov as physical
+ * parts (viov_to_piov). The walk is capped per call (VIOV_STEP_MAX), offset
+ * skips included, so the parts may cover only a prefix; the caller continues at
+ * the offset they reach. Part count via KSTATUS; EINVAL for bad flags, a
+ * nonpositive count or a buffered short send; ENOTSUP for an iov array in
+ * another process; EINTR/E2BIG when the skip spent its budget before a part
+ * (with/without cursor); EFAULT.
  */
 int kdecl ksys_msg_readiov(thread_t *act, struct kcall_args_msg_readiov *kap)
 {
     connect_t *cop;
     thread_t *thp;
-    int n;
+    int n = 0;
     channel_t *chp;
-    iov_t *src_msg;
-    int src_parts;
+    iov_t *src_msg = NULL;
+    int src_parts = 0;
 
-    if (kap->flags & ~(uint32_t) RTMUX_READIOV_FLAGS_ALL)
+    if ((kap->flags & ~(uint32_t) RTMUX_READIOV_FLAGS_ALL) || kap->parts <= 0)
         return EINVAL;
 
-    if (kap->parts <= 0)
-        return EINVAL;
-
-    if ((cop = lookup_rcvid((kcall_args_t *) (void *) kap, kap->rcvid, &thp)) ==
-        NULL) {
+    cop = lookup_rcvid((kcall_args_t *) (void *) kap, kap->rcvid, &thp);
+    if (!cop)
         return ENOERROR;
-    }
 
-    /* Claim the client as ksys_msg_readv does, keeping the channel lock for the
-     * checks below. The claim comes first: a reply that holds it rewrites
-     * thp->flags and thp->args.ms.* outside the lock, so they are only read
-     * once the claim is ours. It then keeps a reply off thp while viov_to_piov
-     * walks them.
+    /* Claim first: a reply holding the claim rewrites thp->flags and
+     * thp->args.ms.* outside the lock, so they are read only once it is ours.
      */
     cop = reply_client_lock(cop, thp, &chp);
     if (!cop)
@@ -506,47 +366,32 @@ int kdecl ksys_msg_readiov(thread_t *act, struct kcall_args_msg_readiov *kap)
         return ENOERROR;
     }
 
-    /* Snapshot the iov-source fields: the claim keeps them stable, and the
-     * cached values are all the walk needs.
-     */
     if (kap->flags & RTMUX_READIOV_REPLY) {
         src_msg = thp->args.ms.rmsg;
         src_parts = thp->args.ms.rparts;
+    } else if (thp->flags & RTMUX_FLG_THR_BUFF_MSG) {
+        /* A buffered short send left smsg/sparts stale: no iov to describe. */
+        n = -EINVAL;
     } else {
-        /* A short send was copied into the thread's buffer and smsg/sparts were
-         * not recorded (they hold a previous send's values), so there is no
-         * client iov to describe.
-         */
-        if (thp->flags & RTMUX_FLG_THR_BUFF_MSG) {
-            kspinlock_unlock(&chp->lock);
-            msg_claim_release(chp, thp);
-            return EINVAL;
-        }
         src_msg = thp->args.ms.smsg;
         src_parts = thp->args.ms.sparts;
     }
 
-    /* viov_to_piov reads an iov array through the caller's address space, so it
-     * can only walk one that lives there. A flat buffer (negative parts) is
-     * described by the saved arguments alone and is translated in the client's
-     * page table, so it works from any process.
+    /* viov_to_piov reads an iov array through the caller's address space; a
+     * flat buffer is translated in the client's page table from any process.
      */
-    if (src_parts > 0 && thp->process != act->process) {
-        kspinlock_unlock(&chp->lock);
-        msg_claim_release(chp, thp);
-        return ENOTSUP;
-    }
+    if (src_parts > 0 && thp->process != act->process)
+        n = -ENOTSUP;
     kspinlock_unlock(&chp->lock);
 
-    n = viov_to_piov(act, thp->process, kap->iov, kap->parts, src_msg,
-                     src_parts, kap->offset,
-                     (kap->flags & RTMUX_READIOV_CURSOR) ? kap->cursor : NULL);
-
+    if (n == 0)
+        n = viov_to_piov(
+            act, thp->process, kap->iov, kap->parts, src_msg, src_parts,
+            kap->offset,
+            (kap->flags & RTMUX_READIOV_CURSOR) ? kap->cursor : NULL);
     msg_claim_release(chp, thp);
-
-    if (n < 0) {
+    if (n < 0)
         return -n;
-    }
 
     SETKSTATUS(act, n);
     return ENOERROR;
@@ -554,15 +399,7 @@ int kdecl ksys_msg_readiov(thread_t *act, struct kcall_args_msg_readiov *kap)
 
 
 
-/* Fill a _msg_info for a received message (msg_info kcall).
- *
- * Snapshots the receive info for the reply-blocked client thread named by
- * kap->rcvid into the caller's _msg_info buffer. Parameters:
- *   act : the calling (active) thread (the server)
- *   kap : kcall args (rcvid, info buffer)
- * Return value: EOK on success; ESRCH if the rcvid no longer names a
- *               reply-blocked client.
- */
+/* msg_info: snapshot the receive info of the client kap->rcvid. */
 int kdecl ksys_msg_info(thread_t *act, struct kcall_args_msg_info *kap)
 {
     thread_t *thp;
@@ -571,13 +408,6 @@ int kdecl ksys_msg_info(thread_t *act, struct kcall_args_msg_info *kap)
     struct _msg_info info;
     struct user_slice info_slice;
 
-    /* Pure reader. WR_VERIFY_PTR / WR_PROBE_INT happen before the
-     * non-preemptible section so caller-page faulting can use the regular fault
-     * path. The channel lock then protects the get_rcvinfo snapshot against a
-     * ksys_msg_replyv / ksys_msg_error that starts meanwhile. The snapshot
-     * takes no MSG_DELIVERY claim of its own: it is not a long transfer, and
-     * the lock is held for all of it.
-     */
     if (user_slice_init(act, kap->info, sizeof(*kap->info), sizeof(*kap->info),
                         USER_SLICE_WR, &info_slice))
         return EFAULT;
@@ -586,9 +416,9 @@ int kdecl ksys_msg_info(thread_t *act, struct kcall_args_msg_info *kap)
         return ENOERROR;
     }
 
-    /* The snapshot is taken under the channel lock, which holds a reply, an
-     * error and force_ready off thp for its length. One that has already
-     * claimed thp is changing those fields outside the lock: wait it out.
+    /* The snapshot is short and taken under the channel lock, so it needs no
+     * claim of its own; a path that already claimed thp is changing its fields
+     * outside the lock: wait it out.
      */
     cop = reply_client_lock(cop, thp, &chp);
     if (!cop)
@@ -599,24 +429,14 @@ int kdecl ksys_msg_info(thread_t *act, struct kcall_args_msg_info *kap)
         return ENOERROR;
     }
 
-    /* Zeroed before the fill because the copy-out below moves the whole struct,
-     * padding included, not field by field the way the old direct write did.
-     * get_rcvinfo happens to set all fourteen members and the layout happens to
-     * have no holes today, so nothing leaks; a future field or a padding hole
-     * would leak kernel stack silently, and this costs 56 bytes of zeroing on a
-     * diagnostic path.
-     */
+    /* The copy-out moves the whole struct, padding included. */
     memset(&info, 0, sizeof info);
     get_rcvinfo(thp, -1, cop, &info);
     kspinlock_unlock(&chp->lock);
 
-    /* Snapshot under the lock, copy out after it. get_rcvinfo used to write
-     * straight into the caller's buffer while the channel lock was held: a
-     * sibling thread unmapping the page in that window faulted S-mode with the
-     * lock held and no handler armed, so the channel lock was never released
-     * and every later MsgSend/Receive on it spun forever. The entry probe
-     * rejects the deliberate case but cannot promise the mapping survives to
-     * the store, which is why the copy is fault-safe as well as unlocked.
+    /* Copy out after the unlock, fault-safe: a sibling can unmap the page after
+     * the entry probe, and a fault under the channel lock would never release
+     * it.
      */
     if (user_slice_copyout(&info_slice, &info) != 0)
         return EFAULT;
@@ -625,19 +445,13 @@ int kdecl ksys_msg_info(thread_t *act, struct kcall_args_msg_info *kap)
 }
 
 
-/* Deliver a sigevent on behalf of a client (msg_deliver_event kcall).
- *
- * Executes a copy of the caller-supplied sigevent against the destination
- * thread named by kap->rcvid. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args (rcvid, event)
- * Return value: EOK on success; the sigevent_exe status on failure.
+/* msg_deliver_event: execute a copy of the caller's sigevent against the client
+ * kap->rcvid.
  */
 int kdecl ksys_msg_deliver_event(thread_t *act,
                                  struct kcall_args_msg_deliver_event *kap)
 {
     thread_t *thp;
-    connect_t *cop;
     int status;
     unsigned cpu;
     struct sigevent event;
@@ -646,90 +460,49 @@ int kdecl ksys_msg_deliver_event(thread_t *act,
         return EFAULT;
     inject_event_copied_window(act->process);
 
-    /* The body's only kernel-shared intent is "which heap should a notification
-     * allocation tap"; expressed via the per-CPU soul_alloc_override slot below
-     * — no shared state mutated.
-     *
-     * sigevent_exe's internal locks (channel_slock, sched_slock, alloc_slock)
-     * are self-acquired on its sub-paths.
-     */
-
-    /* Make sure connection is valid and extract destination thread. The lookup
-     * (and a forward to the remote IPC service) reads the event: it gets the
-     * copy made above, for the caller's own can change or go meanwhile.
+    /* The lookup (and a remote forward) reads the event: give it the copy, for
+     * the caller's own can change or go meanwhile.
      */
     kap->event = &event;
-    if ((cop = lookup_rcvid((kcall_args_t *) (void *) kap, kap->rcvid, &thp)) ==
-        NULL) {
+    if (!lookup_rcvid((kcall_args_t *) (void *) kap, kap->rcvid, &thp))
         return ENOERROR;
-    }
 
-    /* The event is the caller's to name, so its priority is held to the
-     * caller's. A server delivers it for the client that armed it, over that
-     * client's connection: without RTMUX_PRIV_CAP_SCHED the client's own
-     * priority limits it too, or a server with more would lend what the client
-     * could not. Its set priority is the limit, not one it inherits for now.
+    /* Held to the caller's priority, and without RTMUX_PRIV_CAP_SCHED to the
+     * client's set priority too, or a server would lend what the client could
+     * not.
      */
     sigevent_prio_clamp(act, &event);
     if (!(thp->process->priv_caps & RTMUX_PRIV_CAP_SCHED))
         sigevent_prio_limit(&event, thp->real_priority);
 
-    /* Tell object_alloc (via the per-CPU override) that any notification
-     * allocated for this user-requested event should NOT tap the critical
-     * reserve — the critical heap is for hwintrs and fault-delivery, not for
-     * user-supplied SIGEV_NOTIFICATION arming.
+    /* A user-requested notification must not tap the critical reserve (it is
+     * for hwintrs and fault delivery).
      */
     cpu = get_cpunum();
     pcpu_array[cpu].pc_soul_alloc_override = SOUL_OVERRIDE_NONCRITICAL;
 
-    /* A -1 names no priority to clamp above: it is held to the server's the
-     * same way once it resolves to the receiver's process priority.
-     */
+    /* A -1 is held to the server's once it resolves. */
     status = sigevent_exe_limit(&event, thp, 1, 0,
                                 notify_prio_clamp(act, NUM_PRI - 1));
     pcpu_array[cpu].pc_soul_alloc_override = SOUL_OVERRIDE_NONE;
 
-
-    if (status != 0) {
-        return status;
-    }
-
-    return EOK;
+    return status;
 }
 
 
-/* Validate a sigevent without delivering it (msg_verify_event kcall).
- *
- * Runs sigevent_exe in verify-only mode against the calling thread, or the
- * destination thread named by kap->rcvid when one is given. Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args (optional rcvid, event)
- * Return value: EOK if the event is valid; the sigevent_exe status otherwise.
+/* msg_verify_event: validate a sigevent against act or the client kap->rcvid.
  */
 int kdecl ksys_msg_verify_event(thread_t *act,
                                 struct kcall_args_msg_verify_event *kap)
 {
     thread_t *thp;
-    int status;
     struct sigevent event;
 
-    /* Copy after the checks, not in the initializer: the declaration used to
-     * dereference the caller's pointer one line ahead of its own range check,
-     * so a null or unmapped event was an unprivileged kernel fault with the
-     * check still pending.
-     */
     if (user_slice_get(act, &event, kap->event, sizeof(event)))
         return EFAULT;
     inject_event_copied_window(act->process);
 
-    /* Pure verifier. sigevent_exe(deliver=0) is read-only — no notification
-     * allocation, no force_ready, no kernel state mutation. Nothing to slock
-     * against.
-     */
-
-    /* Use calling thread, or extract destination thread if rcvid given. The
-     * lookup reads the copied event, as in ksys_msg_deliver_event.
-     */
+    /* The lookup reads the copied event, as in ksys_msg_deliver_event. */
     kap->event = &event;
     thp = act;
     if (kap->rcvid &&
@@ -737,12 +510,7 @@ int kdecl ksys_msg_verify_event(thread_t *act,
         return ENOERROR;
     }
 
-    status = sigevent_exe(&event, thp, 0, 0);
-
-    if (status != 0) {
-        return status;
-    }
-    return EOK;
+    return sigevent_exe(&event, thp, 0, 0);
 }
 
 
@@ -753,10 +521,8 @@ int kdecl ksys_msg_verify_event(thread_t *act,
 #define KEYDATA_MAX_PARTS 4
 #define KEYDATA_MAX_BYTES 256
 
-/* KEYDATA_MAX_FAILS (<sys/rtmux-core.h>): failed VERIFYs a minted secret
- * survives. VERIFY is open to any caller, so this bounds online guessing of the
- * 32-bit wire key to a handful of tries per minted secret instead of an
- * unthrottled 2^32 search.
+/* KEYDATA_MAX_FAILS (<sys/rtmux-core.h>, docs/assumptions.md) bounds online
+ * guessing of the 32-bit wire key by the uncapped VERIFY.
  *
  * Invariant: a secret and the failures counted against it are one 64-bit word,
  * the secret in the high bits and the count in the low KEYDATA_FAIL_BITS, read
@@ -787,31 +553,13 @@ static void keydata_charge(uint64_t *keyp, uint64_t word)
     } while ((word & ~KEYDATA_FAIL_MASK) == secret);
 }
 
-/* Generate or verify a message data key (msg_key_data kcall).
- *
- * The operation is RTMUX_KEYDATA_VERIFY (0) or RTMUX_KEYDATA_CALCULATE (1); any
- * other value fails with EINVAL first, before the capability test, the
- * user-memory accesses and any change to the thread's secret or failure count.
- *
- * CALCULATE requires RTMUX_PRIV_CAP_IPC. It draws a fresh random 60-bit secret
- * for the destination thread (the caller's seed argument is ignored), stores
- * it, and returns a SipHash tag of the message under it. VERIFY needs no cap:
- * it only compares against the secret of a client thread on one of the caller's
- * own connections, so any server may check a key a privileged minter issued. A
- * thread with no secret (0) never verifies, and a secret is retired after
- * KEYDATA_MAX_FAILS wrong keys. A server connected to the thread can exhaust
- * that budget; this costs only the thread's key (availability, never
- * authenticity) and the minter reissues it. The count is deliberately not per
- * verifier: any bounded per-verifier table can be evicted by a caller that
- * cycles through enough verifier pids, which would also reset its guess budget,
- * so the single counter is the conservative bound.
- *
- * The message bytes are copied into a kernel buffer with a fault-safe copy and
- * only the copy is hashed, so a concurrent unmap cannot fault the kernel.
- * Parameters:
- *   act : the calling (active) thread
- *   kap : kcall args (rcvid, op, key, message parts, newkey out)
- * Return value: EOK on success; an errno on failure.
+/* msg_key_data: CALCULATE (needs RTMUX_PRIV_CAP_IPC) draws a fresh random
+ * 60-bit secret for the client (the seed argument is ignored) and returns a
+ * SipHash tag of the message under it. VERIFY needs no cap: it compares against
+ * the secret of a client on one of the caller's connections. A thread with no
+ * secret (0) never verifies; why the failure budget is per thread, not per
+ * verifier, is in docs/assumptions.md (KEYDATA_MAX_FAILS). Only a fault-safe
+ * kernel copy of the message is hashed.
  */
 int kdecl ksys_msg_keydata(thread_t *act, struct kcall_args_msg_keydata *kap)
 {
@@ -825,18 +573,11 @@ int kdecl ksys_msg_keydata(thread_t *act, struct kcall_args_msg_keydata *kap)
     uint32_t newkey;
     struct user_slice key_slice;
 
-    /* Only the two defined operations; checked ahead of the capability test so
-     * an undefined one can neither mint a key nor be mistaken for a missing
-     * capability.
-     */
+    /* Ahead of the cap test, user accesses and any change to the secret. */
     if (kap->op != RTMUX_KEYDATA_VERIFY && kap->op != RTMUX_KEYDATA_CALCULATE)
         return EINVAL;
 
-    /* Reissuing a message key is a net-IPC authority, gated by
-     * RTMUX_PRIV_CAP_IPC rather than the root credential; a non-holder is
-     * refused with EPERM. A loading child holds every cap transiently, so
-     * exclude that window. VERIFY only reads and needs no cap.
-     */
+    /* A loading child holds every cap transiently, so exclude that window. */
     if (kap->op != RTMUX_KEYDATA_VERIFY &&
         ((act->process->flags & RTMUX_FLG_PROC_LOADING) ||
          !(act->process->priv_caps & RTMUX_PRIV_CAP_IPC)))
@@ -865,21 +606,16 @@ int kdecl ksys_msg_keydata(thread_t *act, struct kcall_args_msg_keydata *kap)
         total += len;
     }
 
-    /* Make sure connection is valid and extract destination thread, as the
-     * other rcvid calls do: lookup_rcvid fails for a client that is gone (a
-     * disconnect notice or its last drop cleared the connection's client), and
-     * its read section keeps the connection and a local thread until the
-     * release below. A network connection's rcvid names a virtual thread, which
-     * is freed without waiting for readers, so it is answered from the
-     * connection instead: one secret per network connection, replaced by a
-     * CALCULATE on any of its rcvids, and nothing is forwarded to the remote
-     * IPC service.
+    /* lookup_rcvid's read section keeps cop and a local thread until the
+     * release below. A network connection's virtual thread is freed without
+     * waiting for readers, so its secret lives on the connection instead (one
+     * per connection) and nothing is forwarded to the remote IPC service.
      */
     if (!(cop = lookup_rcvid(NULL, kap->rcvid, &thp)))
         return ENOERROR; /* lookup_rcvid set the error */
     keyp = (cop->flags & COF_NETCON) ? &cop->un.remote.key : &thp->key;
 
-    if (kap->op == RTMUX_KEYDATA_CALCULATE) { /* Calculate key. */
+    if (kap->op == RTMUX_KEYDATA_CALCULATE) {
         uint64_t secret = keydata_draw((uintptr_t) act ^ (uintptr_t) keyp) &
                           ~KEYDATA_FAIL_MASK;
 
@@ -889,7 +625,7 @@ int kdecl ksys_msg_keydata(thread_t *act, struct kcall_args_msg_keydata *kap)
         /* One store: the fresh secret starts with no failure counted. */
         __atomic_store_n(keyp, secret, __ATOMIC_RELAXED);
         newkey = keygen(buf, total, secret);
-    } else { /* Verify key */
+    } else {
         uint64_t word = __atomic_load_n(keyp, __ATOMIC_RELAXED);
 
         newkey = ~0u;
@@ -906,9 +642,3 @@ int kdecl ksys_msg_keydata(thread_t *act, struct kcall_args_msg_keydata *kap)
 
     return user_slice_copyout(&key_slice, &newkey) ? EFAULT : EOK;
 }
-
-/* ksys_msg_readwritev is removed: no in-tree caller exercised it. Slot 18
- * (__KSYS_MSG_READWRITEV) is bound to ksys_bad in the dispatch table. The enum
- * slot number stays for ABI positional integrity (every later slot's number
- * depends on it).
- */

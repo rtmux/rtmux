@@ -24,30 +24,16 @@ static bool detach_settled(thread_t *thp)
     return thp == get_active_thread(get_cpunum());
 }
 
-/* Run a thread's pending special-return actions.
- *
- * Drains the thread's RTMUX_FLG_THR_SPECRET_MASK flags one bit at a time,
- * performing the deferred work that must run with user-memory access available
- * and fault recovery enabled: receive-info / short-message / notification data
- * transfer, nanosleep/join result copy-out, thread startup (WAAA), mutex
- * acquisition and ceiling changes, cancellation and self-destruction. Each
- * iteration may fault on user memory and be preempted, so the loop re-checks
- * the active thread and specret state. Parameters:
- *   thp : thread whose special-return work is processed
+/* Run thp's RTMUX_FLG_THR_SPECRET_MASK work, one bit at a time, with user
+ * memory reachable. A pass may fault or be preempted, so the loop rechecks the
+ * active thread and the per-CPU pc_in_specret after each; a fault clears the
+ * bit being run (inspecret) and signals the thread.
  */
 void specialret_attr specialret(thread_t *thp)
 {
     int flags;
 
-    /* The following code may fault since it accesses user memory. If the global
-     * inspecret is set then the fault handler takes special action. It
-     * overrides the INKERNEL_LOCKED flag and allows a page to be allocated or
-     * brought in (dynamic stack growth/paging) or if a true fault then the
-     * special return flag in the thread which caused the fault is cleared and a
-     * signal is set on the thread.
-     */
 #ifndef NDEBUG
-    /* The specret-active flag is per-CPU (pc_in_specret). */
     if (pcpu_array[get_cpunum()].pc_in_specret)
         crash();
 #endif
@@ -72,14 +58,10 @@ void specialret_attr specialret(thread_t *thp)
             } else {
                 get_rcvinfo(thp2, -1, cop, mep);
                 if ((thp->flags & RTMUX_FLG_THR_SHORT_MSG) == 0) {
-                    /* If there is no short message, remove the connection of
-                     * the client thread to the server thread.
+                    /* No short message follows: thp is done with thp2's control
+                     * block.
                      */
                     thp2->restart = 0;
-
-                    /* Clear the flag that indicates we (the client) need data
-                     * from thp2's (the sender's) control block.
-                     */
                     atomic_clr((volatile unsigned *) &thp2->internal_flags,
                                RTMUX_ITF_SPECRET_PENDING);
                 } else {
@@ -102,10 +84,8 @@ void specialret_attr specialret(thread_t *thp)
 
 #ifndef NDEBUG
 
-            /* We (thp) are receiving a short message. If thp==thp2, then this
-             * is a msg_reply. If thp!=thp2 then this is a msg_send and thp2 is
-             * the sender. thp2 better be in state reply-blocked when we (the
-             * receiver) start to run.
+            /* thp == thp2 for a reply; for a send, thp2 is the sender and is
+             * reply-blocked.
              */
             if (thp != thp2 && thp2->state != STATE_REPLY &&
                 thp2->state != STATE_NET_REPLY)
@@ -119,25 +99,18 @@ void specialret_attr specialret(thread_t *thp)
             atomic_clr((volatile unsigned *) &thp->flags,
                        RTMUX_FLG_THR_SHORT_MSG | RTMUX_FLG_THR_BUFF_MSG);
 
-            /* Clear the flag that indicates we (the client) need data from
-             * thp2's (the sender's) control block.
-             */
             if (thp != thp2) {
                 atomic_clr((volatile unsigned *) &thp2->internal_flags,
                            RTMUX_ITF_SPECRET_PENDING);
             }
 
-            /* Since RTMUX_FLG_THR_RCVINFO is higher priority, we can always
-             * clear the client connection to the server thread.
-             */
+            /* RCVINFO, a lower bit, has already run. */
             thp2->restart = 0;
 
             if (status) {
                 kcall_err(thp, EFAULT);
                 if (thp != thp2) {
-                    /* thp is the server and thp2 is the client, this is a
-                     * server fault during receiving
-                     */
+                    /* A server fault while receiving fails the client too. */
                     force_ready(thp2, EFAULT);
                 }
             }
@@ -164,20 +137,11 @@ void specialret_attr specialret(thread_t *thp)
             break;
         }
 
-        /* Both writebacks below go through xfer_memcpy rather than a raw store.
-         * The pointers were checked and probed by the kcall that parked them
-         * here, but that was arbitrarily long ago (the thread has since blocked
-         * and been woken), so the caller has had every opportunity to unmap the
-         * page. This path arms no fault handler of its own, so a raw store to a
-         * now-unmapped address was an unrecoverable S-mode fault from an
-         * unprivileged caller. xfer_memcpy is also what avoids the
-         * floating-point register traffic a plain struct assignment can emit,
-         * which is why the nanosleep arm already used memcpy.
-         *
-         * A failed writeback reports EFAULT to the woken thread and still
-         * clears the flag: the sleep or join itself completed, and leaving the
-         * flag set would re-run this arm forever. Same shape as the
-         * NOTIFICATION arm above.
+        /* Both writebacks use xfer_memcpy: the page may have been unmapped
+         * since the kcall checked the pointer, and this path arms no fault
+         * handler of its own (xfer_memcpy also avoids the FP register traffic
+         * of a struct copy). A failed writeback reports EFAULT and still clears
+         * the flag, or the arm would re-run forever.
          */
         case RTMUX_FLG_THR_NANOSLEEP: {
             int status = 0;
@@ -217,9 +181,8 @@ void specialret_attr specialret(thread_t *thp)
             break;
 
         case RTMUX_FLG_THR_ACQUIRE_MUTEX: {
-            /* We need to save status since sync_mutex_lock() will probably set
-             * it to zero. In the case of a condvar timeout we need to preserve
-             * it.
+            /* Saved: sync_mutex_lock() overwrites it, and a condvar timeout
+             * must survive.
              */
             int status = (int) KSTATUS(thp);
             sync_t *mutex = thp->args.mu.mutex;
@@ -249,11 +212,8 @@ void specialret_attr specialret(thread_t *thp)
             atomic_clr((volatile unsigned *) &thp->flags,
                        RTMUX_FLG_THR_ACQUIRE_MUTEX);
 
-            /* A timeout overrides a successful lock only. A lock that failed
-             * keeps its own error: the caller holds no mutex, and ETIMEDOUT
-             * would tell it otherwise. EOWNERDEAD transfers ownership.
-             * ENOTRECOVERABLE means the mutex cannot be acquired. A PI cycle
-             * leaves the reacquire queued until a handoff is possible.
+            /* A timeout overrides a successful lock only: after a failed one
+             * the caller holds no mutex, and ETIMEDOUT would say otherwise.
              */
             if (status == -ETIMEDOUT && (int) KSTATUS(thp) == EOK)
                 SETKSTATUS(thp, status);
@@ -271,11 +231,9 @@ void specialret_attr specialret(thread_t *thp)
                        RTMUX_FLG_THR_CANCELSELF);
             break;
 
-        /* Do not detach here. thread_destroy also parks an exiting thread on
-         * KILLSELF (STATE_STACK while roottask frees its stack, or until a
-         * remote hart or FPU context lets go), and detaching it then reaped a
-         * joinable thread before its joiner arrived, failing the join with
-         * ESRCH. A kill that must not leave a zombie sets DETACHED itself.
+        /* Do not detach here: thread_destroy also parks an exiting joinable
+         * thread on KILLSELF, and detaching would reap it before its joiner
+         * arrives. A kill that must not leave a zombie sets DETACHED itself.
          */
         case RTMUX_FLG_THR_KILLSELF:
             if (!detach_settled(thp))

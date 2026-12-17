@@ -9,6 +9,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <time.h>
@@ -18,24 +19,22 @@
 
 #include <posix.h>
 
-/* Convert a select timeval to a poll millisecond count, rounding a sub-
- * millisecond remainder up so a tiny timeout never truncates to a busy 0.
- * Returns -1 (EINVAL) on a malformed value.
+/* Convert a timeout of sec seconds and nsec nanoseconds to a poll millisecond
+ * count, rounding a sub-millisecond remainder up so a tiny timeout never
+ * truncates to a busy 0, and saturating at INT_MAX.
+ *
+ * Returns -1 on a malformed value.
  */
-static int select_timeout_ms(const struct timeval *tv)
+static int select_timeout_ms(time_t sec, long nsec)
 {
     long long ms;
 
-    if (tv->tv_sec < 0 || tv->tv_usec < 0 || tv->tv_usec >= 1000000)
+    if (sec < 0 || nsec < 0 || nsec >= 1000000000L)
         return -1;
-    if (tv->tv_sec >= INT_MAX / 1000) {
-        ms = INT_MAX;
-    } else {
-        ms = (long long) tv->tv_sec * 1000 + (tv->tv_usec + 999) / 1000;
-        if (ms > INT_MAX)
-            ms = INT_MAX;
-    }
-    return (int) ms;
+    if (sec >= INT_MAX / 1000)
+        return INT_MAX;
+    ms = (long long) sec * 1000 + (nsec + 999999L) / 1000000L;
+    return ms > INT_MAX ? INT_MAX : (int) ms;
 }
 
 /* select() over poll(): translate the three descriptor sets into a pollfd
@@ -60,7 +59,7 @@ static int select_poll(int nfds,
                        const sigset_t *sigmask)
 {
     struct pollfd *pfds;
-    int count, n, i, ready, fd;
+    int count, n, i, ready, fd, rc;
 
     if (nfds < 0 || nfds > FD_SETSIZE) {
         errno = EINVAL;
@@ -99,7 +98,13 @@ static int select_poll(int nfds,
         n++;
     }
 
-    if (__poll_pselect(pfds, (nfds_t) n, timeout_ms, sigmask) == -1) {
+    /* The wait is a cancellation point: a thread cancelled in it must not leak
+     * the array.
+     */
+    pthread_cleanup_push(free, pfds);
+    rc = __poll_pselect(pfds, (nfds_t) n, timeout_ms, sigmask);
+    pthread_cleanup_pop(0);
+    if (rc == -1) {
         free(pfds);
         return -1;
     }
@@ -148,13 +153,12 @@ int select(int nfds,
            fd_set *exceptfds,
            struct timeval *timeout)
 {
-    int timeout_ms;
+    int timeout_ms = -1; /* no timeout: block indefinitely */
 
-    /* A non-NULL timeout only yields -1 from select_timeout_ms when malformed;
-     * a NULL timeout means block indefinitely (poll timeout -1).
-     */
-    timeout_ms = timeout ? select_timeout_ms(timeout) : -1;
-    if (timeout && timeout_ms == -1) {
+    if (timeout &&
+        (timeout->tv_usec < 0 || timeout->tv_usec >= 1000000 ||
+         (timeout_ms = select_timeout_ms(
+              timeout->tv_sec, (long) timeout->tv_usec * 1000L)) == -1)) {
         errno = EINVAL;
         return -1;
     }
@@ -174,24 +178,10 @@ int pselect(int nfds,
 {
     int timeout_ms = -1;
 
-    if (nfds < 0 || nfds > FD_SETSIZE) {
+    if (timeout && (timeout_ms = select_timeout_ms(timeout->tv_sec,
+                                                   timeout->tv_nsec)) == -1) {
         errno = EINVAL;
         return -1;
-    }
-
-    if (timeout) {
-        if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 ||
-            timeout->tv_nsec >= 1000000000L) {
-            errno = EINVAL;
-            return -1;
-        }
-        if (timeout->tv_sec >= INT_MAX / 1000) {
-            timeout_ms = INT_MAX;
-        } else {
-            long long ms = (long long) timeout->tv_sec * 1000 +
-                           (timeout->tv_nsec + 999999L) / 1000000L;
-            timeout_ms = ms > INT_MAX ? INT_MAX : (int) ms;
-        }
     }
 
     return select_poll(nfds, readfds, writefds, exceptfds, timeout_ms, sigmask);

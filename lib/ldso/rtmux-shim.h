@@ -36,11 +36,6 @@ ssize_t rtmux_ldso_pread(int fd,
 int rtmux_ldso_fstat(int fd, struct stat *sb) __hidden;
 int rtmux_ldso_fcntl(int fd, int cmd, ...) __hidden;
 int rtmux_ldso_openat(int dirfd, const char *path, int flags, ...) __hidden;
-int rtmux_ldso_fstatat(int dirfd,
-                       const char *path,
-                       struct stat *sb,
-                       int flags) __hidden;
-int rtmux_ldso_getcwd(char *buf, size_t size) __hidden;
 void *rtmux_ldso_mmap(void *addr,
                       size_t len,
                       int prot,
@@ -50,11 +45,5 @@ void *rtmux_ldso_mmap(void *addr,
 int rtmux_ldso_mprotect(void *addr, size_t len, int prot) __hidden;
 int rtmux_ldso_munmap(void *addr, size_t len) __hidden;
 void rtmux_ldso_exit(int status) __attribute__((noreturn)) __hidden;
-pid_t rtmux_ldso_getpid(void) __hidden;
-int rtmux_ldso_sigprocmask(int how,
-                           const sigset_t *set,
-                           sigset_t *oset) __hidden;
-int rtmux_ldso_thr_self(long *idp) __hidden;
-int rtmux_ldso_thr_kill(long tid, int sig) __hidden;
 
 #endif /* _RTMUX_LDSO_SHIM_H */

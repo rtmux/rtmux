@@ -14,8 +14,6 @@
 #include "local.h"
 
 _Atomic int __sdidinit;
-__hidden int __isthreaded;
-
 
 #define std(flags, file)          \
     {                             \

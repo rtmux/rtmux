@@ -24,12 +24,23 @@ static pthread_mutex_t event_mutex = PTHREAD_MUTEX_INITIALIZER;
  * If this is the last handle stored in the per-process events vector (now in
  * root_proc(prp->pid)->events) then the vector is freed.
  *
- * This function assumes that the process is already locked.
+ * This function assumes that the process is already locked. Free the process's
+ * events vector once it holds no handle.
  */
+static void proc_events_free_if_empty(root_process_t *tmp)
+{
+    vector_t *events = tmp->events;
+
+    if (events && events->nentries == events->nfree) {
+        tmp->events = NULL;
+        vector_free(events);
+        _sfree(events, sizeof(vector_t));
+    }
+}
+
 static int proc_event_del(pid_t pid, int handle)
 {
     struct proc_event_entry *p;
-    vector_t *events;
     root_process_t *tmp = root_proc(pid);
 
     if ((p = vector_lookup(tmp->events, (unsigned) handle))) {
@@ -40,13 +51,7 @@ static int proc_event_del(pid_t pid, int handle)
         pthread_mutex_unlock(&event_mutex);
 
         _sfree(p, sizeof *p);
-
-        if (tmp->events->nentries == tmp->events->nfree) {
-            events = tmp->events;
-            tmp->events = NULL;
-            vector_free(events);
-            _sfree(events, sizeof(vector_t));
-        }
+        proc_events_free_if_empty(tmp);
         return EOK;
     }
     return ESRCH;
@@ -61,9 +66,14 @@ void proc_event_destroy(pid_t pid)
     int handle;
     root_process_t *tmp = root_proc(pid);
 
-    for (handle = 0; tmp->events; handle++) {
+    /* Bounded by the vector's size: a vector left with no handle would never be
+     * freed by proc_event_del, and the walk would not end.
+     */
+    for (handle = 0; tmp->events && (unsigned) handle < tmp->events->nentries;
+         handle++) {
         (void) proc_event_del(pid, handle);
     }
+    proc_events_free_if_empty(tmp);
 }
 
 /* Deliver the sigevent associated with the event that matches <flags> */
@@ -104,12 +114,14 @@ int proc_event(ioserv_context_t *ctp, proc_event_t *msg)
 
             p = _scalloc(sizeof *p);
             if (!p) {
+                proc_events_free_if_empty(tmp);
                 return proc_error(ENOMEM, ctp->info.pid);
             }
 
             int handle = vector_add(tmp->events, p, 1);
             if (handle == -1) {
                 _sfree(p, sizeof(*p));
+                proc_events_free_if_empty(tmp);
                 return proc_error(ENOMEM, ctp->info.pid);
             }
 

@@ -20,7 +20,4 @@
 
 #define RISCV_STRINGNAME "riscv"
 
-/* Exception vector offsets */
-#define RISCV_EXC_FOO 0
-
 #endif /* __RISCV_CPU_H_INCLUDED */

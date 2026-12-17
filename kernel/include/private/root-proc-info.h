@@ -6,14 +6,8 @@
  */
 
 /*
- * Shared struct layout for the __KSYS_PRIV_PROC_QUERY kernel extension: the
- * kernel fills this U-mode buffer from the kernel-half process_t fields the
- * U-mode roottask would otherwise dereference directly (now illegal with the
- * kernel heap mapped PTE_U=0).
- *
- * Kept separate from the rest of root-process.h because the kernel side
- * (kernel/ext/query.c) needs the same layout without dragging in the
- * roottask-only root_process_t type.
+ * __KSYS_PRIV_PROC_QUERY layout, shared by kernel/ext/query.c and roottask: the
+ * kernel copies process_t fields roottask cannot read (kernel heap is PTE_U=0).
  */
 
 #ifndef _SYS_ROOT_PROC_INFO_H
@@ -51,69 +45,36 @@ typedef struct root_proc_info {
     pid_t sess_pgrp;
     int32_t sess_fd;
 
-    /* Raw session pointer. session_t is roottask-owned (libc malloc, see
-     * process-session.c::_PROC_SESSION_SETSID), so the pointer's target is in
-     * user-VA and U-mode roottask can dereference it directly.
-     */
-    void *session;
-    /* Memory layout summary. */
+    void *session; /* roottask-owned session_t, in roottask user VA */
     uintptr_t base_addr;
     uintptr_t boundary_addr;
     uint64_t max_cpu_time;
 
-    /* CPU-time accounting (proc_wait reads these to fold a reaped child's
-     * totals into the parent).
-     */
+    /* proc_wait folds a reaped child's times into its parent. */
     uint64_t running_time;
     uint64_t system_time;
     uint64_t kids_running_time;
     uint64_t kids_system_time;
 
-    /* Memory presence flag — 1 if prp->memory. Used by the exit path to decide
-     * whether to attempt munmap + process_shutdown. Surfaced via the
-     * process_query_info snapshot rather than an inline "if (prp->memory)"
-     * deref (the kernel heap is PTE_U=0).
-     */
-    bool has_memory;
+    bool has_memory; /* prp->memory != NULL */
     uint32_t pad2;
 
-    /* prp->sys_chp — pointer to the system notification channel (proc service
-     * or the process's own system listener). User-mode callers only test
-     * whether it exists; the kernel owns delivery through the pointer.
-     */
+    /* Pointers only tested for presence, never dereferenced by the caller. */
     void *sys_chp;
-
-    /* prp->lcp — loader-context pointer (roottask-owned struct). The lcp itself
-     * is in roottask user-VA (allocated by loader_load); we just need the
-     * existence flag in the exit path's "did the child die during load?"
-     * branch.
-     */
     void *lcp;
 
-    /* Per-process rlimit arrays — used by proc_resource handlers and by the
-     * RLIMIT_DATA / RLIMIT_AS checks at map time (rlimit_blown). Read-only
-     * snapshot, copied under the process's vec_slock so each soft/hard pair is
-     * consistent; writes go through ProcessSetRlimit. Size matches
-     * process_t.rlimit_vals_{soft,hard}.
+    /* Copied under vec_slock, so each soft/hard pair is consistent; written
+     * through ProcessSetRlimit.
      */
     unsigned long rlimit_vals_soft[RLIM_NLIMITS];
     unsigned long rlimit_vals_hard[RLIM_NLIMITS];
-
-    /* prp->ocb_list — head of the procfs ocb list owned by this process.
-     * roottask procfs.c reads it during teardown / unblock; writes go through
-     * process_set_ocb_list (a kernel extension setter).
-     */
-    void *ocb_list;
-    /* Snapshot of process_t.siginfo. */
+    void *ocb_list; /* set through process_set_ocb_list */
     siginfo_t siginfo;
-    /* Snapshot of credentials (process_t.cred->info). */
-    struct _cred_info cred;
+    struct _cred_info cred; /* process_t.cred->info */
 } root_proc_info_t;
 
-/* rlimit_settable — the resources setrlimit can change (PROC_SET_RLIMIT):
- * RLIMIT_CPU, enforced by the tick, RLIMIT_DATA / RLIMIT_AS, enforced by
- * roottask at map time, and RLIMIT_NTHR, enforced by the kernel at thread
- * creation. Shared so roottask's ENOSYS and the kernel's check cannot disagree.
+/* The resources PROC_SET_RLIMIT can change, shared so roottask and the kernel
+ * agree: CPU (tick), DATA and AS (roottask map time), NTHR (thread create).
  */
 static inline int rlimit_settable(int resource)
 {
@@ -121,9 +82,6 @@ static inline int rlimit_settable(int resource)
            resource == RLIMIT_AS || resource == RLIMIT_NTHR;
 }
 
-/* PROC_SET_RLIMIT payload: install the soft (cur) / hard (max) pair of a
- * settable resource for pid. Same format on both sides.
- */
 struct kcall_args_proc_set_rlimit {
     pid_t pid;
     int resource;
@@ -131,12 +89,7 @@ struct kcall_args_proc_set_rlimit {
     uint64_t max;
 };
 
-/* Kernel PRIV kcall_args payload. Same format on both sides.
- *
- *   pid  (in)  — pid to query
- *   info (out) — U-mode VA pointer to the buffer to fill
- *   ret  (out) — EOK on success, ESRCH if the pid is gone
- */
+/* ret is EOK, or ESRCH if pid is gone; info is a U-mode buffer. */
 struct kcall_args_proc_query {
     pid_t pid;
     root_proc_info_t *info;
@@ -157,9 +110,8 @@ struct kcall_args_proc_endpoint_cap {
     int ret;
 };
 
-/* Mint a RTMUX_CAP_TYPE_PROCESS capability over the target process into the
- * caller's own endpoint_caps table. rights must be a nonzero subset of
- * RTMUX_CAP_PROCESS_ALL. On success cap holds the minted handle.
+/* Mint a PROCESS cap over pid into the caller's endpoint_caps; rights is a
+ * nonzero subset of RTMUX_CAP_PROCESS_ALL.
  */
 struct kcall_args_proc_cap_mint {
     pid_t pid;

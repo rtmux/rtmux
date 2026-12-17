@@ -36,6 +36,7 @@
 #include <sys/ioserv-ldisc.h>
 #include <devctl/common.h>
 #include <devctl/tty.h>
+#include "../include/io-oflag.h"
 
 static struct termios ser_termios;
 static pid_t ser_pgrp;
@@ -355,7 +356,7 @@ static int ser_read(ioserv_context_t *ctp, io_read_t *msg, void *ocb)
 
 static int ser_write(ioserv_context_t *ctp, io_write_t *msg, void *ocb)
 {
-    unsigned ioflag = (unsigned) (uintptr_t) ocb;
+    unsigned ioflag = ioserv_tty_ioflag(ocb);
     size_t header = sizeof msg->i;
     size_t payload;
     char *data;
@@ -456,7 +457,7 @@ static int ser_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
         pid_t pgrp;
         struct tty_owner owner;
     } *data = (void *) (msg + 1);
-    unsigned ioflag = (unsigned) (uintptr_t) ocb;
+    unsigned ioflag = ioserv_tty_ioflag(ocb);
     size_t nbytes = 0;
     int err;
 
@@ -476,18 +477,10 @@ static int ser_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
     }
 
     switch (msg->i.devctl_cmd) {
-    case DEVCTL_GET_FLAGS: {
-        /* I/O-service ioflag carries 1-based _IO_FLAG_RD/_IO_FLAG_WR bits.
-         * Convert them to O_RDONLY/O_WRONLY/O_RDWR without underflowing ioflag
-         * == 0.
-         */
-        unsigned acc = ioflag & (unsigned) O_ACCMODE;
-        data->oflag = (int) (ioflag & ~(unsigned) O_ACCMODE);
-        if (acc != 0)
-            data->oflag |= (int) ((acc - 1) & (unsigned) O_ACCMODE);
+    case DEVCTL_GET_FLAGS:
+        data->oflag = io_oflag(ioflag, ~0u);
         nbytes = sizeof data->oflag;
         break;
-    }
     case DEVCTL_SET_FLAGS:
         return ENOSYS;
     case DEVCTL_TTY_ISATTY:

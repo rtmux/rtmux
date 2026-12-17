@@ -4,12 +4,8 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * SMP bring-up — kernel-side body invoked by roottask late in message_start()
- * to push the rest of the harts out of WFI and enable normal cross-CPU thread
- * dispatch. Encapsulates the per-hart state (alives[] / hart_ids[] /
- * cpu_start_others / _smpstart / smp_dispatch_enabled / send_ipi) that U-mode
- * roottask cannot read, so it lives here behind a single
- * syscall_priv(__KSYS_PRIV_SMP_BRINGUP, NULL) call.
+ * SMP bring-up, called by roottask late in message_start() to start the other
+ * harts and enable cross-CPU dispatch.
  */
 
 #include <core/globals.h>
@@ -17,24 +13,17 @@
 
 extern unsigned hart_ids[];
 
-/* How long to wait for each secondary hart to reach _smpstart, and then its
- * idle loop. Assumption class: tuning, measured with rdtime against the FDT
- * timebase-frequency. A hart takes microseconds under QEMU and on the FU740;
- * one that has not arrived after half a second is treated as dead. Revisit
- * trigger: a platform whose SBI hart_start is slower.
+/* Wait for each secondary hart to join (tuning): microseconds under QEMU and on
+ * the FU740, so one absent after half a second is treated as dead.
  */
 #define SMP_START_WAIT_MS 500
 
-/* Built whatever CONFIG_PROCESSORS_MAX is: cpu_start_others() in
- * arch/riscv/cpu-misc.c calls smp_inject() in every CONFIG_DEBUG_INJECT build.
+/* Built whatever CONFIG_PROCESSORS_MAX is: cpu_start_others() calls
+ * smp_inject(). Boot options reach the bring-up failure paths: hart-start-fail
+ * fails the last CPU's SBI start, hart-start-late starts it after its wait
+ * expired (so it parks), ap-crash-early crashes a CPU before it joins.
  */
 #ifdef CONFIG_DEBUG_INJECT
-/* Debug-only boot options that make the bring-up failure paths reachable under
- * QEMU: "rtmux.inject=hart-start-fail" fails the SBI start of the last CPU, and
- * "rtmux.inject=hart-start-late" starts it only after the wait for it has
- * expired, so it must park. "rtmux.inject=ap-crash-early" crashes another CPU
- * before it joins (smp_inject_ap_crash).
- */
 static bool smp_cmdline_has(const char *opt)
 {
     extern char boot_command_line_orig[];
@@ -52,15 +41,12 @@ static bool smp_cmdline_has(const char *opt)
     return false;
 }
 
-/* smp_inject_at — true if the boot option opt is set and cpu is target. */
 static bool smp_inject_at(unsigned cpu, unsigned target, const char *opt)
 {
     return cpu == target && smp_cmdline_has(opt);
 }
 
-/* smp_inject — true if opt is set and cpu is the last CPU, the one the injected
- * faults hit.
- */
+/* True if opt is set and cpu is the last CPU, the one injected faults hit. */
 bool smp_inject(unsigned cpu, const char *opt)
 {
     return smp_inject_at(cpu, num_processors - 1, opt);
@@ -94,12 +80,9 @@ void smp_inject_ap_crash(unsigned cpu)
 #endif
 
 #if CONFIG_PROCESSORS_MAX > 1
-/* smp_wait_join — wait until cpu commits to joining (JOINED), at most ticks of
- * rdtime from the moment its start was asked. On expiry, abandon its slot
- * whether the hart is still on its way (OPEN) or between _smpstart and cpu_idle
- * (ARRIVED); a hart that loses that race parks.
- *
- * Return value: true if the CPU joined.
+/* Wait until cpu joins, at most ticks from its start request; true if it did.
+ * On expiry abandon its slot, OPEN or ARRIVED; a hart that loses that race
+ * parks.
  */
 static bool smp_wait_join(unsigned cpu, uint64_t ticks)
 {
@@ -120,9 +103,7 @@ static bool smp_wait_join(unsigned cpu, uint64_t ticks)
 }
 
 #ifdef CONFIG_DEBUG_INJECT
-/* smp_inject_late_restart — start the hart of a CPU already given up on, and
- * report whether it reached _smpstart (and parked there) within ticks.
- */
+/* Start a CPU already given up on; report whether it arrived and parked. */
 static void smp_inject_late_restart(unsigned cpu, uint64_t ticks)
 {
     extern void _smpstart(void);
@@ -143,9 +124,8 @@ static void smp_inject_late_restart(unsigned cpu, uint64_t ticks)
 }
 #endif
 
-/* smp_drop_cpu — take a CPU whose hart did not start out of LEGAL_CPU_BITMASK,
- * so the scheduler never places a thread on it. Its pc_alive stays false, which
- * every cross-CPU wait (RCU, TLB shootdown, hartwatch) already skips.
+/* Drop a CPU that did not start from the legal mask. Its pc_alive stays false,
+ * which every cross-CPU wait (RCU, TLB shootdown, hartwatch) skips.
  */
 static void smp_drop_cpu(unsigned cpu)
 {
@@ -156,14 +136,7 @@ static void smp_drop_cpu(unsigned cpu)
 }
 #endif
 
-/* kext_smp_bringup — start the secondary harts and open the SMP dispatch gate.
- *
- * Starts each AP at _smpstart, gives it SMP_START_WAIT_MS from its start
- * request to commit to joining, pokes it with IPI_RESCHED, then enables
- * cross-CPU scheduling. A hart that does not join in time is dropped from
- * LEGAL_CPU_BITMASK and parks if it turns up later. Parameters:
- *   unused : ignored
- */
+/* Start the secondary harts and open the SMP dispatch gate. */
 void kext_smp_bringup(void *unused)
 {
     (void) unused;
@@ -174,16 +147,12 @@ void kext_smp_bringup(void *unused)
     unsigned me = get_cpunum();
     unsigned online = 1; /* this hart */
 
-    /* Start every secondary hart at _smpstart (SBI HSM hart_start). Pool
-     * threads were enqueued before this call, so the IPIs from ready_default()
-     * were lost on harts that hadn't booted yet — we have to re-deliver
-     * IPI_RESCHED below once each AP is alive.
+    /* Pool threads were readied before the harts booted, so their IPIs were
+     * lost: IPI_RESCHED is sent again below once each AP is alive.
      */
     online += cpu_start_others((uintptr_t) _smpstart);
 
-    /* Busy-wait, boot-time only. Every hart was started above, so its deadline
-     * runs from its own start request and the waits overlap.
-     */
+    /* Boot-time busy-wait; each deadline runs from its own start request. */
     for (unsigned cpu = 0; cpu < num_processors; cpu++) {
         uint64_t t0;
 
@@ -198,9 +167,7 @@ void kext_smp_bringup(void *unused)
             continue;
         }
 
-        /* It joined, so pc_alive follows within a few instructions; not getting
-         * there is a kernel bug.
-         */
+        /* pc_alive follows a join within a few instructions. */
         t0 = cpu_clock_ticks();
         while (!__atomic_load_n(&pcpu_array[cpu].pc_alive, __ATOMIC_ACQUIRE)) {
             if (cpu_clock_ticks() - t0 >= ticks)
@@ -221,10 +188,8 @@ void kext_smp_bringup(void *unused)
     kprintf("smp: %u harts online\n", online);
 #endif
 
-    /* Open the per-CPU dispatch gate. Until this point, idle.c and dispatch.c
-     * kept secondary harts off the ready queue so they couldn't pick threads
-     * while roottask was still wiring up its pool. From here on the scheduler
-     * is fully SMP.
+    /* Until now idle.c and dispatch.c kept secondary harts off the ready queue
+     * while roottask wired up its pool.
      */
     smp_dispatch_enabled = 1;
 }

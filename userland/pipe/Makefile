@@ -3,15 +3,7 @@
 #
 
 include ../../mk/def.mk
-
-INCDIR     = ../../include
-ARCHINCDIR = ../../arch/$(ARCH)/include
-LIBCDIR    = ../../lib/libc
-LIBC_INTERNALDIR = $(LIBCDIR)/internal
-
-CPPFLAGS += -I$(INCDIR) -I$(ARCHINCDIR) -I$(LIBCDIR) -I$(LIBC_INTERNALDIR) \
-            -include $(LIBCDIR)/rtmux-libc-local.h
-CFLAGS   += -std=gnu17 -g
+include ../lib/common.mk
 
 PROG = $(BUILD_BASE)/pipe
 

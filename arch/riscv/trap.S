@@ -1,26 +1,11 @@
 /*
- * trap.S — Unified RISC-V S-mode trap entry and exit.
+ * trap.S — RISC-V S-mode trap entry and exit; __strap_entry is stvec.
  *
- * __strap_entry is set as stvec.  ALL S-mode traps — interrupts,
- * ecalls, exceptions — land here.
- *
- * sscratch protocol:
- *   U-mode running: sscratch = &thp->reg  (nonzero, kernel pointer)
- *   S-mode running: sscratch = 0
- *
- * On trap entry, csrrw swaps sscratch with t6:
- *   If old sscratch != 0 → came from U-mode, t6 = &thp->reg
- *   If old sscratch == 0 → came from S-mode (nested trap)
- *
- * U-mode path: saves registers DIRECTLY into thp->reg (no copy!).
- *   Kernel sp and tp are loaded from thp->trap_aux fields.
- *   This eliminates the actives[] lookup and act->reg = *regs copy
- *   that caused register corruption bugs.
- *
- * S-mode path: saves registers on current kernel stack (nested frame).
- *   tp already holds &cpupage (kernel convention).
- *
- * License: Apache 2.0
+ * sscratch protocol: &thp->reg while U-mode runs, 0 in S-mode. The entry
+ * csrrw swaps it with t6, so t6 != 0 means a trap from U-mode. That path
+ * saves straight into thp->reg (no copy, no actives[] lookup) and loads the
+ * kernel sp and tp from thp->trap_aux; the S-mode path saves a nested frame
+ * on the current kernel stack, where tp is already the pcpu pointer.
  */
 
 #include <trap-asm.h>
@@ -30,54 +15,24 @@
     .option norvc
     .globl __strap_entry
 
-/*
- * __strap_entry — S-mode trap entry point (stvec target).
- *
- * On entry, hardware has:
- *   sepc        = interrupted PC
- *   scause      = trap cause
- *   stval       = fault address (if applicable)
- *   sstatus.SPP = previous privilege (0=U, 1=S)
- *   sstatus.SIE = 0 (interrupts disabled)
- *   All 31 GPRs unchanged from interrupted code.
- */
+/* Entered with SIE clear and every GPR as the interrupted code left it. */
 __strap_entry:
-    /*
-     * Swap t6 with sscratch.  After this:
-     *   t6 = old sscratch value
-     *   sscratch = interrupted code's t6
-     *
-     * If t6 == 0 → trap from S-mode (sscratch was 0)
-     * If t6 != 0 → trap from U-mode (sscratch was &thp->reg)
-     */
     csrrw   t6, sscratch, t6
     beqz    t6, .Lsmode_save
 
-/* ================================================================ */
-/* U-MODE TRAP PATH                                                 */
-/* Save all registers directly into thp->reg (t6 = &thp->reg).     */
-/* No kernel stack frame needed — thp->reg IS the save area.        */
-/* ================================================================ */
-
-    /* Save t5 first (need it as scratch) */
+    /* U-mode path: t6 = &thp->reg, the save area. t5 first, as scratch. */
     sd      t5, REG_T5(t6)
 
-    /* Recover user t6 from sscratch and zero sscratch atomically.
-     * After this: t5 = user's original t6, sscratch = 0. */
+    /* Recover user t6 and zero sscratch in one swap. */
     csrrw   t5, sscratch, zero
     sd      t5, REG_T6(t6)
 
-    /* sscratch = 0: S-mode convention now established. */
-
-    /* Save user sp, switch to per-CPU kernel stack */
     sd      sp, REG_SP(t6)
     ld      sp, TAUX_KERNEL_SP(t6)
 
-    /* Save user tp, switch to per-CPU cpupage pointer */
     sd      tp, REG_TP(t6)
     ld      tp, TAUX_KERNEL_TP(t6)
 
-    /* Save all remaining user GPRs directly into thp->reg */
     sd      ra,  REG_RA(t6)
     sd      gp,  REG_GP(t6)
     sd      t0,  REG_T0(t6)
@@ -105,61 +60,35 @@ __strap_entry:
     sd      s11, REG_S11(t6)
     sd      t3,  REG_T3(t6)
     sd      t4,  REG_T4(t6)
-    /* t5, t6 already saved above */
 
-    /* Save CSRs */
     csrr    t0, sepc
     sd      t0, REG_PC(t6)
     csrr    t0, sstatus
     sd      t0, REG_SSTATUS(t6)
 
-    /*
-     * Call C handler: a0 = &thp->reg (pointer to thread's register
-     * save area).  Save t6 (&thp->reg) on kernel stack for the
-     * return path (t6 is caller-saved, clobbered by C code).
-     */
+    /* a0 = &thp->reg; keep it on the stack for the return path. */
     addi    sp, sp, -16
     sd      t6, 0(sp)
     mv      a0, t6
     call    strap_handler_c
 
     /*
-     * C handler returned — this happens for:
-     *   - Interrupt returns (timer, PLIC, IPI)
-     *   - Ecall error returns
-     *   - Exception recovery (xfer fault handlers)
-     *
-     * If the handler took the kernel_exit path (ecall → reschedule),
-     * we never reach here.
-     *
-     * Restore from thp->reg via __kernel_restore, which sets
-     * sscratch = &thp->reg before sret to U-mode.
+     * Interrupt, ecall error or recovered exception (a kernel_exit path
+     * never returns): __kernel_restore re-arms sscratch.
      */
     ld      a0, 0(sp)
     addi    sp, sp, 16
     tail    __kernel_restore
 
-/* ================================================================ */
-/* S-MODE TRAP PATH                                                 */
-/* Save all 31 GPRs on current kernel stack (nested frame).         */
-/* tp already holds &cpupage (S-mode convention).                   */
-/* ================================================================ */
+    /* S-mode path: a nested frame on the current kernel stack. */
 .Lsmode_save:
-    /*
-     * t6 = 0 (old sscratch was 0, confirming S-mode).
-     * sscratch = interrupted kernel code's t6.
-     * sp is already a valid kernel stack.
-     */
     addi    sp, sp, -FRAME_SIZE
 
-    /* Save t5 immediately (still holds interrupted value) */
     sd      t5, REG_T5(sp)
 
-    /* Recover interrupted t6 from sscratch, restore sscratch = 0 */
     csrrw   t5, sscratch, zero      /* t5 = interrupted t6, sscratch = 0 */
     sd      t5, REG_T6(sp)
 
-    /* Save all other GPRs */
     sd      ra,  REG_RA(sp)
     addi    t5, sp, FRAME_SIZE      /* t5 = pre-trap sp */
     sd      t5,  REG_SP(sp)
@@ -190,22 +119,15 @@ __strap_entry:
     sd      s11, REG_S11(sp)
     sd      t3,  REG_T3(sp)
     sd      t4,  REG_T4(sp)
-    /* t5, t6 already saved above */
 
-    /* Save CSRs */
     csrr    t0, sepc
     sd      t0, REG_PC(sp)
     csrr    t0, sstatus
     sd      t0, REG_SSTATUS(sp)
 
-    /* Call C handler: a0 = pointer to stack frame */
     mv      a0, sp
     call    strap_handler_c
 
-    /*
-     * S-mode return: restore from stack frame.
-     * sscratch stays 0 (S-mode convention).
-     */
 .Lsmode_return:
     li      t0, SSTATUS_SIE
     csrc    sstatus, t0
@@ -247,7 +169,6 @@ __strap_entry:
     ld      x30, REG_T5(sp)
     ld      x31, REG_T6(sp)
 
-    /* Restore sp last (deallocate frame) */
     ld      sp, REG_SP(sp)
 
     sret

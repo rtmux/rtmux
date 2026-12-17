@@ -8,17 +8,11 @@
 /*
  * The holder record of a capability-gated global channel.
  *
- * A gated channel's caps live in the endpoint tables of every process granted
- * connect authority (the creator plus every delegated client). Caps match on
- * the object pointer, so a stale cap over the freed channel could authorize a
- * connect to whatever object later reuses the soul; destroy must revoke every
- * copy before the soul is recycled. The record names the tables to revoke in,
- * so destroy does not walk every process (docs/rt-budgets.md "Teardown span
- * against the process table").
- *
- * Built into the kernel and, with CHANNEL_GATE_HOST_TEST, into the host test
- * tests/host/test-channel-gate.c, which supplies the kernel interfaces used
- * here.
+ * Caps match on the object pointer, so destroy must revoke every copy of a
+ * gating cap before the soul is recycled. The record names the holders' tables
+ * so destroy need not walk every process (docs/rt-budgets.md "Teardown span
+ * against the process table"). Also built by tests/host/test-channel-gate.c
+ * (CHANNEL_GATE_HOST_TEST).
  */
 
 #ifndef CHANNEL_GATE_HOST_TEST
@@ -31,19 +25,12 @@
 _Static_assert(VECTOR_MAX <= RTMUX_CAP_CONTEXT_CHANNEL_GATE_CHID,
                "gating-cap context too narrow for a global chid");
 
-/* Records that overflowed: their channel's destroy walks every process table.
- * Monotonic, /sys/kstats channel.gate_overflows.
- */
+/* Overflowed records (/sys/kstats channel.gate_overflows). */
 uint64_t channel_gate_overflows;
 
-/* Record pid as a holder of gcp's gating cap. Caller holds channel_gate_slock.
- * A full record first drops the pids of processes that have exited; one still
- * full of live holders sets gate_overflow, after which nothing is recorded and
- * destroy revokes in every table. The overflow is never cleared, even if
- * holders exit later: once set, a holder may have gone unrecorded, so the
- * record no longer names every table. The pid lookups are lock-free RCU reads,
- * at most GLOBAL_CHANNEL_GATE_HOLDERS of them, and only when the record is
- * full.
+/* Caller holds channel_gate_slock. A full record first drops exited pids; one
+ * still full sets gate_overflow, and destroy then revokes in every table. The
+ * overflow is never cleared: once set, a holder may have gone unrecorded.
  */
 static void gate_holder_add_locked(global_channel_t *gcp, pid_t pid)
 {
@@ -76,10 +63,7 @@ static void gate_holder_add_locked(global_channel_t *gcp, pid_t pid)
     gcp->gate_nholders = (uint8_t) (n + 1);
 }
 
-/* Open a gated global channel's holder record at create, with its creator as
- * the first holder. Runs before the gating cap reaches the creator, so no
- * transfer of it can precede this.
- */
+/* Runs before the gating cap reaches the creator: no transfer precedes it. */
 void global_channel_gate_open(global_channel_t *gcp, process_t *creator)
 {
     kspinlock_lock(&channel_gate_slock);
@@ -90,20 +74,13 @@ void global_channel_gate_open(global_channel_t *gcp, process_t *creator)
     kspinlock_unlock(&channel_gate_slock);
 }
 
-/* A cap transfer just installed a cap over object, with context, in prp's
- * table, and the context is a gating cap's (rtmux_cap_context_is_channel_gate):
- * record prp as a holder of its channel. The context names the channel's
- * global_channel_vector slot, and the object is only dereferenced once that
- * slot is seen holding it. The lookup takes global_channel_slock because a
- * vector_add that grows the vector frees the old array at once
- * (kernel/object/vector.c), so no lookup of global_channel_vector is lock-free;
- * the lock is held for that one load. When the channel is gone from the vector,
- * or its destroy has already taken the holder snapshot, revoke the new copy
- * here instead: either way no live cap outlives the channel. The transfer still
- * succeeds and the receiver gets a dead handle, as if the destroy had run just
- * after the delivery. Called from the transferring kernel call before it
- * returns, so the destroy's RCU drain keeps the channel soul from being freed
- * and reused until this has run.
+/* A transfer installed a gating cap in prp's table: record prp as a holder. The
+ * object is dereferenced only once its context's global_channel_vector slot is
+ * seen holding it. The load takes global_channel_slock because a growing
+ * vector_add frees the old array at once. If the channel is gone or its destroy
+ * already took the snapshot, revoke the new copy instead (the receiver gets a
+ * dead handle). Runs before the transferring kcall returns, so destroy's RCU
+ * drain keeps the soul from reuse until then.
  */
 void global_channel_gate_transferred(process_t *prp,
                                      const void *object,
@@ -128,12 +105,8 @@ void global_channel_gate_transferred(process_t *prp,
                                            context);
 }
 
-/* Revoke the gating caps of a global channel about to be freed, in the tables
- * of the recorded holders: clearing gate_open under channel_gate_slock closes
- * the record, and a transfer that lands after that revokes its own copy
- * (global_channel_gate_transferred). Only an overflowed record walks every
- * process. Traversal: process_rcu read side, cap_lock is a leaf taken per
- * process, so no lock-rank concern. No-op for public or non-global channels.
+/* Clearing gate_open closes the record; a later transfer revokes its own copy.
+ * cap_lock is a leaf taken per process under process_rcu, so no rank concern.
  */
 void global_channel_revoke_gates(channel_t *chp)
 {

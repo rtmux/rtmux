@@ -2,23 +2,13 @@
  * RTMux is freely redistributable under the Apache License. See the file
  * "LICENSE" for information on usage and redistribution of this file.
  *
- * "LICENSE" for information on usage and redistribution of this file.
- *
- * \file init-asinfo.c
- *
- * Add machine-specific asinfo entries under "memory".
- *
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <startup.h>
 #include <startup-api.h>
 
-/**
- * \brief Add I/O, boot ROM, and PCI entries under "memory".
- *
- * \param mem Offset of the "memory" asinfo entry.
- */
+/* Add I/O, boot ROM and PCI entries under the "memory" entry mem. */
 void init_asinfo(unsigned mem)
 {
     unsigned io;
@@ -32,13 +22,8 @@ void init_asinfo(unsigned mem)
         io = as_add(0, ram_phys_start - 1, AS_ATTR_DEV, "io", mem);
     }
 
-    /* Add PCIe address windows from FDT so roottask hardware-resource seeding
-     * can classify them as PCI memory or I/O-port ranges.
-     *
-     * Window flags from FDT ranges property:
-     *   0x01 = IO space
-     *   0x02 = MEM32
-     *   0x03 = MEM64 prefetchable
+    /* PCIe windows, for roottask's hardware-resource seeding. Flags: 0x01
+     * I/O, 0x02 MEM32, 0x03 MEM64 prefetchable.
      */
     for (unsigned i = 0; i < pci_fdt.num_windows; i++) {
         uint64_t base = pci_fdt.windows[i].cpu_addr;
@@ -46,12 +31,10 @@ void init_asinfo(unsigned mem)
         uint32_t flags = pci_fdt.windows[i].flags;
 
         if (flags == 0x01) {
-            /* PCI IO window — add under "io" */
             as_add(base, end, AS_ATTR_DEV, "io", io);
             kprintf("asinfo: PCI IO  %#llx - %#llx\n",
                     (unsigned long long) base, (unsigned long long) end);
         } else {
-            /* PCI MEM / PREF window — add as "pcimemory" under "memory" */
             as_add(base, end, AS_ATTR_DEV, "pcimemory", mem);
             kprintf("asinfo: PCI MEM %#llx - %#llx%s\n",
                     (unsigned long long) base, (unsigned long long) end,

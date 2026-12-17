@@ -17,6 +17,7 @@
 #include "path.h"
 #include "mm-internal.h"
 #include "root-process.h"
+#include <ioserv-reply.h>
 
 /* Interface break - we really shouldn't be referencing mm fields here, but it's
  * silly to go through the extra hassle.
@@ -795,8 +796,25 @@ static int mem_utime(ioserv_context_t *ctp, io_utime_t *msg, void *vocb)
 {
     struct mem_ocb *ocb = vocb;
     path_object_t *obp;
+    struct _client_info info;
+    int ret;
 
     if (ocb && (obp = ocb->object)) {
+        /* POSIX utime(): setting the current time takes the owner or write
+         * permission, setting an explicit time takes the owner; the superuser
+         * may do either, as for chmod. An object with no permission set (mode
+         * 0, as a typed memory one) is not checked, as open_object() does not.
+         */
+        if (obp->mem.pm.mode != 0) {
+            ret = ioserv_client_info(ctp, &info, NGROUPS_MAX);
+            if (ret != EOK)
+                return ret;
+            ret = mode_check_access(
+                obp->mem.pm.mode, obp->mem.pm.uid, obp->mem.pm.gid,
+                msg->i.cur_flag ? S_ISUID | S_IWUSR : S_ISUID, &info);
+            if (ret != EOK)
+                return ret;
+        }
         if (msg->i.cur_flag) {
             obp->mem.pm.mtime = time(0);
         } else {
@@ -849,6 +867,11 @@ static int mem_space(ioserv_context_t *ctp, io_space_t *msg, void *vocb)
 
     switch (msg->i.subtype) {
     case F_ALLOCSP:
+        /* Growing changes the object, as F_FREESP's shrink does: both need a
+         * descriptor open for writing.
+         */
+        if (!(ocb->ioflag & _IO_FLAG_WR))
+            return EINVAL;
         if (end > (uint64_t) OBJECT_SIZE(obj)) {
             /* vm_resize's rule: a special object keeps its size. */
             if (obj->mem.mm.flags & MM_SHMEM_SPECIAL)
@@ -1481,49 +1504,18 @@ static int mem_close_dup(ioserv_context_t *ctp, io_close_t *msg, void *vocb)
     return EOK;
 }
 
-static int mem_dir_fdinfo(io_fdinfo_t *msg, const char *dir)
-{
-    char *path = (char *) (&msg->o + 1);
-    size_t cap = (size_t) msg->i.path_len;
-    size_t len = strlen(dir) + 1;
-
-    memset(&msg->o, 0, sizeof msg->o);
-    msg->o.info.mode = S_IFDIR | 0777;
-    if (cap > 0)
-        memcpy(path, dir, cap < len ? cap : len);
-    return (int) len;
-}
-
 static int mem_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *vocb)
 {
-    int len;
-
-    (void) ctp;
     if (vocb)
         return ENOSYS;
-    len = mem_dir_fdinfo(msg, "/dev/shmem");
-    _IO_SET_FDINFO_LEN(ctp, len);
-    return IOSERV_PTR(
-        ctp, &msg->o,
-        sizeof msg->o + (unsigned) ((size_t) msg->i.path_len < (size_t) len
-                                        ? (size_t) msg->i.path_len
-                                        : (size_t) len));
+    return ioserv_fdinfo_reply(ctp, msg, S_IFDIR | 0777, 0, 0, "/dev/shmem");
 }
 
 static int tymem_fdinfo(ioserv_context_t *ctp, io_fdinfo_t *msg, void *vocb)
 {
-    int len;
-
-    (void) ctp;
     if (vocb)
         return ENOSYS;
-    len = mem_dir_fdinfo(msg, "/dev/tymem");
-    _IO_SET_FDINFO_LEN(ctp, len);
-    return IOSERV_PTR(
-        ctp, &msg->o,
-        sizeof msg->o + (unsigned) ((size_t) msg->i.path_len < (size_t) len
-                                        ? (size_t) msg->i.path_len
-                                        : (size_t) len));
+    return ioserv_fdinfo_reply(ctp, msg, S_IFDIR | 0777, 0, 0, "/dev/tymem");
 }
 
 static const ioserv_ops_t mem_io_funcs = {

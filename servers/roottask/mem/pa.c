@@ -32,44 +32,15 @@
 unsigned mm_flags = MM_FLAG_VPS;
 int munmap_flags_default = MM_UNMAP_INIT_REQUIRED;
 
-/* pa_alloc — physical allocation. Thin wrapper around the kernel's full
- * pa_alloc(), invoked via __KSYS_PRIV_PA_ALLOC_FULL. All pre-call shaping
- * (size==0 short-circuit, restriction walk, retry loop, purger invoke) lives
- * kernel-side now — those paths deref blk_head[] and the restriction chain,
- * both in kernel heap (PTE_U=0), so they cannot be run from U-mode roottask.
- */
-struct pa_quantum *pa_alloc(paddr_t size,
-                            paddr_t align,
-                            unsigned color,
-                            unsigned flags,
-                            unsigned *status_p,
-                            struct pa_restrict *restriction,
-                            paddr_t resv_size)
-{
-    struct kcall_args_pa_alloc data;
-
-    data.size = size;
-    data.resv_size = resv_size;
-    data.align = align;
-    data.color = color;
-    data.flags = flags;
-    data.restriction = restriction;
-    data.status = 0;
-    data.alloc = NULL;
-    data.state = 0;
-    data.retries = 0;
-    data.quantum_flags_or = 0;
-
-    syscall_priv(__KSYS_PRIV_PA_ALLOC_FULL, &data);
-
-    if (status_p)
-        *status_p = data.status;
-    return data.alloc;
-}
-
-/* pa_alloc_with_qflags — pa_alloc + atomic OR of quantum-state flags
- * (PAQ_FLAG_SYSTEM etc.). pq->flags is in kernel heap and not writable from
- * U-mode roottask; this kernel extension does the OR while the pq is still in
+/* pa_alloc_with_qflags — physical allocation. Thin wrapper around the kernel's
+ * full pa_alloc(), invoked via __KSYS_PRIV_PA_ALLOC_FULL. All pre-call shaping
+ * (size==0 short-circuit, restriction walk, retry loop) lives kernel-side now —
+ * those paths deref blk_head[] and the restriction chain, both in kernel heap
+ * (PTE_U=0), so they cannot be run from U-mode roottask.
+ *
+ * quantum_flags_or is ORed into the quantum-state flags (PAQ_FLAG_SYSTEM etc.)
+ * of the run allocated: pq->flags is in kernel heap and not writable from
+ * U-mode roottask, so the kernel extension does the OR while the pq is still in
  * kernel context.
  */
 struct pa_quantum *pa_alloc_with_qflags(paddr_t size,
@@ -100,6 +71,20 @@ struct pa_quantum *pa_alloc_with_qflags(paddr_t size,
     if (status_p)
         *status_p = data.status;
     return data.alloc;
+}
+
+
+/* pa_alloc — pa_alloc_with_qflags with no quantum flags to OR in. */
+struct pa_quantum *pa_alloc(paddr_t size,
+                            paddr_t align,
+                            unsigned color,
+                            unsigned flags,
+                            unsigned *status_p,
+                            struct pa_restrict *restriction,
+                            paddr_t resv_size)
+{
+    return pa_alloc_with_qflags(size, align, color, flags, status_p,
+                                restriction, resv_size, 0);
 }
 
 

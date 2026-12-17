@@ -38,5 +38,7 @@ void perror(const char *s)
     for (int i = 0; i < cnt; i++)
         uio.uio_resid += iov[i].iov_len;
 
+    FLOCKFILE(stderr);
     (void) __sfvwrite(stderr, &uio);
+    FUNLOCKFILE(stderr);
 }

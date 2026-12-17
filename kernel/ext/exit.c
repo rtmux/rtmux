@@ -4,39 +4,33 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * Process-exit PRIV callbacks.
- *
- * These bodies run in the kernel so that S-mode instruction fetch into
- * syscall_priv callbacks does not need PTE_U=0 pages in roottask text; roottask
- * (U-mode) reaches them via syscall_priv.
+ * Process-exit PRIV callbacks, run in the kernel so roottask text needs no
+ * PTE_U=0 pages for S-mode to fetch.
  */
 
 #include <core/globals.h>
+#include "ext-pid.h"
 
 #define THR_IN_IPC_WAIT(t) \
     ((t)->state == STATE_REPLY || (t)->state == STATE_SEND)
 
-/* How long to wait in the kcall for a message-delivery claim to clear before
- * handing the wait back to roottask (EAGAIN). A claim normally clears within
- * one transfer; one that does not may belong to a claimer that needs this hart.
+/* Spins to wait for a message-delivery claim before returning EAGAIN: a claim
+ * that outlasts one transfer may belong to a claimer that needs this hart.
  */
 #define EXIT_CLAIM_SPIN 4096U
 
-/* kernel-internal: destroy with explicit process pointer */
 extern int _channel_destroy(process_t *prp, int chid);
 extern int _timer_destroy(process_t *prp, int id);
 extern int _connect_detach(process_t *prp, int coid);
 
-/* exit_ready_stopped — ready a parked stopped thread so it self-reaps.
+/* Ready a parked stopped thread (pinned by the caller) so it self-reaps.
  *
  * KILLSELF is the lowest special-return bit, so a readied thread self-destructs
  * before any pending stop takes it again. STATE_STOPPED is also seen briefly on
- * a thread still running toward block() (specialret's stop), which is reported
- * for a retry instead. The RTMUX_ITF_EXIT_READIED claim makes sure only one
- * teardown path readies a thread: ready_default drops a duplicate only while it
- * is still READY, not once another hart has run it. Parameters:
- *   thp : a thread of a dying process, pinned by the caller
- * Return value: 1 if thp is stopped but not parked yet (call again), else 0.
+ * a thread still running toward block(), which is reported for a retry. The
+ * RTMUX_ITF_EXIT_READIED claim lets only one teardown path ready a thread:
+ * ready_default drops a duplicate only while it is still READY.
+ * Returns 1 if thp is stopped but not parked yet (call again), else 0.
  */
 int exit_ready_stopped(thread_t *thp)
 {
@@ -45,10 +39,7 @@ int exit_ready_stopped(thread_t *thp)
     if (thp->state != STATE_STOPPED)
         return 0;
 
-    /* A thread on its way into block() parks within microseconds: wait for it
-     * briefly before handing the retry to roottask, which costs a 1 ms sleep
-     * and a repeat of the whole pass.
-     */
+    /* It parks within microseconds; a roottask retry costs a 1 ms sleep. */
     while (thread_active_hart(thp) >= 0 && ++spins < EXIT_CLAIM_SPIN)
         __asm__ volatile("" ::: "memory");
 
@@ -64,20 +55,14 @@ int exit_ready_stopped(thread_t *thp)
     return 0;
 }
 
-/* exit_pass_thread — the thread in slot tid of prp that a destroy pass may act
- * on, or NULL.
+/* The thread in slot tid of prp that a destroy pass may act on, or NULL.
  *
- * The slot is read under vec_slock, which a vector_add that grows the vector
- * holds while it replaces the slot array. A thread that thread_create is still
- * setting up (CREATING, see thread_destroy) is left to its creator and may not
- * yet be counted active: *creating is set for it, so the pass asks to be made
- * again rather than report the threads gone. The creator holds nothing a pass
- * waits for and readies the thread within its call. A debug kernel's
- * HOLD_EXIT_THREAD hides the thread it holds from an exit's passes (not an
- * exec's, which keep a thread), as one no pass can destroy. The thread returned
- * stays valid for the rest of the pass even if it is reaped meanwhile: a reap
- * waits for an RCU-sched grace period, and this kernel call is no quiescent
- * state.
+ * vec_slock guards the slot against a growing vector_add. A thread still being
+ * created (CREATING) is left to its creator, which holds nothing a pass waits
+ * for: *creating asks for another pass. HOLD_EXIT_THREAD (debug) hides its
+ * thread from an exit's passes. The thread returned stays valid for the pass
+ * even if reaped: a reap waits for an RCU-sched grace period, and this kernel
+ * call is no quiescent state.
  */
 static thread_t *exit_pass_thread(process_t *prp,
                                   int tid,
@@ -98,17 +83,12 @@ static thread_t *exit_pass_thread(process_t *prp,
     return thp == keep ? NULL : thp;
 }
 
-/* exit_destroy_threads — tear down the threads of a process, all but one.
+/* Tear down the threads of prp, all but keep.
  *
- * keep is NULL for a dying process, where every thread goes. An exec keeps the
- * thread that called it: that one is reply-blocked in roottask for the whole
- * swap and becomes the new image's first thread, so no pass here may touch it.
- * A request to try again (EAGAIN) is left in the caller's kcall status, as for
- * any teardown call; it is made while a thread is still being created. The
- * passes run without vec_slock (thread_destroy takes it), so they read each
- * slot through exit_pass_thread. Parameters:
- *   prp  : process whose threads to destroy
- *   keep : thread to leave alone, or NULL
+ * keep is NULL for a dying process. An exec keeps its caller, reply-blocked in
+ * roottask for the whole swap and the new image's first thread. EAGAIN is left
+ * in the caller's kcall status. The passes run without vec_slock
+ * (thread_destroy takes it).
  */
 void exit_destroy_threads(process_t *prp, thread_t *keep)
 {
@@ -119,12 +99,8 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
     int unparked = 0;
     bool creating = false;
 
-    /* Defensive guard: refuse to destroy the ROOTTASK_PID (roottask) process.
-     * In the U-mode pool model the loader thread (a roottask pool thread) calls
-     * _exit() on spawn failure, which routes through proc service's _PROC_EXIT
-     * message handler with ctp->info.pid == roottask's pid; the handler then
-     * asks the kernel to tear down all of roottask's threads, which is
-     * catastrophic. Block the request here.
+    /* A roottask loader thread's _exit() on spawn failure reaches here with
+     * roottask's own pid: never tear roottask down.
      */
     if (prp && prp->pid == ROOTTASK_PID) {
         return;
@@ -138,13 +114,9 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
         }
     }
 
-    /* A stopped thread (held by a job-control stop) runs nothing, so the
-     * KILLSELF the first pass set never takes effect: force_ready reports
-     * STATE_STOPPED as runnable without readying it. Ready each one so it
-     * self-reaps. One still on its way into the stop is not parked yet: ask
-     * roottask to call again (EAGAIN) rather than leave it stopped for good. A
-     * SIGKILLed stopped process used to keep its held threads, and so itself,
-     * alive.
+    /* A stopped thread never acts on the KILLSELF set above (force_ready treats
+     * STATE_STOPPED as runnable without readying it): ready each one. One not
+     * parked yet makes roottask call again (EAGAIN).
      */
     for (tid = 0; tid < prp->threads.nentries; ++tid) {
         if ((thp = exit_pass_thread(prp, tid, keep, &creating)) &&
@@ -158,25 +130,14 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
         return;
     }
 
-    /* Second pass: thread_destroy can't handle STATE_REPLY/SEND threads
-     * (force_ready returns NULL for these states).
+    /* Second pass: STATE_REPLY/SEND threads, which force_ready (and so
+     * thread_destroy) cannot handle. Unlink each before stamping STATE_DEAD, or
+     * a dangling pointer stays on the queue.
      *
-     * We must unlink the thread from whatever queue it's on before setting
-     * STATE_DEAD, otherwise thread_destroy skips the unlink and leaves a
-     * dangling pointer in the reply queue.
-     *
-     * chp->reply_queue is a LINK2 doubly-linked list (next.thread /
-     * prev.thread, **NOT** a priority-ordered pril list): threads are put there
-     * via LINKPRIL_BEG in fastmsg.c / message.c. Removing via pril_rem()
-     * corrupts the list — pril_rem walks with FLAG_HEAD/FLAG_TAIL semantics
-     * that reply_queue entries never acquire — so we unlink inline here.
-     *
-     * A prior pass may have already unlinked the thread (channel/ connection
-     * destroy). A still-linked LINK2 element always has prev set (the unlink
-     * below NULLs both next and prev); next is legitimately NULL for the
-     * TAIL/sole element of the list. Test prev alone — requiring next too would
-     * skip the tail element and leave a destroyed thread dangling on
-     * chp->reply_queue; the LINK2_REM below handles a missing next pointer.
+     * chp->reply_queue is a LINK2 list, not a pril list: pril_rem() would
+     * corrupt it (its entries never get FLAG_HEAD/FLAG_TAIL), so unlink inline.
+     * A still-linked element always has prev set; next is NULL for the tail, so
+     * test prev alone.
      */
     for (tid = 0; tid < prp->threads.nentries; ++tid) {
         if ((thp = exit_pass_thread(prp, tid, keep, &creating))) {
@@ -190,32 +151,24 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
                 connect_t *cop;
                 channel_t *chp;
 
-                /* A sender is linked on send/reply_queue and has state set
-                 * before block() has restored blocked_on; WAIT_PENDING covers
-                 * that window. Read the state and blocked_on only once it is
-                 * clear, or a NULL blocked_on from the window reads as "not
-                 * queued" and the thread would be stamped dead while linked.
+                /* WAIT_PENDING covers a sender linked with state set before
+                 * block() restores blocked_on: a NULL read in that window would
+                 * stamp a linked thread dead.
                  */
                 while (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
                     __asm__ volatile("" ::: "memory");
                 cpu_smp_mb();
                 cop = (connect_t *) thp->blocked_on;
 
-                /* The state read above is stale by now: a thread that moved on
-                 * to STATE_RECEIVE has a channel_t in blocked_on, not a
-                 * connect_t.
-                 */
+                /* A thread now in STATE_RECEIVE has a channel_t there. */
                 if (cop && TYPE_MASK(cop->type) != TYPE_CONNECTION)
                     cop = NULL;
                 chp = cop ? cop->channel : NULL;
 
-                /* The queues and the server's thp->client link are shared with
-                 * the channel's live servers and senders on other harts, which
-                 * change them under chp->lock. Unlink under that lock, as
-                 * force_ready does, and recheck there: a replier or force_ready
-                 * that completed the exchange cleared blocked_on, and a thread
-                 * claimed with MSG_DELIVERY is unlinked by its claimer (it is
-                 * then left to thread_destroy -> force_ready below).
+                /* The queues and server->client links change under chp->lock on
+                 * other harts: unlink under it and recheck. A completed
+                 * exchange cleared blocked_on; a MSG_DELIVERY claimer unlinks
+                 * the thread itself.
                  */
                 if (chp && thp->prev.pril) {
                     while (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
@@ -232,10 +185,7 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
                         } else {
                             LINKPRIL_REM(thp);
 
-                            /* The server's next receive does
-                             * client->args.ms.server = 0; do not leave it a
-                             * pointer to this soon-freed thread.
-                             */
+                            /* Leave the server no link to this thread. */
                             if (srv) {
                                 if (srv->client == thp)
                                     srv->client = NULL;
@@ -247,56 +197,33 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
                         thp->blocked_on = NULL;
                         IPC_BLK(thp);
 
-                        /* Stamp the thread dead in the same lock window that
-                         * verified it is REPLY/SEND and unlinked it. A stamp
-                         * outside the lock acts on the stale state read above:
-                         * it can kill a thread that has since moved on (and is
-                         * linked on a receive queue), leaving a dead thread on
-                         * a queue.
+                        /* Stamp dead in the lock window that verified and
+                         * unlinked it: outside it the state may be stale.
                          */
                         thp->state = STATE_DEAD;
                         stamped_dead = 1;
                         kspinlock_unlock(&chp->lock);
 
-                        /* Drop this dying thread's send/reply reference as a
-                         * client drop: when a sibling already closed the coid
-                         * it is the last one, which clears the connection's
-                         * client (no reference of this process is left, in an
-                         * exit or an exec) and sends the disconnect notice the
-                         * channel asks for. Teardown of the connection itself
-                         * stays with the server's detach and channel destroy,
-                         * unless the channel is gone and this drop won the free
-                         * (connect_client_drop).
+                        /* Drop the send/reply reference as a client drop: the
+                         * last one clears the client and sends the disconnect
+                         * notice. The connection itself goes with the server's
+                         * detach, unless this drop won the free.
                          */
                         if (connect_client_drop(cop, prp->terming_priority))
                             connect_soul_free(cop->process, cop);
                     } else if (THR_IN_IPC_WAIT(thp) && thp->blocked_on == cop &&
                                thp->prev.pril && cop->channel == chp) {
-                        /* Transiently claimed: only MSG_DELIVERY made the
-                         * unlink test above fail. The claimer may be a plain
-                         * reader that unlinks nothing.
-                         *
-                         * Do not fall through to thread_destroy: force_ready's
-                         * unblock notification may already be consumed by the
-                         * claiming server, so nobody would reap the thread and
-                         * the process would never finish exiting.
-                         *
+                        /* Only MSG_DELIVERY failed the test. Not
+                         * thread_destroy: the claimer may have consumed
+                         * force_ready's unblock, leaving the thread unreaped.
                          * Drop chp->lock (the claimer's release needs it), wait
-                         * out the claim (it spans one transfer), and look
-                         * again: the claimer woke the thread, or it is still
-                         * ours to unlink. A claim that outlasts a short wait
-                         * may be held by a claimer queued on this hart, which
-                         * cannot run while this kcall spins: return EAGAIN so
-                         * roottask sleeps and calls again. Every pass is safe
-                         * to repeat, and no thread is destroyed under a claim.
+                         * out the claim and look again; a claim that outlasts
+                         * the wait may need this hart, so return EAGAIN. Every
+                         * pass is safe to repeat. thp stays valid (see
+                         * exit_pass_thread).
                          */
                         unsigned spins = 0;
 
-                        /* thp stays valid across the unlocked wait even if the
-                         * claimer wakes it and it self-reaps: the reaper frees
-                         * a thread only after rcu_sched_synchronize, and this
-                         * kcall is no quiescent state until it returns.
-                         */
                         kspinlock_unlock(&chp->lock);
                         while ((thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) &&
                                ++spins < EXIT_CLAIM_SPIN)
@@ -314,50 +241,28 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
                 }
             }
 
-            /* Only stamp STATE_DEAD directly for REPLY/SEND — those are the
-             * states thread_destroy can't handle (force_ready bails for them)
-             * and whose dangling LINK2 pointer we just unlinked inline above.
+            /* Only REPLY/SEND are stamped dead here. Every other state (a sync
+             * wait left by an IPI-deferred first-pass destroy) must go through
+             * thread_destroy -> force_ready, whose pril_rem takes it off the
+             * sync waitlist; a pre-stamp would leak that entry into the next
+             * thread soul at this address (CV_WAIT REENTRY).
              *
-             * For ALL OTHER states (notably STATE_CONDVAR / SEM / MUTEX left
-             * behind by an IPI-deferred destroy in the first pass — see
-             * thread_destroy's KILLSELF-deferred return), we MUST go through
-             * thread_destroy → force_ready, which does the per-state pril_rem
-             * from the sync waitlist. Bypassing force_ready (by pre-stamping
-             * STATE_DEAD) leaks the pril entry: the next thread soul allocated
-             * at this address is born "still on" a sync waitlist and trips
-             * CV_WAIT REENTRY when it next calls cv_wait on that syp.
+             * A thread stamped dead skips thread_destroy's teardown, so do it
+             * here: finish an unfinished ConnectDetach (it never reaches the
+             * special return), hand over its exit (active count, valid_thp,
+             * timers), pass on its mutexes and interrupt attachments, and drain
+             * handlers on other harts that loaded thp. A detach that released
+             * or moved an entry has drained them itself.
              */
             if (stamped_dead) {
-                /* Stamped dead while a ConnectDetach of it is unfinished (its
-                 * code changed between two passes), it never returns to the
-                 * special return that would finish the detach, so finish it
-                 * here: the process cannot be freed with the descriptor still
-                 * counted.
-                 */
                 if (thp->detach_cop)
                     connect_detach_complete(thp);
 
-                /* thread_destroy only reaps a STATE_DEAD thread, so make its
-                 * exit hand-over here: it leaves the active count and lookups,
-                 * and valid_thp and its timers pass to a thread that stays (the
-                 * exec caller, when an exec keeps one) or are dropped.
-                 */
                 thread_exit_handover(prp, thp);
                 atomic_or(&thp->flags, RTMUX_FLG_THR_DETACHED);
 
-                /* A thread stamped dead here skips thread_destroy's teardown
-                 * (including its sync cleanup), yet may hold a mutex: hand
-                 * those on now. Its interrupt attachments go too, or they would
-                 * outlive it naming the freed thread; once it was the last
-                 * active thread, every attachment of the process goes.
-                 */
                 sync_thread_cleanup(thp);
 
-                /* thread_destroy skips its flush for a STATE_DEAD thread: drain
-                 * any timer or interrupt handler on another hart that loaded
-                 * thp before the hand-overs, as thread_destroy does. A detach
-                 * that released or moved an entry has drained them itself.
-                 */
                 if (!(prp->flags & RTMUX_FLG_PROC_CHECK_INTR) ||
                     !interrupt_detach_owned(prp, thp))
                     intrevent_flush();
@@ -374,21 +279,15 @@ void exit_destroy_threads(process_t *prp, thread_t *keep)
     SETKSTATUS(act, EOK);
 }
 
-/* kext_exit_destroy_threads — tear down every thread in a dying process.
- *
- * Called from roottask's process_threads_destroy via syscall_priv. Parameters:
- *   arg : process_t * for the dying process
- */
+/* Tear down every thread in a dying process (arg is its process_t *). */
 void kext_exit_destroy_threads(void *arg)
 {
     process_t *prp = arg;
     thread_t *act = get_active_thread(get_cpunum());
     exit_destroy_threads(prp, NULL);
 
-    /* A running sibling can pass its return-to-user KILLSELF check and enter a
-     * blocking call as another hart asks it to die. The reschedule IPI then
-     * sees a blocked thread. Retry from roottask until every sibling has
-     * self-reaped, including one that just joined a receive or sync queue.
+    /* A sibling can pass its KILLSELF check and block as another hart asks it
+     * to die: retry until every sibling has self-reaped.
      */
     if (prp->pid != ROOTTASK_PID && (int) KSTATUS(act) == EOK &&
         (__atomic_load_n(&prp->num_active_threads, __ATOMIC_ACQUIRE) != 0 ||
@@ -396,14 +295,9 @@ void kext_exit_destroy_threads(void *arg)
         kcall_err(act, EAGAIN);
 }
 
-/* kext_exit_thread_info — describe the first thread of a dying process at or
- * after slot index, for roottask's report of an exit that is slow to destroy
- * its threads. The debug thread-info call refuses a terminating process; this
- * one serves only that diagnostic. The slot is read under vec_slock, and the
- * thread stays valid until the call returns (a reap waits for an RCU-sched
- * grace period); its fields are read as the snapshot a report needs. Called by
- * roottask with the process lock held, which keeps prp. Parameters:
- *   arg : struct kcall_args_exit_thread_info *; ESRCH when no slot is left
+/* Describe the first thread of a dying process at or after slot index, for
+ * roottask's slow-exit report (the debug thread-info call refuses a terminating
+ * process). Roottask's process lock keeps prp; ESRCH when no slot is left.
  */
 void kext_exit_thread_info(void *arg)
 {
@@ -439,43 +333,27 @@ void kext_exit_thread_info(void *arg)
     SETKSTATUS(act, EOK);
 }
 
-/* Per-process resource teardown bodies.
- *
- * Called from roottask's process_timer_destroy / process_connect_detach via
- * syscall_priv. struct kext_destroy_args lives on the roottask side in
- * proc/kcalls.c and must match the definition here.
- */
+/* Must match the roottask copy in proc/kcalls.c. */
 struct kext_destroy_args {
     process_t *prp;
     int id;
     int result;
 };
 
-/* kext_timer_destroy — destroy one timer on a process by id. Parameters:
- *   arg : struct kext_destroy_args * (prp, id); result returned in result
- */
 void kext_timer_destroy(void *arg)
 {
     struct kext_destroy_args *kap = arg;
     kap->result = _timer_destroy(kap->prp, kap->id);
 }
 
-/* kext_connect_detach — detach one connection on a process by coid. Parameters:
- *   arg : struct kext_destroy_args * (prp, id); result returned in result
- */
 void kext_connect_detach(void *arg)
 {
     struct kext_destroy_args *kap = arg;
     kap->result = _connect_detach(kap->prp, kap->id);
 }
 
-/* kext_proc_destroy_chancons — bulk teardown of chancons entries on a process,
- * filtered by type (TYPE_CHANNEL or TYPE_CONNECTION).
- *
- * Replaces roottask's query_object-then-deref-chp->type loop in proc_exit; that
- * loop dereferenced the kernel-allocated channel_t pointer to read its type,
- * which page-faults under U-mode roottask with heap PTE_U=0. Doing the walk
- * inside the kernel keeps every deref in S-mode where the heap is mapped.
+/* Bulk teardown of a process's chancons entries of one type. The walk is in the
+ * kernel because U-mode roottask cannot read the PTE_U=0 kernel heap.
  */
 struct kcall_args_proc_destroy_chancons {
     pid_t pid;
@@ -487,25 +365,12 @@ void kext_proc_destroy_chancons(void *data)
     struct kcall_args_proc_destroy_chancons *kap = data;
     thread_t *act = get_active_thread(get_cpunum());
     process_t *prp;
-    int status;
     unsigned i;
 
-    if (!(prp = lookup_pid_rcu(kap->pid))) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
+    if (!(prp = kext_pin_pid(act, kap->pid)))
         return;
-    }
-    status = process_pin(prp);
-    rcu_read_unlock(&process_rcu);
-    if (status != EOK) {
-        kcall_err(act, status);
-        return;
-    }
 
-    /* prp->chancons is a vector indexed by chid (or scoid for the connection
-     * side, with RTMUX_SIDE_CHANNEL OR'd in). Walk every slot; for matching
-     * entries, dispatch to the existing per-entry destroy helpers. Tolerates
-     * intermediate NULLs (sparse vector).
+    /* Indexed by chid, or by scoid (with RTMUX_SIDE_CHANNEL) for connections.
      */
     for (i = 0; i < prp->chancons.nentries; ++i) {
         channel_t *chp = vector_lookup2(&prp->chancons, i);
@@ -533,10 +398,8 @@ void kext_proc_destroy_chancons(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* kext_proc_destroy_fdcons — bulk teardown of fdcons entries on a process.
- *
- * fdcons is sparse and _connect_detach removes slots as it goes, so walking it
- * in-kernel avoids roottask's query-object-then-detach race during exit.
+/* Bulk teardown of fdcons; walking in-kernel avoids roottask's
+ * query-then-detach race as _connect_detach removes slots.
  */
 struct kcall_args_proc_destroy_fdcons {
     pid_t pid;
@@ -547,20 +410,10 @@ void kext_proc_destroy_fdcons(void *data)
     struct kcall_args_proc_destroy_fdcons *kap = data;
     thread_t *act = get_active_thread(get_cpunum());
     process_t *prp;
-    int status;
     unsigned i;
 
-    if (!(prp = lookup_pid_rcu(kap->pid))) {
-        rcu_read_unlock(&process_rcu);
-        kcall_err(act, ESRCH);
+    if (!(prp = kext_pin_pid(act, kap->pid)))
         return;
-    }
-    status = process_pin(prp);
-    rcu_read_unlock(&process_rcu);
-    if (status != EOK) {
-        kcall_err(act, status);
-        return;
-    }
 
     for (i = 0; i < prp->fdcons.nentries; ++i) {
         connect_t *cop = vector_lookup2(&prp->fdcons, i);
@@ -573,22 +426,8 @@ void kext_proc_destroy_fdcons(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* Notification-based process management.
- *
- * Kernel signals are gone in RTMux (see doc/md/rtmux_signal_removal.md); these
- * are the notification-based replacements for the signal_kill_process(SIGCHLD)
- * / (SIGKILL) call sites the rest of the kernel makes, kept next to the rest of
- * the process-exit plumbing.
- */
-
-/* notification_notify_proc_terminated — notify a parent that a child terminated
- * (replaces signal_kill_process(SIGCHLD)).
- *
- * Called from kext_process_shutdown when a process exits; delivers
- * _NOTIFICATION_CODE_PROC_TERMINATED on the parent's system channel so the
- * parent's two-thread system listener wakes any waitpid() blocker. Parameters:
- *   parent : the parent process to notify (may have no system channel)
- *   prp    : the terminating child process
+/* Tell parent, on its system channel, that child prp terminated, so its system
+ * listener wakes any waitpid() blocker.
  */
 void notification_notify_proc_terminated(process_t *parent, process_t *prp)
 {
@@ -599,7 +438,6 @@ void notification_notify_proc_terminated(process_t *parent, process_t *prp)
 
     rcu_read_lock(&connobj_rcu);
     chp = parent->sys_chp;
-    /* Parent has no system channel (e.g. pid 1 during early boot). */
     if (!chp) {
         rcu_read_unlock(&connobj_rcu);
         return;

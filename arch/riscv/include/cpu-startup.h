@@ -5,11 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * \brief CPU specific definitions for startup.
- *
- * \license Apache 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
- */
+/* CPU specific definitions for startup. */
 
 #ifndef _RISCV_CPU_STARTUP_H
 #define _RISCV_CPU_STARTUP_H

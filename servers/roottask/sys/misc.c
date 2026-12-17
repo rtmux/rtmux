@@ -53,10 +53,7 @@ void *_smalloc(size_t size)
 
 void *_scalloc(size_t size)
 {
-    void *p = malloc(size);
-    if (p)
-        memset(p, 0, size);
-    return p;
+    return calloc(1, size);
 }
 
 void *_srealloc(void *data, size_t old_size, size_t new_size)

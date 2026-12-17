@@ -47,7 +47,11 @@ int proc_getsetid(ioserv_context_t *ctp, proc_getsetid_t *msg)
         return ESRCH;
     }
 
-    (void) cred_get_call(locked_pid, &info);
+    /* Every subtype below reads or rewrites info: a failed fetch would reply
+     * with, or install, uninitialised stack bytes.
+     */
+    if ((rc = cred_get_call(locked_pid, &info)) != EOK)
+        return proc_error(rc > 0 ? rc : ESRCH, locked_pid);
 
     switch (msg->i.subtype) {
     case _PROC_ID_GETID: {

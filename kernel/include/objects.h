@@ -19,11 +19,7 @@
 #include "macros.h"
 #ifdef KERNEL_INTERNAL
 
-/* lock.h is kernel-only: kspinlock_t uses S-mode infrastructure (get_cpunum and
- * per-CPU state) that U-mode roottask cannot reach. lock.h is only needed for
- * the struct bodies below (which are themselves KERNEL_INTERNAL-gated), so the
- * include sits under the same gate.
- */
+/* lock.h uses S-mode per-CPU state; only the gated struct bodies need it. */
 #include "lock.h" /* kspinlock_t for per-object lock fields */
 #include "rcu.h"  /* struct rcu_head for connect_t */
 #include <cap-table.h>
@@ -48,10 +44,9 @@ typedef struct sync_entry ksync_t;
 typedef struct turnstile_entry turnstile_t;
 struct robust_hold;
 
-/* Opaque identity token for a sync object's wait queue. Today it is the user
- * sync_t's virtual address; process-shared syncs will key on a physical address
- * instead (bit 0 reserved as the shared discriminator). It is only ever hashed
- * and compared, never dereferenced. See docs/pshared-sync-design.md.
+/* Opaque wait-queue key of a sync object (the user sync_t's VA; bit 0 reserved
+ * for process-shared keys). Only hashed and compared, never dereferenced. See
+ * docs/pshared-sync-design.md.
  */
 typedef uintptr_t sync_key_t;
 typedef struct interrupt_entry interrupt_t;
@@ -65,16 +60,12 @@ typedef union path_object path_object_t;
 /* Kernel-call argument union */
 typedef union kcall_args kcall_args_t;
 
-/* This will define the size of a short message. It should be at least 16 bytes
- * as this is aways available in the thread args union.
+/* Short message size (at least 16 bytes) and the iov_t counts cached by the
+ * message pass code, sized to match that buffer in the thread args union.
  */
 #ifndef _SHORT_MSG_LEN
 #define _SHORT_MSG_LEN 256
 #endif
-
-/* This defines the number of incoming send and reply iov_t cached by the
- * message pass code. This should be the same size as the SHORT_MSG_LEN buffer.
- */
 
 #ifndef _NUM_CACHED_SEND_IOV
 #define _NUM_CACHED_SEND_IOV (_SHORT_MSG_LEN / (sizeof(iov_t)))
@@ -132,19 +123,8 @@ typedef struct link3_hdr {
     LINK3_NODE *head, *tail;
 } LINK3_HDR;
 
-/* a list node and list header for use with the LINK4_* macros. */
-typedef LINK3_NODE LINK4_NODE;
 
-typedef struct link4_hdr {
-    LINK4_NODE *head, *tail;
-    int count;
-} LINK4_HDR;
-
-
-/* Macro to define the fields needed for the pril routines - done this way so
- * that all the structures that use them always have the same layout at the
- * begining.
- */
+/* Common head of every pril-linked struct, so they share one layout. */
 #define PRIL_ENTRY_FIELDS              \
     union {                            \
         struct pril_entry *pril;       \
@@ -166,35 +146,16 @@ typedef struct pril_entry {
     PRIL_ENTRY_FIELDS
 } pril_t;
 
-struct pril_update {
-    struct pril_update *next;
-    struct pril_update *prev;
-    pril_t *pril;
-};
-
 typedef struct {
     pril_t *data;
 } pril_head_t;
 
 
 
-/* KERNEL-PRIVATE STRUCT BODIES
- *
- * The bodies below are gated behind KERNEL_INTERNAL. Kernel sources
- * (kernel/Makefile defines -DKERNEL_INTERNAL) get the full struct definitions
- * and can dereference fields freely.
- *
- * Roottask (and any other user-mode consumer) does NOT define KERNEL_INTERNAL —
- * it sees only the typedef pointer-to-incomplete (the "typedef struct foo
- * *Foo;" declarations near the top of this file). Any attempt by roottask code
- * to dereference a "process_t *" / "thread_t *" / "channel_t *" / etc. is a
- * compile error, by design: those pointers come from the kernel via
- * query_object and similar kernel extensions and refer to kernel-heap memory
- * that U-mode roottask cannot read (heap is PTE_U=0).
- *
- * Any field roottask genuinely needs to read or write must move to a public,
- * roottask-owned home (typically root_process_t in
- * servers/roottask/include/root-process.h, allocated in roottask's user VA).
+/* Kernel-private struct bodies (KERNEL_INTERNAL). Roottask sees only incomplete
+ * types: these objects live in the PTE_U=0 kernel heap, so a roottask deref is
+ * a compile error by design. State roottask needs belongs in root_process_t
+ * (servers/roottask/include/root-process.h).
  */
 #ifdef KERNEL_INTERNAL
 
@@ -243,11 +204,7 @@ typedef struct process_entry {
     volatile uint64_t running_time;
     volatile uint64_t system_time;
 
-    /* The roottask-side process mux-lock pointer used to live here as "struct
-     * proc_mux_lock *lock". It is purely roottask bookkeeping (the kernel never
-     * observed it beyond a NULL-on-destroy assertion) and now lives in
-     * root_process_t.lock — see servers/roottask/include/root-process.h.
-     * Written under the child locks, always with a release store. A reader that
+    /* Written under the child locks, always with a release store. A reader that
      * holds those locks may load it plainly; one that does not (the process
      * query) loads it with acquire, so a reparent's earlier flag changes are
      * seen first. The diagnostic readers in trace and debug code load it
@@ -256,14 +213,6 @@ typedef struct process_entry {
     struct process_entry *parent;
     vector_t threads;
     vector_t timers;
-
-    /* "pgrp", "session", "siginfo" were POSIX policy fields that the kernel had
-     * no business knowing about. They have moved to "root_process_t"
-     * (roottask-side) — see servers/roottask/include/root-process.h. The kernel
-     * does NOT touch sessions or process groups any more; "_client_info.sid" /
-     * "BKGND_PGRP" were dropped from the ABI for the same reason
-     * (connect.c::ksys_connect_client_info).
-     */
     credential_t *cred;
     limits_t *limits;
     ktimer_t *alarm;
@@ -272,11 +221,6 @@ typedef struct process_entry {
     process_t *sibling;
     thread_t *join_queue;
     kdispatch_t *default_dpp;
-
-    /* "uint32_t umask" was here — moved to root_process_t.umask. Kernel never
-     * read it beyond inheritance (now done roottask-side in process_create
-     * wrapper) and the nano_debug snapshot.
-     */
     uint32_t num_active_threads;
     uint32_t num_processes; /* # of processes created */
     /* Reaps of its threads under way: counted when a thread leaves the thread
@@ -289,20 +233,6 @@ typedef struct process_entry {
     bool reap_last_out;
     channel_t *death_chp;
     channel_t *sys_chp; /* system channel for notification delivery */
-    /* The fields root, cwd, events, wap, and debug_waiting used to live here.
-     * They were never read or written by the kernel — pure roottask- side
-     * per-process state — and have been moved into roottask's own
-     * root_process_t (see servers/roottask/include/root-process.h). Removing
-     * them from process_t is part of the heap-PTE_U=0 redesign: with the kernel
-     * heap unreadable from U-mode, every roottask field deref off a kernel-
-     * allocated process_t would fault. Keep this comment around as a landmark
-     * for the remaining process_t split.
-     *
-     * "debug_name" (executable path) also lived here. Moved to
-     * root_process_t.debug_name — /proc readers consume it via /proc/<pid>/name
-     * and DEVCTL_PROC_MAPDEBUG_BASE. Kernel diagnostic readers (shutdown.c /
-     * event.c / stall-detector.c) gracefully degrade to "?" without it.
-     */
     uintptr_t initial_sp;
     uintptr_t initial_ip; /* set by loader before SPAWN_DONE */
     uintptr_t base_addr;
@@ -333,13 +263,6 @@ typedef struct process_entry {
      */
     thread_t *exec_thp;
     pid_t exec_shell;
-
-    /* conf_table and rsrc_list previously lived here but were never read by the
-     * kernel — roottask-side bookkeeping (sysconf and hwres respectively).
-     * Moved into root_process_t; see servers/roottask/include/root-process.h.
-     * pgrp/session/siginfo went the same way for the same reason — POSIX policy
-     * isn't the kernel's job.
-     */
     uint64_t start_time;
     uint64_t kids_running_time;
     uint64_t kids_system_time;
@@ -395,14 +318,10 @@ typedef struct process_entry {
      * clears, as it does for querying.
      */
     bool reparenting;
-    unsigned pending_interrupts;
 
-    /* Per-process vector spinlock (LOCK_CLASS_PROCVEC). Initialized by
-     * kext_process_create. Serializes mutating operations on the per-process
-     * vector_t structures ("fdcons", "chancons") against concurrent
-     * searches/lookups — closing the TOCTOU between a ksys_connect_attach
-     * reuse-search and a ksys_connect_detach vector_rem. Used in serial fashion
-     * (acquire, vec op, release) — never nested under cop->lock or chp->lock.
+    /* LOCK_CLASS_PROCVEC: serializes mutations of the per-process vectors
+     * (fdcons, chancons) against lookups. Never nested under cop->lock or
+     * chp->lock.
      */
     kspinlock_t vec_slock;
 
@@ -437,16 +356,11 @@ typedef struct channel_entry {
     mode_t mode; /* permissions */
     bool destroying;
 
-    /* Per-channel spinlock (LOCK_CLASS_CHANNEL). Initialized at channel-create
-     * time (channel.c). Protects the per-channel scalar state
-     * (flags/process/chid/destroying) AND the send/receive/reply queues — see
-     * doc/tex/KerFuncRef/ch03-channels-connections.tex.
-     *
-     * Lifetime: a chp->lock acquirer must keep chp alive — the message paths
-     * hold a connobj_rcu read section (lookup_rcvid / sendv / sendnotification
-     * / receivev open it), and _channel_destroy does rcu_sched_synchronize()
-     * before freeing chp. chp->lock < cop->lock by class rank; always drop
-     * chp->lock before force_ready / ready / block (SCHED ranks below CHANNEL).
+    /* LOCK_CLASS_CHANNEL: protects flags/process/chid/destroying and the
+     * send/receive/reply queues. An acquirer keeps chp alive with a connobj_rcu
+     * read section (_channel_destroy synchronizes before freeing). chp->lock <
+     * cop->lock by rank; drop it before force_ready / ready / block (SCHED
+     * ranks below CHANNEL).
      */
     kspinlock_t lock;
 
@@ -469,10 +383,7 @@ typedef struct channel_entry {
     unsigned match_pins;
 } channel_t;
 
-/* Pin chp for a match, with chp->lock held.
- *
- * Returns false once a destroy has begun, which leaves nothing to match.
- */
+/* Pin chp for a match, with chp->lock held; false once a destroy has begun. */
 static inline bool channel_match_pin_locked(channel_t *chp)
 {
     if (chp->destroying)
@@ -486,12 +397,6 @@ static inline void channel_match_unpin(channel_t *chp)
     __atomic_sub_fetch(&chp->match_pins, 1, __ATOMIC_RELEASE);
 }
 
-struct channel_async_entry {
-    struct channel_entry ch; /* basic channel_entry */
-    struct sigevent event;   /* the event to be sent for notification */
-    process_t *ev_prp;       /* the process who registers the event */
-};
-
 struct global_msg_entry {
     struct global_msg_entry *next;
     unsigned priority;
@@ -504,7 +409,6 @@ typedef struct channel_gbl_entry {
     struct sigevent event;         /* the event to be sent for notification */
     size_t buffer_size;            /* size of kernel buffer */
     unsigned max_num_buffer;       /* maximum number of buffer allowed */
-    unsigned num_curr_msg;         /* how many msgs in the channel send queue */
     struct _cred_info cred;        /* credential */
     void *free;                    /* free buffer list */
     struct global_msg_entry *tail; /* points to the tail of the queue */
@@ -536,10 +440,8 @@ typedef struct connect_entry {
     uint8_t type;
     uint8_t zero;
     uint16_t flags; /* COF_* */
-    /* Non-zero while this connection holds one notification_souls reservation
-     * for its disconnect notice (object_reserve at attach on a channel with
-     * RTMUX_FLG_CHF_DISCONNECT; released by connect_detach once the notice is
-     * delivered, or by connect_soul_free). Placed after "flags" so it uses the
+    /* Non-zero while holding one notification_souls reservation for the
+     * disconnect notice (RTMUX_FLG_CHF_DISCONNECT channels). Sits in the
      * padding before "process".
      */
     uint8_t nresv;
@@ -583,16 +485,9 @@ typedef struct connect_entry {
      */
     connect_t **prev;
 
-    /* Per-connection spinlock (LOCK_CLASS_CONNECT). Initialized at
-     * ksys_connect_attach time. Covers "flags" (CLOEXEC/NONBLOCK mutations from
-     * ksys_connect_flags) and the "next"/"prev" chain when adding/removing
-     * VCONNECT siblings. It does NOT cover the "links" refcount, which is
-     * atomic (see the field comment above); do not reintroduce a cop->lock
-     * around links. The kernel-pointer fields process/channel are read under
-     * the lock when they could race with destroy.
-     *
-     * Lock order: chp->lock (LOCK_CLASS_CHANNEL) before cop->lock
-     * (LOCK_CLASS_CONNECT).
+    /* LOCK_CLASS_CONNECT, taken after chp->lock: covers "flags", the
+     * "next"/"prev" VCONNECT chain, and reads of process/channel that could
+     * race with destroy. Not "links", which is atomic.
      */
     kspinlock_t lock;
 
@@ -627,9 +522,7 @@ typedef struct notification_entry {
     pril_t send_loan;
 } notification_t;
 
-/* Entries for the sporadic scheduling policy */
-
-/* Single replenishment object per schedinfo, used in a list */
+/* Sporadic scheduling: one replenishment per schedinfo, used in a list */
 typedef struct _ss_replenish {
     struct _ss_replenish *next; /* Next item to replenish */
     thread_t *thp;              /* Thread to replenish */
@@ -637,15 +530,7 @@ typedef struct _ss_replenish {
     uint64_t repl_time;         /* When to replenish this item (nsec) */
 } sched_replenish_t;
 
-/* Incorporated into the schedinfo below //This information is shared between
- * threads with the same policy struct _ss_attr { struct _ss_attr *next; uint8_t
- * low_priority; //Low priority to drop to when empty uint8_t refcount; //Number
- * of people sharing this attribute uint16_t max_repl; //Maximum numer of
- * replenishments uint64_t repl_period; //Period of the replenisment (nsec)
- * uint64_t init_budget; //Initial budget for the thread (nsec) };
- */
-
-/* This information must be maintained per thread */
+/* Per-thread sporadic state */
 typedef struct _ss_schedinfo {
     uint8_t low_priority;
     uint8_t org_priority; /* 0 if not dropped, pre-drop priority otherwise */
@@ -662,8 +547,6 @@ typedef struct _ss_schedinfo {
 
 #endif /* KERNEL_INTERNAL — close remote_ipc_state_t / notification_t / \
           sched_info_t gate */
-
-/* End entries for the sporadic scheduling algorithm */
 
 typedef uint32_t int_fl_t;
 
@@ -744,15 +627,11 @@ typedef struct thread_entry { /* Also used for vthread_entry */
     unsigned robust_nheld; /* length of robust_held (under sync_pi_slock) */
     thread_t *restart;
 
-    /* Resume points of xfer_iov_sum(), which totals and checks an iov array of
-     * the caller a step at a time: the array, its part count, how many entries
-     * are done and the bytes they add up to. A send checks two arrays before it
-     * can rendezvous, hence two. Together with xcur below they live from a
-     * KCALL_RESTART to the entry it leads to and no longer: xfer_resume is that
-     * call's number plus one, or 0, xfer_resume_sp the caller's stack pointer
-     * (a signal handler that runs before the restart and makes the same call is
-     * on a deeper frame), and xfer_begin_call() drops them at any other kernel
-     * entry.
+    /* Resume points of the stepped xfer_iov_sum() (a send checks two arrays).
+     * With xcur they live from a KCALL_RESTART to the entry it leads to:
+     * xfer_resume is that call's number plus one, or 0; xfer_resume_sp the
+     * caller's sp (a signal handler's same call is on a deeper frame).
+     * xfer_begin_call() drops them at any other kernel entry.
      */
     struct xfer_iov_scan {
         const iov_t *vector;
@@ -768,10 +647,7 @@ typedef struct thread_entry { /* Also used for vthread_entry */
      */
     uint64_t xfer_deadline;
 
-    /* The following is used to hold arguments when a thread blocks to make them
-     * easy to access in another threads context. Only a very small number of
-     * arguments need to be saved.
-     */
+    /* Arguments of a blocked thread, read from other threads' context */
     union {
         struct {             /* Used by send/read/write for general messages */
             iov_t *rmsg;     /* Must be 1st arg */
@@ -816,8 +692,6 @@ typedef struct thread_entry { /* Also used for vthread_entry */
             struct _msg_info origin; /* deferred notification copyout */
         } ri;
 
-#define RTMUX_NOIOV \
-    (1UL << (8 * sizeof(uint32_t) - 1)) /* Must agree with sparts/rparts */
         struct { /* Used by ksys_timer_timeout (nanosleep only) */
             struct _itimer left;
             uint64_t *timeptr;
@@ -829,16 +703,8 @@ typedef struct thread_entry { /* Also used for vthread_entry */
         } jo;
         struct { /* Used while acquiring a mutex or waiting on a condvar */
             sync_t *mutex;
-            uint32_t saved_timeout_flags;
             long incr; /* saved sync_t.count (same type) */
         } mu;
-        struct { /* Used by async_flags processing in an SMP machine */
-            uint32_t save_ip;
-            uint32_t save_type;
-            uint32_t code;
-            uint32_t fault_type;
-            uint32_t fault_addr;
-        } async;
         struct { /* Used to hold stuff during thread creation */
             void *arg;
             const struct _thread_attr *attr;
@@ -886,54 +752,34 @@ typedef struct thread_entry { /* Also used for vthread_entry */
     unsigned timer_target_count; /* active process timers, under wheel lock */
     volatile uint64_t running_time;
 
-    /* Dispatch ready-queue linkage. Distinct from PRIL_ENTRY_FIELDS
-     * (next.thread/prev.thread at the head of this struct) so the
-     * sync_slock-protected PRIL wait lists and the sched_slock-protected
-     * dispatch ready queues never write to overlapping bytes — closing a
-     * cross-protocol corruption race. FreeBSD's struct thread separates td_runq
-     * from td_slpq for the same reason. Manipulated only via LINK3_BEG /
-     * LINK3_END / LINK3_REM under sched_slock; back-converted to thread_t* via
-     * link3_to_thread().
+    /* Ready-queue linkage, under sched_slock via LINK3_*. Kept apart from the
+     * PRIL head (sync_slock wait lists) so the two protocols never write the
+     * same bytes.
      */
     LINK3_NODE link3_link;
     struct cpu_thread_entry cpu; /* Must be just before 'reg' field. */
     CPU_REGISTERS reg;
 
-    /* Trap auxiliary fields — populated by kernel_exit before sret to U-mode.
-     * Trap entry reads these at fixed offsets from sscratch (which holds
-     * &thp->reg) to bootstrap the kernel stack and tp. Must be immediately
-     * after reg (accessed as reg + FRAME_SIZE + N).
+    /* Set by kernel_exit; trap entry reads them at sscratch (&thp->reg) +
+     * FRAME_SIZE + N, so they must directly follow reg.
      */
     struct {
         uint64_t kernel_sp; /* per-CPU kernel stack top */
         uint64_t kernel_tp; /* per-CPU cpupage pointer (tp in S-mode) */
     } trap_aux;
 
-    /* Destroy-claim — single-writer barrier for thread_destroy().
-     *
-     * Set 0 at thread_create (post-object_alloc reset). thread_destroy()
-     * atomically CASes 0→THREAD_DESTROY_CLAIM_ACTIVE; dead join/detach may
-     * reserve 0→THREAD_DESTROY_CLAIM_RESERVED_BASE + cpu while holding
-     * vec_slock, then consume that reservation in thread_destroy() on the same
-     * CPU. A caller that fails the CAS bails (another path owns destruction).
-     * Deferred-return paths (running on another CPU, force_ready failed, FPU on
-     * another CPU, alloc'd stack proc-time teardown, zombie return) release the
-     * claim with an atomic store-0 before returning, so the next caller can
-     * pick up. The committed path past the zombie check holds the claim through
-     * object_free(); the soul's next allocator resets the field via
-     * thread_create.
-     *
-     * Closes the lifecycle.c:701 double-remove crash by ensuring at most one
-     * caller reaches vector_rem(&prp->threads, tid).
+    /* Single-owner claim of thread_destroy(), so at most one caller reaches
+     * vector_rem(&prp->threads, tid). 0 at thread_create; thread_destroy()
+     * CASes 0 to THREAD_DESTROY_CLAIM_ACTIVE, or a dead join/detach under
+     * vec_slock reserves THREAD_DESTROY_CLAIM_RESERVED_BASE + cpu for
+     * thread_destroy() on that CPU. A failed CAS bails; deferred returns store
+     * 0 to release; the committed path holds it through object_free().
      */
     volatile unsigned destroy_claim;
 
-    /* Lifetime pins for pointers promoted from tthread_rcu read sections.
-     *
-     * A caller may pin only while the thread is still protected by RCU or by
-     * another subsystem lock that proves the object cannot be recycled. The
-     * destroy path removes the thread from prp->threads, drains tthread_rcu,
-     * then waits for this counter to reach zero before object_free().
+    /* Lifetime pins for pointers promoted from tthread_rcu read sections, taken
+     * only while RCU or a lock still keeps the thread from recycling. Destroy
+     * unlinks, drains tthread_rcu, then waits for 0 before object_free().
      */
     volatile unsigned pin_count;
 
@@ -944,38 +790,18 @@ typedef struct thread_entry { /* Also used for vthread_entry */
     thread_t *as_borrow_next;
     thread_t **as_borrow_pprev;
 
-    /* Saved syscall argument registers (a0..a5), captured at every kcall entry.
-     * KCALL_RESTART restores these into the saved register frame before the
-     * user PC is rewound to the ecall, so a re-executed syscall sees its
-     * ORIGINAL arguments.
-     *
-     * Without this, a blocking syscall whose a0 was overwritten with a
-     * return/status value (SETKSTATUS == write reg.gpr[A0]) and then
-     * KCALL_RESTART'd would re-issue the ecall with a0 = status, not the
-     * original arg — e.g. a replied msg_send(coid=3) restarted as
-     * msg_send(coid=0) and went to the wrong server. RTMux restores the saved
-     * argument registers on restart so a re-executed syscall always sees its
-     * original arguments.
+    /* a0..a5 captured at every kcall entry; KCALL_RESTART restores them before
+     * rewinding to the ecall, since SETKSTATUS may have overwritten a0.
      */
     uint64_t kcall_c_args[6];
 
-    /* PRIO_PROTECT (priority ceiling) bookkeeping. held_ceilings[] is the
-     * unordered multiset of ceilings for the PRIO_PROTECT mutexes this thread
-     * currently holds; held_ceiling_floor caches their maximum (the effective
-     * ceiling boost). Releasing a mutex removes its ceiling and recomputes the
-     * max, so an out-of-order release drops the boost to the next-highest held
-     * ceiling instead of staying pinned at the historical max.
+    /* PRIO_PROTECT bookkeeping: the unordered multiset of held ceilings and its
+     * cached maximum, recomputed on each release. Past HELD_CEILING_MAX holds,
+     * held_ceiling_saturated latches and the floor stays high until zero holds
+     * (over-elevates, never under-protects).
      *
-     * The store is bounded: past HELD_CEILING_MAX simultaneously-held ceilings
-     * the exact set no longer fits, so held_ceiling_saturated latches and the
-     * floor is kept conservatively high (never lowered until the thread fully
-     * unwinds to zero holds). That path only over-elevates priority briefly and
-     * never under-protects (no inversion); realistic nesting stays well under
-     * the cap and is tracked exactly.
-     *
-     * Placed at the tail of thread_t on purpose: earlier fields (the args
-     * union, kcall_c_args, the SIZEOF_VTHREAD boundary) sit at offsets other
-     * code depends on, so this bookkeeping is appended rather than inserted.
+     * This and the fields below are appended at the tail: earlier fields (args,
+     * kcall_c_args, SIZEOF_VTHREAD) sit at offsets other code depends on.
      */
     uint8_t held_ceilings[HELD_CEILING_MAX];
     unsigned held_ceiling_n; /* wide enough that no realizable nesting wraps */
@@ -995,65 +821,42 @@ typedef struct thread_entry { /* Also used for vthread_entry */
     uint16_t detach_tid;
     uint16_t detach_vtid;
 
-    /* Priority loans (docs/pi-pc-design.md "Base and Effective Priority").
-     * real_priority is the thread's own base; these carry what other threads
-     * lend it, and the effective priority (thp->priority) is the maximum of all
-     * four. They are plain words so the IPC fast path lends without allocating
-     * or taking a lock.
+    /* Priority loans (docs/pi-pc-design.md); thp->priority is the max of these
+     * and real_priority. Plain words, so the IPC fast path lends lock-free.
+     * msg_loan: the request or notification being served, or a waiting
+     * creator's priority (packing in <thread-prio.h>). pend_loan: the highest
+     * send queued on the channel served, packed with thread_last_chid. pi_loan:
+     * cached PI/ceiling walk, under sync_pi_slock.
      *
-     * msg_loan: the request (a client in REPLY on this thread) or notification
-     * being served, or a waiting creator's priority until a new thread first
-     * runs; priority, request flag and generation packed as described in
-     * <thread-prio.h>.
-     *
-     * pend_loan: the highest send or notification still queued on the channel
-     * this thread serves; raised when one is queued, reset from the queue head
-     * when this thread receives or replies. Packed with that channel, the one
-     * this thread last received on (thread_last_chid), in one word.
-     *
-     * pi_loan: the highest priority a PI waiter or a PRIO_PROTECT ceiling
-     * lends: the cached result of the owned-turnstile walk, refreshed under
-     * sync_pi_slock (sync_pi_target_locked).
-     *
-     * Only the accessors in <thread-prio.h> and kernel/sync/wait.c write these
-     * and real_priority; scripts/check-prio-writes.sh enforces that.
+     * Only <thread-prio.h> and kernel/sync/wait.c write these and real_priority
+     * (scripts/check-prio-writes.sh).
      */
     uint64_t msg_loan;
     uint64_t pend_loan;
     uint8_t pi_loan;
 
-    /* Link in a hart's list of servers whose priority settle a client's
-     * departure deferred (thread_prio_defer_settle), and that hart plus one, or
-     * 0 when not queued. Both are written under prio_defer_slock. Appended at
-     * the tail like the fields above.
+    /* A hart's deferred-settle list (thread_prio_defer_settle) and that hart
+     * plus one, or 0; under prio_defer_slock.
      */
     thread_t *prio_defer_next;
     uint8_t prio_defer_cpu;
 
-    /* A reap whose grace period outlasted thread_destroy's wait, queued for
-     * thread_reap_poll: the link and grace period (goal, pending harts, and
-     * deferred callbacks). Written by the reaper before the push and by the
-     * poll after the take.
+    /* A reap queued for thread_reap_poll and its grace period. Written by the
+     * reaper before the push and by the poll after the take.
      */
     thread_t *reap_next;
     struct rcu_head *reap_deferred;
     uint64_t reap_harts;
     uint32_t reap_goal;
 
-    /* timestamp_last_block value the stall detector has already reported for
-     * this thread (stall_scan_roottask_waiters, CONFIG_STALL_DETECTOR). Written
-     * only by that scan, which runs on the boot hart alone; 0 = never reported.
-     * Appended at the tail like the fields above.
+    /* timestamp_last_block the stall detector last reported (0 = never);
+     * written only by its scan on the boot hart.
      */
     uint64_t stall_reported_ts;
 
-    /* Resume cursor of a bounded msg_readv / msg_writev transfer (xfermsg).
-     * Each side is an entry index into its vector and a byte offset to move
-     * forward from that entry (an offset still to be skipped is kept whole), so
-     * a restart neither rescans the entries it passed nor trusts them. Valid
-     * while armed, for the thread pair, vectors, offsets and message length of
-     * the transfer that saved it, and dropped with the iov scan state. Appended
-     * at the tail like the fields above it.
+    /* Resume cursor of a bounded msg_readv / msg_writev transfer: per side an
+     * entry index and byte offset. Valid while armed, only for the transfer
+     * that saved it; dropped with the iov scan state.
      */
     struct xfer_cursor {
         thread_t *sthp, *dthp;
@@ -1066,25 +869,16 @@ typedef struct thread_entry { /* Also used for vthread_entry */
         bool armed;
     } xcur;
 
-    /* Wakeups of this thread so far: every path that ends a wait counts one
-     * (thread_note_wakeup). A waker that reads it while the thread waits names
-     * that wait (force_ready_wait): the same value later means the thread has
-     * not been woken since. Appended at the tail.
+    /* Wakeups so far (thread_note_wakeup); read during a wait, it names that
+     * wait: the same value later means no wake since.
      */
     uint32_t wake_seq;
 
-    /* The lockless wait the thread has open: its wake_seq and its kind
-     * (thread_wake_token), or 0 when none is open. NANOSLEEP and INTR have no
-     * lock that decides who wakes the thread, and force_ready, the sleep timer,
-     * the PLIC path and the msg copier's publisher may each try at once on
-     * different harts; ready()'s duplicate test runs under a per-hart lock, so
-     * two of them used to queue the thread twice, and its stale entry later
-     * dispatched it after it died. A waker takes the token (thread_wake_claim),
-     * naming the wait and its kind, so one that saw a sleep cannot end an
-     * interrupt wait that reads the same count, or the reverse.
-     * thread_note_wakeup closes it past the wait it ends, however that wait
-     * ended, and the thread opens the next one as it enters it
-     * (thread_wake_open), so a late waker that saw an earlier wait loses.
+    /* The open lockless wait (NANOSLEEP / INTR): thread_wake_token of its
+     * wake_seq and kind, or 0. No lock decides who wakes such a wait, so each
+     * waker must claim the token (thread_wake_claim); exactly one wins, and one
+     * that saw another kind or an earlier wait loses. thread_wake_open opens
+     * it, thread_note_wakeup closes it.
      */
     uint64_t wake_token;
 
@@ -1093,14 +887,10 @@ typedef struct thread_entry { /* Also used for vthread_entry */
      */
     uint8_t qprio;
 
-    /* A long send the msg copier delivers to a parked receiver (msg_copy_* in
-     * kernel/ipc/fastmsg.c), with this thread as one endpoint: the receiver,
-     * whose record holds the job, or the sender (MSG_COPY_SENDER, peer naming
-     * the receiver). Under msg_copy_slock. Both endpoints are claimed
-     * (MSG_DELIVERY) for the whole job, which is what keeps them allocated, so
-     * the record needs no allocation of its own. state is cleared when a thread
-     * is set up (thread_recycle_reset) and when the job ends. Appended at the
-     * tail like the fields above.
+    /* A long send the msg copier delivers (kernel/ipc/fastmsg.c), this thread
+     * being the receiver or the sender (MSG_COPY_SENDER). Under msg_copy_slock.
+     * Both endpoints stay claimed (MSG_DELIVERY) for the whole job, which keeps
+     * them allocated. state is cleared at thread_recycle_reset and job end.
      */
     struct msg_copy_job {
         thread_t *next, **pprev; /* receiver: its priority bucket */
@@ -1114,11 +904,9 @@ typedef struct thread_entry { /* Also used for vthread_entry */
     } copy_job;
 
 #ifdef CONFIG_DEBUG_DISPATCH_OWNER
-    /* Dispatch-owner tripwire (kernel/debug/dispatch-owner.c): 1 + the hart
-     * whose pc_curthread this is, or 0, claimed and released with a
-     * compare-and-swap by that hart; and the thread's last dispatch and last
-     * wakeup, for the report. Real threads only: a vthread soul ends before
-     * these fields.
+    /* Dispatch-owner tripwire (kernel/debug/dispatch-owner.c): 1 + owning hart
+     * or 0 (CAS by that hart), and the last dispatch and wakeups for the
+     * report. Real threads only: a vthread soul ends before these.
      */
     struct {
         uint32_t oncpu;
@@ -1156,12 +944,10 @@ static inline uint64_t thread_wake_token(uint32_t seq,
 
 static inline void thread_note_wakeup(thread_t *thp)
 {
-    /* However the wait ended, it is closed now, before the count moves, and the
-     * next one stays closed until the thread opens it as it enters that wait
-     * (thread_wake_open). The count moves before the state leaves the old wait:
-     * a waker that reads the new count and the old state finds no token to
-     * take, and cannot ready the thread a second time while this wake is still
-     * queueing it. The count's release orders the close before it.
+    /* Close the wait before the count moves, and move the count before the
+     * state leaves the wait: a waker that reads the new count and old state
+     * finds no token, so cannot ready the thread twice. The release orders the
+     * close before the count.
      */
     __atomic_store_n(&thp->wake_token, 0, __ATOMIC_RELAXED);
     __atomic_fetch_add(&thp->wake_seq, 1, __ATOMIC_ACQ_REL);
@@ -1197,16 +983,10 @@ static inline bool thread_wake_claim(thread_t *thp,
                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
-/* thread_wake_claim() for a waker that goes by thp's state, from another thread
- * or from a trap: claim only if thp reads as state once wait seq is seen open.
- * A state read before that may be left from the wait before, of this kind too:
- * the thread has since run, and opened wait seq, but not yet published its
- * state, and a claim taken then would be spent on a thread no one readies,
- * which would sleep with nobody able to end its wait. Having seen the token,
- * the state read after it is the thread's running state or one it published
- * later. The first fence is for a caller that already saw the state published:
- * the token read after it is then that wait's open one or a later value, not
- * one from before the open.
+/* thread_wake_claim() for a waker going by thp's state: claim only if thp reads
+ * as state after wait seq is seen open. A state read earlier may be left from
+ * the previous wait, and a claim then would strand a thread no one readies. The
+ * first fence orders a caller's earlier state read before the token read.
  */
 static inline bool thread_wake_claim_blocked(thread_t *thp,
                                              uint32_t seq,
@@ -1232,13 +1012,7 @@ static inline bool thread_wake_taken(const thread_t *thp, uint32_t seq)
            thread_wake_seq(thp) == seq;
 }
 
-/* Map a dispatch-list LINK3_NODE pointer back to its enclosing thread_t. The
- * dispatch ready queue (kdispatch_t.ready[pri].head/tail) stores LINK3_NODE*
- * values that point at &thp->link3_link; this helper does the container_of()
- * back-conversion.
- *
- * Returns NULL for a NULL node.
- */
+/* container_of() from &thp->link3_link to thp; NULL for NULL. */
 static inline thread_t *link3_to_thread(LINK3_NODE *node)
 {
     return node ? (thread_t *) ((char *) node -
@@ -1247,12 +1021,6 @@ static inline thread_t *link3_to_thread(LINK3_NODE *node)
 }
 
 #endif /* KERNEL_INTERNAL — close thread_t gate */
-
-enum {
-    SYNCEVENT_SUBTYPE_EVENT,
-    SYNCEVENT_SUBTYPE_PRIORITYCEILING,
-    SYNCEVENT_SUBTYPE_CLOCKID
-};
 
 #ifdef KERNEL_INTERNAL
 typedef struct syncevent_entry {
@@ -1323,22 +1091,15 @@ typedef struct timer_entry {
     struct sigevent event;
     struct _itimer itime;
 
-    /* Per-object spinlock (LOCK_CLASS_TIMER). Initialized by timer_alloc() in
-     * time/timer-core.c; covers the per-tip state fields
-     * (flags/itime/event/thread/clockid; overruns is updated atomically, as
-     * timer_rearm adds to it under the wheel lock alone). The expiry
-     * (timer_rearm) and timer_retire also write flags and itime under the wheel
-     * lock alone, so a holder of this lock reads those under the wheel lock
-     * too. Acquired before timer_wheel_slock when both are needed (see
-     * doc/tex/KerFuncRef/ch06-timers-clocks.tex).
+    /* LOCK_CLASS_TIMER, taken before timer_wheel_slock: covers
+     * flags/itime/event/thread/clockid (overruns is atomic). timer_rearm and
+     * timer_retire write flags and itime under the wheel lock alone, so read
+     * those under the wheel lock too.
      */
     kspinlock_t lock;
 } ktimer_t;
 
-/* WARNING: it is very important that this structure be kept a power of 2
- *          for performance reasons. You have to change the definition
- *          of LOG2_SIZEOF_INTRLEVEL if this structure changes.
- */
+/* Keep sizeof a power of 2 (32 bytes) for indexing speed */
 struct interrupt_level {
     struct interrupt_entry *queue;
     struct intrinfo_entry *info;
@@ -1347,29 +1108,12 @@ struct interrupt_level {
     unsigned short level_base;
     unsigned short mask_count;
     uint64_t reserved;
-#define LOG2_SIZEOF_INTRLEVEL 5
 };
 
-/* interrupt_t.kind discriminator for the direct IST wake model. Records which
- * of the three attach paths produced this entry, so the trap handler can
- * dispatch delivery correctly:
- *
- *   INTR_KIND_THREAD  — interrupt_attach_thread().  Trap delivers a
- *                       wake to "thread" inline:
- *                       ready() if STATE_INTR, atomic_or otherwise.
- *
- *   INTR_KIND_EVENT   — __interrupt_attach_event().  Trap calls
- *                       sigevent_deliver_inline(&event, NULL) which
- *                       dispatches on event.sigev_notify
- *                       (SIGEV_NOTIFICATION/SIGEV_UNBLOCK/...).
- *
- *   INTR_KIND_HANDLER — internal-only attach with a function-
- *                       pointer callback that runs in trap context.
- *                       Used by the timer-side STIMER path
- *                       (clock_handler) and the trace subsystem
- *                       (core.c em_event / em_st).  The public
- *                       interrupt_attach() form is removed; only
- *                       kernel-internal callers reach this case.
+/* interrupt_t.kind: which attach made the entry, so the trap delivers it.
+ * THREAD (interrupt_attach_thread) wakes "thread" inline; EVENT
+ * (__interrupt_attach_event) calls sigevent_deliver_inline(&event, NULL);
+ * HANDLER (kernel-internal only) runs a callback in trap context.
  */
 enum interrupt_kind {
     INTR_KIND_THREAD = 0,
@@ -1389,34 +1133,24 @@ struct interrupt_entry {
     uint64_t fire_count; /* total fires since interrupt_attach */
     struct cpu_intrsave cpu;
 
-    /* The registered sigevent for INTR_KIND_EVENT, and the kind discriminator
-     * above. For INTR_KIND_THREAD / INTR_KIND_HANDLER, "event" is unused
-     * (zeroed at attach time).
-     */
+    /* "event" is used by INTR_KIND_EVENT only (zeroed otherwise) */
     struct sigevent event;
     uint8_t kind;
 
-    /* Non-zero when this INTR_KIND_EVENT source holds one notification_souls
-     * reservation for allocation-free SIGEV_NOTIFICATION delivery from the trap
-     * handler (object_reserve at attach, object_unreserve at detach).
+    /* Non-zero while holding one notification_souls reservation for
+     * allocation-free delivery from the trap handler.
      */
     uint8_t nresv;
 
-    /* Hart this IRQ source is pinned to. 0xFF = no owner (broadcast). Set by
-     * interrupt_attach_kcall under intr_attach_slock, after
-     * interrupt_attach_commit and before the unmask, so no detach or reattach
-     * of a sibling falls between the commit and the pinning. The PLIC unmask
-     * callback consults plic_owner_hart[] (which mirrors this for fast lookup
-     * without walking interrupt_vector).
+    /* Pinned hart, 0xFF = broadcast; mirrored in plic_owner_hart[]. Set under
+     * intr_attach_slock between interrupt_attach_commit and the unmask.
      */
     uint8_t owner_hart;
 };
 
-/* The object an interrupt_t soul really is: the entry, then its link on the
- * owner's process_t.interrupts list. The link lives outside struct
- * interrupt_entry so the query copy-out (sizeof(struct interrupt_entry)) keeps
- * its layout. An interrupt_t * converts to its soul with INTR_SOUL().
- * proc_pprev is NULL once the entry has been claimed off the list for release.
+/* An interrupt_t soul: the entry, then its process_t.interrupts link (kept out
+ * of the entry so the query copy-out layout holds). proc_pprev is NULL once
+ * claimed off the list for release.
  */
 typedef struct interrupt_soul {
     interrupt_t entry;
@@ -1429,14 +1163,9 @@ typedef struct interrupt_soul {
 #endif /* KERNEL_INTERNAL — close sync_event_t / ksync_t / ktimer_t / \
           interrupt_entry gate */
 
-/* struct interrupt_query_entry — copy-out target for query_object
- * (_QUERY_INTERRUPT). Public so roottask /proc readers can inspect fields. The
- * kernel and roottask share this one layout: "info" holds the scalar fields of
- * the attachment, copied one by one (handler is a function pointer that's only
- * useful on the kernel side, but roottask shovels it through to userspace /proc
- * readers). The kernel-private struct interrupt_entry is larger, so embedding
- * it on the kernel side would put pid, tid, vector and event past where
- * roottask reads them.
+/* _QUERY_INTERRUPT copy-out, one layout shared with roottask /proc readers.
+ * "info" holds the entry's scalar fields copied one by one; embedding the
+ * larger kernel struct would move pid, tid, vector and event.
  */
 struct interrupt_entry_pub {
     void *next;   /* not filled in; reads as NULL */
@@ -1463,21 +1192,10 @@ struct interrupt_query_entry {
 typedef struct dispatch_entry {
     kdispatch_t *next; /* per-CPU runqueue state */
     kdispatch_t **prev;
-    int id;          /* Dispatch grou id */
-    unsigned sindex; /* sort index */
-    unsigned __pad;  /* Align ready array on 8 bytes */
-    void *bumper;    /* Must be zero to stop smp_resched() */
-    /* Per-CPU sched lock. Each pcpu_array[hart].pc_dispatch carries its own
-     * kspinlock_t — same-CPU dispatch mutations (ready, unready, mark_running,
-     * select) hold only the local instance's lock. Cross-CPU operations
-     * (ready_default routing thp to another hart, force_ready on a remote thp,
-     * select_thread's steal scan) take the target's lock, acquiring in
-     * ascending hart-id order if more than one is needed.
-     *
-     * Rank class is LOCK_CLASS_SCHED. lock_debug treats multiple
-     * LOCK_CLASS_SCHED locks as an "instance-aware" rank, ordered by lock
-     * address — equivalent to ordering by hart_id since
-     * pcpu_array[hart].pc_dispatch addresses are stable.
+    int id; /* Dispatch grou id */
+    /* Per-CPU LOCK_CLASS_SCHED lock. Local mutations take only their own;
+     * cross-CPU operations take the target's, several in ascending hart order
+     * (lock_debug orders same-class instances by address, which matches).
      */
     kspinlock_t lock;
     LINK3_HDR ready[NUM_PRI]; /* priority runqueue arrays */
@@ -1530,11 +1248,9 @@ typedef struct soul_entry {
     uint32_t min;    /* Lowest min allowed. */
     uint32_t highwater;
 
-    /* Free souls held back for allocation-free realtime delivery. Non-realtime
-     * object_alloc keeps (total - used) > reserved, growing rather than dipping
-     * below the floor; object_alloc_reserved bypasses the floor. Grown by
-     * object_reserve at attach/create of a SIGEV_NOTIFICATION IRQ/timer source,
-     * released by object_unreserve at detach/destroy. Mutated under soul_slock.
+    /* Free souls held back for allocation-free realtime delivery: object_alloc
+     * keeps (total - used) > reserved, object_alloc_reserved may dip below.
+     * Under soul_slock.
      */
     uint32_t reserved;
     uint16_t counter;
@@ -1542,15 +1258,6 @@ typedef struct soul_entry {
     uint8_t flags; /* Soul flags */
 } soul_t;
 
-/* There is no tIntrEvent type and no intrevent_pending queue. All sigevent
- * producers deliver inline via sigevent_deliver_inline() (kernel/ipc/event.c).
- */
-
-
-typedef struct hash_entry {
-    uint32_t mask;
-    void **table;
-} hash_t;
 
 #ifdef KERNEL_INTERNAL
 typedef struct limits_entry {
@@ -1606,14 +1313,9 @@ struct fault_info {
 };
 #endif /* KERNEL_INTERNAL — close limits_t / breakpoint_t / debug_t gate */
 
-/* struct fault_info — passed by pointer to vm_ops fault callbacks (kernel
- * mm_fault as well as roottask as_fault). The body is not gated because
- * roottask's as_fault touches info->vaddr / info->sigcode; info->prp is
- * declared as "void *" here (it's a kernel-allocated process_t that roottask
- * cannot deref anyway). The kernel side has its own typedef-via-process_t
- * earlier — this is the shared-layout mirror, which the kernel sees as struct
- * fault_info_shared and checks against its own below; make check-kcall-layouts
- * compares the two in the built kernel and roottask.
+/* Roottask's struct fault_info (prp as void *), which the kernel sees as
+ * fault_info_shared and asserts against its own; check-kcall-layouts compares
+ * the built kernel and roottask.
  */
 #ifdef KERNEL_INTERNAL
 #define FAULT_INFO_SHARED fault_info_shared

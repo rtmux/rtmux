@@ -28,10 +28,6 @@ int _connect_object(const char *name,
         path = (char *) name;
     } else {
         path = (char *) alloca(strlen(prefix) + strlen(name) + 1);
-        if (!path) {
-            errno = ENOMEM;
-            return -1;
-        }
         strcat(strcpy(path, prefix), name);
     }
 

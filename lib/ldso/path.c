@@ -77,7 +77,10 @@ int ldso_dirname_abs(const char *path, char *base)
         return -1;
     }
 
-    if (last != base)
+    /* Keep the root itself as the directory of a file directly under "/". */
+    if (last == base)
+        base[1] = '\0';
+    else
         *last = '\0';
     return 0;
 }

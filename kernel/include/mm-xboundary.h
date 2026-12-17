@@ -2,9 +2,7 @@
  * RTMux is freely redistributable under the Apache License. See the file
  * "LICENSE" for information on usage and redistribution of this file.
  *
- * Cross-boundary helper pointers for kext_* bodies that originally lived in
- * servers/roottask/mem/. Roottask registers these at startup; kernel kext
- * bodies call through them.
+ * Helper pointers roottask registers at startup for kernel kext_* bodies.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -17,10 +15,7 @@
 #include <sys/types.h>
 #include "objects.h"
 
-/* Forward decls — defined in as.h. Headers stay loose so kext_* bodies can pull
- * in as.h or not, without forcing it on includers.
- */
-struct address_t;
+struct address_t; /* as.h, not forced on includers */
 
 typedef int (*kext_pte_map_fn_t)(struct address_t *adp,
                                  uintptr_t start,
@@ -30,21 +25,11 @@ typedef int (*kext_pte_map_fn_t)(struct address_t *adp,
                                  paddr_t paddr,
                                  unsigned extra);
 
-/* cpu_sysvaddr_find / cpu_as_vaddrinfo / cpu_pte_* / pa.c and do_manipulation
- * live in kernel text; their kext_* indirections are gone.
- */
-
-/* Physical address of a user virtual address in the current process, via a
- * page-table walk of the running hart's satp. 0 on success (*pa set), -1 if out
- * of range or unmapped. Used to key process-shared sync objects by their
- * physical (cross-process-stable) address; see docs/pshared-sync-design.md.
+/* Physical address of a current-process user VA by walking satp: 0 (*pa set),
+ * or -1 if unmapped. Keys process-shared syncs (docs/pshared-sync-design.md).
  */
 int cpu_uvaddr_to_paddr(uintptr_t vaddr, paddr_t *pa);
 
-/* pa allocator now lives natively in kernel/ext/pa.c — no kext_* indirection
- * needed. restrict_proc and pgtbl_list still come from roottask and are
- * registered below.
- */
 struct pa_quantum;
 struct block_head;
 struct pa_restrict;

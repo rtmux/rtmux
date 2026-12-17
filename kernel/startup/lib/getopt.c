@@ -5,12 +5,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * \brief Minimalist getopt() implementation.
- *
- * \license Apache 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
- */
-
 char *optarg;
 int optind = 0;
 

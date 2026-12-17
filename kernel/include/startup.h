@@ -27,14 +27,7 @@
 
 #include <confname.h>
 
-/* Structured logging macros (LOGF_*).
- *
- * E/W/I always print. D prints with -v (kopt.loglevel >= 1). T prints with -vv
- * (kopt.loglevel >= 2).
- *
- * kopt.loglevel is set by '-v' options in common-options.c. Logging macros —
- * defined in kernel/log.h
- */
+/* LOGF_* (kernel/log.h): E/W/I always print, D with -v, T with -vv. */
 #include <log.h>
 
 /* Address space attributes */
@@ -49,71 +42,11 @@
 #define PROT_WRITE 0x00000200   /* pages can be written   */
 #define PROT_EXEC 0x00000400    /* pages can be executed  */
 #define PROT_NOCACHE 0x00000800 /* pages are not cached   */
-#define PROT_USER 0x00001000    /* pages are accessable to user */
-
-enum startup_info_types {
-    STARTUP_INFO_SKIP = 0, /* If size 0 then end of list */
-    STARTUP_INFO_MEM,
-    STARTUP_INFO_DISK,
-    STARTUP_INFO_TIME,
-    STARTUP_INFO_BOX,
-    STARTUP_INFO_USER = 0x8000 /* User reserved numbers start here */
-};
-
-struct startup_info_hdr {
-    unsigned short type;
-    unsigned short size;
-};
-
-struct startup_info_skip {
-    struct startup_info_hdr hdr;
-};
-
-struct startup_info_mem {
-    struct startup_info_hdr hdr;
-    uint64_t addr;
-    uint64_t size;
-};
-
-struct startup_info_time {
-    struct startup_info_hdr hdr;
-    unsigned long time;
-};
-
-struct startup_info_box {
-    struct startup_info_hdr hdr;
-    unsigned char boxtype;
-    unsigned char bustype;
-    unsigned char spare[2];
-};
-
-struct bootargs_entry {
-    uint8_t size_lo; /* Includes entire structure */
-    uint8_t size_hi;
-    int8_t argc, envc;
-    paddr_t shdr_addr;
-    char args[]; /* variable length */
-};
-
 
 #define __SC(ch, pos) ((uint64_t) (ch) << ((pos) * 8))
 #define __STACK_SIG                                              \
     (__SC('d', 0) + __SC('d', 1) + __SC('p', 2) + __SC('v', 3) + \
      __SC('b', 4) + __SC('s', 5) + __SC('k', 6) + __SC('r', 7))
-
-struct startup_trailer {
-    unsigned long cksum; /* Checksum from start of header to start of trailer */
-};
-
-/* this ASSERT is intentionally meant to not be conditionally implemented */
-#define ASSERT(_c_)                                                      \
-    do {                                                                 \
-        if (!(_c_)) {                                                    \
-            const char *s = strrchr(__FILE__, '/');                      \
-            crash("%s:%d -- ASSERT(%s) failed!\n", s ? s + 1 : __FILE__, \
-                  __LINE__, #_c_);                                       \
-        }                                                                \
-    } while (0)
 
 #define SYSPAGE_TYPED_SECTION(type, field) \
     struct field##_section {               \
@@ -159,26 +92,5 @@ struct local_syspage {
     SYSPAGE_SECTION(build_info);
     struct cpu_local_syspage cpu;
 };
-
-struct debug_device {
-    const char *name;
-    const char *defaults[2];
-    void (*init)(unsigned channel, const char *name, const char *defaults);
-    void (*put)(int c);
-};
-
-struct startup_intrinfo {
-    uint32_t vector_base;
-    uint32_t num_vectors;
-    uint32_t cascade_vector;
-    uint32_t cpu_intr_base;
-    uint16_t cpu_intr_stride;
-    uint16_t flags;
-};
-
-typedef struct {
-    paddr_t base;
-    unsigned shift;
-} chip_info;
 
 #endif

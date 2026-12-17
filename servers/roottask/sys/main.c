@@ -220,7 +220,7 @@ int roottask_main(int argc, char **argv)
         if (process_query_info(ROOTTASK_PID, &boot_info) == EOK)
             roottask_max_fds =
                 (unsigned) boot_info.rlimit_vals_hard[RLIMIT_NOFILE];
-        root_proc(ROOTTASK_PID)->debug_name = strdup("roottask");
+        root_proc_name_set(root_proc(ROOTTASK_PID), strdup("roottask"));
 
         /* Cache the adp pointer too. process_create's kcall_args adp_out
          * handles this for spawned children, but ROOTTASK_PID is created by the

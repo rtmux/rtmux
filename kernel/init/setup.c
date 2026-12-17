@@ -13,14 +13,10 @@
 
 #include <module/initramfs-elf.h>
 
-/* Initramfs (CPIO initrd) base and size, populated during init */
+/* Initramfs (CPIO initrd) location, from the "ramdisk" asinfo entry. */
 const uint8_t *initramfs_base;
 size_t initramfs_size;
 
-/* Duplicate a NUL-terminated string into kernel heap memory. Parameters:
- *   s : source string to copy.
- * Return value: pointer to the copy, or NULL if allocation failed.
- */
 char *strdup(const char *s)
 {
     size_t len = strlen(s) + 1;
@@ -30,10 +26,6 @@ char *strdup(const char *s)
     return d;
 }
 
-/* cpio_iterate callback that logs each non-empty initramfs file. Parameters:
- *   info : the current CPIO file's metadata.
- *   data : unused callback context.
- */
 static void initramfs_list_cb(const cpio_file_info_t *info, void *data)
 {
     (void) data;
@@ -42,13 +34,6 @@ static void initramfs_list_cb(const cpio_file_info_t *info, void *data)
     LOGF_D("  initramfs: %s (%u bytes)\n", info->filename, info->filesize);
 }
 
-/* walk_asinfo callback that records the ramdisk's base and size into
- * initramfs_base / initramfs_size. Parameters:
- *   as   : the matching asinfo entry (its start/end bound the ramdisk).
- *   name : unused entry name.
- *   data : unused callback context.
- * Return value: 0 to stop the walk after the first match.
- */
 static int initramfs_find_ramdisk(struct asinfo_entry *as,
                                   char *name,
                                   void *data)
@@ -60,17 +45,11 @@ static int initramfs_find_ramdisk(struct asinfo_entry *as,
     return 0; /* stop after first match */
 }
 
-/* Locate, validate, and load the initramfs archive (CPIO initrd).
- *
- * Finds the ramdisk asinfo entry published by startup, verifies it is a valid
- * CPIO archive, lists its contents, then parses the ELF modules and loads the
- * executables. Panics if no valid initramfs is present.
- */
+/* Locate and validate the initramfs and record its modules; crash if absent. */
 static void initramfs_init(void)
 {
     LOGF_D("kernel_init: initramfs_init\n");
 
-    /* Find the ramdisk asinfo entry populated by startup */
     walk_asinfo("ramdisk", initramfs_find_ramdisk, NULL);
 
     if (!initramfs_base || initramfs_size == 0) {
@@ -90,20 +69,11 @@ static void initramfs_init(void)
            (unsigned long) initramfs_size);
     cpio_iterate(initramfs_base, initramfs_size, initramfs_list_cb, NULL);
 
-    /* Parse ELF modules and load executables */
     initramfs_load_modules(initramfs_base, initramfs_size);
 }
 
-/* Top-level kernel initialization, called from kernel_entry().
- *
- * Brings up every kernel subsystem in order — VM hooks, traps, heap, threads,
- * core objects, initramfs, timers, interrupts, per-CPU and PLIC state — saves
- * the roottask arguments and environment, optionally arms the tracelogger, then
- * calls ksys_start() (which returns through the kernel with idle() running).
- * Parameters:
- *   argc : argument count from the boot command line.
- *   argv : argument vector; trailing args are forwarded to roottask.
- *   env  : environment vector forwarded to roottask.
+/* Bring up every kernel subsystem, save roottask's arguments and environment,
+ * and ksys_start() into idle(). Called from kernel_entry().
  */
 void kernel_init(int argc, char *argv[], char *env[])
 {
@@ -112,16 +82,11 @@ void kernel_init(int argc, char *argv[], char *env[])
 
     extern int cpunum_ready;
 
-    /* boot_cpunum, hart_ids[], and sscratch are already set by syspage_init in
-     * entry.c.
-     */
+    /* boot_cpunum, hart_ids[] and sscratch were set by syspage_init. */
     cpunum_ready = 1;
 
-    /* Stamp this CPU as "doing kernel work" so the timer-trap routing takes its
-     * minimal kernel-self path during boot. The stamp is closed out by the
-     * first kernel_exit on this CPU's path (in idle() below, which calls
-     * cpu_idle which eventually kernel_exit's into the first dispatched thread;
-     * kernel_exit decrements in_kcall before __kernel_restore).
+    /* Mark kernel work so the timer trap takes its minimal path during boot;
+     * the first kernel_exit on this CPU balances it.
      */
     in_kcall_inc();
 
@@ -137,18 +102,8 @@ void kernel_init(int argc, char *argv[], char *env[])
     LOGF_D("kernel_init: init_objects\n");
     init_objects();
 
-    /* tp is invariant per hart — already &pcpu_array[cpu] from startup_entry;
-     * do NOT override it.
-     *
-     * cpupage->tls is still set so userland views of the syspage see the idle
-     * thread's TLS pointer.
-     */
-    {
-        unsigned cpu = get_cpunum();
-        struct _thread_local_storage *real_tls =
-            get_active_thread(cpu)->un.lcl.tls;
-        cpupageptr[cpu]->tls = real_tls;
-    }
+    /* tp stays &pcpu_array[cpu]; only the syspage's cpupage->tls is set. */
+    cpupageptr[get_cpunum()]->tls = get_active_thread(get_cpunum())->un.lcl.tls;
 
     initramfs_init();
     LOGF_D("kernel_init: timer_init\n");
@@ -158,9 +113,7 @@ void kernel_init(int argc, char *argv[], char *env[])
     LOGF_D("kernel_init: init_cpu\n");
     init_cpu();
 
-    /* Initialize PLIC: set all priorities and per-hart thresholds. Must be
-     * after init_cpu() which sets up the interrupt tables.
-     */
+    /* After init_cpu(), which sets up the interrupt tables. */
     {
         extern void plic_init(void);
         extern void plic_inithart(void);
@@ -168,7 +121,7 @@ void kernel_init(int argc, char *argv[], char *env[])
         plic_inithart();
     }
 
-    /* Remaining arguments are for roottask, save them in malloc'd storage */
+    /* Remaining arguments are for roottask. */
     argc -= (optind - 1);
     argv += (optind - 1);
     _argv = _smalloc(((unsigned) argc + 1) * sizeof(*argv));
@@ -188,17 +141,13 @@ void kernel_init(int argc, char *argv[], char *env[])
     environ[i] = NULL;
     optind = -1;
 
-    /* If '-T' was given, arm the tracelogger now — every kernel event from here
-     * on will land in the ring buffer, and a crash will dump it via
-     * tr_dump_to_console().
-     */
+    /* -T: trace every event from here on; a crash dumps the ring. */
     if (kopt.auto_trace) {
         extern void tr_autostart(void);
         tr_autostart();
     }
 
-    /* This will return through the kernel and idle will be running! */
-
+    /* Returns through the kernel with idle() running. */
     LOGF_D("kernel_init: ksys_start\n");
     set_inkernel_init(0);
     ksys_start();

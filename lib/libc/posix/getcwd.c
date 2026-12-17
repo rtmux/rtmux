@@ -75,7 +75,7 @@ static char *process_directory(char *buf, size_t size, int root)
     /* Return path relative to last chroot */
     if (ctrl.chroot_len > 0) {
         len = strlen(buf);
-        if (ctrl.chroot_len == len) {
+        if (ctrl.chroot_len >= len) { /* as chdir(): at or above the chroot */
             if (size < 2) {
                 errno = ERANGE;
                 if (!save)

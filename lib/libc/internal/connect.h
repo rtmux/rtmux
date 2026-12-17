@@ -24,8 +24,6 @@
 #define FLAG_NO_SYM 0x0010
 #define FLAG_MALLOC_FDS 0x0020
 #define FLAG_TEST_NPC_ONLY 0x0040
-#define FLAG_REUSE_BUFFER 0x0080
-#define FLAG_STACK_ALLOC 0x0100
 #define FLAG_TEST_ND_ONLY 0x0200
 #define FLAG_NO_RETRY 0x0400
 #define FLAG_ERR_COLLISION 0x0800
@@ -38,7 +36,6 @@
  */
 #define FLAG_NO_COVERED 0x2000
 
-#define PCAST(typ, val) ((typ *) (void *) (val))
 #define FD_BUF_INCREMENT 10
 
 struct _connect_ctrl {

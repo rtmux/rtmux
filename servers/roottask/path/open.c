@@ -12,6 +12,7 @@
 #include "path-node.h"
 #include "path-object.h"
 #include "path.h"
+#include <ioserv-reply.h>
 #include <sys/path-registry.h>
 
 struct open_entry {
@@ -57,10 +58,9 @@ int devmem_check_perm(ioserv_context_t *ctp,
 static int node_read(ioserv_context_t *ctp, io_read_t *msg, void *vocb)
 {
     struct node_entry *node;
-    unsigned size;
-    struct dirent *d;
+    size_t size;
     struct node_ocb *ocb = vocb;
-    unsigned nbytes;
+    size_t nbytes = 0;
     off_t skip;
 
     /* Our NAME objects always return 0 bytes like a dev null. The type is the
@@ -84,31 +84,19 @@ static int node_read(ioserv_context_t *ctp, io_read_t *msg, void *vocb)
     }
     skip = ocb->offset;
 
-    size = min_uint((unsigned) msg->i.nbytes, ctp->msg_max_size);
-    d = (struct dirent *) (void *) msg;
-    nbytes = offsetof(struct dirent, d_name) + 1;
+    /* Whole size_t compare: a truncated nbytes of 2^32 would read as 0. */
+    size = min(msg->i.nbytes, ioserv_msg_room(ctp));
 
     /* If we are in a valid proc maintained directory, we want to make sure that
      * we don't actually display any of the hidden entries used for cwd
      * operations. -- also in the open code
      */
-    while (nbytes < size && node && node != (struct node_entry *) -1) {
+    while (node && node != (struct node_entry *) -1) {
         if (node->child_objects || node->object) {
             if (skip <= 0) {
-                size_t nmlen = strlen(node->name);
-                if ((nbytes + nmlen) >= size) {
+                if (ioserv_dirent_add(msg, size, &nbytes, (ino_t) node, 0,
+                                      node->name, strlen(node->name)) < 0)
                     break;
-                }
-                memset(d, 0, sizeof(struct dirent));
-                d->d_namelen = (uint16_t) nmlen;
-                d->d_reclen = (uint16_t) ((offsetof(struct dirent, d_name) +
-                                           nmlen + 1 + 7) &
-                                          ~(size_t) 7);
-                memcpy(d->d_name, node->name,
-                       nmlen + 1); /* '\0' guaranteed to be copied */
-                d->d_ino = (ino_t) node;
-                nbytes += d->d_reclen;
-                d = (struct dirent *) ((char *) d + d->d_reclen);
                 ocb->offset++;
             }
             skip--;
@@ -117,8 +105,6 @@ static int node_read(ioserv_context_t *ctp, io_read_t *msg, void *vocb)
     }
 
     path_node_complete(ocb->node);
-
-    nbytes -= (int) (offsetof(struct dirent, d_name) + 1);
 
     _IO_SET_READ_NBYTES(ctp, nbytes);
     return IOSERV_PTR(ctp, msg, nbytes);

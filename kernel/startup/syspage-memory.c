@@ -5,11 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * \brief System page routines.
- *
- * \license Apache 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
- */
+/* System page routines. */
 
 #include <startup.h>
 #include <startup-api.h>
@@ -28,13 +24,9 @@ typedef SYSPAGE_TYPED_SECTION(struct unknown,
 #define SECTION_START ((local_section *) (void *) &lsp)
 #define SECTION_END ((local_section *) (void *) (&lsp + 1))
 
-/**
- * \brief TODO
- *
- * \note We keep the maximum size we're allowed to grow things in the
- *       lsp.syspage->p.size field - we'll set it to it's proper value
- *       once we're done, that will also disallow any further growing since
- *       it's going to be less than the total_size.
+/* Grow a section by add bytes, moving the sections above it. Until
+ * alloc_syspage_memory() lsp.syspage.p->size holds the growth limit; it then
+ * gets its real value, which is below total_size and so stops growth.
  */
 void *grow_syspage_section(void *p, ulong_t add)
 {
@@ -101,7 +93,6 @@ void init_syspage_memory(void *base, unsigned max_size)
 
     grow_syspage_section(&lsp.typed_strings, sizeof(uint32_t));
     grow_syspage_section(&lsp.strings, sizeof(char));
-    /* lsp.cmdline starts empty; populated by set_syspage_cmdline() */
     grow_syspage_section(&lsp.hwinfo, sizeof(struct hwi_prefix));
 
     lsp.syspage.p->num_cpu = 1;
@@ -117,7 +108,6 @@ void reloc_syspage_memory(void *base, unsigned max_size)
 
     memmove(base, lsp.syspage.p, lsp.syspage.p->total_size);
     diff = PTR_DIFF(base, lsp.syspage.p);
-    /* TODO: callout removal */
     for (sect = SECTION_START; sect < SECTION_END; ++sect) {
         sect->p = (void *) ((uint8_t *) sect->p + diff);
     }
@@ -132,9 +122,7 @@ void alloc_syspage_memory(void)
     struct cpupage_entry cpu;
     unsigned spsize;
 
-    /* Allow for four more asinfo entries in case the syspage allocation(s)
-     * splits address range(s).
-     */
+    /* Room for four more asinfo entries the syspage allocation may split. */
     spsize = lsp.syspage.p->total_size + 4 * sizeof(struct asinfo_entry);
 
     _syspage_ptr =
@@ -189,11 +177,7 @@ void write_syspage_memory()
     close_ram();
 }
 
-/* Copy the (NUL-terminated) kernel command line into the syspage's cmdline
- * section. Called from arch startup once after init_syspage_memory but before
- * write_syspage_memory. Userland (roottask's /sys I/O service) reads from
- * SYSPAGE_ENTRY(cmdline) to expose /sys/cmdline.
- */
+/* Kernel command line, exposed to userland as /sys/cmdline. */
 void set_syspage_cmdline(const char *s)
 {
     size_t len = strlen(s) + 1; /* include the trailing NUL */
@@ -202,10 +186,7 @@ void set_syspage_cmdline(const char *s)
     memcpy(dst, s, len);
 }
 
-/* Same shape as set_syspage_cmdline, but for the FDT /compatible string
- * captured by board_init. Userland reads it at /sys/platform to decide
- * platform-specific behavior (e.g. which UART driver to spawn from /sbin/init).
- */
+/* FDT /compatible string, exposed to userland as /sys/platform. */
 void set_syspage_board(const char *s)
 {
     size_t len = strlen(s) + 1;
@@ -214,11 +195,8 @@ void set_syspage_board(const char *s)
     memcpy(dst, s, len);
 }
 
-/* Publish the kernel's release string and build identity. The section is a
- * fixed-size record (see struct build_info_entry), so it is sized with
- * set_syspage_section() before alloc_syspage_memory() freezes the layout.
- * Userland (libc uname(), ld-rtmux.so, roottask) reads it through
- * SYSPAGE_ENTRY(build_info).
+/* Kernel release and build identity, read by uname(), ld-rtmux.so and roottask.
+ * Must precede alloc_syspage_memory().
  */
 void set_syspage_build_info(const char *release, const char *build_id)
 {

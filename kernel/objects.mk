@@ -17,7 +17,6 @@ KER_SRC = init/objects init/entry init/setup init/roottask \
           mm/roottask-view \
           lib/walk-asinfo \
           module/initramfs-elf module/elf-validate \
-          trace/ring \
           trace/instr/trace \
           trace/instr/tr-dumper
 

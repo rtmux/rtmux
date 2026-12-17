@@ -13,11 +13,7 @@
 #ifndef KSYS_CALL_TBL_H
 #define KSYS_CALL_TBL_H
 
-/* Each entry is cast to ksys_call_t * (declared in kernel/core/globals.h) so
- * the resulting table is well-typed under C23 strict prototypes. Individual
- * handlers' second-argument type (struct kcall_args_*) is hidden behind the
- * void * in ksys_call_t; each handler re-narrows it at the function head.
- */
+/* Cast each handler to ksys_call_t *; it re-narrows its void * args. */
 #define _KT(fn) ((ksys_call_t *) (fn))
 
 #define MK_KSYSTABLE(pref)                                                     \

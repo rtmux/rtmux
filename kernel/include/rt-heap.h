@@ -6,17 +6,9 @@
  */
 
 /*
- * Kernel heap accounting after boot, and the realtime heap profile.
- *
- * Every kernel heap allocation made once the boot hart has entered its idle
- * loop is counted in kheap_postboot_allocs (/sys/kstats kheap.allocs). With
- * CONFIG_RT_HEAP_PROFILE the allocator also asks which path wanted the memory
- * (rt_heap_note, kernel/object/rt-heap.c): a trap or interrupt handler, a
- * message-passing call, a scheduler call or the dispatch on the way out of the
- * kernel, or a clock or timer call. Such an allocation is a realtime-path
- * violation, counted in kheap_rt_allocs (kheap.rt_allocs) and logged with its
- * call site the next time /sys/kstats is read. docs/kstats.md lists the
- * classification and the calls deliberately left out of it.
+ * Post-boot kernel heap accounting (kheap_postboot_allocs). With
+ * CONFIG_RT_HEAP_PROFILE, an allocation on a realtime path is counted in
+ * kheap_rt_allocs and logged at the next /sys/kstats read; see docs/kstats.md.
  */
 #ifndef _KERNEL_RT_HEAP_H
 #define _KERNEL_RT_HEAP_H
@@ -40,21 +32,14 @@ extern _Atomic uint64_t kheap_used_bytes; /* /sys/kstats kheap.used_bytes */
 #ifdef CONFIG_RT_HEAP_PROFILE
 extern _Atomic uint64_t kheap_rt_allocs;
 
-/* Classify one allocation of size bytes asked for at site (the caller of the
- * allocator entry point); count and record it when it is on a realtime path.
- * Takes no lock and does not allocate.
- */
+/* Count and record an allocation on a realtime path; lock- and alloc-free. */
 void rt_heap_note(size_t size, const void *site);
 
-/* Log, once each, the violations recorded since the last call. Runs from the
- * /sys/kstats read (kext_soul_stats), with no lock held.
- */
+/* Log the violations since the last call; no lock held. */
 void rt_heap_report(void);
 
-/* Mark the calling hart as running a trap handler of class ctx, or an allowed
- * exception (RT_HEAP_CTX_EXEMPT), and return the previous mark, which the
- * caller hands back to rt_heap_ctx_leave when it is done. Marks nest: an
- * interrupt taken in a kernel call restores the call's.
+/* Mark the hart as in class ctx; returns the previous mark for
+ * rt_heap_ctx_leave (marks nest).
  */
 #define rt_heap_ctx_enter(cpu, ctx)                     \
     ({                                                  \

@@ -54,12 +54,6 @@ static void rcu_sched_deferred_run(struct rcu_head *head)
     }
 }
 
-static inline void rcu_cpu_relax(void)
-{
-    /* RISC-V Zihintpause PAUSE encoding, kept raw for older assemblers. */
-    __asm__ volatile(".word 0x0100000f" ::: "memory");
-}
-
 void rcu_sched_quiescent(void)
 {
     unsigned cpu = get_cpunum();
@@ -318,7 +312,7 @@ void rcu_sched_wait(rcu_epoch_t goal)
     uint64_t noted = 0; /* harts inject_note_rcu_wait() has counted */
 
     while ((pending = rcu_sched_scan(goal, pending, &noted))) {
-        rcu_cpu_relax();
+        cpu_relax();
     }
     cpu_smp_mb();
 }
@@ -349,7 +343,7 @@ bool rcu_sched_try_synchronize(uint64_t budget_ns, struct rcu_sched_grace *gp)
     end = arch_timer_now_ns(qtimeptr) + budget_ns;
     while ((gp->pending = rcu_sched_scan(gp->goal, gp->pending, &noted)) &&
            arch_timer_now_ns(qtimeptr) < end) {
-        rcu_cpu_relax();
+        cpu_relax();
     }
     __atomic_store_n(&pcpu_array[get_cpunum()].pc_rcu_waiting, 0,
                      __ATOMIC_RELEASE);

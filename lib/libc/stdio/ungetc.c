@@ -54,33 +54,36 @@ int __ungetc(int c, FILE *fp)
         fp->_flags |= __SRD;
     }
     c = (unsigned char) c;
+    __sclear(fp, __SEOF);
 
-    if (fp->_bf._base && fp->_p > fp->_bf._base && fp->_p[-1] == c) {
-        fp->_p--;
-        fp->_r++;
-        __sclear(fp, __SEOF);
-        return c;
-    }
-
-    if (!fp->_ub._base) {
-        fp->_ub._base = fp->_ubuf;
-        fp->_ub._size = sizeof(fp->_ubuf);
-    }
-
+    /* Already reading from the ungetc buffer: push in front of it, growing it
+     * when full.
+     */
     if (HASUB(fp)) {
         if (fp->_r >= fp->_ub._size && __submore(fp))
             return EOF;
-    } else {
-        fp->_ur = fp->_r;
-        fp->_up = fp->_p;
-        fp->_ub._base = fp->_ubuf;
-        fp->_ub._size = sizeof(fp->_ubuf);
-        fp->_r = 0;
+        *--fp->_p = (unsigned char) c;
+        fp->_r++;
+        return c;
     }
-    fp->_p = fp->_ub._base + fp->_ub._size - 1 - fp->_r;
-    *(fp->_p) = (unsigned char) c;
-    fp->_r++;
-    __sclear(fp, __SEOF);
+
+    /* Backing up over the character just read needs no extra buffer. */
+    if (fp->_bf._base && fp->_p > fp->_bf._base && fp->_p[-1] == c) {
+        fp->_p--;
+        fp->_r++;
+        return c;
+    }
+
+    /* Switch to the ungetc buffer, saving the ordinary read state so __srefill
+     * can resume it once the pushed-back bytes are consumed.
+     */
+    fp->_ur = fp->_r;
+    fp->_up = fp->_p;
+    fp->_ub._base = fp->_ubuf;
+    fp->_ub._size = sizeof(fp->_ubuf);
+    fp->_ubuf[sizeof(fp->_ubuf) - 1] = (unsigned char) c;
+    fp->_p = &fp->_ubuf[sizeof(fp->_ubuf) - 1];
+    fp->_r = 1;
     return c;
 }
 

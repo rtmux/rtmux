@@ -63,6 +63,20 @@ void _message_unblock(dispatch_context_t *ctp) __hidden;
 /* Dispatch internal structures */
 int _dispatch_attach(dispatch_t *dpp, void *ctrl, unsigned type) __hidden;
 int _dispatch_set_contextsize(dispatch_t *dpp, unsigned type) __hidden;
+void _message_detach_func(dispatch_t *dpp,
+                          int (*func)(message_context_t *ctp,
+                                      int code,
+                                      unsigned flags,
+                                      void *handle)) __hidden;
+
+/* The size of a context holding nparts iov entries and a msg_size message. */
+static inline unsigned _dispatch_context_size(unsigned nparts,
+                                              unsigned msg_size)
+{
+    return (unsigned) (sizeof(ioserv_context_t) +
+                       nparts * sizeof(((ioserv_context_t *) 0)->iov[0]) +
+                       msg_size);
+}
 
 #define _DISPATCH_CHANNEL_COIDDEATH 0x40000000
 #define _DISPATCH_CONTEXT_ALLOCED 0x80000000

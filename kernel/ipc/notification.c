@@ -10,12 +10,9 @@
 #include "reply-client.h"
 
 
-/* The identity of the request an unblock notification is being made for
- * (force_ready names it for the length of its notification_deliver call), or 0
- * for any other notification. An unblock notification names an rcvid, which the
- * client's next request has too: the identity goes with the notification to the
- * server thread that takes it, and two notifications for different requests are
- * not folded into one.
+/* The request an unblock notification is made for (force_ready names it for its
+ * notification_deliver call), or 0. The rcvid alone is shared with the client's
+ * next request, so this keeps notifications for different requests unfolded.
  */
 static uint64_t notification_request(int code)
 {
@@ -24,8 +21,8 @@ static uint64_t notification_request(int code)
                : 0;
 }
 
-/* The send queue contains both threads and notifications. A kernel terminal
- * signal carries a priority loan that ordinary notifications cannot borrow.
+/* The send queue holds threads too. A kernel terminal signal carries a priority
+ * loan that ordinary notifications cannot borrow.
  */
 static bool notification_matches(const notification_t *pup,
                                  bool terminal_signal,
@@ -40,29 +37,13 @@ static bool notification_matches(const notification_t *pup,
            pup->code == (int8_t) code && pup->id == id;
 }
 
-/* Add (or compress/replace) a notification on chp's send queue. The caller
- * holds chp->lock.
+/* Add, coalesce or replace a notification on chp's send queue; caller holds
+ * chp->lock. The REPLACE/UNIQUE scan visits every entry of the send's priority;
+ * CHANNEL_FOREIGN_NOTIFICATIONS_MAX bounds how many of them other processes
+ * queued. A forwarded send (origin) never folds. A foreign send's new entry is
+ * counted against that cap. *fresh says whether a new entry was queued.
  *
- * For _NOTIFICATION_PRIO_REPLACE, overwrites a matching notification's value;
- * for _NOTIFICATION_PRIO_UNIQUE, leaves the queue as it is when the priority
- * already holds an identical notification; otherwise coalesces into an
- * identical adjacent notification by bumping its count, or allocates and
- * enqueues a new notification. The REPLACE and UNIQUE scan visits every entry
- * of the send's priority; CHANNEL_FOREIGN_NOTIFICATIONS_MAX bounds how many of
- * them other processes can have queued. Parameters:
- *   chp      : destination channel; its process is billed for a new soul
- *   priority : notification priority, OR'd with _NOTIFICATION_PRIO_* control
- *              bits
- *   code     : notification code
- *   value    : notification value
- *   id       : notification id (the source scoid)
- *   origin   : receive info for one forwarded operation, which never folds
- *   foreign  : the send is another process's: a new entry is counted, and
- *              refused at the cap
- *   fresh    : set to whether a new entry was queued (false when the send
- *              folded into, replaced or matched a queued one)
- * Return value: the added/updated notification (the queued duplicate for a
- * dropped send), or NULL on allocation failure or at the cap.
+ * Returns the queued entry, or NULL on allocation failure or at the cap.
  */
 static notification_t *notification_add(channel_t *chp,
                                         unsigned priority,
@@ -92,7 +73,6 @@ static notification_t *notification_add(channel_t *chp,
                 if (priority & _NOTIFICATION_PRIO_REPLACE) {
                     pup->value = value;
                     pup->gen = notification_request(code);
-                    overrun = 1;
                     return pup;
                 }
                 if (pup->value == value)
@@ -105,13 +85,11 @@ static notification_t *notification_add(channel_t *chp,
         if (notification_matches(pup, terminal_signal, code, id) &&
             (pup->value == value) && pup->gen == notification_request(code) &&
             (pup->count < _NOTIFICATION_COUNT_MAX)) {
-            /* We can compress this notification */
             ++pup->count;
             return pup;
         }
     }
 
-    /* Allocate a notification entry. */
     if (foreign &&
         chp->foreign_notifications >= CHANNEL_FOREIGN_NOTIFICATIONS_MAX)
         return NULL;
@@ -132,7 +110,6 @@ static notification_t *notification_add(channel_t *chp,
     pup->foreign = foreign;
     if (foreign)
         ++chp->foreign_notifications;
-    /* Initialize it. */
     if (origin) {
         pup->origin = *origin;
         pup->type = TYPE_VNOTIFICATION;
@@ -150,13 +127,6 @@ static notification_t *notification_add(channel_t *chp,
     pup->id = id;
     pup->gen = notification_request(code);
 
-    /* Enqueue it. */
-
-    /* FUTURE: pril_find_insertion() could have returned some information about
-     * the PRIL state that would have made it possible to call a different
-     * routine from pril_add() making use of the info and doing the insertion
-     * faster. Something for another day....
-     */
     channel_send_add_locked(chp, pup);
     *fresh = true;
 
@@ -166,32 +136,16 @@ static notification_t *notification_add(channel_t *chp,
 
 /* Add a notification for an allocation-free realtime source (IRQ/timer).
  *
- * Unlike notification_add, this scans the whole queue for the source's queued
- * entry instead of only the priority-bucket tail, so a source that is queued
- * behind a same-priority peer still coalesces into one entry rather than
- * allocating a second. That one-entry-per-source guarantee is what makes the
- * single reservation each source took at attach/create sufficient, so a queued
- * fire never allocates. Any allocation it does perform draws from the reserve
- * (object_alloc_reserved), which object_reserve pre-grew, so the fire path is
- * allocation-free even under memory pressure.
+ * Scans the whole queue, not only the priority tail, so a source keeps one
+ * queued entry even behind a same-priority peer; that is why the single
+ * reservation each source took at attach/create suffices and a fire never
+ * allocates beyond the object_reserve pool. The resolved priority can change
+ * (SIGEV priority -1 tracks the process), so a change reinserts the entry. At
+ * the count ceiling the fire folds, never drops. *fresh is set when the entry
+ * is new or moved, the cases whose priority is not lent yet. NULL only if the
+ * reserve is unexpectedly exhausted.
  *
- * A source keeps its (code,value,id) identity across fires, but its resolved
- * priority can change (SIGEV priority -1 tracks the process priority), so a
- * priority change reinserts the queued entry rather than allocating. At the
- * count ceiling the entry saturates: the fire is folded (deterministic
- * queue-full), never dropped and never a second allocation. Parameters mirror
- * notification_add.
- *
- * *fresh is set to whether the entry is new or moved to another priority, the
- * cases whose priority is not lent yet.
- *
- * Return value: the added/updated notification, or NULL only if the reserve is
- * unexpectedly exhausted.
- *
- * The scan is O(send_queue length) under chp->lock, so delivery is allocation-
- * free but not O(1); it is bounded by that channel's queued-sender-plus-
- * notification depth. If a future hard-RT bound needs O(1), give each source a
- * back-pointer to its queued notification instead of scanning.
+ * The scan is O(send_queue length) under chp->lock: allocation-free, not O(1).
  */
 notification_t *rdecl notification_add_reserved(channel_t *chp,
                                                 unsigned priority,
@@ -240,9 +194,8 @@ notification_t *rdecl notification_add_reserved(channel_t *chp,
 }
 
 
-/* Stage a parked receive for fault-guarded copyout in its own address space. A
- * plain notification supplies only its payload. No origin pointer survives the
- * handoff.
+/* Stage a parked receive for fault-guarded copyout in its own address space. No
+ * origin pointer survives the handoff.
  */
 void notification_stage(thread_t *rcv,
                         int code,
@@ -260,20 +213,18 @@ void notification_stage(thread_t *rcv,
     atomic_or(&rcv->flags, RTMUX_FLG_THR_NOTIFICATION);
 }
 
-/* Ends the receive of thp, which a delivery has claimed on chp's receive queue
- * and copied or staged to: takes it off the queue and stores its status, EFAULT
- * if status is set. The caller then lends to it and readies it.
+/* End the receive of thp, claimed by a delivery and copied or staged to:
+ * unqueue it and store its status (EFAULT if status is set). The caller lends
+ * and readies it.
  *
- * The MSG_DELIVERY claim stays set across LINKPRIL_REM, so that a force_ready
- * racing us in its STATE_RECEIVE arm defers. The delivery completes the receive
- * and so supersedes a wake deferred to the claim: MSG_FORCE_RDY is dropped with
- * the claim. A deferred kill or cancel stands on its own (KILLSELF, the pending
- * cancel) and is acted on once thp runs.
+ * The MSG_DELIVERY claim stays set across LINKPRIL_REM, so a racing force_ready
+ * in its STATE_RECEIVE arm defers. The delivery supersedes a wake deferred to
+ * the claim, so MSG_FORCE_RDY is dropped with it; a deferred kill or cancel
+ * stands on its own and is acted on once thp runs.
  *
- * The status is stored after the unlock. Until then a deferred wake may write
- * its own over it; afterwards none can, as thp has neither flag and names no
- * channel. kcall_err() also stops the receive timeout, under the timer lock,
- * which ranks below the channel lock.
+ * The status is stored after the unlock: before it a deferred wake may
+ * overwrite it, after it none can. kcall_err() stops the receive timeout under
+ * the timer lock, which ranks below the channel lock.
  */
 void rdecl notification_receive_done(channel_t *chp, thread_t *thp, int status)
 {
@@ -291,36 +242,21 @@ void rdecl notification_receive_done(channel_t *chp, thread_t *thp, int status)
         SETKSTATUS(thp, 0);
 }
 
-/* Deliver a notification to a channel.
+/* Deliver a notification to a channel: hand it to a waiting receiver and ready
+ * it, or queue it on send_queue and lend its priority to the serving threads.
  *
- * If a receiver is waiting, transfers the notification data (inline or
- * buffered) and readies it; otherwise queues the notification on the channel
- * send_queue and boosts the server's threads to avoid priority inversion.
+ * chp->lock brackets each queue access and is dropped around xfernotification
+ * (can fault), ready() (lock-rank SCHED < CHANNEL) and the priority-inheritance
+ * walk. Callers MUST NOT hold chp->lock on entry.
  *
- * notification_deliver brackets each chp->{receive,send}_queue access in the
- * per-channel lock. The lock is dropped around xfernotification (can fault on
- * user pages), around the inner ready() call (lock-rank SCHED < CHANNEL), and
- * around the priority-inheritance walk (does not touch channel queues). Callers
- * MUST NOT hold channel_slock on entry.
+ * A tthread_rcu section spans the receiver branch: chp->lock is dropped between
+ * the receive_queue read and the LINKPRIL_REM, and in that window a concurrent
+ * thread_destroy could force_ready thp and object_free it (zeroing thp->prev);
+ * the open section holds off its rcu_sched_synchronize.
  *
- * A tthread_rcu section spans the receive-thread branch: channel_slock is
- * dropped between the chp->receive_queue read and the LINKPRIL_REM that unlinks
- * thp, and in that window a concurrent thread_destroy could force_ready thp,
- * vector_rem it, rcu_sched_synchronize() and object_free, which memsets the
- * soul, zeroing thp->prev. Holding the RCU section open blocks the writer's
- * rcu_sched_synchronize until we are done. Under RCU-sched, nested helper
- * sections are harmless compiler barriers and writer-side waiting is bounded by
- * peer kcall quiescence. Parameters:
- *   chp         : destination channel
- *   priority    : notification priority (low byte), OR'd with
- * _NOTIFICATION_PRIO_* bits code : notification code value : notification value
- * id : scalar notification id
- *   origin : optional forwarding caller snapshot
- *   notification_flags : NOTIFICATION_DELIVER_*_FLAG bits
- * Return value: EOK/EFAULT on delivery to a waiter, EOK when queued, or an
- *               errno: EINVAL (bad priority), ENOSYS (global channel), ESRCH
- *               (channel being destroyed), ENXIO (process dying), EAGAIN (no
- *               notification soul, or a foreign send at the channel's cap).
+ * Returns EOK/EFAULT on delivery to a waiter, EOK when queued, or EINVAL (bad
+ * priority), ENOSYS (global channel), ESRCH (channel being destroyed), ENXIO
+ * (process dying), EAGAIN (no soul, or a foreign send at the channel's cap).
  */
 int rdecl notification_deliver(channel_t *chp,
                                unsigned priority,
@@ -330,28 +266,20 @@ int rdecl notification_deliver(channel_t *chp,
                                unsigned notification_flags,
                                const struct _msg_info *origin)
 {
-    /* notification_flags are an or-ing of macros.h: NOTIFICATION_DELIVER_*_FLAG
-     */
     thread_t *thp;
     unsigned prio = priority & 0xff;
 
-    /* A global channel has no owning process to queue for and no receiver (a
-     * receive on one is refused), as the send paths report it.
-     */
+    /* A global channel has no owning process to queue for and no receiver. */
     if (chp->flags & RTMUX_FLG_CHF_GLOBAL)
         return ENOSYS;
     if ((prio == 0) || (prio > NUM_PRI - 1)) {
         return EINVAL;
     }
-    /* Was there was a waiting thread on the channel? */
     rcu_read_lock(&tthread_rcu);
 
-    /* Claim MSG_DELIVERY on the chosen thp before releasing channel_slock.
-     * Without this claim, a concurrent ksys_msg_sendv on another CPU can pick
-     * the same thp, do LINKPRIL_REM, and zero its prev/next via inline
-     * block_and_ready; we would then re-acquire channel_slock at LINKPRIL_REM
-     * and dereference thp->prev=0 (store fault). Mirrors the claim discipline
-     * in ksys_msg_sendv and ksys_msg_sendnotification.
+    /* Claim MSG_DELIVERY on thp before dropping chp->lock, or a concurrent
+     * ksys_msg_sendv could pick the same thp and unlink it (zeroing prev/next)
+     * before our LINKPRIL_REM. Same claim discipline as ksys_msg_sendv.
      */
     kspinlock_lock(&chp->lock);
     thp = chp->receive_queue;
@@ -360,10 +288,8 @@ int rdecl notification_deliver(channel_t *chp,
         thp = thp->next.thread;
     }
 
-    /* Claim the chosen thp unconditionally — notification-only receivers
-     * (RTMUX_ITF_RCVNOTIFICATION) are valid targets too and still take the
-     * unlocked copy/LINKPRIL_REM path below, so they need the same claim
-     * against a concurrent delivery on another CPU.
+    /* Notification-only receivers (RTMUX_ITF_RCVNOTIFICATION) take the same
+     * unlocked path below, so they need the claim too.
      */
     if (thp) {
         ITF_SET(thp, RTMUX_ITF_MSG_DELIVERY);
@@ -373,10 +299,8 @@ int rdecl notification_deliver(channel_t *chp,
     if (thp) {
         kspinlock_unlock(&chp->lock);
 
-        /* Spin-wait if thp is mid-transition into STATE_RECEIVE. Pairs with the
-         * receiver's WAIT_PENDING set+clear in ksys_msg_recv, bridging the
-         * LINKPRIL_BEG -> unready window. The trailing fence pairs with the
-         * writer's smp_mb-before-clear.
+        /* Wait out thp's LINKPRIL_BEG -> unready window (its WAIT_PENDING
+         * set+clear); the fence pairs with the writer's smp_mb-before-clear.
          */
         while (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
             __asm__ volatile("" ::: "memory");
@@ -385,7 +309,6 @@ int rdecl notification_deliver(channel_t *chp,
 
         ITF_CLR(thp, RTMUX_ITF_RCVNOTIFICATION);
         thp->restart = NULL;
-        /* Yes. Transfer the data. */
         if (((get_inkernel() & (INKERNEL_LOCK | INKERNEL_NOW)) ==
              INKERNEL_NOW) &&
             thp->as_prp == pcpu_array[get_cpunum()].pc_as_prp) {
@@ -400,21 +323,16 @@ int rdecl notification_deliver(channel_t *chp,
         }
 
         if (!status) {
-            /* What thp holds now is this notification, unless the copy failed
-             * and its receive with it. (A copy put off to its special return is
-             * taken as made.)
-             */
+            /* A copy staged for its special return is taken as made. */
             msg_notification_received(thp, code, (int) value,
                                       notification_request(code));
         }
 
         notification_receive_done(chp, thp, status);
 
-        /* By default the receiver runs with message driven priority: the
-         * notification lends prio until thp next receives. A fixed-priority
-         * channel lends nothing and drops a loan an earlier receive on another
-         * channel left, as notification_lend does. thp is on no queue until
-         * ready() below.
+        /* The notification lends prio until thp next receives; a fixed-priority
+         * channel lends nothing and drops an earlier loan. thp is on no queue
+         * until ready() below.
          */
         thread_lend_msg(thp,
                         (chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) &&
@@ -432,18 +350,14 @@ int rdecl notification_deliver(channel_t *chp,
         return status ? EFAULT : EOK;
     }
 
-    /* No receiver. chp->lock is still held from the probe and stays held until
-     * the notification is queued: ksys_msg_receivev re-probes send_queue under
-     * it before it sleeps, so dropping it here would let a receiver sleep past
-     * the notification.
-     *
-     * Refuse a dying process, and a channel being destroyed: channel_destroy
-     * sets ->destroying under this lock before it drains send_queue.
+    /* No receiver. chp->lock stays held until the notification is queued:
+     * ksys_msg_receivev re-probes send_queue under it before it sleeps.
+     * channel_destroy sets ->destroying under this lock before it drains
+     * send_queue.
      */
     if (chp->destroying ||
         (chp->process->flags & (RTMUX_FLG_PROC_TERMING | RTMUX_FLG_PROC_ZOMBIE |
                                 RTMUX_FLG_PROC_COREDUMP))) {
-        /* ESRCH for a destroyed channel, as the send paths report it. */
         int err = chp->destroying ? ESRCH : ENXIO;
 
         kspinlock_unlock(&chp->lock);
@@ -451,9 +365,7 @@ int rdecl notification_deliver(channel_t *chp,
         return err;
     }
 
-    /* The critical-delivery state is lost here. notification_add does not take
-     * the lock itself (parallel to pril_add).
-     */
+    /* The critical-delivery state is lost here. */
     bool fresh;
     notification_t *added =
         (notification_flags & NOTIFICATION_DELIVER_RESERVED_FLAG)
@@ -465,11 +377,9 @@ int rdecl notification_deliver(channel_t *chp,
     if (added) {
         kspinlock_unlock(&chp->lock);
 
-        /* To prevent priority inversion, lend the pending notification to the
-         * threads serving the channel until they next receive or reply;
-         * critical-event state is not inherited. A send that folded into,
-         * replaced or matched a queued entry at its priority lends nothing:
-         * that entry lent the same priority when it was queued.
+        /* Lend the pending notification to the serving threads until they next
+         * receive or reply. A send that folded into a queued entry lends
+         * nothing: that entry lent the same priority when queued.
          */
         inject_notification_lend_window();
         if (fresh && (chp->flags & RTMUX_FLG_CHF_FIXED_PRIORITY) == 0)
@@ -485,9 +395,7 @@ int rdecl notification_deliver(channel_t *chp,
 }
 
 
-/* Unlink a queued notification from chp's send queue and free it, giving back
- * its place under the foreign-send cap. The caller holds chp->lock.
- */
+/* Unlink and free a queued notification; the caller holds chp->lock. */
 void rdecl notification_free(channel_t *chp, notification_t *pup)
 {
     if (pup->foreign)
@@ -496,9 +404,7 @@ void rdecl notification_free(channel_t *chp, notification_t *pup)
     object_free(chp->process, &notification_souls, pup);
 }
 
-/* Consume one count of a notification queued on chp, freeing it when exhausted.
- * The caller holds chp->lock.
- */
+/* Consume one count, freeing at zero; the caller holds chp->lock. */
 void rdecl notification_remove(channel_t *chp, notification_t *pup)
 {
     if (--pup->count == 0)

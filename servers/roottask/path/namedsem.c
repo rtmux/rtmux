@@ -11,6 +11,7 @@ struct semaphore;
 #define IOSERV_HANDLE_T struct semaphore
 
 #include "externs.h"
+#include <ioserv-reply.h>
 #include <align.h>
 #include <dirent.h>
 #include <errno.h>
@@ -339,15 +340,13 @@ static semaphore_t *create_sem(semaphore_t *head,
         return (NULL);
     }
 
-    size_t slen = strlen(name) + 1;
-    sem->name = _smalloc(slen);
+    sem->name = strdup(name);
     if (!sem->name) {
         errno = ENOMEM;
         _sfree(sem, sizeof(semaphore_t));
         return (NULL);
     }
 
-    memcpy(sem->name, name, slen); /* '\0' guaranteed to be copied */
     memcpy(&sem->attr, attr, sizeof(sem_attr_t));
     sem->attr.nbytes = sem->initial = ((initial) ? *initial : head->initial);
     sem->blocked = NULL;
@@ -804,11 +803,9 @@ static int sem_dir_service_read(ioserv_context_t *ctp,
            sem_client_info(ctp, &cred) == EOK &&
            sem_check_access(ocb->attr, S_IXUSR, &cred) == EOK;
     pthread_mutex_lock(&SemaphoreMutex);
-    error = list_sem(
-        ctp, OCB2SEM(ocb), &ocb->offset, (struct dirent *) msg,
-        min_uint((unsigned) msg->i.nbytes,
-                 (unsigned) (ctp->msg_max_size - (unsigned) ctp->offset)),
-        xtra, &nbytes);
+    error = list_sem(ctp, OCB2SEM(ocb), &ocb->offset, (struct dirent *) msg,
+                     (unsigned) min(msg->i.nbytes, ioserv_msg_room(ctp)), xtra,
+                     &nbytes);
     pthread_mutex_unlock(&SemaphoreMutex);
     ocb->attr->atime = time(NULL);
     _IO_SET_READ_NBYTES(ctp, nbytes);
@@ -828,11 +825,7 @@ static int sem_dir_service_stat(ioserv_context_t *ctp,
                                 io_stat_t *msg,
                                 IOSERV_OCB_T *ocb)
 {
-    if (S_ISDIR(ocb->attr->mode)) {
-        detail_sem(ctp, OCB2SEM(ocb), &msg->o, 1);
-    } else {
-        detail_sem(ctp, OCB2SEM(ocb), &msg->o, 1);
-    }
+    detail_sem(ctp, OCB2SEM(ocb), &msg->o, 1);
     return (IOSERV_PTR(ctp, &msg->o, sizeof(msg->o)));
 }
 
@@ -840,22 +833,11 @@ static int sem_dir_service_fdinfo(ioserv_context_t *ctp,
                                   io_fdinfo_t *msg,
                                   IOSERV_OCB_T *ocb)
 {
-    const char path[] = "/dev/sem";
-    char *out = (char *) (&msg->o + 1);
-    size_t cap = (size_t) msg->i.path_len;
-    size_t len = sizeof path;
-
     if (!S_ISDIR(ocb->attr->mode))
         return ENOSYS;
-    memset(&msg->o, 0, sizeof msg->o);
-    msg->o.info.mode = (uint32_t) ocb->attr->mode;
-    msg->o.info.offset = (uint64_t) ocb->offset;
-    msg->o.info.size = (uint64_t) ocb->attr->nbytes;
-    if (cap > 0)
-        memcpy(out, path, cap < len ? cap : len);
-    _IO_SET_FDINFO_LEN(ctp, len);
-    return IOSERV_PTR(ctp, &msg->o,
-                      sizeof msg->o + (unsigned) (cap < len ? cap : len));
+    return ioserv_fdinfo_reply(ctp, msg, (uint32_t) ocb->attr->mode,
+                               (uint64_t) ocb->offset,
+                               (uint64_t) ocb->attr->nbytes, "/dev/sem");
 }
 
 /* Specific OCB allocation/free routines. */

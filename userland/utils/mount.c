@@ -41,8 +41,7 @@ static int mountfs(const char *,
                    const char *,
                    unsigned,
                    const char *,
-                   const char *,
-                   int);
+                   const char *);
 static int usage(void);
 static int report_mounts(void);
 static int spawn_mount_server(const char *, char *const[], int *, pid_t *);
@@ -180,11 +179,16 @@ int toolbox_mount_main(int argc, char **argv)
 
     rval = 0;
     options = NULL;
+    vfslist = NULL;
 
     /* Each round parses options up to a device and mount point, then mounts;
-     * the next round carries on from optind over the same argv.
+     * the next round carries on from optind over the same argv, with none of
+     * the options of the round before.
      */
     for (;;) {
+        free(options);
+        options = NULL;
+        free(vfslist);
         vfslist = NULL;
         mntfromname = mntonname = vfstype = extoptions = NULL;
         all = verbose = 0;
@@ -204,20 +208,19 @@ int toolbox_mount_main(int argc, char **argv)
                 init_flags &= ~_MOUNT_READONLY;
                 break;
             case 'o':
-                if (catopt(&options, optarg) != 0) {
-                    fprintf(stderr, "mount: out of memory\n");
-                    free(options);
-                    return 1;
-                }
+                if (catopt(&options, optarg) != 0)
+                    goto enomem;
                 break;
             case 'T':
-                init_flags |= _MFLAG_OCB;
-                vfslist = makevfslist(optarg);
-                vfstype = optarg;
-                break;
             case 't':
-                init_flags &= ~_MFLAG_OCB;
+                if (ch == 'T')
+                    init_flags |= _MFLAG_OCB;
+                else
+                    init_flags &= ~_MFLAG_OCB;
+                free(vfslist);
                 vfslist = makevfslist(optarg);
+                if (!vfslist)
+                    goto enomem;
                 vfstype = optarg;
                 break;
             case 'v':
@@ -225,7 +228,8 @@ int toolbox_mount_main(int argc, char **argv)
                 break;
             case '?':
             default:
-                return usage();
+                rval = usage();
+                goto out;
             }
         }
         /* First non-option is the device name */
@@ -243,41 +247,46 @@ int toolbox_mount_main(int argc, char **argv)
 
         if (init_flags & _MOUNT_REMOUNT && !mntfromname) {
             fprintf(stderr, "mount: remount requires a mount point\n");
-            free(options);
-            return 1;
+            rval = 1;
+            goto out;
         }
 
         /* No arguments: report mounts or mount from fstab */
         if (!mntfromname && !mntonname) {
             if (all || vfstype) {
+                int mounted = 0;
+
+                /* From the first entry, wherever an earlier lookup left off; -t
+                 * and -T keep the entries of the types they list (or, with
+                 * "no", of the types they do not list).
+                 */
+                (void) setfsent();
                 while ((fs = getfsent())) {
                     if (BADTYPE(fs->fs_type) ||
                         checkvfsname(fs->fs_vfstype, vfslist) ||
                         hasopt(fs->fs_mntops, "noauto"))
                         continue;
-                    if (vfstype && strcmp(vfstype, fs->fs_vfstype) != 0)
-                        continue;
                     if (mountfs(fs->fs_vfstype, fs->fs_spec, fs->fs_file,
-                                init_flags, options, fs->fs_mntops, 0)) {
-                        free(options);
-                        return 1;
+                                init_flags, options, fs->fs_mntops)) {
+                        rval = 1;
+                        goto out;
                     }
-                    rval++;
+                    mounted++;
                 }
-                if (rval == 0) {
+                if (mounted == 0) {
                     if (vfstype)
                         fprintf(stderr, "mount: no fstab entries for type %s\n",
                                 vfstype);
                     else
                         fprintf(stderr, "mount: no fstab entries\n");
-                    free(options);
-                    return 1;
+                    rval = 1;
+                    goto out;
                 }
             } else {
                 report_mounts();
             }
-            free(options);
-            return 0;
+            rval = 0;
+            goto out;
         }
         /* Device specified but no mount point */
         else if (mntfromname && !mntonname) {
@@ -316,13 +325,21 @@ int toolbox_mount_main(int argc, char **argv)
         }
 
         rval = mountfs(vfstype, mntfromname, mntonname, init_flags, options,
-                       extoptions, 0);
+                       extoptions);
         if (rval != 0 || optind >= argc)
             break;
     }
 
+out:
+    endfsent();
+    free(vfslist);
     free(options);
     return rval;
+
+enomem:
+    fprintf(stderr, "mount: out of memory\n");
+    rval = 1;
+    goto out;
 }
 
 static int hasopt(const char *mntopts, const char *option)
@@ -360,8 +377,7 @@ static int mountfs(const char *vfstype,
                    const char *name,
                    unsigned flags,
                    const char *options,
-                   const char *mntopts,
-                   int skipmounted)
+                   const char *mntopts)
 {
     static const char *const edirs[] = {_PATH_SBIN, _PATH_BIN, _PATH_USRBIN,
                                         ".", NULL};
@@ -372,8 +388,6 @@ static int mountfs(const char *vfstype,
     char mount_base[PATH_MAX], fs_base[PATH_MAX];
     int argc, i, maxargc;
     char *optbuf;
-
-    (void) skipmounted;
 
     optbuf = NULL;
     argv = NULL;

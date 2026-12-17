@@ -8,6 +8,7 @@
  */
 
 #include <errno.h>
+#include <string.h>
 #include <pthread.h>
 #include <time.h>
 #include <sys/poll.h>
@@ -32,27 +33,63 @@
  * output-only POLLHUP/POLLERR conditions (e.g. a pipe read end whose writer
  * closed) through the extended flags field, folded into revents here. A service
  * that runs out of memory answering is neither ready nor in error: that returns
- * -1, and poll() fails with EAGAIN rather than report a false POLLERR.
+ * -1, and poll() fails with EAGAIN rather than report a false POLLERR. Send fd
+ * an _IO_NOTIFY of action for the conditions behind events: input, output, and
+ * out-of-band data for POLLPRI. A coid of -1 asks for no notification; any
+ * other names the connection a pulse goes to.
  */
-static short poll_query(int fd, short events)
+static int poll_notify(int fd,
+                       int action,
+                       short events,
+                       int coid,
+                       io_notify_t *msg)
 {
-    io_notify_t msg = {0};
     unsigned cond = 0;
-    unsigned sat;
-    short revents = 0;
 
     if (events & POLLIN)
         cond |= (unsigned) _NOTIFY_COND_INPUT;
     if (events & POLLOUT)
         cond |= (unsigned) _NOTIFY_COND_OUTPUT;
+    if (events & POLLPRI)
+        cond |= (unsigned) _NOTIFY_COND_OBAND;
 
-    msg.i.type = _IO_NOTIFY;
-    msg.i.combine_len = sizeof msg.i;
-    msg.i.action = _NOTIFY_ACTION_POLL;
-    msg.i.flags = cond;
-    SIGEV_NONE_INIT(&msg.i.event);
+    memset(msg, 0, sizeof *msg);
+    msg->i.type = _IO_NOTIFY;
+    msg->i.combine_len = sizeof msg->i;
+    msg->i.action = action;
+    msg->i.flags = cond;
+    if (coid == -1)
+        SIGEV_NONE_INIT(&msg->i.event);
+    else /* Priority -1: the pulse inherits the receiver's priority. */
+        SIGEV_NOTIFICATION_INIT(&msg->i.event, coid, -1, 0, 0);
+    return msg_sendnc(fd, &msg->i, sizeof msg->i, &msg->o, sizeof msg->o);
+}
 
-    if (msg_sendnc(fd, &msg.i, sizeof msg.i, &msg.o, sizeof msg.o) == -1) {
+/* The revents a notify reply reports for the requested events. The service
+ * reports the output-only hangup and error conditions regardless of the
+ * request.
+ */
+static short poll_reply_revents(const io_notify_t *msg, short events)
+{
+    unsigned sat = msg->o.flags;
+    short revents = 0;
+
+    if ((events & POLLIN) && (sat & (unsigned) _NOTIFY_COND_INPUT))
+        revents |= POLLRDNORM;
+    if ((events & POLLOUT) && (sat & (unsigned) _NOTIFY_COND_OUTPUT))
+        revents |= POLLOUT;
+    if ((events & POLLPRI) && (sat & (unsigned) _NOTIFY_COND_OBAND))
+        revents |= POLLPRI;
+    revents |= (short) (msg->o.flags_exten & (unsigned) (POLLHUP | POLLERR));
+    return revents;
+}
+
+static short poll_query(int fd, short events)
+{
+    io_notify_t msg;
+    short revents = 0;
+
+    if (poll_notify(fd, _NOTIFY_ACTION_POLL, events, -1, &msg) == -1) {
         struct stat st;
 
         if (errno == EBADF)
@@ -74,15 +111,7 @@ static short poll_query(int fd, short events)
             revents |= POLLOUT;
         return revents;
     }
-
-    sat = msg.o.flags;
-    if ((events & POLLIN) && (sat & (unsigned) _NOTIFY_COND_INPUT))
-        revents |= POLLRDNORM;
-    if ((events & POLLOUT) && (sat & (unsigned) _NOTIFY_COND_OUTPUT))
-        revents |= POLLOUT;
-    /* Output-only conditions the service reports regardless of the request. */
-    revents |= (short) (msg.o.flags_exten & (unsigned) (POLLHUP | POLLERR));
-    return revents;
+    return poll_reply_revents(&msg, events);
 }
 
 /* Non-blocking pass: set every descriptor's revents and return the ready count.
@@ -168,24 +197,9 @@ static void poll_chan_release(void *arg)
  */
 static short poll_arm(int fd, short events, int coid)
 {
-    io_notify_t msg = {0};
-    unsigned cond = 0;
-    unsigned sat;
-    short revents = 0;
+    io_notify_t msg;
 
-    if (events & POLLIN)
-        cond |= (unsigned) _NOTIFY_COND_INPUT;
-    if (events & POLLOUT)
-        cond |= (unsigned) _NOTIFY_COND_OUTPUT;
-
-    msg.i.type = _IO_NOTIFY;
-    msg.i.combine_len = sizeof msg.i;
-    msg.i.action = _NOTIFY_ACTION_CONDARM;
-    msg.i.flags = cond;
-    /* Priority -1: the pulse inherits the receiver's priority. */
-    SIGEV_NOTIFICATION_INIT(&msg.i.event, coid, -1, 0, 0);
-
-    if (msg_sendnc(fd, &msg.i, sizeof msg.i, &msg.o, sizeof msg.o) == -1) {
+    if (poll_notify(fd, _NOTIFY_ACTION_CONDARM, events, coid, &msg) == -1) {
         if (errno == EAGAIN) /* armed; a pulse will wake the poll */
             return 0;
         if (errno == EBADF)
@@ -194,15 +208,7 @@ static short poll_arm(int fd, short events, int coid)
             return -1;
         return POLLERR;
     }
-
-    sat = msg.o.flags;
-    if ((events & POLLIN) && (sat & (unsigned) _NOTIFY_COND_INPUT))
-        revents |= POLLRDNORM;
-    if ((events & POLLOUT) && (sat & (unsigned) _NOTIFY_COND_OUTPUT))
-        revents |= POLLOUT;
-    /* Output-only conditions the service reports regardless of the request. */
-    revents |= (short) (msg.o.flags_exten & (unsigned) (POLLHUP | POLLERR));
-    return revents;
+    return poll_reply_revents(&msg, events);
 }
 
 /* Arm every waitable descriptor, filling revents for any already ready.

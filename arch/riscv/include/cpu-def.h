@@ -23,8 +23,6 @@ typedef RISCV_PERF_REGISTERS PERF_REGISTERS;
 #define STARTUP_STACK_NBYTES 16384
 #define KSYS_STACK_NBYTES 16384
 #define IDLE_STACK_NBYTES 4096
-#define DEF_MAX_THREAD_STACKSIZE 32768
-
 #define DEF_VIRTUAL_THREAD_STACKSIZE 524288
 #define DEF_PHYSICAL_THREAD_STACKSIZE 4096
 #define DEF_VIRTUAL_FIRST_THREAD_STACKSIZE 524288
@@ -40,7 +38,6 @@ typedef RISCV_PERF_REGISTERS PERF_REGISTERS;
 #include <paging.h>
 
 #define CPU_P2V(p) ((uintptr_t) (p) + KERNEL_VIRT_BASE)
-#define CPU_P2V_NOCACHE(p) CPU_P2V(p)
 #define CPU_V2P(v) ((paddr_t) ((uintptr_t) (v) - KERNEL_VIRT_BASE))
 #define CPU_VADDR_IN_RANGE(v) ((uintptr_t) (v) >= KERNEL_VIRT_BASE)
 
@@ -73,7 +70,5 @@ struct cpu_fault_info {
 struct cpu_extra_state {
     char dummy;
 };
-
-extern void mmu_set_domain(unsigned);
 
 #endif

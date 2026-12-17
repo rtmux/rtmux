@@ -20,7 +20,6 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
-#include <sys/mman.h>
 #include <sys/rtmux-core.h>
 #include <sys/iomsg.h>
 typedef struct nvme_region nvme_region_t;
@@ -30,6 +29,7 @@ typedef struct nvme_ocb nvme_ocb_t;
 #include <sys/ioserv.h>
 #include <sys/dispatch.h>
 #include <devctl/common.h>
+#include <io-oflag.h>
 
 #include "nvme.h"
 #include "nvme-devctl.h"
@@ -413,8 +413,7 @@ static int nvme_devctl(ioserv_context_t *ctp, io_devctl_t *msg, nvme_ocb_t *ocb)
 
     switch ((unsigned) msg->i.devctl_cmd) {
     case (unsigned) DEVCTL_GET_FLAGS:
-        data->oflag =
-            (ocb->ioflag & O_SETFLAG) | ((ocb->ioflag - 1) & O_ACCMODE);
+        data->oflag = io_oflag(ocb->ioflag, O_SETFLAG);
         msg->o.ret_val = 0;
         return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(data->oflag));
     case (unsigned) DEVCTL_SET_FLAGS:
@@ -612,12 +611,9 @@ int nvme_ioserv_run(nvme_ctrl_t *c, dispatch_t *dpp)
     g_ctrl = c;
     n_regions = 0;
 
-    g_bounce = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_NOCACHE,
-                    MAP_ANON | MAP_SHARED, NOFD, 0);
-    if (g_bounce == MAP_FAILED) {
-        fprintf(stderr, "dev-nvme: mmap bounce: %s\n", strerror(errno));
+    g_bounce = nvme_dma_page(NULL, "bounce");
+    if (!g_bounce)
         return -1;
-    }
 
     /* /dev/nvme0n1 — whole namespace. */
     if (register_region(dpp, c->ns_nsid, 0, c->ns_nlba, "/dev/nvme0n1") != 0)

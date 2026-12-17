@@ -1,6 +1,38 @@
 #!/bin/sh
 set -eu
 
+# The kernel extensions look a pid up through kext_lookup_pid and kext_pin_pid
+# (kernel/ext/ext-pid.h). The helpers are checked against the open-coded
+# sequence they stand for, and the per-function checks below read each
+# kernel/ext file with the calls expanded back to that sequence.
+if ! awk '
+    /^static inline process_t \*kext_lookup_pid\(/ { in_l = 1 }
+    in_l && /= lookup_pid_rcu\(pid\);/ { l_rcu = NR }
+    in_l && /if \(!prp\) \{/ && l_rcu { l_miss = NR }
+    in_l && /rcu_read_unlock\(&process_rcu\);/ && l_miss { l_unlock = NR }
+    in_l && /kcall_err\(act, ESRCH\);/ && l_unlock { l_err = NR }
+    in_l && /^}/ { in_l = 0 }
+    /^static inline process_t \*kext_pin_pid\(/ { in_p = 1 }
+    in_p && /= lookup_pid_rcu\(pid\);/ { p_rcu = NR }
+    in_p && /= prp \? process_pin\(prp\) : ESRCH;/ && p_rcu { p_pin = NR }
+    in_p && /rcu_read_unlock\(&process_rcu\);/ && p_pin { p_unlock = NR }
+    in_p && /kcall_err\(act, status\);/ && p_unlock { p_err = NR }
+    in_p && /^}/ { in_p = 0 }
+    END { exit !(l_err && p_err) }
+' kernel/ext/ext-pid.h; then
+    echo "RCU-sched: kext_lookup_pid/kext_pin_pid must pin before closing process_rcu" >&2
+    exit 1
+fi
+EXT=$(mktemp -d)
+trap 'rm -rf "$EXT"' EXIT
+mkdir -p "$EXT/kernel/ext"
+for f in kernel/ext/*.c; do
+    sed -e 's/^\( *\)if (!(\([a-z_]*\) = kext_pin_pid(\([^,]*\), \(.*\))))$/\1if (!(\2 = lookup_pid_rcu(\4))) {\n\1    rcu_read_unlock(\&process_rcu);\n\1    kcall_err(\3, ESRCH);\n\1    return;\n\1}\n\1status = process_pin(\2);\n\1rcu_read_unlock(\&process_rcu);\n\1if (status != EOK) {\n\1    kcall_err(\3, status);/' \
+        -e 's/^\( *\)if (!(\([a-z_]*\) = kext_lookup_pid(\([^,]*\), \(.*\))))$/\1if (!(\2 = lookup_pid_rcu(\4))) {\n\1    rcu_read_unlock(\&process_rcu);\n\1    kcall_err(\3, ESRCH);/' \
+        -e 's/^\( *\)\(.*\) = kext_lookup_pid(\([^,]*\), \(.*\));$/\1\2 = lookup_pid_rcu(\4);\n\1rcu_read_unlock(\&process_rcu); kcall_err(\3, ESRCH);/' \
+        "$f" > "$EXT/$f"
+done
+
 need_order()
 {
     file=$1
@@ -87,31 +119,6 @@ if ! awk '
     exit 1
 fi
 
-if ! awk '
-    /unready_release_and_exit\(thread_t \*thp,/ { in_sleep_exit = 1 }
-    in_sleep_exit && /unready_release\(thp, newstate, to_release\);/ {
-        saw_release = NR
-    }
-    in_sleep_exit && /in_kcall_inc\(\);/ && saw_release {
-        saw_inc = NR
-    }
-    in_sleep_exit && /in_kcall_phase\(IN_KCALL_PHASE_DISPATCH\);/ &&
-        saw_inc {
-        saw_phase = NR
-    }
-    in_sleep_exit && /kernel_exit\(\);/ && saw_phase {
-        saw_exit = NR
-    }
-    in_sleep_exit && /^}/ { in_sleep_exit = 0 }
-    END {
-        exit !(saw_release && saw_inc && saw_phase && saw_exit &&
-               saw_release < saw_inc && saw_inc < saw_phase &&
-               saw_phase < saw_exit)
-    }
-' kernel/sched/dispatch.c; then
-    echo "RCU-sched: S-mode worker sleep must block then enter kernel_exit" >&2
-    exit 1
-fi
 
 if ! grep -q '^          sync/wait sync/rcu \\' kernel/objects.mk; then
     echo "RCU-sched: kernel/sync/rcu.c must be built" >&2
@@ -165,53 +172,6 @@ if grep -Rqw 'thread_reclaim_pending\|THREAD_RECLAIM_PENDING' \
     exit 1
 fi
 
-if ! awk '
-    /int rdecl kernel_thread_create\(void \(\*entry\)\(void \*\),/ {
-        in_create = 1
-    }
-    in_create && /thread_recycle_reset\(thp\);/ { saw_reset = NR }
-    in_create && /thp->process = kernel_threads_prp;/ && saw_reset {
-        saw_proc = NR
-    }
-    in_create && /cpu_thread_init\(NULL, thp, kopt\.align_fault\);/ &&
-        saw_proc { saw_cpu = NR }
-    in_create && /SETKIP_FUNC\(thp, entry\);/ && saw_cpu { saw_ip = NR }
-    in_create && /ready\(thp\);/ && saw_ip { saw_ready = NR }
-    in_create && /RTMUX_FLG_THR_WAAA/ { saw_waaa = NR }
-    in_create && /^}/ { in_create = 0 }
-    END { exit !(saw_reset && saw_proc && saw_cpu && saw_ip && saw_ready &&
-                  saw_reset < saw_proc && saw_proc < saw_cpu &&
-                  saw_cpu < saw_ip && saw_ip < saw_ready && !saw_waaa) }
-' kernel/thread/lifecycle.c; then
-    echo "RCU-sched: kernel workers must use the S-mode ready-queue constructor, not WAAA" >&2
-    exit 1
-fi
-
-if ! grep -q '^ARCH_SRC = .* kernel-thread \\' arch/riscv/Makefile ||
-   ! grep -q '^kernel_thread_checkpoint:' arch/riscv/kernel-thread.S ||
-   ! grep -Eq 'sd[[:space:]]+ra,[[:space:]]+REG_PC\(a0\)' \
-        arch/riscv/kernel-thread.S ||
-   ! grep -Eq 'sd[[:space:]]+t0,[[:space:]]+REG_A0\(a0\)' \
-        arch/riscv/kernel-thread.S ||
-   ! grep -Fq 'SSTATUS_SPP | SSTATUS_SPIE | SSTATUS_SUM' \
-        arch/riscv/kernel-thread.S ||
-   ! grep -Fq 'int rdecl kernel_thread_checkpoint(CPU_REGISTERS *regs);' \
-        kernel/include/decls.h; then
-    echo "RCU-sched: S-mode worker continuation checkpoint must stay wired" >&2
-    exit 1
-fi
-
-kernel_thread_create_uses=$(
-    grep -Rnw 'kernel_thread_create[[:space:]]*(' kernel arch include |
-        grep -v '^kernel/thread/lifecycle.c:[0-9][0-9]*:int rdecl kernel_thread_create' |
-        grep -v '^kernel/include/decls.h:[0-9][0-9]*:int rdecl kernel_thread_create' ||
-        true
-)
-if [ -n "$kernel_thread_create_uses" ]; then
-    echo "RCU-sched: kernel_thread_create must stay unused until S-mode continuation save/restore is proved" >&2
-    echo "$kernel_thread_create_uses" >&2
-    exit 1
-fi
 
 if grep -Rqw 'thread_reclaim_worker\|thread_reclaim_worker_ensure\|thread_reclaim_enqueue\|thread_reclaim_finish\|thread_reclaim_slock\|reclaim_next\|reclaim_prp\|reclaim_last_active' \
     kernel arch include; then
@@ -284,38 +244,33 @@ if grep -q 'endpoint_cap_to_context' kernel/ipc/connect.c; then
     exit 1
 fi
 
+# sched_info serves the caller's own process only: a foreign pid is refused
+# before anything is looked up, so no pid lookup (RCU or plain) may appear.
 if ! awk '
     /int kdecl ksys_sched_info\(thread_t \*act,/ {
         in_info = 1
     }
-    in_info && /kap->pid == 0 \|\| kap->pid == act->process->pid/ { saw_self = NR }
-    in_info && /lookup_pid_rcu\(kap->pid\)/ { saw_rcu = NR }
-    in_info && /rcu_sched_read_unlock\(\);/ { saw_unlock = NR }
-    in_info && /if \(prp != act->process\)/ { saw_local = NR }
-    in_info && /return EPERM;/ && NR == saw_local + 1 { saw_denied = NR }
+    in_info && /kap->pid != 0 && kap->pid != act->process->pid/ { saw_self = NR }
+    in_info && /return EPERM;/ && NR == saw_self + 1 { saw_denied = NR }
     in_info && /user_slice_init\(act, kap->info, sizeof\(si\), sizeof\(si\), USER_SLICE_WR,/ { saw_validate = NR }
     in_info && /&info_slice\)\)/ { saw_slice = NR }
     in_info && /return EFAULT;/ && NR == saw_slice + 1 { saw_fault = NR }
     in_info && /user_slice_copyout\(&info_slice, sip\)/ && !saw_copy { saw_copy = NR }
-    in_info && /lookup_pid\(kap->pid\)/ { saw_plain = NR }
+    in_info && /lookup_pid/ { saw_lookup = NR }
     in_info && /^}/ { in_info = 0 }
     END {
         if (!saw_self) print "RCU detail: info self" > "/dev/stderr"
-        if (!saw_rcu) print "RCU detail: info lookup" > "/dev/stderr"
-        if (!saw_unlock) print "RCU detail: info unlock" > "/dev/stderr"
-        if (!saw_local) print "RCU detail: info local guard" > "/dev/stderr"
+        if (saw_lookup) print "RCU detail: info lookup" > "/dev/stderr"
         if (!saw_denied) print "RCU detail: info denial" > "/dev/stderr"
         if (!saw_validate) print "RCU detail: info validation" > "/dev/stderr"
         if (!saw_fault) print "RCU detail: info fault" > "/dev/stderr"
-        exit !(saw_self && saw_rcu && saw_unlock && saw_local && saw_denied &&
-               saw_validate && saw_slice && saw_fault && saw_copy &&
-               saw_self < saw_rcu && saw_rcu < saw_unlock && saw_unlock < saw_local &&
-               saw_local < saw_denied && saw_denied < saw_validate &&
+        exit !(saw_self && saw_denied && saw_validate && saw_slice &&
+               saw_fault && saw_copy && saw_denied < saw_validate &&
                saw_validate < saw_slice && saw_slice < saw_fault &&
-               saw_fault < saw_copy && !saw_plain)
+               saw_fault < saw_copy && !saw_lookup)
     }
 ' kernel/sched/policy.c; then
-    echo "RCU-sched: sched_info must bypass self pid and use RCU for foreign pid" >&2
+    echo "RCU-sched: sched_info must refuse a foreign pid before validating its buffer" >&2
     exit 1
 fi
 
@@ -646,11 +601,8 @@ if ! awk '
     /int kdecl ksys_sched_get\(thread_t \*act,/ {
         in_get = 1
     }
-    in_get && /kap->pid == 0 \|\| kap->pid == act->process->pid/ { saw_self = NR }
-    in_get && /lookup_pid_rcu\(kap->pid\)/ { saw_prp_rcu = NR }
-    in_get && /rcu_sched_read_unlock\(\);/ { saw_prp_unlock = NR }
-    in_get && /if \(prp != act->process\)/ { saw_local = NR }
-    in_get && /return EPERM;/ && NR == saw_local + 1 { saw_denied = NR }
+    in_get && /kap->pid != 0 && kap->pid != act->process->pid/ { saw_self = NR }
+    in_get && /return EPERM;/ && NR == saw_self + 1 { saw_denied = NR }
     in_get && /rcu_read_lock\(&tthread_rcu\);/ { saw_thp_lock = NR }
     in_get && /vector_lookup\(&prp->threads, \(unsigned\) \(kap->tid - 1\)\)/ {
         saw_vec = NR
@@ -664,26 +616,24 @@ if ! awk '
     in_get && /^}/ { in_get = 0 }
     END {
         if (!saw_self) print "RCU detail: get self" > "/dev/stderr"
-        if (!saw_prp_rcu) print "RCU detail: get lookup" > "/dev/stderr"
+        if (saw_plain) print "RCU detail: get lookup" > "/dev/stderr"
         if (!saw_denied) print "RCU detail: get denial" > "/dev/stderr"
         if (!saw_write) print "RCU detail: get validation" > "/dev/stderr"
         if (!saw_fault) print "RCU detail: get fault" > "/dev/stderr"
         if (!saw_copy) print "RCU detail: get copy" > "/dev/stderr"
         else if (saw_thp_unlock && saw_copy < saw_thp_unlock)
             print "RCU detail: get early copy" > "/dev/stderr"
-        exit !(saw_validate && saw_write && saw_fault && saw_self && saw_prp_rcu && saw_prp_unlock &&
-               saw_local && saw_denied && saw_thp_lock && saw_vec && saw_thp_unlock &&
+        exit !(saw_validate && saw_write && saw_fault && saw_self &&
+               saw_denied && saw_thp_lock && saw_vec && saw_thp_unlock &&
                saw_copy &&
                saw_validate < saw_write && saw_write < saw_fault && saw_fault < saw_self &&
-               saw_self < saw_prp_rcu &&
-               saw_prp_rcu < saw_prp_unlock && saw_prp_unlock < saw_local &&
-               saw_local < saw_denied && saw_denied < saw_thp_lock &&
+               saw_denied < saw_thp_lock &&
                saw_thp_lock < saw_vec && saw_vec < saw_thp_unlock &&
                saw_thp_unlock < saw_copy &&
                !saw_plain)
     }
 ' kernel/sched/policy.c; then
-    echo "RCU-sched: sched_get pid/tid lookup must snapshot under RCU and copy out after unlock" >&2
+    echo "RCU-sched: sched_get must refuse a foreign pid and snapshot the tid under RCU before copy-out" >&2
     exit 1
 fi
 
@@ -691,11 +641,8 @@ if ! awk '
     /int kdecl ksys_sched_set\(thread_t \*act,/ {
         in_set = 1
     }
-    in_set && /kap->pid == 0 \|\| kap->pid == act->process->pid/ { saw_self = NR }
-    in_set && /lookup_pid_rcu\(kap->pid\)/ { saw_prp_rcu = NR }
-    in_set && /rcu_sched_read_unlock\(\);/ { saw_prp_unlock = NR }
-    in_set && /if \(prp != act->process\)/ { saw_local = NR }
-    in_set && /return EPERM;/ && NR == saw_local + 1 { saw_denied = NR }
+    in_set && /kap->pid != 0 && kap->pid != act->process->pid/ { saw_self = NR }
+    in_set && /return EPERM;/ && NR == saw_self + 1 { saw_denied = NR }
     in_set && /rcu_read_lock\(&tthread_rcu\);/ && !saw_thp_lock {
         saw_thp_lock = NR
     }
@@ -725,20 +672,18 @@ if ! awk '
     in_set && /^}/ { in_set = 0 }
     END {
         if (!saw_self) print "RCU detail: set self" > "/dev/stderr"
-        if (!saw_prp_rcu) print "RCU detail: set lookup" > "/dev/stderr"
+        if (saw_plain) print "RCU detail: set lookup" > "/dev/stderr"
         if (!saw_denied) print "RCU detail: set denial" > "/dev/stderr"
         if (!saw_copyin) print "RCU detail: set sporadic copy" > "/dev/stderr"
         if (!saw_priority_copy) print "RCU detail: set priority copy" > "/dev/stderr"
         if (!saw_prp_pin) print "RCU detail: set process pin" > "/dev/stderr"
-        exit !(saw_self && saw_prp_rcu && saw_prp_unlock && saw_local && saw_denied &&
+        exit !(saw_self && saw_denied &&
                saw_thp_lock && saw_initial_vec &&
                saw_initial_unlock && saw_copyin && saw_priority_copy &&
                saw_priority_source && saw_priority_size && saw_prp_pin &&
                saw_pinned_vec && saw_pin && saw_pinned_unlock && saw_sched &&
                saw_unpin && saw_prp_unpin &&
-               saw_self < saw_prp_rcu && saw_prp_rcu < saw_prp_unlock &&
-               saw_prp_unlock < saw_local && saw_local < saw_denied &&
-               saw_denied < saw_thp_lock && saw_thp_lock < saw_initial_vec &&
+               saw_self < saw_denied && saw_denied < saw_thp_lock && saw_thp_lock < saw_initial_vec &&
                saw_initial_vec < saw_initial_unlock &&
                saw_initial_unlock < saw_copyin && saw_copyin < saw_prp_pin &&
                saw_initial_unlock < saw_priority_copy && saw_priority_copy < saw_prp_pin &&
@@ -1065,37 +1010,8 @@ if ! awk '
         exit !(saw_rcu && saw_store && saw_unlock &&
                saw_rcu < saw_store && saw_store < saw_unlock && !saw_plain)
     }
-' kernel/ext/query.c; then
+' "$EXT"/kernel/ext/query.c; then
     echo "RCU-sched: query_object_done must clear querying under process_rcu" >&2
-    exit 1
-fi
-
-if ! awk '
-    /void kext_cred_dirty\(void \*data\)/ { in_dirty = 1 }
-    in_dirty && /lookup_pid_rcu\(kap->pid\)/ { saw_rcu = NR }
-    in_dirty && /kspinlock_lock\(&cred_slock\);/ { saw_lock = NR }
-    in_dirty && /cred_dirty\(prp\);/ { saw_dirty = NR }
-    in_dirty && /kspinlock_unlock\(&cred_slock\);/ { saw_unlock_lock = NR }
-    in_dirty && /rcu_read_unlock\(&process_rcu\);/ && !saw_dirty {
-        saw_early_unlock = NR
-    }
-    in_dirty && /rcu_read_unlock\(&process_rcu\);/ && saw_dirty {
-        saw_unlock = NR
-    }
-    in_dirty && /SETKSTATUS\(get_active_thread\(get_cpunum\(\)\), 0\);/ {
-        saw_status = NR
-    }
-    in_dirty && /lookup_pid\(kap->pid\)/ { saw_plain = NR }
-    in_dirty && /^}/ { in_dirty = 0 }
-    END {
-        exit !(saw_rcu && saw_lock && saw_dirty && saw_unlock_lock &&
-               saw_early_unlock && saw_unlock && saw_status &&
-               saw_rcu < saw_lock && saw_lock < saw_dirty &&
-               saw_dirty < saw_unlock_lock && saw_unlock_lock < saw_unlock &&
-               saw_unlock < saw_status && !saw_plain)
-    }
-' kernel/ext/cred.c; then
-    echo "RCU-sched: cred_dirty must hold process_rcu through credential update" >&2
     exit 1
 fi
 
@@ -1103,7 +1019,7 @@ if ! awk '
     /void kext_cred_get\(void \*data\)/ { in_get = 1 }
     in_get && /lookup_pid_rcu\(kap->pid\)/ { saw_rcu = NR }
     in_get && /kspinlock_lock\(&cred_slock\);/ { saw_lock = NR }
-    in_get && /\*kap->cip = prp->cred->info;/ { saw_snapshot = NR }
+    in_get && /info = prp->cred->info;/ { saw_snapshot = NR }
     in_get && /kspinlock_unlock\(&cred_slock\);/ { saw_unlock_lock = NR }
     in_get && /rcu_read_unlock\(&process_rcu\);/ && !saw_snapshot {
         saw_early_unlock = NR
@@ -1123,7 +1039,7 @@ if ! awk '
                saw_snapshot < saw_unlock_lock && saw_unlock_lock < saw_unlock &&
                saw_unlock < saw_status && !saw_plain)
     }
-' kernel/ext/cred.c; then
+' "$EXT"/kernel/ext/cred.c; then
     echo "RCU-sched: cred_get must snapshot credentials under process_rcu" >&2
     exit 1
 fi
@@ -1147,7 +1063,7 @@ if ! awk '
                saw_snapshot < saw_unlock && saw_unlock < saw_status &&
                !saw_plain)
     }
-' kernel/ext/query.c; then
+' "$EXT"/kernel/ext/query.c; then
     echo "RCU-sched: proc_query must snapshot process fields under process_rcu" >&2
     exit 1
 fi
@@ -1173,7 +1089,7 @@ if ! awk '
                saw_stats < saw_unlock && saw_unlock < saw_status &&
                !saw_plain)
     }
-' kernel/ext/query.c; then
+' "$EXT"/kernel/ext/query.c; then
     echo "RCU-sched: proc cap stats must hold process_rcu through cap-table snapshot" >&2
     exit 1
 fi
@@ -1212,7 +1128,7 @@ if ! awk '
                saw_conn_unlock < saw_prp_unlock && saw_prp_unlock < saw_status &&
                !saw_plain)
     }
-' kernel/ext/query.c; then
+' "$EXT"/kernel/ext/query.c; then
     echo "RCU-sched: proc endpoint cap must hold process/conn RCU through vector/cap snapshot" >&2
     exit 1
 fi
@@ -1230,7 +1146,7 @@ if ! awk '
                saw_status && saw_lock < saw_vec && saw_vec < saw_snapshot &&
                saw_snapshot < saw_unlock && saw_unlock < saw_status)
     }
-' kernel/ext/query.c; then
+' "$EXT"/kernel/ext/query.c; then
     echo "RCU-sched: proc index-to-pid must snapshot process_vector under process_rcu" >&2
     exit 1
 fi
@@ -1261,7 +1177,7 @@ if ! awk '
                saw_child_update < saw_prp_unlock &&
                saw_prp_unlock < saw_status && !saw_plain)
     }
-' kernel/ext/query.c; then
+' "$EXT"/kernel/ext/query.c; then
     echo "RCU-sched: proc wait_finalize must hold process_rcu and ordered vec_slocks through scalar updates" >&2
     exit 1
 fi
@@ -1291,7 +1207,7 @@ if ! awk '
                saw_out < saw_unlock_lock && saw_unlock_lock < saw_unlock &&
                saw_unlock < saw_status && !saw_plain)
     }
-' kernel/ext/process.c; then
+' "$EXT"/kernel/ext/process.c; then
     echo "RCU-sched: proc set_spawn must update scalar spawn state under process_rcu and vec_slock" >&2
     exit 1
 fi
@@ -1314,7 +1230,7 @@ if ! awk '
                saw_status && saw_rcu < saw_store && saw_store < saw_unlock &&
                saw_unlock < saw_status && !saw_plain)
     }
-' kernel/ext/query.c; then
+' "$EXT"/kernel/ext/query.c; then
     echo "RCU-sched: proc clear_lcp must update under process_rcu" >&2
     exit 1
 fi
@@ -1342,7 +1258,7 @@ if ! awk '
                saw_unlock_lock < saw_unlock &&
                saw_unlock < saw_status && !saw_plain)
     }
-' kernel/ext/query.c; then
+' "$EXT"/kernel/ext/query.c; then
     echo "RCU-sched: proc set_ocb_list must update under process_rcu and vec_slock" >&2
     exit 1
 fi
@@ -1365,7 +1281,7 @@ if ! awk '
                saw_status && saw_rcu < saw_store && saw_store < saw_unlock &&
                saw_unlock < saw_status && !saw_plain)
     }
-' kernel/ext/query.c; then
+' "$EXT"/kernel/ext/query.c; then
     echo "RCU-sched: proc clear_pls must update under process_rcu" >&2
     exit 1
 fi
@@ -1395,7 +1311,7 @@ for fn in kext_proc_nozombie_mark kext_proc_exit_mark \
                    saw_unlock_lock < saw_unlock &&
                    saw_unlock < saw_status && !saw_plain)
         }
-    ' kernel/ext/query.c; then
+    ' "$EXT"/kernel/ext/query.c; then
         echo "RCU-sched: $fn must update process scalar state under process_rcu and vec_slock" >&2
         exit 1
     fi
@@ -1435,7 +1351,7 @@ if ! awk '
                saw_conn_unlock < saw_prp_unlock &&
                saw_prp_unlock < saw_copy && !saw_plain)
     }
-' kernel/ext/query.c; then
+' "$EXT"/kernel/ext/query.c; then
     echo "RCU-sched: channel_has_receivers must snapshot under process/conn RCU and vec_slock" >&2
     exit 1
 fi
@@ -1578,7 +1494,7 @@ if ! awk '
     /int kdecl ksys_connect_flags\(thread_t \*act,/ {
         in_flags = 1
     }
-    in_flags && /lookup_pid_rcu\(kap->pid\)/ { saw_prp_rcu = NR }
+    in_flags && /kap->pid && kap->pid != act->process->pid/ { saw_self = NR }
     in_flags && /rcu_read_lock\(&connobj_rcu\);/ { saw_conn_rcu = NR }
     in_flags && /endpoint_cap_pin_context\(prp, kap->coid,/ { saw_cap = NR }
     in_flags && /kspinlock_lock\(&prp->vec_slock\);/ { saw_lock = NR }
@@ -1593,27 +1509,24 @@ if ! awk '
     in_flags && /rcu_read_unlock\(&connobj_rcu\);/ && saw_unpin {
         saw_conn_unlock = NR
     }
-    in_flags && /rcu_read_unlock\(&process_rcu\);/ && saw_unlock_vec {
-        saw_unlock_rcu = NR
-    }
+    in_flags && /process_rcu/ { saw_prp_rcu = NR }
     in_flags && /SETKSTATUS\(act, old\);/ { saw_status = NR }
-    in_flags && /lookup_pid\(kap->pid\)/ { saw_plain = NR }
+    in_flags && /lookup_pid/ { saw_plain = NR }
     in_flags && /^}/ { in_flags = 0 }
     END {
-        exit !(saw_prp_rcu && saw_conn_rcu && saw_cap && saw_lock &&
+        exit !(saw_self && saw_conn_rcu && saw_cap && saw_lock &&
                saw_type_check && saw_snapshot && saw_unpin && saw_conn_unlock &&
-               saw_unlock_vec && saw_unlock_rcu && saw_status &&
-               saw_prp_rcu < saw_conn_rcu && saw_conn_rcu < saw_cap &&
+               saw_unlock_vec && saw_status &&
+               saw_self < saw_conn_rcu && saw_conn_rcu < saw_cap &&
                saw_cap < saw_lock &&
                saw_lock < saw_type_check && saw_type_check < saw_snapshot &&
                saw_snapshot < saw_unlock_vec &&
                saw_unlock_vec < saw_unpin && saw_unpin < saw_conn_unlock &&
-               saw_conn_unlock < saw_unlock_rcu &&
-               saw_unlock_rcu < saw_status &&
-               !saw_plain)
+               saw_conn_unlock < saw_status &&
+               !saw_plain && !saw_prp_rcu)
     }
 ' kernel/ipc/connect.c; then
-    echo "RCU-sched: connect_flags pid lookup must keep endpoint cap/object stable through flag snapshot and publish after unlock" >&2
+    echo "RCU-sched: connect_flags must refuse a foreign pid and keep endpoint cap/object stable through flag snapshot and publish after unlock" >&2
     exit 1
 fi
 
@@ -1670,7 +1583,7 @@ if ! awk '
     in_destroy && /object_free\(NULL, &process_souls, prp\);/ { saw_free = NR }
     in_destroy && /^}/ { in_destroy = 0 }
     END { exit !(saw_sync && saw_wait && saw_free && saw_sync < saw_wait && saw_wait < saw_free) }
-' kernel/ext/process.c; then
+' "$EXT"/kernel/ext/process.c; then
     echo "RCU-sched: process destroy must wait for process pins after process_rcu" >&2
     exit 1
 fi
@@ -2019,7 +1932,7 @@ if ! awk '
     in_destroy && /THREAD_DESTROY_CLAIM_ACTIVE/ { saw_active = NR }
     in_destroy && /if \(!self_reap\) {/ { saw_bail = NR }
     in_destroy && /thread_destroy claim stuck/ { saw_bound = NR }
-    in_destroy && /thread_cpu_relax\(\)/ { saw_relax = NR }
+    in_destroy && /cpu_relax\(\)/ { saw_relax = NR }
     in_destroy && /dead_reap/ { saw_dead_reap = NR }
     in_destroy && /Quiescence gate/ { in_destroy = 0 }
     END {
@@ -2189,7 +2102,7 @@ if ! awk '
     in_wait && /SENDIPI\(\(unsigned\) active_hart, IPI_RESCHED\);/ {
         saw_ipi = NR
     }
-    in_wait && /thread_cpu_relax\(\);/ { saw_relax = NR }
+    in_wait && /cpu_relax\(\);/ { saw_relax = NR }
     in_wait && /^}/ { in_wait = 0 }
     END {
         exit !(saw_cur_acquire && saw_depth_acquire && saw_ipi && saw_relax &&
@@ -2450,7 +2363,7 @@ fi
 
 if ! awk '
     /void rcu_sched_wait\(rcu_epoch_t goal\)/ { in_wait = 1 }
-    in_wait && /rcu_cpu_relax\(\);/ { saw_relax = NR }
+    in_wait && /cpu_relax\(\);/ { saw_relax = NR }
     in_wait && /cpu_smp_mb\(\);/ { saw_mb = NR }
     in_wait && /^}/ { saw_end = NR; in_wait = 0 }
     END { exit !(saw_relax && saw_mb && saw_end && saw_relax < saw_mb && saw_mb < saw_end) }
@@ -2497,7 +2410,7 @@ if ! awk '
     in_scan && /pcpu_array\[cpu\]\.pc_rcu_qs, __ATOMIC_ACQUIRE/ { acquire = NR }
     in_scan && /^}/ { in_scan = 0 }
     /void rcu_sched_wait\(rcu_epoch_t goal\)/ { in_wait = 1 }
-    in_wait && /rcu_cpu_relax\(\);/ { pause = NR }
+    in_wait && /cpu_relax\(\);/ { pause = NR }
     in_wait && /^}/ { in_wait = 0 }
     END { exit !(relaxed && relaxed < acquire && pause) }
 ' kernel/sync/rcu.c; then
@@ -2505,14 +2418,9 @@ if ! awk '
     exit 1
 fi
 
-if ! awk '
-    /static inline void rcu_cpu_relax\(void\)/ { in_relax = 1 }
-    in_relax && /\.word 0x0100000f/ { saw_pause = NR }
-    in_relax && /\.insn r 0x0F, 0, 0, x0, x0, x0/ { saw_bad = 1 }
-    in_relax && /^}/ { in_relax = 0 }
-    END { exit !(saw_pause && !saw_bad) }
-' kernel/sync/rcu.c; then
-    echo "RCU-sched: rcu_cpu_relax must use the correct raw RISC-V pause encoding" >&2
+if ! grep -q '^#define cpu_relax() .*\.word 0x0100000f' arch/riscv/include/cpu-inline.h ||
+   grep -q '\.insn r 0x0F, 0, 0, x0, x0, x0' arch/riscv/include/cpu-inline.h; then
+    echo "RCU-sched: cpu_relax must use the correct raw RISC-V pause encoding" >&2
     exit 1
 fi
 
@@ -2554,7 +2462,7 @@ if ! awk '
                saw_lookup < saw_pin && saw_pin < saw_unlock &&
                saw_unlock < saw_set && saw_set < saw_unpin && !saw_plain)
     }
-' kernel/ext/cred.c; then
+' "$EXT"/kernel/ext/cred.c; then
     echo "RCU-sched: cred_set must promote the process before closing process_rcu" >&2
     exit 1
 fi
@@ -2581,7 +2489,7 @@ if ! awk '
                saw_store < saw_unlock && saw_unlock < saw_conn_unlock &&
                saw_conn_unlock < saw_proc_unlock && !saw_plain)
     }
-' kernel/ext/query.c; then
+' "$EXT"/kernel/ext/query.c; then
     echo "RCU-sched: proc_register_syschan must store sys_chp under process/connobj RCU and vec_slock" >&2
     exit 1
 fi
@@ -2608,7 +2516,7 @@ if ! awk '
                saw_snapshot < saw_deliver && saw_deliver < saw_unlock &&
                !saw_direct)
     }
-' kernel/ext/exit.c; then
+' "$EXT"/kernel/ext/exit.c; then
     echo "RCU-sched: proc-terminated notification must hold connobj_rcu around sys_chp delivery" >&2
     exit 1
 fi
@@ -2644,7 +2552,7 @@ if ! awk '
                saw_tunlock < saw_punlock && saw_punlock < saw_ready &&
                saw_ready < saw_unpin && !saw_plain)
     }
-' kernel/ext/stack.c; then
+' "$EXT"/kernel/ext/stack.c; then
     echo "RCU-sched: stack_cont must pin the target thread before ready() outside vec_slock" >&2
     exit 1
 fi
@@ -2672,7 +2580,7 @@ if ! awk '
                saw_lookup < saw_pin && saw_pin < saw_unlock &&
                saw_unlock < saw_loop && saw_loop < saw_unpin && !saw_plain)
     }
-' kernel/ext/exit.c; then
+' "$EXT"/kernel/ext/exit.c; then
     echo "RCU-sched: proc_destroy_chancons must pin the process before bulk teardown" >&2
     exit 1
 fi
@@ -2705,7 +2613,7 @@ if ! awk '
                saw_destroy < saw_ready && saw_ready < saw_thp_unpin &&
                saw_thp_unpin < saw_prp_unpin && !saw_plain)
     }
-' kernel/ext/process.c; then
+' "$EXT"/kernel/ext/process.c; then
     echo "RCU-sched: process_destroyall must pin process/thread before teardown and ready()" >&2
     exit 1
 fi
@@ -2752,7 +2660,7 @@ if ! awk '
                freed_revoked < saw_parent_lock &&
                !saw_plain)
     }
-' kernel/ext/process.c; then
+' "$EXT"/kernel/ext/process.c; then
     echo "RCU-sched: process_create parent pin, credential, grace period, pin wait or capability revoke order" >&2
     exit 1
 fi
@@ -2785,7 +2693,7 @@ if ! awk '
                saw_vec_unlock < saw_enter && saw_enter < saw_thp_unpin &&
                saw_thp_unpin < saw_prp_unpin && !saw_plain)
     }
-' kernel/ext/process.c; then
+' "$EXT"/kernel/ext/process.c; then
     echo "RCU-sched: process_startup must pin process/thread across U-mode setup" >&2
     exit 1
 fi
@@ -2813,7 +2721,7 @@ if ! awk '
                saw_copy < saw_restore && saw_restore < saw_unpin &&
                !saw_plain)
     }
-' kernel/ext/as-memcpy.c; then
+' "$EXT"/kernel/ext/as-memcpy.c; then
     echo "RCU-sched: as_memcpy must pin target process across satp switch/copy" >&2
     exit 1
 fi
@@ -2833,7 +2741,7 @@ if ! awk '
                saw_walk < saw_unlock && saw_unlock < saw_rcu_unlock &&
                !saw_plain)
     }
-' kernel/ext/query.c; then
+' "$EXT"/kernel/ext/query.c; then
     echo "RCU-sched: proc_list_children must walk child list under process_rcu + parent vec_slock" >&2
     exit 1
 fi
@@ -2858,7 +2766,7 @@ if ! awk '
                saw_unlink < saw_link && saw_link < saw_unlock &&
                saw_unlock < saw_after)
     }
-' kernel/ext/process.c; then
+' "$EXT"/kernel/ext/process.c; then
     echo "RCU-sched: process_destroy child retarget must hold both child-list locks" >&2
     exit 1
 fi
@@ -2879,7 +2787,7 @@ if ! awk '
                saw_lock < saw_unlink && saw_unlink < saw_link &&
                saw_link < saw_unlock)
     }
-' kernel/ext/process.c; then
+' "$EXT"/kernel/ext/process.c; then
     echo "RCU-sched: process reparent must hold both child-list locks" >&2
     exit 1
 fi
@@ -2908,7 +2816,7 @@ if ! awk '
                saw_vec_unlock < saw_out && saw_out < saw_thp_unpin &&
                saw_thp_unpin < saw_prp_unpin && !saw_plain)
     }
-' kernel/ext/debug.c; then
+' "$EXT"/kernel/ext/debug.c; then
     echo "RCU-sched: debug_process must pin process/thread after lookup_pid_rcu" >&2
     exit 1
 fi
@@ -2929,7 +2837,7 @@ if ! awk '
                saw_unlock < saw_alloc && saw_alloc < saw_cas &&
                saw_cas < saw_unpin && !saw_plain)
     }
-' kernel/ext/debug.c; then
+' "$EXT"/kernel/ext/debug.c; then
     echo "RCU-sched: debug_attach must pin process before debug object install" >&2
     exit 1
 fi
@@ -2958,7 +2866,7 @@ if ! awk '
                saw_unpin1 < saw_sync && saw_sync < saw_free &&
                saw_free < saw_pin2 && saw_pin2 < saw_unpin2 && !saw_plain)
     }
-' kernel/ext/debug.c; then
+' "$EXT"/kernel/ext/debug.c; then
     echo "RCU-sched: debug_detach must take the debugger off the pinned process, free it after a grace period waited for unpinned, and pin the process again to resolve the stop" >&2
     exit 1
 fi
@@ -3075,7 +2983,7 @@ if ! awk '
                saw_set < saw_unlock &&
                saw_unlock < saw_status && !saw_plain)
     }
-' kernel/ext/bind.c; then
+' "$EXT"/kernel/ext/bind.c; then
     echo "RCU-sched: process_bind must reject terming targets and use retained as_prp pin ownership" >&2
     exit 1
 fi
@@ -3090,7 +2998,7 @@ if ! awk '
         exit !(saw_clear && saw_wait && saw_destroy &&
                saw_clear < saw_wait && saw_wait < saw_destroy)
     }
-' kernel/ext/process.c; then
+' "$EXT"/kernel/ext/process.c; then
     echo "RCU-sched: process_shutdown must clear retained as_prp pins before mdestroy" >&2
     exit 1
 fi
@@ -3110,7 +3018,7 @@ if ! awk '
                saw_borrow < saw_lock && saw_lock < saw_clear &&
                saw_clear < saw_unlock)
     }
-' kernel/ext/process.c; then
+' "$EXT"/kernel/ext/process.c; then
     echo "RCU-sched: process_clear_as_bindings must release the borrower list, then the target's own threads, without scanning process_vector" >&2
     exit 1
 fi
@@ -3141,7 +3049,7 @@ if ! awk '
 fi
 
 if ! awk '
-    /inline_lookup_connect\(process_t \*prp,/ {
+    /connect_lookup_in\(process_t \*prp,/ {
         in_inline = 1
     }
     in_inline && /rtmux_cap_lookup_pin_context\(/ { saw_pin = NR }
@@ -3165,36 +3073,18 @@ if ! awk '
                saw_vec < saw_compare && saw_compare < saw_unlock &&
                saw_unlock < saw_unpin)
     }
-' kernel/ipc/fastmsg.c; then
-    echo "RCU-sched: inline_lookup_connect must validate generated caps against the vector slot before unpin" >&2
+' kernel/include/core/globals.h; then
+    echo "RCU-sched: connect_lookup_in must validate generated caps against the vector slot before unpin" >&2
     exit 1
 fi
 
 if ! awk '
     /lookup_connect\(uint64_t coid\)/ { in_lookup = 1 }
-    in_lookup && /rtmux_cap_lookup_pin_context\(/ { saw_pin = NR }
-    in_lookup && /kspinlock_lock\(&prp->vec_slock\);/ && !saw_lock {
-        saw_lock = NR
-    }
-    in_lookup && /cop = vector_lookup2\(vec,/ && !saw_vec { saw_vec = NR }
-    in_lookup && /if \(cop != object\)/ && !saw_compare { saw_compare = NR }
-    in_lookup && /kspinlock_unlock\(&prp->vec_slock\);/ && saw_compare &&
-        !saw_unlock {
-        saw_unlock = NR
-    }
-    in_lookup && /rtmux_cap_unpin\(&prp->endpoint_caps, \(rtmux_cap_t\) coid\)/ {
-        saw_unpin = NR
-    }
+    in_lookup && /return connect_lookup_in\(/ { saw_call = NR }
     in_lookup && /^}/ { in_lookup = 0 }
-    END {
-        exit !(saw_pin && saw_lock && saw_vec && saw_compare &&
-               saw_unlock && saw_unpin &&
-               saw_pin < saw_lock && saw_lock < saw_vec &&
-               saw_vec < saw_compare && saw_compare < saw_unlock &&
-               saw_unlock < saw_unpin)
-    }
+    END { exit !saw_call }
 ' kernel/object/lookup.c; then
-    echo "RCU-sched: lookup_connect must validate generated caps against the vector slot before unpin" >&2
+    echo "RCU-sched: lookup_connect must resolve through connect_lookup_in" >&2
     exit 1
 fi
 
@@ -3261,7 +3151,7 @@ if ! awk '
     }
     # The wrapper opens the window; sendv_body must not open another.
     in_send && /lookup_rcvid_open\(\);/ { saw_inner_open = NR }
-    in_send && /inline_lookup_connect\(actprp, kap->coid, &cap_context\)/ {
+    in_send && /connect_lookup_in\(actprp, kap->coid, &cap_context\)/ {
         saw_lookup = NR
     }
     in_send && /chp = cop->channel/ { saw_channel = NR }
@@ -3366,9 +3256,9 @@ if ! awk '
 fi
 
 tmp_lookup=$(mktemp)
-trap 'rm -f "$tmp_lookup"' EXIT
+trap 'rm -rf "$EXT" "$tmp_lookup"' EXIT
 
-grep -R 'lookup_pid(' kernel/ext kernel/mm |
+grep -R '[^_]lookup_pid(' kernel/ext kernel/mm |
     awk -F: '{
         line = $0
         sub($1 ":", "", line)

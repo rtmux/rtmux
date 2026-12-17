@@ -22,41 +22,22 @@ size_t fdt_size;
 static unsigned num_cpus_detected;
 unsigned hart_ids[CONFIG_PROCESSORS_MAX];
 
-/* PLIC S-mode context index per hart ID.
- *
- * The PLIC's per-context registers (SENABLE, SPRIORITY, SCLAIM) are laid out by
- * CONTEXT, not by hart — and the order of contexts is determined by the PLIC's
- * "interrupts-extended" FDT property.
- *
- * On QEMU virt: every hart has (M, S) contexts, so hart N's S-mode context is
- * (2*N + 1). The old RTMux formula hart*0x100 happened to match this.
- *
- * On SiFive FU540/FU740 (Unleashed/Unmatched): hart 0 is the E-mode monitor
- * core with no MMU — it contributes only one M-only context (context 0). Harts
- * 1..4 each contribute (M, S), so hart 1's S-mode context is 2, hart 2's is 4,
- * etc. The old formula pointed at the wrong context and the OS never received
- * external interrupts.
- *
- * We compute this table in plic_s_ctx_compute() after the FDT walk has seen
- * every cpu@N node's mmu-type property. Entries for harts without S-mode (or
- * without a cpu@ node at all) stay (unsigned)~0u.
- *
- * Sized PLIC_MAX_HARTS so we can index by raw FDT hart ID, not by position in
- * hart_ids[]. admit_hart() parks a hart whose ID does not fit, so every
- * hart_ids[] entry indexes it in bounds (PLIC_S_CTX in plic-regs.h).
+/* PLIC S-mode context per raw hart ID. PLIC registers are laid out by
+ * context, not hart: QEMU virt gives every hart (M, S), so hart N's S context
+ * is 2N+1, but the FU540/FU740 monitor hart 0 has no MMU and only an M
+ * context, shifting the rest. Computed in board_init() after the FDT walk;
+ * harts without S-mode stay ~0u. admit_hart() parks a hart past
+ * PLIC_MAX_HARTS, so every hart_ids[] entry indexes it in bounds.
  */
 #define PLIC_MAX_HARTS 64
 unsigned plic_s_ctx[PLIC_MAX_HARTS];
 static int hart_has_cpu_node[PLIC_MAX_HARTS];
 static int hart_has_mmu[PLIC_MAX_HARTS];
 
-/* Pending hart: handle_node_early records the hart ID from cpu@N, but doesn't
- * add it to hart_ids[] yet. handle_end_node_early commits it only if mmu-type
- * was present and not "riscv,none" and the "status" property is absent, "okay"
- * or "ok" (the properties may arrive in either order, so nothing is decided
- * until the node closes). This filters out cores without virtual memory support
- * (e.g. SiFive S7 monitor core on the U740) and harts firmware marked
- * disabled.
+/* A cpu@N hart is admitted when its node closes, only if mmu-type is present
+ * and not "riscv,none" and status is absent, "okay" or "ok": the properties
+ * come in any order. This drops cores without an MMU (the U740 S7 monitor)
+ * and harts firmware disabled.
  */
 static int pending_hart_valid;
 static unsigned pending_hart_id;
@@ -67,11 +48,9 @@ static int pending_status_ok;
 static char pending_status[16];
 static unsigned fdt_depth;
 
-/* /reserved-memory parsing. Properties precede subnodes in a flattened tree,
- * so a node's #address-cells and #size-cells are known before its children
- * open. A child's reg, no-map and reusable may come in any order, so it is
- * committed when the child closes. The DT spec defaults are 2 address cells
- * and 1 size cell.
+/* /reserved-memory: properties precede subnodes, so the cell sizes are known
+ * before a child opens; a child's own properties come in any order, so it is
+ * committed when it closes. DT spec defaults: 2 address cells, 1 size cell.
  */
 static unsigned root_addr_cells = 2, root_size_cells = 1;
 static unsigned resv_addr_cells, resv_size_cells;
@@ -87,52 +66,40 @@ static const char *pending_resv_tag; /* log suffix: no-map, reusable, or "" */
 struct fdt_nomap_range fdt_nomap[FDT_NOMAP_MAX];
 unsigned fdt_nomap_count;
 
-/* True while the parser is at a direct child of /reserved-memory. */
 static inline bool in_resv_child(void)
 {
     return in_resv && fdt_depth == RESV_DEPTH + 1;
 }
 
-/* CPU model info captured from FDT cpu@N nodes */
 char cpu_isa_string[64]; /* riscv,isa (e.g., "rv64imafdch_zicsr_...") */
 char cpu_compatible[64]; /* compatible (e.g., "riscv" or "sifive,u74-mc") */
 
-/* Board model and compatible strings from FDT root "/" node */
 static char board_model[128]; /* /model (e.g., "SiFive HiFive Unmatched A00") */
 char board_compatible[128]; /* /compatible (e.g., "sifive,hifive-unmatched-a00")
                              */
 
-/* RTC address captured from FDT (goldfish-rtc on QEMU virt) */
 static paddr_t rtc_base;
 static bool rtc_is_goldfish;
 static paddr_t pending_rtc_base;
 
-/* Device base addresses discovered from FDT. These replace the hardcoded
- * constants that were in qemu_virt.h. A value of 0 means "not found in FDT" —
- * consumers must check.
- */
-paddr_t uart_base;      /* Console UART MMIO base */
-static uint32_t uart_irq; /* Console UART interrupt number */
-paddr_t plic_base;      /* PLIC base address */
-size_t plic_size;       /* PLIC region size */
-paddr_t clint_base;     /* CLINT base address */
-paddr_t ram_phys_start; /* Physical RAM start (from memory@ node) */
-paddr_t ram_phys_end;   /* End of that range, exclusive */
+/* Device bases from the FDT; 0 means not found, and consumers must check. */
+paddr_t uart_base;
+static uint32_t uart_irq;
+paddr_t plic_base;
+size_t plic_size;
+paddr_t clint_base;
+paddr_t ram_phys_start; /* from the memory@ node */
+paddr_t ram_phys_end;   /* exclusive */
 
-/* PCIe controller info — struct defined in startup-api.h */
 struct pci_fdt_info pci_fdt;
 
 static bool node_is_pci;
 static paddr_t pending_pci_ecam;
 static size_t pending_pci_ecam_size;
 
-/* Full reg[] + interrupts[] arrays buffered from the PCI node. The DW PCIe
- * binding (FU740) puts DBI first and config (ECAM) second, and publishes the
- * MSI aggregate PLIC IRQ alongside INTA..INTD in interrupts[]. We buffer both
- * arrays in order and match against reg-names / interrupt-names once they
- * arrive to extract the right blocks. QEMU virt's pci-host-ecam-generic has
- * only one reg entry and uses interrupt-map for INTA..D, so the buffered path
- * degenerates cleanly for it.
+/* reg[] and interrupts[] are buffered and matched against reg-names /
+ * interrupt-names: the DW PCIe binding (FU740) puts DBI before config (ECAM)
+ * and lists the MSI IRQ beside INTA..INTD. QEMU virt has one reg entry.
  */
 #define MAX_PCI_REG_ENTRIES 4
 struct pending_reg_entry {
@@ -144,20 +111,13 @@ static unsigned pending_pci_reg_count;
 #define MAX_PCI_INTERRUPTS 8
 static uint32_t pending_pci_interrupts[MAX_PCI_INTERRUPTS];
 static unsigned pending_pci_interrupts_count;
-/* reg-names / interrupt-names are null-separated string blobs. We keep them raw
- * and index-scan when needed. Only the first 64 B of each is kept (generously
- * larger than the ~24 B the FU740 DT uses).
- */
+/* Raw NUL-separated name lists, first 64 B of each (FU740 uses ~24 B). */
 static char pending_pci_reg_names[64];
 static unsigned pending_pci_reg_names_len;
 static char pending_pci_irq_names[64];
 static unsigned pending_pci_irq_names_len;
 
-/* Per-node pending state for two-phase FDT device identification. FDT property
- * order is not guaranteed, so "compatible" may arrive before or after "reg". We
- * accumulate both and commit when both have been seen (on node transition or at
- * commit time).
- */
+/* "compatible" and "reg" come in any order: commit once both are seen. */
 static bool node_is_plic;
 static paddr_t pending_plic_base;
 static size_t pending_plic_size;
@@ -167,11 +127,6 @@ static paddr_t pending_uart_base;
 static uint32_t pending_uart_irq;
 
 paddr_t initramfs_phys_start, initramfs_phys_end;
-
-void rvq_putc_ser_dbg(int c)
-{
-    sbi_ecall_console_putc(c);
-};
 
 #define _BE(x) ENDIAN_RET32(x)
 
@@ -195,11 +150,7 @@ void rvq_putc_ser_dbg(int c)
 #define IF_FDT_DEBUG(x)
 #endif
 
-/* Find the index of <target> in a null-separated string blob (like reg-names or
- * interrupt-names).
- *
- * Returns the ordinal (0-based) or -1 if not found. An empty blob returns -1.
- */
+/* Ordinal of target in a NUL-separated list, or -1. */
 static int ns_list_index(const char *blob,
                          unsigned blob_len,
                          const char *target)
@@ -218,19 +169,7 @@ static int ns_list_index(const char *blob,
     return -1;
 }
 
-/**
- * \brief Check if a prefix appears in a null-separated compatible string list.
- *
- * FDT "compatible" properties contain multiple null-separated strings (e.g.,
- * "sifive,fu540-c000-plic\0sifive,plic-1.0.0"). This function scans all of
- * them.
- *
- * \param data Raw property data
- * \param datalen Total length of the property (including all nulls)
- * \param prefix Prefix to match against each string
- * \param pfxlen Length of prefix
- * \return true if any string starts with prefix
- */
+/* True if any string of a NUL-separated "compatible" list has the prefix. */
 static bool compat_match(const void *data,
                          unsigned datalen,
                          const char *prefix,
@@ -242,7 +181,6 @@ static bool compat_match(const void *data,
     while (p < end) {
         if (!strncmp(p, prefix, pfxlen))
             return true;
-        /* Skip to the next null-separated string */
         while (p < end && *p)
             p++;
         p++; /* skip the '\0' */
@@ -250,78 +188,29 @@ static bool compat_match(const void *data,
     return false;
 }
 
-/* Callbacks to be called when we parse FDT */
-void (*fdt_handle_node_cb)(const char *);
-void (*fdt_handle_end_node_cb)(void);
-void (*fdt_handle_property_cb)(const char *,
-                               const char *,
-                               void *,
-                               const unsigned);
-
-/**
- * \brief Handle a given node.
- */
-static void handle_node_early(const char *name)
+/* Read a 1- or 2-cell big-endian number. */
+static uint64_t fdt_read_cells(const uint32_t *cells, unsigned n)
 {
-#define NODE_MATCH(_n) if (strncmp(name, _n, strlen(_n)) == 0)
-    fdt_depth++;
-    if (fdt_depth == RESV_DEPTH && !strcmp(name, "reserved-memory")) {
-        in_resv = true;
-        resv_addr_cells = root_addr_cells;
-        resv_size_cells = root_size_cells;
-    } else if (in_resv_child()) {
-        /* The parent's properties are all known by its first child. */
-        if (resv_addr_cells < 1 || resv_addr_cells > 2 ||
-            resv_size_cells < 1 || resv_size_cells > 2)
-            crash("fdt: reserved-memory #address-cells=%u #size-cells=%u "
-                  "unsupported\n",
-                  resv_addr_cells, resv_size_cells);
-        pending_resv_name = name;
-        pending_resv_reg = NULL;
-        pending_resv_reg_len = 0;
-        pending_resv_nomap = false;
-        pending_resv_disabled = false;
-        pending_resv_tag = "";
-    }
-    NODE_MATCH("cpu@")
-    {
-        /* Extract hart ID from "cpu@X" node name. Don't add to hart_ids[] yet —
-         * wait for the node to close so mmu-type and status are both known.
-         */
-        const char *p = name + 4;
-        unsigned id = 0;
-        while (*p) {
-            if (*p >= '0' && *p <= '9')
-                id = id * 16 + (unsigned) (*p - '0');
-            else if (*p >= 'a' && *p <= 'f')
-                id = id * 16 + (unsigned) (*p - 'a' + 10);
-            else
-                break;
-            p++;
-        }
-        pending_hart_valid = 1;
-        pending_hart_id = id;
-        pending_hart_depth = fdt_depth;
-        pending_mmu_seen = 0;
-        pending_mmu_ok = 0;
-        pending_status_ok = 1;
-        pending_status[0] = '\0';
-        /* Record the presence of this cpu@N node immediately — it must NOT be
-         * gated on the optional "mmu-type" property. On SiFive FU740
-         * (Unmatched), cpu@0 is the E-mode S7 monitor core; it has neither
-         * mmu-type nor a usable MMU, but the PLIC still assigns it an
-         * M-mode-only context (context 0) that shifts every subsequent S-mode
-         * context by +1. Missing this caused plic_s_ctx[1..4] to be off-by-one
-         * and the UART IRQ to land in hart N's M-mode context instead of
-         * S-mode.
-         */
-        if (id < PLIC_MAX_HARTS)
-            hart_has_cpu_node[id] = 1;
-    }
+    uint64_t v = 0;
 
-    /* Commit any pending device from the previous node, then reset. This
-     * handles the case where "compatible" arrived after "reg".
-     */
+    while (n--)
+        v = (v << 32) | ENDIAN_RET32(*cells++);
+    return v;
+}
+
+/* Copy a string property into dst[cap], truncated and NUL-terminated. */
+static unsigned fdt_copy_str(char *dst, size_t cap, const void *data, unsigned len)
+{
+    unsigned n = len < cap ? len : (unsigned) cap - 1;
+
+    memcpy(dst, data, n);
+    dst[n] = '\0';
+    return n;
+}
+
+/* Commit a device whose "compatible" and "reg" have both been seen. */
+static void commit_pending_devices(void)
+{
     if (node_is_pci && pending_pci_ecam && !pci_fdt.ecam_base) {
         pci_fdt.ecam_base = pending_pci_ecam;
         pci_fdt.ecam_size = pending_pci_ecam_size;
@@ -344,6 +233,65 @@ static void handle_node_early(const char *name)
         rtc_base = pending_rtc_base;
         LOGF_D("RTC (goldfish) at %#lx\n", (unsigned long) rtc_base);
     }
+}
+
+void (*fdt_handle_node_cb)(const char *);
+void (*fdt_handle_end_node_cb)(void);
+void (*fdt_handle_property_cb)(const char *,
+                               const char *,
+                               void *,
+                               const unsigned);
+
+static void handle_node_early(const char *name)
+{
+    fdt_depth++;
+    if (fdt_depth == RESV_DEPTH && !strcmp(name, "reserved-memory")) {
+        in_resv = true;
+        resv_addr_cells = root_addr_cells;
+        resv_size_cells = root_size_cells;
+    } else if (in_resv_child()) {
+        /* The parent's properties are all known by its first child. */
+        if (resv_addr_cells < 1 || resv_addr_cells > 2 ||
+            resv_size_cells < 1 || resv_size_cells > 2)
+            crash("fdt: reserved-memory #address-cells=%u #size-cells=%u "
+                  "unsupported\n",
+                  resv_addr_cells, resv_size_cells);
+        pending_resv_name = name;
+        pending_resv_reg = NULL;
+        pending_resv_reg_len = 0;
+        pending_resv_nomap = false;
+        pending_resv_disabled = false;
+        pending_resv_tag = "";
+    }
+    if (!strncmp(name, "cpu@", 4)) {
+        /* Admitted when the node closes (handle_end_node_early). */
+        const char *p = name + 4;
+        unsigned id = 0;
+        while (*p) {
+            if (*p >= '0' && *p <= '9')
+                id = id * 16 + (unsigned) (*p - '0');
+            else if (*p >= 'a' && *p <= 'f')
+                id = id * 16 + (unsigned) (*p - 'a' + 10);
+            else
+                break;
+            p++;
+        }
+        pending_hart_valid = 1;
+        pending_hart_id = id;
+        pending_hart_depth = fdt_depth;
+        pending_mmu_seen = 0;
+        pending_mmu_ok = 0;
+        pending_status_ok = 1;
+        pending_status[0] = '\0';
+        /* Not gated on mmu-type: the FU740 S7 monitor (cpu@0) has none, yet
+         * owns PLIC context 0, shifting every S-mode context by one.
+         */
+        if (id < PLIC_MAX_HARTS)
+            hart_has_cpu_node[id] = 1;
+    }
+
+    /* Commit the previous node's pending device, then reset. */
+    commit_pending_devices();
     node_is_plic = false;
     node_is_uart = false;
     node_is_pci = false;
@@ -357,20 +305,9 @@ static void handle_node_early(const char *name)
     pending_pci_ecam_size = 0;
 }
 
-/* Read a 1- or 2-cell big-endian number. */
-static uint64_t fdt_read_cells(const uint32_t *cells, unsigned n)
-{
-    uint64_t v = 0;
-
-    while (n--)
-        v = (v << 32) | ENDIAN_RET32(*cells++);
-    return v;
-}
-
-/* Keep [base, base + size) out of the allocator, and record a no-map range so
- * init_mmu() leaves it out of the kernel's RAM mappings as well. Firmware owns
- * a no-map range outright (OpenSBI's are PMP-protected), so a mapping is a
- * standing invitation to touch it, speculation included.
+/* Keep [base, base + size) out of the allocator; a no-map range is also left
+ * out of init_mmu()'s RAM mappings, since firmware owns it outright (OpenSBI's
+ * are PMP-protected) and a mapping invites speculative access.
  */
 static void reserve_fdt_range(const char *what,
                               uint64_t base,
@@ -384,10 +321,7 @@ static void reserve_fdt_range(const char *what,
         return;
     if (end < base) /* wraps: reserve to the top of the address space */
         end = ~(uint64_t) 0 & ~(uint64_t) (__PAGESIZE - 1);
-    /* init_mmu() unmaps a no-map range in whole pages, so keep the rest of a
-     * page it shares out of the allocator too: anything placed there would
-     * sit behind a missing mapping.
-     */
+    /* init_mmu() unmaps whole pages, so reserve the whole pages too. */
     if (nomap) {
         base &= ~(uint64_t) (__PAGESIZE - 1);
         if (end & (__PAGESIZE - 1))
@@ -395,9 +329,6 @@ static void reserve_fdt_range(const char *what,
         if (end == 0)
             end = ~(uint64_t) 0 & ~(uint64_t) (__PAGESIZE - 1);
     }
-    /* The kernel image, the startup stack and the boot workspace after it are
-     * already in use, so a reservation over them cannot be honoured.
-     */
     if (base < boot_in_use_end() && end > (uint64_t) (uintptr_t) _start)
         crash("fdt: reserved %s [%lx..%lx) overlaps the kernel image, stack or "
               "boot workspace\n",
@@ -414,10 +345,7 @@ static void reserve_fdt_range(const char *what,
     fdt_nomap_count++;
 }
 
-/* Commit the /reserved-memory child that just closed: every reg tuple, in the
- * parent's cell sizes. A child with no reg is a dynamic allocation request
- * (size / alloc-ranges), which this kernel does not serve.
- */
+/* A child with no reg is a dynamic allocation request, which is not served. */
 static void reserve_fdt_child(void)
 {
     unsigned ac = resv_addr_cells, sc = resv_size_cells;
@@ -446,9 +374,7 @@ static void reserve_fdt_child(void)
     }
 }
 
-/* Reserve every /memreserve/ entry, up to the all-zero terminator. The block is
- * bounded by totalsize so a missing terminator cannot walk off the blob.
- */
+/* Bounded by totalsize in case the all-zero terminator is missing. */
 static void reserve_fdt_memreserve(const struct fdt_header *fdt)
 {
     const uint32_t esz = (uint32_t) sizeof(struct fdt_reserve_entry);
@@ -466,13 +392,8 @@ static void reserve_fdt_memreserve(const struct fdt_header *fdt)
     }
 }
 
-/* admit_hart — give a secondary FDT hart a logical CPU slot in hart_ids[].
- *
- * board_init() seeds slot 0 with the boot hart before the walk, since it is
- * already running this kernel as CPU 0, so it is counted exactly once whatever
- * its cpu@ node says. Other harts take the next free slot; once all
- * CONFIG_PROCESSORS_MAX are used, or if the ID does not fit the PLIC context
- * table, a hart is parked (never started) and logged.
+/* Give a secondary hart the next logical CPU slot (board_init() seeded slot 0
+ * with the boot hart), or park it if out of slots or past the PLIC table.
  */
 static void admit_hart(unsigned hart)
 {
@@ -487,12 +408,7 @@ static void admit_hart(unsigned hart)
                 hart, CONFIG_PROCESSORS_MAX);
 }
 
-/**
- * \brief Close a node: admit the pending cpu@N hart if every gate holds.
- *
- * The boot hart is never withheld on status: it is already running this
- * kernel, so a firmware "disabled" on it can only be stale.
- */
+/* The boot hart's status is ignored: it is already running this kernel. */
 static void handle_end_node_early(void)
 {
     if (pending_hart_valid && fdt_depth == pending_hart_depth) {
@@ -521,18 +437,12 @@ static void handle_end_node_early(void)
 #define WORD_AT(x) ENDIAN_RET32(*((uint32_t *) x))
 #define DWORD_AT(x) ENDIAN_RET64(*((uint64_t *) x))
 
-/**
- * \brief Callback to set boot command line, initrd addresses and CPU frequency.
- */
 static void handle_property_early(const char *node,
                                   const char *prop,
                                   void *data,
                                   const unsigned datalen)
 {
-#define NODE_PROP_MATCH(_n, _p) if (!strcmp(node, _n) && !strcmp(prop, _p))
-
-    /* Cell sizes of the root and of /reserved-memory, and the properties of a
-     * /reserved-memory child. A child is consumed here so a name such as
+    /* A /reserved-memory child is consumed here so a name such as
      * "memory@..." never reaches the matches below.
      */
     if (data && datalen == sizeof(uint32_t) &&
@@ -555,38 +465,23 @@ static void handle_property_early(const char *node,
         } else if (!strcmp(prop, "reusable") && !pending_resv_nomap) {
             pending_resv_tag = " reusable";
         } else if (!strcmp(prop, "status") && data) {
-            /* The DT spec: a node whose status is not "okay" (or the legacy
-             * "ok") does not describe a live region.
-             */
             pending_resv_disabled =
                 strcmp(data, "okay") != 0 && strcmp(data, "ok") != 0;
         }
         return;
     }
 
-    /* Root node properties — board identity */
     if (node[0] == '\0' && data && datalen > 0) {
-        if (!strcmp(prop, "model") && !board_model[0]) {
-            size_t n = datalen < sizeof(board_model) ? datalen
-                                                     : sizeof(board_model) - 1;
-            memcpy(board_model, data, n);
-            board_model[n] = '\0';
-        } else if (!strcmp(prop, "compatible") && !board_compatible[0]) {
-            size_t n = datalen < sizeof(board_compatible)
-                           ? datalen
-                           : sizeof(board_compatible) - 1;
-            memcpy(board_compatible, data, n);
-            board_compatible[n] = '\0';
-        }
+        if (!strcmp(prop, "model") && !board_model[0])
+            fdt_copy_str(board_model, sizeof(board_model), data, datalen);
+        else if (!strcmp(prop, "compatible") && !board_compatible[0])
+            fdt_copy_str(board_compatible, sizeof(board_compatible), data,
+                         datalen);
     }
 
     if (!strcmp(node, "chosen")) {
         if (!strcmp(prop, "bootargs")) {
             size_t n = strlen(data);
-            /* strcpy writes n + 1 bytes (data + NUL) into a
-             * CONFIG_MAX_BOOTLINE_SIZE-byte buffer; need room for the
-             * terminator, so n must be strictly less than the cap.
-             */
             if (n >= CONFIG_MAX_BOOTLINE_SIZE)
                 crash(
                     "Boot command line is too long (%d bytes, maximum %d bytes "
@@ -603,26 +498,13 @@ static void handle_property_early(const char *node,
                                      ? ENDIAN_RET64(*(uint64_t *) data)
                                      : WORD_AT(data);
         }
-    } else
-
-        NODE_PROP_MATCH("cpus", "timebase-frequency")
-        {
-            if (datalen == sizeof(uint32_t)) {
-                kopt.timebase_freq = WORD_AT(data);
-                LOGF_D("timebase frequency: %lu Hz\n", kopt.timebase_freq);
-            }
+    } else if (!strcmp(node, "cpus") && !strcmp(prop, "timebase-frequency")) {
+        if (datalen == sizeof(uint32_t)) {
+            kopt.timebase_freq = WORD_AT(data);
+            LOGF_D("timebase frequency: %lu Hz\n", kopt.timebase_freq);
         }
-    else
-
-        /* Process cpu@N properties: filter by mmu-type, capture model info */
-        if (!strncmp(node, "cpu@", 4))
-    {
+    } else if (!strncmp(node, "cpu@", 4)) {
         if (!strcmp(prop, "mmu-type") && pending_hart_valid && datalen > 0) {
-            /* Record MMU status for the PLIC context calculation.
-             * hart_has_cpu_node[] was already set on node entry in
-             * handle_node_early — monitor cores without mmu-type (FU740 cpu@0)
-             * still need to be counted for PLIC offset arithmetic.
-             */
             pending_mmu_seen = 1;
             pending_mmu_ok = (strcmp((const char *) data, "riscv,none") != 0);
             if (pending_hart_id < PLIC_MAX_HARTS)
@@ -632,63 +514,28 @@ static void handle_property_early(const char *node,
                         (const char *) data);
         } else if (!strcmp(prop, "status") && pending_hart_valid) {
             /* An empty or malformed status is not "okay": withhold. */
-            size_t n = data ? datalen : 0;
-
-            if (n > sizeof(pending_status) - 1)
-                n = sizeof(pending_status) - 1;
-            if (n)
-                memcpy(pending_status, data, n);
-            pending_status[n] = '\0';
+            fdt_copy_str(pending_status, sizeof(pending_status), data,
+                         data ? datalen : 0);
             pending_status_ok = !strcmp(pending_status, "okay") ||
                                 !strcmp(pending_status, "ok");
         } else if (!strcmp(prop, "riscv,isa") && !cpu_isa_string[0] &&
                    datalen > 0) {
-            size_t n = datalen < sizeof(cpu_isa_string)
-                           ? datalen
-                           : sizeof(cpu_isa_string) - 1;
-            memcpy(cpu_isa_string, data, n);
-            cpu_isa_string[n] = '\0';
+            fdt_copy_str(cpu_isa_string, sizeof(cpu_isa_string), data, datalen);
         } else if (!strcmp(prop, "compatible") && !cpu_compatible[0] &&
                    datalen > 0) {
-            size_t n = datalen < sizeof(cpu_compatible)
-                           ? datalen
-                           : sizeof(cpu_compatible) - 1;
-            memcpy(cpu_compatible, data, n);
-            cpu_compatible[n] = '\0';
+            fdt_copy_str(cpu_compatible, sizeof(cpu_compatible), data, datalen);
         }
-    }
-    else
-
-        /* Capture RTC base address, but only for goldfish-rtc (QEMU virt) */
-        if (!strncmp(node, "rtc@", 4))
-    {
+    } else if (!strncmp(node, "rtc@", 4)) {
         if (!strcmp(prop, "compatible") && datalen > 0) {
             rtc_is_goldfish =
                 !strcmp((const char *) data, "google,goldfish-rtc");
         }
-        if (!strcmp(prop, "reg") && datalen >= 16) {
-            uint32_t *cells = data;
-            pending_rtc_base = ((uint64_t) ENDIAN_RET32(cells[0]) << 32) |
-                               ENDIAN_RET32(cells[1]);
-        }
-        if (rtc_is_goldfish && pending_rtc_base && !rtc_base) {
-            rtc_base = pending_rtc_base;
-            LOGF_D("RTC (goldfish) at %#lx\n", (unsigned long) rtc_base);
-        }
-    }
-    else
-
-        /* PLIC — may appear as "plic@..." or "interrupt-controller@...".
-         * Identified by compatible string containing "plic". Properties may
-         * arrive in any order, so we accumulate into pending_plic_* and commit
-         * when both compatible and reg are seen.
-         */
-        if (!strncmp(node, "plic@", 5) ||
-            !strncmp(node, "interrupt-controller@", 21))
-    {
-        /* On a machine without RISCV_PLIC a PLIC node is never adopted, so
-         * plic_base stays 0 and the kernel boots as on a platform without one.
-         */
+        if (!strcmp(prop, "reg") && datalen >= 16)
+            pending_rtc_base = fdt_read_cells(data, 2);
+        commit_pending_devices();
+    } else if (!strncmp(node, "plic@", 5) ||
+               !strncmp(node, "interrupt-controller@", 21)) {
+        /* Without RISCV_PLIC a PLIC node is never adopted. */
 #ifdef CONFIG_RISCV_PLIC
         if (!strcmp(prop, "compatible") && datalen > 0) {
             node_is_plic = (compat_match(data, datalen, "sifive,plic", 11) ||
@@ -696,100 +543,46 @@ static void handle_property_early(const char *node,
         }
 #endif
         if (!strcmp(prop, "reg") && datalen >= 16) {
-            uint32_t *cells = data;
-            pending_plic_base = ((uint64_t) ENDIAN_RET32(cells[0]) << 32) |
-                                ENDIAN_RET32(cells[1]);
-            pending_plic_size = ((uint64_t) ENDIAN_RET32(cells[2]) << 32) |
-                                ENDIAN_RET32(cells[3]);
+            pending_plic_base = fdt_read_cells(data, 2);
+            pending_plic_size = fdt_read_cells((uint32_t *) data + 2, 2);
         }
-        /* Commit as soon as both compatible and reg are known */
-        if (node_is_plic && pending_plic_base && !plic_base) {
-            plic_base = pending_plic_base;
-            plic_size = pending_plic_size;
-            LOGF_D("PLIC at %#lx, size %#lx\n", (unsigned long) plic_base,
-                   (unsigned long) plic_size);
-        }
-    }
-    else
-
-        /* CLINT — "clint@..." node */
-        if (!strncmp(node, "clint@", 6))
-    {
+        commit_pending_devices();
+    } else if (!strncmp(node, "clint@", 6)) {
         if (!strcmp(prop, "reg") && datalen >= 16) {
-            uint32_t *cells = data;
-            clint_base = ((uint64_t) ENDIAN_RET32(cells[0]) << 32) |
-                         ENDIAN_RET32(cells[1]);
+            clint_base = fdt_read_cells(data, 2);
             LOGF_D("CLINT at %#lx\n", (unsigned long) clint_base);
         }
-    }
-    else
-
-        /* Console UART — "serial@..." or "uart@..." node. Identified by
-         * compatible string containing "16550". Only capture the first one
-         * found. Properties may arrive in any order, so accumulate into
-         * pending_uart_* first.
-         */
-        if ((!strncmp(node, "serial@", 7) || !strncmp(node, "uart@", 5)) &&
-            !uart_base)
-    {
+    } else if ((!strncmp(node, "serial@", 7) || !strncmp(node, "uart@", 5)) &&
+               !uart_base) {
+        /* The first ns16550 serial@ / uart@ node is the console. */
         if (!strcmp(prop, "compatible") && datalen > 0) {
             const char *s = (const char *) data;
             node_is_uart = (!strncmp(s, "ns16550", 7));
         }
-        if (!strcmp(prop, "reg") && datalen >= 16) {
-            uint32_t *cells = data;
-            pending_uart_base = ((uint64_t) ENDIAN_RET32(cells[0]) << 32) |
-                                ENDIAN_RET32(cells[1]);
-        }
-        if (!strcmp(prop, "interrupts") && datalen >= 4) {
-            pending_uart_irq = ENDIAN_RET32(*(uint32_t *) data);
-        }
-        /* Commit as soon as both compatible and reg are known */
-        if (node_is_uart && pending_uart_base && !uart_base) {
-            uart_base = pending_uart_base;
-            uart_irq = pending_uart_irq;
-            LOGF_D("UART at %#lx, irq %u\n", (unsigned long) uart_base,
-                   uart_irq);
-        }
-    }
-    else
-
-        /* Physical RAM start — from "memory@..." node */
-        if (fdt_depth == 2 && !strncmp(node, "memory@", 7) && !ram_phys_start)
-    {
+        if (!strcmp(prop, "reg") && datalen >= 16)
+            pending_uart_base = fdt_read_cells(data, 2);
+        if (!strcmp(prop, "interrupts") && datalen >= 4)
+            pending_uart_irq = WORD_AT(data);
+        commit_pending_devices();
+    } else if (fdt_depth == 2 && !strncmp(node, "memory@", 7) &&
+               !ram_phys_start) {
         if (!strcmp(prop, "reg") && datalen >= 16) {
             uint64_t *ptr = data;
             ram_phys_start = ENDIAN_RET64(ptr[0]);
             ram_phys_end = ram_phys_start + ENDIAN_RET64(ptr[1]);
             LOGF_D("RAM starts at %#lx\n", (unsigned long) ram_phys_start);
         }
-    }
-    else
-
-        /* PCIe controller — "pci@..." or "pcie@..." node. Captures ECAM base
-         * (reg), address windows (ranges), IRQs (interrupt-map). Identified by
-         * compatible string containing "pci" or "pcie".
-         */
-        if (!strncmp(node, "pci@", 4) || !strncmp(node, "pcie@", 5))
-    {
-        /* Diagnostic: echo every property we see under the PCI node at D-level
-         * so it stays out of a normal boot but a U740 boot with -v shows
-         * exactly what the U-Boot DTB exposes. Removed once U740 MSI-X is
-         * stable.
-         */
+    } else if (!strncmp(node, "pci@", 4) || !strncmp(node, "pcie@", 5)) {
+        /* Shows with -v what a U740 U-Boot DTB exposes. */
         LOGF_D("fdt: pcie node '%s' prop '%s' datalen %u\n", node, prop,
                (unsigned) datalen);
         if (!strcmp(prop, "compatible") && datalen > 0) {
             node_is_pci =
                 (compat_match(data, datalen, "pci-host-ecam", 13) ||
                  compat_match(data, datalen, "sifive,fu740-pcie", 17));
-            if (node_is_pci) {
-                size_t n = datalen < sizeof(pci_fdt.compatible)
-                               ? datalen
-                               : sizeof(pci_fdt.compatible) - 1;
-                memcpy(pci_fdt.compatible, data, n);
-                pci_fdt.compatible[n] = '\0';
-            }
+            if (node_is_pci)
+                fdt_copy_str(pci_fdt.compatible, sizeof(pci_fdt.compatible),
+                             data, datalen);
         }
         if (!strcmp(prop, "reg") && datalen >= 16) {
             uint32_t *cells = data;
@@ -797,27 +590,18 @@ static void handle_property_early(const char *node,
             if (nreg > MAX_PCI_REG_ENTRIES)
                 nreg = MAX_PCI_REG_ENTRIES;
             for (unsigned i = 0; i < nreg; i++) {
-                uint32_t *e = cells + i * 4;
-                pending_pci_reg[i].base =
-                    ((uint64_t) ENDIAN_RET32(e[0]) << 32) | ENDIAN_RET32(e[1]);
-                pending_pci_reg[i].size =
-                    ((uint64_t) ENDIAN_RET32(e[2]) << 32) | ENDIAN_RET32(e[3]);
+                pending_pci_reg[i].base = fdt_read_cells(cells + i * 4, 2);
+                pending_pci_reg[i].size = fdt_read_cells(cells + i * 4 + 2, 2);
             }
             pending_pci_reg_count = nreg;
-            /* Default ECAM guess = reg[0]; overridden at commit time if
-             * reg-names says otherwise.
-             */
+            /* reg[0] until reg-names says otherwise. */
             pending_pci_ecam = pending_pci_reg[0].base;
             pending_pci_ecam_size = pending_pci_reg[0].size;
         }
-        if (!strcmp(prop, "reg-names") && datalen > 0) {
-            unsigned n = datalen < sizeof(pending_pci_reg_names)
-                             ? datalen
-                             : sizeof(pending_pci_reg_names) - 1;
-            memcpy(pending_pci_reg_names, data, n);
-            pending_pci_reg_names[n] = '\0';
-            pending_pci_reg_names_len = n;
-        }
+        if (!strcmp(prop, "reg-names") && datalen > 0)
+            pending_pci_reg_names_len = fdt_copy_str(
+                pending_pci_reg_names, sizeof(pending_pci_reg_names), data,
+                datalen);
         if (!strcmp(prop, "interrupts") && datalen > 0) {
             unsigned n = (unsigned) (datalen / sizeof(uint32_t));
             if (n > MAX_PCI_INTERRUPTS)
@@ -827,21 +611,13 @@ static void handle_property_early(const char *node,
                 pending_pci_interrupts[i] = ENDIAN_RET32(cells[i]);
             pending_pci_interrupts_count = n;
         }
-        if (!strcmp(prop, "interrupt-names") && datalen > 0) {
-            unsigned n = datalen < sizeof(pending_pci_irq_names)
-                             ? datalen
-                             : sizeof(pending_pci_irq_names) - 1;
-            memcpy(pending_pci_irq_names, data, n);
-            pending_pci_irq_names[n] = '\0';
-            pending_pci_irq_names_len = n;
-        }
-        /* Parse "ranges" — PCI address windows. Format per entry (7 cells):
-         * pci_flags pci_hi pci_lo cpu_hi cpu_lo size_hi size_lo Per IEEE 1275
-         * PCI binding, pci_flags (phys.hi cell):
-         *   bit 30 (p)    : prefetchable
-         *   bits 25..24   : space code — 01=I/O, 10=MEM32, 11=MEM64
-         * Translate into HWI_PCI_WINDOW_* bits so hwinfo consumers don't have
-         * to know the OF encoding.
+        if (!strcmp(prop, "interrupt-names") && datalen > 0)
+            pending_pci_irq_names_len = fdt_copy_str(
+                pending_pci_irq_names, sizeof(pending_pci_irq_names), data,
+                datalen);
+        /* "ranges" entries are 7 cells: flags, pci addr, cpu addr, size. In
+         * the IEEE 1275 PCI flags, bit 30 is prefetchable and bits 25..24 the
+         * space (01 I/O, 10 MEM32, 11 MEM64); 00 is config space, skipped.
          */
         if (!strcmp(prop, "ranges") && datalen >= 28 &&
             pci_fdt.num_windows == 0) {
@@ -854,12 +630,9 @@ static void handle_property_early(const char *node,
                  i < nentries && pci_fdt.num_windows < MAX_PCI_WINDOWS; i++) {
                 uint32_t *e = cells + i * entry_cells;
                 uint32_t of_flags = ENDIAN_RET32(e[0]);
-                uint64_t pci_addr =
-                    ((uint64_t) ENDIAN_RET32(e[1]) << 32) | ENDIAN_RET32(e[2]);
-                uint64_t cpu_addr =
-                    ((uint64_t) ENDIAN_RET32(e[3]) << 32) | ENDIAN_RET32(e[4]);
-                uint64_t size =
-                    ((uint64_t) ENDIAN_RET32(e[5]) << 32) | ENDIAN_RET32(e[6]);
+                uint64_t pci_addr = fdt_read_cells(e + 1, 2);
+                uint64_t cpu_addr = fdt_read_cells(e + 3, 2);
+                uint64_t size = fdt_read_cells(e + 5, 2);
                 uint32_t ss = (of_flags >> 24) & 0x03;
                 uint32_t hwi_flags = 0;
 
@@ -870,7 +643,6 @@ static void handle_property_early(const char *node,
                 if (of_flags & (1U << 30))
                     hwi_flags |= HWI_PCI_WINDOW_PREFETCH;
 
-                /* Skip config-space entries (ss=00) — not an address window */
                 if (hwi_flags == 0)
                     continue;
 
@@ -885,16 +657,11 @@ static void handle_property_early(const char *node,
                     (unsigned long) pci_addr, (unsigned long) size);
             }
         }
-        /* Parse interrupt-map to find INTA IRQ number. First entry with pin=1
-         * gives us the base IRQ.
-         */
+        /* INTA is the first interrupt-map entry with pin 1. */
         if (!strcmp(prop, "interrupt-map") && datalen >= 40 &&
             !pci_fdt.irq_base) {
             uint32_t *cells = data;
-            /* interrupt-map entry: dev_hi dev_mid dev_lo pin phandle irq_no For
-             * QEMU virt: 6 cells per entry; pin is at [3], irq at [5] For
-             * FU740: same layout
-             */
+            /* dev_hi dev_mid dev_lo pin phandle irq (QEMU virt and FU740). */
             if (datalen >= 6 * sizeof(uint32_t)) {
                 uint32_t pin = ENDIAN_RET32(cells[3]);
                 uint32_t irq = ENDIAN_RET32(cells[5]);
@@ -904,13 +671,9 @@ static void handle_property_early(const char *node,
                 }
             }
         }
-        /* Commits are deliberately idempotent and re-runnable: FDT property
-         * order is not guaranteed, so when "reg" arrives before "reg-names" we
-         * first commit ecam_base = reg[0] as a best guess, and later when
-         * "reg-names" arrives we re-commit pointing at the real "config" entry.
-         * Same story for interrupts / interrupt-names. Using "last write wins"
-         * rather than "first wins" ends up with the correct final state
-         * regardless of order.
+        /* Re-run on every property, last write wins, so the result is right
+         * whichever of reg / reg-names (interrupts / interrupt-names) comes
+         * first.
          */
         if (node_is_pci && pending_pci_reg_count > 0) {
             int cfg_idx = ns_list_index(pending_pci_reg_names,
@@ -942,12 +705,6 @@ static void handle_property_early(const char *node,
     }
 }
 
-
-/**
- * \brief Parse the FDT and initialize all required variables.
- *
- * \param[out] fdt_size Address of variable to record FDT size
- */
 void parse_fdt(size_t *fdt_size)
 {
     const struct fdt_header *fdt = fdt_addr;
@@ -973,7 +730,6 @@ void parse_fdt(size_t *fdt_size)
             TRACETAG("Node: %s\n", curr_node);
             if (fdt_handle_node_cb)
                 fdt_handle_node_cb(curr_node);
-            /* Take the trailing zero into account */
             INCPTR(node, FDT_TAGSIZE + strlen(node->name) + 1);
             node = TOPTR(FDT_TAGALIGN((uintptr_t) node));
             if (_BE(node->tag) == FDT_END) {
@@ -1033,14 +789,8 @@ void parse_fdt(size_t *fdt_size)
     } while (!finished);
 }
 
-/**
- * \brief Early board initialization.
- * \note Register our putchar routine here.
- *       Remove after the select_debug mechanism is ready.
- */
 void board_init(void)
 {
-    set_print_char(rvq_putc_ser_dbg);
     for (int i = 0; i < 79; i++)
         sbi_ecall_console_putc('=');
     sbi_ecall_console_puts("\n\n");
@@ -1050,10 +800,8 @@ void board_init(void)
 
     LOGF_D("Boot hart %d, FDT @ %#P\n", _boot_a0, fdt_addr);
 
-    /* Avoid using kernel memory */
     avoid_ram((paddr_t) _start, (size_t) (_end - _start));
 
-    /* Check the signature. If device tree is not there, we cannot continue */
     if (_BE(fdt->magic) != FDT_MAGIC) {
         crash("FDT not detected, cannot continue.\n");
     }
@@ -1077,17 +825,8 @@ void board_init(void)
     fdt_handle_end_node_cb = NULL;
     reserve_fdt_memreserve(fdt);
 
-    /* Compute per-hart PLIC S-mode context indices from the physical hart
-     * layout we just discovered. Assumes the standard Linux/SBI convention:
-     * PLIC contexts are listed in hart-number order; each hart contributes 1
-     * (M-only) or 2 (M + S) contexts based on whether it has an MMU. The S-mode
-     * context for hart H is the index of the M-mode context for H, plus one.
-     *
-     * Must run after parse_fdt so hart_has_cpu_node / hart_has_mmu are
-     * populated, and before init_intrinfo / the first PLIC register access. Any
-     * hart without a cpu@ node or without an MMU keeps plic_s_ctx[h] == ~0u so
-     * a stray access will crash loudly rather than silently targeting the wrong
-     * context.
+    /* Assumes the Linux/SBI convention: contexts in hart order, one (M) or
+     * two (M, S) per hart by whether it has an MMU. Before init_intrinfo.
      */
     {
         unsigned ctx = 0;
@@ -1105,11 +844,7 @@ void board_init(void)
         }
     }
 
-    /* Avoid everything below _start — this is where OpenSBI firmware lives. The
-     * FDT may declare only part of it in /reserved-memory (OpenSBI's
-     * mmode_resv nodes), so we must protect it explicitly. ram_phys_start was just
-     * set by parse_fdt from the "memory@" node.
-     */
+    /* OpenSBI lives below _start, and the FDT may reserve only part of it. */
     volatile paddr_t start_pa = (paddr_t) _start;
     if (ram_phys_start && ram_phys_start < start_pa)
         avoid_ram(ram_phys_start, (size_t) (start_pa - ram_phys_start));
@@ -1130,27 +865,16 @@ void board_init(void)
                   initramfs_phys_end - initramfs_phys_start);
     }
 
-    /* Claim RAM used by the FDT */
     avoid_ram((paddr_t) fdt_addr, fdt_size);
 }
 
-/**
- * \brief Return the number of CPUs in the system.
- */
 unsigned board_smp_num_cpu(void)
 {
     return num_cpus_detected;
 }
 
-/* Read the boot time from the goldfish-rtc (or any MMIO RTC whose base was
- * captured from the FDT "rtc@" node).
- *
- * Must be called BEFORE init_mmu() — the RTC physical address is accessed
- * directly (VA == PA, no mapping needed).
- *
- * The goldfish-rtc returns nanoseconds since the Unix epoch:
- *   offset 0x00: time_low  (32-bit LE)
- *   offset 0x04: time_high (32-bit LE)
+/* Before init_mmu(): the RTC is read at its PA. goldfish-rtc holds epoch
+ * nanoseconds at 0x00 (low) and 0x04 (high).
  */
 uint64_t rtc_boot_time;
 

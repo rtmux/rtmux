@@ -6,10 +6,58 @@
  */
 
 #include <errno.h>
+#include <stddef.h>
 #include <sys/rtmux-core.h>
 #include <atomic.h>
 #include <sys/ioserv-private.h>
 #include "internal.h"
+
+/* The fixed input header of each I/O message type, which its handler reads
+ * without checking the length. An _IO_NOTIFY needs only the fields up to the
+ * event, unless it asks for the extended ones (_NOTIFY_COND_EXTEN), which the
+ * poll path then reads: _ioserv_msg_fits() requires them all. Types not listed
+ * need the common header alone.
+ */
+static const uint16_t _ioserv_hdr_size[] = {
+    [_IO_CONNECT - _IO_BASE] = offsetof(struct _io_connect, path),
+    [_IO_READ - _IO_BASE] = sizeof(struct _io_read),
+    [_IO_WRITE - _IO_BASE] = sizeof(struct _io_write),
+    [_IO_STAT - _IO_BASE] = sizeof(struct _io_stat),
+    [_IO_NOTIFY - _IO_BASE] = offsetof(struct _io_notify, service_data),
+    [_IO_DEVCTL - _IO_BASE] = sizeof(struct _io_devctl),
+    [_IO_PATHCONF - _IO_BASE] = sizeof(struct _io_pathconf),
+    [_IO_LSEEK - _IO_BASE] = sizeof(struct _io_lseek),
+    [_IO_CHMOD - _IO_BASE] = sizeof(struct _io_chmod),
+    [_IO_CHOWN - _IO_BASE] = sizeof(struct _io_chown),
+    [_IO_UTIME - _IO_BASE] = sizeof(struct _io_utime),
+    [_IO_OPENFD - _IO_BASE] = sizeof(struct _io_openfd),
+    [_IO_FDINFO - _IO_BASE] = sizeof(struct _io_fdinfo),
+    [_IO_LOCK - _IO_BASE] = sizeof(struct _io_lock),
+    [_IO_SPACE - _IO_BASE] = sizeof(struct _io_space),
+    [_IO_MMAP - _IO_BASE] = sizeof(struct _io_mmap),
+    [_IO_MSG - _IO_BASE] = sizeof(struct _io_msg),
+    [_IO_DUP - _IO_BASE] = sizeof(struct _io_dup),
+    [_IO_SYNC - _IO_BASE] = sizeof(struct _io_sync),
+};
+
+/* Whether room bytes hold msg's common header and the fixed header of its type,
+ * so that no handler reads past what the client sent.
+ */
+int _ioserv_msg_fits(const ioserv_msg_t *msg, size_t room)
+{
+    unsigned idx;
+
+    if (room < sizeof(struct _io_combine))
+        return 0;
+    idx = (unsigned) msg->type - _IO_BASE;
+    if (idx >= sizeof _ioserv_hdr_size / sizeof _ioserv_hdr_size[0])
+        return 1;
+    if (room < _ioserv_hdr_size[idx])
+        return 0;
+    return msg->type != _IO_NOTIFY ||
+           !((unsigned) msg->notify.i.flags & _NOTIFY_COND_EXTEN) ||
+           room >= sizeof(struct _io_notify);
+}
 
 /* Whether the message at ctp->offset is a lone _IO_NOTIFY that the service
  * asked to dispatch without the object lock (IOSERV_OPS_NOTIFY_UNLOCKED). A
@@ -68,20 +116,20 @@ int _ioserv_io_handler(ioserv_context_t *ctp,
         ctp->offset = (int) off;
 
         ctp->size = (int) (ctp->info.msglen - (unsigned) ctp->offset);
+        if (!_ioserv_msg_fits(msg, (size_t) ctp->size))
+            break;
         rcvid = ctp->rcvid;
         combine = 0;
         if (msg->combine.combine_len & _IO_COMBINE_FLAG) {
             combine = msg->combine.combine_len & ~_IO_COMBINE_FLAG;
 
-            /* combine_len is a client-supplied sub-message length. Cap it to
-             * the bytes actually received (ctp->size still holds that
-             * remainder) so a forged length cannot make a handler read past the
-             * message into the context buffer. A well-formed combine
-             * sub-message is never larger than the remainder, so this only
-             * trims malformed input.
+            /* combine_len is a client-supplied sub-message length. One larger
+             * than the bytes received, or too short for its own header, is
+             * malformed: refuse it rather than let a handler read past the
+             * message into the context buffer.
              */
-            if (combine > ctp->size)
-                combine = ctp->size;
+            if (combine > ctp->size || !_ioserv_msg_fits(msg, (size_t) combine))
+                break;
             ctp->size = combine;
             ctp->rcvid = 0;
         }

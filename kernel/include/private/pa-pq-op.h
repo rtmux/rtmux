@@ -4,12 +4,8 @@
  *
  * pa_quantum accessor operations (kernel <-> roottask shared header).
  *
- * struct pa_quantum lives in the kernel heap; with PTE_U=0 enforced on the
- * heap, U-mode roottask cannot read/write its fields directly. All field access
- * from roottask now goes through __KSYS_PRIV_PA_PQ_OP — this header defines the
- * op selector and the kcall_args struct used for the dispatch. The inline
- * wrappers in servers/roottask/include/pa-pq.h call into it with the right op
- * for each field.
+ * Roottask reaches struct pa_quantum fields (kernel heap, PTE_U=0) only through
+ * __KSYS_PRIV_PA_PQ_OP; wrappers in servers/roottask/include/pa-pq.h.
  *
  * SPDX-License-Identifier: Apache-2.0
  */

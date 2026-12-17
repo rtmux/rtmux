@@ -4,23 +4,8 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * mm_map_xfer — kernel-resident IOV remapper for cross-as message transfer
- * (xfermsg's dst-path / src-path). Replaces the call into as_map_xfer in
- * roottask text, which is unfetchable from S-mode now that roottask runs U-mode
- * (PTE_U=1 on its pages).
- *
- * Contract (matches vm_ops->map_xfer):
- *   Translate "parts" user-VA IOV entries from process "prp" (which
- *   may have a different satp than the active as "actprp") into
- *   up to "*pnparts" kernel-direct-map IOV entries in "niov".
- *
- *   Returns: bytes mapped, 0 if exhausted, -1 on error.
- *   Updates *piov / *pparts / *poff / *pnparts to reflect progress.
- *
- * Only the page-table walker differs from xferiov's plain memcpy path — once
- * the user VAs are translated to kernel-direct-map VAs (PA + KERNEL_VIRT_BASE),
- * xferiov copies them safely under the active satp. This keeps cross-as IPC
- * copy deterministic without a temporary satp switch.
+ * vm_ops->map_xfer: translate another process's user-VA IOV entries into
+ * kernel-direct-map ones, so xferiov copies cross-as without a satp switch.
  */
 
 #include <core/globals.h>
@@ -29,7 +14,6 @@
 #include <sv39-lookup.h> /* cpu_pte_lookup, sv39_leaf_paddr, PGSIZE */
 #include <unistd.h>      /* iov_t, GETIOVBASE / GETIOVLEN / SETIOV */
 
-/* vm-hooks.h flags — duplicated here to avoid header churn */
 #ifndef MAPADDR_FLAGS_SYSPRP
 #define MAPADDR_FLAGS_SYSPRP 0x2
 #endif
@@ -37,24 +21,14 @@
 #define MAPADDR_FLAGS_IOVKERNEL 0x8000
 #endif
 
-/* WITHIN_BOUNDARY lives in macros.h (already pulled by core/globals.h) but is
- * namespaced for arch-specific overrides; the canonical RISC-V definition is
- * "addr/last must both be < boundary".
- */
 #ifndef WITHIN_BOUNDARY
 #define WITHIN_BOUNDARY(addr, last, bound)       \
     ((uintptr_t) (addr) < (uintptr_t) (bound) && \
      (uintptr_t) (last) < (uintptr_t) (bound))
 #endif
 
-/* sv39_va_to_pa — read-only walk of an Sv39 page table.
- *
- * Returns the physical address backing "va" and the number of contiguous bytes
- * remaining in that mapping (4 KiB for L0 leaf, 2 MiB for L1 megapage, 1 GiB
- * for L2 gigapage); (paddr_t)-1 on miss.
- *
- * The walk is the shared one in sv39-lookup.h, so a W-only leaf or a misaligned
- * superpage misses here exactly as the hardware would fault on it.
+/* PA backing va and the bytes left in its leaf; (paddr_t)-1 on a miss, which is
+ * exactly where the hardware would fault (shared walk in sv39-lookup.h).
  */
 /*@ requires contig == \null || \valid(contig); */
 static paddr_t sv39_va_to_pa(pagetable_t pgdir,
@@ -72,32 +46,17 @@ static paddr_t sv39_va_to_pa(pagetable_t pgdir,
     return (paddr_t) sv39_leaf_paddr(e, level, va, contig);
 }
 
-/* fetch_iov — copy one iov_t entry out of prp's address space into "out".
+/* Copy one iov_t out of prp's address space. With xlate, the entry is at a user
+ * VA and is translated and copied per page: it can straddle a page, and
+ * consecutive user pages are not physically consecutive.
  *
- * When "xlate" is true the entry lives at a user VA whose backing page must be
- * walked; the 16-byte entry can straddle a page boundary (an array not aligned
- * to sizeof(iov_t) within its first page), so translate and copy per page. When
- * false (IOVKERNEL, or a kernel-direct VA) the entry is read directly.
+ * A non-zero bound range-checks the entry's VA first: a large part count could
+ * walk the cursor past the process boundary into the high-half kernel map,
+ * where the walk would succeed and leak kernel memory (zero: SYSPRP).
  *
- * This is what lets the caller walk the IOV array by user VA and re-translate
- * every entry: consecutive user pages are not physically consecutive, so a
- * kernel-direct alias of the array's first page cannot be advanced across a
- * page boundary.
- *
- * When "bound" is non-zero the entry's own VA range is range-checked against it
- * first: the array cursor is a user VA the caller advances by sizeof(iov_t),
- * and a large part count could walk it past the process boundary into the
- * high-half kernel map (present in every AS), where the page walk below would
- * succeed and leak kernel memory. A zero "bound" waives the check
- * (MAPADDR_FLAGS_SYSPRP).
- *
- * "cache_va"/"cache_pa" carry the last translated 4 KiB page across calls (seed
- * cache_va = (uintptr_t)-1). Consecutive entries usually share a page — up to
- * 256 iov_t per 4 KiB — so this reuses one walk per page instead of one per
- * entry, keeping the old translate-once cost while re-walking on a page
- * crossing (which is exactly what the per-page correctness rule needs).
- *
- * Returns 0 on success, -1 on a translation miss or out-of-bounds entry VA.
+ * cache_va/cache_pa carry the last translated 4 KiB page across calls (seed
+ * cache_va = -1), so entries sharing a page share one walk.
+ * Return value: 0, or -1 on a miss or an out-of-bounds entry VA.
  */
 static int fetch_iov(pagetable_t pgdir,
                      uintptr_t uva,
@@ -135,9 +94,6 @@ static int fetch_iov(pagetable_t pgdir,
             *cache_pa = pa - pgoff; /* 4 KiB page-base PA */
         }
 
-        /* Copy only to the 4 KiB page end; the next page re-checks the cache (a
-         * 16-byte entry that straddles a page boundary needs both walks).
-         */
         size_t n = PGSIZE - pgoff;
         if (n > remaining)
             n = remaining;
@@ -165,29 +121,12 @@ static bool entry_in_bound(const iov_t *e, unsigned flags, uintptr_t bound)
                             WITHIN_BOUNDARY(base, last, bound));
 }
 
-/* mm_map_xfer — translate a process's user-VA IOV list into kernel- direct-map
- * IOV entries for cross-as message transfer.
- *
- * Walks prp's Sv39 page table to convert up to *pnparts user-VA IOV entries
- * (starting *poff bytes into *piov) into kernel-direct-map IOV entries in niov;
- * kernel-VA entries pass through untranslated. Updates *piov / *pparts / *poff
- * / *pnparts to reflect progress. Parameters:
- *   actprp  : active address space (unused; satp is set by the caller)
- *   prp     : process whose page table backs the source IOV VAs
- *   piov    : in/out pointer to the current IOV entry, advanced on return
- *   pparts  : in/out count of remaining IOV entries
- *   poff    : in/out byte offset into the current IOV entry
- *   niov    : output array of translated kernel-direct-map IOV entries
- *   uva     : with MAPADDR_FLAGS_WRITE, the same entries as the user VA
- *             ranges they came from, for mm_xfer_stored once the copy is done;
- *             an entry that has no mark to set (a kernel address, or a page
- *             that is not tracked) names its kernel address instead; may be
- *             NULL
- *   pnparts : in/out capacity of niov, set to entries produced on return
- *   flags   : MAPADDR_FLAGS_* (SYSPRP bypasses bounds, IOVKERNEL skips
- *             translating the IOV pointer itself, WRITE makes a page without
- *             PTE_W, a PROT_READ mapping or a private one still to be copied,
- *             fail the call)
+/* Translate up to *pnparts of prp's IOV entries, *poff bytes into *piov, into
+ * kernel-direct-map entries in niov; kernel VAs pass through. *piov, *pparts,
+ * *poff and *pnparts are updated to the progress made. uva (may be NULL)
+ * receives each entry's user range for mm_xfer_stored, or its kernel address
+ * when it has no mark to set. Flags: SYSPRP bypasses bounds, IOVKERNEL skips
+ * translating the IOV array, WRITE fails on a page without PTE_W.
  * Return value: bytes mapped, 0 if exhausted, -1 on error.
  */
 int mm_map_xfer(process_t *actprp,
@@ -213,15 +152,14 @@ int mm_map_xfer(process_t *actprp,
     paddr_t cache_pa = 0;
     bool xlate_iov;
 
-    /* A stepped call (msg_readv, msg_writev) maps at most one step of work and
-     * returns XFER_MAP_YIELD with the position updated when a skip or a run of
-     * empty entries uses up its step; any other call is not capped.
+    /* A stepped call maps one step of work, returning XFER_MAP_YIELD with the
+     * position updated when a skip or empty entries use it up.
      */
     bool step = (flags & MAPADDR_FLAGS_STEP) != 0;
     size_t bcap = step ? XFER_STEP_BYTES : (size_t) INT_MAX;
     int acap = step ? XFER_STEP_ENTRIES : INT_MAX;
 
-    (void) actprp; /* satp is set by the caller; we walk prp's table */
+    (void) actprp;
 
     if (!prp || !(adp = prp->memory))
         return -1;
@@ -234,12 +172,8 @@ int mm_map_xfer(process_t *actprp,
     nparts_max = *pnparts;
     iov_advances = 0;
 
-    /* The IOV array itself may live in "prp"'s user space (when xfermsg passes
-     * a non-IOVKERNEL iov from a remote process). Carry the user VA in "uiov"
-     * and fetch each entry through fetch_iov(), which re-translates per entry —
-     * the array can span several user pages that are not physically contiguous,
-     * so a one-shot translation of its first page cannot be walked with iov++
-     * across a page boundary.
+    /* The IOV array may itself be in prp's user space: carry its user VA in
+     * uiov and fetch each entry through fetch_iov().
      */
     xlate_iov = !(flags & MAPADDR_FLAGS_IOVKERNEL) &&
                 (uintptr_t) iov < KERNEL_VIRT_BASE;
@@ -249,7 +183,6 @@ int mm_map_xfer(process_t *actprp,
                   &cur) < 0)
         return -1;
 
-    /* Skip over the initial offset within the IOV list. */
     off = *poff;
     while (off >= GETIOVLEN(&cur)) {
         size_t len = GETIOVLEN(&cur);
@@ -262,9 +195,6 @@ int mm_map_xfer(process_t *actprp,
                       &cur) < 0)
             return -1;
         if (iov_advances >= acap) {
-            /* The skip used up its step: hand back the entry it reached, the
-             * entries left from it and the offset still to skip.
-             */
             *pnparts = 0;
             *pparts = parts;
             *poff = off;
@@ -299,49 +229,33 @@ int mm_map_xfer(process_t *actprp,
                 continue;
         }
 
-        /* Kernel-direct-map addresses need no translation. */
-        if (addr >= KERNEL_VIRT_BASE) {
-            size_t chunk = size;
+        /* A kernel address passes through: no page to mark, bytes to count. */
+        uintptr_t kva = addr, mark = addr;
+        size_t chunk = size;
 
-            if (chunk > bcap - (size_t) bytes)
-                chunk = bcap - (size_t) bytes;
-            SETIOV(&niov[nparts], (void *) addr, chunk);
-            if (uva) /* a kernel address: no page to mark, bytes to count */
-                SETIOV(&uva[nparts], (void *) addr, chunk);
-            nparts++;
-            bytes += (int) chunk;
-            addr += chunk;
-            size -= chunk;
-            continue;
+        if (addr < KERNEL_VIRT_BASE) {
+            size_t contig = 0;
+            pte_t te;
+            paddr_t pa = sv39_va_to_pa(pgdir, addr, &contig, &te);
+
+            if (pa == (paddr_t) -1)
+                return -1;
+
+            /* A write never lands in a page a store would fault on: a read-only
+             * or copy-pending page is shared with others.
+             */
+            if ((flags & MAPADDR_FLAGS_WRITE) && !(te & PTE_W))
+                return -1;
+            kva = (uintptr_t) pa + KERNEL_VIRT_BASE;
+            mark = (te & PTE_SW_TRK) ? addr : kva; /* only a tracked page */
+            if (contig < size)
+                chunk = contig;
         }
-
-        size_t contig = 0;
-        pte_t te;
-        paddr_t pa = sv39_va_to_pa(pgdir, addr, &contig, &te);
-        if (pa == (paddr_t) -1)
-            return -1;
-
-        /* A transfer that writes does not write a page a store to it would
-         * fault on: a page that is read-only, or waits for its copy, is shared
-         * with others that must not see the bytes.
-         */
-        if ((flags & MAPADDR_FLAGS_WRITE) && !(te & PTE_W))
-            return -1;
-
-        size_t chunk = (contig < size) ? contig : size;
-
         if (chunk > bcap - (size_t) bytes)
             chunk = bcap - (size_t) bytes;
-
-        SETIOV(&niov[nparts], (void *) ((uintptr_t) pa + KERNEL_VIRT_BASE),
-               chunk);
-        if (uva) /* only a tracked page has a mark to set: the rest only count
-                  */
-            SETIOV(&uva[nparts],
-                   (te & PTE_SW_TRK)
-                       ? (void *) addr
-                       : (void *) ((uintptr_t) pa + KERNEL_VIRT_BASE),
-                   chunk);
+        SETIOV(&niov[nparts], (void *) kva, chunk);
+        if (uva)
+            SETIOV(&uva[nparts], (void *) mark, chunk);
         nparts++;
         bytes += (int) chunk;
         addr += chunk;
@@ -353,15 +267,13 @@ int mm_map_xfer(process_t *actprp,
     *poff = GETIOVLEN(&cur) - size;
     *piov = *piov + iov_advances;
 
-    /* Nothing mapped but entries left: the step ran out over a run of empty
-     * entries, so the caller restarts from the updated position.
-     */
+    /* The step ran out over empty entries: restart from the position. */
     if (bytes == 0 && parts > 0 && size == 0 && nparts == 0)
         return XFER_MAP_YIELD;
     return bytes;
 }
 
-/* xfer_stored_locked — mm_xfer_stored, with as_slock held. */
+/* mm_xfer_stored, with as_slock held. */
 static void xfer_stored_locked(process_t *prp,
                                const iov_t *uva,
                                const iov_t *kva,
@@ -394,9 +306,8 @@ static void xfer_stored_locked(process_t *prp,
             continue; /* its bytes are counted, and it has no page to mark */
         last = va + len - 1;
 
-        /* The page the copy wrote into, which one entry of the step is one
-         * range of: the entry that a remap since has replaced is another
-         * page's, and is not marked.
+        /* Mark only the page the copy wrote: an entry since remapped names
+         * another page and is not marked.
          */
         pa = ((paddr_t) (uintptr_t) GETIOVBASE(&kva[i]) - KERNEL_VIRT_BASE) &
              ~(paddr_t) (PGSIZE - 1);
@@ -418,31 +329,22 @@ static void xfer_stored_locked(process_t *prp,
     }
 }
 
-/* mm_xfer_stored — record the stores a cross-address-space transfer made
- * through the direct map into the pages of prp named by uva[0..n): set PTE_D of
- * each tracked entry, which the page fault a store through the mapping would
- * have done. Only the first bytes bytes of the ranges are taken, the ones the
- * copy moved: a page the transfer did not reach is not a stored page, and would
- * be written back over what another writer put in the file. It runs after the
- * copy: a collection that cleared the bit before the copy would otherwise leave
- * the data in a page that looks clean. The entry is changed only while it is
- * still a valid, tracked one (its write permission may have been taken away
- * since, and the bit is the record of the store whatever the permission is).
+/* Record the stores a transfer made through the direct map into prp's pages
+ * named by uva[0..n): set PTE_D of each tracked entry, as a store fault would.
+ * Only the first bytes bytes count: an unreached page written back would
+ * clobber another writer. It runs after the copy, or a collection clearing the
+ * bit before the copy would leave data in a clean-looking page. The entry is
+ * changed only while still valid and tracked (whatever its write permission).
  *
- * A transfer into pages none of which is tracked (mm_map_xfer left no user
- * address for them) takes no lock and no fence: nearly all of them are. With
- * one, it runs under as_slock, which mm_mdestroy takes before it frees the
- * tables, so the walk never meets a freed one. A tracked page is a page of 4
- * KiB (a superpage is never tracked) and one step names at most XFER_IOV_NUM
- * (32) entries, so the lock is held for a walk and one compare-and-swap for at
- * most 32 pages: each entry is a range of one page.
+ * With no tracked page (nearly every transfer) it takes no lock or fence.
+ * Otherwise it runs under as_slock, which mm_mdestroy takes before freeing the
+ * tables. Tracked pages are 4 KiB and a step names at most XFER_IOV_NUM (32)
+ * entries, so the lock covers at most 32 walks and compare-and-swaps.
  *
- * A transfer into a page that is being unmapped (munmap, exit) is a store
- * racing it, with no defined outcome: the mark may find the entry gone. The
- * invalidating msync (MS_INVALIDATE) is the one that can lose a store with no
- * fault to show for it: it drops a page whose bit is clear, and a read() whose
- * copy has landed in that page and whose mark has not yet is such a page. The
- * mark follows the copy at once, but the drop is not ordered with it.
+ * A store into a page being unmapped has no defined outcome. MS_INVALIDATE can
+ * lose a store with no fault: it drops a clean page, and a read() whose copy
+ * has landed but whose mark has not is one; the drop is not ordered with the
+ * mark.
  */
 void mm_xfer_stored(process_t *prp,
                     const iov_t *uva,
@@ -468,9 +370,7 @@ void mm_xfer_stored(process_t *prp,
     kspinlock_unlock(&as_slock);
 }
 
-/* mm_range_stored — mm_xfer_stored for one range the kernel wrote through the
- * direct map outside a transfer. Caller holds as_slock.
- */
+/* mm_xfer_stored for one range written outside a transfer; as_slock held. */
 void mm_range_stored(process_t *prp,
                      const void *uva,
                      const void *kva,

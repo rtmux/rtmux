@@ -22,8 +22,6 @@ int fputs(const char *__restrict s, FILE *__restrict fp)
     uio.uio_iovcnt = 1;
     uio.uio_resid = iov.iov_len;
 
-    ORIENT(fp, -1);
-
     FLOCKFILE(fp);
     ret = __sfvwrite(fp, &uio);
     FUNLOCKFILE(fp);

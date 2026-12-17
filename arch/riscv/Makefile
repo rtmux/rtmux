@@ -55,7 +55,7 @@ STARTUP_COMMON_OBJECTS = $(addprefix $(STARTUP_COMMON_OBJDIR)/, \
 
 # --- RISC-V arch objects (kernel CPU-specific code) ---
 
-ARCH_SRC = cpu-misc cpu-elf-reloc trap-handler exit entry kernel-thread \
+ARCH_SRC = cpu-misc cpu-elf-reloc trap-handler exit entry \
            cpu-pgtable plic trap \
            xfer-jmp fpcontext calls as cpu-pte
 ARCH_OBJECTS = $(addprefix $(STARTUP_OBJDIR)/arch/, $(addsuffix .o, $(ARCH_SRC)))

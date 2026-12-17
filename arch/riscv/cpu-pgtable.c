@@ -5,38 +5,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/*
- * cpu-pgtable.c — Sv39 page table management for user address spaces
- *
- * Provides functions to create, populate, and free per-process page tables.
- * Used by the ELF loader (initramfs-elf.c) to set up virtual address spaces for
- * user binaries.
- *
- * The page table structure follows RISC-V Sv39: three levels of 512-entry
- * tables (L2 → L1 → L0), each entry 8 bytes.
- *
- * The kernel runs at high VA (KERNEL_VIRT_BASE + PA). All pointers returned by
- * the allocator are high VA; PTEs store physical addresses. Conversions use
- * PTR_TO_PHYS() and PHYS_TO_PTR().
- *
- * License: Apache 2.0
+/* Sv39 page tables for user address spaces. Allocator pointers are high VA;
+ * PTEs hold physical addresses (PTR_TO_PHYS / PHYS_TO_PTR).
  */
 
 #include <core/globals.h>
 #include <cpu-pgtable.h>
+#include "as.h" /* address_t = struct mm_as */
 #include <paging.h>
 #include <sv39-lookup.h>
 
-/* cpu_pgdir_create — allocate a user root page table with kernel mappings.
- *
- * Allocates a zeroed 4KB page, then copies L2 entries 1..511 from the boot
- * (kernel) page table so that kernel code (trap handlers, etc.) is reachable
- * when this page table is active.
- *
- * Entry 0 covers user VA 0..0x3FFFFFFF and is left zeroed — the caller
- * populates it with user mappings via cpu_map_pages().
- *
- * Returns the pagetable_t (virtual pointer), or NULL on failure.
+/* A user root page table sharing L2[1] (syspage) and L2[256..511] (kernel)
+ * with the boot page table; the other user slots start empty. NULL on failure.
  */
 pagetable_t cpu_pgdir_create(void)
 {
@@ -44,36 +24,14 @@ pagetable_t cpu_pgdir_create(void)
     if (!pgdir)
         return NULL;
 
-    /* Get kernel root page table from the current SATP */
     uint64_t satp = r_satp();
     paddr_t kern_ptroot_pa = (satp & 0xFFFFFFFFFFFUL) << PGSHIFT;
     pagetable_t kern_pgdir = (pagetable_t) PHYS_TO_PTR(kern_ptroot_pa);
 
-    /* Sv39 splits the address space into 512 L2 slots of 1 GiB each. With
-     * KERNEL_VIRT_BASE = 0xffffffc000000000, slots 256..511 cover the kernel
-     * half and slots 0..255 cover user-space.
-     *
-     * The startup-time prealloc_kernel_l2 step in init_mmu() ensures every
-     * kernel L2 slot (256..511) holds a valid L1 page, so the copy below
-     * installs PTEs that share those L1 pages with the kernel pgdir. Any future
-     * kernel mapping that modifies entries inside one of those L1 pages is
-     * therefore visible here too.
-     *
-     * If any kernel L2 slot is still empty at this point, the prealloc was
-     * bypassed or the kernel went on to allocate a NEW L1 page after startup;
-     * either way running the kernel under this user satp and touching that VA
-     * would store-page-fault during trap save (the "romfs hang" fingerprint).
-     * Fail loudly here instead of silently propagating the bug.
-     *
-     * Important: only the kernel half plus the syspage slot are copied. An
-     * earlier version of this code copied entries 1..511 (including all
-     * user-half slots 1..255). That was harmless for processes that never
-     * touched L2[1..255]. N we put roottask at L2[3] (ROOTTASK_LOAD_BASE =
-     * 0xC0000000), so the only user-half slot we still need from the boot pgdir
-     * is L2[1], which holds the syspage (RTMUX_SYSPAGE_UADDR=0x40001000) +
-     * cpupage + kcall trampoline shared by every U-mode process. Slots 0, 2,
-     * 3..255 stay zeroed (slot 0 is owned by the per-process binary loader,
-     * slot 3 is owned by roottask, the rest are private heap/mmap range).
+    /* init_mmu's prealloc_kernel_l2 gives every kernel L2 slot an L1 page, so
+     * the copy shares those L1 pages and later kernel mappings show here too.
+     * An empty slot means a fresh L1 was made after startup; a trap save
+     * touching it under this satp would store-page-fault (the "romfs hang").
      */
     for (int i = 256; i < 512; i++) {
         if ((kern_pgdir[i] & PTE_V) == 0)
@@ -86,18 +44,13 @@ pagetable_t cpu_pgdir_create(void)
 
     memcpy(&pgdir[256], &kern_pgdir[256], 256 * sizeof(pte_t));
 
-    /* Share L2[1] (syspage / cpupage / kcall trampoline) with every user
-     * process, exactly as cpu-paging.h's RTMUX_SYSPAGE_UADDR comment promises
-     * ("copied from the boot page table into every new process page table").
-     */
+    /* L2[1]: syspage, cpupage and kcall trampoline (RTMUX_SYSPAGE_UADDR). */
     pgdir[1] = kern_pgdir[1];
 
     return pgdir;
 }
 
-/* walk_new_table — zeroed intermediate table from the kernel heap, for
- * sv39_walk_slot. Returns the linking PTE, or 0 when the heap is out.
- */
+/* Returns the linking PTE of a zeroed heap table, or 0 when the heap is out. */
 static pte_t walk_new_table(void)
 {
     void *table = _scalloc_page();
@@ -105,11 +58,8 @@ static pte_t walk_new_table(void)
     return table ? PA2PTE(PTR_TO_PHYS(table)) | PTE_V : 0;
 }
 
-/* walk — traverse the page table, optionally creating intermediate levels.
- *
- * Returns a pointer to the L0 PTE for the given VA, or NULL if alloc is false
- * and the mapping doesn't exist, if a superpage leaf covers the VA, or if an
- * allocation fails.
+/* The L0 PTE for va, or NULL if missing (and !alloc), under a superpage leaf,
+ * or out of memory.
  */
 static pte_t *walk(pagetable_t pgdir, uintptr_t va, int alloc)
 {
@@ -118,12 +68,7 @@ static pte_t *walk(pagetable_t pgdir, uintptr_t va, int alloc)
     return sv39_walk_slot(pgdir, va, alloc ? walk_new_table : NULL, NULL);
 }
 
-/* cpu_map_pages — map VA → PA with given PTE flags in the page table.
- *
- * Maps 4KB pages from [va, va+size) to [pa, pa+size). Both va and pa must be
- * page-aligned, size must be > 0.
- * Returns 0 on success, -1 on failure.
- */
+/* Map [va, va+size) to [pa, pa+size) in 4 KiB pages; 0 or -1. */
 int cpu_map_pages(pagetable_t pgdir,
                   uintptr_t va,
                   paddr_t pa,
@@ -167,14 +112,8 @@ extern void pa_free_paddr(paddr_t p, paddr_t s, paddr_t resv_size);
 extern unsigned cpu_tlb_flush_complete(void);
 
 /* Give a page-table page back to the allocator that made it: sv39_new_table
- * (cpu-pte.c) takes intermediate tables from pa_alloc and marks the PTE with
- * PTE_SW_PA; walk() above and cpu_pgdir_create take them from _scalloc_page.
- * Freeing a pa page into the kernel heap kept it from pa for good, a few pages
- * per exited process (and quietly refilled the heap that the pgdir's alignment
- * slack drained). Also called by debug/poison-free.c when a held page leaves
- * its quarantine. Parameters:
- *   va   : the page, through the direct map
- *   kind : POISON_PGTABLE_PA for a pa page, else a heap page
+ * takes tables from pa_alloc (PTE_SW_PA, kind POISON_PGTABLE_PA); walk() and
+ * cpu_pgdir_create take them from _scalloc_page. Also called by poison-free.c.
  */
 void cpu_pgtable_page_release(void *va, unsigned kind)
 {
@@ -184,9 +123,6 @@ void cpu_pgtable_page_release(void *va, unsigned kind)
         _sfree_page(va);
 }
 
-/* Retire a page-table page: held back poisoned under CONFIG_DEBUG_POISON_FREE,
- * otherwise released at once.
- */
 static void pgtable_retire(void *va, unsigned kind)
 {
 #ifdef CONFIG_DEBUG_POISON_FREE
@@ -196,7 +132,6 @@ static void pgtable_retire(void *va, unsigned kind)
 #endif
 }
 
-/* Retire the table a non-leaf PTE points to. */
 static void pgtable_page_free(pte_t entry)
 {
     pgtable_retire(PHYS_TO_PTR(PTE2PA(entry)), (entry & PTE_SW_PA)
@@ -204,34 +139,68 @@ static void pgtable_page_free(pte_t entry)
                                                    : POISON_PGTABLE_HEAP);
 }
 
-/* cpu_pgdir_free — free a page table tree (walk and free all levels).
- *
- * Frees the page table pages themselves, NOT the physical pages that were
- * mapped. Caller must free those separately if needed.
+/* Roottask's image-slot entry as a child's loader borrows it
+ * (kernel/mm/roottask-view.c), or 0 when pgdir is roottask's own table or
+ * roottask has no table. Read under as_slock, which mm_mdestroy holds while it
+ * unlinks roottask's tables and releases before freeing them, so the entry is
+ * never read from a freed table. Roottask's tables go away only once it is
+ * shut down, after its children's loaders, which are the only borrowers.
+ */
+static pte_t pgdir_borrowed_image_entry(pagetable_t pgdir)
+{
+    const unsigned slot = PX(2, RTMUX_ROOTTASK_UADDR_BASE);
+    pagetable_t root = NULL;
+    pte_t entry = 0;
+
+    kspinlock_lock(&as_slock);
+    if (roottask_prp && roottask_prp->memory)
+        root = (pagetable_t) roottask_prp->memory->cpu.pgdir;
+    if (root && root != pgdir)
+        entry = root[slot];
+    kspinlock_unlock(&as_slock);
+    return entry;
+}
+
+/* User L2 slots whose L1 page pgdir shares rather than owns: the boot table's
+ * syspage slot (cpu_pgdir_create), and roottask's image slot while a child's
+ * loader borrows it, which then holds roottask's own entry. The image slot of
+ * roottask's own table is owned, as is the one its boot load built before
+ * roottask was up.
+ */
+static bool pgdir_slot_shared(pagetable_t pgdir, unsigned slot, pte_t borrowed)
+{
+    if (slot == PX(2, RTMUX_SYSPAGE_UADDR))
+        return true;
+    return slot == PX(2, RTMUX_ROOTTASK_UADDR_BASE) && borrowed &&
+           pgdir[slot] == borrowed;
+}
+
+/* Frees the table pages only, not the pages they map. Roottask keeps a child's
+ * mappings in L2[0], but every user slot the root owns is freed, so a mapping
+ * elsewhere cannot leak its tables.
  */
 void cpu_pgdir_free(pagetable_t pgdir)
 {
-    /* L2: only entry 0 (user VA range 0..0x3FFFFFFF) is per-process. Entries
-     * 1..511 hold kernel-shared L1 pointers (the kernel-L2 prealloc copies them
-     * from the boot pgdir into every user pgdir). Walking & freeing those would
-     * corrupt every other process's page tables. Limit the walk to user-half.
-     *
-     * For the L1 pointed at by L2[0]: each L1 entry is either a leaf (2 MiB
-     * megapage, no L0 to free) or points to an L0 table. Free the L0 in the
-     * latter case, then the L1, then the pgdir itself.
-     */
-    pte_t l2_entry = pgdir[0];
+    bool flushed = false;
+    pte_t borrowed = pgdir_borrowed_image_entry(pgdir);
 
-    SV39_POISON_CHECK(&pgdir[0], l2_entry); /* freed twice */
-    if ((l2_entry & PTE_V) && !sv39_is_leaf(l2_entry)) {
+    for (unsigned i = 0; i < (unsigned) (MAXVA >> PXSHIFT(2)); i++) {
+        pte_t l2_entry = pgdir[i];
+
+        SV39_POISON_CHECK(&pgdir[i], l2_entry); /* freed twice */
+        if (pgdir_slot_shared(pgdir, i, borrowed) || !(l2_entry & PTE_V) ||
+            sv39_is_leaf(l2_entry))
+            continue;
+
         pagetable_t l1 = (pagetable_t) PHYS_TO_PTR(PTE2PA(l2_entry));
 
-        /* A hart may still cache translations walked through these tables.
-         * Flush every hart before they are freed: pa hands a page straight on
-         * to its next user, and a stale walk through it then reads that user's
-         * data as page-table entries.
+        /* Flush every hart before freeing: pa hands a page straight on, and
+         * a stale walk would read its next user's data as PTEs.
          */
-        cpu_tlb_flush_complete();
+        if (!flushed) {
+            cpu_tlb_flush_complete();
+            flushed = true;
+        }
         for (int j = 0; j < 512; j++) {
             pte_t l1_entry = l1[j];
 
@@ -245,15 +214,13 @@ void cpu_pgdir_free(pagetable_t pgdir)
     pgtable_retire(pgdir, POISON_PGTABLE_ROOT);
 }
 
-/* cpu_va2pa — look up a VA in a page table, return PA (or 0 if unmapped). */
+/* 0 if unmapped. */
 paddr_t cpu_va2pa(pagetable_t pgdir, uintptr_t va)
 {
     if (va >= MAXVA)
         return 0;
 
-    /* walk() would descend through a superpage leaf as if it were a table; the
-     * leaf lookup stops there and reports its level.
-     */
+    /* Not walk(): the leaf lookup stops at a superpage leaf. */
     int level;
     pte_t e;
     if (!cpu_pte_lookup(pgdir, va, &level, &e))

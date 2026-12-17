@@ -94,7 +94,7 @@ struct _thread_local_storage *thread_tls(struct _thread_local_storage *tls,
                                          size_t stacksize,
                                          size_t guardsize,
                                          uintptr_t esp);
-void kext_lock(void);
+void kext_assert_kcall(void);
 void kext_status(thread_t *thp, int status);
 void system_reboot(int);
 void system_shutdown(void);
@@ -104,12 +104,12 @@ int stack_wait_info(union sigval value,
                     int *ptid,
                     struct _thread_attr *attr);
 int kext_thread_ctl_call(process_t *prp, int tid, int32_t cmd, void *data);
+/* Defined by roottask (servers/roottask/proc/kext-wrappers.c). */
 void memobj_destroyed(path_object_t *obp,
                       paddr_t start,
                       paddr_t end,
                       process_t *prp,
                       void *vaddr);
-int kext_add_trace_event(int ev_class, int ev_code, void *data, int datalen);
 int kext_add_trace_event_iov(int ev_class,
                              int ev_code,
                              iov_t *iovs,

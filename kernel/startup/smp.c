@@ -5,18 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * \brief Implementation of init_system_private().
- *
- * \license Apache 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
- */
-
 #include <startup.h>
 #include <startup-api.h>
 
-/**
- * \brief Initialize SMP structure in the system page.
- */
+/* Clamp the CPU count to -P and add the SMP syspage section if needed. */
 void init_smp(void)
 {
     unsigned num_cpus;

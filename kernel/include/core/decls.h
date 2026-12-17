@@ -160,11 +160,8 @@ int priv_check(process_t *prp, unsigned id);
 int priv_dispatch(process_t *prp, unsigned id, void *arg);
 
 void rdecl kcall_err(thread_t *thp, int err);
-bool rdecl cred_is_root(thread_t *thp);
-bool rdecl cred_may_access(thread_t *thp, process_t *dst);
 
 int rdecl ksched_ok(thread_t *thp, int policy, const struct sched_param *param);
-int kcall_attach(unsigned callnum, ksys_call_t *func);
 void ksys_start(void);
 void sync_mutex_lock(thread_t *act, sync_t *sync, int flags);
 void rdecl thread_specret(thread_t *thp);
@@ -205,7 +202,6 @@ void ksys_start_roottask(void);
 void _smpstart(void);
 void cpu_idle(unsigned cpu);
 bool rdecl idle_settle_deferred(unsigned cpu);
-void __attribute__((noreturn)) idle_run_thread(thread_t *thp);
 thread_t *idle_pick_thread(unsigned cpu);
 #if CONFIG_PROCESSORS_MAX > 1
 /* What a steal scan by one hart last found on each remote queue: the queue's
@@ -267,7 +263,6 @@ int rdecl interrupt_unmask(unsigned level, interrupt_t *itp);
 int rdecl interrupt_unmask_count(unsigned level, interrupt_t *itp, unsigned n);
 int rdecl get_interrupt_level(thread_t *act, unsigned vector);
 
-unsigned(xferiov_pos)(CPU_REGISTERS *regs);
 
 /* The work a stepped transfer has done since it last looked at the clock (see
  * XFER_STEP_*). When the step ends is kept on the thread (xfer_deadline).
@@ -354,14 +349,8 @@ void __attribute__((noreturn)) kernel_exit(void);
 
 void kernel_init(int argc, char *argv[], char *environ[]);
 
-int rdecl cpu_debug_sstep(debug_t *dep, thread_t *thp);
-int rdecl cpu_debug_brkpt(debug_t *dep, breakpoint_t *bpp);
 void rdecl cpu_debug_attach_brkpts(debug_t *dep);
 void rdecl cpu_debug_detach_brkpts(debug_t *dep);
-int rdecl cpu_debug_fault(debug_t *dep,
-                          thread_t *thp,
-                          siginfo_t *info,
-                          unsigned *pflags);
 int rdecl cpu_debug_get_altregs(thread_t *thp, debug_altreg_t *regs);
 int rdecl cpu_debug_set_altregs(thread_t *thp, debug_altreg_t *regs);
 int rdecl cpu_debug_set_perfregs(thread_t *thp, debug_perfreg_t *regs);
@@ -369,34 +358,8 @@ int rdecl cpu_debug_get_perfregs(thread_t *thp, debug_perfreg_t *regs);
 
 void halt(void);
 
-int rdecl synchash_add(path_object_t *obp, paddr_t addr, ksync_t *syp);
-ksync_t *rdecl synchash_lookup(path_object_t *obp, paddr_t addr);
-void rdecl synchash_rem(paddr_t addr,
-                        path_object_t *obp,
-                        paddr_t addr1,
-                        paddr_t addr2,
-                        process_t *prp,
-                        void *vaddr);
 
-uint32_t exe_pt_event_h(ehandler_data_t *,
-                        uint32_t,
-                        uint32_t,
-                        uint32_t,
-                        uint32_t,
-                        uint32_t);
-uint32_t exe_event_h(ehandler_data_t *, uint32_t, uint32_t, uint32_t);
-uint32_t exe_pt_event_h_buff(ehandler_data_t *,
-                             uint32_t,
-                             uint32_t,
-                             uint32_t,
-                             void *,
-                             uint32_t);
-uint32_t exe_event_h_buff(int, ehandler_data_t *, uint32_t, void *, uint32_t);
 int trace_event(uint32_t *);
-void add_ktrace_int_handler_enter(intr_level_t *, interrupt_t *);
-void add_ktrace_int_handler_exit(intr_level_t *, const struct sigevent *);
-void add_ktrace_int_enter(intr_level_t *);
-void add_ktrace_int_exit(intr_level_t *);
 void trace_emit_irq_claim(intr_level_t *, interrupt_t *);
 void trace_emit_ist_dispatch(interrupt_t *, thread_t *);
 void trace_emit_pi_boost(thread_t *, unsigned, unsigned);
@@ -406,9 +369,6 @@ int trace_read_user(thread_t *, const void *, void *, size_t);
 int trace_read_str(thread_t *, const char *, char *, size_t);
 void time_em(uint32_t, uint32_t);
 int trace_flushbuffer(void);
-void destroy_eh(process_t *);
-void add_trace_string(uint32_t header, const char *fmt, ...);
-void add_trace_d1_string(uint32_t header, uint32_t d_1, const char *fmt, ...);
 void add_trace_d2_string(uint32_t header,
                          uint32_t d_1,
                          uint32_t d_2,
@@ -428,11 +388,8 @@ void vth_em_st(thread_t *vthp, uint32_t s);
 void pr_em_create(process_t *prp, pid_t pid);
 void pr_em_destroy(process_t *prp, pid_t pid);
 void pr_em_create_name(process_t *prp);
-void pr_em_destroy_name(process_t *prp);
 void comm_em(thread_t *thp, connect_t *cop, uint32_t id, uint32_t ev);
 void comm_exe_em(connect_t *cop, uint32_t id, uint32_t ev);
-/* comm_em_signal removed — signals eliminated */
-void trace_emit_th_state(thread_t *thp, int state);
 void trace_emit_address(thread_t *thp, unsigned vaddr);
 
 void waitpage_status_get(thread_t *thp, debug_thread_t *dtp);
@@ -1172,7 +1129,6 @@ void fpu_drop_claims(thread_t *thp);
 void cpu_fpu_save(FPU_REGISTERS *fp);
 void cpu_fpu_restore(const FPU_REGISTERS *fp);
 void cpu_invoke_func(thread_t *, uintptr_t);
-void cpu_mutex_adjust(thread_t *);
 void cpu_thread_enter_umode(thread_t *thp);
 
 struct sigevent *hook_trace(void *, interrupt_t *);
@@ -1188,11 +1144,6 @@ int rdecl remote_ipc_notify(thread_t *act,
 /* net_deliver_signal removed — signals eliminated */
 
 unsigned cpu_perfreg_id(void);
-void rdecl cpu_save_perfregs(void *);
-void rdecl cpu_restore_perfregs(void *);
-void rdecl cpu_free_perfregs(thread_t *thp);
-void rdecl cpu_debug_init_perfregs(void);
-/* int  rdecl    cpu_alloc_perfregs(thread_t *thp); */
 
 #undef MMF
 #define MMF(r, f, p, e) MMF_PROTO(r, f, p, e)
@@ -1206,12 +1157,9 @@ void *rdecl pril_next(void *);
 #define pril_next(p) ((void *) (p)->next.pril)
 #endif
 
-void *rdecl pril_next_prio(void *);
 void *rdecl pril_find_insertion(pril_head_t *, unsigned);
 void rdecl pril_add(pril_head_t *, void *);
 void rdecl pril_rem(pril_head_t *, void *);
-void rdecl pril_update_register(pril_head_t *, struct pril_update *);
-void rdecl pril_update_unregister(pril_head_t *, struct pril_update *);
 
 /* Whether kernel call number call is one of the message-passing calls. */
 static inline bool ksys_call_is_msg(int call)

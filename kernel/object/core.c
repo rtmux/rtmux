@@ -63,24 +63,16 @@ void vthread_retire(vthread_t *vthp)
         vthread_finish_retirement(soul);
 }
 
-/* The object allocator for the system. All kernel objects are a fixed size and
- * allocated using this routine. There is a soul list for each type of object.
- * When an object is released we place it back on the soul list where it can be
- * quickly reused by the next allocation for this object type. This is much
- * faster than calling malloc().
- *
- * If objects have a special alignment constraint, we allocate "align" extra,
- * and return an aligned pointer as the object.
+/* Fixed-size kernel objects come from per-type soul lists; a freed object goes
+ * back on its list for reuse. Aligned souls allocate "align" extra and keep the
+ * raw pointer just below the aligned one (SAVED_PTR).
  */
 
 #define ALIGN_PTR(ptr, align) \
     (void **) (((uintptr_t) (ptr) + (align)) & ~((uintptr_t) (align) - 1))
 #define SAVED_PTR(ptr) (*(void **) ((uintptr_t) ptr - sizeof(void *)))
 
-/* Assert object_alloc/object_free are called from a context that may touch the
- * soul freelist: a proc thread, a locked kernel, or an unnested interrupt
- * (uniprocessor only). Debug-only.
- */
+/* Debug: assert the caller may touch the soul freelist. */
 static inline void object_alloc_context_check(void)
 {
 #ifndef NDEBUG
@@ -109,16 +101,9 @@ static inline void object_alloc_context_check(void)
 #endif
 }
 
-/* Shared soul allocator body. See object_alloc / object_alloc_reserved.
- *
- *   reserved_floor : keep (total - used) above this after the pop. Callers pass
- *                    soulp->reserved to protect the realtime reserve, or 0 to
- *                    draw the reserve down.
- *   may_grow       : grow the list from the heap when it cannot satisfy the pop
- *                    without crossing the floor. Realtime delivery passes false
- *                    (the heap layer is unsafe from the fire path).
- *   bypass_limit   : skip the owning process's per-type ceiling (still bills
- *                    lip->cur so object_free stays balanced).
+/* Pop only while more than reserved_floor souls are free; grow from the heap
+ * only if may_grow (unsafe on the fire path). bypass_limit skips the per-type
+ * ceiling but still bills lip->cur so object_free stays balanced.
  */
 static void *object_alloc_common(process_t *prp,
                                  soul_t *soulp,
@@ -143,9 +128,6 @@ static void *object_alloc_common(process_t *prp,
             return NULL;
         }
 
-        /* Non-reserved callers keep the realtime reserve intact: only pop when
-         * strictly more than reserved_floor souls are free, otherwise grow.
-         */
         if ((soulp->total - soulp->used) > reserved_floor &&
             (ptr = soulp->next)) {
             soulp->next = *ptr;
@@ -153,13 +135,10 @@ static void *object_alloc_common(process_t *prp,
             if (lip)
                 ++lip->cur[type];
 
-            /* Track highwater. */
             if (soulp->highwater <= ++soulp->used)
                 soulp->highwater = soulp->used;
 
-            /* Every 100 allocations, promote the observed highwater to the new
-             * minimum retained count.
-             */
+            /* Every 100 allocations the highwater becomes the retained min */
             if (++soulp->counter >= 100) {
                 soulp->newmin = soulp->highwater;
                 soulp->highwater = soulp->min;
@@ -188,16 +167,7 @@ static void *object_alloc_common(process_t *prp,
     return ptr;
 }
 
-/* Allocate a fixed-size kernel object from a soul list.
- *
- * Enforces the owning process's per-type limit, pops a soul (growing the list
- * if empty), tracks highwater statistics, and returns an aligned pointer when
- * the soul list has an alignment constraint. Keeps soulp->reserved souls back
- * for realtime delivery. Parameters:
- *   prp   : owning process for limit accounting (may be NULL)
- *   soulp : soul list to allocate from
- * Return value: pointer to the object, or NULL on limit/allocation failure.
- */
+/* Ordinary allocation: honours prp's limit, keeps soulp->reserved back. */
 void *rdecl object_alloc(process_t *prp, soul_t *soulp)
 {
 #ifdef CONFIG_DEBUG_INJECT
@@ -209,30 +179,17 @@ void *rdecl object_alloc(process_t *prp, soul_t *soulp)
     return object_alloc_common(prp, soulp, soulp->reserved, true, false);
 }
 
-/* Allocate from the realtime reserve, allocation-free.
- *
- * For IRQ/timer SIGEV_NOTIFICATION delivery running from the fire path: draws
- * the reserve down (reserved_floor 0), never grows the heap, and bypasses the
- * per-process ceiling (the source paid for the slot at object_reserve time).
- * Succeeds without dynamic allocation as long as the matching object_reserve
- * grew the pool, which is the allocation-free-delivery guarantee. Parameters:
- *   prp   : owning process for limit accounting (may be NULL)
- *   soulp : soul list to allocate from
- * Return value: pointer to the object, or NULL if the reserve is exhausted.
+/* Fire-path SIGEV_NOTIFICATION delivery: draws the reserve down, never grows
+ * the heap, and skips the ceiling (paid at object_reserve). Cannot fail while a
+ * matching object_reserve is outstanding.
  */
 void *rdecl object_alloc_reserved(process_t *prp, soul_t *soulp)
 {
     return object_alloc_common(prp, soulp, 0, false, true);
 }
 
-/* Grow the reserved floor by one, first ensuring one extra free soul exists.
- *
- * Called at attach/create of a SIGEV_NOTIFICATION IRQ/timer source so a later
- * object_alloc_reserved on the fire path cannot fail. Grows the pool (heap
- * touch is safe here, this is kcall context) until a free soul is available
- * above the current reserve, then claims it. Parameters:
- *   soulp : soul list to reserve capacity in
- * Return value: true on success, false if the heap could not grow the pool.
+/* Raise the reserved floor by one free soul, growing the pool if needed (kcall
+ * context, at SIGEV_NOTIFICATION source attach) so the fire path cannot fail.
  */
 bool rdecl object_reserve(soul_t *soulp)
 {
@@ -250,7 +207,6 @@ bool rdecl object_reserve(soul_t *soulp)
     }
 }
 
-/* Release one reserved-floor slot claimed by object_reserve. */
 void rdecl object_unreserve(soul_t *soulp)
 {
     unsigned long iflags = kspinlock_lock_irqsave(&soul_slock);
@@ -261,7 +217,7 @@ void rdecl object_unreserve(soul_t *soulp)
 }
 
 
-/* What a free takes back of prp's limits; soul_slock held. */
+/* soul_slock held */
 static void limits_uncharge_locked(process_t *prp, soul_t *soulp)
 {
     limits_t *lip = prp ? prp->limits : NULL;
@@ -270,15 +226,8 @@ static void limits_uncharge_locked(process_t *prp, soul_t *soulp)
         crash();
 }
 
-/* Return an object to its soul list.
- *
- * Recovers the unaligned base for aligned souls, updates limit accounting, and
- * either frees the soul back to the heap (when the list is over its minimum or
- * the soul came from the critical pool) or zeroes and re-links it onto the free
- * list for reuse. Parameters:
- *   prp   : owning process for limit accounting (may be NULL)
- *   soulp : soul list the object belongs to
- *   ptr   : object to free
+/* Return the soul to the heap if the list is over its minimum or it came from
+ * the critical pool; else zero it (unless SOUL_NOCLEAR) and relink it.
  */
 static void object_free_track_heap_common(process_t *prp,
                                           soul_t *soulp,
@@ -298,25 +247,13 @@ static void object_free_track_heap_common(process_t *prp,
     if (cache_link_cycles)
         *cache_link_cycles = 0;
 
-    /* used to check to make sure we were in the kernel but now we can't do that
-     * since proc may call these routines in its own context
-     */
-
     if (soulp->align) {
         ptr = SAVED_PTR(ptr);
     }
 
-    /* Serialize accounting and the freelist push under soul_slock. crit_sfree
-     * takes alloc_slock (MEMPART), nested correctly under soul_slock; the
-     * heap-free path never re-enters the soul allocator, so there is no
-     * soul_slock recursion. irqsave to match the alloc path (frees can also run
-     * from trap context).
-     *
-     * One global lock across every soul type is the simplest correct fix. A
-     * surplus soul is returned to the heap after the lock is released, so the
-     * heap scan is not part of this span; a critical-reserve block
-     * (crit_sfree), and a surplus soul freed by a caller that had interrupts
-     * off, still return under it.
+    /* crit_sfree takes alloc_slock (MEMPART), nested under soul_slock; the heap
+     * free never re-enters the soul allocator. irqsave because frees also run
+     * from trap context.
      */
     iflags = kspinlock_lock_irqsave(&soul_slock);
 
@@ -327,17 +264,13 @@ static void object_free_track_heap_common(process_t *prp,
                  (soulp != &thread_souls ||
                   TYPE_MASK(((thread_t *) ptr)->type) == TYPE_THREAD);
 
-    /* Never shrink the pool below the realtime reserve. Returning this soul to
-     * the heap drops total by one; only do so while (total - used) stays above
-     * reserved, so object_alloc_reserved keeps a free soul to draw from. used
-     * is already decremented, so the post-return free count is total-1-used.
+    /* Never shrink below the realtime reserve: after a heap return the free
+     * count is total - 1 - used (used already decremented).
      */
     if (!(soulp->flags & SOUL_NOFREE) &&
         (soulp->total - 1 - soulp->used) >= soulp->reserved) {
 #ifdef CONFIG_DEBUG_POISON_FREE
-        /* Counted out as for a heap return; the heap gets it back only once it
-         * leaves the quarantine.
-         */
+        /* Counted out now; the heap gets it when it leaves quarantine */
         if (soulp == &thread_souls) {
             --soulp->total;
             bool evicted = poison_free_soul(ptr, soulp->size + soulp->align);
@@ -348,15 +281,11 @@ static void object_free_track_heap_common(process_t *prp,
             return;
         }
 #endif
-        /* Do we have too many souls on this list? */
         if ((soulp->total > soulp->newmin)) {
-            /* Yes. Free the soul back to the system, counted out of the pool
-             * here and handed to the heap once soul_slock is released: the
-             * heap's free-list walk is the unbounded part, and it must not run
-             * inside this interrupt-off span. The block is on no list, so
-             * nothing can reach it meanwhile. A caller that had interrupts off
-             * (a trap) keeps the return under the lock: the heap's plain lock
-             * would switch them on at its outermost release.
+            /* The heap's unbounded free-list walk runs after soul_slock is
+             * released (the block is on no list meanwhile). A caller with
+             * interrupts already off frees under the lock: the heap's plain
+             * lock would re-enable them at its outermost release.
              */
             --soulp->total;
             if (!iflags)
@@ -368,7 +297,6 @@ static void object_free_track_heap_common(process_t *prp,
                 *heap_returned = true;
             return;
         }
-        /* Was it a critical allocation? */
         if (crit_sfree(ptr, soulp->size + soulp->align)) {
             --soulp->total;
             kspinlock_unlock_irqrestore(&soul_slock, iflags);
@@ -377,7 +305,6 @@ static void object_free_track_heap_common(process_t *prp,
             return;
         }
     }
-    /* Nope. Return this soul to the list. */
     if (cache_clear_cycles || cache_link_cycles) {
         if (skip_clear) {
             t0 = t1 = cpu_clock_ticks();
@@ -426,9 +353,7 @@ void rdecl object_free(process_t *prp, soul_t *soulp, void *ptr)
     object_free_track_heap(prp, soulp, ptr, NULL);
 }
 
-/* Take back what object_free would take back of prp's limits, for a soul that
- * is freed later with no process (a free deferred past the process).
- */
+/* object_free's limit uncharge, for a soul later freed with no process. */
 void rdecl object_uncharge(process_t *prp, soul_t *soulp)
 {
     unsigned long iflags = kspinlock_lock_irqsave(&soul_slock);
@@ -439,30 +364,17 @@ void rdecl object_uncharge(process_t *prp, soul_t *soulp)
 
 
 
-/* Grow a soul list by allocating new souls from the heap.
- *
- * On first growth, seeds the list with the configured minimum count. Honours
- * the per-CPU critical-allocation override when sizing the backing allocation.
- * Parameters:
- *   soulp : soul list to grow
- * Return value: true if a soul was added to the free list, false on allocation
- *               failure. Success only means the list was grown: another CPU may
- *               pop the new soul before this caller retries, which is why no
- *               pointer is handed back.
+/* Add one heap soul to the free list (seeding to min on first growth). True
+ * means only that the list grew: another CPU may pop the soul first, so no
+ * pointer is returned.
  */
 bool rdecl object_grow(soul_t *soulp)
 {
     void **ptr;
     unsigned num;
 
-    /* used to check to make sure we were in the kernel but now we can't do that
-     * since proc may call these routines in its own context
-     */
-
-    /* First growth seeds the list to its configured minimum. Decide and record
-     * the seed under soul_slock so two CPUs cannot both seed, then run the
-     * recursive seeding growths with the lock released: the recursion and the
-     * _scalloc below must not hold soul_slock.
+    /* Record the seed under soul_slock so only one CPU seeds; the recursive
+     * growths and _scalloc run without it.
      */
     {
         unsigned long iflags = kspinlock_lock_irqsave(&soul_slock);
@@ -472,9 +384,8 @@ bool rdecl object_grow(soul_t *soulp)
             soulp->newmin = soulp->min;
         kspinlock_unlock_irqrestore(&soul_slock, iflags);
 
-        /* min - 1 recursive growths; the caller's own growth below makes up the
-         * min'th. Counting down to 1 rather than pre-decrementing keeps a soul
-         * declared with min 0 from wrapping the unsigned counter.
+        /* min - 1 growths plus this one; counting down to 1 keeps min 0 from
+         * wrapping.
          */
         if (seed) {
             for (num = soulp->min; num > 1; num--) {
@@ -483,11 +394,7 @@ bool rdecl object_grow(soul_t *soulp)
         }
     }
 
-    /* Per-CPU override expresses call-time critical-allocation intent.
-     * NONCRITICAL forces "not critical" regardless of soul flags; CRITICAL
-     * forces "critical"; NONE falls back to the soul's own SOUL_CRITICAL bit.
-     * See kernel/include/lock.h.
-     */
+    /* The per-CPU override beats SOUL_CRITICAL (kernel/include/lock.h) */
     {
         uint8_t override = pcpu_array[get_cpunum()].pc_soul_alloc_override;
         bool critical = (soulp->flags & SOUL_CRITICAL) != 0;
@@ -515,26 +422,4 @@ bool rdecl object_grow(soul_t *soulp)
     }
 
     return true;
-}
-
-
-
-/* Reserve extra per-object data at the end of a soul.
- *
- * Grows the soul size by "size" bytes (after rounding the current size up for
- * alignment) and returns the offset of the reserved region. Must be called
- * before any soul of this type is allocated. Parameters:
- *   soulp : soul list to extend
- *   size  : number of extra bytes to reserve
- * Return value: byte offset of the reserved region within the soul.
- */
-unsigned rdecl object_register_data(soul_t *soulp, size_t size)
-{
-    unsigned r;
-
-    CRASHCHECK(soulp->next);
-
-    r = (unsigned) ROUNDUP(soulp->size, sizeof(uint64_t));
-    soulp->size = (uint32_t) (r + size);
-    return r;
 }

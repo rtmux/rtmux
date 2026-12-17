@@ -4,16 +4,9 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * Read-only Sv39 leaf lookup and leaf address arithmetic.
- *
- * A leaf PTE can sit at any of the three levels: L0 maps 4 KiB, L1 maps 2 MiB,
- * and L2 maps 1 GiB. The physical address of a VA is the leaf's base plus the
- * VA's offset within that leaf, so the offset mask depends on the level the
- * walk stopped at. Kept header-only so the host unit test runs the same walk
- * and arithmetic the kernel does.
- *
- * The walkers read a table through PA_TO_VA(pa), the kernel's direct map from
- * cpu-paging.h; a host test defines its own before including this header.
+ * Sv39 walks and leaf arithmetic (L0 4 KiB, L1 2 MiB, L2 1 GiB), header-only so
+ * the host unit test runs the kernel's own code. Tables are read through
+ * PA_TO_VA; a host test defines its own.
  */
 
 #ifndef _RISCV_SV39_LOOKUP_H
@@ -25,10 +18,8 @@
 #include <cpu-paging.h>
 #include "pte-op.h"
 
-/* CONFIG_DEBUG_POISON_FREE fills a freed page table with PTE_POISON
- * (kernel/debug/poison-free.c); every walker checks each entry it reads, so a
- * walk through a freed table crashes naming the entry instead of following it.
- * A host test defines SV39_POISON_CHECKS and its own sv39_poison_hit.
+/* CONFIG_DEBUG_POISON_FREE fills a freed table with PTE_POISON; every walker
+ * checks each entry, so a walk through a freed table crashes naming it.
  */
 #define PTE_POISON 0x6b6b6b6b6b6b6b6bUL
 #if defined(CONFIG_DEBUG_POISON_FREE) && defined(KERNEL_INTERNAL)
@@ -45,36 +36,24 @@ void __attribute__((noreturn)) sv39_poison_hit(const pte_t *slot);
 #define SV39_POISON_CHECK(slot, e) ((void) 0)
 #endif
 
-/* sv39_leaf_size — bytes mapped by a leaf PTE at level (0, 1 or 2). */
 static inline uint64_t sv39_leaf_size(int level)
 {
     return (uint64_t) 1 << PXSHIFT(level);
 }
 
-/* sv39_is_leaf — whether e, a valid entry, is a leaf (any of R/W/X) rather
- * than a pointer to the next table.
- */
 static inline int sv39_is_leaf(pte_t e)
 {
     return (e & (PTE_R | PTE_W | PTE_X)) != 0;
 }
 
-/* sv39_leaf_ok — whether e, a valid entry with R/W/X at level, is a leaf the
- * hardware translates through. W without R is reserved, and a superpage whose
- * PPN is not aligned to its size is misaligned; the hardware faults on both.
- */
+/* The hardware faults on W without R and on a misaligned superpage PPN. */
 static inline int sv39_leaf_ok(pte_t e, int level)
 {
     return (e & (PTE_R | PTE_W)) != PTE_W &&
            !(PTE2PA(e) & (sv39_leaf_size(level) - 1));
 }
 
-/* sv39_leaf_paddr — physical address of va under leaf PTE value pte at level.
- *
- * The leaf's base supplies the bits above the leaf size and the VA the bits
- * below it; pte must be a leaf sv39_lookup_leaf accepted at level. When lenp is
- * non-NULL it receives the bytes from va to the end of the leaf.
- */
+/* PA of va under leaf pte at level; *lenp gets the bytes to the leaf's end. */
 static inline uint64_t sv39_leaf_paddr(pte_t pte,
                                        int level,
                                        uintptr_t va,
@@ -88,16 +67,9 @@ static inline uint64_t sv39_leaf_paddr(pte_t pte,
     return PTE2PA(pte) | off;
 }
 
-/* sv39_lookup_leaf — read-only walk of pgdir for va.
- *
- * Returns a pointer to the valid leaf PTE that maps va, or NULL if va is not
- * mapped or the leaf is one the hardware would fault on. When levelp is
- * non-NULL and a leaf is found, *levelp receives the level that leaf sits at: 2
- * for a 1 GiB page, 1 for 2 MiB, 0 for 4 KiB. When ep is non-NULL it receives
- * the entry's value as the walk read and checked it.
- *
- * The entry can change once the walk returns, so a caller that acts on it uses
- * *ep rather than reading the returned pointer again.
+/* Read-only walk: the leaf mapping va, or NULL if none or one the hardware
+ * faults on; *levelp and *ep get its level and value. The entry can change
+ * after the walk, so act on *ep, not a reread.
  */
 static inline pte_t *sv39_lookup_leaf(pagetable_t pgdir,
                                       uintptr_t va,
@@ -125,31 +97,19 @@ static inline pte_t *sv39_lookup_leaf(pagetable_t pgdir,
     return NULL;
 }
 
-/* sv39_is_mark — whether e is an invalid entry carrying the PTE_SW_BUS mark
- * (pages past the end of their object: SIGBUS).
- */
+/* An invalid entry marked PTE_SW_BUS: past the end of its object (SIGBUS). */
 static inline int sv39_is_mark(pte_t e)
 {
     return (e & (PTE_V | PTE_SW_BUS)) == PTE_SW_BUS;
 }
 
-/* sv39_alloc_fn — returns the PTE value that links a new, zeroed table (valid
- * bit, the table's PPN and any caller flags), or 0 when none can be had.
- */
+/* The PTE linking a new zeroed table, or 0 when none can be had. */
 typedef pte_t (*sv39_alloc_fn)(void);
 
-/* sv39_walk_to — walk pgdir down to the entry at level target (1 or 0) for va.
- *
- * Returns a pointer to that entry, which may itself be invalid, or NULL with
- * *errp (when non-NULL) set. A missing interior table is created through alloc
- * when it is non-NULL, otherwise the walk ends with ENOENT. A table created
- * under an invalid entry that carries the PTE_SW_BUS mark (a whole 2 MiB past
- * the end of its object) starts with every entry marked, so splitting the mark
- * keeps it on the pages the caller does not change. A superpage leaf above
- * target already covers va, and its PPN names mapped memory, not a table, so
- * the walk stops there instead of descending, with EEXIST whether or not alloc
- * is set, so a caller that unmaps or re-protects tells a covering superpage
- * apart from a missing table (ENOENT). ENOMEM when alloc returns 0.
+/* The (possibly invalid) entry at level target (1 or 0) for va, or NULL with
+ * *errp: ENOENT for a missing table with no alloc, ENOMEM when alloc fails,
+ * EEXIST at a covering superpage. A table created under a PTE_SW_BUS mark
+ * starts fully marked, so splitting keeps the mark on untouched pages.
  */
 static inline pte_t *sv39_walk_to(pagetable_t pgdir,
                                   uintptr_t va,
@@ -200,7 +160,6 @@ static inline pte_t *sv39_walk_to(pagetable_t pgdir,
     return slot;
 }
 
-/* sv39_walk_slot — sv39_walk_to the level-zero slot for va. */
 static inline pte_t *sv39_walk_slot(pagetable_t pgdir,
                                     uintptr_t va,
                                     sv39_alloc_fn alloc,
@@ -209,29 +168,18 @@ static inline pte_t *sv39_walk_slot(pagetable_t pgdir,
     return sv39_walk_to(pgdir, va, 0, alloc, errp);
 }
 
-/* sv39_manip_pages — apply op to the 4 KiB pages in pgdir that start between
- * *startp and end, end excluded when it is page aligned.
+/* Apply op to the 4 KiB pages starting in [*startp, end). MAP, PREALLOC and BAD
+ * create tables (ENOMEM; EEXIST over a superpage); UNMAP and PROT skip a
+ * missing table but report EEXIST, as neither can act on part of a superpage.
+ * PROT keeps the PPN and attribute bits and replaces bits 0..9. BAD writes the
+ * PTE_SW_BUS mark (a whole empty 2 MiB region at level one); UNMAP clears it at
+ * either level, splitting a level-one mark covered in part, as SPLITMARK alone
+ * does; PROT leaves it.
  *
- * The one loop behind cpu_pte_manipulate, header-only so the host test runs the
- * kernel's own error mapping. MAP and PREALLOC create tables through alloc and
- * report what sv39_walk_slot did: ENOMEM, or EEXIST over a superpage. UNMAP and
- * PROT never create a table: a missing one holds nothing to change, so it is
- * skipped, but EEXIST over a superpage is reported, since neither can act on
- * part of one. PROT keeps the PPN and the attribute bits above it (Svpbmt,
- * Svnapot) and replaces bits 0..9 with bits. BAD creates tables like MAP and
- * writes the invalid PTE_SW_BUS mark over whatever each slot held, or, for a
- * whole empty 2 MiB region, into its level-one slot; UNMAP clears the mark at
- * either level (splitting a level-one mark it covers in part), and PROT leaves
- * it as it is. SPLITMARK only splits a level-one mark covered in part, as an
- * UNMAP of the range would.
- *
- * Progress is kept in the caller's variables after each level-zero table run or
- * level-one mark: *startp is the first page not done and, for MAP, *paddrp the
- * frame it gets, so on an error they name what was done and a caller can undo
- * [first, *startp) or resume. Once a PTE has been written, *changedp has
- * SV39_CHANGED_VALID or'ed in if it held a valid translation (a hart may cache
- * the old one), or SV39_CHANGED_FILLED if a MAP made an invalid one valid; the
- * caller starts it at 0.
+ * *startp (and *paddrp for MAP) track progress, so on error a caller can undo
+ * [first, *startp). *changedp gets SV39_CHANGED_VALID when a valid translation
+ * was replaced (a hart may cache it), SV39_CHANGED_FILLED when a MAP filled an
+ * invalid one.
  */
 #define SV39_CHANGED_VALID 1
 #define SV39_CHANGED_FILLED 2
@@ -251,14 +199,11 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
     uintptr_t va = va0;
     /* va >= va0: a step past the top of the address space wraps to 0. */
     while (va < end && va >= va0) {
-        /* A whole 2 MiB region: every page of it starts below end, whether end
-         * is one past the range or its last byte.
-         */
+        /* Whole whether end is one past the range or its last byte. */
         int whole = !(va & (mib2 - 1)) && end - va > mib2 - PGSIZE;
         int err = 0;
         pte_t *pte;
 
-        /* SPLITMARK: only a mark covered in part is split; nothing else. */
         if (op == PTE_OP_SPLITMARK) {
             pte_t *l1 = sv39_walk_to(pgdir, va, 1, NULL, NULL);
 
@@ -270,11 +215,7 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
             continue;
         }
 
-        /* BAD over a whole empty 2 MiB region: one mark in its level-one
-         * slot, and no level-zero table, so marking costs at most one table
-         * per 2 MiB (the partial regions at the ends). An invalid entry
-         * rewritten needs no TLB flush.
-         */
+        /* BAD over a whole empty 2 MiB region: one level-one mark, no table. */
         if (op == PTE_OP_BAD && whole) {
             pte = sv39_walk_to(pgdir, va, 1, alloc, &err);
             if (!pte)
@@ -287,11 +228,8 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
             }
             if (sv39_is_leaf(*pte))
                 return EEXIST;
-            /* A table is there: mark its entries below. */
         } else if (op == PTE_OP_BAD) {
-            /* Part of a region its level-one mark covers already: nothing to
-             * split, since the pages are marked.
-             */
+            /* Already covered by a level-one mark. */
             pte = sv39_walk_to(pgdir, va, 1, NULL, NULL);
             if (pte && sv39_is_mark(*pte)) {
                 va = (va | (mib2 - 1)) + 1;
@@ -301,11 +239,8 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
         }
         pte = sv39_walk_slot(pgdir, va, create ? alloc : NULL, &err);
         if (!pte && err == ENOENT && op == PTE_OP_UNMAP) {
-            /* No table, but a level-one mark may cover va: an unmap clears
-             * it, whole when the range covers its region, else by splitting
-             * it into a table of marks. With no table to be had the mark
-             * stays and the unmap fails (ENOMEM) here, so the rest of its
-             * region still faults SIGBUS.
+            /* A level-one mark: clear it whole, or split it into a table of
+             * marks (ENOMEM leaves it, so the region still faults SIGBUS).
              */
             pte_t *l1 = sv39_walk_to(pgdir, va, 1, NULL, NULL);
 
@@ -323,7 +258,6 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
         }
         if (!pte && (create || err == EEXIST))
             return err;
-        /* The remaining slots in this level-zero table are contiguous. */
         size_t pages = (end - va - 1) / PGSIZE + 1;
         size_t slots = PXMASK + 1 - PX(0, va);
         if (pages > slots)
@@ -339,10 +273,8 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
                     if (!(bits & PTE_SW_TRK)) {
                         pte[i] = new;
                     } else {
-                        /* A tracked page mapped again keeps its record. The
-                         * fault handler may set PTE_D meanwhile, so the entry
-                         * is replaced by a compare-and-swap that carries the
-                         * bit as it stands.
+                        /* A tracked page mapped again keeps its PTE_D, which
+                         * the fault handler may set meanwhile: CAS.
                          */
                         do {
                             new = PA2PTE(*paddrp) | bits;
@@ -353,24 +285,19 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
                             __ATOMIC_RELAXED));
                     }
                     *paddrp += PGSIZE;
-                    /* The same entry again changes nothing a hart holds. */
                     *changedp |= !(old & PTE_V)  ? SV39_CHANGED_FILLED
                                  : old != new ? SV39_CHANGED_VALID
                                                  : 0;
                     continue;
                 } else if (op == PTE_OP_BAD || op == PTE_OP_UNMAP) {
-                    /* Rewriting an invalid entry needs no TLB flush: no
-                     * hart can hold a translation for it.
-                     */
+                    /* An invalid entry rewritten needs no TLB flush. */
                     pte_t old = pte[i];
 
                     pte[i] = op == PTE_OP_BAD ? PTE_SW_BUS : 0;
                     if (!(old & PTE_V))
                         continue;
                 } else if (pte[i] & PTE_V) {
-                    /* A tracked entry keeps the dirty bit it has when the new
-                     * value goes in: the fault handler may set it meanwhile.
-                     */
+                    /* A tracked entry keeps PTE_D, set concurrently: CAS. */
                     pte_t cur = __atomic_load_n(&pte[i], __ATOMIC_RELAXED);
 
                     if (bits & PTE_SW_TRK) {
@@ -394,10 +321,9 @@ static inline int sv39_manip_pages(pagetable_t pgdir,
     return 0;
 }
 
-/* Zeroed tables taken before a manipulation's lock, for its walk to install
- * under it (cpu_pte_reserve_fill, cpu_pte_reserve_use). A manipulation covers
- * at most one 2 MiB region (PTE_OP_PREEMPT), which needs at most a level-one
- * and a level-zero table.
+/* Tables taken before a manipulation's lock for its walk to install. One
+ * covers at most one 2 MiB region (PTE_OP_PREEMPT): a level-one and a
+ * level-zero table.
  */
 #define PTE_RESERVE_MAX 2
 struct pte_reserve {
@@ -405,16 +331,9 @@ struct pte_reserve {
     unsigned n;
 };
 
-/* sv39_tables_needed — at most how many tables sv39_manip_pages would create
- * through alloc for op over the pages that start between start and end, as the
- * tables stand now: a level-one table for each 1 GiB region with none, and a
- * level-zero table for each 2 MiB region with none, except where BAD marks a
- * whole empty region at level one, or where UNMAP only clears a level-one mark
- * that covers its region whole. UNMAP and SPLITMARK need one only to split a
- * mark they cover in part; PROT never needs one. A caller that hands alloc this many
- * tables, reserved beforehand, never sees it fail. An overestimate is
- * harmless. BAD over part of a region its level-one mark covers creates
- * nothing, as the walk skips it.
+/* An upper bound on the tables sv39_manip_pages would create for op over
+ * [start, end) as the tables stand: reserving this many means alloc never
+ * fails. UNMAP and SPLITMARK need one only to split a mark covered in part.
  */
 static inline unsigned sv39_tables_needed(pagetable_t pgdir,
                                           enum pte_op op,
@@ -454,10 +373,8 @@ static inline unsigned sv39_tables_needed(pagetable_t pgdir,
     return n;
 }
 
-/* sv39_track_slot — the level-0 entry for va if it is a tracked page: valid,
- * user, and marked PTE_SW_TRK, with any of R/W/X (a PROT_NONE page is the same
- * entry with none, which the hardware faults on and which still holds the dirty
- * bit its stores left). NULL for a hole, a superpage or anything else.
+/* The level-0 entry for va if valid, user and PTE_SW_TRK (any R/W/X: a
+ * PROT_NONE page still holds its dirty bit), else NULL.
  */
 static inline pte_t *sv39_track_slot(pagetable_t pgdir, uintptr_t va, pte_t *ep)
 {
@@ -475,7 +392,7 @@ static inline pte_t *sv39_track_slot(pagetable_t pgdir, uintptr_t va, pte_t *ep)
     return pte;
 }
 
-/* sv39_peek_pages — as sv39_clean_pages, and leave the entries alone. */
+/* As sv39_clean_pages, leaving the entries alone. */
 static inline void sv39_peek_pages(pagetable_t pgdir,
                                    uintptr_t start,
                                    uintptr_t end,
@@ -491,10 +408,8 @@ static inline void sv39_peek_pages(pagetable_t pgdir,
     }
 }
 
-/* sv39_clean_pages — clear PTE_D of the tracked leaves of [start, end) and set,
- * in *dirtyp, bit n for the page start + n * PGSIZE that had it set. The range
- * is at most 64 pages, the width of the map. Returns 1 if an entry was changed,
- * so that a hart may hold the old one and needs a flush, else 0.
+/* Clear PTE_D of the tracked leaves of [start, end) (at most 64 pages), setting
+ * bit n of *dirtyp for page n that had it. Returns 1 if a flush is needed.
  */
 static inline int sv39_clean_pages(pagetable_t pgdir,
                                    uintptr_t start,
@@ -517,10 +432,7 @@ static inline int sv39_clean_pages(pagetable_t pgdir,
     return changed;
 }
 
-/* sv39_harvest_pages — remove the tracked leaves of [start, end) and set, in
- * *dirtyp, bit n for the page start + n * PGSIZE whose entry had PTE_D set when
- * it was taken out. Returns 1 if an entry was removed.
- */
+/* Remove the tracked leaves of [start, end), recording PTE_D as clean_pages. */
 static inline int sv39_harvest_pages(pagetable_t pgdir,
                                      uintptr_t start,
                                      uintptr_t end,
@@ -543,11 +455,7 @@ static inline int sv39_harvest_pages(pagetable_t pgdir,
     return changed;
 }
 
-/* sv39_past_end — whether va lies on a page marked PTE_SW_BUS: part of a
- * mapping, but past the end of the object it maps. The mark sits in the first
- * invalid entry of the walk, at level zero or, for a whole 2 MiB region, at
- * level one; a superpage or an unmarked invalid entry says no.
- */
+/* Whether va's walk ends at a PTE_SW_BUS mark (level zero or one). */
 static inline int sv39_past_end(pagetable_t pgdir, uintptr_t va)
 {
     for (int level = 2; level >= 0; level--) {
@@ -563,7 +471,6 @@ static inline int sv39_past_end(pagetable_t pgdir, uintptr_t va)
     return 0;
 }
 
-/* Kernel entry point for sv39_lookup_leaf (arch/riscv/cpu-pte.c). */
 pte_t *cpu_pte_lookup(pagetable_t pgdir,
                       uintptr_t vaddr,
                       int *levelp,

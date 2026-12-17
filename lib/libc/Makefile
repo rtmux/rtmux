@@ -26,7 +26,7 @@ STRING_SRCS = memcpy.c memmove.c memset.c memcmp.c memchr.c memccpy.c \
               strcmp.c strcpy.c strncpy.c strcat.c strncat.c \
               strchr.c strrchr.c strlen.c strncmp.c strdup.c \
               strstr.c \
-              strspn.c strcspn.c strpbrk.c \
+              strspn.c strpbrk.c \
               strcasecmp.c strtok.c
 
 STDLIB_SRCS = strtol.c strtoul.c strtoll.c strtoull.c \
@@ -163,7 +163,7 @@ endif
 STDIO_SRCS = findfp.c stdio.c flags.c makebuf.c wsetup.c refill.c \
              fvwrite.c wbuf.c rget.c \
              fopen.c fclose.c fread.c fwrite.c fgets.c fflush.c \
-             fgetc.c fputc.c fputs.c puts.c getc.c getchar.c putc.c putchar.c \
+             fgetc.c fputs.c puts.c getchar.c putc.c putchar.c \
              flockfile.c \
              ungetc.c fileno.c feof.c ferror.c clearerr.c \
              fdopen.c ftell.c fseek.c setvbuf.c perror.c \

@@ -122,17 +122,12 @@ int proc_msg_resource(ioserv_context_t *ctp, void *vmsg)
             case RLIMIT_DATA:
             case RLIMIT_NTHR:
             case RLIMIT_NPROC:
-            case RLIMIT_CPU: {
-                unsigned long s =
-                    qinfo_rl.rlimit_vals_soft[msg->getlimit.i.resource[0]];
-                unsigned long h =
-                    qinfo_rl.rlimit_vals_hard[msg->getlimit.i.resource[0]];
+            case RLIMIT_CPU:
                 msg->getlimit.o[0].rlim_cur =
-                    (s == RLIM_INFINITY) ? RLIM_INFINITY : s;
+                    qinfo_rl.rlimit_vals_soft[msg->getlimit.i.resource[0]];
                 msg->getlimit.o[0].rlim_max =
-                    (h == RLIM_INFINITY) ? RLIM_INFINITY : h;
+                    qinfo_rl.rlimit_vals_hard[msg->getlimit.i.resource[0]];
                 break;
-            }
             case RLIMIT_FSIZE:
             case RLIMIT_MEMLOCK:
                 msg->getlimit.o[0].rlim_cur =

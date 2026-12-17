@@ -4,12 +4,9 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * Startup registration kernel extension roottask invokes once at boot.
- *
- * The kernel cannot legally fetch from proc-service callbacks in roottask text
- * (PTE_U=1), so proc_hooks keeps pointing at the kernel-resident table wired in
- * init_vm_ops(). The registration only imports scalar state that the kernel
- * needs.
+ * Startup registration from roottask. The kernel cannot fetch from roottask
+ * text (PTE_U=1), so proc_hooks stays the kernel table from init_vm_ops(); only
+ * scalar state is imported.
  */
 
 #include <core/globals.h>
@@ -17,11 +14,7 @@
 extern void **roottask_stack_cache;
 extern size_t roottask_stack_size;
 
-/* kext_register_proc_hooks — absorb roottask's startup proc-hook registration.
- *
- * Wires proc_hooks->proc_stack_code. Parameters:
- *   data : const proc_hooks_t * supplied by roottask (may be NULL)
- */
+/* Import proc_stack_code from roottask's proc_hooks_t (may be NULL). */
 void kext_register_proc_hooks(void *data)
 {
     thread_t *act = get_active_thread(get_cpunum());
@@ -38,13 +31,9 @@ struct kcall_args_register_pool_stack {
     size_t size;
 };
 
-/* kext_register_pool_stack — push a roottask-owned stack page onto the
- * kernel-resident roottask_stack_cache free list.
- *
- * The running satp is roottask's and SUM is on, so linking through the first
- * word of the user-VA page is legal from S-mode. No new privilege is granted;
- * only memory roottask already owns is touched. Parameters:
- *   data : pointer to a struct kcall_args_register_pool_stack (vaddr + size)
+/* Push a roottask-owned stack page onto roottask_stack_cache. satp is
+ * roottask's and SUM is on, so linking through the page's first word is legal
+ * and touches only memory roottask owns.
  */
 void kext_register_pool_stack(void *data)
 {
@@ -58,14 +47,9 @@ void kext_register_pool_stack(void *data)
         return;
     }
 
-    /* roottask_stack_slock protects free-list push against concurrent
-     * roottask_stack_alloc/free/purge operations in lifecycle.c.
-     */
     kspinlock_lock(&roottask_stack_slock);
 
-    /* First registration sets the cache size; later pushes must match because
-     * roottask_stack_alloc keys cache hits on size equality.
-     */
+    /* roottask_stack_alloc keys cache hits on size equality. */
     if (roottask_stack_size == 0)
         roottask_stack_size = kap->size;
     else if (roottask_stack_size != kap->size) {

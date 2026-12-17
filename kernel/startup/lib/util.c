@@ -5,21 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * \brief Various utility routines.
- *
- * \license Apache 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
- */
-
 #include <startup.h>
 #include <startup-api.h>
 
-/**
- * \brief Convert a string to a number.
- *
- * \note This function, in addition to straight numeric massaging,
- *        accepts suffixes (like 'K' or 'G') to scale the quantity.
- */
+/* Parse a number with an optional K, M or G scale suffix. */
 paddr_t getsize(char *str, char **dst)
 {
     unsigned shift = 0;

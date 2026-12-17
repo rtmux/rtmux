@@ -8,8 +8,6 @@
 #include <stdio.h>
 #include "local.h"
 
-#undef putc
-
 int putc(int c, FILE *fp)
 {
     int r;
@@ -19,3 +17,6 @@ int putc(int c, FILE *fp)
     FUNLOCKFILE(fp);
     return r;
 }
+
+/* putc() is not a macro here, so fputc() is putc() itself. */
+int fputc(int c, FILE *fp) __attribute__((alias("putc")));

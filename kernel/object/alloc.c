@@ -21,27 +21,12 @@ struct free_entry {
     size_t size;
 };
 
-/* The kernel maintains two free lists, both protected by alloc_slock:
- *   - ksys_free_list:  regular allocations.
- *   - ksys_crit_list:  pre-reserved critical pool used as a last-resort
- *                     fall-back when the main list runs out (governed
- *                     by "alloc_critical").  We always start on the
- *                     regular list and bump up to the critical list
- *                     only when alloc() fails there.  Memory freed from
- *                     the critical region (detected by IS_CRIT() —
- *                     the region was carved as one contiguous blob at
- *                     init time, so any pointer in [crit_start,crit_end]
- *                     came from the critical list) goes back to it
- *                     directly, preventing a slow leak of critical
- *                     memory into the main list.
- *
- * One-list-per-CPU was rejected for the usual coalescing reason: a chunk freed
- * onto a different list than it was allocated from creates holes that can never
- * be merged back.
- *
- * The kernel allocator is single-heap (modulo the critical sub-list): U-mode
- * roottask runs its own libc malloc with its own arena, and the kernel never
- * allocates "on behalf of roottask".
+/* Two free lists, both under alloc_slock: ksys_free_list for regular
+ * allocations and ksys_crit_list, a contiguous reserve used only when the main
+ * list fails and alloc_critical is set. A pointer in [crit_start, crit_end]
+ * (IS_CRIT) is freed back to the critical list so the reserve never leaks into
+ * the main list. Not per-CPU: a chunk freed onto a different list than its
+ * origin could never coalesce back.
  */
 
 struct free_entry *ksys_free_list;
@@ -59,33 +44,18 @@ static inline size_t heap_block(size_t n)
                                           : ALIGN(n);
 }
 
-/* Add d (modular: a release adds its negation) to the bytes held in heap
- * blocks, /sys/kstats kheap.used_bytes (kheap_used_bytes below). Called with
- * alloc_slock held, in the same critical section as the free-list change it
- * accounts, so the count is exact at every point of that lock's order: a block
- * freed is no longer counted when another hart can take it again.
+/* Add d (modular) to kheap_used_bytes. Called under alloc_slock in the same
+ * critical section as the free-list change, so a freed block is uncounted
+ * before another hart can take it.
  */
 #ifndef kheap_held_locked
 #define kheap_held_locked(d) \
     atomic_fetch_add_explicit(&kheap_used_bytes, (d), memory_order_relaxed)
 #endif
 
-/* _sreallocfunc — the heart of the kernel allocator.
- *
- * Heap choice is an explicit caller-supplied argument: HEAP_KER for the regular
- * kernel free list, HEAP_KER_CRIT to start directly on the critical sub-list.
- * alloc_slock — a leaf kspinlock under LOCK_CLASS_MEMPART — guards both lists;
- * it is dropped across the alloc() callback (vm_ops->mmap is far too long to
- * hold under a spinlock) and re-taken on return. Every exit path drops the
- * lock.
- *
- * Parameters:
- *   data     : existing allocation for realloc/free, or NULL for a fresh malloc
- *   old_size : size of the existing allocation (0 for a fresh malloc)
- *   new_size : requested new size (0 to free)
- *   alloc    : callback that obtains more memory from VM
- *   heap     : which free list to start on (HEAP_KER or HEAP_KER_CRIT)
- * Return value: pointer to the (re)allocated block, or NULL.
+/* Malloc (data NULL), realloc, or free (new_size 0) on the list heap selects.
+ * alloc_slock (leaf, LOCK_CLASS_MEMPART) is dropped across the alloc()
+ * callback, since vm_ops->mmap is too long to run under a spinlock.
  */
 void *_sreallocfunc(void *data,
                     size_t old_size,
@@ -108,12 +78,8 @@ void *_sreallocfunc(void *data,
 
     add = 0;
 
-    /* Map heap_choice to the heap tier:
-     *   heap_tier = 1: kernel main heap
-     *   heap_tier = 2: kernel critical heap
-     * The IS_CRIT(data) check below may bump tier 1 to 2 when freeing a pointer
-     * that originated from the critical region; the alloc-failed fallback may
-     * also bump 1 to 2 via "goto addmem".
+    /* Tier 1 is the main list, 2 the critical one; IS_CRIT(data) and the
+     * alloc-failed fallback both bump 1 to 2.
      */
     heap_tier = (heap == HEAP_KER_CRIT) ? 2 : 1;
 addmem:
@@ -128,16 +94,14 @@ addmem:
 
     p = prev = new = 0;
     if (data && old_size) {
-        /* realloc and free */
         old_size = old_size < sizeof *p ? sizeof *p : ALIGN(old_size);
 
         if (new_size == old_size) {
-            /* If no size change, we are done */
             kspinlock_unlock(&alloc_slock);
             return data;
         }
         if (new_size && new_size + sizeof *p <= old_size) {
-            /* If shrinking, change to a free, but keep "new" to return */
+            /* Shrink: free the tail, return the head */
             new = data;
             data = PTRADD(data, new_size);
             old_size -= new_size;
@@ -152,10 +116,8 @@ addmem:
 
             if (data && ((uintptr_t) data >= (uintptr_t) p &&
                          (uintptr_t) data < ((uintptr_t) p + p->size))) {
-                /* freed an already freed area */
+                /* double free */
                 crash();
-
-                /* NOTREACHED */
                 kspinlock_unlock(&alloc_slock);
                 return 0;
             }
@@ -213,11 +175,9 @@ addmem:
         if (!new) {
             size_t size;
 
-            /* A moving realloc cannot retain the old block's insertion position
-             * across an unlocked VM callback. Finish the new allocation
-             * independently, then return the old block through a fresh, locked
-             * search of its own heap tier. On failure the caller continues to
-             * own the old block.
+            /* A moving realloc cannot keep the old block's insertion point
+             * across the unlocked VM callback: allocate anew, then free the old
+             * block by a fresh search. On failure the caller keeps it.
              */
             if (data) {
                 kspinlock_unlock(&alloc_slock);
@@ -230,90 +190,60 @@ addmem:
                 return new;
             }
 
-            /* when allocating make sure there is enough room of a new free
-             * entry
-             */
             if (alloc) {
-                /* Drop the heap lock across the alloc() callback — vm_ops->mmap
-                 * is unsafe under a spinlock and may itself take other heap
-                 * locks recursively.
-                 */
+                /* vm_ops->mmap may re-enter the heap */
                 kspinlock_unlock(&alloc_slock);
 
                 if (heap_tier == 2) {
-                    /* If we're working the critical list, we know there's no
-                     * memory available from the vm_ops.
-                     */
+                    /* the main list already failed to grow */
                     size = 0;
                 } else {
                     size = alloc(new_size + sizeof *new, (void **) &new);
                 }
                 if (size) {
-                    /* Re-take alloc_slock before mutating the kernel free list
-                     * below.
-                     */
                     kspinlock_lock(&alloc_slock);
                     if ((size -= new_size)) {
                         add = PTRADD(new, new_size);
                         add->size = size;
                     }
                 } else {
-                    /* NYI: Before going to the critical list or failing the
-                     * allocation, we should tell all the soul_t lists to free
-                     * any unneeded entries.
-                     */
                     if ((heap_tier == 1) && alloc_critical) {
-                        /* alloc failed and it's critical. Try again from the
-                         * critical list (addmem will re-acquire alloc_slock).
-                         */
                         heap_tier = 2;
                         goto addmem;
                     }
-                    /* alloc failed, make sure we don't do a free */
+                    /* failed: skip the free below */
                     new = 0;
                     data = 0;
-
-                    /* Re-take the lock so the single exit point at function end
-                     * has matching state.
-                     */
                     kspinlock_lock(&alloc_slock);
                 }
             }
         }
         if (data && new) {
-            /* realloc to new area, so copy old data over */
             memcpy(new, data, min(new_size, old_size));
         }
     }
     if (data) {
 #ifndef NDEBUG
-
-        /* Erase data currently there - we pick something that will usually
-         * generate an illegal address
-         */
+        /* poison with a value that usually faults as an address */
         memset(data, 0x6d, old_size);
 #endif
 
-        /* Free old entry, and coalesce if possible */
+        /* Free and coalesce with both neighbours */
         if (prev && PTRADD(prev, prev->size) == data) {
-            /* Previous free entry connects to this entry so join them */
             prev->size += old_size;
         } else {
-            /* Make a new free entry for this data */
             prev = data;
             prev->next = *pp;
             prev->size = old_size;
             *pp = prev;
         }
         if (PTRADD(prev, prev->size) == (p = prev->next)) {
-            /* Join this area with the free entry following this one */
             prev->next = p->next;
             prev->size += p->size;
         }
     }
 
-    /* When allocating memory, extra was allocated, so add it to the free list
-     */
+    /* Free the surplus of a grown mapping by a second pass */
     if (add) {
         if (alloc) {
             data = add;
@@ -321,10 +251,6 @@ addmem:
             new_size = 0;
             add = new;
             alloc = 0;
-
-            /* alloc_slock is currently held — drop it before goto so addmem's
-             * re-acquire doesn't deadlock against ourselves.
-             */
             kspinlock_unlock(&alloc_slock);
             goto addmem;
         }
@@ -334,9 +260,7 @@ addmem:
     if ((uintptr_t) new &(_MALLOC_ALIGN - 1))
         crash();
 
-    /* A moving realloc returned above, its two halves accounted on their own;
-     * here a free always succeeds and an allocation when it found a block.
-     */
+    /* A moving realloc returned above, accounted by its two calls */
     if (freeing || new)
         kheap_held_locked(held);
     kspinlock_unlock(&alloc_slock);
@@ -348,30 +272,18 @@ addmem:
 static void *pregrow_start;
 static size_t pregrow_size;
 
-/* Kernel heap allocation requests since the boot hart entered its idle loop;
- * /sys/kstats kheap.allocs. See kernel/include/rt-heap.h.
- */
+/* Heap requests since boot finished; /sys/kstats kheap.allocs (rt-heap.h). */
 _Atomic uint64_t kheap_postboot_allocs;
 
-/* Bytes the kernel holds in heap blocks: what _sreallocfunc has handed out and
- * not taken back, in the block sizes it carves (heap_block), counted inside its
- * alloc_slock critical sections (kheap_held_locked) and so exact in that lock's
- * order; mm_mmap's anonymous mappings are such blocks until mm_munmap.
- * /sys/kstats kheap.used_bytes. Boot-time blocks count, the critical reserve
- * among them; a block served from that reserve counts again while it is held,
- * and a page kept on page_free_list for _scalloc_page stays counted. Memory
- * added to the heap (mm_pmem_add) and the mappings the heap grows by
- * (_heap_alloc) are free space, not blocks: kheap_held_adjust takes them back
- * out, outside the lock, so while a growth is in flight a reader can see its
- * mapping counted as a block, or its new block not yet counted: at most one
- * growth per hart, each its mapping's size (docs/kstats.md). Modular
- * arithmetic: a release subtracts by adding its negation.
+/* Bytes held in heap blocks (heap_block sizes), /sys/kstats kheap.used_bytes,
+ * exact in alloc_slock order. Pages on page_free_list stay counted. Heap growth
+ * (mm_pmem_add, _heap_alloc) is free space, subtracted by kheap_held_adjust
+ * outside the lock, so a reader may be off by one in-flight growth per hart
+ * (docs/kstats.md). Modular: a release adds its negation.
  */
 _Atomic uint64_t kheap_used_bytes;
 
-/* Count size bytes as held (sign 1) or no longer held (sign -1) outside
- * _sreallocfunc: see kheap_used_bytes.
- */
+/* Adjust kheap_used_bytes outside _sreallocfunc (sign 1 or -1). */
 void kheap_held_adjust(size_t size, int sign)
 {
     uint64_t b = heap_block(size);
@@ -381,11 +293,8 @@ void kheap_held_adjust(size_t size, int sign)
                               memory_order_relaxed);
 }
 
-/* Count one allocation request of size bytes made at site (the caller of the
- * public entry point) once boot is over: the bytes the caller asked for, before
- * malloc, calloc or realloc add their size header, and with
- * CONFIG_RT_HEAP_PROFILE charge it to the path that made it. Called before the
- * allocator takes alloc_slock; neither step takes a lock or allocates.
+/* Count a post-boot request of size bytes (before any size header) from site,
+ * charging it with CONFIG_RT_HEAP_PROFILE. Takes no lock and does not allocate.
  */
 static inline void heap_note(size_t size, const void *site)
 {
@@ -400,21 +309,14 @@ static inline void heap_note(size_t size, const void *site)
 #endif
 }
 
-/* Obtain more memory from VM for the kernel heap.
- *
- * Rounds the request up to a page, satisfying it from the pre-grown reserve set
- * up by heap_init() when possible, otherwise mapping fresh anonymous pages via
- * vm_ops->mmap. Parameters:
- *   size : number of bytes requested
- *   addr : receives the base address of the obtained region
- * Return value: number of bytes actually obtained, or 0 on failure.
+/* Grow the heap by whole pages, from the heap_init() pregrow reserve first.
+ * Returns the bytes obtained, or 0.
  */
 static size_t _heap_alloc(size_t size, void **addr)
 {
     size = ROUNDUP(size, __PAGESIZE);
     kspinlock_lock(&alloc_slock);
     if (size <= pregrow_size) {
-        /* Can use the memory that was pre-allocated by heap_init() */
         *addr = pregrow_start;
         pregrow_size -= size;
         pregrow_start = (uint8_t *) pregrow_start + size;
@@ -434,16 +336,6 @@ static size_t _heap_alloc(size_t size, void **addr)
     return size;
 }
 
-/* Kernel-internal wrappers (_smalloc / _sfree / _scalloc / _srealloc). Single
- * heap (HEAP_KER, with HEAP_KER_CRIT as fall-back inside _sreallocfunc).
- */
-
-/* Resize a kernel-heap allocation. Parameters:
- *   data     : existing block (NULL allocates)
- *   old_size : current size of the block
- *   new_size : requested new size
- * Return value: pointer to the resized block, or NULL.
- */
 void *_srealloc(void *data, size_t old_size, size_t new_size)
 {
     if (new_size > old_size)
@@ -451,13 +343,7 @@ void *_srealloc(void *data, size_t old_size, size_t new_size)
     return _sreallocfunc(data, old_size, new_size, _heap_alloc, HEAP_KER);
 }
 
-/* Free a kernel-heap allocation.
- *
- * Re-aligns a misaligned pointer/size pair to the allocator's alignment before
- * returning the block to the free list. Parameters:
- *   data : block to free
- *   size : size of the block
- */
+/* A misaligned block is trimmed to its aligned interior before freeing. */
 void _sfree(void *data, size_t size)
 {
     if ((uintptr_t) data & (_MALLOC_ALIGN - 1)) {
@@ -469,10 +355,6 @@ void _sfree(void *data, size_t size)
     _sreallocfunc(data, size, 0, _heap_alloc, HEAP_KER);
 }
 
-/* Allocate uninitialized memory from the kernel heap. Parameters:
- *   size : number of bytes
- * Return value: pointer to the allocation, or NULL.
- */
 void *_smalloc(size_t size)
 {
     heap_note(size, __builtin_return_address(0));
@@ -491,10 +373,6 @@ static void *scalloc_at(size_t size, const void *site)
     return p;
 }
 
-/* Allocate zeroed memory from the kernel heap. Parameters:
- *   size : number of bytes
- * Return value: pointer to the zeroed allocation, or NULL.
- */
 void *_scalloc(size_t size)
 {
     return scalloc_at(size, __builtin_return_address(0));
@@ -509,24 +387,20 @@ static void *scalloc_pgalign_at(size_t size, const void *site)
     return (void *) (((uintptr_t) raw + __PAGESIZE - 1) & ~(__PAGESIZE - 1));
 }
 
-/* Allocate zeroed memory aligned to a page boundary. Over-allocates by one page
- * to guarantee alignment. The returned pointer cannot be individually freed.
- */
+/* Over-allocates by a page; the result cannot be freed. */
 void *_scalloc_pgalign(size_t size)
 {
     return scalloc_pgalign_at(size, __builtin_return_address(0));
 }
 
-/* Free pages handed back by _sfree_page, linked through their first word and
- * guarded by alloc_slock.
+/* Pages returned by _sfree_page, linked through their first word, under
+ * alloc_slock.
  */
 static void *page_free_list;
 
-/* Allocate one zeroed, page-aligned page that _sfree_page can take back. A
- * _scalloc_pgalign block cannot be freed exactly (its alignment slack is lost),
- * so pages that come and go, such as page tables, are recycled here instead:
- * the slack is paid once per page ever allocated, not once per allocation.
- * Return value: the page, or NULL.
+/* A zeroed page _sfree_page can take back. _scalloc_pgalign slack cannot be
+ * freed, so pages that come and go (page tables) are recycled here and pay the
+ * slack once per page ever allocated.
  */
 void *_scalloc_page(void)
 {
@@ -542,9 +416,6 @@ void *_scalloc_page(void)
     return p;
 }
 
-/* Return a page from _scalloc_page for reuse. Parameters:
- *   p : the page (NULL is a no-op)
- */
 void _sfree_page(void *p)
 {
     if (!p)
@@ -555,11 +426,8 @@ void _sfree_page(void *p)
     kspinlock_unlock(&alloc_slock);
 }
 
-/* Free a block allocated by malloc/calloc/realloc.
- *
- * The block's size is recovered from the size_t header stored just below the
- * returned pointer. Parameters:
- *   data : block to free (NULL is a no-op)
+/* malloc/calloc/realloc keep the block size in a size_t header _MALLOC_ALIGN
+ * bytes below the returned pointer.
  */
 void free(void *data)
 {
@@ -571,13 +439,6 @@ void free(void *data)
     }
 }
 
-/* Allocate memory with a size header for later free()/realloc().
- *
- * Over-allocates by _MALLOC_ALIGN to stash the size below the returned pointer.
- * Parameters:
- *   size : number of bytes requested
- * Return value: pointer to the allocation, or NULL.
- */
 void *malloc(size_t size)
 {
     size_t *p;
@@ -591,12 +452,6 @@ void *malloc(size_t size)
     return p;
 }
 
-/* Allocate zeroed memory with a size header for later free()/realloc().
- * Parameters:
- *   size : size of each element
- *   num  : number of elements
- * Return value: pointer to the zeroed allocation, or NULL.
- */
 void *calloc(size_t size, size_t num)
 {
     size_t *p;
@@ -612,14 +467,6 @@ void *calloc(size_t size, size_t num)
     return p;
 }
 
-/* Resize a block allocated by malloc/calloc/realloc.
- *
- * Recovers the old size from the header below "data", then re-stamps the header
- * on the resized block. Parameters:
- *   data : existing block (NULL allocates)
- *   size : requested new size (0 frees and returns NULL)
- * Return value: pointer to the resized block, or NULL.
- */
 void *realloc(void *data, size_t size)
 {
     size_t *p, old_size;
@@ -647,30 +494,16 @@ void *realloc(void *data, size_t size)
 
 #define CRIT_SIZE (4 * __PAGESIZE)
 
-/* Initialize the kernel heap.
- *
- * Sets up alloc_slock, optionally pre-grows the heap, and carves out the
- * contiguous critical-allocation reserve. Runs once at boot on the boot CPU
- * only, so it is uncontended. Parameters:
- *   pregrow : number of bytes to pre-allocate for the main heap (0 to skip)
+/* Boot CPU only: set up alloc_slock before the first heap operation, pregrow
+ * the heap, and carve the contiguous critical reserve.
  */
 void heap_init(size_t pregrow)
 {
-    /* alloc_slock must be ready before the very first heap operation:
-     * _heap_alloc / _smalloc below both go through _sreallocfunc which
-     * unconditionally takes alloc_slock on the kernel-heap path. We are still
-     * single-CPU here (boot CPU only), so the init itself is uncontended.
-     */
     kspinlock_init(&alloc_slock, LOCK_CLASS_MEMPART, "alloc_slock");
 
     if (pregrow != 0) {
-        /* Should I loop with smaller sizes if the alloc fails? */
         pregrow_size = _heap_alloc(pregrow, &pregrow_start);
     }
-
-    /* Preallocate some pages of memory for critical allocations. We only dip
-     * into these when the alloc_critical counter is non-zero
-     */
 
     ksys_crit_list = _smalloc(CRIT_SIZE);
     ksys_crit_list->next = NULL;
@@ -680,18 +513,9 @@ void heap_init(size_t pregrow)
 }
 
 
-/* Free a block back to the critical reserve if it came from there. Parameters:
- *   p    : block to free
- *   size : size of the block
- * Return value: 1 if the block was from the critical area and freed, 0
- * otherwise.
- */
+/* Free p at once if it came from the critical reserve; returns 1 if so. */
 int crit_sfree(void *p, size_t size)
 {
-    /* If the pointer is from the critical area, we want to put it back in the
-     * critical free list as soon as possible so that it's available for future
-     * allocations.
-     */
     if (IS_CRIT(p)) {
         _sfree(p, size);
         return 1;

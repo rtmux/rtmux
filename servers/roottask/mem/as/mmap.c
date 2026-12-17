@@ -629,9 +629,6 @@ int as_mmap(pid_t pid,
              * into pq->flags directly, so we ask the pa_alloc kernel extension
              * to do it for us atomically.
              */
-            extern struct pa_quantum *pa_alloc_with_qflags(
-                paddr_t, paddr_t, unsigned, unsigned, unsigned *,
-                struct pa_restrict *, paddr_t, unsigned);
             pq = pa_alloc_with_qflags(size_requested, 0, PAQ_COLOUR_NONE,
                                       PAA_FLAG_CONTIG, NULL, restrict_proc, 0,
                                       PAQ_FLAG_SYSTEM);
@@ -658,35 +655,8 @@ int as_mmap(pid_t pid,
             pg_offset = 0;
         }
         *sizep = size_requested;
-        if (CPU_1TO1_IS_PADDR(boff)) {
-            vaddr = (uintptr_t) PA_TO_VA(boff);
-        } else {
-#if CPU_SYSTEM_PADDR_MUST
-            if (!(flags & MAP_ANON)) {
-                /* image file systems mount - can't do it in the sysaddr space
-                 * if we're outside the 1-to-1 region.
-                 */
-                return ENOTSUP;
-            }
-            crash();
-            /* NOTREACHED */
-            vaddr = 0;
-#else
-            struct mm_pte_manipulate data;
-
-            data.end = size_requested;
-            data.prot = (unsigned) flags;
-            data.paddr = (paddr_t) boff;
-            syscall_priv(__KSYS_PRIV_SYSADDR_MAP, &data);
-            vaddr = data.start;
-            if (vaddr == VA_INVALID) {
-                if (flags & MAP_ANON) {
-                    pa_free_list(pq, 0);
-                }
-                return ENOMEM;
-            }
-#endif
-        }
+        /* All of physical memory is mapped 1:1 (CPU_1TO1_IS_PADDR). */
+        vaddr = (uintptr_t) PA_TO_VA(boff);
         *vaddrp = (uint8_t *) vaddr + pg_offset;
         if (pq) {
             if (vaddr < system_heap_vaddr.lo)

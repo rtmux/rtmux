@@ -34,8 +34,8 @@ the coverage boundary):
     validated context into a connect_t.  Its lone bgeu is likewise accepted.
 
 These two standalone callees hold every mistrainable magnitude compare on the
-send authority path.  The caller-side glue in inline_lookup_connect
-(kernel/ipc/fastmsg.c) is static inline with no standalone symbol; its branches
+send authority path.  The caller-side glue in connect_lookup_in
+(kernel/include/core/globals.h) is static inline with no standalone symbol; its branches
 (generation discriminator, vector select, cop != object recheck) are inlined
 into ksys_msg_sendv and are not frozen here.  That glue carries only equality
 and select branches, no bounds compare, so no V1 surface today; the boundary is

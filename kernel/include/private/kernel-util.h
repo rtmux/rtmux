@@ -4,21 +4,10 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * kernel-util.h — public declaration subset of the kernel utility library (the
- * slim link surface that roottask legitimately shares with the kernel: souls,
- * vectors, the small atomic helpers).
- *
- * The full set of kernel-internal declarations lives in kernel/include/decls.h,
- * gated behind KERNEL_INTERNAL. Roottask MUST NOT include
- * kernel/include/decls.h — that header takes pointers to types (process_t,
- * thread_t, connect_t, ...) that are deliberately incomplete from U-mode
- * roottask's point of view (heap is PTE_U=0 — see feedback_heap_pte_u_zero.md).
- *
- * If roottask code thinks it needs another kernel utility, the decision is
- * structural: either (a) the function is a pure helper with no kernel-pointer
- * arguments and it gets a declaration here, or (b) it dereferences kernel-only
- * state and roottask has to reach it via a kernel extension instead. Don't fold
- * opaque kernel pointers into this header.
+ * kernel-util.h — the kernel utility subset roottask shares (souls, vectors,
+ * small helpers). Roottask must not include decls.h, whose kernel object types
+ * are incomplete in U-mode. Only pure helpers without kernel-pointer arguments
+ * belong here; anything touching kernel state goes through a kernel extension.
  */
 
 #ifndef _SYS_RTMUX_KERLIB_H
@@ -27,11 +16,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Forward declarations. The struct bodies live in kernel/include/objects.h
- * (only visible to kernel sources). process_t is intentionally NOT declared —
- * see the file-level comment. Any "object_alloc(prp, soul)"-style API that
- * requires a process_t argument is kernel-private.
- */
+/* Bodies in objects.h; process_t is deliberately not declared. */
 struct soul_entry;
 struct vector_entry;
 
@@ -42,37 +27,25 @@ typedef struct vector_entry vector_t;
 extern void *object_alloc(soul_t *soulp);
 extern void object_free(soul_t *soulp, void *ptr);
 
-/* Vectors — roottask uses these for its own per-process / per-server tables.
- * The vector itself is plain memory; the kernel just provides the alloc/lookup
- * helpers.
- */
+/* Vectors, for roottask's own tables */
 extern void *vector_lookup(vector_t *vec, unsigned id);
 extern int vector_add(vector_t *vec, void *object, unsigned index);
 extern void *vector_rem(vector_t *vec, unsigned index);
 extern void vector_free(vector_t *vec);
 
-/* walk_asinfo — iterate the kernel's syspage asinfo entries. Used by roottask
- * bootstrap (cpiofs ramdisk lookup, etc.).
- */
+/* Iterate the syspage asinfo entries */
 struct asinfo_entry;
 extern int walk_asinfo(const char *name,
                        int (*func)(struct asinfo_entry *, char *, void *),
                        void *data);
 
-/* STRLCPY — bounded string copy macro shared with roottask. Mirrors BSD
- * strlcpy() except it returns nothing. The truncation diagnostic is gated
- * behind NDEBUG; the kprintf() path runs only on the kernel side, so this
- * header is safe to include from roottask code (which pulls kprintf() through
- * libc).
+/* STRLCPY: strlcpy() without a return value; truncation is reported unless
+ * NDEBUG.
  */
 
 #include <string.h>
 
-/* STR_OVERFLOW — roottask's root-log.h does "#undef STR_OVERFLOW" and redefines
- * it on top of root_warn, so we keep the same macro name (no "_RTMUX_" prefix)
- * to allow that redefinition to win. The default here matches the historical
- * decls.h definition.
- */
+/* roottask's root-log.h redefines STR_OVERFLOW on top of root_warn. */
 #ifndef STR_OVERFLOW
 #ifndef NDEBUG
 extern int kprintf(const char *fmt, ...);

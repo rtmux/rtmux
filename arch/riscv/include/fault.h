@@ -2,11 +2,7 @@
  * RTMux is freely redistributable under the Apache License. See the file
  * "LICENSE" for information on usage and redistribution of this file.
  *
- * RISC-V fault / exception definitions.
- *
- * Values of scause when the MSB (interrupt bit) is clear, per the RISC-V
- * Privileged Architecture specification (Table "Supervisor cause register
- * values after trap"). Reserved/unused codes are omitted.
+ * RISC-V scause values (privileged spec), supervisor flavours only.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -14,9 +10,7 @@
 #ifndef _RISCV_FAULT_H
 #define _RISCV_FAULT_H
 
-/* Asynchronous interrupt causes (scause with interrupt bit = 1, here named with
- * the interrupt bit already stripped). Supervisor-mode flavours only.
- */
+/* Interrupt causes, with the interrupt bit stripped. */
 #define RISCV_INT_SSW 1    /* supervisor software (IPI)      */
 #define RISCV_INT_STIMER 5 /* supervisor timer               */
 #define RISCV_INT_SEXT 9   /* supervisor external (PLIC)     */
@@ -36,7 +30,6 @@
 #define RISCV_EXC_LOAD_PAGE_FAULT 13   /* load page fault                */
 #define RISCV_EXC_STORE_PAGE_FAULT 15  /* store/AMO page fault           */
 
-/* Convenience predicates. */
 #define RISCV_EXC_IS_PAGE_FAULT(c)                                           \
     ((c) == RISCV_EXC_INSN_PAGE_FAULT || (c) == RISCV_EXC_LOAD_PAGE_FAULT || \
      (c) == RISCV_EXC_STORE_PAGE_FAULT)

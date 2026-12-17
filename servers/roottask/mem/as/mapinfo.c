@@ -213,10 +213,10 @@ size_t as_mapinfo(pid_t pid,
                  * record when the segment is the loaded image itself; otherwise
                  * fall through to the generic /dev/zero or /dev/mem name.
                  */
-                root_process_t *tmp = (pid != 0) ? root_proc(pid) : NULL;
                 if ((name_mm->extra_flags & EXTRA_FLAG_LOADER) &&
-                    (name_mm->mmap_flags & MAP_ELF) && tmp && tmp->debug_name) {
-                    STRLCPY(mdp->path, tmp->debug_name, dbginfo_pathlen);
+                    (name_mm->mmap_flags & MAP_ELF) && pid != 0 &&
+                    root_proc_name_copy(pid, mdp->path, dbginfo_pathlen)) {
+                    /* mdp->path now holds the image path */
                 } else if ((nobp->hdr.type == OBJECT_MEM_ANON) &&
                            (mm->mmap_flags & MAP_SYSRAM)) {
                     STRLCPY(mdp->path, "/dev/zero", dbginfo_pathlen);

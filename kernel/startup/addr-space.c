@@ -5,17 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * \brief Address space routines.
- *
- * \license Apache 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
- */
+/* Address space (asinfo) routines. */
 
 #include <startup.h>
 #include <startup-api.h>
 #include <alloca.h>
 
-/* Address range structure */
 struct as_range {
     struct as_range *next;
     paddr_t start;
@@ -23,18 +18,12 @@ struct as_range {
     unsigned owner;
 };
 
-/* Name list structure */
 struct name_list {
     struct name_list *prev;
     const char *name;
 };
 
-/**
- * \brief Add an entry to the asinfo section of the system page.
- *
- * \note Parameters map one-to-one with field names.
- * \return The offset from the start of the section for the new entry.
- */
+/* Add an asinfo entry; returns its offset in the section. */
 unsigned as_add(paddr64_t start,
                 paddr64_t end,
                 unsigned attr,
@@ -79,17 +68,14 @@ unsigned as_add(paddr64_t start,
     return off;
 }
 
-/**
- * \brief Add default address space (from 0 to paddr_bits)
- */
 unsigned as_default(void)
 {
     return as_add(0, ((1ULL << paddr_bits) - 1), AS_ATTR_NONE, "cpu_addr_space",
                   AS_NULL_OFF);
 }
 
-/**
- * \brief TODO
+/* Add name over [start, end), one piece per overlapping container entry;
+ * returns the first piece's offset.
  */
 unsigned as_add_containing(paddr_t start,
                            paddr_t end,
@@ -200,9 +186,7 @@ unsigned as_add_containing(paddr_t start,
     return start_off;
 }
 
-/**
- * \brief TODO
- */
+/* Whether as or one of its owners is called name. */
 static int match_name(struct asinfo_entry *base,
                       struct asinfo_entry *as,
                       const char *name)
@@ -219,13 +203,8 @@ static int match_name(struct asinfo_entry *base,
     }
 }
 
-/**
- * \brief Find an asinfo entry with the name pointed to by container that at
- *        least partially covers
- *        the range given by start and end.
- *
- * \note Follows the same rules as as_find() to know where the search starts.
- * \return The offset of the matching entry or AS_NULL_OFF if none is found.
+/* Next entry after off (as in as_find()) within container that overlaps [start,
+ * end], or AS_NULL_OFF.
  */
 unsigned as_find_containing(unsigned off,
                             paddr_t start,
@@ -241,25 +220,17 @@ unsigned as_find_containing(unsigned off,
         as = ((struct asinfo_entry *) ((uint8_t *) as + off)) + 1;
     }
     stop = (struct asinfo_entry *) ((uint8_t *) base + lsp.asinfo.size);
-    for (;;) {
-        if (as >= stop)
-            return AS_NULL_OFF;
-        if (match_name(base, as, container)) {
-            if ((start >= as->start) && (start <= as->end))
-                break;
-            if ((end >= as->start) && (end <= as->end))
-                break;
-            if ((start <= as->start) && (end >= as->end))
-                break;
-        }
-        ++as;
+    for (; as < stop; ++as) {
+        if (match_name(base, as, container) &&
+            ((start >= as->start && start <= as->end) ||
+             (end >= as->start && end <= as->end) ||
+             (start <= as->start && end >= as->end)))
+            return (unsigned) ((uintptr_t) as - (uintptr_t) base);
     }
-    return (unsigned) ((uintptr_t) as - (uintptr_t) base);
+    return AS_NULL_OFF;
 }
 
-/**
- * \brief TODO
- */
+/* Whether as and its owner chain match the reversed name list. */
 static int match_item(struct asinfo_entry *as, struct name_list *name)
 {
     for (;;) {
@@ -274,7 +245,9 @@ static int match_item(struct asinfo_entry *as, struct name_list *name)
     }
 }
 
-/* \brief TODO */
+/* Find the entry after start whose path matches the NULL-terminated names
+ * (outermost first), or AS_NULL_OFF.
+ */
 unsigned as_find(unsigned start, ...)
 {
     struct asinfo_entry *as;
@@ -296,20 +269,17 @@ unsigned as_find(unsigned start, ...)
         curr->prev = list;
         list = curr;
     }
-    if (!name && !list) {
+    if (!list)
         crash("%s: NULL name argument\n", __func__);
-    }
     va_end(args);
     as = base = lsp.asinfo.p;
     if (start != AS_NULL_OFF) {
         as = ((struct asinfo_entry *) ((uint8_t *) as + start)) + 1;
     }
     end = (struct asinfo_entry *) ((uint8_t *) base + lsp.asinfo.size);
-    for (;;) {
-        if (as >= end)
-            return AS_NULL_OFF;
+    for (; as < end; ++as) {
         if (match_item(as, list))
             return (unsigned) ((uintptr_t) as - (uintptr_t) base);
-        ++as;
     }
+    return AS_NULL_OFF;
 }

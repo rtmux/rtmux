@@ -22,11 +22,8 @@ typedef union kcall_args {
     struct kcall_args_channel_create {
         KARGSLOT(uint32_t flags);
 
-        /* Slot 1 (a1). Out pointer for the minted gating cap id, written only
-         * under RTMUX_FLG_CHF_CAP_GATED; the handler ignores it otherwise, so
-         * plain channel_create() callers are unaffected. This was the unused
-         * "mode" slot; keeping it here preserves the a2..a5 positions of the
-         * async bufsize/maxbuf/event/cred slots.
+        /* Slot 1 (a1): out pointer for the minted gating cap id, written only
+         * under RTMUX_FLG_CHF_CAP_GATED. Keeps the a2..a5 slot positions.
          */
         KARGSLOT(uint64_t *cap_out);
         KARGSLOT(size_t bufsize);

@@ -95,6 +95,16 @@ void _ioserv_handler(ioserv_context_t *ctp)
                 return;
             }
             ioserv_reply_counters_record_receive(0);
+
+            /* An I/O message too short for its own header is refused here, once
+             * for every handler below.
+             */
+            if (ctp->info.msglen < sizeof msg->type ||
+                (msg->type >= _IO_BASE && msg->type <= _IO_MAX &&
+                 !_ioserv_msg_fits(msg, ctp->info.msglen))) {
+                n = EBADMSG;
+                goto reply;
+            }
             switch (msg->type) {
             case _IO_CONNECT:
                 n = _ioserv_connect_handler(ctp, msg);
@@ -162,6 +172,7 @@ void _ioserv_handler(ioserv_context_t *ctp)
         n = dpp->other_func(ctp, msg);
     }
 
+reply:
     switch ((unsigned) n) {
     case (unsigned) IOSERV_NOREPLY:
         break;

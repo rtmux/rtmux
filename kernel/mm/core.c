@@ -16,69 +16,30 @@
 #include <core/globals.h>
 #include <sys/mman.h>
 
-/* Boot heap allocated by startup via calloc_ram(). Defined in startup/main.c;
- * excluded from sysram asinfo entries.
- */
+/* Boot heap from startup's calloc_ram(), outside sysram. */
 extern paddr_t boot_heap_paddr;
 extern size_t boot_heap_size;
 
-/* Forward decl — definition follows below in this file. */
 int mm_pmem_add(paddr_t start, paddr_t len);
 
-/* Initialize kernel-resident memory management.
- *
- * Parameters:
- *   phase : initialization phase selector (phase 0 seeds the kernel heap)
- */
 void mm_init_mem(int phase)
 {
     if (phase == 0) {
-        /* Seed the kernel heap with the boot heap region pre-allocated by
-         * startup. This memory is NOT in sysram, so pa_init (which runs later
-         * in roottask) won't try to manage it.
-         */
+        /* Not in sysram, so roottask's pa_init never manages it. */
         LOGF_D("mm_init_mem: boot_heap PA=%lx size=%lx\n",
                (unsigned long) boot_heap_paddr, (unsigned long) boot_heap_size);
         mm_pmem_add(boot_heap_paddr, boot_heap_size);
     }
 }
 
-/* Allocator callback that yields nothing.
- *
- * Used as the grow callback for the kernel heap: all available memory has
- * already been placed in the heap, so the system has nothing more to hand out.
- * Parameters:
- *   size : requested size (ignored)
- *   addr : out pointer for the new region (ignored)
- * Return value: always 0 (no memory provided)
- */
+/* Kernel heap grow callback: all memory is already in the heap. */
 static size_t _dummy_alloc(size_t size, void **addr)
 {
-    /* Can't get anything more from the system, since it's all been put in the
-     * heap.
-     */
     return 0;
 }
 
-/* Map memory for a process.
- *
- * Handles anonymous allocations (MAP_ANON, satisfied from the kernel heap) and
- * physical pass-through mappings (MAP_PHYS | MAP_SHARED, where physical ==
- * virtual). Parameters:
- *   pid    : owning process id (unused)
- *   prp    : owning process
- *   addr   : requested virtual address hint
- *   len    : length of the mapping
- *   prot   : protection flags
- *   flags  : mapping flags (MAP_ANON, MAP_PHYS, MAP_SHARED, MAP_STACK, ...)
- *   obpe   : backing path namespace object
- *   boff   : backing object offset
- *   align  : requested alignment
- *   preload: preload size
- *   fd     : backing file descriptor
- *   vaddr  : out pointer for the resulting virtual address
- *   size   : out pointer for the resulting size
- * Return value: EOK on success, EINVAL/ENOMEM on failure
+/* Map MAP_ANON from the kernel heap, or MAP_PHYS | MAP_SHARED pass-through
+ * (physical == virtual). Anything else is EINVAL.
  */
 int mm_mmap(pid_t pid,
             process_t *prp,
@@ -101,31 +62,22 @@ int mm_mmap(pid_t pid,
      * them from the len
      */
     if (flags & MAP_STACK) {
-        if (off >= len) {
+        if (off >= len)
             return EINVAL;
-        }
         len -= off;
     }
-    /* Allocate memory */
     if (flags & MAP_ANON) {
-        /* Round up to a page. Compute the mask in size_t: vm_ops->pagesize is a
-         * 32-bit unsigned, so ~(pagesize - 1) would be a 32-bit mask that
-         * silently truncates any len >= 4 GiB. Also reject a length whose
-         * round-up would wrap to a tiny allocation.
+        /* The mask is size_t: a 32-bit ~(pagesize - 1) would truncate a len >=
+         * 4 GiB. Reject a round-up that would wrap.
          */
         size_t page_mask = (size_t) vm_ops->pagesize - 1;
 
         if (len > SIZE_MAX - page_mask)
             return EINVAL;
         len = (len + page_mask) & ~page_mask;
-        for (;;) {
-            *vaddr = _sreallocfunc(0, 0, len, _dummy_alloc, HEAP_KER);
-            if (*vaddr)
-                break;
-            if (!purger_invoke(len)) {
-                return ENOMEM;
-            }
-        }
+        *vaddr = _sreallocfunc(0, 0, len, _dummy_alloc, HEAP_KER);
+        if (!*vaddr)
+            return ENOMEM;
         *size = len;
         return EOK;
     }
@@ -139,41 +91,22 @@ int mm_mmap(pid_t pid,
     return EINVAL;
 }
 
-/* Unmap a region previously mapped by mm_mmap.
- *
- * Parameters:
- *   pid   : owning process id (unused)
- *   prp   : owning process
- *   addr  : virtual address of the region
- *   len   : length of the region
- *   flags : unmap flags
- * Return value: EOK on success
- */
 int mm_munmap(pid_t pid, process_t *prp, uintptr_t addr, size_t len, int flags)
 {
     (void) pid;
-    memobj_destroyed((void *) _syspage_ptr, CPU_V2P(addr),
-                     CPU_V2P(addr) + len - 1, 0, 0);
     _sfree((void *) addr, len);
     return EOK;
 }
 
 #define MEM_ALIGNMENT (sizeof(uint64_t))
 
-/* Add a physical memory region to the kernel heap.
- *
- * The region is rounded inward to MEM_ALIGNMENT before being freed into the
- * heap. Parameters:
- *   start : physical start address
- *   len   : length of the region
- * Return value: EOK
+/* Add a physical region, rounded inward to MEM_ALIGNMENT, to the kernel heap.
  */
 int mm_pmem_add(paddr_t start, paddr_t len)
 {
     uintptr_t addr;
     uintptr_t end;
 
-    /* adjust to make sure addr and size fits within a page */
     addr = ((uintptr_t) start + MEM_ALIGNMENT - 1) & ~(MEM_ALIGNMENT - 1);
     end = ((uintptr_t) (start + len) & ~(MEM_ALIGNMENT - 1));
 
@@ -185,16 +118,7 @@ int mm_pmem_add(paddr_t start, paddr_t len)
     return EOK;
 }
 
-/* Resolve a virtual address to its backing memory object and offset.
- *
- * Since physical == virtual in the kernel-resident vm_ops, the offset is simply
- * the physical address and the object is the syspage. Parameters:
- *   prp    : owning process (unused)
- *   vaddr  : virtual address to resolve
- *   offset : out pointer for the physical offset
- *   create : create-if-absent flag (unused)
- * Return value: the backing path namespace object
- */
+/* Physical == virtual here: the offset is the PA, the object the syspage. */
 path_object_t *mm_vaddr_to_memobj(process_t *prp,
                                   void *vaddr,
                                   paddr_t *offset,

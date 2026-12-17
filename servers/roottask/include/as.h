@@ -163,9 +163,7 @@ struct mm_pte_manipulate {
  * kernel/ext/manipulate.c. Declared here because the shared as.h is included by
  * both roottask and the kernel manipulate code.
  */
-extern int cpu_pte_split(uintptr_t split, struct mm_pte_manipulate *);
 extern int cpu_pte_manipulate(struct mm_pte_manipulate *);
-extern int cpu_pte_merge(struct mm_pte_manipulate *);
 extern unsigned cpu_tlb_flush_complete(void);
 
 int map_init(struct mm_map_head *, uintptr_t start, uintptr_t end);

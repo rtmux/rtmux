@@ -13,7 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
-#include <sys/mman.h>
 #include <sys/rtmux-core.h>
 
 #include "nvme.h"
@@ -29,27 +28,13 @@
 static uint8_t *ident_buf;
 static uint64_t ident_buf_pa;
 
+_Static_assert(NVME_IDENT_BUF_SIZE == 4096, "Identify data is one DMA page");
+
 static int ident_buf_init(void)
 {
-    off_t pa;
-    if (ident_buf)
-        return 0;
-    ident_buf =
-        mmap(NULL, NVME_IDENT_BUF_SIZE, PROT_READ | PROT_WRITE | PROT_NOCACHE,
-             MAP_ANON | MAP_SHARED, NOFD, 0);
-    if (ident_buf == MAP_FAILED) {
-        fprintf(stderr, "nvme: mmap identify buf: %s\n", strerror(errno));
-        ident_buf = NULL;
-        return -1;
-    }
-    if (mem_offset(ident_buf, NOFD, NVME_IDENT_BUF_SIZE, &pa, NULL) == -1) {
-        fprintf(stderr, "nvme: mem_offset identify buf: %s\n", strerror(errno));
-        munmap(ident_buf, NVME_IDENT_BUF_SIZE);
-        ident_buf = NULL;
-        return -1;
-    }
-    ident_buf_pa = (uint64_t) pa;
-    return 0;
+    if (!ident_buf)
+        ident_buf = nvme_dma_page(&ident_buf_pa, "identify buf");
+    return ident_buf ? 0 : -1;
 }
 
 /* Build and execute an Identify command. The DMA buffer is the module-static

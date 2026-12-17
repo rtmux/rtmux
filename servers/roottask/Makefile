@@ -14,7 +14,7 @@ INCDIR = ../../include
 ARCHINCDIR = ../../arch/$(ARCH)/include
 
 CPPFLAGS += -I$(INCDIR) -I$(ARCHINCDIR) -Isys/$(ARCH) -Imem -Imem/$(ARCH) \
-            -I../../kernel/include -Iinclude
+            -I../../kernel/include -Iinclude -I../include
 # Static, fixed-VA build: roottask is an ET_EXEC linked against libc.a
 # at base 0xC0000000 (matches RTMUX_ROOTTASK_UADDR_BASE / SV39 L2[3]).
 # No -fPIC — every symbol resolves to its final VA at link time, so

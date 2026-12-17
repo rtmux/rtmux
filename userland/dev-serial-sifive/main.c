@@ -44,6 +44,7 @@
 #include <devctl/tty.h>
 
 #define DBGPRINT_LITERAL(s) dbgprint((s), sizeof(s) - 1)
+#define SERIAL_NAME "dev-serial-sifive"
 
 /* SiFive UART register offsets (32-bit accesses) */
 #define SIFIVE_TXDATA 0x00
@@ -74,10 +75,8 @@
 
 /* Driver state */
 static volatile uint32_t *uart_base;
-static int uart_irq;
 static int uart_vector;
 
-static dispatch_t *dpp;
 static int notification_coid;
 
 /* UART register access (32-bit) */
@@ -158,52 +157,6 @@ static inline void uart_putc(uint8_t c)
     uart_wr(SIFIVE_TXDATA, c);
 }
 
-/* IST (Interrupt Service Thread) */
-static void *ist_thread(void *arg)
-{
-    int iid;
-    (void) arg;
-    struct sched_param sp = {.sched_priority = RTMUX_PRIO_DEVICE_IST};
-    if (__sched_set(0, 0, SCHED_RR, &sp) == -1) {
-        DBGPRINT_LITERAL("serial: cannot set interrupt thread priority\n");
-        return NULL;
-    }
-
-
-    if (thread_ctl(RTMUX_TCTL_IO, 0) == -1) {
-        DBGPRINT_LITERAL("dev-serial-sifive: thread_ctl IO failed\n");
-        return NULL;
-    }
-
-    iid = interrupt_attach_thread(uart_vector, 0);
-    if (iid == -1) {
-        DBGPRINT_LITERAL("dev-serial-sifive: interrupt_attach_thread failed\n");
-        return NULL;
-    }
-
-    /* Drain once before first unmask; UART state and notification channel are
-     * initialized before the interrupt source can fire.
-     */
-    if (uart_drain_rx())
-        msg_send_notification(notification_coid, RTMUX_PRIO_DEVICE_IST,
-                              NOTIFICATION_CODE_RX, 0);
-    __interrupt_unmask(uart_vector, iid);
-
-    for (;;) {
-        interrupt_wait(0, NULL);
-
-        /* Drain the RX FIFO */
-        (void) uart_drain_rx();
-
-        msg_send_notification(notification_coid, RTMUX_PRIO_DEVICE_IST,
-                              NOTIFICATION_CODE_RX, 0);
-
-        __interrupt_unmask(uart_vector, iid);
-    }
-
-    return NULL;
-}
-
 /* TX helpers */
 static inline void tx_byte(uint8_t c)
 {
@@ -229,6 +182,7 @@ static int tx_break(void)
 }
 
 #include "../dev-serial-common/serial-service.h"
+#include "../dev-serial-common/serial-driver.h"
 
 static int serial_delegate_mmio(unsigned long *phys_addr, int *irq)
 {
@@ -252,13 +206,17 @@ int main(int argc, char *argv[])
     unsigned pclk_hz = 0; /* must be supplied via -c to actually program DIV */
     int set_baud = 0; /* 1 when the user explicitly requested a baud change */
     int opt;
-    pthread_t ist_tid;
     int manual = 0;
 
     while ((opt = getopt(argc, argv, "b:p:i:c:")) != -1) {
         switch (opt) {
         case 'b':
+            /* The divisor is pclk / baud. */
             baud = (unsigned) strtoul(optarg, NULL, 0);
+            if (baud == 0) {
+                DBGPRINT_LITERAL("dev-serial-sifive: invalid baud rate\n");
+                return 1;
+            }
             set_baud = 1;
             break;
         case 'p':
@@ -290,7 +248,6 @@ int main(int argc, char *argv[])
         return 0;
     }
 
-    uart_irq = irq;
     uart_vector = PLIC_VECTOR_BASE + irq;
 
     uart_base = mmap(0, 0x1000, PROT_READ | PROT_WRITE | PROT_NOCACHE,
@@ -308,52 +265,5 @@ int main(int argc, char *argv[])
      */
     uart_hw_init(baud, pclk_hz, set_baud && pclk_hz != 0);
 
-    serial_termios_init();
-
-    dpp = dispatch_create();
-    if (!dpp) {
-        DBGPRINT_LITERAL("dev-serial-sifive: dispatch_create failed\n");
-        return 1;
-    }
-
-    int ser_id = ioserv_attach(dpp, NULL, "/dev/ser1", _FTYPE_ANY, 0,
-                               &ser_connect_funcs, &ser_io_funcs, NULL);
-    if (ser_id == -1 || ioserv_devino(ser_id, &ser_devno, &ser_inode) == -1) {
-        DBGPRINT_LITERAL("dev-serial-sifive: ioserv_attach failed\n");
-        return 1;
-    }
-
-    notification_coid = message_connect(dpp, MSG_FLAG_SIDE_CHANNEL);
-    if (notification_coid == -1) {
-        DBGPRINT_LITERAL("dev-serial-sifive: message_connect failed\n");
-        return 1;
-    }
-
-    if (ser_create_read_timer() != 0) {
-        DBGPRINT_LITERAL("dev-serial-sifive: read timer create failed\n");
-        return 1;
-    }
-
-    notification_attach(dpp, 0, NOTIFICATION_CODE_RX, rx_notification_handler,
-                        NULL);
-
-    if (pthread_create(&ist_tid, NULL, ist_thread, NULL) != 0) {
-        DBGPRINT_LITERAL("dev-serial-sifive: pthread_create failed\n");
-        return 1;
-    }
-
-    rtmux_detach(EXIT_SUCCESS);
-
-    dispatch_context_t *dctp = dispatch_context_alloc(dpp);
-    if (!dctp) {
-        DBGPRINT_LITERAL("dev-serial-sifive: dispatch_context_alloc failed\n");
-        return 1;
-    }
-    for (;;) {
-        dctp = dispatch_block(dctp);
-        if (dctp)
-            dispatch_handler(dctp);
-    }
-
-    return 0;
+    return serial_serve();
 }

@@ -15,7 +15,8 @@ int getgroups(int gidsetsize, gid_t grouplist[])
 {
     struct _client_info info;
 
-    connect_client_info(-1, &info, NGROUPS_MAX);
+    if (connect_client_info(-1, &info, NGROUPS_MAX) == -1)
+        return -1;
     if (gidsetsize) {
         if (gidsetsize < info.cred.ngroups) {
             errno = EINVAL;

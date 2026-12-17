@@ -5,16 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * \brief Minimalist strtoul() implementation.
- *
- * \license Apache 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
- */
-
 #include <startup.h>
 #include <startup-api.h>
 
-/* Provide a simpler versions of macros/functions in comparison to libc. */
 #define hexstr(p) (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
 
 static unsigned radix_value(char c)
@@ -75,6 +68,6 @@ paddr_t strtopaddr(const char *nptr, char **endptr, int base)
 
 unsigned long strtoul(const char *nptr, char **endptr, int base)
 {
-    /* Assuming that sizeof(paddr_t) >= sizeof(unsigned long) */
+    /* paddr_t is at least as wide as unsigned long. */
     return strtopaddr(nptr, endptr, base);
 }

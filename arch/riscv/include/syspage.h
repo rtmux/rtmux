@@ -8,8 +8,7 @@
 #ifndef _RISCV_SYSPAGE_H
 #define _RISCV_SYSPAGE_H
 
-/* kcall moved to dedicated trampoline page — syspage is now pure R/O */
-#define SYSPAGE_KERNEL_ENTRY /* removed */
+#define SYSPAGE_KERNEL_ENTRY /* the kcall has its own trampoline page */
 #define ARCH_SYSPAGE_ENTRY struct riscv_syspage_entry riscv
 
 struct riscv_cpu_entry {
@@ -21,7 +20,5 @@ struct riscv_syspage_entry {
     unsigned startup_size;
     syspage_entry_info cpu;
 };
-
-/* riscv_kernel_entry removed — ecall trampoline is now a separate page */
 
 #endif

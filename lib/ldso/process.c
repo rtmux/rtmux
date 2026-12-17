@@ -9,8 +9,6 @@
 
 #include "rtmux-shim.h"
 
-#include <sys/storage.h>
-
 extern int thread_destroy_all_r(void);
 
 void rtmux_ldso_exit(int status)
@@ -19,9 +17,4 @@ void rtmux_ldso_exit(int status)
     thread_destroy_all_r();
     for (;;)
         ;
-}
-
-pid_t rtmux_ldso_getpid(void)
-{
-    return __tls()->__pid;
 }

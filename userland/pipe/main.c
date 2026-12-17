@@ -12,7 +12,6 @@ struct pipe_ocb;
 struct pipe;
 #define IOSERV_HANDLE_T struct pipe
 
-#include <stdbool.h>
 #include <limits.h>
 #include <minmax.h>
 #include <ctype.h>
@@ -21,6 +20,7 @@ struct pipe;
 #include <endian.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +29,7 @@ struct pipe;
 #include <sys/poll.h>
 #include <devctl/tty.h>
 #include <devctl/common.h>
+#include <io-oflag.h>
 #include <sys/ioserv.h>
 #include <sys/ftype.h>
 #include <sys/iomsg.h>
@@ -230,7 +231,7 @@ static int pipe_check_access(const pipe_attr_t *attr,
     return (mode & check) == check ? EOK : EACCES;
 }
 
-static int pipe_time_update(pipe_attr_t *attr)
+static void pipe_time_update(pipe_attr_t *attr)
 {
     if (attr->flags & (PIPE_ATTR_ATIME | PIPE_ATTR_MTIME | PIPE_ATTR_CTIME)) {
         time_t now;
@@ -245,7 +246,6 @@ static int pipe_time_update(pipe_attr_t *attr)
         attr->flags &=
             ~(uint32_t) (PIPE_ATTR_ATIME | PIPE_ATTR_MTIME | PIPE_ATTR_CTIME);
     }
-    return EOK;
 }
 
 static int pipe_open_check(ioserv_context_t *ctp,
@@ -406,11 +406,16 @@ static int pipe_devctl(ioserv_context_t *ctp,
     nbytes = 0;
     switch ((unsigned) msg->i.devctl_cmd) {
     case (unsigned) DEVCTL_GET_FLAGS:
-        data->oflag =
-            (ocb->ioflag & O_SETFLAG) | ((ocb->ioflag - 1) & O_ACCMODE);
+        data->oflag = io_oflag((unsigned) ocb->ioflag, O_SETFLAG);
         nbytes = sizeof(data->oflag);
         break;
     case (unsigned) DEVCTL_SET_FLAGS:
+        /* As dev-nvme: a short message must not have stale dispatch-buffer
+         * bytes taken for the flags.
+         */
+        if (msg->i.nbytes < (int32_t) sizeof(data->oflag) ||
+            (size_t) ctp->size < sizeof(*msg) + sizeof(data->oflag))
+            return EINVAL;
         if (data->oflag & (O_SYNC | O_DSYNC | O_RSYNC)) {
             if (!ocb->attr->mount ||
                 (ocb->attr->mount->conf & PIPE_PC_SYNC_IO) == 0)
@@ -558,14 +563,25 @@ static pipe_t *lookup_pipe(pipe_t *head, dev_t dev, ino_t ino, int destroy)
     return p;
 }
 
-/* update_pipe() - flush dirty timestamps on a pipe/fifo
+/* lookup_fifo() - find a FIFO by its pathname
  *
- * @p: pipe to update @force: if nonzero, refresh pending timestamps
+ * @head: list head (Fifos, locked by caller) @name: pathname of the FIFO
+ *
+ * Returns the locked FIFO, or NULL. One being destroyed is not found.
  */
-static void update_pipe(pipe_t *p, bool force)
+static pipe_t *lookup_fifo(pipe_t *head, const char *name)
 {
-    if (force)
-        pipe_time_update(&p->attr);
+    pipe_t *p;
+
+    for (p = head->link; p; p = p->link) {
+        if (p->name && !strcmp(p->name, name)) {
+            pipe_attr_lock(&p->attr);
+            if (!(p->attr.flags & ATTR_DESTROY))
+                break;
+            pipe_attr_unlock(&p->attr);
+        }
+    }
+    return p;
 }
 
 /* create_pipe() - allocate a new pipe/fifo and add it to the list
@@ -633,7 +649,7 @@ static int destroy_pipe(pipe_t *head, pipe_t *p, int error)
     --head->attr.nbytes;
     UNLOCK(head);
     if (error == EOK)
-        update_pipe(p, true);
+        pipe_time_update(&p->attr);
     if (p->fd != -1)
         close(p->fd);
     ioserv_notify_remove(NULL, p->notify);
@@ -658,8 +674,7 @@ static int acquire_pipe(pipe_t *head, char *name, pipe_t **pipe)
     int error;
 
     LOCK(head);
-    if ((p = lookup_pipe(head, head->attr.mount->dev, (ino_t) (uintptr_t) name,
-                         0))) {
+    if ((p = lookup_fifo(head, name))) {
         *pipe = p;
         error = EOK;
     } else if ((p = create_pipe(head, name, head->attr.mode, NULL))) {
@@ -750,7 +765,9 @@ static ssize_t read_from_pipe(pipe_t *pipe,
  * transfer @offset: byte offset into the client's message @ctp: I/O service
  * context (may be NULL for deferred writes)
  *
- * Returns bytes transferred, or negative errno.
+ * Returns bytes transferred, or negative errno. A client whose message holds
+ * less than the nbytes it claims has only what it sent put in the pipe, never
+ * the stale buffer bytes past it; one that sent nothing more gets EINVAL.
  */
 static ssize_t write_to_pipe(pipe_t *pipe,
                              int rcvid,
@@ -775,8 +792,14 @@ static ssize_t write_to_pipe(pipe_t *pipe,
         memcpy(GETIOVBASE(&iov[0]), (char *) ctp->msg + offset,
                GETIOVLEN(&iov[0]));
     } else {
-        if (msg_readv(rcvid, iov, nparts, (int) offset) == -1)
+        int got = msg_readv(rcvid, iov, nparts, (int) offset);
+
+        if (got == -1)
             return -errno;
+        if (got == 0)
+            return -EINVAL;
+        if ((size_t) got < room)
+            room = (size_t) got;
     }
     pipe->wr = (pipe->wr + room) % BufferSize;
     pipe->attr.nbytes += (off_t) room;
@@ -1062,6 +1085,8 @@ static int pipe_service_write(ioserv_context_t *ctp,
         return ESPIPE;
     else if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE)
         return ENOSYS;
+    if (msg->i.nbytes < 0)
+        return EINVAL;
     if (!pipe->attr.rcount)
         return msg_deliver_event(ctp->rcvid, &Event), EPIPE;
     if (!(nbytes = (size_t) msg->i.nbytes))
@@ -1137,7 +1162,7 @@ static int pipe_service_closeocb(ioserv_context_t *ctp,
             pipe->rd = pipe->wr = 0;
         }
     }
-    update_pipe(pipe, true);
+    pipe_time_update(&pipe->attr);
     release_pipe(pipe, EOK);
     return EOK;
 }
@@ -1154,7 +1179,7 @@ static int pipe_service_stat(ioserv_context_t *ctp,
     int error;
 
     pipe = OCB2PIPE(ocb);
-    update_pipe(pipe, true);
+    pipe_time_update(&pipe->attr);
     if ((error = pipe_stat(ctp, &pipe->attr, &msg->o)) == EOK) {
         if (S_ISFIFO(pipe->attr.mode)) {
             msg->o.st_dev = (msg->o.st_dev & (dev_t) ~RTMUX_NODE_MASK) |
@@ -1425,7 +1450,6 @@ static int pipe_service_unlockocb(ioserv_context_t *ctp,
                                   void *reserved,
                                   IOSERV_OCB_T *ocb)
 {
-    update_pipe(OCB2PIPE(ocb), false);
     return pipe_attr_unlock(ocb->attr);
 }
 
@@ -1442,8 +1466,20 @@ static int fifo_service_open(ioserv_context_t *ctp,
     pipe_t *pipe;
     int error;
 
+    /* The path is the client's: the connect handler bounds path_len by the
+     * bytes received, but the name must also end within them before the lookup
+     * compares it or the create copies it. Senders differ on whether path_len
+     * counts the NUL, so look one byte past it while that byte was received.
+     */
+    size_t room =
+        (size_t) ctp->info.msglen - offsetof(struct _io_connect, path);
+    size_t span = msg->connect.path_len < room ? msg->connect.path_len + 1
+                                               : msg->connect.path_len;
+
     if (msg->connect.file_type != _FTYPE_PIPE) {
         error = ENOSYS;
+    } else if (!memchr(msg->connect.path, '\0', span)) {
+        error = EBADMSG;
     } else if ((error = acquire_pipe(&Fifos, msg->connect.path, &pipe)) ==
                EOK) {
         if ((error = pipe_open_check(ctp, msg, &pipe->attr, NULL)) != EOK)

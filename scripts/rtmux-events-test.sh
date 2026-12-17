@@ -46,7 +46,7 @@ expect_fail() {
 
 # One copy of the scanned sources; each case edits it and fresh_src undoes that
 # (the cases add kernel/new.c and edit kernel/fault/core.c; the one case that
-# edits kernel/sched/thread.c restores it itself).
+# edits kernel/core/idle.c restores it itself).
 mkdir -p "$tmp/src/arch" "$tmp/src/servers"
 cp -r "$ROOT/kernel" "$tmp/src/kernel"
 cp -r "$ROOT/arch/riscv" "$tmp/src/arch/riscv"
@@ -124,14 +124,14 @@ edit "$tmp/src/kernel/fault/core.c" 's/ signo=%d / sig=%d /'
 expect_fail "baseline field renamed" "baseline field kernel/user fault.signo is no longer printed"
 
 # A field dropped from one of several sites of a kind, while another site still
-# prints it: thread.c's "__thread_destroy(-1) called by pid= tid=" loses tid,
-# which lifecycle.c's FATAL lines still print.
+# prints it: idle.c's "thread exited without __exitfunc set" loses tid, which
+# other FATAL lines still print.
 fresh_src
-cp "$ROOT/kernel/sched/thread.c" "$tmp/thread.c.orig"
-edit "$tmp/src/kernel/sched/thread.c" 's/called by pid=%d tid=%d\\n"/called by pid=%d\\n"/'
-grep -q 'called by pid=%d\\n"' "$tmp/src/kernel/sched/thread.c" || fail "thread.c edit did not apply"
+cp "$ROOT/kernel/core/idle.c" "$tmp/idle.c.orig"
+edit "$tmp/src/kernel/core/idle.c" 's/cpu=%u tid=%d pid=%d/cpu=%u pid=%d/'
+grep -q 'cpu=%u pid=%d)' "$tmp/src/kernel/core/idle.c" || fail "idle.c edit did not apply"
 expect_fail "field dropped from one site" "no longer prints tid"
-cp "$tmp/thread.c.orig" "$tmp/src/kernel/sched/thread.c"
+cp "$tmp/idle.c.orig" "$tmp/src/kernel/core/idle.c"
 
 # A baseline kind renamed in the source.
 fresh_src

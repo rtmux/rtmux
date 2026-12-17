@@ -328,6 +328,15 @@ static inline void nvme_wr64(const nvme_ctrl_t *c, uint32_t off, uint64_t v)
 }
 
 /* Prototypes implemented in nvme-ctrl.c / nvme-admin.c / nvme-io.c. */
+
+/* Map one zeroed 4 KiB page the controller can reach by DMA: page-aligned and
+ * physically contiguous, so one PRP entry covers it. Its physical address goes
+ * to *phys_out when that is not NULL; what names it in a diagnostic.
+ *
+ * Returns the page, or NULL on failure.
+ */
+void *nvme_dma_page(uint64_t *phys_out, const char *what);
+
 int nvme_reset(nvme_ctrl_t *c);
 int nvme_enable(nvme_ctrl_t *c);
 int nvme_setup_admin_queues(nvme_ctrl_t *c);
@@ -391,8 +400,6 @@ static inline void nvme_note_write_cache(nvme_ctrl_t *c,
 {
     c->vwc = id->vwc & NVME_ID_VWC_PRESENT;
 }
-
-int nvme_cmd_flush(nvme_ctrl_t *c, uint32_t nsid);
 
 /* Make every write to <nsid> that has completed durable: one FLUSH if the
  * controller has a volatile write cache, else nothing.

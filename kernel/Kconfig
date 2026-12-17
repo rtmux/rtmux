@@ -185,14 +185,6 @@ config TRACE_ROOTTASK_MSGS
       message type on receive; rcvid and status on reply.
       Extremely verbose — use only for debugging the IPC dispatch path.
 
-config TRACE_RING
-    bool "Per-CPU function-entry trace ring"
-    default n
-    help
-      Enable the low-level per-CPU trace ring used to reconstruct recent
-      kernel function entries when a crash path calls trace_ring_dump().
-      Instrumented call sites must use TRACE_FN().
-
 config UMODE_VERBOSE_FAULT_REPORT
     bool "Verbose user-space fault report"
     default n

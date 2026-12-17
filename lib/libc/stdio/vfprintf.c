@@ -227,8 +227,6 @@ int __vfprintf(FILE *fp, const char *fmt0, va_list ap)
     static const char xdigs_upper[] = "0123456789ABCDEF";
     const char *xdigs = xdigs_lower;
 
-    ORIENT(fp, -1);
-
     ret = 0;
     uio.uio_iov = iovp = iov;
     uio.uio_iovcnt = 0;
