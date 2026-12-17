@@ -3063,9 +3063,14 @@ int kdecl ksys_sync_sem_wait(thread_t *act,
     /* Re-check under the chain lock — a sem_post may have made count positive
      * between the fast-path probe and the chain acquire.
      */
-    c = *(volatile long *) &sem->count;
+    do {
+        c = *(volatile long *) &sem->count;
+        if (c <= 0)
+            break;
+    } while (_mux_smp_cmpxchg_ul((unsigned long *) &sem->count,
+                                 (unsigned long) c,
+                                 (unsigned long) (c - 1)) != (unsigned long) c);
     if (c > 0) {
-        sem->count = c - 1;
         kspinlock_unlock(&ch->lock);
         return ENOERROR;
     }
@@ -3117,7 +3122,10 @@ int kdecl ksys_sync_sem_post(thread_t *act,
         inject_sync_waker_stall(next);
         ready(next);
     } else {
-        sem->count++;
+        /* The wait fast path decrements without this lock, so the post must be
+         * one atomic add, not a load and a store.
+         */
+        (void) __atomic_fetch_add(&sem->count, 1, __ATOMIC_SEQ_CST);
         kspinlock_unlock(&c->lock);
     }
     return ENOERROR;
