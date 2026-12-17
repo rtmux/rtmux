@@ -3764,8 +3764,10 @@ void kext_debug_inject(void *data)
         (void) atomic_exchange_explicit(&stall_site[STALL_IMTO_BOUNCE].pid, -1,
                                         memory_order_acq_rel);
         break;
-    case INJECT_OP_DEFER_EXIT:
+    case INJECT_OP_DEFER_EXIT: {
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
+        bool creating = false;
+
         /* Retire libc's system thread so the exit request is the last thread.
          * Use the normal self-reap path; its entry point must not return.
          */
@@ -3774,11 +3776,18 @@ void kext_debug_inject(void *data)
 
             kspinlock_lock(&act->process->vec_slock);
             thp = vector_lookup2(&act->process->threads, tid);
+            if (thp && (thp->internal_flags & RTMUX_ITF_CREATING)) {
+                creating = true;
+                thp = NULL;
+            }
             kspinlock_unlock(&act->process->vec_slock);
 
             if (thp && thp != act)
                 thread_destroy(thp);
         }
+        /* A creating thread may not count as active yet. */
+        if (creating)
+            break;
         ret = (int) __atomic_load_n(&act->process->num_active_threads,
                                     __ATOMIC_ACQUIRE);
         if (ret == 1) {
@@ -3789,6 +3798,7 @@ void kext_debug_inject(void *data)
         ret = -ENOTSUP;
 #endif
         break;
+    }
     case INJECT_OP_EXIT_STATUS: {
         int pid = atomic_load(&exit_deferred_pid);
 
