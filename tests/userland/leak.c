@@ -1006,6 +1006,10 @@ static void test_timed_send_kill(int fd, int unblock)
     }
     if (chid != -1)
         (void) channel_destroy(chid);
+    if (!reaped && pid > 0 && waitpid_bounded(pid, &status) == pid) {
+        test_fail("timed-send child reaped", "only after the server answered");
+        reaped = 1;
+    }
     if (!reaped)
         return;
     gauge_check(fd, "SIGKILL in a timed MsgSend", "soul.timer.used", timer0);
