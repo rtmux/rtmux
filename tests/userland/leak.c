@@ -860,6 +860,9 @@ static void test_deferred_exit(int fd)
     }
     if (got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 78) {
         test_fail("exit-unblock fixture", "system thread retirement timed out");
+    } else if (got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 79) {
+        test_fail("exit-unblock fixture",
+                  "an earlier exit hold is still outstanding");
     } else {
         check(got == pid && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS,
               "waitpid after deferred _PROC_EXIT",

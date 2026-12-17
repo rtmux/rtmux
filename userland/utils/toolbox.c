@@ -5157,6 +5157,11 @@ static int applet_inject(int argc, char **argv)
             rc = inject_call(INJECT_OP_DEFER_EXIT, 0, 0);
             if (rc == -ENOTSUP)
                 return 77;
+            if (rc == -EBUSY) {
+                fprintf(stderr,
+                        "inject: an earlier exit hold is still outstanding\n");
+                return 79;
+            }
             if (rc < 0)
                 return 1;
             if (rc == 1)
