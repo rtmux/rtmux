@@ -3773,6 +3773,11 @@ void kext_debug_inject(void *data)
 #if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
         bool creating = false;
 
+        if (atomic_load(&exit_pid) != 0) {
+            ret = -EBUSY;
+            break;
+        }
+
         /* Retire libc's system thread so the exit request is the last thread.
          * Use the normal self-reap path; its entry point must not return.
          */
@@ -3798,8 +3803,7 @@ void kext_debug_inject(void *data)
         if (ret == 1) {
             int idle = 0;
 
-            if (atomic_load(&exit_held) ||
-                !atomic_compare_exchange_strong(&exit_pid, &idle,
+            if (!atomic_compare_exchange_strong(&exit_pid, &idle,
                                                 act->process->pid)) {
                 ret = -EBUSY;
                 break;
