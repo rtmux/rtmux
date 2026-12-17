@@ -110,6 +110,8 @@ void init_asinfo(unsigned mem)
 void init_clocks(void)
 {
     __asm__ volatile("mrs %0,cntfrq_el0" : "=r"(kopt.timebase_freq));
+    if (!kopt.timebase_freq)
+        crash("CNTFRQ_EL0 is zero\n");
 }
 void read_rtc_boot_time(void) {}
 void print_syspage(void) {}
@@ -146,6 +148,10 @@ void init_qtime(void)
     memset(q, 0, sizeof(*q));
     q->cycles_per_sec = kopt.timebase_freq;
     q->timer_rate = 1000000000UL / kopt.timebase_freq;
+    if (1000000000UL % kopt.timebase_freq)
+        kprintf(
+            "init_qtime: %lu Hz has a fractional ns period; time will drift\n",
+            (unsigned long) kopt.timebase_freq);
     q->timer_scale = -9;
     q->intr = ARM64_TIMER_IRQ;
     q->epoch = 1970;
