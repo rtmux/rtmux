@@ -709,8 +709,8 @@ int gauge_child(int argc, char **argv)
 }
 
 /* A server thread: answer every message at once until the channel is destroyed.
- * With held set, answer none: park the first rcvid in *held and fail it once
- * stop is raised, or acknowledge its UNBLOCK notification when requested.
+ * With held set, park the first rcvid in *held and optionally receive its
+ * UNBLOCK notification. In either mode, wait for stop before answering.
  */
 struct srv {
     int chid;
@@ -754,10 +754,9 @@ static void *srv_thread(void *arg)
                     if (__timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL) == -1)
                         sv->unblocked = -1;
                 }
-            } else {
-                while (!atomic_load(&sv->stop))
-                    sleep_ms(1);
             }
+            while (!atomic_load(&sv->stop))
+                sleep_ms(1);
             (void) msg_error(rcvid, EINTR);
             return NULL;
         }
