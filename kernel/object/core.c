@@ -261,6 +261,15 @@ void rdecl object_unreserve(soul_t *soulp)
 }
 
 
+/* What a free takes back of prp's limits; soul_slock held. */
+static void limits_uncharge_locked(process_t *prp, soul_t *soulp)
+{
+    limits_t *lip = prp ? prp->limits : NULL;
+
+    if (lip && --lip->cur[soulp->type] == ~0U)
+        crash();
+}
+
 /* Return an object to its soul list.
  *
  * Recovers the unaligned base for aligned souls, updates limit accounting, and
@@ -278,7 +287,6 @@ static void object_free_track_heap_common(process_t *prp,
                                           uint64_t *cache_clear_cycles,
                                           uint64_t *cache_link_cycles)
 {
-    limits_t *lip;
     uint64_t t0, t1, t2;
     bool skip_clear;
     unsigned long iflags;
@@ -312,11 +320,7 @@ static void object_free_track_heap_common(process_t *prp,
      */
     iflags = kspinlock_lock_irqsave(&soul_slock);
 
-    if (prp && (lip = prp->limits)) {
-        if (--lip->cur[soulp->type] == ~0U) {
-            crash();
-        }
-    }
+    limits_uncharge_locked(prp, soulp);
 
     --soulp->used;
     skip_clear = (soulp->flags & SOUL_NOCLEAR) &&
@@ -420,6 +424,17 @@ void rdecl object_free_track_heap_detail(process_t *prp,
 void rdecl object_free(process_t *prp, soul_t *soulp, void *ptr)
 {
     object_free_track_heap(prp, soulp, ptr, NULL);
+}
+
+/* Take back what object_free would take back of prp's limits, for a soul that
+ * is freed later with no process (a free deferred past the process).
+ */
+void rdecl object_uncharge(process_t *prp, soul_t *soulp)
+{
+    unsigned long iflags = kspinlock_lock_irqsave(&soul_slock);
+
+    limits_uncharge_locked(prp, soulp);
+    kspinlock_unlock_irqrestore(&soul_slock, iflags);
 }
 
 

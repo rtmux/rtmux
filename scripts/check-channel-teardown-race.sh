@@ -78,7 +78,17 @@ run fix_c_d_s_notice '' -DFIX -DWITH_C -DWITH_D -DWITH_S -DNOTICE
 run fix_r_d_s_notice '' -DFIX -DWITH_R -DWITH_D -DWITH_S -DNOTICE
 run fix_d_s '' -DFIX -DWITH_D -DWITH_S -DCLIENT_GONE
 
+# The reclaiming attach, against the drop, the destroy, the server's detach and
+# the reply-side drop.
+run fix_c_a '' -DFIX -DWITH_C -DWITH_A
+run fix_c_a_d '' -DFIX -DWITH_C -DWITH_D -DWITH_A
+run fix_c_a_s '' -DFIX -DWITH_C -DWITH_S -DWITH_A
+run fix_r_a '' -DFIX -DWITH_R -DWITH_A
+run fix_r_a_d '' -DFIX -DWITH_R -DWITH_D -DWITH_A
+
 # Each part of the fix is needed.
+run no_sync_a '(freed==0)' -DFIX -DNO_SYNC -DWITH_C -DWITH_A
+run no_slotown_a "$double" -DFIX -DNO_SLOTOWN -DWITH_R -DWITH_A
 run no_reread "$leak" -DFIX -DNO_REREAD -DWITH_C -DWITH_D -DNOTICE
 run no_claim "$double" -DFIX -DNO_CLAIM -DWITH_C -DWITH_D
 run no_slotown "$double" -DFIX -DNO_SLOTOWN -DWITH_R -DWITH_S

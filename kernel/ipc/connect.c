@@ -119,15 +119,116 @@ void connect_unreserve(connect_t *cop)
  * error paths free a fresh, never-published cop directly, and they need none of
  * these steps.
  */
+/* The steps of connect_soul_free after its grace period, which a caller that
+ * frees a batch waits out once.
+ */
+static void connect_soul_finish(process_t *prp, connect_t *cop)
+{
+    connect_unreserve(cop);
+    endpoint_cap_revoke_if_present(cop);
+    object_free(prp, &connect_souls, cop);
+}
+
 void connect_soul_free(process_t *prp, connect_t *cop)
 {
     /* After the drain: a client detach still inside its read section may be
      * about to deliver with the reservation.
      */
     rcu_sched_synchronize();
-    connect_unreserve(cop);
-    endpoint_cap_revoke_if_present(cop);
-    object_free(prp, &connect_souls, cop);
+    connect_soul_finish(prp, cop);
+}
+
+/* Reap the connections of server prps whose last client has gone, on local
+ * channels that asked for no disconnect notice: nobody else detaches them until
+ * the channel is destroyed, so a client that attaches and detaches in a loop
+ * would fill the server's chancons and the connection pool. A drop only counts
+ * itself in prps->reclaim_gen; the next attach to the server reaps up to
+ * CONNECT_RECLAIM_MAX connections, looking at CONNECT_RECLAIM_SCAN slots from
+ * where the last scan stopped. It goes on from there at each attach until a
+ * pass over every slot, begun after the latest drop it knew of, has found no
+ * more, so a drop is never lost to a scan that stops short or began before it.
+ * A close and a process exit wait for none of this. A slot is taken only while
+ * it still names a connection with no client reference, as the reply-side drop
+ * does (connect_detach): a destroy or a server detach that took it first frees
+ * it instead, and connect_reap_claim settles the rest.
+ *
+ * The souls are freed after a later grace period (rcu_sched_defer) and, once
+ * CONNECT_RECLAIM_SYNC are waiting for one, by a grace period this attach waits
+ * for: a held hart delays at most that attach in a few, and a loop that
+ * attaches and detaches leaves a few connections, not one.
+ *
+ * A server that wants a connection's end by its scoid asks for the notice: a
+ * reaped scoid is free for the next attach, and a notification the client
+ * queued before its last detach may still carry it.
+ */
+#define CONNECT_RECLAIM_MAX 8
+#define CONNECT_RECLAIM_SCAN 64
+#define CONNECT_RECLAIM_SYNC 4
+
+static unsigned connect_reclaim_waiting; /* deferred, not yet freed */
+
+/* The deferred end of a reap: the soul is already off the limits it was taken
+ * off at the claim, and the server may be gone by now.
+ */
+static void connect_reclaim_free(struct rcu_head *head)
+{
+    connect_t *cop = (connect_t *) ((char *) head - offsetof(connect_t, rcu));
+
+    connect_soul_finish(NULL, cop);
+    __atomic_sub_fetch(&connect_reclaim_waiting, 1, __ATOMIC_RELEASE);
+}
+
+static void connect_reclaim_dead(process_t *prps)
+{
+    connect_t *dead[CONNECT_RECLAIM_MAX], *cop;
+    channel_t *chp;
+    unsigned n = 0, seen = 0, i, nent, covered;
+
+    /* Nothing counted since a pass that found no more. */
+    if (__atomic_load_n(&prps->reclaim_gen, __ATOMIC_ACQUIRE) ==
+        __atomic_load_n(&prps->reclaim_idle, __ATOMIC_RELAXED))
+        return;
+    kspinlock_lock(&prps->vec_slock);
+    if (!prps->reclaim_cover)
+        prps->reclaim_pass =
+            __atomic_load_n(&prps->reclaim_gen, __ATOMIC_ACQUIRE);
+    nent = prps->chancons.nentries;
+    i = nent ? prps->reclaim_at % nent : 0;
+    for (;
+         seen < nent && seen < CONNECT_RECLAIM_SCAN && n < CONNECT_RECLAIM_MAX;
+         seen++, i = i + 1 == nent ? 0 : i + 1) {
+        cop = VECP2(cop, &prps->chancons, i);
+        if (!cop || cop->type != TYPE_CONNECTION || cop->scoid != i ||
+            __atomic_load_n(&cop->links, __ATOMIC_ACQUIRE))
+            continue;
+        chp = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
+        if (!chp || !connect_reclaimable(cop, chp))
+            continue;
+        vector_rem(&prps->chancons, i);
+        dead[n++] = cop;
+    }
+    covered = prps->reclaim_cover + seen;
+    prps->reclaim_at = i;
+    prps->reclaim_cover = covered < nent ? covered : 0;
+
+    /* A pass over every slot, begun after the drops up to reclaim_pass, found
+     * no more: a drop since is counted past it and starts the next.
+     */
+    if (covered >= nent && n < CONNECT_RECLAIM_MAX)
+        __atomic_store_n(&prps->reclaim_idle, prps->reclaim_pass,
+                         __ATOMIC_RELAXED);
+    kspinlock_unlock(&prps->vec_slock);
+
+    for (i = 0; i < n; i++)
+        if (connect_reap_claim(dead[i])) {
+            /* As channel destroy frees it: off the server's limits. */
+            object_uncharge(prps, &connect_souls);
+            __atomic_add_fetch(&connect_reclaim_waiting, 1, __ATOMIC_RELAXED);
+            rcu_sched_defer(&dead[i]->rcu, connect_reclaim_free);
+        }
+    if (n && __atomic_load_n(&connect_reclaim_waiting, __ATOMIC_ACQUIRE) >=
+                 CONNECT_RECLAIM_SYNC)
+        rcu_sched_synchronize();
 }
 
 static void endpoint_cap_revoke_coid(connect_t *cop, uint64_t coid)
@@ -436,6 +537,13 @@ common:
                        RTMUX_FLG_PROC_COREDUMP)) {
         CONNECT_ATTACH_RETURN(ENXIO);
     }
+
+    /* A server that gets no notice of a client's last detach is cleaned up
+     * after by whoever attaches next. Not under the vec_slocks below: it waits
+     * for a grace period.
+     */
+    if (!remote && !chid_is_global)
+        connect_reclaim_dead(prps);
 
     newvec =
         (kap->index & RTMUX_SIDE_CHANNEL) ? &prpc->chancons : &prpc->fdcons;

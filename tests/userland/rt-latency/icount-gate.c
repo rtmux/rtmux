@@ -502,12 +502,12 @@ static int row_object(uint64_t *out)
 
 /* ---- connection row: a channel's connection from attach to destroy ---- */
 
-/* One channel per sample. A client's last detach from a channel made without
- * the disconnect notice leaves the server's side of the connection published
- * until the channel is destroyed, so repeated attach and detach on one channel
- * adds a slot (and its scan) every time and no count repeats. The destroy
- * reaps it, so this sample covers the whole lifecycle; its cost above the
- * channel row is the connection's.
+/* One channel per sample: the whole lifecycle, from its attach to its destroy.
+ * Its cost above the channel row is the connection's: the attach, the last
+ * detach (which only marks the server, as the channel asked for no notice) and
+ * the destroy that frees the connection. The reuse row below keeps the channel
+ * and measures the attach and detach in a loop, so it includes the attach's
+ * reap of the previous connection.
  */
 static int row_connect(uint64_t *out)
 {
@@ -523,6 +523,27 @@ static int row_connect(uint64_t *out)
                         (void) __connect_detach((uint64_t) coid),
                         (void) channel_destroy(chid)),
                        out);
+}
+
+static int row_connect_reuse(uint64_t *out)
+{
+    int chid = channel_create(0), coid, rc, failed = 0;
+
+    if (chid == -1)
+        return -2;
+    rc = MEASURE_ROW("connection attach and detach on one channel",
+                     ((void) (coid = connect_attach((uint32_t) 0, 0, chid,
+                                                    RTMUX_SIDE_CHANNEL, 0)),
+                      (void) (failed |= coid == -1 ||
+                                        __connect_detach((uint64_t) coid) != 0)),
+                     out);
+    (void) channel_destroy(chid);
+    if (failed) {
+        printf("icount-gate: FAIL connection-reuse: an attach or detach "
+               "failed\n");
+        return -3;
+    }
+    return rc;
 }
 
 int main(void)
@@ -602,6 +623,14 @@ int main(void)
     rc = row_connect(&n);
     if (rc == 0)
         printf("icount-gate: row connection-lifecycle count %llu samples %d "
+               "identical\n",
+               (unsigned long long) n, SAMPLES);
+    else
+        fails++;
+
+    rc = row_connect_reuse(&n);
+    if (rc == 0)
+        printf("icount-gate: row connection-reuse count %llu samples %d "
                "identical\n",
                (unsigned long long) n, SAMPLES);
     else

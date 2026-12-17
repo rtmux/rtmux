@@ -312,8 +312,9 @@ For local channels:
   still set leaves the free to the server: a `CHF_DISCONNECT` channel gets the
   notice, and the server's `ConnectDetach` of its scoid, or the destroy's
   re-read, frees it; for any other channel `connect_detach` removes the slot
-  itself (below), and `connect_client_drop` leaves it to the destroy or to
-  process exit, as it does a remote connection, which gets no notice from it.
+  itself (below), and `connect_client_drop` leaves it to the next attach to the
+  server, the destroy or process exit; a remote connection, which gets no
+  notice, is left to the last two.
 - A virtual connection (`COF_VCONNECT`, another quality of service on the same
   server connection) holds a reference on its master, taken only while the
   master's `links` is not 0 (an attach otherwise searches again), and has no
@@ -328,6 +329,29 @@ For local channels:
   server's slot itself; it removes it, and frees, only while the slot still names
   the connection.  A channel destroy or a server `ConnectDetach` that removed it
   first frees the connection instead.
+
+- The next attach to the server (`connect_reclaim_dead`, before it takes the
+  vec_slocks) reaps the connections of no-notice channels that no client
+  references. `connect_client_drop` only counts itself in the server's
+  `reclaim_gen`.  While that differs from `reclaim_idle` the attach looks at
+  64 slots from where the last scan stopped (`reclaim_at`) and removes up to
+  eight under `vec_slock`, only while a slot still names a connection of a
+  local channel without the notice, with `links` 0.  A pass over every slot
+  (`reclaim_cover` counts the slots covered) that finds no more, and began
+  after the drops up to `reclaim_pass`, sets `reclaim_idle` to that count; a
+  drop since is counted past it and starts the next pass, so none is lost to a
+  scan that stopped short.  Each reaped connection is claimed, taken off the
+  server's limits as a channel destroy frees it, and freed after a later grace
+  period (`rcu_sched_defer`): an attach waits for one only once four are
+  waiting.  A close or an exit waits for none.  A client that attaches and
+  detaches in a loop therefore leaves its last connection and up to a few
+  reaped ones awaiting their grace period (without the reap the loop fills the
+  server's chancons and the connection pool: a client was refused after 8400
+  to 12900 cycles).  A reaped scoid is free for the next attach, and a
+  notification the client queued before its last detach may still carry it: a
+  server that needs a client's connection by its scoid asks for the notice.
+  `tests/spin/channel-teardown-drop.pml` has the reap as actor A, with
+  controls for the grace period and the slot ownership.
 
 The side that loses the claim still touches the connection after the winner may
 have started its free.  That is safe because `connect_soul_free()` runs

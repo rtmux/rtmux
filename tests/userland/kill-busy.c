@@ -104,6 +104,10 @@
 #define KILL_CREATE_JOIN_MS KB_STR(KILL_CREATE_JOIN_MS_N)
 #define KILL_CREATE_JOIN_NS (KILL_CREATE_JOIN_MS_N * 1000000ULL)
 #define KILL_CREATE_JOIN_ROUNDS 6
+/* The held interleaving is rare (about one round in four): the rounds go on,
+ * up to this many, until one is held.
+ */
+#define KILL_CREATE_JOIN_ROUNDS_MAX 24
 #define KB_STR_(x) #x
 #define KB_STR(x) KB_STR_(x)
 /* The slow file: its size, and how its server answers a read, a chunk at a
@@ -2388,12 +2392,15 @@ void test_kill_create(void)
 void test_kill_create_join(void)
 {
     char detail[64];
-    int held = 0;
+    int held = 0, rounds = 0;
 
-    for (int i = 0; i < KILL_CREATE_JOIN_ROUNDS; i++)
+    while (rounds < KILL_CREATE_JOIN_ROUNDS ||
+           (!held && rounds < KILL_CREATE_JOIN_ROUNDS_MAX)) {
         held += kill_during_create("kill_during_thread_create_join", true);
+        rounds++;
+    }
     (void) snprintf(detail, sizeof detail, "held in %d of %d rounds", held,
-                    KILL_CREATE_JOIN_ROUNDS);
+                    rounds);
     printf("  INFO  kill_during_thread_create_join: %s\n", detail);
     check(held > 0,
           "kill_during_thread_create_join: a kill's wake of the waiting "

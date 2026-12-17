@@ -35,6 +35,7 @@ the exact configuration of that run.
 | Semaphore wait and post between two threads instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Semaphore wait and post between two threads instruction count |
 | Channel create and destroy instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Channel create and destroy instruction count |
 | Connection attach, detach and reap instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Connection attach, detach and reap instruction count |
+| Connection attach and detach on one channel instruction count | exactly the recorded count, ten identical samples | instruction-count gate blocks below (`make check-icount-gate`) | qemu-only PB-TIMER-RDTIME | gated: Connection attach and detach on one channel instruction count |
 
 ## Measurement Block Format
 
@@ -5631,13 +5632,16 @@ The rows below are the segments gated so far:
   from the freelist, so it does not reach the surplus heap return that
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
 - connection lifecycle: a channel created, one connection attached and detached, the
-  channel destroyed, one sample each. A last client detach from a channel made without
-  the disconnect notice leaves the server's side of the connection published until
-  the channel is destroyed, so a loop of attach and detach on one channel adds a slot
-  and a longer scan every time (the count rose by 12 per cycle, and the attach failed
-  with `EAGAIN` after 12928 cycles); no count repeats there. The destroy reaps the
-  connection, so this row repeats and covers the whole lifecycle. Its count above the
-  channel row is the connection's share.
+  channel destroyed, one sample each. Its count above the channel row is the
+  connection's share;
+- connection reuse: one connection attached and detached on a channel kept across the
+  samples. A last client detach from a channel made without the disconnect notice used
+  to leave the server's side of the connection published until the channel was
+  destroyed, so a loop of attach and detach added a slot and a longer scan every time
+  (the count rose by 12 per cycle, and the attach failed after 8400 to 12900 cycles);
+  the next attach to the server now reaps it and defers the free past a grace period,
+  so this row repeats and includes the reap but not that grace period, which an attach
+  in four waits for (the gate keeps the lowest samples).
 
 The yield and message brackets span a blocked endpoint, so they count the
 peer's executed instructions between the two reads of the sender; they are
@@ -5804,9 +5808,28 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 10458
-p99-count: 10458
-budget-count: 10458
+max-count: 10820
+p99-count: 10820
+budget-count: 10820
+histogram-artifact: build/lkl-logs/icount-gate-1.log
+```
+
+```rt-budget
+class: Connection attach and detach on one channel instruction count
+unit: count
+gate-row: connection-reuse
+command: EMU_ICOUNT=1 CPUS=1 scripts/qemu-regress.sh --mode icount-gate --keep-logs
+config-hash: sha256:77a8d0b442b101a08775da1959f94858a10a9d3db64a4fac8793508f053a1ba9
+compiler: riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 15.2.0
+clock-shift: 1
+target: qemu-system-riscv64 (11.0.0) virt, 1 vCPU, 256M, TCG single-thread, -icount shift=1
+platform: qemu-only PB-TIMER-RDTIME
+opensbi: QEMU bundled default (-bios default)
+kernel-git-sha: unknown
+samples: 10
+max-count: 4360
+p99-count: 4360
+budget-count: 4360
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

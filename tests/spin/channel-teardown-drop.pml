@@ -28,6 +28,12 @@
  *         [vec_slock] slot names cop and links == 0 -> vector_rem [unlock]
  *         then, past preemption checkpoints, free.
  *
+ *   A = connect_reclaim_dead, in the next attach to the server of a channel
+ *       with no notice (not with NOTICE):
+ *         [vec_slock] slot names cop and links == 0 -> vector_rem [unlock]
+ *         then rcu_sched_synchronize; FIX: claim, free. C leaves such a
+ *         connection in the slot, and A (or D, or process exit) reaps it.
+ *
  * free = connect_soul_free = rcu_sched_synchronize + object_free.
  * rcu_sched_synchronize waits for every hart inside a kernel call to reach a
  * checkpoint, so D's slot iteration, C's connobj_rcu section and R's drop
@@ -47,12 +53,14 @@
  *
  * Scenario macros:
  *   -DWITH_D  channel destroy        -DWITH_S  server detach of the scoid
+ *   -DWITH_A  the reclaim of the next attach (not with NOTICE)
  *   -DWITH_C  last drop by connect_client_drop
  *   -DWITH_R  last drop by connect_detach (not with WITH_C: one last drop)
  *   -DNOTICE  the channel has RTMUX_FLG_CHF_DISCONNECT
  *   -DCLIENT_GONE  links starts 0 (the last drop already ran)
  *   -DFIX     the fix; -DNO_REREAD, -DNO_CLAIM, -DNO_SLOTOWN each remove one
- *             part of it, to show that part is needed
+ *             part of it, to show that part is needed; -DNO_SYNC makes A free
+ *             without waiting for the last drop's read section
  */
 
 #define NULLCH 0
@@ -181,6 +189,34 @@ active proctype srv_detach() {
 }
 #endif
 
+#ifdef WITH_A
+active proctype reclaimer() {
+    bool got = false, won;
+    atomic {
+        if
+        :: slot && links == 0 -> TOUCH; slot = false; got = true
+        :: else -> skip
+        fi
+    }
+    if
+    :: got ->
+        /* the claim, then the free after a grace period (rcu_sched_defer) */
+        claim(won);
+        if
+        :: won ->
+#ifndef NO_SYNC
+            atomic { (!rd_l && !rd_d) -> skip }
+#endif
+            atomic { TOUCH; freed++ };
+            assert(freed <= 1)
+        :: else -> skip
+        fi
+    :: else -> skip
+    fi;
+    done++
+}
+#endif
+
 #if defined(WITH_C) || defined(WITH_R)
 #define NL 1
 #else
@@ -196,8 +232,13 @@ active proctype srv_detach() {
 #else
 #define NS 0
 #endif
+#ifdef WITH_A
+#define NA 1
+#else
+#define NA 0
+#endif
 
 init {
-    (done == NL + ND + NS);
+    (done == NL + ND + NS + NA);
     assert(freed == 1 || slot || links != 0);
 }

@@ -146,9 +146,12 @@ void rdecl connect_detach(connect_t *cop, unsigned prio)
  *    up its reference there, which may be the master's last client reference
  *    and is dropped by this same function; the alias is the caller's to free;
  * - anything else (no notice wanted, or a remote connection whose channel
- *    still exists): nothing, as before; channel_destroy / process exit reap it.
- *    connect_detach's vector_rem on the server's chancons is not safe from a
- *    live client.
+ *    still exists): nothing here. channel_destroy and process exit reap it,
+ *    and for a local channel with no notice the next attach to its server
+ *    does too (connect_reclaim_dead): this drop only counts itself in the
+ *    server's reclaim_gen. connect_detach's vector_rem on the server's
+ *    chancons is not safe from a live client, and a free here would make
+ *    every close wait for a grace period.
  * Every last drop also clears cop->process first: once no client reference is
  * left, the client may exit and its process be freed while the server still
  * holds the connection, and lookup_rcvid() and ConnectClientInfo() must find no
@@ -194,6 +197,8 @@ int rdecl connect_client_drop(connect_t *cop, unsigned prio)
      */
     if (!reap)
         __atomic_store_n(&cop->process, NULL, __ATOMIC_RELEASE);
+    if (chp && !reap && connect_reclaimable(cop, chp))
+        __atomic_add_fetch(&chp->process->reclaim_gen, 1, __ATOMIC_RELEASE);
     if (chp && !(cop->flags & COF_NETCON)) {
         if ((chp->flags & RTMUX_FLG_CHF_DISCONNECT) &&
             !(chp->flags & RTMUX_FLG_CHF_GLOBAL)) {
