@@ -744,12 +744,15 @@ static void *srv_thread(void *arg)
                 uint64_t ns = (uint64_t) ACK_TIMEOUT_MS * 1000000;
 
                 if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE,
-                                    NULL, &ns, NULL) != -1) {
+                                    NULL, &ns, NULL) == -1) {
+                    sv->unblocked = -1;
+                } else {
                     sv->unblocked = msg_receive_notification(sv->chid, &n, sizeof n,
                                                              NULL) == 0 &&
                                     n.code == _NOTIFICATION_CODE_UNBLOCK &&
                                     n.value.sival_int == rcvid;
-                    (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+                    if (__timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL) == -1)
+                        sv->unblocked = -1;
                 }
             } else {
                 while (!atomic_load(&sv->stop))
@@ -809,7 +812,8 @@ static pid_t waitpid_bounded(pid_t pid, int *status)
         return -1;
     got = waitpid(pid, status, 0);
     saved = errno;
-    (void) __timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+    if (__timer_timeout(CLOCK_MONOTONIC, 0, NULL, NULL, NULL) == -1)
+        test_fail("waitpid fixture", "could not clear timeout");
     errno = saved;
     return got;
 }
@@ -847,6 +851,15 @@ static void test_deferred_exit(int fd)
         check(got == pid && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS,
               "waitpid after deferred _PROC_EXIT",
               got == -1 ? strerror(wait_error) : "unexpected child status");
+        /* Reap the child before inject_run's unbounded waitpid. */
+        if (got != pid) {
+            (void) kill(pid, SIGKILL);
+            got = waitpid_bounded(pid, &status);
+            if (got != pid) {
+                test_fail("exit-unblock cleanup", strerror(errno));
+                goto out;
+            }
+        }
         snprintf(pidarg, sizeof pidarg, "%d", (int) pid);
         int rc = inject_run("exit-status", pidarg, NULL);
 
@@ -859,12 +872,7 @@ static void test_deferred_exit(int fd)
                   "transfer claim did not defer teardown");
         }
     }
-    if (got != pid) {
-        (void) kill(pid, SIGKILL);
-        got = waitpid_bounded(pid, &status);
-        wait_error = errno;
-        check(got == pid, "exit-unblock cleanup reaps child", strerror(wait_error));
-    }
+out:
     gauge_check(fd, "exit after deferred second pass", "soul.process.used",
                 process0);
 }
@@ -989,9 +997,13 @@ static void test_timed_send_kill(int fd, int unblock)
         chid = -1;
     }
     (void) pthread_join(th, NULL);
-    if (unblock)
-        check(sv.unblocked, "SIGKILL delivers UNBLOCK to a live server",
-              "missing UNBLOCK notification for the blocked request");
+    if (unblock && atomic_load(&held)) {
+        if (sv.unblocked < 0)
+            test_fail("timed-send fixture", "could not set or clear receive timeout");
+        else
+            check(sv.unblocked, "SIGKILL delivers UNBLOCK to a live server",
+                  "missing UNBLOCK notification for the blocked request");
+    }
     if (chid != -1)
         (void) channel_destroy(chid);
     gauge_check(fd, "SIGKILL in a timed MsgSend", "soul.timer.used", timer0);
