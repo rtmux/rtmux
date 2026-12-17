@@ -642,9 +642,11 @@ static int sh_read_line_body(struct sh *sh,
         /* Not a terminal: one line, a byte at a time. A signal that is trapped
          * ends the read, runs its action, and the read goes on.
          */
+        bool too_long = false;
+
         fputs(prompt, stdout);
         fflush(stdout);
-        while (len + 1 < outsz) {
+        for (;;) {
             char ch;
             ssize_t r;
 
@@ -657,11 +659,20 @@ static int sh_read_line_body(struct sh *sh,
                 continue;
             if (r <= 0)
                 break;
-            out[len++] = ch;
+            /* Past out, the line is read to its end: its tail is no command. */
+            if (len + 1 < outsz)
+                out[len++] = ch;
+            else if (ch != '\n')
+                too_long = true;
             if (ch == '\n')
                 break;
         }
         out[len] = '\0';
+        if (too_long) {
+            fputs("sh: line too long\n", stderr);
+            out[0] = '\0';
+            return 0;
+        }
         return len == 0 ? -1 : 0;
     }
     buf[0] = '\0';
@@ -1048,6 +1059,21 @@ static char ifs_joiner(void)
     return ifs_value()[0];
 }
 
+/* Append $1..$n to *buf, separated by sep (none when '\0'): 0, or -1. */
+static int sh_append_params(struct sh *sh,
+                            char **buf,
+                            size_t *len,
+                            size_t *cap,
+                            char sep)
+{
+    for (int i = 0; i < sh->nparams; i++) {
+        if ((i > 0 && sep && append_char(buf, len, cap, sep) != 0) ||
+            append_str(buf, len, cap, sh->params[i]) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 /* Join $1..$n with the joiner of "$*" into a fresh buffer ("" when empty). */
 static char *sh_join_params(struct sh *sh)
 {
@@ -1055,14 +1081,9 @@ static char *sh_join_params(struct sh *sh)
     size_t len = 0;
     size_t cap = 0;
 
-    const char joiner = ifs_joiner();
-
-    for (int i = 0; i < sh->nparams; i++) {
-        if ((i > 0 && joiner && append_char(&buf, &len, &cap, joiner) != 0) ||
-            append_str(&buf, &len, &cap, sh->params[i]) != 0) {
-            free(buf);
-            return NULL;
-        }
+    if (sh_append_params(sh, &buf, &len, &cap, ifs_joiner()) != 0) {
+        free(buf);
+        return NULL;
     }
     return buf ? buf : strdup("");
 }
@@ -1403,16 +1424,9 @@ static int expand_dollar(struct sh *sh,
         return append_str(buf, len, cap, tmp);
     }
     if (*p == '@' || *p == '*') { /* join $1..$n; tokenize splits "$@" */
-        char sep = *p == '@' ? ' ' : ifs_joiner();
-
         *pp = p + 1;
-        for (int i = 0; i < sh->nparams; i++) {
-            if (i > 0 && sep && append_char(buf, len, cap, sep) != 0)
-                return -1;
-            if (append_str(buf, len, cap, sh->params[i]) != 0)
-                return -1;
-        }
-        return 0;
+        return sh_append_params(sh, buf, len, cap,
+                                *p == '@' ? ' ' : ifs_joiner());
     }
     if (isdigit((unsigned char) *p)) { /* $0..$9 (multi-digit needs ${10}) */
         char dn[2] = {*p, '\0'};
@@ -1424,15 +1438,31 @@ static int expand_dollar(struct sh *sh,
     }
     if (!is_name_char((unsigned char) *p))
         return append_char(buf, len, cap, '$');
-    while (is_name_char((unsigned char) *p) && n + 1 < sizeof(name))
-        name[n++] = *p++;
-    while (is_name_char((unsigned char) *p))
-        p++;
-    name[n] = '\0';
-    *pp = p;
-    value = sh_scalar_param(sh, name);
-    nounset_check(sh, name, value);
-    return append_str(buf, len, cap, value ? value : "");
+    {
+        const char *start = p;
+        char *long_name = NULL;
+        const char *key = name;
+        int rc;
+
+        while (is_name_char((unsigned char) *p))
+            p++;
+        *pp = p;
+        n = (size_t) (p - start);
+
+        /* A name too long for name[] is looked up whole, as sh_set stores it.
+         */
+        if (n < sizeof(name)) {
+            memcpy(name, start, n);
+            name[n] = '\0';
+        } else if (!(key = long_name = dup_range(start, n))) {
+            return -1;
+        }
+        value = sh_scalar_param(sh, key);
+        nounset_check(sh, key, value);
+        rc = append_str(buf, len, cap, value ? value : "");
+        free(long_name);
+        return rc;
+    }
 }
 
 static int token_add(struct sh_token *tok,
@@ -5290,9 +5320,14 @@ static int run_node_pipeline(struct sh *sh, const struct sh_node *stage)
         close_if_needed(input);
         close(pfd[1]);
         input = pfd[0];
+
+        /* A stage that started but could not be given its state is reaped with
+         * the others.
+         */
+        if (pids[spawned] > 0)
+            spawned++;
         if (err)
             goto out;
-        spawned++;
     }
     int saved[3];
     if (sh_redir_apply(input, -1, -1, saved) == 0)

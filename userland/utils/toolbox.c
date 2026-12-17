@@ -341,26 +341,34 @@ static void usage_all(FILE *out)
         fprintf(out, "  %-10s %s\n", ap->name, ap->usage);
 }
 
+/* Write all len bytes of buf to fd: 0, or -1 and errno. */
+static int write_full(int fd, const char *buf, size_t len)
+{
+    for (size_t off = 0; off < len;) {
+        ssize_t w = write(fd, buf + off, len - off);
+
+        if (w <= 0) {
+            /* write(2) returning 0 isn't an error in POSIX but it stalls the
+             * loop, so surface it as EIO rather than spin.
+             */
+            if (w == 0)
+                errno = EIO;
+            return -1;
+        }
+        off += (size_t) w;
+    }
+    return 0;
+}
+
 static int copy_fd(int in, int out, const char *name)
 {
     static char buf[COPY_BUFSZ];
     ssize_t n;
 
     while ((n = read(in, buf, sizeof(buf))) > 0) {
-        ssize_t off = 0;
-
-        while (off < n) {
-            ssize_t w = write(out, buf + off, (size_t) (n - off));
-            if (w <= 0) {
-                /* write(2) returning 0 isn't an error in POSIX but it stalls
-                 * the copy loop, so surface it as EIO rather than spin.
-                 */
-                if (w == 0)
-                    errno = EIO;
-                fprintf(stderr, "write: %s\n", strerror(errno));
-                return -1;
-            }
-            off += w;
+        if (write_full(out, buf, (size_t) n) != 0) {
+            fprintf(stderr, "write: %s\n", strerror(errno));
+            return -1;
         }
     }
     if (n < 0) {
@@ -445,6 +453,101 @@ static void trim_newline(char *s)
 
     while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r'))
         s[--n] = '\0';
+}
+
+/* Read a line of any length from fp into *bufp, grown as needed (*capp is its
+ * size), newline kept and NUL-terminated: its length, -1 at end of file, or -2
+ * out of memory. The length counts the bytes read, not strlen(), so a NUL in
+ * the line neither cuts it short nor joins the next line to it.
+ */
+static long read_line(FILE *fp, char **bufp, size_t *capp)
+{
+    size_t len = 0;
+    int c;
+
+    for (;;) {
+        if (*capp - len < 2) {
+            size_t ncap = *capp ? *capp * 2 : TOOLBOX_LINE_MAX;
+            char *nbuf = realloc(*bufp, ncap);
+
+            if (!nbuf)
+                return -2;
+            *bufp = nbuf;
+            *capp = ncap;
+        }
+        if ((c = getc(fp)) == EOF) {
+            /* A signal ends neither the line nor the input. */
+            if (ferror(fp) && errno == EINTR) {
+                clearerr(fp);
+                continue;
+            }
+            break;
+        }
+        (*bufp)[len++] = (char) c;
+        if (c == '\n')
+            break;
+    }
+    (*bufp)[len] = '\0';
+    return len ? (long) len : -1;
+}
+
+/* Strip the newline read_line() kept, if any: the length without it. */
+static size_t chop_line(char *line, long len)
+{
+    size_t n = (size_t) len;
+
+    if (n && line[n - 1] == '\n')
+        line[--n] = '\0';
+    return n;
+}
+
+/* The input an applet reads: standard input for "-", or path opened for
+ * reading. NULL, said why, when it cannot be opened.
+ */
+static FILE *open_input(const char *applet, const char *path)
+{
+    /* ipc-send: utils ->
+     * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
+     */
+    FILE *fp = !strcmp(path, "-") ? stdin : fopen(path, "r");
+
+    if (!fp)
+        fprintf(stderr, "%s: %s: %s\n", applet, path, strerror(errno));
+    return fp;
+}
+
+static void close_input(FILE *fp)
+{
+    if (fp != stdin)
+        fclose(fp);
+}
+
+int toolbox_drop_line_tail(FILE *fp, const char *buf, size_t bufsz)
+{
+    int dropped = 0;
+    int c;
+
+    /* buf was cleared before fgets, so a newline anywhere in it is this line's,
+     * even past a NUL the line carried. Without one, a line that ended at end
+     * of file or on an error is complete: reading on would wait on a terminal
+     * for a line nobody typed.
+     */
+    if (bufsz < 2 || memchr(buf, '\n', bufsz - 1) || feof(fp) || ferror(fp))
+        return 0;
+    while ((c = getc(fp)) != '\n') {
+        if (c == EOF) {
+            /* A signal does not end the line: what it left unread would be
+             * taken for the next one.
+             */
+            if (ferror(fp) && errno == EINTR) {
+                clearerr(fp);
+                continue;
+            }
+            break;
+        }
+        dropped = 1;
+    }
+    return dropped;
 }
 
 static int bytes_equal_constant_time(const char *a, const char *b, size_t len)
@@ -943,16 +1046,18 @@ static char *read_password(const char *prompt)
     if (out)
         fflush(out);
 
+    /* A line longer than password is read to its end all the same: its tail
+     * must not be taken for the next login name.
+     */
     size_t len = 0;
-    while (len + 1 < sizeof(password)) {
+    for (;;) {
         char ch;
         ssize_t n = read(tty_fd, &ch, 1);
 
-        if (n <= 0)
+        if (n <= 0 || ch == '\n' || ch == '\r')
             break;
-        if (ch == '\n' || ch == '\r')
-            break;
-        password[len++] = ch;
+        if (len + 1 < sizeof(password))
+            password[len++] = ch;
     }
     password[len] = '\0';
 
@@ -1018,10 +1123,20 @@ static int applet_authtest(int argc, char **argv)
 
 static void login_prompt_name(char *buf, size_t bufsz)
 {
-    fputs("login: ", stdout);
-    fflush(stdout);
-    if (!fgets(buf, (int) bufsz, stdin))
-        exit(0);
+    for (;;) {
+        fputs("login: ", stdout);
+        fflush(stdout);
+        memset(buf, 0, bufsz);
+        if (!fgets(buf, (int) bufsz, stdin))
+            exit(0);
+
+        /* What does not fit is no name, and must not be read as the password;
+         * nor is the prefix that fit, which could name another account.
+         */
+        if (!toolbox_drop_line_tail(stdin, buf, bufsz))
+            break;
+        fputs("invalid login name\n", stdout);
+    }
     trim_newline(buf);
 }
 
@@ -1329,55 +1444,74 @@ static int applet_dns(int argc, char **argv)
     return 0;
 }
 
+/* Connect the clone id of proto to host and port: its data file, open for
+ * reading and writing, or -1. applet names the messages saying why not; NULL
+ * keeps quiet.
+ */
+static int net_dial(const char *applet,
+                    const char *proto,
+                    const char *id,
+                    const char *host,
+                    const char *port)
+{
+    char ctl[80];
+    char file[32];
+    int fd;
+    size_t len;
+
+    if (snprintf(ctl, sizeof(ctl), "connect %s %s\n", host, port) >=
+        (int) sizeof(ctl)) {
+        if (applet)
+            fprintf(stderr, "%s: address too long\n", applet);
+        return -1;
+    }
+    snprintf(file, sizeof(file), "/net/%s/%s/ctl", proto, id);
+
+    /* ipc-send: utils ->
+     * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
+     */
+    fd = open(file, O_WRONLY);
+    if (fd < 0) {
+        if (applet)
+            fprintf(stderr, "%s: %s: %s\n", applet, file, strerror(errno));
+        return -1;
+    }
+    len = strlen(ctl);
+    if (write(fd, ctl, len) != (ssize_t) len) {
+        if (applet)
+            fprintf(stderr, "%s: connect: %s\n", applet, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    snprintf(file, sizeof(file), "/net/%s/%s/data", proto, id);
+
+    /* ipc-send: utils ->
+     * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
+     */
+    fd = open(file, O_RDWR);
+    if (fd < 0 && applet)
+        fprintf(stderr, "%s: %s: %s\n", applet, file, strerror(errno));
+    return fd;
+}
+
 static int fetch_http(const char *applet,
                       const char *host,
                       const char *port,
                       const char *path,
                       bool require_content_length)
 {
-    char ctl[80];
     char req[256];
     char id[8];
-    char file[32];
-    int ctl_fd;
     int data_fd;
     int rc = 1;
     size_t len;
 
     if (net_clone_id("tcp", id, sizeof(id)) != 0)
         return 1;
-    if (snprintf(ctl, sizeof(ctl), "connect %s %s\n", host, port) >=
-        (int) sizeof(ctl)) {
-        fprintf(stderr, "%s: address too long\n", applet);
+    data_fd = net_dial(applet, "tcp", id, host, port);
+    if (data_fd < 0)
         goto out;
-    }
-    snprintf(file, sizeof(file), "/net/tcp/%s/ctl", id);
-
-    /* ipc-send: utils ->
-     * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
-     */
-    ctl_fd = open(file, O_WRONLY);
-    if (ctl_fd < 0) {
-        fprintf(stderr, "%s: %s: %s\n", applet, file, strerror(errno));
-        goto out;
-    }
-    len = strlen(ctl);
-    if (write(ctl_fd, ctl, len) != (ssize_t) len) {
-        fprintf(stderr, "%s: connect: %s\n", applet, strerror(errno));
-        close(ctl_fd);
-        goto out;
-    }
-    close(ctl_fd);
-    snprintf(file, sizeof(file), "/net/tcp/%s/data", id);
-
-    /* ipc-send: utils ->
-     * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
-     */
-    data_fd = open(file, O_RDWR);
-    if (data_fd < 0) {
-        fprintf(stderr, "%s: %s: %s\n", applet, file, strerror(errno));
-        goto out;
-    }
     if (snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", path,
                  host) >= (int) sizeof(req)) {
         fprintf(stderr, "%s: request too long\n", applet);
@@ -1399,16 +1533,9 @@ out:
 
 static int write_all(const char *applet, const char *buf, size_t len)
 {
-    for (size_t off = 0; off < len;) {
-        ssize_t n = write(STDOUT_FILENO, buf + off, len - off);
-
-        if (n <= 0) {
-            if (n == 0)
-                errno = EIO;
-            fprintf(stderr, "%s: stdout: %s\n", applet, strerror(errno));
-            return 1;
-        }
-        off += (size_t) n;
+    if (write_full(STDOUT_FILENO, buf, len) != 0) {
+        fprintf(stderr, "%s: stdout: %s\n", applet, strerror(errno));
+        return 1;
     }
     return 0;
 }
@@ -1585,12 +1712,25 @@ static int applet_httpget(int argc, char **argv)
                       require_content_length);
 }
 
+/* host itself when it is dotted digits, else its A record looked up into addr:
+ * the address to reach host at, or NULL when the lookup failed.
+ */
+static const char *resolve_host(const char *host, char *addr, size_t addrsz)
+{
+    for (const char *p = host; *p != '\0'; p++) {
+        if ((*p < '0' || *p > '9') && *p != '.')
+            return dns_lookup_a(host, addr, addrsz) == 0 ? addr : NULL;
+    }
+    return host;
+}
+
 static int applet_wget(int argc, char **argv)
 {
     char host[32];
     char addr[32];
     char port[8];
     char path[128];
+    const char *target;
     bool require_content_length = false;
 
     if (argc == 3 && !strcmp(argv[2], "--require-content-length")) {
@@ -1604,14 +1744,9 @@ static int applet_wget(int argc, char **argv)
         fprintf(stderr, "wget: only http://HOST[:PORT]/PATH is supported\n");
         return 1;
     }
-    for (const char *p = host; *p != '\0'; p++) {
-        if ((*p < '0' || *p > '9') && *p != '.') {
-            if (dns_lookup_a(host, addr, sizeof(addr)) != 0)
-                return 1;
-            return fetch_http("wget", addr, port, path, require_content_length);
-        }
-    }
-    return fetch_http("wget", host, port, path, require_content_length);
+    if (!(target = resolve_host(host, addr, sizeof(addr))))
+        return 1;
+    return fetch_http("wget", target, port, path, require_content_length);
 }
 
 static void net_close_id(const char *proto, const char *id)
@@ -1792,37 +1927,12 @@ static int net_udp_exchange(const char *host,
                             size_t rxsz)
 {
     char id[8];
-    char path[32];
-    char ctl[80];
     int fd;
     ssize_t n;
 
     if (net_clone_id("udp", id, sizeof(id)) != 0)
         return -1;
-    snprintf(path, sizeof(path), "/net/udp/%s/ctl", id);
-
-    /* ipc-send: utils ->
-     * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
-     */
-    fd = open(path, O_WRONLY);
-    if (fd < 0)
-        goto fail;
-    if (snprintf(ctl, sizeof(ctl), "connect %s %s\n", host, port) >=
-        (int) sizeof(ctl)) {
-        close(fd);
-        goto fail;
-    }
-    if (write(fd, ctl, strlen(ctl)) != (ssize_t) strlen(ctl)) {
-        close(fd);
-        goto fail;
-    }
-    close(fd);
-    snprintf(path, sizeof(path), "/net/udp/%s/data", id);
-
-    /* ipc-send: utils ->
-     * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
-     */
-    fd = open(path, O_RDWR);
+    fd = net_dial(NULL, "udp", id, host, port);
     if (fd < 0)
         goto fail;
     for (int attempt = 0; attempt < 3; attempt++) {
@@ -2036,16 +2146,9 @@ static int ping_once(const char *host,
     ssize_t n;
     int rc;
 
-    if (!expect_fail && !expect_revoke) {
-        for (const char *p = host; *p != '\0'; p++) {
-            if ((*p < '0' || *p > '9') && *p != '.') {
-                if (dns_lookup_a(host, addr, sizeof(addr)) != 0)
-                    return 1;
-                target = addr;
-                break;
-            }
-        }
-    }
+    if (!expect_fail && !expect_revoke &&
+        !(target = resolve_host(host, addr, sizeof(addr))))
+        return 1;
     if (snprintf(line, sizeof(line), "%s %ld\n", target, timeout) >=
         (int) sizeof(line)) {
         fprintf(stderr, "ping: host too long\n");
@@ -2131,6 +2234,38 @@ static int ping_once(const char *host,
     return rc;
 }
 
+/* ping -X N or -XN at argv[*arg], N from 1 to max: 1 with *value and *arg past
+ * it; 0 when argv[*arg] is another option, or when N is missing or out of
+ * range, which then leaves *arg on it.
+ */
+static int ping_opt(int argc,
+                    char **argv,
+                    int *arg,
+                    char flag,
+                    long max,
+                    long *value)
+{
+    const char *o = argv[*arg];
+    const char *text;
+    long v;
+    int next = *arg + 1;
+
+    if (o[0] != '-' || o[1] != flag)
+        return 0;
+    if (o[2] != '\0') {
+        text = o + 2;
+    } else if (next < argc) {
+        text = argv[next++];
+    } else {
+        return 0;
+    }
+    if (parse_positive(text, &v) != 0 || v == 0 || v > max)
+        return 0;
+    *value = v;
+    *arg = next;
+    return 1;
+}
+
 static int applet_ping(int argc, char **argv)
 {
     long count = 3;
@@ -2150,49 +2285,16 @@ static int applet_ping(int argc, char **argv)
         while (arg < argc && argv[arg][0] == '-') {
             if (!strcmp(argv[arg], "-4")) {
                 arg++;
-            } else if (!strcmp(argv[arg], "-c")) {
-                if (++arg >= argc || parse_positive(argv[arg], &count) != 0 ||
-                    count == 0) {
-                    fprintf(stderr,
-                            "usage: ping [-4] [-c COUNT] [-W SEC] HOST\n");
-                    return 1;
-                }
-                arg++;
-            } else if (strncmp(argv[arg], "-c", 2) == 0 &&
-                       argv[arg][2] != '\0') {
-                if (parse_positive(argv[arg] + 2, &count) != 0 || count == 0) {
-                    fprintf(stderr,
-                            "usage: ping [-4] [-c COUNT] [-W SEC] HOST\n");
-                    return 1;
-                }
-                arg++;
-            } else if (!strcmp(argv[arg], "-W")) {
-                if (++arg >= argc || parse_positive(argv[arg], &timeout) != 0 ||
-                    timeout == 0 || timeout > 30) {
-                    fprintf(stderr,
-                            "usage: ping [-4] [-c COUNT] [-W SEC] HOST\n");
-                    return 1;
-                }
-                arg++;
-            } else if (strncmp(argv[arg], "-W", 2) == 0 &&
-                       argv[arg][2] != '\0') {
-                if (parse_positive(argv[arg] + 2, &timeout) != 0 ||
-                    timeout == 0 || timeout > 30) {
-                    fprintf(stderr,
-                            "usage: ping [-4] [-c COUNT] [-W SEC] HOST\n");
-                    return 1;
-                }
-                arg++;
+            } else if (ping_opt(argc, argv, &arg, 'c', LONG_MAX, &count) ||
+                       ping_opt(argc, argv, &arg, 'W', 30, &timeout)) {
+                continue;
             } else {
-                fprintf(stderr, "usage: ping [-4] [-c COUNT] [-W SEC] HOST\n");
-                return 1;
+                goto usage;
             }
         }
     }
-    if (argc != arg + 1) {
-        fprintf(stderr, "usage: ping [-4] [-c COUNT] [-W SEC] HOST\n");
-        return 1;
-    }
+    if (argc != arg + 1)
+        goto usage;
     if (!expect_fail && !expect_revoke)
         printf("PING %s (%s): 56 data bytes\n", argv[arg], argv[arg]);
     for (long seq = 0; seq < count; seq++) {
@@ -2203,6 +2305,10 @@ static int applet_ping(int argc, char **argv)
             sleep(1);
     }
     return rc;
+
+usage:
+    fprintf(stderr, "usage: ping [-4] [-c COUNT] [-W SEC] HOST\n");
+    return 1;
 }
 
 static int decode_escape_text(const char *src, char *dst, size_t dstsz)
@@ -2254,7 +2360,6 @@ static int applet_nc(int argc, char **argv)
     const char *proto = "tcp";
     int arg = 1;
     int udp = 0;
-    int ctl_fd;
     int data_fd;
     int len = 0;
     int rc = 1;
@@ -2305,37 +2410,9 @@ static int applet_nc(int argc, char **argv)
     /* Past the clone every exit goes through done_id: so the netd connection
      * slot (only NETD_SLOTS exist) is always released, not leaked on error.
      */
-    if (snprintf(ctl, sizeof(ctl), "connect %s %s\n", argv[arg],
-                 argv[arg + 1]) >= (int) sizeof(ctl)) {
-        fprintf(stderr, "nc: address too long\n");
+    data_fd = net_dial("nc", proto, id, argv[arg], argv[arg + 1]);
+    if (data_fd < 0)
         goto done_id;
-    }
-    snprintf(out, sizeof(out), "/net/%s/%s/ctl", proto, id);
-
-    /* ipc-send: utils ->
-     * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
-     */
-    ctl_fd = open(out, O_WRONLY);
-    if (ctl_fd < 0) {
-        fprintf(stderr, "nc: %s: %s\n", out, strerror(errno));
-        goto done_id;
-    }
-    if (write(ctl_fd, ctl, strlen(ctl)) != (ssize_t) strlen(ctl)) {
-        fprintf(stderr, "nc: connect: %s\n", strerror(errno));
-        close(ctl_fd);
-        goto done_id;
-    }
-    close(ctl_fd);
-    snprintf(out, sizeof(out), "/net/%s/%s/data", proto, id);
-
-    /* ipc-send: utils ->
-     * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
-     */
-    data_fd = open(out, O_RDWR);
-    if (data_fd < 0) {
-        fprintf(stderr, "nc: %s: %s\n", out, strerror(errno));
-        goto done_id;
-    }
     len = decode_escape_text(argv[arg + 2], out, sizeof(out));
     if (len < 0) {
         fprintf(stderr, "nc: text too long or malformed escape\n");
@@ -2357,10 +2434,8 @@ static int applet_nc(int argc, char **argv)
             fprintf(stderr, "nc: read: %s\n", strerror(errno));
             goto done_fd;
         }
-        if (write(STDOUT_FILENO, rx, (size_t) n) != n) {
-            fprintf(stderr, "nc: stdout: %s\n", strerror(errno));
+        if (write_all("nc", rx, (size_t) n) != 0)
             goto done_fd;
-        }
         if (expect_text) {
             int expect_len =
                 decode_escape_text(expect_text, expect, sizeof(expect));
@@ -2821,27 +2896,28 @@ static int applet_head(int argc, char **argv)
     if (arg == argc)
         argv[--arg] = "-";
 
-    for (int i = arg; i < argc; i++) {
-        FILE *fp;
-        char buf[TOOLBOX_LINE_MAX];
-        long n = 0;
+    char *buf = NULL;
+    size_t cap = 0;
 
-        /* ipc-send: utils ->
-         * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
-         */
-        fp = !strcmp(argv[i], "-") ? stdin : fopen(argv[i], "r");
+    for (int i = arg; i < argc; i++) {
+        FILE *fp = open_input("head", argv[i]);
+        long n = 0, got = -1;
+
         if (!fp) {
-            fprintf(stderr, "head: %s: %s\n", argv[i], strerror(errno));
             rc = 1;
             continue;
         }
-        while (n < lines && fgets(buf, sizeof(buf), fp)) {
+        while (n < lines && (got = read_line(fp, &buf, &cap)) >= 0) {
             fputs(buf, stdout);
             n++;
         }
-        if (fp != stdin)
-            fclose(fp);
+        if (got == -2) {
+            fprintf(stderr, "head: no memory\n");
+            rc = 1;
+        }
+        close_input(fp);
     }
+    free(buf);
     return rc;
 }
 
@@ -5102,36 +5178,50 @@ static int applet_tail(int argc, char **argv)
     for (int i = arg; i < argc; i++) {
         FILE *fp;
         char **ring;
+        size_t *caps;
         long pos = 0;
         long seen = 0;
-        char buf[TOOLBOX_LINE_MAX];
+        size_t slots = (size_t) (lines == 0 ? 1 : lines);
 
-        ring = calloc((size_t) (lines == 0 ? 1 : lines), sizeof(*ring));
-        if (!ring) {
+        /* Each slot keeps its buffer for the line read lines lines later. */
+        ring = calloc(slots, sizeof(*ring));
+        caps = calloc(slots, sizeof(*caps));
+        if (!ring || !caps) {
             fprintf(stderr, "tail: no memory\n");
+            free(ring);
+            free(caps);
             return 1;
         }
 
-        /* ipc-send: utils ->
-         * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
-         */
-        fp = !strcmp(argv[i], "-") ? stdin : fopen(argv[i], "r");
+        fp = open_input("tail", argv[i]);
         if (!fp) {
-            fprintf(stderr, "tail: %s: %s\n", argv[i], strerror(errno));
             free(ring);
+            free(caps);
             rc = 1;
             continue;
         }
-        while (lines > 0 && fgets(buf, sizeof(buf), fp)) {
-            free(ring[pos]);
-            ring[pos] = strdup(buf);
-            if (!ring[pos]) {
-                fprintf(stderr, "tail: no memory\n");
-                rc = 1;
-                break;
-            }
+        long got = -1;
+        char *spare = NULL;
+        size_t spare_cap = 0;
+
+        /* Read into a spare buffer and swap it in only for a whole line: the
+         * read that meets end of input must not touch the oldest line kept.
+         */
+        while (lines > 0 && (got = read_line(fp, &spare, &spare_cap)) >= 0) {
+            char *old = ring[pos];
+            size_t old_cap = caps[pos];
+
+            ring[pos] = spare;
+            caps[pos] = spare_cap;
+            spare = old;
+            spare_cap = old_cap;
             pos = (pos + 1) % lines;
             seen++;
+        }
+        free(spare);
+        if (got == -2) {
+            fprintf(stderr, "tail: no memory\n");
+            rc = 1;
         }
         if (lines > 0) {
             long out = seen < lines ? seen : lines;
@@ -5142,11 +5232,11 @@ static int applet_tail(int argc, char **argv)
                     fputs(s, stdout);
             }
         }
-        for (long j = 0; j < (lines == 0 ? 1 : lines); j++)
+        for (size_t j = 0; j < slots; j++)
             free(ring[j]);
         free(ring);
-        if (fp != stdin)
-            fclose(fp);
+        free(caps);
+        close_input(fp);
     }
     return rc;
 }
@@ -5486,9 +5576,10 @@ static int applet_yes(int argc, char **argv)
             printf("%s%s", i == 1 ? "" : " ", argv[i]);
         if (argc == 1)
             fputs(s, stdout);
-        putchar('\n');
+        /* Nobody reading any more is the end of yes, not a spin. */
+        if (putchar('\n') == EOF || ferror(stdout))
+            return 1;
     }
-    return 0;
 }
 
 /* Fixed-string match with ^/$ anchors, not full BRE. Covers the common shell
@@ -5530,6 +5621,8 @@ static int applet_grep(int argc, char **argv)
          num = false;
     bool as = false, ae = false, matched = false;
     int arg = 1, err = 0, nfiles;
+    char *buf = NULL;
+    size_t cap = 0;
     const char *pat;
     size_t patlen;
 
@@ -5579,33 +5672,26 @@ static int applet_grep(int argc, char **argv)
     nfiles = argc - arg;
 
     for (int i = arg; i < argc; i++) {
-        /* ipc-send: utils ->
-         * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
-         */
-        FILE *fp = !strcmp(argv[i], "-") ? stdin : fopen(argv[i], "r");
-        char buf[TOOLBOX_LINE_MAX];
-        long nmatch = 0, lineno = 0;
+        FILE *fp = open_input("grep", argv[i]);
+        long nmatch = 0, lineno = 0, len;
 
         if (!fp) {
-            fprintf(stderr, "grep: %s: %s\n", argv[i], strerror(errno));
             err = 1;
             continue;
         }
-        while (fgets(buf, sizeof(buf), fp)) {
-            size_t len = strlen(buf);
+        while ((len = read_line(fp, &buf, &cap)) >= 0) {
             bool hit;
 
             lineno++;
-            if (len && buf[len - 1] == '\n')
-                buf[len - 1] = '\0';
+            chop_line(buf, len);
             hit = grep_line(buf, pat, patlen, ci, as, ae);
             if (hit == inv)
                 continue;
             matched = true;
             nmatch++;
             if (quiet) {
-                if (fp != stdin)
-                    fclose(fp);
+                close_input(fp);
+                free(buf);
                 return 0;
             }
             if (listf)
@@ -5618,8 +5704,11 @@ static int applet_grep(int argc, char **argv)
                 puts(buf);
             }
         }
-        if (fp != stdin)
-            fclose(fp);
+        close_input(fp);
+        if (len == -2) {
+            fprintf(stderr, "grep: no memory\n");
+            err = 1;
+        }
         if (listf) {
             if (nmatch)
                 puts(argv[i]);
@@ -5629,6 +5718,7 @@ static int applet_grep(int argc, char **argv)
             printf("%ld\n", nmatch);
         }
     }
+    free(buf);
     return err ? 2 : (matched ? 0 : 1);
 }
 
@@ -5775,6 +5865,8 @@ static int applet_cut(int argc, char **argv)
     const char *list = NULL;
     bool chars = false;
     int arg = 1, rc = 0;
+    char *buf = NULL;
+    size_t cap = 0;
 
     for (; arg < argc && argv[arg][0] == '-' && argv[arg][1]; arg++) {
         const char *o = argv[arg];
@@ -5803,22 +5895,16 @@ static int applet_cut(int argc, char **argv)
         argv[--arg] = "-";
 
     for (int i = arg; i < argc; i++) {
-        /* ipc-send: utils ->
-         * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
-         */
-        FILE *fp = !strcmp(argv[i], "-") ? stdin : fopen(argv[i], "r");
-        char buf[TOOLBOX_LINE_MAX];
+        FILE *fp = open_input("cut", argv[i]);
+        long got;
 
         if (!fp) {
-            fprintf(stderr, "cut: %s: %s\n", argv[i], strerror(errno));
             rc = 1;
             continue;
         }
-        while (fgets(buf, sizeof(buf), fp)) {
-            size_t len = strlen(buf);
+        while ((got = read_line(fp, &buf, &cap)) >= 0) {
+            size_t len = chop_line(buf, got);
 
-            if (len && buf[len - 1] == '\n')
-                buf[--len] = '\0';
             if (chars) {
                 for (size_t k = 0; k < len; k++) {
                     if (cut_in_list(list, (long) k + 1))
@@ -5848,9 +5934,13 @@ static int applet_cut(int argc, char **argv)
             }
             putchar('\n');
         }
-        if (fp != stdin)
-            fclose(fp);
+        close_input(fp);
+        if (got == -2) {
+            fprintf(stderr, "cut: no memory\n");
+            rc = 1;
+        }
     }
+    free(buf);
     return rc;
 usage:
     fprintf(stderr, "usage: cut -d DELIM -f LIST | -c LIST [FILE ...]\n");
@@ -5885,6 +5975,9 @@ static int applet_sort(int argc, char **argv)
     int arg = 1, rc = 0;
     char **lines = NULL;
     size_t nlines = 0, cap = 0;
+    char *buf = NULL;
+    size_t bufcap = 0;
+    long len = -1;
 
     sort_numeric = sort_fold = sort_ignb = false;
     for (; arg < argc && argv[arg][0] == '-' && argv[arg][1]; arg++) {
@@ -5914,48 +6007,34 @@ static int applet_sort(int argc, char **argv)
     if (arg == argc)
         argv[--arg] = "-";
     for (int i = arg; i < argc; i++) {
-        /* ipc-send: utils ->
-         * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
-         */
-        FILE *fp = !strcmp(argv[i], "-") ? stdin : fopen(argv[i], "r");
-        char buf[TOOLBOX_LINE_MAX];
+        FILE *fp = open_input("sort", argv[i]);
 
         if (!fp) {
-            fprintf(stderr, "sort: %s: %s\n", argv[i], strerror(errno));
             rc = 1;
             continue;
         }
-        while (fgets(buf, sizeof(buf), fp)) {
-            size_t len = strlen(buf);
-
-            if (len && buf[len - 1] == '\n')
-                buf[len - 1] = '\0';
+        while ((len = read_line(fp, &buf, &bufcap)) >= 0) {
+            chop_line(buf, len);
             if (nlines == cap) {
                 size_t ncap = cap ? cap * 2 : 64;
                 char **tmp = realloc(lines, ncap * sizeof(*lines));
 
-                if (!tmp) {
-                    fprintf(stderr, "sort: out of memory\n");
-                    rc = 1;
-                    if (fp != stdin)
-                        fclose(fp);
-                    goto done;
-                }
+                if (!tmp)
+                    break;
                 lines = tmp;
                 cap = ncap;
             }
-            lines[nlines] = strdup(buf);
-            if (!lines[nlines]) {
-                fprintf(stderr, "sort: out of memory\n");
-                rc = 1;
-                if (fp != stdin)
-                    fclose(fp);
-                goto done;
-            }
+            if (!(lines[nlines] = strdup(buf)))
+                break;
             nlines++;
         }
-        if (fp != stdin)
-            fclose(fp);
+        if (len != -1) {
+            fprintf(stderr, "sort: out of memory\n");
+            rc = 1;
+            close_input(fp);
+            goto done;
+        }
+        close_input(fp);
     }
     qsort(lines, nlines, sizeof(*lines), sort_cmp);
     for (size_t i = 0; i < nlines; i++) {
@@ -5973,6 +6052,7 @@ done:
     for (size_t i = 0; i < nlines; i++)
         free(lines[i]);
     free(lines);
+    free(buf);
     return rc;
 }
 
@@ -5993,9 +6073,10 @@ static int applet_uniq(int argc, char **argv)
 {
     bool c = false, d = false, u = false, have_prev = false;
     int arg = 1;
-    long count = 0;
+    long count = 0, len;
     FILE *fp;
-    char cur[TOOLBOX_LINE_MAX], prev[TOOLBOX_LINE_MAX];
+    char *cur = NULL, *prev = NULL;
+    size_t cur_cap = 0, prev_cap = 0;
 
     for (; arg < argc && argv[arg][0] == '-' && argv[arg][1]; arg++) {
         for (const char *p = argv[arg] + 1; *p; p++) {
@@ -6016,35 +6097,35 @@ static int applet_uniq(int argc, char **argv)
         }
     }
 
-    /* ipc-send: utils ->
-     * roottask-fsio,roottask-core,romfs,lkl-fsd,lkl-netd,dev-nvme,dev-serial,pipe,logger-ring
-     */
-    fp = (arg >= argc || !strcmp(argv[arg], "-")) ? stdin
-                                                  : fopen(argv[arg], "r");
-    if (!fp) {
-        fprintf(stderr, "uniq: %s: %s\n", argv[arg], strerror(errno));
+    fp = open_input("uniq", arg < argc ? argv[arg] : "-");
+    if (!fp)
         return 1;
-    }
-    while (fgets(cur, sizeof(cur), fp)) {
-        size_t len = strlen(cur);
-
-        if (len && cur[len - 1] == '\n')
-            cur[len - 1] = '\0';
+    while ((len = read_line(fp, &cur, &cur_cap)) >= 0) {
+        chop_line(cur, len);
         if (have_prev && !strcmp(cur, prev)) {
             count++;
             continue;
         }
         if (have_prev)
             uniq_emit(prev, count, c, d, u);
-        strcpy(prev, cur);
+
+        /* The line just read is the one the next is compared with. */
+        char *swap = prev;
+        size_t swap_cap = prev_cap;
+
+        prev = cur;
+        prev_cap = cur_cap;
+        cur = swap;
+        cur_cap = swap_cap;
         count = 1;
         have_prev = true;
     }
     if (have_prev)
         uniq_emit(prev, count, c, d, u);
-    if (fp != stdin)
-        fclose(fp);
-    return 0;
+    close_input(fp);
+    free(cur);
+    free(prev);
+    return len == -2;
 }
 
 /* kill */
@@ -6229,8 +6310,11 @@ static int applet_xargs(int argc, char **argv)
     if (!fatal) {
         if (n > base && xargs_flush(cmd_argv, base, &n) != 0)
             rc = 1;
-        else if (!saw_token && xargs_run(cmd_argv) != 0)
-            rc = 1;
+        else if (!saw_token) {
+            cmd_argv[base] = NULL; /* the command once, with no input */
+            if (xargs_run(cmd_argv) != 0)
+                rc = 1;
+        }
     }
     return rc;
 }

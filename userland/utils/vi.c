@@ -1259,15 +1259,15 @@ static void vi_backspace(struct vi *vi)
         vi->dirty = 1;
         vi->redraw = VI_REDRAW_LINE;
     } else if (vi->cy > 0) {
-        size_t old_len = vi->buf.line[vi->cy - 1].len;
-        if (vi_line_reserve(&vi->buf.line[vi->cy - 1],
-                            old_len + line->len + 1) != 0)
+        size_t prev = vi->cy - 1;
+        size_t old_len = vi->buf.line[prev].len;
+        if (vi_line_reserve(&vi->buf.line[prev], old_len + line->len + 1) != 0)
             return;
-        memcpy(vi->buf.line[vi->cy - 1].data + old_len, line->data,
-               line->len + 1);
-        vi->buf.line[vi->cy - 1].len += line->len;
+        memcpy(vi->buf.line[prev].data + old_len, line->data, line->len + 1);
+        vi->buf.line[prev].len += line->len;
+        /* Deleting the last line already moves the cursor up to prev. */
         vi_delete_line(vi, vi->cy);
-        vi->cy--;
+        vi->cy = prev;
         vi->cx = old_len;
         vi->dirty = 1;
         vi->redraw = VI_REDRAW_SCREEN;
@@ -1383,11 +1383,11 @@ static void vi_search_step(struct vi *vi, int forward)
             if (offset == 0) {
                 c_start = vi->cx + 1;
             } else if (offset == vi->buf.count) {
-                if (vi->cx >= plen)
-                    c_end = vi->cx - 1;
-                else
+                /* Back on the cursor's line: the matches starting before it. */
+                if (vi->cx == 0)
                     continue;
-                c_end = vi->cx < c_end ? vi->cx : c_end;
+                if (vi->cx - 1 < c_end)
+                    c_end = vi->cx - 1;
             }
 
             if (c_start <= c_end) {
@@ -1881,6 +1881,17 @@ static int vi_motion_key(struct vi *vi, int c)
     }
 }
 
+/* Add the digit c to the count being typed. */
+static void vi_count_digit(struct vi *vi, int c)
+{
+    size_t digit = (size_t) (c - '0');
+
+    if (vi->count > (VI_COUNT_MAX - digit) / 10)
+        vi->count = VI_COUNT_MAX; /* clamp: no wrap, no multi-second loop */
+    else
+        vi->count = vi->count * 10 + digit;
+}
+
 static void vi_normal_key(struct vi *vi, int c)
 {
     if (c >= '0' && c <= '9') {
@@ -1889,11 +1900,7 @@ static void vi_normal_key(struct vi *vi, int c)
             vi->last_key = c;
             return;
         }
-        size_t digit = (size_t) (c - '0');
-        if (vi->count > (VI_COUNT_MAX - digit) / 10)
-            vi->count = VI_COUNT_MAX; /* clamp: no wrap, no multi-second loop */
-        else
-            vi->count = vi->count * 10 + digit;
+        vi_count_digit(vi, c);
         return;
     }
 
@@ -2027,18 +2034,7 @@ static void vi_normal_key(struct vi *vi, int c)
         vi_request_redraw(vi, VI_REDRAW_LINE);
         break;
     }
-    case 'D': {
-        vi_get_and_reset_count(vi);
-        struct vi_line *line = &vi->buf.line[vi->cy];
-        if (vi->cx < line->len) {
-            vi_yank_text(vi, line->data + vi->cx, line->len - vi->cx, 0);
-            line->len = vi->cx;
-            line->data[vi->cx] = '\0';
-            vi->dirty = 1;
-            vi_request_redraw(vi, VI_REDRAW_LINE);
-        }
-        break;
-    }
+    case 'D':
     case 'C': {
         vi_get_and_reset_count(vi);
         struct vi_line *line = &vi->buf.line[vi->cy];
@@ -2049,8 +2045,10 @@ static void vi_normal_key(struct vi *vi, int c)
             vi->dirty = 1;
             vi_request_redraw(vi, VI_REDRAW_LINE);
         }
-        vi->insert = 1;
-        vi_request_redraw(vi, VI_REDRAW_STATUS);
+        if (c == 'C') {
+            vi->insert = 1;
+            vi_request_redraw(vi, VI_REDRAW_STATUS);
+        }
         break;
     }
     case 'r': {
@@ -2099,6 +2097,12 @@ static void vi_normal_key(struct vi *vi, int c)
     case 'd':
         if (vi->last_key == 'd') {
             size_t count = vi_get_and_reset_count(vi);
+
+            /* Past the last line there is nothing to delete: going on would
+             * blank the line above, which the yank did not keep.
+             */
+            if (count > vi->buf.count - vi->cy)
+                count = vi->buf.count - vi->cy;
             vi_yank_line(vi, count);
             size_t deleted = 0;
             for (size_t i = 0; i < count; i++) {
@@ -2204,6 +2208,26 @@ static int vi_pos_selected(struct vi *vi, size_t filerow, size_t i)
     return 1;
 }
 
+/* The columns [*from, *to) of row r, line ln, in the charwise selection
+ * [sy,sx]..[ey,ex]; *from <= *to <= ln->len.
+ */
+static void vi_visual_row_span(const struct vi_line *ln,
+                               size_t r,
+                               size_t sy,
+                               size_t sx,
+                               size_t ey,
+                               size_t ex,
+                               size_t *from,
+                               size_t *to)
+{
+    *from = r == sy ? sx : 0;
+    *to = r == ey ? ex + 1 : ln->len; /* exclusive upper */
+    if (*to > ln->len)
+        *to = ln->len;
+    if (*from > *to)
+        *from = *to;
+}
+
 /* Copy the selected span into the yank register without moving the cursor, so a
  * following delete still sees the original selection range. Charwise spans join
  * rows with newlines; linewise mirrors vi_yank_line's per-line format.
@@ -2225,14 +2249,9 @@ static void vi_visual_yank(struct vi *vi)
     /* Charwise: build the inclusive span [sy,sx]..[ey,ex]. */
     size_t total = 0;
     for (size_t r = sy; r <= ey; r++) {
-        struct vi_line *ln = &vi->buf.line[r];
-        size_t from = r == sy ? sx : 0;
-        size_t to = r == ey ? (ex + 1) : ln->len; /* exclusive upper */
-        if (from > ln->len)
-            from = ln->len;
-        if (to > ln->len)
-            to = ln->len;
-        size_t seg = to > from ? to - from : 0;
+        size_t from, to;
+        vi_visual_row_span(&vi->buf.line[r], r, sy, sx, ey, ex, &from, &to);
+        size_t seg = to - from;
         size_t extra = r != ey ? 1 : 0; /* newline between rows */
         if (total > SIZE_MAX - seg - extra - 1)
             return; /* selection too large to hold in one buffer */
@@ -2244,17 +2263,10 @@ static void vi_visual_yank(struct vi *vi)
         return;
     size_t pos = 0;
     for (size_t r = sy; r <= ey; r++) {
-        struct vi_line *ln = &vi->buf.line[r];
-        size_t from = r == sy ? sx : 0;
-        size_t to = r == ey ? (ex + 1) : ln->len;
-        if (from > ln->len)
-            from = ln->len;
-        if (to > ln->len)
-            to = ln->len;
-        if (to > from) {
-            memcpy(buf + pos, ln->data + from, to - from);
-            pos += to - from;
-        }
+        size_t from, to;
+        vi_visual_row_span(&vi->buf.line[r], r, sy, sx, ey, ex, &from, &to);
+        memcpy(buf + pos, vi->buf.line[r].data + from, to - from);
+        pos += to - from;
         if (r != ey)
             buf[pos++] = '\n';
     }
@@ -2336,11 +2348,7 @@ static void vi_visual_delete(struct vi *vi)
 static void vi_visual_key(struct vi *vi, int c)
 {
     if (c >= '0' && c <= '9' && (c != '0' || vi->count > 0)) {
-        size_t digit = (size_t) (c - '0');
-        if (vi->count > (VI_COUNT_MAX - digit) / 10)
-            vi->count = VI_COUNT_MAX;
-        else
-            vi->count = vi->count * 10 + digit;
+        vi_count_digit(vi, c);
         return;
     }
 

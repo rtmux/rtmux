@@ -30,6 +30,7 @@ const char **makevfslist(char *fslist)
 
     if (!fslist)
         return NULL;
+    skipvfs = 0; /* a list without "no" after one with it */
     if (fslist[0] == 'n' && fslist[1] == 'o') {
         fslist += 2;
         skipvfs = 1;

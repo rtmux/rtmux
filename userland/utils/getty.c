@@ -40,16 +40,22 @@ static void getty_banner(void)
 
 /* getty_read_name: somebody took the line, which getty has to take again. */
 #define GETTY_RETAKE (-2)
+/* getty_read_name: the line was longer than any name. */
+#define GETTY_TOO_LONG (-3)
 
 /* The length of the name read into buf; -1 when somebody else is reading the
- * line, or GETTY_RETAKE.
+ * line, GETTY_RETAKE or GETTY_TOO_LONG.
  */
 static int getty_read_name(char *buf, size_t bufsz)
 {
     size_t len;
+    int too_long;
 
     int reported = 0;
-    while (!fgets(buf, (int) bufsz, stdin)) {
+    for (;;) {
+        memset(buf, 0, bufsz); /* see toolbox_drop_line_tail */
+        if (fgets(buf, (int) bufsz, stdin))
+            break;
         int err = errno;
         int eof = feof(stdin);
         clearerr(stdin);
@@ -68,6 +74,9 @@ static int getty_read_name(char *buf, size_t bufsz)
             continue;
     }
 
+    /* The rest of a line too long for buf is no next name. */
+    too_long = toolbox_drop_line_tail(stdin, buf, bufsz);
+
     /* A read that fails part of the way still hands over what came first: that
      * is no name.
      */
@@ -77,6 +86,8 @@ static int getty_read_name(char *buf, size_t bufsz)
         clearerr(stdin);
         return err == EIO ? GETTY_RETAKE : 0;
     }
+    if (too_long)
+        return GETTY_TOO_LONG;
     len = strlen(buf);
     while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
         buf[--len] = '\0';
@@ -335,7 +346,7 @@ int toolbox_getty_main(int argc, char **argv)
                 break;
             if (n == 0)
                 continue;
-            if (!getty_name_is_valid(name)) {
+            if (n == GETTY_TOO_LONG || !getty_name_is_valid(name)) {
                 fputs("invalid login name\n", stdout);
                 continue;
             }
