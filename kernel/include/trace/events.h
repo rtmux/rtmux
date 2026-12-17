@@ -220,7 +220,7 @@ int em_event(tracebuf_t *);
     if (trace_masks.comm_mask[RTMUX_TRACE_COMM_REPLY] & _TRACE_ENTER_COMM) \
         comm_em(a, c, i, RTMUX_TRACE_COMM_REPLY);
 #define _TRACE_COMM_EMIT_ERROR(a, c, i)                                    \
-    if (trace_masks.comm_mask[RTMUX_TRACE_COMM_REPLY] & _TRACE_ENTER_COMM) \
+    if (trace_masks.comm_mask[RTMUX_TRACE_COMM_ERROR] & _TRACE_ENTER_COMM) \
         comm_em(a, c, i, RTMUX_TRACE_COMM_ERROR);
 #define _TRACE_COMM_EMIT_SNOTIFICATION_EXE(c, s, p) \
     _TRACE_COMM_EMIT_SNOTIFICATION_EV(c, p, s,      \
