@@ -847,7 +847,7 @@ static void test_deferred_exit(int fd)
     got = waitpid_bounded(pid, &status);
     wait_error = errno;
     if (got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 77) {
-        test_skip("exit-unblock", "needs SMP_MSGOPT");
+        test_skip("exit-unblock", "needs SMP and SMP_MSGOPT");
         return;
     }
     if (got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 78) {
@@ -861,6 +861,8 @@ static void test_deferred_exit(int fd)
               got == -1 ? strerror(wait_error) : "unexpected child status");
         if (got != pid && !reap_inject(pid))
             return;
+        if (got == pid && WIFEXITED(status) && WEXITSTATUS(status) != EXIT_SUCCESS)
+            goto out;
         snprintf(pidarg, sizeof pidarg, "%d", (int) pid);
         if (posix_spawn(&pid, "/bin/inject", NULL, NULL, query, NULL) != 0) {
             test_fail("exit-unblock fixture", "spawn exit-status");
