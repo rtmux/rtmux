@@ -818,6 +818,18 @@ static pid_t waitpid_bounded(pid_t pid, int *status)
     return got;
 }
 
+/* A bounded wait failed. Reap the helper before checking the process count. */
+static int reap_inject(pid_t pid)
+{
+    int status;
+
+    (void) kill(pid, SIGKILL);
+    if (waitpid_bounded(pid, &status) == pid)
+        return 1;
+    test_fail("exit-unblock cleanup", strerror(errno));
+    return 0;
+}
+
 /* CONFIG_DEBUG_INJECT holds the child's _PROC_EXIT transfer claim until the
  * second teardown pass defers it. Reaping must finish once the claim is gone.
  * The status query makes an ordinary (uninjected) exit fail this fixture.
@@ -826,6 +838,7 @@ static void test_deferred_exit(int fd)
 {
     char pidarg[16];
     char *argv[] = {"inject", "defer-exit", NULL};
+    char *query[] = {"inject", "exit-status", pidarg, NULL};
     pid_t pid, got = -1;
     int status = 0, wait_error = 0;
     long process0;
@@ -851,17 +864,17 @@ static void test_deferred_exit(int fd)
         check(got == pid && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS,
               "waitpid after deferred _PROC_EXIT",
               got == -1 ? strerror(wait_error) : "unexpected child status");
-        /* Reap the child before inject_run's unbounded waitpid. */
-        if (got != pid) {
-            (void) kill(pid, SIGKILL);
-            got = waitpid_bounded(pid, &status);
-            if (got != pid) {
-                test_fail("exit-unblock cleanup", strerror(errno));
-                goto out;
-            }
-        }
+        if (got != pid && !reap_inject(pid))
+            return;
         snprintf(pidarg, sizeof pidarg, "%d", (int) pid);
-        int rc = inject_run("exit-status", pidarg, NULL);
+        if (posix_spawn(&pid, "/bin/inject", NULL, NULL, query, NULL) != 0) {
+            test_fail("exit-unblock fixture", "spawn exit-status");
+            goto out;
+        }
+        got = waitpid_bounded(pid, &status);
+        if (got != pid && !reap_inject(pid))
+            return;
+        int rc = got == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 
         if (rc < 0 || rc == 3) {
             test_fail("exit-unblock fixture", "exit status query failed");
