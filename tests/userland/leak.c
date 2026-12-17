@@ -803,7 +803,11 @@ static int reaped_clean(pid_t pid)
 static pid_t waitpid_bounded(pid_t pid, int *status)
 {
     errno = ETIMEDOUT;
-    return test_waitpid_ms(pid, status, ACK_TIMEOUT_MS) ? pid : -1;
+    if (test_waitpid_ms(pid, status, ACK_TIMEOUT_MS))
+        return pid;
+    if (errno == EINTR) /* a retried poll, not why it failed */
+        errno = ETIMEDOUT;
+    return -1;
 }
 
 /* A bounded wait failed. Reap the helper before checking the process count. */
