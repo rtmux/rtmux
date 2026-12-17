@@ -211,12 +211,12 @@ static inline pte_t *pte_walk_walk_slot(pagetable_t pgdir,
 /* Break before changing a valid descriptor's output address or memory type. The
  * caller holds as_slock; a concurrent dirty fault can only change AP/D.
  */
-static inline void pte_walk_prepare(pte_t *slot, pte_t next)
+static inline pte_t pte_walk_prepare(pte_t *slot, pte_t next)
 {
     pte_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
 
     if ((old & PTE_V) && ((old ^ next) & (PTE_PADDR_BITS | (7UL << 2)))) {
-        __atomic_store_n(slot, 0, __ATOMIC_RELEASE);
+        old = __atomic_exchange_n(slot, 0, __ATOMIC_ACQ_REL);
 #ifdef RTMUX_HOST_TEST
         extern void aarch64_pte_test_sync(const pte_t *slot);
         aarch64_pte_test_sync(slot);
@@ -225,6 +225,7 @@ static inline void pte_walk_prepare(pte_t *slot, pte_t next)
                              : "memory");
 #endif
     }
+    return old;
 }
 
 /* Carry a tracked page's record into its new permissions. Writable clean pages
@@ -361,26 +362,28 @@ static inline int pte_walk_manip_pages(pagetable_t pgdir,
             for (size_t i = 0; i < pages; i++) {
                 PTE_WALK_POISON_CHECK(&pte[i], pte[i]);
                 if (op == PTE_OP_MAP) {
-                    pte_t old = __atomic_load_n(&pte[i], __ATOMIC_RELAXED);
-                    pte_t new;
-
-                    new = PA2PTE(*paddrp) | bits;
-                    pte_t before = old;
-                    pte_walk_prepare(&pte[i], new);
-                    old = __atomic_load_n(&pte[i], __ATOMIC_RELAXED);
+                    pte_t new = PA2PTE(*paddrp) | bits;
+                    pte_t before = pte_walk_prepare(&pte[i], new);
                     if (!(bits & PTE_SW_TRK)) {
                         pte[i] = new;
                     } else {
+                        pte_t old = __atomic_load_n(&pte[i], __ATOMIC_RELAXED);
+
                         /* A tracked page mapped again keeps its record. The
                          * fault handler may set PTE_D meanwhile, so the entry
                          * is replaced by a compare-and-swap that carries the
                          * bit as it stands.
                          */
                         do {
+                            /* A break left the slot empty. Use the entry
+                             * taken by the exchange, including a racing store.
+                             */
+                            pte_t prev = old ? old : before;
+
                             new = PA2PTE(*paddrp) | bits;
-                            if ((old & (PTE_V | PTE_SW_TRK)) &&
-                                PTE2PA(old) == *paddrp)
-                                new = pte_walk_keep_dirty(new, old);
+                            if ((prev & (PTE_V | PTE_SW_TRK)) &&
+                                PTE2PA(prev) == *paddrp)
+                                new = pte_walk_keep_dirty(new, prev);
                         } while (!__atomic_compare_exchange_n(
                             &pte[i], &old, new, 0, __ATOMIC_ACQ_REL,
                             __ATOMIC_RELAXED));
