@@ -14,6 +14,13 @@
 #include <private/inject.h>
 #endif
 _Static_assert(sizeof(CPU_REGISTERS) == 816, "AArch64 assembly frame size");
+_Static_assert(offsetof(CPU_REGISTERS, pc) == 256 &&
+                   offsetof(CPU_REGISTERS, pstate) == 264 &&
+                   offsetof(CPU_REGISTERS, tls) == 272 &&
+                   offsetof(CPU_REGISTERS, q) == 288 &&
+                   offsetof(CPU_REGISTERS, fpsr) == 800 &&
+                   offsetof(CPU_REGISTERS, fpcr) == 808,
+               "AArch64 assembly frame offsets");
 
 /* The in-kernel-call phase of private call id: the PHASE column of
  * RTMUX_PRIV_CALL_LIST.
