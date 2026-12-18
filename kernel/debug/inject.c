@@ -99,9 +99,7 @@ void inject_exit_hold(process_t *prp)
     thp = vector_lookup2(&prp->threads, 0);
     kspinlock_unlock(&prp->vec_slock);
     if (thp)
-        while (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
-            __asm__ volatile("" ::: "memory");
-    cpu_smp_mb();
+        thread_join_wait_ready(thp);
     if (!(prp->flags & RTMUX_FLG_PROC_TERMING) ||
         __atomic_load_n(&prp->num_active_threads, __ATOMIC_ACQUIRE) != 1 ||
         !thp || thp->state != STATE_REPLY)
