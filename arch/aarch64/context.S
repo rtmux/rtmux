@@ -67,6 +67,7 @@ aarch64_vectors:
     str x9, [sp, #256]
     mrs x9, tpidr_el0
     str x9, [sp, #272]
+    str xzr, [sp, #280]
     add x9, sp, #288
     stp q0, q1, [x9, #0]
     stp q2, q3, [x9, #32]
