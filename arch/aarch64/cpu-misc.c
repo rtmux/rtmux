@@ -213,7 +213,11 @@ int aarch64_console_irq_owned(void)
 
 void cpu_greg_load(thread_t *thp, CPU_REGISTERS *regs)
 {
+    uint64_t pstate = thp->reg.pstate;
+
     thp->reg = *regs;
+    /* NZCV only. The kernel owns the mode, DAIF and remaining bits. */
+    thp->reg.pstate = (pstate & ~0xf0000000UL) | (regs->pstate & 0xf0000000UL);
 }
 
 void cpu_invoke_func(thread_t *thp, uintptr_t addr)
