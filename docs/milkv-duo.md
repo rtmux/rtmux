@@ -18,7 +18,9 @@ Besides the normal RTMux build requirements (`docs/building.md`):
   for its `fip.bin`, and `mtools` to extract it (first step below).
 - A 3.3 V USB-UART adapter.
 
-## Build and write the SD card
+## Build and boot
+
+### Build and write the SD card
 
 ```sh
 mcopy -i milkv-duo256m-musl-riscv64-sd_v2.0.1.img@@512 ::fip.bin vendor-fip.bin
@@ -38,13 +40,71 @@ It writes:
 | `fip.bin` | vendor FSBL, RTOS and U-Boot, with OpenSBI replaced and U-Boot's `sdboot` patched (below) |
 | `rtmux-kernel-<sum>.bin` | from the build directory; `<sum>` is the start of its SHA-256 |
 | `initramfs-<sum>.cpio` | from the build directory, with `/usr` in it (below) |
-| `uEnv.txt` | the kernel and initramfs to load, load addresses, and the RTMux command line `rtmux_args`, which is kept from an existing `uEnv.txt` (`--force-uenv` resets it) |
+| `uEnv.txt` | the kernel and initramfs to load, load addresses, and the RTMux command line `rtmux_args`, which is kept from a `uEnv.txt` already in the output directory (`--force-uenv` resets it) |
 
 The new kernel and initramfs go onto the card next to the old ones, and a
 single rename of `uEnv.txt` switches to them, so an update cut off partway
 leaves the old pair booting. The old pair is removed afterwards. A leftover
 `boot.sd` (the vendor Linux image) is harmless; the patched U-Boot no longer
 reads it. Intermediate files go to `build/milkv-duo/`.
+
+### Console and boot
+
+UART0 is on pins 16 (TX, GP12) and 17 (RX, GP13), ground on pin 18, 115200 8N1.
+Connect the adapter's TX only after the board is powered: driving the RX pin of
+an unpowered board back-powers it and the console shows garbage.
+
+On power-up U-Boot waits one second (press a key for the `soph#` prompt), loads
+`uEnv.txt` and boots:
+
+```
+Boot command line: -Dsbi --limit-ram=160M
+Board: Milk-V Duo256M
+...
+enable_mmu: Sv39 paging active
+...
+RT   bootimage: spawned /sbin/init (pid 2)
+...
+romfs: mounted romfs at /usr (dev=/usr.romfs)
+Starting on-disk sysinit level 1.
+login:
+```
+
+Log in as `root` (password `RTMux`) or `rtmuxuser` (`rtmux`).
+
+### Run a test mode
+
+To change the command line, edit `rtmux_args` in `uEnv.txt` on the card. A
+test mode is selected with `rtmux.run=`, for example:
+
+```
+rtmux_args=-Dsbi --limit-ram=160M rtmux.run=syscall-testing
+```
+
+`mksd.sh` keeps the `rtmux_args` line it finds in the `uEnv.txt` of its output
+directory, so the edit stays when that directory is the card itself. If you
+run `mksd.sh` on another directory and copy the files to the card, edit
+`uEnv.txt` in that directory before copying; otherwise the copy overwrites the
+edit on the card. `--force-uenv` resets the line to `-Dsbi --limit-ram=160M`.
+
+`syscall-testing` starts only after `/usr` is mounted, so about 10 s after
+init starts (see Limitations). It ends with `RTMux syscall-testing: PASS` or
+`RTMux syscall-testing: FAIL`, then init shuts the system down.
+
+A power cycle alone runs the suite again, because `uEnv.txt` still selects
+it. To get back to `login:`, move the card to the host and remove
+`rtmux.run=syscall-testing` from `rtmux_args`, or rerun `mksd.sh` with
+`--force-uenv`. If you use a separate output directory, do this there and copy
+the files to the card again. Then boot the board (see Manual steps).
+
+### Manual steps
+
+- When writing the card directly, mount its FAT partition on the host before
+  `mksd.sh` or an edit of `uEnv.txt`, and unmount it afterwards.
+- Disconnect the UART adapter's TX before unplugging the board's USB power,
+  whether to move the card or to boot again after a shutdown.
+- With the card in the board, plug the USB power in, then connect the
+  adapter's TX (see Console and boot).
 
 ## What `mksd.sh` changes in the firmware
 
@@ -81,31 +141,6 @@ them:
 
 `mksd.sh` also refuses a `CONFIG_KERNEL_LOAD_PA` other than the default
 `0x80200000`, where U-Boot's `booti` runs the kernel.
-
-## Console and boot
-
-UART0 is on pins 16 (TX, GP12) and 17 (RX, GP13), ground on pin 18, 115200 8N1.
-Connect the adapter's TX only after the board is powered: driving the RX pin of
-an unpowered board back-powers it and the console shows garbage.
-
-On power-up U-Boot waits one second (press a key for the `soph#` prompt), loads
-`uEnv.txt` and boots:
-
-```
-Boot command line: -Dsbi --limit-ram=160M
-Board: Milk-V Duo256M
-...
-enable_mmu: Sv39 paging active
-...
-RT   bootimage: spawned /sbin/init (pid 2)
-...
-romfs: mounted romfs at /usr (dev=/usr.romfs)
-Starting on-disk sysinit level 1.
-login:
-```
-
-Log in as `root` (password `RTMux`) or `rtmuxuser` (`rtmux`). To change the
-command line, edit `rtmux_args` in `uEnv.txt`.
 
 ## Limitations
 
