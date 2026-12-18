@@ -23,6 +23,10 @@ paddr_t uart_base = ARM64_UART;
 _Static_assert(ARM64_INITRAMFS + AARCH64_INITRAMFS_SIZE <=
                    ARM64_RAM_BASE + ARM64_RAM_SIZE / 2,
                "initramfs overlaps QEMU device tree");
+#else
+_Static_assert(ARM64_INITRAMFS + AARCH64_INITRAMFS_SIZE <=
+                   ARM64_RAM_BASE + ARM64_RAM_SIZE,
+               "initramfs extends past the RAM given to RTMux");
 #endif
 paddr_t initramfs_phys_start = ARM64_INITRAMFS;
 paddr_t initramfs_phys_end = ARM64_INITRAMFS + AARCH64_INITRAMFS_SIZE;

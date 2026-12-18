@@ -31,7 +31,7 @@ KER_OBJDIR            = $(OUT)/kernel
 
 STARTUP_SRC = boot boot-mmu board mmu cpu-syspage-memory intrinfo
 PLAT_SRC =
-CPPFLAGS += -DAARCH64_INITRAMFS_SIZE=$(shell stat -c %s $(OUT)/initramfs.cpio 2>/dev/null || echo 0)
+CPPFLAGS += -DAARCH64_INITRAMFS_SIZE=$(strip $(shell wc -c 2>/dev/null < $(OUT)/initramfs.cpio || echo 0))
 
 OBJECTS = $(addprefix $(STARTUP_OBJDIR)/, $(addsuffix .o, $(STARTUP_SRC))) \
           $(addprefix $(STARTUP_OBJDIR)/plat/, $(addsuffix .o, $(PLAT_SRC)))
