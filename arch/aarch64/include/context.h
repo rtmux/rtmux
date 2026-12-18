@@ -3,6 +3,10 @@
 #define RTMUX_AARCH64_CONTEXT_H
 #include <sys/platform.h>
 
+typedef struct aarch64_fpu_registers {
+    uint64_t q[64], fpsr, fpcr;
+} AARCH64_FPU_REGISTERS;
+
 /* gpr[31] stores SP, not XZR. FP/SIMD is saved eagerly at every EL0 trap;
  * keeping it in the context makes migration independent of lazy FP ownership.
  */
@@ -12,13 +16,8 @@ typedef struct aarch64_cpu_registers {
     uint64_t pstate;
     uint64_t tls;
     uint64_t reserved;
-    uint64_t q[64];
-    uint64_t fpsr;
-    uint64_t fpcr;
+    AARCH64_FPU_REGISTERS fpu;
 } __attribute__((aligned(16))) AARCH64_CPU_REGISTERS;
-typedef struct aarch64_fpu_registers {
-    uint64_t q[64], fpsr, fpcr;
-} AARCH64_FPU_REGISTERS;
 typedef struct aarch64_alt_registers {
     uint64_t dummy;
 } AARCH64_ALT_REGISTERS;
