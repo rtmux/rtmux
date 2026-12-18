@@ -103,6 +103,11 @@ void kext_debug_process(void *args)
 
     case RTMUX_DEBUG_GET_FPREG: /* pid:tid:debug_fpreg_t */
         if (thp) {
+#ifdef CPU_DEBUG_FPREG
+            memcpy(&kap->data->fpreg, &CPU_DEBUG_FPREG(thp),
+                   sizeof(FPU_REGISTERS));
+            status = EOK;
+#else
             FPU_REGISTERS *fpudata = FPUDATA_PTR(thp->fpudata);
             unsigned cpu = FPUDATA_CPU(thp->fpudata);
 
@@ -132,11 +137,17 @@ void kext_debug_process(void *args)
                        sizeof(*fpudata) + 256);
                 status = EOK;
             }
+#endif
         }
         break;
 
     case RTMUX_DEBUG_SET_FPREG: /* pid:tid:debug_fpreg_t */
         if (thp && stopped) {
+#ifdef CPU_DEBUG_FPREG
+            memcpy(&CPU_DEBUG_FPREG(thp), &kap->data->fpreg,
+                   sizeof(FPU_REGISTERS));
+            status = EOK;
+#else
             FPU_REGISTERS *fpudata = FPUDATA_PTR(thp->fpudata);
             unsigned cpu = FPUDATA_CPU(thp->fpudata);
 
@@ -174,6 +185,7 @@ void kext_debug_process(void *args)
                        sizeof(*fpudata) + 256);
                 status = EOK;
             }
+#endif
         }
         break;
 

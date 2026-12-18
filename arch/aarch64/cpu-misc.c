@@ -239,8 +239,7 @@ void cpu_thread_enter_umode(thread_t *thp)
     thp->reg.tls = (uintptr_t) thp->un.lcl.tls;
 
     thp->reg.pstate = 0;
-    memset(thp->reg.q, 0, sizeof(thp->reg.q));
-    thp->reg.fpcr = thp->reg.fpsr = 0;
+    memset(&thp->reg.fpu, 0, sizeof(thp->reg.fpu));
 
     if (thp->fpudata) {
         fpu_drop_claims(thp);

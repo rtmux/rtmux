@@ -214,11 +214,15 @@ typedef union _debug_gregs {
 
 typedef union _debug_fpregs {
     uint64_t padding[1024];
+#if defined(__aarch64__)
+    AARCH64_FPU_REGISTERS aarch64;
+#else
     /* RISC-V: f0-f31 then fcsr, as saved by the kernel (see cpu_fpu_save). */
     struct {
         uint64_t fpr[32];
         uint64_t fcsr;
     } riscv;
+#endif
 } debug_fpreg_t;
 
 typedef union _debug_altregs {
