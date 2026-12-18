@@ -30,6 +30,7 @@
 #include <fcntl.h>
 #include <generated/autoconf.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -505,19 +506,18 @@ static int sr_hold(void)
     if (p[0] != 'A' || p[SR_PAGE - 1] != 'A')
         return 23;
     atomic_store(&ctl->held, 1);
-    /* Load all the while: no reload takes the page away. */
-    for (int ms = 0; !atomic_load(&ctl->go); ms += 10) {
-        uint64_t start;
+    /* Load all the while: no reload takes the page away. Yield after each
+     * load: at the parent's priority on one hart, a holder that spins starves
+     * the reloads it waits for.
+     */
+    for (uint64_t start = test_mono_ns(); !atomic_load(&ctl->go);) {
+        unsigned char c = p[0];
 
-        if (ms >= SR_WAIT_MS)
+        if (c < 'A' || c > 'B')
+            return 25;
+        if (test_mono_ns() - start >= (uint64_t) SR_WAIT_MS * 1000000)
             return 24;
-        start = test_mono_ns();
-        while (test_mono_ns() - start < 10000000) {
-            unsigned char c = p[0];
-
-            if (c < 'A' || c > 'B')
-                return 25;
-        }
+        (void) sched_yield();
     }
     atomic_store(&ctl->seen, p[SR_PAGE - 1]); /* a fault here is the failure */
     atomic_store(&ctl->held, 2);
