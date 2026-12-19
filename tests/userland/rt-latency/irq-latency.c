@@ -72,12 +72,11 @@ static int trace_cmd(unsigned opcode)
     return trace_event(&cmd);
 }
 
-/* INT trace class and the IST-dispatch event id, mirrored from the header
- * encoding scripts/rt-trace-irq.py decodes (class in bits 10..14, event in the
- * low 10 bits). Used to gate the PASS on real IST dispatches being captured.
- */
-#define TRACE_INT_CLASS 3
-#define TRACE_IST_DISPATCH_EVENT 6
+struct drain {
+    uint32_t seen_seq[NBUF];
+    unsigned seen_events[NBUF];
+    unsigned long total, dispatches, unexpected;
+};
 
 /* Print one raw ring record. The "tracelogger:" prefix is the token both
  * scripts/rt-trace-irq.py and scripts/rt-trace-sched.py anchor their event
@@ -95,16 +94,10 @@ static void print_raw_event(int buf,
 /* Scan the mapped ring for FLUSH'd buffers, print their records, and release
  * them.
  *
- * Returns the number of records printed and, via *dispatches, how many were
- * IST-dispatch events (the ones that carry the measured span).
+ * Count IST dispatches and any kcalls left enabled by a previous capture.
  */
-static unsigned long drain_ring(volatile tracebuf_t *ring,
-                                uint32_t *seen_seq,
-                                unsigned *seen_events,
-                                unsigned long *dispatches)
+static int drain_ring(volatile tracebuf_t *ring, struct drain *d)
 {
-    unsigned long printed = 0;
-
     for (int b = 0; b < NBUF; b++) {
         volatile tracebuf_t *tb = &ring[b];
         unsigned start = 0;
@@ -113,26 +106,33 @@ static unsigned long drain_ring(volatile tracebuf_t *ring,
         if (!(tb->h.flags & _TRACE_FLAGS_FLUSH))
             continue;
         n = tb->h.num_events;
-        if (tb->h.seq_buff_num == seen_seq[b])
-            start = seen_events[b];
+        if (n > _TRACELEMENTS) {
+            printf("irq-latency: FAIL buffer %d has %u events\n", b, n);
+            return 1;
+        }
+        if (tb->h.seq_buff_num == d->seen_seq[b])
+            start = d->seen_events[b];
         if (start >= n) {
             tb->h.flags &= ~(uint32_t) _TRACE_FLAGS_FLUSH;
             continue;
         }
-        seen_seq[b] = tb->h.seq_buff_num;
-        seen_events[b] = n;
+        d->seen_seq[b] = tb->h.seq_buff_num;
+        d->seen_events[b] = n;
         for (unsigned e = start; e < n; e++) {
             uint32_t header = tb->data[e].header;
+            unsigned class = RTMUX_TRACE_GETEVENT_C(header);
 
             print_raw_event(b, e, &tb->data[e]);
-            printed++;
-            if (((header >> 10) & 0x1fU) == TRACE_INT_CLASS &&
-                (header & 0x3ffU) == TRACE_IST_DISPATCH_EVENT)
-                (*dispatches)++;
+            d->total++;
+            if (class == _TRACE_KER_CALL_C)
+                d->unexpected++;
+            if (class == _TRACE_INT_C &&
+                RTMUX_TRACE_GETEVENT(header) == _TRACE_IST_DISPATCH_EVENT)
+                d->dispatches++;
         }
         tb->h.flags &= ~(uint32_t) _TRACE_FLAGS_FLUSH;
     }
-    return printed;
+    return 0;
 }
 
 static const struct rtc_probe_ops ist_ops = {rtc_irq_prepare, rtc_ist_wait};
@@ -140,18 +140,17 @@ static const struct rtc_probe_ops ist_ops = {rtc_irq_prepare, rtc_ist_wait};
 int main(int argc, char **argv)
 {
     unsigned long phys = 0;
-    int irq = -1, vector, iid;
+    int irq = -1, vector, iid = -1;
+    int have_ring = 0, drained = 0, ret = 1;
     uint64_t paddr = 0, seed = 0, ist_p50_ns, ist_max_ns;
     uint64_t lat[LAT_ITERS];
     unsigned nok = 0;
     struct rtc_irq_ctx ic;
     volatile unsigned char *rtc;
     unsigned alloc_cmd[4];
-    volatile tracebuf_t *ring;
+    volatile tracebuf_t *ring = MAP_FAILED;
     size_t maplen = (size_t) NBUF * _TRACEBUFSIZE;
-    uint32_t seen_seq[NBUF] = {0};
-    unsigned seen_events[NBUF] = {0};
-    unsigned long total = 0, dispatches = 0;
+    struct drain d = {0};
     struct sched_param sp = {.sched_priority = IRQ_PRIORITY};
     struct timespec nap = {.tv_sec = 0, .tv_nsec = 20 * 1000 * 1000};
 
@@ -197,15 +196,26 @@ int main(int argc, char **argv)
     alloc_cmd[0] = RTMUX_TRACE_ALLOCBUFFER;
     alloc_cmd[1] = NBUF;
     *(uint64_t **) &alloc_cmd[2] = &paddr;
-    if (trace_event(alloc_cmd) == -1 || paddr == 0) {
+    if (trace_event(alloc_cmd) == -1) {
         printf("irq-latency: FAIL ALLOCBUFFER: %s\n", strerror(errno));
-        return 1;
+        goto out;
+    }
+    /* Another controller may have started tracing after ALLOCBUFFER. */
+    if (trace_cmd(RTMUX_TRACE_SETLINEARMODE) == -1) {
+        printf("irq-latency: FAIL select linear mode: %s\n", strerror(errno));
+        puts("irq-latency: trace buffer retained; inspect before cleanup");
+        goto out;
+    }
+    have_ring = 1;
+    if (paddr == 0) {
+        puts("irq-latency: FAIL ALLOCBUFFER returned no physical address");
+        goto out;
     }
     ring = mmap(NULL, maplen, PROT_READ | PROT_WRITE | PROT_NOCACHE,
                 MAP_PHYS | MAP_SHARED, NOFD, (off_t) paddr);
     if (ring == MAP_FAILED) {
         printf("irq-latency: FAIL mmap ring: %s\n", strerror(errno));
-        return 1;
+        goto out;
     }
     /* Trace only the interrupt class. Every class (ADDALLCLASSES) would flood
      * the ring with IPC/scheduler events across all harts and overwrite the
@@ -214,9 +224,10 @@ int main(int argc, char **argv)
     {
         unsigned addint[2] = {RTMUX_TRACE_ADDCLASS, RTMUX_TRACE_INT};
 
-        if (trace_event(addint) == -1 || trace_cmd(RTMUX_TRACE_START) == -1) {
+        if (trace_cmd(RTMUX_TRACE_DELALLCLASSES) == -1 ||
+            trace_event(addint) == -1 || trace_cmd(RTMUX_TRACE_START) == -1) {
             printf("irq-latency: FAIL start tracing: %s\n", strerror(errno));
-            return 1;
+            goto out;
         }
     }
 
@@ -227,7 +238,7 @@ int main(int argc, char **argv)
     iid = interrupt_attach_thread(vector, 0);
     if (iid == -1) {
         printf("irq-latency: FAIL attach_thread: %s\n", strerror(errno));
-        return 1;
+        goto out;
     }
     ic.vector = vector;
     ic.id = iid;
@@ -241,27 +252,60 @@ int main(int argc, char **argv)
         if (rtc_probe_attempt(&probe, &ist_ops, &ic, 0, "irq-latency", "ist",
                               &a) != 0) {
             printf("irq-latency: FAIL wait failed\n");
-            rtc_reset(&probe);
-            (void) interrupt_detach(iid);
-            (void) trace_cmd(RTMUX_TRACE_STOP);
-            (void) trace_cmd(RTMUX_TRACE_DEALLOCBUFFER);
-            return 1;
+            goto out;
         }
         if (a.outcome == RTC_OUTCOME_OK)
             lat[nok++] = a.wake_ns - a.alarm_ns;
     }
 
-    (void) interrupt_detach(iid);
-    rtc_reset(&probe);
-
     /* Flush and drain: the printed records feed rt-trace-irq.py, which pairs
      * IRQ_CLAIM with IST_DISPATCH by process and emits the .irq.csv span.
      */
-    (void) trace_cmd(RTMUX_TRACE_FLUSHBUFFER);
+    if (trace_cmd(RTMUX_TRACE_FLUSHBUFFER) == -1) {
+        printf("irq-latency: FAIL flush trace: %s\n", strerror(errno));
+        goto out;
+    }
     (void) nanosleep(&nap, NULL);
-    total = drain_ring(ring, seen_seq, seen_events, &dispatches);
-    (void) trace_cmd(RTMUX_TRACE_STOP);
-    (void) trace_cmd(RTMUX_TRACE_DEALLOCBUFFER);
+    drained = drain_ring(ring, &d) == 0;
+out:
+    rtc_reset(&probe);
+    if (iid != -1 && interrupt_detach(iid) == -1) {
+        printf("irq-latency: FAIL detach: %s\n", strerror(errno));
+        drained = 0;
+    }
+    if (have_ring) {
+        if (trace_cmd(RTMUX_TRACE_STOP) == -1) {
+            printf("irq-latency: FAIL stop tracing: %s\n", strerror(errno));
+            puts("irq-latency: trace buffer retained; reboot the disposable guest");
+        } else {
+            /* The wait and detach can leave records after the first flush. */
+            if (drained) {
+                if (trace_cmd(RTMUX_TRACE_FLUSHBUFFER) == -1) {
+                    printf("irq-latency: FAIL post-stop flush: %s\n",
+                           strerror(errno));
+                } else {
+                    ret = drain_ring(ring, &d);
+                }
+            }
+
+            /* Disable all trace classes before the next trace consumer starts. */
+            if (trace_cmd(RTMUX_TRACE_DELALLCLASSES) == -1) {
+                printf("irq-latency: FAIL cleanup classes: %s\n", strerror(errno));
+                ret = 1;
+            }
+            if (ring != MAP_FAILED && munmap((void *) ring, maplen) == -1) {
+                printf("irq-latency: FAIL unmap ring: %s\n", strerror(errno));
+                puts("irq-latency: trace buffer retained; reboot the disposable guest");
+                ret = 1;
+            } else if (trace_cmd(RTMUX_TRACE_DEALLOCBUFFER) == -1) {
+                printf("irq-latency: FAIL cleanup buffers: %s\n", strerror(errno));
+                ret = 1;
+            }
+        }
+    }
+    (void) munmap((void *) rtc, 0x1000);
+    if (ret != 0)
+        return ret;
 
     printf("irq-latency: outcomes ok=%u early=%u timeout=%u attempts=%u\n", nok,
            probe.counts[RTC_OUTCOME_EARLY], probe.counts[RTC_OUTCOME_TIMEOUT],
@@ -272,21 +316,26 @@ int main(int argc, char **argv)
                probe.counts[RTC_OUTCOME_TIMEOUT]);
         return 1;
     }
+    if (d.unexpected) {
+        printf("irq-latency: FAIL captured %lu unexpected kcall records\n",
+               d.unexpected);
+        return 1;
+    }
     rtc_probe_stats(lat, nok, &ist_p50_ns, &ist_max_ns);
 
     /* Require the IST-dispatch records the measurement actually needs, not just
      * any trace record, so a broken pairing path cannot report a false PASS.
      */
-    if (dispatches < LAT_ITERS - 1) {
+    if (d.dispatches < LAT_ITERS - 1) {
         printf("irq-latency: FAIL captured %lu IST dispatches, need >= %d\n",
-               dispatches, LAT_ITERS - 1);
+               d.dispatches, LAT_ITERS - 1);
         return 1;
     }
     printf(
         "irq-latency: rtc phys=%#lx irq=%d vector=%d iters=%d seed=%llu "
         "records=%lu dispatches=%lu wake_p50_ns=%llu wake_max_ns=%llu\n",
-        phys, irq, vector, LAT_ITERS, (unsigned long long) probe.seed, total,
-        dispatches, (unsigned long long) ist_p50_ns,
+        phys, irq, vector, LAT_ITERS, (unsigned long long) probe.seed, d.total,
+        d.dispatches, (unsigned long long) ist_p50_ns,
         (unsigned long long) ist_max_ns);
     printf(
         "irq-latency: PASS hard IRQ dispatched to IST, span traced for "

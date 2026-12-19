@@ -125,7 +125,7 @@ static int trace_add_class(unsigned class)
     return trace_event(cmd);
 }
 
-/* Clear a prior tracer's kcall PID/TID filter for the manual soak capture. */
+/* Clear a prior tracer's kcall PID/TID filter. */
 static int trace_clear_kcall_filter(void)
 {
     unsigned cmd[3] = {RTMUX_TRACE_SETCLASSPID, RTMUX_TRACE_KCALLEXIT, 0};
@@ -133,21 +133,21 @@ static int trace_clear_kcall_filter(void)
     return trace_event(cmd);
 }
 
-/* Stop before releasing the global ring. The soak diagnostic requires this
- * process to be the sole trace controller; the API has no owner tracking.
+/* The last drain is done and tracing has stopped. Drop the physical
+ * mapping before handing the pages back to the kernel.
  */
-static int trace_stop_and_free(void)
+static int trace_release(volatile tracebuf_t *ring, size_t maplen)
 {
     int failed = 0;
 
-    if (trace_cmd(RTMUX_TRACE_STOP) == -1) {
-        printf("tracelogger: FAIL cleanup stop: %s\n", strerror(errno));
-        puts("tracelogger: trace buffer retained; reboot the disposable guest");
-        return 1; /* never free buffers while stop may have failed */
-    }
     if (trace_cmd(RTMUX_TRACE_DELALLCLASSES) == -1) {
         printf("tracelogger: FAIL cleanup classes: %s\n", strerror(errno));
         failed = 1;
+    }
+    if (ring != MAP_FAILED && munmap((void *) ring, maplen) == -1) {
+        printf("tracelogger: FAIL unmap ring: %s\n", strerror(errno));
+        puts("tracelogger: trace buffer retained; reboot the disposable guest");
+        return 1;
     }
     if (trace_cmd(RTMUX_TRACE_DEALLOCBUFFER) == -1) {
         printf("tracelogger: FAIL cleanup buffers: %s\n", strerror(errno));
@@ -210,6 +210,8 @@ static int pin_to_cpu0(void)
 struct drain {
     volatile tracebuf_t *ring;
     int windowed;
+    int kcall_only;
+    unsigned long unexpected;
     int slow_kcalls;
     uint32_t slow_ticks;
     int in_measure;
@@ -252,13 +254,21 @@ static void filter_event(struct drain *d, const struct raw_event *raw)
     int print = !d->windowed || trace_is_lkl_measure(raw->header) ||
                 trace_is_pi_boost(raw->header) || d->in_measure;
 
-    if (d->slow_kcalls) {
+    if (d->kcall_only) {
+        int class = trace_class(raw->header);
         unsigned event = RTMUX_TRACE_GETEVENT(raw->header);
+        int control_time = d->slow_kcalls && class == _TRACE_CONTROL_C &&
+                           event == _TRACE_CONTROL_TIME;
 
-        print = (trace_class(raw->header) == _TRACE_CONTROL_C &&
-                 event == _TRACE_CONTROL_TIME) ||
-                (trace_class(raw->header) == _TRACE_KER_CALL_C &&
-                 event >= _TRACE_MAX_KER_CALL_NUM && raw->data[2] >= d->slow_ticks);
+        /* The kernel starts every buffer with a sequence record. */
+        if (class != _TRACE_KER_CALL_C && !control_time &&
+            (raw->ev != 0 || class != _TRACE_CONTROL_C ||
+             event != _TRACE_CONTROL_BUFFER))
+            d->unexpected++;
+        if (d->slow_kcalls)
+            print = control_time || (class == _TRACE_KER_CALL_C &&
+                                     event >= _TRACE_MAX_KER_CALL_NUM &&
+                                     raw->data[2] >= d->slow_ticks);
     }
     if (d->windowed && trace_is_lkl_measure(raw->header)) {
         unsigned event = trace_user_event(raw->header);
@@ -392,7 +402,6 @@ int main(int argc, char **argv)
     size_t maplen = (size_t) NBUF * _TRACEBUFSIZE;
     unsigned long min_events = 32;
     unsigned long max_waits = MAX_WAITS;
-    int kcall_only = 0;
     int capture_error = 0;
     int stopped;
     struct drain *d;
@@ -424,7 +433,7 @@ int main(int argc, char **argv)
      * measuring the ring as much as the handler.
      */
     if (argc > 3 && !strcmp(argv[3], "kcall"))
-        kcall_only = 1;
+        d->kcall_only = 1;
     /* A long soak cannot print every traced call without swamping the ring and
      * the guest console. Keep long call samples and control-time records,
      * while still checking every drained buffer for loss. Threshold is in the
@@ -448,7 +457,7 @@ int main(int argc, char **argv)
         }
         d->slow_kcalls = 1;
         d->slow_ticks = (uint32_t) ticks;
-        kcall_only = 1;
+        d->kcall_only = 1;
     }
     if (argc > 3 && strcmp(argv[3], "windowed") && strcmp(argv[3], "kcall") &&
         strcmp(argv[3], "soak-kcall")) {
@@ -495,6 +504,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    d->ring = MAP_FAILED;
+
     /* 1. Allocate the kernel trace ring; the kernel writes its physical address
      * into paddr. The pointer &paddr occupies alloc_cmd[2..3] on LP64.
      */
@@ -511,44 +522,38 @@ int main(int argc, char **argv)
             puts("tracelogger: existing trace buffer; use a disposable guest");
         return 1;
     }
+    /* Ring mode survives buffer release and refuses a flush while
+     * tracing is active. All capture modes drain by flushing.
+     */
+    if (trace_cmd(RTMUX_TRACE_SETLINEARMODE) == -1) {
+        printf("tracelogger: FAIL select linear mode: %s\n", strerror(errno));
+        goto retain;
+    }
     if (paddr == 0) {
         puts("tracelogger: FAIL ALLOCBUFFER returned no physical address");
-        puts("tracelogger: trace buffer retained; inspect before cleanup");
-        return 1;
+        goto out;
     }
 
-    /* 3. Map the ring's physical pages into our address space. */
+    /* 2. Map the ring's physical pages into our address space. */
     d->ring = mmap(NULL, maplen, PROT_READ | PROT_WRITE | PROT_NOCACHE,
                    MAP_PHYS | MAP_SHARED, NOFD, (off_t) paddr);
     if (d->ring == MAP_FAILED) {
         printf("tracelogger: FAIL mmap ring @%#lx: %s\n", (unsigned long) paddr,
                strerror(errno));
-        puts("tracelogger: trace buffer retained; inspect before cleanup");
-        return 1;
+        goto out;
     }
 
-    /* 3. Enable the trace classes and start recording. A previous tracer can
-     * leave ring mode selected even after freeing its buffers; the soak
-     * drainer needs linear mode because flushing an active ring is refused.
+    /* 3. Disable leftover classes for kcall mode. ADDALLCLASSES below enables
+     * them all again, so the default mode does not depend on this reset.
      */
-    if (d->slow_kcalls && trace_cmd(RTMUX_TRACE_SETLINEARMODE) == -1) {
-        printf("tracelogger: FAIL select linear mode: %s\n", strerror(errno));
-        /* Another trace controller may have started after ALLOCBUFFER. STOP or
-         * DEALLOCBUFFER here could interrupt it, so leave the global buffer for
-         * an operator to inspect and clean up in this exceptional case.
-         */
-        puts("tracelogger: trace buffer retained; inspect before cleanup");
-        return 1;
-    }
-    if ((d->slow_kcalls && (trace_cmd(RTMUX_TRACE_DELALLCLASSES) == -1 ||
-                            trace_clear_kcall_filter() == -1)) ||
-        (kcall_only ? trace_add_class(RTMUX_TRACE_KCALLEXIT)
-                    : trace_cmd(RTMUX_TRACE_ADDALLCLASSES)) == -1 ||
+    if (trace_cmd(RTMUX_TRACE_DELALLCLASSES) == -1 ||
+        trace_clear_kcall_filter() == -1 ||
+        (d->kcall_only ? trace_add_class(RTMUX_TRACE_KCALLEXIT)
+                       : trace_cmd(RTMUX_TRACE_ADDALLCLASSES)) == -1 ||
         (d->slow_kcalls && trace_add_class(RTMUX_TRACE_CONTROL) == -1) ||
         trace_cmd(RTMUX_TRACE_START) == -1) {
         printf("tracelogger: FAIL start tracing: %s\n", strerror(errno));
-        puts("tracelogger: trace buffer retained; inspect before cleanup");
-        return 1;
+        goto out;
     }
 
     if (d->slow_kcalls) {
@@ -560,8 +565,7 @@ int main(int argc, char **argv)
         __asm__ volatile("rdtime %0" : "=r"(after));
         if (rc != 0) {
             puts("tracelogger: FAIL monotonic clock anchor");
-            (void) trace_stop_and_free();
-            return 1;
+            goto stop;
         }
         printf("tracelogger: anchor mono_ns=%llu rdtime_before=%llu rdtime_after=%llu "
                "slow_ticks=%u\n",
@@ -584,7 +588,7 @@ int main(int argc, char **argv)
         /* Force any partially-filled buffer out so the self-test does not
          * depend on ~1000 events accumulating to fill a whole 16 KiB buffer.
          */
-        if (trace_cmd(RTMUX_TRACE_FLUSHBUFFER) == -1 && d->slow_kcalls) {
+        if (trace_cmd(RTMUX_TRACE_FLUSHBUFFER) == -1) {
             printf("tracelogger: FAIL flush while capturing: %s\n", strerror(errno));
             capture_error = 1;
             break;
@@ -594,9 +598,7 @@ int main(int argc, char **argv)
         print_store(d, PRINT_BUDGET, 1);
     }
 
-    /* Take what the current buffer holds, stop, then print the rest without
-     * draining: with tracing off the output adds nothing to the ring.
-     */
+    /* Mark the end of the slow-kcall capture before the final flush. */
     if (d->slow_kcalls) {
         struct timespec mono;
 
@@ -613,13 +615,13 @@ int main(int argc, char **argv)
             (void) fflush(stdout);
         }
     }
-    if (trace_cmd(RTMUX_TRACE_FLUSHBUFFER) == -1 && d->slow_kcalls) {
+    if (trace_cmd(RTMUX_TRACE_FLUSHBUFFER) == -1) {
         printf("tracelogger: FAIL final flush: %s\n", strerror(errno));
         capture_error = 1;
     }
     drain_ring(d);
     stopped = trace_cmd(RTMUX_TRACE_STOP) != -1;
-    if (!stopped && d->slow_kcalls) {
+    if (!stopped) {
         printf("tracelogger: FAIL stop tracing: %s\n", strerror(errno));
         puts("tracelogger: trace buffer retained; inspect before cleanup");
         print_store(d, PRINT_BUDGET, 0);
@@ -633,26 +635,14 @@ int main(int argc, char **argv)
      * are produced, so release the global ring before the potentially long
      * console drain; the watchdog can no longer strand it during printing.
      */
-    if (d->slow_kcalls) {
-        if (trace_cmd(RTMUX_TRACE_FLUSHBUFFER) == -1) {
-            printf("tracelogger: FAIL post-stop flush: %s\n", strerror(errno));
-            capture_error = 1;
-        }
-        drain_ring(d);
-        if (trace_cmd(RTMUX_TRACE_DELALLCLASSES) == -1) {
-            printf("tracelogger: FAIL clear trace classes: %s\n", strerror(errno));
-            capture_error = 1;
-        }
-    }
-    if (!d->slow_kcalls)
-        print_store(d, (size_t) -1, 0);
-    if (trace_cmd(RTMUX_TRACE_DEALLOCBUFFER) == -1 && d->slow_kcalls) {
-        printf("tracelogger: FAIL free trace buffers: %s\n", strerror(errno));
+    if (trace_cmd(RTMUX_TRACE_FLUSHBUFFER) == -1) {
+        printf("tracelogger: FAIL post-stop flush: %s\n", strerror(errno));
         capture_error = 1;
     }
-
-    if (d->slow_kcalls)
-        print_store(d, (size_t) -1, 0);
+    drain_ring(d);
+    if (trace_release(d->ring, maplen))
+        capture_error = 1;
+    print_store(d, (size_t) -1, 0);
 
     if (d->total_events == 0) {
         puts("tracelogger: FAIL no events captured");
@@ -665,10 +655,31 @@ int main(int argc, char **argv)
      * built from the log would be missing data without a word.
      */
     printf("tracelogger: captured %lu events\n", d->total_events);
+    if (d->unexpected) {
+        printf("tracelogger: FAIL captured %lu unexpected non-kcall records\n",
+               d->unexpected);
+        capture_error = 1;
+    }
     if (report_lost(d) || capture_error)
         return 1;
     if (d->slow_kcalls)
         puts("tracelogger: NOTE individual kernel event loss remains unknown");
     puts("tracelogger: PASS");
     return 0;
+out:
+    if (d->slow_kcalls)
+        goto retain;
+stop:
+    if (trace_cmd(RTMUX_TRACE_STOP) == -1) {
+        printf("tracelogger: FAIL cleanup stop: %s\n", strerror(errno));
+        puts("tracelogger: trace buffer retained; reboot the disposable guest");
+    } else {
+        (void) trace_release(d->ring, maplen);
+    }
+    return 1;
+retain:
+    puts("tracelogger: trace buffer retained; inspect before cleanup");
+    if (d->ring != MAP_FAILED)
+        (void) munmap((void *) d->ring, maplen);
+    return 1;
 }
