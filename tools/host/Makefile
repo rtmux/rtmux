@@ -29,25 +29,378 @@ HOST_CPPFLAGS = -I$(ROMFS_DIR) -I../../servers/roottask/include -I../../kernel/i
 LDSO_CPPFLAGS = -I../../lib/common -I../../lib/ldso -I../../lib/ldso/riscv \
                 -I../../lib/ldso/machine
 
+
 PATH_NORMALIZE = ../../servers/roottask/path/normalize.c
-PROGS = $(BUILD_BASE)/mkasmoff $(BUILD_BASE)/mkromfs $(BUILD_BASE)/treeromfs \
-        $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
-        $(BUILD_BASE)/bootstrap-manifest-test $(BUILD_BASE)/elf-range-test \
-        $(BUILD_BASE)/ldso-hash-test $(BUILD_BASE)/ldso-page-test \
-        $(BUILD_BASE)/ldso-parse-test $(BUILD_BASE)/ldso-path-test \
-        $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/select-deadline-test $(BUILD_BASE)/notify-batch-test $(BUILD_BASE)/pa-pq-range-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
-        $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
-        $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
-        $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test $(BUILD_BASE)/page-merge-test \
-        $(BUILD_BASE)/strftime-test $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/tz-test \
-        $(BUILD_BASE)/malloc-stats-test $(BUILD_BASE)/pci-args-test \
-        $(BUILD_BASE)/libc-algorithms-test $(BUILD_BASE)/pgrp-table-test $(BUILD_BASE)/process-slot-test \
-        $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test $(BUILD_BASE)/fdmem-index-test \
-        $(BUILD_BASE)/heap-arena-test $(BUILD_BASE)/kernel-alloc-test $(BUILD_BASE)/iodir-test \
-        $(BUILD_BASE)/request-current-test $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
-        $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test \
-        $(BUILD_BASE)/nvme-flush-test $(BUILD_BASE)/lkl-blk-flush-test \
-        $(BUILD_BASE)/io-perm-test $(BUILD_BASE)/vi-save-test
+
+# One table describes every tool and test built with one compile-and-link
+# command. For a NAME in HOST_TOOLS or HOST_TESTS the rule is
+#
+#   $(HOST_CC) NAME_FLAGS -o $@ NAME_MAIN NAME_SRCS NAME_LIBS
+#
+# NAME_MAIN defaults to $(TEST_DIR)/test-NAME.c with the -test suffix dropped;
+# NAME_DEPS names the other files the program is rebuilt for (sources it
+# includes, headers outside HOST_HDRS). host-tests builds HOST_TESTS, then runs
+# each in table order as NAME_RUN (default: the program itself). A program
+# with its own recipe below leaves NAME_MAIN, NAME_SRCS and NAME_FLAGS unset.
+HOST_TOOLS = mkasmoff mkromfs treeromfs
+
+mkasmoff_MAIN = mkasmoff.c
+mkasmoff_FLAGS = $(HOST_CFLAGS)
+
+mkromfs_MAIN = mkromfs.c
+mkromfs_DEPS = $(ROMFS_DIR)/fs.h
+mkromfs_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS)
+
+treeromfs_MAIN = treeromfs.c
+treeromfs_DEPS = $(ROMFS_DIR)/fs.h
+treeromfs_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS)
+
+HOST_TESTS += path-normalize-test
+path-normalize-test_SRCS = $(PATH_NORMALIZE)
+path-normalize-test_DEPS = ../../servers/roottask/include/path-normalize.h
+path-normalize-test_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS)
+
+# Build the allocator against the host mmap ABI and the directory client
+# against RTMux's on-wire ABI. Only the client's allocators are redirected.
+HOST_TESTS += iodir-test
+iodir-test_DEPS = $(TEST_DIR)/test-iodir.c ../../lib/libc/posix/iodir.c \
+                  $(BUILD_BASE)/iodir-alloc.o ../../lib/libc/internal/connect.h
+
+HOST_TESTS += cap-table-test
+cap-table-test_SRCS = ../../kernel/cap/table.c
+cap-table-test_DEPS = ../../kernel/include/cap-table.h
+cap-table-test_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS) -pthread
+
+HOST_TESTS += bootstrap-manifest-test
+bootstrap-manifest-test_SRCS = ../../servers/roottask/sys/bootstrap-manifest.c
+bootstrap-manifest-test_DEPS = ../../servers/roottask/include/bootstrap-manifest.h
+bootstrap-manifest-test_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS) \
+                                -DRTMUX_BOOTSTRAP_MANIFEST_TEST -I../../servers/roottask/include
+
+HOST_TESTS += elf-range-test
+elf-range-test_DEPS = ../../lib/common/elf-range.h
+elf-range-test_FLAGS = $(HOST_CPPFLAGS) -I../../lib/common $(HOST_CFLAGS)
+
+HOST_TESTS += ldso-hash-test
+ldso-hash-test_SRCS = ../../lib/ldso/hash.c
+ldso-hash-test_DEPS = ../../lib/ldso/hash.h
+ldso-hash-test_FLAGS = $(LDSO_CPPFLAGS) $(HOST_CFLAGS)
+
+HOST_TESTS += ldso-page-test
+ldso-page-test_DEPS = ../../lib/ldso/page.h ../../lib/common/align.h
+ldso-page-test_FLAGS = $(LDSO_CPPFLAGS) $(HOST_CFLAGS)
+
+HOST_TESTS += ldso-parse-test
+ldso-parse-test_SRCS = ../../lib/ldso/parse.c
+ldso-parse-test_DEPS = ../../lib/ldso/parse.h
+ldso-parse-test_FLAGS = $(LDSO_CPPFLAGS) $(HOST_CFLAGS)
+
+HOST_TESTS += ldso-path-test
+ldso-path-test_SRCS = ../../lib/ldso/path.c
+ldso-path-test_DEPS = ../../lib/ldso/ldso-path.h
+ldso-path-test_FLAGS = $(LDSO_CPPFLAGS) $(HOST_CFLAGS)
+
+HOST_TESTS += cpio-parser-test
+cpio-parser-test_SRCS = ../../kernel/startup/lib/cpio.c
+cpio-parser-test_DEPS = ../../internal/include/sys/cpio.h
+cpio-parser-test_FLAGS = $(HOST_CFLAGS) -idirafter ../../include -idirafter ../../internal/include
+
+HOST_TESTS += startup-strtoul-test
+startup-strtoul-test_DEPS = ../../kernel/startup/lib/strtoul.c
+startup-strtoul-test_FLAGS = $(HOST_CFLAGS) -I../../kernel/include
+
+# Built against the tree's <termios.h> (the host's has no VERASE2), like
+# serial-reply-test.
+HOST_TESTS += tty-ldisc-test
+tty-ldisc-test_SRCS = ../../lib/libc/ioserv/tty-ldisc.c
+tty-ldisc-test_DEPS = ../../internal/include/sys/ioserv-ldisc.h ../../include/termios.h
+tty-ldisc-test_FLAGS = -I../../include -I../../internal/include $(HOST_CFLAGS) \
+                       -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+
+HOST_TESTS += spawn-search-test
+spawn-search-test_DEPS = ../../lib/libc/spawn/posix-spawnp.c ../../internal/include/exec-path.h \
+                         ../../lib/libc/internal/exec-path-default.h
+spawn-search-test_FLAGS = $(HOST_CFLAGS) -D__hidden= -I../../lib/libc/internal \
+                          -idirafter ../../internal/include
+
+# select()/pselect() past one poll wait, with the wait limit lowered to 100 ms
+# and a fake poll that lets the time it was asked for pass.
+HOST_TESTS += select-deadline-test
+select-deadline-test_DEPS = ../../lib/libc/posix/select.c
+select-deadline-test_FLAGS = $(HOST_CFLAGS) -Wno-clobbered -pthread -I../../lib/libc/internal
+
+# The first pollfd batch of the libc _IO_NOTIFY handler against a receive
+# buffer that still holds an earlier, longer notify; IPC and lookup stubbed.
+HOST_TESTS += notify-batch-test
+notify-batch-test_DEPS = ../../lib/libc/ioserv/notify-handler.c
+notify-batch-test_FLAGS = -I../../include -I../../internal/include -I../../lib/libc/internal \
+                          -I../../lib/libc/ioserv $(HOST_CFLAGS) -U_FORTIFY_SOURCE \
+                          -D_FORTIFY_SOURCE=0
+
+# The range check kext_pa_pq_op and kext_pa_free_info apply to a quantum
+# pointer from roottask.
+HOST_TESTS += pa-pq-range-test
+pa-pq-range-test_DEPS = ../../kernel/include/private/pa-pq-op.h
+pa-pq-range-test_FLAGS = -I../../kernel/include $(HOST_CFLAGS)
+
+HOST_TESTS += ticket-lock-test
+ticket-lock-test_MAIN = ../../tests/userland/lock-rank-stress/tickets.c
+ticket-lock-test_DEPS = ../../arch/riscv/include/ticket-lock.h \
+                        ../../internal/include/sys/spinlock.h
+ticket-lock-test_FLAGS = $(HOST_CFLAGS) -DTICKET_HOST_TEST -idirafter ../../internal/include \
+                         -I../../arch/riscv/include -pthread
+
+HOST_TESTS += spawn-fd-policy-test
+spawn-fd-policy-test_DEPS = ../../servers/roottask/include/spawn-fd-policy.h
+spawn-fd-policy-test_FLAGS = $(HOST_CPPFLAGS) -I../../internal/include -I../../include \
+                             $(HOST_CFLAGS)
+
+HOST_TESTS += loader-end-test
+loader-end-test_DEPS = ../../servers/roottask/include/loader-end.h
+loader-end-test_FLAGS = -I../../servers/roottask/include $(HOST_CFLAGS)
+
+HOST_TESTS += pgrp-table-test
+pgrp-table-test_SRCS = ../../servers/roottask/proc/pgrp-table.c
+pgrp-table-test_DEPS = ../../servers/roottask/include/pgrp-table.h
+pgrp-table-test_FLAGS = $(HOST_CPPFLAGS) -I../../servers/roottask/include $(HOST_CFLAGS)
+
+HOST_TESTS += process-slot-test
+process-slot-test_DEPS = ../../servers/roottask/sys/root-process.c
+process-slot-test_FLAGS = -I../../servers/roottask/include $(HOST_CFLAGS) -pthread
+
+# roottask's /sys OCB pool, from several threads at once.
+HOST_TESTS += sysfs-ocb-test
+sysfs-ocb-test_SRCS = ../../servers/roottask/path/sysfs-ocb.c
+sysfs-ocb-test_DEPS = ../../servers/roottask/include/root-mutex.h \
+                      ../../servers/roottask/path/sysfs-ocb.h
+sysfs-ocb-test_FLAGS = -I../../servers/roottask/path -I../../servers/roottask/include \
+                       -idirafter ../../internal/include \
+                       -DCONFIG_SERVER_POOL_CANARY $(HOST_CFLAGS) -pthread
+
+# roottask's mapped-file cleaner protocol, through every failure of its calls.
+HOST_TESTS += vm-fd-cleaner-test
+vm-fd-cleaner-test_SRCS = ../../servers/roottask/mem/vm-fd-cleaner.c
+vm-fd-cleaner-test_DEPS = ../../servers/roottask/mem/vm-fd-cleaner.h
+vm-fd-cleaner-test_FLAGS = -I../../servers/roottask/mem $(HOST_CFLAGS)
+
+HOST_TESTS += fdmem-index-test
+fdmem-index-test_DEPS = ../../servers/roottask/include/fdmem-index.h \
+                        ../../servers/roottask/include/fdmem-key.h \
+                        ../../servers/roottask/include/vector-limit.h
+fdmem-index-test_FLAGS = -I../../servers/roottask/include $(HOST_CFLAGS)
+
+# The shared serial service is compiled against the tree's own headers with the
+# IPC calls stubbed (the host libc has no ssp/string.h, so fortify is off).
+SERIAL_DIR = ../../userland/dev-serial-common
+HOST_TESTS += serial-reply-test
+serial-reply-test_SRCS = ../../lib/libc/ioserv/notify-list.c ../../lib/libc/ioserv/tty-ldisc.c
+serial-reply-test_DEPS = $(SERIAL_DIR)/serial.c ../../internal/include/sys/ioserv-tty.h \
+                         ../../internal/include/sys/ioserv-ldisc.h ../../include/termios.h
+serial-reply-test_FLAGS = -I$(SERIAL_DIR) -I../../include -I../../internal/include \
+                          $(HOST_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+
+# libc confstr() against a stubbed roottask whose reply holds a few bytes, so a
+# value needs many continuation requests.
+HOST_TESTS += confstr-test
+confstr-test_SRCS = ../../lib/libc/posix/confstr.c ../../lib/libc/support/_conf-get.c
+confstr-test_DEPS = ../../internal/include/sys/sysmsg.h
+confstr-test_FLAGS = -I../../include -I../../internal/include $(HOST_CFLAGS) \
+                     -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -Wno-stringop-truncation
+
+# The goldfish RTC conversion and the boot time it feeds, for a date past 2106.
+HOST_TESTS += rtc-boot-time-test
+rtc-boot-time-test_DEPS = ../../kernel/include/startup-api.h \
+                          ../../internal/include/sys/syspage.h
+rtc-boot-time-test_FLAGS = -I../../kernel/include -I../../arch/riscv/include -I../../include \
+                           -I../../internal/include \
+                           $(HOST_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+
+IOSERV_DIR = ../../lib/libc/ioserv
+HOST_TESTS += open-bind-test
+open-bind-test_SRCS = $(IOSERV_DIR)/open-bind.c
+open-bind-test_DEPS = $(IOSERV_DIR)/api.h $(IOSERV_DIR)/internal.h
+open-bind-test_FLAGS = -I$(IOSERV_DIR) -I../../lib/libc/internal -I../../include \
+                       -I../../internal/include $(HOST_CFLAGS) -Dcalloc=fail_binding_alloc
+
+HOST_TESTS += io-perm-test
+io-perm-test_SRCS = $(IOSERV_DIR)/io-perm.c
+io-perm-test_FLAGS = -I../../include -I../../internal/include \
+                     -I../../arch/riscv/include $(HOST_CFLAGS)
+
+HOST_TESTS += vi-save-test
+vi-save-test_DEPS = ../../userland/utils/vi-save.c ../../userland/utils/vi-save.h
+vi-save-test_FLAGS = $(HOST_CFLAGS)
+
+# Outcome accounting (pass/fail/gap/skip) shared with the guest suite.
+HOST_TESTS += outcomes-test
+outcomes-test_FLAGS = -I../../tests/userland $(HOST_CFLAGS)
+outcomes-test_RUN = $(BUILD_BASE)/outcomes-test >/dev/null
+
+# Sv39 leaf walk and superpage address arithmetic, from the kernel's header
+# (lookup); the loop behind cpu_pte_manipulate: error mapping and the progress it
+# leaves (manip); the freed-table check every walker makes under
+# CONFIG_DEBUG_POISON_FREE (poison).
+SV39_DEPS = ../../internal/include/pte-op.h ../../arch/riscv/include/sv39-lookup.h \
+            ../../arch/riscv/include/cpu-paging.h
+SV39_FLAGS = -I../../arch/riscv/include -iquote ../../internal/include $(HOST_CFLAGS)
+HOST_TESTS += sv39-lookup-test sv39-manip-test sv39-poison-test
+sv39-lookup-test_DEPS = $(SV39_DEPS)
+sv39-lookup-test_FLAGS = $(SV39_FLAGS)
+sv39-manip-test_DEPS = $(SV39_DEPS)
+sv39-manip-test_FLAGS = $(SV39_FLAGS) -pthread
+sv39-poison-test_DEPS = $(SV39_DEPS)
+sv39-poison-test_FLAGS = $(SV39_FLAGS)
+
+# New bytes merged into a page that is being stored to (kext_kpage_merge).
+HOST_TESTS += page-merge-test
+page-merge-test_DEPS = ../../kernel/include/page-merge.h
+page-merge-test_FLAGS = $(HOST_CPPFLAGS) $(HOST_CFLAGS) -pthread
+
+# libc strftime against the host headers, renamed so the host copy is never
+# called. When the host compiler supports AddressSanitizer a second build runs
+# with it, so a byte touched outside the arguments fails host-tests.
+STRFTIME_SRCS = ../../lib/libc/posix/strftime.c ../../lib/libc/posix/time-conv.c
+STRFTIME_FLAGS = -I../../lib/libc/internal -I../../tests/userland -Dstrftime=rtmux_strftime
+STRFTIME_DEPS = $(TEST_DIR)/test-strftime.c $(STRFTIME_SRCS) \
+                ../../lib/libc/internal/time-conv.h ../../tests/userland/strftime-cases.h
+HOST_TESTS += strftime-test strftime-asan-test
+strftime-test_SRCS = $(STRFTIME_SRCS)
+strftime-test_DEPS = $(STRFTIME_DEPS)
+strftime-test_FLAGS = $(STRFTIME_FLAGS) $(HOST_CFLAGS)
+
+# The toolbox shell's quote and substitution scanner, against a table of quoting
+# cases whose fields were made by a reference shell (gen-sh-quote-cases.py).
+SH_DIR = ../../userland/utils
+HOST_TESTS += sh-scan-test
+sh-scan-test_SRCS = $(SH_DIR)/sh-scan.c
+sh-scan-test_DEPS = $(SH_DIR)/sh-scan.h $(TEST_DIR)/sh-quote-cases.h
+sh-scan-test_FLAGS = -I$(SH_DIR) -I$(TEST_DIR) $(HOST_CFLAGS)
+
+# The shell itself as a host program, built with the hook that lets a test send
+# it a signal at the one moment a read could lose it (tests/host/sh-host-shim.c).
+# Subshells run this same binary. The format-truncation warning is about the
+# line editor's path buffers, which the target compiler does not report.
+HOST_TESTS += sh-host
+sh-host_MAIN = $(TEST_DIR)/sh-host-shim.c
+sh-host_SRCS = $(SH_DIR)/sh.c $(SH_DIR)/sh-scan.c $(SH_DIR)/sh-parse.c
+sh-host_DEPS = $(SH_DIR)/sh-scan.h $(SH_DIR)/sh-parse.h ../../userland/include/toolbox.h
+sh-host_FLAGS = -std=gnu11 -D_GNU_SOURCE -DEOK=0 \
+                -DSH_TEST_AWAIT_WINDOW=sh_test_await_window \
+                '-DSH_SELF_PATH="$(abspath $@)"' -I../../userland/include -I$(SH_DIR) \
+                $(HOST_CFLAGS) -Wno-format-truncation
+sh-host_RUN = $(PYTHON) $(TEST_DIR)/test-sh-host.py $(abspath $(BUILD_BASE)/sh-host) \
+              $(abspath ../../tests/userland/sh-posix/gaps.sh)
+
+# libc localtime, mktime and the TZif reader against the host libc as reference
+# (Europe/Berlin over 10^5 times, plus fixture zone files). The time functions
+# are renamed, in one translation unit each, so the host copies are never
+# called; with AddressSanitizer a second build also traps stray accesses.
+HOST_TESTS += tz-test tz-asan-test
+tz-test_RUN = RTMUX_TZDIR=$(abspath $(TZ_ZONES))/ $(BUILD_BASE)/tz-test
+tz-asan-test_RUN = RTMUX_TZDIR=$(abspath $(TZ_ZONES))/ $(BUILD_BASE)/tz-asan-test
+
+# The allocator's counters, with the real malloc-core.c linked in. The same source
+# without the counters (MALLOC_NO_STATS) is the baseline of host-bench-malloc.
+MALLOC_FLAGS = -I../../lib/common -I../../lib/libc/alloc -idirafter ../../include \
+               -D__hidden= -DMALLOC_HOST_TEST -pthread
+HOST_TESTS += malloc-stats-test
+malloc-stats-test_SRCS = ../../lib/libc/alloc/malloc-core.c
+malloc-stats-test_DEPS = ../../lib/libc/alloc/malloc-core.h ../../include/sys/mallocstats.h
+malloc-stats-test_FLAGS = $(MALLOC_FLAGS) $(HOST_CFLAGS)
+
+malloc-nostats-bench_MAIN = $(TEST_DIR)/test-malloc-stats.c
+malloc-nostats-bench_SRCS = $(malloc-stats-test_SRCS)
+malloc-nostats-bench_DEPS = $(malloc-stats-test_DEPS)
+malloc-nostats-bench_FLAGS = $(MALLOC_FLAGS) -DMALLOC_NO_STATS $(HOST_CFLAGS)
+
+# Roottask's malloc arena (servers/roottask/sys/heap.c) under the real allocator.
+HOST_TESTS += heap-arena-test
+heap-arena-test_SRCS = ../../lib/libc/alloc/malloc-core.c ../../servers/roottask/sys/heap.c
+heap-arena-test_DEPS = ../../servers/roottask/include/heap-stats.h \
+                       ../../servers/roottask/include/root-mutex.h
+heap-arena-test_FLAGS = $(MALLOC_FLAGS) -I../../servers/roottask/include \
+                        -DCONFIG_ROOTTASK_HEAP_SIZE=4194304 $(HOST_CFLAGS) \
+                        -Wl,--wrap=pthread_mutex_lock
+
+# Kernel objects and helpers, built as C11 against their own sources.
+HOST_TESTS += kernel-alloc-test
+kernel-alloc-test_DEPS = ../../kernel/object/alloc.c
+kernel-alloc-test_FLAGS = $(HOST_CFLAGS) -std=c11
+
+HOST_TESTS += kernel-vector-test
+kernel-vector-test_DEPS = ../../kernel/object/vector.c
+kernel-vector-test_FLAGS = $(HOST_CFLAGS) -std=c11
+
+HOST_TESTS += request-current-test
+request-current-test_DEPS = ../../kernel/ipc/request-current.h ../../internal/include/sys/calls.h
+request-current-test_FLAGS = $(HOST_CFLAGS) -std=c11 -idirafter ../../internal/include
+
+HOST_TESTS += channel-gate-test
+channel-gate-test_DEPS = ../../kernel/ipc/channel-gate.c ../../kernel/include/channel-gate.h
+channel-gate-test_FLAGS = $(HOST_CFLAGS) -std=c11 -I../../kernel/include
+
+HOST_TESTS += interrupt-owner-test
+interrupt-owner-test_DEPS = ../../kernel/irq/owner.c
+interrupt-owner-test_FLAGS = $(HOST_CFLAGS) -std=c11
+interrupt-owner-test_LIBS = -pthread
+
+HOST_TESTS += load-stats-test
+load-stats-test_DEPS = ../../kernel/ext/load-stats.c
+load-stats-test_FLAGS = $(HOST_CFLAGS) -std=c11
+load-stats-test_LIBS = -pthread
+
+# dev-nvme's queue code against a software controller, which runs when the
+# driver sleeps.
+NVME_DIR = ../../userland/dev-nvme
+HOST_TESTS += nvme-flush-test
+nvme-flush-test_SRCS = $(TEST_DIR)/nvme-model.c $(NVME_DIR)/nvme-ctrl.c \
+                       $(NVME_DIR)/nvme-admin.c $(NVME_DIR)/nvme-io.c
+nvme-flush-test_DEPS = $(TEST_DIR)/nvme-model.h $(NVME_DIR)/nvme.h \
+                       $(wildcard $(TEST_DIR)/nvme-shim/*.h $(TEST_DIR)/nvme-shim/*/*.h)
+nvme-flush-test_FLAGS = $(HOST_CFLAGS) -D_GNU_SOURCE -Dnanosleep=nvme_model_nanosleep \
+                        -I$(TEST_DIR)/nvme-shim -I$(NVME_DIR) -idirafter ../../arch/riscv/include
+nvme-flush-test_LIBS = -lpthread
+
+HOST_TESTS += lkl-blk-flush-test
+lkl-blk-flush-test_DEPS = ../../servers/lkl/blk-flush.h
+lkl-blk-flush-test_FLAGS = $(HOST_CFLAGS) -D_GNU_SOURCE -I../../servers/lkl
+
+# The PCI server's command line, with the libc getopt_long it runs on the guest.
+HOST_TESTS += pci-args-test
+pci-args-test_SRCS = ../../servers/pci/args.c ../../lib/libc/stdlib/getopt.c
+pci-args-test_DEPS = ../../servers/pci/args.h
+pci-args-test_FLAGS = -I../../servers/pci -idirafter ../../internal/include \
+                      -idirafter ../../lib/libc/internal -D_GNU_SOURCE -DLIBC_HOST_TEST \
+                      -pthread $(HOST_CFLAGS)
+
+# The guest libc suites with no system dependency, linked against the RTMux
+# sources, whose definitions take precedence over the host libc's. _GNU_SOURCE
+# makes the host <stdlib.h> declare qsort_r, which glibc gives the POSIX.1-2024
+# signature. libc-host-shim.h routes their allocations through a counting
+# allocator; the host headers mark the getenv family nonnull, which the RTMux
+# NULL checks would otherwise warn about. Environment strings and vectors are
+# never freed by design, so the sanitizer run suppresses leaks from getenv.c
+# alone (libc-algorithms.lsan).
+LIBC_ALGO_SRCS = ../../tests/userland/report.c ../../tests/userland/qsort-test.c \
+                 ../../lib/libc/stdlib/qsort.c ../../tests/userland/getopt-test.c \
+                 ../../lib/libc/stdlib/getopt.c ../../tests/userland/env-test.c \
+                 ../../lib/libc/stdlib/getenv.c
+LIBC_ALGO_FLAGS = -I../../tests/userland -I$(TEST_DIR) -idirafter ../../internal/include \
+                  -idirafter ../../lib/libc/internal -D_GNU_SOURCE -DLIBC_HOST_TEST \
+                  -include $(TEST_DIR)/libc-host-shim.h -pthread -Wno-nonnull-compare
+HOST_TESTS += libc-algorithms-test
+libc-algorithms-test_SRCS = $(LIBC_ALGO_SRCS)
+libc-algorithms-test_DEPS = ../../tests/userland/test.h $(TEST_DIR)/libc-host-shim.h \
+                            ../../lib/libc/internal/env-lock.h \
+                            ../../lib/libc/internal/pi-lock.h
+libc-algorithms-test_FLAGS = $(LIBC_ALGO_FLAGS) $(HOST_CFLAGS)
+libc-algorithms-test_RUN = out=$$($(BUILD_BASE)/libc-algorithms-test) || \
+                           { printf '%s\n' "$$out"; exit 1; }
+
+# Built for host-tests only: sh-host is the test-sh-host.py subject, and the
+# ASan builds become a skip script without sanitizer support.
+HOST_TEST_ONLY = sh-host strftime-asan-test tz-asan-test
+PROGS = $(addprefix $(BUILD_BASE)/,$(HOST_TOOLS) $(filter-out $(HOST_TEST_ONLY),$(HOST_TESTS)))
 
 # Each tool compiles and links its sources in one command, so -MMD cannot give a
 # per-tool dependency file (with several sources it writes one named after each
@@ -65,238 +418,46 @@ HOST_HDRS = $(wildcard $(TOPDIR)/include/*.h $(TOPDIR)/include/*/*.h \
 
 all: $(PROGS)
 
-# dev-nvme's queue code against a software controller, which runs when the
-# driver sleeps.
-NVME_DIR = ../../userland/dev-nvme
-NVME_TEST_SRCS = $(TEST_DIR)/nvme-model.c $(NVME_DIR)/nvme-ctrl.c \
-                 $(NVME_DIR)/nvme-admin.c $(NVME_DIR)/nvme-io.c
-$(BUILD_BASE)/nvme-flush-test: $(TEST_DIR)/test-nvme-flush.c $(NVME_TEST_SRCS) \
-                               $(TEST_DIR)/nvme-model.h $(NVME_DIR)/nvme.h \
-                               $(wildcard $(TEST_DIR)/nvme-shim/*.h $(TEST_DIR)/nvme-shim/*/*.h)
+host-main = $(or $($(1)_MAIN),$(TEST_DIR)/test-$(1:-test=).c)
+
+# $(1): a table entry with NAME_FLAGS set.
+define host-program
+$$(BUILD_BASE)/$(1): $$(call host-main,$(1)) $$($(1)_SRCS) $$($(1)_DEPS)
+	@mkdir -p $$(@D)
+	$$(msg) HOSTCC $$(notdir $$@)
+	$$(Q)$$(HOST_CC) $$($(1)_FLAGS) -o $$@ $$(call host-main,$(1)) $$($(1)_SRCS) $$($(1)_LIBS)
+endef
+$(foreach p,$(HOST_TOOLS) $(HOST_TESTS) malloc-nostats-bench,\
+    $(if $($(p)_FLAGS),$(eval $(call host-program,$(p)))))
+
+$(BUILD_BASE)/iodir-alloc.o: ../../lib/libc/alloc/malloc-core.c ../../lib/libc/alloc/malloc-core.h
+	@mkdir -p $(@D)
+	$(Q)$(HOST_CC) $(MALLOC_FLAGS) $(HOST_CFLAGS) -c $< -o $@
+
+IODIR_FLAGS = -I../../lib/libc/internal -I../../lib/libc/alloc -I../../include \
+              -I../../internal/include -I../../lib/common $(HOST_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+$(BUILD_BASE)/iodir-test: $(iodir-test_DEPS)
 	@mkdir -p $(@D)
 	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_GNU_SOURCE -Dnanosleep=nvme_model_nanosleep \
-	    -I$(TEST_DIR)/nvme-shim -I$(NVME_DIR) -idirafter ../../arch/riscv/include \
-	    -o $@ $(TEST_DIR)/test-nvme-flush.c $(NVME_TEST_SRCS) -lpthread
+	$(Q)$(HOST_CC) $(IODIR_FLAGS) -include ../../lib/libc/rtmux-libc-local.h \
+	    -Dmalloc=__crt_malloc -Dcalloc=__crt_calloc -Dfree=__crt_free \
+	    -Dstrdup=dir_test_strdup -c ../../lib/libc/posix/iodir.c -o $@.o
+	$(Q)$(HOST_CC) $(IODIR_FLAGS) -o $@ $< $@.o $(BUILD_BASE)/iodir-alloc.o -pthread
 
-$(BUILD_BASE)/lkl-blk-flush-test: $(TEST_DIR)/test-lkl-blk-flush.c ../../servers/lkl/blk-flush.h
+$(BUILD_BASE)/strftime-asan-test: $(STRFTIME_DEPS)
 	@mkdir -p $(@D)
 	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D_GNU_SOURCE -I../../servers/lkl -o $@ $<
+	$(Q)if echo 'int main(void){return 0;}' | \
+	    $(HOST_CC) $(SAN_FLAGS) -x c - -o $@.probe 2>/dev/null; then ok=1; else ok=0; fi; \
+	rm -f $@.probe; \
+	if [ $$ok = 1 ]; then \
+	    $(HOST_CC) $(STRFTIME_FLAGS) $(HOST_CFLAGS) $(SAN_FLAGS) -o $@ \
+	        $(TEST_DIR)/test-strftime.c $(STRFTIME_SRCS); \
+	else \
+	    printf '#!/bin/sh\necho "strftime-test: SKIP ASan (unsupported)"\n' > $@; \
+	    chmod +x $@; \
+	fi
 
-# Built against the tree's <termios.h> (the host's has no VERASE2), like
-# serial-reply-test.
-$(BUILD_BASE)/tty-ldisc-test: $(TEST_DIR)/test-tty-ldisc.c ../../lib/libc/ioserv/tty-ldisc.c \
-                              ../../internal/include/sys/ioserv-ldisc.h ../../include/termios.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../include -I../../internal/include $(HOST_CFLAGS) \
-	    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -o $@ $(filter %.c,$^)
-
-# select()/pselect() past one poll wait, with the wait limit lowered to 100 ms
-# and a fake poll that lets the time it was asked for pass.
-$(BUILD_BASE)/select-deadline-test: $(TEST_DIR)/test-select-deadline.c ../../lib/libc/posix/select.c
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -Wno-clobbered -pthread -I../../lib/libc/internal \
-	    -o $@ $(TEST_DIR)/test-select-deadline.c
-
-$(BUILD_BASE)/spawn-search-test: $(TEST_DIR)/test-spawn-search.c ../../lib/libc/spawn/posix-spawnp.c \
-                                ../../internal/include/exec-path.h ../../lib/libc/internal/exec-path-default.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -D__hidden= -I../../lib/libc/internal -idirafter ../../internal/include \
-	    -o $@ $(TEST_DIR)/test-spawn-search.c
-
-$(BUILD_BASE)/ticket-lock-test: ../../tests/userland/lock-rank-stress/tickets.c \
-                               ../../arch/riscv/include/ticket-lock.h ../../internal/include/sys/spinlock.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -DTICKET_HOST_TEST -idirafter ../../internal/include \
-	    -I../../arch/riscv/include -pthread -o $@ $<
-
-$(BUILD_BASE)/spawn-fd-policy-test: $(TEST_DIR)/test-spawn-fd-policy.c \
-                                    ../../servers/roottask/include/spawn-fd-policy.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CPPFLAGS) -I../../internal/include -I../../include $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-spawn-fd-policy.c
-
-$(BUILD_BASE)/loader-end-test: $(TEST_DIR)/test-loader-end.c \
-                               ../../servers/roottask/include/loader-end.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../servers/roottask/include $(HOST_CFLAGS) -o $@ $(TEST_DIR)/test-loader-end.c
-
-$(BUILD_BASE)/pgrp-table-test: $(TEST_DIR)/test-pgrp-table.c \
-                               ../../servers/roottask/proc/pgrp-table.c \
-                               ../../servers/roottask/include/pgrp-table.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CPPFLAGS) -I../../servers/roottask/include $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-pgrp-table.c ../../servers/roottask/proc/pgrp-table.c
-
-$(BUILD_BASE)/process-slot-test: $(TEST_DIR)/test-process-slot.c ../../servers/roottask/sys/root-process.c
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../servers/roottask/include $(HOST_CFLAGS) -pthread -o $@ $<
-
-# roottask's /sys OCB pool, from several threads at once.
-$(BUILD_BASE)/sysfs-ocb-test: $(TEST_DIR)/test-sysfs-ocb.c ../../servers/roottask/path/sysfs-ocb.c \
-                              ../../servers/roottask/include/root-mutex.h \
-                              ../../servers/roottask/path/sysfs-ocb.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../servers/roottask/path -I../../servers/roottask/include \
-	    -idirafter ../../internal/include \
-	    -DCONFIG_SERVER_POOL_CANARY $(HOST_CFLAGS) -pthread -o $@ \
-	    $(TEST_DIR)/test-sysfs-ocb.c ../../servers/roottask/path/sysfs-ocb.c
-
-# roottask's mapped-file cleaner protocol, through every failure of its calls.
-$(BUILD_BASE)/vm-fd-cleaner-test: $(TEST_DIR)/test-vm-fd-cleaner.c \
-                                  ../../servers/roottask/mem/vm-fd-cleaner.c \
-                                  ../../servers/roottask/mem/vm-fd-cleaner.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../servers/roottask/mem $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-vm-fd-cleaner.c ../../servers/roottask/mem/vm-fd-cleaner.c
-
-$(BUILD_BASE)/fdmem-index-test: $(TEST_DIR)/test-fdmem-index.c \
-                                ../../servers/roottask/include/fdmem-index.h \
-                                ../../servers/roottask/include/fdmem-key.h \
-                                ../../servers/roottask/include/vector-limit.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../servers/roottask/include $(HOST_CFLAGS) -o $@ $<
-
-# Outcome accounting (pass/fail/gap/skip) shared with the guest suite.
-$(BUILD_BASE)/outcomes-test: $(TEST_DIR)/test-outcomes.c
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../tests/userland $(HOST_CFLAGS) -o $@ $(TEST_DIR)/test-outcomes.c
-
-# The guest libc suites with no system dependency, linked against the RTMux
-# sources, whose definitions take precedence over the host libc's. _GNU_SOURCE
-# makes the host <stdlib.h> declare qsort_r, which glibc gives the POSIX.1-2024
-# signature. libc-host-shim.h routes their allocations through a counting
-# allocator; the host headers mark the getenv family nonnull, which the RTMux
-# NULL checks would otherwise warn about. Environment strings and vectors are
-# never freed by design, so the sanitizer run suppresses leaks from getenv.c
-# alone (libc-algorithms.lsan).
-LIBC_ALGO_SRCS = ../../tests/userland/report.c ../../tests/userland/qsort-test.c \
-                 ../../lib/libc/stdlib/qsort.c ../../tests/userland/getopt-test.c \
-                 ../../lib/libc/stdlib/getopt.c ../../tests/userland/env-test.c \
-                 ../../lib/libc/stdlib/getenv.c
-LIBC_ALGO_FLAGS = -I../../tests/userland -I$(TEST_DIR) -idirafter ../../internal/include \
-                  -idirafter ../../lib/libc/internal -D_GNU_SOURCE -DLIBC_HOST_TEST \
-                  -include $(TEST_DIR)/libc-host-shim.h -pthread -Wno-nonnull-compare
-$(BUILD_BASE)/libc-algorithms-test: $(TEST_DIR)/test-libc-algorithms.c $(LIBC_ALGO_SRCS) \
-                                     ../../tests/userland/test.h $(TEST_DIR)/libc-host-shim.h \
-                                     ../../lib/libc/internal/env-lock.h \
-                                     ../../lib/libc/internal/pi-lock.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(LIBC_ALGO_FLAGS) $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-libc-algorithms.c $(LIBC_ALGO_SRCS)
-
-# The PCI server's command line, with the libc getopt_long it runs on the guest.
-$(BUILD_BASE)/pci-args-test: $(TEST_DIR)/test-pci-args.c ../../servers/pci/args.c \
-                             ../../servers/pci/args.h ../../lib/libc/stdlib/getopt.c
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../servers/pci -idirafter ../../internal/include \
-	    -idirafter ../../lib/libc/internal -D_GNU_SOURCE -DLIBC_HOST_TEST \
-	    -pthread $(HOST_CFLAGS) -o $@ $(TEST_DIR)/test-pci-args.c \
-	    ../../servers/pci/args.c ../../lib/libc/stdlib/getopt.c
-
-# The shared serial service is compiled against the tree's own headers with the
-# IPC calls stubbed (the host libc has no ssp/string.h, so fortify is off).
-SERIAL_DIR = ../../userland/dev-serial-common
-NOTIFY_LIST = ../../lib/libc/ioserv/notify-list.c ../../lib/libc/ioserv/tty-ldisc.c
-$(BUILD_BASE)/serial-reply-test: $(TEST_DIR)/test-serial-reply.c $(SERIAL_DIR)/serial.c \
-                                 $(NOTIFY_LIST) ../../internal/include/sys/ioserv-tty.h \
-                                 ../../internal/include/sys/ioserv-ldisc.h ../../include/termios.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I$(SERIAL_DIR) -I../../include -I../../internal/include $(HOST_CFLAGS) \
-	    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -o $@ $(TEST_DIR)/test-serial-reply.c \
-	    $(NOTIFY_LIST)
-
-# The first pollfd batch of the libc _IO_NOTIFY handler against a receive
-# buffer that still holds an earlier, longer notify; IPC and lookup stubbed.
-$(BUILD_BASE)/notify-batch-test: $(TEST_DIR)/test-notify-batch.c ../../lib/libc/ioserv/notify-handler.c
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../include -I../../internal/include -I../../lib/libc/internal \
-	    -I../../lib/libc/ioserv $(HOST_CFLAGS) -U_FORTIFY_SOURCE \
-	    -D_FORTIFY_SOURCE=0 -o $@ $(TEST_DIR)/test-notify-batch.c
-
-# The range check kext_pa_pq_op and kext_pa_free_info apply to a quantum
-# pointer from roottask.
-$(BUILD_BASE)/pa-pq-range-test: $(TEST_DIR)/test-pa-pq-range.c \
-                                ../../kernel/include/private/pa-pq-op.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../kernel/include $(HOST_CFLAGS) -o $@ $(TEST_DIR)/test-pa-pq-range.c
-
-# libc confstr() against a stubbed roottask whose reply holds a few bytes, so a
-# value needs many continuation requests.
-CONFSTR_SRCS = ../../lib/libc/posix/confstr.c ../../lib/libc/support/_conf-get.c
-$(BUILD_BASE)/confstr-test: $(TEST_DIR)/test-confstr.c $(CONFSTR_SRCS) \
-                            ../../internal/include/sys/sysmsg.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../include -I../../internal/include $(HOST_CFLAGS) \
-	    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -Wno-stringop-truncation -o $@ \
-	    $(TEST_DIR)/test-confstr.c $(CONFSTR_SRCS)
-
-# The goldfish RTC conversion and the boot time it feeds, for a date past 2106.
-$(BUILD_BASE)/rtc-boot-time-test: $(TEST_DIR)/test-rtc-boot-time.c \
-                                  ../../kernel/include/startup-api.h \
-                                  ../../internal/include/sys/syspage.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../kernel/include -I../../arch/riscv/include -I../../include \
-	    -I../../internal/include \
-	    $(HOST_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -o $@ \
-	    $(TEST_DIR)/test-rtc-boot-time.c
-
-IOSERV_DIR = ../../lib/libc/ioserv
-$(BUILD_BASE)/open-bind-test: $(TEST_DIR)/test-open-bind.c $(IOSERV_DIR)/open-bind.c \
-                             $(IOSERV_DIR)/api.h $(IOSERV_DIR)/internal.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I$(IOSERV_DIR) -I../../lib/libc/internal -I../../include \
-	    -I../../internal/include $(HOST_CFLAGS) -Dcalloc=fail_binding_alloc -o $@ $(filter %.c,$^)
-
-$(BUILD_BASE)/io-perm-test: $(TEST_DIR)/test-io-perm.c $(IOSERV_DIR)/io-perm.c
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../include -I../../internal/include \
-	    -I../../arch/riscv/include $(HOST_CFLAGS) -o $@ $(filter %.c,$^)
-
-$(BUILD_BASE)/vi-save-test: $(TEST_DIR)/test-vi-save.c ../../userland/utils/vi-save.c ../../userland/utils/vi-save.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -o $@ $<
-
-# libc strftime against the host headers, renamed so the host copy is never
-# called. When the host compiler supports AddressSanitizer a second build runs
-# with it, so a byte touched outside the arguments fails host-tests.
-STRFTIME_SRCS = ../../lib/libc/posix/strftime.c ../../lib/libc/posix/time-conv.c
-STRFTIME_FLAGS = -I../../lib/libc/internal -I../../tests/userland -Dstrftime=rtmux_strftime
-STRFTIME_DEPS = $(TEST_DIR)/test-strftime.c $(STRFTIME_SRCS) \
-                ../../lib/libc/internal/time-conv.h ../../tests/userland/strftime-cases.h
-$(BUILD_BASE)/strftime-test: $(STRFTIME_DEPS)
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(STRFTIME_FLAGS) $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-strftime.c $(STRFTIME_SRCS)
-
-# libc localtime, mktime and the TZif reader against the host libc as reference
-# (Europe/Berlin over 10^5 times, plus fixture zone files). The time functions
-# are renamed, in one translation unit each, so the host copies are never
-# called; with AddressSanitizer a second build also traps stray accesses.
 TZ_DIR_SRC = ../../lib/libc/posix
 TZ_RENAME = -Dgmtime_r=rtmux_gmtime_r -Dgmtime=rtmux_gmtime \
             -Dlocaltime_r=rtmux_localtime_r -Dlocaltime=rtmux_localtime \
@@ -350,85 +511,6 @@ $(BUILD_BASE)/tz-asan-test: $(TZ_DEPS)
 tz-asan-real:
 	$(call build-tz-test,$(SAN_FLAGS),$(BUILD_BASE)/tz-asan-test)
 
-# The allocator's counters, with the real malloc-core.c linked in. The same source
-# without the counters (MALLOC_NO_STATS) is the baseline of host-bench-malloc.
-MALLOC_FLAGS = -I../../lib/common -I../../lib/libc/alloc -idirafter ../../include \
-               -D__hidden= -DMALLOC_HOST_TEST -pthread
-MALLOC_DEPS = $(TEST_DIR)/test-malloc-stats.c ../../lib/libc/alloc/malloc-core.c \
-              ../../lib/libc/alloc/malloc-core.h ../../include/sys/mallocstats.h
-$(BUILD_BASE)/malloc-stats-test: $(MALLOC_DEPS)
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(MALLOC_FLAGS) $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-malloc-stats.c ../../lib/libc/alloc/malloc-core.c
-
-# Build the allocator against the host mmap ABI and the directory client
-# against RTMux's on-wire ABI. Only the client's allocators are redirected.
-$(BUILD_BASE)/iodir-alloc.o: ../../lib/libc/alloc/malloc-core.c ../../lib/libc/alloc/malloc-core.h
-	@mkdir -p $(@D)
-	$(Q)$(HOST_CC) $(MALLOC_FLAGS) $(HOST_CFLAGS) -c $< -o $@
-
-IODIR_FLAGS = -I../../lib/libc/internal -I../../lib/libc/alloc -I../../include \
-              -I../../internal/include -I../../lib/common $(HOST_CFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
-$(BUILD_BASE)/iodir-test: $(TEST_DIR)/test-iodir.c ../../lib/libc/posix/iodir.c \
-                          $(BUILD_BASE)/iodir-alloc.o ../../lib/libc/internal/connect.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(IODIR_FLAGS) -include ../../lib/libc/rtmux-libc-local.h \
-	    -Dmalloc=__crt_malloc -Dcalloc=__crt_calloc -Dfree=__crt_free \
-	    -Dstrdup=dir_test_strdup -c ../../lib/libc/posix/iodir.c -o $@.o
-	$(Q)$(HOST_CC) $(IODIR_FLAGS) -o $@ $< $@.o $(BUILD_BASE)/iodir-alloc.o -pthread
-
-# Roottask's malloc arena (servers/roottask/sys/heap.c) under the real allocator.
-HEAP_DEPS = $(TEST_DIR)/test-heap-arena.c ../../lib/libc/alloc/malloc-core.c \
-            ../../servers/roottask/sys/heap.c \
-            ../../servers/roottask/include/heap-stats.h ../../servers/roottask/include/root-mutex.h
-$(BUILD_BASE)/kernel-alloc-test: $(TEST_DIR)/test-kernel-alloc.c ../../kernel/object/alloc.c
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -std=c11 -o $@ $<
-
-$(BUILD_BASE)/kernel-vector-test: $(TEST_DIR)/test-kernel-vector.c ../../kernel/object/vector.c
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -std=c11 -o $@ $<
-
-$(BUILD_BASE)/request-current-test: $(TEST_DIR)/test-request-current.c ../../kernel/ipc/request-current.h \
-                                   ../../internal/include/sys/calls.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -std=c11 -idirafter ../../internal/include -o $@ $<
-
-$(BUILD_BASE)/channel-gate-test: $(TEST_DIR)/test-channel-gate.c ../../kernel/ipc/channel-gate.c \
-                                 ../../kernel/include/channel-gate.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -std=c11 -I../../kernel/include -o $@ $<
-
-$(BUILD_BASE)/interrupt-owner-test: $(TEST_DIR)/test-interrupt-owner.c ../../kernel/irq/owner.c
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -std=c11 -o $@ $< -pthread
-
-$(BUILD_BASE)/load-stats-test: $(TEST_DIR)/test-load-stats.c ../../kernel/ext/load-stats.c
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -std=c11 -o $@ $< -pthread
-
-$(BUILD_BASE)/heap-arena-test: $(HEAP_DEPS)
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(MALLOC_FLAGS) -I../../servers/roottask/include \
-	    -DCONFIG_ROOTTASK_HEAP_SIZE=4194304 $(HOST_CFLAGS) -Wl,--wrap=pthread_mutex_lock -o $@ \
-	    $(TEST_DIR)/test-heap-arena.c ../../lib/libc/alloc/malloc-core.c \
-	    ../../servers/roottask/sys/heap.c
-
-$(BUILD_BASE)/malloc-nostats-bench: $(MALLOC_DEPS)
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(MALLOC_FLAGS) -DMALLOC_NO_STATS $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-malloc-stats.c ../../lib/libc/alloc/malloc-core.c
-
 # Alternating runs of the two builds, each the best of 7 passes of 2e6 malloc/free
 # pairs, and a verdict against the noise of the samples (scripts/bench-malloc.sh).
 host-bench-malloc: $(BUILD_BASE)/malloc-stats-test $(BUILD_BASE)/malloc-nostats-bench
@@ -436,254 +518,25 @@ host-bench-malloc: $(BUILD_BASE)/malloc-stats-test $(BUILD_BASE)/malloc-nostats-
 	    $(BUILD_BASE)/malloc-nostats-bench
 .PHONY: host-bench-malloc
 
-$(BUILD_BASE)/strftime-asan-test: $(STRFTIME_DEPS)
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)if echo 'int main(void){return 0;}' | \
-	    $(HOST_CC) $(SAN_FLAGS) -x c - -o $@.probe 2>/dev/null; then ok=1; else ok=0; fi; \
-	rm -f $@.probe; \
-	if [ $$ok = 1 ]; then \
-	    $(HOST_CC) $(STRFTIME_FLAGS) $(HOST_CFLAGS) $(SAN_FLAGS) -o $@ \
-	        $(TEST_DIR)/test-strftime.c $(STRFTIME_SRCS); \
-	else \
-	    printf '#!/bin/sh\necho "strftime-test: SKIP ASan (unsupported)"\n' > $@; \
-	    chmod +x $@; \
-	fi
-
-# The toolbox shell's quote and substitution scanner, against a table of quoting
-# cases whose fields were made by a reference shell (gen-sh-quote-cases.py).
-SH_DIR = ../../userland/utils
-$(BUILD_BASE)/sh-scan-test: $(TEST_DIR)/test-sh-scan.c $(SH_DIR)/sh-scan.c $(SH_DIR)/sh-scan.h \
-                            $(TEST_DIR)/sh-quote-cases.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I$(SH_DIR) -I$(TEST_DIR) $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-sh-scan.c $(SH_DIR)/sh-scan.c
-
-# The shell itself as a host program, built with the hook that lets a test send
-# it a signal at the one moment a read could lose it (tests/host/sh-host-shim.c).
-# Subshells run this same binary. The format-truncation warning is about the
-# line editor's path buffers, which the target compiler does not report.
-$(BUILD_BASE)/sh-host: $(TEST_DIR)/sh-host-shim.c $(SH_DIR)/sh.c $(SH_DIR)/sh-scan.c $(SH_DIR)/sh-parse.c \
-                       $(SH_DIR)/sh-scan.h $(SH_DIR)/sh-parse.h ../../userland/include/toolbox.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -std=gnu11 -D_GNU_SOURCE -DEOK=0 \
-	    -DSH_TEST_AWAIT_WINDOW=sh_test_await_window \
-	    '-DSH_SELF_PATH="$(abspath $@)"' -I../../userland/include -I$(SH_DIR) \
-	    $(HOST_CFLAGS) -Wno-format-truncation -o $@ \
-	    $(TEST_DIR)/sh-host-shim.c $(SH_DIR)/sh.c $(SH_DIR)/sh-scan.c $(SH_DIR)/sh-parse.c
-
 cap-table-test: $(BUILD_BASE)/cap-table-test
 	$(Q)$<
 
-$(BUILD_BASE)/mkasmoff: mkasmoff.c
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -o $@ $<
+define newline
 
-$(BUILD_BASE)/mkromfs: mkromfs.c $(ROMFS_DIR)/fs.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CPPFLAGS) $(HOST_CFLAGS) -o $@ $<
 
-$(BUILD_BASE)/treeromfs: treeromfs.c $(ROMFS_DIR)/fs.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CPPFLAGS) $(HOST_CFLAGS) -o $@ $<
+endef
 
-$(BUILD_BASE)/path-normalize-test: $(TEST_DIR)/test-path-normalize.c $(PATH_NORMALIZE) \
-                                   ../../servers/roottask/include/path-normalize.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CPPFLAGS) $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-path-normalize.c $(PATH_NORMALIZE)
-
-$(BUILD_BASE)/cap-table-test: $(TEST_DIR)/test-cap-table.c ../../kernel/cap/table.c \
-                              ../../kernel/include/cap-table.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CPPFLAGS) $(HOST_CFLAGS) -pthread -o $@ \
-	    $(TEST_DIR)/test-cap-table.c ../../kernel/cap/table.c
-
-$(BUILD_BASE)/bootstrap-manifest-test: $(TEST_DIR)/test-bootstrap-manifest.c \
-                                       ../../servers/roottask/sys/bootstrap-manifest.c \
-                                       ../../servers/roottask/include/bootstrap-manifest.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CPPFLAGS) $(HOST_CFLAGS) \
-	    -DRTMUX_BOOTSTRAP_MANIFEST_TEST -I../../servers/roottask/include \
-	    -o $@ $(TEST_DIR)/test-bootstrap-manifest.c \
-	    ../../servers/roottask/sys/bootstrap-manifest.c
-
-$(BUILD_BASE)/elf-range-test: $(TEST_DIR)/test-elf-range.c ../../lib/common/elf-range.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CPPFLAGS) -I../../lib/common $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-elf-range.c
-
-# Sv39 leaf walk and superpage address arithmetic, from the kernel's header.
-$(BUILD_BASE)/sv39-lookup-test: $(TEST_DIR)/test-sv39-lookup.c \
-                              ../../internal/include/pte-op.h \
-                              ../../arch/riscv/include/sv39-lookup.h \
-                              ../../arch/riscv/include/cpu-paging.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../arch/riscv/include -iquote ../../internal/include $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-sv39-lookup.c
-
-# The loop behind cpu_pte_manipulate: error mapping and the progress it leaves.
-$(BUILD_BASE)/sv39-manip-test: $(TEST_DIR)/test-sv39-manip.c \
-                              ../../internal/include/pte-op.h \
-                              ../../arch/riscv/include/sv39-lookup.h \
-                              ../../arch/riscv/include/cpu-paging.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../arch/riscv/include -iquote ../../internal/include $(HOST_CFLAGS) -pthread -o $@ \
-	    $(TEST_DIR)/test-sv39-manip.c
-
-# The freed-table check every walker makes under CONFIG_DEBUG_POISON_FREE.
-$(BUILD_BASE)/sv39-poison-test: $(TEST_DIR)/test-sv39-poison.c \
-                              ../../internal/include/pte-op.h \
-                              ../../arch/riscv/include/sv39-lookup.h \
-                              ../../arch/riscv/include/cpu-paging.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) -I../../arch/riscv/include -iquote ../../internal/include $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-sv39-poison.c
-
-# New bytes merged into a page that is being stored to (kext_kpage_merge).
-$(BUILD_BASE)/page-merge-test: $(TEST_DIR)/test-page-merge.c \
-                              ../../kernel/include/page-merge.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CPPFLAGS) $(HOST_CFLAGS) -pthread -o $@ \
-	    $(TEST_DIR)/test-page-merge.c
-
-$(BUILD_BASE)/ldso-hash-test: $(TEST_DIR)/test-ldso-hash.c ../../lib/ldso/hash.c \
-                              ../../lib/ldso/hash.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(LDSO_CPPFLAGS) $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-ldso-hash.c ../../lib/ldso/hash.c
-
-$(BUILD_BASE)/ldso-page-test: $(TEST_DIR)/test-ldso-page.c ../../lib/ldso/page.h \
-                              ../../lib/common/align.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(LDSO_CPPFLAGS) $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-ldso-page.c
-
-$(BUILD_BASE)/ldso-parse-test: $(TEST_DIR)/test-ldso-parse.c ../../lib/ldso/parse.c \
-                               ../../lib/ldso/parse.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(LDSO_CPPFLAGS) $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-ldso-parse.c ../../lib/ldso/parse.c
-
-$(BUILD_BASE)/ldso-path-test: $(TEST_DIR)/test-ldso-path.c ../../lib/ldso/path.c \
-                              ../../lib/ldso/ldso-path.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(LDSO_CPPFLAGS) $(HOST_CFLAGS) -o $@ \
-	    $(TEST_DIR)/test-ldso-path.c ../../lib/ldso/path.c
-
-$(BUILD_BASE)/cpio-parser-test: $(TEST_DIR)/test-cpio-parser.c ../../kernel/startup/lib/cpio.c \
-                                ../../internal/include/sys/cpio.h
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -idirafter ../../include \
-	    -idirafter ../../internal/include -o $@ \
-	    $(TEST_DIR)/test-cpio-parser.c ../../kernel/startup/lib/cpio.c
-
-$(BUILD_BASE)/startup-strtoul-test: $(TEST_DIR)/test-startup-strtoul.c \
-                                    ../../kernel/startup/lib/strtoul.c
-	@mkdir -p $(@D)
-	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) -I../../kernel/include -o $@ \
-	    $(TEST_DIR)/test-startup-strtoul.c
-
-host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
-            $(BUILD_BASE)/bootstrap-manifest-test $(BUILD_BASE)/elf-range-test \
-            $(BUILD_BASE)/ldso-hash-test $(BUILD_BASE)/ldso-page-test \
-            $(BUILD_BASE)/ldso-parse-test $(BUILD_BASE)/ldso-path-test \
-            $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/select-deadline-test $(BUILD_BASE)/notify-batch-test $(BUILD_BASE)/pa-pq-range-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
-            $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
-            $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
-            $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test $(BUILD_BASE)/page-merge-test \
-            $(BUILD_BASE)/nvme-flush-test $(BUILD_BASE)/lkl-blk-flush-test \
-            $(BUILD_BASE)/strftime-test $(BUILD_BASE)/strftime-asan-test \
-            $(BUILD_BASE)/sh-scan-test $(BUILD_BASE)/libc-algorithms-test \
-            $(BUILD_BASE)/tz-test $(BUILD_BASE)/tz-asan-test $(TZ_ZONES)/.stamp \
-            $(BUILD_BASE)/malloc-stats-test $(BUILD_BASE)/pci-args-test \
-            $(BUILD_BASE)/pgrp-table-test $(BUILD_BASE)/process-slot-test $(BUILD_BASE)/heap-arena-test $(BUILD_BASE)/kernel-alloc-test \
-            $(BUILD_BASE)/sysfs-ocb-test $(BUILD_BASE)/vm-fd-cleaner-test $(BUILD_BASE)/fdmem-index-test \
-            $(BUILD_BASE)/sh-host $(BUILD_BASE)/iodir-test \
-            $(BUILD_BASE)/request-current-test $(BUILD_BASE)/channel-gate-test $(BUILD_BASE)/interrupt-owner-test \
-            $(BUILD_BASE)/kernel-vector-test $(BUILD_BASE)/load-stats-test \
-            $(BUILD_BASE)/io-perm-test $(BUILD_BASE)/vi-save-test
-	$(Q)$<
-	$(Q)$(BUILD_BASE)/iodir-test
-	$(Q)$(BUILD_BASE)/cap-table-test
-	$(Q)$(BUILD_BASE)/bootstrap-manifest-test
-	$(Q)$(BUILD_BASE)/elf-range-test
-	$(Q)$(BUILD_BASE)/ldso-hash-test
-	$(Q)$(BUILD_BASE)/ldso-page-test
-	$(Q)$(BUILD_BASE)/ldso-parse-test
-	$(Q)$(BUILD_BASE)/ldso-path-test
-	$(Q)$(BUILD_BASE)/cpio-parser-test
-	$(Q)$(BUILD_BASE)/startup-strtoul-test
-	$(Q)$(BUILD_BASE)/tty-ldisc-test
-	$(Q)$(BUILD_BASE)/spawn-search-test
-	$(Q)$(BUILD_BASE)/select-deadline-test
-	$(Q)$(BUILD_BASE)/notify-batch-test
-	$(Q)$(BUILD_BASE)/pa-pq-range-test
-	$(Q)$(BUILD_BASE)/ticket-lock-test
-	$(Q)$(BUILD_BASE)/spawn-fd-policy-test
-	$(Q)$(BUILD_BASE)/loader-end-test
-	$(Q)$(BUILD_BASE)/pgrp-table-test
-	$(Q)$(BUILD_BASE)/process-slot-test
-	$(Q)$(BUILD_BASE)/sysfs-ocb-test
-	$(Q)$(BUILD_BASE)/vm-fd-cleaner-test
+# Every table test in order, then the checks that are scripts.
+host-tests: $(addprefix $(BUILD_BASE)/,$(HOST_TESTS)) $(TZ_ZONES)/.stamp
+	$(foreach t,$(HOST_TESTS),$(Q)$(or $($(t)_RUN),$(BUILD_BASE)/$(t))$(newline))
 	$(Q)HOST_CC="$(HOST_CC)" PYTHON="$(PYTHON)" $(TEST_DIR)/check-fdmem-setname.sh
 	$(Q)HOST_CC="$(HOST_CC)" $(PYTHON) $(TEST_DIR)/check-fdmem-segments.py
 	$(Q)HOST_CC="$(HOST_CC)" $(PYTHON) $(TEST_DIR)/check-leak-settle.py
-	$(Q)$(BUILD_BASE)/fdmem-index-test
 	$(Q)PYTHON="$(PYTHON)" sh $(TEST_DIR)/check-fdmem-index-mutation.sh $(HOST_CC)
-	$(Q)$(BUILD_BASE)/serial-reply-test
-	$(Q)$(BUILD_BASE)/confstr-test
-	$(Q)$(BUILD_BASE)/rtc-boot-time-test
-	$(Q)$(BUILD_BASE)/open-bind-test
-	$(Q)$(BUILD_BASE)/io-perm-test
-	$(Q)$(BUILD_BASE)/vi-save-test
-	$(Q)$(BUILD_BASE)/outcomes-test >/dev/null
-	$(Q)$(BUILD_BASE)/sv39-lookup-test
-	$(Q)$(BUILD_BASE)/sv39-manip-test
-	$(Q)$(BUILD_BASE)/sv39-poison-test
-	$(Q)$(BUILD_BASE)/page-merge-test
-	$(Q)$(BUILD_BASE)/strftime-test
-	$(Q)$(BUILD_BASE)/strftime-asan-test
-	$(Q)$(BUILD_BASE)/sh-scan-test
 	$(Q)if command -v dash >/dev/null; then \
 	    $(PYTHON) $(TEST_DIR)/gen-sh-quote-cases.py --check; fi
-	$(Q)$(PYTHON) $(TEST_DIR)/test-sh-host.py $(abspath $(BUILD_BASE)/sh-host) \
-	    $(abspath ../../tests/userland/sh-posix/gaps.sh)
 	$(Q)if command -v dash >/dev/null; then \
 	    SH=dash dash ../../tests/userland/sh-posix/gaps.sh >/dev/null; fi
-	$(Q)RTMUX_TZDIR=$(abspath $(TZ_ZONES))/ $(BUILD_BASE)/tz-test
-	$(Q)RTMUX_TZDIR=$(abspath $(TZ_ZONES))/ $(BUILD_BASE)/tz-asan-test
-	$(Q)$(BUILD_BASE)/malloc-stats-test
-	$(Q)$(BUILD_BASE)/heap-arena-test
-	$(Q)$(BUILD_BASE)/kernel-alloc-test
-	$(Q)$(BUILD_BASE)/kernel-vector-test
-	$(Q)$(BUILD_BASE)/request-current-test
-	$(Q)$(BUILD_BASE)/channel-gate-test
-	$(Q)$(BUILD_BASE)/interrupt-owner-test
-	$(Q)$(BUILD_BASE)/load-stats-test
-	$(Q)$(BUILD_BASE)/nvme-flush-test
-	$(Q)$(BUILD_BASE)/lkl-blk-flush-test
-	$(Q)$(BUILD_BASE)/pci-args-test
-	$(Q)out=$$($(BUILD_BASE)/libc-algorithms-test) || { printf '%s\n' "$$out"; exit 1; }
 	$(Q)$(PYTHON) $(TEST_DIR)/test-capability-namespace-doc.py
 	$(Q)$(PYTHON) $(TEST_DIR)/test-management-ipc-lock.py
 	$(Q)HOST_CC="$(HOST_CC)" $(PYTHON) -I $(TEST_DIR)/test-lkl-iommu-contract.py
@@ -857,8 +710,7 @@ host-fuzz:
 	    -print_final_stats=1 $(FUZZ_CORPUS)/vfprintf
 
 clean:
-	$(Q)rm -f $(PROGS) $(BUILD_BASE)/strftime-asan-test $(BUILD_BASE)/tz-asan-test \
-	    $(BUILD_BASE)/sh-host $(BUILD_BASE)/malloc-nostats-bench
+	$(Q)rm -f $(PROGS) $(addprefix $(BUILD_BASE)/,$(HOST_TEST_ONLY) malloc-nostats-bench)
 	$(Q)rm -rf $(TZ_ZONES)
 	$(Q)rm -rf $(FUZZ_OUT)
 
