@@ -13183,6 +13183,58 @@ static void test_endpoint_single_consumer(void)
           "channel destroy must unblock every detached receiver");
 }
 
+struct wnowait_arg {
+    pid_t pid;
+    int rc;
+    siginfo_t si;
+};
+
+static void *wnowait_thread(void *p)
+{
+    struct wnowait_arg *a = p;
+
+    a->rc = waitid(P_PID, (id_t) a->pid, &a->si, WEXITED | WNOWAIT);
+    return NULL;
+}
+
+/* A WNOWAIT waiter blocked when the child exits only looks at the status: the
+ * child stays a zombie that a later waitpid collects. The exit's cleanup took
+ * any answered waiter for one that consumed the status and reaped the child,
+ * so the waitpid found no child.
+ */
+static void test_proc_wnowait_blocked(void)
+{
+    int hold, fd, status = 0;
+    pid_t pid = test_hold_spawn("--getsid-hold", &hold), got;
+    struct wnowait_arg a = {.pid = pid, .rc = -1};
+    bool blocked = false;
+    char detail[96];
+    pthread_t t;
+
+    if (pid == (pid_t) -1) {
+        test_fail("wait WNOWAIT waiter keeps the child", "spawn failed");
+        return;
+    }
+    if (pthread_create(&t, NULL, wnowait_thread, &a) != 0) {
+        test_hold_release(pid, hold);
+        test_fail("wait WNOWAIT waiter keeps the child", "pthread_create failed");
+        return;
+    }
+    if ((fd = test_proc_open(getpid())) >= 0) {
+        blocked = test_tid_wait_state(fd, (int) t, STATE_REPLY, 3000);
+        (void) close(fd);
+    }
+    (void) close(hold);
+    (void) pthread_join(t, NULL);
+    do {
+        got = waitpid(pid, &status, 0);
+    } while (got == -1 && errno == EINTR);
+    snprintf(detail, sizeof detail, "blocked %d waitid %d si_pid %d waitpid %d errno %d",
+             blocked, a.rc, (int) a.si.si_pid, (int) got, got == -1 ? errno : 0);
+    check(blocked && a.rc == 0 && a.si.si_pid == pid && got == pid && WIFEXITED(status),
+          "wait WNOWAIT waiter keeps the child", detail);
+}
+
 static void test_proc_lifecycle_burst_wait(void)
 {
     enum {
@@ -16116,6 +16168,7 @@ void test_vfs(void)
     test_getsid_cases();
     test_pgrp_model();
     test_proc_lifecycle_burst_wait();
+    test_proc_wnowait_blocked();
     test_proc_wait_handle_stale_after_reap();
     test_kill_zero_after_reap();
     test_named_channel_registry();

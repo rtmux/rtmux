@@ -698,13 +698,14 @@ int proc_terminate(message_context_t *ctp,
                 *pwap = wap->next;
                 proc_object_free(&wait_souls, wap);
 
-                /* WNOHANG: the waiter was dropped (its thread is gone) or
-                 * failed, and the status was left for the next one.
+                /* Only a waiter that took the status lets the child go. One
+                 * dropped or failed (WNOHANG) or one that only looked (WNOWAIT)
+                 * leaves it for the next, and the child a zombie until then.
                  */
-                if (status != WNOHANG)
+                if (status == WEXITED) {
                     woke++;
-                if (status == WEXITED)
                     break;
+                }
             } else {
                 pwap = &wap->next;
             }
