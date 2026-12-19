@@ -122,6 +122,31 @@ static inline bool kexit_settle_deferred(unsigned cpu)
     return true;
 }
 
+/* A special return that gave the hart up to a reschedule posted on thp, which
+ * the async flags below take only after special-return work: take it now, or
+ * the special return gives way again.
+ *
+ * Returns whether it rescheduled, and the caller starts over. Out of line and
+ * cold: only a thread creation that met a contended scheduling claim comes
+ * here, and kept inline it costs the common exit registers.
+ */
+static bool __attribute__((noinline, cold)) kexit_specret_yield(thread_t *thp)
+{
+    uint8_t heap_ctx;
+
+    ITF_CLR(thp, RTMUX_ITF_SPECRET_YIELD);
+    if (!(atomic_fetch_and_explicit(
+              &thp->async_flags,
+              ~(unsigned) (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED),
+              memory_order_acquire) &
+          (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)))
+        return false;
+    heap_ctx = rt_heap_ctx_enter(get_cpunum(), RT_HEAP_CTX_SCHED);
+    resched();
+    rt_heap_ctx_leave(get_cpunum(), heap_ctx);
+    return true;
+}
+
 /* The same settle on a hart with no thread to run: kernel_exit about to idle,
  * or cpu_idle about to sleep after an interrupt taken in its wake window queued
  * a departure. Interrupts stay off, and the caller holds in_kcall. The settle
@@ -327,7 +352,11 @@ void __attribute__((noreturn)) kernel_exit(void)
                 cpupageptr[get_cpunum()]->pls = thp->process->pls;
         }
 
-        if (thp->flags & RTMUX_FLG_THR_SPECRET_MASK) {
+        /* Rare: kept out of the common exit's straight line. */
+        if (__builtin_expect(thp->flags & RTMUX_FLG_THR_SPECRET_MASK, 0)) {
+            if ((thp->internal_flags & RTMUX_ITF_SPECRET_YIELD) &&
+                kexit_specret_yield(thp))
+                continue;
             specialret(thp);
             continue;
         }

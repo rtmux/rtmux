@@ -168,8 +168,12 @@ static const struct toolbox_applet applets[] = {
      "stall-block PID TID [MS] | stall-ready PID TID MS | stall-steal PID TID "
      "MS | "
      "stall-reprio PID TID MS | stall-reprio-lock PID TID MS | "
-     "stall-ready-link PID TID MS | stall-timer-fire PID TID MS | "
+     "stall-ready-link PID TID MS | stall-sched-set PID TID MS | "
+     "stall-sched-set-free PID TID MS | "
+     "stall-timer-fire PID TID MS | "
      "poke PID TID ready|stop|unblock | sched-stats | steal-stats [CPUS] | "
+     "sched-set-waits PID TID | spent-wakes [reset] | sched-set-free-ack | "
+     "handed-pin-waits [reset] | "
      "as-lock-stats | "
      "serve | "
      "hold-exit-destroy PID MS | hold-exit-thread PID TID MS | "
@@ -3452,6 +3456,18 @@ struct inject_arm_case {
     unsigned op, site;
 };
 
+/* Print SCHED_STATS count which as name=N, reset to 0 by the read if reset; the
+ * applet's exit status.
+ */
+static int inject_sched_stat(const char *name, unsigned which, bool reset)
+{
+    int rc = inject_call(INJECT_OP_SCHED_STATS, which, reset);
+
+    if (rc >= 0)
+        printf("%s=%d\n", name, rc);
+    return rc >= 0 ? 0 : 1;
+}
+
 static int inject_parse_u64(const char *text, uint64_t *value)
 {
     char *end;
@@ -3496,8 +3512,11 @@ static int inject_check_stall_arm(const char *name)
         {"timer-fire", INJECT_OP_STALL_TIMER_FIRE, STALL_TIMER_FIRE},
         {"steal", INJECT_OP_STALL_STEAL, STALL_STEAL},
         {"reprio", INJECT_OP_STALL_REPRIO, STALL_REPRIO},
+        {"sched-set-free", INJECT_OP_STALL_SCHED_SET_FREE,
+         STALL_SCHED_SET_FREE},
         {"reprio-lock", INJECT_OP_STALL_REPRIO_LOCK, STALL_REPRIO_LOCK},
         {"ready-link", INJECT_OP_STALL_READY_LINK, STALL_READY_LINK},
+        {"sched-set", INJECT_OP_STALL_SCHED_SET, STALL_SCHED_SET},
         {"block", INJECT_OP_STALL_BLOCK, STALL_BLOCK},
         {"cap-peek", INJECT_OP_STALL_CAP_PEEK, STALL_CAP_PEEK},
         {"send-pick", INJECT_OP_STALL_SEND_PICK, STALL_SEND_PICK},
@@ -4250,8 +4269,12 @@ static int applet_inject(int argc, char **argv)
             [STALL_STEAL] = "steal",
             [STALL_CANCEL] = "cancel",
             [STALL_REPRIO] = "reprio",
+            [STALL_SCHED_SET_FREE] = "sched-set-free",
+            /* Not a flag: sched-set-free-ack reads what it holds. */
+            [INJECT_SITE_SCHED_SET_FREE_YIELD] = "sched-set-free-yield",
             [STALL_REPRIO_LOCK] = "reprio-lock",
             [STALL_READY_LINK] = "ready-link",
+            [STALL_SCHED_SET] = "sched-set",
             [STALL_UNBLOCK_FORCE] = "unblock-force",
             [STALL_UNBLOCK_REPLY] = "unblock-reply",
             [STALL_KPAGE_ZERO] = "kpage-zero",
@@ -4456,8 +4479,14 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 5 && !strcmp(argv[1], "stall-reprio-lock")) {
         return inject_tid_arm(INJECT_OP_STALL_REPRIO_LOCK, argv[2], argv[3],
                               argv[4]);
+    } else if (argc == 5 && !strcmp(argv[1], "stall-sched-set-free")) {
+        return inject_tid_arm(INJECT_OP_STALL_SCHED_SET_FREE, argv[2], argv[3],
+                              argv[4]);
     } else if (argc == 5 && !strcmp(argv[1], "stall-ready-link")) {
         return inject_tid_arm(INJECT_OP_STALL_READY_LINK, argv[2], argv[3],
+                              argv[4]);
+    } else if (argc == 5 && !strcmp(argv[1], "stall-sched-set")) {
+        return inject_tid_arm(INJECT_OP_STALL_SCHED_SET, argv[2], argv[3],
                               argv[4]);
     } else if ((argc == 4 || argc == 5) && !strcmp(argv[1], "stall-block")) {
         return inject_tid_arm(INJECT_OP_STALL_BLOCK, argv[2], argv[3],
@@ -4604,6 +4633,46 @@ static int applet_inject(int argc, char **argv)
         if (idle >= 0)
             printf("futile-steal-locks=%d %d\n", rc, idle);
         return idle >= 0 ? 0 : 1;
+    } else if (argc == 4 && !strcmp(argv[1], "sched-set-waits")) {
+        uint64_t pid, tid;
+        int last;
+
+        if (inject_parse_u64(argv[2], &pid) || pid > UINT32_MAX ||
+            inject_parse_u64(argv[3], &tid) || tid > UINT32_MAX)
+            return 2;
+        rc = inject_call(INJECT_OP_SCHED_STATS, INJECT_SCHED_SET_WAITS, 0);
+        last = rc >= 0 ? inject_call(INJECT_OP_SCHED_STATS,
+                                     INJECT_SCHED_SET_WAITED, pid << 32 | tid)
+                       : rc;
+        if (last >= 0)
+            printf("sched-set-waits=%d last=%d\n", rc, last);
+        return last >= 0 ? 0 : 1;
+    } else if ((argc == 2 || (argc == 3 && !strcmp(argv[2], "reset"))) &&
+               !strcmp(argv[1], "spent-wakes")) {
+        /* Wakeups on a spent sporadic budget, reset after the read with reset.
+         */
+        return inject_sched_stat("spent-wakes", INJECT_SCHED_SPENT_WAKES,
+                                 argc == 3);
+    } else if ((argc == 2 || (argc == 3 && !strcmp(argv[2], "reset"))) &&
+               !strcmp(argv[1], "handed-pin-waits")) {
+        /* Reaps that waited in place for a pin of a handed change, reset after
+         * the read with reset.
+         */
+        return inject_sched_stat("handed-pin-waits",
+                                 INJECT_SCHED_HANDED_PIN_WAITS, argc == 3);
+    } else if (argc == 2 && !strcmp(argv[1], "sched-set-free-ack")) {
+        /* What the sched-set-free hold saw: exit 3 until it saw a thread queued
+         * above the waiter on its hart and a reschedule posted.
+         */
+        rc = inject_call(INJECT_OP_SITE_STATUS,
+                         INJECT_SITE_SCHED_SET_FREE_YIELD, 0);
+        if (rc < 0)
+            return 1;
+        if (rc == 0)
+            return 3;
+        printf("sched-set-free-ack hart=%d waiter=%d\n", (rc & 0xff) - 1,
+               rc >> 8);
+        return 0;
     } else if (argc == 2 && !strcmp(argv[1], "as-lock-stats")) {
         rc = inject_call(INJECT_OP_SCHED_STATS, 1, 0);
         if (rc >= 0)

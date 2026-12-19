@@ -665,6 +665,7 @@ if ! awk '
     in_set && /rcu_read_unlock\(&tthread_rcu\);/ && saw_copyin {
         saw_pinned_unlock = NR
     }
+    in_set && /sched_set_claim\(thp, act\)/ { saw_claim = NR }
     in_set && /sched_thread\(thp, kap->policy, &param\)/ { saw_sched = NR }
     in_set && /tthread_unpin\(thp\)/ { saw_unpin = NR }
     in_set && /process_unpin\(prp\)/ { saw_prp_unpin = NR }
@@ -681,7 +682,7 @@ if ! awk '
                saw_thp_lock && saw_initial_vec &&
                saw_initial_unlock && saw_copyin && saw_priority_copy &&
                saw_priority_source && saw_priority_size && saw_prp_pin &&
-               saw_pinned_vec && saw_pin && saw_pinned_unlock && saw_sched &&
+               saw_pinned_vec && saw_pin && saw_pinned_unlock && saw_claim && saw_sched &&
                saw_unpin && saw_prp_unpin &&
                saw_self < saw_denied && saw_denied < saw_thp_lock && saw_thp_lock < saw_initial_vec &&
                saw_initial_vec < saw_initial_unlock &&
@@ -690,12 +691,13 @@ if ! awk '
                saw_priority_copy < saw_priority_source && saw_priority_source < saw_priority_size &&
                saw_priority_size < saw_prp_pin &&
                saw_prp_pin < saw_pinned_vec && saw_pinned_vec < saw_pin &&
-               saw_pin < saw_pinned_unlock && saw_pinned_unlock < saw_sched &&
+               saw_pin < saw_pinned_unlock && saw_pinned_unlock < saw_claim &&
+               saw_claim < saw_sched &&
                saw_sched < saw_unpin && saw_sched < saw_prp_unpin &&
                !saw_plain)
     }
 ' kernel/sched/policy.c; then
-    echo "RCU-sched: sched_set pid/tid path must copy in outside RCU, then pin process/thread before sched_thread" >&2
+    echo "RCU-sched: sched_set pid/tid path must copy in outside RCU, then pin process/thread and claim it outside RCU before sched_thread" >&2
     exit 1
 fi
 

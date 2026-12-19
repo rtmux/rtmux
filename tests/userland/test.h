@@ -141,6 +141,7 @@ int inject_serve_start_on(struct inject_serve *, unsigned runmask);
 void inject_serve_send(struct inject_serve *, const char *line);
 bool inject_serve_line(struct inject_serve *, char *buf, size_t n);
 int inject_serve_cmd(struct inject_serve *, const char *fmt, ...);
+int inject_serve_stat(struct inject_serve *, const char *cmd, const char *key);
 void inject_serve_stop(struct inject_serve *);
 int test_thread_blocked(pthread_t tid, int state);
 bool test_child_blocked(pid_t pid, int state, int ms);

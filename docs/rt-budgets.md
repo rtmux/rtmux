@@ -5627,13 +5627,22 @@ The rows below are the segments gated so far:
 - direct message round trip: `msg_send` to a higher-priority thread of the same
   process, which receives and replies, so one send, one receive and one reply.
 - priority-donating and notification round trips: the same send with a server below
-  the client, and a notification sent and taken off again;
+  the client, and a notification sent and taken off again. The message round
+  trips rose by 13 and by 54 when a wakeup came to read the priority it goes by
+  only after it has made the thread READY or RUNNING, behind a full fence, and a
+  priority change of a waiting thread to look again behind one
+  (`ready_queue_prio`, `reprio_missed_wake`), and by a further 3 each when
+  kernel exit's test for special-return work left its straight line: the exit
+  that follows a reschedule now jumps to it and back;
 - semaphore round trip: `sem_post` to a same-priority peer and `sem_wait` for its
   post, so a sync wait on a chain, a wake and two context switches. Sync chains
   are keyed by physical address, so a semaphore that shares its chain with an
   unrelated waiter pays a longer walk depending on page placement alone; the row
   measures four adjacent semaphore pairs and keeps the lowest settled count.
-  The walk past an unrelated waiter on a shared chain is therefore not gated;
+  The walk past an unrelated waiter on a shared chain is therefore not gated.
+  The row rose by 14 when the wake came to read the priority it queues the
+  thread at only after it has made the thread READY, behind a full fence, so
+  that a priority change racing the wake is never lost (`ready_queue_prio`);
 - channel create and destroy: one object created and freed. Its allocation comes
   from the freelist, so it does not reach the surplus heap return that
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
@@ -5719,9 +5728,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6196
-p99-count: 6196
-budget-count: 6196
+max-count: 6212
+p99-count: 6212
+budget-count: 6212
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5738,9 +5747,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 7780
-p99-count: 7780
-budget-count: 7780
+max-count: 7837
+p99-count: 7837
+budget-count: 7837
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5776,9 +5785,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 5415
-p99-count: 5415
-budget-count: 5415
+max-count: 5429
+p99-count: 5429
+budget-count: 5429
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

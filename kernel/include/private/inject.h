@@ -255,9 +255,21 @@ enum {
 /* SCHED_STATS(what, mask): 0 remote dispatch locks a steal scan took on an
  * empty queue; 1 thread_as_slock takes by thread_set_as_prp; 2 and 3 remote
  * locks taken without stealing by select_thread (2) or the idle loop (3) on the
- * CPUs in mask (0: all). Counts are mod 2^31.
+ * CPUs in mask (0: all); 4 scheduling changes that waited for another one of
+ * the same thread (sched_thread). Counts are mod 2^31. 5: 1 if the last change
+ * that waited was of the thread mask names (pid << 32 | tid, the tid as user
+ * space numbers it), else 0. 6: wakeups an interrupt made while its hart ran a
+ * sporadic thread whose budget was spent and not yet dropped
+ * (inject_note_spent_wake), mod 2^31; reset to 0 after the read if mask is 1.
+ * 7: reaps that waited in place for a pin held by the change their destroy
+ * handed the sporadic cleanup (inject_note_handed_pin_wait), reset the same
+ * way.
  */
 #define INJECT_OP_SCHED_STATS 42
+#define INJECT_SCHED_SET_WAITS 4U        /* changes that waited */
+#define INJECT_SCHED_SET_WAITED 5U       /* the last was of this thread */
+#define INJECT_SCHED_SPENT_WAKES 6U      /* wakeups on a spent budget */
+#define INJECT_SCHED_HANDED_PIN_WAITS 7U /* reaps that waited for a pin */
 
 /* STALL_CANCEL(pid, ms): the next cross-thread cancel in pid stalls ms after
  * reading the wait as cancelable and before posting.
@@ -759,6 +771,24 @@ enum {
 #define INJECT_OP_STALL_DETACH_PREEMPT 257
 #define INJECT_OP_STALL_DETACH_WOKE 258
 
+/* STALL_SCHED_SET_FREE(pid, tid << 32 | ms): the next scheduling change of
+ * thread tid (as pthread_t) of pid that waited for another one and has seen the
+ * claim free holds its hart before it tries to take the claim again
+ * (sched_set_claim), until the site is released or ms milliseconds pass.
+ * SITE_STATUS(INJECT_SITE_SCHED_SET_FREE_YIELD) is 0 until the hold has seen
+ * that hart with a thread queued above the waiting thread and a reschedule
+ * posted for it (a wake there, a reschedule or the end of a timeslice), then
+ * the hart + 1 | the waiting thread's tid (as pthread_t) << 8.
+ */
+#define INJECT_OP_STALL_SCHED_SET_FREE 261
+
+/* STALL_SCHED_SET(pid, tid << 32 | ms): the next scheduling change of thread
+ * tid (as pthread_t) of pid that makes it sporadic holds the changing hart once
+ * it has the thread's sporadic data in hand and before it writes the new
+ * parameters there, until the site is released or ms milliseconds pass.
+ */
+#define INJECT_OP_STALL_SCHED_SET 259
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -826,8 +856,10 @@ enum inject_site {
     STALL_NOTIFY_STATUS,
     STALL_SS_DROP,
     STALL_SS_RESTORE,
+    STALL_SCHED_SET_FREE,
     STALL_REPRIO_LOCK,
     STALL_READY_LINK,
+    STALL_SCHED_SET,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,
@@ -852,7 +884,8 @@ enum inject_site {
     INJECT_SITE_SEEN_READY_DONE,
     INJECT_SITE_NOTIFY_STATUS_RELEASED,
     INJECT_SITE_SS_DROP_DONE,
-    INJECT_SITE_SS_RESTORE_DONE
+    INJECT_SITE_SS_RESTORE_DONE,
+    INJECT_SITE_SCHED_SET_FREE_YIELD
 };
 
 #define INJECT_SPIN_MAX_MS 10000

@@ -8653,38 +8653,298 @@ static void kw_steal(struct inject_serve *k, bool stop)
     (void) pthread_join(s2, NULL);
 }
 
+/* A move within a priority level (SchedSet ADJTOHEAD) held before it locks the
+ * queue of a READY thread (STALL_REPRIO_LOCK), while hart 2 steals the thread:
+ * the move must find it no longer READY. Made without the lock, it unlinked a
+ * running thread from a list it was not on. The move is made from hart 3.
+ */
+static int kw_adj_rc;
+
+static void *kw_adj_call(void *raw)
+{
+    struct kw *w = raw;
+    struct sched_param sp = {0};
+
+    (void) kw_pin(1U << 3, 1U << 3);
+    kw_adj_rc = __sched_set(0, (int) w->t, RTMUX_SCHED_ADJTOHEAD, &sp) == -1
+                    ? errno
+                    : EOK;
+    return NULL;
+}
+
+static void kw_adj_steal(struct inject_serve *k)
+{
+    static struct kw w;
+    const char *what = "move within a level of a thread a steal takes";
+    pthread_t s1, s2, call;
+    bool armed = false, held = false, stolen = false, ran = false;
+    char detail[64];
+
+    w = (struct kw) {.t_mask = (1U << 1) | (1U << 2)};
+    kw_adj_rc = -1;
+    if (test_start_thread(&s2, SCHED_FIFO, KW_HIGH, kw_s2, &w) != EOK) {
+        test_fail(what, "spinners");
+        return;
+    }
+    if (test_start_thread(&s1, SCHED_FIFO, KW_HIGH, kw_s1, &w) != EOK) {
+        atomic_store(&w.stop_s2, 1);
+        (void) pthread_join(s2, NULL);
+        test_fail(what, "spinners");
+        return;
+    }
+    for (int i = 0; i < 300 && !w.t_made; i++)
+        sleep_ms(10);
+    armed = w.t_made == 1 && wait_thread_state(w.t, STATE_READY) &&
+            inject_serve_cmd(k, "stall-reprio-lock %d %d %d", (int) getpid(),
+                             (int) w.t, KW_HOLD_MS) == 0 &&
+            pthread_create(&call, NULL, kw_adj_call, &w) == EOK;
+    if (armed) {
+        held = inject_serve_cmd(k, "site-wait reprio-lock") == 0;
+        atomic_store(&w.s2_sleep, 1); /* hart 2 steals the thread */
+        stolen = held && !kw_frozen(&w, 100);
+        (void) pthread_join(call, NULL);
+        ran = !kw_frozen(&w, 100);
+    }
+    snprintf(detail, sizeof detail, "the move returned %d", kw_adj_rc);
+    check(armed && held && stolen, what, "fixture: move not held or no steal");
+    check(ran && (kw_adj_rc == EOK || kw_adj_rc == EINVAL), what,
+          ran ? detail : "the stolen thread stopped running");
+    (void) fflush(stdout); /* a lost thread keeps the process from exiting */
+    atomic_store(&w.stop_t, 1);
+    atomic_store(&w.stop_s1, 1);
+    atomic_store(&w.stop_s2, 1);
+    if (w.t_made == 1) {
+        if (ran)
+            (void) pthread_join(w.t, NULL);
+        else
+            (void) pthread_detach(w.t); /* lost: no hart runs it */
+    }
+    (void) pthread_join(s1, NULL);
+    (void) pthread_join(s2, NULL);
+}
+
+/* A stop (as a teardown makes it: unready() of a thread that is not running)
+ * that has read the queue of a waiting thread and not yet locked it, held there
+ * (STALL_REPRIO_LOCK, KQ_LOOK_MS), while a wakeup moves the thread to another
+ * hart's queue and is held there after READY is published (STALL_READY_LINK,
+ * KQ_LINK_MS). The stop's hold ends first: it has to take the lock of the new
+ * queue, and the thread must not run until it is continued. Under the old
+ * queue's lock it took the thread off a list it was not yet on. The stop comes
+ * from a second helper, on hart 3, since its hold has interrupts off and this
+ * thread, on hart 0, has to post meanwhile; this thread looks for the hold
+ * without sleeping, as hart 0 expires the timers. Harts 1 and 2 are kept busy
+ * so that the thread is still queued when the stop lands. The hold began after
+ * the stop was sent: a try whose wakeup began later than half the hold after
+ * that may have missed it and is not counted, up to three tries.
+ */
+
+/* Whether the hold at site began, looked for without sleeping: the hold may be
+ * on the hart that expires timers, with interrupts off, and a sleep there would
+ * end only with it.
+ */
+static bool kw_site_poll(struct inject_serve *k, const char *site)
+{
+    for (int i = 0; i < 20000; i++) {
+        if (inject_serve_cmd(k, "site-status %s", site) == 0)
+            return true;
+        (void) sched_yield();
+    }
+    return false;
+}
+
+/* One try: 1 when the stop was held over the wakeup and the thread stayed
+ * stopped, 0 when the wakeup began too late to be sure of that, -1 on a
+ * failure, described in why.
+ */
+static int kw_unready_once(struct inject_serve *k,
+                           struct inject_serve *k2,
+                           char *why,
+                           size_t n)
+{
+    static struct kw w;
+    static struct kw_rr t;
+    pthread_t s1, s2;
+    bool spun1 = false, spun2 = false, armed = false, held = false;
+    bool stopped = false, frozen = false, ran = false, made = false;
+    int pid = (int) getpid(), rc = -1;
+    unsigned long long sent = 0, posted = 0;
+    char line[64];
+
+    w = (struct kw) {0};
+    t = (struct kw_rr) {0};
+    if (sem_init(&t.sem, 0, 0)) {
+        snprintf(why, n, "sem_init");
+        return -1;
+    }
+    made = test_start_thread(&t.tid, SCHED_FIFO, KW_LOW, kw_queue_target,
+                             &t) == EOK;
+    if (!made || !wait_thread_state(t.tid, STATE_SEM)) {
+        snprintf(why, n, "fixture: the thread did not wait");
+        goto out;
+    }
+    spun1 = kw_rr_spin(&w, &s1);
+    spun2 = spun1 &&
+            test_start_thread(&s2, SCHED_FIFO, KW_HIGH, kw_s2, &w) == EOK;
+    armed = spun2 &&
+            inject_serve_cmd(k, "stall-reprio-lock %d %d %d", pid,
+                             (int) t.tid, KQ_LOOK_MS) == 0 &&
+            inject_serve_cmd(k, "stall-ready-link %d %d %d", pid, (int) t.tid,
+                             KQ_LINK_MS) == 0;
+    if (armed) {
+        snprintf(line, sizeof line, "poke %d %d stop\n", pid, (int) t.tid);
+        sent = dwc_now_ns();
+        inject_serve_send(k2, line);
+        held = kw_site_poll(k, "reprio-lock");
+        posted = dwc_now_ns();
+        (void) sem_post(&t.sem); /* returns once the thread is on its queue */
+        stopped = inject_serve_line(k2, line, sizeof line) && atoi(line) == 0;
+        held = held && inject_serve_cmd(k, "site-status ready-link") == 0;
+    }
+    if (!armed || !held || !stopped) {
+        snprintf(why, n,
+                 "fixture: the two holds did not meet or the stop was "
+                 "refused");
+        goto out;
+    }
+    kw_rr_free(&w, s1);
+    spun1 = false;
+    atomic_store(&w.stop_s2, 1);
+    (void) pthread_join(s2, NULL);
+    spun2 = false;
+    if (posted - sent >= KQ_LOOK_MS * 1000000ULL / 2) {
+        rc = 0;
+        snprintf(why, n, "fixture: the wakeup began late");
+        goto out;
+    }
+    frozen = !test_wait_flag(&t.ran, 1, 300);
+    (void) inject_serve_cmd(k, "poke %d %d ready", pid, (int) t.tid);
+    ran = test_wait_flag(&t.ran, 1, 2000);
+    rc = frozen && ran ? 1 : -1;
+    snprintf(why, n, "%s",
+             frozen ? "the thread did not run once continued"
+                    : "the stopped thread ran");
+out:
+    if (spun1)
+        kw_rr_free(&w, s1);
+    if (spun2) {
+        atomic_store(&w.stop_s2, 1);
+        (void) pthread_join(s2, NULL);
+    }
+    if (!made) {
+        (void) sem_destroy(&t.sem);
+        return rc;
+    }
+    (void) sem_post(&t.sem);
+    if (stopped && !ran)
+        (void) inject_serve_cmd(k, "poke %d %d ready", pid, (int) t.tid);
+    if (test_wait_flag(&t.ran, 1, 2000)) {
+        (void) pthread_join(t.tid, NULL);
+        (void) sem_destroy(&t.sem);
+    } else {
+        (void) pthread_detach(t.tid); /* lost: it may still use t.sem */
+        if (rc != -1)
+            snprintf(why, n, "the thread never ran");
+        rc = -1; /* and no other try reuses t */
+    }
+    return rc;
+}
+
+/* Up to three tries of once, which returns 1 for a try that counted and passed,
+ * 0 for one that did not count, or -1 for a failure it describes in why. Checks
+ * what passed; late, if not NULL, says why when no try counted.
+ */
+static void kw_retry(const char *what,
+                     int (*once)(struct inject_serve *k,
+                                 struct inject_serve *k2,
+                                 char *why,
+                                 size_t n),
+                     struct inject_serve *k,
+                     struct inject_serve *k2,
+                     const char *late)
+{
+    char why[112] = "";
+    int rc = 0;
+
+    for (int i = 0; i < 3 && rc == 0; i++)
+        rc = once(k, k2, why, sizeof why);
+    check(rc == 1, what, rc == 0 && late ? late : why);
+}
+
+static void kw_unready_requeue(struct inject_serve *k, struct inject_serve *k2)
+{
+    kw_retry("stop while a wakeup moves the thread", kw_unready_once, k, k2,
+             "fixture: the wakeup began late every time");
+}
+
+/* A priority change that lands while a waker readies the thread, raising it
+ * above the thread its hart runs: the thread must be queued at the new priority
+ * and preempt that one. Queued at the priority read before READY, it waited
+ * behind the spinner on the list of its old one. The waker of T is held by
+ * STALL_READY and the change is made meanwhile.
+ */
+static void kw_ready_raise(struct inject_serve *k)
+{
+    static struct kw w;
+    static struct kw_rr t;
+    const char *what = "priority raise while the thread is being readied";
+    pthread_t s1, waker;
+    bool spun = false, held = false, waked = false, changed = false;
+    struct sched_param sp = {.sched_priority = KW_HIGH + 1};
+
+    w = (struct kw) {0};
+    t = (struct kw_rr) {0};
+    if (sem_init(&t.sem, 0, 0)) {
+        test_fail(what, "sem_init");
+        return;
+    }
+    (void) kw_pin(1U, 1U << 1);
+    if (test_start_thread(&t.tid, SCHED_FIFO, KW_LOW, kw_rr_target, &t) != EOK) {
+        (void) kw_pin(1U, ~0U);
+        test_fail(what, "fixture: thread");
+        return;
+    }
+    (void) kw_pin(1U, ~0U);
+    if (!wait_thread_state(t.tid, STATE_SEM) || !(spun = kw_rr_spin(&w, &s1))) {
+        test_fail(what, "fixture: thread did not block, or no spinner");
+        goto out;
+    }
+    waked = inject_serve_cmd(k, "stall-ready %d %d %d", (int) getpid(),
+                             (int) t.tid, KW_HOLD_MS) == 0 &&
+            pthread_create(&waker, NULL, kw_rr_waker, &t) == 0;
+    held = waked && inject_serve_cmd(k, "site-wait ready") == 0;
+    if (held) {
+        changed = pthread_setschedparam(t.tid, SCHED_FIFO, &sp) == 0;
+        (void) inject_serve_cmd(k, "site-release ready");
+    }
+    if (waked)
+        (void) pthread_join(waker, NULL);
+    check(held && changed, what,
+          "fixture: the wakeup was not held, or the change refused");
+    if (held)
+        check(test_wait_flag(&t.ran, 1, 500), what,
+              "the raised thread waited behind a lower one");
+out:
+    if (spun)
+        kw_rr_free(&w, s1);
+    (void) sem_post(&t.sem);
+    if (test_wait_flag(&t.ran, 1, 2000)) {
+        (void) pthread_join(t.tid, NULL);
+        (void) sem_destroy(&t.sem);
+    } else {
+        (void) pthread_detach(t.tid); /* lost: it may still use t.sem */
+    }
+}
+
 /* SCHED_STATS 0 through the helper, or -1. */
 static int kw_steal_locks(struct inject_serve *k)
 {
-    static const char key[] = "empty-steal-locks=";
-    char line[64];
-    int n = -1;
-
-    inject_serve_send(k, "sched-stats\n");
-    /* A failed read prints only the status line: do not wait for another. */
-    if (inject_serve_line(k, line, sizeof line) &&
-        !strncmp(line, key, sizeof key - 1)) {
-        n = atoi(line + sizeof key - 1);
-        (void) inject_serve_line(k, line, sizeof line); /* the status line */
-    }
-    return n;
+    return inject_serve_stat(k, "sched-stats", "empty-steal-locks=");
 }
 
 /* SCHED_STATS 1 through the helper, or -1. */
 static int kw_as_locks(struct inject_serve *k)
 {
-    static const char key[] = "as-slock-takes=";
-    char line[64];
-    int n = -1;
-
-    inject_serve_send(k, "as-lock-stats\n");
-    /* A failed read prints only the status line: do not wait for another. */
-    if (inject_serve_line(k, line, sizeof line) &&
-        !strncmp(line, key, sizeof key - 1)) {
-        n = atoi(line + sizeof key - 1);
-        (void) inject_serve_line(k, line, sizeof line); /* the status line */
-    }
-    return n;
+    return inject_serve_stat(k, "as-lock-stats", "as-slock-takes=");
 }
 
 /* A request roottask serves in its own address space takes no global lock on
@@ -8866,13 +9126,518 @@ out_yield:
     }
 }
 
+/* Two scheduling changes of one running thread at once: one making it sporadic,
+ * held once the new sporadic data is in place, while the thread is FIFO for the
+ * switch (STALL_SCHED_SET), and one making it round-robin meanwhile, begun
+ * while the first is held. The second must wait for the first, so its policy is
+ * the one that holds. Run together, the second made the thread round-robin
+ * under the first: each clock tick then counted its time slice over the
+ * sporadic data's address, and the first went on to make the thread sporadic
+ * with what was left of it. The thread spins alone on hart 1; the changes are
+ * made from harts 2 and 3.
+ *
+ * While the second change waits, a thread above it is woken on hart 3: it must
+ * run then, not once the held change is over, since the wait spins in the
+ * kernel, which an interrupt returns to, and only a wait that gives the hart up
+ * lets it in. Nothing releases the hold, so it lasts KW_HOLD_MS from the arm,
+ * and a wait that kept the hart showed the woken thread running after that.
+ */
+struct kw_ss {
+    pthread_t t;
+    atomic_int pinned, stop;
+    atomic_ullong spins;
+    int rc_in, rc_out;
+    atomic_int in_pinned, out_pinned; /* each setter: 1 on its hart, else -1 */
+    atomic_int in_done;               /* 1 once the sporadic change returned */
+    sem_t go;                   /* wakes the witness */
+    atomic_int witness_pinned;  /* 1 once on hart 3, -1 if it could not be */
+    atomic_ullong witness_ns;   /* when it ran */
+    atomic_int witness_ran;     /* 1 once witness_ns is set */
+    atomic_int witness_policy;  /* t's policy when the witness ran, or -1 */
+};
+
+/* SCHED_STATS 4 through the helper, or -1; with last, whether the latest wait
+ * was for a change of thread tid of this process (SCHED_STATS 5).
+ */
+static int kw_sched_set_waits(struct inject_serve *k, pthread_t tid, bool *last)
+{
+    static const char key[] = "sched-set-waits=";
+    char line[64];
+    const char *l;
+    int n = -1;
+
+    *last = false;
+    snprintf(line, sizeof line, "sched-set-waits %d %d\n", (int) getpid(),
+             (int) tid);
+    inject_serve_send(k, line);
+    /* A failed read prints only the status line: do not wait for another. */
+    if (inject_serve_line(k, line, sizeof line) &&
+        !strncmp(line, key, sizeof key - 1) &&
+        (l = strstr(line, " last=")) != NULL) {
+        n = atoi(line + sizeof key - 1);
+        *last = atoi(l + 6) == 1;
+        (void) inject_serve_line(k, line, sizeof line); /* the status line */
+    }
+    return n;
+}
+
+static void kw_ss_param(struct sched_param *sp)
+{
+    *sp = (struct sched_param) {
+        .sched_priority = KW_LOW + 2,
+        .ss_low_priority = KW_LOW - 2,
+        .ss_max_repl = 4,
+        .ss_init_budget = {.tv_sec = 0, .tv_nsec = 40 * 1000000L},
+        .ss_repl_period = {.tv_sec = 0, .tv_nsec = 50 * 1000000L},
+    };
+}
+
+static void *kw_ss_target(void *raw)
+{
+    struct kw_ss *s = raw;
+
+    atomic_store(&s->pinned, kw_pin(1U << 1, 1U << 1) == 0 ? 1 : -1);
+    while (!atomic_load(&s->stop))
+        atomic_fetch_add(&s->spins, 1);
+    return NULL;
+}
+
+static void *kw_ss_in(void *raw)
+{
+    struct kw_ss *s = raw;
+    struct sched_param sp;
+
+    kw_ss_param(&sp);
+    atomic_store(&s->in_pinned, kw_pin(1U << 2, 1U << 2) == 0 ? 1 : -1);
+    s->rc_in = pthread_setschedparam(s->t, SCHED_SPORADIC, &sp);
+    atomic_store(&s->in_done, 1);
+    return NULL;
+}
+
+static void *kw_ss_out(void *raw)
+{
+    struct kw_ss *s = raw;
+    struct sched_param sp = {.sched_priority = KW_LOW};
+
+    atomic_store(&s->out_pinned, kw_pin(1U << 3, 1U << 3) == 0 ? 1 : -1);
+    s->rc_out = pthread_setschedparam(s->t, SCHED_RR, &sp);
+    return NULL;
+}
+
+/* The thread woken on hart 3 while the second change waits there. */
+static void *kw_ss_witness(void *raw)
+{
+    struct kw_ss *s = raw;
+
+    atomic_store(&s->witness_pinned,
+                 kw_pin(1U << 3, 1U << 3) == 0 ? 1 : -1);
+    while (sem_wait(&s->go) != 0)
+        ;
+    struct sched_param sp;
+    int policy;
+
+    atomic_store(&s->witness_ns, test_mono_ns());
+    atomic_store(&s->witness_policy,
+                 pthread_getschedparam(s->t, &policy, &sp) == 0 ? policy : -1);
+    atomic_store(&s->witness_ran, 1);
+    return NULL;
+}
+
+/* Wait until the second change of s->t has begun to wait for the first (the
+ * wait count above waits, and its own the last), at most a second.
+ */
+static bool kw_ss_waiting(struct inject_serve *k, struct kw_ss *s, int waits)
+{
+    bool last = false;
+
+    for (int i = 0; i < 100; i++) {
+        if (kw_sched_set_waits(k, s->t, &last) > waits && last)
+            return true;
+        sleep_ms(10);
+    }
+    return false;
+}
+
+static void kw_sporadic_race(struct inject_serve *k)
+{
+    static struct kw_ss s;
+    const char *what = "two scheduling changes of one thread at once";
+    pthread_t in, out, witness;
+    bool armed = false, held = false, outing = false, ran = false, last;
+    bool waiting = false, witnessed = false;
+    struct sched_param sp;
+    unsigned long long spins, ran_ns = 0;
+    uint64_t armed_ns = 0;
+    int policy = -1, waits = -1;
+    char detail[112];
+
+    s = (struct kw_ss) {.rc_in = -1, .rc_out = -1};
+    if (sem_init(&s.go, 0, 0) != 0) {
+        test_fail(what, "fixture: sem_init");
+        return;
+    }
+    if (test_start_thread(&s.t, SCHED_FIFO, KW_LOW, kw_ss_target, &s) != EOK) {
+        test_fail(what, "fixture: thread");
+        (void) sem_destroy(&s.go);
+        return;
+    }
+    witnessed = test_start_thread(&witness, SCHED_FIFO, KW_HIGH, kw_ss_witness,
+                                  &s) == EOK;
+    armed = witnessed && test_wait_flag(&s.pinned, 1, 2000) &&
+            test_wait_flag(&s.witness_pinned, 1, 2000) &&
+            wait_thread_state(witness, STATE_SEM) &&
+            (waits = kw_sched_set_waits(k, s.t, &last)) >= 0 &&
+            (armed_ns = test_mono_ns()) != 0 &&
+            inject_serve_cmd(k, "stall-sched-set %d %d %d", (int) getpid(),
+                             (int) s.t, KW_HOLD_MS) == 0 &&
+            pthread_create(&in, NULL, kw_ss_in, &s) == EOK;
+    if (armed) {
+        held = inject_serve_cmd(k, "site-wait sched-set") == 0;
+        outing = pthread_create(&out, NULL, kw_ss_out, &s) == EOK;
+
+        /* The second change waits on hart 3: wake the witness there. */
+        waiting = held && outing && kw_ss_waiting(k, &s, waits) &&
+                  atomic_load(&s.in_pinned) == 1 &&
+                  atomic_load(&s.out_pinned) == 1;
+        if (waiting)
+            (void) sem_post(&s.go);
+        if (outing)
+            (void) pthread_join(out, NULL);
+        (void) pthread_join(in, NULL);
+
+        /* The second change waited for the first one (not only came after), and
+         * the last wait counted was its own.
+         */
+        held = held && outing && kw_sched_set_waits(k, s.t, &last) > waits &&
+               last;
+
+        /* Ticks of the thread under its final policy. */
+        spins = atomic_load(&s.spins);
+        sleep_ms(100);
+        ran = atomic_load(&s.spins) != spins;
+        if (pthread_getschedparam(s.t, &policy, &sp) != 0)
+            policy = -1;
+    }
+    snprintf(detail, sizeof detail,
+             "sporadic %d, round-robin %d, policy %d after, %s", s.rc_in,
+             s.rc_out, policy, ran ? "ran" : "did not run");
+    check(armed && held && outing, what,
+          "fixture: the second change did not wait for the first");
+
+    /* The second change waited for the first, so its policy holds. */
+    if (armed && held && outing)
+        check(s.rc_in == 0 && s.rc_out == 0 && policy == SCHED_RR && ran, what,
+              detail);
+
+    /* The witness ran before the hold could have ended, with a margin for the
+     * clock read on each side.
+     */
+    if (waiting) {
+        if (test_wait_flag(&s.witness_ran, 1, 2 * KW_HOLD_MS))
+            ran_ns = atomic_load(&s.witness_ns);
+        snprintf(detail, sizeof detail,
+                 "the woken thread ran %lld ms after the arm, the hold lasts %d",
+                 ran_ns ? (long long) ((ran_ns - armed_ns) / 1000000ULL) : -1LL,
+                 KW_HOLD_MS);
+        check(ran_ns && ran_ns - armed_ns <
+                            (uint64_t) (KW_HOLD_MS - 50) * 1000000ULL,
+              "a thread woken on the hart of a waiting scheduling change runs",
+              detail);
+    } else if (armed && held && outing) {
+        test_fail("a thread woken on the hart of a waiting scheduling change runs",
+                  "fixture: the second change was not seen waiting");
+    }
+    (void) fflush(stdout);
+    atomic_store(&s.stop, 1);
+    (void) pthread_join(s.t, NULL);
+    if (witnessed) {
+        if (!waiting)
+            (void) sem_post(&s.go);
+        (void) pthread_join(witness, NULL);
+    }
+    (void) sem_destroy(&s.go);
+}
+
+/* What the hold of the second change saw through the helper: true once it saw a
+ * thread queued above the waiter on its hart and a reschedule posted, with the
+ * hart and the waiter (as pthread_t) it names.
+ */
+static bool kw_sched_set_free_ack(struct inject_serve *k, int *hart, int *waiter)
+{
+    static const char key[] = "sched-set-free-ack ";
+    char line[64];
+    const char *w;
+
+    inject_serve_send(k, "sched-set-free-ack\n");
+    if (!inject_serve_line(k, line, sizeof line) ||
+        strncmp(line, key, sizeof key - 1))
+        return false; /* the status line alone: nothing seen yet */
+    *hart = (w = strstr(line, "hart=")) ? atoi(w + 5) : -1;
+    *waiter = (w = strstr(line, "waiter=")) ? atoi(w + 7) : -1;
+    return inject_serve_line(k, line, sizeof line) && !strcmp(line, "0");
+}
+
+/* The look a contended change takes once it has the claim: the holder of the
+ * first change releases it while the second change, past its wait, is held
+ * after it saw the claim free and before it takes it (STALL_SCHED_SET_FREE).
+ * The witness is woken on the second change's hart meanwhile, and the hold goes
+ * on until the kernel has seen the reschedule posted there, so no look of the
+ * wait can have seen it and the second change takes the claim with nothing in
+ * its way. It must give the hart up then: the witness has to run before the
+ * second change makes the thread round-robin, and sees it still sporadic. A
+ * change that went on ran its whole change, leaving the policy a grace period
+ * later, before the witness could run.
+ *
+ * 1 if the case passed, -1 if it failed, 0 for a fixture miss (why says), to
+ * try again.
+ */
+static int kw_sched_set_free_once(struct inject_serve *k,
+                                  struct inject_serve *k2,
+                                  char *why,
+                                  size_t n)
+{
+    static struct kw_ss s;
+    pthread_t in, out, witness;
+    bool armed = false, held = false, outing = false, freed = false;
+    bool witnessed = false, acked = false, last;
+    struct sched_param sp;
+    int policy = -1, waits = -1, seen = -1, rc = 0;
+
+    (void) k2; /* one helper is enough */
+    s = (struct kw_ss) {.rc_in = -1, .rc_out = -1, .witness_policy = -1};
+    if (sem_init(&s.go, 0, 0) != 0) {
+        snprintf(why, n, "fixture: sem_init");
+        return 0;
+    }
+    if (test_start_thread(&s.t, SCHED_FIFO, KW_LOW, kw_ss_target, &s) != EOK) {
+        snprintf(why, n, "fixture: thread");
+        (void) sem_destroy(&s.go);
+        return 0;
+    }
+    witnessed = test_start_thread(&witness, SCHED_FIFO, KW_HIGH, kw_ss_witness,
+                                  &s) == EOK;
+    armed = witnessed && test_wait_flag(&s.pinned, 1, 2000) &&
+            test_wait_flag(&s.witness_pinned, 1, 2000) &&
+            wait_thread_state(witness, STATE_SEM) &&
+            (waits = kw_sched_set_waits(k, s.t, &last)) >= 0 &&
+            inject_serve_cmd(k, "stall-sched-set %d %d %d", (int) getpid(),
+                             (int) s.t, 4 * KW_HOLD_MS) == 0 &&
+            inject_serve_cmd(k, "stall-sched-set-free %d %d %d", (int) getpid(),
+                             (int) s.t, 4 * KW_HOLD_MS) == 0 &&
+            pthread_create(&in, NULL, kw_ss_in, &s) == EOK;
+    if (armed) {
+        held = inject_serve_cmd(k, "site-wait sched-set") == 0;
+        outing = pthread_create(&out, NULL, kw_ss_out, &s) == EOK;
+
+        /* The second change waits on hart 3; let the first one finish, and the
+         * second one stops past its wait. Wake the witness there, and hold the
+         * second change until its hold has seen the reschedule.
+         */
+        freed = held && outing && kw_ss_waiting(k, &s, waits) &&
+                inject_serve_cmd(k, "site-release sched-set") == 0 &&
+                inject_serve_cmd(k, "site-wait sched-set-free") == 0;
+        freed = freed && atomic_load(&s.in_pinned) == 1 &&
+                atomic_load(&s.out_pinned) == 1;
+        if (freed) {
+            uint64_t t0 = test_mono_ns();
+            int hart = -1, waiter = -1;
+
+            /* The kernel names the waiter held on hart 3, with a thread queued
+             * above it there and a reschedule posted; the witness, pinned to
+             * hart 3, is the one queued.
+             */
+            (void) sem_post(&s.go);
+            while (!(acked = kw_sched_set_free_ack(k, &hart, &waiter)) &&
+                   test_mono_ns() - t0 < 1000000000ULL)
+                sleep_ms(1);
+            acked = acked && hart == 3 && waiter == (int) out &&
+                    wait_thread_state(witness, STATE_READY);
+        }
+        (void) inject_serve_cmd(k, "site-release sched-set");
+        (void) inject_serve_cmd(k, "site-release sched-set-free");
+        if (outing)
+            (void) pthread_join(out, NULL);
+        (void) pthread_join(in, NULL);
+        if (pthread_getschedparam(s.t, &policy, &sp) != 0)
+            policy = -1;
+    }
+    if (!(armed && freed))
+        snprintf(why, n,
+                 "fixture: the second change was not held past its wait, or a "
+                 "setter not pinned");
+    else if (!acked)
+        snprintf(why, n, "fixture: the held change never saw the reschedule");
+    else {
+        if (test_wait_flag(&s.witness_ran, 1, 2000))
+            seen = atomic_load(&s.witness_policy);
+        snprintf(why, n,
+                 "the woken thread saw policy %d (want %d), %d at the end "
+                 "(want %d), changes %d %d",
+                 seen, SCHED_SPORADIC, policy, SCHED_RR, s.rc_in, s.rc_out);
+        rc = seen == SCHED_SPORADIC && policy == SCHED_RR && s.rc_in == 0 &&
+                     s.rc_out == 0
+                 ? 1
+                 : -1;
+    }
+    (void) inject_serve_cmd(k, "stall-sched-set-free 2147483647 1 1");
+    atomic_store(&s.stop, 1);
+    (void) pthread_join(s.t, NULL);
+    if (witnessed) {
+        if (!freed)
+            (void) sem_post(&s.go);
+        (void) pthread_join(witness, NULL);
+    }
+    (void) sem_destroy(&s.go);
+    return rc;
+}
+
+/* Sporadic data in use, and souls of threads out of every thread vector (a reap
+ * in flight), from one /sys/kstats snapshot; false if it cannot be read.
+ */
+static bool kw_ss_souls(long *ssinfo, long *unlisted)
+{
+    static const char *const keys[] = {"soul.ssinfo.used", "soul.thread.used",
+                                       "thread.live"};
+    long v[3];
+
+    if (kstats_sample(-1, keys, v, 3) != 0 || v[0] < 0 || v[1] < 0 || v[2] < 0)
+        return false;
+    *ssinfo = v[0];
+    *unlisted = v[1] - v[2];
+    return true;
+}
+
+/* Reaps that waited in place for the pin of a change their destroy handed its
+ * cleanup (SCHED_STATS 7) through the helper, reset after the read with reset;
+ * -1 if it cannot be read.
+ */
+static int kw_handed_pin_waits(struct inject_serve *k, bool reset)
+{
+    return inject_serve_stat(k,
+                             reset ? "handed-pin-waits reset" : "handed-pin-waits",
+                             "handed-pin-waits=");
+}
+
+/* Turn the destroy statistics on (reset 1) or off (reset 2). */
+static int kw_destroy_stats(int reset)
+{
+    struct _thread_destroy_stats stats;
+
+    memset(&stats, 0, sizeof stats);
+    stats.reset = (unsigned) reset;
+    return thread_ctl(RTMUX_TCTL_THREAD_DESTROY_STATS, &stats);
+}
+
+/* A thread that exits while a change making it sporadic holds its claim past
+ * the destroy's wait for it (stall-sched-set, KW_HOLD_MS): the destroy hands
+ * the change its sporadic cleanup. The change returns, frees the sporadic data
+ * it made once, and the thread is freed only after the change has let go of it.
+ * With stats, the instrumented reap waits for that pin in place while the
+ * cleanup waits a grace period, which needs that reap's hart too: the hold
+ * passes quiescent states, so the reap's own grace period ends during it and
+ * the reap is in that wait well before the cleanup starts. The kernel counts
+ * that wait, and the case needs it seen.
+ */
+static void kw_ss_handed(struct inject_serve *k, bool stats)
+{
+    static struct kw_ss s;
+    const char *what = stats ? "a destroy hands a held change its cleanup (stats)"
+                             : "a destroy hands a held change its cleanup";
+    long ss0 = -1, un0 = -1, ss = -1, un = -1, un_held = -1;
+    int pin_waits = -1;
+    bool armed = false, held = false, done = false, freed = false;
+    bool joined = false;
+    pthread_t in;
+    char detail[128];
+
+    s = (struct kw_ss) {.rc_in = -1, .rc_out = -1, .witness_policy = -1};
+    if (stats && (kw_destroy_stats(1) != 0 || kw_handed_pin_waits(k, true) < 0)) {
+        (void) kw_destroy_stats(2);
+        test_skip(what, "destroy statistics or the pin-wait count unavailable");
+        return;
+    }
+    if (!kw_ss_souls(&ss0, &un0) ||
+        test_start_thread(&s.t, SCHED_FIFO, KW_LOW, kw_ss_target, &s) != EOK) {
+        test_fail(what, "fixture: kstats or thread");
+        if (stats)
+            (void) kw_destroy_stats(2);
+        return;
+    }
+    armed = test_wait_flag(&s.pinned, 1, 2000) &&
+            inject_serve_cmd(k, "stall-sched-set %d %d %d", (int) getpid(),
+                             (int) s.t, KW_HOLD_MS) == 0 &&
+            pthread_create(&in, NULL, kw_ss_in, &s) == EOK;
+    if (armed) {
+        held = inject_serve_cmd(k, "site-wait sched-set") == 0 &&
+               atomic_load(&s.in_pinned) == 1;
+
+        /* The thread exits under the held change, and the destroy waits for it
+         * far shorter than the hold: once joined, its soul is out of the thread
+         * vector but still allocated, for the change still pins it.
+         */
+        atomic_store(&s.stop, 1);
+        joined = pthread_join(s.t, NULL) == EOK;
+        if (held && joined && kw_ss_souls(&ss, &un_held))
+            held = un_held > un0;
+        (void) inject_serve_cmd(k, "site-release sched-set");
+
+        /* The change returns, which a reap waiting in place without reporting a
+         * quiescent state would keep from happening.
+         */
+        done = test_wait_flag(&s.in_done, 1, 4000);
+        if (done)
+            (void) pthread_join(in, NULL);
+    } else {
+        atomic_store(&s.stop, 1);
+        (void) pthread_join(s.t, NULL);
+    }
+
+    /* Both the sporadic data and the thread are freed, each once: neither count
+     * goes below where it started.
+     */
+    for (int i = 0; done && i < 200 && !freed; i++) {
+        freed = kw_ss_souls(&ss, &un) && ss == ss0 && un == un0;
+        if (!freed)
+            sleep_ms(10);
+    }
+    if (stats) {
+        (void) kw_destroy_stats(2);
+        pin_waits = kw_handed_pin_waits(k, false);
+    }
+    snprintf(detail, sizeof detail,
+             "change rc %d %s; ssinfo %ld then %ld; unlisted %ld, %ld held, "
+             "%ld after; pin waits %d",
+             s.rc_in, done ? "returned" : "did not return", ss0, ss, un0,
+             un_held, un, pin_waits);
+    check(armed && held && joined, what,
+          "fixture: the change was not held across the exit, or the thread "
+          "was freed while pinned");
+    if (armed && held && joined)
+        check(done && (s.rc_in == 0 || s.rc_in == ESRCH) && freed &&
+                  (!stats || pin_waits >= 1),
+              what, detail);
+    (void) fflush(stdout);
+}
+
+static void kw_sched_set_free(struct inject_serve *k)
+{
+    kw_retry("a scheduling change that took a contended claim",
+             kw_sched_set_free_once, k, NULL, NULL);
+    (void) fflush(stdout);
+}
+
 int k65_windows(void)
 {
     struct inject_serve k = {.to = -1, .from = -1};
+    struct inject_serve k2 = {.to = -1, .from = -1};
 
     if (sysconf(_SC_NPROCESSORS_ONLN) < 4 || inject_run("alloc-status", NULL, NULL))
         return TC_EXIT_SKIP;
     int src = inject_serve_start(&k);
+
+    /* The second helper on hart 3: see kw_unready_requeue. */
+    if (!src && (src = inject_serve_start_on(&k2, 1U << 3)) != 0)
+        inject_serve_stop(&k);
 
     if (src) {
         char d[48];
@@ -8890,7 +9655,15 @@ int k65_windows(void)
     kw_as_lock_free(&k);
     kw_reprio_stop(&k);
     kw_steal(&k, true);
+    kw_adj_steal(&k);
+    kw_unready_requeue(&k, &k2);
+    kw_ready_raise(&k);
+    kw_sporadic_race(&k);
+    kw_sched_set_free(&k);
+    kw_ss_handed(&k, false);
+    kw_ss_handed(&k, true);
     (void) kw_pin(~0U, ~0U);
+    inject_serve_stop(&k2);
     inject_serve_stop(&k);
     return 0;
 }

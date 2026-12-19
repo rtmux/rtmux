@@ -725,6 +725,12 @@ typedef struct thread_entry { /* Also used for vthread_entry */
              */
             int creation_loan;
 
+            /* The creator has been woken, and the explicit policy is still to
+             * be set: thread_specret gave its hart up on a contended claim
+             * (sched_set_claim) and goes on there when it runs again.
+             */
+            bool sched_pending;
+
             /* Caller's attr, copied at create. Like the rest of wa it lives in
              * the args union and is valid only until thread_specret finishes;
              * the new thread does not run other kcalls before that.
@@ -785,6 +791,12 @@ typedef struct thread_entry { /* Also used for vthread_entry */
      * 0 to release; the committed path holds it through object_free().
      */
     volatile unsigned destroy_claim;
+
+    /* One scheduling change at a time (sched_set_claim): held while a change of
+     * policy or parameters runs, closed for good by thread_destroy before its
+     * sporadic cleanup (sched_set_final).
+     */
+    volatile unsigned sched_setting;
 
     /* Lifetime pins for pointers promoted from tthread_rcu read sections, taken
      * only while RCU or a lock still keeps the thread from recycling. Destroy

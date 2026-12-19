@@ -200,10 +200,10 @@ static void rcu_sched_busy_add_peer(struct rcu_sched_busy *detail, unsigned cpu)
 }
 
 /* Whether cpu may be inside an RCU-sched read section: in a kernel call, or in
- * a section rcu_sched_reader_enter opened outside one (an interrupt dispatch,
- * the idle orphan scan). A hart with neither is quiescent. A nonzero depth
- * needs no ordering; a zero one is confirmed with acquire loads, so whatever
- * the caller frees after seeing it is ordered behind the section's reads.
+ * a section rcu_sched_reader_enter opened outside one (an interrupt dispatch).
+ * A hart with neither is quiescent. A nonzero depth needs no ordering; a zero
+ * one is confirmed with acquire loads, so whatever the caller frees after
+ * seeing it is ordered behind the section's reads.
  */
 static bool rcu_sched_hart_reading(unsigned cpu)
 {

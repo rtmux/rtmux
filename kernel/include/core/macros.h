@@ -665,6 +665,13 @@ static __inline__ void __attribute__((__unused__)) atomic_boundary()
 
 /* With INTR_WOKEN: the interrupt is of a process-wide attachment. */
 #define RTMUX_ITF_INTR_WOKEN_PROCESS 0x40000U
+
+/* The special return gave the hart up to a reschedule with its work still
+ * pending (thread_specret, on a contended scheduling claim). kernel_exit takes
+ * that reschedule before it runs the special return again, which would
+ * otherwise find it pending and give the hart up at once once more.
+ */
+#define RTMUX_ITF_SPECRET_YIELD 0x80000U
 #define RTMUX_ITF_INTR_WOKEN_ALL \
     (RTMUX_ITF_INTR_WOKEN | RTMUX_ITF_INTR_WOKEN_PROCESS)
 

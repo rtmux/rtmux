@@ -3777,6 +3777,25 @@ int inject_serve_cmd(struct inject_serve *k, const char *fmt, ...)
     return -1;
 }
 
+/* Run cmd, a statistics command that prints key=N and then its status, in the
+ * helper; N, or -1 if it could not be read.
+ */
+int inject_serve_stat(struct inject_serve *k, const char *cmd, const char *key)
+{
+    char line[64];
+    size_t len = strlen(key);
+    int n = -1;
+
+    snprintf(line, sizeof line, "%s\n", cmd);
+    inject_serve_send(k, line);
+    /* A failed read prints only the status line: do not wait for another. */
+    if (inject_serve_line(k, line, sizeof line) && !strncmp(line, key, len)) {
+        n = atoi(line + len);
+        (void) inject_serve_line(k, line, sizeof line); /* the status line */
+    }
+    return n;
+}
+
 void inject_serve_stop(struct inject_serve *k)
 {
     close(k->to);

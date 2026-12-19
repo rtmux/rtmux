@@ -2759,6 +2759,11 @@ if [ "$MODE" = "sporadic-budget" ] && [ -z "${CPUS:-}" ]; then
     CPUS=4
     export CPUS
 fi
+# On one hart it requires a wakeup while a spent budget waits for kernel exit,
+# which the kernel counts under fault injection.
+if [ "$MODE" = "sporadic-budget" ] && [ "$CPUS" = 1 ]; then
+    NEEDS_DEBUG_INJECT=1
+fi
 
 # The *-isolated LKL modes pin the LKL server to CPU1 and the *-split modes pin
 # the load and the probe to CPU1 and CPU0, so they need two harts. The one-vCPU

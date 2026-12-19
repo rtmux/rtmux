@@ -107,8 +107,10 @@ thread_t *idle_pick_thread(unsigned cpu)
         return NULL;
 
     /* Phase 1: scan the local queue. Phase 2: steal from each remote dpp in
-     * turn. Phase 3: orphan scan. At most one dpp lock is held at a time, which
-     * rules out ABBA across harts (same-class locks have no enforced order).
+     * turn. At most one dpp lock is held at a time, which rules out ABBA across
+     * harts (same-class locks have no enforced order). A READY thread is always
+     * on the queue its dpp names, so the two phases see every thread this hart
+     * may take.
      */
     sie = kspinlock_lock_irqsave(&LOCAL_DPP->lock);
     dpp = pcpu_array[cpu].pc_dispatch;
@@ -173,38 +175,7 @@ thread_t *idle_pick_thread(unsigned cpu)
         inject_note_futile_steal_lock(INJECT_STEAL_IDLE, src_cpu);
     }
 
-    /* Phase 3 reads the thread vector unlocked, as an RCU-sched reader: a grow
-     * frees the old array after a grace period, and idle runs with in_kcall 0
-     * (quiescent), so it needs an explicit read section. The dispatch lock does
-     * not hold the array.
-     */
-    sie = kspinlock_lock_irqsave(&LOCAL_DPP->lock);
-    rcu_sched_reader_enter();
-    thp = NULL;
-
-    /* Read as vector_lookup does; flagged slots (free, dying) are skipped. */
-    unsigned nslots = __atomic_load_n(&kernel_threads_prp->threads.nentries,
-                                      __ATOMIC_ACQUIRE);
-    void **slots = rcu_dereference(kernel_threads_prp->threads.vector);
-
-    for (unsigned t = 0; t < nslots; t++) {
-        thread_t *cand = __atomic_load_n(&slots[t], __ATOMIC_RELAXED);
-
-        if ((uintptr_t) cand & 3)
-            continue;
-        if (cand && cand->state == STATE_READY &&
-            (cand->runmask & (1u << cpu)) == 0 &&
-            !thread_current_elsewhere(cand, cpu)) {
-            cand->dpp = pcpu_array[cpu].pc_dispatch;
-            cand->state = STATE_RUNNING;
-            cand->runcpu = cpu;
-            thp = cand;
-            break;
-        }
-    }
-    rcu_sched_reader_exit();
-    kspinlock_unlock_irqrestore(&LOCAL_DPP->lock, sie);
-    return thp;
+    return NULL;
 }
 
 /* Boot CPU idle-thread entry point. */

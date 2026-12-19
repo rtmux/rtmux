@@ -757,9 +757,11 @@ fi
 
 # Sporadic-server budget probe: a SPORADIC thread must drop to its low priority
 # when its budget is spent so a mid-priority competitor on the same hart runs.
+# On one hart it talks to the fault-injection helper over pipes.
 if test "$rtmux_run" = "sporadic-budget"; then
     echo "RTMux sporadic-budget: BEGIN"
-    if /bin/sporadic-budget; then
+    /bin/pipe &
+    if waitfor /dev/pipe 10 && /bin/sporadic-budget; then
         echo "RTMux sporadic-budget: PASS"
     else
         echo "RTMux sporadic-budget: FAIL"

@@ -599,11 +599,27 @@ void inject_steal_stall(thread_t *thp);
 void inject_reprio_stall(thread_t *thp);
 void inject_reprio_lock_stall(thread_t *thp);
 void inject_ready_link_stall(thread_t *thp);
+void inject_sched_set_stall(thread_t *thp);
+void inject_sched_set_free_stall(thread_t *thp);
+void inject_note_spent_wake(const thread_t *act);
+void inject_note_handed_pin_wait(void);
 void inject_switch_unblock(unsigned cpu);
 extern atomic_uint inject_empty_steal_locks;
 extern atomic_uint inject_as_slock_takes;
+extern atomic_uint inject_sched_set_waits;
+extern atomic_ullong
+    inject_sched_set_waited; /* pid << 32 | tid + 1, the last */
 #define inject_note_as_slock() \
     atomic_fetch_add_explicit(&inject_as_slock_takes, 1, memory_order_relaxed)
+#define inject_note_sched_set_wait(thp)                                        \
+    do {                                                                       \
+        atomic_store_explicit(                                                 \
+            &inject_sched_set_waited,                                          \
+            (unsigned long long) (thp)->process->pid << 32 | ((thp)->tid + 1), \
+            memory_order_relaxed);                                             \
+        atomic_fetch_add_explicit(&inject_sched_set_waits, 1,                  \
+                                  memory_order_release);                       \
+    } while (0)
 #define inject_note_empty_steal_lock(dpp)                           \
     do {                                                            \
         if (!DISPATCH_ANY(dpp))                                     \
@@ -705,6 +721,19 @@ static inline void inject_ready_link_stall(thread_t *thp)
 {
     (void) thp;
 }
+static inline void inject_sched_set_stall(thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_sched_set_free_stall(thread_t *thp)
+{
+    (void) thp;
+}
+static inline void inject_note_spent_wake(const thread_t *act)
+{
+    (void) act;
+}
+static inline void inject_note_handed_pin_wait(void) {}
 static inline void inject_switch_unblock(unsigned cpu)
 {
     (void) cpu;
@@ -712,6 +741,7 @@ static inline void inject_switch_unblock(unsigned cpu)
 #define inject_note_empty_steal_lock(dpp) ((void) 0)
 #define inject_note_futile_steal_lock(scan, src) ((void) 0)
 #define inject_note_as_slock() ((void) 0)
+#define inject_note_sched_set_wait(thp) ((void) (thp))
 static inline void inject_ready_stall(thread_t *thp)
 {
     (void) thp;

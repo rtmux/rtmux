@@ -369,11 +369,25 @@ static atomic_int wake_claims;
 static atomic_int intr_before_switch_pid;
 static atomic_int intr_after_select_pid;
 static atomic_int intr_select_seen;
-atomic_uint inject_empty_steal_locks; /* SCHED_STATS 0 */
-atomic_uint inject_as_slock_takes;    /* SCHED_STATS 1 */
+atomic_uint inject_empty_steal_locks;  /* SCHED_STATS 0 */
+atomic_uint inject_as_slock_takes;     /* SCHED_STATS 1 */
+atomic_uint inject_sched_set_waits;    /* INJECT_SCHED_SET_WAITS */
+atomic_ullong inject_sched_set_waited; /* INJECT_SCHED_SET_WAITED */
+static atomic_uint spent_wakes;        /* INJECT_SCHED_SPENT_WAKES */
+static atomic_uint handed_pin_waits;   /* INJECT_SCHED_HANDED_PIN_WAITS */
 /* SCHED_STATS 2, 3 */
 atomic_uint inject_futile_steal_locks[INJECT_STEAL_SCANS]
                                      [CONFIG_PROCESSORS_MAX];
+
+/* A SCHED_STATS count, mod 2^31, set back to 0 by the read if reset. */
+static int sched_stat_take(atomic_uint *count, bool reset)
+{
+    unsigned n = reset
+                     ? atomic_exchange_explicit(count, 0, memory_order_relaxed)
+                     : atomic_load_explicit(count, memory_order_relaxed);
+
+    return (int) (n & INT32_MAX);
+}
 
 /* NET_CRED: a remote client's credentials. On no credential_list and never
  * passed to cred_set; plain stores, so a test installs it before any rcvid call
@@ -1179,6 +1193,94 @@ INJECT_TID_HOOK(inject_reprio_lock_stall, STALL_REPRIO_LOCK, thread_t)
 
 /* ready(): thp READY, not yet linked on the queue it has locked. */
 INJECT_TID_HOOK(inject_ready_link_stall, STALL_READY_LINK, thread_t)
+
+/* Polled by the STALL_SCHED_SET hold: the hart passes a quiescent state each
+ * time, as the wait for a held claim does (sched_set_claim). The held change
+ * reads nothing RCU protects there (its thread is pinned, its sporadic data its
+ * own under the claim), so a grace period started meanwhile, such as the one a
+ * destroy of the thread waits for, ends during the hold.
+ */
+static bool sched_set_stall_quiescent(void *arg)
+{
+    (void) arg;
+    rcu_sched_quiescent();
+    return false;
+}
+
+/* sched_thread making thp sporadic: its sporadic data in hand, no lock held. */
+void inject_sched_set_stall(thread_t *thp)
+{
+    (void) inject_stall_tid_pred(STALL_SCHED_SET, thp,
+                                 sched_set_stall_quiescent, NULL);
+}
+
+/* A reap that waits for the pins of a thread in place found one held by the
+ * change its destroy handed the sporadic cleanup (tthread_wait_unpinned).
+ */
+void inject_note_handed_pin_wait(void)
+{
+    atomic_fetch_add_explicit(&handed_pin_waits, 1, memory_order_relaxed);
+}
+
+/* Called by ready_default with this hart's dispatch lock held and interrupts
+ * off: count a wakeup made from an interrupt while act, the hart's thread, is
+ * sporadic with its budget spent and not yet dropped, the tick that spent it
+ * having only asked kernel exit to drop it. The policy is read before ss_info,
+ * as the clock handler does: sporadic, the data stays until a grace period this
+ * hart, interrupts off, holds up.
+ */
+void inject_note_spent_wake(const thread_t *act)
+{
+    const sched_info_t *ss;
+
+    if (!act || !in_interrupt() || act->policy != SCHED_SPORADIC)
+        return;
+    ss = act->schedinfo.ss_info;
+    if (ss && ss->org_priority == 0 && ss->curr_budget == 0)
+        atomic_fetch_add_explicit(&spent_wakes, 1, memory_order_relaxed);
+}
+
+/* What the hold of STALL_SCHED_SET_FREE has seen, for
+ * SITE_STATUS(INJECT_SITE_SCHED_SET_FREE_YIELD): 0 until the waiting change's
+ * hart has a thread queued above the waiter and a reschedule posted for it,
+ * then its hart + 1 | the waiter's tid + 1 << 8.
+ */
+static atomic_uint sched_set_free_yield;
+
+/* Polled by the hold on the waiting change's hart: what sched_set_yield looks
+ * at, and the hart's queue, read without its lock (a stale read only delays the
+ * sight). It records the first sight and never ends the hold.
+ */
+static bool sched_set_free_saw_yield(void *arg)
+{
+    const thread_t *act = arg;
+    kdispatch_t *dpp;
+
+    if (!act || !(dpp = act->dpp) || !DISPATCH_ANY(dpp) ||
+        DISPATCH_HIGHEST_PRI(dpp) <= act->priority)
+        return false;
+    if (NEED_PREEMPT(act) ||
+        (atomic_load_explicit(&act->async_flags, memory_order_relaxed) &
+         (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)))
+        atomic_store_explicit(&sched_set_free_yield,
+                              (get_cpunum() + 1) | ((act->tid + 1) << 8),
+                              memory_order_release);
+    return false;
+}
+
+/* A contended change of thp that has seen its claim free, before it takes it
+ * (sched_set_claim): interrupts on, no lock held.
+ */
+void inject_sched_set_free_stall(thread_t *thp)
+{
+    if (!inject_tid_is(STALL_SCHED_SET_FREE, thp))
+        return;
+    atomic_store_explicit(&sched_set_free_yield, 0, memory_order_relaxed);
+    (void) inject_stall_tid_pred(STALL_SCHED_SET_FREE, thp,
+                                 sched_set_free_saw_yield,
+                                 get_active_thread(get_cpunum()));
+}
+
 INJECT_TID_HOOK(inject_block_stall, STALL_BLOCK, thread_t)
 
 /* After the rcvid lookup of a reply, error or follow-up copy, before it reads
@@ -2966,17 +3068,18 @@ static int inject_pte(unsigned op, uint64_t pid, uint64_t va, int *probedp)
 static atomic_uint *inject_arm_tid(unsigned site)
 {
     static const bool keyed[STALL_SITES] = {
-        [STALL_READY] = true,           [STALL_SWITCH] = true,
-        [STALL_TIMER_FIRE] = true,      [STALL_STEAL] = true,
-        [STALL_REPRIO] = true,          [STALL_REPRIO_LOCK] = true,
-        [STALL_READY_LINK] = true,      [STALL_BLOCK] = true,
-        [STALL_CAP_PEEK] = true,        [STALL_CAP_SWEEP] = true,
-        [STALL_SEND_PICK] = true,       [STALL_IMTO_BOUNCE] = true,
-        [STALL_DEFERRED_FIRE] = true,   [STALL_IMTO_PENDING] = true,
-        [STALL_STOP_PARK] = true,       [STALL_STOP_PARKED] = true,
-        [STALL_THREAD_CONT] = true,     [STALL_BLOCK_RECHECK] = true,
-        [STALL_INJECT_SNAPSHOT] = true, [STALL_TIMEOUT_START] = true,
-        [STALL_BLOCK_RELEASE] = true,
+        [STALL_READY] = true,          [STALL_SWITCH] = true,
+        [STALL_TIMER_FIRE] = true,     [STALL_STEAL] = true,
+        [STALL_REPRIO] = true,         [STALL_REPRIO_LOCK] = true,
+        [STALL_READY_LINK] = true,     [STALL_SCHED_SET] = true,
+        [STALL_BLOCK] = true,          [STALL_CAP_PEEK] = true,
+        [STALL_CAP_SWEEP] = true,      [STALL_SEND_PICK] = true,
+        [STALL_IMTO_BOUNCE] = true,    [STALL_DEFERRED_FIRE] = true,
+        [STALL_IMTO_PENDING] = true,   [STALL_STOP_PARK] = true,
+        [STALL_STOP_PARKED] = true,    [STALL_THREAD_CONT] = true,
+        [STALL_BLOCK_RECHECK] = true,  [STALL_INJECT_SNAPSHOT] = true,
+        [STALL_TIMEOUT_START] = true,  [STALL_BLOCK_RELEASE] = true,
+        [STALL_SCHED_SET_FREE] = true,
     };
 
     return site < STALL_SITES && keyed[site] ? &stall_site[site].tid : NULL;
@@ -3008,8 +3111,10 @@ static const uint8_t arm_op[] = {
     [INJECT_OP_STALL_IRQ_MARK] = STALL_IRQ_MARK + 1,
     [INJECT_OP_STALL_STEAL] = STALL_STEAL + 1 + ARM_OP_TID,
     [INJECT_OP_STALL_REPRIO] = STALL_REPRIO + 1 + ARM_OP_TID,
+    [INJECT_OP_STALL_SCHED_SET_FREE] = STALL_SCHED_SET_FREE + 1 + ARM_OP_TID,
     [INJECT_OP_STALL_REPRIO_LOCK] = STALL_REPRIO_LOCK + 1 + ARM_OP_TID,
     [INJECT_OP_STALL_READY_LINK] = STALL_READY_LINK + 1 + ARM_OP_TID,
+    [INJECT_OP_STALL_SCHED_SET] = STALL_SCHED_SET + 1 + ARM_OP_TID,
     [INJECT_OP_STALL_CAP_SWEEP] = STALL_CAP_SWEEP + 1 + ARM_OP_TID,
     [INJECT_OP_STALL_BLOCK] = STALL_BLOCK + 1 + ARM_OP_TID,
     [INJECT_OP_STALL_READY] = STALL_READY + 1 + ARM_OP_TID,
@@ -3429,7 +3534,18 @@ void kext_debug_inject(void *data)
                         &inject_futile_steal_locks[arg0 - 2][c],
                         memory_order_relaxed);
             ret = (int) (sum & INT32_MAX);
-        } else
+        } else if (arg0 == INJECT_SCHED_SET_WAITS)
+            ret = (int) (atomic_load_explicit(&inject_sched_set_waits,
+                                              memory_order_acquire) &
+                         INT32_MAX);
+        else if (arg0 == INJECT_SCHED_SET_WAITED)
+            ret = atomic_load_explicit(&inject_sched_set_waited,
+                                       memory_order_relaxed) == arg1;
+        else if (arg0 == INJECT_SCHED_SPENT_WAKES)
+            ret = sched_stat_take(&spent_wakes, arg1 == 1);
+        else if (arg0 == INJECT_SCHED_HANDED_PIN_WAITS)
+            ret = sched_stat_take(&handed_pin_waits, arg1 == 1);
+        else
             ret = -EINVAL;
         break;
     case INJECT_OP_DEBUG_PINS:
@@ -3573,6 +3689,9 @@ void kext_debug_inject(void *data)
         else if (arg0 == INJECT_SITE_SS_RESTORE_DONE)
             ret = atomic_load_explicit(&stall_site[STALL_SS_RESTORE].done_seen,
                                        memory_order_acquire);
+        else if (arg0 == INJECT_SITE_SCHED_SET_FREE_YIELD)
+            ret = (int) atomic_load_explicit(&sched_set_free_yield,
+                                             memory_order_acquire);
         else if (arg0 == INJECT_SITE_SEEN_READY_DONE)
             ret = atomic_load_explicit(&stall_site[STALL_SEEN_READY].done_seen,
                                        memory_order_acquire);
