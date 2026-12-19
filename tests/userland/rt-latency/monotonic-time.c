@@ -32,6 +32,8 @@
 #include <time.h>
 #include <sys/rtmux-core.h>
 
+#include "probe-util.h"
+
 #define READ_ITERS 100000 /* tight-loop reads */
 /* A continuous clock advances on nearly every read (the cycle counter moves
  * between two syscalls), so the observed run of identical consecutive readings
@@ -64,30 +66,6 @@ static int monotonic_ns(uint64_t *out)
 /* Pin this thread to the given CPU so the boot CPU (CPU 0) is left free to go
  * idle. A single-CPU boot has no non-boot hart; the caller tolerates failure.
  */
-static int pin_to_cpu(unsigned cpu)
-{
-    unsigned size = 1U;
-    size_t bytes =
-        sizeof(struct _thread_runmask) + 2U * size * sizeof(unsigned);
-    struct _thread_runmask *m = calloc(1U, bytes);
-    unsigned *runmask;
-    unsigned *inherit;
-    unsigned mask = 0;
-    int rc;
-
-    if (!m)
-        return -1;
-    RMSK_SET(cpu, &mask);
-    m->size = size;
-    runmask = (unsigned *) (m + 1);
-    inherit = runmask + size;
-    runmask[0] = mask;
-    inherit[0] = mask;
-    rc = thread_ctl(RTMUX_TCTL_RUNMASK_GET_AND_SET_INHERIT, m);
-    free(m);
-    return rc;
-}
-
 int main(void)
 {
     uint64_t prev, cur, start, end;

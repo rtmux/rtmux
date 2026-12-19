@@ -224,74 +224,27 @@ $(LIBC_SO): $(ALL_OBJS) libc.map
 	$(Q)$(LDSHARED) -nostdlib -Wl,-soname,libc.so -Wl,--version-script=libc.map \
 	    -Wl,-z,separate-loadable-segments -o $@ $(ALL_OBJS)
 
-# Pattern rules by source directory
-$(OBJDIR)/%.o: string/%.c | $(OBJDIR)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
+# Pattern rules by source directory, tried in this order when a name is in
+# more than one. alloc/ also searches its own directory for headers.
+LIBC_C_DIRS = string stdlib rtmux posix posix/mman xopen alloc support \
+              services dispatch ioserv pthread spawn stdio
+LIBC_S_DIRS = posix/$(ARCH) pthread/$(ARCH) atomic/$(ARCH)
+LIBC_DIR_CFLAGS_alloc = -Ialloc
 
-$(OBJDIR)/%.o: stdlib/%.c | $(OBJDIR)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
+define libc-c-rule
+$$(OBJDIR)/%.o: $(1)/%.c | $$(OBJDIR)
+	$$(msg) CC $$@
+	$$(Q)$$(CC) $$(CPPFLAGS) $$(CFLAGS) $$(LIBC_DIR_CFLAGS_$(1)) $$(DEPFLAGS) -c -o $$@ $$<
+endef
 
-$(OBJDIR)/%.o: rtmux/%.c | $(OBJDIR)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
+define libc-s-rule
+$$(OBJDIR)/%.o: $(1)/%.S | $$(OBJDIR)
+	$$(msg) AS $$@
+	$$(Q)$$(CC) -I$$(INCDIR) -I$$(ARCHINCDIR) $$(CFLAGS) $$(DEPFLAGS) -c -o $$@ $$<
+endef
 
-$(OBJDIR)/%.o: posix/%.c | $(OBJDIR)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
-
-$(OBJDIR)/%.o: posix/mman/%.c | $(OBJDIR)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
-
-$(OBJDIR)/%.o: xopen/%.c | $(OBJDIR)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
-
-$(OBJDIR)/%.o: alloc/%.c | $(OBJDIR)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) -Ialloc $(DEPFLAGS) -c -o $@ $<
-
-$(OBJDIR)/%.o: support/%.c | $(OBJDIR)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
-
-$(OBJDIR)/%.o: services/%.c | $(OBJDIR)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
-
-$(OBJDIR)/%.o: dispatch/%.c | $(OBJDIR)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
-
-$(OBJDIR)/%.o: ioserv/%.c | $(OBJDIR)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
-
-$(OBJDIR)/%.o: pthread/%.c | $(OBJDIR)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
-
-$(OBJDIR)/%.o: spawn/%.c | $(OBJDIR)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
-
-$(OBJDIR)/%.o: stdio/%.c | $(OBJDIR)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
-
-$(OBJDIR)/%.o: posix/$(ARCH)/%.S | $(OBJDIR)
-	$(msg) AS $@
-	$(Q)$(CC) -I$(INCDIR) -I$(ARCHINCDIR) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
-
-$(OBJDIR)/%.o: pthread/$(ARCH)/%.S | $(OBJDIR)
-	$(msg) AS $@
-	$(Q)$(CC) -I$(INCDIR) -I$(ARCHINCDIR) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
-
-$(OBJDIR)/%.o: atomic/$(ARCH)/%.S | $(OBJDIR)
-	$(msg) AS $@
-	$(Q)$(CC) -I$(INCDIR) -I$(ARCHINCDIR) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
+$(foreach d,$(LIBC_C_DIRS),$(eval $(call libc-c-rule,$(d))))
+$(foreach d,$(LIBC_S_DIRS),$(eval $(call libc-s-rule,$(d))))
 
 $(OBJDIR)/%.o: $(ARCH)/%.c | $(OBJDIR)
 	$(msg) CC $@
@@ -305,6 +258,18 @@ $(CRT0_O): $(ARCH)/crt0.S
 
 $(OBJDIR):
 	$(Q)mkdir -p $@
+
+# sysconf()'s and pathconf()'s valid names, one X(_SC_name) or X(_PC_name) per
+# name <confname.h> defines.
+PYTHON ?= python3
+SYSCONF_NAMES_GEN = ../../scripts/check-sysconf-names.py
+$(OBJDIR)/sysconf-names.h $(OBJDIR)/pathconf-names.h: $(OBJDIR)/%-names.h: \
+		$(INCDIR)/confname.h $(SYSCONF_NAMES_GEN) | $(OBJDIR)
+	$(msg) GEN $@
+	$(Q)$(PYTHON) $(SYSCONF_NAMES_GEN) --emit $* > $@.tmp && mv $@.tmp $@
+$(OBJDIR)/sysconf.o: $(OBJDIR)/sysconf-names.h
+$(OBJDIR)/fpathconf.o: $(OBJDIR)/pathconf-names.h
+$(OBJDIR)/sysconf.o $(OBJDIR)/fpathconf.o: CPPFLAGS += -I$(OBJDIR)
 
 clean:
 	$(Q)rm -rf $(BUILD_BASE)

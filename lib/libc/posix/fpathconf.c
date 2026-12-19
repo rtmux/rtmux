@@ -69,27 +69,9 @@ static int valid_pathconf_name(int name, int allow_private)
     switch (name) {
     case 11: /* roottask-private ROOT_PC_IMAGE_VADDR, used by loader-elf */
         return allow_private;
-    case _PC_LINK_MAX:
-    case _PC_MAX_CANON:
-    case _PC_MAX_INPUT:
-    case _PC_NAME_MAX:
-    case _PC_PATH_MAX:
-    case _PC_PIPE_BUF:
-    case _PC_NO_TRUNC:
-    case _PC_VDISABLE:
-    case _PC_CHOWN_RESTRICTED:
-    case _PC_ASYNC_IO:
-    case _PC_PRIO_IO:
-    case _PC_SYNC_IO:
-    case _PC_FILESIZEBITS:
-    case _PC_SYMLINK_MAX:
-    case _PC_SYMLOOP_MAX:
-    case _PC_2_SYMLINKS:
-    case _PC_ALLOC_SIZE_MIN:
-    case _PC_REC_INCR_XFER_SIZE:
-    case _PC_REC_MAX_XFER_SIZE:
-    case _PC_REC_MIN_XFER_SIZE:
-    case _PC_REC_XFER_ALIGN:
+#define X(pc) case pc: /* every _PC_* name <confname.h> defines */
+#include "pathconf-names.h"
+#undef X
         return 1;
     default:
         return 0;

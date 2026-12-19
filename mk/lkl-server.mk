@@ -34,11 +34,25 @@ endef
 $(LKL_HDR_OBJS): $(OBJDIR)/%.o: ../lkl/%.c $(LKL_RTMUX_LIB)
 	$(lkl-cc)
 
+# The server links its OBJS (set before including this file, may expand
+# LKL_SERVER_OBJS) with lld against the LKL archive and libc.so.
+$(PROG): $(OBJS) $(CRT0_O) $(LIBC_SO) $(LKL_RTMUX_LIB)
+	@mkdir -p $(@D)
+	$(msg) LD $@
+	$(Q)$(CC) -fuse-ld=lld -Wl,-melf64lriscv -nostdlib -o $@ \
+	    -Wl,--dynamic-linker=/lib/ld.so.1 \
+	    $(CRT0_O) $(OBJS) $(LKL_RTMUX_LIB) $(LIBC_SO)
+
+clean:
+	$(Q)rm -rf $(BUILD_BASE)
+
+.PHONY: all clean
+
+$(eval $(call dep-include,$(OBJS)))
+
 # connectpath.c is pure libc (no LKL headers), also host-fuzzed via tools/host.
 $(OBJDIR)/connectpath.o: $(LKL_CONNECTPATH_SRC)
-	@mkdir -p $(@D)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
+	$(rtmux-cc)
 
 # Obtain the LKL archive: build it from source when LKL_SRC is set (must be an
 # absolute path to an LKL tree), else extract the prebuilt tarball.  Both land in

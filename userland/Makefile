@@ -47,95 +47,32 @@ INSTALL_BIN  = \
     romfs/romfs \
     pipe/pipe \
     waitfor/waitfor
-TOOLBOX_BIN_APPLETS = \
-    authtest \
-    basename \
-    cat \
-    clear \
-    cp \
-    crash \
-    cut \
-    date \
-    df \
-    dirname \
-    dmesg \
-    echo \
-    env \
-    expr \
-    false \
-    find \
-    grep \
-    head \
-    help \
-    id \
-    kill \
-    less \
-    login \
-    ls \
-    more \
-    mount \
-    mv \
-    not \
-    nvmestat \
-    printenv \
-    printf \
-    ps \
-    pwd \
-    readlink \
-    rm \
-    seq \
-    setconsole \
-    sh \
-    sleep \
-    sort \
-    stat \
-    stty \
-    sync \
-    tail \
-    tee \
-    test \
-    top \
-    touch \
-    tr \
-    true \
-    uniq \
-    vi \
-    wc \
-    which \
-    whoami \
-    xargs \
-    yes
+# The applets and where each goes come from the one list the toolbox's table is
+# built from: name and where (BIN, BIN_COPY, SBIN, NET, INJECT) of every row.
+TOOLBOX_APPLETS_DEF = utils/toolbox-applets.def
+toolbox-applets = $(shell sed -En \
+    's/^APPLET[A-Z_]*."([a-z0-9]+)", *[a-z_0-9]+, *$(1),.*/\1/p' \
+    $(TOOLBOX_APPLETS_DEF))
+TOOLBOX_BIN_APPLETS = $(call toolbox-applets,BIN)
 # The network applets are always compiled into the toolbox binary (BusyBox
 # style: one multi-call binary, all applets), so the binary is byte-identical
 # regardless of CONFIG_LKL_SERVERS. Toggling the flag only decides whether they
 # are exposed as /bin symlinks below — it does not change any compiled object,
 # so no config-toggle rebuild stamp is needed and /sbin/getty (a toolbox copy)
 # keeps one manifest hash across configs.
-# inject is a separate copy of the toolbox (like login), because its boot-manifest
-# grant of RTMUX_PRIV_CAP_INJECT is keyed by resolved path and a symlink would
-# resolve to /bin/toolbox. Installed only on a CONFIG_DEBUG_INJECT kernel.
+# A BIN_COPY or INJECT applet is a separate copy of the toolbox in /bin, because
+# its boot-manifest grant (RTMUX_PRIV_CAP_INJECT for inject) is keyed by
+# resolved path and a symlink would resolve to /bin/toolbox. INJECT ones are
+# installed only on a CONFIG_DEBUG_INJECT kernel.
+TOOLBOX_BIN_COPIES = $(call toolbox-applets,BIN_COPY)
 ifeq ($(CONFIG_DEBUG_INJECT),y)
-TOOLBOX_BIN_APPLETS += inject
+TOOLBOX_BIN_COPIES += $(call toolbox-applets,INJECT)
 endif
 
 ifeq ($(CONFIG_LKL_SERVERS),y)
-TOOLBOX_BIN_APPLETS += \
-    dns \
-    hello \
-    host \
-    httpget \
-    ifconfig \
-    ip \
-    nc \
-    netstat \
-    nslookup \
-    ping \
-    route \
-    wget
+TOOLBOX_BIN_APPLETS += $(call toolbox-applets,NET)
 endif
-TOOLBOX_SBIN_APPLETS = \
-    getty \
-    shutdown
+TOOLBOX_SBIN_APPLETS = $(call toolbox-applets,SBIN)
 
 all: build
 
@@ -144,9 +81,7 @@ build: $(SUBDIRS) $(TOOLBOX)
 toolbox: $(TOOLBOX)
 
 $(OBJDIR)/%.o: %.c
-	@mkdir -p $(@D)
-	$(msg) CC $@
-	$(Q)$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
+	$(rtmux-cc)
 
 $(TOOLBOX): $(TOOLBOX_OBJS) $(CRT0_O) $(LIBC_SO)
 	@mkdir -p $(@D)
@@ -162,13 +97,11 @@ install: build
 		$(STRIP) --strip-unneeded $$dst || exit 1; \
 	done
 	$(Q)for applet in $(TOOLBOX_BIN_APPLETS); do \
-		case "$$applet" in \
-		login|inject) \
-			cp $(USR_BUILD)/toolbox $(INITRAMFS_DIR)/bin/$$applet || exit 1; \
-			$(STRIP) --strip-unneeded $(INITRAMFS_DIR)/bin/$$applet || exit 1 ;; \
-		*) \
-			ln -sf toolbox $(INITRAMFS_DIR)/bin/$$applet || exit 1 ;; \
-		esac; \
+		ln -sf toolbox $(INITRAMFS_DIR)/bin/$$applet || exit 1; \
+	done
+	$(Q)for applet in $(TOOLBOX_BIN_COPIES); do \
+		cp $(USR_BUILD)/toolbox $(INITRAMFS_DIR)/bin/$$applet || exit 1; \
+		$(STRIP) --strip-unneeded $(INITRAMFS_DIR)/bin/$$applet || exit 1; \
 	done
 ifeq ($(CONFIG_LKL_SERVERS),y)
 	$(Q)cp verify-lkl-net $(INITRAMFS_DIR)/bin/verify-lkl-net

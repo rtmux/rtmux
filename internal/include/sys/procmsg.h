@@ -608,71 +608,105 @@ enum {
     _PROC_JOBCTL_DEBUG /* CONFIG_DEBUG_INJECT only: arg window, arg2 ms */
 };
 
-/* _PROC_JOBCTL_DEBUG windows (arg): where roottask holds the next operation.
- * The loader_fd windows hold only a spawn made by the arming process.
- */
-#define PGRP_WINDOW_ACTIVE 3 /* query whether the specified window is open */
-#define PGRP_WINDOW_NONE 0
-#define PGRP_WINDOW_SETPGID 1 /* setpgid, checked and not yet changed */
-#define PGRP_WINDOW_DETACH 2  /* tcsetsid(-1), terminal let go, server not told */
-#define PGRP_WINDOW_WRITE_RESERVED 4 /* a growing write reserved, not copied */
-#define PGRP_WINDOW_FDMEM_RELEASE 5 /* mapped-file cleaner: walked, not released */
-#define PGRP_WINDOW_PRIVATIZE 7 /* private copy: map switched, pages not mapped */
-#define PGRP_WINDOW_LOADER_KEY 8 /* loader_fd: fd looked up, dup key not asked */
-#define PGRP_WINDOW_LOADER_DUP 9 /* loader_fd: dup key checked, _IO_DUP not sent */
-#define PGRP_WINDOW_LOADER_EXIT 10 /* loader_exit: spawner answered, context held */
-#define PGRP_WINDOW_MEMCAP 11 /* a memory-handle table op, its mutex held */
-#define PGRP_WINDOW_IO_SIZED 14   /* file I/O sampled EOF, before locking */
-#define PGRP_WINDOW_WRITE_DEST 13 /* destination reserved, before PTE setup */
-#define PGRP_WINDOW_FDMEM_RELOCK 190 /* file MAP: server asked, as relocked */
-#define PGRP_WINDOW_MSYNC_PAGE 196   /* a write-back: after a page's write */
-#define PGRP_WINDOW_MSYNC_MERGE 230  /* a new size: page looked at, not changed */
-#define PGRP_WINDOW_FILE_POS 231 /* a read at the offset: offset read, not stored */
-/* Not a window: -pid watches for a file MAP made in process pid to try that
- * relock, and pid then reports it: EBUSY until it has, and the relock's own
- * result after (success if it took the lock, ESRCH if it was refused).
- */
-#define PGRP_DEBUG_FDMEM_RELOCKED 191
-/* Not windows: HOLD holds the next MAP or CTRL made in process arg2 between the
- * stamp of its image and its address-space lock, HOLD_EARLY the next MAP process
- * arg2 sends for itself before that stamp, until either with arg2 0; HELD
+/* _PROC_JOBCTL_DEBUG selectors (arg), one number space. A window W is where
+ * roottask holds the next operation; the loader_fd windows hold only a spawn
+ * made by the arming process. Every other selector S arms or queries an
+ * injection and is not a window: proc_pgrp_window_arm() refuses it. The arm's
+ * switch takes a case label from every entry, so a reused number fails to
+ * compile.
+ *
+ *   SETPGID          setpgid, checked and not yet changed
+ *   DETACH           tcsetsid(-1), terminal let go, server not told
+ *   ACTIVE           query whether the specified window is open
+ *   WRITE_RESERVED   a growing write reserved, not copied
+ *   FDMEM_RELEASE    mapped-file cleaner: walked, not released
+ *   PRIVATIZE        private copy: map switched, pages not mapped
+ *   LOADER_KEY       loader_fd: fd looked up, dup key not asked
+ *   LOADER_DUP       loader_fd: dup key checked, _IO_DUP not sent
+ *   LOADER_EXIT      loader_exit: spawner answered, context held
+ *   MEMCAP           a memory-handle table op, its mutex held
+ *   WRITE_DEST       destination reserved, before PTE setup
+ *   IO_SIZED         file I/O sampled EOF, before locking
+ *   FDMEM_RELOCK     file MAP: server asked, as relocked
+ *   MSYNC_PAGE       a write-back: after a page's write
+ *   MSYNC_MERGE      a new size: page looked at, not changed
+ *   FILE_POS         a read at the offset: offset read, not stored
+ *   PRIVATIZE_FREES  compare and clear caller's count
+ *   UNDO_SPLIT       1: fail next undo isolate, 0: clear
+ *
+ * FDMEM_RELOCKED: -pid watches for a file MAP made in process pid to try the
+ * FDMEM_RELOCK relock, and pid then reports it: EBUSY until it has, and the
+ * relock's own result after (success if it took the lock, ESRCH if it was
+ * refused).
+ *
+ * MAP_HOLD holds the next MAP or CTRL made in process arg2 between the stamp of
+ * its image and its address-space lock, MAP_HOLD_EARLY the next MAP process
+ * arg2 sends for itself before that stamp, until either with arg2 0; MAP_HELD
  * reports that request: ENOENT not yet received, EBUSY held, success once
  * refused with ESRCH, EEXIST once answered otherwise.
+ *
+ * EXIT_UNMAP: arg2 names a pid whose exit skips its whole-range unmap, once, as
+ * an unmap that failed would; 0 disarms, and -pid succeeds only if the exit of
+ * pid took the arm (EBUSY otherwise).
+ *
+ * WRITE_FAIL: arg2 names the stage (PGRP_WRITE_FAIL_*) at which the next write
+ * that grows a memory object fails, once; 0 disarms, and -stage succeeds only
+ * if a write took the arm at that stage (EBUSY otherwise).
+ *
+ * MSYNC_FAIL: arg2 names the failure (PGRP_MSYNC_FAIL_*) the next write-back of
+ * a modified file page takes, once; 0 disarms, and -failure succeeds only if a
+ * write-back took that arm (EBUSY otherwise).
+ *
+ * MSYNC_DISCARD: with arg2 1, each msync(MS_INVALIDATE) of the caller, until it
+ * sends 0, unmaps every mapping of its range and drops the clean cached pages
+ * there, so that the next access has to initialize them again.
  */
-#define PGRP_DEBUG_MAP_HOLD 192
-#define PGRP_DEBUG_MAP_HELD 193
-#define PGRP_DEBUG_MAP_HOLD_EARLY 194
-/* Not a window: arg2 names a pid whose exit skips its whole-range unmap, once,
- * as an unmap that failed would; 0 disarms, and -pid succeeds only if the exit
- * of pid took the arm (EBUSY otherwise).
- */
-#define PGRP_DEBUG_EXIT_UNMAP 6
-/* Not a window: arg2 names the stage (PGRP_WRITE_FAIL_*) at which the next
- * write that grows a memory object fails, once; 0 disarms, and -stage succeeds
- * only if a write took the arm at that stage (EBUSY otherwise). Window and
- * failure selectors share a namespace. Keep each selector unique.
- */
-#define PGRP_DEBUG_WRITE_FAIL 12
-#define PGRP_DEBUG_PRIVATIZE_FREES 15 /* compare and clear caller's count */
-#define PGRP_DEBUG_UNDO_SPLIT 16 /* 1: fail next undo isolate, 0: clear */
-/* Not a window: arg2 names the failure (PGRP_MSYNC_FAIL_*) the next write-back
- * of a modified file page takes, once; 0 disarms, and -failure succeeds only if
- * a write-back took that arm (EBUSY otherwise).
- */
-#define PGRP_DEBUG_MSYNC_FAIL 17
-#define PGRP_MSYNC_FAIL_MAP 1   /* the page's temporary mapping, ENOMEM */
-#define PGRP_MSYNC_FAIL_WRITE 2 /* its write, EIO */
-#define PGRP_MSYNC_FAIL_SHORT 3 /* its write stops half way, ENOSPC */
+#define PGRP_DEBUG_SELECTORS(W, S)    \
+    W(PGRP_WINDOW_NONE, 0)            \
+    W(PGRP_WINDOW_SETPGID, 1)         \
+    W(PGRP_WINDOW_DETACH, 2)          \
+    S(PGRP_WINDOW_ACTIVE, 3)          \
+    W(PGRP_WINDOW_WRITE_RESERVED, 4)  \
+    W(PGRP_WINDOW_FDMEM_RELEASE, 5)   \
+    W(PGRP_WINDOW_PRIVATIZE, 7)       \
+    W(PGRP_WINDOW_LOADER_KEY, 8)      \
+    W(PGRP_WINDOW_LOADER_DUP, 9)      \
+    W(PGRP_WINDOW_LOADER_EXIT, 10)    \
+    W(PGRP_WINDOW_MEMCAP, 11)         \
+    W(PGRP_WINDOW_WRITE_DEST, 13)     \
+    W(PGRP_WINDOW_IO_SIZED, 14)       \
+    W(PGRP_WINDOW_FDMEM_RELOCK, 190)  \
+    W(PGRP_WINDOW_MSYNC_PAGE, 196)    \
+    W(PGRP_WINDOW_MSYNC_MERGE, 230)   \
+    W(PGRP_WINDOW_FILE_POS, 231)      \
+    S(PGRP_DEBUG_FDMEM_RELOCKED, 191) \
+    S(PGRP_DEBUG_MAP_HOLD, 192)       \
+    S(PGRP_DEBUG_MAP_HELD, 193)       \
+    S(PGRP_DEBUG_MAP_HOLD_EARLY, 194) \
+    S(PGRP_DEBUG_EXIT_UNMAP, 6)       \
+    S(PGRP_DEBUG_WRITE_FAIL, 12)      \
+    S(PGRP_DEBUG_PRIVATIZE_FREES, 15) \
+    S(PGRP_DEBUG_UNDO_SPLIT, 16)      \
+    S(PGRP_DEBUG_MSYNC_FAIL, 17)      \
+    S(PGRP_DEBUG_MSYNC_DISCARD, 18)
+
+enum {
+#define PGRP_SELECTOR(name, value) name = value,
+    PGRP_DEBUG_SELECTORS(PGRP_SELECTOR, PGRP_SELECTOR)
+#undef PGRP_SELECTOR
+};
+
+/* PGRP_DEBUG_MSYNC_FAIL failures (arg2) */
+#define PGRP_MSYNC_FAIL_MAP 1     /* the page's temporary mapping, ENOMEM */
+#define PGRP_MSYNC_FAIL_WRITE 2   /* its write, EIO */
+#define PGRP_MSYNC_FAIL_SHORT 3   /* its write stops half way, ENOSPC */
 #define PGRP_MSYNC_FAIL_COLLECT 4 /* taking a mapping's dirty bits, ENOMEM */
 /* the same for every collection until disarmed, not once */
 #define PGRP_MSYNC_FAIL_COLLECT_ALL 5
 /* and for the look at the bits that the last unmap takes after that */
 #define PGRP_MSYNC_FAIL_COLLECT_LOST 6
-/* Not a window: with arg2 1, each msync(MS_INVALIDATE) of the caller, until it
- * sends 0, unmaps every mapping of its range and drops the clean cached pages
- * there, so that the next access has to initialize them again.
- */
-#define PGRP_DEBUG_MSYNC_DISCARD 18
+
+/* PGRP_DEBUG_WRITE_FAIL stages (arg2) */
 #define PGRP_WRITE_FAIL_RESERVE 1 /* its buffer, ENOMEM */
 #define PGRP_WRITE_FAIL_COPY 2    /* its copy from the client, EFAULT */
 #define PGRP_WRITE_FAIL_DEST 3    /* its destination mapping, ENOMEM */

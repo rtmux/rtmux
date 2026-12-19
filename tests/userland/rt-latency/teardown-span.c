@@ -56,6 +56,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "probe-util.h"
+
 #define DEFAULT_SAMPLES 31
 #define MAX_SAMPLES 255
 #define DEFAULT_PROCS 512
@@ -131,14 +133,6 @@ static int gate_sample(uint64_t *ns)
     }
     fprintf(stderr, "teardown-span: every try overlapped another teardown\n");
     return -1;
-}
-
-static int cmp_u64(const void *a, const void *b)
-{
-    uint64_t av = *(const uint64_t *) a;
-    uint64_t bv = *(const uint64_t *) b;
-
-    return (av > bv) - (av < bv);
 }
 
 /* Take n samples with fn and print them under label (such as "procs=8");
