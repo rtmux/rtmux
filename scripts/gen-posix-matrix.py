@@ -753,7 +753,19 @@ STUB_OVERRIDES = {
         "is overwritten. Only pages marked modified are "
         "written: the first store to a clean page sets its dirty bit, and the "
         "kernel sets it for its own stores, also for a page a faulted copy may "
-        "not have reached",
+        "not have reached. MS_INVALIDATE reads the range's cached pages again "
+        "in place, below the file's size, and every mapping keeps them; a "
+        "page holding a store not written below the size the call takes is "
+        "left as it is, while a store past that size is zeroed, and a page "
+        "wholly past it dropped, as a write-back drops it; when the size cannot be taken the "
+        "call fails as a write-back does and reads nothing again, the pages "
+        "staying modified. The file's bytes go over stores through a "
+        "MAP_NOSYNCFILE mapping; a page whose dirty-bit look fails is left too "
+        "and fails the call (ENOMEM, EBUSY or EINVAL as the look gives it, "
+        "else EIO), and the object locks, the sizes, the MS_SYNC flush and the "
+        "reads of all the range's mappings have 5 seconds in all from the "
+        "call's start (ETIMEDOUT); no page write is begun past that, but one "
+        "begun is waited for, as one given up could land over a later one",
     ),
 }
 

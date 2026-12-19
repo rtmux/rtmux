@@ -4434,12 +4434,14 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  mem_offset fails closed on zero error[[:space:]]*$' \
             '^  PASS  mem_offset zero failure was injected[[:space:]]*$' \
             '^  PASS  mem_offset retries same mapping[[:space:]]*$' \
-            '^  PASS  msync invalidates contained alias range' \
+            '^  PASS  msync invalidate keeps the contained alias range mapped' \
             '^  PASS  msync leaves nonoverlapping alias pages intact' \
             '^  PASS  msync leaves disjoint alias intact[[:space:]]*$' \
             '^  PASS  msync leaves adjacent mapping intact' \
-            '^  PASS  msync invalidates only overlapping aliases' \
-            '^  PASS  msync invalidates its full range[[:space:]]*$' \
+            '^  PASS  msync invalidate keeps every alias mapped' \
+            "^  PASS  msync invalidate gives both aliases the file's new bytes[[:space:]]*\$" \
+            '^  PASS  msync invalidate keeps its full range mapped and reads it[[:space:]]*$' \
+            '^  PASS  msync invalidate refreshes the range in place[[:space:]]*$' \
             '^  PASS  msync reports a failed write-back and stores nothing[[:space:]]*$' \
             '^  PASS  msync stores a page whose earlier write-back failed[[:space:]]*$' \
             '^  PASS  msync reports a short write-back[[:space:]]*$' \
@@ -4454,7 +4456,10 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  msync writes nothing when the size query is interrupted[[:space:]]*$' \
             '^  PASS  msync writes nothing when a shrink cannot be applied[[:space:]]*$' \
             '^  PASS  msync invalidate with no size keeps the mapping[[:space:]]*$' \
-            '^  PASS  msync invalidate with no second size drops nothing[[:space:]]*$' \
+            '^  PASS  msync invalidate fails a read that claims too much[[:space:]]*$' \
+            '^  PASS  msync invalidate waits for a held page write[[:space:]]*$' \
+            '^  PASS  msync invalidate gives up on a held flush[[:space:]]*$' \
+            '^  PASS  msync invalidate keeps a store made during its write-back[[:space:]]*$' \
             '^  PASS  msync writes nothing when a growth loses the size[[:space:]]*$' \
             '^  PASS  munmap writes when the size cannot be asked[[:space:]]*$' \
             '^  PASS  exit writes when the size cannot be asked[[:space:]]*$' \

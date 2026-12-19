@@ -109,6 +109,7 @@ typedef struct root_process_entry {
 #ifdef CONFIG_DEBUG_INJECT
     unsigned privatize_frees;
     unsigned fail_undo_split;
+    unsigned msync_discard; /* PGRP_DEBUG_MSYNC_DISCARD */
 #endif
     struct node_entry *root;              /* roottask namespace root dir */
     struct node_entry *cwd;               /* roottask namespace current dir */

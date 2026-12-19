@@ -45,19 +45,30 @@ The file-backed mapping path also preserves descriptor authority after the
 mapping is established: a read-only shared mapping is tagged read-only, and
 `mprotect()` cannot later add `PROT_WRITE`.
 
-For FD-backed objects, `msync(MS_INVALIDATE)` unmaps the intersection of the
-requested object-offset range and each mapping of that object. A shorter alias
-must not affect the neighboring virtual mapping, and a longer alias that
-contains the requested range must still be unmapped there. A later access to an
-unmapped page is a fault, since nothing maps it again. The `pte-partial` guest
-mode exercises these cases with a shared-object test server. With `MS_SYNC` or
-`MS_ASYNC` it writes back first, so a failure leaves the mappings as they were;
-once that succeeds it unmaps, asks for the size again, writes once more for
-what was stored meanwhile, and drops the pages. If a write of that second
-write-back fails, or its `fstat()`, the range stays unmapped
-and the unwritten pages stay modified. `MS_INVALIDATE` alone writes nothing and
-drops only unmodified pages. When taking the entries fails, `msync()` returns
-the error, drops no page and counts no store for the entries left in place.
+For FD-backed objects, `msync(MS_INVALIDATE)` reads the cached pages of the
+requested object-offset range again from the file, in place, below the file's
+size (asked for first): every mapping of them, this one, a shorter or longer alias and those
+of other processes, keeps its entries and reads the file's bytes after the call.
+With `MS_SYNC` or `MS_ASYNC` it writes back first, and a failure returns before
+any page is read again. A page below the size the call takes that holds a store
+not written (`MS_INVALIDATE` alone writes nothing, a write failed, or the store
+came meanwhile) is left as it is, with the store, for a later write-back; a store
+past that size is zeroed, and a page wholly past it dropped, as a write-back
+drops it, and when the size cannot be taken the call fails as a write-back does, reads
+nothing again and leaves the pages modified. Stores through a `MAP_NOSYNCFILE`
+mapping are not recorded, and the file's bytes go over them. A page whose look
+at the dirty bits fails is left too, and the call fails with that error after
+the other pages (`ENOMEM`, `EBUSY` or `EINVAL` as the look gives it, else
+`EIO`). A read that fails fails the call, and so do waits (for each object's
+lock, the sizes, the `MS_SYNC` flush and the reads of every mapping of the
+range) that together take more than 5 seconds from the start of the call
+(`ETIMEDOUT`). No page write is begun past that time, but one begun is waited
+for, as a write given up could still land later over a newer one. The object's file time is not changed by it, so the next
+`mmap()` after the file changed still reads every page again. The `pte-partial`
+guest mode exercises these cases with a shared-object test server; a debug
+build can have a process's `MS_INVALIDATE` unmap the range and drop the clean
+pages instead (`PGRP_DEBUG_MSYNC_DISCARD`), for the cases that need a mapped
+page to be initialized again.
 
 A page of a shared file mapping counts as modified when a store to it is
 recorded. The entry of a tracked page carries the dirty bit as that record,

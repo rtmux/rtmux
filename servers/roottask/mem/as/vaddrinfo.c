@@ -228,7 +228,8 @@ unsigned as_vaddrinfo(pid_t pid,
             } else if (walk.init_va <= last_init_va && ++backwards > 8) {
                 /* Pages initialized here are made uninitialized again under the
                  * object lock this loop drops between walks (an MS_INVALIDATE
-                 * of another mapping): fail rather than chase.
+                 * of another mapping by a process armed with
+                 * PGRP_DEBUG_MSYNC_DISCARD): fail rather than chase.
                  */
                 walk.args.init = -1;
                 break;

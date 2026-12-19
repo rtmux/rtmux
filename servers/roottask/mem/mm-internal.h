@@ -156,6 +156,7 @@ extern void tymem_free_info(path_object_t *obp,
 
 extern void rdecl memobj_lock(path_object_t *);
 extern int rdecl memobj_cond_lock(path_object_t *);
+extern int rdecl memobj_cond_lock_until(path_object_t *, uint64_t, int *);
 extern void rdecl memobj_unlock(path_object_t *);
 
 /* Whether process pid may name the physical range [start, start + len) in a

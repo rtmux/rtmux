@@ -87,6 +87,11 @@ extern void sticky_range_stat_fail(int err, int after);
 extern void sticky_range_ino(int ino);
 extern void sticky_range_stat_hold(int ms, int skip);
 extern int sticky_range_stat_held(void);
+extern void sticky_range_read_claim(int extra);
+extern void sticky_range_write_hold(int ms);
+extern int sticky_range_write_held(void);
+extern void sticky_range_sync_hold(int ms);
+extern int sticky_range_sync_held(void);
 
 static char ptp_pid[24];
 static pid_t zero_helper_pid;
@@ -217,6 +222,23 @@ static int ptp_mapped(uintptr_t va)
     int rc = ptp_inject("pte-probe", va);
 
     return rc == 0 ? 0 : rc == 3 ? 1 : -1;
+}
+
+/* Have each msync(MS_INVALIDATE) of this process (on) or none (off) unmap its
+ * range and drop the clean pages there, as a fixture that needs a page to be
+ * initialized again does: msync refreshes them in place otherwise.
+ */
+static bool ptp_discard(bool on)
+{
+    return test_jobctl_debug(PGRP_DEBUG_MSYNC_DISCARD, on) == EOK;
+}
+
+/* Drop the clean pages of [p, p + len) and the entries that map them. */
+static bool ptp_discard_range(void *p, size_t len)
+{
+    bool ok = ptp_discard(true) && msync(p, len, MS_INVALIDATE) == 0;
+
+    return ptp_discard(false) && ok;
 }
 
 /* Check that the first and last of n pages from lo are out of the page table;
@@ -464,7 +486,7 @@ static void ptp_offset_zero_failure(void)
         return;
     }
     m = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, fd, file_off);
-    if (m == MAP_FAILED || msync(m, PTP_PAGE, MS_INVALIDATE) != 0) {
+    if (m == MAP_FAILED || !ptp_discard_range(m, PTP_PAGE)) {
         test_fail("mem_offset zero failure fixture",
                   "map or invalidate failed");
         if (m != MAP_FAILED)
@@ -500,19 +522,34 @@ out:
     (void) close(fd);
 }
 
-/* Each alias has a different object range. Invalidating one must only touch
- * the intersection in the other alias, never its neighboring mapping. */
+/* Whether the byte at p is c. */
+static bool ptp_byte_is(const void *p, int c)
+{
+    return *(const volatile unsigned char *) p == (unsigned char) c;
+}
+
+/* Each alias has a different object range. Invalidating one reads the
+ * intersection again in place: every alias, and its neighboring mapping, stays
+ * mapped. The file's bytes change on both sides of each boundary of the range
+ * asked for: the aliases see the new ones inside it only, and the disjoint
+ * alias and the pages beside the range keep the old ones until a call covers
+ * them.
+ */
 static void ptp_msync_alias_ranges(void)
 {
     const size_t page = PTP_PAGE;
-    int fd = sticky_range_start();
-    void *long_map = MAP_FAILED, *slot = MAP_FAILED, *short_map = MAP_FAILED;
-    void *disjoint = MAP_FAILED;
+    const off_t marks[] = {(off_t) page - 1, (off_t) page,
+                           (off_t) (2 * page) - 1, (off_t) (2 * page),
+                           (off_t) (3 * page)};
+    int fd = sticky_range_start(), rw = -1;
+    unsigned char *long_map = MAP_FAILED, *short_map = MAP_FAILED;
+    void *slot = MAP_FAILED, *disjoint = MAP_FAILED;
+    const char b = 'B';
     struct stat st;
-    off_t pa;
-    size_t run;
 
-    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < (off_t) (4 * page))
+    sticky_range_store(); /* all 'A', and writes are kept */
+    if (fd < 0 || (rw = open("/k86-sticky/file", O_RDWR)) < 0 ||
+        fstat(fd, &st) != 0 || st.st_size < (off_t) (4 * page))
         goto fail;
     long_map = mmap(NULL, 3 * page, PROT_READ, MAP_SHARED, fd, 0);
     disjoint = mmap(NULL, page, PROT_READ, MAP_SHARED, fd, (off_t) (3 * page));
@@ -531,41 +568,53 @@ static void ptp_msync_alias_ranges(void)
         ptp_mapped((uintptr_t) short_map) != 1 ||
         ptp_mapped((uintptr_t) disjoint) != 1)
         goto fail;
+    if (!ptp_byte_is(long_map + page - 1, 'A') ||
+        !ptp_byte_is(long_map + 2 * page, 'A') ||
+        !ptp_byte_is(short_map, 'A') || !ptp_byte_is(disjoint, 'A'))
+        goto fail;
+    for (size_t i = 0; i < sizeof marks / sizeof marks[0]; i++) {
+        if (pwrite(rw, &b, 1, marks[i]) != 1)
+            goto fail;
+    }
     if (msync(short_map, page, MS_INVALIDATE) != 0)
         goto fail;
-    check(ptp_mapped((uintptr_t) long_map + page) == 0,
-          "msync invalidates contained alias range",
-          "the overlapping page in the longer alias remains mapped");
-    check(ptp_mapped((uintptr_t) short_map) == 0 &&
-              ptp_mapped((uintptr_t) long_map) == 1 &&
-              ptp_mapped((uintptr_t) long_map + 2 * page) == 1,
+    check(ptp_mapped((uintptr_t) long_map + page) == 1 &&
+              ptp_mapped((uintptr_t) short_map) == 1,
+          "msync invalidate keeps the contained alias range mapped",
+          "an overlapping page was taken out of the page table");
+    check(ptp_byte_is(short_map, 'B') &&
+              ptp_byte_is(short_map + page - 1, 'B') &&
+              ptp_byte_is(long_map + page, 'B') &&
+              ptp_byte_is(long_map + 2 * page - 1, 'B'),
+          "msync invalidate gives both aliases the file's new bytes",
+          "an overlapping alias kept an old byte of the range");
+    check(ptp_mapped((uintptr_t) long_map) == 1 &&
+              ptp_mapped((uintptr_t) long_map + 2 * page) == 1 &&
+              ptp_byte_is(long_map + page - 1, 'A') &&
+              ptp_byte_is(long_map + 2 * page, 'A'),
           "msync leaves nonoverlapping alias pages intact",
-          "an overlapping page remained mapped or an unrelated page was removed");
-    check(ptp_mapped((uintptr_t) disjoint) == 1,
+          "an unrelated page was removed or read again");
+    check(ptp_mapped((uintptr_t) disjoint) == 1 && ptp_byte_is(disjoint, 'A'),
           "msync leaves disjoint alias intact",
           "invalidation crossed the object-range boundary");
-    /* Reinitialize the short alias and remap the long alias before testing
-     * the opposite intersection. A lookup alone need not restore every PTE. */
-    if (mem_offset(short_map, NOFD, page, &pa, &run) != 0 ||
-        mmap(long_map, 3 * page, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) !=
-            long_map)
-        goto fail;
-    if (ptp_mapped((uintptr_t) short_map) != 1 ||
-        ptp_mapped((uintptr_t) long_map + page) != 1)
-        goto fail;
     if (msync(long_map, 3 * page, MS_INVALIDATE) != 0)
         goto fail;
-    check(ptp_mapped((uintptr_t) slot + page) == 1,
+    check(ptp_mapped((uintptr_t) slot + page) == 1 &&
+              ((volatile unsigned char *) slot)[page] == 0x5a,
           "msync leaves adjacent mapping intact",
           "invalidation extended beyond the shorter alias");
-    check(ptp_mapped((uintptr_t) short_map) == 0 &&
-              ptp_mapped((uintptr_t) disjoint) == 1,
-          "msync invalidates only overlapping aliases",
-          "short alias stayed mapped or disjoint alias was invalidated");
-    check(ptp_mapped((uintptr_t) long_map) == 0 &&
-              ptp_mapped((uintptr_t) long_map + page) == 0 &&
-              ptp_mapped((uintptr_t) long_map + 2 * page) == 0,
-          "msync invalidates its full range", "a sync page remained mapped");
+    check(ptp_mapped((uintptr_t) short_map) == 1 &&
+              ptp_mapped((uintptr_t) disjoint) == 1 &&
+              ptp_byte_is(disjoint, 'A'),
+          "msync invalidate keeps every alias mapped",
+          "the short alias or the disjoint one was taken out or read again");
+    check(ptp_mapped((uintptr_t) long_map) == 1 &&
+              ptp_mapped((uintptr_t) long_map + page) == 1 &&
+              ptp_mapped((uintptr_t) long_map + 2 * page) == 1 &&
+              ptp_byte_is(long_map + page - 1, 'B') &&
+              ptp_byte_is(long_map + 2 * page, 'B'),
+          "msync invalidate keeps its full range mapped and reads it",
+          "a page of the range was taken out or kept an old byte");
     goto out;
 fail:
     test_fail("msync alias range fixture", "file, mapping or PTE setup failed");
@@ -576,6 +625,8 @@ out:
         (void) munmap(long_map, 3 * page);
     if (disjoint != MAP_FAILED)
         (void) munmap(disjoint, page);
+    if (rw >= 0)
+        (void) close(rw);
     if (fd >= 0)
         (void) close(fd);
     sticky_range_stop();
@@ -1202,19 +1253,26 @@ out:
     msf_stop(&f);
 }
 
-/* A collection that fails once, at munmap or in an invalidation, counts no page
- * as stored: a page nobody stored to is not written over what another writer
- * has put in the file since, and the store that was made still gets there.
+/* A collection that fails once at munmap, or a look at the bits that fails in
+ * an invalidation, counts no page as stored: a page nobody stored to is not
+ * written over what another writer has put in the file since, and the store
+ * that was made still gets there. The invalidation's failed look is at page 0,
+ * the first it looks at, which is clean and whose file byte has changed: it
+ * keeps its old byte, as no look said it holds no store, while page 3, clean
+ * too, takes the file's new byte, and the call then fails with the look's
+ * ENOMEM. Its store is on page 1, so that page 0 is not passed over only for a
+ * dirty bit.
  */
 static void ptp_failed_collect_invents_nothing(bool invalidate,
                                                const char *name)
 {
     struct msf f;
     void *keep = MAP_FAILED;
+    size_t stored = invalidate ? PTP_PAGE : 0;
     char why[128] = "setup failed";
-    char z = 'Z';
+    char z = 'Z', was = 0, now = 0;
     bool ok = false;
-    int rc;
+    int rc, err;
 
     if (!msf_start(&f) || (keep = mmap(NULL, MSF_LEN, PROT_READ, MAP_SHARED,
                                        f.fd, 0)) == MAP_FAILED) {
@@ -1222,41 +1280,48 @@ static void ptp_failed_collect_invents_nothing(bool invalidate,
         goto out;
     }
     {
-        volatile char touch = (char) (f.map[PTP_PAGE] + f.map[3 * PTP_PAGE]);
+        volatile char touch = (char) (f.map[0] + f.map[PTP_PAGE] +
+                                      f.map[3 * PTP_PAGE]);
 
         (void) touch;
     }
-    f.map[0] = 'm';
+    was = (char) f.map[0];
+    now = was == 'Y' ? 'X' : 'Y';
+    f.map[stored] = 'm';
     if (pwrite(f.fd, &z, 1, 3 * PTP_PAGE) != 1 ||
+        (invalidate && pwrite(f.fd, &now, 1, 0) != 1) ||
         inject_run("fail-msync", "collect", NULL) != 0) {
         test_fail(name, why);
         goto out;
     }
+    errno = 0;
     if (invalidate) {
         rc = msync(f.map, MSF_LEN, MS_INVALIDATE);
-        ok = rc == -1 && errno == ENOMEM;
+        err = errno;
+        ok = rc == -1 && err == ENOMEM; /* the look's error, after the rest */
     } else {
         rc = munmap(f.map, MSF_LEN);
+        err = errno;
         f.map = MAP_FAILED;
         ok = rc == 0;
     }
-    snprintf(why, sizeof why, "the failing call returned %d", rc);
+    snprintf(why, sizeof why, "the failing call returned %d, errno %d", rc,
+             err);
     if (ok && invalidate) {
-        /* Page 3 is clean and the file's byte has changed under it: a new view
-         * has the old one unless the page was dropped.
-         */
-        unsigned char *view = mmap(NULL, MSF_LEN, PROT_READ, MAP_SHARED, f.fd,
-                                   0);
+        volatile unsigned char *m = f.map;
 
-        ok = view != MAP_FAILED && view[3 * PTP_PAGE] == 'A';
+        ok = m[0] == (unsigned char) was && m[PTP_PAGE] == 'm' &&
+             m[3 * PTP_PAGE] == 'Z';
         if (!ok)
-            snprintf(why, sizeof why, "a clean page was dropped");
-        if (view != MAP_FAILED)
-            (void) munmap(view, MSF_LEN);
+            snprintf(why, sizeof why,
+                     "pages 0, 1, 3 hold %d, %d, %d (want %d, %d, %d)", m[0],
+                     m[PTP_PAGE], m[3 * PTP_PAGE], (unsigned char) was, 'm',
+                     'Z');
     }
     ok = ok && inject_run("msync-failed", "collect", NULL) == 0 &&
-         msf_sync_gives(&f, keep, MSF_LEN, 0, 0, 'm', why, sizeof why);
-    if (ok && !msf_file_is(&f, 3 * PTP_PAGE, 1, 'Z')) {
+         msf_sync_gives(&f, keep, MSF_LEN, 0, stored, 'm', why, sizeof why);
+    if (ok && (!msf_file_is(&f, 3 * PTP_PAGE, 1, 'Z') ||
+               (invalidate && !msf_file_is(&f, 0, 1, (unsigned char) now)))) {
         snprintf(why, sizeof why,
                  "a page nobody stored to was written over the file");
         ok = false;
@@ -1714,8 +1779,8 @@ out:
     msf_stop(&f);
 }
 
-/* A store made while msync(MS_INVALIDATE) has written a page and not yet dropped
- * it would be lost: the page is unmapped first.
+/* A store made while msync(MS_INVALIDATE) has written a page and not yet read
+ * it again would be lost if the read went over it: it stays, for the next msync.
  */
 /* A child of the range server's file ends with status 0. */
 static void ptp_msync_child(const char *what, const char *name)
@@ -1902,9 +1967,8 @@ out:
     msf_stop(&f);
 }
 
-/* After msync(MS_INVALIDATE) took the entries of a mapping (a later access
- * through it is a fault: nothing maps it again), a new view of the file reads
- * what was stored and stores again, and the file gets both.
+/* After msync(MS_SYNC | MS_INVALIDATE), a new view of the file reads what was
+ * stored and stores again, and the file gets both.
  */
 static void ptp_access_after_invalidate(void)
 {
@@ -2102,9 +2166,9 @@ out:
     msf_stop(&f);
 }
 
-/* A store made through a mapping that is PROT_NONE when MS_INVALIDATE unmaps it
- * is not lost: the entries are taken with the bits they had, the page stays
- * modified, and a later msync writes it.
+/* A store made through a mapping that is PROT_NONE when MS_INVALIDATE reads the
+ * range again is not lost: its entry keeps the bit, the page is not read again
+ * over it, and a later msync writes it.
  */
 static void ptp_invalidate_prot_none(void)
 {
@@ -2124,6 +2188,58 @@ static void ptp_invalidate_prot_none(void)
          msf_sync_gives(&f, f.map, MSF_LEN, 0, 0, 'n', why, sizeof why);
     check(ok, name, why);
 out:
+    msf_stop(&f);
+}
+
+/* msync(MS_INVALIDATE) reads the range again in place: the file's new bytes
+ * are in the pages, and every mapping of them, this one and another, still
+ * maps them, so an access does not fault. Not accessed where a page is out of
+ * the page table: nothing would map it again.
+ */
+static void ptp_invalidate_refreshes(void)
+{
+    const char *name = "msync invalidate refreshes the range in place";
+    unsigned char *other = MAP_FAILED;
+    struct msf f;
+    char why[128] = "setup failed";
+    char z = 'Z';
+    bool ok = false;
+
+    if (!msf_start(&f) || (other = mmap(NULL, MSF_LEN, PROT_READ, MAP_SHARED,
+                                        f.fd, 0)) == MAP_FAILED) {
+        test_fail(name, "range server or mapping setup failed");
+        goto out;
+    }
+    for (size_t i = 0; i < MSF_LEN; i += PTP_PAGE) {
+        volatile unsigned char touch = (unsigned char) (f.map[i] + other[i]);
+
+        (void) touch;
+    }
+    if (pwrite(f.fd, &z, 1, PTP_PAGE) != 1 ||
+        msync(f.map, MSF_LEN, MS_INVALIDATE) != 0) {
+        snprintf(why, sizeof why, "the write or the msync failed");
+        goto done;
+    }
+    ok = true;
+    for (size_t i = 0; ok && i < MSF_LEN; i += PTP_PAGE) {
+        int a = ptp_mapped((uintptr_t) f.map + i);
+        int b = ptp_mapped((uintptr_t) other + i);
+
+        ok = a == 1 && b == 1;
+        if (!ok)
+            snprintf(why, sizeof why, "page %zu: mapped %d here, %d there",
+                     i / PTP_PAGE, a, b);
+    }
+    if (ok && (f.map[PTP_PAGE] != 'Z' || other[PTP_PAGE] != 'Z')) {
+        snprintf(why, sizeof why, "read %#x here, %#x there", f.map[PTP_PAGE],
+                 other[PTP_PAGE]);
+        ok = false;
+    }
+done:
+    check(ok, name, why);
+out:
+    if (other != MAP_FAILED)
+        (void) munmap(other, MSF_LEN);
     msf_stop(&f);
 }
 
@@ -3402,9 +3518,9 @@ out:
 }
 
 /* msync(MS_SYNC | MS_INVALIDATE) has written the first page when the file grows
- * and a store is made past the size the call was given: the second write-back,
- * of what the unmap took, asks for the size again, and the page is not dropped
- * without its store.
+ * and a store is made past the size the call was given: the page is not read
+ * again over its store, and the next msync, which asks for the size again,
+ * writes it.
  */
 static void ptp_invalidate_store_after_stat(void)
 {
@@ -3441,7 +3557,10 @@ static void ptp_invalidate_store_after_stat(void)
         (void) pthread_join(t, NULL);
     snprintf(why, sizeof why, "held %d, msync %d, the store is not written",
              held, m.rc);
-    check(held && m.rc == 0 && msf_file_is(&f, PTP_PAGE + 5, 1, 's'), name,
+    check(held && m.rc == 0 &&
+              msync(f.map, 2 * PTP_PAGE, MS_SYNC) == 0 &&
+              msf_file_is(&f, PTP_PAGE + 5, 1, 's'),
+          name,
           why);
 out:
     (void) test_window_arm(PGRP_WINDOW_NONE, 0);
@@ -3490,8 +3609,8 @@ out:
 
 /* An mmap asks for the size of a file of 100 bytes, and before the answer
  * arrives the file grows again and a store is made past 100, which with
- * invalidate an msync(MS_INVALIDATE) takes into the page's mark. The old size
- * must not erase the store.
+ * invalidate an msync(MS_INVALIDATE) leaves in its page. The old size must not
+ * erase the store.
  */
 static void ptp_mmap_old_size(bool invalidate, const char *name)
 {
@@ -3737,13 +3856,62 @@ out:
     msf_stop(&f);
 }
 
-/* The size query of the second write-back of msync(MS_INVALIDATE) fails, the
- * one after the entries are taken: a store found with them is not written, and
- * its page is not dropped.
+/* msync(MS_SYNC | MS_INVALIDATE) of one mapping whose file server holds the
+ * answer to its first page write (held_sync false) or to its flush (true). The
+ * limit counts from the start of the call: the write is waited for, as one
+ * given up could still land over a later one, and past the limit nothing more
+ * is asked; the flush is given up at the limit, while still held. Either way
+ * the call fails with ETIMEDOUT and reads nothing again.
+ */
+static void ptp_invalidate_held_write(bool held_sync, const char *name)
+{
+    struct msf f;
+    char why[160] = "setup failed";
+    int rc, err, writes, end, reads, held;
+    uint64_t took;
+
+    if (!msf_start(&f)) {
+        test_fail(name, why);
+        goto out;
+    }
+    f.map[0] = 'h';
+    if (held_sync)
+        sticky_range_sync_hold(8000);
+    else
+        sticky_range_write_hold(6000);
+    reads = sticky_range_reads();
+    took = test_mono_ns();
+    errno = 0;
+    rc = msync(f.map, MSF_LEN, MS_SYNC | MS_INVALIDATE);
+    err = errno;
+    took = (test_mono_ns() - took) / 1000000;
+    held = held_sync ? sticky_range_sync_held() : sticky_range_write_held();
+    sticky_range_sync_hold(0);
+    sticky_range_write_hold(0);
+    reads = sticky_range_reads() - reads;
+    sticky_range_written(&writes, &end);
+    snprintf(why, sizeof why,
+             "msync %d errno %d after %llu ms, held %d, %d writes, %d reads",
+             rc, err, (unsigned long long) took, held, writes, reads);
+    /* The held flush is let go at 8 s, the write at 6 s. */
+    check(rc == -1 && err == ETIMEDOUT && held && writes == 1 && reads == 0 &&
+              (held_sync ? took < 7500 : took >= 5900) && f.map[0] == 'h' &&
+              msf_file_is(&f, 0, 1, 'h'),
+          name, why);
+out:
+    sticky_range_sync_hold(0);
+    sticky_range_write_hold(0);
+    msf_stop(&f);
+}
+
+/* A store made while msync(MS_SYNC | MS_INVALIDATE) writes back, with the
+ * file's server failing every size query after that write-back: the call needs
+ * none (the pages read again are whole), the store is not written by it, and
+ * its page is not read again over it; a later msync writes it.
  */
 static void ptp_invalidate_second_stat_fails(void)
 {
-    const char *name = "msync invalidate with no second size drops nothing";
+    const char *name = "msync invalidate keeps a store made during its write-back";
     struct msf f;
     struct msf_sync m = {.rc = -2, .len = MSF_LEN,
                          .flags = MS_SYNC | MS_INVALIDATE};
@@ -3781,13 +3949,13 @@ static void ptp_invalidate_second_stat_fails(void)
     sticky_range_written(&writes, &end);
     snprintf(why, sizeof why, "held %d, msync %d, %d writes", held, m.rc,
              writes);
-    ok = held && m.rc == -1 && writes == 1;
+    ok = held && m.rc == 0 && writes == 1;
     if (ok) {
         view = mmap(NULL, MSF_LEN, PROT_READ, MAP_SHARED, f.fd, 0);
         ok = view != MAP_FAILED &&
              ((unsigned char *) view)[PTP_PAGE + 5] == 's';
         if (!ok)
-            snprintf(why, sizeof why, "the page with the store was dropped");
+            snprintf(why, sizeof why, "the page with the store was read again");
     }
     ok = ok && msf_sync_gives(&f, keep, MSF_LEN, 0, PTP_PAGE + 5, 's', why,
                               sizeof why);
@@ -4303,6 +4471,37 @@ static bool msf_file_change(const struct msf *f, int c)
                (ssize_t) sizeof bytes;
 }
 
+/* A file server whose read claims more bytes than were asked for: msync
+ * (MS_INVALIDATE) fails with EIO, and the page keeps what it had, not the
+ * file's new bytes with what the server did not give.
+ */
+static void ptp_invalidate_overclaimed(void)
+{
+    const char *name = "msync invalidate fails a read that claims too much";
+    struct msf f;
+    char why[128] = "setup failed";
+    int rc, err;
+
+    if (!msf_start(&f) || !msf_page_reads(&f, 0, 'A') ||
+        !msf_page_reads(&f, 1, 'A') || !msf_file_change(&f, 'N')) {
+        test_fail(name, why);
+        goto out;
+    }
+    sticky_range_read_claim(1);
+    errno = 0;
+    rc = msync(f.map, MSF_LEN, MS_INVALIDATE);
+    err = errno;
+    sticky_range_read_claim(0);
+    snprintf(why, sizeof why, "msync %d errno %d, page 0 %#x, page 1 %#x", rc,
+             err, (unsigned char) f.map[0], (unsigned char) f.map[PTP_PAGE]);
+    check(rc == -1 && err == EIO && msf_page_reads(&f, 0, 'A') &&
+              msf_page_reads(&f, 1, 'A'),
+          name, why);
+out:
+    sticky_range_read_claim(0);
+    msf_stop(&f);
+}
+
 /* One mmap() of the file, undone at once: 0 or its errno. */
 static int msf_remap(const struct msf *f)
 {
@@ -4598,6 +4797,11 @@ static void ptp_msync_failures(void)
     ptp_store_beside_merge(MERGE_PAST_END,
                            "msync keeps a store made as it zeroes past the end");
     ptp_invalidate_stat_fails();
+    ptp_invalidate_overclaimed();
+    ptp_invalidate_held_write(false,
+                              "msync invalidate waits for a held page write");
+    ptp_invalidate_held_write(true,
+                              "msync invalidate gives up on a held flush");
     ptp_invalidate_second_stat_fails();
     ptp_msync_growth_stat_fails();
     ptp_munmap_stat_fails();
@@ -4659,6 +4863,7 @@ static void ptp_msync_failures(void)
                     "msync invalidate that fails keeps the mapping");
     ptp_msync_invalidate_alone();
     ptp_invalidate_prot_none();
+    ptp_invalidate_refreshes();
     ptp_read_into_mapping();
     ptp_short_read_into_mapping();
     ptp_faulted_read_into_mapping();
@@ -4706,8 +4911,8 @@ static void ptp_msync_failures(void)
 }
 
 /* A physical-address query of a page that must be initialized first (here a
- * short file page whose object page msync(MS_INVALIDATE) discarded) reads the
- * page while the address space is write locked, and must then report the frame
+ * short file page whose object page msync(MS_INVALIDATE) discarded, armed by
+ * ptp_discard) reads the page while the address space is write locked, and must then report the frame
  * the mapping shows: the query looks the mapping up and walks it again after
  * the read. A frame is checked by its bytes through a MAP_PHYS mapping of the
  * reported address, against a version byte the file server changes between
@@ -4915,7 +5120,7 @@ static int elf_file_start(size_t size, void **keep)
         sticky_range_size(size);
     if (fd >= 0)
         *keep = mmap(NULL, PTP_PAGE, PROT_READ, MAP_SHARED, fd, 0);
-    if (*keep != MAP_FAILED && msync(*keep, PTP_PAGE, MS_INVALIDATE) == 0)
+    if (*keep != MAP_FAILED && ptp_discard_range(*keep, PTP_PAGE))
         return fd;
     if (*keep != MAP_FAILED)
         (void) munmap(*keep, PTP_PAGE);
@@ -5791,10 +5996,21 @@ static int ptp_offset_reinit(void)
         sticky_range_stop();
         return 1;
     }
+    /* Both the query and the race discard the page they query. */
+    if (!ptp_discard(true)) {
+        test_fail("mem_offset reinitialized frame fixture", "discard refused");
+        (void) munmap(keep, PTP_PAGE);
+        (void) close(fd);
+        sticky_range_stop();
+        return 1;
+    }
     why = vi_invalidated_query(fd, 'B');
     check(!why, "mem_offset reports the reinitialized frame", why ? why : "");
-    if (!ptp_offset_race(fd))
+    if (!ptp_offset_race(fd)) {
+        (void) ptp_discard(false);
         return 0;
+    }
+    (void) ptp_discard(false);
     (void) munmap(keep, PTP_PAGE);
     (void) close(fd);
     sticky_range_stop();

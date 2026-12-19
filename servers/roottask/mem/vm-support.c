@@ -424,13 +424,33 @@ void rdecl memobj_lock(path_object_t *obp)
  */
 int rdecl memobj_cond_lock(path_object_t *obp)
 {
+    int had;
+
+    (void) memobj_cond_lock_until(obp, 0, &had);
+    return had;
+}
+
+/* memobj_cond_lock that waits until end_ns (CLOCK_MONOTONIC) at most, when not
+ * 0: ETIMEDOUT past it, with nothing held, else EOK and *had set as
+ * memobj_cond_lock returns.
+ */
+int rdecl memobj_cond_lock_until(path_object_t *obp, uint64_t end_ns, int *had)
+{
     struct proc_mux_lock **ml = &obp->mem.mm.mux;
 
-    if (proc_mux_haslock(ml, 0))
-        return 1;
+    *had = proc_mux_haslock(ml, 0);
+    if (*had)
+        return EOK;
     path_object_clone(obp);
-    proc_mux_lock(ml);
-    return 0;
+    if (!end_ns) {
+        proc_mux_lock(ml);
+        return EOK;
+    }
+    if (proc_mux_lock_until(ml, end_ns) != EOK) {
+        path_object_done(obp);
+        return ETIMEDOUT;
+    }
+    return EOK;
 }
 
 

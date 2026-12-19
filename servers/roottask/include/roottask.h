@@ -35,6 +35,7 @@ void *proc_object_alloc(soul_t *soulp);
 void proc_object_free(soul_t *soulp, void *ptr);
 int proc_status(ioserv_context_t *ctp, int status);
 int rdecl proc_mux_lock(struct proc_mux_lock **mp);
+int rdecl proc_mux_lock_until(struct proc_mux_lock **mp, uint64_t end_ns);
 int rdecl proc_mux_unlock(struct proc_mux_lock **mp);
 int rdecl proc_mux_haslock(struct proc_mux_lock **mp, unsigned owner);
 
@@ -120,6 +121,7 @@ ssize_t proc_read_wait_ex(int fd,
                           bool *local_expired);
 struct stat;
 int proc_fstat_wait(int fd, struct stat *sbuf, uint64_t wait_ns);
+int proc_fdatasync_wait(int fd, uint64_t wait_ns);
 ssize_t proc_readv(int fd,
                    const iov_t *iov,
                    int niov,

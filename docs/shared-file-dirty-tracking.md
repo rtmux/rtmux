@@ -102,10 +102,10 @@ created with `PTE_D` clear:
   loses the store, which is as if the store had come after the unmap, a store
   racing an unmap, of which no outcome is defined. For `msync(MS_INVALIDATE)`
   the same race has a visible result: `read()` succeeds, the invalidation finds
-  the bit clear and drops the page, and the bytes are gone with no error. It is
-  the same window (a few instructions between the copy and the mark) and a
-  program that reads into a range it invalidates has no defined result either;
-  the page is not freed under the copy. A caller that holds `as_slock` (the
+  the bit clear and reads the file's bytes over the page, and the bytes are gone
+  with no error. It is the same window (a few instructions between the copy and
+  the mark) and a program that reads into a range it invalidates has no defined
+  result either; the page is not freed under the copy. A caller that holds `as_slock` (the
   robust hand-off) calls the variant that does not take it.
 * The robust-mutex hand-off writes a lock word through the direct map when the
   holder dies (`kernel/sync/wait.c`). It marks that word's page the same way.
@@ -154,12 +154,11 @@ more than one call's 64 pages, under the same `as_slock` hold a `PROT` of that
 range takes.
 
 `PTE_OP_UNMAP` with `PTE_OP_TRACK` takes the bit from each tracked entry with
-an atomic exchange as it removes the entry, so the unmap that
-`msync(MS_INVALIDATE)` needs loses no store made before it and refuses every
-store after. `munmap()` and exit do the same to the mapping's own entries,
-before the write-back, which may wait on the file's server for long: a store by
-another thread after that faults, and none sets a bit that the unmap that
-follows would discard. A mapping that cannot have had a store, one of a file
+an atomic exchange as it removes the entry, so `munmap()` and exit lose no
+store made before the unmap and refuse every store after. They do so to the
+mapping's own entries before the write-back, which may wait on the file's
+server for long: a store by another thread after that faults, and none sets a
+bit that the unmap that follows would discard. A mapping that cannot have had a store, one of a file
 opened read-only (the loader's aside), is not collected at all: every process
 unmaps its program's text and libraries at exit.
 
@@ -225,27 +224,47 @@ the first error is returned (`msync()`) or logged (`munmap()` and exit, which
 unmap anyway). The page and its flag outlive the mapping in the object for as
 long as the object lives; any later write-back through any mapping writes it.
 
-`MS_INVALIDATE` writes the range back (with `MS_SYNC` or `MS_ASYNC`) while the
-mappings are still there, and returns its error with them intact; then unmaps
-every mapping of the range, whatever its protection (a `PROT_NONE` mapping has
-entries too) and in the same step takes the bits of the entries, asks for the
-size again (the stores that step found may be newer than the first answer; one
-more `fstat()` per such call), writes once more what that found, and drops the
-cached pages that are not `MODIFIED`. If the
-first stat fails nothing is written and the mappings stay; if the second does,
-the entries are gone already, as when a write of the second write-back fails,
-and nothing more is written and no page is dropped. A
-page with a store that did not reach the file is not dropped: nothing a process
-stored below the end of the file is thrown away because someone asked for the
-cache to go. Stores through a `MAP_NOSYNCFILE` mapping are the exception: they
-are not recorded, so an invalidation drops them with their page, and a reload
-puts the bytes of the file over them. A
-store past a size the write-back asked for and got is not part of
-the file and goes with its page, as in any write-back (below); after a failed
-question the page stays `MODIFIED`. If the step
-that removes the entries fails, `msync()` returns its error, the entries it did
-not remove stay with their bits, nothing is counted as stored for them, and no
-page is dropped.
+`MS_INVALIDATE` writes the range back (with `MS_SYNC` or `MS_ASYNC`) and returns
+its error with the mappings as they were; then (asking for the file's size
+first when no write-back has, one `fstat()`, and failing as a write-back does
+without it) it reads the cached pages of the range below that size again from
+the file, in place, as an `mmap()` does after the file has changed (below): no entry is taken and no page freed,
+so this mapping and every other one of the range, in this process or another,
+reads the file's bytes after the call without a fault. A page with a store that
+did not reach the file is left as it is, a `MODIFIED` page or one whose entries
+have a dirty bit (`MS_INVALIDATE` alone writes nothing, a write failed, or the
+store came after the write-back): nothing a process stored below the end of the
+file is thrown away because someone asked for the cache to go, and a later
+write-back takes it. A store that lands between the look and the change of the
+page stays too (`kernel_page_merge`), unless it stores the byte that was read,
+which the merge cannot tell from no store: the file's byte goes over it. Stores through a `MAP_NOSYNCFILE` mapping
+are the exception: they are not recorded, so the file's bytes go over them, as
+a reload would. A page whose look at the dirty bits fails is left as it is too,
+and the call goes on with the other pages and then fails with that error
+(`ENOMEM`, as when a write-back's collection fails; one outside `ENOMEM`,
+`EBUSY` and `EINVAL` reads as `EIO`). A page the file no longer reaches is left
+with what it holds (a file that shrinks while the call reads ends it there,
+after the part of a page it still has is read again, with the size a stat
+gives, at most 3 times before the call fails with `EIO`; the next call that
+asks for the size takes the rest), and a read that fails fails the call with
+the pages before it read again. The waits for every mapping of the range (its
+object's lock, the size each write-back asks for and its sync), the size the
+invalidation asks for and its reads have 5 seconds in all, from the start of
+the call, before the first object lock: each such wait ends by then, and past
+it the call issues no more I/O, and the mappings left are not written back
+either. A page write is the exception: none is begun past that time, but one
+begun is waited for, as one given up (without its server being told) could
+still land after a later write of the page and put its older bytes back. A read
+the file ends before is the only failed read that asks for the size; a
+server's error fails the call. The first error of the call is what it returns,
+so `ETIMEDOUT` only when none came before; within a write-back a failed
+collection's error comes first, then a write's, then that of a growth that
+could not be read in (the pages below the size are written all the same). The
+object's file time is left alone, since it says when every page was last read
+and the range may not cover them: the next `mmap()` after the file changed
+reads them all again. A debug build can have a process's `MS_INVALIDATE` unmap
+the range and drop its clean pages instead (`PGRP_DEBUG_MSYNC_DISCARD`), so
+that the cases of a mapped page initialized again can get one.
 
 ## The file changing under the mappings
 
@@ -358,14 +377,18 @@ cases a shrink keeps (below). Taking a new size is one function:
   again. With mappings of the object there, that happens in place (`refresh` in
   `msync.c`): the cached pages below the size are read one at a time, each
   asked for in one message (a short answer is asked again for the rest) and with
-  the 5 seconds a page of a growth has (all of them under the object lock, however many there are), and each goes in with the merge a growth
+  the 5 seconds a page of a growth has (all of them under the object lock,
+  however many there are: one limit for them all would have a call that fails
+  start again from the first page, and a large file on a slow server never read
+  again), and each goes in with the merge a growth
   uses (above), so no entry is removed, no page is freed, and a thread that
   loads from one meanwhile reads the old bytes or the new ones, in any mix of
   8-byte words, as from a file that is being written. A page that holds a store
   (or may: a look that failed, or stores that do not let the change finish) is
   passed over, and a store made as its page changes stays. A file that has
-  become shorter than its pages meanwhile ends the reading there, and the next
-  call that asks for its size takes that. The object takes
+  become shorter than its pages meanwhile ends the reading there, after the
+  part of a page it still has, and the next call that asks for its size takes
+  that. The object takes
   the file's new time only once every page was read: after a page was passed
   over, or a read failed, the next `mmap()` reads the file again. Any other read
   that fails or comes too late fails the `mmap()` with its error and leaves the

@@ -9,6 +9,8 @@
 #include <sys/mman.h>
 #include <sys/storage.h>
 #include "root-process.h"
+#include <sys/rtmux-core.h>
+#include <time.h>
 
 struct proc_mux_lock {
     struct proc_mux_lock *next;
@@ -26,15 +28,20 @@ static struct proc_mux_lock fallback_lock = {
         },
 };
 
+static void rdecl drop_requestor(struct proc_mux_lock **lpp,
+                                 struct proc_mux_lock *lp);
+
 /* Acquire a recursive proc-mux lock, allocating one if *lpp is NULL.
  *
  * Pulls a lock structure from the free list, or allocates a fresh recursive
  * mutex, falling back to a shared singleton when allocation fails. Must be
  * called with mux_mutex held; it is released here. Parameters:
- *   lpp : address of the lock pointer to acquire (set on allocation)
- * Return value: EOK once the lock is held.
+ *   lpp    : address of the lock pointer to acquire (set on allocation)
+ *   end_ns : if not 0, the CLOCK_MONOTONIC time by which the lock is held,
+ *            or the call fails with ETIMEDOUT and holds nothing
+ * Return value: EOK once the lock is held, or ETIMEDOUT.
  */
-static int rdecl acquire_lock(struct proc_mux_lock **lpp)
+static int rdecl acquire_lock(struct proc_mux_lock **lpp, uint64_t end_ns)
 {
     struct proc_mux_lock *lp;
     int rc;
@@ -83,6 +90,28 @@ fallback:
     *lpp = lp;
     lp->requestors++;
     pthread_mutex_unlock(&mux_mutex);
+    if (end_ns) {
+        rc = pthread_mutex_trylock(&lp->mux);
+        if (rc == EBUSY) {
+            /* Armed for the lock's wait alone, and cleared after: a lock taken
+             * without blocking does not end it.
+             */
+            uint64_t until = end_ns;
+
+            rc = __timer_timeout_r(CLOCK_MONOTONIC,
+                                   TIMER_ABSTIME | RTMUX_TIMEOUT_MUTEX, NULL,
+                                   &until, NULL);
+            rc = rc < 0 ? -rc : pthread_mutex_lock(&lp->mux);
+            (void) __timer_timeout_r(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+        }
+        if (rc == ETIMEDOUT) {
+            drop_requestor(lpp, lp);
+            return ETIMEDOUT;
+        }
+        if (rc != EOK)
+            crash();
+        return EOK;
+    }
 #ifdef NDEBUG
     pthread_mutex_lock(&lp->mux);
 #else
@@ -128,6 +157,15 @@ static void rdecl release_lock(struct proc_mux_lock **lpp)
         crash();
     }
 #endif
+    drop_requestor(lpp, lp);
+}
+
+/* One requestor of lp, *lpp, is done with it: the last returns it to the free
+ * list (the shared fallback lock is never recycled).
+ */
+static void rdecl drop_requestor(struct proc_mux_lock **lpp,
+                                 struct proc_mux_lock *lp)
+{
     pthread_mutex_lock(&mux_mutex);
     lp->requestors--;
     if (lp->requestors == 0 && lp != &fallback_lock) {
@@ -189,7 +227,7 @@ process_t *root_proc_lock(pid_t pid)
          * process_t cannot be dereferenced from U-mode roottask (heap is
          * PTE_U=0).
          */
-        r = acquire_lock(&tmp->lock);
+        r = acquire_lock(&tmp->lock, 0);
 
         /* Can say the query is done here because we've acquired the process
          * lock and that will keep process teardown from releasing the process_t
@@ -365,7 +403,18 @@ process_t *root_proc_lock_parent(pid_t child_pid, pid_t *parent_pid_out)
 int rdecl proc_mux_lock(struct proc_mux_lock **mp)
 {
     pthread_mutex_lock(&mux_mutex);
-    return acquire_lock(mp);
+    return acquire_lock(mp, 0);
+}
+
+/* proc_mux_lock that waits until end_ns (CLOCK_MONOTONIC) at most, which is not
+ * 0.
+ *
+ * Return value: EOK with the lock held, or ETIMEDOUT without it.
+ */
+int rdecl proc_mux_lock_until(struct proc_mux_lock **mp, uint64_t end_ns)
+{
+    pthread_mutex_lock(&mux_mutex);
+    return acquire_lock(mp, end_ns);
 }
 
 /* Release a proc-mux lock acquired with proc_mux_lock. Parameters:

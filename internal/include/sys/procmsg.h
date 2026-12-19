@@ -668,6 +668,11 @@ enum {
 #define PGRP_MSYNC_FAIL_COLLECT_ALL 5
 /* and for the look at the bits that the last unmap takes after that */
 #define PGRP_MSYNC_FAIL_COLLECT_LOST 6
+/* Not a window: with arg2 1, each msync(MS_INVALIDATE) of the caller, until it
+ * sends 0, unmaps every mapping of its range and drops the clean cached pages
+ * there, so that the next access has to initialize them again.
+ */
+#define PGRP_DEBUG_MSYNC_DISCARD 18
 #define PGRP_WRITE_FAIL_RESERVE 1 /* its buffer, ENOMEM */
 #define PGRP_WRITE_FAIL_COPY 2    /* its copy from the client, EFAULT */
 #define PGRP_WRITE_FAIL_DEST 3    /* its destination mapping, ENOMEM */
