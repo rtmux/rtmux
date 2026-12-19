@@ -116,16 +116,19 @@ int kdecl ksys_clock_time(thread_t *act, struct kcall_args_clock_time *kap)
 
         systime_t *qtp = qtimeptr;
 
-        /* clock_slock guards qtp->adjust and nsec_tod_adjust. */
+        /* clock_slock guards qtp->adjust and nsec_tod_adjust. The offset is
+         * taken against the counter snap_time reads, not qtp->nsec, which
+         * stands still while the boot hart sleeps tickless.
+         */
         INTR_LOCK(&clock_slock);
         memset(&qtp->adjust, 0, sizeof(qtp->adjust));
 
-        qtp->nsec_tod_adjust = new - qtp->nsec;
+        qtp->nsec_tod_adjust = new - arch_timer_now_ns(qtp);
 
         INTR_UNLOCK(&clock_slock);
 
-        /* The TOD step staled every TOD timer's monotonic deadline. */
-        timer_deadline_invalidate();
+        /* The TOD step moved every TOD timer's monotonic deadline. */
+        timer_deadline_refresh();
     }
     return ENOERROR;
 }

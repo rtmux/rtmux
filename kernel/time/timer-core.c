@@ -214,17 +214,6 @@ void rdecl timer_next_deadline(uint64_t *nexttime)
         atomic_load_explicit(&cached_next_deadline, memory_order_relaxed);
 }
 
-/* Drop the cached earliest deadline to "none" where it cannot be recomputed
- * safely (a TOD step shifts every TOD timer's monotonic deadline). The rearm
- * path never programs beyond nsec_inc, so the boot CPU still wakes within one
- * tick and rebuilds the cache.
- */
-void rdecl timer_deadline_invalidate(void)
-{
-    atomic_store_explicit(&cached_next_deadline, ~(uint64_t) 0,
-                          memory_order_relaxed);
-}
-
 /* Per-CPU fired-but-undelivered buffer: timer_fire records fires here and
  * timer_expiry delivers them after releasing the wheel lock (see the
  * interlocking note at the top). Bounded by the 50-fire cap per timer_expiry;
@@ -458,7 +447,7 @@ static void timer_rearm(ktimer_t *tip, enum fire_source src)
     if (interval < qtp->nsec_inc) {
         interval = qtp->nsec_inc;
     }
-    tip->itime.nsec += interval;
+    tip->itime.nsec = timer_rel_deadline(tip->itime.nsec, interval);
 
     /* Still behind after one interval. CLOCK_SOFTTIME resyncs to now. Every
      * other clock keeps its missed periods, fired back to back from the current
@@ -472,7 +461,7 @@ static void timer_rearm(ktimer_t *tip, enum fire_source src)
 
         snap_time(&tod, tip->flags & RTMUX_TI_TOD_BASED);
         if (tip->itime.nsec < tod) {
-            tip->itime.nsec = tod + interval;
+            tip->itime.nsec = timer_rel_deadline(tod, interval);
         }
     } else {
         uint64_t now = timer_wheel_now(tip);
@@ -759,11 +748,11 @@ static void timer_left(unsigned flags,
 
     left->interval_nsec = itime->interval_nsec;
 
+    /* Compare, not a signed difference: a deadline over 2^63 ns ahead (a huge
+     * relative time saturates at UINT64_MAX) is not past.
+     */
     snap_time(&curtime, flags & RTMUX_TI_TOD_BASED);
-    left->nsec = itime->nsec - curtime;
-    if ((int64_t) left->nsec < 0) {
-        left->nsec = 0;
-    }
+    left->nsec = itime->nsec > curtime ? itime->nsec - curtime : 0;
 }
 
 /* 1 if firetime has passed; a relative wait of 0 counts as past. */
@@ -1091,6 +1080,19 @@ void rdecl timer_free(process_t *prp, ktimer_t *tip)
         object_unreserve(&notification_souls);
     }
     object_free(prp, &timer_souls, tip);
+}
+
+/* Rebuild the cached earliest deadline after a TOD step, which moves every TOD
+ * timer's monotonic deadline, and have the boot CPU reprogram for it. Only a
+ * fire or the earliest timer's removal rebuilds it otherwise, and an idle boot
+ * CPU sleeps to it (up to the idle cap), so a stale value delays every timer.
+ */
+void rdecl timer_deadline_refresh(void)
+{
+    WHEEL_LOCK();
+    timer_recompute_deadline();
+    WHEEL_UNLOCK();
+    timer_kick_boot_clock();
 }
 
 /* Fault/preempt handler for timer_next: releases the wheel lock. */
