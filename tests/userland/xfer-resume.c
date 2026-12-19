@@ -108,7 +108,7 @@ int test_xfer_resume(void)
      * Wait until it is send-blocked: a fixed pause let a sender that a loaded
      * host started late find the receiver waiting and copy the other way.
      */
-    if (!wait_thread_state(ts, STATE_SEND)) {
+    if (!test_thread_blocked(ts, STATE_SEND)) {
         test_fail(name, "fixture: the sender never queued");
         return 0;
     }

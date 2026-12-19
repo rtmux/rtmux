@@ -82,7 +82,7 @@
 #include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
 
-#include "test.h"
+#include "test-util.h"
 
 #define KILL_BUSY_BYTES (2UL * 1024 * 1024)
 #define KILL_BUSY_ROUNDS 6
@@ -170,15 +170,7 @@ static const long kb_delay_ms[KILL_BUSY_ROUNDS] = {20, 37, 54, 200, 300, 400};
  */
 int kb_reap(pid_t pid, int *status, uint64_t limit_ns)
 {
-    uint64_t t0 = test_mono_ns();
-
-    for (;;) {
-        if (waitpid(pid, status, WNOHANG) == pid)
-            return 1;
-        if (test_mono_ns() - t0 > limit_ns)
-            return 0;
-        sleep_ms(2);
-    }
+    return test_waitpid_ms(pid, status, (int) (limit_ns / 1000000ULL));
 }
 
 static _Atomic int kb_stop;
@@ -974,14 +966,7 @@ int kill_peer_map_child(const char *pid_arg, const char *how)
 /* Read one byte from fd, which is non-blocking, for at most limit_ns. */
 static int kb_read_byte(int fd, char *c, uint64_t limit_ns)
 {
-    uint64_t t0 = test_mono_ns();
-
-    while (read(fd, c, 1) != 1) {
-        if (errno != EAGAIN || test_mono_ns() - t0 > limit_ns)
-            return 0;
-        sleep_ms(2);
-    }
-    return 1;
+    return test_read_full(fd, c, 1, (int) (limit_ns / 1000000ULL));
 }
 
 /* Spawn child argv with its fd 4 the write end of a new non-blocking pipe,
@@ -2145,27 +2130,22 @@ int kill_map_child(void)
  */
 static int kb_first_thread_state(pid_t pid)
 {
-    char path[32];
-    procfs_status st = {.tid = 1};
-    int fd, rc, state;
+    procfs_status st;
+    int fd = test_proc_open(pid), rc;
 
-    snprintf(path, sizeof path, "/proc/%d", (int) pid);
-    if ((fd = open(path, O_RDONLY)) < 0)
+    if (fd < 0)
         return errno == ENOENT || errno == ESRCH ? -1 : -1 - errno;
-    rc = devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL);
-    state = rc == ESRCH ? -1 : rc != EOK ? -1 - rc : st.tid == 1 ? st.state : -1;
+    rc = test_tid_status(fd, 1, &st);
     (void) close(fd);
-    return state;
+    return rc == EOK ? st.state : rc == ESRCH ? -1 : -1 - rc;
 }
 
 /* Whether /proc/<pid> is gone: its lookup fails with ENOENT or ESRCH. */
 bool kb_process_gone(pid_t pid)
 {
-    char path[32];
     int fd;
 
-    snprintf(path, sizeof path, "/proc/%d", (int) pid);
-    if ((fd = open(path, O_RDONLY)) >= 0) {
+    if ((fd = test_proc_open(pid)) >= 0) {
         (void) close(fd);
         return false;
     }

@@ -50,8 +50,6 @@ void test_stdio_exit(void);
 int stdio_exit_child(const char *what);
 void test_cputime(void);
 void test_rlimit_cpu_kill_stall(void);
-/* Wait (up to 3 s) until thread tid is in state (a STATE_* of sys/states.h). */
-bool wait_thread_state(pthread_t tid, int state);
 void test_nanosleep_1ns_storm(void);
 int rlimit_cpu_child(void);
 int stack_guard_child(int worker, int quiet);
@@ -125,6 +123,13 @@ int stall_watch_go(struct stall_watch *);
 void stall_watch_release(struct stall_watch *);
 void stall_watch_finish(struct stall_watch *);
 int stall_watch_entered(struct stall_watch *);
+/* Asked of a watcher once its site is entered and before its release, so that
+ * nothing spawns while the hart is held: clear the grace-period wait counts
+ * (INJECT_OP_RCU_STALL_WAITS), or wait, up to INJECT_SPIN_MAX_MS, until one
+ * such wait has found the held hart. True when the watcher did.
+ */
+bool stall_watch_rcu_reset(struct stall_watch *);
+bool stall_watch_rcu_waited(struct stall_watch *);
 /* A pid no process has: a stall armed for it disarms the site. */
 #define INJECT_PID_NONE "2147483647"
 int inject_run(const char *a1, const char *a2, const char *a3);
@@ -148,6 +153,9 @@ bool inject_serve_release_ended(struct inject_serve *,
                                 const char *site,
                                 unsigned ms);
 void inject_serve_stop(struct inject_serve *);
+/* Wait (up to 3 s) until thread tid of this process is in state (a STATE_*
+ * of sys/states.h).
+ */
 int test_thread_blocked(pthread_t tid, int state);
 bool test_child_blocked(pid_t pid, int state, int ms);
 /* Whether thread tid of this process has sent a request on coid and waits for
@@ -164,6 +172,12 @@ pid_t test_waitpid(pid_t pid, int *status);
  * once it was reaped; false on timeout or another error, the child left as is.
  */
 bool test_waitpid_ms(pid_t pid, int *status, int ms);
+/* SIGKILL pid, then test_waitpid_ms. */
+bool test_kill_reap_ms(pid_t pid, int *status, int ms);
+/* Read len bytes from fd, each read given timeout_ms to become ready (0: one
+ * look): true once all came, false on a timeout, end of file or an error.
+ */
+bool test_read_full(int fd, void *buf, size_t len, int timeout_ms);
 /* Milliseconds since start (CLOCK_MONOTONIC). */
 long ms_since(const struct timespec *start);
 /* Arm a roottask debug window (_PROC_JOBCTL_DEBUG, CONFIG_DEBUG_INJECT): where

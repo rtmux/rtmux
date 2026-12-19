@@ -365,13 +365,6 @@ static void kill_sem_drop(const char *tag, int idx)
     (void) sem_unlink(name);
 }
 
-static void nap(void)
-{
-    struct timespec ts = {.tv_nsec = 10000000L};
-
-    (void) nanosleep(&ts, NULL);
-}
-
 static pid_t kill_spawn(int idx, int uid, int pgid);
 
 /* Victim: --kill-child idx uid pgid. pgid < 0 keeps the inherited group, 0
@@ -420,7 +413,7 @@ static int kill_victim(int idx, uid_t uid, pid_t pgid)
             (void) kill(0, SIGUSR2);
         if (sem_trywait(stop) == 0)
             break;
-        nap();
+        sleep_ms(10);
     }
     if (pgid == -2) {
         /* The members must each have run two SIGUSR1 and one SIGUSR2 too. */
@@ -625,7 +618,7 @@ static pid_t jc_wait(pid_t pid, int *st, int opts, int ms)
             r = 0; /* an interrupted poll spends its turn of the budget */
         if (r != 0)
             return r;
-        nap();
+        sleep_ms(10);
     }
     return 0;
 }
@@ -677,7 +670,7 @@ static int jc_spin(const char *mode)
         (void) sem_post(tick);
         if (sem_trywait(stop) == 0)
             break;
-        nap();
+        sleep_ms(10);
     }
     return 10 * (int) jc_cont + (int) jc_tstp;
 }
@@ -691,7 +684,7 @@ static int jc_tty_open(void)
 static int jc_await_cont(void)
 {
     for (int n = 0; n < JC_WAIT_MS / 10 && !jc_cont; n++)
-        nap();
+        sleep_ms(10);
     return jc_cont ? 0 : 1;
 }
 
@@ -921,8 +914,8 @@ static void test_jobctl_stop(const char *mode, const char *name, int signo)
         test_fail(name, "tick semaphore");
         goto out;
     }
-    nap();
-    nap();
+    sleep_ms(10);
+    sleep_ms(10);
     check(jc_ticks(tick) > 0, "jobctl child runs", "the child must tick");
 
     check(kill(pid, signo) == 0, "jobctl stop signal", "kill must succeed");
@@ -940,7 +933,7 @@ static void test_jobctl_stop(const char *mode, const char *name, int signo)
           name, "waitpid(WUNTRACED) must report the stop signal");
     (void) jc_ticks(tick);
     for (int i = 0; i < 10; i++)
-        nap();
+        sleep_ms(10);
     ticks = jc_ticks(tick);
     check(ticks == 0, "jobctl stopped child runs nothing",
           "a stopped process must not execute");
@@ -953,7 +946,7 @@ static void test_jobctl_stop(const char *mode, const char *name, int signo)
           "jobctl continue reported",
           "waitpid(WCONTINUED) must report the continue");
     for (int i = 0; i < 20 && !(ticks = jc_ticks(tick)); i++)
-        nap();
+        sleep_ms(10);
     check(ticks > 0, "jobctl continued child runs again",
           "a continued process must execute");
 
@@ -1268,7 +1261,7 @@ static void test_jobctl_authority(void)
     /* None of that may have stopped the child. */
     (void) jc_ticks(tick);
     for (int i = 0; i < 5; i++)
-        nap();
+        sleep_ms(10);
     ticks = jc_ticks(tick);
     check(ticks > 0 && jc_wait(pid, &st, WUNTRACED, 50) == 0,
           "jobctl refused requests left the child running",
@@ -1400,7 +1393,7 @@ static int si_install(void)
 static void si_wait(int hits)
 {
     for (int i = 0; i < 500 && si_hits < hits; i++)
-        nap();
+        sleep_ms(10);
 }
 
 /* Child fixtures. --kill-sigsender pid: signal pid once and exit.
@@ -1639,7 +1632,7 @@ static int eintr_wait_done(int ms)
 {
     for (int i = 0; i < ms / 10 && !__atomic_load_n(&ej.done, __ATOMIC_ACQUIRE);
          i++)
-        nap();
+        sleep_ms(10);
     return __atomic_load_n(&ej.done, __ATOMIC_ACQUIRE);
 }
 
@@ -1683,7 +1676,7 @@ static pthread_t eintr_start(int kind)
     if (pthread_create(&t, NULL, eintr_worker, NULL) != 0)
         return 0;
     for (int i = 0; i < 100 && !ej.started; i++)
-        nap();
+        sleep_ms(10);
     if (!test_thread_blocked(t, eintr_state(kind)))
         printf("eintr fixture: worker of kind %d not seen blocked in state %d\n",
                kind, eintr_state(kind));
@@ -1829,7 +1822,7 @@ static void test_restart_read(void)
     t = eintr_start(EK_READ);
     (void) kill(getpid(), SIGUSR1);
     for (int i = 0; i < 20 && eintr_hits == 0; i++)
-        nap();
+        sleep_ms(10);
     check(eintr_hits == 1 && !ej.done,
           "restart_read: SA_RESTART handler ran and read() kept blocking",
           "read() returned early");
@@ -1858,7 +1851,7 @@ static void test_eintr_masked_thread(void)
     t = eintr_start(EK_READ);
     (void) kill(getpid(), SIGUSR1);
     for (int i = 0; i < 10; i++)
-        nap();
+        sleep_ms(10);
     check(!ej.done && eintr_hits == 0,
           "eintr_masked_thread: a blocked signal does not interrupt the waiter",
           "waiter was interrupted while the signal was blocked");
@@ -1895,7 +1888,7 @@ static int one_wait_done(int i)
 {
     for (int n = 0;
          n < 200 && !__atomic_load_n(&one_done[i], __ATOMIC_ACQUIRE); n++)
-        nap();
+        sleep_ms(10);
     return __atomic_load_n(&one_done[i], __ATOMIC_ACQUIRE);
 }
 
@@ -1944,7 +1937,7 @@ static int eintr_one_child(int report_fd)
         for (int n = 0;
              n < 200 && !__atomic_load_n(&one_entered[i], __ATOMIC_ACQUIRE);
              n++)
-            nap();
+            sleep_ms(10);
         /* After the marker the worker's only request is read's registered
          * _IO_READ. The empty pipe holds that reply until signal or cleanup.
          */
@@ -2297,7 +2290,7 @@ static int eintr_remote_child(void)
         return 104;
     (void) sem_post(ready);
 
-    /* Spin, not nap(): a sleeping main thread would itself be a registered
+    /* Spin, not sleep_ms(): a sleeping main thread would itself be a registered
      * waiter with a lower tid than the reader, and take the interrupt.
      */
     for (int i = 0; i < 5000000 && !__atomic_load_n(&ej.done, __ATOMIC_ACQUIRE);
@@ -2322,7 +2315,7 @@ static void test_eintr_remote(void)
         kill_sem_drop("eready", 0);
         return;
     }
-    nap();
+    sleep_ms(10);
     (void) kill(child, SIGUSR1);
     (void) waitpid(child, &status, 0);
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
@@ -2372,7 +2365,7 @@ static void test_eintr_ctl_negative(void)
     pthread_mutex_lock(&m);
     pthread_create(&t, NULL, eintr_mutex_waiter, &m);
     for (int i = 0; i < 10; i++)
-        nap();
+        sleep_ms(10);
     errno = 0;
     check(thread_ctl(RTMUX_TCTL_INTERRUPT, (void *) (long) t) == -1 &&
               errno == EAGAIN && !ej.done,
@@ -2441,7 +2434,7 @@ static void test_eintr_cancel_purge(void)
     ej.started = 0;
     pthread_create(&a, NULL, eintr_worker, NULL);
     for (int i = 0; i < 10; i++)
-        nap();
+        sleep_ms(10);
     (void) pthread_cancel(a);
     pthread_join(a, NULL);
     check(!ej.done, "eintr_cancel_purge: cancelled reader never returned",

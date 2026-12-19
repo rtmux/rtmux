@@ -561,7 +561,7 @@ static void test_reply_depth_bound(void)
         for (int t = 0; t < POLL_MS && atomic_load(&k.idx) <= i; t++)
             sleep_ms(1);
         /* In its receive, so the chain's sends find it there. */
-        if (!wait_thread_state(k.tid[i], STATE_RECEIVE)) {
+        if (!test_thread_blocked(k.tid[i], STATE_RECEIVE)) {
             in_receive = false;
             break;
         }
@@ -1801,13 +1801,14 @@ int mutex_handoff_loan(void)
     }
     /* W has left its own walk and queued: it must not eat the stall. Its loan
      * shows the walk reached H, not that W is done; a fixed pause alone let a
-     * W that a loaded host held off take the stall meant for B.
+     * W that a loaded host held off take the stall meant for B. The kernel
+     * stamps STATE_MUTEX only as W blocks, after the propagated site, so W
+     * seen blocked has passed the site and no pause is needed after it.
      */
-    if (!wait_thread_state(w, STATE_MUTEX)) {
+    if (!test_thread_blocked(w, STATE_MUTEX)) {
         test_fail("mutex_handoff_loan fixture", "waiter did not block");
         goto out;
     }
-    sleep_ms(200);
     if (inject_run("stall-lock-propagated", pid, ms) != 0 ||
         stall_watch_start(&watch, "propagated") != 0) {
         test_fail("mutex_handoff_loan fixture", "inject refused");
@@ -2021,7 +2022,7 @@ static void test_create_starts_at_creator_prio(int priority)
         goto out;
     }
     created = 1;
-    if (!wait_thread_state(creator, STATE_RECEIVE)) {
+    if (!test_thread_blocked(creator, STATE_RECEIVE)) {
         test_fail("create_start fixture", "creator did not reach its receive");
         goto out;
     }

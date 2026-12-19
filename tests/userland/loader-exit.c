@@ -104,8 +104,7 @@ int loader_exit_twice(void)
     entered = loader_exit_window_is(true, LOADER_EXIT_WAIT_MS);
     if (!test_waitpid_ms(helper, &status, LOADER_EXIT_WAIT_MS)) {
         /* Not left behind for the cases after this one. */
-        (void) kill(helper, SIGKILL);
-        (void) test_waitpid_ms(helper, &status, LOADER_EXIT_WAIT_MS);
+        (void) test_kill_reap_ms(helper, &status, LOADER_EXIT_WAIT_MS);
         status = -1;
     }
     if (entered) {
@@ -125,8 +124,7 @@ int loader_exit_twice(void)
         if (test_waitpid_ms(tpid, &tstatus, LOADER_EXIT_WAIT_MS))
             ran = WIFEXITED(tstatus) && WEXITSTATUS(tstatus) == 0;
         else {
-            (void) kill(tpid, SIGKILL);
-            (void) test_waitpid_ms(tpid, &tstatus, LOADER_EXIT_WAIT_MS);
+            (void) test_kill_reap_ms(tpid, &tstatus, LOADER_EXIT_WAIT_MS);
         }
     }
     (void) kstats_wait(-1, keys[0], base[0], 0, &now);

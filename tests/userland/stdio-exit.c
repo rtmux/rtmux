@@ -20,11 +20,14 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/poll.h>
+#include <sys/states.h>
 #include <sys/wait.h>
 
 #include "test.h"
 
 #define SE_EXIT_MS 5000 /* a child that has not exited by then is stuck */
+#define SE_MAIN_TID 1   /* the child's main thread, which calls exit() */
 
 static atomic_int se_locked; /* the helper thread holds its stream */
 
@@ -66,11 +69,13 @@ static void *se_writer(void *arg)
 {
     (void) arg;
     /* Hold stdout, which has output in its buffer, across the exit() and let
-     * go of it later: exit() has to wait for it and flush.
+     * go of it once the main thread waits for it there: exit() has to wait
+     * for it and flush. A fixed 300 ms let a main thread that a loaded host
+     * ran late find the stream free, which tested nothing.
      */
     flockfile(stdout);
     atomic_store(&se_locked, 1);
-    sleep_ms(300);
+    (void) test_thread_blocked(SE_MAIN_TID, STATE_MUTEX);
     funlockfile(stdout);
     return NULL;
 }
@@ -185,8 +190,12 @@ static int se_run(const char *what, char *out, size_t len, size_t *total)
         return -2;
     }
 
+    /* The limit is time, not a count of naps: draining a chunk takes time too,
+     * which a loaded host stretched. Each nap ends early on output.
+     */
     rc = -1;
-    for (int ms = 0; ms < SE_EXIT_MS; ms += 10) {
+    for (uint64_t end = test_mono_ns() + SE_EXIT_MS * 1000000ULL;;) {
+        struct pollfd p = {.fd = so[0], .events = POLLIN};
         pid_t w = waitpid(pid, &st, WNOHANG);
 
         if (w == pid) {
@@ -197,8 +206,10 @@ static int se_run(const char *what, char *out, size_t len, size_t *total)
             rc = -2;
             break;
         }
+        if (test_mono_ns() >= end)
+            break;
         se_drain(so[0], out, len, total);
-        sleep_ms(10);
+        (void) poll(&p, 1, 10);
     }
     if (rc < 0) {
         (void) kill(pid, SIGKILL);

@@ -41,7 +41,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "test.h"
+#include "test-util.h"
 #include "../../kernel/include/debug.h"
 #include "../../kernel/include/private/priv-calls.h"
 
@@ -181,28 +181,6 @@ int debug_lifetime_owner_child(int argc, char *argv[])
         (void) pause();
 }
 
-/* Read len bytes, each within timeout_ms; 0 if they do not come. */
-static int read_full(int fd, void *buf, size_t len, int timeout_ms)
-{
-    struct pollfd pfd = {.fd = fd, .events = POLLIN};
-
-    for (size_t done = 0; done < len;) {
-        ssize_t n;
-
-        if (poll(&pfd, 1, timeout_ms) != 1 || !(pfd.revents & POLLIN))
-            return 0;
-        if ((n = read(fd, (char *) buf + done, len - done)) <= 0)
-            return 0;
-        done += (size_t) n;
-    }
-    return 1;
-}
-
-static int read_byte(int fd, char *byte, int timeout_ms)
-{
-    return read_full(fd, byte, 1, timeout_ms);
-}
-
 static bool spawn_child(struct child *c, char *argv[])
 {
     int in[2] = {-1, -1}, out[2] = {-1, -1};
@@ -245,7 +223,7 @@ static bool spawn_target(struct child *c)
     char *argv[] = {"syscall_testing", "--debug-lifetime-target", NULL};
     char byte;
 
-    return spawn_child(c, argv) && read_byte(c->out, &byte, 5000) &&
+    return spawn_child(c, argv) && test_read_full(c->out, &byte, 1, 5000) &&
            byte == TARGET_READY;
 }
 
@@ -254,7 +232,7 @@ static bool target_answers(const struct child *c, int timeout_ms)
 {
     char byte = 'P';
 
-    return write(c->in, &byte, 1) == 1 && read_byte(c->out, &byte, timeout_ms) &&
+    return write(c->in, &byte, 1) == 1 && test_read_full(c->out, &byte, 1, timeout_ms) &&
            byte == TARGET_PONG;
 }
 
@@ -265,19 +243,9 @@ static int reap_child(struct child *c, int timeout_ms)
 {
     int status = -1;
 
-    for (int waited = 0; c->pid > 0; waited += 10) {
-        pid_t r = waitpid(c->pid, &status, WNOHANG);
-
-        if (r == c->pid) {
-            c->pid = -1;
-            break;
-        }
-        if (r < 0 || waited >= timeout_ms) {
-            status = -1;
-            break;
-        }
-        sleep_ms(10);
-    }
+    if (c->pid <= 0 || !test_waitpid_ms(c->pid, &status, timeout_ms))
+        return -1;
+    c->pid = -1;
     return status;
 }
 
@@ -445,7 +413,7 @@ static void owner_death_case(bool stopped)
     if (!spawn_target(&t))
         goto out;
     snprintf(pidbuf, sizeof pidbuf, "%d", (int) t.pid);
-    if (!spawn_child(&o, argv) || !read_byte(o.out, &byte, 5000) ||
+    if (!spawn_child(&o, argv) || !test_read_full(o.out, &byte, 1, 5000) ||
         byte != OWNER_ATTACHED) {
         snprintf(detail, sizeof detail, "owner did not attach (%#x)",
                  (unsigned) (unsigned char) byte);
@@ -465,7 +433,7 @@ static void owner_death_case(bool stopped)
 
     /* A stopped target also has the ping sent above still pending. */
     if (!target_answers(&t, 5000) ||
-        (stopped && !read_byte(t.out, &byte, 5000))) {
+        (stopped && !test_read_full(t.out, &byte, 1, 5000))) {
         snprintf(detail, sizeof detail, "target did not run after owner death");
         goto out;
     }
@@ -488,31 +456,6 @@ out:
     check(ok, name, detail);
 }
 
-/* True once thread 1 of pid is blocked in a reply on connection coid, read
- * through a descriptor that does not attach.
- */
-bool thread_blocks_on(pid_t pid, int coid)
-{
-    char path[48];
-    bool seen = false;
-    int fd;
-
-    snprintf(path, sizeof path, "/proc/%d/as", (int) pid);
-    if ((fd = open(path, O_RDONLY)) < 0)
-        return false;
-    for (int i = 0; i < 500 && !seen; ++i) {
-        procfs_status st = {.tid = 1};
-
-        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK)
-            break;
-        seen = st.state == STATE_REPLY && st.blocked.connect.coid == coid;
-        if (!seen)
-            sleep_ms(10);
-    }
-    (void) close(fd);
-    return seen;
-}
-
 /* A debugger blocked waiting for the target to stop must be answered when the
  * target dies instead.
  */
@@ -530,9 +473,9 @@ static void waitstop_target_death_case(void)
     if (!spawn_target(&t))
         goto out;
     snprintf(pidbuf, sizeof pidbuf, "%d", (int) t.pid);
-    if (!spawn_child(&o, argv) || !read_byte(o.out, &byte, 5000) ||
+    if (!spawn_child(&o, argv) || !test_read_full(o.out, &byte, 1, 5000) ||
         byte != OWNER_ATTACHED ||
-        !read_full(o.out, &coid, sizeof coid, 5000)) {
+        !test_read_full(o.out, &coid, sizeof coid, 5000)) {
         snprintf(detail, sizeof detail, "owner did not attach");
         goto out;
     }
@@ -547,7 +490,7 @@ static void waitstop_target_death_case(void)
                  (unsigned) status);
         goto out;
     }
-    if (!read_byte(o.out, &byte, 5000) || byte != OWNER_WAKED) {
+    if (!test_read_full(o.out, &byte, 1, 5000) || byte != OWNER_WAKED) {
         snprintf(detail, sizeof detail, "waitstop %s",
                  byte == OWNER_FAILED ? "failed with another error"
                                       : "still blocked");
@@ -748,7 +691,7 @@ static void no_close_flag_case(void)
     fd = -1;
 
     /* The ping sent above is still pending. */
-    if (!target_answers(&t, 5000) || !read_byte(t.out, &byte, 5000)) {
+    if (!target_answers(&t, 5000) || !test_read_full(t.out, &byte, 1, 5000)) {
         snprintf(detail, sizeof detail, "target stayed stopped after detach");
         goto out;
     }
@@ -770,19 +713,6 @@ static void *pipe_reader(void *raw)
 
     (void) read(*(int *) raw, &byte, 1);
     return NULL;
-}
-
-/* The scheduling state of thread tid of the process fd's /proc file is open
- * on, or -1.
- */
-static int thread_state(int fd, pthread_t tid)
-{
-    procfs_status st = {.tid = tid};
-
-    if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK ||
-        st.tid != tid)
-        return -1;
-    return st.state;
 }
 
 /* A write descriptor on the process itself attaches no debugger, so it cannot
@@ -810,7 +740,7 @@ static void freeze_without_debugger_case(void)
     for (int i = 0; i < 500 && !ok; ++i) {
         int before, after;
 
-        before = thread_state(fd, tid);
+        before = test_tid_state(fd, (int) tid);
         if (before < 0 || before == STATE_RUNNING || before == STATE_READY) {
             sleep_ms(10);
             continue;
@@ -822,7 +752,7 @@ static void freeze_without_debugger_case(void)
             snprintf(detail, sizeof detail, "freeze: EOK, want EINVAL");
             break;
         }
-        after = thread_state(fd, tid);
+        after = test_tid_state(fd, (int) tid);
         if (after != before)
             continue;
         ok = rc == EINVAL;
@@ -1008,7 +938,7 @@ static enum stop_window_result stop_window_attempt(bool debugger, int attempt,
     req = (struct stop_request) {.fd = -1};
     snprintf(detail, detail_len, "fixture failed");
     serving = inject_serve_start(&srv) == 0;
-    if (!serving || !spawn_child(&t, argv) || !read_byte(t.out, &byte, 5000) ||
+    if (!serving || !spawn_child(&t, argv) || !test_read_full(t.out, &byte, 1, 5000) ||
         byte != TARGET_READY)
         goto out;
     target_pid = t.pid;
@@ -1280,10 +1210,10 @@ static bool stop_park_attempt(bool send, bool parked, bool retry)
              parked ? "after" : "before", send ? "timed send" : "pulse");
     w = (struct park_waker) {.coid = -1, .send = send, .rc = -2};
     serving = inject_serve_start(&srv) == 0;
-    if (!serving || !spawn_child(&t, argv) || !read_byte(t.out, &byte, 5000) ||
+    if (!serving || !spawn_child(&t, argv) || !test_read_full(t.out, &byte, 1, 5000) ||
         byte != TARGET_READY)
         goto out;
-    if (!read_full(t.out, &chid, sizeof chid, 5000) ||
+    if (!test_read_full(t.out, &chid, sizeof chid, 5000) ||
         (w.coid = connect_attach(0, t.pid, chid, RTMUX_SIDE_CHANNEL, 0)) ==
             -1 ||
         !test_child_blocked(t.pid, STATE_RECEIVE, 5000))
@@ -1304,7 +1234,7 @@ static bool stop_park_attempt(bool send, bool parked, bool retry)
     sent_at = test_mono_ns();
     continued = kill(t.pid, SIGCONT) == 0;
     cont_ms = (long) ((test_mono_ns() - sent_at) / 1000000ULL);
-    ran = continued && read_byte(t.out, &byte, PARK_RUN_MS) && byte == 'R';
+    ran = continued && test_read_full(t.out, &byte, 1, PARK_RUN_MS) && byte == 'R';
     waited = inject_serve_cmd(&srv, "site-status %s-waited", site) == 0;
     readies = inject_serve_cmd(&srv, "stop-park-readies %d", parked);
 out:
@@ -1380,7 +1310,7 @@ static char edge_ask(const struct child *c, char command, int ms)
 {
     char byte = 0;
 
-    if (write(c->in, &command, 1) != 1 || !read_byte(c->out, &byte, ms))
+    if (write(c->in, &command, 1) != 1 || !test_read_full(c->out, &byte, 1, ms))
         return 0;
     return byte;
 }
@@ -1390,8 +1320,8 @@ static bool edge_spawn_laps(struct child *c, pthread_t *worker, char *name)
     char *argv[] = {"syscall_testing", "--debug-edge-target", name, NULL};
     char byte = 0, tid = 0;
 
-    if (!spawn_child(c, argv) || !read_byte(c->out, &byte, 5000) ||
-        byte != TARGET_READY || !read_byte(c->out, &tid, 5000))
+    if (!spawn_child(c, argv) || !test_read_full(c->out, &byte, 1, 5000) ||
+        byte != TARGET_READY || !test_read_full(c->out, &tid, 1, 5000))
         return false;
     *worker = (pthread_t) (unsigned char) tid;
     return edge_ask(c, 'C', 5000) == '1';
@@ -1482,12 +1412,12 @@ static void detach_job_stopped_case(bool job_first)
     }
     if (write(t.in, &command, 1) != 1)
         goto out;
-    quiet = !read_byte(t.out, &byte, EDGE_QUIET_MS);
+    quiet = !test_read_full(t.out, &byte, 1, EDGE_QUIET_MS);
     unsigned long moved = atomic_load(laps) - before;
 
     if (kill(t.pid, SIGCONT) != 0)
         goto out;
-    ok = read_byte(t.out, &byte, 5000) && byte == '1' && quiet && !moved;
+    ok = test_read_full(t.out, &byte, 1, 5000) && byte == '1' && quiet && !moved;
     snprintf(detail, sizeof detail,
              "quiet %d, worker laps %lu, answer after SIGCONT %d", quiet,
              moved, byte);
@@ -1693,8 +1623,7 @@ static void klc_gap_case(void)
     if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) != 0)
         goto out;
     if (!test_waitpid_ms(pid, &status, 20000)) {
-        (void) kill(pid, SIGKILL);
-        (void) test_waitpid_ms(pid, &status, 5000);
+        (void) test_kill_reap_ms(pid, &status, 5000);
     }
     ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
     /* An attacher that failed may have left the target's pins taken, which
@@ -1803,7 +1732,7 @@ int debug_thaw_stop_child(const char *target_arg, const char *tid_arg)
     struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
     pthread_t thawer, stopper;
     bool thawing = false, stopping = false, held = false, seen = false;
-    char pidarg[16], path[32];
+    char pidarg[16];
     long rc = -1;
     int fd = -1, samples = 0, stopped = 0, step;
 
@@ -1835,10 +1764,13 @@ int debug_thaw_stop_child(const char *target_arg, const char *tid_arg)
     if (!held)
         goto out;
     stopping = pthread_create(&stopper, NULL, thaw_stop_stopper, &s) == 0;
+    /* The stop is noted as it enters thread_stop_request, after it has marked
+     * the process and just before it takes thread_stop_slock, which the held
+     * continue owns: from here the stop can only go on after the release, so
+     * no pause is needed for a stop that would not wait.
+     */
     seen =
         stopping && inject_serve_cmd(&srv, "site-wait thread-cont-stop") == 0;
-    /* Time for a stop that does not wait for the continue to finish. */
-    sleep_ms(200);
 out:
     if (srv.to >= 0) {
         (void) inject_serve_cmd(&srv, "stall-thread-cont 2147483647 1 1");
@@ -1848,28 +1780,18 @@ out:
         (void) pthread_join(thawer, NULL);
     if (stopping)
         (void) pthread_join(stopper, NULL);
-    snprintf(path, sizeof path, "/proc/%d", (int) target);
-    if (stopping && (fd = open(path, O_RDONLY)) >= 0) {
+    if (stopping && (fd = test_proc_open(target)) >= 0) {
         /* Both calls have returned; the thread stops once it leaves its hart.
          * Sample from its first stopped reading, or from 1 s, whichever comes
          * first, so that a slow switch is not read as a lost stop.
          */
-        for (int i = 0; i < 100; i++) {
-            procfs_status st = {.tid = tid};
-
-            if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK ||
-                st.tid != tid || st.state == STATE_STOPPED)
-                break;
-            sleep_ms(10);
-        }
+        (void) test_tid_wait_state(fd, tid, STATE_STOPPED, 1000);
         for (; samples < 20; samples++) {
-            procfs_status st = {.tid = tid};
+            int state = test_tid_state(fd, tid);
 
-            if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) !=
-                    EOK ||
-                st.tid != tid)
+            if (state < 0)
                 break;
-            stopped += st.state == STATE_STOPPED;
+            stopped += state == STATE_STOPPED;
             sleep_ms(10);
         }
         (void) close(fd);
@@ -1909,8 +1831,7 @@ static void thaw_stop_case(void)
     if (posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, argv, NULL) != 0)
         goto out;
     if (!test_waitpid_ms(pid, &status, 20000)) {
-        (void) kill(pid, SIGKILL);
-        (void) test_waitpid_ms(pid, &status, 5000);
+        (void) test_kill_reap_ms(pid, &status, 5000);
     }
     after = edge_ask(&t, 'C', 5000);
     ok = WIFEXITED(status) && WEXITSTATUS(status) == 0 && after == '1';
