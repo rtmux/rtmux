@@ -24,10 +24,7 @@ set -eu
 . "$(dirname "$0")/gate-cert-lib.sh"
 cert_begin
 
-if ! command -v spin >/dev/null 2>&1; then
-    echo "temporal: spin not found (apt-get install spin)" >&2
-    exit 1
-fi
+gate_need "temporal" spin
 CC=${CC:-cc}
 if ! command -v "$CC" >/dev/null 2>&1; then
     echo "temporal: C compiler '$CC' not found" >&2

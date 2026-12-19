@@ -7,7 +7,7 @@ work=$(mktemp -d)
 work=$(CDPATH='' cd -- "$work" && pwd)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/scripts"
-for script in qemu-regress.sh qemu-headless.sh crash-signatures.sh; do
+for script in qemu-regress.sh qemu-modes.txt qemu-headless.sh crash-signatures.sh; do
     cp "$root/scripts/$script" "$work/scripts/"
 done
 cat > "$work/scripts/emu.sh" <<'GUEST'

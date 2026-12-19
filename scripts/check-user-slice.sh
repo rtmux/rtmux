@@ -22,21 +22,12 @@ set -eu
 . "$(dirname "$0")/gate-cert-lib.sh"
 cert_begin
 
-if ! command -v cbmc >/dev/null 2>&1; then
-    echo "user-slice: cbmc not found (apt-get install cbmc)" >&2
-    exit 1
-fi
+gate_need "user-slice" cbmc
 
 H=tests/cbmc/user-slice.c
 INC=kernel/include
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-
-summary() {
-    printf '%s\n' "$1" |
-        sed -n 's/^\*\* \([0-9]* of [0-9]* failed\).*/\1/p' | head -n 1 |
-        grep . || echo "no summary line"
-}
 
 out=$(cbmc --unwind 4 --unwinding-assertions -I "$INC" "$H" 2>&1)
 printf '%s\n' "$out"
@@ -44,7 +35,7 @@ printf '%s\n' "$out" | grep -q '^VERIFICATION SUCCESSFUL' || {
     echo "user-slice: $H did not verify" >&2
     exit 1
 }
-cert_assert "$H: VERIFICATION SUCCESSFUL, $(summary "$out")"
+cert_assert "$H: VERIFICATION SUCCESSFUL, $(cbmc_summary "$out")"
 
 fail_expected() { # name, extra cbmc args...
     name=$1
@@ -54,7 +45,7 @@ fail_expected() { # name, extra cbmc args...
         echo "user-slice: mutation $name did NOT fail; assertion is vacuous" >&2
         exit 1
     }
-    cert_assert "$H: $name VERIFICATION FAILED as required, $(summary "$bug")"
+    cert_assert "$H: $name VERIFICATION FAILED as required, $(cbmc_summary "$bug")"
 }
 
 mutate() { # name, sed expression

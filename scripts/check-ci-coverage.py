@@ -26,6 +26,15 @@ import sys
 from pathlib import Path
 
 MODE_ARG = re.compile(r"--mode[ =]([a-z][a-z0-9-]*)")
+# The fields a line of scripts/qemu-modes.txt may carry (its header says what
+# each means); qemu-regress.sh reads them with mode_has.
+MODE_FIELDS = {
+    "run", "timeout", "cpus", "min-cpus", "debug-inject", "instrumentation", "lkl-servers",
+    "stall-detector", "syslog-small", "wake-probe", "rt-abuse", "ext4-seed", "fsd-archive",
+    "netd-archive", "net-helpers", "poll-helper", "payload-helper", "fs-diff",
+}
+# The fields whose value qemu-regress.sh uses as a count (seconds, harts).
+MODE_COUNTS = {"timeout", "cpus", "min-cpus"}
 ROOT = Path(__file__).resolve().parent.parent
 
 # Standalone gates that do not follow the check-/host- naming.
@@ -169,28 +178,53 @@ def modes_in_calls(lines):
     return {m for line in lines if "qemu-regress" in line for m in MODE_ARG.findall(line)}
 
 
-def registry():
-    """Return {mode: waiver reason or None} from scripts/qemu-modes.txt."""
+def registry_lines():
+    """Return {mode: (waiver reason or None, field keys)} from scripts/qemu-modes.txt,
+    whose lines are a mode, its fields (KEY or KEY=VALUE, keys from MODE_FIELDS) and
+    an optional comment."""
     result = {}
     for line in (ROOT / "scripts/qemu-modes.txt").read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        name, _, comment = line.partition("#")
+        body, _, comment = line.partition("#")
+        name, *fields = body.split()
+        if name in result:
+            raise SystemExit(f"check-ci-coverage: mode {name}: listed twice")
+        keys = set()
+        for field in fields:
+            key, eq, value = field.partition("=")
+            if key not in MODE_FIELDS or (eq and not value):
+                raise SystemExit(f"check-ci-coverage: mode {name}: bad field '{field}'")
+            if key in MODE_COUNTS and not re.fullmatch(r"[1-9][0-9]*", value):
+                raise SystemExit(f"check-ci-coverage: mode {name}: '{field}' needs a count")
+            if key in keys:
+                raise SystemExit(f"check-ci-coverage: mode {name}: field {key} given twice")
+            keys.add(key)
         m = re.match(r"\s*waived:(.*)", comment)
         reason = m.group(1).strip() if m else None
         if reason == "":
-            raise SystemExit(f"check-ci-coverage: mode {name.strip()}: empty waiver reason")
-        result[name.strip()] = reason
+            raise SystemExit(f"check-ci-coverage: mode {name}: empty waiver reason")
+        result[name] = (reason, keys)
     return result
+
+
+def registry():
+    """Return {mode: waiver reason or None} from scripts/qemu-modes.txt."""
+    return {name: reason for name, (reason, _) in registry_lines().items()}
 
 
 def qemu_regress_modes():
     """Mode names qemu-regress.sh dispatches on: the arms of its `case "$MODE" in`
-    blocks (nested case/esac pairs are skipped over). A `"$MODE" = "x"` test is not
-    counted: it can survive, or sit in a comment, after the mode's arm is removed."""
+    blocks (nested case/esac pairs are skipped over), and the modes whose
+    scripts/qemu-modes.txt line has a run field when the script reads that field
+    (`mode_has run`), which gives them the standard markers. A `"$MODE" = "x"` test
+    is not counted: it can survive, or sit in a comment, after the mode's arm is
+    removed."""
     text = (ROOT / "scripts/qemu-regress.sh").read_text(encoding="utf-8")
     found = set()
+    if re.search(r"^[^#\n]*\bmode_has run\b", text, re.M):
+        found.update(name for name, (_, keys) in registry_lines().items() if "run" in keys)
     depth = 0
     for line in text.splitlines():
         if depth == 0:
@@ -555,6 +589,30 @@ def self_test():
              "a comment that only mentions waived: is not a waiver", makefile, qemu),
             (base + "loose # waived:\nwaived-ok # waived: r\n", 1, "an empty waiver reason fails",
              makefile, qemu),
+            ("wired fs-diff wake-probe\nlooped\nother\nloose fs-diff # waived: r\n"
+             "waived-ok # waived: r\n", 0, "known fields before a waiver pass", makefile, qemu),
+            (base + "loose fs-dif # waived: r\nwaived-ok # waived: r\n", 1,
+             "an unknown field fails", makefile, qemu),
+            (base + "loose fs-diff= # waived: r\nwaived-ok # waived: r\n", 1,
+             "a field with an empty value fails", makefile, qemu),
+            (listed.replace("wired", "wired timeout=60 cpus=4 min-cpus=2"), 0,
+             "counts pass", makefile, qemu),
+            (listed.replace("wired", "wired cpus=four"), 1, "a count that is no number fails",
+             makefile, qemu),
+            (listed.replace("wired", "wired timeout=0"), 1, "a zero count fails", makefile, qemu),
+            (listed.replace("wired", "wired cpus"), 1, "a count without a value fails",
+             makefile, qemu),
+            (listed.replace("wired", "wired cpus=2 cpus=4"), 1, "a field given twice fails",
+             makefile, qemu),
+            (listed.replace("wired", "wired run run=other"), 1,
+             "a field given bare and with a value fails", makefile, qemu),
+            (listed + "loose # waived: r\n", 1, "a mode listed twice fails", makefile, qemu),
+            (listed.replace("wired", "wired run"), 0,
+             "a mode with a run field the script reads needs no arm", makefile,
+             qemu.replace("wired|", "") + "if mode_has run; then :; fi\n"),
+            (listed.replace("wired", "wired run"), 1,
+             "a run field the script does not read is no dispatch", makefile,
+             qemu.replace("wired|", "") + "# if mode_has run; then :; fi\n"),
         ]
         for case in cases:
             registry_text, want, what, *rest = case

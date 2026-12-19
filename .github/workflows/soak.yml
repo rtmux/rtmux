@@ -55,7 +55,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rtmux
-      - run: make defconfig
       - name: Build
         run: make -j"$(nproc)"
       # The guest's 3600 s and the build leave the upload steps below their
@@ -65,22 +64,11 @@ jobs:
         run: |
           make check-soak-checker
           make check-laps LAPS_MODE=soak LAPS=8 LAPS_TIMEOUT=3600 LAPS_FLAGS=--keep-logs
-      - name: Checker report
-        if: always()
-        run: |
-          mkdir -p build/lkl-logs
-          for log in build/lkl-logs/soak-*.log; do
-              [ -f "$log" ] || continue
-              python3 scripts/soak-check.py "$log" >"${log%.log}.check.txt" 2>&1 || true
-          done
       - name: Keep the console log and the report
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/soak-report
         with:
           name: soak-proxy-log
-          path: build/lkl-logs/soak-*
-          if-no-files-found: warn
-          retention-days: 14
 
   # On a schedule inputs.runner is empty, so this job and soak-skipped fall back
   # to SOAK_RUNNER; with neither set runs-on would be empty, and soak-skipped
@@ -97,7 +85,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rtmux
-      - run: make defconfig
       - name: Build
         run: make -j"$(nproc)"
       # HOURS are guest hours on QEMU's instruction-count clock: 0.85 host
@@ -118,22 +105,11 @@ jobs:
               exit 2
           fi
           make check-soak HOURS="$HOURS"
-      - name: Checker report
-        if: always()
-        run: |
-          mkdir -p build/lkl-logs
-          for log in build/lkl-logs/soak-*.log; do
-              [ -f "$log" ] || continue
-              python3 scripts/soak-check.py "$log" >"${log%.log}.check.txt" 2>&1 || true
-          done
       - name: Keep the console log and the report
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/soak-report
         with:
           name: soak-log
-          path: build/lkl-logs/soak-*
-          if-no-files-found: warn
-          retention-days: 14
 
   soak-skipped:
     if: >-

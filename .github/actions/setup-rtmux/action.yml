@@ -13,6 +13,9 @@ inputs:
   packages:
     description: Extra space-separated apt packages to install.
     default: ''
+  configure:
+    description: Run make defconfig once the tools are in place.
+    default: 'true'
 runs:
   using: composite
   steps:
@@ -127,7 +130,8 @@ runs:
       uses: actions/cache/save@v6
       with:
         path: ~/apt-cache
-        key: apt-rtmux-${{ steps.apt-image.outputs.image }}-q${{ inputs.qemu }}-l${{ inputs.lkl }}-f${{ inputs.formal }}-${{ inputs.packages }}-${{ hashFiles('.github/actions/setup-rtmux/action.yml') }}
+        # The key the restore step computed, so the two cannot drift.
+        key: ${{ steps.apt-cache.outputs.cache-primary-key }}
 
     # `make defconfig` clones Kconfiglib on first use; keep it out of the
     # critical path (and off the network) on later runs.
@@ -165,3 +169,21 @@ runs:
       run: |
         echo "$HOME/toolchains/riscv-none-elf/bin" >> "$GITHUB_PATH"
         "$HOME/toolchains/riscv-none-elf/bin/riscv-none-elf-gcc" --version | head -1
+
+    # GitHub runners are several times slower than a development host, so give
+    # every guest boot more time than the Makefile default. Set
+    # QEMU_REGRESS_GDB_ON_TIMEOUT=1 in a workflow's env only while chasing a
+    # hang: a guest that hangs then leaves a per-hart dump
+    # (build/lkl-logs/*.dump), which upload-logs collects. It is off by default
+    # because every guest then boots with a gdb stub attached, and the CPU time
+    # accounting test fails under it in about half the lanes. It also needs
+    # gdb-multiarch, passed as the "packages" input.
+    - name: Set the guest boot timeout
+      if: inputs.qemu == 'true'
+      shell: bash
+      run: echo "QEMU_BOOT_TIMEOUT=600" >> "$GITHUB_ENV"
+
+    - name: Configure
+      if: inputs.configure == 'true'
+      shell: bash
+      run: make defconfig

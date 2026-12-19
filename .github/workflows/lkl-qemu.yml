@@ -27,11 +27,6 @@ concurrency:
 permissions:
   contents: read
 
-# GitHub runners are several times slower than a development host, so give
-# every guest boot more time than the Makefile default.
-env:
-  QEMU_BOOT_TIMEOUT: '600'
-
 jobs:
   archives:
     uses: ./.github/workflows/build-lkl.yml
@@ -69,6 +64,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # Also runs make defconfig (the full profile), which does not depend on
+      # the archives installed below.
       - uses: ./.github/actions/setup-rtmux
         with:
           lkl: 'true'
@@ -87,9 +84,6 @@ jobs:
             tar xzf "$tarball" -C "prebuilt/lkl-rv64/out-$p"
           done
 
-      - name: Configure (full profile)
-        run: make defconfig
-
       - name: ${{ matrix.name }}
         run: ${{ matrix.run }}
 
@@ -97,4 +91,3 @@ jobs:
         uses: ./.github/actions/upload-logs
         with:
           name: lkl-qemu-logs-${{ matrix.name }}
-          extra: build/lkl-regress/**/*.log

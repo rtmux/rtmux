@@ -1,0 +1,23 @@
+name: Soak report
+description: "Judge each soak console log with scripts/soak-check.py and keep the logs and reports (call with if: always(), so a passing run keeps them too)."
+inputs:
+  name:
+    description: Artifact name.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Checker report
+      shell: bash
+      run: |
+        mkdir -p build/lkl-logs
+        for log in build/lkl-logs/soak-*.log; do
+            [ -f "$log" ] || continue
+            python3 scripts/soak-check.py "$log" >"${log%.log}.check.txt" 2>&1 || true
+        done
+
+    - uses: ./.github/actions/upload-logs
+      with:
+        name: ${{ inputs.name }}
+        extra: build/lkl-logs/soak-*
+        if-no-files-found: warn

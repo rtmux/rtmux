@@ -7,6 +7,12 @@ inputs:
   extra:
     description: Additional newline-separated paths to upload.
     default: ''
+  if-no-files-found:
+    description: What to do when no path matches (ignore, warn or error).
+    default: ignore
+  include-hidden-files:
+    description: Upload files whose names start with a dot, such as a .config.
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -21,4 +27,5 @@ runs:
           build/lkl-logs/*.steal-sched
           /tmp/rtmux-*
           ${{ inputs.extra }}
-        if-no-files-found: ignore
+        if-no-files-found: ${{ inputs.if-no-files-found }}
+        include-hidden-files: ${{ inputs.include-hidden-files }}
