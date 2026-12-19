@@ -2077,12 +2077,16 @@ would pass to a new thread, not a notification or PI loan it holds
 priority cases check the spawner's, the loan on exit, and the priorities
 ThreadDestroy refuses to store.
 
-Open: a libc pool worker still keeps as its base the priority of the client
-whose request grew the pool. The worker that grows a pool has just received a
-request, and a thread created while its creator serves one inherits the
-client's priority (`kernel/thread/lifecycle.c`). Until it exits it serves
-everyone at no less than that, in roottask and in the other pool servers, so a
-worker based above a periodic task delays it for as long as each request runs.
+Roottask starts each worker at `RTMUX_PRIO_SERVER` with `SCHED_RR`. A new
+worker must run at 10 before it can receive a request and borrow a client's
+priority. If a burst uses all idle workers, the queue can stall while every
+hart stays busy above 10.
+
+Open: the LKL and pipe servers still inherit scheduling when their pools
+grow. A worker created while serving a request keeps the client's priority
+as its base and can delay a periodic task on unrelated requests. Changing
+the pool default would also give these servers the startup delay above.
+
 A pool started at SCHED_FIFO 10 and grown by a SCHED_FIFO 62 request gives the
 new worker base 62. Creating every worker with an explicit attribute holding
 the starter's base, fixed at `thread_pool_start`, gives it 10 and keeps
@@ -2092,8 +2096,8 @@ undefined bit`, bit 8 changed an object count; `timer timeout rejects undefined
 event notify bits`; `invalid timeout event does not allocate a timer`, where the
 system-wide timer count fell, 42 to 41 and 44 to 43, across a call that
 returned `EINVAL`) and the signals suite's `eintr_remote`, whose child exited
-with 102: its yield loop ran out before the reader reported back. Those suites
-run at SCHED_FIFO 20, where the sync suite leaves them, above roottask's
+with 102: its yield loop ran out before the reader reported back. At the
+time, the sync suite left those suites at SCHED_FIFO 20, above roottask's
 round-robin 10. One hypothesis, not yet traced, is that a worker based below
 its client is still counted busy after its reply, so the pool grows or sheds
 threads inside the checks' count windows; which thread allocated or freed the
