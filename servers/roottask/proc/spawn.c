@@ -442,13 +442,16 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
                    lcp->ctx.pid, loader_load, lcp);
         if ((status = thread_create_r(lcp->ctx.pid, loader_load, lcp, &attr)) <
             0) {
-            /* RTMUX_FLG_PROC_TERMING set via msg_send_notification_r below;
-             * writing prp->flags directly deref'd the kernel-VA process_t,
-             * which faults from U-mode roottask. TODO: kext to set flag by pid;
-             * for now rely on the destroy path.
+            /* The child has no thread to end it. proc_terminate passes over a
+             * process that is LOADING but not ending, so start its exit with
+             * the errno as its status: the cleanup the notice below runs then
+             * answers the spawn with that errno (loader_exit) and reaps the
+             * child, whose pid the parent never learns.
              */
+            pid_t child = lcp->ctx.pid;
             static atomic_uint nfail;
             unsigned n = root_warn_due(&nfail);
+            int ending = 0;
 
             if (n)
                 root_warn(
@@ -456,10 +459,27 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
                     "parent %d tid %d rcvid %#x errno %d\n",
                     (int) lcp->ctx.pid, n, ppid, ctp->info.tid,
                     (unsigned) ctp->rcvid, -status);
-            (void) msg_send_notification_r(ROOTTASK_COID,
-                                           attr.sched_param.sched_priority,
-                                           PROC_CODE_TERM, lcp->ctx.pid);
-            return -status;
+            if (root_proc_lock(child)) {
+                (void) proc_exit_begin_locked(child, -status, 0);
+                ending = 1;
+                root_proc_unlock(child);
+            }
+
+            /* Without the notice no cleanup answers the spawn unless one has
+             * already begun: answer it here then, and keep a later cleanup from
+             * answering it again.
+             */
+            if (msg_send_notification_r(ROOTTASK_COID,
+                                        attr.sched_param.sched_priority,
+                                        PROC_CODE_TERM, child) < 0 &&
+                ending && root_proc_lock(child)) {
+                if (root_proc(child)->cleanup == ROOT_CLEANUP_NONE) {
+                    lcp->ctx.rcvid = -1;
+                    ending = 0;
+                }
+                root_proc_unlock(child);
+            }
+            return ending ? IOSERV_NOREPLY : -status;
         }
         return IOSERV_NOREPLY;
     }

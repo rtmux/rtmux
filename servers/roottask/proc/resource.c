@@ -32,6 +32,16 @@ int proc_msg_resource(ioserv_context_t *ctp, void *vmsg)
         proc_resource_getlimit_t getlimit;
         proc_resource_setlimit_t setlimit;
     } *msg = vmsg;
+    /* The dispatcher checked the header; each subtype is longer. */
+    static const uint8_t need[] = {
+        [_PROC_RESOURCE_USAGE] = sizeof(struct _proc_resource_usage),
+        [_PROC_RESOURCE_GETLIMIT] = sizeof(struct _proc_resource_getlimit),
+        [_PROC_RESOURCE_SETLIMIT] = sizeof(struct _proc_resource_setlimit),
+    };
+
+    if (msg->hdr.subtype < sizeof need &&
+        ctp->info.msglen < need[msg->hdr.subtype])
+        return EBADMSG;
 
     locked_pid = msg->hdr.pid ? (pid_t) msg->hdr.pid : ctp->info.pid;
     if (!(prp = root_proc_lock(locked_pid))) {

@@ -266,7 +266,7 @@ static int exec_install(struct loader_context *lcp,
          * its own; the new image reports its own state when it starts, from the
          * signals it inherits.
          */
-        root_proc(pid)->tty_hold = 0;
+        __atomic_store_n(&root_proc(pid)->tty_hold, 0, __ATOMIC_RELAXED);
     }
     proc_unlock_adp(shell);
     proc_unlock_adp(pid);

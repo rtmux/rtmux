@@ -34,6 +34,7 @@
 #include <sys/ioctl.h>
 #include <sys/ioserv.h>
 #include <sys/iomsg.h>
+#include <sys/memmsg.h>
 #include <sys/mman.h>
 #include <sys/path-registry.h>
 #include <sys/poll.h>
@@ -10201,6 +10202,68 @@ void test_spawn_loader_einval_log(void)
           "the loader's EINVAL log is rate limited", detail);
 }
 
+/* A roottask request shorter than the fixed part of its type is EBADMSG before
+ * its handler reads a field past the bytes sent (proc/dispatch.c PROC_REQUESTS,
+ * mem/vm-init.c vm_msg_min). Each request here only reads or names the sender,
+ * so a missing check reads stale bytes without changing anything.
+ */
+static void test_roottask_short_requests_rejected(void)
+{
+    static const struct {
+        uint16_t type, subtype;
+        size_t len;
+        const char *what;
+    } cases[] = {
+        {_PROC_GETSETID, _PROC_ID_GETID, 4, "_PROC_GETSETID header only"},
+        {_PROC_UMASK, _PROC_UMASK_GET, 4, "_PROC_UMASK header only"},
+        {_PROC_SESSION, _PROC_SESSION_VALIDATE_PGRP, 4,
+         "_PROC_SESSION header only"},
+        {_PROC_EVENT, _PROC_EVENT_NOTIFY_DEL, 4, "_PROC_EVENT header only"},
+        {_PROC_EVENT, _PROC_EVENT_NOTIFY_ADD, 8,
+         "_PROC_EVENT add without event"},
+        {_PROC_RESOURCE, _PROC_RESOURCE_USAGE, 4, "_PROC_RESOURCE header cut"},
+        {_PROC_RESOURCE, _PROC_RESOURCE_USAGE, 8, "_PROC_RESOURCE usage cut"},
+        {_PROC_RESOURCE, _PROC_RESOURCE_GETLIMIT, 8,
+         "_PROC_RESOURCE getlimit cut"},
+        {_PROC_JOBCTL, _PROC_JOBCTL_QUERY, 4, "_PROC_JOBCTL header only"},
+        {_SYS_CONF, _SYS_SUB_GET, 4, "_SYS_CONF header only"},
+        {_MEM_INFO, 0, 4, "_MEM_INFO header only"},
+        {_MEM_OFFSET, _MEM_OFFSET_PHYS, 4, "_MEM_OFFSET header only"},
+        {_MEM_PEER, 0, 4, "_MEM_PEER header only"},
+    };
+    union {
+        uint16_t hdr[2];
+        uint64_t align[8];
+    } msg;
+    struct {
+        struct _mem_peer peer;
+        uint16_t inner[2];
+    } peer;
+    char detail[64];
+    int rc;
+
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        memset(&msg, 0, sizeof msg);
+        msg.hdr[0] = cases[i].type;
+        msg.hdr[1] = cases[i].subtype;
+        rc = roottask_errno_status(
+            msg_sendnc_r(ROOTTASK_COID, &msg, cases[i].len, NULL, 0));
+        snprintf(detail, sizeof detail, "errno %d, want EBADMSG", rc);
+        check(rc == EBADMSG, cases[i].what, detail);
+    }
+
+    /* The request a _MEM_PEER wraps is checked as well, after the unwrap. */
+    memset(&peer, 0, sizeof peer);
+    peer.peer.type = _MEM_PEER;
+    peer.peer.peer_msg_len = sizeof peer.peer;
+    peer.peer.pid = (uint32_t) getpid();
+    peer.inner[0] = _MEM_INFO;
+    rc = roottask_errno_status(
+        msg_sendnc_r(ROOTTASK_COID, &peer, sizeof peer, NULL, 0));
+    snprintf(detail, sizeof detail, "errno %d, want EBADMSG", rc);
+    check(rc == EBADMSG, "_MEM_PEER around a cut _MEM_INFO", detail);
+}
+
 static void test_spawn_malformed_messages_fail_closed(void)
 {
     proc_spawn_t spawn_msg;
@@ -15882,6 +15945,7 @@ void test_vfs(void)
     test_spawn_file_actions_addopen();
     test_spawn_file_actions_close_dup2();
     test_spawn_malformed_messages_fail_closed();
+    test_roottask_short_requests_rejected();
     test_spawn_file_actions_close_dup2_spawn();
     test_spawnp_absolute_path();
     test_spawn_search_contract();

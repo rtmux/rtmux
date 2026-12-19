@@ -476,6 +476,7 @@ static int si_prio_child(void);
 static int eintr_remote_child(void);
 static int eintr_one_child(int report_fd);
 static int jc_child(int argc, char **argv);
+static int wait_many_child(void);
 
 int kill_child(int argc, char **argv)
 {
@@ -503,6 +504,8 @@ int kill_child(int argc, char **argv)
         return eintr_one_child(atoi(argv[2]));
     if (argc == 2 && !strcmp(argv[1], "--kill-eintr"))
         return eintr_remote_child();
+    if (argc == 2 && !strcmp(argv[1], "--kill-wait-many"))
+        return wait_many_child();
     if (argc >= 3 && !strcmp(argv[1], "--kill-jc"))
         return jc_child(argc, argv);
     if (argc == 5 && !strcmp(argv[1], "--kill-child"))
@@ -2082,6 +2085,185 @@ static void test_eintr_waitpid(void)
     kill_cleanup(7, 7);
 }
 
+/* waitpid() whose thread is destroyed while it waits: the destroy sends
+ * roottask no unblock, so the waiter stays queued. When the child exits, that
+ * dead waiter must not take its status; the child stays a zombie for the next
+ * waitpid.
+ */
+static void *waitpid_parked(void *arg)
+{
+    int st;
+
+    (void) waitpid(*(pid_t *) arg, &st, 0);
+    return NULL;
+}
+
+static void test_waitpid_destroyed_waiter(void)
+{
+    static const char name[] = "waitpid: a destroyed waiter leaves the status";
+    char *argv[] = {"sleep", "1", NULL};
+    pthread_t t;
+    pid_t child;
+    void *ret;
+    int st = -1;
+
+    if (posix_spawn(&child, "/bin/sleep", NULL, NULL, argv, NULL) != 0) {
+        test_fail(name, "spawn /bin/sleep failed");
+        return;
+    }
+    if (pthread_create(&t, NULL, waitpid_parked, &child) != 0) {
+        test_fail(name, "pthread_create failed");
+        (void) test_waitpid(child, &st);
+        return;
+    }
+    if (!test_thread_blocked(t, STATE_REPLY) ||
+        thread_destroy_r((int) t, -1, NULL) != EOK) {
+        test_fail(name, "the waiter did not block or could not be destroyed");
+        (void) kill(child, SIGKILL);
+        (void) pthread_join(t, &ret);
+        (void) test_waitpid(child, &st);
+        return;
+    }
+    (void) pthread_join(t, &ret);
+    check(test_waitpid_ms(child, &st, 5000) && WIFEXITED(st) &&
+              WEXITSTATUS(st) == 0,
+          name, "the child's status was lost");
+}
+
+/* Every waitpid of a process reaches roottask on its one connection, which
+ * holds one unblock binding for all its waiters. A second waiter's bind finds
+ * that binding in place, and so does every waiter after a destroyed one, which
+ * leaves it behind (run after test_waitpid_destroyed_waiter). Each must still
+ * block, and a signal must still interrupt it: one signal takes one waiter, so
+ * two signals take both.
+ */
+static pid_t shared_child[2];
+static int shared_ret[2], shared_err[2], shared_done[2];
+
+static void *waitpid_shared(void *arg)
+{
+    long i = (long) arg;
+
+    errno = 0;
+    shared_ret[i] = (int) waitpid(shared_child[i], NULL, 0);
+    shared_err[i] = errno;
+    __atomic_store_n(&shared_done[i], 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static int shared_done_count(int want)
+{
+    int n = 0;
+
+    for (int t = 0; t < 200; t++) {
+        n = __atomic_load_n(&shared_done[0], __ATOMIC_ACQUIRE) +
+            __atomic_load_n(&shared_done[1], __ATOMIC_ACQUIRE);
+        if (n >= want)
+            break;
+        sleep_ms(10);
+    }
+    return n;
+}
+
+static void test_waitpid_shared_binding(void)
+{
+    static const char name[] =
+        "waitpid: waiters sharing a binding are each interrupted";
+    char *argv[] = {"sleep", "30", NULL};
+    pthread_t t[2];
+    int spawned[2] = {0, 0}, created[2] = {0, 0}, ok = 1, st;
+
+    eintr_install(0);
+    for (long i = 0; i < 2 && ok; i++) {
+        shared_done[i] = shared_ret[i] = shared_err[i] = 0;
+        spawned[i] = posix_spawn(&shared_child[i], "/bin/sleep", NULL, NULL,
+                                 argv, NULL) == 0;
+        created[i] = spawned[i] &&
+                     pthread_create(&t[i], NULL, waitpid_shared, (void *) i) == 0;
+        ok = created[i] && test_thread_blocked(t[i], STATE_REPLY);
+    }
+    if (!ok) {
+        test_fail(name, "the waiters did not block");
+    } else {
+        (void) kill(getpid(), SIGUSR1);
+        int first = shared_done_count(1);
+        (void) kill(getpid(), SIGUSR1);
+        int both = shared_done_count(2);
+
+        check(first == 1 && both == 2 && eintr_hits == 2 &&
+                  shared_ret[0] == -1 && shared_err[0] == EINTR &&
+                  shared_ret[1] == -1 && shared_err[1] == EINTR,
+              name, "a waiter was not interrupted");
+    }
+    /* A waiter left blocked returns once its child is killed. */
+    for (int i = 0; i < 2; i++) {
+        if (!spawned[i])
+            continue;
+        (void) kill(shared_child[i], SIGKILL);
+        if (created[i])
+            pthread_join(t[i], NULL);
+        (void) test_waitpid_ms(shared_child[i], &st, 5000);
+    }
+    eintr_uninstall();
+}
+
+/* More children than roottask's first snapshot of them holds (256). The newest
+ * child heads the list, so the first one spawned is the one a short snapshot
+ * leaves out: waiting for it must still find it, not fail ECHILD. Run in a
+ * child of its own, so its 257 children and their reaping are its alone.
+ */
+#define WAIT_MANY 257
+
+static int wait_many_child(void)
+{
+    static pid_t kids[WAIT_MANY];
+    char *argv[] = {"true", NULL};
+    int n, st, rc = 0;
+
+    for (n = 0; n < WAIT_MANY; n++)
+        if (posix_spawn(&kids[n], "/bin/true", NULL, NULL, argv, NULL) != 0)
+            break;
+    if (n < WAIT_MANY)
+        rc = 99; /* the guest cannot hold that many processes: no test */
+    else if (waitpid(kids[0], &st, 0) != kids[0] || !WIFEXITED(st) ||
+             WEXITSTATUS(st) != 0)
+        rc = 101; /* the oldest child was not found */
+    for (int i = rc ? 0 : 1; i < n; i++)
+        if (waitpid(kids[i], &st, 0) != kids[i] && !rc)
+            rc = 102;
+    if (!rc && (waitpid(-1, &st, WNOHANG) != -1 || errno != ECHILD))
+        rc = 103; /* a child left over */
+    return rc;
+}
+
+static void test_wait_many_children(void)
+{
+    static const char name[] =
+        "waitpid: the oldest of more than 256 children is found";
+    char *argv[] = {"syscall_testing", "--kill-wait-many", NULL};
+    char why[64];
+    pid_t child;
+    int st = -1;
+
+    if (posix_spawn(&child, "/bin/syscall_testing", NULL, NULL, argv, NULL) !=
+        0) {
+        test_fail(name, "spawn failed");
+        return;
+    }
+    if (!test_waitpid_ms(child, &st, 120000)) {
+        (void) kill(child, SIGKILL);
+        (void) test_waitpid_ms(child, &st, 5000);
+        test_fail(name, "the child did not finish");
+        return;
+    }
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 99) {
+        test_skip(name, "the guest cannot hold 257 live children");
+        return;
+    }
+    snprintf(why, sizeof why, "child status 0x%x (100+ = step)", (unsigned) st);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0, name, why);
+}
+
 /* Cross-process: the child's handler runs on its system thread (the signal
  * arrives as a notification), and its blocked reader must still get EINTR.
  */
@@ -2351,5 +2533,8 @@ void test_signals(void)
     test_si_pid_large();
     test_sigthread_prio_stable();
     test_eintr();
+    test_waitpid_destroyed_waiter();
+    test_waitpid_shared_binding();
+    test_wait_many_children();
     test_jobctl();
 }

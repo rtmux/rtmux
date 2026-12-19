@@ -232,6 +232,32 @@ static inline int vm_map_hold(pid_t self,
 #define vm_map_hold_answered(held, status) ((void) (held))
 #endif
 
+/* The shortest request of each _MEM_* type: the fields vm_handler and the vm_*
+ * routine read before checking a length of their own. A shorter request is
+ * EBADMSG, as in the process service (proc/dispatch.c), so none of them reads
+ * bytes a previous request left in the receive buffer. _MEM_SWAP reads nothing.
+ */
+static const uint16_t vm_msg_min[] = {
+    [_MEM_MAP - _VM_BASE] = sizeof(struct _mem_map),
+    [_MEM_CTRL - _VM_BASE] = sizeof(struct _mem_ctrl),
+    [_MEM_INFO - _VM_BASE] = sizeof(struct _mem_info),
+    [_MEM_OFFSET - _VM_BASE] = sizeof(struct _mem_offset),
+    [_MEM_DEBUG_INFO - _VM_BASE] = offsetof(struct _mem_debug_info, path),
+    [_MEM_PEER - _VM_BASE] = sizeof(struct _mem_peer),
+    [_MEM_HANDLE - _VM_BASE] = sizeof(struct _mem_handle),
+};
+
+/* Whether the request in ctp, of the given type, is shorter than its type's
+ * fixed part.
+ */
+static bool vm_msg_short(const ioserv_context_t *ctp, unsigned type)
+{
+    unsigned idx = type - _VM_BASE;
+
+    return idx < sizeof vm_msg_min / sizeof vm_msg_min[0] &&
+           ctp->info.msglen < vm_msg_min[idx];
+}
+
 /* Handle an incoming VM message.
  *
  * Dispatches _MEM_MAP, _MEM_CTRL, _MEM_INFO, _MEM_OFFSET, _MEM_DEBUG_INFO, and
@@ -288,6 +314,8 @@ static int vm_handler(message_context_t *mctp,
     size_t sync_len = 0;
 
     prp_pid = ctp->info.pid;
+    if (vm_msg_short(ctp, msg->type))
+        return proc_status(ctp, EBADMSG);
     if (!(prp = root_proc_lookup(prp_pid))) {
         return proc_status(ctp, EL2HLT);
     }
@@ -365,6 +393,11 @@ peer_restart:
 
             memmove(msg, (uint8_t *) msg + msg->peer.i.peer_msg_len, inner_len);
             ctp->info.msglen = inner_len;
+        }
+        if (vm_msg_short(ctp, msg->type)) {
+            if (peer != prp)
+                root_proc_unlock(peer_pid);
+            return proc_status(ctp, EBADMSG);
         }
         switch (msg->type) {
         case _MEM_MAP:

@@ -327,7 +327,7 @@ int proc_exit(ioserv_context_t *ctp, union proc_msg_union *msg)
     process_t *prp;
     int started;
 
-    if (ctp->info.msglen < (int) sizeof(*ep) || ep->by_signal > 1 ||
+    if (ep->by_signal > 1 ||
         (ep->by_signal && (ep->status < 1 || ep->status > MAXSIG)))
         return EINVAL;
 
@@ -697,7 +697,12 @@ int proc_terminate(message_context_t *ctp,
             if (status > 0) {
                 *pwap = wap->next;
                 proc_object_free(&wait_souls, wap);
-                woke++;
+
+                /* WNOHANG: the waiter was dropped (its thread is gone) or
+                 * failed, and the status was left for the next one.
+                 */
+                if (status != WNOHANG)
+                    woke++;
                 if (status == WEXITED)
                     break;
             } else {

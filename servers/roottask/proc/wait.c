@@ -196,6 +196,13 @@ int proc_wait_check(pid_t prp_pid,
         return 0;
     }
 
+    /* A waiter whose thread is gone (destroyed while it waited, which sends no
+     * unblock) must not consume the status: drop it, and leave the status to
+     * the next waiter.
+     */
+    if (msg_info(wap->rcvid, &info) == -1)
+        return WNOHANG;
+
     /* A child collected here is gone from its group, and reads as reaped
      * (WAITDONE, so its /proc/<pid>/wait handles read stale), before its waiter
      * is told, so that what the waiter does next (join that group, ask for it,
@@ -267,6 +274,37 @@ int proc_wait_check(pid_t prp_pid,
     return ret_match;
 }
 
+/* Every child of parent_pid, in *pids: buf when its count entries hold them,
+ * else a heap buffer the caller frees. A snapshot that fills its buffer may
+ * have left children out, and one of them may be the child a waiter asks for (a
+ * spurious ECHILD) or a zombie it would take: take it again in a buffer twice
+ * the size until one has room to spare. A parent has fewer children than there
+ * are pids, so this ends.
+ * Return value: EOK, ESRCH if the parent is gone, or ENOMEM.
+ */
+static int wait_list_children(pid_t parent_pid,
+                              pid_t *buf,
+                              size_t count,
+                              pid_t **pids,
+                              size_t *nchildren)
+{
+    *pids = buf;
+    for (;;) {
+        if (ProcessListChildren(parent_pid, *pids, count, nchildren) != EOK) {
+            if (*pids != buf)
+                free(*pids);
+            return ESRCH;
+        }
+        if (*nchildren < count)
+            return EOK;
+        if (*pids != buf)
+            free(*pids);
+        count *= 2;
+        if (!(*pids = malloc(count * sizeof **pids)))
+            return ENOMEM;
+    }
+}
+
 /* proc_wait — handle a _PROC_WAIT message (waitpid / waitid).
  *
  * Enumerates the caller's children and checks each against the wait criteria.
@@ -291,8 +329,10 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
      * dereferenced the kernel-allocated process_t directly.
      */
     pid_t child_pids[WAIT_CHILD_PID_COUNT];
+    pid_t *pids;
     size_t child_count = 0;
     size_t i_child;
+    int err;
 
     root_trace("proc_wait: ENTER pid=%d idtype=%d id=%ld options=%x\n",
                ctp->info.pid, msg->i.idtype, (long) msg->i.id, msg->i.options);
@@ -316,24 +356,28 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
         return EL2HLT;
     }
 
-    if (ProcessListChildren(locked_pid, child_pids,
-                            sizeof child_pids / sizeof child_pids[0],
-                            &child_count) != EOK) {
-        return proc_error(ESRCH, locked_pid);
+    if ((err = wait_list_children(locked_pid, child_pids,
+                                  sizeof child_pids / sizeof child_pids[0],
+                                  &pids, &child_count)) != EOK) {
+        return proc_error(err, locked_pid);
     }
     for (i_child = 0; i_child < child_count; i_child++) {
         root_trace("proc_wait: pid=%d checking child=%d\n", ctp->info.pid,
-                   child_pids[i_child]);
-        switch (proc_wait_check(child_pids[i_child], locked_pid, &waitl, 0)) {
+                   pids[i_child]);
+        switch (proc_wait_check(pids[i_child], locked_pid, &waitl, 0)) {
         case 0:
             alive++;
             break;
         case -1:
             break;
         default:
+            if (pids != child_pids)
+                free(pids);
             return proc_error(IOSERV_NOREPLY, locked_pid);
         }
     }
+    if (pids != child_pids)
+        free(pids);
 
     if (alive == 0) {
         return proc_error(ECHILD, locked_pid);
@@ -358,8 +402,23 @@ int proc_wait(ioserv_context_t *ctp, proc_wait_t *msg)
     *wap = waitl;
     *pwap = wap;
 
+    /* A signal reaches wait_unblock through a binding on the connection the
+     * request came on. Every wait of a process comes on its one roottask
+     * connection, and nothing else binds there, so one binding serves all its
+     * waiters: it stays while any is queued, and a waiter dropped without an
+     * unblock (its thread destroyed) leaves it behind. A bind that finds one in
+     * place (EBUSY) is served by it, the normal case for a second waiter. Any
+     * other failure leaves no binding, and nothing could interrupt the waiter:
+     * fail it instead.
+     */
     ctp->id = root_id;
-    (void) ioserv_open_bind(ctp, wap, &proc_wait_funcs);
+    if (ioserv_open_bind(ctp, wap, &proc_wait_funcs) == -1 && errno != EBUSY) {
+        int err = errno;
+
+        *pwap = wap->next;
+        proc_object_free(&wait_souls, wap);
+        return proc_error(err, locked_pid);
+    }
     return proc_error(IOSERV_NOREPLY, locked_pid);
 }
 

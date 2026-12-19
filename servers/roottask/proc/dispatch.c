@@ -10,11 +10,43 @@
 #include "private.h"
 #include "root-process.h"
 
+/* The requests of the process service, in the order of their types. Each row
+ * gives the shortest message that holds the fields its handler reads before
+ * checking a length of its own (a request with a subtype names its own longer
+ * shapes), whether a sender of the other byte order is served, and the handler.
+ * A shorter request is EBADMSG, as an I/O message too short for its header is
+ * (lib/libc/ioserv/handler.c), so no handler reads bytes a previous request
+ * left in the receive buffer.
+ */
+#define PROC_HDR (2 * sizeof(uint16_t)) /* type and subtype */
+
+#define PROC_REQUESTS(X)                                                       \
+    X(_PROC_SPAWN, PROC_HDR, 1, proc_spawn)                                    \
+    X(_PROC_WAIT, sizeof(struct _proc_wait), 1, proc_wait)                     \
+    X(_PROC_GETSETID, sizeof(struct _proc_getsetid), 0, proc_getsetid)         \
+    X(_PROC_SETPGID, sizeof(struct _proc_setpgid), 0, proc_setpgid)            \
+    X(_PROC_UMASK, sizeof(struct _proc_umask), 1, proc_umask)                  \
+    X(_PROC_SESSION, sizeof(struct _proc_session), 0, proc_msg_session)        \
+    X(_PROC_EVENT, sizeof(struct _proc_event_del), 0, proc_event)              \
+    X(_PROC_RESOURCE, sizeof(struct _proc_resource_hdr), 0, proc_msg_resource) \
+    X(_PROC_POSIX_SPAWN, PROC_HDR, 1, proc_pspawn)                             \
+    X(_PROC_SYSCHAN, sizeof(struct _proc_syschan), 1, proc_syschan)            \
+    X(_PROC_DETACH, sizeof(struct _proc_detach), 1, proc_detach)               \
+    X(_PROC_KILL, sizeof(struct _proc_kill), 1, proc_signal)                   \
+    X(_PROC_EXIT, sizeof(struct _proc_exit), 1, proc_exit)                     \
+    X(_PROC_PHYS_CONTAIN, sizeof(struct _proc_phys_contain), 1,                \
+      proc_phys_contain)                                                       \
+    X(_PROC_JOBCTL, sizeof(struct _proc_jobctl), 0, proc_msg_jobctl)           \
+    X(_SYS_CONF, sizeof(struct _sys_conf), 1, roottask_sysconf_msg)            \
+    X(_SYS_CMD, offsetof(struct _sys_cmd, flags), 1, roottask_command)         \
+    X(_SYS_CONSOLE, sizeof(struct _sys_console), 1, roottask_console_msg)
+
 /* proc_message_handler — dispatch an incoming _PROC_* / _SYS_* message to the
  * matching handler.
  *
  * Decodes the message type (byte-swapping the header first on a cross-endian
- * client) and routes to the appropriate process or roottask service routine.
+ * client), checks the request against its row in PROC_REQUESTS and routes it to
+ * the process or roottask service routine.
  *
  * Parameters:
  *   mctp   : message context (cast to a I/O service context)
@@ -28,135 +60,38 @@ static int proc_message_handler(message_context_t *mctp,
                                 unsigned flags,
                                 void *handle)
 {
-    int n = ENOSYS;
+    int n;
     ioserv_context_t *ctp = (ioserv_context_t *) mctp;
-    union proc_msg_union_local {
-        uint16_t type;
-        proc_getsetid_t getsetid;
-        proc_setpgid_t setpgid;
-        proc_wait_t wait;
-        proc_umask_t umask;
-        proc_session_t session;
-        proc_event_t event;
-        proc_syschan_t syschan;
-        proc_detach_t detach;
-        proc_phys_contain_t phys_contain;
-        proc_kill_t kill;
-        proc_jobctl_t jobctl;
-        sys_conf_t conf;
-        sys_cmd_t command;
-    } *msg = (union proc_msg_union_local *) (void *) ctp->msg;
+    uint16_t *msg = (uint16_t *) (void *) ctp->msg;
+    bool swapped = (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF) != 0;
 
     ctp->status = 0;
-    if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF) {
-        ENDIAN_SWAP16(&msg->type);
+    if (swapped) {
+        ENDIAN_SWAP16(msg);
     }
-    switch (msg->type) {
-    case _PROC_GETSETID:
-        if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF) {
-            n = ENOTSUP;
-        } else {
-            n = proc_getsetid(ctp, &msg->getsetid);
-        }
+    switch (msg[0]) {
+#define PROC_REQUEST_CASE(type, min, any_endian, handler) \
+    case type:                                            \
+        if (ctp->info.msglen < (min))                     \
+            n = EBADMSG;                                  \
+        else if (!(any_endian) && swapped)                \
+            n = ENOTSUP;                                  \
+        else                                              \
+            n = handler(ctp, (void *) msg);               \
         break;
-
-    case _PROC_SETPGID:
-        if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF) {
-            n = ENOTSUP;
-        } else {
-            n = proc_setpgid(ctp, &msg->setpgid);
-        }
-        break;
-
-    case _PROC_WAIT:
-        n = proc_wait(ctp, &msg->wait);
-        break;
-
-    case _PROC_SPAWN:
-        n = proc_spawn(ctp, msg);
-        break;
-
-    case _PROC_POSIX_SPAWN:
-        n = proc_pspawn(ctp, msg);
-        break;
-
-    case _PROC_UMASK:
-        n = proc_umask(ctp, &msg->umask);
-        break;
-
-    case _PROC_SESSION:
-        if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF) {
-            n = ENOTSUP;
-        } else {
-            n = proc_msg_session(ctp, &msg->session);
-        }
-        break;
-
-    case _PROC_EVENT:
-        if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF) {
-            n = ENOTSUP;
-        } else {
-            n = proc_event(ctp, &msg->event);
-        }
-        break;
-
-    case _PROC_RESOURCE:
-        if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF) {
-            n = ENOTSUP;
-        } else {
-            n = proc_msg_resource(ctp, msg);
-        }
-        break;
-
-    case _PROC_SYSCHAN:
-        n = proc_syschan(ctp, &msg->syschan);
-        break;
-
-    case _PROC_DETACH:
-        n = proc_detach(ctp, &msg->detach);
-        break;
-
-    case _PROC_PHYS_CONTAIN:
-        n = proc_phys_contain(ctp, &msg->phys_contain);
-        break;
-
-    case _PROC_KILL:
-        n = proc_signal(ctp, &msg->kill);
-        break;
-
-    case _PROC_JOBCTL:
-        if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF) {
-            n = ENOTSUP;
-        } else {
-            n = proc_msg_jobctl(ctp, &msg->jobctl);
-        }
-        break;
-
-    case _PROC_EXIT:
-        n = proc_exit(ctp, (union proc_msg_union *) (void *) msg);
-        break;
-
-    case _SYS_CONF:
-        n = roottask_sysconf_msg(ctp, &msg->conf);
-        break;
-
-    case _SYS_CMD:
-        n = roottask_command(ctp, &msg->command);
-        break;
-
-    case _SYS_CONSOLE:
-        n = roottask_console_msg(ctp, (sys_console_t *) (void *) msg);
-        break;
+        PROC_REQUESTS(PROC_REQUEST_CASE)
+#undef PROC_REQUEST_CASE
 
     default: {
         uint16_t subtype = 0;
 
-        if (ctp->info.msglen >= 2 * sizeof(uint16_t)) {
-            subtype = ((const uint16_t *) (const void *) msg)[1];
-            if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF)
+        if (ctp->info.msglen >= PROC_HDR) {
+            subtype = msg[1];
+            if (swapped)
                 ENDIAN_SWAP16(&subtype);
         }
-        proc_reject_note(ctp, msg->type, subtype);
+        proc_reject_note(ctp, msg[0], subtype);
+        n = ENOSYS;
         break;
     }
     }
