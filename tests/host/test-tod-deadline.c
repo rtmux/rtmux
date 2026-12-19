@@ -1,0 +1,39 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Host-side tests for the TOD-to-monotonic deadline conversion the timer wheel
+ * arms the boot hart with (kernel/time/tod-deadline.h). clock_settime stores
+ * nsec_tod_adjust as new TOD minus the counter, so a TOD set below the time
+ * since boot wraps it. A future deadline must still map to its monotonic time:
+ * mapped to 0, it reads overdue and the idle boot hart polls until it fires.
+ */
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "../../kernel/time/tod-deadline.h"
+
+#define SEC 1000000000ULL
+
+int main(void)
+{
+    /* Ordinary offset: TOD far above the counter. */
+    uint64_t adj = 1700000000ULL * SEC - 5 * SEC;
+    assert(tod_deadline_mono(adj + 7 * SEC, adj) == 7 * SEC);
+    assert(tod_deadline_mono(adj, adj) == 0);
+    assert(tod_deadline_mono(3 * SEC, adj) == 0); /* long past */
+
+    /* TOD stepped to 1 s while the counter reads 10 s: adj wraps. */
+    uint64_t now = 10 * SEC;
+    adj = 1 * SEC - now;
+    assert(tod_deadline_mono(2 * SEC, adj) == 11 * SEC);
+    assert(tod_deadline_mono(1 * SEC, adj) == now);
+    /* A deadline below the new TOD maps below now, so it reads overdue. */
+    assert(tod_deadline_mono(0, adj) == now - 1 * SEC);
+
+    /* An offset of zero passes deadlines through. */
+    assert(tod_deadline_mono(42, 0) == 42);
+    assert(tod_deadline_mono(0, 0) == 0);
+
+    printf("tod-deadline-test: ok\n");
+    return 0;
+}

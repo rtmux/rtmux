@@ -9,6 +9,8 @@
 #include <lock.h>
 #include <stdatomic.h>
 
+#include "tod-deadline.h"
+
 /* Interlocking: timer_expiry() and kernel calls serialize on one lock,
  * timer_wheel_slock, which owns the whole wheel (mon_timers/tod_timers slot
  * lists, num_active counts, the queue chain, queue_dead). Every mutator and
@@ -102,10 +104,8 @@ static uint64_t timer_deadline_mono(const ktimer_t *tip)
 {
     uint64_t deadline = tip->itime.nsec;
 
-    if (tip->flags & RTMUX_TI_TOD_BASED) {
-        uint64_t adj = qtimeptr->nsec_tod_adjust;
-        deadline = deadline > adj ? deadline - adj : 0;
-    }
+    if (tip->flags & RTMUX_TI_TOD_BASED)
+        deadline = tod_deadline_mono(deadline, qtimeptr->nsec_tod_adjust);
     return deadline;
 }
 
