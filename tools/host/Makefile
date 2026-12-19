@@ -184,7 +184,8 @@ LIBC_ALGO_FLAGS = -I../../tests/userland -I$(TEST_DIR) -idirafter ../../internal
                   -include $(TEST_DIR)/libc-host-shim.h -pthread -Wno-nonnull-compare
 $(BUILD_BASE)/libc-algorithms-test: $(TEST_DIR)/test-libc-algorithms.c $(LIBC_ALGO_SRCS) \
                                      ../../tests/userland/test.h $(TEST_DIR)/libc-host-shim.h \
-                                     ../../lib/libc/internal/env-lock.h
+                                     ../../lib/libc/internal/env-lock.h \
+                                     ../../lib/libc/internal/pi-lock.h
 	@mkdir -p $(@D)
 	$(msg) HOSTCC $(notdir $@)
 	$(Q)$(HOST_CC) $(LIBC_ALGO_FLAGS) $(HOST_CFLAGS) -o $@ \
@@ -282,7 +283,7 @@ TZ_RENAME = -Dgmtime_r=rtmux_gmtime_r -Dgmtime=rtmux_gmtime \
 TZ_CFLAGS = -I../../lib/libc/internal -D__hidden= -DLIBC_HOST_TEST
 TZ_DEPS = $(TEST_DIR)/test-tz.c $(TZ_DIR_SRC)/localtime.c $(TZ_DIR_SRC)/tzfile.c \
           $(TZ_DIR_SRC)/time-conv.c ../../lib/libc/internal/tzfile.h \
-          ../../lib/libc/internal/time-conv.h
+          ../../lib/libc/internal/time-conv.h ../../lib/libc/internal/pi-lock.h
 # $(1): sanitizer flags, $(2): output.
 define build-tz-test
 	$(Q)$(HOST_CC) $(TZ_CFLAGS) $(TZ_RENAME) $(HOST_CFLAGS) $(1) -c \

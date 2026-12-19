@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#ifndef _RTMUX_LIBC_CPUCFG_H
+#define _RTMUX_LIBC_CPUCFG_H
+
 #include <errno.h>
 #include <sys/syspage.h>
 #include <sys/rtmux-core.h>
@@ -67,3 +70,5 @@ static __inline__ int __rtmux_pthread_ret(int ret)
      (__mutex_release_owner(&(__m)->owner) & RTMUX_SYNC_WAITING) \
          ? __rtmux_pthread_ret(sync_mutex_unlock_r((__m)))       \
          : EOK)
+
+#endif /* _RTMUX_LIBC_CPUCFG_H */

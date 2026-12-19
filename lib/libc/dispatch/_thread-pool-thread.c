@@ -11,12 +11,21 @@
 #include <sys/rtmux-core.h>
 #include <stdlib.h>
 #include "cpucfg.h"
+#include "pi-lock.h"
 #include "state.h"
 
 struct _pool_context {
     thread_pool_t *pool;
     void *ctp;
 };
+
+/* inline_lock inherits priority (pi-lock.h). */
+static void pool_lock(struct _pool_properties *props)
+{
+    while (__libc_pi_lock_again(__mutex_lock(&props->inline_lock),
+                                &props->inline_lock))
+        ;
+}
 
 static void _thread_cleanup(void *data)
 {
@@ -25,7 +34,7 @@ static void _thread_cleanup(void *data)
     struct _pool_properties *props;
 
     props = (struct _pool_properties *) pool->props;
-    __mutex_lock(&(props->inline_lock));
+    pool_lock(props);
     pool->waiting--;
     pool->created--;
     __mutex_unlock(&(props->inline_lock));
@@ -40,7 +49,7 @@ static void _thread_pool_update(thread_pool_t *pool, int w_adj, int n_adj)
     unsigned realwaiting;
 
     props = (struct _pool_properties *) pool->props;
-    __mutex_lock(&(props->inline_lock));
+    pool_lock(props);
     pool->waiting = (unsigned) ((int) pool->waiting + w_adj);
     props->newthreads = (unsigned) ((int) props->newthreads + n_adj);
     realwaiting = pool->waiting + props->newthreads;
@@ -79,7 +88,7 @@ static void _thread_pool_update(thread_pool_t *pool, int w_adj, int n_adj)
     while (add--) {
         if (pthread_create(0, pool->pool_attr.attr, _thread_pool_context_thread,
                            pool) != EOK) {
-            __mutex_lock(&(props->inline_lock));
+            pool_lock(props);
             pool->created--;
             props->newthreads--;
             __mutex_unlock(&(props->inline_lock));
@@ -112,7 +121,7 @@ static void *_thread_pool_thread(thread_pool_t *pool, void *ctp)
             /* Fall thru so we update stats and potential exit */
         }
 
-        __mutex_lock(&(props->inline_lock));
+        pool_lock(props);
 
         /* exit if we are over the high water mark _and_ over the low water mark
          * also
@@ -164,7 +173,7 @@ __hidden int _thread_pool_reserve(thread_pool_t *pool, int wait_count)
     struct _pool_context *pcp = NULL;
     props = (struct _pool_properties *) pool->props;
 
-    __mutex_lock(&(props->inline_lock));
+    pool_lock(props);
     /* For now we don't have to do any adjustment on dropping */
     if (wait_count < 0) {
         props->reserved_threads--;
@@ -212,7 +221,7 @@ __hidden int _thread_pool_reserve(thread_pool_t *pool, int wait_count)
         ret = -1;
         /* free storage for pcp */
         free(pcp);
-        __mutex_lock(&(props->inline_lock));
+        pool_lock(props);
         pool->created--;
         pool->waiting--;
         pool->pool_attr.context_free(ctp);
@@ -233,7 +242,7 @@ void *_thread_pool_context_thread(void *data)
 
     props = (struct _pool_properties *) pool->props;
     if (!(ctp = pool->pool_attr.context_alloc(pool->pool_attr.handle))) {
-        __mutex_lock(&(props->inline_lock));
+        pool_lock(props);
         pool->created--;
         props->newthreads--;
         __mutex_unlock(&(props->inline_lock));

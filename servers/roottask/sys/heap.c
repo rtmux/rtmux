@@ -60,16 +60,16 @@ static struct {
 } free_ext[FREE_EXTENTS];
 static unsigned nfree;
 
-/* A priority-inheritance mutex, statically initialized so that taking it never
- * allocates (see alloc_mutex in lib/libc/alloc/malloc-core.c): a spinner on a
- * lock held by a preempted lower-priority thread of the same hart would never
- * let the holder run.
+/* A priority-inheritance mutex, statically initialized so that taking it needs
+ * no user allocation (see alloc_mutex in lib/libc/alloc/malloc-core.c): a
+ * spinner on a lock held by a preempted lower-priority thread of the same hart
+ * would never let the holder run.
  */
 #ifdef MALLOC_HOST_TEST
 static pthread_mutex_t ext_mutex = PTHREAD_MUTEX_INITIALIZER;
 #else
-static pthread_mutex_t ext_mutex = {RTMUX_SYNC_NONRECURSIVE,
-                                    RTMUX_SYNC_INITIALIZER};
+static pthread_mutex_t ext_mutex = {
+    RTMUX_SYNC_NONRECURSIVE | RTMUX_SYNC_PRIOINHERIT, RTMUX_SYNC_INITIALIZER};
 #endif
 
 /* Largest size-class block: malloc maps a request that needs a bigger one.

@@ -93,6 +93,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "pi-lock.h"
 #include "time-conv.h"
 #include "tzfile.h"
 
@@ -151,15 +152,15 @@ static const char utc_name[] = "UTC";
 static const struct tz_zone utc_zone = {.std_name = utc_name,
                                         .dst_name = utc_name};
 
-/* Priority inheritance (PRIONONE clear, as for the malloc lock), so a preempted
+/* Priority inheritance (pi-lock.h, as for the malloc lock), so a preempted
  * low-priority holder cannot stall a high-priority conversion.
  */
 #ifdef RTMUX_SYNC_INITIALIZER
-static pthread_mutex_t tz_lock = {RTMUX_SYNC_NONRECURSIVE,
-                                  RTMUX_SYNC_INITIALIZER};
+static pthread_mutex_t tz_lock = LIBC_PI_MUTEX_INITIALIZER;
 #else
 static pthread_mutex_t tz_lock = PTHREAD_MUTEX_INITIALIZER; /* host tests */
 #endif
+
 /* TZ as last parsed; the initial "" matches the initial UTC `zone`. */
 static char tz_cached[TZ_STR_MAX + 1];
 /* tz_cached names a zone file that did not load: only tzset() looks again. */
@@ -431,7 +432,7 @@ static const struct tz_loaded *get_loaded(const char *name)
     if (ld || !(fresh = load_zone(name)))
         return ld;
 
-    pthread_mutex_lock(&tz_lock);
+    __libc_pi_lock(&tz_lock);
     ld = find_loaded(name);
     if (!ld) {
         fresh->next = tz_files;
@@ -471,7 +472,7 @@ static void tz_snapshot(struct tz_zone *out, int retry)
         len = 0;
     }
 
-    pthread_mutex_lock(&tz_lock);
+    __libc_pi_lock(&tz_lock);
     if (!memcmp(s, tz_cached, len + 1) && !(retry && tz_cached_failed)) {
         *out = zone;
         pthread_mutex_unlock(&tz_lock);
@@ -485,7 +486,7 @@ static void tz_snapshot(struct tz_zone *out, int retry)
         ld = get_loaded(s + (*s == ':'));
     }
 
-    pthread_mutex_lock(&tz_lock);
+    __libc_pi_lock(&tz_lock);
     if (!ok && *s && !ld) {
         /* Under the lock, so a push by another thread that loaded this same
          * file is seen, and UTC is not published over its result.
