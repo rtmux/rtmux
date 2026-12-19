@@ -1121,6 +1121,7 @@ check-libc-abi: libc ldso
 	$(Q)$(PYTHON) scripts/check-libc-abi.py --readelf "$(READELF)" --so "$(LIBC_SO)"
 	$(Q)$(PYTHON) scripts/check-public-prototypes.py --cc "$(CC)" --libc "$(LIBC_SO)" --ldso "$(LDSO_SO)"
 	$(Q)$(PYTHON) scripts/check-sysconf-names.py
+	$(Q)$(PYTHON) scripts/check-strerror-names.py
 
 check-rt-budgets:
 	$(msg) CHECK docs/rt-budgets.md

@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <time.h>
 #include <sys/poll.h>
@@ -19,43 +20,148 @@
 
 #include <posix.h>
 
-/* Convert a timeout of sec seconds and nsec nanoseconds to a poll millisecond
- * count, rounding a sub-millisecond remainder up so a tiny timeout never
- * truncates to a busy 0, and saturating at INT_MAX.
- *
- * Returns -1 on a malformed value.
+/* The longest single poll wait, in ms. A longer timeout is waited in pieces
+ * against a monotonic deadline. A host test lowers it to reach the boundary.
  */
-static int select_timeout_ms(time_t sec, long nsec)
+#ifndef SELECT_WAIT_MAX_MS
+#define SELECT_WAIT_MAX_MS INT_MAX
+#endif
+
+/* sec seconds and nsec nanoseconds in ms, rounding a sub-millisecond remainder
+ * up so a tiny timeout never truncates to a busy 0. Anything past
+ * SELECT_WAIT_MAX_MS comes back as SELECT_WAIT_MAX_MS + 1.
+ */
+static long long select_ms(time_t sec, long nsec)
 {
     long long ms;
 
-    if (sec < 0 || nsec < 0 || nsec >= 1000000000L)
-        return -1;
-    if (sec >= INT_MAX / 1000)
-        return INT_MAX;
+    if (sec > SELECT_WAIT_MAX_MS / 1000)
+        return SELECT_WAIT_MAX_MS + 1LL;
     ms = (long long) sec * 1000 + (nsec + 999999L) / 1000000L;
-    return ms > INT_MAX ? INT_MAX : (int) ms;
+    return ms > SELECT_WAIT_MAX_MS ? SELECT_WAIT_MAX_MS + 1LL : ms;
+}
+
+/* Whether revents answers a descriptor that asked poll for events: poll reports
+ * POLLHUP and POLLERR whatever was asked, so each counts only for the set that
+ * takes it. POLLNVAL always counts, to fail the call.
+ */
+static int select_wanted(short events, short revents)
+{
+    return (revents & POLLNVAL) ||
+           ((events & POLLIN) && (revents & (POLLIN | POLLHUP | POLLERR))) ||
+           ((events & POLLOUT) && (revents & (POLLOUT | POLLERR))) ||
+           ((events & POLLPRI) && (revents & POLLPRI));
+}
+
+/* The end of a select wait: a monotonic deadline, or none. */
+struct select_end {
+    int timed;
+    struct timespec at;
+};
+
+/* After a wait: end it on a condition select reports, else wait on for what is
+ * left of the timeout. A descriptor poll answered only with a condition its
+ * sets do not take (a hangup on one selected for writing or exceptions) would
+ * answer every later wait the same way at once, so it sits out the rest.
+ */
+static int select_more(struct pollfd *pfds,
+                       nfds_t n,
+                       int ready,
+                       void *arg,
+                       int *timeout_ms)
+{
+    const struct select_end *end = arg;
+    struct timespec now;
+    time_t sec;
+    long nsec;
+    long long ms;
+
+    if (ready > 0) {
+        for (nfds_t i = 0; i < n; i++)
+            if (select_wanted(pfds[i].events, pfds[i].revents))
+                return 0;
+        for (nfds_t i = 0; i < n; i++) {
+            if (pfds[i].revents) {
+                pfds[i].fd = -1;
+                pfds[i].revents = 0;
+            }
+        }
+    }
+    if (!end->timed) {
+        *timeout_ms = -1;
+        return 1;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == -1)
+        return -1;
+    sec = end->at.tv_sec - now.tv_sec;
+    nsec = end->at.tv_nsec - now.tv_nsec;
+    if (nsec < 0) {
+        nsec += 1000000000L;
+        sec--;
+    }
+    if (sec < 0 || (sec == 0 && nsec == 0))
+        return 0;
+    ms = select_ms(sec, nsec);
+    *timeout_ms = ms > SELECT_WAIT_MAX_MS ? SELECT_WAIT_MAX_MS : (int) ms;
+    return 1;
+}
+
+/* Wait in poll for timeout (NULL: no limit) until a condition select reports. A
+ * timeout longer than one poll wait is waited in pieces until a monotonic
+ * deadline, and so is what is left of one after a wait that only reported
+ * conditions select does not take, all in one __poll_pselect, so pselect's
+ * signal mask is in place for the whole wait.
+ */
+static int select_wait(struct pollfd *pfds,
+                       nfds_t n,
+                       const struct timespec *timeout,
+                       const sigset_t *sigmask)
+{
+    struct select_end end = {.timed = timeout != NULL};
+    long long ms;
+
+    if (!timeout)
+        return __poll_pselect(pfds, n, -1, sigmask, select_more, &end);
+    ms = select_ms(timeout->tv_sec, timeout->tv_nsec);
+    if (ms == 0)
+        return __poll_pselect(pfds, n, 0, sigmask, NULL, NULL);
+
+    if (clock_gettime(CLOCK_MONOTONIC, &end.at) == -1)
+        return -1;
+    end.at.tv_nsec += timeout->tv_nsec;
+    if (end.at.tv_nsec >= 1000000000L) {
+        end.at.tv_nsec -= 1000000000L;
+        end.at.tv_sec++;
+    }
+    if (timeout->tv_sec > (time_t) INT64_MAX - end.at.tv_sec)
+        end.at.tv_sec = (time_t) INT64_MAX; /* past any reachable time */
+    else
+        end.at.tv_sec += timeout->tv_sec;
+    return __poll_pselect(
+        pfds, n, ms > SELECT_WAIT_MAX_MS ? SELECT_WAIT_MAX_MS : (int) ms,
+        sigmask, select_more, &end);
 }
 
 /* select() over poll(): translate the three descriptor sets into a pollfd
  * array, wait with poll(), then translate the returned events back. A
  * descriptor is read-ready on POLLIN/POLLHUP/POLLERR, write-ready on
- * POLLOUT/POLLERR, and exception-ready on POLLPRI; an invalid descriptor
- * (POLLNVAL) fails the whole call with EBADF, as POSIX requires. A valid
- * descriptor whose service cannot report readiness comes back from poll() as
- * POLLERR and so selects ready rather than failing: POSIX reserves EBADF for an
- * invalid descriptor, and leaves select() on file types other than regular
- * files, terminals, FIFOs, pipes and sockets unspecified. A service that runs
- * out of memory recording a wait makes poll(), and so select(), fail with
- * EAGAIN, an additional error POSIX permits (XSH 2.3) rather than a false
- * readiness. The return value is the total number of ready (descriptor,
- * condition) pairs, so a descriptor ready for two conditions counts twice.
+ * POLLOUT/POLLERR, and exception-ready on POLLPRI, each only in a set it was
+ * requested in; an invalid descriptor (POLLNVAL) fails the whole call with
+ * EBADF, as POSIX requires. A valid descriptor whose service cannot report
+ * readiness comes back from poll() as POLLERR and so selects ready rather than
+ * failing: POSIX reserves EBADF for an invalid descriptor, and leaves select()
+ * on file types other than regular files, terminals, FIFOs, pipes and sockets
+ * unspecified. A service that runs out of memory recording a wait makes poll(),
+ * and so select(), fail with EAGAIN, an additional error POSIX permits (XSH
+ * 2.3) rather than a false readiness. The return value is the total number of
+ * ready (descriptor, condition) pairs, so a descriptor ready for two conditions
+ * counts twice.
  */
 static int select_poll(int nfds,
                        fd_set *readfds,
                        fd_set *writefds,
                        fd_set *exceptfds,
-                       int timeout_ms,
+                       const struct timespec *timeout,
                        const sigset_t *sigmask)
 {
     struct pollfd *pfds;
@@ -102,7 +208,7 @@ static int select_poll(int nfds,
      * the array.
      */
     pthread_cleanup_push(free, pfds);
-    rc = __poll_pselect(pfds, (nfds_t) n, timeout_ms, sigmask);
+    rc = select_wait(pfds, (nfds_t) n, timeout, sigmask);
     pthread_cleanup_pop(0);
     if (rc == -1) {
         free(pfds);
@@ -125,19 +231,24 @@ static int select_poll(int nfds,
     if (exceptfds)
         FD_ZERO(exceptfds);
 
+    /* poll reports POLLHUP and POLLERR whatever was asked, so gate each set by
+     * its own request: a descriptor selected only for writing must not come
+     * back in readfds.
+     */
     ready = 0;
     for (i = 0; i < n; i++) {
         short re = pfds[i].revents;
+        short ev = pfds[i].events;
         fd = pfds[i].fd;
-        if (readfds && (re & (POLLIN | POLLHUP | POLLERR))) {
+        if ((ev & POLLIN) && (re & (POLLIN | POLLHUP | POLLERR))) {
             FD_SET(fd, readfds);
             ready++;
         }
-        if (writefds && (re & (POLLOUT | POLLERR))) {
+        if ((ev & POLLOUT) && (re & (POLLOUT | POLLERR))) {
             FD_SET(fd, writefds);
             ready++;
         }
-        if (exceptfds && (re & POLLPRI)) {
+        if ((ev & POLLPRI) && (re & POLLPRI)) {
             FD_SET(fd, exceptfds);
             ready++;
         }
@@ -153,17 +264,18 @@ int select(int nfds,
            fd_set *exceptfds,
            struct timeval *timeout)
 {
-    int timeout_ms = -1; /* no timeout: block indefinitely */
+    struct timespec ts;
 
-    if (timeout &&
-        (timeout->tv_usec < 0 || timeout->tv_usec >= 1000000 ||
-         (timeout_ms = select_timeout_ms(
-              timeout->tv_sec, (long) timeout->tv_usec * 1000L)) == -1)) {
+    if (!timeout) /* no timeout: block indefinitely */
+        return select_poll(nfds, readfds, writefds, exceptfds, NULL, NULL);
+    if (timeout->tv_sec < 0 || timeout->tv_usec < 0 ||
+        timeout->tv_usec >= 1000000) {
         errno = EINVAL;
         return -1;
     }
-
-    return select_poll(nfds, readfds, writefds, exceptfds, timeout_ms, NULL);
+    ts.tv_sec = timeout->tv_sec;
+    ts.tv_nsec = (long) timeout->tv_usec * 1000L;
+    return select_poll(nfds, readfds, writefds, exceptfds, &ts, NULL);
 }
 
 /* pselect(): select() with a nanosecond-input timeout and an atomic temporary
@@ -176,13 +288,11 @@ int pselect(int nfds,
             const struct timespec *timeout,
             const sigset_t *sigmask)
 {
-    int timeout_ms = -1;
-
-    if (timeout && (timeout_ms = select_timeout_ms(timeout->tv_sec,
-                                                   timeout->tv_nsec)) == -1) {
+    if (timeout && (timeout->tv_sec < 0 || timeout->tv_nsec < 0 ||
+                    timeout->tv_nsec >= 1000000000L)) {
         errno = EINVAL;
         return -1;
     }
 
-    return select_poll(nfds, readfds, writefds, exceptfds, timeout_ms, sigmask);
+    return select_poll(nfds, readfds, writefds, exceptfds, timeout, sigmask);
 }

@@ -686,6 +686,9 @@ WEAK int connect_attach(unsigned nd,
                           L(index), L(flags)));
 }
 
+/* EOK and the endpoint cap in *cap, or a negative errno as the other _r calls
+ * return; errno is left alone.
+ */
 WEAK int connect_attach_cap_r(unsigned nd,
                               int pid,
                               int chid,
@@ -693,27 +696,12 @@ WEAK int connect_attach_cap_r(unsigned nd,
                               int flags,
                               uint64_t *cap)
 {
-    struct connect_attach_cap_info {
-        uint32_t nd;
-        uint32_t srcnd;
-        int32_t pid;
-        int32_t tid;
-        int32_t chid;
-        int32_t scoid;
-        int32_t coid;
-        uint32_t msglen;
-        uint32_t srcmsglen;
-        uint32_t dstmsglen;
-        int16_t priority;
-        uint16_t flags;
-        uint32_t endpoint_rights;
-        uint64_t endpoint_cap;
-    } info;
-    int coid;
-    int saved_errno;
+    struct _server_info info;
+    long coid;
+    long r;
 
     if (!cap)
-        return EINVAL;
+        return -EINVAL;
     *cap = 0;
 
     /* The cap aliases the connection created by connect_attach; the numeric
@@ -722,15 +710,14 @@ WEAK int connect_attach_cap_r(unsigned nd,
      * cap. A coid-free, independently-lifetimed cap would need a kernel
      * cap-only attach path — add that if the fd slot matters.
      */
-    coid = connect_attach(nd, pid, chid, index, flags);
-    if (coid == -1)
-        return errno;
-    if (__sc_err(__sc3(__KSYS_CONNECT_SERVER_INFO, L(0), L((uint64_t) coid),
-                       L(&info))) == -1) {
-        saved_errno = errno;
-        (void) __sc_err(__sc1(__KSYS_CONNECT_DETACH, L((uint64_t) coid)));
-        errno = saved_errno;
-        return saved_errno;
+    coid = __sc5(__KSYS_CONNECT_ATTACH, L(nd), L(pid), L(chid), L(index),
+                 L(flags));
+    if (coid < 0)
+        return (int) coid;
+    r = __sc3(__KSYS_CONNECT_SERVER_INFO, L(0), L((uint64_t) coid), L(&info));
+    if (r < 0) {
+        (void) __sc1(__KSYS_CONNECT_DETACH, L((uint64_t) coid));
+        return (int) r;
     }
     *cap = info.endpoint_cap;
     return EOK;
@@ -743,7 +730,7 @@ connect_attach_cap(unsigned nd, int pid, int chid, unsigned index, int flags)
     int r = connect_attach_cap_r(nd, pid, chid, index, flags, &cap);
 
     if (r != EOK) {
-        errno = r;
+        errno = -r;
         return 0;
     }
     return cap;

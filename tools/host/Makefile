@@ -35,7 +35,7 @@ PROGS = $(BUILD_BASE)/mkasmoff $(BUILD_BASE)/mkromfs $(BUILD_BASE)/treeromfs \
         $(BUILD_BASE)/bootstrap-manifest-test $(BUILD_BASE)/elf-range-test \
         $(BUILD_BASE)/ldso-hash-test $(BUILD_BASE)/ldso-page-test \
         $(BUILD_BASE)/ldso-parse-test $(BUILD_BASE)/ldso-path-test \
-        $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
+        $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/select-deadline-test $(BUILD_BASE)/notify-batch-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
         $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
         $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
         $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test $(BUILD_BASE)/page-merge-test \
@@ -92,6 +92,14 @@ $(BUILD_BASE)/tty-ldisc-test: $(TEST_DIR)/test-tty-ldisc.c ../../lib/libc/ioserv
 	$(msg) HOSTCC $(notdir $@)
 	$(Q)$(HOST_CC) -I../../include -I../../internal/include $(HOST_CFLAGS) \
 	    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -o $@ $(filter %.c,$^)
+
+# select()/pselect() past one poll wait, with the wait limit lowered to 100 ms
+# and a fake poll that lets the time it was asked for pass.
+$(BUILD_BASE)/select-deadline-test: $(TEST_DIR)/test-select-deadline.c ../../lib/libc/posix/select.c
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) -Wno-clobbered -pthread -I../../lib/libc/internal \
+	    -o $@ $(TEST_DIR)/test-select-deadline.c
 
 $(BUILD_BASE)/spawn-search-test: $(TEST_DIR)/test-spawn-search.c ../../lib/libc/spawn/posix-spawnp.c \
                                 ../../internal/include/exec-path.h ../../lib/libc/internal/exec-path-default.h
@@ -213,6 +221,15 @@ $(BUILD_BASE)/serial-reply-test: $(TEST_DIR)/test-serial-reply.c $(SERIAL_DIR)/s
 	$(Q)$(HOST_CC) -I$(SERIAL_DIR) -I../../include -I../../internal/include $(HOST_CFLAGS) \
 	    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -o $@ $(TEST_DIR)/test-serial-reply.c \
 	    $(NOTIFY_LIST)
+
+# The first pollfd batch of the libc _IO_NOTIFY handler against a receive
+# buffer that still holds an earlier, longer notify; IPC and lookup stubbed.
+$(BUILD_BASE)/notify-batch-test: $(TEST_DIR)/test-notify-batch.c ../../lib/libc/ioserv/notify-handler.c
+	@mkdir -p $(@D)
+	$(msg) HOSTCC $(notdir $@)
+	$(Q)$(HOST_CC) -I../../include -I../../internal/include -I../../lib/libc/internal \
+	    -I../../lib/libc/ioserv $(HOST_CFLAGS) -U_FORTIFY_SOURCE \
+	    -D_FORTIFY_SOURCE=0 -o $@ $(TEST_DIR)/test-notify-batch.c
 
 # libc confstr() against a stubbed roottask whose reply holds a few bytes, so a
 # value needs many continuation requests.
@@ -582,7 +599,7 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
             $(BUILD_BASE)/bootstrap-manifest-test $(BUILD_BASE)/elf-range-test \
             $(BUILD_BASE)/ldso-hash-test $(BUILD_BASE)/ldso-page-test \
             $(BUILD_BASE)/ldso-parse-test $(BUILD_BASE)/ldso-path-test \
-            $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
+            $(BUILD_BASE)/ticket-lock-test $(BUILD_BASE)/tty-ldisc-test $(BUILD_BASE)/spawn-search-test $(BUILD_BASE)/select-deadline-test $(BUILD_BASE)/notify-batch-test $(BUILD_BASE)/cpio-parser-test $(BUILD_BASE)/startup-strtoul-test $(BUILD_BASE)/spawn-fd-policy-test $(BUILD_BASE)/loader-end-test \
             $(BUILD_BASE)/serial-reply-test $(BUILD_BASE)/open-bind-test $(BUILD_BASE)/outcomes-test \
             $(BUILD_BASE)/confstr-test $(BUILD_BASE)/rtc-boot-time-test \
             $(BUILD_BASE)/sv39-lookup-test $(BUILD_BASE)/sv39-manip-test $(BUILD_BASE)/sv39-poison-test $(BUILD_BASE)/page-merge-test \
@@ -610,6 +627,8 @@ host-tests: $(BUILD_BASE)/path-normalize-test $(BUILD_BASE)/cap-table-test \
 	$(Q)$(BUILD_BASE)/startup-strtoul-test
 	$(Q)$(BUILD_BASE)/tty-ldisc-test
 	$(Q)$(BUILD_BASE)/spawn-search-test
+	$(Q)$(BUILD_BASE)/select-deadline-test
+	$(Q)$(BUILD_BASE)/notify-batch-test
 	$(Q)$(BUILD_BASE)/ticket-lock-test
 	$(Q)$(BUILD_BASE)/spawn-fd-policy-test
 	$(Q)$(BUILD_BASE)/loader-end-test

@@ -30,6 +30,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/poll.h>
 #include <sys/wait.h>
 #include <sys/states.h>
 #include <sys/rtmux-core.h>
@@ -1538,7 +1539,8 @@ enum eintr_kind {
     EK_SLEEP,
     EK_SEM,
     EK_COND,
-    EK_WAITPID
+    EK_WAITPID,
+    EK_POLL
 };
 
 static struct {
@@ -1555,6 +1557,7 @@ static struct {
     volatile long rem_ns; /* nanosleep remainder, -1 when not reported */
     volatile unsigned sleep_rem;
     volatile char byte;
+    int poll_ms; /* EK_POLL timeout */
 } ej;
 
 static volatile sig_atomic_t eintr_hits;
@@ -1617,6 +1620,12 @@ static void *eintr_worker(void *arg)
     case EK_WAITPID:
         ej.ret = waitpid(ej.child, NULL, 0);
         break;
+    case EK_POLL: {
+        struct pollfd pfd = {.fd = ej.fds[0], .events = POLLIN};
+
+        ej.ret = poll(&pfd, 1, ej.poll_ms);
+        break;
+    }
     }
     ej.err = errno;
     __atomic_store_n(&ej.done, 1, __ATOMIC_RELEASE);
@@ -1644,6 +1653,8 @@ static int eintr_state(int kind)
         return STATE_SEM;
     case EK_COND:
         return STATE_CONDVAR;
+    case EK_POLL:
+        return STATE_RECEIVE;
     default:
         return STATE_REPLY;
     }
@@ -1773,6 +1784,35 @@ static void test_eintr_cond_wait(void)
     if (t)
         pthread_join(t, NULL);
     eintr_uninstall();
+}
+
+/* A plain poll() waits on a private channel for readiness pulses: a caught
+ * signal must still end it with EINTR, with no timeout and with one.
+ */
+static void test_eintr_poll(void)
+{
+    static const int timeouts[] = {-1, 30000};
+    pthread_t t;
+
+    for (unsigned i = 0; i < sizeof timeouts / sizeof timeouts[0]; i++) {
+        char name[80];
+
+        eintr_reset_pipe();
+        eintr_install(0);
+        ej.poll_ms = timeouts[i];
+        t = eintr_start(EK_POLL);
+        (void) kill(getpid(), SIGUSR1);
+        snprintf(name, sizeof name,
+                 "eintr_poll: poll(timeout %d) returns EINTR", timeouts[i]);
+        check(eintr_wait_done(2000) && ej.ret == -1 && ej.err == EINTR, name,
+              "not interrupted");
+        if (!ej.done)
+            (void) write(ej.fds[1], "x", 1);
+        if (t)
+            pthread_join(t, NULL);
+        eintr_uninstall();
+        eintr_close_pipe();
+    }
 }
 
 /* SA_RESTART: the handler runs but the read keeps blocking and later gets data.
@@ -2244,6 +2284,7 @@ static void test_eintr(void)
     test_eintr_nanosleep();
     test_eintr_sem_wait();
     test_eintr_cond_wait();
+    test_eintr_poll();
     test_restart_read();
     test_eintr_masked_thread();
     test_eintr_one_waiter();

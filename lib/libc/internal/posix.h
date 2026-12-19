@@ -35,9 +35,21 @@ int __atfd_abspath(int dirfd,
                    char *out,
                    size_t outsz) __hidden;
 int __chdir_resolve(const char *path, char *out, size_t outsz) __hidden;
+
+/* After each wait of __poll_pselect, given its result: above 0 to wait again
+ * for *timeout_ms, 0 to return the result, -1 (errno set) to fail. A NULL more
+ * makes the call a single wait.
+ */
+typedef int (*__poll_more_t)(struct pollfd *fds,
+                             nfds_t nfds,
+                             int ready,
+                             void *arg,
+                             int *timeout_ms);
 int __poll_pselect(struct pollfd *fds,
                    nfds_t nfds,
                    int timeout_ms,
-                   const sigset_t *sigmask) __hidden;
+                   const sigset_t *sigmask,
+                   __poll_more_t more,
+                   void *arg) __hidden;
 
 #endif /* _RTMUX_LIBC_POSIX_H */

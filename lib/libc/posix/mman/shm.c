@@ -17,12 +17,24 @@
 
 #define SHM_PREFIX "/dev/shmem"
 
+/* One rule for every shm name: a slash, then one component that is not empty,
+ * "." or "..". POSIX leaves a further slash implementation-defined; refusing it
+ * keeps every object that shm_open can create removable by shm_unlink.
+ */
+static int shm_name_ok(const char *path)
+{
+    if (!path || path[0] != '/' || path[1] == '\0' || strchr(path + 1, '/') ||
+        strcmp(path, "/.") == 0 || strcmp(path, "/..") == 0) {
+        errno = EINVAL;
+        return 0;
+    }
+    return 1;
+}
+
 int shm_open(const char *path, int oflag, mode_t mode)
 {
-    if (!path || path[0] != '/') {
-        errno = EINVAL;
+    if (!shm_name_ok(path))
         return -1;
-    }
     return _connect_object(path, SHM_PREFIX, mode, oflag, _FTYPE_SHMEM, 0, 0,
                            NULL);
 }
@@ -31,14 +43,8 @@ int shm_unlink(const char *path)
 {
     char *full;
 
-    if (!path || path[0] != '/') {
-        errno = EINVAL;
+    if (!shm_name_ok(path))
         return -1;
-    }
-    if (strchr(path + 1, '/')) {
-        errno = EINVAL;
-        return -1;
-    }
     full = malloc(sizeof(SHM_PREFIX) + strlen(path));
     if (!full) {
         errno = ENOMEM;

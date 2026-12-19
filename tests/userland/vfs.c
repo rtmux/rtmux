@@ -751,6 +751,31 @@ static void test_posix_shm_contract(void)
     errno = 0;
     check(shm_unlink("bad/name") == -1 && errno == EINVAL,
           "shm_unlink bad name", "expected EINVAL");
+
+    /* One name rule for both calls: an object shm_open could create must be
+     * removable by shm_unlink, so a further slash, "." and ".." fail both.
+     */
+    {
+        static const char *const bad[] = {"/rtmux-shm/nested", "/", "/.", "/.."};
+        char detail[96];
+
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            int ofd, oerr, urc, uerr;
+
+            errno = 0;
+            ofd = shm_open(bad[i], O_RDWR | O_CREAT, 0600);
+            oerr = errno;
+            errno = 0;
+            urc = shm_unlink(bad[i]);
+            uerr = errno;
+            snprintf(detail, sizeof detail, "%s: open %d/%d unlink %d/%d", bad[i],
+                     ofd, oerr, urc, uerr);
+            check(ofd == -1 && oerr == EINVAL && urc == -1 && uerr == EINVAL,
+                  "shm_open and shm_unlink share one name rule", detail);
+            if (ofd != -1)
+                (void) close(ofd);
+        }
+    }
 }
 
 static atomic_int pause_signal_seen;
@@ -797,6 +822,70 @@ static void test_pause_returns_after_caught_signal(void)
     (void) sigaction(SIGUSR1, &old, NULL);
 }
 
+/* Write the pipe once the poller is seen blocked in its wait (or, failing
+ * that, after the state wait gives up, so it cannot stay blocked forever).
+ */
+struct poll_late_write {
+    pthread_t poller;
+    int fd;
+    bool blocked;
+};
+
+static void *poll_write_when_blocked(void *arg)
+{
+    struct poll_late_write *w = arg;
+
+    w->blocked = wait_thread_state(w->poller, STATE_RECEIVE);
+    (void) write(w->fd, "b", 1);
+    return NULL;
+}
+
+/* POSIX: poll treats any negative timeout as infinite, not only -1. With -2,
+ * a ready descriptor returns at once, and with none ready poll blocks until
+ * one is. (A caught signal does not end a plain poll here: only pselect
+ * registers its wait to be woken, so that is not checked.)
+ */
+static void test_poll_negative_timeout(void)
+{
+    struct poll_late_write w;
+    struct pollfd pfd;
+    pthread_t tid;
+    char detail[96];
+    int fds[2], rc, err;
+
+    if (pipe(fds) != 0) {
+        test_fail("poll negative timeout pipe fixture", strerror(errno));
+        return;
+    }
+    (void) write(fds[1], "r", 1);
+    pfd = (struct pollfd){.fd = fds[0], .events = POLLIN};
+    errno = 0;
+    rc = poll(&pfd, 1, -2);
+    snprintf(detail, sizeof detail, "rc=%d errno=%d revents=%#x", rc, errno,
+             (unsigned) pfd.revents);
+    check(rc == 1 && (pfd.revents & POLLIN), "poll timeout -2 returns a ready fd",
+          detail);
+    (void) read(fds[0], &rc, 1);
+
+    w = (struct poll_late_write){.poller = pthread_self(), .fd = fds[1]};
+    if (pthread_create(&tid, NULL, poll_write_when_blocked, &w) != 0) {
+        test_fail("poll negative timeout writer", "pthread_create failed");
+        goto out;
+    }
+    pfd = (struct pollfd){.fd = fds[0], .events = POLLIN};
+    errno = 0;
+    rc = poll(&pfd, 1, -2);
+    err = errno;
+    (void) pthread_join(tid, NULL);
+    snprintf(detail, sizeof detail, "rc=%d errno=%d revents=%#x blocked=%d", rc,
+             err, (unsigned) pfd.revents, (int) w.blocked);
+    check(rc == 1 && (pfd.revents & POLLIN) && w.blocked,
+          "poll timeout -2 blocks until a descriptor is ready", detail);
+out:
+    (void) close(fds[0]);
+    (void) close(fds[1]);
+}
+
 static void test_posix_stubs_fail_closed(void)
 {
     struct rusage usage;
@@ -807,9 +896,7 @@ static void test_posix_stubs_fail_closed(void)
     errno = 0;
     check(poll(NULL, 0, 0) == 0, "poll zero fds immediate",
           "nfds==0 with zero timeout must return immediately");
-    errno = 0;
-    check(poll(NULL, 0, -2) == -1 && errno == EINVAL,
-          "poll rejects bad timeout", "timeout less than -1 must fail");
+    test_poll_negative_timeout();
 
     /* tcflush, tcdrain, tcsendbreak, and tcflow are backed by the terminal
      * drivers. TCOOFF/TCOON are successful no-ops on RTMux's synchronous
@@ -4254,6 +4341,78 @@ static void test_posix_poll_hup(void)
         }
         (void) close(fds[0]);
     }
+}
+
+/* poll reports POLLERR and POLLHUP whether asked for or not; select must put
+ * a descriptor only in the sets it was requested in. A pipe write end whose
+ * reader closed polls POLLERR; a read end whose writer closed polls POLLHUP.
+ */
+static void test_select_error_sets(void)
+{
+    fd_set rset, wset, eset;
+    struct timeval tv = {0};
+    char detail[96];
+    int fds[2], rc;
+
+    if (pipe(fds) != 0) {
+        test_fail("select error sets pipe fixture", strerror(errno));
+        return;
+    }
+    (void) close(fds[0]);
+    FD_ZERO(&rset);
+    FD_ZERO(&wset);
+    FD_ZERO(&eset);
+    FD_SET(fds[1], &wset);
+    rc = select(fds[1] + 1, &rset, &wset, &eset, &tv);
+    snprintf(detail, sizeof detail, "rc=%d r=%d w=%d e=%d", rc,
+             FD_ISSET(fds[1], &rset), FD_ISSET(fds[1], &wset),
+             FD_ISSET(fds[1], &eset));
+    check(rc == 1 && FD_ISSET(fds[1], &wset) && !FD_ISSET(fds[1], &rset) &&
+              !FD_ISSET(fds[1], &eset),
+          "select error on a write-only request stays out of readfds", detail);
+
+    FD_ZERO(&rset);
+    FD_ZERO(&wset);
+    FD_ZERO(&eset);
+    FD_SET(fds[1], &eset);
+    rc = select(fds[1] + 1, &rset, &wset, &eset, &tv);
+    snprintf(detail, sizeof detail, "rc=%d r=%d w=%d", rc,
+             FD_ISSET(fds[1], &rset), FD_ISSET(fds[1], &wset));
+    check(rc == 0 && !FD_ISSET(fds[1], &rset) && !FD_ISSET(fds[1], &wset),
+          "select error on an except-only request sets no read or write bit",
+          detail);
+
+    /* That unasked error is no answer: a timed select waits its timeout. */
+    {
+        struct timeval wait = {.tv_usec = 200000};
+        uint64_t t0 = test_mono_ns();
+        long ms;
+
+        FD_ZERO(&eset);
+        FD_SET(fds[1], &eset);
+        rc = select(fds[1] + 1, NULL, NULL, &eset, &wait);
+        ms = (long) ((test_mono_ns() - t0) / 1000000ULL);
+        snprintf(detail, sizeof detail, "rc=%d e=%d after %ld ms", rc,
+                 FD_ISSET(fds[1], &eset), ms);
+        check(rc == 0 && !FD_ISSET(fds[1], &eset) && ms >= 190,
+              "select error on an except-only request waits the timeout",
+              detail);
+    }
+    (void) close(fds[1]);
+
+    if (pipe(fds) != 0) {
+        test_fail("select error sets pipe fixture", strerror(errno));
+        return;
+    }
+    (void) close(fds[1]);
+    FD_ZERO(&rset);
+    FD_ZERO(&wset);
+    FD_SET(fds[0], &wset);
+    rc = select(fds[0] + 1, &rset, &wset, NULL, &tv);
+    snprintf(detail, sizeof detail, "rc=%d r=%d", rc, FD_ISSET(fds[0], &rset));
+    check(rc >= 0 && !FD_ISSET(fds[0], &rset),
+          "select hangup on a write-only request stays out of readfds", detail);
+    (void) close(fds[0]);
 }
 
 /* select() over poll(): non-blocking readiness, the FD_* macros, a bounded
@@ -12616,6 +12775,50 @@ static void endpoint_probe_stop(struct endpoint_probe_args *args,
     }
 }
 
+/* connect_attach_cap_r follows the _r convention: EOK and the cap, or a
+ * negative errno with errno left alone. connect_attach_cap maps a failure to
+ * 0 and a positive errno.
+ */
+static void test_connect_attach_cap_r_convention(void)
+{
+    uint64_t cap = 1;
+    char detail[96];
+    int chid, r;
+
+    errno = 12345;
+    r = connect_attach_cap_r(0, getpid(), -1, RTMUX_SIDE_CHANNEL, 0, &cap);
+    snprintf(detail, sizeof detail, "r=%d errno=%d cap=%llu", r, errno,
+             (unsigned long long) cap);
+    check(r < 0 && errno == 12345 && cap == 0,
+          "connect_attach_cap_r bad chid: negative errno, errno untouched", detail);
+
+    errno = 12345;
+    r = connect_attach_cap_r(0, getpid(), -1, RTMUX_SIDE_CHANNEL, 0, NULL);
+    snprintf(detail, sizeof detail, "r=%d errno=%d", r, errno);
+    check(r == -EINVAL && errno == 12345, "connect_attach_cap_r NULL cap: -EINVAL",
+          detail);
+
+    errno = 0;
+    cap = connect_attach_cap(0, getpid(), -1, RTMUX_SIDE_CHANNEL, 0);
+    snprintf(detail, sizeof detail, "cap=%llu errno=%d", (unsigned long long) cap,
+             errno);
+    check(cap == 0 && errno > 0, "connect_attach_cap bad chid: 0, positive errno",
+          detail);
+
+    chid = channel_create(0);
+    if (chid == -1) {
+        test_fail("connect_attach_cap_r fixture channel", strerror(errno));
+        return;
+    }
+    cap = 0;
+    r = connect_attach_cap_r(0, getpid(), chid, RTMUX_SIDE_CHANNEL, 0, &cap);
+    snprintf(detail, sizeof detail, "r=%d cap=%llu", r, (unsigned long long) cap);
+    check(r == EOK && cap != 0, "connect_attach_cap_r success: EOK and a cap", detail);
+    if (r == EOK && cap != 0)
+        (void) __connect_detach(cap);
+    (void) channel_destroy(chid);
+}
+
 static void test_endpoint_cap_lifecycle_handles(void)
 {
     enum {
@@ -15597,6 +15800,7 @@ void test_vfs(void)
     test_posix_poll_blocking();
     test_posix_poll_hup();
     test_posix_select();
+    test_select_error_sets();
     test_posix_at_fd_relative();
     test_posix_pipe_access_mode();
     test_posix_lstat();
@@ -15636,6 +15840,7 @@ void test_vfs(void)
     test_cap_self_introspection();
     test_cap_self_native_messages();
     test_endpoint_cap_lifecycle_handles();
+    test_connect_attach_cap_r_convention();
     test_endpoint_single_consumer();
     test_logger_native_messages();
     test_namespace_version();
