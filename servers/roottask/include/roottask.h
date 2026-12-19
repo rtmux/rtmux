@@ -46,6 +46,13 @@ void *loader_load(void *lcp);
 /* devnull.c */
 void devnull_init(void);
 int devnull_notify(ioserv_context_t *ctp, io_notify_t *msg, void *ocb);
+int devnull_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb);
+int devnull_openfd(ioserv_context_t *ctp, io_openfd_t *msg, void *ocb);
+int devnull_stat_fill(ioserv_context_t *ctp,
+                      io_stat_t *msg,
+                      ino_t ino,
+                      dev_t devno);
+extern const ioserv_connect_ops_t devnull_connect_funcs;
 
 /* devtty.c */
 void devtty_init(void);

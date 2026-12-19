@@ -686,11 +686,7 @@ static int cpiofs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *handle)
     if (msg->i.devctl_cmd == DEVCTL_GET_MOUNT_FLAGS) {
         /* Report as read-only but NOT noexec — executables are allowed */
         int flags = _MOUNT_READONLY;
-        memset(&msg->o, 0, sizeof(msg->o));
-        msg->o.ret_val = EOK;
-        msg->o.nbytes = sizeof(flags);
-        memcpy(&msg->o + 1, &flags, sizeof(flags));
-        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(flags));
+        return ioserv_devctl_reply(ctp, msg, &flags, sizeof flags);
     }
 
     if (msg->i.devctl_cmd == DEVCTL_STATVFS) {
@@ -705,10 +701,7 @@ static int cpiofs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *handle)
         stv->f_flag = ST_RDONLY;
         stv->f_namemax = NAME_MAX;
         memcpy(stv->f_basetype, "cpiofs", sizeof("cpiofs"));
-        memset(&msg->o, 0, sizeof(msg->o));
-        msg->o.ret_val = EOK;
-        msg->o.nbytes = sizeof(*stv);
-        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(*stv));
+        return ioserv_devctl_reply(ctp, msg, stv, sizeof *stv);
     }
 
     return ENOSYS;
@@ -773,17 +766,6 @@ static int cpiofs_mmap(ioserv_context_t *ctp, io_mmap_t *msg, void *handle)
 }
 
 /* Function tables and initialization */
-static int cpiofs_sync(ioserv_context_t *ctp, io_sync_t *msg, void *handle)
-{
-    (void) ctp;
-    (void) msg;
-    (void) handle;
-
-    /* cpiofs is read-only and RAM-backed: nothing to flush, so the sync is
-     * trivially complete.
-     */
-    return EOK;
-}
 
 static const ioserv_ops_t cpiofs_io_funcs = {
     .nfuncs = IOSERV_IO_NFUNCS,
@@ -794,7 +776,7 @@ static const ioserv_ops_t cpiofs_io_funcs = {
     .fdinfo = cpiofs_fdinfo,
     .lseek = cpiofs_lseek,
     .mmap = cpiofs_mmap,
-    .sync = cpiofs_sync,
+    .sync = ioserv_sync_nothing,
 };
 
 static const ioserv_connect_ops_t cpiofs_connect_funcs = {

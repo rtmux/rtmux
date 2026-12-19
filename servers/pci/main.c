@@ -9,6 +9,7 @@
 
 #include "args.h"
 #include "globals.h"
+#include <sys/ioserv-open.h>
 
 #define PCI_MODE (S_IFCHR | 0600)
 
@@ -189,11 +190,7 @@ static int PCI_Open(ioserv_context_t *ctp,
 
     (void) handle;
     (void) extra;
-    if (msg->connect.subtype != _IO_CONNECT_OPEN &&
-        msg->connect.subtype != _IO_CONNECT_COMBINE &&
-        msg->connect.subtype != _IO_CONNECT_COMBINE_CLOSE)
-        return ENOSYS;
-    if (msg->connect.file_type != _FTYPE_ANY)
+    if (!ioserv_open_is_open(msg) || msg->connect.file_type != _FTYPE_ANY)
         return ENOSYS;
     want = msg->connect.ioflag & (_IO_FLAG_RD | _IO_FLAG_WR);
     if (want != 0) {
@@ -212,8 +209,7 @@ static int PCI_Open(ioserv_context_t *ctp,
         return ENFILE;
     }
 
-    ocb->ioflag =
-        msg->connect.ioflag & (~(unsigned) _IO_FLAG_MASK | msg->connect.access);
+    ocb->ioflag = ioserv_open_ioflag(msg);
     if (ioserv_open_bind(ctp, ocb, &io_funcs) == -1) {
         int rc = errno;
 

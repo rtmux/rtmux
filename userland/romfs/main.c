@@ -35,7 +35,7 @@ struct fs_ocb;
 #include <sys/ioserv.h>
 #include <sys/rtmux-core.h>
 #include <devctl/common.h>
-#include <io-oflag.h>
+#include <sys/ioserv-devctl.h>
 
 #include "fs.h"
 #include "bio.h"
@@ -490,37 +490,31 @@ static int fs_devctl(ioserv_context_t *ctp,
                      struct fs_ocb *ocb)
 {
     union {
-        int oflag;
-        int mountflag;
         struct statvfs stv;
     } *data = (void *) (msg + 1);
+    int oflag, err;
 
     if (msg->i.devctl_cmd == DEVCTL_GET_FLAGS) {
         if (!ocb)
             return EINVAL;
-        data->oflag = io_oflag(ocb->ioflag, ~0u);
-        memset(&msg->o, 0, sizeof(msg->o));
-        msg->o.ret_val = EOK;
-        msg->o.nbytes = sizeof(data->oflag);
-        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(data->oflag));
+        oflag = io_oflag(ocb->ioflag, ~0u);
+        return ioserv_devctl_reply(ctp, msg, &oflag, sizeof oflag);
     }
 
     if (msg->i.devctl_cmd == DEVCTL_SET_FLAGS) {
         if (!ocb)
             return EINVAL;
-        ocb->ioflag = (ocb->ioflag & ~(unsigned) O_SETFLAG) |
-                      ((unsigned) data->oflag & (unsigned) O_SETFLAG);
+        if ((err = ioserv_devctl_int(ctp, msg, &oflag)) != EOK)
+            return err;
+        ocb->ioflag = io_setflag(ocb->ioflag, oflag);
         return EOK;
     }
 
     if (msg->i.devctl_cmd == DEVCTL_GET_MOUNT_FLAGS) {
         /* Read-only filesystem, but executables are allowed */
         int flags = _MOUNT_READONLY;
-        memset(&msg->o, 0, sizeof(msg->o));
-        msg->o.ret_val = EOK;
-        msg->o.nbytes = sizeof(flags);
-        memcpy(&msg->o + 1, &flags, sizeof(flags));
-        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(flags));
+
+        return ioserv_devctl_reply(ctp, msg, &flags, sizeof flags);
     }
 
     if (msg->i.devctl_cmd == DEVCTL_STATVFS) {
@@ -538,10 +532,7 @@ static int fs_devctl(ioserv_context_t *ctp,
         data->stv.f_flag = ST_RDONLY;
         data->stv.f_namemax = ROMFS_NAMESIZ - 1;
         snprintf(data->stv.f_basetype, sizeof(data->stv.f_basetype), "romfs");
-        memset(&msg->o, 0, sizeof(msg->o));
-        msg->o.ret_val = EOK;
-        msg->o.nbytes = sizeof(data->stv);
-        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(data->stv));
+        return ioserv_devctl_reply(ctp, msg, &data->stv, sizeof data->stv);
     }
 
     return ENOSYS;
@@ -596,17 +587,6 @@ static int fs_mmap(ioserv_context_t *ctp, io_mmap_t *msg, struct fs_ocb *ocb)
 
 /* Function tables and main */
 
-static int fs_sync(ioserv_context_t *ctp, io_sync_t *msg, struct fs_ocb *ocb)
-{
-    (void) ctp;
-    (void) msg;
-    (void) ocb;
-
-    /* romfs is read-only and RAM-backed: nothing to flush, so the sync is
-     * trivially complete.
-     */
-    return EOK;
-}
 
 static int fs_fdinfo(ioserv_context_t *ctp,
                      io_fdinfo_t *msg,
@@ -645,7 +625,7 @@ static const ioserv_ops_t fs_io_funcs = {
     .fdinfo = fs_fdinfo,
     .lseek = fs_lseek,
     .mmap = fs_mmap,
-    .sync = fs_sync,
+    .sync = ioserv_sync_nothing,
 };
 
 /* A rename first asks whether the old name is here, then to rename it, which

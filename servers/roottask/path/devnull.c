@@ -7,6 +7,7 @@
 
 #include <fcntl.h>
 #include <devctl/common.h>
+#include <sys/ioserv-devctl.h>
 #include "externs.h"
 #include "pinode.h"
 
@@ -50,51 +51,51 @@ static int null_write(ioserv_context_t *ctp, io_write_t *msg, void *ocb)
     return EOK;
 }
 
-static int null_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
+/* The stat of an empty character device anybody may read and write: /dev/null,
+ * and /dev/zero, /dev/tty and /dev/std* with their own inode and device number.
+ */
+int devnull_stat_fill(ioserv_context_t *ctp,
+                      io_stat_t *msg,
+                      ino_t ino,
+                      dev_t devno)
 {
     memset(&msg->o, 0x00, sizeof msg->o);
-    msg->o.st_ino = PINO_NULL;
+    msg->o.st_ino = ino;
     msg->o.st_size = 0;
     msg->o.st_ctime = msg->o.st_mtime = msg->o.st_atime = time(0);
     msg->o.st_mode = 0666 | S_IFCHR;
     msg->o.st_nlink = 1;
     msg->o.st_dev = (ctp->info.srcnd << RTMUX_NODE_BITS) | path_devno;
-    msg->o.st_rdev = (ctp->info.srcnd << RTMUX_NODE_BITS) | null_devno;
+    msg->o.st_rdev = (ctp->info.srcnd << RTMUX_NODE_BITS) | devno;
     return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
 }
 
-static int null_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
+static int null_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
 {
-    union {
-        int oflag;
-        int mountflag;
-    } *data = (void *) (msg + 1);
-    uintptr_t ioflag = (uintptr_t) ocb;
-    unsigned nbytes = 0;
+    (void) ocb;
+    return devnull_stat_fill(ctp, msg, PINO_NULL, null_devno);
+}
+
+/* The open flags, and nothing else, for /dev/null and /dev/zero. */
+int devnull_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *ocb)
+{
+    int oflag;
 
     switch ((unsigned) msg->i.devctl_cmd) {
     case DEVCTL_GET_FLAGS:
-        data->oflag = (int) ((ioflag & ~(uintptr_t) O_ACCMODE) |
-                             ((ioflag - 1) & O_ACCMODE));
-        nbytes = (unsigned) sizeof data->oflag;
-        break;
+        oflag = io_oflag((unsigned) (uintptr_t) ocb, ~0u);
+        return ioserv_devctl_reply(ctp, msg, &oflag, sizeof oflag);
 
     case DEVCTL_SET_FLAGS:
-        break;
+        return EOK;
 
     default:
         return ENOSYS;
     }
-
-    if (nbytes) {
-        msg->o.ret_val = 0;
-        return IOSERV_PTR(ctp, &msg->o, sizeof msg->o + nbytes);
-    }
-    return EOK;
 }
 
 /* _IO_NOTIFY: reads and writes never block, so input and output are always
- * ready. /dev/zero shares this.
+ * ready. /dev/zero shares this, the devctl, _IO_OPENFD and the open.
  */
 int devnull_notify(ioserv_context_t *ctp, io_notify_t *msg, void *ocb)
 {
@@ -102,7 +103,7 @@ int devnull_notify(ioserv_context_t *ctp, io_notify_t *msg, void *ocb)
     return ioserv_notify_ready(ctp, msg, 0);
 }
 
-static int null_openfd(ioserv_context_t *ctp, io_openfd_t *msg, void *ocb)
+int devnull_openfd(ioserv_context_t *ctp, io_openfd_t *msg, void *ocb)
 {
     uintptr_t source = (uintptr_t) ocb;
     uintptr_t requested = msg->i.ioflag;
@@ -121,9 +122,9 @@ static const ioserv_ops_t null_io_funcs = {
     .read = null_read,
     .write = null_write,
     .stat = null_stat,
-    .devctl = null_devctl,
+    .devctl = devnull_devctl,
     .notify = devnull_notify,
-    .openfd = null_openfd,
+    .openfd = devnull_openfd,
 };
 
 static int null_open(ioserv_context_t *ctp,
@@ -138,14 +139,14 @@ static int null_open(ioserv_context_t *ctp,
     return EOK;
 }
 
-static const ioserv_connect_ops_t null_connect_funcs = {
+const ioserv_connect_ops_t devnull_connect_funcs = {
     .nfuncs = IOSERV_CONNECT_NFUNCS,
     .open = null_open,
 };
 
 void devnull_init(void)
 {
-    ioserv_attach(dpp, NULL, "/dev/null", 0, 0, &null_connect_funcs,
+    ioserv_attach(dpp, NULL, "/dev/null", 0, 0, &devnull_connect_funcs,
                   &null_io_funcs, 0);
     hwres_proc_devno("dev", &null_devno, -1, 0);
 }

@@ -29,7 +29,7 @@ struct pipe;
 #include <sys/poll.h>
 #include <devctl/tty.h>
 #include <devctl/common.h>
-#include <io-oflag.h>
+#include <sys/ioserv-devctl.h>
 #include <sys/ioserv.h>
 #include <sys/ftype.h>
 #include <sys/iomsg.h>
@@ -37,6 +37,7 @@ struct pipe;
 #include <sys/rtmux-core.h>
 #include <sys/siginfo.h>
 #include <sys/stat.h>
+#include <sys/ioserv-open.h>
 
 #define PIPE_NAME "/dev/pipe"
 #define PIPE_ATOMIC ((size_t) max(PIPE_BUF, _POSIX_PIPE_BUF))
@@ -287,8 +288,7 @@ static int pipe_open_check(ioserv_context_t *ctp,
                            pipe_attr_t *attr,
                            struct _client_info *info)
 {
-    unsigned ioflag =
-        msg->connect.ioflag & (~(unsigned) _IO_FLAG_MASK | msg->connect.access);
+    unsigned ioflag = ioserv_open_ioflag(msg);
     if ((ioflag & (O_SYNC | O_DSYNC | O_RSYNC)) &&
         (!attr->mount || (attr->mount->conf & PIPE_PC_SYNC_IO) == 0))
         return EINVAL;
@@ -323,8 +323,7 @@ static int pipe_ocb_attach(ioserv_context_t *ctp,
     ocb = calloc(1, sizeof(*ocb));
     if (!ocb)
         return errno;
-    ocb->ioflag = (int32_t) (msg->connect.ioflag &
-                             (~(unsigned) _IO_FLAG_MASK | msg->connect.access));
+    ocb->ioflag = (int32_t) ioserv_open_ioflag(msg);
     ocb->attr = attr;
     if (ioserv_open_bind(ctp, ocb, io_funcs) == -1) {
         int status;
@@ -430,45 +429,28 @@ static int pipe_devctl(ioserv_context_t *ctp,
                        io_devctl_t *msg,
                        struct pipe_ocb *ocb)
 {
-    union {
-        int oflag;
-        int mountflag;
-    } *data;
-    unsigned nbytes;
+    int val, err;
 
-    data = (void *) (msg + 1);
-    nbytes = 0;
     switch ((unsigned) msg->i.devctl_cmd) {
     case (unsigned) DEVCTL_GET_FLAGS:
-        data->oflag = io_oflag((unsigned) ocb->ioflag, O_SETFLAG);
-        nbytes = sizeof(data->oflag);
-        break;
+        val = io_oflag((unsigned) ocb->ioflag, O_SETFLAG);
+        return ioserv_devctl_reply(ctp, msg, &val, sizeof val);
     case (unsigned) DEVCTL_SET_FLAGS:
-        /* As dev-nvme: a short message must not have stale dispatch-buffer
-         * bytes taken for the flags.
-         */
-        if (msg->i.nbytes < (int32_t) sizeof(data->oflag) ||
-            (size_t) ctp->size < sizeof(*msg) + sizeof(data->oflag))
-            return EINVAL;
-        if (data->oflag & (O_SYNC | O_DSYNC | O_RSYNC)) {
+        if ((err = ioserv_devctl_int(ctp, msg, &val)) != EOK)
+            return err;
+        if (val & (O_SYNC | O_DSYNC | O_RSYNC)) {
             if (!ocb->attr->mount ||
                 (ocb->attr->mount->conf & PIPE_PC_SYNC_IO) == 0)
                 return EINVAL;
         }
-        ocb->ioflag = (ocb->ioflag & ~O_SETFLAG) | (data->oflag & O_SETFLAG);
-        break;
+        ocb->ioflag = (int32_t) io_setflag((unsigned) ocb->ioflag, val);
+        return EOK;
     case (unsigned) DEVCTL_GET_MOUNT_FLAGS:
-        data->mountflag = 0;
-        nbytes = sizeof(data->mountflag);
-        break;
+        val = 0;
+        return ioserv_devctl_reply(ctp, msg, &val, sizeof val);
     default:
         return IOSERV_DEFAULT;
     }
-    if (nbytes) {
-        msg->o.ret_val = EOK;
-        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + nbytes);
-    }
-    return EOK;
 }
 
 static int pipe_pathconf(ioserv_context_t *ctp, io_pathconf_t *msg)
@@ -1276,24 +1258,18 @@ static int pipe_service_devctl(ioserv_context_t *ctp,
                                io_devctl_t *msg,
                                IOSERV_OCB_T *ocb)
 {
-    pipe_t *pipe;
-    uint32_t *fionread;
-    int error;
+    pipe_t *pipe = OCB2PIPE(ocb);
+    uint32_t fionread;
 
-    pipe = OCB2PIPE(ocb);
     if (S_ISFIFO(pipe->attr.mode) &&
         msg->i.devctl_cmd == DEVCTL_TTY_GET_INPUT_COUNT) {
-        fionread = (uint32_t *) _DEVCTL_DATA(msg->o);
-        msg->o.ret_val = EOK;
-        *fionread = !(ocb->ioflag & _IO_FLAG_RD) ? 0
-                    : (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF)
-                        ? ENDIAN_RET32((uint32_t) pipe->attr.nbytes)
-                        : (uint32_t) pipe->attr.nbytes;
-        error = IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(*fionread));
-    } else {
-        error = pipe_devctl(ctp, msg, ocb);
+        fionread = !(ocb->ioflag & _IO_FLAG_RD) ? 0
+                   : (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF)
+                       ? ENDIAN_RET32((uint32_t) pipe->attr.nbytes)
+                       : (uint32_t) pipe->attr.nbytes;
+        return ioserv_devctl_reply(ctp, msg, &fionread, sizeof fionread);
     }
-    return error;
+    return pipe_devctl(ctp, msg, ocb);
 }
 
 /* pipe_service_unblock() - unblock handler (by rcvid)

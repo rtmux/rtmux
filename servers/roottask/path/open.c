@@ -140,36 +140,23 @@ static int node_close_ocb(ioserv_context_t *ctp, void *reserved, void *vocb)
 
 static int node_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
 {
-    union {
-        int oflag;
-        int mountflag;
-    } *data = (void *) (msg + 1);
-    unsigned nbytes = 0;
+    int val;
 
     switch ((unsigned) msg->i.devctl_cmd) {
     case DEVCTL_GET_FLAGS:
-        data->oflag = O_RDONLY;
-        nbytes = sizeof data->oflag;
-        break;
+        val = O_RDONLY;
+        return ioserv_devctl_reply(ctp, msg, &val, sizeof val);
 
     case DEVCTL_SET_FLAGS:
-        break;
+        return EOK;
 
-    case DEVCTL_GET_MOUNT_FLAGS: {
-        data->mountflag = 0;
-        nbytes = sizeof data->mountflag;
-        break;
-    }
+    case DEVCTL_GET_MOUNT_FLAGS:
+        val = 0;
+        return ioserv_devctl_reply(ctp, msg, &val, sizeof val);
 
     default:
         return IOSERV_DEFAULT;
     }
-
-    if (nbytes) {
-        msg->o.ret_val = 0;
-        return IOSERV_PTR(ctp, &msg->o, sizeof msg->o + nbytes);
-    }
-    return EOK;
 }
 
 #ifdef CONFIG_DEBUG_INJECT

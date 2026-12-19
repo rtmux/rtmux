@@ -12,6 +12,7 @@
 #include <mqueue.h>
 #include <pwd.h>
 #include <devctl.h>
+#include <devctl/common.h>
 #include <devctl/proc.h>
 #include <fcntl.h>
 #include <semaphore.h>
@@ -8959,6 +8960,71 @@ static void test_proc_fd_directory_shape(void)
     (void) close(fd);
 }
 
+/* DEVCTL_SET_FLAGS (F_SETFL) without the oflag it claims is EINVAL in every
+ * service, rather than flags made of bytes an earlier message left behind
+ * (sys/ioserv-devctl.h ioserv_devctl_int); an open for no access reads back as
+ * O_RDONLY from every service, not O_ACCMODE.
+ */
+static void test_devctl_flags_contract(void)
+{
+    static const struct {
+        const char *path;
+        int oflag;
+    } files[] = {
+        {"/usr/conf/passwd", O_RDONLY},                      /* romfs */
+        {"/dev/shmem/rtmux-devctl-flags", O_RDWR | O_CREAT}, /* devmem */
+        {"/proc/self", O_RDONLY},                            /* procfs */
+    };
+    io_devctl_t hdr;
+    char what[96];
+    int fd, rc, before;
+
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+        fd = open(files[i].path, files[i].oflag, 0600);
+        if (fd == -1) {
+            snprintf(what, sizeof what, "devctl flags open %s", files[i].path);
+            test_fail(what, strerror(errno));
+            continue;
+        }
+        before = fcntl(fd, F_GETFL);
+
+        /* No data, by the client's count. */
+        rc = devctl(fd, DEVCTL_SET_FLAGS, NULL, 0, NULL);
+        snprintf(what, sizeof what, "%s: F_SETFL with no oflag", files[i].path);
+        check(rc == EINVAL, what, "an empty DEVCTL_SET_FLAGS must be EINVAL");
+
+        /* An oflag claimed but not sent. */
+        memset(&hdr, 0, sizeof hdr);
+        hdr.i.type = _IO_DEVCTL;
+        hdr.i.combine_len = sizeof hdr.i;
+        hdr.i.devctl_cmd = DEVCTL_SET_FLAGS;
+        hdr.i.nbytes = (int32_t) sizeof(int);
+        errno = 0;
+        rc = (int) msg_send(fd, &hdr.i, sizeof hdr.i, NULL, 0);
+        snprintf(what, sizeof what, "%s: F_SETFL with a cut oflag",
+                 files[i].path);
+        check(rc == -1 && errno == EINVAL, what,
+              "a claimed oflag that was not sent must be EINVAL");
+        snprintf(what, sizeof what, "%s: F_SETFL refusal keeps the flags",
+                 files[i].path);
+        check(before != -1 && fcntl(fd, F_GETFL) == before, what,
+              "a refused DEVCTL_SET_FLAGS must not change the flags");
+        (void) close(fd);
+    }
+    (void) unlink("/dev/shmem/rtmux-devctl-flags");
+
+    fd = open("/dev/null", O_ACCMODE);
+    if (fd == -1) {
+        test_skip("/dev/null open for no access", strerror(errno));
+        return;
+    }
+    rc = fcntl(fd, F_GETFL);
+    snprintf(what, sizeof what, "F_GETFL %#x", rc);
+    check(rc != -1 && (rc & O_ACCMODE) == O_RDONLY,
+          "/dev/null open for no access reads back O_RDONLY", what);
+    (void) close(fd);
+}
+
 static void test_proc_fd_reopen(void)
 {
     char path[64];
@@ -15976,6 +16042,7 @@ void test_vfs(void)
     test_namespace_sandbox_conformance();
     test_proc_fd_directory_shape();
     test_proc_fd_reopen();
+    test_devctl_flags_contract();
     test_proc_fd_closed_descriptor_hidden();
     test_spawn_cloexec_fd_not_inherited();
     test_proc_wait_handle_shape();

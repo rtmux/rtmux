@@ -59,34 +59,6 @@ static bool procfs_ocb_attaches(const struct procfs_ocb *ocb)
            ocb->pid != ROOTTASK_PID;
 }
 
-static int procfs_check_access(mode_t mode,
-                               uid_t uid,
-                               gid_t gid,
-                               mode_t check,
-                               const struct _client_info *info)
-{
-    mode_t allowed;
-
-    if (info->cred.euid == 0)
-        return EOK;
-
-    check &= S_IRWXU;
-    if (check == 0)
-        return EPERM;
-
-    if (info->cred.euid == uid) {
-        allowed = mode;
-    } else {
-        int in_group = info->cred.egid == gid;
-
-        for (uint32_t i = 0; !in_group && i < info->cred.ngroups; i++)
-            in_group = info->cred.grouplist[i] == gid;
-        allowed = in_group ? mode << 3 : mode << 6;
-    }
-
-    return (allowed & check) == check ? EOK : EACCES;
-}
-
 
 /** Proc filesystem callouts for path namespace views. **/
 
@@ -1489,16 +1461,17 @@ static int procfs_devctl(ioserv_context_t *ctp, io_devctl_t *msg, void *vocb)
     prp = 0;
     switch (msg->i.devctl_cmd) {
     case DEVCTL_GET_FLAGS:
-        ioctl->oflag =
-            ocb ? (ocb->ioflag & ~O_ACCMODE) | ((ocb->ioflag - 1) & O_ACCMODE)
-                : O_RDONLY;
+        ioctl->oflag = ocb ? io_oflag((unsigned) ocb->ioflag, ~0u) : O_RDONLY;
         nbytes = (int) sizeof ioctl->oflag;
         break;
 
     case DEVCTL_SET_FLAGS:
         if (ocb) {
-            ocb->ioflag =
-                (ocb->ioflag & ~O_SETFLAG) | (ioctl->oflag & O_SETFLAG);
+            int oflag, err;
+
+            if ((err = ioserv_devctl_int(ctp, msg, &oflag)) != EOK)
+                return err;
+            ocb->ioflag = (int) io_setflag((unsigned) ocb->ioflag, oflag);
         }
         break;
 
@@ -2369,7 +2342,7 @@ static int procfs_open(ioserv_context_t *ctp,
                     }
                     if (connect_client_info(ctp->info.scoid, &info,
                                             NGROUPS_MAX) != EOK ||
-                        procfs_check_access(as_mode, uid, gid, mode, &info) !=
+                        mode_check_access(as_mode, uid, gid, mode, &info) !=
                             EOK) {
                         return proc_error(EPERM, lock_pid);
                     }
