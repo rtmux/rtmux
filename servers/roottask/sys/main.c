@@ -225,9 +225,8 @@ int roottask_main(int argc, char **argv)
             (struct mm_as *) syscall_priv(__KSYS_PRIV_SELF_ADP, NULL);
     }
 
-    /* Every pool worker inherits this thread's scheduling, so set the server
-     * band (10, round robin) before creating any. The kernel starts the thread
-     * there (kernel/init/roottask.c); roottask does not depend on that.
+    /* Set the server priority before message_start brings up the other harts.
+     * Pool workers set their own scheduling attributes there.
      */
     {
         struct sched_param sp = {.sched_priority = RTMUX_PRIO_SERVER};
