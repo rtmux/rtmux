@@ -270,6 +270,12 @@ static void peripheral_interrupts(void)
 }
 #endif
 
+/* FIQ leaves ESR_EL1 unchanged. Never decode it as a synchronous trap. */
+void aarch64_fiq(unsigned offset)
+{
+    crash("Unexpected AArch64 FIQ at vector 0x%x", offset);
+}
+
 void aarch64_exception(CPU_REGISTERS *r, unsigned irq)
 {
     unsigned cpu = get_cpunum();
