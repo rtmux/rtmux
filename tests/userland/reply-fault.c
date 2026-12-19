@@ -12,6 +12,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <unistd.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -43,7 +44,7 @@ static void *rf_client_main(void *raw)
 }
 
 /* One exchange. kind 0: the reply's buffer is unmapped; 1: its iov array is;
- * 2: a good reply. Returns false when the next exchange must not run: a
+ * 2: its one-entry iov array is; 3: a good reply. Returns false when the next exchange must not run: a
  * client left blocked would hand it a stale request and write over the state
  * it shares.
  */
@@ -51,6 +52,7 @@ static bool rf_exchange(int chid, int coid, int kind, void *bad)
 {
     static const char *const names[] = {"reply_fault unmapped buffer",
                                         "reply_fault unmapped iov array",
+                                        "reply_fault unmapped one-entry iov",
                                         "reply_fault good reply afterwards"};
     static struct rf_client client; /* a client left behind still uses it */
     pthread_t tc;
@@ -73,6 +75,8 @@ static bool rf_exchange(int chid, int coid, int kind, void *bad)
         rc = msg_reply(rcvid, 0, bad, 64);
     else if (kind == 1)
         rc = msg_replyv(rcvid, 0, (const iov_t *) bad, 2);
+    else if (kind == 2)
+        rc = msg_replyv(rcvid, 0, (const iov_t *) bad, 1);
     else
         rc = msg_reply(rcvid, 0, &good, 1);
     err = errno;
@@ -90,13 +94,69 @@ static bool rf_exchange(int chid, int coid, int kind, void *bad)
                  "reply rc=%d errno=%d, send rc=%d errno=%d answer=%d", rc,
                  rc == -1 ? err : 0, client.rc,
                  client.rc == -1 ? client.err : 0, client.answer);
-        check(kind == 2 ? rc == 0 && client.rc == 0 && client.answer == 'g'
+        check(kind == 3 ? rc == 0 && client.rc == 0 && client.answer == 'g'
                         : rc == -1 && err == EFAULT && client.rc == -1 &&
                               client.err == EFAULT,
               names[kind], detail);
     }
     (void) pthread_join(tc, NULL);
     return true;
+}
+
+
+struct sf_server {
+    int chid;
+    atomic_int done;
+};
+
+static void *sf_server_main(void *arg)
+{
+    struct sf_server *sv = arg;
+    char buf[64];
+    int rcvid = msg_receive(sv->chid, buf, sizeof buf, NULL);
+
+    if (rcvid > 0)
+        (void) msg_reply(rcvid, 0, NULL, 0);
+    atomic_store(&sv->done, 1);
+    return NULL;
+}
+
+/* A short send whose buffer or iov entry is unmapped must fail EFAULT, not
+ * fault the kernel: short messages are copied into the sender's thread at send
+ * time, before any receiver is involved.
+ */
+static void test_send_fault(void *bad, int chid, int coid)
+{
+    static struct sf_server sv;
+    pthread_t ts;
+    iov_t iov, riov;
+    char r;
+    int rc, err;
+
+    sv = (struct sf_server) {.chid = chid};
+    if (pthread_create(&ts, NULL, sf_server_main, &sv) != 0) {
+        test_fail("send_fault", "server thread");
+        return;
+    }
+    errno = 0;
+    rc = msg_send(coid, bad, 16, &r, 1);
+    err = errno;
+    check(rc == -1 && err == EFAULT, "send_fault unmapped short buffer",
+          "expected EFAULT");
+    SETIOV(&iov, bad, 16);
+    errno = 0;
+    SETIOV(&riov, &r, 1);
+    rc = msg_sendv(coid, &iov, 1, &riov, 1);
+    err = errno;
+    check(rc == -1 && err == EFAULT, "send_fault unmapped single iov",
+          "expected EFAULT");
+    errno = 0;
+    rc = msg_sendv(coid, (const iov_t *) bad, 1, &riov, 1);
+    err = errno;
+    check(rc == -1 && err == EFAULT, "send_fault unmapped iov array",
+          "expected EFAULT");
+    (void) msg_send(coid, &r, 1, &r, 1); /* let the server go */
+    (void) pthread_join(ts, NULL);
 }
 
 void test_reply_fault(void)
@@ -112,9 +172,10 @@ void test_reply_fault(void)
         test_fail("reply_fault", "channel setup failed");
         return;
     }
-    for (int kind = 0; kind < 3; kind++)
+    for (int kind = 0; kind < 4; kind++)
         if (!rf_exchange(chid, coid, kind, bad))
             break;
+    test_send_fault(bad, chid, coid);
     (void) __connect_detach((uint64_t) coid);
     (void) channel_destroy(chid);
 }
