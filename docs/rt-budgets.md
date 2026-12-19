@@ -1945,10 +1945,13 @@ would pass to a new thread, not a notification or PI loan it holds
 priority cases check the spawner's, the loan on exit, and the priorities
 ThreadDestroy refuses to store.
 
-Open: a libc pool worker still keeps as its base the priority of the client
-whose request grew the pool. Until it exits it serves everyone at no less than
-that, in roottask and in the other pool servers, so a worker based above a
-periodic task delays it for as long as each request runs.
+Roottask now starts pool workers at `RTMUX_PRIO_SERVER` with `SCHED_RR`.
+A client can still raise a worker's priority for a request.
+
+Open: the pool servers in `servers/lkl/server.c` and `userland/pipe/main.c`
+still create workers with inherited scheduling. A new worker can keep the
+priority of the client whose request grew the pool and delay a periodic task
+for the duration of an unrelated request.
 
 Open: every thread exit, not only a process's last, overwrites the process's
 termination priority with what the exiting thread would pass to a new thread
