@@ -1069,7 +1069,8 @@ def scan_opts_pse51_exclusions():
 def scan_tests():
     out = {}
     for path in (ROOT / "tests/userland").rglob("*.c"):
-        text = path.read_text(encoding="utf-8", errors="ignore")
+        # A name in a comment is no call: only code counts as coverage.
+        text = strip_c_comments(path.read_text(encoding="utf-8", errors="ignore"))
         names = set()
         for name in POSIX_NAMES:
             if re.search(r"\b" + re.escape(name) + r"\s*\(", text):
