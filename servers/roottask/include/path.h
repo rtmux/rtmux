@@ -162,6 +162,7 @@ int path_shmem_rename(const char *from,
                       int to_dir,
                       const struct _client_info *info);
 int path_shmem_name(const char *path);
+int path_local_name(const char *path);
 int mode_check_access(mode_t mode,
                       uid_t uid,
                       gid_t gid,

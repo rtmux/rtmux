@@ -222,10 +222,13 @@ static int path_service_link(ioserv_context_t *ctp,
 {
     path_object_t *obp;
 
-    /* For FTYPE_NAME object, we let non-root users do the attach, but only if
-     * an attached object doesn't already exist in that space.
+    /* For FTYPE_NAME object, we let non-root users do the attach, but only
+     * inside /dev/name/local, with no dot component, and only if an attached
+     * object doesn't already exist in that space.
      */
     if (extra && extra->file_type == _FTYPE_NAME) {
+        if (!path_local_name(msg->connect.path))
+            return EINVAL;
         if (path_object_exists(msg->connect.path, OBJECT_NAME)) {
             return EEXIST;
         }

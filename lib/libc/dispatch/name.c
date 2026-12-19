@@ -62,6 +62,22 @@ static char *name_path_normalize(const char *path, unsigned flags)
         prefix_len = sizeof NAME_PREFIX_LOCAL - 1;
     }
 
+    /* No "." or ".." component: the path walk would resolve it, so a name could
+     * land outside /dev/name/local.
+     */
+    for (const char *c = path;;) {
+        size_t len = strcspn(c, "/");
+
+        if ((len == 1 && c[0] == '.') ||
+            (len == 2 && c[0] == '.' && c[1] == '.')) {
+            errno = EINVAL;
+            return NULL;
+        }
+        if (c[len] == '\0')
+            break;
+        c += len + 1;
+    }
+
     path_len = strlen(path);
     total = prefix_len + path_len + 1;
     if (!(out = malloc(total))) {
