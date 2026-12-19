@@ -12330,6 +12330,71 @@ static void test_named_channel_registry(void)
         (void) name_detach(attach_a, 0);
 }
 
+/* A name with a "." or ".." component is refused, by libc name_attach and by
+ * roottask for a raw namespace_link of a NAME object, and a raw NAME link
+ * outside /dev/name/local is refused too: the path walk would resolve the dot
+ * and register the name outside the name directory. Nothing may appear at the
+ * escaped paths.
+ */
+static void test_name_attach_dot_components(void)
+{
+    static const char *const attach_names[] = {
+        "../rtmux-s12-a", "/dev/name/local/../rtmux-s12-b", "rtmux-s12-c/..",
+        "./rtmux-s12-d",
+    };
+    static const char *const raw_paths[] = {
+        "/dev/name/local/../rtmux-s12-e", "/dev/name/rtmux-s12-f",
+        "/dev/rtmux-s12-g",
+    };
+    static const char *const escaped[] = {
+        "/dev/name/rtmux-s12-a", "/dev/name/rtmux-s12-b", "/dev/name/rtmux-s12-e",
+        "/dev/name/rtmux-s12-f", "/dev/rtmux-s12-g",
+    };
+    char detail[128];
+    int chid;
+
+    for (size_t i = 0; i < sizeof attach_names / sizeof attach_names[0]; i++) {
+        name_attach_t *att;
+        int err;
+
+        errno = 0;
+        att = name_attach(NULL, attach_names[i], 0);
+        err = errno;
+        snprintf(detail, sizeof detail, "%s: %s errno=%d", attach_names[i],
+                 att ? "attached" : "refused", err);
+        check(!att && err == EINVAL, "name_attach refuses a dot component", detail);
+        if (att)
+            (void) name_detach(att, 0);
+    }
+
+    chid = channel_create(0);
+    if (chid == -1) {
+        test_fail("raw NAME link fixture channel", strerror(errno));
+        return;
+    }
+    for (size_t i = 0; i < sizeof raw_paths / sizeof raw_paths[0]; i++) {
+        int rc, err;
+
+        errno = 0;
+        rc = namespace_link(raw_paths[i], 0, getpid(), chid, 0, _FTYPE_NAME,
+                            NAMESPACE_FLAG_STICKY);
+        err = errno;
+        snprintf(detail, sizeof detail, "%s: rc=%d errno=%d", raw_paths[i], rc, err);
+        check(rc == -1 && err == EINVAL,
+              "roottask refuses a NAME link outside /dev/name/local", detail);
+    }
+    for (size_t i = 0; i < sizeof escaped / sizeof escaped[0]; i++) {
+        struct stat st;
+        int rc = stat(escaped[i], &st);
+
+        snprintf(detail, sizeof detail, "%s exists", escaped[i]);
+        check(rc == -1, "no name appears outside /dev/name/local", detail);
+        if (rc == 0)
+            (void) unlink(escaped[i]);
+    }
+    (void) channel_destroy(chid);
+}
+
 struct endpoint_revoke_args {
     const char *name;
     int chid;
@@ -15635,6 +15700,7 @@ void test_vfs(void)
     test_proc_wait_handle_stale_after_reap();
     test_kill_zero_after_reap();
     test_named_channel_registry();
+    test_name_attach_dot_components();
     test_name_unlink_open_race();
     test_named_endpoint_destroy_stress();
     test_endpoint_sender_identity_from_kernel();
