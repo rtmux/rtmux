@@ -199,14 +199,6 @@ int main(int argc, char **argv)
  */
 
 struct kcall_args_register_mm {
-    uintptr_t *va_rover_p;
-    int (*pte_map)(address_t *,
-                   uintptr_t,
-                   uintptr_t,
-                   int,
-                   path_object_t *,
-                   paddr_t,
-                   unsigned);
     struct pa_restrict **restrict_proc_pp;
     struct cpu_mm_as **pgtbl_list_pp;
 };
@@ -214,27 +206,15 @@ struct kcall_args_register_mm {
 /* Hand the kernel-side mm kernel extensions the roottask-side pointers they
  * call into.
  *
- * Forwards the four pointers through the __KSYS_PRIV_REGISTER_MM_HELPERS slot
- * so kernel-resident VM helpers can reach them. Parameters:
- *   va_rover_p       : pointer to roottask's VA rover
- *   pte_map          : roottask's PTE-map helper
+ * Forwards the two pointers through the __KSYS_PRIV_REGISTER_MM_HELPERS slot so
+ * kernel-resident VM helpers can reach them. Parameters:
  *   restrict_proc_pp : pointer to the restrict_proc pointer
  *   pgtbl_list_pp    : pointer to the page-table list pointer
  */
-void kext_register_mm_helpers(uintptr_t *va_rover_p,
-                              int (*pte_map)(address_t *,
-                                             uintptr_t,
-                                             uintptr_t,
-                                             int,
-                                             path_object_t *,
-                                             paddr_t,
-                                             unsigned),
-                              struct pa_restrict **restrict_proc_pp,
+void kext_register_mm_helpers(struct pa_restrict **restrict_proc_pp,
                               struct cpu_mm_as **pgtbl_list_pp)
 {
     struct kcall_args_register_mm args = {
-        .va_rover_p = va_rover_p,
-        .pte_map = pte_map,
         .restrict_proc_pp = restrict_proc_pp,
         .pgtbl_list_pp = pgtbl_list_pp,
     };
