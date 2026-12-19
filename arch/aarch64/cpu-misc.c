@@ -90,7 +90,13 @@ unsigned cpu_start_others(uintptr_t start)
         if (smp_inject(cpu, "rtmux.inject=hart-start-late"))
             continue;
 #endif
-        (void) cpu_start_hart(cpu, start);
+        long ret = cpu_start_hart(cpu, start);
+
+        if (ret != 0 && ret != -4) { /* PSCI ALREADY_ON */
+            kprintf("cpu_start_others: cpu %u failed: %ld\n", cpu, ret);
+            __atomic_store_n(&smp_slot[cpu], SMP_SLOT_ABANDONED,
+                             __ATOMIC_RELEASE);
+        }
     }
     return 0;
 }
