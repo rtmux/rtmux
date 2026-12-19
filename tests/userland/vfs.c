@@ -45,6 +45,7 @@
 #include <sys/select.h>
 #include <sys/resource.h>
 #include <sys/rtmux-core.h>
+#include <sys/slog.h>
 #include <sys/statvfs.h>
 #include <sys/syspage.h>
 #include <sys/sysmsg.h>
@@ -2623,6 +2624,21 @@ static void test_posix_rename_shm(void)
     check(holds_text(a, "new bytes\n") && holds_text(b, "mine\n") &&
               holds_text(in, "inner\n"),
           "refused shm renames leave the objects", strerror(errno));
+
+    /* mv renames within a server: the object keeps its inode, not a copy. */
+    {
+        char *argv[] = {"mv", (char *) a, (char *) b, NULL};
+        struct stat before, after;
+        int status = -1;
+        pid_t pid;
+
+        check(stat(a, &before) == 0 &&
+                  posix_spawn(&pid, "/bin/mv", NULL, NULL, argv, NULL) == 0 &&
+                  test_waitpid(pid, &status) == pid && WIFEXITED(status) &&
+                  WEXITSTATUS(status) == 0 && absent(a) && stat(b, &after) == 0 &&
+                  after.st_ino == before.st_ino && holds_text(b, "new bytes\n"),
+              "mv within /dev/shmem renames the object", strerror(errno));
+    }
     (void) unlink(a);
     (void) unlink(b);
     (void) unlink(in);
@@ -7120,6 +7136,52 @@ static void test_logger_native_messages(void)
           "endpoint caps");
 
     (void) close(fd);
+}
+
+/* A read whose buffer holds exactly the oldest event gets that event, not
+ * E2BIG.
+ */
+static void test_logger_exact_read(void)
+{
+    static int all[1024], one[1024];
+    int fd = open("/dev/slog", O_RDONLY | O_NONBLOCK);
+    int fd2 = open("/dev/slog", O_RDONLY | O_NONBLOCK);
+    ssize_t n = fd < 0 ? -1 : read(fd, all, sizeof all);
+    size_t bytes;
+
+    if (fd2 < 0 || n < (ssize_t) (_SLOG_HDRINTS * sizeof(int))) {
+        test_fail("logger exact read fixture", strerror(errno));
+    } else {
+        bytes = (_SLOG_HDRINTS + (size_t) _SLOG_GETCOUNT(all[0])) * sizeof(int);
+        errno = 0;
+        check(read(fd2, one, bytes) == (ssize_t) bytes && !memcmp(one, all, bytes),
+              "logger read of exactly one event", strerror(errno));
+    }
+    if (fd >= 0)
+        (void) close(fd);
+    if (fd2 >= 0)
+        (void) close(fd2);
+}
+
+/* sleep with more seconds than an unsigned holds keeps sleeping instead of
+ * returning at once.
+ */
+static void test_toolbox_sleep_long(void)
+{
+    char *argv[] = {"sleep", "4294967296", NULL};
+    struct timespec pause = {.tv_nsec = 300 * 1000 * 1000};
+    int status = 0;
+    pid_t pid;
+
+    if (posix_spawn(&pid, "/bin/sleep", NULL, NULL, argv, NULL) != 0) {
+        test_fail("sleep past UINT_MAX seconds", strerror(errno));
+        return;
+    }
+    (void) nanosleep(&pause, NULL);
+    check(waitpid(pid, &status, WNOHANG) == 0, "sleep past UINT_MAX seconds",
+          "sleep 2^32 must not return at once");
+    (void) kill(pid, SIGKILL);
+    (void) test_waitpid(pid, &status);
 }
 
 static void test_namespace_version(void)
@@ -16013,6 +16075,8 @@ void test_vfs(void)
     test_connect_attach_cap_r_convention();
     test_endpoint_single_consumer();
     test_logger_native_messages();
+    test_logger_exact_read();
+    test_toolbox_sleep_long();
     test_namespace_version();
     test_namespace_open_race();
     test_namespace_open_entry_generation_race();

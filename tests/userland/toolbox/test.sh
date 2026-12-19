@@ -116,6 +116,9 @@ test "$(printf '[%c]' '')" = "[]" && ok printf-c-empty || no printf-c-empty
 # --- kill (rejection paths validate the pid guard) --------------------------
 kill notapid >/dev/null 2>&1; test "$?" != 0 && ok kill-badpid || no kill-badpid
 kill "" >/dev/null 2>&1; test "$?" != 0 && ok kill-emptypid || no kill-emptypid
+# Every named signal is known; these two are ignored by default.
+kill -WINCH $$ && ok kill-winch || no kill-winch
+kill -SIGURG $$ && ok kill-sigurg || no kill-sigurg
 
 # --- readlink (no symlinks on this fs → must fail, not crash) ----------------
 readlink /etc/passwd >/dev/null 2>&1; test "$?" != 0 && ok readlink || no readlink

@@ -1281,7 +1281,10 @@ static int print_file(const char *applet, const char *path)
 
 #define TOOLBOX_NETD_SLOTS 4
 
-static int net_clone_id(const char *proto, char *id, size_t idsz);
+static int net_clone_id(const char *applet,
+                        const char *proto,
+                        char *id,
+                        size_t idsz);
 static void net_close_id(const char *proto, const char *id);
 static int copy_http_response_fd(const char *applet,
                                  int fd,
@@ -1385,7 +1388,7 @@ static int fetch_http(const char *applet,
     int rc = 1;
     size_t len;
 
-    if (net_clone_id("tcp", id, sizeof(id)) != 0)
+    if (net_clone_id(applet, "tcp", id, sizeof(id)) != 0)
         return 1;
     data_fd = net_dial(applet, "tcp", id, host, port);
     if (data_fd < 0)
@@ -1644,7 +1647,13 @@ static void net_close_id(const char *proto, const char *id)
     close(fd);
 }
 
-static int net_clone_id(const char *proto, char *id, size_t idsz)
+/* Open a new connection id of proto into id; on a failed open, name applet
+ * (NULL keeps quiet, as net_dial does).
+ */
+static int net_clone_id(const char *applet,
+                        const char *proto,
+                        char *id,
+                        size_t idsz)
 {
     char path[32];
     int fd;
@@ -1657,7 +1666,8 @@ static int net_clone_id(const char *proto, char *id, size_t idsz)
      */
     fd = open(path, O_RDONLY);
     if (fd < 0) {
-        fprintf(stderr, "nc: %s: %s\n", path, strerror(errno));
+        if (applet)
+            fprintf(stderr, "%s: %s: %s\n", applet, path, strerror(errno));
         return -1;
     }
     n = read(fd, id, idsz - 1);
@@ -1703,8 +1713,8 @@ static int net_probe_clones(const char *proto)
     char b[8] = "";
     int rc = 0;
 
-    if (net_clone_id(proto, a, sizeof(a)) != 0 ||
-        net_clone_id(proto, b, sizeof(b)) != 0 || !strcmp(a, b)) {
+    if (net_clone_id("nc", proto, a, sizeof(a)) != 0 ||
+        net_clone_id("nc", proto, b, sizeof(b)) != 0 || !strcmp(a, b)) {
         fprintf(stderr, "nc: %s clone probe failed\n", proto);
         rc = 1;
     }
@@ -1721,7 +1731,7 @@ static int net_probe_owner(const char *proto)
     int status;
     int err;
 
-    if (net_clone_id(proto, id, sizeof(id)) != 0)
+    if (net_clone_id("nc", proto, id, sizeof(id)) != 0)
         return 1;
     err = posix_spawn(&pid, "/bin/nc", NULL, NULL, spawn_argv, NULL);
     if (err != EOK) {
@@ -1761,7 +1771,7 @@ static int net_leak_clone(const char *proto)
 {
     char id[8];
 
-    return net_clone_id(proto, id, sizeof(id)) == 0 ? 0 : 1;
+    return net_clone_id("nc", proto, id, sizeof(id)) == 0 ? 0 : 1;
 }
 
 static int net_probe_stale_clone(const char *proto)
@@ -1786,7 +1796,7 @@ static int net_probe_stale_clone(const char *proto)
     for (int i = 0; i < TOOLBOX_NETD_SLOTS; i++)
         ids[i][0] = '\0';
     for (int i = 0; i < TOOLBOX_NETD_SLOTS; i++) {
-        if (net_clone_id(proto, ids[i], sizeof(ids[i])) != 0) {
+        if (net_clone_id("nc", proto, ids[i], sizeof(ids[i])) != 0) {
             fprintf(stderr, "nc: %s stale clone probe failed\n", proto);
             rc = 1;
             break;
@@ -1808,7 +1818,7 @@ static int net_udp_exchange(const char *host,
     int fd;
     ssize_t n;
 
-    if (net_clone_id("udp", id, sizeof(id)) != 0)
+    if (net_clone_id(NULL, "udp", id, sizeof(id)) != 0)
         return -1;
     fd = net_dial(NULL, "udp", id, host, port);
     if (fd < 0)
@@ -2282,7 +2292,7 @@ static int applet_nc(int argc, char **argv)
                 "[--require-content-length]|--probe-owners\n");
         return 1;
     }
-    if (net_clone_id(proto, id, sizeof(id)) != 0)
+    if (net_clone_id("nc", proto, id, sizeof(id)) != 0)
         return 1;
 
     /* Past the clone every exit goes through done_id: so the netd connection
@@ -2542,6 +2552,16 @@ static int applet_mv(int argc, char **argv)
 
     if (argc != 3) {
         fprintf(stderr, "usage: mv SRC DST\n");
+        return 1;
+    }
+
+    /* A rename within one filesystem is atomic. Copy and unlink only when the
+     * names are on different servers or the server has no rename.
+     */
+    if (rename(argv[1], argv[2]) == 0)
+        return 0;
+    if (errno != EXDEV && errno != ENOSYS) {
+        fprintf(stderr, "mv: %s: %s\n", argv[1], strerror(errno));
         return 1;
     }
     rc = applet_cp(argc, argv);
@@ -3142,8 +3162,12 @@ static int applet_sleep(int argc, char **argv)
         fprintf(stderr, "sleep: invalid seconds '%s'\n", argv[1]);
         return 1;
     }
-    while (seconds != 0)
-        seconds = sleep((unsigned) seconds);
+    /* sleep() takes an unsigned: a longer wait goes in pieces. */
+    while (seconds != 0) {
+        unsigned piece = seconds > UINT_MAX ? UINT_MAX : (unsigned) seconds;
+
+        seconds -= piece - sleep(piece);
+    }
     return 0;
 }
 
@@ -6112,12 +6136,17 @@ static int kill_signo(const char *name)
         const char *n;
         int s;
     } sigs[] = {
-        {"HUP", SIGHUP},   {"INT", SIGINT},   {"QUIT", SIGQUIT},
-        {"ILL", SIGILL},   {"ABRT", SIGABRT}, {"FPE", SIGFPE},
-        {"KILL", SIGKILL}, {"SEGV", SIGSEGV}, {"PIPE", SIGPIPE},
-        {"ALRM", SIGALRM}, {"TERM", SIGTERM}, {"USR1", SIGUSR1},
-        {"USR2", SIGUSR2}, {"CHLD", SIGCHLD}, {"CONT", SIGCONT},
-        {"STOP", SIGSTOP}, {"TSTP", SIGTSTP}, {NULL, 0},
+        /* Every named signal of <signal.h>. */
+        {"HUP", SIGHUP},   {"INT", SIGINT},       {"QUIT", SIGQUIT},
+        {"ILL", SIGILL},   {"TRAP", SIGTRAP},     {"ABRT", SIGABRT},
+        {"FPE", SIGFPE},   {"KILL", SIGKILL},     {"BUS", SIGBUS},
+        {"SEGV", SIGSEGV}, {"SYS", SIGSYS},       {"PIPE", SIGPIPE},
+        {"ALRM", SIGALRM}, {"TERM", SIGTERM},     {"USR1", SIGUSR1},
+        {"USR2", SIGUSR2}, {"CHLD", SIGCHLD},     {"WINCH", SIGWINCH},
+        {"URG", SIGURG},   {"POLL", SIGPOLL},     {"STOP", SIGSTOP},
+        {"TSTP", SIGTSTP}, {"CONT", SIGCONT},     {"TTIN", SIGTTIN},
+        {"TTOU", SIGTTOU}, {"VTALRM", SIGVTALRM}, {"PROF", SIGPROF},
+        {"XCPU", SIGXCPU}, {"XFSZ", SIGXFSZ},     {NULL, 0},
     };
 
     if (isdigit((unsigned char) name[0]))
