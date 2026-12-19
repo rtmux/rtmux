@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdalign.h>
+#include <stdatomic.h>
 #include <sys/poll.h>
 #include <termios.h>
 #include <sys/ioserv-tty.h>
@@ -20,10 +21,9 @@
 #include "pinode.h"
 
 /* Both locks inherit priority; devtext_init() sets them up. The watcher thread
- * runs below the dispatch workers and holds text_mutex again each time its
- * timed wait ends, so with a plain mutex a preempted watcher stalls every
- * worker that closes /dev/text, and each blocked worker makes the pool start
- * another.
+ * runs below the dispatch workers and takes text_mutex each time its timed wait
+ * ends, so with a plain mutex a preempted watcher stalls every worker that
+ * closes /dev/text, and each blocked worker makes the pool start another.
  *
  * text_mutex guards the typed-ahead ring, the armed notifications and the
  * termios state. text_out_mutex orders console output only, and no path writes
@@ -144,8 +144,11 @@ static struct ioserv_ldisc text_input;
  */
 static ioserv_notify_t text_notify_lists[IOSERV_NOTIFY_COUNT];
 
-/* Signalled when a poller arms, so the watcher starts looking at once. */
-static pthread_cond_t text_watch_cond;
+/* Posted when a poller arms, so the watcher starts looking at once. The flag is
+ * set while a post is outstanding, so that many arms make one post.
+ */
+static sync_t text_watch_sem;
+static atomic_int text_watch_pending;
 
 /* Static stack: the watcher is made with __thread_create before the message
  * pool runs, as pthread_create cannot get a stack from a roottask worker.
@@ -212,36 +215,55 @@ static void text_pump(void)
 #define TEXT_WATCH_MS 50
 #define TEXT_WATCH_ARMED_MS 10
 
+/* Wait for a poller to arm, at most ms milliseconds. */
+static void text_watch_wait(long ms)
+{
+    uint64_t to = (uint64_t) ms * 1000000ULL;
+    int ret;
+
+    /* Cannot fail: the thread was created with its timeout timer. Waiting
+     * without the timeout could last forever.
+     */
+    ret =
+        __timer_timeout_r(CLOCK_MONOTONIC, RTMUX_TIMEOUT_SEM, NULL, &to, NULL);
+    if (ret < 0)
+        __builtin_trap();
+    ret = sync_sem_wait_r(&text_watch_sem, 0);
+
+    /* A wait that did not block leaves the timeout armed. */
+    (void) __timer_timeout_r(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
+
+    /* Only for a post that was taken, and before the caller looks at the list:
+     * a poller that arms after that look posts again.
+     */
+    if (ret == EOK)
+        atomic_store(&text_watch_pending, 0);
+    else if (ret != -ETIMEDOUT && ret != -EINTR)
+        __builtin_trap();
+}
+
 static void *text_watcher(void *arg)
 {
     int armed = 0;
 
     (void) arg;
-    root_mutex_lock(&text_mutex);
     for (;;) {
-        struct timespec until;
-        long ms = armed ? TEXT_WATCH_ARMED_MS : TEXT_WATCH_MS;
-
-        clock_gettime(CLOCK_MONOTONIC, &until);
-        until.tv_nsec += ms * 1000000L;
-        if (until.tv_nsec >= 1000000000L) {
-            until.tv_sec++;
-            until.tv_nsec -= 1000000000L;
-        }
-        (void) pthread_cond_timedwait(&text_watch_cond, &text_mutex, &until);
+        text_watch_wait(armed ? TEXT_WATCH_ARMED_MS : TEXT_WATCH_MS);
+        root_mutex_lock(&text_mutex);
         armed = ioserv_notify_armed(text_notify_lists, IOSERV_NOTIFY_INPUT, 1);
+        pthread_mutex_unlock(&text_mutex);
         if (!text_sid && !armed)
             continue;
-        pthread_mutex_unlock(&text_mutex);
         text_pump();
         root_mutex_lock(&text_mutex);
 
-        /* A poller may have armed while the lock was dropped; its signal was
-         * missed, so look again to pick the short interval for it.
+        /* Look again: pollers may have armed or gone while the lock was
+         * dropped, and this decides the wakeup and the next interval.
          */
         armed = ioserv_notify_armed(text_notify_lists, IOSERV_NOTIFY_INPUT, 1);
         if (armed && text_input.head != text_input.tail)
             ioserv_notify_trigger(text_notify_lists, 1, IOSERV_NOTIFY_INPUT);
+        pthread_mutex_unlock(&text_mutex);
     }
     return NULL;
 }
@@ -684,9 +706,10 @@ static int text_notify(ioserv_context_t *ctp, io_notify_t *msg, void *ocb)
         trig |= _NOTIFY_COND_INPUT;
     ret = ioserv_notify(ctp, msg, text_notify_lists, trig,
                         ioserv_tty_hup(&text_termios), NULL);
-    if (ret == EAGAIN)
-        pthread_cond_signal(&text_watch_cond);
     pthread_mutex_unlock(&text_mutex);
+    if (ret == EAGAIN && !atomic_exchange(&text_watch_pending, 1) &&
+        sync_sem_post_r(&text_watch_sem) != EOK)
+        crash();
     return ret;
 }
 
@@ -806,12 +829,9 @@ void devtext_init(void)
 
     {
         struct _thread_attr attr;
-        pthread_condattr_t cattr;
 
-        pthread_condattr_init(&cattr);
-        pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-        pthread_cond_init(&text_watch_cond, &cattr);
-        pthread_condattr_destroy(&cattr);
+        if (sync_type_create_r(RTMUX_SYNC_SEM, &text_watch_sem, NULL) != EOK)
+            crash();
         memset(&attr, 0, sizeof attr);
         attr.stackaddr = text_watcher_stack;
         attr.stacksize = sizeof text_watcher_stack;
