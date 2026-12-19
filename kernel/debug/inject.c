@@ -467,8 +467,7 @@ static int inject_net_vthread(uint64_t pid, uint64_t vtid)
 
         for (;;) {
             kspinlock_lock(&vthread_slock);
-            if (prp != remote_ipc.prp || !remote_ipc.chp ||
-                __atomic_load_n(&remote_ipc.chp->destroying, __ATOMIC_ACQUIRE))
+            if (!remote_ipc_live(prp))
                 ret = EINVAL;
             else if (vector_lookup2(&vthread_vector, (unsigned) vtid))
                 ret = EBUSY;
@@ -1308,9 +1307,7 @@ static bool sched_set_free_saw_yield(void *arg)
     if (!act || !(dpp = act->dpp) || !DISPATCH_ANY(dpp) ||
         DISPATCH_HIGHEST_PRI(dpp) <= act->priority)
         return false;
-    if (NEED_PREEMPT(act) ||
-        (atomic_load_explicit(&act->async_flags, memory_order_relaxed) &
-         (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)))
+    if (GIVE_WAY_DUE(act))
         atomic_store_explicit(&sched_set_free_yield,
                               (get_cpunum() + 1) | ((act->tid + 1) << 8),
                               memory_order_release);
@@ -1914,6 +1911,9 @@ void inject_netcon_ready_window(const process_t *prp)
 
 /* Reply, error or channel destroy of prp, before it ends a vthread's send. */
 INJECT_PRP_HOOK(inject_remote_end_window, STALL_REMOTE_END, const process_t)
+INJECT_PRP_HOOK(inject_remote_forward_window,
+                STALL_REMOTE_FORWARD,
+                const process_t)
 
 /* The send that took the hold is past the old arm; no switch since the window.
  */
@@ -3252,6 +3252,7 @@ static const uint8_t arm_op[] = {
     [INJECT_OP_STALL_DETACH] = STALL_DETACH + 1,
     [INJECT_OP_STALL_DETACH_PREEMPT] = STALL_DETACH_PREEMPT + 1,
     [INJECT_OP_STALL_DETACH_WOKE] = STALL_DETACH_WOKE + 1,
+    [INJECT_OP_STALL_REMOTE_FORWARD] = STALL_REMOTE_FORWARD + 1,
     [INJECT_OP_STALL_KEYDATA] = STALL_KEYDATA + 1,
     [INJECT_OP_STALL_IMTO_BOUNCE] = STALL_IMTO_BOUNCE + 1 + ARM_OP_TID,
     [INJECT_OP_STALL_BLOCK_RECHECK] = STALL_BLOCK_RECHECK + 1 + ARM_OP_TID,

@@ -26,7 +26,12 @@ int kdecl ksys_connect_detach(thread_t *act,
                               struct kcall_args_connect_detach *kap);
 int kdecl ksys_connect_client_info(thread_t *act,
                                    struct kcall_args_connect_client_info *kap);
-void connect_detach_complete(thread_t *thp);
+bool connect_detach_complete(thread_t *thp, bool preemptible);
+int detach_vthread_end(process_t *prp,
+                       const connect_t *cop,
+                       uint64_t coid_context,
+                       unsigned i,
+                       uint64_t send_gen);
 int kdecl ksys_connect_server_info(thread_t *act,
                                    struct kcall_args_connect_server_info *kap);
 int kdecl ksys_connect_flags(thread_t *act,
@@ -568,6 +573,7 @@ void inject_send_handoff_window(const process_t *prp);
 void inject_cap_sweep_window(const process_t *swept);
 void inject_netcon_ready_window(const process_t *prp);
 void inject_remote_end_window(const process_t *prp);
+void inject_remote_forward_window(const process_t *prp);
 void inject_runmask_move_window(const process_t *prp);
 void inject_netcon_ready_passed(void);
 void inject_loan_match_window(const channel_t *chp);
@@ -1019,6 +1025,10 @@ static inline void inject_netcon_ready_window(const process_t *prp)
 }
 static inline void inject_netcon_ready_passed(void) {}
 static inline void inject_remote_end_window(const process_t *prp)
+{
+    (void) prp;
+}
+static inline void inject_remote_forward_window(const process_t *prp)
 {
     (void) prp;
 }

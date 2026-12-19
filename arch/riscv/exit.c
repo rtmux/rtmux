@@ -124,11 +124,12 @@ static inline bool kexit_settle_deferred(unsigned cpu)
 
 /* A special return that gave the hart up to a reschedule posted on thp, which
  * the async flags below take only after special-return work: take it now, or
- * the special return gives way again.
+ * the special return gives way again. Other flags stay.
  *
  * Returns whether it rescheduled, and the caller starts over. Out of line and
- * cold: only a thread creation that met a contended scheduling claim comes
- * here, and kept inline it costs the common exit registers.
+ * cold: only a thread creation that met a contended scheduling claim and a
+ * detach finished in the special return that stopped at a checkpoint come here,
+ * and kept inline it costs the common exit registers.
  */
 static bool __attribute__((noinline, cold)) kexit_specret_yield(thread_t *thp)
 {
@@ -354,6 +355,16 @@ void __attribute__((noreturn)) kernel_exit(void)
 
         /* Rare: kept out of the common exit's straight line. */
         if (__builtin_expect(thp->flags & RTMUX_FLG_THR_SPECRET_MASK, 0)) {
+            /* Settle a departed loan first: special-return work such as a
+             * detach gives way at its checkpoints by this priority.
+             */
+            if (atomic_load_explicit(&thp->async_flags, memory_order_relaxed) &
+                RTMUX_ATF_PRIO_SETTLE) {
+                atomic_fetch_and_explicit(&thp->async_flags,
+                                          ~(unsigned) RTMUX_ATF_PRIO_SETTLE,
+                                          memory_order_acquire);
+                thread_prio_settle_own(thp);
+            }
             if ((thp->internal_flags & RTMUX_ITF_SPECRET_YIELD) &&
                 kexit_specret_yield(thp))
                 continue;

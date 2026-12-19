@@ -1114,9 +1114,7 @@ enum {
  */
 static bool sched_set_yield(thread_t *act)
 {
-    return NEED_PREEMPT(act) ||
-           (atomic_load_explicit(&act->async_flags, memory_order_relaxed) &
-            (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED));
+    return GIVE_WAY_DUE(act);
 }
 
 /* Give the hart up for a thread to switch to, if act can (sched_set_claim). The

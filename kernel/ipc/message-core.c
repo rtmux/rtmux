@@ -671,6 +671,14 @@ static connect_t *remote_ipc_send_on(channel_t *service,
     uintptr_t value = (act->tid << 16) | (cop->un.remote.coid & 0xffff);
     debug_set_blocked_connect(act, cop,
                               __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE));
+    inject_remote_forward_window(act->process);
+
+    /* STATE_REPLY and blocked_on are published before act is on the queue: a
+     * wake that reads them (a detach's drain) waits out WAIT_PENDING, as for a
+     * local send, and does not unlink a thread that is not linked yet.
+     */
+    ITF_SET(act, RTMUX_ITF_WAIT_PENDING);
+    cpu_smp_mb(); /* the flag (a relaxed amoor) before the state */
     act->state = STATE_REPLY;
     act->restart = 0;
     inject_remote_reach(REMOTE_SEND_BLOCK);
@@ -680,10 +688,22 @@ static connect_t *remote_ipc_send_on(channel_t *service,
     act->blocked_on = cop;
     IPC_BLK(act);
 
-    /* Released before notification_deliver / force_ready (both take SCHED). */
+    /* Released before notification_deliver / force_ready (both take SCHED). A
+     * detach of cop closes forwarding under this lock before it drains the
+     * reply waits (detach_run): queued before, act is in its walk; after, act
+     * ends its own wait, and the service is not told.
+     */
     kspinlock_lock(&service->lock);
     LINKPRIL_BEG(service->reply_queue, act, thread_t);
+    bool closed = __atomic_load_n(&cop->net_detached, __ATOMIC_RELAXED);
     kspinlock_unlock(&service->lock);
+    cpu_smp_mb();
+    ITF_CLR(act, RTMUX_ITF_WAIT_PENDING);
+    timeout_deferred_fire(); /* a reply timeout deferred meanwhile */
+    if (closed) {
+        force_ready(act, ESRCH | _FORCE_SET_ERROR | _FORCE_NO_UNBLOCK);
+        return NULL;
+    }
 
     prio = (unsigned) origin.priority;
     if (prio > NUM_PRI - 1)
@@ -709,11 +729,13 @@ connect_t *rdecl remote_ipc_send(kcall_args_t *kap,
                                  thread_t *thp)
 {
     /* The pin keeps the service's retire drain waiting for this send's queue
-     * and notification work.
+     * and notification work. A connection of an earlier registration has no
+     * service: its detach tells the one there is nothing.
      */
     kspinlock_lock(&vthread_slock);
     channel_t *service = remote_ipc.chp;
-    if (service && !__atomic_load_n(&service->destroying, __ATOMIC_ACQUIRE))
+    if (service && !__atomic_load_n(&service->destroying, __ATOMIC_ACQUIRE) &&
+        remote_ipc_current(cop))
         ++service_retire_pins;
     else
         service = NULL;
@@ -1072,6 +1094,7 @@ int rdecl remote_ipc_msg(thread_t *act, connect_t *cop, unsigned prio)
      * forced wake that sees STATE_NET_SEND.
      */
     ITF_SET(act, RTMUX_ITF_WAIT_PENDING);
+    cpu_smp_mb(); /* the flag (a relaxed amoor) before the state */
     bool tracked = channel_tracks_loans(chp);
     if (tracked)
         thread_send_publish(act, chp);

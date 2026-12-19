@@ -203,7 +203,7 @@ static const struct toolbox_applet applets[] = {
      "stall-loan-match PID CHID | "
      "stall-stop PID MS | stall-send-handoff PID MS | "
      "stall-netcon-ready PID MS | stall-runmask-move PID MS | "
-     "stall-remote-end PID MS | "
+     "stall-remote-end PID MS | stall-remote-forward PID MS | "
      "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "
      "exit-overlaps MIN | stall-thread-counted PID MS | "
      "stall-send-lend PID MS | stall-copier PID MS | "
@@ -4312,6 +4312,7 @@ static int applet_inject(int argc, char **argv)
             [STALL_KEYDATA] = "keydata",
             [STALL_CAP_SWEEP] = "cap-sweep",
             [STALL_REMOTE_END] = "remote-end",
+            [STALL_REMOTE_FORWARD] = "remote-forward",
             [STALL_ATTACH_PUBLISH] = "attach-publish",
             [STALL_EVENT_COPIED] = "event-copied",
             [STALL_DETACH] = "detach",
@@ -4939,6 +4940,9 @@ static int applet_inject(int argc, char **argv)
     } else if (argc == 4 && !strcmp(argv[1], "stall-remote-end")) {
         rc = inject_call(INJECT_OP_STALL_REMOTE_END, strtoul(argv[2], NULL, 0),
                          strtoul(argv[3], NULL, 0));
+    } else if (argc == 4 && !strcmp(argv[1], "stall-remote-forward")) {
+        rc = inject_call(INJECT_OP_STALL_REMOTE_FORWARD,
+                         strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));
     } else if (argc == 4 && !strcmp(argv[1], "stall-netcon-ready")) {
         rc = inject_call(INJECT_OP_STALL_NETCON_READY,
                          strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0));

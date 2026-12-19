@@ -177,10 +177,7 @@ void kext_kpage_zero(void *data)
         memset((void *) ((uintptr_t) a.paddr + KERNEL_VIRT_BASE), 0, n);
         a.paddr += n;
         a.len -= n;
-        if (!a.len || NEED_PREEMPT(act) ||
-            (atomic_load_explicit(&act->async_flags, memory_order_relaxed) &
-             (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)) ||
-            (int64_t) (r_time() - deadline) >= 0)
+        if (!a.len || GIVE_WAY_DUE(act) || (int64_t) (r_time() - deadline) >= 0)
             break;
     }
     *kap = a;
@@ -247,9 +244,7 @@ void kext_kpage_merge(void *data)
         a.base = a.base ? a.base + done : NULL;
         a.new = a.new ? a.new + done : NULL;
         a.len -= done;
-        if (!a.len || done < n || NEED_PREEMPT(act) ||
-            (atomic_load_explicit(&act->async_flags, memory_order_relaxed) &
-             (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)))
+        if (!a.len || done < n || GIVE_WAY_DUE(act))
             break;
     }
     *kap = a;

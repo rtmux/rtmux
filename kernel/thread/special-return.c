@@ -12,15 +12,22 @@
 #define GET_BOTTOM_BIT(v) (((v) & ((v) - 1)) ^ (v))
 
 /* Finish the ConnectDetach that a kill or a cancel of thp takes it out of,
- * between two passes. The threads that wakes can displace thp: it then takes
- * the kill or cancel, still set, when it next runs.
- * Return value: whether thp is still this hart's active thread.
+ * between two passes. It stops at SPECRET_PREEMPT's preemption or a reschedule
+ * posted on thp (one of its own wakes, say); the loop then gives way,
+ * kernel_exit takes a posted reschedule first (RTMUX_ITF_SPECRET_YIELD), and
+ * the next special return goes on. The threads that wakes can displace thp: it
+ * then takes the kill or cancel, still set, when it next runs.
+ * Return value: 1 done with thp still active here, 0 done and displaced, -1
+ * stopped at a checkpoint.
  */
-static bool detach_settled(thread_t *thp)
+static int detach_settled(thread_t *thp)
 {
     if (!thp->detach_cop)
-        return true;
-    connect_detach_complete(thp);
+        return 1;
+    if (!connect_detach_complete(thp, true)) {
+        ITF_SET(thp, RTMUX_ITF_SPECRET_YIELD);
+        return -1;
+    }
     return thp == get_active_thread(get_cpunum());
 }
 
@@ -31,7 +38,7 @@ static bool detach_settled(thread_t *thp)
  */
 void specialret_attr specialret(thread_t *thp)
 {
-    int flags;
+    int flags, settled;
 
 #ifndef NDEBUG
     if (pcpu_array[get_cpunum()].pc_in_specret)
@@ -222,7 +229,9 @@ void specialret_attr specialret(thread_t *thp)
         }
 
         case RTMUX_FLG_THR_CANCELSELF:
-            if (!detach_settled(thp))
+            if ((settled = detach_settled(thp)) < 0)
+                goto give_way;
+            if (!settled)
                 break;
             atomic_or((volatile unsigned *) &thp->flags,
                       RTMUX_FLG_THR_KCALL_ERR_SET);
@@ -236,7 +245,9 @@ void specialret_attr specialret(thread_t *thp)
          * arrives. A kill that must not leave a zombie sets DETACHED itself.
          */
         case RTMUX_FLG_THR_KILLSELF:
-            if (!detach_settled(thp))
+            if ((settled = detach_settled(thp)) < 0)
+                goto give_way;
+            if (!settled)
                 break;
             atomic_clr((volatile unsigned *) &thp->flags,
                        RTMUX_FLG_THR_KILLSELF);
@@ -259,4 +270,8 @@ void specialret_attr specialret(thread_t *thp)
     /* A thread that blocked above may be running on another hart by now. */
     if (thp == get_active_thread(get_cpunum()))
         thp->restart = 0;
+    return;
+
+give_way: /* as SPECRET_PREEMPT does */
+    unspecret_kernel();
 }

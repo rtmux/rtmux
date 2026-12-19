@@ -294,6 +294,19 @@
 #define NEED_PREEMPT(act) \
     (((act)->priority < get_pcpu()->pc_pending_preempt_prio) || need_to_run)
 
+/* Whether a reschedule is posted on act for its next kernel exit: a wake on
+ * this hart of a higher-priority thread, a reschedule IPI or the end of a
+ * timeslice. NEED_PREEMPT does not see it.
+ */
+#define RESCHED_POSTED(act)                                            \
+    (atomic_load_explicit(&(act)->async_flags, memory_order_relaxed) & \
+     (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED))
+
+/* Whether a long kernel loop that can come back gives way to a thread its hart
+ * has to switch to: either of the two above.
+ */
+#define GIVE_WAY_DUE(act) (NEED_PREEMPT(act) || RESCHED_POSTED(act))
+
 /* Record a restart and return if preemption is due. */
 #define KSYS_PREEMPT(act, err) \
     if (NEED_PREEMPT(act)) {   \
@@ -612,7 +625,13 @@ static __inline__ void __attribute__((__unused__)) atomic_boundary()
 
 /* WAIT_PENDING: entering a sync wait, from pril_add until after unready().
  * Wakers spin until it clears before pril_rem-and-ready, or they race the
- * unready.
+ * unready. ITF_SET is a relaxed amoor, so a later plain store can become
+ * visible first. A store a waker reads without the setter's lock (state or
+ * blocked_on, as force_ready reads them) must be ordered after the flag: by
+ * cpu_smp_mb() after the ITF_SET, or by an unlock between them, whose release
+ * is a fence rw,w on RISC-V and so orders the flag before every later store. A
+ * lock taken after the flag does not do it: its acquire orders only what
+ * follows. The clear is preceded by a fence likewise.
  */
 #define RTMUX_ITF_WAIT_PENDING 0x20U
 
@@ -667,8 +686,9 @@ static __inline__ void __attribute__((__unused__)) atomic_boundary()
 #define RTMUX_ITF_INTR_WOKEN_PROCESS 0x40000U
 
 /* The special return gave the hart up to a reschedule with its work still
- * pending (thread_specret, on a contended scheduling claim). kernel_exit takes
- * that reschedule before it runs the special return again, which would
+ * pending (thread_specret, on a contended scheduling claim, or a detach
+ * finished there that stopped at a checkpoint, detach_settled). kernel_exit
+ * takes that reschedule before it runs the special return again, which would
  * otherwise find it pending and give the hart up at once once more.
  */
 #define RTMUX_ITF_SPECRET_YIELD 0x80000U

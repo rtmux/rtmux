@@ -1856,6 +1856,55 @@ static int short_iov_copy(uint8_t *dst,
 
 #define SWITCH_AS(as_prp, asp, act) vm_ops->as(as_prp, asp)
 
+/* A send a ConnectDetach of its coid may have passed over before it was
+ * published. Its lookup leaves SEND_COID_LOOKED in act->send_coid under
+ * vec_slock, where the detach hides the slot, so the detach's wakes find the
+ * mark, add SEND_COID_DETACHED, and also look for the sender blocked.
+ *
+ * send_detach_seen takes the mark back after the fence that follows the
+ * publication, before WAIT_PENDING is cleared: 0 if no detach marked it, else a
+ * name for the wait just published, so an ended wait or a later one is left
+ * alone. For the calling thread that is SEND_DETACH_SEEN with its wake count; a
+ * virtual thread has none, so its send's identity (un.remote.send_gen, never
+ * 0), checked by detach_vthread_end. Either the detach's exchange on the mark
+ * comes first and the send ends itself, or the send's does and the wakes find
+ * it published. A coid attached again since (to the same connection, say) is
+ * not this send's: it ends all the same.
+ */
+#define SEND_DETACH_SEEN ((uint64_t) 1 << 32)
+
+static inline uint64_t send_detach_seen(const thread_t *sender, thread_t *act)
+{
+    if (__builtin_expect(
+            !(__atomic_exchange_n(&act->send_coid, 0, __ATOMIC_SEQ_CST) &
+              SEND_COID_DETACHED),
+            1))
+        return 0;
+    return sender == act ? SEND_DETACH_SEEN | thread_wake_seq(sender)
+                         : sender->un.remote.send_gen;
+}
+
+/* End the send with EBADF, as the detach's wakes would have: a reply wait on a
+ * channel that asks for unblock pulses is left to the server, which is told.
+ * cop is only compared; it may be gone. Called last on the send's path: the
+ * wake can drop the last link, and that free no longer waits for chp's grace
+ * period.
+ */
+static void __attribute__((noinline, cold)) send_detach_recheck(
+    thread_t *sender,
+    const thread_t *act,
+    process_t *prp,
+    const connect_t *cop,
+    const struct kcall_args_msg_sendv *kap,
+    uint64_t seen)
+{
+    if (sender == act)
+        (void) force_ready_wait(sender, EBADF, (uint32_t) seen);
+    else
+        (void) detach_vthread_end(prp, cop, kap->coid, (unsigned) kap->rparts,
+                                  seen);
+}
+
 /* msg_sendv: hand the message to a waiting receiver and reply-block, or
  * send-block on the channel's queue. Runs inside ksys_msg_sendv's lookup
  * window.
@@ -1874,6 +1923,7 @@ static int sendv_body(thread_t *act,
     uint32_t remote_srcmsglen = -1U;
     fastmsg_native_cap_tx_t captx;
     int rcv_errno = EFAULT; /* what a receiver failed at rcv_fault is told */
+    uint64_t detached;      /* send_detach_seen's answer */
 
     captx.hdr = NULL;
     captx.nxfers = 0;
@@ -1881,7 +1931,8 @@ static int sendv_body(thread_t *act,
     {
         uint64_t cap_context = kap->coid;
 
-        if (!(cop = connect_lookup_in(actprp, kap->coid, &cap_context)) ||
+        if (!(cop = connect_lookup_in(actprp, kap->coid, &cap_context,
+                                      &act->send_coid)) ||
             cop->type != TYPE_CONNECTION) {
             return EBADF;
         }
@@ -1919,8 +1970,9 @@ static int sendv_body(thread_t *act,
     msg_request_begin(sender);
 
     if (cop->flags & COF_NETCON) {
-        /* Nothing creates a virtual thread yet, so this fails with EINVAL; the
-         * sender != act paths below are untested.
+        /* Only the fault-injection net-vthread op creates a virtual thread, so
+         * without it this fails with EINVAL; the remote IPC tests exercise the
+         * sender != act paths below through it.
          */
         RD_PROBE_INT(act, kap->rmsg, sizeof(struct _vtid_info) / sizeof(int));
         sender = (thread_t *) (void *) remote_ipc_vthread(
@@ -1928,10 +1980,21 @@ static int sendv_body(thread_t *act,
         if (!sender) {
             return EINVAL;
         }
+
+        /* A connection of an earlier registration carries nothing for the
+         * virtual threads of this one (remote_ipc_current).
+         */
+        kspinlock_lock(&vthread_slock);
+        bool current = remote_ipc_current(cop);
+        kspinlock_unlock(&vthread_slock);
+        if (!current)
+            return EREMOTE;
         if (sender->state != STATE_STOPPED)
             crash();
         sender->args.ms.rmsg = kap->rmsg;
         sender->args.ms.rparts = kap->rparts;
+        sender->un.remote.coid = (uint32_t) kap->coid;
+        sender->un.remote.send_gen = act->req_gen;
         act->args.ms.smsg = kap->smsg;
         act->args.ms.sparts = kap->sparts;
         remote_srcmsglen =
@@ -2196,9 +2259,12 @@ static int sendv_body(thread_t *act,
          * sender in the same locked transition that removes the receiver, or
          * the destroyer can observe both queues empty and leave the sender
          * waiting on a detached connection. WAIT_PENDING holds off reply and
-         * forced wake until block_and_ready has displaced the sender.
+         * forced wake until block_and_ready has displaced the sender. The
+         * lock's acquire does not order the flag before the state stored under
+         * it, which force_ready reads without the lock.
          */
         ITF_SET(sender, RTMUX_ITF_WAIT_PENDING);
+        cpu_smp_mb(); /* the flag (a relaxed amoor) before the state */
         kspinlock_lock(&chp->lock);
         LINKPRIL_REM(thp);
         RECEIVER_TAKEN(thp);
@@ -2308,11 +2374,14 @@ static int sendv_body(thread_t *act,
          * clear.
          */
         cpu_smp_mb();
+        detached = send_detach_seen(sender, act);
         ITF_CLR(sender, RTMUX_ITF_WAIT_PENDING);
 
         /* Fire a reply timeout deferred while WAIT_PENDING was set. */
         timeout_deferred_fire();
 
+        if (detached)
+            send_detach_recheck(sender, act, actprp, cop, kap, detached);
         return ENOERROR;
     }
 
@@ -2337,6 +2406,7 @@ static int sendv_body(thread_t *act,
      * otherwise LINKPRIL_REM through a stale prev pointer.
      */
     ITF_SET(sender, RTMUX_ITF_WAIT_PENDING);
+    cpu_smp_mb(); /* the flag (a relaxed amoor) before the state */
 
     if (cop->flags & COF_NETCON) {
         if (sender->flags & RTMUX_FLG_THR_BUFF_MSG) {
@@ -2433,6 +2503,7 @@ static int sendv_body(thread_t *act,
      * visible to a spinning waker before it sees the bit clear.
      */
     cpu_smp_mb();
+    detached = send_detach_seen(sender, act);
     ITF_CLR(sender, RTMUX_ITF_WAIT_PENDING);
     inject_send_lend_window(chp->process);
 
@@ -2459,6 +2530,8 @@ static int sendv_body(thread_t *act,
         timeout_deferred_fire();
     }
 
+    if (detached)
+        send_detach_recheck(sender, act, actprp, cop, kap, detached);
     return ENOERROR;
 
 send_fault:

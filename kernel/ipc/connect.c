@@ -273,6 +273,7 @@ int kdecl ksys_connect_attach(thread_t *act,
     connect_t *spare = NULL; /* a new connection's soul, taken unlocked */
     int spare_resv = 0;      /* and its disconnect notice's reservation */
     int short_once = 0;      /* an alloc failed once: search again */
+    uint32_t sgen = 0;       /* a network connection's: remote_ipc.gen */
 
     /* An unpublished soul needs none of connect_soul_free's steps. */
 #define CONNECT_ATTACH_RETURN(rc)                     \
@@ -441,6 +442,22 @@ common:
          (kap->index & RTMUX_SIDE_CHANNEL) == 0)) {
         vec_slocks_unlock(prpc, prps);
         CONNECT_ATTACH_RETURN(EINVAL);
+    }
+
+    /* The registration a network connection is attached under, read again under
+     * the lock that registration and its end take: a service gone since the
+     * check above leaves 0, which none matches. Read here, where only the
+     * vec_slocks are held: a global channel's lock, taken below, ranks above
+     * vthread_slock.
+     */
+    if ((uint32_t) kap->flags & RTMUX_FLG_COF_NETCON) {
+        kspinlock_lock(&vthread_slock);
+        sgen = remote_ipc.prp == prpc && remote_ipc.chp &&
+                       !__atomic_load_n(&remote_ipc.chp->destroying,
+                                        __ATOMIC_ACQUIRE)
+                   ? remote_ipc.gen
+                   : 0;
+        kspinlock_unlock(&vthread_slock);
     }
 
     /* Authoritative check, under the vec_slock every nfds change holds. */
@@ -656,6 +673,7 @@ common:
     if ((uint32_t) kap->flags & RTMUX_FLG_COF_NETCON) {
         cop->flags |= COF_NETCON;
         cop->un.remote.coid = (uint32_t) coid;
+        cop->un.remote.sgen = sgen;
         cop->un.remote.key = 0; /* no msg_key_data secret yet */
         /* Remote credential fields are supplied by the remote IPC path. */
     } else {
@@ -770,7 +788,17 @@ static void detach_revoke(process_t *prp,
         endpoint_cap_revoke_coid(cop, coid);
 }
 
-static int detach_run(thread_t *act, bool step);
+/* How detach_run stops at a checkpoint, its position recorded: DETACH_RESTART
+ * restarts the kernel call, DETACH_RETURN returns to a special return that
+ * gives way as SPECRET_PREEMPT does, DETACH_THROUGH never stops.
+ */
+enum detach_stop {
+    DETACH_RESTART,
+    DETACH_RETURN,
+    DETACH_THROUGH,
+};
+
+static int detach_run(thread_t *act, enum detach_stop stop);
 
 /* connect_detach kcall. A server connection is freed here; a client slot is
  * hidden and left to detach_run, which a restart resumes. EINVAL for no
@@ -793,9 +821,14 @@ int kdecl ksys_connect_detach(thread_t *act,
     if (act->detach_cop) {
         /* Made again after a checkpoint, whatever has become of the handle. */
         if (act->detach_handle == handle)
-            return detach_run(act, true);
-        /* Not this call's: a debugger took act out of that one. */
-        (void) detach_run(act, false);
+            return detach_run(act, DETACH_RESTART);
+
+        /* Not this call's: a debugger took act out of that one. Finish it
+         * first, with checkpoints; this call is made again until it is done.
+         */
+        r = detach_run(act, DETACH_RESTART);
+        if (act->detach_cop)
+            return r;
     }
 
     rcu_read_lock(&connobj_rcu);
@@ -836,6 +869,7 @@ int kdecl ksys_connect_detach(thread_t *act,
         act->detach_handle = handle;
         act->detach_coid = (uint32_t) coid_context;
         act->detach_tid = act->detach_vtid = 0;
+        act->detach_drain = false;
         act->detach_cop = cop;
     }
     kspinlock_unlock(&prp->vec_slock);
@@ -849,35 +883,96 @@ int kdecl ksys_connect_detach(thread_t *act,
         SETKSTATUS(act, 0);
         return ENOERROR;
     }
-    return detach_run(act, true);
+    return detach_run(act, DETACH_RESTART);
 }
 
-/* Wake the threads blocked on act's hidden coid, then free its slot. With step,
- * each thread looked at is a resumable checkpoint.
+/* End virtual thread slot i's send, as service prp's detach of cop does, if it
+ * is blocked on cop in a send made on coid_context (un.remote.coid, not the
+ * described remote coid) and, unless send_gen is 0, is that send. Removal from
+ * the vector under vthread_slock makes this its one ender; EBADF retires it.
+ * Return value: -1 if prp is not the live service (it owns its slots then), 1
+ * if the slot held such a send, else 0.
  */
-static int detach_run(thread_t *act, bool step)
+int detach_vthread_end(process_t *prp,
+                       const connect_t *cop,
+                       uint64_t coid_context,
+                       unsigned i,
+                       uint64_t send_gen)
 {
-    process_t *prp = act->process;
-    connect_t *cop = act->detach_cop;
-    uint64_t coid_context = act->detach_coid;
-    unsigned coid = act->detach_coid & ~RTMUX_SIDE_CHANNEL;
+    vthread_t *vthp;
 
-    if (step)
-        inject_detach_window(prp, false);
+    kspinlock_lock(&vthread_slock);
+    if (!remote_ipc_live(prp)) {
+        kspinlock_unlock(&vthread_slock);
+        return -1;
+    }
+    vthp = vector_lookup(&vthread_vector, i);
+    if (vthp && vthp->un.remote.coid == (uint32_t) coid_context &&
+        (!send_gen || vthp->un.remote.send_gen == send_gen) &&
+        (vthp->state == STATE_SEND || vthp->state == STATE_REPLY)) {
+        connect_t *blocked = vthp->blocked_on;
+        if (blocked == cop || (blocked && (blocked->flags & COF_VCONNECT) &&
+                               blocked->un.lcl.cop == cop)) {
+            vthp = vector_rem(&vthread_vector, i);
+            ++service_retire_pins;
+        } else
+            vthp = NULL;
+    } else {
+        vthp = NULL;
+    }
+    kspinlock_unlock(&vthread_slock);
+    if (!vthp)
+        return 0;
+    /* Removal transfers retirement to the completing wake or replay. */
+    atomic_clr(&vthp->flags, RTMUX_FLG_THR_KILLSELF);
+    force_ready(vthp, EBADF | _FORCE_RETIRE_VTHREAD | _FORCE_SET_ERROR);
+    return 1;
+}
 
-    /* EBADF to siblings blocked on the coid (an scoid is never in a send or
-     * reply queue). COF_NETCON keeps the local coid in args.ms.coid.
-     */
+/* Whether detach_run stops here, as stop says: for NEED_PREEMPT's preemption
+ * (SPECRET_PREEMPT's in a special return), or for a reschedule posted on act,
+ * as a wake on this hart of a higher-priority thread asks, the detach's own
+ * included. The kernel exit takes that before it calls the special return.
+ */
+static inline bool detach_preempted(thread_t *act, enum detach_stop stop)
+{
+    switch (stop) {
+    case DETACH_RESTART:
+        if (__builtin_expect(!GIVE_WAY_DUE(act), 1))
+            return false;
+        KCALL_RESTART(act);
+        return true;
+    case DETACH_RETURN:
+        return act->priority < get_pcpu()->pc_pending_preempt_prio ||
+               RESCHED_POSTED(act);
+    default:
+        return false;
+    }
+}
+
+/* detach_run's first phase: EBADF to siblings blocked on the coid (an scoid is
+ * never in a send or reply queue). COF_NETCON keeps the local coid in
+ * args.ms.coid.
+ *
+ * Returns whether it stopped at a checkpoint.
+ */
+static bool detach_wake_siblings(thread_t *act,
+                                 enum detach_stop stop,
+                                 process_t *prp,
+                                 uint64_t coid_context,
+                                 bool sites)
+{
     if (prp->num_active_threads > 1) {
+        const uint64_t want = SEND_COID_LOOKED | (uint32_t) coid_context;
         int tid;
 
         for (tid = act->detach_tid; tid < prp->threads.nentries; tid++) {
             thread_t *thp;
             connect_t *bcop;
 
-            act->detach_tid = (uint16_t) tid;
-            if (step) {
-                KSYS_PREEMPT(act, ENOERROR);
+            if (detach_preempted(act, stop)) {
+                act->detach_tid = (uint16_t) tid;
+                return true;
             }
 
             /* Snapshot blocked_on: thp may leave its wait concurrently, and a
@@ -886,6 +981,35 @@ static int detach_run(thread_t *act, bool step)
             if (!(thp = vector_lookup(&prp->threads, (unsigned) tid))) {
                 continue;
             }
+
+            /* A send that looked the coid up before the hide and has not yet
+             * taken its mark back ends itself (send_detach_recheck); one that
+             * has is published, and blocked below if still waiting.
+             *
+             * Under RVWMO a relaxed load orders nothing after it: it could read
+             * the sender's exchange to 0 and the loads below still see
+             * blocked_on and state from before its publication, and both sides
+             * would miss. So the load is followed by an acquire fence, and the
+             * CAS acquires when it fails: what they read is the exchange (a
+             * release, after the fence that follows the publication) or a later
+             * lookup's mark, a release store after that exchange, and either
+             * way the publication is visible to the loads below.
+             *
+             * The wait looked at is named by its wake count, read with an
+             * acquire after the mark and the CAS, before blocked_on and state:
+             * read first, it could predate the wake the mark lets through, and
+             * the wake would end nothing. One ended by a reply or a timeout
+             * meanwhile is not followed into the next. A reply wait on a
+             * channel that asks for unblock pulses stays, as for any other
+             * unblock: the server is told and answers it.
+             */
+            uint64_t mark = __atomic_load_n(&thp->send_coid, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(mark == want, 0))
+                (void) __atomic_compare_exchange_n(
+                    &thp->send_coid, &mark, want | SEND_COID_DETACHED, false,
+                    __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE);
+            uint32_t seq = thread_wake_seq(thp);
             bcop = thp->blocked_on;
             if (!bcop) {
                 continue;
@@ -897,93 +1021,166 @@ static int detach_run(thread_t *act, bool step)
                  thp->args.ri.id == coid_context &&
                  bcop->type == TYPE_CONNECTION &&
                  (bcop->flags & RTMUX_FLG_COF_GLOBAL))) {
-                force_ready(thp, EBADF);
-                if (step)
+                (void) force_ready_wait(thp, EBADF, seq);
+                if (sites)
                     inject_detach_window(prp, true);
             }
         }
-        act->detach_tid = UINT16_MAX; /* past every thread */
     }
-    if (cop->flags & COF_NETCON) {
-        int i;
-        unsigned prio;
-        thread_t *thp;
+    return false;
+}
 
-        unsigned limit =
-            __atomic_load_n(&vthread_vector.nentries, __ATOMIC_ACQUIRE);
-        for (i = act->detach_vtid; (unsigned) i < limit; ++i) {
-            vthread_t *vthp;
+/* detach_run's second phase, for a network connection: end the sends of its
+ * virtual threads.
+ *
+ * Returns whether it stopped at a checkpoint.
+ */
+static bool detach_end_vthreads(thread_t *act,
+                                enum detach_stop stop,
+                                process_t *prp,
+                                connect_t *cop,
+                                uint64_t coid_context,
+                                bool sites)
+{
+    int i;
 
+    unsigned limit =
+        __atomic_load_n(&vthread_vector.nentries, __ATOMIC_ACQUIRE);
+    for (i = act->detach_vtid; (unsigned) i < limit; ++i) {
+        if (detach_preempted(act, stop)) {
+            act->detach_tid = UINT16_MAX; /* past every thread */
             act->detach_vtid = (uint16_t) i;
-            if (step) {
-                KSYS_PREEMPT(act, ENOERROR);
-            }
-            kspinlock_lock(&vthread_slock);
-            if (remote_ipc.prp != act->process || !remote_ipc.chp ||
-                __atomic_load_n(&remote_ipc.chp->destroying,
-                                __ATOMIC_ACQUIRE)) {
-                kspinlock_unlock(&vthread_slock);
-                break; /* The destroying service owns its remaining slots. */
-            }
-            vthp = vector_lookup(&vthread_vector, (unsigned) i);
-            if (vthp && vthp->args.ms.coid == coid_context &&
-                (vthp->state == STATE_SEND || vthp->state == STATE_REPLY)) {
-                connect_t *blocked = vthp->blocked_on;
-                if (blocked == cop ||
-                    (blocked && (blocked->flags & COF_VCONNECT) &&
-                     blocked->un.lcl.cop == cop)) {
-                    vthp = vector_rem(&vthread_vector, (unsigned) i);
-                    ++service_retire_pins;
-                } else
-                    vthp = NULL;
-            } else {
-                vthp = NULL;
-            }
-            kspinlock_unlock(&vthread_slock);
-            if (!vthp)
-                continue;
-            /* Removal transfers retirement to the completing wake or replay. */
-            atomic_clr(&vthp->flags, RTMUX_FLG_THR_KILLSELF);
-            force_ready(vthp, EBADF | _FORCE_RETIRE_VTHREAD | _FORCE_SET_ERROR);
+            return true;
         }
+        int ended = detach_vthread_end(prp, cop, coid_context, (unsigned) i, 0);
 
-        channel_t *service = NULL;
+        if (ended < 0)
+            break; /* The destroying service owns its remaining slots. */
+        if (ended && sites)
+            inject_detach_window(prp, true);
+    }
+    return false;
+}
 
-        /* Read once (destroy clears it); no checkpoint before its last use. */
-        channel_t *target = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
-        kspinlock_lock(&vthread_slock);
-        if (act->process == remote_ipc.prp && remote_ipc.chp &&
-            !__atomic_load_n(&remote_ipc.chp->destroying, __ATOMIC_ACQUIRE) &&
-            ((target && target->process != act->process) ||
-             cop->scoid != coid)) {
-            service = remote_ipc.chp;
-            ++service_retire_pins;
+/* detach_run's last phase, for a network connection: drain the server's reply
+ * waiters on it and tell the service.
+ *
+ * Returns whether it stopped at a checkpoint.
+ */
+static bool detach_drain_service(thread_t *act,
+                                 enum detach_stop stop,
+                                 process_t *prp,
+                                 connect_t *cop,
+                                 uint64_t coid_context,
+                                 unsigned coid,
+                                 bool sites)
+{
+    int i;
+    unsigned prio;
+    thread_t *thp;
+    channel_t *service = NULL;
+
+    /* Read once per run (destroy clears it): a checkpoint returns before the
+     * next use, and a run resumed reads it, and the service, again. Every run
+     * goes on only with the registration cop was attached under
+     * (un.remote.sgen): a service destroyed since drains its own queue, and one
+     * created since is told nothing of the old one's connection.
+     */
+    channel_t *target = __atomic_load_n(&cop->channel, __ATOMIC_ACQUIRE);
+    kspinlock_lock(&vthread_slock);
+    if (remote_ipc_live(act->process) &&
+        cop->un.remote.sgen == remote_ipc.gen &&
+        ((target && target->process != act->process) || cop->scoid != coid)) {
+        service = remote_ipc.chp;
+        ++service_retire_pins;
+    }
+    kspinlock_unlock(&vthread_slock);
+
+    /* Once admission closes, channel destroy drains the reply waiters. A
+     * checkpoint at each server thread records it and the lowest priority ended
+     * so far, and drops the service pin; the notification goes once the drain
+     * is whole.
+     */
+    if (service) {
+        if (!act->detach_drain) {
+            /* Close forwarding on cop under the lock a forward queues itself
+             * under (remote_ipc_send_on): one queued before is visible to the
+             * walk, one after ends itself with ESRCH.
+             */
+            act->detach_drain = true;
+            act->detach_rtid = 0;
+            act->detach_prio = (uint8_t) act->priority;
+            kspinlock_lock(&service->lock);
+            __atomic_store_n(&cop->net_detached, 1, __ATOMIC_RELAXED);
+            kspinlock_unlock(&service->lock);
         }
-        kspinlock_unlock(&vthread_slock);
+        prio = act->detach_prio;
+        /* A global channel has no server process: no reply waiter. */
+        if (target && target->process) {
+            for (i = act->detach_rtid; i < target->process->threads.nentries;
+                 ++i) {
+                if (detach_preempted(act, stop)) {
+                    act->detach_tid = UINT16_MAX;
+                    act->detach_vtid = UINT16_MAX; /* past them all */
+                    act->detach_rtid = (uint16_t) i;
+                    act->detach_prio = (uint8_t) prio;
+                    kspinlock_lock(&vthread_slock);
+                    --service_retire_pins;
+                    kspinlock_unlock(&vthread_slock);
+                    return true;
+                }
+                thp = vector_lookup(&target->process->threads, (unsigned) i);
+                if (!thp)
+                    continue;
 
-        /* Once admission closes, channel destroy drains the reply waiters. */
-        if (service) {
-            prio = act->priority;
-            /* A global channel has no server process: no reply waiter. */
-            if (target && target->process) {
-                for (i = 0; i < target->process->threads.nentries; ++i) {
-                    thp =
-                        vector_lookup(&target->process->threads, (unsigned) i);
-                    if ((thp) && (thp->state == STATE_REPLY) &&
-                        (thp->blocked_on == cop)) {
-                        if (prio > thp->priority) {
-                            prio = thp->priority;
-                        }
-                        force_ready(thp, ESRCH | _FORCE_NO_UNBLOCK);
+                /* The wait looked at, named by its wake count read first: one a
+                 * reply or a timeout ended meanwhile is not followed into the
+                 * next.
+                 */
+                uint32_t seq = thread_wake_seq(thp);
+                if ((thp->state == STATE_REPLY) && (thp->blocked_on == cop)) {
+                    if (prio > thp->priority) {
+                        prio = thp->priority;
                     }
+                    (void) force_ready_wait(thp, ESRCH | _FORCE_NO_UNBLOCK,
+                                            seq);
+                    if (sites)
+                        inject_detach_window(prp, true);
                 }
             }
-            notification_deliver(service, prio, _NOTIFICATION_CODE_NET_DETACH,
-                                 coid_context, 0, 0, NULL);
-            kspinlock_lock(&vthread_slock);
-            --service_retire_pins;
-            kspinlock_unlock(&vthread_slock);
         }
+        notification_deliver(service, prio, _NOTIFICATION_CODE_NET_DETACH,
+                             coid_context, 0, 0, NULL);
+        kspinlock_lock(&vthread_slock);
+        --service_retire_pins;
+        kspinlock_unlock(&vthread_slock);
+    }
+    return false;
+}
+
+/* Wake the threads blocked on act's hidden coid, then free its slot. Unless
+ * stop is DETACH_THROUGH, each thread and virtual thread looked at is a
+ * checkpoint, where it stops as stop says with its slot recorded.
+ */
+static int detach_run(thread_t *act, enum detach_stop stop)
+{
+    process_t *prp = act->process;
+    connect_t *cop = act->detach_cop;
+    uint64_t coid_context = act->detach_coid;
+    unsigned coid = act->detach_coid & ~RTMUX_SIDE_CHANNEL;
+    bool sites = stop != DETACH_THROUGH;
+
+    if (stop == DETACH_RESTART)
+        inject_detach_window(prp, false);
+
+    if (detach_wake_siblings(act, stop, prp, coid_context, sites))
+        return ENOERROR;
+    if (cop->flags & COF_NETCON) {
+        if (detach_end_vthreads(act, stop, prp, cop, coid_context, sites))
+            return ENOERROR;
+        if (detach_drain_service(act, stop, prp, cop, coid_context, coid,
+                                 sites))
+            return ENOERROR;
     }
 
     detach_revoke(prp, cop, act->detach_handle, coid_context);
@@ -994,10 +1191,15 @@ static int detach_run(thread_t *act, bool step)
     return ENOERROR;
 }
 
-/* Finish a detach thp will not come back for; no lock held. */
-void connect_detach_complete(thread_t *thp)
+/* Finish a detach thp will not come back for; no lock held. Preemptible, from
+ * thp's special return, it stops at a pending preemption and is called again;
+ * from an exit that stamped thp dead it runs through.
+ * Return value: whether the detach is done.
+ */
+bool connect_detach_complete(thread_t *thp, bool preemptible)
 {
-    (void) detach_run(thp, false);
+    (void) detach_run(thp, preemptible ? DETACH_RETURN : DETACH_THROUGH);
+    return !thp->detach_cop;
 }
 
 /* connect_server_info kcall: the next client connection at or after coid (fd

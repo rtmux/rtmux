@@ -77,9 +77,7 @@ bool xfer_piece_done(struct xfer_spent *sp)
     /* NEED_PREEMPT sees a wake made on this hart; a remote wake (reschedule
      * IPI) or timeslice end only marks async_flags for the next kernel exit.
      */
-    if (NEED_PREEMPT(act) ||
-        (atomic_load_explicit(&act->async_flags, memory_order_relaxed) &
-         (RTMUX_ATF_TIMESLICE | RTMUX_ATF_SMP_RESCHED)))
+    if (GIVE_WAY_DUE(act))
         return true;
     if (sp->unclocked_ents < XFER_CLOCK_ENTRIES &&
         sp->unclocked_bytes < XFER_STEP_BYTES)

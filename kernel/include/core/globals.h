@@ -250,19 +250,25 @@ static inline void thread_join_wait_ready(thread_t *thp)
  * A capability coid is resolved through prp's endpoint table (pinned around the
  * slot read); a plain coid selects fdcons or, with RTMUX_SIDE_CHANNEL,
  * chancons. context, when given, receives the capability's context (the plain
- * coid otherwise). The slot is read under vec_slock: a grow no longer needs it
- * (the old array is retired after a grace period), but connect_attach publishes
- * a connection before it fills it in and frees it at once if the attach then
- * fails, all under vec_slock, so a locked read sees the slot empty or holding a
- * finished connection.
+ * coid otherwise). mark, when given and a connection is found, is set to
+ * SEND_COID_LOOKED with that context under vec_slock, so a ConnectDetach that
+ * hides the slot later finds it (send_detach_recheck); a release, so a detach
+ * that reads it also sees what the thread's last send published. The slot is
+ * read under vec_slock: a grow no longer needs it (the old array is retired
+ * after a grace period), but connect_attach publishes a connection before it
+ * fills it in and frees it at once if the attach then fails, all under
+ * vec_slock, so a locked read sees the slot empty or holding a finished
+ * connection.
  */
 static inline connect_t *connect_lookup_in(process_t *prp,
                                            uint64_t coid,
-                                           uint64_t *context)
+                                           uint64_t *context,
+                                           uint64_t *mark)
 {
     vector_t *vec;
     connect_t *cop = NULL;
     void *ptr;
+    uint32_t plain = (uint32_t) coid;
 
     if (context)
         *context = coid;
@@ -280,6 +286,9 @@ static inline connect_t *connect_lookup_in(process_t *prp,
         cop = vector_lookup2(vec, (unsigned) cap_context & ~RTMUX_SIDE_CHANNEL);
         if (cop != object)
             cop = NULL;
+        else if (mark)
+            __atomic_store_n(mark, SEND_COID_LOOKED | (uint32_t) cap_context,
+                             __ATOMIC_RELEASE);
         kspinlock_unlock(&prp->vec_slock);
         (void) rtmux_cap_unpin(&prp->endpoint_caps, (rtmux_cap_t) coid);
         if (context)
@@ -298,6 +307,8 @@ static inline connect_t *connect_lookup_in(process_t *prp,
     if (coid < vec->nentries &&
         VECAND(ptr = VEC(vec, (unsigned) coid), 1) == 0) {
         cop = VECAND(ptr, ~3);
+        if (cop && mark)
+            __atomic_store_n(mark, SEND_COID_LOOKED | plain, __ATOMIC_RELEASE);
     }
     kspinlock_unlock(&prp->vec_slock);
     return cop;
@@ -345,6 +356,28 @@ EXT remote_ipc_state_t remote_ipc;
  */
 extern proc_hooks_t *proc_hooks;
 EXT int scheduler_type; /* one of SCHEDULER_TYPE_* values in macros.h */
+
+/* Whether cop, a network connection or an alias of one, was attached under the
+ * live service registration (un.remote.sgen); under vthread_slock. One made
+ * under an earlier one carries no traffic to the service, as its detach tells
+ * the service nothing. Any other connection is not the service's to judge.
+ */
+static inline bool remote_ipc_current(const connect_t *cop)
+{
+    if (cop->flags & COF_VCONNECT)
+        cop = cop->un.lcl.cop;
+    return !(cop->flags & COF_NETCON) || cop->un.remote.sgen == remote_ipc.gen;
+}
+
+/* Whether prp is the registered remote IPC service and its channel is not being
+ * destroyed. Settled under vthread_slock, which the registration and its end
+ * take; read without it, only an early refusal.
+ */
+static inline bool remote_ipc_live(const process_t *prp)
+{
+    return remote_ipc.prp == prp && remote_ipc.chp &&
+           !__atomic_load_n(&remote_ipc.chp->destroying, __ATOMIC_ACQUIRE);
+}
 
 EXT int(rdecl *debug_thread_fault)(thread_t *thp, siginfo_t *info);
 EXT void(rdecl *debug_attach_brkpts)(debug_t *dep);

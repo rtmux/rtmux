@@ -5636,7 +5636,12 @@ The rows below are the segments gated so far:
   follows a reschedule now jumps to it and back), and by a further 10 and 5 when
   each wake came to look whether a settle of the thread's priority is still
   queued and mark it to settle itself before it resumes (`thread_note_wakeup`,
-  `RTMUX_ATF_PRIO_SETTLE`);
+  `RTMUX_ATF_PRIO_SETTLE`), by a further 3 and 4 when each checkpoint of a
+  detach came to test for a reschedule posted on the thread as well
+  (`RESCHED_POSTED`), and by a further 25 and 23 when each send came to leave
+  its coid on the thread for a detach's wakes to mark, then take it back with an
+  exchange and test it, and its hand-off to fence before it publishes the wait
+  (`send_coid`, `send_detach_recheck`);
 - semaphore round trip: `sem_post` to a same-priority peer and `sem_wait` for its
   post, so a sync wait on a chain, a wake and two context switches. Sync chains
   are keyed by physical address, so a semaphore that shares its chain with an
@@ -5653,7 +5658,11 @@ The rows below are the segments gated so far:
   `object_free` makes after dropping `soul_slock`; that branch is not gated.
 - connection lifecycle: a channel created, one connection attached and detached, the
   channel destroyed, one sample each. Its count above the channel row is the
-  connection's share;
+  connection's share. It rose by 11 when each checkpoint of the detach came to
+  test for a reschedule posted on the thread as well (`RESCHED_POSTED`), and by
+  a further 25 when the detach's wakes came to read each thread's send mark,
+  fence, and read its wake count before its state (`send_coid`,
+  `force_ready_wait`);
 - connection reuse: one connection attached and detached on a channel kept across the
   samples. A last client detach from a channel made without the disconnect notice used
   to leave the server's side of the connection published until the channel was
@@ -5661,7 +5670,11 @@ The rows below are the segments gated so far:
   (the count rose by 12 per cycle, and the attach failed after 8400 to 12900 cycles);
   the next attach to the server now reaps it and defers the free past a grace period,
   so this row repeats and includes the reap but not that grace period, which an attach
-  in four waits for (the gate keeps the lowest samples).
+  in four waits for (the gate keeps the lowest samples). It rose by 17 when each
+  checkpoint of the detach came to test for a reschedule posted on the thread as
+  well (`RESCHED_POSTED`), and by a further 25 when the detach's wakes came to
+  read each thread's send mark, fence, and read its wake count before its state
+  (`send_coid`, `force_ready_wait`).
 
 The yield and message brackets span a blocked endpoint, so they count the
 peer's executed instructions between the two reads of the sender; they are
@@ -5733,9 +5746,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 6222
-p99-count: 6222
-budget-count: 6222
+max-count: 6250
+p99-count: 6250
+budget-count: 6250
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5752,9 +5765,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 7842
-p99-count: 7842
-budget-count: 7842
+max-count: 7869
+p99-count: 7869
+budget-count: 7869
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5828,9 +5841,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 10820
-p99-count: 10820
-budget-count: 10820
+max-count: 10856
+p99-count: 10856
+budget-count: 10856
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 
@@ -5847,9 +5860,9 @@ platform: qemu-only PB-TIMER-RDTIME
 opensbi: QEMU bundled default (-bios default)
 kernel-git-sha: unknown
 samples: 10
-max-count: 4360
-p99-count: 4360
-budget-count: 4360
+max-count: 4402
+p99-count: 4402
+budget-count: 4402
 histogram-artifact: build/lkl-logs/icount-gate-1.log
 ```
 

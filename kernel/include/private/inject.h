@@ -779,18 +779,6 @@ enum {
 #define INJECT_OP_STALL_DETACH_PREEMPT 257
 #define INJECT_OP_STALL_DETACH_WOKE 258
 
-/* STALL_SCHED_SET_FREE(pid, tid << 32 | ms): the next scheduling change of
- * thread tid (as pthread_t) of pid that waited for another one and has seen the
- * claim free holds its hart before it tries to take the claim again
- * (sched_set_claim), until the site is released or ms milliseconds pass.
- * SITE_STATUS(INJECT_SITE_SCHED_SET_FREE_YIELD) is 0 until the hold has seen
- * that hart with a thread queued above the waiting thread and a reschedule
- * posted for it (a wake there, a reschedule or the end of a timeslice), then
- * the hart + 1 | the waiting thread's tid (as pthread_t) << 8.
- * SITE_STATUS(STALL_SCHED_SET_FREE, INJECT_STATUS_RELEASE_ENDED).
- */
-#define INJECT_OP_STALL_SCHED_SET_FREE 261
-
 /* STALL_SCHED_SET(pid, tid << 32 | ms): the next scheduling change of thread
  * tid (as pthread_t) of pid that makes it sporadic holds the changing hart once
  * it has the thread's sporadic data in hand and before it writes the new
@@ -808,6 +796,24 @@ enum {
  * INJECT_STATUS_RELEASE_ENDED).
  */
 #define INJECT_OP_STALL_PRIO_SETTLE 260
+
+/* STALL_SCHED_SET_FREE(pid, tid << 32 | ms): the next scheduling change of
+ * thread tid (as pthread_t) of pid that waited for another one and has seen the
+ * claim free holds its hart before it tries to take the claim again
+ * (sched_set_claim), until the site is released or ms milliseconds pass.
+ * SITE_STATUS(INJECT_SITE_SCHED_SET_FREE_YIELD) is 0 until the hold has seen
+ * that hart with a thread queued above the waiting thread and a reschedule
+ * posted for it (a wake there, a reschedule or the end of a timeslice), then
+ * the hart + 1 | the waiting thread's tid (as pthread_t) << 8.
+ * SITE_STATUS(STALL_SCHED_SET_FREE, INJECT_STATUS_RELEASE_ENDED).
+ */
+#define INJECT_OP_STALL_SCHED_SET_FREE 261
+
+/* STALL_REMOTE_FORWARD(pid, ms): pid's next operation forwarded to the remote
+ * IPC service holds before it publishes its reply wait, until the site is
+ * released or ms milliseconds pass.
+ */
+#define INJECT_OP_STALL_REMOTE_FORWARD 262
 
 enum inject_site {
     STALL_LOCK,
@@ -881,6 +887,7 @@ enum inject_site {
     STALL_READY_LINK,
     STALL_SCHED_SET,
     STALL_PRIO_SETTLE,
+    STALL_REMOTE_FORWARD,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

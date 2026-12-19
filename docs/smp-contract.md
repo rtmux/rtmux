@@ -235,34 +235,98 @@ the slot and drops through `connect_client_drop()`.  The slot belongs to the
 detaching thread meanwhile (`thread_t.detach_cop`): a call restarted at a
 checkpoint goes on with it, another detach of the coid fails with `EINVAL`, and
 a thread killed or cancelled first finishes the detach on its way out of the
-call (`connect_detach_complete`).  Because every sender is counted before it
-is visible, the party that sees the last drop is unique: the detaching client, or
-the reply-side drop of the last blocked sender.  A sender that looked the
-connection up before the last fd was closed either wins the race (its reference
-makes the client's drop not the last) or loses it and fails with `EBADF`.  A
-read, write or event delivery forwarded to the remote IPC service takes its
-reference the same way (`remote_ipc_send`) and fails with `ESRCH` instead.  It
-first waits out `WAIT_PENDING` on the virtual thread: a hand-off to a waiting
-receiver readies the receiver before the send names its connection.  A reply,
-an error and a channel destroy end a virtual thread's send under its channel's
-lock, where `force_ready()` ends it too, so only one of them does; a reply that
-lost fails with `ESRCH`.  Every
-client-side last drop clears `cop->process` (a release store) before any notice:
-an fd close, a send that did not block, and the drop of a sender's reference
-when process exit kills it all go through `connect_client_drop()`.  Only a drop
-that frees the connection itself (its channel already destroyed, so nothing can
-look it up) keeps the client, for the limits the free returns it to.
-The reply side's last drop (`connect_detach`) clears it before a notice, or
-unpublishes and frees the connection.  The client process can be
-freed once its last reference is gone, so a connection that outlives it names
-no client: `lookup_rcvid`, `ConnectClientInfo` and `MsgKeyData` on its scoid or
-rcvid fail with `ESRCH` instead of reading the freed process.  The last drop of
-a `CHF_DISCONNECT` connection then sends the disconnect notice, after which the
-server's `ConnectDetach` of its scoid frees the soul; the clear is ordered
-before the notice is queued, so a server that has the notice finds the scoid
-naming no client.  A connection whose channel is already destroyed is freed by
-the dropping client.  Any other last client drop leaves the soul to channel
-destroy or process exit.
+call (`connect_detach_complete`), with the same checkpoints: a pending
+preemption stops it in its special return, which goes on from there when the
+thread runs again.  A checkpoint of either also gives way to a reschedule
+posted on the thread (`RESCHED_POSTED`), which is how a wake of a
+higher-priority thread on its hart, one of its own wakes included, asks for the
+hart; the special return marks the thread (`RTMUX_ITF_SPECRET_YIELD`), and the
+kernel exit takes it before it calls the special return again.  A
+thread a debugger moves out of the call keeps the coid hidden until its next
+`ConnectDetach` (which finishes the old one first, with checkpoints), its kill
+or cancel, or its exit; an exit that has stamped such a thread dead finishes it
+with no checkpoint, one walk of the threads (and of the virtual threads, for a
+network connection) per thread so moved.  Each wake of a sibling names the
+wait it looked at the same way as the drain below (`force_ready_wait`).  A
+reply wait on a channel created with `CHF_UNBLOCK` is not ended by the detach:
+the server gets an unblock pulse and the wait ends when it answers, as for any
+other unblock of such a wait.  The last step of a network
+connection's detach by the remote IPC service, which ends the reply waits of
+the server's threads on it and then tells the service, has the same
+checkpoints: one that stops records the server thread it is at and the lowest
+priority ended so far, and drops its pin on the service channel; the run that
+goes on looks the service and the connection's channel up again, and the
+service is told once the walk is whole.  Every run goes on only with the service
+registration the connection was attached under (`remote_ipc.gen`, recorded at
+the attach in `un.remote.sgen` under `vthread_slock`): a service destroyed and
+registered again since, before the detach or during one of its stops, is told
+nothing of the old one's connection, whose destroy drains its own queue.  Such a
+connection carries nothing to the new service either (`remote_ipc_current`,
+under `vthread_slock`): the service's send on it for a virtual thread and a
+forward from its server fail with `EREMOTE`, so no reply wait for it can reach a
+queue that its detach no longer drains.  Before the walk the detach closes
+forwarding on the connection under the service channel's lock
+(`connect_t.net_detached`), the lock a forward queues its reply wait under
+(`remote_ipc_send_on`): a forward queued before is visible to the walk, and one
+queued after ends its own wait with `ESRCH` and does not tell the service.  A
+forward publishes its reply wait under `WAIT_PENDING`, set with a fence before
+the state, as a local send does, so a wake that reads the wait before it is
+queued waits for the queue instead of unlinking a thread not yet linked.  Each
+server thread's wake names the wait it looked at by the thread's wake count,
+read before its state and connection (`force_ready_wait`), so a wait a reply or
+a timeout ended meanwhile is not followed into the next one.  Because every
+sender is counted before it is visible, the party that sees the last drop is
+unique: the detaching client, or the reply-side drop of the last blocked sender.
+A sender that looked the connection up before the last fd was closed either wins
+the race (its reference makes the client's drop not the last) or loses it and
+fails with `EBADF`.  A send that looked the coid up before a detach hid it, and
+is published only once the detach's wakes have passed it, ends itself with
+`EBADF`: its lookup leaves the coid in `thread_t.send_coid` under the
+`vec_slock` the detach hides the slot under, the detach's wakes mark it there,
+and the send takes it back with an exchange after the fence that follows its
+publication, so either the send sees the mark or the wakes see the sender
+(`send_detach_recheck`).  The wakes read the mark and then take an acquire
+fence, their compare-and-swap acquires also when it fails, and a lookup stores
+the mark with a release: what they read is the exchange or a later lookup's
+mark, both after the publication, so their loads of the thread's state that
+follow see it.  The wake count that names the wait is read with an acquire after
+the mark and before the state, so it is never older than the wait the mark
+shows.  The send's own wake treats a `CHF_UNBLOCK` reply wait the same way.  A
+coid detached and attached again meanwhile, to the same connection or another,
+does not let the send stand: it was made on the attach that is gone.  A virtual
+thread's send on a network connection is ended the same way, by taking it out of
+the virtual thread vector as the detach's own loop does (`detach_vthread_end`).
+Both go by the coid the service sent on, which the send records in the virtual
+thread (`un.remote.coid`), not by the remote thread's coid in the description
+the service passes (`_vtid_info.coid`).  A virtual thread has no wake count, so
+the recheck names the send by the identity it records (`un.remote.send_gen`, the
+`req_gen` of the service's call): a later send for the same virtual thread is
+left alone.  The detach's wakes also end a receive on a global connection's
+coid, which has no recheck; no receive blocks there today (`ksys_msg_receivev`
+refuses an id that is not a channel with `ESRCH` and a global channel with
+`ENOSYS`), and one that did would have the same window.  A read, write or event
+delivery forwarded to the remote IPC service takes its reference the same way
+(`remote_ipc_send`) and fails with `ESRCH` instead.  It first waits out
+`WAIT_PENDING` on the virtual thread: a hand-off to a waiting receiver readies
+the receiver before the send names its connection.  A reply, an error and a
+channel destroy end a virtual thread's send under its channel's lock, where
+`force_ready()` ends it too, so only one of them does; a reply that lost fails
+with `ESRCH`.  Every client-side last drop clears `cop->process` (a release
+store) before any notice: an fd close, a send that did not block, and the drop
+of a sender's reference when process exit kills it all go through
+`connect_client_drop()`.  Only a drop that frees the connection itself (its
+channel already destroyed, so nothing can look it up) keeps the client, for the
+limits the free returns it to.  The reply side's last drop (`connect_detach`)
+clears it before a notice, or unpublishes and frees the connection.  The client
+process can be freed once its last reference is gone, so a connection that
+outlives it names no client: `lookup_rcvid`, `ConnectClientInfo` and
+`MsgKeyData` on its scoid or rcvid fail with `ESRCH` instead of reading the
+freed process.  The last drop of a `CHF_DISCONNECT` connection then sends the
+disconnect notice, after which the server's `ConnectDetach` of its scoid frees
+the soul; the clear is ordered before the notice is queued, so a server that has
+the notice finds the scoid naming no client.  A connection whose channel is
+already destroyed is freed by the dropping client.  Any other last client drop
+leaves the soul to channel destroy or process exit.
 
 ### Who frees a server connection
 

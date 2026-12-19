@@ -36,6 +36,10 @@
  *   thread's send, each held before it ends it while the other runs;
  * - a ChannelDestroy that meets a virtual thread's send while a hand-off to a
  *   waiting receiver is held before the send names its connection;
+ * - a ConnectDetach of a network connection restarted midway through the
+ *   wakes of its virtual threads;
+ * - a send for a virtual thread held past the wakes of a ConnectDetach of its
+ *   network connection;
  * - an rcvid lookup and a ConnectDetach of a network connection to a global
  *   channel, which has no server process;
  * - all of it again after the service channel is destroyed under the
@@ -49,6 +53,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -238,21 +243,31 @@ static bool ri_call_end(pthread_t t, struct ri_call *c, int ms)
     return true;
 }
 
-/* The service's send for virtual thread vtid on the network connection
- * ncoid: one byte, and the description of the remote thread.
+/* The coid the remote thread is described with: not the network connection's,
+ * which the kernel goes by.
  */
-static int ri_vthread_send(int ncoid, int vtid, char byte)
+#define RI_REMOTE_COID 77
+
+/* The service's send for virtual thread vtid on the network connection ncoid:
+ * one byte, and the description of the remote thread, whose coid is remote.
+ */
+static int ri_vthread_send_as(int ncoid, int vtid, char byte, int remote)
 {
     struct _vtid_info vt;
     iov_t siov;
 
     memset(&vt, 0, sizeof vt);
-    vt.coid = 77;
+    vt.coid = (uint32_t) remote;
     vt.priority = 12;
     vt.srcmsglen = 1;
     vt.dstmsglen = 2;
     SETIOV(&siov, &byte, 1);
     return msg_sendv(ncoid, &siov, 1, (iov_t *) (void *) &vt, vtid);
+}
+
+static int ri_vthread_send(int ncoid, int vtid, char byte)
+{
+    return ri_vthread_send_as(ncoid, vtid, byte, RI_REMOTE_COID);
 }
 
 /* The service takes what its service channel holds for it: a request from a
@@ -584,7 +599,7 @@ static void ri_vthread_paths(int svc, int coid, const char *pid, bool ordinary)
              rcv5, srv.err, srv.buf[0], (int) srv.info.coid,
              (int) srv.info.priority);
     check(rc == 1 && rcv5 > 0 && (rcv5 >> 16) == 5 && srv.buf[0] == 'a' &&
-              srv.info.coid == 77,
+              srv.info.coid == RI_REMOTE_COID,
           "remote_ipc virtual thread sends to a waiting receiver", detail);
 
     /* Virtual thread 6 sends with no receiver: queued, then received. */
@@ -604,7 +619,7 @@ static void ri_vthread_paths(int svc, int coid, const char *pid, bool ordinary)
     rc = msg_info(rcv5, &info);
     snprintf(detail, sizeof detail, "rc=%d errno=%d coid=%d prio=%d", rc,
              rc == -1 ? errno : 0, (int) info.coid, (int) info.priority);
-    check(rc == 0 && info.coid == 77 && info.priority == 12,
+    check(rc == 0 && info.coid == RI_REMOTE_COID && info.priority == 12,
           "remote_ipc msg_info of a virtual thread's rcvid", detail);
 
     /* A message key for a network connection's rcvid is made here, from the
@@ -1559,6 +1574,316 @@ out:
         (void) __connect_detach((uint64_t) ncoid);
 }
 
+/* ri_detach_restart: the detaching thread's call, and a thread of a higher
+ * priority on its hart that attaches to the channel once it is let go. rc and
+ * err are read only once done is seen, probe_coid once probed is.
+ */
+#define RI_DETACH_PROBE_PRIO 20
+
+struct ri_detach {
+    int lch, ncoid;
+    int rc, err;
+    int probe_coid; /* the probe's attach, -1 if none */
+    atomic_int done, probed, unpinned;
+    sem_t go;
+};
+
+static void *ri_detach_run(void *raw)
+{
+    struct ri_detach *d = raw;
+
+    if (test_pin_mask(RI_HANDOFF_HELD_MASK) != 0)
+        atomic_store(&d->unpinned, 1);
+    errno = 0;
+    d->rc = __connect_detach((uint64_t) d->ncoid);
+    d->err = d->rc == -1 ? errno : 0;
+    atomic_store(&d->done, 1);
+    return NULL;
+}
+
+static void *ri_detach_probe(void *raw)
+{
+    struct ri_detach *d = raw;
+
+    if (test_pin_mask(RI_HANDOFF_HELD_MASK) != 0)
+        atomic_store(&d->unpinned, 1);
+    while (sem_wait(&d->go) == -1 && errno == EINTR)
+        ;
+    d->probe_coid = connect_attach(0, getpid(), d->lch, RTMUX_SIDE_CHANNEL, 0);
+    if (d->probe_coid != -1)
+        (void) __connect_detach((uint64_t) d->probe_coid);
+    atomic_store(&d->probed, 1);
+    return NULL;
+}
+
+/* A ConnectDetach of a network connection restarted midway through the wakes of
+ * its virtual threads: two virtual threads send on it, queued, and the detach
+ * is held once it has woken the first (STALL_DETACH_WOKE), with a preemption
+ * left pending. A thread of a higher priority on its hart is let go during the
+ * hold, and runs when the detach stops at its next checkpoint: an attach it
+ * makes then is not given the coid, which the detach still hides. The call made
+ * again goes on from the next virtual thread: both sends end, and the
+ * connection and both virtual threads go. The second is described with a coid
+ * other than the network connection's, which the wakes do not go by.
+ */
+static void ri_detach_restart(const char *pid)
+{
+    static const char *const name =
+        "remote_ipc a detach restarted midway ends every virtual thread's send";
+    static const char *const keys[] = {"soul.connect.used",
+                                       "soul.vthread.used"};
+    /* A thread left waiting is detached and outlives us: a static record. */
+    static struct ri_detach d;
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    long before[2] = {-1, -1}, after[2] = {-1, -1};
+    int sent = 0, settled = -1, left = -2, left_err = 0;
+    bool held = false, joined = false, started = false, probing = false;
+    bool probed = false, done = false;
+    int rc = -2, err = 0, probe_coid = -1;
+    char cbuf[16], buf[4], result[32], attached[32], detail[320];
+    pthread_t t, tp;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2) {
+        test_skip(name, "needs two harts");
+        return;
+    }
+    memset(&d, 0, sizeof d);
+    d.lch = d.ncoid = d.probe_coid = -1;
+    d.rc = -2;
+    if (sem_init(&d.go, 0, 0) != 0 || test_pin_mask(RI_HANDOFF_MAIN_MASK) != 0 ||
+        kstats_quiet(-1, keys, before, 2) != 0 ||
+        inject_serve_start_on(&srv, RI_HANDOFF_MAIN_MASK) != 0) {
+        test_fail(name, "no pin, kstats sample or inject helper");
+        before[0] = -1;
+        goto out;
+    }
+    d.lch = channel_create(0);
+    d.ncoid = d.lch == -1
+                  ? -1
+                  : connect_attach(0, getpid(), d.lch, RTMUX_SIDE_CHANNEL,
+                                   RTMUX_FLG_COF_NETCON);
+    snprintf(cbuf, sizeof cbuf, "%d", d.ncoid);
+    if (d.ncoid == -1 || inject_run("net-cred", pid, cbuf) != 0 ||
+        inject_run("net-vthread", pid, "16") != 0 ||
+        inject_run("net-vthread", pid, "17") != 0) {
+        test_fail(name, "no network connection or virtual threads");
+        goto out;
+    }
+    sent = (ri_vthread_send_as(d.ncoid, 16, 'g', d.ncoid) == 1) +
+           (ri_vthread_send(d.ncoid, 17, 'h') == 1);
+    probing = sent == 2 && test_start_thread(&tp, SCHED_FIFO,
+                                             RI_DETACH_PROBE_PRIO,
+                                             ri_detach_probe, &d) == 0;
+    if (probing && test_thread_blocked(tp, STATE_SEM) &&
+        inject_serve_cmd(&srv, "stall-detach-woke %s 8000", pid) == 0 &&
+        (started = pthread_create(&t, NULL, ri_detach_run, &d) == 0)) {
+        held = inject_serve_cmd(&srv, "site-wait detach-woke") == 0;
+        (void) sem_post(&d.go);
+        (void) inject_serve_cmd(&srv, "site-release detach-woke");
+        joined = test_wait_flag(&d.done, 1, 5000);
+    }
+    if (probing) {
+        (void) sem_post(&d.go); /* once more, if it was never let go */
+        probed = test_wait_flag(&d.probed, 1, 5000);
+    }
+    /* No send is left for a receiver. */
+    test_receive_within(100000000ULL);
+    left = msg_receive(d.lch, buf, sizeof buf, NULL);
+    left_err = left == -1 ? errno : 0;
+out:
+    if (srv.pid != -1) {
+        (void) inject_serve_cmd(&srv, "site-release detach-woke");
+        (void) inject_serve_cmd(&srv, "stall-detach-woke 2147483647 1");
+        inject_serve_stop(&srv);
+    }
+    if (started) {
+        if ((done = atomic_load(&d.done))) {
+            (void) pthread_join(t, NULL);
+            rc = d.rc;
+            err = d.err;
+        } else {
+            (void) pthread_detach(t);
+        }
+    }
+    if (probing) {
+        if ((probed = atomic_load(&d.probed))) {
+            (void) pthread_join(tp, NULL);
+            probe_coid = d.probe_coid;
+        } else {
+            (void) pthread_detach(tp);
+        }
+    }
+    if (done)
+        snprintf(result, sizeof result, "rc=%d errno=%d", rc, err);
+    else
+        snprintf(result, sizeof result, "not returned");
+    if (probed)
+        snprintf(attached, sizeof attached, "attached %#x",
+                 (unsigned) probe_coid);
+    else
+        snprintf(attached, sizeof attached, "not done");
+    if (d.ncoid != -1 && !done)
+        (void) __connect_detach((uint64_t) d.ncoid);
+    /* With a send left, an answer to it or the destroy would wait for this
+     * thread's own answer as the service: the channel is left to process exit
+     * then.
+     */
+    if (d.lch != -1 && (left == -1 || sent == 0))
+        (void) channel_destroy(d.lch);
+    (void) test_pin_mask(~0U);
+    if (before[0] == -1)
+        return;
+    settled = kstats_wait(-1, keys[0], before[0], 0, &after[0]) |
+              kstats_wait(-1, keys[1], before[1], 0, &after[1]);
+    snprintf(detail, sizeof detail,
+             "sends %d, pinned %d, hold taken %d, detach of %#x in time %d %s; "
+             "probe %s; receive after rc=%d errno=%d; %s %ld before %ld after, "
+             "%s %ld before %ld after",
+             sent, !atomic_load(&d.unpinned), held, (unsigned) d.ncoid, joined,
+             result, attached, left, left_err, keys[0], before[0], after[0],
+             keys[1], before[1], after[1]);
+    check(sent == 2 && !atomic_load(&d.unpinned) && held && joined && done &&
+              rc == 0 && probed && probe_coid != -1 &&
+              probe_coid != d.ncoid && left == -1 &&
+              left_err == ETIMEDOUT && settled == 0 && after[0] == before[0] &&
+              after[1] == before[1],
+          name, detail);
+}
+
+/* ri_detach_missed: the service thread whose send for a virtual thread is held
+ * after its lookup, and what came of it. rc is read only once done is seen.
+ */
+struct ri_late {
+    int ncoid, vtid, remote, rc;
+    atomic_int go, done, unpinned;
+};
+
+static void *ri_late_send(void *raw)
+{
+    struct ri_late *l = raw;
+
+    if (test_pin_mask(RI_HANDOFF_HELD_MASK) != 0)
+        atomic_store(&l->unpinned, 1);
+    (void) test_wait_flag(&l->go, 1, 10000);
+    l->rc = ri_vthread_send_as(l->ncoid, l->vtid, 'm', l->remote);
+    atomic_store(&l->done, 1);
+    return NULL;
+}
+
+/* A send for a virtual thread that looked the network connection up before a
+ * ConnectDetach of it took the coid out of sight, and queued the virtual thread
+ * only after the detach's wakes had passed it: held once it has looked the
+ * connection up (STALL_SEND_PICK) while this thread detaches the coid. The
+ * virtual thread's send must end, and the thread go, as the wakes would have
+ * had them; without a recheck it stayed queued for a receive. With named, the
+ * service describes the remote thread with the network connection's own coid;
+ * otherwise with another one, which a recheck that went by the description
+ * missed.
+ */
+static void ri_detach_missed(const char *pid, bool named)
+{
+    const char *const name =
+        named ? "remote_ipc a virtual thread's send held past a detach's wakes "
+                "ends"
+              : "remote_ipc a virtual thread's send held past a detach's wakes "
+                "ends whatever coid its description names";
+    static const char *const keys[] = {"soul.connect.used",
+                                       "soul.vthread.used"};
+    /* A thread left waiting is detached and outlives us: a static record each.
+     */
+    static struct ri_late lates[2];
+    struct ri_late *l = &lates[named];
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    long before[2] = {-1, -1}, after[2] = {-1, -1};
+    int lch = -1, settled = -1, left = -2, left_err = 0, detach_rc = -2;
+    bool held = false, started = false, done = false;
+    char cbuf[16], vbuf[16], tid[16], buf[4], result[32], detail[320];
+    pthread_t t;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2) {
+        test_skip(name, "needs two harts");
+        return;
+    }
+    memset(l, 0, sizeof *l);
+    l->ncoid = l->rc = -1;
+    l->vtid = named ? 18 : 19;
+    if (test_pin_mask(RI_HANDOFF_MAIN_MASK) != 0 ||
+        kstats_quiet(-1, keys, before, 2) != 0 ||
+        inject_serve_start_on(&srv, RI_HANDOFF_MAIN_MASK) != 0) {
+        test_fail(name, "no pin, kstats sample or inject helper");
+        before[0] = -1;
+        goto out;
+    }
+    lch = channel_create(0);
+    l->ncoid = lch == -1 ? -1
+                         : connect_attach(0, getpid(), lch, RTMUX_SIDE_CHANNEL,
+                                          RTMUX_FLG_COF_NETCON);
+    l->remote = named ? l->ncoid : RI_REMOTE_COID;
+    snprintf(cbuf, sizeof cbuf, "%d", l->ncoid);
+    snprintf(vbuf, sizeof vbuf, "%d", l->vtid);
+    if (l->ncoid == -1 || inject_run("net-cred", pid, cbuf) != 0 ||
+        inject_run("net-vthread", pid, vbuf) != 0 ||
+        !(started = pthread_create(&t, NULL, ri_late_send, l) == 0)) {
+        test_fail(name, "no network connection, virtual thread or sender");
+        atomic_store(&l->go, 1);
+        goto out;
+    }
+    snprintf(tid, sizeof tid, "%d", (int) t);
+    if (inject_serve_cmd(&srv, "stall-send-pick %s %s", pid, tid) == 0) {
+        atomic_store(&l->go, 1);
+        held = inject_serve_cmd(&srv, "site-wait send-pick") == 0;
+        if (held)
+            detach_rc = __connect_detach((uint64_t) l->ncoid);
+    }
+    atomic_store(&l->go, 1);
+    (void) inject_serve_cmd(&srv, "site-release send-pick");
+    (void) test_wait_flag(&l->done, 1, 5000);
+    /* No send is left for a receiver. */
+    test_receive_within(100000000ULL);
+    left = msg_receive(lch, buf, sizeof buf, NULL);
+    left_err = left == -1 ? errno : 0;
+out:
+    if (srv.pid != -1) {
+        (void) inject_serve_cmd(&srv, "site-release send-pick");
+        (void) inject_serve_cmd(&srv, "stall-send-pick 2147483647 0");
+        inject_serve_stop(&srv);
+    }
+    if (started) {
+        if ((done = atomic_load(&l->done)))
+            (void) pthread_join(t, NULL);
+        else
+            (void) pthread_detach(t);
+    }
+    if (done)
+        snprintf(result, sizeof result, "rc=%d", l->rc);
+    else
+        snprintf(result, sizeof result, "not returned");
+    if (l->ncoid != -1 && detach_rc != 0)
+        (void) __connect_detach((uint64_t) l->ncoid);
+    /* With a send left, an answer to it or the destroy would wait for this
+     * thread's own answer as the service: the channel is left to process exit
+     * then. With no sender started, none can be left.
+     */
+    if (lch != -1 && (left == -1 || !started))
+        (void) channel_destroy(lch);
+    (void) test_pin_mask(~0U);
+    if (before[0] == -1)
+        return;
+    settled = kstats_wait(-1, keys[0], before[0], 0, &after[0]) |
+              kstats_wait(-1, keys[1], before[1], 0, &after[1]);
+    snprintf(detail, sizeof detail,
+             "pinned %d, hold taken %d, detach rc=%d; send for coid %#x "
+             "described as %d %s; receive after rc=%d errno=%d; %s %ld before "
+             "%ld after, %s %ld before %ld after",
+             !atomic_load(&l->unpinned), held, detach_rc, (unsigned) l->ncoid,
+             l->remote, result, left, left_err, keys[0], before[0], after[0],
+             keys[1], before[1], after[1]);
+    check(!atomic_load(&l->unpinned) && held && detach_rc == 0 && done &&
+              l->rc == 1 && left == -1 && left_err == ETIMEDOUT &&
+              settled == 0 && after[0] == before[0] && after[1] == before[1],
+          name, detail);
+}
+
 /* A network connection of the service to a global channel, which has no
  * server process: an rcvid naming the connection finds no thread, and its
  * detach tells the service as any other does.
@@ -1629,6 +1954,8 @@ static void *ri_server_run(void *raw)
     char req = 0;
     int rcvid;
 
+    /* Off the hart the service's main thread keeps (ri_detach_service). */
+    (void) test_pin_mask(RI_HANDOFF_HELD_MASK);
     h->tid = (int) pthread_self();
     h->rc = 2;
     if (msg_send(h->svc_coid, h, sizeof *h, NULL, 0))
@@ -1641,9 +1968,21 @@ static void *ri_server_run(void *raw)
     return NULL;
 }
 
+/* A thread that only waits, after the one that serves: a drain of the server's
+ * reply waits has a checkpoint past the server thread (ri_detach_service).
+ */
+static void *ri_server_idle(void *raw)
+{
+    (void) raw;
+    for (;;)
+        sleep_ms(1000);
+    return NULL;
+}
+
 /* A local server of the remote IPC service's connections, in a process of its
  * own. A second thread names its channel and itself to the service, receives
- * one virtual thread's send and replies. Exits 0 once the reply returned.
+ * one virtual thread's send and replies, and a third only waits. Exits 0 once
+ * the reply returned, 1 if it failed.
  */
 int remote_ipc_server_child(const char *pidarg, const char *chidarg)
 {
@@ -1652,10 +1991,11 @@ int remote_ipc_server_child(const char *pidarg, const char *chidarg)
         .svc_coid =
             connect_attach(0, (pid_t) atoi(pidarg), atoi(chidarg), 0, 0),
     };
-    pthread_t t;
+    pthread_t t, idle;
 
     if (h.chid == -1 || h.svc_coid == -1 ||
-        pthread_create(&t, NULL, ri_server_run, &h) != 0)
+        pthread_create(&t, NULL, ri_server_run, &h) != 0 ||
+        pthread_create(&idle, NULL, ri_server_idle, NULL) != 0)
         return 2;
     (void) pthread_join(t, NULL);
     return h.rc;
@@ -1678,6 +2018,292 @@ static void *ri_foreign_receiver(void *raw)
     f->err = f->rcvid == -1 ? errno : 0;
     atomic_store(&f->done, 1);
     return NULL;
+}
+
+/* ri_detach_service: the service's ConnectDetach of a network connection to the
+ * channel of a server in another process (remote_ipc_server_child), whose reply
+ * to a virtual thread's send is forwarded to the service. The server's third
+ * thread comes after the one that serves, so the drain of the server's reply
+ * waits has a checkpoint past it.
+ *
+ * - RI_SVC_FORWARD_HELD: the forward is held before it publishes its reply wait
+ *   (STALL_REMOTE_FORWARD) while the detach drains: once let go it must end
+ *   with ESRCH, and the service hears only of the detach. Without the gate the
+ *   drain closes, the forward queued itself after the drain and waited for a
+ *   service that had been told the connection was gone.
+ * - RI_SVC_AGAIN_BEFORE: the service channel is destroyed and registered again
+ *   after the attach; a send on the old connection for a virtual thread of the
+ *   new one fails with EREMOTE, and the new service hears nothing of the
+ *   detach. Recorded at the start of the drain, the registration was the new
+ *   one's; and the old connection carried the send.
+ * - RI_SVC_AGAIN_DURING: the drain ends the forwarded reply wait, is held there
+ *   (STALL_DETACH_WOKE) and stops at its next checkpoint, where a thread of a
+ *   higher priority on its hart destroys the service channel and registers it
+ *   again; the detach that goes on must not tell the new one.
+ */
+enum ri_svc_case {
+    RI_SVC_FORWARD_HELD,
+    RI_SVC_AGAIN_BEFORE,
+    RI_SVC_AGAIN_DURING,
+};
+
+/* The detaching thread and the thread that registers the service again. svc is
+ * the new channel once probed is seen; rc and err once done is.
+ */
+struct ri_svc_again {
+    int svc, ncoid, rc, err;
+    atomic_int done, probed, unpinned;
+    sem_t go;
+};
+
+static void *ri_svc_detach_run(void *raw)
+{
+    struct ri_svc_again *a = raw;
+
+    if (test_pin_mask(RI_HANDOFF_HELD_MASK) != 0)
+        atomic_store(&a->unpinned, 1);
+    errno = 0;
+    a->rc = __connect_detach((uint64_t) a->ncoid);
+    a->err = a->rc == -1 ? errno : 0;
+    atomic_store(&a->done, 1);
+    return NULL;
+}
+
+static void *ri_svc_again_run(void *raw)
+{
+    struct ri_svc_again *a = raw;
+
+    if (test_pin_mask(RI_HANDOFF_HELD_MASK) != 0)
+        atomic_store(&a->unpinned, 1);
+    while (sem_wait(&a->go) == -1 && errno == EINTR)
+        ;
+    (void) channel_destroy(a->svc);
+    a->svc = channel_create(RTMUX_FLG_CHF_NET_MSG);
+    atomic_store(&a->probed, 1);
+    return NULL;
+}
+
+/* Wait ms at most for child to exit; kill it then. Its status, or -1. */
+static int ri_child_exit(pid_t child, int ms, bool *in_time)
+{
+    int status = -1;
+
+    *in_time = false;
+    for (int i = 0; i < ms / 10; i++) {
+        if (waitpid(child, &status, WNOHANG) == child) {
+            *in_time = true;
+            return status;
+        }
+        sleep_ms(10);
+    }
+    (void) kill(child, SIGKILL);
+    (void) test_waitpid(child, &status);
+    return status;
+}
+
+static void ri_detach_service(const char *pid, enum ri_svc_case mode)
+{
+    static const char *const names[] = {
+        [RI_SVC_FORWARD_HELD] = "remote_ipc a forward queued after the detach's "
+                                "drain ends with ESRCH",
+        [RI_SVC_AGAIN_BEFORE] = "remote_ipc a service registered again after "
+                                "the attach is not told of the detach, and "
+                                "the old connection carries nothing",
+        [RI_SVC_AGAIN_DURING] = "remote_ipc a service registered again during "
+                                "a stopped drain is not told of the detach",
+    };
+    const char *name = names[mode];
+    /* A thread left waiting outlives this call: a static record. */
+    static struct ri_svc_again a;
+    static struct ri_foreign f;
+    struct inject_serve srv = {.pid = -1, .to = -1, .from = -1};
+    char pidarg[16], chidarg[16], childarg[16], cbuf[16], detail[400];
+    char *argv[] = {"syscall_testing", "--remote-ipc-server", pidarg, chidarg,
+                    NULL};
+    struct ri_hello hello = {.chid = -1};
+    struct _notification note;
+    pid_t child = -1;
+    int lch = -1, sent = -1, notes = 0, detaches = 0, forwards = 0;
+    int status = -1, after = -2, after_err = 0, old_send = -2, old_err = 0;
+    bool held = false, started = false, probing = false, joined = false;
+    bool exited = false, forwarded = false;
+    pthread_t t, tp;
+
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2) {
+        test_skip(name, "needs two harts");
+        return;
+    }
+    memset(&a, 0, sizeof a);
+    a.ncoid = -1;
+    a.rc = -2;
+    a.svc = channel_create(RTMUX_FLG_CHF_NET_MSG);
+    snprintf(pidarg, sizeof pidarg, "%d", (int) getpid());
+    snprintf(chidarg, sizeof chidarg, "%d", a.svc);
+    if (a.svc == -1 || sem_init(&a.go, 0, 0) != 0 ||
+        test_pin_mask(RI_HANDOFF_MAIN_MASK) != 0 ||
+        inject_serve_start_on(&srv, RI_HANDOFF_MAIN_MASK) != 0 ||
+        posix_spawn(&child, "/bin/syscall_testing", NULL, NULL, argv, NULL)) {
+        test_fail(name, "no service, pin, inject helper or server process");
+        child = -1;
+        goto out;
+    }
+    snprintf(childarg, sizeof childarg, "%d", (int) child);
+
+    /* The server names its channel and the thread that serves it. */
+    memset(&f, 0, sizeof f);
+    f.svc = a.svc;
+    ri_foreign_receiver(&f);
+    if (f.rcvid > 0 && msg_read(f.rcvid, &hello, sizeof hello, 0) ==
+                           (int) sizeof hello) {
+        lch = hello.chid;
+        (void) msg_reply(f.rcvid, 0, NULL, 0);
+    }
+    if (lch != -1)
+        a.ncoid = connect_attach(0, child, lch, RTMUX_SIDE_CHANNEL,
+                                 RTMUX_FLG_COF_NETCON);
+    snprintf(cbuf, sizeof cbuf, "%d", a.ncoid);
+    if (a.ncoid == -1 || inject_run("net-cred", pid, cbuf) != 0 ||
+        inject_run("net-vthread", pid, "13") != 0) {
+        test_fail(name, "no network connection or virtual thread");
+        goto out;
+    }
+
+    switch (mode) {
+    case RI_SVC_FORWARD_HELD:
+        if (inject_serve_cmd(&srv, "stall-remote-forward %s 8000", childarg) !=
+            0)
+            break;
+        sent = ri_vthread_send(a.ncoid, 13, 'f');
+        held = sent == 1 &&
+               inject_serve_cmd(&srv, "site-wait remote-forward") == 0;
+        if (held) {
+            errno = 0;
+            a.rc = __connect_detach((uint64_t) a.ncoid);
+            a.err = a.rc == -1 ? errno : 0;
+            atomic_store(&a.done, 1);
+        }
+        (void) inject_serve_cmd(&srv, "site-release remote-forward");
+        joined = atomic_load(&a.done);
+        break;
+    case RI_SVC_AGAIN_BEFORE:
+        sent = 1;
+        (void) channel_destroy(a.svc);
+        a.svc = channel_create(RTMUX_FLG_CHF_NET_MSG);
+        held = a.svc != -1;
+
+        /* The old connection carries nothing for the new service's threads. */
+        if (held && inject_run("net-vthread", pid, "14") == 0) {
+            errno = 0;
+            old_send = ri_vthread_send(a.ncoid, 14, 'g');
+            old_err = old_send == -1 ? errno : 0;
+        }
+        if (held) {
+            errno = 0;
+            a.rc = __connect_detach((uint64_t) a.ncoid);
+            a.err = a.rc == -1 ? errno : 0;
+            atomic_store(&a.done, 1);
+        }
+        joined = atomic_load(&a.done);
+        break;
+    case RI_SVC_AGAIN_DURING:
+        /* The forwarded reply waits on the service, unanswered. */
+        sent = ri_vthread_send(a.ncoid, 13, 'f');
+        if (sent == 1) {
+            test_receive_within(5000000000ULL);
+            forwarded = msg_receive(a.svc, &note, sizeof note, NULL) == 0 &&
+                        note.code == __KSYS_MSG_REPLYV;
+        }
+        probing = forwarded &&
+                  test_start_thread(&tp, SCHED_FIFO, RI_DETACH_PROBE_PRIO,
+                                    ri_svc_again_run, &a) == 0;
+        if (probing && test_thread_blocked(tp, STATE_SEM) &&
+            inject_serve_cmd(&srv, "stall-detach-woke %s 8000", pid) == 0 &&
+            (started = pthread_create(&t, NULL, ri_svc_detach_run, &a) == 0)) {
+            held = inject_serve_cmd(&srv, "site-wait detach-woke") == 0;
+            (void) sem_post(&a.go);
+            (void) inject_serve_cmd(&srv, "site-release detach-woke");
+            joined = test_wait_flag(&a.done, 1, 5000);
+        }
+        if (probing) {
+            (void) sem_post(&a.go); /* once more, if it was never let go */
+            (void) test_wait_flag(&a.probed, 1, 5000);
+        }
+        break;
+    }
+
+    /* What the service, the new one if registered again, hears now. */
+    if (a.svc != -1) {
+        for (;;) {
+            test_receive_within(300000000ULL);
+            after = msg_receive(a.svc, &note, sizeof note, NULL);
+            if (after != 0)
+                break;
+            ++notes;
+            detaches += note.code == _NOTIFICATION_CODE_NET_DETACH;
+            forwards += note.code == __KSYS_MSG_REPLYV;
+        }
+        after_err = after == -1 ? errno : 0;
+    }
+    if (mode != RI_SVC_AGAIN_BEFORE)
+        status = ri_child_exit(child, 3000, &exited);
+out:
+    if (srv.pid != -1) {
+        (void) inject_serve_cmd(&srv, "site-release remote-forward");
+        (void) inject_serve_cmd(&srv, "stall-remote-forward 2147483647 1");
+        (void) inject_serve_cmd(&srv, "site-release detach-woke");
+        (void) inject_serve_cmd(&srv, "stall-detach-woke 2147483647 1");
+        inject_serve_stop(&srv);
+    }
+    if (started) {
+        if (atomic_load(&a.done))
+            (void) pthread_join(t, NULL);
+        else
+            (void) pthread_detach(t);
+    }
+    if (probing) {
+        if (atomic_load(&a.probed))
+            (void) pthread_join(tp, NULL);
+        else
+            (void) pthread_detach(tp);
+    }
+    if (child != -1 && (mode == RI_SVC_AGAIN_BEFORE || !exited))
+        status = ri_child_exit(child, 0, &exited);
+    if (a.ncoid != -1 && !atomic_load(&a.done))
+        (void) __connect_detach((uint64_t) a.ncoid);
+    if (a.svc != -1 && (!probing || atomic_load(&a.probed)))
+        (void) channel_destroy(a.svc);
+    (void) test_pin_mask(~0U);
+    snprintf(detail, sizeof detail,
+             "channel %d, connection %#x, sent %d, forwarded %d, hold taken "
+             "%d; detach in time %d rc=%d errno=%d; service then: %d notes, "
+             "%d detach, %d forward, receive rc=%d errno=%d; server exited "
+             "%d status %#x; old connection's send rc=%d errno=%d",
+             lch, (unsigned) a.ncoid, sent, forwarded, held, joined, a.rc,
+             a.err, notes, detaches, forwards, after, after_err, exited,
+             (unsigned) status, old_send, old_err);
+    printf("  INFO  detach service: %s\n", detail);
+    switch (mode) {
+    case RI_SVC_FORWARD_HELD:
+        /* The server's reply failed (ESRCH): its child exits 1. */
+        check(held && joined && a.rc == 0 && detaches == 1 && forwards == 0 &&
+                  after == -1 && after_err == ETIMEDOUT && exited &&
+                  WIFEXITED(status) && WEXITSTATUS(status) == 1,
+              name, detail);
+        break;
+    case RI_SVC_AGAIN_BEFORE:
+        check(held && joined && a.rc == 0 && notes == 0 && after == -1 &&
+                  after_err == ETIMEDOUT && old_send == -1 &&
+                  old_err == EREMOTE,
+              name, detail);
+        break;
+    case RI_SVC_AGAIN_DURING:
+        check(forwarded && held && joined && a.rc == 0 &&
+                  !atomic_load(&a.unpinned) && atomic_load(&a.probed) &&
+                  notes == 0 && after == -1 && after_err == ETIMEDOUT &&
+                  exited && WIFEXITED(status) && WEXITSTATUS(status) == 1,
+              name, detail);
+        break;
+    }
 }
 
 /* The receive info the service gets for a send of a local client in another
@@ -2179,6 +2805,9 @@ int test_remote_ipc(bool ordinary)
     ri_end_race(svc, pid, RI_TWO_REPLIES);
     ri_end_race(svc, pid, RI_REPLY_HELD);
     ri_end_race(svc, pid, RI_DESTROY_HELD);
+    ri_detach_restart(pid);
+    ri_detach_missed(pid, true);
+    ri_detach_missed(pid, false);
     ri_global_detach(pid);
 
     /* The service channel goes, under both connections. The registration
@@ -2214,5 +2843,10 @@ int test_remote_ipc(bool ordinary)
     }
     (void) __connect_detach((uint64_t) ncoid);
     (void) __connect_detach((uint64_t) coid);
+
+    /* Each registers a service of its own, none being left now. */
+    ri_detach_service(pid, RI_SVC_FORWARD_HELD);
+    ri_detach_service(pid, RI_SVC_AGAIN_BEFORE);
+    ri_detach_service(pid, RI_SVC_AGAIN_DURING);
     return 0;
 }

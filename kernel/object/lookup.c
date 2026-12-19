@@ -44,7 +44,7 @@ process_t *rdecl lookup_pid_rcu(pid_t pid)
 connect_t *rdecl lookup_connect(uint64_t coid)
 {
     return connect_lookup_in(get_active_thread(get_cpunum())->process, coid,
-                             NULL);
+                             NULL, NULL);
 }
 
 

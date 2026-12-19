@@ -447,7 +447,13 @@ typedef struct connect_entry {
     uint16_t scoid;
     int16_t infoscoid;
     uint8_t type;
-    uint8_t zero;
+
+    /* Set under the remote IPC service's lock by the detach of this network
+     * connection before it drains the server's reply waits; a forward that
+     * queues itself on the service after that ends its own wait
+     * (remote_ipc_send_on).
+     */
+    uint8_t net_detached;
     uint16_t flags; /* COF_* */
     /* Non-zero while holding one notification_souls reservation for the
      * disconnect notice (RTMUX_FLG_CHF_DISCONNECT channels). Sits in the
@@ -484,6 +490,11 @@ typedef struct connect_entry {
             pid_t sid;
             uint32_t flags; /* RTMUX_CI_* */
             uint32_t coid;
+
+            /* The service registration the connection was attached under
+             * (remote_ipc.gen), 0 if none: only it is told of the detach.
+             */
+            uint32_t sgen;
             uint64_t key; /* msg_key_data word for its rcvids */
         } remote;
     } un;
@@ -514,6 +525,7 @@ typedef struct connect_entry {
 typedef struct remote_ipc_state {
     process_t *prp;
     channel_t *chp;
+    uint32_t gen; /* counts registrations, never 0; under vthread_slock */
 } remote_ipc_state_t;
 
 
@@ -597,7 +609,12 @@ typedef struct thread_entry { /* Also used for vthread_entry */
             uint32_t srcnd; /* remote view of this node (Overlays
                                thread_local_storage pointer)
                                */
-            void *reserved;
+            /* This send's coid as the service made it (args.ms.coid is the
+             * described remote one) and identity (that call's req_gen): a
+             * detach goes by the coid, send_detach_recheck by both.
+             */
+            uint32_t coid;
+            uint64_t send_gen;
             uint32_t vtid; /* virtual thread id (index in thread_vector) */
             unsigned deferred_status; /* vthreads have no register frame */
         } remote;
@@ -829,18 +846,32 @@ typedef struct thread_entry { /* Also used for vthread_entry */
     uint8_t held_ceiling_floor;
     bool held_ceiling_saturated;
 
-    /* A ConnectDetach of this thread between a KCALL_RESTART and the call made
-     * again: the connection, the id it was given, the coid whose slot it has
-     * hidden (vector_hide) and alone may free, and the thread and virtual
-     * thread its wakes go on from. detach_cop is NULL when there is none. A
-     * thread killed or cancelled first finishes the detach
-     * (connect_detach_complete).
+    /* A ConnectDetach of this thread stopped at a checkpoint: the connection,
+     * the id it was given, the coid whose slot it has hidden (vector_hide) and
+     * alone may free, and the thread and virtual thread its wakes go on from,
+     * stored as it stops; for a network connection also the server thread its
+     * drain of reply waiters goes on from, the lowest priority it has ended
+     * there and whether it has begun (detach_drain). detach_cop is NULL when
+     * there is none. A thread killed or cancelled first finishes the detach, in
+     * its special return (connect_detach_complete).
      */
     connect_t *detach_cop;
     uint64_t detach_handle;
     uint32_t detach_coid;
     uint16_t detach_tid;
     uint16_t detach_vtid;
+    uint16_t detach_rtid;
+    uint8_t detach_prio;
+    bool detach_drain;
+
+    /* The coid context this thread's send looked up, SEND_COID_LOOKED with it,
+     * stored under vec_slock by the lookup and taken back once the wait is
+     * published. A ConnectDetach of that coid whose wakes find it there adds
+     * SEND_COID_DETACHED, and the send then ends itself (send_detach_recheck).
+     */
+    uint64_t send_coid;
+#define SEND_COID_LOOKED ((uint64_t) 1 << 62)
+#define SEND_COID_DETACHED ((uint64_t) 1 << 63)
 
     /* Priority loans (docs/pi-pc-design.md); thp->priority is the max of these
      * and real_priority. Plain words, so the IPC fast path lends lock-free.
