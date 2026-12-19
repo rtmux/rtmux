@@ -657,6 +657,11 @@ enum {
  * a modified file page takes, once; 0 disarms, and -failure succeeds only if a
  * write-back took that arm (EBUSY otherwise).
  *
+ * SPAWN_NO_LOADER: arg2 names a pid whose next spawn gets no loader thread and
+ * cannot post the cleanup notice for its child, once, as if both had failed; 0
+ * disarms, and -pid succeeds only if a spawn by pid took the arm (EBUSY
+ * otherwise).
+ *
  * MSYNC_DISCARD: with arg2 1, each msync(MS_INVALIDATE) of the caller, until it
  * sends 0, unmaps every mapping of its range and drops the clean cached pages
  * there, so that the next access has to initialize them again.
@@ -688,7 +693,8 @@ enum {
     S(PGRP_DEBUG_PRIVATIZE_FREES, 15) \
     S(PGRP_DEBUG_UNDO_SPLIT, 16)      \
     S(PGRP_DEBUG_MSYNC_FAIL, 17)      \
-    S(PGRP_DEBUG_MSYNC_DISCARD, 18)
+    S(PGRP_DEBUG_MSYNC_DISCARD, 18)   \
+    S(PGRP_DEBUG_SPAWN_NO_LOADER, 19)
 
 enum {
 #define PGRP_SELECTOR(name, value) name = value,

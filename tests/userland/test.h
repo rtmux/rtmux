@@ -271,6 +271,7 @@ int dup_reopen_child(const char *fdarg);
 int dup_reopen_interferer(void);
 int loader_exit_twice(void);
 int loader_exit_child(void);
+int loader_no_thread(void);
 int remote_ipc_child(const char *pidarg, const char *chidarg);
 int remote_ipc_server_child(const char *pidarg, const char *chidarg);
 int k65_windows(void);

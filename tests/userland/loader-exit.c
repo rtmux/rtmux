@@ -8,7 +8,8 @@
 /*
  * loader_exit: suite --loader-exit-twice, the reap notice for a child whose
  * load failed arriving while roottask's cleanup of it is held after answering
- * its spawner, a debug-inject stage.
+ * its spawner, a debug-inject stage; and suite --loader-no-thread, a spawn whose
+ * child gets no loader thread and whose cleanup notice cannot be posted.
  */
 #include <errno.h>
 #include <signal.h>
@@ -145,5 +146,52 @@ int loader_exit_twice(void)
     check(WIFEXITED(status) && WEXITSTATUS(status) == ENOENT && closed && ran &&
               now == base[0],
           what, why);
+    return 0;
+}
+
+/* --loader-no-thread: a spawn whose child gets no loader thread, and whose
+ * notice for the child's cleanup cannot be posted, must still be answered with
+ * the error and leave no process behind. The child has no thread whose end
+ * would post the notice, so only the spawn itself can run the cleanup; one that
+ * only answered the spawner left the child and its loader context for good.
+ * PGRP_DEBUG_SPAWN_NO_LOADER makes both fail for the next spawn of this
+ * process. TC_EXIT_SKIP without CONFIG_DEBUG_INJECT.
+ */
+int loader_no_thread(void)
+{
+    static const char what[] = "a spawn with no loader thread and no notice leaves no process";
+    static const char *const keys[] = {"soul.process.used"};
+    char *argv[] = {"true", NULL};
+    char why[160];
+    long base = -1, now = -1;
+    pid_t pid = -1;
+    int rc, taken;
+
+    printf("[loader_no_thread]\n");
+    rc = test_jobctl_debug(PGRP_DEBUG_SPAWN_NO_LOADER, -(int) getpid());
+    if (rc == ENOSYS)
+        return TC_EXIT_SKIP;
+    if (rc != EBUSY) {
+        snprintf(why, sizeof why, "fixture: debug query errno %d", rc);
+        test_fail(what, why);
+        return 0;
+    }
+    if (kstats_quiet(-1, keys, &base, 1) != 0) {
+        test_fail(what, "fixture: cannot read soul.process.used");
+        return 0;
+    }
+    if (test_jobctl_debug(PGRP_DEBUG_SPAWN_NO_LOADER, (int) getpid()) != EOK) {
+        test_fail(what, "fixture: arming failed");
+        return 0;
+    }
+    rc = posix_spawn(&pid, "/bin/true", NULL, NULL, argv, NULL);
+    taken = test_jobctl_debug(PGRP_DEBUG_SPAWN_NO_LOADER, -(int) getpid()) == EOK;
+    (void) test_jobctl_debug(PGRP_DEBUG_SPAWN_NO_LOADER, 0);
+    if (rc == 0)
+        (void) test_kill_reap_ms(pid, &(int) {0}, 5000);
+    (void) kstats_wait(-1, keys[0], base, 0, &now);
+    snprintf(why, sizeof why, "spawn errno %d (want EAGAIN), arm taken %d, %s %ld -> %ld", rc,
+             taken, keys[0], base, now);
+    check(rc == EAGAIN && taken && now == base, what, why);
     return 0;
 }

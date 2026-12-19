@@ -436,6 +436,8 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
             return jc_debug_own_slot(caller, arg, arg2);
         if ((unsigned) arg == PGRP_DEBUG_EXIT_UNMAP)
             return proc_exit_unmap_fail_arm((pid_t) arg2);
+        if ((unsigned) arg == PGRP_DEBUG_SPAWN_NO_LOADER)
+            return proc_spawn_no_loader_arm((pid_t) arg2);
         if ((unsigned) arg == PGRP_DEBUG_WRITE_FAIL)
             return mem_write_fail_arm(arg2);
         if ((unsigned) arg == PGRP_DEBUG_MSYNC_FAIL)

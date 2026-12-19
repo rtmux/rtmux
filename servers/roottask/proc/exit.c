@@ -454,26 +454,14 @@ static void proc_terminate_reap(pid_t pid, bool waited)
     }
 }
 
-/* proc_terminate — PROC_CODE_TERM notification handler.
- *
- * Two entry paths:
- *   1. Zombie reap: parent's waitpid() collected the exit status
- *      (ZOMBIE flag set by proc_exit).  Just call process_destroy_call.
- *   2. Abnormal death: proc_threads_destroyed fired because the
- *      last thread died without going through _exit() / proc_exit
- *      (e.g. ldso failure → DESTROYALL).  Do resource cleanup here
- *      (channels, timers, FDs, memory) then notify the parent.
+/* proc_terminate — PROC_CODE_TERM notification handler: checks the sender and
+ * runs proc_terminate_pid for the pid the notice names.
  */
 int proc_terminate(message_context_t *ctp,
                    int code,
                    unsigned flags,
                    void *handle)
 {
-    pid_t pid = ctp->msg->notification.value.sival_int;
-    process_t *prp;
-    session_t *leads;
-    int woke = 0;
-
     /* Accept PROC_CODE_TERM from two trusted sources:
      *   - roottask's own self-notification (proc_wait / spawn / fork retry)
      *     arrives on proc_service_scoid;
@@ -488,14 +476,35 @@ int proc_terminate(message_context_t *ctp,
         ctp->msg->notification.scoid != (int) ROOTTASK_COID)
         return 0;
 
+    proc_terminate_pid(ctp->msg->notification.value.sival_int);
+    return 0;
+}
+
+/* proc_terminate_pid — what a PROC_CODE_TERM notice for pid runs. A caller that
+ * cannot post the notice runs it directly instead.
+ *
+ * Two entry paths:
+ *   1. Zombie reap: parent's waitpid() collected the exit status
+ *      (ZOMBIE flag set by proc_exit).  Just call process_destroy_call.
+ *   2. Abnormal death: proc_threads_destroyed fired because the
+ *      last thread died without going through _exit() / proc_exit
+ *      (e.g. ldso failure → DESTROYALL).  Do resource cleanup here
+ *      (channels, timers, FDs, memory) then notify the parent.
+ */
+void proc_terminate_pid(pid_t pid)
+{
+    process_t *prp;
+    session_t *leads;
+    int woke = 0;
+
     if (!(prp = root_proc_lock(pid)))
-        return 0;
+        return;
 
     {
         root_proc_info_t qinfo_term;
         if (process_query_info(pid, &qinfo_term) != EOK) {
             root_proc_unlock(pid);
-            return 0;
+            return;
         }
 
         if (qinfo_term.flags & RTMUX_FLG_PROC_ZOMBIE) {
@@ -503,7 +512,7 @@ int proc_terminate(message_context_t *ctp,
             root_proc_unlock(pid);
             process_destroy_call(pid);
             root_trace("proc_terminate: pid=%d reaped\n", pid);
-            return 0;
+            return;
         }
 
         if (qinfo_term.num_total_threads != 0) {
@@ -512,7 +521,7 @@ int proc_terminate(message_context_t *ctp,
              * original check (inverted: alive when != 0).
              */
             root_proc_unlock(pid);
-            return 0;
+            return;
         }
 
         /* Path 2 (rc12): the SOLE resource-cleanup path for both normal exit
@@ -535,7 +544,7 @@ int proc_terminate(message_context_t *ctp,
             !(qinfo_term.flags &
               (RTMUX_FLG_PROC_TERMING | RTMUX_FLG_PROC_DESTROYALL))) {
             root_proc_unlock(pid);
-            return 0;
+            return;
         }
     }
 
@@ -556,7 +565,7 @@ int proc_terminate(message_context_t *ctp,
                                       memory_order_relaxed);
             if (st == ROOT_CLEANUP_DONE)
                 proc_terminate_reap(pid, false);
-            return 0;
+            return;
         }
         root_proc(pid)->cleanup = ROOT_CLEANUP_RUNNING;
     }
@@ -744,5 +753,4 @@ int proc_terminate(message_context_t *ctp,
      */
     vm_grow_drain(NULL);
     root_trace("proc_terminate: pid=%d cleanup done\n", pid);
-    return 0;
 }

@@ -2781,6 +2781,8 @@ static const struct mode modes[] = {
                  "roottask debug windows (CONFIG_DEBUG_INJECT) required"),
     WINDOW_QUIET("--loader-exit-twice", "loader exit twice", loader_exit_twice,
                  "roottask debug windows (CONFIG_DEBUG_INJECT) required"),
+    WINDOW_QUIET("--loader-no-thread", "loader no thread", loader_no_thread,
+                 "roottask debug windows (CONFIG_DEBUG_INJECT) required"),
     WINDOW_QUIET("--block-request-race", "block request race", block_request_race, FI_THREE),
     WINDOW("--mutex-handoff-loan", "mutex_handoff_loan", mutex_handoff_loan, FI_NONE),
     WINDOW("--mutex-waiting-withdrawn", "mutex_waiting_withdrawn", mutex_waiting_withdrawn,
