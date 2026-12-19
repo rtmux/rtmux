@@ -1481,11 +1481,9 @@ int run_laps(int laps, long seconds)
     int lap;
     struct __rtmux_mallocstats ms;
 
-    /* Suites change this thread's scheduling and some leave it changed for the
-     * cases after them in the same lap (sync leaves it at FIFO 20). Each lap
-     * starts from the state the process began with, so that a lap repeats the
-     * first: a case that spins threads at the inherited priority would
-     * otherwise run them at FIFO 20 on one hart and never get the hart back.
+    /* Start every lap with the process's original scheduling. A case that
+     * spins threads at an inherited FIFO priority can otherwise lose the
+     * hart to them for good.
      */
     memset(&start, 0, sizeof start);
     start_policy = __sched_get(0, 0, &start); /* the policy, or -1 */

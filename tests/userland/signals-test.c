@@ -2058,34 +2058,82 @@ static int eintr_remote_child(void)
     return ej.ret == -1 && ej.err == EINTR && eintr_hits == 1 ? 0 : 103;
 }
 
-static void test_eintr_remote(void)
+static bool eintr_remote_case(const char *name)
 {
     char *argv[] = {"syscall_testing", "--kill-eintr", NULL};
     pid_t child;
+    bool reaped = false;
     int status = -1;
 
     kill_sem_create("eready", 0);
     if (posix_spawn(&child, "/bin/syscall_testing", NULL, NULL, argv, NULL) !=
-            0 ||
-        !kill_wait_sem("eready", 0, 5000)) {
-        test_fail("eintr_remote fixture", "child did not start");
-        kill_sem_drop("eready", 0);
-        return;
+        0) {
+        test_fail(name, "spawn failed");
+        reaped = true; /* no child left to share "eready" */
+        goto out;
+    }
+    if (!kill_wait_sem("eready", 0, 5000)) {
+        test_fail(name, "child did not signal readiness");
+        goto kill_child;
     }
     nap();
-    (void) kill(child, SIGUSR1);
-    (void) waitpid(child, &status, 0);
+    if (kill(child, SIGUSR1) != 0) {
+        char why[96];
+
+        snprintf(why, sizeof why, "kill(SIGUSR1) failed: %s", strerror(errno));
+        test_fail(name, why);
+        goto kill_child;
+    }
+    if (!test_waitpid_ms(child, &status, 5000)) {
+        test_fail(name, "child did not exit after SIGUSR1");
+        goto kill_child;
+    }
+    reaped = true;
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        test_ok("eintr_remote: a signal from another process interrupts the reader");
+        test_ok(name);
+    } else if (WIFEXITED(status) && WEXITSTATUS(status) == 102) {
+        test_fail(name, "child exhausted its yields waiting for the reader");
     } else {
         char why[64];
 
         snprintf(why, sizeof why, "child status 0x%x (100+ = fixture step)",
                  (unsigned) status);
-        test_fail("eintr_remote: a signal from another process interrupts the reader",
-                  why);
+        test_fail(name, why);
     }
+    goto out;
+
+kill_child:
+    if (kill(child, SIGKILL) != 0)
+        test_fail(name, "SIGKILL failed");
+    reaped = test_waitpid_ms(child, NULL, 5000);
+    if (!reaped)
+        test_fail(name, "child not reaped within 5 s after SIGKILL");
+out:
     kill_sem_drop("eready", 0);
+    return reaped;
+}
+
+static void test_eintr_remote(void)
+{
+    const char *name = "eintr_remote at priority 20";
+    struct sched_param saved, high = {.sched_priority = 20};
+    int policy;
+
+    if (!eintr_remote_case("eintr_remote: a signal from another process "
+                           "interrupts the reader"))
+        return;
+
+    /* Both processes outrank the worker once it replies to sem_post. The
+     * child's yield loop can then keep it from waking the parent.
+     */
+    policy = __sched_get(0, 0, &saved);
+    if (policy == -1 || __sched_set(0, 0, SCHED_FIFO, &high) != EOK) {
+        test_fail(name, "could not set up scheduling");
+        return;
+    }
+    (void) eintr_remote_case(name);
+    if (__sched_set(0, 0, policy, &saved) != EOK)
+        test_fail(name, "could not restore scheduling");
 }
 
 /* thread_ctl(RTMUX_TCTL_INTERRUPT) refusals: it only breaks a thread of the

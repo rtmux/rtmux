@@ -754,14 +754,20 @@ int exit_counted_window(void)
 #define CREATE_WINDOW_SNAP_TRIES 100      /* 100 ms apart, for the note */
 #define CREATE_WINDOW_MISSES 5 /* runs the main thread's exit may miss */
 
+/* The second thread can hold its hart before the parent posts again.
+ * Both the parent and the main thread must be able to run elsewhere.
+ */
+#define CREATE_WINDOW_EXIT_MASK 2U
+#define CREATE_WINDOW_OTHER_MASK (EXIT_COUNTED_MASK & ~CREATE_WINDOW_EXIT_MASK)
+
 static sem_t *create_window_go;
 
 /* The child's second thread: exits at once when told, held in its exit. */
 static void *create_window_second(void *arg)
 {
     (void) arg;
-    (void) test_pin_mask(EXIT_COUNTED_MASK);
-    if (sem_wait(create_window_go) != 0)
+    if (test_pin_mask(CREATE_WINDOW_EXIT_MASK) != 0 ||
+        sem_wait(create_window_go) != 0)
         _exit(2);
     return NULL;
 }
@@ -777,7 +783,7 @@ int create_window_child(void)
     create_window_go = sem_open(CAPPED_GO_SEM, 0);
     if (ready == SEM_FAILED || create_window_go == SEM_FAILED ||
         !drop_system_thread(exit_counted_main) ||
-        test_pin_mask(EXIT_COUNTED_MASK) != 0 ||
+        test_pin_mask(CREATE_WINDOW_OTHER_MASK) != 0 ||
         pthread_attr_init(&attr) != 0 ||
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0 ||
         pthread_attr_setstack(&attr, exit_counted_stack,
@@ -884,7 +890,7 @@ int create_window(void)
     char detail[160], what[224];
     int run, rc = 0, missed = 0;
 
-    if (window_unavailable() || test_pin_mask(EXIT_COUNTED_MASK) != 0)
+    if (window_unavailable() || test_pin_mask(CREATE_WINDOW_OTHER_MASK) != 0)
         return TC_EXIT_SKIP;
     /* A run whose window the main thread's exit missed tests nothing and is
      * run again, up to CREATE_WINDOW_MISSES times in all.

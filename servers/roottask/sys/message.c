@@ -9,6 +9,7 @@
 #include <startup.h>
 #include <runtime.h>
 #include <sched.h>
+#include <sys/priority-bands.h>
 #include <sys/mman.h> /* mmap, MAP_*, PROT_*, NOFD */
 #include <errno.h>
 #include <stdatomic.h>
@@ -192,9 +193,18 @@ int message_start(void)
 {
     message_init();
 
-    /* Init proc thread attributes */
-    (void) pthread_attr_init(&thread_attr);
-    (void) pthread_attr_setstacksize(&thread_attr, POOL_STACK_SIZE);
+    /* A worker created while serving a request would otherwise keep the
+     * client's priority as its base after the reply.
+     */
+    struct sched_param sp = {.sched_priority = RTMUX_PRIO_SERVER};
+
+    if (pthread_attr_init(&thread_attr) != EOK ||
+        pthread_attr_setinheritsched(&thread_attr, PTHREAD_EXPLICIT_SCHED) !=
+            EOK ||
+        pthread_attr_setschedpolicy(&thread_attr, SCHED_RR) != EOK ||
+        pthread_attr_setschedparam(&thread_attr, &sp) != EOK ||
+        pthread_attr_setstacksize(&thread_attr, POOL_STACK_SIZE) != EOK)
+        crash();
 
     pool_attr.handle = (void *) dpp;
 
