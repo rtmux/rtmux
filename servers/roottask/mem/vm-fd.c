@@ -305,6 +305,19 @@ uint64_t vm_fd_stat_ticket(void)
         pthread_cond_broadcast(&fdmem_condvar); \
     }
 
+/* Drop an opener's hold. The cleaner tests the count and waits under
+ * fdmem_mutex, so the count drops and the waiters are woken under it too: a
+ * wakeup between its test and its wait would be lost, and with the cleaner
+ * forced, every new open would wait behind it.
+ */
+static void fdmem_open_release(void)
+{
+    fdmem_lock();
+    atomic_sub(&fdmem_open_lock, 1);
+    MMAPFD_WAKEUP_CLOSER
+    fdmem_unlock();
+}
+
 /* Timeout in seconds after which mappings get dumped */
 #define STICKY_TIMEOUT 300
 
@@ -673,8 +686,8 @@ static int mem_map_fd(ioserv_context_t *ctp,
                info.chid, fd);
     if (fd == -1) {
         error = errno;
-        atomic_sub(&fdmem_open_lock, 1);
-        MMAPFD_WAKEUP_CLOSER return error;
+        fdmem_open_release();
+        return error;
     }
 
     /* @@@ what we need is a lock per scoid to serialize lookups and closes send
@@ -724,8 +737,8 @@ retry_mmap:
         }
         error = errno;
         __connect_detach((uint64_t) fd);
-        atomic_sub(&fdmem_open_lock, 1);
-        MMAPFD_WAKEUP_CLOSER return error;
+        fdmem_open_release();
+        return error;
     }
 
     if (_io_mmap_is_ident_only(request_flags, &reply)) {
@@ -769,8 +782,8 @@ retry_mmap:
             fdmem_unlock();
         }
         if (!ok) {
-            atomic_sub(&fdmem_open_lock, 1);
-            MMAPFD_WAKEUP_CLOSER return EBADF;
+            fdmem_open_release();
+            return EBADF;
         }
     }
 
@@ -828,8 +841,8 @@ retry_mmap:
             /* not enough memory */
             if (fd != mmap_fd) {
                 fdmem_unlock();
-                atomic_sub(&fdmem_open_lock, 1);
-                MMAPFD_WAKEUP_CLOSER return ENOMEM;
+                fdmem_open_release();
+                return ENOMEM;
             }
 
             while (fdmem_open_lock != 1) {
@@ -839,10 +852,14 @@ retry_mmap:
                 NULL) {
                 atomic_sub(&fdmem_open_lock, 1);
                 atomic_add(&fdmem_close_lock, 1);
+                MMAPFD_WAKEUP_CLOSER
                 fdmem_unlock();
-                MMAPFD_WAKEUP_CLOSER close(mmap_fd);
+                close(mmap_fd);
+                fdmem_lock();
                 atomic_sub(&fdmem_close_lock, 1);
-                MMAPFD_WAKEUP_OPENER return ENOMEM;
+                MMAPFD_WAKEUP_OPENER
+                fdmem_unlock();
+                return ENOMEM;
             }
         }
     }
@@ -896,8 +913,7 @@ object_found:
      * open hold before anything else can wait: the cleaner waits for it, and
      * once forced keeps every new open back meanwhile.
      */
-    atomic_sub(&fdmem_open_lock, 1);
-    MMAPFD_WAKEUP_CLOSER
+    fdmem_open_release();
 
     /* A stat the exchange did not give is asked for here, while the caller
      * still holds no lock.

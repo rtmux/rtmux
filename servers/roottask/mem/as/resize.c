@@ -504,6 +504,13 @@ int as_resize(path_object_t *obp, size_t size)
 
     if (obp->hdr.type != OBJECT_MEM_SHARED && obp->hdr.type != OBJECT_MEM_FD)
         return EINVAL;
+
+    /* Past the pages an object can index: a size within a page of the top would
+     * also round up to 0 below and read as no change.
+     */
+    r = memobj_offset_check(obp, 0, size);
+    if (r != EOK)
+        return r;
     has_lock = proc_mux_haslock(&obp->mem.mm.mux, 0);
     if (!has_lock)
         memobj_lock(obp);
@@ -524,8 +531,11 @@ int as_resize(path_object_t *obp, size_t size)
         r = reserve_pages(obp, oldsize, newsize);
         if (r == EOK)
             grow_pending(obp, oldsize);
-    } else if (newsize < oldsize) {
-        /* shrinking... */
+    } else if (newsize < oldsize || (newsize == 0 && obp->mem.mm.pmem)) {
+        /* Shrinking, or emptying an object of size 0 that still has pages: a
+         * file mapping takes pages over its whole range, also past the file's
+         * end, and a file can be emptied under its mappings (take_size).
+         */
         span.lo = newsize;
         span.hi = oldsize;
         memref_walk(obp, shrink_ref, &span);

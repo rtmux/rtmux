@@ -7963,6 +7963,47 @@ static void test_memobj_metadata_typed(void)
     (void) close(fd);
 }
 
+/* A MAP_FIXED typed-memory mapping that fails after it has unmapped what it
+ * replaces (an allocating map at an offset other than 0 is refused then) must
+ * leave the replaced entries alone: they were freed or merged by the unmap,
+ * and the failure path merged them again. Repeated so that freed entries are
+ * reused meanwhile; the address range must stay usable throughout.
+ */
+static void test_typed_fixed_replace_fails(void)
+{
+    const char *name = "typed MAP_FIXED replace that fails keeps the map list";
+    char detail[96] = "";
+    int fd = open_typed_mem_sysram(POSIX_TYPED_MEM_ALLOCATE);
+    int i;
+
+    if (fd == -1) {
+        test_fail(name, strerror(errno));
+        return;
+    }
+    for (i = 0; i < 64 && !detail[0]; i++) {
+        char *a = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON, -1, 0);
+        char *b;
+
+        if (a == MAP_FAILED) {
+            snprintf(detail, sizeof detail, "pass %d: anon mmap errno %d", i, errno);
+            break;
+        }
+        a[0] = 1;
+        b = mmap(a, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                 fd, 4096);
+        if (b != MAP_FAILED) {
+            snprintf(detail, sizeof detail, "pass %d: offset 4096 mapped", i);
+            (void) munmap(b, 2 * 4096);
+            break;
+        }
+        if (munmap(a, 2 * 4096) != 0)
+            snprintf(detail, sizeof detail, "pass %d: munmap errno %d", i, errno);
+    }
+    (void) close(fd);
+    check(!detail[0], name, detail);
+}
+
 /* The errno of mapping a page of fd shared with prot, EOK when it mapped. A
  * writable mapping is written.
  */
@@ -15912,6 +15953,7 @@ void test_vfs(void)
     test_namespace_uncacheable_bypass();
     test_memobj_metadata_devmem();
     test_memobj_metadata_typed();
+    test_typed_fixed_replace_fails();
     test_typed_mem_descriptor_access();
     test_memobj_handle_backed_shared_mapping();
     test_memobj_handle_backed_typed_lifecycle();

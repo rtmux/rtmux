@@ -190,6 +190,9 @@ struct pa_quantum *pa_alloc_fake(paddr_t paddr, paddr_t size)
 {
     struct pa_quantum_fake *pq;
 
+    /* The run is an int32_t count of quanta. */
+    if (size > ((paddr_t) INT32_MAX << QUANTUM_BITS))
+        return NULL;
     pq = _scalloc(sizeof(*pq));
     if (!pq)
         return NULL;

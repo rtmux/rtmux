@@ -968,6 +968,37 @@ out:
     msf_stop(&f);
 }
 
+/* A file emptied under its mapping keeps the page the mapping took, past its
+ * new end of 0. The cleaner frees the object once the mapping and the fd are
+ * gone, emptying it of that page: an object of size 0 with pages crashed
+ * roottask there.
+ */
+static void ptp_emptied_file_freed(void)
+{
+    const char *name = "an emptied mapped file's object is freed";
+    char detail[64] = "range server or mapping setup failed";
+    struct msf f;
+    bool ok = false;
+    long zombies = -1;
+
+    if (msf_start_short(&f, 100, PTP_PAGE)) {
+        f.map[10] = 'a';
+        sticky_range_empty();
+        ok = msync(f.map, PTP_PAGE, MS_SYNC) == 0;
+        if (!ok)
+            snprintf(detail, sizeof detail, "msync errno %d", errno);
+    }
+    msf_stop(&f);
+    if (ok) {
+        for (int i = 0; i < 500 && (zombies = kstats_value("mmapfd.zombies")) > 0;
+             i++)
+            sleep_ms(20);
+        snprintf(detail, sizeof detail, "%ld zombies left", zombies);
+        ok = zombies == 0;
+    }
+    check(ok, name, detail);
+}
+
 /* Somebody else appends to the file while the mapping's page holds a store,
  * and the store came first: taking the new size keeps both, the store and the
  * appended bytes.
@@ -5360,6 +5391,7 @@ static void ptp_msync_failures(void)
     ptp_mmap_keeps_later_modified();
     ptp_munmap_write_failure();
     ptp_msync_regrown();
+    ptp_emptied_file_freed();
     ptp_msync_grown_dirty();
     ptp_msync_grown_cap();
     ptp_store_during_growth(true, "a failed growth keeps stores made meanwhile");

@@ -149,11 +149,25 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
                  */
                 unsigned fake_flags =
                     pa_pq_flags(pq) & (PAQ_FLAG_RDB | PAQ_FLAG_MODIFIED);
-                paddr = pa_quantum_to_paddr(pq) + (skip << QUANTUM_BITS);
+                paddr =
+                    pa_quantum_to_paddr(pq) + (paddr_t) NQUANTUM_TO_LEN(skip);
                 off = PADDR_TO_SYNC_OFF(paddr);
+
+                /* The kept tail, if any, is made before anything is released,
+                 * so that a failure leaves the run as it was.
+                 */
+                tmp = NULL;
+                if (this_end < run_end) {
+                    tmp = pa_alloc_fake(
+                        paddr + (paddr_t) NQUANTUM_TO_LEN(num),
+                        (paddr_t) NQUANTUM_TO_LEN(run_end - this_end));
+                    if (!tmp)
+                        return ENOMEM;
+                    pa_pq_or_flags(tmp, fake_flags);
+                }
                 if (pa_pq_flags(pq) & PAQ_FLAG_MODIFIED) {
                     memobj_destroyed(PADDR_TO_SYNC_OBJ(paddr), off,
-                                     off + ((paddr_t) num << QUANTUM_BITS) - 1,
+                                     off + (paddr_t) NQUANTUM_TO_LEN(num) - 1,
                                      NULL, NULL);
                 }
                 if (pa_pq_flags(pq) & PAQ_FLAG_RDB) {
@@ -165,13 +179,6 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
                      * base + skip quanta, so offset it by num — not (num +
                      * skip), which double-counted skip and mislocated the tail.
                      */
-                    tmp =
-                        pa_alloc_fake(paddr + (num << QUANTUM_BITS),
-                                      ((unsigned) pa_pq_run(pq) - (num + skip))
-                                          << QUANTUM_BITS);
-                    if (!tmp)
-                        return ENOMEM;
-                    pa_pq_or_flags(tmp, fake_flags);
                     pa_pq_set_inuse_next(tmp, next);
                     pa_pq_set_inuse_qpos(tmp, this_end);
                     pa_pq_set_inuse_next(pq, tmp);
@@ -183,12 +190,6 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
                      * release the original. Reached on MAP_PHYS partial unmaps
                      * (e.g. LKL DMA regions), which the bare boot path skips.
                      */
-                    tmp = pa_alloc_fake(paddr + (num << QUANTUM_BITS),
-                                        ((unsigned) pa_pq_run(pq) - num)
-                                            << QUANTUM_BITS);
-                    if (!tmp)
-                        return ENOMEM;
-                    pa_pq_or_flags(tmp, fake_flags);
                     pa_pq_set_inuse_next(tmp, next);
                     pa_pq_set_inuse_qpos(tmp, this_end);
                     chain_link_after(obp, prev_pq, tmp);
@@ -436,10 +437,15 @@ int memobj_pmem_split(path_object_t *obp,
                         NQUANTUM_TO_LEN(remaining));
     if (!new)
         return ENOMEM;
+
+    /* pa_alloc_fake sets only INUSE: the tail keeps the run's RDB and MODIFIED
+     * state, as memobj_pmem_del_end's kept tails do.
+     */
+    pa_pq_or_flags(new, pa_pq_flags(pq) & (PAQ_FLAG_RDB | PAQ_FLAG_MODIFIED));
     pa_pq_set_inuse_qpos(new, pa_pq_inuse_qpos(pq) + split_quanta);
     pa_pq_set_inuse_next(new, pa_pq_inuse_next(pq));
     pa_pq_set_inuse_next(pq, new);
-    pa_pq_set_run(pq, (int) pa_pq_run(pq) - (int) split_quanta);
+    pa_pq_set_run(pq, (int) split_quanta);
     return EOK;
 }
 

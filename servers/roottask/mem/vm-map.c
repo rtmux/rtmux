@@ -320,7 +320,7 @@ int vm_map(ioserv_context_t *ctp,
            mem_map_t *msg,
            path_object_t **grownp)
 {
-    void *addr;
+    void *addr = NULL; /* as traced when the map fails */
     size_t size;
     int status;
     path_object_t *object = NULL;
