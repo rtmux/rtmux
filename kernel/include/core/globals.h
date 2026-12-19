@@ -62,7 +62,7 @@
 
 /* Kernel-call dispatch function signature. The second argument is a pointer to
  * a per-call kcall_args_* struct; each entry casts it to its own struct type
- * internally. MK_KSYSTABLE casts each handler back to this type so
+ * internally. kernel/core/sys.c casts each handler back to this type so
  * ksys_call_table[] is well-typed under C23 strict prototypes.
  */
 typedef int kdecl ksys_call_t(thread_t *act, void *kap);

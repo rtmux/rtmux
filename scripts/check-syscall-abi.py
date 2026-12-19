@@ -49,20 +49,39 @@ def parse_enum():
     return entries
 
 
-def parse_call_table():
-    text = read("kernel/include/core/call-table.h")
-    body = []
-    capture = False
-    for line in text.splitlines():
-        if line.startswith("#define MK_KSYSTABLE"):
-            capture = True
-        if capture:
-            body.append(line)
-            if line and not line.rstrip().endswith("\\"):
-                break
-    if not body:
-        fail("cannot find MK_KSYSTABLE")
-    return re.findall(r"_KT\(pref##_([a-z0-9_]+)\)", "\n".join(body))
+def parse_call_list():
+    """KSYS_CALL_LIST rows as (enum name, handler suffix), in order."""
+    text = strip_comments(read("kernel/include/core/call-table.h"))
+    m = re.search(r"#define KSYS_CALL_LIST\(X\)(?P<body>(?:.*\\\n)*.*)", text)
+    if not m:
+        fail("cannot find KSYS_CALL_LIST")
+    return [("__KSYS_" + slot, handler) for slot, handler in
+            re.findall(r"\bX\(([A-Z0-9_]+),\s*([a-z0-9_]+),\s*\"[^\"]*\"\)",
+                       m.group("body"))]
+
+
+def parse_call_table(values, bad):
+    """The dispatch table, one handler suffix per slot: KSYS_CALL_LIST's
+    handler where it names the slot, else bad (core/sys.c's default)."""
+    table = ["bad"] * bad
+    seen = set()
+    for name, handler in parse_call_list():
+        if name not in values:
+            fail(f"KSYS_CALL_LIST names {name}, which <sys/calls.h> lacks")
+        if name in seen:
+            fail(f"KSYS_CALL_LIST lists {name} twice")
+        seen.add(name)
+        table[values[name]] = handler
+    if not seen:
+        fail("KSYS_CALL_LIST has no rows")
+    # A named slot with no row would silently run ksys_bad and drop out of
+    # the libc coverage check below: only spares may be left out (a removed
+    # call that keeps its name gets an explicit bad row).
+    unlisted = [name for name in values
+                if name not in seen and name != "__KSYS_BAD" and "SPARE" not in name]
+    if unlisted:
+        fail("KSYS_CALL_LIST has no row for " + ", ".join(unlisted))
+    return table
 
 
 def parse_libc_covers():
@@ -98,9 +117,12 @@ def main():
     if bad != max(value for _, value in enum):
         fail("__KSYS_BAD must be the final enum value")
 
-    table = parse_call_table()
-    if len(table) != bad:
-        fail(f"dispatch table has {len(table)} entries, expected {bad}")
+    table = parse_call_table(values, bad)
+    sys_c = read("kernel/core/sys.c")
+    if ("ksys_call_table[__KSYS_BAD]" not in sys_c or
+            "[0 ... __KSYS_BAD - 1] = (ksys_call_t *) ksys_bad" not in sys_c):
+        fail("kernel/core/sys.c must size ksys_call_table by __KSYS_BAD and "
+             "default every slot to ksys_bad")
 
     libc_covers = parse_libc_covers()
     value_to_name = {value: name for name, value in enum}

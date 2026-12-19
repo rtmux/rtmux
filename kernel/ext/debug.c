@@ -18,13 +18,7 @@
 #include <core/globals.h>
 #include "ext-pid.h"
 #include <private/perfregs.h>
-
-struct kcall_args_debug_process {
-    pid_t pid;
-    int tid;
-    union rtmux_debug_data *data;
-    enum rtmux_debug_request request;
-};
+#include <private/priv-args.h>
 
 /* Service a debugger request against a process or thread. */
 void kext_debug_process(void *args)
@@ -318,11 +312,6 @@ out:
     }
 }
 
-struct kcall_args_debug_attach {
-    pid_t pid;
-    unsigned flags;
-};
-
 /* Attach a debugger to a process. A bad flag reports EINVAL whatever the pid
  * names; roottask and an already-debugged process are refused.
  */
@@ -389,10 +378,6 @@ void kext_debug_attach(void *args)
     process_unpin(prp);
     SETKSTATUS(act, 0);
 }
-
-struct kcall_args_debug_detach {
-    pid_t pid;
-};
 
 /* End one detach's refusal of attaches on prp (see kext_debug_detach). */
 static void debug_detaching_drop(process_t *prp)

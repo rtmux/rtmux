@@ -397,46 +397,6 @@ static void mon_dump_ghost_running(void)
  */
 #define MON_TRACE_MAX_PER_BUF 64
 
-static const char *mon_trace_class(unsigned cl)
-{
-    switch (cl) {
-    case 0:
-        return "EMPTY  ";
-    case 1:
-        return "CONTROL";
-    case 2:
-        return "KCALL";
-    case 3:
-        return "INT    ";
-    case 4:
-        return "PR_TH  ";
-    case 5:
-        return "SYSTEM ";
-    case 6:
-        return "USER   ";
-    case 7:
-        return "COMM   ";
-    default:
-        return "???    ";
-    }
-}
-
-static const char *mon_trace_struct(unsigned s)
-{
-    switch (s) {
-    case 0:
-        return "S ";
-    case 1:
-        return "CB";
-    case 2:
-        return "CC";
-    case 3:
-        return "CE";
-    default:
-        return "??";
-    }
-}
-
 static void mon_dump_one_buf(const tracebuf_t *b)
 {
     uint32_t n = b->h.num_events;
@@ -468,9 +428,9 @@ static void mon_dump_one_buf(const tracebuf_t *b)
         mon_puts("] cpu");
         mon_put_dec(cp);
         mon_putc(' ');
-        mon_puts(mon_trace_struct(st));
+        mon_puts(tr_struct_name(st));
         mon_putc(' ');
-        mon_puts(mon_trace_class(cl));
+        mon_puts(tr_class_name(cl));
         mon_puts(" ev=");
         mon_put_dec(ec);
         mon_puts("  ");

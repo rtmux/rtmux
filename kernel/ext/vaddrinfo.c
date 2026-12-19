@@ -7,23 +7,12 @@
 
 #include <core/globals.h>
 #include "as.h"
+#include <private/priv-args.h>
 
 extern unsigned cpu_as_vaddrinfo(process_t *prp,
                                  uintptr_t vaddr,
                                  paddr_t *paddrp,
                                  size_t *lenp);
-
-struct args_vaddrinfo {
-    off64_t off;
-    paddr_t paddr;
-    process_t *prp;
-    uintptr_t vaddr;
-    struct mm_map *mm;
-    int init;
-    int found;
-    unsigned pg_offset;
-    size_t len;
-};
 
 extern unsigned mm_vaddrinfo(pid_t pid,
                              process_t *prp,

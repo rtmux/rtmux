@@ -13,26 +13,21 @@
  * See Chapter 2 of the SysArch document for the architectural shape this file
  * implements.
  *
- * The kcall_args_* struct definitions are duplicated between this file and the
- * corresponding source file under kernel/ext/. Layout MUST match; if a struct
- * is changed on one side, the other side must be updated in lockstep.
+ * The kcall_args_* structs come from headers the kernel handlers include too:
+ * most from <private/priv-args.h>, the process query, rlimit and capability
+ * ones from <private/root-proc-info.h>, kcall_args_soul_stats from
+ * <private/kstats.h> and kcall_args_kpage_refresh from kernel/include/priv.h.
+ * kcall_args_tctl_args below is the one spelled out here;
+ * scripts/check-kcall-layouts.py compares it with the kernel's.
  */
 
 #include "externs.h"
 #include <private/root-proc-info.h>
 #include <private/kstats.h>
 #include <sys/debug.h> /* enum rtmux_debug_request */
+#include <private/priv-args.h>
 
 /* Cred (cred.c) */
-struct kcall_args_cred_get {
-    pid_t pid;
-    struct _cred_info *cip;
-};
-
-struct kcall_args_cred_set {
-    pid_t pid;
-    struct _cred_info *cip;
-};
 
 /* cred_get_call — fetch a process's credentials into a caller buffer.
  * Parameters:
@@ -62,21 +57,6 @@ int cred_set_call(pid_t pid, struct _cred_info *cip)
 }
 
 /* Debug (debug.c + thread-debug.c for debug_install) */
-struct kcall_args_debug_attach {
-    pid_t pid;
-    unsigned flags;
-};
-
-struct kcall_args_debug_detach {
-    pid_t pid;
-};
-
-struct kcall_args_debug_process {
-    pid_t pid;
-    int tid;
-    union rtmux_debug_data *data;
-    enum rtmux_debug_request request;
-};
 
 /* kext_thread_ctl_call packs (prp, tid, cmd, data) — layout MUST match the
  * kernel-side definition (kernel/ext/debug.c's kcall_args_tctl_args): the (cmd,
@@ -181,15 +161,6 @@ int kext_thread_ctl_call(process_t *prp, int tid, int32_t cmd, void *data)
 /* U-mode roottask never takes the kernel private-call context lock. */
 
 /* memobj_destroyed (core.c) */
-struct kcall_args_synchash_rem {
-    paddr_t addr;
-    path_object_t *obp;
-    paddr_t start;
-    paddr_t end;
-    process_t *prp;
-    void *vaddr;
-};
-
 #define HASH_PAGESIZE 4096 /* same as kernel; sync_hash bucket page size */
 
 /* memobj_destroyed — remove sync_hash entries for a destroyed memory object,
@@ -233,16 +204,6 @@ void memobj_destroyed(path_object_t *obp,
 }
 
 /* Query (query.c) */
-struct kcall_args_query_object {
-    unsigned type;
-    unsigned index1;
-    int subtype;
-    unsigned index2;
-    unsigned *next;
-    void *objbuf;
-    size_t objsize;
-    unsigned restarts;
-};
 
 /* query_object — enumerate a kernel object (process, thread, channel, etc.) and
  * optionally copy a snapshot into a caller buffer. Parameters:
@@ -356,12 +317,6 @@ int process_query_info(pid_t pid, root_proc_info_t *info)
  * thread blocked in msg_receive. Replaces the U-mode-illegal receive_queue
  * pointer deref roottask used during message_start.
  */
-struct kcall_args_chan_has_recv {
-    pid_t pid;
-    int chid;
-    int *out;
-    int ret;
-};
 
 /* channel_has_receivers — test whether channel (pid, chid) has a thread blocked
  * in msg_receive. Wraps __KSYS_PRIV_CHANNEL_HAS_RECEIVERS. Parameters:
@@ -389,13 +344,6 @@ int channel_has_receivers(pid_t pid, int chid)
  *
  * Returns EOK and writes the chosen vaddr into *vaddr_out.
  */
-struct kcall_args_root_mmap_phys_user {
-    paddr_t paddr;
-    size_t size;
-    int prot;
-    uintptr_t vaddr;
-    int ret;
-};
 
 /* roottask_mmap_phys_user — map a physical range into roottask's user VA. Wraps
  * __KSYS_PRIV_MMAP_PHYS_USER; see the struct comment above. Parameters:
@@ -430,12 +378,6 @@ int roottask_mmap_phys_user(paddr_t paddr,
  * to allocate the pool-thread stacks during message_start, before
  * thread_pool_start spawns receivers and libc mmap could deadlock.
  */
-struct kcall_args_root_mmap_anon_user {
-    size_t size;
-    int prot;
-    uintptr_t vaddr;
-    int ret;
-};
 
 /* roottask_mmap_anon_user — map anonymous memory into roottask's user VA. Wraps
  * __KSYS_PRIV_MMAP_ANON_USER; see the struct comment above. Parameters:
@@ -464,10 +406,6 @@ int roottask_mmap_anon_user(size_t size, int prot, uintptr_t *vaddr_out)
  * U-mode roottask cannot write the kernel-direct-map (PTE_U=0), so the actual
  * memset has to happen in S-mode. Used by pq_init_run after pa_alloc.
  */
-struct kcall_args_kpage_zero {
-    paddr_t paddr;
-    size_t len;
-};
 
 /* kernel_page_zero — zero kernel-direct-map memory backing a physical range.
  * Wraps __KSYS_PRIV_KPAGE_ZERO, calling it until the whole range is zeroed:
@@ -516,13 +454,6 @@ int kernel_page_zero(paddr_t paddr, size_t len)
  *               word is merged then, and the rest can be merged later.
  */
 #define KMERGE_STALLS 1000u
-
-struct kcall_args_kpage_merge {
-    paddr_t paddr;
-    const uint8_t *base;
-    const uint8_t *new;
-    size_t len;
-};
 
 int kernel_page_merge(paddr_t paddr,
                       const void *base,
@@ -625,13 +556,6 @@ int kernel_icache_sync_all(address_t *adp)
  * The kernel heap is mapped PTE_U=0, so U-mode roottask cannot touch
  * prp->initial_ip / prp->flags directly — hence this kernel extension.
  */
-struct kcall_args_proc_set_spawn {
-    pid_t pid;
-    uintptr_t initial_ip;
-    uintptr_t initial_sp;
-    unsigned spawn_flags_in;
-    unsigned spawn_flags_out;
-};
 
 /* process_set_spawn — publish a child's entry state and apply spawn-flag
  * inheritance kernel-side. Wraps __KSYS_PRIV_PROC_SET_SPAWN; see the struct
@@ -669,12 +593,6 @@ int process_set_spawn(pid_t pid,
  * proc_wait to enumerate parent->child without dereferencing the
  * kernel-allocated process_t pointers.
  */
-struct kcall_args_proc_list_children {
-    pid_t parent_pid;
-    pid_t *out_pids;
-    size_t max_pids;
-    size_t *out_count;
-};
 
 /* ProcessListChildren — enumerate a parent's children kernel-side. Wraps
  * __KSYS_PRIV_PROC_LIST_CHILDREN; see the struct comment above. Parameters:
@@ -703,14 +621,6 @@ int ProcessListChildren(pid_t parent_pid,
  * *send_term_notification is 1 if the caller should msg_send_notification
  * PROC_CODE_TERM with priority *terming_priority for child_pid.
  */
-struct kcall_args_proc_wait_finalize {
-    pid_t child_pid;
-    pid_t parent_pid;
-    int match;
-    int ret_match;
-    int send_term_notification;
-    unsigned terming_priority;
-};
 
 /* ProcessWaitFinalize — apply proc_wait_check's writes kernel-side. Wraps
  * __KSYS_PRIV_PROC_WAIT_FINALIZE; see the struct comment above. Parameters:
@@ -751,13 +661,6 @@ int ProcessWaitFinalize(pid_t child_pid,
 /* ProcessNozombieMark — stamp a child's siginfo + set WAITINFO/NOZOMBIE. (Field
  * names avoid si_*: those are macros from <sys/siginfo.h>.)
  */
-struct kcall_args_proc_nozombie_mark {
-    pid_t pid;
-    int signo;
-    int code;
-    pid_t si_proc_pid;
-    int status;
-};
 
 /* ProcessNozombieMark — stamp a child's siginfo and set WAITINFO/NOZOMBIE.
  * Wraps __KSYS_PRIV_PROC_NOZOMBIE_MARK; see the struct comment above.
@@ -788,10 +691,6 @@ int ProcessNozombieMark(pid_t pid,
 /* ProcessExitMark — stamp prp at the start of process exit. Wrapper for
  * __KSYS_PRIV_PROC_EXIT_MARK; see kext_proc_exit_mark.
  */
-struct kcall_args_proc_exit_mark {
-    pid_t pid;
-    int exit_status;
-};
 
 /* ProcessExitMark — stamp a process at the start of exit. Wraps
  * __KSYS_PRIV_PROC_EXIT_MARK; see the struct comment above. Parameters:
@@ -812,10 +711,6 @@ int ProcessExitMark(pid_t pid, int exit_status)
  * matching the given type (TYPE_CHANNEL or TYPE_CONNECTION). See
  * kernel/ext/exit.c:kext_proc_destroy_chancons.
  */
-struct kcall_args_proc_destroy_chancons {
-    pid_t pid;
-    int type_filter;
-};
 
 /* ProcessDestroyChancons — tear down all of a process's chancons entries
  * matching a type filter. Wraps __KSYS_PRIV_PROC_DESTROY_CHANCONS; see the
@@ -836,10 +731,6 @@ int ProcessDestroyChancons(pid_t pid, int type_filter)
 /* ProcessDestroyFdcons — bulk teardown of all fdcons entries on a process. See
  * kernel/ext/exit.c:kext_proc_destroy_fdcons.
  */
-struct kcall_args_proc_destroy_fdcons {
-    pid_t pid;
-};
-
 int ProcessDestroyFdcons(pid_t pid)
 {
     struct kcall_args_proc_destroy_fdcons data;
@@ -868,10 +759,6 @@ int process_clear_lcp(pid_t pid)
  * Returns 0 if the slot is empty. Used by /proc directory readers iterating via
  * query_object which yields kernel-VA prp pointers.
  */
-struct kcall_args_proc_index_to_pid {
-    unsigned index;
-    pid_t pid_out;
-};
 
 /* ProcessIndexToPid — translate a process_vector slot index to a full pid.
  * Wraps __KSYS_PRIV_PROC_INDEX_TO_PID; see the struct comment above.
@@ -892,10 +779,6 @@ pid_t ProcessIndexToPid(unsigned index)
 /* process_set_ocb_list — set prp->ocb_list = head. Reads come via
  * process_query_info's "ocb_list" field; writes through this kernel extension.
  */
-struct kcall_args_proc_set_ocb_list {
-    pid_t pid;
-    void *head;
-};
 
 /* process_set_ocb_list — set a process's ocb_list head kernel-side. Wraps
  * __KSYS_PRIV_PROC_SET_OCB_LIST; see the struct comment above. Parameters:
@@ -915,9 +798,6 @@ int process_set_ocb_list(pid_t pid, void *head)
 /* ProcessExitFinalize — final exit fixups (clear TERMING | PRIV). See
  * kext_proc_exit_finalize.
  */
-struct kcall_args_proc_exit_finalize {
-    pid_t pid;
-};
 
 /* ProcessExitFinalize — apply the final exit fixups for a process. Wraps
  * __KSYS_PRIV_PROC_EXIT_FINALIZE; see the struct comment above. Parameters:
@@ -936,12 +816,6 @@ int ProcessExitFinalize(pid_t pid)
  * PTE_U=0; this kernel extension keeps the read-modify-write inside the kernel
  * where prp is dereferenceable.
  */
-struct kcall_args_proc_flags_op {
-    pid_t pid;
-    uint32_t flags_set;
-    uint32_t flags_clear;
-    uint32_t flags_after;
-};
 
 /* ProcessFlagsOp — set and clear bits in a process's flags kernel-side. Wraps
  * __KSYS_PRIV_PROC_FLAGS_OP; see the struct comment above. Parameters:
@@ -1070,11 +944,6 @@ void system_shutdown(void)
 }
 
 /* signal_kill (signal.c) */
-struct kext_signal_args {
-    pid_t pid;
-    int signo;
-    pid_t sender_pid;
-};
 
 /* signal_kill — deliver a signal to a process by posting a notification to its
  * system channel. The kernel finds the channel from the pid; roottask never
@@ -1097,13 +966,6 @@ int signal_kill(pid_t pid, int signo, pid_t sender_pid)
     return rc < 0 ? -rc : rc;
 }
 
-/* Mirrors kernel/ext/query.c::kcall_args_proc_syschan_detach. */
-struct kcall_args_proc_syschan_detach {
-    pid_t pid;
-    pid_t sender;
-    uint64_t sigs;
-};
-
 /* process_syschan_detach — take a process's system channel out of use and
  * collect the signals queued on it that nobody received. Parameters:
  *   pid    : the process
@@ -1122,19 +984,6 @@ uint64_t process_syschan_detach(pid_t pid, pid_t *sender)
 }
 
 /* Stack (stack.c) */
-struct kcall_args_stack_cont {
-    pid_t pid;
-    int tid;
-    int err;
-    struct _thread_attr *attr;
-};
-
-struct kcall_args_stack_wait_info {
-    union sigval value;
-    pid_t *ppid;
-    int *ptid;
-    struct _thread_attr *attr;
-};
 
 /* stack_cont — resume a thread parked awaiting thread-stack allocation,
  * reporting the allocation result. Parameters:
@@ -1176,13 +1025,6 @@ int stack_wait_info(union sigval value,
 }
 
 /* thread_tls (process.c) */
-struct kcall_args_thread_tls {
-    struct _thread_local_storage *tls;
-    uintptr_t stackaddr;
-    size_t stacksize;
-    size_t guardsize;
-    uintptr_t esp;
-};
 
 /* thread_tls — initialize a thread's thread-local-storage block from its stack
  * geometry. Parameters:
@@ -1221,13 +1063,6 @@ struct _thread_local_storage *thread_tls(struct _thread_local_storage *tls,
  *
  * Returns EOK / EFAULT / ESRCH / EINVAL.
  */
-struct kcall_args_as_memcpy {
-    pid_t target_pid;
-    void *target_va;
-    void *roottask_buf;
-    size_t len;
-    int direction; /* 0 = read from target, 1 = write to target */
-};
 
 /* as_memcpy — copy between roottask and a target process's user VA. Wraps
  * __KSYS_PRIV_AS_MEMCPY; see the block comment above. Parameters:
@@ -1258,10 +1093,6 @@ int as_memcpy(pid_t target_pid,
  * times to pre-populate the pool cache before thread_pool_start fires off the
  * first batch of pool threads.
  */
-struct kcall_args_register_pool_stack {
-    void *vaddr;
-    size_t size;
-};
 
 /* RegisterPoolStack — push a user-VA stack page onto the kernel-resident
  * roottask_stack_cache free list. Wraps __KSYS_PRIV_REGISTER_POOL_STACK; see
@@ -1283,16 +1114,7 @@ int RegisterPoolStack(void *vaddr, size_t size)
  * gated on CONFIG_INSTRUMENTATION). U-mode roottask is a separate ELF and must
  * do the syscall_priv(__KSYS_PRIV_TRACE, ...) hop itself, just like the other
  * Group-B wrappers in this file.
- *
- * The kcall_args_trace_args layout MUST match kernel/ext/trace.c (see
- * file-header comment above re lockstep struct duplication).
  */
-struct kcall_args_trace_args {
-    int ev_class;
-    int ev_code;
-    int iov_cnt;
-    iov_t *iovs;
-};
 
 /* kext_add_trace_event_iov — submit a trace event from an IOV vector. Wraps
  * __KSYS_PRIV_TRACE; compiles to a no-op when CONFIG_INSTRUMENTATION is not

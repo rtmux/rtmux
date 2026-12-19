@@ -22,6 +22,7 @@
 #include <sv39-lookup.h> /* PTE_*, PX, PTE2PA, cpu_pte_lookup */
 #include <page-refresh.h>
 #include <stdatomic.h>
+#include <core/call-table.h> /* KSYS_CALL_LIST */
 #ifdef CONFIG_DEBUG_INJECT
 #include <private/inject.h> /* inject_spin_begin/end */
 #endif
@@ -389,26 +390,11 @@ static void interrupt_return(CPU_REGISTERS *interrupted, bool from_user)
     }
 }
 
+/* The in-kernel-call phase of private call id: the PHASE column of
+ * RTMUX_PRIV_CALL_LIST.
+ */
 int priv_call_phase(unsigned id)
 {
-    if (id == __KSYS_PRIV_HEARTBEAT)
-        return IN_KCALL_PHASE_HEARTBEAT;
-    if (id == __KSYS_PRIV_PA_ALLOC_GIVEN || id == __KSYS_PRIV_PA_ALLOC_FULL)
-        return IN_KCALL_PHASE_PRIV_PA_ALLOC;
-    if (id == __KSYS_PRIV_PA_FREE || id == __KSYS_PRIV_PA_FREE_INFO ||
-        id == __KSYS_PRIV_PA_FREE_PADDR || id == __KSYS_PRIV_PA_FREE_LIST)
-        return IN_KCALL_PHASE_PRIV_PA_FREE;
-    if (id == __KSYS_PRIV_KPAGE_ZERO)
-        return IN_KCALL_PHASE_PRIV_PA_ZERO;
-    if (id == __KSYS_PRIV_PA_INIT || id == __KSYS_PRIV_PA_START_BACKGROUND ||
-        id == __KSYS_PRIV_PA_SYSRAM_OVERLAP || id == __KSYS_PRIV_PA_GET_SIZES)
-        return IN_KCALL_PHASE_PRIV_PA_INFO;
-    if (id == __KSYS_PRIV_PA_QUANTUM_TO_PADDR ||
-        id == __KSYS_PRIV_PA_PADDR_TO_QUANTUM)
-        return IN_KCALL_PHASE_PRIV_PA_XLAT;
-    if (id == __KSYS_PRIV_PA_PQ_OP)
-        return IN_KCALL_PHASE_PRIV_PA_PQ;
-
 #define PRIV_PHASE_SYSTEM IN_KCALL_PHASE_PRIV_SYSTEM
 #define PRIV_PHASE_VM IN_KCALL_PHASE_PRIV_VM
 #define PRIV_PHASE_PTE IN_KCALL_PHASE_PRIV
@@ -422,9 +408,16 @@ int priv_call_phase(unsigned id)
 #define PRIV_PHASE_TIME IN_KCALL_PHASE_PRIV
 #define PRIV_PHASE_TRACE IN_KCALL_PHASE_PRIV
 #define PRIV_PHASE_INJECT IN_KCALL_PHASE_PRIV
-#define PRIV_PHASE_ROW(name, cap, handler) \
-    if (id == __KSYS_PRIV_##name)          \
-        return PRIV_PHASE_##cap;
+#define PRIV_PHASE_HEARTBEAT IN_KCALL_PHASE_HEARTBEAT
+#define PRIV_PHASE_PA_ALLOC IN_KCALL_PHASE_PRIV_PA_ALLOC
+#define PRIV_PHASE_PA_FREE IN_KCALL_PHASE_PRIV_PA_FREE
+#define PRIV_PHASE_PA_ZERO IN_KCALL_PHASE_PRIV_PA_ZERO
+#define PRIV_PHASE_PA_INFO IN_KCALL_PHASE_PRIV_PA_INFO
+#define PRIV_PHASE_PA_XLAT IN_KCALL_PHASE_PRIV_PA_XLAT
+#define PRIV_PHASE_PA_PQ IN_KCALL_PHASE_PRIV_PA_PQ
+#define PRIV_PHASE_ROW(name, cap, phase, handler, gate) \
+    if (id == __KSYS_PRIV_##name)                       \
+        return PRIV_PHASE_##phase;
     RTMUX_PRIV_CALL_LIST(PRIV_PHASE_ROW)
 #undef PRIV_PHASE_ROW
     return IN_KCALL_PHASE_PRIV;
@@ -855,59 +848,10 @@ void strap_handler_c(CPU_REGISTERS *regs)
 #ifdef CONFIG_TRACE_SYSCALLS
         /* An out-of-range number is reported, rate-limited, below. */
         if (num != __KSYS_DBGPRINT && num != __KSYS_BAD) {
-            static const char *const _knames[] = {
-                [0] = "nop",
-                [1] = "trace_event",
-                [2] = "priv",
-                [3] = "dbgprint",
-                [7] = "cpupage_get",
-                [8] = "cpupage_set",
-                [10] = "msg_current",
-                [11] = "msg_sendv",
-                [12] = "msg_sendvnc",
-                [13] = "msg_error",
-                [14] = "msg_recv",
-                [15] = "msg_replyv",
-                [16] = "msg_readv",
-                [17] = "msg_writev",
-                [18] = "msg_rdwr",
-                [19] = "msg_info",
-                [20] = "send_notification",
-                [21] = "deliver_ev",
-                [22] = "msg_keydata",
-                [23] = "msg_readiov",
-                [24] = "msg_rcvnotification",
-                [25] = "msg_verify_ev",
-                [35] = "ch_create",
-                [36] = "ch_destroy",
-                [39] = "con_attach",
-                [40] = "con_detach",
-                [41] = "con_srvinfo",
-                [42] = "con_cliinfo",
-                [43] = "con_flags",
-                [46] = "thr_create",
-                [47] = "thr_destroy",
-                [48] = "thr_destroyall",
-                [49] = "thr_detach",
-                [50] = "thr_join",
-                [52] = "thr_ctl",
-                [65] = "clock_time",
-                [67] = "clock_period",
-                [70] = "timer_cre",
-                [71] = "timer_del",
-                [72] = "timer_set",
-                [75] = "timer_timeout",
-                [78] = "sync_create",
-                [79] = "sync_destroy",
-                [80] = "mtx_lock",
-                [81] = "mtx_unlock",
-                [82] = "cv_wait",
-                [83] = "cv_signal",
-                [84] = "sem_post",
-                [85] = "sem_wait",
-                [88] = "sched_get",
-                [89] = "sched_set",
-                [90] = "sched_yield",
+            static const char *const _knames[__KSYS_BAD] = {
+#define KSYS_NAME_ROW(slot, handler, name) [__KSYS_##slot] = name,
+                KSYS_CALL_LIST(KSYS_NAME_ROW)
+#undef KSYS_NAME_ROW
             };
             const char *_nm =
                 (num < sizeof(_knames) / sizeof(_knames[0]) && _knames[num])

@@ -132,35 +132,10 @@ static volatile unsigned long thread_destroy_rcu_waited_ns;
 static volatile unsigned long thread_destroy_rcu_skipped_ns;
 static volatile unsigned long thread_destroy_rcu_busy_peer_sum;
 static volatile unsigned long thread_destroy_rcu_busy_peer_max;
-static volatile unsigned long thread_destroy_rcu_busy_thread;
-static volatile unsigned long thread_destroy_rcu_busy_msg;
-static volatile unsigned long thread_destroy_rcu_busy_sys;
-static volatile unsigned long thread_destroy_rcu_busy_channel;
-static volatile unsigned long thread_destroy_rcu_busy_connect;
-static volatile unsigned long thread_destroy_rcu_busy_interrupt;
-static volatile unsigned long thread_destroy_rcu_busy_sync;
-static volatile unsigned long thread_destroy_rcu_busy_sched;
-static volatile unsigned long thread_destroy_rcu_busy_time;
-static volatile unsigned long thread_destroy_rcu_busy_idle;
-static volatile unsigned long thread_destroy_rcu_busy_dispatch;
-static volatile unsigned long thread_destroy_rcu_busy_timer;
-static volatile unsigned long thread_destroy_rcu_busy_fault;
-static volatile unsigned long thread_destroy_rcu_busy_priv;
-static volatile unsigned long thread_destroy_rcu_busy_heartbeat;
-static volatile unsigned long thread_destroy_rcu_busy_priv_system;
-static volatile unsigned long thread_destroy_rcu_busy_priv_vm;
-static volatile unsigned long thread_destroy_rcu_busy_priv_ipc;
-static volatile unsigned long thread_destroy_rcu_busy_priv_process;
-static volatile unsigned long thread_destroy_rcu_busy_priv_thread;
-static volatile unsigned long thread_destroy_rcu_busy_priv_pa;
-static volatile unsigned long thread_destroy_rcu_busy_priv_pa_alloc;
-static volatile unsigned long thread_destroy_rcu_busy_priv_pa_free;
-static volatile unsigned long thread_destroy_rcu_busy_priv_pa_zero;
-static volatile unsigned long thread_destroy_rcu_busy_priv_pa_info;
-static volatile unsigned long thread_destroy_rcu_busy_priv_pa_xlat;
-static volatile unsigned long thread_destroy_rcu_busy_priv_pa_pq;
-static volatile unsigned long thread_destroy_rcu_busy_unstamped;
-static volatile unsigned long thread_destroy_rcu_busy_other;
+#define TD_BUSY_DECL(n) \
+    static volatile unsigned long thread_destroy_rcu_busy_##n;
+RTMUX_RCU_BUSY_LIST(TD_BUSY_DECL)
+#undef TD_BUSY_DECL
 static volatile unsigned long thread_destroy_claim_active;
 static volatile unsigned long thread_destroy_claim_reserved;
 static volatile unsigned long thread_destroy_join_wake;
@@ -222,35 +197,9 @@ void rdecl thread_destroy_stats_snapshot(struct _thread_destroy_stats *out,
     TD_SNAP(rcu_skipped_ns);
     TD_SNAP(rcu_busy_peer_sum);
     TD_SNAP(rcu_busy_peer_max);
-    TD_SNAP(rcu_busy_thread);
-    TD_SNAP(rcu_busy_msg);
-    TD_SNAP(rcu_busy_sys);
-    TD_SNAP(rcu_busy_channel);
-    TD_SNAP(rcu_busy_connect);
-    TD_SNAP(rcu_busy_interrupt);
-    TD_SNAP(rcu_busy_sync);
-    TD_SNAP(rcu_busy_sched);
-    TD_SNAP(rcu_busy_time);
-    TD_SNAP(rcu_busy_idle);
-    TD_SNAP(rcu_busy_dispatch);
-    TD_SNAP(rcu_busy_timer);
-    TD_SNAP(rcu_busy_fault);
-    TD_SNAP(rcu_busy_priv);
-    TD_SNAP(rcu_busy_heartbeat);
-    TD_SNAP(rcu_busy_priv_system);
-    TD_SNAP(rcu_busy_priv_vm);
-    TD_SNAP(rcu_busy_priv_ipc);
-    TD_SNAP(rcu_busy_priv_process);
-    TD_SNAP(rcu_busy_priv_thread);
-    TD_SNAP(rcu_busy_priv_pa);
-    TD_SNAP(rcu_busy_priv_pa_alloc);
-    TD_SNAP(rcu_busy_priv_pa_free);
-    TD_SNAP(rcu_busy_priv_pa_zero);
-    TD_SNAP(rcu_busy_priv_pa_info);
-    TD_SNAP(rcu_busy_priv_pa_xlat);
-    TD_SNAP(rcu_busy_priv_pa_pq);
-    TD_SNAP(rcu_busy_unstamped);
-    TD_SNAP(rcu_busy_other);
+#define TD_SNAP_BUSY(n) TD_SNAP(rcu_busy_##n);
+    RTMUX_RCU_BUSY_LIST(TD_SNAP_BUSY)
+#undef TD_SNAP_BUSY
     TD_TAKE(destroy_claim_active, claim_active, __ATOMIC_RELAXED);
     TD_TAKE(destroy_claim_reserved, claim_reserved, __ATOMIC_RELAXED);
     TD_TAKE(destroy_join_wake, join_wake, __ATOMIC_RELAXED);
@@ -328,35 +277,9 @@ static void thread_destroy_stats_add(uint64_t rcu_wait_ns,
                                   : &thread_destroy_rcu_skipped_ns,
                        (unsigned long) rcu_wait_ns, __ATOMIC_RELAXED);
     TD_ADD(rcu_busy_peer_sum, rcu_busy_peers);
-    TD_ADD(rcu_busy_thread, busy->thread);
-    TD_ADD(rcu_busy_msg, busy->msg);
-    TD_ADD(rcu_busy_sys, busy->sys);
-    TD_ADD(rcu_busy_channel, busy->channel);
-    TD_ADD(rcu_busy_connect, busy->connect);
-    TD_ADD(rcu_busy_interrupt, busy->interrupt);
-    TD_ADD(rcu_busy_sync, busy->sync);
-    TD_ADD(rcu_busy_sched, busy->sched);
-    TD_ADD(rcu_busy_time, busy->time);
-    TD_ADD(rcu_busy_idle, busy->idle);
-    TD_ADD(rcu_busy_dispatch, busy->dispatch);
-    TD_ADD(rcu_busy_timer, busy->timer);
-    TD_ADD(rcu_busy_fault, busy->fault);
-    TD_ADD(rcu_busy_priv, busy->priv);
-    TD_ADD(rcu_busy_heartbeat, busy->heartbeat);
-    TD_ADD(rcu_busy_priv_system, busy->priv_system);
-    TD_ADD(rcu_busy_priv_vm, busy->priv_vm);
-    TD_ADD(rcu_busy_priv_ipc, busy->priv_ipc);
-    TD_ADD(rcu_busy_priv_process, busy->priv_process);
-    TD_ADD(rcu_busy_priv_thread, busy->priv_thread);
-    TD_ADD(rcu_busy_priv_pa, busy->priv_pa);
-    TD_ADD(rcu_busy_priv_pa_alloc, busy->priv_pa_alloc);
-    TD_ADD(rcu_busy_priv_pa_free, busy->priv_pa_free);
-    TD_ADD(rcu_busy_priv_pa_zero, busy->priv_pa_zero);
-    TD_ADD(rcu_busy_priv_pa_info, busy->priv_pa_info);
-    TD_ADD(rcu_busy_priv_pa_xlat, busy->priv_pa_xlat);
-    TD_ADD(rcu_busy_priv_pa_pq, busy->priv_pa_pq);
-    TD_ADD(rcu_busy_unstamped, busy->unstamped);
-    TD_ADD(rcu_busy_other, busy->other);
+#define TD_ADD_BUSY(n) TD_ADD(rcu_busy_##n, busy->n);
+    RTMUX_RCU_BUSY_LIST(TD_ADD_BUSY)
+#undef TD_ADD_BUSY
     __atomic_fetch_add(destroy_claim_reserved ? &thread_destroy_claim_reserved
                                               : &thread_destroy_claim_active,
                        1, __ATOMIC_RELAXED);

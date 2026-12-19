@@ -13,6 +13,7 @@
 #include <private/kstats.h>
 #include <load-stats.h>
 #include <sv39-lookup.h> /* SV39_CHANGED_* */
+#include <private/priv-args.h>
 
 unsigned cpu_tlb_flush_as(const process_t *prp);
 unsigned cpu_tlb_flush_adp(const void *adp);
@@ -251,13 +252,6 @@ int pte_span_snapshot(struct _pte_span_stats *out, int reset)
     return ENOTSUP;
 }
 #endif
-
-/* Roottask's blob (mem/mm-pte.c); state is unused: one page size only. */
-struct pte_manip {
-    struct mm_pte_manipulate data;
-    unsigned state;
-    uintptr_t mapped;
-};
 
 /* Apply the manipulation and record the reached extent in manip->mapped. */
 static int do_manipulation(struct pte_manip *manip)

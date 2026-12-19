@@ -32,6 +32,7 @@
 #include <rtmux-version.h>
 #include <sys/rtmux-core.h>
 #include "vector-limit.h"
+#include <private/priv-args.h>
 
 const char timestamp[] = __DATE__ " " __TIME__;
 const char os_version_string[] = RTMUX_VERSION_STRING;
@@ -197,11 +198,6 @@ int main(int argc, char **argv)
 /* 5c. Thin wrappers over the __KSYS_PRIV_* slots for the kernel-resident
  * helpers roottask still calls.
  */
-
-struct kcall_args_register_mm {
-    struct pa_restrict **restrict_proc_pp;
-    struct cpu_mm_as **pgtbl_list_pp;
-};
 
 /* Hand the kernel-side mm kernel extensions the roottask-side pointers they
  * call into.

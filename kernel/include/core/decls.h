@@ -463,6 +463,8 @@ int mm_roottask_view_install(process_t *target_prp);
 void mm_roottask_view_remove(process_t *target_prp);
 void tr_autostart(void);
 void tr_dump_to_console(void);
+const char *tr_class_name(unsigned cl);
+const char *tr_struct_name(unsigned s);
 void _monitor_start(void);
 void as_switch(process_t *actprp, process_t **pactprp);
 void kext_process_bind(void *data);

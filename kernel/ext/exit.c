@@ -10,6 +10,7 @@
 
 #include <core/globals.h>
 #include "ext-pid.h"
+#include <private/priv-args.h>
 
 #define THR_IN_IPC_WAIT(t) \
     ((t)->state == STATE_REPLY || (t)->state == STATE_SEND)
@@ -336,13 +337,6 @@ void kext_exit_thread_info(void *arg)
     SETKSTATUS(act, EOK);
 }
 
-/* Must match the roottask copy in proc/kcalls.c. */
-struct kext_destroy_args {
-    process_t *prp;
-    int id;
-    int result;
-};
-
 void kext_timer_destroy(void *arg)
 {
     struct kext_destroy_args *kap = arg;
@@ -358,11 +352,6 @@ void kext_connect_detach(void *arg)
 /* Bulk teardown of a process's chancons entries of one type. The walk is in the
  * kernel because U-mode roottask cannot read the PTE_U=0 kernel heap.
  */
-struct kcall_args_proc_destroy_chancons {
-    pid_t pid;
-    int type_filter; /* TYPE_CHANNEL or TYPE_CONNECTION */
-};
-
 void kext_proc_destroy_chancons(void *data)
 {
     struct kcall_args_proc_destroy_chancons *kap = data;
@@ -404,10 +393,6 @@ void kext_proc_destroy_chancons(void *data)
 /* Bulk teardown of fdcons; walking in-kernel avoids roottask's
  * query-then-detach race as _connect_detach removes slots.
  */
-struct kcall_args_proc_destroy_fdcons {
-    pid_t pid;
-};
-
 void kext_proc_destroy_fdcons(void *data)
 {
     struct kcall_args_proc_destroy_fdcons *kap = data;

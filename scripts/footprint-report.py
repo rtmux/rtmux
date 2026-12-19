@@ -133,7 +133,14 @@ def priv_kcall_rows(rows):
     if not match:
         return
     names = []
-    for item in re.finditer(r"\bX\(([A-Z0-9_]+),\s*([A-Z0-9_]+),\s*([A-Za-z0-9_]+|NULL)\)", match.group(1)):
+    # X(ID, CAP, PHASE, HANDLER, GATE); a long row continues on the next line.
+    body = match.group(1).replace("\\\n", " ")
+    row = (r"\bX\(([A-Z0-9_]+),\s*([A-Z0-9_]+),\s*[A-Z0-9_]+,\s*([A-Za-z0-9_]+),"
+           r"\s*[A-Z0-9_]+\)")
+    items = list(re.finditer(row, body))
+    if len(items) != len(re.findall(r"\bX\(", body)):
+        raise SystemExit("footprint-report: cannot parse every RTMUX_PRIV_CALL_LIST row")
+    for item in items:
         name, cap, handler = item.groups()
         names.append(name)
         rows.append({

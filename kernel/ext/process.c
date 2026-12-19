@@ -8,19 +8,11 @@
 #include <core/globals.h>
 #include "ext-pid.h"
 #include <sys/procmsg.h>
+#include <private/priv-args.h>
 
 /* Load accounting of a process's address space (kernel/ext/manipulate.c). */
 void mm_load_begin(process_t *prp);
 void mm_load_settle(process_t *prp);
-
-struct kcall_args_process_create {
-    pid_t parent_pid;
-    void *lcp;
-
-    int exec; /* the child only carries an exec's new image to its parent */
-    struct mm_as *adp_out; /* out: prp->memory, cached by roottask */
-    pid_t pid_out;
-};
 
 int rdecl process_pin(process_t *prp)
 {
@@ -593,12 +585,6 @@ void kext_process_destroy(void *data)
     SETKSTATUS(act, 1);
 }
 
-struct kcall_args_process_startup {
-    pid_t pid;
-    int start;
-    uint64_t priv_caps;
-};
-
 /* Finish loading a process; with kap->start, elect the lead thread, apply the
  * loaded credential and entry point, drop roottask's view of the address space,
  * and enter U-mode.
@@ -728,14 +714,6 @@ void kext_process_startup(void *data)
 /* Publish a loading child's entry point and apply the NOZOMBIE rule of its
  * spawn flags, which come back in spawn_flags_out.
  */
-struct kcall_args_proc_set_spawn {
-    pid_t pid;
-    uintptr_t initial_ip;
-    uintptr_t initial_sp;
-    unsigned spawn_flags_in;
-    unsigned spawn_flags_out;
-};
-
 void kext_proc_set_spawn(void *data)
 {
     struct kcall_args_proc_set_spawn *kap = data;
@@ -782,14 +760,6 @@ static unsigned process_clear_as_bindings(process_t *target);
  * the process is never reported as having lost its last thread. Roottask then
  * retires the shell as a process that died while loading.
  */
-struct kcall_args_process_exec {
-    unsigned op;
-    pid_t ppid;         /* BEGIN, COMMIT: the process that called exec */
-    int lrcvid;         /* BEGIN, COMMIT: rcvid of the shell's loader thread */
-    int crcvid;         /* BEGIN, COMMIT: rcvid of the exec caller */
-    pid_t shell_pid;    /* BEGIN, QUIESCE: the shell */
-    uint64_t priv_caps; /* COMMIT: authority the new image is started with */
-};
 
 /* Resolve the four parties of an exec from the two rcvids roottask holds.
  * Leaves the rcvid RCU sections open (closed by lookup_rcvid_release() before a
@@ -1132,11 +1102,6 @@ void rdecl set_safe_as(unsigned cpu)
     vm_ops->as(roottask_prp, &pcpu_array[cpu].pc_as_prp);
 }
 
-struct kcall_args_process_shutdown {
-    process_t *prp;
-    int exec;
-};
-
 #if defined(CONFIG_INSTRUMENTATION)
 /* Address-space teardown cost: "unbind" spans process_clear_as_bindings to
  * process_wait_unpinned, "visited" counts the threads it looked at, "total"
@@ -1353,14 +1318,6 @@ void kext_process_shutdown(void *data)
     }
 }
 
-struct kcall_args_thread_tls {
-    struct _thread_local_storage *tls;
-    uintptr_t stackaddr;
-    size_t stacksize;
-    size_t guardsize;
-    uintptr_t esp;
-};
-
 /* Set up the active thread's TLS: with esp, copy the current TLS block to the
  * top of that stack; then record the stack on the thread.
  */
@@ -1426,10 +1383,6 @@ void kext_thread_tls(void *data)
     SETKSTATUS(act, kap->tls);
 }
 
-struct reparent_args {
-    pid_t pid;
-};
-
 /* Reparent a process onto kernel_threads_prp. It is named by full pid, since a
  * pointer roottask looked up earlier may be freed by now. The reparenting mark
  * makes kext_process_destroy answer EAGAIN until the move is done; ESRCH for a
@@ -1481,12 +1434,6 @@ void kext_reparent(void *data)
     kspinlock_unlock(&process_vector_slock);
     SETKSTATUS(act, EOK);
 }
-
-struct kext_signal_args {
-    pid_t pid;
-    int signo;
-    pid_t sender_pid;
-};
 
 /* Deliver a signal notification on the process's system channel. The channel is
  * found from the pid in one connobj_rcu section with the delivery: a process
