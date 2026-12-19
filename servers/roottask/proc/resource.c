@@ -32,6 +32,16 @@ int proc_msg_resource(ioserv_context_t *ctp, void *vmsg)
         proc_resource_getlimit_t getlimit;
         proc_resource_setlimit_t setlimit;
     } *msg = vmsg;
+    /* The dispatcher checked the header; each subtype is longer. */
+    static const uint8_t need[] = {
+        [_PROC_RESOURCE_USAGE] = sizeof(struct _proc_resource_usage),
+        [_PROC_RESOURCE_GETLIMIT] = sizeof(struct _proc_resource_getlimit),
+        [_PROC_RESOURCE_SETLIMIT] = sizeof(struct _proc_resource_setlimit),
+    };
+
+    if (msg->hdr.subtype < sizeof need &&
+        ctp->info.msglen < need[msg->hdr.subtype])
+        return EBADMSG;
 
     locked_pid = msg->hdr.pid ? (pid_t) msg->hdr.pid : ctp->info.pid;
     if (!(prp = root_proc_lock(locked_pid))) {
@@ -106,38 +116,25 @@ int proc_msg_resource(ioserv_context_t *ctp, void *vmsg)
         }
 
     case _PROC_RESOURCE_GETLIMIT:
+        /* Every resource is read from the kernel's arrays. Those the kernel
+         * does not enforce (RLIMIT_FSIZE, RLIMIT_MEMLOCK) start at
+         * RLIM_INFINITY and are not settable, so they read as unlimited.
+         */
         if (msg->getlimit.i.count != 1) {
             return proc_error(ENOTSUP, locked_pid);
         }
         {
+            uint32_t res = msg->getlimit.i.resource[0];
             root_proc_info_t qinfo_rl;
+
+            if (res >= RLIM_NLIMITS) {
+                return proc_error(EINVAL, locked_pid);
+            }
             if (process_query_info(locked_pid, &qinfo_rl) != EOK) {
                 return proc_error(ESRCH, locked_pid);
             }
-            switch (msg->getlimit.i.resource[0]) {
-            case RLIMIT_CORE:
-            case RLIMIT_NOFILE:
-            case RLIMIT_AS:
-            case RLIMIT_STACK:
-            case RLIMIT_DATA:
-            case RLIMIT_NTHR:
-            case RLIMIT_NPROC:
-            case RLIMIT_CPU:
-                msg->getlimit.o[0].rlim_cur =
-                    qinfo_rl.rlimit_vals_soft[msg->getlimit.i.resource[0]];
-                msg->getlimit.o[0].rlim_max =
-                    qinfo_rl.rlimit_vals_hard[msg->getlimit.i.resource[0]];
-                break;
-            case RLIMIT_FSIZE:
-            case RLIMIT_MEMLOCK:
-                msg->getlimit.o[0].rlim_cur =
-                    RLIM_INFINITY; /* Limits ignored */
-                msg->getlimit.o[0].rlim_max =
-                    RLIM_INFINITY; /* Limits ignored */
-                break;
-            default:
-                return proc_error(EINVAL, locked_pid);
-            }
+            msg->getlimit.o[0].rlim_cur = qinfo_rl.rlimit_vals_soft[res];
+            msg->getlimit.o[0].rlim_max = qinfo_rl.rlimit_vals_hard[res];
         }
         return proc_error(
             IOSERV_PTR(ctp, &msg->getlimit.o, sizeof msg->getlimit.o),

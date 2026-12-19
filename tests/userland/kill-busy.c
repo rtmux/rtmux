@@ -82,7 +82,7 @@
 #include <sys/procmsg.h>
 #include <sys/rtmux-core.h>
 
-#include "test.h"
+#include "test-util.h"
 
 #define KILL_BUSY_BYTES (2UL * 1024 * 1024)
 #define KILL_BUSY_ROUNDS 6
@@ -170,15 +170,7 @@ static const long kb_delay_ms[KILL_BUSY_ROUNDS] = {20, 37, 54, 200, 300, 400};
  */
 int kb_reap(pid_t pid, int *status, uint64_t limit_ns)
 {
-    uint64_t t0 = test_mono_ns();
-
-    for (;;) {
-        if (waitpid(pid, status, WNOHANG) == pid)
-            return 1;
-        if (test_mono_ns() - t0 > limit_ns)
-            return 0;
-        sleep_ms(2);
-    }
+    return test_waitpid_ms(pid, status, (int) (limit_ns / 1000000ULL));
 }
 
 static _Atomic int kb_stop;
@@ -922,12 +914,24 @@ static int kb_peer_map(pid_t pid, const struct _mem_map *map)
                : EOK;
 }
 
+/* A child that waits for its parent's SIGUSR1 before it goes on. */
+static volatile sig_atomic_t kb_go;
+
+static void kb_go_handler(int signo)
+{
+    (void) signo;
+    kb_go = 1;
+}
+
 /* --peer-map-child PID [tell|shared]: map the slow file into process PID's
- * address space (_MEM_PEER), as a debugger or loader would; with tell, write
- * 'B' on fd 4 before the file is opened and 'P' as the MAP is sent, and with
- * shared, make the MAP shared. Exit 0 if the MAP succeeded, 2 if it failed
- * because the target was gone (ESRCH), 1 if it failed otherwise, 4 if the file
- * could not be opened or fd 4 written.
+ * address space (_MEM_PEER), as a debugger or loader would; with shared, make
+ * the MAP shared. With tell, write 'B' on fd 4 before the file is opened and
+ * 'O' once it is, then wait for SIGUSR1 and write 'P' as the MAP is sent. The
+ * file's server answers one request at a time, so an open sent while it fills
+ * another MAP waits for that fill to end: the file is opened before then.
+ * Exit 0 if the MAP succeeded, 2 if it failed because the target was gone
+ * (ESRCH), 1 if it failed otherwise, 4 if the file could not be opened or fd 4
+ * written.
  */
 int kill_peer_map_child(const char *pid_arg, const char *how)
 {
@@ -935,11 +939,18 @@ int kill_peer_map_child(const char *pid_arg, const char *how)
     struct _mem_map map;
     int fd, status;
 
-    if (tell && write(4, "B", 1) != 1)
+    if (tell && (signal(SIGUSR1, kb_go_handler) == SIG_ERR ||
+                 write(4, "B", 1) != 1))
         return 4;
     fd = open(KILL_FILE_PATH, O_RDONLY);
     if (fd < 0)
         return 4;
+    if (tell) {
+        if (write(4, "O", 1) != 1)
+            return 4;
+        while (!kb_go)
+            sleep_ms(2);
+    }
     memset(&map, 0, sizeof map);
     map.len = KILL_FILE_BYTES;
     map.prot = PROT_READ;
@@ -955,14 +966,7 @@ int kill_peer_map_child(const char *pid_arg, const char *how)
 /* Read one byte from fd, which is non-blocking, for at most limit_ns. */
 static int kb_read_byte(int fd, char *c, uint64_t limit_ns)
 {
-    uint64_t t0 = test_mono_ns();
-
-    while (read(fd, c, 1) != 1) {
-        if (errno != EAGAIN || test_mono_ns() - t0 > limit_ns)
-            return 0;
-        sleep_ms(2);
-    }
-    return 1;
+    return test_read_full(fd, c, 1, (int) (limit_ns / 1000000ULL));
 }
 
 /* Spawn child argv with its fd 4 the write end of a new non-blocking pipe,
@@ -1138,8 +1142,8 @@ static bool kb_file_gauges_back(long conn0, long obj0, long *conn, long *obj)
 static bool kb_kill_file_map_once(const struct kb_file_case *fc, bool last)
 {
     const char *name = fc->name;
-    /* Two peers set up a second MAP while the first one's fill runs, and on a
-     * loaded host that took as long as the fill did; a slower fill outlasts it.
+    /* Two peers send a second MAP while the first one's fill runs; a slower
+     * fill leaves a loaded host room to send it and to check that it waits.
      */
     char *server_argv[] = {"syscall_testing", "--slow-file-server",
                            (char *) (fc->server_mode ? fc->server_mode
@@ -1163,7 +1167,8 @@ static bool kb_kill_file_map_once(const struct kb_file_case *fc, bool last)
     pid_t server = -1, victim = -1, mapper[2] = {-1, -1}, image = -1;
     int rd = -1, mrd = -1, vrd = -1, ird = -1, status = 0, mstatus = 0,
         reaped = 0, kill_rc = -1;
-    uint64_t t0, t_wait = 0, kill_ns = 0, waited = 0, gone_ns = 0, t_fill = 0;
+    uint64_t t0, t_wait = 0, kill_ns = 0, waited = 0, gone_ns = 0, t_fill = 0,
+             t_told = 0;
     long conn0 = -1, obj0 = -1, conn = -1, obj = -1;
     bool gone = false, checked = false, armed = true;
 
@@ -1195,6 +1200,16 @@ static bool kb_kill_file_map_once(const struct kb_file_case *fc, bool last)
         goto out;
     }
     (void) snprintf(pidarg, sizeof pidarg, "%d", (int) victim);
+    /* The second mapper opens the file now, while the server is idle, and
+     * sends its MAP when told to.
+     */
+    if (fc->peers == 2 &&
+        ((mapper[1] = kb_spawn_piped(tell_argv, &mrd)) == -1 ||
+         !kb_read_byte(mrd, &c, KILL_FILE_WAIT_NS) || c != 'B' ||
+         !kb_read_byte(mrd, &c, KILL_FILE_WAIT_NS) || c != 'O')) {
+        test_fail(name, "the second mapper did not open the file");
+        goto out;
+    }
     for (int i = 0; i < fc->peers; i++) {
         /* The first lets the victim start; the second MAP comes once the
          * first one's fill has begun, and waits for it.
@@ -1207,9 +1222,14 @@ static bool kb_kill_file_map_once(const struct kb_file_case *fc, bool last)
         }
         if (i == 1)
             t_fill = test_mono_ns();
-        if (i == 0 ? posix_spawn(&mapper[i], "/bin/syscall_testing", NULL,
-                                 NULL, peer_argv, NULL) != 0
-                   : (mapper[i] = kb_spawn_piped(tell_argv, &mrd)) == -1) {
+        if (i == 1) {
+            t_told = test_mono_ns();
+            if (kill(mapper[1], SIGUSR1) != 0) {
+                test_fail(name, "the second mapper could not be told to map");
+                goto out;
+            }
+        } else if (posix_spawn(&mapper[i], "/bin/syscall_testing", NULL, NULL,
+                               peer_argv, NULL) != 0) {
             mapper[i] = -1;
             test_fail(name, "spawn of a mapper failed");
             goto out;
@@ -1223,20 +1243,16 @@ static bool kb_kill_file_map_once(const struct kb_file_case *fc, bool last)
      * setup that outlasts the first MAP says which step took the time.
      */
     if (fc->peers == 2) {
-        uint64_t spawned = test_mono_ns(), started, sent;
+        uint64_t sent;
         bool ok, blocked;
 
-        ok = kb_read_byte(mrd, &c, KILL_FILE_WAIT_NS) && c == 'B';
-        started = test_mono_ns();
-        ok = ok && kb_read_byte(mrd, &c, KILL_FILE_WAIT_NS) && c == 'P';
+        ok = kb_read_byte(mrd, &c, KILL_FILE_WAIT_NS) && c == 'P';
         sent = test_mono_ns();
         blocked = ok && thread_blocks_on(mapper[1], (int) VM_COID);
         (void) snprintf(
             steps, sizeof steps,
-            "; mapper 2 spawned at %llu, started at %llu, sent at %llu, "
-            "%s at %llu ms",
-            (unsigned long long) ((spawned - t_fill) / 1000000),
-            (unsigned long long) ((started - t_fill) / 1000000),
+            "; mapper 2 told at %llu, sent at %llu, %s at %llu ms",
+            (unsigned long long) ((t_told - t_fill) / 1000000),
             (unsigned long long) ((sent - t_fill) / 1000000),
             blocked ? "blocked" : "not seen blocked",
             (unsigned long long) ((test_mono_ns() - t_fill) / 1000000));
@@ -1394,6 +1410,9 @@ out:
         (void) kill(victim, SIGKILL);
         (void) kb_reap(victim, &status, KILL_BUSY_OUTLIVE_NS);
     }
+    /* A second mapper never told to map waits for that forever. */
+    if (mapper[1] != -1 && !t_told)
+        (void) kill(mapper[1], SIGKILL);
     for (int i = 0; i < 2; i++) {
         if (mapper[i] != -1 &&
             !kb_reap(mapper[i], &mstatus, KILL_BUSY_OUTLIVE_NS)) {
@@ -1456,14 +1475,6 @@ static void kb_kill_file_map(const struct kb_file_case *fc)
     }
 }
 
-static volatile sig_atomic_t kf_slot_go;
-
-static void kf_slot_go_handler(int signo)
-{
-    (void) signo;
-    kf_slot_go = 1;
-}
-
 /* --slot-map-child: say 'R' on fd 4, wait for SIGUSR1, then time one MAP of
  * this process and say on fd 4 whether it took under KILL_BUSY_LIMIT_NS ('f')
  * or not ('s').
@@ -1474,9 +1485,9 @@ int kill_slot_map_child(void)
     uint64_t t0, ns;
     void *map;
 
-    if (signal(SIGUSR1, kf_slot_go_handler) == SIG_ERR || write(4, "R", 1) != 1)
+    if (signal(SIGUSR1, kb_go_handler) == SIG_ERR || write(4, "R", 1) != 1)
         return 4;
-    while (!kf_slot_go)
+    while (!kb_go)
         sleep_ms(5);
     t0 = test_mono_ns();
     map =
@@ -2119,27 +2130,22 @@ int kill_map_child(void)
  */
 static int kb_first_thread_state(pid_t pid)
 {
-    char path[32];
-    procfs_status st = {.tid = 1};
-    int fd, rc, state;
+    procfs_status st;
+    int fd = test_proc_open(pid), rc;
 
-    snprintf(path, sizeof path, "/proc/%d", (int) pid);
-    if ((fd = open(path, O_RDONLY)) < 0)
+    if (fd < 0)
         return errno == ENOENT || errno == ESRCH ? -1 : -1 - errno;
-    rc = devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL);
-    state = rc == ESRCH ? -1 : rc != EOK ? -1 - rc : st.tid == 1 ? st.state : -1;
+    rc = test_tid_status(fd, 1, &st);
     (void) close(fd);
-    return state;
+    return rc == EOK ? st.state : rc == ESRCH ? -1 : -1 - rc;
 }
 
 /* Whether /proc/<pid> is gone: its lookup fails with ENOENT or ESRCH. */
 bool kb_process_gone(pid_t pid)
 {
-    char path[32];
     int fd;
 
-    snprintf(path, sizeof path, "/proc/%d", (int) pid);
-    if ((fd = open(path, O_RDONLY)) >= 0) {
+    if ((fd = test_proc_open(pid)) >= 0) {
         (void) close(fd);
         return false;
     }

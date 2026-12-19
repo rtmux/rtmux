@@ -43,7 +43,8 @@ int _ioserv_notify_handler(ioserv_context_t *ctp, ioserv_msg_t *msg_in)
 {
     struct binding *binding;
     int cando_upto, cando_each, todo, trailers;
-    int offset_fd, offset_cur, offset_last, found, ret, first, no_gap;
+    int offset_fd, offset_cur, offset_last, found, ret, first, no_gap, batched;
+    size_t received, head;
     struct pollfd *fds;
     io_notify_t *msg;
 
@@ -69,7 +70,16 @@ int _ioserv_notify_handler(ioserv_context_t *ctp, ioserv_msg_t *msg_in)
                sizeof(struct pollfd));
     todo = msg->i.nfds - offset_fd;
 
-    cando_upto = cando_each;
+    /* The first batch is the pollfds that arrived with the header, not what the
+     * buffer could hold: past them the buffer keeps an earlier message.
+     */
+    received = ctp->info.msglen < ctp->msg_max_size ? ctp->info.msglen
+                                                    : ctp->msg_max_size;
+    head = (unsigned) ctp->offset + sizeof(msg->i);
+    cando_upto =
+        received > head ? (int) ((received - head) / sizeof(struct pollfd)) : 0;
+    if (cando_upto > cando_each)
+        cando_upto = cando_each;
     offset_cur = offset_fd;
     fds = (struct pollfd *) (&msg->i + 1);
     if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF)
@@ -79,15 +89,19 @@ int _ioserv_notify_handler(ioserv_context_t *ctp, ioserv_msg_t *msg_in)
     first = 1;
     no_gap = 1;
     trailers = 0;
+    batched = 0;
 
     do {
-        if (offset_fd >= cando_upto) {
-            if (found) {
+        /* Nothing to read for an empty set: a header-only message is whole. */
+        if (todo > 0 && offset_fd >= cando_upto) {
+            /* Write back only the entries this batch holds. */
+            if (found && cando_upto > offset_last) {
                 if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF)
                     ENDIAN_SWAPFDS(fds, cando_each);
                 (void) msg_write(
                     ctp->rcvid, fds,
-                    (int) ((unsigned) cando_each * sizeof(struct pollfd)),
+                    (int) ((unsigned) (cando_upto - offset_last) *
+                           sizeof(struct pollfd)),
                     (int) (sizeof(msg->o) +
                            (unsigned) offset_last * sizeof(struct pollfd)));
             }
@@ -99,13 +113,20 @@ int _ioserv_notify_handler(ioserv_context_t *ctp, ioserv_msg_t *msg_in)
                                                  sizeof(struct pollfd)))) < 0) {
                 return -ret;
             }
+
+            /* A sender whose message ends before its nfds would be read again
+             * and again here.
+             */
+            if (ret < (int) sizeof(struct pollfd))
+                return EBADMSG;
             if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF)
                 ENDIAN_SWAPFDS(fds, cando_each);
 
             offset_last = offset_fd;
             found = 0;
+            batched = 1;
 
-            cando_upto += ret / (int) sizeof(struct pollfd);
+            cando_upto = offset_fd + ret / (int) sizeof(struct pollfd);
             offset_cur = 0;
         }
 
@@ -179,7 +200,7 @@ int _ioserv_notify_handler(ioserv_context_t *ctp, ioserv_msg_t *msg_in)
 
     if (ctp->info.flags & RTMUX_MI_ENDIAN_DIFF)
         ENDIAN_SWAPFDS(fds, cando_each);
-    if (offset_fd >= cando_each) {
+    if (batched || offset_fd >= cando_each) {
         (void) msg_write(ctp->rcvid, fds,
                          (int) ((unsigned) offset_cur * sizeof(struct pollfd)),
                          (int) (sizeof(msg->o) + (unsigned) offset_last *

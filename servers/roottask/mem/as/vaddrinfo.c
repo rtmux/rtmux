@@ -8,23 +8,12 @@
 #include "as.h"
 #include "pa-pq.h"
 #include "root-process.h"
+#include <private/priv-args.h>
 
 /* ext_vaddrinfo body relocated to kernel/ext/vaddrinfo.c as part of
  * U-mode-roottask migration.
  */
 extern void ext_vaddrinfo(void *data);
-
-struct args_vaddrinfo {
-    off64_t off;
-    paddr_t paddr;
-    process_t *prp;
-    uintptr_t vaddr;
-    struct mm_map *mm;
-    int init;
-    int found;
-    unsigned pg_offset;
-    size_t len;
-};
 
 /* Roottask-only walk state around the kernel-call arguments, which must keep
  * the layout kernel/ext/vaddrinfo.c reads.

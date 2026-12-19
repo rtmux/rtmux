@@ -216,9 +216,7 @@ static void pgrp_zombie_member(void)
         goto out;
     check(setpgid(x, x) == 0, "pgrp zombie: the leader leads a group",
           "setpgid of a spawned child into its own group");
-    /* Let it exit, and look for that without collecting it. A waiter queued
-     * before the exit is answered by it and the child reaped, so wait first.
-     */
+    /* Let it exit, and look for that without collecting it. */
     (void) close(hx);
     hx = -1;
     for (int i = 0; i < 100; i++) {
@@ -273,6 +271,7 @@ static void pgrp_join_vs_reap(void)
     struct join_arg a = {0};
     pthread_t th;
     char detail[96];
+    bool held;
 
     check(x != (pid_t) -1 && m != (pid_t) -1 && y != (pid_t) -1,
           "pgrp join race: spawn children", "the case needs three children");
@@ -293,7 +292,10 @@ static void pgrp_join_vs_reap(void)
         test_fail("pgrp join race", "pthread_create");
         goto out;
     }
-    sleep_ms(PGW_MS / 3); /* the join is held in its window by now */
+    /* Reap the last member only once the join is held in its window: a join
+     * not yet started would come after the reap and pass untested.
+     */
+    held = test_window_held(PGRP_WINDOW_SETPGID, PGW_MS / 10);
     test_hold_release(m, hm);
     m = (pid_t) -1;
     (void) pthread_join(th, NULL);
@@ -301,6 +303,8 @@ static void pgrp_join_vs_reap(void)
              "joined a group whose last member was reaped: rc %d errno %d "
              "group %d",
              a.rc, a.err, (int) getpgid(y));
+    check(held, "pgrp join race: the join is held in its window",
+          "roottask never held the setpgid");
     check(a.rc == -1 && a.err == EPERM, "setpgid vs the last member's reap",
           detail);
 out:
@@ -345,8 +349,9 @@ enum {
     TTY_NOTBOUND = 13,
     TTY_DETACH = 14,
     TTY_REBIND = 15,
-    TTY_OTHER = 17,  /* a delayed driver held up another session */
-    TTY_CLEARED = 16 /* the rebind was cleared by the detach: the race */
+    TTY_OTHER = 17,   /* a delayed driver held up another session */
+    TTY_CLEARED = 16, /* the rebind was cleared by the detach: the race */
+    TTY_NOTHELD = 18  /* the rebind was not made while the detach was held */
 };
 
 /* While the first session waits for its serial driver, the text terminal
@@ -403,9 +408,13 @@ int pgrp_tty_child(int race)
         test_hold_release(probe, hold);
         return TTY_DETACH;
     }
-    for (int i = 0; i < 100 && !pgw_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_DETACH);
-         ++i)
-        sleep_ms(1);
+    /* The other terminal and the rebind must land while the detach is held. */
+    if (!test_window_held(PGRP_WINDOW_DETACH, PGW_MS / 10)) {
+        (void) close(hold);
+        (void) waitpid(probe, &(int) {0}, 0);
+        (void) pthread_join(th, NULL);
+        return TTY_NOTHELD;
+    }
     int other = -1;
     (void) write(hold, "g", 1);
     (void) close(hold);
@@ -413,6 +422,10 @@ int pgrp_tty_child(int race)
         WEXITSTATUS(other) != 0) {
         (void) pthread_join(th, NULL);
         return TTY_OTHER;
+    }
+    if (!pgw_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_DETACH)) {
+        (void) pthread_join(th, NULL);
+        return TTY_NOTHELD;
     }
     if (tcsetsid(fd2, a.sid) != 0) {
         (void) pthread_join(th, NULL);
@@ -482,6 +495,7 @@ static void pgrp_tty(void)
     check(rc == TTY_OK, "tcsetsid(-1) against a rebind",
           rc == TTY_OTHER     ? "the other terminal was blocked during detach"
           : rc == TTY_CLEARED ? "the detach cleared the rebind's binding"
+          : rc == TTY_NOTHELD ? "the rebind was not made inside the detach window"
                               : "the session leader child failed");
 }
 
@@ -512,6 +526,7 @@ static void pgrp_tty_release_waits(void)
     int fd = -1;
     int hold, st = -1, left = -1, err;
     struct termios t;
+    bool held;
     pid_t leaver, getty;
     char why[48];
 
@@ -544,16 +559,16 @@ static void pgrp_tty_release_waits(void)
         return;
     }
     (void) !write(hold, "g", 1);
-    for (int i = 0; i < 1000 && !pgw_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_DETACH);
-         i++)
-        sleep_ms(1);
+    held = test_window_held(PGRP_WINDOW_DETACH, 1000);
     err = posix_spawn(&getty, "/sbin/getty", NULL, NULL, argv, NULL);
     if (!err) {
-        /* Long enough for getty to have asked, with the release still held. */
-        sleep_ms(GETTY_HOLD_MS / 4);
+        /* getty has asked once it sleeps between tries: the revoke is refused
+         * (EBUSY) while a binding of the line is changing.
+         */
+        bool asked = held && test_child_blocked(getty, STATE_NANOSLEEP, GETTY_HOLD_MS / 2);
         pid_t early = waitpid(getty, &st, WNOHANG);
 
-        check(early == 0 && pgw_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_DETACH),
+        check(asked && early == 0 && pgw_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_DETACH),
               "getty -r waits for a release under way",
               "it ended, or the release was over before it could ask");
         if (early != getty && waitpid(getty, &st, 0) != getty)

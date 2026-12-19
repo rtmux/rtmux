@@ -551,10 +551,8 @@ int elf_load(int fd,
                  * page replaced, and the earlier segment's bytes then written
                  * over the later one's (its bss included).
                  */
-                if (ROUNDDOWN(v_start, __PAGESIZE) < load_end ||
-                    elf_roundup_overflows(v_end, __PAGESIZE, &load_end)) {
+                if (elf_load_order_bad(v_start, v_end, __PAGESIZE, &load_end))
                     return ENOEXEC;
-                }
             }
 
             if (phdr->p_flags & PF_W) {

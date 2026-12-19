@@ -24,19 +24,10 @@ static struct pinfo {
 
 static int std_stat(ioserv_context_t *ctp, io_stat_t *msg, void *ocb)
 {
-    struct pinfo *pp;
+    const struct pinfo *pp = ocb;
 
-    pp = ocb;
-
-    memset(&msg->o, 0x00, sizeof msg->o);
-    msg->o.st_ino = PINO_STDIN + (unsigned) pp->idx;
-    msg->o.st_size = 0;
-    msg->o.st_ctime = msg->o.st_mtime = msg->o.st_atime = time(0);
-    msg->o.st_mode = 0666 | S_IFCHR;
-    msg->o.st_nlink = 1;
-    msg->o.st_dev = (ctp->info.srcnd << RTMUX_NODE_BITS) | path_devno;
-    msg->o.st_rdev = (ctp->info.srcnd << RTMUX_NODE_BITS) | pp->devno;
-    return IOSERV_PTR(ctp, &msg->o, sizeof msg->o);
+    return devnull_stat_fill(ctp, msg, PINO_STDIN + (unsigned) pp->idx,
+                             pp->devno);
 }
 
 static int std_open(ioserv_context_t *ctp,

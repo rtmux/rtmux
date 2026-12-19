@@ -43,8 +43,8 @@
 #define CPU_SHMEM_VADDR_START 0x20000000UL
 
 /* 1-to-1 mapping: RISC-V uses the kernel's direct-map region (upper half of
- * Sv39 space), established at boot via the kernel page tables. For now,
- * temp_map always goes through explicit page-table mappings.
+ * Sv39 space), established at boot via the kernel page tables. pte_temp_map
+ * (riscv/pte-temp-map.c) always reaches pages through it.
  */
 #define CPU_1TO1_IS_VADDR(v) ((uintptr_t) (v) >= KERNEL_VIRT_BASE)
 #define CPU_1TO1_IS_PADDR(p) 1

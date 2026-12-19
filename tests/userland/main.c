@@ -1158,8 +1158,159 @@ static void test_setid_loader(void)
     }
 }
 
+/* Copy /lib/preload-probe.so to dst and move the start of its second PT_LOAD
+ * into the last page of the first, keeping the address congruent with the file
+ * offset: an object whose segments share a page.
+ */
+static int make_overlapping_preload(const char *dst)
+{
+    char buf[4096];
+    int in = open("/lib/preload-probe.so", O_RDONLY);
+    int out = in < 0 ? -1 : open(dst, O_CREAT | O_TRUNC | O_RDWR, 0700);
+    Elf64_Ehdr ehdr;
+    Elf64_Phdr ph, prev;
+    int nload = 0, status = ENOEXEC;
+    ssize_t n;
+
+    if (in < 0 || out < 0) {
+        status = errno;
+        goto done;
+    }
+    while ((n = read(in, buf, sizeof buf)) > 0) {
+        if (write(out, buf, (size_t) n) != n) {
+            status = errno;
+            goto done;
+        }
+    }
+    if (n < 0 || pread(out, &ehdr, sizeof ehdr, 0) != (ssize_t) sizeof ehdr ||
+        ehdr.e_phentsize != sizeof ph)
+        goto done;
+    for (Elf64_Half i = 0; i < ehdr.e_phnum; i++) {
+        off_t off = (off_t) ehdr.e_phoff + (off_t) i * (off_t) sizeof ph;
+
+        if (pread(out, &ph, sizeof ph, off) != (ssize_t) sizeof ph)
+            goto done;
+        if (ph.p_type != PT_LOAD || !ph.p_memsz)
+            continue;
+        if (nload++ == 1) {
+            uint64_t page = (prev.p_vaddr + prev.p_memsz - 1) & ~0xfffUL;
+
+            ph.p_vaddr = ph.p_paddr = page | (ph.p_vaddr & 0xfffUL);
+            status = pwrite(out, &ph, sizeof ph, off) == (ssize_t) sizeof ph
+                         ? EOK
+                         : errno;
+            break;
+        }
+        prev = ph;
+    }
+done:
+    if (in >= 0)
+        (void) close(in);
+    if (out >= 0)
+        (void) close(out);
+    return status;
+}
+
+/* ld.so refuses a preloaded object whose PT_LOADs share a page: mapping the
+ * second over the first would replace the first's last page. The probe exits
+ * 0 when the loader refused to start it (setid_probe_status).
+ */
+static void check_ldso_overlapping_loads(void)
+{
+    static const char path[] = "/dev/shmem/overlap-preload.so";
+    int status = make_overlapping_preload(path);
+    char detail[64];
+
+    if (status != EOK) {
+        test_fail("loader-negative ldso-overlapping-loads", strerror(status));
+    } else {
+        status = setid_probe_status("/bin/setuid-probe-plain",
+                                    "LD_PRELOAD=/dev/shmem/overlap-preload.so");
+        snprintf(detail, sizeof detail, "probe status %d, 0 when refused",
+                 status);
+        check(status == 0, "loader-negative ldso-overlapping-loads", detail);
+    }
+    (void) unlink(path);
+}
+
+/* Copy /lib/preload-probe.so to dst and turn its last program header into a
+ * PT_LOAD with no memory image at the object's lowest address: a zero-memsz
+ * segment after the others and below them.
+ */
+static int make_zero_memsz_preload(const char *dst)
+{
+    char buf[4096];
+    int in = open("/lib/preload-probe.so", O_RDONLY);
+    int out = in < 0 ? -1 : open(dst, O_CREAT | O_TRUNC | O_RDWR, 0700);
+    Elf64_Ehdr ehdr;
+    Elf64_Phdr ph;
+    int status = ENOEXEC;
+    off_t off;
+    ssize_t n;
+
+    if (in < 0 || out < 0) {
+        status = errno;
+        goto done;
+    }
+    while ((n = read(in, buf, sizeof buf)) > 0) {
+        if (write(out, buf, (size_t) n) != n) {
+            status = errno;
+            goto done;
+        }
+    }
+    if (n < 0 || pread(out, &ehdr, sizeof ehdr, 0) != (ssize_t) sizeof ehdr ||
+        ehdr.e_phentsize != sizeof ph || ehdr.e_phnum == 0)
+        goto done;
+    off = (off_t) ehdr.e_phoff + (off_t) (ehdr.e_phnum - 1) * (off_t) sizeof ph;
+    if (pread(out, &ph, sizeof ph, off) != (ssize_t) sizeof ph ||
+        ph.p_type == PT_LOAD || ph.p_type == PT_DYNAMIC)
+        goto done;
+    ph.p_type = PT_LOAD;
+    ph.p_flags = PF_R;
+    ph.p_offset = ph.p_vaddr = ph.p_paddr = 0x10;
+    ph.p_filesz = ph.p_memsz = 0;
+    ph.p_align = 0x1000;
+    status = pwrite(out, &ph, sizeof ph, off) == (ssize_t) sizeof ph ? EOK : errno;
+done:
+    if (in >= 0)
+        (void) close(in);
+    if (out >= 0)
+        (void) close(out);
+    return status;
+}
+
+/* ld.so reserves an object's span from its first PT_LOAD to its last. A
+ * trailing PT_LOAD with no memory image at a low address used to bound that
+ * span, so the reservation shrank to one page and the real segments were
+ * mapped MAP_FIXED past it, over whatever lay there. Such a segment maps
+ * nothing and must not count: the object loads and its getegid() interposes.
+ */
+static void check_ldso_zero_memsz_load(void)
+{
+    static const char path[] = "/dev/shmem/zero-memsz-preload.so";
+    int status = make_zero_memsz_preload(path);
+    char detail[64];
+
+    if (status != EOK) {
+        test_fail("loader-negative ldso-zero-memsz-load", strerror(status));
+    } else {
+        status = setid_probe_status("/bin/setuid-probe-plain",
+                                    "LD_PRELOAD=/dev/shmem/zero-memsz-preload.so");
+        /* Bit 2 says only whether the suite runs as root (loader-negative
+         * does): the object must load and its getegid() interpose.
+         */
+        snprintf(detail, sizeof detail, "probe status %d, want %d or %d",
+                 status, 8 + PROBE_PRELOADED, 8 + 4 + PROBE_PRELOADED);
+        check(status >= 0 && (status & ~4) == 8 + PROBE_PRELOADED,
+              "loader-negative ldso-zero-memsz-load", detail);
+    }
+    (void) unlink(path);
+}
+
 static void test_loader_negative_subset(void)
 {
+    check_ldso_overlapping_loads();
+    check_ldso_zero_memsz_load();
     check_loader_rejects("loader-negative malformed-phdr",
                          LOADER_MUTATE_PHENTSIZE);
     check_loader_execvp_rejects("loader-negative execvp-phdr",
@@ -1581,1514 +1732,1314 @@ static int debug_stale_child(void)
     return 0;
 }
 
+/* A childv handler returns this to let a later row take the arguments. */
+#define MODE_DECLINE INT_MIN
+
+/* The entry points below that need more than one call: each is one row of
+ * early_modes[] or modes[].
+ */
+static int mode_debug_flags_child(int argc, char *argv[])
+{
+    (void) argc;
+    (void) argv;
+    sleep(120);
+    return 0;
+}
+
+static int mode_remote_ipc(int argc, char *argv[])
+{
+    (void) argc;
+    printf("[remote_ipc]\n");
+    if (test_remote_ipc(!strcmp(argv[1], "--remote-ipc-ordinary")) == TC_EXIT_SKIP)
+        test_skip("remote_ipc", "fault injection unavailable");
+    return finish(1);
+}
+
+static void query_object_buffer_debug(void)
+{
+    /* The debug-inject stage: the child must get its capability. */
+    test_query_object_buffer(true);
+}
+
+static void kcall_flag_table_debug(void)
+{
+    /* The debug-inject stage: the private rows must run; the public ones run
+     * in the capgate suite.
+     */
+    test_kcall_flag_table_private(true);
+}
+
+static int mode_execvp_path(int argc, char *argv[])
+{
+    char *args[] = {"true", NULL};
+
+    (void) argc;
+    (void) argv;
+    execvp("true", args);
+    return errno;
+}
+
+static int mode_spawn_inherited_fchdir(int argc, char *argv[])
+{
+    posix_spawn_file_actions_t actions;
+
+    (void) argc;
+    if (posix_spawn_file_actions_init(&actions) ||
+        posix_spawn_file_actions_addfchdir(&actions, atoi(argv[2])))
+        return 1;
+    pid_t child;
+    char *args[] = {"syscall_testing", "--expect-cwd", "/dev/shmem", NULL};
+    int rc = posix_spawn(&child, "/bin/syscall_testing", &actions, NULL, args, NULL);
+    posix_spawn_file_actions_destroy(&actions);
+    int status;
+    return rc || waitpid(child, &status, 0) != child ||
+           !WIFEXITED(status) || WEXITSTATUS(status);
+}
+
+/* --proc-wait-stale N: the reap-then-read wait handle case, N times. */
+static int mode_proc_wait_stale(int argc, char *argv[])
+{
+    (void) argc;
+    for (int i = atoi(argv[2]); i > 0; i--)
+        test_proc_wait_handle_stale_after_reap();
+    return finish(1);
+}
+
+/* --suite NAME: run one suite of test_suites[] alone, for a focused run. */
+static int mode_suite(int argc, char *argv[])
+{
+    (void) argc;
+    for (size_t s = 0; s < sizeof test_suites / sizeof test_suites[0]; s++) {
+        if (strcmp(argv[2], test_suites[s].name))
+            continue;
+        printf("[%s]\n", test_suites[s].name);
+        test_suites[s].run();
+        return finish(1);
+    }
+    fprintf(stderr, "syscall_testing: no suite named %s\n", argv[2]);
+    return EXIT_FAILURE;
+}
+
+static int mode_named_sem_timedwait(int argc, char *argv[])
+{
+    (void) argc;
+    printf("[named_sem_timedwait]\n");
+    named_sem_timedwait_loop(atoi(argv[2]));
+    return finish(1);
+}
+
+static void intr_before_switch(void)
+{
+    intr_pending_case("intr-before-switch", "before its timer expires");
+}
+
+static int mode_intr_after_select(int argc, char *argv[])
+{
+    struct intr_spin spin = {0};
+    pthread_t spinner;
+    int seen;
+
+    (void) argc;
+    (void) argv;
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2 || test_pin_mask(2U) != 0) {
+        test_skip("intr-after-select", "needs a second hart to pin to");
+        return finish(1);
+    }
+
+    /* Alone on its hart the waiter usually finds no thread to run; one
+     * stolen from another hart is as good.
+     */
+    intr_pending_case("intr-after-select", "after the selection");
+    seen = inject_run("intr-select-seen", NULL, NULL);
+    check(seen == 11 || seen == 12, "interrupt was posted after the selection",
+          "injection point not reached");
+
+    /* A sibling that has run on this hart is on its run list when the
+     * waiter blocks: a thread has been chosen when the interrupt arrives,
+     * and has to go back on the list.
+     */
+    if (pthread_create(&spinner, NULL, intr_spinner, &spin) == 0) {
+        for (int i = 0; i < 3000 && !atomic_load(&spin.turns); i++)
+            sleep_ms(1);
+        intr_pending_case("intr-after-select", "after a thread was chosen");
+        char tid[16];
+
+        snprintf(tid, sizeof tid, "%d", (int) spinner);
+        seen = inject_run("intr-select-seen", tid, NULL);
+        check(atomic_load(&spin.pinned) == 1 && seen == 13,
+              "the sibling had been chosen when the interrupt was posted",
+              "sibling not pinned, not the one chosen, or injection not reached");
+        atomic_store(&spin.stop, 1);
+        for (int i = 0; i < 300 && !atomic_load(&spin.done); i++)
+            sleep_ms(10);
+        check(atomic_load(&spin.done) == 1,
+              "thread chosen and put back still runs", "sibling lost");
+        if (atomic_load(&spin.done))
+            (void) pthread_join(spinner, NULL);
+    } else {
+        test_fail("intr-after-select fixture", "pthread_create");
+    }
+    (void) test_pin_mask(~0U);
+    return finish(1);
+}
+
+static void ns_open_cases(void)
+{
+    printf("[ns_open_deferral]\n");
+    if (ns_open_deferral() == TC_EXIT_SKIP)
+        test_skip("ns_open_deferral", "fault injection unavailable");
+    printf("[ns_stat_unlink]\n");
+    if (ns_stat_unlink() == TC_EXIT_SKIP)
+        test_skip("ns_stat_unlink", "fault injection unavailable");
+    printf("[ns_open_detach]\n");
+    if (ns_open_detach() == TC_EXIT_SKIP)
+        test_skip("ns_open_detach", "fault injection unavailable");
+}
+
+static int pte_bad_plain(void)
+{
+    return pte_bad_child(false);
+}
+
+static int pte_bad_lead(void)
+{
+    return pte_bad_child(true);
+}
+
+static void write_undo_cases(void)
+{
+    test_failed_shared_map();
+    if (test_write_undo() == TC_EXIT_SKIP)
+        test_skip("write_undo", "no write window in this roottask");
+}
+
+static int mode_tty_owner(int argc, char *argv[])
+{
+    int role = tty_owner_role(argc, argv);
+
+    return role >= 0 ? role : MODE_DECLINE;
+}
+
+static int pgrp_tty_bind(void)
+{
+    return pgrp_tty_child(0);
+}
+
+static int pgrp_tty_race(void)
+{
+    return pgrp_tty_child(1);
+}
+
+static int mode_serial_unblock_child(int argc, char *argv[])
+{
+    (void) argc;
+    return serial_unblock_child(!strcmp(argv[2], "announce"));
+}
+
+static int mode_ttyname(int argc, char *argv[])
+{
+    char *name = ttyname(STDIN_FILENO);
+
+    (void) argc;
+    (void) argv;
+    if (name)
+        puts(name);
+    return name ? 0 : 1;
+}
+
+static int mode_device_identity(int argc, char *argv[])
+{
+    test_device_identity(argc == 3 ? argv[2] : NULL);
+    return finish(1);
+}
+
+static void console_poll_cases(void)
+{
+    test_console_poll();
+    test_tty_session("/dev/text", console_inject);
+}
+
+static void serial_unblock_cases(void)
+{
+    test_serial_unblock();
+    test_serial_poll();
+    test_tty_session("/dev/ser1", serial_inject);
+}
+
+static int mode_spawn_storm(int argc, char *argv[])
+{
+    /* Optional count of idle processes kept alive across the storm. */
+    char *end = NULL;
+    unsigned long residents = 0;
+
+    if (argc == 3) {
+        errno = 0;
+        residents = strtoul(argv[2], &end, 10);
+        if (!isdigit((unsigned char) argv[2][0]) || *end || errno ||
+            (unsigned) residents != residents) {
+            printf("--spawn-storm: bad resident count '%s'\n", argv[2]);
+            return EXIT_FAILURE;
+        }
+    }
+    printf("=== RTMux Concurrent Spawn Storm ===\n\n[spawn-storm]\n");
+    test_spawn_storm((unsigned) residents);
+    return finish(1);
+}
+
+static int mode_spawn_ocb_storm(int argc, char *argv[])
+{
+    /* Optional lap count of spawn_concurrent, 6 by default. */
+    char *end = NULL;
+    unsigned long laps = 6;
+
+    if (argc == 3) {
+        errno = 0;
+        laps = strtoul(argv[2], &end, 10);
+        if (!isdigit((unsigned char) argv[2][0]) || *end || errno || !laps ||
+            laps > 1000) {
+            printf("--spawn-ocb-storm: bad lap count '%s'\n", argv[2]);
+            return EXIT_FAILURE;
+        }
+    }
+    printf("=== RTMux cpiofs OCB Spawn Storm ===\n\n[spawn-ocb-storm]\n");
+    test_spawn_ocb_storm((unsigned) laps);
+    return finish(1);
+}
+
+static int mode_resv_fill(int argc, char *argv[])
+{
+    (void) argc;
+    (void) argv;
+    printf("=== RTMux Reserved Memory Fill ===\n\n[fdt-reserved-memory]\n");
+    return resv_fill();
+}
+
+static int mode_env_cases(int argc, char *argv[])
+{
+    (void) argc;
+    return env_cases_child(atoi(argv[2]));
+}
+
+/* Child fixtures for test_capgate. --capgate-record: one holder of a gating
+ * cap handed to many processes; see test_capgate_holder_record.
+ */
+static int mode_capgate_record(int argc, char *argv[])
+{
+    (void) argc;
+    return capgate_child_record(argv[2], argv[3], argv[4], argv[5]);
+}
+
+static int mode_nfds_race_child(int argc, char *argv[])
+{
+    (void) argc;
+    return nfds_race_child(!strcmp(argv[2], "grow"));
+}
+
+static int mode_setid_loader_child(int argc, char *argv[])
+{
+    (void) argc;
+    return setid_loader_child((uid_t) atoi(argv[2]), (uid_t) atoi(argv[3]));
+}
+
+/* Child fixture for test_proc_cap_spawn: a plain child that exits, so the
+ * parent can check it received a process cap in the spawn reply.
+ */
+static int proc_cap_child(void)
+{
+    return EXIT_SUCCESS;
+}
+
+/* Child fixture for test_proc_cap_thread_authorized: stay alive on a named
+ * semaphore so the parent has a live target to authorize a cross-process
+ * thread create against, then exit when released.
+ */
+static int proc_cap_hold(void)
+{
+    sem_t *ready = sem_open("/proccap-ready", 0);
+    sem_t *release = sem_open("/proccap-release", 0);
+    if (ready == SEM_FAILED || release == SEM_FAILED)
+        return EXIT_FAILURE;
+    sem_post(ready);
+    sem_wait(release);
+    sem_close(ready);
+    sem_close(release);
+    return EXIT_SUCCESS;
+}
+
+static int mode_expect_fd_closed(int argc, char *argv[])
+{
+    struct _server_info info;
+    int fd = atoi(argv[2]);
+
+    (void) argc;
+    return connect_server_info(0, (uint64_t) fd, &info) == fd
+               ? EXIT_FAILURE
+               : EXIT_SUCCESS;
+}
+
+static int mode_expect_fd_readable(int argc, char *argv[])
+{
+    char byte;
+    int fd = atoi(argv[2]);
+
+    (void) argc;
+    return read(fd, &byte, 1) == 1 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static int mode_expect_fd_readable_closed(int argc, char *argv[])
+{
+    struct _server_info info;
+    char byte;
+    int rfd = atoi(argv[2]);
+    int cfd = atoi(argv[3]);
+
+    (void) argc;
+    return read(rfd, &byte, 1) == 1 &&
+                   connect_server_info(0, (uint64_t) cfd, &info) != cfd
+               ? EXIT_SUCCESS
+               : EXIT_FAILURE;
+}
+
+static int mode_expect_inherited_atfd(int argc, char *argv[])
+{
+    struct stat st;
+    int dfd = atoi(argv[2]);
+    const char *name = argv[3];
+    int fd;
+
+    (void) argc;
+    if (fstatat(dfd, name, &st, 0) != 0)
+        return EXIT_FAILURE;
+    if (faccessat(dfd, name, F_OK, 0) != 0)
+        return EXIT_FAILURE;
+    fd = openat(dfd, name, O_RDONLY);
+    if (fd == -1)
+        return EXIT_FAILURE;
+    return close(fd) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static int mode_selftest_inherited_atfd(int argc, char *argv[])
+{
+    char fdarg[16];
+    char *child_argv[] = {
+        "syscall_testing",
+        "--expect-inherited-atfd",
+        fdarg,
+        argv[3],
+        NULL,
+    };
+    pid_t pid;
+    int status;
+    int dfd;
+    int rc;
+
+    (void) argc;
+    dfd = open(argv[2], O_RDONLY);
+    if (dfd == -1)
+        return EXIT_FAILURE;
+    (void) snprintf(fdarg, sizeof fdarg, "%d", dfd);
+    rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, child_argv,
+                     NULL);
+    if (rc != EOK) {
+        (void) close(dfd);
+        return EXIT_FAILURE;
+    }
+    rc = waitpid(pid, &status, 0) == pid && WIFEXITED(status)
+             ? WEXITSTATUS(status)
+             : EXIT_FAILURE;
+    (void) close(dfd);
+    return rc;
+}
+
+static int mode_send_forged_pid(int argc, char *argv[])
+{
+    pid_t claimed = (pid_t) atoi(argv[3]);
+    int reply = -1;
+    int fd = name_open(argv[2], 0);
+
+    (void) argc;
+    if (fd == -1)
+        return EXIT_FAILURE;
+    if (msg_send(fd, &claimed, sizeof(claimed), &reply, sizeof(reply)) ==
+        -1) {
+        (void) name_close(fd);
+        return EXIT_FAILURE;
+    }
+    (void) name_close(fd);
+    return reply == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static int fault_sigsegv(void)
+{
+    uintptr_t addr = fault_addr_seed;
+    volatile uint32_t *bad = (volatile uint32_t *) addr;
+
+    *bad = 0x51525354U;
+    return EXIT_FAILURE;
+}
+
+static int mode_stack_overflow(int argc, char *argv[])
+{
+    if (argc == 3 && strcmp(argv[2], "--quiet"))
+        return MODE_DECLINE;
+    return stack_guard_child(!strcmp(argv[1], "--fault-worker-stack-overflow"), argc == 3);
+}
+
+static int fault_abort(void)
+{
+    abort(); /* the default disposition: the parent must see SIGABRT */
+}
+
+static int fault_illegal(void)
+{
+    __asm__ volatile(".4byte 0"); /* all-zero is a reserved, illegal encoding */
+    return EXIT_FAILURE;
+}
+
+static int mode_crash_storm(int argc, char *argv[])
+{
+    (void) argc;
+    return atoi(argv[2]) > 0 ? crash_storm(atoi(argv[2])) : MODE_DECLINE;
+}
+
+static int rt_abuse_plain(void)
+{
+    return rt_abuse(0);
+}
+
+static int mode_rt_abuse_audit(int argc, char *argv[])
+{
+    (void) argc;
+    return strcmp(argv[2], "--host-audit") ? MODE_DECLINE : rt_abuse(1);
+}
+
+static int soak_stale_census(void)
+{
+    return soak_census_fixture(1) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+/* Two halves of the page-isolation proof dev-nvme relies on to make its DMA
+ * completion queues host-read-only once filled. Both map a page writable with
+ * the driver's flags, fill it, and flip it read-only.
+ *
+ * --mprotect-ro-readable is the positive control: it then reads the page back
+ * and exits 0, proving the map, the fill write, the mprotect, and the
+ * post-flip read all succeed. The parent requires a clean exit.
+ *
+ * --fault-mprotect-ro is the negative case: it writes the read-only page,
+ * which must fault. Because the positive control proves every step up to the
+ * final write succeeds, a SIGSEGV here is attributable to that write and not
+ * to an earlier faulting step. A clean exit here (40 mprotect failed, 41 map
+ * failed, 43 write not rejected) is a failure.
+ */
+static int mode_mprotect_ro(int argc, char *argv[])
+{
+    int expect_fault = !strcmp(argv[1], "--fault-mprotect-ro");
+
+    (void) argc;
+    volatile uint32_t *p =
+        mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_NOCACHE,
+             MAP_ANON | MAP_SHARED, NOFD, 0);
+    if (p == MAP_FAILED)
+        _exit(41);
+    p[0] = 0x9e3779b9U;
+    if (mprotect((void *) p, 4096, PROT_READ | PROT_NOCACHE) == -1)
+        _exit(40);
+    if (!expect_fault)
+        _exit(p[0] == 0x9e3779b9U ? 0 : 42);
+    p[0] = 0xdeadbeefU; /* read-only now: this store must fault */
+    _exit(43);
+}
+
+static int mode_exit_code(int argc, char *argv[])
+{
+    (void) argc;
+    /* _exit terminates immediately with the exact status, bypassing the stdio
+     * flush and atexit handlers that exit() would run.
+     */
+    _exit(atoi(argv[2]));
+}
+
+static int mode_expect_cwd(int argc, char *argv[])
+{
+    /* argv[2] is the expected cwd; any further arguments are descriptors the
+     * file actions must have left open.
+     */
+    char cwd[PATH_MAX + 1];
+    struct stat st;
+
+    if (!getcwd(cwd, sizeof cwd) || strcmp(cwd, argv[2]) != 0)
+        return 2;
+    for (int i = 3; i < argc; i++) {
+        if (fstat(atoi(argv[i]), &st) != 0)
+            return 3;
+    }
+    return EXIT_SUCCESS;
+}
+
+static int expect_setsid(void)
+{
+    int fd;
+
+    if (getsid(0) != getpid() || getpgrp() != getpid())
+        return 2;
+    /* The parent stayed in the old session, which getsid refuses. */
+    errno = 0;
+    if (getsid(getppid()) != -1 || errno != EPERM)
+        return 5;
+    /* /dev/tty opens only for a session with a controlling terminal. */
+    fd = open("/dev/tty", O_RDWR);
+    if (fd != -1) {
+        (void) close(fd);
+        return 3;
+    }
+    return errno == ENXIO ? EXIT_SUCCESS : 4;
+}
+
+/* Report this process's view of its session and group, after joining the group
+ * argv[2] if given and otherwise leading its own (setpgid), on one line; then
+ * stay alive until stdin reaches EOF, so that the parent can probe it.
+ */
+static int mode_session_probe(int argc, char *argv[])
+{
+    char line[128], c;
+    pid_t sid = getsid(0), pg0 = getpgrp();
+    int rc, err, n;
+
+    errno = 0;
+    rc = setpgid(0, argc == 3 ? (pid_t) atoi(argv[2]) : 0);
+    err = rc == 0 ? 0 : errno;
+    n = snprintf(line, sizeof line, "sid=%d pg0=%d rc=%d err=%d pg1=%d\n",
+                 (int) sid, (int) pg0, rc, err, (int) getpgrp());
+    if (n < 0 || write(STDOUT_FILENO, line, (size_t) n) != n)
+        return 2;
+    while (read(STDIN_FILENO, &c, 1) == 1)
+        ;
+    return EXIT_SUCCESS;
+}
+
+static int mode_loader_share_child(int argc, char *argv[])
+{
+    return loader_share_child(argc == 3 ? strtoul(argv[2], NULL, 0) : 0);
+}
+
+static int mode_loader_hold_child(int argc, char *argv[])
+{
+    (void) argc;
+    return loader_hold_child(atoi(argv[2]));
+}
+
+/* Say it is running, then stay alive until stdin reaches EOF. */
+static int getsid_hold(void)
+{
+    char c;
+
+    if (write(STDOUT_FILENO, "r", 1) != 1)
+        return 2;
+    while (read(STDIN_FILENO, &c, 1) == 1)
+        ;
+    return EXIT_SUCCESS;
+}
+
+static int expect_resetids(void)
+{
+    return getuid() == geteuid() && getgid() == getegid() ? EXIT_SUCCESS
+                                                          : EXIT_FAILURE;
+}
+
+/* Acquire a write lock on bytes [0,100) of argv[2], then block on a named
+ * semaphore (reliable, unlike a timed sleep in a spawned child) until the
+ * parent has probed the conflict and posts the release, then exit (dropping
+ * the lock). "/flock-locked" tells the parent we hold it; "/flock-release" is
+ * the parent's go-ahead.
+ */
+static int mode_flock_hold(int argc, char *argv[])
+{
+    struct flock fl = {.l_type = F_WRLCK,
+                       .l_whence = SEEK_SET,
+                       .l_start = 0,
+                       .l_len = 100};
+    sem_t *locked = sem_open("/flock-locked", O_CREAT, 0600, 0);
+    sem_t *release = sem_open("/flock-release", O_CREAT, 0600, 0);
+    int fd = open(argv[2], O_RDWR);
+
+    (void) argc;
+    if (fd == -1 || locked == SEM_FAILED || release == SEM_FAILED)
+        _exit(2);
+    if (fcntl(fd, F_SETLK, &fl) != 0)
+        _exit(3);
+    (void) sem_post(locked);
+    while (sem_wait(release) == -1 && errno == EINTR)
+        ;
+    _exit(0);
+}
+
+/* Block in F_SETLKW on bytes [0,100) of argv[2] until the holder drops it,
+ * then post "/flock-acquired" and exit. Proves the server blocks the request
+ * (rather than failing it) and later wakes and grants it.
+ */
+static int mode_flock_setlkw_wait(int argc, char *argv[])
+{
+    struct flock fl = {.l_type = F_WRLCK,
+                       .l_whence = SEEK_SET,
+                       .l_start = 0,
+                       .l_len = 100};
+    sem_t *acquired = sem_open("/flock-acquired", O_CREAT, 0600, 0);
+    int fd = open(argv[2], O_RDWR);
+
+    (void) argc;
+    if (fd == -1 || acquired == SEM_FAILED)
+        _exit(2);
+    if (fcntl(fd, F_SETLKW, &fl) != 0)
+        _exit(3);
+    (void) sem_post(acquired);
+    _exit(0);
+}
+
+static int munmap_stale_read(void)
+{
+    enum { MAP_LEN = 4096 };
+    volatile unsigned char *p;
+    int fd = open("/dev/zero", O_RDONLY);
+
+    if (fd == -1)
+        return EXIT_FAILURE;
+    p = mmap(NULL, MAP_LEN, PROT_READ, MAP_SHARED, fd, 0);
+    (void) close(fd);
+    if (p == MAP_FAILED)
+        return EXIT_FAILURE;
+    if (munmap((void *) p, MAP_LEN) == -1)
+        return EXIT_FAILURE;
+    (void) p[0];
+    return EXIT_FAILURE;
+}
+
+static int mode_pshared_count(int argc, char *argv[])
+{
+    long n = atol(argv[3]);
+    int fd = shm_open(argv[2], O_RDWR, 0600);
+    struct pshared_region *r;
+
+    (void) argc;
+    if (fd == -1)
+        return EXIT_FAILURE;
+    r = mmap(NULL, sizeof *r, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    (void) close(fd);
+    if (r == MAP_FAILED)
+        return EXIT_FAILURE;
+    for (long i = 0; i < n; i++) {
+        if (pthread_mutex_lock(&r->mtx) != 0) {
+            (void) munmap(r, sizeof *r);
+            return EXIT_FAILURE;
+        }
+        r->counter++;
+        (void) pthread_mutex_unlock(&r->mtx);
+    }
+    (void) munmap(r, sizeof *r);
+    return EXIT_SUCCESS;
+}
+
+/* Lock the robust mutex in shm argv[2] and die holding it: --robust-exit sets
+ * state to 1 and exits at once, --robust-hold waits for the parent's SIGKILL
+ * (or gives up after 3 s), and --robust-wait takes the lock whether or not the
+ * previous owner died (the parent holds it, so this blocks) and exits.
+ */
+static int mode_robust(int argc, char *argv[])
+{
+    int fd = shm_open(argv[2], O_RDWR, 0600);
+    struct pshared_region *r;
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000};
+    int lrc;
+
+    (void) argc;
+    if (fd == -1)
+        _exit(2);
+    r = mmap(NULL, sizeof *r, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    (void) close(fd);
+    if (r == MAP_FAILED)
+        _exit(3);
+    lrc = pthread_mutex_lock(&r->mtx);
+    if (lrc != EOK && lrc != EOWNERDEAD)
+        _exit(3);
+    if (!strcmp(argv[1], "--robust-wait"))
+        _exit(0);
+    r->state = 1;
+    if (!strcmp(argv[1], "--robust-hold")) {
+        for (int i = 0; i < 300; i++)
+            (void) nanosleep(&ts, NULL);
+    }
+    _exit(0);
+}
+
+static int mode_pshared_cond_wait(int argc, char *argv[])
+{
+    int fd = shm_open(argv[2], O_RDWR, 0600);
+    struct pshared_region *r;
+    struct timespec ts;
+    int rc = EXIT_FAILURE;
+
+    (void) argc;
+    if (fd == -1)
+        return EXIT_FAILURE;
+    r = mmap(NULL, sizeof *r, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    (void) close(fd);
+    if (r == MAP_FAILED)
+        return EXIT_FAILURE;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0 &&
+        pthread_mutex_lock(&r->mtx) == 0) {
+        ts.tv_sec += 5;
+        r->state = 1;
+        while (r->state == 1 &&
+               pthread_cond_timedwait(&r->cv, &r->mtx, &ts) == 0)
+            ;
+        if (r->state == 2) {
+            r->state = 3;
+            rc = EXIT_SUCCESS;
+        }
+        (void) pthread_mutex_unlock(&r->mtx);
+    }
+    (void) munmap(r, sizeof *r);
+    return rc;
+}
+
+/* A bare start of this binary, for the spawn timings. */
+static int version_child(void)
+{
+    return 0;
+}
+
+static int mode_spawn_exec_time(int argc, char *argv[])
+{
+    (void) argc;
+    (void) argv;
+    printf("[spawn_exec_time]\n");
+    test_spawn_exec_time();
+    return 0; /* measurements only: nothing to pass or fail */
+}
+
+static int mode_detach_race(int argc, char *argv[])
+{
+    (void) argc;
+    if (atoi(argv[2]) <= 0)
+        return MODE_DECLINE;
+    printf("=== RTMux detach-race reproducer ===\n\n[gauges]\n");
+    test_detach_race_laps(atoi(argv[2]));
+    return finish(1);
+}
+
+/* --killspawn [--slow-reap MS]: opt-in, not in test_suites[]. */
+static int mode_killspawn(int argc, char *argv[])
+{
+    if (argc == 3 || (argc == 4 && strcmp(argv[2], "--slow-reap")))
+        return MODE_DECLINE;
+    if (argc == 4) {
+        /* A hold the 100 ms check cannot see, or one the injection refuses
+         * (over 10 s), would not exercise the gate.
+         */
+        char *end;
+        unsigned long ms = strtoul(argv[3], &end, 10);
+
+        if (*argv[3] < '0' || *argv[3] > '9' || *end || ms <= 100 || ms > 10000) {
+            fprintf(stderr, "--slow-reap takes 101 to 10000 ms, not '%s'\n", argv[3]);
+            return 2;
+        }
+        killspawn_slow_reap_ms = (unsigned) ms;
+    }
+    printf("=== RTMux Leak Gate (killspawn) ===\n\n[leak]\n");
+    test_leak();
+    return finish(1);
+}
+
+static int mode_mode_laps(int argc, char *argv[])
+{
+    if (atoi(argv[2]) <= 0)
+        return MODE_DECLINE;
+    /* The same binary: init runs the disk suite from /usr/bin. */
+    return run_mode_laps(strchr(argv[0], '/') ? argv[0] : "/bin/syscall_testing",
+                         atoi(argv[2]), argc - 3, argv + 3);
+}
+
+static int mode_laps(int argc, char *argv[])
+{
+    (void) argc;
+    if (atoi(argv[2]) <= 0)
+        return MODE_DECLINE;
+    printf("=== RTMux Syscall Conformance Test Suite ===\n\n");
+    return run_laps(atoi(argv[2]), 0);
+}
+
+static int mode_soak(int argc, char *argv[])
+{
+    long seconds = argc == 5 ? atol(argv[2]) : -1;
+    int laps = argc == 5 ? atoi(argv[3]) : -1, interval = argc == 5 ? atoi(argv[4]) : 0;
+
+    if (seconds >= 0 && laps >= 0 && interval > 0 && (seconds > 0 || laps > 0))
+        return soak(seconds, laps, interval);
+    /* Not the plain suite: a soak with no bound would pass without running
+     * (init's rtmux.run=soak with neither bound set).
+     */
+    printf("soak: usage: --soak SECONDS LAPS INTERVAL, SECONDS or LAPS above 0, "
+           "INTERVAL above 0\n");
+    return EXIT_FAILURE;
+}
+
+/* The soak's workload (soak.c). */
+static int mode_soak_laps(int argc, char *argv[])
+{
+    (void) argc;
+    printf("=== RTMux Syscall Conformance Test Suite ===\n\n");
+    return run_laps(atoi(argv[2]) > 0 ? atoi(argv[2]) : INT_MAX, atol(argv[3]));
+}
+
+/* One entry point of this binary: argv[1] is NAME (or begins with it, with
+ * PREFIX) and argc lies in [ARGC_MIN, ARGC_MAX] (ARGC_MAX 0: no upper bound).
+ * Exactly one of the handlers is set:
+ *   childv          returns the exit status, or MODE_DECLINE to let a later
+ *                   row (or the plain suite) take the arguments;
+ *   child0..child3  return the exit status; they get argv[2] onwards (NULL
+ *                   past argc);
+ *   run             a case: HEADER is printed, then finish(!ALLOW_NONE);
+ *   window          the same for a case that may skip: TC_EXIT_SKIP records
+ *                   test_skip(LABEL, SKIP), and with SKIP NULL the result is
+ *                   only informative.
+ * Rows are tried in order and the first that takes the arguments runs.
+ */
+struct mode {
+    const char *name;
+    int argc_min, argc_max;
+    bool prefix;
+    int (*childv)(int argc, char *argv[]);
+    int (*child0)(void);
+    int (*child1)(const char *);
+    int (*child2)(const char *, const char *);
+    int (*child3)(const char *, const char *, const char *);
+    void (*run)(void);
+    int (*window)(void);
+    const char *header;
+    const char *label;
+    const char *skip;
+    bool allow_none;
+};
+
+#define ARGC(lo, hi) .argc_min = (lo), .argc_max = (hi)
+#define CHILDV(n, lo, hi, f) {.name = (n), ARGC(lo, hi), .childv = (f)}
+#define CHILD0(n, f) {.name = (n), ARGC(2, 2), .child0 = (f)}
+#define CHILD1(n, f) {.name = (n), ARGC(3, 3), .child1 = (f)}
+#define CHILD2(n, f) {.name = (n), ARGC(4, 4), .child2 = (f)}
+#define CHILD3(n, f) {.name = (n), ARGC(5, 5), .child3 = (f)}
+#define PREFIX(n, f) {.name = (n), ARGC(2, 0), .prefix = true, .childv = (f)}
+/* A case run alone, after HEADER (NULL: none); CASE0 passes with no case run. */
+#define CASE(n, hdr, f) {.name = (n), ARGC(2, 2), .run = (f), .header = (hdr)}
+#define CASE0(n, hdr, f) {.name = (n), ARGC(2, 2), .run = (f), .header = (hdr), .allow_none = true}
+/* A case that may skip, printed as "[LABEL]"; WINDOW_QUIET prints nothing. */
+#define WINDOW(n, l, f, why) \
+    {.name = (n), ARGC(2, 2), .window = (f), .header = "[" l "]\n", .label = (l), .skip = (why)}
+#define WINDOW_QUIET(n, l, f, why) \
+    {.name = (n), ARGC(2, 2), .window = (f), .label = (l), .skip = (why)}
+/* A case whose result is only informative (it reports its own skip). */
+#define PROBE(n, l, f) {.name = (n), ARGC(2, 2), .window = (f), .header = "[" l "]\n"}
+
+#define FI_NONE "fault injection unavailable"
+#define FI_THREE "three harts and fault injection required"
+#define FI_TWO "two harts and fault injection required"
+
+/* Child fixtures dispatched before main() records the initial environment. */
+static const struct mode early_modes[] = {
+    CHILD0("--loader-fd-baseline", loader_fd_baseline),
+    CHILD1("--loader-fd-baseline-probe", loader_fd_baseline_probe),
+    CHILD0("--debug-stale-child", debug_stale_child),
+    CHILD0("--debug-lifetime-target", debug_lifetime_target_child),
+    CHILDV("--debug-lifetime-owner", 4, 4, debug_lifetime_owner_child),
+    {.name = "--debug-edge-target", ARGC(2, 3), .child1 = debug_edge_child},
+    CHILD1("--debug-klc-gap", debug_klc_gap_child),
+    CHILD2("--debug-thaw-stop", debug_thaw_stop_child),
+    CHILD0("--debug-stop-park", debug_stop_park_child),
+    CHILD0("--debug-stop-spin", debug_stop_spin_child),
+    CHILDV("--debug-flags-child", 2, 2, mode_debug_flags_child),
+};
+
+static const struct mode modes[] = {
+    CASE("--fdmem-scan-occupancy", NULL, test_fdmem_scan_occupancy),
+    CASE("--fdmem-scan-saturation", NULL, test_fdmem_scan_saturation),
+    CHILD2("--remote-ipc-child", remote_ipc_child),
+    CHILD2("--remote-ipc-server", remote_ipc_server_child),
+    CHILD1("--dup-reopen-child", dup_reopen_child),
+    CHILD0("--dup-reopen-interferer", dup_reopen_interferer),
+    CHILD0("--loader-exit-child", loader_exit_child),
+    CHILD1("--pthread-cancel-child", pthread_cancel_child),
+    CHILD1("--killspawn-child", killspawn_child),
+    CHILD2("--shared-text-child", shared_text_child),
+    CHILD1("--stdio-exit-child", stdio_exit_child),
+    CHILD0("--rlimit-cpu-child", rlimit_cpu_child),
+    CHILD0("--thread-exit-child", thread_exit_child),
+    CASE("--jobctl-stop-continue", NULL, test_jobctl_stop_continue),
+    CASE("--thread-exit", NULL, test_thread_exit),
+    CHILD0("--exit-heir-child", exit_heir_child),
+    CHILD0("--exit-flag-child", exit_flag_child),
+    CHILD0("--exit-counted-child", exit_counted_child),
+    CHILD0("--create-window-child", create_window_child),
+    CHILD0("--exit-func-child", exit_func_child),
+    CHILD0("--rlimit-inherit-child", rlimit_inherit_child),
+    CHILD0("--rlimit-inherit-grandchild", rlimit_inherit_grandchild),
+    PREFIX("--gauge-", gauge_child),
+    CHILD0("--fp-isolation-child", fp_isolation_child),
+    CHILD0("--cancel-tls-child", cancel_tls_child),
+    CHILDV("--setid-loader-child", 4, 4, mode_setid_loader_child),
+    CASE("--kill-busy-normal", NULL, test_kill_busy_normal),
+    PREFIX("--kill-", kill_child),
+    CHILD0("--nvme-raw-child", nvme_raw_child),
+    CHILD0("--sys-log-child", sys_log_child),
+    CASE("--sys-log-wrap", "=== RTMux /sys/log Wrap Test ===\n\n[sys_log_wrap]\n",
+         test_sys_log_wrap),
+    CHILD0("--posix-cap-boundary-child", posix_cap_boundary_child),
+    CASE0("--posix-cap-boundary",
+          "=== RTMux POSIX Capability Boundary Test ===\n\n[posix-cap-boundary]\n",
+          test_posix_cap_boundary),
+    CHILD2("--disconnect-child", disconnect_child),
+    CHILDV("--nfds-race-child", 3, 3, mode_nfds_race_child),
+    CHILD3("--client-gone-child", client_gone_child),
+    CHILD2("--detach-divert-child", detach_divert_child),
+    CHILD2("--remote-pin-service", remote_pin_service_child),
+    CHILD2("--client-info-child", client_info_child),
+    CHILD2("--client-destroy-child", client_destroy_child),
+    CHILD2("--client-loan-child", client_loan_child),
+    CHILD2("--long-send-child", long_send_child),
+    CHILD0("--phys-victim", phys_victim_child),
+    CHILD0("--phys-nonroot", phys_nonroot_child),
+    CHILD2("--phys-holder", phys_holder_child),
+    CHILD3("--notification-clamp", notification_clamp_child),
+    CHILD3("--notification-flood", notification_flood_child),
+    WINDOW("--notification-lend-window", "notification_lend_window", notification_lend_window,
+           FI_THREE),
+    WINDOW("--pending-loan-held", "pending_loan_held", pending_loan_held,
+           "four harts and fault injection required"),
+    WINDOW("--send-handoff-window", "send_handoff_window", send_handoff_window, FI_THREE),
+    CASE("--held-loan-move", NULL, held_loan_move),
+    WINDOW("--send-lend-window", "send_lend_window", send_lend_window, FI_THREE),
+    WINDOW("--thread-create-alloc-failure", "thread_create_alloc_failure",
+           thread_create_alloc_failure, FI_NONE),
+    WINDOW("--disconnect-alloc-failure", "disconnect_under_alloc_failure",
+           disconnect_under_alloc_failure, FI_NONE),
+    CASE("--reply-fault", "[reply_fault]\n", test_reply_fault),
+    CHILDV("--remote-ipc", 2, 2, mode_remote_ipc),
+    CHILDV("--remote-ipc-ordinary", 2, 2, mode_remote_ipc),
+    PROBE("--rcvid-reuse", "rcvid_reuse", test_rcvid_reuse),
+    CASE("--debug-attach-flags", "[debug_attach_flags]\n", test_debug_attach_flags),
+    CASE("--query-object-buffer", "[query_object_buffer]\n", query_object_buffer_debug),
+    CASE("--kcall-flag-table", "[kcall_flag_table]\n", kcall_flag_table_debug),
+    CHILD2("--cap-sweep-holder", cap_sweep_holder),
+    WINDOW("--cap-sweep", "cap_sweep", test_cap_sweep, FI_THREE),
+    PROBE("--cap-step", "cap_step", test_cap_step),
+    WINDOW("--xfer-resume", "xfer_resume", test_xfer_resume, FI_NONE),
+    WINDOW("--slow-reap-kill", "kill_slow_reap", test_kill_slow_reap, FI_NONE),
+    WINDOW("--exit-thread-report", "exit_thread_report", test_exit_thread_report, FI_NONE),
+    WINDOW("--exit-never-dying", "exit_never_dying", test_exit_never_dying, FI_NONE),
+    CHILD0("--exit-hold-child", exit_hold_child),
+    WINDOW("--exit-unmap-failure", "exit_unmap_failure", test_exit_unmap_failure, FI_NONE),
+    CHILD0("--exit-unmap-child", exit_unmap_child),
+    CHILD0("--slow-reap-child", slow_reap_child),
+    WINDOW("--long-send-destroy", "long_send_destroy", test_long_send_destroy, FI_NONE),
+    WINDOW("--reply-claim", "reply_claim", test_reply_claim, FI_NONE),
+    WINDOW("--sched-set-error", "sched_set_error_after_lowering",
+           sched_set_error_after_lowering, FI_NONE),
+    CHILDV("--execvp-path", 2, 2, mode_execvp_path),
+    CHILDV("--spawn-inherited-fchdir", 3, 3, mode_spawn_inherited_fchdir),
+    CHILD0("--exec-arg-max-child", exec_arg_max_child),
+    CASE("--loader-fault", "=== RTMux Loader Fault Test ===\n\n[loader_fault]\n",
+         test_loader_fault),
+    CASE("--spawn-concurrent-arg-max", NULL, test_spawn_concurrent_arg_max),
+    CASE("--spawn-heap-gate", "=== RTMux Spawn Heap Gate Test ===\n\n[spawn_heap_gate]\n",
+         test_spawn_heap_gate),
+    CASE("--loader-einval-log", NULL, test_spawn_loader_einval_log),
+    CASE("--sysfs-open-stress", NULL, test_sysfs_open_stress),
+    CHILDV("--proc-wait-stale", 3, 3, mode_proc_wait_stale),
+    CASE("--spawn-arg-max", NULL, test_spawn_arg_max),
+    CASE("--spawn-actions", NULL, test_spawn_actions),
+    CASE("--spawn-contract", NULL, test_spawn_contract),
+    CHILDV("--suite", 3, 3, mode_suite),
+    CASE("--runmask-inherit-move", "[runmask_inherit_move]\n", runmask_inherit_move),
+    CASE("--prio-busy-return", "[loan_busy_return]\n", loan_busy_return),
+    PROBE("--prio-loan-context", "loan_settle_context", loan_settle_context),
+    WINDOW("--sched-set-error-migrate", "sched_set_error_while_migrating",
+           sched_set_error_while_migrating, "needs fault injection and two harts"),
+    WINDOW("--condvar-reacquire-alloc-failure", "condvar_reacquire_alloc_failure",
+           condvar_reacquire_alloc_failure, FI_NONE),
+    CASE("--rlimit-kill-stall", "[rlimit_kill_stall]\n", test_rlimit_cpu_kill_stall),
+    CASE("--cputime", "[cputime]\n", test_cputime),
+    CASE("--sync-path-cost", NULL, sync_path_cost),
+    CHILDV("--named-sem-timedwait", 3, 3, mode_named_sem_timedwait),
+    CASE("--mutex-owner-death", NULL, test_mutex_owner_death),
+    WINDOW("--mutex-waiting-republish", "mutex_waiting_republish", mutex_waiting_republish,
+           FI_NONE),
+    CASE("--cancel-before-block", NULL, test_cancel_before_block),
+    CASE("--block-kill-cancel", NULL, test_block_kill_cancel),
+    WINDOW_QUIET("--k65-windows", "k65 windows", k65_windows,
+                 "four harts and fault injection required"),
+    PROBE("--boot-tick-catch-up", "boot_tick_catch_up", boot_tick_catch_up), /* opt-in */
+    WINDOW_QUIET("--dispatch-window", "dispatch window", dispatch_window, FI_THREE),
+    WINDOW_QUIET("--dup-reopen", "dup reopen", dup_reopen,
+                 "roottask debug windows (CONFIG_DEBUG_INJECT) required"),
+    WINDOW_QUIET("--loader-exit-twice", "loader exit twice", loader_exit_twice,
+                 "roottask debug windows (CONFIG_DEBUG_INJECT) required"),
+    WINDOW_QUIET("--loader-no-thread", "loader no thread", loader_no_thread,
+                 "roottask debug windows (CONFIG_DEBUG_INJECT) required"),
+    WINDOW_QUIET("--block-request-race", "block request race", block_request_race, FI_THREE),
+    WINDOW("--mutex-handoff-loan", "mutex_handoff_loan", mutex_handoff_loan, FI_NONE),
+    WINDOW("--mutex-waiting-withdrawn", "mutex_waiting_withdrawn", mutex_waiting_withdrawn,
+           FI_NONE),
+    CASE("--intr-before-switch", NULL, intr_before_switch),
+    CHILDV("--intr-after-select", 2, 2, mode_intr_after_select),
+    WINDOW_QUIET("--sync-kill-handoff", "sync kill handoff", sync_kill_handoff, FI_THREE),
+    WINDOW("--wait-rewait", "wait_rewait", wait_rewait, FI_TWO),
+    WINDOW("--wake-kind", "wake_kind", wake_kind_claim, "fault injection required"),
+    WINDOW("--timer-fire-stale", "timer_fire_stale", timer_fire_stale, FI_THREE),
+    WINDOW("--debug-edges", "debug_edges", debug_edges, FI_NONE),
+    WINDOW("--stop-continue-window", "stop_continue_window", stop_continue_window, FI_NONE),
+    WINDOW("--timer-settime-window", "timer_settime_window", timer_settime_window, FI_THREE),
+    WINDOW("--exit-heir-window", "exit_heir_window", exit_heir_window, FI_THREE),
+    WINDOW("--exit-flag-window", "exit_flag_window", exit_flag_window, FI_THREE),
+    WINDOW("--client-gone", "client_gone", client_gone, "fault injection required"),
+    WINDOW("--remote-pin", "remote_pin", remote_pin_window, FI_THREE),
+    WINDOW("--attach-races", "attach_races", attach_races, FI_THREE),
+    WINDOW("--attach-souls", "attach_souls", attach_souls, "fault injection required"),
+    WINDOW("--cred-alloc-failure", "cred_alloc_failure", cred_alloc_failure,
+           "root and fault injection required"),
+    CASE("--keydata-cap", "[keydata_cap]\n", test_keydata_cap_holder),
+    WINDOW("--conn-teardown-window", "conn_teardown_window", conn_teardown_window, FI_TWO),
+    WINDOW("--event-window", "event_window", event_window, FI_THREE),
+    WINDOW("--detach-window", "detach_window", detach_window, FI_TWO),
+    CASE("--timer-exit-scan", NULL, timer_exit_scan),
+    WINDOW("--exit-counted-window", "exit_counted_window", exit_counted_window, FI_THREE),
+    WINDOW("--create-window", "create_window", create_window, FI_THREE),
+    WINDOW("--exit-func-window", "exit_func_window", exit_func_window, FI_THREE),
+    CASE("--timer-target-lifecycle", NULL, test_timer_target_lifecycle),
+    WINDOW("--timer-destroy-window", "timer_destroy_window", timer_destroy_window, FI_THREE),
+    WINDOW("--condvar-interrupt-stale", "condvar_interrupt_stale", condvar_interrupt_stale,
+           FI_NONE),
+    WINDOW("--ioserv-lost-reply-unblock", "ioserv_lost_reply_unblock",
+           test_ioserv_lost_reply_unblock, FI_NONE),
+    CASE("--ioserv-lost-reply", "[ioserv_lost_reply]\n", test_ioserv_lost_reply_binding),
+    CASE("--ns-open-deferral", NULL, ns_open_cases),
+    CASE("--nanosleep-1ns-storm-hog", "[nanosleep_1ns_storm_hog]\n",
+         test_nanosleep_1ns_storm_hog),
+    CASE("--nanosleep-1ns-storm", "[nanosleep_1ns_storm]\n", test_nanosleep_1ns_storm),
+    WINDOW("--anon-map-failure", "anon_map_failure", anon_map_failure, FI_NONE),
+    CASE("--fresh-privatizations", NULL, fresh_privatizations),
+    WINDOW("--cow-privatize-failure", "cow_privatize_failure", cow_privatize_failure, FI_NONE),
+    CASE("--msync-failed-write", "[msync_failed_write]\n", test_msync_failed_write),
+    WINDOW("--pte-partial-map", "pte_partial_map", pte_partial_map, FI_NONE),
+    {.name = "--pte-privatize-child", ARGC(2, 3), .child1 = pte_privatize_child},
+    CHILD0("--pte-split-child", pte_split_child),
+    CHILD0("--pte-bad-child", pte_bad_plain),
+    CHILD0("--pte-bad-child-lead", pte_bad_lead),
+    CASE("--shm-past-end", "[shm_past_end]\n", test_shm_past_end),
+    CHILD1("--shm-past-end-child", shm_past_end_child),
+    CHILD0("--write-undo-touch", test_write_undo_touch),
+    CASE("--write-undo", "[write_undo]\n", write_undo_cases),
+    WINDOW("--file-offset", "file_offset", test_file_offset,
+           "no file offset window in this roottask"),
+    WINDOW("--sticky-cleaner-window", "sticky_cleaner_window", test_sticky_cleaner_window,
+           "no cleaner window in this roottask"),
+    CASE("--memcap-contend", "[memcap_contend]\n", test_memcap_contend),
+    CASE("--sticky-reload", "[sticky_reload]\n", test_sticky_reload),
+    CHILD1("--msync-fail-child", msync_fail_child),
+    CHILD1("--sticky-reload-child", sticky_reload_child),
+    PREFIX("--tty-", mode_tty_owner),
+    CHILD0("--pgrp-tty-other", pgrp_tty_other),
+    CHILD0("--pgrp-tty-leave", pgrp_tty_leave),
+    CHILD0("--pgrp-debug-access", pgrp_debug_access),
+    WINDOW("--pgrp-races", "pgrp_races", pgrp_races, "debug window unavailable"),
+    CHILD1("--exec-child", exec_swap_child),
+    CHILD1("--xsig-child", exec_signal_child),
+    CHILD1("--xsig-chain", exec_signal_chain),
+    CHILD1("--xsig-loop", exec_signal_loop),
+    CHILD1("--exec-chain", exec_swap_chain),
+    CHILD1("--exec-report", exec_swap_report),
+    CHILD0("--pgrp-exec-hold", pgrp_exec_hold),
+    CHILD0("--pgrp-tty-bind", pgrp_tty_bind),
+    CHILD0("--pgrp-tty-race", pgrp_tty_race),
+    CHILDV("--serial-unblock-child", 3, 3, mode_serial_unblock_child),
+    CHILDV("--ttyname", 2, 2, mode_ttyname),
+    CHILDV("--device-identity", 2, 3, mode_device_identity),
+    CASE("--console-poll", "=== RTMux Console Poll Test ===\n\n", console_poll_cases),
+    CASE("--signal-priority", NULL, test_sigthread_prio_stable),
+    CHILD0("--serial-priority-spinner", serial_priority_spinner),
+    CASE("--serial-unblock", "=== RTMux Serial Unblock Test ===\n\n", serial_unblock_cases),
+    CHILDV("--spawn-storm", 2, 3, mode_spawn_storm),
+    CHILDV("--spawn-ocb-storm", 2, 3, mode_spawn_ocb_storm),
+    CASE("--trace-negative", "=== RTMux Trace Negative Test ===\n\n[trace-negative]\n",
+         test_trace_negative),
+    CHILDV("--resv-fill", 2, 2, mode_resv_fill),
+    CASE0("--fault-recovery", "=== RTMux Fault Recovery Test ===\n\n[fault-recovery]\n",
+          test_fault_recovery_subset),
+    CHILD1("--loader-execvp-child", loader_execvp_child),
+    CHILDV("--env-cases", 3, 3, mode_env_cases),
+    CHILD1("--env-expect", env_expect_child),
+    CHILD0("--orphan-exit-mid", orphan_exit_mid),
+    CHILD1("--spawn-echo-child", spawn_echo_child),
+    CHILDV("--spawn-bigargs-child", 2, 0, spawn_bigargs_child),
+    CHILD0("--spawn-full-fd-child", spawn_full_fd_child),
+    CASE0("--loader-negative", "=== RTMux Loader Negative Test ===\n\n[loader-negative]\n",
+          test_loader_negative_subset),
+    /* Child fixtures for test_capgate: a fresh process holding no gating cap
+     * must be refused a name-only connect to a gated global channel; a holder
+     * of a delegated gating cap checks it is revoked when the parent destroys
+     * the channel.
+     */
+    CHILD1("--connect-gated", capgate_child_connect),
+    CHILD3("--capgate-holder", capgate_child_holder),
+    CHILDV("--capgate-record", 6, 6, mode_capgate_record),
+    CHILDV("--dup-attack", 2, 0, capgate_child_dup_attack),
+    CHILD1("--dup-replay-child", capgate_child_dup_replay),
+    CHILD0("--keydata-cap-child", capgate_child_keydata),
+    CHILD0("--pa-sizes-cap-child", capgate_child_pa_sizes),
+    CHILD0("--query-buffer-cap-child", capgate_child_query_buffer),
+    CHILD1("--debug-attach-cap-child", capgate_child_debug_attach),
+    CHILD0("--flag-table-cap-child", capgate_child_flag_table),
+    CASE0("--cond-pi-cycle", NULL, test_cond_reacquire_cycle),
+    CASE("--cond-above-ceiling", NULL, test_cond_reacquire_above_ceiling),
+    CASE0("--pi-owner-loans", NULL, test_pi_owned_turnstiles),
+    CASE("--pi-cycle", NULL, test_pi_two_mutex_cycle_detects_deadlock),
+    CHILD0("--pi-large-pid", sync_pi_large_pid_child),
+    CHILD0("--proc-cap-child", proc_cap_child),
+    CHILD0("--proc-cap-hold", proc_cap_hold),
+    CHILDV("--expect-fd-closed", 3, 3, mode_expect_fd_closed),
+    CHILDV("--expect-fd-readable", 3, 3, mode_expect_fd_readable),
+    CHILDV("--expect-fd-readable-closed", 4, 4, mode_expect_fd_readable_closed),
+    CHILDV("--expect-inherited-atfd", 4, 4, mode_expect_inherited_atfd),
+    CHILDV("--selftest-inherited-atfd", 4, 4, mode_selftest_inherited_atfd),
+    CHILDV("--send-forged-pid", 4, 4, mode_send_forged_pid),
+    CHILD0("--fault-sigsegv", fault_sigsegv),
+    CHILDV("--fault-main-stack-overflow", 2, 3, mode_stack_overflow),
+    CHILDV("--fault-worker-stack-overflow", 2, 3, mode_stack_overflow),
+    CHILD0("--fault-abort", fault_abort),
+    CHILD0("--fault-illegal", fault_illegal),
+    CHILDV("--crash-storm", 3, 3, mode_crash_storm),
+    CHILD0("--rt-abuse", rt_abuse_plain),
+    CHILDV("--rt-abuse", 3, 3, mode_rt_abuse_audit),
+    CHILD0("--rt-abuse-hog", rt_abuse_hog),
+    CHILD0("--rt-abuse-critical", rt_abuse_critical),
+    CHILD0("--soak-critical", soak_critical),
+    CHILD0("--soak-stale-census", soak_stale_census),
+    CHILD3("--rt-abuse-server", rt_abuse_server),
+    CHILDV("--fault-mprotect-ro", 2, 2, mode_mprotect_ro),
+    CHILDV("--mprotect-ro-readable", 2, 2, mode_mprotect_ro),
+    CHILDV("--exit-code", 3, 3, mode_exit_code),
+    CHILDV("--expect-cwd", 3, 0, mode_expect_cwd),
+    CHILD0("--expect-setsid", expect_setsid),
+    CHILDV("--session-probe", 2, 3, mode_session_probe),
+    CHILDV("--loader-share-child", 2, 3, mode_loader_share_child),
+    CHILDV("--loader-hold-child", 3, 3, mode_loader_hold_child),
+    CASE("--loader-context-hold", "[loader_context_hold]\n", test_loader_context_hold),
+    CASE("--loader-share-gate", "[loader_share_gate]\n", test_loader_share_gate),
+    CASE("--loader-context-share", "[loader_context_share]\n", test_loader_context_share),
+    CHILD0("--getsid-hold", getsid_hold),
+    CHILD0("--expect-resetids", expect_resetids),
+    CHILDV("--flock-hold", 3, 3, mode_flock_hold),
+    CHILDV("--flock-setlkw-wait", 3, 3, mode_flock_setlkw_wait),
+    CHILD0("--munmap-stale-read", munmap_stale_read),
+    CHILD0("--nthr-limit", posix_nthr_limit_child),
+    CHILDV("--pshared-count", 4, 4, mode_pshared_count),
+    CHILDV("--robust-hold", 3, 3, mode_robust),
+    CHILDV("--robust-exit", 3, 3, mode_robust),
+    CHILDV("--robust-wait", 3, 3, mode_robust),
+    CHILDV("--pshared-cond-wait", 3, 3, mode_pshared_cond_wait),
+    /* a SIGKILL while roottask works for the victim */
+    CASE("--pte-kill-under-spawn", "=== RTMux kill of a busy process ===\n\n[kill-busy]\n",
+         test_kill_busy),
+    CHILD0("--stuck-handler-child", kill_stuck_handler_child),
+    /* signals sent to a process that is exec'ing */
+    CASE("--exec-signal", "=== RTMux signals across exec ===\n\n[exec-signal]\n",
+         test_exec_signal),
+    CHILD0("--busy-map-child", kill_busy_child),
+    CHILD0("--resolve-loop-child", kill_resolve_child),
+    CHILD0("--big-map-child", kill_map_child),
+    {.name = "--slow-file-server", ARGC(2, 3), .child1 = kill_file_server},
+    CHILD0("--file-map-child", kill_file_map_child),
+    CHILD0("--file-map-shared-child", kill_file_map_shared_child),
+    CHILD1("--map-exec-held", kill_map_exec_held_child),
+    CHILD1("--map-exec-probe", kill_map_exec_probe_child),
+    CHILD0("--slot-map-child", kill_slot_map_child),
+    CHILD0("--file-map-exec-child", kill_file_map_exec_child),
+    CHILD0("--exec-ack-child", kill_exec_ack_child),
+    {.name = "--peer-map-child", ARGC(3, 4), .child2 = kill_peer_map_child},
+    CASE("--file-read-kill", "[kill_during_held_file_read]\n", test_kill_file_read_hold),
+    CASE("--map-kill", "[kill_during_map]\n", test_kill_map),
+    CHILD0("--thread-loop-child", kill_thread_loop_child),
+    CHILD0("--create-once-child", kill_create_once_child),
+    CHILD0("--version-child", version_child),
+    CHILDV("--spawn-exec-time", 2, 2, mode_spawn_exec_time),
+    CASE("--exec-abandon", "[exec_abandon]\n", test_exec_abandon),
+    CASE("--create-kill", "[kill_during_thread_create]\n", test_kill_create),
+    CASE("--create-kill-join", "[kill_during_thread_create_join]\n", test_kill_create_join),
+    /* Opt-in: the gauge regressions alone, and two reproducers (leak.c). */
+    CASE("--gauges", "=== RTMux gauge regressions ===\n\n[gauges]\n", test_gauges),
+    CHILDV("--detach-race", 3, 3, mode_detach_race),
+    CASE("--orphan-send", "=== RTMux orphan-send reproducer ===\n\n[gauges]\n",
+         test_orphan_send_kill),
+    CHILDV("--killspawn", 2, 4, mode_killspawn),
+    CHILDV("--laps", 4, 0, mode_mode_laps),
+    CHILDV("--laps", 3, 3, mode_laps),
+    CHILDV("--soak", 2, 0, mode_soak),
+    CHILDV("--soak-laps", 4, 4, mode_soak_laps),
+    CASE("--native-file-io", "=== RTMux Native File I/O Regression ===\n\n",
+         test_native_file_io),
+};
+
+/* Run the first row of TABLE that takes these arguments; false if none does. */
+static bool mode_run(const struct mode *table, size_t n, int argc, char *argv[], int *status)
+{
+    for (size_t i = 0; i < n; i++) {
+        const struct mode *m = &table[i];
+        int rc;
+
+        if (argc < m->argc_min || (m->argc_max && argc > m->argc_max))
+            continue;
+        if (m->prefix ? strncmp(argv[1], m->name, strlen(m->name))
+                      : strcmp(argv[1], m->name))
+            continue;
+        if (m->childv)
+            rc = m->childv(argc, argv);
+        else if (m->child0)
+            rc = m->child0();
+        else if (m->child1)
+            rc = m->child1(argv[2]);
+        else if (m->child2)
+            rc = m->child2(argv[2], argv[3]);
+        else if (m->child3)
+            rc = m->child3(argv[2], argv[3], argv[4]);
+        else {
+            if (m->header)
+                printf("%s", m->header);
+            if (m->run)
+                m->run();
+            else if (m->window() == TC_EXIT_SKIP && m->skip)
+                test_skip(m->label, m->skip);
+            rc = finish(!m->allow_none);
+        }
+        if (rc == MODE_DECLINE)
+            continue;
+        *status = rc;
+        return true;
+    }
+    return false;
+}
+
 int main(int argc, char *argv[])
 {
-    if (argc == 2 && !strcmp(argv[1], "--loader-fd-baseline"))
-        return loader_fd_baseline();
-    if (argc == 3 && !strcmp(argv[1], "--loader-fd-baseline-probe"))
-        return loader_fd_baseline_probe(argv[2]);
-    if (argc == 2 && !strcmp(argv[1], "--debug-stale-child"))
-        return debug_stale_child();
-    if (argc == 2 && !strcmp(argv[1], "--debug-lifetime-target"))
-        return debug_lifetime_target_child();
-    if (argc == 4 && !strcmp(argv[1], "--debug-lifetime-owner"))
-        return debug_lifetime_owner_child(argc, argv);
-    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--debug-edge-target"))
-        return debug_edge_child(argv[2]);
-    if (argc == 3 && !strcmp(argv[1], "--debug-klc-gap"))
-        return debug_klc_gap_child(argv[2]);
-    if (argc == 4 && !strcmp(argv[1], "--debug-thaw-stop"))
-        return debug_thaw_stop_child(argv[2], argv[3]);
-    if (argc == 2 && !strcmp(argv[1], "--debug-stop-park"))
-        return debug_stop_park_child();
-    if (argc == 2 && !strcmp(argv[1], "--debug-stop-spin"))
-        return debug_stop_spin_child();
-    if (argc == 2 && !strcmp(argv[1], "--debug-flags-child")) {
-        sleep(120);
-        return 0;
-    }
     size_t i;
+    int status;
+
+    if (mode_run(early_modes, sizeof early_modes / sizeof early_modes[0], argc, argv, &status))
+        return status;
 
     test_initial_envp = argv + argc + 1; /* argv is NULL-terminated, envp follows */
     test_initial_umask = umask(0);
     (void) umask(test_initial_umask);
 
-    if (argc == 2 && !strcmp(argv[1], "--fdmem-scan-occupancy")) {
-        test_fdmem_scan_occupancy();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--fdmem-scan-saturation")) {
-        test_fdmem_scan_saturation();
-        return finish(1);
-    }
+    if (mode_run(modes, sizeof modes / sizeof modes[0], argc, argv, &status))
+        return status;
 
-    if (argc == 4 && !strcmp(argv[1], "--remote-ipc-child"))
-        return remote_ipc_child(argv[2], argv[3]);
-    if (argc == 4 && !strcmp(argv[1], "--remote-ipc-server"))
-        return remote_ipc_server_child(argv[2], argv[3]);
-    if (argc == 3 && !strcmp(argv[1], "--dup-reopen-child"))
-        return dup_reopen_child(argv[2]);
-    if (argc == 2 && !strcmp(argv[1], "--dup-reopen-interferer"))
-        return dup_reopen_interferer();
-    if (argc == 2 && !strcmp(argv[1], "--loader-exit-child"))
-        return loader_exit_child();
-    if (argc == 3 && !strcmp(argv[1], "--pthread-cancel-child"))
-        return pthread_cancel_child(argv[2]);
-    if (argc == 3 && !strcmp(argv[1], "--killspawn-child"))
-        return killspawn_child(argv[2]);
-    if (argc == 4 && !strcmp(argv[1], "--shared-text-child"))
-        return shared_text_child(argv[2], argv[3]);
-    if (argc == 3 && !strcmp(argv[1], "--stdio-exit-child"))
-        return stdio_exit_child(argv[2]);
-    if (argc == 2 && !strcmp(argv[1], "--rlimit-cpu-child"))
-        return rlimit_cpu_child();
-    if (argc == 2 && !strcmp(argv[1], "--thread-exit-child"))
-        return thread_exit_child();
-    if (argc == 2 && !strcmp(argv[1], "--jobctl-stop-continue")) {
-        test_jobctl_stop_continue();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--thread-exit")) {
-        test_thread_exit();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--exit-heir-child"))
-        return exit_heir_child();
-    if (argc == 2 && !strcmp(argv[1], "--exit-flag-child"))
-        return exit_flag_child();
-    if (argc == 2 && !strcmp(argv[1], "--exit-counted-child"))
-        return exit_counted_child();
-    if (argc == 2 && !strcmp(argv[1], "--create-window-child"))
-        return create_window_child();
-    if (argc == 2 && !strcmp(argv[1], "--exit-func-child"))
-        return exit_func_child();
-    if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-child"))
-        return rlimit_inherit_child();
-    if (argc == 2 && !strcmp(argv[1], "--rlimit-inherit-grandchild"))
-        return rlimit_inherit_grandchild();
-    if (argc >= 2 && !strncmp(argv[1], "--gauge-", 8))
-        return gauge_child(argc, argv);
-    if (argc == 2 && !strcmp(argv[1], "--fp-isolation-child"))
-        return fp_isolation_child();
-    if (argc == 2 && !strcmp(argv[1], "--cancel-tls-child"))
-        return cancel_tls_child();
-    if (argc == 4 && !strcmp(argv[1], "--setid-loader-child"))
-        return setid_loader_child((uid_t) atoi(argv[2]), (uid_t) atoi(argv[3]));
-    if (argc == 2 && !strcmp(argv[1], "--kill-busy-normal")) {
-        test_kill_busy_normal();
-        return finish(1);
-    }
-    if (argc >= 2 && !strncmp(argv[1], "--kill-", 7))
-        return kill_child(argc, argv);
-    if (argc == 2 && !strcmp(argv[1], "--nvme-raw-child"))
-        return nvme_raw_child();
-    if (argc == 2 && !strcmp(argv[1], "--sys-log-child"))
-        return sys_log_child();
-    if (argc == 2 && !strcmp(argv[1], "--sys-log-wrap")) {
-        printf("=== RTMux /sys/log Wrap Test ===\n\n[sys_log_wrap]\n");
-        test_sys_log_wrap();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--posix-cap-boundary-child"))
-        return posix_cap_boundary_child();
-    if (argc == 2 && !strcmp(argv[1], "--posix-cap-boundary")) {
-        printf("=== RTMux POSIX Capability Boundary Test ===\n\n");
-        printf("[posix-cap-boundary]\n");
-        test_posix_cap_boundary();
-        return finish(0);
-    }
-    if (argc == 4 && !strcmp(argv[1], "--disconnect-child"))
-        return disconnect_child(argv[2], argv[3]);
-    if (argc == 3 && !strcmp(argv[1], "--nfds-race-child"))
-        return nfds_race_child(!strcmp(argv[2], "grow"));
-    if (argc == 5 && !strcmp(argv[1], "--client-gone-child"))
-        return client_gone_child(argv[2], argv[3], argv[4]);
-    if (argc == 4 && !strcmp(argv[1], "--detach-divert-child"))
-        return detach_divert_child(argv[2], argv[3]);
-    if (argc == 4 && !strcmp(argv[1], "--remote-pin-service"))
-        return remote_pin_service_child(argv[2], argv[3]);
-    if (argc == 4 && !strcmp(argv[1], "--client-info-child"))
-        return client_info_child(argv[2], argv[3]);
-    if (argc == 4 && !strcmp(argv[1], "--client-destroy-child"))
-        return client_destroy_child(argv[2], argv[3]);
-    if (argc == 4 && !strcmp(argv[1], "--client-loan-child"))
-        return client_loan_child(argv[2], argv[3]);
-    if (argc == 4 && !strcmp(argv[1], "--long-send-child"))
-        return long_send_child(argv[2], argv[3]);
-    if (argc == 2 && !strcmp(argv[1], "--phys-victim"))
-        return phys_victim_child();
-    if (argc == 2 && !strcmp(argv[1], "--phys-nonroot"))
-        return phys_nonroot_child();
-    if (argc == 4 && !strcmp(argv[1], "--phys-holder"))
-        return phys_holder_child(argv[2], argv[3]);
-    if (argc == 5 && !strcmp(argv[1], "--notification-clamp"))
-        return notification_clamp_child(argv[2], argv[3], argv[4]);
-    if (argc == 5 && !strcmp(argv[1], "--notification-flood"))
-        return notification_flood_child(argv[2], argv[3], argv[4]);
-    if (argc == 2 && !strcmp(argv[1], "--notification-lend-window")) {
-        printf("[notification_lend_window]\n");
-        if (notification_lend_window() == TC_EXIT_SKIP)
-            test_skip("notification_lend_window",
-                      "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--pending-loan-held")) {
-        printf("[pending_loan_held]\n");
-        if (pending_loan_held() == TC_EXIT_SKIP)
-            test_skip("pending_loan_held",
-                      "four harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--send-handoff-window")) {
-        printf("[send_handoff_window]\n");
-        if (send_handoff_window() == TC_EXIT_SKIP)
-            test_skip("send_handoff_window",
-                      "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--held-loan-move")) {
-        held_loan_move();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--send-lend-window")) {
-        printf("[send_lend_window]\n");
-        if (send_lend_window() == TC_EXIT_SKIP)
-            test_skip("send_lend_window",
-                      "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--thread-create-alloc-failure")) {
-        printf("[thread_create_alloc_failure]\n");
-        if (thread_create_alloc_failure() == TC_EXIT_SKIP)
-            test_skip("thread_create_alloc_failure", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--disconnect-alloc-failure")) {
-        printf("[disconnect_under_alloc_failure]\n");
-        if (disconnect_under_alloc_failure() == TC_EXIT_SKIP)
-            test_skip("disconnect_under_alloc_failure", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--reply-fault")) {
-        printf("[reply_fault]\n");
-        test_reply_fault();
-        return finish(1);
-    }
-    if (argc == 2 && (!strcmp(argv[1], "--remote-ipc") ||
-                      !strcmp(argv[1], "--remote-ipc-ordinary"))) {
-        printf("[remote_ipc]\n");
-        if (test_remote_ipc(!strcmp(argv[1], "--remote-ipc-ordinary")) == TC_EXIT_SKIP)
-            test_skip("remote_ipc", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--rcvid-reuse")) {
-        printf("[rcvid_reuse]\n");
-        (void) test_rcvid_reuse();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--debug-attach-flags")) {
-        printf("[debug_attach_flags]\n");
-        test_debug_attach_flags();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--query-object-buffer")) {
-        printf("[query_object_buffer]\n");
-        /* The debug-inject stage: the child must get its capability. */
-        test_query_object_buffer(true);
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--kcall-flag-table")) {
-        printf("[kcall_flag_table]\n");
-        /* The debug-inject stage: the private rows must run; the public
-         * ones run in the capgate suite.
-         */
-        test_kcall_flag_table_private(true);
-        return finish(1);
-    }
-    if (argc == 4 && !strcmp(argv[1], "--cap-sweep-holder"))
-        return cap_sweep_holder(argv[2], argv[3]);
-    if (argc == 2 && !strcmp(argv[1], "--cap-sweep")) {
-        printf("[cap_sweep]\n");
-        if (test_cap_sweep() == TC_EXIT_SKIP)
-            test_skip("cap_sweep", "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--cap-step")) {
-        printf("[cap_step]\n");
-        (void) test_cap_step();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--xfer-resume")) {
-        printf("[xfer_resume]\n");
-        if (test_xfer_resume() == TC_EXIT_SKIP)
-            test_skip("xfer_resume", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--slow-reap-kill")) {
-        printf("[kill_slow_reap]\n");
-        if (test_kill_slow_reap() == TC_EXIT_SKIP)
-            test_skip("kill_slow_reap", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--exit-thread-report")) {
-        printf("[exit_thread_report]\n");
-        if (test_exit_thread_report() == TC_EXIT_SKIP)
-            test_skip("exit_thread_report", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--exit-never-dying")) {
-        printf("[exit_never_dying]\n");
-        if (test_exit_never_dying() == TC_EXIT_SKIP)
-            test_skip("exit_never_dying", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--exit-hold-child"))
-        return exit_hold_child();
-    if (argc == 2 && !strcmp(argv[1], "--exit-unmap-failure")) {
-        printf("[exit_unmap_failure]\n");
-        if (test_exit_unmap_failure() == TC_EXIT_SKIP)
-            test_skip("exit_unmap_failure", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--exit-unmap-child"))
-        return exit_unmap_child();
-    if (argc == 2 && !strcmp(argv[1], "--slow-reap-child"))
-        return slow_reap_child();
-    if (argc == 2 && !strcmp(argv[1], "--long-send-destroy")) {
-        printf("[long_send_destroy]\n");
-        if (test_long_send_destroy() == TC_EXIT_SKIP)
-            test_skip("long_send_destroy", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--reply-claim")) {
-        printf("[reply_claim]\n");
-        if (test_reply_claim() == TC_EXIT_SKIP)
-            test_skip("reply_claim", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--sched-set-error")) {
-        printf("[sched_set_error_after_lowering]\n");
-        if (sched_set_error_after_lowering() == TC_EXIT_SKIP)
-            test_skip("sched_set_error_after_lowering", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--execvp-path")) {
-        char *args[] = {"true", NULL};
-        execvp("true", args);
-        return errno;
-    }
-    if (argc == 3 && !strcmp(argv[1], "--spawn-inherited-fchdir")) {
-        posix_spawn_file_actions_t actions;
-        if (posix_spawn_file_actions_init(&actions) ||
-            posix_spawn_file_actions_addfchdir(&actions, atoi(argv[2])))
-            return 1;
-        pid_t child;
-        char *args[] = {"syscall_testing", "--expect-cwd", "/dev/shmem", NULL};
-        int rc = posix_spawn(&child, "/bin/syscall_testing", &actions, NULL, args, NULL);
-        posix_spawn_file_actions_destroy(&actions);
-        int status;
-        return rc || waitpid(child, &status, 0) != child ||
-               !WIFEXITED(status) || WEXITSTATUS(status);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--exec-arg-max-child"))
-        return exec_arg_max_child();
-    if (argc == 2 && !strcmp(argv[1], "--loader-fault")) {
-        printf("=== RTMux Loader Fault Test ===\n\n[loader_fault]\n");
-        test_loader_fault();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--spawn-concurrent-arg-max")) {
-        test_spawn_concurrent_arg_max();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--spawn-heap-gate")) {
-        printf("=== RTMux Spawn Heap Gate Test ===\n\n[spawn_heap_gate]\n");
-        test_spawn_heap_gate();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--loader-einval-log")) {
-        test_spawn_loader_einval_log();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--sysfs-open-stress")) {
-        test_sysfs_open_stress();
-        return finish(1);
-    }
-    /* --proc-wait-stale N: the reap-then-read wait handle case, N times. */
-    if (argc == 3 && !strcmp(argv[1], "--proc-wait-stale")) {
-        for (int i = atoi(argv[2]); i > 0; i--)
-            test_proc_wait_handle_stale_after_reap();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--spawn-arg-max")) {
-        test_spawn_arg_max();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--spawn-actions")) {
-        test_spawn_actions();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--spawn-contract")) {
-        test_spawn_contract();
-        return finish(1);
-    }
-    /* --suite NAME: run one suite of test_suites[] alone, for a focused run. */
-    if (argc == 3 && !strcmp(argv[1], "--suite")) {
-        for (size_t s = 0; s < sizeof test_suites / sizeof test_suites[0]; s++) {
-            if (strcmp(argv[2], test_suites[s].name))
-                continue;
-            printf("[%s]\n", test_suites[s].name);
-            test_suites[s].run();
-            return finish(1);
-        }
-        fprintf(stderr, "syscall_testing: no suite named %s\n", argv[2]);
-        return EXIT_FAILURE;
-    }
-    if (argc == 2 && !strcmp(argv[1], "--runmask-inherit-move")) {
-        printf("[runmask_inherit_move]\n");
-        runmask_inherit_move();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--prio-busy-return")) {
-        printf("[loan_busy_return]\n");
-        loan_busy_return();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--prio-loan-context")) {
-        printf("[loan_settle_context]\n");
-        (void) loan_settle_context();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--sched-set-error-migrate")) {
-        printf("[sched_set_error_while_migrating]\n");
-        if (sched_set_error_while_migrating() == TC_EXIT_SKIP)
-            test_skip("sched_set_error_while_migrating", "needs fault injection and two harts");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--condvar-reacquire-alloc-failure")) {
-        printf("[condvar_reacquire_alloc_failure]\n");
-        if (condvar_reacquire_alloc_failure() == TC_EXIT_SKIP)
-            test_skip("condvar_reacquire_alloc_failure", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--rlimit-kill-stall")) {
-        printf("[rlimit_kill_stall]\n");
-        test_rlimit_cpu_kill_stall();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--cputime")) {
-        printf("[cputime]\n");
-        test_cputime();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--sync-path-cost")) {
-        sync_path_cost();
-        return finish(1);
-    }
-    if (argc == 3 && !strcmp(argv[1], "--named-sem-timedwait")) {
-        printf("[named_sem_timedwait]\n");
-        named_sem_timedwait_loop(atoi(argv[2]));
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--mutex-owner-death")) {
-        test_mutex_owner_death();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--mutex-waiting-republish")) {
-        printf("[mutex_waiting_republish]\n");
-        if (mutex_waiting_republish() == TC_EXIT_SKIP)
-            test_skip("mutex_waiting_republish", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--cancel-before-block")) {
-        test_cancel_before_block();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--block-kill-cancel")) {
-        test_block_kill_cancel();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--k65-windows")) {
-        if (k65_windows() == TC_EXIT_SKIP)
-            test_skip("k65 windows", "four harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--boot-tick-catch-up")) { /* opt-in */
-        printf("[boot_tick_catch_up]\n");
-        (void) boot_tick_catch_up(); /* says why it skips */
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--dispatch-window")) {
-        if (dispatch_window() == TC_EXIT_SKIP)
-            test_skip("dispatch window", "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--dup-reopen")) {
-        if (dup_reopen() == TC_EXIT_SKIP)
-            test_skip("dup reopen", "roottask debug windows (CONFIG_DEBUG_INJECT) "
-                                    "required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--loader-exit-twice")) {
-        if (loader_exit_twice() == TC_EXIT_SKIP)
-            test_skip("loader exit twice", "roottask debug windows (CONFIG_DEBUG_INJECT) "
-                                           "required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--block-request-race")) {
-        if (block_request_race() == TC_EXIT_SKIP)
-            test_skip("block request race",
-                      "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--mutex-handoff-loan")) {
-        printf("[mutex_handoff_loan]\n");
-        if (mutex_handoff_loan() == TC_EXIT_SKIP)
-            test_skip("mutex_handoff_loan", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--mutex-waiting-withdrawn")) {
-        printf("[mutex_waiting_withdrawn]\n");
-        if (mutex_waiting_withdrawn() == TC_EXIT_SKIP)
-            test_skip("mutex_waiting_withdrawn", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--intr-before-switch")) {
-        intr_pending_case("intr-before-switch", "before its timer expires");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--intr-after-select")) {
-        struct intr_spin spin = {0};
-        pthread_t spinner;
-        int seen;
-
-        if (sysconf(_SC_NPROCESSORS_ONLN) < 2 || test_pin_mask(2U) != 0) {
-            test_skip("intr-after-select", "needs a second hart to pin to");
-            return finish(1);
-        }
-
-        /* Alone on its hart the waiter usually finds no thread to run; one
-         * stolen from another hart is as good.
-         */
-        intr_pending_case("intr-after-select", "after the selection");
-        seen = inject_run("intr-select-seen", NULL, NULL);
-        check(seen == 11 || seen == 12, "interrupt was posted after the selection",
-              "injection point not reached");
-
-        /* A sibling that has run on this hart is on its run list when the
-         * waiter blocks: a thread has been chosen when the interrupt arrives,
-         * and has to go back on the list.
-         */
-        if (pthread_create(&spinner, NULL, intr_spinner, &spin) == 0) {
-            for (int i = 0; i < 3000 && !atomic_load(&spin.turns); i++)
-                sleep_ms(1);
-            intr_pending_case("intr-after-select", "after a thread was chosen");
-            char tid[16];
-
-            snprintf(tid, sizeof tid, "%d", (int) spinner);
-            seen = inject_run("intr-select-seen", tid, NULL);
-            check(atomic_load(&spin.pinned) == 1 && seen == 13,
-                  "the sibling had been chosen when the interrupt was posted",
-                  "sibling not pinned, not the one chosen, or injection not reached");
-            atomic_store(&spin.stop, 1);
-            for (int i = 0; i < 300 && !atomic_load(&spin.done); i++)
-                sleep_ms(10);
-            check(atomic_load(&spin.done) == 1,
-                  "thread chosen and put back still runs", "sibling lost");
-            if (atomic_load(&spin.done))
-                (void) pthread_join(spinner, NULL);
-        } else {
-            test_fail("intr-after-select fixture", "pthread_create");
-        }
-        (void) test_pin_mask(~0U);
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--sync-kill-handoff")) {
-        if (sync_kill_handoff() == TC_EXIT_SKIP)
-            test_skip("sync kill handoff", "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--wait-rewait")) {
-        printf("[wait_rewait]\n");
-        if (wait_rewait() == TC_EXIT_SKIP)
-            test_skip("wait_rewait", "two harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--wake-kind")) {
-        printf("[wake_kind]\n");
-        if (wake_kind_claim() == TC_EXIT_SKIP)
-            test_skip("wake_kind", "fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--timer-fire-stale")) {
-        printf("[timer_fire_stale]\n");
-        if (timer_fire_stale() == TC_EXIT_SKIP)
-            test_skip("timer_fire_stale",
-                      "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--debug-edges")) {
-        printf("[debug_edges]\n");
-        if (debug_edges() == TC_EXIT_SKIP)
-            test_skip("debug_edges", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--stop-continue-window")) {
-        printf("[stop_continue_window]\n");
-        if (stop_continue_window() == TC_EXIT_SKIP)
-            test_skip("stop_continue_window", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--timer-settime-window")) {
-        printf("[timer_settime_window]\n");
-        if (timer_settime_window() == TC_EXIT_SKIP)
-            test_skip("timer_settime_window", "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--exit-heir-window")) {
-        printf("[exit_heir_window]\n");
-        if (exit_heir_window() == TC_EXIT_SKIP)
-            test_skip("exit_heir_window", "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--exit-flag-window")) {
-        printf("[exit_flag_window]\n");
-        if (exit_flag_window() == TC_EXIT_SKIP)
-            test_skip("exit_flag_window", "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--client-gone")) {
-        printf("[client_gone]\n");
-        if (client_gone() == TC_EXIT_SKIP)
-            test_skip("client_gone", "fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--remote-pin")) {
-        printf("[remote_pin]\n");
-        if (remote_pin_window() == TC_EXIT_SKIP)
-            test_skip("remote_pin", "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--attach-races")) {
-        printf("[attach_races]\n");
-        if (attach_races() == TC_EXIT_SKIP)
-            test_skip("attach_races",
-                      "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--attach-souls")) {
-        printf("[attach_souls]\n");
-        if (attach_souls() == TC_EXIT_SKIP)
-            test_skip("attach_souls", "fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--cred-alloc-failure")) {
-        printf("[cred_alloc_failure]\n");
-        if (cred_alloc_failure() == TC_EXIT_SKIP)
-            test_skip("cred_alloc_failure", "root and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--keydata-cap")) {
-        printf("[keydata_cap]\n");
-        test_keydata_cap_holder();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--conn-teardown-window")) {
-        printf("[conn_teardown_window]\n");
-        if (conn_teardown_window() == TC_EXIT_SKIP)
-            test_skip("conn_teardown_window", "two harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--event-window")) {
-        printf("[event_window]\n");
-        if (event_window() == TC_EXIT_SKIP)
-            test_skip("event_window", "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--detach-window")) {
-        printf("[detach_window]\n");
-        if (detach_window() == TC_EXIT_SKIP)
-            test_skip("detach_window", "two harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--timer-exit-scan")) {
-        timer_exit_scan();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--exit-counted-window")) {
-        printf("[exit_counted_window]\n");
-        if (exit_counted_window() == TC_EXIT_SKIP)
-            test_skip("exit_counted_window", "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--create-window")) {
-        printf("[create_window]\n");
-        if (create_window() == TC_EXIT_SKIP)
-            test_skip("create_window", "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--exit-func-window")) {
-        printf("[exit_func_window]\n");
-        if (exit_func_window() == TC_EXIT_SKIP)
-            test_skip("exit_func_window", "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--timer-target-lifecycle")) {
-        test_timer_target_lifecycle();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--timer-destroy-window")) {
-        printf("[timer_destroy_window]\n");
-        if (timer_destroy_window() == TC_EXIT_SKIP)
-            test_skip("timer_destroy_window", "three harts and fault injection required");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--condvar-interrupt-stale")) {
-        printf("[condvar_interrupt_stale]\n");
-        if (condvar_interrupt_stale() == TC_EXIT_SKIP)
-            test_skip("condvar_interrupt_stale", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--ioserv-lost-reply-unblock")) {
-        printf("[ioserv_lost_reply_unblock]\n");
-        if (test_ioserv_lost_reply_unblock() == TC_EXIT_SKIP)
-            test_skip("ioserv_lost_reply_unblock", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--ioserv-lost-reply")) {
-        printf("[ioserv_lost_reply]\n");
-        test_ioserv_lost_reply_binding();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--ns-open-deferral")) {
-        printf("[ns_open_deferral]\n");
-        if (ns_open_deferral() == TC_EXIT_SKIP)
-            test_skip("ns_open_deferral", "fault injection unavailable");
-        printf("[ns_stat_unlink]\n");
-        if (ns_stat_unlink() == TC_EXIT_SKIP)
-            test_skip("ns_stat_unlink", "fault injection unavailable");
-        printf("[ns_open_detach]\n");
-        if (ns_open_detach() == TC_EXIT_SKIP)
-            test_skip("ns_open_detach", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--nanosleep-1ns-storm-hog")) {
-        printf("[nanosleep_1ns_storm_hog]\n");
-        test_nanosleep_1ns_storm_hog();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--nanosleep-1ns-storm")) {
-        printf("[nanosleep_1ns_storm]\n");
-        test_nanosleep_1ns_storm();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--anon-map-failure")) {
-        printf("[anon_map_failure]\n");
-        if (anon_map_failure() == TC_EXIT_SKIP)
-            test_skip("anon_map_failure", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--fresh-privatizations")) {
-        fresh_privatizations();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--cow-privatize-failure")) {
-        printf("[cow_privatize_failure]\n");
-        if (cow_privatize_failure() == TC_EXIT_SKIP)
-            test_skip("cow_privatize_failure", "fault injection unavailable");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--msync-failed-write")) {
-        printf("[msync_failed_write]\n");
-        test_msync_failed_write();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--pte-partial-map")) {
-        printf("[pte_partial_map]\n");
-        if (pte_partial_map() == TC_EXIT_SKIP)
-            test_skip("pte_partial_map", "fault injection unavailable");
-        return finish(1);
-    }
-    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--pte-privatize-child"))
-        return pte_privatize_child(argc == 3 ? argv[2] : NULL);
-    if (argc == 2 && !strcmp(argv[1], "--pte-split-child"))
-        return pte_split_child();
-    if (argc == 2 && !strcmp(argv[1], "--pte-bad-child"))
-        return pte_bad_child(false);
-    if (argc == 2 && !strcmp(argv[1], "--pte-bad-child-lead"))
-        return pte_bad_child(true);
-    if (argc == 2 && !strcmp(argv[1], "--shm-past-end")) {
-        printf("[shm_past_end]\n");
-        test_shm_past_end();
-        return finish(1);
-    }
-    if (argc == 3 && !strcmp(argv[1], "--shm-past-end-child"))
-        return shm_past_end_child(argv[2]);
-    if (argc == 2 && !strcmp(argv[1], "--write-undo-touch"))
-        return test_write_undo_touch();
-    if (argc == 2 && !strcmp(argv[1], "--write-undo")) {
-        printf("[write_undo]\n");
-        test_failed_shared_map();
-        if (test_write_undo() == TC_EXIT_SKIP)
-            test_skip("write_undo", "no write window in this roottask");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--file-offset")) {
-        printf("[file_offset]\n");
-        if (test_file_offset() == TC_EXIT_SKIP)
-            test_skip("file_offset", "no file offset window in this roottask");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--sticky-cleaner-window")) {
-        printf("[sticky_cleaner_window]\n");
-        if (test_sticky_cleaner_window() == TC_EXIT_SKIP)
-            test_skip("sticky_cleaner_window", "no cleaner window in this roottask");
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--memcap-contend")) {
-        printf("[memcap_contend]\n");
-        test_memcap_contend();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--sticky-reload")) {
-        printf("[sticky_reload]\n");
-        test_sticky_reload();
-        return finish(1);
-    }
-    if (argc == 3 && !strcmp(argv[1], "--msync-fail-child"))
-        return msync_fail_child(argv[2]);
-    if (argc == 3 && !strcmp(argv[1], "--sticky-reload-child"))
-        return sticky_reload_child(argv[2]);
-    int role = tty_owner_role(argc, argv);
-    if (role >= 0)
-        return role;
-    if (argc == 2 && !strcmp(argv[1], "--pgrp-tty-other"))
-        return pgrp_tty_other();
-    if (argc == 2 && !strcmp(argv[1], "--pgrp-tty-leave"))
-        return pgrp_tty_leave();
-    if (argc == 2 && !strcmp(argv[1], "--pgrp-debug-access"))
-        return pgrp_debug_access();
-    if (argc == 2 && !strcmp(argv[1], "--pgrp-races")) {
-        printf("[pgrp_races]\n");
-        if (pgrp_races() == TC_EXIT_SKIP)
-            test_skip("pgrp_races", "debug window unavailable");
-        return finish(1);
-    }
-    if (argc == 3 && !strcmp(argv[1], "--exec-child"))
-        return exec_swap_child(argv[2]);
-    if (argc == 3 && !strcmp(argv[1], "--xsig-child"))
-        return exec_signal_child(argv[2]);
-    if (argc == 3 && !strcmp(argv[1], "--xsig-chain"))
-        return exec_signal_chain(argv[2]);
-    if (argc == 3 && !strcmp(argv[1], "--xsig-loop"))
-        return exec_signal_loop(argv[2]);
-    if (argc == 3 && !strcmp(argv[1], "--exec-chain"))
-        return exec_swap_chain(argv[2]);
-    if (argc == 3 && !strcmp(argv[1], "--exec-report"))
-        return exec_swap_report(argv[2]);
-    if (argc == 2 && !strcmp(argv[1], "--pgrp-exec-hold"))
-        return pgrp_exec_hold();
-    if (argc == 2 && !strcmp(argv[1], "--pgrp-tty-bind"))
-        return pgrp_tty_child(0);
-    if (argc == 2 && !strcmp(argv[1], "--pgrp-tty-race"))
-        return pgrp_tty_child(1);
-    if (argc == 3 && !strcmp(argv[1], "--serial-unblock-child"))
-        return serial_unblock_child(!strcmp(argv[2], "announce"));
-    if (argc == 2 && !strcmp(argv[1], "--ttyname")) {
-        char *name = ttyname(STDIN_FILENO);
-        if (name)
-            puts(name);
-        return name ? 0 : 1;
-    }
-    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--device-identity")) {
-        test_device_identity(argc == 3 ? argv[2] : NULL);
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--console-poll")) {
-        printf("=== RTMux Console Poll Test ===\n\n");
-        test_console_poll();
-        test_tty_session("/dev/text", console_inject);
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--signal-priority")) {
-        test_sigthread_prio_stable();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--serial-priority-spinner"))
-        return serial_priority_spinner();
-    if (argc == 2 && !strcmp(argv[1], "--serial-unblock")) {
-        printf("=== RTMux Serial Unblock Test ===\n\n");
-        test_serial_unblock();
-        test_serial_poll();
-        test_tty_session("/dev/ser1", serial_inject);
-        return finish(1);
-    }
-    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--spawn-storm")) {
-        /* Optional count of idle processes kept alive across the storm. */
-        char *end = NULL;
-        unsigned long residents = 0;
-
-        if (argc == 3) {
-            errno = 0;
-            residents = strtoul(argv[2], &end, 10);
-            if (!isdigit((unsigned char) argv[2][0]) || *end || errno ||
-                (unsigned) residents != residents) {
-                printf("--spawn-storm: bad resident count '%s'\n", argv[2]);
-                return EXIT_FAILURE;
-            }
-        }
-        printf("=== RTMux Concurrent Spawn Storm ===\n\n[spawn-storm]\n");
-        test_spawn_storm((unsigned) residents);
-        return finish(1);
-    }
-    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--spawn-ocb-storm")) {
-        /* Optional lap count of spawn_concurrent, 6 by default. */
-        char *end = NULL;
-        unsigned long laps = 6;
-
-        if (argc == 3) {
-            errno = 0;
-            laps = strtoul(argv[2], &end, 10);
-            if (!isdigit((unsigned char) argv[2][0]) || *end || errno || !laps ||
-                laps > 1000) {
-                printf("--spawn-ocb-storm: bad lap count '%s'\n", argv[2]);
-                return EXIT_FAILURE;
-            }
-        }
-        printf("=== RTMux cpiofs OCB Spawn Storm ===\n\n[spawn-ocb-storm]\n");
-        test_spawn_ocb_storm((unsigned) laps);
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--trace-negative")) {
-        printf("=== RTMux Trace Negative Test ===\n\n[trace-negative]\n");
-        test_trace_negative();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--resv-fill")) {
-        printf("=== RTMux Reserved Memory Fill ===\n\n[fdt-reserved-memory]\n");
-        return resv_fill();
-    }
-    if (argc == 2 && !strcmp(argv[1], "--fault-recovery")) {
-        printf("=== RTMux Fault Recovery Test ===\n\n");
-        printf("[fault-recovery]\n");
-        test_fault_recovery_subset();
-        return finish(0);
-    }
-    if (argc == 3 && !strcmp(argv[1], "--loader-execvp-child"))
-        return loader_execvp_child(argv[2]);
-    if (argc == 3 && !strcmp(argv[1], "--env-cases"))
-        return env_cases_child(atoi(argv[2]));
-    if (argc == 3 && !strcmp(argv[1], "--env-expect"))
-        return env_expect_child(argv[2]);
-    if (argc == 2 && !strcmp(argv[1], "--orphan-exit-mid"))
-        return orphan_exit_mid();
-    if (argc == 3 && !strcmp(argv[1], "--spawn-echo-child"))
-        return spawn_echo_child(argv[2]);
-    if (argc >= 2 && !strcmp(argv[1], "--spawn-bigargs-child"))
-        return spawn_bigargs_child(argc, argv);
-    if (argc == 2 && !strcmp(argv[1], "--spawn-full-fd-child"))
-        return spawn_full_fd_child();
-    if (argc == 2 && !strcmp(argv[1], "--loader-negative")) {
-        printf("=== RTMux Loader Negative Test ===\n\n");
-        printf("[loader-negative]\n");
-        test_loader_negative_subset();
-        return finish(0);
-    }
-    if (argc == 3 && !strcmp(argv[1], "--connect-gated")) {
-        /* Child fixture for test_capgate: a fresh process holding no gating cap
-         * must be refused a name-only connect to a gated global channel.
-         */
-        return capgate_child_connect(argv[2]);
-    }
-    if (argc == 5 && !strcmp(argv[1], "--capgate-holder")) {
-        /* Child fixture for test_capgate: holds a delegated gating cap and
-         * checks it is revoked when the parent destroys the channel.
-         */
-        return capgate_child_holder(argv[2], argv[3], argv[4]);
-    }
-    if (argc == 6 && !strcmp(argv[1], "--capgate-record")) {
-        /* Child fixture for test_capgate: one holder of a gating cap handed to
-         * many processes; see test_capgate_holder_record.
-         */
-        return capgate_child_record(argv[2], argv[3], argv[4], argv[5]);
-    }
-    if (argc >= 2 && !strcmp(argv[1], "--dup-attack"))
-        return capgate_child_dup_attack(argc, argv);
-    if (argc == 3 && !strcmp(argv[1], "--dup-replay-child"))
-        return capgate_child_dup_replay(argv[2]);
-    if (argc == 2 && !strcmp(argv[1], "--keydata-cap-child"))
-        return capgate_child_keydata();
-    if (argc == 2 && !strcmp(argv[1], "--pa-sizes-cap-child"))
-        return capgate_child_pa_sizes();
-    if (argc == 2 && !strcmp(argv[1], "--query-buffer-cap-child"))
-        return capgate_child_query_buffer();
-    if (argc == 3 && !strcmp(argv[1], "--debug-attach-cap-child"))
-        return capgate_child_debug_attach(argv[2]);
-    if (argc == 2 && !strcmp(argv[1], "--flag-table-cap-child"))
-        return capgate_child_flag_table();
-    if (argc == 2 && !strcmp(argv[1], "--cond-pi-cycle")) {
-        test_cond_reacquire_cycle();
-        return finish(0);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--cond-above-ceiling")) {
-        test_cond_reacquire_above_ceiling();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--pi-owner-loans")) {
-        test_pi_owned_turnstiles();
-        return finish(0);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--pi-cycle")) {
-        test_pi_two_mutex_cycle_detects_deadlock();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--pi-large-pid"))
-        return sync_pi_large_pid_child();
-    if (argc == 2 && !strcmp(argv[1], "--proc-cap-child")) {
-        /* Child fixture for test_proc_cap_spawn: a plain child that exits, so
-         * the parent can check it received a process cap in the spawn reply.
-         */
-        return EXIT_SUCCESS;
-    }
-    if (argc == 2 && !strcmp(argv[1], "--proc-cap-hold")) {
-        /* Child fixture for test_proc_cap_thread_authorized: stay alive on a
-         * named semaphore so the parent has a live target to authorize a
-         * cross-process thread create against, then exit when released.
-         */
-        sem_t *ready = sem_open("/proccap-ready", 0);
-        sem_t *release = sem_open("/proccap-release", 0);
-        if (ready == SEM_FAILED || release == SEM_FAILED)
-            return EXIT_FAILURE;
-        sem_post(ready);
-        sem_wait(release);
-        sem_close(ready);
-        sem_close(release);
-        return EXIT_SUCCESS;
-    }
-    if (argc == 3 && !strcmp(argv[1], "--expect-fd-closed")) {
-        struct _server_info info;
-        int fd = atoi(argv[2]);
-
-        return connect_server_info(0, (uint64_t) fd, &info) == fd
-                   ? EXIT_FAILURE
-                   : EXIT_SUCCESS;
-    }
-    if (argc == 3 && !strcmp(argv[1], "--expect-fd-readable")) {
-        char byte;
-        int fd = atoi(argv[2]);
-
-        return read(fd, &byte, 1) == 1 ? EXIT_SUCCESS : EXIT_FAILURE;
-    }
-    if (argc == 4 && !strcmp(argv[1], "--expect-fd-readable-closed")) {
-        struct _server_info info;
-        char byte;
-        int rfd = atoi(argv[2]);
-        int cfd = atoi(argv[3]);
-
-        return read(rfd, &byte, 1) == 1 &&
-                       connect_server_info(0, (uint64_t) cfd, &info) != cfd
-                   ? EXIT_SUCCESS
-                   : EXIT_FAILURE;
-    }
-    if (argc == 4 && !strcmp(argv[1], "--expect-inherited-atfd")) {
-        struct stat st;
-        int dfd = atoi(argv[2]);
-        const char *name = argv[3];
-        int fd;
-
-        if (fstatat(dfd, name, &st, 0) != 0)
-            return EXIT_FAILURE;
-        if (faccessat(dfd, name, F_OK, 0) != 0)
-            return EXIT_FAILURE;
-        fd = openat(dfd, name, O_RDONLY);
-        if (fd == -1)
-            return EXIT_FAILURE;
-        return close(fd) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-    }
-    if (argc == 4 && !strcmp(argv[1], "--selftest-inherited-atfd")) {
-        char fdarg[16];
-        char *child_argv[] = {
-            "syscall_testing",
-            "--expect-inherited-atfd",
-            fdarg,
-            argv[3],
-            NULL,
-        };
-        pid_t pid;
-        int status;
-        int dfd;
-        int rc;
-
-        dfd = open(argv[2], O_RDONLY);
-        if (dfd == -1)
-            return EXIT_FAILURE;
-        (void) snprintf(fdarg, sizeof fdarg, "%d", dfd);
-        rc = posix_spawn(&pid, "/bin/syscall_testing", NULL, NULL, child_argv,
-                         NULL);
-        if (rc != EOK) {
-            (void) close(dfd);
-            return EXIT_FAILURE;
-        }
-        rc = waitpid(pid, &status, 0) == pid && WIFEXITED(status)
-                 ? WEXITSTATUS(status)
-                 : EXIT_FAILURE;
-        (void) close(dfd);
-        return rc;
-    }
-    if (argc == 4 && !strcmp(argv[1], "--send-forged-pid")) {
-        pid_t claimed = (pid_t) atoi(argv[3]);
-        int reply = -1;
-        int fd = name_open(argv[2], 0);
-
-        if (fd == -1)
-            return EXIT_FAILURE;
-        if (msg_send(fd, &claimed, sizeof(claimed), &reply, sizeof(reply)) ==
-            -1) {
-            (void) name_close(fd);
-            return EXIT_FAILURE;
-        }
-        (void) name_close(fd);
-        return reply == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-    }
-    if (argc == 2 && !strcmp(argv[1], "--fault-sigsegv")) {
-        uintptr_t addr = fault_addr_seed;
-        volatile uint32_t *bad = (volatile uint32_t *) addr;
-
-        *bad = 0x51525354U;
-        return EXIT_FAILURE;
-    }
-    if ((argc == 2 || (argc == 3 && !strcmp(argv[2], "--quiet"))) &&
-        (!strcmp(argv[1], "--fault-main-stack-overflow") ||
-         !strcmp(argv[1], "--fault-worker-stack-overflow")))
-        return stack_guard_child(!strcmp(argv[1], "--fault-worker-stack-overflow"), argc == 3);
-    if (argc == 2 && !strcmp(argv[1], "--fault-abort"))
-        abort(); /* the default disposition: the parent must see SIGABRT */
-    if (argc == 2 && !strcmp(argv[1], "--fault-illegal")) {
-        __asm__ volatile(".4byte 0"); /* all-zero is a reserved, illegal encoding */
-        return EXIT_FAILURE;
-    }
-    if (argc == 3 && !strcmp(argv[1], "--crash-storm") && atoi(argv[2]) > 0)
-        return crash_storm(atoi(argv[2]));
-    if (argc == 2 && !strcmp(argv[1], "--rt-abuse"))
-        return rt_abuse(0);
-    if (argc == 3 && !strcmp(argv[1], "--rt-abuse") && !strcmp(argv[2], "--host-audit"))
-        return rt_abuse(1);
-    if (argc == 2 && !strcmp(argv[1], "--rt-abuse-hog"))
-        return rt_abuse_hog();
-    if (argc == 2 && !strcmp(argv[1], "--rt-abuse-critical"))
-        return rt_abuse_critical();
-    if (argc == 2 && !strcmp(argv[1], "--soak-critical"))
-        return soak_critical();
-    if (argc == 2 && !strcmp(argv[1], "--soak-stale-census"))
-        return soak_census_fixture(1) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-    if (argc == 5 && !strcmp(argv[1], "--rt-abuse-server"))
-        return rt_abuse_server(argv[2], argv[3], argv[4]);
-    if (argc == 2 && (!strcmp(argv[1], "--fault-mprotect-ro") ||
-                      !strcmp(argv[1], "--mprotect-ro-readable"))) {
-        /* Two halves of the page-isolation proof dev-nvme relies on to make its
-         * DMA completion queues host-read-only once filled. Both map a page
-         * writable with the driver's flags, fill it, and flip it read-only.
-         *
-         * --mprotect-ro-readable is the positive control: it then reads the
-         * page back and exits 0, proving the map, the fill write, the mprotect,
-         * and the post-flip read all succeed. The parent requires a clean exit.
-         *
-         * --fault-mprotect-ro is the negative case: it writes the read-only
-         * page, which must fault. Because the positive control proves every
-         * step up to the final write succeeds, a SIGSEGV here is attributable
-         * to that write and not to an earlier faulting step. A clean exit here
-         * (40 mprotect failed, 41 map failed, 43 write not rejected) is a
-         * failure.
-         */
-        int expect_fault = !strcmp(argv[1], "--fault-mprotect-ro");
-        volatile uint32_t *p =
-            mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_NOCACHE,
-                 MAP_ANON | MAP_SHARED, NOFD, 0);
-        if (p == MAP_FAILED)
-            _exit(41);
-        p[0] = 0x9e3779b9U;
-        if (mprotect((void *) p, 4096, PROT_READ | PROT_NOCACHE) == -1)
-            _exit(40);
-        if (!expect_fault)
-            _exit(p[0] == 0x9e3779b9U ? 0 : 42);
-        p[0] = 0xdeadbeefU; /* read-only now: this store must fault */
-        _exit(43);
-    }
-    if (argc == 3 && !strcmp(argv[1], "--exit-code")) {
-        /* _exit terminates immediately with the exact status, bypassing the
-         * stdio flush and atexit handlers that exit() would run.
-         */
-        _exit(atoi(argv[2]));
-    }
-    if (argc >= 3 && !strcmp(argv[1], "--expect-cwd")) {
-        /* argv[2] is the expected cwd; any further arguments are descriptors
-         * the file actions must have left open.
-         */
-        char cwd[PATH_MAX + 1];
-        struct stat st;
-
-        if (!getcwd(cwd, sizeof cwd) || strcmp(cwd, argv[2]) != 0)
-            return 2;
-        for (int i = 3; i < argc; i++) {
-            if (fstat(atoi(argv[i]), &st) != 0)
-                return 3;
-        }
-        return EXIT_SUCCESS;
-    }
-    if (argc == 2 && !strcmp(argv[1], "--expect-setsid")) {
-        int fd;
-
-        if (getsid(0) != getpid() || getpgrp() != getpid())
-            return 2;
-        /* The parent stayed in the old session, which getsid refuses. */
-        errno = 0;
-        if (getsid(getppid()) != -1 || errno != EPERM)
-            return 5;
-        /* /dev/tty opens only for a session with a controlling terminal. */
-        fd = open("/dev/tty", O_RDWR);
-        if (fd != -1) {
-            (void) close(fd);
-            return 3;
-        }
-        return errno == ENXIO ? EXIT_SUCCESS : 4;
-    }
-    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--session-probe")) {
-        /* Report this process's view of its session and group, after joining
-         * the group argv[2] if given and otherwise leading its own (setpgid),
-         * on one line; then stay alive until stdin reaches EOF, so that the
-         * parent can probe it.
-         */
-        char line[128], c;
-        pid_t sid = getsid(0), pg0 = getpgrp();
-        int rc, err, n;
-
-        errno = 0;
-        rc = setpgid(0, argc == 3 ? (pid_t) atoi(argv[2]) : 0);
-        err = rc == 0 ? 0 : errno;
-        n = snprintf(line, sizeof line, "sid=%d pg0=%d rc=%d err=%d pg1=%d\n",
-                     (int) sid, (int) pg0, rc, err, (int) getpgrp());
-        if (n < 0 || write(STDOUT_FILENO, line, (size_t) n) != n)
-            return 2;
-        while (read(STDIN_FILENO, &c, 1) == 1)
-            ;
-        return EXIT_SUCCESS;
-    }
-    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--loader-share-child"))
-        return loader_share_child(argc == 3 ? strtoul(argv[2], NULL, 0) : 0);
-    if (argc == 3 && !strcmp(argv[1], "--loader-hold-child"))
-        return loader_hold_child(atoi(argv[2]));
-    if (argc == 2 && !strcmp(argv[1], "--loader-context-hold")) {
-        printf("[loader_context_hold]\n");
-        test_loader_context_hold();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--loader-share-gate")) {
-        printf("[loader_share_gate]\n");
-        test_loader_share_gate();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--loader-context-share")) {
-        printf("[loader_context_share]\n");
-        test_loader_context_share();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--getsid-hold")) {
-        /* Say it is running, then stay alive until stdin reaches EOF. */
-        char c;
-
-        if (write(STDOUT_FILENO, "r", 1) != 1)
-            return 2;
-        while (read(STDIN_FILENO, &c, 1) == 1)
-            ;
-        return EXIT_SUCCESS;
-    }
-    if (argc == 2 && !strcmp(argv[1], "--expect-resetids")) {
-        return getuid() == geteuid() && getgid() == getegid() ? EXIT_SUCCESS
-                                                              : EXIT_FAILURE;
-    }
-    if (argc == 3 && !strcmp(argv[1], "--flock-hold")) {
-        /* Acquire a write lock on bytes [0,100) of argv[2], then block on a
-         * named semaphore (reliable, unlike a timed sleep in a spawned child)
-         * until the parent has probed the conflict and posts the release, then
-         * exit (dropping the lock). "/flock-locked" tells the parent we hold
-         * it; "/flock-release" is the parent's go-ahead.
-         */
-        struct flock fl = {.l_type = F_WRLCK,
-                           .l_whence = SEEK_SET,
-                           .l_start = 0,
-                           .l_len = 100};
-        sem_t *locked = sem_open("/flock-locked", O_CREAT, 0600, 0);
-        sem_t *release = sem_open("/flock-release", O_CREAT, 0600, 0);
-        int fd = open(argv[2], O_RDWR);
-
-        if (fd == -1 || locked == SEM_FAILED || release == SEM_FAILED)
-            _exit(2);
-        if (fcntl(fd, F_SETLK, &fl) != 0)
-            _exit(3);
-        (void) sem_post(locked);
-        while (sem_wait(release) == -1 && errno == EINTR)
-            ;
-        _exit(0);
-    }
-    if (argc == 3 && !strcmp(argv[1], "--flock-setlkw-wait")) {
-        /* Block in F_SETLKW on bytes [0,100) of argv[2] until the holder drops
-         * it, then post "/flock-acquired" and exit. Proves the server blocks
-         * the request (rather than failing it) and later wakes and grants it.
-         */
-        struct flock fl = {.l_type = F_WRLCK,
-                           .l_whence = SEEK_SET,
-                           .l_start = 0,
-                           .l_len = 100};
-        sem_t *acquired = sem_open("/flock-acquired", O_CREAT, 0600, 0);
-        int fd = open(argv[2], O_RDWR);
-
-        if (fd == -1 || acquired == SEM_FAILED)
-            _exit(2);
-        if (fcntl(fd, F_SETLKW, &fl) != 0)
-            _exit(3);
-        (void) sem_post(acquired);
-        _exit(0);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--munmap-stale-read")) {
-        enum { MAP_LEN = 4096 };
-        volatile unsigned char *p;
-        int fd = open("/dev/zero", O_RDONLY);
-
-        if (fd == -1)
-            return EXIT_FAILURE;
-        p = mmap(NULL, MAP_LEN, PROT_READ, MAP_SHARED, fd, 0);
-        (void) close(fd);
-        if (p == MAP_FAILED)
-            return EXIT_FAILURE;
-        if (munmap((void *) p, MAP_LEN) == -1)
-            return EXIT_FAILURE;
-        (void) p[0];
-        return EXIT_FAILURE;
-    }
-    if (argc == 2 && !strcmp(argv[1], "--nthr-limit"))
-        return posix_nthr_limit_child();
-    if (argc == 4 && !strcmp(argv[1], "--pshared-count")) {
-        long n = atol(argv[3]);
-        int fd = shm_open(argv[2], O_RDWR, 0600);
-        struct pshared_region *r;
-
-        if (fd == -1)
-            return EXIT_FAILURE;
-        r = mmap(NULL, sizeof *r, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        (void) close(fd);
-        if (r == MAP_FAILED)
-            return EXIT_FAILURE;
-        for (long i = 0; i < n; i++) {
-            if (pthread_mutex_lock(&r->mtx) != 0) {
-                (void) munmap(r, sizeof *r);
-                return EXIT_FAILURE;
-            }
-            r->counter++;
-            (void) pthread_mutex_unlock(&r->mtx);
-        }
-        (void) munmap(r, sizeof *r);
-        return EXIT_SUCCESS;
-    }
-    if (argc == 3 && (!strcmp(argv[1], "--robust-hold") ||
-                      !strcmp(argv[1], "--robust-exit") ||
-                      !strcmp(argv[1], "--robust-wait"))) {
-        /* Lock the robust mutex in shm argv[2] and die holding it:
-         * --robust-exit sets state to 1 and exits at once, --robust-hold waits
-         * for the parent's SIGKILL (or gives up after 3 s), and --robust-wait
-         * takes the lock whether or not the previous owner died (the parent
-         * holds it, so this blocks) and exits.
-         */
-        int fd = shm_open(argv[2], O_RDWR, 0600);
-        struct pshared_region *r;
-        struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000};
-        int lrc;
-
-        if (fd == -1)
-            _exit(2);
-        r = mmap(NULL, sizeof *r, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        (void) close(fd);
-        if (r == MAP_FAILED)
-            _exit(3);
-        lrc = pthread_mutex_lock(&r->mtx);
-        if (lrc != EOK && lrc != EOWNERDEAD)
-            _exit(3);
-        if (!strcmp(argv[1], "--robust-wait"))
-            _exit(0);
-        r->state = 1;
-        if (!strcmp(argv[1], "--robust-hold")) {
-            for (int i = 0; i < 300; i++)
-                (void) nanosleep(&ts, NULL);
-        }
-        _exit(0);
-    }
-    if (argc == 3 && !strcmp(argv[1], "--pshared-cond-wait")) {
-        int fd = shm_open(argv[2], O_RDWR, 0600);
-        struct pshared_region *r;
-        struct timespec ts;
-        int rc = EXIT_FAILURE;
-
-        if (fd == -1)
-            return EXIT_FAILURE;
-        r = mmap(NULL, sizeof *r, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        (void) close(fd);
-        if (r == MAP_FAILED)
-            return EXIT_FAILURE;
-        if (clock_gettime(CLOCK_REALTIME, &ts) == 0 &&
-            pthread_mutex_lock(&r->mtx) == 0) {
-            ts.tv_sec += 5;
-            r->state = 1;
-            while (r->state == 1 &&
-                   pthread_cond_timedwait(&r->cv, &r->mtx, &ts) == 0)
-                ;
-            if (r->state == 2) {
-                r->state = 3;
-                rc = EXIT_SUCCESS;
-            }
-            (void) pthread_mutex_unlock(&r->mtx);
-        }
-        (void) munmap(r, sizeof *r);
-        return rc;
-    }
-    if (argc == 2 && !strcmp(argv[1], "--pte-kill-under-spawn")) {
-        /* a SIGKILL while roottask works for the victim */
-        printf("=== RTMux kill of a busy process ===\n\n[kill-busy]\n");
-        test_kill_busy();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--stuck-handler-child"))
-        return kill_stuck_handler_child();
-    if (argc == 2 && !strcmp(argv[1], "--exec-signal")) {
-        /* signals sent to a process that is exec'ing */
-        printf("=== RTMux signals across exec ===\n\n[exec-signal]\n");
-        test_exec_signal();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--busy-map-child"))
-        return kill_busy_child();
-    if (argc == 2 && !strcmp(argv[1], "--resolve-loop-child"))
-        return kill_resolve_child();
-    if (argc == 2 && !strcmp(argv[1], "--big-map-child"))
-        return kill_map_child();
-    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--slow-file-server"))
-        return kill_file_server(argv[2]);
-    if (argc == 2 && !strcmp(argv[1], "--file-map-child"))
-        return kill_file_map_child();
-    if (argc == 2 && !strcmp(argv[1], "--file-map-shared-child"))
-        return kill_file_map_shared_child();
-    if (argc == 3 && !strcmp(argv[1], "--map-exec-held"))
-        return kill_map_exec_held_child(argv[2]);
-    if (argc == 3 && !strcmp(argv[1], "--map-exec-probe"))
-        return kill_map_exec_probe_child(argv[2]);
-    if (argc == 2 && !strcmp(argv[1], "--slot-map-child"))
-        return kill_slot_map_child();
-    if (argc == 2 && !strcmp(argv[1], "--file-map-exec-child"))
-        return kill_file_map_exec_child();
-    if (argc == 2 && !strcmp(argv[1], "--exec-ack-child"))
-        return kill_exec_ack_child();
-    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--peer-map-child"))
-        return kill_peer_map_child(argv[2], argc == 4 ? argv[3] : NULL);
-    if (argc == 2 && !strcmp(argv[1], "--file-read-kill")) {
-        printf("[kill_during_held_file_read]\n");
-        test_kill_file_read_hold();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--map-kill")) {
-        printf("[kill_during_map]\n");
-        test_kill_map();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--thread-loop-child"))
-        return kill_thread_loop_child();
-    if (argc == 2 && !strcmp(argv[1], "--create-once-child"))
-        return kill_create_once_child();
-    if (argc == 2 && !strcmp(argv[1], "--version-child"))
-        return 0; /* a bare start of this binary, for the spawn timings */
-    if (argc == 2 && !strcmp(argv[1], "--spawn-exec-time")) {
-        printf("[spawn_exec_time]\n");
-        test_spawn_exec_time();
-        return 0; /* measurements only: nothing to pass or fail */
-    }
-    if (argc == 2 && !strcmp(argv[1], "--exec-abandon")) {
-        printf("[exec_abandon]\n");
-        test_exec_abandon();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--create-kill")) {
-        printf("[kill_during_thread_create]\n");
-        test_kill_create();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--create-kill-join")) {
-        printf("[kill_during_thread_create_join]\n");
-        test_kill_create_join();
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--gauges")) { /* opt-in: just the gauge regressions */
-        printf("=== RTMux gauge regressions ===\n\n[gauges]\n");
-        test_gauges();
-        return finish(1);
-    }
-    if (argc == 3 && !strcmp(argv[1], "--detach-race") && atoi(argv[2]) > 0) { /* opt-in */
-        printf("=== RTMux detach-race reproducer ===\n\n[gauges]\n");
-        test_detach_race_laps(atoi(argv[2]));
-        return finish(1);
-    }
-    if (argc == 2 && !strcmp(argv[1], "--orphan-send")) { /* opt-in reproducer, see leak.c */
-        printf("=== RTMux orphan-send reproducer ===\n\n[gauges]\n");
-        test_orphan_send_kill();
-        return finish(1);
-    }
-    if ((argc == 2 || (argc == 4 && !strcmp(argv[2], "--slow-reap"))) &&
-        !strcmp(argv[1], "--killspawn")) { /* opt-in: not in test_suites[] */
-        if (argc == 4) {
-            /* A hold the 100 ms check cannot see, or one the injection
-             * refuses (over 10 s), would not exercise the gate.
-             */
-            char *end;
-            unsigned long ms = strtoul(argv[3], &end, 10);
-
-            if (*argv[3] < '0' || *argv[3] > '9' || *end || ms <= 100 ||
-                ms > 10000) {
-                fprintf(stderr, "--slow-reap takes 101 to 10000 ms, not '%s'\n",
-                        argv[3]);
-                return 2;
-            }
-            killspawn_slow_reap_ms = (unsigned) ms;
-        }
-        printf("=== RTMux Leak Gate (killspawn) ===\n\n[leak]\n");
-        test_leak();
-        return finish(1);
-    }
-    if (argc >= 4 && !strcmp(argv[1], "--laps") && atoi(argv[2]) > 0)
-        /* The same binary: init runs the disk suite from /usr/bin. */
-        return run_mode_laps(strchr(argv[0], '/') ? argv[0] : "/bin/syscall_testing",
-                             atoi(argv[2]), argc - 3, argv + 3);
-    if (argc == 3 && !strcmp(argv[1], "--laps") && atoi(argv[2]) > 0) {
-        printf("=== RTMux Syscall Conformance Test Suite ===\n\n");
-        return run_laps(atoi(argv[2]), 0);
-    }
-    if (argc >= 2 && !strcmp(argv[1], "--soak")) {
-        long seconds = argc == 5 ? atol(argv[2]) : -1;
-        int laps = argc == 5 ? atoi(argv[3]) : -1, interval = argc == 5 ? atoi(argv[4]) : 0;
-
-        if (seconds >= 0 && laps >= 0 && interval > 0 && (seconds > 0 || laps > 0))
-            return soak(seconds, laps, interval);
-        /* Not the plain suite below: a soak with no bound would pass without
-         * running (init's rtmux.run=soak with neither bound set).
-         */
-        printf("soak: usage: --soak SECONDS LAPS INTERVAL, SECONDS or LAPS above 0, "
-               "INTERVAL above 0\n");
-        return EXIT_FAILURE;
-    }
-    if (argc == 4 && !strcmp(argv[1], "--soak-laps")) { /* the soak's workload (soak.c) */
-        printf("=== RTMux Syscall Conformance Test Suite ===\n\n");
-        return run_laps(atoi(argv[2]) > 0 ? atoi(argv[2]) : INT_MAX, atol(argv[3]));
-    }
-    if (argc == 2 && !strcmp(argv[1], "--native-file-io")) {
-        printf("=== RTMux Native File I/O Regression ===\n\n");
-        test_native_file_io();
-        return finish(1);
-    }
     printf("=== RTMux Syscall Conformance Test Suite ===\n\n");
 
     for (i = 0; i < sizeof test_suites / sizeof test_suites[0]; i++) {

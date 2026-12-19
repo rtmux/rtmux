@@ -49,115 +49,125 @@
     (RTMUX_FLG_PROC_COREDUMP | RTMUX_FLG_PROC_STOPPED | \
      RTMUX_FLG_PROC_CONTINUED)
 
-#ifdef CONFIG_INSTRUMENTATION
-#define RTMUX_PRIV_TRACE_HANDLER kext_trace
-#else
-#define RTMUX_PRIV_TRACE_HANDLER NULL
-#endif
-
-#ifdef CONFIG_DEBUG_INJECT
-#define RTMUX_PRIV_INJECT_HANDLER kext_debug_inject
-#else
-#define RTMUX_PRIV_INJECT_HANDLER NULL
-#endif
-
-/* Single source of truth for private-call IDs, required capability class, and
- * kernel-side handler. Consumers pass X(ID, CAP, HANDLER).
+/* The GATE column names the Kconfig option a handler is built under:
+ * RTMUX_PRIV_IF_<GATE>(handler) is the handler when it is built and NULL when
+ * not, which leaves the sub-ID unbound (ENOSYS).
  */
-#define RTMUX_PRIV_CALL_LIST(X)                                        \
-    X(SHUTDOWN, SYSTEM, do_shutdown)                                   \
-    X(VADDRINFO, VM, ext_vaddrinfo)                                    \
-    X(SYSADDR_MAP, VM, sysaddr_map)                                    \
-    X(MANIPULATE, PTE, ksys_manipulate)                                \
-    X(SYNCHASH_REM, SYSTEM, ksys_synchash_rem)                         \
-    X(REBOOT, SYSTEM, reboot)                                          \
-    X(CLOCK_START, TIME, kext_clock_start)                             \
-    X(CONNECT_DETACH, IPC, kext_connect_detach)                        \
-    X(CRED_DIRTY, CRED, kext_cred_dirty)                               \
-    X(CRED_GET, CRED, kext_cred_get)                                   \
-    X(CRED_SET, CRED, kext_cred_set)                                   \
-    X(DEBUG_ATTACH, DEBUG, kext_debug_attach)                          \
-    X(DEBUG_DETACH, DEBUG, kext_debug_detach)                          \
-    X(DEBUG_INSTALL, DEBUG, kext_debug_install)                        \
-    X(DEBUG_PROCESS, DEBUG, kext_debug_process)                        \
-    X(EXIT_DESTROY_THREADS, PROCESS, kext_exit_destroy_threads)        \
-    X(PA_ALLOC_GIVEN, PA, kext_pa_alloc_given)                         \
-    X(PA_FREE, PA, kext_pa_free)                                       \
-    X(PA_FREE_INFO, PA, kext_pa_free_info)                             \
-    X(PA_FREE_PADDR, PA, kext_pa_free_paddr)                           \
-    X(PA_FREE_LIST, PA, kext_pa_free_list)                             \
-    X(PA_INIT, PA, kext_pa_init)                                       \
-    X(PA_START_BACKGROUND, PA, kext_pa_start_background)               \
-    X(PA_SYSRAM_OVERLAP, PA, kext_pa_sysram_overlap)                   \
-    X(PA_GET_SIZES, PA, kext_pa_get_sizes)                             \
-    X(PA_QUANTUM_TO_PADDR, PA, kext_pa_quantum_to_paddr)               \
-    X(PA_PADDR_TO_QUANTUM, PA, kext_pa_paddr_to_quantum)               \
-    X(CON_GETC, SYSTEM, kext_con_getc)                                 \
-    X(REGISTER_MM_HELPERS, VM, kext_register_mm_helpers_kex)           \
-    X(LEGAL_CPU_MASK, SYSTEM, kext_legal_cpu_mask)                     \
-    X(HEARTBEAT, SYSTEM, kext_heartbeat)                               \
-    X(GET_KERN_PGDIR, PTE, kext_get_kern_pgdir)                        \
-    X(PROCESS_BIND, PROCESS, kext_process_bind)                        \
-    X(PROCESS_CREATE, PROCESS, kext_process_create)                    \
-    X(PROCESS_DESTROY, PROCESS, kext_process_destroy)                  \
-    X(PROCESS_DESTROYALL, PROCESS, kext_process_destroyall)            \
-    X(PROCESS_EXEC, PROCESS, kext_process_exec)                        \
-    X(PROCESS_SHUTDOWN, PROCESS, kext_process_shutdown)                \
-    X(PROCESS_STARTUP, PROCESS, kext_process_startup)                  \
-    X(QUERY_OBJECT, PROCESS, kext_query_object)                        \
-    X(REGISTER_PROC_HOOKS, PROCESS, kext_register_proc_hooks)          \
-    X(REPARENT, PROCESS, kext_reparent)                                \
-    X(SELF_PRP, PROCESS, kext_self_prp)                                \
-    X(SIGNAL_DELIVER, NOTIFICATION, kext_signal_deliver)               \
-    X(SMP_BRINGUP, SYSTEM, kext_smp_bringup)                           \
-    X(STACK_CONT, THREAD, kext_stack_cont)                             \
-    X(STACK_PURGE, THREAD, kext_stack_purge)                           \
-    X(STACK_WAIT_INFO, THREAD, kext_stack_wait_info)                   \
-    X(THREAD_CTL, THREAD, kext_thread_ctl)                             \
-    X(THREAD_TLS, THREAD, kext_thread_tls)                             \
-    X(TIMER_DESTROY, TIME, kext_timer_destroy)                         \
-    X(TRACE, TRACE, RTMUX_PRIV_TRACE_HANDLER)                          \
-    X(AS_MEMCPY, VM, kext_as_memcpy)                                   \
-    X(REGISTER_POOL_STACK, THREAD, kext_register_pool_stack)           \
-    X(QUERY_OBJECT_DONE, PROCESS, kext_query_object_done)              \
-    X(PROC_QUERY, PROCESS, kext_proc_query)                            \
-    X(CHANNEL_HAS_RECEIVERS, IPC, kext_channel_has_receivers)          \
-    X(MMAP_PHYS_USER, VM, kext_root_mmap_phys_user)                    \
-    X(MMAP_ANON_USER, VM, kext_root_mmap_anon_user)                    \
-    X(PA_ALLOC_FULL, PA, kext_pa_alloc_full)                           \
-    X(PA_PQ_OP, PA, kext_pa_pq_op)                                     \
-    X(KPAGE_ZERO, PA, kext_kpage_zero)                                 \
-    X(SELF_ADP, PROCESS, kext_self_adp)                                \
-    X(PROC_SET_SPAWN, PROCESS, kext_proc_set_spawn)                    \
-    X(PROC_REGISTER_SYSCHAN, PROCESS, kext_proc_register_syschan)      \
-    X(PROC_LIST_CHILDREN, PROCESS, kext_proc_list_children)            \
-    X(PROC_WAIT_FINALIZE, PROCESS, kext_proc_wait_finalize)            \
-    X(PROC_NOZOMBIE_MARK, PROCESS, kext_proc_nozombie_mark)            \
-    X(PROC_EXIT_MARK, PROCESS, kext_proc_exit_mark)                    \
-    X(PROC_DESTROY_CHANCONS, PROCESS, kext_proc_destroy_chancons)      \
-    X(PROC_DESTROY_FDCONS, PROCESS, kext_proc_destroy_fdcons)          \
-    X(PROC_CLEAR_PLS, PROCESS, kext_proc_clear_pls)                    \
-    X(PROC_EXIT_FINALIZE, PROCESS, kext_proc_exit_finalize)            \
-    X(PROC_FLAGS_OP, PROCESS, kext_proc_flags_op)                      \
-    X(PROC_SET_RLIMIT, PROCESS, kext_proc_set_rlimit)                  \
-    X(PROC_CLEAR_LCP, PROCESS, kext_proc_clear_lcp)                    \
-    X(PROC_INDEX_TO_PID, PROCESS, kext_proc_index_to_pid)              \
-    X(PROC_SET_OCB_LIST, PROCESS, kext_proc_set_ocb_list)              \
-    X(PROC_CAP_STATS, IPC, kext_proc_cap_stats)                        \
-    X(PROC_ENDPOINT_CAP, IPC, kext_proc_endpoint_cap)                  \
-    X(PROC_CAP_MINT, PROCESS, kext_proc_cap_mint)                      \
-    X(SOUL_STATS, SYSTEM, kext_soul_stats)                             \
-    X(DEBUG_INJECT, INJECT, RTMUX_PRIV_INJECT_HANDLER)                 \
-    X(ICACHE_SYNC, PTE, kext_icache_sync_all)                          \
-    X(PROC_SYSCHAN_DETACH, PROCESS, kext_proc_syschan_detach)          \
-    X(MSG_COPY, IPC, kext_msg_copy)                                    \
-    X(EXIT_THREAD_INFO, PROCESS, kext_exit_thread_info)                \
-    X(REPLY_STALE_GEN_REFUSALS, SYSTEM, kext_reply_stale_gen_refusals) \
-    X(KPAGE_MERGE, PA, kext_kpage_merge)                               \
-    X(KPAGE_REFRESH, PTE, kext_kpage_refresh)
+#define RTMUX_PRIV_IF_ALWAYS(fn) fn
+#ifdef CONFIG_INSTRUMENTATION
+#define RTMUX_PRIV_IF_INSTRUMENTATION(fn) fn
+#else
+#define RTMUX_PRIV_IF_INSTRUMENTATION(fn) NULL
+#endif
+#ifdef CONFIG_DEBUG_INJECT
+#define RTMUX_PRIV_IF_DEBUG_INJECT(fn) fn
+#else
+#define RTMUX_PRIV_IF_DEBUG_INJECT(fn) NULL
+#endif
+
+/* X(ID, CAP, PHASE, HANDLER, GATE): the single source of truth for private-call
+ * IDs, the capability class each requires, the in-kernel-call phase it runs
+ * under (its CAP unless a finer one is named), the kernel-side handler and the
+ * option it is built under.
+ */
+#define RTMUX_PRIV_CALL_LIST(X)                                                \
+    X(SHUTDOWN, SYSTEM, SYSTEM, do_shutdown, ALWAYS)                           \
+    X(VADDRINFO, VM, VM, ext_vaddrinfo, ALWAYS)                                \
+    X(SYSADDR_MAP, VM, VM, sysaddr_map, ALWAYS)                                \
+    X(MANIPULATE, PTE, PTE, ksys_manipulate, ALWAYS)                           \
+    X(SYNCHASH_REM, SYSTEM, SYSTEM, ksys_synchash_rem, ALWAYS)                 \
+    X(REBOOT, SYSTEM, SYSTEM, reboot, ALWAYS)                                  \
+    X(CLOCK_START, TIME, TIME, kext_clock_start, ALWAYS)                       \
+    X(CONNECT_DETACH, IPC, IPC, kext_connect_detach, ALWAYS)                   \
+    X(CRED_DIRTY, CRED, CRED, kext_cred_dirty, ALWAYS)                         \
+    X(CRED_GET, CRED, CRED, kext_cred_get, ALWAYS)                             \
+    X(CRED_SET, CRED, CRED, kext_cred_set, ALWAYS)                             \
+    X(DEBUG_ATTACH, DEBUG, DEBUG, kext_debug_attach, ALWAYS)                   \
+    X(DEBUG_DETACH, DEBUG, DEBUG, kext_debug_detach, ALWAYS)                   \
+    X(DEBUG_INSTALL, DEBUG, DEBUG, kext_debug_install, ALWAYS)                 \
+    X(DEBUG_PROCESS, DEBUG, DEBUG, kext_debug_process, ALWAYS)                 \
+    X(EXIT_DESTROY_THREADS, PROCESS, PROCESS, kext_exit_destroy_threads,       \
+      ALWAYS)                                                                  \
+    X(PA_ALLOC_GIVEN, PA, PA_ALLOC, kext_pa_alloc_given, ALWAYS)               \
+    X(PA_FREE, PA, PA_FREE, kext_pa_free, ALWAYS)                              \
+    X(PA_FREE_INFO, PA, PA_FREE, kext_pa_free_info, ALWAYS)                    \
+    X(PA_FREE_PADDR, PA, PA_FREE, kext_pa_free_paddr, ALWAYS)                  \
+    X(PA_FREE_LIST, PA, PA_FREE, kext_pa_free_list, ALWAYS)                    \
+    X(PA_INIT, PA, PA_INFO, kext_pa_init, ALWAYS)                              \
+    X(PA_START_BACKGROUND, PA, PA_INFO, kext_pa_start_background, ALWAYS)      \
+    X(PA_SYSRAM_OVERLAP, PA, PA_INFO, kext_pa_sysram_overlap, ALWAYS)          \
+    X(PA_GET_SIZES, PA, PA_INFO, kext_pa_get_sizes, ALWAYS)                    \
+    X(PA_QUANTUM_TO_PADDR, PA, PA_XLAT, kext_pa_quantum_to_paddr, ALWAYS)      \
+    X(PA_PADDR_TO_QUANTUM, PA, PA_XLAT, kext_pa_paddr_to_quantum, ALWAYS)      \
+    X(CON_GETC, SYSTEM, SYSTEM, kext_con_getc, ALWAYS)                         \
+    X(REGISTER_MM_HELPERS, VM, VM, kext_register_mm_helpers_kex, ALWAYS)       \
+    X(LEGAL_CPU_MASK, SYSTEM, SYSTEM, kext_legal_cpu_mask, ALWAYS)             \
+    X(HEARTBEAT, SYSTEM, HEARTBEAT, kext_heartbeat, ALWAYS)                    \
+    X(GET_KERN_PGDIR, PTE, PTE, kext_get_kern_pgdir, ALWAYS)                   \
+    X(PROCESS_BIND, PROCESS, PROCESS, kext_process_bind, ALWAYS)               \
+    X(PROCESS_CREATE, PROCESS, PROCESS, kext_process_create, ALWAYS)           \
+    X(PROCESS_DESTROY, PROCESS, PROCESS, kext_process_destroy, ALWAYS)         \
+    X(PROCESS_DESTROYALL, PROCESS, PROCESS, kext_process_destroyall, ALWAYS)   \
+    X(PROCESS_EXEC, PROCESS, PROCESS, kext_process_exec, ALWAYS)               \
+    X(PROCESS_SHUTDOWN, PROCESS, PROCESS, kext_process_shutdown, ALWAYS)       \
+    X(PROCESS_STARTUP, PROCESS, PROCESS, kext_process_startup, ALWAYS)         \
+    X(QUERY_OBJECT, PROCESS, PROCESS, kext_query_object, ALWAYS)               \
+    X(REGISTER_PROC_HOOKS, PROCESS, PROCESS, kext_register_proc_hooks, ALWAYS) \
+    X(REPARENT, PROCESS, PROCESS, kext_reparent, ALWAYS)                       \
+    X(SELF_PRP, PROCESS, PROCESS, kext_self_prp, ALWAYS)                       \
+    X(SIGNAL_DELIVER, NOTIFICATION, NOTIFICATION, kext_signal_deliver, ALWAYS) \
+    X(SMP_BRINGUP, SYSTEM, SYSTEM, kext_smp_bringup, ALWAYS)                   \
+    X(STACK_CONT, THREAD, THREAD, kext_stack_cont, ALWAYS)                     \
+    X(STACK_PURGE, THREAD, THREAD, kext_stack_purge, ALWAYS)                   \
+    X(STACK_WAIT_INFO, THREAD, THREAD, kext_stack_wait_info, ALWAYS)           \
+    X(THREAD_CTL, THREAD, THREAD, kext_thread_ctl, ALWAYS)                     \
+    X(THREAD_TLS, THREAD, THREAD, kext_thread_tls, ALWAYS)                     \
+    X(TIMER_DESTROY, TIME, TIME, kext_timer_destroy, ALWAYS)                   \
+    X(TRACE, TRACE, TRACE, kext_trace, INSTRUMENTATION)                        \
+    X(AS_MEMCPY, VM, VM, kext_as_memcpy, ALWAYS)                               \
+    X(REGISTER_POOL_STACK, THREAD, THREAD, kext_register_pool_stack, ALWAYS)   \
+    X(QUERY_OBJECT_DONE, PROCESS, PROCESS, kext_query_object_done, ALWAYS)     \
+    X(PROC_QUERY, PROCESS, PROCESS, kext_proc_query, ALWAYS)                   \
+    X(CHANNEL_HAS_RECEIVERS, IPC, IPC, kext_channel_has_receivers, ALWAYS)     \
+    X(MMAP_PHYS_USER, VM, VM, kext_root_mmap_phys_user, ALWAYS)                \
+    X(MMAP_ANON_USER, VM, VM, kext_root_mmap_anon_user, ALWAYS)                \
+    X(PA_ALLOC_FULL, PA, PA_ALLOC, kext_pa_alloc_full, ALWAYS)                 \
+    X(PA_PQ_OP, PA, PA_PQ, kext_pa_pq_op, ALWAYS)                              \
+    X(KPAGE_ZERO, PA, PA_ZERO, kext_kpage_zero, ALWAYS)                        \
+    X(SELF_ADP, PROCESS, PROCESS, kext_self_adp, ALWAYS)                       \
+    X(PROC_SET_SPAWN, PROCESS, PROCESS, kext_proc_set_spawn, ALWAYS)           \
+    X(PROC_REGISTER_SYSCHAN, PROCESS, PROCESS, kext_proc_register_syschan,     \
+      ALWAYS)                                                                  \
+    X(PROC_LIST_CHILDREN, PROCESS, PROCESS, kext_proc_list_children, ALWAYS)   \
+    X(PROC_WAIT_FINALIZE, PROCESS, PROCESS, kext_proc_wait_finalize, ALWAYS)   \
+    X(PROC_NOZOMBIE_MARK, PROCESS, PROCESS, kext_proc_nozombie_mark, ALWAYS)   \
+    X(PROC_EXIT_MARK, PROCESS, PROCESS, kext_proc_exit_mark, ALWAYS)           \
+    X(PROC_DESTROY_CHANCONS, PROCESS, PROCESS, kext_proc_destroy_chancons,     \
+      ALWAYS)                                                                  \
+    X(PROC_DESTROY_FDCONS, PROCESS, PROCESS, kext_proc_destroy_fdcons, ALWAYS) \
+    X(PROC_CLEAR_PLS, PROCESS, PROCESS, kext_proc_clear_pls, ALWAYS)           \
+    X(PROC_EXIT_FINALIZE, PROCESS, PROCESS, kext_proc_exit_finalize, ALWAYS)   \
+    X(PROC_FLAGS_OP, PROCESS, PROCESS, kext_proc_flags_op, ALWAYS)             \
+    X(PROC_SET_RLIMIT, PROCESS, PROCESS, kext_proc_set_rlimit, ALWAYS)         \
+    X(PROC_CLEAR_LCP, PROCESS, PROCESS, kext_proc_clear_lcp, ALWAYS)           \
+    X(PROC_INDEX_TO_PID, PROCESS, PROCESS, kext_proc_index_to_pid, ALWAYS)     \
+    X(PROC_SET_OCB_LIST, PROCESS, PROCESS, kext_proc_set_ocb_list, ALWAYS)     \
+    X(PROC_CAP_STATS, IPC, IPC, kext_proc_cap_stats, ALWAYS)                   \
+    X(PROC_ENDPOINT_CAP, IPC, IPC, kext_proc_endpoint_cap, ALWAYS)             \
+    X(PROC_CAP_MINT, PROCESS, PROCESS, kext_proc_cap_mint, ALWAYS)             \
+    X(SOUL_STATS, SYSTEM, SYSTEM, kext_soul_stats, ALWAYS)                     \
+    X(DEBUG_INJECT, INJECT, INJECT, kext_debug_inject, DEBUG_INJECT)           \
+    X(ICACHE_SYNC, PTE, PTE, kext_icache_sync_all, ALWAYS)                     \
+    X(PROC_SYSCHAN_DETACH, PROCESS, PROCESS, kext_proc_syschan_detach, ALWAYS) \
+    X(MSG_COPY, IPC, IPC, kext_msg_copy, ALWAYS)                               \
+    X(EXIT_THREAD_INFO, PROCESS, PROCESS, kext_exit_thread_info, ALWAYS)       \
+    X(REPLY_STALE_GEN_REFUSALS, SYSTEM, SYSTEM, kext_reply_stale_gen_refusals, \
+      ALWAYS)                                                                  \
+    X(KPAGE_MERGE, PA, PA, kext_kpage_merge, ALWAYS)                           \
+    X(KPAGE_REFRESH, PTE, PTE, kext_kpage_refresh, ALWAYS)
 
 enum {
-#define RTMUX_PRIV_ENUM(id, cap, handler) __KSYS_PRIV_##id,
+#define RTMUX_PRIV_ENUM(id, cap, phase, handler, gate) __KSYS_PRIV_##id,
     RTMUX_PRIV_CALL_LIST(RTMUX_PRIV_ENUM)
 #undef RTMUX_PRIV_ENUM
         __KSYS_PRIV_NR

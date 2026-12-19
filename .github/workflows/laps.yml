@@ -37,7 +37,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rtmux
-      - run: make defconfig
       - name: Build
         run: make -j"$(nproc)"
       - name: Laps

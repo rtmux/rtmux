@@ -1525,6 +1525,16 @@ static void test_strerror_text(void)
     }
     snprintf(unknown, sizeof unknown, "%d shown, %d empty", shown, empty);
     check(shown > 30 && !empty, "strerror text printed for every errno", unknown);
+
+    /* Each number <errno.h> defines has its own message, those past the old
+     * table's ENOTRECOVERABLE included.
+     */
+    check(!strcmp(strerror(EBADMSG), "Bad message") &&
+              !strcmp(strerror(ETIMEDOUT), "Connection timed out") &&
+              !strcmp(strerror(ELOOP), "Too many levels of symbolic links") &&
+              !strcmp(strerror(ENOTSUP), "Not supported") &&
+              !strcmp(strerror(EPROCUNAVAIL), "RPC bad procedure for program"),
+          "strerror names every errno.h number", strerror(EBADMSG));
 }
 
 void test_printf(void)

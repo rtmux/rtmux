@@ -8,7 +8,7 @@
 #include <unistd.h>
 #include <core/globals.h>
 
-/* Isolate the lowest set bit (two's complement; C17 mandates this) */
+/* Isolate the lowest set bit of a nonnegative value */
 #define GET_BOTTOM_BIT(v) (((v) & ((v) - 1)) ^ (v))
 
 /* Finish the ConnectDetach that a kill or a cancel of thp takes it out of,

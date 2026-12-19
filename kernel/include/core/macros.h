@@ -420,15 +420,15 @@ static inline unsigned msg_deferred_status(thread_t *thp)
 #define HOOK_TO_LEVEL(vector) \
     (-(int) (((vector) + 2) & ~RTMUX_INTR_CLASS_SYNTHETIC))
 
-/* inkernel state: INKERNEL_EXIT is kernel_exit's re-entry guard; the others
- * remain for diagnostic readers.
+/* inkernel state: the INKERNEL_INTRMASK bits count the interrupt handlers in
+ * flight; INKERNEL_LOCK and INKERNEL_NOW are set together, only while
+ * kernel_init runs.
  */
 #ifndef INKERNEL_BITS_SHIFT
 #define INKERNEL_BITS_SHIFT 4
 #endif
 
 #define INKERNEL_INTRMASK ((1 << INKERNEL_BITS_SHIFT) - 1)
-#define INKERNEL_EXIT (0x0001 << INKERNEL_BITS_SHIFT)
 #define INKERNEL_LOCK (0x0004 << INKERNEL_BITS_SHIFT)
 #define INKERNEL_NOW (0x0008 << INKERNEL_BITS_SHIFT)
 
@@ -921,6 +921,16 @@ void xfer_handler_check_exit(void);
             (tsp) += _adj;                                         \
         }                                                          \
     }
+
+/* now + rel, pinned at UINT64_MAX: a huge relative time must not wrap into a
+ * deadline in the past. One add and one compare on the hot path.
+ */
+static inline uint64_t timer_rel_deadline(uint64_t now, uint64_t rel)
+{
+    uint64_t sum;
+
+    return __builtin_add_overflow(now, rel, &sum) ? UINT64_MAX : sum;
+}
 
 /* Pril list manipulation (unordered) */
 #define LINKPRIL_REM(_object) LINK2_REM((LINK3_NODE *) (_object))

@@ -39,7 +39,7 @@
 #include <sys/wait.h>
 #include <sys/rtmux-core.h>
 
-#include "test.h"
+#include "test-util.h"
 #include "../../internal/include/sys/calls.h"
 
 /* sync_type_create — success cases */
@@ -1379,6 +1379,84 @@ static void join_pi_worker(pthread_t tid)
     }
 }
 
+/* A PI owner that exits holding the mutex after its last contender timed out
+ * leaves an idle turnstile only its exit can free. Each round uses a mutex at a
+ * new address, so a turnstile left behind is not reused, and is never
+ * destroyed, which would free it; kheap.used_bytes must not grow over rounds.
+ */
+enum { TS_IDLE_ROUNDS = 128, TS_IDLE_WAIT_MS = 3000 };
+static pthread_mutex_t ts_idle_mutexes[2 * TS_IDLE_ROUNDS];
+
+struct ts_idle_owner {
+    pthread_mutex_t *mutex;
+    atomic_int stage; /* 1 owner holds it, 2 owner may exit, 3 lock failed */
+};
+
+static void *ts_idle_owner_run(void *arg)
+{
+    struct ts_idle_owner *o = arg;
+    int stage = 0;
+
+    if (pthread_mutex_lock(o->mutex) != EOK) {
+        atomic_store(&o->stage, 3);
+        return (void *) 1;
+    }
+    /* The controller may have given up (stage 2) before the lock returned. */
+    if (!atomic_compare_exchange_strong(&o->stage, &stage, 1))
+        return NULL;
+    while (atomic_load(&o->stage) != 2)
+        sleep_ms(1);
+    return NULL; /* still holding the mutex */
+}
+
+static bool ts_idle_round(pthread_mutex_t *mutex)
+{
+    struct ts_idle_owner o = {.mutex = mutex};
+    struct timespec abs;
+    pthread_t th;
+    int rc, stage = 0;
+
+    if (init_pi_mutex(mutex) != EOK ||
+        pthread_create(&th, NULL, ts_idle_owner_run, &o) != EOK)
+        return false;
+    for (int t = 0; t < TS_IDLE_WAIT_MS && atomic_load(&o.stage) == 0; t++)
+        sleep_ms(1);
+    /* An owner not holding it in time is told to exit (0 -> 2); 3 failed. */
+    if (atomic_compare_exchange_strong(&o.stage, &stage, 2) || stage != 1) {
+        (void) pthread_join(th, NULL);
+        return false;
+    }
+    clock_gettime(CLOCK_REALTIME, &abs);
+    abs.tv_nsec += 1000000;
+    if (abs.tv_nsec >= 1000000000L) {
+        abs.tv_sec++;
+        abs.tv_nsec -= 1000000000L;
+    }
+    rc = pthread_mutex_timedlock(mutex, &abs);
+    atomic_store(&o.stage, 2);
+    return pthread_join(th, NULL) == EOK && rc == ETIMEDOUT;
+}
+
+static void test_pi_owner_exit_frees_idle_turnstile(void)
+{
+    long before, after;
+    int bad = 0;
+    char detail[96];
+
+    for (int i = 0; i < TS_IDLE_ROUNDS; i++)
+        bad += !ts_idle_round(&ts_idle_mutexes[i]);
+    before = kstats_value("kheap.used_bytes");
+    for (int i = TS_IDLE_ROUNDS; i < 2 * TS_IDLE_ROUNDS; i++)
+        bad += !ts_idle_round(&ts_idle_mutexes[i]);
+    after = kstats_value("kheap.used_bytes");
+    snprintf(detail, sizeof detail, "failed rounds=%d kheap %ld -> %ld", bad,
+             before, after);
+    /* A turnstile is near 100 bytes: a leak grows the heap ~12 KiB. */
+    check(bad == 0 && before >= 0 && after >= 0 &&
+              after - before < TS_IDLE_ROUNDS * 32,
+          "PI owner exit frees its idle turnstile", detail);
+}
+
 static void test_pi_contender_timeout_does_not_match_reused_tid(void)
 {
     pthread_mutex_t mutex;
@@ -1925,7 +2003,7 @@ static void test_condvar_wait_pi_mutex_handoff(void)
         goto destroy_cond;
     }
     /* PI lock publishes WAITING before it queues the contender. */
-    if (!wait_thread_state(tid, STATE_MUTEX)) {
+    if (!test_thread_blocked(tid, STATE_MUTEX)) {
         test_fail("PI condvar handoff prerequisite", "waiter did not block");
         goto unlock_join;
     }
@@ -3125,47 +3203,37 @@ static void test_pthread_rwlock_nested_read(void)
           "expected EOK");
 }
 
-/* The state a thread of this process is in now, or -1. */
-static int thread_state_now(int fd, pthread_t tid)
-{
-    procfs_status st = {.tid = tid};
+/* A wait for a thread state that gives up once *done is set. */
+struct state_until {
+    int state;
+    const atomic_int *done;
+};
 
-    if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof(st), NULL) != EOK ||
-        st.tid != tid)
+static int match_state_until(const procfs_status *st, const void *arg)
+{
+    const struct state_until *w = arg;
+
+    if (atomic_load(w->done))
         return -1;
-    return st.state;
+    return st->state == w->state;
 }
 
-/* Wait for a specific thread state. TIDSTATUS may report the next thread
- * when this slot has gone away, so also compare the returned TID. */
+/* Wait for thread tid of this process to be in state, unless *done is set
+ * first or meanwhile.
+ */
 static bool wait_thread_state_until(pthread_t tid,
                                     int state,
                                     const atomic_int *done)
 {
-    char path[32];
-    snprintf(path, sizeof(path), "/proc/%d", (int) getpid());
-    int fd = open(path, O_RDONLY);
+    struct state_until w = {state, done};
+    int fd = test_proc_open(getpid());
+    bool found;
+
     if (fd < 0)
         return false;
-    bool found = false;
-    for (int i = 0; i < 300 && (!done || !atomic_load(done)); i++) {
-        int now = thread_state_now(fd, tid);
-
-        if (now < 0)
-            break;
-        if (now == state) {
-            found = !done || !atomic_load(done);
-            break;
-        }
-        sleep_ms(10);
-    }
+    found = test_tid_wait(fd, (int) tid, 3000, match_state_until, &w) && !atomic_load(done);
     close(fd);
     return found;
-}
-
-bool wait_thread_state(pthread_t tid, int state)
-{
-    return wait_thread_state_until(tid, state, NULL);
 }
 
 /* A mutex timeout armed for a lock that did not block must not outlive it: the
@@ -3368,7 +3436,7 @@ static int tmo_try_left;
 /* Join a thread once it is dead; leave any other running. */
 static bool reap_or_leave(pthread_t t, void **res)
 {
-    if (wait_thread_state(t, STATE_DEAD))
+    if (test_thread_blocked(t, STATE_DEAD))
         return pthread_join(t, res) == EOK;
     (void) pthread_detach(t);
     return false;
@@ -3603,7 +3671,7 @@ static void once_slow_init(void)
         queued = 0;
         for (int i = 0; i < atomic_load(&once_created); i++)
             if (!pthread_equal(once_tids[i], pthread_self()) &&
-                thread_state_now(fd, once_tids[i]) == STATE_MUTEX)
+                test_tid_state(fd, (int) once_tids[i]) == STATE_MUTEX)
                 queued++;
         if (queued >= 2)
             break;
@@ -3873,7 +3941,7 @@ static void test_rwlock_barrier_cancelled_waiter(void)
         atomic_store(&rwc_rd_go, 1);
         return;
     }
-    if (!wait_thread_state(w, STATE_CONDVAR) || pthread_cancel(w) != EOK) {
+    if (!test_thread_blocked(w, STATE_CONDVAR) || pthread_cancel(w) != EOK) {
         test_fail("rwlock cancel prerequisite", "writer never waited");
         atomic_store(&rwc_rd_go, 1);
         return;
@@ -3906,8 +3974,8 @@ static void test_rwlock_barrier_cancelled_waiter(void)
         test_fail("barrier cancel prerequisite", "init or create");
         return;
     }
-    if (!wait_thread_state(b[0], STATE_CONDVAR) ||
-        !wait_thread_state(b[1], STATE_CONDVAR) || pthread_cancel(b[0]) != EOK) {
+    if (!test_thread_blocked(b[0], STATE_CONDVAR) ||
+        !test_thread_blocked(b[1], STATE_CONDVAR) || pthread_cancel(b[0]) != EOK) {
         test_fail("barrier cancel prerequisite", "waiters never waited");
         return;
     }
@@ -5412,6 +5480,225 @@ static void test_robust_held_limit(void)
         (void) pthread_mutex_destroy(&m[i]);
 }
 
+/* At the 64-hold bound a holder may still relock a recursive robust mutex it
+ * holds: that relock takes no new hold.
+ */
+static void test_robust_held_limit_recursive(void)
+{
+    pthread_mutexattr_t attr;
+    pthread_mutex_t m[64];
+    int n = 0, rc = -1, depth = 0;
+    char detail[64];
+
+    if (pthread_mutexattr_init(&attr) != EOK ||
+        pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST) != EOK ||
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) != EOK ||
+        pthread_mutex_init(&m[0], &attr) != EOK) {
+        test_fail("robust held limit recursive prerequisite", "init failed");
+        return;
+    }
+    (void) pthread_mutexattr_destroy(&attr);
+    for (int i = 1; i < 64; i++) {
+        if (robust_mutex_init(&m[i], PTHREAD_PRIO_NONE,
+                              PTHREAD_PROCESS_PRIVATE) != EOK) {
+            test_fail("robust held limit recursive prerequisite", "init failed");
+            return;
+        }
+    }
+    while (n < 64 && pthread_mutex_lock(&m[n]) == EOK)
+        n++;
+    if (n == 64) {
+        rc = pthread_mutex_lock(&m[0]);
+        depth = rc == EOK ? 2 : 1;
+    }
+    snprintf(detail, sizeof detail, "held=%d relock=%d", n, rc);
+    check(n == 64 && rc == EOK,
+          "recursive robust relock at the hold bound succeeds", detail);
+    while (depth-- > 1)
+        (void) pthread_mutex_unlock(&m[0]);
+    for (int i = 0; i < n; i++)
+        (void) pthread_mutex_unlock(&m[i]);
+    for (int i = 0; i < 64; i++)
+        (void) pthread_mutex_destroy(&m[i]);
+}
+
+struct robust_flip {
+    pthread_mutex_t *mutex;
+    unsigned long id;
+    atomic_bool stop;
+};
+
+/* Flip the word between the locker's id and free, as a stray store could. */
+static void *robust_flip_word(void *arg)
+{
+    struct robust_flip *f = arg;
+
+    while (!atomic_load(&f->stop)) {
+        __atomic_store_n(&f->mutex->owner, f->id, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&f->mutex->owner, RTMUX_SYNC_MUTEX_FREE,
+                         __ATOMIC_SEQ_CST);
+        /* On one hart the locker must get the CPU back when it blocks. */
+        (void) sched_yield();
+    }
+    return NULL;
+}
+
+/* At the 64-hold bound the kernel lets a lock through only as the holder's
+ * relock, which takes no record. A word that names the caller and then turns
+ * free under it must not become a hold without a record: every lock of the
+ * non-recursive mutex is EAGAIN, EDEADLK or, when the word looked held by
+ * someone else, ETIMEDOUT, never EOK. Each lock is timed, so a lock that blocks
+ * on the flipped word cannot hang the suite.
+ */
+static void test_robust_held_limit_word_race(void)
+{
+    enum { ROUNDS = 2000 };
+    pthread_mutex_t m[65], probe;
+    struct robust_flip f = {.mutex = &m[64]};
+    pthread_t flipper;
+    int n = 0, taken = 0, other = 0;
+    char detail[64];
+
+    for (int i = 0; i < 65; i++) {
+        if (robust_mutex_init(&m[i], PTHREAD_PRIO_NONE,
+                              PTHREAD_PROCESS_PRIVATE) != EOK) {
+            test_fail("robust held limit word race prerequisite", "init failed");
+            return;
+        }
+    }
+    if (pthread_mutex_init(&probe, NULL) != EOK ||
+        pthread_mutex_lock(&probe) != EOK) {
+        test_fail("robust held limit word race prerequisite", "probe mutex");
+        return;
+    }
+    f.id = probe.owner & RTMUX_SYNC_OWNER_MASK;
+    (void) pthread_mutex_unlock(&probe);
+    (void) pthread_mutex_destroy(&probe);
+
+    while (n < 64 && pthread_mutex_lock(&m[n]) == EOK)
+        n++;
+    if (n == 64 && pthread_create(&flipper, NULL, robust_flip_word, &f) == EOK) {
+        for (int i = 0; i < ROUNDS; i++) {
+            struct timespec until;
+            int rc;
+
+            (void) clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_nsec += 20000000L;
+            if (until.tv_nsec >= 1000000000L) {
+                until.tv_sec++;
+                until.tv_nsec -= 1000000000L;
+            }
+            rc = pthread_mutex_timedlock(&m[64], &until);
+            if (rc == EOK || rc == EOWNERDEAD)
+                taken++;
+            else if (rc != EAGAIN && rc != EDEADLK && rc != ETIMEDOUT)
+                other++;
+        }
+        atomic_store(&f.stop, true);
+        (void) pthread_join(flipper, NULL);
+        snprintf(detail, sizeof detail, "taken=%d other=%d", taken, other);
+        check(taken == 0 && other == 0,
+              "robust lock at the hold bound never takes a changing word",
+              detail);
+    } else {
+        test_fail("robust held limit word race prerequisite", "hold or thread");
+    }
+    for (int i = 0; i < n; i++)
+        (void) pthread_mutex_unlock(&m[i]);
+    for (int i = 0; i < 64; i++)
+        (void) pthread_mutex_destroy(&m[i]);
+}
+
+/* A count bit no mutex flag uses, for the relock race below. */
+#define ROBUST_SPARE_COUNT_BIT 0x01000000L
+
+struct robust_count_flip {
+    pthread_mutex_t *mutex;
+    atomic_bool stop;
+    unsigned long flips;
+};
+
+/* Toggle a spare count bit with an atomic xor while the holder relocks. */
+static void *robust_flip_count(void *arg)
+{
+    struct robust_count_flip *f = arg;
+
+    while (!atomic_load(&f->stop)) {
+        __atomic_fetch_xor(&f->mutex->count, ROBUST_SPARE_COUNT_BIT,
+                           __ATOMIC_SEQ_CST);
+        f->flips++;
+        (void) sched_yield();
+    }
+    return NULL;
+}
+
+/* The kernel's relock at the hold bound updates count with one compare-and-swap
+ * of the value it checked: a count moved under it is EAGAIN and left alone. An
+ * atomic toggle of a spare bit racing the relocks is then never lost, and the
+ * depth counts exactly the relocks that returned EOK.
+ */
+static void test_robust_held_limit_relock_count_race(void)
+{
+    enum { ROUNDS = 2000 };
+    pthread_mutexattr_t attr;
+    pthread_mutex_t m[64];
+    struct robust_count_flip f = {.mutex = &m[0]};
+    pthread_t flipper;
+    int n = 0, ok = 0, other = 0;
+    char detail[96];
+
+    if (pthread_mutexattr_init(&attr) != EOK ||
+        pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST) != EOK ||
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) != EOK ||
+        pthread_mutex_init(&m[0], &attr) != EOK) {
+        test_fail("robust relock count race prerequisite", "init failed");
+        return;
+    }
+    (void) pthread_mutexattr_destroy(&attr);
+    for (int i = 1; i < 64; i++) {
+        if (robust_mutex_init(&m[i], PTHREAD_PRIO_NONE,
+                              PTHREAD_PROCESS_PRIVATE) != EOK) {
+            test_fail("robust relock count race prerequisite", "init failed");
+            return;
+        }
+    }
+    while (n < 64 && pthread_mutex_lock(&m[n]) == EOK)
+        n++;
+    if (n == 64 && pthread_create(&flipper, NULL, robust_flip_count, &f) == EOK) {
+        for (int i = 0; i < ROUNDS; i++) {
+            int rc = pthread_mutex_lock(&m[0]);
+
+            if (rc == EOK)
+                ok++;
+            else if (rc != EAGAIN)
+                other++;
+        }
+        atomic_store(&f.stop, true);
+        (void) pthread_join(flipper, NULL);
+
+        unsigned long count = (unsigned long) __atomic_load_n(&m[0].count,
+                                                              __ATOMIC_SEQ_CST);
+        unsigned long depth = count & RTMUX_SYNC_COUNTMASK;
+        bool bit = (count & ROBUST_SPARE_COUNT_BIT) != 0;
+
+        snprintf(detail, sizeof detail, "ok=%d other=%d depth=%lu flips=%lu bit=%d",
+                 ok, other, depth, f.flips, (int) bit);
+        check(other == 0 && depth == (unsigned long) ok + 1 &&
+                  bit == ((f.flips & 1) != 0),
+              "robust relock at the hold bound never loses a count update",
+              detail);
+        __atomic_fetch_and(&m[0].count, ~ROBUST_SPARE_COUNT_BIT, __ATOMIC_SEQ_CST);
+        while (ok-- > 0)
+            (void) pthread_mutex_unlock(&m[0]);
+    } else {
+        test_fail("robust relock count race prerequisite", "hold or thread");
+    }
+    for (int i = 0; i < n; i++)
+        (void) pthread_mutex_unlock(&m[i]);
+    for (int i = 0; i < 64; i++)
+        (void) pthread_mutex_destroy(&m[i]);
+}
+
 
 /* --sync-path-cost: time three kernel paths that the sync and scheduler
  * efficiency work changes, for a before/after comparison of two kernels under
@@ -5521,6 +5808,9 @@ void test_mutex_owner_death(void)
     test_robust_condvar_handoff();
     test_robust_condvar_inconsistent();
     test_robust_held_limit();
+    test_robust_held_limit_recursive();
+    test_robust_held_limit_word_race();
+    test_robust_held_limit_relock_count_race();
     test_robust_owner_process_death();
     test_robust_handoff_owner_death();
     test_nonrobust_owner_thread_death();
@@ -5563,6 +5853,7 @@ void test_sync(void)
     test_pi_two_mutex_cycle_detects_deadlock();
     test_pi_large_pid();
     test_pi_contender_timeout_does_not_match_reused_tid();
+    test_pi_owner_exit_frees_idle_turnstile();
     test_condvar_hash_collision_wait_unblocks();
     test_condvar_wait_pi_mutex_handoff();
     test_condvar_wait_loan_drop_with_ready_thread();
@@ -5683,9 +5974,9 @@ void test_cond_reacquire_cycle(void)
                                              PTHREAD_PROCESS_PRIVATE) == EOK;
     bool made_waiter = outer &&
         pthread_create(&waiter, NULL, cond_cycle_waiter, &c) == EOK;
-    bool made_owner = made_waiter && wait_thread_state(waiter, STATE_CONDVAR) &&
+    bool made_owner = made_waiter && test_thread_blocked(waiter, STATE_CONDVAR) &&
         pthread_create(&owner, NULL, cond_cycle_owner, &c) == EOK;
-    bool queued = made_owner && wait_thread_state(owner, STATE_MUTEX);
+    bool queued = made_owner && test_thread_blocked(owner, STATE_MUTEX);
     pthread_cond_signal(&c.cond);
     if (made_waiter)
         pthread_join(waiter, NULL);
@@ -5775,7 +6066,7 @@ void test_cancel_before_block(void)
                       "semaphore or join target");
             continue;
         }
-        if (kind == CBB_JOIN && !wait_thread_state(cp->target, STATE_DEAD)) {
+        if (kind == CBB_JOIN && !test_thread_blocked(cp->target, STATE_DEAD)) {
             test_fail("cancel before join setup", "target did not reach STATE_DEAD");
             (void) pthread_join(cp->target, NULL);
             continue;
@@ -6024,7 +6315,15 @@ int mutex_waiting_republish(void)
         test_fail("mutex_waiting_republish fixture", "pthread_create");
         goto out;
     }
-    sleep_ms(50); /* W is queued, so the unlock below hands the mutex to it */
+    /* W is queued, so the unlock below hands the mutex to it, and it is past
+     * the lock path the stall is armed on. A fixed pause alone let a W that a
+     * loaded host started late take the stall meant for B.
+     */
+    if (!test_thread_blocked(w, STATE_MUTEX)) {
+        test_fail("mutex_waiting_republish fixture", "W did not block");
+        goto out;
+    }
+    sleep_ms(50);
     if (inject_run("stall-lock", pid, ms) != 0 ||
         stall_watch_start(&watch, "lock") != 0) {
         test_fail("mutex_waiting_republish fixture", "inject refused");
@@ -6213,7 +6512,7 @@ int condvar_interrupt_stale(void)
         test_fail("condvar_interrupt_stale fixture", "cannot create waiter");
         goto out;
     }
-    if (wait_thread_state(result.waiter, STATE_CONDVAR) &&
+    if (test_thread_blocked(result.waiter, STATE_CONDVAR) &&
         !inject_run("stall-force-ready", pid, "10000") &&
         !stall_watch_start(&watch, "force-ready") &&
         !pthread_create(&interrupt, NULL, cis_interrupt, &result)) {
@@ -6227,7 +6526,7 @@ int condvar_interrupt_stale(void)
     pthread_cond_signal(&cis_cond);
     pthread_mutex_unlock(&cis_mutex);
     if (entered)
-        check(wait_thread_state(result.waiter, STATE_NANOSLEEP),
+        check(test_thread_blocked(result.waiter, STATE_NANOSLEEP),
               "waiter entered its new sleep before interrupt resumed",
               "new wait state was not observed");
     if (watch.pid > 0)
@@ -6405,7 +6704,7 @@ static void wait_rewait_case(enum rewait_kind kind)
             rewait_stop_sender(&r, sender, true);
         goto out;
     }
-    if (wait_thread_state(r.target, state) &&
+    if (test_thread_blocked(r.target, state) &&
         !inject_run(cancel ? "stall-cancel" : "stall-force-ready", pid,
                     "10000") &&
         !stall_watch_start(&watch, cancel ? "cancel" : "force-ready") &&
@@ -6419,7 +6718,7 @@ static void wait_rewait_case(enum rewait_kind kind)
     rewait_wake(&r);
     if (entered) {
         (void) test_wait_flag(&r.woken, 1, 3000);
-        rewaited = atomic_load(&r.woken) && wait_thread_state(r.target, state);
+        rewaited = atomic_load(&r.woken) && test_thread_blocked(r.target, state);
         snprintf(what, sizeof what, "target waits again before the %s resumes",
                  name);
         check(rewaited, what, "the second wait was not observed");
@@ -6430,7 +6729,7 @@ static void wait_rewait_case(enum rewait_kind kind)
         (void) pthread_join(waker, &waker_rc);
     if (rewaited) {
         sleep_ms(200);
-        held = wait_thread_state(r.target, state);
+        held = test_thread_blocked(r.target, state);
     }
     rewait_wake(&r);
     /* A receive that ended early (the second, or the first when the stall was
@@ -6608,7 +6907,7 @@ int sync_kill_handoff(void)
         return 0;
     }
     (void) test_pin_mask(1U);
-    if (wait_thread_state(waiter, STATE_SEM) &&
+    if (test_thread_blocked(waiter, STATE_SEM) &&
         !inject_run("stall-sync-waker", pid, "10000") &&
         !stall_watch_start(&watch, "sync-waker") &&
         !pthread_create(&waker, NULL, sync_kill_waker, &sem)) {
@@ -6782,7 +7081,7 @@ static void blk_case(int kind, bool cancel, bool race)
             pthread_create(&c->target, NULL, blk_target, c) == EOK;
         if (!have_target ||
             (kind == BLK_REPLY &&
-             !wait_thread_state(c->target, STATE_RECEIVE))) {
+             !test_thread_blocked(c->target, STATE_RECEIVE))) {
             test_fail(what, "target thread");
             goto out;
         }
@@ -6805,20 +7104,20 @@ static void blk_case(int kind, bool cancel, bool race)
         held = held && stall_watch_entered(&watch);
     } else {
         atomic_store(&c->go, 1);
-        held = wait_thread_state(th, state[kind]);
+        held = test_thread_blocked(th, state[kind]);
     }
 
     rc = cancel ? pthread_cancel(th) : __thread_destroy((int) th, 0, (void *) 42);
     stall_watch_finish(&watch);
 
     /* A thread the request missed stays blocked: never join it unseen. */
-    bool gone = wait_thread_state(th, STATE_DEAD);
+    bool gone = test_thread_blocked(th, STATE_DEAD);
     check(held && rc == 0 && gone, what,
           !held ? "thread was not held at the wait"
                 : "the request was lost: thread still blocked");
     if (!gone) {
         (void) __thread_destroy((int) th, 0, NULL);
-        if (!wait_thread_state(th, STATE_DEAD))
+        if (!test_thread_blocked(th, STATE_DEAD))
             return; /* leave everything it may still touch */
     }
     (void) pthread_join(th, &ret);
@@ -6989,7 +7288,7 @@ static void dw_notify_timeout(void)
         /* A rejected re-arm must leave the original target in place. */
         rejected = armed && dw_inject("stall-ready", (pthread_t) 0, 0) == 1;
         atomic_store(&r.go, 1);
-        held = armed && wait_thread_state(th, STATE_RECEIVE);
+        held = armed && test_thread_blocked(th, STATE_RECEIVE);
         if (held)
             (void) msg_send_notification(coid, 10, DW_CODE, 0);
         taken = held && inject_run("site-wait", "ready", NULL) == 0;
@@ -7044,7 +7343,7 @@ static void dw_sleep_switch(void)
         return;
     }
     if (pthread_create(&th, NULL, dw_sleeper, &z) == EOK) {
-        armed = wait_thread_state(th, STATE_SEM) &&
+        armed = test_thread_blocked(th, STATE_SEM) &&
                 dw_inject("stall-switch", th, DW_STALL_MS) == 0;
         (void) sem_post(&z.go);
         taken = armed && inject_run("site-wait", "switch", NULL) == 0;
@@ -7068,6 +7367,11 @@ static void *dw_past_sleeper(void *raw)
     (void) test_pin_mask(DW_AWAY_FROM_BOOT);
     while (!atomic_load(&z->go))
         (void) __sched_yield();
+    /* The deadline is set here, just before the call, so it is still ahead at
+     * the call's check however late a loaded host ran this thread after go.
+     */
+    (void) clock_gettime(CLOCK_MONOTONIC, &z->until);
+    cvr_ts_add_ms(&z->until, DW_DEADLINE_MS);
     z->rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &z->until, NULL);
     return NULL;
 }
@@ -7089,8 +7393,6 @@ static void dw_sleep_past(void)
     if (pthread_create(&th, NULL, dw_past_sleeper, &z) == EOK) {
         sleep_ms(10);
         held = dw_inject("stall-block", th, DW_STALL_MS) == 0;
-        (void) clock_gettime(CLOCK_MONOTONIC, &z.until);
-        cvr_ts_add_ms(&z.until, DW_DEADLINE_MS);
         atomic_store(&z.go, 1);
 
         /* No helper process while the hart is held: reaping one waits for a
@@ -7128,11 +7430,6 @@ enum {
     DWC_SS_PRIO = 30,
     DWC_LOW_PRIO = 10
 };
-
-static unsigned long long dwc_now_ns(void)
-{
-    return test_mono_ns();
-}
 
 /* Make the caller sporadic; budget and period in ms. */
 static int ssw_sporadic(int prio, int low, int max_repl, long budget, long period)
@@ -7172,7 +7469,7 @@ static void *dw_charge_high(void *raw)
 
     atomic_store(&c->hi_ready, set_fifo_prio(DWC_HIGH_PRIO) == EOK ? 1 : -1);
     (void) sem_wait(&c->hi_go);
-    atomic_store(&c->hi_ns, dwc_now_ns());
+    atomic_store(&c->hi_ns, test_mono_ns());
     return NULL;
 }
 
@@ -7243,7 +7540,7 @@ static bool dw_charge_once(struct dw_charge *c, bool queued, bool sem)
         while (!atomic_load(&c->entering))
             sleep_ms(1);
         sleep_ms(DWC_STALL_MS / 4);
-        atomic_store(&c->post_ns, dwc_now_ns());
+        atomic_store(&c->post_ns, test_mono_ns());
         if (queued)
             (void) sem_post(&c->hi_go);
 
@@ -7396,13 +7693,13 @@ static void *ssw_thread(void *raw)
          * before the budget given back is spent: with no long gap until then,
          * the priority is read there.
          */
-        start = dwc_now_ns();
+        start = test_mono_ns();
         if (ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 8, 300, 400) == -1)
             return NULL;
         for (int ms = 0; ms < 1000; ms++) {
-            last = dwc_now_ns();
+            last = test_mono_ns();
             dw_spin_ms(1);
-            now = dwc_now_ns();
+            now = test_mono_ns();
             if (last - start > 290000000ULL && now - last > 50000000ULL) {
                 w->prio = ssw_prio();
                 return NULL;
@@ -7427,11 +7724,11 @@ static void *ssw_thread(void *raw)
         /* Dropped by the first block, replenished a period after it began to
          * run, and held there when it blocks again.
          */
-        last = dwc_now_ns();
+        last = test_mono_ns();
         if (ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 1, 300, 1000) == -1)
             return NULL;
         sleep_ms(DW_SLEEP_MS);
-        while (dwc_now_ns() - last < 1100000000ULL)
+        while (test_mono_ns() - last < 1100000000ULL)
             ;
         sleep_ms(DW_SLEEP_MS);
         w->prio = ssw_prio();
@@ -7583,24 +7880,24 @@ static void *ss_unswitched_thread(void *raw)
 
     /* Not by its creator, which would be preempted there by this thread. */
     (void) test_pin_mask(1U);
-    start = dwc_now_ns();
+    start = test_mono_ns();
     if (ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 1, 900, SSU_PERIOD_MS) == -1) {
         atomic_store(&u->ready, -1);
         return NULL;
     }
 
     atomic_store(&u->ready, 1);
-    while (!atomic_load(&u->go) || dwc_now_ns() - start < SSU_RUN_MS * 1000000ULL)
+    while (!atomic_load(&u->go) || test_mono_ns() - start < SSU_RUN_MS * 1000000ULL)
         ;
-    sleep_at = dwc_now_ns();
+    sleep_at = test_mono_ns();
     sleep_ms(DWC_SLEEP_MS);
-    u->slept_ms = (int) ((dwc_now_ns() - sleep_at) / 1000000);
+    u->slept_ms = (int) ((test_mono_ns() - sleep_at) / 1000000);
     u->after = ssw_prio();
     dw_spin_ms(1);
     sleep_ms(DW_SLEEP_MS);
-    while (ssw_prio() != DWC_SS_PRIO && dwc_now_ns() - start < 3000000000ULL)
+    while (ssw_prio() != DWC_SS_PRIO && test_mono_ns() - start < 3000000000ULL)
         dw_spin_ms(1);
-    u->back_ms = (int) ((dwc_now_ns() - start) / 1000000);
+    u->back_ms = (int) ((test_mono_ns() - start) / 1000000);
     return NULL;
 }
 
@@ -7664,7 +7961,7 @@ struct ss_set {
 static void *ss_set_thread(void *raw)
 {
     struct ss_set *s = raw;
-    unsigned long long start = dwc_now_ns();
+    unsigned long long start = test_mono_ns();
     struct sched_param prio = {.sched_priority = DWC_SS_PRIO - 5};
 
     if (ssw_sporadic(DWC_SS_PRIO, DWC_LOW_PRIO, 1, 300, 1000) == -1)
@@ -7689,7 +7986,7 @@ static void *ss_set_thread(void *raw)
     do {
         dw_spin_ms(5);
         s->later = ssw_prio();
-    } while (s->later == s->after && dwc_now_ns() - start < 3000000000ULL);
+    } while (s->later == s->after && test_mono_ns() - start < 3000000000ULL);
     return NULL;
 }
 
@@ -7852,14 +8149,14 @@ static void dw_policy_shootdown(void)
         return;
     }
     (void) test_pin_mask(1U << DW_SEND_HART);
-    from = dwc_now_ns();
-    while (dwc_now_ns() - from < DWS_RUN_MS * 1000000ULL)
+    from = test_mono_ns();
+    while (test_mono_ns() - from < DWS_RUN_MS * 1000000ULL)
         dw_spin_ms(1);
     atomic_store(&d.stop, 1);
 
     /* Without a system call: one that needs a stuck hart would not return. */
     while (atomic_load(&d.ended) != 2 &&
-           dwc_now_ns() - from < (DWS_RUN_MS + DWS_WAIT_MS) * 1000000ULL)
+           test_mono_ns() - from < (DWS_RUN_MS + DWS_WAIT_MS) * 1000000ULL)
         ;
     snprintf(detail, sizeof detail, "%d policy changes, %d shootdowns, %d of 2 ended",
              atomic_load(&d.flips), atomic_load(&d.flushes), atomic_load(&d.ended));
@@ -7886,7 +8183,7 @@ static void dw_yield_switch(void)
     if (pthread_create(&th, NULL, dw_yielder, &y) == EOK) {
         for (int i = 0; i < 300 && !atomic_load(&y.ready); i++)
             sleep_ms(10);
-        armed = atomic_load(&y.ready) == 1 && wait_thread_state(th, STATE_SEM) &&
+        armed = atomic_load(&y.ready) == 1 && test_thread_blocked(th, STATE_SEM) &&
                 dw_inject("stall-switch", th, DW_STALL_MS) == 0;
         (void) sem_post(&y.go);
         taken = armed && inject_run("site-wait", "switch", NULL) == 0;
@@ -7991,7 +8288,7 @@ int boot_tick_catch_up(void)
         pthread_t caller;
         long t0, due, woke, late;
 
-        if (!wait_thread_state(b.waiter, STATE_SEM) ||
+        if (!test_thread_blocked(b.waiter, STATE_SEM) ||
             inject_run("stall-force-ready", pid, ms) != 0)
             break;
         atomic_store(&b.calling, 0);
@@ -8138,7 +8435,7 @@ static int dw_yield_clock_round(struct dw_clock_read *r, bool *taken)
         for (int i = 0; i < 300 && !atomic_load(&y.ready); i++)
             sleep_ms(10);
         stage = atomic_load(&y.ready) == 1 ? 1 : 0;
-        if (stage == 1 && wait_thread_state(th, STATE_SEM))
+        if (stage == 1 && test_thread_blocked(th, STATE_SEM))
             stage = 2;
         if (stage == 2 && pthread_getcpuclockid(th, &r->cid) == 0)
             stage = 3;
@@ -8349,7 +8646,7 @@ static void kw_reprio_stop(struct inject_serve *k)
     }
     for (int i = 0; i < 300 && !w.t_made; i++)
         sleep_ms(10);
-    ready = w.t_made == 1 && wait_thread_state(w.t, STATE_READY);
+    ready = w.t_made == 1 && test_thread_blocked(w.t, STATE_READY);
     armed =
         ready && inject_serve_cmd(k, "stall-reprio %d %d %d", (int) getpid(),
                                   (int) w.t, KW_HOLD_MS) == 0;
@@ -8457,8 +8754,8 @@ static void kw_ready_reprio(struct inject_serve *k)
         return;
     }
     (void) kw_pin(1U, ~0U);
-    if (!wait_thread_state(t.tid, STATE_SEM) ||
-        !wait_thread_state(u.tid, STATE_SEM) || !(spun = kw_rr_spin(&w, &s1))) {
+    if (!test_thread_blocked(t.tid, STATE_SEM) ||
+        !test_thread_blocked(u.tid, STATE_SEM) || !(spun = kw_rr_spin(&w, &s1))) {
         test_fail(what, "fixture: threads did not block, or no spinner");
         goto out;
     }
@@ -8484,7 +8781,7 @@ static void kw_ready_reprio(struct inject_serve *k)
     if (!(spun = kw_rr_spin(&w, &s1)))
         goto out;
     (void) sem_post(&u.sem); /* U is queued at T's old priority */
-    (void) wait_thread_state(u.tid, STATE_READY);
+    (void) test_thread_blocked(u.tid, STATE_READY);
     kw_rr_free(&w, s1);
     spun = false;
     check(test_wait_flag(&u.ran, 1, 2000), what,
@@ -8538,7 +8835,7 @@ static void *kw_queue_change(void *raw)
 
     (void) kw_pin(1U << 3, 1U << 3);
     q->rc = pthread_setschedprio(q->t.tid, KW_LOW + 1);
-    q->done_ns = dwc_now_ns();
+    q->done_ns = test_mono_ns();
     return NULL;
 }
 
@@ -8560,7 +8857,7 @@ static bool kw_queue_once(struct inject_serve *k, struct kw_queue *q, bool *ran)
         (void) sem_destroy(&q->t.sem);
         return false;
     }
-    if (wait_thread_state(q->t.tid, STATE_SEM) &&
+    if (test_thread_blocked(q->t.tid, STATE_SEM) &&
         inject_serve_cmd(k, "stall-reprio-lock %d %d %d", pid, (int) q->t.tid,
                          KQ_LOOK_MS) == 0 &&
         inject_serve_cmd(k, "stall-ready-link %d %d %d", pid, (int) q->t.tid,
@@ -8569,9 +8866,9 @@ static bool kw_queue_once(struct inject_serve *k, struct kw_queue *q, bool *ran)
         changing = true;
         held = inject_serve_cmd(k, "site-wait reprio-lock") == 0;
     }
-    posted = dwc_now_ns();
+    posted = test_mono_ns();
     (void) sem_post(&q->t.sem); /* returns once the thread is on its queue */
-    linked = dwc_now_ns();
+    linked = test_mono_ns();
     if (changing)
         (void) pthread_join(change, NULL);
     held = held && inject_serve_cmd(k, "site-status ready-link") == 0;
@@ -8621,7 +8918,7 @@ static void kw_steal(struct inject_serve *k, bool stop)
     }
     for (int i = 0; i < 300 && !w.t_made; i++)
         sleep_ms(10);
-    ready = w.t_made == 1 && wait_thread_state(w.t, STATE_READY);
+    ready = w.t_made == 1 && test_thread_blocked(w.t, STATE_READY);
     armed = ready && inject_serve_cmd(k, "stall-steal %d %d %d", (int) getpid(),
                                       (int) w.t, KW_HOLD_MS) == 0;
     if (armed) {
@@ -8693,7 +8990,7 @@ static void kw_adj_steal(struct inject_serve *k)
     }
     for (int i = 0; i < 300 && !w.t_made; i++)
         sleep_ms(10);
-    armed = w.t_made == 1 && wait_thread_state(w.t, STATE_READY) &&
+    armed = w.t_made == 1 && test_thread_blocked(w.t, STATE_READY) &&
             inject_serve_cmd(k, "stall-reprio-lock %d %d %d", (int) getpid(),
                              (int) w.t, KW_HOLD_MS) == 0 &&
             pthread_create(&call, NULL, kw_adj_call, &w) == EOK;
@@ -8797,7 +9094,7 @@ static int kw_unready_once(struct inject_serve *k,
     }
     made = test_start_thread(&t.tid, SCHED_FIFO, KW_LOW, kw_queue_target,
                              &t) == EOK;
-    if (!made || !wait_thread_state(t.tid, STATE_SEM)) {
+    if (!made || !test_thread_blocked(t.tid, STATE_SEM)) {
         snprintf(why, n, "fixture: the thread did not wait");
         goto out;
     }
@@ -8811,10 +9108,10 @@ static int kw_unready_once(struct inject_serve *k,
                              KQ_LINK_MS) == 0;
     if (armed) {
         snprintf(line, sizeof line, "poke %d %d stop\n", pid, (int) t.tid);
-        sent = dwc_now_ns();
+        sent = test_mono_ns();
         inject_serve_send(k2, line);
         held = kw_site_poll(k, "reprio-lock");
-        posted = dwc_now_ns();
+        posted = test_mono_ns();
         (void) sem_post(&t.sem); /* returns once the thread is on its queue */
         stopped = inject_serve_line(k2, line, sizeof line) && atoi(line) == 0;
         held = held && inject_serve_cmd(k, "site-status ready-link") == 0;
@@ -8926,7 +9223,7 @@ static int kw_ready_raise_once(struct inject_serve *k,
         return -1;
     }
     (void) kw_pin(1U, ~0U);
-    if (!wait_thread_state(t.tid, STATE_SEM) || !(spun = kw_rr_spin(&w, &s1))) {
+    if (!test_thread_blocked(t.tid, STATE_SEM) || !(spun = kw_rr_spin(&w, &s1))) {
         snprintf(why, n, "fixture: thread did not block, or no spinner");
         rc = -1;
         goto out;
@@ -9124,7 +9421,7 @@ static void kw_futile_steal(struct inject_serve *k, bool low)
     }
     for (int i = 0; i < 300 && !w.t_made; i++)
         sleep_ms(10);
-    if (w.t_made == 1 && wait_thread_state(w.t, STATE_READY) &&
+    if (w.t_made == 1 && test_thread_blocked(w.t, STATE_READY) &&
         test_start_thread(&napper, SCHED_FIFO, KW_HIGH, kw_napper, &nap) == EOK) {
         sleep_ms(50); /* the hints settle: a few locks */
         fixture = kw_futile_locks(k, c0);
@@ -9132,7 +9429,7 @@ static void kw_futile_steal(struct inject_serve *k, bool low)
         fixture = fixture && kw_futile_locks(k, c1);
         naps = atomic_load(&nap.rounds);
         yields = atomic_load(&yield.rounds);
-        ok = wait_thread_state(w.t, STATE_READY); /* still queued, not run */
+        ok = test_thread_blocked(w.t, STATE_READY); /* still queued, not run */
         atomic_store(&nap.stop, 1);
         (void) pthread_join(napper, NULL);
     }
@@ -9317,7 +9614,7 @@ static void kw_sporadic_race(struct inject_serve *k)
                                   &s) == EOK;
     armed = witnessed && test_wait_flag(&s.pinned, 1, 2000) &&
             test_wait_flag(&s.witness_pinned, 1, 2000) &&
-            wait_thread_state(witness, STATE_SEM) &&
+            test_thread_blocked(witness, STATE_SEM) &&
             (waits = kw_sched_set_waits(k, s.t, &last)) >= 0 &&
             (armed_ns = test_mono_ns()) != 0 &&
             inject_serve_cmd(k, "stall-sched-set %d %d %d", (int) getpid(),
@@ -9450,7 +9747,7 @@ static int kw_sched_set_free_once(struct inject_serve *k,
                                   &s) == EOK;
     armed = witnessed && test_wait_flag(&s.pinned, 1, 2000) &&
             test_wait_flag(&s.witness_pinned, 1, 2000) &&
-            wait_thread_state(witness, STATE_SEM) &&
+            test_thread_blocked(witness, STATE_SEM) &&
             (waits = kw_sched_set_waits(k, s.t, &last)) >= 0 &&
             inject_serve_cmd(k, "stall-sched-set %d %d %d", (int) getpid(),
                              (int) s.t, 4 * KW_HOLD_MS) == 0 &&
@@ -9483,7 +9780,7 @@ static int kw_sched_set_free_once(struct inject_serve *k,
                    test_mono_ns() - t0 < 1000000000ULL)
                 sleep_ms(1);
             acked = acked && hart == 3 && waiter == (int) out &&
-                    wait_thread_state(witness, STATE_READY);
+                    test_thread_blocked(witness, STATE_READY);
         }
 
         /* The hold ended on the release, not its time: the wake was seen with
@@ -9749,7 +10046,7 @@ void test_cond_reacquire_above_ceiling(void)
         test_fail("condition wait above ceiling", "pthread_create");
         return;
     }
-    bool waiting = wait_thread_state(waiter, STATE_CONDVAR);
+    bool waiting = test_thread_blocked(waiter, STATE_CONDVAR);
     int raise_rc = pthread_setschedprio(waiter, 14);
 
     (void) pthread_cond_signal(&c.cond);

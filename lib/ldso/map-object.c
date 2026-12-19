@@ -14,6 +14,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <elf-range.h>
+
 #include "debug.h"
 #include "dynlink.h"
 
@@ -100,6 +102,7 @@ Obj_Entry *map_object(int fd,
     Elf_Addr relro_page;
     size_t relro_size;
     Elf_Addr text_end;
+    uintptr_t load_end = 0;
 
     hdr = get_elf_header(fd, path, sb, &phdr);
     if (!hdr)
@@ -115,8 +118,9 @@ Obj_Entry *map_object(int fd,
         goto error;
     }
 
-    /* Scan the program header entries, and save key information. We expect that
-     * the loadable segments are ordered by load address.
+    /* Scan the program header entries, and save key information. The loadable
+     * segments must ascend by load address without sharing a page (each is
+     * mapped over its range, which would replace the pages of an earlier one).
      */
     phsize = hdr->e_phnum * sizeof(phdr[0]);
     phlimit = phdr + hdr->e_phnum;
@@ -135,16 +139,35 @@ Obj_Entry *map_object(int fd,
             break;
 
         case PT_LOAD:
-            segs[++nsegs] = phdr;
             if (phdr->p_filesz > phdr->p_memsz) {
                 _ldso_error("%s: PT_LOAD segment %d filesz exceeds memsz", path,
-                            nsegs);
+                            nsegs + 1);
                 goto error;
             }
+
+            /* A PT_LOAD with no memory image maps nothing. Keep it out of
+             * segs[]: the reserved span runs from the first entry to the last,
+             * and only segments that passed the order check may bound it.
+             */
+            if (phdr->p_memsz == 0)
+                break;
+            segs[++nsegs] = phdr;
             if ((segs[nsegs]->p_align & (page_size - 1)) != 0) {
                 _ldso_error("%s: PT_LOAD segment %d not page-aligned", path,
                             nsegs);
                 goto error;
+            }
+            {
+                Elf_Addr end;
+
+                if (elf_addr_add_overflows(phdr->p_vaddr, phdr->p_memsz,
+                                           &end) ||
+                    elf_load_order_bad(phdr->p_vaddr, end, page_size,
+                                       &load_end)) {
+                    _ldso_error("%s: PT_LOAD segment %d out of order", path,
+                                nsegs);
+                    goto error;
+                }
             }
             if ((segs[nsegs]->p_flags & PF_X) == PF_X) {
                 Elf_Addr end;

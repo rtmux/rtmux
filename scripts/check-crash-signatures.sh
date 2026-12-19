@@ -12,7 +12,7 @@ fail=0
 
 # Every message of the strerror() table, and the unknown-error format, inside
 # the kind of line a test prints.
-msgs="$(sed -n 's/^ *\[[A-Z0-9]*\] = "\(.*\)",$/\1/p' "$table")"
+msgs="$(sed -n 's/^ *return "\(.*\)";$/\1/p' "$table")"
 n="$(grep -c . <<<"$msgs")"
 if [ "$n" -lt 30 ]; then
     echo "check-crash-signatures: only $n messages read from $table" >&2

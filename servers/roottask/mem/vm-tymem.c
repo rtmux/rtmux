@@ -424,20 +424,6 @@ fail1:
 }
 
 
-/* Close a descriptor of a typed-memory object, freeing the pmem of an object
- * nothing maps.
- *
- * Parameters:
- *   obp : typed-memory object to close
- */
-void vm_tymem_close(path_object_t *obp)
-{
-    memobj_lock(obp);
-    (void) shmem_done(obp); /* Free up pmem list if possible */
-    memobj_unlock(obp);
-}
-
-
 /* Allocate typed memory backed by the resource database.
  *
  * Walks the object's restriction list, attaching ranges via the hardware
@@ -469,6 +455,9 @@ struct pa_quantum *tymem_rdb_alloc(path_object_t *obp,
     pthread_mutex_lock(&tymem_lock);
 
     do {
+        /* What is left can be less than a halved size: take no more. */
+        if (size > requested_size)
+            size = requested_size;
     restart:
         rl = obp->mem.mm.restriction;
 
@@ -499,7 +488,12 @@ struct pa_quantum *tymem_rdb_alloc(path_object_t *obp,
                     goto fail1;
                 if (size <= __PAGESIZE)
                     goto fail1;
-                size >>= 1;
+
+                /* In whole pages: pa_alloc_fake rounds a run up to one, past
+                 * what the claim covers. Over a page, so half of it is at least
+                 * one.
+                 */
+                size = (size >> 1) & ~(size_t) (__PAGESIZE - 1);
                 goto restart;
             }
         }
@@ -558,6 +552,7 @@ struct pa_quantum *tymem_rdb_alloc_given(path_object_t *obp,
     if (!pq)
         goto fail2;
     pq->flags |= PAQ_FLAG_RDB;
+    *rp = EOK;
     return pq;
 
 fail2:

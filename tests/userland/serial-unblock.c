@@ -29,21 +29,13 @@
 #include <sys/rtmux-core.h>
 #include <sys/wait.h>
 
-#include "test.h"
+#include "test-util.h"
 
 #define SERIAL_DEV "/dev/ser1"
 #define SERIAL_BYTE 'x'
 #define SERIAL_ERR_EXIT 100 /* child open()/read() failed */
 #define SERIAL_EIO_EXIT 102 /* its line was taken from under the read */
 #define SERIAL_READER_FD 10 /* what the child reads its line through */
-
-void sleep_ms(long ms)
-{
-    struct timespec ts = {.tv_sec = ms / 1000,
-                          .tv_nsec = (ms % 1000) * 1000000L};
-
-    nanosleep(&ts, NULL);
-}
 
 /* Foreground job for the single-hart serial preemption test. On a missed
  * interrupt the watchdog returns a normal status, distinguishable from SIGINT.
@@ -151,32 +143,86 @@ static pid_t wait_for(pid_t pid, int *status, long ms)
 }
 
 /* Wait, for ms at most, until the first thread of pid is reply blocked on the
- * server behind tty through its descriptor coid: parked in a read of the line,
- * so bytes injected from now on reach a reader that already waits for them.
+ * server behind tty through its descriptor coid, in a block that began after
+ * the monotonic time after_ns (0: any) and has lasted held_ms or more: parked
+ * in a read of the line, so bytes injected from now on reach a reader that
+ * already waits for them. A block that began after an event is a read made
+ * since; one that lasted is no short wait on the server while the line is set
+ * up, which looks the same.
  */
+struct parked_want {
+    struct _server_info si;
+    int coid;
+    uint64_t after_ns, held_ns;
+};
+
+static int parked_match(const procfs_status *st, const void *arg)
+{
+    const struct parked_want *w = arg;
+
+    return st->state == STATE_REPLY && st->blocked.connect.coid == w->coid &&
+           st->blocked.connect.pid == w->si.pid && st->blocked.connect.chid == w->si.chid &&
+           test_mono_ns() - w->after_ns > st->nsec_since_block &&
+           st->nsec_since_block >= w->held_ns;
+}
+
+static int reader_parked(pid_t pid, int tty, int coid, long ms, uint64_t after_ns,
+                         long held_ms)
+{
+    struct parked_want w = {.coid = coid,
+                            .after_ns = after_ns,
+                            .held_ns = (uint64_t) held_ms * 1000000ULL};
+    int found, fd;
+
+    if (connect_server_info(0, (uint64_t) tty, &w.si) != tty)
+        return 0;
+    if ((fd = test_proc_open(pid)) < 0)
+        return 0;
+    found = test_tid_wait(fd, 1, (int) ms, parked_match, &w);
+    close(fd);
+    return found;
+}
+
 int tty_reader_parked(pid_t pid, int tty, int coid, long ms)
 {
-    struct _server_info si;
-    char path[32];
-    int found = 0, fd;
+    return reader_parked(pid, tty, coid, ms, 0, 0);
+}
 
-    if (connect_server_info(0, (uint64_t) tty, &si) != tty)
-        return 0;
-    snprintf(path, sizeof path, "/proc/%d", (int) pid);
-    if ((fd = open(path, O_RDONLY)) < 0)
-        return 0;
-    for (; ms > 0 && !found; ms -= 10) {
-        procfs_status st = {.tid = 1};
+/* Wait, for ms at most, until the first thread of pid has been in n naps
+ * (STATE_NANOSLEEP) of 200 ms or more, one in progress now counting as the
+ * first. getty takes a nap of a second or more after it has reported a line it
+ * cannot take or a hangup, so this is how the cases know the report is out; the
+ * 10 ms naps between its tries at taking a line are too short to count. Fixed
+ * pauses stood in for this before, and a getty that a loaded host ran late was
+ * killed, or found its line, before it said what the runner counts. Two naps
+ * with a gap too short to sample between them are told apart by the time the
+ * thread has been blocked, which starts again with each.
+ */
+static bool getty_napped(pid_t pid, int n, long ms)
+{
+    uint64_t t0 = test_mono_ns(), last = 0;
+    bool counted = false;
+    int fd, seen = 0;
 
-        if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK || st.tid != 1)
+    if ((fd = test_proc_open(pid)) < 0)
+        return false;
+    while (seen < n && test_mono_ns() - t0 < (uint64_t) ms * 1000000ULL) {
+        procfs_status st;
+
+        if (test_tid_status(fd, 1, &st) != EOK)
             break;
-        found = st.state == STATE_REPLY && st.blocked.connect.coid == coid &&
-                st.blocked.connect.pid == si.pid && st.blocked.connect.chid == si.chid;
-        if (!found)
+        if (st.state != STATE_NANOSLEEP || st.nsec_since_block < last)
+            counted = false; /* out of the nap, or in a new one */
+        last = st.state == STATE_NANOSLEEP ? st.nsec_since_block : 0;
+        if (st.state == STATE_NANOSLEEP && !counted && last >= 200000000ULL) {
+            counted = true;
+            seen++;
+        }
+        if (seen < n)
             sleep_ms(10);
     }
     close(fd);
-    return found;
+    return seen >= n;
 }
 
 /* getty does not end over a line it cannot take, whether it cannot open it or
@@ -202,6 +248,7 @@ static void test_getty_keeps_trying(void)
             continue;
         }
         check(wait_for(pid, &status, 3000) == 0, names[i], "it ended");
+        check(getty_napped(pid, 1, 10000), names[i], "it never said why");
         if (waitpid(pid, &status, WNOHANG) == 0) {
             kill(pid, SIGKILL);
             waitpid(pid, &status, 0);
@@ -258,8 +305,7 @@ static void test_getty_hangup(int *fd, const struct termios *saved)
         reopen_line(fd);
         rc = tcsetattr(*fd, TCSANOW, &hung);
         /* Quiet until getty has reported the hangup: both print here. */
-        sleep_ms(2250);
-        check(rc == 0, "getty set B0", NULL);
+        check(rc == 0 && getty_napped(pid, 1, 10000), "getty set B0", NULL);
         check(kill(pid, SIGKILL) == 0, "getty waits on hung-up line", NULL);
         waitpid(pid, &status, 0);
     }
@@ -277,6 +323,7 @@ static void test_getty_takes_line(int *fd, const struct termios *raw)
     char *argv[] = {"getty", SERIAL_DEV, NULL};
     pid_t pid, reader;
     int status = 0, seen, err;
+    uint64_t asked;
     char why[64];
 
     reader = spawn_reader(0);
@@ -308,20 +355,28 @@ static void test_getty_takes_line(int *fd, const struct termios *raw)
      */
     puts("getty retake begin");
     fflush(stdout);
+    asked = test_mono_ns();
     serial_inject('r');
     serial_inject('o');
     serial_inject(4);
-    sleep_ms(3000);
+    /* getty's read returns the two bytes at ^D, and the line has no end yet:
+     * it reads on, in a read begun after the bytes were asked for.
+     */
+    check(reader_parked(pid, *fd, STDIN_FILENO, 10000, asked, 0),
+          "getty has part of a name and reads on", NULL);
     reopen_line(fd);
     err = tty_revoke(*fd);
     check(err == 0, "the line is taken from under getty", strerror(err));
-    /* It starts over a second after its read fails, and then stays in the read
-     * of its new prompt.
+    /* It starts over after a nap of a second once its read fails, and then
+     * stays in the read of its new prompt: a read begun after the nap, which
+     * a wait while the line is set up does not last as long as. The read the
+     * revoke failed began before the time is taken, and getty reads again only
+     * after its nap; taken once the nap is seen, the time could fall after a
+     * nap that had already ended, and after the new read with it.
      */
-    sleep_ms(3000);
-    seen = tty_reader_parked(pid, *fd, STDIN_FILENO, 10000);
-    sleep_ms(200);
-    check(seen && tty_reader_parked(pid, *fd, STDIN_FILENO, 1) &&
+    asked = test_mono_ns();
+    seen = getty_napped(pid, 1, 10000);
+    check(seen && reader_parked(pid, *fd, STDIN_FILENO, 10000, asked, 200) &&
               waitpid(pid, &status, WNOHANG) == 0,
           "getty takes the line again and waits at a new prompt", NULL);
     puts("getty retake end");
@@ -351,16 +406,16 @@ static void test_getty_says_again(void)
         test_fail("getty says the cause again", strerror(err));
         return;
     }
-    /* Time for getty to find no line there. */
-    sleep_ms(5000);
+    /* Until getty has found no line there and said so. */
+    check(getty_napped(pid, 1, 20000), "getty says again: no line at first",
+          NULL);
     fd = open(SERIAL_DEV, O_RDWR | O_NOCTTY);
     check(fd >= 0 && namespace_symlink(SERIAL_DEV, link_path) == 0,
           "getty says again: the line appears", strerror(errno));
-    /* Twice: a wait on the server while the line is set up looks the same. */
-    int has = tty_reader_parked(pid, fd, STDIN_FILENO, 10000);
-
-    sleep_ms(500);
-    check(has && tty_reader_parked(pid, fd, STDIN_FILENO, 10000),
+    /* In one read for half a second: a wait on the server while the line is
+     * set up looks the same.
+     */
+    check(fd >= 0 && reader_parked(pid, fd, STDIN_FILENO, 10000, 0, 500),
           "getty says again: getty has the line", NULL);
     puts("getty again held");
     fflush(stdout);
@@ -369,14 +424,40 @@ static void test_getty_says_again(void)
         reopen_line(&fd);
     check(unlink(link_path) == 0 && tty_revoke(fd) == 0,
           "getty says again: the line goes", strerror(errno));
-    /* And to find it gone again, a second after it lost it. */
-    sleep_ms(6000);
+    /* And to find it gone again: getty backs off once it has lost the line,
+     * then says why it cannot take it and naps again.
+     */
+    check(getty_napped(pid, 2, 20000), "getty says again: the line is gone",
+          NULL);
     puts("getty again end");
     fflush(stdout);
     kill(pid, SIGKILL);
     waitpid(pid, &status, 0);
     if (fd >= 0)
         close(fd);
+}
+
+/* Wait, for ms at most, until getty (pid) has been in one read of its line for
+ * 200 ms: at its prompt, past the short waits on the server while it takes the
+ * line, which look the same. Each look opens the line afresh, as getty's taking
+ * it leaves a descriptor opened before dead. A fixed second, then 200 ms,
+ * stood in for this before.
+ */
+static bool getty_at_prompt(pid_t pid, long ms)
+{
+    uint64_t end = test_mono_ns() + (uint64_t) ms * 1000000ULL;
+    bool parked = false;
+
+    while (!parked && test_mono_ns() < end) {
+        int mine = open(SERIAL_DEV, O_RDWR | O_NOCTTY);
+
+        parked = mine >= 0 && reader_parked(pid, mine, STDIN_FILENO, 500, 0, 200);
+        if (mine >= 0)
+            close(mine);
+        if (!parked)
+            sleep_ms(10);
+    }
+    return parked;
 }
 
 /* A getty that keeps losing its line waits longer each time before it takes it
@@ -397,27 +478,18 @@ static void test_getty_backs_off(void)
         test_fail("getty backs off", strerror(err));
         return;
     }
-    /* Its own taking of the line leaves the first descriptors here dead. */
-    sleep_ms(1000);
     for (int i = 0; i < 3; i++) {
         struct termios t;
         uint64_t from;
-        int mine = open(SERIAL_DEV, O_RDWR | O_NOCTTY);
-
-        int parked =
-            mine >= 0 && tty_reader_parked(pid, mine, STDIN_FILENO, 10000);
-
-        if (mine >= 0)
-            close(mine);
         /* Opened once getty reads: its taking the line leaves earlier opens
          * dead.
          */
-        mine = parked ? open(SERIAL_DEV, O_RDWR | O_NOCTTY) : -1;
+        int mine = getty_at_prompt(pid, 10000) ? open(SERIAL_DEV, O_RDWR | O_NOCTTY) : -1;
+
         if (mine < 0) {
             test_fail("getty backs off", "getty is not at its prompt");
             break;
         }
-        sleep_ms(200);
         from = test_mono_ns();
         err = tty_revoke(mine);
         close(mine);
@@ -475,7 +547,7 @@ static void *second_open_reader(void *arg)
 static void test_second_open_survives_close(void)
 {
     pthread_t th;
-    int fd1 = open(SERIAL_DEV, O_RDWR), fd2 = open(SERIAL_DEV, O_RDWR), i;
+    int fd1 = open(SERIAL_DEV, O_RDWR), fd2 = open(SERIAL_DEV, O_RDWR), i, parked;
 
     if (fd1 < 0 || fd2 < 0) {
         test_fail("serial_unblock second open", strerror(errno));
@@ -486,12 +558,15 @@ static void test_second_open_survives_close(void)
         test_fail("serial_unblock second-open reader thread", strerror(errno));
         goto out;
     }
-    sleep_ms(500); /* let it park */
+    /* Parked in its read, or the close below would prove nothing. */
+    parked = test_thread_blocked(th, STATE_REPLY);
     close(fd1);
     fd1 = -1;
     sleep_ms(500);
-    check(!second_done, "serial_unblock close of first open keeps second open parked",
-          "read on the second open was dropped by the first open's close");
+    check(parked && !second_done && test_thread_blocked(th, STATE_REPLY),
+          "serial_unblock close of first open keeps second open parked",
+          parked ? "read on the second open was dropped by the first open's close"
+                 : "the reader never parked");
     close(fd2); /* its own open: must release the reader */
     fd2 = -1;
     for (i = 0; i < 200 && !second_done; i++)
@@ -551,7 +626,8 @@ void test_serial_unblock(void)
     check(a > 0, "serial_unblock spawn parked reader", strerror(errno));
     if (a <= 0)
         return;
-    sleep_ms(500); /* let it reach the driver and park */
+    check(tty_reader_parked(a, fd, SERIAL_READER_FD, 20000),
+          "serial_unblock reader parks in the driver", NULL);
     check(kill(a, SIGKILL) == 0, "serial_unblock kill parked reader", NULL);
     reaped = waitpid(a, &status, 0);
     snprintf(why, sizeof why, "pid=%d status=0x%x", (int) reaped, status);
@@ -562,17 +638,19 @@ void test_serial_unblock(void)
     check(b > 0, "serial_unblock spawn replacement", strerror(errno));
     if (b <= 0)
         return;
-    early = wait_for(b, &status, 1000) != 0; /* EBUSY would exit at once */
+    /* EBUSY would exit at once: it must get as far as a read that waits. */
+    early = !tty_reader_parked(b, fd, SERIAL_READER_FD, 20000) ||
+            waitpid(b, &status, WNOHANG) != 0;
     check(!early, "serial_unblock replacement stays blocked (no EBUSY)",
-          "replacement exited before any byte");
-    if (early)
-        return;
-
-    serial_inject(SERIAL_BYTE);
-    check(wait_for(b, &status, 20000) == b && WIFEXITED(status) &&
-              WEXITSTATUS(status) == SERIAL_BYTE,
-          "serial_unblock replacement got the injected byte",
-          "byte lost to the dead reader, or wrong byte");
+          "replacement exited, or never waited, before any byte");
+    if (!early) {
+        serial_inject(SERIAL_BYTE);
+        check(wait_for(b, &status, 20000) == b && WIFEXITED(status) &&
+                  WEXITSTATUS(status) == SERIAL_BYTE,
+              "serial_unblock replacement got the injected byte",
+              "byte lost to the dead reader, or wrong byte");
+    }
+    /* A reader still running would take bytes meant for later cases. */
     if (waitpid(b, &status, WNOHANG) == 0) {
         kill(b, SIGKILL);
         waitpid(b, &status, 0);

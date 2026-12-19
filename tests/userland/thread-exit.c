@@ -58,22 +58,14 @@
 #define EXIT_HEIR_HELD_MASK 4U   /* the held main thread's hart */
 #define EXIT_HEIR_OTHER_MASK 0xbU
 
-static uint64_t now_ns(void)
-{
-    struct timespec ts;
-
-    (void) clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
-}
-
 /* Spin for ms milliseconds. A sleep could end late: a timer expiry may wait
  * for the hart a hold keeps busy.
  */
 static void spin_ms(unsigned ms)
 {
-    uint64_t end = now_ns() + ms * 1000000ULL;
+    uint64_t end = test_mono_ns() + ms * 1000000ULL;
 
-    while (now_ns() < end) {
+    while (test_mono_ns() < end) {
     }
 }
 
@@ -82,10 +74,7 @@ static int reap(pid_t pid)
 {
     int st;
 
-    while (waitpid(pid, &st, 0) != pid)
-        if (errno != EINTR)
-            return -1;
-    return st;
+    return test_waitpid(pid, &st) == pid ? st : -1;
 }
 
 /* libc's system thread takes the slot after the main thread, so a hand-over
@@ -144,8 +133,7 @@ static void check_child_reap(const char *path, char **argv, int sig)
     } else {
         test_fail(label, "bounded waitpid did not reap the child");
     }
-    (void) kill(pid, SIGKILL);
-    (void) test_waitpid_ms(pid, &status, 5000);
+    (void) test_kill_reap_ms(pid, &status, 5000);
 }
 
 void test_thread_exit(void)
@@ -173,7 +161,7 @@ static atomic_ullong exit_heir_second_ns; /* when the second thread exited */
 static void *exit_heir_second(void)
 {
     struct sched_param sp;
-    uint64_t end = now_ns() + 10000000000ULL;
+    uint64_t end = test_mono_ns() + 10000000000ULL;
 
     if (!test_wait_flag(&exit_heir_leaving, 1, 10000))
         return NULL;
@@ -181,11 +169,11 @@ static void *exit_heir_second(void)
      * its slot just before it picks the thread to hand the process to.
      */
     while (__sched_get(0, exit_heir_main, &sp) != -1 || errno != ESRCH)
-        if (now_ns() > end)
+        if (test_mono_ns() > end)
             return NULL;
-    atomic_store(&exit_heir_seen_ns, now_ns());
+    atomic_store(&exit_heir_seen_ns, test_mono_ns());
     spin_ms(EXIT_HEIR_SECOND_MS);
-    atomic_store(&exit_heir_second_ns, now_ns());
+    atomic_store(&exit_heir_second_ns, test_mono_ns());
     return NULL;
 }
 
@@ -384,7 +372,7 @@ static void *exit_flag_leaver(void *arg)
 {
     (void) arg;
     (void) test_pin_mask(EXIT_FLAG_LEAVER_MASK);
-    atomic_store(&exit_flag_left_ns, now_ns());
+    atomic_store(&exit_flag_left_ns, test_mono_ns());
     return NULL; /* held in its exit by STALL_EXIT_FLAG */
 }
 
@@ -427,10 +415,10 @@ int exit_flag_child(void)
     /* Give the leaver its hart and its exit, then grow the vector. */
     spin_ms(100);
     for (int i = 0; i < EXIT_FLAG_FILLERS && !held_ns; i++) {
-        uint64_t t0 = now_ns(), t1;
+        uint64_t t0 = test_mono_ns(), t1;
 
         rc = pthread_create(&th, &attr, exit_flag_filler, NULL);
-        t1 = now_ns();
+        t1 = test_mono_ns();
         if (rc != 0) {
             printf("  INFO  exit flag window: create %d failed: %s\n", i,
                    strerror(rc));
@@ -591,9 +579,9 @@ static void *exit_counted_second(void *arg)
     (void) test_pin_mask(EXIT_COUNTED_MASK);
     if (sem_wait(arg) != 0)
         _exit(2);
-    end = now_ns() + 5000000000ULL;
+    end = test_mono_ns() + 5000000000ULL;
     while (__sched_get(0, exit_counted_main, &sp) != -1 || errno != ESRCH)
-        if (now_ns() > end)
+        if (test_mono_ns() > end)
             _exit(2); /* the main thread never exited: a fixture failure */
     if (timer_settime(exit_counted_timer, 0, &set, NULL) != 0)
         _exit(2);
@@ -750,7 +738,6 @@ int exit_counted_window(void)
 #define CREATE_WINDOW_HOLD_MS "2500"
 #define EXIT_FUNC_HOLD_MS "1500"
 #define CREATE_WINDOW_EXIT_HOLD_MS "5000" /* the second thread's */
-#define CREATE_WINDOW_HELD_MS 100         /* for the create to reach its hold */
 #define CREATE_WINDOW_SNAP_TRIES 100      /* 100 ms apart, for the note */
 #define CREATE_WINDOW_MISSES 5 /* runs the main thread's exit may miss */
 
@@ -804,12 +791,20 @@ static int create_window_run(char *detail, size_t len)
 {
     struct remote_create rc = {
         .func = create_window_last, .mask = EXIT_COUNTED_HELD, .rc = -1};
+    struct inject_serve srv;
     sem_t *ready, *go;
     pthread_t creator;
     char pidarg[16], tidarg[16];
     int st = -1, taken = 0, started = 0, overlapped = 0, elected = 0,
         exit_held = 0, got = -1, overlaps = -1, left = -1;
 
+    /* The helper that sees the create held, started now: a spawn while a hart
+     * is held may wait for it. On the child's harts, not the held one.
+     */
+    if (inject_serve_start_on(&srv, EXIT_COUNTED_MASK) != 0) {
+        snprintf(detail, len, "inject helper failed to start");
+        return 2;
+    }
     rc.pid = spawn_capped("--create-window-child", &ready, &go);
     if (rc.pid > 0) {
         struct timespec until;
@@ -823,12 +818,13 @@ static int create_window_run(char *detail, size_t len)
                   inject_run("stall-thread-create", pidarg,
                              CREATE_WINDOW_HOLD_MS) == 0 &&
                   pthread_create(&creator, NULL, remote_create, &rc) == 0;
-        /* Both exits start once the create is held: the second thread's at
-         * once, the main thread's later. Posted in every case, so a child left
-         * waiting can end.
+        /* Both exits start once the create is held (its site taken): the
+         * second thread's at once, the main thread's later. Posted in every
+         * case, so a child left waiting can end; a create never held fails the
+         * run below.
          */
         if (started)
-            sleep_ms(CREATE_WINDOW_HELD_MS);
+            (void) inject_serve_cmd(&srv, "site-wait thread-create");
         (void) sem_post(go);
         (void) sem_post(go);
         if (started)
@@ -862,6 +858,7 @@ static int create_window_run(char *detail, size_t len)
         (void) inject_run4("stall-exit-flag", "2147483647", "1", "1");
     }
     close_capped(ready, go);
+    inject_serve_stop(&srv);
     snprintf(detail, len,
              "child status %#x, create rc %d errno %d, held %d/%d, "
              "overlapped %d, left in the hold %d, noted %d",

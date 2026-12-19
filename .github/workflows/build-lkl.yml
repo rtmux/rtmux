@@ -73,6 +73,7 @@ jobs:
         with:
           qemu: 'false'
           lkl: 'true'
+          configure: 'false'
 
       - name: Fetch LKL source
         if: steps.arch-cache.outputs.cache-hit != 'true'
@@ -103,3 +104,14 @@ jobs:
           name: lkl-rv64-${{ matrix.personality }}
           path: liblkl-rv64-${{ matrix.personality }}.tar.gz
           retention-days: 3
+
+      # The compiler output is in the job log; the merged configs are not, and
+      # a config that did not take is the usual cause of a failed archive.
+      - if: failure() || cancelled()
+        uses: ./.github/actions/upload-logs
+        with:
+          name: lkl-build-logs-${{ matrix.personality }}
+          include-hidden-files: 'true'
+          extra: |
+            lkl-src/.config
+            lkl-src/tools/lkl/kernel.config

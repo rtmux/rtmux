@@ -43,6 +43,7 @@ int proc_snapshot(pid_t pid, struct proc_snap *s)
     s->fg = qinfo.sess_pgrp;
     s->fd = qinfo.sess_fd;
     s->flags = qinfo.flags;
+    s->tty_hold = __atomic_load_n(&root_proc(pid)->tty_hold, __ATOMIC_RELAXED);
     root_proc_unlock(pid);
     return EOK;
 }
@@ -166,7 +167,7 @@ int proc_jobctl_query(pid_t server, pid_t pid, struct _proc_jobctl_reply *out)
         out->flags |= _JOBCTL_FG;
     else if (jc_orphaned(c.pgrp, c.sid)) /* only a background group matters */
         out->flags |= _JOBCTL_ORPHAN;
-    out->flags |= root_proc(pid)->tty_hold;
+    out->flags |= c.tty_hold;
     return EOK;
 }
 
@@ -390,9 +391,6 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
     int arg2 = msg->i.arg2;
     int rc;
 
-    if (ctp->info.msglen < sizeof msg->i)
-        return EINVAL;
-
     switch (msg->i.subtype) {
     case _PROC_JOBCTL_STATE:
         switch (arg) {
@@ -400,8 +398,16 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
         case _JOBCTL_CONTINUED:
             return jc_state(caller, arg, arg2);
         case _JOBCTL_TTYMASK:
-            root_proc(caller)->tty_hold =
-                (unsigned) arg2 & (_JOBCTL_HOLD_TTIN | _JOBCTL_HOLD_TTOU);
+            /* Under the lock, so the store cannot land in a slot reused for
+             * another process; atomic, as exec clears it without.
+             */
+            if (!root_proc_lock(caller))
+                return ESRCH;
+            __atomic_store_n(
+                &root_proc(caller)->tty_hold,
+                (unsigned) arg2 & (_JOBCTL_HOLD_TTIN | _JOBCTL_HOLD_TTOU),
+                __ATOMIC_RELAXED);
+            root_proc_unlock(caller);
             return EOK;
         default:
             return EINVAL;
@@ -430,6 +436,8 @@ int proc_msg_jobctl(ioserv_context_t *ctp, proc_jobctl_t *msg)
             return jc_debug_own_slot(caller, arg, arg2);
         if ((unsigned) arg == PGRP_DEBUG_EXIT_UNMAP)
             return proc_exit_unmap_fail_arm((pid_t) arg2);
+        if ((unsigned) arg == PGRP_DEBUG_SPAWN_NO_LOADER)
+            return proc_spawn_no_loader_arm((pid_t) arg2);
         if ((unsigned) arg == PGRP_DEBUG_WRITE_FAIL)
             return mem_write_fail_arm(arg2);
         if ((unsigned) arg == PGRP_DEBUG_MSYNC_FAIL)

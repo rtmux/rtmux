@@ -7,6 +7,7 @@
 
 #include <core/globals.h>
 #include "ext-pid.h"
+#include <private/priv-args.h>
 
 /* CRED_DIRTY has no caller left; the slot stays so the priv call ids keep their
  * numbers.
@@ -16,11 +17,6 @@ void kext_cred_dirty(void *data)
     (void) data;
     kcall_err(get_active_thread(get_cpunum()), ENOSYS);
 }
-
-struct kcall_args_cred_get {
-    pid_t pid;
-    struct _cred_info *cip;
-};
 
 /* Copy a process's _cred_info, snapshot under cred_slock, to the caller. */
 void kext_cred_get(void *data)
@@ -39,11 +35,6 @@ void kext_cred_get(void *data)
 
     SETKSTATUS(get_active_thread(get_cpunum()), 0);
 }
-
-struct kcall_args_cred_set {
-    pid_t pid;
-    struct _cred_info *cip;
-};
 
 /* Mark a process's credentials dirty and install a new _cred_info, both under
  * cred_slock.

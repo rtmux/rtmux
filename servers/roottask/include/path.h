@@ -12,7 +12,7 @@
 
 struct object_funcs;
 
-/* path-init.c */
+/* path/init.c */
 void path_init(void);
 int roottask_namespace_link(const char *path,
                             uint32_t nd,
@@ -22,7 +22,7 @@ int roottask_namespace_link(const char *path,
                             enum _file_type file_type,
                             unsigned flags);
 
-/* path-link.c */
+/* path/link.c */
 extern const struct object_funcs server_funcs;
 struct symlink_object;
 int reply_symlink(ioserv_context_t *ctp,
@@ -37,7 +37,7 @@ int path_link(ioserv_context_t *ctp,
               io_link_extra_t *extra);
 int path_node_fullpath(node_t *node, char *path, int pathmax);
 
-/* path-open.c */
+/* path/open.c */
 int path_open(ioserv_context_t *ctp, io_open_t *msg, void *handle, void *extra);
 void path_open_resume(ioserv_context_t *ctp);
 int path_unlink(ioserv_context_t *ctp,
@@ -64,7 +64,7 @@ int path_resolve_servers(ioserv_context_t *ctp,
                          const char *path,
                          struct node_entry *root);
 
-/* path-stats.c */
+/* path/stats.c */
 enum namespace_roundtrip_op {
     NAMESPACE_RT_OPEN = 0,
     NAMESPACE_RT_READLINK,
@@ -162,6 +162,7 @@ int path_shmem_rename(const char *from,
                       int to_dir,
                       const struct _client_info *info);
 int path_shmem_name(const char *path);
+int path_local_name(const char *path);
 int mode_check_access(mode_t mode,
                       uid_t uid,
                       gid_t gid,

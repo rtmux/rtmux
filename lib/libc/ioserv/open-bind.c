@@ -48,10 +48,15 @@ int ioserv_backend_open_bind(ioserv_context_t *ctp,
 
     _ioserv_link_return(link, 1);
 
+    /* The table's reason stands: EBUSY (the id has a binding already) tells a
+     * caller that shares one binding among requests that it is in place.
+     */
     if (_ioserv_handle(&ctp->info, binding, _IOSERV_HANDLE_SET) ==
         (void *) -1) {
+        int err = errno;
+
         free(binding);
-        errno = EINVAL;
+        errno = err;
         return -1;
     }
     ctp->bound = binding;

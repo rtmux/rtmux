@@ -151,6 +151,5 @@ int vm_tymem_open(const char *path,
                   int oflags,
                   path_object_t **obpp,
                   pid_t creator_pid);
-void vm_tymem_close(path_object_t *obp);
 
 #endif

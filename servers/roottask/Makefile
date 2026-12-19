@@ -83,6 +83,7 @@ MEM_OBJECTS = \
 	mem/vm-ctrl.o \
 	mem/vm-fd.o \
 	mem/vm-fd-cleaner.o \
+	mem/vm-fd-hold.o \
 	mem/vm-info.o \
 	mem/vm-map.o \
 	mem/vm-offset.o \
@@ -102,7 +103,6 @@ MEM_OBJECTS = \
 	mem/$(ARCH)/pte-temp-map.o \
 	mem/pa.o \
 	mem/as/debuginfo.o \
-	mem/as/dup.o \
 	mem/as/madvise.o \
 	mem/as/mapinfo.o \
 	mem/as/mcreate.o \

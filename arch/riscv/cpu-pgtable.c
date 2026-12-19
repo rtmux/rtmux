@@ -213,17 +213,3 @@ void cpu_pgdir_free(pagetable_t pgdir)
     }
     pgtable_retire(pgdir, POISON_PGTABLE_ROOT);
 }
-
-/* 0 if unmapped. */
-paddr_t cpu_va2pa(pagetable_t pgdir, uintptr_t va)
-{
-    if (va >= MAXVA)
-        return 0;
-
-    /* Not walk(): the leaf lookup stops at a superpage leaf. */
-    int level;
-    pte_t e;
-    if (!cpu_pte_lookup(pgdir, va, &level, &e))
-        return 0;
-    return (paddr_t) sv39_leaf_paddr(e, level, va, NULL);
-}

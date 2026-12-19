@@ -14,7 +14,6 @@ int anmem_create(path_object_t *obp, void *extra)
     (void) extra;
 
     obp->mem.mm.restriction = restrict_user;
-    obp->mem.mm.pmem_cache = NULL; /* start at head */
     return EOK;
 }
 

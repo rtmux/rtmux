@@ -330,7 +330,8 @@ static void wu_truncate(int fd, char *buf, int reading)
 
 /* Hold first at window and start second behind it. unmap, if not NULL, is the
  * page first copies from, dropped so that its copy fails. 1 if first was held
- * and second, though started, had not finished while first still was.
+ * and second had sent its request and still waited for it while first still
+ * was held.
  */
 static int wu_pair(unsigned window,
                    struct wu_op *first,
@@ -345,8 +346,7 @@ static int wu_pair(unsigned window,
               pthread_create(&a, NULL, wu_run, first) == 0;
     if (started && wu_held(window) &&
         pthread_create(&b, NULL, wu_run, second) == 0) {
-        sleep_ms(100);
-        waited = !atomic_load(&second->done) &&
+        waited = test_thread_sent(b, second->fd) && !atomic_load(&second->done) &&
                  test_window_arm(PGRP_WINDOW_ACTIVE, window);
         if (unmap)
             (void) munmap(unmap, WU_PAGE);

@@ -35,9 +35,9 @@ scan_start = source.index("int fd = obp->fdmem.fd;")
 scan_end = source.index("pthread_cond_broadcast(&fdmem_condvar);", scan_start)
 cleaner = source[scan_start:scan_end + len("pthread_cond_broadcast(&fdmem_condvar);")]
 protocol = re.compile(
-    r"atomic_add\(&fdmem_close_lock, 1\);\s*"
+    r"atomic_add\(&fdmem_holds\.close, 1\);\s*"
     r"(?P<gap>fdmem_unlock\(\);\s*close\(fd\);\s*fdmem_lock\(\);)\s*"
-    r"atomic_sub\(&fdmem_close_lock, 1\);\s*"
+    r"atomic_sub\(&fdmem_holds\.close, 1\);\s*"
     r"pthread_cond_broadcast\(&fdmem_condvar\);")
 match = protocol.search(cleaner)
 if not match or len(protocol.findall(cleaner)) != 1:

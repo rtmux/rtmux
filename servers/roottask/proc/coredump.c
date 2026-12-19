@@ -60,7 +60,9 @@ int proc_coredump(message_context_t *ctp,
         if ((fd = _connect(0, "/proc/dumper", 0, O_WRONLY, 0, _IO_CONNECT_OPEN,
                            0, _IO_FLAG_RD | _IO_FLAG_WR, _FTYPE_DUMPER, 0, 0, 0,
                            0, 0, 0)) != -1) {
-            char buff[2 * (INT_STRLEN_MAXIMUM(int) + 1)];
+            /* "<pid> <limit>": an int, a space, a 64-bit limit and the NUL. */
+            char buff[INT_STRLEN_MAXIMUM(int) + 1 +
+                      INT_STRLEN_MAXIMUM(unsigned long long) + 1];
             char *p;
 
             snprintf(buff, sizeof(buff), "%d", value.sival_int);
@@ -77,8 +79,8 @@ int proc_coredump(message_context_t *ctp,
                 }
                 root_proc_unlock(value.sival_int);
             }
-            if (write(fd, buff, (size_t) (p - buff)) != -1) {
-                /* A Dump file are written.... */
+            /* A short write hands the dumper a truncated request. */
+            if (write(fd, buff, (size_t) (p - buff)) == (ssize_t) (p - buff)) {
                 dumped = 1;
             }
             close(fd);

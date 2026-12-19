@@ -1,0 +1,90 @@
+/*
+ * The toolbox applets, one row each, in the order help lists them:
+ *
+ *   APPLET(name, handler, where, usage)      handler is static in toolbox.c
+ *   APPLET_EXT(name, handler, where, usage)  handler is declared in toolbox.h
+ *
+ * where says how userland/Makefile installs the applet: BIN is a /bin link,
+ * BIN_COPY a /bin copy, SBIN a /sbin copy, NET a /bin link on a
+ * CONFIG_LKL_SERVERS build and INJECT a /bin copy on a CONFIG_DEBUG_INJECT
+ * build. A copy is for an applet whose boot-manifest grant is keyed by its
+ * resolved path, which a link to the toolbox would not keep. The Makefile reads
+ * name and where from the start of each row, so keep a row on one line.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+APPLET("authtest", applet_authtest, BIN, "authtest USER")
+APPLET("basename", applet_basename, BIN, "basename PATH")
+APPLET("cat", applet_cat, BIN, "cat [FILE ...]")
+APPLET("clear", applet_clear, BIN, "clear")
+APPLET("cp", applet_cp, BIN, "cp SRC DST")
+APPLET("crash", applet_crash, BIN, "crash")
+APPLET("cut", applet_cut, BIN, "cut -d DELIM -f LIST | -c LIST [FILE ...]")
+APPLET("date", applet_date, BIN, "date")
+APPLET("df", applet_df, BIN, "df PATH ...")
+APPLET("dirname", applet_dirname, BIN, "dirname PATH")
+APPLET_EXT("dmesg", toolbox_dmesg_main, BIN, "dmesg [-w] [FILE]")
+APPLET("echo", applet_echo, BIN, "echo [-n] [ARG ...]")
+APPLET("env", applet_env, BIN, "env [NAME=VALUE ...] [COMMAND [ARG ...]]")
+APPLET("expr", applet_expr, BIN, "expr EXPRESSION")
+APPLET("false", applet_false, BIN, "false")
+APPLET("find", applet_find, BIN, "find [PATH ...]")
+APPLET_EXT("getty", toolbox_getty_main, SBIN, "getty [TTY | -r TTY]")
+APPLET("grep", applet_grep, BIN, "grep [-cilnqv] PATTERN [FILE ...]")
+APPLET("help", applet_help, BIN, "help")
+APPLET("head", applet_head, BIN, "head [-n LINES] [FILE ...]")
+APPLET("id", applet_id, BIN, "id [USER]")
+APPLET("inject", applet_inject, INJECT, INJECT_USAGE)
+APPLET("kill", applet_kill, BIN, "kill [-SIG] PID ...")
+APPLET("login", applet_login, BIN_COPY, "login [USER]")
+APPLET("less", applet_less, BIN, "less [FILE ...]")
+APPLET("ls", applet_ls, BIN, "ls [-la] [PATH ...]")
+APPLET_EXT("mount", toolbox_mount_main, BIN, "mount [OPTIONS] [SPECIAL NODE]")
+APPLET("more", applet_more, BIN, "more [FILE ...]")
+APPLET("mv", applet_mv, BIN, "mv SRC DST")
+APPLET("not", applet_not, BIN, "not COMMAND [ARG ...]")
+APPLET("nvmestat", applet_nvmestat, BIN, "nvmestat [-f] DEVICE")
+APPLET("printenv", applet_printenv, BIN, "printenv [NAME ...]")
+APPLET("printf", applet_printf, BIN, "printf FORMAT [ARG ...]")
+APPLET("ps", applet_ps, BIN, "ps")
+APPLET("pwd", applet_pwd, BIN, "pwd")
+APPLET("readlink", applet_readlink, BIN, "readlink [-f] FILE ...")
+APPLET("rm", applet_rm, BIN, "rm FILE ...")
+APPLET("seq", applet_seq, BIN, "seq [FIRST [INCREMENT]] LAST")
+APPLET("setconsole", applet_setconsole, BIN, "setconsole DEVICE")
+APPLET_EXT("sh", toolbox_sh_main, BIN, "sh [-i] [-c COMMAND] [SCRIPT]")
+APPLET("shutdown", applet_shutdown, SBIN, "shutdown [-h | -r] [-n]")
+APPLET("sleep", applet_sleep, BIN, "sleep SECONDS")
+APPLET("sort", applet_sort, BIN, "sort [-bfnru] [FILE ...]")
+APPLET("stat", applet_stat, BIN, "stat FILE ...")
+APPLET("stty", applet_stty, BIN, "stty [-a] [[-]isig | [-]tostop | [-]icanon | [-]echo ...]")
+APPLET("sync", applet_sync, BIN, "sync [FILE ...]")
+APPLET("tail", applet_tail, BIN, "tail [-n LINES] [FILE ...]")
+APPLET("tee", applet_tee, BIN, "tee [-a] [FILE ...]")
+APPLET("test", applet_test, BIN, "test EXPR")
+APPLET("top", applet_top, BIN, "top [-n COUNT] [-d SECONDS]")
+APPLET("touch", applet_touch, BIN, "touch FILE ...")
+APPLET("tr", applet_tr, BIN, "tr [-ds] SET1 [SET2]")
+APPLET("true", applet_true, BIN, "true")
+APPLET("uniq", applet_uniq, BIN, "uniq [-cdu] [FILE]")
+APPLET_EXT("vi", toolbox_vi_main, BIN, "vi [FILE]")
+APPLET("wc", applet_wc, BIN, "wc [-lwc] [FILE ...]")
+APPLET("which", applet_which, BIN, "which COMMAND ...")
+APPLET("whoami", applet_whoami, BIN, "whoami")
+APPLET("xargs", applet_xargs, BIN, "xargs [-n MAX] [COMMAND [ARG ...]]")
+APPLET("yes", applet_yes, BIN, "yes [STRING]")
+
+/* Network applets backed by the LKL server; always compiled in. */
+APPLET("dns", applet_dns, NET, "dns [nameserver A.B.C.D [PORT]]")
+APPLET("hello", applet_hello, NET, "hello")
+APPLET("host", applet_host, NET, "host NAME")
+APPLET("httpget", applet_httpget, NET, "httpget")
+APPLET("ifconfig", applet_ifconfig, NET, "ifconfig")
+APPLET("ip", applet_ip, NET, "ip [addr|route|link]")
+APPLET("nc", applet_nc, NET, "nc [-u] HOST PORT TEXT|--http-get|--probe-owners")
+APPLET("netstat", applet_netstat, NET, "netstat [-rn|-l]")
+APPLET("nslookup", applet_nslookup, NET, "nslookup HOST")
+APPLET("ping", applet_ping, NET, "ping [-4] [-c COUNT] [-W SEC] HOST")
+APPLET("route", applet_route, NET, "route")
+APPLET("wget", applet_wget, NET, "wget URL")

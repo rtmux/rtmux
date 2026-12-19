@@ -124,9 +124,8 @@ int rdecl sigevent_notification_target(const struct sigevent *evp)
  * timer_fire) or from timer_activate's kernel extension context.
  *
  * Invariants the caller must honour:
- *   1. In trap context INKERNEL_NOW is clear, so notification_deliver takes the
- *      buffered RTMUX_FLG_THR_NOTIFICATION path and touches no user page; in
- *      timer_activate it is set and the inline copy is correct.
+ *   1. notification_deliver stages the notification on the buffered
+ *      RTMUX_FLG_THR_NOTIFICATION path and touches no user page.
  *   2. No lock is held at entry: ready/force_ready, notification_deliver and
  * the sync chain locks are rank-disjoint from the trap-entry state.
  */

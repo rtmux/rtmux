@@ -6,16 +6,9 @@
  */
 
 #include <core/globals.h>
+#include <private/priv-args.h>
 
 /* roottask's memobj_destroyed (servers/roottask/proc/kext-wrappers.c). */
-struct kcall_args_synchash_rem {
-    paddr_t addr;
-    path_object_t *obp;
-    paddr_t start;
-    paddr_t end;
-    process_t *prp;
-    void *vaddr;
-};
 
 /* Sync objects are not kernel objects: a user sync_t is waited on through the
  * chain-keyed queues of kernel/sync/wait.c, which keep no per-sync state past

@@ -114,12 +114,8 @@ void kernel_init(int argc, char *argv[], char *env[])
     init_cpu();
 
     /* After init_cpu(), which sets up the interrupt tables. */
-    {
-        extern void plic_init(void);
-        extern void plic_inithart(void);
-        plic_init();
-        plic_inithart();
-    }
+    plic_init();
+    plic_inithart();
 
     /* Remaining arguments are for roottask. */
     argc -= (optind - 1);
@@ -142,10 +138,8 @@ void kernel_init(int argc, char *argv[], char *env[])
     optind = -1;
 
     /* -T: trace every event from here on; a crash dumps the ring. */
-    if (kopt.auto_trace) {
-        extern void tr_autostart(void);
+    if (kopt.auto_trace)
         tr_autostart();
-    }
 
     /* Returns through the kernel with idle() running. */
     LOGF_D("kernel_init: ksys_start\n");

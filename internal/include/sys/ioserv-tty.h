@@ -97,6 +97,24 @@ static inline int ioserv_tty_access(const struct tty_owner *line,
     return euid == 0 || (euid != (uid_t) -1 && euid == line->uid) ? 0 : denied;
 }
 
+/* Whether the devctl cmd changes the line or its input, which only the holder
+ * may do: such a command is checked with ioserv_tty_access() first.
+ */
+static inline int ioserv_tty_holder_cmd(uint32_t cmd)
+{
+    switch (cmd) {
+    case DEVCTL_TTY_SET_ATTR:
+    case DEVCTL_TTY_SET_ATTR_DRAIN:
+    case DEVCTL_TTY_SET_ATTR_FLUSH:
+    case DEVCTL_TTY_FLUSH:
+    case DEVCTL_TTY_FLOW:
+    case DEVCTL_TTY_SENDBREAK:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 /* Apply DEVCTL_TTY_SET_OWNER. Returns nonzero when the line moved to a new
  * generation, which ends what the earlier ones were doing on it.
  */

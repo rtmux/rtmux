@@ -999,43 +999,26 @@ static int lklfs_devctl(ioserv_context_t *ctp,
                         io_devctl_t *msg,
                         struct lklfs_ocb *ocb)
 {
-    union {
-        int oflag;
-        int mountflag;
-    } *data = (void *) (msg + 1);
+    int oflag, err;
 
     if (msg->i.devctl_cmd == DEVCTL_GET_FLAGS) {
-        unsigned acc;
-
         if (!ocb)
             return EINVAL;
-        acc = ocb->ioflag & (unsigned) O_ACCMODE;
-        data->oflag = (int) (ocb->ioflag & ~(unsigned) O_ACCMODE);
-        if (acc != 0)
-            data->oflag |= (int) ((acc - 1) & (unsigned) O_ACCMODE);
-        memset(&msg->o, 0, sizeof(msg->o));
-        msg->o.ret_val = EOK;
-        msg->o.nbytes = sizeof(data->oflag);
-        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(data->oflag));
+        oflag = io_oflag(ocb->ioflag, ~0u);
+        return ioserv_devctl_reply(ctp, msg, &oflag, sizeof oflag);
     }
     if (msg->i.devctl_cmd == DEVCTL_SET_FLAGS) {
         if (!ocb)
             return EINVAL;
-        if (msg->i.nbytes < (int32_t) sizeof(data->oflag) ||
-            (size_t) ctp->size < sizeof(*msg) + sizeof(data->oflag))
-            return EINVAL;
-        ocb->ioflag = (ocb->ioflag & ~(unsigned) O_SETFLAG) |
-                      ((unsigned) data->oflag & (unsigned) O_SETFLAG);
+        if ((err = ioserv_devctl_int(ctp, msg, &oflag)) != EOK)
+            return err;
+        ocb->ioflag = io_setflag(ocb->ioflag, oflag);
         return EOK;
     }
     if (msg->i.devctl_cmd == DEVCTL_GET_MOUNT_FLAGS) {
         int flags = lklfs_rw ? 0 : (int) _MOUNT_READONLY;
 
-        memset(&msg->o, 0, sizeof(msg->o));
-        msg->o.ret_val = EOK;
-        msg->o.nbytes = sizeof(flags);
-        memcpy(&msg->o + 1, &flags, sizeof(flags));
-        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(flags));
+        return ioserv_devctl_reply(ctp, msg, &flags, sizeof flags);
     }
     if (msg->i.devctl_cmd == DEVCTL_STATVFS) {
         struct lkl_statfs sfs;
@@ -1048,11 +1031,7 @@ static int lklfs_devctl(ioserv_context_t *ctp,
         if (ret < 0)
             return lkl_errno(ret);
         lkl_statfs_to_statvfs(&sfs, &stv);
-        memset(&msg->o, 0, sizeof(msg->o));
-        msg->o.ret_val = EOK;
-        msg->o.nbytes = sizeof(stv);
-        memcpy(&msg->o + 1, &stv, sizeof(stv));
-        return IOSERV_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(stv));
+        return ioserv_devctl_reply(ctp, msg, &stv, sizeof stv);
     }
     if (msg->i.devctl_cmd == DEVCTL_FS_SYNC) {
         /* sync(2) has no failure code; this commits every LKL mount. */

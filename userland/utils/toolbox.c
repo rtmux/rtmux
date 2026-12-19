@@ -54,74 +54,104 @@
 #define LOGIN_NAME_MAX 32
 #define SHADOW_PATH "/etc/shadow"
 
-static int applet_basename(int argc, char **argv);
-static int applet_authtest(int argc, char **argv);
-static int applet_cat(int argc, char **argv);
-static int applet_clear(int argc, char **argv);
-static int applet_cp(int argc, char **argv);
-static int applet_date(int argc, char **argv);
-static int applet_df(int argc, char **argv);
-static int applet_dirname(int argc, char **argv);
-static int applet_echo(int argc, char **argv);
-static int applet_env(int argc, char **argv);
-static int applet_false(int argc, char **argv);
-static int applet_find(int argc, char **argv);
-static int applet_help(int argc, char **argv);
-static int applet_head(int argc, char **argv);
-static int applet_id(int argc, char **argv);
-static int applet_login(int argc, char **argv);
-static int applet_ls(int argc, char **argv);
-static int applet_less(int argc, char **argv);
-static int applet_more(int argc, char **argv);
-static int applet_mv(int argc, char **argv);
-static int applet_not(int argc, char **argv);
-static int applet_nvmestat(int argc, char **argv);
-static int applet_printenv(int argc, char **argv);
-static int applet_ps(int argc, char **argv);
-static int applet_pwd(int argc, char **argv);
-static int applet_rm(int argc, char **argv);
-static int applet_seq(int argc, char **argv);
-static int applet_setconsole(int argc, char **argv);
-static int applet_shutdown(int argc, char **argv);
-static int applet_sleep(int argc, char **argv);
-static int applet_stat(int argc, char **argv);
-static int applet_stty(int argc, char **argv);
-static int applet_sync(int argc, char **argv);
-static int applet_crash(int argc, char **argv);
-static int applet_inject(int argc, char **argv);
-static int applet_tail(int argc, char **argv);
-static int applet_tee(int argc, char **argv);
-static int applet_test(int argc, char **argv);
-static int applet_top(int argc, char **argv);
-static int applet_touch(int argc, char **argv);
-static int applet_true(int argc, char **argv);
-static int applet_wc(int argc, char **argv);
-static int applet_which(int argc, char **argv);
-static int applet_whoami(int argc, char **argv);
-static int applet_yes(int argc, char **argv);
-static int applet_grep(int argc, char **argv);
-static int applet_tr(int argc, char **argv);
-static int applet_cut(int argc, char **argv);
-static int applet_sort(int argc, char **argv);
-static int applet_uniq(int argc, char **argv);
-static int applet_kill(int argc, char **argv);
-static int applet_xargs(int argc, char **argv);
-static int applet_expr(int argc, char **argv);
-static int applet_printf(int argc, char **argv);
-static int applet_readlink(int argc, char **argv);
-/* Network applets backed by the LKL server. */
-static int applet_dns(int argc, char **argv);
-static int applet_hello(int argc, char **argv);
-static int applet_host(int argc, char **argv);
-static int applet_httpget(int argc, char **argv);
-static int applet_ifconfig(int argc, char **argv);
-static int applet_ip(int argc, char **argv);
-static int applet_nc(int argc, char **argv);
-static int applet_netstat(int argc, char **argv);
-static int applet_nslookup(int argc, char **argv);
-static int applet_ping(int argc, char **argv);
-static int applet_route(int argc, char **argv);
-static int applet_wget(int argc, char **argv);
+/* The usage of inject, too long for its row in toolbox-applets.def. */
+#define INJECT_USAGE                                                           \
+    "inject spin-irqoff HART MS | spin-console HART MS | hang-hart HART | "    \
+    "fail-alloc POOL PID | fail-turnstile PID | site-wait SITE | site-status " \
+    "SITE | site-ended SITE | site-release "                                   \
+    "SITE | site-watch-spin SITE | site-watch imto-disarm | disarm-imto | "    \
+    "imto-arm-is PID | "                                                       \
+    "imto-disarmed | check-stall-arm SITE | check-snapshot | "                 \
+    "check-arm-contract | alloc-status | "                                     \
+    "fail-sched-set PID COUNT | sched-set-status | "                           \
+    "sched-set-displaced MIN | stall-lock PID MS | "                           \
+    "stall-lock-early PID MS | stall-lock-propagated PID MS | "                \
+    "stall-force-ready PID MS | stall-cancel PID MS | "                        \
+    "stall-sync-waker PID MS | sync-wake-claims | "                            \
+    "intr-before-switch PID | intr-after-select PID | intr-select-seen [TID] " \
+    "| "                                                                       \
+    "stall-block PID TID [MS] | stall-ready PID TID MS | stall-steal PID TID " \
+    "MS | "                                                                    \
+    "stall-reprio PID TID MS | stall-reprio-lock PID TID MS | "                \
+    "stall-ready-link PID TID MS | stall-sched-set PID TID MS | "              \
+    "stall-sched-set-free PID TID MS | "                                       \
+    "stall-prio-settle PID TID MS | "                                          \
+    "stall-timer-fire PID TID MS | "                                           \
+    "poke PID TID ready|stop|unblock | sched-stats | steal-stats [CPUS] | "    \
+    "sched-set-waits PID TID | spent-wakes [reset] | sched-set-free-ack | "    \
+    "handed-pin-waits [reset] | "                                              \
+    "as-lock-stats | "                                                         \
+    "serve | "                                                                 \
+    "hold-exit-destroy PID MS | hold-exit-thread PID TID MS | "                \
+    "slow-reap PPID MS | abandon-exec PID | "                                  \
+    "stall-switch PID TID MS | crash [shutdown] | stall-reply-claim PID MS | " \
+    "expect-invalid-reply-claim PID MS | "                                     \
+    "preempt-reply-unblock PID | stall-unblock-race PID MS | "                 \
+    "slow-kpage-zero PID US/COUNT | fail-kpage-zero PID [SKIP] | "             \
+    "kpage-zero-failed | "                                                     \
+    "stall-imto-bounce PID TID MS | stall-block-recheck PID TID MS | "         \
+    "stall-timeout-start PID TID MS | stall-deferred-fire PID TID MS | "       \
+    "deferred-fire-returned | "                                                \
+    "stall-imto-pending PID TID MS | stall-stop-park PID TID MS | "            \
+    "stall-stop-parked PID TID MS | stop-park-readies 0|1 | "                  \
+    "stall-thread-cont PID TID MS | "                                          \
+    "debug-pins fill|give PID | "                                              \
+    "pin PID TID saturate|restore|idle | "                                     \
+    "wake-claim PID TID sleep|intr|copier | "                                  \
+    "fire-ist PID ID | take-race PID TID | take-race-status | "                \
+    "stall-thread-create PID MS | stall-irq-dispatch PID MS | "                \
+    "stall-irq-target PID MS | stall-irq-claim PID MS | "                      \
+    "stall-irq-claim-swap PID MS | stall-irq-mark PID MS | "                   \
+    "irq-heir-arm PID | "                                                      \
+    "irq-heir-passed PID MIN | valid-thp PID TID [exit-held|create-held] | "   \
+    "stall-timer-settime PID MS | stall-notification-lend PID MS | "           \
+    "stall-loan-match PID CHID | "                                             \
+    "stall-stop PID MS | stall-send-handoff PID MS | "                         \
+    "stall-netcon-ready PID MS | stall-runmask-move PID MS | "                 \
+    "stall-remote-end PID MS | stall-remote-forward PID MS | "                 \
+    "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "          \
+    "exit-overlaps MIN | stall-thread-counted PID MS | "                       \
+    "stall-send-lend PID MS | stall-copier PID MS | "                          \
+    "stall-chan-destroy PID MS | stall-force-join PID MS | "                   \
+    "stall-block-release PID TID MS | "                                        \
+    "block-release-sender PID TID [repair] | "                                 \
+    "xfer-trace PID | xfer-stats N | copier-hold-info | "                      \
+    "stall-claim-held PID MS | stall-force-claimed PID MS | "                  \
+    "stall-notify-claim PID MS | stall-notify-status PID MS | "                \
+    "stall-ss-drop PID MS | stall-ss-restore PID MS | "                        \
+    "ss-watch PID TID | switch-unblock PID TID | switch-unblock-taken | "      \
+    "ss-stats N | "                                                            \
+    "stall-seen-ready PID MS [parked|copy|now|dead] | "                        \
+    "stall-cap-peek PID TID | stall-send-pick PID TID | "                      \
+    "stall-cap-sweep PID TID MS | "                                            \
+    "grant-cap PID ipc|pa|debug|process|sched | net-cred PID COID | "          \
+    "net-vthread PID VTID | remote-reach MASK [reset] | "                      \
+    "pte-superpage PID VA | "                                                  \
+    "pte-clear-superpage PID VA | pte-probe PID VA | "                         \
+    "fail-pte-map PID PAGES | fail-pte-table PID [bad] | "                     \
+    "fail-msync map|write|short|collect|collect-all|collect-lost|off | "       \
+    "msync-failed map|write|short|collect|collect-all|collect-lost | "         \
+    "manip-partial MIN | "                                                     \
+    "prio-settle-thread MIN | prio-settle-idle MIN | prio-settle-departure "   \
+    "MAX | "                                                                   \
+    "prio-settle-reset | prio-settle-hold MS | prio-settle-held MIN | "        \
+    "prio-settle-hold-settles MIN | busy-settle-arm PID SPINNER SERVER | "     \
+    "busy-settle-report | rcu-stall-waits HART [reset] | "                     \
+    "poison-process PID | poison-status | poison-release | "                   \
+    "stall-remote-pin PID MS | remote-pin-seen | stall-keydata PID MS | "      \
+    "stall-attach-publish PID MS | stall-event-copied PID MS | "               \
+    "stall-detach PID MS | stall-detach-preempt PID MS | "                     \
+    "stall-detach-woke PID MS | stall-page-refresh PID MS | "                  \
+    "stall-xfer-store PID MS | "                                               \
+    "fail-cred-alloc PID | "                                                   \
+    "soul-grow POOL PID | soul-grow-status"
+
+#define APPLET(name, handler, where, usage) \
+    static int handler(int argc, char **argv);
+#define APPLET_EXT(name, handler, where, usage)
+#include "toolbox-applets.def"
+#undef APPLET
+#undef APPLET_EXT
 
 static char **toolbox_environ(void)
 {
@@ -129,169 +159,11 @@ static char **toolbox_environ(void)
 }
 
 static const struct toolbox_applet applets[] = {
-    {"authtest", applet_authtest, "authtest USER"},
-    {"basename", applet_basename, "basename PATH"},
-    {"cat", applet_cat, "cat [FILE ...]"},
-    {"clear", applet_clear, "clear"},
-    {"cp", applet_cp, "cp SRC DST"},
-    {"crash", applet_crash, "crash"},
-    {"cut", applet_cut, "cut -d DELIM -f LIST | -c LIST [FILE ...]"},
-    {"date", applet_date, "date"},
-    {"df", applet_df, "df PATH ..."},
-    {"dirname", applet_dirname, "dirname PATH"},
-    {"dmesg", toolbox_dmesg_main, "dmesg [-w] [FILE]"},
-    {"echo", applet_echo, "echo [-n] [ARG ...]"},
-    {"env", applet_env, "env [NAME=VALUE ...] [COMMAND [ARG ...]]"},
-    {"expr", applet_expr, "expr EXPRESSION"},
-    {"false", applet_false, "false"},
-    {"find", applet_find, "find [PATH ...]"},
-    {"getty", toolbox_getty_main, "getty [TTY | -r TTY]"},
-    {"grep", applet_grep, "grep [-cilnqv] PATTERN [FILE ...]"},
-    {"help", applet_help, "help"},
-    {"head", applet_head, "head [-n LINES] [FILE ...]"},
-    {"id", applet_id, "id [USER]"},
-    {"inject", applet_inject,
-     "inject spin-irqoff HART MS | spin-console HART MS | hang-hart HART | "
-     "fail-alloc POOL PID | fail-turnstile PID | site-wait SITE | site-status "
-     "SITE | site-ended SITE | site-release "
-     "SITE | site-watch-spin SITE | site-watch imto-disarm | disarm-imto | "
-     "imto-arm-is PID | "
-     "imto-disarmed | check-stall-arm SITE | check-snapshot | "
-     "check-arm-contract | alloc-status | "
-     "fail-sched-set PID COUNT | sched-set-status | "
-     "sched-set-displaced MIN | stall-lock PID MS | "
-     "stall-lock-early PID MS | stall-lock-propagated PID MS | "
-     "stall-force-ready PID MS | stall-cancel PID MS | "
-     "stall-sync-waker PID MS | sync-wake-claims | "
-     "intr-before-switch PID | intr-after-select PID | intr-select-seen [TID] "
-     "| "
-     "stall-block PID TID [MS] | stall-ready PID TID MS | stall-steal PID TID "
-     "MS | "
-     "stall-reprio PID TID MS | stall-reprio-lock PID TID MS | "
-     "stall-ready-link PID TID MS | stall-sched-set PID TID MS | "
-     "stall-sched-set-free PID TID MS | "
-     "stall-prio-settle PID TID MS | "
-     "stall-timer-fire PID TID MS | "
-     "poke PID TID ready|stop|unblock | sched-stats | steal-stats [CPUS] | "
-     "sched-set-waits PID TID | spent-wakes [reset] | sched-set-free-ack | "
-     "handed-pin-waits [reset] | "
-     "as-lock-stats | "
-     "serve | "
-     "hold-exit-destroy PID MS | hold-exit-thread PID TID MS | "
-     "slow-reap PPID MS | abandon-exec PID | "
-     "stall-switch PID TID MS | crash [shutdown] | stall-reply-claim PID MS | "
-     "expect-invalid-reply-claim PID MS | "
-     "preempt-reply-unblock PID | stall-unblock-race PID MS | "
-     "slow-kpage-zero PID US/COUNT | fail-kpage-zero PID [SKIP] | "
-     "kpage-zero-failed | "
-     "stall-imto-bounce PID TID MS | stall-block-recheck PID TID MS | "
-     "stall-timeout-start PID TID MS | stall-deferred-fire PID TID MS | "
-     "deferred-fire-returned | "
-     "stall-imto-pending PID TID MS | stall-stop-park PID TID MS | "
-     "stall-stop-parked PID TID MS | stop-park-readies 0|1 | "
-     "stall-thread-cont PID TID MS | "
-     "debug-pins fill|give PID | "
-     "pin PID TID saturate|restore|idle | "
-     "wake-claim PID TID sleep|intr|copier | "
-     "fire-ist PID ID | take-race PID TID | take-race-status | "
-     "stall-thread-create PID MS | stall-irq-dispatch PID MS | "
-     "stall-irq-target PID MS | stall-irq-claim PID MS | "
-     "stall-irq-claim-swap PID MS | stall-irq-mark PID MS | "
-     "irq-heir-arm PID | "
-     "irq-heir-passed PID MIN | valid-thp PID TID [exit-held|create-held] | "
-     "stall-timer-settime PID MS | stall-notification-lend PID MS | "
-     "stall-loan-match PID CHID | "
-     "stall-stop PID MS | stall-send-handoff PID MS | "
-     "stall-netcon-ready PID MS | stall-runmask-move PID MS | "
-     "stall-remote-end PID MS | stall-remote-forward PID MS | "
-     "stall-exit-heir PID MS | stall-exit-flag PID FLAG_MS GROW_MS | "
-     "exit-overlaps MIN | stall-thread-counted PID MS | "
-     "stall-send-lend PID MS | stall-copier PID MS | "
-     "stall-chan-destroy PID MS | stall-force-join PID MS | "
-     "stall-block-release PID TID MS | "
-     "block-release-sender PID TID [repair] | "
-     "xfer-trace PID | xfer-stats N | copier-hold-info | "
-     "stall-claim-held PID MS | stall-force-claimed PID MS | "
-     "stall-notify-claim PID MS | stall-notify-status PID MS | "
-     "stall-ss-drop PID MS | stall-ss-restore PID MS | "
-     "ss-watch PID TID | switch-unblock PID TID | switch-unblock-taken | "
-     "ss-stats N | "
-     "stall-seen-ready PID MS [parked|copy|now|dead] | "
-     "stall-cap-peek PID TID | stall-send-pick PID TID | "
-     "stall-cap-sweep PID TID MS | "
-     "grant-cap PID ipc|pa|debug|process|sched | net-cred PID COID | "
-     "net-vthread PID VTID | remote-reach MASK [reset] | "
-     "pte-superpage PID VA | "
-     "pte-clear-superpage PID VA | pte-probe PID VA | "
-     "fail-pte-map PID PAGES | fail-pte-table PID [bad] | "
-     "fail-msync map|write|short|collect|collect-all|collect-lost|off | "
-     "msync-failed map|write|short|collect|collect-all|collect-lost | "
-     "manip-partial MIN | "
-     "prio-settle-thread MIN | prio-settle-idle MIN | prio-settle-departure "
-     "MAX | "
-     "prio-settle-reset | prio-settle-hold MS | prio-settle-held MIN | "
-     "prio-settle-hold-settles MIN | busy-settle-arm PID SPINNER SERVER | "
-     "busy-settle-report | rcu-stall-waits HART [reset] | "
-     "poison-process PID | poison-status | poison-release | "
-     "stall-remote-pin PID MS | remote-pin-seen | stall-keydata PID MS | "
-     "stall-attach-publish PID MS | stall-event-copied PID MS | "
-     "stall-detach PID MS | stall-detach-preempt PID MS | "
-     "stall-detach-woke PID MS | stall-page-refresh PID MS | "
-     "stall-xfer-store PID MS | "
-     "fail-cred-alloc PID | "
-     "soul-grow POOL PID | soul-grow-status"},
-    {"kill", applet_kill, "kill [-SIG] PID ..."},
-    {"login", applet_login, "login [USER]"},
-    {"less", applet_less, "less [FILE ...]"},
-    {"ls", applet_ls, "ls [-la] [PATH ...]"},
-    {"mount", toolbox_mount_main, "mount [OPTIONS] [SPECIAL NODE]"},
-    {"more", applet_more, "more [FILE ...]"},
-    {"mv", applet_mv, "mv SRC DST"},
-    {"not", applet_not, "not COMMAND [ARG ...]"},
-    {"nvmestat", applet_nvmestat, "nvmestat [-f] DEVICE"},
-    {"printenv", applet_printenv, "printenv [NAME ...]"},
-    {"printf", applet_printf, "printf FORMAT [ARG ...]"},
-    {"ps", applet_ps, "ps"},
-    {"pwd", applet_pwd, "pwd"},
-    {"readlink", applet_readlink, "readlink [-f] FILE ..."},
-    {"rm", applet_rm, "rm FILE ..."},
-    {"seq", applet_seq, "seq [FIRST [INCREMENT]] LAST"},
-    {"setconsole", applet_setconsole, "setconsole DEVICE"},
-    {"sh", toolbox_sh_main, "sh [-i] [-c COMMAND] [SCRIPT]"},
-    {"shutdown", applet_shutdown, "shutdown [-h | -r] [-n]"},
-    {"sleep", applet_sleep, "sleep SECONDS"},
-    {"sort", applet_sort, "sort [-bfnru] [FILE ...]"},
-    {"stat", applet_stat, "stat FILE ..."},
-    {"stty", applet_stty,
-     "stty [-a] [[-]isig | [-]tostop | [-]icanon | [-]echo ...]"},
-    {"sync", applet_sync, "sync [FILE ...]"},
-    {"tail", applet_tail, "tail [-n LINES] [FILE ...]"},
-    {"tee", applet_tee, "tee [-a] [FILE ...]"},
-    {"test", applet_test, "test EXPR"},
-    {"top", applet_top, "top [-n COUNT] [-d SECONDS]"},
-    {"touch", applet_touch, "touch FILE ..."},
-    {"tr", applet_tr, "tr [-ds] SET1 [SET2]"},
-    {"true", applet_true, "true"},
-    {"uniq", applet_uniq, "uniq [-cdu] [FILE]"},
-    {"vi", toolbox_vi_main, "vi [FILE]"},
-    {"wc", applet_wc, "wc [-lwc] [FILE ...]"},
-    {"which", applet_which, "which COMMAND ..."},
-    {"whoami", applet_whoami, "whoami"},
-    {"xargs", applet_xargs, "xargs [-n MAX] [COMMAND [ARG ...]]"},
-    {"yes", applet_yes, "yes [STRING]"},
-    /* Network applets backed by the LKL server. */
-    {"dns", applet_dns, "dns [nameserver A.B.C.D [PORT]]"},
-    {"hello", applet_hello, "hello"},
-    {"host", applet_host, "host NAME"},
-    {"httpget", applet_httpget, "httpget"},
-    {"ifconfig", applet_ifconfig, "ifconfig"},
-    {"ip", applet_ip, "ip [addr|route|link]"},
-    {"nc", applet_nc, "nc [-u] HOST PORT TEXT|--http-get|--probe-owners"},
-    {"netstat", applet_netstat, "netstat [-rn|-l]"},
-    {"nslookup", applet_nslookup, "nslookup HOST"},
-    {"ping", applet_ping, "ping [-4] [-c COUNT] [-W SEC] HOST"},
-    {"route", applet_route, "route"},
-    {"wget", applet_wget, "wget URL"},
+#define APPLET(name, handler, where, usage) {name, handler, usage},
+#define APPLET_EXT APPLET
+#include "toolbox-applets.def"
+#undef APPLET
+#undef APPLET_EXT
     {NULL, NULL, NULL},
 };
 
@@ -1409,7 +1281,10 @@ static int print_file(const char *applet, const char *path)
 
 #define TOOLBOX_NETD_SLOTS 4
 
-static int net_clone_id(const char *proto, char *id, size_t idsz);
+static int net_clone_id(const char *applet,
+                        const char *proto,
+                        char *id,
+                        size_t idsz);
 static void net_close_id(const char *proto, const char *id);
 static int copy_http_response_fd(const char *applet,
                                  int fd,
@@ -1513,7 +1388,7 @@ static int fetch_http(const char *applet,
     int rc = 1;
     size_t len;
 
-    if (net_clone_id("tcp", id, sizeof(id)) != 0)
+    if (net_clone_id(applet, "tcp", id, sizeof(id)) != 0)
         return 1;
     data_fd = net_dial(applet, "tcp", id, host, port);
     if (data_fd < 0)
@@ -1772,7 +1647,13 @@ static void net_close_id(const char *proto, const char *id)
     close(fd);
 }
 
-static int net_clone_id(const char *proto, char *id, size_t idsz)
+/* Open a new connection id of proto into id; on a failed open, name applet
+ * (NULL keeps quiet, as net_dial does).
+ */
+static int net_clone_id(const char *applet,
+                        const char *proto,
+                        char *id,
+                        size_t idsz)
 {
     char path[32];
     int fd;
@@ -1785,7 +1666,8 @@ static int net_clone_id(const char *proto, char *id, size_t idsz)
      */
     fd = open(path, O_RDONLY);
     if (fd < 0) {
-        fprintf(stderr, "nc: %s: %s\n", path, strerror(errno));
+        if (applet)
+            fprintf(stderr, "%s: %s: %s\n", applet, path, strerror(errno));
         return -1;
     }
     n = read(fd, id, idsz - 1);
@@ -1831,8 +1713,8 @@ static int net_probe_clones(const char *proto)
     char b[8] = "";
     int rc = 0;
 
-    if (net_clone_id(proto, a, sizeof(a)) != 0 ||
-        net_clone_id(proto, b, sizeof(b)) != 0 || !strcmp(a, b)) {
+    if (net_clone_id("nc", proto, a, sizeof(a)) != 0 ||
+        net_clone_id("nc", proto, b, sizeof(b)) != 0 || !strcmp(a, b)) {
         fprintf(stderr, "nc: %s clone probe failed\n", proto);
         rc = 1;
     }
@@ -1849,7 +1731,7 @@ static int net_probe_owner(const char *proto)
     int status;
     int err;
 
-    if (net_clone_id(proto, id, sizeof(id)) != 0)
+    if (net_clone_id("nc", proto, id, sizeof(id)) != 0)
         return 1;
     err = posix_spawn(&pid, "/bin/nc", NULL, NULL, spawn_argv, NULL);
     if (err != EOK) {
@@ -1889,7 +1771,7 @@ static int net_leak_clone(const char *proto)
 {
     char id[8];
 
-    return net_clone_id(proto, id, sizeof(id)) == 0 ? 0 : 1;
+    return net_clone_id("nc", proto, id, sizeof(id)) == 0 ? 0 : 1;
 }
 
 static int net_probe_stale_clone(const char *proto)
@@ -1914,7 +1796,7 @@ static int net_probe_stale_clone(const char *proto)
     for (int i = 0; i < TOOLBOX_NETD_SLOTS; i++)
         ids[i][0] = '\0';
     for (int i = 0; i < TOOLBOX_NETD_SLOTS; i++) {
-        if (net_clone_id(proto, ids[i], sizeof(ids[i])) != 0) {
+        if (net_clone_id("nc", proto, ids[i], sizeof(ids[i])) != 0) {
             fprintf(stderr, "nc: %s stale clone probe failed\n", proto);
             rc = 1;
             break;
@@ -1936,7 +1818,7 @@ static int net_udp_exchange(const char *host,
     int fd;
     ssize_t n;
 
-    if (net_clone_id("udp", id, sizeof(id)) != 0)
+    if (net_clone_id(NULL, "udp", id, sizeof(id)) != 0)
         return -1;
     fd = net_dial(NULL, "udp", id, host, port);
     if (fd < 0)
@@ -2410,7 +2292,7 @@ static int applet_nc(int argc, char **argv)
                 "[--require-content-length]|--probe-owners\n");
         return 1;
     }
-    if (net_clone_id(proto, id, sizeof(id)) != 0)
+    if (net_clone_id("nc", proto, id, sizeof(id)) != 0)
         return 1;
 
     /* Past the clone every exit goes through done_id: so the netd connection
@@ -2670,6 +2552,16 @@ static int applet_mv(int argc, char **argv)
 
     if (argc != 3) {
         fprintf(stderr, "usage: mv SRC DST\n");
+        return 1;
+    }
+
+    /* A rename within one filesystem is atomic. Copy and unlink only when the
+     * names are on different servers or the server has no rename.
+     */
+    if (rename(argv[1], argv[2]) == 0)
+        return 0;
+    if (errno != EXDEV && errno != ENOSYS) {
+        fprintf(stderr, "mv: %s: %s\n", argv[1], strerror(errno));
         return 1;
     }
     rc = applet_cp(argc, argv);
@@ -3270,8 +3162,12 @@ static int applet_sleep(int argc, char **argv)
         fprintf(stderr, "sleep: invalid seconds '%s'\n", argv[1]);
         return 1;
     }
-    while (seconds != 0)
-        seconds = sleep((unsigned) seconds);
+    /* sleep() takes an unsigned: a longer wait goes in pieces. */
+    while (seconds != 0) {
+        unsigned piece = seconds > UINT_MAX ? UINT_MAX : (unsigned) seconds;
+
+        seconds -= piece - sleep(piece);
+    }
     return 0;
 }
 
@@ -3451,6 +3347,57 @@ static int inject_call(unsigned op, uint64_t a0, uint64_t a1)
         return -1;
     }
     return args.ret;
+}
+
+/* The RCU-sched waits, summed over the online harts, that found a hart held in
+ * a stall; with reset, cleared after the read.
+ */
+static int rcu_stall_waits_sum(bool reset)
+{
+    long harts = sysconf(_SC_NPROCESSORS_ONLN);
+    int sum = 0;
+
+    for (long h = 0; h < harts; h++) {
+        int n = inject_call(INJECT_OP_RCU_STALL_WAITS, (uint64_t) h, reset);
+
+        sum += n > 0 ? n : 0;
+    }
+    return sum;
+}
+
+/* One command to a site watcher whose site is held, from its stdin: 'z' clears
+ * the grace-period wait counts and answers 'Z'; 'w' polls, without sleeping,
+ * until a grace-period wait has found a held hart and answers 'W', or 'N' after
+ * INJECT_SPIN_MAX_MS. The watcher is asked because it already runs: a process
+ * spawned while a hart is held may itself wait for that hart.
+ *
+ * Returns false on the end of stdin or any other byte, which release the site.
+ */
+static bool watch_command(void)
+{
+    struct timespec t0, now;
+    int waits;
+    char cmd;
+    ssize_t n;
+
+    while ((n = read(STDIN_FILENO, &cmd, 1)) < 0 && errno == EINTR)
+        ;
+    if (n != 1 || (cmd != 'z' && cmd != 'w'))
+        return false;
+    if (cmd == 'z') {
+        (void) rcu_stall_waits_sum(true);
+        return watch_put('Z');
+    }
+    (void) clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (!(waits = rcu_stall_waits_sum(false))) {
+        (void) sched_yield();
+        (void) clock_gettime(CLOCK_MONOTONIC, &now);
+        if ((now.tv_sec - t0.tv_sec) * 1000 +
+                (now.tv_nsec - t0.tv_nsec) / 1000000 >=
+            INJECT_SPIN_MAX_MS)
+            break;
+    }
+    return watch_put(waits ? 'W' : 'N');
 }
 
 struct inject_arm_case {
@@ -4425,9 +4372,8 @@ static int applet_inject(int argc, char **argv)
                 rc = inject_call(INJECT_OP_SITE_STATUS, site, 0);
         }
         if (watch) {
-            char done;
             if (watch_put(rc == 1 ? 'Y' : 'N'))
-                while (read(STDIN_FILENO, &done, 1) < 0 && errno == EINTR)
+                while (watch_command())
                     ;
             if (disarm_watch)
                 (void) inject_call(INJECT_OP_DISARM_IMTO, 0, 0);
@@ -6240,12 +6186,17 @@ static int kill_signo(const char *name)
         const char *n;
         int s;
     } sigs[] = {
-        {"HUP", SIGHUP},   {"INT", SIGINT},   {"QUIT", SIGQUIT},
-        {"ILL", SIGILL},   {"ABRT", SIGABRT}, {"FPE", SIGFPE},
-        {"KILL", SIGKILL}, {"SEGV", SIGSEGV}, {"PIPE", SIGPIPE},
-        {"ALRM", SIGALRM}, {"TERM", SIGTERM}, {"USR1", SIGUSR1},
-        {"USR2", SIGUSR2}, {"CHLD", SIGCHLD}, {"CONT", SIGCONT},
-        {"STOP", SIGSTOP}, {"TSTP", SIGTSTP}, {NULL, 0},
+        /* Every named signal of <signal.h>. */
+        {"HUP", SIGHUP},   {"INT", SIGINT},       {"QUIT", SIGQUIT},
+        {"ILL", SIGILL},   {"TRAP", SIGTRAP},     {"ABRT", SIGABRT},
+        {"FPE", SIGFPE},   {"KILL", SIGKILL},     {"BUS", SIGBUS},
+        {"SEGV", SIGSEGV}, {"SYS", SIGSYS},       {"PIPE", SIGPIPE},
+        {"ALRM", SIGALRM}, {"TERM", SIGTERM},     {"USR1", SIGUSR1},
+        {"USR2", SIGUSR2}, {"CHLD", SIGCHLD},     {"WINCH", SIGWINCH},
+        {"URG", SIGURG},   {"POLL", SIGPOLL},     {"STOP", SIGSTOP},
+        {"TSTP", SIGTSTP}, {"CONT", SIGCONT},     {"TTIN", SIGTTIN},
+        {"TTOU", SIGTTOU}, {"VTALRM", SIGVTALRM}, {"PROF", SIGPROF},
+        {"XCPU", SIGXCPU}, {"XFSZ", SIGXFSZ},     {NULL, 0},
     };
 
     if (isdigit((unsigned char) name[0]))

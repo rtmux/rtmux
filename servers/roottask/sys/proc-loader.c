@@ -1163,7 +1163,9 @@ void *loader_load(void *parm)
     }
     (void) thread_ctl(RTMUX_TCTL_ALIGN_FAULT, &status);
 
-    /* SPAWN_SETSIGDEF / SPAWN_SETSIGIGN ignored — signals eliminated */
+    /* SPAWN_SETSIGMASK and SPAWN_SETSIGIGN reach the new image as auxiliary
+     * vector entries (loader_signal_aux); nothing here acts on SPAWN_SETSIGDEF.
+     */
 
     if ((fd = connect_attach(0, ROOTTASK_PID, ROOTTASK_CHID, ROOTTASK_COID,
                              0)) == -1) {

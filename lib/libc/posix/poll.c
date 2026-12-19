@@ -251,12 +251,19 @@ static int poll_deadline_passed(const struct timespec *deadline)
  * the level-triggered scan; a timeout returns 0; a signal returns -1/EINTR.
  * timeout_ms == -1 blocks indefinitely. With no waitable descriptor (nfds 0 or
  * all negative) it degenerates to a pure timed/indefinite wait.
+ *
+ * A caught signal reaches the wait one of two ways. A pselect or ppoll wait
+ * (intr 0) gets a pulse on coid from the signal's delivery (pselect_coid). A
+ * plain poll (intr 1) registers as an interruptible waiter for each receive, as
+ * every blocking libc call does, and the delivery breaks the receive with
+ * EINTR.
  */
 static int poll_wait_channel(struct pollfd *fds,
                              nfds_t nfds,
                              int timeout_ms,
                              int chid,
-                             int coid)
+                             int coid,
+                             int intr)
 {
     struct poll_set set = {.fds = fds, .nfds = nfds};
     struct timespec deadline;
@@ -275,6 +282,7 @@ static int poll_wait_channel(struct pollfd *fds,
     pthread_cleanup_push(poll_disarm, &set);
     for (;;) {
         struct _notification pulse;
+        libc_waiter_t w;
         int rc;
 
         ready = poll_arm_all(fds, nfds, coid);
@@ -303,7 +311,11 @@ static int poll_wait_channel(struct pollfd *fds,
                 break;
             }
         }
+        if (intr)
+            __libc_wait_enter(&w);
         rc = msg_receive(chid, &pulse, sizeof pulse, NULL);
+        if (intr)
+            __libc_wait_exit(&w);
         (void) __timer_timeout_r(CLOCK_MONOTONIC, 0, NULL, NULL, NULL);
 
         if (rc == -1) {
@@ -374,7 +386,7 @@ static int poll_block(struct pollfd *fds, nfds_t nfds, int timeout_ms)
     if (poll_chan_create(&ch) == -1)
         return -1;
     pthread_cleanup_push(poll_chan_release, &ch);
-    ready = poll_wait_channel(fds, nfds, timeout_ms, ch.chid, ch.coid);
+    ready = poll_wait_channel(fds, nfds, timeout_ms, ch.chid, ch.coid, 1);
     pthread_cleanup_pop(1);
     return ready;
 }
@@ -384,10 +396,8 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout_ms)
     int ready, waitable = 0;
     nfds_t i;
 
-    if (timeout_ms < -1) {
-        errno = EINVAL;
-        return -1;
-    }
+    if (timeout_ms < 0) /* POSIX: any negative timeout waits forever */
+        timeout_ms = -1;
 
     ready = poll_scan(fds, nfds);
     if (ready)
@@ -434,22 +444,34 @@ static void poll_psel_cancel(void *arg)
     poll_chan_release(&ps->ch);
 }
 
+/* A poll wait, under sigmask if it is not NULL, that more (if not NULL) may
+ * extend by further waits. The mask stays in place across all of them, so a
+ * signal it blocks is never taken between two, and one it lets through ends the
+ * whole wait.
+ */
 int __poll_pselect(struct pollfd *fds,
                    nfds_t nfds,
                    int timeout_ms,
-                   const sigset_t *sigmask)
+                   const sigset_t *sigmask,
+                   __poll_more_t more,
+                   void *arg)
 {
     struct poll_psel ps = {.ch = {.chid = -1, .coid = -1}};
-    int ready, saved;
+    int ready, saved, rc;
 
-    if (!sigmask)
-        return poll(fds, nfds, timeout_ms);
-    if (timeout_ms < -1) {
-        errno = EINVAL;
-        return -1;
+    if (!sigmask) {
+        for (;;) {
+            ready = poll(fds, nfds, timeout_ms);
+            if (ready < 0 || !more)
+                return ready;
+            if ((rc = more(fds, nfds, ready, arg, &timeout_ms)) <= 0)
+                return rc < 0 ? -1 : ready;
+        }
     }
+    if (timeout_ms < 0)
+        timeout_ms = -1;
 
-    if (timeout_ms != 0 && poll_chan_create(&ps.ch) == -1)
+    if ((timeout_ms != 0 || more) && poll_chan_create(&ps.ch) == -1)
         return -1;
 
     if (__libc_signal_pselect_begin(sigmask, ps.ch.coid, &ps.oldmask,
@@ -459,10 +481,21 @@ int __poll_pselect(struct pollfd *fds,
     }
 
     pthread_cleanup_push(poll_psel_cancel, &ps);
-    ready = poll_scan(fds, nfds);
-    if (ready == 0 && timeout_ms != 0)
-        ready =
-            poll_wait_channel(fds, nfds, timeout_ms, ps.ch.chid, ps.ch.coid);
+    for (;;) {
+        ready = poll_scan(fds, nfds);
+        if (ready == 0 && timeout_ms != 0)
+            ready = poll_wait_channel(fds, nfds, timeout_ms, ps.ch.chid,
+                                      ps.ch.coid, 0);
+        if (ready < 0 || !more)
+            break;
+        if ((rc = more(fds, nfds, ready, arg, &timeout_ms)) <= 0) {
+            if (rc < 0)
+                ready = -1;
+            break;
+        }
+        if (timeout_ms < 0)
+            timeout_ms = -1;
+    }
     pthread_cleanup_pop(0);
     saved = errno;
     if (__libc_signal_pselect_end(ps.ch.coid, &ps.oldmask, ps.seq)) {

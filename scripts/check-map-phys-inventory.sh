@@ -8,6 +8,7 @@ scan_map_phys()
             ':!docs/*' \
             ':!Makefile' ':!scripts/check-lkl-domain.sh' \
             ':!scripts/qemu-regress.sh' \
+            ':!scripts/qemu-modes.txt' \
             ':!scripts/check-map-phys-inventory.sh' || true
         return
     fi
@@ -18,7 +19,7 @@ scan_map_phys()
         -type f -print |
     sed 's#^\./##' |
     grep -Ev '(^|/)[^/]*\.(diff|patch)$' |
-    grep -Ev '^(docs/|Makefile$|scripts/check-lkl-domain\.sh$|scripts/qemu-regress\.sh$|scripts/check-map-phys-inventory\.sh$)' |
+    grep -Ev '^(docs/|Makefile$|scripts/check-lkl-domain\.sh$|scripts/qemu-regress\.sh$|scripts/qemu-modes\.txt$|scripts/check-map-phys-inventory\.sh$)' |
     xargs grep -n 'MAP_PHYS' /dev/null 2>/dev/null || true
 }
 

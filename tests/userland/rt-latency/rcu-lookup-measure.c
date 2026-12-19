@@ -16,6 +16,8 @@
 #include <sys/rtmux-core.h>
 #include <sys/siginfo.h>
 
+#include "probe-util.h"
+
 #define DEFAULT_SAMPLES 1000
 #define DEFAULT_BATCH 64
 #define SERVER_STOP_MSG 0x73746f70
@@ -32,14 +34,6 @@ static int monotonic_ns(uint64_t *out)
     if (__clock_time(CLOCK_MONOTONIC, NULL, out) == -1)
         return -1;
     return 0;
-}
-
-static int cmp_u64(const void *a, const void *b)
-{
-    uint64_t av = *(const uint64_t *) a;
-    uint64_t bv = *(const uint64_t *) b;
-
-    return (av > bv) - (av < bv);
 }
 
 static void report(const char *name, uint64_t *samples, int n, int batch)

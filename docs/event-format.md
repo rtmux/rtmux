@@ -185,7 +185,6 @@ change or go with its code.
 | `proc_spawn` | diagnostic | roottask | lcp, loader, pid | `servers/roottask/proc/spawn.c` |
 | `proc_wait` | diagnostic | roottask | child, id, idtype, options, pid | `servers/roottask/proc/wait.c` |
 | `proc_wait_check` | diagnostic | roottask | errno | `servers/roottask/proc/wait.c` |
-| `pte_temp_map` | diagnostic | roottask | len, paddr, type, uva, vaddr | `servers/roottask/mem/mm-temp-map.c` |
 | `stale pmem` | diagnostic | roottask | obp, pq, qpos, run | `servers/roottask/mem/mm-memobj.c` |
 | `sync` | diagnostic | roottask | t | `servers/roottask/sys/sync.c` |
 | `text_open` | diagnostic | roottask | errno | `servers/roottask/path/devtext.c` |

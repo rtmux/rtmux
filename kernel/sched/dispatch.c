@@ -1672,14 +1672,6 @@ static int force_ready_body(thread_t *thp,
     uint32_t wait_seq, retry_seq;
     uint8_t seen; /* the state the switch below went by */
 
-#if CONFIG_PROCESSORS_MAX > 1 && defined(CONFIG_SMP_MSGOPT)
-#ifndef NDEBUG
-    if (thp->internal_flags & RTMUX_ITF_MSG_DELIVERY) {
-        /* kprintf("try to force_ready() state %x.\n",thp->state); */
-    }
-#endif
-#endif
-
     /* Report a non-thread pointer with the caller's return address. */
     if ((TYPE_MASK(thp->type) != TYPE_THREAD) &&
         (TYPE_MASK(thp->type) != TYPE_VTHREAD)) {
@@ -2893,7 +2885,9 @@ static void rdecl ready_default(thread_t *thp)
 {
     thread_t *act;
     kdispatch_t *dpp;
+#if CONFIG_PROCESSORS_MAX > 1
     uint8_t prio = thp->priority;
+#endif
     int was_sendvnc = 0;
 
     inject_ready_stall(thp);
@@ -2971,7 +2965,9 @@ static void rdecl ready_default(thread_t *thp)
     if (!act) {
         SS_MARK_ACTIVATION(thp);
 
-        /* Only idle harts steal, so a busy legal hart is handed thp. */
+        /* A busy hart steals only when it reschedules, so a legal hart is
+         * handed thp.
+         */
 #if CONFIG_PROCESSORS_MAX > 1
         {
             int target = banned_here_target(thp);
@@ -3060,32 +3056,11 @@ static void rdecl ready_default(thread_t *thp)
                                          memory_order_release);
             }
 
-            /* Replacing act inline is disabled ("0 &&"): displacing act
-             * mid-kcall lets another CPU steal and run it concurrently, and
-             * under WAIT_PENDING its links are the wait-list entry. thp is
-             * queued and kernel_exit dispatches it.
+            /* act is never replaced inline: displacing it mid-kcall lets
+             * another CPU steal and run it concurrently, and under WAIT_PENDING
+             * its links are the wait-list entry. thp is queued and kernel_exit
+             * dispatches it.
              */
-            if (0 && !(act->internal_flags & RTMUX_ITF_WAIT_PENDING)) {
-                mark_running(thp);
-
-                thp = act;
-
-                /* Never queue the idle thread: its saved context restarts
-                 * idle() from the top. cpu_idle's wfi loop owns it.
-                 */
-                if (act == pcpu_array[get_cpunum()].pc_idle_thp) {
-                    /* No chk_dispatch(): idle is in neither list nor slot. */
-                    SCHED_UNLOCK_LOCAL();
-                    return;
-                }
-                RR_ADD_PREEMPT_TICK(act);
-                act->state = STATE_READY;
-                DISPATCH_LINK_BEG(dpp, act->priority, act);
-                DISPATCH_SET(dpp, act);
-
-                SS_STOP_RUNNING(act, 1);
-                goto enqueue_done;
-            }
         }
         thread_publish_ready(thp);
 
@@ -3104,35 +3079,14 @@ static void rdecl ready_default(thread_t *thp)
             if (qprio > prio)
                 reprio_tell_boost(dpp, thp, act, qprio);
         }
-    enqueue_done:;
     }
 #else
 
     SS_MARK_ACTIVATION(thp);
 
-    /* Disabled as in the SMP variant above. */
-    if (0 && prio > act->priority &&
-        !(act->internal_flags & RTMUX_ITF_WAIT_PENDING)) {
-        mark_running(thp);
-        thp = act;
-
-        /* Never queue the idle thread (see the SMP variant). */
-        if (act == pcpu_array[get_cpunum()].pc_idle_thp) {
-            chk_dispatch(1);
-            SCHED_UNLOCK_LOCAL();
-            return;
-        }
-
-        RR_ADD_PREEMPT_TICK(act);
-        act->state = STATE_READY;
-        DISPATCH_LINK_BEG(dpp, act->priority, act);
-
-        SS_STOP_RUNNING(act, 1);
-    } else {
-        thread_publish_ready(thp);
-
-        ready_enqueue_client(dpp, thp, ready_queue_prio(thp), was_sendvnc);
-    }
+    /* thp is queued, never run inline, as in the SMP variant above. */
+    thread_publish_ready(thp);
+    ready_enqueue_client(dpp, thp, ready_queue_prio(thp), was_sendvnc);
     DISPATCH_SET(dpp, thp);
 #endif
     /* On SMP each branch above has set the queue's bits already. */
@@ -3407,8 +3361,8 @@ static void rdecl yield_default(void)
                 break;
         }
 
-        /* None here; only idle harts steal by themselves, so if the hints say a
-         * busy hart's queue may hold a peer, let resched_default look.
+        /* None here; a busy hart steals only when it reschedules, so if the
+         * hints say another queue may hold a peer, let resched_default look.
          */
         if (!thp) {
             if (steal_may_find(get_cpunum(), prio))
@@ -3512,10 +3466,6 @@ static void rdecl resched_default(void)
             __atomic_load_n(&prp->max_cpu_time, __ATOMIC_RELAXED);
 
         if (cpu_max != 0) {
-            /* System time first (acquire against the tick's release): a bill
-             * between the reads counts as user time, never the reverse.
-             */
-            uint64_t sys = __atomic_load_n(&prp->system_time, __ATOMIC_ACQUIRE);
             uint64_t run =
                 __atomic_load_n(&prp->running_time, __ATOMIC_RELAXED);
 
@@ -3524,8 +3474,7 @@ static void rdecl resched_default(void)
                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
                 siginfo_t info;
 
-                __atomic_store_n(&prp->cpu_limit_utime,
-                                 (run > sys ? run - sys : 0) + 1,
+                __atomic_store_n(&prp->cpu_limit_utime, run + 1,
                                  __ATOMIC_RELAXED);
                 memset(&info, 0, sizeof info);
                 info.si_signo = SIGXCPU;
@@ -4131,11 +4080,6 @@ int rdecl set_runmask(thread_t *thp, unsigned runmask)
     return 0;
 }
 
-static int rdecl may_thread_run_default(thread_t *thp)
-{
-    return 1;
-}
-
 static void sched_trace_initial_parms_default() {}
 
 static void rdecl debug_moduleinfo_default(process_t *prp,
@@ -4158,7 +4102,6 @@ kdispatch_t *init_scheduler_default(void)
     adjust_priority = adjust_priority_default;
     resched = resched_default;
     yield = yield_default;
-    may_thread_run = may_thread_run_default;
     sched_trace_initial_parms = sched_trace_initial_parms_default;
     debug_moduleinfo = debug_moduleinfo_default;
 

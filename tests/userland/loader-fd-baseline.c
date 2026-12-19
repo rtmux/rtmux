@@ -71,8 +71,7 @@ static int run_probe(const char *which, int expected)
     if (rc != EOK)
         return rc;
     if (!test_waitpid_ms(child, &status, 10000)) {
-        (void) kill(child, SIGKILL);
-        (void) test_waitpid_ms(child, &status, 5000);
+        (void) test_kill_reap_ms(child, &status, 5000);
         return ETIMEDOUT;
     }
     return WIFEXITED(status) && WEXITSTATUS(status) == expected ? EOK : EPROTO;

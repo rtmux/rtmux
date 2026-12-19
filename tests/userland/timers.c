@@ -596,6 +596,122 @@ static void test_timer_timeout_undeliverable_event(void)
           detail);
 }
 
+/* A relative time of UINT64_MAX saturates in the kernel. Wrapped, now plus
+ * UINT64_MAX is now minus one: a timer armed with it fires at once and a timed
+ * receive times out at once. The settime leg expects no expiry within a
+ * second; the timeout leg arms the RECEIVE timeout at UINT64_MAX and expects a
+ * 1 s timer notification, not ETIMEDOUT, to end the wait.
+ */
+static void test_timer_relative_max_saturates(void)
+{
+    struct _itimer it = {.nsec = UINT64_MAX};
+    struct _notification notice;
+    struct sigevent ev;
+    uint64_t ns = 1000000000ULL;
+    int chid, coid, tid, rc, err;
+    char detail[96];
+
+    if (!test_chan_open(0, &chid, &coid)) {
+        test_fail("relative UINT64_MAX timeout fixture", strerror(errno));
+        return;
+    }
+    SIGEV_NOTIFICATION_INIT(&ev, coid, 10, 47, NULL);
+    tid = __timer_create(CLOCK_MONOTONIC, &ev);
+    if (tid == -1) {
+        test_fail("relative UINT64_MAX timeout fixture", strerror(errno));
+        goto out;
+    }
+
+    rc = __timer_settime((timer_t) tid, 0, &it, NULL);
+    if (rc == 0) {
+        /* Over 2^63 ns left: a signed difference would read it as expired. */
+        struct _timer_info info;
+
+        memset(&info, 0, sizeof info);
+        err = __timer_info(0, (timer_t) tid, 0, &info) == -1 ? errno : 0;
+        snprintf(detail, sizeof detail, "errno=%d left=%llu", err,
+                 (unsigned long long) info.otime.nsec);
+        check(err == 0 && info.otime.nsec > (1ULL << 63),
+              "timer_gettime reports a deadline 2^63 ns away as armed", detail);
+    }
+    if (rc == 0 &&
+        __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL, &ns, NULL) != -1) {
+        errno = 0;
+        rc = msg_receive_notification(chid, &notice, sizeof notice, NULL);
+        err = errno;
+        snprintf(detail, sizeof detail, "rc=%d errno=%d", rc, err);
+        check(rc == -1 && err == ETIMEDOUT,
+              "timer_settime relative UINT64_MAX does not fire within 1 s", detail);
+    } else {
+        snprintf(detail, sizeof detail, "arm errno=%d", errno);
+        test_fail("timer_settime relative UINT64_MAX does not fire within 1 s", detail);
+    }
+
+    it.nsec = 1000000000ULL;
+    ns = UINT64_MAX;
+    rc = __timer_settime((timer_t) tid, 0, &it, NULL);
+    if (rc == 0 &&
+        __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL, &ns, NULL) != -1) {
+        errno = 0;
+        rc = msg_receive_notification(chid, &notice, sizeof notice, NULL);
+        err = errno;
+        snprintf(detail, sizeof detail, "rc=%d errno=%d code=%d", rc, err,
+                 rc == 0 ? notice.code : -1);
+        check(rc == 0 && notice.code == 47,
+              "timer_timeout relative UINT64_MAX outlives a 1 s timer", detail);
+    } else {
+        snprintf(detail, sizeof detail, "arm errno=%d", errno);
+        test_fail("timer_timeout relative UINT64_MAX outlives a 1 s timer", detail);
+    }
+    (void) destroy_timer(tid);
+out:
+    (void) __connect_detach((uint64_t) coid);
+    (void) channel_destroy(chid);
+}
+
+/* A period near UINT64_MAX saturates the rearmed deadline too. Wrapped, the
+ * second deadline lands just before the first and the timer refires at once,
+ * every expiry.
+ */
+static void test_timer_period_max_saturates(void)
+{
+    struct _itimer it = {.nsec = 10000000ULL, .interval_nsec = UINT64_MAX - 1000};
+    struct _notification notice;
+    struct sigevent ev;
+    uint64_t ns = 1000000000ULL;
+    int chid, coid, tid, rc, rc2 = 0, err = 0;
+    char detail[96];
+
+    if (!test_chan_open(0, &chid, &coid)) {
+        test_fail("period UINT64_MAX fixture", strerror(errno));
+        return;
+    }
+    SIGEV_NOTIFICATION_INIT(&ev, coid, 10, 48, NULL);
+    tid = __timer_create(CLOCK_MONOTONIC, &ev);
+    if (tid == -1 || __timer_settime((timer_t) tid, 0, &it, NULL) == -1) {
+        test_fail("period UINT64_MAX fixture", strerror(errno));
+        goto out;
+    }
+    rc = -1;
+    if (__timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL, &ns, NULL) != -1)
+        rc = msg_receive_notification(chid, &notice, sizeof notice, NULL);
+    ns = 200000000ULL;
+    if (rc == 0 &&
+        __timer_timeout(CLOCK_MONOTONIC, RTMUX_TIMEOUT_RECEIVE, NULL, &ns, NULL) != -1) {
+        errno = 0;
+        rc2 = msg_receive_notification(chid, &notice, sizeof notice, NULL);
+        err = errno;
+    }
+    snprintf(detail, sizeof detail, "first=%d second=%d errno=%d", rc, rc2, err);
+    check(rc == 0 && rc2 == -1 && err == ETIMEDOUT,
+          "timer period near UINT64_MAX fires once", detail);
+out:
+    if (tid != -1)
+        (void) destroy_timer(tid);
+    (void) __connect_detach((uint64_t) coid);
+    (void) channel_destroy(chid);
+}
+
 static void test_timer_create_notification_bad_coid(void)
 {
     struct sigevent ev;
@@ -1554,7 +1670,7 @@ static bool yield_stress_parked_sum(const pthread_t *tid, int n, uint64_t *sum)
         clockid_t cid;
         struct timespec ts;
 
-        if (!wait_thread_state(tid[i], STATE_SEM) ||
+        if (!test_thread_blocked(tid[i], STATE_SEM) ||
             pthread_getcpuclockid(tid[i], &cid) != 0 ||
             clock_gettime(cid, &ts) != 0)
             return false;
@@ -2209,6 +2325,35 @@ static void test_rlimit_as_concurrent(void)
     rlm_unmap(r[1].v, r[1].n);
 }
 
+/* A MAP_STACK mapping with a guard is charged as data for its stack part
+ * only, which is what its munmap takes back: charging the guard as well left
+ * the guard's size counted for good after each such mapping went away.
+ */
+static void test_rlimit_data_stack_guard(void)
+{
+    const size_t guard = RLM_MALLOC, len = guard + RLM_PAGE;
+    size_t use0, use1;
+    char detail[96];
+    int failed = 0;
+
+    use0 = rlm_usage(RLIMIT_DATA);
+    for (int i = 0; i < RLM_N; i++) {
+        void *p = mmap(NULL, len, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON | MAP_STACK, -1, (off_t) guard);
+
+        if (p == MAP_FAILED) {
+            failed = errno ? errno : -1;
+            break;
+        }
+        (void) munmap(p, len);
+    }
+    use1 = rlm_usage(RLIMIT_DATA);
+    snprintf(detail, sizeof detail, "map errno %d, usage %zu before, %zu after",
+             failed, use0, use1);
+    check(!failed && use0 != RLM_FAILED && use1 == use0,
+          "rlimit_data: a stack's guard is not left charged", detail);
+}
+
 /* RLIMIT_DATA caps private anonymous memory, which is what malloc grows
  * through: a growing malloc fails ENOMEM at the limit and succeeds once the
  * limit is raised. A shared mapping is not data and still fits.
@@ -2622,6 +2767,8 @@ void test_timers(void)
     test_timer_create_unknown_notify_bits();
     test_timer_create_signal_event_rejected();
     test_timer_timeout_undeliverable_event();
+    test_timer_relative_max_saturates();
+    test_timer_period_max_saturates();
     test_timer_create_notification_bad_coid();
 
     /* __timer_destroy success */
@@ -2643,6 +2790,7 @@ void test_timers(void)
     test_rlimit_as();
     test_rlimit_as_concurrent();
     test_rlimit_data();
+    test_rlimit_data_stack_guard();
     test_nanosleep_1ns_storm();
 }
 
@@ -2725,7 +2873,7 @@ static int fire_stale_try(void)
         test_fail("timer fire stale fixture", "pthread_create");
         goto out;
     }
-    if (!wait_thread_state(sleeper, STATE_SEM) ||
+    if (!test_thread_blocked(sleeper, STATE_SEM) ||
         fire_stale_arm((int) getpid(), sleeper, 3000) != 0) {
         test_fail("timer fire stale fixture", "cannot arm the hold");
         (void) sem_post(&f.go);

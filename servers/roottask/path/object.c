@@ -325,15 +325,16 @@ void path_object_detach(path_object_t *obp)
 
 
 #define SHMEM_PREFIX "dev/shmem/"
+#define NAME_PREFIX "dev/name/local/"
 
-/* Whether path names something under /dev/shmem, with no empty, "." or ".."
- * component.
+/* Whether path starts with prefix and continues with one or more components,
+ * none of them empty, "." or "..".
  */
-int path_shmem_name(const char *path)
+static int path_under(const char *path, const char *prefix, size_t prefix_len)
 {
-    if (strncmp(path, SHMEM_PREFIX, sizeof SHMEM_PREFIX - 1) != 0)
+    if (strncmp(path, prefix, prefix_len) != 0)
         return 0;
-    for (path += sizeof SHMEM_PREFIX - 1;;) {
+    for (path += prefix_len;;) {
         size_t len = strcspn(path, "/");
 
         if (len == 0 || (len == 1 && path[0] == '.') ||
@@ -343,6 +344,22 @@ int path_shmem_name(const char *path)
             return 1;
         path += len + 1;
     }
+}
+
+/* Whether path names something under /dev/shmem, with no empty, "." or ".."
+ * component.
+ */
+int path_shmem_name(const char *path)
+{
+    return path_under(path, SHMEM_PREFIX, sizeof SHMEM_PREFIX - 1);
+}
+
+/* Whether path is a name_attach name: under /dev/name/local, with no empty, "."
+ * or ".." component.
+ */
+int path_local_name(const char *path)
+{
+    return path_under(path, NAME_PREFIX, sizeof NAME_PREFIX - 1);
 }
 
 /* Whether the shared memory object may be taken from its name: as unlink, only

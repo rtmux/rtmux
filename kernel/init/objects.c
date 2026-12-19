@@ -61,7 +61,6 @@ void init_objects()
             (void) object_grow(boot_souls[i]);
     }
 
-    extern void sync_init(void);
     sync_init();
 
     /* global_channel_slock is to global_channel_vector what prp->vec_slock is
@@ -144,7 +143,6 @@ void init_objects()
     run_ker_stack_bot = (uintptr_t) _scalloc_pgalign(ksys_stack_size);
     if (!run_ker_stack_bot)
         crash();
-    run_ker_stack_top = run_ker_stack_bot + ksys_stack_size;
     ksys_sp = STACK_INIT(run_ker_stack_bot, ksys_stack_size);
 
     dpp = init_scheduler();
@@ -205,10 +203,7 @@ void init_objects()
             thp->un.lcl.tls->__pid = 1; /* kernel process */
             thp->un.lcl.tls->__tid = (int) (thp->tid + 1);
             /* Idle never exits; a return from one ends in a diagnostic. */
-            {
-                extern void kernel_thread_exit_fallback(void *arg);
-                thp->un.lcl.tls->__exitfunc = kernel_thread_exit_fallback;
-            }
+            thp->un.lcl.tls->__exitfunc = kernel_thread_exit_fallback;
             thp->un.lcl.tls->__owner =
                 (unsigned) ((thp->un.lcl.tls->__pid << 16) |
                             thp->un.lcl.tls->__tid) &
@@ -230,10 +225,7 @@ void init_objects()
             chk_kernel_sp((uintptr_t) ksys_stack[cpu], "init:ksys_stack[cpu]");
             STACK_ALLOC(dummy, ksys_sp, ksys_sp, KSYS_STACK_NBYTES);
             ksys_sp -= __PAGESIZE;
-            {
-                extern void kernel_guard_page(uintptr_t va);
-                kernel_guard_page((uintptr_t) ksys_sp);
-            }
+            kernel_guard_page((uintptr_t) ksys_sp);
         } while (++i < num_processors);
     }
     prp->valid_thp = thp;

@@ -3,7 +3,9 @@
  *
  * Each case runs in a child (syscall_testing --stdio-exit-child CASE) whose
  * stdin and stdout are pipes from the parent. The parent never writes to the
- * child's stdin, so a read of it blocks for as long as the child lives.
+ * child's stdin, so a read of it blocks for as long as the child lives. A case
+ * that exits while another thread is blocked first sees that thread blocked on
+ * its request, and exits 3 if it never is.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -18,11 +20,14 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/poll.h>
+#include <sys/states.h>
 #include <sys/wait.h>
 
 #include "test.h"
 
 #define SE_EXIT_MS 5000 /* a child that has not exited by then is stuck */
+#define SE_MAIN_TID 1   /* the child's main thread, which calls exit() */
 
 static atomic_int se_locked; /* the helper thread holds its stream */
 
@@ -64,11 +69,13 @@ static void *se_writer(void *arg)
 {
     (void) arg;
     /* Hold stdout, which has output in its buffer, across the exit() and let
-     * go of it later: exit() has to wait for it and flush.
+     * go of it once the main thread waits for it there: exit() has to wait
+     * for it and flush. A fixed 300 ms let a main thread that a loaded host
+     * ran late find the stream free, which tested nothing.
      */
     flockfile(stdout);
     atomic_store(&se_locked, 1);
-    sleep_ms(300);
+    (void) test_thread_blocked(SE_MAIN_TID, STATE_MUTEX);
     funlockfile(stdout);
     return NULL;
 }
@@ -95,7 +102,8 @@ int stdio_exit_child(const char *what)
             return 2;
         while (!atomic_load(&se_locked))
             sleep_ms(1);
-        sleep_ms(50); /* and let it block inside fgets */
+        if (!test_thread_sent(t, STDIN_FILENO))
+            return 3; /* it never blocked inside fgets */
         return 0;     /* exit() while another thread holds stdin */
     }
     if (!strcmp(what, "bulk")) {
@@ -105,7 +113,8 @@ int stdio_exit_child(const char *what)
             return 2;
         while (!atomic_load(&se_locked))
             sleep_ms(1);
-        sleep_ms(20); /* let it block in the write */
+        if (!test_thread_sent(t, STDOUT_FILENO))
+            return 3; /* it never blocked in the write */
         return 0;     /* exit() while it is writing */
     }
     if (!strcmp(what, "writer")) {
@@ -181,8 +190,12 @@ static int se_run(const char *what, char *out, size_t len, size_t *total)
         return -2;
     }
 
+    /* The limit is time, not a count of naps: draining a chunk takes time too,
+     * which a loaded host stretched. Each nap ends early on output.
+     */
     rc = -1;
-    for (int ms = 0; ms < SE_EXIT_MS; ms += 10) {
+    for (uint64_t end = test_mono_ns() + SE_EXIT_MS * 1000000ULL;;) {
+        struct pollfd p = {.fd = so[0], .events = POLLIN};
         pid_t w = waitpid(pid, &st, WNOHANG);
 
         if (w == pid) {
@@ -193,8 +206,10 @@ static int se_run(const char *what, char *out, size_t len, size_t *total)
             rc = -2;
             break;
         }
+        if (test_mono_ns() >= end)
+            break;
         se_drain(so[0], out, len, total);
-        sleep_ms(10);
+        (void) poll(&p, 1, 10);
     }
     if (rc < 0) {
         (void) kill(pid, SIGKILL);

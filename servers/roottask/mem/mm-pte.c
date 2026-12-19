@@ -7,20 +7,15 @@
 
 #include <stdatomic.h>
 #include "as.h"
+#include <private/priv-args.h>
 
-/* struct pte_manip + the SPLIT/MANIPULATE/MERGE state machine (do_manipulation)
- * live in kernel/ext/manipulate.c; only the small pte_manipulate orchestrator +
+/* The SPLIT/MANIPULATE/MERGE state machine (do_manipulation) lives in
+ * kernel/ext/manipulate.c; only the small pte_manipulate orchestrator and
  * pte_map remain roottask-side. The kcall_args blob passed through
- * __KSYS_PRIV_MANIPULATE is a "struct pte_manip" whose layout matches the
- * kernel-side definition.
+ * __KSYS_PRIV_MANIPULATE is a struct pte_manip, defined once for both sides in
+ * <private/priv-args.h>.
  */
 #define MSTATE_SPLIT_START 0
-
-struct pte_manip {
-    struct mm_pte_manipulate data;
-    unsigned state;
-    uintptr_t mapped;
-};
 
 
 /* Drive a PTE manipulation through the kernel.
@@ -200,9 +195,6 @@ int pte_map(address_t *adp,
 }
 
 
-/* RUSH3: We're startlingly close to not needing pte_prot() anymore - just
- * RUSH3: two uses: dup.c & msync.c. Think about getting rid of it.
- */
 /* Change the protection of a virtual address range.
  *
  * Parameters:

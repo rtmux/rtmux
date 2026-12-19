@@ -874,10 +874,7 @@ void crash_halt(const char *fmt, ...)
     /* As the trap-handler crash path does, so invariant-check crashes keep the
      * recent trace context.
      */
-    {
-        extern void tr_dump_to_console(void);
-        tr_dump_to_console();
-    }
+    tr_dump_to_console();
 
     crash_rendezvous();
     /* NOTREACHED */
