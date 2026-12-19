@@ -14,7 +14,6 @@
  */
 void **roottask_stack_cache;
 size_t roottask_stack_size;
-#define NO_PURGER (~(size_t) 0)
 
 static kspinlock_t thread_as_slock;
 static int roottask_stack_purge(size_t amount);
@@ -880,24 +879,9 @@ int rdecl thread_create(thread_t *act,
 
     if (!(thp = object_alloc(prp, &thread_souls)))
         return thread_create_failed(prp, EAGAIN);
-    thread_recycle_reset(thp);
+    thread_recycle_reset(thp); /* destroy_claim 0 too: see objects.h */
     thp->process = prp;
     thp->type = TYPE_THREAD;
-    thp->syscall = -1;
-    thp->client = 0;
-    thp->blocked_on_turnstile = NULL;
-    thp->ts_bound_next = NULL;
-    thp->owned_turnstiles.data = NULL;
-    thp->robust_held = NULL;
-    thp->robust_spare = NULL;
-    thp->ts_spare = NULL;
-    thp->robust_nheld = 0;
-    thp->held_ceiling_n = 0;
-    thp->held_ceiling_floor = 0;
-    thp->held_ceiling_saturated = false;
-    thp->stall_reported_ts = 0;
-    thp->destroy_claim = 0; /* see banner in objects.h */
-    thp->pin_count = 0;
     snap_time(&thp->start_time, 1);
 
     if (thread_wait_state_alloc(prp, thp) != ENOERROR) {
@@ -918,7 +902,6 @@ int rdecl thread_create(thread_t *act,
          * buffers in one pgdir. kext_process_startup removes the view before
          * the child's first U-mode thread runs.
          */
-        extern int mm_roottask_view_install(process_t *);
         int rc = mm_roottask_view_install(prp);
         if (rc != EOK) {
             thread_wait_state_free(thp);
@@ -1063,32 +1046,6 @@ retry_add:
     /* Published, not yet run: STALL_THREAD_CREATE can hold this window. */
     inject_thread_create_published(prp);
 
-    if (kcall_op_thread_create_hook) {
-        int r = kcall_op_thread_create_hook(act, prp, evp, thread_create_flags,
-                                            thp);
-        if (r != EOK) {
-            /* thp is already published, so unlike the rollbacks above remove
-             * its slot under vec_slock, then drain readers that looked it up
-             * and wait out pins before thread_soul_free. It never ran, so no
-             * active-hart wait is needed.
-             */
-            kspinlock_lock(&prp->vec_slock);
-            (void) vector_rem(&prp->threads, (unsigned) tid);
-            if (prp->valid_thp == thp)
-                __atomic_store_n(&prp->valid_thp, NULL, __ATOMIC_RELEASE);
-            kspinlock_unlock(&prp->vec_slock);
-            (void) thread_set_as_prp(thp, NULL);
-            rcu_sched_synchronize();
-            (void) tthread_wait_unpinned(thp);
-            if (IS_SCHED_SS(thp) && thp->schedinfo.ss_info) {
-                object_free(prp, &ssinfo_souls, thp->schedinfo.ss_info);
-                thp->schedinfo.ss_info = NULL;
-            }
-            thread_wait_state_free(thp);
-            thread_soul_free(prp, thp);
-            return thread_create_failed(prp, r);
-        }
-    }
     if (prp != act->process) {
         align = kopt.align_fault;
     } else if (act->flags & RTMUX_FLG_THR_ALIGN_FAULT) {
@@ -1673,10 +1630,6 @@ void rdecl thread_destroy(thread_t *thp)
 
         /* unready, not block: thp may not be active. */
         unready(thp, STATE_DEAD);
-
-        if (kcall_op_thread_destroy_hook) {
-            kcall_op_thread_destroy_hook(thp);
-        }
 
         sync_thread_cleanup(thp);
 

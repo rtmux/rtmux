@@ -39,6 +39,9 @@ void rdecl block(void);
 void block_interrupt_wait(void);
 void trace_ring_span(uint64_t *first, uint64_t *last);
 void rdecl unready(thread_t *thp, int newstate);
+void rdecl unready_release(thread_t *thp,
+                           int newstate,
+                           kspinlock_t *to_release);
 void rdecl stop_threads(process_t *prp, unsigned flags, unsigned iflags);
 void rdecl cont_threads(process_t *prp, unsigned flags);
 int rdecl stop_one_thread(process_t *prp,
@@ -141,7 +144,6 @@ void rdecl timer_snapshot(ktimer_t *tip,
                           uint32_t *flags,
                           struct _itimer *itime,
                           struct _itimer *left);
-void rdecl timer_next(uint64_t *nexttime);
 void rdecl timer_next_deadline(uint64_t *nexttime);
 void rdecl timer_deadline_refresh(void);
 
@@ -152,16 +154,15 @@ void rdecl timer_deadline_refresh(void);
 #define CLOCK_OWNER_TIMER 1
 #define CLOCK_OWNER_RR 2
 #define CLOCK_OWNER_SS 3
-#define CLOCK_OWNER_TOD 4
-#define CLOCK_OWNER_STALL 5
+#define CLOCK_OWNER_STALL 4
 
 /* Earliest absolute monotonic-ns deadline idle timer programming must not sleep
  * past on the given hart, across every owner that still needs a wakeup there.
  *
- * The timer wheel, sporadic-server replenishment, TOD adjustment, and the stall
- * detector are all serviced only by the boot CPU, so they contribute only when
- * cpu == boot_cpunum; the round-robin timeslice is per-hart and always uses the
- * given cpu's running thread.
+ * The timer wheel, sporadic-server replenishment, and the stall detector are
+ * all serviced only by the boot CPU, so they contribute only when cpu ==
+ * boot_cpunum; the round-robin timeslice is per-hart and always uses the given
+ * cpu's running thread.
  *
  * Returns all-ones when no owner needs a wakeup on that hart. When owner is
  * non-NULL it receives the winning CLOCK_OWNER_* tag. When cands is non-NULL it

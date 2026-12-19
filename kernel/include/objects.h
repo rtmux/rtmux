@@ -202,7 +202,6 @@ typedef struct process_entry {
     unsigned debug_detaching;
     struct _process_local_storage *pls;
     volatile uint64_t running_time;
-    volatile uint64_t system_time;
 
     /* Written under the child locks, always with a release store. A reader that
      * holds those locks may load it plainly; one that does not (the process
@@ -276,8 +275,8 @@ typedef struct process_entry {
     uint64_t kids_running_time;
     uint64_t kids_system_time;
     uint64_t max_cpu_time; /* in nano-seconds */
-    /* User time (running_time less system_time) when RLIMIT_CPU fired, plus one
-     * so that 0 means it has not; what is billed after is the kill.
+    /* User time (running_time) when RLIMIT_CPU fired, plus one so that 0 means
+     * it has not; what is billed after is the kill.
      */
     uint64_t cpu_limit_utime;
     uint32_t seq;

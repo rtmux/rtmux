@@ -28,7 +28,6 @@ static void *start_kernel_threads(void *dummy)
      * _IO_MMAP messages from roottask.
      */
     {
-        extern void kext_process_bind(void *data);
         pid_t pid = ROOTTASK_PID;
         kext_process_bind(&pid);
         pid = 0;

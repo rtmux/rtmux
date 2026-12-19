@@ -454,6 +454,19 @@ void smp_inject_ap_crash(unsigned cpu);
 #endif
 void plic_init(void);
 void plic_inithart(void);
+int plic_claim(void);
+void plic_complete(int irq);
+void sync_init(void);
+void kernel_thread_exit_fallback(void *arg);
+void kernel_guard_page(uintptr_t va);
+int mm_roottask_view_install(process_t *target_prp);
+void mm_roottask_view_remove(process_t *target_prp);
+void tr_autostart(void);
+void tr_dump_to_console(void);
+void _monitor_start(void);
+void as_switch(process_t *actprp, process_t **pactprp);
+void kext_process_bind(void *data);
+void rdecl set_safe_as(unsigned cpu);
 void cpu_force_fpu_save(thread_t *thp);
 
 /* debug/poison-free.c: freed page tables and thread souls are filled with

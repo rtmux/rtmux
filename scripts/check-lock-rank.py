@@ -79,6 +79,9 @@ FUNC_ANNOTATIONS = {
     # bodies of the SCHED_LOCK* wrappers: their parameter is a dispatch lock.
     ("sched_lock", "l"): "LOCK_CLASS_SCHED",
     ("sched_unlock", "l"): "LOCK_CLASS_SCHED",
+    # channel_retire() (kernel/ipc/channel.c) takes the channel vector's lock
+    # its destroyer passes: prp->vec_slock or global_channel_slock, PROCVEC.
+    ("channel_retire", "chvec_lock"): "LOCK_CLASS_PROCVEC",
 }
 
 # Functions that take the lock their caller passes them, by argument position
@@ -279,7 +282,10 @@ def parse_globals(text):
 
 def parse_functions(text):
     """Yield (name, start, end, scope-vars) for each function body."""
-    for m in re.finditer(r'(^|\n)[A-Za-z_][\w\s\*]*?\b([A-Za-z_]\w*)\s*\('
+    # A GCC attribute (static inline __attribute__((always_inline)) int f()) is
+    # part of the declaration, never its name.
+    for m in re.finditer(r'(^|\n)[A-Za-z_](?:[\w\s\*]|__attribute__\(\([^()]*\)\))*?'
+                         r'\b(?!__attribute__\b)([A-Za-z_]\w*)\s*\('
                          r'([^;{]*?)\)\s*\{', text):
         name = m.group(2)
         i = text.index('{', m.end() - 1)

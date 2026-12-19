@@ -16,7 +16,6 @@ static void syspage_init()
 {
     unsigned i;
     struct cpupage_entry *cpupage;
-    struct kdebug_callback *kdcall;
 
     _syspage_ptr->num_cpu =
         (uint16_t) min_uint((unsigned) PROCESSORS_MAX, _syspage_ptr->num_cpu);
@@ -26,12 +25,8 @@ static void syspage_init()
 
     privateptr = SYSPAGE_ENTRY(system_private);
 
-    if ((kdcall = privateptr->debug_call)) {
-        kdextra = kdcall->extra;
-    }
-
     /* Startup recorded kern_cpupageptr as a PA. */
-    _cpupage_ptr = cpupage =
+    cpupage =
         (struct cpupage_entry *) ((uintptr_t) privateptr->kern_cpupageptr +
                                   KERNEL_VIRT_BASE);
     cpupage->tls = &intr_tls;
@@ -69,11 +64,6 @@ static void syspage_init()
             pcpu_array[i].pc_cpu = i;
         }
     }
-
-    /* User-accessible kcall trampoline: cpu_force_thread_destroyall points a
-     * U-mode thread's PC here so that sret executes the ecall.
-     */
-    kcallptr = (void *) RTMUX_KCALL_UADDR;
 
     qtimeptr = SYSPAGE_ENTRY(qtime);
 

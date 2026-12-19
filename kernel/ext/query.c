@@ -802,23 +802,18 @@ void kext_proc_flags_op(void *data)
     SETKSTATUS(act, EOK);
 }
 
-/* prp's system time, given its running_time as run. Once RLIMIT_CPU has fired,
- * the user time recorded then is final: anything billed after is the kernel's
- * work for the kill (docs/rt-budgets.md, "RLIMIT_CPU stop").
+/* prp's system time, given its running_time as run. Only the kernel's work for
+ * an RLIMIT_CPU kill is system time: once the limit has fired, the user time
+ * recorded then is final and anything billed after is the kill
+ * (docs/rt-budgets.md, "RLIMIT_CPU stop").
  */
 uint64_t process_system_time(const process_t *prp, uint64_t run)
 {
-    uint64_t sys = prp->system_time;
     uint64_t utime = __atomic_load_n(&prp->cpu_limit_utime, __ATOMIC_RELAXED);
 
-    /* system_time is read after run, so a bill landing in between could put it
-     * past run; user time (run less this) must not wrap.
-     */
-    if (sys > run)
-        sys = run;
-    if (utime-- != 0 && run > utime && run - utime > sys)
-        sys = run - utime;
-    return sys;
+    if (utime-- != 0 && run > utime)
+        return run - utime;
+    return 0;
 }
 
 /* RLIMIT_CPU seconds to the max_cpu_time nanoseconds the tick enforces.

@@ -201,10 +201,7 @@ static void ksys_start_roottask_umode(void)
     }
 
     /* kernel_exit calls vm_ops->as() on every switch. */
-    {
-        extern void as_switch(process_t *, process_t **);
-        vm_ops->as = as_switch;
-    }
+    vm_ops->as = as_switch;
 
     ready(thp);
 }

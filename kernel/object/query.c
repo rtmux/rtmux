@@ -14,7 +14,7 @@ static const unsigned vec_offset[] = {
     offsetof(process_t, timers),
 };
 
-/* Bytes a copy of the queried object may take (a channel: its channel_t). */
+/* Bytes a copy of the queried object may take, 0 if it has none. */
 static size_t query_object_size(unsigned type, int subtype)
 {
     switch (type) {

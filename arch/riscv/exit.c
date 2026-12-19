@@ -177,7 +177,6 @@ void __attribute__((noreturn)) kernel_exit(void)
 {
     thread_t *thp;
     unsigned aflags;
-    unsigned loop_count = 0;
 
     xfer_handler_check_exit();
     for (;;) {
@@ -267,16 +266,6 @@ void __attribute__((noreturn)) kernel_exit(void)
             rcu_sched_quiescent();
             set_active_thread(cpu, NULL);
             continue;
-        }
-
-        if (++loop_count > 100) {
-            loop_count = 0;
-        }
-
-        if (!thp) {
-            in_kcall_dec();
-            cpu_idle(cpu);
-            __builtin_unreachable();
         }
 
         interrupt_enable();

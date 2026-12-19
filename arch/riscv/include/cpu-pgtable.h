@@ -44,7 +44,4 @@ static inline int cpu_pte_attr(paddr_t pa, paddr_t len, uint64_t *attr)
 /* Free a page table tree (walk and free all levels) */
 void cpu_pgdir_free(pagetable_t pgdir);
 
-/* Look up a VA in a page table, return PA (or 0 if unmapped) */
-paddr_t cpu_va2pa(pagetable_t pgdir, uintptr_t va);
-
 #endif /* _RISCV_CPU_PGTABLE_H */

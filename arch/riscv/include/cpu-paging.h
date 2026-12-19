@@ -51,10 +51,13 @@
  */
 #define PTE_SW_WP (1UL << 9)
 
-#define PA2PTE(pa) ((((uint64_t) pa) >> 12) << 10)
-
 /* PPN is bits 10..53; 54..63 are attributes (Svpbmt, Svnapot). */
 #define PTE_PPN_MASK ((1UL << 44) - 1)
+
+/* A physical address past the 56 bits Sv39 encodes loses its high bits rather
+ * than setting attribute bits.
+ */
+#define PA2PTE(pa) (((((uint64_t) (pa)) >> 12) & PTE_PPN_MASK) << 10)
 
 #define PTE2PA(pte) (((((uint64_t) (pte)) >> 10) & PTE_PPN_MASK) << 12)
 

@@ -254,10 +254,6 @@ void kext_register_mm_helpers(struct pa_restrict **restrict_proc_pp,
 #define VEC(vec, index) ((vec)->vector[index])
 #define VECP(ptr, vec, index) \
     (((uintptr_t) ((ptr) = (vec)->vector[index]) & 3) ? NULL : (ptr))
-#define VECP2(ptr, vec, index)                        \
-    (((uintptr_t) ((ptr) = (vec)->vector[index]) & 1) \
-         ? NULL                                       \
-         : (void *) ((uintptr_t) (ptr) & ~(uintptr_t) 3))
 #define VECAND(ptr, bits) ((void *) ((uintptr_t) (bits) & (uintptr_t) (ptr)))
 #define VECOR(ptr, bits) ((void *) ((bits) | (uintptr_t) (ptr)))
 

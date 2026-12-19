@@ -699,13 +699,11 @@ void kext_process_startup(void *data)
             SETKIP_FUNC(thp, start_ip);
             SETKSP(thp, prp->initial_sp);
         }
+
         /* The loader ran in the child's pgdir with roottask's image mapped in;
          * drop that view so the child enters U-mode isolated from roottask.
          */
-        {
-            extern void mm_roottask_view_remove(process_t *);
-            mm_roottask_view_remove(prp);
-        }
+        mm_roottask_view_remove(prp);
         mm_load_settle(prp);
         if (thread_set_as_prp(thp, prp) != EOK)
             crash();
@@ -1089,11 +1087,7 @@ static void exec_commit(thread_t *act,
     atomic_or(&cthp->flags, RTMUX_FLG_THR_KCALL_ERR_SET);
     SETKIP_FUNC(cthp, start_ip);
     SETKSP(cthp, start_sp);
-    {
-        extern void mm_roottask_view_remove(process_t *);
-
-        mm_roottask_view_remove(prp);
-    }
+    mm_roottask_view_remove(prp);
     mm_load_settle(prp);
     cpu_thread_enter_umode(cthp);
     SETKSTATUS(act, EOK);

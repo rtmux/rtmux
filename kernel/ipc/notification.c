@@ -37,6 +37,26 @@ static bool notification_matches(const notification_t *pup,
            pup->code == (int8_t) code && pup->id == id;
 }
 
+/* Fill in a new entry's fields past its type and queue it; *fresh is set. */
+static inline void notification_queue_new(channel_t *chp,
+                                          notification_t *pup,
+                                          unsigned priority,
+                                          int code,
+                                          uintptr_t value,
+                                          intptr_t id,
+                                          bool *fresh)
+{
+    pup->terminal_signal = (priority & _NOTIFICATION_PRIO_SIGNAL) != 0;
+    pup->count = 1;
+    pup->priority = (uint8_t) priority;
+    pup->code = (int8_t) code;
+    pup->value = value;
+    pup->id = id;
+    pup->gen = notification_request(code);
+    channel_send_add_locked(chp, pup);
+    *fresh = true;
+}
+
 /* Add, coalesce or replace a notification on chp's send queue; caller holds
  * chp->lock. The REPLACE/UNIQUE scan visits every entry of the send's priority;
  * CHANNEL_FOREIGN_NOTIFICATIONS_MAX bounds how many of them other processes
@@ -119,17 +139,7 @@ static notification_t *notification_add(channel_t *chp,
     if ((unsigned) priority & _NOTIFICATION_PRIO_BOOST) {
         pup->type |= TYPE_FLAG_FIRST;
     }
-    pup->terminal_signal = terminal_signal;
-    pup->count = 1;
-    pup->priority = (uint8_t) priority;
-    pup->code = (int8_t) code;
-    pup->value = value;
-    pup->id = id;
-    pup->gen = notification_request(code);
-
-    channel_send_add_locked(chp, pup);
-    *fresh = true;
-
+    notification_queue_new(chp, pup, priority, code, value, id, fresh);
     return pup;
 }
 
@@ -180,16 +190,8 @@ notification_t *rdecl notification_add_reserved(channel_t *chp,
     pup->type = TYPE_NOTIFICATION;
     if ((unsigned) priority & _NOTIFICATION_PRIO_BOOST)
         pup->type |= TYPE_FLAG_FIRST;
-    pup->terminal_signal = terminal_signal;
     pup->foreign = false;
-    pup->count = 1;
-    pup->priority = (uint8_t) priority;
-    pup->code = (int8_t) code;
-    pup->value = value;
-    pup->id = id;
-    pup->gen = notification_request(code);
-    channel_send_add_locked(chp, pup);
-    *fresh = true;
+    notification_queue_new(chp, pup, priority, code, value, id, fresh);
     return pup;
 }
 
@@ -245,18 +247,19 @@ void rdecl notification_receive_done(channel_t *chp, thread_t *thp, int status)
 /* Deliver a notification to a channel: hand it to a waiting receiver and ready
  * it, or queue it on send_queue and lend its priority to the serving threads.
  *
- * chp->lock brackets each queue access and is dropped around xfernotification
- * (can fault), ready() (lock-rank SCHED < CHANNEL) and the priority-inheritance
- * walk. Callers MUST NOT hold chp->lock on entry.
+ * The notification is staged for the receiver's special return, which copies it
+ * out. chp->lock brackets each queue access and is dropped around ready()
+ * (lock-rank SCHED < CHANNEL) and the priority-inheritance walk. Callers MUST
+ * NOT hold chp->lock on entry.
  *
  * A tthread_rcu section spans the receiver branch: chp->lock is dropped between
  * the receive_queue read and the LINKPRIL_REM, and in that window a concurrent
  * thread_destroy could force_ready thp and object_free it (zeroing thp->prev);
  * the open section holds off its rcu_sched_synchronize.
  *
- * Returns EOK/EFAULT on delivery to a waiter, EOK when queued, or EINVAL (bad
- * priority), ENOSYS (global channel), ESRCH (channel being destroyed), ENXIO
- * (process dying), EAGAIN (no soul, or a foreign send at the channel's cap).
+ * Returns EOK on delivery to a waiter or when queued, or EINVAL (bad priority),
+ * ENOSYS (global channel), ESRCH (channel being destroyed), ENXIO (process
+ * dying), EAGAIN (no soul, or a foreign send at the channel's cap).
  */
 int rdecl notification_deliver(channel_t *chp,
                                unsigned priority,
@@ -305,30 +308,16 @@ int rdecl notification_deliver(channel_t *chp,
         while (thp->internal_flags & RTMUX_ITF_WAIT_PENDING)
             __asm__ volatile("" ::: "memory");
         cpu_smp_mb();
-        int status = 0;
 
         ITF_CLR(thp, RTMUX_ITF_RCVNOTIFICATION);
         thp->restart = NULL;
-        if (((get_inkernel() & (INKERNEL_LOCK | INKERNEL_NOW)) ==
-             INKERNEL_NOW) &&
-            thp->as_prp == pcpu_array[get_cpunum()].pc_as_prp) {
-            status =
-                xfernotification(thp, thp->args.ri.rmsg, thp->args.ri.rparts,
-                                 (uint32_t) code, value, (int32_t) id);
-            if (!status && origin && thp->args.ri.info)
-                status =
-                    xfer_memcpy(thp->args.ri.info, origin, sizeof(*origin));
-        } else {
-            notification_stage(thp, code, value, id, origin);
-        }
+        notification_stage(thp, code, value, id, origin);
 
-        if (!status) {
-            /* A copy staged for its special return is taken as made. */
-            msg_notification_received(thp, code, (int) value,
-                                      notification_request(code));
-        }
+        /* A copy staged for its special return is taken as made. */
+        msg_notification_received(thp, code, (int) value,
+                                  notification_request(code));
 
-        notification_receive_done(chp, thp, status);
+        notification_receive_done(chp, thp, 0);
 
         /* The notification lends prio until thp next receives; a fixed-priority
          * channel lends nothing and drops an earlier loan. thp is on no queue
@@ -347,7 +336,7 @@ int rdecl notification_deliver(channel_t *chp,
         }
         ready(thp);
         rcu_read_unlock(&tthread_rcu);
-        return status ? EFAULT : EOK;
+        return EOK;
     }
 
     /* No receiver. chp->lock stays held until the notification is queued:

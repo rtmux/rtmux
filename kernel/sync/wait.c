@@ -21,8 +21,7 @@
  *   the exact key, so wakers skip unrelated keys colliding in one chain.
  * - PRIO_INHERIT contention creates a per-key turnstile and applies bounded
  *   PI; PRIO_PROTECT and robust mutexes also take the kernel path (ceiling
- *   checks; holder records for EOWNERDEAD). sync_ctl and sync_mutex_revive
- *   are stubs.
+ *   checks; holder records for EOWNERDEAD). sync_ctl is a stub (ENOSYS).
  *
  * Locking: the chain lock is LOCK_CLASS_TURNSTILE, below SCHED, so
  * unready_release/block_release take SCHED while the chain lock is held and
@@ -2137,7 +2136,6 @@ retry_contended:
      * then drops c->lock, so a waker never sees act queued while it is still
      * pc_curthread (ready_default's dispatch-double-entry tripwire).
      */
-    extern void unready_release(thread_t *, int, kspinlock_t *);
     unready_release(act, STATE_MUTEX, &c->lock);
 
     /* changed_owner may be bound on another chain: refresh it unlocked. */
@@ -2469,7 +2467,6 @@ int kdecl ksys_sync_condvar_wait(thread_t *act,
         ready(mutex_next);
 
     /* Drops cv_c->lock once pc_curthread is updated (block_release()). */
-    extern void unready_release(thread_t *, int, kspinlock_t *);
     unready_release(act, STATE_CONDVAR, &cv_c->lock);
     return ENOERROR;
 }
@@ -2576,7 +2573,6 @@ int kdecl ksys_sync_sem_wait(thread_t *act,
 
     sync_enqueue(ch, key, act);
 
-    extern void unready_release(thread_t *, int, kspinlock_t *);
     unready_release(act, STATE_SEM, &ch->lock);
     return ENOERROR;
 }

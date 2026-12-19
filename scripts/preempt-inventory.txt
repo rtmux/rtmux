@@ -343,8 +343,6 @@ irqoff	kernel/time/timer-core.c	timer_expiry	for (;;) {	lock: timer_wheel_slock 
 irqoff	kernel/time/timer-core.c	timer_expiry	for (;;) {	lock: timer_wheel_slock (irqsave) held across the expiry sweep; limit: timers due in this tick, no per-tick cap
 peer_dependent	kernel/time/timer-core.c	timer_fire_deferred_flush	for (;;) {	waits-for: every remote hart to drain its timer_fire_deferred_n[] count; no iteration cap. holds: the caller's (runs from timer_free after the wheel-lock barrier); no lock of its own
 irqoff	kernel/time/timer-core.c	timer_insert	for (;;) {	lock: timer_wheel_slock (caller WHEEL_LOCK) held; limit: timers in one wheel slot
-irqoff	kernel/time/timer-core.c	timer_next	do {	lock: timer_wheel_slock (WHEEL_LOCK) held; limit: every slot of every queue, so all armed timers; no cap
-irqoff	kernel/time/timer-core.c	timer_next	for (;;) {	lock: timer_wheel_slock (WHEEL_LOCK) held; limit: every slot of every queue, so all armed timers; no cap
 peer_dependent	kernel/time/timer-core.c	timer_note_deadline	do {	waits-for: other harts to stop publishing an earlier cached_next_deadline; exits as soon as the deadline is no longer the earliest, no per-call cap. holds: none (lock-free)
 bounded	kernel/time/timer-core.c	timer_pending	while (queue) {	bound: timer queues detached from the wheel (one per clock source)
 bounded	kernel/time/timer-core.c	timer_period	do {	bound: at most 64 shifts of the nanosecond increment

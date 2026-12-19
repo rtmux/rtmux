@@ -105,6 +105,17 @@ config SERVER_POOL_CANARY
       normal build has no layout or runtime change; leave it off for
       production builds.
 
+config MEASURE_IST_DRAIN
+    bool "Time the NVMe interrupt thread's drain before unmask"
+    default n
+    help
+      Measurement build of dev-nvme: the interrupt thread times each drain
+      of its completion queues, from interrupt_wait() returning to the
+      vector's unmask, into a log2-ns histogram and prints a snapshot every
+      1024 samples (docs/rt-budgets.md, "IST drain-before-unmask").  The
+      rt-latency ist-drain-load probe drives it.  Off, dev-nvme has no
+      timing code.
+
 source "arch/riscv/Kconfig"
 source "kernel/Kconfig"
 source "servers/roottask/Kconfig"

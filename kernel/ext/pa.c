@@ -31,12 +31,6 @@
 #define IS_BACKQ(run) (run < NON_HEAD_QUANTUM)
 #define IS_HEADQ(run) (run > NON_HEAD_QUANTUM)
 
-#if !defined(NDEBUG)
-#define INLINE
-#else /* NDEBUG */
-#define INLINE __inline__
-#endif /* NDEBUG */
-
 /* Bits preserved when a quantum is freed */
 #define PAQ_FLAG_PRESERVE_BITS (PAQ_FLAG_INIT_REQUIRED | PAQ_FLAG_COLOUR_MASK)
 
@@ -79,7 +73,6 @@ static const struct kdump_private kdump_private = {
     sizeof(paddr_t),
 };
 
-#define dump_all()
 #define verify_blk(a1)
 #define verify_all()
 

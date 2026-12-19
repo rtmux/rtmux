@@ -7,10 +7,11 @@
 
 /*
  * RISC-V S-mode trap handler (C part), called from trap.S for every S-mode
- * trap. The argument is a CPU_REGISTERS frame on the kernel stack (the
- * thread_t.reg layout). An ecall that reschedules copies it to act->reg and
- * kernel_exit restores from there; interrupts and error returns restore
- * straight from the frame.
+ * trap. The argument is a CPU_REGISTERS frame (the thread_t.reg layout): for a
+ * trap from U-mode the interrupted thread's own reg, for one from S-mode a
+ * frame on the kernel stack. An S-mode ecall copies its frame to act->reg, and
+ * kernel_exit restores from act->reg; interrupts and error returns restore
+ * straight from the frame they came in on.
  */
 
 #include <core/globals.h>
@@ -309,10 +310,8 @@ static void ipi_handler(void)
         crash_quiesce_self();
     }
 
-    if (cmds & IPI_TLB_SAFE) {
-        extern void set_safe_as(unsigned cpu);
+    if (cmds & IPI_TLB_SAFE)
         set_safe_as(cpu);
-    }
 
     /* IPI_RESCHED: an idle hart re-evaluates once wfi returns, but a hart in
      * a U-mode thread would sret straight back and strand the readied thread,
@@ -731,8 +730,6 @@ void strap_handler_c(CPU_REGISTERS *regs)
                 }
             }
         } else if (cause == RISCV_INT_SEXT) {
-            extern int plic_claim(void);
-            extern void plic_complete(int irq);
             int irq = plic_claim();
             if (irq > 0) {
                 /* PLIC vector = PLIC_VECTOR_BASE + irq, as interrupt_attach. */
@@ -835,7 +832,7 @@ void strap_handler_c(CPU_REGISTERS *regs)
     }
 
     /* An S-mode ecall comes from cpu_force_thread_destroyall() pointing a
-     * roottask thread's PC at kcallptr.
+     * roottask thread's PC at the kcall trampoline (RTMUX_KCALL_UADDR).
      */
     if (RISCV_EXC_IS_ECALL(scause)) {
         /* Clamp before narrowing, so a number with high bits set is refused
@@ -1368,10 +1365,7 @@ void strap_handler_c(CPU_REGISTERS *regs)
     }
 
     /* The last trace events before the crash (CONFIG_INSTRUMENTATION). */
-    {
-        extern void tr_dump_to_console(void);
-        tr_dump_to_console();
-    }
+    tr_dump_to_console();
 
     crash_rendezvous();
 }

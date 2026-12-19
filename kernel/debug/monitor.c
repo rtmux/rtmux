@@ -60,11 +60,6 @@ static const struct monitor_slock monitor_slocks[] = {
 #define QEMU_PCI_SERIAL_VENDOR 0x1b36
 #define QEMU_PCI_SERIAL_DEVICE 0x0002
 
-#define UART_THR 0
-#define UART_LSR 5
-#define UART_LSR_THRE 0x20 /* TX holding empty */
-#define UART_LSR_TEMT 0x40 /* TX shift register empty */
-
 static volatile uint8_t *uart_mmio;
 
 static inline uint32_t mmio_r32(volatile uint32_t *p)
