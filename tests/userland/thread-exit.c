@@ -750,7 +750,6 @@ int exit_counted_window(void)
 #define CREATE_WINDOW_HOLD_MS "2500"
 #define EXIT_FUNC_HOLD_MS "1500"
 #define CREATE_WINDOW_EXIT_HOLD_MS "5000" /* the second thread's */
-#define CREATE_WINDOW_HELD_MS 100         /* for the create to reach its hold */
 #define CREATE_WINDOW_SNAP_TRIES 100      /* 100 ms apart, for the note */
 #define CREATE_WINDOW_MISSES 5 /* runs the main thread's exit may miss */
 
@@ -804,12 +803,20 @@ static int create_window_run(char *detail, size_t len)
 {
     struct remote_create rc = {
         .func = create_window_last, .mask = EXIT_COUNTED_HELD, .rc = -1};
+    struct inject_serve srv;
     sem_t *ready, *go;
     pthread_t creator;
     char pidarg[16], tidarg[16];
     int st = -1, taken = 0, started = 0, overlapped = 0, elected = 0,
         exit_held = 0, got = -1, overlaps = -1, left = -1;
 
+    /* The helper that sees the create held, started now: a spawn while a hart
+     * is held may wait for it. On the child's harts, not the held one.
+     */
+    if (inject_serve_start_on(&srv, EXIT_COUNTED_MASK) != 0) {
+        snprintf(detail, len, "inject helper failed to start");
+        return 2;
+    }
     rc.pid = spawn_capped("--create-window-child", &ready, &go);
     if (rc.pid > 0) {
         struct timespec until;
@@ -823,12 +830,13 @@ static int create_window_run(char *detail, size_t len)
                   inject_run("stall-thread-create", pidarg,
                              CREATE_WINDOW_HOLD_MS) == 0 &&
                   pthread_create(&creator, NULL, remote_create, &rc) == 0;
-        /* Both exits start once the create is held: the second thread's at
-         * once, the main thread's later. Posted in every case, so a child left
-         * waiting can end.
+        /* Both exits start once the create is held (its site taken): the
+         * second thread's at once, the main thread's later. Posted in every
+         * case, so a child left waiting can end; a create never held fails the
+         * run below.
          */
         if (started)
-            sleep_ms(CREATE_WINDOW_HELD_MS);
+            (void) inject_serve_cmd(&srv, "site-wait thread-create");
         (void) sem_post(go);
         (void) sem_post(go);
         if (started)
@@ -862,6 +870,7 @@ static int create_window_run(char *detail, size_t len)
         (void) inject_run4("stall-exit-flag", "2147483647", "1", "1");
     }
     close_capped(ready, go);
+    inject_serve_stop(&srv);
     snprintf(detail, len,
              "child status %#x, create rc %d errno %d, held %d/%d, "
              "overlapped %d, left in the hold %d, noted %d",

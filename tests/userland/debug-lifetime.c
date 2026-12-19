@@ -90,10 +90,13 @@ static void *edge_worker(void *raw)
     return NULL;
 }
 
+#define EDGE_QUIET_MS 500 /* long enough to call a fixture stopped */
+
 /* Debugger-edge fixture: a second thread counts laps. The ready byte is
  * followed by that thread's tid. Then answer each command: 'C' whether the
- * second thread advances ('1' or '0'), 'H' and 'U' hold and continue it with
- * thread_ctl ('1' on success). A stopped fixture does not answer.
+ * second thread advances ('1' as soon as it laps, '0' when it has not in
+ * EDGE_QUIET_MS), 'H' and 'U' hold and continue it with thread_ctl ('1' on
+ * success). A stopped fixture does not answer.
  */
 int debug_edge_child(const char *name)
 {
@@ -111,8 +114,11 @@ int debug_edge_child(const char *name)
     while (read(STDIN_FILENO, &byte, 1) == 1) {
         if (byte == 'C') {
             unsigned long from = atomic_load(laps);
+            uint64_t t0 = test_mono_ns();
 
-            sleep_ms(50);
+            while (atomic_load(laps) == from &&
+                   test_mono_ns() - t0 < EDGE_QUIET_MS * 1000000ULL)
+                sleep_ms(1);
             byte = atomic_load(laps) != from ? '1' : '0';
         } else
             byte = thread_ctl(byte == 'H' ? RTMUX_TCTL_ONE_THREAD_HOLD
@@ -1369,8 +1375,6 @@ int stop_continue_window(void)
     return 0;
 }
 
-#define EDGE_QUIET_MS 500 /* long enough to call a fixture stopped */
-
 /* The fixture's answer to command, 0 if none came in time. */
 static char edge_ask(const struct child *c, char command, int ms)
 {
@@ -1846,7 +1850,18 @@ out:
         (void) pthread_join(stopper, NULL);
     snprintf(path, sizeof path, "/proc/%d", (int) target);
     if (stopping && (fd = open(path, O_RDONLY)) >= 0) {
-        sleep_ms(100);
+        /* Both calls have returned; the thread stops once it leaves its hart.
+         * Sample from its first stopped reading, or from 1 s, whichever comes
+         * first, so that a slow switch is not read as a lost stop.
+         */
+        for (int i = 0; i < 100; i++) {
+            procfs_status st = {.tid = tid};
+
+            if (devctl(fd, DEVCTL_PROC_TIDSTATUS, &st, sizeof st, NULL) != EOK ||
+                st.tid != tid || st.state == STATE_STOPPED)
+                break;
+            sleep_ms(10);
+        }
         for (; samples < 20; samples++) {
             procfs_status st = {.tid = tid};
 

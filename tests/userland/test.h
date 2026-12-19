@@ -150,6 +150,10 @@ bool inject_serve_release_ended(struct inject_serve *,
 void inject_serve_stop(struct inject_serve *);
 int test_thread_blocked(pthread_t tid, int state);
 bool test_child_blocked(pid_t pid, int state, int ms);
+/* Whether thread tid of this process has sent a request on coid and waits for
+ * its answer (SEND or REPLY on coid), within three seconds.
+ */
+bool test_thread_sent(pthread_t tid, int coid);
 int test_chan_open(unsigned flags, int *chid, int *coid);
 int test_wait_flag(atomic_int *flag, int want, int ms);
 /* Reap pid as waitpid with no options does, retrying when a caught signal

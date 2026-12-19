@@ -3,7 +3,9 @@
  *
  * Each case runs in a child (syscall_testing --stdio-exit-child CASE) whose
  * stdin and stdout are pipes from the parent. The parent never writes to the
- * child's stdin, so a read of it blocks for as long as the child lives.
+ * child's stdin, so a read of it blocks for as long as the child lives. A case
+ * that exits while another thread is blocked first sees that thread blocked on
+ * its request, and exits 3 if it never is.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -95,7 +97,8 @@ int stdio_exit_child(const char *what)
             return 2;
         while (!atomic_load(&se_locked))
             sleep_ms(1);
-        sleep_ms(50); /* and let it block inside fgets */
+        if (!test_thread_sent(t, STDIN_FILENO))
+            return 3; /* it never blocked inside fgets */
         return 0;     /* exit() while another thread holds stdin */
     }
     if (!strcmp(what, "bulk")) {
@@ -105,7 +108,8 @@ int stdio_exit_child(const char *what)
             return 2;
         while (!atomic_load(&se_locked))
             sleep_ms(1);
-        sleep_ms(20); /* let it block in the write */
+        if (!test_thread_sent(t, STDOUT_FILENO))
+            return 3; /* it never blocked in the write */
         return 0;     /* exit() while it is writing */
     }
     if (!strcmp(what, "writer")) {

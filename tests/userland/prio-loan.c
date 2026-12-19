@@ -316,7 +316,10 @@ static void test_loan_through_reply(void)
     static struct server k;
     pthread_mutex_t m;
     struct client o = {.prio = 20};
-    struct locker h = {.m = &m, .prio = 60, .timeout_ms = 400};
+    /* The waiter gives up only after the longest the boost check may poll,
+     * so a slow host cannot see the timeout before the boost.
+     */
+    struct locker h = {.m = &m, .prio = 60, .timeout_ms = POLL_MS};
     pthread_t tv, to, th;
     int coid = -1, cur;
     char detail[160];
@@ -525,12 +528,14 @@ static void test_reply_depth_bound(void)
     static struct case5 k;
     pthread_mutex_t m;
     struct client c0 = {.prio = 10};
-    struct locker h = {.m = &m, .prio = 60, .timeout_ms = 500};
+    /* Waits out both polls below (boost, then overflow count). */
+    struct locker h = {.m = &m, .prio = 60, .timeout_ms = 2 * POLL_MS};
     pthread_t th0, th;
     long depth = kstats_value("prio.reply_depth");
     long before, after;
     int reached = 0, last = -1, started = 0;
-    char detail[192];
+    bool in_receive = true, client = false;
+    char detail[224];
 
     memset(&k, 0, sizeof k);
     if (depth < 1 || depth > DEPTH_MAX) {
@@ -555,29 +560,47 @@ static void test_reply_depth_bound(void)
         started++;
         for (int t = 0; t < POLL_MS && atomic_load(&k.idx) <= i; t++)
             sleep_ms(1);
-        sleep_ms(2);
+        /* In its receive, so the chain's sends find it there. */
+        if (!wait_thread_state(k.tid[i], STATE_RECEIVE)) {
+            in_receive = false;
+            break;
+        }
     }
     c0.coid = k.coid[0];
     c0.hold = &m;
-    if (started == k.n && spawn(&th0, client_main, &c0, "prio loan: REPLY depth client") &&
-        wait_flag(&k.last_received)) {
+    if (started == k.n && in_receive)
+        client = spawn(&th0, client_main, &c0, "prio loan: REPLY depth client");
+    if (client && wait_flag(&k.last_received)) {
         before = kstats_value("prio.reply_depth_overflow");
         if (spawn(&th, locker_main, &h, "prio loan: REPLY depth waiter")) {
+            bool waiting;
+
             (void) wait_prio(k.tid[depth - 1], 60);
-            sleep_ms(20);
+            /* The walk counts the overflow where it stops: once the count
+             * rose, nothing more is lent down the chain.
+             */
+            after = kstats_value("prio.reply_depth_overflow");
+            for (int t = 0; t < POLL_MS && before >= 0 && after <= before; t++) {
+                sleep_ms(1);
+                after = kstats_value("prio.reply_depth_overflow");
+            }
             for (int i = 0; i < depth; i++) {
                 if (prio_of(k.tid[i], NULL) == 60)
                     reached++;
             }
             last = prio_of(k.tid[k.n - 1], NULL);
-            after = kstats_value("prio.reply_depth_overflow");
+            waiting = !atomic_load(&h.done);
             snprintf(detail, sizeof detail,
                      "%d of %ld servers within the bound at 60; server %d at %d "
-                     "(want 10); overflows %ld -> %ld",
-                     reached, depth, k.n, last, before, after);
-            check(reached == depth && last == 10 && before >= 0 && after > before,
+                     "(want 10); overflows %ld -> %ld; waiter %s",
+                     reached, depth, k.n, last, before, after,
+                     waiting ? "waiting" : "gone before the reads");
+            check(waiting && reached == depth && last == 10 && before >= 0 &&
+                      after > before,
                   "prio loan: REPLY propagation stops at CONFIG_PRIO_REPLY_DEPTH",
                   detail);
+            /* The chain's end lets the client unlock: the waiter takes M. */
+            set_flag(&k.go);
             (void) wait_flag(&h.done);
             (void) pthread_join(th, NULL);
         }
@@ -586,6 +609,15 @@ static void test_reply_depth_bound(void)
     } else {
         test_fail("prio loan: REPLY depth chain", "the chain did not form");
         set_flag(&k.go);
+        /* Servers still in their receive, and the client or a server still in
+         * its send, wait on a channel: destroying them fails those with ESRCH.
+         */
+        for (int i = 0; i < k.n; i++) {
+            chan_close(k.chid[i], k.coid[i]);
+            k.chid[i] = k.coid[i] = -1;
+        }
+        if (client)
+            (void) pthread_join(th0, NULL);
     }
     for (int i = 0; i < started; i++)
         (void) pthread_join(k.tid[i], NULL);
@@ -1767,7 +1799,15 @@ int mutex_handoff_loan(void)
         test_fail("mutex_handoff_loan fixture", "waiter did not queue");
         goto out;
     }
-    sleep_ms(200); /* W has left its own walk and queued: it must not eat the stall */
+    /* W has left its own walk and queued: it must not eat the stall. Its loan
+     * shows the walk reached H, not that W is done; a fixed pause alone let a
+     * W that a loaded host held off take the stall meant for B.
+     */
+    if (!wait_thread_state(w, STATE_MUTEX)) {
+        test_fail("mutex_handoff_loan fixture", "waiter did not block");
+        goto out;
+    }
+    sleep_ms(200);
     if (inject_run("stall-lock-propagated", pid, ms) != 0 ||
         stall_watch_start(&watch, "propagated") != 0) {
         test_fail("mutex_handoff_loan fixture", "inject refused");

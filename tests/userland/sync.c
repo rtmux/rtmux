@@ -6024,7 +6024,15 @@ int mutex_waiting_republish(void)
         test_fail("mutex_waiting_republish fixture", "pthread_create");
         goto out;
     }
-    sleep_ms(50); /* W is queued, so the unlock below hands the mutex to it */
+    /* W is queued, so the unlock below hands the mutex to it, and it is past
+     * the lock path the stall is armed on. A fixed pause alone let a W that a
+     * loaded host started late take the stall meant for B.
+     */
+    if (!wait_thread_state(w, STATE_MUTEX)) {
+        test_fail("mutex_waiting_republish fixture", "W did not block");
+        goto out;
+    }
+    sleep_ms(50);
     if (inject_run("stall-lock", pid, ms) != 0 ||
         stall_watch_start(&watch, "lock") != 0) {
         test_fail("mutex_waiting_republish fixture", "inject refused");
@@ -7068,6 +7076,11 @@ static void *dw_past_sleeper(void *raw)
     (void) test_pin_mask(DW_AWAY_FROM_BOOT);
     while (!atomic_load(&z->go))
         (void) __sched_yield();
+    /* The deadline is set here, just before the call, so it is still ahead at
+     * the call's check however late a loaded host ran this thread after go.
+     */
+    (void) clock_gettime(CLOCK_MONOTONIC, &z->until);
+    cvr_ts_add_ms(&z->until, DW_DEADLINE_MS);
     z->rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &z->until, NULL);
     return NULL;
 }
@@ -7089,8 +7102,6 @@ static void dw_sleep_past(void)
     if (pthread_create(&th, NULL, dw_past_sleeper, &z) == EOK) {
         sleep_ms(10);
         held = dw_inject("stall-block", th, DW_STALL_MS) == 0;
-        (void) clock_gettime(CLOCK_MONOTONIC, &z.until);
-        cvr_ts_add_ms(&z.until, DW_DEADLINE_MS);
         atomic_store(&z.go, 1);
 
         /* No helper process while the hart is held: reaping one waits for a

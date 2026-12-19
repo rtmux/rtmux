@@ -157,6 +157,27 @@ static void cap_long_stepped(int chid, int coid, uint64_t cap, const char *pid)
     (void) pthread_join(ts, NULL);
 }
 
+/* Before anything is armed, end cap_header_snapshot's two workers, whose
+ * records live in its frame: let the sender go and answer it, or destroy a
+ * worker that does not finish.
+ */
+static void cs_snapshot_abort(struct cs_send *snd,
+                              struct cs_recv *rcv,
+                              pthread_t ts,
+                              pthread_t tr)
+{
+    atomic_store(&snd->go, 1);
+    if (test_wait_flag(&rcv->done, 1, CS_WAIT_MS) && rcv->rcvid != -1)
+        (void) msg_reply(rcv->rcvid, 0, NULL, 0);
+    else
+        (void) thread_destroy_r((int) tr, -1, NULL);
+    if (!test_wait_flag(&snd->done, 1, CS_WAIT_MS))
+        (void) thread_destroy_r((int) ts, -1, NULL);
+    (void) pthread_join(ts, NULL);
+    (void) pthread_join(tr, NULL);
+    (void) test_pin_mask(~0U);
+}
+
 static void cap_header_snapshot(int chid, int coid, const char *pid)
 {
     static const char name[] = "cap_header_snapshot";
@@ -186,7 +207,15 @@ static void cap_header_snapshot(int chid, int coid, const char *pid)
         test_fail(name, "pin or thread setup failed");
         return;
     }
-    sleep_ms(50); /* the receiver is waiting: the send does the copy */
+    /* The receiver is waiting, so the send does the copy. Wait for that rather
+     * than a fixed pause: a receiver that a loaded host started late let the
+     * send queue, and the receive did the copy instead.
+     */
+    if (!wait_thread_state(tr, STATE_RECEIVE)) {
+        test_fail(name, "fixture: the receiver never waited");
+        cs_snapshot_abort(&snd, &rcv, ts, tr);
+        return;
+    }
     snprintf(tid, sizeof tid, "%u", (unsigned) ts);
     if (inject_run("stall-cap-peek", pid, tid) != 0 ||
         stall_watch_start(&watch, "cap-peek") != 0) {

@@ -27,6 +27,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/rtmux-core.h>
+#include <sys/states.h>
 
 #include "../../kernel/include/private/inject.h"
 #include "test.h"
@@ -104,8 +105,13 @@ int test_xfer_resume(void)
 
     /* The sender queues first, so the receive below does the copy, from the
      * sender's address space, which is the path that peeks through xfermsg.
+     * Wait until it is send-blocked: a fixed pause let a sender that a loaded
+     * host started late find the receiver waiting and copy the other way.
      */
-    sleep_ms(100);
+    if (!wait_thread_state(ts, STATE_SEND)) {
+        test_fail(name, "fixture: the sender never queued");
+        return 0;
+    }
     if (inject_run("xfer-trace", pid, NULL) != 0) {
         test_fail(name, "inject refused to arm");
         return 0;

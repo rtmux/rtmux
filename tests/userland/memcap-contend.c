@@ -70,6 +70,7 @@ struct mc_state {
     int low_rounds;     /* how many mappings the low-priority thread made */
     int low_err, high_err;
     long high_wait_ms;
+    int high_blocked; /* seen waiting in roottask while the table was held */
 };
 
 static void mc_peer_init(struct _mem_peer *peer, pid_t pid)
@@ -162,14 +163,16 @@ static void *mc_high(void *raw)
 
 /* Run both threads; nonzero when both were created and joined. With held not
  * NULL, start the high-priority thread only once the low-priority mapping
- * holds the table, and report in *held whether it did.
+ * holds the table, and report in *held whether it did; s->high_blocked then
+ * says whether the high-priority request was seen blocked in roottask while
+ * the table was still held.
  */
 static int mc_run(struct mc_state *s, int *held)
 {
     pthread_t lo, hi;
 
     atomic_store(&s->stop, held != NULL);
-    s->low_rounds = s->low_err = s->high_err = 0;
+    s->low_rounds = s->low_err = s->high_err = s->high_blocked = 0;
     if (!condloan_create(&lo, MC_PRIO_LOW, mc_low, s))
         return 0;
     if (held) {
@@ -185,6 +188,9 @@ static int mc_run(struct mc_state *s, int *held)
         (void) pthread_join(lo, NULL);
         return 0;
     }
+    if (held && *held)
+        s->high_blocked = test_thread_blocked(hi, STATE_REPLY) &&
+                          test_window_arm(PGRP_WINDOW_ACTIVE, PGRP_WINDOW_MEMCAP);
     (void) pthread_join(hi, NULL);
     (void) pthread_join(lo, NULL);
     return 1;
@@ -257,9 +263,12 @@ void test_memcap_contend(void)
                  s.low_err, s.high_err, s.high_wait_ms);
         check(!s.low_err && !s.high_err, "memcap_contend held both succeed",
               detail);
-        if (held)
+        if (held) {
+            check(s.high_blocked, "memcap_contend the create blocks while the table is held",
+                  "the request was not seen waiting in roottask inside the window");
             check(s.high_wait_ms >= MC_HOLD_MS / 4,
                   "memcap_contend the create waits for the holder", detail);
+        }
     }
 
 out:
