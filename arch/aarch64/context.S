@@ -8,7 +8,8 @@ aarch64_vectors:
     .balign 128
     b .Ltrap_irq
     .balign 128
-    b .Ltrap_sync
+    mov x0, #(. - aarch64_vectors)
+    b aarch64_fiq
     .balign 128
     b .Ltrap_sync
     .balign 128
@@ -16,7 +17,8 @@ aarch64_vectors:
     .balign 128
     b .Ltrap_irq
     .balign 128
-    b .Ltrap_sync
+    mov x0, #(. - aarch64_vectors)
+    b aarch64_fiq
     .balign 128
     b .Ltrap_sync
     .balign 128
@@ -24,7 +26,8 @@ aarch64_vectors:
     .balign 128
     b .Ltrap_irq
     .balign 128
-    b .Ltrap_sync
+    mov x0, #(. - aarch64_vectors)
+    b aarch64_fiq
     .balign 128
     b .Ltrap_sync
     .balign 128
@@ -32,7 +35,8 @@ aarch64_vectors:
     .balign 128
     b .Ltrap_irq
     .balign 128
-    b .Ltrap_sync
+    mov x0, #(. - aarch64_vectors)
+    b aarch64_fiq
     .balign 128
     b .Ltrap_sync
     .balign 128
