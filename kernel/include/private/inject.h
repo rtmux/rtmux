@@ -815,6 +815,20 @@ enum {
  */
 #define INJECT_OP_STALL_REMOTE_FORWARD 262
 
+/* STALL_PAGE_REFRESH(pid, ms): the next page refresh made for pid holds with
+ * the write access of the page's entries taken, before it looks at them again
+ * and merges, until the site is released or ms milliseconds pass, answering TLB
+ * flushes meanwhile.
+ */
+#define INJECT_OP_STALL_PAGE_REFRESH 263
+
+/* STALL_XFER_STORE(pid, ms): the next transfer step that writes a tracked page
+ * of pid holds once it has translated the page and marked its step, before it
+ * copies, until the site is released or ms milliseconds pass, answering TLB
+ * flushes meanwhile.
+ */
+#define INJECT_OP_STALL_XFER_STORE 264
+
 enum inject_site {
     STALL_LOCK,
     STALL_LOCK_EARLY,
@@ -888,6 +902,8 @@ enum inject_site {
     STALL_SCHED_SET,
     STALL_PRIO_SETTLE,
     STALL_REMOTE_FORWARD,
+    STALL_PAGE_REFRESH,
+    STALL_XFER_STORE,
     STALL_SITES,
     INJECT_SITE_TURNSTILE = STALL_SITES,
     INJECT_SITE_REPLY_DETACHED,

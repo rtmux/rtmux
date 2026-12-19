@@ -8,8 +8,11 @@
 #include <unistd.h>
 #include <setjmp.h>
 #include <core/globals.h>
+#include <page-refresh.h>
 
 #define XFER_IOV_NUM 32 /* Number of iov's to copy at a time */
+_Static_assert(XFER_IOV_NUM <= XFER_MARKED_MAX,
+               "a step's dmarked has a bit for each part it maps");
 
 /* Per-hart longjmp target (SET_XFER_ENV/GET_XFER_ENV): a shared one would let a
  * fault on one hart longjmp into another hart's stale frame.
@@ -435,6 +438,7 @@ static int xfermsg_run(thread_t *dthp,
                 uint32_t msglen0;
                 int parts;
                 int nbytes;
+                uint32_t marked;
                 struct xfer_walk w;
 
                 if (soff) {
@@ -451,8 +455,9 @@ static int xfermsg_run(thread_t *dthp,
                     msglen0 = sthp->args.ms.msglen;
                     nbytes = vm_ops->map_xfer(prp, dprp, (iov_t **) &dst,
                                               &dparts, &doff, iovlist, uvalist,
-                                              &parts, dflags);
+                                              &parts, dflags, &marked);
                     if (nbytes <= 0) {
+                        xfer_write_step_end();
                         if (nbytes == 0) {
                             break;
                         } else if (nbytes == XFER_MAP_YIELD) {
@@ -466,10 +471,16 @@ static int xfermsg_run(thread_t *dthp,
                     moved = true;
                     if (bounded)
                         spent.ents += (unsigned) parts;
+                    if (dflags & MAPADDR_FLAGS_WRITE)
+                        inject_xfer_store_window(dprp);
 
                     SET_XFER_HANDLER(&xfer_src_handlers);
                     w = (struct xfer_walk) {iovlist, src, parts,  sparts, 0,
                                             soff,    0,   sbound, sp};
+                    w.dmarked = marked;
+                    w.dfirst = iovlist;
+                    w.duva = uvalist;
+                    w.dprp = dprp;
                     status = xferiov(sthp, &w);
 
                     /* Mark the pages written: the bytes counted, plus one after
@@ -484,6 +495,8 @@ static int xfermsg_run(thread_t *dthp,
                             (size_t) (sthp->args.ms.msglen - msglen0) +
                                 (status == XFER_SRC_FAULT && w.in_copy ? 1
                                                                        : 0));
+                    /* The copy and its marks are made: a refresh may look. */
+                    xfer_write_step_end();
                     if (status != 0) {
                         if (status == XFER_YIELD) {
                             XFER_PEEK_STOP();
@@ -527,8 +540,9 @@ static int xfermsg_run(thread_t *dthp,
                 src0 = src;
                 soff0 = soff;
                 msglen0 = sthp->args.ms.msglen;
-                nbytes = vm_ops->map_xfer(prp, sprp, (iov_t **) &src, &sparts,
-                                          &soff, iovlist, NULL, &parts, sflags);
+                nbytes =
+                    vm_ops->map_xfer(prp, sprp, (iov_t **) &src, &sparts, &soff,
+                                     iovlist, NULL, &parts, sflags, NULL);
 
                 if (nbytes <= 0) {
                     if (nbytes == 0) {

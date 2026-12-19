@@ -2257,8 +2257,15 @@ case "$MODE" in
         NEEDS_DEBUG_INJECT=1
         [ -n "${CPUS:-}" ] || CPUS=4
         export CPUS
-        if [ "$MODE" = "loan-privatize" ] && [ "$CPUS" -lt 3 ]; then
-            echo "qemu-regress: loan-privatize needs CPUS >= 3" >&2
+
+        # pte-partial expects the held page refresh cases, whose held refresh
+        # and held transfer each keep a hart busy and which need a third hart
+        # for their controller, to pass rather than skip. loan-privatize's held
+        # loan move keeps a sender held in its loan match on one hart and the
+        # watcher that lets it go spinning on another, while the case's server
+        # goes on with a third.
+        if [ "$CPUS" -lt 3 ]; then
+            echo "qemu-regress: ${MODE} needs CPUS >= 3" >&2
             exit 2
         fi
         ;;
@@ -4489,6 +4496,13 @@ print(s.getsockname()[1])' 2>/dev/null) ||
             '^  PASS  munmap of a mapping of a read-only file collects nothing[[:space:]]*$' \
             '^  PASS  munmap whose collection failed keeps a store made meanwhile[[:space:]]*$' \
             "^  PASS  a shrunk file's lost page does not hold back a reload[[:space:]]*\$" \
+            '^  PASS  a reload keeps a store made as it changes the page[[:space:]]*$' \
+            '^  PASS  a reload keeps a store of the byte it holds[[:space:]]*$' \
+            '^  PASS  msync invalidate gives way to a store[[:space:]]*$' \
+            '^  PASS  msync invalidate gives way to a pipe read[[:space:]]*$' \
+            '^  PASS  msync invalidate gives way to a held transfer[[:space:]]*$' \
+            '^  PASS  msync invalidate takes a page a short read only maps[[:space:]]*$' \
+            '^  PASS  msync invalidate waits for a transfer before its copy[[:space:]]*$' \
             '^  PASS  msync keeps bytes appended before the writable mmap[[:space:]]*$' \
             '^  PASS  msync writes a page again after a shrink and regrowth[[:space:]]*$' \
             '^  PASS  msync does not return bytes a truncation removed[[:space:]]*$' \

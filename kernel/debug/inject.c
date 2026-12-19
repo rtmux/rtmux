@@ -13,6 +13,7 @@
 #include "as.h"
 #include <sv39-lookup.h>
 #include <private/inject.h>
+#include <page-refresh.h>
 #include <private/kstats.h>
 
 /* Snapshot per-hart counters without walking live scheduler queues. */
@@ -1864,6 +1865,40 @@ void inject_kpage_zero_slow(const thread_t *act)
     inject_spin_end();
 }
 
+/* A held refresh or transfer answers TLB flushes, which another hart's
+ * shootdown may wait for with interrupts off; never done.
+ */
+static bool inject_refresh_poll(void *arg)
+{
+    (void) arg;
+    cpu_tlb_flush_poll();
+    return false;
+}
+
+/* kext_kpage_refresh on roottask's thread act, the access of the page's entries
+ * taken: held for the client it serves.
+ */
+void inject_page_refresh_window(const thread_t *act)
+{
+    const thread_t *client = __atomic_load_n(&act->client, __ATOMIC_ACQUIRE);
+
+    if (client)
+        (void) inject_stall_pred(STALL_PAGE_REFRESH, client->process->pid, NULL,
+                                 NULL, inject_refresh_poll, NULL);
+}
+
+/* A transfer step into dprp that has translated a tracked page and marked its
+ * step (pc_xfer_step odd), before its copy: held for dprp.
+ */
+void inject_xfer_store_window(const process_t *dprp)
+{
+    if (dprp && (atomic_load_explicit(&pcpu_array[get_cpunum()].pc_xfer_step,
+                                      memory_order_relaxed) &
+                 1))
+        (void) inject_stall_pred(STALL_XFER_STORE, dprp->pid, NULL, NULL,
+                                 inject_refresh_poll, NULL);
+}
+
 /* thread_create: new thread published, not yet counted active. */
 INJECT_PRP_HOOK(inject_thread_create_published,
                 STALL_THREAD_CREATE,
@@ -3253,6 +3288,8 @@ static const uint8_t arm_op[] = {
     [INJECT_OP_STALL_DETACH_PREEMPT] = STALL_DETACH_PREEMPT + 1,
     [INJECT_OP_STALL_DETACH_WOKE] = STALL_DETACH_WOKE + 1,
     [INJECT_OP_STALL_REMOTE_FORWARD] = STALL_REMOTE_FORWARD + 1,
+    [INJECT_OP_STALL_PAGE_REFRESH] = STALL_PAGE_REFRESH + 1,
+    [INJECT_OP_STALL_XFER_STORE] = STALL_XFER_STORE + 1,
     [INJECT_OP_STALL_KEYDATA] = STALL_KEYDATA + 1,
     [INJECT_OP_STALL_IMTO_BOUNCE] = STALL_IMTO_BOUNCE + 1 + ARM_OP_TID,
     [INJECT_OP_STALL_BLOCK_RECHECK] = STALL_BLOCK_RECHECK + 1 + ARM_OP_TID,

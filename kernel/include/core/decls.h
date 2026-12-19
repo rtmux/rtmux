@@ -301,6 +301,12 @@ int xfer_iov_sum(thread_t *act,
                  unsigned slot,
                  size_t *bytes);
 
+/* The parts of one mapping step of a transfer (struct xfer_walk's dmarked, and
+ * mm_map_xfer's *pmarked) can note as marked: one bit each. A step maps
+ * XFER_IOV_NUM parts at most (kernel/xfer/core.c).
+ */
+#define XFER_MARKED_MAX 32
+
 /* A copy position over two iov vectors. dst/src, dparts/sparts and doff/soff
  * are the current entry, the entries left from it and the bytes already moved
  * within it; xferiov advances them as it goes. A bound is the process boundary
@@ -315,7 +321,17 @@ struct xfer_walk {
     uintptr_t dbound, sbound;
     struct xfer_spent *spent;
     bool in_copy; /* set while bytes move: a fault then is not an entry's */
+
+    /* Bit i: dfirst[i] maps a page through an entry whose write access a page
+     * refresh holds (mm_map_xfer), whose mark the walk breaks in dprp at the
+     * user address duva[i] names before the first byte it copies there.
+     */
+    uint32_t dmarked;
+    const iov_t *dfirst, *duva;
+    process_t *dprp;
 };
+_Static_assert(XFER_MARKED_MAX <= 8 * sizeof(((struct xfer_walk *) 0)->dmarked),
+               "dmarked has a bit for each part it can note");
 
 int(xferiov)(thread_t *sthp, struct xfer_walk *w);
 
@@ -552,6 +568,8 @@ bool inject_kpage_zero_fail(const thread_t *act);
 void inject_thread_create_published(const process_t *prp);
 void inject_thread_create_counted(const process_t *prp);
 void inject_timer_settime_window(const process_t *prp);
+void inject_page_refresh_window(const thread_t *act);
+void inject_xfer_store_window(const process_t *dprp);
 void inject_notification_lend_window(void);
 void inject_stop_window(const thread_t *thp);
 void inject_exit_heir_window(const process_t *prp);
@@ -937,6 +955,14 @@ static inline void inject_thread_create_counted(const process_t *prp)
 static inline void inject_timer_settime_window(const process_t *prp)
 {
     (void) prp;
+}
+static inline void inject_page_refresh_window(const thread_t *act)
+{
+    (void) act;
+}
+static inline void inject_xfer_store_window(const process_t *dprp)
+{
+    (void) dprp;
 }
 static inline void inject_notification_lend_window(void) {}
 static inline void inject_stop_window(const thread_t *thp)

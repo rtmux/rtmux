@@ -76,7 +76,11 @@ struct kstat_tlb {
     uint64_t load_icache;         /* those sent for loads, start included */
     uint32_t load_shootdowns_max; /* the most one load took */
     uint32_t load_icache_max; /* the most fence.i broadcasts one load took */
-    uint64_t remote_extra_targets; /* harts past the first of each of them */
+    uint64_t remote_extra_targets;   /* harts past the first of each of them */
+    uint64_t refresh_breaks;         /* page refresh marks writers broke */
+    uint64_t refresh_xfer_marked;    /* marked parts transfers translated */
+    uint64_t refresh_flush_timeouts; /* refreshes whose shootdown ran late */
+    uint64_t refresh_drain_timeouts; /* those whose transfer drain ran late */
 };
 
 struct kcall_args_soul_stats {

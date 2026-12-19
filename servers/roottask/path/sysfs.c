@@ -355,7 +355,10 @@ static size_t synth_kstats(char *buf, size_t cap)
                    "tlb.load_windows=%llu\ntlb.load_shootdowns=%llu\n"
                    "tlb.load_shootdowns_max=%u\ntlb.load_icache=%llu\n"
                    "tlb.load_icache_max=%u\ntlb.load_over_half=%llu\n"
-                   "icache.remote_syncs=%llu\ntlb.remote_extra_targets=%llu\n",
+                   "icache.remote_syncs=%llu\ntlb.remote_extra_targets=%llu\n"
+                   "tlb.refresh_breaks=%llu\ntlb.refresh_xfer_marked=%llu\n"
+                   "tlb.refresh_flush_timeouts=%llu\n"
+                   "tlb.refresh_drain_timeouts=%llu\n",
                    (unsigned long long) ks.tlb.remote_shootdowns,
                    (unsigned long long) ks.tlb.load_starts,
                    (unsigned long long) ks.tlb.load_windows,
@@ -365,7 +368,11 @@ static size_t synth_kstats(char *buf, size_t cap)
                    (unsigned) ks.tlb.load_icache_max,
                    (unsigned long long) ks.tlb.load_over_half,
                    (unsigned long long) ks.tlb.icache_remote_syncs,
-                   (unsigned long long) ks.tlb.remote_extra_targets);
+                   (unsigned long long) ks.tlb.remote_extra_targets,
+                   (unsigned long long) ks.tlb.refresh_breaks,
+                   (unsigned long long) ks.tlb.refresh_xfer_marked,
+                   (unsigned long long) ks.tlb.refresh_flush_timeouts,
+                   (unsigned long long) ks.tlb.refresh_drain_timeouts);
     {
         unsigned long loads, msgs, fds, fd_calls;
         unsigned msgs_max;

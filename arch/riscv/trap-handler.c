@@ -19,6 +19,7 @@
 #include <sbi.h>
 #include <arch/fault.h>
 #include <sv39-lookup.h> /* PTE_*, PX, PTE2PA, cpu_pte_lookup */
+#include <page-refresh.h>
 #include <stdatomic.h>
 #ifdef CONFIG_DEBUG_INJECT
 #include <private/inject.h> /* inject_spin_begin/end */
@@ -82,7 +83,11 @@ static int user_fault_past_end(uintptr_t va)
  * writable one that is not tracked (prot_to_pte_bits), so an entry that allows
  * the access cannot fault again once fenced; a tracked one takes its D here. An
  * S-mode access counts only with SUM set, the one way the kernel touches user
- * pages (xfer); an S-mode fetch never does.
+ * pages (xfer); an S-mode fetch never does. A store to a tracked entry whose
+ * write access a page refresh holds (PTE_SW_WP) breaks the mark under as_slock
+ * (page_refresh_break), which gives the entry PTE_W and PTE_D and fails the
+ * refresh, and is retried with no wait; an entry remapped meanwhile is left as
+ * it is then, and the retry takes it so.
  */
 static int user_fault_stale(uintptr_t va, uint64_t scause, uint64_t sstatus)
 {
@@ -108,6 +113,25 @@ static int user_fault_stale(uintptr_t va, uint64_t scause, uint64_t sstatus)
     pte = sv39_lookup_leaf(pgdir, va, &level, &e);
     if (!pte)
         return 0;
+    if (scause == RISCV_EXC_STORE_PAGE_FAULT && level == 0 &&
+        pte_refresh_marked(e)) {
+        /* One as_slock hold and one compare-and-swap. A kernel store through a
+         * user address made with as_slock held by this hart, such as
+         * ext_vaddrinfo's into the caller's kernel call arguments, breaks the
+         * mark without taking it again (as_slock.owner_hart): the hold already
+         * keeps the refresh between its check and its restore off.
+         */
+        if (as_slock.owner_hart == get_cpunum()) {
+            (void) page_refresh_break(pte, PTE_W | PTE_D);
+        } else {
+            unsigned long sie = kspinlock_lock_irqsave(&as_slock);
+
+            (void) page_refresh_break(pte, PTE_W | PTE_D);
+            kspinlock_unlock_irqrestore(&as_slock, sie);
+        }
+        sfence_vma();
+        return 1;
+    }
     if (scause == RISCV_EXC_STORE_PAGE_FAULT && level == 0 && (e & trk) == trk &&
         !(e & PTE_D)) {
         /* The first store to a tracked page since it was cleaned: record it in

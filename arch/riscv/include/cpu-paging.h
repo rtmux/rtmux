@@ -40,6 +40,17 @@
  */
 #define PTE_SW_TRK (1UL << 8)
 
+/* RSW on a valid tracked leaf: a page refresh (KPAGE_REFRESH) took PTE_W away
+ * for as long as its call runs, and gives it back. A writer about to store
+ * through it breaks it, with no wait (page_refresh_break from user_fault_stale,
+ * a transfer's copy (xferiov_walk) and mm_range_stored): the entry takes PTE_W
+ * back, and PTE_D with the store, keeps the mark, and the refresh merges
+ * nothing. A transfer only notes a marked page it translates (mm_map_xfer), so
+ * one it does not reach is not broken. Every PTE op writes bits 0..9 afresh, so
+ * an entry changed meanwhile loses it, which the refresh sees.
+ */
+#define PTE_SW_WP (1UL << 9)
+
 #define PA2PTE(pa) ((((uint64_t) pa) >> 12) << 10)
 
 /* PPN is bits 10..53; 54..63 are attributes (Svpbmt, Svnapot). */
@@ -106,6 +117,16 @@
 typedef uint64_t pde_t;
 typedef uint64_t pte_t;
 typedef uint64_t *pagetable_t; /* 512 PTEs */
+
+/* Whether e is a valid user leaf of a tracked mapping with the mark of a page
+ * refresh (PTE_SW_WP), whether a writer has broken it or not (PTE_W).
+ */
+static inline int pte_refresh_marked(pte_t e)
+{
+    const pte_t want = PTE_V | PTE_U | PTE_SW_TRK | PTE_SW_WP;
+
+    return (e & want) == want;
+}
 #endif
 
 #endif

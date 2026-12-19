@@ -13,7 +13,7 @@ KER_SRC = init/objects init/entry init/setup init/roottask \
           sync/wait sync/rcu \
           time/timer time/clock \
           irq/interrupt \
-          mm/core mm/vaddrinfo mm/mcreate mm/map-xfer \
+          mm/core mm/vaddrinfo mm/mcreate mm/map-xfer mm/page-refresh \
           mm/roottask-view \
           lib/walk-asinfo \
           module/initramfs-elf module/elf-validate \

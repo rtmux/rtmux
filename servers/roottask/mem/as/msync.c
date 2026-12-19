@@ -447,7 +447,7 @@ struct size_change {
     off64_t reached; /* a growth read the pages below this, and no more */
     bool skipped;    /* a refresh left a page with a store as it is */
     bool touched;    /* a refresh may have changed a page's bytes */
-    int look_err;    /* the first look of a refresh that failed */
+    int look_err;    /* the first look of a refresh that failed, or EAGAIN */
     uint64_t end_ns; /* the reads and stats end by this time, or 0 */
     char *buf;       /* a page's worth of the file's bytes */
     char *snap;      /* a page's worth of what a cached page holds; a zeroing
@@ -456,12 +456,10 @@ struct size_change {
 };
 
 /* Read the len bytes of a cached page at paddr into snap, ahead of a look at
- * the page's dirty bits and a kernel_page_merge against what was read. Mappings
- * may store to the page all the while, and no write access can be taken from
- * them: a store that snap has shows in the look, as its dirty bit is set before
- * it is made, and a later one makes a byte differ from snap, which the merge
- * leaves as it is. Only a store that puts back the value the byte had in snap
- * goes unseen.
+ * the page's dirty bits and the merge against what was read (refresh_merge).
+ * Mappings may store to the page all the while: a store that snap has shows in
+ * the looks, as its dirty bit is set before it is made, and so does a later
+ * one, which the kernel looks for with the write access taken.
  */
 static int snapshot_page(paddr_t paddr, char *snap, size_t len)
 {
@@ -479,12 +477,108 @@ static bool all_zero(const char *p, size_t len)
     return len == 0 || (p[0] == 0 && memcmp(p, p + 1, len - 1) == 0);
 }
 
+/* The tracked mappings of one page that can store to it, for the kernel to take
+ * write access from (kernel_page_refresh), each once; crowded past
+ * PAGE_REFRESH_ALIAS_MAX. A mapping of a file opened for writing counts without
+ * PROT_WRITE as well: an mprotect() may have given it the access and taken it
+ * back since the page was last collected (can_store).
+ */
+struct refresh_aliases {
+    off64_t off;
+    unsigned n;
+    bool crowded;
+    struct kpage_refresh_alias alias[PAGE_REFRESH_ALIAS_MAX];
+};
+
+/* memref_walk callback: take mm into the aliases of the page if it maps it, and
+ * end the walk at the first one past PAGE_REFRESH_ALIAS_MAX. A walk that starts
+ * a process's mappings over (memref_walk) meets some of them twice.
+ */
+static int refresh_alias(struct mm_object_ref * or, struct mm_map *mm, void *d)
+{
+    struct refresh_aliases *ra = d;
+    struct kpage_refresh_alias a;
+    off64_t from, to;
+
+    if (!can_store(mm) ||
+        !overlap(mm, ra->off, ra->off + (off64_t) QUANTUM_SIZE, &from, &to))
+        return EOK;
+    a = (struct kpage_refresh_alias) {
+        .pid = or->pid,
+        .va = mm->start + (uintptr_t) (from - mm->offset),
+    };
+    for (unsigned i = 0; i < ra->n; ++i) {
+        if (ra->alias[i].pid == a.pid && ra->alias[i].va == a.va)
+            return EOK;
+    }
+    if (ra->n == PAGE_REFRESH_ALIAS_MAX) {
+        ra->crowded = true;
+        return -1; /* ends the walk, which reads as EOK */
+    }
+    ra->alias[ra->n++] = a;
+    return EOK;
+}
+
+/* Take into ra the aliases of the page at object offset off: false if it has
+ * more than PAGE_REFRESH_ALIAS_MAX. The object is locked, so no mapping of the
+ * page is made until the caller is done with them.
+ */
+static bool page_aliases(path_object_t *obp,
+                         off64_t off,
+                         struct refresh_aliases *ra)
+{
+    *ra = (struct refresh_aliases) {.off = off};
+    (void) memref_walk(obp, refresh_alias, ra);
+    return !ra->crowded;
+}
+
+/* Give the len bytes at paddr of the cached page at object offset off the
+ * values new has (NULL for zeros) where they still hold what base has, with the
+ * write access of the page's tracked mappings taken by the kernel meanwhile
+ * (kernel_page_refresh). *merged, if not NULL, is set to how many of the first
+ * bytes have the new values, and *called, if not NULL, set once the kernel is
+ * asked. The object is locked, so no mapping of the page is made meanwhile.
+ *
+ * Returns EOK; EBUSY if a mapping stored to the page since it was last
+ * collected, the page left as it was; E2BIG, the page left as it was and the
+ * kernel not asked, for more such mappings than PAGE_REFRESH_ALIAS_MAX; EAGAIN
+ * if it was left as it was for any other reason (a refresh that could not take
+ * the access), or only its first *merged bytes changed (a store through an
+ * untracked mapping); else an errno, the page left as it was.
+ */
+static int refresh_cached(path_object_t *obp,
+                          off64_t off,
+                          paddr_t paddr,
+                          const char *base,
+                          const char *new,
+                          size_t len,
+                          size_t *merged,
+                          bool *called)
+{
+    struct refresh_aliases ra;
+    int r;
+
+    if (merged)
+        *merged = 0;
+    if (!page_aliases(obp, off, &ra))
+        return E2BIG;
+    if (called)
+        *called = true;
+    r = kernel_page_refresh(paddr, base, new, len, ra.alias, ra.n, merged);
+    return r == EINPROGRESS ? EAGAIN : r;
+}
+
 /* Zero the len bytes at paddr of the cached page at object offset off, for
  * zero_lost: *kept is set if a store keeps some of them. With no memory for a
  * page's snapshot (c->snap is NULL) it takes the page in pieces that fit the
  * stack, each with a look of its own: a shrink must not fail for want of heap,
  * as an unmap that follows would write up to the old size and grow the file
- * again.
+ * again. The zeroing is made with the write access of the page's tracked
+ * mappings taken (kernel_page_refresh), so that a store through one since the
+ * look, even of the byte the page held, keeps the bytes. Nothing but a store
+ * puts a byte other than zero here, so a page whose zeroing cannot be made
+ * (more mappings than a refresh takes, a hart that does not answer, no memory
+ * for the call) keeps what it holds as well.
  */
 static int zero_bytes(path_object_t *obp,
                       const struct size_change *c,
@@ -514,9 +608,9 @@ static int zero_bytes(path_object_t *obp,
             return EOK;
         }
         proc_pgrp_window(PGRP_WINDOW_MSYNC_MERGE);
-        r = kernel_page_merge(paddr, snap, NULL, n, NULL);
-        if (r == EAGAIN) { /* stored to since the look */
-            *kept = true;
+        r = refresh_cached(obp, off, paddr, snap, NULL, n, NULL, NULL);
+        if (r == EBUSY || r == EAGAIN || r == E2BIG || r == ENOMEM) {
+            *kept = true; /* stored to since the look, or left as it is */
             return EOK;
         }
         if (r != EOK)
@@ -654,17 +748,26 @@ static int read_file(int fd,
  * in [lo, hi), which it has grown over, and take the size as far. A page takes
  * the file's bytes only once all of them are here, so that a read that fails
  * does not fill it. Its stores are looked for after the reads, which may have
- * waited long: a page that holds one takes the file's bytes only where it holds
- * zeros. A byte of it that is not zero is not the file's, as the page was zero
- * there when the file had no such byte, so the store stays and the write-back
- * puts the page over the file's new bytes. A store of a zero over a byte the
- * file has since been given is the one case this cannot see. A store made
- * between the look and the merge stays as well (snapshot_page). Only a look:
- * the size was asked for before such a store, which may lie past it in a file
- * that has grown again, so its dirty bit stays for the next write-back to
- * collect, whatever this one cleans. A merge that stops inside the page takes
- * the size as far as it got: past the size, a byte of the file would later pass
- * for a store, or stay when the file loses it.
+ * waited long. A page with none seen takes the bytes with the write access of
+ * its tracked mappings taken (kernel_page_refresh), so that a store through one
+ * since the look, whatever it puts there, is not lost: the kernel then leaves
+ * the page as it is, and the growth stops before it with EAGAIN, the page now
+ * one that holds a store, for the next growth to take. A page that holds one is
+ * taken whole by one rule: it takes the file's bytes only where it holds zeros.
+ * A byte of it that is not zero is not the file's, as the page was zero there
+ * when the file had no such byte, so the store stays and the write-back puts
+ * the page over the file's new bytes. A store of a zero, over a byte the file
+ * has since been given, is lost to that rule, on a page that holds a store
+ * only, whenever it was made. A store made between the look and the merge of
+ * such a page stays as well (snapshot_page). Only a look: the size was asked
+ * for before such a store, which may lie past it in a file that has grown
+ * again, so its dirty bit stays for the next write-back to collect, whatever
+ * this one cleans. A page whose refresh cannot take the access ends the growth
+ * there with EAGAIN; one with more mappings than a refresh takes is merged
+ * where it still holds what the snapshot has, as a page with a store is. A
+ * merge that stops inside the page takes the size as far as it got: past the
+ * size, a byte of the file would later pass for a store, or stay when the file
+ * loses it.
  */
 static int read_grown(path_object_t *obp,
                       off64_t off,
@@ -715,9 +818,32 @@ static int read_grown(path_object_t *obp,
                 if (c->snap[k])
                     c->buf[k] = c->snap[k]; /* stays, as does a later store */
             }
+        } else {
+            r = refresh_cached(obp, off, paddr, c->snap, c->buf,
+                               (size_t) (e - s), &merged, NULL);
+            if (r == EBUSY) {
+                /* Stored to since the look, maybe the byte the snapshot has,
+                 * which a merge from it would take for no store: no merge. A
+                 * store breaks the access with the dirty bit set, or is
+                 * collected when its mapping goes; with neither, an entry only
+                 * changed. The growth stops before the page with EAGAIN, and
+                 * the next one takes it as a page with a store if it has one.
+                 */
+                peek_window(obp, &w, off, 1);
+                if (w.error != EOK)
+                    return w.error;
+                if (w.bits)
+                    pa_pq_or_flags(pq, PAQ_FLAG_MODIFIED);
+                return EAGAIN;
+            }
         }
-        r = kernel_page_merge(paddr, c->snap, c->buf, (size_t) (e - s),
-                              &merged);
+
+        /* A page with a store, or with more mappings than a refresh takes, is
+         * merged where it still holds what the snapshot has.
+         */
+        if (stored || r == E2BIG)
+            r = kernel_page_merge(paddr, c->snap, c->buf, (size_t) (e - s),
+                                  &merged);
         if (merged)
             obp->mem.mm.size = s + (off64_t) merged;
         if (r != EOK)
@@ -871,17 +997,59 @@ static int drop_clean(path_object_t *obp,
 }
 
 
+/* Note a page of a refresh left as it is, the call to fail with err once the
+ * other pages are done: the first error, but ENOMEM over EAGAIN, so that an
+ * mmap(), which reads EAGAIN as one to try again later, still sees it.
+ */
+static void refresh_left(struct size_change *c, int err)
+{
+    c->skipped = true;
+    if (c->look_err == EOK || (err == ENOMEM && c->look_err == EAGAIN))
+        c->look_err = err;
+}
+
 /* A refresh's look at the dirty bits of a page failed with err: the page is
- * left as it is, and the call fails with the first such error once the other
- * pages are done. It is the look's own when msync() may return it (ENOMEM, as
- * when a write-back's collection fails, EBUSY or EINVAL), else EIO.
+ * left as it is, and the call fails with that error once the other pages are
+ * done. It is the look's own when msync() may return it (ENOMEM, as when a
+ * write-back's collection fails, EBUSY or EINVAL), else EIO.
  */
 static void refresh_look_failed(struct size_change *c, int err)
 {
-    c->skipped = true;
-    if (c->look_err == EOK)
-        c->look_err =
-            err == ENOMEM || err == EBUSY || err == EINVAL ? err : EIO;
+    refresh_left(c, err == ENOMEM || err == EBUSY || err == EINVAL ? err : EIO);
+}
+
+/* Merge the file's bytes, c->buf, into the first len bytes of the page at
+ * object offset off, where they still hold what c->snap has, with the write
+ * access of every tracked mapping of it taken by the kernel meanwhile: a store
+ * through one, made at any time since the page was last collected, leaves the
+ * page as it is, as one seen in a look does. A page left as it is for any other
+ * reason (more such mappings than PAGE_REFRESH_ALIAS_MAX, or a refresh that
+ * cannot take the access), or of which only a part has the new bytes (a store
+ * through an untracked mapping), has the call fail with EAGAIN once the other
+ * pages are done. The object is locked, so no mapping of the page is made
+ * meanwhile.
+ */
+static int refresh_merge(path_object_t *obp,
+                         struct size_change *c,
+                         off64_t off,
+                         paddr_t paddr,
+                         size_t len)
+{
+    int r = refresh_cached(obp, off, paddr, c->snap, c->buf, len, NULL,
+                           &c->touched);
+
+    if (r == EBUSY) { /* stored to */
+        c->skipped = true;
+        return EOK;
+    }
+    if (r == EAGAIN || r == E2BIG || r == ENOMEM) {
+        /* Left as it is, as is a page the kernel had no memory to stage: the
+         * other pages are still read again, and the call fails after them.
+         */
+        refresh_left(c, r == ENOMEM ? ENOMEM : EAGAIN);
+        return EOK;
+    }
+    return r;
 }
 
 /* Give the cached page pq at object offset off the file's bytes again, for
@@ -955,12 +1123,7 @@ static int refresh_page(path_object_t *obp,
         c->skipped = true;
     } else {
         proc_pgrp_window(PGRP_WINDOW_MSYNC_MERGE);
-        c->touched = true;
-        r = kernel_page_merge(paddr, c->snap, c->buf, (size_t) (e - off), NULL);
-        if (r == EAGAIN) { /* stored to since the look */
-            c->skipped = true;
-            r = EOK;
-        }
+        r = refresh_merge(obp, c, off, paddr, (size_t) (e - off));
         if (r != EOK)
             return r;
     }
@@ -971,17 +1134,13 @@ static int refresh_page(path_object_t *obp,
  * place, with the mappings there and others loading from them: no entry is
  * taken and no page freed (refresh_page). A page that holds a store, or may (a
  * look that failed, which the call reports), is left as it is, which counts in
- * skipped, and so is a store made meanwhile (snapshot_page), with the rest of a
- * page whose stores do not let the merge finish (EAGAIN). A file that has
- * become shorter than the read asks for ends the walk the same way, after the
- * part of a page it still has is read: the next call that asks for its size
- * takes that. A store that puts back the byte the snapshot has, made after the
- * last look, goes unseen, and the merge gives it the file's byte. POSIX lets a
- * store that races msync(MS_INVALIDATE) be lost so, as later references need
- * only see the file as it was at some time between the call and the first of
- * them; its dirty bit stays, and the next write-back writes the file's own
- * byte. The reads and stats end by c->end_ns, with ETIMEDOUT, or with 0 each
- * has MM_SIZE_WAIT_MAX_NS.
+ * skipped, and so is one stored to through a tracked mapping at any time before
+ * the merge (refresh_merge), whatever the store puts there, and the rest of a
+ * page whose untracked stores do not let the merge finish, which the call
+ * reports (EAGAIN). A file that has become shorter than the read asks for ends
+ * the walk the same way, after the part of a page it still has is read: the
+ * next call that asks for its size takes that. The reads and stats end by
+ * c->end_ns, with ETIMEDOUT, or with 0 each has MM_SIZE_WAIT_MAX_NS.
  */
 static int refresh_pages(path_object_t *obp,
                          off64_t off,
@@ -1022,9 +1181,10 @@ static int find_exec(struct mm_object_ref * or, struct mm_map *mm, void *d)
 /* Read the cached pages of [lo, hi) of obp again from the file, in place
  * (refresh_pages), for process caller; skipped tells whether a page was left as
  * it was (a store, a look that failed, or a file shorter than hi), and look_err
- * gets the error of the first look that failed, or EOK. The reads, and a stat
- * after one that fails, end by end_ns, then ETIMEDOUT ends the call; with 0
- * each has MM_SIZE_WAIT_MAX_NS.
+ * gets the error of the first look that failed, EAGAIN for a page a merge left
+ * as it was or merged in part for any reason but a store (refresh_merge), or
+ * EOK. The reads, and a stat after one that fails, end by end_ns, then
+ * ETIMEDOUT ends the call; with 0 each has MM_SIZE_WAIT_MAX_NS.
  */
 static int refresh_range(path_object_t *obp,
                          off64_t lo,
@@ -1071,7 +1231,11 @@ static int refresh_range(path_object_t *obp,
 static int refresh(path_object_t *obp, off64_t hi, time_t mtime, pid_t caller)
 {
     bool skipped;
-    int look_err; /* the page stays, and the next mmap() tries again */
+
+    /* A page left stays, and the next mmap() tries again; with no memory for
+     * it, this one fails (refresh_left).
+     */
+    int look_err;
     int r;
 
     if (!obp->mem.mm.refs) {
@@ -1084,7 +1248,7 @@ static int refresh(path_object_t *obp, off64_t hi, time_t mtime, pid_t caller)
     r = refresh_range(obp, 0, hi, caller, 0, &skipped, &look_err);
     if (r == EOK && !skipped)
         obp->fdmem.ftime = mtime;
-    return r;
+    return r == EOK && look_err == ENOMEM ? ENOMEM : r;
 }
 
 
@@ -1386,8 +1550,9 @@ static int sync_mapping(path_object_t *obp,
          * with the store. Stores through a MAP_NOSYNCFILE mapping are not seen,
          * and the file's bytes go over them. The object's file time stays: it
          * says when every page was read, which a range does not. A page whose
-         * look failed is left too, and the call fails with that error after the
-         * rest, also when a later read fails: the first error wins.
+         * look failed, or with more mappings than a merge takes (EAGAIN), is
+         * left too, and the call fails with that error after the rest, also
+         * when a later read fails.
          */
         if (!writes) {
             r = writeback_size(obp, caller, end_ns, &unsized);

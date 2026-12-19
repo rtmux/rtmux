@@ -13,31 +13,7 @@
 
 #include <core/globals.h>
 
-/* page-merge.h's compare-and-swap: one LR/SC pair, never retried here (GCC's
- * weak __atomic_compare_exchange_n still loops on a failed SC). Interrupts are
- * off around the pair: neither a same-hart store nor an sret has to break an LR
- * reservation.
- */
-static inline int page_merge_cas(uint64_t *word, uint64_t *cur, uint64_t want)
-{
-    unsigned long sie = interrupt_save();
-    unsigned long failed = 1;
-    uint64_t seen;
-
-    __asm__ volatile(
-        "   lr.d %0, (%2)\n"
-        "   bne %0, %3, 1f\n"
-        "   sc.d %1, %4, (%2)\n"
-        "1:"
-        : "=&r"(seen), "+&r"(failed)
-        : "r"(word), "r"(*cur), "r"(want)
-        : "memory");
-    interrupt_restore(sie);
-    *cur = seen;
-    return !failed;
-}
-#define PAGE_MERGE_CAS page_merge_cas
-#include "page-merge.h"
+#include <page-merge-cas.h>
 
 struct kcall_args_as_memcpy {
     pid_t target_pid;

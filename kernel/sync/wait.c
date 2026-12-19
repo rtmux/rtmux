@@ -39,6 +39,7 @@
 
 #include <core/globals.h>
 #include <user-slice.h>
+#include <page-refresh.h>
 
 /* Chain hash table. */
 
@@ -1588,7 +1589,10 @@ static thread_t *robust_pick_owner(struct sync_chain *c,
 }
 
 /* Caller holds as_slock. Kernel alias of prp's sync_t at uva if the mapping is
- * writable and still leads to key, else NULL.
+ * writable and still leads to key, else NULL. An entry whose write access a
+ * page refresh holds counts as writable: the store the caller makes through the
+ * alias, recorded under the same hold (robust_word_stored), breaks the refresh,
+ * which then merges nothing (page-refresh.h), so nothing waits for it.
  */
 static sync_t *robust_word_locked(process_t *prp, sync_t *uva, sync_key_t key)
 {
@@ -1597,8 +1601,9 @@ static sync_t *robust_word_locked(process_t *prp, sync_t *uva, sync_key_t key)
 
     if (!prp || !uva || sync_straddles_page(va))
         return NULL;
-    if (!(vm_ops->vaddrinfo(prp->pid, prp, va, &pa, NULL, VI_NORMAL) &
-          PROT_WRITE) ||
+    if ((!(vm_ops->vaddrinfo(prp->pid, prp, va, &pa, NULL, VI_NORMAL) &
+           PROT_WRITE) &&
+         !mm_refresh_holds(prp, va)) ||
         (sync_key_t) pa != key)
         return NULL;
     return (sync_t *) CPU_P2V(pa);
@@ -1621,7 +1626,8 @@ static sync_t *robust_word_if_dead(process_t *prp,
 }
 
 /* Caller holds as_slock. Account a direct-map store to a tracked shared file
- * page as a store through the mapping would have been.
+ * page as a store through the mapping would have been: its PTE_D, and the write
+ * access back if a page refresh holds it (mm_range_stored).
  */
 static void robust_word_stored(process_t *prp, sync_t *uva, sync_t *ks)
 {

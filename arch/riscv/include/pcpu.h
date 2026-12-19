@@ -135,7 +135,13 @@ struct pcpu {
 
     /* Interrupt handler nesting on this hart (in_interrupt()). */
     uint8_t pc_intr_depth;
-    uint8_t pc_pad[5]; /* keep sizeof(struct pcpu) power-of-two */
+    uint8_t pc_pad[1]; /* keep sizeof(struct pcpu) power-of-two */
+
+    /* Odd while this hart is in one step of a transfer that writes another
+     * address space through the direct map (xfer_write_step_begin). Owner hart
+     * writes, a page refresh reads.
+     */
+    atomic_uint pc_xfer_step;
 };
 
 #ifndef __cplusplus

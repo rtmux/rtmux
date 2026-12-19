@@ -52,7 +52,14 @@ of other processes, keeps its entries and reads the file's bytes after the call.
 With `MS_SYNC` or `MS_ASYNC` it writes back first, and a failure returns before
 any page is read again. A page below the size the call takes that holds a store
 not written (`MS_INVALIDATE` alone writes nothing, a write failed, or the store
-came meanwhile) is left as it is, with the store, for a later write-back; a store
+came meanwhile, whatever byte it stores: the kernel takes the write access of
+the page's tracked entries while it changes the page, and a store through one
+breaks that, with no wait) is left as it is, with the store, for a later write-back; a page
+mapped by more than `PAGE_REFRESH_ALIAS_MAX` tracked mappings that can store is
+left too, as is one whose refresh cannot take that access in time, and one that a
+store through an untracked mapping keeps from taking all the new bytes is left
+in part; each has the call fail with `EAGAIN` after the other pages (`ENOMEM`
+for a page the kernel has no memory to stage); a store
 past that size is zeroed, and a page wholly past it dropped, as a write-back
 drops it, and when the size cannot be taken the call fails as a write-back does, reads
 nothing again and leaves the pages modified. Stores through a `MAP_NOSYNCFILE`

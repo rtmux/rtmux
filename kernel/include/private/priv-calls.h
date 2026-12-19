@@ -153,7 +153,8 @@
     X(MSG_COPY, IPC, kext_msg_copy)                                    \
     X(EXIT_THREAD_INFO, PROCESS, kext_exit_thread_info)                \
     X(REPLY_STALE_GEN_REFUSALS, SYSTEM, kext_reply_stale_gen_refusals) \
-    X(KPAGE_MERGE, PA, kext_kpage_merge)
+    X(KPAGE_MERGE, PA, kext_kpage_merge)                               \
+    X(KPAGE_REFRESH, PTE, kext_kpage_refresh)
 
 enum {
 #define RTMUX_PRIV_ENUM(id, cap, handler) __KSYS_PRIV_##id,

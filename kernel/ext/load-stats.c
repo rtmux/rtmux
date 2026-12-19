@@ -24,6 +24,7 @@
 #include <stdatomic.h>
 #include <private/kstats.h>
 #include <load-stats.h>
+#include <page-refresh.h>
 #endif
 
 static _Atomic uint64_t load_starts;
@@ -137,5 +138,13 @@ void mm_load_stats(struct kstat_tlb *out)
         atomic_load_explicit(&load_icache_max, memory_order_relaxed);
     out->remote_extra_targets =
         atomic_load_explicit(&tlb_remote_extra_targets, memory_order_relaxed);
+    out->refresh_breaks =
+        atomic_load_explicit(&page_refresh_breaks, memory_order_relaxed);
+    out->refresh_xfer_marked =
+        atomic_load_explicit(&page_refresh_xfer_marked, memory_order_relaxed);
+    out->refresh_flush_timeouts = atomic_load_explicit(
+        &page_refresh_flush_timeouts, memory_order_relaxed);
+    out->refresh_drain_timeouts = atomic_load_explicit(
+        &page_refresh_drain_timeouts, memory_order_relaxed);
 }
 #endif
