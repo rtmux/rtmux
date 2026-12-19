@@ -398,7 +398,9 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
         lcp->ctx.rcvid = ctp->rcvid;
         lcp->ctx.request_tid = ctp->info.tid;
 
-        /* Signal mask inheritance removed — signals eliminated */
+        /* Unused: the child's signal mask and ignored set reach it through its
+         * auxiliary vector (loader_signal_aux).
+         */
         memset(&lcp->ctx.mask, 0, sizeof(lcp->ctx.mask));
 
         {
@@ -418,8 +420,6 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
                 return err;
             }
             lcp->ctx.pid = new_pid;
-
-            /* Signal default/ignore inheritance removed — signals eliminated */
 
             /* A parent that ended meanwhile has no namespace to inherit; the
              * child's loader then finds none and fails.
@@ -696,7 +696,6 @@ int proc_spawn_with_actions(ioserv_context_t *ctp,
          * still the loader.
          */
         signal_loaded(ctp->info.pid);
-        /* SignalProcmask removed - signals eliminated */
         if (lcp->ctx.flags & SPAWN_PROC_CAP) {
             rtmux_cap_t pcap = 0;
 

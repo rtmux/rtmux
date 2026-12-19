@@ -424,20 +424,6 @@ fail1:
 }
 
 
-/* Close a descriptor of a typed-memory object, freeing the pmem of an object
- * nothing maps.
- *
- * Parameters:
- *   obp : typed-memory object to close
- */
-void vm_tymem_close(path_object_t *obp)
-{
-    memobj_lock(obp);
-    (void) shmem_done(obp); /* Free up pmem list if possible */
-    memobj_unlock(obp);
-}
-
-
 /* Allocate typed memory backed by the resource database.
  *
  * Walks the object's restriction list, attaching ranges via the hardware

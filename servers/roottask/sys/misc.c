@@ -73,8 +73,8 @@ void _sfree(void *data, size_t size)
  *
  * RTMux's kernel has its own object_alloc/object_free for the kernel souls
  * (process_souls, thread_souls, credential_souls, …); this is an independent
- * implementation for the two roottask-private souls (open_souls in path-open.c,
- * wait_souls in wait.c). The two implementations never touch each other's
+ * implementation for the two roottask-private souls (open_souls in path/open.c,
+ * wait_souls in proc/wait.c). The two implementations never touch each other's
  * memory: kernel souls live in kernel heap, roottask souls in libc heap; the
  * soul descriptors themselves are static globals in their owning binary.
  *
@@ -248,8 +248,8 @@ void kext_register_mm_helpers(struct pa_restrict **restrict_proc_pp,
  * same logic as the object pool above.
  */
 
-/* Local copies of the VEC* macros (kernel/core/macros.h is kernel- internal —
- * roottask shouldn't include it).
+/* Local copies of the VEC* macros (kernel/include/core/macros.h is
+ * kernel-internal; roottask does not include it).
  */
 #define VEC(vec, index) ((vec)->vector[index])
 #define VECP(ptr, vec, index) \

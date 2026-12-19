@@ -45,9 +45,7 @@ int as_mcreate_pid(pid_t pid)
         return ENOMEM;
     tmp->anon = path_object_clone(anon);
 
-    /* Nip off a couple of the vaddrs at the end to use as a last chance area
-     * for temp mappings. See mm-temp-map.c for details.
-     */
+    /* The last page of user space stays out of the map. */
     end = CPU_USER_VADDR_END - __PAGESIZE;
     r = map_init(&tmp->map, CPU_USER_VADDR_START, end);
     if (r != EOK)

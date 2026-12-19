@@ -225,11 +225,9 @@ int roottask_main(int argc, char **argv)
             (struct mm_as *) syscall_priv(__KSYS_PRIV_SELF_ADP, NULL);
     }
 
-    /* Bump our priority to the roottask base (10) before creating any child
-     * threads. We arrived here running on the CPU's idle thread (priority 0,
-     * set by kernel/init/init.c); without this, every pool worker
-     * pthread_create would inherit priority 0 and the whole roottask service
-     * would run at idle priority. Roottask's base priority is 10r.
+    /* Every pool worker inherits this thread's scheduling, so set the server
+     * band (10, round robin) before creating any. The kernel starts the thread
+     * there (kernel/init/roottask.c); roottask does not depend on that.
      */
     {
         struct sched_param sp = {.sched_priority = RTMUX_PRIO_SERVER};

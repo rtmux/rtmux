@@ -160,8 +160,7 @@ EXT int (*elf_load_hook)(int fd,
                          struct stat *statlocal,
                          struct inheritance *parms);
 
-/* These two variables automatically created every link in the timestamp.c file.
- */
+/* The build time and release string, defined in sys/misc.c. */
 extern const char timestamp[];
 extern const char os_version_string[];
 

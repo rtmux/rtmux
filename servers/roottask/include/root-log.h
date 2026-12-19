@@ -53,7 +53,7 @@ void root_trace(const char *fmt, ...);
 
 /* Rate limit for a warning a client can provoke at will, so that it cannot
  * flood the ring: counts one occurrence in *seen and returns its number (from
- * 1) for the first eight and every 64th after, else 0.
+ * 1) for the first eight and then one in 64 (the 65th, 129th, ...), else 0.
  */
 static inline unsigned root_warn_due(atomic_uint *seen)
 {

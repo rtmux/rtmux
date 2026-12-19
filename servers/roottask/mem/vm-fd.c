@@ -342,7 +342,6 @@ int fdmem_create(path_object_t *obp, void *extra)
     obp->fdmem.fd = mmap_fd;
     /* RUSH2: Need a way to inherit/modify the restrict list. */
     obp->mem.mm.restriction = restrict_user;
-    obp->mem.mm.pmem_cache = NULL; /* start at head */
     obp->mem.mm.size = -1;
     fd_idx = (unsigned) mmap_fd;
     fd = vector_add(&vm_fd_vector, obp, fd_idx);

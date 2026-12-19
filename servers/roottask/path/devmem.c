@@ -586,13 +586,6 @@ static int mem_close_ocb(ioserv_context_t *ctp, void *reserved, void *vocb)
             mem_flock_purge(ctp->info.scoid, ctp->info.coid);
             mem_flock_release(obp, ctp->info.pid);
             mem_flock_wake(obp);
-
-            /* RUSH3: Should get rid of vm_tymem_close() and RUSH3: do
-             * everything it does in tymem_close()
-             */
-            if (obp->hdr.type == OBJECT_MEM_TYPED) {
-                vm_tymem_close(obp);
-            }
             path_object_done(obp);
         }
         mem_ocb_free(ocb);

@@ -202,8 +202,6 @@ static void exec_adopt_address_space(pid_t pid, pid_t shell)
     dst->map.lock = 0;
     dst->rlimit = src->rlimit;
     dst->anon = src->anon;
-    dst->tmap_base = src->tmap_base;
-    dst->tmap_size = src->tmap_size;
     dst->adp = src->adp;
     for (mm = dst->map.head; mm; mm = mm->next) {
         if (mm->obj_ref) {
@@ -214,8 +212,6 @@ static void exec_adopt_address_space(pid_t pid, pid_t shell)
     memset(&src->map, 0, sizeof src->map);
     memset(&src->rlimit, 0, sizeof src->rlimit);
     src->anon = NULL;
-    src->tmap_base = 0;
-    src->tmap_size = 0;
     src->adp = NULL;
     pthread_mutex_unlock(&map_mutex);
 

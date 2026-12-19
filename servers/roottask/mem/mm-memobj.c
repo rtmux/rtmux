@@ -92,11 +92,9 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
     qstart = OFF_TO_QUANTUM(start);
     qend = OFF_TO_QUANTUM(end);
 
-    /* Always start from head. The pmem_cache "resume from predecessor"
-     * optimization hits a CRASHCHECK when the cached predecessor was unhooked
-     * between walks (its INUSE flag is gone but pa_pq_inuse_next still returns
-     * the freed quantum). Walking from head every time is O(n) per call but
-     * correct; revisit once the cache invalidation rules are nailed down.
+    /* Always start from head: a cached predecessor could have been unhooked
+     * between walks (its INUSE flag gone while pa_pq_inuse_next still returns
+     * the freed quantum). O(n) per call, but correct.
      */
     prev_pq = NULL;
     pq = obp->mem.mm.pmem;
@@ -133,13 +131,6 @@ int memobj_pmem_del_end(path_object_t *obp, off64_t start, off64_t end)
         if (this_start < this_end) {
             next = pa_pq_inuse_next(pq);
             skip = this_start - run_start;
-
-            /* Cache invalidation: if cache pointed at pq's predecessor and
-             * we're about to remove pq from the chain, the cache still points
-             * correctly (predecessor unchanged) so no fix-up needed. The
-             * original code's adjustment of pmem_cache from &pq->u.inuse.next
-             * back to owner is now automatic in the prev_pq scheme.
-             */
             num = this_end - this_start;
             if (pa_pq_blk(pq) == PAQ_BLK_FAKE) {
                 /* A kept tail is rebuilt with pa_alloc_fake(), which resets
@@ -301,12 +292,9 @@ static int pq_insert(path_object_t *obp,
     add_end = add_start + numq;
     hole_start = 0;
 
-    /* Always start from head. The pmem_cache "resume from predecessor"
-     * optimization dereferenced the cached predecessor here
-     * (pa_pq_inuse_qpos/pa_pq_run), which is a use-after-free when that
-     * predecessor was unhooked between calls — the same hazard
-     * memobj_pmem_del_end() and memobj_pmem_walk() now avoid. The cached
-     * predecessor can dangle, so it is no longer trusted or written; the
+    /* Always start from head: a cached predecessor could have been unhooked
+     * between calls, and reading it (pa_pq_inuse_qpos/pa_pq_run) would be a
+     * use-after-free, as in memobj_pmem_del_end() and memobj_pmem_walk(). The
      * CRASHCHECK below still guards against a stale entry inside the head
      * chain, which insert cannot tolerate without re-deriving the hole
      * geometry.
@@ -478,12 +466,9 @@ int memobj_pmem_walk(
     qend = OFF_TO_QUANTUM(off_end);
     qpos = 0;
 
-    /* Always start from head. The pmem_cache "resume from predecessor"
-     * optimization hit the CRASHCHECK(pa_pq_run(pq) <= 0) below when the cached
-     * predecessor was unhooked between walks (its INUSE flag is gone but
-     * pa_pq_inuse_next still returns the freed quantum). Walking from head
-     * every time is O(n) per call but correct, mirroring memobj_pmem_del_end();
-     * the cached predecessor can dangle, so it is no longer trusted or written.
+    /* Always start from head, as memobj_pmem_del_end() does: a cached
+     * predecessor could have been unhooked between walks, and would trip the
+     * CRASHCHECK(pa_pq_run(pq) <= 0) below.
      */
     pq = obp->mem.mm.pmem;
 

@@ -86,7 +86,7 @@ void procfs_target_gone(pid_t pid);
 /* devtext.c */
 void devtext_init(void);
 
-/* bootimage.c */
+/* bootimage-init.c */
 void bootimage_init(void);
 
 /* init.c */
