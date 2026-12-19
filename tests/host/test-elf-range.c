@@ -9,51 +9,18 @@
 #include <elf-range.h>
 
 #define ELF64_PHDR_SIZE 56
-#define PT_LOAD 1
 #define PAGE_SIZE 4096UL
 
-struct phdr_fixture {
-    uint32_t type;
-    uint64_t offset;
-    uint64_t vaddr;
-    uint64_t filesz;
-    uint64_t memsz;
-    uint64_t align;
-};
-
-static int validate_loads(const struct phdr_fixture *ph,
-                          size_t n,
-                          size_t file_size)
+/* The loaders' PT_LOAD order rule over n segments given as [start, end) pairs.
+ */
+static int order_ok(const uintptr_t (*seg)[2], size_t n)
 {
-    for (size_t i = 0; i < n; i++) {
-        uintptr_t start;
-        uintptr_t end;
+    uintptr_t load_end = 0;
 
-        if (ph[i].type != PT_LOAD)
-            continue;
-        if (ph[i].filesz > ph[i].memsz)
-            return -1;
-        if ((ph[i].align & (PAGE_SIZE - 1)) != 0)
-            return -1;
-        if (elf_file_range_overflows(ph[i].offset, ph[i].filesz, file_size))
-            return -1;
-        if (elf_addr_range_overflows(ph[i].vaddr, ph[i].memsz, &end))
-            return -1;
-        start = (uintptr_t) ph[i].vaddr;
-        for (size_t j = 0; j < i; j++) {
-            uintptr_t prev_start;
-            uintptr_t prev_end;
-
-            if (ph[j].type != PT_LOAD)
-                continue;
-            if (elf_addr_range_overflows(ph[j].vaddr, ph[j].memsz, &prev_end))
-                return -1;
-            prev_start = (uintptr_t) ph[j].vaddr;
-            if (start < prev_end && prev_start < end)
-                return -1;
-        }
-    }
-    return 0;
+    for (size_t i = 0; i < n; i++)
+        if (elf_load_order_bad(seg[i][0], seg[i][1], PAGE_SIZE, &load_end))
+            return 0;
+    return 1;
 }
 
 static void test_file_ranges(void)
@@ -93,27 +60,22 @@ static void test_roundup_and_phdr_table(void)
                                     UINTPTR_MAX));
 }
 
-static void test_pt_load_fixtures(void)
+static void test_pt_load_order(void)
 {
-    static const struct phdr_fixture valid_gap[] = {
-        {PT_LOAD, 0x100, 0x1000, 0x20, 0x100, PAGE_SIZE},
-        {PT_LOAD, 0x200, 0x3000, 0x10, 0x80, PAGE_SIZE},
-    };
-    static const struct phdr_fixture overlap[] = {
-        {PT_LOAD, 0x100, 0x1000, 0x20, 0x100, PAGE_SIZE},
-        {PT_LOAD, 0x200, 0x1080, 0x10, 0x80, PAGE_SIZE},
-    };
-    static const struct phdr_fixture bad_align[] = {
-        {PT_LOAD, 0x100, 0x1000, 0x20, 0x100, 512},
-    };
-    static const struct phdr_fixture file_overflow[] = {
-        {PT_LOAD, 0xff0, 0x1000, 0x20, 0x100, PAGE_SIZE},
-    };
+    static const uintptr_t gap[][2] = {{0x1000, 0x1100}, {0x3000, 0x3080}};
+    static const uintptr_t touching[][2] = {{0x1000, 0x2000}, {0x2000, 0x2100}};
+    static const uintptr_t shared_page[][2] = {{0x1000, 0x1100},
+                                               {0x1800, 0x1900}};
+    static const uintptr_t descending[][2] = {{0x3000, 0x3100},
+                                              {0x1000, 0x1100}};
+    static const uintptr_t end_wraps[][2] = {{UINTPTR_MAX - 0x10,
+                                              UINTPTR_MAX - 8}};
 
-    assert(validate_loads(valid_gap, 2, 0x1000) == 0);
-    assert(validate_loads(overlap, 2, 0x1000) == -1);
-    assert(validate_loads(bad_align, 1, 0x1000) == -1);
-    assert(validate_loads(file_overflow, 1, 0x1000) == -1);
+    assert(order_ok(gap, 2));
+    assert(order_ok(touching, 2));
+    assert(!order_ok(shared_page, 2));
+    assert(!order_ok(descending, 2));
+    assert(!order_ok(end_wraps, 1));
 }
 
 int main(void)
@@ -121,6 +83,6 @@ int main(void)
     test_file_ranges();
     test_address_ranges();
     test_roundup_and_phdr_table();
-    test_pt_load_fixtures();
+    test_pt_load_order();
     return 0;
 }

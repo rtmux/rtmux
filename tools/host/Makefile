@@ -516,10 +516,10 @@ $(BUILD_BASE)/bootstrap-manifest-test: $(TEST_DIR)/test-bootstrap-manifest.c \
 	    -o $@ $(TEST_DIR)/test-bootstrap-manifest.c \
 	    ../../servers/roottask/sys/bootstrap-manifest.c
 
-$(BUILD_BASE)/elf-range-test: $(TEST_DIR)/test-elf-range.c ../../kernel/include/elf-range.h
+$(BUILD_BASE)/elf-range-test: $(TEST_DIR)/test-elf-range.c ../../lib/common/elf-range.h
 	@mkdir -p $(@D)
 	$(msg) HOSTCC $(notdir $@)
-	$(Q)$(HOST_CC) $(HOST_CPPFLAGS) $(HOST_CFLAGS) -o $@ \
+	$(Q)$(HOST_CC) $(HOST_CPPFLAGS) -I../../lib/common $(HOST_CFLAGS) -o $@ \
 	    $(TEST_DIR)/test-elf-range.c
 
 # Sv39 leaf walk and superpage address arithmetic, from the kernel's header.
@@ -742,7 +742,8 @@ ELF_SRC = ../../kernel/module/elf-validate.c
 # orthogonal to the bounds logic and AddressSanitizer still catches real OOB.
 ELF_INC = -I../../tests/host/fuzz/elf-stubs \
           -idirafter ../../kernel/include -idirafter ../../include \
-          -idirafter ../../internal/include -fno-sanitize=alignment
+          -idirafter ../../internal/include -idirafter ../../lib/common \
+          -fno-sanitize=alignment
 # romfs fs.c is a self-contained userland decoder over plain host headers; the
 # harness supplies its one I/O seam (bread/brelse/bio_init), so only the romfs
 # source directory is on the include path.
